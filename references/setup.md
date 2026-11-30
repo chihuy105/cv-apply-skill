@@ -127,4 +127,4 @@ For each profile ask whether cv-apply should generate the PDF from the CVBuilder
 Run `<cv-apply> status`.
 When `configured` is true, summarise in a few plain sentences: each profile and its CV, the daily cap, the blocklist and the PDF choices.
 When something is still listed under `missing`, name it and offer to do that step.
-Job discovery arrives in the next release.
+Offer to look for jobs now; when the user agrees, read `references/discovery.md` in the skill folder and follow it.

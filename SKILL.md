@@ -1,13 +1,13 @@
 ---
 name: cv-apply
-description: Find LinkedIn jobs and apply with your CVBuilderKit CVs. Use when the user asks to set up cv-apply or job hunting with CVBuilderKit, to change a cv-apply search profile, the daily auto-submit cap, the company blocklist or a category's CV PDF choice, or to check cv-apply status.
+description: Find LinkedIn jobs and apply with your CVBuilderKit CVs. Use when the user asks to set up cv-apply or job hunting with CVBuilderKit, to find or discover new LinkedIn jobs for their search profiles, to change a cv-apply search profile, the daily auto-submit cap, the company blocklist or a category's CV PDF choice, or to check cv-apply status.
 ---
 
 # cv-apply
 
 cv-apply searches LinkedIn for jobs that fit the user's CVBuilderKit CVs, with one search profile per category CV (for example Mobile, Full Stack, AI Engineer, Leader).
-This release ships setup and status.
-Job discovery, CV matching, dashboards and applying arrive in later releases; if the user asks for them, say so plainly.
+This release ships setup, status and job discovery.
+CV matching, dashboards and applying arrive in later releases; if the user asks for them, say so plainly.
 
 ## Hard rules
 
@@ -34,6 +34,7 @@ It prints JSON.
 Exit 0 is success.
 Exit 2 is a usage or validation error with `{"error": "..."}` on stderr: tell the user what was wrong in plain words and ask again.
 Exit 3 is a guard stop (see hard rule 7).
+Exit 4 means discovery could not read some LinkedIn result pages (a layout change); jobs from the other pages were saved.
 Exit 1 is an unexpected error: show it and stop.
 
 | Command | What it does |
@@ -48,11 +49,13 @@ Exit 1 is an unexpected error: show it and stop.
 | `profile remove <id>` / `profile list` | Removes one search profile / lists them. |
 | `pdf auto <id>` / `pdf own <id> <path>` | Per profile: let cv-apply generate the CV PDF from CVBuilderKit, or copy the user's own PDF. |
 | `blocklist add\|remove <company>...` / `blocklist list` | The shared list of companies never to apply to. |
+| `discover [--profile <id>]... [--pages <1-5>] [--headed]` | Reads LinkedIn job search results for every search profile (or the named ones), read-only, saves the jobs to jobs.json and writes a run summary. |
 
 ## What to do
 
 - "Set up cv-apply", first use, or `status` shows `configured: false`: read `${CLAUDE_SKILL_DIR}/references/setup.md` and follow it.
 - A change to one setting (a search profile, the daily cap, the blocklist, a PDF choice): run `status`, then read `${CLAUDE_SKILL_DIR}/references/setup.md` and do only that step.
 - "cv-apply status": run `status` and summarise it in plain sentences: profiles, daily cap, blocklist, PDF choices, and anything under `missing`.
+- "Find jobs", "discover jobs", "run cv-apply" or similar: read `${CLAUDE_SKILL_DIR}/references/discovery.md` and follow it.
 - Before any later step that needs CVBuilderKit or LinkedIn, re-check everything in `verifyEachRun` (setup steps 1 and 3), because stored timestamps survive a revoked connector or expired cookies.
 - Folder layout and file formats: `${CLAUDE_SKILL_DIR}/references/data-layout.md`.

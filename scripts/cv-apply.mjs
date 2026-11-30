@@ -18,6 +18,7 @@ import {
   useOwnPdf,
 } from './lib/settings.mjs';
 import { classifyLinkedInPage, hasSessionCookie } from './lib/linkedin-guard.mjs';
+import { createAgentBrowser, discover } from './lib/discover.mjs';
 
 const USAGE = `Usage: cv-apply <command>
   init
@@ -25,6 +26,7 @@ const USAGE = `Usage: cv-apply <command>
   connector record --cv-count <n>
   browser mark-signed-in
   guard --url <url> [--title <title>] [--cookies-stdin]
+  discover [--profile <id>]... [--pages <1-5>] [--headed]
   cap set <n> [--accept-risk]
   profile upsert              (one profile as JSON on stdin)
   profile remove <id>
@@ -66,7 +68,7 @@ function usage() {
   return new UserError(USAGE);
 }
 
-function run(argv) {
+async function run(argv) {
   const { values, positionals } = parseArgs({
     args: argv,
     allowPositionals: true,
@@ -76,6 +78,9 @@ function run(argv) {
       title: { type: 'string' },
       'cookies-stdin': { type: 'boolean' },
       'accept-risk': { type: 'boolean' },
+      profile: { type: 'string', multiple: true },
+      pages: { type: 'string' },
+      headed: { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
   });
@@ -125,6 +130,19 @@ function run(argv) {
       const result = classifyLinkedInPage({ url: values.url, title: values.title ?? '', sessionCookie });
       print({ ...result, sessionCookie });
       return result.state === 'ok' ? 0 : 3;
+    }
+    case 'discover': {
+      if (sub !== undefined) throw usage();
+      const { summary, exitCode } = await discover({
+        home,
+        profileIds: values.profile ?? [],
+        pages: values.pages ?? '1',
+        headed: values.headed === true,
+        agentBrowserVersion: agentBrowserVersion(),
+        browserFactory: (options) => createAgentBrowser({ bin: process.env.CV_APPLY_AGENT_BROWSER || 'agent-browser', ...options }),
+      });
+      print(summary);
+      return exitCode;
     }
     case 'cap':
       if (sub !== 'set' || rest.length !== 1) throw usage();
@@ -178,7 +196,7 @@ function run(argv) {
 }
 
 try {
-  process.exitCode = run(process.argv.slice(2));
+  process.exitCode = await run(process.argv.slice(2));
 } catch (err) {
   const known = err instanceof UserError || (typeof err?.code === 'string' && err.code.startsWith('ERR_PARSE_ARGS'));
   process.stderr.write(`${JSON.stringify({ error: known ? err.message : `Unexpected error: ${err?.message ?? err}` })}\n`);
