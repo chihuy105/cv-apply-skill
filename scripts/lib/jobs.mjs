@@ -1,7 +1,10 @@
 import { normalizeCompanyName } from './settings.mjs';
 
-const ID_REF = /data-occludable-job-id="(\d{6,})"|data-job-id="(\d{6,})"|urn:li:jobPosting:(\d{6,})|\/jobs\/view\/(?:[a-z0-9%-]*-)?(\d{6,})/gi;
-const EMPTY_MARKER = /jobs-search-no-results|jobs-search-two-pane__no-results|no-results-banner|No matching jobs found/i;
+const ID_REF = /data-occludable-job-id="(\d{6,})"|data-job-id="(\d{6,})"|componentkey="job-card-component-ref-(\d{6,})"|urn:li:jobPosting:(\d{6,})|\/jobs\/view\/(?:[a-z0-9%-]*-)?(\d{6,})/gi;
+const EMPTY_MARKER = /jobs-search-no-results|jobs-search-two-pane__no-results|no-results-banner|No matching jobs found|<h2\b[^>]*>\s*No results found\s*<\/h2>/i;
+const CARD_COMPONENT = /\bcomponentkey="job-card-component-ref-\d{6,}"/i;
+const LOCATION_FILTER = /<[a-zA-Z][a-zA-Z0-9-]*\b[^>]*\baria-label="Location ([^"]+)"/i;
+const ARIA_HIDDEN_SPAN = /<span\b[^>]*\baria-hidden="true"[^>]*>/i;
 const VOID_TAGS = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'source', 'track', 'wbr']);
 const NAMED_ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
 const COMPANY_CLASSES = ['job-card-container__primary-description', 'job-card-container__company-name', 'artdeco-entity-lockup__subtitle', 'base-search-card__subtitle'];
@@ -93,7 +96,7 @@ function splitCards(html) {
   const segments = [];
   let current = null;
   for (const match of html.matchAll(ID_REF)) {
-    const id = match[1] || match[2] || match[3] || match[4];
+    const id = match[1] || match[2] || match[3] || match[4] || match[5];
     if (current && current.id === id) continue;
     const start = Math.max(0, html.lastIndexOf('<', match.index));
     if (current) current.end = start;
@@ -103,20 +106,35 @@ function splitCards(html) {
   return segments.map((segment) => ({ id: segment.id, html: html.slice(segment.start, segment.end) }));
 }
 
+function paragraphs(html) {
+  const found = [];
+  const pattern = /<p\b[^>]*>/gi;
+  for (let match = pattern.exec(html); match; match = pattern.exec(html)) found.push(innerOfElementAt(html, match.index));
+  return found;
+}
+
+function componentFields(html) {
+  if (!CARD_COMPONENT.test(html)) return { titles: [], company: null, location: null };
+  const [title = null, company = null, location = null] = paragraphs(html);
+  return { titles: title === null ? [] : [innerOfFirst(title, ARIA_HIDDEN_SPAN), title], company, location };
+}
+
 function parseCard(id, html) {
   const link = findJobLink(html);
+  const component = componentFields(html);
   const title = firstText(
     [
       link ? innerOfFirst(link.inner, /<strong\b[^>]*>/i) : null,
-      link ? innerOfFirst(link.inner, /<span\b[^>]*\baria-hidden="true"[^>]*>/i) : null,
+      link ? innerOfFirst(link.inner, ARIA_HIDDEN_SPAN) : null,
       findByClass(html, 'base-search-card__title'),
       link && link.ariaLabel !== null ? link.ariaLabel.replace(/\s+with verification\s*$/i, '') : null,
       link ? link.inner : null,
+      ...component.titles,
     ],
     MAX_TITLE,
   );
-  const company = firstText(COMPANY_CLASSES.map((name) => findByClass(html, name)), MAX_COMPANY);
-  const { location, workType } = splitWorkType(firstText(LOCATION_CLASSES.map((name) => findByClass(html, name)), MAX_LOCATION));
+  const company = firstText([...COMPANY_CLASSES.map((name) => findByClass(html, name)), component.company], MAX_COMPANY);
+  const { location, workType } = splitWorkType(firstText([...LOCATION_CLASSES.map((name) => findByClass(html, name)), component.location], MAX_LOCATION));
   const time = /<time\b[^>]*\bdatetime="(\d{4}-\d{2}-\d{2})[^"]*"/i.exec(html);
   return {
     id,
@@ -150,12 +168,32 @@ export function parseSearchResults(html) {
     if (card.title) cards.push(card);
     else incomplete.push(card.id);
   }
-  return { cards, incomplete, emptyMarker: EMPTY_MARKER.test(source) };
+  const filter = LOCATION_FILTER.exec(source);
+  const locationFilter = filter ? toText(filter[1]) || null : null;
+  return { cards, incomplete, emptyMarker: EMPTY_MARKER.test(source), locationFilter };
+}
+
+function normalizeWords(text) {
+  return String(text).normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 }
 
 export function normalizeTitle(title) {
   if (!title) return null;
-  return String(title).normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  return normalizeWords(title);
+}
+
+export function placeMatches(wanted, text) {
+  if (!wanted || !text) return false;
+  const a = normalizeWords(wanted);
+  const b = normalizeWords(text);
+  if (!a || !b) return false;
+  return ` ${b} `.includes(` ${a} `) || ` ${a} `.includes(` ${b} `);
+}
+
+export function locationHonoured(wanted, { locationFilter, cards }) {
+  if (!locationFilter || placeMatches(wanted, locationFilter)) return true;
+  const want = normalizeWords(wanted);
+  return cards.some((card) => placeMatches(wanted, card.location) || (card.workType !== null && card.workType === want));
 }
 
 export function mergeJobs(doc, found, { now, blocklist = [] }) {
@@ -219,7 +257,7 @@ function outcomeSentence(summary) {
     case 'stopped':
       return `Outcome: stopped (${summary.stop.state}). ${summary.stop.reason} Jobs read before the stop were saved.`;
     case 'layout-unrecognised':
-      return 'Outcome: some result pages had no job cards cv-apply could read; the skill may need an update for a LinkedIn layout change. Jobs from the other pages were saved.';
+      return 'Outcome: some result pages could not be used: either no job cards cv-apply could read, or LinkedIn searched a different location than asked. The skill may need an update for a LinkedIn change. Jobs from the other pages were saved.';
     default:
       return `Outcome: failed. ${summary.error} Jobs read before the failure were saved.`;
   }
@@ -231,8 +269,10 @@ export function formatRunMarkdown(summary) {
     const pages = profile.searches.length;
     lines.push(`## ${profile.name} (${profile.id})`, '');
     lines.push(`Read ${pages} result ${pages === 1 ? 'page' : 'pages'}: ${profile.found} jobs found, ${profile.new} new, ${profile.seenAgain} already known, ${profile.blocked} skipped as blocklisted.`);
-    const unrecognised = profile.searches.filter((search) => !search.recognised);
+    const unrecognised = profile.searches.filter((search) => !search.recognised && !search.locationShown);
     if (unrecognised.length > 0) lines.push(`Not recognised: ${unrecognised.map((search) => `${search.location} page ${search.page + 1}`).join(', ')}.`);
+    const misplaced = profile.searches.filter((search) => search.locationShown);
+    if (misplaced.length > 0) lines.push(`Location ignored by LinkedIn: ${misplaced.map((search) => `${search.location} page ${search.page + 1} showed ${search.locationShown}`).join(', ')}; jobs from those pages were not saved.`);
     lines.push('');
   }
   lines.push('## New jobs', '');

@@ -33,8 +33,8 @@ Only one discovery run can work at a time.
 The command prints the run summary as JSON and writes the same summary to `runs/<id>.json` and `runs/<id>.md` in the data folder.
 
 - Exit 0, `outcome: "completed"`: summarise each profile in one plain sentence: pages read, jobs found, new, already known, skipped as blocklisted. Then list the new jobs from `newJobs` as title, company, location and link; when there are more than 15, list the first 15 and say the rest are in `jobs.json` and the run summary.
-- Exit 3, `outcome: "stopped"`: LinkedIn showed a sign-in wall, a checkpoint, a captcha or a session that could not be confirmed. Tell the user `stop.state` and `stop.reason`, and that jobs read before the stop were saved. For `signed-out`, offer setup step 3. For `checkpoint` or `captcha`, the user clears it themselves in a visible window (`agent-browser --session cv-apply --profile "<browser.profileDir from status>" --headed open https://www.linkedin.com/feed/`), closes it with `agent-browser --session cv-apply close`, and then you may run discovery again. Never try to get past it yourself (hard rule 7).
-- Exit 4, `outcome: "layout-unrecognised"`: some result pages had no job cards the CLI could read and no "no results" notice. Jobs from the other pages were saved. Tell the user the skill may need an update for a LinkedIn layout change, and name the searches whose `recognised` is false.
+- Exit 3, `outcome: "stopped"`: LinkedIn showed a sign-in wall, a checkpoint, a captcha or a session that could not be confirmed. Tell the user `stop.state` and `stop.reason`, and that jobs read before the stop were saved. For `signed-out`, offer setup step 3. For `checkpoint` or `captcha`, the user clears it themselves in a visible window (`agent-browser --session cv-apply --profile "<browser.profileDir from status>" --headed open https://www.linkedin.com/feed/`), closes it with `agent-browser --session cv-apply --profile "<browser.profileDir from status>" --headed close`, and then you may run discovery again. Never try to get past it yourself (hard rule 7).
+- Exit 4, `outcome: "layout-unrecognised"`: some result pages could not be used because they had no job cards the CLI could read and no "no results" notice, or because LinkedIn searched a different place than the profile asked (`locationShown` is set). Jobs from the other pages were saved. Tell the user the skill may need an update for a LinkedIn change, and name the searches whose `recognised` is false (including the place LinkedIn used when `locationShown` is set).
 - Exit 1, `outcome: "failed"`: a browser command failed or timed out. Show `error`, say jobs read before it were saved, and stop.
 - Exit 2: a setup or usage problem; tell the user what the message says.
 
@@ -55,7 +55,7 @@ A job whose card had not rendered when the page was read counts as `incomplete` 
 - `kind`: `discover`; `id`: the UTC start time as `YYYYMMDDTHHMMSSZ`; `startedAt`, `finishedAt`.
 - `outcome`: `completed`, `stopped`, `layout-unrecognised` or `failed`; `stop`: `state`, `reason`, `profileId` and the `searchUrl` that stopped the run, or null; `error`: the failure message, or null.
 - `options`: `pages`, `headed`, `profileIds`.
-- `profiles`: per profile, `searches` (each with `location`, `page`, `url`, `cards`, `incomplete`, `empty`, `recognised`) and the counts `found`, `new`, `seenAgain`, `blocked`.
+- `profiles`: per profile, `searches` (each with `location`, `page`, `url`, `cards`, `incomplete`, `empty`, `recognised`, and `locationShown`, the place LinkedIn's location filter showed when it ignored the requested one, else null) and the counts `found`, `new`, `seenAgain`, `blocked`.
 - `totals`: `pages`, `found`, `new`, `seenAgain`, `blocked`, `incomplete`, `unrecognisedPages`.
 - `newJobs`: `id`, `title`, `company`, `location`, `url`, `profileIds` for each job new in this run.
 
@@ -63,5 +63,11 @@ A job whose card had not rendered when the page was read counts as `incomplete` 
 
 ## Not verified live yet
 
-The LinkedIn search URL parameters (`f_TPR`, `f_WT`, `f_E`, `sortBy`, `start`) and the job card markup the parser reads come from public knowledge and synthetic test pages; they have not been checked against a signed-in LinkedIn page yet.
+A read-only live check on 2026-11-30 found LinkedIn redirecting `/jobs/search/` to `/jobs/search-results/`, whose cards and "No results found" notice the parser now reads.
+On that page LinkedIn dropped `location` and `sortBy` and searched the account's default location, which discover now detects and does not save.
+The `f_WT`, `f_E` and `start` filters are not verified yet.
 When results look wrong (filters ignored, companies missing, every page `recognised: false`), tell the user this part is not verified yet and suggest reporting it on the skill's repository.
+
+## Troubleshooting
+
+When every page fails with `net::ERR_CONNECTION_RESET` or a similar network error while other sites load, the user's network may be filtering LinkedIn; agent-browser adds the Chrome flags in the `AGENT_BROWSER_ARGS` environment variable to every launch, discover passes its environment through unchanged, and every manual agent-browser command must run with the same value.

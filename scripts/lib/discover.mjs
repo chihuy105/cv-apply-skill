@@ -5,7 +5,7 @@ import { UserError, readDocument, updateDocument } from './store.mjs';
 import { MIN_AGENT_BROWSER, compareVersions } from './settings.mjs';
 import { classifyLinkedInPage, hasSessionCookie } from './linkedin-guard.mjs';
 import { MAX_PAGES, PAGE_SIZE, buildSearchUrls } from './search-url.mjs';
-import { formatRunMarkdown, mergeJobs, parseSearchResults } from './jobs.mjs';
+import { formatRunMarkdown, locationHonoured, mergeJobs, parseSearchResults } from './jobs.mjs';
 
 export const EXIT_CODES = { completed: 0, failed: 1, stopped: 3, 'layout-unrecognised': 4 };
 export const DEFAULT_TIMEOUTS = { open: 60000, eval: 120000, close: 15000, other: 30000 };
@@ -19,6 +19,8 @@ export const LOAD_CARDS_SCRIPT = String.raw`(async () => {
   const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const jobLink = /\/jobs\/view\/(?:[^\/?"]*-)?(\d{6,})/;
   const idOf = (element) => {
+    const key = /^job-card-component-ref-(\d{6,})$/.exec(element.getAttribute('componentkey') || '');
+    if (key) return key[1];
     const direct = element.getAttribute('data-occludable-job-id') || element.getAttribute('data-job-id');
     if (direct) return direct;
     const link = element.querySelector('a[href*="/jobs/view/"]');
@@ -26,6 +28,8 @@ export const LOAD_CARDS_SCRIPT = String.raw`(async () => {
     return match ? match[1] : null;
   };
   const candidates = () => {
+    const components = Array.from(document.querySelectorAll('[componentkey^="job-card-component-ref-"]'));
+    if (components.length > 0) return components;
     const occludable = Array.from(document.querySelectorAll('[data-occludable-job-id]'));
     if (occludable.length > 0) return occludable;
     const cards = Array.from(document.querySelectorAll('[data-job-id]'));
@@ -73,9 +77,9 @@ function readString(data, key) {
 
 export function createAgentBrowser({ bin = 'agent-browser', session, profileDir, headed = false, timeouts = {}, spawn = spawnSync }) {
   const limits = { ...DEFAULT_TIMEOUTS, ...timeouts };
-  let launched = false;
+  const launch = ['--profile', profileDir, ...(headed ? ['--headed'] : []), '--no-webmcp'];
   function call(name, args, { input, timeout = limits.other, quiet = false } = {}) {
-    const result = spawn(bin, ['--session', session, '--json', ...args], { encoding: 'utf8', timeout, killSignal: 'SIGKILL', input, maxBuffer: 64 * 1024 * 1024 });
+    const result = spawn(bin, ['--session', session, '--json', ...launch, ...args], { encoding: 'utf8', timeout, killSignal: 'SIGKILL', input, maxBuffer: 64 * 1024 * 1024 });
     if (result.error) {
       const reason = result.error.code === 'ETIMEDOUT' ? `timed out after ${timeout} ms` : result.error.message;
       throw new BrowserError(`agent-browser ${name} failed: ${reason}`);
@@ -100,12 +104,9 @@ export function createAgentBrowser({ bin = 'agent-browser', session, profileDir,
       } catch (err) {
         if (!(err instanceof BrowserError) || !NO_SESSION.test(err.message)) throw err;
       }
-      launched = false;
     },
     open(url) {
-      const launch = launched ? [] : ['--profile', profileDir, ...(headed ? ['--headed'] : []), '--no-webmcp'];
-      call('open', [...launch, 'open', url], { timeout: limits.open });
-      launched = true;
+      call('open', ['open', url], { timeout: limits.open });
     },
     url() {
       return readString(call('get url', ['get', 'url']), 'url');
@@ -225,7 +226,7 @@ async function readAll({ browser, profiles, pages, summary, found, sleep, random
       if (target.location === finishedLocation) continue;
       if (summary.totals.pages > 0) await sleep(MIN_DELAY_MS + Math.floor(random() * DELAY_SPREAD_MS));
       summary.totals.pages += 1;
-      const search = { location: target.location, page: target.page, url: target.url, cards: 0, incomplete: 0, empty: false, recognised: true };
+      const search = { location: target.location, page: target.page, url: target.url, cards: 0, incomplete: 0, empty: false, recognised: true, locationShown: null };
       entry.searches.push(search);
       browser.open(target.url);
       let check = guardPage(browser);
@@ -238,11 +239,18 @@ async function readAll({ browser, profiles, pages, summary, found, sleep, random
       if (check.state !== 'ok') return stopRun(summary, check, profile.id, target.url);
       const jobsPage = onJobsPage(check.url);
       const parsed = parseSearchResults(jobsPage ? cardsHtml : '');
+      const page = jobsPage ? parseSearchResults(browser.bodyHtml()) : null;
+      if (page !== null && !locationHonoured(target.location, { locationFilter: page.locationFilter, cards: parsed.cards })) {
+        search.locationShown = page.locationFilter;
+        search.recognised = false;
+        finishedLocation = target.location;
+        continue;
+      }
       search.cards = parsed.cards.length;
       search.incomplete = parsed.incomplete.length;
       for (const card of parsed.cards) found.push({ profileId: profile.id, card });
       if (parsed.cards.length === 0) {
-        search.empty = jobsPage && parseSearchResults(browser.bodyHtml()).emptyMarker;
+        search.empty = page !== null && page.emptyMarker;
         search.recognised = search.empty;
       }
       if (parsed.cards.length + parsed.incomplete.length < PAGE_SIZE) finishedLocation = target.location;
@@ -319,9 +327,7 @@ export async function discover({
     } finally {
       try {
         browser.close();
-      } catch {
-        summary.error = summary.error ?? null;
-      }
+      } catch {}
     }
     try {
       const { outcomes, newJobs } = updateDocument(home, 'jobs', (doc) => mergeJobs(doc, found, { now: summary.startedAt, blocklist: config.companyBlocklist }));

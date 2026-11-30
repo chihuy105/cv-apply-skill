@@ -12,6 +12,7 @@ import { MIN_AGENT_BROWSER, upsertProfile } from '../scripts/lib/settings.mjs';
 import { UserError, initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
 
 const fixture = readFileSync(new URL('./fixtures/linkedin-search-cards.html', import.meta.url), 'utf8');
+const liveFixture = readFileSync(new URL('./fixtures/linkedin-search-results-live.html', import.meta.url), 'utf8');
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
 const FIXED_TIME = '2026-11-30T10:20:30.000Z';
 
@@ -177,6 +178,7 @@ test('discover completes across profiles, merges jobs, skips blocklisted, paces 
   const methodCalls = calls.filter((item) => item.method !== 'create').map((item) => item.method);
   assert.equal(methodCalls[0], 'close');
   assert.equal(methodCalls[methodCalls.length - 1], 'close');
+  assert.equal(methodCalls.filter((method) => method === 'bodyHtml').length, 3);
   assert.deepEqual(sleeps, [5000, 5000]);
 
   const jsonPath = join(home, summary.files.json);
@@ -553,35 +555,23 @@ process.stdout.write(JSON.stringify({ success: true, data: { url: 'https://www.l
     .trim()
     .split('\n')
     .map((line) => JSON.parse(line));
-  for (const entry of logs) {
-    assert.deepEqual(entry.argv.slice(0, 3), ['--session', 'cv-apply', '--json']);
+  const nonHeadedPrefix = ['--session', 'cv-apply', '--json', '--profile', profileDir, '--no-webmcp'];
+  const headedPrefix = ['--session', 'cv-apply', '--json', '--profile', profileDir, '--headed', '--no-webmcp'];
+  for (const entry of logs.slice(0, 6)) {
+    assert.deepEqual(entry.argv.slice(0, 6), nonHeadedPrefix);
   }
-  assert.deepEqual(logs[0].argv, [
-    '--session',
-    'cv-apply',
-    '--json',
-    '--profile',
-    profileDir,
-    '--no-webmcp',
-    'open',
-    'https://www.linkedin.com/jobs/search/?page=1',
-  ]);
-  assert.deepEqual(logs[1].argv, ['--session', 'cv-apply', '--json', 'open', 'https://www.linkedin.com/jobs/search/?page=2']);
+  assert.deepEqual(logs[0].argv, [...nonHeadedPrefix, 'open', 'https://www.linkedin.com/jobs/search/?page=1']);
+  assert.deepEqual(logs[1].argv, [...nonHeadedPrefix, 'open', 'https://www.linkedin.com/jobs/search/?page=2']);
   assert.equal(logs[5].stdin, LOAD_CARDS_SCRIPT);
-  assert.deepEqual(logs[6].argv, [
-    '--session',
-    'cv-apply',
-    '--json',
-    '--profile',
-    profileDir,
-    '--headed',
-    '--no-webmcp',
-    'open',
-    'https://www.linkedin.com/jobs/search/?headed=1',
-  ]);
+  assert.deepEqual(logs[6].argv, [...headedPrefix, 'open', 'https://www.linkedin.com/jobs/search/?headed=1']);
 
   writeFileSync(statePath, JSON.stringify({ closeMode: 'no-session' }));
   browser.close();
+  const afterCloseLogs = readFileSync(logPath, 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line));
+  assert.deepEqual(afterCloseLogs[7].argv, [...nonHeadedPrefix, 'close']);
 
   writeFileSync(statePath, JSON.stringify({ closeMode: 'other-error' }));
   assert.throws(
@@ -619,4 +609,40 @@ test('cv-apply CLI discover exits 2 on uninitialised home or invalid --pages', (
   });
   assert.equal(second.status, 2);
   assert.ok(JSON.parse(second.stderr).error.includes('--pages must be a whole number'));
+});
+
+test('discover rejects a page whose location filter mismatches requested location and cards', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  const { factory } = makeFakeBrowser({
+    pagesByLocation: {
+      Singapore: {
+        cardsHtml: liveFixture,
+        bodyHtml: '<div role="button" aria-label="Location Canada"></div>',
+      },
+    },
+  });
+
+  const { summary, exitCode } = await discover({
+    home,
+    agentBrowserVersion: MIN_AGENT_BROWSER,
+    browserFactory: factory,
+    sleep: async () => {},
+    random: () => 0.5,
+    clock: () => new Date(FIXED_TIME),
+  });
+
+  assert.equal(exitCode, 4);
+  assert.equal(summary.outcome, 'layout-unrecognised');
+  const singaporeSearch = summary.profiles[0].searches.find((search) => search.location === 'Singapore');
+  assert.equal(singaporeSearch.recognised, false);
+  assert.equal(singaporeSearch.locationShown, 'Canada');
+  assert.equal(singaporeSearch.cards, 0);
+
+  const jobsDoc = readDocument(home, 'jobs');
+  assert.equal(jobsDoc.jobs['4488625975'], undefined);
+  assert.ok(jobsDoc.jobs['4100000001']);
+});
+
+test('LOAD_CARDS_SCRIPT selects job-card-component-ref- elements', () => {
+  assert.equal(LOAD_CARDS_SCRIPT.includes('job-card-component-ref-'), true);
 });

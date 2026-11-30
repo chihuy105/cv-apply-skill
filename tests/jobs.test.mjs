@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { formatRunMarkdown, mergeJobs, normalizeTitle, parseSearchResults } from '../scripts/lib/jobs.mjs';
+import { formatRunMarkdown, locationHonoured, mergeJobs, normalizeTitle, parseSearchResults, placeMatches } from '../scripts/lib/jobs.mjs';
 
 const fixture = readFileSync(new URL('./fixtures/linkedin-search-cards.html', import.meta.url), 'utf8');
+const liveFixture = readFileSync(new URL('./fixtures/linkedin-search-results-live.html', import.meta.url), 'utf8');
+const emptyFixture = readFileSync(new URL('./fixtures/linkedin-search-results-empty.html', import.meta.url), 'utf8');
 
 test('parseSearchResults extracts cards and incomplete ids from synthetic fixture', () => {
   const parsed = parseSearchResults(fixture);
@@ -183,4 +185,97 @@ test('formatRunMarkdown renders stopped outcome and new jobs list', () => {
   });
   assert.ok(markdown.includes('Outcome: stopped (checkpoint).'));
   assert.ok(markdown.includes('- Senior Flutter Engineer - Northwind Labs - Ho Chi Minh City, Vietnam: https://www.linkedin.com/jobs/view/4100000001/'));
+});
+
+test('parseSearchResults extracts cards from live search-results fixture', () => {
+  const parsed = parseSearchResults(liveFixture);
+  assert.equal(parsed.cards.length, 6);
+  assert.deepEqual(parsed.incomplete, []);
+  assert.equal(parsed.emptyMarker, false);
+  assert.deepEqual(
+    parsed.cards.map(({ id, title, company, location, workType }) => ({ id, title, company, location, workType })),
+    [
+      { id: '4488625975', title: 'Sr. Flutter Engineer', company: 'Telna', location: 'Ontario, Canada', workType: 'hybrid' },
+      {
+        id: '4493486504',
+        title: 'Senior Mobile Developer | D\u00e9veloppeur\u00b7euse mobile senior',
+        company: 'Jesta I.S.',
+        location: 'Montreal, QC',
+        workType: 'hybrid',
+      },
+      { id: '4491844981', title: 'Full-stack Software Engineer - Canada', company: 'McAfee', location: 'Ontario, Canada', workType: 'onsite' },
+      { id: '4492589978', title: 'Full-stack Software Engineer - Canada', company: 'McAfee', location: 'Waterloo, ON', workType: 'onsite' },
+      {
+        id: '4411805967',
+        title: 'Concepteur(trice) logiciel - Flutter/Dart',
+        company: 'EXFO',
+        location: 'Montreal, QC',
+        workType: 'hybrid',
+      },
+      { id: '4494456061', title: 'Software Designer', company: 'EXFO', location: 'Qu\u00e9bec, QC', workType: null },
+    ],
+  );
+  assert.equal(parsed.cards[0].easyApply, true);
+  assert.equal(parsed.cards[1].easyApply, null);
+  assert.equal(parsed.cards[4].easyApply, true);
+});
+
+test('parseSearchResults detects empty marker on live empty search-results fixture', () => {
+  const parsed = parseSearchResults(emptyFixture);
+  assert.deepEqual(parsed.cards, []);
+  assert.equal(parsed.emptyMarker, true);
+});
+
+test('parseSearchResults reads aria-label Location filter when present', () => {
+  assert.equal(parseSearchResults('<div role="button" aria-label="Location Canada"></div>').locationFilter, 'Canada');
+  assert.equal(parseSearchResults('<div>x</div>').locationFilter, null);
+});
+
+test('placeMatches and locationHonoured validate requested location against filter and cards', () => {
+  assert.equal(placeMatches('Vietnam', 'Ho Chi Minh City, Vietnam'), true);
+  assert.equal(placeMatches('Ho Chi Minh City', 'Ho Chi Minh City, Vietnam'), true);
+  assert.equal(placeMatches('Vietnam', 'Canada'), false);
+  assert.equal(placeMatches('Remote', 'Remote'), true);
+
+  const liveCards = parseSearchResults(liveFixture).cards;
+  assert.equal(locationHonoured('Vietnam', { locationFilter: null, cards: liveCards }), true);
+  assert.equal(locationHonoured('Vietnam', { locationFilter: 'Canada', cards: liveCards }), false);
+  assert.equal(
+    locationHonoured('Vietnam', {
+      locationFilter: 'Canada',
+      cards: [{ location: 'Hanoi, Vietnam', workType: 'onsite' }],
+    }),
+    true,
+  );
+  assert.equal(
+    locationHonoured('Remote', {
+      locationFilter: 'Canada',
+      cards: [{ location: 'Ontario, Canada', workType: 'remote' }],
+    }),
+    true,
+  );
+});
+
+test('formatRunMarkdown reports location ignored by LinkedIn separately from Not recognised', () => {
+  const markdown = formatRunMarkdown({
+    id: '20261130T000000Z',
+    startedAt: '2026-11-30T00:00:00.000Z',
+    finishedAt: '2026-11-30T00:01:00.000Z',
+    outcome: 'layout-unrecognised',
+    stop: null,
+    profiles: [
+      {
+        id: 'mobile',
+        name: 'Mobile',
+        searches: [{ location: 'Vietnam', page: 0, recognised: false, locationShown: 'Canada' }],
+        found: 0,
+        new: 0,
+        seenAgain: 0,
+        blocked: 0,
+      },
+    ],
+    newJobs: [],
+  });
+  assert.ok(markdown.includes('Location ignored by LinkedIn: Vietnam page 1 showed Canada'));
+  assert.equal(markdown.includes('Not recognised:'), false);
 });

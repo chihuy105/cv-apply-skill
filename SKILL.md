@@ -43,7 +43,7 @@ Exit 1 is an unexpected error: show it and stop.
 | `status` | Setup checklist: `configured`, `missing`, `verifyEachRun`, connector, agent-browser, browser profile, cap, blocklist and profiles. |
 | `connector record --cv-count <n>` | Records a successful CVBuilderKit `list_cvs` call. |
 | `browser mark-signed-in` | Records that the dedicated LinkedIn profile passed the guard twice. |
-| `guard --url <url> --title <title> --cookies-stdin` | Classifies the current LinkedIn page; reads `agent-browser --session cv-apply --json cookies` on stdin and prints only whether a session cookie exists. |
+| `guard --url <url> --title <title> --cookies-stdin` | Classifies the current LinkedIn page; reads `agent-browser --session cv-apply --profile "<dir>" --json cookies` (with the same launch flags as the open that loaded the page) on stdin and prints only whether a session cookie exists. |
 | `cap set <n> [--accept-risk]` | Sets the daily auto-submit cap (0 or more, default 0); above 0 needs `--accept-risk`. |
 | `profile upsert` | Adds or replaces one search profile, read as JSON on stdin. |
 | `profile remove <id>` / `profile list` | Removes one search profile / lists them. |
