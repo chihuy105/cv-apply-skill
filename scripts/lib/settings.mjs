@@ -1,0 +1,252 @@
+import { chmodSync, closeSync, copyFileSync, existsSync, openSync, readSync, statSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { UserError } from './store.mjs';
+
+export const WORK_TYPES = ['onsite', 'hybrid', 'remote'];
+export const SENIORITY = ['internship', 'entry', 'associate', 'mid-senior', 'director', 'executive'];
+export const POSTED_WITHIN = ['day', 'week', 'month'];
+export const SALARY_PERIODS = ['year', 'month', 'hour'];
+export const MIN_AGENT_BROWSER = '0.38.1';
+
+const ID_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+export function slugify(name) {
+  return String(name)
+    .normalize('NFKD')
+    .replace(/[̀-ͯ]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'D')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+export function normalizeCompanyName(name) {
+  return String(name).normalize('NFKC').toLowerCase().trim().replace(/\s+/g, ' ');
+}
+
+function text(value, label, max) {
+  if (typeof value !== 'string' || !value.trim()) throw new UserError(`${label} is required.`);
+  const trimmed = value.trim();
+  if (trimmed.length > max) throw new UserError(`${label} must be at most ${max} characters.`);
+  return trimmed;
+}
+
+function textList(value, label, maxItems, maxLength) {
+  const list = value === undefined || value === null ? [] : value;
+  if (!Array.isArray(list)) throw new UserError(`${label} must be a list.`);
+  const out = [];
+  const seen = new Set();
+  for (const item of list) {
+    const entry = text(item, `Each ${label} entry`, maxLength);
+    const key = entry.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(entry);
+    }
+  }
+  if (out.length === 0) throw new UserError(`${label} needs at least one entry.`);
+  if (out.length > maxItems) throw new UserError(`${label} allows at most ${maxItems} entries.`);
+  return out;
+}
+
+function enumList(value, label, allowed) {
+  const list = value === undefined || value === null ? [] : value;
+  if (!Array.isArray(list)) throw new UserError(`${label} must be a list.`);
+  const out = [];
+  for (const item of list) {
+    if (!allowed.includes(item)) throw new UserError(`${label} entry "${item}" is not one of: ${allowed.join(', ')}.`);
+    if (!out.includes(item)) out.push(item);
+  }
+  return out;
+}
+
+function minSalary(value) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'object' || Array.isArray(value)) throw new UserError('search.minSalary must be null or an object with amount, currency and period.');
+  const { amount, currency, period } = value;
+  if (typeof amount !== 'number' || !Number.isFinite(amount) || amount <= 0) throw new UserError('search.minSalary.amount must be a positive number.');
+  if (typeof currency !== 'string' || !/^[A-Z]{3}$/.test(currency)) throw new UserError('search.minSalary.currency must be a 3-letter ISO code such as USD.');
+  if (!SALARY_PERIODS.includes(period)) throw new UserError(`search.minSalary.period must be one of: ${SALARY_PERIODS.join(', ')}.`);
+  return { amount, currency, period };
+}
+
+function findProfile(doc, id) {
+  const profile = doc.profiles.find((item) => item.id === id);
+  if (!profile) throw new UserError(`No search profile with id "${id}"; run profile list to see the ids.`);
+  return profile;
+}
+
+export function upsertProfile(doc, input, now = new Date().toISOString()) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new UserError('The profile must be a JSON object.');
+  const name = text(input.name, 'name', 60);
+  const id = input.id === undefined || input.id === null ? slugify(name) : input.id;
+  if (typeof id !== 'string' || !ID_PATTERN.test(id)) throw new UserError('id must be lowercase letters, digits and single dashes; give a name with at least one letter or digit.');
+  const description = text(input.description, 'description', 500);
+  const cvId = text(input.cvId, 'cvId', 100);
+  const cvTitle = text(input.cvTitle, 'cvTitle', 200);
+  const search = input.search === undefined || input.search === null ? {} : input.search;
+  if (typeof search !== 'object' || Array.isArray(search)) throw new UserError('search must be an object.');
+  const postedWithin = search.postedWithin === undefined || search.postedWithin === null ? 'week' : search.postedWithin;
+  if (!POSTED_WITHIN.includes(postedWithin)) throw new UserError(`search.postedWithin must be one of: ${POSTED_WITHIN.join(', ')}.`);
+  const clash = doc.profiles.find((item) => item.cvId === cvId && item.id !== id);
+  if (clash) throw new UserError(`CV ${cvId} already backs search profile "${clash.id}"; each category CV has exactly one search profile.`);
+  const existing = doc.profiles.find((item) => item.id === id);
+  const profile = {
+    id,
+    name,
+    description,
+    cvId,
+    cvTitle,
+    search: {
+      keywords: textList(search.keywords, 'search.keywords', 10, 100),
+      locations: textList(search.locations, 'search.locations', 10, 100),
+      workTypes: enumList(search.workTypes, 'search.workTypes', WORK_TYPES),
+      seniority: enumList(search.seniority, 'search.seniority', SENIORITY),
+      postedWithin,
+      minSalary: minSalary(search.minSalary),
+    },
+    pdf: existing ? existing.pdf : { autoGenerate: true, ownPdf: null },
+    createdAt: existing ? existing.createdAt : now,
+    updatedAt: now,
+  };
+  if (existing) doc.profiles[doc.profiles.indexOf(existing)] = profile;
+  else doc.profiles.push(profile);
+  return profile;
+}
+
+export function removeProfile(doc, id) {
+  const profile = findProfile(doc, id);
+  doc.profiles.splice(doc.profiles.indexOf(profile), 1);
+  return profile;
+}
+
+export function setDailyCap(config, raw, acceptRisk, now = new Date().toISOString()) {
+  const value = typeof raw === 'number' ? raw : /^\d+$/.test(String(raw ?? '').trim()) ? Number(String(raw).trim()) : Number.NaN;
+  if (!Number.isSafeInteger(value) || value < 0) throw new UserError('The daily cap must be a whole number, 0 or higher.');
+  if (value > 0 && acceptRisk !== true) throw new UserError('A daily cap above 0 needs --accept-risk, passed only after the user has read and accepted the LinkedIn account-ban warning.');
+  config.autoSubmit.dailyCap = value;
+  if (value > 0) config.autoSubmit.riskAcceptedAt = now;
+  return config.autoSubmit;
+}
+
+export function addToBlocklist(config, names) {
+  const added = [];
+  for (const raw of names) {
+    const name = text(raw, 'Company name', 200);
+    const key = normalizeCompanyName(name);
+    if (!config.companyBlocklist.some((item) => normalizeCompanyName(item) === key)) {
+      config.companyBlocklist.push(name);
+      added.push(name);
+    }
+  }
+  return { added, companyBlocklist: config.companyBlocklist };
+}
+
+export function removeFromBlocklist(config, names) {
+  const keys = new Set(names.map(normalizeCompanyName));
+  const removed = config.companyBlocklist.filter((item) => keys.has(normalizeCompanyName(item)));
+  config.companyBlocklist = config.companyBlocklist.filter((item) => !keys.has(normalizeCompanyName(item)));
+  return { removed, companyBlocklist: config.companyBlocklist };
+}
+
+export function assertPdf(path) {
+  if (!existsSync(path) || !statSync(path).isFile()) throw new UserError(`No file at ${path}.`);
+  const fd = openSync(path, 'r');
+  const head = Buffer.alloc(5);
+  try {
+    readSync(fd, head, 0, 5, 0);
+  } finally {
+    closeSync(fd);
+  }
+  if (head.toString('latin1') !== '%PDF-') throw new UserError(`${path} is not a PDF file.`);
+}
+
+export function useOwnPdf(home, doc, id, sourcePath) {
+  const profile = findProfile(doc, id);
+  const source = resolve(sourcePath);
+  assertPdf(source);
+  const relative = `pdfs/${id}.pdf`;
+  const destination = join(home, relative);
+  if (source !== destination) copyFileSync(source, destination);
+  chmodSync(destination, 0o600);
+  profile.pdf = { autoGenerate: false, ownPdf: relative };
+  return profile;
+}
+
+export function useAutoPdf(doc, id) {
+  const profile = findProfile(doc, id);
+  profile.pdf = { autoGenerate: true, ownPdf: profile.pdf ? profile.pdf.ownPdf : null };
+  return profile;
+}
+
+export function recordConnector(config, rawCount, now = new Date().toISOString()) {
+  const value = String(rawCount ?? '').trim();
+  if (!/^\d+$/.test(value)) throw new UserError('connector record needs --cv-count with a whole number, 0 or higher.');
+  config.connector = { verifiedAt: now, cvCount: Number(value) };
+  return config.connector;
+}
+
+export function markSignedIn(config, agentBrowserVersion, now = new Date().toISOString()) {
+  config.browser.signedInAt = now;
+  config.browser.agentBrowserVersion = agentBrowserVersion;
+  return config.browser;
+}
+
+export function parseAgentBrowserVersion(output) {
+  const match = /(\d+)\.(\d+)\.(\d+)/.exec(String(output ?? ''));
+  return match ? match[0] : null;
+}
+
+export function compareVersions(a, b) {
+  const left = a.split('.').map(Number);
+  const right = b.split('.').map(Number);
+  for (let i = 0; i < 3; i += 1) {
+    if (left[i] !== right[i]) return left[i] > right[i] ? 1 : -1;
+  }
+  return 0;
+}
+
+export function buildStatus({ home, config, profiles, agentBrowserVersion, browserProfileExists, fileExists }) {
+  const missing = [];
+  const agentBrowser = {
+    installed: Boolean(agentBrowserVersion),
+    version: agentBrowserVersion,
+    minimum: MIN_AGENT_BROWSER,
+    supported: Boolean(agentBrowserVersion) && compareVersions(agentBrowserVersion, MIN_AGENT_BROWSER) >= 0,
+  };
+  if (!config.connector.verifiedAt) missing.push('connector');
+  if (!agentBrowser.installed) missing.push('agent-browser');
+  else if (!agentBrowser.supported) missing.push('agent-browser-upgrade');
+  if (!config.browser.signedInAt || !browserProfileExists) missing.push('linkedin-sign-in');
+  if (profiles.profiles.length === 0) missing.push('search-profiles');
+  const profileSummaries = profiles.profiles.map((profile) => {
+    const ready = profile.pdf.autoGenerate === true || (Boolean(profile.pdf.ownPdf) && fileExists(profile.pdf.ownPdf));
+    if (!ready) missing.push(`pdf:${profile.id}`);
+    return {
+      id: profile.id,
+      name: profile.name,
+      cvId: profile.cvId,
+      cvTitle: profile.cvTitle,
+      pdf: { autoGenerate: profile.pdf.autoGenerate, ownPdf: profile.pdf.ownPdf, ready },
+    };
+  });
+  return {
+    home,
+    configured: missing.length === 0,
+    missing,
+    verifyEachRun: ['connector', 'linkedin-session'],
+    connector: config.connector,
+    agentBrowser,
+    browser: {
+      session: config.browser.session,
+      profileDir: join(home, config.browser.profileDir),
+      profileDirExists: browserProfileExists,
+      signedInAt: config.browser.signedInAt,
+    },
+    autoSubmit: config.autoSubmit,
+    scoring: config.scoring,
+    companyBlocklist: config.companyBlocklist,
+    profiles: profileSummaries,
+  };
+}

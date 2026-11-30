@@ -1,0 +1,186 @@
+#!/usr/bin/env node
+import { spawnSync } from 'node:child_process';
+import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { parseArgs } from 'node:util';
+import { FILES, UserError, initHome, readDocument, resolveHome, updateDocument } from './lib/store.mjs';
+import {
+  addToBlocklist,
+  buildStatus,
+  markSignedIn,
+  parseAgentBrowserVersion,
+  recordConnector,
+  removeFromBlocklist,
+  removeProfile,
+  setDailyCap,
+  upsertProfile,
+  useAutoPdf,
+  useOwnPdf,
+} from './lib/settings.mjs';
+import { classifyLinkedInPage, hasSessionCookie } from './lib/linkedin-guard.mjs';
+
+const USAGE = `Usage: cv-apply <command>
+  init
+  status
+  connector record --cv-count <n>
+  browser mark-signed-in
+  guard --url <url> [--title <title>] [--cookies-stdin]
+  cap set <n> [--accept-risk]
+  profile upsert              (one profile as JSON on stdin)
+  profile remove <id>
+  profile list
+  pdf auto <profileId>
+  pdf own <profileId> <path>
+  blocklist add <company>...
+  blocklist remove <company>...
+  blocklist list`;
+
+function print(value) {
+  process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
+}
+
+function readStdin() {
+  return readFileSync(0, 'utf8');
+}
+
+function parseJson(raw, label) {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new UserError(`${label} is not valid JSON.`);
+  }
+}
+
+function agentBrowserVersion() {
+  const bin = process.env.CV_APPLY_AGENT_BROWSER || 'agent-browser';
+  const result = spawnSync(bin, ['--version'], { encoding: 'utf8', timeout: 15000 });
+  if (result.error || result.status !== 0) return null;
+  return parseAgentBrowserVersion(result.stdout);
+}
+
+function hasEntries(path) {
+  return existsSync(path) && readdirSync(path).length > 0;
+}
+
+function usage() {
+  return new UserError(USAGE);
+}
+
+function run(argv) {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    allowPositionals: true,
+    options: {
+      'cv-count': { type: 'string' },
+      url: { type: 'string' },
+      title: { type: 'string' },
+      'cookies-stdin': { type: 'boolean' },
+      'accept-risk': { type: 'boolean' },
+      help: { type: 'boolean', short: 'h' },
+    },
+  });
+  const [command, sub, ...rest] = positionals;
+  if (!command || values.help) {
+    process.stdout.write(`${USAGE}\n`);
+    return 0;
+  }
+  const home = resolveHome();
+  switch (command) {
+    case 'init':
+      print({ home, created: initHome(home) });
+      return 0;
+    case 'status': {
+      if (!existsSync(join(home, FILES.config))) {
+        print({ home, initialized: false, configured: false, missing: ['init'] });
+        return 0;
+      }
+      const config = readDocument(home, 'config');
+      const profiles = readDocument(home, 'profiles');
+      print({
+        initialized: true,
+        ...buildStatus({
+          home,
+          config,
+          profiles,
+          agentBrowserVersion: agentBrowserVersion(),
+          browserProfileExists: hasEntries(join(home, config.browser.profileDir)),
+          fileExists: (relative) => existsSync(join(home, relative)),
+        }),
+      });
+      return 0;
+    }
+    case 'connector':
+      if (sub !== 'record' || rest.length > 0) throw usage();
+      print(updateDocument(home, 'config', (config) => recordConnector(config, values['cv-count'])));
+      return 0;
+    case 'browser': {
+      if (sub !== 'mark-signed-in' || rest.length > 0) throw usage();
+      const version = agentBrowserVersion();
+      print(updateDocument(home, 'config', (config) => markSignedIn(config, version)));
+      return 0;
+    }
+    case 'guard': {
+      if (sub !== undefined || !values.url) throw new UserError('guard needs --url <url>.');
+      const sessionCookie = values['cookies-stdin'] ? hasSessionCookie(parseJson(readStdin(), 'The cookies input')) : null;
+      const result = classifyLinkedInPage({ url: values.url, title: values.title ?? '', sessionCookie });
+      print({ ...result, sessionCookie });
+      return result.state === 'ok' ? 0 : 3;
+    }
+    case 'cap':
+      if (sub !== 'set' || rest.length !== 1) throw usage();
+      print(updateDocument(home, 'config', (config) => setDailyCap(config, rest[0], values['accept-risk'] === true)));
+      return 0;
+    case 'profile': {
+      if (sub === 'list' && rest.length === 0) {
+        print(readDocument(home, 'profiles').profiles);
+        return 0;
+      }
+      if (sub === 'upsert' && rest.length === 0) {
+        const input = parseJson(readStdin(), 'The profile input');
+        print(updateDocument(home, 'profiles', (doc) => upsertProfile(doc, input)));
+        return 0;
+      }
+      if (sub === 'remove' && rest.length === 1) {
+        const removed = updateDocument(home, 'profiles', (doc) => removeProfile(doc, rest[0]));
+        rmSync(join(home, 'pdfs', `${removed.id}.pdf`), { force: true });
+        print(removed);
+        return 0;
+      }
+      throw usage();
+    }
+    case 'pdf':
+      if (sub === 'auto' && rest.length === 1) {
+        print(updateDocument(home, 'profiles', (doc) => useAutoPdf(doc, rest[0])));
+        return 0;
+      }
+      if (sub === 'own' && rest.length === 2) {
+        print(updateDocument(home, 'profiles', (doc) => useOwnPdf(home, doc, rest[0], rest[1])));
+        return 0;
+      }
+      throw usage();
+    case 'blocklist':
+      if (sub === 'list' && rest.length === 0) {
+        print(readDocument(home, 'config').companyBlocklist);
+        return 0;
+      }
+      if (sub === 'add' && rest.length > 0) {
+        print(updateDocument(home, 'config', (config) => addToBlocklist(config, rest)));
+        return 0;
+      }
+      if (sub === 'remove' && rest.length > 0) {
+        print(updateDocument(home, 'config', (config) => removeFromBlocklist(config, rest)));
+        return 0;
+      }
+      throw usage();
+    default:
+      throw usage();
+  }
+}
+
+try {
+  process.exitCode = run(process.argv.slice(2));
+} catch (err) {
+  const known = err instanceof UserError || (typeof err?.code === 'string' && err.code.startsWith('ERR_PARSE_ARGS'));
+  process.stderr.write(`${JSON.stringify({ error: known ? err.message : `Unexpected error: ${err?.message ?? err}` })}\n`);
+  process.exitCode = known ? 2 : 1;
+}

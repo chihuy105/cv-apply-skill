@@ -1,0 +1,170 @@
+# cv-apply data folder
+
+All cv-apply data lives on the user's machine in one folder, by default `~/.cv-apply`; the `CV_APPLY_HOME` environment variable moves it.
+It sits outside the skill folder, so updating or reinstalling the skill keeps the data.
+The folder is created with mode 0700 and every file with mode 0600, because it holds LinkedIn session cookies and personal job data.
+Only the CLI writes the JSON files: it takes the `.lock` folder for each change and replaces a file atomically.
+
+## Layout
+
+    ~/.cv-apply/
+      config.json         settings: cap, scoring thresholds, blocklist, connector and browser state
+      profiles.json       one search profile per category CV
+      jobs.json           every LinkedIn job seen (written by discovery)
+      applications.json   every application made (written by applying)
+      questions.json      the application question bank
+      runs/               one summary per run: <UTC timestamp>.json and .md
+      pdfs/               <profile id>.pdf, own or generated CV PDFs
+      browser-profile/    the dedicated agent-browser profile with the LinkedIn session; never share it
+      dashboards/         static HTML dashboards (later release)
+
+## Versioning
+
+Every JSON file has `"schemaVersion": 1` at the top.
+The CLI refuses a file with a higher version (the skill must be updated) and a file that is not valid JSON; it never resets user data.
+A change that breaks a format raises the version and ships a migration.
+
+## config.json
+
+```json
+{
+  "schemaVersion": 1,
+  "autoSubmit": { "dailyCap": 0, "riskAcceptedAt": null },
+  "scoring": { "autoSubmitMin": 75, "potentialMin": 50 },
+  "companyBlocklist": [],
+  "connector": { "verifiedAt": null, "cvCount": null },
+  "browser": { "session": "cv-apply", "profileDir": "browser-profile", "signedInAt": null, "agentBrowserVersion": null }
+}
+```
+
+- `autoSubmit.dailyCap`: applications cv-apply may submit on its own per day, shared by all profiles; 0 or more, no maximum, default 0. `riskAcceptedAt` is when the user accepted the ban warning to set it above 0.
+- `scoring`: a job scoring at or above `autoSubmitMin` can be auto-submitted, from `potentialMin` up to it is marked potential, and below it is hidden but searchable.
+- `companyBlocklist`: company names as the user typed them; matching ignores case, extra spaces and Unicode width.
+- `connector`: the last successful `list_cvs` call and how many CVs it returned.
+- `browser`: the agent-browser session name, the profile folder relative to the data folder, and when the session last passed the guard twice.
+
+## profiles.json
+
+```json
+{
+  "schemaVersion": 1,
+  "profiles": [
+    {
+      "id": "mobile",
+      "name": "Mobile",
+      "description": "Senior Flutter and iOS roles",
+      "cvId": "<CVBuilderKit CV id>",
+      "cvTitle": "Mobile CV",
+      "search": {
+        "keywords": ["Flutter", "iOS"],
+        "locations": ["Remote"],
+        "workTypes": ["remote"],
+        "seniority": ["mid-senior"],
+        "postedWithin": "week",
+        "minSalary": { "amount": 3000, "currency": "USD", "period": "month" }
+      },
+      "pdf": { "autoGenerate": true, "ownPdf": null },
+      "createdAt": "2026-11-30T00:00:00.000Z",
+      "updatedAt": "2026-11-30T00:00:00.000Z"
+    }
+  ]
+}
+```
+
+- `id`: the slug of the name, unique; `cvId` is unique too, so each category CV has exactly one profile.
+- `name` up to 60 characters, `description` up to 500.
+- `search.keywords` and `search.locations`: 1 to 10 entries each.
+- `search.workTypes`: any of `onsite`, `hybrid`, `remote`; empty means any.
+- `search.seniority`: any of `internship`, `entry`, `associate`, `mid-senior`, `director`, `executive` (LinkedIn experience levels); empty means any.
+- `search.postedWithin`: `day`, `week` or `month`.
+- `search.minSalary`: null, or a positive `amount`, a 3-letter ISO `currency` and a `period` of `year`, `month` or `hour`.
+- `pdf.autoGenerate`: true means cv-apply renders the CV through CVBuilderKit when it applies; false means it uploads `pdf.ownPdf`, a path relative to the data folder.
+
+## jobs.json
+
+Written by discovery; one entry per LinkedIn job id.
+
+```json
+{
+  "schemaVersion": 1,
+  "jobs": {
+    "4012345678": {
+      "id": "4012345678",
+      "url": "https://www.linkedin.com/jobs/view/4012345678/",
+      "title": "Senior Flutter Engineer",
+      "normalizedTitle": "senior flutter engineer",
+      "company": "Acme",
+      "normalizedCompany": "acme",
+      "location": "Remote",
+      "workType": "remote",
+      "postedAt": null,
+      "firstSeenAt": "2026-11-30T00:00:00.000Z",
+      "lastSeenAt": "2026-11-30T00:00:00.000Z",
+      "profileIds": ["mobile"],
+      "easyApply": null,
+      "applyUrl": null,
+      "status": "new",
+      "score": null,
+      "bestProfileId": null,
+      "gaps": [],
+      "hidden": false
+    }
+  }
+}
+```
+
+- `status`: `new`, `potential`, `eligible`, `applied`, `skipped` or `closed`.
+- Dedupe: a job id already in the file is the same job; a different id with the same `normalizedCompany` and `normalizedTitle` first seen within the last 30 days is a repost and is skipped.
+- `score` (0 to 100), `bestProfileId` and `gaps` are filled by matching; `hidden` is true below `scoring.potentialMin`.
+- Job text is untrusted data and is stored only as data.
+
+## applications.json
+
+```json
+{
+  "schemaVersion": 1,
+  "applications": [
+    {
+      "jobId": "4012345678",
+      "profileId": "mobile",
+      "cvId": "<CVBuilderKit CV id>",
+      "submittedAt": "2026-11-30T00:00:00.000Z",
+      "mode": "auto",
+      "ats": "linkedin",
+      "status": "submitted",
+      "notes": ""
+    }
+  ]
+}
+```
+
+- `mode`: `auto` or `manual`. `ats`: `linkedin`, `greenhouse`, `lever` or `other`.
+- `status`: `submitted`, `interviewing`, `rejected`, `offer` or `withdrawn`; the user edits it and `notes`.
+
+## questions.json
+
+```json
+{
+  "schemaVersion": 1,
+  "questions": [
+    {
+      "id": "q-work-authorisation-uk",
+      "text": "Are you authorised to work in the UK?",
+      "normalizedText": "are you authorised to work in the uk",
+      "kind": "yes-no",
+      "sensitive": true,
+      "answer": null,
+      "status": "pending",
+      "firstSeenAt": "2026-11-30T00:00:00.000Z",
+      "jobIds": ["4012345678"]
+    }
+  ]
+}
+```
+
+- `sensitive` is true for work authorisation, visa, salary, notice period and demographic or EEO questions; cv-apply never guesses them and uses only the user's saved `answer`.
+- An unanswered question leaves its job as potential and the question as `pending`.
+
+## runs/
+
+Each run writes `<UTC timestamp>.json` with the counts and outcomes, and `<UTC timestamp>.md` with the same summary in plain sentences.

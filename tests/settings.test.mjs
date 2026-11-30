@@ -1,0 +1,388 @@
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import {
+  addToBlocklist,
+  buildStatus,
+  compareVersions,
+  markSignedIn,
+  parseAgentBrowserVersion,
+  recordConnector,
+  removeFromBlocklist,
+  removeProfile,
+  setDailyCap,
+  slugify,
+  upsertProfile,
+  useAutoPdf,
+  useOwnPdf,
+} from '../scripts/lib/settings.mjs';
+import { UserError, defaultDocument, initHome, readDocument } from '../scripts/lib/store.mjs';
+
+const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
+
+function runCli(home, args, input) {
+  return spawnSync(process.execPath, [cliPath, ...args], {
+    encoding: 'utf8',
+    input,
+    env: { ...process.env, CV_APPLY_HOME: home, CV_APPLY_AGENT_BROWSER: '/nonexistent/agent-browser' },
+  });
+}
+
+function spawnCli(home, args) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [cliPath, ...args], {
+      env: { ...process.env, CV_APPLY_HOME: home, CV_APPLY_AGENT_BROWSER: '/nonexistent/agent-browser' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk.toString('utf8');
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk.toString('utf8');
+    });
+    child.on('error', reject);
+    child.on('close', (code) => resolve({ status: code, stdout, stderr }));
+  });
+}
+
+function makeTmp(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'cv-apply-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function validProfile(overrides = {}) {
+  return {
+    name: 'Mobile',
+    description: 'Senior Flutter and iOS roles',
+    cvId: 'cv_1',
+    cvTitle: 'Mobile CV',
+    search: {
+      keywords: ['Flutter', 'iOS'],
+      locations: ['Remote'],
+      workTypes: ['remote'],
+      seniority: ['mid-senior'],
+    },
+    ...overrides,
+  };
+}
+
+test('upsertProfile creates a valid profile with defaults', () => {
+  const doc = defaultDocument('profiles');
+  const now = '2026-11-30T00:00:00.000Z';
+  const profile = upsertProfile(doc, validProfile(), now);
+  assert.equal(profile.id, 'mobile');
+  assert.equal(profile.search.postedWithin, 'week');
+  assert.equal(profile.search.minSalary, null);
+  assert.deepEqual(profile.pdf, { autoGenerate: true, ownPdf: null });
+  assert.equal(profile.createdAt, now);
+  assert.equal(profile.updatedAt, now);
+  assert.equal(doc.profiles.length, 1);
+});
+
+test('slugify handles Vietnamese diacritics and punctuation', () => {
+  assert.equal(slugify('Lập trình viên Đà Nẵng'), 'lap-trinh-vien-da-nang');
+  assert.equal(slugify('AI Engineer!'), 'ai-engineer');
+});
+
+test('upsertProfile updates an existing profile while preserving createdAt and pdf', () => {
+  const doc = defaultDocument('profiles');
+  const t1 = '2026-11-30T00:00:00.000Z';
+  const t2 = '2026-11-30T01:00:00.000Z';
+  const created = upsertProfile(doc, validProfile(), t1);
+  created.pdf = { autoGenerate: false, ownPdf: 'pdfs/mobile.pdf' };
+  const updated = upsertProfile(doc, validProfile({ description: 'Updated description' }), t2);
+  assert.equal(updated.createdAt, t1);
+  assert.equal(updated.updatedAt, t2);
+  assert.deepEqual(updated.pdf, { autoGenerate: false, ownPdf: 'pdfs/mobile.pdf' });
+  assert.equal(updated.description, 'Updated description');
+  assert.equal(doc.profiles.length, 1);
+});
+
+test('upsertProfile rejects invalid inputs with UserError', () => {
+  const doc = defaultDocument('profiles');
+  const baseSearch = validProfile().search;
+  const badInputs = [
+    validProfile({ name: undefined }),
+    validProfile({ name: 'a'.repeat(61) }),
+    validProfile({ description: '   ' }),
+    validProfile({ cvId: undefined }),
+    validProfile({ search: { ...baseSearch, keywords: [] } }),
+    validProfile({ search: { ...baseSearch, keywords: ['k1', 'k2', 'k3', 'k4', 'k5', 'k6', 'k7', 'k8', 'k9', 'k10', 'k11'] } }),
+    validProfile({ search: { ...baseSearch, workTypes: ['remote', 'moon'] } }),
+    validProfile({ search: { ...baseSearch, seniority: ['senior'] } }),
+    validProfile({ search: { ...baseSearch, postedWithin: 'year' } }),
+    validProfile({ search: { ...baseSearch, minSalary: { amount: -1, currency: 'USD', period: 'year' } } }),
+    validProfile({ search: { ...baseSearch, minSalary: { amount: 100, currency: 'usd', period: 'year' } } }),
+    validProfile({ search: { ...baseSearch, minSalary: { amount: 100, currency: 'USD', period: 'week' } } }),
+    validProfile({ name: '!!!' }),
+    [],
+  ];
+  for (const input of badInputs) {
+    assert.throws(() => upsertProfile(doc, input), UserError);
+  }
+});
+
+test('upsertProfile rejects duplicate cvId across different profiles', () => {
+  const doc = defaultDocument('profiles');
+  upsertProfile(doc, validProfile());
+  assert.throws(
+    () => upsertProfile(doc, validProfile({ name: 'Leader', cvId: 'cv_1' })),
+    (err) => err instanceof UserError && err.message.includes('already backs'),
+  );
+});
+
+test('upsertProfile deduplicates keywords case-insensitively and stores minSalary', () => {
+  const doc = defaultDocument('profiles');
+  const baseSearch = validProfile().search;
+  const profile = upsertProfile(
+    doc,
+    validProfile({
+      search: {
+        ...baseSearch,
+        keywords: ['Flutter', 'flutter', ' Flutter '],
+        minSalary: { amount: 3000, currency: 'USD', period: 'month' },
+      },
+    }),
+  );
+  assert.deepEqual(profile.search.keywords, ['Flutter']);
+  assert.deepEqual(profile.search.minSalary, { amount: 3000, currency: 'USD', period: 'month' });
+});
+
+test('removeProfile removes existing profile and throws on unknown id', () => {
+  const doc = defaultDocument('profiles');
+  upsertProfile(doc, validProfile());
+  const removed = removeProfile(doc, 'mobile');
+  assert.equal(removed.id, 'mobile');
+  assert.equal(doc.profiles.length, 0);
+  assert.throws(() => removeProfile(doc, 'unknown'), UserError);
+});
+
+test('setDailyCap enforces non-negative integer and acceptRisk for non-zero cap', () => {
+  const config = defaultDocument('config');
+  const now = '2026-11-30T00:00:00.000Z';
+  assert.deepEqual(setDailyCap(config, '0', false, now), { dailyCap: 0, riskAcceptedAt: null });
+  assert.throws(() => setDailyCap(config, '3', false, now), UserError);
+  assert.deepEqual(setDailyCap(config, '3', true, now), { dailyCap: 3, riskAcceptedAt: now });
+  for (const bad of ['-1', '2.5', 'abc', '']) {
+    assert.throws(() => setDailyCap(config, bad, true, now), UserError);
+  }
+  assert.deepEqual(setDailyCap(config, '1000', true, now), { dailyCap: 1000, riskAcceptedAt: now });
+});
+
+test('addToBlocklist and removeFromBlocklist normalize company names', () => {
+  const config = defaultDocument('config');
+  const addResult = addToBlocklist(config, ['Acme Corp', ' acme  corp ', 'Globex']);
+  assert.deepEqual(addResult.added, ['Acme Corp', 'Globex']);
+  assert.deepEqual(config.companyBlocklist, ['Acme Corp', 'Globex']);
+  const removeResult = removeFromBlocklist(config, ['ACME CORP']);
+  assert.deepEqual(removeResult.removed, ['Acme Corp']);
+  assert.deepEqual(config.companyBlocklist, ['Globex']);
+  assert.throws(() => addToBlocklist(config, ['']), UserError);
+});
+
+test('useOwnPdf and useAutoPdf validate and copy PDFs', (t) => {
+  const tmp = makeTmp(t);
+  const home = join(tmp, 'home');
+  initHome(home);
+  const ownPath = join(tmp, 'own.pdf');
+  const fakePath = join(tmp, 'fake.pdf');
+  writeFileSync(ownPath, '%PDF-1.7\n...');
+  writeFileSync(fakePath, 'hello');
+  const doc = defaultDocument('profiles');
+  upsertProfile(doc, validProfile());
+  const updated = useOwnPdf(home, doc, 'mobile', ownPath);
+  assert.deepEqual(updated.pdf, { autoGenerate: false, ownPdf: 'pdfs/mobile.pdf' });
+  const copiedPath = join(home, 'pdfs/mobile.pdf');
+  assert.equal(existsSync(copiedPath), true);
+  assert.equal(statSync(copiedPath).mode & 0o777, 0o600);
+  assert.throws(
+    () => useOwnPdf(home, doc, 'mobile', fakePath),
+    (err) => err instanceof UserError && err.message.includes('not a PDF'),
+  );
+  assert.throws(() => useOwnPdf(home, doc, 'mobile', join(tmp, 'missing.pdf')), UserError);
+  const autoProfile = useAutoPdf(doc, 'mobile');
+  assert.deepEqual(autoProfile.pdf, { autoGenerate: true, ownPdf: 'pdfs/mobile.pdf' });
+});
+
+test('recordConnector validates cvCount and stores timestamp', () => {
+  const config = defaultDocument('config');
+  const now = '2026-11-30T00:00:00.000Z';
+  assert.deepEqual(recordConnector(config, '3', now), { verifiedAt: now, cvCount: 3 });
+  assert.throws(() => recordConnector(config, undefined, now), UserError);
+  assert.throws(() => recordConnector(config, 'x', now), UserError);
+});
+
+test('parseAgentBrowserVersion and compareVersions', () => {
+  assert.equal(parseAgentBrowserVersion('agent-browser 0.38.1\n'), '0.38.1');
+  assert.equal(parseAgentBrowserVersion(''), null);
+  assert.equal(compareVersions('0.38.1', '0.38.1'), 0);
+  assert.equal(compareVersions('0.40.0', '0.38.1'), 1);
+  assert.equal(compareVersions('0.9.9', '0.38.1'), -1);
+});
+
+test('buildStatus computes missing checklist items and readiness', () => {
+  const home = '/tmp/cv-apply-home';
+  const config = defaultDocument('config');
+  const profiles = defaultDocument('profiles');
+  const initial = buildStatus({
+    home,
+    config,
+    profiles,
+    agentBrowserVersion: null,
+    browserProfileExists: false,
+    fileExists: () => false,
+  });
+  assert.equal(initial.configured, false);
+  assert.deepEqual(initial.missing, ['connector', 'agent-browser', 'linkedin-sign-in', 'search-profiles']);
+  assert.deepEqual(initial.verifyEachRun, ['connector', 'linkedin-session']);
+  assert.equal(initial.browser.profileDir, join(home, 'browser-profile'));
+
+  recordConnector(config, '2', '2026-11-30T00:00:00.000Z');
+  markSignedIn(config, '0.30.0', '2026-11-30T00:00:00.000Z');
+  const profile = upsertProfile(profiles, validProfile(), '2026-11-30T00:00:00.000Z');
+  profile.pdf = { autoGenerate: false, ownPdf: 'pdfs/mobile.pdf' };
+
+  const partial = buildStatus({
+    home,
+    config,
+    profiles,
+    agentBrowserVersion: '0.30.0',
+    browserProfileExists: true,
+    fileExists: () => false,
+  });
+  assert.deepEqual(partial.missing, ['agent-browser-upgrade', 'pdf:mobile']);
+
+  const ready = buildStatus({
+    home,
+    config,
+    profiles,
+    agentBrowserVersion: '0.38.1',
+    browserProfileExists: true,
+    fileExists: () => true,
+  });
+  assert.equal(ready.configured, true);
+  assert.deepEqual(ready.missing, []);
+});
+
+test('CLI status on non-existent home returns initialized false', (t) => {
+  const tmp = makeTmp(t);
+  const home = join(tmp, 'home');
+  const res = runCli(home, ['status']);
+  assert.equal(res.status, 0);
+  const out = JSON.parse(res.stdout);
+  assert.equal(out.initialized, false);
+  assert.deepEqual(out.missing, ['init']);
+});
+
+test('CLI init and status on fresh home', (t) => {
+  const tmp = makeTmp(t);
+  const home = join(tmp, 'home');
+  const initRes = runCli(home, ['init']);
+  assert.equal(initRes.status, 0);
+  const statusRes = runCli(home, ['status']);
+  assert.equal(statusRes.status, 0);
+  const out = JSON.parse(statusRes.stdout);
+  assert.equal(out.initialized, true);
+  assert.equal(out.configured, false);
+  assert.equal(out.agentBrowser.installed, false);
+  assert.ok(out.missing.includes('connector'));
+});
+
+test('CLI profile upsert and list', (t) => {
+  const tmp = makeTmp(t);
+  const home = join(tmp, 'home');
+  runCli(home, ['init']);
+  const upsertRes = runCli(home, ['profile', 'upsert'], JSON.stringify(validProfile()));
+  assert.equal(upsertRes.status, 0);
+  assert.equal(JSON.parse(upsertRes.stdout).id, 'mobile');
+  const listRes = runCli(home, ['profile', 'list']);
+  assert.equal(listRes.status, 0);
+  assert.equal(JSON.parse(listRes.stdout).length, 1);
+  const badRes = runCli(home, ['profile', 'upsert'], '{bad');
+  assert.equal(badRes.status, 2);
+  assert.ok(JSON.parse(badRes.stderr).error.includes('not valid JSON'));
+});
+
+test('CLI cap set requires --accept-risk above 0', (t) => {
+  const tmp = makeTmp(t);
+  const home = join(tmp, 'home');
+  runCli(home, ['init']);
+  const rejected = runCli(home, ['cap', 'set', '2']);
+  assert.equal(rejected.status, 2);
+  assert.ok(JSON.parse(rejected.stderr).error.includes('--accept-risk'));
+  const accepted = runCli(home, ['cap', 'set', '2', '--accept-risk']);
+  assert.equal(accepted.status, 0);
+  assert.equal(JSON.parse(accepted.stdout).dailyCap, 2);
+});
+
+test('CLI guard checks cookies without leaking value and handles checkpoint', (t) => {
+  const tmp = makeTmp(t);
+  const home = join(tmp, 'home');
+  const okRes = runCli(
+    home,
+    ['guard', '--url', 'https://www.linkedin.com/feed/', '--title', 'Feed | LinkedIn', '--cookies-stdin'],
+    JSON.stringify([{ name: 'li_at', value: 'secret-value', domain: '.linkedin.com' }]),
+  );
+  assert.equal(okRes.status, 0);
+  assert.equal(okRes.stdout.includes('secret-value'), false);
+  const okOut = JSON.parse(okRes.stdout);
+  assert.equal(okOut.state, 'ok');
+  assert.equal(okOut.sessionCookie, true);
+
+  const emptyRes = runCli(
+    home,
+    ['guard', '--url', 'https://www.linkedin.com/feed/', '--title', 'Feed | LinkedIn', '--cookies-stdin'],
+    '[]',
+  );
+  assert.equal(emptyRes.status, 3);
+  assert.equal(JSON.parse(emptyRes.stdout).state, 'unknown');
+
+  const checkpointRes = runCli(home, ['guard', '--url', 'https://www.linkedin.com/checkpoint/challenge/x']);
+  assert.equal(checkpointRes.status, 3);
+  assert.equal(JSON.parse(checkpointRes.stdout).state, 'checkpoint');
+});
+
+test('CLI concurrency preserves all blocklist updates and cap changes', async (t) => {
+  const tmp = makeTmp(t);
+  const home = join(tmp, 'home');
+  runCli(home, ['init']);
+  const firstBatch = await Promise.all(
+    Array.from({ length: 8 }, (_, idx) => spawnCli(home, ['blocklist', 'add', `Company${idx}`])),
+  );
+  for (const res of firstBatch) {
+    assert.equal(res.status, 0);
+  }
+  const listRes = runCli(home, ['blocklist', 'list']);
+  assert.equal(listRes.status, 0);
+  assert.equal(JSON.parse(listRes.stdout).length, 8);
+  assert.equal(existsSync(join(home, '.lock')), false);
+
+  const setFive = runCli(home, ['cap', 'set', '5', '--accept-risk']);
+  assert.equal(setFive.status, 0);
+
+  const secondBatch = await Promise.all([
+    spawnCli(home, ['cap', 'set', '0']),
+    ...Array.from({ length: 4 }, (_, idx) => spawnCli(home, ['blocklist', 'add', `Company${idx + 8}`])),
+  ]);
+  for (const res of secondBatch) {
+    assert.equal(res.status, 0);
+  }
+  const finalConfig = readDocument(home, 'config');
+  assert.equal(finalConfig.autoSubmit.dailyCap, 0);
+  assert.equal(finalConfig.companyBlocklist.length, 12);
+});
+
+test('CLI unknown command exits 2 with usage error', (t) => {
+  const tmp = makeTmp(t);
+  const home = join(tmp, 'home');
+  const res = runCli(home, ['frobnicate']);
+  assert.equal(res.status, 2);
+  assert.ok(JSON.parse(res.stderr).error.startsWith('Usage: cv-apply'));
+});
