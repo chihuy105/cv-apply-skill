@@ -194,6 +194,26 @@ test('discover completes across profiles, merges jobs, skips blocklisted, paces 
   assert.equal(rawJson.includes('SECRET-LI-AT'), false);
 });
 
+test('discover sends a location geoId while keeping the run summary location name', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  updateDocument(home, 'profiles', (doc) => {
+    doc.profiles[0].search.locations = [{ name: 'Singapore', geoId: '102454443' }];
+  });
+  const { factory, calls } = makeFakeBrowser();
+  const { summary, exitCode } = await discover({
+    home,
+    agentBrowserVersion: MIN_AGENT_BROWSER,
+    browserFactory: factory,
+    sleep: async () => {},
+    random: () => 0.5,
+    clock: () => new Date(FIXED_TIME),
+  });
+  assert.equal(exitCode, 0);
+  const opened = calls.find((item) => item.method === 'open');
+  assert.equal(new URL(opened.url).searchParams.get('geoId'), '102454443');
+  assert.equal(summary.profiles[0].searches[0].location, 'Singapore');
+});
+
 test('discover with pages: 2 stops paging a location when page 0 has fewer than 25 cards', async (t) => {
   const home = setupHome(t, { withLeader: false });
   const { factory, calls } = makeFakeBrowser();

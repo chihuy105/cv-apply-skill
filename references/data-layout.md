@@ -57,7 +57,7 @@ A change that breaks a format raises the version and ships a migration.
       "cvTitle": "Mobile CV",
       "search": {
         "keywords": ["Flutter", "iOS"],
-        "locations": ["Remote"],
+        "locations": [{ "name": "Vietnam", "geoId": "104195383" }],
         "workTypes": ["remote"],
         "seniority": ["mid-senior"],
         "postedWithin": "week",
@@ -73,7 +73,8 @@ A change that breaks a format raises the version and ships a migration.
 
 - `id`: the slug of the name, unique; `cvId` is unique too, so each category CV has exactly one profile.
 - `name` up to 60 characters, `description` up to 500.
-- `search.keywords` and `search.locations`: 1 to 10 entries each.
+- `search.keywords`: 1 to 10 entries.
+- `search.locations`: 1 to 10 entries, each `{ name, geoId }` where `name` is the place as LinkedIn names it and `geoId` is LinkedIn's numeric location id or null; a plain string from an older file is read as a name with no geoId.
 - `search.workTypes`: any of `onsite`, `hybrid`, `remote`; empty means any.
 - `search.seniority`: any of `internship`, `entry`, `associate`, `mid-senior`, `director`, `executive` (LinkedIn experience levels); empty means any.
 - `search.postedWithin`: `day`, `week` or `month`.

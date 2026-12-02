@@ -46,6 +46,7 @@ Exit 1 is an unexpected error: show it and stop.
 | `guard --url <url> --title <title> --cookies-stdin` | Classifies the current LinkedIn page; reads `agent-browser --session cv-apply --profile "<dir>" --json cookies` (with the same launch flags as the open that loaded the page) on stdin and prints only whether a session cookie exists. |
 | `cap set <n> [--accept-risk]` | Sets the daily auto-submit cap (0 or more, default 0); above 0 needs `--accept-risk`. |
 | `profile upsert` | Adds or replaces one search profile, read as JSON on stdin. |
+| `profile from-url` | Reads one LinkedIn job search URL on stdin and prints its keywords, location (name and geoId) and filters as JSON; writes nothing. |
 | `profile remove <id>` / `profile list` | Removes one search profile / lists them. |
 | `pdf auto <id>` / `pdf own <id> <path>` | Per profile: let cv-apply generate the CV PDF from CVBuilderKit, or copy the user's own PDF. |
 | `blocklist add\|remove <company>...` / `blocklist list` | The shared list of companies never to apply to. |

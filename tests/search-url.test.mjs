@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { buildSearchUrl, buildSearchUrls, keywordQuery } from '../scripts/lib/search-url.mjs';
+import { buildSearchUrl, buildSearchUrls, keywordQuery, parseSearchUrl } from '../scripts/lib/search-url.mjs';
+import { UserError } from '../scripts/lib/store.mjs';
 
 test('buildSearchUrls expands locations and pages in order with expected parameters', () => {
   const profile = {
@@ -14,6 +15,7 @@ test('buildSearchUrls expands locations and pages in order with expected paramet
   };
   const targets = buildSearchUrls(profile, { pages: 2 });
   assert.equal(targets.length, 4);
+  assert.equal(targets[0].geoId, null);
   assert.deepEqual(
     targets.map(({ location, page }) => ({ location, page })),
     [
@@ -60,6 +62,77 @@ test('buildSearchUrl joins multiple workTypes and seniority codes', () => {
   );
   assert.equal(url.searchParams.get('f_WT'), '1,3');
   assert.equal(url.searchParams.get('f_E'), '2,5');
+});
+
+test('buildSearchUrl includes a location geoId after keywords and keeps string locations compatible', () => {
+  const search = { keywords: ['Flutter'], workTypes: [], seniority: [], postedWithin: 'week' };
+  const withGeo = buildSearchUrl(search, { name: 'Vietnam', geoId: '104195383' });
+  assert.deepEqual([...new URL(withGeo).searchParams.keys()].slice(0, 4), ['keywords', 'geoId', 'location', 'f_TPR']);
+  assert.equal(new URL(withGeo).searchParams.get('geoId'), '104195383');
+  const withoutGeo = new URL(buildSearchUrl(search, 'Vietnam'));
+  assert.equal(withoutGeo.searchParams.has('geoId'), false);
+});
+
+test('buildSearchUrls keeps the location name and geoId in each target', () => {
+  const targets = buildSearchUrls({
+    search: { keywords: ['Flutter'], locations: [{ name: 'Vietnam', geoId: '104195383' }], postedWithin: 'week' },
+  });
+  assert.deepEqual({ location: targets[0].location, geoId: targets[0].geoId }, { location: 'Vietnam', geoId: '104195383' });
+});
+
+test('parseSearchUrl maps LinkedIn search terms and filters', () => {
+  assert.deepEqual(
+    parseSearchUrl('https://www.linkedin.com/jobs/search/?keywords=Flutter%20OR%20%22iOS%20developer%22&geoId=104195383&location=Vietnam&f_TPR=r604800&f_WT=2%2C3&f_E=4&sortBy=DD&f_AL=true'),
+    {
+      keywords: ['Flutter', 'iOS developer'],
+      location: { name: 'Vietnam', geoId: '104195383' },
+      workTypes: ['remote', 'hybrid'],
+      seniority: ['mid-senior'],
+      postedWithin: 'week',
+      ignored: ['f_AL'],
+    },
+  );
+});
+
+test('parseSearchUrl accepts redirected result URLs and missing location names', () => {
+  assert.deepEqual(
+    parseSearchUrl('https://www.linkedin.com/jobs/search-results/?currentJobId=4488625975&keywords=%22Flutter%22&f_TPR=r2592000'),
+    {
+      keywords: ['Flutter'],
+      location: { name: null, geoId: null },
+      workTypes: [],
+      seniority: [],
+      postedWithin: 'month',
+      ignored: [],
+    },
+  );
+  assert.deepEqual(
+    parseSearchUrl('https://www.linkedin.com/jobs/search-results/?keywords=Flutter&geoId=104195383').location,
+    { name: null, geoId: '104195383' },
+  );
+  assert.equal(parseSearchUrl('https://www.linkedin.com/jobs/search/?geoId=12ab').location.geoId, null);
+});
+
+test('parseSearchUrl round trips supported search filters', () => {
+  const search = { keywords: ['Flutter', 'iOS developer'], workTypes: ['remote', 'hybrid'], seniority: ['mid-senior'], postedWithin: 'week' };
+  const parsed = parseSearchUrl(buildSearchUrl(search, { name: 'Ho Chi Minh City', geoId: '102267004' }));
+  assert.deepEqual(parsed.keywords, search.keywords);
+  assert.deepEqual(parsed.location, { name: 'Ho Chi Minh City', geoId: '102267004' });
+  assert.deepEqual(parsed.workTypes, search.workTypes);
+  assert.deepEqual(parsed.seniority, search.seniority);
+  assert.equal(parsed.postedWithin, search.postedWithin);
+});
+
+test('parseSearchUrl rejects non-LinkedIn job search URLs', () => {
+  for (const raw of [
+    'not a url',
+    'http://www.linkedin.com/jobs/search/?keywords=x',
+    'https://evil.example/jobs/search/?keywords=x',
+    'https://www.linkedin.com.evil.example/jobs/search/',
+    'https://www.linkedin.com/feed/',
+  ]) {
+    assert.throws(() => parseSearchUrl(raw), UserError);
+  }
 });
 
 test('buildSearchUrl omits empty workTypes and seniority and maps postedWithin codes', () => {

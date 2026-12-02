@@ -50,6 +50,28 @@ function textList(value, label, maxItems, maxLength) {
   return out;
 }
 
+function locationList(value) {
+  const list = value === undefined || value === null ? [] : value;
+  if (!Array.isArray(list)) throw new UserError('search.locations must be a list.');
+  const out = [];
+  const seen = new Set();
+  for (const item of list) {
+    const entry = typeof item === 'string' ? { name: item, geoId: null } : item;
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw new UserError('Each search.locations entry must be a place name or an object with name and geoId.');
+    const name = text(entry.name, 'Each search.locations name', 100);
+    const raw = entry.geoId === undefined || entry.geoId === null ? null : String(entry.geoId).trim();
+    if (raw !== null && !/^\d{1,15}$/.test(raw)) throw new UserError(`search.locations geoId for "${name}" must be digits only, as in LinkedIn's geoId URL parameter.`);
+    const key = name.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push({ name, geoId: raw });
+    }
+  }
+  if (out.length === 0) throw new UserError('search.locations needs at least one entry.');
+  if (out.length > 10) throw new UserError('search.locations allows at most 10 entries.');
+  return out;
+}
+
 function enumList(value, label, allowed) {
   const list = value === undefined || value === null ? [] : value;
   if (!Array.isArray(list)) throw new UserError(`${label} must be a list.`);
@@ -100,7 +122,7 @@ export function upsertProfile(doc, input, now = new Date().toISOString()) {
     cvTitle,
     search: {
       keywords: textList(search.keywords, 'search.keywords', 10, 100),
-      locations: textList(search.locations, 'search.locations', 10, 100),
+      locations: locationList(search.locations),
       workTypes: enumList(search.workTypes, 'search.workTypes', WORK_TYPES),
       seniority: enumList(search.seniority, 'search.seniority', SENIORITY),
       postedWithin,

@@ -23,7 +23,7 @@ Then run:
 - `--pages <n>` reads up to n result pages of 25 jobs per location, 1 to 5, default 1. Results are sorted newest first, so page 1 is usually enough for a daily run, and more pages mean more automated page loads on the account.
 - `--headed` shows the browser window.
 
-Each profile runs one search per location, with all its keywords joined by OR and its posted-within, work-type and seniority filters; the minimum salary is not sent to LinkedIn.
+Each profile runs one search per location, sending the location's `geoId` when it has one, with all its keywords joined by OR and its posted-within, work-type and seniority filters; the minimum salary is not sent to LinkedIn.
 Pages load 3 to 7 seconds apart, so a run with several profiles and locations takes a few minutes.
 The CLI checks the session on every page right after it opens, after it settles and after the cards are read, the same way `guard` does; the cookies never leave the CLI.
 Only one discovery run can work at a time.
@@ -34,7 +34,7 @@ The command prints the run summary as JSON and writes the same summary to `runs/
 
 - Exit 0, `outcome: "completed"`: summarise each profile in one plain sentence: pages read, jobs found, new, already known, skipped as blocklisted. Then list the new jobs from `newJobs` as title, company, location and link; when there are more than 15, list the first 15 and say the rest are in `jobs.json` and the run summary.
 - Exit 3, `outcome: "stopped"`: LinkedIn showed a sign-in wall, a checkpoint, a captcha or a session that could not be confirmed. Tell the user `stop.state` and `stop.reason`, and that jobs read before the stop were saved. For `signed-out`, offer setup step 3. For `checkpoint` or `captcha`, the user clears it themselves in a visible window (`agent-browser --session cv-apply --profile "<browser.profileDir from status>" --headed open https://www.linkedin.com/feed/`), closes it with `agent-browser --session cv-apply --profile "<browser.profileDir from status>" --headed close`, and then you may run discovery again. Never try to get past it yourself (hard rule 7).
-- Exit 4, `outcome: "layout-unrecognised"`: some result pages could not be used because they had no job cards the CLI could read and no "no results" notice, or because LinkedIn searched a different place than the profile asked (`locationShown` is set). Jobs from the other pages were saved. Tell the user the skill may need an update for a LinkedIn change, and name the searches whose `recognised` is false (including the place LinkedIn used when `locationShown` is set).
+- Exit 4, `outcome: "layout-unrecognised"`: some result pages could not be used because they had no job cards the CLI could read and no "no results" notice, or because LinkedIn searched a different place than the profile asked (`locationShown` is set). Jobs from the other pages were saved. Tell the user the skill may need an update for a LinkedIn change, and name the searches whose `recognised` is false (including the place LinkedIn used when `locationShown` is set). When `locationShown` is set for a location without a `geoId`, offer to add one from a pasted search URL (setup step 5).
 - Exit 1, `outcome: "failed"`: a browser command failed or timed out. Show `error`, say jobs read before it were saved, and stop.
 - Exit 2: a setup or usage problem; tell the user what the message says.
 
@@ -65,6 +65,7 @@ A job whose card had not rendered when the page was read counts as `incomplete` 
 
 A read-only live check on 2026-11-30 found LinkedIn redirecting `/jobs/search/` to `/jobs/search-results/`, whose cards and "No results found" notice the parser now reads.
 On that page LinkedIn dropped `location` and `sortBy` and searched the account's default location, which discover now detects and does not save.
+Whether LinkedIn's new search page honours `geoId` has not been checked live yet.
 The `f_WT`, `f_E` and `start` filters are not verified yet.
 When results look wrong (filters ignored, companies missing, every page `recognised: false`), tell the user this part is not verified yet and suggest reporting it on the skill's repository.
 

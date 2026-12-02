@@ -19,6 +19,7 @@ import {
 } from './lib/settings.mjs';
 import { classifyLinkedInPage, hasSessionCookie } from './lib/linkedin-guard.mjs';
 import { createAgentBrowser, discover } from './lib/discover.mjs';
+import { parseSearchUrl } from './lib/search-url.mjs';
 
 const USAGE = `Usage: cv-apply <command>
   init
@@ -29,6 +30,7 @@ const USAGE = `Usage: cv-apply <command>
   discover [--profile <id>]... [--pages <1-5>] [--headed]
   cap set <n> [--accept-risk]
   profile upsert              (one profile as JSON on stdin)
+  profile from-url            (one LinkedIn job search URL on stdin)
   profile remove <id>
   profile list
   pdf auto <profileId>
@@ -156,6 +158,10 @@ async function run(argv) {
       if (sub === 'upsert' && rest.length === 0) {
         const input = parseJson(readStdin(), 'The profile input');
         print(updateDocument(home, 'profiles', (doc) => upsertProfile(doc, input)));
+        return 0;
+      }
+      if (sub === 'from-url' && rest.length === 0) {
+        print(parseSearchUrl(readStdin()));
         return 0;
       }
       if (sub === 'remove' && rest.length === 1) {
