@@ -20,7 +20,7 @@ Look for a tool whose name ends in `list_cvs` from the CVBuilderKit MCP server; 
 
       claude mcp add --transport http --scope user cvbuilderkit https://api.cvbuilderkit.com/mcp
 
-  - Claude desktop app or claude.ai: the CVBuilderKit connector added in claude.ai settings (Settings, Connectors) works too.
+  - Claude desktop app or claude.ai: the CVBuilderKit connector added in claude.ai under Customize, Connectors (+ Add, Add custom connector) works too, and Claude Code signed in with the same Claude account sees it.
   - Codex: in the Codex or ChatGPT desktop app, open Settings, MCP servers, Add server, name it `cvbuilderkit`, choose Streamable HTTP, enter `https://api.cvbuilderkit.com/mcp`, save, select Restart, then Authenticate. In a terminal the same is `codex mcp add cvbuilderkit --url https://api.cvbuilderkit.com/mcp` followed by `codex mcp login cvbuilderkit`. The app, the CLI and the IDE extension share this setting.
 - The call fails with a sign-in or permission error: ask the user to sign in again (Claude Code: `/mcp`; Codex: Authenticate in the app's MCP servers settings, or `codex mcp login cvbuilderkit`), then stop.
 - It returns zero CVs: tell the user to create one CV per job category at https://cvbuilderkit.com first (typically 2 to 4, for example Mobile, Full Stack, AI Engineer, Leader), then stop.
