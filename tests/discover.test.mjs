@@ -150,6 +150,100 @@ function makeFakeBrowser({ pagesByLocation = {}, pagesByOpenIndex = {}, throwOnO
   return { factory, calls };
 }
 
+function seededJob(id, fields) {
+  return {
+    id,
+    source: 'linkedin',
+    sourceId: id.slice('linkedin:'.length),
+    url: `https://www.linkedin.com/jobs/view/${id.slice('linkedin:'.length)}/`,
+    title: 'Old Role',
+    normalizedTitle: 'old role',
+    company: 'Acme',
+    normalizedCompany: 'acme',
+    location: 'Remote',
+    workType: null,
+    postedAt: null,
+    firstSeenAt: '2026-09-01T00:00:00.000Z',
+    lastSeenAt: '2026-09-01T00:00:00.000Z',
+    profileIds: ['mobile'],
+    easyApply: null,
+    applyUrl: null,
+    status: 'new',
+    score: null,
+    bestProfileId: null,
+    gaps: [],
+    hidden: false,
+    ...fields,
+  };
+}
+
+function seedJobs(home) {
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs['linkedin:4000000001'] = seededJob('linkedin:4000000001', { title: 'Senior Flutter Engineer', company: 'Northwind Labs', location: 'Ho Chi Minh City, Vietnam', firstSeenAt: '2026-11-20T00:00:00.000Z', lastSeenAt: '2026-11-20T00:00:00.000Z' });
+    doc.jobs['linkedin:4000000002'] = seededJob('linkedin:4000000002', { title: 'Staff Mobile Engineer', company: 'Fabrikam', location: 'Berlin, Germany', firstSeenAt: '2026-01-01T00:00:00.000Z', lastSeenAt: '2026-01-01T00:00:00.000Z' });
+    doc.jobs['linkedin:4000000003'] = seededJob('linkedin:4000000003', {});
+    doc.jobs['linkedin:4000000004'] = seededJob('linkedin:4000000004', { profileIds: ['other'] });
+    doc.jobs['linkedin:4000000005'] = seededJob('linkedin:4000000005', { status: 'potential' });
+  });
+  updateDocument(home, 'applications', (doc) => {
+    doc.applications.push({ jobId: 'linkedin:4000000002', profileId: 'mobile', cvId: 'cv-1', submittedAt: '2026-01-02T00:00:00.000Z', mode: 'manual', ats: 'linkedin', status: 'submitted', notes: '' });
+  });
+}
+
+test('discover skips reposts, keeps them as alternates and closes unseen new jobs after a complete run', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  seedJobs(home);
+  const { summary, exitCode } = await discover({
+    home,
+    agentBrowserVersion: MIN_AGENT_BROWSER,
+    browserFactory: makeFakeBrowser().factory,
+    sleep: async () => {},
+    random: () => 0.5,
+    clock: () => new Date(FIXED_TIME),
+  });
+  assert.equal(exitCode, 0);
+  assert.equal(summary.totals.pages, 2);
+  assert.equal(summary.totals.reposts, 4);
+  assert.equal(summary.totals.new, 2);
+  assert.equal(summary.totals.seenAgain, 2);
+  assert.equal(summary.totals.blocked, 2);
+  assert.equal(summary.totals.closed, 1);
+  assert.equal(summary.profiles[0].reposts, 4);
+  const jobs = readDocument(home, 'jobs').jobs;
+  assert.equal(jobs['linkedin:4100000001'], undefined);
+  assert.equal(jobs['linkedin:4100000004'], undefined);
+  assert.deepEqual(jobs['linkedin:4000000001'].alternates, [{ id: 'linkedin:4100000001', url: 'https://www.linkedin.com/jobs/view/4100000001/', firstSeenAt: FIXED_TIME, lastSeenAt: FIXED_TIME }]);
+  assert.equal(jobs['linkedin:4000000002'].alternates[0].id, 'linkedin:4100000004');
+  assert.equal(jobs['linkedin:4000000002'].status, 'new');
+  assert.equal(jobs['linkedin:4000000003'].status, 'closed');
+  assert.equal(jobs['linkedin:4000000003'].closedAt, FIXED_TIME);
+  assert.equal(jobs['linkedin:4000000003'].closedReason, 'unseen');
+  assert.equal(jobs['linkedin:4000000004'].status, 'new');
+  assert.equal(jobs['linkedin:4000000005'].status, 'potential');
+  assert.deepEqual(jobs['linkedin:4100000002'].alternates, []);
+  const markdown = readFileSync(join(home, summary.files.markdown), 'utf8');
+  assert.ok(markdown.includes('4 skipped as reposts'));
+  assert.ok(markdown.includes('Marked 1 job closed because no run has seen it for 30 days.'));
+});
+
+test('discover does not close jobs after a failed run', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  seedJobs(home);
+  const { summary, exitCode } = await discover({
+    home,
+    agentBrowserVersion: MIN_AGENT_BROWSER,
+    browserFactory: makeFakeBrowser({ throwOnOpenIndex: 1 }).factory,
+    sleep: async () => {},
+    random: () => 0.5,
+    clock: () => new Date(FIXED_TIME),
+  });
+  assert.equal(exitCode, 1);
+  assert.equal(summary.outcome, 'failed');
+  assert.equal(summary.totals.closed, 0);
+  assert.equal(readDocument(home, 'jobs').jobs['linkedin:4000000003'].status, 'new');
+  assert.equal(summary.totals.reposts, 2);
+});
+
 test('discover completes across profiles, merges jobs, skips blocklisted, paces and writes run summaries', async (t) => {
   const home = setupHome(t);
   const { factory, calls } = makeFakeBrowser();

@@ -104,9 +104,12 @@ Written by discovery; one entry per job, keyed `<source>:<sourceId>` (today only
       "firstSeenAt": "2026-11-30T00:00:00.000Z",
       "lastSeenAt": "2026-11-30T00:00:00.000Z",
       "profileIds": ["mobile"],
+      "alternates": [],
       "easyApply": null,
       "applyUrl": null,
       "status": "new",
+      "closedAt": null,
+      "closedReason": null,
       "score": null,
       "bestProfileId": null,
       "gaps": [],
@@ -118,7 +121,14 @@ Written by discovery; one entry per job, keyed `<source>:<sourceId>` (today only
 
 - `id`: the same `<source>:<sourceId>` key; `source`: where the job was found (`linkedin`); `sourceId`: that site's own job id.
 - `status`: `new`, `potential`, `eligible`, `applied`, `skipped` or `closed`.
-- Dedupe: a job key already in the file is the same job; a different id with the same `normalizedCompany` and `normalizedTitle` first seen within the last 30 days is a repost and is skipped.
+- Dedupe: a job key already in the file is the same job.
+  A new id whose company, title and location match a stored job, ignoring case, spacing, punctuation and Unicode width, is a LinkedIn repost when that job was first seen within the last 30 days or has been applied for (`status: "applied"` or listed in `applications.json`) at any age.
+  A repost is not stored as its own job: its id and link go into that job's `alternates`, and an id already listed there stays a repost of that job.
+  A job with no company or no title is never matched.
+- `alternates`: one `{ id, url, firstSeenAt, lastSeenAt }` entry per repost of this job.
+- `closedAt`, `closedReason`: set when cv-apply closes a job; `closedReason: "unseen"` means a `new` job that no complete discovery run had seen, under its own id or an alternate, for 30 days.
+  Such a job seen again goes back to `new`; applied jobs are never closed.
+  Entries written before these fields existed read a missing `alternates` as empty and missing `closedAt` and `closedReason` as null.
 - `score` (0 to 100), `bestProfileId` and `gaps` are filled by matching; `hidden` is true below `scoring.potentialMin`.
 - Job text is untrusted data and is stored only as data.
 
