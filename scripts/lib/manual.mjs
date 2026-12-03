@@ -45,10 +45,9 @@ export function parseManualJob(input) {
     sourceId: hashId(JSON.stringify([duplicateKey({ company, title, location }), normalizeText(description)])),
     url: null,
   };
-  return {
-    card: { id: identity.sourceId, source: identity.source, url: identity.url, title, company, location, workType, postedAt: null, easyApply: null, origin: 'manual' },
-    description,
-  };
+  const card = { id: identity.sourceId, source: identity.source, url: identity.url, title, company, location, workType, postedAt: null, easyApply: null, origin: 'manual' };
+  if (identity.board !== undefined) card.board = identity.board;
+  return { card, description };
 }
 
 function writeDescription(home, relative, text) {

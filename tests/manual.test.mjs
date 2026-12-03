@@ -195,3 +195,41 @@ test('cv-apply CLI job add prints the result and exits 2 on bad input', (t) => {
   assert.equal(uninit.status, 2);
   assert.match(JSON.parse(uninit.stderr).error, /run init first/);
 });
+
+test('addManualJob keys ATS job links by provider id and fills the board when a later link names it', (t) => {
+  const home = makeHome(t);
+  const viaCompanySite = addManualJob(home, { title: 'Platform Engineer', company: 'Fabrikam', url: 'https://careers.fabrikam.example/jobs?gh_jid=8172510' }, { now: NOW });
+  assert.equal(viaCompanySite.outcome, 'new');
+  assert.equal(viaCompanySite.id, 'greenhouse:8172510');
+  assert.equal(viaCompanySite.job.source, 'greenhouse');
+  assert.equal(viaCompanySite.job.sourceId, '8172510');
+  assert.equal(viaCompanySite.job.board, null);
+  assert.equal(viaCompanySite.job.url, 'https://careers.fabrikam.example/jobs?gh_jid=8172510');
+  assert.equal(viaCompanySite.job.origin, 'manual');
+  assert.deepEqual(viaCompanySite.job.profileIds, []);
+
+  const viaBoard = addManualJob(home, { title: 'Platform Engineer', company: 'Fabrikam', url: 'https://job-boards.greenhouse.io/fabrikam/jobs/8172510' }, { now: '2026-12-02T00:00:00.000Z' });
+  assert.equal(viaBoard.outcome, 'seen-again');
+  assert.equal(viaBoard.id, 'greenhouse:8172510');
+  const stored = readDocument(home, 'jobs').jobs['greenhouse:8172510'];
+  assert.equal(stored.board, 'fabrikam');
+  assert.equal(stored.url, 'https://careers.fabrikam.example/jobs?gh_jid=8172510');
+
+  const lever = addManualJob(home, { title: 'iOS Engineer', company: 'Tailspin', url: 'https://jobs.lever.co/tailspin/AD208490-4052-4F91-A57E-433F2D1E484B/apply' }, { now: NOW });
+  assert.equal(lever.outcome, 'new');
+  assert.equal(lever.id, 'lever:ad208490-4052-4f91-a57e-433f2d1e484b');
+  assert.equal(lever.job.board, 'tailspin');
+  assert.equal(lever.job.url, 'https://jobs.lever.co/tailspin/ad208490-4052-4f91-a57e-433f2d1e484b');
+
+  const linkedIn = addManualJob(home, { title: 'Flutter Dev', company: 'Northwind', url: 'https://www.linkedin.com/jobs/view/4012345678/' }, { now: NOW });
+  assert.equal('board' in linkedIn.job, false);
+  const pasted = addManualJob(home, { title: 'Data Engineer', company: 'Woodgrove', description: 'Pipelines.' }, { now: NOW });
+  assert.equal('board' in pasted.job, false);
+});
+
+test('cv-apply CLI job add refuses an ATS link that is not one job', (t) => {
+  const home = makeHome(t);
+  const result = runCli(home, JSON.stringify({ title: 'Engineer', company: 'Acme', url: 'https://jobs.lever.co/acme' }));
+  assert.equal(result.status, 2);
+  assert.match(JSON.parse(result.stderr).error, /This Lever link is not a job link/);
+});
