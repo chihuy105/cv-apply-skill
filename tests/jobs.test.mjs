@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { formatRunMarkdown, locationHonoured, mergeJobs, normalizeTitle, parseSearchResults, placeMatches } from '../scripts/lib/jobs.mjs';
+import { formatRunMarkdown, jobKey, locationHonoured, mergeJobs, normalizeTitle, parseSearchResults, placeMatches } from '../scripts/lib/jobs.mjs';
 
 const fixture = readFileSync(new URL('./fixtures/linkedin-search-cards.html', import.meta.url), 'utf8');
 const liveFixture = readFileSync(new URL('./fixtures/linkedin-search-results-live.html', import.meta.url), 'utf8');
@@ -18,6 +18,7 @@ test('parseSearchResults extracts cards and incomplete ids from synthetic fixtur
 
   assert.deepEqual(parsed.cards[0], {
     id: '4100000001',
+    source: 'linkedin',
     url: 'https://www.linkedin.com/jobs/view/4100000001/',
     title: 'Senior Flutter Engineer',
     company: 'Northwind Labs',
@@ -29,6 +30,7 @@ test('parseSearchResults extracts cards and incomplete ids from synthetic fixtur
 
   assert.deepEqual(parsed.cards[1], {
     id: '4100000002',
+    source: 'linkedin',
     url: 'https://www.linkedin.com/jobs/view/4100000002/',
     title: 'React Native Developer \u2013 Payments',
     company: 'Smith & Kline Digital',
@@ -91,13 +93,15 @@ test('mergeJobs inserts new jobs, skips blocklisted companies and updates existi
     { now: firstNow, blocklist: ['  contoso   LTD '] },
   );
 
-  assert.equal(doc.jobs['4100000003'], undefined);
+  assert.equal(doc.jobs['linkedin:4100000003'], undefined);
   assert.deepEqual(
-    result.outcomes.find((item) => item.id === '4100000003'),
-    { profileId: 'mobile', id: '4100000003', outcome: 'blocked' },
+    result.outcomes.find((item) => item.id === 'linkedin:4100000003'),
+    { profileId: 'mobile', id: 'linkedin:4100000003', outcome: 'blocked' },
   );
-  assert.deepEqual(doc.jobs['4100000001'], {
-    id: '4100000001',
+  assert.deepEqual(doc.jobs['linkedin:4100000001'], {
+    id: 'linkedin:4100000001',
+    source: 'linkedin',
+    sourceId: '4100000001',
     url: 'https://www.linkedin.com/jobs/view/4100000001/',
     title: 'Senior Flutter Engineer',
     normalizedTitle: 'senior flutter engineer',
@@ -118,18 +122,24 @@ test('mergeJobs inserts new jobs, skips blocklisted companies and updates existi
     hidden: false,
   });
   assert.equal(result.newJobs.length, 4);
+  assert.deepEqual(result.newJobs.map(({ id }) => id), [
+    'linkedin:4100000001',
+    'linkedin:4100000002',
+    'linkedin:4100000004',
+    'linkedin:4100000006',
+  ]);
 
-  doc.jobs['4100000001'].status = 'potential';
-  doc.jobs['4100000001'].postedAt = null;
+  doc.jobs['linkedin:4100000001'].status = 'potential';
+  doc.jobs['linkedin:4100000001'].postedAt = null;
   const secondNow = '2026-12-01T00:00:00.000Z';
   const second = mergeJobs(doc, [{ profileId: 'leader', card: cards[0] }], { now: secondNow });
 
-  assert.equal(doc.jobs['4100000001'].firstSeenAt, firstNow);
-  assert.equal(doc.jobs['4100000001'].lastSeenAt, secondNow);
-  assert.deepEqual(doc.jobs['4100000001'].profileIds, ['mobile', 'leader']);
-  assert.equal(doc.jobs['4100000001'].status, 'potential');
-  assert.equal(doc.jobs['4100000001'].postedAt, '2026-11-28');
-  assert.deepEqual(second.outcomes, [{ profileId: 'leader', id: '4100000001', outcome: 'seen-again' }]);
+  assert.equal(doc.jobs['linkedin:4100000001'].firstSeenAt, firstNow);
+  assert.equal(doc.jobs['linkedin:4100000001'].lastSeenAt, secondNow);
+  assert.deepEqual(doc.jobs['linkedin:4100000001'].profileIds, ['mobile', 'leader']);
+  assert.equal(doc.jobs['linkedin:4100000001'].status, 'potential');
+  assert.equal(doc.jobs['linkedin:4100000001'].postedAt, '2026-11-28');
+  assert.deepEqual(second.outcomes, [{ profileId: 'leader', id: 'linkedin:4100000001', outcome: 'seen-again' }]);
   assert.deepEqual(second.newJobs, []);
 });
 
@@ -145,10 +155,10 @@ test('mergeJobs deduplicates the same card found by two profiles in one call', (
     { now: '2026-11-30T00:00:00.000Z' },
   );
   assert.equal(Object.keys(doc.jobs).length, 1);
-  assert.deepEqual(doc.jobs['4100000001'].profileIds, ['mobile', 'leader']);
+  assert.deepEqual(doc.jobs['linkedin:4100000001'].profileIds, ['mobile', 'leader']);
   assert.deepEqual(result.outcomes, [
-    { profileId: 'mobile', id: '4100000001', outcome: 'new' },
-    { profileId: 'leader', id: '4100000001', outcome: 'seen-again' },
+    { profileId: 'mobile', id: 'linkedin:4100000001', outcome: 'new' },
+    { profileId: 'leader', id: 'linkedin:4100000001', outcome: 'seen-again' },
   ]);
   assert.equal(result.newJobs.length, 1);
   assert.deepEqual(result.newJobs[0].profileIds, ['mobile', 'leader']);
@@ -174,7 +184,7 @@ test('formatRunMarkdown renders stopped outcome and new jobs list', () => {
     ],
     newJobs: [
       {
-        id: '4100000001',
+        id: 'linkedin:4100000001',
         title: 'Senior Flutter Engineer',
         company: 'Northwind Labs',
         location: 'Ho Chi Minh City, Vietnam',
@@ -193,31 +203,47 @@ test('parseSearchResults extracts cards from live search-results fixture', () =>
   assert.deepEqual(parsed.incomplete, []);
   assert.equal(parsed.emptyMarker, false);
   assert.deepEqual(
-    parsed.cards.map(({ id, title, company, location, workType }) => ({ id, title, company, location, workType })),
+    parsed.cards.map(({ id, source, title, company, location, workType }) => ({ id, source, title, company, location, workType })),
     [
-      { id: '4488625975', title: 'Sr. Flutter Engineer', company: 'Telna', location: 'Ontario, Canada', workType: 'hybrid' },
+      { id: '4488625975', source: 'linkedin', title: 'Sr. Flutter Engineer', company: 'Telna', location: 'Ontario, Canada', workType: 'hybrid' },
       {
         id: '4493486504',
+        source: 'linkedin',
         title: 'Senior Mobile Developer | D\u00e9veloppeur\u00b7euse mobile senior',
         company: 'Jesta I.S.',
         location: 'Montreal, QC',
         workType: 'hybrid',
       },
-      { id: '4491844981', title: 'Full-stack Software Engineer - Canada', company: 'McAfee', location: 'Ontario, Canada', workType: 'onsite' },
-      { id: '4492589978', title: 'Full-stack Software Engineer - Canada', company: 'McAfee', location: 'Waterloo, ON', workType: 'onsite' },
+      { id: '4491844981', source: 'linkedin', title: 'Full-stack Software Engineer - Canada', company: 'McAfee', location: 'Ontario, Canada', workType: 'onsite' },
+      { id: '4492589978', source: 'linkedin', title: 'Full-stack Software Engineer - Canada', company: 'McAfee', location: 'Waterloo, ON', workType: 'onsite' },
       {
         id: '4411805967',
+        source: 'linkedin',
         title: 'Concepteur(trice) logiciel - Flutter/Dart',
         company: 'EXFO',
         location: 'Montreal, QC',
         workType: 'hybrid',
       },
-      { id: '4494456061', title: 'Software Designer', company: 'EXFO', location: 'Qu\u00e9bec, QC', workType: null },
+      { id: '4494456061', source: 'linkedin', title: 'Software Designer', company: 'EXFO', location: 'Qu\u00e9bec, QC', workType: null },
     ],
   );
   assert.equal(parsed.cards[0].easyApply, true);
   assert.equal(parsed.cards[1].easyApply, null);
   assert.equal(parsed.cards[4].easyApply, true);
+});
+
+test('jobKey validates and namespaces job source ids', () => {
+  assert.equal(jobKey('linkedin', '4012345678'), 'linkedin:4012345678');
+  for (const [source, sourceId] of [['indeed', '1'], ['linkedin', ''], ['linkedin', 'a:b'], ['linkedin', 42]]) {
+    assert.throws(() => jobKey(source, sourceId), Error);
+  }
+});
+
+test('mergeJobs rejects cards without an explicit source', () => {
+  const { cards } = parseSearchResults(fixture);
+  const card = { ...cards[0] };
+  delete card.source;
+  assert.throws(() => mergeJobs({ jobs: {} }, [{ profileId: 'mobile', card }], { now: '2026-11-30T00:00:00.000Z' }), Error);
 });
 
 test('parseSearchResults detects empty marker on live empty search-results fixture', () => {

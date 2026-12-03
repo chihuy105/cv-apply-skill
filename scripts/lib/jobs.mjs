@@ -15,6 +15,14 @@ const MAX_TITLE = 300;
 const MAX_COMPANY = 200;
 const MAX_LOCATION = 200;
 
+export const JOB_SOURCES = ['linkedin'];
+
+export function jobKey(source, sourceId) {
+  if (!JOB_SOURCES.includes(source)) throw new Error(`Unknown job source "${source}".`);
+  if (typeof sourceId !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(sourceId)) throw new Error(`Invalid ${source} job id "${sourceId}".`);
+  return `${source}:${sourceId}`;
+}
+
 function escapeRegExp(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -138,6 +146,7 @@ function parseCard(id, html) {
   const time = /<time\b[^>]*\bdatetime="(\d{4}-\d{2}-\d{2})[^"]*"/i.exec(html);
   return {
     id,
+    source: 'linkedin',
     url: `https://www.linkedin.com/jobs/view/${id}/`,
     title,
     company,
@@ -201,15 +210,18 @@ export function mergeJobs(doc, found, { now, blocklist = [] }) {
   const outcomes = [];
   const newIds = [];
   for (const { profileId, card } of found) {
+    const key = jobKey(card.source, card.id);
     const normalizedCompany = card.company ? normalizeCompanyName(card.company) : null;
     if (normalizedCompany && blocked.has(normalizedCompany)) {
-      outcomes.push({ profileId, id: card.id, outcome: 'blocked' });
+      outcomes.push({ profileId, id: key, outcome: 'blocked' });
       continue;
     }
-    const existing = doc.jobs[card.id];
+    const existing = doc.jobs[key];
     if (!existing) {
-      doc.jobs[card.id] = {
-        id: card.id,
+      doc.jobs[key] = {
+        id: key,
+        source: card.source,
+        sourceId: card.id,
         url: card.url,
         title: card.title,
         normalizedTitle: normalizeTitle(card.title),
@@ -229,8 +241,8 @@ export function mergeJobs(doc, found, { now, blocklist = [] }) {
         gaps: [],
         hidden: false,
       };
-      newIds.push(card.id);
-      outcomes.push({ profileId, id: card.id, outcome: 'new' });
+      newIds.push(key);
+      outcomes.push({ profileId, id: key, outcome: 'new' });
       continue;
     }
     existing.lastSeenAt = now;
@@ -241,7 +253,7 @@ export function mergeJobs(doc, found, { now, blocklist = [] }) {
     }
     if (!existing.normalizedTitle && existing.title) existing.normalizedTitle = normalizeTitle(existing.title);
     if (!existing.normalizedCompany && existing.company) existing.normalizedCompany = normalizeCompanyName(existing.company);
-    outcomes.push({ profileId, id: card.id, outcome: 'seen-again' });
+    outcomes.push({ profileId, id: key, outcome: 'seen-again' });
   }
   const newJobs = newIds.map((id) => {
     const job = doc.jobs[id];

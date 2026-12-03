@@ -172,8 +172,8 @@ test('discover completes across profiles, merges jobs, skips blocklisted, paces 
   assert.equal(summary.totals.incomplete, 3);
 
   const jobsDoc = readDocument(home, 'jobs');
-  assert.deepEqual(jobsDoc.jobs['4100000001'].profileIds, ['mobile', 'leader']);
-  assert.equal(jobsDoc.jobs['4100000003'], undefined);
+  assert.deepEqual(jobsDoc.jobs['linkedin:4100000001'].profileIds, ['mobile', 'leader']);
+  assert.equal(jobsDoc.jobs['linkedin:4100000003'], undefined);
 
   const methodCalls = calls.filter((item) => item.method !== 'create').map((item) => item.method);
   assert.equal(methodCalls[0], 'close');
@@ -277,7 +277,7 @@ test('discover stops on guard checkpoint, records searchUrl without checkpoint t
   assert.equal(JSON.stringify(summary.stop).includes('AgF123'), false);
 
   const jobsDoc = readDocument(home, 'jobs');
-  assert.deepEqual(jobsDoc.jobs['4100000001'].profileIds, ['mobile']);
+  assert.deepEqual(jobsDoc.jobs['linkedin:4100000001'].profileIds, ['mobile']);
 
   const opens = calls.filter((item) => item.method === 'open');
   assert.equal(opens.length, 3);
@@ -338,7 +338,7 @@ test('discover distinguishes layout-unrecognised zero-card pages from valid empt
   assert.equal(first.summary.outcome, 'layout-unrecognised');
   assert.equal(first.summary.profiles[0].searches[1].recognised, false);
   const jobsDoc = readDocument(home, 'jobs');
-  assert.ok(jobsDoc.jobs['4100000001']);
+  assert.ok(jobsDoc.jobs['linkedin:4100000001']);
 
   const emptyBrowser = makeFakeBrowser({
     pagesByLocation: {
@@ -409,7 +409,7 @@ test('discover handles browser failure on second page by saving first page jobs 
   assert.equal(summary.outcome, 'failed');
   assert.ok(summary.error.includes('timed out'));
   const jobsDoc = readDocument(home, 'jobs');
-  assert.ok(jobsDoc.jobs['4100000001']);
+  assert.ok(jobsDoc.jobs['linkedin:4100000001']);
   assert.equal(calls[calls.length - 1].method, 'close');
   assert.equal(existsSync(join(home, summary.files.json)), true);
   assert.equal(existsSync(join(home, summary.files.markdown)), true);
@@ -659,8 +659,8 @@ test('discover rejects a page whose location filter mismatches requested locatio
   assert.equal(singaporeSearch.cards, 0);
 
   const jobsDoc = readDocument(home, 'jobs');
-  assert.equal(jobsDoc.jobs['4488625975'], undefined);
-  assert.ok(jobsDoc.jobs['4100000001']);
+  assert.equal(jobsDoc.jobs['linkedin:4488625975'], undefined);
+  assert.ok(jobsDoc.jobs['linkedin:4100000001']);
 });
 
 test('LOAD_CARDS_SCRIPT selects job-card-component-ref- elements', () => {
