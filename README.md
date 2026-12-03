@@ -22,6 +22,7 @@ CV matching, dashboards and applying come in the next releases.
 ## Requirements
 
 - [Claude Code](https://claude.com/claude-code)
+- Optional on Claude: the [Claude in Chrome](https://chromewebstore.google.com/detail/claude/fcoeoabgfenejglbffodgkkbkcdhcgfn) extension, so cv-apply can read LinkedIn in your own signed-in Chrome
 - Node.js 20 or newer
 - A CVBuilderKit account with your category CVs
 - A LinkedIn account you are willing to put at risk (see the warning above)
@@ -48,15 +49,18 @@ Never give cv-apply a CVBuilderKit API key; it does not need one and will refuse
 ## First run
 
 In Claude Code, say "set up cv-apply".
-Setup checks the connector, installs [agent-browser](https://github.com/vercel-labs/agent-browser) with your permission, and opens a separate browser window where you sign in to LinkedIn yourself, once.
+Setup checks the connector and your LinkedIn sign-in.
+On Claude with the Claude in Chrome extension connected, cv-apply uses the LinkedIn sign-in your own Chrome already has.
+Otherwise, and always on Codex, it installs [agent-browser](https://github.com/vercel-labs/agent-browser) with your permission and opens a separate browser window where you sign in to LinkedIn yourself, once.
 It then asks for the daily auto-submit cap, your search profiles, the company blocklist and a PDF choice per profile.
 Say "cv-apply status" at any time to see what is set up.
 
 ## Your data
 
 cv-apply keeps everything in `~/.cv-apply` (set `CV_APPLY_HOME` to move it), outside the skill folder so updates keep it.
-`~/.cv-apply/browser-profile` is the dedicated browser profile that holds your LinkedIn session cookies: never share, sync or commit it.
-Your personal Chrome and its profiles are never used.
+On the agent-browser path, `~/.cv-apply/browser-profile` is the dedicated browser profile that holds your LinkedIn session cookies: never share, sync or commit it.
+With Claude in Chrome, cv-apply reads LinkedIn in a new tab of your own Chrome, closes it when done, and never touches your other tabs, cookies or passwords.
+On the agent-browser path your personal Chrome and its profiles are never used.
 The file formats are documented in [references/data-layout.md](references/data-layout.md).
 
 ## Safety rules the skill follows
