@@ -43,6 +43,7 @@ After sign-in that folder holds the LinkedIn session cookies, so it must never b
 LinkedIn can restrict accounts that use automation; the README and the step 4 warning explain the risk.
 
 Below, `<dir>` is `browser.profileDir` from `status`.
+agent-browser sends each command to the browser that was started with the same launch flags, so every command below repeats `--profile "<dir>" --headed`; a command without them talks to a different, empty browser.
 
 1. Open the sign-in page in a visible window:
 
@@ -52,15 +53,15 @@ Below, `<dir>` is `browser.profileDir` from `status`.
    Do not read, type into, or click anything on that page while the user signs in.
 3. When the user says they are done, check the session:
 
-       agent-browser --session cv-apply open https://www.linkedin.com/feed/
-       agent-browser --session cv-apply get url
-       agent-browser --session cv-apply get title
-       agent-browser --session cv-apply --json cookies | <cv-apply> guard --url "<url>" --title "<title>" --cookies-stdin
+       agent-browser --session cv-apply --profile "<dir>" --headed open https://www.linkedin.com/feed/
+       agent-browser --session cv-apply --profile "<dir>" --headed get url
+       agent-browser --session cv-apply --profile "<dir>" --headed get title
+       agent-browser --session cv-apply --profile "<dir>" --headed --json cookies | <cv-apply> guard --url "<url>" --title "<title>" --cookies-stdin
 
    Never run the cookies command without the pipe into `guard`, and never show its output (hard rule 8).
-4. Prove the session survives a restart: close the browser with `agent-browser --session cv-apply close`, reopen it with `agent-browser --session cv-apply --profile "<dir>" --headed open https://www.linkedin.com/feed/`, and run the same `get url`, `get title` and guard lines again.
+4. Prove the session survives a restart: close the browser with `agent-browser --session cv-apply --profile "<dir>" --headed close`, reopen it with `agent-browser --session cv-apply --profile "<dir>" --headed open https://www.linkedin.com/feed/`, and run the same `get url`, `get title` and guard lines again.
 5. Only when both guard runs printed `state: "ok"`, run `<cv-apply> browser mark-signed-in`.
-6. Close the browser: `agent-browser --session cv-apply close`.
+6. Close the browser: `agent-browser --session cv-apply --profile "<dir>" --headed close`.
 
 When `guard` exits 3, stop and tell the user its `state` and `reason`:
 
@@ -89,12 +90,20 @@ Tell the user that applying ships in a later release, so the cap is stored now a
 
 Call the `list_cvs` tool and show the CV titles as a numbered list.
 Ask which CVs are category CVs; each one gets exactly one search profile (typically 2 to 4).
+For each profile, ask the user to open LinkedIn Jobs in their own everyday browser (not the cv-apply window), run the search for this category with its location and filters, and paste the address bar URL.
+Run it through `<cv-apply> profile from-url <<'SEARCH_URL'` / `<url>` / `SEARCH_URL` as a quoted heredoc, like the profile upsert command below.
+Use `keywords`, `location`, `workTypes`, `seniority` and `postedWithin` from the JSON output as the starting answers and ask the user to confirm them.
+Tell the user which filters in `ignored` cv-apply does not keep.
+For every further location, ask for one more pasted search URL for that place and take only its `location`.
+When `location.name` is null, ask for the place name as LinkedIn shows it in the search's Location filter; the run checks it against that filter.
+When `location.geoId` is null, including when typed by hand or no URL is available, save the location without one and say LinkedIn may ignore it; a run then reports it with `locationShown` instead of saving wrong-place jobs.
+The user never needs to sign in anywhere for this.
 For each chosen CV ask, one at a time:
 
 - name: the category, for example "Mobile" (up to 60 characters)
 - description: one line on the roles it targets, for example "Senior Flutter and iOS roles in product companies" (up to 500 characters)
 - keywords: job titles or skills to search for, 1 to 10
-- locations: cities, countries or "Remote", 1 to 10
+- locations: 1 to 10 places, each a name and, from a pasted URL, LinkedIn's location id (geoId)
 - work types: any of onsite, hybrid, remote (none means any)
 - seniority: any of internship, entry, associate, mid-senior, director, executive (none means any)
 - posted within: day, week (default) or month
@@ -104,7 +113,7 @@ You may suggest keywords from the CV's headline and skills (read with `get_cv`),
 Send each profile to the CLI as JSON on a quoted heredoc, so quotes and `$` in CV titles stay literal:
 
     <cv-apply> profile upsert <<'PROFILE_JSON'
-    {"name": "Mobile", "description": "Senior Flutter and iOS roles", "cvId": "<id from list_cvs>", "cvTitle": "<title from list_cvs>", "search": {"keywords": ["Flutter", "iOS"], "locations": ["Remote"], "workTypes": ["remote"], "seniority": ["mid-senior"], "postedWithin": "week", "minSalary": {"amount": 3000, "currency": "USD", "period": "month"}}}
+    {"name": "Mobile", "description": "Senior Flutter and iOS roles", "cvId": "<id from list_cvs>", "cvTitle": "<title from list_cvs>", "search": {"keywords": ["Flutter", "iOS"], "locations": [{"name": "Vietnam", "geoId": "104195383"}], "workTypes": ["remote"], "seniority": ["mid-senior"], "postedWithin": "week", "minSalary": {"amount": 3000, "currency": "USD", "period": "month"}}}
     PROFILE_JSON
 
 To change a profile, send the same JSON with its `id` from `profile list`.
@@ -127,4 +136,4 @@ For each profile ask whether cv-apply should generate the PDF from the CVBuilder
 Run `<cv-apply> status`.
 When `configured` is true, summarise in a few plain sentences: each profile and its CV, the daily cap, the blocklist and the PDF choices.
 When something is still listed under `missing`, name it and offer to do that step.
-Job discovery arrives in the next release.
+Offer to look for jobs now; when the user agrees, read `references/discovery.md` in the skill folder and follow it.

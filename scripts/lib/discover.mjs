@@ -1,0 +1,361 @@
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { UserError, readDocument, updateDocument } from './store.mjs';
+import { MIN_AGENT_BROWSER, compareVersions } from './settings.mjs';
+import { classifyLinkedInPage, hasSessionCookie } from './linkedin-guard.mjs';
+import { MAX_PAGES, PAGE_SIZE, buildSearchUrls } from './search-url.mjs';
+import { formatRunMarkdown, locationHonoured, mergeJobs, parseSearchResults } from './jobs.mjs';
+
+export const EXIT_CODES = { completed: 0, failed: 1, stopped: 3, 'layout-unrecognised': 4 };
+export const DEFAULT_TIMEOUTS = { open: 60000, eval: 120000, close: 15000, other: 30000 };
+export const SETTLE_MS = 2500;
+export const MIN_DELAY_MS = 3000;
+export const DELAY_SPREAD_MS = 4000;
+const LOCK_FRESH_MS = 60000;
+const NO_SESSION = /no (?:active |running )?(?:browser|session)|not running|not open|no such session|session not found/i;
+
+export const LOAD_CARDS_SCRIPT = String.raw`(async () => {
+  const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const jobLink = /\/jobs\/view\/(?:[^\/?"]*-)?(\d{6,})/;
+  const idOf = (element) => {
+    const key = /^job-card-component-ref-(\d{6,})$/.exec(element.getAttribute('componentkey') || '');
+    if (key) return key[1];
+    const direct = element.getAttribute('data-occludable-job-id') || element.getAttribute('data-job-id');
+    if (direct) return direct;
+    const link = element.querySelector('a[href*="/jobs/view/"]');
+    const match = link ? jobLink.exec(link.getAttribute('href') || '') : null;
+    return match ? match[1] : null;
+  };
+  const candidates = () => {
+    const components = Array.from(document.querySelectorAll('[componentkey^="job-card-component-ref-"]'));
+    if (components.length > 0) return components;
+    const occludable = Array.from(document.querySelectorAll('[data-occludable-job-id]'));
+    if (occludable.length > 0) return occludable;
+    const cards = Array.from(document.querySelectorAll('[data-job-id]'));
+    if (cards.length > 0) return cards;
+    return Array.from(document.querySelectorAll('a[href*="/jobs/view/"]')).map((link) => link.closest('li') || link.parentElement).filter(Boolean);
+  };
+  const seen = new Map();
+  for (let round = 0; round < 6; round += 1) {
+    let changed = false;
+    for (const element of candidates()) {
+      const id = idOf(element);
+      if (!id) continue;
+      const known = seen.get(id);
+      if (known !== undefined && known.includes('/jobs/view/')) continue;
+      element.scrollIntoView({ block: 'center' });
+      await pause(150);
+      const html = element.outerHTML;
+      if (known === undefined || html.length > known.length) {
+        seen.set(id, html);
+        changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+  return Array.from(seen.values()).join('\n');
+})()`;
+
+export class BrowserError extends Error {}
+
+function lastLine(text) {
+  const lines = String(text ?? '').trim().split('\n');
+  return lines[lines.length - 1].trim();
+}
+
+function readString(data, key) {
+  if (typeof data === 'string') return data;
+  if (data && typeof data === 'object') {
+    if (typeof data[key] === 'string') return data[key];
+    for (const value of Object.values(data)) {
+      if (typeof value === 'string') return value;
+    }
+  }
+  throw new BrowserError(`agent-browser returned no ${key}.`);
+}
+
+export function createAgentBrowser({ bin = 'agent-browser', session, profileDir, headed = false, timeouts = {}, spawn = spawnSync }) {
+  const limits = { ...DEFAULT_TIMEOUTS, ...timeouts };
+  const launch = ['--profile', profileDir, ...(headed ? ['--headed'] : []), '--no-webmcp'];
+  function call(name, args, { input, timeout = limits.other, quiet = false } = {}) {
+    const result = spawn(bin, ['--session', session, '--json', ...launch, ...args], { encoding: 'utf8', timeout, killSignal: 'SIGKILL', input, maxBuffer: 64 * 1024 * 1024 });
+    if (result.error) {
+      const reason = result.error.code === 'ETIMEDOUT' ? `timed out after ${timeout} ms` : result.error.message;
+      throw new BrowserError(`agent-browser ${name} failed: ${reason}`);
+    }
+    let parsed = null;
+    try {
+      parsed = JSON.parse(result.stdout);
+    } catch {
+      parsed = null;
+    }
+    if (result.status !== 0 || !parsed || typeof parsed !== 'object' || parsed.success === false) {
+      const detail = quiet ? '' : parsed && typeof parsed.error === 'string' ? parsed.error : lastLine(result.stderr) || lastLine(result.stdout);
+      const code = result.status !== 0 ? ` (exit ${result.status})` : '';
+      throw new BrowserError(`agent-browser ${name} failed${code}${detail ? `: ${detail}` : ''}`);
+    }
+    return parsed.data;
+  }
+  return {
+    close() {
+      try {
+        call('close', ['close'], { timeout: limits.close });
+      } catch (err) {
+        if (!(err instanceof BrowserError) || !NO_SESSION.test(err.message)) throw err;
+      }
+    },
+    open(url) {
+      call('open', ['open', url], { timeout: limits.open });
+    },
+    url() {
+      return readString(call('get url', ['get', 'url']), 'url');
+    },
+    title() {
+      return readString(call('get title', ['get', 'title']), 'title');
+    },
+    cookies() {
+      return call('cookies', ['cookies'], { quiet: true });
+    },
+    wait(ms) {
+      call('wait', ['wait', String(ms)], { timeout: ms + limits.other });
+    },
+    loadCards() {
+      return readString(call('eval', ['eval', '--stdin'], { input: LOAD_CARDS_SCRIPT, timeout: limits.eval }), 'result');
+    },
+    bodyHtml() {
+      return readString(call('get html', ['get', 'html', 'body']), 'html');
+    },
+  };
+}
+
+function processAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err.code === 'EPERM';
+  }
+}
+
+export async function withRunLock(home, fn) {
+  const lock = join(home, '.discover-lock');
+  const owner = join(lock, 'owner.json');
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      mkdirSync(lock, { mode: 0o700 });
+      writeFileSync(owner, `${JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() })}\n`, { mode: 0o600 });
+      break;
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+      let pid = null;
+      try {
+        pid = JSON.parse(readFileSync(owner, 'utf8')).pid;
+      } catch {
+        pid = null;
+      }
+      let fresh = false;
+      try {
+        fresh = Date.now() - statSync(lock).mtimeMs < LOCK_FRESH_MS;
+      } catch {
+        fresh = false;
+      }
+      const stale = Number.isInteger(pid) ? !processAlive(pid) : !fresh;
+      if (attempt === 0 && stale) {
+        rmSync(lock, { recursive: true, force: true });
+        continue;
+      }
+      throw new UserError(`Another discovery run is in progress${Number.isInteger(pid) ? ` (process ${pid})` : ''}; wait for it to finish, or delete ${lock} if no cv-apply discover command is running.`);
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    rmSync(lock, { recursive: true, force: true });
+  }
+}
+
+export function parsePages(raw) {
+  const text = String(raw ?? '').trim();
+  const value = /^\d+$/.test(text) ? Number(text) : Number.NaN;
+  if (!Number.isInteger(value) || value < 1 || value > MAX_PAGES) throw new UserError(`--pages must be a whole number from 1 to ${MAX_PAGES}.`);
+  return value;
+}
+
+function selectProfiles(profiles, ids) {
+  if (ids.length === 0) {
+    if (profiles.length === 0) throw new UserError('There are no search profiles yet; do setup step 5 first.');
+    return profiles;
+  }
+  const selected = [];
+  for (const id of ids) {
+    const profile = profiles.find((item) => item.id === id);
+    if (!profile) throw new UserError(`No search profile with id "${id}"; run profile list to see the ids.`);
+    if (!selected.includes(profile)) selected.push(profile);
+  }
+  return selected;
+}
+
+function guardPage(browser) {
+  const url = browser.url();
+  const title = browser.title();
+  const sessionCookie = hasSessionCookie(browser.cookies());
+  return { ...classifyLinkedInPage({ url, title, sessionCookie }), url };
+}
+
+function onJobsPage(url) {
+  try {
+    return new URL(url).pathname.startsWith('/jobs/');
+  } catch {
+    return false;
+  }
+}
+
+function stopRun(summary, check, profileId, searchUrl) {
+  summary.outcome = 'stopped';
+  summary.stop = { state: check.state, reason: check.reason, profileId, searchUrl };
+}
+
+async function readAll({ browser, profiles, pages, summary, found, sleep, random }) {
+  browser.close();
+  for (const profile of profiles) {
+    const entry = { id: profile.id, name: profile.name, searches: [], found: 0, new: 0, seenAgain: 0, blocked: 0 };
+    summary.profiles.push(entry);
+    let finishedLocation = null;
+    for (const target of buildSearchUrls(profile, { pages })) {
+      if (target.location === finishedLocation) continue;
+      if (summary.totals.pages > 0) await sleep(MIN_DELAY_MS + Math.floor(random() * DELAY_SPREAD_MS));
+      summary.totals.pages += 1;
+      const search = { location: target.location, page: target.page, url: target.url, cards: 0, incomplete: 0, empty: false, recognised: true, locationShown: null };
+      entry.searches.push(search);
+      browser.open(target.url);
+      let check = guardPage(browser);
+      if (check.state !== 'ok') return stopRun(summary, check, profile.id, target.url);
+      browser.wait(SETTLE_MS);
+      check = guardPage(browser);
+      if (check.state !== 'ok') return stopRun(summary, check, profile.id, target.url);
+      const cardsHtml = browser.loadCards();
+      check = guardPage(browser);
+      if (check.state !== 'ok') return stopRun(summary, check, profile.id, target.url);
+      const jobsPage = onJobsPage(check.url);
+      const parsed = parseSearchResults(jobsPage ? cardsHtml : '');
+      const page = jobsPage ? parseSearchResults(browser.bodyHtml()) : null;
+      if (page !== null && !locationHonoured(target.location, { locationFilter: page.locationFilter, cards: parsed.cards })) {
+        search.locationShown = page.locationFilter;
+        search.recognised = false;
+        finishedLocation = target.location;
+        continue;
+      }
+      search.cards = parsed.cards.length;
+      search.incomplete = parsed.incomplete.length;
+      for (const card of parsed.cards) found.push({ profileId: profile.id, card });
+      if (parsed.cards.length === 0) {
+        search.empty = page !== null && page.emptyMarker;
+        search.recognised = search.empty;
+      }
+      if (parsed.cards.length + parsed.incomplete.length < PAGE_SIZE) finishedLocation = target.location;
+    }
+  }
+  return undefined;
+}
+
+export function writeRunSummary(home, summary) {
+  const dir = join(home, 'runs');
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const base = summary.startedAt.replace(/\.\d+Z$/, 'Z').replace(/[-:]/g, '');
+  for (let n = 1; n <= 50; n += 1) {
+    const id = n === 1 ? base : `${base}-${n}`;
+    const json = join(dir, `${id}.json`);
+    const markdown = join(dir, `${id}.md`);
+    if (existsSync(json) || existsSync(markdown)) continue;
+    summary.id = id;
+    summary.files = { json: `runs/${id}.json`, markdown: `runs/${id}.md` };
+    try {
+      writeFileSync(json, `${JSON.stringify(summary, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
+    } catch (err) {
+      if (err.code === 'EEXIST') continue;
+      throw err;
+    }
+    writeFileSync(markdown, formatRunMarkdown(summary), { mode: 0o600 });
+    return summary.files;
+  }
+  throw new Error(`No free run summary name in ${dir}.`);
+}
+
+export async function discover({
+  home,
+  profileIds = [],
+  pages = 1,
+  headed = false,
+  agentBrowserVersion,
+  browserFactory,
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  random = Math.random,
+  clock = () => new Date(),
+}) {
+  const pageCount = parsePages(pages);
+  const config = readDocument(home, 'config');
+  const selected = selectProfiles(readDocument(home, 'profiles').profiles, profileIds);
+  if (!config.browser.signedInAt) throw new UserError('The dedicated LinkedIn browser profile is not signed in yet; do setup step 3 first.');
+  if (!agentBrowserVersion) throw new UserError('agent-browser is not installed; do setup step 2 first.');
+  if (compareVersions(agentBrowserVersion, MIN_AGENT_BROWSER) < 0) {
+    throw new UserError(`agent-browser ${agentBrowserVersion} is older than ${MIN_AGENT_BROWSER}; run agent-browser upgrade (setup step 2).`);
+  }
+  return withRunLock(home, async () => {
+    const summary = {
+      schemaVersion: 1,
+      kind: 'discover',
+      id: null,
+      startedAt: clock().toISOString(),
+      finishedAt: null,
+      outcome: 'completed',
+      stop: null,
+      error: null,
+      options: { pages: pageCount, headed, profileIds: selected.map((profile) => profile.id) },
+      profiles: [],
+      totals: { pages: 0, found: 0, new: 0, seenAgain: 0, blocked: 0, incomplete: 0, unrecognisedPages: 0 },
+      newJobs: [],
+      files: null,
+    };
+    const found = [];
+    const browser = browserFactory({ session: config.browser.session, profileDir: join(home, config.browser.profileDir), headed });
+    try {
+      await readAll({ browser, profiles: selected, pages: pageCount, summary, found, sleep, random });
+    } catch (err) {
+      summary.outcome = 'failed';
+      summary.error = err instanceof Error ? err.message : String(err);
+    } finally {
+      try {
+        browser.close();
+      } catch {}
+    }
+    try {
+      const { outcomes, newJobs } = updateDocument(home, 'jobs', (doc) => mergeJobs(doc, found, { now: summary.startedAt, blocklist: config.companyBlocklist }));
+      for (const { profileId, outcome } of outcomes) {
+        const entry = summary.profiles.find((item) => item.id === profileId);
+        entry.found += 1;
+        if (outcome === 'new') entry.new += 1;
+        else if (outcome === 'seen-again') entry.seenAgain += 1;
+        else entry.blocked += 1;
+      }
+      summary.newJobs = newJobs;
+    } catch (err) {
+      summary.outcome = 'failed';
+      summary.error = `${summary.error ? `${summary.error} ` : ''}jobs.json was not updated: ${err instanceof Error ? err.message : String(err)}`;
+    }
+    for (const entry of summary.profiles) {
+      summary.totals.found += entry.found;
+      summary.totals.new += entry.new;
+      summary.totals.seenAgain += entry.seenAgain;
+      summary.totals.blocked += entry.blocked;
+      for (const search of entry.searches) {
+        summary.totals.incomplete += search.incomplete;
+        if (!search.recognised) summary.totals.unrecognisedPages += 1;
+      }
+    }
+    if (summary.outcome === 'completed' && summary.totals.unrecognisedPages > 0) summary.outcome = 'layout-unrecognised';
+    summary.finishedAt = clock().toISOString();
+    writeRunSummary(home, summary);
+    return { summary, exitCode: EXIT_CODES[summary.outcome] };
+  });
+}

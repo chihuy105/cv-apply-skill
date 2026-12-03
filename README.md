@@ -13,10 +13,11 @@ A Claude Code skill that finds LinkedIn jobs for your [CVBuilderKit](https://cvb
 - You keep one CV per job category in CVBuilderKit, typically 2 to 4 (for example Mobile, Full Stack, AI Engineer, Leader).
 - Setup creates one search profile per category CV: keywords, locations, work types, seniority and an optional minimum salary, plus a company blocklist shared by all profiles.
 - For each profile you choose whether cv-apply generates the CV PDF from CVBuilderKit or uses a PDF you upload.
+- Say "find jobs" and cv-apply reads LinkedIn job search results for each profile, read-only, and keeps every job it finds in a local file.
 - Everything is stored as local JSON files on your machine.
 
-This release ships setup and status.
-Job discovery, CV matching, dashboards and applying come in the next releases.
+This release ships setup, status and job discovery.
+CV matching, dashboards and applying come in the next releases.
 
 ## Requirements
 

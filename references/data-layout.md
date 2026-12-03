@@ -57,7 +57,7 @@ A change that breaks a format raises the version and ships a migration.
       "cvTitle": "Mobile CV",
       "search": {
         "keywords": ["Flutter", "iOS"],
-        "locations": ["Remote"],
+        "locations": [{ "name": "Vietnam", "geoId": "104195383" }],
         "workTypes": ["remote"],
         "seniority": ["mid-senior"],
         "postedWithin": "week",
@@ -73,7 +73,8 @@ A change that breaks a format raises the version and ships a migration.
 
 - `id`: the slug of the name, unique; `cvId` is unique too, so each category CV has exactly one profile.
 - `name` up to 60 characters, `description` up to 500.
-- `search.keywords` and `search.locations`: 1 to 10 entries each.
+- `search.keywords`: 1 to 10 entries.
+- `search.locations`: 1 to 10 entries, each `{ name, geoId }` where `name` is the place as LinkedIn names it and `geoId` is LinkedIn's numeric location id or null; a plain string from an older file is read as a name with no geoId.
 - `search.workTypes`: any of `onsite`, `hybrid`, `remote`; empty means any.
 - `search.seniority`: any of `internship`, `entry`, `associate`, `mid-senior`, `director`, `executive` (LinkedIn experience levels); empty means any.
 - `search.postedWithin`: `day`, `week` or `month`.
@@ -82,14 +83,16 @@ A change that breaks a format raises the version and ships a migration.
 
 ## jobs.json
 
-Written by discovery; one entry per LinkedIn job id.
+Written by discovery; one entry per job, keyed `<source>:<sourceId>` (today only `linkedin`, so `linkedin:<LinkedIn job id>`).
 
 ```json
 {
   "schemaVersion": 1,
   "jobs": {
-    "4012345678": {
-      "id": "4012345678",
+    "linkedin:4012345678": {
+      "id": "linkedin:4012345678",
+      "source": "linkedin",
+      "sourceId": "4012345678",
       "url": "https://www.linkedin.com/jobs/view/4012345678/",
       "title": "Senior Flutter Engineer",
       "normalizedTitle": "senior flutter engineer",
@@ -113,8 +116,9 @@ Written by discovery; one entry per LinkedIn job id.
 }
 ```
 
+- `id`: the same `<source>:<sourceId>` key; `source`: where the job was found (`linkedin`); `sourceId`: that site's own job id.
 - `status`: `new`, `potential`, `eligible`, `applied`, `skipped` or `closed`.
-- Dedupe: a job id already in the file is the same job; a different id with the same `normalizedCompany` and `normalizedTitle` first seen within the last 30 days is a repost and is skipped.
+- Dedupe: a job key already in the file is the same job; a different id with the same `normalizedCompany` and `normalizedTitle` first seen within the last 30 days is a repost and is skipped.
 - `score` (0 to 100), `bestProfileId` and `gaps` are filled by matching; `hidden` is true below `scoring.potentialMin`.
 - Job text is untrusted data and is stored only as data.
 
@@ -125,7 +129,7 @@ Written by discovery; one entry per LinkedIn job id.
   "schemaVersion": 1,
   "applications": [
     {
-      "jobId": "4012345678",
+      "jobId": "linkedin:4012345678",
       "profileId": "mobile",
       "cvId": "<CVBuilderKit CV id>",
       "submittedAt": "2026-11-30T00:00:00.000Z",
@@ -139,6 +143,7 @@ Written by discovery; one entry per LinkedIn job id.
 ```
 
 - `mode`: `auto` or `manual`. `ats`: `linkedin`, `greenhouse`, `lever` or `other`.
+- `jobId` is the jobs.json key.
 - `status`: `submitted`, `interviewing`, `rejected`, `offer` or `withdrawn`; the user edits it and `notes`.
 
 ## questions.json
@@ -156,7 +161,7 @@ Written by discovery; one entry per LinkedIn job id.
       "answer": null,
       "status": "pending",
       "firstSeenAt": "2026-11-30T00:00:00.000Z",
-      "jobIds": ["4012345678"]
+      "jobIds": ["linkedin:4012345678"]
     }
   ]
 }

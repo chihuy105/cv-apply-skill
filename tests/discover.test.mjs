@@ -1,0 +1,668 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { BrowserError, LOAD_CARDS_SCRIPT, createAgentBrowser, discover } from '../scripts/lib/discover.mjs';
+import { classifyLinkedInPage } from '../scripts/lib/linkedin-guard.mjs';
+import { buildSearchUrl } from '../scripts/lib/search-url.mjs';
+import { MIN_AGENT_BROWSER, upsertProfile } from '../scripts/lib/settings.mjs';
+import { UserError, initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
+
+const fixture = readFileSync(new URL('./fixtures/linkedin-search-cards.html', import.meta.url), 'utf8');
+const liveFixture = readFileSync(new URL('./fixtures/linkedin-search-results-live.html', import.meta.url), 'utf8');
+const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
+const FIXED_TIME = '2026-11-30T10:20:30.000Z';
+
+const VALID_COOKIES = {
+  success: true,
+  data: {
+    cookies: [{ name: 'li_at', value: 'SECRET-LI-AT', domain: '.linkedin.com' }],
+  },
+};
+
+function makeTmp(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'cv-apply-discover-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function setupHome(t, { withLeader = true } = {}) {
+  const tmp = makeTmp(t);
+  const home = join(tmp, 'home');
+  initHome(home);
+  updateDocument(home, 'config', (config) => {
+    config.browser.signedInAt = '2026-11-30T00:00:00.000Z';
+    config.companyBlocklist = ['Contoso Ltd'];
+  });
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'mobile',
+      name: 'Mobile',
+      description: 'Mobile roles',
+      cvId: 'cv-1',
+      cvTitle: 'Mobile CV',
+      search: {
+        keywords: ['Flutter'],
+        locations: ['Remote', 'Singapore'],
+        workTypes: ['remote'],
+        seniority: ['mid-senior'],
+        postedWithin: 'week',
+      },
+    });
+    if (withLeader) {
+      upsertProfile(doc, {
+        id: 'leader',
+        name: 'Leader',
+        description: 'Engineering leader roles',
+        cvId: 'cv-2',
+        cvTitle: 'Leader CV',
+        search: {
+          keywords: ['Engineering Manager'],
+          locations: ['Remote'],
+          workTypes: ['remote'],
+          seniority: ['director'],
+          postedWithin: 'week',
+        },
+      });
+    }
+  });
+  return home;
+}
+
+function makeFakeBrowser({ pagesByLocation = {}, pagesByOpenIndex = {}, throwOnOpenIndex = null } = {}) {
+  const calls = [];
+  let openIndex = -1;
+  let current = null;
+  let guardStep = 0;
+
+  function resolvePage(openedUrl, index) {
+    const loc = new URL(openedUrl).searchParams.get('location') ?? '';
+    const base = {
+      url: openedUrl,
+      title: 'Jobs | LinkedIn',
+      cookies: VALID_COOKIES,
+      cardsHtml: fixture,
+      bodyHtml: '<div>results</div>',
+    };
+    const byLoc = typeof pagesByLocation[loc] === 'function' ? pagesByLocation[loc](openedUrl, index) : pagesByLocation[loc];
+    const byIdx = typeof pagesByOpenIndex[index] === 'function' ? pagesByOpenIndex[index](openedUrl, index) : pagesByOpenIndex[index];
+    return { ...base, ...(byLoc ?? {}), ...(byIdx ?? {}) };
+  }
+
+  function activePage() {
+    if (!current) return { url: 'https://www.linkedin.com/jobs/search/', title: 'Jobs | LinkedIn', cookies: VALID_COOKIES, cardsHtml: '', bodyHtml: '' };
+    if (current.switchAfterGuard && guardStep > current.switchAfterGuard.after) {
+      return { ...current, ...current.switchAfterGuard.state };
+    }
+    return current;
+  }
+
+  const factory = (options) => {
+    calls.push({ method: 'create', options });
+    return {
+      close() {
+        calls.push({ method: 'close' });
+      },
+      open(url) {
+        openIndex += 1;
+        calls.push({ method: 'open', url, openIndex });
+        if (throwOnOpenIndex === openIndex) {
+          throw new BrowserError('agent-browser open failed: timed out after 60000 ms');
+        }
+        current = resolvePage(url, openIndex);
+        guardStep = 0;
+      },
+      url() {
+        guardStep += 1;
+        const page = activePage();
+        calls.push({ method: 'url', value: page.url, guardStep });
+        return page.url;
+      },
+      title() {
+        const page = activePage();
+        calls.push({ method: 'title', value: page.title });
+        return page.title;
+      },
+      cookies() {
+        const page = activePage();
+        calls.push({ method: 'cookies' });
+        return page.cookies;
+      },
+      wait(ms) {
+        calls.push({ method: 'wait', ms });
+      },
+      loadCards() {
+        const page = activePage();
+        calls.push({ method: 'loadCards' });
+        return page.cardsHtml;
+      },
+      bodyHtml() {
+        const page = activePage();
+        calls.push({ method: 'bodyHtml' });
+        return page.bodyHtml;
+      },
+    };
+  };
+
+  return { factory, calls };
+}
+
+test('discover completes across profiles, merges jobs, skips blocklisted, paces and writes run summaries', async (t) => {
+  const home = setupHome(t);
+  const { factory, calls } = makeFakeBrowser();
+  const sleeps = [];
+  const { summary, exitCode } = await discover({
+    home,
+    agentBrowserVersion: MIN_AGENT_BROWSER,
+    browserFactory: factory,
+    sleep: async (ms) => {
+      sleeps.push(ms);
+    },
+    random: () => 0.5,
+    clock: () => new Date(FIXED_TIME),
+  });
+
+  assert.equal(exitCode, 0);
+  assert.equal(summary.outcome, 'completed');
+  assert.equal(summary.totals.pages, 3);
+  assert.equal(summary.totals.blocked, 3);
+  assert.equal(summary.totals.incomplete, 3);
+
+  const jobsDoc = readDocument(home, 'jobs');
+  assert.deepEqual(jobsDoc.jobs['linkedin:4100000001'].profileIds, ['mobile', 'leader']);
+  assert.equal(jobsDoc.jobs['linkedin:4100000003'], undefined);
+
+  const methodCalls = calls.filter((item) => item.method !== 'create').map((item) => item.method);
+  assert.equal(methodCalls[0], 'close');
+  assert.equal(methodCalls[methodCalls.length - 1], 'close');
+  assert.equal(methodCalls.filter((method) => method === 'bodyHtml').length, 3);
+  assert.deepEqual(sleeps, [5000, 5000]);
+
+  const jsonPath = join(home, summary.files.json);
+  const mdPath = join(home, summary.files.markdown);
+  assert.equal(summary.files.json, `runs/${summary.id}.json`);
+  assert.equal(existsSync(jsonPath), true);
+  assert.equal(existsSync(mdPath), true);
+  assert.equal(statSync(jsonPath).mode & 0o777, 0o600);
+  assert.equal(statSync(mdPath).mode & 0o777, 0o600);
+
+  const rawJson = readFileSync(jsonPath, 'utf8');
+  assert.equal(JSON.stringify(summary).includes('SECRET-LI-AT'), false);
+  assert.equal(rawJson.includes('SECRET-LI-AT'), false);
+});
+
+test('discover sends a location geoId while keeping the run summary location name', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  updateDocument(home, 'profiles', (doc) => {
+    doc.profiles[0].search.locations = [{ name: 'Singapore', geoId: '102454443' }];
+  });
+  const { factory, calls } = makeFakeBrowser();
+  const { summary, exitCode } = await discover({
+    home,
+    agentBrowserVersion: MIN_AGENT_BROWSER,
+    browserFactory: factory,
+    sleep: async () => {},
+    random: () => 0.5,
+    clock: () => new Date(FIXED_TIME),
+  });
+  assert.equal(exitCode, 0);
+  const opened = calls.find((item) => item.method === 'open');
+  assert.equal(new URL(opened.url).searchParams.get('geoId'), '102454443');
+  assert.equal(summary.profiles[0].searches[0].location, 'Singapore');
+});
+
+test('discover with pages: 2 stops paging a location when page 0 has fewer than 25 cards', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  const { factory, calls } = makeFakeBrowser();
+  const { summary, exitCode } = await discover({
+    home,
+    pages: 2,
+    agentBrowserVersion: MIN_AGENT_BROWSER,
+    browserFactory: factory,
+    sleep: async () => {},
+    random: () => 0.5,
+    clock: () => new Date(FIXED_TIME),
+  });
+
+  assert.equal(exitCode, 0);
+  assert.equal(summary.totals.pages, 2);
+  const opens = calls.filter((item) => item.method === 'open');
+  assert.equal(opens.length, 2);
+  assert.deepEqual(
+    opens.map((item) => new URL(item.url).searchParams.get('start')),
+    [null, null],
+  );
+});
+
+test('discover stops on guard checkpoint, records searchUrl without checkpoint token and saves earlier jobs', async (t) => {
+  const home = setupHome(t);
+  const profilesDoc = readDocument(home, 'profiles');
+  const leaderProfile = profilesDoc.profiles.find((item) => item.id === 'leader');
+  const leaderSearchUrl = buildSearchUrl(leaderProfile.search, 'Remote', 0);
+  const checkpointReason = classifyLinkedInPage({
+    url: 'https://www.linkedin.com/checkpoint/challenge/AgF123',
+    title: 'Security Verification',
+    sessionCookie: true,
+  }).reason;
+
+  const { factory, calls } = makeFakeBrowser({
+    pagesByOpenIndex: {
+      2: {
+        url: 'https://www.linkedin.com/checkpoint/challenge/AgF123',
+        title: 'Security Verification',
+      },
+    },
+  });
+
+  const { summary, exitCode } = await discover({
+    home,
+    agentBrowserVersion: MIN_AGENT_BROWSER,
+    browserFactory: factory,
+    sleep: async () => {},
+    random: () => 0.5,
+    clock: () => new Date(FIXED_TIME),
+  });
+
+  assert.equal(exitCode, 3);
+  assert.equal(summary.outcome, 'stopped');
+  assert.deepEqual(summary.stop, {
+    state: 'checkpoint',
+    reason: checkpointReason,
+    profileId: 'leader',
+    searchUrl: leaderSearchUrl,
+  });
+  assert.equal(JSON.stringify(summary.stop).includes('AgF123'), false);
+
+  const jobsDoc = readDocument(home, 'jobs');
+  assert.deepEqual(jobsDoc.jobs['linkedin:4100000001'].profileIds, ['mobile']);
+
+  const opens = calls.filter((item) => item.method === 'open');
+  assert.equal(opens.length, 3);
+  assert.equal(calls[calls.length - 1].method, 'close');
+});
+
+test('discover stops when checkpoint appears after settle wait without calling loadCards', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  const { factory, calls } = makeFakeBrowser({
+    pagesByOpenIndex: {
+      0: {
+        switchAfterGuard: {
+          after: 1,
+          state: {
+            url: 'https://www.linkedin.com/checkpoint/challenge/AgF999',
+            title: 'Security Verification',
+          },
+        },
+      },
+    },
+  });
+
+  const { summary, exitCode } = await discover({
+    home,
+    agentBrowserVersion: MIN_AGENT_BROWSER,
+    browserFactory: factory,
+    sleep: async () => {},
+    random: () => 0.5,
+    clock: () => new Date(FIXED_TIME),
+  });
+
+  assert.equal(exitCode, 3);
+  assert.equal(summary.outcome, 'stopped');
+  assert.equal(calls.some((item) => item.method === 'loadCards'), false);
+});
+
+test('discover distinguishes layout-unrecognised zero-card pages from valid empty results', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  const unrecognisedBrowser = makeFakeBrowser({
+    pagesByLocation: {
+      Singapore: {
+        cardsHtml: '<div>mystery markup</div>',
+        bodyHtml: '<div>mystery markup</div>',
+      },
+    },
+  });
+
+  const first = await discover({
+    home,
+    agentBrowserVersion: MIN_AGENT_BROWSER,
+    browserFactory: unrecognisedBrowser.factory,
+    sleep: async () => {},
+    random: () => 0.5,
+    clock: () => new Date(FIXED_TIME),
+  });
+
+  assert.equal(first.exitCode, 4);
+  assert.equal(first.summary.outcome, 'layout-unrecognised');
+  assert.equal(first.summary.profiles[0].searches[1].recognised, false);
+  const jobsDoc = readDocument(home, 'jobs');
+  assert.ok(jobsDoc.jobs['linkedin:4100000001']);
+
+  const emptyBrowser = makeFakeBrowser({
+    pagesByLocation: {
+      Singapore: {
+        cardsHtml: '',
+        bodyHtml: '<div class="jobs-search-no-results-banner"></div>',
+      },
+    },
+  });
+
+  const second = await discover({
+    home,
+    agentBrowserVersion: MIN_AGENT_BROWSER,
+    browserFactory: emptyBrowser.factory,
+    sleep: async () => {},
+    random: () => 0.5,
+    clock: () => new Date('2026-11-30T10:25:00.000Z'),
+  });
+
+  assert.equal(second.exitCode, 0);
+  assert.equal(second.summary.outcome, 'completed');
+  assert.equal(second.summary.profiles[0].searches[1].empty, true);
+  assert.equal(second.summary.profiles[0].searches[1].recognised, true);
+});
+
+test('discover treats a page redirected to /feed/ as zero cards and unrecognised', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  const { factory } = makeFakeBrowser({
+    pagesByLocation: {
+      Singapore: {
+        url: 'https://www.linkedin.com/feed/',
+        title: 'Feed | LinkedIn',
+        cardsHtml: fixture,
+        bodyHtml: '<div class="jobs-search-no-results-banner"></div>',
+      },
+    },
+  });
+
+  const { summary, exitCode } = await discover({
+    home,
+    agentBrowserVersion: MIN_AGENT_BROWSER,
+    browserFactory: factory,
+    sleep: async () => {},
+    random: () => 0.5,
+    clock: () => new Date(FIXED_TIME),
+  });
+
+  assert.equal(exitCode, 4);
+  assert.equal(summary.outcome, 'layout-unrecognised');
+  assert.equal(summary.profiles[0].searches[1].cards, 0);
+  assert.equal(summary.profiles[0].searches[1].recognised, false);
+});
+
+test('discover handles browser failure on second page by saving first page jobs and writing summary', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  const { factory, calls } = makeFakeBrowser({ throwOnOpenIndex: 1 });
+
+  const { summary, exitCode } = await discover({
+    home,
+    agentBrowserVersion: MIN_AGENT_BROWSER,
+    browserFactory: factory,
+    sleep: async () => {},
+    random: () => 0.5,
+    clock: () => new Date(FIXED_TIME),
+  });
+
+  assert.equal(exitCode, 1);
+  assert.equal(summary.outcome, 'failed');
+  assert.ok(summary.error.includes('timed out'));
+  const jobsDoc = readDocument(home, 'jobs');
+  assert.ok(jobsDoc.jobs['linkedin:4100000001']);
+  assert.equal(calls[calls.length - 1].method, 'close');
+  assert.equal(existsSync(join(home, summary.files.json)), true);
+  assert.equal(existsSync(join(home, summary.files.markdown)), true);
+});
+
+test('discover validates preconditions before running or writing summaries', async (t) => {
+  const home = setupHome(t);
+  const { factory } = makeFakeBrowser();
+
+  await assert.rejects(
+    () => discover({ home, profileIds: ['nope'], agentBrowserVersion: MIN_AGENT_BROWSER, browserFactory: factory }),
+    (err) => err instanceof UserError && err.message.includes('No search profile with id "nope"'),
+  );
+  await assert.rejects(
+    () => discover({ home, pages: '9', agentBrowserVersion: MIN_AGENT_BROWSER, browserFactory: factory }),
+    (err) => err instanceof UserError && err.message.includes('--pages must be a whole number'),
+  );
+  await assert.rejects(
+    () => discover({ home, pages: '0', agentBrowserVersion: MIN_AGENT_BROWSER, browserFactory: factory }),
+    (err) => err instanceof UserError && err.message.includes('--pages must be a whole number'),
+  );
+  await assert.rejects(
+    () => discover({ home, agentBrowserVersion: null, browserFactory: factory }),
+    (err) => err instanceof UserError && err.message.includes('agent-browser is not installed'),
+  );
+  await assert.rejects(
+    () => discover({ home, agentBrowserVersion: '0.30.0', browserFactory: factory }),
+    (err) => err instanceof UserError && err.message.includes('older than'),
+  );
+
+  updateDocument(home, 'config', (config) => {
+    config.browser.signedInAt = null;
+  });
+  await assert.rejects(
+    () => discover({ home, agentBrowserVersion: MIN_AGENT_BROWSER, browserFactory: factory }),
+    (err) => err instanceof UserError && err.message.includes('not signed in yet'),
+  );
+
+  const emptyHome = join(makeTmp(t), 'empty-home');
+  initHome(emptyHome);
+  updateDocument(emptyHome, 'config', (config) => {
+    config.browser.signedInAt = '2026-11-30T00:00:00.000Z';
+  });
+  await assert.rejects(
+    () => discover({ home: emptyHome, agentBrowserVersion: MIN_AGENT_BROWSER, browserFactory: factory }),
+    (err) => err instanceof UserError && err.message.includes('no search profiles yet'),
+  );
+
+  assert.deepEqual(readdirSync(join(home, 'runs')), []);
+  assert.deepEqual(readdirSync(join(emptyHome, 'runs')), []);
+});
+
+test('discover enforces run lock for live pid, recovers from dead pid and cleans up lock', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  const lockDir = join(home, '.discover-lock');
+  const ownerFile = join(lockDir, 'owner.json');
+  mkdirSync(lockDir, { mode: 0o700 });
+  writeFileSync(ownerFile, `${JSON.stringify({ pid: process.pid, startedAt: FIXED_TIME })}\n`, { mode: 0o600 });
+
+  const { factory } = makeFakeBrowser();
+  await assert.rejects(
+    () => discover({ home, agentBrowserVersion: MIN_AGENT_BROWSER, browserFactory: factory, sleep: async () => {} }),
+    (err) => err instanceof UserError && /Another discovery run/.test(err.message),
+  );
+  assert.equal(existsSync(lockDir), true);
+
+  const deadPid = spawnSync(process.execPath, ['-e', '']).pid;
+  writeFileSync(ownerFile, `${JSON.stringify({ pid: deadPid, startedAt: FIXED_TIME })}\n`, { mode: 0o600 });
+
+  const { exitCode } = await discover({
+    home,
+    agentBrowserVersion: MIN_AGENT_BROWSER,
+    browserFactory: factory,
+    sleep: async () => {},
+    random: () => 0.5,
+    clock: () => new Date(FIXED_TIME),
+  });
+  assert.equal(exitCode, 0);
+  assert.equal(existsSync(lockDir), false);
+});
+
+test('createAgentBrowser spawns agent-browser with expected flags, handles close, hides cookie output and times out', (t) => {
+  const tmp = makeTmp(t);
+  const binPath = join(tmp, 'fake-agent-browser');
+  const logPath = join(tmp, 'ab.log');
+  const statePath = join(tmp, 'state.json');
+
+  const script = `#!/usr/bin/env node
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
+const argv = process.argv.slice(2);
+const stdin = readFileSync(0, 'utf8');
+if (process.env.FAKE_AB_LOG) {
+  appendFileSync(process.env.FAKE_AB_LOG, JSON.stringify({ argv, stdin }) + '\\n');
+}
+const state = existsSync(${JSON.stringify(statePath)}) ? JSON.parse(readFileSync(${JSON.stringify(statePath)}, 'utf8')) : {};
+if (argv.includes('close')) {
+  if (state.closeMode === 'no-session') {
+    process.stdout.write(JSON.stringify({ success: false, error: 'No active session' }) + '\\n');
+    process.exit(1);
+  }
+  if (state.closeMode === 'other-error') {
+    process.stdout.write(JSON.stringify({ success: false, error: 'Daemon crashed' }) + '\\n');
+    process.exit(1);
+  }
+  process.stdout.write(JSON.stringify({ success: true, data: { closed: true } }) + '\\n');
+  process.exit(0);
+}
+if (argv.includes('cookies')) {
+  if (state.failCookies) {
+    process.stdout.write('SUPER-SECRET-COOKIE-STDOUT\\n');
+    process.stderr.write('SUPER-SECRET-COOKIE-STDERR\\n');
+    process.exit(1);
+  }
+  process.stdout.write(JSON.stringify({ success: true, data: { cookies: [] } }) + '\\n');
+  process.exit(0);
+}
+if (argv.includes('wait')) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2000);
+  process.stdout.write(JSON.stringify({ success: true, data: { ms: 2000, waited: 'timeout' } }) + '\\n');
+  process.exit(0);
+}
+if (argv.includes('eval')) {
+  process.stdout.write(JSON.stringify({ success: true, data: { origin: 'https://www.linkedin.com', result: 'eval-cards-html' } }) + '\\n');
+  process.exit(0);
+}
+if (argv.includes('url')) {
+  process.stdout.write(JSON.stringify({ success: true, data: { url: 'https://www.linkedin.com/jobs/search/' } }) + '\\n');
+  process.exit(0);
+}
+if (argv.includes('title')) {
+  process.stdout.write(JSON.stringify({ success: true, data: { title: 'Jobs | LinkedIn' } }) + '\\n');
+  process.exit(0);
+}
+if (argv.includes('html')) {
+  process.stdout.write(JSON.stringify({ success: true, data: { html: '<body>ok</body>' } }) + '\\n');
+  process.exit(0);
+}
+process.stdout.write(JSON.stringify({ success: true, data: { url: 'https://www.linkedin.com/jobs/search/' } }) + '\\n');
+`;
+  writeFileSync(binPath, script, { mode: 0o755 });
+  chmodSync(binPath, 0o755);
+
+  const prevLog = process.env.FAKE_AB_LOG;
+  process.env.FAKE_AB_LOG = logPath;
+  t.after(() => {
+    if (prevLog === undefined) delete process.env.FAKE_AB_LOG;
+    else process.env.FAKE_AB_LOG = prevLog;
+  });
+
+  const profileDir = join(tmp, 'profile');
+  const browser = createAgentBrowser({ bin: binPath, session: 'cv-apply', profileDir, headed: false });
+  browser.open('https://www.linkedin.com/jobs/search/?page=1');
+  browser.open('https://www.linkedin.com/jobs/search/?page=2');
+  assert.equal(browser.url(), 'https://www.linkedin.com/jobs/search/');
+  assert.equal(browser.title(), 'Jobs | LinkedIn');
+  assert.equal(browser.bodyHtml(), '<body>ok</body>');
+  assert.equal(browser.loadCards(), 'eval-cards-html');
+
+  const headedBrowser = createAgentBrowser({ bin: binPath, session: 'cv-apply', profileDir, headed: true });
+  headedBrowser.open('https://www.linkedin.com/jobs/search/?headed=1');
+
+  const logs = readFileSync(logPath, 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line));
+  const nonHeadedPrefix = ['--session', 'cv-apply', '--json', '--profile', profileDir, '--no-webmcp'];
+  const headedPrefix = ['--session', 'cv-apply', '--json', '--profile', profileDir, '--headed', '--no-webmcp'];
+  for (const entry of logs.slice(0, 6)) {
+    assert.deepEqual(entry.argv.slice(0, 6), nonHeadedPrefix);
+  }
+  assert.deepEqual(logs[0].argv, [...nonHeadedPrefix, 'open', 'https://www.linkedin.com/jobs/search/?page=1']);
+  assert.deepEqual(logs[1].argv, [...nonHeadedPrefix, 'open', 'https://www.linkedin.com/jobs/search/?page=2']);
+  assert.equal(logs[5].stdin, LOAD_CARDS_SCRIPT);
+  assert.deepEqual(logs[6].argv, [...headedPrefix, 'open', 'https://www.linkedin.com/jobs/search/?headed=1']);
+
+  writeFileSync(statePath, JSON.stringify({ closeMode: 'no-session' }));
+  browser.close();
+  const afterCloseLogs = readFileSync(logPath, 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line));
+  assert.deepEqual(afterCloseLogs[7].argv, [...nonHeadedPrefix, 'close']);
+
+  writeFileSync(statePath, JSON.stringify({ closeMode: 'other-error' }));
+  assert.throws(
+    () => browser.close(),
+    (err) => err instanceof BrowserError && err.message.includes('Daemon crashed'),
+  );
+
+  writeFileSync(statePath, JSON.stringify({ failCookies: true }));
+  assert.throws(
+    () => browser.cookies(),
+    (err) => err instanceof BrowserError && !err.message.includes('SUPER-SECRET-COOKIE'),
+  );
+
+  writeFileSync(statePath, JSON.stringify({}));
+  const fastTimeoutBrowser = createAgentBrowser({ bin: binPath, session: 'cv-apply', profileDir, timeouts: { other: 300 } });
+  assert.throws(
+    () => fastTimeoutBrowser.wait(10),
+    (err) => err instanceof BrowserError && /timed out/.test(err.message),
+  );
+});
+
+test('cv-apply CLI discover exits 2 on uninitialised home or invalid --pages', (t) => {
+  const uninitHome = join(makeTmp(t), 'uninit');
+  const first = spawnSync(process.execPath, [cliPath, 'discover'], {
+    env: { ...process.env, CV_APPLY_HOME: uninitHome },
+    encoding: 'utf8',
+  });
+  assert.equal(first.status, 2);
+  assert.ok(JSON.parse(first.stderr).error.includes('run init first'));
+
+  const home = setupHome(t, { withLeader: false });
+  const second = spawnSync(process.execPath, [cliPath, 'discover', '--pages', '9'], {
+    env: { ...process.env, CV_APPLY_HOME: home },
+    encoding: 'utf8',
+  });
+  assert.equal(second.status, 2);
+  assert.ok(JSON.parse(second.stderr).error.includes('--pages must be a whole number'));
+});
+
+test('discover rejects a page whose location filter mismatches requested location and cards', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  const { factory } = makeFakeBrowser({
+    pagesByLocation: {
+      Singapore: {
+        cardsHtml: liveFixture,
+        bodyHtml: '<div role="button" aria-label="Location Canada"></div>',
+      },
+    },
+  });
+
+  const { summary, exitCode } = await discover({
+    home,
+    agentBrowserVersion: MIN_AGENT_BROWSER,
+    browserFactory: factory,
+    sleep: async () => {},
+    random: () => 0.5,
+    clock: () => new Date(FIXED_TIME),
+  });
+
+  assert.equal(exitCode, 4);
+  assert.equal(summary.outcome, 'layout-unrecognised');
+  const singaporeSearch = summary.profiles[0].searches.find((search) => search.location === 'Singapore');
+  assert.equal(singaporeSearch.recognised, false);
+  assert.equal(singaporeSearch.locationShown, 'Canada');
+  assert.equal(singaporeSearch.cards, 0);
+
+  const jobsDoc = readDocument(home, 'jobs');
+  assert.equal(jobsDoc.jobs['linkedin:4488625975'], undefined);
+  assert.ok(jobsDoc.jobs['linkedin:4100000001']);
+});
+
+test('LOAD_CARDS_SCRIPT selects job-card-component-ref- elements', () => {
+  assert.equal(LOAD_CARDS_SCRIPT.includes('job-card-component-ref-'), true);
+});

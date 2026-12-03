@@ -79,6 +79,7 @@ test('upsertProfile creates a valid profile with defaults', () => {
   const profile = upsertProfile(doc, validProfile(), now);
   assert.equal(profile.id, 'mobile');
   assert.equal(profile.search.postedWithin, 'week');
+  assert.deepEqual(profile.search.locations, [{ name: 'Remote', geoId: null }]);
   assert.equal(profile.search.minSalary, null);
   assert.deepEqual(profile.pdf, { autoGenerate: true, ownPdf: null });
   assert.equal(profile.createdAt, now);
@@ -153,6 +154,30 @@ test('upsertProfile deduplicates keywords case-insensitively and stores minSalar
   );
   assert.deepEqual(profile.search.keywords, ['Flutter']);
   assert.deepEqual(profile.search.minSalary, { amount: 3000, currency: 'USD', period: 'month' });
+});
+
+test('upsertProfile accepts location geoIds and deduplicates names case-insensitively', () => {
+  const doc = defaultDocument('profiles');
+  const profile = upsertProfile(doc, validProfile({
+    search: {
+      ...validProfile().search,
+      locations: [{ name: 'Vietnam', geoId: 104195383 }, { name: 'vIeTnAm', geoId: '9' }],
+    },
+  }));
+  assert.deepEqual(profile.search.locations, [{ name: 'Vietnam', geoId: '104195383' }]);
+});
+
+test('upsertProfile rejects invalid location geoIds, missing names and more than 10 places', () => {
+  const invalid = [
+    [{ name: 'Vietnam', geoId: 'abc' }],
+    [{ geoId: '104195383' }],
+    Array.from({ length: 11 }, (_, index) => `Place ${index}`),
+  ];
+  for (const locations of invalid) {
+    assert.throws(() => upsertProfile(defaultDocument('profiles'), validProfile({
+      search: { ...validProfile().search, locations },
+    })), UserError);
+  }
 });
 
 test('removeProfile removes existing profile and throws on unknown id', () => {
@@ -308,6 +333,25 @@ test('CLI profile upsert and list', (t) => {
   const badRes = runCli(home, ['profile', 'upsert'], '{bad');
   assert.equal(badRes.status, 2);
   assert.ok(JSON.parse(badRes.stderr).error.includes('not valid JSON'));
+});
+
+test('CLI profile from-url reads a LinkedIn search URL from stdin without writing profile data', (t) => {
+  const tmp = makeTmp(t);
+  const home = join(tmp, 'home');
+  const url = 'https://www.linkedin.com/jobs/search/?keywords=Flutter%20OR%20%22iOS%20developer%22&geoId=104195383&location=Vietnam&f_TPR=r604800&f_WT=2%2C3&f_E=4&sortBy=DD&f_AL=true';
+  const res = runCli(home, ['profile', 'from-url'], url);
+  assert.equal(res.status, 0);
+  assert.deepEqual(JSON.parse(res.stdout), {
+    keywords: ['Flutter', 'iOS developer'],
+    location: { name: 'Vietnam', geoId: '104195383' },
+    workTypes: ['remote', 'hybrid'],
+    seniority: ['mid-senior'],
+    postedWithin: 'week',
+    ignored: ['f_AL'],
+  });
+  assert.equal(existsSync(home), false);
+  const rejected = runCli(home, ['profile', 'from-url'], 'https://www.linkedin.com/feed/');
+  assert.equal(rejected.status, 2);
 });
 
 test('CLI cap set requires --accept-risk above 0', (t) => {
