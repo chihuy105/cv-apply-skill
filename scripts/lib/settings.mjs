@@ -7,6 +7,7 @@ export const SENIORITY = ['internship', 'entry', 'associate', 'mid-senior', 'dir
 export const POSTED_WITHIN = ['day', 'week', 'month'];
 export const SALARY_PERIODS = ['year', 'month', 'hour'];
 export const MIN_AGENT_BROWSER = '0.38.1';
+export const BROWSER_PATHS = ['agent-browser', 'chrome'];
 
 const ID_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
@@ -229,7 +230,7 @@ export function compareVersions(a, b) {
   return 0;
 }
 
-export function buildStatus({ home, config, profiles, agentBrowserVersion, browserProfileExists, fileExists }) {
+export function buildStatus({ home, config, profiles, agentBrowserVersion, browserProfileExists, fileExists, browser = 'agent-browser' }) {
   const missing = [];
   const agentBrowser = {
     installed: Boolean(agentBrowserVersion),
@@ -238,9 +239,11 @@ export function buildStatus({ home, config, profiles, agentBrowserVersion, brows
     supported: Boolean(agentBrowserVersion) && compareVersions(agentBrowserVersion, MIN_AGENT_BROWSER) >= 0,
   };
   if (!config.connector.verifiedAt) missing.push('connector');
-  if (!agentBrowser.installed) missing.push('agent-browser');
-  else if (!agentBrowser.supported) missing.push('agent-browser-upgrade');
-  if (!config.browser.signedInAt || !browserProfileExists) missing.push('linkedin-sign-in');
+  if (browser === 'agent-browser') {
+    if (!agentBrowser.installed) missing.push('agent-browser');
+    else if (!agentBrowser.supported) missing.push('agent-browser-upgrade');
+    if (!config.browser.signedInAt || !browserProfileExists) missing.push('linkedin-sign-in');
+  }
   if (profiles.profiles.length === 0) missing.push('search-profiles');
   const profileSummaries = profiles.profiles.map((profile) => {
     const ready = profile.pdf.autoGenerate === true || (Boolean(profile.pdf.ownPdf) && fileExists(profile.pdf.ownPdf));
@@ -258,6 +261,7 @@ export function buildStatus({ home, config, profiles, agentBrowserVersion, brows
     configured: missing.length === 0,
     missing,
     verifyEachRun: ['connector', 'linkedin-session'],
+    browserPath: browser,
     connector: config.connector,
     agentBrowser,
     browser: {

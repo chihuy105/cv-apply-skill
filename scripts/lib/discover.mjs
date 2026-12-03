@@ -16,9 +16,7 @@ export const DELAY_SPREAD_MS = 4000;
 const LOCK_FRESH_MS = 60000;
 const NO_SESSION = /no (?:active |running )?(?:browser|session)|not running|not open|no such session|session not found/i;
 
-export const LOAD_CARDS_SCRIPT = String.raw`(async () => {
-  const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-  const jobLink = /\/jobs\/view\/(?:[^\/?"]*-)?(\d{6,})/;
+export const CARD_FINDER_SOURCE = String.raw`const jobLink = /\/jobs\/view\/(?:[^\/?"]*-)?(\d{6,})/;
   const idOf = (element) => {
     const key = /^job-card-component-ref-(\d{6,})$/.exec(element.getAttribute('componentkey') || '');
     if (key) return key[1];
@@ -36,7 +34,11 @@ export const LOAD_CARDS_SCRIPT = String.raw`(async () => {
     const cards = Array.from(document.querySelectorAll('[data-job-id]'));
     if (cards.length > 0) return cards;
     return Array.from(document.querySelectorAll('a[href*="/jobs/view/"]')).map((link) => link.closest('li') || link.parentElement).filter(Boolean);
-  };
+  };`;
+
+export const LOAD_CARDS_SCRIPT = String.raw`(async () => {
+  const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  ${CARD_FINDER_SOURCE}
   const seen = new Map();
   for (let round = 0; round < 6; round += 1) {
     let changed = false;
@@ -183,7 +185,49 @@ export function parsePages(raw) {
   return value;
 }
 
-function selectProfiles(profiles, ids) {
+export function newRunSummary({ startedAt, pages, headed, profileIds, browser }) {
+  return {
+    schemaVersion: 1,
+    kind: 'discover',
+    id: null,
+    startedAt,
+    finishedAt: null,
+    outcome: 'completed',
+    stop: null,
+    error: null,
+    options: { pages, headed, profileIds, browser },
+    profiles: [],
+    totals: { pages: 0, found: 0, new: 0, seenAgain: 0, reposts: 0, blocked: 0, closed: 0, incomplete: 0, unrecognisedPages: 0 },
+    newJobs: [],
+    files: null,
+  };
+}
+
+export function newProfileEntry(profile) {
+  return { id: profile.id, name: profile.name, searches: [], found: 0, new: 0, seenAgain: 0, reposts: 0, blocked: 0 };
+}
+
+export function newSearch(target) {
+  return { location: target.location, page: target.page, url: target.url, cards: 0, incomplete: 0, empty: false, recognised: true, locationShown: null };
+}
+
+export function recordPage({ search, location, profileId, parsed, page, found }) {
+  if (page !== null && !locationHonoured(location, { locationFilter: page.locationFilter, cards: parsed.cards })) {
+    search.locationShown = page.locationFilter;
+    search.recognised = false;
+    return true;
+  }
+  search.cards = parsed.cards.length;
+  search.incomplete = parsed.incomplete.length;
+  for (const card of parsed.cards) found.push({ profileId, card });
+  if (parsed.cards.length === 0) {
+    search.empty = page !== null && page.emptyMarker;
+    search.recognised = search.empty;
+  }
+  return parsed.cards.length + parsed.incomplete.length < PAGE_SIZE;
+}
+
+export function selectProfiles(profiles, ids) {
   if (ids.length === 0) {
     if (profiles.length === 0) throw new UserError('There are no search profiles yet; do setup step 5 first.');
     return profiles;
@@ -204,7 +248,7 @@ function guardPage(browser) {
   return { ...classifyLinkedInPage({ url, title, sessionCookie }), url };
 }
 
-function onJobsPage(url) {
+export function onJobsPage(url) {
   try {
     return new URL(url).pathname.startsWith('/jobs/');
   } catch {
@@ -212,7 +256,7 @@ function onJobsPage(url) {
   }
 }
 
-function stopRun(summary, check, profileId, searchUrl) {
+export function stopRun(summary, check, profileId, searchUrl) {
   summary.outcome = 'stopped';
   summary.stop = { state: check.state, reason: check.reason, profileId, searchUrl };
 }
@@ -220,14 +264,14 @@ function stopRun(summary, check, profileId, searchUrl) {
 async function readAll({ browser, profiles, pages, summary, found, sleep, random }) {
   browser.close();
   for (const profile of profiles) {
-    const entry = { id: profile.id, name: profile.name, searches: [], found: 0, new: 0, seenAgain: 0, reposts: 0, blocked: 0 };
+    const entry = newProfileEntry(profile);
     summary.profiles.push(entry);
     let finishedLocation = null;
     for (const target of buildSearchUrls(profile, { pages })) {
       if (target.location === finishedLocation) continue;
       if (summary.totals.pages > 0) await sleep(MIN_DELAY_MS + Math.floor(random() * DELAY_SPREAD_MS));
       summary.totals.pages += 1;
-      const search = { location: target.location, page: target.page, url: target.url, cards: 0, incomplete: 0, empty: false, recognised: true, locationShown: null };
+      const search = newSearch(target);
       entry.searches.push(search);
       browser.open(target.url);
       let check = guardPage(browser);
@@ -241,20 +285,7 @@ async function readAll({ browser, profiles, pages, summary, found, sleep, random
       const jobsPage = onJobsPage(check.url);
       const parsed = parseSearchResults(jobsPage ? cardsHtml : '');
       const page = jobsPage ? parseSearchResults(browser.bodyHtml()) : null;
-      if (page !== null && !locationHonoured(target.location, { locationFilter: page.locationFilter, cards: parsed.cards })) {
-        search.locationShown = page.locationFilter;
-        search.recognised = false;
-        finishedLocation = target.location;
-        continue;
-      }
-      search.cards = parsed.cards.length;
-      search.incomplete = parsed.incomplete.length;
-      for (const card of parsed.cards) found.push({ profileId: profile.id, card });
-      if (parsed.cards.length === 0) {
-        search.empty = page !== null && page.emptyMarker;
-        search.recognised = search.empty;
-      }
-      if (parsed.cards.length + parsed.incomplete.length < PAGE_SIZE) finishedLocation = target.location;
+      if (recordPage({ search, location: target.location, profileId: profile.id, parsed, page, found })) finishedLocation = target.location;
     }
   }
   return undefined;
@@ -283,6 +314,46 @@ export function writeRunSummary(home, summary) {
   throw new Error(`No free run summary name in ${dir}.`);
 }
 
+export function finishRun({ home, summary, found, blocklist, clock }) {
+  try {
+    const appliedIds = appliedJobIds(readDocument(home, 'applications'));
+    const complete = summary.outcome === 'completed' && summary.profiles.every((entry) => entry.searches.every((search) => search.recognised));
+    const { outcomes, newJobs, closed } = updateDocument(home, 'jobs', (doc) => {
+      const merged = mergeJobs(doc, found, { now: summary.startedAt, blocklist, appliedIds });
+      const closedIds = complete ? closeUnseenJobs(doc.jobs, { now: summary.startedAt, profileIds: summary.options.profileIds, appliedIds }) : [];
+      return { ...merged, closed: closedIds };
+    });
+    for (const { profileId, outcome } of outcomes) {
+      const entry = summary.profiles.find((item) => item.id === profileId);
+      entry.found += 1;
+      if (outcome === 'new') entry.new += 1;
+      else if (outcome === 'seen-again') entry.seenAgain += 1;
+      else if (outcome === 'repost') entry.reposts += 1;
+      else if (outcome === 'blocked') entry.blocked += 1;
+    }
+    summary.newJobs = newJobs;
+    summary.totals.closed = closed.length;
+  } catch (err) {
+    summary.outcome = 'failed';
+    summary.error = `${summary.error ? `${summary.error} ` : ''}jobs.json was not updated: ${err instanceof Error ? err.message : String(err)}`;
+  }
+  for (const entry of summary.profiles) {
+    summary.totals.found += entry.found;
+    summary.totals.new += entry.new;
+    summary.totals.seenAgain += entry.seenAgain;
+    summary.totals.reposts += entry.reposts;
+    summary.totals.blocked += entry.blocked;
+    for (const search of entry.searches) {
+      summary.totals.incomplete += search.incomplete;
+      if (!search.recognised) summary.totals.unrecognisedPages += 1;
+    }
+  }
+  if (summary.outcome === 'completed' && summary.totals.unrecognisedPages > 0) summary.outcome = 'layout-unrecognised';
+  summary.finishedAt = clock().toISOString();
+  writeRunSummary(home, summary);
+  return { summary, exitCode: EXIT_CODES[summary.outcome] };
+}
+
 export async function discover({
   home,
   profileIds = [],
@@ -303,21 +374,7 @@ export async function discover({
     throw new UserError(`agent-browser ${agentBrowserVersion} is older than ${MIN_AGENT_BROWSER}; run agent-browser upgrade (setup step 2).`);
   }
   return withRunLock(home, async () => {
-    const summary = {
-      schemaVersion: 1,
-      kind: 'discover',
-      id: null,
-      startedAt: clock().toISOString(),
-      finishedAt: null,
-      outcome: 'completed',
-      stop: null,
-      error: null,
-      options: { pages: pageCount, headed, profileIds: selected.map((profile) => profile.id) },
-      profiles: [],
-      totals: { pages: 0, found: 0, new: 0, seenAgain: 0, reposts: 0, blocked: 0, closed: 0, incomplete: 0, unrecognisedPages: 0 },
-      newJobs: [],
-      files: null,
-    };
+    const summary = newRunSummary({ startedAt: clock().toISOString(), pages: pageCount, headed, profileIds: selected.map((profile) => profile.id), browser: 'agent-browser' });
     const found = [];
     const browser = browserFactory({ session: config.browser.session, profileDir: join(home, config.browser.profileDir), headed });
     try {
@@ -330,42 +387,6 @@ export async function discover({
         browser.close();
       } catch {}
     }
-    try {
-      const appliedIds = appliedJobIds(readDocument(home, 'applications'));
-      const complete = summary.outcome === 'completed' && summary.profiles.every((entry) => entry.searches.every((search) => search.recognised));
-      const { outcomes, newJobs, closed } = updateDocument(home, 'jobs', (doc) => {
-        const merged = mergeJobs(doc, found, { now: summary.startedAt, blocklist: config.companyBlocklist, appliedIds });
-        const closedIds = complete ? closeUnseenJobs(doc.jobs, { now: summary.startedAt, profileIds: summary.options.profileIds, appliedIds }) : [];
-        return { ...merged, closed: closedIds };
-      });
-      for (const { profileId, outcome } of outcomes) {
-        const entry = summary.profiles.find((item) => item.id === profileId);
-        entry.found += 1;
-        if (outcome === 'new') entry.new += 1;
-        else if (outcome === 'seen-again') entry.seenAgain += 1;
-        else if (outcome === 'repost') entry.reposts += 1;
-        else if (outcome === 'blocked') entry.blocked += 1;
-      }
-      summary.newJobs = newJobs;
-      summary.totals.closed = closed.length;
-    } catch (err) {
-      summary.outcome = 'failed';
-      summary.error = `${summary.error ? `${summary.error} ` : ''}jobs.json was not updated: ${err instanceof Error ? err.message : String(err)}`;
-    }
-    for (const entry of summary.profiles) {
-      summary.totals.found += entry.found;
-      summary.totals.new += entry.new;
-      summary.totals.seenAgain += entry.seenAgain;
-      summary.totals.reposts += entry.reposts;
-      summary.totals.blocked += entry.blocked;
-      for (const search of entry.searches) {
-        summary.totals.incomplete += search.incomplete;
-        if (!search.recognised) summary.totals.unrecognisedPages += 1;
-      }
-    }
-    if (summary.outcome === 'completed' && summary.totals.unrecognisedPages > 0) summary.outcome = 'layout-unrecognised';
-    summary.finishedAt = clock().toISOString();
-    writeRunSummary(home, summary);
-    return { summary, exitCode: EXIT_CODES[summary.outcome] };
+    return finishRun({ home, summary, found, blocklist: config.companyBlocklist, clock });
   });
 }

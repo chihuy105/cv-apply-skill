@@ -296,6 +296,18 @@ test('buildStatus computes missing checklist items and readiness', () => {
   assert.deepEqual(ready.missing, []);
 });
 
+test('buildStatus on the Claude in Chrome path needs no agent-browser or dedicated profile', () => {
+  const home = '/tmp/cv-apply-home';
+  const config = defaultDocument('config');
+  const profiles = defaultDocument('profiles');
+  const chrome = buildStatus({ home, config, profiles, agentBrowserVersion: null, browserProfileExists: false, fileExists: () => false, browser: 'chrome' });
+  assert.deepEqual(chrome.missing, ['connector', 'search-profiles']);
+  assert.equal(chrome.browserPath, 'chrome');
+  const agent = buildStatus({ home, config, profiles, agentBrowserVersion: null, browserProfileExists: false, fileExists: () => false });
+  assert.equal(agent.browserPath, 'agent-browser');
+  assert.ok(agent.missing.includes('agent-browser'));
+});
+
 test('CLI status on non-existent home returns initialized false', (t) => {
   const tmp = makeTmp(t);
   const home = join(tmp, 'home');
