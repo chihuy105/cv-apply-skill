@@ -5,7 +5,7 @@ import { UserError, readDocument, updateDocument } from './store.mjs';
 import { MIN_AGENT_BROWSER, compareVersions } from './settings.mjs';
 import { classifyLinkedInPage, hasSessionCookie } from './linkedin-guard.mjs';
 import { MAX_PAGES, PAGE_SIZE, buildSearchUrls } from './search-url.mjs';
-import { formatRunMarkdown, locationHonoured, mergeJobs, parseSearchResults } from './jobs.mjs';
+import { appliedJobIds, formatRunMarkdown, locationHonoured, mergeJobs, parseSearchResults } from './jobs.mjs';
 import { closeUnseenJobs } from './dedupe.mjs';
 
 export const EXIT_CODES = { completed: 0, failed: 1, stopped: 3, 'layout-unrecognised': 4 };
@@ -331,8 +331,7 @@ export async function discover({
       } catch {}
     }
     try {
-      const applications = readDocument(home, 'applications').applications;
-      const appliedIds = Array.isArray(applications) ? applications.map((application) => application.jobId).filter((id) => typeof id === 'string') : [];
+      const appliedIds = appliedJobIds(readDocument(home, 'applications'));
       const complete = summary.outcome === 'completed' && summary.profiles.every((entry) => entry.searches.every((search) => search.recognised));
       const { outcomes, newJobs, closed } = updateDocument(home, 'jobs', (doc) => {
         const merged = mergeJobs(doc, found, { now: summary.startedAt, blocklist: config.companyBlocklist, appliedIds });

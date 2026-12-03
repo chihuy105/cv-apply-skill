@@ -19,6 +19,7 @@ import {
 } from './lib/settings.mjs';
 import { classifyLinkedInPage, hasSessionCookie } from './lib/linkedin-guard.mjs';
 import { createAgentBrowser, discover } from './lib/discover.mjs';
+import { addManualJob } from './lib/manual.mjs';
 import { parseSearchUrl } from './lib/search-url.mjs';
 
 const USAGE = `Usage: cv-apply <command>
@@ -28,6 +29,7 @@ const USAGE = `Usage: cv-apply <command>
   browser mark-signed-in
   guard --url <url> [--title <title>] [--cookies-stdin]
   discover [--profile <id>]... [--pages <1-5>] [--headed]
+  job add                     (one job as JSON on stdin)
   cap set <n> [--accept-risk]
   profile upsert              (one profile as JSON on stdin)
   profile from-url            (one LinkedIn job search URL on stdin)
@@ -146,6 +148,10 @@ async function run(argv) {
       print(summary);
       return exitCode;
     }
+    case 'job':
+      if (sub !== 'add' || rest.length > 0) throw usage();
+      print(addManualJob(home, parseJson(readStdin(), 'The job input')));
+      return 0;
     case 'cap':
       if (sub !== 'set' || rest.length !== 1) throw usage();
       print(updateDocument(home, 'config', (config) => setDailyCap(config, rest[0], values['accept-risk'] === true)));

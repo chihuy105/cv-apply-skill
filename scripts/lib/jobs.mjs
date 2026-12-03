@@ -1,5 +1,6 @@
 import { CLOSE_UNSEEN_DAYS, createDuplicateIndex, normalizeText, reopenIfClosedUnseen } from './dedupe.mjs';
 import { normalizeCompanyName } from './settings.mjs';
+import { JOB_SOURCES } from './sources.mjs';
 
 const ID_REF = /data-occludable-job-id="(\d{6,})"|data-job-id="(\d{6,})"|componentkey="job-card-component-ref-(\d{6,})"|urn:li:jobPosting:(\d{6,})|\/jobs\/view\/(?:[a-z0-9%-]*-)?(\d{6,})/gi;
 const EMPTY_MARKER = /jobs-search-no-results|jobs-search-two-pane__no-results|no-results-banner|No matching jobs found|<h2\b[^>]*>\s*No results found\s*<\/h2>/i;
@@ -15,8 +16,6 @@ const DESCRIPTIVE_FIELDS = ['url', 'title', 'company', 'location', 'workType', '
 const MAX_TITLE = 300;
 const MAX_COMPANY = 200;
 const MAX_LOCATION = 200;
-
-export const JOB_SOURCES = ['linkedin'];
 
 export function jobKey(source, sourceId) {
   if (!JOB_SOURCES.includes(source)) throw new Error(`Unknown job source "${source}".`);
@@ -203,6 +202,7 @@ export function locationHonoured(wanted, { locationFilter, cards }) {
 }
 
 function addProfile(job, profileId) {
+  if (profileId === null) return;
   if (!Array.isArray(job.profileIds)) job.profileIds = [];
   if (!job.profileIds.includes(profileId)) job.profileIds.push(profileId);
 }
@@ -230,6 +230,14 @@ export function mergeJobs(doc, found, { now, blocklist = [], appliedIds = [] }) 
     if (existing) {
       existing.lastSeenAt = now;
       addProfile(existing, profileId);
+      if (existing.origin === 'manual' && card.origin !== 'manual') {
+        for (const field of DESCRIPTIVE_FIELDS) {
+          if (card[field] !== null && card[field] !== undefined) existing[field] = card[field];
+        }
+        existing.normalizedTitle = existing.title ? normalizeTitle(existing.title) : null;
+        existing.normalizedCompany = existing.company ? normalizeCompanyName(existing.company) : null;
+        delete existing.origin;
+      }
       for (const field of DESCRIPTIVE_FIELDS) {
         if ((existing[field] === null || existing[field] === undefined) && card[field] !== null && card[field] !== undefined) existing[field] = card[field];
       }
@@ -263,7 +271,7 @@ export function mergeJobs(doc, found, { now, blocklist = [], appliedIds = [] }) 
       postedAt: card.postedAt,
       firstSeenAt: now,
       lastSeenAt: now,
-      profileIds: [profileId],
+      profileIds: profileId === null ? [] : [profileId],
       alternates: [],
       easyApply: card.easyApply,
       applyUrl: null,
@@ -275,6 +283,7 @@ export function mergeJobs(doc, found, { now, blocklist = [], appliedIds = [] }) 
       gaps: [],
       hidden: false,
     };
+    if (card.origin === 'manual') job.origin = 'manual';
     doc.jobs[key] = job;
     index.add(job);
     newIds.push(key);
@@ -285,6 +294,11 @@ export function mergeJobs(doc, found, { now, blocklist = [], appliedIds = [] }) 
     return { id, title: job.title, company: job.company, location: job.location, url: job.url, profileIds: [...job.profileIds] };
   });
   return { outcomes, newJobs };
+}
+
+export function appliedJobIds(applicationsDoc) {
+  const applications = applicationsDoc.applications;
+  return Array.isArray(applications) ? applications.map((application) => application.jobId).filter((id) => typeof id === 'string') : [];
 }
 
 function outcomeSentence(summary) {
