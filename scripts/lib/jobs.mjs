@@ -1,6 +1,6 @@
 import { CLOSE_UNSEEN_DAYS, createDuplicateIndex, normalizeText, reopenIfClosedUnseen } from './dedupe.mjs';
 import { normalizeCompanyName } from './settings.mjs';
-import { JOB_SOURCES } from './sources.mjs';
+import { JOB_SOURCES, SOURCES } from './sources.mjs';
 
 const ID_REF = /data-occludable-job-id="(\d{6,})"|data-job-id="(\d{6,})"|componentkey="job-card-component-ref-(\d{6,})"|urn:li:jobPosting:(\d{6,})|\/jobs\/view\/(?:[a-z0-9%-]*-)?(\d{6,})/gi;
 const EMPTY_MARKER = /jobs-search-no-results|jobs-search-two-pane__no-results|no-results-banner|No matching jobs found|<h2\b[^>]*>\s*No results found\s*<\/h2>/i;
@@ -348,12 +348,30 @@ function sourceLine(entry) {
   }
 }
 
+function boardLine(board) {
+  const name = `${SOURCES[board.source] ? SOURCES[board.source].label : board.source} ${board.board} (${board.company})`;
+  switch (board.status) {
+    case 'ok':
+      return `- ${name}: ${board.jobs} jobs on the board, ${board.matched} matched a search profile keyword${board.complete ? '.' : `; not read completely. Reason: ${board.reason}`}`;
+    case 'skipped':
+      return `- ${name}: not read. Reason: ${board.reason}`;
+    default:
+      return `- ${name}: failed. Reason: ${board.reason}`;
+  }
+}
+
 export function formatRunMarkdown(summary) {
   const lines = [`# cv-apply discovery run ${summary.id}`, '', `Started ${summary.startedAt}, finished ${summary.finishedAt}.`, outcomeSentence(summary), ''];
   if (summary.allSourcesFailed) lines.push(ALL_SOURCES_FAILED, '');
   lines.push('## Sources', '');
   for (const entry of summary.sources) lines.push(sourceLine(entry));
   lines.push('');
+  const boards = Array.isArray(summary.boards) ? summary.boards : [];
+  if (boards.length > 0) {
+    lines.push('## Company job boards', '');
+    for (const board of boards) lines.push(boardLine(board));
+    lines.push('');
+  }
   for (const profile of summary.profiles) {
     const pages = profile.searches.length;
     lines.push(`## ${profile.name} (${profile.id})`, '');

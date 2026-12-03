@@ -1,12 +1,12 @@
 ---
 name: cv-apply
-description: Find LinkedIn jobs and apply with your CVBuilderKit CVs. Use when the user asks to set up cv-apply or job hunting with CVBuilderKit, to find or discover new LinkedIn jobs for their search profiles, to add one job by hand from a link or a pasted job description, to change a cv-apply search profile, the daily auto-submit cap, the company blocklist or a category's CV PDF choice, or to check cv-apply status.
+description: Find LinkedIn jobs and apply with your CVBuilderKit CVs. Use when the user asks to set up cv-apply or job hunting with CVBuilderKit, to find or discover new LinkedIn jobs for their search profiles, to add one job by hand from a link or a pasted job description, to change a cv-apply search profile, the daily auto-submit cap, the company blocklist, the company job boards discovery also reads or a category's CV PDF choice, or to check cv-apply status.
 ---
 
 # cv-apply
 
 cv-apply searches LinkedIn for jobs that fit the user's CVBuilderKit CVs, with one search profile per category CV (for example Mobile, Full Stack, AI Engineer, Leader).
-This release ships setup, status, job discovery and adding one job by hand.
+This release ships setup, status, job discovery (LinkedIn, plus the public Greenhouse job boards of companies the user lists) and adding one job by hand.
 CV matching, dashboards and applying arrive in later releases; if the user asks for them, say so plainly.
 
 ## Which browser
@@ -67,7 +67,8 @@ Exit 1 is an unexpected error: show it and stop.
 | `profile remove <id>` / `profile list` | Removes one search profile / lists them. |
 | `pdf auto <id>` / `pdf own <id> <path>` | Per profile: let cv-apply generate the CV PDF from CVBuilderKit, or copy the user's own PDF. |
 | `blocklist add\|remove <company>...` / `blocklist list` | The shared list of companies never to apply to. |
-| `discover [--profile <id>]... [--pages <1-5>] [--headed]` | agent-browser path: reads LinkedIn job search results for every search profile (or the named ones), read-only, saves the jobs to jobs.json and writes a run summary. |
+| `board add greenhouse <board> --company <name>` / `board remove greenhouse <board>` / `board list` | Company job boards every discovery run reads after LinkedIn; `<board>` is the company part of the board's link. |
+| `discover [--profile <id>]... [--pages <1-5>] [--headed]` | agent-browser path: reads LinkedIn job search results for every search profile (or the named ones), read-only, then reads the listed company job boards, saves the jobs to jobs.json and writes a run summary. |
 | `discover plan [--profile <id>]... [--pages <1-5>]` | Claude in Chrome path: prints the pages to read (`targets`), `planId`, `sessionUrl` and `readScript`; writes nothing. |
 | `discover ingest [--profile <id>]... [--pages <1-5>]` | Claude in Chrome path: reads the page results as JSON on stdin, checks them, saves the jobs to jobs.json and writes a run summary, like `discover`. |
 | `job add` | Adds one job by hand, read as JSON on stdin (a link, a pasted job description, or both); never opens the link. |
@@ -75,7 +76,7 @@ Exit 1 is an unexpected error: show it and stop.
 ## What to do
 
 - "Set up cv-apply", first use, or `status` shows `configured: false`: read `<skill folder>/references/setup.md` and follow it.
-- A change to one setting (a search profile, the daily cap, the blocklist, a PDF choice): run `status`, then read `<skill folder>/references/setup.md` and do only that step.
+- A change to one setting (a search profile, the daily cap, the blocklist, a company job board, a PDF choice): run `status`, then read `<skill folder>/references/setup.md` and do only that step.
 - "cv-apply status": run `status` and summarise it in plain sentences: profiles, daily cap, blocklist, PDF choices, and anything under `missing`.
 - "Find jobs", "discover jobs", "run cv-apply" or similar: read `<skill folder>/references/discovery.md` and follow it for the browser path you picked.
 - "Add this job", a pasted job link or a pasted job description: read `<skill folder>/references/discovery.md`, section "Add one job by hand", and follow it.

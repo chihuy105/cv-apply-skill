@@ -95,14 +95,16 @@ export function reopenIfClosedUnseen(job) {
   return true;
 }
 
-export function closeUnseenJobs(jobs, { now, source, profileIds, appliedIds = [] }) {
+export function closeUnseenJobs(jobs, { now, source, profileIds, boards = null, appliedIds = [] }) {
   const isApplied = appliedTo(appliedIds);
   const searched = new Set(profileIds);
+  const boardSet = Array.isArray(boards) ? new Set(boards.map((board) => String(board).toLowerCase())) : null;
   const nowTime = timeOf(now);
   const closed = [];
   if (nowTime === null || typeof source !== 'string') return closed;
   for (const job of Object.values(jobs)) {
     if (job.source !== source || job.status !== 'new' || isApplied(job)) continue;
+    if (boardSet !== null && (typeof job.board !== 'string' || !boardSet.has(job.board.toLowerCase()))) continue;
     if (!Array.isArray(job.profileIds) || !job.profileIds.some((id) => searched.has(id))) continue;
     const seen = lastSeenTime(job);
     if (seen === null || nowTime - seen <= CLOSE_UNSEEN_DAYS * DAY_MS) continue;

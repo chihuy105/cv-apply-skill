@@ -158,16 +158,24 @@ To delete one, run `<cv-apply> profile remove <id>`.
 Ask for companies cv-apply must never apply to, such as the current employer; it is optional and shared by every profile.
 Run `<cv-apply> blocklist add "<company>" ...`, or `blocklist remove` to take one off.
 
-## Step 7: CV PDF per profile
+## Step 7: Company job boards (optional)
+
+Ask whether there are companies whose own job board cv-apply should also check in every discovery run; it is optional.
+cv-apply can read a company's public Greenhouse job board (links on `job-boards.greenhouse.io` or `boards.greenhouse.io`); Lever and Ashby boards are not read yet.
+For each company, ask for its board link and the company name, take the board name from the link (the first part after the host, `acme` in `https://job-boards.greenhouse.io/acme`), and run `<cv-apply> board add greenhouse <board> --company "<company name>"`.
+Only jobs whose title contains one of a search profile's keywords are kept, from any location.
+Run `<cv-apply> board list` to show them, or `<cv-apply> board remove greenhouse <board>` to take one off.
+
+## Step 8: CV PDF per profile
 
 For each profile ask whether cv-apply should generate the PDF from the CVBuilderKit CV when it applies (each generated PDF counts as one download in the user's daily CVBuilderKit download limit), or use a PDF the user already has.
 
 - Generate: `<cv-apply> pdf auto <id>`.
 - Own PDF: ask for the file path, then `<cv-apply> pdf own <id> "<path>"`; the file is copied into the data folder.
 
-## Step 8: Finish
+## Step 9: Finish
 
 Run `<cv-apply> status`.
-When `configured` is true, summarise in a few plain sentences: each profile and its CV, the daily cap, the blocklist and the PDF choices.
+When `configured` is true, summarise in a few plain sentences: each profile and its CV, the daily cap, the blocklist, the company job boards and the PDF choices.
 When something is still listed under `missing`, name it and offer to do that step.
 Offer to look for jobs now; when the user agrees, read `references/discovery.md` in the skill folder and follow it.

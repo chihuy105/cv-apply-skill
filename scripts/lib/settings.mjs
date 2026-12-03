@@ -1,6 +1,7 @@
 import { chmodSync, closeSync, copyFileSync, existsSync, openSync, readSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { UserError } from './store.mjs';
+import { BOARD_NAME, BOARD_SOURCES, SOURCES } from './sources.mjs';
 
 export const WORK_TYPES = ['onsite', 'hybrid', 'remote'];
 export const SENIORITY = ['internship', 'entry', 'associate', 'mid-senior', 'director', 'executive'];
@@ -8,6 +9,7 @@ export const POSTED_WITHIN = ['day', 'week', 'month'];
 export const SALARY_PERIODS = ['year', 'month', 'hour'];
 export const MIN_AGENT_BROWSER = '0.38.1';
 export const BROWSER_PATHS = ['agent-browser', 'chrome'];
+export const MAX_BOARDS = 30;
 
 const ID_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
@@ -173,6 +175,52 @@ export function removeFromBlocklist(config, names) {
   return { removed, companyBlocklist: config.companyBlocklist };
 }
 
+export function listBoards(config) {
+  return Array.isArray(config.boards) ? config.boards : [];
+}
+
+function boardSource(raw) {
+  if (BOARD_SOURCES.includes(raw)) return raw;
+  if (typeof raw === 'string' && Object.hasOwn(SOURCES, raw) && raw !== 'linkedin' && raw !== 'manual') {
+    throw new UserError(`${SOURCES[raw].label} job boards are not read yet; this release reads only: ${BOARD_SOURCES.join(', ')}.`);
+  }
+  throw new UserError(`The job board source must be one of: ${BOARD_SOURCES.join(', ')}.`);
+}
+
+function boardName(raw) {
+  const name = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (!BOARD_NAME.test(name)) {
+    throw new UserError('The board name must be the company part of the job board link (acme in https://job-boards.greenhouse.io/acme): letters, digits, dots, dashes and underscores, at most 100 characters.');
+  }
+  return name;
+}
+
+export function addBoard(config, { source, board, company }, now = new Date().toISOString()) {
+  const key = boardSource(source);
+  const name = boardName(board);
+  const label = text(company, '--company', 200);
+  const boards = listBoards(config);
+  config.boards = boards;
+  const existing = boards.find((item) => item.source === key && item.board === name);
+  if (existing) {
+    existing.company = label;
+    return { board: existing, updated: true, boards };
+  }
+  if (boards.length >= MAX_BOARDS) throw new UserError(`cv-apply reads at most ${MAX_BOARDS} job boards; take one off with board remove first.`);
+  const entry = { source: key, board: name, company: label, addedAt: now };
+  boards.push(entry);
+  return { board: entry, updated: false, boards };
+}
+
+export function removeBoard(config, source, board) {
+  const name = typeof board === 'string' ? board.trim().toLowerCase() : '';
+  const boards = listBoards(config);
+  const existing = boards.find((item) => item.source === source && item.board === name);
+  if (!existing) throw new UserError(`No ${source} job board named "${board}" is listed; run board list to see them.`);
+  config.boards = boards.filter((item) => item !== existing);
+  return { removed: existing, boards: config.boards };
+}
+
 export function assertPdf(path) {
   if (!existsSync(path) || !statSync(path).isFile()) throw new UserError(`No file at ${path}.`);
   const fd = openSync(path, 'r');
@@ -273,6 +321,7 @@ export function buildStatus({ home, config, profiles, agentBrowserVersion, brows
     autoSubmit: config.autoSubmit,
     scoring: config.scoring,
     companyBlocklist: config.companyBlocklist,
+    boards: listBoards(config),
     profiles: profileSummaries,
   };
 }

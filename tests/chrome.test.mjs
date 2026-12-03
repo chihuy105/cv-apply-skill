@@ -20,10 +20,11 @@ import {
   validateReadEntry,
 } from '../scripts/lib/chrome.mjs';
 import { parseSearchResults } from '../scripts/lib/jobs.mjs';
-import { upsertProfile } from '../scripts/lib/settings.mjs';
+import { addBoard, upsertProfile } from '../scripts/lib/settings.mjs';
 import { UserError, initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
 
 const liveFixture = readFileSync(new URL('./fixtures/linkedin-search-results-live.html', import.meta.url), 'utf8');
+const greenhouseFixture = readFileSync(new URL('./fixtures/ats-greenhouse.json', import.meta.url), 'utf8');
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
 const FIXED = () => new Date('2026-12-03T08:00:00.000Z');
 const MEMBER = { member: 3, guest: 0 };
@@ -173,6 +174,19 @@ test('ingestChromeRun saves jobs and writes the run summary', async (t) => {
   assert.deepEqual(summary.sources.map((entry) => [entry.source, entry.status, entry.complete]), [['linkedin', 'ok', true]]);
   assert.equal(summary.sources[0].new, summary.totals.new);
   assert.equal(summary.allSourcesFailed, false);
+});
+
+test('ingestChromeRun reads listed Greenhouse boards', async (t) => {
+  const home = setupHome(t);
+  updateDocument(home, 'config', (config) => addBoard(config, { source: 'greenhouse', board: 'examplecorp', company: 'Example Corp' }));
+  const plan = planChromeRun({ home, pages: '1' });
+  const input = { planId: plan.planId, session: entry(feedRead()), pages: plan.targets.map((target, n) => ({ n, ...entry(searchRead(target.url, cardsRange(n * 10, 2))) })) };
+  const fetchImpl = async (url) => url.endsWith('/robots.txt') ? new Response('User-agent: *\n') : new Response(greenhouseFixture);
+  const { summary, exitCode } = await ingestChromeRun({ home, pages: '1', input, clock: FIXED, fetchImpl, sleep: async () => {} });
+  assert.equal(exitCode, 0);
+  assert.ok(Object.values(readDocument(home, 'jobs').jobs).some((job) => job.source === 'greenhouse'));
+  assert.equal(summary.boards.length, 1);
+  assert.equal(summary.boards[0].status, 'ok');
 });
 
 test('ingestChromeRun stops before any search when the feed is not signed in', async (t) => {
