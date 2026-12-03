@@ -48,9 +48,9 @@ The reference files write this command as `<cv-apply>`; always expand it to the 
 It prints JSON.
 Exit 0 is success.
 Exit 2 is a usage or validation error with `{"error": "..."}` on stderr: tell the user what was wrong in plain words and ask again.
-Exit 3 is a guard stop (see hard rule 7).
+Exit 3 is a guard stop (see hard rule 7); in discovery, jobs from the sources that were read are still saved.
 Exit 4 means discovery could not read some LinkedIn result pages (a layout change); jobs from the other pages were saved.
-Exit 1 is an unexpected error: show it and stop.
+Exit 1 is an unexpected error, or a discovery run in which a source failed: show it; for discovery follow `references/discovery.md`, step 3.
 
 | Command | What it does |
 | --- | --- |
