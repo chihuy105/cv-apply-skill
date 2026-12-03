@@ -1,3 +1,4 @@
+import { CLOSE_UNSEEN_DAYS, createDuplicateIndex, normalizeText, reopenIfClosedUnseen } from './dedupe.mjs';
 import { normalizeCompanyName } from './settings.mjs';
 
 const ID_REF = /data-occludable-job-id="(\d{6,})"|data-job-id="(\d{6,})"|componentkey="job-card-component-ref-(\d{6,})"|urn:li:jobPosting:(\d{6,})|\/jobs\/view\/(?:[a-z0-9%-]*-)?(\d{6,})/gi;
@@ -182,31 +183,40 @@ export function parseSearchResults(html) {
   return { cards, incomplete, emptyMarker: EMPTY_MARKER.test(source), locationFilter };
 }
 
-function normalizeWords(text) {
-  return String(text).normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
-}
-
 export function normalizeTitle(title) {
   if (!title) return null;
-  return normalizeWords(title);
+  return normalizeText(title);
 }
 
 export function placeMatches(wanted, text) {
   if (!wanted || !text) return false;
-  const a = normalizeWords(wanted);
-  const b = normalizeWords(text);
+  const a = normalizeText(wanted);
+  const b = normalizeText(text);
   if (!a || !b) return false;
   return ` ${b} `.includes(` ${a} `) || ` ${a} `.includes(` ${b} `);
 }
 
 export function locationHonoured(wanted, { locationFilter, cards }) {
   if (!locationFilter || placeMatches(wanted, locationFilter)) return true;
-  const want = normalizeWords(wanted);
+  const want = normalizeText(wanted);
   return cards.some((card) => placeMatches(wanted, card.location) || (card.workType !== null && card.workType === want));
 }
 
-export function mergeJobs(doc, found, { now, blocklist = [] }) {
+function addProfile(job, profileId) {
+  if (!Array.isArray(job.profileIds)) job.profileIds = [];
+  if (!job.profileIds.includes(profileId)) job.profileIds.push(profileId);
+}
+
+function recordAlternate(job, id, url, now) {
+  if (!Array.isArray(job.alternates)) job.alternates = [];
+  const known = job.alternates.find((alternate) => alternate.id === id);
+  if (known) known.lastSeenAt = now;
+  else job.alternates.push({ id, url, firstSeenAt: now, lastSeenAt: now });
+}
+
+export function mergeJobs(doc, found, { now, blocklist = [], appliedIds = [] }) {
   const blocked = new Set(blocklist.map(normalizeCompanyName));
+  const index = createDuplicateIndex(doc.jobs, { appliedIds });
   const outcomes = [];
   const newIds = [];
   for (const { profileId, card } of found) {
@@ -217,43 +227,58 @@ export function mergeJobs(doc, found, { now, blocklist = [] }) {
       continue;
     }
     const existing = doc.jobs[key];
-    if (!existing) {
-      doc.jobs[key] = {
-        id: key,
-        source: card.source,
-        sourceId: card.id,
-        url: card.url,
-        title: card.title,
-        normalizedTitle: normalizeTitle(card.title),
-        company: card.company,
-        normalizedCompany,
-        location: card.location,
-        workType: card.workType,
-        postedAt: card.postedAt,
-        firstSeenAt: now,
-        lastSeenAt: now,
-        profileIds: [profileId],
-        easyApply: card.easyApply,
-        applyUrl: null,
-        status: 'new',
-        score: null,
-        bestProfileId: null,
-        gaps: [],
-        hidden: false,
-      };
-      newIds.push(key);
-      outcomes.push({ profileId, id: key, outcome: 'new' });
+    if (existing) {
+      existing.lastSeenAt = now;
+      addProfile(existing, profileId);
+      for (const field of DESCRIPTIVE_FIELDS) {
+        if ((existing[field] === null || existing[field] === undefined) && card[field] !== null && card[field] !== undefined) existing[field] = card[field];
+      }
+      if (!existing.normalizedTitle && existing.title) existing.normalizedTitle = normalizeTitle(existing.title);
+      if (!existing.normalizedCompany && existing.company) existing.normalizedCompany = normalizeCompanyName(existing.company);
+      if (!index.isApplied(existing)) reopenIfClosedUnseen(existing);
+      index.add(existing);
+      outcomes.push({ profileId, id: key, outcome: 'seen-again' });
       continue;
     }
-    existing.lastSeenAt = now;
-    if (!Array.isArray(existing.profileIds)) existing.profileIds = [];
-    if (!existing.profileIds.includes(profileId)) existing.profileIds.push(profileId);
-    for (const key of DESCRIPTIVE_FIELDS) {
-      if ((existing[key] === null || existing[key] === undefined) && card[key] !== null && card[key] !== undefined) existing[key] = card[key];
+    const original = index.alternateOf(key) ?? index.findRepost(card, now);
+    if (original) {
+      recordAlternate(original, key, card.url, now);
+      addProfile(original, profileId);
+      if (!index.isApplied(original)) reopenIfClosedUnseen(original);
+      index.add(original);
+      outcomes.push({ profileId, id: key, outcome: 'repost', repostOf: original.id });
+      continue;
     }
-    if (!existing.normalizedTitle && existing.title) existing.normalizedTitle = normalizeTitle(existing.title);
-    if (!existing.normalizedCompany && existing.company) existing.normalizedCompany = normalizeCompanyName(existing.company);
-    outcomes.push({ profileId, id: key, outcome: 'seen-again' });
+    const job = {
+      id: key,
+      source: card.source,
+      sourceId: card.id,
+      url: card.url,
+      title: card.title,
+      normalizedTitle: normalizeTitle(card.title),
+      company: card.company,
+      normalizedCompany,
+      location: card.location,
+      workType: card.workType,
+      postedAt: card.postedAt,
+      firstSeenAt: now,
+      lastSeenAt: now,
+      profileIds: [profileId],
+      alternates: [],
+      easyApply: card.easyApply,
+      applyUrl: null,
+      status: 'new',
+      closedAt: null,
+      closedReason: null,
+      score: null,
+      bestProfileId: null,
+      gaps: [],
+      hidden: false,
+    };
+    doc.jobs[key] = job;
+    index.add(job);
+    newIds.push(key);
+    outcomes.push({ profileId, id: key, outcome: 'new' });
   }
   const newJobs = newIds.map((id) => {
     const job = doc.jobs[id];
@@ -280,13 +305,15 @@ export function formatRunMarkdown(summary) {
   for (const profile of summary.profiles) {
     const pages = profile.searches.length;
     lines.push(`## ${profile.name} (${profile.id})`, '');
-    lines.push(`Read ${pages} result ${pages === 1 ? 'page' : 'pages'}: ${profile.found} jobs found, ${profile.new} new, ${profile.seenAgain} already known, ${profile.blocked} skipped as blocklisted.`);
+    lines.push(`Read ${pages} result ${pages === 1 ? 'page' : 'pages'}: ${profile.found} jobs found, ${profile.new} new, ${profile.seenAgain} already known, ${profile.reposts} skipped as reposts, ${profile.blocked} skipped as blocklisted.`);
     const unrecognised = profile.searches.filter((search) => !search.recognised && !search.locationShown);
     if (unrecognised.length > 0) lines.push(`Not recognised: ${unrecognised.map((search) => `${search.location} page ${search.page + 1}`).join(', ')}.`);
     const misplaced = profile.searches.filter((search) => search.locationShown);
     if (misplaced.length > 0) lines.push(`Location ignored by LinkedIn: ${misplaced.map((search) => `${search.location} page ${search.page + 1} showed ${search.locationShown}`).join(', ')}; jobs from those pages were not saved.`);
     lines.push('');
   }
+  const closed = summary.totals.closed;
+  if (closed > 0) lines.push(`Marked ${closed} ${closed === 1 ? 'job' : 'jobs'} closed because no run has seen ${closed === 1 ? 'it' : 'them'} for ${CLOSE_UNSEEN_DAYS} days.`, '');
   lines.push('## New jobs', '');
   if (summary.newJobs.length === 0) lines.push('No new jobs.');
   for (const job of summary.newJobs) lines.push(`- ${job.title} - ${job.company ?? 'unknown company'} - ${job.location ?? 'unknown location'}: ${job.url}`);

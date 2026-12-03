@@ -6,6 +6,7 @@ import { MIN_AGENT_BROWSER, compareVersions } from './settings.mjs';
 import { classifyLinkedInPage, hasSessionCookie } from './linkedin-guard.mjs';
 import { MAX_PAGES, PAGE_SIZE, buildSearchUrls } from './search-url.mjs';
 import { formatRunMarkdown, locationHonoured, mergeJobs, parseSearchResults } from './jobs.mjs';
+import { closeUnseenJobs } from './dedupe.mjs';
 
 export const EXIT_CODES = { completed: 0, failed: 1, stopped: 3, 'layout-unrecognised': 4 };
 export const DEFAULT_TIMEOUTS = { open: 60000, eval: 120000, close: 15000, other: 30000 };
@@ -219,7 +220,7 @@ function stopRun(summary, check, profileId, searchUrl) {
 async function readAll({ browser, profiles, pages, summary, found, sleep, random }) {
   browser.close();
   for (const profile of profiles) {
-    const entry = { id: profile.id, name: profile.name, searches: [], found: 0, new: 0, seenAgain: 0, blocked: 0 };
+    const entry = { id: profile.id, name: profile.name, searches: [], found: 0, new: 0, seenAgain: 0, reposts: 0, blocked: 0 };
     summary.profiles.push(entry);
     let finishedLocation = null;
     for (const target of buildSearchUrls(profile, { pages })) {
@@ -313,7 +314,7 @@ export async function discover({
       error: null,
       options: { pages: pageCount, headed, profileIds: selected.map((profile) => profile.id) },
       profiles: [],
-      totals: { pages: 0, found: 0, new: 0, seenAgain: 0, blocked: 0, incomplete: 0, unrecognisedPages: 0 },
+      totals: { pages: 0, found: 0, new: 0, seenAgain: 0, reposts: 0, blocked: 0, closed: 0, incomplete: 0, unrecognisedPages: 0 },
       newJobs: [],
       files: null,
     };
@@ -330,15 +331,24 @@ export async function discover({
       } catch {}
     }
     try {
-      const { outcomes, newJobs } = updateDocument(home, 'jobs', (doc) => mergeJobs(doc, found, { now: summary.startedAt, blocklist: config.companyBlocklist }));
+      const applications = readDocument(home, 'applications').applications;
+      const appliedIds = Array.isArray(applications) ? applications.map((application) => application.jobId).filter((id) => typeof id === 'string') : [];
+      const complete = summary.outcome === 'completed' && summary.profiles.every((entry) => entry.searches.every((search) => search.recognised));
+      const { outcomes, newJobs, closed } = updateDocument(home, 'jobs', (doc) => {
+        const merged = mergeJobs(doc, found, { now: summary.startedAt, blocklist: config.companyBlocklist, appliedIds });
+        const closedIds = complete ? closeUnseenJobs(doc.jobs, { now: summary.startedAt, profileIds: summary.options.profileIds, appliedIds }) : [];
+        return { ...merged, closed: closedIds };
+      });
       for (const { profileId, outcome } of outcomes) {
         const entry = summary.profiles.find((item) => item.id === profileId);
         entry.found += 1;
         if (outcome === 'new') entry.new += 1;
         else if (outcome === 'seen-again') entry.seenAgain += 1;
-        else entry.blocked += 1;
+        else if (outcome === 'repost') entry.reposts += 1;
+        else if (outcome === 'blocked') entry.blocked += 1;
       }
       summary.newJobs = newJobs;
+      summary.totals.closed = closed.length;
     } catch (err) {
       summary.outcome = 'failed';
       summary.error = `${summary.error ? `${summary.error} ` : ''}jobs.json was not updated: ${err instanceof Error ? err.message : String(err)}`;
@@ -347,6 +357,7 @@ export async function discover({
       summary.totals.found += entry.found;
       summary.totals.new += entry.new;
       summary.totals.seenAgain += entry.seenAgain;
+      summary.totals.reposts += entry.reposts;
       summary.totals.blocked += entry.blocked;
       for (const search of entry.searches) {
         summary.totals.incomplete += search.incomplete;
