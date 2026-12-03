@@ -1,0 +1,75 @@
+{
+  "jobs": [
+    {
+      "absolute_url": "https://careers.example.com/jobs?gh_jid=1000000001",
+      "data_compliance": [],
+      "internal_job_id": 2000000001,
+      "location": { "name": "Remote, Vietnam" },
+      "metadata": null,
+      "id": 1000000001,
+      "updated_at": "2026-11-21T10:00:00-05:00",
+      "requisition_id": "R-1",
+      "title": "Senior Flutter Engineer",
+      "company_name": "Example Corp Holdings",
+      "first_published": "2026-11-20T09:00:00-05:00",
+      "language": "en"
+    },
+    {
+      "absolute_url": "https://careers.example.com/jobs?gh_jid=1000000002",
+      "data_compliance": [],
+      "internal_job_id": 2000000002,
+      "location": { "name": "Ho Chi Minh City" },
+      "metadata": null,
+      "id": 1000000002,
+      "updated_at": "2026-11-22T10:00:00-05:00",
+      "requisition_id": "R-2",
+      "title": "iOS Developer",
+      "company_name": "Example Corp Holdings",
+      "first_published": "2026-11-18T09:00:00-05:00",
+      "language": "en"
+    },
+    {
+      "absolute_url": "https://careers.example.com/jobs?gh_jid=1000000003",
+      "data_compliance": [],
+      "internal_job_id": 2000000003,
+      "location": { "name": "Hanoi" },
+      "metadata": null,
+      "id": 1000000003,
+      "updated_at": "2026-11-22T10:00:00-05:00",
+      "requisition_id": "R-3",
+      "title": "Retail Manager",
+      "company_name": "Example Corp Holdings",
+      "first_published": "2026-11-17T09:00:00-05:00",
+      "language": "en"
+    },
+    {
+      "absolute_url": "https://careers.example.com/jobs?gh_jid=1000000004",
+      "data_compliance": [],
+      "internal_job_id": 2000000004,
+      "location": { "name": "Singapore (Hybrid)" },
+      "metadata": null,
+      "id": 1000000004,
+      "updated_at": "2026-11-23T10:00:00-05:00",
+      "requisition_id": "R-4",
+      "title": "Senior C++ Engineer",
+      "company_name": "Example Corp Holdings",
+      "first_published": "2026-11-16T09:00:00-05:00",
+      "language": "en"
+    },
+    {
+      "absolute_url": "https://careers.example.com/jobs?gh_jid=1000000005",
+      "data_compliance": [],
+      "internal_job_id": 2000000005,
+      "location": { "name": "Remote" },
+      "metadata": null,
+      "id": 1000000005,
+      "updated_at": "2026-11-24T10:00:00-05:00",
+      "requisition_id": "R-5",
+      "title": "Biostatistician",
+      "company_name": "Example Corp Holdings",
+      "first_published": null,
+      "language": "en"
+    }
+  ],
+  "meta": { "total": 5 }
+}

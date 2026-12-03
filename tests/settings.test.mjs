@@ -7,12 +7,15 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   addToBlocklist,
+  addBoard,
   buildStatus,
   compareVersions,
   markSignedIn,
+  listBoards,
   parseAgentBrowserVersion,
   recordConnector,
   removeFromBlocklist,
+  removeBoard,
   removeProfile,
   setDailyCap,
   slugify,
@@ -433,6 +436,43 @@ test('CLI concurrency preserves all blocklist updates and cap changes', async (t
   const finalConfig = readDocument(home, 'config');
   assert.equal(finalConfig.autoSubmit.dailyCap, 0);
   assert.equal(finalConfig.companyBlocklist.length, 12);
+});
+
+test('board settings validate, normalize, and remove listed boards', () => {
+  const config = defaultDocument('config');
+  const now = '2026-12-03T00:00:00.000Z';
+  const added = addBoard(config, { source: 'greenhouse', board: 'ExampleCorp', company: 'Example Corp' }, now);
+  assert.deepEqual(added.board, { source: 'greenhouse', board: 'examplecorp', company: 'Example Corp', addedAt: now });
+  assert.equal(added.updated, false);
+  const updated = addBoard(config, { source: 'greenhouse', board: 'ExampleCorp', company: 'Other Name' }, now);
+  assert.equal(updated.updated, true);
+  assert.equal(config.boards.length, 1);
+  assert.equal(updated.board.company, 'Other Name');
+  assert.deepEqual(listBoards({}), []);
+  assert.throws(() => addBoard(config, { source: 'greenhouse', board: 'acme' }), /--company is required\./);
+  assert.throws(() => addBoard(config, { source: 'lever', board: 'acme', company: 'Acme' }), /Lever job boards are not read yet/);
+  assert.throws(() => addBoard(config, { source: 'linkedin', board: 'acme', company: 'Acme' }), /must be one of: greenhouse/);
+  assert.throws(() => addBoard(config, { source: 'nope', board: 'acme', company: 'Acme' }), /must be one of: greenhouse/);
+  assert.throws(() => addBoard(config, { source: 'greenhouse', board: 'bad/name', company: 'Acme' }), /board name/);
+  const many = { boards: Array.from({ length: 30 }, (_, index) => ({ source: 'greenhouse', board: `board${index}`, company: 'Company' })) };
+  assert.throws(() => addBoard(many, { source: 'greenhouse', board: 'extra', company: 'Extra' }), /at most 30/);
+  assert.deepEqual(removeBoard(config, 'greenhouse', 'EXAMPLECORP').boards, []);
+  assert.throws(() => removeBoard(config, 'greenhouse', 'missing'), /No greenhouse job board/);
+  const status = buildStatus({ home: '/tmp/cv-apply-home', config, profiles: defaultDocument('profiles'), agentBrowserVersion: null, browserProfileExists: false, fileExists: () => false });
+  assert.ok(Array.isArray(status.boards));
+});
+
+test('CLI board commands add, list, refuse unread sources, and remove', (t) => {
+  const home = join(makeTmp(t), 'home');
+  runCli(home, ['init']);
+  assert.equal(runCli(home, ['board', 'add', 'greenhouse', 'ExampleCorp', '--company', 'Example Corp']).status, 0);
+  let listed = JSON.parse(runCli(home, ['board', 'list']).stdout);
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0].board, 'examplecorp');
+  assert.equal(runCli(home, ['board', 'add', 'lever', 'acme', '--company', 'Acme']).status, 2);
+  assert.equal(runCli(home, ['board', 'remove', 'greenhouse', 'examplecorp']).status, 0);
+  listed = JSON.parse(runCli(home, ['board', 'list']).stdout);
+  assert.deepEqual(listed, []);
 });
 
 test('CLI unknown command exits 2 with usage error', (t) => {

@@ -466,6 +466,21 @@ test('formatRunMarkdown lists each source and shows the banner when every source
   assert.ok(partial.includes('- LinkedIn: read, but not completely, so none of its jobs were closed as unseen;'));
 });
 
+test('formatRunMarkdown lists company boards only when present', () => {
+  const base = { id: 'run', startedAt: 'now', finishedAt: 'now', outcome: 'completed', allSourcesFailed: false, sources: [], profiles: [], totals: { closed: 0 }, newJobs: [] };
+  const boards = [
+    { source: 'greenhouse', board: 'acme', company: 'Acme', status: 'ok', complete: true, jobs: 5, matched: 2, reason: null },
+    { source: 'greenhouse', board: 'beta', company: 'Beta', status: 'ok', complete: false, jobs: 3, matched: 1, reason: 'partial response' },
+    { source: 'greenhouse', board: 'missing', company: 'Missing', status: 'error', complete: false, jobs: 0, matched: 0, reason: 'not found' },
+  ];
+  const markdown = formatRunMarkdown({ ...base, boards });
+  assert.ok(markdown.includes('## Company job boards'));
+  assert.ok(markdown.includes('- Greenhouse acme (Acme): 5 jobs on the board, 2 matched a search profile keyword.'));
+  assert.ok(markdown.includes('- Greenhouse beta (Beta): 3 jobs on the board, 1 matched a search profile keyword; not read completely. Reason: partial response'));
+  assert.ok(markdown.includes('- Greenhouse missing (Missing): failed. Reason: not found'));
+  assert.equal(formatRunMarkdown({ ...base, boards: [] }).includes('## Company job boards'), false);
+});
+
 test('appliedJobIds lists string job ids from applications.json', () => {
   assert.deepEqual(appliedJobIds({ applications: [{ jobId: 'linkedin:1' }, { jobId: 42 }, {}, { jobId: 'manual:abc' }] }), ['linkedin:1', 'manual:abc']);
   assert.deepEqual(appliedJobIds({ applications: null }), []);

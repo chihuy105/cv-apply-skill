@@ -8,11 +8,12 @@ import { fileURLToPath } from 'node:url';
 import { BrowserError, LOAD_CARDS_SCRIPT, createAgentBrowser, discover, newRunSummary, runDiscovery } from '../scripts/lib/discover.mjs';
 import { classifyLinkedInPage } from '../scripts/lib/linkedin-guard.mjs';
 import { buildSearchUrl } from '../scripts/lib/search-url.mjs';
-import { MIN_AGENT_BROWSER, upsertProfile } from '../scripts/lib/settings.mjs';
+import { MIN_AGENT_BROWSER, addBoard, upsertProfile } from '../scripts/lib/settings.mjs';
 import { UserError, initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
 
 const fixture = readFileSync(new URL('./fixtures/linkedin-search-cards.html', import.meta.url), 'utf8');
 const liveFixture = readFileSync(new URL('./fixtures/linkedin-search-results-live.html', import.meta.url), 'utf8');
+const greenhouseFixture = readFileSync(new URL('./fixtures/ats-greenhouse.json', import.meta.url), 'utf8');
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
 const FIXED_TIME = '2026-11-30T10:20:30.000Z';
 
@@ -236,6 +237,7 @@ test('discover skips reposts, keeps them as alternates and closes unseen new job
   assert.deepEqual(summary.options.sources, ['linkedin']);
   assert.equal(summary.allSourcesFailed, false);
   assert.deepEqual(summary.sources, [{ source: 'linkedin', label: 'LinkedIn', status: 'ok', complete: true, reason: null, found: summary.totals.found, new: 2, seenAgain: 2, reposts: 4, blocked: 2, closed: 1 }]);
+  assert.deepEqual(summary.boards, []);
   assert.ok(markdown.includes('## Sources'));
   assert.ok(markdown.includes('- LinkedIn: read completely;'));
   assert.equal(markdown.includes('Every job source failed'), false);
@@ -626,6 +628,83 @@ test('runDiscovery ignores a source key inside a returned close scope', async (t
   const { summary } = await runDiscovery({ home, summary: runnerSummary(), sources, blocklist: [], clock: () => new Date(FIXED_TIME) });
   assert.equal(summary.totals.closed, 0);
   assert.equal(readDocument(home, 'jobs').jobs['linkedin:4000000003'].status, 'new');
+});
+
+test('discover reads listed Greenhouse boards after LinkedIn and keeps profile counts LinkedIn-only', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  updateDocument(home, 'config', (config) => addBoard(config, { source: 'greenhouse', board: 'examplecorp', company: 'Example Corp' }));
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push({ url, init });
+    if (url.endsWith('/robots.txt')) return new Response('User-agent: *\nDisallow: /embed/\n');
+    return new Response(greenhouseFixture);
+  };
+  const { summary, exitCode } = await discover({ home, agentBrowserVersion: MIN_AGENT_BROWSER, browserFactory: makeFakeBrowser().factory, sleep: async () => {}, fetchImpl, random: () => 0.5, clock: () => new Date(FIXED_TIME) });
+  assert.equal(exitCode, 0);
+  assert.deepEqual(summary.options.sources, ['linkedin', 'greenhouse']);
+  const jobs = readDocument(home, 'jobs').jobs;
+  assert.equal(jobs['greenhouse:1000000001'].board, 'examplecorp');
+  assert.equal(jobs['greenhouse:1000000001'].company, 'Example Corp');
+  assert.deepEqual(jobs['greenhouse:1000000001'].profileIds, ['mobile']);
+  assert.equal(summary.boards[0].status, 'ok');
+  assert.equal(summary.sources[1].found, summary.boards[0].matched);
+  assert.equal(summary.profiles[0].found, summary.sources[0].found);
+  assert.equal(calls.length, 2);
+});
+
+test('discover closes complete board scope while failed board stays open', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  updateDocument(home, 'config', (config) => {
+    addBoard(config, { source: 'greenhouse', board: 'examplecorp', company: 'Example Corp' });
+    addBoard(config, { source: 'greenhouse', board: 'missingco', company: 'Missing Corp' });
+  });
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs['greenhouse:9000000001'] = seededJob('greenhouse:9000000001', { source: 'greenhouse', sourceId: '9000000001', board: 'examplecorp', company: 'Example Corp', lastSeenAt: '2026-10-21T00:00:00.000Z' });
+    doc.jobs['greenhouse:9000000002'] = seededJob('greenhouse:9000000002', { source: 'greenhouse', sourceId: '9000000002', board: 'missingco', company: 'Missing Corp', lastSeenAt: '2026-10-21T00:00:00.000Z' });
+  });
+  const fetchImpl = async (url) => url.endsWith('/robots.txt') ? new Response('User-agent: *\n') : url.includes('/missingco/') ? new Response('', { status: 404 }) : new Response(greenhouseFixture);
+  const { summary, exitCode } = await discover({ home, agentBrowserVersion: MIN_AGENT_BROWSER, browserFactory: makeFakeBrowser().factory, sleep: async () => {}, fetchImpl, random: () => 0.5, clock: () => new Date(FIXED_TIME) });
+  assert.equal(exitCode, 1);
+  assert.equal(summary.outcome, 'failed');
+  const jobs = readDocument(home, 'jobs').jobs;
+  assert.equal(jobs['greenhouse:9000000001'].status, 'closed');
+  assert.equal(jobs['greenhouse:9000000001'].closedReason, 'unseen');
+  assert.equal(jobs['greenhouse:9000000002'].status, 'new');
+  assert.ok(jobs['greenhouse:1000000001']);
+});
+
+test('discover reads listed boards after a LinkedIn checkpoint', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  updateDocument(home, 'config', (config) => addBoard(config, { source: 'greenhouse', board: 'examplecorp', company: 'Example Corp' }));
+  const fetchImpl = async (url) => url.endsWith('/robots.txt') ? new Response('User-agent: *\n') : new Response(greenhouseFixture);
+  const browser = makeFakeBrowser({ pagesByOpenIndex: { 0: { url: 'https://www.linkedin.com/checkpoint/challenge/test', title: 'Security Verification' } } });
+  const { summary, exitCode } = await discover({ home, agentBrowserVersion: MIN_AGENT_BROWSER, browserFactory: browser.factory, sleep: async () => {}, fetchImpl, clock: () => new Date(FIXED_TIME) });
+  assert.equal(exitCode, 3);
+  assert.equal(summary.outcome, 'stopped');
+  assert.equal(summary.sources[0].status, 'blocked');
+  assert.equal(summary.sources[1].status, 'ok');
+  assert.ok(readDocument(home, 'jobs').jobs['greenhouse:1000000001']);
+});
+
+test('discover makes no board requests when no boards are listed', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  let calls = 0;
+  const { summary } = await discover({ home, agentBrowserVersion: MIN_AGENT_BROWSER, browserFactory: makeFakeBrowser().factory, sleep: async () => {}, fetchImpl: async () => { calls += 1; return new Response(); }, random: () => 0.5, clock: () => new Date(FIXED_TIME) });
+  assert.equal(calls, 0);
+  assert.deepEqual(summary.sources.map((entry) => entry.source), ['linkedin']);
+});
+
+test('runDiscovery applies board-scoped closes for an error result', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs['greenhouse:9000000001'] = seededJob('greenhouse:9000000001', { source: 'greenhouse', sourceId: '9000000001', board: 'examplecorp', lastSeenAt: '2026-10-01T00:00:00.000Z' });
+    doc.jobs['greenhouse:9000000002'] = seededJob('greenhouse:9000000002', { source: 'greenhouse', sourceId: '9000000002', board: 'other', lastSeenAt: '2026-10-01T00:00:00.000Z' });
+  });
+  const sources = [{ source: 'greenhouse', read: async () => ({ status: 'error', reason: 'x', closeScope: { profileIds: ['mobile'], boards: ['examplecorp'] } }) }];
+  await runDiscovery({ home, summary: runnerSummary(), sources, blocklist: [], clock: () => new Date(FIXED_TIME) });
+  const jobs = readDocument(home, 'jobs').jobs;
+  assert.equal(jobs['greenhouse:9000000001'].status, 'closed');
+  assert.equal(jobs['greenhouse:9000000002'].status, 'new');
 });
 
 test('discover treats a page redirected to /feed/ as zero cards and unrecognised', async (t) => {

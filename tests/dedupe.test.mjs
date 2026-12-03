@@ -116,3 +116,16 @@ test('closeUnseenJobs closes only jobs of the source it is given', () => {
   assert.equal(unsourced.status, 'new');
   assert.deepEqual(closeUnseenJobs(jobs, { now, source: 'greenhouse', profileIds: ['mobile'] }), [board.id]);
 });
+
+test('closeUnseenJobs scopes company board closures to the listed boards', () => {
+  const now = '2026-11-30T00:00:00.000Z';
+  const matching = job('greenhouse:5100000001', { source: 'greenhouse', board: 'examplecorp', lastSeenAt: '2026-10-01T00:00:00.000Z' });
+  const other = job('greenhouse:5100000002', { source: 'greenhouse', board: 'other', lastSeenAt: '2026-10-01T00:00:00.000Z' });
+  const missing = job('greenhouse:5100000003', { source: 'greenhouse', board: null, lastSeenAt: '2026-10-01T00:00:00.000Z' });
+  const jobs = Object.fromEntries([matching, other, missing].map((item) => [item.id, item]));
+  assert.deepEqual(closeUnseenJobs(jobs, { now, source: 'greenhouse', profileIds: ['mobile'], boards: ['ExampleCorp'] }), [matching.id]);
+  assert.deepEqual([matching.status, other.status, missing.status], ['closed', 'new', 'new']);
+  const untouched = job('greenhouse:5100000004', { source: 'greenhouse', board: 'examplecorp', lastSeenAt: '2026-10-01T00:00:00.000Z' });
+  assert.deepEqual(closeUnseenJobs({ [untouched.id]: untouched }, { now, source: 'greenhouse', profileIds: ['mobile'], boards: [] }), []);
+  assert.equal(untouched.status, 'new');
+});

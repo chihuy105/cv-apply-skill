@@ -6,12 +6,15 @@ import { parseArgs } from 'node:util';
 import { FILES, UserError, initHome, readDocument, resolveHome, updateDocument } from './lib/store.mjs';
 import {
   BROWSER_PATHS,
+  addBoard,
   addToBlocklist,
   buildStatus,
+  listBoards,
   markSignedIn,
   parseAgentBrowserVersion,
   recordConnector,
   removeFromBlocklist,
+  removeBoard,
   removeProfile,
   setDailyCap,
   upsertProfile,
@@ -45,7 +48,10 @@ const USAGE = `Usage: cv-apply <command>
   pdf own <profileId> <path>
   blocklist add <company>...
   blocklist remove <company>...
-  blocklist list`;
+  blocklist list
+  board add <source> <board> --company <name>
+  board remove <source> <board>
+  board list`;
 
 function print(value) {
   process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
@@ -92,6 +98,7 @@ async function run(argv) {
       pages: { type: 'string' },
       headed: { type: 'boolean' },
       browser: { type: 'string' },
+      company: { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     },
   });
@@ -233,6 +240,20 @@ async function run(argv) {
       }
       if (sub === 'remove' && rest.length > 0) {
         print(updateDocument(home, 'config', (config) => removeFromBlocklist(config, rest)));
+        return 0;
+      }
+      throw usage();
+    case 'board':
+      if (sub === 'list' && rest.length === 0) {
+        print(listBoards(readDocument(home, 'config')));
+        return 0;
+      }
+      if (sub === 'add' && rest.length === 2) {
+        print(updateDocument(home, 'config', (config) => addBoard(config, { source: rest[0], board: rest[1], company: values.company })));
+        return 0;
+      }
+      if (sub === 'remove' && rest.length === 2) {
+        print(updateDocument(home, 'config', (config) => removeBoard(config, rest[0], rest[1])));
         return 0;
       }
       throw usage();

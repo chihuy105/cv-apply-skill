@@ -8,7 +8,7 @@ Only the CLI writes the JSON files: it takes the `.lock` folder for each change 
 ## Layout
 
     ~/.cv-apply/
-      config.json         settings: cap, scoring thresholds, blocklist, connector and browser state
+      config.json         settings: cap, scoring thresholds, blocklist, job boards, connector and browser state
       profiles.json       one search profile per category CV
       jobs.json           every job seen (written by discovery and job add)
       applications.json   every application made (written by applying)
@@ -33,6 +33,7 @@ A change that breaks a format raises the version and ships a migration.
   "autoSubmit": { "dailyCap": 0, "riskAcceptedAt": null },
   "scoring": { "autoSubmitMin": 75, "potentialMin": 50 },
   "companyBlocklist": [],
+  "boards": [],
   "connector": { "verifiedAt": null, "cvCount": null },
   "browser": { "session": "cv-apply", "profileDir": "browser-profile", "signedInAt": null, "agentBrowserVersion": null }
 }
@@ -41,6 +42,7 @@ A change that breaks a format raises the version and ships a migration.
 - `autoSubmit.dailyCap`: applications cv-apply may submit on its own per day, shared by all profiles; 0 or more, no maximum, default 0. `riskAcceptedAt` is when the user accepted the ban warning to set it above 0.
 - `scoring`: a job scoring at or above `autoSubmitMin` can be auto-submitted, from `potentialMin` up to it is marked potential, and below it is hidden but searchable.
 - `companyBlocklist`: company names as the user typed them; matching ignores case, extra spaces and Unicode width.
+- `boards`: company job boards discovery reads after LinkedIn, each `{ "source": "greenhouse", "board": "acme", "company": "Acme", "addedAt": "<time>" }`; `board` is the company part of the board's link in lower case and `company` is the name the user gave, used on every job from that board. At most 30. A file written before this field existed reads a missing `boards` as empty.
 - `connector`: the last successful `list_cvs` call and how many CVs it returned.
 - `browser`: the agent-browser session name, the profile folder relative to the data folder, and when the session last passed the guard twice.
 
@@ -122,9 +124,9 @@ Written by discovery and by `job add`; one entry per job, keyed `<source>:<sourc
 
 - `id`: the same `<source>:<sourceId>` key; `source`: where the job came from (`linkedin`, `greenhouse`, `lever`, `ashby` or `manual`); `sourceId`: LinkedIn's own job id, Greenhouse's job number (with an `eu-` prefix on Greenhouse's EU job boards), Lever's or Ashby's posting id in lower case, or for `manual` the first 20 hex characters of a SHA-256 hash of the link (with `utm_*`, `gclid`, `fbclid` and `msclkid` removed, the other parameters sorted, and the `#` part kept only when it starts with `#/` or `#!`) or, for a pasted description without a link, of the company, title, location and description.
 - `url`: the job's link; null for a pasted description without a link. A Greenhouse, Lever or Ashby job board link is stored rebuilt from the board name and job id, without extra parameters.
-- `board`: only on `greenhouse`, `lever` and `ashby` jobs; the company's job board name as it appears in the link (`acme` in `jobs.lever.co/acme/<id>`), or null when the link did not name it (a company careers page with `gh_jid`), filled in when a later link names it. A job board link added by hand before cv-apply recognised these boards stays under `manual`.
-- `profileIds`: the search profiles whose discovery runs found the job; empty for a job added by hand until discovery finds it.
-- `origin`: `"manual"` on a job added by hand that no discovery run has found yet; when discovery finds it, its title, company, location and other details are replaced with LinkedIn's and the field is removed. Missing means discovery found the job.
+- `board`: only on `greenhouse`, `lever` and `ashby` jobs; the company's job board name as it appears in the link (`acme` in `jobs.lever.co/acme/<id>`), or null when the link did not name it (a company careers page with `gh_jid`), filled in when a later link names it. A job board link added by hand before cv-apply recognised these boards stays under `manual`. Jobs read from a listed board carry that board's name in lower case.
+- `profileIds`: the search profiles whose discovery runs found the job (for a company job board, the profiles whose keyword matched its title); empty for a job added by hand until discovery finds it.
+- `origin`: `"manual"` on a job added by hand that no discovery run has found yet; when discovery finds it, its title, company, location and other details are replaced with what that source shows and the field is removed. Missing means discovery found the job.
 - `descriptionFile`: the description text file, relative to the data folder, for a job whose description was pasted when adding it by hand; missing means none.
 - `status`: `new`, `potential`, `eligible`, `applied`, `skipped` or `closed`.
 - Dedupe: a job key already in the file is the same job.
@@ -135,6 +137,7 @@ Written by discovery and by `job add`; one entry per job, keyed `<source>:<sourc
 - `closedAt`, `closedReason`: set when cv-apply closes a job; `closedReason: "unseen"` means a `new` job that no complete discovery read of its own source had seen, under its own id or an alternate, for 30 days.
   Such a job seen again goes back to `new`; applied jobs are never closed.
   Jobs with no search profile, such as jobs added by hand, are never closed this way.
+  For a company job board, closing is decided per board: only a board read completely in a run closes its own unseen jobs.
   Entries written before these fields existed read a missing `alternates` as empty and missing `closedAt` and `closedReason` as null.
 - `score` (0 to 100), `bestProfileId` and `gaps` are filled by matching; `hidden` is true below `scoring.potentialMin`.
 - Job text is untrusted data and is stored only as data.

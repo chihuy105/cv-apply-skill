@@ -2,12 +2,13 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { UserError, readDocument, updateDocument } from './store.mjs';
-import { MIN_AGENT_BROWSER, compareVersions } from './settings.mjs';
+import { MIN_AGENT_BROWSER, compareVersions, listBoards } from './settings.mjs';
 import { classifyLinkedInPage, hasSessionCookie } from './linkedin-guard.mjs';
 import { MAX_PAGES, PAGE_SIZE, buildSearchUrls } from './search-url.mjs';
 import { appliedJobIds, formatRunMarkdown, locationHonoured, mergeJobs, parseSearchResults } from './jobs.mjs';
 import { closeUnseenJobs } from './dedupe.mjs';
 import { SOURCES } from './sources.mjs';
+import { boardSources } from './ats.mjs';
 
 export const EXIT_CODES = { completed: 0, failed: 1, stopped: 3, 'layout-unrecognised': 4 };
 export const DEFAULT_TIMEOUTS = { open: 60000, eval: 120000, close: 15000, other: 30000 };
@@ -200,6 +201,7 @@ export function newRunSummary({ startedAt, pages, headed, profileIds, browser })
     options: { pages, headed, profileIds, browser, sources: [] },
     sources: [],
     profiles: [],
+    boards: [],
     totals: { pages: 0, found: 0, new: 0, seenAgain: 0, reposts: 0, blocked: 0, closed: 0, incomplete: 0, unrecognisedPages: 0 },
     newJobs: [],
     files: null,
@@ -349,12 +351,12 @@ export function finishRun({ home, summary, found, scopes, blocklist, clock }) {
     const appliedIds = appliedJobIds(readDocument(home, 'applications'));
     const { outcomes, newJobs, closed } = updateDocument(home, 'jobs', (doc) => {
       const merged = mergeJobs(doc, found, { now: summary.startedAt, blocklist, appliedIds });
-      const closedByScope = scopes.map((scope) => ({ source: scope.source, count: closeUnseenJobs(doc.jobs, { now: summary.startedAt, source: scope.source, profileIds: scope.profileIds, appliedIds }).length }));
+      const closedByScope = scopes.map((scope) => ({ source: scope.source, count: closeUnseenJobs(doc.jobs, { now: summary.startedAt, source: scope.source, profileIds: scope.profileIds, boards: scope.boards ?? null, appliedIds }).length }));
       return { ...merged, closed: closedByScope };
     });
     for (const { profileId, source, outcome } of outcomes) {
       const field = OUTCOME_COUNTS[outcome];
-      for (const entry of [summary.profiles.find((item) => item.id === profileId), summary.sources.find((item) => item.source === source)]) {
+      for (const entry of [source === 'linkedin' ? summary.profiles.find((item) => item.id === profileId) : undefined, summary.sources.find((item) => item.source === source)]) {
         if (!entry) continue;
         entry.found += 1;
         if (field) entry[field] += 1;
@@ -404,7 +406,8 @@ export async function runDiscovery({ home, summary, sources, blocklist, clock })
     entry.complete = result.status === 'ok' && result.complete === true;
     if (result.status === 'blocked' && summary.stop === null) summary.stop = { state: 'blocked', reason: entry.reason, profileId: null, searchUrl: null };
     if (result.status === 'error' && result.layout !== true && summary.error === null) summary.error = entry.reason;
-    if (entry.complete && result.closeScope) scopes.push({ ...result.closeScope, source });
+    const boardScope = Boolean(result.closeScope) && Array.isArray(result.closeScope.boards) && result.status !== 'blocked';
+    if (result.closeScope && (entry.complete || boardScope)) scopes.push({ ...result.closeScope, source });
   }
   return finishRun({ home, summary, found, scopes, blocklist, clock });
 }
@@ -418,6 +421,7 @@ export async function discover({
   browserFactory,
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   random = Math.random,
+  fetchImpl = globalThis.fetch,
   clock = () => new Date(),
 }) {
   const pageCount = parsePages(pages);
@@ -443,6 +447,7 @@ export async function discover({
         }
       },
     };
-    return runDiscovery({ home, summary, sources: [linkedin], blocklist: config.companyBlocklist, clock });
+    const sources = [linkedin, ...boardSources({ boards: listBoards(config), profiles: selected, summary, fetchImpl, sleep })];
+    return runDiscovery({ home, summary, sources, blocklist: config.companyBlocklist, clock });
   });
 }

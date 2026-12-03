@@ -2,6 +2,8 @@ import { UserError, readDocument } from './store.mjs';
 import { classifyLinkedInPage } from './linkedin-guard.mjs';
 import { buildSearchUrls } from './search-url.mjs';
 import { buildCard, cleanText } from './jobs.mjs';
+import { listBoards } from './settings.mjs';
+import { boardSources } from './ats.mjs';
 import {
   CARD_FINDER_SOURCE,
   linkedInResult,
@@ -271,7 +273,7 @@ function readTargets({ summary, found, selected, targets, reads }) {
   return linkedInResult(summary);
 }
 
-export async function ingestChromeRun({ home, profileIds = [], pages = 1, input, clock = () => new Date() }) {
+export async function ingestChromeRun({ home, profileIds = [], pages = 1, input, clock = () => new Date(), fetchImpl = globalThis.fetch, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) }) {
   const { selected, plan } = buildPlan(home, profileIds, pages);
   const config = readDocument(home, 'config');
   if (!isObject(input)) throw new UserError('The ingest input must be one JSON object with planId, session and pages.');
@@ -290,6 +292,7 @@ export async function ingestChromeRun({ home, profileIds = [], pages = 1, input,
         return readTargets({ summary, found, selected, targets: plan.targets, reads });
       },
     };
-    return runDiscovery({ home, summary, sources: [linkedin], blocklist: config.companyBlocklist, clock });
+    const sources = [linkedin, ...boardSources({ boards: listBoards(config), profiles: selected, summary, fetchImpl, sleep })];
+    return runDiscovery({ home, summary, sources, blocklist: config.companyBlocklist, clock });
   });
 }

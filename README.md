@@ -15,6 +15,7 @@ You talk to it in plain words; you never need to type a terminal command.
 - Setup creates one search profile per category CV: keywords, locations, work types, seniority and an optional minimum salary, plus a company blocklist shared by all profiles.
 - For each profile you choose whether cv-apply generates the CV PDF from CVBuilderKit or uses a PDF you upload.
 - Say "find jobs" and cv-apply reads LinkedIn job search results for each profile, read-only, and keeps every job it finds in a local file.
+- You can also list companies whose public Greenhouse job board each run checks; jobs whose title has one of your keywords are kept.
 - Paste a job link or a job description and cv-apply adds that one job to the same local list, without opening the link.
 - Everything is stored as local JSON files on your machine.
 
