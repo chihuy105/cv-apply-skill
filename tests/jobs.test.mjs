@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { formatRunMarkdown, jobKey, locationHonoured, mergeJobs, normalizeTitle, parseSearchResults, placeMatches } from '../scripts/lib/jobs.mjs';
+import { appliedJobIds, formatRunMarkdown, jobKey, locationHonoured, mergeJobs, normalizeTitle, parseSearchResults, placeMatches } from '../scripts/lib/jobs.mjs';
 
 const fixture = readFileSync(new URL('./fixtures/linkedin-search-cards.html', import.meta.url), 'utf8');
 const liveFixture = readFileSync(new URL('./fixtures/linkedin-search-results-live.html', import.meta.url), 'utf8');
@@ -113,9 +113,12 @@ test('mergeJobs inserts new jobs, skips blocklisted companies and updates existi
     firstSeenAt: firstNow,
     lastSeenAt: firstNow,
     profileIds: ['mobile'],
+    alternates: [],
     easyApply: true,
     applyUrl: null,
     status: 'new',
+    closedAt: null,
+    closedReason: null,
     score: null,
     bestProfileId: null,
     gaps: [],
@@ -179,9 +182,11 @@ test('formatRunMarkdown renders stopped outcome and new jobs list', () => {
         found: 1,
         new: 1,
         seenAgain: 0,
+        reposts: 0,
         blocked: 0,
       },
     ],
+    totals: { closed: 0 },
     newJobs: [
       {
         id: 'linkedin:4100000001',
@@ -194,6 +199,7 @@ test('formatRunMarkdown renders stopped outcome and new jobs list', () => {
     ],
   });
   assert.ok(markdown.includes('Outcome: stopped (checkpoint).'));
+  assert.ok(markdown.includes('0 skipped as reposts'));
   assert.ok(markdown.includes('- Senior Flutter Engineer - Northwind Labs - Ho Chi Minh City, Vietnam: https://www.linkedin.com/jobs/view/4100000001/'));
 });
 
@@ -234,6 +240,7 @@ test('parseSearchResults extracts cards from live search-results fixture', () =>
 
 test('jobKey validates and namespaces job source ids', () => {
   assert.equal(jobKey('linkedin', '4012345678'), 'linkedin:4012345678');
+  assert.equal(jobKey('manual', '0123456789abcdef0123'), 'manual:0123456789abcdef0123');
   for (const [source, sourceId] of [['indeed', '1'], ['linkedin', ''], ['linkedin', 'a:b'], ['linkedin', 42]]) {
     assert.throws(() => jobKey(source, sourceId), Error);
   }
@@ -297,11 +304,137 @@ test('formatRunMarkdown reports location ignored by LinkedIn separately from Not
         found: 0,
         new: 0,
         seenAgain: 0,
+        reposts: 0,
         blocked: 0,
       },
     ],
+    totals: { closed: 0 },
     newJobs: [],
   });
   assert.ok(markdown.includes('Location ignored by LinkedIn: Vietnam page 1 showed Canada'));
   assert.equal(markdown.includes('Not recognised:'), false);
+});
+
+test('mergeJobs keeps same-title jobs in different locations apart', () => {
+  const { cards } = parseSearchResults(liveFixture);
+  const doc = { schemaVersion: 1, jobs: {} };
+  const result = mergeJobs(doc, cards.map((card) => ({ profileId: 'mobile', card })), { now: '2026-11-30T00:00:00.000Z' });
+  assert.equal(Object.keys(doc.jobs).length, 6);
+  assert.ok(doc.jobs['linkedin:4491844981']);
+  assert.ok(doc.jobs['linkedin:4492589978']);
+  assert.equal(result.outcomes.some(({ outcome }) => outcome === 'repost'), false);
+});
+
+test('mergeJobs skips a repost within 30 days and keeps it as an alternate', () => {
+  const { cards } = parseSearchResults(fixture);
+  const doc = { schemaVersion: 1, jobs: {} };
+  mergeJobs(doc, [{ profileId: 'mobile', card: cards[0] }], { now: '2026-11-20T00:00:00.000Z' });
+  const repost = { ...cards[0], id: '4100000101', url: 'https://www.linkedin.com/jobs/view/4100000101/' };
+  const now = '2026-11-30T00:00:00.000Z';
+  const result = mergeJobs(doc, [{ profileId: 'leader', card: repost }], { now });
+  assert.deepEqual(result.outcomes, [{ profileId: 'leader', id: 'linkedin:4100000101', outcome: 'repost', repostOf: 'linkedin:4100000001' }]);
+  assert.equal(doc.jobs['linkedin:4100000101'], undefined);
+  const stored = doc.jobs['linkedin:4100000001'];
+  assert.deepEqual(stored.alternates, [{ id: 'linkedin:4100000101', url: repost.url, firstSeenAt: now, lastSeenAt: now }]);
+  assert.deepEqual(stored.profileIds, ['mobile', 'leader']);
+  assert.equal(stored.lastSeenAt, '2026-11-20T00:00:00.000Z');
+  assert.deepEqual(result.newJobs, []);
+  const later = '2027-01-15T00:00:00.000Z';
+  const repeated = mergeJobs(doc, [{ profileId: 'leader', card: repost }], { now: later });
+  assert.deepEqual(repeated.outcomes, [{ profileId: 'leader', id: 'linkedin:4100000101', outcome: 'repost', repostOf: 'linkedin:4100000001' }]);
+  assert.equal(stored.alternates.length, 1);
+  assert.equal(stored.alternates[0].lastSeenAt, later);
+});
+
+test('mergeJobs stores a same-title job first seen more than 30 days later as new', () => {
+  const { cards } = parseSearchResults(fixture);
+  const doc = { schemaVersion: 1, jobs: {} };
+  mergeJobs(doc, [{ profileId: 'mobile', card: cards[0] }], { now: '2026-10-01T00:00:00.000Z' });
+  const card = { ...cards[0], id: '4100000101', url: 'https://www.linkedin.com/jobs/view/4100000101/' };
+  const result = mergeJobs(doc, [{ profileId: 'leader', card }], { now: '2026-11-30T00:00:00.000Z' });
+  assert.equal(result.outcomes[0].outcome, 'new');
+  assert.ok(doc.jobs['linkedin:4100000101']);
+});
+
+test('mergeJobs treats a match with an applied job as a repost at any age', () => {
+  const { cards } = parseSearchResults(fixture);
+  const card = { ...cards[0], id: '4100000101', url: 'https://www.linkedin.com/jobs/view/4100000101/' };
+  const makeDoc = () => {
+    const doc = { schemaVersion: 1, jobs: {} };
+    mergeJobs(doc, [{ profileId: 'mobile', card: cards[0] }], { now: '2025-06-01T00:00:00.000Z' });
+    return doc;
+  };
+  const oldNow = '2026-11-30T00:00:00.000Z';
+  const applied = makeDoc();
+  applied.jobs['linkedin:4100000001'].status = 'applied';
+  assert.equal(mergeJobs(applied, [{ profileId: 'leader', card }], { now: oldNow }).outcomes[0].outcome, 'repost');
+  const listed = makeDoc();
+  assert.equal(mergeJobs(listed, [{ profileId: 'leader', card }], { now: oldNow, appliedIds: ['linkedin:4100000001'] }).outcomes[0].outcome, 'repost');
+});
+
+test('mergeJobs catches a repost inside one call', () => {
+  const { cards } = parseSearchResults(fixture);
+  const doc = { schemaVersion: 1, jobs: {} };
+  const repost = { ...cards[0], id: '4100000101', url: 'https://www.linkedin.com/jobs/view/4100000101/' };
+  const result = mergeJobs(doc, [{ profileId: 'mobile', card: cards[0] }, { profileId: 'leader', card: repost }], { now: '2026-11-30T00:00:00.000Z' });
+  assert.deepEqual(result.outcomes.map(({ outcome }) => outcome), ['new', 'repost']);
+  assert.equal(Object.keys(doc.jobs).length, 1);
+});
+
+test('mergeJobs never matches jobs without a company', () => {
+  const { cards } = parseSearchResults(fixture);
+  const doc = { schemaVersion: 1, jobs: {} };
+  const missingCompany = { ...cards[0], company: null };
+  mergeJobs(doc, [{ profileId: 'mobile', card: missingCompany }], { now: '2026-11-20T00:00:00.000Z' });
+  const copy = { ...missingCompany, id: '4100000101', url: 'https://www.linkedin.com/jobs/view/4100000101/' };
+  assert.equal(mergeJobs(doc, [{ profileId: 'leader', card: copy }], { now: '2026-11-30T00:00:00.000Z' }).outcomes[0].outcome, 'new');
+});
+
+test('mergeJobs re-indexes a job whose location was filled in the same call', () => {
+  const { cards } = parseSearchResults(fixture);
+  const doc = { schemaVersion: 1, jobs: {} };
+  mergeJobs(doc, [{ profileId: 'mobile', card: { ...cards[0], location: null } }], { now: '2026-11-20T00:00:00.000Z' });
+  const repost = { ...cards[0], id: '4100000101', url: 'https://www.linkedin.com/jobs/view/4100000101/' };
+  const result = mergeJobs(doc, [{ profileId: 'leader', card: cards[0] }, { profileId: 'leader', card: repost }], { now: '2026-11-30T00:00:00.000Z' });
+  assert.deepEqual(result.outcomes.map(({ outcome }) => outcome), ['seen-again', 'repost']);
+});
+
+test('mergeJobs reopens unseen closures when seen again unless applied', () => {
+  const { cards } = parseSearchResults(fixture);
+  const makeDoc = () => {
+    const doc = { schemaVersion: 1, jobs: {} };
+    mergeJobs(doc, [{ profileId: 'mobile', card: cards[0] }], { now: '2026-11-20T00:00:00.000Z' });
+    Object.assign(doc.jobs['linkedin:4100000001'], { status: 'closed', closedAt: '2026-11-01T00:00:00.000Z', closedReason: 'unseen' });
+    return doc;
+  };
+  const seen = makeDoc();
+  assert.equal(mergeJobs(seen, [{ profileId: 'mobile', card: cards[0] }], { now: '2026-11-30T00:00:00.000Z' }).outcomes[0].outcome, 'seen-again');
+  assert.deepEqual([seen.jobs['linkedin:4100000001'].status, seen.jobs['linkedin:4100000001'].closedAt, seen.jobs['linkedin:4100000001'].closedReason], ['new', null, null]);
+  const applied = makeDoc();
+  mergeJobs(applied, [{ profileId: 'mobile', card: cards[0] }], { now: '2026-11-30T00:00:00.000Z', appliedIds: ['linkedin:4100000001'] });
+  assert.equal(applied.jobs['linkedin:4100000001'].status, 'closed');
+  const alternate = makeDoc();
+  alternate.jobs['linkedin:4100000001'].alternates = [{ id: 'linkedin:4100000101', url: 'u', firstSeenAt: 'x', lastSeenAt: 'x' }];
+  const repost = { ...cards[0], id: '4100000101', url: 'https://www.linkedin.com/jobs/view/4100000101/' };
+  assert.equal(mergeJobs(alternate, [{ profileId: 'leader', card: repost }], { now: '2026-11-30T00:00:00.000Z' }).outcomes[0].outcome, 'repost');
+  assert.equal(alternate.jobs['linkedin:4100000001'].status, 'new');
+});
+
+test('formatRunMarkdown reports closed jobs with singular and plural wording', () => {
+  const summary = {
+    id: '20261130T000000Z',
+    startedAt: '2026-11-30T00:00:00.000Z',
+    finishedAt: '2026-11-30T00:01:00.000Z',
+    outcome: 'completed',
+    profiles: [],
+    newJobs: [],
+    totals: { closed: 2 },
+  };
+  assert.ok(formatRunMarkdown(summary).includes('Marked 2 jobs closed because no run has seen them for 30 days.'));
+  assert.ok(formatRunMarkdown({ ...summary, totals: { closed: 1 } }).includes('Marked 1 job closed because no run has seen it for 30 days.'));
+});
+
+test('appliedJobIds lists string job ids from applications.json', () => {
+  assert.deepEqual(appliedJobIds({ applications: [{ jobId: 'linkedin:1' }, { jobId: 42 }, {}, { jobId: 'manual:abc' }] }), ['linkedin:1', 'manual:abc']);
+  assert.deepEqual(appliedJobIds({ applications: null }), []);
 });

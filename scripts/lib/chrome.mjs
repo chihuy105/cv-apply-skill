@@ -1,7 +1,7 @@
 import { UserError, readDocument } from './store.mjs';
 import { classifyLinkedInPage } from './linkedin-guard.mjs';
 import { buildSearchUrls } from './search-url.mjs';
-import { buildCard, normalizeText } from './jobs.mjs';
+import { buildCard, cleanText } from './jobs.mjs';
 import {
   CARD_FINDER_SOURCE,
   finishRun,
@@ -151,11 +151,11 @@ export function cardsFromRead(read) {
     if (card.title) cards.push(card);
     else incomplete.push(card.id);
   }
-  const label = read.locationLabel !== null && read.locationLabel.startsWith(LOCATION_PREFIX) ? normalizeText(read.locationLabel.slice(LOCATION_PREFIX.length)) : '';
+  const label = read.locationLabel !== null && read.locationLabel.startsWith(LOCATION_PREFIX) ? cleanText(read.locationLabel.slice(LOCATION_PREFIX.length)) : '';
   return {
     cards,
     incomplete,
-    emptyMarker: read.headings.some((heading) => EMPTY_HEADING.test(normalizeText(heading))),
+    emptyMarker: read.headings.some((heading) => EMPTY_HEADING.test(cleanText(heading))),
     locationFilter: label || null,
   };
 }
