@@ -1,0 +1,55 @@
+[
+  {
+    "id": "0a1b2c3d-0000-4000-8000-000000000001",
+    "text": "Senior Flutter Engineer",
+    "categories": { "commitment": "Full-time", "location": "Ho Chi Minh City", "team": "Mobile", "allLocations": ["Ho Chi Minh City"] },
+    "createdAt": 1795161600000,
+    "workplaceType": "remote",
+    "country": "VN",
+    "descriptionPlain": "Synthetic description.",
+    "hostedUrl": "https://jobs.lever.co/examplecorp/0a1b2c3d-0000-4000-8000-000000000001",
+    "applyUrl": "https://jobs.lever.co/examplecorp/0a1b2c3d-0000-4000-8000-000000000001/apply"
+  },
+  {
+    "id": "0A1B2C3D-0000-4000-8000-000000000002",
+    "text": "iOS Developer",
+    "categories": { "commitment": "Full-time", "location": "Hanoi", "team": "Mobile", "allLocations": ["Hanoi"] },
+    "createdAt": 1794988800000,
+    "workplaceType": "hybrid",
+    "country": "VN",
+    "descriptionPlain": "Synthetic description.",
+    "hostedUrl": "https://jobs.lever.co/examplecorp/0a1b2c3d-0000-4000-8000-000000000002",
+    "applyUrl": "https://jobs.lever.co/examplecorp/0a1b2c3d-0000-4000-8000-000000000002/apply"
+  },
+  {
+    "id": "0a1b2c3d-0000-4000-8000-000000000003",
+    "text": "Retail Manager",
+    "categories": { "commitment": "Full-time", "location": "Da Nang", "team": "Stores", "allLocations": ["Da Nang"] },
+    "createdAt": 1794902400000,
+    "workplaceType": "onsite",
+    "country": "VN",
+    "descriptionPlain": "Synthetic description.",
+    "hostedUrl": "https://jobs.lever.co/examplecorp/0a1b2c3d-0000-4000-8000-000000000003",
+    "applyUrl": "https://jobs.lever.co/examplecorp/0a1b2c3d-0000-4000-8000-000000000003/apply"
+  },
+  {
+    "id": "0a1b2c3d-0000-4000-8000-000000000004",
+    "text": "Backend Engineer (C++)",
+    "categories": { "commitment": "Full-time", "location": "Singapore (Hybrid)", "team": "Platform", "allLocations": ["Singapore (Hybrid)"] },
+    "createdAt": 1794816000000,
+    "workplaceType": "unspecified",
+    "country": "SG",
+    "descriptionPlain": "Synthetic description.",
+    "hostedUrl": "https://jobs.lever.co/examplecorp/0a1b2c3d-0000-4000-8000-000000000004",
+    "applyUrl": "https://jobs.lever.co/examplecorp/0a1b2c3d-0000-4000-8000-000000000004/apply"
+  },
+  {
+    "id": "0a1b2c3d-0000-4000-8000-000000000005",
+    "text": "Biostatistician",
+    "categories": { "commitment": "Part-time", "location": "Remote", "team": "Research", "allLocations": ["Remote"] },
+    "country": "US",
+    "descriptionPlain": "Synthetic description.",
+    "hostedUrl": "https://jobs.lever.co/examplecorp/0a1b2c3d-0000-4000-8000-000000000005",
+    "applyUrl": "https://jobs.lever.co/examplecorp/0a1b2c3d-0000-4000-8000-000000000005/apply"
+  }
+]

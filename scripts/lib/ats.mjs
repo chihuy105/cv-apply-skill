@@ -6,15 +6,18 @@ export const ROBOTS_TOKEN = 'cv-apply';
 export const MAX_ROBOTS_BYTES = 500 * 1024;
 export const MAX_CRAWL_DELAY_MS = 10000;
 export const SOURCE_BUDGET_MS = 180000;
+export const ROBOTS_TIMEOUT_MS = 20000;
 const MAX_TITLE = 300;
 const MAX_LOCATION = 200;
 const WORK_TYPE_WORD = /\b(remote|hybrid|on-site|onsite)\b/i;
 const WORK_TYPE_VALUES = { remote: 'remote', hybrid: 'hybrid', 'on-site': 'onsite', onsite: 'onsite' };
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const WORKPLACE_VALUES = { remote: 'remote', hybrid: 'hybrid', onsite: 'onsite', 'on-site': 'onsite' };
+const LEVER_JOB_HOSTS = { default: 'jobs.lever.co', eu: 'jobs.eu.lever.co' };
 
 export const SOURCE_TERMS = {
   greenhouse: {
-    host: 'boards-api.greenhouse.io',
-    robotsUrl: 'https://boards-api.greenhouse.io/robots.txt',
+    hosts: { default: 'boards-api.greenhouse.io' },
     termsUrl: 'https://docs.greenhouse.io/job-board.html',
     checkedAt: '2026-12-03',
     minDelayMs: 1000,
@@ -22,7 +25,33 @@ export const SOURCE_TERMS = {
     maxResponseBytes: 8 * 1024 * 1024,
     timeoutMs: 20000,
   },
+  lever: {
+    hosts: { default: 'api.lever.co', eu: 'api.eu.lever.co' },
+    termsUrl: 'https://github.com/lever/postings-api',
+    checkedAt: '2026-12-03',
+    minDelayMs: 1000,
+    maxRequestsPerRun: 64,
+    maxResponseBytes: 16 * 1024 * 1024,
+    timeoutMs: 60000,
+  },
+  ashby: {
+    hosts: { default: 'api.ashbyhq.com' },
+    termsUrl: 'https://developers.ashbyhq.com/docs/public-job-posting-api',
+    checkedAt: '2026-12-03',
+    minDelayMs: 1000,
+    maxRequestsPerRun: 40,
+    maxResponseBytes: 32 * 1024 * 1024,
+    timeoutMs: 90000,
+  },
 };
+
+export function robotsUrlFor(host) {
+  return `https://${host}/robots.txt`;
+}
+
+export function robotsUnavailable(status) {
+  return status >= 400 && status < 500 && status !== 429;
+}
 
 export class FetchError extends Error {}
 
@@ -119,46 +148,104 @@ function workTypeOf(location) {
   return match ? WORK_TYPE_VALUES[match[1].toLowerCase()] : null;
 }
 
-export function parseGreenhouseJobs(text, entry) {
-  let doc;
+function workplaceOf(value) {
+  return typeof value === 'string' ? WORKPLACE_VALUES[value.toLowerCase()] ?? null : null;
+}
+
+function objectOf(raw) {
+  return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+}
+
+function isoDate(value) {
+  const match = typeof value === 'string' ? /^\d{4}-\d{2}-\d{2}/.exec(value) : null;
+  return match ? match[0] : null;
+}
+
+function epochDate(ms) {
+  if (!Number.isSafeInteger(ms) || ms <= 0) return null;
+  const date = new Date(ms);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString().slice(0, 10);
+}
+
+function parseJson(text) {
   try {
-    doc = JSON.parse(text);
+    return JSON.parse(text);
   } catch {
     throw new FetchError('the board did not return valid JSON');
   }
+}
+
+function jobsList(doc) {
   if (!doc || typeof doc !== 'object' || !Array.isArray(doc.jobs)) throw new FetchError('the board response has no jobs list');
-  const board = entry.board.toLowerCase();
+  return doc.jobs;
+}
+
+function boardCard(source, entry, { id, url, title, location, workType, postedAt }) {
+  return { id, source, url, title, company: entry.company, location, workType, postedAt, easyApply: null, board: entry.board.toLowerCase() };
+}
+
+function collectCards(items, read) {
   const cards = [];
   const seen = new Set();
   let invalid = 0;
-  for (const raw of doc.jobs) {
-    const item = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
-    const id = item.id;
-    const title = clip(item.title, MAX_TITLE);
-    if (!Number.isSafeInteger(id) || id <= 0 || title === null) {
+  for (const raw of items) {
+    const card = read(objectOf(raw));
+    if (card === null) {
       invalid += 1;
       continue;
     }
-    const sourceId = String(id);
-    if (seen.has(sourceId)) continue;
-    seen.add(sourceId);
-    const location = clip(item.location && typeof item.location === 'object' ? item.location.name : null, MAX_LOCATION);
-    const published = typeof item.first_published === 'string' ? /^\d{4}-\d{2}-\d{2}/.exec(item.first_published) : null;
-    cards.push({
-      id: sourceId,
-      source: 'greenhouse',
-      url: `https://job-boards.greenhouse.io/${board}/jobs/${sourceId}`,
-      title,
-      company: entry.company,
-      location,
-      workType: workTypeOf(location),
-      postedAt: published ? published[0] : null,
-      easyApply: null,
-      board,
-    });
+    if (seen.has(card.id)) continue;
+    seen.add(card.id);
+    cards.push(card);
   }
+  return { cards, invalid };
+}
+
+function postingId(value) {
+  return typeof value === 'string' && UUID.test(value) ? value.toLowerCase() : null;
+}
+
+export function parseGreenhouseJobs(text, entry) {
+  const doc = parseJson(text);
+  const jobs = jobsList(doc);
+  const board = entry.board.toLowerCase();
+  const { cards, invalid } = collectCards(jobs, (item) => {
+    const title = clip(item.title, MAX_TITLE);
+    if (!Number.isSafeInteger(item.id) || item.id <= 0 || title === null) return null;
+    const id = String(item.id);
+    const location = clip(objectOf(item.location).name, MAX_LOCATION);
+    return boardCard('greenhouse', entry, { id, url: `https://job-boards.greenhouse.io/${board}/jobs/${id}`, title, location, workType: workTypeOf(location), postedAt: isoDate(item.first_published) });
+  });
   const total = doc.meta && typeof doc.meta === 'object' && Number.isInteger(doc.meta.total) ? doc.meta.total : null;
-  return { cards, invalid, total, listed: doc.jobs.length };
+  return { cards, invalid, total, listed: jobs.length };
+}
+
+export function parseLeverJobs(text, entry) {
+  const doc = parseJson(text);
+  if (!Array.isArray(doc)) throw new FetchError('the board response has no jobs list');
+  const jobHost = LEVER_JOB_HOSTS[entry.region ?? 'default'] ?? LEVER_JOB_HOSTS.default;
+  const { cards, invalid } = collectCards(doc, (item) => {
+    const id = postingId(item.id);
+    const title = clip(item.text, MAX_TITLE);
+    if (id === null || title === null) return null;
+    const location = clip(objectOf(item.categories).location, MAX_LOCATION);
+    return boardCard('lever', entry, { id, url: `https://${jobHost}/${entry.board}/${id}`, title, location, workType: workplaceOf(item.workplaceType) ?? workTypeOf(location), postedAt: epochDate(item.createdAt) });
+  });
+  return { cards, invalid, total: doc.length, listed: doc.length };
+}
+
+export function parseAshbyJobs(text, entry) {
+  const jobs = jobsList(parseJson(text)).filter((raw) => objectOf(raw).isListed !== false);
+  const board = entry.board.toLowerCase();
+  const { cards, invalid } = collectCards(jobs, (item) => {
+    const id = postingId(item.id);
+    const title = clip(item.title, MAX_TITLE);
+    if (id === null || title === null) return null;
+    const location = clip(item.location, MAX_LOCATION);
+    const workType = workplaceOf(item.workplaceType) ?? (item.isRemote === true ? 'remote' : workTypeOf(location));
+    return boardCard('ashby', entry, { id, url: `https://jobs.ashbyhq.com/${board}/${id}`, title, location, workType, postedAt: isoDate(item.publishedAt) });
+  });
+  return { cards, invalid, total: jobs.length, listed: jobs.length };
 }
 
 export function keywordText(text) {
@@ -181,9 +268,23 @@ export function matchingProfiles(title, profiles) {
 
 const READERS = {
   greenhouse: {
-    path: (board) => `/v1/boards/${encodeURIComponent(board)}/jobs`,
+    path: (board) => `/v1/boards/${encodeURIComponent(board.board)}/jobs`,
     parse: parseGreenhouseJobs,
-    notFound: (board) => `Greenhouse has no job board named "${board}" on its US job boards (boards-api.greenhouse.io); check the name in the board's link. Boards on Greenhouse's EU job boards cannot be read.`,
+    notFound: (board) => `Greenhouse has no job board named "${board.board}" on its US job boards (boards-api.greenhouse.io); check the name in the board's link. Boards on Greenhouse's EU job boards cannot be read.`,
+  },
+  lever: {
+    path: (board) => `/v0/postings/${encodeURIComponent(board.board)}?mode=json`,
+    tailPath: (board, listed) => `/v0/postings/${encodeURIComponent(board.board)}?mode=json&skip=${listed}&limit=1`,
+    parse: parseLeverJobs,
+    notFound: (board) =>
+      board.region === 'eu'
+        ? `Lever has no job board named "${board.board}" on its EU job boards (api.eu.lever.co); check the name in the board's link, where capital letters count.`
+        : `Lever has no job board named "${board.board}" on its US job boards (api.lever.co); check the name in the board's link, where capital letters count. A board whose link starts with https://jobs.eu.lever.co is read only when added with --region eu.`,
+  },
+  ashby: {
+    path: (board) => `/posting-api/job-board/${encodeURIComponent(board.board)}`,
+    parse: parseAshbyJobs,
+    notFound: (board) => `Ashby has no job board named "${board.board}"; check the name in the board's link (https://jobs.ashbyhq.com/<name>).`,
   },
 };
 
@@ -193,16 +294,21 @@ function newBoardEntry(board) {
   return { source: board.source, board: board.board, company: board.company, status: 'skipped', complete: false, jobs: 0, matched: 0, reason: null };
 }
 
-async function readRobots(terms, fetchImpl) {
+function hostFor(terms, board) {
+  return terms.hosts[board.region ?? 'default'] ?? null;
+}
+
+async function readRobots(host, fetchImpl) {
+  const url = robotsUrlFor(host);
   let result;
   try {
-    result = await fetchCapped(fetchImpl, terms.robotsUrl, { maxBytes: MAX_ROBOTS_BYTES, timeoutMs: terms.timeoutMs, redirect: 'follow' });
+    result = await fetchCapped(fetchImpl, url, { maxBytes: MAX_ROBOTS_BYTES, timeoutMs: ROBOTS_TIMEOUT_MS, redirect: 'follow' });
   } catch (err) {
-    return { error: `${terms.robotsUrl} could not be read (${err.message})` };
+    return { error: `${url} could not be read (${err.message})` };
   }
-  if (result.status === 404 || result.status === 410) return { robots: { rules: [], crawlDelayMs: 0 } };
-  if (result.text === null) return { error: `${terms.robotsUrl} could not be read (HTTP ${result.status})` };
-  return { robots: parseRobots(result.text) };
+  if (result.text !== null) return { robots: parseRobots(result.text) };
+  if (robotsUnavailable(result.status)) return { robots: { rules: [], crawlDelayMs: 0 } };
+  return { error: `${url} could not be read (HTTP ${result.status})` };
 }
 
 function rollUp(entries, profiles, label) {
@@ -218,6 +324,10 @@ function rollUp(entries, profiles, label) {
   return { status: 'ok', complete: completeBoards.length === entries.length, reason: notes.length > 0 ? notes.join(' ') : null, closeScope };
 }
 
+function messageOf(err) {
+  return `${err instanceof Error ? err.message : String(err)}.`;
+}
+
 export async function readBoardSource({ source, boards, profiles, summary, found, fetchImpl, sleep, now = Date.now, terms = SOURCE_TERMS[source] }) {
   const reader = READERS[source];
   const label = SOURCES[source].label;
@@ -227,21 +337,20 @@ export async function readBoardSource({ source, boards, profiles, summary, found
     return entry;
   });
   const started = now();
-  const checked = await readRobots(terms, fetchImpl);
-  let requests = 1;
-  if (checked.error) {
-    const reason = `robots.txt could not be checked, so no ${label} job board was read: ${checked.error}.`;
-    for (const entry of entries) entry.reason = reason;
-    return { status: 'error', reason, closeScope: null };
-  }
-  const { robots } = checked;
-  if (robots.crawlDelayMs > MAX_CRAWL_DELAY_MS) {
-    const reason = `${terms.robotsUrl} asks for ${robots.crawlDelayMs / 1000} seconds between requests, more than the ${MAX_CRAWL_DELAY_MS / 1000} seconds cv-apply waits, so no ${label} job board was read.`;
-    for (const entry of entries) entry.reason = reason;
-    return { status: 'skipped', reason, closeScope: null };
-  }
-  const delay = Math.max(terms.minDelayMs, robots.crawlDelayMs);
+  const robotsByHost = new Map();
+  let requests = 0;
   let stopReason = null;
+  const limitReason = (delay) => {
+    if (requests >= terms.maxRequestsPerRun) return `the limit of ${terms.maxRequestsPerRun} ${label} requests per run was reached.`;
+    if (now() - started + delay > SOURCE_BUDGET_MS) return `the ${SOURCE_BUDGET_MS / 1000} seconds cv-apply spends on ${label} per run were used up.`;
+    return null;
+  };
+  const request = async (host, path, delay) => {
+    await sleep(delay);
+    requests += 1;
+    return fetchCapped(fetchImpl, `https://${host}${path}`, { maxBytes: terms.maxResponseBytes, timeoutMs: terms.timeoutMs });
+  };
+  const slowDown = `${label} asked cv-apply to slow down, so this board was not read.`;
   for (const [index, entry] of entries.entries()) {
     const board = boards[index];
     if (stopReason !== null) {
@@ -253,31 +362,54 @@ export async function readBoardSource({ source, boards, profiles, summary, found
       entry.reason = 'the board name in config.json is not valid; take it off with board remove and add it again.';
       continue;
     }
-    const path = reader.path(board.board);
+    const host = hostFor(terms, board);
+    if (host === null) {
+      entry.status = 'error';
+      entry.reason = 'the region in config.json is not valid; take the board off with board remove and add it again.';
+      continue;
+    }
+    if (!robotsByHost.has(host)) {
+      const limit = limitReason(0);
+      if (limit !== null) {
+        stopReason = limit;
+        entry.reason = limit;
+        continue;
+      }
+      requests += 1;
+      robotsByHost.set(host, await readRobots(host, fetchImpl));
+    }
+    const checked = robotsByHost.get(host);
+    const robotsUrl = robotsUrlFor(host);
+    if (checked.error) {
+      entry.status = 'error';
+      entry.reason = `robots.txt could not be checked, so this board was not read: ${checked.error}.`;
+      continue;
+    }
+    const { robots } = checked;
+    if (robots.crawlDelayMs > MAX_CRAWL_DELAY_MS) {
+      entry.reason = `${robotsUrl} asks for ${robots.crawlDelayMs / 1000} seconds between requests, more than the ${MAX_CRAWL_DELAY_MS / 1000} seconds cv-apply waits, so this board was not read.`;
+      continue;
+    }
+    const path = reader.path(board);
     if (!robotsAllows(robots, path)) {
-      entry.reason = `${terms.robotsUrl} does not allow reading ${path}.`;
+      entry.reason = `${robotsUrl} does not allow reading ${path}.`;
       continue;
     }
-    if (requests >= terms.maxRequestsPerRun) {
-      stopReason = `the limit of ${terms.maxRequestsPerRun} ${label} requests per run was reached.`;
-      entry.reason = stopReason;
+    const delay = Math.max(terms.minDelayMs, robots.crawlDelayMs);
+    const limit = limitReason(delay);
+    if (limit !== null) {
+      stopReason = limit;
+      entry.reason = limit;
       continue;
     }
-    if (now() - started + delay > SOURCE_BUDGET_MS) {
-      stopReason = `the ${SOURCE_BUDGET_MS / 1000} seconds cv-apply spends on ${label} per run were used up.`;
-      entry.reason = stopReason;
-      continue;
-    }
-    await sleep(delay);
-    requests += 1;
     try {
-      const result = await fetchCapped(fetchImpl, `https://${terms.host}${path}`, { maxBytes: terms.maxResponseBytes, timeoutMs: terms.timeoutMs });
+      const result = await request(host, path, delay);
       if (result.text === null) {
         entry.status = 'error';
-        if (result.status === 404) entry.reason = reader.notFound(board.board);
+        if (result.status === 404) entry.reason = reader.notFound(board);
         else if (result.status === 429) {
           entry.reason = `${label} answered that it is being asked too often (HTTP 429).`;
-          stopReason = `${label} asked cv-apply to slow down, so this board was not read.`;
+          stopReason = slowDown;
         } else entry.reason = `${label} answered HTTP ${result.status}.`;
         continue;
       }
@@ -297,9 +429,28 @@ export async function readBoardSource({ source, boards, profiles, summary, found
       entry.complete = parsed.invalid === 0 && parsed.total === parsed.listed;
       if (parsed.invalid > 0) entry.reason = `${parsed.invalid} of the ${parsed.listed} jobs on the board could not be read, so none of its jobs were closed as unseen.`;
       else if (!entry.complete) entry.reason = `the board says it has ${parsed.total ?? 'an unknown number of'} jobs but listed ${parsed.listed}, so none of its jobs were closed as unseen.`;
+      else if (reader.tailPath) {
+        const tailPath = reader.tailPath(board, parsed.listed);
+        let tailReason = robotsAllows(robots, tailPath) ? limitReason(delay) : `${robotsUrl} does not allow reading ${tailPath}.`;
+        if (tailReason === null) {
+          try {
+            const tail = await request(host, tailPath, delay);
+            if (tail.text === null) {
+              tailReason = `${label} answered HTTP ${tail.status} when asked for jobs past the first ${parsed.listed}.`;
+              if (tail.status === 429) stopReason = slowDown;
+            } else if (reader.parse(tail.text, board).listed > 0) tailReason = `${label} listed more jobs past the first ${parsed.listed} it sent.`;
+          } catch (err) {
+            tailReason = messageOf(err);
+          }
+        }
+        if (tailReason !== null) {
+          entry.complete = false;
+          entry.reason = `cv-apply could not confirm the board sent all its jobs, so none of its jobs were closed as unseen: ${tailReason}`;
+        }
+      }
     } catch (err) {
       entry.status = 'error';
-      entry.reason = `${err instanceof Error ? err.message : String(err)}.`;
+      entry.reason = messageOf(err);
     }
   }
   return rollUp(entries, profiles, label);

@@ -49,7 +49,7 @@ const USAGE = `Usage: cv-apply <command>
   blocklist add <company>...
   blocklist remove <company>...
   blocklist list
-  board add <source> <board> --company <name>
+  board add <source> <board> --company <name> [--region us|eu]
   board remove <source> <board>
   board list`;
 
@@ -99,6 +99,7 @@ async function run(argv) {
       headed: { type: 'boolean' },
       browser: { type: 'string' },
       company: { type: 'string' },
+      region: { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     },
   });
@@ -249,7 +250,7 @@ async function run(argv) {
         return 0;
       }
       if (sub === 'add' && rest.length === 2) {
-        print(updateDocument(home, 'config', (config) => addBoard(config, { source: rest[0], board: rest[1], company: values.company })));
+        print(updateDocument(home, 'config', (config) => addBoard(config, { source: rest[0], board: rest[1], company: values.company, region: values.region })));
         return 0;
       }
       if (sub === 'remove' && rest.length === 2) {

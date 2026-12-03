@@ -1,14 +1,25 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { FetchError, SOURCE_BUDGET_MS, SOURCE_TERMS, USER_AGENT, boardSources, matchingProfiles, parseGreenhouseJobs, parseRobots, readBoardSource, robotsAllows, titleMatches } from '../scripts/lib/ats.mjs';
+import { FetchError, SOURCE_BUDGET_MS, SOURCE_TERMS, USER_AGENT, boardSources, matchingProfiles, parseAshbyJobs, parseGreenhouseJobs, parseLeverJobs, parseRobots, readBoardSource, robotsAllows, robotsUnavailable, titleMatches } from '../scripts/lib/ats.mjs';
 import { identifyJobUrl } from '../scripts/lib/sources.mjs';
 
 const fixture = readFileSync(new URL('./fixtures/ats-greenhouse.json', import.meta.url), 'utf8');
-const robotsUrl = SOURCE_TERMS.greenhouse.robotsUrl;
+const leverFixture = readFileSync(new URL('./fixtures/ats-lever.json', import.meta.url), 'utf8');
+const ashbyFixture = readFileSync(new URL('./fixtures/ats-ashby.json', import.meta.url), 'utf8');
+const robotsUrl = 'https://boards-api.greenhouse.io/robots.txt';
+const leverRobots = 'https://api.lever.co/robots.txt';
+const leverEuRobots = 'https://api.eu.lever.co/robots.txt';
+const ashbyRobots = 'https://api.ashbyhq.com/robots.txt';
 const boardUrl = 'https://boards-api.greenhouse.io/v1/boards/examplecorp/jobs';
+const leverUrl = 'https://api.lever.co/v0/postings/examplecorp?mode=json';
+const leverTailUrl = 'https://api.lever.co/v0/postings/examplecorp?mode=json&skip=5&limit=1';
+const ashbyUrl = 'https://api.ashbyhq.com/posting-api/job-board/examplecorp';
 const profiles = [{ id: 'mobile', search: { keywords: ['Flutter', 'iOS'] } }, { id: 'systems', search: { keywords: ['C'] } }];
 const entry = { source: 'greenhouse', board: 'examplecorp', company: 'Example Corp' };
+const leverEntry = { source: 'lever', board: 'examplecorp', company: 'Example Corp' };
+const ashbyEntry = { source: 'ashby', board: 'examplecorp', company: 'Example Corp' };
+const leverRobotsBody = 'User-agent: *\nAllow: /\nCrawl-delay: 1\n';
 
 function stubFetch(routes) {
   const calls = [];
@@ -91,17 +102,19 @@ test('readBoardSource reads robots and a board and reports complete matches', as
   assert.deepEqual(result, { status: 'ok', complete: true, reason: null, closeScope: { profileIds: ['mobile', 'systems'], boards: ['examplecorp'] } });
 });
 
-test('robots errors stop board reads while 404 allows them', async () => {
-  for (const route of [{ status: 503 }, new Error('offline'), { status: 401 }]) {
+test('robots errors stop board reads while other 4xx answers allow them', async () => {
+  for (const route of [{ status: 503 }, new Error('offline'), { status: 429 }]) {
     const { promise, calls } = readerSetup({ [robotsUrl]: route });
     const result = await promise;
     assert.equal(result.status, 'error');
     assert.equal(calls.length, 1);
     assert.equal(result.closeScope, null);
   }
-  const { promise, calls } = readerSetup({ [robotsUrl]: { status: 404 }, [boardUrl]: { body: fixture } });
-  assert.equal((await promise).status, 'ok');
-  assert.equal(calls.length, 2);
+  for (const status of [404, 401, 403, 410]) {
+    const { promise, calls } = readerSetup({ [robotsUrl]: { status }, [boardUrl]: { body: fixture } });
+    assert.equal((await promise).status, 'ok');
+    assert.equal(calls.length, 2);
+  }
 });
 
 test('robots disallow and long crawl delay skip boards', async () => {
@@ -195,4 +208,123 @@ test('boardSources creates no source without boards and one source when listed',
   const sources = boardSources({ ...common, boards: [entry] });
   assert.equal(sources.length, 1);
   assert.equal(sources[0].source, 'greenhouse');
+});
+
+test('robotsUnavailable treats 4xx other than 429 as no rules', () => {
+  assert.deepEqual([400, 401, 403, 404, 410, 451].map(robotsUnavailable), [true, true, true, true, true, true]);
+  assert.deepEqual([429, 500, 503, 200, 302].map(robotsUnavailable), [false, false, false, false, false]);
+});
+
+test('parseLeverJobs maps synthetic postings and keeps the board name case in links', () => {
+  const parsed = parseLeverJobs(leverFixture, { board: 'ExampleCorp', company: 'Example Corp' });
+  assert.deepEqual([parsed.cards.length, parsed.listed, parsed.total, parsed.invalid], [5, 5, 5, 0]);
+  assert.deepEqual({ id: parsed.cards[0].id, source: parsed.cards[0].source, url: parsed.cards[0].url, title: parsed.cards[0].title, location: parsed.cards[0].location, postedAt: parsed.cards[0].postedAt, board: parsed.cards[0].board }, { id: '0a1b2c3d-0000-4000-8000-000000000001', source: 'lever', url: 'https://jobs.lever.co/ExampleCorp/0a1b2c3d-0000-4000-8000-000000000001', title: 'Senior Flutter Engineer', location: 'Ho Chi Minh City', postedAt: '2026-11-20', board: 'examplecorp' });
+  assert.equal(parsed.cards[1].id, '0a1b2c3d-0000-4000-8000-000000000002');
+  assert.deepEqual(parsed.cards.map((card) => card.workType), ['remote', 'hybrid', 'onsite', 'hybrid', 'remote']);
+  assert.equal(parsed.cards[4].postedAt, null);
+  for (const card of parsed.cards) {
+    const identity = identifyJobUrl(card.url);
+    assert.equal(identity.source, 'lever');
+    assert.equal(identity.sourceId, card.id);
+  }
+  const eu = parseLeverJobs(leverFixture, { board: 'examplecorp', company: 'Example Corp', region: 'eu' });
+  assert.equal(eu.cards[0].url, 'https://jobs.eu.lever.co/examplecorp/0a1b2c3d-0000-4000-8000-000000000001');
+  assert.equal(identifyJobUrl(eu.cards[0].url).sourceId, eu.cards[0].id);
+  const invalid = parseLeverJobs(JSON.stringify([{ id: 'not-a-uuid', text: 'Bad id' }, { id: '0a1b2c3d-0000-4000-8000-000000000009' }]), leverEntry);
+  assert.equal(invalid.invalid, 2);
+  assert.throws(() => parseLeverJobs('{}', leverEntry), FetchError);
+  assert.throws(() => parseLeverJobs('{', leverEntry), FetchError);
+});
+
+test('parseAshbyJobs maps listed jobs and prefers workplaceType over isRemote', () => {
+  const parsed = parseAshbyJobs(ashbyFixture, { board: 'ExampleCorp', company: 'Example Corp' });
+  assert.deepEqual([parsed.cards.length, parsed.listed, parsed.total, parsed.invalid], [4, 4, 4, 0]);
+  assert.ok(!parsed.cards.some((card) => card.id.endsWith('000000000004')));
+  assert.deepEqual(parsed.cards.map((card) => card.workType), ['hybrid', 'remote', 'onsite', null]);
+  assert.deepEqual(parsed.cards.map((card) => card.postedAt), ['2026-11-20', '2026-11-18', '2026-11-17', null]);
+  assert.equal(parsed.cards[0].url, 'https://jobs.ashbyhq.com/examplecorp/1b2c3d4e-0000-4000-8000-000000000001');
+  for (const card of parsed.cards) {
+    const identity = identifyJobUrl(card.url);
+    assert.equal(identity.source, 'ashby');
+    assert.equal(identity.sourceId, card.id);
+    assert.equal(card.board, 'examplecorp');
+  }
+  assert.throws(() => parseAshbyJobs('[]', ashbyEntry), FetchError);
+});
+
+test('readBoardSource reads a Lever board and confirms its tail is empty', async () => {
+  const { fetchImpl, calls } = stubFetch({ [leverRobots]: { body: leverRobotsBody }, [leverUrl]: { body: leverFixture }, [leverTailUrl]: { body: '[]' } });
+  const sleeps = [];
+  const summary = { boards: [] };
+  const found = [];
+  const result = await readBoardSource({ source: 'lever', boards: [leverEntry], profiles, summary, found, fetchImpl, sleep: async (ms) => { sleeps.push(ms); } });
+  assert.deepEqual(calls.map((call) => call.url), [leverRobots, leverUrl, leverTailUrl]);
+  assert.deepEqual(sleeps, [1000, 1000]);
+  assert.deepEqual(found.map(({ profileId, card }) => [profileId, card.id]), [['mobile', '0a1b2c3d-0000-4000-8000-000000000001'], ['mobile', '0a1b2c3d-0000-4000-8000-000000000002']]);
+  assert.deepEqual(summary.boards[0], { source: 'lever', board: 'examplecorp', company: 'Example Corp', status: 'ok', complete: true, jobs: 5, matched: 2, reason: null });
+  assert.deepEqual(result, { status: 'ok', complete: true, reason: null, closeScope: { profileIds: ['mobile', 'systems'], boards: ['examplecorp'] } });
+});
+
+test('a Lever board with more jobs past the response is not complete', async () => {
+  for (const tail of [{ body: leverFixture }, { status: 500 }, new Error('offline')]) {
+    const { fetchImpl } = stubFetch({ [leverRobots]: { body: leverRobotsBody }, [leverUrl]: { body: leverFixture }, [leverTailUrl]: tail });
+    const summary = { boards: [] };
+    const result = await readBoardSource({ source: 'lever', boards: [leverEntry], profiles, summary, found: [], fetchImpl, sleep: async () => {} });
+    assert.equal(summary.boards[0].status, 'ok');
+    assert.equal(summary.boards[0].complete, false);
+    assert.match(summary.boards[0].reason, /could not confirm/);
+    assert.equal(result.closeScope, null);
+  }
+});
+
+test('Lever EU boards use their own host and robots failure stays on that host', async () => {
+  const euEntry = { source: 'lever', board: 'eucorp', company: 'EU Corp', region: 'eu' };
+  const euUrl = 'https://api.eu.lever.co/v0/postings/eucorp?mode=json';
+  const { fetchImpl, calls } = stubFetch({ [leverRobots]: { body: leverRobotsBody }, [leverUrl]: { body: leverFixture }, [leverTailUrl]: { body: '[]' }, [leverEuRobots]: { status: 503 }, [euUrl]: { body: leverFixture } });
+  const summary = { boards: [] };
+  const result = await readBoardSource({ source: 'lever', boards: [leverEntry, euEntry], profiles, summary, found: [], fetchImpl, sleep: async () => {} });
+  assert.deepEqual(calls.map((call) => call.url), [leverRobots, leverUrl, leverTailUrl, leverEuRobots]);
+  assert.equal(summary.boards[1].status, 'error');
+  assert.match(summary.boards[1].reason, /api\.eu\.lever\.co\/robots\.txt/);
+  assert.equal(result.status, 'error');
+  assert.deepEqual(result.closeScope.boards, ['examplecorp']);
+  const ok = stubFetch({ [leverEuRobots]: { body: leverRobotsBody }, [euUrl]: { body: leverFixture }, ['https://api.eu.lever.co/v0/postings/eucorp?mode=json&skip=5&limit=1']: { body: '[]' } });
+  const found = [];
+  const euResult = await readBoardSource({ source: 'lever', boards: [euEntry], profiles, summary: { boards: [] }, found, fetchImpl: ok.fetchImpl, sleep: async () => {} });
+  assert.equal(euResult.status, 'ok');
+  assert.ok(found.every(({ card }) => card.url.startsWith('https://jobs.eu.lever.co/eucorp/')));
+});
+
+test('a missing Lever board points at the EU option', async () => {
+  const { fetchImpl } = stubFetch({ [leverRobots]: { body: leverRobotsBody }, [leverUrl]: { status: 404 } });
+  const summary = { boards: [] };
+  await readBoardSource({ source: 'lever', boards: [leverEntry], profiles, summary, found: [], fetchImpl, sleep: async () => {} });
+  assert.match(summary.boards[0].reason, /--region eu/);
+});
+
+test('readBoardSource reads an Ashby board when robots.txt answers 401', async () => {
+  const { fetchImpl, calls } = stubFetch({ [ashbyRobots]: { status: 401, body: 'Unauthorized' }, [ashbyUrl]: { body: ashbyFixture } });
+  const summary = { boards: [] };
+  const found = [];
+  const result = await readBoardSource({ source: 'ashby', boards: [ashbyEntry], profiles, summary, found, fetchImpl, sleep: async () => {} });
+  assert.deepEqual(calls.map((call) => call.url), [ashbyRobots, ashbyUrl]);
+  assert.equal(calls[1].init.redirect, 'manual');
+  assert.deepEqual(summary.boards[0], { source: 'ashby', board: 'examplecorp', company: 'Example Corp', status: 'ok', complete: true, jobs: 4, matched: 2, reason: null });
+  assert.deepEqual(result.closeScope, { profileIds: ['mobile', 'systems'], boards: ['examplecorp'] });
+  const capped = stubFetch({ [ashbyRobots]: { status: 401 }, [ashbyUrl]: { body: ashbyFixture } });
+  const cappedSummary = { boards: [] };
+  await readBoardSource({ source: 'ashby', boards: [ashbyEntry], profiles, summary: cappedSummary, found: [], fetchImpl: capped.fetchImpl, sleep: async () => {}, terms: { ...SOURCE_TERMS.ashby, maxResponseBytes: 100 } });
+  assert.match(cappedSummary.boards[0].reason, /larger than 100 bytes/);
+});
+
+test('source terms cap Lever and Ashby responses and requests', () => {
+  assert.deepEqual([SOURCE_TERMS.lever.maxResponseBytes, SOURCE_TERMS.lever.maxRequestsPerRun, SOURCE_TERMS.lever.minDelayMs], [16 * 1024 * 1024, 64, 1000]);
+  assert.deepEqual([SOURCE_TERMS.ashby.maxResponseBytes, SOURCE_TERMS.ashby.maxRequestsPerRun, SOURCE_TERMS.ashby.minDelayMs], [32 * 1024 * 1024, 40, 1000]);
+  assert.deepEqual(SOURCE_TERMS.lever.hosts, { default: 'api.lever.co', eu: 'api.eu.lever.co' });
+});
+
+test('boardSources orders Greenhouse, Lever and Ashby', () => {
+  const summary = { boards: [] };
+  const common = { profiles, summary, fetchImpl: async () => new Response(), sleep: async () => {} };
+  assert.deepEqual(boardSources({ ...common, boards: [ashbyEntry, leverEntry, entry] }).map((item) => item.source), ['greenhouse', 'lever', 'ashby']);
 });

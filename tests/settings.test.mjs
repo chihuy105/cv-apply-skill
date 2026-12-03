@@ -450,9 +450,11 @@ test('board settings validate, normalize, and remove listed boards', () => {
   assert.equal(updated.board.company, 'Other Name');
   assert.deepEqual(listBoards({}), []);
   assert.throws(() => addBoard(config, { source: 'greenhouse', board: 'acme' }), /--company is required\./);
-  assert.throws(() => addBoard(config, { source: 'lever', board: 'acme', company: 'Acme' }), /Lever job boards are not read yet/);
-  assert.throws(() => addBoard(config, { source: 'linkedin', board: 'acme', company: 'Acme' }), /must be one of: greenhouse/);
-  assert.throws(() => addBoard(config, { source: 'nope', board: 'acme', company: 'Acme' }), /must be one of: greenhouse/);
+  assert.throws(() => addBoard(config, { source: 'linkedin', board: 'acme', company: 'Acme' }), /must be one of: greenhouse, lever, ashby/);
+  assert.throws(() => addBoard(config, { source: 'manual', board: 'acme', company: 'Acme' }), /must be one of: greenhouse, lever, ashby/);
+  assert.throws(() => addBoard(config, { source: 'nope', board: 'acme', company: 'Acme' }), /must be one of: greenhouse, lever, ashby/);
+  assert.throws(() => addBoard(config, { source: 'greenhouse', board: 'acme', company: 'Acme', region: 'eu' }), /--region applies only to Lever/);
+  assert.throws(() => addBoard(config, { source: 'lever', board: 'acme', company: 'Acme', region: 'apac' }), /--region must be one of: us, eu/);
   assert.throws(() => addBoard(config, { source: 'greenhouse', board: 'bad/name', company: 'Acme' }), /board name/);
   const many = { boards: Array.from({ length: 30 }, (_, index) => ({ source: 'greenhouse', board: `board${index}`, company: 'Company' })) };
   assert.throws(() => addBoard(many, { source: 'greenhouse', board: 'extra', company: 'Extra' }), /at most 30/);
@@ -462,14 +464,37 @@ test('board settings validate, normalize, and remove listed boards', () => {
   assert.ok(Array.isArray(status.boards));
 });
 
-test('CLI board commands add, list, refuse unread sources, and remove', (t) => {
+test('Lever and Ashby boards keep their case rules and Lever keeps its region', () => {
+  const config = defaultDocument('config');
+  const now = '2026-12-03T00:00:00.000Z';
+  const ashby = addBoard(config, { source: 'ashby', board: 'ExampleCorp', company: 'Example Corp' }, now);
+  assert.deepEqual(ashby.board, { source: 'ashby', board: 'examplecorp', company: 'Example Corp', addedAt: now });
+  const lever = addBoard(config, { source: 'lever', board: 'ExampleCorp', company: 'Example Corp', region: 'EU' }, now);
+  assert.deepEqual(lever.board, { source: 'lever', board: 'ExampleCorp', company: 'Example Corp', addedAt: now, region: 'eu' });
+  const renamed = addBoard(config, { source: 'lever', board: 'examplecorp', company: 'Renamed' }, now);
+  assert.equal(renamed.updated, true);
+  assert.equal(renamed.board.region, 'eu');
+  assert.equal(renamed.board.board, 'examplecorp');
+  assert.equal(config.boards.filter((item) => item.source === 'lever').length, 1);
+  const us = addBoard(config, { source: 'lever', board: 'examplecorp', company: 'Renamed', region: 'us' }, now);
+  assert.equal(Object.hasOwn(us.board, 'region'), false);
+  assert.equal(removeBoard(config, 'lever', 'EXAMPLECORP').removed.board, 'examplecorp');
+  assert.equal(removeBoard(config, 'ashby', 'ExampleCorp').removed.board, 'examplecorp');
+  assert.deepEqual(config.boards, []);
+});
+
+test('CLI board commands add, list, take a Lever region, and remove', (t) => {
   const home = join(makeTmp(t), 'home');
   runCli(home, ['init']);
   assert.equal(runCli(home, ['board', 'add', 'greenhouse', 'ExampleCorp', '--company', 'Example Corp']).status, 0);
   let listed = JSON.parse(runCli(home, ['board', 'list']).stdout);
   assert.equal(listed.length, 1);
   assert.equal(listed[0].board, 'examplecorp');
-  assert.equal(runCli(home, ['board', 'add', 'lever', 'acme', '--company', 'Acme']).status, 2);
+  assert.equal(runCli(home, ['board', 'add', 'lever', 'Acme', '--company', 'Acme', '--region', 'eu']).status, 0);
+  assert.equal(runCli(home, ['board', 'add', 'greenhouse', 'acme', '--company', 'Acme', '--region', 'eu']).status, 2);
+  listed = JSON.parse(runCli(home, ['board', 'list']).stdout);
+  assert.deepEqual(listed.map((item) => [item.source, item.board, item.region ?? null]), [['greenhouse', 'examplecorp', null], ['lever', 'Acme', 'eu']]);
+  assert.equal(runCli(home, ['board', 'remove', 'lever', 'acme']).status, 0);
   assert.equal(runCli(home, ['board', 'remove', 'greenhouse', 'examplecorp']).status, 0);
   listed = JSON.parse(runCli(home, ['board', 'list']).stdout);
   assert.deepEqual(listed, []);

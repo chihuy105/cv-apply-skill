@@ -161,10 +161,11 @@ Run `<cv-apply> blocklist add "<company>" ...`, or `blocklist remove` to take on
 ## Step 7: Company job boards (optional)
 
 Ask whether there are companies whose own job board cv-apply should also check in every discovery run; it is optional.
-cv-apply can read a company's public Greenhouse job board (links on `job-boards.greenhouse.io` or `boards.greenhouse.io`); Lever and Ashby boards are not read yet.
-For each company, ask for its board link and the company name, take the board name from the link (the first part after the host, `acme` in `https://job-boards.greenhouse.io/acme`), and run `<cv-apply> board add greenhouse <board> --company "<company name>"`.
+cv-apply can read a company's public Greenhouse, Lever or Ashby job board (links on `job-boards.greenhouse.io` or `boards.greenhouse.io`, on `jobs.lever.co` or `jobs.eu.lever.co`, and on `jobs.ashbyhq.com`).
+For each company, ask for its board link and the company name, take the source from the link's host and the board name from the link (the first part after the host, `acme` in `https://jobs.lever.co/acme`), and run `<cv-apply> board add <greenhouse|lever|ashby> <board> --company "<company name>"`; for a link on `jobs.eu.lever.co` add `--region eu`.
+Copy a Lever board name exactly as the link writes it, because Lever treats capital letters as part of the name.
 Only jobs whose title contains one of a search profile's keywords are kept, from any location.
-Run `<cv-apply> board list` to show them, or `<cv-apply> board remove greenhouse <board>` to take one off.
+Run `<cv-apply> board list` to show them, or `<cv-apply> board remove <source> <board>` to take one off.
 
 ## Step 8: CV PDF per profile
 

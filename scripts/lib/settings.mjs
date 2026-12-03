@@ -1,7 +1,7 @@
 import { chmodSync, closeSync, copyFileSync, existsSync, openSync, readSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { UserError } from './store.mjs';
-import { BOARD_NAME, BOARD_SOURCES, SOURCES } from './sources.mjs';
+import { BOARD_NAME, BOARD_REGIONS, BOARD_SOURCES, SOURCES } from './sources.mjs';
 
 export const WORK_TYPES = ['onsite', 'hybrid', 'remote'];
 export const SENIORITY = ['internship', 'entry', 'associate', 'mid-senior', 'director', 'executive'];
@@ -181,41 +181,60 @@ export function listBoards(config) {
 
 function boardSource(raw) {
   if (BOARD_SOURCES.includes(raw)) return raw;
-  if (typeof raw === 'string' && Object.hasOwn(SOURCES, raw) && raw !== 'linkedin' && raw !== 'manual') {
-    throw new UserError(`${SOURCES[raw].label} job boards are not read yet; this release reads only: ${BOARD_SOURCES.join(', ')}.`);
-  }
   throw new UserError(`The job board source must be one of: ${BOARD_SOURCES.join(', ')}.`);
 }
 
-function boardName(raw) {
-  const name = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+function boardName(raw, source) {
+  const name = typeof raw === 'string' ? raw.trim() : '';
   if (!BOARD_NAME.test(name)) {
-    throw new UserError('The board name must be the company part of the job board link (acme in https://job-boards.greenhouse.io/acme): letters, digits, dots, dashes and underscores, at most 100 characters.');
+    throw new UserError('The board name must be the company part of the job board link (acme in https://job-boards.greenhouse.io/acme, https://jobs.lever.co/acme or https://jobs.ashbyhq.com/acme): letters, digits, dots, dashes and underscores, at most 100 characters.');
   }
-  return name;
+  return source === 'lever' ? name : name.toLowerCase();
 }
 
-export function addBoard(config, { source, board, company }, now = new Date().toISOString()) {
+function boardRegion(source, raw) {
+  if (raw === undefined || raw === null) return null;
+  const allowed = BOARD_REGIONS[source];
+  if (!allowed) throw new UserError(`--region applies only to Lever job boards; ${SOURCES[source].label} job boards have one region.`);
+  const value = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (!allowed.includes(value)) throw new UserError(`--region must be one of: ${allowed.join(', ')}.`);
+  return value;
+}
+
+function sameBoard(item, source, name) {
+  return item.source === source && typeof item.board === 'string' && item.board.toLowerCase() === name.toLowerCase();
+}
+
+function applyRegion(entry, region) {
+  if (region === 'eu') entry.region = 'eu';
+  else if (region === 'us') delete entry.region;
+}
+
+export function addBoard(config, { source, board, company, region }, now = new Date().toISOString()) {
   const key = boardSource(source);
-  const name = boardName(board);
+  const name = boardName(board, key);
   const label = text(company, '--company', 200);
+  const chosen = boardRegion(key, region);
   const boards = listBoards(config);
   config.boards = boards;
-  const existing = boards.find((item) => item.source === key && item.board === name);
+  const existing = boards.find((item) => sameBoard(item, key, name));
   if (existing) {
+    existing.board = name;
     existing.company = label;
+    applyRegion(existing, chosen);
     return { board: existing, updated: true, boards };
   }
   if (boards.length >= MAX_BOARDS) throw new UserError(`cv-apply reads at most ${MAX_BOARDS} job boards; take one off with board remove first.`);
   const entry = { source: key, board: name, company: label, addedAt: now };
+  applyRegion(entry, chosen);
   boards.push(entry);
   return { board: entry, updated: false, boards };
 }
 
 export function removeBoard(config, source, board) {
-  const name = typeof board === 'string' ? board.trim().toLowerCase() : '';
+  const name = typeof board === 'string' ? board.trim() : '';
   const boards = listBoards(config);
-  const existing = boards.find((item) => item.source === source && item.board === name);
+  const existing = name ? boards.find((item) => sameBoard(item, source, name)) : undefined;
   if (!existing) throw new UserError(`No ${source} job board named "${board}" is listed; run board list to see them.`);
   config.boards = boards.filter((item) => item !== existing);
   return { removed: existing, boards: config.boards };
