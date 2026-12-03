@@ -169,7 +169,7 @@ test('discovery replaces hand-entered details of a LinkedIn job it finds and nev
   assert.equal(job.origin, undefined);
   assert.deepEqual(job.profileIds, ['mobile']);
 
-  const closed = closeUnseenJobs(doc.jobs, { now: '2027-02-01T00:00:00.000Z', profileIds: ['mobile'], appliedIds: [] });
+  const closed = closeUnseenJobs(doc.jobs, { now: '2027-02-01T00:00:00.000Z', source: 'linkedin', profileIds: ['mobile'], appliedIds: [] });
   assert.deepEqual(closed, ['linkedin:4012345678']);
   assert.equal(doc.jobs[manualKey].status, 'new');
 });

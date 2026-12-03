@@ -349,7 +349,7 @@ export function finishRun({ home, summary, found, scopes, blocklist, clock }) {
     const appliedIds = appliedJobIds(readDocument(home, 'applications'));
     const { outcomes, newJobs, closed } = updateDocument(home, 'jobs', (doc) => {
       const merged = mergeJobs(doc, found, { now: summary.startedAt, blocklist, appliedIds });
-      const closedByScope = scopes.map((scope) => ({ source: scope.source, count: closeUnseenJobs(doc.jobs, { now: summary.startedAt, profileIds: scope.profileIds, appliedIds }).length }));
+      const closedByScope = scopes.map((scope) => ({ source: scope.source, count: closeUnseenJobs(doc.jobs, { now: summary.startedAt, source: scope.source, profileIds: scope.profileIds, appliedIds }).length }));
       return { ...merged, closed: closedByScope };
     });
     for (const { profileId, source, outcome } of outcomes) {
@@ -389,14 +389,14 @@ export async function runDiscovery({ home, summary, sources, blocklist, clock })
   const found = [];
   const scopes = [];
   summary.options.sources = sources.map(({ source }) => source);
-  for (const { source, read } of sources) {
+  for (const [index, { source, read }] of sources.entries()) {
     const entry = newSourceEntry(source);
     summary.sources.push(entry);
     let result;
     try {
       result = await read(found);
     } catch (err) {
-      if (err instanceof UserError) throw err;
+      if (err instanceof UserError && index === 0) throw err;
       result = { status: 'error', reason: messageOf(err) };
     }
     entry.status = result.status;
@@ -404,7 +404,7 @@ export async function runDiscovery({ home, summary, sources, blocklist, clock })
     entry.complete = result.status === 'ok' && result.complete === true;
     if (result.status === 'blocked' && summary.stop === null) summary.stop = { state: 'blocked', reason: entry.reason, profileId: null, searchUrl: null };
     if (result.status === 'error' && result.layout !== true && summary.error === null) summary.error = entry.reason;
-    if (entry.complete && result.closeScope) scopes.push({ source, ...result.closeScope });
+    if (entry.complete && result.closeScope) scopes.push({ ...result.closeScope, source });
   }
   return finishRun({ home, summary, found, scopes, blocklist, clock });
 }

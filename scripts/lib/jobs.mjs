@@ -319,15 +319,16 @@ export function appliedJobIds(applicationsDoc) {
 }
 
 function outcomeSentence(summary) {
+  const others = summary.sources.length > 1 ? ', and jobs from the other sources,' : '';
   switch (summary.outcome) {
     case 'completed':
       return 'Outcome: completed.';
     case 'stopped':
-      return `Outcome: stopped (${summary.stop.state}). ${summary.stop.reason} Jobs read before the stop were saved.`;
+      return `Outcome: stopped (${summary.stop.state}). ${summary.stop.reason} Jobs read before the stop${others} were saved.`;
     case 'layout-unrecognised':
       return 'Outcome: some result pages could not be used: either no job cards cv-apply could read, or LinkedIn searched a different location than asked. The skill may need an update for a LinkedIn change. Jobs from the other pages were saved.';
     default:
-      return `Outcome: failed. ${summary.error} Jobs read before the failure were saved.`;
+      return `Outcome: failed. ${summary.error} Jobs read before the failure${others} were saved.`;
   }
 }
 
@@ -337,7 +338,7 @@ function sourceLine(entry) {
   const counts = `${entry.found} jobs found, ${entry.new} new, ${entry.seenAgain} already known, ${entry.reposts} skipped as reposts, ${entry.blocked} skipped as blocklisted, ${entry.closed} closed as unseen.`;
   switch (entry.status) {
     case 'ok':
-      return `- ${entry.label}: ${entry.complete ? 'read completely' : 'read, but not completely, so none of its jobs were closed as unseen'}; ${counts}`;
+      return `- ${entry.label}: ${entry.complete ? 'read completely' : 'read, but not completely, so none of its jobs were closed as unseen'}; ${counts}${entry.reason ? ` Reason: ${entry.reason}` : ''}`;
     case 'blocked':
       return `- ${entry.label}: blocked; ${counts} Reason: ${entry.reason}`;
     case 'skipped':

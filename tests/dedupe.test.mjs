@@ -84,7 +84,7 @@ test('closeUnseenJobs closes only eligible jobs with sightings over 30 days old'
   const f = job('linkedin:4100000006', { lastSeenAt: '2026-10-30T00:00:00.000Z', status: 'potential' });
   const g = job('linkedin:4100000007', { lastSeenAt: '2026-10-30T00:00:00.000Z', alternates: [{ id: 'linkedin:4200000007', lastSeenAt: '2026-11-29T00:00:00.000Z' }] });
   const jobs = Object.fromEntries([a, b, c, d, e, f, g].map((item) => [item.id, item]));
-  assert.deepEqual(closeUnseenJobs(jobs, { now, profileIds: ['mobile'], appliedIds: [e.id] }), [a.id]);
+  assert.deepEqual(closeUnseenJobs(jobs, { now, source: 'linkedin', profileIds: ['mobile'], appliedIds: [e.id] }), [a.id]);
   assert.deepEqual([a.status, a.closedAt, a.closedReason], ['closed', now, 'unseen']);
   assert.equal(b.status, 'new');
   assert.equal(c.status, 'new');
@@ -101,4 +101,18 @@ test('reopenIfClosedUnseen reopens only unseen closures', () => {
   const other = job('linkedin:4100000002', { status: 'closed', closedReason: null });
   assert.equal(reopenIfClosedUnseen(other), false);
   assert.equal(other.status, 'closed');
+});
+
+test('closeUnseenJobs closes only jobs of the source it is given', () => {
+  const now = '2026-11-30T00:00:00.000Z';
+  const linkedin = job('linkedin:4100000001', { lastSeenAt: '2026-10-01T00:00:00.000Z' });
+  const board = job('greenhouse:5100000001', { source: 'greenhouse', sourceId: '5100000001', board: 'acme', lastSeenAt: '2026-10-01T00:00:00.000Z' });
+  const unsourced = job('linkedin:4100000002', { source: undefined, lastSeenAt: '2026-10-01T00:00:00.000Z' });
+  const jobs = Object.fromEntries([linkedin, board, unsourced].map((item) => [item.id, item]));
+  assert.deepEqual(closeUnseenJobs(jobs, { now, profileIds: ['mobile'] }), []);
+  assert.equal(unsourced.status, 'new');
+  assert.deepEqual(closeUnseenJobs(jobs, { now, source: 'linkedin', profileIds: ['mobile'] }), [linkedin.id]);
+  assert.equal(board.status, 'new');
+  assert.equal(unsourced.status, 'new');
+  assert.deepEqual(closeUnseenJobs(jobs, { now, source: 'greenhouse', profileIds: ['mobile'] }), [board.id]);
 });
