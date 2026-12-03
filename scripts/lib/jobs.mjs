@@ -256,6 +256,7 @@ export function mergeJobs(doc, found, { now, blocklist = [], appliedIds = [] }) 
       for (const field of DESCRIPTIVE_FIELDS) {
         if ((existing[field] === null || existing[field] === undefined) && card[field] !== null && card[field] !== undefined) existing[field] = card[field];
       }
+      if (typeof card.board === 'string' && (existing.board === null || existing.board === undefined)) existing.board = card.board;
       if (!existing.normalizedTitle && existing.title) existing.normalizedTitle = normalizeTitle(existing.title);
       if (!existing.normalizedCompany && existing.company) existing.normalizedCompany = normalizeCompanyName(existing.company);
       if (!index.isApplied(existing)) reopenIfClosedUnseen(existing);
@@ -299,6 +300,7 @@ export function mergeJobs(doc, found, { now, blocklist = [], appliedIds = [] }) 
       hidden: false,
     };
     if (card.origin === 'manual') job.origin = 'manual';
+    if (card.board !== undefined) job.board = card.board;
     doc.jobs[key] = job;
     index.add(job);
     newIds.push(key);

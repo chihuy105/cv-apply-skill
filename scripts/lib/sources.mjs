@@ -4,6 +4,9 @@ import { UserError } from './store.mjs';
 export const SOURCES = {
   linkedin: { label: 'LinkedIn' },
   manual: { label: 'Added by hand' },
+  greenhouse: { label: 'Greenhouse' },
+  lever: { label: 'Lever' },
+  ashby: { label: 'Ashby' },
 };
 
 export const JOB_SOURCES = Object.keys(SOURCES);
@@ -11,6 +14,24 @@ export const JOB_SOURCES = Object.keys(SOURCES);
 const MAX_URL = 2000;
 const TRACKING_PARAM = /^(?:utm_.+|gclid|fbclid|msclkid)$/i;
 const LINKEDIN_VIEW = /^\/(?:comm\/)?jobs\/view\/(?:[^/]*-)?(\d{6,})\/?$/;
+const ATS_HOSTS = new Map([
+  ['boards.greenhouse.io', { source: 'greenhouse', region: null }],
+  ['job-boards.greenhouse.io', { source: 'greenhouse', region: null }],
+  ['boards.eu.greenhouse.io', { source: 'greenhouse', region: 'eu' }],
+  ['job-boards.eu.greenhouse.io', { source: 'greenhouse', region: 'eu' }],
+  ['jobs.lever.co', { source: 'lever', region: null }],
+  ['jobs.eu.lever.co', { source: 'lever', region: null }],
+  ['jobs.ashbyhq.com', { source: 'ashby', region: null }],
+]);
+const ATS_EXAMPLES = {
+  greenhouse: 'https://job-boards.greenhouse.io/<company>/jobs/<number>',
+  lever: 'https://jobs.lever.co/<company>/<id>',
+  ashby: 'https://jobs.ashbyhq.com/<company>/<id>',
+};
+const FORM_SUFFIX = { lever: 'apply', ashby: 'application' };
+const BOARD_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+const NUMERIC_ID = /^\d{1,20}$/;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function hashId(value) {
   return createHash('sha256').update(value).digest('hex').slice(0, 20);
@@ -48,6 +69,33 @@ function linkedInJobId(url) {
   return null;
 }
 
+function pathParts(url) {
+  return url.pathname.split('/').filter((part) => part !== '');
+}
+
+function greenhouseJob(url, region) {
+  const parts = pathParts(url);
+  const prefix = region ? `${region}-` : '';
+  if (parts.length === 3 && parts[1] === 'jobs' && BOARD_NAME.test(parts[0]) && NUMERIC_ID.test(parts[2])) {
+    return { sourceId: `${prefix}${parts[2]}`, board: parts[0], url: `https://${url.hostname}/${parts[0]}/jobs/${parts[2]}` };
+  }
+  const token = url.searchParams.get('token');
+  if (parts.length === 2 && parts[0] === 'embed' && parts[1] === 'job_app' && token !== null && NUMERIC_ID.test(token)) {
+    const board = url.searchParams.get('for');
+    if (board !== null && BOARD_NAME.test(board)) return { sourceId: `${prefix}${token}`, board, url: `https://${url.hostname}/${board}/jobs/${token}` };
+    return { sourceId: `${prefix}${token}`, board: null, url: `https://${url.hostname}/embed/job_app?token=${token}` };
+  }
+  return null;
+}
+
+function postingJob(url, formSuffix) {
+  const parts = pathParts(url);
+  const shapeOk = parts.length === 2 || (parts.length === 3 && parts[2] === formSuffix);
+  if (!shapeOk || !BOARD_NAME.test(parts[0]) || !UUID.test(parts[1])) return null;
+  const id = parts[1].toLowerCase();
+  return { sourceId: id, board: parts[0], url: `https://${url.hostname}/${parts[0]}/${id}` };
+}
+
 export function identifyJobUrl(raw) {
   const canonical = canonicalJobUrl(raw);
   const url = new URL(canonical);
@@ -56,5 +104,13 @@ export function identifyJobUrl(raw) {
     if (!id) throw new UserError(`This LinkedIn link is not a job link; use the job's own link, which looks like https://www.linkedin.com/jobs/view/<number>/.`);
     return { source: 'linkedin', sourceId: id, url: `https://www.linkedin.com/jobs/view/${id}/` };
   }
+  const host = ATS_HOSTS.get(url.hostname);
+  if (host) {
+    const job = host.source === 'greenhouse' ? greenhouseJob(url, host.region) : postingJob(url, FORM_SUFFIX[host.source]);
+    if (!job) throw new UserError(`This ${SOURCES[host.source].label} link is not a job link; use the job's own link, which looks like ${ATS_EXAMPLES[host.source]}.`);
+    return { source: host.source, sourceId: job.sourceId, board: job.board, url: job.url };
+  }
+  const ghJid = url.searchParams.get('gh_jid');
+  if (ghJid !== null && NUMERIC_ID.test(ghJid)) return { source: 'greenhouse', sourceId: ghJid, board: null, url: canonical };
   return { source: 'manual', sourceId: hashId(canonical), url: canonical };
 }
