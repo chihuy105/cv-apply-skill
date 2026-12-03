@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { BrowserError, LOAD_CARDS_SCRIPT, createAgentBrowser, discover } from '../scripts/lib/discover.mjs';
+import { BrowserError, LOAD_CARDS_SCRIPT, createAgentBrowser, discover, newRunSummary, runDiscovery } from '../scripts/lib/discover.mjs';
 import { classifyLinkedInPage } from '../scripts/lib/linkedin-guard.mjs';
 import { buildSearchUrl } from '../scripts/lib/search-url.mjs';
 import { MIN_AGENT_BROWSER, upsertProfile } from '../scripts/lib/settings.mjs';
@@ -15,6 +15,14 @@ const fixture = readFileSync(new URL('./fixtures/linkedin-search-cards.html', im
 const liveFixture = readFileSync(new URL('./fixtures/linkedin-search-results-live.html', import.meta.url), 'utf8');
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
 const FIXED_TIME = '2026-11-30T10:20:30.000Z';
+
+function runnerSummary() {
+  return newRunSummary({ startedAt: FIXED_TIME, pages: 1, headed: false, profileIds: ['mobile'], browser: 'agent-browser' });
+}
+
+function okLinkedIn() {
+  return { source: 'linkedin', read: async () => ({ status: 'ok', reason: null, complete: true, closeScope: { profileIds: ['mobile'] } }) };
+}
 
 const VALID_COOKIES = {
   success: true,
@@ -224,6 +232,13 @@ test('discover skips reposts, keeps them as alternates and closes unseen new job
   const markdown = readFileSync(join(home, summary.files.markdown), 'utf8');
   assert.ok(markdown.includes('4 skipped as reposts'));
   assert.ok(markdown.includes('Marked 1 job closed because no run has seen it for 30 days.'));
+  assert.equal(summary.schemaVersion, 2);
+  assert.deepEqual(summary.options.sources, ['linkedin']);
+  assert.equal(summary.allSourcesFailed, false);
+  assert.deepEqual(summary.sources, [{ source: 'linkedin', label: 'LinkedIn', status: 'ok', complete: true, reason: null, found: summary.totals.found, new: 2, seenAgain: 2, reposts: 4, blocked: 2, closed: 1 }]);
+  assert.ok(markdown.includes('## Sources'));
+  assert.ok(markdown.includes('- LinkedIn: read completely;'));
+  assert.equal(markdown.includes('Every job source failed'), false);
 });
 
 test('discover does not close jobs after a failed run', async (t) => {
@@ -242,6 +257,12 @@ test('discover does not close jobs after a failed run', async (t) => {
   assert.equal(summary.totals.closed, 0);
   assert.equal(readDocument(home, 'jobs').jobs['linkedin:4000000003'].status, 'new');
   assert.equal(summary.totals.reposts, 2);
+  assert.equal(summary.sources[0].status, 'error');
+  assert.equal(summary.sources[0].complete, false);
+  assert.ok(summary.sources[0].reason.includes('timed out'));
+  assert.equal(summary.sources[0].closed, 0);
+  assert.equal(summary.allSourcesFailed, true);
+  assert.ok(readFileSync(join(home, summary.files.markdown), 'utf8').includes('Every job source failed this run.'));
 });
 
 test('discover completes across profiles, merges jobs, skips blocklisted, paces and writes run summaries', async (t) => {
@@ -369,6 +390,9 @@ test('discover stops on guard checkpoint, records searchUrl without checkpoint t
     searchUrl: leaderSearchUrl,
   });
   assert.equal(JSON.stringify(summary.stop).includes('AgF123'), false);
+  assert.equal(summary.sources[0].status, 'blocked');
+  assert.equal(summary.sources[0].reason, summary.stop.reason);
+  assert.equal(summary.allSourcesFailed, true);
 
   const jobsDoc = readDocument(home, 'jobs');
   assert.deepEqual(jobsDoc.jobs['linkedin:4100000001'].profileIds, ['mobile']);
@@ -431,6 +455,9 @@ test('discover distinguishes layout-unrecognised zero-card pages from valid empt
   assert.equal(first.exitCode, 4);
   assert.equal(first.summary.outcome, 'layout-unrecognised');
   assert.equal(first.summary.profiles[0].searches[1].recognised, false);
+  assert.deepEqual([first.summary.sources[0].status, first.summary.sources[0].complete, first.summary.sources[0].closed], ['ok', false, 0]);
+  assert.equal(first.summary.allSourcesFailed, false);
+  assert.equal(first.summary.error, null);
   const jobsDoc = readDocument(home, 'jobs');
   assert.ok(jobsDoc.jobs['linkedin:4100000001']);
 
@@ -456,6 +483,90 @@ test('discover distinguishes layout-unrecognised zero-card pages from valid empt
   assert.equal(second.summary.outcome, 'completed');
   assert.equal(second.summary.profiles[0].searches[1].empty, true);
   assert.equal(second.summary.profiles[0].searches[1].recognised, true);
+});
+
+test('discover reports every page unrecognised as a failed source but keeps exit 4', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  seedJobs(home);
+  const browser = makeFakeBrowser({ pagesByLocation: { Remote: { cardsHtml: '<div>mystery markup</div>', bodyHtml: '<div>mystery markup</div>' }, Singapore: { cardsHtml: '<div>mystery markup</div>', bodyHtml: '<div>mystery markup</div>' } } });
+  const { summary, exitCode } = await discover({
+    home,
+    agentBrowserVersion: MIN_AGENT_BROWSER,
+    browserFactory: browser.factory,
+    sleep: async () => {},
+    random: () => 0.5,
+    clock: () => new Date(FIXED_TIME),
+  });
+  assert.equal(exitCode, 4);
+  assert.equal(summary.outcome, 'layout-unrecognised');
+  assert.equal(summary.error, null);
+  assert.equal(summary.sources[0].status, 'error');
+  assert.ok(summary.sources[0].reason.startsWith('None of the LinkedIn result pages could be used'));
+  assert.equal(summary.allSourcesFailed, true);
+  assert.equal(readDocument(home, 'jobs').jobs['linkedin:4000000003'].status, 'new');
+});
+
+test('runDiscovery closes unseen jobs for a complete source even when another source fails', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  seedJobs(home);
+  const { summary, exitCode } = await runDiscovery({ home, summary: runnerSummary(), sources: [okLinkedIn(), { source: 'greenhouse', read: async () => { throw new Error('board down'); } }], blocklist: [], clock: () => new Date(FIXED_TIME) });
+  assert.equal(exitCode, 1);
+  assert.equal(summary.outcome, 'failed');
+  assert.equal(summary.error, 'board down');
+  assert.deepEqual(summary.sources.map((entry) => entry.status), ['ok', 'error']);
+  assert.equal(summary.sources[0].closed, 1);
+  assert.equal(summary.sources[1].closed, 0);
+  assert.equal(summary.totals.closed, 1);
+  assert.equal(summary.allSourcesFailed, false);
+  assert.deepEqual(summary.options.sources, ['linkedin', 'greenhouse']);
+  assert.equal(readDocument(home, 'jobs').jobs['linkedin:4000000003'].status, 'closed');
+});
+
+test('runDiscovery treats a returned error as a failed run', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  seedJobs(home);
+  const { summary, exitCode } = await runDiscovery({ home, summary: runnerSummary(), sources: [okLinkedIn(), { source: 'lever', read: async () => ({ status: 'error', reason: 'lever said no' }) }], blocklist: [], clock: () => new Date(FIXED_TIME) });
+  assert.equal(exitCode, 1);
+  assert.equal(summary.outcome, 'failed');
+  assert.equal(summary.error, 'lever said no');
+});
+
+test('runDiscovery stops on a blocked source but still closes for the complete one', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  seedJobs(home);
+  const { summary, exitCode } = await runDiscovery({ home, summary: runnerSummary(), sources: [okLinkedIn(), { source: 'ashby', read: async () => ({ status: 'blocked', reason: 'captcha shown' }) }], blocklist: [], clock: () => new Date(FIXED_TIME) });
+  assert.equal(exitCode, 3);
+  assert.equal(summary.outcome, 'stopped');
+  assert.deepEqual(summary.stop, { state: 'blocked', reason: 'captcha shown', profileId: null, searchUrl: null });
+  assert.equal(summary.sources[1].reason, 'captcha shown');
+  assert.equal(summary.sources[0].closed, 1);
+  assert.equal(summary.allSourcesFailed, false);
+});
+
+test('runDiscovery completes with a skipped source and closes nothing for it', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  seedJobs(home);
+  const { summary, exitCode } = await runDiscovery({ home, summary: runnerSummary(), sources: [{ source: 'greenhouse', read: async () => ({ status: 'skipped', reason: 'no boards listed' }) }], blocklist: [], clock: () => new Date(FIXED_TIME) });
+  assert.equal(exitCode, 0);
+  assert.equal(summary.outcome, 'completed');
+  assert.equal(summary.sources[0].status, 'skipped');
+  assert.equal(summary.totals.closed, 0);
+  assert.equal(summary.allSourcesFailed, false);
+  assert.equal(readDocument(home, 'jobs').jobs['linkedin:4000000003'].status, 'new');
+  assert.ok(readFileSync(join(home, summary.files.markdown), 'utf8').includes('- Greenhouse: skipped. Reason: no boards listed'));
+});
+
+test('runDiscovery rethrows a UserError and writes nothing', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  seedJobs(home);
+  const sources = [
+    { source: 'linkedin', read: async (found) => { found.push({ profileId: 'mobile', card: { id: '4100000999', source: 'linkedin', url: 'https://www.linkedin.com/jobs/view/4100000999/', title: 'Role', company: 'Acme', location: 'Remote', workType: null, postedAt: null, easyApply: null } }); return { status: 'ok', reason: null, complete: true, closeScope: { profileIds: ['mobile'] } }; } },
+    { source: 'greenhouse', read: async () => { throw new UserError('Page 1 is missing'); } },
+  ];
+  await assert.rejects(runDiscovery({ home, summary: runnerSummary(), sources, blocklist: [], clock: () => new Date(FIXED_TIME) }), UserError);
+  assert.equal(readDocument(home, 'jobs').jobs['linkedin:4100000999'], undefined);
+  assert.equal(readDocument(home, 'jobs').jobs['linkedin:4000000003'].status, 'new');
+  assert.equal(readdirSync(join(home, 'runs')).length, 0);
 });
 
 test('discover treats a page redirected to /feed/ as zero cards and unrecognised', async (t) => {

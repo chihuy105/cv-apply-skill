@@ -402,6 +402,7 @@ export async function runDiscovery({ home, summary, sources, blocklist, clock })
     entry.status = result.status;
     entry.reason = result.reason ?? null;
     entry.complete = result.status === 'ok' && result.complete === true;
+    if (result.status === 'blocked' && summary.stop === null) summary.stop = { state: 'blocked', reason: entry.reason, profileId: null, searchUrl: null };
     if (result.status === 'error' && result.layout !== true && summary.error === null) summary.error = entry.reason;
     if (entry.complete && result.closeScope) scopes.push({ source, ...result.closeScope });
   }

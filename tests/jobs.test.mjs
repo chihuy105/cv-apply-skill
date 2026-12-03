@@ -440,6 +440,32 @@ test('formatRunMarkdown reports closed jobs with singular and plural wording', (
   assert.ok(formatRunMarkdown({ ...summary, totals: { closed: 1 } }).includes('Marked 1 job closed because no run has seen it for 30 days.'));
 });
 
+test('formatRunMarkdown lists each source and shows the banner when every source failed', () => {
+  const summary = {
+    id: '20261130T000000Z',
+    startedAt: '2026-11-30T00:00:00.000Z',
+    finishedAt: '2026-11-30T00:01:00.000Z',
+    outcome: 'stopped',
+    stop: { state: 'captcha', reason: 'LinkedIn shows a captcha.' },
+    error: null,
+    allSourcesFailed: true,
+    sources: [
+      { source: 'linkedin', label: 'LinkedIn', status: 'blocked', complete: false, reason: 'LinkedIn shows a captcha.', found: 3, new: 1, seenAgain: 2, reposts: 0, blocked: 0, closed: 0 },
+      { source: 'greenhouse', label: 'Greenhouse', status: 'error', complete: false, reason: 'board down', found: 0, new: 0, seenAgain: 0, reposts: 0, blocked: 0, closed: 0 },
+    ],
+    profiles: [],
+    totals: { closed: 0 },
+    newJobs: [],
+  };
+  const markdown = formatRunMarkdown(summary);
+  assert.ok(markdown.includes('> **Every job source failed this run.**'));
+  assert.ok(markdown.includes('- LinkedIn: blocked; 3 jobs found, 1 new, 2 already known, 0 skipped as reposts, 0 skipped as blocklisted, 0 closed as unseen. Reason: LinkedIn shows a captcha.'));
+  assert.ok(markdown.includes('- Greenhouse: failed; 0 jobs found'));
+  const partial = formatRunMarkdown({ ...summary, allSourcesFailed: false, sources: [{ ...summary.sources[0], status: 'ok', complete: false }] });
+  assert.equal(partial.includes('Every job source failed'), false);
+  assert.ok(partial.includes('- LinkedIn: read, but not completely, so none of its jobs were closed as unseen;'));
+});
+
 test('appliedJobIds lists string job ids from applications.json', () => {
   assert.deepEqual(appliedJobIds({ applications: [{ jobId: 'linkedin:1' }, { jobId: 42 }, {}, { jobId: 'manual:abc' }] }), ['linkedin:1', 'manual:abc']);
   assert.deepEqual(appliedJobIds({ applications: null }), []);

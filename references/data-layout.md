@@ -190,3 +190,4 @@ Written by discovery and by `job add`; one entry per job, keyed `<source>:<sourc
 ## runs/
 
 Each run writes `<UTC timestamp>.json` with the counts and outcomes, and `<UTC timestamp>.md` with the same summary in plain sentences.
+Each summary lists every job source the run read under `sources`, with its status (`ok`, `blocked`, `skipped` or `error`) and its counts; `references/discovery.md`, section "Run summary", lists every field.
