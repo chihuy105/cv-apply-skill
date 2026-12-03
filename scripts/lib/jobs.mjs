@@ -238,7 +238,7 @@ export function mergeJobs(doc, found, { now, blocklist = [], appliedIds = [] }) 
     const key = jobKey(card.source, card.id);
     const normalizedCompany = card.company ? normalizeCompanyName(card.company) : null;
     if (normalizedCompany && blocked.has(normalizedCompany)) {
-      outcomes.push({ profileId, id: key, outcome: 'blocked' });
+      outcomes.push({ profileId, source: card.source, id: key, outcome: 'blocked' });
       continue;
     }
     const existing = doc.jobs[key];
@@ -261,7 +261,7 @@ export function mergeJobs(doc, found, { now, blocklist = [], appliedIds = [] }) 
       if (!existing.normalizedCompany && existing.company) existing.normalizedCompany = normalizeCompanyName(existing.company);
       if (!index.isApplied(existing)) reopenIfClosedUnseen(existing);
       index.add(existing);
-      outcomes.push({ profileId, id: key, outcome: 'seen-again' });
+      outcomes.push({ profileId, source: card.source, id: key, outcome: 'seen-again' });
       continue;
     }
     const original = index.alternateOf(key) ?? index.findRepost(card, now);
@@ -270,7 +270,7 @@ export function mergeJobs(doc, found, { now, blocklist = [], appliedIds = [] }) 
       addProfile(original, profileId);
       if (!index.isApplied(original)) reopenIfClosedUnseen(original);
       index.add(original);
-      outcomes.push({ profileId, id: key, outcome: 'repost', repostOf: original.id });
+      outcomes.push({ profileId, source: card.source, id: key, outcome: 'repost', repostOf: original.id });
       continue;
     }
     const job = {
@@ -304,7 +304,7 @@ export function mergeJobs(doc, found, { now, blocklist = [], appliedIds = [] }) 
     doc.jobs[key] = job;
     index.add(job);
     newIds.push(key);
-    outcomes.push({ profileId, id: key, outcome: 'new' });
+    outcomes.push({ profileId, source: card.source, id: key, outcome: 'new' });
   }
   const newJobs = newIds.map((id) => {
     const job = doc.jobs[id];
@@ -331,8 +331,28 @@ function outcomeSentence(summary) {
   }
 }
 
+const ALL_SOURCES_FAILED = '> **Every job source failed this run.** The Sources section says why for each; jobs read before a failure were saved.';
+
+function sourceLine(entry) {
+  const counts = `${entry.found} jobs found, ${entry.new} new, ${entry.seenAgain} already known, ${entry.reposts} skipped as reposts, ${entry.blocked} skipped as blocklisted, ${entry.closed} closed as unseen.`;
+  switch (entry.status) {
+    case 'ok':
+      return `- ${entry.label}: ${entry.complete ? 'read completely' : 'read, but not completely, so none of its jobs were closed as unseen'}; ${counts}`;
+    case 'blocked':
+      return `- ${entry.label}: blocked; ${counts} Reason: ${entry.reason}`;
+    case 'skipped':
+      return `- ${entry.label}: skipped. Reason: ${entry.reason}`;
+    default:
+      return `- ${entry.label}: failed; ${counts} Reason: ${entry.reason}`;
+  }
+}
+
 export function formatRunMarkdown(summary) {
   const lines = [`# cv-apply discovery run ${summary.id}`, '', `Started ${summary.startedAt}, finished ${summary.finishedAt}.`, outcomeSentence(summary), ''];
+  if (summary.allSourcesFailed) lines.push(ALL_SOURCES_FAILED, '');
+  lines.push('## Sources', '');
+  for (const entry of summary.sources) lines.push(sourceLine(entry));
+  lines.push('');
   for (const profile of summary.profiles) {
     const pages = profile.searches.length;
     lines.push(`## ${profile.name} (${profile.id})`, '');

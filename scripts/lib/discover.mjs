@@ -7,6 +7,7 @@ import { classifyLinkedInPage, hasSessionCookie } from './linkedin-guard.mjs';
 import { MAX_PAGES, PAGE_SIZE, buildSearchUrls } from './search-url.mjs';
 import { appliedJobIds, formatRunMarkdown, locationHonoured, mergeJobs, parseSearchResults } from './jobs.mjs';
 import { closeUnseenJobs } from './dedupe.mjs';
+import { SOURCES } from './sources.mjs';
 
 export const EXIT_CODES = { completed: 0, failed: 1, stopped: 3, 'layout-unrecognised': 4 };
 export const DEFAULT_TIMEOUTS = { open: 60000, eval: 120000, close: 15000, other: 30000 };
@@ -187,7 +188,7 @@ export function parsePages(raw) {
 
 export function newRunSummary({ startedAt, pages, headed, profileIds, browser }) {
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     kind: 'discover',
     id: null,
     startedAt,
@@ -195,12 +196,18 @@ export function newRunSummary({ startedAt, pages, headed, profileIds, browser })
     outcome: 'completed',
     stop: null,
     error: null,
-    options: { pages, headed, profileIds, browser },
+    allSourcesFailed: false,
+    options: { pages, headed, profileIds, browser, sources: [] },
+    sources: [],
     profiles: [],
     totals: { pages: 0, found: 0, new: 0, seenAgain: 0, reposts: 0, blocked: 0, closed: 0, incomplete: 0, unrecognisedPages: 0 },
     newJobs: [],
     files: null,
   };
+}
+
+export function newSourceEntry(source) {
+  return { source, label: SOURCES[source].label, status: 'ok', complete: false, reason: null, found: 0, new: 0, seenAgain: 0, reposts: 0, blocked: 0, closed: 0 };
 }
 
 export function newProfileEntry(profile) {
@@ -256,9 +263,17 @@ export function onJobsPage(url) {
   }
 }
 
+const LINKEDIN_UNUSABLE = 'None of the LinkedIn result pages could be used: they had no job cards cv-apply could read, or LinkedIn searched a different location than asked.';
+
 export function stopRun(summary, check, profileId, searchUrl) {
-  summary.outcome = 'stopped';
-  summary.stop = { state: check.state, reason: check.reason, profileId, searchUrl };
+  if (summary.stop === null) summary.stop = { state: check.state, reason: check.reason, profileId, searchUrl };
+  return { status: 'blocked', reason: check.reason };
+}
+
+export function linkedInResult(summary) {
+  const searches = summary.profiles.flatMap((entry) => entry.searches);
+  if (searches.length > 0 && searches.every((search) => !search.recognised)) return { status: 'error', reason: LINKEDIN_UNUSABLE, layout: true };
+  return { status: 'ok', reason: null, complete: searches.every((search) => search.recognised), closeScope: { profileIds: summary.options.profileIds } };
 }
 
 async function readAll({ browser, profiles, pages, summary, found, sleep, random }) {
@@ -288,7 +303,7 @@ async function readAll({ browser, profiles, pages, summary, found, sleep, random
       if (recordPage({ search, location: target.location, profileId: profile.id, parsed, page, found })) finishedLocation = target.location;
     }
   }
-  return undefined;
+  return linkedInResult(summary);
 }
 
 export function writeRunSummary(home, summary) {
@@ -314,44 +329,83 @@ export function writeRunSummary(home, summary) {
   throw new Error(`No free run summary name in ${dir}.`);
 }
 
-export function finishRun({ home, summary, found, blocklist, clock }) {
+const OUTCOME_COUNTS = { new: 'new', 'seen-again': 'seenAgain', repost: 'reposts', blocked: 'blocked' };
+const SOURCE_COUNTS = ['found', 'new', 'seenAgain', 'reposts', 'blocked', 'closed'];
+
+function messageOf(err) {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function runOutcome(summary) {
+  if (summary.sources.some((entry) => entry.status === 'blocked')) return 'stopped';
+  if (summary.error !== null) return 'failed';
+  if (summary.totals.unrecognisedPages > 0) return 'layout-unrecognised';
+  return 'completed';
+}
+
+export function finishRun({ home, summary, found, scopes, blocklist, clock }) {
+  let writeError = null;
   try {
     const appliedIds = appliedJobIds(readDocument(home, 'applications'));
-    const complete = summary.outcome === 'completed' && summary.profiles.every((entry) => entry.searches.every((search) => search.recognised));
     const { outcomes, newJobs, closed } = updateDocument(home, 'jobs', (doc) => {
       const merged = mergeJobs(doc, found, { now: summary.startedAt, blocklist, appliedIds });
-      const closedIds = complete ? closeUnseenJobs(doc.jobs, { now: summary.startedAt, profileIds: summary.options.profileIds, appliedIds }) : [];
-      return { ...merged, closed: closedIds };
+      const closedByScope = scopes.map((scope) => ({ source: scope.source, count: closeUnseenJobs(doc.jobs, { now: summary.startedAt, profileIds: scope.profileIds, appliedIds }).length }));
+      return { ...merged, closed: closedByScope };
     });
-    for (const { profileId, outcome } of outcomes) {
-      const entry = summary.profiles.find((item) => item.id === profileId);
-      entry.found += 1;
-      if (outcome === 'new') entry.new += 1;
-      else if (outcome === 'seen-again') entry.seenAgain += 1;
-      else if (outcome === 'repost') entry.reposts += 1;
-      else if (outcome === 'blocked') entry.blocked += 1;
+    for (const { profileId, source, outcome } of outcomes) {
+      const field = OUTCOME_COUNTS[outcome];
+      for (const entry of [summary.profiles.find((item) => item.id === profileId), summary.sources.find((item) => item.source === source)]) {
+        if (!entry) continue;
+        entry.found += 1;
+        if (field) entry[field] += 1;
+      }
     }
+    for (const { source, count } of closed) summary.sources.find((item) => item.source === source).closed += count;
     summary.newJobs = newJobs;
-    summary.totals.closed = closed.length;
   } catch (err) {
-    summary.outcome = 'failed';
-    summary.error = `${summary.error ? `${summary.error} ` : ''}jobs.json was not updated: ${err instanceof Error ? err.message : String(err)}`;
+    writeError = `jobs.json was not updated: ${messageOf(err)}`;
+  }
+  for (const entry of summary.sources) {
+    for (const key of SOURCE_COUNTS) summary.totals[key] += entry[key];
   }
   for (const entry of summary.profiles) {
-    summary.totals.found += entry.found;
-    summary.totals.new += entry.new;
-    summary.totals.seenAgain += entry.seenAgain;
-    summary.totals.reposts += entry.reposts;
-    summary.totals.blocked += entry.blocked;
     for (const search of entry.searches) {
       summary.totals.incomplete += search.incomplete;
       if (!search.recognised) summary.totals.unrecognisedPages += 1;
     }
   }
-  if (summary.outcome === 'completed' && summary.totals.unrecognisedPages > 0) summary.outcome = 'layout-unrecognised';
+  summary.outcome = runOutcome(summary);
+  if (writeError !== null) {
+    summary.outcome = 'failed';
+    summary.error = `${summary.error ? `${summary.error} ` : ''}${writeError}`;
+  }
+  summary.allSourcesFailed = summary.sources.some((entry) => entry.status === 'blocked' || entry.status === 'error') && summary.sources.every((entry) => entry.status !== 'ok');
   summary.finishedAt = clock().toISOString();
   writeRunSummary(home, summary);
   return { summary, exitCode: EXIT_CODES[summary.outcome] };
+}
+
+export async function runDiscovery({ home, summary, sources, blocklist, clock }) {
+  const found = [];
+  const scopes = [];
+  summary.options.sources = sources.map(({ source }) => source);
+  for (const { source, read } of sources) {
+    const entry = newSourceEntry(source);
+    summary.sources.push(entry);
+    let result;
+    try {
+      result = await read(found);
+    } catch (err) {
+      if (err instanceof UserError) throw err;
+      result = { status: 'error', reason: messageOf(err) };
+    }
+    entry.status = result.status;
+    entry.reason = result.reason ?? null;
+    entry.complete = result.status === 'ok' && result.complete === true;
+    if (result.status === 'error' && result.layout !== true && summary.error === null) summary.error = entry.reason;
+    if (entry.complete && result.closeScope) scopes.push({ source, ...result.closeScope });
+  }
+  return finishRun({ home, summary, found, scopes, blocklist, clock });
 }
 
 export async function discover({
@@ -375,18 +429,19 @@ export async function discover({
   }
   return withRunLock(home, async () => {
     const summary = newRunSummary({ startedAt: clock().toISOString(), pages: pageCount, headed, profileIds: selected.map((profile) => profile.id), browser: 'agent-browser' });
-    const found = [];
     const browser = browserFactory({ session: config.browser.session, profileDir: join(home, config.browser.profileDir), headed });
-    try {
-      await readAll({ browser, profiles: selected, pages: pageCount, summary, found, sleep, random });
-    } catch (err) {
-      summary.outcome = 'failed';
-      summary.error = err instanceof Error ? err.message : String(err);
-    } finally {
-      try {
-        browser.close();
-      } catch {}
-    }
-    return finishRun({ home, summary, found, blocklist: config.companyBlocklist, clock });
+    const linkedin = {
+      source: 'linkedin',
+      read: async (found) => {
+        try {
+          return await readAll({ browser, profiles: selected, pages: pageCount, summary, found, sleep, random });
+        } finally {
+          try {
+            browser.close();
+          } catch {}
+        }
+      },
+    };
+    return runDiscovery({ home, summary, sources: [linkedin], blocklist: config.companyBlocklist, clock });
   });
 }

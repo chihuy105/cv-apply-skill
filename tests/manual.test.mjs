@@ -158,7 +158,7 @@ test('discovery replaces hand-entered details of a LinkedIn job it finds and nev
   assert.deepEqual(doc.jobs[manualKey].profileIds, []);
 
   const result = mergeJobs(doc, [{ profileId: 'mobile', card: linkedInCard() }], { now: '2026-12-03T00:00:00.000Z' });
-  assert.deepEqual(result.outcomes, [{ profileId: 'mobile', id: 'linkedin:4012345678', outcome: 'seen-again' }]);
+  assert.deepEqual(result.outcomes, [{ profileId: 'mobile', source: 'linkedin', id: 'linkedin:4012345678', outcome: 'seen-again' }]);
   const job = doc.jobs['linkedin:4012345678'];
   assert.equal(job.title, 'Senior Flutter Engineer');
   assert.equal(job.normalizedTitle, 'senior flutter engineer');

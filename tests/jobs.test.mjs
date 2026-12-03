@@ -96,7 +96,7 @@ test('mergeJobs inserts new jobs, skips blocklisted companies and updates existi
   assert.equal(doc.jobs['linkedin:4100000003'], undefined);
   assert.deepEqual(
     result.outcomes.find((item) => item.id === 'linkedin:4100000003'),
-    { profileId: 'mobile', id: 'linkedin:4100000003', outcome: 'blocked' },
+    { profileId: 'mobile', source: 'linkedin', id: 'linkedin:4100000003', outcome: 'blocked' },
   );
   assert.deepEqual(doc.jobs['linkedin:4100000001'], {
     id: 'linkedin:4100000001',
@@ -142,7 +142,7 @@ test('mergeJobs inserts new jobs, skips blocklisted companies and updates existi
   assert.deepEqual(doc.jobs['linkedin:4100000001'].profileIds, ['mobile', 'leader']);
   assert.equal(doc.jobs['linkedin:4100000001'].status, 'potential');
   assert.equal(doc.jobs['linkedin:4100000001'].postedAt, '2026-11-28');
-  assert.deepEqual(second.outcomes, [{ profileId: 'leader', id: 'linkedin:4100000001', outcome: 'seen-again' }]);
+  assert.deepEqual(second.outcomes, [{ profileId: 'leader', source: 'linkedin', id: 'linkedin:4100000001', outcome: 'seen-again' }]);
   assert.deepEqual(second.newJobs, []);
 });
 
@@ -160,8 +160,8 @@ test('mergeJobs deduplicates the same card found by two profiles in one call', (
   assert.equal(Object.keys(doc.jobs).length, 1);
   assert.deepEqual(doc.jobs['linkedin:4100000001'].profileIds, ['mobile', 'leader']);
   assert.deepEqual(result.outcomes, [
-    { profileId: 'mobile', id: 'linkedin:4100000001', outcome: 'new' },
-    { profileId: 'leader', id: 'linkedin:4100000001', outcome: 'seen-again' },
+    { profileId: 'mobile', source: 'linkedin', id: 'linkedin:4100000001', outcome: 'new' },
+    { profileId: 'leader', source: 'linkedin', id: 'linkedin:4100000001', outcome: 'seen-again' },
   ]);
   assert.equal(result.newJobs.length, 1);
   assert.deepEqual(result.newJobs[0].profileIds, ['mobile', 'leader']);
@@ -174,6 +174,8 @@ test('formatRunMarkdown renders stopped outcome and new jobs list', () => {
     finishedAt: '2026-11-30T00:01:00.000Z',
     outcome: 'stopped',
     stop: { state: 'checkpoint', reason: 'LinkedIn is showing a security checkpoint.' },
+    allSourcesFailed: false,
+    sources: [],
     profiles: [
       {
         id: 'mobile',
@@ -296,6 +298,8 @@ test('formatRunMarkdown reports location ignored by LinkedIn separately from Not
     finishedAt: '2026-11-30T00:01:00.000Z',
     outcome: 'layout-unrecognised',
     stop: null,
+    allSourcesFailed: false,
+    sources: [],
     profiles: [
       {
         id: 'mobile',
@@ -332,7 +336,7 @@ test('mergeJobs skips a repost within 30 days and keeps it as an alternate', () 
   const repost = { ...cards[0], id: '4100000101', url: 'https://www.linkedin.com/jobs/view/4100000101/' };
   const now = '2026-11-30T00:00:00.000Z';
   const result = mergeJobs(doc, [{ profileId: 'leader', card: repost }], { now });
-  assert.deepEqual(result.outcomes, [{ profileId: 'leader', id: 'linkedin:4100000101', outcome: 'repost', repostOf: 'linkedin:4100000001' }]);
+  assert.deepEqual(result.outcomes, [{ profileId: 'leader', source: 'linkedin', id: 'linkedin:4100000101', outcome: 'repost', repostOf: 'linkedin:4100000001' }]);
   assert.equal(doc.jobs['linkedin:4100000101'], undefined);
   const stored = doc.jobs['linkedin:4100000001'];
   assert.deepEqual(stored.alternates, [{ id: 'linkedin:4100000101', url: repost.url, firstSeenAt: now, lastSeenAt: now }]);
@@ -341,7 +345,7 @@ test('mergeJobs skips a repost within 30 days and keeps it as an alternate', () 
   assert.deepEqual(result.newJobs, []);
   const later = '2027-01-15T00:00:00.000Z';
   const repeated = mergeJobs(doc, [{ profileId: 'leader', card: repost }], { now: later });
-  assert.deepEqual(repeated.outcomes, [{ profileId: 'leader', id: 'linkedin:4100000101', outcome: 'repost', repostOf: 'linkedin:4100000001' }]);
+  assert.deepEqual(repeated.outcomes, [{ profileId: 'leader', source: 'linkedin', id: 'linkedin:4100000101', outcome: 'repost', repostOf: 'linkedin:4100000001' }]);
   assert.equal(stored.alternates.length, 1);
   assert.equal(stored.alternates[0].lastSeenAt, later);
 });
@@ -426,6 +430,8 @@ test('formatRunMarkdown reports closed jobs with singular and plural wording', (
     startedAt: '2026-11-30T00:00:00.000Z',
     finishedAt: '2026-11-30T00:01:00.000Z',
     outcome: 'completed',
+    allSourcesFailed: false,
+    sources: [],
     profiles: [],
     newJobs: [],
     totals: { closed: 2 },
