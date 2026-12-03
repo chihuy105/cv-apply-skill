@@ -556,17 +556,76 @@ test('runDiscovery completes with a skipped source and closes nothing for it', a
   assert.ok(readFileSync(join(home, summary.files.markdown), 'utf8').includes('- Greenhouse: skipped. Reason: no boards listed'));
 });
 
-test('runDiscovery rethrows a UserError and writes nothing', async (t) => {
+test('runDiscovery rethrows a UserError from the first source and writes nothing', async (t) => {
   const home = setupHome(t, { withLeader: false });
   seedJobs(home);
   const sources = [
-    { source: 'linkedin', read: async (found) => { found.push({ profileId: 'mobile', card: { id: '4100000999', source: 'linkedin', url: 'https://www.linkedin.com/jobs/view/4100000999/', title: 'Role', company: 'Acme', location: 'Remote', workType: null, postedAt: null, easyApply: null } }); return { status: 'ok', reason: null, complete: true, closeScope: { profileIds: ['mobile'] } }; } },
-    { source: 'greenhouse', read: async () => { throw new UserError('Page 1 is missing'); } },
+    { source: 'linkedin', read: async (found) => { found.push({ profileId: 'mobile', card: { id: '4100000999', source: 'linkedin', url: 'https://www.linkedin.com/jobs/view/4100000999/', title: 'Role', company: 'Acme', location: 'Remote', workType: null, postedAt: null, easyApply: null } }); throw new UserError('Page 1 is missing'); } },
+    { source: 'greenhouse', read: async () => { throw new Error('must not run'); } },
   ];
   await assert.rejects(runDiscovery({ home, summary: runnerSummary(), sources, blocklist: [], clock: () => new Date(FIXED_TIME) }), UserError);
   assert.equal(readDocument(home, 'jobs').jobs['linkedin:4100000999'], undefined);
   assert.equal(readDocument(home, 'jobs').jobs['linkedin:4000000003'].status, 'new');
   assert.equal(readdirSync(join(home, 'runs')).length, 0);
+});
+
+test('runDiscovery records a UserError from a later source as its failure and keeps earlier jobs', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  seedJobs(home);
+  const sources = [
+    { source: 'linkedin', read: async (found) => { found.push({ profileId: 'mobile', card: { id: '4100000999', source: 'linkedin', url: 'https://www.linkedin.com/jobs/view/4100000999/', title: 'Role', company: 'Acme', location: 'Remote', workType: null, postedAt: null, easyApply: null } }); return { status: 'ok', reason: null, complete: true, closeScope: { profileIds: ['mobile'] } }; } },
+    { source: 'greenhouse', read: async () => { throw new UserError('The board list is not valid.'); } },
+  ];
+  const { summary, exitCode } = await runDiscovery({ home, summary: runnerSummary(), sources, blocklist: [], clock: () => new Date(FIXED_TIME) });
+  assert.equal(exitCode, 1);
+  assert.equal(summary.outcome, 'failed');
+  assert.equal(summary.error, 'The board list is not valid.');
+  assert.deepEqual(summary.sources.map((entry) => entry.status), ['ok', 'error']);
+  const jobs = readDocument(home, 'jobs').jobs;
+  assert.equal(jobs['linkedin:4100000999'].status, 'new');
+  assert.equal(jobs['linkedin:4000000003'].status, 'closed');
+  assert.ok(readFileSync(join(home, summary.files.markdown), 'utf8').includes('Jobs read before the failure, and jobs from the other sources, were saved.'));
+});
+
+test('runDiscovery keeps reading after LinkedIn is blocked, saves every source and exits 3', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  seedJobs(home);
+  const sources = [
+    { source: 'linkedin', read: async (found) => { found.push({ profileId: 'mobile', card: { id: '4100000999', source: 'linkedin', url: 'https://www.linkedin.com/jobs/view/4100000999/', title: 'Role', company: 'Acme', location: 'Remote', workType: null, postedAt: null, easyApply: null } }); return { status: 'blocked', reason: 'LinkedIn shows a captcha.' }; } },
+    { source: 'greenhouse', read: async (found) => { found.push({ profileId: 'mobile', card: { id: '5100000001', source: 'greenhouse', board: 'acme', url: 'https://job-boards.greenhouse.io/acme/jobs/5100000001', title: 'Flutter Engineer', company: 'Acme Boards', location: 'Singapore', workType: null, postedAt: null, easyApply: null } }); return { status: 'ok', reason: null, complete: true, closeScope: { profileIds: ['mobile'] } }; } },
+  ];
+  const { summary, exitCode } = await runDiscovery({ home, summary: runnerSummary(), sources, blocklist: [], clock: () => new Date(FIXED_TIME) });
+  assert.equal(exitCode, 3);
+  assert.equal(summary.outcome, 'stopped');
+  assert.equal(summary.allSourcesFailed, false);
+  assert.deepEqual(summary.sources.map((entry) => [entry.source, entry.status, entry.found, entry.new, entry.closed]), [['linkedin', 'blocked', 1, 1, 0], ['greenhouse', 'ok', 1, 1, 0]]);
+  const jobs = readDocument(home, 'jobs').jobs;
+  assert.equal(jobs['linkedin:4100000999'].status, 'new');
+  assert.equal(jobs['greenhouse:5100000001'].board, 'acme');
+  assert.equal(jobs['linkedin:4000000003'].status, 'new');
+  assert.ok(readFileSync(join(home, summary.files.markdown), 'utf8').includes('LinkedIn shows a captcha. Jobs read before the stop, and jobs from the other sources, were saved.'));
+});
+
+test('runDiscovery closes unseen jobs only for the source that was read completely', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  seedJobs(home);
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs['greenhouse:5100000002'] = seededJob('greenhouse:5100000002', { source: 'greenhouse', sourceId: '5100000002', board: 'acme', url: 'https://job-boards.greenhouse.io/acme/jobs/5100000002' });
+  });
+  const { summary } = await runDiscovery({ home, summary: runnerSummary(), sources: [okLinkedIn()], blocklist: [], clock: () => new Date(FIXED_TIME) });
+  assert.equal(summary.sources[0].closed, 1);
+  const jobs = readDocument(home, 'jobs').jobs;
+  assert.equal(jobs['linkedin:4000000003'].status, 'closed');
+  assert.equal(jobs['greenhouse:5100000002'].status, 'new');
+});
+
+test('runDiscovery ignores a source key inside a returned close scope', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  seedJobs(home);
+  const sources = [{ source: 'greenhouse', read: async () => ({ status: 'ok', reason: null, complete: true, closeScope: { source: 'linkedin', profileIds: ['mobile'] } }) }];
+  const { summary } = await runDiscovery({ home, summary: runnerSummary(), sources, blocklist: [], clock: () => new Date(FIXED_TIME) });
+  assert.equal(summary.totals.closed, 0);
+  assert.equal(readDocument(home, 'jobs').jobs['linkedin:4000000003'].status, 'new');
 });
 
 test('discover treats a page redirected to /feed/ as zero cards and unrecognised', async (t) => {

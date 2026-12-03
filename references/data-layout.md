@@ -132,7 +132,7 @@ Written by discovery and by `job add`; one entry per job, keyed `<source>:<sourc
   A duplicate is not stored as its own job: its id and link go into that job's `alternates`, and an id already listed there stays a duplicate of that job.
   A job with no company or no title is never matched.
 - `alternates`: one `{ id, url, firstSeenAt, lastSeenAt }` entry per duplicate of this job; `url` is null for a pasted description.
-- `closedAt`, `closedReason`: set when cv-apply closes a job; `closedReason: "unseen"` means a `new` job that no complete discovery run had seen, under its own id or an alternate, for 30 days.
+- `closedAt`, `closedReason`: set when cv-apply closes a job; `closedReason: "unseen"` means a `new` job that no complete discovery read of its own source had seen, under its own id or an alternate, for 30 days.
   Such a job seen again goes back to `new`; applied jobs are never closed.
   Jobs with no search profile, such as jobs added by hand, are never closed this way.
   Entries written before these fields existed read a missing `alternates` as empty and missing `closedAt` and `closedReason` as null.

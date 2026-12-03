@@ -470,3 +470,27 @@ test('appliedJobIds lists string job ids from applications.json', () => {
   assert.deepEqual(appliedJobIds({ applications: [{ jobId: 'linkedin:1' }, { jobId: 42 }, {}, { jobId: 'manual:abc' }] }), ['linkedin:1', 'manual:abc']);
   assert.deepEqual(appliedJobIds({ applications: null }), []);
 });
+
+test('formatRunMarkdown names the other sources after a stop or failure and shows a partly read source reason', () => {
+  const base = {
+    id: '20261130T000000Z',
+    startedAt: '2026-11-30T00:00:00.000Z',
+    finishedAt: '2026-11-30T00:01:00.000Z',
+    outcome: 'stopped',
+    stop: { state: 'captcha', reason: 'LinkedIn shows a captcha.' },
+    error: null,
+    allSourcesFailed: false,
+    profiles: [],
+    totals: { closed: 0 },
+    newJobs: [],
+  };
+  const linkedin = { source: 'linkedin', label: 'LinkedIn', status: 'blocked', complete: false, reason: 'LinkedIn shows a captcha.', found: 0, new: 0, seenAgain: 0, reposts: 0, blocked: 0, closed: 0 };
+  const greenhouse = { source: 'greenhouse', label: 'Greenhouse', status: 'ok', complete: false, reason: 'Board acme answered HTTP 404.', found: 2, new: 2, seenAgain: 0, reposts: 0, blocked: 0, closed: 0 };
+  assert.ok(formatRunMarkdown({ ...base, sources: [linkedin] }).includes('Outcome: stopped (captcha). LinkedIn shows a captcha. Jobs read before the stop were saved.'));
+  const both = formatRunMarkdown({ ...base, sources: [linkedin, greenhouse] });
+  assert.ok(both.includes('Outcome: stopped (captcha). LinkedIn shows a captcha. Jobs read before the stop, and jobs from the other sources, were saved.'));
+  assert.ok(both.includes('- Greenhouse: read, but not completely, so none of its jobs were closed as unseen; 2 jobs found, 2 new, 0 already known, 0 skipped as reposts, 0 skipped as blocklisted, 0 closed as unseen. Reason: Board acme answered HTTP 404.'));
+  const failed = formatRunMarkdown({ ...base, outcome: 'failed', stop: null, error: 'board down', sources: [{ ...linkedin, status: 'ok', complete: true, reason: null }, { ...greenhouse, status: 'error', reason: 'board down' }] });
+  assert.ok(failed.includes('Outcome: failed. board down Jobs read before the failure, and jobs from the other sources, were saved.'));
+  assert.ok(failed.includes('- LinkedIn: read completely; 0 jobs found, 0 new, 0 already known, 0 skipped as reposts, 0 skipped as blocklisted, 0 closed as unseen.\n'));
+});
