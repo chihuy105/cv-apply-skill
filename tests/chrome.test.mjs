@@ -170,6 +170,9 @@ test('ingestChromeRun saves jobs and writes the run summary', async (t) => {
   assert.deepEqual(summary.totals, { pages: 2, found: 5, new: 4, seenAgain: 0, reposts: 0, blocked: 1, closed: 0, incomplete: 0, unrecognisedPages: 0 });
   assert.equal(Object.keys(readDocument(home, 'jobs').jobs).length, 4);
   assert.equal(runFiles(home).length, 2);
+  assert.deepEqual(summary.sources.map((entry) => [entry.source, entry.status, entry.complete]), [['linkedin', 'ok', true]]);
+  assert.equal(summary.sources[0].new, summary.totals.new);
+  assert.equal(summary.allSourcesFailed, false);
 });
 
 test('ingestChromeRun stops before any search when the feed is not signed in', async (t) => {
@@ -182,6 +185,8 @@ test('ingestChromeRun stops before any search when the feed is not signed in', a
   assert.deepEqual({ state: summary.stop.state, profileId: summary.stop.profileId, searchUrl: summary.stop.searchUrl }, { state: 'signed-out', profileId: null, searchUrl: FEED_URL });
   assert.deepEqual(summary.profiles, []);
   assert.equal(Object.keys(readDocument(home, 'jobs').jobs).length, 0);
+  assert.equal(summary.sources[0].status, 'blocked');
+  assert.equal(summary.allSourcesFailed, true);
 });
 
 test('ingestChromeRun stops at a checkpoint and keeps the jobs read before it', async (t) => {

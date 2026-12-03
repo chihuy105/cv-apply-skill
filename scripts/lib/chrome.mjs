@@ -4,13 +4,14 @@ import { buildSearchUrls } from './search-url.mjs';
 import { buildCard, cleanText } from './jobs.mjs';
 import {
   CARD_FINDER_SOURCE,
-  finishRun,
+  linkedInResult,
   newProfileEntry,
   newRunSummary,
   newSearch,
   onJobsPage,
   parsePages,
   recordPage,
+  runDiscovery,
   selectProfiles,
   stopRun,
   withRunLock,
@@ -258,10 +259,7 @@ function readTargets({ summary, found, selected, targets, reads }) {
     const search = newSearch(target);
     entries.get(target.profileId).searches.push(search);
     const check = checkChromePage(read);
-    if (check.state !== 'ok') {
-      stopRun(summary, check, target.profileId, target.url);
-      return;
-    }
+    if (check.state !== 'ok') return stopRun(summary, check, target.profileId, target.url);
     if (!readMatchesTarget(read.url, target.url)) {
       throw new UserError(`Page ${target.n} was read at ${read.url}, which is not the search the plan lists for it (${target.url}); check that each result is pasted with its own n.`);
     }
@@ -270,6 +268,7 @@ function readTargets({ summary, found, selected, targets, reads }) {
     const page = jobsPage ? { emptyMarker: parsed.emptyMarker, locationFilter: parsed.locationFilter } : null;
     if (recordPage({ search, location: target.location, profileId: target.profileId, parsed, page, found })) finished.add(key);
   }
+  return linkedInResult(summary);
 }
 
 export async function ingestChromeRun({ home, profileIds = [], pages = 1, input, clock = () => new Date() }) {
@@ -283,10 +282,14 @@ export async function ingestChromeRun({ home, profileIds = [], pages = 1, input,
   const reads = readPages(input, plan.targets);
   return withRunLock(home, async () => {
     const summary = newRunSummary({ startedAt: clock().toISOString(), pages: plan.pages, headed: false, profileIds: plan.profileIds, browser: 'chrome' });
-    const found = [];
-    const sessionCheck = checkChromeSession(session);
-    if (sessionCheck.state === 'ok') readTargets({ summary, found, selected, targets: plan.targets, reads });
-    else stopRun(summary, sessionCheck, null, FEED_URL);
-    return finishRun({ home, summary, found, blocklist: config.companyBlocklist, clock });
+    const linkedin = {
+      source: 'linkedin',
+      read: async (found) => {
+        const sessionCheck = checkChromeSession(session);
+        if (sessionCheck.state !== 'ok') return stopRun(summary, sessionCheck, null, FEED_URL);
+        return readTargets({ summary, found, selected, targets: plan.targets, reads });
+      },
+    };
+    return runDiscovery({ home, summary, sources: [linkedin], blocklist: config.companyBlocklist, clock });
   });
 }
