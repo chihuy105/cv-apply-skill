@@ -38,16 +38,22 @@ function decodeEntities(text) {
   });
 }
 
-export function toText(html) {
-  return decodeEntities(
-    String(html ?? '')
-      .replace(/<!--[\s\S]*?-->/g, ' ')
-      .replace(/<(script|style)\b[\s\S]*?<\/\1>/gi, ' ')
-      .replace(/<[^>]*>/g, ' '),
-  )
+export function normalizeText(text) {
+  return String(text ?? '')
     .replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+export function toText(html) {
+  return normalizeText(
+    decodeEntities(
+      String(html ?? '')
+        .replace(/<!--[\s\S]*?-->/g, ' ')
+        .replace(/<(script|style)\b[\s\S]*?<\/\1>/gi, ' ')
+        .replace(/<[^>]*>/g, ' '),
+    ),
+  );
 }
 
 function innerOfElementAt(html, openIndex) {
@@ -86,10 +92,14 @@ function findJobLink(html) {
 function firstText(candidates, max) {
   for (const candidate of candidates) {
     if (candidate === null || candidate === undefined) continue;
-    const text = toText(candidate);
+    const text = normalizeText(candidate);
     if (text) return text.length > max ? text.slice(0, max) : text;
   }
   return null;
+}
+
+function htmlTexts(candidates) {
+  return candidates.map((candidate) => (candidate === null || candidate === undefined ? null : toText(candidate)));
 }
 
 function splitWorkType(text) {
@@ -127,34 +137,39 @@ function componentFields(html) {
   return { titles: title === null ? [] : [innerOfFirst(title, ARIA_HIDDEN_SPAN), title], company, location };
 }
 
+export function buildCard(id, { titles = [], companies = [], locations = [], postedAt = null, easyApply = null }) {
+  const { location, workType } = splitWorkType(firstText(locations, MAX_LOCATION));
+  return {
+    id,
+    source: 'linkedin',
+    url: `https://www.linkedin.com/jobs/view/${id}/`,
+    title: firstText(titles, MAX_TITLE),
+    company: firstText(companies, MAX_COMPANY),
+    location,
+    workType,
+    postedAt,
+    easyApply,
+  };
+}
+
 function parseCard(id, html) {
   const link = findJobLink(html);
   const component = componentFields(html);
-  const title = firstText(
-    [
+  const time = /<time\b[^>]*\bdatetime="(\d{4}-\d{2}-\d{2})[^"]*"/i.exec(html);
+  return buildCard(id, {
+    titles: htmlTexts([
       link ? innerOfFirst(link.inner, /<strong\b[^>]*>/i) : null,
       link ? innerOfFirst(link.inner, ARIA_HIDDEN_SPAN) : null,
       findByClass(html, 'base-search-card__title'),
       link && link.ariaLabel !== null ? link.ariaLabel.replace(/\s+with verification\s*$/i, '') : null,
       link ? link.inner : null,
       ...component.titles,
-    ],
-    MAX_TITLE,
-  );
-  const company = firstText([...COMPANY_CLASSES.map((name) => findByClass(html, name)), component.company], MAX_COMPANY);
-  const { location, workType } = splitWorkType(firstText([...LOCATION_CLASSES.map((name) => findByClass(html, name)), component.location], MAX_LOCATION));
-  const time = /<time\b[^>]*\bdatetime="(\d{4}-\d{2}-\d{2})[^"]*"/i.exec(html);
-  return {
-    id,
-    source: 'linkedin',
-    url: `https://www.linkedin.com/jobs/view/${id}/`,
-    title,
-    company,
-    location,
-    workType,
+    ]),
+    companies: htmlTexts([...COMPANY_CLASSES.map((name) => findByClass(html, name)), component.company]),
+    locations: htmlTexts([...LOCATION_CLASSES.map((name) => findByClass(html, name)), component.location]),
     postedAt: time ? time[1] : null,
     easyApply: /\beasy apply\b/i.test(toText(html)) ? true : null,
-  };
+  });
 }
 
 export function parseSearchResults(html) {

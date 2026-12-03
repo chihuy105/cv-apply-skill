@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { FILES, UserError, initHome, readDocument, resolveHome, updateDocument } from './lib/store.mjs';
 import {
+  BROWSER_PATHS,
   addToBlocklist,
   buildStatus,
   markSignedIn,
@@ -19,15 +20,20 @@ import {
 } from './lib/settings.mjs';
 import { classifyLinkedInPage, hasSessionCookie } from './lib/linkedin-guard.mjs';
 import { createAgentBrowser, discover } from './lib/discover.mjs';
+import { checkChromeSession, chromeScript, ingestChromeRun, planChromeRun, validateReadEntry } from './lib/chrome.mjs';
 import { parseSearchUrl } from './lib/search-url.mjs';
 
 const USAGE = `Usage: cv-apply <command>
   init
-  status
+  status [--browser chrome|agent-browser]
   connector record --cv-count <n>
   browser mark-signed-in
   guard --url <url> [--title <title>] [--cookies-stdin]
+  chrome script
+  chrome check                (one Claude in Chrome read result on stdin)
   discover [--profile <id>]... [--pages <1-5>] [--headed]
+  discover plan [--profile <id>]... [--pages <1-5>]
+  discover ingest [--profile <id>]... [--pages <1-5>]   (Claude in Chrome reads as JSON on stdin)
   cap set <n> [--accept-risk]
   profile upsert              (one profile as JSON on stdin)
   profile from-url            (one LinkedIn job search URL on stdin)
@@ -83,6 +89,7 @@ async function run(argv) {
       profile: { type: 'string', multiple: true },
       pages: { type: 'string' },
       headed: { type: 'boolean' },
+      browser: { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     },
   });
@@ -97,6 +104,8 @@ async function run(argv) {
       print({ home, created: initHome(home) });
       return 0;
     case 'status': {
+      const browser = values.browser ?? 'agent-browser';
+      if (!BROWSER_PATHS.includes(browser)) throw new UserError('--browser must be chrome or agent-browser.');
       if (!existsSync(join(home, FILES.config))) {
         print({ home, initialized: false, configured: false, missing: ['init'] });
         return 0;
@@ -112,6 +121,7 @@ async function run(argv) {
           agentBrowserVersion: agentBrowserVersion(),
           browserProfileExists: hasEntries(join(home, config.browser.profileDir)),
           fileExists: (relative) => existsSync(join(home, relative)),
+          browser,
         }),
       });
       return 0;
@@ -133,7 +143,31 @@ async function run(argv) {
       print({ ...result, sessionCookie });
       return result.state === 'ok' ? 0 : 3;
     }
+    case 'chrome': {
+      if (sub === 'script' && rest.length === 0) {
+        print(chromeScript());
+        return 0;
+      }
+      if (sub === 'check' && rest.length === 0) {
+        const read = validateReadEntry(parseJson(readStdin(), 'The read input'), 'The read');
+        const result = checkChromeSession(read);
+        print(result);
+        return result.state === 'ok' ? 0 : 3;
+      }
+      throw usage();
+    }
     case 'discover': {
+      if ((sub === 'plan' || sub === 'ingest') && rest.length === 0) {
+        if (values.headed) throw new UserError('--headed applies only to the agent-browser discover command.');
+        const options = { home, profileIds: values.profile ?? [], pages: values.pages ?? '1' };
+        if (sub === 'plan') {
+          print(planChromeRun(options));
+          return 0;
+        }
+        const { summary, exitCode } = await ingestChromeRun({ ...options, input: parseJson(readStdin(), 'The ingest input') });
+        print(summary);
+        return exitCode;
+      }
       if (sub !== undefined) throw usage();
       const { summary, exitCode } = await discover({
         home,
