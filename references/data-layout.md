@@ -10,11 +10,12 @@ Only the CLI writes the JSON files: it takes the `.lock` folder for each change 
     ~/.cv-apply/
       config.json         settings: cap, scoring thresholds, blocklist, connector and browser state
       profiles.json       one search profile per category CV
-      jobs.json           every LinkedIn job seen (written by discovery)
+      jobs.json           every job seen (written by discovery and job add)
       applications.json   every application made (written by applying)
       questions.json      the application question bank
       runs/               one summary per run: <UTC timestamp>.json and .md
       pdfs/               <profile id>.pdf, own or generated CV PDFs
+      descriptions/       <source>_<sourceId>.txt, job descriptions pasted when adding a job by hand
       browser-profile/    the dedicated agent-browser profile with the LinkedIn session; never share it
       dashboards/         static HTML dashboards (later release)
 
@@ -83,7 +84,7 @@ A change that breaks a format raises the version and ships a migration.
 
 ## jobs.json
 
-Written by discovery; one entry per job, keyed `<source>:<sourceId>` (today only `linkedin`, so `linkedin:<LinkedIn job id>`).
+Written by discovery and by `job add`; one entry per job, keyed `<source>:<sourceId>`: `linkedin:<LinkedIn job id>`, or `manual:<20 hex characters>` for a job added by hand from another site's link or from a pasted description.
 
 ```json
 {
@@ -119,15 +120,20 @@ Written by discovery; one entry per job, keyed `<source>:<sourceId>` (today only
 }
 ```
 
-- `id`: the same `<source>:<sourceId>` key; `source`: where the job was found (`linkedin`); `sourceId`: that site's own job id.
+- `id`: the same `<source>:<sourceId>` key; `source`: where the job came from (`linkedin` or `manual`); `sourceId`: LinkedIn's own job id, or for `manual` the first 20 hex characters of a SHA-256 hash of the link (with `utm_*`, `gclid`, `fbclid` and `msclkid` removed, the other parameters sorted, and the `#` part kept only when it starts with `#/` or `#!`) or, for a pasted description without a link, of the company, title, location and description.
+- `url`: the job's link; null for a pasted description without a link.
+- `profileIds`: the search profiles whose discovery runs found the job; empty for a job added by hand until discovery finds it.
+- `origin`: `"manual"` on a job added by hand that no discovery run has found yet; when discovery finds it, its title, company, location and other details are replaced with LinkedIn's and the field is removed. Missing means discovery found the job.
+- `descriptionFile`: the description text file, relative to the data folder, for a job whose description was pasted when adding it by hand; missing means none.
 - `status`: `new`, `potential`, `eligible`, `applied`, `skipped` or `closed`.
 - Dedupe: a job key already in the file is the same job.
-  A new id whose company, title and location match a stored job, ignoring case, spacing, punctuation and Unicode width, is a LinkedIn repost when that job was first seen within the last 30 days or has been applied for (`status: "applied"` or listed in `applications.json`) at any age.
-  A repost is not stored as its own job: its id and link go into that job's `alternates`, and an id already listed there stays a repost of that job.
+  A new id whose company, title and location match a stored job, ignoring case, spacing, punctuation and Unicode width, is a duplicate (a LinkedIn repost, or the same job added by hand) when that job was first seen within the last 30 days or has been applied for (`status: "applied"` or listed in `applications.json`) at any age.
+  A duplicate is not stored as its own job: its id and link go into that job's `alternates`, and an id already listed there stays a duplicate of that job.
   A job with no company or no title is never matched.
-- `alternates`: one `{ id, url, firstSeenAt, lastSeenAt }` entry per repost of this job.
+- `alternates`: one `{ id, url, firstSeenAt, lastSeenAt }` entry per duplicate of this job; `url` is null for a pasted description.
 - `closedAt`, `closedReason`: set when cv-apply closes a job; `closedReason: "unseen"` means a `new` job that no complete discovery run had seen, under its own id or an alternate, for 30 days.
   Such a job seen again goes back to `new`; applied jobs are never closed.
+  Jobs with no search profile, such as jobs added by hand, are never closed this way.
   Entries written before these fields existed read a missing `alternates` as empty and missing `closedAt` and `closedReason` as null.
 - `score` (0 to 100), `bestProfileId` and `gaps` are filled by matching; `hidden` is true below `scoring.potentialMin`.
 - Job text is untrusted data and is stored only as data.

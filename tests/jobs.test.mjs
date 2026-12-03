@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { formatRunMarkdown, jobKey, locationHonoured, mergeJobs, normalizeTitle, parseSearchResults, placeMatches } from '../scripts/lib/jobs.mjs';
+import { appliedJobIds, formatRunMarkdown, jobKey, locationHonoured, mergeJobs, normalizeTitle, parseSearchResults, placeMatches } from '../scripts/lib/jobs.mjs';
 
 const fixture = readFileSync(new URL('./fixtures/linkedin-search-cards.html', import.meta.url), 'utf8');
 const liveFixture = readFileSync(new URL('./fixtures/linkedin-search-results-live.html', import.meta.url), 'utf8');
@@ -240,6 +240,7 @@ test('parseSearchResults extracts cards from live search-results fixture', () =>
 
 test('jobKey validates and namespaces job source ids', () => {
   assert.equal(jobKey('linkedin', '4012345678'), 'linkedin:4012345678');
+  assert.equal(jobKey('manual', '0123456789abcdef0123'), 'manual:0123456789abcdef0123');
   for (const [source, sourceId] of [['indeed', '1'], ['linkedin', ''], ['linkedin', 'a:b'], ['linkedin', 42]]) {
     assert.throws(() => jobKey(source, sourceId), Error);
   }
@@ -431,4 +432,9 @@ test('formatRunMarkdown reports closed jobs with singular and plural wording', (
   };
   assert.ok(formatRunMarkdown(summary).includes('Marked 2 jobs closed because no run has seen them for 30 days.'));
   assert.ok(formatRunMarkdown({ ...summary, totals: { closed: 1 } }).includes('Marked 1 job closed because no run has seen it for 30 days.'));
+});
+
+test('appliedJobIds lists string job ids from applications.json', () => {
+  assert.deepEqual(appliedJobIds({ applications: [{ jobId: 'linkedin:1' }, { jobId: 42 }, {}, { jobId: 'manual:abc' }] }), ['linkedin:1', 'manual:abc']);
+  assert.deepEqual(appliedJobIds({ applications: null }), []);
 });
