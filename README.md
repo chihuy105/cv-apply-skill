@@ -106,7 +106,7 @@ Connect CVBuilderKit by hand once, then start a new session (on Codex, restart C
 
 Setup talks you through each step and asks one thing at a time:
 
-1. It checks that the CVBuilderKit connector works, shows the titles of the CVs it can see and asks you to confirm they are in the right CVBuilderKit account; on Claude, this is where you sign in to CVBuilderKit the first time.
+1. It checks that the CVBuilderKit connector works, names the CVBuilderKit account it is signed in to, shows the titles of the CVs it can see and asks you to confirm it is the right account; on Claude, this is where you sign in to CVBuilderKit the first time.
 2. It checks your LinkedIn sign-in. With Claude in Chrome it uses your own Chrome. Otherwise it opens a separate browser window: sign in to LinkedIn there yourself, once, and finish any security check yourself.
 3. It shows the LinkedIn warning and asks for the daily auto-submit cap. Keep it at 0 unless you accept the risk.
 4. For each category CV it asks you to run a LinkedIn job search in your everyday browser and paste the address bar link; it turns that into a search profile you confirm.
