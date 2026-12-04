@@ -13,16 +13,20 @@ Do the steps below in order, skipping a step only when `status` shows it done an
 
 ## Step 1: CVBuilderKit connector (re-check every run)
 
-Look for a tool whose name ends in `list_cvs` from the CVBuilderKit MCP server; the user picks the server name, so match the ending, for example `mcp__cvbuilderkit__list_cvs`.
+Look for a tool whose name ends in `list_cvs` from the CVBuilderKit MCP server.
+Its server name depends on how it was added (by the cv-apply plugin, by hand, or as a claude.ai connector), so match the ending, for example `mcp__cvbuilderkit__list_cvs`.
+When your tools are deferred, search for it first (in Claude Code, `ToolSearch` with the query `list_cvs`).
+Call the `list_cvs` tool and go by the result below.
 
-- No such tool: tell the user to add the connector once, then start a new session and run setup again. Stop here.
-  - Claude Code: run the command below, restart Claude Code, run `/mcp`, choose the CVBuilderKit server and sign in.
-
-      claude mcp add --transport http --scope user cvbuilderkit https://api.cvbuilderkit.com/mcp
-
-  - Claude desktop app or claude.ai: the CVBuilderKit connector added in claude.ai under Customize, Connectors (+ Add, Add custom connector) works too, and Claude Code signed in with the same Claude account sees it.
-  - Codex: in the Codex or ChatGPT desktop app, open Settings, MCP servers, Add server, name it `cvbuilderkit`, choose Streamable HTTP, enter `https://api.cvbuilderkit.com/mcp`, save, select Restart, then Authenticate. In a terminal the same is `codex mcp add cvbuilderkit --url https://api.cvbuilderkit.com/mcp` followed by `codex mcp login cvbuilderkit`. The app, the CLI and the IDE extension share this setting.
-- The call fails with a sign-in or permission error: ask the user to sign in again (Claude Code: `/mcp`; Codex: Authenticate in the app's MCP servers settings, or `codex mcp login cvbuilderkit`), then stop.
+- No `list_cvs` tool, but the CVBuilderKit server offers a tool whose name ends in `authenticate` (Claude Code shows one for a server that is installed but not signed in yet):
+  1. Tell the user: "A CVBuilderKit sign-in page will open in your browser. Sign in there, then tell me when you are done."
+  2. Call that tool. When it returns a link, show the link too, in case no browser window opened.
+  3. When the user says they are done, look for `list_cvs` again and continue below. When it is still missing, ask the user to start a new session and say "set up cv-apply" again, then stop.
+- Neither tool: the connector may be installed but not signed in, or not installed at all; never reinstall before checking.
+  - Claude Code: ask the user to type `/mcp`. When a CVBuilderKit server is listed, they choose it and sign in in the browser, then start a new session and say "set up cv-apply". When none is listed, install cv-apply by following the Claude part of "Agent install steps" in `<skill folder>/README.md`, which brings the connector, then the user starts a new session. When `/mcp` is not available (the desktop app), the CVBuilderKit connector added in claude.ai under Customize, Connectors (+ Add, Add custom connector, URL `https://api.cvbuilderkit.com/mcp`) works too, and Claude Code signed in with the same Claude account sees it.
+  - Codex: run `codex mcp list`. When a server there uses `https://api.cvbuilderkit.com/mcp`, tell the user a CVBuilderKit sign-in page will open in their browser and, after they agree, run `codex mcp login <that server's name>`. When none does, ask the user, then follow steps 2 to 4 of the Codex part of "Agent install steps" in `<skill folder>/README.md`. Then ask the user to restart Codex and say "set up cv-apply". When the `codex` command is not available, ask the user to open Settings, MCP servers in the Codex app: add a server named `cvbuilderkit` with Streamable HTTP and `https://api.cvbuilderkit.com/mcp` when it is missing, select Restart, then Authenticate.
+  - Stop here.
+- The call fails with a sign-in or permission error: ask the user to sign in again, then stop. Claude Code: call the server's `authenticate` tool when it offers one, otherwise ask the user to type `/mcp` and sign in. Codex: after the user agrees, run `codex mcp login <server name>` with the name from `codex mcp list` that uses `https://api.cvbuilderkit.com/mcp`, or ask them to select Authenticate in the app's Settings, MCP servers.
 - It returns zero CVs: tell the user to create one CV per job category at https://cvbuilderkit.com first (typically 2 to 4, for example Mobile, Full Stack, AI Engineer, Leader), then stop.
 - It returns CVs: run `<cv-apply> connector record --cv-count <number of CVs>`.
 

@@ -1,0 +1,14 @@
+{
+  "name": "cv-apply-skill",
+  "owner": {
+    "name": "chihuy105",
+    "url": "https://github.com/chihuy105"
+  },
+  "description": "cv-apply: LinkedIn job search with your CVBuilderKit CVs, with the CVBuilderKit connection included.",
+  "plugins": [
+    {
+      "name": "cv-apply",
+      "source": "./"
+    }
+  ]
+}

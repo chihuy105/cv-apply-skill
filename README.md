@@ -9,6 +9,22 @@ You talk to it in plain words; you never need to type a terminal command.
 > Use it at your own risk.
 > Auto-submit is off by default (daily cap 0); keep it off if you cannot afford to lose the account.
 
+## Install
+
+You paste one sentence into Claude or Codex, then sign in to CVBuilderKit when the browser opens.
+The sentence installs cv-apply together with its CVBuilderKit connection, so you do not add a connector yourself.
+
+- **Claude**, in the desktop app's **Code** tab or in Claude Code:
+
+  > Install cv-apply from https://github.com/chihuy105/cv-apply-skill by following the "Agent install steps" section of its README for Claude.
+
+- **Codex**, in the Codex app, the Codex IDE extension or the Codex CLI:
+
+  > Install cv-apply from https://github.com/chihuy105/cv-apply-skill by following the "Agent install steps" section of its README for Codex.
+
+cv-apply does not run in claude.ai chat in a web browser, in the Claude phone app or in Cowork, because it needs Node.js and Chrome on your own computer.
+Check "Before you start" first; the two sections after it walk through each app.
+
 ## What it does
 
 - You keep one CV per job category in CVBuilderKit, typically 2 to 4 (for example Mobile, Full Stack, AI Engineer, Leader).
@@ -39,49 +55,63 @@ The steps below are written for a Mac or Windows computer.
 
 ## Install with Claude
 
-1. **Connect CVBuilderKit.**
-   Open [claude.ai/customize/connectors](https://claude.ai/customize/connectors) (in the desktop app: **Customize**, then **Connectors**).
-   Click **+ Add**, then **Add custom connector**.
-   Name it `CVBuilderKit`, enter `https://api.cvbuilderkit.com/mcp` as the URL and click **Add**.
-   Then click **Connect** and sign in to CVBuilderKit.
-   On a Team or Enterprise plan, an owner first adds the connector under **Organization settings**, **Connectors**; you then connect it in **Customize**, **Connectors**.
-2. **Optional: connect Claude in Chrome**, so cv-apply reads LinkedIn in your own Chrome, where you are already signed in.
+1. **Paste this sentence** into a new session in the Claude desktop app's **Code** tab, or in Claude Code:
+
+   > Install cv-apply from https://github.com/chihuy105/cv-apply-skill by following the "Agent install steps" section of its README for Claude.
+
+   Claude asks before it runs each command; read what it says and allow it.
+2. **Start a new session** when Claude says it is done, so Claude loads cv-apply, and say "set up cv-apply".
+3. **Sign in to CVBuilderKit when the browser opens.**
+   If no browser window opens, Claude gives you a link to open instead.
+4. **Optional: connect Claude in Chrome**, so cv-apply reads LinkedIn in your own Chrome, where you are already signed in.
    Install the [Claude extension](https://chromewebstore.google.com/detail/claude/fcoeoabgfenejglbffodgkkbkcdhcgfn) in Chrome and sign in to it with your Claude account.
    In Claude Code, type `/chrome` and turn it on by default.
    Without it, cv-apply opens a separate browser window where you sign in to LinkedIn once.
-3. **Start a new session** (a new Code session in the desktop app), so Claude sees the new connector, and paste this sentence:
 
-   > Install the cv-apply skill from https://github.com/chihuy105/cv-apply-skill by following the "Manual install" section of its README for Claude, then set up cv-apply.
-
-   Claude asks before it runs each command; read what it says and allow it.
-4. If Claude says it does not know cv-apply after installing it, start one more new session and say "set up cv-apply".
+If Claude still does not know cv-apply in the new session, or the CVBuilderKit sign-in never starts, see "If the one paste does not work" below.
 
 ## Install with Codex
 
-1. **Connect CVBuilderKit.**
-   In the Codex app, open **Settings**, then **MCP servers**, and click **Add server**.
-   Name it `cvbuilderkit`, choose **Streamable HTTP**, enter `https://api.cvbuilderkit.com/mcp`, save, click **Restart**, then **Authenticate** and sign in to CVBuilderKit.
-   In the IDE extension the same list is under the gear menu, **MCP servers**, followed by **Restart extension**.
-   The app, the extension and the CLI share this setting.
-2. **Start a new session** and paste this sentence:
+1. **Paste this sentence** into a new session in the Codex app, the Codex IDE extension or the Codex CLI:
 
-   > Install the cv-apply skill from https://github.com/chihuy105/cv-apply-skill by following the "Manual install" section of its README for Codex, then set up cv-apply.
+   > Install cv-apply from https://github.com/chihuy105/cv-apply-skill by following the "Agent install steps" section of its README for Codex.
 
-   Codex asks you to approve commands that write outside the project folder or download from the internet; read what it says and approve.
+   Codex asks you to approve commands that write outside the project folder, download from the internet or open your browser; read what it says and approve.
+2. **Sign in to CVBuilderKit when the browser opens.**
+   Codex opens the sign-in page while it installs.
+3. **Restart Codex** when it says it is done, and say "set up cv-apply".
    On Codex, setup also installs [agent-browser](https://github.com/vercel-labs/agent-browser), the browser tool cv-apply uses, after asking you; it downloads its own copy of Chrome.
-3. If Codex does not find cv-apply after installing it, restart Codex and say "set up cv-apply".
+
+If Codex still does not find cv-apply after the restart, or the sign-in page never opens, see "If the one paste does not work" below.
+
+## If the one paste does not work
+
+Connect CVBuilderKit by hand once, then start a new session (on Codex, restart Codex) and paste the install sentence again.
+
+- **Claude**: open [claude.ai/customize/connectors](https://claude.ai/customize/connectors) (in the desktop app: **Customize**, then **Connectors**).
+  Click **+ Add**, then **Add custom connector**.
+  Name it `CVBuilderKit`, enter `https://api.cvbuilderkit.com/mcp` as the URL and click **Add**.
+  Then click **Connect** and sign in to CVBuilderKit.
+  On a Team or Enterprise plan, an owner first adds the connector under **Organization settings**, **Connectors**; you then connect it in **Customize**, **Connectors**.
+  In Claude Code in a terminal you can instead run `claude mcp add --transport http --scope user cvbuilderkit https://api.cvbuilderkit.com/mcp`, restart Claude Code, run `/mcp`, pick `cvbuilderkit` and sign in.
+- **Codex**: in the Codex app, open **Settings**, then **MCP servers**, and click **Add server**.
+  Name it `cvbuilderkit`, choose **Streamable HTTP**, enter `https://api.cvbuilderkit.com/mcp`, save, click **Restart**, then **Authenticate** and sign in to CVBuilderKit.
+  In the IDE extension the same list is under the gear menu, **MCP servers**, followed by **Restart extension**.
+  The app, the extension and the CLI share this setting.
 
 ## First run
 
 Setup talks you through each step and asks one thing at a time:
 
-1. It checks that the CVBuilderKit connector works and can see your CVs.
+1. It checks that the CVBuilderKit connector works and can see your CVs; on Claude, this is where you sign in to CVBuilderKit the first time.
 2. It checks your LinkedIn sign-in. With Claude in Chrome it uses your own Chrome. Otherwise it opens a separate browser window: sign in to LinkedIn there yourself, once, and finish any security check yourself.
 3. It shows the LinkedIn warning and asks for the daily auto-submit cap. Keep it at 0 unless you accept the risk.
 4. For each category CV it asks you to run a LinkedIn job search in your everyday browser and paste the address bar link; it turns that into a search profile you confirm.
 5. It asks for companies to never apply to, and whether each profile uses a CV PDF generated from CVBuilderKit or one you upload.
 
 Afterwards, say "find jobs" to look for new jobs, paste a job link or a job description to add one job by hand, and say "cv-apply status" to see what is set up.
+
+To update cv-apply later, paste the same install sentence again.
 
 ## If something goes wrong
 
@@ -90,7 +120,7 @@ Say "cv-apply status" and look at what it lists as missing.
 | What you see | What it means and what to do |
 | --- | --- |
 | `init` | cv-apply has not created its data folder yet. Say "set up cv-apply". |
-| `connector` | CVBuilderKit is not connected or not checked yet. Connect it (step 1 of your install section), start a new session and say "set up cv-apply". |
+| `connector` | CVBuilderKit is not connected, not signed in, or not checked yet. Say "set up cv-apply" and sign in when it asks; if that does not work, follow "If the one paste does not work". |
 | `agent-browser` (separate window only) | The browser tool is not installed. Say "set up cv-apply" and agree to install it. |
 | `agent-browser-upgrade` (separate window only) | The browser tool is too old. Say "set up cv-apply" and agree to update it. |
 | `linkedin-sign-in` (separate window only) | The separate window is not signed in to LinkedIn. Say "set up cv-apply"; it reopens the window and you sign in yourself. |
@@ -103,28 +133,67 @@ Say "cv-apply status" and look at what it lists as missing.
 | "Claude in Chrome is not connected" | Install the Claude extension in Chrome and sign in, then type `/chrome` in Claude Code, or continue with the separate window. |
 | The agent does not know cv-apply | Start a new session; on Codex, restart Codex. |
 
-## Manual install
+## Agent install steps
 
-These are the steps the agent runs for you; you can also run them yourself in a terminal.
+These are the steps the agent runs when you paste an install sentence; you can also run them yourself in a terminal.
+Pasting the sentence again later runs the same steps and updates cv-apply.
 
-1. Check Node.js: `node --version` must print v20 or newer.
-2. Download the skill into your agent's skill folder:
-   - Claude (desktop Code tab and Claude Code):
+Agent: tell the user in one short sentence what each command does before you run it, and run only the commands below.
+Never ask for, accept or use a CVBuilderKit API key; the user signs in to CVBuilderKit in the browser.
 
-     ```sh
-     git clone https://github.com/chihuy105/cv-apply-skill.git ~/.claude/skills/cv-apply
-     ```
+First check Node.js: `node --version` must print v20 or newer; when it does not, ask the user to install the LTS version from https://nodejs.org and stop.
 
-   - Codex:
+### Claude
 
-     ```sh
-     git clone https://github.com/chihuy105/cv-apply-skill.git "$HOME/.agents/skills/cv-apply"
-     ```
+cv-apply installs on Claude as a Claude Code plugin that brings the skill and the CVBuilderKit connection together.
+Use the first case that applies, and only that one:
 
-3. Update later with `git -C ~/.claude/skills/cv-apply pull` (Codex: `git -C "$HOME/.agents/skills/cv-apply" pull`).
-4. Connect CVBuilderKit from a terminal instead of the settings screens, if you prefer:
-   - Claude Code: `claude mcp add --transport http --scope user cvbuilderkit https://api.cvbuilderkit.com/mcp`, restart Claude Code, run `/mcp`, pick `cvbuilderkit` and sign in.
-   - Codex: `codex mcp add cvbuilderkit --url https://api.cvbuilderkit.com/mcp`, then `codex mcp login cvbuilderkit`.
+1. **Already installed as a plugin**: the file `~/.claude/plugins/installed_plugins.json` contains `"cv-apply@cv-apply-skill"`.
+   When the `claude` command is available (`command -v claude` prints a path), update it:
+
+   ```sh
+   claude plugin marketplace update cv-apply-skill
+   claude plugin update cv-apply@cv-apply-skill
+   ```
+
+   When the `claude` command is not available, ask the user to type `/plugin`, open the **Installed** tab, choose `cv-apply` and pick **Update now**.
+2. **Installed earlier by download**: the folder `~/.claude/skills/cv-apply` exists. Update it:
+
+   ```sh
+   git -C ~/.claude/skills/cv-apply pull
+   ```
+
+   After this update the folder also brings the CVBuilderKit connection; do not install the plugin as well, so cv-apply loads only once.
+3. **New install, and the `claude` command is available**: add this repository as a plugin marketplace and install the plugin for the user, in every project:
+
+   ```sh
+   claude plugin marketplace add chihuy105/cv-apply-skill
+   claude plugin install cv-apply@cv-apply-skill
+   ```
+
+4. **New install, and the `claude` command is not available** (common in the desktop app): download it into the personal skills folder, where Claude loads it as a plugin with the CVBuilderKit connection:
+
+   ```sh
+   git clone https://github.com/chihuy105/cv-apply-skill.git ~/.claude/skills/cv-apply
+   ```
+
+Do not add the CVBuilderKit connector by hand; the plugin brings it.
+Then tell the user, in these words: "cv-apply is installed. Start a new session so I can load it, say "set up cv-apply", and sign in to CVBuilderKit when the browser opens."
+
+### Codex
+
+1. Download or update the skill:
+   - When the folder `$HOME/.agents/skills/cv-apply` exists: `git -C "$HOME/.agents/skills/cv-apply" pull`
+   - Otherwise: `git clone https://github.com/chihuy105/cv-apply-skill.git "$HOME/.agents/skills/cv-apply"`
+2. Pick the CVBuilderKit server name. Run `codex mcp list`.
+   - When a server there already uses `https://api.cvbuilderkit.com/mcp`, use its name as `<name>` and skip step 3.
+   - Otherwise use `cvbuilderkit` as `<name>`; when that name is already taken by a server with a different address, use `cvbuilderkit-cv-apply` instead.
+   - When the `codex` command is not available (common in the Codex app), skip steps 2 to 4 and ask the user to connect CVBuilderKit in Settings, as "If the one paste does not work" in this README describes for Codex.
+3. Add the server: `codex mcp add <name> --url https://api.cvbuilderkit.com/mcp`
+4. Sign in. Tell the user: "A CVBuilderKit sign-in page will open in your browser; sign in there." Then run `codex mcp login <name>` and let it run for up to 5 minutes while the user signs in. When it times out or fails, ask the user whether to try again.
+5. Tell the user, in these words: "cv-apply is installed. Restart Codex, then say "set up cv-apply"."
+
+### Connection and API keys
 
 cv-apply reads your CVs only through this connector, which you sign in to in the browser.
 Never give cv-apply a CVBuilderKit API key; it does not need one and will refuse it.
@@ -152,3 +221,5 @@ npm test
 ```
 
 The scripts use only Node's built-in modules; there is nothing to install.
+
+To try the plugin from a local checkout, run `claude plugin validate .` in the repository, or start Claude Code with `claude --plugin-dir <path to this checkout>`.
