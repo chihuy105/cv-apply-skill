@@ -1,0 +1,18 @@
+{
+  "name": "cv-apply",
+  "description": "Find LinkedIn jobs for your CVBuilderKit CVs. Brings the cv-apply skill and the CVBuilderKit connection in one install.",
+  "author": {
+    "name": "chihuy105",
+    "url": "https://github.com/chihuy105"
+  },
+  "homepage": "https://github.com/chihuy105/cv-apply-skill",
+  "repository": "https://github.com/chihuy105/cv-apply-skill",
+  "license": "MIT",
+  "keywords": ["jobs", "linkedin", "cv", "cvbuilderkit"],
+  "mcpServers": {
+    "cvbuilderkit": {
+      "type": "http",
+      "url": "https://api.cvbuilderkit.com/mcp"
+    }
+  }
+}
