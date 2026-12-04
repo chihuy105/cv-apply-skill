@@ -43,7 +43,13 @@ export function pathAndQuery(raw) {
 }
 
 const WALL_TITLE = /just a moment|attention required|access denied|verify you are human|captcha|security check|403 forbidden/i;
-const WALL_BODY = /challenge-platform|cf-chl-|cf_chl_|g-recaptcha|h-captcha/i;
+const WALL_BODY = /_cf_chl_opt|id="challenge-(?:form|running|stage|error-text)"|cf-turnstile|cf-browser-verification/i;
+export const WALL_WAIT_MS = 3000;
+export const WALL_CHECKS = 5;
+
+export function looksLikeCheck({ title, html }) {
+  return WALL_TITLE.test(title ?? '') || WALL_BODY.test(html ?? '');
+}
 
 export function detectWall({ source, url, title, html }) {
   const label = SOURCES[source].label;
@@ -55,7 +61,7 @@ export function detectWall({ source, url, title, html }) {
   }
   const own = VN_SOURCE_TERMS[source].host;
   if (host !== own && host !== `www.${own}`) return `${label} sent cv-apply to ${host ?? 'a page that is not a web address'} instead of its search page.`;
-  if (WALL_TITLE.test(title ?? '') || WALL_BODY.test(html ?? '')) return `${label} showed a check or block page (${cleanText(title).slice(0, 120) || 'no title'}); cv-apply never tries to get past it.`;
+  if (looksLikeCheck({ title, html })) return `${label} showed a check or block page (${cleanText(title).slice(0, 120) || 'no title'}); cv-apply never tries to get past it.`;
   return null;
 }
 
@@ -247,6 +253,18 @@ export function newSearchEntry(source, keyword, profileIds, url) {
   return { source, keyword, profileIds, url, finalUrl: null, status: 'skipped', total: null, cards: 0, complete: false, reason: null, evidenceFile: null, fallback: null };
 }
 
+export const ROBOTS_ATTEMPTS = 3;
+export const ROBOTS_RETRY_MS = 2000;
+
+async function readRobotsWithRetry(host, fetchImpl, sleep) {
+  let result = await readRobots(host, fetchImpl);
+  for (let attempt = 1; attempt < ROBOTS_ATTEMPTS && result.error && !/\(HTTP \d+\)$/.test(result.error); attempt += 1) {
+    await sleep(ROBOTS_RETRY_MS);
+    result = await readRobots(host, fetchImpl);
+  }
+  return result;
+}
+
 function sourceReason(entries) {
   return entries.map((entry) => entry.reason).filter(Boolean).join(' ');
 }
@@ -268,7 +286,7 @@ export async function readVnSource({ source, profiles, summary, found, browser, 
   const entries = [...groups.values()].map(({ keyword, profileIds }) => newSearchEntry(source, keyword, profileIds, searchUrlFor(source, keyword)));
   summary.searches.push(...entries);
   if (entries.length === 0) return { status: 'skipped', reason: `No non-empty search keywords were available for ${label}.` };
-  const robotsResult = await readRobots(terms.host, fetchImpl);
+  const robotsResult = await readRobotsWithRetry(terms.host, fetchImpl, sleep);
   if (robotsResult.error) {
     const reason = `robots.txt could not be checked, so ${label} was not read: ${robotsResult.error}.`;
     for (const entry of entries) { entry.status = 'error'; entry.reason = reason; }
@@ -307,9 +325,14 @@ export async function readVnSource({ source, profiles, summary, found, browser, 
         await browser.open(entry.url);
         loads += 1;
         await browser.wait(terms.settleMs);
+        let title = browser.title();
+        let html = browser.bodyHtml();
+        for (let check = 1; check < WALL_CHECKS && looksLikeCheck({ title, html }); check += 1) {
+          await browser.wait(WALL_WAIT_MS);
+          title = browser.title();
+          html = browser.bodyHtml();
+        }
         const finalUrl = browser.url();
-        const title = browser.title();
-        const html = browser.bodyHtml();
         entry.finalUrl = finalUrl;
         const wall = detectWall({ source, url: finalUrl, title, html });
         if (wall) {

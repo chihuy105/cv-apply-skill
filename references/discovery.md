@@ -125,10 +125,11 @@ The agent-browser `discover` command reads them on either browser path, while Cl
 Each site gets one search for each distinct keyword across the selected profiles, reads page 1 only, keeps every recognised job card without filtering its title, and does not apply profile locations, work types, seniority or posted-within settings.
 Both sites' searches are for jobs in Vietnam.
 Each site has at most 10 page loads per run, waits 5 to 8 seconds between loads, settles each page for 4 seconds and spends no more than 5 minutes on that site per run.
-The CLI checks that site's `robots.txt` on every run before reading it and follows the same 4xx, 429, 5xx, timeout and network-error rule used for company boards.
+The CLI checks that site's `robots.txt` on every run before reading it and follows the same 4xx, 429 and 5xx rule used for company boards; a network error or timeout is retried 3 times, 2 seconds apart, before that site is skipped for the run.
 The terms were checked on 2026-12-04 at https://itviec.com/blog/terms-conditions-vn/, https://itviec.com/blog/quy-che-hoat-dong-cua-itviec/, https://topdev.vn/term-of-services and https://topdev.vn/operation-regulation.
 Those terms allow this limited reading for the user's own job search, not commercial use or republishing, and the feature remains opt-in, capped and slow.
-A check page or block page stops reading that site, and cv-apply never tries to get past it; when this happens on every run, offer `--headed` so the user can see the browser window.
+When a site shows an automatic check page, cv-apply waits up to about 12 seconds for it to finish by itself, without clicking or typing anything; a check that is still there, or a block page, stops reading that site (status blocked), and cv-apply never tries to get past it.
+When ITviec or TopDev is blocked on every run, the user can open the site themselves in a visible window of the same profile (`agent-browser --session cv-apply --profile "<browser.profileDir from status>" --headed open https://itviec.com/it-jobs` or `https://topdev.vn/jobs/search`), finish the check themselves, close it with `agent-browser --session cv-apply --profile "<browser.profileDir from status>" --headed close`, and run discovery again; offering `--headed` for the next run also helps.
 Jobs from a site are closed as unseen only when every planned search from that source was read completely.
 The search results and saved job data stay on the user's computer.
 
@@ -206,4 +207,5 @@ When every run stops with `unknown`, tell the user this part is not verified yet
 
 ## Troubleshooting
 
+When TopDev fails every run with robots.txt could not be read (network error), the user's network may be dropping connections to topdev.vn; cv-apply already tries three times, so try again later or on another network.
 When every page fails with `net::ERR_CONNECTION_RESET` or a similar network error while other sites load, the user's network may be filtering LinkedIn; agent-browser adds the Chrome flags in the `AGENT_BROWSER_ARGS` environment variable to every launch, discover passes its environment through unchanged, and every manual agent-browser command must run with the same value.

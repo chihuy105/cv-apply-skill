@@ -7,8 +7,12 @@ import { hashId } from '../scripts/lib/sources.mjs';
 import { UserError, initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
 import {
   VN_SOURCE_TERMS,
+  ROBOTS_RETRY_MS,
+  WALL_CHECKS,
+  WALL_WAIT_MS,
   applyFallback,
   detectWall,
+  looksLikeCheck,
   newSearchEntry,
   parseEvidence,
   parseItviecSearch,
@@ -35,13 +39,21 @@ function makeTmp(t) {
 function fakeBrowser(pages, evidence = null) {
   const calls = [];
   let current = null;
+  let titleRead = 0;
   return {
     calls,
     close() { calls.push(['close']); },
-    async open(url) { calls.push(['open', url]); current = pages(url); },
+    async open(url) { calls.push(['open', url]); current = pages(url); titleRead = 0; },
     async wait(ms) { calls.push(['wait', ms]); },
     url() { return current.url; },
-    title() { return current.title ?? ''; },
+    title() {
+      if (Array.isArray(current.titleSequence)) {
+        const title = current.titleSequence[Math.min(titleRead, current.titleSequence.length - 1)];
+        titleRead += 1;
+        return title;
+      }
+      return current.title ?? '';
+    },
     bodyHtml() { return current.html; },
     async evaluate(script) { calls.push(['evaluate', script]); return JSON.stringify(evidence); },
   };
@@ -86,10 +98,13 @@ test('parseTopdevSearch excludes carousels, detail panes and no-match suggestion
 test('detectWall catches challenge pages and redirects outside the source host', () => {
   const args = { source: 'itviec', url: 'https://itviec.com/it-jobs/java', title: '', html: '' };
   assert.match(detectWall({ ...args, title: 'Just a moment...' }), /check or block page/);
-  assert.match(detectWall({ ...args, html: 'challenge-platform' }), /check or block page/);
+  assert.match(detectWall({ ...args, html: 'window._cf_chl_opt={' }), /check or block page/);
+  assert.match(detectWall({ ...args, html: '<div id="challenge-running">' }), /check or block page/);
+  assert.equal(detectWall({ ...args, html: `var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=abc'; cf-chl- ${itviec}` }), null);
   assert.match(detectWall({ ...args, url: 'https://example.com/' }), /sent cv-apply to example.com/);
   assert.equal(detectWall({ ...args, html: itviec }), null);
   assert.equal(detectWall({ ...args, source: 'topdev', url: 'https://topdev.vn/jobs/search', html: topdev }), null);
+  assert.equal(looksLikeCheck({ title: 'Just a moment...', html: '' }), true);
 });
 
 test('readVnSource groups keyword searches and attributes cards to each matching profile', async () => {
@@ -176,6 +191,58 @@ test('readVnSource blocks walls, checks final URL robots and writes bounded fall
   await readVnSource({ source: 'itviec', profiles: [{ id: 'p', search: { keywords: ['Java'] } }], summary: wrongSummary, found: [], browser: wrongSearch, browserReady: true, fetchImpl: fetchFor().fetchImpl, sleep: async () => {}, home, runBase: '20261204T120000Z' });
   assert.equal(wrongSummary.searches[0].evidenceFile, null);
   assert.equal(wrongSearch.calls.some(([name]) => name === 'evaluate'), false);
+});
+
+test('readVnSource waits for an automatic check and blocks one that stays', async (t) => {
+  const home = makeTmp(t);
+  const profile = [{ id: 'p', search: { keywords: ['Java'] } }];
+  const fetchImpl = fetchFor().fetchImpl;
+  const clearing = fakeBrowser(() => ({ url: 'https://itviec.com/it-jobs/java', titleSequence: ['Just a moment...', 'Just a moment...', 'Jobs | ITviec'], html: itviec }));
+  const clearResult = await readVnSource({ source: 'itviec', profiles: profile, summary: { searches: [] }, found: [], browser: clearing, browserReady: true, fetchImpl, sleep: async () => {}, home, runBase: '20261204T120000Z' });
+  assert.equal(clearResult.status, 'ok');
+  assert.deepEqual(clearing.calls.filter(([name, ms]) => name === 'wait' && ms === WALL_WAIT_MS).map(([, ms]) => ms), [WALL_WAIT_MS, WALL_WAIT_MS]);
+  const blocked = fakeBrowser(() => ({ url: 'https://itviec.com/it-jobs/java', titleSequence: ['Just a moment...'], html: itviec }));
+  const blockedResult = await readVnSource({ source: 'itviec', profiles: profile, summary: { searches: [] }, found: [], browser: blocked, browserReady: true, fetchImpl, sleep: async () => {}, home, runBase: '20261204T120000Z' });
+  assert.equal(blockedResult.status, 'blocked');
+  assert.equal(blocked.calls.filter(([name, ms]) => name === 'wait' && ms === WALL_WAIT_MS).length, WALL_CHECKS - 1);
+});
+
+test('readVnSource retries transient robots errors and leaves HTTP failures settled', async (t) => {
+  const home = makeTmp(t);
+  const profile = [{ id: 'p', search: { keywords: ['Java'] } }];
+  const run = async (fetchImpl) => {
+    const events = [];
+    let fetches = 0;
+    const browser = fakeBrowser((url) => {
+      events.push('open');
+      return { url: 'https://itviec.com/it-jobs/java', html: itviec };
+    });
+    const result = await readVnSource({
+      source: 'itviec', profiles: profile, summary: { searches: [] }, found: [], browser, browserReady: true,
+      fetchImpl: async (...args) => { fetches += 1; events.push('fetch'); return fetchImpl(...args); },
+      sleep: async (ms) => { events.push(`sleep:${ms}`); }, home, runBase: '20261204T120000Z',
+    });
+    return { result, events, fetches, browser };
+  };
+  let successes = 0;
+  const recovered = await run(async () => {
+    successes += 1;
+    if (successes < 3) throw new Error('connection reset');
+    return new Response('User-agent: *\nAllow: /\n');
+  });
+  assert.equal(recovered.result.status, 'ok');
+  assert.equal(recovered.fetches, 3);
+  assert.deepEqual(recovered.events.filter((event) => event.startsWith('sleep:')), [`sleep:${ROBOTS_RETRY_MS}`, `sleep:${ROBOTS_RETRY_MS}`]);
+  assert.deepEqual(recovered.events.slice(0, 5), ['fetch', `sleep:${ROBOTS_RETRY_MS}`, 'fetch', `sleep:${ROBOTS_RETRY_MS}`, 'fetch']);
+  assert.ok(recovered.events.indexOf('open') > recovered.events.lastIndexOf('fetch'));
+  const failed = await run(async () => { throw new Error('offline'); });
+  assert.equal(failed.result.status, 'error');
+  assert.equal(failed.fetches, 3);
+  assert.equal(failed.browser.calls.filter(([name]) => name === 'open').length, 0);
+  const serverError = await run(async () => new Response('', { status: 503 }));
+  assert.equal(serverError.result.status, 'error');
+  assert.equal(serverError.fetches, 1);
+  assert.equal(serverError.browser.calls.filter(([name]) => name === 'open').length, 0);
 });
 
 test('planFallback grounds jobs in evidence and applyFallback never closes unseen jobs', (t) => {
