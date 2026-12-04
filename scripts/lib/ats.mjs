@@ -298,7 +298,7 @@ function hostFor(terms, board) {
   return terms.hosts[board.region ?? 'default'] ?? null;
 }
 
-async function readRobots(host, fetchImpl) {
+export async function readRobots(host, fetchImpl) {
   const url = robotsUrlFor(host);
   let result;
   try {

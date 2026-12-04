@@ -10,6 +10,9 @@ import {
   addBoard,
   buildStatus,
   compareVersions,
+  disableSource,
+  enableSource,
+  listSources,
   markSignedIn,
   listBoards,
   parseAgentBrowserVersion,
@@ -462,6 +465,28 @@ test('board settings validate, normalize, and remove listed boards', () => {
   assert.throws(() => removeBoard(config, 'greenhouse', 'missing'), /No greenhouse job board/);
   const status = buildStatus({ home: '/tmp/cv-apply-home', config, profiles: defaultDocument('profiles'), agentBrowserVersion: null, browserProfileExists: false, fileExists: () => false });
   assert.ok(Array.isArray(status.boards));
+});
+
+test('source settings enable, preserve timestamps, disable, and list safely', () => {
+  const config = defaultDocument('config');
+  const now = '2026-12-04T00:00:00.000Z';
+  assert.deepEqual(enableSource(config, 'itviec', now), {
+    source: 'itviec', on: true,
+    sources: [
+      { source: 'itviec', label: 'ITviec', on: true, enabledAt: now },
+      { source: 'topdev', label: 'TopDev', on: false, enabledAt: null },
+    ],
+  });
+  enableSource(config, 'itviec', '2026-12-05T00:00:00.000Z');
+  assert.equal(config.sources.itviec.enabledAt, now);
+  assert.equal(disableSource(config, 'itviec').on, false);
+  assert.deepEqual(config.sources, {});
+  assert.deepEqual(listSources({}), [
+    { source: 'itviec', label: 'ITviec', on: false, enabledAt: null },
+    { source: 'topdev', label: 'TopDev', on: false, enabledAt: null },
+  ]);
+  assert.throws(() => enableSource(config, 'unknown'), UserError);
+  assert.deepEqual(buildStatus({ home: '/tmp/cv-apply-home', config, profiles: defaultDocument('profiles'), agentBrowserVersion: null, browserProfileExists: false, fileExists: () => false }).sources, listSources(config));
 });
 
 test('Lever and Ashby boards keep their case rules and Lever keeps its region', () => {

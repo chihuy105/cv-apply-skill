@@ -32,6 +32,7 @@ test('initHome creates folder, subdirectories and default files with expected mo
   assert.equal(statSync(home).mode & 0o777, 0o700);
   assert.equal(statSync(join(home, 'config.json')).mode & 0o777, 0o600);
   assert.deepEqual(readDocument(home, 'config'), defaultDocument('config'));
+  assert.deepEqual(defaultDocument('config').sources, {});
 });
 
 test('initHome is idempotent and non-destructive', (t) => {

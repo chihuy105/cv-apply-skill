@@ -56,7 +56,7 @@ export function toText(html) {
   );
 }
 
-function innerOfElementAt(html, openIndex) {
+export function innerOfElementAt(html, openIndex) {
   const open = /^<([a-zA-Z][a-zA-Z0-9-]*)\b[^>]*>/.exec(html.slice(openIndex));
   if (!open) return '';
   const tag = open[1].toLowerCase();
@@ -77,7 +77,7 @@ function innerOfFirst(html, openPattern) {
   return match ? innerOfElementAt(html, match.index) : null;
 }
 
-function findByClass(html, className) {
+export function findByClass(html, className) {
   const pattern = new RegExp(`<[a-zA-Z][a-zA-Z0-9-]*\\b[^>]*\\bclass="(?:[^"]*\\s)?${escapeRegExp(className)}(?:\\s[^"]*)?"[^>]*>`, 'i');
   return innerOfFirst(html, pattern);
 }
