@@ -172,7 +172,7 @@ Use the first case that applies, and only that one:
    claude plugin install cv-apply@cv-apply-skill
    ```
 
-4. **New install, and the `claude` command is not available** (common in the desktop app): download it into the personal skills folder, where Claude loads it as a plugin with the CVBuilderKit connection:
+4. **New install, and the `claude` command is not available**: download it into the personal skills folder, where Claude loads it as a plugin with the CVBuilderKit connection:
 
    ```sh
    git clone https://github.com/chihuy105/cv-apply-skill.git ~/.claude/skills/cv-apply
@@ -189,7 +189,7 @@ Then tell the user, in these words: "cv-apply is installed. Start a new session 
 2. Pick the CVBuilderKit server name. Run `codex mcp list`.
    - When a server there already uses `https://api.cvbuilderkit.com/mcp`, use its name as `<name>` and skip step 3.
    - Otherwise use `cvbuilderkit` as `<name>`; when that name is already taken by a server with a different address, use `cvbuilderkit-cv-apply` instead.
-   - When the `codex` command is not available (common in the Codex app), skip steps 2 to 4 and ask the user to connect CVBuilderKit in Settings, as "If the one paste does not work" in this README describes for Codex.
+   - When the `codex` command is not available, skip steps 2 to 4 and ask the user to connect CVBuilderKit in Settings, as "If the one paste does not work" in this README describes for Codex.
 3. Add the server and sign in. Tell the user: "A CVBuilderKit sign-in page will open in your browser; sign in there." Then run `codex mcp add <name> --url https://api.cvbuilderkit.com/mcp`; Codex adds the server and starts the sign-in at once, so let it run for up to 5 minutes while the user signs in.
 4. Check the sign-in. Run `codex mcp list` again. When the `Auth` column for `<name>` no longer says `Not logged in`, go on to step 5. Otherwise tell the user the sign-in page will open again, run `codex mcp login <name>` and let it run for up to 5 minutes. When it times out or fails, ask the user whether to try again.
 5. Tell the user, in these words: "cv-apply is installed. Restart Codex, then say "set up cv-apply"."
