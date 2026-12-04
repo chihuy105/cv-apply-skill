@@ -2,19 +2,21 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { UserError, readDocument, updateDocument } from './store.mjs';
-import { MIN_AGENT_BROWSER, compareVersions, listBoards } from './settings.mjs';
+import { MIN_AGENT_BROWSER, compareVersions, listBoards, listSources } from './settings.mjs';
 import { classifyLinkedInPage, hasSessionCookie } from './linkedin-guard.mjs';
 import { MAX_PAGES, PAGE_SIZE, buildSearchUrls } from './search-url.mjs';
 import { appliedJobIds, formatRunMarkdown, locationHonoured, mergeJobs, parseSearchResults } from './jobs.mjs';
 import { closeUnseenJobs } from './dedupe.mjs';
 import { SOURCES } from './sources.mjs';
 import { boardSources } from './ats.mjs';
+import { vnSources } from './vn-boards.mjs';
 
 export const EXIT_CODES = { completed: 0, failed: 1, stopped: 3, 'layout-unrecognised': 4 };
 export const DEFAULT_TIMEOUTS = { open: 60000, eval: 120000, close: 15000, other: 30000 };
 export const SETTLE_MS = 2500;
 export const MIN_DELAY_MS = 3000;
 export const DELAY_SPREAD_MS = 4000;
+export const DISCOVER_SOURCES = ['linkedin', 'greenhouse', 'lever', 'ashby', 'itviec', 'topdev'];
 const LOCK_FRESH_MS = 60000;
 const NO_SESSION = /no (?:active |running )?(?:browser|session)|not running|not open|no such session|session not found/i;
 
@@ -122,11 +124,14 @@ export function createAgentBrowser({ bin = 'agent-browser', session, profileDir,
     cookies() {
       return call('cookies', ['cookies'], { quiet: true });
     },
+    evaluate(script) {
+      return readString(call('eval', ['eval', '--stdin'], { input: script, timeout: limits.eval }), 'result');
+    },
     wait(ms) {
       call('wait', ['wait', String(ms)], { timeout: ms + limits.other });
     },
     loadCards() {
-      return readString(call('eval', ['eval', '--stdin'], { input: LOAD_CARDS_SCRIPT, timeout: limits.eval }), 'result');
+      return this.evaluate(LOAD_CARDS_SCRIPT);
     },
     bodyHtml() {
       return readString(call('get html', ['get', 'html', 'body']), 'html');
@@ -202,6 +207,7 @@ export function newRunSummary({ startedAt, pages, headed, profileIds, browser })
     sources: [],
     profiles: [],
     boards: [],
+    searches: [],
     totals: { pages: 0, found: 0, new: 0, seenAgain: 0, reposts: 0, blocked: 0, closed: 0, incomplete: 0, unrecognisedPages: 0 },
     newJobs: [],
     files: null,
@@ -248,6 +254,20 @@ export function selectProfiles(profiles, ids) {
     if (!selected.includes(profile)) selected.push(profile);
   }
   return selected;
+}
+
+export function parseSourceKeys(raw) {
+  if (!Array.isArray(raw) || raw.length === 0) return null;
+  const selected = new Set();
+  for (const key of raw) {
+    if (!DISCOVER_SOURCES.includes(key)) throw new UserError(`--source must be one of: ${DISCOVER_SOURCES.join(', ')}.`);
+    selected.add(key);
+  }
+  return selected;
+}
+
+function runBaseOf(startedAt) {
+  return startedAt.replace(/\.\d+Z$/, 'Z').replace(/[-:]/g, '');
 }
 
 function guardPage(browser) {
@@ -311,7 +331,7 @@ async function readAll({ browser, profiles, pages, summary, found, sleep, random
 export function writeRunSummary(home, summary) {
   const dir = join(home, 'runs');
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const base = summary.startedAt.replace(/\.\d+Z$/, 'Z').replace(/[-:]/g, '');
+  const base = runBaseOf(summary.startedAt);
   for (let n = 1; n <= 50; n += 1) {
     const id = n === 1 ? base : `${base}-${n}`;
     const json = join(dir, `${id}.json`);
@@ -376,6 +396,9 @@ export function finishRun({ home, summary, found, scopes, blocklist, clock }) {
       if (!search.recognised) summary.totals.unrecognisedPages += 1;
     }
   }
+  for (const search of summary.searches) {
+    if (search.status === 'unrecognised') summary.totals.unrecognisedPages += 1;
+  }
   summary.outcome = runOutcome(summary);
   if (writeError !== null) {
     summary.outcome = 'failed';
@@ -423,18 +446,38 @@ export async function discover({
   random = Math.random,
   fetchImpl = globalThis.fetch,
   clock = () => new Date(),
+  sources: sourceKeys = [],
 }) {
   const pageCount = parsePages(pages);
   const config = readDocument(home, 'config');
   const selected = selectProfiles(readDocument(home, 'profiles').profiles, profileIds);
-  if (!config.browser.signedInAt) throw new UserError('The dedicated LinkedIn browser profile is not signed in yet; do setup step 3 first.');
-  if (!agentBrowserVersion) throw new UserError('agent-browser is not installed; do setup step 2 first.');
-  if (compareVersions(agentBrowserVersion, MIN_AGENT_BROWSER) < 0) {
+  const wanted = parseSourceKeys(sourceKeys);
+  const wantLinkedIn = wanted === null || wanted.has('linkedin');
+  if (wantLinkedIn && !config.browser.signedInAt) throw new UserError('The dedicated LinkedIn browser profile is not signed in yet; do setup step 3 first.');
+  if (wantLinkedIn && !agentBrowserVersion) throw new UserError('agent-browser is not installed; do setup step 2 first.');
+  if (wantLinkedIn && compareVersions(agentBrowserVersion, MIN_AGENT_BROWSER) < 0) {
     throw new UserError(`agent-browser ${agentBrowserVersion} is older than ${MIN_AGENT_BROWSER}; run agent-browser upgrade (setup step 2).`);
   }
+  const boards = listBoards(config).filter((board) => wanted === null || wanted.has(board.source));
+  if (wanted !== null) {
+    for (const key of ['greenhouse', 'lever', 'ashby']) {
+      if (wanted.has(key) && !boards.some((board) => board.source === key)) throw new UserError(`No ${SOURCES[key].label} job board is listed; add one with board add, or leave out --source ${key}.`);
+    }
+    const onSources = new Set(listSources(config).filter(({ on }) => on).map(({ source }) => source));
+    for (const key of ['itviec', 'topdev']) {
+      if (wanted.has(key) && !onSources.has(key)) throw new UserError(`${SOURCES[key].label} is turned off; turn it on with source on ${key}, or leave out --source ${key}.`);
+    }
+  }
+  const activeVnSources = listSources(config).filter(({ source, on }) => on && (wanted === null || wanted.has(source)));
+  const browserReady = Boolean(agentBrowserVersion) && compareVersions(agentBrowserVersion, MIN_AGENT_BROWSER) >= 0;
+  const browserReason = !agentBrowserVersion
+    ? 'agent-browser is not installed, and ITviec and TopDev are read through it; do setup step 2 first.'
+    : `agent-browser ${agentBrowserVersion} is older than ${MIN_AGENT_BROWSER}, and ITviec and TopDev are read through it; run agent-browser upgrade (setup step 2).`;
+  if (!wantLinkedIn && boards.length === 0 && activeVnSources.length === 0) throw new UserError('There is nothing to read: no source was chosen that has something to read.');
   return withRunLock(home, async () => {
     const summary = newRunSummary({ startedAt: clock().toISOString(), pages: pageCount, headed, profileIds: selected.map((profile) => profile.id), browser: 'agent-browser' });
-    const browser = browserFactory({ session: config.browser.session, profileDir: join(home, config.browser.profileDir), headed });
+    const runBrowser = wantLinkedIn || (activeVnSources.length > 0 && browserReady);
+    const browser = runBrowser ? browserFactory({ session: config.browser.session, profileDir: join(home, config.browser.profileDir), headed }) : null;
     const linkedin = {
       source: 'linkedin',
       read: async (found) => {
@@ -447,7 +490,11 @@ export async function discover({
         }
       },
     };
-    const sources = [linkedin, ...boardSources({ boards: listBoards(config), profiles: selected, summary, fetchImpl, sleep })];
+    const sources = [
+      ...(wantLinkedIn ? [linkedin] : []),
+      ...boardSources({ boards, profiles: selected, summary, fetchImpl, sleep }),
+      ...vnSources({ config, selected: wanted, profiles: selected, summary, browser, browserReady, browserReason, fetchImpl, sleep, now: () => clock().getTime(), random, home, runBase: runBaseOf(summary.startedAt) }),
+    ];
     return runDiscovery({ home, summary, sources, blocklist: config.companyBlocklist, clock });
   });
 }

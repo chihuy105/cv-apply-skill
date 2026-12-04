@@ -481,6 +481,18 @@ test('formatRunMarkdown lists company boards only when present', () => {
   assert.equal(formatRunMarkdown({ ...base, boards: [] }).includes('## Company job boards'), false);
 });
 
+test('formatRunMarkdown lists Vietnamese search outcomes and names site layout failures generally', () => {
+  const base = { id: 'run', startedAt: 'now', finishedAt: 'now', outcome: 'layout-unrecognised', allSourcesFailed: false, sources: [], profiles: [], totals: { closed: 0 }, newJobs: [] };
+  const markdown = formatRunMarkdown({ ...base, searches: [
+    { source: 'itviec', keyword: 'Java', profileIds: ['mobile', 'systems'], status: 'ok', cards: 3, total: 3, complete: true, reason: null },
+    { source: 'topdev', keyword: 'React', profileIds: ['mobile'], status: 'unrecognised', reason: 'page changed' },
+  ] });
+  assert.ok(markdown.includes('## ITviec and TopDev searches'));
+  assert.ok(markdown.includes('- ITviec "Java" (mobile, systems): 3 jobs read of 3.'));
+  assert.ok(markdown.includes('- TopDev "React" (mobile): page not recognised. page changed'));
+  assert.ok(markdown.includes('or the site searched something other than what was asked'));
+});
+
 test('appliedJobIds lists string job ids from applications.json', () => {
   assert.deepEqual(appliedJobIds({ applications: [{ jobId: 'linkedin:1' }, { jobId: 42 }, {}, { jobId: 'manual:abc' }] }), ['linkedin:1', 'manual:abc']);
   assert.deepEqual(appliedJobIds({ applications: null }), []);

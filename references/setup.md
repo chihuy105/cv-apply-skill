@@ -166,6 +166,8 @@ For each company, ask for its board link and the company name, take the source f
 Copy a Lever board name exactly as the link writes it, because Lever treats capital letters as part of the name.
 Only jobs whose title contains one of a search profile's keywords are kept, from any location.
 Run `<cv-apply> board list` to show them, or `<cv-apply> board remove <source> <board>` to take one off.
+Ask whether to also search ITviec and TopDev, Vietnamese IT job sites read through agent-browser.
+Run `<cv-apply> source on itviec` and `<cv-apply> source on topdev` for the sites the user wants; `<cv-apply> source list` shows their settings.
 
 ## Step 8: CV PDF per profile
 

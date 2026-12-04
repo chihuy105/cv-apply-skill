@@ -1,10 +1,35 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { JOB_SOURCES, canonicalJobUrl, identifyJobUrl } from '../scripts/lib/sources.mjs';
+import { JOB_SOURCES, canonicalJobUrl, hashId, identifyJobUrl } from '../scripts/lib/sources.mjs';
+import { jobKey } from '../scripts/lib/jobs.mjs';
 import { UserError } from '../scripts/lib/store.mjs';
 
 test('JOB_SOURCES lists linkedin, manual and the ATS sources', () => {
-  assert.deepEqual(JOB_SOURCES, ['linkedin', 'manual', 'greenhouse', 'lever', 'ashby']);
+  assert.deepEqual(JOB_SOURCES, ['linkedin', 'manual', 'greenhouse', 'lever', 'ashby', 'itviec', 'topdev']);
+});
+
+test('identifyJobUrl keys ITviec job links by a hash of their slug', () => {
+  const slug = 'senior-react-developer-example-tech-1234';
+  const expected = { source: 'itviec', sourceId: hashId(slug), url: `https://itviec.com/it-jobs/${slug}` };
+  for (const raw of [
+    `https://itviec.com/it-jobs/${slug}?lab_feature=preview_jd_page`,
+    `https://itviec.com/it-jobs/react?job_selected=${slug}`,
+    `https://www.itviec.com/it-jobs/${slug}`,
+  ]) assert.deepEqual(identifyJobUrl(raw), expected, raw);
+  assert.match(expected.sourceId, /^[0-9a-f]{20}$/);
+  const longSlug = `senior-${'software-engineer-'.repeat(4)}example-tech-1234`;
+  assert.equal(identifyJobUrl(`https://itviec.com/it-jobs/${longSlug}`).sourceId, hashId(longSlug));
+  for (const raw of ['https://itviec.com/it-jobs/react', 'https://itviec.com/companies/example-tech']) {
+    assert.throws(() => identifyJobUrl(raw), (err) => err instanceof UserError && err.message.includes('https://itviec.com/it-jobs/<job-name>-<number>'), raw);
+  }
+});
+
+test('identifyJobUrl keys TopDev job links by their trailing numeric id', () => {
+  const expected = { source: 'topdev', sourceId: '2149151', url: 'https://topdev.vn/detail-jobs/senior-software-engineer-example-tech-2149151' };
+  assert.deepEqual(identifyJobUrl('https://topdev.vn/detail-jobs/senior-software-engineer-example-tech-2149151?src=topdev_home&medium=superhotjobs'), expected);
+  assert.throws(() => identifyJobUrl('https://topdev.vn/jobs/search?keyword=React'), UserError);
+  assert.doesNotThrow(() => jobKey('itviec', hashId('senior-react-developer-example-tech-1234')));
+  assert.doesNotThrow(() => jobKey('topdev', '2149151'));
 });
 
 test('identifyJobUrl keys LinkedIn job links by their job id', () => {

@@ -9,7 +9,10 @@ import {
   addBoard,
   addToBlocklist,
   buildStatus,
+  disableSource,
+  enableSource,
   listBoards,
+  listSources,
   markSignedIn,
   parseAgentBrowserVersion,
   recordConnector,
@@ -22,7 +25,8 @@ import {
   useOwnPdf,
 } from './lib/settings.mjs';
 import { classifyLinkedInPage, hasSessionCookie } from './lib/linkedin-guard.mjs';
-import { createAgentBrowser, discover } from './lib/discover.mjs';
+import { createAgentBrowser, discover, withRunLock } from './lib/discover.mjs';
+import { VN_SOURCE_TERMS, applyFallback, finishCheckWindow, openCheckWindow, planFallback } from './lib/vn-boards.mjs';
 import { checkChromeSession, chromeScript, ingestChromeRun, planChromeRun, validateReadEntry } from './lib/chrome.mjs';
 import { addManualJob } from './lib/manual.mjs';
 import { parseSearchUrl } from './lib/search-url.mjs';
@@ -35,9 +39,10 @@ const USAGE = `Usage: cv-apply <command>
   guard --url <url> [--title <title>] [--cookies-stdin]
   chrome script
   chrome check                (one Claude in Chrome read result on stdin)
-  discover [--profile <id>]... [--pages <1-5>] [--headed]
+  discover [--profile <id>]... [--pages <1-5>] [--headed] [--source <key>]...
   discover plan [--profile <id>]... [--pages <1-5>]
   discover ingest [--profile <id>]... [--pages <1-5>]   (Claude in Chrome reads as JSON on stdin)
+  discover fallback           (the skill's reading of a saved page as JSON on stdin)
   job add                     (one job as JSON on stdin)
   cap set <n> [--accept-risk]
   profile upsert              (one profile as JSON on stdin)
@@ -51,7 +56,11 @@ const USAGE = `Usage: cv-apply <command>
   blocklist list
   board add <source> <board> --company <name> [--region us|eu]
   board remove <source> <board>
-  board list`;
+  board list
+  source on <itviec|topdev>
+  source off <itviec|topdev>
+  source check itviec [--done]
+  source list`;
 
 function print(value) {
   process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
@@ -96,6 +105,8 @@ async function run(argv) {
       'accept-risk': { type: 'boolean' },
       profile: { type: 'string', multiple: true },
       pages: { type: 'string' },
+      source: { type: 'string', multiple: true },
+      done: { type: 'boolean' },
       headed: { type: 'boolean' },
       browser: { type: 'string' },
       company: { type: 'string' },
@@ -168,6 +179,7 @@ async function run(argv) {
     }
     case 'discover': {
       if ((sub === 'plan' || sub === 'ingest') && rest.length === 0) {
+        if (values.source) throw new UserError('--source applies only to the agent-browser discover command.');
         if (values.headed) throw new UserError('--headed applies only to the agent-browser discover command.');
         const options = { home, profileIds: values.profile ?? [], pages: values.pages ?? '1' };
         if (sub === 'plan') {
@@ -178,12 +190,23 @@ async function run(argv) {
         print(summary);
         return exitCode;
       }
+      if (sub === 'fallback' && rest.length === 0) {
+        const input = parseJson(readStdin(), 'The fallback input');
+        const result = await withRunLock(home, () => {
+          const config = readDocument(home, 'config');
+          const plan = planFallback({ home, input, profiles: readDocument(home, 'profiles').profiles });
+          return applyFallback({ home, ...plan, blocklist: config.companyBlocklist, now: new Date().toISOString() });
+        });
+        print(result);
+        return 0;
+      }
       if (sub !== undefined) throw usage();
       const { summary, exitCode } = await discover({
         home,
         profileIds: values.profile ?? [],
         pages: values.pages ?? '1',
         headed: values.headed === true,
+        sources: values.source ?? [],
         agentBrowserVersion: agentBrowserVersion(),
         browserFactory: (options) => createAgentBrowser({ bin: process.env.CV_APPLY_AGENT_BROWSER || 'agent-browser', ...options }),
       });
@@ -255,6 +278,37 @@ async function run(argv) {
       }
       if (sub === 'remove' && rest.length === 2) {
         print(updateDocument(home, 'config', (config) => removeBoard(config, rest[0], rest[1])));
+        return 0;
+      }
+      throw usage();
+    case 'source':
+      if (sub === 'on' && rest.length === 1) {
+        print(updateDocument(home, 'config', (config) => enableSource(config, rest[0])));
+        return 0;
+      }
+      if (sub === 'off' && rest.length === 1) {
+        print(updateDocument(home, 'config', (config) => disableSource(config, rest[0])));
+        return 0;
+      }
+      if (sub === 'list' && rest.length === 0) {
+        print(listSources(readDocument(home, 'config')).map((entry) => ({
+          ...entry,
+          readAllowed: VN_SOURCE_TERMS[entry.source].readAllowed,
+          termsUrl: VN_SOURCE_TERMS[entry.source].termsUrl,
+          regulationUrl: VN_SOURCE_TERMS[entry.source].regulationUrl,
+          checkedAt: VN_SOURCE_TERMS[entry.source].checkedAt,
+        })));
+        return 0;
+      }
+      if (sub === 'check' && rest.length === 1) {
+        const config = readDocument(home, 'config');
+        const browser = createAgentBrowser({ bin: process.env.CV_APPLY_AGENT_BROWSER || 'agent-browser', session: config.browser.session, profileDir: join(home, config.browser.profileDir), headed: true });
+        if (values.done) {
+          const result = await withRunLock(home, () => finishCheckWindow({ source: rest[0], browser }));
+          print(result);
+          return result.cleared ? 0 : 3;
+        }
+        print(await withRunLock(home, () => openCheckWindow({ source: rest[0], browser })));
         return 0;
       }
       throw usage();

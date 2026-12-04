@@ -56,7 +56,7 @@ export function toText(html) {
   );
 }
 
-function innerOfElementAt(html, openIndex) {
+export function innerOfElementAt(html, openIndex) {
   const open = /^<([a-zA-Z][a-zA-Z0-9-]*)\b[^>]*>/.exec(html.slice(openIndex));
   if (!open) return '';
   const tag = open[1].toLowerCase();
@@ -77,7 +77,7 @@ function innerOfFirst(html, openPattern) {
   return match ? innerOfElementAt(html, match.index) : null;
 }
 
-function findByClass(html, className) {
+export function findByClass(html, className) {
   const pattern = new RegExp(`<[a-zA-Z][a-zA-Z0-9-]*\\b[^>]*\\bclass="(?:[^"]*\\s)?${escapeRegExp(className)}(?:\\s[^"]*)?"[^>]*>`, 'i');
   return innerOfFirst(html, pattern);
 }
@@ -326,7 +326,7 @@ function outcomeSentence(summary) {
     case 'stopped':
       return `Outcome: stopped (${summary.stop.state}). ${summary.stop.reason} Jobs read before the stop${others} were saved.`;
     case 'layout-unrecognised':
-      return 'Outcome: some result pages could not be used: either no job cards cv-apply could read, or LinkedIn searched a different location than asked. The skill may need an update for a LinkedIn change. Jobs from the other pages were saved.';
+      return 'Outcome: some result pages could not be used: either no job cards cv-apply could read, or the site searched something other than what was asked. The skill may need an update for a site change. Jobs from the other pages were saved.';
     default:
       return `Outcome: failed. ${summary.error} Jobs read before the failure${others} were saved.`;
   }
@@ -360,6 +360,25 @@ function boardLine(board) {
   }
 }
 
+function searchLine(search) {
+  const label = SOURCES[search.source]?.label ?? search.source;
+  let status;
+  switch (search.status) {
+    case 'ok':
+      status = `${search.cards} jobs read of ${search.total}${search.complete ? '.' : `; not read completely. Reason: ${search.reason}`}`;
+      break;
+    case 'empty':
+      status = 'no jobs.';
+      break;
+    case 'unrecognised':
+      status = `page not recognised. ${search.reason}`;
+      break;
+    default:
+      status = `${search.status === 'skipped' ? 'not read' : search.status}. Reason: ${search.reason}`;
+  }
+  return `- ${label} "${search.keyword}" (${search.profileIds.join(', ')}): ${status}`;
+}
+
 export function formatRunMarkdown(summary) {
   const lines = [`# cv-apply discovery run ${summary.id}`, '', `Started ${summary.startedAt}, finished ${summary.finishedAt}.`, outcomeSentence(summary), ''];
   if (summary.allSourcesFailed) lines.push(ALL_SOURCES_FAILED, '');
@@ -370,6 +389,12 @@ export function formatRunMarkdown(summary) {
   if (boards.length > 0) {
     lines.push('## Company job boards', '');
     for (const board of boards) lines.push(boardLine(board));
+    lines.push('');
+  }
+  const searches = Array.isArray(summary.searches) ? summary.searches : [];
+  if (searches.length > 0) {
+    lines.push('## ITviec and TopDev searches', '');
+    for (const search of searches) lines.push(searchLine(search));
     lines.push('');
   }
   for (const profile of summary.profiles) {

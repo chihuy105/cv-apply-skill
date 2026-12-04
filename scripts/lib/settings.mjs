@@ -1,7 +1,7 @@
 import { chmodSync, closeSync, copyFileSync, existsSync, openSync, readSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { UserError } from './store.mjs';
-import { BOARD_NAME, BOARD_REGIONS, BOARD_SOURCES, SOURCES } from './sources.mjs';
+import { BOARD_NAME, BOARD_REGIONS, BOARD_SOURCES, SOURCES, VN_SOURCES } from './sources.mjs';
 
 export const WORK_TYPES = ['onsite', 'hybrid', 'remote'];
 export const SENIORITY = ['internship', 'entry', 'associate', 'mid-senior', 'director', 'executive'];
@@ -179,6 +179,34 @@ export function listBoards(config) {
   return Array.isArray(config.boards) ? config.boards : [];
 }
 
+export function listSources(config) {
+  const stored = config.sources && typeof config.sources === 'object' && !Array.isArray(config.sources) ? config.sources : {};
+  return VN_SOURCES.map((source) => {
+    const entry = stored[source];
+    const enabledAt = entry && typeof entry === 'object' && typeof entry.enabledAt === 'string' ? entry.enabledAt : null;
+    return { source, label: SOURCES[source].label, on: enabledAt !== null, enabledAt };
+  });
+}
+
+function vnSource(raw) {
+  if (VN_SOURCES.includes(raw)) return raw;
+  throw new UserError(`The source must be one of: ${VN_SOURCES.join(', ')}.`);
+}
+
+export function enableSource(config, raw, now = new Date().toISOString()) {
+  const source = vnSource(raw);
+  const stored = config.sources && typeof config.sources === 'object' && !Array.isArray(config.sources) ? config.sources : {};
+  config.sources = stored;
+  if (!stored[source] || typeof stored[source].enabledAt !== 'string') stored[source] = { enabledAt: now };
+  return { source, on: true, sources: listSources(config) };
+}
+
+export function disableSource(config, raw) {
+  const source = vnSource(raw);
+  if (config.sources && typeof config.sources === 'object' && !Array.isArray(config.sources)) delete config.sources[source];
+  return { source, on: false, sources: listSources(config) };
+}
+
 function boardSource(raw) {
   if (BOARD_SOURCES.includes(raw)) return raw;
   throw new UserError(`The job board source must be one of: ${BOARD_SOURCES.join(', ')}.`);
@@ -341,6 +369,7 @@ export function buildStatus({ home, config, profiles, agentBrowserVersion, brows
     scoring: config.scoring,
     companyBlocklist: config.companyBlocklist,
     boards: listBoards(config),
+    sources: listSources(config),
     profiles: profileSummaries,
   };
 }

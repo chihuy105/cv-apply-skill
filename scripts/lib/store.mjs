@@ -34,6 +34,7 @@ export function defaultDocument(kind) {
         scoring: { autoSubmitMin: 75, potentialMin: 50 },
         companyBlocklist: [],
         boards: [],
+        sources: {},
         connector: { verifiedAt: null, cvCount: null },
         browser: { session: 'cv-apply', profileDir: 'browser-profile', signedInAt: null, agentBrowserVersion: null },
       };

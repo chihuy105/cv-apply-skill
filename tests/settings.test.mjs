@@ -10,6 +10,9 @@ import {
   addBoard,
   buildStatus,
   compareVersions,
+  disableSource,
+  enableSource,
+  listSources,
   markSignedIn,
   listBoards,
   parseAgentBrowserVersion,
@@ -27,11 +30,11 @@ import { UserError, defaultDocument, initHome, readDocument } from '../scripts/l
 
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
 
-function runCli(home, args, input) {
+function runCli(home, args, input, extraEnv = {}) {
   return spawnSync(process.execPath, [cliPath, ...args], {
     encoding: 'utf8',
     input,
-    env: { ...process.env, CV_APPLY_HOME: home, CV_APPLY_AGENT_BROWSER: '/nonexistent/agent-browser' },
+    env: { ...process.env, CV_APPLY_HOME: home, CV_APPLY_AGENT_BROWSER: '/nonexistent/agent-browser', ...extraEnv },
   });
 }
 
@@ -464,6 +467,28 @@ test('board settings validate, normalize, and remove listed boards', () => {
   assert.ok(Array.isArray(status.boards));
 });
 
+test('source settings enable, preserve timestamps, disable, and list safely', () => {
+  const config = defaultDocument('config');
+  const now = '2026-12-04T00:00:00.000Z';
+  assert.deepEqual(enableSource(config, 'itviec', now), {
+    source: 'itviec', on: true,
+    sources: [
+      { source: 'itviec', label: 'ITviec', on: true, enabledAt: now },
+      { source: 'topdev', label: 'TopDev', on: false, enabledAt: null },
+    ],
+  });
+  enableSource(config, 'itviec', '2026-12-05T00:00:00.000Z');
+  assert.equal(config.sources.itviec.enabledAt, now);
+  assert.equal(disableSource(config, 'itviec').on, false);
+  assert.deepEqual(config.sources, {});
+  assert.deepEqual(listSources({}), [
+    { source: 'itviec', label: 'ITviec', on: false, enabledAt: null },
+    { source: 'topdev', label: 'TopDev', on: false, enabledAt: null },
+  ]);
+  assert.throws(() => enableSource(config, 'unknown'), UserError);
+  assert.deepEqual(buildStatus({ home: '/tmp/cv-apply-home', config, profiles: defaultDocument('profiles'), agentBrowserVersion: null, browserProfileExists: false, fileExists: () => false }).sources, listSources(config));
+});
+
 test('Lever and Ashby boards keep their case rules and Lever keeps its region', () => {
   const config = defaultDocument('config');
   const now = '2026-12-03T00:00:00.000Z';
@@ -498,6 +523,27 @@ test('CLI board commands add, list, take a Lever region, and remove', (t) => {
   assert.equal(runCli(home, ['board', 'remove', 'greenhouse', 'examplecorp']).status, 0);
   listed = JSON.parse(runCli(home, ['board', 'list']).stdout);
   assert.deepEqual(listed, []);
+});
+
+test('CLI source commands show terms and reject source selection on Chrome planning', (t) => {
+  const home = join(makeTmp(t), 'home');
+  runCli(home, ['init']);
+  const enabled = runCli(home, ['source', 'on', 'itviec']);
+  assert.equal(enabled.status, 0);
+  const listed = runCli(home, ['source', 'list']);
+  assert.equal(listed.status, 0);
+  const sources = JSON.parse(listed.stdout);
+  assert.equal(sources[0].on, true);
+  assert.equal(sources[0].termsUrl, 'https://itviec.com/blog/terms-conditions-vn/');
+  const rejected = runCli(home, ['discover', 'plan', '--source', 'itviec']);
+  assert.equal(rejected.status, 2);
+  assert.ok(JSON.parse(rejected.stderr).error.includes('--source applies only to the agent-browser discover command'));
+  const unsupportedCheck = runCli(home, ['source', 'check', 'topdev']);
+  assert.equal(unsupportedCheck.status, 2);
+  assert.match(JSON.parse(unsupportedCheck.stderr).error, /Only ITviec/);
+  const unavailableBrowser = runCli(home, ['source', 'check', 'itviec'], undefined, { CV_APPLY_AGENT_BROWSER: '/definitely/missing/agent-browser' });
+  assert.equal(unavailableBrowser.status, 2);
+  assert.match(JSON.parse(unavailableBrowser.stderr).error, /could not open the ITviec window/);
 });
 
 test('CLI unknown command exits 2 with usage error', (t) => {
