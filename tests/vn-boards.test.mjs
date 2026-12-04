@@ -101,6 +101,7 @@ test('detectWall catches challenge pages and redirects outside the source host',
   assert.match(detectWall({ ...args, html: 'window._cf_chl_opt={' }), /check or block page/);
   assert.match(detectWall({ ...args, html: '<div id="challenge-running">' }), /check or block page/);
   assert.equal(detectWall({ ...args, html: `var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=abc'; cf-chl- ${itviec}` }), null);
+  assert.equal(detectWall({ source: 'itviec', url: 'https://itviec.com/it-jobs/java', title: 'java Jobs in Viet Nam | ITviec', html: itviec }), null);
   assert.match(detectWall({ ...args, url: 'https://example.com/' }), /sent cv-apply to example.com/);
   assert.equal(detectWall({ ...args, html: itviec }), null);
   assert.equal(detectWall({ ...args, source: 'topdev', url: 'https://topdev.vn/jobs/search', html: topdev }), null);

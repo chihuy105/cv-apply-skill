@@ -43,7 +43,7 @@ export function pathAndQuery(raw) {
 }
 
 const WALL_TITLE = /just a moment|attention required|access denied|verify you are human|captcha|security check|403 forbidden/i;
-const WALL_BODY = /_cf_chl_opt|id="challenge-(?:form|running|stage|error-text)"|cf-turnstile|cf-browser-verification/i;
+const WALL_BODY = /_cf_chl_opt|id="challenge-(?:form|running|stage|error-text)"|cf-browser-verification/i;
 export const WALL_WAIT_MS = 3000;
 export const WALL_CHECKS = 5;
 
@@ -120,8 +120,14 @@ function itviecCards(html) {
       const anchorAt = heading.index + heading[0].length + anchor.index;
       title = toText(innerOfElementAt(inner, anchorAt));
     }
-    const companyMatch = /<a\b[^>]*\bhref="(\/companies\/[^"]*)"[^>]*>/i.exec(inner);
-    const company = companyMatch ? toText(innerOfElementAt(inner, companyMatch.index)) : null;
+    let company = null;
+    for (const companyMatch of inner.matchAll(/<a\b[^>]*\bhref="\/companies\/[^"]*"[^>]*>/gi)) {
+      const text = toText(innerOfElementAt(inner, companyMatch.index));
+      if (text) {
+        company = text;
+        break;
+      }
+    }
     const modeMatch = /<div\b[^>]*class="text-rich-grey flex-shrink-0"[^>]*>/i.exec(inner);
     const mode = modeMatch ? toText(innerOfElementAt(inner, modeMatch.index)) : '';
     const locationMatch = /<div\b[^>]*\bclass="[^"]*text-truncate[^"]*"[^>]*\btitle="([^"]+)"[^>]*>/i.exec(inner);
