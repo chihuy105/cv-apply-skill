@@ -525,6 +525,21 @@ test('CLI board commands add, list, take a Lever region, and remove', (t) => {
   assert.deepEqual(listed, []);
 });
 
+test('CLI source commands show terms and reject source selection on Chrome planning', (t) => {
+  const home = join(makeTmp(t), 'home');
+  runCli(home, ['init']);
+  const enabled = runCli(home, ['source', 'on', 'itviec']);
+  assert.equal(enabled.status, 0);
+  const listed = runCli(home, ['source', 'list']);
+  assert.equal(listed.status, 0);
+  const sources = JSON.parse(listed.stdout);
+  assert.equal(sources[0].on, true);
+  assert.equal(sources[0].termsUrl, 'https://itviec.com/blog/terms-conditions-vn/');
+  const rejected = runCli(home, ['discover', 'plan', '--source', 'itviec']);
+  assert.equal(rejected.status, 2);
+  assert.ok(JSON.parse(rejected.stderr).error.includes('--source applies only to the agent-browser discover command'));
+});
+
 test('CLI unknown command exits 2 with usage error', (t) => {
   const tmp = makeTmp(t);
   const home = join(tmp, 'home');

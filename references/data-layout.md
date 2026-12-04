@@ -8,7 +8,7 @@ Only the CLI writes the JSON files: it takes the `.lock` folder for each change 
 ## Layout
 
     ~/.cv-apply/
-      config.json         settings: cap, scoring thresholds, blocklist, job boards, connector and browser state
+      config.json         settings: cap, scoring thresholds, blocklist, job boards, optional sources, connector and browser state
       profiles.json       one search profile per category CV
       jobs.json           every job seen (written by discovery and job add)
       applications.json   every application made (written by applying)
@@ -34,6 +34,7 @@ A change that breaks a format raises the version and ships a migration.
   "scoring": { "autoSubmitMin": 75, "potentialMin": 50 },
   "companyBlocklist": [],
   "boards": [],
+      "sources": {},
   "connector": { "verifiedAt": null, "cvCount": null },
   "browser": { "session": "cv-apply", "profileDir": "browser-profile", "signedInAt": null, "agentBrowserVersion": null }
 }
@@ -43,6 +44,7 @@ A change that breaks a format raises the version and ships a migration.
 - `scoring`: a job scoring at or above `autoSubmitMin` can be auto-submitted, from `potentialMin` up to it is marked potential, and below it is hidden but searchable.
 - `companyBlocklist`: company names as the user typed them; matching ignores case, extra spaces and Unicode width.
 - `boards`: company job boards discovery reads after LinkedIn, each `{ "source": "greenhouse", "board": "acme", "company": "Acme", "addedAt": "<time>" }` with `source` one of `greenhouse`, `lever` or `ashby`; `board` is the company part of the board's link, in lower case for Greenhouse and Ashby and as the link writes it for Lever, whose board names are case-sensitive; `company` is the name the user gave, used on every job from that board. A Lever board on `jobs.eu.lever.co` also has `"region": "eu"`; no `region` means Lever's US job boards. At most 30. A file written before this field existed reads a missing `boards` as empty.
+- `sources`: opt-in Vietnamese job sources, with enabled entries such as `{ "itviec": { "enabledAt": "<time>" } }`; a missing key means that source is off.
 - `connector`: the last successful `list_cvs` call and how many CVs it returned.
 - `browser`: the agent-browser session name, the profile folder relative to the data folder, and when the session last passed the guard twice.
 
@@ -86,7 +88,7 @@ A change that breaks a format raises the version and ships a migration.
 
 ## jobs.json
 
-Written by discovery and by `job add`; one entry per job, keyed `<source>:<sourceId>`: `linkedin:<LinkedIn job id>`; `greenhouse:<job number>` (`greenhouse:eu-<job number>` on Greenhouse's EU job boards), `lever:<posting id>` or `ashby:<posting id>` for a job on a company's Greenhouse, Lever or Ashby job board; or `manual:<20 hex characters>` for a job added by hand from another site's link or from a pasted description.
+Written by discovery and by `job add`; one entry per job, keyed `<source>:<sourceId>`: `linkedin:<LinkedIn job id>`; `greenhouse:<job number>` (`greenhouse:eu-<job number>` on Greenhouse's EU job boards), `lever:<posting id>` or `ashby:<posting id>` for a job on a company's Greenhouse, Lever or Ashby job board; `itviec:<20 hex characters>` or `topdev:<number>` for jobs from those sites; or `manual:<20 hex characters>` for a job added by hand from another site's link or from a pasted description.
 
 ```json
 {
@@ -122,7 +124,7 @@ Written by discovery and by `job add`; one entry per job, keyed `<source>:<sourc
 }
 ```
 
-- `id`: the same `<source>:<sourceId>` key; `source`: where the job came from (`linkedin`, `greenhouse`, `lever`, `ashby` or `manual`); `sourceId`: LinkedIn's own job id, Greenhouse's job number (with an `eu-` prefix on Greenhouse's EU job boards), Lever's or Ashby's posting id in lower case, or for `manual` the first 20 hex characters of a SHA-256 hash of the link (with `utm_*`, `gclid`, `fbclid` and `msclkid` removed, the other parameters sorted, and the `#` part kept only when it starts with `#/` or `#!`) or, for a pasted description without a link, of the company, title, location and description.
+- `id`: the same `<source>:<sourceId>` key; `source`: where the job came from (`linkedin`, `greenhouse`, `lever`, `ashby`, `itviec`, `topdev` or `manual`); `sourceId`: LinkedIn's own job id, Greenhouse's job number (with an `eu-` prefix on Greenhouse's EU job boards), Lever's or Ashby's posting id in lower case, the first 20 hex characters of a SHA-256 hash of the ITviec job's link name, the number at the end of a TopDev job link, or for `manual` the first 20 hex characters of a SHA-256 hash of the link (with `utm_*`, `gclid`, `fbclid` and `msclkid` removed, the other parameters sorted, and the `#` part kept only when it starts with `#/` or `#!`) or, for a pasted description without a link, of the company, title, location and description.
 - `url`: the job's link; null for a pasted description without a link. A Greenhouse, Lever or Ashby job board link is stored rebuilt from the board name and job id, without extra parameters.
 - `board`: only on `greenhouse`, `lever` and `ashby` jobs; the company's job board name as it appears in the link (`acme` in `jobs.lever.co/acme/<id>`), or null when the link did not name it (a company careers page with `gh_jid`), filled in when a later link names it. A job board link added by hand before cv-apply recognised these boards stays under `manual`. Jobs read from a listed board carry that board's name in lower case.
 - `profileIds`: the search profiles whose discovery runs found the job (for a company job board, the profiles whose keyword matched its title); empty for a job added by hand until discovery finds it.
@@ -194,3 +196,4 @@ Written by discovery and by `job add`; one entry per job, keyed `<source>:<sourc
 
 Each run writes `<UTC timestamp>.json` with the counts and outcomes, and `<UTC timestamp>.md` with the same summary in plain sentences.
 Each summary lists every job source the run read under `sources`, with its status (`ok`, `blocked`, `skipped` or `error`) and its counts; `references/discovery.md`, section "Run summary", lists every field.
+Unrecognised ITviec and TopDev pages can also save bounded link evidence under `runs/fallback/<run>-<source>-<n>.json` for a grounded skill reading.
