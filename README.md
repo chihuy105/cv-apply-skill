@@ -16,6 +16,7 @@ You talk to it in plain words; you never need to type a terminal command.
 - For each profile you choose whether cv-apply generates the CV PDF from CVBuilderKit or uses a PDF you upload.
 - Say "find jobs" and cv-apply reads LinkedIn job search results for each profile, read-only, and keeps every job it finds in a local file.
 - You can opt in to ITviec and TopDev keyword searches, read through agent-browser.
+- When ITviec asks you to confirm you are human, cv-apply opens a browser window, you finish the check yourself and say continue, and it reads ITviec again; it never solves the check for you.
 - You can also list companies whose public Greenhouse, Lever or Ashby job board each run checks; jobs whose title has one of your keywords are kept.
 - Paste a job link or a job description and cv-apply adds that one job to the same local list, without opening the link.
 - Everything is stored as local JSON files on your machine.

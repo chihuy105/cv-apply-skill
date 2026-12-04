@@ -10,10 +10,13 @@ import {
   ROBOTS_RETRY_MS,
   WALL_CHECKS,
   WALL_WAIT_MS,
+  ITVIEC_CHECK_URL,
   applyFallback,
   detectWall,
+  finishCheckWindow,
   looksLikeCheck,
   newSearchEntry,
+  openCheckWindow,
   parseEvidence,
   parseItviecSearch,
   parseTopdevSearch,
@@ -22,6 +25,7 @@ import {
 } from '../scripts/lib/vn-boards.mjs';
 
 const itviec = readFileSync(new URL('./fixtures/itviec-search.html', import.meta.url), 'utf8');
+const itviecChallenge = readFileSync(new URL('./fixtures/itviec-challenge.html', import.meta.url), 'utf8');
 const itviecEmpty = readFileSync(new URL('./fixtures/itviec-empty.html', import.meta.url), 'utf8');
 const topdev = readFileSync(new URL('./fixtures/topdev-search.html', import.meta.url), 'utf8');
 const topdevEmpty = readFileSync(new URL('./fixtures/topdev-empty.html', import.meta.url), 'utf8');
@@ -194,6 +198,83 @@ test('readVnSource blocks walls, checks final URL robots and writes bounded fall
   assert.equal(wrongSearch.calls.some(([name]) => name === 'evaluate'), false);
 });
 
+test('readVnSource marks only ITviec human checks for the user', async (t) => {
+  const home = makeTmp(t);
+  const fetchImpl = fetchFor().fetchImpl;
+  const challenged = fakeBrowser(() => ({ url: 'https://itviec.com/it-jobs/java', title: 'Just a moment...', html: itviecChallenge }));
+  const summary = { searches: [] };
+  const result = await readVnSource({ source: 'itviec', profiles, summary, found: [], browser: challenged, browserReady: true, fetchImpl, sleep: async () => {}, home, runBase: '20261204T120000Z' });
+  assert.equal(result.status, 'blocked');
+  assert.equal(summary.searches[0].status, 'blocked');
+  assert.equal(summary.searches[0].userCheck, true);
+  assert.equal(summary.searches[1].status, 'skipped');
+  assert.equal(summary.searches[1].userCheck, false);
+  const redirectedSummary = { searches: [] };
+  const redirected = fakeBrowser(() => ({ url: 'https://example.com/', title: 'Just a moment...', html: itviecChallenge }));
+  const redirectedResult = await readVnSource({ source: 'itviec', profiles: profiles.slice(0, 1), summary: redirectedSummary, found: [], browser: redirected, browserReady: true, fetchImpl, sleep: async () => {}, home, runBase: '20261204T120000Z' });
+  assert.equal(redirectedResult.status, 'blocked');
+  assert.equal(redirectedSummary.searches[0].userCheck, false);
+  const topdevSummary = { searches: [] };
+  const topdevBrowser = fakeBrowser(() => ({ url: 'https://topdev.vn/jobs/search?keyword=Java', title: 'Just a moment...', html: itviecChallenge }));
+  const topdevResult = await readVnSource({ source: 'topdev', profiles: profiles.slice(0, 1), summary: topdevSummary, found: [], browser: topdevBrowser, browserReady: true, fetchImpl: fetchFor().fetchImpl, sleep: async () => {}, home, runBase: '20261204T120000Z' });
+  assert.equal(topdevResult.status, 'blocked');
+  assert.equal(topdevSummary.searches[0].userCheck, false);
+  for (const browser of [challenged, redirected, topdevBrowser]) {
+    assert.ok(browser.calls.every(([name]) => ['open', 'wait', 'close', 'url', 'title', 'bodyHtml'].includes(name)));
+  }
+});
+
+test('manual ITviec check windows open, recheck and close without browser interaction', async () => {
+  const calls = [];
+  const browser = {
+    close() { calls.push(['close']); },
+    async open(url) { calls.push(['open', url]); },
+  };
+  const opened = await openCheckWindow({ source: 'itviec', browser });
+  assert.deepEqual(calls, [['close'], ['open', ITVIEC_CHECK_URL]]);
+  assert.equal(opened.opened, ITVIEC_CHECK_URL);
+  const failedCalls = [];
+  await assert.rejects(openCheckWindow({ source: 'itviec', browser: {
+    close() { failedCalls.push(['close']); },
+    async open(url) { failedCalls.push(['open', url]); throw new Error('missing binary'); },
+  } }), /could not open the ITviec window/);
+  assert.deepEqual(failedCalls, [['close'], ['open', ITVIEC_CHECK_URL], ['close']]);
+  const unsupportedCalls = [];
+  await assert.rejects(openCheckWindow({ source: 'topdev', browser: { async open(url) { unsupportedCalls.push(['open', url]); } } }), /Only ITviec/);
+  assert.deepEqual(unsupportedCalls, []);
+  const challengeCalls = [];
+  const challengeResult = await finishCheckWindow({ source: 'itviec', browser: {
+    url() { challengeCalls.push(['url']); return ITVIEC_CHECK_URL; },
+    title() { challengeCalls.push(['title']); return 'Just a moment...'; },
+    bodyHtml() { challengeCalls.push(['bodyHtml']); return itviecChallenge; },
+    close() { challengeCalls.push(['close']); },
+  } });
+  assert.equal(challengeResult.cleared, false);
+  assert.match(challengeResult.reason, /check or block page/);
+  assert.deepEqual(challengeCalls.at(-1), ['close']);
+  const clearCalls = [];
+  const clearResult = await finishCheckWindow({ source: 'itviec', browser: {
+    url() { clearCalls.push(['url']); return 'https://itviec.com/it-jobs/java'; },
+    title() { clearCalls.push(['title']); return 'java Jobs in Viet Nam | ITviec'; },
+    bodyHtml() { clearCalls.push(['bodyHtml']); return itviec; },
+    close() { clearCalls.push(['close']); },
+  } });
+  assert.equal(clearResult.cleared, true);
+  assert.equal(clearResult.reason, null);
+  assert.deepEqual(clearCalls.at(-1), ['close']);
+  const unreadableCalls = [];
+  const unreadable = await finishCheckWindow({ source: 'itviec', browser: {
+    url() { unreadableCalls.push(['url']); throw new Error('session missing'); },
+    close() { unreadableCalls.push(['close']); },
+  } });
+  assert.equal(unreadable.cleared, false);
+  assert.match(unreadable.reason, /could not read the ITviec window/);
+  assert.deepEqual(unreadableCalls.at(-1), ['close']);
+  for (const browserCalls of [calls, failedCalls, unsupportedCalls, challengeCalls, clearCalls, unreadableCalls]) {
+    assert.ok(browserCalls.every(([name]) => ['open', 'wait', 'close', 'url', 'title', 'bodyHtml'].includes(name)));
+  }
+});
+
 test('readVnSource waits for an automatic check and blocks one that stays', async (t) => {
   const home = makeTmp(t);
   const profile = [{ id: 'p', search: { keywords: ['Java'] } }];
@@ -251,6 +332,7 @@ test('planFallback grounds jobs in evidence and applyFallback never closes unsee
   initHome(home);
   const runId = '20261204T120000Z';
   const entry = newSearchEntry('itviec', 'Java', ['mobile', 'systems'], 'https://itviec.com/it-jobs?query=Java');
+  assert.equal(entry.userCheck, false);
   entry.status = 'unrecognised';
   entry.evidenceFile = `runs/fallback/${runId}-itviec-1.json`;
   const evidence = { url: 'https://itviec.com/it-jobs/java', title: 'Search', links: [

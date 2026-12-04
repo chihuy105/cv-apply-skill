@@ -65,6 +65,37 @@ export function detectWall({ source, url, title, html }) {
   return null;
 }
 
+export const ITVIEC_CHECK_URL = 'https://itviec.com/it-jobs';
+
+function requireCheckSource(source) {
+  if (source !== 'itviec') throw new UserError('Only ITviec has a check the user can pass by hand; use source check itviec.');
+}
+
+export async function openCheckWindow({ source, browser }) {
+  requireCheckSource(source);
+  try { browser.close(); } catch {}
+  try {
+    await browser.open(ITVIEC_CHECK_URL);
+  } catch (error) {
+    try { browser.close(); } catch {}
+    throw new UserError(`cv-apply could not open the ITviec window: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  return { source, opened: ITVIEC_CHECK_URL, next: 'Ask the user to confirm they are human in the open ITviec window and say continue, then run source check itviec --done.' };
+}
+
+export async function finishCheckWindow({ source, browser }) {
+  requireCheckSource(source);
+  let reason = null;
+  try {
+    const url = browser.url();
+    reason = detectWall({ source, url, title: browser.title(), html: browser.bodyHtml() });
+  } catch (error) {
+    reason = `cv-apply could not read the ITviec window: ${error instanceof Error ? error.message : String(error)}`;
+  }
+  try { browser.close(); } catch {}
+  return { source, cleared: reason === null, reason };
+}
+
 function attr(tag, name) {
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const match = new RegExp(`\\b${escaped}="([^"]*)"`, 'i').exec(tag);
@@ -256,7 +287,7 @@ export function parseEvidence(text) {
 }
 
 export function newSearchEntry(source, keyword, profileIds, url) {
-  return { source, keyword, profileIds, url, finalUrl: null, status: 'skipped', total: null, cards: 0, complete: false, reason: null, evidenceFile: null, fallback: null };
+  return { source, keyword, profileIds, url, finalUrl: null, status: 'skipped', total: null, cards: 0, complete: false, reason: null, evidenceFile: null, fallback: null, userCheck: false };
 }
 
 export const ROBOTS_ATTEMPTS = 3;
@@ -344,6 +375,7 @@ export async function readVnSource({ source, profiles, summary, found, browser, 
         if (wall) {
           entry.status = 'blocked';
           entry.reason = wall;
+          entry.userCheck = source === 'itviec' && detectWall({ source, url: finalUrl, title: '', html: '' }) === null;
           for (const pending of entries.slice(index + 1)) { pending.status = 'skipped'; pending.reason = `cv-apply stopped reading ${label} after it showed a check or block page.`; }
           return { status: 'blocked', reason: wall };
         }

@@ -30,11 +30,11 @@ import { UserError, defaultDocument, initHome, readDocument } from '../scripts/l
 
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
 
-function runCli(home, args, input) {
+function runCli(home, args, input, extraEnv = {}) {
   return spawnSync(process.execPath, [cliPath, ...args], {
     encoding: 'utf8',
     input,
-    env: { ...process.env, CV_APPLY_HOME: home, CV_APPLY_AGENT_BROWSER: '/nonexistent/agent-browser' },
+    env: { ...process.env, CV_APPLY_HOME: home, CV_APPLY_AGENT_BROWSER: '/nonexistent/agent-browser', ...extraEnv },
   });
 }
 
@@ -538,6 +538,12 @@ test('CLI source commands show terms and reject source selection on Chrome plann
   const rejected = runCli(home, ['discover', 'plan', '--source', 'itviec']);
   assert.equal(rejected.status, 2);
   assert.ok(JSON.parse(rejected.stderr).error.includes('--source applies only to the agent-browser discover command'));
+  const unsupportedCheck = runCli(home, ['source', 'check', 'topdev']);
+  assert.equal(unsupportedCheck.status, 2);
+  assert.match(JSON.parse(unsupportedCheck.stderr).error, /Only ITviec/);
+  const unavailableBrowser = runCli(home, ['source', 'check', 'itviec'], undefined, { CV_APPLY_AGENT_BROWSER: '/definitely/missing/agent-browser' });
+  assert.equal(unavailableBrowser.status, 2);
+  assert.match(JSON.parse(unavailableBrowser.stderr).error, /could not open the ITviec window/);
 });
 
 test('CLI unknown command exits 2 with usage error', (t) => {

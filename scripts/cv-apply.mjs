@@ -26,7 +26,7 @@ import {
 } from './lib/settings.mjs';
 import { classifyLinkedInPage, hasSessionCookie } from './lib/linkedin-guard.mjs';
 import { createAgentBrowser, discover, withRunLock } from './lib/discover.mjs';
-import { VN_SOURCE_TERMS, applyFallback, planFallback } from './lib/vn-boards.mjs';
+import { VN_SOURCE_TERMS, applyFallback, finishCheckWindow, openCheckWindow, planFallback } from './lib/vn-boards.mjs';
 import { checkChromeSession, chromeScript, ingestChromeRun, planChromeRun, validateReadEntry } from './lib/chrome.mjs';
 import { addManualJob } from './lib/manual.mjs';
 import { parseSearchUrl } from './lib/search-url.mjs';
@@ -59,6 +59,7 @@ const USAGE = `Usage: cv-apply <command>
   board list
   source on <itviec|topdev>
   source off <itviec|topdev>
+  source check itviec [--done]
   source list`;
 
 function print(value) {
@@ -105,6 +106,7 @@ async function run(argv) {
       profile: { type: 'string', multiple: true },
       pages: { type: 'string' },
       source: { type: 'string', multiple: true },
+      done: { type: 'boolean' },
       headed: { type: 'boolean' },
       browser: { type: 'string' },
       company: { type: 'string' },
@@ -296,6 +298,17 @@ async function run(argv) {
           regulationUrl: VN_SOURCE_TERMS[entry.source].regulationUrl,
           checkedAt: VN_SOURCE_TERMS[entry.source].checkedAt,
         })));
+        return 0;
+      }
+      if (sub === 'check' && rest.length === 1) {
+        const config = readDocument(home, 'config');
+        const browser = createAgentBrowser({ bin: process.env.CV_APPLY_AGENT_BROWSER || 'agent-browser', session: config.browser.session, profileDir: join(home, config.browser.profileDir), headed: true });
+        if (values.done) {
+          const result = await withRunLock(home, () => finishCheckWindow({ source: rest[0], browser }));
+          print(result);
+          return result.cleared ? 0 : 3;
+        }
+        print(await withRunLock(home, () => openCheckWindow({ source: rest[0], browser })));
         return 0;
       }
       throw usage();
