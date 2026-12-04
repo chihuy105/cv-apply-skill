@@ -8,6 +8,8 @@
   "homepage": "https://github.com/chihuy105/cv-apply-skill",
   "repository": "https://github.com/chihuy105/cv-apply-skill",
   "license": "MIT",
+  "icon": "./.claude-plugin/icon.png",
+  "privacyPolicyUrl": "https://cvbuilderkit.com/privacy",
   "keywords": ["jobs", "linkedin", "cv", "cvbuilderkit"],
   "mcpServers": {
     "cvbuilderkit": {

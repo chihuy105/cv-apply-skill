@@ -44,7 +44,7 @@ CV matching, dashboards and applying come in the next releases.
 
 You need:
 
-- A [CVBuilderKit](https://cvbuilderkit.com) account with one CV per job category, typically 2 to 4.
+- A [CVBuilderKit](https://cvbuilderkit.com) account with one CV per job category, typically 2 to 4. No CV yet? Setup asks you to drag your CV file into the chat so CVBuilderKit can turn it into one, or to create one on cvbuilderkit.com.
 - One AI agent, signed in with your own account:
   - **Claude**: a paid Claude plan (Pro, Max, Ultra, Team or Enterprise) and the Claude desktop app ([Mac](https://claude.ai/claude-code/desktop-download?platform=mac), [Windows](https://claude.ai/claude-code/desktop-download?platform=win-x64)), where you use the **Code** tab. Claude Code in a terminal works too. Sign in with your Claude account, not an API key.
   - **Codex**: the Codex app, the Codex IDE extension or the Codex CLI, signed in.
