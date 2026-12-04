@@ -6,7 +6,7 @@ description: Find LinkedIn jobs and apply with your CVBuilderKit CVs. Use when t
 # cv-apply
 
 cv-apply searches LinkedIn for jobs that fit the user's CVBuilderKit CVs, with one search profile per category CV (for example Mobile, Full Stack, AI Engineer, Leader).
-This release ships setup, status, job discovery (LinkedIn, plus the public Greenhouse job boards of companies the user lists) and adding one job by hand.
+This release ships setup, status, job discovery (LinkedIn, plus the public Greenhouse, Lever and Ashby job boards of companies the user lists) and adding one job by hand.
 CV matching, dashboards and applying arrive in later releases; if the user asks for them, say so plainly.
 
 ## Which browser
@@ -67,7 +67,7 @@ Exit 1 is an unexpected error, or a discovery run in which a source failed: show
 | `profile remove <id>` / `profile list` | Removes one search profile / lists them. |
 | `pdf auto <id>` / `pdf own <id> <path>` | Per profile: let cv-apply generate the CV PDF from CVBuilderKit, or copy the user's own PDF. |
 | `blocklist add\|remove <company>...` / `blocklist list` | The shared list of companies never to apply to. |
-| `board add greenhouse <board> --company <name>` / `board remove greenhouse <board>` / `board list` | Company job boards every discovery run reads after LinkedIn; `<board>` is the company part of the board's link. |
+| `board add <greenhouse\|lever\|ashby> <board> --company <name> [--region us\|eu]` / `board remove <source> <board>` / `board list` | Company job boards every discovery run reads after LinkedIn; `<board>` is the company part of the board's link; `--region eu` only for a Lever board whose link is on `jobs.eu.lever.co`. |
 | `discover [--profile <id>]... [--pages <1-5>] [--headed]` | agent-browser path: reads LinkedIn job search results for every search profile (or the named ones), read-only, then reads the listed company job boards, saves the jobs to jobs.json and writes a run summary. |
 | `discover plan [--profile <id>]... [--pages <1-5>]` | Claude in Chrome path: prints the pages to read (`targets`), `planId`, `sessionUrl` and `readScript`; writes nothing. |
 | `discover ingest [--profile <id>]... [--pages <1-5>]` | Claude in Chrome path: reads the page results as JSON on stdin, checks them, saves the jobs to jobs.json and writes a run summary, like `discover`. |

@@ -30,7 +30,8 @@ const ATS_EXAMPLES = {
 };
 const FORM_SUFFIX = { lever: 'apply', ashby: 'application' };
 export const BOARD_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
-export const BOARD_SOURCES = ['greenhouse'];
+export const BOARD_SOURCES = ['greenhouse', 'lever', 'ashby'];
+export const BOARD_REGIONS = { lever: ['us', 'eu'] };
 const NUMERIC_ID = /^\d{1,20}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
