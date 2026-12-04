@@ -16,11 +16,11 @@ The sentence installs cv-apply together with its CVBuilderKit connection, so you
 
 - **Claude**, in the desktop app's **Code** tab or in Claude Code:
 
-  > Install cv-apply from https://github.com/chihuy105/cv-apply-skill by following the "Agent install steps" section of its README for Claude.
+  > Install cv-apply for Claude: read https://raw.githubusercontent.com/chihuy105/cv-apply-skill/main/README.md directly, without cloning anything, and follow its "Agent install steps".
 
 - **Codex**, in the Codex app, the Codex IDE extension or the Codex CLI:
 
-  > Install cv-apply from https://github.com/chihuy105/cv-apply-skill by following the "Agent install steps" section of its README for Codex.
+  > Install cv-apply for Codex: read https://raw.githubusercontent.com/chihuy105/cv-apply-skill/main/README.md directly, without cloning anything, and follow its "Agent install steps".
 
 cv-apply does not run in claude.ai chat in a web browser, in the Claude phone app or in Cowork, because it needs Node.js and Chrome on your own computer.
 Check "Before you start" first; the two sections after it walk through each app.
@@ -59,7 +59,7 @@ The steps below are written for a Mac or Windows computer.
 
 1. **Paste this sentence** into a new session in the Claude desktop app's **Code** tab, or in Claude Code:
 
-   > Install cv-apply from https://github.com/chihuy105/cv-apply-skill by following the "Agent install steps" section of its README for Claude.
+   > Install cv-apply for Claude: read https://raw.githubusercontent.com/chihuy105/cv-apply-skill/main/README.md directly, without cloning anything, and follow its "Agent install steps".
 
    Claude asks before it runs each command; read what it says and allow it.
 2. **Start a new session** when Claude says it is done, so Claude loads cv-apply, and say "set up cv-apply".
@@ -76,7 +76,7 @@ If Claude still does not know cv-apply in the new session, or the CVBuilderKit s
 
 1. **Paste this sentence** into a new session in the Codex app, the Codex IDE extension or the Codex CLI:
 
-   > Install cv-apply from https://github.com/chihuy105/cv-apply-skill by following the "Agent install steps" section of its README for Codex.
+   > Install cv-apply for Codex: read https://raw.githubusercontent.com/chihuy105/cv-apply-skill/main/README.md directly, without cloning anything, and follow its "Agent install steps".
 
    Codex asks you to approve commands that write outside the project folder, download from the internet or open your browser; read what it says and approve.
 2. **Sign in to CVBuilderKit when the browser opens.**
@@ -142,6 +142,7 @@ These are the steps the agent runs when you paste an install sentence; you can a
 Pasting the sentence again later runs the same steps and updates cv-apply.
 
 Agent: tell the user in one short sentence what each command does before you run it, and run only the commands below.
+Read this README from its web address; do not clone or download the repository just to read it.
 Never ask for, accept or use a CVBuilderKit API key; the user signs in to CVBuilderKit in the browser.
 
 First check Node.js: `node --version` must print v20 or newer; when it does not, ask the user to install the LTS version from https://nodejs.org and stop.
