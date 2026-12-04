@@ -106,7 +106,7 @@ Connect CVBuilderKit by hand once, then start a new session (on Codex, restart C
 
 Setup talks you through each step and asks one thing at a time:
 
-1. It checks that the CVBuilderKit connector works and can see your CVs; on Claude, this is where you sign in to CVBuilderKit the first time.
+1. It checks that the CVBuilderKit connector works, shows the titles of the CVs it can see and asks you to confirm they are in the right CVBuilderKit account; on Claude, this is where you sign in to CVBuilderKit the first time.
 2. It checks your LinkedIn sign-in. With Claude in Chrome it uses your own Chrome. Otherwise it opens a separate browser window: sign in to LinkedIn there yourself, once, and finish any security check yourself.
 3. It shows the LinkedIn warning and asks for the daily auto-submit cap. Keep it at 0 unless you accept the risk.
 4. For each category CV it asks you to run a LinkedIn job search in your everyday browser and paste the address bar link; it turns that into a search profile you confirm.
@@ -124,6 +124,7 @@ Say "cv-apply status" and look at what it lists as missing.
 | --- | --- |
 | `init` | cv-apply has not created its data folder yet. Say "set up cv-apply". |
 | `connector` | CVBuilderKit is not connected, not signed in, or not checked yet. Say "set up cv-apply" and sign in when it asks; if that does not work, follow "If the one paste does not work". |
+| Setup lists CVs that are not yours | Another CVBuilderKit account is still signed in; uninstalling cv-apply does not sign out of CVBuilderKit. Say no when setup asks, and it walks you through switching. To do it yourself: in Claude Code, type `/mcp`, choose the CVBuilderKit server and choose **Clear authentication**; in Codex, run `codex mcp logout <name>`, then `codex mcp login <name>`, with the name `codex mcp list` shows for `https://api.cvbuilderkit.com/mcp`; or revoke it on cvbuilderkit.com under your account menu, **AI connections**. If cvbuilderkit.com shows the wrong account in your browser, sign out there, then start a new session (on Codex, restart Codex), say "set up cv-apply" and sign in with the right account. |
 | `agent-browser` (separate window only) | The browser tool is not installed. Say "set up cv-apply" and agree to install it. |
 | `agent-browser-upgrade` (separate window only) | The browser tool is too old. Say "set up cv-apply" and agree to update it. |
 | `linkedin-sign-in` (separate window only) | The separate window is not signed in to LinkedIn. Say "set up cv-apply"; it reopens the window and you sign in yourself. |
@@ -143,6 +144,8 @@ Pasting the sentence again later runs the same steps and updates cv-apply.
 
 Agent: tell the user in one short sentence what each command does before you run it, and run only the commands below.
 Never ask for, accept or use a CVBuilderKit API key; the user signs in to CVBuilderKit in the browser.
+When the install or update finished, end with only the closing sentence for your agent below, word for word; do not list prerequisites, requirements or other notes, because setup checks them itself and helps a user who has no CV yet.
+When a step stopped early or the user still has to do something by hand, say that instead of the closing sentence.
 
 First check Node.js: `node --version` must print v20 or newer; when it does not, ask the user to install the LTS version from https://nodejs.org and stop.
 
