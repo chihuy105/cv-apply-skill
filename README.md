@@ -88,6 +88,7 @@ If Codex still does not find cv-apply after the restart, or the sign-in page nev
 
 Connect CVBuilderKit by hand once, then start a new session (on Codex, restart Codex) and paste the install sentence again.
 
+- **Claude Code, plugin by hand**: type `/plugin install cv-apply --marketplace chihuy105/cv-apply-skill` (Claude Code 2.1.275 or later) and choose **Install for you**, then start a new session and say "set up cv-apply". This brings the CVBuilderKit connection too, so you can skip the rest of this section.
 - **Claude**: open [claude.ai/customize/connectors](https://claude.ai/customize/connectors) (in the desktop app: **Customize**, then **Connectors**).
   Click **+ Add**, then **Add custom connector**.
   Name it `CVBuilderKit`, enter `https://api.cvbuilderkit.com/mcp` as the URL and click **Add**.
@@ -189,8 +190,8 @@ Then tell the user, in these words: "cv-apply is installed. Start a new session 
    - When a server there already uses `https://api.cvbuilderkit.com/mcp`, use its name as `<name>` and skip step 3.
    - Otherwise use `cvbuilderkit` as `<name>`; when that name is already taken by a server with a different address, use `cvbuilderkit-cv-apply` instead.
    - When the `codex` command is not available (common in the Codex app), skip steps 2 to 4 and ask the user to connect CVBuilderKit in Settings, as "If the one paste does not work" in this README describes for Codex.
-3. Add the server: `codex mcp add <name> --url https://api.cvbuilderkit.com/mcp`
-4. Sign in. Tell the user: "A CVBuilderKit sign-in page will open in your browser; sign in there." Then run `codex mcp login <name>` and let it run for up to 5 minutes while the user signs in. When it times out or fails, ask the user whether to try again.
+3. Add the server and sign in. Tell the user: "A CVBuilderKit sign-in page will open in your browser; sign in there." Then run `codex mcp add <name> --url https://api.cvbuilderkit.com/mcp`; Codex adds the server and starts the sign-in at once, so let it run for up to 5 minutes while the user signs in.
+4. Check the sign-in. Run `codex mcp list` again. When the `Auth` column for `<name>` no longer says `Not logged in`, go on to step 5. Otherwise tell the user the sign-in page will open again, run `codex mcp login <name>` and let it run for up to 5 minutes. When it times out or fails, ask the user whether to try again.
 5. Tell the user, in these words: "cv-apply is installed. Restart Codex, then say "set up cv-apply"."
 
 ### Connection and API keys
