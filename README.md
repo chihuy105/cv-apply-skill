@@ -198,8 +198,13 @@ Then tell the user, in these words: "cv-apply is installed. Start a new session 
 
 ### Codex
 
-1. Download or update the skill:
-   - When the folder `$HOME/.agents/skills/cv-apply` exists: `git -C "$HOME/.agents/skills/cv-apply" pull`
+1. Download or update the skill. Find out whether it is already downloaded with this one command; it always succeeds, and printing nothing only means the folder is absent, not that anything failed:
+
+   ```sh
+   test -d "$HOME/.agents/skills/cv-apply" && echo skills-folder; true
+   ```
+
+   - When it prints `skills-folder`: `git -C "$HOME/.agents/skills/cv-apply" pull`
    - Otherwise: `git clone https://github.com/chihuy105/cv-apply-skill.git "$HOME/.agents/skills/cv-apply"`
 2. Pick the CVBuilderKit server name. Run `codex mcp list`.
    - When a server there already uses `https://api.cvbuilderkit.com/mcp`, use its name as `<name>` and skip step 3.
