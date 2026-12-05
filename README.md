@@ -78,7 +78,7 @@ If Claude still does not know cv-apply in the new session, or the CVBuilderKit s
 
    > Install cv-apply for Codex: read https://raw.githubusercontent.com/chihuy105/cv-apply-skill/main/README.md directly and follow its "Agent install steps".
 
-   Codex asks you to approve commands that write outside the project folder, download from the internet or open your browser; read what it says and approve.
+   Codex asks you to approve commands that write outside the project folder, download from the internet or open your browser; read what it says and approve. If it says instead that it cannot write to `~/.agents/skills`, see "If something goes wrong" below.
 2. **Sign in to CVBuilderKit when the browser opens.**
    Codex opens the sign-in page while it installs.
 3. **Restart Codex** when it says it is done, and say "set up cv-apply".
@@ -125,6 +125,7 @@ Say "cv-apply status" and look at what it lists as missing.
 | `init` | cv-apply has not created its data folder yet. Say "set up cv-apply". |
 | `connector` | CVBuilderKit is not connected, not signed in, or not checked yet. Say "set up cv-apply" and sign in when it asks; if that does not work, follow "If the one paste does not work". |
 | Setup lists CVs that are not yours | Another CVBuilderKit account is still signed in; uninstalling cv-apply does not sign out of CVBuilderKit (see "Uninstall" below). Say no when setup asks, and it walks you through switching. To do it yourself: in Claude Code, type `/mcp`, choose the CVBuilderKit server and choose **Clear authentication**; in Codex, run `codex mcp logout <name>`, then `codex mcp login <name>`, with the name `codex mcp list` shows for `https://api.cvbuilderkit.com/mcp`; or revoke it on cvbuilderkit.com under your account menu, **AI connections**. If cvbuilderkit.com shows the wrong account in your browser, sign out there, then start a new session (on Codex, restart Codex), say "set up cv-apply" and sign in with the right account. |
+| Codex says it cannot write to `~/.agents/skills` (Operation not permitted) | Codex is in a mode that does not ask before writing outside the project folder, so nothing was installed. In the Codex CLI, start Codex again with `codex -a on-request`; in any Codex you can also type `/permissions` and choose **Ask for approval**. Then paste the install sentence again. |
 | `agent-browser` (separate window only) | The browser tool is not installed. Say "set up cv-apply" and agree to install it. |
 | `agent-browser-upgrade` (separate window only) | The browser tool is too old. Say "set up cv-apply" and agree to update it. |
 | `linkedin-sign-in` (separate window only) | The separate window is not signed in to LinkedIn. Say "set up cv-apply"; it reopens the window and you sign in yourself. |
@@ -231,6 +232,7 @@ Then tell the user, in these words: "cv-apply is installed. Start a new session 
      Tell the user you will replace it with a fresh download, then run this one command; it removes the old copy only after the new download succeeded, and it does not touch cv-apply's data in `~/.cv-apply`:
      `rm -rf "$HOME/.agents/cv-apply-update" && git clone https://github.com/chihuy105/cv-apply-skill.git "$HOME/.agents/cv-apply-update" && rm -rf "$HOME/.agents/skills/cv-apply" && mv "$HOME/.agents/cv-apply-update" "$HOME/.agents/skills/cv-apply"`
    - When it prints nothing: `git clone https://github.com/chihuy105/cv-apply-skill.git "$HOME/.agents/skills/cv-apply"`
+   - When a download or update command fails with `Operation not permitted`, stop and run none of the later steps. Tell the user nothing was installed because this Codex session does not ask before writing outside the project folder; in the Codex CLI they start Codex again with `codex -a on-request`, or in any Codex they type `/permissions` and choose **Ask for approval**, then paste the install sentence again.
 2. Pick the CVBuilderKit server name. Run `codex mcp list`.
    - When a server there already uses `https://api.cvbuilderkit.com/mcp`, use its name as `<name>` and skip step 3.
    - Otherwise use `cvbuilderkit` as `<name>`; when that name is already taken by a server with a different address, use `cvbuilderkit-cv-apply` instead.
