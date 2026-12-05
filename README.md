@@ -153,6 +153,15 @@ First check Node.js: `node --version` must print v20 or newer; when it does not,
 ### Claude
 
 cv-apply installs on Claude as a Claude Code plugin that brings the skill and the CVBuilderKit connection together.
+Find out which case below applies with this one command; it always succeeds, and a line it does not print only means that check is false, not that anything failed:
+
+```sh
+grep -qs '"cv-apply@cv-apply-skill"' ~/.claude/plugins/installed_plugins.json && echo plugin-installed; test -d ~/.claude/skills/cv-apply && echo skills-folder; command -v claude >/dev/null && echo claude-command; true
+```
+
+`plugin-installed` means case 1, where `claude-command` also tells you whether the `claude` command is available; otherwise `skills-folder` means case 2, `claude-command` means case 3, and neither means case 4.
+Do not run separate checks of your own for these cases.
+
 Use the first case that applies, and only that one:
 
 1. **Already installed as a plugin**: the file `~/.claude/plugins/installed_plugins.json` contains `"cv-apply@cv-apply-skill"`.
