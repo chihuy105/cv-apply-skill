@@ -153,6 +153,15 @@ First check Node.js: `node --version` must print v20 or newer; when it does not,
 ### Claude
 
 cv-apply installs on Claude as a Claude Code plugin that brings the skill and the CVBuilderKit connection together.
+Find out which case below applies with this one command; it always succeeds, and a line it does not print only means that check is false, not that anything failed:
+
+```sh
+grep -qs '"cv-apply@cv-apply-skill"' ~/.claude/plugins/installed_plugins.json && echo plugin-installed; test -d ~/.claude/skills/cv-apply && echo skills-folder; command -v claude >/dev/null && echo claude-command; true
+```
+
+`plugin-installed` means case 1, where `claude-command` also tells you whether the `claude` command is available; otherwise `skills-folder` means case 2, `claude-command` means case 3, and neither means case 4.
+Do not run separate checks of your own for these cases.
+
 Use the first case that applies, and only that one:
 
 1. **Already installed as a plugin**: the file `~/.claude/plugins/installed_plugins.json` contains `"cv-apply@cv-apply-skill"`.
@@ -189,8 +198,13 @@ Then tell the user, in these words: "cv-apply is installed. Start a new session 
 
 ### Codex
 
-1. Download or update the skill:
-   - When the folder `$HOME/.agents/skills/cv-apply` exists: `git -C "$HOME/.agents/skills/cv-apply" pull`
+1. Download or update the skill. Find out whether it is already downloaded with this one command; it always succeeds, and printing nothing only means the folder is absent, not that anything failed:
+
+   ```sh
+   test -d "$HOME/.agents/skills/cv-apply" && echo skills-folder; true
+   ```
+
+   - When it prints `skills-folder`: `git -C "$HOME/.agents/skills/cv-apply" pull`
    - Otherwise: `git clone https://github.com/chihuy105/cv-apply-skill.git "$HOME/.agents/skills/cv-apply"`
 2. Pick the CVBuilderKit server name. Run `codex mcp list`.
    - When a server there already uses `https://api.cvbuilderkit.com/mcp`, use its name as `<name>` and skip step 3.
