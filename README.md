@@ -16,11 +16,11 @@ The sentence installs cv-apply together with its CVBuilderKit connection, so you
 
 - **Claude**, in the desktop app's **Code** tab or in Claude Code:
 
-  > Install cv-apply for Claude: read https://raw.githubusercontent.com/chihuy105/cv-apply-skill/main/README.md directly, without cloning anything, and follow its "Agent install steps".
+  > Install cv-apply for Claude: read https://raw.githubusercontent.com/chihuy105/cv-apply-skill/main/README.md directly and follow its "Agent install steps".
 
 - **Codex**, in the Codex app, the Codex IDE extension or the Codex CLI:
 
-  > Install cv-apply for Codex: read https://raw.githubusercontent.com/chihuy105/cv-apply-skill/main/README.md directly, without cloning anything, and follow its "Agent install steps".
+  > Install cv-apply for Codex: read https://raw.githubusercontent.com/chihuy105/cv-apply-skill/main/README.md directly and follow its "Agent install steps".
 
 cv-apply does not run in claude.ai chat in a web browser, in the Claude phone app or in Cowork, because it needs Node.js and Chrome on your own computer.
 Check "Before you start" first; the two sections after it walk through each app.
@@ -59,7 +59,7 @@ The steps below are written for a Mac or Windows computer.
 
 1. **Paste this sentence** into a new session in the Claude desktop app's **Code** tab, or in Claude Code:
 
-   > Install cv-apply for Claude: read https://raw.githubusercontent.com/chihuy105/cv-apply-skill/main/README.md directly, without cloning anything, and follow its "Agent install steps".
+   > Install cv-apply for Claude: read https://raw.githubusercontent.com/chihuy105/cv-apply-skill/main/README.md directly and follow its "Agent install steps".
 
    Claude asks before it runs each command; read what it says and allow it.
 2. **Start a new session** when Claude says it is done, so Claude loads cv-apply, and say "set up cv-apply".
@@ -76,7 +76,7 @@ If Claude still does not know cv-apply in the new session, or the CVBuilderKit s
 
 1. **Paste this sentence** into a new session in the Codex app, the Codex IDE extension or the Codex CLI:
 
-   > Install cv-apply for Codex: read https://raw.githubusercontent.com/chihuy105/cv-apply-skill/main/README.md directly, without cloning anything, and follow its "Agent install steps".
+   > Install cv-apply for Codex: read https://raw.githubusercontent.com/chihuy105/cv-apply-skill/main/README.md directly and follow its "Agent install steps".
 
    Codex asks you to approve commands that write outside the project folder, download from the internet or open your browser; read what it says and approve.
 2. **Sign in to CVBuilderKit when the browser opens.**
@@ -124,7 +124,7 @@ Say "cv-apply status" and look at what it lists as missing.
 | --- | --- |
 | `init` | cv-apply has not created its data folder yet. Say "set up cv-apply". |
 | `connector` | CVBuilderKit is not connected, not signed in, or not checked yet. Say "set up cv-apply" and sign in when it asks; if that does not work, follow "If the one paste does not work". |
-| Setup lists CVs that are not yours | Another CVBuilderKit account is still signed in; uninstalling cv-apply does not sign out of CVBuilderKit. Say no when setup asks, and it walks you through switching. To do it yourself: in Claude Code, type `/mcp`, choose the CVBuilderKit server and choose **Clear authentication**; in Codex, run `codex mcp logout <name>`, then `codex mcp login <name>`, with the name `codex mcp list` shows for `https://api.cvbuilderkit.com/mcp`; or revoke it on cvbuilderkit.com under your account menu, **AI connections**. If cvbuilderkit.com shows the wrong account in your browser, sign out there, then start a new session (on Codex, restart Codex), say "set up cv-apply" and sign in with the right account. |
+| Setup lists CVs that are not yours | Another CVBuilderKit account is still signed in; uninstalling cv-apply does not sign out of CVBuilderKit (see "Uninstall" below). Say no when setup asks, and it walks you through switching. To do it yourself: in Claude Code, type `/mcp`, choose the CVBuilderKit server and choose **Clear authentication**; in Codex, run `codex mcp logout <name>`, then `codex mcp login <name>`, with the name `codex mcp list` shows for `https://api.cvbuilderkit.com/mcp`; or revoke it on cvbuilderkit.com under your account menu, **AI connections**. If cvbuilderkit.com shows the wrong account in your browser, sign out there, then start a new session (on Codex, restart Codex), say "set up cv-apply" and sign in with the right account. |
 | `agent-browser` (separate window only) | The browser tool is not installed. Say "set up cv-apply" and agree to install it. |
 | `agent-browser-upgrade` (separate window only) | The browser tool is too old. Say "set up cv-apply" and agree to update it. |
 | `linkedin-sign-in` (separate window only) | The separate window is not signed in to LinkedIn. Say "set up cv-apply"; it reopens the window and you sign in yourself. |
@@ -137,6 +137,19 @@ Say "cv-apply status" and look at what it lists as missing.
 | "Claude in Chrome is not connected" | Install the Claude extension in Chrome and sign in, then type `/chrome` in Claude Code, or continue with the separate window. |
 | The agent does not know cv-apply | Start a new session; on Codex, restart Codex. |
 
+## Uninstall
+
+Your jobs and settings in `~/.cv-apply` stay until you delete that folder yourself; it also holds the LinkedIn sign-in of cv-apply's separate browser window.
+
+- **Claude Code**: first type `/mcp`, choose the CVBuilderKit server and choose **Clear authentication**; do this before uninstalling, because the server leaves the `/mcp` list together with cv-apply.
+  Then type `/plugin`, open the **Installed** tab, choose `cv-apply` and pick **Uninstall**, or run `claude plugin uninstall cv-apply@cv-apply-skill` and then `claude plugin marketplace remove cv-apply-skill`.
+  When cv-apply was downloaded into `~/.claude/skills/cv-apply` instead, delete that folder.
+  When you added the connector by hand with `claude mcp add`, run `claude mcp remove cvbuilderkit`; when you added it in claude.ai under **Customize**, **Connectors**, remove it there.
+- **Codex**: run `codex mcp list` and take the name it shows for `https://api.cvbuilderkit.com/mcp`, run `codex mcp logout <name>` and then `codex mcp remove <name>`, and delete the folder `~/.agents/skills/cv-apply`.
+  In the Codex app without the `codex` command, remove the server under **Settings**, **MCP servers**.
+- **Both**: on [cvbuilderkit.com](https://cvbuilderkit.com), open your account menu, then **AI connections**, and click **Revoke** for each agent you no longer use; `codex mcp logout` leaves that connection live.
+- agent-browser, which setup installs on Codex, stays installed; remove it with `npm uninstall -g agent-browser`, or with `brew uninstall agent-browser` when it came from Homebrew.
+
 ## Agent install steps
 
 These are the steps the agent runs when you paste an install sentence; you can also run them yourself in a terminal.
@@ -144,6 +157,7 @@ Pasting the sentence again later runs the same steps and updates cv-apply.
 
 Agent: tell the user in one short sentence what each command does before you run it, and run only the commands below.
 Read this README from its web address; do not clone or download the repository just to read it.
+The `git clone` commands in the steps below are part of the install; run them when their case applies.
 Never ask for, accept or use a CVBuilderKit API key; the user signs in to CVBuilderKit in the browser.
 When the install or update finished, end with only the closing sentence for your agent below, word for word; do not list prerequisites, requirements or other notes, because setup checks them itself and helps a user who has no CV yet.
 When a step stopped early or the user still has to do something by hand, say that instead of the closing sentence.
@@ -156,10 +170,10 @@ cv-apply installs on Claude as a Claude Code plugin that brings the skill and th
 Find out which case below applies with this one command; it always succeeds, and a line it does not print only means that check is false, not that anything failed:
 
 ```sh
-grep -qs '"cv-apply@cv-apply-skill"' ~/.claude/plugins/installed_plugins.json && echo plugin-installed; test -d ~/.claude/skills/cv-apply && echo skills-folder; command -v claude >/dev/null && echo claude-command; true
+grep -qs '"cv-apply@cv-apply-skill"' ~/.claude/plugins/installed_plugins.json && echo plugin-installed; test -d ~/.claude/skills/cv-apply && echo skills-folder; test -d ~/.claude/skills/cv-apply/.git && echo git-checkout; command -v claude >/dev/null && echo claude-command; true
 ```
 
-`plugin-installed` means case 1, where `claude-command` also tells you whether the `claude` command is available; otherwise `skills-folder` means case 2, `claude-command` means case 3, and neither means case 4.
+`plugin-installed` means case 1, where `claude-command` also tells you whether the `claude` command is available; otherwise `skills-folder` means case 2, where `git-checkout` tells you whether that folder has git; otherwise `claude-command` means case 3, and neither means case 4.
 Do not run separate checks of your own for these cases.
 
 Use the first case that applies, and only that one:
@@ -173,10 +187,18 @@ Use the first case that applies, and only that one:
    ```
 
    When the `claude` command is not available, ask the user to type `/plugin`, open the **Installed** tab, choose `cv-apply` and pick **Update now**.
-2. **Installed earlier by download**: the folder `~/.claude/skills/cv-apply` exists. Update it:
+2. **Installed earlier by download**: the folder `~/.claude/skills/cv-apply` exists.
+   When the command also printed `git-checkout`, update it:
 
    ```sh
    git -C ~/.claude/skills/cv-apply pull
+   ```
+
+   When it did not print `git-checkout`, the folder was copied without git and cannot update itself.
+   Tell the user you will replace it with a fresh download, then run this one command; it removes the old copy only after the new download succeeded, and it does not touch cv-apply's data in `~/.cv-apply`:
+
+   ```sh
+   rm -rf ~/.claude/cv-apply-update && git clone https://github.com/chihuy105/cv-apply-skill.git ~/.claude/cv-apply-update && rm -rf ~/.claude/skills/cv-apply && mv ~/.claude/cv-apply-update ~/.claude/skills/cv-apply
    ```
 
    After this update the folder also brings the CVBuilderKit connection; do not install the plugin as well, so cv-apply loads only once.
@@ -198,14 +220,17 @@ Then tell the user, in these words: "cv-apply is installed. Start a new session 
 
 ### Codex
 
-1. Download or update the skill. Find out whether it is already downloaded with this one command; it always succeeds, and printing nothing only means the folder is absent, not that anything failed:
+1. Download or update the skill. Find out whether it is already downloaded with this one command; it always succeeds, and a line it does not print only means that check is false, not that anything failed:
 
    ```sh
-   test -d "$HOME/.agents/skills/cv-apply" && echo skills-folder; true
+   test -d "$HOME/.agents/skills/cv-apply" && echo skills-folder; test -d "$HOME/.agents/skills/cv-apply/.git" && echo git-checkout; true
    ```
 
-   - When it prints `skills-folder`: `git -C "$HOME/.agents/skills/cv-apply" pull`
-   - Otherwise: `git clone https://github.com/chihuy105/cv-apply-skill.git "$HOME/.agents/skills/cv-apply"`
+   - When it prints `git-checkout`: `git -C "$HOME/.agents/skills/cv-apply" pull`
+   - When it prints `skills-folder` but not `git-checkout`, the folder was copied without git and cannot update itself.
+     Tell the user you will replace it with a fresh download, then run this one command; it removes the old copy only after the new download succeeded, and it does not touch cv-apply's data in `~/.cv-apply`:
+     `rm -rf "$HOME/.agents/cv-apply-update" && git clone https://github.com/chihuy105/cv-apply-skill.git "$HOME/.agents/cv-apply-update" && rm -rf "$HOME/.agents/skills/cv-apply" && mv "$HOME/.agents/cv-apply-update" "$HOME/.agents/skills/cv-apply"`
+   - When it prints nothing: `git clone https://github.com/chihuy105/cv-apply-skill.git "$HOME/.agents/skills/cv-apply"`
 2. Pick the CVBuilderKit server name. Run `codex mcp list`.
    - When a server there already uses `https://api.cvbuilderkit.com/mcp`, use its name as `<name>` and skip step 3.
    - Otherwise use `cvbuilderkit` as `<name>`; when that name is already taken by a server with a different address, use `cvbuilderkit-cv-apply` instead.
