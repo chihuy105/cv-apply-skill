@@ -167,6 +167,15 @@ First check Node.js: `node --version` must print v20 or newer; when it does not,
 ### Claude
 
 cv-apply installs on Claude as a Claude Code plugin that brings the skill and the CVBuilderKit connection together.
+Find out which case below applies with this one command; it always succeeds, and a line it does not print only means that check is false, not that anything failed:
+
+```sh
+grep -qs '"cv-apply@cv-apply-skill"' ~/.claude/plugins/installed_plugins.json && echo plugin-installed; test -d ~/.claude/skills/cv-apply && echo skills-folder; test -d ~/.claude/skills/cv-apply/.git && echo git-checkout; command -v claude >/dev/null && echo claude-command; true
+```
+
+`plugin-installed` means case 1, where `claude-command` also tells you whether the `claude` command is available; otherwise `skills-folder` means case 2, where `git-checkout` tells you whether that folder has git; otherwise `claude-command` means case 3, and neither means case 4.
+Do not run separate checks of your own for these cases.
+
 Use the first case that applies, and only that one:
 
 1. **Already installed as a plugin**: the file `~/.claude/plugins/installed_plugins.json` contains `"cv-apply@cv-apply-skill"`.
@@ -179,13 +188,13 @@ Use the first case that applies, and only that one:
 
    When the `claude` command is not available, ask the user to type `/plugin`, open the **Installed** tab, choose `cv-apply` and pick **Update now**.
 2. **Installed earlier by download**: the folder `~/.claude/skills/cv-apply` exists.
-   When the folder `~/.claude/skills/cv-apply/.git` exists too, update it:
+   When the command also printed `git-checkout`, update it:
 
    ```sh
    git -C ~/.claude/skills/cv-apply pull
    ```
 
-   When it has no `.git` folder, it was copied without git and cannot update itself.
+   When it did not print `git-checkout`, the folder was copied without git and cannot update itself.
    Tell the user you will replace it with a fresh download, then run this one command; it removes the old copy only after the new download succeeded, and it does not touch cv-apply's data in `~/.cv-apply`:
 
    ```sh
@@ -211,12 +220,17 @@ Then tell the user, in these words: "cv-apply is installed. Start a new session 
 
 ### Codex
 
-1. Download or update the skill:
-   - When the folder `$HOME/.agents/skills/cv-apply/.git` exists: `git -C "$HOME/.agents/skills/cv-apply" pull`
-   - When the folder `$HOME/.agents/skills/cv-apply` exists but has no `.git` folder, it was copied without git and cannot update itself.
+1. Download or update the skill. Find out whether it is already downloaded with this one command; it always succeeds, and a line it does not print only means that check is false, not that anything failed:
+
+   ```sh
+   test -d "$HOME/.agents/skills/cv-apply" && echo skills-folder; test -d "$HOME/.agents/skills/cv-apply/.git" && echo git-checkout; true
+   ```
+
+   - When it prints `git-checkout`: `git -C "$HOME/.agents/skills/cv-apply" pull`
+   - When it prints `skills-folder` but not `git-checkout`, the folder was copied without git and cannot update itself.
      Tell the user you will replace it with a fresh download, then run this one command; it removes the old copy only after the new download succeeded, and it does not touch cv-apply's data in `~/.cv-apply`:
      `rm -rf "$HOME/.agents/cv-apply-update" && git clone https://github.com/chihuy105/cv-apply-skill.git "$HOME/.agents/cv-apply-update" && rm -rf "$HOME/.agents/skills/cv-apply" && mv "$HOME/.agents/cv-apply-update" "$HOME/.agents/skills/cv-apply"`
-   - Otherwise: `git clone https://github.com/chihuy105/cv-apply-skill.git "$HOME/.agents/skills/cv-apply"`
+   - When it prints nothing: `git clone https://github.com/chihuy105/cv-apply-skill.git "$HOME/.agents/skills/cv-apply"`
 2. Pick the CVBuilderKit server name. Run `codex mcp list`.
    - When a server there already uses `https://api.cvbuilderkit.com/mcp`, use its name as `<name>` and skip step 3.
    - Otherwise use `cvbuilderkit` as `<name>`; when that name is already taken by a server with a different address, use `cvbuilderkit-cv-apply` instead.
