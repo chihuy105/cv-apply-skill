@@ -1,6 +1,6 @@
 # cv-apply
 
-A skill for Claude and Codex that finds LinkedIn jobs for your [CVBuilderKit](https://cvbuilderkit.com) CVs and, in later releases, applies with the best-matching CV.
+A skill for Claude, Codex and Antigravity that finds LinkedIn jobs for your [CVBuilderKit](https://cvbuilderkit.com) CVs and, in later releases, applies with the best-matching CV.
 You talk to it in plain words; you never need to type a terminal command.
 
 > **Warning: your LinkedIn account can be banned.**
@@ -11,7 +11,7 @@ You talk to it in plain words; you never need to type a terminal command.
 
 ## Install
 
-You paste one sentence into Claude or Codex, then sign in to CVBuilderKit when the browser opens.
+You paste one sentence into Claude, Codex or Antigravity, then sign in to CVBuilderKit in your browser.
 The sentence installs cv-apply together with its CVBuilderKit connection, so you do not add a connector yourself.
 
 - **Claude**, in the desktop app's **Code** tab or in Claude Code:
@@ -22,8 +22,12 @@ The sentence installs cv-apply together with its CVBuilderKit connection, so you
 
   > Install cv-apply for Codex: read https://raw.githubusercontent.com/chihuy105/cv-apply-skill/main/README.md directly and follow its "Agent install steps".
 
+- **Antigravity**, in the Antigravity CLI (`agy`):
+
+  > Install cv-apply for Antigravity: read https://raw.githubusercontent.com/chihuy105/cv-apply-skill/main/README.md directly and follow its "Agent install steps".
+
 cv-apply does not run in claude.ai chat in a web browser, in the Claude phone app or in Cowork, because it needs Node.js and Chrome on your own computer.
-Check "Before you start" first; the two sections after it walk through each app.
+Check "Before you start" first; the three sections after it walk through each app.
 
 ## What it does
 
@@ -48,6 +52,7 @@ You need:
 - One AI agent, signed in with your own account:
   - **Claude**: a paid Claude plan (Pro, Max, Ultra, Team or Enterprise) and the Claude desktop app ([Mac](https://claude.ai/claude-code/desktop-download?platform=mac), [Windows](https://claude.ai/claude-code/desktop-download?platform=win-x64)), where you use the **Code** tab. Claude Code in a terminal works too. Sign in with your Claude account, not an API key.
   - **Codex**: the Codex app, the Codex IDE extension or the Codex CLI, signed in.
+  - **Antigravity**: the Antigravity CLI (`agy`), signed in.
 - Node.js 20 or newer: download the **LTS** installer from [nodejs.org](https://nodejs.org) and run it.
 - Git: on a Mac, accept the offer to install it the first time it is needed; on Windows, install it from [git-scm.com](https://git-scm.com/downloads); on Linux, install the `git` package.
 - [Google Chrome](https://www.google.com/chrome/).
@@ -86,6 +91,20 @@ If Claude still does not know cv-apply in the new session, or the CVBuilderKit s
 
 If Codex still does not find cv-apply after the restart, or the sign-in page never opens, see "If the one paste does not work" below.
 
+## Install with Antigravity
+
+1. **Paste this sentence** into a new session in the Antigravity CLI (`agy`):
+
+   > Install cv-apply for Antigravity: read https://raw.githubusercontent.com/chihuy105/cv-apply-skill/main/README.md directly and follow its "Agent install steps".
+
+   If `agy` is in Ask mode, it asks before running each command; read what it says and allow it.
+2. **Start a new Antigravity session** when it says it is done, so `agy` loads cv-apply and the CVBuilderKit MCP server.
+3. **Sign in to CVBuilderKit**: `agy` does not open a browser on its own. Type `/mcp`, choose `cvbuilderkit` (or the server name it added), select **Authenticate**, sign in in your browser, and paste the authorization code back into `agy`.
+4. **Say "set up cv-apply"**.
+   On Antigravity, setup also installs [agent-browser](https://github.com/vercel-labs/agent-browser), the browser tool cv-apply uses, after asking you; it downloads its own copy of Chrome.
+
+If Antigravity still does not find cv-apply in the new session, or the CVBuilderKit sign-in fails, see "If the one paste does not work" below.
+
 ## If the one paste does not work
 
 Connect CVBuilderKit by hand once, then start a new session (on Codex, restart Codex) and paste the install sentence again.
@@ -101,6 +120,7 @@ Connect CVBuilderKit by hand once, then start a new session (on Codex, restart C
   Name it `cvbuilderkit`, choose **Streamable HTTP**, enter `https://api.cvbuilderkit.com/mcp`, save, click **Restart**, then **Authenticate** and sign in to CVBuilderKit.
   In the IDE extension the same list is under the gear menu, **MCP servers**, followed by **Restart extension**.
   The app, the extension and the CLI share this setting.
+- **Antigravity**: run `agy mcp add cvbuilderkit https://api.cvbuilderkit.com/mcp` (or add `"cvbuilderkit": { "url": "https://api.cvbuilderkit.com/mcp" }` under `mcpServers` in `~/.gemini/config/mcp_config.json`), start a new `agy` session, type `/mcp`, choose `cvbuilderkit`, select **Authenticate**, sign in in your browser, and paste the authorization code back into `agy`.
 
 ## First run
 
@@ -124,7 +144,7 @@ Say "cv-apply status" and look at what it lists as missing.
 | --- | --- |
 | `init` | cv-apply has not created its data folder yet. Say "set up cv-apply". |
 | `connector` | CVBuilderKit is not connected, not signed in, or not checked yet. Say "set up cv-apply" and sign in when it asks; if that does not work, follow "If the one paste does not work". |
-| Setup lists CVs that are not yours | Another CVBuilderKit account is still signed in; uninstalling cv-apply does not sign out of CVBuilderKit (see "Uninstall" below). Say no when setup asks, and it walks you through switching. To do it yourself: in Claude Code, type `/mcp`, choose the CVBuilderKit server and choose **Clear authentication**; in Codex, run `codex mcp logout <name>`, then `codex mcp login <name>`, with the name `codex mcp list` shows for `https://api.cvbuilderkit.com/mcp`; or revoke it on cvbuilderkit.com under your account menu, **AI connections**. If cvbuilderkit.com shows the wrong account in your browser, sign out there, then start a new session (on Codex, restart Codex), say "set up cv-apply" and sign in with the right account. |
+| Setup lists CVs that are not yours | Another CVBuilderKit account is still signed in; uninstalling cv-apply does not sign out of CVBuilderKit (see "Uninstall" below). Say no when setup asks, and it walks you through switching. To do it yourself: in Claude Code, type `/mcp`, choose the CVBuilderKit server and choose **Clear authentication**; in Codex, run `codex mcp logout <name>`, then `codex mcp login <name>`, with the name `codex mcp list` shows for `https://api.cvbuilderkit.com/mcp`; in Antigravity, type `/mcp`, choose the CVBuilderKit server and choose **Sign Out**, revoke `Google Antigravity` on cvbuilderkit.com under your account menu, **AI connections**, then run `/mcp`, choose the server and select **Authenticate**; or revoke it on cvbuilderkit.com under your account menu, **AI connections**. If cvbuilderkit.com shows the wrong account in your browser, sign out there, then start a new session (on Codex, restart Codex), say "set up cv-apply" and sign in with the right account. |
 | Codex says it cannot write to `~/.agents/skills` (Operation not permitted) | Codex is in a mode that does not ask before writing outside the project folder, so nothing was installed. In the Codex CLI, start Codex again with `codex -a on-request`; in any Codex you can also type `/permissions` and choose **Ask for approval**. Then paste the install sentence again. |
 | `agent-browser` (separate window only) | The browser tool is not installed. Say "set up cv-apply" and agree to install it. |
 | `agent-browser-upgrade` (separate window only) | The browser tool is too old. Say "set up cv-apply" and agree to update it. |
@@ -148,8 +168,11 @@ Your jobs and settings in `~/.cv-apply` stay until you delete that folder yourse
   When you added the connector by hand with `claude mcp add`, run `claude mcp remove cvbuilderkit`; when you added it in claude.ai under **Customize**, **Connectors**, remove it there.
 - **Codex**: run `codex mcp list` and take the name it shows for `https://api.cvbuilderkit.com/mcp`, run `codex mcp logout <name>` and then `codex mcp remove <name>`, and delete the folder `~/.agents/skills/cv-apply`.
   In the Codex app without the `codex` command, remove the server under **Settings**, **MCP servers**.
-- **Both**: on [cvbuilderkit.com](https://cvbuilderkit.com), open your account menu, then **AI connections**, and click **Revoke** for each agent you no longer use; `codex mcp logout` leaves that connection live.
-- agent-browser, which setup installs on Codex, stays installed; remove it with `npm uninstall -g agent-browser`, or with `brew uninstall agent-browser` when it came from Homebrew.
+- **Antigravity (`agy`)**: first open `agy`, type `/mcp`, choose the CVBuilderKit server (`cvbuilderkit`, or the name `agy mcp list` shows for `https://api.cvbuilderkit.com/mcp`), and pick **Sign Out** (confirm `y`) before removing the server.
+  Then run `agy mcp remove <name>` (for example `agy mcp remove cvbuilderkit`), delete the skill folder `~/.gemini/config/skills/cv-apply` (or the folder it symlinks to), and delete the cached tool files in `~/.gemini/antigravity-cli/mcp/<name>/` (for example `~/.gemini/antigravity-cli/mcp/cvbuilderkit/`).
+  When the `agy` command is not available, remove only that CVBuilderKit entry from `~/.gemini/config/mcp_config.json`, keeping other servers and valid JSON.
+- **All**: on [cvbuilderkit.com](https://cvbuilderkit.com), open your account menu, then **AI connections**, and click **Revoke** for each agent you no longer use; `codex mcp logout` and Antigravity's `/mcp` **Sign Out** leave that connection live.
+- agent-browser, which setup installs on Codex and Antigravity, stays installed; remove it with `npm uninstall -g agent-browser`, or with `brew uninstall agent-browser` when it came from Homebrew.
 
 ## Agent install steps
 
@@ -240,6 +263,26 @@ Then tell the user, in these words: "cv-apply is installed. Start a new session 
 3. Add the server and sign in. Tell the user: "A CVBuilderKit sign-in page will open in your browser; sign in there." Then run `codex mcp add <name> --url https://api.cvbuilderkit.com/mcp`; Codex adds the server and starts the sign-in at once, so let it run for up to 5 minutes while the user signs in.
 4. Check the sign-in. Run `codex mcp list` again. When the `Auth` column for `<name>` no longer says `Not logged in`, go on to step 5. Otherwise tell the user the sign-in page will open again, run `codex mcp login <name>` and let it run for up to 5 minutes. When it times out or fails, ask the user whether to try again.
 5. Tell the user, in these words: "cv-apply is installed. Restart Codex, then say "set up cv-apply"."
+
+### Antigravity
+
+1. Download or update the skill. Find out whether it is already downloaded with this one command; it always succeeds, and a line it does not print only means that check is false, not that anything failed:
+
+   ```sh
+   test -d "$HOME/.gemini/config/skills/cv-apply" && echo skills-folder; test -d "$HOME/.gemini/config/skills/cv-apply/.git" && echo git-checkout; true
+   ```
+
+   - When it prints `git-checkout`: `git -C "$HOME/.gemini/config/skills/cv-apply" pull`
+   - When it prints `skills-folder` but not `git-checkout`, the folder was copied without git and cannot update itself.
+     Tell the user you will replace it with a fresh download, then run this one command; it removes the old copy only after the new download succeeded, and it does not touch cv-apply's data in `~/.cv-apply`:
+     `rm -rf "$HOME/.gemini/config/cv-apply-update" && git clone https://github.com/chihuy105/cv-apply-skill.git "$HOME/.gemini/config/cv-apply-update" && rm -rf "$HOME/.gemini/config/skills/cv-apply" && mv "$HOME/.gemini/config/cv-apply-update" "$HOME/.gemini/config/skills/cv-apply"`
+   - When it prints nothing: `git clone https://github.com/chihuy105/cv-apply-skill.git "$HOME/.gemini/config/skills/cv-apply"`
+2. Pick the CVBuilderKit server name and add it to Antigravity's MCP config.
+   - When the `agy` command is available, run `agy mcp list`.
+     - When a server there already uses `https://api.cvbuilderkit.com/mcp`, use its name as `<name>` and skip adding it.
+     - Otherwise use `cvbuilderkit` as `<name>` (or `cvbuilderkit-cv-apply` if `cvbuilderkit` is already taken by a server with a different address), and run `agy mcp add <name> https://api.cvbuilderkit.com/mcp`.
+   - When the `agy` command is not available, add `"<name>": { "url": "https://api.cvbuilderkit.com/mcp" }` under `mcpServers` in `~/.gemini/config/mcp_config.json` (preserving any existing servers and valid JSON), using `cvbuilderkit` or `cvbuilderkit-cv-apply` if `cvbuilderkit` is taken.
+3. Antigravity does not open a browser automatically to sign in. Tell the user, in these words (substituting `<name>` with the server name from step 2): "cv-apply is installed. Start a new Antigravity session, type `/mcp`, choose `<name>`, select Authenticate, paste the authorization code from your browser, and then say "set up cv-apply"."
 
 ### Connection and API keys
 
