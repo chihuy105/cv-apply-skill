@@ -30,6 +30,7 @@ import { VN_SOURCE_TERMS, applyFallback, finishCheckWindow, openCheckWindow, pla
 import { checkChromeSession, chromeScript, ingestChromeRun, planChromeRun, validateReadEntry } from './lib/chrome.mjs';
 import { addManualJob } from './lib/manual.mjs';
 import { parseSearchUrl } from './lib/search-url.mjs';
+import { listApplications, listJobs, markApplicationSynced, recordApplication, updateApplication } from './lib/applications.mjs';
 
 const USAGE = `Usage: cv-apply <command>
   init
@@ -44,6 +45,11 @@ const USAGE = `Usage: cv-apply <command>
   discover ingest [--profile <id>]... [--pages <1-5>]   (Claude in Chrome reads as JSON on stdin)
   discover fallback           (the skill's reading of a saved page as JSON on stdin)
   job add                     (one job as JSON on stdin)
+  job list [--status <s...>] [--company <q>] [--limit <n>]
+  apply record                (one application as JSON on stdin)
+  apply mark-synced <jobId> --remote-id <uuid>
+  apply update                (status or notes update as JSON on stdin)
+  apply list [--status <s...>] [--unsynced]
   cap set <n> [--accept-risk]
   profile upsert              (one profile as JSON on stdin)
   profile from-url            (one LinkedIn job search URL on stdin)
@@ -111,6 +117,10 @@ async function run(argv) {
       browser: { type: 'string' },
       company: { type: 'string' },
       region: { type: 'string' },
+      status: { type: 'string', multiple: true },
+      limit: { type: 'string' },
+      'remote-id': { type: 'string' },
+      unsynced: { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
   });
@@ -214,9 +224,34 @@ async function run(argv) {
       return exitCode;
     }
     case 'job':
-      if (sub !== 'add' || rest.length > 0) throw usage();
-      print(addManualJob(home, parseJson(readStdin(), 'The job input')));
-      return 0;
+      if (sub === 'add' && rest.length === 0) {
+        print(addManualJob(home, parseJson(readStdin(), 'The job input')));
+        return 0;
+      }
+      if (sub === 'list' && rest.length === 0) {
+        print(listJobs(home, { statuses: values.status ?? [], company: values.company ?? null, limit: values.limit ?? null }));
+        return 0;
+      }
+      throw usage();
+    case 'apply':
+      if (sub === 'record' && rest.length === 0) {
+        print(recordApplication(home, parseJson(readStdin(), 'The application input')));
+        return 0;
+      }
+      if (sub === 'mark-synced' && rest.length === 1) {
+        if (!values['remote-id']) throw new UserError('apply mark-synced needs --remote-id <uuid>.');
+        print(markApplicationSynced(home, rest[0], values['remote-id']));
+        return 0;
+      }
+      if (sub === 'update' && rest.length === 0) {
+        print(updateApplication(home, parseJson(readStdin(), 'The application update')));
+        return 0;
+      }
+      if (sub === 'list' && rest.length === 0) {
+        print(listApplications(home, { statuses: values.status ?? [], unsynced: values.unsynced === true }));
+        return 0;
+      }
+      throw usage();
     case 'cap':
       if (sub !== 'set' || rest.length !== 1) throw usage();
       print(updateDocument(home, 'config', (config) => setDailyCap(config, rest[0], values['accept-risk'] === true)));
