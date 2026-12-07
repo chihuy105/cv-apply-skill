@@ -1,6 +1,6 @@
 # cv-apply
 
-A skill for Claude, Codex and Antigravity that finds LinkedIn jobs for your [CVBuilderKit](https://cvbuilderkit.com) CVs and, in later releases, applies with the best-matching CV.
+A skill for Claude, Codex and Antigravity that finds LinkedIn jobs for your [CVBuilderKit](https://cvbuilderkit.com) CVs, tracks your applied jobs on CVBuilderKit and, in later releases, matches and applies with the best-matching CV.
 You talk to it in plain words; you never need to type a terminal command.
 
 > **Warning: your LinkedIn account can be banned.**
@@ -39,10 +39,11 @@ Check "Before you start" first; the three sections after it walk through each ap
 - When ITviec asks you to confirm you are human, cv-apply opens a browser window, you finish the check yourself and say continue, and it reads ITviec again; it never solves the check for you.
 - You can also list companies whose public Greenhouse, Lever or Ashby job board each run checks; jobs whose title has one of your keywords are kept.
 - Paste a job link or a job description and cv-apply adds that one job to the same local list, without opening the link.
-- Everything is stored as local JSON files on your machine.
+- Tell cv-apply when you applied to a job, or ask to see or update your applied jobs (status `applied`, `interviewing`, `offer`, `rejected` or `withdrawn`, plus notes); applied jobs sync to your [CVBuilderKit applied-jobs dashboard](https://cvbuilderkit.com/applications) (permanent deletion is on the website).
+- Discovered jobs, search profiles, pasted descriptions and browser state stay strictly local in `~/.cv-apply`; only jobs you mark applied sync to CVBuilderKit, with a local mirror in `~/.cv-apply/applications.json` for deduplication and offline fallback.
 
-This release ships setup, status and job discovery, including opt-in ITviec and TopDev searches.
-CV matching, dashboards and applying come in the next releases.
+This release ships setup, status, job discovery (including opt-in ITviec and TopDev searches), adding jobs by hand, and applied-job tracking synced to CVBuilderKit.
+CV matching and auto-applying come in later releases.
 
 ## Before you start
 
@@ -132,7 +133,7 @@ Setup talks you through each step and asks one thing at a time:
 4. For each category CV it asks you to run a LinkedIn job search in your everyday browser and paste the address bar link; it turns that into a search profile you confirm.
 5. It asks for companies to never apply to, and whether each profile uses a CV PDF generated from CVBuilderKit or one you upload.
 
-Afterwards, say "find jobs" to look for new jobs, paste a job link or a job description to add one job by hand, and say "cv-apply status" to see what is set up.
+Afterwards, say "find jobs" to look for new jobs, paste a job link or a job description to add one job by hand, tell cv-apply when you applied to a job or ask to view or update your applied jobs (also visible at [cvbuilderkit.com/applications](https://cvbuilderkit.com/applications)), and say "cv-apply status" to see what is set up.
 
 To update cv-apply later, paste the same install sentence again.
 
@@ -286,12 +287,12 @@ Then tell the user, in these words: "cv-apply is installed. Start a new session 
 
 ### Connection and API keys
 
-cv-apply reads your CVs only through this connector, which you sign in to in the browser.
+cv-apply reads your CVs and syncs your applied jobs only through this connector, which you sign in to in the browser.
 Never give cv-apply a CVBuilderKit API key; it does not need one and will refuse it.
 
 ## Your data
 
-cv-apply keeps everything in `~/.cv-apply` (set `CV_APPLY_HOME` to move it), outside the skill folder so updates keep it.
+cv-apply keeps your local data — settings, search profiles, discovered jobs, pasted descriptions, run summaries, CV PDFs, the dedicated browser profile and a local mirror of your applications — in `~/.cv-apply` (set `CV_APPLY_HOME` to move it), outside the skill folder so updates keep it. Only jobs you mark applied sync to your CVBuilderKit account (`https://cvbuilderkit.com/applications`); discovered/unapplied jobs and pasted job descriptions never leave your machine.
 On the agent-browser path, `~/.cv-apply/browser-profile` is the dedicated browser profile that holds your LinkedIn session cookies: never share, sync or commit it.
 With Claude in Chrome, cv-apply reads LinkedIn in a new tab of your own Chrome, closes it when done, and never touches your other tabs, cookies or passwords.
 On the agent-browser path your personal Chrome and its profiles are never used.

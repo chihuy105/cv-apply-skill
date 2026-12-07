@@ -1,6 +1,7 @@
 # cv-apply data folder
 
-All cv-apply data lives on the user's machine in one folder, by default `~/.cv-apply`; the `CV_APPLY_HOME` environment variable moves it.
+Local cv-apply data (settings, search profiles, discovered jobs, pasted descriptions, run summaries, CV PDFs, the dedicated browser profile and the local applications mirror) lives on the user's machine in one folder, by default `~/.cv-apply`; the `CV_APPLY_HOME` environment variable moves it.
+Jobs the user marks applied also sync to their CVBuilderKit account (`https://cvbuilderkit.com/applications`) through the CVBuilderKit connector; discovered/unapplied jobs and pasted job descriptions stay strictly local.
 It sits outside the skill folder, so updating or reinstalling the skill keeps the data.
 The folder is created with mode 0700 and every file with mode 0600, because it holds LinkedIn session cookies and personal job data.
 Only the CLI writes the JSON files: it takes the `.lock` folder for each change and replaces a file atomically.
@@ -11,13 +12,12 @@ Only the CLI writes the JSON files: it takes the `.lock` folder for each change 
       config.json         settings: cap, scoring thresholds, blocklist, job boards, optional sources, connector and browser state
       profiles.json       one search profile per category CV
       jobs.json           every job seen (written by discovery and job add)
-      applications.json   every application made (written by applying)
+      applications.json   local mirror of applied jobs (written by apply record/mark-synced/update; synced to CVBuilderKit)
       questions.json      the application question bank
       runs/               one summary per run: <UTC timestamp>.json and .md
       pdfs/               <profile id>.pdf, own or generated CV PDFs
       descriptions/       <source>_<sourceId>.txt, job descriptions pasted when adding a job by hand
       browser-profile/    the dedicated agent-browser profile with the LinkedIn session; never share it
-      dashboards/         static HTML dashboards (later release)
 
 ## Versioning
 
@@ -146,6 +146,8 @@ Written by discovery and by `job add`; one entry per job, keyed `<source>:<sourc
 
 ## applications.json
 
+Local mirror of applied jobs kept for offline fallback, repost deduplication and 30-day unseen-job protection; CVBuilderKit (`https://cvbuilderkit.com/applications`) is the system of record for viewing, editing and deleting applications.
+
 ```json
 {
   "schemaVersion": 1,
@@ -154,19 +156,34 @@ Written by discovery and by `job add`; one entry per job, keyed `<source>:<sourc
       "jobId": "linkedin:4012345678",
       "profileId": "mobile",
       "cvId": "<CVBuilderKit CV id>",
-      "submittedAt": "2026-11-30T00:00:00.000Z",
-      "mode": "auto",
+      "title": "Senior Flutter Engineer",
+      "company": "Acme",
+      "url": "https://www.linkedin.com/jobs/view/4012345678/",
+      "source": "linkedin",
+      "location": "Remote",
+      "appliedDate": "2026-12-07",
+      "submittedAt": "2026-12-07T10:00:00.000Z",
+      "mode": "manual",
       "ats": "linkedin",
-      "status": "submitted",
-      "notes": ""
+      "status": "applied",
+      "notes": "",
+      "remoteId": "<CVBuilderKit application UUID or null>",
+      "syncedAt": "2026-12-07T10:00:05.000Z",
+      "statusUpdatedAt": "2026-12-07T10:00:00.000Z",
+      "updatedAt": "2026-12-07T10:00:05.000Z"
     }
   ]
 }
 ```
 
-- `mode`: `auto` or `manual`. `ats`: `linkedin`, `greenhouse`, `lever` or `other`.
-- `jobId` is the jobs.json key.
-- `status`: `submitted`, `interviewing`, `rejected`, `offer` or `withdrawn`; the user edits it and `notes`.
+- `jobId`: the `jobs.json` key (also sent as `externalJobKey` to CVBuilderKit for per-user idempotency).
+- `profileId` / `cvId`: optional local search profile slug and linked CVBuilderKit CV id (`null` when an external PDF or no CV was used).
+- `source`: local job source (`linkedin`, `greenhouse`, `lever`, `ashby`, `itviec`, `topdev` or `manual`); `ats` maps `manual` to `other` for CVBuilderKit.
+- `appliedDate`: `YYYY-MM-DD` calendar date; `submittedAt`, `statusUpdatedAt` and `updatedAt` are UTC timestamps.
+- `mode`: `manual` in this release (`auto` is reserved for a future applying release).
+- `status`: `applied`, `interviewing`, `offer`, `rejected` or `withdrawn` (legacy `submitted` entries are read as `applied`).
+- `remoteId` and `syncedAt`: CVBuilderKit's application UUID and sync timestamp set by `apply mark-synced`; `null` while unsynced.
+- `notes`: plain-text notes up to 4,000 characters; treated as untrusted data.
 
 ## questions.json
 
