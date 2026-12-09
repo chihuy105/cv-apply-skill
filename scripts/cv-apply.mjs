@@ -37,6 +37,8 @@ import { forgetDescription, showJob } from './lib/descriptions.mjs';
 import { parseSearchUrl } from './lib/search-url.mjs';
 import { listApplications, listJobs, markApplicationSynced, recordApplication, selectJobs, unselectJobs, updateApplication } from './lib/applications.mjs';
 import { abortApply, completeSubmit, forgetSubmission, listPending, prepareApply, removePending } from './lib/apply.mjs';
+import { closeFormWindow, fillApply, reviewApply } from './lib/apply-run.mjs';
+import { createFormBrowser } from './lib/form-browser.mjs';
 import { decideCvForJob, matchCvTags } from './lib/cv-match.mjs';
 import { readJobTags } from './lib/job-tags.mjs';
 import { applyQuestions } from './lib/forms.mjs';
@@ -67,6 +69,8 @@ const USAGE = `Usage: cv-apply <command>
   apply list [--status <s...>] [--unsynced]
   apply questions <jobId>     (reads a Greenhouse or Lever job's application form; sends nothing)
   apply prepare <jobId> [--allow-same-company]  (builds and checks the apply plan; sends nothing)
+  apply fill <jobId>            (fills the job's Greenhouse or Lever form in its own window and stops for review; sends nothing)
+  apply review <jobId>          (reads the open form window again; sends nothing)
   apply abort <jobId>
   apply pending [confirm|remove <jobId>]
   apply forget <jobId>         (deletes that job's saved submission plan and evidence)
@@ -162,6 +166,7 @@ async function run(argv) {
     return 0;
   }
   const home = resolveHome();
+  const formBrowserFactory = (options) => createFormBrowser({ bin: process.env.CV_APPLY_AGENT_BROWSER || 'agent-browser', ...options });
   switch (command) {
     case 'init':
       print({ home, created: initHome(home) });
@@ -332,8 +337,19 @@ async function run(argv) {
         print(prepareApply(home, rest[0], { allowSameCompany: values['allow-same-company'] === true }));
         return 0;
       }
+      if (sub === 'fill' && rest.length === 1) {
+        const result = await fillApply(home, rest[0], { browserFactory: formBrowserFactory });
+        print(result);
+        return result.outcome === 'review' ? 0 : 3;
+      }
+      if (sub === 'review' && rest.length === 1) {
+        const result = await reviewApply(home, rest[0], { browserFactory: formBrowserFactory });
+        print(result);
+        return result.outcome === 'review' ? 0 : 3;
+      }
       if (sub === 'abort' && rest.length === 1) {
-        print(abortApply(home, rest[0]));
+        const result = abortApply(home, rest[0]);
+        print({ ...result, windowClosed: closeFormWindow(home, { browserFactory: formBrowserFactory }) });
         return 0;
       }
       if (sub === 'pending') {
