@@ -846,7 +846,7 @@ test('buildStatus treats pdf auto as a made choice and reports apply section wit
   assert.equal(status.apply.generatedPdfs, true);
 });
 
-test('buildStatus flags missing agent-browser on chrome path when a profile uses pdf auto and exposes generated metadata', () => {
+test('buildStatus on Chrome path reports pdf auto as unavailable without adding agent-browser to missing and exposes generated metadata', () => {
   const config = defaultDocument('config');
   recordConnector(config, '2', '2026-12-01T09:00:00.000Z');
 
@@ -871,7 +871,7 @@ test('buildStatus flags missing agent-browser on chrome path when a profile uses
     timeZone: 'UTC',
   });
 
-  assert.ok(status.missing.includes('agent-browser'));
+  assert.ok(!status.missing.includes('agent-browser'));
   assert.equal(status.profiles[0].pdf.autoAvailable, false);
   assert.equal(status.profiles[0].pdf.generated.cvUpdatedAt, '2026-12-01T10:00:00.000Z');
 });

@@ -610,10 +610,6 @@ export function buildStatus({ home, config, profiles, agentBrowserVersion, brows
       },
     };
   });
-  if (browser !== 'agent-browser' && profiles.profiles.some((profile) => profile.pdf.autoGenerate === true)) {
-    if (!agentBrowser.installed) missing.push('agent-browser');
-    else if (!agentBrowser.supported) missing.push('agent-browser-upgrade');
-  }
   return {
     home,
     configured: missing.length === 0,
