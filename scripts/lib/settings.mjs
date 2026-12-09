@@ -297,6 +297,10 @@ function sameBoard(item, source, name) {
   return item.source === source && typeof item.board === 'string' && item.board.toLowerCase() === name.toLowerCase();
 }
 
+export function findBoard(config, source, name) {
+  return listBoards(config).find((item) => item && typeof item === 'object' && sameBoard(item, source, name)) ?? null;
+}
+
 function applyRegion(entry, region) {
   if (region === 'eu') entry.region = 'eu';
   else if (region === 'us') delete entry.region;

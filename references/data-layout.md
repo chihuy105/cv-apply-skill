@@ -139,12 +139,12 @@ Written by discovery and by `job add`; one entry per job, keyed `<source>:<sourc
 - `profileIds`: the search profiles whose discovery runs found the job (for a company job board, the profiles whose keyword matched its title); empty for a job added by hand until discovery finds it.
 - `origin`: `"manual"` on a job added by hand that no discovery run has found yet; when discovery finds it, its title, company, location and other details are replaced with what that source shows and the field is removed. Missing means discovery found the job.
 - `descriptionFile`: the description text file, relative to the data folder, saved from a company job board or pasted when adding a job by hand; missing means none.
-- `descriptionSource`: `"board-api"` when saved from a company job board, or `"pasted"` when pasted with `job add`; a pasted or older untagged description is never overwritten by discovery.
+- `descriptionSource`: `"board-api"` when saved from a company job board (during discovery or when `job add` reads a listed board's job link), or `"pasted"` when pasted with `job add`; a pasted or older untagged description is never overwritten by discovery or `job add`.
 - `descriptionFetchedAt`: UTC timestamp when the description file was last written.
 - `descriptionSha256`: SHA-256 hex digest of the cleaned description text before any cut.
 - `descriptionTruncated`: true when a fetched description longer than 50,000 characters was cut with a marker line at the end; a pasted description longer than 50,000 characters is refused by `job add`.
 - `descriptionFailedAt`: UTC timestamp of the last failed one-by-one description read, cleared when a description is saved or forgotten.
-- `descriptionForgottenAt`: UTC timestamp set by `job forget`, keeping discovery from saving that job's description again until a new description is pasted by hand.
+- `descriptionForgottenAt`: UTC timestamp set by `job forget`, keeping discovery and `job add` from a link from saving that job's description again until a new description is pasted by hand.
 - Description retention: a saved description is deleted 60 days after its job is closed (`closedAt`) or skipped (`skippedAt`, or `descriptionFetchedAt` when `skippedAt` is missing); applied jobs keep theirs. The `descriptions/` folder keeps at most 3,000 files, and when more remain the descriptions of closed and skipped jobs go first, then those of the jobs seen longest ago, never `potential` or applied ones; `.txt` files no job points to are deleted.
 - `status`: `new`, `potential`, `eligible`, `applied`, `skipped` or `closed`.
 - `selectedProfileId`: the profile id set by `job select` when `status` becomes `potential`, cleared to `null` by `job unselect`; `potential` jobs are never closed as unseen.

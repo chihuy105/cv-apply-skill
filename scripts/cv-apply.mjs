@@ -28,7 +28,7 @@ import { classifyLinkedInPage, hasSessionCookie } from './lib/linkedin-guard.mjs
 import { createAgentBrowser, discover, withRunLock } from './lib/discover.mjs';
 import { VN_SOURCE_TERMS, applyFallback, finishCheckWindow, openCheckWindow, planFallback } from './lib/vn-boards.mjs';
 import { checkChromeSession, chromeScript, ingestChromeRun, planChromeRun, validateReadEntry } from './lib/chrome.mjs';
-import { addManualJob } from './lib/manual.mjs';
+import { addManualJobFromInput } from './lib/manual.mjs';
 import { forgetDescription, showJob } from './lib/descriptions.mjs';
 import { parseSearchUrl } from './lib/search-url.mjs';
 import { listApplications, listJobs, markApplicationSynced, recordApplication, selectJobs, unselectJobs, updateApplication } from './lib/applications.mjs';
@@ -240,7 +240,7 @@ async function run(argv) {
     }
     case 'job':
       if (sub === 'add' && rest.length === 0) {
-        print(addManualJob(home, parseJson(readStdin(), 'The job input')));
+        print(await addManualJobFromInput(home, parseJson(readStdin(), 'The job input')));
         return 0;
       }
       if (sub === 'list' && rest.length === 0) {

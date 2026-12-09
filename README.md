@@ -40,7 +40,7 @@ Check "Before you start" first; the three sections after it walk through each ap
 - When ITviec asks you to confirm you are human, cv-apply opens a browser window, you finish the check yourself and say continue, and it reads ITviec again; it never solves the check for you.
 - You can also list companies whose public Greenhouse, Lever or Ashby job board each run checks; jobs whose title has one of your keywords are kept.
 - cv-apply now saves the descriptions of company-board jobs that match your search profiles on your computer, never sends them to CVBuilderKit, and the AI model in your chat reads them when it matches a job to a CV or writes a tailored copy.
-- Paste a job link or a job description and cv-apply adds that one job to the same local list, without opening the link.
+- Paste a job link or a job description and cv-apply adds that one job to the same local list; cv-apply never opens the link in a browser, and for a Greenhouse, Lever or Ashby job on a company board you listed it also reads the job's description from the board's public job API.
 - Tell cv-apply when you applied to a job, or ask to see or update your applied jobs (status `applied`, `interviewing`, `offer`, `rejected` or `withdrawn`, plus notes); applied jobs sync to your [CVBuilderKit applied-jobs dashboard](https://cvbuilderkit.com/applications) (permanent deletion is on the website).
 - Discovered jobs, search profiles, saved descriptions and browser state stay strictly local in `~/.cv-apply`; only jobs you mark applied and finished tailored CVs sync to CVBuilderKit, with a local mirror in `~/.cv-apply/applications.json` for deduplication and offline fallback.
 

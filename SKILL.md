@@ -76,7 +76,7 @@ Exit 1 is an unexpected error, or a discovery run in which a source failed: show
 | `discover fallback` | Adds the skill's grounded reading of an unrecognised ITviec or TopDev result page, as JSON on stdin. |
 | `source on <itviec|topdev>` / `source off <itviec|topdev>` / `source list` | Turns an optional Vietnamese job source on or off, or shows its terms and current setting. Both sources are off by default. |
 | `source check itviec [--done]` | Opens ITviec in a visible window so the user can confirm they are human themselves; with `--done` checks the page again, closes the window and says whether the check is gone. |
-| `job add` | Adds one job by hand, read as JSON on stdin (a link, a pasted job description, or both); never opens the link. |
+| `job add` | Adds one job by hand, read as JSON on stdin (a link, a pasted job description, or both); never opens the link in a browser; for a listed Greenhouse, Lever or Ashby job link it reads the description through the board's public API. |
 | `job list [--status <s...>] [--company <q>] [--limit <n>]` | Lists saved jobs from jobs.json filtered by status or company, sorted newest seen first. |
 | `job select <jobId>... --profile <id>` | Shortlists one or more jobs (`status: "potential"`, `selectedProfileId`), refusing jobs outside the profile's job areas (exit 2). |
 | `job unselect <jobId>...` | Returns shortlisted (`potential`) jobs to `new` and clears `selectedProfileId`. |
