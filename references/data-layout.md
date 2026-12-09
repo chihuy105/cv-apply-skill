@@ -1,7 +1,7 @@
 # cv-apply data folder
 
 Local cv-apply data (settings, search profiles, discovered jobs, pasted descriptions, run summaries, CV PDFs, the dedicated browser profile and the local applications mirror) lives on the user's machine in one folder, by default `~/.cv-apply`; the `CV_APPLY_HOME` environment variable moves it.
-Jobs the user marks applied also sync to their CVBuilderKit account (`https://cvbuilderkit.com/applications`) through the CVBuilderKit connector; discovered/unapplied jobs and pasted job descriptions stay strictly local.
+Jobs the user marks applied sync to their CVBuilderKit account (`https://cvbuilderkit.com/applications`) through the CVBuilderKit connector, and tailored CV copies created through `create_cv_variant` live in the user's CVBuilderKit account; discovered/unapplied jobs and pasted job descriptions stay strictly local on the user's machine (and in their AI chat when pasted).
 It sits outside the skill folder, so updating or reinstalling the skill keeps the data.
 The folder is created with mode 0700 and every file with mode 0600, because it holds LinkedIn session cookies and personal job data.
 Only the CLI writes the JSON files: it takes the `.lock` folder for each change and replaces a file atomically.
@@ -60,6 +60,10 @@ A change that breaks a format raises the version and ships a migration.
       "description": "Senior Flutter and iOS roles",
       "cvId": "<CVBuilderKit CV id>",
       "cvTitle": "Mobile CV",
+      "basedOnCvId": null,
+      "yearsOfExperience": 6,
+      "experienceLevel": "senior",
+      "tags": ["flutter", "dart", "ios", "mobile"],
       "search": {
         "keywords": ["Flutter", "iOS"],
         "locations": [{ "name": "Vietnam", "geoId": "104195383" }],
@@ -78,6 +82,9 @@ A change that breaks a format raises the version and ships a migration.
 
 - `id`: the slug of the name, unique; `cvId` is unique too, so each category CV has exactly one profile.
 - `name` up to 60 characters, `description` up to 500.
+- `basedOnCvId`: null for an original CV, or the source CV's id for a tailored CV copy created with `create_cv_variant` (must differ from `cvId`).
+- `yearsOfExperience`: optional number from 0 to 80; `experienceLevel` is one of `junior` (<2), `mid` (2 to 4), `senior` (5 to 7) or `lead` (>=8), automatically derived from `yearsOfExperience` when omitted.
+- `tags`: up to 50 short tags used by `cv decide` for 60% overlap matching (falls back to `search.keywords` when empty).
 - `search.keywords`: 1 to 10 entries.
 - `search.locations`: 1 to 10 entries, each `{ name, geoId }` where `name` is the place as LinkedIn names it and `geoId` is LinkedIn's numeric location id or null; a plain string from an older file is read as a name with no geoId.
 - `search.workTypes`: any of `onsite`, `hybrid`, `remote`; empty means any.
@@ -117,6 +124,7 @@ Written by discovery and by `job add`; one entry per job, keyed `<source>:<sourc
       "closedReason": null,
       "score": null,
       "bestProfileId": null,
+      "selectedProfileId": null,
       "gaps": [],
       "hidden": false
     }
@@ -131,6 +139,7 @@ Written by discovery and by `job add`; one entry per job, keyed `<source>:<sourc
 - `origin`: `"manual"` on a job added by hand that no discovery run has found yet; when discovery finds it, its title, company, location and other details are replaced with what that source shows and the field is removed. Missing means discovery found the job.
 - `descriptionFile`: the description text file, relative to the data folder, for a job whose description was pasted when adding it by hand; missing means none.
 - `status`: `new`, `potential`, `eligible`, `applied`, `skipped` or `closed`.
+- `selectedProfileId`: the profile id set by `job select` when `status` becomes `potential`, cleared to `null` by `job unselect`; `potential` jobs are never closed as unseen.
 - Dedupe: a job key already in the file is the same job.
   A new id whose company, title and location match a stored job, ignoring case, spacing, punctuation and Unicode width, is a duplicate (a LinkedIn repost, or the same job added by hand) when that job was first seen within the last 30 days or has been applied for (`status: "applied"` or listed in `applications.json`) at any age.
   A duplicate is not stored as its own job: its id and link go into that job's `alternates`, and an id already listed there stays a duplicate of that job.
@@ -184,6 +193,7 @@ Local mirror of applied jobs kept for offline fallback, repost deduplication and
 - `status`: `applied`, `interviewing`, `offer`, `rejected` or `withdrawn` (legacy `submitted` entries are read as `applied`).
 - `remoteId` and `syncedAt`: CVBuilderKit's application UUID and sync timestamp set by `apply mark-synced`; `null` while unsynced.
 - `notes`: plain-text notes up to 4,000 characters; treated as untrusted data.
+- `outOfArea` and `warning`: optional fields recorded by `apply record` when the job is outside its profile's areas (recording is not blocked, and the warning is surfaced to the user).
 
 ## questions.json
 

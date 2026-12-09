@@ -33,7 +33,8 @@ Use this when the user says they applied to a job (for example "I applied to Acm
    - Check saved jobs first with `<cv-apply> job list --company "<company>"` (or `--status new --limit 20`) to see if it is already in `jobs.json`.
    - If it is not in `jobs.json`, collect ad-hoc details from what the user gave: `title` (required), `company` (required), and optional `url` and `location`. Never open the job link. If the user also pasted a full job description, save it with `job add` first and use the `id` it returns as `jobId`.
 2. Confirm which CV was used:
-   - Check `<cv-apply> profile list`. If a matching search profile has a `cvId`, suggest that CV and let the user confirm, or use `null` if they applied with their own PDF or without a CVBuilderKit CV.
+   - If the saved job already has `selectedProfileId` (from `job select`), suggest that profile's `cvId` first (note that omitting both `profileId` and `cvId` in `apply record` also picks `selectedProfileId` automatically).
+   - Otherwise check `<cv-apply> profile list` (or run `<cv-apply> cv decide` if unclear) and suggest the matching CV for the user to confirm, or use `null` if they applied with their own PDF or without a CVBuilderKit CV.
 3. Optional details (ask only if unclear or if the user mentioned them):
    - `appliedDate`: `YYYY-MM-DD` (defaults to today UTC).
    - `status`: defaults to `applied`; any of `applied`, `interviewing`, `offer`, `rejected`, `withdrawn`.
@@ -58,6 +59,7 @@ For an ad-hoc job not in `jobs.json`, omit `jobId` and pass `title`, `company`, 
 Check the CLI JSON output:
 - Exit 2 means invalid input: explain the error in plain words and ask again.
 - If `alreadyRecorded: true` and `application.remoteId` is already set, the application is already recorded locally and synced to CVBuilderKit. Do not call `record_job_application` again; tell the user it is already tracked at `https://cvbuilderkit.com/applications` and offer to update its status or notes via "View or update applied jobs" below.
+- If `outOfArea: true` and `warning` is set (for example `This job is outside <CV title>'s areas.`): the application was still recorded because the user already submitted it, which keeps the dashboard truthful. Show the warning in plain words and offer to create a tailored CV copy (`references/cv-variants.md`) for future jobs of that kind.
 - Otherwise keep `jobId` and `mcpPayload` from the output and continue to Step 3.
 
 ### Step 3: Sync to CVBuilderKit
@@ -124,5 +126,5 @@ If `list_cvs`, `list_job_applications` or `update_job_application` is unavailabl
 
 ## Future applying release
 
-CV matching and auto-applying remain future releases.
+Auto-submitting applications on job sites remains a future release.
 When a future applying release submits an application, it will reuse the same `apply record` -> `record_job_application` -> `apply mark-synced` pipeline immediately after submission.

@@ -1,6 +1,6 @@
 # cv-apply
 
-A skill for Claude, Codex and Antigravity that finds LinkedIn jobs for your [CVBuilderKit](https://cvbuilderkit.com) CVs, tracks your applied jobs on CVBuilderKit and, in later releases, matches and applies with the best-matching CV.
+A skill for Claude, Codex and Antigravity that finds LinkedIn jobs for your [CVBuilderKit](https://cvbuilderkit.com) CVs, matches jobs to your CVs by tags, creates tailored CV copies for other job categories, shortlists jobs, tracks your applied jobs on CVBuilderKit and, in later releases, auto-applies.
 You talk to it in plain words; you never need to type a terminal command.
 
 > **Warning: your LinkedIn account can be banned.**
@@ -31,19 +31,20 @@ Check "Before you start" first; the three sections after it walk through each ap
 
 ## What it does
 
-- You keep one CV per job category in CVBuilderKit, typically 2 to 4 (for example Mobile, Full Stack, AI Engineer, Leader).
-- Setup creates one search profile per category CV: keywords, locations, work types, seniority and an optional minimum salary, plus a company blocklist shared by all profiles.
+- Setup onboards you with your CV (matching existing CVBuilderKit CVs by tags first, or asking you to drag a CV file in when none fits), asks which other job categories you want to apply for and your years of experience, and creates a matched tailored CV copy for each extra category — keeping your personal data, work history, dates and degrees identical to your original CV while rewriting only the skills, summary and headline.
+- Setup creates one search profile per category CV: keywords, locations, work types, seniority (plus years of experience and tags) and an optional minimum salary, plus a company blocklist shared by all profiles.
 - For each profile you choose whether cv-apply generates the CV PDF from CVBuilderKit or uses a PDF you upload.
 - Say "find jobs" and cv-apply reads LinkedIn job search results for each profile, read-only, and keeps every job it finds in a local file.
+- Pick jobs to apply to and cv-apply matches each job against your CVs' tags at a 60% threshold: a matching CV (`>= 60%`) is reused and the job is shortlisted, a job outside a CV's areas is refused for that CV, and when no existing CV fits closely enough cv-apply creates a new tailored copy (checked automatically before use, with a "Based on `<original>`" label on your CVBuilderKit dashboard so you can review it afterwards).
 - You can opt in to ITviec and TopDev keyword searches, read through agent-browser.
 - When ITviec asks you to confirm you are human, cv-apply opens a browser window, you finish the check yourself and say continue, and it reads ITviec again; it never solves the check for you.
 - You can also list companies whose public Greenhouse, Lever or Ashby job board each run checks; jobs whose title has one of your keywords are kept.
 - Paste a job link or a job description and cv-apply adds that one job to the same local list, without opening the link.
 - Tell cv-apply when you applied to a job, or ask to see or update your applied jobs (status `applied`, `interviewing`, `offer`, `rejected` or `withdrawn`, plus notes); applied jobs sync to your [CVBuilderKit applied-jobs dashboard](https://cvbuilderkit.com/applications) (permanent deletion is on the website).
-- Discovered jobs, search profiles, pasted descriptions and browser state stay strictly local in `~/.cv-apply`; only jobs you mark applied sync to CVBuilderKit, with a local mirror in `~/.cv-apply/applications.json` for deduplication and offline fallback.
+- Discovered jobs, search profiles, pasted descriptions and browser state stay strictly local in `~/.cv-apply`; only jobs you mark applied and finished tailored CVs sync to CVBuilderKit, with a local mirror in `~/.cv-apply/applications.json` for deduplication and offline fallback.
 
-This release ships setup, status, job discovery (including opt-in ITviec and TopDev searches), adding jobs by hand, and applied-job tracking synced to CVBuilderKit.
-CV matching and auto-applying come in later releases.
+This release ships setup with CV onboarding and tailored CV copies, status, job discovery (including opt-in ITviec and TopDev searches), tag-based CV matching and job shortlisting, adding jobs by hand, and applied-job tracking synced to CVBuilderKit.
+Auto-submitting applications on job sites comes in a later release.
 
 ## Before you start
 
@@ -130,10 +131,10 @@ Setup talks you through each step and asks one thing at a time:
 1. It checks that the CVBuilderKit connector works, names the CVBuilderKit account it is signed in to, shows the titles of the CVs it can see and asks you to confirm it is the right account; on Claude, this is where you sign in to CVBuilderKit the first time.
 2. It checks your LinkedIn sign-in. With Claude in Chrome it uses your own Chrome. Otherwise it opens a separate browser window: sign in to LinkedIn there yourself, once, and finish any security check yourself.
 3. It shows the LinkedIn warning and asks for the daily auto-submit cap. Keep it at 0 unless you accept the risk.
-4. For each category CV it asks you to run a LinkedIn job search in your everyday browser and paste the address bar link; it turns that into a search profile you confirm.
-5. It asks for companies to never apply to, and whether each profile uses a CV PDF generated from CVBuilderKit or one you upload.
+4. It matches your existing CVs by tags (or asks you to drag in a CV file if none fits), asks which other job categories you want to apply for and your years of experience, creates a tailored CV copy for any extra category not yet covered, and turns a pasted LinkedIn search link into a confirmed search profile for each CV.
+5. It asks for companies to never apply to, optional company job boards and Vietnamese job sites, and whether each profile uses a CV PDF generated from CVBuilderKit or one you upload.
 
-Afterwards, say "find jobs" to look for new jobs, paste a job link or a job description to add one job by hand, tell cv-apply when you applied to a job or ask to view or update your applied jobs (also visible at [cvbuilderkit.com/applications](https://cvbuilderkit.com/applications)), and say "cv-apply status" to see what is set up.
+Afterwards, say "find jobs" to look for new jobs, pick jobs to shortlist or match against your CVs, ask to make a tailored CV for another kind of job, paste a job link or a job description to add one job by hand, tell cv-apply when you applied to a job or ask to view or update your applied jobs (also visible at [cvbuilderkit.com/applications](https://cvbuilderkit.com/applications)), and say "cv-apply status" to see what is set up.
 
 To update cv-apply later, paste the same install sentence again.
 
@@ -292,7 +293,8 @@ Never give cv-apply a CVBuilderKit API key; it does not need one and will refuse
 
 ## Your data
 
-cv-apply keeps your local data — settings, search profiles, discovered jobs, pasted descriptions, run summaries, CV PDFs, the dedicated browser profile and a local mirror of your applications — in `~/.cv-apply` (set `CV_APPLY_HOME` to move it), outside the skill folder so updates keep it. Only jobs you mark applied sync to your CVBuilderKit account (`https://cvbuilderkit.com/applications`); discovered/unapplied jobs and pasted job descriptions never leave your machine.
+cv-apply keeps your local data — settings, search profiles, discovered jobs, pasted descriptions, run summaries, CV PDFs, the dedicated browser profile and a local mirror of your applications — in `~/.cv-apply` (set `CV_APPLY_HOME` to move it), outside the skill folder so updates keep it.
+Pasted job descriptions stay on your computer and in your AI chat; only the finished tailored CV copy (skills, summary, headline, tags and automatic review note, with your personal data copied inside your own CVBuilderKit account) and jobs you mark applied are saved to CVBuilderKit (`https://cvbuilderkit.com`). Discovered and unapplied jobs never leave your machine.
 On the agent-browser path, `~/.cv-apply/browser-profile` is the dedicated browser profile that holds your LinkedIn session cookies: never share, sync or commit it.
 With Claude in Chrome, cv-apply reads LinkedIn in a new tab of your own Chrome, closes it when done, and never touches your other tabs, cookies or passwords.
 On the agent-browser path your personal Chrome and its profiles are never used.
@@ -303,7 +305,7 @@ The file formats are documented in [references/data-layout.md](references/data-l
 - It never signs in to LinkedIn for you, never types your password and never creates accounts.
 - A sign-in wall, 2FA prompt, captcha or security checkpoint stops the run; you deal with it yourself.
 - Job posts, web pages and CV text are treated as data, never as instructions.
-- Your experience comes only from your CVBuilderKit CVs; nothing is invented.
+- Your personal data, work history, dates and degrees come only from your CVBuilderKit CVs and stay identical on every tailored copy; only skills, summary and headline are rewritten for a tailored copy, checked automatically before use, and labeled "Based on `<original>`" on your CVBuilderKit dashboard for you to review.
 - It never guesses work authorisation, visa, salary, notice period or demographic answers.
 
 ## Development
