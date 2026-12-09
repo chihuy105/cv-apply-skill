@@ -3,13 +3,16 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { FILES, UserError, initHome, readDocument, resolveHome, updateDocument } from './lib/store.mjs';
+import { FILES, UserError, assertNoApplyLock, initHome, readApplyLock, readDocument, readOptionalDocument, resolveHome, updateDocument } from './lib/store.mjs';
 import {
   BROWSER_PATHS,
   addBoard,
   addToBlocklist,
+  applicantOf,
   buildStatus,
+  disableApply,
   disableSource,
+  enableApply,
   enableSource,
   listBoards,
   listSources,
@@ -19,6 +22,7 @@ import {
   removeFromBlocklist,
   removeBoard,
   removeProfile,
+  setApplicant,
   setDailyCap,
   upsertProfile,
   useAutoPdf,
@@ -32,6 +36,7 @@ import { addManualJobFromInput } from './lib/manual.mjs';
 import { forgetDescription, showJob } from './lib/descriptions.mjs';
 import { parseSearchUrl } from './lib/search-url.mjs';
 import { listApplications, listJobs, markApplicationSynced, recordApplication, selectJobs, unselectJobs, updateApplication } from './lib/applications.mjs';
+import { abortApply, completeSubmit, forgetSubmission, listPending, prepareApply, removePending } from './lib/apply.mjs';
 import { decideCvForJob, matchCvTags } from './lib/cv-match.mjs';
 import { readJobTags } from './lib/job-tags.mjs';
 import { applyQuestions } from './lib/forms.mjs';
@@ -61,6 +66,14 @@ const USAGE = `Usage: cv-apply <command>
   apply update                (status or notes update as JSON on stdin)
   apply list [--status <s...>] [--unsynced]
   apply questions <jobId>     (reads a Greenhouse or Lever job's application form; sends nothing)
+  apply prepare <jobId> [--allow-same-company]  (builds and checks the apply plan; sends nothing)
+  apply abort <jobId>
+  apply pending [confirm|remove <jobId>]
+  apply forget <jobId>         (deletes that job's saved submission plan and evidence)
+  apply on <greenhouse|lever|ashby|linkedin> [--accept-risk]
+  apply off <greenhouse|lever|ashby|linkedin>
+  applicant show
+  applicant set [--confirmed]  (applicant details as JSON on stdin; saved only with --confirmed)
   question list [--job <jobId>]
   question answer             (one answer as JSON on stdin)
   question forget <questionId> [--job <jobId>]
@@ -138,6 +151,8 @@ async function run(argv) {
       'remote-id': { type: 'string' },
       unsynced: { type: 'boolean' },
       job: { type: 'string' },
+      confirmed: { type: 'boolean' },
+      'allow-same-company': { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
   });
@@ -170,6 +185,9 @@ async function run(argv) {
           browserProfileExists: hasEntries(join(home, config.browser.profileDir)),
           fileExists: (relative) => existsSync(join(home, relative)),
           browser,
+          pending: readOptionalDocument(home, 'pending'),
+          applications: readOptionalDocument(home, 'applications'),
+          applyLock: readApplyLock(home),
         }),
       });
       return 0;
@@ -272,6 +290,21 @@ async function run(argv) {
         return 0;
       }
       throw usage();
+    case 'applicant':
+      if (sub === 'show' && rest.length === 0) {
+        print(applicantOf(readDocument(home, 'config')));
+        return 0;
+      }
+      if (sub === 'set' && rest.length === 0) {
+        const input = parseJson(readStdin(), 'The applicant input');
+        if (values.confirmed === true) {
+          print(updateDocument(home, 'config', (config) => setApplicant(config, input, { confirmed: true })));
+        } else {
+          print(setApplicant(readDocument(home, 'config'), input, { confirmed: false }));
+        }
+        return 0;
+      }
+      throw usage();
     case 'apply':
       if (sub === 'record' && rest.length === 0) {
         print(recordApplication(home, parseJson(readStdin(), 'The application input')));
@@ -291,7 +324,42 @@ async function run(argv) {
         return 0;
       }
       if (sub === 'questions' && rest.length === 1) {
+        assertNoApplyLock(home);
         print(await applyQuestions(home, rest[0]));
+        return 0;
+      }
+      if (sub === 'prepare' && rest.length === 1) {
+        print(prepareApply(home, rest[0], { allowSameCompany: values['allow-same-company'] === true }));
+        return 0;
+      }
+      if (sub === 'abort' && rest.length === 1) {
+        print(abortApply(home, rest[0]));
+        return 0;
+      }
+      if (sub === 'pending') {
+        if (rest.length === 0) {
+          print(listPending(home));
+          return 0;
+        }
+        if (rest.length === 2 && rest[0] === 'confirm') {
+          print(completeSubmit(home, { jobId: rest[1], confirmedBy: 'user' }));
+          return 0;
+        }
+        if (rest.length === 2 && rest[0] === 'remove') {
+          print(removePending(home, rest[1]));
+          return 0;
+        }
+      }
+      if (sub === 'forget' && rest.length === 1) {
+        print(forgetSubmission(home, rest[0]));
+        return 0;
+      }
+      if (sub === 'on' && rest.length === 1) {
+        print(updateDocument(home, 'config', (config) => enableApply(config, rest[0], values['accept-risk'] === true)));
+        return 0;
+      }
+      if (sub === 'off' && rest.length === 1) {
+        print(updateDocument(home, 'config', (config) => disableApply(config, rest[0])));
         return 0;
       }
       throw usage();
@@ -350,7 +418,8 @@ async function run(argv) {
     }
     case 'pdf':
       if (sub === 'auto' && rest.length === 1) {
-        print(updateDocument(home, 'profiles', (doc) => useAutoPdf(doc, rest[0])));
+        const profile = updateDocument(home, 'profiles', (doc) => useAutoPdf(doc, rest[0]));
+        print({ ...profile, pdfAutoAvailable: false, note: 'cv-apply cannot generate CV PDFs yet; until it can, applying needs your own PDF, set with pdf own <profileId> <path>.' });
         return 0;
       }
       if (sub === 'own' && rest.length === 2) {

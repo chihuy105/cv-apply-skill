@@ -1,0 +1,942 @@
+import { createHash, randomBytes } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve, sep } from 'node:path';
+import { addSubmittedApplication } from './applications.mjs';
+import { APPLY_SOURCES, SUBMITTED_MODES, allowance, localDateOf, noteSubmit, noteSuccess, normalizeLimits, recordStop, submittedRecords, systemTimeZone, utcDateOf } from './apply-limits.mjs';
+import { CV_MATCH_THRESHOLD_PERCENT } from './cv-match.mjs';
+import { createDuplicateIndex, normalizeText } from './dedupe.mjs';
+import { jobKey } from './jobs.mjs';
+import { requireJobId, resolveForm } from './questions.mjs';
+import { applicantOf, applySettings, companyKey, listApplySources } from './settings.mjs';
+import { SOURCES, identifyJobUrl } from './sources.mjs';
+import { SCHEMA_VERSION, UserError, assertNoApplyLock, readApplyLock, readDocument, readOptionalDocument, releaseApplyLock, withLock, writeDocument } from './store.mjs';
+
+export const SUBMISSIONS_DIR = 'submissions';
+export const TOKEN_MS = 15 * 60 * 1000;
+export const SUBMISSION_RETENTION_DAYS = 180;
+export const SAME_COMPANY_DAYS = 30;
+export const MAX_PDF_BYTES = 10 * 1024 * 1024;
+export const ATS_SOURCES = ['greenhouse', 'lever', 'ashby'];
+const DAY_MS = 24 * 60 * 60 * 1000;
+const SHA256 = /^[0-9a-f]{64}$/;
+const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+const EVIDENCE_FILES = ['plan.json', 'review.png', 'confirmation.png', 'confirmation.txt'];
+const MAX_CONFIRMATION = 4000;
+
+function sha256(buffer) {
+  return createHash('sha256').update(buffer).digest('hex');
+}
+
+function submissionDir(home, jobId) {
+  const id = requireJobId(jobId);
+  const base = resolve(home, SUBMISSIONS_DIR);
+  const dir = resolve(base, id.replace(':', '_'));
+  if (!dir.startsWith(base + sep)) throw new UserError('That job id does not map to a submissions folder.');
+  return dir;
+}
+
+function submissionFolder(jobId) {
+  const id = requireJobId(jobId);
+  return `${SUBMISSIONS_DIR}/${id.replace(':', '_')}`;
+}
+
+function writePrivateJson(path, value) {
+  const dir = dirname(path);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  chmodSync(dir, 0o700);
+  const buffer = Buffer.from(`${JSON.stringify(value, null, 2)}\n`, 'utf8');
+  const tmp = `${path}.tmp-${process.pid}`;
+  writeFileSync(tmp, buffer, { mode: 0o600 });
+  renameSync(tmp, path);
+  return buffer;
+}
+
+function findJob(jobsDoc, jobId) {
+  const jobs = jobsDoc && jobsDoc.jobs && typeof jobsDoc.jobs === 'object' && !Array.isArray(jobsDoc.jobs) ? jobsDoc.jobs : {};
+  const job = Object.hasOwn(jobs, jobId) ? jobs[jobId] : createDuplicateIndex(jobs).alternateOf(jobId);
+  if (!job) throw new UserError(`${jobId} is not in jobs.json; run job list to find the job id.`);
+  return job;
+}
+
+export function identityKeys(job) {
+  const keys = new Set();
+  if (!job || typeof job !== 'object') return [];
+  if (typeof job.id === 'string' && job.id) keys.add(job.id);
+  if (Array.isArray(job.alternates)) {
+    for (const alternate of job.alternates) {
+      if (alternate && typeof alternate.id === 'string' && alternate.id) keys.add(alternate.id);
+    }
+  }
+  if (typeof job.applyUrl === 'string' && job.applyUrl) {
+    try {
+      const found = identifyJobUrl(job.applyUrl);
+      if (ATS_SOURCES.includes(found.source)) keys.add(jobKey(found.source, found.sourceId));
+    } catch {}
+  }
+  return [...keys];
+}
+
+function takenKeys(jobsDoc, appsDoc, pendingDoc) {
+  const taken = new Map();
+  const jobs = jobsDoc && jobsDoc.jobs && typeof jobsDoc.jobs === 'object' ? jobsDoc.jobs : {};
+  const record = (entries, kind) => {
+    for (const entry of Array.isArray(entries) ? entries : []) {
+      if (!entry || typeof entry.jobId !== 'string') continue;
+      const keys = new Set([entry.jobId]);
+      if (Array.isArray(entry.identityKeys)) {
+        for (const key of entry.identityKeys) {
+          if (typeof key === 'string' && key) keys.add(key);
+        }
+      }
+      if (Object.hasOwn(jobs, entry.jobId)) {
+        for (const key of identityKeys(jobs[entry.jobId])) keys.add(key);
+      }
+      for (const key of keys) {
+        if (!taken.has(key)) taken.set(key, { jobId: entry.jobId, kind });
+      }
+    }
+  };
+  record(pendingDoc?.pending, 'pending');
+  record(appsDoc?.applications, 'application');
+  return taken;
+}
+
+export function pdfInfo(home, profile) {
+  if (!profile) return { ok: false, reason: 'Select a search profile first.' };
+  if (profile.pdf?.autoGenerate === true) {
+    return { ok: false, reason: `This search profile is set to pdf auto, and cv-apply cannot generate CV PDFs yet; set the CV PDF with pdf own ${profile.id} <path>.` };
+  }
+  const expected = `pdfs/${profile.id}.pdf`;
+  if (profile.pdf?.ownPdf !== expected) {
+    return { ok: false, reason: `This search profile has no CV PDF of its own; set it with pdf own ${profile.id} <path>.` };
+  }
+  const path = join(home, expected);
+  if (!existsSync(path)) {
+    return { ok: false, reason: `The CV PDF at ${expected} is missing; set it again with pdf own ${profile.id} <path>.` };
+  }
+  const stat = statSync(path);
+  if (!stat.isFile() || stat.size === 0) {
+    return { ok: false, reason: `The CV PDF at ${expected} is empty; set it again with pdf own ${profile.id} <path>.` };
+  }
+  if (stat.size > MAX_PDF_BYTES) {
+    return { ok: false, reason: `The CV PDF at ${expected} is larger than 10 MB; use a smaller PDF.` };
+  }
+  const buffer = readFileSync(path);
+  if (buffer.subarray(0, 5).toString('latin1') !== '%PDF-') {
+    return { ok: false, reason: `${expected} is not a valid PDF file.` };
+  }
+  const matches = buffer.toString('latin1').match(/\/Type\s*\/Page(?![A-Za-z])/g);
+  const pages = matches && matches.length > 0 ? matches.length : null;
+  return {
+    ok: true,
+    pdf: {
+      file: expected,
+      name: `${profile.id}.pdf`,
+      bytes: buffer.length,
+      pages,
+      sha256: sha256(buffer),
+    },
+  };
+}
+
+function cvGate(job, profile) {
+  if (!profile) return { ok: false, reason: `Shortlist the job first with job select ${job.id} --profile <id>.` };
+  const decision = job.cvDecision;
+  if (!decision || typeof decision !== 'object' || Array.isArray(decision) || decision.jobTitle !== (job.title ?? null) || decision.descriptionSha256 !== (job.descriptionSha256 ?? null)) {
+    return { ok: false, reason: `Run cv decide ${job.id} again; its saved result is missing or older than the job's title or description.` };
+  }
+  if (decision.action !== 'use') {
+    return { ok: false, reason: `The saved CV decision for ${job.id} is ${decision.action ?? 'not use'}, not use.` };
+  }
+  if (decision.cvId !== profile.cvId) {
+    return { ok: false, reason: `The saved CV decision chose ${decision.cvId}, not ${profile.cvId} of profile ${profile.id}.` };
+  }
+  if (typeof decision.overlapPercent !== 'number' || decision.overlapPercent < CV_MATCH_THRESHOLD_PERCENT) {
+    return { ok: false, reason: `The saved CV match is ${decision.overlapPercent ?? 0}%, below ${CV_MATCH_THRESHOLD_PERCENT}%.` };
+  }
+  if (profile.basedOnCvId) {
+    const review = profile.review;
+    if (!review || (review.verdict !== 'passed' && review.verdict !== 'flagged') || review.protectedFieldsMatch !== true) {
+      return { ok: false, reason: `Tailored CV profile ${profile.id} needs a passed or flagged review with protectedFieldsMatch: true.` };
+    }
+  }
+  return { ok: true, reason: null };
+}
+
+function daysBetween(fromDate, toDate) {
+  return Math.round((Date.parse(`${toDate}T00:00:00Z`) - Date.parse(`${fromDate}T00:00:00Z`)) / DAY_MS);
+}
+
+function matchApplicantLink(applicant, questionLabel) {
+  if (!applicant || !Array.isArray(applicant.links)) return null;
+  const haystack = ` ${normalizeText(questionLabel)} `;
+  for (const link of applicant.links) {
+    const needle = normalizeText(link.label);
+    if (needle && haystack.includes(` ${needle} `)) return link.url;
+  }
+  return null;
+}
+
+function fillStandardField(entry, { applicant, pdf, missing }) {
+  const required = entry.required === true;
+  const names = typeof entry.fieldKey === 'string' ? entry.fieldKey.split(',').map((part) => part.trim()).filter(Boolean) : [];
+  let value = null;
+  let origin = 'left-empty';
+  let applicantField = false;
+
+  if (names.includes('cover_letter') || names.includes('cover_letter_text') || names.includes('comments')) {
+    if (required) {
+      missing.push({ fieldKey: entry.fieldKey, questionId: null, label: entry.label, required: true, reason: 'cv-apply writes no cover letters or free comments; this form requires one.' });
+    }
+  } else if (names.includes('preferred_name')) {
+    if (required) {
+      missing.push({ fieldKey: entry.fieldKey, questionId: null, label: entry.label, required: true, reason: 'no-value' });
+    }
+  } else if (entry.kind === 'file' && names.includes('resume')) {
+    value = pdf ? pdf.name : null;
+    origin = 'cv-pdf';
+  } else if (names.includes('first_name')) {
+    applicantField = true;
+    value = applicant ? applicant.firstName : null;
+    origin = 'applicant';
+  } else if (names.includes('last_name')) {
+    applicantField = true;
+    value = applicant ? applicant.lastName : null;
+    origin = 'applicant';
+  } else if (names.includes('name')) {
+    applicantField = true;
+    value = applicant ? `${applicant.firstName} ${applicant.lastName}` : null;
+    origin = 'applicant';
+  } else if (names.includes('email')) {
+    applicantField = true;
+    value = applicant ? applicant.email : null;
+    origin = 'applicant';
+  } else if (names.includes('phone')) {
+    applicantField = true;
+    value = applicant ? applicant.phone : null;
+    origin = 'applicant';
+  } else if (names.includes('location')) {
+    applicantField = true;
+    value = applicant ? applicant.location : null;
+    origin = 'applicant';
+  } else if (names.includes('org')) {
+    applicantField = true;
+    value = applicant ? applicant.currentCompany : null;
+    origin = 'applicant';
+  } else if (required) {
+    missing.push({ fieldKey: entry.fieldKey, questionId: null, label: entry.label, required: true, reason: 'cv-apply cannot fill this required field.' });
+  }
+
+  if (applicantField && required && applicant && value === null) {
+    missing.push({ fieldKey: entry.fieldKey, questionId: null, label: entry.label, required: true, reason: 'The confirmed applicant details have no value for this field.' });
+  }
+
+  return {
+    section: 'standard',
+    fieldKey: entry.fieldKey,
+    label: entry.label,
+    kind: entry.kind,
+    required,
+    value,
+    origin,
+  };
+}
+
+function buildFields({ home, job, applicant, pdf }) {
+  const parsedSource = job.source === 'lever' || (job.source === 'greenhouse' && !String(job.sourceId).startsWith('eu-'));
+  if (!parsedSource) {
+    return {
+      form: {
+        known: false,
+        onScreen: true,
+        reason: 'This form is known only on screen; the site adapter reads every field before anything is filled.',
+      },
+      formGate: { gate: 'form', ok: true, reason: null },
+      fields: [
+        { section: 'standard', fieldKey: 'resume', label: 'Resume/CV', kind: 'file', required: true, value: pdf ? pdf.name : null, origin: 'cv-pdf' },
+        { section: 'standard', fieldKey: 'first_name', label: 'First Name', kind: 'text', required: true, value: applicant ? applicant.firstName : null, origin: 'applicant' },
+        { section: 'standard', fieldKey: 'last_name', label: 'Last Name', kind: 'text', required: true, value: applicant ? applicant.lastName : null, origin: 'applicant' },
+        { section: 'standard', fieldKey: 'email', label: 'Email', kind: 'text', required: true, value: applicant ? applicant.email : null, origin: 'applicant' },
+        { section: 'standard', fieldKey: 'phone', label: 'Phone', kind: 'text', required: false, value: applicant ? applicant.phone : null, origin: 'applicant' },
+        { section: 'standard', fieldKey: 'location', label: 'Location', kind: 'text', required: false, value: applicant ? applicant.location : null, origin: 'applicant' },
+        { section: 'standard', fieldKey: 'org', label: 'Current company', kind: 'text', required: false, value: applicant ? applicant.currentCompany : null, origin: 'applicant' },
+      ],
+      missing: [],
+      onScreenOnly: [],
+    };
+  }
+
+  let resolved;
+  try {
+    resolved = resolveForm(home, job.id);
+  } catch (err) {
+    if (!(err instanceof UserError)) throw err;
+    return {
+      form: { known: false, reason: err.message },
+      formGate: { gate: 'form', ok: false, reason: `Read the form first with apply questions ${job.id}. ${err.message}` },
+      fields: [],
+      missing: [],
+      onScreenOnly: [],
+    };
+  }
+
+  const fields = [];
+  const missing = [];
+
+  for (const entry of resolved.standard) {
+    fields.push(fillStandardField(entry, { applicant, pdf, missing }));
+  }
+
+  for (const question of resolved.questions) {
+    if (question.answer.state === 'saved') {
+      fields.push({
+        section: 'question',
+        fieldKey: question.fieldKey,
+        questionId: question.questionId,
+        label: question.label,
+        kind: question.kind,
+        required: question.required,
+        value: question.answer.value,
+        origin: 'question-bank',
+        savedAt: question.answer.savedAt,
+        scope: question.answer.scope,
+        givenFor: question.answer.givenFor,
+      });
+      continue;
+    }
+    if (question.category === 'link') {
+      const linkUrl = matchApplicantLink(applicant, question.label);
+      if (linkUrl) {
+        fields.push({
+          section: 'question',
+          fieldKey: question.fieldKey,
+          questionId: question.questionId,
+          label: question.label,
+          kind: question.kind,
+          required: question.required,
+          value: linkUrl,
+          origin: 'applicant',
+        });
+        continue;
+      }
+    }
+    fields.push({
+      section: 'question',
+      fieldKey: question.fieldKey,
+      questionId: question.questionId,
+      label: question.label,
+      kind: question.kind,
+      required: question.required,
+      value: null,
+      origin: 'left-empty',
+    });
+    if (question.required) {
+      missing.push({
+        fieldKey: question.fieldKey,
+        questionId: question.questionId,
+        label: question.label,
+        required: true,
+        reason: question.answer.reason,
+      });
+    }
+  }
+
+  for (const entry of resolved.onScreenOnly) {
+    if (entry.required === true) {
+      missing.push({
+        fieldKey: entry.fieldKey ?? null,
+        questionId: null,
+        label: entry.label,
+        required: true,
+        reason: `on-screen-only: ${entry.reason}`,
+      });
+    }
+  }
+
+  return {
+    form: {
+      known: true,
+      onScreen: false,
+      source: resolved.source,
+      formUrl: resolved.formUrl,
+      readFrom: resolved.readFrom,
+      fetchedAt: resolved.fetchedAt,
+      counts: resolved.counts,
+    },
+    formGate: { gate: 'form', ok: true, reason: null },
+    fields,
+    missing,
+    onScreenOnly: resolved.onScreenOnly,
+  };
+}
+
+export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pendingDoc, job, allowSameCompany = false, now, timeZone, ignorePacing = false }) {
+  const profiles = Array.isArray(profilesDoc?.profiles) ? profilesDoc.profiles : [];
+  const profile = job.selectedProfileId ? profiles.find((item) => item && item.id === job.selectedProfileId) ?? null : null;
+
+  let jobReason = null;
+  if (job.status === 'applied') jobReason = `${job.id} is already marked applied.`;
+  else if (job.status === 'closed') jobReason = `${job.id} is closed.`;
+  else if (job.status !== 'potential' || !job.selectedProfileId) jobReason = `Shortlist the job first with job select ${job.id} --profile <id>.`;
+  else if (!profile) jobReason = `The selected search profile "${job.selectedProfileId}" is not in profiles.json.`;
+
+  const label = SOURCES[job.source]?.label ?? job.source;
+  const apply = applySettings(config);
+  const sourceSwitch = listApplySources(config).find((item) => item.source === job.source);
+  let sourceReason = null;
+  if (!APPLY_SOURCES.includes(job.source)) {
+    sourceReason = `cv-apply cannot send applications for ${label} jobs.`;
+  } else if (!sourceSwitch || !sourceSwitch.on) {
+    sourceReason = `Applying on ${label} is off; the user turns it on with apply on ${job.source}.`;
+  } else if (job.source === 'linkedin') {
+    if (apply.linkedinOff) {
+      sourceReason = `LinkedIn applying was switched off after a ${apply.linkedinOff.reason} notice at ${apply.linkedinOff.at}; only the user can turn it on again with apply on linkedin --accept-risk.`;
+    } else if (!apply.linkedinApplyRiskAcceptedAt) {
+      sourceReason = 'LinkedIn applying needs --accept-risk; turn it on with apply on linkedin --accept-risk.';
+    }
+  }
+
+  const cv = cvGate(job, profile);
+  const pdfResult = pdfInfo(home, profile);
+  const pdf = pdfResult.ok ? pdfResult.pdf : null;
+  const applicant = applicantOf(config);
+
+  const jobCompanyKey = companyKey(job.company);
+  let blocklistReason = null;
+  if (!jobCompanyKey) {
+    blocklistReason = 'The job has no company name cv-apply can check.';
+  } else {
+    const blocked = (Array.isArray(config.companyBlocklist) ? config.companyBlocklist : []).find((name) => {
+      const key = companyKey(name);
+      return key && key === jobCompanyKey;
+    });
+    if (blocked) blocklistReason = `Company "${job.company}" matches "${blocked}" on the company blocklist.`;
+  }
+
+  const keys = identityKeys(job);
+  const taken = takenKeys(jobsDoc, appsDoc, pendingDoc);
+  let dupMatch = null;
+  for (const key of keys) {
+    const found = taken.get(key);
+    if (found) {
+      dupMatch = found;
+      break;
+    }
+  }
+  const duplicateReason = dupMatch
+    ? dupMatch.kind === 'pending'
+      ? `This job already has a pending submit (${dupMatch.jobId}).`
+      : `This job already has an application (${dupMatch.jobId}).`
+    : null;
+
+  let companyReason = null;
+  if (!allowSameCompany) {
+    if (!jobCompanyKey) {
+      companyReason = 'The job has no company name cv-apply can check.';
+    } else {
+      const todayLocal = localDateOf(now, timeZone);
+      const jobsMap = jobsDoc && jobsDoc.jobs && typeof jobsDoc.jobs === 'object' ? jobsDoc.jobs : {};
+      const checkRecent = (entries, dateField) => {
+        for (const entry of Array.isArray(entries) ? entries : []) {
+          if (!entry || typeof entry !== 'object') continue;
+          const date = typeof entry[dateField] === 'string' && DATE_PATTERN.test(entry[dateField]) ? entry[dateField] : null;
+          if (!date) continue;
+          const name = entry.company ?? jobsMap[entry.jobId]?.company ?? null;
+          if (companyKey(name) !== jobCompanyKey) continue;
+          const diff = daysBetween(date, todayLocal);
+          if (diff >= 0 && diff < SAME_COMPANY_DAYS) {
+            return { jobId: entry.jobId, date };
+          }
+        }
+        return null;
+      };
+      const recent = checkRecent(pendingDoc?.pending, 'localDate') ?? checkRecent(appsDoc?.applications, 'appliedDate');
+      if (recent) {
+        companyReason = `Already applied to ${job.company} (${recent.jobId} on ${recent.date}) within the last ${SAME_COMPANY_DAYS} days; pass --allow-same-company to override.`;
+      }
+    }
+  }
+
+  const formBundle = buildFields({ home, job, applicant, pdf });
+  const requiredMissing = formBundle.missing.filter((item) => item.required);
+  const questionsReason = requiredMissing.length === 0
+    ? null
+    : `${requiredMissing.length} required ${requiredMissing.length === 1 ? 'field or question needs' : 'fields or questions need'} an answer or cannot be filled automatically.`;
+
+  const limits = allowance({
+    config,
+    limits: normalizeLimits(pendingDoc?.limits),
+    records: submittedRecords(appsDoc?.applications, pendingDoc?.pending),
+    source: job.source,
+    now,
+    timeZone,
+    ignorePacing,
+  });
+
+  const gates = [
+    { gate: 'job', ok: jobReason === null, reason: jobReason },
+    { gate: 'source', ok: sourceReason === null, reason: sourceReason },
+    { gate: 'cv', ok: cv.ok, reason: cv.reason },
+    { gate: 'pdf', ok: pdfResult.ok, reason: pdfResult.ok ? null : pdfResult.reason },
+    { gate: 'applicant', ok: applicant !== null, reason: applicant ? null : 'Confirm the applicant details first with applicant set.' },
+    { gate: 'blocklist', ok: blocklistReason === null, reason: blocklistReason },
+    { gate: 'duplicate', ok: duplicateReason === null, reason: duplicateReason },
+    { gate: 'company', ok: companyReason === null, reason: companyReason },
+    formBundle.formGate,
+    { gate: 'questions', ok: questionsReason === null, reason: questionsReason },
+    { gate: 'limits', ok: limits.ok, reason: limits.ok ? null : limits.reasons.join(' ') },
+  ];
+
+  return {
+    gates,
+    ready: gates.every((gate) => gate.ok),
+    profile,
+    pdf,
+    applicant,
+    form: formBundle.form,
+    fields: formBundle.fields,
+    missing: formBundle.missing,
+    onScreenOnly: formBundle.onScreenOnly,
+    limits,
+  };
+}
+
+export function prepareApply(home, jobId, { allowSameCompany = false, now = new Date().toISOString(), timeZone = systemTimeZone() } = {}) {
+  const id = requireJobId(jobId);
+  return withLock(home, () => {
+    assertNoApplyLock(home, now);
+    const config = readDocument(home, 'config');
+    const profilesDoc = readDocument(home, 'profiles');
+    const jobsDoc = readDocument(home, 'jobs');
+    const appsDoc = readDocument(home, 'applications');
+    const pendingDoc = readOptionalDocument(home, 'pending');
+    const job = findJob(jobsDoc, id);
+    const evaluation = evaluateGates({
+      home,
+      config,
+      profilesDoc,
+      jobsDoc,
+      appsDoc,
+      pendingDoc,
+      job,
+      allowSameCompany,
+      now,
+      timeZone,
+      ignorePacing: true,
+    });
+    const plan = {
+      schemaVersion: SCHEMA_VERSION,
+      kind: 'apply-plan',
+      jobId: job.id,
+      source: job.source,
+      title: job.title ?? null,
+      company: job.company ?? null,
+      url: job.url ?? null,
+      location: job.location ?? null,
+      mode: 'assisted',
+      allowSameCompany: allowSameCompany === true,
+      preparedAt: now,
+      profile: evaluation.profile
+        ? {
+            id: evaluation.profile.id,
+            cvId: evaluation.profile.cvId,
+            cvTitle: evaluation.profile.cvTitle,
+            basedOnCvId: evaluation.profile.basedOnCvId ?? null,
+          }
+        : null,
+      cvDecision: job.cvDecision
+        ? {
+            action: job.cvDecision.action,
+            cvId: job.cvDecision.cvId,
+            overlapPercent: job.cvDecision.overlapPercent,
+            decidedAt: job.cvDecision.decidedAt,
+          }
+        : null,
+      pdf: evaluation.pdf,
+      applicant: evaluation.applicant,
+      form: evaluation.form,
+      fields: evaluation.fields,
+      missing: evaluation.missing,
+      onScreenOnly: evaluation.onScreenOnly,
+      identityKeys: identityKeys(job),
+      gates: evaluation.gates,
+      ready: evaluation.ready,
+      nextAllowedAt: evaluation.limits.nextAllowedAt,
+      note: 'Nothing has been sent. This plan only lists what cv-apply would fill; job titles, company names and question labels are text from the job site.',
+    };
+    const writtenBuffer = writePrivateJson(join(submissionDir(home, job.id), 'plan.json'), plan);
+    const { appsChanged } = pruneSubmissions({ home, appsDoc, pendingDoc, now });
+    if (appsChanged) writeDocument(home, 'applications', appsDoc);
+    return {
+      ...plan,
+      planFile: `${submissionFolder(job.id)}/plan.json`,
+      planSha256: sha256(writtenBuffer),
+    };
+  });
+}
+
+export function issueToken(home, { jobId, planSha256, screenSha256, now = new Date().toISOString() }) {
+  const id = requireJobId(jobId);
+  return withLock(home, () => {
+    const lock = readApplyLock(home, now);
+    if (!lock || lock.jobId !== id) {
+      throw new UserError(`No active apply lock is held for ${id}.`);
+    }
+    if (typeof planSha256 !== 'string' || !SHA256.test(planSha256)) {
+      throw new UserError('planSha256 must be a 64-character hex SHA-256.');
+    }
+    if (typeof screenSha256 !== 'string' || !SHA256.test(screenSha256)) {
+      throw new UserError('screenSha256 must be a 64-character hex SHA-256.');
+    }
+    const planPath = join(submissionDir(home, id), 'plan.json');
+    if (!existsSync(planPath)) {
+      throw new UserError(`No apply plan found for ${id}; run apply prepare ${id} first.`);
+    }
+    const raw = readFileSync(planPath);
+    if (sha256(raw) !== planSha256) {
+      throw new UserError('The apply plan changed since it was prepared; run apply prepare again.');
+    }
+    const plan = JSON.parse(raw.toString('utf8'));
+    if (plan.jobId !== id) {
+      throw new UserError(`The apply plan is for ${plan.jobId}, not ${id}.`);
+    }
+    if (plan.ready !== true) {
+      throw new UserError(`The apply plan for ${id} is not ready; resolve all failing gates first.`);
+    }
+    const pendingDoc = readOptionalDocument(home, 'pending');
+    if (!Array.isArray(pendingDoc.tokens)) pendingDoc.tokens = [];
+    if (!Array.isArray(pendingDoc.pending)) pendingDoc.pending = [];
+    for (const entry of pendingDoc.tokens) {
+      if (entry && entry.jobId === id && !entry.usedAt && !entry.voidedAt) {
+        entry.voidedAt = now;
+      }
+    }
+    const nowMs = Date.parse(now);
+    pendingDoc.tokens = pendingDoc.tokens.filter((entry) => {
+      if (!entry || typeof entry !== 'object') return false;
+      const settledAt = entry.usedAt ?? entry.voidedAt ?? entry.expiresAt;
+      const ms = typeof settledAt === 'string' ? Date.parse(settledAt) : Number.NaN;
+      return !Number.isNaN(ms) && nowMs - ms <= DAY_MS;
+    });
+    const token = randomBytes(32).toString('hex');
+    const expiresAt = new Date(nowMs + TOKEN_MS).toISOString();
+    pendingDoc.tokens.push({
+      tokenSha256: sha256(token),
+      jobId: id,
+      planSha256,
+      screenSha256,
+      issuedAt: now,
+      expiresAt,
+      usedAt: null,
+      voidedAt: null,
+    });
+    writeDocument(home, 'pending', pendingDoc);
+    return { token, expiresAt };
+  });
+}
+
+export function beginSubmit(home, { jobId, token, planSha256, screenSha256, now = new Date().toISOString(), timeZone = systemTimeZone(), random = Math.random }) {
+  const id = requireJobId(jobId);
+  return withLock(home, () => {
+    const lock = readApplyLock(home, now);
+    if (!lock || lock.jobId !== id) {
+      throw new UserError(`No active apply lock is held for ${id}.`);
+    }
+    const pendingDoc = readOptionalDocument(home, 'pending');
+    if (!Array.isArray(pendingDoc.tokens)) pendingDoc.tokens = [];
+    if (!Array.isArray(pendingDoc.pending)) pendingDoc.pending = [];
+    const entry = pendingDoc.tokens.find((item) => item && item.tokenSha256 === sha256(String(token ?? ''))) ?? null;
+    if (!entry) {
+      throw new UserError('That send token is not valid; fill the form again to get a new one.');
+    }
+    const mismatch = entry.jobId !== id || entry.planSha256 !== planSha256 || entry.screenSha256 !== screenSha256;
+    const alreadyUsed = Boolean(entry.usedAt);
+    const voided = Boolean(entry.voidedAt);
+    const expired = Date.parse(now) >= Date.parse(entry.expiresAt);
+    if (mismatch || alreadyUsed || voided || expired) {
+      if (!entry.usedAt) {
+        entry.usedAt = now;
+        writeDocument(home, 'pending', pendingDoc);
+      }
+      if (alreadyUsed || voided) throw new UserError('That send token was already used or voided; fill the form again to get a new one.');
+      if (expired) throw new UserError('That send token has expired; fill the form again to get a new one.');
+      throw new UserError('That send token does not match this plan and screen; fill the form again to get a new one.');
+    }
+    entry.usedAt = now;
+    writeDocument(home, 'pending', pendingDoc);
+
+    const planPath = join(submissionDir(home, id), 'plan.json');
+    if (!existsSync(planPath)) {
+      throw new UserError(`No apply plan found for ${id}; run apply prepare ${id} first.`);
+    }
+    const raw = readFileSync(planPath);
+    if (sha256(raw) !== planSha256) {
+      throw new UserError('The apply plan changed since it was prepared; run apply prepare again.');
+    }
+    const plan = JSON.parse(raw.toString('utf8'));
+    if (plan.jobId !== id) {
+      throw new UserError(`The apply plan is for ${plan.jobId}, not ${id}.`);
+    }
+    if (!SUBMITTED_MODES.includes(plan.mode)) {
+      throw new UserError(`The apply plan mode "${plan.mode}" cannot be submitted.`);
+    }
+
+    const config = readDocument(home, 'config');
+    const profilesDoc = readDocument(home, 'profiles');
+    const jobsDoc = readDocument(home, 'jobs');
+    const appsDoc = readDocument(home, 'applications');
+    const job = findJob(jobsDoc, id);
+    const evaluation = evaluateGates({
+      home,
+      config,
+      profilesDoc,
+      jobsDoc,
+      appsDoc,
+      pendingDoc,
+      job,
+      allowSameCompany: plan.allowSameCompany === true,
+      now,
+      timeZone,
+      ignorePacing: false,
+    });
+    const failures = evaluation.gates.filter((gate) => !gate.ok).map((gate) => gate.reason);
+    if (evaluation.pdf && (!plan.pdf || evaluation.pdf.sha256 !== plan.pdf.sha256)) {
+      failures.push('The CV PDF changed since the apply plan was prepared; run apply prepare again.');
+    }
+    const currentApplicant = evaluation.applicant;
+    const planApplicant = plan.applicant;
+    if (
+      currentApplicant &&
+      (!planApplicant ||
+        currentApplicant.firstName !== planApplicant.firstName ||
+        currentApplicant.lastName !== planApplicant.lastName ||
+        currentApplicant.email !== planApplicant.email ||
+        (currentApplicant.phone ?? null) !== (planApplicant.phone ?? null) ||
+        (currentApplicant.location ?? null) !== (planApplicant.location ?? null))
+    ) {
+      failures.push('The confirmed applicant details changed since the apply plan was prepared; run apply prepare again.');
+    }
+    if (failures.length > 0) {
+      throw new UserError(failures.join(' '));
+    }
+
+    const record = {
+      jobId: job.id,
+      source: job.source,
+      title: job.title ?? plan.title,
+      company: job.company ?? plan.company,
+      url: job.url ?? null,
+      location: job.location ?? null,
+      profileId: evaluation.profile.id,
+      cvId: evaluation.profile.cvId,
+      pdfSha256: evaluation.pdf.sha256,
+      mode: plan.mode,
+      submittedAt: now,
+      localDate: localDateOf(now, timeZone),
+      utcDate: utcDateOf(now),
+      identityKeys: Array.isArray(plan.identityKeys) ? [...plan.identityKeys] : identityKeys(job),
+      planSha256,
+      screenSha256,
+      evidence: { folder: submissionFolder(job.id), files: [] },
+    };
+    pendingDoc.pending.push(record);
+    const limits = normalizeLimits(pendingDoc.limits);
+    noteSubmit(limits, job.source, now, random);
+    pendingDoc.limits = limits;
+    writeDocument(home, 'pending', pendingDoc);
+    return record;
+  });
+}
+
+export function completeSubmit(home, { jobId, confirmationText = null, confirmedBy = 'screen', now = new Date().toISOString(), timeZone = systemTimeZone() }) {
+  const id = requireJobId(jobId);
+  return withLock(home, () => {
+    const pendingDoc = readOptionalDocument(home, 'pending');
+    if (!Array.isArray(pendingDoc.pending)) pendingDoc.pending = [];
+    const index = pendingDoc.pending.findIndex((item) => item && item.jobId === id);
+    if (index < 0) throw new UserError(`No pending submit found for ${id}.`);
+    const pending = pendingDoc.pending[index];
+    const jobsDoc = readDocument(home, 'jobs');
+    const appsDoc = readDocument(home, 'applications');
+    const existing = Array.isArray(appsDoc.applications) ? appsDoc.applications.find((entry) => entry && entry.jobId === id) ?? null : null;
+    if (existing) {
+      pendingDoc.pending.splice(index, 1);
+      if (readApplyLock(home, now)?.jobId === id) releaseApplyLock(home, id, now);
+      writeDocument(home, 'pending', pendingDoc);
+      return { outcome: 'already-recorded', application: existing };
+    }
+
+    const dir = submissionDir(home, id);
+    const folder = submissionFolder(id);
+    if (typeof confirmationText === 'string') {
+      const cleaned = confirmationText
+        .replace(/\r\n?/g, '\n')
+        .replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/g, ' ')
+        .trim()
+        .slice(0, MAX_CONFIRMATION);
+      if (cleaned) {
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        chmodSync(dir, 0o700);
+        writeFileSync(join(dir, 'confirmation.txt'), `${cleaned}\n`, { mode: 0o600 });
+      }
+    }
+    const files = [];
+    for (const name of EVIDENCE_FILES) {
+      const filePath = join(dir, name);
+      if (existsSync(filePath)) {
+        chmodSync(filePath, 0o600);
+        files.push(name);
+      }
+    }
+    const evidence = { folder, files };
+    const notes = `Submitted by cv-apply on ${pending.localDate}, ${confirmedBy === 'screen' ? 'confirmed on screen' : 'confirmed by the user'}.`;
+    const { entry, mcpPayload } = addSubmittedApplication(jobsDoc, appsDoc, { ...pending, evidence }, { notes, now });
+    pendingDoc.pending.splice(index, 1);
+    const limits = normalizeLimits(pendingDoc.limits);
+    noteSuccess(limits, pending.source);
+    pendingDoc.limits = limits;
+    if (readApplyLock(home, now)?.jobId === id) releaseApplyLock(home, id, now);
+    pruneSubmissions({ home, appsDoc, pendingDoc, now });
+    writeDocument(home, 'jobs', jobsDoc);
+    writeDocument(home, 'applications', appsDoc);
+    writeDocument(home, 'pending', pendingDoc);
+    return { outcome: 'recorded', application: entry, mcpPayload };
+  });
+}
+
+export function recordApplyStop(home, { jobId, kind, now = new Date().toISOString(), timeZone = systemTimeZone() }) {
+  const id = requireJobId(jobId);
+  return withLock(home, () => {
+    const config = readDocument(home, 'config');
+    const jobsDoc = readDocument(home, 'jobs');
+    const pendingDoc = readOptionalDocument(home, 'pending');
+    if (!Array.isArray(pendingDoc.pending)) pendingDoc.pending = [];
+    const index = pendingDoc.pending.findIndex((item) => item && item.jobId === id);
+    const pending = index >= 0 ? pendingDoc.pending[index] : null;
+    const source = pending ? pending.source : findJob(jobsDoc, id).source;
+    const limits = normalizeLimits(pendingDoc.limits);
+    const result = recordStop(limits, applySettings(config), { source, kind, now, timeZone });
+    pendingDoc.limits = limits;
+    if (kind === 'failed-submit' && index >= 0) pendingDoc.pending.splice(index, 1);
+    if (readApplyLock(home, now)?.jobId === id) releaseApplyLock(home, id, now);
+    writeDocument(home, 'config', config);
+    writeDocument(home, 'pending', pendingDoc);
+    return result;
+  });
+}
+
+export function abortApply(home, jobId, { now = new Date().toISOString() } = {}) {
+  const id = requireJobId(jobId);
+  return withLock(home, () => {
+    const released = releaseApplyLock(home, id, now);
+    const pendingDoc = readOptionalDocument(home, 'pending');
+    let tokensVoided = 0;
+    if (Array.isArray(pendingDoc.tokens)) {
+      for (const entry of pendingDoc.tokens) {
+        if (entry && entry.jobId === id && !entry.usedAt && !entry.voidedAt) {
+          entry.voidedAt = now;
+          tokensVoided += 1;
+        }
+      }
+    }
+    if (tokensVoided > 0) writeDocument(home, 'pending', pendingDoc);
+    return { jobId: id, released, tokensVoided };
+  });
+}
+
+export function listPending(home) {
+  const pendingDoc = readOptionalDocument(home, 'pending');
+  const pending = (Array.isArray(pendingDoc.pending) ? pendingDoc.pending : []).map((item) => ({
+    jobId: item.jobId,
+    source: item.source,
+    title: item.title,
+    company: item.company,
+    mode: item.mode,
+    submittedAt: item.submittedAt,
+    localDate: item.localDate,
+  }));
+  return { pending, lock: readApplyLock(home) };
+}
+
+export function removePending(home, jobId, { now = new Date().toISOString() } = {}) {
+  const id = requireJobId(jobId);
+  return withLock(home, () => {
+    const pendingDoc = readOptionalDocument(home, 'pending');
+    if (!Array.isArray(pendingDoc.pending)) pendingDoc.pending = [];
+    const index = pendingDoc.pending.findIndex((item) => item && item.jobId === id);
+    if (index < 0) throw new UserError(`No pending submit found for ${id}.`);
+    pendingDoc.pending.splice(index, 1);
+    if (readApplyLock(home, now)?.jobId === id) releaseApplyLock(home, id, now);
+    writeDocument(home, 'pending', pendingDoc);
+    return { jobId: id, removed: true };
+  });
+}
+
+export function forgetSubmission(home, jobId, { now = new Date().toISOString() } = {}) {
+  const id = requireJobId(jobId);
+  return withLock(home, () => {
+    if (readApplyLock(home, now)?.jobId === id) {
+      throw new UserError(`An application for ${id} is in progress; run apply abort ${id} first.`);
+    }
+    const pendingDoc = readOptionalDocument(home, 'pending');
+    if (Array.isArray(pendingDoc.pending) && pendingDoc.pending.some((item) => item && item.jobId === id)) {
+      throw new UserError(`cv-apply has a pending submit for ${id}; resolve it with apply pending confirm ${id} or apply pending remove ${id} first.`);
+    }
+    const dir = submissionDir(home, id);
+    const removed = existsSync(dir);
+    rmSync(dir, { recursive: true, force: true });
+    const appsDoc = readDocument(home, 'applications');
+    let applicationUpdated = false;
+    if (Array.isArray(appsDoc.applications)) {
+      for (const entry of appsDoc.applications) {
+        if (entry && entry.jobId === id) {
+          entry.evidence = null;
+          entry.evidenceForgottenAt = now;
+          applicationUpdated = true;
+        }
+      }
+    }
+    if (applicationUpdated) writeDocument(home, 'applications', appsDoc);
+    return { jobId: id, removed, applicationUpdated };
+  });
+}
+
+export function pruneSubmissions({ home, appsDoc, pendingDoc, now }) {
+  const baseDir = join(home, SUBMISSIONS_DIR);
+  if (!existsSync(baseDir)) return { removed: [], appsChanged: false };
+  const lockJobId = readApplyLock(home, now)?.jobId ?? null;
+  const pendingIds = new Set((Array.isArray(pendingDoc?.pending) ? pendingDoc.pending : []).map((item) => item?.jobId).filter(Boolean));
+  const appsByJobId = new Map(
+    (Array.isArray(appsDoc?.applications) ? appsDoc.applications : [])
+      .filter((item) => item && typeof item.jobId === 'string')
+      .map((item) => [item.jobId, item]),
+  );
+  const nowMs = Date.parse(now);
+  const removed = [];
+  let appsChanged = false;
+  for (const dirent of readdirSync(baseDir, { withFileTypes: true })) {
+    if (!dirent.isDirectory()) continue;
+    const dir = join(baseDir, dirent.name);
+    const jobId = dirent.name.replace('_', ':');
+    if (jobId === lockJobId || pendingIds.has(jobId)) continue;
+    const app = appsByJobId.get(jobId) ?? null;
+    let baseMs;
+    if (app) {
+      const ts = app.statusUpdatedAt ?? app.submittedAt;
+      baseMs = typeof ts === 'string' ? Date.parse(ts) : Number.NaN;
+    } else {
+      const planPath = join(dir, 'plan.json');
+      baseMs = existsSync(planPath) ? statSync(planPath).mtimeMs : statSync(dir).mtimeMs;
+    }
+    if (!Number.isNaN(baseMs) && nowMs - baseMs > SUBMISSION_RETENTION_DAYS * DAY_MS) {
+      rmSync(dir, { recursive: true, force: true });
+      removed.push(jobId);
+      if (app) {
+        app.evidence = null;
+        app.evidenceForgottenAt = now;
+        appsChanged = true;
+      }
+    }
+  }
+  return { removed, appsChanged };
+}

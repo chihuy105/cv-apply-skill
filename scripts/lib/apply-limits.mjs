@@ -149,7 +149,7 @@ export function paceCheck(limits, source, now) {
   return { ok: !waiting, nextAllowedAt: waiting ? new Date(next).toISOString() : null };
 }
 
-export function allowance({ config, limits, records, source, now, timeZone }) {
+export function allowance({ config, limits, records, source, now, timeZone, ignorePacing = false }) {
   const reasons = [];
   const cap = effectiveCap(config);
   const usedToday = countLocalDay(records, now, timeZone);
@@ -171,7 +171,7 @@ export function allowance({ config, limits, records, source, now, timeZone }) {
     if (hour < LINKEDIN_START_HOUR || hour >= LINKEDIN_END_HOUR) reasons.push('LinkedIn applications are sent only between 09:00 and 19:00 local time.');
   }
   const pace = paceCheck(limits, source, now);
-  if (!pace.ok) reasons.push(`The next application may be sent at ${pace.nextAllowedAt}.`);
+  if (!pace.ok && !ignorePacing) reasons.push(`The next application may be sent at ${pace.nextAllowedAt}.`);
   return { ok: reasons.length === 0, reasons, cap: { ...cap, usedToday, remainingToday }, linkedin, nextAllowedAt: pace.nextAllowedAt };
 }
 

@@ -1,9 +1,10 @@
+import { localDateOf, systemTimeZone } from './apply-limits.mjs';
 import { titleMatches } from './ats.mjs';
 import { createDuplicateIndex, duplicateKey, normalizeText } from './dedupe.mjs';
 import { jobKey, normalizeTitle } from './jobs.mjs';
 import { normalizeCompanyName } from './settings.mjs';
 import { hashId, identifyJobUrl } from './sources.mjs';
-import { UserError, readDocument, updateDocument, withLock, writeDocument } from './store.mjs';
+import { UserError, assertNoApplyLock, readDocument, readOptionalDocument, updateDocument, withLock, writeDocument } from './store.mjs';
 
 export const APPLICATION_STATUSES = ['applied', 'interviewing', 'offer', 'rejected', 'withdrawn'];
 export const JOB_STATUSES = ['new', 'potential', 'eligible', 'applied', 'skipped', 'closed'];
@@ -98,8 +99,8 @@ function utcTomorrow(now) {
   return new Date(Date.UTC(base.getUTCFullYear(), base.getUTCMonth(), base.getUTCDate() + 1)).toISOString().slice(0, 10);
 }
 
-export function parseAppliedDate(value, now = new Date().toISOString()) {
-  if (value === undefined || value === null || value === '') return now.slice(0, 10);
+export function parseAppliedDate(value, now = new Date().toISOString(), timeZone = systemTimeZone()) {
+  if (value === undefined || value === null || value === '') return localDateOf(now, timeZone);
   if (typeof value !== 'string') throw new UserError('appliedDate must be a YYYY-MM-DD date.');
   const trimmed = value.trim();
   const match = DATE_PATTERN.exec(trimmed);
@@ -380,9 +381,14 @@ function createManualAppliedJob({ jobId, source, sourceId, url, board, title, co
   return job;
 }
 
-export function recordApplication(home, input, { now = new Date().toISOString() } = {}) {
+export function recordApplication(home, input, { now = new Date().toISOString(), timeZone = systemTimeZone() } = {}) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
     throw new UserError('The application input must be a JSON object.');
+  }
+  for (const key of ['mode', 'localDate', 'evidence', 'pdfSha256', 'identityKeys']) {
+    if (Object.hasOwn(input, key)) {
+      throw new UserError('mode, localDate, evidence, pdfSha256 and identityKeys are set only by cv-apply itself, never by apply record.');
+    }
   }
   const rawJobId = cleanOptionalId(input.jobId, 'jobId', 100);
   const inputTitle = cleanLine(input.title, 'title', MAX_TITLE, false);
@@ -392,7 +398,7 @@ export function recordApplication(home, input, { now = new Date().toISOString() 
   const explicitProfileId = hasExplicitProfileId ? cleanOptionalId(input.profileId, 'profileId', 100) : undefined;
   const hasExplicitCvId = Object.prototype.hasOwnProperty.call(input, 'cvId');
   const explicitCvId = hasExplicitCvId ? cleanOptionalId(input.cvId, 'cvId', 128) : undefined;
-  const appliedDate = parseAppliedDate(input.appliedDate, now);
+  const appliedDate = parseAppliedDate(input.appliedDate, now, timeZone);
   const status = input.status === undefined || input.status === null ? 'applied' : parseApplicationStatus(input.status);
   const notes = cleanNotes(input.notes);
 
@@ -404,6 +410,7 @@ export function recordApplication(home, input, { now = new Date().toISOString() 
   }
 
   return withLock(home, () => {
+    assertNoApplyLock(home, now);
     const jobsDoc = readDocument(home, 'jobs');
     const appsDoc = readDocument(home, 'applications');
     if (!jobsDoc.jobs || typeof jobsDoc.jobs !== 'object' || Array.isArray(jobsDoc.jobs)) {
@@ -424,6 +431,11 @@ export function recordApplication(home, input, { now = new Date().toISOString() 
     } else {
       canonicalJob = jobsDoc.jobs[adHocIdentity.jobId] ?? index.alternateOf(adHocIdentity.jobId);
       resolvedJobId = canonicalJob ? canonicalJob.id : adHocIdentity.jobId;
+    }
+
+    const pendingDoc = readOptionalDocument(home, 'pending');
+    if (Array.isArray(pendingDoc.pending) && pendingDoc.pending.some((item) => item && item.jobId === resolvedJobId)) {
+      throw new UserError(`cv-apply has a pending submit for ${resolvedJobId}; ask the user whether it was sent, then run apply pending confirm ${resolvedJobId} or apply pending remove ${resolvedJobId}.`);
     }
 
     const existing = appsDoc.applications.find((entry) => entry && entry.jobId === resolvedJobId) ?? null;
@@ -522,6 +534,7 @@ export function recordApplication(home, input, { now = new Date().toISOString() 
       source,
       location,
       appliedDate,
+      localDate: localDateOf(now, timeZone),
       submittedAt: now,
       mode: 'manual',
       ats: mapSourceForMcp(source),
@@ -551,6 +564,41 @@ export function recordApplication(home, input, { now = new Date().toISOString() 
       mcpPayload: buildMcpPayload(entry, canonicalJob),
     };
   });
+}
+
+export function addSubmittedApplication(jobsDoc, appsDoc, pending, { notes, now }) {
+  const job = jobsDoc.jobs[pending.jobId] ?? null;
+  if (job) {
+    job.status = 'applied';
+    job.closedAt = null;
+    job.closedReason = null;
+  }
+  const entry = {
+    jobId: pending.jobId,
+    profileId: pending.profileId ?? null,
+    cvId: pending.cvId ?? null,
+    title: pending.title,
+    company: pending.company,
+    url: pending.url ?? null,
+    source: pending.source,
+    location: pending.location ?? null,
+    appliedDate: pending.localDate,
+    localDate: pending.localDate,
+    submittedAt: pending.submittedAt,
+    mode: pending.mode,
+    ats: mapSourceForMcp(pending.source),
+    pdfSha256: pending.pdfSha256 ?? null,
+    identityKeys: Array.isArray(pending.identityKeys) ? [...pending.identityKeys] : [pending.jobId],
+    evidence: pending.evidence ?? null,
+    status: 'applied',
+    notes,
+    remoteId: null,
+    syncedAt: null,
+    statusUpdatedAt: now,
+    updatedAt: now,
+  };
+  appsDoc.applications.push(entry);
+  return { entry, mcpPayload: buildMcpPayload(entry, job) };
 }
 
 export function markApplicationSynced(home, jobId, remoteId, { now = new Date().toISOString() } = {}) {
@@ -652,7 +700,10 @@ function projectApplication(entry, job) {
     source,
     location: entry.location ?? job?.location ?? null,
     appliedDate,
+    localDate: entry.localDate ?? null,
     submittedAt: entry.submittedAt ?? null,
+    mode: entry.mode ?? 'manual',
+    evidence: entry.evidence ?? null,
     status,
     notes: typeof entry.notes === 'string' ? entry.notes : '',
     remoteId: entry.remoteId ?? null,

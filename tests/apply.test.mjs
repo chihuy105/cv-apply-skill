@@ -1,0 +1,810 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { listApplications, recordApplication } from '../scripts/lib/applications.mjs';
+import {
+  abortApply,
+  beginSubmit,
+  completeSubmit,
+  forgetSubmission,
+  issueToken,
+  listPending,
+  prepareApply,
+  pruneSubmissions,
+  recordApplyStop,
+  removePending,
+} from '../scripts/lib/apply.mjs';
+import { allowance, normalizeLimits, submittedRecords } from '../scripts/lib/apply-limits.mjs';
+import { withRunLock } from '../scripts/lib/discover.mjs';
+import { parseGreenhouseForm } from '../scripts/lib/forms.mjs';
+import { answerQuestion, requireJobId, saveForm } from '../scripts/lib/questions.mjs';
+import { disableApply, enableApply, setApplicant, upsertProfile, useAutoPdf } from '../scripts/lib/settings.mjs';
+import { UserError, acquireApplyLock, initHome, readApplyLock, readDocument, readOptionalDocument, updateDocument, withLock } from '../scripts/lib/store.mjs';
+
+const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
+const greenhouseRaw = readFileSync(new URL('./fixtures/greenhouse-questions.json', import.meta.url), 'utf8');
+const NOW = '2026-12-01T10:00:00.000Z';
+const TZ = 'Asia/Ho_Chi_Minh';
+const SCREEN_SHA = 'a'.repeat(64);
+const OTHER_SCREEN_SHA = 'b'.repeat(64);
+const PDF_BYTES = Buffer.from('%PDF-1.4\n1 0 obj << /Type /Pages /Count 1 /Kids [2 0 R] >> endobj\n2 0 obj << /Type /Page >> endobj\n%%EOF\n', 'latin1');
+
+function sha256(buf) {
+  return createHash('sha256').update(buf).digest('hex');
+}
+
+function makeHome(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'cv-apply-m2-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const home = join(dir, 'home');
+  initHome(home);
+  return home;
+}
+
+function runCli(home, args, input = undefined, envExtra = {}) {
+  return spawnSync(process.execPath, [cliPath, ...args], {
+    env: { ...process.env, CV_APPLY_HOME: home, TZ: 'UTC', ...envExtra },
+    input,
+    encoding: 'utf8',
+  });
+}
+
+function readyGreenhouseFixture(rawJson = null) {
+  const parsed = JSON.parse(greenhouseRaw);
+  if (!rawJson) {
+    parsed.compliance = parsed.compliance.filter((block) => block.type === 'eeoc');
+  }
+  return JSON.stringify(parsed);
+}
+
+function setupReadyHome(t, { complianceRequired = false } = {}) {
+  const home = makeHome(t);
+  const jobId = 'greenhouse:4012345';
+  const profileId = 'backend';
+  const cvId = 'cv-backend-1';
+  const title = 'Backend Engineer (Python)';
+
+  updateDocument(home, 'profiles', (doc) => {
+    const profile = upsertProfile(
+      doc,
+      {
+        id: profileId,
+        name: 'Backend',
+        description: 'Backend Python roles',
+        cvId,
+        cvTitle: 'Backend CV',
+        search: {
+          keywords: ['Python'],
+          locations: ['Remote, Canada'],
+          workTypes: ['remote'],
+          seniority: ['mid-senior'],
+          postedWithin: 'week',
+        },
+      },
+      NOW,
+    );
+    writeFileSync(join(home, `pdfs/${profileId}.pdf`), PDF_BYTES, { mode: 0o600 });
+    profile.pdf = { autoGenerate: false, ownPdf: `pdfs/${profileId}.pdf` };
+  });
+
+  updateDocument(home, 'config', (config) => {
+    setApplicant(
+      config,
+      {
+        firstName: 'Jane',
+        lastName: 'Doe',
+        email: 'jane@example.com',
+        phone: '+1 555 0100',
+        location: 'Remote, Canada',
+        currentCompany: 'Current Co',
+        links: [{ label: 'LinkedIn', url: 'https://www.linkedin.com/in/janedoe' }],
+        cvId,
+      },
+      { confirmed: true, now: NOW },
+    );
+    enableApply(config, 'greenhouse', false, NOW);
+    config.autoSubmit.dailyCap = 3;
+    config.autoSubmit.riskAcceptedAt = NOW;
+  });
+
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[jobId] = {
+      id: jobId,
+      source: 'greenhouse',
+      sourceId: '4012345',
+      board: 'examplecorp',
+      url: 'https://job-boards.greenhouse.io/examplecorp/jobs/4012345',
+      title,
+      company: 'Example Corp',
+      location: 'Remote, Canada',
+      status: 'potential',
+      selectedProfileId: profileId,
+      descriptionSha256: null,
+      alternates: [],
+      cvDecision: {
+        action: 'use',
+        cvId,
+        profileId,
+        overlapPercent: 75,
+        jobTitle: title,
+        descriptionSha256: null,
+        decidedAt: NOW,
+      },
+    };
+  });
+
+  const form = parseGreenhouseForm(readyGreenhouseFixture(complianceRequired));
+  saveForm(home, jobId, {
+    source: 'greenhouse',
+    formUrl: 'https://job-boards.greenhouse.io/examplecorp/jobs/4012345',
+    readFrom: 'https://boards-api.greenhouse.io/v1/boards/examplecorp/jobs/4012345?questions=true',
+    fetchedAt: NOW,
+    ...form,
+  });
+
+  const answers = [
+    { questionId: form.fields.find((f) => f.fieldKey === 'question_1002').questionId, value: 'No', scope: 'never' },
+    { questionId: form.fields.find((f) => f.fieldKey === 'question_1003').questionId, value: 'No', scope: 'region' },
+    { questionId: form.fields.find((f) => f.fieldKey === 'question_1004').questionId, value: 'No', scope: 'never' },
+    { questionId: form.fields.find((f) => f.fieldKey === 'question_1005').questionId, value: 'Canada', scope: 'never' },
+    { questionId: form.fields.find((f) => f.fieldKey === 'question_1007').questionId, value: 5, scope: 'global' },
+    { questionId: form.fields.find((f) => f.fieldKey === 'question_1011').questionId, value: true, scope: 'never' },
+  ];
+  for (const item of answers) {
+    answerQuestion(home, { jobId, ...item }, { now: NOW });
+  }
+
+  return { home, jobId, profileId, cvId, form };
+}
+
+function gateOf(plan, name) {
+  return plan.gates.find((g) => g.gate === name);
+}
+
+test('prepareApply produces a ready plan with 0700/0600 permissions, exact sha256, and origins', (t) => {
+  const { home, jobId } = setupReadyHome(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+
+  assert.equal(plan.ready, true);
+  assert.equal(plan.mode, 'assisted');
+  assert.equal(plan.allowSameCompany, false);
+  for (const g of plan.gates) assert.equal(g.ok, true, `${g.gate}: ${g.reason}`);
+
+  const dirPath = join(home, 'submissions/greenhouse_4012345');
+  const planPath = join(home, plan.planFile);
+  assert.equal(existsSync(planPath), true);
+  assert.equal(statSync(dirPath).mode & 0o777, 0o700);
+  assert.equal(statSync(planPath).mode & 0o777, 0o600);
+  assert.equal(plan.planSha256, sha256(readFileSync(planPath)));
+  assert.equal(plan.pdf.pages, 1);
+
+  const resumeField = plan.fields.find((f) => f.fieldKey === 'resume,resume_text');
+  assert.equal(resumeField.origin, 'cv-pdf');
+  assert.equal(resumeField.value, 'backend.pdf');
+
+  const firstName = plan.fields.find((f) => f.fieldKey === 'first_name');
+  assert.equal(firstName.origin, 'applicant');
+  assert.equal(firstName.value, 'Jane');
+
+  const linkedinQ = plan.fields.find((f) => f.fieldKey === 'question_1001');
+  assert.equal(linkedinQ.origin, 'applicant');
+  assert.equal(linkedinQ.value, 'https://www.linkedin.com/in/janedoe');
+
+  const yearsQ = plan.fields.find((f) => f.fieldKey === 'question_1007');
+  assert.equal(yearsQ.origin, 'question-bank');
+  assert.equal(yearsQ.value, 5);
+});
+
+test('prepareApply evaluates each gate failing on its own', (t) => {
+  {
+    const { home, jobId } = setupReadyHome(t);
+    updateDocument(home, 'jobs', (doc) => {
+      doc.jobs[jobId].status = 'new';
+      doc.jobs[jobId].selectedProfileId = null;
+    });
+    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(plan.ready, false);
+    assert.equal(gateOf(plan, 'job').ok, false);
+  }
+
+  {
+    const { home, jobId } = setupReadyHome(t);
+    updateDocument(home, 'config', (config) => disableApply(config, 'greenhouse'));
+    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(plan.ready, false);
+    assert.deepEqual(plan.gates.filter((g) => !g.ok).map((g) => g.gate), ['source']);
+  }
+
+  {
+    const { home, profileId, cvId } = setupReadyHome(t);
+    const liJobId = 'linkedin:9012345';
+    updateDocument(home, 'config', (config) => {
+      config.apply.sources.linkedin = { enabledAt: NOW };
+      config.apply.linkedinApplyRiskAcceptedAt = null;
+    });
+    updateDocument(home, 'jobs', (doc) => {
+      doc.jobs[liJobId] = {
+        id: liJobId,
+        source: 'linkedin',
+        sourceId: '9012345',
+        url: 'https://www.linkedin.com/jobs/view/9012345/',
+        title: 'Backend Engineer',
+        company: 'LinkedIn Co',
+        location: 'Remote',
+        status: 'potential',
+        selectedProfileId: profileId,
+        descriptionSha256: null,
+        alternates: [],
+        cvDecision: { action: 'use', cvId, profileId, overlapPercent: 75, jobTitle: 'Backend Engineer', descriptionSha256: null, decidedAt: NOW },
+      };
+    });
+    const plan = prepareApply(home, liJobId, { now: NOW, timeZone: TZ });
+    assert.equal(plan.ready, false);
+    assert.deepEqual(plan.gates.filter((g) => !g.ok).map((g) => g.gate), ['source']);
+    assert.equal(plan.form.onScreen, true);
+    assert.equal(gateOf(plan, 'form').ok, true);
+  }
+
+  {
+    const { home, jobId } = setupReadyHome(t);
+    updateDocument(home, 'jobs', (doc) => {
+      doc.jobs[jobId].title = 'Staff Python Engineer';
+    });
+    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(plan.ready, false);
+    assert.deepEqual(plan.gates.filter((g) => !g.ok).map((g) => g.gate), ['cv']);
+  }
+
+  {
+    const { home, jobId, profileId } = setupReadyHome(t);
+    updateDocument(home, 'profiles', (doc) => {
+      const profile = doc.profiles.find((p) => p.id === profileId);
+      profile.basedOnCvId = 'cv-base-1';
+      profile.review = null;
+    });
+    let plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.deepEqual(plan.gates.filter((g) => !g.ok).map((g) => g.gate), ['cv']);
+
+    updateDocument(home, 'profiles', (doc) => {
+      const profile = doc.profiles.find((p) => p.id === profileId);
+      profile.review = { verdict: 'passed', protectedFieldsMatch: false, reviewedAt: NOW };
+    });
+    plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.deepEqual(plan.gates.filter((g) => !g.ok).map((g) => g.gate), ['cv']);
+  }
+
+  {
+    const { home, jobId, profileId } = setupReadyHome(t);
+    updateDocument(home, 'profiles', (doc) => useAutoPdf(doc, profileId));
+    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(plan.ready, false);
+    assert.deepEqual(plan.gates.filter((g) => !g.ok).map((g) => g.gate), ['pdf']);
+  }
+
+  {
+    const { home, jobId } = setupReadyHome(t);
+    updateDocument(home, 'config', (config) => {
+      config.applicant = null;
+    });
+    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(plan.ready, false);
+    assert.deepEqual(plan.gates.filter((g) => !g.ok).map((g) => g.gate), ['applicant']);
+  }
+
+  {
+    const { home, jobId } = setupReadyHome(t);
+    updateDocument(home, 'config', (config) => {
+      config.companyBlocklist = ['Acme Inc.'];
+    });
+    updateDocument(home, 'jobs', (doc) => {
+      doc.jobs[jobId].company = 'ACME';
+    });
+    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(plan.ready, false);
+    assert.deepEqual(plan.gates.filter((g) => !g.ok).map((g) => g.gate), ['blocklist']);
+  }
+
+  {
+    const { home, jobId } = setupReadyHome(t);
+    updateDocument(home, 'jobs', (doc) => {
+      doc.jobs[jobId].company = '   ';
+    });
+    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(plan.ready, false);
+    assert.equal(gateOf(plan, 'blocklist').ok, false);
+    assert.equal(gateOf(plan, 'company').ok, false);
+  }
+
+  {
+    const { home, jobId } = setupReadyHome(t);
+    updateDocument(home, 'jobs', (doc) => {
+      doc.jobs[jobId].company = 'Other Corp';
+    });
+    updateDocument(home, 'applications', (doc) => {
+      doc.applications.push({
+        jobId,
+        company: 'Example Corp',
+        appliedDate: '2026-10-01',
+        submittedAt: '2026-10-01T00:00:00.000Z',
+        mode: 'manual',
+      });
+    });
+    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(plan.ready, false);
+    assert.deepEqual(plan.gates.filter((g) => !g.ok).map((g) => g.gate), ['duplicate']);
+  }
+
+  {
+    const { home, jobId, profileId, cvId } = setupReadyHome(t);
+    const liJobId = 'linkedin:8888888';
+    updateDocument(home, 'jobs', (doc) => {
+      doc.jobs[liJobId] = {
+        id: liJobId,
+        source: 'linkedin',
+        sourceId: '8888888',
+        url: 'https://www.linkedin.com/jobs/view/8888888/',
+        applyUrl: 'https://job-boards.greenhouse.io/examplecorp/jobs/4012345',
+        title: 'Backend Engineer (Python)',
+        company: 'Different Name Corp',
+        location: 'Remote, Canada',
+        status: 'potential',
+        selectedProfileId: profileId,
+        descriptionSha256: null,
+        alternates: [],
+        cvDecision: { action: 'use', cvId, profileId, overlapPercent: 75, jobTitle: 'Backend Engineer (Python)', descriptionSha256: null, decidedAt: NOW },
+      };
+    });
+    updateDocument(home, 'applications', (doc) => {
+      doc.applications.push({
+        jobId: liJobId,
+        company: 'Different Name Corp',
+        appliedDate: '2026-10-01',
+        submittedAt: '2026-10-01T00:00:00.000Z',
+        mode: 'manual',
+      });
+    });
+    const ghPlan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.deepEqual(ghPlan.gates.filter((g) => !g.ok).map((g) => g.gate), ['duplicate']);
+
+    updateDocument(home, 'applications', (doc) => {
+      doc.applications = [];
+    });
+    updateDocument(home, 'config', (config) => enableApply(config, 'linkedin', true, NOW));
+    updateDocument(home, 'pending', (doc) => {
+      doc.pending.push({
+        jobId,
+        source: 'greenhouse',
+        title: 'Backend Engineer (Python)',
+        company: 'Example Corp',
+        mode: 'assisted',
+        submittedAt: '2026-10-01T00:00:00.000Z',
+        localDate: '2026-10-01',
+        identityKeys: [jobId],
+      });
+    });
+    const liPlan = prepareApply(home, liJobId, { now: NOW, timeZone: TZ });
+    assert.deepEqual(liPlan.gates.filter((g) => !g.ok).map((g) => g.gate), ['duplicate']);
+  }
+
+  {
+    const { home, jobId } = setupReadyHome(t);
+    updateDocument(home, 'applications', (doc) => {
+      doc.applications.push({
+        jobId: 'greenhouse:999',
+        company: 'Example Corp LLC',
+        appliedDate: '2026-11-02',
+        submittedAt: '2026-11-02T00:00:00.000Z',
+        mode: 'manual',
+      });
+    });
+    const plan29 = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.deepEqual(plan29.gates.filter((g) => !g.ok).map((g) => g.gate), ['company']);
+    assert.match(gateOf(plan29, 'company').reason, /--allow-same-company/);
+
+    const planOverride = prepareApply(home, jobId, { allowSameCompany: true, now: NOW, timeZone: TZ });
+    assert.equal(planOverride.ready, true);
+    assert.equal(planOverride.allowSameCompany, true);
+
+    const plan30 = prepareApply(home, jobId, { now: '2026-12-02T10:00:00.000Z', timeZone: TZ });
+    assert.equal(plan30.ready, true);
+  }
+
+  {
+    const { home, jobId, form } = setupReadyHome(t);
+    const qId = form.fields.find((f) => f.fieldKey === 'question_1007').questionId;
+    updateDocument(home, 'questions', (doc) => {
+      doc.questions = doc.questions.filter((q) => q.id !== qId);
+    });
+    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.deepEqual(plan.gates.filter((g) => !g.ok).map((g) => g.gate), ['questions']);
+    assert.equal(plan.missing.length, 1);
+    assert.equal(plan.missing[0].questionId, qId);
+  }
+
+  {
+    const { home, jobId } = setupReadyHome(t, { complianceRequired: true });
+    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.deepEqual(plan.gates.filter((g) => !g.ok).map((g) => g.gate), ['questions']);
+    assert.match(plan.missing[0].reason, /^on-screen-only:/);
+  }
+
+  {
+    const { home, jobId } = setupReadyHome(t);
+    rmSync(join(home, 'forms/greenhouse_4012345.json'));
+    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.deepEqual(plan.gates.filter((g) => !g.ok).map((g) => g.gate), ['form']);
+    assert.equal(plan.form.known, false);
+  }
+
+  {
+    const { home, jobId } = setupReadyHome(t);
+    updateDocument(home, 'config', (config) => {
+      config.autoSubmit.dailyCap = 1;
+    });
+    updateDocument(home, 'pending', (doc) => {
+      doc.pending.push({
+        jobId: 'greenhouse:777',
+        source: 'greenhouse',
+        title: 'Other Role',
+        company: 'Other Co',
+        mode: 'assisted',
+        submittedAt: NOW,
+        localDate: '2026-12-01',
+        identityKeys: ['greenhouse:777'],
+      });
+    });
+    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.deepEqual(plan.gates.filter((g) => !g.ok).map((g) => g.gate), ['limits']);
+  }
+});
+
+test('allowance ignorePacing ignores future nextAt while still returning nextAllowedAt', () => {
+  const limits = normalizeLimits({
+    pacing: {
+      lastSubmitAt: '2026-12-01T09:59:00.000Z',
+      nextAt: { any: '2026-12-01T10:01:00.000Z', greenhouse: '2026-12-01T10:05:00.000Z' },
+    },
+  });
+  const config = { autoSubmit: { dailyCap: 3 }, apply: { sources: { greenhouse: { enabledAt: NOW } } } };
+
+  const blocked = allowance({ config, limits, records: [], source: 'greenhouse', now: NOW, timeZone: TZ });
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.nextAllowedAt, '2026-12-01T10:05:00.000Z');
+
+  const ignored = allowance({ config, limits, records: [], source: 'greenhouse', now: NOW, timeZone: TZ, ignorePacing: true });
+  assert.equal(ignored.ok, true);
+  assert.equal(ignored.nextAllowedAt, '2026-12-01T10:05:00.000Z');
+});
+
+test('apply lock blocks discover, prepare, record, questions, and abortApply enforces holder', async (t) => {
+  const { home, jobId } = setupReadyHome(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const liveNow = new Date().toISOString();
+
+  withLock(home, () => acquireApplyLock(home, jobId, liveNow));
+  await assert.rejects(() => withRunLock(home, async () => {}), UserError);
+  assert.throws(() => prepareApply(home, jobId, { now: liveNow, timeZone: TZ }), UserError);
+  assert.throws(() => recordApplication(home, { jobId }, { now: liveNow, timeZone: TZ }), UserError);
+
+  const cliQ = runCli(home, ['apply', 'questions', jobId]);
+  assert.equal(cliQ.status, 2);
+  assert.match(JSON.parse(cliQ.stderr).error, /is in progress/);
+
+  assert.throws(() => abortApply(home, 'greenhouse:9999999', { now: liveNow }), UserError);
+
+  withLock(home, () => {
+    const dir = join(home, '.apply-lock');
+    rmSync(dir, { recursive: true, force: true });
+    acquireApplyLock(home, jobId, NOW);
+  });
+  const { token } = issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, now: NOW });
+  const aborted = abortApply(home, jobId, { now: NOW });
+  assert.equal(aborted.released, true);
+  assert.equal(aborted.tokensVoided, 1);
+  assert.equal(readApplyLock(home, NOW), null);
+
+  let ran = false;
+  await withRunLock(home, async () => {
+    ran = true;
+  });
+  assert.equal(ran, true);
+
+  withLock(home, () => acquireApplyLock(home, jobId, NOW));
+  assert.throws(
+    () => beginSubmit(home, { jobId, token, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, now: NOW, timeZone: TZ }),
+    UserError,
+  );
+});
+
+test('issueToken and beginSubmit enforce lock, single-use burn, expiry, screen hash, plan hash, and live gates', (t) => {
+  const { home, jobId } = setupReadyHome(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+
+  assert.throws(
+    () => issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, now: NOW }),
+    UserError,
+  );
+
+  withLock(home, () => acquireApplyLock(home, jobId, NOW));
+  const issued = issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, now: NOW });
+  assert.match(issued.token, /^[0-9a-f]{64}$/);
+  const pendingRaw = readFileSync(join(home, 'pending.json'), 'utf8');
+  assert.equal(pendingRaw.includes(issued.token), false);
+  assert.equal(pendingRaw.includes(sha256(issued.token)), true);
+
+  const pendingRecord = beginSubmit(home, {
+    jobId,
+    token: issued.token,
+    planSha256: plan.planSha256,
+    screenSha256: SCREEN_SHA,
+    now: NOW,
+    timeZone: TZ,
+    random: () => 0,
+  });
+  assert.equal(pendingRecord.mode, 'assisted');
+  assert.equal(pendingRecord.localDate, '2026-12-01');
+  assert.deepEqual(pendingRecord.identityKeys, [jobId]);
+
+  assert.throws(
+    () => beginSubmit(home, { jobId, token: issued.token, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, now: NOW, timeZone: TZ }),
+    UserError,
+  );
+  assert.equal(readDocument(home, 'pending').pending.length, 1);
+
+  updateDocument(home, 'pending', (doc) => {
+    doc.pending = [];
+  });
+
+  const tExpired = issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, now: NOW });
+  const after16Min = new Date(Date.parse(NOW) + 16 * 60 * 1000).toISOString();
+  assert.throws(
+    () => beginSubmit(home, { jobId, token: tExpired.token, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, now: after16Min, timeZone: TZ }),
+    /expired/,
+  );
+  assert.ok(readDocument(home, 'pending').tokens.find((x) => x.tokenSha256 === sha256(tExpired.token)).usedAt);
+
+  const tScreen = issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, now: NOW });
+  assert.throws(
+    () => beginSubmit(home, { jobId, token: tScreen.token, planSha256: plan.planSha256, screenSha256: OTHER_SCREEN_SHA, now: NOW, timeZone: TZ }),
+    /does not match/,
+  );
+  assert.ok(readDocument(home, 'pending').tokens.find((x) => x.tokenSha256 === sha256(tScreen.token)).usedAt);
+
+  const tSwitchOff = issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, now: NOW });
+  updateDocument(home, 'config', (config) => disableApply(config, 'greenhouse'));
+  assert.throws(
+    () => beginSubmit(home, { jobId, token: tSwitchOff.token, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, now: NOW, timeZone: TZ }),
+    /is off/,
+  );
+  assert.ok(readDocument(home, 'pending').tokens.find((x) => x.tokenSha256 === sha256(tSwitchOff.token)).usedAt);
+
+  updateDocument(home, 'config', (config) => enableApply(config, 'greenhouse', false, NOW));
+  const tEditedPlan = issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, now: NOW });
+  writeFileSync(join(home, 'submissions/greenhouse_4012345/plan.json'), '{"tampered":true}\n', { mode: 0o600 });
+  assert.throws(
+    () => beginSubmit(home, { jobId, token: tEditedPlan.token, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, now: NOW, timeZone: TZ }),
+    /changed/,
+  );
+
+  abortApply(home, jobId, { now: NOW });
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[jobId].status = 'new';
+  });
+  const notReady = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(notReady.ready, false);
+  withLock(home, () => acquireApplyLock(home, jobId, NOW));
+  assert.throws(
+    () => issueToken(home, { jobId, planSha256: notReady.planSha256, screenSha256: SCREEN_SHA, now: NOW }),
+    /not ready/,
+  );
+});
+
+test('pending lifecycle, completeSubmit, CLI confirm, removePending, and recordApplyStop work end to end', (t) => {
+  const { home, jobId } = setupReadyHome(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+
+  withLock(home, () => acquireApplyLock(home, jobId, NOW));
+  const { token } = issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, now: NOW });
+  beginSubmit(home, { jobId, token, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, now: NOW, timeZone: TZ, random: () => 0 });
+
+  assert.equal(listApplications(home, { unsynced: true }).total, 0);
+  const pendingDoc = readDocument(home, 'pending');
+  const capCheck = allowance({
+    config: readDocument(home, 'config'),
+    limits: normalizeLimits(pendingDoc.limits),
+    records: submittedRecords(readDocument(home, 'applications').applications, pendingDoc.pending),
+    source: 'greenhouse',
+    now: NOW,
+    timeZone: TZ,
+    ignorePacing: true,
+  });
+  assert.equal(capCheck.cap.usedToday, 1);
+
+  abortApply(home, jobId, { now: NOW });
+  assert.throws(
+    () => recordApplication(home, { jobId }, { now: NOW, timeZone: TZ }),
+    /pending submit/,
+  );
+
+  recordApplyStop(home, { jobId, kind: 'failed-submit', now: NOW, timeZone: TZ });
+  assert.equal(readDocument(home, 'pending').pending.length, 0);
+  assert.equal(readDocument(home, 'pending').limits.streaks.failedSubmits, 1);
+
+  const plan2 = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  withLock(home, () => acquireApplyLock(home, jobId, NOW));
+  const t2 = issueToken(home, { jobId, planSha256: plan2.planSha256, screenSha256: SCREEN_SHA, now: NOW });
+  const pending2 = beginSubmit(home, { jobId, token: t2.token, planSha256: plan2.planSha256, screenSha256: SCREEN_SHA, now: '2026-12-01T10:10:00.000Z', timeZone: TZ, random: () => 0 });
+
+  const confirmCli = runCli(home, ['apply', 'pending', 'confirm', jobId]);
+  assert.equal(confirmCli.status, 0, confirmCli.stderr);
+  const confirmed = JSON.parse(confirmCli.stdout);
+  assert.equal(confirmed.outcome, 'recorded');
+  assert.equal(confirmed.application.mode, 'assisted');
+  assert.equal(confirmed.application.appliedDate, pending2.localDate);
+  assert.equal(confirmed.application.localDate, pending2.localDate);
+  assert.equal(confirmed.application.evidence.folder, 'submissions/greenhouse_4012345');
+  assert.equal(readDocument(home, 'pending').pending.length, 0);
+  assert.equal(readDocument(home, 'pending').limits.streaks.failedSubmits, 0);
+
+  const home2 = setupReadyHome(t);
+  const p2 = prepareApply(home2.home, home2.jobId, { now: NOW, timeZone: TZ });
+  withLock(home2.home, () => acquireApplyLock(home2.home, home2.jobId, NOW));
+  const tok2 = issueToken(home2.home, { jobId: home2.jobId, planSha256: p2.planSha256, screenSha256: SCREEN_SHA, now: NOW });
+  beginSubmit(home2.home, { jobId: home2.jobId, token: tok2.token, planSha256: p2.planSha256, screenSha256: SCREEN_SHA, now: NOW, timeZone: TZ, random: () => 0 });
+  const res2 = completeSubmit(home2.home, { jobId: home2.jobId, confirmationText: '  Thank you\tfor applying!\nWe received it.  ', confirmedBy: 'screen', now: NOW, timeZone: TZ });
+  const confPath = join(home2.home, 'submissions/greenhouse_4012345/confirmation.txt');
+  assert.equal(existsSync(confPath), true);
+  assert.equal(statSync(confPath).mode & 0o777, 0o600);
+  assert.equal(res2.application.evidence.files.includes('confirmation.txt'), true);
+
+  const home3 = setupReadyHome(t);
+  const p3 = prepareApply(home3.home, home3.jobId, { now: NOW, timeZone: TZ });
+  withLock(home3.home, () => acquireApplyLock(home3.home, home3.jobId, NOW));
+  const tok3 = issueToken(home3.home, { jobId: home3.jobId, planSha256: p3.planSha256, screenSha256: SCREEN_SHA, now: NOW });
+  beginSubmit(home3.home, { jobId: home3.jobId, token: tok3.token, planSha256: p3.planSha256, screenSha256: SCREEN_SHA, now: NOW, timeZone: TZ, random: () => 0 });
+  assert.equal(listPending(home3.home).pending.length, 1);
+  removePending(home3.home, home3.jobId, { now: NOW });
+  assert.equal(listPending(home3.home).pending.length, 0);
+
+  const s1 = recordApplyStop(home3.home, { jobId: home3.jobId, kind: 'unconfirmed-submit', now: NOW, timeZone: TZ });
+  assert.deepEqual(s1.effects, []);
+  const s2 = recordApplyStop(home3.home, { jobId: home3.jobId, kind: 'unconfirmed-submit', now: NOW, timeZone: TZ });
+  assert.equal(s2.effects.includes('all-paused-today'), true);
+
+  updateDocument(home3.home, 'config', (config) => enableApply(config, 'linkedin', true, NOW));
+  updateDocument(home3.home, 'jobs', (doc) => {
+    doc.jobs['linkedin:5555555'] = { id: 'linkedin:5555555', source: 'linkedin', sourceId: '5555555', title: 'Eng', company: 'Co', status: 'new' };
+  });
+  const liStop = recordApplyStop(home3.home, { jobId: 'linkedin:5555555', kind: 'verification', now: NOW, timeZone: TZ });
+  assert.equal(liStop.effects.includes('linkedin-switched-off'), true);
+  const cfg = readDocument(home3.home, 'config');
+  assert.equal(cfg.apply.linkedinOff.reason, 'verification');
+  assert.equal(Object.hasOwn(cfg.apply.sources, 'linkedin'), false);
+});
+
+test('apply record rejects mode or evidence on stdin', (t) => {
+  const { home, jobId } = setupReadyHome(t);
+  for (const field of ['mode', 'evidence']) {
+    const res = runCli(home, ['apply', 'record'], JSON.stringify({ jobId, [field]: 'assisted' }));
+    assert.equal(res.status, 2);
+    assert.match(JSON.parse(res.stderr).error, /never by apply record/);
+  }
+});
+
+test('forgetSubmission enforces lock/pending checks, deletes folder, clears evidence, and rejects bad jobIds', (t) => {
+  const { home, jobId } = setupReadyHome(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+
+  withLock(home, () => acquireApplyLock(home, jobId, NOW));
+  assert.throws(() => forgetSubmission(home, jobId, { now: NOW }), /in progress/);
+
+  const tok = issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, now: NOW });
+  beginSubmit(home, { jobId, token: tok.token, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, now: NOW, timeZone: TZ, random: () => 0 });
+  abortApply(home, jobId, { now: NOW });
+  assert.throws(() => forgetSubmission(home, jobId, { now: NOW }), /pending submit/);
+
+  completeSubmit(home, { jobId, confirmedBy: 'user', now: NOW, timeZone: TZ });
+  const forgot = forgetSubmission(home, jobId, { now: '2026-12-02T00:00:00.000Z' });
+  assert.equal(forgot.removed, true);
+  assert.equal(forgot.applicationUpdated, true);
+  assert.equal(existsSync(join(home, 'submissions/greenhouse_4012345')), false);
+  const app = readDocument(home, 'applications').applications.find((a) => a.jobId === jobId);
+  assert.equal(app.evidence, null);
+  assert.equal(app.evidenceForgottenAt, '2026-12-02T00:00:00.000Z');
+
+  assert.throws(() => requireJobId('greenhouse:..'), UserError);
+  assert.throws(() => requireJobId('../x'), UserError);
+});
+
+test('pruneSubmissions removes 181-day-old folders and keeps 179-day-old and pending folders', (t) => {
+  const home = makeHome(t);
+  const baseMs = Date.parse('2026-12-01T00:00:00.000Z');
+  const dayMs = 24 * 60 * 60 * 1000;
+  const oldAt = new Date(baseMs - 181 * dayMs).toISOString();
+  const recentAt = new Date(baseMs - 179 * dayMs).toISOString();
+
+  for (const id of ['greenhouse_1', 'greenhouse_2', 'greenhouse_3']) {
+    const dir = join(home, 'submissions', id);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(dir, 'plan.json'), '{}\n', { mode: 0o600 });
+  }
+
+  const appsDoc = {
+    applications: [
+      { jobId: 'greenhouse:1', statusUpdatedAt: oldAt, submittedAt: oldAt, evidence: { folder: 'submissions/greenhouse_1', files: ['plan.json'] } },
+      { jobId: 'greenhouse:2', statusUpdatedAt: recentAt, submittedAt: oldAt, evidence: { folder: 'submissions/greenhouse_2', files: ['plan.json'] } },
+      { jobId: 'greenhouse:3', statusUpdatedAt: oldAt, submittedAt: oldAt, evidence: { folder: 'submissions/greenhouse_3', files: ['plan.json'] } },
+    ],
+  };
+  const pendingDoc = { pending: [{ jobId: 'greenhouse:3' }] };
+
+  const res = pruneSubmissions({ home, appsDoc, pendingDoc, now: '2026-12-01T00:00:00.000Z' });
+  assert.deepEqual(res.removed, ['greenhouse:1']);
+  assert.equal(res.appsChanged, true);
+  assert.equal(existsSync(join(home, 'submissions/greenhouse_1')), false);
+  assert.equal(existsSync(join(home, 'submissions/greenhouse_2')), true);
+  assert.equal(existsSync(join(home, 'submissions/greenhouse_3')), true);
+  assert.equal(appsDoc.applications[0].evidence, null);
+  assert.equal(appsDoc.applications[0].evidenceForgottenAt, '2026-12-01T00:00:00.000Z');
+});
+
+test('no CLI command creates a pending record or token, and applicant/pdf/status CLI commands work', (t) => {
+  const { home, jobId, profileId } = setupReadyHome(t);
+  const commands = [
+    ['applicant', 'show'],
+    ['apply', 'prepare', jobId],
+    ['apply', 'pending'],
+    ['apply', 'abort', jobId],
+    ['apply', 'on', 'lever'],
+    ['apply', 'off', 'lever'],
+    ['status', '--browser', 'chrome'],
+  ];
+  for (const args of commands) {
+    const res = runCli(home, args);
+    assert.equal(res.status, 0, `${args.join(' ')}: ${res.stderr}`);
+  }
+  const pending = readOptionalDocument(home, 'pending');
+  assert.deepEqual(pending.pending, []);
+  assert.deepEqual(pending.tokens, []);
+
+  const preview = runCli(
+    home,
+    ['applicant', 'set'],
+    JSON.stringify({ firstName: 'Jane', lastName: 'Updated', email: 'jane@example.com', cvId: 'cv-backend-1' }),
+  );
+  assert.equal(preview.status, 0, preview.stderr);
+  assert.equal(JSON.parse(preview.stdout).saved, false);
+  assert.equal(readDocument(home, 'config').applicant.lastName, 'Doe');
+
+  const confirmed = runCli(
+    home,
+    ['applicant', 'set', '--confirmed'],
+    JSON.stringify({ firstName: 'Jane', lastName: 'Updated', email: 'jane@example.com', cvId: 'cv-backend-1' }),
+  );
+  assert.equal(confirmed.status, 0, confirmed.stderr);
+  assert.equal(JSON.parse(confirmed.stdout).saved, true);
+  assert.equal(readDocument(home, 'config').applicant.lastName, 'Updated');
+
+  const pdfAuto = runCli(home, ['pdf', 'auto', profileId]);
+  assert.equal(pdfAuto.status, 0, pdfAuto.stderr);
+  assert.equal(JSON.parse(pdfAuto.stdout).pdfAutoAvailable, false);
+});
+
+test('static invariants: no child_process/fetch in apply modules, no token/submit calls in CLI', () => {
+  const applySrc = readFileSync(new URL('../scripts/lib/apply.mjs', import.meta.url), 'utf8');
+  const limitsSrc = readFileSync(new URL('../scripts/lib/apply-limits.mjs', import.meta.url), 'utf8');
+  const cliSrc = readFileSync(new URL('../scripts/cv-apply.mjs', import.meta.url), 'utf8');
+
+  for (const src of [applySrc, limitsSrc]) {
+    assert.equal(src.includes('child_process'), false);
+    assert.equal(src.includes('fetch('), false);
+  }
+  for (const symbol of ['issueToken', 'beginSubmit', 'recordApplyStop']) {
+    assert.equal(cliSrc.includes(symbol), false);
+  }
+});

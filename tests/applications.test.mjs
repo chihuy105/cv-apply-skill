@@ -964,3 +964,21 @@ test('job select and apply record honour a saved cv decide result', (t) => {
   assert.equal(recordedWarned.warning, "This job is outside Mobile CV's areas.");
   assert.equal(recordedWarned.application.outOfArea, true);
 });
+
+test('recordApplication sets localDate and default appliedDate from timeZone, and listApplications projects mode', (t) => {
+  const home = makeHome(t);
+  const recorded = recordApplication(
+    home,
+    { title: 'Platform Engineer', company: 'Midnight Co' },
+    { now: '2026-12-01T20:00:00.000Z', timeZone: 'Asia/Ho_Chi_Minh' },
+  );
+  assert.equal(recorded.application.appliedDate, '2026-12-02');
+  assert.equal(recorded.application.localDate, '2026-12-02');
+  assert.equal(recorded.application.mode, 'manual');
+
+  const listed = listApplications(home);
+  assert.equal(listed.total, 1);
+  assert.equal(listed.applications[0].mode, 'manual');
+  assert.equal(listed.applications[0].localDate, '2026-12-02');
+  assert.equal(listed.applications[0].evidence, null);
+});
