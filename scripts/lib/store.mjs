@@ -10,6 +10,7 @@ export const FILES = {
   jobs: 'jobs.json',
   applications: 'applications.json',
   questions: 'questions.json',
+  pending: 'pending.json',
 };
 
 export const DIRS = ['runs', 'pdfs', 'browser-profile', 'dashboards'];
@@ -36,6 +37,8 @@ export function defaultDocument(kind) {
         sources: {},
         connector: { verifiedAt: null, cvCount: null },
         browser: { session: 'cv-apply', profileDir: 'browser-profile', signedInAt: null, agentBrowserVersion: null },
+        apply: { sources: {}, linkedinApplyRiskAcceptedAt: null, linkedinOff: null },
+        applicant: null,
       };
     case 'profiles':
       return { schemaVersion: SCHEMA_VERSION, profiles: [] };
@@ -45,6 +48,8 @@ export function defaultDocument(kind) {
       return { schemaVersion: SCHEMA_VERSION, applications: [] };
     case 'questions':
       return { schemaVersion: SCHEMA_VERSION, questions: [] };
+    case 'pending':
+      return { schemaVersion: SCHEMA_VERSION, pending: [], tokens: [], limits: {} };
     default:
       throw new Error(`Unknown document kind: ${kind}`);
   }
@@ -149,4 +154,96 @@ export function updateDocument(home, kind, mutate) {
     writeDocument(home, kind, doc);
     return result;
   });
+}
+
+export const APPLY_LOCK_DIR = '.apply-lock';
+export const APPLY_LOCK_MS = 2 * 60 * 60 * 1000;
+export const DISCOVER_LOCK_DIR = '.discover-lock';
+export const DISCOVER_LOCK_FRESH_MS = 60000;
+
+export function readOptionalDocument(home, kind) {
+  if (!existsSync(join(home, FILES[kind]))) return defaultDocument(kind);
+  return readDocument(home, kind);
+}
+
+export function processAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err.code === 'EPERM';
+  }
+}
+
+export function discoverLockLive(home, nowMs = Date.now()) {
+  const lock = join(home, DISCOVER_LOCK_DIR);
+  if (!existsSync(lock)) return false;
+  let pid = null;
+  try {
+    pid = JSON.parse(readFileSync(join(lock, 'owner.json'), 'utf8')).pid;
+  } catch {
+    pid = null;
+  }
+  if (Number.isInteger(pid)) return processAlive(pid);
+  try {
+    return nowMs - statSync(lock).mtimeMs < DISCOVER_LOCK_FRESH_MS;
+  } catch {
+    return false;
+  }
+}
+
+export function readApplyLock(home, now = new Date().toISOString()) {
+  const lock = join(home, APPLY_LOCK_DIR);
+  if (!existsSync(lock)) return null;
+  let owner = null;
+  try {
+    owner = JSON.parse(readFileSync(join(lock, 'owner.json'), 'utf8'));
+  } catch {
+    owner = null;
+  }
+  let takenMs = owner && typeof owner.takenAt === 'string' ? Date.parse(owner.takenAt) : Number.NaN;
+  if (Number.isNaN(takenMs)) {
+    try {
+      takenMs = statSync(lock).mtimeMs;
+    } catch {
+      return null;
+    }
+  }
+  if (Date.parse(now) - takenMs >= APPLY_LOCK_MS) return null;
+  return {
+    jobId: owner && typeof owner.jobId === 'string' ? owner.jobId : null,
+    takenAt: new Date(takenMs).toISOString(),
+    expiresAt: new Date(takenMs + APPLY_LOCK_MS).toISOString(),
+  };
+}
+
+export function assertNoApplyLock(home, now = new Date().toISOString()) {
+  const held = readApplyLock(home, now);
+  if (held) {
+    const id = held.jobId ?? '<jobId>';
+    throw new UserError(`An application for ${held.jobId ?? 'a job'} is in progress until ${held.expiresAt}; finish it, or run apply abort ${id}, before running this command.`);
+  }
+}
+
+export function acquireApplyLock(home, jobId, now = new Date().toISOString()) {
+  if (discoverLockLive(home, Date.parse(now))) throw new UserError('A discovery run is in progress; wait for it to finish before starting an application.');
+  const held = readApplyLock(home, now);
+  if (held) throw new UserError(`An application for ${held.jobId ?? 'a job'} is already in progress until ${held.expiresAt}; finish it or run apply abort ${held.jobId ?? '<jobId>'} first.`);
+  const lock = join(home, APPLY_LOCK_DIR);
+  rmSync(lock, { recursive: true, force: true });
+  mkdirSync(lock, { mode: 0o700 });
+  writeFileSync(join(lock, 'owner.json'), `${JSON.stringify({ jobId, takenAt: now, pid: process.pid })}\n`, { mode: 0o600 });
+  return readApplyLock(home, now);
+}
+
+export function releaseApplyLock(home, jobId, now = new Date().toISOString()) {
+  const held = readApplyLock(home, now);
+  const lock = join(home, APPLY_LOCK_DIR);
+  if (held === null) {
+    rmSync(lock, { recursive: true, force: true });
+    return false;
+  }
+  if (held.jobId !== jobId) throw new UserError(`The application in progress is for ${held.jobId ?? 'another job'}, not ${jobId}.`);
+  rmSync(lock, { recursive: true, force: true });
+  return true;
 }

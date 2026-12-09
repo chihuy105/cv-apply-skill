@@ -1,0 +1,226 @@
+import { UserError } from './store.mjs';
+
+export const DAILY_CEILING = 10;
+export const APPLY_SOURCES = ['greenhouse', 'lever', 'ashby', 'linkedin'];
+export const SUBMITTED_MODES = ['assisted', 'auto'];
+export const LINKEDIN_WEEK1_PER_DAY = 2;
+export const LINKEDIN_WEEK2_PER_DAY = 3;
+export const LINKEDIN_MAX_PER_DAY = 5;
+export const LINKEDIN_WEEK1_MAX_DAYS = 4;
+export const LIMIT_HALVING_DAYS = 7;
+export const LINKEDIN_START_HOUR = 9;
+export const LINKEDIN_END_HOUR = 19;
+export const SAME_SITE_GAP_MS = [4 * 60000, 9 * 60000];
+export const CROSS_SITE_GAP_MS = 2 * 60000;
+export const STOP_KINDS = ['limit', 'speed', 'unusual-activity', 'captcha', 'verification', 'restriction', 'automation-warning', 'form', 'failed-submit', 'unconfirmed-submit'];
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const LINKEDIN_NOTICES = new Set(['limit', 'speed', 'unusual-activity', 'captcha', 'verification', 'restriction', 'automation-warning']);
+const LINKEDIN_SWITCH_OFF = new Set(['verification', 'restriction', 'automation-warning']);
+const SUBMIT_FAILURES = new Set(['failed-submit', 'unconfirmed-submit']);
+const DATE = /^\d{4}-\d{2}-\d{2}$/;
+
+function objectOf(raw) {
+  return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+}
+
+function isoOrNull(value) {
+  return typeof value === 'string' && !Number.isNaN(Date.parse(value)) ? value : null;
+}
+
+function dateOrNull(value) {
+  return typeof value === 'string' && DATE.test(value) ? value : null;
+}
+
+function countOf(value) {
+  return Number.isSafeInteger(value) && value > 0 ? value : 0;
+}
+
+function timeOf(iso) {
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) throw new Error(`Invalid timestamp: ${iso}`);
+  return ms;
+}
+
+export function systemTimeZone() {
+  return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+}
+
+function zonedParts(iso, timeZone) {
+  const parts = {};
+  const format = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23' });
+  for (const part of format.formatToParts(new Date(timeOf(iso)))) parts[part.type] = part.value;
+  return parts;
+}
+
+export function localDateOf(iso, timeZone) {
+  const parts = zonedParts(iso, timeZone);
+  return `${parts.year}-${parts.month}-${parts.day}`;
+}
+
+export function localHourOf(iso, timeZone) {
+  return Number(zonedParts(iso, timeZone).hour);
+}
+
+export function utcDateOf(iso) {
+  return new Date(timeOf(iso)).toISOString().slice(0, 10);
+}
+
+function daysBetween(fromDate, toDate) {
+  return Math.round((Date.parse(`${toDate}T00:00:00Z`) - Date.parse(`${fromDate}T00:00:00Z`)) / DAY_MS);
+}
+
+export function normalizeLimits(raw) {
+  const source = objectOf(raw);
+  const linkedin = objectOf(source.linkedin);
+  const pacing = objectOf(source.pacing);
+  const nextAt = {};
+  for (const [key, value] of Object.entries(objectOf(pacing.nextAt))) {
+    if (isoOrNull(value)) nextAt[key] = value;
+  }
+  const streaks = objectOf(source.streaks);
+  return {
+    linkedin: {
+      rampStartedAt: isoOrNull(linkedin.rampStartedAt),
+      week1Days: Array.isArray(linkedin.week1Days) ? linkedin.week1Days.filter((day) => dateOrNull(day)) : [],
+      limitNoticeAt: isoOrNull(linkedin.limitNoticeAt),
+      pausedUtcDate: dateOrNull(linkedin.pausedUtcDate),
+    },
+    pausedLocalDate: dateOrNull(source.pausedLocalDate),
+    pacing: { lastSubmitAt: isoOrNull(pacing.lastSubmitAt), nextAt },
+    streaks: { failedSubmits: countOf(streaks.failedSubmits), linkedinStops: countOf(streaks.linkedinStops) },
+  };
+}
+
+export function effectiveCap(config) {
+  const raw = config && config.autoSubmit && Number.isSafeInteger(config.autoSubmit.dailyCap) && config.autoSubmit.dailyCap > 0 ? config.autoSubmit.dailyCap : 0;
+  return { dailyCap: raw, effectiveCap: Math.min(raw, DAILY_CEILING), ceiling: DAILY_CEILING, ceilingApplied: raw > DAILY_CEILING };
+}
+
+export function submittedRecords(applications, pending) {
+  const seen = new Set();
+  const out = [];
+  for (const entry of [...(Array.isArray(pending) ? pending : []), ...(Array.isArray(applications) ? applications : [])]) {
+    if (!entry || typeof entry !== 'object' || typeof entry.jobId !== 'string' || seen.has(entry.jobId)) continue;
+    if (!SUBMITTED_MODES.includes(entry.mode) || !isoOrNull(entry.submittedAt)) continue;
+    seen.add(entry.jobId);
+    out.push(entry);
+  }
+  return out;
+}
+
+export function countLocalDay(records, now, timeZone) {
+  const today = localDateOf(now, timeZone);
+  return records.filter((entry) => (dateOrNull(entry.localDate) ?? localDateOf(entry.submittedAt, timeZone)) === today).length;
+}
+
+export function countLinkedinUtcDay(records, now) {
+  const today = utcDateOf(now);
+  return records.filter((entry) => entry.source === 'linkedin' && utcDateOf(entry.submittedAt) === today).length;
+}
+
+export function linkedinCeiling(limits, now) {
+  const linkedin = limits.linkedin;
+  const today = utcDateOf(now);
+  let ceiling = LINKEDIN_WEEK1_PER_DAY;
+  let stage = 'week-1';
+  if (linkedin.rampStartedAt) {
+    const day = daysBetween(utcDateOf(linkedin.rampStartedAt), today);
+    if (day >= 14) {
+      ceiling = LINKEDIN_MAX_PER_DAY;
+      stage = 'full';
+    } else if (day >= 7) {
+      ceiling = LINKEDIN_WEEK2_PER_DAY;
+      stage = 'week-2';
+    } else if (linkedin.week1Days.length >= LINKEDIN_WEEK1_MAX_DAYS && !linkedin.week1Days.includes(today)) {
+      ceiling = 0;
+    }
+  }
+  const noticeMs = linkedin.limitNoticeAt ? Date.parse(linkedin.limitNoticeAt) : Number.NaN;
+  const halved = !Number.isNaN(noticeMs) && timeOf(now) - noticeMs < LIMIT_HALVING_DAYS * DAY_MS;
+  if (halved) ceiling = Math.floor(ceiling / 2);
+  return { ceiling, stage, halved, halvedUntil: halved ? new Date(noticeMs + LIMIT_HALVING_DAYS * DAY_MS).toISOString() : null };
+}
+
+export function paceCheck(limits, source, now) {
+  const times = [limits.pacing.nextAt.any, limits.pacing.nextAt[source]].filter((value) => isoOrNull(value)).map((value) => Date.parse(value));
+  const next = times.length > 0 ? Math.max(...times) : null;
+  const waiting = next !== null && timeOf(now) < next;
+  return { ok: !waiting, nextAllowedAt: waiting ? new Date(next).toISOString() : null };
+}
+
+export function allowance({ config, limits, records, source, now, timeZone, ignorePacing = false }) {
+  const reasons = [];
+  const cap = effectiveCap(config);
+  const usedToday = countLocalDay(records, now, timeZone);
+  const remainingToday = Math.max(0, cap.effectiveCap - usedToday);
+  if (!APPLY_SOURCES.includes(source)) reasons.push(`cv-apply cannot send applications on ${source} jobs.`);
+  if (cap.effectiveCap === 0) reasons.push('The daily cap is 0; it must be raised with cap set <n> --accept-risk first.');
+  else if (remainingToday === 0) reasons.push(`Today's cap of ${cap.effectiveCap} is used up (${usedToday} sent or pending today).`);
+  if (limits.pausedLocalDate === localDateOf(now, timeZone)) reasons.push('Applying is stopped for the rest of today after two failed or unconfirmed submits in a row.');
+  let linkedin = null;
+  if (source === 'linkedin') {
+    const ceiling = linkedinCeiling(limits, now);
+    const used = countLinkedinUtcDay(records, now);
+    linkedin = { ...ceiling, usedToday: used, remaining: Math.max(0, ceiling.ceiling - used) };
+    const off = config && config.apply ? config.apply.linkedinOff : null;
+    if (off) reasons.push(`LinkedIn applying was switched off after a ${off.reason} notice at ${off.at}; only the user can turn it on again with apply on linkedin --accept-risk.`);
+    if (limits.linkedin.pausedUtcDate === utcDateOf(now)) reasons.push('LinkedIn applying is stopped for the rest of this UTC day after a LinkedIn notice or two LinkedIn stops in a row.');
+    if (linkedin.remaining === 0) reasons.push(`The LinkedIn limit for this UTC day (${ceiling.ceiling}, ${ceiling.stage}${ceiling.halved ? ', halved after a limit notice' : ''}) is used up.`);
+    const hour = localHourOf(now, timeZone);
+    if (hour < LINKEDIN_START_HOUR || hour >= LINKEDIN_END_HOUR) reasons.push('LinkedIn applications are sent only between 09:00 and 19:00 local time.');
+  }
+  const pace = paceCheck(limits, source, now);
+  if (!pace.ok && !ignorePacing) reasons.push(`The next application may be sent at ${pace.nextAllowedAt}.`);
+  return { ok: reasons.length === 0, reasons, cap: { ...cap, usedToday, remainingToday }, linkedin, nextAllowedAt: pace.nextAllowedAt };
+}
+
+export function noteSubmit(limits, source, now, random = Math.random) {
+  const nowMs = timeOf(now);
+  const [low, high] = SAME_SITE_GAP_MS;
+  limits.pacing.lastSubmitAt = now;
+  limits.pacing.nextAt[source] = new Date(nowMs + low + Math.floor(random() * (high - low + 1))).toISOString();
+  limits.pacing.nextAt.any = new Date(nowMs + CROSS_SITE_GAP_MS).toISOString();
+  if (source === 'linkedin') {
+    const linkedin = limits.linkedin;
+    if (!linkedin.rampStartedAt) linkedin.rampStartedAt = now;
+    const today = utcDateOf(now);
+    if (daysBetween(utcDateOf(linkedin.rampStartedAt), today) < 7 && !linkedin.week1Days.includes(today)) linkedin.week1Days.push(today);
+  }
+  return limits;
+}
+
+export function noteSuccess(limits, source) {
+  limits.streaks.failedSubmits = 0;
+  if (source === 'linkedin') limits.streaks.linkedinStops = 0;
+  return limits;
+}
+
+export function recordStop(limits, apply, { source, kind, now, timeZone }) {
+  if (!STOP_KINDS.includes(kind)) throw new UserError(`The stop kind must be one of: ${STOP_KINDS.join(', ')}.`);
+  const effects = [];
+  if (SUBMIT_FAILURES.has(kind)) {
+    limits.streaks.failedSubmits += 1;
+    if (limits.streaks.failedSubmits >= 2) {
+      limits.pausedLocalDate = localDateOf(now, timeZone);
+      effects.push('all-paused-today');
+    }
+  }
+  if (source === 'linkedin') {
+    limits.streaks.linkedinStops += 1;
+    if (LINKEDIN_NOTICES.has(kind) || limits.streaks.linkedinStops >= 2) {
+      limits.linkedin.pausedUtcDate = utcDateOf(now);
+      effects.push('linkedin-paused-today');
+    }
+    if (kind === 'limit') {
+      limits.linkedin.limitNoticeAt = now;
+      effects.push('linkedin-halved-7-days');
+    }
+    if (LINKEDIN_SWITCH_OFF.has(kind)) {
+      apply.linkedinOff = { reason: kind, at: now };
+      if (apply.sources && typeof apply.sources === 'object') delete apply.sources.linkedin;
+      effects.push('linkedin-switched-off');
+    }
+  }
+  return { source, kind, effects };
+}

@@ -6,14 +6,19 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
+  COMPANY_APPLY_NOTICE,
   EXPERIENCE_LEVELS,
   SENIORITY_CUT_YEARS,
   addToBlocklist,
   addBoard,
   buildStatus,
+  companyKey,
   compareVersions,
+  disableApply,
   disableSource,
+  enableApply,
   enableSource,
+  listApplySources,
   listSources,
   markSignedIn,
   listBoards,
@@ -23,6 +28,7 @@ import {
   removeBoard,
   removeProfile,
   seniorityFromYears,
+  setApplicant,
   setDailyCap,
   slugify,
   upsertProfile,
@@ -198,16 +204,34 @@ test('removeProfile removes existing profile and throws on unknown id', () => {
   assert.throws(() => removeProfile(doc, 'unknown'), UserError);
 });
 
-test('setDailyCap enforces non-negative integer and acceptRisk for non-zero cap', () => {
+test('setDailyCap enforces non-negative integer, ceiling of 10, and acceptRisk for non-zero cap', () => {
   const config = defaultDocument('config');
   const now = '2026-11-30T00:00:00.000Z';
-  assert.deepEqual(setDailyCap(config, '0', false, now), { dailyCap: 0, riskAcceptedAt: null });
+  assert.deepEqual(setDailyCap(config, '0', false, now), {
+    dailyCap: 0,
+    riskAcceptedAt: null,
+    effectiveCap: 0,
+    ceiling: 10,
+    ceilingApplied: false,
+  });
   assert.throws(() => setDailyCap(config, '3', false, now), UserError);
-  assert.deepEqual(setDailyCap(config, '3', true, now), { dailyCap: 3, riskAcceptedAt: now });
-  for (const bad of ['-1', '2.5', 'abc', '']) {
+  assert.deepEqual(setDailyCap(config, '3', true, now), {
+    dailyCap: 3,
+    riskAcceptedAt: now,
+    effectiveCap: 3,
+    ceiling: 10,
+    ceilingApplied: false,
+  });
+  for (const bad of ['-1', '2.5', 'abc', '', '11', '1000']) {
     assert.throws(() => setDailyCap(config, bad, true, now), UserError);
   }
-  assert.deepEqual(setDailyCap(config, '1000', true, now), { dailyCap: 1000, riskAcceptedAt: now });
+  assert.deepEqual(setDailyCap(config, '10', true, now), {
+    dailyCap: 10,
+    riskAcceptedAt: now,
+    effectiveCap: 10,
+    ceiling: 10,
+    ceilingApplied: false,
+  });
 });
 
 test('addToBlocklist and removeFromBlocklist normalize company names', () => {
@@ -681,4 +705,142 @@ test('upsertProfile and buildStatus support basedOnCvId, yearsOfExperience, expe
   assert.equal(roundTripped.yearsOfExperience, 9);
   assert.equal(roundTripped.experienceLevel, 'lead');
   assert.deepEqual(roundTripped.tags, ['Flutter', 'Dart']);
+});
+
+test('companyKey strips legal prefixes and suffixes while preserving single tokens', () => {
+  for (const variant of ['Acme', 'Acme Inc.', 'ACME, Inc', 'Acme LLC', 'Acme Co., Ltd.', 'Công ty TNHH Acme', 'Cong ty Co phan Acme JSC']) {
+    assert.equal(companyKey(variant), 'acme');
+  }
+  assert.equal(companyKey('Inc.'), 'inc');
+  assert.equal(companyKey(''), '');
+});
+
+test('enableApply and disableApply manage switches, notices, LinkedIn risk acceptance, and legacy configs', () => {
+  const config = {};
+  const t1 = '2026-12-01T10:00:00.000Z';
+  const t2 = '2026-12-01T11:00:00.000Z';
+
+  const firstGh = enableApply(config, 'greenhouse', false, t1);
+  assert.equal(firstGh.on, true);
+  assert.equal(firstGh.notice, COMPANY_APPLY_NOTICE);
+  const secondGh = enableApply(config, 'greenhouse', false, t2);
+  assert.equal(secondGh.notice, null);
+
+  assert.throws(
+    () => enableApply(config, 'linkedin', false, t1),
+    (err) => err instanceof UserError && err.message.includes('User Agreement'),
+  );
+
+  config.apply.linkedinOff = { reason: 'verification', at: t1 };
+  const li = enableApply(config, 'linkedin', true, t2);
+  assert.equal(li.on, true);
+  assert.equal(li.notice, null);
+  assert.equal(config.apply.linkedinApplyRiskAcceptedAt, t2);
+  assert.equal(config.apply.linkedinOff, null);
+
+  const disabled = disableApply(config, 'greenhouse');
+  assert.equal(disabled.on, false);
+  assert.equal(listApplySources(config).find((s) => s.source === 'greenhouse').on, false);
+  assert.throws(() => enableApply(config, 'itviec', true, t1), UserError);
+});
+
+test('setApplicant previews diffs until confirmed and validates fields', () => {
+  const config = defaultDocument('config');
+  const input = {
+    firstName: 'An',
+    lastName: 'Nguyen',
+    email: 'an@example.com',
+    phone: '+84 901-234-567',
+    location: 'Ho Chi Minh City',
+    currentCompany: 'Acme',
+    links: [{ label: 'GitHub', url: 'https://github.com/an' }],
+    cvId: 'cv_1',
+  };
+  const preview = setApplicant(config, input, { confirmed: false, now: '2026-12-01T10:00:00.000Z' });
+  assert.equal(preview.saved, false);
+  assert.equal(config.applicant, null);
+  assert.equal(preview.changes.length, 8);
+
+  const saved = setApplicant(config, input, { confirmed: true, now: '2026-12-01T10:05:00.000Z' });
+  assert.equal(saved.saved, true);
+  assert.equal(config.applicant.confirmedAt, '2026-12-01T10:05:00.000Z');
+
+  const second = setApplicant(config, { ...input, location: 'Hanoi' }, { confirmed: false, now: '2026-12-01T10:10:00.000Z' });
+  assert.deepEqual(second.changes, [{ field: 'location', from: 'Ho Chi Minh City', to: 'Hanoi' }]);
+
+  assert.throws(() => setApplicant(config, { ...input, email: 'bad' }), UserError);
+  assert.throws(() => setApplicant(config, { ...input, phone: 'abc' }), UserError);
+  assert.throws(() => setApplicant(config, { ...input, links: [{ label: 'Site', url: 'http://example.com' }] }), UserError);
+  assert.throws(() => setApplicant(config, { ...input, extra: 'nope' }), UserError);
+});
+
+test('upsertProfile validates, preserves, and invalidates tailored copy review', () => {
+  const doc = defaultDocument('profiles');
+  const t1 = '2026-12-01T10:00:00.000Z';
+  const t2 = '2026-12-01T11:00:00.000Z';
+  assert.throws(
+    () => upsertProfile(doc, validProfile({ review: { verdict: 'passed', protectedFieldsMatch: true } }), t1),
+    UserError,
+  );
+
+  const created = upsertProfile(
+    doc,
+    validProfile({
+      cvId: 'cv_2',
+      basedOnCvId: 'cv_1',
+      review: { verdict: 'passed', protectedFieldsMatch: true },
+    }),
+    t1,
+  );
+  assert.deepEqual(created.review, { verdict: 'passed', protectedFieldsMatch: true, reviewedAt: t1 });
+
+  const kept = upsertProfile(doc, validProfile({ cvId: 'cv_2', basedOnCvId: 'cv_1', description: 'Updated' }), t2);
+  assert.deepEqual(kept.review, { verdict: 'passed', protectedFieldsMatch: true, reviewedAt: t1 });
+
+  const dropped = upsertProfile(doc, validProfile({ cvId: 'cv_2', basedOnCvId: 'cv_other' }), t2);
+  assert.equal(dropped.review, null);
+});
+
+test('buildStatus treats pdf auto as unavailable and reports apply section with cap ceiling, pending, and lock', () => {
+  const config = defaultDocument('config');
+  config.autoSubmit.dailyCap = 25;
+  recordConnector(config, '2', '2026-12-01T09:00:00.000Z');
+  markSignedIn(config, '0.38.1', '2026-12-01T09:00:00.000Z');
+
+  const profiles = defaultDocument('profiles');
+  const profile = upsertProfile(profiles, validProfile(), '2026-12-01T09:00:00.000Z');
+  profile.pdf = { autoGenerate: true, ownPdf: 'pdfs/mobile.pdf' };
+
+  const pending = {
+    schemaVersion: 1,
+    pending: [{ jobId: 'greenhouse:1', source: 'greenhouse', mode: 'auto', submittedAt: '2026-12-01T09:30:00.000Z' }],
+    tokens: [],
+    limits: {},
+  };
+  const lock = { jobId: 'greenhouse:1', takenAt: '2026-12-01T09:30:00.000Z', expiresAt: '2026-12-01T11:30:00.000Z' };
+
+  const status = buildStatus({
+    home: '/tmp/cv-apply-home',
+    config,
+    profiles,
+    agentBrowserVersion: '0.38.1',
+    browserProfileExists: true,
+    fileExists: () => true,
+    pending,
+    applyLock: lock,
+    now: '2026-12-01T10:00:00.000Z',
+    timeZone: 'UTC',
+  });
+
+  assert.equal(status.configured, false);
+  assert.ok(status.missing.includes('pdf:mobile'));
+  assert.equal(status.profiles[0].pdf.ready, false);
+  assert.equal(status.profiles[0].pdf.autoAvailable, false);
+  assert.equal(status.apply.cap.dailyCap, 25);
+  assert.equal(status.apply.cap.effectiveCap, 10);
+  assert.equal(status.apply.cap.ceilingApplied, true);
+  assert.equal(status.apply.cap.usedToday, 1);
+  assert.equal(status.apply.pending, 1);
+  assert.deepEqual(status.apply.lock, lock);
+  assert.equal(status.apply.generatedPdfs, false);
 });

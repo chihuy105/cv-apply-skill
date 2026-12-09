@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { UserError, readDocument, updateDocument } from './store.mjs';
+import { DISCOVER_LOCK_DIR, UserError, assertNoApplyLock, discoverLockLive, readDocument, updateDocument, withLock } from './store.mjs';
 import { MIN_AGENT_BROWSER, compareVersions, listBoards, listSources } from './settings.mjs';
 import { classifyLinkedInPage, hasSessionCookie } from './linkedin-guard.mjs';
 import { MAX_PAGES, PAGE_SIZE, buildSearchUrls } from './search-url.mjs';
@@ -18,7 +18,6 @@ export const SETTLE_MS = 2500;
 export const MIN_DELAY_MS = 3000;
 export const DELAY_SPREAD_MS = 4000;
 export const DISCOVER_SOURCES = ['linkedin', 'greenhouse', 'lever', 'ashby', 'itviec', 'topdev'];
-const LOCK_FRESH_MS = 60000;
 const NO_SESSION = /no (?:active |running )?(?:browser|session)|not running|not open|no such session|session not found/i;
 
 export const CARD_FINDER_SOURCE = String.raw`const jobLink = /\/jobs\/view\/(?:[^\/?"]*-)?(\d{6,})/;
@@ -140,22 +139,16 @@ export function createAgentBrowser({ bin = 'agent-browser', session, profileDir,
   };
 }
 
-function processAlive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return err.code === 'EPERM';
-  }
-}
-
 export async function withRunLock(home, fn) {
-  const lock = join(home, '.discover-lock');
+  const lock = join(home, DISCOVER_LOCK_DIR);
   const owner = join(lock, 'owner.json');
   for (let attempt = 0; ; attempt += 1) {
     try {
-      mkdirSync(lock, { mode: 0o700 });
-      writeFileSync(owner, `${JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() })}\n`, { mode: 0o600 });
+      withLock(home, () => {
+        assertNoApplyLock(home);
+        mkdirSync(lock, { mode: 0o700 });
+        writeFileSync(owner, `${JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() })}\n`, { mode: 0o600 });
+      });
       break;
     } catch (err) {
       if (err.code !== 'EEXIST') throw err;
@@ -165,13 +158,7 @@ export async function withRunLock(home, fn) {
       } catch {
         pid = null;
       }
-      let fresh = false;
-      try {
-        fresh = Date.now() - statSync(lock).mtimeMs < LOCK_FRESH_MS;
-      } catch {
-        fresh = false;
-      }
-      const stale = Number.isInteger(pid) ? !processAlive(pid) : !fresh;
+      const stale = !discoverLockLive(home);
       if (attempt === 0 && stale) {
         rmSync(lock, { recursive: true, force: true });
         continue;
