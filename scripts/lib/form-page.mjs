@@ -18,7 +18,7 @@ export const FORM_HOSTS = {
   lever: ['jobs.lever.co', 'jobs.eu.lever.co'],
 };
 
-export const SENSITIVE_TEXT = /pass(?:word|code)|one[\s-]?time|\botp\b|verification code|security code|sign[\s-]?in|log[\s-]?in|create (?:an )?account/i;
+export const SENSITIVE_TEXT = /\bpass(?:word|code)s?\b|\bone[\s-]?time (?:code|password|passcode|pin)\b|\botp\b|\bverification code\b|\bsecurity code\b|\bsign[\s-]?(?:in|on)\b|\blog[\s-]?(?:in|on)\b|\bcreate (?:an )?account\b/i;
 
 export const IGNORED_KEYS = {
   greenhouse: ['country', 'resume_text', 'cover_letter', 'cover_letter_text', 'g-recaptcha-response', 'h-captcha-response', 'cf-turnstile-response'],

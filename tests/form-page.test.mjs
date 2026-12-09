@@ -10,6 +10,7 @@ import { promisify } from 'node:util';
 import { FORM_PROFILE_DIR, FORM_SESSION, READ_SCRIPT, createFormBrowser, guardScript } from '../scripts/lib/form-browser.mjs';
 import {
   FormStop,
+  SENSITIVE_TEXT,
   compareField,
   controlsFor,
   fieldSelector,
@@ -116,6 +117,36 @@ test('guardVerdict enforces sensitive, target-count, click, fill and upload rule
 
   assert.equal(guardVerdict({ ...base, type: 'file' }, 'upload'), null);
   assert.match(guardVerdict({ ...base, type: 'text' }, 'upload'), /not a file input/);
+});
+
+test('SENSITIVE_TEXT matches sign-in words only as whole words', () => {
+  for (const harmless of [
+    'Describe your experience designing APIs',
+    'Are you open to a signing bonus?',
+    'assigning tasks',
+    'product catalog in Spanish',
+    'This is a one time relocation',
+    'Passport country',
+  ]) {
+    assert.equal(SENSITIVE_TEXT.test(harmless), false, harmless);
+  }
+  for (const sensitive of [
+    'Password',
+    'Passcode',
+    'Please sign in',
+    'Sign-in email',
+    'Login',
+    'Log in with Google',
+    'One-time code',
+    'Enter the OTP',
+    'Verification code',
+    'Security code',
+    'Create an account',
+    'Single sign on',
+  ]) {
+    assert.equal(SENSITIVE_TEXT.test(sensitive), true, sensitive);
+  }
+  assert.equal(guardVerdict({ count: 1, tag: 'input', type: 'text', label: 'Are you open to a signing bonus?' }, 'fill', { text: 'Yes' }), null);
 });
 
 test('pageStop classifies host, sign-in, human check, applied, closed and no-form in order', () => {
