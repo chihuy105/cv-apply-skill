@@ -1,0 +1,663 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { deflateSync } from 'node:zlib';
+import {
+  checkGeneratedPdf,
+  checkPrintLink,
+  foldForMatch,
+  generatePdf,
+  inspectPdf,
+  printPage,
+  readGeneratedPdf,
+} from '../scripts/lib/pdf.mjs';
+import { setApplicant, upsertProfile, useAutoPdf, useOwnPdf } from '../scripts/lib/settings.mjs';
+import { UserError, acquireApplyLock, initHome, releaseApplyLock, updateDocument } from '../scripts/lib/store.mjs';
+
+const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
+const fixturePath = fileURLToPath(new URL('./fixtures/chrome-print.pdf', import.meta.url));
+const fixtureBuf = readFileSync(fixturePath);
+const NOW = '2026-12-01T10:05:00.000Z';
+const LONG = 'Ngọc Ánh Trần, senior fintech engineer with efficient offline-first workflows, payment flows, ledgers and official reporting for two million users.';
+const APPLICANT = { firstName: 'Ngọc Ánh', lastName: 'Trần' };
+
+function b64url(text) {
+  return Buffer.from(text, 'utf8').toString('base64url');
+}
+
+function makeHome(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'cv-apply-pdf-test-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const home = join(dir, 'home');
+  initHome(home);
+  return home;
+}
+
+function runCli(home, args, input = undefined, envExtra = {}) {
+  return spawnSync(process.execPath, [cliPath, ...args], {
+    env: { ...process.env, CV_APPLY_HOME: home, TZ: 'UTC', ...envExtra },
+    input,
+    encoding: 'utf8',
+  });
+}
+
+function buildPdf(pages, { width = 595.28, height = 1133.86, compress = true, toUnicode = true, viaForm = false } = {}) {
+  const chars = [...new Set(pages.join(''))];
+  const code = (ch) => (chars.indexOf(ch) + 1).toString(16).padStart(4, '0').toUpperCase();
+  const hex = (text) => [...text].map(code).join('');
+  const utf16 = (ch) => Buffer.from(ch, 'utf16le').swap16().toString('hex').toUpperCase();
+  const encode = (dict, data) => {
+    const raw = Buffer.from(data, 'latin1');
+    const body = compress ? deflateSync(raw) : raw;
+    return Buffer.concat([Buffer.from(`<< ${dict}${compress ? ' /Filter /FlateDecode' : ''} /Length ${body.length} >>\nstream\n`, 'latin1'), body, Buffer.from('\nendstream', 'latin1')]);
+  };
+  const cmap = `/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n${chars.length} beginbfchar\n${chars.map((ch) => `<${code(ch)}> <${utf16(ch)}>`).join('\n')}\nendbfchar\nendcmap\nend\nend`;
+  const objects = [];
+  objects[1] = Buffer.from('<< /Type /Catalog /Pages 2 0 R >>', 'latin1');
+  objects[3] = Buffer.from(`<< /Type /Font /Subtype /Type0 /BaseFont /Test /Encoding /Identity-H${toUnicode ? ' /ToUnicode 4 0 R' : ''} >>`, 'latin1');
+  objects[4] = encode('', cmap);
+  const kids = [];
+  pages.forEach((text, index) => {
+    const pageNum = 5 + index * 3;
+    const draw = `BT /F1 12 Tf 40 1000 Td [<${hex(text.slice(0, Math.ceil(text.length / 2)))}> -120 <${hex(text.slice(Math.ceil(text.length / 2)))}>] TJ ET`;
+    objects[pageNum + 2] = encode('/Type /XObject /Subtype /Form /BBox [0 0 600 1200] /Resources << /Font << /F1 3 0 R >> >>', draw);
+    objects[pageNum + 1] = encode('', viaForm ? '/X1 Do' : draw);
+    objects[pageNum] = Buffer.from(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${width} ${height}] /Resources << /Font << /F1 3 0 R >> /XObject << /X1 ${pageNum + 2} 0 R >> >> /Contents ${pageNum + 1} 0 R >>`, 'latin1');
+    kids.push(`${pageNum} 0 R`);
+  });
+  objects[2] = Buffer.from(`<< /Type /Pages /Kids [${kids.join(' ')}] /Count ${pages.length} >>`, 'latin1');
+  const parts = [Buffer.from('%PDF-1.4\n', 'latin1')];
+  objects.forEach((body, num) => {
+    if (body) parts.push(Buffer.from(`${num} 0 obj\n`, 'latin1'), body, Buffer.from('\nendobj\n', 'latin1'));
+  });
+  parts.push(Buffer.from('trailer\n<< /Root 1 0 R >>\n%%EOF\n', 'latin1'));
+  return Buffer.concat(parts);
+}
+
+function setupProfileHome(t, { withApplicant = true } = {}) {
+  const home = makeHome(t);
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(
+      doc,
+      {
+        id: 'backend',
+        name: 'Backend',
+        description: 'Backend roles',
+        cvId: 'cv-backend-1',
+        cvTitle: 'Backend CV',
+        search: {
+          keywords: ['Node'],
+          locations: ['Ho Chi Minh City'],
+          workTypes: ['hybrid'],
+          seniority: ['mid-senior'],
+          postedWithin: 'week',
+        },
+      },
+      NOW,
+    );
+    useAutoPdf(doc, 'backend');
+  });
+  if (withApplicant) {
+    updateDocument(home, 'config', (config) => {
+      setApplicant(
+        config,
+        {
+          firstName: 'Ngọc Ánh',
+          lastName: 'Trần',
+          email: 'anh@example.com',
+          cvId: 'cv-backend-1',
+        },
+        { confirmed: true, now: NOW },
+      );
+    });
+  }
+  return home;
+}
+
+function makeFakeWebSocketClass({ targets, pdfBuffer = fixtureBuf, printError = null, silent = false } = {}) {
+  const records = { urls: [], sent: [], closed: 0 };
+  class FakeWebSocket {
+    constructor(url) {
+      records.urls.push(url);
+      this.url = url;
+      setImmediate(() => {
+        if (this.onopen) this.onopen();
+      });
+    }
+    send(raw) {
+      const msg = JSON.parse(raw);
+      records.sent.push(msg);
+      if (silent) return;
+      setImmediate(() => {
+        if (!this.onmessage) return;
+        if (msg.method === 'Page.printToPDF' && printError) {
+          this.onmessage({ data: JSON.stringify({ id: msg.id, error: { message: printError } }) });
+          return;
+        }
+        let result = {};
+        if (msg.method === 'Target.getTargets') {
+          result = { targetInfos: targets };
+        } else if (msg.method === 'Target.attachToTarget') {
+          result = { sessionId: 'S1' };
+        } else if (msg.method === 'Page.printToPDF') {
+          result = { data: pdfBuffer.toString('base64') };
+        }
+        this.onmessage({ data: JSON.stringify({ id: msg.id, result }) });
+      });
+    }
+    close() {
+      records.closed += 1;
+    }
+  }
+  return { WebSocketImpl: FakeWebSocket, records };
+}
+
+function makeFakeBrowserFactory({ states = ['', 'ready'], openError = null, evalError = null, pageUrl = 'https://cvbuilderkit.com/print' } = {}) {
+  const runs = [];
+  const factory = ({ session, profileDir }) => {
+    const run = { session, profileDir, calls: [], closed: false };
+    runs.push(run);
+    let poll = 0;
+    return {
+      open(u) {
+        run.calls.push({ method: 'open', arg: u });
+        if (openError) throw new Error(openError);
+      },
+      evaluate(script, opts) {
+        run.calls.push({ method: 'evaluate', script, opts });
+        if (script.includes('location.assign')) {
+          if (evalError) throw new Error(evalError);
+          return 'navigating';
+        }
+        const value = states[Math.min(poll, states.length - 1)];
+        poll += 1;
+        return value;
+      },
+      url() {
+        run.calls.push({ method: 'url' });
+        return pageUrl;
+      },
+      cdpUrl() {
+        run.calls.push({ method: 'cdpUrl' });
+        return 'ws://127.0.0.1:9/devtools/browser/fake';
+      },
+      close() {
+        run.closed = true;
+        run.calls.push({ method: 'close' });
+      },
+    };
+  };
+  return { factory, runs };
+}
+
+test('real fixture passes inspectPdf and checkGeneratedPdf and refuses wrong applicant', () => {
+  const inspected = inspectPdf(fixtureBuf);
+  assert.equal(inspected.pages.length, 1);
+  assert.ok(inspected.pages[0].widthPt >= 592 && inspected.pages[0].widthPt <= 598);
+  assert.deepEqual(checkGeneratedPdf(fixtureBuf, APPLICANT), { pages: 1 });
+  assert.throws(
+    () => checkGeneratedPdf(fixtureBuf, { firstName: 'Someone', lastName: 'Else' }),
+    (err) => err instanceof UserError && /name is not on its first page/.test(err.message),
+  );
+});
+
+test('synthetic compressed, uncompressed, and Form XObject PDFs pass checkGeneratedPdf', () => {
+  assert.deepEqual(checkGeneratedPdf(buildPdf([LONG], { compress: true }), APPLICANT), { pages: 1 });
+  assert.deepEqual(checkGeneratedPdf(buildPdf([LONG], { compress: false }), APPLICANT), { pages: 1 });
+  assert.deepEqual(checkGeneratedPdf(buildPdf([LONG], { viaForm: true }), APPLICANT), { pages: 1 });
+});
+
+test('checkGeneratedPdf refuses invalid page counts, widths, unreadable text, blank pages, and non-PDFs', () => {
+  assert.throws(
+    () => checkGeneratedPdf(buildPdf([LONG, LONG, LONG, LONG]), APPLICANT),
+    (err) => err instanceof UserError && /has 4 pages/.test(err.message),
+  );
+  assert.throws(
+    () => checkGeneratedPdf(buildPdf([LONG], { width: 612 }), APPLICANT),
+    (err) => err instanceof UserError && /pt wide/.test(err.message),
+  );
+  assert.throws(
+    () => checkGeneratedPdf(buildPdf([LONG], { toUnicode: false }), APPLICANT),
+    (err) => err instanceof UserError && /no readable text/.test(err.message),
+  );
+  assert.throws(
+    () => checkGeneratedPdf(buildPdf([LONG, '  ']), APPLICANT),
+    (err) => err instanceof UserError && /page 2 is blank/.test(err.message),
+  );
+  assert.throws(
+    () => checkGeneratedPdf(Buffer.from('not a pdf', 'latin1'), APPLICANT),
+    (err) => err instanceof UserError && /not a PDF file/.test(err.message),
+  );
+  assert.throws(
+    () => checkGeneratedPdf(Buffer.from('%PDF-1.4\ngarbage without catalog', 'latin1'), APPLICANT),
+    (err) => err instanceof UserError && /cannot read it/.test(err.message),
+  );
+  const oversized = Buffer.concat([Buffer.from('%PDF-1.4\n', 'latin1'), Buffer.alloc(10 * 1024 * 1024)]);
+  assert.throws(
+    () => checkGeneratedPdf(oversized, APPLICANT),
+    (err) => err instanceof UserError && /larger than 10 MB/.test(err.message),
+  );
+});
+
+test('foldForMatch folds ligatures, Vietnamese d-stroke, and combining marks', () => {
+  assert.equal(foldForMatch('ﬁ Đặng'), 'fidang');
+});
+
+test('checkPrintLink validates host, path, token, JWT cv claim, and never leaks token in errors', () => {
+  const token = `${b64url('{"alg":"HS256"}')}.${b64url(JSON.stringify({ purpose: 'print', sub: 'u1', cv: 'cv-backend-1', exp: 9999999999 }))}.sig_part_abcdef`;
+  const validUrl = `https://cvbuilderkit.com/print#t=${token}`;
+  assert.equal(checkPrintLink(validUrl, 'cv-backend-1'), validUrl);
+  assert.throws(
+    () => checkPrintLink(validUrl, 'cv-other'),
+    (err) => err instanceof UserError && /another CV/.test(err.message) && !err.message.includes(token),
+  );
+  const opaque = 'https://cvbuilderkit.com/print#t=abcdefghijklmnop1234';
+  assert.equal(checkPrintLink(opaque, 'cv-backend-1'), opaque);
+
+  const badUrls = [
+    `http://cvbuilderkit.com/print#t=${token}`,
+    `https://evil.example/print#t=${token}`,
+    `https://cvbuilderkit.com:8443/print#t=${token}`,
+    `https://user:pw@cvbuilderkit.com/print#t=${token}`,
+    `https://cvbuilderkit.com/print?x=1#t=${token}`,
+    `https://cvbuilderkit.com/other#t=${token}`,
+    'https://cvbuilderkit.com/print',
+    `https://cvbuilderkit.com/print#t=${token}&x=1`,
+  ];
+  for (const bad of badUrls) {
+    assert.throws(
+      () => checkPrintLink(bad, 'cv-backend-1'),
+      (err) => err instanceof UserError && !err.message.includes(token),
+    );
+  }
+});
+
+test('generatePdf caches, verifies, isolates browser, and protects cache on failure', async (t) => {
+  const home = setupProfileHome(t);
+  const token = `${b64url('{"alg":"HS256"}')}.${b64url(JSON.stringify({ cv: 'cv-backend-1' }))}.sig_part_1234567890`;
+  const printUrl = `https://cvbuilderkit.com/print#t=${token}`;
+  const defaultTargets = [{ targetId: 'T1', type: 'page', url: printUrl }];
+
+  {
+    const { factory, runs } = makeFakeBrowserFactory();
+    const { WebSocketImpl } = makeFakeWebSocketClass({ targets: defaultTargets });
+    const res = await generatePdf({
+      home,
+      profileId: 'backend',
+      input: { cvUpdatedAt: '2026-12-01T10:00:00.000Z' },
+      agentBrowserVersion: '0.38.1',
+      browserFactory: factory,
+      sleep: () => {},
+      WebSocketImpl,
+    });
+    assert.equal(res.needsPrintLink, true);
+    assert.equal(runs.length, 0);
+    assert.equal(existsSync(join(home, 'pdfs/auto')), false);
+  }
+
+  let firstSha;
+  {
+    const { factory, runs } = makeFakeBrowserFactory();
+    const { WebSocketImpl, records } = makeFakeWebSocketClass({ targets: defaultTargets });
+    const res = await generatePdf({
+      home,
+      profileId: 'backend',
+      input: { cvUpdatedAt: '2026-12-01T10:00:00.000Z', url: printUrl },
+      agentBrowserVersion: '0.38.1',
+      browserFactory: factory,
+      now: () => NOW,
+      sleep: () => {},
+      WebSocketImpl,
+    });
+    assert.equal(res.cached, false);
+    assert.equal(res.needsPrintLink, false);
+    assert.equal(res.pdf.file, 'pdfs/auto/cv-backend-1.pdf');
+    firstSha = res.pdf.sha256;
+
+    const autoDir = join(home, 'pdfs/auto');
+    const pdfFile = join(autoDir, 'cv-backend-1.pdf');
+    const metaFile = join(autoDir, 'cv-backend-1.json');
+    assert.equal(statSync(autoDir).mode & 0o777, 0o700);
+    assert.equal(statSync(pdfFile).mode & 0o777, 0o600);
+    assert.equal(statSync(metaFile).mode & 0o777, 0o600);
+    assert.equal(readdirSync(autoDir).some((name) => name.includes('.tmp')), false);
+
+    assert.equal(runs.length, 1);
+    const run = runs[0];
+    assert.ok(run.session.startsWith('cv-apply-pdf-'));
+    assert.notEqual(run.session, 'cv-apply');
+    assert.equal(existsSync(run.profileDir), false);
+    const openCalls = run.calls.filter((c) => c.method === 'open');
+    assert.deepEqual(openCalls.map((c) => c.arg), ['about:blank']);
+    for (const c of run.calls) {
+      if (c.method !== 'evaluate' || !c.script.includes('location.assign')) {
+        assert.equal(JSON.stringify(c).includes(token), false);
+      }
+    }
+
+    const printCall = records.sent.find((m) => m.method === 'Page.printToPDF');
+    assert.ok(printCall);
+    assert.equal(printCall.params.preferCSSPageSize, true);
+    assert.equal(printCall.params.printBackground, true);
+    assert.equal(printCall.sessionId, 'S1');
+    assert.equal(records.closed, 1);
+  }
+
+  {
+    const { factory, runs } = makeFakeBrowserFactory();
+    const { WebSocketImpl } = makeFakeWebSocketClass({ targets: defaultTargets });
+    const res1 = await generatePdf({
+      home,
+      profileId: 'backend',
+      input: { cvUpdatedAt: '2026-12-01T10:00:00Z' },
+      agentBrowserVersion: '0.38.1',
+      browserFactory: factory,
+      sleep: () => {},
+      WebSocketImpl,
+    });
+    assert.equal(res1.cached, true);
+    assert.equal(res1.printLinkUnused, false);
+    assert.equal(runs.length, 0);
+
+    const res2 = await generatePdf({
+      home,
+      profileId: 'backend',
+      input: { cvUpdatedAt: '2026-12-01T10:00:00Z', url: printUrl },
+      agentBrowserVersion: '0.38.1',
+      browserFactory: factory,
+      sleep: () => {},
+      WebSocketImpl,
+    });
+    assert.equal(res2.cached, true);
+    assert.equal(res2.printLinkUnused, true);
+    assert.equal(runs.length, 0);
+  }
+
+  {
+    const { factory } = makeFakeBrowserFactory();
+    const { WebSocketImpl } = makeFakeWebSocketClass({ targets: defaultTargets });
+    const res = await generatePdf({
+      home,
+      profileId: 'backend',
+      input: { cvUpdatedAt: '2026-12-02T00:00:00Z' },
+      agentBrowserVersion: '0.38.1',
+      browserFactory: factory,
+      sleep: () => {},
+      WebSocketImpl,
+    });
+    assert.equal(res.needsPrintLink, true);
+    assert.deepEqual(res.stale, { cvUpdatedAt: '2026-12-01T10:00:00.000Z' });
+  }
+
+  {
+    const { factory, runs } = makeFakeBrowserFactory({ states: ['error'] });
+    const { WebSocketImpl } = makeFakeWebSocketClass({ targets: defaultTargets });
+    await assert.rejects(
+      () => generatePdf({
+        home,
+        profileId: 'backend',
+        input: { cvUpdatedAt: '2026-12-02T00:00:00Z', url: printUrl },
+        agentBrowserVersion: '0.38.1',
+        browserFactory: factory,
+        sleep: () => {},
+        WebSocketImpl,
+      }),
+      (err) => err instanceof UserError && /refused the print link/.test(err.message),
+    );
+    assert.equal(readGeneratedPdf(home, 'cv-backend-1').sha256, firstSha);
+    assert.equal(readdirSync(join(home, 'pdfs/auto')).some((name) => name.includes('.tmp')), false);
+    assert.equal(existsSync(runs[0].profileDir), false);
+  }
+
+  {
+    const { factory } = makeFakeBrowserFactory();
+    const { WebSocketImpl } = makeFakeWebSocketClass({ targets: defaultTargets, pdfBuffer: buildPdf([LONG], { width: 612 }) });
+    await assert.rejects(
+      () => generatePdf({
+        home,
+        profileId: 'backend',
+        input: { cvUpdatedAt: '2026-12-02T00:00:00Z', url: printUrl },
+        agentBrowserVersion: '0.38.1',
+        browserFactory: factory,
+        sleep: () => {},
+        WebSocketImpl,
+      }),
+      (err) => err instanceof UserError && /pt wide/.test(err.message),
+    );
+    assert.equal(readGeneratedPdf(home, 'cv-backend-1').sha256, firstSha);
+  }
+
+  {
+    const { factory } = makeFakeBrowserFactory({ openError: `agent-browser open failed: ${printUrl}` });
+    const { WebSocketImpl } = makeFakeWebSocketClass({ targets: defaultTargets });
+    await assert.rejects(
+      () => generatePdf({
+        home,
+        profileId: 'backend',
+        input: { cvUpdatedAt: '2026-12-02T00:00:00Z', url: printUrl },
+        agentBrowserVersion: '0.38.1',
+        browserFactory: factory,
+        sleep: () => {},
+        WebSocketImpl,
+      }),
+      (err) => err instanceof UserError && !err.message.includes(token),
+    );
+  }
+
+  {
+    const { factory } = makeFakeBrowserFactory();
+    const twoTargets = [
+      { targetId: 'T1', type: 'page', url: printUrl },
+      { targetId: 'T2', type: 'page', url: 'https://cvbuilderkit.com/print#t=other' },
+    ];
+    const { WebSocketImpl } = makeFakeWebSocketClass({ targets: twoTargets });
+    await assert.rejects(
+      () => generatePdf({
+        home,
+        profileId: 'backend',
+        input: { cvUpdatedAt: '2026-12-02T00:00:00Z', url: printUrl },
+        agentBrowserVersion: '0.38.1',
+        browserFactory: factory,
+        sleep: () => {},
+        WebSocketImpl,
+      }),
+      (err) => err instanceof UserError && /found 2/.test(err.message),
+    );
+  }
+
+  {
+    const { factory } = makeFakeBrowserFactory();
+    const { WebSocketImpl } = makeFakeWebSocketClass({ targets: defaultTargets, printError: `boom ${printUrl}` });
+    await assert.rejects(
+      () => generatePdf({
+        home,
+        profileId: 'backend',
+        input: { cvUpdatedAt: '2026-12-02T00:00:00Z', url: printUrl },
+        agentBrowserVersion: '0.38.1',
+        browserFactory: factory,
+        sleep: () => {},
+        WebSocketImpl,
+      }),
+      (err) => err instanceof UserError && !err.message.includes(token),
+    );
+  }
+});
+
+test('printPage rejects when browser does not reply before timeout', async () => {
+  const { WebSocketImpl } = makeFakeWebSocketClass({ targets: [], silent: true });
+  await assert.rejects(
+    () => printPage({ cdpUrl: 'ws://127.0.0.1:9/devtools/browser/fake', host: 'cvbuilderkit.com', WebSocketImpl, timeoutMs: 50 }),
+    /longer than/,
+  );
+});
+
+test('generatePdf refuses preconditions before calling browserFactory or asking for print link', async (t) => {
+  {
+    const home = setupProfileHome(t, { withApplicant: false });
+    const { factory, runs } = makeFakeBrowserFactory();
+    await assert.rejects(
+      () => generatePdf({ home, profileId: 'backend', input: { cvUpdatedAt: '2026-12-01T10:00:00Z' }, agentBrowserVersion: '0.38.1', browserFactory: factory }),
+      (err) => err instanceof UserError && /applicant set --confirmed/.test(err.message),
+    );
+    assert.equal(runs.length, 0);
+  }
+
+  {
+    const home = setupProfileHome(t);
+    const { factory, runs } = makeFakeBrowserFactory();
+    for (const ver of [null, '0.30.0']) {
+      await assert.rejects(
+        () => generatePdf({ home, profileId: 'backend', input: { cvUpdatedAt: '2026-12-01T10:00:00Z' }, agentBrowserVersion: ver, browserFactory: factory }),
+        (err) => err instanceof UserError && /agent-browser 0\.38\.1/.test(err.message),
+      );
+    }
+    await assert.rejects(
+      () => generatePdf({ home, profileId: 'backend', input: { cvUpdatedAt: '2026-12-01T10:00:00Z' }, agentBrowserVersion: '0.38.1', browserFactory: factory, WebSocketImpl: null }),
+      (err) => err instanceof UserError && /Node\.js 22/.test(err.message),
+    );
+    assert.equal(runs.length, 0);
+  }
+
+  {
+    const home = setupProfileHome(t);
+    const { factory } = makeFakeBrowserFactory();
+    await assert.rejects(
+      () => generatePdf({ home, profileId: 'backend', input: { cvUpdatedAt: '2026-12-01T10:00:00Z', extra: 1 }, agentBrowserVersion: '0.38.1', browserFactory: factory }),
+      (err) => err instanceof UserError && /is not accepted/.test(err.message),
+    );
+    await assert.rejects(
+      () => generatePdf({ home, profileId: 'backend', input: {}, agentBrowserVersion: '0.38.1', browserFactory: factory }),
+      (err) => err instanceof UserError && /cvUpdatedAt/.test(err.message),
+    );
+
+    acquireApplyLock(home, 'greenhouse:1');
+    await assert.rejects(
+      () => generatePdf({ home, profileId: 'backend', input: { cvUpdatedAt: '2026-12-01T10:00:00Z' }, agentBrowserVersion: '0.38.1', browserFactory: factory }),
+      (err) => err instanceof UserError,
+    );
+    releaseApplyLock(home, 'greenhouse:1');
+
+    const ownSample = join(home, 'sample.pdf');
+    writeFileSync(ownSample, fixtureBuf);
+    updateDocument(home, 'profiles', (doc) => useOwnPdf(home, doc, 'backend', ownSample));
+    await assert.rejects(
+      () => generatePdf({ home, profileId: 'backend', input: { cvUpdatedAt: '2026-12-01T10:00:00Z' }, agentBrowserVersion: '0.38.1', browserFactory: factory }),
+      (err) => err instanceof UserError && /pdf auto backend/.test(err.message),
+    );
+
+    updateDocument(home, 'profiles', (doc) => {
+      doc.profiles[0].pdf = { autoGenerate: true, ownPdf: null };
+      doc.profiles[0].cvId = 'cv/../x';
+    });
+    await assert.rejects(
+      () => generatePdf({ home, profileId: 'backend', input: { cvUpdatedAt: '2026-12-01T10:00:00Z' }, agentBrowserVersion: '0.38.1', browserFactory: factory }),
+      (err) => err instanceof UserError && /cannot be used as a file name/.test(err.message),
+    );
+  }
+});
+
+test('readGeneratedPdf invalidates damaged sidecar, wrong sha256, and missing PDF', async (t) => {
+  const home = setupProfileHome(t);
+  const { WebSocketImpl } = makeFakeWebSocketClass({
+    targets: [{ targetId: 'T1', type: 'page', url: 'https://cvbuilderkit.com/print#t=abcdefghijklmnop1234' }],
+  });
+  await generatePdf({
+    home,
+    profileId: 'backend',
+    input: { cvUpdatedAt: '2026-12-01T10:00:00.000Z', url: 'https://cvbuilderkit.com/print#t=abcdefghijklmnop1234' },
+    agentBrowserVersion: '0.38.1',
+    browserFactory: makeFakeBrowserFactory().factory,
+    sleep: () => {},
+    WebSocketImpl,
+  });
+  assert.ok(readGeneratedPdf(home, 'cv-backend-1'));
+
+  const metaPath = join(home, 'pdfs/auto/cv-backend-1.json');
+  const pdfPath = join(home, 'pdfs/auto/cv-backend-1.pdf');
+  const origMeta = readFileSync(metaPath, 'utf8');
+
+  writeFileSync(metaPath, '{not json');
+  assert.equal(readGeneratedPdf(home, 'cv-backend-1'), null);
+
+  const parsed = JSON.parse(origMeta);
+  parsed.sha256 = '0'.repeat(64);
+  writeFileSync(metaPath, JSON.stringify(parsed));
+  assert.equal(readGeneratedPdf(home, 'cv-backend-1'), null);
+
+  writeFileSync(metaPath, origMeta);
+  rmSync(pdfPath);
+  assert.equal(readGeneratedPdf(home, 'cv-backend-1'), null);
+});
+
+test('CLI pdf generate enforces preconditions and stdin input', (t) => {
+  const home = setupProfileHome(t);
+  const noBrowser = runCli(
+    home,
+    ['pdf', 'generate', 'backend'],
+    JSON.stringify({ cvUpdatedAt: '2026-12-01T10:00:00Z' }),
+    { CV_APPLY_AGENT_BROWSER: '/nonexistent/agent-browser' },
+  );
+  assert.equal(noBrowser.status, 2);
+  assert.match(noBrowser.stderr, /agent-browser 0\.38\.1/);
+
+  const emptyInput = runCli(home, ['pdf', 'generate', 'backend'], '');
+  assert.equal(emptyInput.status, 2);
+  assert.match(emptyInput.stderr, /cvUpdatedAt/);
+});
+
+test('generatePdf reads zone-less cvUpdatedAt as UTC regardless of local TZ', async (t) => {
+  const hadTz = Object.hasOwn(process.env, 'TZ');
+  const prevTz = process.env.TZ;
+  process.env.TZ = 'Asia/Ho_Chi_Minh';
+  t.after(() => {
+    if (hadTz) process.env.TZ = prevTz;
+    else delete process.env.TZ;
+  });
+
+  const home = setupProfileHome(t);
+  const printUrl = 'https://cvbuilderkit.com/print#t=abcdefghijklmnop1234';
+  const { factory: primeFactory } = makeFakeBrowserFactory();
+  const { WebSocketImpl } = makeFakeWebSocketClass({
+    targets: [{ targetId: 'T1', type: 'page', url: printUrl }],
+  });
+  const primed = await generatePdf({
+    home,
+    profileId: 'backend',
+    input: { cvUpdatedAt: '2026-12-09 23:16:30', url: printUrl },
+    agentBrowserVersion: '0.38.1',
+    browserFactory: primeFactory,
+    now: () => NOW,
+    sleep: () => {},
+    WebSocketImpl,
+  });
+  assert.equal(primed.pdf.generated.cvUpdatedAt, '2026-12-09T23:16:30.000Z');
+
+  const { factory: cacheFactory, runs } = makeFakeBrowserFactory();
+  const hitZoneless = await generatePdf({
+    home,
+    profileId: 'backend',
+    input: { cvUpdatedAt: '2026-12-09 23:16:30' },
+    agentBrowserVersion: '0.38.1',
+    browserFactory: cacheFactory,
+    sleep: () => {},
+    WebSocketImpl,
+  });
+  assert.equal(hitZoneless.cached, true);
+  assert.equal(runs.length, 0);
+
+  const hitUtc = await generatePdf({
+    home,
+    profileId: 'backend',
+    input: { cvUpdatedAt: '2026-12-09T23:16:30Z' },
+    agentBrowserVersion: '0.38.1',
+    browserFactory: cacheFactory,
+    sleep: () => {},
+    WebSocketImpl,
+  });
+  assert.equal(hitUtc.cached, true);
+  assert.equal(runs.length, 0);
+});

@@ -82,10 +82,10 @@ export function readString(data, key) {
   throw new BrowserError(`agent-browser returned no ${key}.`);
 }
 
-export function createAgentBrowserCall({ bin = 'agent-browser', session, profileDir, headed = false, timeouts = {}, spawn = spawnSync }) {
+export function createAgentBrowserCall({ bin = 'agent-browser', session, profileDir, headed = false, quiet: quietSession = false, timeouts = {}, spawn = spawnSync }) {
   const limits = { ...DEFAULT_TIMEOUTS, ...timeouts };
   const launch = ['--profile', profileDir, ...(headed ? ['--headed'] : []), '--no-webmcp'];
-  function call(name, args, { input, timeout = limits.other, quiet = false } = {}) {
+  function call(name, args, { input, timeout = limits.other, quiet = quietSession } = {}) {
     const result = spawn(bin, ['--session', session, '--json', ...launch, ...args], { encoding: 'utf8', timeout, killSignal: 'SIGKILL', input, maxBuffer: 64 * 1024 * 1024 });
     if (result.error) {
       const reason = result.error.code === 'ETIMEDOUT' ? `timed out after ${timeout} ms` : result.error.message;
@@ -107,8 +107,8 @@ export function createAgentBrowserCall({ bin = 'agent-browser', session, profile
   return { call, limits };
 }
 
-export function createAgentBrowser({ bin = 'agent-browser', session, profileDir, headed = false, timeouts = {}, spawn = spawnSync }) {
-  const { call, limits } = createAgentBrowserCall({ bin, session, profileDir, headed, timeouts, spawn });
+export function createAgentBrowser({ bin = 'agent-browser', session, profileDir, headed = false, quiet: quietSession = false, timeouts = {}, spawn = spawnSync }) {
+  const { call, limits } = createAgentBrowserCall({ bin, session, profileDir, headed, quiet: quietSession, timeouts, spawn });
   return {
     close() {
       try {
@@ -129,8 +129,11 @@ export function createAgentBrowser({ bin = 'agent-browser', session, profileDir,
     cookies() {
       return call('cookies', ['cookies'], { quiet: true });
     },
-    evaluate(script) {
-      return readString(call('eval', ['eval', '--stdin'], { input: script, timeout: limits.eval }), 'result');
+    evaluate(script, { timeout = limits.eval } = {}) {
+      return readString(call('eval', ['eval', '--stdin'], { input: script, timeout }), 'result');
+    },
+    cdpUrl() {
+      return readString(call('get cdp-url', ['get', 'cdp-url']), 'url');
     },
     wait(ms) {
       call('wait', ['wait', String(ms)], { timeout: ms + limits.other });
