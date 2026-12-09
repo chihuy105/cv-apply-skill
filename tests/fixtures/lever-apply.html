@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html><head><meta name="viewport" content="width=device-width, initial-scale=1"><title>Example Corp - Backend Engineer</title>
+<script>window.__data = "<input name=\"fromScript\" type=\"text\">";</script></head>
+<body>
+<!-- <input type="text" name="commentedOut"> -->
+<form id="application-form" method="POST" enctype="multipart/form-data">
+<input class="application-file-input invisible-resume-upload" data-qa="input-resume" id="resume-upload-input" name="resume" tabindex="-1" type="file">
+<input type="text" data-qa="name-input" name="name" required>
+<input name="email" data-qa="email-input" type="email" required>
+<input type="text" data-qa="phone-input" name="phone">
+<input class="location-input" data-qa="location-input" id="location-input" type="text" maxlength="100" name="location" required>
+<input id="selected-location" type="hidden" name="selectedLocation">
+<input type="text" data-qa="org-input" name="org">
+<input type="text" name="urls[LinkedIn]">
+<input type="text" name="urls[GitHub]">
+<input type="hidden" value="{&quot;text&quot;:&quot;Work Authorization&quot;,&quot;type&quot;:&quot;posting&quot;,&quot;fields&quot;:[{&quot;type&quot;:&quot;multiple-choice&quot;,&quot;text&quot;:&quot;Are you legally authorized to work in the country for which you are applying?&quot;,&quot;description&quot;:&quot;&quot;,&quot;required&quot;:true,&quot;options&quot;:[{&quot;text&quot;:&quot;Yes&quot;},{&quot;text&quot;:&quot;No&quot;}]},{&quot;type&quot;:&quot;multiple-choice&quot;,&quot;text&quot;:&quot;Will you now or in the future require sponsorship for employment visa status (e.g., H-1B, etc.)?&quot;,&quot;description&quot;:&quot;&quot;,&quot;required&quot;:true,&quot;options&quot;:[{&quot;text&quot;:&quot;Yes&quot;},{&quot;text&quot;:&quot;No&quot;}]}],&quot;id&quot;:&quot;1c719ca9-5069-4afe-9e82-39ca420e0edb&quot;}" name="cards[1c719ca9-5069-4afe-9e82-39ca420e0edb][baseTemplate]">
+<input type="radio" name="cards[1c719ca9-5069-4afe-9e82-39ca420e0edb][field0]" value="Yes" required="required" />
+<input type="radio" name="cards[1c719ca9-5069-4afe-9e82-39ca420e0edb][field0]" value="No" required="required" />
+<input type="radio" name="cards[1c719ca9-5069-4afe-9e82-39ca420e0edb][field1]" value="Yes" required="required" />
+<input type="radio" name="cards[1c719ca9-5069-4afe-9e82-39ca420e0edb][field1]" value="No" required="required" />
+<input type="hidden" value="{&quot;text&quot;:&quot;Supplementary Questions&quot;,&quot;type&quot;:&quot;posting&quot;,&quot;fields&quot;:[{&quot;type&quot;:&quot;multiple-select&quot;,&quot;text&quot;:&quot;Language Skill(s) (Check all that apply)&quot;,&quot;description&quot;:&quot;&quot;,&quot;required&quot;:true,&quot;options&quot;:[{&quot;text&quot;:&quot;English (ENG)&quot;},{&quot;text&quot;:&quot;Vietnamese (VIE)&quot;},{&quot;text&quot;:&quot;Choose not to disclose&quot;}]},{&quot;type&quot;:&quot;text&quot;,&quot;text&quot;:&quot;Preferred Name | What would you like us to call you?&quot;,&quot;description&quot;:&quot;&quot;,&quot;required&quot;:false},{&quot;type&quot;:&quot;dropdown&quot;,&quot;text&quot;:&quot;How did you hear about this opportunity?&quot;,&quot;description&quot;:&quot;&lt;p&gt;Pick the &lt;b&gt;main&lt;/b&gt; one.&lt;/p&gt;&quot;,&quot;required&quot;:true,&quot;options&quot;:[{&quot;text&quot;:&quot;BuiltIn&quot;},{&quot;text&quot;:&quot;Friend or Family&quot;},{&quot;text&quot;:&quot;LinkedIn&quot;}]},{&quot;type&quot;:&quot;textarea&quot;,&quot;text&quot;:&quot;Why do you want to work at Example Corp?&quot;,&quot;description&quot;:&quot;&quot;,&quot;required&quot;:false},{&quot;type&quot;:&quot;file-upload&quot;,&quot;text&quot;:&quot;Writing sample&quot;,&quot;description&quot;:&quot;&quot;,&quot;required&quot;:false},{&quot;type&quot;:&quot;multiple-choice&quot;,&quot;text&quot;:&quot;As part of our interview process, we may use AI notetakers. Please see our candidate privacy policy. Do you opt in?&quot;,&quot;description&quot;:&quot;&quot;,&quot;required&quot;:true,&quot;options&quot;:[{&quot;text&quot;:&quot;Yes, I consent&quot;},{&quot;text&quot;:&quot;No, I do not consent&quot;}]}],&quot;id&quot;:&quot;a69a985a-eae9-4c14-90fb-b5a4b891523e&quot;}" name="cards[a69a985a-eae9-4c14-90fb-b5a4b891523e][baseTemplate]">
+<input type="checkbox" name="cards[a69a985a-eae9-4c14-90fb-b5a4b891523e][field0]" value="English (ENG)" />
+<input type="checkbox" name="cards[a69a985a-eae9-4c14-90fb-b5a4b891523e][field0]" value="Vietnamese (VIE)" />
+<input type="checkbox" name="cards[a69a985a-eae9-4c14-90fb-b5a4b891523e][field0]" value="Choose not to disclose" />
+<input class="card-field-input" type="text" placeholder="Type your response" value="" name="cards[a69a985a-eae9-4c14-90fb-b5a4b891523e][field1]" />
+<select name="cards[a69a985a-eae9-4c14-90fb-b5a4b891523e][field2]" required><option value="">Select ...</option><option value="BuiltIn">BuiltIn</option><option value="Friend or Family">Friend or Family</option><option value="LinkedIn">LinkedIn</option></select>
+<textarea class="card-field-input" name="cards[a69a985a-eae9-4c14-90fb-b5a4b891523e][field3]"></textarea>
+<input type="file" name="cards[a69a985a-eae9-4c14-90fb-b5a4b891523e][field4]">
+<input type="radio" name="cards[a69a985a-eae9-4c14-90fb-b5a4b891523e][field5]" value="Yes, I consent" required="required" />
+<input type="radio" name="cards[a69a985a-eae9-4c14-90fb-b5a4b891523e][field5]" value="No, I do not consent" required="required" />
+<select name="eeo[gender]"><option value="">Select ...</option><option value="Female">Female</option><option value="Male">Male</option><option value="Decline to self-identify">Decline to self-identify</option></select>
+<textarea placeholder="Add a cover letter or anything else you want to share." name="comments" id="additional-information"></textarea>
+<input type="hidden" name="accountId" value="b8300af6-ed1c-4d0b-8956-cee7839555b9">
+<input type="hidden" name="h-captcha-response">
+<button type="submit" class="template-btn-submit">Submit application</button>
+</form>
+</body></html>

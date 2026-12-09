@@ -27,7 +27,7 @@ function escapeRegExp(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function decodeEntities(text) {
+export function decodeEntities(text) {
   return text.replace(/&(#\d+|#x[0-9a-f]+|[a-z]+);/gi, (entity, body) => {
     if (body[0] === '#') {
       const code = body[1] === 'x' || body[1] === 'X' ? Number.parseInt(body.slice(2), 16) : Number.parseInt(body.slice(1), 10);

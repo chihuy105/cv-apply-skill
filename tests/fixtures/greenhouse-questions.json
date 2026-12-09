@@ -1,0 +1,44 @@
+{
+  "id": 4012345,
+  "title": "Backend Engineer (Python)",
+  "absolute_url": "https://job-boards.greenhouse.io/examplecorp/jobs/4012345",
+  "location": { "name": "Remote, Canada" },
+  "content": "&lt;p&gt;Build things.&lt;/p&gt;",
+  "include_ai_disclaimer": true,
+  "questions": [
+    { "label": "First Name", "required": true, "description": null, "fields": [{ "name": "first_name", "type": "input_text", "values": [] }] },
+    { "label": "Last Name", "required": true, "description": null, "fields": [{ "name": "last_name", "type": "input_text", "values": [] }] },
+    { "label": "Email", "required": true, "description": null, "fields": [{ "name": "email", "type": "input_text", "values": [] }] },
+    { "label": "Phone", "required": false, "description": null, "fields": [{ "name": "phone", "type": "input_text", "values": [] }] },
+    { "label": "Resume/CV", "required": true, "description": null, "fields": [{ "name": "resume", "type": "input_file", "values": [] }, { "name": "resume_text", "type": "textarea", "values": [] }] },
+    { "label": "Cover Letter", "required": false, "description": null, "fields": [{ "name": "cover_letter", "type": "input_file", "values": [] }, { "name": "cover_letter_text", "type": "textarea", "values": [] }] },
+    { "label": "LinkedIn Profile", "required": false, "description": null, "fields": [{ "name": "question_1001", "type": "input_text", "values": [] }] },
+    { "label": "Are you subject to any employment agreements and/or post-employment restrictions with your current employer or a past employer?", "required": true, "description": null, "fields": [{ "name": "question_1002", "type": "multi_value_single_select", "values": [{ "label": "Yes", "value": 1 }, { "label": "No", "value": 0 }] }] },
+    { "label": "Will you now or in the future require sponsorship for a visa to remain in your current location?", "required": true, "description": null, "fields": [{ "name": "question_1003", "type": "multi_value_single_select", "values": [{ "label": "No", "value": 2001 }, { "label": "Yes, EU Blue Card", "value": 2002 }, { "label": "Yes, but not one of the visas listed here", "value": 2003 }] }] },
+    { "label": "Have you previously worked at or consulted for Example Corp?", "required": true, "description": null, "fields": [{ "name": "question_1004", "type": "multi_value_single_select", "values": [{ "label": "Yes", "value": 1 }, { "label": "No", "value": 0 }] }] },
+    { "label": "What is your current country of residence?", "required": true, "description": null, "fields": [{ "name": "question_1005", "type": "multi_value_single_select", "values": [{ "label": "Canada", "value": 3001 }, { "label": "Poland", "value": 3002 }, { "label": "United Kingdom", "value": 3003 }, { "label": "Vietnam", "value": 3004 }] }] },
+    { "label": "Why do you want to join Example Corp?", "required": false, "description": "&lt;p&gt;A few sentences are enough.&lt;/p&gt;", "fields": [{ "name": "question_1006", "type": "textarea", "values": [] }] },
+    { "label": "How many years of experience do you have with Python?", "required": true, "description": null, "fields": [{ "name": "question_1007", "type": "input_text", "values": [] }] },
+    { "label": "Which languages do you speak?", "required": false, "description": null, "fields": [{ "name": "question_1008", "type": "multi_value_multi_select", "values": [{ "label": "English", "value": 4001 }, { "label": "Vietnamese", "value": 4002 }, { "label": "French", "value": 4003 }] }] },
+    { "label": "Portfolio sample", "required": false, "description": null, "fields": [{ "name": "question_1009", "type": "input_file", "values": [] }] },
+    { "label": "Preferred contact time", "required": false, "description": null, "fields": [{ "name": "question_1010a", "type": "input_text", "values": [] }, { "name": "question_1010b", "type": "input_text", "values": [] }] },
+    { "label": "I certify that the information I submit is accurate", "required": true, "description": null, "fields": [{ "name": "question_1011", "type": "multi_value_multi_select", "values": [{ "label": "I certify", "value": 5001 }] }] }
+  ],
+  "location_questions": [],
+  "compliance": [
+    {
+      "type": "eeoc",
+      "description": "&lt;p&gt;Voluntary self-identification.&lt;/p&gt;",
+      "questions": [
+        { "required": false, "label": "VeteranStatus", "fields": [{ "name": "veteran_status", "type": "multi_value_single_select", "values": [{ "label": "I don't wish to answer", "value": "3" }, { "label": "I identify as one or more of the classifications of a protected veteran", "value": "2" }, { "label": "I am not a protected veteran", "value": "1" }] }] }
+      ]
+    },
+    {
+      "type": "gdpr",
+      "questions": [
+        { "required": true, "label": "Data retention", "fields": [{ "name": "gdpr_retention", "type": "multi_value_single_select", "values": [{ "label": "Yes", "value": "1" }] }] }
+      ]
+    }
+  ],
+  "demographic_questions": null
+}
