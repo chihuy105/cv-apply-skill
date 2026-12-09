@@ -244,7 +244,7 @@ export function recordPage({ search, location, profileId, parsed, page, found })
 
 export function selectProfiles(profiles, ids) {
   if (ids.length === 0) {
-    if (profiles.length === 0) throw new UserError('There are no search profiles yet; do setup step 5 first.');
+    if (profiles.length === 0) throw new UserError('There are no search profiles yet; do setup step 3 first.');
     return profiles;
   }
   const selected = [];
@@ -453,10 +453,10 @@ export async function discover({
   const selected = selectProfiles(readDocument(home, 'profiles').profiles, profileIds);
   const wanted = parseSourceKeys(sourceKeys);
   const wantLinkedIn = wanted === null || wanted.has('linkedin');
-  if (wantLinkedIn && !config.browser.signedInAt) throw new UserError('The dedicated LinkedIn browser profile is not signed in yet; do setup step 3 first.');
-  if (wantLinkedIn && !agentBrowserVersion) throw new UserError('agent-browser is not installed; do setup step 2 first.');
+  if (wantLinkedIn && !config.browser.signedInAt) throw new UserError('The dedicated LinkedIn browser profile is not signed in yet; do setup step 5 first.');
+  if (wantLinkedIn && !agentBrowserVersion) throw new UserError('agent-browser is not installed; do setup step 4 first.');
   if (wantLinkedIn && compareVersions(agentBrowserVersion, MIN_AGENT_BROWSER) < 0) {
-    throw new UserError(`agent-browser ${agentBrowserVersion} is older than ${MIN_AGENT_BROWSER}; run agent-browser upgrade (setup step 2).`);
+    throw new UserError(`agent-browser ${agentBrowserVersion} is older than ${MIN_AGENT_BROWSER}; run agent-browser upgrade (setup step 4).`);
   }
   const boards = listBoards(config).filter((board) => wanted === null || wanted.has(board.source));
   if (wanted !== null) {
@@ -471,8 +471,8 @@ export async function discover({
   const activeVnSources = listSources(config).filter(({ source, on }) => on && (wanted === null || wanted.has(source)));
   const browserReady = Boolean(agentBrowserVersion) && compareVersions(agentBrowserVersion, MIN_AGENT_BROWSER) >= 0;
   const browserReason = !agentBrowserVersion
-    ? 'agent-browser is not installed, and ITviec and TopDev are read through it; do setup step 2 first.'
-    : `agent-browser ${agentBrowserVersion} is older than ${MIN_AGENT_BROWSER}, and ITviec and TopDev are read through it; run agent-browser upgrade (setup step 2).`;
+    ? 'agent-browser is not installed, and ITviec and TopDev are read through it; do setup step 4 first.'
+    : `agent-browser ${agentBrowserVersion} is older than ${MIN_AGENT_BROWSER}, and ITviec and TopDev are read through it; run agent-browser upgrade (setup step 4).`;
   if (!wantLinkedIn && boards.length === 0 && activeVnSources.length === 0) throw new UserError('There is nothing to read: no source was chosen that has something to read.');
   return withRunLock(home, async () => {
     const summary = newRunSummary({ startedAt: clock().toISOString(), pages: pageCount, headed, profileIds: selected.map((profile) => profile.id), browser: 'agent-browser' });
