@@ -1,0 +1,536 @@
+import { createHash } from 'node:crypto';
+import { cleanText } from './jobs.mjs';
+import { MAX_LABEL, MAX_OPTION_LABEL, MAX_OPTIONS, formTarget } from './forms.mjs';
+import { questionIdFor } from './questions.mjs';
+import { BOARD_NAME } from './sources.mjs';
+import { UserError } from './store.mjs';
+
+export class FormStop extends UserError {
+  constructor(kind, message, details = {}) {
+    super(message);
+    this.kind = kind;
+    this.details = details;
+  }
+}
+
+export const FORM_HOSTS = {
+  greenhouse: ['job-boards.greenhouse.io', 'boards.greenhouse.io'],
+  lever: ['jobs.lever.co', 'jobs.eu.lever.co'],
+};
+
+export const SENSITIVE_TEXT = /pass(?:word|code)|one[\s-]?time|\botp\b|verification code|security code|sign[\s-]?in|log[\s-]?in|create (?:an )?account/i;
+
+export const IGNORED_KEYS = {
+  greenhouse: ['country', 'resume_text', 'cover_letter', 'cover_letter_text', 'g-recaptcha-response', 'h-captcha-response', 'cf-turnstile-response'],
+  lever: ['h-captcha-response', 'g-recaptcha-response', 'cf-turnstile-response'],
+};
+
+const NUMERIC_ID = /^\d{1,20}$/;
+const FILL_TYPES = new Set(['', 'text', 'email', 'tel', 'url', 'number', 'search']);
+const SKIP_UNPLANNED_TYPES = new Set(['hidden', 'submit', 'button', 'image', 'file', 'reset']);
+const AUTH_PATH = /\/(?:login|signin|sign_in|sign-in|auth|sso)(?:\/|$)/i;
+const APPLIED_TEXT = /you(?:'|’)?ve already applied|you have already applied|already submitted an application/i;
+const CLOSED_TEXT = /no longer accepting applications|job (?:posting )?(?:is )?(?:no longer available|closed)|position has been filled|this job is closed/i;
+
+function hostMatches(host, domain) {
+  return host === domain || host.endsWith(`.${domain}`);
+}
+
+function hostLabel(raw) {
+  try {
+    const parsed = new URL(raw);
+    return `${parsed.protocol}//${parsed.host}`;
+  } catch {
+    return 'an unknown address';
+  }
+}
+
+export function formPage(job) {
+  if (!job || typeof job !== 'object') {
+    throw new UserError('cv-apply fills only Greenhouse and Lever forms.');
+  }
+  let url;
+  let resumeSelector;
+  let expectedPath;
+  const source = job.source;
+  if (source === 'greenhouse') {
+    if (typeof job.sourceId === 'string' && job.sourceId.startsWith('eu-')) {
+      throw new UserError("cv-apply fills only Greenhouse forms on its US job boards; this job's form is known only on screen.");
+    }
+    if (typeof job.sourceId !== 'string' || !NUMERIC_ID.test(job.sourceId)) {
+      throw new UserError('This Greenhouse job has no valid job number in jobs.json.');
+    }
+    if (typeof job.board !== 'string' || !BOARD_NAME.test(job.board)) {
+      throw new UserError("cv-apply does not know this job's Greenhouse board name, so it cannot read its questions; add the job again with its job-boards.greenhouse.io link.");
+    }
+    const board = job.board.toLowerCase();
+    expectedPath = `/${board}/jobs/${job.sourceId}`;
+    url = `https://job-boards.greenhouse.io${expectedPath}`;
+    resumeSelector = '[id="resume"]';
+  } else if (source === 'lever') {
+    const target = formTarget(job);
+    url = target.url;
+    resumeSelector = '[name="resume"]';
+    expectedPath = new URL(url).pathname.toLowerCase().replace(/\/+$/, '');
+  } else {
+    throw new UserError('cv-apply fills only Greenhouse and Lever forms.');
+  }
+
+  return {
+    source,
+    url,
+    resumeSelector,
+    check(rawUrl) {
+      let parsed;
+      try {
+        parsed = new URL(rawUrl);
+      } catch {
+        return "The window left the job's form page (now on an unknown address).";
+      }
+      const pathname = parsed.pathname.toLowerCase().replace(/\/+$/, '');
+      const allowed = FORM_HOSTS[source].includes(parsed.hostname);
+      if (parsed.protocol !== 'https:' || parsed.username !== '' || parsed.password !== '' || parsed.port !== '' || !allowed || pathname !== expectedPath) {
+        return `The window left the job's form page (now on ${hostLabel(rawUrl)}).`;
+      }
+      return null;
+    },
+  };
+}
+
+export function guardVerdict(info, action, { text = '' } = {}) {
+  if (!info || info.count !== 1) {
+    return `cv-apply refused to ${action}: the target matches ${info?.count ?? 0} elements, not exactly one.`;
+  }
+  const autocomplete = typeof info.autocomplete === 'string' ? info.autocomplete : '';
+  const textFields = [info.id, info.name, info.ariaLabel, info.label, info.text].join(' ');
+  if (info.type === 'password' || /one-time-code|current-password|new-password/.test(autocomplete) || SENSITIVE_TEXT.test(textFields)) {
+    return 'cv-apply never types into or clicks a sign-in, password or verification field.';
+  }
+  if (action === 'click') {
+    if (info.reactSelectPart === true && info.submitLike !== true) return null;
+    return 'cv-apply clicks only parts of a dropdown, never a button or link.';
+  }
+  if (action === 'fill') {
+    const type = typeof info.type === 'string' ? info.type : '';
+    const allowedTarget = info.tag === 'textarea' || (info.tag === 'input' && FILL_TYPES.has(type));
+    if (!allowedTarget) return 'cv-apply refused to fill: the target is not a text input or textarea.';
+    if (/[\r\n]/.test(String(text)) && info.multiline !== true) {
+      return 'cv-apply refused to fill a multi-line value into a single-line input.';
+    }
+    return null;
+  }
+  if (action === 'check' || action === 'uncheck') {
+    if (info.tag === 'input' && (info.type === 'checkbox' || info.type === 'radio') && info.submitLike !== true) return null;
+    return `cv-apply refused to ${action}: the target is not a checkbox or radio button.`;
+  }
+  if (action === 'select') {
+    if (info.tag === 'select') return null;
+    return 'cv-apply refused to select: the target is not a select element.';
+  }
+  if (action === 'upload') {
+    if (info.tag === 'input' && info.type === 'file') return null;
+    return 'cv-apply refused to upload: the target is not a file input.';
+  }
+  return `cv-apply refused to ${action}: unsupported action.`;
+}
+
+function clip(value, max) {
+  if (typeof value === 'string') return cleanText(value).slice(0, max);
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value).slice(0, max);
+  return '';
+}
+
+function objOf(value) {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+}
+
+function stringList(value, maxItems, maxChars) {
+  if (!Array.isArray(value)) return [];
+  return value.slice(0, maxItems).map((item) => clip(item, maxChars)).filter(Boolean);
+}
+
+export function validateSnapshot(raw) {
+  const doc = objOf(raw);
+  const form = objOf(doc.form);
+  const submit = objOf(doc.submit);
+  const resume = objOf(doc.resume);
+  const rawControls = Array.isArray(doc.controls) ? doc.controls.slice(0, 400) : [];
+  const rawMenu = Array.isArray(doc.menuOptions) ? doc.menuOptions.slice(0, 500) : [];
+  const rawIframes = Array.isArray(doc.iframes) ? doc.iframes.slice(0, 50) : [];
+
+  return {
+    url: clip(doc.url, 2000),
+    title: clip(doc.title, 300),
+    text: clip(doc.text, 20000),
+    form: {
+      found: form.found === true,
+      id: clip(form.id, 300),
+    },
+    controls: rawControls.map((rawControl) => {
+      const item = objOf(rawControl);
+      return {
+        tag: clip(item.tag, 300),
+        type: clip(item.type, 300),
+        id: clip(item.id, 300),
+        name: clip(item.name, 300),
+        label: clip(item.label, 2000),
+        autocomplete: clip(item.autocomplete, 300),
+        required: item.required === true,
+        visible: item.visible === true,
+        disabled: item.disabled === true,
+        ariaHidden: item.ariaHidden === true,
+        combobox: item.combobox === true,
+        value: clip(item.value, 4000),
+        checked: item.checked === true,
+        files: stringList(item.files, 10, 300),
+        options: stringList(item.options, 500, 300),
+        selected: stringList(item.selected, 50, 300),
+      };
+    }),
+    menuOptions: rawMenu.map((rawOption) => {
+      const item = objOf(rawOption);
+      return {
+        id: clip(item.id, 300),
+        text: clip(item.text, 300),
+        selected: item.selected === true,
+      };
+    }),
+    iframes: rawIframes.map((rawFrame) => {
+      const item = objOf(rawFrame);
+      return {
+        host: clip(item.host, 300),
+        path: clip(item.path, 300),
+        width: Number.isFinite(item.width) ? item.width : 0,
+        height: Number.isFinite(item.height) ? item.height : 0,
+        visible: item.visible === true,
+      };
+    }),
+    alerts: stringList(doc.alerts, 20, 300),
+    sensitiveInputs: Number.isFinite(doc.sensitiveInputs) ? doc.sensitiveInputs : 0,
+    submit: {
+      present: submit.present === true,
+      visible: submit.visible === true,
+      disabled: submit.disabled === true,
+      text: clip(submit.text, 300),
+    },
+    resume: {
+      working: resume.working === true,
+      success: resume.success === true,
+      failure: resume.failure === true,
+    },
+  };
+}
+
+function matchRegion(text, match) {
+  if (!match) return '';
+  const start = Math.max(0, match.index - 60);
+  const end = Math.min(text.length, match.index + match[0].length + 140);
+  return cleanText(text.slice(start, end)).slice(0, 300);
+}
+
+export function pageStop(snapshot, page) {
+  const hostReason = page.check(snapshot.url);
+  if (hostReason !== null) {
+    return { kind: 'host', reason: hostReason, pageText: '' };
+  }
+  let pathname = '';
+  try {
+    pathname = new URL(snapshot.url).pathname;
+  } catch {
+    pathname = '';
+  }
+  if (snapshot.sensitiveInputs > 0 || AUTH_PATH.test(pathname)) {
+    return {
+      kind: 'sign-in',
+      reason: 'The page asks for a sign-in, password or verification code; cv-apply never types into those.',
+      pageText: '',
+    };
+  }
+  const challenge = snapshot.iframes.find((frame) => {
+    if (!frame.visible || frame.width * frame.height < 10000) return false;
+    if (hostMatches(frame.host, 'hcaptcha.com') || frame.host === 'challenges.cloudflare.com') return true;
+    const isGoogleRecaptchaHost = hostMatches(frame.host, 'google.com') || hostMatches(frame.host, 'recaptcha.net') || hostMatches(frame.host, 'gstatic.com');
+    return isGoogleRecaptchaHost && frame.path.includes('/recaptcha/') && frame.path.includes('bframe');
+  });
+  if (challenge) {
+    return {
+      kind: 'check',
+      reason: 'The page shows a human check; the user must clear it in the open window. cv-apply never tries to get past it.',
+      pageText: '',
+    };
+  }
+  const appliedMatch = APPLIED_TEXT.exec(snapshot.text);
+  if (appliedMatch) {
+    return {
+      kind: 'applied',
+      reason: 'The page says you have already applied for this job.',
+      pageText: matchRegion(snapshot.text, appliedMatch),
+    };
+  }
+  const closedMatch = CLOSED_TEXT.exec(snapshot.text);
+  if (closedMatch) {
+    return {
+      kind: 'closed',
+      reason: 'The page says this job is closed or no longer accepting applications.',
+      pageText: matchRegion(snapshot.text, closedMatch),
+    };
+  }
+  if (snapshot.form.found !== true) {
+    return {
+      kind: 'no-form',
+      reason: 'cv-apply found no application form on the page.',
+      pageText: '',
+    };
+  }
+  return null;
+}
+
+export function cssAttr(value) {
+  return String(value ?? '')
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ')
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"');
+}
+
+export function fieldSelector(source, fieldKey, optionValue = null) {
+  const key = String(fieldKey ?? '').split(',')[0].trim();
+  const base = source === 'greenhouse' ? `[id="${cssAttr(key)}"]` : `[name="${cssAttr(key)}"]`;
+  if (optionValue !== null && optionValue !== undefined) {
+    return `${base}[value="${cssAttr(optionValue)}"]`;
+  }
+  return base;
+}
+
+export function controlsFor(snapshot, source, fieldKey) {
+  const key = String(fieldKey ?? '').split(',')[0].trim();
+  if (!key || !snapshot || !Array.isArray(snapshot.controls)) return [];
+  return snapshot.controls.filter((control) => (source === 'greenhouse' ? control.id === key : control.name === key));
+}
+
+export function readField(field, controls, { snapshot, pdfName = null, options = [] } = {}) {
+  const list = Array.isArray(controls) ? controls : [];
+  if (field.kind === 'file') {
+    const present = list.length > 0;
+    const foundInFiles = Boolean(pdfName) && list.some((control) => Array.isArray(control.files) && control.files.includes(pdfName));
+    const foundInText = Boolean(pdfName) && typeof snapshot?.text === 'string' && snapshot.text.includes(pdfName);
+    return { present, onScreen: foundInFiles || foundInText ? pdfName : null };
+  }
+  const present = list.length > 0 && list.some((control) => control.visible === true);
+  if (list.length === 0) {
+    return { present: false, onScreen: '' };
+  }
+  const combo = list.find((control) => control.combobox === true);
+  if (combo) {
+    const selected = Array.isArray(combo.selected) ? combo.selected : [];
+    const multi = field.kind === 'multi-choice' || field.kind === 'checkbox';
+    return { present, onScreen: multi ? selected : selected[0] ?? '' };
+  }
+  const select = list.find((control) => control.tag === 'select');
+  if (select) {
+    const selected = Array.isArray(select.selected) ? select.selected : [];
+    const multi = field.kind === 'multi-choice' || field.kind === 'checkbox';
+    return { present, onScreen: multi ? selected : selected[0] ?? '' };
+  }
+  if (list.some((control) => control.type === 'radio')) {
+    const checked = list.find((control) => control.type === 'radio' && control.checked === true);
+    return { present, onScreen: checked ? checked.value : '' };
+  }
+  if (list.some((control) => control.type === 'checkbox')) {
+    if (list.length === 1 && field.kind === 'checkbox' && options.length === 0) {
+      return { present, onScreen: list[0].checked === true };
+    }
+    if (list.length === 1 && field.kind === 'checkbox' && options.length > 0) {
+      return { present, onScreen: list[0].checked === true ? [list[0].value || options[0]] : [] };
+    }
+    return {
+      present,
+      onScreen: list.filter((control) => control.type === 'checkbox' && control.checked === true).map((control) => control.value),
+    };
+  }
+  return { present, onScreen: String(list[0].value ?? '').trim() };
+}
+
+function formatShown(value) {
+  if (Array.isArray(value)) return JSON.stringify(value);
+  if (typeof value === 'boolean' || value === null) return String(value);
+  return `"${value}"`;
+}
+
+export function compareField(field, read, { applicantLocation = null, options = [] } = {}) {
+  const onScreen = read?.onScreen;
+  const value = field.value;
+
+  if (value === null) {
+    const empty = onScreen === null || onScreen === '' || onScreen === false || (Array.isArray(onScreen) && onScreen.length === 0);
+    if (empty) return null;
+    return `"${field.label}" shows ${formatShown(onScreen)} but the plan leaves it empty.`;
+  }
+
+  if (field.kind === 'file') {
+    if (onScreen === value) return null;
+    return `"${field.label}" shows ${formatShown(onScreen)} but the plan says "${value}".`;
+  }
+
+  if (field.kind === 'text' || field.kind === 'number') {
+    const actual = cleanText(String(onScreen ?? ''));
+    const expected = cleanText(String(value));
+    if (actual === expected) return null;
+    const firstKey = String(field.fieldKey ?? '').split(',')[0].trim();
+    const locValue = applicantLocation ? cleanText(applicantLocation) : expected;
+    if (firstKey === 'location' && field.origin === 'applicant' && expected && (actual.startsWith(`${expected},`) || (locValue && actual.startsWith(`${locValue},`)))) {
+      return null;
+    }
+    return `"${field.label}" shows "${actual}" but the plan says "${expected}".`;
+  }
+
+  if (field.kind === 'yes-no' || field.kind === 'single-choice') {
+    const actual = cleanText(String(onScreen ?? ''));
+    const expected = cleanText(String(value));
+    if (actual === expected) return null;
+    return `"${field.label}" shows "${actual}" but the plan says "${expected}".`;
+  }
+
+  if (field.kind === 'multi-choice') {
+    const actualList = Array.isArray(onScreen) ? onScreen.map((item) => cleanText(String(item))).filter(Boolean) : [];
+    const expectedList = Array.isArray(value) ? value.map((item) => cleanText(String(item))).filter(Boolean) : [];
+    const actualSet = new Set(actualList);
+    const expectedSet = new Set(expectedList);
+    if (actualSet.size === expectedSet.size && [...expectedSet].every((item) => actualSet.has(item))) return null;
+    return `"${field.label}" shows ${JSON.stringify(actualList)} but the plan says ${JSON.stringify(expectedList)}.`;
+  }
+
+  if (field.kind === 'checkbox') {
+    if (typeof onScreen === 'boolean') {
+      if (onScreen === value) return null;
+      return `"${field.label}" shows ${onScreen} but the plan says ${value}.`;
+    }
+    if (Array.isArray(onScreen)) {
+      const actualList = onScreen.map((item) => cleanText(String(item))).filter(Boolean);
+      const optList = options.length > 0 ? options : Array.isArray(field.options) ? field.options : [];
+      const expectedOpt = optList.length > 0 ? cleanText(String(optList[0])) : '';
+      if (value === true) {
+        if (actualList.length === 1 && expectedOpt && actualList[0] === expectedOpt) return null;
+        return `"${field.label}" shows ${JSON.stringify(actualList)} but the plan says "${expectedOpt}".`;
+      }
+      if (value === false) {
+        if (actualList.length === 0) return null;
+        return `"${field.label}" shows ${JSON.stringify(actualList)} but the plan leaves it unchecked.`;
+      }
+    }
+    return `"${field.label}" shows ${formatShown(onScreen)} but the plan says ${formatShown(value)}.`;
+  }
+
+  return `"${field.label}" has unsupported field kind "${field.kind}".`;
+}
+
+export function unplannedControls(snapshot, source, knownKeys) {
+  const known = knownKeys instanceof Set ? knownKeys : new Set(knownKeys);
+  const ignored = new Set(IGNORED_KEYS[source] ?? []);
+  const groups = new Map();
+
+  for (const control of Array.isArray(snapshot?.controls) ? snapshot.controls : []) {
+    if (control.visible !== true || control.ariaHidden === true) continue;
+    if (SKIP_UNPLANNED_TYPES.has(control.type)) continue;
+    const key = source === 'greenhouse' ? control.id : control.name;
+    if (!key || known.has(key) || ignored.has(key)) continue;
+    let group = groups.get(key);
+    if (!group) {
+      group = [];
+      groups.set(key, group);
+    }
+    group.push(control);
+  }
+
+  const results = [];
+  for (const [key, group] of groups.entries()) {
+    const first = group[0];
+    const label = cleanText(group.map((control) => control.label).find(Boolean) ?? '');
+    const required = group.some((control) => control.required === true) || label.endsWith('*');
+    let kind = 'text';
+    let options = [];
+    let empty = true;
+
+    if (first.combobox === true) {
+      kind = 'single-choice';
+      options = [];
+      empty = !group.some((control) => Array.isArray(control.selected) && control.selected.length > 0);
+    } else if (first.tag === 'select') {
+      kind = 'single-choice';
+      options = Array.isArray(first.options) ? first.options.map((option) => cleanText(option)).filter(Boolean) : [];
+      empty = !Array.isArray(first.selected) || first.selected.length === 0;
+    } else if (group.some((control) => control.type === 'radio')) {
+      kind = 'single-choice';
+      options = group.map((control) => cleanText(control.value)).filter(Boolean);
+      empty = !group.some((control) => control.checked === true);
+    } else if (group.some((control) => control.type === 'checkbox')) {
+      kind = group.length > 1 ? 'multi-choice' : 'checkbox';
+      options = group.map((control) => cleanText(control.value)).filter(Boolean);
+      empty = !group.some((control) => control.checked === true);
+    } else {
+      empty = !group.some((control) => cleanText(control.value) !== '');
+    }
+
+    results.push({ key, label, required, kind, options, empty });
+  }
+  return results;
+}
+
+export function revealedField(entry, menuOptions = []) {
+  if (!entry || typeof entry !== 'object') return null;
+  const label = cleanText(entry.label).replace(/\*$/, '').trim();
+  if (!label || label.length > MAX_LABEL) return null;
+
+  const rawOptions = Array.isArray(entry.options) && entry.options.length > 0
+    ? entry.options
+    : Array.isArray(menuOptions)
+      ? menuOptions.map((option) => (typeof option === 'string' ? option : option?.text))
+      : [];
+
+  let kind = entry.kind;
+  let options = [];
+  if (kind === 'single-choice' || kind === 'multi-choice' || kind === 'yes-no') {
+    options = rawOptions.map((option) => cleanText(option)).filter(Boolean);
+    if (options.length === 0 || options.length > MAX_OPTIONS) return null;
+    if (options.some((option) => option.length > MAX_OPTION_LABEL)) return null;
+    if (new Set(options).size !== options.length) return null;
+    if (kind === 'single-choice' && options.length === 2) {
+      const sorted = [...options].sort();
+      if (sorted[0] === 'No' && sorted[1] === 'Yes') kind = 'yes-no';
+    }
+  } else if (kind === 'checkbox') {
+    options = rawOptions.map((option) => cleanText(option)).filter(Boolean);
+    if (options.length > MAX_OPTIONS) return null;
+    if (options.some((option) => option.length > MAX_OPTION_LABEL)) return null;
+    if (new Set(options).size !== options.length) return null;
+  }
+
+  return {
+    fieldKey: entry.key,
+    label,
+    description: '',
+    required: entry.required === true,
+    kind,
+    multiline: false,
+    options,
+    block: null,
+    questionId: questionIdFor(label),
+    revealed: true,
+  };
+}
+
+export function screenHash({ url, fields, resumeShown, unplannedKeys }) {
+  let page = '';
+  try {
+    const parsed = new URL(url);
+    page = `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    page = '';
+  }
+  const payload = {
+    page,
+    fields: (Array.isArray(fields) ? fields : []).map((item) => [item.fieldKey, item.onScreen]),
+    resumeShown: resumeShown === true,
+    unplanned: [...(unplannedKeys ?? [])].sort(),
+  };
+  return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+}
