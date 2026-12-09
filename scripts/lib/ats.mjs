@@ -1,3 +1,4 @@
+import { cleanDescription, greenhouseContentText, htmlToText } from './descriptions.mjs';
 import { cleanText } from './jobs.mjs';
 import { BOARD_NAME, SOURCES } from './sources.mjs';
 
@@ -7,6 +8,9 @@ export const MAX_ROBOTS_BYTES = 500 * 1024;
 export const MAX_CRAWL_DELAY_MS = 10000;
 export const SOURCE_BUDGET_MS = 180000;
 export const ROBOTS_TIMEOUT_MS = 20000;
+export const DESCRIPTION_BUDGET_MS = 120000;
+export const DESCRIPTION_REQUESTS_PER_RUN = 25;
+export const DESCRIPTION_MAX_BYTES = 2 * 1024 * 1024;
 const MAX_TITLE = 300;
 const MAX_LOCATION = 200;
 const WORK_TYPE_WORD = /\b(remote|hybrid|on-site|onsite)\b/i;
@@ -54,6 +58,7 @@ export function robotsUnavailable(status) {
 }
 
 export class FetchError extends Error {}
+export class ResponseTooLargeError extends FetchError {}
 
 export function parseRobots(text, token = ROBOTS_TOKEN) {
   const groups = [];
@@ -127,12 +132,13 @@ export async function fetchCapped(fetchImpl, url, { maxBytes, timeoutMs, redirec
     if (response.body) {
       for await (const chunk of response.body) {
         size += chunk.byteLength;
-        if (size > maxBytes) throw new FetchError(`the response is larger than ${maxBytes} bytes`);
+        if (size > maxBytes) throw new ResponseTooLargeError(`the response is larger than ${maxBytes} bytes`);
         chunks.push(chunk);
       }
     }
     return { status: response.status, text: Buffer.concat(chunks.map((chunk) => Buffer.from(chunk))).toString('utf8') };
   } catch (err) {
+    if (err instanceof FetchError) throw err;
     throw new FetchError(failureText(err, timeoutMs));
   }
 }
@@ -184,21 +190,43 @@ function boardCard(source, entry, { id, url, title, location, workType, postedAt
   return { id, source, url, title, company: entry.company, location, workType, postedAt, easyApply: null, board: entry.board.toLowerCase() };
 }
 
+function leverDescription(item) {
+  const parts = [typeof item.descriptionPlain === 'string' ? item.descriptionPlain : htmlToText(item.description)];
+  if (Array.isArray(item.lists)) {
+    for (const list of item.lists) {
+      const entry = objectOf(list);
+      const heading = typeof entry.text === 'string' ? cleanText(entry.text) : '';
+      const body = htmlToText(entry.content);
+      if (heading || body) parts.push([heading, body].filter(Boolean).join('\n'));
+    }
+  }
+  parts.push(typeof item.additionalPlain === 'string' ? item.additionalPlain : htmlToText(item.additional));
+  return cleanDescription(parts.map((part) => cleanDescription(part)).filter(Boolean).join('\n\n')) || null;
+}
+
+function ashbyDescription(item) {
+  const plain = typeof item.descriptionPlain === 'string' ? cleanDescription(item.descriptionPlain) : '';
+  return plain || htmlToText(item.descriptionHtml) || null;
+}
+
 function collectCards(items, read) {
   const cards = [];
+  const descriptions = new Map();
   const seen = new Set();
   let invalid = 0;
   for (const raw of items) {
-    const card = read(objectOf(raw));
-    if (card === null) {
+    const entry = read(objectOf(raw));
+    if (entry === null) {
       invalid += 1;
       continue;
     }
+    const { card, description } = entry;
     if (seen.has(card.id)) continue;
     seen.add(card.id);
     cards.push(card);
+    if (typeof description === 'string' && description) descriptions.set(card.id, description);
   }
-  return { cards, invalid };
+  return { cards, invalid, descriptions };
 }
 
 function postingId(value) {
@@ -209,43 +237,52 @@ export function parseGreenhouseJobs(text, entry) {
   const doc = parseJson(text);
   const jobs = jobsList(doc);
   const board = entry.board.toLowerCase();
-  const { cards, invalid } = collectCards(jobs, (item) => {
+  const { cards, invalid, descriptions } = collectCards(jobs, (item) => {
     const title = clip(item.title, MAX_TITLE);
     if (!Number.isSafeInteger(item.id) || item.id <= 0 || title === null) return null;
     const id = String(item.id);
     const location = clip(objectOf(item.location).name, MAX_LOCATION);
-    return boardCard('greenhouse', entry, { id, url: `https://job-boards.greenhouse.io/${board}/jobs/${id}`, title, location, workType: workTypeOf(location), postedAt: isoDate(item.first_published) });
+    return {
+      card: boardCard('greenhouse', entry, { id, url: `https://job-boards.greenhouse.io/${board}/jobs/${id}`, title, location, workType: workTypeOf(location), postedAt: isoDate(item.first_published) }),
+      description: null,
+    };
   });
   const total = doc.meta && typeof doc.meta === 'object' && Number.isInteger(doc.meta.total) ? doc.meta.total : null;
-  return { cards, invalid, total, listed: jobs.length };
+  return { cards, invalid, descriptions, total, listed: jobs.length };
 }
 
 export function parseLeverJobs(text, entry) {
   const doc = parseJson(text);
   if (!Array.isArray(doc)) throw new FetchError('the board response has no jobs list');
   const jobHost = LEVER_JOB_HOSTS[entry.region ?? 'default'] ?? LEVER_JOB_HOSTS.default;
-  const { cards, invalid } = collectCards(doc, (item) => {
+  const { cards, invalid, descriptions } = collectCards(doc, (item) => {
     const id = postingId(item.id);
     const title = clip(item.text, MAX_TITLE);
     if (id === null || title === null) return null;
     const location = clip(objectOf(item.categories).location, MAX_LOCATION);
-    return boardCard('lever', entry, { id, url: `https://${jobHost}/${entry.board}/${id}`, title, location, workType: workplaceOf(item.workplaceType) ?? workTypeOf(location), postedAt: epochDate(item.createdAt) });
+    return {
+      card: boardCard('lever', entry, { id, url: `https://${jobHost}/${entry.board}/${id}`, title, location, workType: workplaceOf(item.workplaceType) ?? workTypeOf(location), postedAt: epochDate(item.createdAt) }),
+      description: leverDescription(item),
+    };
   });
-  return { cards, invalid, total: doc.length, listed: doc.length };
+  return { cards, invalid, descriptions, total: doc.length, listed: doc.length };
 }
 
 export function parseAshbyJobs(text, entry) {
   const jobs = jobsList(parseJson(text)).filter((raw) => objectOf(raw).isListed !== false);
   const board = entry.board.toLowerCase();
-  const { cards, invalid } = collectCards(jobs, (item) => {
+  const { cards, invalid, descriptions } = collectCards(jobs, (item) => {
     const id = postingId(item.id);
     const title = clip(item.title, MAX_TITLE);
     if (id === null || title === null) return null;
     const location = clip(item.location, MAX_LOCATION);
     const workType = workplaceOf(item.workplaceType) ?? (item.isRemote === true ? 'remote' : workTypeOf(location));
-    return boardCard('ashby', entry, { id, url: `https://jobs.ashbyhq.com/${board}/${id}`, title, location, workType, postedAt: isoDate(item.publishedAt) });
+    return {
+      card: boardCard('ashby', entry, { id, url: `https://jobs.ashbyhq.com/${board}/${id}`, title, location, workType, postedAt: isoDate(item.publishedAt) }),
+      description: ashbyDescription(item),
+    };
   });
-  return { cards, invalid, total: jobs.length, listed: jobs.length };
+  return { cards, invalid, descriptions, total: jobs.length, listed: jobs.length };
 }
 
 export function keywordText(text) {
@@ -328,7 +365,7 @@ function messageOf(err) {
   return `${err instanceof Error ? err.message : String(err)}.`;
 }
 
-export async function readBoardSource({ source, boards, profiles, summary, found, fetchImpl, sleep, now = Date.now, terms = SOURCE_TERMS[source] }) {
+export async function readBoardSource({ source, boards, profiles, summary, found, fetchImpl, sleep, now = Date.now, terms = SOURCE_TERMS[source], shared = { robotsByHost: new Map(), rateLimited: false } }) {
   const reader = READERS[source];
   const label = SOURCES[source].label;
   const entries = boards.map((board) => {
@@ -337,7 +374,7 @@ export async function readBoardSource({ source, boards, profiles, summary, found
     return entry;
   });
   const started = now();
-  const robotsByHost = new Map();
+  const { robotsByHost } = shared;
   let requests = 0;
   let stopReason = null;
   const limitReason = (delay) => {
@@ -409,6 +446,7 @@ export async function readBoardSource({ source, boards, profiles, summary, found
         if (result.status === 404) entry.reason = reader.notFound(board);
         else if (result.status === 429) {
           entry.reason = `${label} answered that it is being asked too often (HTTP 429).`;
+          shared.rateLimited = true;
           stopReason = slowDown;
         } else entry.reason = `${label} answered HTTP ${result.status}.`;
         continue;
@@ -423,7 +461,8 @@ export async function readBoardSource({ source, boards, profiles, summary, found
       for (const card of parsed.cards) {
         const profileIds = matchingProfiles(card.title, profiles);
         if (profileIds.length > 0) entry.matched += 1;
-        for (const profileId of profileIds) found.push({ profileId, card });
+        const description = parsed.descriptions.get(card.id) ?? null;
+        for (const profileId of profileIds) found.push({ profileId, card, description });
       }
       entry.status = 'ok';
       entry.complete = parsed.invalid === 0 && parsed.total === parsed.listed;
@@ -437,7 +476,10 @@ export async function readBoardSource({ source, boards, profiles, summary, found
             const tail = await request(host, tailPath, delay);
             if (tail.text === null) {
               tailReason = `${label} answered HTTP ${tail.status} when asked for jobs past the first ${parsed.listed}.`;
-              if (tail.status === 429) stopReason = slowDown;
+              if (tail.status === 429) {
+                shared.rateLimited = true;
+                stopReason = slowDown;
+              }
             } else if (reader.parse(tail.text, board).listed > 0) tailReason = `${label} listed more jobs past the first ${parsed.listed} it sent.`;
           } catch (err) {
             tailReason = messageOf(err);
@@ -456,10 +498,81 @@ export async function readBoardSource({ source, boards, profiles, summary, found
   return rollUp(entries, profiles, label);
 }
 
+export function greenhouseJobText(text, sourceId) {
+  let doc;
+  try {
+    doc = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc) || String(doc.id) !== sourceId || typeof doc.content !== 'string') return null;
+  return greenhouseContentText(doc.content) || null;
+}
+
+export async function readGreenhouseDescriptions({ jobs, shared, fetchImpl, sleep, now = Date.now, terms = SOURCE_TERMS.greenhouse }) {
+  const result = { texts: new Map(), fetched: 0, failed: [], deferred: 0, reason: null };
+  const queue = jobs.slice(0, DESCRIPTION_REQUESTS_PER_RUN);
+  result.deferred = jobs.length - queue.length;
+  if (queue.length === 0) return result;
+  const stop = (index, reason) => {
+    result.deferred += queue.length - index;
+    result.reason = reason;
+    return result;
+  };
+  if (shared.rateLimited) return stop(0, 'Greenhouse asked cv-apply to slow down while reading the boards, so no job descriptions were read one by one; they are read in a later run.');
+  const host = terms.hosts.default;
+  const robotsUrl = robotsUrlFor(host);
+  const started = now();
+  if (!shared.robotsByHost.has(host)) shared.robotsByHost.set(host, await readRobots(host, fetchImpl));
+  const checked = shared.robotsByHost.get(host);
+  if (checked.error) return stop(0, `robots.txt could not be checked, so no job descriptions were read one by one: ${checked.error}.`);
+  const { robots } = checked;
+  if (robots.crawlDelayMs > MAX_CRAWL_DELAY_MS) return stop(0, `${robotsUrl} asks for ${robots.crawlDelayMs / 1000} seconds between requests, more than the ${MAX_CRAWL_DELAY_MS / 1000} seconds cv-apply waits, so no job descriptions were read one by one.`);
+  const delay = Math.max(terms.minDelayMs, robots.crawlDelayMs);
+  for (const [index, job] of queue.entries()) {
+    const path = `/v1/boards/${encodeURIComponent(job.board)}/jobs/${job.sourceId}`;
+    if (!robotsAllows(robots, path)) {
+      result.failed.push(job.id);
+      continue;
+    }
+    if (now() - started + delay > DESCRIPTION_BUDGET_MS) return stop(index, `the ${DESCRIPTION_BUDGET_MS / 1000} seconds cv-apply spends reading Greenhouse job descriptions per run were used up; the rest are read in a later run.`);
+    await sleep(delay);
+    let response;
+    try {
+      response = await fetchCapped(fetchImpl, `https://${host}${path}`, { maxBytes: DESCRIPTION_MAX_BYTES, timeoutMs: terms.timeoutMs });
+    } catch (err) {
+      if (err instanceof ResponseTooLargeError) {
+        result.failed.push(job.id);
+        continue;
+      }
+      return stop(index, `reading a Greenhouse job description failed (${messageOf(err)}) so the rest are read in a later run.`);
+    }
+    if (response.text === null) {
+      if (response.status === 429 || response.status >= 500) {
+        if (response.status === 429) shared.rateLimited = true;
+        return stop(index, `Greenhouse answered HTTP ${response.status} when asked for a job description, so the rest are read in a later run.`);
+      }
+      result.failed.push(job.id);
+      continue;
+    }
+    const text = greenhouseJobText(response.text, job.sourceId);
+    if (text === null) {
+      result.failed.push(job.id);
+      continue;
+    }
+    result.texts.set(job.id, text);
+    result.fetched += 1;
+  }
+  return result;
+}
+
 export function boardSources({ boards, profiles, summary, fetchImpl, sleep, now }) {
   return BOARD_READER_SOURCES.flatMap((source) => {
     const listed = boards.filter((board) => board.source === source);
     if (listed.length === 0) return [];
-    return [{ source, read: (found) => readBoardSource({ source, boards: listed, profiles, summary, found, fetchImpl, sleep, now }) }];
+    const shared = { robotsByHost: new Map(), rateLimited: false };
+    const entry = { source, read: (found) => readBoardSource({ source, boards: listed, profiles, summary, found, fetchImpl, sleep, now, shared }) };
+    if (source === 'greenhouse') entry.describe = (jobs) => readGreenhouseDescriptions({ jobs, shared, fetchImpl, sleep, now });
+    return [entry];
   });
 }

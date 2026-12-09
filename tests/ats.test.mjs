@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { FetchError, SOURCE_BUDGET_MS, SOURCE_TERMS, USER_AGENT, boardSources, matchingProfiles, parseAshbyJobs, parseGreenhouseJobs, parseLeverJobs, parseRobots, readBoardSource, robotsAllows, robotsUnavailable, titleMatches } from '../scripts/lib/ats.mjs';
+import { FetchError, SOURCE_BUDGET_MS, SOURCE_TERMS, USER_AGENT, boardSources, matchingProfiles, parseAshbyJobs, parseGreenhouseJobs, parseLeverJobs, parseRobots, readBoardSource, readGreenhouseDescriptions, robotsAllows, robotsUnavailable, titleMatches } from '../scripts/lib/ats.mjs';
 import { identifyJobUrl } from '../scripts/lib/sources.mjs';
 
 const fixture = readFileSync(new URL('./fixtures/ats-greenhouse.json', import.meta.url), 'utf8');
@@ -326,5 +326,158 @@ test('source terms cap Lever and Ashby responses and requests', () => {
 test('boardSources orders Greenhouse, Lever and Ashby', () => {
   const summary = { boards: [] };
   const common = { profiles, summary, fetchImpl: async () => new Response(), sleep: async () => {} };
-  assert.deepEqual(boardSources({ ...common, boards: [ashbyEntry, leverEntry, entry] }).map((item) => item.source), ['greenhouse', 'lever', 'ashby']);
+  const ordered = boardSources({ ...common, boards: [ashbyEntry, leverEntry, entry] });
+  assert.deepEqual(ordered.map((item) => item.source), ['greenhouse', 'lever', 'ashby']);
+  assert.equal(typeof ordered[0].describe, 'function');
+  assert.equal(ordered[1].describe, undefined);
+  assert.equal(ordered[2].describe, undefined);
+});
+
+test('board parsers collect descriptions for Lever and Ashby and leave Greenhouse empty', () => {
+  const greenhouse = parseGreenhouseJobs(fixture, entry);
+  assert.equal(greenhouse.descriptions.size, 0);
+
+  const lever = parseLeverJobs(leverFixture, leverEntry);
+  assert.equal(lever.descriptions.get(lever.cards[0].id), 'Synthetic description.');
+
+  const leverInline = parseLeverJobs(JSON.stringify([{
+    id: '0a1b2c3d-0000-4000-8000-000000000010',
+    text: 'Senior Flutter Engineer',
+    descriptionPlain: 'Intro',
+    lists: [{ text: 'Requirements', content: '<li>Python</li><li>SQL</li>' }],
+    additionalPlain: 'Benefits',
+  }]), leverEntry);
+  assert.equal(
+    leverInline.descriptions.get('0a1b2c3d-0000-4000-8000-000000000010'),
+    'Intro\n\nRequirements\n- Python\n- SQL\n\nBenefits',
+  );
+
+  const ashby = parseAshbyJobs(JSON.stringify({
+    jobs: [
+      { id: '1b2c3d4e-0000-4000-8000-000000000011', title: 'One', descriptionPlain: 'Plain text', descriptionHtml: '<p>Html text</p>' },
+      { id: '1b2c3d4e-0000-4000-8000-000000000012', title: 'Two', descriptionPlain: '  \n ', descriptionHtml: '<p>One</p><p>Two</p>' },
+      { id: '1b2c3d4e-0000-4000-8000-000000000013', title: 'Three', descriptionHtml: '<p>One</p><p>Two</p>' },
+    ],
+  }), ashbyEntry);
+  assert.equal(ashby.descriptions.get('1b2c3d4e-0000-4000-8000-000000000011'), 'Plain text');
+  assert.equal(ashby.descriptions.get('1b2c3d4e-0000-4000-8000-000000000012'), 'One\nTwo');
+  assert.equal(ashby.descriptions.get('1b2c3d4e-0000-4000-8000-000000000013'), 'One\nTwo');
+});
+
+test('readBoardSource attaches descriptions only to matched Lever postings', async () => {
+  const { fetchImpl } = stubFetch({ [leverRobots]: { body: leverRobotsBody }, [leverUrl]: { body: leverFixture }, [leverTailUrl]: { body: '[]' } });
+  const found = [];
+  await readBoardSource({ source: 'lever', boards: [leverEntry], profiles, summary: { boards: [] }, found, fetchImpl, sleep: async () => {} });
+  assert.equal(found.length, 2);
+  for (const item of found) {
+    assert.ok(item.profileId);
+    assert.ok(item.card);
+    assert.equal(item.description, 'Synthetic description.');
+  }
+});
+
+test('readGreenhouseDescriptions reads up to 25 jobs, decodes entity HTML and defers the rest', async () => {
+  const jobs = Array.from({ length: 27 }, (_, i) => {
+    const sourceId = String(1000000100 + i);
+    return { id: `greenhouse:${sourceId}`, board: 'examplecorp', sourceId };
+  });
+  const routes = { [robotsUrl]: { body: 'User-agent: *\nAllow: /\n' } };
+  for (const job of jobs) {
+    const content = job === jobs[0]
+      ? '&lt;h2&gt;Requirements&lt;/h2&gt;&lt;ul&gt;&lt;li&gt;Python&lt;/li&gt;&lt;/ul&gt;'
+      : `<p>Role ${job.sourceId}</p>`;
+    routes[`https://boards-api.greenhouse.io/v1/boards/examplecorp/jobs/${job.sourceId}`] = {
+      body: JSON.stringify({ id: Number(job.sourceId), content }),
+    };
+  }
+  const { fetchImpl, calls } = stubFetch(routes);
+  const sleeps = [];
+  const shared = { robotsByHost: new Map(), rateLimited: false };
+  const result = await readGreenhouseDescriptions({ jobs, shared, fetchImpl, sleep: async (ms) => { sleeps.push(ms); }, now: () => 0 });
+  assert.equal(calls.length, 26);
+  assert.equal(sleeps.length, 25);
+  assert.ok(sleeps.every((ms) => ms === 1000));
+  assert.equal(result.fetched, 25);
+  assert.equal(result.deferred, 2);
+  assert.deepEqual(result.failed, []);
+  assert.equal(result.reason, null);
+  assert.equal(result.texts.get(jobs[0].id), 'Requirements\n- Python');
+});
+
+test('readGreenhouseDescriptions stops on time budget, rate limits, 5xx and network errors', async () => {
+  const jobs = [1, 2, 3].map((n) => ({ id: `greenhouse:${n}`, board: 'examplecorp', sourceId: String(n) }));
+  const routes = {
+    [robotsUrl]: { body: 'User-agent: *\nAllow: /\n' },
+    'https://boards-api.greenhouse.io/v1/boards/examplecorp/jobs/1': { body: JSON.stringify({ id: 1, content: '<p>One</p>' }) },
+    'https://boards-api.greenhouse.io/v1/boards/examplecorp/jobs/2': { body: JSON.stringify({ id: 2, content: '<p>Two</p>' }) },
+    'https://boards-api.greenhouse.io/v1/boards/examplecorp/jobs/3': { body: JSON.stringify({ id: 3, content: '<p>Three</p>' }) },
+  };
+  let tick = 0;
+  const budgetFetch = stubFetch(routes);
+  const budget = await readGreenhouseDescriptions({
+    jobs,
+    shared: { robotsByHost: new Map(), rateLimited: false },
+    fetchImpl: budgetFetch.fetchImpl,
+    sleep: async () => {},
+    now: () => (tick++ * 60000),
+  });
+  assert.equal(budget.fetched, 1);
+  assert.equal(budget.deferred, 2);
+  assert.match(budget.reason, /120 seconds/);
+
+  const limitedShared = { robotsByHost: new Map(), rateLimited: false };
+  const fetch429 = stubFetch({
+    ...routes,
+    'https://boards-api.greenhouse.io/v1/boards/examplecorp/jobs/2': { status: 429 },
+  });
+  const res429 = await readGreenhouseDescriptions({ jobs, shared: limitedShared, fetchImpl: fetch429.fetchImpl, sleep: async () => {}, now: () => 0 });
+  assert.equal(limitedShared.rateLimited, true);
+  assert.equal(res429.fetched, 1);
+  assert.equal(res429.deferred, 2);
+  assert.match(res429.reason, /HTTP 429/);
+
+  const skippedFetch = stubFetch(routes);
+  const skipped = await readGreenhouseDescriptions({ jobs, shared: limitedShared, fetchImpl: skippedFetch.fetchImpl, sleep: async () => {}, now: () => 0 });
+  assert.equal(skippedFetch.calls.length, 0);
+  assert.equal(skipped.deferred, 3);
+  assert.match(skipped.reason, /slow down/);
+
+  for (const route of [{ status: 503 }, new Error('socket hang up')]) {
+    const stopFetch = stubFetch({
+      ...routes,
+      'https://boards-api.greenhouse.io/v1/boards/examplecorp/jobs/2': route,
+    });
+    const stopped = await readGreenhouseDescriptions({
+      jobs,
+      shared: { robotsByHost: new Map(), rateLimited: false },
+      fetchImpl: stopFetch.fetchImpl,
+      sleep: async () => {},
+      now: () => 0,
+    });
+    assert.equal(stopped.fetched, 1);
+    assert.equal(stopped.deferred, 2);
+    assert.ok(stopped.reason);
+  }
+});
+
+test('readGreenhouseDescriptions marks bad responses failed, reuses robots and obeys disallow', async () => {
+  const jobs = [1, 2, 3, 4, 5, 6, 7].map((n) => ({ id: `greenhouse:${n}`, board: n === 6 ? 'secret' : 'examplecorp', sourceId: String(n) }));
+  const { fetchImpl, calls } = stubFetch({
+    'https://boards-api.greenhouse.io/v1/boards/examplecorp/jobs/1': { status: 404 },
+    'https://boards-api.greenhouse.io/v1/boards/examplecorp/jobs/2': { body: '{not json' },
+    'https://boards-api.greenhouse.io/v1/boards/examplecorp/jobs/3': { body: JSON.stringify({ id: 999, content: '<p>Mismatch</p>' }) },
+    'https://boards-api.greenhouse.io/v1/boards/examplecorp/jobs/4': { body: JSON.stringify({ id: 4, content: '   ' }) },
+    'https://boards-api.greenhouse.io/v1/boards/examplecorp/jobs/5': { body: 'x'.repeat(2 * 1024 * 1024 + 1) },
+    'https://boards-api.greenhouse.io/v1/boards/examplecorp/jobs/7': { body: JSON.stringify({ id: 7, content: '<p>Good</p>' }) },
+  });
+  const shared = {
+    robotsByHost: new Map([['boards-api.greenhouse.io', { robots: parseRobots('User-agent: *\nDisallow: /v1/boards/secret/\n') }]]),
+    rateLimited: false,
+  };
+  const result = await readGreenhouseDescriptions({ jobs, shared, fetchImpl, sleep: async () => {}, now: () => 0 });
+  assert.equal(calls.some((call) => call.url.endsWith('/robots.txt')), false);
+  assert.equal(calls.some((call) => call.url.includes('/secret/')), false);
+  assert.deepEqual(result.failed, ['greenhouse:1', 'greenhouse:2', 'greenhouse:3', 'greenhouse:4', 'greenhouse:5', 'greenhouse:6']);
+  assert.equal(result.fetched, 1);
+  assert.equal(result.texts.get('greenhouse:7'), 'Good');
 });

@@ -31,7 +31,7 @@ Check "Before you start" first; the three sections after it walk through each ap
 
 ## What it does
 
-- Setup onboards you with your CV (matching existing CVBuilderKit CVs by tags first, or asking you to drag a CV file in when none fits), asks which other job categories you want to apply for and your years of experience, and creates a matched tailored CV copy for each extra category — keeping your personal data, work history, dates and degrees identical to your original CV while rewriting only the skills, summary and headline.
+- Setup onboards you with your CV (matching existing CVBuilderKit CVs by tags first, or asking you to drag a CV file in when none fits), asks which other job categories you want to apply for and your years of experience, and creates a matched tailored CV copy for each extra category, keeping your personal data, work history, dates and degrees identical to your original CV while rewriting only the skills, summary and headline.
 - Setup creates one search profile per category CV: keywords, locations, work types, seniority (plus years of experience and tags) and an optional minimum salary, plus a company blocklist shared by all profiles.
 - For each profile you choose whether cv-apply generates the CV PDF from CVBuilderKit or uses a PDF you upload.
 - Say "find jobs" and cv-apply reads LinkedIn job search results for each profile, read-only, and keeps every job it finds in a local file.
@@ -39,9 +39,10 @@ Check "Before you start" first; the three sections after it walk through each ap
 - You can opt in to ITviec and TopDev keyword searches, read through agent-browser.
 - When ITviec asks you to confirm you are human, cv-apply opens a browser window, you finish the check yourself and say continue, and it reads ITviec again; it never solves the check for you.
 - You can also list companies whose public Greenhouse, Lever or Ashby job board each run checks; jobs whose title has one of your keywords are kept.
+- cv-apply now saves the descriptions of company-board jobs that match your search profiles on your computer, never sends them to CVBuilderKit, and the AI model in your chat reads them when it matches a job to a CV or writes a tailored copy.
 - Paste a job link or a job description and cv-apply adds that one job to the same local list, without opening the link.
 - Tell cv-apply when you applied to a job, or ask to see or update your applied jobs (status `applied`, `interviewing`, `offer`, `rejected` or `withdrawn`, plus notes); applied jobs sync to your [CVBuilderKit applied-jobs dashboard](https://cvbuilderkit.com/applications) (permanent deletion is on the website).
-- Discovered jobs, search profiles, pasted descriptions and browser state stay strictly local in `~/.cv-apply`; only jobs you mark applied and finished tailored CVs sync to CVBuilderKit, with a local mirror in `~/.cv-apply/applications.json` for deduplication and offline fallback.
+- Discovered jobs, search profiles, saved descriptions and browser state stay strictly local in `~/.cv-apply`; only jobs you mark applied and finished tailored CVs sync to CVBuilderKit, with a local mirror in `~/.cv-apply/applications.json` for deduplication and offline fallback.
 
 This release ships setup with CV onboarding and tailored CV copies, status, job discovery (including opt-in ITviec and TopDev searches), tag-based CV matching and job shortlisting, adding jobs by hand, and applied-job tracking synced to CVBuilderKit.
 Auto-submitting applications on job sites comes in a later release.
@@ -294,8 +295,9 @@ Never give cv-apply a CVBuilderKit API key; it does not need one and will refuse
 
 ## Your data
 
-cv-apply keeps your local data — settings, search profiles, discovered jobs, pasted descriptions, run summaries, CV PDFs, the dedicated browser profile and a local mirror of your applications — in `~/.cv-apply` (set `CV_APPLY_HOME` to move it), outside the skill folder so updates keep it.
-Pasted job descriptions stay on your computer and in your AI chat; only the finished tailored CV copy (skills, summary, headline, tags and automatic review note, with your personal data copied inside your own CVBuilderKit account) and jobs you mark applied are saved to CVBuilderKit (`https://cvbuilderkit.com`). Discovered and unapplied jobs never leave your machine.
+cv-apply keeps your local data (settings, search profiles, discovered jobs, saved descriptions, run summaries, CV PDFs, the dedicated browser profile and a local mirror of your applications) in `~/.cv-apply` (set `CV_APPLY_HOME` to move it), outside the skill folder so updates keep it.
+Saved and pasted job descriptions stay on your computer and in your AI chat; only the finished tailored CV copy (skills, summary, headline, tags and automatic review note, with your personal data copied inside your own CVBuilderKit account) and jobs you mark applied are saved to CVBuilderKit (`https://cvbuilderkit.com`). Discovered and unapplied jobs never leave your machine.
+You can delete any job's saved description with `job forget` (ask to forget that job's description), and saved descriptions of closed jobs are deleted automatically after 60 days.
 On the agent-browser path, `~/.cv-apply/browser-profile` is the dedicated browser profile that holds your LinkedIn session cookies: never share, sync or commit it.
 With Claude in Chrome, cv-apply reads LinkedIn in a new tab of your own Chrome, closes it when done, and never touches your other tabs, cookies or passwords.
 On the agent-browser path your personal Chrome and its profiles are never used.

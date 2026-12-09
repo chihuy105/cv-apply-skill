@@ -29,6 +29,7 @@ import { createAgentBrowser, discover, withRunLock } from './lib/discover.mjs';
 import { VN_SOURCE_TERMS, applyFallback, finishCheckWindow, openCheckWindow, planFallback } from './lib/vn-boards.mjs';
 import { checkChromeSession, chromeScript, ingestChromeRun, planChromeRun, validateReadEntry } from './lib/chrome.mjs';
 import { addManualJob } from './lib/manual.mjs';
+import { forgetDescription, showJob } from './lib/descriptions.mjs';
 import { parseSearchUrl } from './lib/search-url.mjs';
 import { listApplications, listJobs, markApplicationSynced, recordApplication, selectJobs, unselectJobs, updateApplication } from './lib/applications.mjs';
 import { decideCvForJob, matchCvTags } from './lib/cv-match.mjs';
@@ -49,6 +50,8 @@ const USAGE = `Usage: cv-apply <command>
   job list [--status <s...>] [--company <q>] [--limit <n>]
   job select <jobId>... --profile <id>
   job unselect <jobId>...
+  job show <jobId>            (the job and its saved description)
+  job forget <jobId>          (deletes the job's saved description)
   apply record                (one application as JSON on stdin)
   apply mark-synced <jobId> --remote-id <uuid>
   apply update                (status or notes update as JSON on stdin)
@@ -245,6 +248,14 @@ async function run(argv) {
       }
       if (sub === 'unselect' && rest.length > 0) {
         print(unselectJobs(home, rest));
+        return 0;
+      }
+      if (sub === 'show' && rest.length === 1) {
+        print(showJob(home, rest[0]));
+        return 0;
+      }
+      if (sub === 'forget' && rest.length === 1) {
+        print(forgetDescription(home, rest[0]));
         return 0;
       }
       throw usage();

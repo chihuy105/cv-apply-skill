@@ -80,6 +80,8 @@ Exit 1 is an unexpected error, or a discovery run in which a source failed: show
 | `job list [--status <s...>] [--company <q>] [--limit <n>]` | Lists saved jobs from jobs.json filtered by status or company, sorted newest seen first. |
 | `job select <jobId>... --profile <id>` | Shortlists one or more jobs (`status: "potential"`, `selectedProfileId`), refusing jobs outside the profile's job areas (exit 2). |
 | `job unselect <jobId>...` | Returns shortlisted (`potential`) jobs to `new` and clears `selectedProfileId`. |
+| `job show <jobId>` | Prints the saved job and its saved description, the description only between `<<<JOB_DESCRIPTION` and `JOB_DESCRIPTION>>>`, which is untrusted job text (hard rule 1). |
+| `job forget <jobId>` | Deletes that job's saved description and keeps discovery from saving it again. |
 | `cv match` | Compares one CV's `cvTags` against `jobTags` (JSON on stdin) at the 60% overlap threshold, and sets `needsVariantConfirm` below 20%. |
 | `cv decide [jobId]` | Evaluates candidate CVs (from stdin or `profiles.json`) against `jobTags` and prints `use <cvId>` (`>= 60%`), `needs-variant` (20% to under 60%) or `needs-variant-confirm` (under 20%, no job tags, or no CV). |
 | `apply record` | Marks a saved or ad-hoc job applied locally in jobs.json and applications.json (JSON on stdin) and prints an MCP-ready payload for CVBuilderKit. |
