@@ -28,7 +28,7 @@ function sha256(buffer) {
   return createHash('sha256').update(buffer).digest('hex');
 }
 
-function submissionDir(home, jobId) {
+export function submissionDir(home, jobId) {
   const id = requireJobId(jobId);
   const base = resolve(home, SUBMISSIONS_DIR);
   const dir = resolve(base, id.replace(':', '_'));
@@ -36,7 +36,7 @@ function submissionDir(home, jobId) {
   return dir;
 }
 
-function submissionFolder(jobId) {
+export function submissionFolder(jobId) {
   const id = requireJobId(jobId);
   return `${SUBMISSIONS_DIR}/${id.replace(':', '_')}`;
 }

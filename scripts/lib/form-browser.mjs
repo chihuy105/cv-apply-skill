@@ -1,0 +1,263 @@
+import { createHash } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { join, sep } from 'node:path';
+import { createAgentBrowserCall, readString } from './discover.mjs';
+import { FormStop, guardVerdict, validateSnapshot } from './form-page.mjs';
+
+export const FORM_SESSION = 'cv-apply-form';
+export const FORM_PROFILE_DIR = 'form-profile';
+
+export const READ_SCRIPT = String.raw`(() => {
+  const clip = (value, max) => String(value == null ? '' : value).replace(/\s+/g, ' ').trim().slice(0, max);
+  const shown = (element) => {
+    if (!element || !element.isConnected) return false;
+    for (let node = element; node && node.nodeType === 1; node = node.parentElement) {
+      const style = getComputedStyle(node);
+      if (style.display === 'none' || style.visibility === 'hidden') return false;
+    }
+    const box = element.getBoundingClientRect();
+    return box.width > 2 && box.height > 2;
+  };
+  const labelOf = (element) => {
+    const parts = [];
+    if (element.id) {
+      for (const label of document.querySelectorAll('label[for="' + CSS.escape(element.id) + '"]')) parts.push(label.innerText);
+    }
+    const wrapping = element.closest('label');
+    if (!parts.length && wrapping) parts.push(wrapping.innerText);
+    const labelledBy = element.getAttribute('aria-labelledby');
+    if (!parts.length && labelledBy) {
+      for (const id of labelledBy.split(/\s+/)) {
+        const node = document.getElementById(id);
+        if (node) parts.push(node.innerText);
+      }
+    }
+    if (!parts.length && element.getAttribute('aria-label')) parts.push(element.getAttribute('aria-label'));
+    return clip(parts.join(' '), 2000);
+  };
+  const isCombo = (element) => element.tagName === 'INPUT' && (element.getAttribute('role') === 'combobox' || /(^|\s)select__input(\s|$)/.test(element.className || ''));
+  const anchor = document.querySelector('#first_name') || document.querySelector('input[name="email"]');
+  const form = document.querySelector('form#application-form') || (anchor ? anchor.closest('form') : null);
+  const controls = [];
+  if (form) {
+    for (const element of Array.from(form.querySelectorAll('input, select, textarea')).slice(0, 400)) {
+      const type = (element.getAttribute('type') || (element.tagName === 'INPUT' ? 'text' : element.tagName.toLowerCase())).toLowerCase();
+      const combobox = isCombo(element);
+      let selected = [];
+      let options = [];
+      if (combobox) {
+        const box = element.closest('[class*="select__control"]') || element.closest('[class*="select__container"]') || element.parentElement;
+        const multi = box ? Array.from(box.querySelectorAll('[class*="multi-value__label"]')).map((node) => clip(node.innerText, 200)) : [];
+        const single = box ? box.querySelector('[class*="single-value"]') : null;
+        selected = multi.length ? multi : single ? [clip(single.innerText, 200)] : [];
+      } else if (element.tagName === 'SELECT') {
+        options = Array.from(element.options).slice(0, 500).map((option) => clip(option.text, 200));
+        selected = Array.from(element.selectedOptions).map((option) => clip(option.text, 200)).filter(Boolean);
+      }
+      controls.push({
+        tag: element.tagName.toLowerCase(),
+        type,
+        id: clip(element.id, 300),
+        name: clip(element.getAttribute('name'), 300),
+        label: labelOf(element),
+        autocomplete: clip(element.getAttribute('autocomplete'), 60),
+        required: element.required === true || element.getAttribute('aria-required') === 'true',
+        visible: shown(element),
+        disabled: element.disabled === true,
+        ariaHidden: element.getAttribute('aria-hidden') === 'true',
+        combobox,
+        value: type === 'file' || combobox ? '' : clip(element.value, 4000),
+        checked: element.checked === true,
+        files: type === 'file' && element.files ? Array.from(element.files).slice(0, 10).map((file) => clip(file.name, 300)) : [],
+        options,
+        selected,
+      });
+    }
+  }
+  const menuOptions = Array.from(document.querySelectorAll('[role="option"]')).filter(shown).slice(0, 500).map((node) => ({ id: clip(node.id, 300), text: clip(node.innerText, 200), selected: node.getAttribute('aria-selected') === 'true' }));
+  const iframes = Array.from(document.querySelectorAll('iframe')).slice(0, 50).map((frame) => {
+    const box = frame.getBoundingClientRect();
+    let host = '';
+    let path = '';
+    try {
+      const parsed = new URL(frame.getAttribute('src') || '', location.href);
+      host = parsed.hostname;
+      path = parsed.pathname + parsed.hash;
+    } catch (error) {}
+    return { host: clip(host, 300), path: clip(path, 300), width: Math.round(box.width), height: Math.round(box.height), visible: shown(frame) };
+  });
+  const scope = form || document.body;
+  const alerts = Array.from(scope.querySelectorAll('[role="alert"], [aria-live="assertive"], .error, .error-message, .application-error, [id$="-error"]')).filter((node) => shown(node) && clip(node.innerText, 300)).slice(0, 20).map((node) => clip(node.innerText, 300));
+  const sensitiveInputs = Array.from(document.querySelectorAll('input')).filter((node) => shown(node) && (node.type === 'password' || /one-time-code|current-password|new-password/.test(node.getAttribute('autocomplete') || ''))).length;
+  const button = form ? form.querySelector('#btn-submit, .template-btn-submit') || form.querySelector('button[type="submit"], input[type="submit"]') : null;
+  const state = (selector) => shown(document.querySelector(selector));
+  return JSON.stringify({
+    url: location.href,
+    title: clip(document.title, 300),
+    text: clip(document.body ? document.body.innerText : '', 20000),
+    form: { found: Boolean(form), id: form ? clip(form.id, 300) : '' },
+    controls,
+    menuOptions,
+    iframes,
+    alerts,
+    sensitiveInputs,
+    submit: { present: Boolean(button), visible: shown(button), disabled: Boolean(button && (button.disabled || button.getAttribute('aria-disabled') === 'true')), text: button ? clip(button.innerText || button.value, 200) : '' },
+    resume: { working: state('.resume-upload-working'), success: state('.resume-upload-success'), failure: state('.resume-upload-failure') },
+  });
+})()`;
+
+export function guardScript(selector) {
+  return String.raw`(() => {
+  const selector = ${JSON.stringify(selector)};
+  let nodes;
+  try {
+    nodes = Array.from(document.querySelectorAll(selector));
+  } catch (error) {
+    return JSON.stringify({ count: -1 });
+  }
+  if (nodes.length !== 1) return JSON.stringify({ count: nodes.length });
+  const element = nodes[0];
+  const clip = (value, max) => String(value == null ? '' : value).replace(/\s+/g, ' ').trim().slice(0, max);
+  const labels = [];
+  if (element.id) {
+    for (const label of document.querySelectorAll('label[for="' + CSS.escape(element.id) + '"]')) labels.push(label.innerText);
+  }
+  const wrapping = element.closest('label');
+  if (wrapping) labels.push(wrapping.innerText);
+  const clickable = element.closest('button, input[type="submit"], input[type="image"], [role="button"], a[href]');
+  const submitLike = Boolean(element.closest('#btn-submit, .template-btn-submit, button[type="submit"], input[type="submit"], input[type="image"], button[form]')) || Boolean(clickable && clickable.tagName === 'BUTTON' && (clickable.getAttribute('type') || 'submit').toLowerCase() === 'submit') || Boolean(clickable && clickable.tagName === 'A');
+  const reactSelectPart = element.getAttribute('role') === 'option' || element.getAttribute('role') === 'combobox' || /(^|\s)select__input(\s|$)/.test(element.className || '') || Boolean(element.closest('[class*="select__control"]'));
+  return JSON.stringify({
+    count: 1,
+    tag: element.tagName.toLowerCase(),
+    type: clip(element.getAttribute('type'), 40).toLowerCase(),
+    id: clip(element.id, 300),
+    name: clip(element.getAttribute('name'), 300),
+    autocomplete: clip(element.getAttribute('autocomplete'), 60).toLowerCase(),
+    ariaLabel: clip(element.getAttribute('aria-label'), 300),
+    label: clip(labels.join(' '), 600),
+    text: clip(element.innerText, 200),
+    role: clip(element.getAttribute('role'), 40),
+    multiline: element.tagName === 'TEXTAREA',
+    submitLike,
+    reactSelectPart,
+  });
+})()`;
+}
+
+export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = null, timeouts = {}, spawn }) {
+  const profileDir = join(home, FORM_PROFILE_DIR);
+  const { call, limits } = createAgentBrowserCall({
+    bin,
+    session: FORM_SESSION,
+    profileDir,
+    headed: true,
+    timeouts,
+    ...(spawn ? { spawn } : {}),
+  });
+
+  function checkHost() {
+    const hostReason = page.check(api.url());
+    if (hostReason !== null) throw new FormStop('host', hostReason);
+  }
+
+  function guard(selector, action, text = '') {
+    checkHost();
+    let info;
+    try {
+      info = JSON.parse(readString(call('eval', ['eval', '--stdin'], { input: guardScript(selector), timeout: limits.eval }), 'result'));
+    } catch {
+      throw new FormStop('error', 'cv-apply could not inspect the target element.');
+    }
+    const verdict = guardVerdict(info, action, { text });
+    if (verdict !== null) throw new FormStop('refused', verdict);
+  }
+
+  const api = {
+    resetProfile() {
+      api.close();
+      rmSync(profileDir, { recursive: true, force: true });
+      mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+      chmodSync(profileDir, 0o700);
+    },
+    close() {
+      try {
+        call('close', ['close'], { timeout: limits.close });
+      } catch {
+      }
+    },
+    removeProfile() {
+      rmSync(profileDir, { recursive: true, force: true });
+    },
+    open() {
+      call('open', ['open', page.url], { timeout: limits.open });
+    },
+    url() {
+      return readString(call('get url', ['get', 'url']), 'url');
+    },
+    read() {
+      let parsed;
+      try {
+        parsed = JSON.parse(readString(call('eval', ['eval', '--stdin'], { input: READ_SCRIPT, timeout: limits.eval }), 'result'));
+      } catch {
+        throw new FormStop('error', 'cv-apply could not read the form page.');
+      }
+      return validateSnapshot(parsed);
+    },
+    fill(selector, text) {
+      guard(selector, 'fill', text);
+      call('fill', ['fill', selector, text]);
+    },
+    check(selector) {
+      guard(selector, 'check');
+      call('check', ['check', selector]);
+    },
+    uncheck(selector) {
+      guard(selector, 'uncheck');
+      call('uncheck', ['uncheck', selector]);
+    },
+    select(selector, label) {
+      guard(selector, 'select');
+      call('select', ['select', selector, label]);
+    },
+    click(selector) {
+      guard(selector, 'click');
+      call('click', ['click', selector]);
+    },
+    upload(selector) {
+      if (selector !== page.resumeSelector) {
+        throw new FormStop('upload', "cv-apply uploads the CV only into the form's resume field.");
+      }
+      if (!pdf || typeof pdf.file !== 'string' || typeof pdf.sha256 !== 'string') {
+        throw new FormStop('upload', 'The CV PDF changed since the apply plan was prepared; run apply prepare again.');
+      }
+      let base;
+      let path;
+      try {
+        base = realpathSync(join(home, 'pdfs'));
+        path = realpathSync(join(home, pdf.file));
+      } catch {
+        throw new FormStop('upload', 'The CV PDF changed since the apply plan was prepared; run apply prepare again.');
+      }
+      if (!path.startsWith(base + sep)) {
+        throw new FormStop('upload', 'The CV PDF changed since the apply plan was prepared; run apply prepare again.');
+      }
+      const actualSha = createHash('sha256').update(readFileSync(path)).digest('hex');
+      if (actualSha !== pdf.sha256) {
+        throw new FormStop('upload', 'The CV PDF changed since the apply plan was prepared; run apply prepare again.');
+      }
+      guard(selector, 'upload');
+      call('upload', ['upload', selector, path]);
+    },
+    screenshot(path) {
+      checkHost();
+      call('screenshot', ['screenshot', path]);
+      if (existsSync(path)) chmodSync(path, 0o600);
+    },
+    wait(ms) {
+      call('wait', ['wait', String(ms)], { timeout: ms + limits.other });
+    },
+  };
+
+  return api;
+}

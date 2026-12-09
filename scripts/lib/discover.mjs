@@ -71,7 +71,7 @@ function lastLine(text) {
   return lines[lines.length - 1].trim();
 }
 
-function readString(data, key) {
+export function readString(data, key) {
   if (typeof data === 'string') return data;
   if (data && typeof data === 'object') {
     if (typeof data[key] === 'string') return data[key];
@@ -82,7 +82,7 @@ function readString(data, key) {
   throw new BrowserError(`agent-browser returned no ${key}.`);
 }
 
-export function createAgentBrowser({ bin = 'agent-browser', session, profileDir, headed = false, quiet: quietSession = false, timeouts = {}, spawn = spawnSync }) {
+export function createAgentBrowserCall({ bin = 'agent-browser', session, profileDir, headed = false, quiet: quietSession = false, timeouts = {}, spawn = spawnSync }) {
   const limits = { ...DEFAULT_TIMEOUTS, ...timeouts };
   const launch = ['--profile', profileDir, ...(headed ? ['--headed'] : []), '--no-webmcp'];
   function call(name, args, { input, timeout = limits.other, quiet = quietSession } = {}) {
@@ -104,6 +104,11 @@ export function createAgentBrowser({ bin = 'agent-browser', session, profileDir,
     }
     return parsed.data;
   }
+  return { call, limits };
+}
+
+export function createAgentBrowser({ bin = 'agent-browser', session, profileDir, headed = false, quiet: quietSession = false, timeouts = {}, spawn = spawnSync }) {
+  const { call, limits } = createAgentBrowserCall({ bin, session, profileDir, headed, quiet: quietSession, timeouts, spawn });
   return {
     close() {
       try {
