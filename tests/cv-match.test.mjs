@@ -1,0 +1,286 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { CV_MATCH_THRESHOLD_PERCENT, decideCvForJob, matchCvTags, normalizeTag } from '../scripts/lib/cv-match.mjs';
+import { mergeJobs } from '../scripts/lib/jobs.mjs';
+import { upsertProfile } from '../scripts/lib/settings.mjs';
+import { UserError, initHome, updateDocument } from '../scripts/lib/store.mjs';
+
+const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
+const NOW = '2026-12-08T10:00:00.000Z';
+
+function makeHome(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'cv-apply-cvmatch-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const home = join(dir, 'home');
+  initHome(home);
+  return home;
+}
+
+function runCli(home, args, input) {
+  return spawnSync(process.execPath, [cliPath, ...args], {
+    env: { ...process.env, CV_APPLY_HOME: home },
+    input,
+    encoding: 'utf8',
+  });
+}
+
+test('CV_MATCH_THRESHOLD_PERCENT is 60 and matchCvTags checks exact 59/60/61 boundaries', () => {
+  assert.equal(CV_MATCH_THRESHOLD_PERCENT, 60);
+  const jobTags = Array.from({ length: 100 }, (_, i) => `skill${i}`);
+
+  const at59 = matchCvTags({ cvTags: jobTags.slice(0, 59), jobTags });
+  assert.equal(at59.matches, false);
+  assert.equal(at59.overlapShare, 0.59);
+  assert.equal(at59.overlapPercent, 59);
+  assert.equal(at59.matchedCount, 59);
+  assert.equal(at59.jobTagCount, 100);
+  assert.equal(at59.threshold, 0.6);
+  assert.equal(at59.thresholdPercent, 60);
+
+  const at60 = matchCvTags({ cvTags: jobTags.slice(0, 60), jobTags });
+  assert.equal(at60.matches, true);
+  assert.equal(at60.overlapShare, 0.6);
+  assert.equal(at60.overlapPercent, 60);
+  assert.equal(at60.matchedCount, 60);
+
+  const at61 = matchCvTags({ cvTags: jobTags.slice(0, 61), jobTags });
+  assert.equal(at61.matches, true);
+  assert.equal(at61.overlapShare, 0.61);
+  assert.equal(at61.overlapPercent, 61);
+  assert.equal(at61.matchedCount, 61);
+});
+
+test('normalizeTag and matchCvTags handle case, plurals, protected tech names, and deduplication', () => {
+  const pluralPairs = [
+    ['cache', 'caches', 'cache'],
+    ['batch', 'batches', 'batch'],
+    ['branch', 'branches', 'branch'],
+    ['library', 'libraries', 'library'],
+    ['API', 'APIs', 'api'],
+    ['REST API', 'rest apis', 'rest api'],
+    ['microservice', 'microservices', 'microservice'],
+    ['class', 'classes', 'class'],
+  ];
+  for (const [singular, plural, expected] of pluralPairs) {
+    assert.equal(normalizeTag(singular), expected);
+    assert.equal(normalizeTag(plural), expected);
+    const matched = matchCvTags({ cvTags: [singular], jobTags: [plural] });
+    assert.equal(matched.matchedCount, 1);
+    assert.equal(matched.matches, true);
+  }
+
+  const protectedCases = [
+    ['CSS', 'css'],
+    ['AWS', 'aws'],
+    ['iOS', 'ios'],
+    ['Express', 'express'],
+    ['Redis', 'redis'],
+    ['macOS', 'macos'],
+    ['C', 'c'],
+    ['C++', 'c++'],
+    ['C#', 'c#'],
+  ];
+  for (const [raw, expected] of protectedCases) {
+    assert.equal(normalizeTag(raw), expected);
+  }
+  assert.notEqual(normalizeTag('C'), normalizeTag('C++'));
+  assert.notEqual(normalizeTag('C'), normalizeTag('C#'));
+  assert.notEqual(normalizeTag('C++'), normalizeTag('C#'));
+
+  const deduped = matchCvTags({
+    cvTags: ['Cache', 'caches', 'BATCH', 'batches', 'API', 'apis'],
+    jobTags: ['caches', 'CACHES', 'batches', 'APIs', 'GraphQL', 'graphql', 'Docker'],
+  });
+  assert.equal(deduped.cvTagCount, 3);
+  assert.equal(deduped.jobTagCount, 5);
+  assert.equal(deduped.matchedCount, 3);
+  assert.equal(deduped.overlapPercent, 60);
+  assert.equal(deduped.matches, true);
+  assert.deepEqual(deduped.matchedTags, ['caches', 'batches', 'APIs']);
+  assert.deepEqual(deduped.missingTags, ['GraphQL', 'Docker']);
+});
+
+test('empty or punctuation-only jobTags yield zero overlap and needs-variant', (t) => {
+  const home = makeHome(t);
+  for (const jobTags of [[], ['---', '   ', '///']]) {
+    const score = matchCvTags({ cvTags: ['Flutter', 'Dart'], jobTags });
+    assert.equal(score.matches, false);
+    assert.equal(score.overlapShare, 0);
+    assert.equal(score.overlapPercent, 0);
+    assert.equal(score.jobTagCount, 0);
+
+    const decision = decideCvForJob(home, {
+      jobTags,
+      candidates: [{ cvId: 'cv-1', tags: ['Flutter', 'Dart'] }],
+    });
+    assert.equal(decision.decision, 'needs-variant');
+    assert.equal(decision.action, 'needs-variant');
+    assert.equal(decision.cvId, null);
+  }
+});
+
+test('decideCvForJob and CLI cv match / cv decide rank candidates deterministically and handle errors', (t) => {
+  const home = makeHome(t);
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'mobile',
+      name: 'Mobile',
+      description: 'Mobile apps',
+      cvId: 'cv-mobile',
+      cvTitle: 'Mobile CV',
+      tags: ['Flutter', 'Dart', 'iOS'],
+      search: { keywords: ['Flutter'], locations: ['Remote'], workTypes: ['remote'], seniority: ['mid-senior'] },
+    });
+    upsertProfile(doc, {
+      id: 'backend',
+      name: 'Backend',
+      description: 'Backend APIs',
+      cvId: 'cv-backend',
+      cvTitle: 'Backend CV',
+      search: { keywords: ['Node.js', 'PostgreSQL', 'Redis'], locations: ['Remote'], workTypes: ['remote'], seniority: ['mid-senior'] },
+    });
+  });
+
+  updateDocument(home, 'jobs', (doc) => {
+    mergeJobs(
+      doc,
+      [
+        {
+          profileId: 'backend',
+          card: {
+            id: '500001',
+            source: 'linkedin',
+            url: 'https://www.linkedin.com/jobs/view/500001/',
+            title: 'Backend Engineer',
+            company: 'Acme',
+            location: 'Remote',
+            workType: 'remote',
+            postedAt: '2026-12-07',
+            easyApply: true,
+          },
+        },
+      ],
+      { now: NOW },
+    );
+    doc.jobs['linkedin:500001'].alternates.push({
+      id: 'greenhouse:9001',
+      url: 'https://job-boards.greenhouse.io/acme/jobs/9001',
+      firstSeenAt: NOW,
+      lastSeenAt: NOW,
+    });
+    doc.jobs['linkedin:500001'].profileIds = ['mobile', 'backend'];
+    doc.jobs['linkedin:500001'].selectedProfileId = 'mobile';
+  });
+
+  const cliMatch = runCli(
+    home,
+    ['cv', 'match'],
+    JSON.stringify({ cvTags: ['Flutter', 'Dart', 'REST API'], jobTags: ['Flutter', 'Dart', 'REST APIs', 'Kotlin', 'Swift'] }),
+  );
+  assert.equal(cliMatch.status, 0, cliMatch.stderr);
+  const parsedMatch = JSON.parse(cliMatch.stdout);
+  assert.equal(parsedMatch.matches, true);
+  assert.equal(parsedMatch.overlapPercent, 60);
+
+  const fallbackUse = decideCvForJob(home, { jobTags: ['Node.js', 'Redis', 'Docker'] });
+  assert.equal(fallbackUse.decision, 'use cv-backend');
+  assert.equal(fallbackUse.action, 'use');
+  assert.equal(fallbackUse.cvId, 'cv-backend');
+  assert.equal(fallbackUse.profileId, 'backend');
+
+  const fallbackVariant = decideCvForJob(home, { jobTags: ['Rust', 'Kafka', 'Kubernetes'] });
+  assert.equal(fallbackVariant.decision, 'needs-variant');
+  assert.equal(fallbackVariant.action, 'needs-variant');
+  assert.equal(fallbackVariant.cvId, null);
+
+  const unequal = decideCvForJob(home, {
+    jobTags: ['A', 'B', 'C', 'D', 'E'],
+    candidates: [
+      { cvId: 'cv-a', tags: ['A', 'B', 'C'] },
+      { cvId: 'cv-b', tags: ['A', 'B', 'C', 'D'] },
+    ],
+  });
+  assert.equal(unequal.decision, 'use cv-b');
+
+  const tiedA = decideCvForJob(home, {
+    jobTags: ['A', 'B', 'C'],
+    candidates: [
+      { cvId: 'cv-b', tags: ['A', 'B', 'C'] },
+      { cvId: 'cv-a', tags: ['A', 'B', 'C'] },
+    ],
+  });
+  const tiedB = decideCvForJob(home, {
+    jobTags: ['A', 'B', 'C'],
+    candidates: [
+      { cvId: 'cv-a', tags: ['A', 'B', 'C'] },
+      { cvId: 'cv-b', tags: ['A', 'B', 'C'] },
+    ],
+  });
+  assert.equal(tiedA.cvId, 'cv-a');
+  assert.equal(tiedB.cvId, 'cv-a');
+
+  const affinitySelected = decideCvForJob(
+    home,
+    {
+      jobTags: ['A', 'B', 'C'],
+      candidates: [
+        { cvId: 'cv-a', profileId: 'other', tags: ['A', 'B', 'C'] },
+        { cvId: 'cv-b', profileId: 'backend', tags: ['A', 'B', 'C'] },
+        { cvId: 'cv-c', profileId: 'mobile', tags: ['A', 'B', 'C'] },
+      ],
+    },
+    { jobId: 'greenhouse:9001' },
+  );
+  assert.equal(affinitySelected.jobId, 'linkedin:500001');
+  assert.equal(affinitySelected.cvId, 'cv-c');
+
+  const affinityProfileIds = decideCvForJob(
+    home,
+    {
+      jobTags: ['A', 'B', 'C'],
+      candidates: [
+        { cvId: 'cv-a', profileId: 'other', tags: ['A', 'B', 'C'] },
+        { cvId: 'cv-z', profileId: 'backend', tags: ['A', 'B', 'C'] },
+      ],
+    },
+    { jobId: 'linkedin:500001' },
+  );
+  assert.equal(affinityProfileIds.cvId, 'cv-z');
+
+  const cliDecide = runCli(
+    home,
+    ['cv', 'decide', 'linkedin:500001'],
+    JSON.stringify({ jobTags: ['Flutter', 'Dart', 'iOS', 'CI/CD', 'GraphQL'] }),
+  );
+  assert.equal(cliDecide.status, 0, cliDecide.stderr);
+  const parsedDecide = JSON.parse(cliDecide.stdout);
+  assert.equal(parsedDecide.decision, 'use cv-mobile');
+  assert.equal(parsedDecide.jobId, 'linkedin:500001');
+
+  const mismatchId = runCli(
+    home,
+    ['cv', 'decide', 'linkedin:500001'],
+    JSON.stringify({ jobId: 'linkedin:999999', jobTags: ['Flutter'] }),
+  );
+  assert.equal(mismatchId.status, 2);
+  assert.match(JSON.parse(mismatchId.stderr).error, /do not match/);
+
+  const unknownJob = runCli(home, ['cv', 'decide', 'linkedin:999999'], JSON.stringify({ jobTags: ['Flutter'] }));
+  assert.equal(unknownJob.status, 2);
+  assert.match(JSON.parse(unknownJob.stderr).error, /was not found/);
+
+  const badJson = runCli(home, ['cv', 'match'], '{bad');
+  assert.equal(badJson.status, 2);
+  assert.match(JSON.parse(badJson.stderr).error, /not valid JSON/);
+
+  const badTags = runCli(home, ['cv', 'match'], JSON.stringify({ cvTags: 'Flutter', jobTags: ['Flutter'] }));
+  assert.equal(badTags.status, 2);
+  assert.match(JSON.parse(badTags.stderr).error, /must be a list of strings/);
+
+  assert.throws(() => decideCvForJob(home, { jobTags: 'Flutter' }), UserError);
+});

@@ -1,3 +1,4 @@
+import { titleMatches } from './ats.mjs';
 import { createDuplicateIndex, duplicateKey, normalizeText } from './dedupe.mjs';
 import { jobKey, normalizeTitle } from './jobs.mjs';
 import { normalizeCompanyName } from './settings.mjs';
@@ -117,15 +118,20 @@ export function parseAppliedDate(value, now = new Date().toISOString()) {
   return trimmed;
 }
 
-function resolveProfileCvId(home, profileId) {
-  if (!profileId) return null;
+export function jobFitsProfile(job, profile) {
+  if (!job || !profile) return false;
+  if (Array.isArray(job.profileIds) && job.profileIds.includes(profile.id)) return true;
+  const keywords = Array.isArray(profile.search?.keywords) ? profile.search.keywords : [];
+  if (typeof job.title !== 'string' || !job.title.trim()) return false;
+  return keywords.some((keyword) => titleMatches(job.title, keyword));
+}
+
+function readProfilesSafe(home) {
   try {
     const doc = readDocument(home, 'profiles');
-    const profiles = Array.isArray(doc.profiles) ? doc.profiles : [];
-    const match = profiles.find((profile) => profile && profile.id === profileId);
-    return match && typeof match.cvId === 'string' && match.cvId.trim() ? match.cvId.trim() : null;
+    return Array.isArray(doc.profiles) ? doc.profiles : [];
   } catch {
-    return null;
+    return [];
   }
 }
 
@@ -166,6 +172,7 @@ function summarizeJob(job) {
     profileIds: Array.isArray(job.profileIds) ? [...job.profileIds] : [],
     score: job.score ?? null,
     bestProfileId: job.bestProfileId ?? null,
+    selectedProfileId: job.selectedProfileId ?? null,
   };
 }
 
@@ -200,6 +207,115 @@ export function listJobs(home, { statuses = [], company = null, limit = null } =
   const total = jobs.length;
   const selected = parsedLimit === null ? jobs : jobs.slice(0, parsedLimit);
   return { total, jobs: selected.map(summarizeJob) };
+}
+
+function cleanJobIdList(jobIds, label) {
+  if (!Array.isArray(jobIds) || jobIds.length === 0) {
+    throw new UserError(`${label} needs at least one jobId.`);
+  }
+  const out = [];
+  const seen = new Set();
+  for (const raw of jobIds) {
+    const id = cleanOptionalId(raw, 'jobId', 100);
+    if (!id) throw new UserError('Each jobId must be non-empty text.');
+    if (!seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
+}
+
+export function selectJobs(home, jobIds, profileId) {
+  const ids = cleanJobIdList(jobIds, 'job select');
+  const cleanProfileId = cleanOptionalId(profileId, 'profileId', 100);
+  if (!cleanProfileId) throw new UserError('job select needs --profile <id>.');
+
+  return withLock(home, () => {
+    const profilesDoc = readDocument(home, 'profiles');
+    const profiles = Array.isArray(profilesDoc.profiles) ? profilesDoc.profiles : [];
+    const profile = profiles.find((item) => item && item.id === cleanProfileId);
+    if (!profile) {
+      throw new UserError(`No search profile with id "${cleanProfileId}"; run profile list to see the ids.`);
+    }
+
+    const jobsDoc = readDocument(home, 'jobs');
+    if (!jobsDoc.jobs || typeof jobsDoc.jobs !== 'object' || Array.isArray(jobsDoc.jobs)) {
+      throw new UserError('jobs.json has an invalid jobs map; fix or restore it by hand.');
+    }
+    const index = createDuplicateIndex(jobsDoc.jobs);
+    const resolved = [];
+    const seenCanonical = new Set();
+
+    for (const rawId of ids) {
+      const job = jobsDoc.jobs[rawId] ?? index.alternateOf(rawId);
+      if (!job) throw new UserError(`Job "${rawId}" was not found in jobs.json.`);
+      if (job.status === 'applied') {
+        throw new UserError(`Job "${job.id}" is already marked applied.`);
+      }
+      if (job.status === 'closed') {
+        throw new UserError(`Job "${job.id}" is closed and cannot be selected.`);
+      }
+      if (!jobFitsProfile(job, profile)) {
+        throw new UserError(`This job is outside the job areas of profile ${profile.name}.`);
+      }
+      if (!seenCanonical.has(job.id)) {
+        seenCanonical.add(job.id);
+        resolved.push(job);
+      }
+    }
+
+    for (const job of resolved) {
+      job.status = 'potential';
+      job.selectedProfileId = profile.id;
+    }
+
+    writeDocument(home, 'jobs', jobsDoc);
+    return {
+      profileId: profile.id,
+      cvId: profile.cvId,
+      selected: resolved.map(summarizeJob),
+    };
+  });
+}
+
+export function unselectJobs(home, jobIds) {
+  const ids = cleanJobIdList(jobIds, 'job unselect');
+
+  return withLock(home, () => {
+    const jobsDoc = readDocument(home, 'jobs');
+    if (!jobsDoc.jobs || typeof jobsDoc.jobs !== 'object' || Array.isArray(jobsDoc.jobs)) {
+      throw new UserError('jobs.json has an invalid jobs map; fix or restore it by hand.');
+    }
+    const index = createDuplicateIndex(jobsDoc.jobs);
+    const resolved = [];
+    const seenCanonical = new Set();
+
+    for (const rawId of ids) {
+      const job = jobsDoc.jobs[rawId] ?? index.alternateOf(rawId);
+      if (!job) throw new UserError(`Job "${rawId}" was not found in jobs.json.`);
+      if (job.status === 'applied') {
+        throw new UserError(`Job "${job.id}" is already marked applied and cannot be unselected.`);
+      }
+      if (job.status === 'closed') {
+        throw new UserError(`Job "${job.id}" is closed and cannot be unselected.`);
+      }
+      if (!seenCanonical.has(job.id)) {
+        seenCanonical.add(job.id);
+        resolved.push(job);
+      }
+    }
+
+    for (const job of resolved) {
+      if (job.status === 'potential') job.status = 'new';
+      job.selectedProfileId = null;
+    }
+
+    writeDocument(home, 'jobs', jobsDoc);
+    return {
+      unselected: resolved.map(summarizeJob),
+    };
+  });
 }
 
 function adHocJobIdentity({ title, company, location, url, appliedDate }) {
@@ -264,7 +380,8 @@ export function recordApplication(home, input, { now = new Date().toISOString() 
   const inputTitle = cleanLine(input.title, 'title', MAX_TITLE, false);
   const inputCompany = cleanLine(input.company, 'company', MAX_COMPANY, false);
   const inputLocation = cleanLine(input.location, 'location', MAX_LOCATION, false);
-  const profileId = cleanOptionalId(input.profileId, 'profileId', 100);
+  const hasExplicitProfileId = Object.prototype.hasOwnProperty.call(input, 'profileId');
+  const explicitProfileId = hasExplicitProfileId ? cleanOptionalId(input.profileId, 'profileId', 100) : undefined;
   const hasExplicitCvId = Object.prototype.hasOwnProperty.call(input, 'cvId');
   const explicitCvId = hasExplicitCvId ? cleanOptionalId(input.cvId, 'cvId', 128) : undefined;
   const appliedDate = parseAppliedDate(input.appliedDate, now);
@@ -316,6 +433,8 @@ export function recordApplication(home, input, { now = new Date().toISOString() 
         outcome: 'already-recorded',
         alreadyRecorded: true,
         jobId: resolvedJobId,
+        outOfArea: Boolean(existing.outOfArea),
+        warning: typeof existing.warning === 'string' ? existing.warning : null,
         application: { ...existing },
         mcpPayload: buildMcpPayload(existing, canonicalJob),
       };
@@ -328,7 +447,40 @@ export function recordApplication(home, input, { now = new Date().toISOString() 
     const url = canonicalJob ? (canonicalJob.url ?? null) : adHocIdentity.url;
     const source = canonicalJob ? (canonicalJob.source ?? 'manual') : adHocIdentity.source;
     const location = canonicalJob ? (canonicalJob.location ?? inputLocation) : inputLocation;
-    const cvId = hasExplicitCvId ? explicitCvId : resolveProfileCvId(home, profileId);
+
+    const profiles = readProfilesSafe(home);
+    const findById = (id) => (id ? profiles.find((item) => item && item.id === id) ?? null : null);
+    const findByCv = (id) => (id ? profiles.find((item) => item && item.cvId === id) ?? null : null);
+
+    let profileId = null;
+    let cvId = null;
+    let areaProfile = null;
+
+    if (hasExplicitProfileId) {
+      profileId = explicitProfileId;
+      const profileById = findById(profileId);
+      if (hasExplicitCvId) {
+        cvId = explicitCvId;
+        if (cvId) {
+          areaProfile = findByCv(cvId) ?? (profileById && profileById.cvId === cvId ? profileById : null);
+        }
+      } else {
+        cvId = profileById && typeof profileById.cvId === 'string' && profileById.cvId.trim() ? profileById.cvId.trim() : null;
+        areaProfile = profileById;
+      }
+    } else if (hasExplicitCvId) {
+      cvId = explicitCvId;
+      const profileByCv = findByCv(cvId);
+      profileId = profileByCv ? profileByCv.id : null;
+      areaProfile = profileByCv;
+    } else {
+      profileId = canonicalJob && typeof canonicalJob.selectedProfileId === 'string' && canonicalJob.selectedProfileId.trim()
+        ? canonicalJob.selectedProfileId.trim()
+        : null;
+      const profileById = findById(profileId);
+      cvId = profileById && typeof profileById.cvId === 'string' && profileById.cvId.trim() ? profileById.cvId.trim() : null;
+      areaProfile = profileById;
+    }
 
     if (canonicalJob) {
       canonicalJob.status = 'applied';
@@ -348,6 +500,9 @@ export function recordApplication(home, input, { now = new Date().toISOString() 
       });
       jobsDoc.jobs[resolvedJobId] = canonicalJob;
     }
+
+    const outOfArea = areaProfile !== null && !jobFitsProfile(canonicalJob, areaProfile);
+    const warning = outOfArea ? `This job is outside ${areaProfile.cvTitle}'s areas.` : null;
 
     const entry = {
       jobId: resolvedJobId,
@@ -369,6 +524,10 @@ export function recordApplication(home, input, { now = new Date().toISOString() 
       statusUpdatedAt: now,
       updatedAt: now,
     };
+    if (outOfArea) {
+      entry.outOfArea = true;
+      entry.warning = warning;
+    }
     appsDoc.applications.push(entry);
 
     writeDocument(home, 'applications', appsDoc);
@@ -378,6 +537,8 @@ export function recordApplication(home, input, { now = new Date().toISOString() 
       outcome: 'recorded',
       alreadyRecorded: false,
       jobId: resolvedJobId,
+      outOfArea,
+      warning,
       application: { ...entry },
       mcpPayload: buildMcpPayload(entry, canonicalJob),
     };

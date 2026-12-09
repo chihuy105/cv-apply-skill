@@ -10,6 +10,14 @@ export const SALARY_PERIODS = ['year', 'month', 'hour'];
 export const MIN_AGENT_BROWSER = '0.38.1';
 export const BROWSER_PATHS = ['agent-browser', 'chrome'];
 export const MAX_BOARDS = 30;
+export const EXPERIENCE_LEVELS = ['junior', 'mid', 'senior', 'lead'];
+export const SENIORITY_CUT_YEARS = Object.freeze({
+  mid: 2,
+  senior: 5,
+  lead: 8,
+});
+export const MAX_EXPERIENCE_YEARS = 80;
+export const MAX_PROFILE_TAGS = 50;
 
 const ID_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
@@ -96,6 +104,38 @@ function minSalary(value) {
   return { amount, currency, period };
 }
 
+function optionalText(value, label, max) {
+  if (value === undefined || value === null) return null;
+  return text(value, label, max);
+}
+
+function optionalTextList(value, label, maxItems, maxLength) {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) throw new UserError(`${label} must be a list.`);
+  const out = [];
+  const seen = new Set();
+  for (const item of value) {
+    const entry = text(item, `Each ${label} entry`, maxLength);
+    const key = entry.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(entry);
+    }
+  }
+  if (out.length > maxItems) throw new UserError(`${label} allows at most ${maxItems} entries.`);
+  return out;
+}
+
+export function seniorityFromYears(years) {
+  if (typeof years !== 'number' || !Number.isFinite(years) || years < 0 || years > MAX_EXPERIENCE_YEARS) {
+    throw new UserError(`yearsOfExperience must be a number between 0 and ${MAX_EXPERIENCE_YEARS}.`);
+  }
+  if (years >= SENIORITY_CUT_YEARS.lead) return 'lead';
+  if (years >= SENIORITY_CUT_YEARS.senior) return 'senior';
+  if (years >= SENIORITY_CUT_YEARS.mid) return 'mid';
+  return 'junior';
+}
+
 function findProfile(doc, id) {
   const profile = doc.profiles.find((item) => item.id === id);
   if (!profile) throw new UserError(`No search profile with id "${id}"; run profile list to see the ids.`);
@@ -110,6 +150,26 @@ export function upsertProfile(doc, input, now = new Date().toISOString()) {
   const description = text(input.description, 'description', 500);
   const cvId = text(input.cvId, 'cvId', 100);
   const cvTitle = text(input.cvTitle, 'cvTitle', 200);
+  const basedOnCvId = optionalText(input.basedOnCvId, 'basedOnCvId', 100);
+  if (basedOnCvId !== null && basedOnCvId === cvId) {
+    throw new UserError('basedOnCvId cannot be the same as cvId.');
+  }
+  const yearsOfExperience = input.yearsOfExperience === undefined || input.yearsOfExperience === null
+    ? null
+    : (() => {
+        seniorityFromYears(input.yearsOfExperience);
+        return input.yearsOfExperience;
+      })();
+  let experienceLevel = null;
+  if (input.experienceLevel !== undefined && input.experienceLevel !== null) {
+    if (typeof input.experienceLevel !== 'string' || !EXPERIENCE_LEVELS.includes(input.experienceLevel)) {
+      throw new UserError(`experienceLevel must be one of: ${EXPERIENCE_LEVELS.join(', ')}.`);
+    }
+    experienceLevel = input.experienceLevel;
+  } else if (yearsOfExperience !== null) {
+    experienceLevel = seniorityFromYears(yearsOfExperience);
+  }
+  const tags = optionalTextList(input.tags, 'tags', MAX_PROFILE_TAGS, 100);
   const search = input.search === undefined || input.search === null ? {} : input.search;
   if (typeof search !== 'object' || Array.isArray(search)) throw new UserError('search must be an object.');
   const postedWithin = search.postedWithin === undefined || search.postedWithin === null ? 'week' : search.postedWithin;
@@ -123,6 +183,10 @@ export function upsertProfile(doc, input, now = new Date().toISOString()) {
     description,
     cvId,
     cvTitle,
+    basedOnCvId,
+    yearsOfExperience,
+    experienceLevel,
+    tags,
     search: {
       keywords: textList(search.keywords, 'search.keywords', 10, 100),
       locations: locationList(search.locations),
@@ -348,6 +412,9 @@ export function buildStatus({ home, config, profiles, agentBrowserVersion, brows
       name: profile.name,
       cvId: profile.cvId,
       cvTitle: profile.cvTitle,
+      basedOnCvId: profile.basedOnCvId ?? null,
+      yearsOfExperience: profile.yearsOfExperience ?? null,
+      experienceLevel: profile.experienceLevel ?? null,
       pdf: { autoGenerate: profile.pdf.autoGenerate, ownPdf: profile.pdf.ownPdf, ready },
     };
   });

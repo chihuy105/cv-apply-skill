@@ -30,7 +30,8 @@ import { VN_SOURCE_TERMS, applyFallback, finishCheckWindow, openCheckWindow, pla
 import { checkChromeSession, chromeScript, ingestChromeRun, planChromeRun, validateReadEntry } from './lib/chrome.mjs';
 import { addManualJob } from './lib/manual.mjs';
 import { parseSearchUrl } from './lib/search-url.mjs';
-import { listApplications, listJobs, markApplicationSynced, recordApplication, updateApplication } from './lib/applications.mjs';
+import { listApplications, listJobs, markApplicationSynced, recordApplication, selectJobs, unselectJobs, updateApplication } from './lib/applications.mjs';
+import { decideCvForJob, matchCvTags } from './lib/cv-match.mjs';
 
 const USAGE = `Usage: cv-apply <command>
   init
@@ -46,10 +47,14 @@ const USAGE = `Usage: cv-apply <command>
   discover fallback           (the skill's reading of a saved page as JSON on stdin)
   job add                     (one job as JSON on stdin)
   job list [--status <s...>] [--company <q>] [--limit <n>]
+  job select <jobId>... --profile <id>
+  job unselect <jobId>...
   apply record                (one application as JSON on stdin)
   apply mark-synced <jobId> --remote-id <uuid>
   apply update                (status or notes update as JSON on stdin)
   apply list [--status <s...>] [--unsynced]
+  cv match                    (CV tags and job tags as JSON on stdin)
+  cv decide [jobId]           (job tags and optional candidates as JSON on stdin)
   cap set <n> [--accept-risk]
   profile upsert              (one profile as JSON on stdin)
   profile from-url            (one LinkedIn job search URL on stdin)
@@ -232,6 +237,16 @@ async function run(argv) {
         print(listJobs(home, { statuses: values.status ?? [], company: values.company ?? null, limit: values.limit ?? null }));
         return 0;
       }
+      if (sub === 'select' && rest.length > 0) {
+        const profiles = values.profile ?? [];
+        if (profiles.length !== 1) throw new UserError('job select needs one --profile <id>.');
+        print(selectJobs(home, rest, profiles[0]));
+        return 0;
+      }
+      if (sub === 'unselect' && rest.length > 0) {
+        print(unselectJobs(home, rest));
+        return 0;
+      }
       throw usage();
     case 'apply':
       if (sub === 'record' && rest.length === 0) {
@@ -249,6 +264,16 @@ async function run(argv) {
       }
       if (sub === 'list' && rest.length === 0) {
         print(listApplications(home, { statuses: values.status ?? [], unsynced: values.unsynced === true }));
+        return 0;
+      }
+      throw usage();
+    case 'cv':
+      if (sub === 'match' && rest.length === 0) {
+        print(matchCvTags(parseJson(readStdin(), 'The cv match input')));
+        return 0;
+      }
+      if (sub === 'decide' && rest.length <= 1) {
+        print(decideCvForJob(home, parseJson(readStdin(), 'The cv decide input'), { jobId: rest[0] ?? null }));
         return 0;
       }
       throw usage();

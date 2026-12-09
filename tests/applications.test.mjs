@@ -11,6 +11,8 @@ import {
   listJobs,
   markApplicationSynced,
   recordApplication,
+  selectJobs,
+  unselectJobs,
   updateApplication,
 } from '../scripts/lib/applications.mjs';
 import { closeUnseenJobs, createDuplicateIndex } from '../scripts/lib/dedupe.mjs';
@@ -569,4 +571,239 @@ test('dedupe.mjs preserves applied discovered and ad-hoc jobs across closeUnseen
     later,
   );
   assert.equal(adhocRepost?.id, adhoc.jobId);
+});
+
+test('selectJobs, unselectJobs, job list, and closeUnseenJobs handle area gate, atomicity, and potential status', (t) => {
+  const home = makeHome(t);
+  addMobileProfile(home);
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'cross-mobile',
+      name: 'Cross Mobile',
+      description: 'Flutter & React Native roles',
+      cvId: 'cv-cross-1',
+      cvTitle: 'Cross Mobile CV',
+      search: {
+        keywords: ['Flutter', 'React Native'],
+        locations: ['Ho Chi Minh City'],
+        workTypes: ['hybrid'],
+        seniority: ['mid-senior'],
+        postedWithin: 'week',
+      },
+    });
+  });
+
+  updateDocument(home, 'jobs', (doc) => {
+    mergeJobs(
+      doc,
+      [
+        { profileId: 'mobile', card: linkedInCard({ id: '4100000001', title: 'Platform Lead' }) },
+        { profileId: 'cross-mobile', card: linkedInCard({ id: '4100000002', title: 'Backend Go Engineer' }) },
+        { profileId: 'mobile', card: linkedInCard({ id: '4100000003', title: 'Applied Flutter Engineer' }) },
+        { profileId: 'mobile', card: linkedInCard({ id: '4100000004', title: 'Closed Flutter Engineer' }) },
+      ],
+      { now: '2026-11-01T00:00:00.000Z' },
+    );
+    doc.jobs['linkedin:4100000003'].status = 'applied';
+    doc.jobs['linkedin:4100000004'].status = 'closed';
+  });
+
+  const manualFitRes = runCli(
+    home,
+    ['job', 'add'],
+    JSON.stringify({
+      title: 'Senior Flutter Architect',
+      company: 'Manual Co',
+      location: 'Remote',
+      url: 'https://careers.manual.example/jobs/1',
+    }),
+  );
+  assert.equal(manualFitRes.status, 0, manualFitRes.stderr);
+  const manualFitId = JSON.parse(manualFitRes.stdout).id;
+
+  const manualOutRes = runCli(
+    home,
+    ['job', 'add'],
+    JSON.stringify({
+      title: 'HR Manager',
+      company: 'Manual Co',
+      location: 'Remote',
+      url: 'https://careers.manual.example/jobs/2',
+    }),
+  );
+  assert.equal(manualOutRes.status, 0, manualOutRes.stderr);
+  const manualOutId = JSON.parse(manualOutRes.stdout).id;
+
+  const selProfileMatch = runCli(home, ['job', 'select', 'linkedin:4100000001', '--profile', 'mobile']);
+  assert.equal(selProfileMatch.status, 0, selProfileMatch.stderr);
+  const selOut = JSON.parse(selProfileMatch.stdout);
+  assert.equal(selOut.profileId, 'mobile');
+  assert.equal(selOut.cvId, 'cv-mobile-1');
+  assert.equal(selOut.selected[0].status, 'potential');
+  assert.equal(selOut.selected[0].selectedProfileId, 'mobile');
+
+  const selManualFit = selectJobs(home, [manualFitId], 'mobile');
+  assert.equal(selManualFit.selected[0].status, 'potential');
+  assert.equal(selManualFit.selected[0].selectedProfileId, 'mobile');
+
+  const reselect = selectJobs(home, [manualFitId], 'cross-mobile');
+  assert.equal(reselect.selected[0].status, 'potential');
+  assert.equal(reselect.selected[0].selectedProfileId, 'cross-mobile');
+
+  const outAreaCli = runCli(home, ['job', 'select', 'linkedin:4100000002', '--profile', 'mobile']);
+  assert.equal(outAreaCli.status, 2);
+  assert.equal(JSON.parse(outAreaCli.stderr).error, 'This job is outside the job areas of profile Mobile.');
+
+  const outManualCli = runCli(home, ['job', 'select', manualOutId, '--profile', 'mobile']);
+  assert.equal(outManualCli.status, 2);
+  assert.equal(JSON.parse(outManualCli.stderr).error, 'This job is outside the job areas of profile Mobile.');
+
+  assert.throws(() => selectJobs(home, ['linkedin:4100000003'], 'mobile'), UserError);
+  assert.throws(() => selectJobs(home, ['linkedin:4100000004'], 'mobile'), UserError);
+
+  const beforeMixed = readFileSync(join(home, 'jobs.json'), 'utf8');
+  assert.throws(
+    () => selectJobs(home, ['linkedin:4100000001', 'linkedin:4100000002'], 'mobile'),
+    UserError,
+  );
+  assert.throws(
+    () => selectJobs(home, ['linkedin:4100000001', 'linkedin:4100000004'], 'mobile'),
+    UserError,
+  );
+  assert.equal(readFileSync(join(home, 'jobs.json'), 'utf8'), beforeMixed);
+
+  const potentialList = runCli(home, ['job', 'list', '--status', 'potential']);
+  assert.equal(potentialList.status, 0, potentialList.stderr);
+  const potentialJobs = JSON.parse(potentialList.stdout).jobs;
+  assert.equal(potentialJobs.length, 2);
+  assert.equal(potentialJobs.find((j) => j.id === 'linkedin:4100000001').selectedProfileId, 'mobile');
+  assert.equal(potentialJobs.find((j) => j.id === manualFitId).selectedProfileId, 'cross-mobile');
+
+  const jobsDocForClose = readDocument(home, 'jobs');
+  const closed = closeUnseenJobs(jobsDocForClose.jobs, {
+    now: '2026-12-20T00:00:00.000Z',
+    source: 'linkedin',
+    profileIds: ['mobile', 'cross-mobile'],
+    appliedIds: [],
+  });
+  assert.deepEqual(closed, ['linkedin:4100000002']);
+  assert.equal(jobsDocForClose.jobs['linkedin:4100000001'].status, 'potential');
+
+  const beforeMixedUnselect = readFileSync(join(home, 'jobs.json'), 'utf8');
+  assert.throws(
+    () => unselectJobs(home, ['linkedin:4100000001', 'linkedin:4100000003']),
+    UserError,
+  );
+  assert.throws(
+    () => unselectJobs(home, ['linkedin:4100000001', 'linkedin:4100000004']),
+    UserError,
+  );
+  assert.equal(readFileSync(join(home, 'jobs.json'), 'utf8'), beforeMixedUnselect);
+
+  const unselCli = runCli(home, ['job', 'unselect', 'linkedin:4100000001', 'linkedin:4100000002']);
+  assert.equal(unselCli.status, 0, unselCli.stderr);
+  const unselOut = JSON.parse(unselCli.stdout);
+  assert.equal(unselOut.unselected[0].status, 'new');
+  assert.equal(unselOut.unselected[0].selectedProfileId, null);
+  assert.equal(unselOut.unselected[1].status, 'new');
+  assert.equal(unselOut.unselected[1].selectedProfileId, null);
+
+  const idempotentUnsel = unselectJobs(home, ['linkedin:4100000001']);
+  assert.equal(idempotentUnsel.unselected[0].status, 'new');
+  assert.equal(idempotentUnsel.unselected[0].selectedProfileId, null);
+});
+
+test('recordApplication and CLI apply record handle area checks, CV/profile precedence, and persisted warning replays', (t) => {
+  const home = makeHome(t);
+  addMobileProfile(home);
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'backend',
+      name: 'Backend',
+      description: 'Backend Go roles',
+      cvId: 'cv-backend-1',
+      cvTitle: 'Backend CV',
+      search: {
+        keywords: ['Golang', 'Distributed Systems'],
+        locations: ['Ho Chi Minh City'],
+        workTypes: ['hybrid'],
+        seniority: ['mid-senior'],
+        postedWithin: 'week',
+      },
+    });
+  });
+
+  updateDocument(home, 'jobs', (doc) => {
+    mergeJobs(
+      doc,
+      [
+        { profileId: 'mobile', card: linkedInCard({ id: '4200000001', title: 'Senior Flutter Engineer' }) },
+        { profileId: 'backend', card: linkedInCard({ id: '4200000002', title: 'Senior Golang Engineer' }) },
+        { profileId: 'mobile', card: linkedInCard({ id: '4200000003', title: 'Senior Flutter Lead' }) },
+        { profileId: 'mobile', card: linkedInCard({ id: '4200000004', title: 'Mobile Flutter Specialist' }) },
+      ],
+      { now: NOW },
+    );
+  });
+
+  const inArea = recordApplication(
+    home,
+    { jobId: 'linkedin:4200000001', profileId: 'mobile', appliedDate: '2026-12-01' },
+    { now: NOW },
+  );
+  assert.equal(inArea.outOfArea, false);
+  assert.equal(inArea.warning, null);
+
+  const outAreaCli = runCli(
+    home,
+    ['apply', 'record'],
+    JSON.stringify({ jobId: 'linkedin:4200000002', profileId: 'mobile', appliedDate: '2026-12-01' }),
+  );
+  assert.equal(outAreaCli.status, 0, outAreaCli.stderr);
+  const outArea = JSON.parse(outAreaCli.stdout);
+  assert.equal(outArea.outcome, 'recorded');
+  assert.equal(outArea.outOfArea, true);
+  assert.equal(outArea.warning, "This job is outside Mobile CV's areas.");
+  assert.equal(outArea.application.cvId, 'cv-mobile-1');
+
+  updateDocument(home, 'profiles', (doc) => {
+    const mobile = doc.profiles.find((p) => p.id === 'mobile');
+    mobile.search.keywords = ['Golang'];
+  });
+  const replayOutArea = recordApplication(
+    home,
+    { jobId: 'linkedin:4200000002', profileId: 'mobile', appliedDate: '2026-12-01' },
+    { now: '2026-12-02T00:00:00.000Z' },
+  );
+  assert.equal(replayOutArea.outcome, 'already-recorded');
+  assert.equal(replayOutArea.outOfArea, true);
+  assert.equal(replayOutArea.warning, "This job is outside Mobile CV's areas.");
+  assert.equal(listApplications(home).total, 2);
+
+  updateDocument(home, 'profiles', (doc) => {
+    const mobile = doc.profiles.find((p) => p.id === 'mobile');
+    mobile.search.keywords = ['Flutter'];
+  });
+
+  selectJobs(home, ['linkedin:4200000003', 'linkedin:4200000004'], 'mobile');
+
+  const conflictingCv = recordApplication(
+    home,
+    { jobId: 'linkedin:4200000003', cvId: 'cv-backend-1', appliedDate: '2026-12-01' },
+    { now: NOW },
+  );
+  assert.equal(conflictingCv.application.profileId, 'backend');
+  assert.equal(conflictingCv.application.cvId, 'cv-backend-1');
+  assert.equal(conflictingCv.outOfArea, true);
+  assert.equal(conflictingCv.warning, "This job is outside Backend CV's areas.");
+
+  const inherited = recordApplication(
+    home,
+    { jobId: 'linkedin:4200000004', appliedDate: '2026-12-01' },
+    { now: NOW },
+  );
+  assert.equal(inherited.application.profileId, 'mobile');
+  assert.equal(inherited.application.cvId, 'cv-mobile-1');
+  assert.equal(inherited.outOfArea, false);
+  assert.equal(inherited.warning, null);
 });
