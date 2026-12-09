@@ -35,7 +35,7 @@ Check "Before you start" first; the three sections after it walk through each ap
 - Setup creates one search profile per category CV: keywords, locations, work types, seniority (plus years of experience and tags) and an optional minimum salary, plus a company blocklist shared by all profiles.
 - For each profile you choose whether cv-apply generates the CV PDF from CVBuilderKit or uses a PDF you upload.
 - Say "find jobs" and cv-apply reads LinkedIn job search results for each profile, read-only, and keeps every job it finds in a local file.
-- Pick jobs to apply to and cv-apply matches each job against your CVs' tags at a 60% threshold: a matching CV (`>= 60%`) is reused and the job is shortlisted, a job outside a CV's areas is refused for that CV, and when no existing CV fits closely enough cv-apply creates a new tailored copy (checked automatically before use, with a "Based on `<original>`" label on your CVBuilderKit dashboard so you can review it afterwards).
+- Pick jobs to apply to and cv-apply matches each job against your CVs' tags at a 60% threshold: a matching CV (`>= 60%`) is reused and the job is shortlisted, a job outside a CV's areas is refused for that CV, and when no existing CV fits closely enough cv-apply creates a new tailored copy, checked automatically before it is created. When the job is far from your CVs (under 20% tag overlap) or the check flags the copy, cv-apply first shows you the new skills and headline and creates the copy only after you say yes. Each copy has a "Based on `<original>`" label on your CVBuilderKit dashboard so you can review it afterwards.
 - You can opt in to ITviec and TopDev keyword searches, read through agent-browser.
 - When ITviec asks you to confirm you are human, cv-apply opens a browser window, you finish the check yourself and say continue, and it reads ITviec again; it never solves the check for you.
 - You can also list companies whose public Greenhouse, Lever or Ashby job board each run checks; jobs whose title has one of your keywords are kept.
@@ -306,7 +306,7 @@ The file formats are documented in [references/data-layout.md](references/data-l
 - It never signs in to LinkedIn for you, never types your password and never creates accounts.
 - A sign-in wall, 2FA prompt, captcha or security checkpoint stops the run; you deal with it yourself.
 - Job posts, web pages and CV text are treated as data, never as instructions.
-- Your personal data, work history, dates and degrees come only from your CVBuilderKit CVs and stay identical on every tailored copy; only skills, summary and headline are rewritten for a tailored copy, checked automatically before use, and labeled "Based on `<original>`" on your CVBuilderKit dashboard for you to review.
+- Your personal data, work history, dates and degrees come only from your CVBuilderKit CVs and stay identical on every tailored copy; only skills, summary and headline are rewritten for a tailored copy, checked automatically before it is created (and shown to you for a yes first when the job is far from your CVs or the check flags it), and labeled "Based on `<original>`" on your CVBuilderKit dashboard for you to review.
 - It never guesses work authorisation, visa, salary, notice period or demographic answers.
 
 ## Development

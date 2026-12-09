@@ -3,6 +3,7 @@ import { createDuplicateIndex } from './dedupe.mjs';
 import { UserError, readDocument } from './store.mjs';
 
 export const CV_MATCH_THRESHOLD_PERCENT = 60;
+export const CV_VARIANT_CONFIRM_THRESHOLD_PERCENT = 20;
 
 const CHE_PLURALS = new Set(['caches', 'niches']);
 const PROTECTED_TOKENS = new Set(['redis', 'macos', 'status', 'analysis', 'basis', 'axis', 'thesis', 'campus']);
@@ -69,12 +70,15 @@ export function matchCvTags(input) {
   const overlapShare = jobTagCount === 0 ? 0 : matchedCount / jobTagCount;
   const overlapPercent = roundPercent(matchedCount, jobTagCount);
   const matches = jobTagCount > 0 && matchedCount * 100 >= jobTagCount * CV_MATCH_THRESHOLD_PERCENT;
+  const needsVariantConfirm = jobTagCount === 0 || matchedCount * 100 < jobTagCount * CV_VARIANT_CONFIRM_THRESHOLD_PERCENT;
   return {
     matches,
     overlapShare,
     overlapPercent,
     threshold: CV_MATCH_THRESHOLD_PERCENT / 100,
     thresholdPercent: CV_MATCH_THRESHOLD_PERCENT,
+    needsVariantConfirm,
+    variantConfirmThresholdPercent: CV_VARIANT_CONFIRM_THRESHOLD_PERCENT,
     matchedCount,
     jobTagCount,
     cvTagCount,
@@ -203,15 +207,17 @@ export function decideCvForJob(home, input, { jobId: positionalJobId = null } = 
     };
   }
 
+  const variantAction = !best || best.needsVariantConfirm ? 'needs-variant-confirm' : 'needs-variant';
   return {
-    decision: 'needs-variant',
-    action: 'needs-variant',
+    decision: variantAction,
+    action: variantAction,
     cvId: null,
     profileId: null,
     jobId: resolvedJobId,
     bestCandidate: best,
     threshold: CV_MATCH_THRESHOLD_PERCENT / 100,
     thresholdPercent: CV_MATCH_THRESHOLD_PERCENT,
+    variantConfirmThresholdPercent: CV_VARIANT_CONFIRM_THRESHOLD_PERCENT,
     candidates: ranked,
   };
 }
