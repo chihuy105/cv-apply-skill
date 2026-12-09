@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -16,7 +16,7 @@ import { writeJobDescription } from '../scripts/lib/descriptions.mjs';
 import { readJobTags } from '../scripts/lib/job-tags.mjs';
 import { mergeJobs } from '../scripts/lib/jobs.mjs';
 import { upsertProfile } from '../scripts/lib/settings.mjs';
-import { UserError, initHome, updateDocument } from '../scripts/lib/store.mjs';
+import { UserError, initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
 
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
 const NOW = '2026-12-08T10:00:00.000Z';
@@ -443,4 +443,200 @@ test('decideCvForJob and CLI cv decide rank saved jobs when jobTags is omitted',
   const cliNoIdEmpty = runCli(home, ['cv', 'decide'], '');
   assert.equal(cliNoIdEmpty.status, 2);
   assert.match(JSON.parse(cliNoIdEmpty.stderr).error, /not valid JSON/);
+});
+
+test('cv decide saves its result on the saved job', (t) => {
+  const home = makeHome(t);
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'mobile',
+      name: 'Mobile',
+      description: 'Mobile apps',
+      cvId: 'cv-mobile',
+      cvTitle: 'Mobile CV',
+      tags: ['Flutter', 'Dart'],
+      search: { keywords: ['Flutter'], locations: ['Remote'], workTypes: ['remote'], seniority: ['mid-senior'] },
+    });
+  });
+
+  updateDocument(home, 'jobs', (doc) => {
+    mergeJobs(
+      doc,
+      [
+        {
+          profileId: 'mobile',
+          card: {
+            id: '500001',
+            source: 'linkedin',
+            url: 'https://www.linkedin.com/jobs/view/500001/',
+            title: 'Senior Go Engineer',
+            company: 'Acme',
+            location: 'Remote',
+            workType: 'remote',
+            postedAt: '2026-12-08',
+            easyApply: true,
+          },
+        },
+        {
+          profileId: 'mobile',
+          card: {
+            id: '500002',
+            source: 'linkedin',
+            url: 'https://www.linkedin.com/jobs/view/500002/',
+            title: 'Platform Engineer',
+            company: 'Beta',
+            location: 'Remote',
+            workType: 'remote',
+            postedAt: '2026-12-08',
+            easyApply: true,
+          },
+        },
+        {
+          profileId: 'mobile',
+          card: {
+            id: '500003',
+            source: 'linkedin',
+            url: 'https://www.linkedin.com/jobs/view/500003/',
+            title: 'Backend Engineer',
+            company: 'Gamma',
+            location: 'Remote',
+            workType: 'remote',
+            postedAt: '2026-12-08',
+            easyApply: true,
+          },
+        },
+      ],
+      { now: NOW },
+    );
+    doc.jobs['linkedin:500001'].alternates.push({
+      id: 'greenhouse:9001',
+      url: 'https://job-boards.greenhouse.io/acme/jobs/9001',
+      firstSeenAt: NOW,
+      lastSeenAt: NOW,
+    });
+    writeJobDescription(
+      home,
+      doc.jobs['linkedin:500002'],
+      'Requirements\n- Go and PostgreSQL\n- Kubernetes',
+      { source: 'board-api', now: NOW },
+    );
+  });
+
+  const savedUse = decideCvForJob(
+    home,
+    {
+      jobTags: ['Go', 'Kafka'],
+      candidates: [{ cvId: 'cv-a', profileId: 'p-a', tags: ['Go', 'Kafka'] }],
+    },
+    { jobId: 'linkedin:500001', now: NOW },
+  );
+  assert.equal(savedUse.saved, true);
+  assert.deepEqual(readDocument(home, 'jobs').jobs['linkedin:500001'].cvDecision, {
+    action: 'use',
+    cvId: 'cv-a',
+    profileId: 'p-a',
+    overlapPercent: 100,
+    jobTags: savedUse.jobTags,
+    jobTagSource: 'input',
+    jobTitle: 'Senior Go Engineer',
+    descriptionSha256: null,
+    decidedAt: NOW,
+  });
+
+  const savedVariant = decideCvForJob(
+    home,
+    {
+      jobTags: ['Go', 'Kafka', 'Redis', 'Docker'],
+      candidates: [{ cvId: 'cv-a', profileId: 'p-a', tags: ['Go'] }],
+    },
+    { jobId: 'linkedin:500001', now: NOW },
+  );
+  assert.equal(savedVariant.saved, true);
+  assert.equal(savedVariant.action, 'needs-variant');
+  assert.deepEqual(readDocument(home, 'jobs').jobs['linkedin:500001'].cvDecision, {
+    action: 'needs-variant',
+    cvId: null,
+    profileId: null,
+    overlapPercent: 25,
+    jobTags: savedVariant.jobTags,
+    jobTagSource: 'input',
+    jobTitle: 'Senior Go Engineer',
+    descriptionSha256: null,
+    decidedAt: NOW,
+  });
+
+  const savedNoCandidates = decideCvForJob(
+    home,
+    { jobTags: ['Go'], candidates: [] },
+    { jobId: 'linkedin:500001', now: NOW },
+  );
+  assert.equal(savedNoCandidates.saved, true);
+  assert.equal(savedNoCandidates.action, 'needs-variant-confirm');
+  assert.deepEqual(readDocument(home, 'jobs').jobs['linkedin:500001'].cvDecision, {
+    action: 'needs-variant-confirm',
+    cvId: null,
+    profileId: null,
+    overlapPercent: null,
+    jobTags: savedNoCandidates.jobTags,
+    jobTagSource: 'input',
+    jobTitle: 'Senior Go Engineer',
+    descriptionSha256: null,
+    decidedAt: NOW,
+  });
+
+  const viaAlternate = decideCvForJob(
+    home,
+    {
+      jobTags: ['Flutter', 'Dart'],
+      candidates: [{ cvId: 'cv-mobile', profileId: 'mobile', tags: ['Flutter', 'Dart'] }],
+    },
+    { jobId: 'greenhouse:9001', now: NOW },
+  );
+  assert.equal(viaAlternate.saved, true);
+  assert.equal(viaAlternate.jobId, 'linkedin:500001');
+  const jobsAfterAlternate = readDocument(home, 'jobs').jobs;
+  assert.equal(jobsAfterAlternate['linkedin:500001'].cvDecision.cvId, 'cv-mobile');
+  assert.equal(Object.hasOwn(jobsAfterAlternate, 'greenhouse:9001'), false);
+
+  const withDescription = decideCvForJob(
+    home,
+    { candidates: [{ cvId: 'cv-a', profileId: 'p-a', tags: ['go', 'postgresql', 'kubernetes'] }] },
+    { jobId: 'linkedin:500002', now: NOW },
+  );
+  assert.equal(withDescription.saved, true);
+  const jobWithDesc = readDocument(home, 'jobs').jobs['linkedin:500002'];
+  assert.equal(jobWithDesc.cvDecision.descriptionSha256, jobWithDesc.descriptionSha256);
+  assert.ok(jobWithDesc.cvDecision.descriptionSha256);
+
+  const jobsBeforeNoId = readFileSync(join(home, 'jobs.json'), 'utf8');
+  const noJobId = decideCvForJob(home, {
+    jobTags: ['Flutter'],
+    candidates: [{ cvId: 'cv-mobile', profileId: 'mobile', tags: ['Flutter'] }],
+  });
+  assert.equal(noJobId.saved, false);
+  assert.equal(readFileSync(join(home, 'jobs.json'), 'utf8'), jobsBeforeNoId);
+
+  assert.throws(
+    () => decideCvForJob(home, { jobTags: 'Flutter' }, { jobId: 'linkedin:500003' }),
+    UserError,
+  );
+  assert.equal(Object.hasOwn(readDocument(home, 'jobs').jobs['linkedin:500003'], 'cvDecision'), false);
+
+  assert.throws(
+    () => decideCvForJob(home, { jobTags: ['Flutter'] }, { jobId: 'toString' }),
+    (err) => err instanceof UserError && /was not found/.test(err.message),
+  );
+
+  const cliSaved = runCli(
+    home,
+    ['cv', 'decide', 'linkedin:500003'],
+    JSON.stringify({ jobTags: ['Flutter', 'Dart'] }),
+  );
+  assert.equal(cliSaved.status, 0, cliSaved.stderr);
+  const cliOut = JSON.parse(cliSaved.stdout);
+  assert.equal(cliOut.saved, true);
+  assert.equal(cliOut.action, 'use');
+  const savedCliJob = readDocument(home, 'jobs').jobs['linkedin:500003'];
+  assert.equal(savedCliJob.cvDecision.action, 'use');
+  assert.equal(savedCliJob.cvDecision.cvId, 'cv-mobile');
 });

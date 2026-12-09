@@ -15,7 +15,9 @@ import {
   unselectJobs,
   updateApplication,
 } from '../scripts/lib/applications.mjs';
+import { decideCvForJob } from '../scripts/lib/cv-match.mjs';
 import { closeUnseenJobs, createDuplicateIndex } from '../scripts/lib/dedupe.mjs';
+import { writeJobDescription } from '../scripts/lib/descriptions.mjs';
 import { appliedJobIds, mergeJobs } from '../scripts/lib/jobs.mjs';
 import { upsertProfile } from '../scripts/lib/settings.mjs';
 import { UserError, initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
@@ -806,4 +808,159 @@ test('recordApplication and CLI apply record handle area checks, CV/profile prec
   assert.equal(inherited.application.cvId, 'cv-mobile-1');
   assert.equal(inherited.outOfArea, false);
   assert.equal(inherited.warning, null);
+});
+
+test('job select and apply record honour a saved cv decide result', (t) => {
+  const home = makeHome(t);
+  addMobileProfile(home);
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'other',
+      name: 'Other',
+      description: 'Other roles',
+      cvId: 'cv-other',
+      cvTitle: 'Other CV',
+      search: {
+        keywords: ['Rust'],
+        locations: ['Remote'],
+        workTypes: ['remote'],
+        seniority: ['mid-senior'],
+        postedWithin: 'week',
+      },
+    });
+  });
+
+  updateDocument(home, 'jobs', (doc) => {
+    mergeJobs(
+      doc,
+      [
+        { profileId: 'other', card: linkedInCard({ id: '4300000001', url: 'https://www.linkedin.com/jobs/view/4300000001/', company: 'Acme 1', title: 'Backend Go Engineer' }) },
+        { profileId: 'other', card: linkedInCard({ id: '4300000002', url: 'https://www.linkedin.com/jobs/view/4300000002/', company: 'Acme 2', title: 'Backend Go Engineer' }) },
+        { profileId: 'other', card: linkedInCard({ id: '4300000003', url: 'https://www.linkedin.com/jobs/view/4300000003/', company: 'Acme 3', title: 'Backend Go Engineer' }) },
+        { profileId: 'other', card: linkedInCard({ id: '4300000004', url: 'https://www.linkedin.com/jobs/view/4300000004/', company: 'Acme 4', title: 'Backend Go Engineer' }) },
+        { profileId: 'other', card: linkedInCard({ id: '4300000005', url: 'https://www.linkedin.com/jobs/view/4300000005/', company: 'Acme 5', title: 'Backend Go Engineer' }) },
+        { profileId: 'other', card: linkedInCard({ id: '4300000006', url: 'https://www.linkedin.com/jobs/view/4300000006/', company: 'Acme 6', title: 'Backend Go Engineer' }) },
+        { profileId: 'other', card: linkedInCard({ id: '4300000007', url: 'https://www.linkedin.com/jobs/view/4300000007/', company: 'Acme 7', title: 'Backend Go Engineer' }) },
+        { profileId: 'other', card: linkedInCard({ id: '4300000008', url: 'https://www.linkedin.com/jobs/view/4300000008/', company: 'Acme 8', title: 'Backend Go Engineer' }) },
+      ],
+      { now: NOW },
+    );
+  });
+
+  const expectedErr = (err) =>
+    err instanceof UserError && err.message === 'This job is outside the job areas of profile Mobile.';
+
+  assert.throws(() => selectJobs(home, ['linkedin:4300000001'], 'mobile'), expectedErr);
+
+  decideCvForJob(
+    home,
+    {
+      jobTags: ['Go', 'Kafka'],
+      candidates: [{ cvId: 'cv-mobile-1', profileId: 'mobile', tags: ['Go', 'Kafka'] }],
+    },
+    { jobId: 'linkedin:4300000001', now: NOW },
+  );
+  const selected = selectJobs(home, ['linkedin:4300000001'], 'mobile');
+  assert.equal(selected.selected[0].status, 'potential');
+  assert.equal(selected.selected[0].selectedProfileId, 'mobile');
+
+  const cliDecide = runCli(
+    home,
+    ['cv', 'decide', 'linkedin:4300000002'],
+    JSON.stringify({
+      jobTags: ['Go', 'Kafka'],
+      candidates: [{ cvId: 'cv-mobile-1', profileId: 'mobile', tags: ['Go', 'Kafka'] }],
+    }),
+  );
+  assert.equal(cliDecide.status, 0, cliDecide.stderr);
+  const cliSelect = runCli(home, ['job', 'select', 'linkedin:4300000002', '--profile', 'mobile']);
+  assert.equal(cliSelect.status, 0, cliSelect.stderr);
+  assert.equal(JSON.parse(cliSelect.stdout).selected[0].selectedProfileId, 'mobile');
+
+  decideCvForJob(
+    home,
+    {
+      jobTags: ['Go', 'Kafka'],
+      candidates: [{ cvId: 'cv-other', profileId: 'other', tags: ['Go', 'Kafka'] }],
+    },
+    { jobId: 'linkedin:4300000003', now: NOW },
+  );
+  const otherCvCli = runCli(home, ['job', 'select', 'linkedin:4300000003', '--profile', 'mobile']);
+  assert.equal(otherCvCli.status, 2);
+  assert.equal(JSON.parse(otherCvCli.stderr).error, 'This job is outside the job areas of profile Mobile.');
+
+  decideCvForJob(
+    home,
+    {
+      jobTags: ['Go', 'Kafka', 'Redis', 'Docker'],
+      candidates: [{ cvId: 'cv-mobile-1', profileId: 'mobile', tags: ['Go'] }],
+    },
+    { jobId: 'linkedin:4300000004', now: NOW },
+  );
+  assert.throws(() => selectJobs(home, ['linkedin:4300000004'], 'mobile'), expectedErr);
+
+  decideCvForJob(
+    home,
+    {
+      jobTags: ['Go', 'Kafka'],
+      candidates: [{ cvId: 'cv-mobile-1', profileId: 'mobile', tags: ['Go', 'Kafka'] }],
+    },
+    { jobId: 'linkedin:4300000005', now: NOW },
+  );
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs['linkedin:4300000005'].title = 'Staff Go Engineer';
+  });
+  assert.throws(() => selectJobs(home, ['linkedin:4300000005'], 'mobile'), expectedErr);
+
+  decideCvForJob(
+    home,
+    {
+      jobTags: ['Go', 'Kafka'],
+      candidates: [{ cvId: 'cv-mobile-1', profileId: 'mobile', tags: ['Go', 'Kafka'] }],
+    },
+    { jobId: 'linkedin:4300000006', now: NOW },
+  );
+  updateDocument(home, 'jobs', (doc) => {
+    writeJobDescription(
+      home,
+      doc.jobs['linkedin:4300000006'],
+      'Updated description\n- Go and Kafka',
+      { source: 'board-api', now: NOW },
+    );
+  });
+  assert.throws(() => selectJobs(home, ['linkedin:4300000006'], 'mobile'), expectedErr);
+
+  decideCvForJob(
+    home,
+    {
+      jobTags: ['Go', 'Kafka'],
+      candidates: [{ cvId: 'cv-mobile-1', profileId: 'mobile', tags: ['Go', 'Kafka'] }],
+    },
+    { jobId: 'linkedin:4300000007', now: NOW },
+  );
+  const recordedAccepted = recordApplication(
+    home,
+    { jobId: 'linkedin:4300000007', profileId: 'mobile', appliedDate: '2026-12-01' },
+    { now: NOW },
+  );
+  assert.equal(recordedAccepted.outOfArea, false);
+  assert.equal(recordedAccepted.warning, null);
+  assert.equal(Object.hasOwn(recordedAccepted.application, 'outOfArea'), false);
+
+  decideCvForJob(
+    home,
+    {
+      jobTags: ['Go', 'Kafka'],
+      candidates: [{ cvId: 'cv-other', profileId: 'other', tags: ['Go', 'Kafka'] }],
+    },
+    { jobId: 'linkedin:4300000008', now: NOW },
+  );
+  const recordedWarned = recordApplication(
+    home,
+    { jobId: 'linkedin:4300000008', profileId: 'mobile', appliedDate: '2026-12-01' },
+    { now: NOW },
+  );
+  assert.equal(recordedWarned.outOfArea, true);
+  assert.equal(recordedWarned.warning, "This job is outside Mobile CV's areas.");
+  assert.equal(recordedWarned.application.outOfArea, true);
 });

@@ -303,6 +303,21 @@ test('buildStatus computes missing checklist items and readiness', () => {
   });
   assert.equal(ready.configured, true);
   assert.deepEqual(ready.missing, []);
+  assert.equal(Object.hasOwn(initial, 'scoring'), false);
+  assert.equal(Object.hasOwn(ready, 'scoring'), false);
+
+  const legacyStatus = buildStatus({
+    home,
+    config: {
+      ...defaultDocument('config'),
+      scoring: { autoSubmitMin: 75, potentialMin: 50 },
+    },
+    profiles,
+    agentBrowserVersion: null,
+    browserProfileExists: false,
+    fileExists: () => false,
+  });
+  assert.equal(Object.hasOwn(legacyStatus, 'scoring'), false);
 });
 
 test('buildStatus on the Claude in Chrome path needs no agent-browser or dedicated profile', () => {
