@@ -199,7 +199,7 @@ function readGreenhouseQuestion(form, raw, block) {
   const [field] = fields;
   if (field.type === 'input_hidden') return undefined;
   if (!names[0]) return skip(form, null, label, required, 'has no field name');
-  const description = clipped(toText(typeof question.description === 'string' ? question.description : ''), MAX_DESCRIPTION);
+  const description = clipped(toText(decodeEntities(typeof question.description === 'string' ? question.description : '')), MAX_DESCRIPTION);
   if (field.type === 'input_text' || field.type === 'textarea') {
     return addField(form, { fieldKey: names[0], label, description, required, kind: 'text', multiline: field.type === 'textarea', options: [], block });
   }
