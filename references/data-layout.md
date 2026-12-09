@@ -15,7 +15,7 @@ Only the CLI writes the JSON files: it takes the `.lock` folder for each change 
       applications.json   local mirror of applied jobs (written by apply record/mark-synced/update; synced to CVBuilderKit)
       questions.json      the application question bank
       runs/               one summary per run: <UTC timestamp>.json and .md
-      pdfs/               <profile id>.pdf, own or generated CV PDFs
+      pdfs/               <profile id>.pdf, the user's own CV PDFs; auto/<CV id>.pdf and auto/<CV id>.json, generated CV PDFs and what each was made from
       descriptions/       <source>_<sourceId>.txt, job descriptions saved from company job boards or pasted when adding a job by hand
       forms/              <source>_<sourceId>.json, a job's application form as apply questions last read it
       browser-profile/    the dedicated agent-browser profile with the LinkedIn session; never share it
@@ -91,7 +91,7 @@ A change that breaks a format raises the version and ships a migration.
 - `search.seniority`: any of `internship`, `entry`, `associate`, `mid-senior`, `director`, `executive` (LinkedIn experience levels); empty means any.
 - `search.postedWithin`: `day`, `week` or `month`.
 - `search.minSalary`: null, or a positive `amount`, a 3-letter ISO `currency` and a `period` of `year`, `month` or `hour`.
-- `pdf.autoGenerate`: true means cv-apply renders the CV through CVBuilderKit when it applies; false means it uploads `pdf.ownPdf`, a path relative to the data folder.
+- `pdf.autoGenerate`: true means cv-apply uses the PDF that `pdf generate` made from the CVBuilderKit CV, saved as `pdfs/auto/<cvId>.pdf` next to `pdfs/auto/<cvId>.json` (`cvId`, `cvUpdatedAt` from list_cvs, `generatedAt`, `sha256`, `bytes`, `pages`) and reused while the CV's `updatedAt` is unchanged; false means it uploads `pdf.ownPdf`, a path relative to the data folder.
 
 ## jobs.json
 

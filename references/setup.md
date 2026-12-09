@@ -250,10 +250,22 @@ Run `<cv-apply> source on itviec` and `<cv-apply> source on topdev` for the site
 
 ## Step 9: CV PDF per profile
 
-For each profile ask whether cv-apply should generate the PDF from the CVBuilderKit CV when it applies (each generated PDF counts as one download in the user's daily CVBuilderKit download limit), or use a PDF the user already has.
+For each profile ask whether cv-apply should generate the PDF from the CVBuilderKit CV, or use a PDF the user already has.
+Each new generated PDF counts as one download in the user's daily CVBuilderKit download limit; a PDF already made for the same version of that CV is reused without a download.
+Generating needs agent-browser (step 4) on both browser paths, and the confirmed applicant details, because cv-apply checks the applicant's name on the first page.
 
 - Generate: `<cv-apply> pdf auto <id>`.
 - Own PDF: ask for the file path, then `<cv-apply> pdf own <id> "<path>"`; the file is copied into the data folder.
+
+### Generate the PDF
+
+Do this before every application with a pdf auto profile, and when the user asks to make or refresh that profile's PDF:
+
+1. Call `list_cvs` and take the `updatedAt` of the profile's CV (its `cvId` is in `<cv-apply> profile list`).
+2. Run `<cv-apply> pdf generate <id>` with `{"cvUpdatedAt": "<updatedAt>"}` on stdin. `cached: true` means the saved PDF already matches that version of the CV: stop here, no download is used.
+3. Only when it answers `needsPrintLink: true`, call `get_cv_print_link` with that `cvId` (this uses one download) and, within 5 minutes, run `<cv-apply> pdf generate <id>` again with `{"cvUpdatedAt": "<updatedAt>", "url": "<the url it returned>"}` on stdin, for example through a quoted heredoc.
+4. The print link opens the CV without sign-in until it expires, so it goes only on stdin: never in a command argument, a reply to the user, a file or a log.
+5. On success tell the user the PDF was made and how many pages it has. On exit 2, tell the user in plain words what failed and never retry by yourself, because each new link uses another download; offer `<cv-apply> pdf own <id> "<path>"` with the PDF downloaded from cvbuilderkit.com instead.
 
 ## Step 10: Finish
 

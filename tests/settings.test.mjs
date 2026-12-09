@@ -801,7 +801,7 @@ test('upsertProfile validates, preserves, and invalidates tailored copy review',
   assert.equal(dropped.review, null);
 });
 
-test('buildStatus treats pdf auto as unavailable and reports apply section with cap ceiling, pending, and lock', () => {
+test('buildStatus treats pdf auto as a made choice and reports apply section with cap ceiling, pending, and lock', () => {
   const config = defaultDocument('config');
   config.autoSubmit.dailyCap = 25;
   recordConnector(config, '2', '2026-12-01T09:00:00.000Z');
@@ -832,15 +832,46 @@ test('buildStatus treats pdf auto as unavailable and reports apply section with 
     timeZone: 'UTC',
   });
 
-  assert.equal(status.configured, false);
-  assert.ok(status.missing.includes('pdf:mobile'));
-  assert.equal(status.profiles[0].pdf.ready, false);
-  assert.equal(status.profiles[0].pdf.autoAvailable, false);
+  assert.equal(status.configured, true);
+  assert.equal(status.missing.includes('pdf:mobile'), false);
+  assert.equal(status.profiles[0].pdf.ready, true);
+  assert.equal(status.profiles[0].pdf.autoAvailable, true);
+  assert.equal(status.profiles[0].pdf.generated, null);
   assert.equal(status.apply.cap.dailyCap, 25);
   assert.equal(status.apply.cap.effectiveCap, 10);
   assert.equal(status.apply.cap.ceilingApplied, true);
   assert.equal(status.apply.cap.usedToday, 1);
   assert.equal(status.apply.pending, 1);
   assert.deepEqual(status.apply.lock, lock);
-  assert.equal(status.apply.generatedPdfs, false);
+  assert.equal(status.apply.generatedPdfs, true);
+});
+
+test('buildStatus on Chrome path reports pdf auto as unavailable without adding agent-browser to missing and exposes generated metadata', () => {
+  const config = defaultDocument('config');
+  recordConnector(config, '2', '2026-12-01T09:00:00.000Z');
+
+  const profiles = defaultDocument('profiles');
+  const profile = upsertProfile(profiles, validProfile(), '2026-12-01T09:00:00.000Z');
+  profile.pdf = { autoGenerate: true, ownPdf: null };
+
+  const status = buildStatus({
+    home: '/tmp/cv-apply-home',
+    config,
+    profiles,
+    agentBrowserVersion: null,
+    browserProfileExists: false,
+    fileExists: () => false,
+    browser: 'chrome',
+    generatedPdf: (cvId) => ({
+      file: `pdfs/auto/${cvId}.pdf`,
+      pages: 1,
+      generated: { cvId, cvUpdatedAt: '2026-12-01T10:00:00.000Z', generatedAt: '2026-12-01T10:05:00.000Z' },
+    }),
+    now: '2026-12-01T10:00:00.000Z',
+    timeZone: 'UTC',
+  });
+
+  assert.ok(!status.missing.includes('agent-browser'));
+  assert.equal(status.profiles[0].pdf.autoAvailable, false);
+  assert.equal(status.profiles[0].pdf.generated.cvUpdatedAt, '2026-12-01T10:00:00.000Z');
 });

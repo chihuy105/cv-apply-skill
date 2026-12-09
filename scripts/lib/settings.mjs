@@ -569,11 +569,11 @@ function applyStatus({ config, pending, applications, applyLock, now, timeZone }
     pending: pendingList.length,
     lock: applyLock,
     applicant: applicant ? { confirmedAt: applicant.confirmedAt, cvId: applicant.cvId } : null,
-    generatedPdfs: false,
+    generatedPdfs: true,
   };
 }
 
-export function buildStatus({ home, config, profiles, agentBrowserVersion, browserProfileExists, fileExists, browser = 'agent-browser', pending = null, applications = null, applyLock = null, now = new Date().toISOString(), timeZone = systemTimeZone() }) {
+export function buildStatus({ home, config, profiles, agentBrowserVersion, browserProfileExists, fileExists, browser = 'agent-browser', pending = null, applications = null, applyLock = null, generatedPdf = () => null, now = new Date().toISOString(), timeZone = systemTimeZone() }) {
   const missing = [];
   const agentBrowser = {
     installed: Boolean(agentBrowserVersion),
@@ -589,8 +589,10 @@ export function buildStatus({ home, config, profiles, agentBrowserVersion, brows
   }
   if (profiles.profiles.length === 0) missing.push('search-profiles');
   const profileSummaries = profiles.profiles.map((profile) => {
-    const ready = profile.pdf.autoGenerate !== true && Boolean(profile.pdf.ownPdf) && fileExists(profile.pdf.ownPdf);
+    const auto = profile.pdf.autoGenerate === true;
+    const ready = auto || (Boolean(profile.pdf.ownPdf) && fileExists(profile.pdf.ownPdf));
     if (!ready) missing.push(`pdf:${profile.id}`);
+    const generated = auto ? generatedPdf(profile.cvId) : null;
     return {
       id: profile.id,
       name: profile.name,
@@ -599,7 +601,13 @@ export function buildStatus({ home, config, profiles, agentBrowserVersion, brows
       basedOnCvId: profile.basedOnCvId ?? null,
       yearsOfExperience: profile.yearsOfExperience ?? null,
       experienceLevel: profile.experienceLevel ?? null,
-      pdf: { autoGenerate: profile.pdf.autoGenerate, ownPdf: profile.pdf.ownPdf, ready, autoAvailable: false },
+      pdf: {
+        autoGenerate: profile.pdf.autoGenerate,
+        ownPdf: profile.pdf.ownPdf,
+        ready,
+        autoAvailable: agentBrowser.supported,
+        generated: generated ? { file: generated.file, pages: generated.pages, cvUpdatedAt: generated.generated.cvUpdatedAt, generatedAt: generated.generated.generatedAt } : null,
+      },
     };
   });
   return {

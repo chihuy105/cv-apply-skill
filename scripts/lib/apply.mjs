@@ -6,6 +6,7 @@ import { APPLY_SOURCES, SUBMITTED_MODES, allowance, localDateOf, noteSubmit, not
 import { CV_MATCH_THRESHOLD_PERCENT } from './cv-match.mjs';
 import { createDuplicateIndex, normalizeText } from './dedupe.mjs';
 import { jobKey } from './jobs.mjs';
+import { readGeneratedPdf } from './pdf.mjs';
 import { requireJobId, resolveForm } from './questions.mjs';
 import { applicantOf, applySettings, companyKey, listApplySources } from './settings.mjs';
 import { SOURCES, identifyJobUrl } from './sources.mjs';
@@ -104,7 +105,9 @@ function takenKeys(jobsDoc, appsDoc, pendingDoc) {
 export function pdfInfo(home, profile) {
   if (!profile) return { ok: false, reason: 'Select a search profile first.' };
   if (profile.pdf?.autoGenerate === true) {
-    return { ok: false, reason: `This search profile is set to pdf auto, and cv-apply cannot generate CV PDFs yet; set the CV PDF with pdf own ${profile.id} <path>.` };
+    const generated = readGeneratedPdf(home, profile.cvId);
+    if (!generated) return { ok: false, reason: `This search profile is set to pdf auto and has no generated CV PDF yet; run pdf generate ${profile.id} first.` };
+    return { ok: true, pdf: generated };
   }
   const expected = `pdfs/${profile.id}.pdf`;
   if (profile.pdf?.ownPdf !== expected) {

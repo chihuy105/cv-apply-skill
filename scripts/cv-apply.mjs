@@ -41,6 +41,7 @@ import { decideCvForJob, matchCvTags } from './lib/cv-match.mjs';
 import { readJobTags } from './lib/job-tags.mjs';
 import { applyQuestions } from './lib/forms.mjs';
 import { answerQuestion, forgetQuestion, listQuestions } from './lib/questions.mjs';
+import { generatePdf, readGeneratedPdf } from './lib/pdf.mjs';
 
 const USAGE = `Usage: cv-apply <command>
   init
@@ -86,6 +87,7 @@ const USAGE = `Usage: cv-apply <command>
   profile list
   pdf auto <profileId>
   pdf own <profileId> <path>
+  pdf generate <profileId>   (cvUpdatedAt and, when asked for, the print link url as JSON on stdin)
   blocklist add <company>...
   blocklist remove <company>...
   blocklist list
@@ -188,6 +190,7 @@ async function run(argv) {
           pending: readOptionalDocument(home, 'pending'),
           applications: readOptionalDocument(home, 'applications'),
           applyLock: readApplyLock(home),
+          generatedPdf: (cvId) => readGeneratedPdf(home, cvId),
         }),
       });
       return 0;
@@ -421,7 +424,18 @@ async function run(argv) {
     case 'pdf':
       if (sub === 'auto' && rest.length === 1) {
         const profile = updateDocument(home, 'profiles', (doc) => useAutoPdf(doc, rest[0]));
-        print({ ...profile, pdfAutoAvailable: false, note: 'cv-apply cannot generate CV PDFs yet; until it can, applying needs your own PDF, set with pdf own <profileId> <path>.' });
+        print({ ...profile, note: `Before applying with this search profile, run pdf generate ${profile.id} so cv-apply makes or reuses its CV PDF.` });
+        return 0;
+      }
+      if (sub === 'generate' && rest.length === 1) {
+        const raw = process.stdin.isTTY ? '' : readStdin();
+        print(await generatePdf({
+          home,
+          profileId: rest[0],
+          input: parseJson(raw.trim() ? raw : '{}', 'The pdf generate input'),
+          agentBrowserVersion: agentBrowserVersion(),
+          browserFactory: ({ session, profileDir }) => createAgentBrowser({ bin: process.env.CV_APPLY_AGENT_BROWSER || 'agent-browser', session, profileDir, quiet: true }),
+        }));
         return 0;
       }
       if (sub === 'own' && rest.length === 2) {
