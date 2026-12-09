@@ -1,6 +1,6 @@
 ---
 name: cv-apply
-description: Find LinkedIn, ITviec and TopDev jobs, match jobs to your CVBuilderKit CVs by tags, create tailored CV copies for other job categories, shortlist jobs, track applied jobs on CVBuilderKit and, in later releases, auto-apply. Use when the user asks to set up cv-apply or job hunting with CVBuilderKit, to find or discover new jobs for their search profiles, to pick or shortlist jobs to apply to, to match a job to a CV or make a tailored CV copy for another kind of job, to add one job by hand from a link or a pasted job description, to mark a job applied or view and update their applied jobs, to change a cv-apply search profile, the daily auto-submit cap, the company blocklist, the company job boards discovery also reads or a category's CV PDF choice, or to check cv-apply status.
+description: Find LinkedIn, ITviec and TopDev jobs, match jobs to your CVBuilderKit CVs by tags, create tailored CV copies for other job categories, shortlist jobs, track applied jobs on CVBuilderKit and, in later releases, auto-apply. Use when the user asks to set up cv-apply or job hunting with CVBuilderKit, to find or discover new jobs for their search profiles, to pick or shortlist jobs to apply to, to match a job to a CV or make a tailored CV copy for another kind of job, to add one job by hand from a link or a pasted job description, to mark a job applied or view and update their applied jobs, to list a Greenhouse or Lever job's application questions or save, list or forget their answers to them, to change a cv-apply search profile, the daily auto-submit cap, the company blocklist, the company job boards discovery also reads or a category's CV PDF choice, or to check cv-apply status.
 ---
 
 # cv-apply
@@ -88,6 +88,10 @@ Exit 1 is an unexpected error, or a discovery run in which a source failed: show
 | `apply mark-synced <jobId> --remote-id <uuid>` | Saves the CVBuilderKit application id and sync timestamp on a local applications.json entry. |
 | `apply update` | Updates status, notes, cvId or appliedDate on a local applications.json entry by jobId or remoteId (JSON on stdin). |
 | `apply list [--status <s...>] [--unsynced]` | Lists local applications from applications.json, optionally filtered by status or limited to unsynced entries. |
+| `apply questions <jobId>` | Reads the application form of a saved Greenhouse or Lever job without a browser (Greenhouse's public job API, Lever's apply page), saves it locally, and lists every question with the saved answer cv-apply may reuse or why it must be asked; sends nothing and never signs in. |
+| `question list [--job <jobId>]` | Lists the saved answers in the question bank, or with `--job` the questions of that job's saved form and their answer state. |
+| `question answer` | Saves the user's answer to one question of a saved form, read as JSON on stdin (`questionId`, `jobId`, `value`, optional `scope`); cv-apply sets the category, sensitivity and how far the answer is reused. |
+| `question forget <questionId> [--job <jobId>]` | Deletes a saved question with all its answers, or with `--job` only the answers given for that job. |
 
 ## What to do
 
@@ -100,5 +104,6 @@ Exit 1 is an unexpected error, or a discovery run in which a source failed: show
 - "Make a CV for another kind of job", "tailor my CV for ..." or creating a CV copy for a category or job: read `<skill folder>/references/cv-variants.md` and follow it.
 - "I applied to ...", "mark that job applied" or a job link the user just applied to: read `<skill folder>/references/applications.md` and follow "Mark a job applied".
 - "Show my applied jobs", updating an application's status or notes, or syncing unsynced local applications: read `<skill folder>/references/applications.md` and follow "View or update applied jobs" or "Sync unsynced local applications".
+- "What does this job's application ask", answering a job's application questions, or changing or deleting a saved answer: read `<skill folder>/references/applications.md`, section "Answer application questions", and follow it.
 - Before any later step that needs CVBuilderKit or LinkedIn, re-check everything in `verifyEachRun` (setup steps 1 and 5), because stored timestamps survive a revoked connector or expired cookies.
 - Folder layout and file formats: `<skill folder>/references/data-layout.md`.

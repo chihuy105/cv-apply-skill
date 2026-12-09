@@ -118,14 +118,15 @@ function failureText(err, timeoutMs) {
   return `network error: ${err instanceof Error ? err.message : String(err)}`;
 }
 
-export async function fetchCapped(fetchImpl, url, { maxBytes, timeoutMs, redirect = 'manual' }) {
+export async function fetchCapped(fetchImpl, url, { maxBytes, timeoutMs, redirect = 'manual', accept = 'application/json, text/plain;q=0.9' }) {
   try {
-    const response = await fetchImpl(url, { headers: { 'user-agent': USER_AGENT, accept: 'application/json, text/plain;q=0.9' }, redirect, signal: AbortSignal.timeout(timeoutMs) });
+    const response = await fetchImpl(url, { headers: { 'user-agent': USER_AGENT, accept }, redirect, signal: AbortSignal.timeout(timeoutMs) });
     if (!response.ok) {
+      const location = response.headers?.get?.('location') ?? null;
       try {
         await response.body?.cancel();
       } catch {}
-      return { status: response.status, text: null };
+      return { status: response.status, text: null, location };
     }
     const chunks = [];
     let size = 0;

@@ -33,6 +33,8 @@ import { forgetDescription, showJob } from './lib/descriptions.mjs';
 import { parseSearchUrl } from './lib/search-url.mjs';
 import { listApplications, listJobs, markApplicationSynced, recordApplication, selectJobs, unselectJobs, updateApplication } from './lib/applications.mjs';
 import { decideCvForJob, matchCvTags } from './lib/cv-match.mjs';
+import { applyQuestions } from './lib/forms.mjs';
+import { answerQuestion, forgetQuestion, listQuestions } from './lib/questions.mjs';
 
 const USAGE = `Usage: cv-apply <command>
   init
@@ -56,6 +58,10 @@ const USAGE = `Usage: cv-apply <command>
   apply mark-synced <jobId> --remote-id <uuid>
   apply update                (status or notes update as JSON on stdin)
   apply list [--status <s...>] [--unsynced]
+  apply questions <jobId>     (reads a Greenhouse or Lever job's application form; sends nothing)
+  question list [--job <jobId>]
+  question answer             (one answer as JSON on stdin)
+  question forget <questionId> [--job <jobId>]
   cv match                    (CV tags and job tags as JSON on stdin)
   cv decide [jobId]           (job tags and optional candidates as JSON on stdin)
   cap set <n> [--accept-risk]
@@ -129,6 +135,7 @@ async function run(argv) {
       limit: { type: 'string' },
       'remote-id': { type: 'string' },
       unsynced: { type: 'boolean' },
+      job: { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     },
   });
@@ -275,6 +282,24 @@ async function run(argv) {
       }
       if (sub === 'list' && rest.length === 0) {
         print(listApplications(home, { statuses: values.status ?? [], unsynced: values.unsynced === true }));
+        return 0;
+      }
+      if (sub === 'questions' && rest.length === 1) {
+        print(await applyQuestions(home, rest[0]));
+        return 0;
+      }
+      throw usage();
+    case 'question':
+      if (sub === 'list' && rest.length === 0) {
+        print(listQuestions(home, { jobId: values.job ?? null }));
+        return 0;
+      }
+      if (sub === 'answer' && rest.length === 0) {
+        print(answerQuestion(home, parseJson(readStdin(), 'The answer input')));
+        return 0;
+      }
+      if (sub === 'forget' && rest.length === 1) {
+        print(forgetQuestion(home, rest[0], { jobId: values.job ?? null }));
         return 0;
       }
       throw usage();

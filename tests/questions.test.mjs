@@ -1,0 +1,611 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { allowedApplyUrl, applyQuestions, fetchForm, formTarget, parseGreenhouseForm, parseLeverForm } from '../scripts/lib/forms.mjs';
+import { parseManualJob } from '../scripts/lib/manual.mjs';
+import { answerQuestion, classifyField, currencyKey, forgetQuestion, listQuestions, questionIdFor, regionKey, resolveForm, saveForm } from '../scripts/lib/questions.mjs';
+import { UserError, initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
+
+const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
+const greenhouseFixture = readFileSync(new URL('./fixtures/greenhouse-questions.json', import.meta.url), 'utf8');
+const leverFixture = readFileSync(new URL('./fixtures/lever-apply.html', import.meta.url), 'utf8');
+const NOW = '2026-12-09T10:00:00.000Z';
+
+const UUID_A = '6ed76ce8-4156-4b60-b120-403538bd66cd';
+const UUID_B = '11111111-2222-4333-8444-555555555555';
+const UUID_C = '22222222-3333-4444-8555-666666666666';
+const UUID_D = '33333333-4444-4555-8666-777777777777';
+const UUID_E = '44444444-5555-4666-8777-888888888888';
+const UUID_F = '55555555-6666-4777-8888-999999999999';
+const UUID_G = '66666666-7777-4888-8999-aaaaaaaaaaaa';
+
+const JOB_A = `lever:${UUID_A}`;
+const JOB_B = `lever:${UUID_B}`;
+const JOB_C = `lever:${UUID_C}`;
+const JOB_D = `lever:${UUID_D}`;
+const JOB_E = `lever:${UUID_E}`;
+const JOB_F = `lever:${UUID_F}`;
+const JOB_G = `lever:${UUID_G}`;
+
+function makeHome(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'cv-apply-questions-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const home = join(dir, 'home');
+  initHome(home);
+  return home;
+}
+
+function stubFetch(routes) {
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push({ url, init });
+    const route = routes[url];
+    if (route instanceof Error) throw route;
+    if (!route) return new Response('missing', { status: 599 });
+    return new Response(route.body ?? null, { status: route.status ?? 200, headers: route.headers ?? {} });
+  };
+  return { fetchImpl, calls };
+}
+
+function addLeverJob(home, uuid, location) {
+  const id = `lever:${uuid}`;
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[id] = {
+      id,
+      source: 'lever',
+      sourceId: uuid,
+      url: `https://jobs.lever.co/ExampleCorp/${uuid}`,
+      title: 'Backend Engineer',
+      company: 'Example Corp',
+      location,
+      status: 'new',
+    };
+  });
+  return id;
+}
+
+function saveHandMadeForm(home, jobId, { label, kind, multiline = false, options = [], block = null }) {
+  const field = {
+    questionId: questionIdFor(label),
+    fieldKey: 'q1',
+    label,
+    description: '',
+    required: true,
+    kind,
+    multiline,
+    options,
+    block,
+  };
+  saveForm(home, jobId, {
+    source: 'lever',
+    formUrl: null,
+    readFrom: null,
+    fetchedAt: NOW,
+    fields: [field],
+    standard: [],
+    onScreenOnly: [],
+  });
+  return field.questionId;
+}
+
+function runCli(home, args, input = undefined) {
+  return spawnSync(process.execPath, [cliPath, ...args], {
+    env: { ...process.env, CV_APPLY_HOME: home },
+    input,
+    encoding: 'utf8',
+  });
+}
+
+test('A: classifyField categorizes and sets scopes and sensitivity', () => {
+  const cases = [
+    ['Will you now or in the future require sponsorship for a visa to remain in your current location?', 'single-choice', false, null, { category: 'work-authorisation', scopes: ['region', 'never'], sensitive: true }],
+    ['Are you legally authorized to work in the country for which you are applying?', 'yes-no', false, null, { category: 'work-authorisation', scopes: ['region', 'never'], sensitive: true }],
+    ['Are you a Singapore citizen?', 'yes-no', false, null, { category: 'work-authorisation' }],
+    ['Are you subject to any employment agreements and/or post-employment restrictions with your current employer or a past employer?', 'yes-no', false, null, { category: 'legal', scopes: ['never'], sensitive: true }],
+    ['Have you previously worked at or consulted for GitLab?', 'yes-no', false, null, { category: 'employer', scopes: ['never'], sensitive: false }],
+    ['Language Skill(s) (Check all that apply)', 'multi-choice', false, null, { category: 'other', scopes: ['never'], sensitive: false }],
+    ['What is your age?', 'text', false, null, { category: 'eeo', scopes: ['never', 'global'], sensitive: true }],
+    ['VeteranStatus', 'single-choice', false, 'eeoc', { category: 'eeo', scopes: ['never', 'global'], sensitive: true }],
+    ['Race', 'single-choice', false, 'eeoc', { category: 'eeo' }],
+    ['I acknowledge receipt of the Candidate Privacy Notice', 'checkbox', false, null, { category: 'legal' }],
+    ['I agree to the Terms of Use on our website', 'checkbox', false, null, { category: 'legal' }],
+    ['Do you legally agree to arbitration?', 'yes-no', false, null, { category: 'legal' }],
+    ['What is your notice period?', 'text', false, null, { category: 'notice', scopes: ['global', 'never'], sensitive: true }],
+    ['LinkedIn Profile', 'text', false, null, { category: 'link', scopes: ['global', 'never'], sensitive: false }],
+    ['Did you hear about us on LinkedIn?', 'yes-no', false, null, { category: 'other', scopes: ['never'] }],
+    ['How many years of experience do you have with Python?', 'text', false, null, { category: 'years', scopes: ['global', 'never'], kind: 'number', unit: 'years' }],
+    ['How many years of experience do you have with Python?', 'text', true, null, { category: 'years', scopes: ['never'], kind: 'text', unit: null }],
+    ['What are your salary expectations (USD per year)?', 'text', false, null, { category: 'salary', scopes: ['currency', 'never'], sensitive: true }],
+    ['Please explain your visa situation', 'text', true, null, { category: 'work-authorisation', scopes: ['never'], sensitive: true }],
+    ['Name Pronunciation | How do you pronounce your name?', 'text', false, null, { category: 'other', scopes: ['never'] }],
+    ['Would you be willing to relocate?', 'yes-no', false, null, { category: 'relocation', scopes: ['never'], sensitive: false }],
+    ['Have you ever been convicted of a criminal offence?', 'yes-no', false, null, { category: 'background', scopes: ['never'], sensitive: true }],
+  ];
+  for (const [label, kind, multiline, block, expected] of cases) {
+    const actual = classifyField({ label, kind, multiline, block });
+    for (const [key, value] of Object.entries(expected)) {
+      assert.deepEqual(actual[key], value, `${label} (${key})`);
+    }
+  }
+});
+
+test('B: regionKey extracts single concrete place and rejects lists or umbrella areas', () => {
+  assert.equal(regionKey('Remote, Canada; Remote, Poland; Remote, United Kingdom'), null);
+  assert.equal(regionKey('Canada (Remote)'), 'canada');
+  assert.equal(regionKey('Remote'), null);
+  assert.equal(regionKey('Remote - EMEA'), null);
+  assert.equal(regionKey('Europe'), null);
+  assert.equal(regionKey('Hanoi, Vietnam'), 'hanoi vietnam');
+  assert.equal(regionKey('London or Berlin'), null);
+  assert.equal(regionKey('On-site - Berlin, Germany'), 'berlin germany');
+  assert.equal(regionKey(null), null);
+});
+
+test('C: currencyKey extracts unambiguous currency and period', () => {
+  assert.equal(currencyKey('Expected salary (USD per year)'), 'USD/year');
+  assert.equal(currencyKey('Expected monthly salary in €'), 'EUR/month');
+  assert.equal(currencyKey('What are your salary expectations?'), null);
+  assert.equal(currencyKey('Salary in USD or EUR per year'), null);
+});
+
+test('D: questionIdFor normalizes wording and hashes to q- plus 12 hex chars', () => {
+  const id = questionIdFor('Are you  legally authorised?');
+  assert.equal(id, questionIdFor('are you legally authorised'));
+  assert.match(id, /^q-[0-9a-f]{12}$/);
+});
+
+test('E: parseGreenhouseForm maps fields, standard, onScreenOnly and compliance', () => {
+  const parsed = parseGreenhouseForm(greenhouseFixture);
+  assert.deepEqual(
+    parsed.fields.map((f) => f.label),
+    [
+      'LinkedIn Profile',
+      'Are you subject to any employment agreements and/or post-employment restrictions with your current employer or a past employer?',
+      'Will you now or in the future require sponsorship for a visa to remain in your current location?',
+      'Have you previously worked at or consulted for Example Corp?',
+      'What is your current country of residence?',
+      'Why do you want to join Example Corp?',
+      'How many years of experience do you have with Python?',
+      'Which languages do you speak?',
+      'I certify that the information I submit is accurate',
+      'VeteranStatus',
+    ],
+  );
+  assert.deepEqual(
+    parsed.standard.map((f) => f.fieldKey),
+    ['first_name', 'last_name', 'email', 'phone', 'resume,resume_text', 'cover_letter,cover_letter_text', 'question_1009'],
+  );
+  assert.equal(parsed.standard.find((f) => f.fieldKey === 'resume,resume_text').kind, 'file');
+  assert.deepEqual(
+    parsed.onScreenOnly.map((f) => f.label),
+    ['Preferred contact time', 'Data retention'],
+  );
+
+  const visa = parsed.fields.find((f) => f.fieldKey === 'question_1003');
+  assert.equal(visa.kind, 'single-choice');
+  assert.deepEqual(visa.options, ['No', 'Yes, EU Blue Card', 'Yes, but not one of the visas listed here']);
+
+  const agreements = parsed.fields.find((f) => f.fieldKey === 'question_1002');
+  assert.equal(agreements.kind, 'yes-no');
+
+  const whyJoin = parsed.fields.find((f) => f.fieldKey === 'question_1006');
+  assert.equal(whyJoin.multiline, true);
+  assert.equal(whyJoin.description, 'A few sentences are enough.');
+
+  const languages = parsed.fields.find((f) => f.fieldKey === 'question_1008');
+  assert.equal(languages.kind, 'multi-choice');
+
+  const certify = parsed.fields.find((f) => f.fieldKey === 'question_1011');
+  assert.equal(certify.kind, 'checkbox');
+  assert.deepEqual(certify.options, ['I certify']);
+
+  const veteran = parsed.fields.find((f) => f.fieldKey === 'veteran_status');
+  assert.equal(veteran.block, 'eeoc');
+
+  for (const field of parsed.fields) {
+    assert.match(field.questionId, /^q-[0-9a-f]{12}$/);
+  }
+
+  assert.throws(() => parseGreenhouseForm('not json'), UserError);
+  assert.throws(() => parseGreenhouseForm('{}'), UserError);
+});
+
+test('F: parseLeverForm maps standard, urls, cards and skips unsafe shapes', () => {
+  const parsed = parseLeverForm(leverFixture);
+  assert.deepEqual(
+    parsed.standard.map((f) => f.fieldKey),
+    ['resume', 'name', 'email', 'phone', 'location', 'org', 'comments'],
+  );
+  assert.equal(parsed.standard.find((f) => f.fieldKey === 'name').required, true);
+  assert.equal(parsed.standard.find((f) => f.fieldKey === 'email').required, true);
+  assert.equal(parsed.standard.find((f) => f.fieldKey === 'location').required, true);
+  assert.equal(parsed.standard.find((f) => f.fieldKey === 'phone').required, false);
+
+  assert.deepEqual(
+    parsed.fields.map((f) => f.label),
+    [
+      'LinkedIn URL',
+      'GitHub URL',
+      'Are you legally authorized to work in the country for which you are applying?',
+      'Will you now or in the future require sponsorship for employment visa status (e.g., H-1B, etc.)?',
+      'Language Skill(s) (Check all that apply)',
+      'Preferred Name | What would you like us to call you?',
+      'How did you hear about this opportunity?',
+      'Why do you want to work at Example Corp?',
+      'As part of our interview process, we may use AI notetakers. Please see our candidate privacy policy. Do you opt in?',
+    ],
+  );
+
+  const authorized = parsed.fields.find((f) => f.label.startsWith('Are you legally authorized'));
+  assert.equal(authorized.fieldKey, 'cards[1c719ca9-5069-4afe-9e82-39ca420e0edb][field0]');
+  assert.equal(authorized.kind, 'yes-no');
+
+  const notetaker = parsed.fields.find((f) => f.label.includes('AI notetakers'));
+  assert.equal(notetaker.fieldKey, 'cards[a69a985a-eae9-4c14-90fb-b5a4b891523e][field5]');
+
+  const language = parsed.fields.find((f) => f.label.startsWith('Language Skill'));
+  assert.equal(language.kind, 'multi-choice');
+  assert.equal(language.options.length, 3);
+
+  const hear = parsed.fields.find((f) => f.label.startsWith('How did you hear'));
+  assert.equal(hear.kind, 'single-choice');
+  assert.equal(hear.description, 'Pick the main one.');
+
+  const why = parsed.fields.find((f) => f.label.startsWith('Why do you want'));
+  assert.equal(why.multiline, true);
+
+  assert.deepEqual(
+    parsed.onScreenOnly.map((f) => f.fieldKey),
+    ['cards[a69a985a-eae9-4c14-90fb-b5a4b891523e][field4]', 'eeo[gender]'],
+  );
+  const serialized = JSON.stringify(parsed);
+  assert.equal(serialized.includes('fromScript'), false);
+  assert.equal(serialized.includes('commentedOut'), false);
+
+  assert.throws(() => parseLeverForm('<html><body>This job is closed</body></html>'), UserError);
+
+  const encodeValue = (obj) => JSON.stringify(obj).replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+  const options501 = Array.from({ length: 501 }, (_, i) => ({ text: `Option ${i + 1}` }));
+  const cardMany = {
+    text: 'Card',
+    type: 'posting',
+    fields: [{ type: 'dropdown', text: 'Pick one', description: '', required: true, options: options501 }],
+  };
+  const manyHtml = `<form><input name="name" required><input name="email" required><input type="hidden" name="cards[11111111-2222-4333-8444-555555555555][baseTemplate]" value="${encodeValue(cardMany)}"></form>`;
+  const manyParsed = parseLeverForm(manyHtml);
+  assert.equal(manyParsed.fields.length, 0);
+  assert.match(manyParsed.onScreenOnly[0].reason, /more than the 500/);
+
+  const cardDup1 = { text: 'C1', type: 'posting', fields: [{ type: 'text', text: 'Anything else?', description: '', required: false }] };
+  const cardDup2 = { text: 'C2', type: 'posting', fields: [{ type: 'text', text: 'Anything else?', description: '', required: false }] };
+  const dupHtml = `<form><input name="name" required><input name="email" required><input type="hidden" name="cards[11111111-2222-4333-8444-555555555555][baseTemplate]" value="${encodeValue(cardDup1)}"><input type="hidden" name="cards[22222222-3333-4444-8555-666666666666][baseTemplate]" value="${encodeValue(cardDup2)}"></form>`;
+  const dupParsed = parseLeverForm(dupHtml);
+  assert.equal(dupParsed.fields.length, 0);
+  assert.equal(dupParsed.onScreenOnly.length, 2);
+  for (const item of dupParsed.onScreenOnly) {
+    assert.equal(item.reason, 'has the same wording as another question on this form');
+  }
+});
+
+test('G: formTarget and allowedApplyUrl enforce supported sources and safe URLs', () => {
+  assert.throws(() => formTarget({ source: 'greenhouse', sourceId: 'eu-123', board: 'acme' }), /EU job boards/);
+  assert.throws(() => formTarget({ source: 'greenhouse', sourceId: '123', board: null }), /board name/);
+  assert.throws(() => formTarget({ source: 'linkedin', sourceId: '4012345678' }), /only for Greenhouse and Lever/);
+  assert.throws(() => formTarget({ source: 'manual', sourceId: 'abc' }), UserError);
+
+  const ghManual = parseManualJob({
+    url: 'https://job-boards.greenhouse.io/ExampleCorp/jobs/4012345',
+    title: 'Backend Engineer',
+    company: 'Example Corp',
+  });
+  assert.equal(
+    formTarget({ ...ghManual.card, sourceId: ghManual.card.id }).url,
+    'https://boards-api.greenhouse.io/v1/boards/examplecorp/jobs/4012345?questions=true',
+  );
+
+  const leverManual = parseManualJob({
+    url: 'https://jobs.lever.co/ExampleCorp/6ED76CE8-4156-4B60-B120-403538BD66CD/apply',
+    title: 'Backend Engineer',
+    company: 'Example Corp',
+  });
+  assert.equal(leverManual.card.source, 'lever');
+  const leverTarget = formTarget({ ...leverManual.card, sourceId: leverManual.card.id });
+  assert.equal(leverTarget.url, 'https://jobs.lever.co/ExampleCorp/6ed76ce8-4156-4b60-b120-403538bd66cd/apply');
+  assert.equal(leverTarget.pageUrl, 'https://jobs.lever.co/ExampleCorp/6ed76ce8-4156-4b60-b120-403538bd66cd');
+
+  assert.equal(allowedApplyUrl('http://jobs.lever.co/x'), null);
+  assert.equal(allowedApplyUrl('https://user:pw@jobs.lever.co/x'), null);
+  assert.equal(allowedApplyUrl('https://jobs.lever.co:8443/x'), null);
+  assert.equal(allowedApplyUrl('https://evil.example/x'), null);
+  assert.equal(allowedApplyUrl('not a url'), null);
+  assert.ok(allowedApplyUrl('https://jobs.lever.co/x') instanceof URL);
+});
+
+test('H: fetchForm checks robots, handles redirects safely and turns failures into UserError', async () => {
+  const leverTarget = {
+    source: 'lever',
+    url: `https://jobs.lever.co/ExampleCorp/${UUID_A}/apply`,
+    pageUrl: `https://jobs.lever.co/ExampleCorp/${UUID_A}`,
+  };
+  const leverRobots = 'https://jobs.lever.co/robots.txt';
+  const leverEuRobots = 'https://jobs.eu.lever.co/robots.txt';
+  const leverEuUrl = `https://jobs.eu.lever.co/ExampleCorp/${UUID_A}/apply`;
+
+  {
+    const { fetchImpl, calls } = stubFetch({
+      [leverRobots]: { status: 404 },
+      [leverTarget.url]: { status: 200, body: leverFixture },
+    });
+    const res = await fetchForm(leverTarget, { fetchImpl });
+    assert.equal(res.text, leverFixture);
+    const formCall = calls.find((c) => c.url === leverTarget.url);
+    assert.equal(formCall.init.redirect, 'manual');
+    assert.equal(formCall.init.headers.accept, 'text/html,application/xhtml+xml;q=0.9');
+    assert.equal('cookie' in formCall.init.headers, false);
+  }
+
+  {
+    const { fetchImpl, calls } = stubFetch({
+      [leverRobots]: { status: 404 },
+      [leverTarget.url]: { status: 302, headers: { location: leverEuUrl } },
+      [leverEuRobots]: { status: 404 },
+      [leverEuUrl]: { status: 200, body: leverFixture },
+    });
+    const res = await fetchForm(leverTarget, { fetchImpl });
+    assert.equal(res.url, leverEuUrl);
+    assert.ok(calls.some((c) => c.url === leverRobots));
+    assert.ok(calls.some((c) => c.url === leverEuRobots));
+  }
+
+  {
+    const { fetchImpl, calls } = stubFetch({
+      [leverRobots]: { status: 404 },
+      [leverTarget.url]: { status: 302, headers: { location: 'https://evil.example/x' } },
+    });
+    await assert.rejects(() => fetchForm(leverTarget, { fetchImpl }), (err) => err instanceof UserError && /not one of the job sites/.test(err.message));
+    assert.equal(calls.some((c) => c.url.includes('evil.example')), false);
+  }
+
+  {
+    const { fetchImpl } = stubFetch({
+      [leverRobots]: { status: 404 },
+      [leverTarget.url]: { status: 302, headers: { location: `http://jobs.lever.co/ExampleCorp/${UUID_A}/apply` } },
+    });
+    await assert.rejects(() => fetchForm(leverTarget, { fetchImpl }), UserError);
+  }
+
+  {
+    const { fetchImpl } = stubFetch({
+      [leverRobots]: { status: 404 },
+      'https://jobs.lever.co/a': { status: 302, headers: { location: '/b' } },
+      'https://jobs.lever.co/b': { status: 302, headers: { location: '/c' } },
+      'https://jobs.lever.co/c': { status: 302, headers: { location: '/d' } },
+      'https://jobs.lever.co/d': { status: 302, headers: { location: '/e' } },
+    });
+    await assert.rejects(() => fetchForm({ source: 'lever', url: 'https://jobs.lever.co/a', pageUrl: null }, { fetchImpl }), /redirected more than 3 times/);
+  }
+
+  {
+    const { fetchImpl } = stubFetch({
+      [leverRobots]: { status: 404 },
+      [leverTarget.url]: { status: 404 },
+    });
+    await assert.rejects(() => fetchForm(leverTarget, { fetchImpl }), /may be closed/);
+  }
+
+  {
+    const { fetchImpl, calls } = stubFetch({
+      [leverRobots]: { status: 200, body: 'User-agent: *\nDisallow: /\n' },
+      [leverTarget.url]: { status: 200, body: leverFixture },
+    });
+    await assert.rejects(() => fetchForm(leverTarget, { fetchImpl }), /robots.txt does not allow/);
+    assert.equal(calls.some((c) => c.url === leverTarget.url), false);
+  }
+
+  {
+    const { fetchImpl } = stubFetch({
+      [leverRobots]: { status: 404 },
+      [leverTarget.url]: new TypeError('fetch failed'),
+    });
+    await assert.rejects(
+      () => fetchForm(leverTarget, { fetchImpl }),
+      (err) => err instanceof UserError && err.message.includes('Lever could not be read: network error'),
+    );
+  }
+
+  {
+    const { fetchImpl } = stubFetch({
+      [leverRobots]: { status: 500 },
+    });
+    await assert.rejects(() => fetchForm(leverTarget, { fetchImpl }), /robots.txt could not be read/);
+  }
+
+  {
+    const ghTarget = formTarget({ source: 'greenhouse', sourceId: '4012345', board: 'examplecorp', url: null });
+    const { fetchImpl, calls } = stubFetch({
+      'https://boards-api.greenhouse.io/robots.txt': { status: 200, body: 'User-agent: *\nDisallow: /embed/\n' },
+      [ghTarget.url]: { status: 200, body: greenhouseFixture },
+    });
+    await fetchForm(ghTarget, { fetchImpl });
+    const apiCall = calls.find((c) => c.url === ghTarget.url);
+    assert.equal(apiCall.init.headers.accept, 'application/json');
+  }
+});
+
+test('I: question bank scoping, validation, drift detection and forgetting', (t) => {
+  const home = makeHome(t);
+  addLeverJob(home, UUID_A, 'Canada (Remote)');
+  addLeverJob(home, UUID_B, 'Canada');
+  addLeverJob(home, UUID_C, 'Poland');
+  addLeverJob(home, UUID_D, 'Remote, Canada; Remote, Poland');
+
+  const parsed = parseLeverForm(leverFixture);
+  for (const id of [JOB_A, JOB_B, JOB_C, JOB_D]) {
+    saveForm(home, id, { source: 'lever', formUrl: null, readFrom: null, fetchedAt: NOW, ...parsed });
+  }
+
+  const initial = resolveForm(home, JOB_A);
+  assert.equal(initial.counts.questions, 9);
+  assert.equal(initial.counts.saved, 0);
+  assert.equal(initial.counts.toAsk, 9);
+  assert.equal(initial.counts.onScreenOnly, 2);
+  assert.equal(initial.standard.length, 7);
+  for (const q of initial.questions) {
+    assert.equal(q.answer.state, 'ask');
+    assert.equal(q.answer.reason, 'no-answer');
+  }
+
+  const authorizedField = initial.questions.find((q) => q.label.startsWith('Are you legally authorized'));
+  const authorizedId = authorizedField.questionId;
+  const authSaved = answerQuestion(home, { questionId: authorizedId, jobId: JOB_A, value: 'Yes' }, { now: NOW });
+  assert.equal(authSaved.saved.scope, 'region');
+  assert.equal(authSaved.saved.region, 'canada');
+  assert.ok(authSaved.reuse.includes('"canada"'));
+
+  const bAuth = resolveForm(home, JOB_B).questions.find((q) => q.questionId === authorizedId);
+  assert.equal(bAuth.answer.state, 'saved');
+  assert.equal(bAuth.answer.value, 'Yes');
+  assert.equal(bAuth.answer.givenFor, JOB_A);
+
+  const cAuth = resolveForm(home, JOB_C).questions.find((q) => q.questionId === authorizedId);
+  assert.equal(cAuth.answer.state, 'ask');
+  assert.equal(cAuth.answer.reason, 'region-differs');
+
+  const dAuth = resolveForm(home, JOB_D).questions.find((q) => q.questionId === authorizedId);
+  assert.equal(dAuth.answer.state, 'ask');
+  assert.equal(dAuth.answer.reason, 'region-unknown');
+
+  const dSaved = answerQuestion(home, { questionId: authorizedId, jobId: JOB_D, value: 'No' }, { now: NOW });
+  assert.ok(dSaved.reuse.startsWith('Used only for lever:33333333'));
+  assert.equal(resolveForm(home, JOB_C).questions.find((q) => q.questionId === authorizedId).answer.state, 'ask');
+
+  assert.throws(() => answerQuestion(home, { questionId: authorizedId, jobId: JOB_A, value: 'Yes', scope: 'global' }), /not allowed/);
+  assert.throws(() => answerQuestion(home, { questionId: authorizedId, jobId: JOB_A, value: 'Yes', sensitive: false }), /not accepted/);
+  assert.throws(() => answerQuestion(home, { questionId: authorizedId, jobId: JOB_A, value: 'Yes', category: 'other' }), /not accepted/);
+
+  const notetakerId = initial.questions.find((q) => q.label.includes('AI notetakers')).questionId;
+  const noteSaved = answerQuestion(home, { questionId: notetakerId, jobId: JOB_A, value: 'Yes, I consent' }, { now: NOW });
+  assert.equal(noteSaved.saved.scope, 'never');
+  assert.equal(resolveForm(home, JOB_B).questions.find((q) => q.questionId === notetakerId).answer.state, 'ask');
+  assert.equal(resolveForm(home, JOB_B).questions.find((q) => q.questionId === notetakerId).answer.reason, 'job-only');
+  assert.equal(resolveForm(home, JOB_A).questions.find((q) => q.questionId === notetakerId).answer.state, 'saved');
+
+  const hearId = initial.questions.find((q) => q.label.startsWith('How did you hear')).questionId;
+  assert.throws(() => answerQuestion(home, { questionId: hearId, jobId: JOB_A, value: 'Maybe' }), /exactly one of the form's options/);
+
+  const langId = initial.questions.find((q) => q.label.startsWith('Language Skill')).questionId;
+  assert.throws(() => answerQuestion(home, { questionId: langId, jobId: JOB_A, value: ['English (ENG)', 'English (ENG)'] }), UserError);
+  const langSaved = answerQuestion(home, { questionId: langId, jobId: JOB_A, value: ['English (ENG)'] }, { now: NOW });
+  assert.deepEqual(langSaved.saved.value, ['English (ENG)']);
+
+  answerQuestion(home, { questionId: authorizedId, jobId: JOB_A, value: 'No' }, { now: NOW });
+  const authEntry = listQuestions(home).find((q) => q.id === authorizedId);
+  assert.equal(authEntry.answers.filter((a) => a.region === 'canada').length, 1);
+
+  addLeverJob(home, UUID_E, 'Canada');
+  addLeverJob(home, UUID_F, 'Poland');
+  addLeverJob(home, UUID_G, 'Remote');
+
+  const noticeId = saveHandMadeForm(home, JOB_E, { label: 'What is your notice period?', kind: 'single-choice', options: ['2 weeks', '1 month'] });
+  saveHandMadeForm(home, JOB_F, { label: 'What is your notice period?', kind: 'single-choice', options: ['1 month', '2 months'] });
+  saveHandMadeForm(home, JOB_G, { label: 'What is your notice period?', kind: 'single-choice', options: ['One month', 'Two months'] });
+  answerQuestion(home, { questionId: noticeId, jobId: JOB_E, value: '1 month' }, { now: NOW });
+  assert.equal(resolveForm(home, JOB_F).questions[0].answer.state, 'saved');
+  const gNotice = resolveForm(home, JOB_G).questions[0];
+  assert.equal(gNotice.answer.state, 'ask');
+  assert.equal(gNotice.answer.reason, 'options-changed');
+
+  const vetId = saveHandMadeForm(home, JOB_E, { label: 'VeteranStatus', kind: 'single-choice', block: 'eeoc', options: ['I am not a protected veteran', "I don't wish to answer"] });
+  saveHandMadeForm(home, JOB_F, { label: 'VeteranStatus', kind: 'single-choice', block: 'eeoc', options: ['I am not a protected veteran', "I don't wish to answer"] });
+  const vetDefault = answerQuestion(home, { questionId: vetId, jobId: JOB_E, value: 'I am not a protected veteran' }, { now: NOW });
+  assert.equal(vetDefault.saved.scope, 'never');
+  assert.equal(resolveForm(home, JOB_F).questions[0].answer.state, 'ask');
+  assert.equal(resolveForm(home, JOB_F).questions[0].answer.reason, 'job-only');
+  answerQuestion(home, { questionId: vetId, jobId: JOB_E, value: 'I am not a protected veteran', scope: 'global' }, { now: NOW });
+  assert.equal(resolveForm(home, JOB_F).questions[0].answer.state, 'saved');
+
+  const certId = saveHandMadeForm(home, JOB_E, { label: 'I certify that the information I submit is accurate', kind: 'checkbox', options: ['I certify'] });
+  saveHandMadeForm(home, JOB_F, { label: 'I certify that the information I submit is accurate', kind: 'checkbox', options: ['I certify and agree'] });
+  assert.throws(() => answerQuestion(home, { questionId: certId, jobId: JOB_E, value: 'yes' }), UserError);
+  const certSaved = answerQuestion(home, { questionId: certId, jobId: JOB_E, value: true }, { now: NOW });
+  assert.equal(certSaved.saved.value, true);
+  assert.equal(resolveForm(home, JOB_F).questions[0].answer.state, 'ask');
+  assert.equal(resolveForm(home, JOB_F).questions[0].answer.reason, 'options-changed');
+
+  const yearsId = saveHandMadeForm(home, JOB_E, { label: 'How many years of experience do you have with Python?', kind: 'text', options: [] });
+  const yearsSaved = answerQuestion(home, { questionId: yearsId, jobId: JOB_E, value: '6' }, { now: NOW });
+  assert.equal(yearsSaved.saved.value, 6);
+  assert.equal(yearsSaved.saved.kind, 'number');
+  assert.throws(() => answerQuestion(home, { questionId: yearsId, jobId: JOB_E, value: 'six' }), UserError);
+
+  const freshHome = makeHome(t);
+  addLeverJob(freshHome, UUID_B, 'Canada');
+  assert.throws(() => answerQuestion(freshHome, { questionId: authorizedId, jobId: JOB_B, value: 'Yes' }), /run apply questions/);
+
+  const forgotA = forgetQuestion(home, authorizedId, { jobId: JOB_A });
+  assert.equal(forgotA.answersRemoved, 1);
+  assert.equal(forgotA.questionRemoved, false);
+  const remainingAuth = listQuestions(home).find((q) => q.id === authorizedId);
+  assert.equal(remainingAuth.answers.length, 1);
+  assert.equal(remainingAuth.answers[0].givenFor, JOB_D);
+
+  const forgotAll = forgetQuestion(home, authorizedId);
+  assert.equal(forgotAll.questionRemoved, true);
+  assert.throws(() => forgetQuestion(home, 'q-000000000000'), UserError);
+});
+
+test('J: applyQuestions saves form with 0600 mode without touching questions.json', async (t) => {
+  const home = makeHome(t);
+  addLeverJob(home, UUID_A, 'Canada (Remote)');
+  const applyUrl = `https://jobs.lever.co/ExampleCorp/${UUID_A}/apply`;
+  const { fetchImpl } = stubFetch({
+    'https://jobs.lever.co/robots.txt': { status: 200, body: 'User-agent: *\nAllow: /\n' },
+    [applyUrl]: { status: 200, body: leverFixture },
+  });
+
+  const result = await applyQuestions(home, JOB_A, { fetchImpl, now: NOW });
+  assert.equal(result.counts.questions, 9);
+  assert.equal(result.readFrom, applyUrl);
+
+  const formFile = join(home, 'forms', `lever_${UUID_A}.json`);
+  assert.equal(statSync(formFile).mode & 0o777, 0o600);
+  assert.deepEqual(readDocument(home, 'questions').questions, []);
+
+  await assert.rejects(() => applyQuestions(home, 'lever:not-saved-0000', { fetchImpl, now: NOW }), /not in jobs.json/);
+});
+
+test('K: CLI question answer, question list --job and apply questions refusals', (t) => {
+  const home = makeHome(t);
+  addLeverJob(home, UUID_A, 'Canada (Remote)');
+  saveForm(home, JOB_A, { source: 'lever', formUrl: null, readFrom: null, fetchedAt: NOW, ...parseLeverForm(leverFixture) });
+  const authorizedId = resolveForm(home, JOB_A).questions.find((q) => q.label.startsWith('Are you legally authorized')).questionId;
+
+  const ansOk = runCli(home, ['question', 'answer'], JSON.stringify({ questionId: authorizedId, jobId: JOB_A, value: 'Yes' }));
+  assert.equal(ansOk.status, 0);
+  assert.equal(JSON.parse(ansOk.stdout).saved.scope, 'region');
+
+  const listJob = runCli(home, ['question', 'list', '--job', JOB_A]);
+  assert.equal(listJob.status, 0);
+  assert.equal(JSON.parse(listJob.stdout).counts.saved, 1);
+
+  const ansBad = runCli(home, ['question', 'answer'], JSON.stringify({ questionId: authorizedId, jobId: JOB_A, value: 'Yes', sensitive: false }));
+  assert.equal(ansBad.status, 2);
+  assert.match(JSON.parse(ansBad.stderr).error, /not accepted/);
+
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs['linkedin:4012345678'] = {
+      id: 'linkedin:4012345678',
+      source: 'linkedin',
+      sourceId: '4012345678',
+      url: 'https://www.linkedin.com/jobs/view/4012345678/',
+      location: 'Remote',
+    };
+  });
+  const liRes = runCli(home, ['apply', 'questions', 'linkedin:4012345678']);
+  assert.equal(liRes.status, 2);
+  assert.match(JSON.parse(liRes.stderr).error, /only for Greenhouse and Lever/);
+});

@@ -17,6 +17,7 @@ Only the CLI writes the JSON files: it takes the `.lock` folder for each change 
       runs/               one summary per run: <UTC timestamp>.json and .md
       pdfs/               <profile id>.pdf, own or generated CV PDFs
       descriptions/       <source>_<sourceId>.txt, job descriptions saved from company job boards or pasted when adding a job by hand
+      forms/              <source>_<sourceId>.json, a job's application form as apply questions last read it
       browser-profile/    the dedicated agent-browser profile with the LinkedIn session; never share it
 
 ## Versioning
@@ -204,27 +205,54 @@ Local mirror of applied jobs kept for offline fallback, repost deduplication and
 
 ## questions.json
 
+Written only by `question answer` and `question forget`; `apply questions` never writes it.
+
 ```json
 {
   "schemaVersion": 1,
   "questions": [
     {
-      "id": "q-work-authorisation-uk",
-      "text": "Are you authorised to work in the UK?",
-      "normalizedText": "are you authorised to work in the uk",
-      "kind": "yes-no",
+      "id": "q-58b8c6ad44e3",
+      "text": "Are you legally authorized to work in the country for which you are applying?",
+      "normalizedText": "are you legally authorized to work in the country for which you are applying",
+      "category": "work-authorisation",
       "sensitive": true,
-      "answer": null,
-      "status": "pending",
-      "firstSeenAt": "2026-11-30T00:00:00.000Z",
-      "jobIds": ["linkedin:4012345678"]
+      "answers": [
+        {
+          "value": "Yes",
+          "kind": "yes-no",
+          "options": ["Yes", "No"],
+          "scope": "region",
+          "jobId": "lever:6ed76ce8-4156-4b60-b120-403538bd66cd",
+          "region": "canada",
+          "currency": null,
+          "savedAt": "2026-12-09T10:00:00.000Z"
+        }
+      ],
+      "createdAt": "2026-12-09T10:00:00.000Z",
+      "updatedAt": "2026-12-09T10:00:00.000Z"
     }
   ]
 }
 ```
 
-- `sensitive` is true for work authorisation, visa, salary, notice period and demographic or EEO questions; cv-apply never guesses them and uses only the user's saved `answer`.
-- An unanswered question leaves its job as potential and the question as `pending`.
+- `id`: `q-` and the first 12 hex characters of a SHA-256 hash of `normalizedText` (the question text in lower case, with every run of characters other than letters and digits turned into one space), so the same wording on any form is the same question.
+- `category` and `sensitive` are kept for display only: cv-apply works them out again from the form's wording every time it reuses an answer, so editing them here changes nothing. Categories are `legal`, `background`, `employer`, `relocation`, `work-authorisation`, `salary`, `eeo`, `notice`, `years`, `link` and `other`; `sensitive` is true for legal, background, work-authorisation, salary, eeo and notice questions.
+- `answers`: at most 50 per question; when full, the oldest answer that is not `global` is dropped.
+  - `kind`: `text`, `number` (years as the unit), `yes-no`, `single-choice`, `multi-choice` or `checkbox`; `value` is text, a number, one option's exact text, a list of exact option texts, or `true`/`false` for a checkbox.
+  - `options`: the option texts of the form the answer was given on.
+  - `scope`: `never` (only for `jobId`), `region` (also for jobs whose location gives the same `region`), `currency` (also for questions whose wording names the same `currency`) or `global` (every job). cv-apply fixes which scopes a question allows: only `never` for legal, background, employer, relocation and other questions and for every multi-line text question; `region` or `never` for work authorisation; `currency` or `never` for salary; `global` or `never` for notice period, years with a skill and profile links; `never`, or `global` only when the user chooses it, for EEO questions.
+  - `region`: the job's location in lower case without work-type words such as remote or hybrid, or null when the location names no single place (several places, a wide area such as EMEA or Europe, or only "Remote"); an answer with a null region is used only for `jobId`.
+  - `currency`: `<ISO code>/<year|month|hour>` read from the question's wording, such as `USD/year`, or null when the wording names no single currency and period; an answer with a null currency is used only for `jobId`.
+  - A saved answer is reused only when the new form asks the same wording with the same kind of answer, every saved option is still on the form exactly (a checkbox needs the identical option list), its scope is still allowed, and the job, its region or its currency matches as above; an answer given for the same job wins over others.
+- At most 2000 questions; `question answer` refuses a new question when the bank is full.
+- An older file whose entries have no `answers` list is read with an empty one.
+
+## forms/
+
+`apply questions` saves each job's application form as `forms/<source>_<sourceId>.json` (folder 0700, files 0600, at most 300 files, oldest removed first) with `source`, `formUrl` (the job's page), `readFrom` (the address actually read), `fetchedAt`, `fields` (questions the bank can answer, each with `questionId`, `fieldKey`, `label`, `description`, `required`, `kind`, `multiline`, `options` and `block`), `standard` (name, contact, CV and cover-letter fields, filled from the CV later) and `onScreenOnly` (questions it cannot list, each with a `reason`).
+A form is read only from Greenhouse's public job API (`boards-api.greenhouse.io`) or a Lever apply page (`jobs.lever.co`, `jobs.eu.lever.co`), over HTTPS, after checking robots.txt, following at most 3 redirects that stay on those sites; nothing is posted and no cookie is sent.
+Questions that appear only after an earlier answer are not in the saved form.
 
 ## runs/
 
