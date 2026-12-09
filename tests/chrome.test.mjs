@@ -339,11 +339,14 @@ test('the read script reads the saved LinkedIn page like the HTML parser', { ski
     response.end(page);
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => server.close());
-  const profileDir = makeTmp(t);
+  const profileDir = mkdtempSync(join(tmpdir(), 'cv-apply-chrome-'));
   const session = `cv-apply-test-${process.pid}`;
   const launch = ['--session', session, '--json', '--profile', profileDir, '--no-webmcp'];
-  t.after(() => spawnSync('agent-browser', [...launch, 'close'], { encoding: 'utf8', timeout: 30000 }));
+  t.after(() => {
+    spawnSync('agent-browser', [...launch, 'close'], { encoding: 'utf8', timeout: 30000 });
+    server.close();
+    rmSync(profileDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
   const run = async (args, input) => {
     const child = execFileAsync('agent-browser', [...launch, ...args], { encoding: 'utf8', timeout: 120000, maxBuffer: 64 * 1024 * 1024 });
     child.child.stdin.end(input ?? '');
