@@ -16,7 +16,7 @@ Only the CLI writes the JSON files: it takes the `.lock` folder for each change 
       questions.json      the application question bank
       runs/               one summary per run: <UTC timestamp>.json and .md
       pdfs/               <profile id>.pdf, own or generated CV PDFs
-      descriptions/       <source>_<sourceId>.txt, job descriptions pasted when adding a job by hand
+      descriptions/       <source>_<sourceId>.txt, job descriptions saved from company job boards or pasted when adding a job by hand
       forms/              <source>_<sourceId>.json, a job's application form as apply questions last read it
       browser-profile/    the dedicated agent-browser profile with the LinkedIn session; never share it
 
@@ -138,7 +138,14 @@ Written by discovery and by `job add`; one entry per job, keyed `<source>:<sourc
 - `board`: only on `greenhouse`, `lever` and `ashby` jobs; the company's job board name as it appears in the link (`acme` in `jobs.lever.co/acme/<id>`), or null when the link did not name it (a company careers page with `gh_jid`), filled in when a later link names it. A job board link added by hand before cv-apply recognised these boards stays under `manual`. Jobs read from a listed board carry that board's name in lower case.
 - `profileIds`: the search profiles whose discovery runs found the job (for a company job board, the profiles whose keyword matched its title); empty for a job added by hand until discovery finds it.
 - `origin`: `"manual"` on a job added by hand that no discovery run has found yet; when discovery finds it, its title, company, location and other details are replaced with what that source shows and the field is removed. Missing means discovery found the job.
-- `descriptionFile`: the description text file, relative to the data folder, for a job whose description was pasted when adding it by hand; missing means none.
+- `descriptionFile`: the description text file, relative to the data folder, saved from a company job board or pasted when adding a job by hand; missing means none.
+- `descriptionSource`: `"board-api"` when saved from a company job board, or `"pasted"` when pasted with `job add`; a pasted or older untagged description is never overwritten by discovery.
+- `descriptionFetchedAt`: UTC timestamp when the description file was last written.
+- `descriptionSha256`: SHA-256 hex digest of the cleaned description text before any cut.
+- `descriptionTruncated`: true when a fetched description longer than 50,000 characters was cut with a marker line at the end; a pasted description longer than 50,000 characters is refused by `job add`.
+- `descriptionFailedAt`: UTC timestamp of the last failed one-by-one description read, cleared when a description is saved or forgotten.
+- `descriptionForgottenAt`: UTC timestamp set by `job forget`, keeping discovery from saving that job's description again until a new description is pasted by hand.
+- Description retention: a saved description is deleted 60 days after its job is closed (`closedAt`) or skipped (`skippedAt`, or `descriptionFetchedAt` when `skippedAt` is missing); applied jobs keep theirs. The `descriptions/` folder keeps at most 3,000 files, and when more remain the descriptions of closed and skipped jobs go first, then those of the jobs seen longest ago, never `potential` or applied ones; `.txt` files no job points to are deleted.
 - `status`: `new`, `potential`, `eligible`, `applied`, `skipped` or `closed`.
 - `selectedProfileId`: the profile id set by `job select` when `status` becomes `potential`, cleared to `null` by `job unselect`; `potential` jobs are never closed as unseen.
 - Dedupe: a job key already in the file is the same job.
