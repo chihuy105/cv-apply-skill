@@ -12,6 +12,8 @@ import {
   matchCvTags,
   normalizeTag,
 } from '../scripts/lib/cv-match.mjs';
+import { writeJobDescription } from '../scripts/lib/descriptions.mjs';
+import { readJobTags } from '../scripts/lib/job-tags.mjs';
 import { mergeJobs } from '../scripts/lib/jobs.mjs';
 import { upsertProfile } from '../scripts/lib/settings.mjs';
 import { UserError, initHome, updateDocument } from '../scripts/lib/store.mjs';
@@ -331,4 +333,114 @@ test('decideCvForJob and CLI cv match / cv decide rank candidates deterministica
   assert.match(JSON.parse(badTags.stderr).error, /must be a list of strings/);
 
   assert.throws(() => decideCvForJob(home, { jobTags: 'Flutter' }), UserError);
+});
+
+test('matchCvTags collapses aliases on both sides while returning raw job strings', () => {
+  const result = matchCvTags({
+    cvTags: ['node', 'postgres', 'k8s'],
+    jobTags: ['Node.js', 'PostgreSQL', 'Kubernetes'],
+  });
+  assert.equal(result.matchedCount, 3);
+  assert.deepEqual(result.matchedTags, ['Node.js', 'PostgreSQL', 'Kubernetes']);
+});
+
+test('decideCvForJob and CLI cv decide rank saved jobs when jobTags is omitted', (t) => {
+  const home = makeHome(t);
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'backend',
+      name: 'Backend',
+      description: 'Backend services',
+      cvId: 'cv-backend',
+      cvTitle: 'Backend CV',
+      tags: ['backend', 'go', 'postgresql', 'kubernetes'],
+      search: { keywords: ['Backend'], locations: ['Remote'], workTypes: ['remote'], seniority: ['mid-senior'] },
+    });
+  });
+
+  updateDocument(home, 'jobs', (doc) => {
+    mergeJobs(
+      doc,
+      [
+        {
+          profileId: 'backend',
+          card: {
+            id: '7001',
+            source: 'greenhouse',
+            url: 'https://job-boards.greenhouse.io/acme/jobs/7001',
+            title: 'Senior Backend Engineer (Go)',
+            company: 'Acme',
+            location: 'Remote',
+            workType: 'remote',
+            postedAt: '2026-12-08',
+            easyApply: null,
+          },
+        },
+        {
+          profileId: 'backend',
+          card: {
+            id: '7002',
+            source: 'greenhouse',
+            url: 'https://job-boards.greenhouse.io/acme/jobs/7002',
+            title: 'Staff Backend Engineer (Go)',
+            company: 'Acme',
+            location: 'Remote',
+            workType: 'remote',
+            postedAt: '2026-12-08',
+            easyApply: null,
+          },
+        },
+        {
+          profileId: 'backend',
+          card: {
+            id: '7003',
+            source: 'greenhouse',
+            url: 'https://job-boards.greenhouse.io/acme/jobs/7003',
+            title: 'Product Specialist',
+            company: 'Acme',
+            location: 'Remote',
+            workType: 'remote',
+            postedAt: '2026-12-08',
+            easyApply: null,
+          },
+        },
+      ],
+      { now: NOW },
+    );
+    writeJobDescription(
+      home,
+      doc.jobs['greenhouse:7001'],
+      'Requirements\n- Go and PostgreSQL\n- Kubernetes',
+      { source: 'board-api', now: NOW },
+    );
+  });
+
+  const candidates = [{ cvId: 'cv-backend', profileId: 'backend', cvTitle: 'Backend CV', tags: ['backend', 'go', 'postgresql', 'kubernetes'] }];
+  const withDesc = decideCvForJob(home, { candidates }, { jobId: 'greenhouse:7001' });
+  assert.equal(withDesc.jobTagSource, 'job-description');
+  assert.equal(withDesc.descriptionUsed, true);
+  assert.deepEqual(withDesc.jobTags, readJobTags(home, 'greenhouse:7001').tags);
+  assert.equal(withDesc.jobTags.length, withDesc.candidates[0].jobTagCount);
+
+  const titleOnly = decideCvForJob(home, { candidates }, { jobId: 'greenhouse:7002' });
+  assert.equal(titleOnly.jobTagSource, 'job-title');
+  assert.equal(titleOnly.descriptionUsed, false);
+  assert.deepEqual(titleOnly.jobTags, ['backend', 'go']);
+
+  const noVocabTitle = decideCvForJob(home, { candidates }, { jobId: 'greenhouse:7003' });
+  assert.equal(noVocabTitle.jobTagSource, 'job-title');
+  assert.equal(noVocabTitle.action, 'needs-variant-confirm');
+
+  assert.throws(() => decideCvForJob(home, {}), UserError);
+  assert.throws(() => decideCvForJob(home, { jobTags: 'Flutter' }), UserError);
+
+  const cliWithIdEmpty = runCli(home, ['cv', 'decide', 'greenhouse:7001'], '');
+  assert.equal(cliWithIdEmpty.status, 0, cliWithIdEmpty.stderr);
+  const parsedEmpty = JSON.parse(cliWithIdEmpty.stdout);
+  assert.equal(parsedEmpty.action, 'use');
+  assert.equal(parsedEmpty.jobTagSource, 'job-description');
+
+  const cliNoIdEmpty = runCli(home, ['cv', 'decide'], '');
+  assert.equal(cliNoIdEmpty.status, 2);
+  assert.match(JSON.parse(cliNoIdEmpty.stderr).error, /not valid JSON/);
 });

@@ -177,7 +177,7 @@ export function pruneDescriptions(home, doc, { now, appliedIds = [] }) {
   return removed;
 }
 
-function findJob(doc, jobId) {
+export function findJob(doc, jobId) {
   const id = typeof jobId === 'string' ? jobId.trim() : '';
   if (!id) throw new UserError('Give one jobId.');
   const jobs = doc.jobs && typeof doc.jobs === 'object' && !Array.isArray(doc.jobs) ? doc.jobs : null;
@@ -187,7 +187,7 @@ function findJob(doc, jobId) {
   return job;
 }
 
-function readDescription(home, job) {
+export function readDescriptionText(home, job) {
   if (typeof job.descriptionFile !== 'string' || !SAFE_FILE.test(job.descriptionFile)) return null;
   let text;
   try {
@@ -196,7 +196,11 @@ function readDescription(home, job) {
     if (err.code === 'ENOENT') return null;
     throw err;
   }
-  const cleaned = cleanDescription(text);
+  return cleanDescription(text) || null;
+}
+
+function readDescription(home, job) {
+  const cleaned = readDescriptionText(home, job);
   return cleaned ? `${OPEN_MARKER}\n${cleaned}\n${CLOSE_MARKER}` : null;
 }
 

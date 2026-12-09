@@ -1,33 +1,12 @@
-import { keywordText } from './ats.mjs';
 import { createDuplicateIndex } from './dedupe.mjs';
+import { readDescriptionText } from './descriptions.mjs';
+import { canonicalTagKey, extractJobTags, normalizeTag } from './job-tags.mjs';
 import { UserError, readDocument } from './store.mjs';
+
+export { normalizeTag };
 
 export const CV_MATCH_THRESHOLD_PERCENT = 60;
 export const CV_VARIANT_CONFIRM_THRESHOLD_PERCENT = 20;
-
-const CHE_PLURALS = new Set(['caches', 'niches']);
-const PROTECTED_TOKENS = new Set(['redis', 'macos', 'status', 'analysis', 'basis', 'axis', 'thesis', 'campus']);
-
-function singularizeToken(token) {
-  if (token.length <= 3 || PROTECTED_TOKENS.has(token)) return token;
-  if (token.endsWith('ies') && token.length > 4) return `${token.slice(0, -3)}y`;
-  if (token.endsWith('ches') && token.length > 5) {
-    return CHE_PLURALS.has(token) ? token.slice(0, -1) : token.slice(0, -2);
-  }
-  if (/(?:ss|sh|x|z)es$/.test(token) && token.length > 4) return token.slice(0, -2);
-  if (token.endsWith('s') && !/(?:ss|us|os)$/.test(token)) return token.slice(0, -1);
-  return token;
-}
-
-export function normalizeTag(tag) {
-  const cleaned = keywordText(tag);
-  if (!cleaned) return '';
-  return cleaned
-    .split(' ')
-    .filter(Boolean)
-    .map(singularizeToken)
-    .join(' ');
-}
 
 function parseTagList(value, label) {
   if (!Array.isArray(value)) throw new UserError(`${label} must be a list of strings.`);
@@ -36,7 +15,7 @@ function parseTagList(value, label) {
   for (const item of value) {
     if (typeof item !== 'string') throw new UserError(`Each ${label} entry must be a string.`);
     const trimmed = item.trim();
-    const normalized = normalizeTag(trimmed);
+    const normalized = canonicalTagKey(trimmed);
     if (!normalized) continue;
     if (!seen.has(normalized)) {
       seen.add(normalized);
@@ -169,16 +148,30 @@ export function decideCvForJob(home, input, { jobId: positionalJobId = null } = 
   const job = requestedJobId ? resolveJob(home, requestedJobId) : null;
   const resolvedJobId = job ? job.id : null;
 
-  if (!Array.isArray(input.jobTags)) {
-    throw new UserError('jobTags must be a list of strings.');
+  let jobTags;
+  let jobTagSource;
+  if (input.jobTags !== undefined) {
+    if (!Array.isArray(input.jobTags)) throw new UserError('jobTags must be a list of strings.');
+    jobTags = input.jobTags;
+    jobTagSource = 'input';
+  } else {
+    if (!job) throw new UserError('jobTags must be a list of strings, or give the jobId of a saved job so cv-apply ranks its tags.');
+    const ranked = extractJobTags({ title: job.title, description: readDescriptionText(home, job) });
+    jobTags = ranked.tags;
+    jobTagSource = ranked.descriptionUsed ? 'job-description' : 'job-title';
   }
-  const jobEntries = parseTagList(input.jobTags, 'jobTags');
+  const jobEntries = parseTagList(jobTags, 'jobTags');
+  const tagInfo = {
+    jobTags: jobEntries.map((entry) => entry.raw),
+    jobTagSource,
+    descriptionUsed: jobTagSource === 'job-description',
+  };
   const candidates = Object.prototype.hasOwnProperty.call(input, 'candidates') && input.candidates !== undefined
     ? parseCandidates(input.candidates)
     : loadProfileCandidates(home);
 
   const evaluated = candidates.map((candidate) => {
-    const score = matchCvTags({ cvTags: candidate.tags, jobTags: input.jobTags });
+    const score = matchCvTags({ cvTags: candidate.tags, jobTags });
     return {
       cvId: candidate.cvId,
       profileId: candidate.profileId,
@@ -197,6 +190,7 @@ export function decideCvForJob(home, input, { jobId: positionalJobId = null } = 
       cvId: best.cvId,
       profileId: best.profileId,
       jobId: resolvedJobId,
+      ...tagInfo,
       overlapShare: best.overlapShare,
       overlapPercent: best.overlapPercent,
       threshold: CV_MATCH_THRESHOLD_PERCENT / 100,
@@ -214,6 +208,7 @@ export function decideCvForJob(home, input, { jobId: positionalJobId = null } = 
     cvId: null,
     profileId: null,
     jobId: resolvedJobId,
+    ...tagInfo,
     bestCandidate: best,
     threshold: CV_MATCH_THRESHOLD_PERCENT / 100,
     thresholdPercent: CV_MATCH_THRESHOLD_PERCENT,
