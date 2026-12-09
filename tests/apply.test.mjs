@@ -276,6 +276,14 @@ test('prepareApply evaluates each gate failing on its own', (t) => {
     });
     plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
     assert.deepEqual(plan.gates.filter((g) => !g.ok).map((g) => g.gate), ['cv']);
+
+    updateDocument(home, 'profiles', (doc) => {
+      const profile = doc.profiles.find((p) => p.id === profileId);
+      profile.review = { verdict: 'flagged', protectedFieldsMatch: true, reviewedAt: NOW };
+    });
+    plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(plan.ready, true);
+    assert.equal(gateOf(plan, 'cv').ok, true);
   }
 
   {
@@ -685,6 +693,29 @@ test('pending lifecycle, completeSubmit, CLI confirm, removePending, and recordA
   const cfg = readDocument(home3.home, 'config');
   assert.equal(cfg.apply.linkedinOff.reason, 'verification');
   assert.equal(Object.hasOwn(cfg.apply.sources, 'linkedin'), false);
+});
+
+test('apply pending confirm and remove refuse while an apply lock is held', (t) => {
+  const { home, jobId } = setupReadyHome(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const liveNow = new Date().toISOString();
+
+  withLock(home, () => acquireApplyLock(home, jobId, liveNow));
+  const { token } = issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, now: NOW });
+  beginSubmit(home, { jobId, token, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, now: NOW, timeZone: TZ, random: () => 0 });
+
+  for (const action of ['confirm', 'remove']) {
+    const res = runCli(home, ['apply', 'pending', action, jobId]);
+    assert.equal(res.status, 2);
+    assert.match(JSON.parse(res.stderr).error, /is in progress/);
+    assert.equal(readDocument(home, 'pending').pending.length, 1);
+  }
+
+  abortApply(home, jobId, { now: new Date().toISOString() });
+  const ok = runCli(home, ['apply', 'pending', 'confirm', jobId]);
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.equal(JSON.parse(ok.stdout).outcome, 'recorded');
+  assert.equal(readDocument(home, 'pending').pending.length, 0);
 });
 
 test('apply record rejects mode or evidence on stdin', (t) => {

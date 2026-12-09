@@ -342,10 +342,12 @@ async function run(argv) {
           return 0;
         }
         if (rest.length === 2 && rest[0] === 'confirm') {
+          assertNoApplyLock(home);
           print(completeSubmit(home, { jobId: rest[1], confirmedBy: 'user' }));
           return 0;
         }
         if (rest.length === 2 && rest[0] === 'remove') {
+          assertNoApplyLock(home);
           print(removePending(home, rest[1]));
           return 0;
         }
