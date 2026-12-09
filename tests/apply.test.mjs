@@ -287,11 +287,25 @@ test('prepareApply evaluates each gate failing on its own', (t) => {
   }
 
   {
-    const { home, jobId, profileId } = setupReadyHome(t);
+    const { home, jobId, profileId, cvId } = setupReadyHome(t);
     updateDocument(home, 'profiles', (doc) => useAutoPdf(doc, profileId));
-    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    let plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
     assert.equal(plan.ready, false);
     assert.deepEqual(plan.gates.filter((g) => !g.ok).map((g) => g.gate), ['pdf']);
+    assert.match(gateOf(plan, 'pdf').reason, /pdf generate backend/);
+
+    const fixtureBuf = readFileSync(new URL('./fixtures/chrome-print.pdf', import.meta.url));
+    mkdirSync(join(home, 'pdfs/auto'), { recursive: true, mode: 0o700 });
+    writeFileSync(join(home, `pdfs/auto/${cvId}.pdf`), fixtureBuf, { mode: 0o600 });
+    writeFileSync(
+      join(home, `pdfs/auto/${cvId}.json`),
+      `${JSON.stringify({ cvId, cvUpdatedAt: '2026-12-01T10:00:00.000Z', generatedAt: NOW, sha256: sha256(fixtureBuf), bytes: fixtureBuf.length, pages: 1 }, null, 2)}\n`,
+      { mode: 0o600 },
+    );
+    plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(gateOf(plan, 'pdf').ok, true);
+    assert.equal(plan.pdf.file, `pdfs/auto/${cvId}.pdf`);
+    assert.equal(plan.pdf.generated.cvUpdatedAt, '2026-12-01T10:00:00.000Z');
   }
 
   {
@@ -823,7 +837,7 @@ test('no CLI command creates a pending record or token, and applicant/pdf/status
 
   const pdfAuto = runCli(home, ['pdf', 'auto', profileId]);
   assert.equal(pdfAuto.status, 0, pdfAuto.stderr);
-  assert.equal(JSON.parse(pdfAuto.stdout).pdfAutoAvailable, false);
+  assert.match(JSON.parse(pdfAuto.stdout).note, new RegExp(`pdf generate ${profileId}`));
 });
 
 test('static invariants: no child_process/fetch in apply modules, no token/submit calls in CLI', () => {
