@@ -1,9 +1,10 @@
 import { UserError, readDocument, updateDocument } from './store.mjs';
-import { WORK_TYPES } from './settings.mjs';
-import { duplicateKey, normalizeText } from './dedupe.mjs';
-import { appliedJobIds, mergeJobs } from './jobs.mjs';
-import { hashId, identifyJobUrl } from './sources.mjs';
-import { MAX_DESCRIPTION, cleanDescription, pruneDescriptions, writeJobDescription } from './descriptions.mjs';
+import { WORK_TYPES, findBoard, normalizeCompanyName } from './settings.mjs';
+import { createDuplicateIndex, duplicateKey, normalizeText } from './dedupe.mjs';
+import { appliedJobIds, jobKey, mergeJobs } from './jobs.mjs';
+import { BOARD_SOURCES, hashId, identifyJobUrl } from './sources.mjs';
+import { MAX_DESCRIPTION, acceptsBoardDescription, cleanDescription, pruneDescriptions, writeJobDescription } from './descriptions.mjs';
+import { readLinkDescription } from './link-description.mjs';
 
 export { MAX_DESCRIPTION };
 const OUTCOMES = { new: 'new', 'seen-again': 'seen-again', repost: 'duplicate', blocked: 'blocked' };
@@ -48,7 +49,7 @@ export function parseManualJob(input) {
   return { card, description };
 }
 
-export function addManualJob(home, input, { now = new Date().toISOString() } = {}) {
+export function addManualJob(home, input, { now = new Date().toISOString(), fetched = null } = {}) {
   const { card, description } = parseManualJob(input);
   const config = readDocument(home, 'config');
   const appliedIds = appliedJobIds(readDocument(home, 'applications'));
@@ -60,7 +61,36 @@ export function addManualJob(home, input, { now = new Date().toISOString() } = {
     if (description !== null && !job.descriptionFile) {
       writeJobDescription(home, job, description, { source: 'pasted', now });
       pruneDescriptions(home, doc, { now, appliedIds });
+    } else if (description === null && fetched && typeof fetched.text === 'string' && !job.descriptionFile && acceptsBoardDescription(job)) {
+      writeJobDescription(home, job, fetched.text, { source: 'board-api', now });
+      pruneDescriptions(home, doc, { now, appliedIds });
     }
-    return { id: result.id, outcome: OUTCOMES[result.outcome], duplicateOf, job: { ...job } };
+    const output = { id: result.id, outcome: OUTCOMES[result.outcome], duplicateOf, job: { ...job } };
+    if (fetched && typeof fetched.note === 'string') output.descriptionNote = fetched.note;
+    return output;
   });
+}
+
+function shouldFetchLinkDescription(home, card, description) {
+  if (description !== null) return null;
+  if (!BOARD_SOURCES.includes(card.source) || typeof card.board !== 'string') return null;
+  const config = readDocument(home, 'config');
+  const board = findBoard(config, card.source, card.board);
+  if (!board) return null;
+  const companyKey = normalizeCompanyName(card.company);
+  const blocklist = Array.isArray(config.companyBlocklist) ? config.companyBlocklist : [];
+  if (companyKey && blocklist.some((item) => normalizeCompanyName(item) === companyKey)) return null;
+  const jobs = readDocument(home, 'jobs').jobs;
+  const key = jobKey(card.source, card.id);
+  const existing = (Object.hasOwn(jobs, key) ? jobs[key] : null) ?? createDuplicateIndex(jobs).alternateOf(key);
+  if (existing && (existing.descriptionFile || existing.descriptionForgottenAt)) return null;
+  return board;
+}
+
+export async function addManualJobFromInput(home, input, { now = new Date().toISOString(), fetchImpl = globalThis.fetch, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) } = {}) {
+  const { card, description } = parseManualJob(input);
+  const board = shouldFetchLinkDescription(home, card, description);
+  if (!board) return addManualJob(home, input, { now });
+  const fetched = await readLinkDescription({ card, board, fetchImpl, sleep });
+  return addManualJob(home, input, { now, fetched });
 }

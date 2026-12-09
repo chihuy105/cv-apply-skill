@@ -1,0 +1,24 @@
+{
+  "id": "ad208490-4052-4f91-a57e-433f2d1e484b",
+  "text": "iOS Engineer",
+  "categories": {
+    "commitment": "Full-time",
+    "location": "Ho Chi Minh City",
+    "team": "Mobile",
+    "allLocations": ["Ho Chi Minh City"]
+  },
+  "createdAt": 1795161600000,
+  "workplaceType": "remote",
+  "country": "VN",
+  "description": "<p>Build iOS apps.</p>",
+  "descriptionPlain": "Build iOS apps.",
+  "lists": [
+    {
+      "text": "Requirements",
+      "content": "<ul><li>Swift</li><li>UIKit</li></ul>"
+    }
+  ],
+  "additionalPlain": "Competitive benefits.",
+  "hostedUrl": "https://jobs.lever.co/tailspin/ad208490-4052-4f91-a57e-433f2d1e484b",
+  "applyUrl": "https://jobs.lever.co/tailspin/ad208490-4052-4f91-a57e-433f2d1e484b/apply"
+}

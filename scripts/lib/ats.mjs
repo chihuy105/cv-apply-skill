@@ -159,7 +159,7 @@ function workplaceOf(value) {
   return typeof value === 'string' ? WORKPLACE_VALUES[value.toLowerCase()] ?? null : null;
 }
 
-function objectOf(raw) {
+export function objectOf(raw) {
   return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
 }
 
@@ -174,7 +174,7 @@ function epochDate(ms) {
   return Number.isNaN(date.getTime()) ? null : date.toISOString().slice(0, 10);
 }
 
-function parseJson(text) {
+export function parseJson(text) {
   try {
     return JSON.parse(text);
   } catch {
@@ -182,7 +182,7 @@ function parseJson(text) {
   }
 }
 
-function jobsList(doc) {
+export function jobsList(doc) {
   if (!doc || typeof doc !== 'object' || !Array.isArray(doc.jobs)) throw new FetchError('the board response has no jobs list');
   return doc.jobs;
 }
@@ -191,7 +191,7 @@ function boardCard(source, entry, { id, url, title, location, workType, postedAt
   return { id, source, url, title, company: entry.company, location, workType, postedAt, easyApply: null, board: entry.board.toLowerCase() };
 }
 
-function leverDescription(item) {
+export function leverDescription(item) {
   const parts = [typeof item.descriptionPlain === 'string' ? item.descriptionPlain : htmlToText(item.description)];
   if (Array.isArray(item.lists)) {
     for (const list of item.lists) {
@@ -205,7 +205,7 @@ function leverDescription(item) {
   return cleanDescription(parts.map((part) => cleanDescription(part)).filter(Boolean).join('\n\n')) || null;
 }
 
-function ashbyDescription(item) {
+export function ashbyDescription(item) {
   const plain = typeof item.descriptionPlain === 'string' ? cleanDescription(item.descriptionPlain) : '';
   return plain || htmlToText(item.descriptionHtml) || null;
 }
