@@ -11,7 +11,7 @@ Auto-submitting applications on job sites arrives in a later release; if the use
 
 ## Which browser
 
-cv-apply reads LinkedIn in one of two ways; pick one at the start of every setup or discovery run.
+cv-apply reads LinkedIn in one of two ways; pick one at the start of every discovery run, and in setup at the start of its agent-browser step.
 ITviec and TopDev are read through agent-browser on both paths, so the Claude in Chrome path also needs agent-browser installed.
 
 - **Claude in Chrome**: on Claude (Claude Code or the Claude desktop app) with the Claude in Chrome extension connected, Claude reads LinkedIn in a new tab of the user's own Chrome, where they are already signed in. Use it when tools whose names start with `mcp__claude-in-chrome__` are available; when your tools are deferred, search for them first (in Claude Code, `ToolSearch` with the query `claude-in-chrome`).
@@ -98,5 +98,5 @@ Exit 1 is an unexpected error, or a discovery run in which a source failed: show
 - "Make a CV for another kind of job", "tailor my CV for ..." or creating a CV copy for a category or job: read `<skill folder>/references/cv-variants.md` and follow it.
 - "I applied to ...", "mark that job applied" or a job link the user just applied to: read `<skill folder>/references/applications.md` and follow "Mark a job applied".
 - "Show my applied jobs", updating an application's status or notes, or syncing unsynced local applications: read `<skill folder>/references/applications.md` and follow "View or update applied jobs" or "Sync unsynced local applications".
-- Before any later step that needs CVBuilderKit or LinkedIn, re-check everything in `verifyEachRun` (setup steps 1 and 3), because stored timestamps survive a revoked connector or expired cookies.
+- Before any later step that needs CVBuilderKit or LinkedIn, re-check everything in `verifyEachRun` (setup steps 1 and 5), because stored timestamps survive a revoked connector or expired cookies.
 - Folder layout and file formats: `<skill folder>/references/data-layout.md`.

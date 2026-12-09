@@ -129,10 +129,11 @@ Connect CVBuilderKit by hand once, then start a new session (on Codex, restart C
 Setup talks you through each step and asks one thing at a time:
 
 1. It checks that the CVBuilderKit connector works, names the CVBuilderKit account it is signed in to, shows the titles of the CVs it can see and asks you to confirm it is the right account; on Claude, this is where you sign in to CVBuilderKit the first time.
-2. It checks your LinkedIn sign-in. With Claude in Chrome it uses your own Chrome. Otherwise it opens a separate browser window: sign in to LinkedIn there yourself, once, and finish any security check yourself.
-3. It shows the LinkedIn warning and asks for the daily auto-submit cap. Keep it at 0 unless you accept the risk.
-4. It matches your existing CVs by tags (or asks you to drag in a CV file if none fits), asks which other job categories you want to apply for and your years of experience, creates a tailored CV copy for any extra category not yet covered, and turns a pasted LinkedIn search link into a confirmed search profile for each CV.
-5. It asks for companies to never apply to, optional company job boards and Vietnamese job sites, and whether each profile uses a CV PDF generated from CVBuilderKit or one you upload.
+2. It matches your existing CVs by tags (or asks you to drag in a CV file if none fits), asks which other job categories you want to apply for and your years of experience, and creates a tailored CV copy for any extra category not yet covered. None of this needs a LinkedIn sign-in.
+3. It turns a LinkedIn search link you paste from your own browser into a confirmed search profile for each CV.
+4. It checks your LinkedIn sign-in. With Claude in Chrome it uses your own Chrome. Otherwise it opens a separate browser window: sign in to LinkedIn there yourself, once, and finish any security check yourself. If you are not ready for LinkedIn yet, say so and setup goes on without it.
+5. It shows the LinkedIn warning and asks for the daily auto-submit cap. Keep it at 0 unless you accept the risk.
+6. It asks for companies to never apply to, optional company job boards and Vietnamese job sites, and whether each profile uses a CV PDF generated from CVBuilderKit or one you upload.
 
 Afterwards, say "find jobs" to look for new jobs, pick jobs to shortlist or match against your CVs, ask to make a tailored CV for another kind of job, paste a job link or a job description to add one job by hand, tell cv-apply when you applied to a job or ask to view or update your applied jobs (also visible at [cvbuilderkit.com/applications](https://cvbuilderkit.com/applications)), and say "cv-apply status" to see what is set up.
 
