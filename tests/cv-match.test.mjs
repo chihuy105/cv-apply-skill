@@ -5,7 +5,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { CV_MATCH_THRESHOLD_PERCENT, decideCvForJob, matchCvTags, normalizeTag } from '../scripts/lib/cv-match.mjs';
+import {
+  CV_MATCH_THRESHOLD_PERCENT,
+  CV_VARIANT_CONFIRM_THRESHOLD_PERCENT,
+  decideCvForJob,
+  matchCvTags,
+  normalizeTag,
+} from '../scripts/lib/cv-match.mjs';
 import { mergeJobs } from '../scripts/lib/jobs.mjs';
 import { upsertProfile } from '../scripts/lib/settings.mjs';
 import { UserError, initHome, updateDocument } from '../scripts/lib/store.mjs';
@@ -53,6 +59,42 @@ test('CV_MATCH_THRESHOLD_PERCENT is 60 and matchCvTags checks exact 59/60/61 bou
   assert.equal(at61.overlapShare, 0.61);
   assert.equal(at61.overlapPercent, 61);
   assert.equal(at61.matchedCount, 61);
+});
+
+test('CV_VARIANT_CONFIRM_THRESHOLD_PERCENT is 20 and cv match / cv decide check exact 19/20/21 boundaries', (t) => {
+  assert.equal(CV_VARIANT_CONFIRM_THRESHOLD_PERCENT, 20);
+  const home = makeHome(t);
+  const jobTags = Array.from({ length: 100 }, (_, i) => `skill${i}`);
+  for (const [count, expectConfirm] of [[19, true], [20, false], [21, false]]) {
+    const score = matchCvTags({ cvTags: jobTags.slice(0, count), jobTags });
+    assert.equal(score.matches, false);
+    assert.equal(score.overlapPercent, count);
+    assert.equal(score.needsVariantConfirm, expectConfirm);
+    assert.equal(score.variantConfirmThresholdPercent, 20);
+
+    const decision = decideCvForJob(home, { jobTags, candidates: [{ cvId: 'cv-1', tags: jobTags.slice(0, count) }] });
+    const expectedAction = expectConfirm ? 'needs-variant-confirm' : 'needs-variant';
+    assert.equal(decision.decision, expectedAction);
+    assert.equal(decision.action, expectedAction);
+    assert.equal(decision.cvId, null);
+    assert.equal(decision.variantConfirmThresholdPercent, 20);
+    assert.equal(decision.bestCandidate.overlapPercent, count);
+    assert.equal(decision.bestCandidate.needsVariantConfirm, expectConfirm);
+  }
+
+  assert.equal(matchCvTags({ cvTags: jobTags.slice(0, 60), jobTags }).needsVariantConfirm, false);
+
+  const noCandidates = decideCvForJob(home, { jobTags: ['Rust'], candidates: [] });
+  assert.equal(noCandidates.action, 'needs-variant-confirm');
+  assert.equal(noCandidates.bestCandidate, null);
+
+  const cli = runCli(home, ['cv', 'decide'], JSON.stringify({ jobTags, candidates: [{ cvId: 'cv-1', tags: jobTags.slice(0, 19) }] }));
+  assert.equal(cli.status, 0, cli.stderr);
+  assert.equal(JSON.parse(cli.stdout).action, 'needs-variant-confirm');
+
+  const cliMatch = runCli(home, ['cv', 'match'], JSON.stringify({ cvTags: jobTags.slice(0, 20), jobTags }));
+  assert.equal(cliMatch.status, 0, cliMatch.stderr);
+  assert.equal(JSON.parse(cliMatch.stdout).needsVariantConfirm, false);
 });
 
 test('normalizeTag and matchCvTags handle case, plurals, protected tech names, and deduplication', () => {
@@ -105,7 +147,7 @@ test('normalizeTag and matchCvTags handle case, plurals, protected tech names, a
   assert.deepEqual(deduped.missingTags, ['GraphQL', 'Docker']);
 });
 
-test('empty or punctuation-only jobTags yield zero overlap and needs-variant', (t) => {
+test('empty or punctuation-only jobTags yield zero overlap and needs-variant-confirm', (t) => {
   const home = makeHome(t);
   for (const jobTags of [[], ['---', '   ', '///']]) {
     const score = matchCvTags({ cvTags: ['Flutter', 'Dart'], jobTags });
@@ -113,13 +155,14 @@ test('empty or punctuation-only jobTags yield zero overlap and needs-variant', (
     assert.equal(score.overlapShare, 0);
     assert.equal(score.overlapPercent, 0);
     assert.equal(score.jobTagCount, 0);
+    assert.equal(score.needsVariantConfirm, true);
 
     const decision = decideCvForJob(home, {
       jobTags,
       candidates: [{ cvId: 'cv-1', tags: ['Flutter', 'Dart'] }],
     });
-    assert.equal(decision.decision, 'needs-variant');
-    assert.equal(decision.action, 'needs-variant');
+    assert.equal(decision.decision, 'needs-variant-confirm');
+    assert.equal(decision.action, 'needs-variant-confirm');
     assert.equal(decision.cvId, null);
   }
 });
@@ -194,9 +237,14 @@ test('decideCvForJob and CLI cv match / cv decide rank candidates deterministica
   assert.equal(fallbackUse.profileId, 'backend');
 
   const fallbackVariant = decideCvForJob(home, { jobTags: ['Rust', 'Kafka', 'Kubernetes'] });
-  assert.equal(fallbackVariant.decision, 'needs-variant');
-  assert.equal(fallbackVariant.action, 'needs-variant');
+  assert.equal(fallbackVariant.decision, 'needs-variant-confirm');
+  assert.equal(fallbackVariant.action, 'needs-variant-confirm');
   assert.equal(fallbackVariant.cvId, null);
+
+  const fallbackNear = decideCvForJob(home, { jobTags: ['Node.js', 'Kafka', 'Kubernetes', 'Go'] });
+  assert.equal(fallbackNear.decision, 'needs-variant');
+  assert.equal(fallbackNear.action, 'needs-variant');
+  assert.equal(fallbackNear.bestCandidate.cvId, 'cv-backend');
 
   const unequal = decideCvForJob(home, {
     jobTags: ['A', 'B', 'C', 'D', 'E'],
