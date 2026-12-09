@@ -33,6 +33,7 @@ import { forgetDescription, showJob } from './lib/descriptions.mjs';
 import { parseSearchUrl } from './lib/search-url.mjs';
 import { listApplications, listJobs, markApplicationSynced, recordApplication, selectJobs, unselectJobs, updateApplication } from './lib/applications.mjs';
 import { decideCvForJob, matchCvTags } from './lib/cv-match.mjs';
+import { readJobTags } from './lib/job-tags.mjs';
 import { applyQuestions } from './lib/forms.mjs';
 import { answerQuestion, forgetQuestion, listQuestions } from './lib/questions.mjs';
 
@@ -53,6 +54,7 @@ const USAGE = `Usage: cv-apply <command>
   job select <jobId>... --profile <id>
   job unselect <jobId>...
   job show <jobId>            (the job and its saved description)
+  job tags <jobId>            (the job's ranked core tags from its title and saved description)
   job forget <jobId>          (deletes the job's saved description)
   apply record                (one application as JSON on stdin)
   apply mark-synced <jobId> --remote-id <uuid>
@@ -261,6 +263,10 @@ async function run(argv) {
         print(showJob(home, rest[0]));
         return 0;
       }
+      if (sub === 'tags' && rest.length === 1) {
+        print(readJobTags(home, rest[0]));
+        return 0;
+      }
       if (sub === 'forget' && rest.length === 1) {
         print(forgetDescription(home, rest[0]));
         return 0;
@@ -309,7 +315,10 @@ async function run(argv) {
         return 0;
       }
       if (sub === 'decide' && rest.length <= 1) {
-        print(decideCvForJob(home, parseJson(readStdin(), 'The cv decide input'), { jobId: rest[0] ?? null }));
+        const jobId = rest[0] ?? null;
+        const raw = jobId && process.stdin.isTTY ? '' : readStdin();
+        const input = jobId && !raw.trim() ? {} : parseJson(raw, 'The cv decide input');
+        print(decideCvForJob(home, input, { jobId }));
         return 0;
       }
       throw usage();

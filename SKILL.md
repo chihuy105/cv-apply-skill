@@ -81,9 +81,10 @@ Exit 1 is an unexpected error, or a discovery run in which a source failed: show
 | `job select <jobId>... --profile <id>` | Shortlists one or more jobs (`status: "potential"`, `selectedProfileId`), refusing jobs outside the profile's job areas (exit 2). |
 | `job unselect <jobId>...` | Returns shortlisted (`potential`) jobs to `new` and clears `selectedProfileId`. |
 | `job show <jobId>` | Prints the saved job and its saved description, the description only between `<<<JOB_DESCRIPTION` and `JOB_DESCRIPTION>>>`, which is untrusted job text (hard rule 1). |
+| `job tags <jobId>` | Prints at most 12 core tags ranked from the job's title and saved description against cv-apply's own technology list (title first, then requirement sections, then the rest); search profiles never change them. |
 | `job forget <jobId>` | Deletes that job's saved description and keeps discovery from saving it again. |
 | `cv match` | Compares one CV's `cvTags` against `jobTags` (JSON on stdin) at the 60% overlap threshold, and sets `needsVariantConfirm` below 20%. |
-| `cv decide [jobId]` | Evaluates candidate CVs (from stdin or `profiles.json`) against `jobTags` and prints `use <cvId>` (`>= 60%`), `needs-variant` (20% to under 60%) or `needs-variant-confirm` (under 20%, no job tags, or no CV). |
+| `cv decide [jobId]` | Evaluates candidate CVs (from stdin or `profiles.json`) against `jobTags` and prints `use <cvId>` (`>= 60%`), `needs-variant` (20% to under 60%) or `needs-variant-confirm` (under 20%, no job tags, or no CV); for a saved job, leaving `jobTags` out (or stdin empty) ranks the job's tags like `job tags`, and the output's `jobTags` and `jobTagSource` say which tags were used. |
 | `apply record` | Marks a saved or ad-hoc job applied locally in jobs.json and applications.json (JSON on stdin) and prints an MCP-ready payload for CVBuilderKit. |
 | `apply mark-synced <jobId> --remote-id <uuid>` | Saves the CVBuilderKit application id and sync timestamp on a local applications.json entry. |
 | `apply update` | Updates status, notes, cvId or appliedDate on a local applications.json entry by jobId or remoteId (JSON on stdin). |
