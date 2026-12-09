@@ -9,7 +9,7 @@ Only the CLI writes the JSON files: it takes the `.lock` folder for each change 
 ## Layout
 
     ~/.cv-apply/
-      config.json         settings: cap, scoring thresholds, blocklist, job boards, optional sources, connector and browser state
+      config.json         settings: cap, blocklist, job boards, optional sources, connector and browser state
       profiles.json       one search profile per category CV
       jobs.json           every job seen (written by discovery and job add)
       applications.json   local mirror of applied jobs (written by apply record/mark-synced/update; synced to CVBuilderKit)
@@ -32,7 +32,6 @@ A change that breaks a format raises the version and ships a migration.
 {
   "schemaVersion": 1,
   "autoSubmit": { "dailyCap": 0, "riskAcceptedAt": null },
-  "scoring": { "autoSubmitMin": 75, "potentialMin": 50 },
   "companyBlocklist": [],
   "boards": [],
       "sources": {},
@@ -42,7 +41,7 @@ A change that breaks a format raises the version and ships a migration.
 ```
 
 - `autoSubmit.dailyCap`: applications cv-apply may submit on its own per day, shared by all profiles; 0 or more, no maximum, default 0. `riskAcceptedAt` is when the user accepted the ban warning to set it above 0.
-- `scoring`: a job scoring at or above `autoSubmitMin` can be auto-submitted, from `potentialMin` up to it is marked potential, and below it is hidden but searchable.
+- A `scoring` block left in a file written by an older version is ignored.
 - `companyBlocklist`: company names as the user typed them; matching ignores case, extra spaces and Unicode width.
 - `boards`: company job boards discovery reads after LinkedIn, each `{ "source": "greenhouse", "board": "acme", "company": "Acme", "addedAt": "<time>" }` with `source` one of `greenhouse`, `lever` or `ashby`; `board` is the company part of the board's link, in lower case for Greenhouse and Ashby and as the link writes it for Lever, whose board names are case-sensitive; `company` is the name the user gave, used on every job from that board. A Lever board on `jobs.eu.lever.co` also has `"region": "eu"`; no `region` means Lever's US job boards. At most 30. A file written before this field existed reads a missing `boards` as empty.
 - `sources`: opt-in Vietnamese job sources, with enabled entries such as `{ "itviec": { "enabledAt": "<time>" } }`; a missing key means that source is off.
@@ -148,6 +147,8 @@ Written by discovery and by `job add`; one entry per job, keyed `<source>:<sourc
 - Description retention: a saved description is deleted 60 days after its job is closed (`closedAt`) or skipped (`skippedAt`, or `descriptionFetchedAt` when `skippedAt` is missing); applied jobs keep theirs. The `descriptions/` folder keeps at most 3,000 files, and when more remain the descriptions of closed and skipped jobs go first, then those of the jobs seen longest ago, never `potential` or applied ones; `.txt` files no job points to are deleted.
 - `status`: `new`, `potential`, `eligible`, `applied`, `skipped` or `closed`.
 - `selectedProfileId`: the profile id set by `job select` when `status` becomes `potential`, cleared to `null` by `job unselect`; `potential` jobs are never closed as unseen.
+- `cvDecision`: the last `cv decide <jobId>` result for this job, replaced by each decide: `action` (`use`, `needs-variant` or `needs-variant-confirm`), `cvId` and `profileId` (null unless `use`), `overlapPercent` (the best CV's, or null when there was no CV), `jobTags` and `jobTagSource` as decide printed them, the job's `jobTitle` and `descriptionSha256` at that moment, and `decidedAt`. Missing means no decide has run.
+  `job select` and `apply record` count a job as inside a profile's job areas when `action` is `use` with that profile's `cvId` and the job's title and saved description are still the ones it was decided on.
 - Dedupe: a job key already in the file is the same job.
   A new id whose company, title and location match a stored job, ignoring case, spacing, punctuation and Unicode width, is a duplicate (a LinkedIn repost, or the same job added by hand) when that job was first seen within the last 30 days or has been applied for (`status: "applied"` or listed in `applications.json`) at any age.
   A duplicate is not stored as its own job: its id and link go into that job's `alternates`, and an id already listed there stays a duplicate of that job.
@@ -158,7 +159,7 @@ Written by discovery and by `job add`; one entry per job, keyed `<source>:<sourc
   Jobs with no search profile, such as jobs added by hand, are never closed this way.
   For a company job board, closing is decided per board: only a board read completely in a run closes its own unseen jobs.
   Entries written before these fields existed read a missing `alternates` as empty and missing `closedAt` and `closedReason` as null.
-- `score` (0 to 100), `bestProfileId` and `gaps` are filled by matching; `hidden` is true below `scoring.potentialMin`.
+- `score`, `bestProfileId`, `gaps` and `hidden` are reserved and not filled yet: new jobs get `null`, `null`, `[]` and `false`.
 - Job text is untrusted data and is stored only as data.
 
 ## applications.json

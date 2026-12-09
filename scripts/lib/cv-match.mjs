@@ -1,7 +1,7 @@
 import { createDuplicateIndex } from './dedupe.mjs';
 import { readDescriptionText } from './descriptions.mjs';
 import { canonicalTagKey, extractJobTags, normalizeTag } from './job-tags.mjs';
-import { UserError, readDocument } from './store.mjs';
+import { UserError, readDocument, withLock, writeDocument } from './store.mjs';
 
 export { normalizeTag };
 
@@ -108,13 +108,11 @@ function loadProfileCandidates(home) {
   });
 }
 
-function resolveJob(home, jobId) {
-  const jobsDoc = readDocument(home, 'jobs');
+function findJob(jobsDoc, jobId) {
   if (!jobsDoc.jobs || typeof jobsDoc.jobs !== 'object' || Array.isArray(jobsDoc.jobs)) {
     throw new UserError('jobs.json has an invalid jobs map; fix or restore it by hand.');
   }
-  const index = createDuplicateIndex(jobsDoc.jobs);
-  const job = jobsDoc.jobs[jobId] ?? index.alternateOf(jobId);
+  const job = Object.hasOwn(jobsDoc.jobs, jobId) ? jobsDoc.jobs[jobId] : createDuplicateIndex(jobsDoc.jobs).alternateOf(jobId);
   if (!job) throw new UserError(`Job "${jobId}" was not found in jobs.json.`);
   return job;
 }
@@ -135,17 +133,7 @@ function compareEvaluated(a, b, job) {
   return a.cvId.localeCompare(b.cvId);
 }
 
-export function decideCvForJob(home, input, { jobId: positionalJobId = null } = {}) {
-  if (!input || typeof input !== 'object' || Array.isArray(input)) {
-    throw new UserError('The cv decide input must be a JSON object.');
-  }
-  const posId = cleanOptionalId(positionalJobId, 'jobId', 100);
-  const bodyId = cleanOptionalId(input.jobId, 'jobId', 100);
-  if (posId && bodyId && posId !== bodyId) {
-    throw new UserError('Positional jobId and stdin jobId do not match.');
-  }
-  const requestedJobId = posId ?? bodyId;
-  const job = requestedJobId ? resolveJob(home, requestedJobId) : null;
+function evaluateDecision(home, input, job) {
   const resolvedJobId = job ? job.id : null;
 
   let jobTags;
@@ -215,4 +203,41 @@ export function decideCvForJob(home, input, { jobId: positionalJobId = null } = 
     variantConfirmThresholdPercent: CV_VARIANT_CONFIRM_THRESHOLD_PERCENT,
     candidates: ranked,
   };
+}
+
+function cvDecisionRecord(result, job, now) {
+  const best = result.action === 'use' ? result : result.bestCandidate;
+  return {
+    action: result.action,
+    cvId: result.cvId,
+    profileId: result.profileId,
+    overlapPercent: best ? best.overlapPercent : null,
+    jobTags: result.jobTags,
+    jobTagSource: result.jobTagSource,
+    jobTitle: job.title ?? null,
+    descriptionSha256: job.descriptionSha256 ?? null,
+    decidedAt: now,
+  };
+}
+
+export function decideCvForJob(home, input, { jobId: positionalJobId = null, now = new Date().toISOString() } = {}) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new UserError('The cv decide input must be a JSON object.');
+  }
+  const posId = cleanOptionalId(positionalJobId, 'jobId', 100);
+  const bodyId = cleanOptionalId(input.jobId, 'jobId', 100);
+  if (posId && bodyId && posId !== bodyId) {
+    throw new UserError('Positional jobId and stdin jobId do not match.');
+  }
+  const requestedJobId = posId ?? bodyId;
+  if (!requestedJobId) return { ...evaluateDecision(home, input, null), saved: false };
+
+  return withLock(home, () => {
+    const jobsDoc = readDocument(home, 'jobs');
+    const job = findJob(jobsDoc, requestedJobId);
+    const result = evaluateDecision(home, input, job);
+    job.cvDecision = cvDecisionRecord(result, job, now);
+    writeDocument(home, 'jobs', jobsDoc);
+    return { ...result, saved: true };
+  });
 }

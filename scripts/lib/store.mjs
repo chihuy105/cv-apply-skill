@@ -31,7 +31,6 @@ export function defaultDocument(kind) {
       return {
         schemaVersion: SCHEMA_VERSION,
         autoSubmit: { dailyCap: 0, riskAcceptedAt: null },
-        scoring: { autoSubmitMin: 75, potentialMin: 50 },
         companyBlocklist: [],
         boards: [],
         sources: {},

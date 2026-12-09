@@ -115,3 +115,17 @@ test('updateDocument recovers from a stale lock', (t) => {
   assert.equal(existsSync(lock), false);
   assert.deepEqual(readDocument(home, 'config').companyBlocklist, ['Recovered']);
 });
+
+test('default config omits scoring and existing config with scoring still reads', (t) => {
+  assert.equal(Object.hasOwn(defaultDocument('config'), 'scoring'), false);
+  const tmp = makeTmp(t);
+  const home = join(tmp, 'home');
+  initHome(home);
+  const legacyConfig = {
+    ...defaultDocument('config'),
+    scoring: { autoSubmitMin: 75, potentialMin: 50 },
+  };
+  writeFileSync(join(home, 'config.json'), `${JSON.stringify(legacyConfig, null, 2)}\n`);
+  const loaded = readDocument(home, 'config');
+  assert.deepEqual(loaded, legacyConfig);
+});

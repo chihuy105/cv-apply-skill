@@ -118,9 +118,17 @@ export function parseAppliedDate(value, now = new Date().toISOString()) {
   return trimmed;
 }
 
+function savedDecisionChoseProfile(job, profile) {
+  const decision = job.cvDecision;
+  if (!decision || typeof decision !== 'object' || Array.isArray(decision) || decision.action !== 'use') return false;
+  if (typeof profile.cvId !== 'string' || !profile.cvId || decision.cvId !== profile.cvId) return false;
+  return decision.jobTitle === (job.title ?? null) && decision.descriptionSha256 === (job.descriptionSha256 ?? null);
+}
+
 export function jobFitsProfile(job, profile) {
   if (!job || !profile) return false;
   if (Array.isArray(job.profileIds) && job.profileIds.includes(profile.id)) return true;
+  if (savedDecisionChoseProfile(job, profile)) return true;
   const keywords = Array.isArray(profile.search?.keywords) ? profile.search.keywords : [];
   if (typeof job.title !== 'string' || !job.title.trim()) return false;
   return keywords.some((keyword) => titleMatches(job.title, keyword));

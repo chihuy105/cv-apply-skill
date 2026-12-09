@@ -437,7 +437,6 @@ export function buildStatus({ home, config, profiles, agentBrowserVersion, brows
       signedInAt: config.browser.signedInAt,
     },
     autoSubmit: config.autoSubmit,
-    scoring: config.scoring,
     companyBlocklist: config.companyBlocklist,
     boards: listBoards(config),
     sources: listSources(config),
