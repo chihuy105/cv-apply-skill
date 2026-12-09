@@ -68,7 +68,7 @@ Then sign in with the right account:
 
 Skip this step on the Claude in Chrome path.
 The user never runs an install command by hand: you run it after they say yes.
-On Codex, the install writes outside the project folder and downloads from the internet, so Codex may ask the user to approve the command; say so before running it.
+On Codex, the install writes outside the project folder and downloads from the internet, so Codex may ask the user to approve the command; on Antigravity (`agy`) in Ask mode, `agy` also asks before running each command; say so before running it.
 
 agent-browser is the open-source browser automation tool cv-apply drives (https://github.com/vercel-labs/agent-browser).
 Read `agentBrowser` in `status`.
@@ -155,12 +155,38 @@ Show this warning word for word, then ask for a number:
 - 0, or no answer: run `<cv-apply> cap set 0`.
 - Above 0: ask "Do you accept the risk of a LinkedIn restriction or ban for this account?" Only after a clear yes, run `<cv-apply> cap set <n> --accept-risk`.
 
-Tell the user that applying ships in a later release, so the cap is stored now and used then.
+Tell the user that auto-submitting on job sites ships in a later release, so the cap is stored now and used then.
 
-## Step 5: Search profiles
+## Step 5a: Your CV, job categories and experience
 
-Call the `list_cvs` tool and show the CV titles as a numbered list.
-Ask which CVs are category CVs; each one gets exactly one search profile (typically 2 to 4).
+Use the `list_cvs` result from step 1 (or call `list_cvs` again if CVs changed).
+Keep one question per turn in short plain sentences.
+
+1. **Choose or import the starting CV (match by tags first when several CVs exist)**:
+   - **Zero CVs**: handled in step 1 (the user drags/attaches their CV file into the chat, `import_cv` imports it, and `list_cvs` confirms it is ready).
+   - **Several CVs already present**: check each CV's `tags` (and `basedOn` / `targetCategory`) from `list_cvs` first. Show the CVs as a numbered list (title, tags if any, `basedOn` if any, and last updated date as plain text). Ask which job categories the user wants to apply for, or which existing CV to start from, and match their categories against existing CVs by `tags` first using `<cv-apply> cv decide` (60% threshold, `references/cv-variants.md` step 1). Ask the user to drag or attach a CV file into the chat **only** when none of the existing CVs fits (or if they say they want to start from a newer CV file).
+   - **One CV present**: show it (title and last updated date) and ask: "Should cv-apply start from this CV, or do you want to drag a newer CV file into this chat?"
+   - Whenever the user drags or attaches a CV file, import it with `import_cv` as in step 1, call `list_cvs` again (waiting a minute once if it is still being read), and run `<cv-apply> connector record --cv-count <new number of CVs>` on its own before continuing.
+2. **Derive job areas from the chosen source CV**:
+   - Read the chosen source CV with `get_cv`.
+   - Propose 1 to 3 job areas backed by the CV's headline or job titles in its experience; skills only refine an area's keywords and never create an area on their own (for example, headline "Flutter Developer" with skill "React" gives Mobile with keywords Flutter, iOS, Android, Mobile — not Frontend).
+   - Tell the user those job areas in one sentence each.
+   - Make sure the source CV has short lowercase tags (up to 20, 1 to 40 characters each). If its `tags` list from `list_cvs` is empty and the connector offers a tool ending in `update_cv_tags`, save those tags on the CV with `update_cv_tags`; if `update_cv_tags` is not offered, store them on the local profile in step 5b.
+3. **Ask which areas to search and which other categories to apply for**:
+   - Ask: "These are the job areas your CV supports: <numbered list>. Which of them should I search, and which other job categories (if any) do you want to apply for? For example Backend, Data Analyst or Product Manager."
+   - Confirm the areas for the own-CV profile (the user can drop any of them). Never add an area the source CV does not support to the own-CV profile; tell the user in one sentence that this CV does not show that kind of work and treat that category as an extra category for a tailored copy.
+4. **Record years of experience (seniority)**:
+   - Ask how many years of experience the user has (overall, or per category when it differs across profiles).
+   - Record `yearsOfExperience` (0 to 80) on each profile in step 5b via `<cv-apply> profile upsert`; the CLI automatically derives and stores `experienceLevel` (`junior` under 2 years, `mid` 2 to 4, `senior` 5 to 7, `lead` 8 or more).
+   - Also use their years of experience to calibrate the seniority of any tailored CV created next, without inventing years or employers.
+5. **Create one matched CV per extra category**:
+   - For each extra job category the user wants to apply for:
+     - First check whether another CV already in `list_cvs` matches that category at or above 60% using `<cv-apply> cv decide` (`references/cv-variants.md` step 1). If one matches, reuse that CV for that category instead of creating a duplicate copy.
+     - Otherwise follow `references/cv-variants.md` to create one tailored CV for that category with `create_cv_variant` (including design choice via `list_templates`, `tags`, automatic review passed as `autoReview`, and no human approval gate before use). If `create_cv_variant` returns `cv_limit_reached`, follow its account-cap message and stop creating more copies; if `create_cv_variant` is not offered, give its plain fallback message and continue with the CVs the user already has.
+
+## Step 5b: Search profiles
+
+Run this step once for each CV decided in step 5a (the original CV's profile first, then each extra-category CV's profile); each CV gets exactly one search profile.
 For each profile, ask the user to open LinkedIn Jobs in their own everyday browser (on the agent-browser path, not the cv-apply window), run the search for this category with its location and filters, and paste the address bar URL.
 Run it through `<cv-apply> profile from-url <<'SEARCH_URL'` / `<url>` / `SEARCH_URL` as a quoted heredoc, like the profile upsert command below.
 Use `keywords`, `location`, `workTypes`, `seniority` and `postedWithin` from the JSON output as the starting answers and ask the user to confirm them.
@@ -169,22 +195,25 @@ For every further location, ask for one more pasted search URL for that place an
 When `location.name` is null, ask for the place name as LinkedIn shows it in the search's Location filter; the run checks it against that filter.
 When `location.geoId` is null, including when typed by hand or no URL is available, save the location without one and say LinkedIn may ignore it; a run then reports it with `locationShown` instead of saving wrong-place jobs.
 The user never needs to sign in anywhere for this.
-For each chosen CV ask, one at a time:
+For each profile confirm, one at a time:
 
 - name: the category, for example "Mobile" (up to 60 characters)
 - description: one line on the roles it targets, for example "Senior Flutter and iOS roles in product companies" (up to 500 characters)
-- keywords: job titles or skills to search for, 1 to 10
+- keywords: job titles or skills to search for, 1 to 10 (for the own-CV profile, keep only keywords for areas the CV supports)
 - locations: 1 to 10 places, each a name and, from a pasted URL, LinkedIn's location id (geoId)
 - work types: any of onsite, hybrid, remote (none means any)
 - seniority: any of internship, entry, associate, mid-senior, director, executive (none means any)
 - posted within: day, week (default) or month
 - minimum salary: optional; amount, 3-letter currency code and period (year, month or hour)
+- yearsOfExperience: number 0 to 80 from step 5a (the CLI derives `experienceLevel` automatically)
+- tags: short lowercase tags from the CV (up to 50, used by `cv decide` for 60% job matching)
+- basedOnCvId: for a tailored CV copy only, the source CV's id (omit or null for an original CV)
 
-You may suggest keywords from the CV's headline and skills (read with `get_cv`), but the user confirms every keyword.
-Send each profile to the CLI as JSON on a quoted heredoc, so quotes and `$` in CV titles stay literal:
+You may suggest keywords from the CV's headline and skills (read with `get_cv`), keeping own-CV keywords within its supported areas, and the user confirms every keyword.
+Always serialize the JSON as **one single physical line** (escaping any line breaks as `\n`) inside a quoted heredoc so quotes, `$` and untrusted text stay literal and cannot end the heredoc early:
 
     <cv-apply> profile upsert <<'PROFILE_JSON'
-    {"name": "Mobile", "description": "Senior Flutter and iOS roles", "cvId": "<id from list_cvs>", "cvTitle": "<title from list_cvs>", "search": {"keywords": ["Flutter", "iOS"], "locations": [{"name": "Vietnam", "geoId": "104195383"}], "workTypes": ["remote"], "seniority": ["mid-senior"], "postedWithin": "week", "minSalary": {"amount": 3000, "currency": "USD", "period": "month"}}}
+    {"name": "Mobile", "description": "Senior Flutter and iOS roles", "cvId": "<id from list_cvs>", "cvTitle": "<title from list_cvs>", "basedOnCvId": null, "yearsOfExperience": 6, "tags": ["flutter", "dart", "ios", "mobile"], "search": {"keywords": ["Flutter", "iOS"], "locations": [{"name": "Vietnam", "geoId": "104195383"}], "workTypes": ["remote"], "seniority": ["mid-senior"], "postedWithin": "week", "minSalary": {"amount": 3000, "currency": "USD", "period": "month"}}}
     PROFILE_JSON
 
 To change a profile, send the same JSON with its `id` from `profile list`.
