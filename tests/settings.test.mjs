@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
+  EXPERIENCE_LEVELS,
+  SENIORITY_CUT_YEARS,
   addToBlocklist,
   addBoard,
   buildStatus,
@@ -20,6 +22,7 @@ import {
   removeFromBlocklist,
   removeBoard,
   removeProfile,
+  seniorityFromYears,
   setDailyCap,
   slugify,
   upsertProfile,
@@ -552,4 +555,115 @@ test('CLI unknown command exits 2 with usage error', (t) => {
   const res = runCli(home, ['frobnicate']);
   assert.equal(res.status, 2);
   assert.ok(JSON.parse(res.stderr).error.startsWith('Usage: cv-apply'));
+});
+
+test('SENIORITY_CUT_YEARS, EXPERIENCE_LEVELS, and seniorityFromYears map boundaries and reject invalid years', () => {
+  assert.deepEqual(EXPERIENCE_LEVELS, ['junior', 'mid', 'senior', 'lead']);
+  assert.deepEqual(SENIORITY_CUT_YEARS, { mid: 2, senior: 5, lead: 8 });
+  assert.equal(seniorityFromYears(0), 'junior');
+  assert.equal(seniorityFromYears(1.9), 'junior');
+  assert.equal(seniorityFromYears(2), 'mid');
+  assert.equal(seniorityFromYears(4.9), 'mid');
+  assert.equal(seniorityFromYears(5), 'senior');
+  assert.equal(seniorityFromYears(7.9), 'senior');
+  assert.equal(seniorityFromYears(8), 'lead');
+  assert.equal(seniorityFromYears(20), 'lead');
+
+  for (const bad of [-1, 81, Number.NaN, '5']) {
+    assert.throws(() => seniorityFromYears(bad), UserError);
+  }
+});
+
+test('upsertProfile and buildStatus support basedOnCvId, yearsOfExperience, experienceLevel, and tags', (t) => {
+  const doc = defaultDocument('profiles');
+  const baseProfile = upsertProfile(doc, validProfile());
+  assert.equal(baseProfile.basedOnCvId, null);
+  assert.equal(baseProfile.yearsOfExperience, null);
+  assert.equal(baseProfile.experienceLevel, null);
+  assert.deepEqual(baseProfile.tags, []);
+
+  const derived = upsertProfile(
+    doc,
+    validProfile({
+      name: 'Tailored Mobile',
+      cvId: 'cv_2',
+      basedOnCvId: '  cv_1  ',
+      yearsOfExperience: 6,
+      tags: ['Flutter', 'flutter', 'Dart', 'iOS'],
+    }),
+  );
+  assert.equal(derived.basedOnCvId, 'cv_1');
+  assert.equal(derived.yearsOfExperience, 6);
+  assert.equal(derived.experienceLevel, 'senior');
+  assert.deepEqual(derived.tags, ['Flutter', 'Dart', 'iOS']);
+
+  const overridden = upsertProfile(
+    doc,
+    validProfile({
+      name: 'Lead Mobile',
+      cvId: 'cv_3',
+      yearsOfExperience: 4,
+      experienceLevel: 'lead',
+    }),
+  );
+  assert.equal(overridden.yearsOfExperience, 4);
+  assert.equal(overridden.experienceLevel, 'lead');
+
+  assert.throws(
+    () => upsertProfile(doc, validProfile({ name: 'Bad Self Ref', cvId: 'cv_4', basedOnCvId: 'cv_4' })),
+    UserError,
+  );
+  assert.throws(
+    () => upsertProfile(doc, validProfile({ name: 'Long Base', cvId: 'cv_4', basedOnCvId: 'a'.repeat(101) })),
+    UserError,
+  );
+  assert.throws(
+    () => upsertProfile(doc, validProfile({ name: 'Bad Level', cvId: 'cv_4', experienceLevel: 'principal' })),
+    UserError,
+  );
+  assert.throws(
+    () => upsertProfile(
+      doc,
+      validProfile({
+        name: 'Too Many Tags',
+        cvId: 'cv_4',
+        tags: Array.from({ length: 51 }, (_, idx) => `tag-${idx}`),
+      }),
+    ),
+    UserError,
+  );
+
+  const status = buildStatus({
+    home: '/tmp/cv-apply-home',
+    config: defaultDocument('config'),
+    profiles: doc,
+    agentBrowserVersion: null,
+    browserProfileExists: false,
+    fileExists: () => false,
+  });
+  const tailoredSummary = status.profiles.find((p) => p.id === 'tailored-mobile');
+  assert.equal(tailoredSummary.basedOnCvId, 'cv_1');
+  assert.equal(tailoredSummary.yearsOfExperience, 6);
+  assert.equal(tailoredSummary.experienceLevel, 'senior');
+
+  const tmp = makeTmp(t);
+  const home = join(tmp, 'home');
+  runCli(home, ['init']);
+  const upsertRes = runCli(
+    home,
+    ['profile', 'upsert'],
+    JSON.stringify(
+      validProfile({
+        basedOnCvId: 'cv_base',
+        yearsOfExperience: 9,
+        tags: ['Flutter', 'Dart', 'dart'],
+      }),
+    ),
+  );
+  assert.equal(upsertRes.status, 0, upsertRes.stderr);
+  const roundTripped = JSON.parse(upsertRes.stdout);
+  assert.equal(roundTripped.basedOnCvId, 'cv_base');
+  assert.equal(roundTripped.yearsOfExperience, 9);
+  assert.equal(roundTripped.experienceLevel, 'lead');
+  assert.deepEqual(roundTripped.tags, ['Flutter', 'Dart']);
 });

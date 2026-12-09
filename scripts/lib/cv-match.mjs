@@ -1,0 +1,217 @@
+import { keywordText } from './ats.mjs';
+import { createDuplicateIndex } from './dedupe.mjs';
+import { UserError, readDocument } from './store.mjs';
+
+export const CV_MATCH_THRESHOLD_PERCENT = 60;
+
+const CHE_PLURALS = new Set(['caches', 'niches']);
+const PROTECTED_TOKENS = new Set(['redis', 'macos', 'status', 'analysis', 'basis', 'axis', 'thesis', 'campus']);
+
+function singularizeToken(token) {
+  if (token.length <= 3 || PROTECTED_TOKENS.has(token)) return token;
+  if (token.endsWith('ies') && token.length > 4) return `${token.slice(0, -3)}y`;
+  if (token.endsWith('ches') && token.length > 5) {
+    return CHE_PLURALS.has(token) ? token.slice(0, -1) : token.slice(0, -2);
+  }
+  if (/(?:ss|sh|x|z)es$/.test(token) && token.length > 4) return token.slice(0, -2);
+  if (token.endsWith('s') && !/(?:ss|us|os)$/.test(token)) return token.slice(0, -1);
+  return token;
+}
+
+export function normalizeTag(tag) {
+  const cleaned = keywordText(tag);
+  if (!cleaned) return '';
+  return cleaned
+    .split(' ')
+    .filter(Boolean)
+    .map(singularizeToken)
+    .join(' ');
+}
+
+function parseTagList(value, label) {
+  if (!Array.isArray(value)) throw new UserError(`${label} must be a list of strings.`);
+  const out = [];
+  const seen = new Set();
+  for (const item of value) {
+    if (typeof item !== 'string') throw new UserError(`Each ${label} entry must be a string.`);
+    const trimmed = item.trim();
+    const normalized = normalizeTag(trimmed);
+    if (!normalized) continue;
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      out.push({ raw: trimmed, key: normalized });
+    }
+  }
+  return out;
+}
+
+function roundPercent(matched, total) {
+  if (total === 0) return 0;
+  return Math.round((matched / total) * 10000) / 100;
+}
+
+export function matchCvTags(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new UserError('The cv match input must be a JSON object.');
+  }
+  const cvEntries = parseTagList(input.cvTags, 'cvTags');
+  const jobEntries = parseTagList(input.jobTags, 'jobTags');
+  const cvSet = new Set(cvEntries.map((entry) => entry.key));
+  const matchedTags = [];
+  const missingTags = [];
+  for (const entry of jobEntries) {
+    if (cvSet.has(entry.key)) matchedTags.push(entry.raw);
+    else missingTags.push(entry.raw);
+  }
+  const matchedCount = matchedTags.length;
+  const jobTagCount = jobEntries.length;
+  const cvTagCount = cvEntries.length;
+  const overlapShare = jobTagCount === 0 ? 0 : matchedCount / jobTagCount;
+  const overlapPercent = roundPercent(matchedCount, jobTagCount);
+  const matches = jobTagCount > 0 && matchedCount * 100 >= jobTagCount * CV_MATCH_THRESHOLD_PERCENT;
+  return {
+    matches,
+    overlapShare,
+    overlapPercent,
+    threshold: CV_MATCH_THRESHOLD_PERCENT / 100,
+    thresholdPercent: CV_MATCH_THRESHOLD_PERCENT,
+    matchedCount,
+    jobTagCount,
+    cvTagCount,
+    matchedTags,
+    missingTags,
+  };
+}
+
+function cleanOptionalId(value, label, max = 128) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string') throw new UserError(`${label} must be text.`);
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (trimmed.length > max) throw new UserError(`${label} must be at most ${max} characters.`);
+  return trimmed;
+}
+
+function parseCandidates(rawCandidates) {
+  if (!Array.isArray(rawCandidates)) throw new UserError('candidates must be a list.');
+  return rawCandidates.map((item, idx) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new UserError(`candidates[${idx}] must be an object.`);
+    }
+    const cvId = cleanOptionalId(item.cvId, `candidates[${idx}].cvId`, 128);
+    if (!cvId) throw new UserError(`candidates[${idx}].cvId is required.`);
+    const profileId = cleanOptionalId(item.profileId, `candidates[${idx}].profileId`, 100);
+    const cvTitle = cleanOptionalId(item.cvTitle, `candidates[${idx}].cvTitle`, 200);
+    if (!Array.isArray(item.tags)) throw new UserError(`candidates[${idx}].tags must be a list of strings.`);
+    return { cvId, profileId, cvTitle, tags: item.tags };
+  });
+}
+
+function loadProfileCandidates(home) {
+  const doc = readDocument(home, 'profiles');
+  const profiles = Array.isArray(doc.profiles) ? doc.profiles : [];
+  return profiles.map((profile) => {
+    const tags = Array.isArray(profile.tags) && profile.tags.length > 0
+      ? profile.tags
+      : Array.isArray(profile.search?.keywords)
+        ? profile.search.keywords
+        : [];
+    return {
+      cvId: profile.cvId,
+      profileId: profile.id,
+      cvTitle: profile.cvTitle ?? null,
+      tags,
+    };
+  });
+}
+
+function resolveJob(home, jobId) {
+  const jobsDoc = readDocument(home, 'jobs');
+  if (!jobsDoc.jobs || typeof jobsDoc.jobs !== 'object' || Array.isArray(jobsDoc.jobs)) {
+    throw new UserError('jobs.json has an invalid jobs map; fix or restore it by hand.');
+  }
+  const index = createDuplicateIndex(jobsDoc.jobs);
+  const job = jobsDoc.jobs[jobId] ?? index.alternateOf(jobId);
+  if (!job) throw new UserError(`Job "${jobId}" was not found in jobs.json.`);
+  return job;
+}
+
+function jobAffinity(candidate, job) {
+  if (!job || !candidate.profileId) return 0;
+  if (job.selectedProfileId && candidate.profileId === job.selectedProfileId) return 2;
+  if (Array.isArray(job.profileIds) && job.profileIds.includes(candidate.profileId)) return 1;
+  return 0;
+}
+
+function compareEvaluated(a, b, job) {
+  const shareDiff = b.matchedCount * a.jobTagCount - a.matchedCount * b.jobTagCount;
+  if (shareDiff !== 0) return shareDiff;
+  if (b.matchedCount !== a.matchedCount) return b.matchedCount - a.matchedCount;
+  const affinityDiff = jobAffinity(b, job) - jobAffinity(a, job);
+  if (affinityDiff !== 0) return affinityDiff;
+  return a.cvId.localeCompare(b.cvId);
+}
+
+export function decideCvForJob(home, input, { jobId: positionalJobId = null } = {}) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new UserError('The cv decide input must be a JSON object.');
+  }
+  const posId = cleanOptionalId(positionalJobId, 'jobId', 100);
+  const bodyId = cleanOptionalId(input.jobId, 'jobId', 100);
+  if (posId && bodyId && posId !== bodyId) {
+    throw new UserError('Positional jobId and stdin jobId do not match.');
+  }
+  const requestedJobId = posId ?? bodyId;
+  const job = requestedJobId ? resolveJob(home, requestedJobId) : null;
+  const resolvedJobId = job ? job.id : null;
+
+  if (!Array.isArray(input.jobTags)) {
+    throw new UserError('jobTags must be a list of strings.');
+  }
+  const jobEntries = parseTagList(input.jobTags, 'jobTags');
+  const candidates = Object.prototype.hasOwnProperty.call(input, 'candidates') && input.candidates !== undefined
+    ? parseCandidates(input.candidates)
+    : loadProfileCandidates(home);
+
+  const evaluated = candidates.map((candidate) => {
+    const score = matchCvTags({ cvTags: candidate.tags, jobTags: input.jobTags });
+    return {
+      cvId: candidate.cvId,
+      profileId: candidate.profileId,
+      cvTitle: candidate.cvTitle,
+      ...score,
+    };
+  });
+
+  const ranked = [...evaluated].sort((a, b) => compareEvaluated(a, b, job));
+  const best = ranked[0] ?? null;
+
+  if (jobEntries.length > 0 && best && best.matches) {
+    return {
+      decision: `use ${best.cvId}`,
+      action: 'use',
+      cvId: best.cvId,
+      profileId: best.profileId,
+      jobId: resolvedJobId,
+      overlapShare: best.overlapShare,
+      overlapPercent: best.overlapPercent,
+      threshold: CV_MATCH_THRESHOLD_PERCENT / 100,
+      thresholdPercent: CV_MATCH_THRESHOLD_PERCENT,
+      matchedTags: best.matchedTags,
+      missingTags: best.missingTags,
+      candidates: ranked,
+    };
+  }
+
+  return {
+    decision: 'needs-variant',
+    action: 'needs-variant',
+    cvId: null,
+    profileId: null,
+    jobId: resolvedJobId,
+    bestCandidate: best,
+    threshold: CV_MATCH_THRESHOLD_PERCENT / 100,
+    thresholdPercent: CV_MATCH_THRESHOLD_PERCENT,
+    candidates: ranked,
+  };
+}
