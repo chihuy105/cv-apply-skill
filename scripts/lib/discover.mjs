@@ -5,9 +5,10 @@ import { UserError, readDocument, updateDocument } from './store.mjs';
 import { MIN_AGENT_BROWSER, compareVersions, listBoards, listSources } from './settings.mjs';
 import { classifyLinkedInPage, hasSessionCookie } from './linkedin-guard.mjs';
 import { MAX_PAGES, PAGE_SIZE, buildSearchUrls } from './search-url.mjs';
-import { appliedJobIds, formatRunMarkdown, locationHonoured, mergeJobs, parseSearchResults } from './jobs.mjs';
+import { appliedJobIds, formatRunMarkdown, jobKey, locationHonoured, mergeJobs, parseSearchResults } from './jobs.mjs';
 import { closeUnseenJobs } from './dedupe.mjs';
-import { SOURCES } from './sources.mjs';
+import { BOARD_NAME, SOURCES } from './sources.mjs';
+import { acceptsBoardDescription, pruneDescriptions, saveBoardDescriptions } from './descriptions.mjs';
 import { boardSources } from './ats.mjs';
 import { vnSources } from './vn-boards.mjs';
 
@@ -210,6 +211,7 @@ export function newRunSummary({ startedAt, pages, headed, profileIds, browser })
     searches: [],
     totals: { pages: 0, found: 0, new: 0, seenAgain: 0, reposts: 0, blocked: 0, closed: 0, incomplete: 0, unrecognisedPages: 0 },
     newJobs: [],
+    descriptions: { saved: 0, fromBoardLists: 0, readOneByOne: 0, deferred: 0, failed: 0, removed: 0, reason: null },
     files: null,
   };
 }
@@ -365,14 +367,84 @@ function runOutcome(summary) {
   return 'completed';
 }
 
-export function finishRun({ home, summary, found, scopes, blocklist, clock }) {
+function boardListTexts(found) {
+  const texts = new Map();
+  for (const { card, description } of found) {
+    if (typeof description !== 'string' || !description) continue;
+    const key = jobKey(card.source, card.id);
+    if (!texts.has(key)) texts.set(key, description);
+  }
+  return texts;
+}
+
+function greenhouseCandidates(doc, found) {
+  const ids = new Set(found.filter(({ card }) => card.source === 'greenhouse').map(({ card }) => jobKey(card.source, card.id)));
+  const failedAt = (job) => (typeof job.descriptionFailedAt === 'string' ? job.descriptionFailedAt : '');
+  return [...ids]
+    .filter((id) => Object.hasOwn(doc.jobs, id))
+    .map((id) => doc.jobs[id])
+    .filter((job) => acceptsBoardDescription(job) && !job.descriptionFile && /^\d+$/.test(String(job.sourceId ?? '')) && typeof job.board === 'string' && BOARD_NAME.test(job.board))
+    .sort((a, b) => {
+      const fa = failedAt(a);
+      const fb = failedAt(b);
+      if ((fa === '') !== (fb === '')) return fa === '' ? -1 : 1;
+      if (fa !== fb) return fa.localeCompare(fb);
+      return String(b.firstSeenAt ?? '').localeCompare(String(a.firstSeenAt ?? '')) || a.id.localeCompare(b.id);
+    })
+    .map((job) => ({ id: job.id, board: job.board, sourceId: job.sourceId }));
+}
+
+function noteDescriptions(summary, note) {
+  summary.descriptions.reason = summary.descriptions.reason ? `${summary.descriptions.reason} ${note}` : note;
+}
+
+async function readDescriptionsOneByOne({ home, summary, sources, candidates, now }) {
+  const report = summary.descriptions;
+  const texts = new Map();
+  const failed = [];
+  try {
+    for (const { source, describe } of sources) {
+      if (typeof describe !== 'function') continue;
+      const own = candidates.filter((job) => job.id.startsWith(`${source}:`));
+      if (own.length === 0) continue;
+      const result = await describe(own);
+      for (const [id, text] of result.texts) texts.set(id, text);
+      failed.push(...result.failed);
+      report.deferred += result.deferred;
+      if (result.reason) noteDescriptions(summary, result.reason);
+    }
+  } catch (err) {
+    noteDescriptions(summary, `Job descriptions were not read one by one: ${messageOf(err)}`);
+  }
+  try {
+    const { saved, removed } = updateDocument(home, 'jobs', (doc) => {
+      for (const id of failed) {
+        if (Object.hasOwn(doc.jobs, id) && !doc.jobs[id].descriptionFile) doc.jobs[id].descriptionFailedAt = now;
+      }
+      const written = saveBoardDescriptions(home, doc, texts, { now, onlyMissing: true });
+      if (written.errors.length > 0) noteDescriptions(summary, `${written.errors.length} job descriptions could not be saved: ${written.errors.join('; ')}`);
+      const appliedIds = appliedJobIds(readDocument(home, 'applications'));
+      return { saved: written.saved, removed: pruneDescriptions(home, doc, { now, appliedIds }) };
+    });
+    report.readOneByOne = saved;
+    report.removed = removed;
+  } catch (err) {
+    noteDescriptions(summary, `jobs.json was not updated with job descriptions: ${messageOf(err)}`);
+  }
+  report.failed = failed.length;
+  report.saved = report.fromBoardLists + report.readOneByOne;
+}
+
+export async function finishRun({ home, summary, found, scopes, blocklist, clock, sources = [] }) {
   let writeError = null;
+  let candidates = null;
   try {
     const appliedIds = appliedJobIds(readDocument(home, 'applications'));
-    const { outcomes, newJobs, closed } = updateDocument(home, 'jobs', (doc) => {
+    const { outcomes, newJobs, closed, boardSaved, pending } = updateDocument(home, 'jobs', (doc) => {
       const merged = mergeJobs(doc, found, { now: summary.startedAt, blocklist, appliedIds });
       const closedByScope = scopes.map((scope) => ({ source: scope.source, count: closeUnseenJobs(doc.jobs, { now: summary.startedAt, source: scope.source, profileIds: scope.profileIds, boards: scope.boards ?? null, appliedIds }).length }));
-      return { ...merged, closed: closedByScope };
+      const boardSaved = saveBoardDescriptions(home, doc, boardListTexts(found), { now: summary.startedAt });
+      return { ...merged, closed: closedByScope, boardSaved, pending: greenhouseCandidates(doc, found) };
     });
     for (const { profileId, source, outcome } of outcomes) {
       const field = OUTCOME_COUNTS[outcome];
@@ -384,9 +456,13 @@ export function finishRun({ home, summary, found, scopes, blocklist, clock }) {
     }
     for (const { source, count } of closed) summary.sources.find((item) => item.source === source).closed += count;
     summary.newJobs = newJobs;
+    summary.descriptions.fromBoardLists = boardSaved.saved;
+    if (boardSaved.errors.length > 0) noteDescriptions(summary, `${boardSaved.errors.length} job descriptions could not be saved: ${boardSaved.errors.join('; ')}`);
+    candidates = pending;
   } catch (err) {
     writeError = `jobs.json was not updated: ${messageOf(err)}`;
   }
+  if (candidates !== null) await readDescriptionsOneByOne({ home, summary, sources, candidates, now: clock().toISOString() });
   for (const entry of summary.sources) {
     for (const key of SOURCE_COUNTS) summary.totals[key] += entry[key];
   }
@@ -432,7 +508,7 @@ export async function runDiscovery({ home, summary, sources, blocklist, clock })
     const boardScope = Boolean(result.closeScope) && Array.isArray(result.closeScope.boards) && result.status !== 'blocked';
     if (result.closeScope && (entry.complete || boardScope)) scopes.push({ ...result.closeScope, source });
   }
-  return finishRun({ home, summary, found, scopes, blocklist, clock });
+  return finishRun({ home, summary, found, scopes, blocklist, clock, sources });
 }
 
 export async function discover({

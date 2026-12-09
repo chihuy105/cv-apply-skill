@@ -655,7 +655,8 @@ test('discover reads listed Greenhouse boards after LinkedIn and keeps profile c
   assert.equal(summary.boards[0].status, 'ok');
   assert.equal(summary.sources[1].found, summary.boards[0].matched);
   assert.equal(summary.profiles[0].found, summary.sources[0].found);
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 3);
+  assert.equal(summary.descriptions.failed, 1);
 });
 
 test('discover reads an enabled ITviec source without requiring LinkedIn sign-in', async (t) => {
@@ -1106,4 +1107,265 @@ test('discover rejects a page whose location filter mismatches requested locatio
 
 test('LOAD_CARDS_SCRIPT selects job-card-component-ref- elements', () => {
   assert.equal(LOAD_CARDS_SCRIPT.includes('job-card-component-ref-'), true);
+});
+
+test('runDiscovery saves board list descriptions on first write and updates only when changed', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  const card = {
+    id: '0a1b2c3d-0000-4000-8000-000000000001',
+    source: 'lever',
+    board: 'acme',
+    url: 'https://jobs.lever.co/acme/0a1b2c3d-0000-4000-8000-000000000001',
+    title: 'Flutter Engineer',
+    company: 'Acme',
+    location: 'Remote',
+    workType: 'remote',
+    postedAt: null,
+    easyApply: null,
+  };
+  let description = 'Build apps.';
+  const leverSource = {
+    source: 'lever',
+    read: async (found) => {
+      found.push({ profileId: 'mobile', card, description });
+      return { status: 'ok', reason: null, complete: true, closeScope: { profileIds: ['mobile'], boards: ['acme'] } };
+    },
+  };
+  const first = await runDiscovery({ home, summary: runnerSummary(), sources: [leverSource], blocklist: [], clock: () => new Date(FIXED_TIME) });
+  assert.equal(first.summary.descriptions.fromBoardLists, 1);
+  assert.equal(first.summary.descriptions.saved, 1);
+  const key = `lever:${card.id}`;
+  const job = readDocument(home, 'jobs').jobs[key];
+  assert.equal(job.descriptionFile, `descriptions/lever_${card.id}.txt`);
+  assert.equal(job.descriptionSource, 'board-api');
+  assert.equal(job.descriptionTruncated, false);
+  assert.match(job.descriptionSha256, /^[0-9a-f]{64}$/);
+  const file = join(home, job.descriptionFile);
+  assert.equal(readFileSync(file, 'utf8'), 'Build apps.\n');
+  assert.equal(statSync(file).mode & 0o777, 0o600);
+  const sha1 = job.descriptionSha256;
+
+  const second = await runDiscovery({ home, summary: runnerSummary(), sources: [leverSource], blocklist: [], clock: () => new Date('2026-12-01T00:00:00.000Z') });
+  assert.equal(second.summary.descriptions.fromBoardLists, 0);
+  assert.equal(second.summary.descriptions.saved, 0);
+
+  description = 'Build mobile apps.';
+  const third = await runDiscovery({ home, summary: runnerSummary(), sources: [leverSource], blocklist: [], clock: () => new Date('2026-12-02T00:00:00.000Z') });
+  assert.equal(third.summary.descriptions.fromBoardLists, 1);
+  assert.equal(readFileSync(file, 'utf8'), 'Build mobile apps.\n');
+  assert.notEqual(readDocument(home, 'jobs').jobs[key].descriptionSha256, sha1);
+});
+
+test('runDiscovery respects pasted, legacy, forgotten, closed, blocklisted and repost guards for descriptions', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  mkdirSync(join(home, 'descriptions'), { recursive: true, mode: 0o700 });
+  writeFileSync(join(home, 'descriptions', 'lever_0a1b2c3d-0000-4000-8000-000000000001.txt'), 'Pasted.\n', { mode: 0o600 });
+  writeFileSync(join(home, 'descriptions', 'lever_0a1b2c3d-0000-4000-8000-000000000002.txt'), 'Legacy.\n', { mode: 0o600 });
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs['lever:0a1b2c3d-0000-4000-8000-000000000001'] = seededJob('lever:0a1b2c3d-0000-4000-8000-000000000001', {
+      source: 'lever',
+      sourceId: '0a1b2c3d-0000-4000-8000-000000000001',
+      board: 'acme',
+      descriptionFile: 'descriptions/lever_0a1b2c3d-0000-4000-8000-000000000001.txt',
+      descriptionSource: 'pasted',
+    });
+    doc.jobs['lever:0a1b2c3d-0000-4000-8000-000000000002'] = seededJob('lever:0a1b2c3d-0000-4000-8000-000000000002', {
+      source: 'lever',
+      sourceId: '0a1b2c3d-0000-4000-8000-000000000002',
+      board: 'acme',
+      descriptionFile: 'descriptions/lever_0a1b2c3d-0000-4000-8000-000000000002.txt',
+    });
+    doc.jobs['lever:0a1b2c3d-0000-4000-8000-000000000003'] = seededJob('lever:0a1b2c3d-0000-4000-8000-000000000003', {
+      source: 'lever',
+      sourceId: '0a1b2c3d-0000-4000-8000-000000000003',
+      board: 'acme',
+      descriptionForgottenAt: '2026-11-29T00:00:00.000Z',
+    });
+    doc.jobs['lever:0a1b2c3d-0000-4000-8000-000000000004'] = seededJob('lever:0a1b2c3d-0000-4000-8000-000000000004', {
+      source: 'lever',
+      sourceId: '0a1b2c3d-0000-4000-8000-000000000004',
+      board: 'acme',
+      status: 'closed',
+      closedAt: '2026-11-29T00:00:00.000Z',
+      closedReason: 'manual',
+    });
+    doc.jobs['linkedin:4000000009'] = seededJob('linkedin:4000000009', {
+      title: 'Flutter Engineer',
+      normalizedTitle: 'flutter engineer',
+      company: 'Fabrikam',
+      normalizedCompany: 'fabrikam',
+      location: 'Remote',
+      firstSeenAt: '2026-11-20T00:00:00.000Z',
+    });
+  });
+  const card = (id, company = 'Acme', title = 'Old Role') => ({
+    id,
+    source: 'lever',
+    board: 'acme',
+    url: `https://jobs.lever.co/acme/${id}`,
+    title,
+    company,
+    location: 'Remote',
+    workType: null,
+    postedAt: null,
+    easyApply: null,
+  });
+  const sources = [{
+    source: 'lever',
+    read: async (found) => {
+      found.push({ profileId: 'mobile', card: card('0a1b2c3d-0000-4000-8000-000000000001'), description: 'Board overwrite 1' });
+      found.push({ profileId: 'mobile', card: card('0a1b2c3d-0000-4000-8000-000000000002'), description: 'Board overwrite 2' });
+      found.push({ profileId: 'mobile', card: card('0a1b2c3d-0000-4000-8000-000000000003'), description: 'Forgotten' });
+      found.push({ profileId: 'mobile', card: card('0a1b2c3d-0000-4000-8000-000000000004'), description: 'Closed' });
+      found.push({ profileId: 'mobile', card: card('0a1b2c3d-0000-4000-8000-000000000005', 'Contoso Ltd'), description: 'Blocked' });
+      found.push({ profileId: 'mobile', card: card('0a1b2c3d-0000-4000-8000-000000000006', 'Fabrikam', 'Flutter Engineer'), description: 'Repost' });
+      return { status: 'ok', reason: null, complete: true };
+    },
+  }];
+  const { summary } = await runDiscovery({ home, summary: runnerSummary(), sources, blocklist: ['Contoso Ltd'], clock: () => new Date(FIXED_TIME) });
+  assert.equal(summary.descriptions.fromBoardLists, 0);
+  assert.equal(readFileSync(join(home, 'descriptions', 'lever_0a1b2c3d-0000-4000-8000-000000000001.txt'), 'utf8'), 'Pasted.\n');
+  assert.equal(readFileSync(join(home, 'descriptions', 'lever_0a1b2c3d-0000-4000-8000-000000000002.txt'), 'utf8'), 'Legacy.\n');
+  assert.equal(existsSync(join(home, 'descriptions', 'lever_0a1b2c3d-0000-4000-8000-000000000003.txt')), false);
+  assert.equal(existsSync(join(home, 'descriptions', 'lever_0a1b2c3d-0000-4000-8000-000000000004.txt')), false);
+  assert.equal(existsSync(join(home, 'descriptions', 'lever_0a1b2c3d-0000-4000-8000-000000000005.txt')), false);
+  assert.equal(existsSync(join(home, 'descriptions', 'lever_0a1b2c3d-0000-4000-8000-000000000006.txt')), false);
+});
+
+test('runDiscovery reads Greenhouse descriptions one by one, orders candidates and retries deferred and failed', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  mkdirSync(join(home, 'descriptions'), { recursive: true, mode: 0o700 });
+  writeFileSync(join(home, 'descriptions', 'greenhouse_102.txt'), 'Already here.\n', { mode: 0o600 });
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs['greenhouse:101'] = seededJob('greenhouse:101', {
+      source: 'greenhouse',
+      sourceId: '101',
+      board: 'acme',
+      firstSeenAt: '2026-11-10T00:00:00.000Z',
+      descriptionFailedAt: '2026-11-15T00:00:00.000Z',
+    });
+    doc.jobs['greenhouse:102'] = seededJob('greenhouse:102', {
+      source: 'greenhouse',
+      sourceId: '102',
+      board: 'acme',
+      firstSeenAt: '2026-11-20T00:00:00.000Z',
+      descriptionFile: 'descriptions/greenhouse_102.txt',
+      descriptionSource: 'board-api',
+    });
+  });
+  const ghCard = (id) => ({
+    id,
+    source: 'greenhouse',
+    board: 'acme',
+    url: `https://job-boards.greenhouse.io/acme/jobs/${id}`,
+    title: `Flutter Engineer ${id}`,
+    company: 'Acme',
+    location: 'Remote',
+    workType: null,
+    postedAt: null,
+    easyApply: null,
+  });
+  const calls = [];
+  let mode = 'defer-103';
+  const ghSource = {
+    source: 'greenhouse',
+    read: async (found) => {
+      for (const id of ['101', '102', '103', '104']) found.push({ profileId: 'mobile', card: ghCard(id) });
+      return { status: 'ok', reason: null, complete: true, closeScope: { profileIds: ['mobile'], boards: ['acme'] } };
+    },
+    describe: async (candidates) => {
+      calls.push(candidates);
+      if (mode === 'defer-103') {
+        return { texts: new Map([['greenhouse:104', 'Role 104']]), fetched: 1, failed: [], deferred: 2, reason: 'deferred' };
+      }
+      return { texts: new Map([['greenhouse:103', 'Role 103']]), fetched: 1, failed: ['greenhouse:101'], deferred: 0, reason: null };
+    },
+  };
+  const first = await runDiscovery({ home, summary: runnerSummary(), sources: [ghSource], blocklist: [], clock: () => new Date(FIXED_TIME) });
+  assert.deepEqual(calls[0], [
+    { id: 'greenhouse:103', board: 'acme', sourceId: '103' },
+    { id: 'greenhouse:104', board: 'acme', sourceId: '104' },
+    { id: 'greenhouse:101', board: 'acme', sourceId: '101' },
+  ]);
+  assert.equal(first.summary.descriptions.readOneByOne, 1);
+  assert.equal(first.summary.descriptions.deferred, 2);
+  assert.equal(readFileSync(join(home, 'descriptions', 'greenhouse_104.txt'), 'utf8'), 'Role 104\n');
+
+  mode = 'finish';
+  const second = await runDiscovery({ home, summary: runnerSummary(), sources: [ghSource], blocklist: [], clock: () => new Date('2026-12-01T00:00:00.000Z') });
+  assert.deepEqual(calls[1], [
+    { id: 'greenhouse:103', board: 'acme', sourceId: '103' },
+    { id: 'greenhouse:101', board: 'acme', sourceId: '101' },
+  ]);
+  assert.equal(second.summary.descriptions.readOneByOne, 1);
+  assert.equal(second.summary.descriptions.failed, 1);
+  assert.equal(readFileSync(join(home, 'descriptions', 'greenhouse_103.txt'), 'utf8'), 'Role 103\n');
+  assert.equal(readDocument(home, 'jobs').jobs['greenhouse:101'].descriptionFailedAt, '2026-12-01T00:00:00.000Z');
+});
+
+test('runDiscovery leaves run outcome and closes untouched when describe exhausts budget or throws', async (t) => {
+  const ghCard = {
+    id: '201',
+    source: 'greenhouse',
+    board: 'acme',
+    url: 'https://job-boards.greenhouse.io/acme/jobs/201',
+    title: 'Flutter Engineer',
+    company: 'Acme',
+    location: 'Remote',
+    workType: null,
+    postedAt: null,
+    easyApply: null,
+  };
+  const runWith = async (describe) => {
+    const home = setupHome(t, { withLeader: false });
+    updateDocument(home, 'jobs', (doc) => {
+      doc.jobs['greenhouse:900'] = seededJob('greenhouse:900', { source: 'greenhouse', sourceId: '900', board: 'acme', lastSeenAt: '2026-10-01T00:00:00.000Z' });
+    });
+    const source = {
+      source: 'greenhouse',
+      read: async (found) => {
+        found.push({ profileId: 'mobile', card: ghCard });
+        return { status: 'ok', reason: null, complete: true, closeScope: { profileIds: ['mobile'], boards: ['acme'] } };
+      },
+      ...(describe ? { describe } : {}),
+    };
+    const res = await runDiscovery({ home, summary: runnerSummary(), sources: [source], blocklist: [], clock: () => new Date(FIXED_TIME) });
+    return { ...res, closedStatus: readDocument(home, 'jobs').jobs['greenhouse:900'].status };
+  };
+
+  const baseline = await runWith(null);
+  const exhausted = await runWith(async () => ({ texts: new Map(), fetched: 0, failed: [], deferred: 3, reason: 'the 120 seconds ... were used up' }));
+  assert.equal(exhausted.exitCode, baseline.exitCode);
+  assert.equal(exhausted.summary.outcome, baseline.summary.outcome);
+  assert.deepEqual(exhausted.summary.boards, baseline.summary.boards);
+  assert.deepEqual(exhausted.summary.sources.map((s) => s.closed), baseline.summary.sources.map((s) => s.closed));
+  assert.equal(exhausted.closedStatus, baseline.closedStatus);
+  assert.equal(exhausted.summary.descriptions.deferred, 3);
+
+  const thrown = await runWith(async () => { throw new Error('describe exploded'); });
+  assert.equal(thrown.exitCode, baseline.exitCode);
+  assert.equal(thrown.summary.outcome, baseline.summary.outcome);
+  assert.match(thrown.summary.descriptions.reason, /describe exploded/);
+});
+
+test('runDiscovery prunes closed descriptions older than 60 days', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  mkdirSync(join(home, 'descriptions'), { recursive: true, mode: 0o700 });
+  writeFileSync(join(home, 'descriptions', 'greenhouse_901.txt'), 'Old closed.\n', { mode: 0o600 });
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs['greenhouse:901'] = seededJob('greenhouse:901', {
+      source: 'greenhouse',
+      sourceId: '901',
+      board: 'acme',
+      status: 'closed',
+      closedAt: '2026-09-01T00:00:00.000Z',
+      closedReason: 'unseen',
+      descriptionFile: 'descriptions/greenhouse_901.txt',
+      descriptionSource: 'board-api',
+    });
+  });
+  const { summary } = await runDiscovery({ home, summary: runnerSummary(), sources: [okLinkedIn()], blocklist: [], clock: () => new Date(FIXED_TIME) });
+  assert.equal(summary.descriptions.removed, 1);
+  assert.equal(existsSync(join(home, 'descriptions', 'greenhouse_901.txt')), false);
+  assert.equal(readDocument(home, 'jobs').jobs['greenhouse:901'].descriptionFile, undefined);
 });
