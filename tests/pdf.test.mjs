@@ -608,3 +608,56 @@ test('CLI pdf generate enforces preconditions and stdin input', (t) => {
   assert.equal(emptyInput.status, 2);
   assert.match(emptyInput.stderr, /cvUpdatedAt/);
 });
+
+test('generatePdf reads zone-less cvUpdatedAt as UTC regardless of local TZ', async (t) => {
+  const hadTz = Object.hasOwn(process.env, 'TZ');
+  const prevTz = process.env.TZ;
+  process.env.TZ = 'Asia/Ho_Chi_Minh';
+  t.after(() => {
+    if (hadTz) process.env.TZ = prevTz;
+    else delete process.env.TZ;
+  });
+
+  const home = setupProfileHome(t);
+  const printUrl = 'https://cvbuilderkit.com/print#t=abcdefghijklmnop1234';
+  const { factory: primeFactory } = makeFakeBrowserFactory();
+  const { WebSocketImpl } = makeFakeWebSocketClass({
+    targets: [{ targetId: 'T1', type: 'page', url: printUrl }],
+  });
+  const primed = await generatePdf({
+    home,
+    profileId: 'backend',
+    input: { cvUpdatedAt: '2026-12-09 23:16:30', url: printUrl },
+    agentBrowserVersion: '0.38.1',
+    browserFactory: primeFactory,
+    now: () => NOW,
+    sleep: () => {},
+    WebSocketImpl,
+  });
+  assert.equal(primed.pdf.generated.cvUpdatedAt, '2026-12-09T23:16:30.000Z');
+
+  const { factory: cacheFactory, runs } = makeFakeBrowserFactory();
+  const hitZoneless = await generatePdf({
+    home,
+    profileId: 'backend',
+    input: { cvUpdatedAt: '2026-12-09 23:16:30' },
+    agentBrowserVersion: '0.38.1',
+    browserFactory: cacheFactory,
+    sleep: () => {},
+    WebSocketImpl,
+  });
+  assert.equal(hitZoneless.cached, true);
+  assert.equal(runs.length, 0);
+
+  const hitUtc = await generatePdf({
+    home,
+    profileId: 'backend',
+    input: { cvUpdatedAt: '2026-12-09T23:16:30Z' },
+    agentBrowserVersion: '0.38.1',
+    browserFactory: cacheFactory,
+    sleep: () => {},
+    WebSocketImpl,
+  });
+  assert.equal(hitUtc.cached, true);
+  assert.equal(runs.length, 0);
+});

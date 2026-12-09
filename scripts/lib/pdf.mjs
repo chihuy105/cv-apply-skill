@@ -21,6 +21,7 @@ export const PRINT_TIMEOUT_MS = 60000;
 const CV_ID = /^[A-Za-z0-9_-]{1,100}$/;
 const TOKEN = /^[A-Za-z0-9._~-]{16,4096}$/;
 const INPUT_KEYS = ['cvUpdatedAt', 'url'];
+const ZONELESS_TIME = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?$/;
 const MAX_DECODED_BYTES = 64 * 1024 * 1024;
 const MAX_DEPTH = 8;
 const MAX_TREE_DEPTH = 20;
@@ -119,7 +120,8 @@ function parseInput(input) {
     if (!INPUT_KEYS.includes(key)) throw new UserError(`${key} is not accepted. Accepted keys: ${INPUT_KEYS.join(', ')}.`);
   }
   const raw = typeof input.cvUpdatedAt === 'string' ? input.cvUpdatedAt.trim() : '';
-  const ms = raw && raw.length <= 40 ? Date.parse(raw) : Number.NaN;
+  const zoned = ZONELESS_TIME.test(raw) ? `${raw.replace(' ', 'T')}Z` : raw;
+  const ms = raw && raw.length <= 40 ? Date.parse(zoned) : Number.NaN;
   if (Number.isNaN(ms)) throw new UserError("cvUpdatedAt must be the CV's updatedAt time from list_cvs.");
   if (input.url !== undefined && (typeof input.url !== 'string' || !input.url.trim())) throw new UserError('url must be the link get_cv_print_link returned.');
   return { cvUpdatedAt: new Date(ms).toISOString(), url: input.url === undefined ? null : input.url };
