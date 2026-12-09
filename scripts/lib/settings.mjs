@@ -2,6 +2,7 @@ import { chmodSync, closeSync, copyFileSync, existsSync, openSync, readSync, sta
 import { join, resolve } from 'node:path';
 import { UserError } from './store.mjs';
 import { BOARD_NAME, BOARD_REGIONS, BOARD_SOURCES, SOURCES, VN_SOURCES } from './sources.mjs';
+import { APPLY_SOURCES, DAILY_CEILING, countLinkedinUtcDay, countLocalDay, effectiveCap, linkedinCeiling, localDateOf, normalizeLimits, submittedRecords, systemTimeZone, utcDateOf } from './apply-limits.mjs';
 
 export const WORK_TYPES = ['onsite', 'hybrid', 'remote'];
 export const SENIORITY = ['internship', 'entry', 'associate', 'mid-senior', 'director', 'executive'];
@@ -34,6 +35,32 @@ export function slugify(name) {
 
 export function normalizeCompanyName(name) {
   return String(name).normalize('NFKC').toLowerCase().trim().replace(/\s+/g, ' ');
+}
+
+const LEGAL_SUFFIXES = new Set(['inc', 'incorporated', 'llc', 'ltd', 'limited', 'gmbh', 'jsc', 'corp', 'corporation', 'co', 'company', 'plc', 'pte', 'pty', 'sa', 'ag', 'bv', 'nv', 'srl', 'sas', 'oy', 'ab', 'kk', 'llp', 'lp', 'lda', 'ltda', 'sarl', 'spa', 'tnhh', 'cp']);
+const LEGAL_PREFIXES = [['cong', 'ty', 'tnhh'], ['cong', 'ty', 'co', 'phan'], ['cong', 'ty', 'cp'], ['cong', 'ty']];
+
+export function companyKey(name) {
+  if (typeof name !== 'string') return '';
+  const tokens = name
+    .normalize('NFKD')
+    .replace(/[̀-ͯ]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'D')
+    .toLowerCase()
+    .replace(/\./g, '')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim()
+    .split(' ')
+    .filter(Boolean);
+  for (const prefix of LEGAL_PREFIXES) {
+    if (tokens.length > prefix.length && prefix.every((token, index) => tokens[index] === token)) {
+      tokens.splice(0, prefix.length);
+      break;
+    }
+  }
+  while (tokens.length > 1 && LEGAL_SUFFIXES.has(tokens[tokens.length - 1])) tokens.pop();
+  return tokens.join(' ');
 }
 
 function text(value, label, max) {
@@ -142,6 +169,19 @@ function findProfile(doc, id) {
   return profile;
 }
 
+const REVIEW_VERDICTS = ['passed', 'flagged'];
+
+function profileReview(raw, basedOnCvId, now) {
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  if (basedOnCvId === null) throw new UserError('review applies only to a tailored CV copy, which needs basedOnCvId.');
+  if (typeof raw !== 'object' || Array.isArray(raw)) throw new UserError('review must be an object with verdict and protectedFieldsMatch.');
+  if (!REVIEW_VERDICTS.includes(raw.verdict)) throw new UserError(`review.verdict must be one of: ${REVIEW_VERDICTS.join(', ')}.`);
+  if (typeof raw.protectedFieldsMatch !== 'boolean') throw new UserError('review.protectedFieldsMatch must be true or false, exactly as create_cv_variant returned it.');
+  const reviewedAt = typeof raw.reviewedAt === 'string' && !Number.isNaN(Date.parse(raw.reviewedAt)) ? raw.reviewedAt : now;
+  return { verdict: raw.verdict, protectedFieldsMatch: raw.protectedFieldsMatch, reviewedAt };
+}
+
 export function upsertProfile(doc, input, now = new Date().toISOString()) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new UserError('The profile must be a JSON object.');
   const name = text(input.name, 'name', 60);
@@ -170,6 +210,7 @@ export function upsertProfile(doc, input, now = new Date().toISOString()) {
     experienceLevel = seniorityFromYears(yearsOfExperience);
   }
   const tags = optionalTextList(input.tags, 'tags', MAX_PROFILE_TAGS, 100);
+  const review = profileReview(input.review, basedOnCvId, now);
   const search = input.search === undefined || input.search === null ? {} : input.search;
   if (typeof search !== 'object' || Array.isArray(search)) throw new UserError('search must be an object.');
   const postedWithin = search.postedWithin === undefined || search.postedWithin === null ? 'week' : search.postedWithin;
@@ -177,6 +218,7 @@ export function upsertProfile(doc, input, now = new Date().toISOString()) {
   const clash = doc.profiles.find((item) => item.cvId === cvId && item.id !== id);
   if (clash) throw new UserError(`CV ${cvId} already backs search profile "${clash.id}"; each category CV has exactly one search profile.`);
   const existing = doc.profiles.find((item) => item.id === id);
+  const keptReview = existing && existing.cvId === cvId && (existing.basedOnCvId ?? null) === basedOnCvId && basedOnCvId !== null ? existing.review ?? null : null;
   const profile = {
     id,
     name,
@@ -187,6 +229,7 @@ export function upsertProfile(doc, input, now = new Date().toISOString()) {
     yearsOfExperience,
     experienceLevel,
     tags,
+    review: review !== undefined ? review : keptReview,
     search: {
       keywords: textList(search.keywords, 'search.keywords', 10, 100),
       locations: locationList(search.locations),
@@ -213,10 +256,123 @@ export function removeProfile(doc, id) {
 export function setDailyCap(config, raw, acceptRisk, now = new Date().toISOString()) {
   const value = typeof raw === 'number' ? raw : /^\d+$/.test(String(raw ?? '').trim()) ? Number(String(raw).trim()) : Number.NaN;
   if (!Number.isSafeInteger(value) || value < 0) throw new UserError('The daily cap must be a whole number, 0 or higher.');
+  if (value > DAILY_CEILING) throw new UserError(`The daily cap can be at most ${DAILY_CEILING}; cv-apply never sends more than ${DAILY_CEILING} applications a day.`);
   if (value > 0 && acceptRisk !== true) throw new UserError('A daily cap above 0 needs --accept-risk, passed only after the user has read and accepted the LinkedIn account-ban warning.');
   config.autoSubmit.dailyCap = value;
   if (value > 0) config.autoSubmit.riskAcceptedAt = now;
-  return config.autoSubmit;
+  return { ...config.autoSubmit, ...effectiveCap(config) };
+}
+
+export const COMPANY_APPLY_NOTICE = 'cv-apply will fill and send company job forms in a browser window you can watch. Some sites use automatic checks against automated forms; cv-apply stops at any check and never gets past one.';
+
+export function linkedinApplyWarning(perDay = 5) {
+  return `Filling in LinkedIn applications with cv-apply breaks LinkedIn's User Agreement, which forbids bots and automated tools. LinkedIn may restrict or permanently ban this account, and you could lose your connections and messages. cv-apply handles at most ${perDay} LinkedIn applications a day, one at a time, and stops at any LinkedIn warning, but it cannot make this safe. Do you accept this risk for this account?`;
+}
+
+export function applySettings(config) {
+  const raw = config.apply && typeof config.apply === 'object' && !Array.isArray(config.apply) ? config.apply : {};
+  const sources = raw.sources && typeof raw.sources === 'object' && !Array.isArray(raw.sources) ? raw.sources : {};
+  const off = raw.linkedinOff && typeof raw.linkedinOff === 'object' && typeof raw.linkedinOff.reason === 'string' && typeof raw.linkedinOff.at === 'string' ? raw.linkedinOff : null;
+  config.apply = {
+    sources,
+    linkedinApplyRiskAcceptedAt: typeof raw.linkedinApplyRiskAcceptedAt === 'string' ? raw.linkedinApplyRiskAcceptedAt : null,
+    linkedinOff: off,
+  };
+  return config.apply;
+}
+
+export function listApplySources(config) {
+  const { sources } = applySettings(config);
+  return APPLY_SOURCES.map((source) => {
+    const enabledAt = sources[source] && typeof sources[source].enabledAt === 'string' ? sources[source].enabledAt : null;
+    return { source, label: SOURCES[source].label, on: enabledAt !== null, enabledAt };
+  });
+}
+
+function applySource(raw) {
+  if (APPLY_SOURCES.includes(raw)) return raw;
+  throw new UserError(`The apply source must be one of: ${APPLY_SOURCES.join(', ')}.`);
+}
+
+export function enableApply(config, raw, acceptRisk, now = new Date().toISOString()) {
+  const source = applySource(raw);
+  const apply = applySettings(config);
+  const first = !apply.sources[source] || typeof apply.sources[source].enabledAt !== 'string';
+  if (source === 'linkedin') {
+    if (acceptRisk !== true) throw new UserError(`${linkedinApplyWarning()} Turning on LinkedIn applying needs --accept-risk, passed only after the user has read this warning and answered yes.`);
+    apply.linkedinApplyRiskAcceptedAt = now;
+    apply.linkedinOff = null;
+  }
+  if (first) apply.sources[source] = { enabledAt: now };
+  return { source, on: true, notice: source !== 'linkedin' && first ? COMPANY_APPLY_NOTICE : null, sources: listApplySources(config) };
+}
+
+export function disableApply(config, raw) {
+  const source = applySource(raw);
+  delete applySettings(config).sources[source];
+  return { source, on: false, sources: listApplySources(config) };
+}
+
+const APPLICANT_KEYS = ['firstName', 'lastName', 'email', 'phone', 'location', 'currentCompany', 'links', 'cvId'];
+const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const PHONE = /^\+?[0-9 ().-]{4,40}$/;
+
+function applicantLinks(value) {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) throw new UserError('links must be a list of { label, url } objects.');
+  if (value.length > 10) throw new UserError('links allows at most 10 entries.');
+  return value.map((entry) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw new UserError('Each links entry must be an object with label and url.');
+    const label = text(entry.label, 'Each links label', 40);
+    const raw = text(entry.url, 'Each links url', 500);
+    let url;
+    try {
+      url = new URL(raw);
+    } catch {
+      throw new UserError(`links url "${raw}" is not a valid link.`);
+    }
+    if (url.protocol !== 'https:' || url.username || url.password) throw new UserError(`links url "${raw}" must start with https:// and hold no user name or password.`);
+    return { label, url: url.toString() };
+  });
+}
+
+export function parseApplicant(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new UserError('The applicant must be a JSON object.');
+  for (const key of Object.keys(input)) {
+    if (!APPLICANT_KEYS.includes(key)) throw new UserError(`${key} is not accepted. Accepted keys: ${APPLICANT_KEYS.join(', ')}.`);
+  }
+  const email = text(input.email, 'email', 254);
+  if (!EMAIL.test(email)) throw new UserError('email is not a valid email address.');
+  const phone = optionalText(input.phone, 'phone', 40);
+  if (phone !== null && !PHONE.test(phone)) throw new UserError('phone may hold only digits, spaces, brackets, dots, dashes and a leading +.');
+  return {
+    firstName: text(input.firstName, 'firstName', 100),
+    lastName: text(input.lastName, 'lastName', 100),
+    email,
+    phone,
+    location: optionalText(input.location, 'location', 200),
+    currentCompany: optionalText(input.currentCompany, 'currentCompany', 200),
+    links: applicantLinks(input.links),
+    cvId: text(input.cvId, 'cvId', 100),
+  };
+}
+
+export function applicantOf(config) {
+  const value = config && config.applicant;
+  return value && typeof value === 'object' && !Array.isArray(value) && typeof value.email === 'string' && typeof value.confirmedAt === 'string' ? value : null;
+}
+
+export function setApplicant(config, input, { confirmed = false, now = new Date().toISOString() } = {}) {
+  const next = parseApplicant(input);
+  const previous = applicantOf(config);
+  const changes = APPLICANT_KEYS
+    .filter((key) => JSON.stringify(previous ? previous[key] ?? null : null) !== JSON.stringify(next[key]))
+    .map((key) => ({ field: key, from: previous ? previous[key] ?? null : null, to: next[key] }));
+  if (confirmed !== true) {
+    return { saved: false, applicant: next, changes, note: 'Nothing was saved. Show these details to the user and save them with applicant set --confirmed only after they confirm them.' };
+  }
+  config.applicant = { ...next, confirmedAt: now };
+  return { saved: true, applicant: config.applicant, changes };
 }
 
 export function addToBlocklist(config, names) {
@@ -393,7 +549,31 @@ export function compareVersions(a, b) {
   return 0;
 }
 
-export function buildStatus({ home, config, profiles, agentBrowserVersion, browserProfileExists, fileExists, browser = 'agent-browser' }) {
+function applyStatus({ config, pending, applications, applyLock, now, timeZone }) {
+  const apply = applySettings(config);
+  const limits = normalizeLimits(pending && pending.limits);
+  const pendingList = pending && Array.isArray(pending.pending) ? pending.pending : [];
+  const records = submittedRecords(applications && Array.isArray(applications.applications) ? applications.applications : [], pendingList);
+  const cap = effectiveCap(config);
+  const usedToday = countLocalDay(records, now, timeZone);
+  const linkedin = linkedinCeiling(limits, now);
+  const linkedinUsed = countLinkedinUtcDay(records, now);
+  const applicant = applicantOf(config);
+  return {
+    sources: listApplySources(config),
+    linkedinApplyRiskAcceptedAt: apply.linkedinApplyRiskAcceptedAt,
+    linkedinOff: apply.linkedinOff,
+    cap: { ...cap, usedToday, remainingToday: Math.max(0, cap.effectiveCap - usedToday), localDate: localDateOf(now, timeZone) },
+    linkedin: { ...linkedin, usedToday: linkedinUsed, remaining: Math.max(0, linkedin.ceiling - linkedinUsed), utcDate: utcDateOf(now), pausedToday: limits.linkedin.pausedUtcDate === utcDateOf(now), rampStartedAt: limits.linkedin.rampStartedAt },
+    pausedToday: limits.pausedLocalDate === localDateOf(now, timeZone),
+    pending: pendingList.length,
+    lock: applyLock,
+    applicant: applicant ? { confirmedAt: applicant.confirmedAt, cvId: applicant.cvId } : null,
+    generatedPdfs: false,
+  };
+}
+
+export function buildStatus({ home, config, profiles, agentBrowserVersion, browserProfileExists, fileExists, browser = 'agent-browser', pending = null, applications = null, applyLock = null, now = new Date().toISOString(), timeZone = systemTimeZone() }) {
   const missing = [];
   const agentBrowser = {
     installed: Boolean(agentBrowserVersion),
@@ -409,7 +589,7 @@ export function buildStatus({ home, config, profiles, agentBrowserVersion, brows
   }
   if (profiles.profiles.length === 0) missing.push('search-profiles');
   const profileSummaries = profiles.profiles.map((profile) => {
-    const ready = profile.pdf.autoGenerate === true || (Boolean(profile.pdf.ownPdf) && fileExists(profile.pdf.ownPdf));
+    const ready = profile.pdf.autoGenerate !== true && Boolean(profile.pdf.ownPdf) && fileExists(profile.pdf.ownPdf);
     if (!ready) missing.push(`pdf:${profile.id}`);
     return {
       id: profile.id,
@@ -419,7 +599,7 @@ export function buildStatus({ home, config, profiles, agentBrowserVersion, brows
       basedOnCvId: profile.basedOnCvId ?? null,
       yearsOfExperience: profile.yearsOfExperience ?? null,
       experienceLevel: profile.experienceLevel ?? null,
-      pdf: { autoGenerate: profile.pdf.autoGenerate, ownPdf: profile.pdf.ownPdf, ready },
+      pdf: { autoGenerate: profile.pdf.autoGenerate, ownPdf: profile.pdf.ownPdf, ready, autoAvailable: false },
     };
   });
   return {
@@ -437,6 +617,7 @@ export function buildStatus({ home, config, profiles, agentBrowserVersion, brows
       signedInAt: config.browser.signedInAt,
     },
     autoSubmit: config.autoSubmit,
+    apply: applyStatus({ config, pending, applications, applyLock, now, timeZone }),
     companyBlocklist: config.companyBlocklist,
     boards: listBoards(config),
     sources: listSources(config),
