@@ -366,7 +366,7 @@ function buildStateFromPlan(home, plan, savedForm) {
     alerts: [],
     sensitiveInputs: 0,
     submit: { present: true, visible: true, disabled: false, text: 'Submit application' },
-    resume: { working: false, success: false, failure: false },
+    resume: { working: false, success: false, failure: false, group: source === 'greenhouse', fieldText: source === 'greenhouse' ? 'Resume/CV* Attach Enter manually' : '', uploaderReady: true },
   };
 }
 
@@ -493,6 +493,7 @@ function createFakeBrowserHarness(home, plan, savedForm, hooks = {}) {
         log.push({ op: 'upload', selector });
         const target = state.controls.find((c) => matchSelector(c, selector));
         if (target) target.files = [plan.pdf.name];
+        if (state.resume.group) state.resume.fieldText = `Resume/CV* ${plan.pdf.name}`;
         if (hooks.onUpload) hooks.onUpload(state);
       },
       checkSubmit() {
@@ -554,6 +555,109 @@ test('fillApply fills a Greenhouse form to review with one send token and no sub
   const pending = readOptionalDocument(home, 'pending');
   assert.equal(pending.tokens.length, 1);
   assert.deepEqual(pending.pending, []);
+});
+
+test('fillApply waits for the Greenhouse uploader before attaching the CV', (t) => {
+  const { home, jobId, form } = setupGreenhouse(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  let reads = 0;
+  const harness = createFakeBrowserHarness(home, plan, form, {
+    onRead: (state) => {
+      reads += 1;
+      if (reads === 3) state.resume.uploaderReady = true;
+    },
+  });
+  harness.state.resume.uploaderReady = false;
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'review');
+  const ops = harness.log.map((e) => e.op);
+  const before = ops.slice(0, ops.indexOf('upload'));
+  assert.equal(before.filter((op) => op === 'read').length, 3);
+  assert.equal(before.filter((op) => op === 'wait').length, 1);
+});
+
+test('fillApply attaches the CV after the wait bound when the Greenhouse uploader never reports ready', (t) => {
+  const { home, jobId, form } = setupGreenhouse(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const harness = createFakeBrowserHarness(home, plan, form);
+  harness.state.resume.uploaderReady = false;
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'review');
+  const ops = harness.log.map((e) => e.op);
+  const before = ops.slice(0, ops.indexOf('upload'));
+  assert.equal(before.filter((op) => op === 'wait').length, FAST_LIMITS.formReadyMs / FAST_LIMITS.pollMs);
+});
+
+test('fillApply keeps the file input check on a Greenhouse page without the new upload field', (t) => {
+  const { home, jobId, form } = setupGreenhouse(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const harness = createFakeBrowserHarness(home, plan, form);
+  harness.state.resume.group = false;
+  harness.state.resume.fieldText = '';
+  harness.state.resume.uploaderReady = false;
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'review');
+  const ops = harness.log.map((e) => e.op);
+  assert.equal(ops.slice(0, ops.indexOf('upload')).includes('wait'), false);
+});
+
+test('fillApply does not count a Greenhouse CV that only sits in the file input', (t) => {
+  const { home, jobId, form } = setupGreenhouse(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const harness = createFakeBrowserHarness(home, plan, form, {
+    onUpload: (state) => {
+      state.resume.fieldText = 'Resume/CV* Attach Enter manually';
+    },
+  });
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'stopped');
+  assert.equal(result.kind, 'upload');
+  assert.match(result.reason, /Greenhouse did not show the CV file after the upload/);
+  assert.deepEqual(harness.state.controls.find((c) => c.id === 'resume').files, [plan.pdf.name]);
+});
+
+test('fillApply stops with the page error when Greenhouse shows an upload error', (t) => {
+  const { home, jobId, form } = setupGreenhouse(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const harness = createFakeBrowserHarness(home, plan, form, {
+    onUpload: (state) => {
+      state.resume.fieldText = 'Resume/CV* Attach Enter manually';
+      state.alerts = ["Cannot read properties of undefined (reading 'uploadFile')"];
+    },
+  });
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'stopped');
+  assert.equal(result.kind, 'error');
+  assert.equal(result.reason, 'The form shows an error message.');
+  assert.match(result.pageText, /uploadFile/);
+  const ops = harness.log.map((e) => e.op);
+  assert.equal(ops.slice(ops.indexOf('upload')).includes('wait'), false);
+});
+
+test('fillApply checks the page before attaching on the read where the Greenhouse uploader becomes ready', (t) => {
+  const { home, jobId, form } = setupGreenhouse(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  let reads = 0;
+  const harness = createFakeBrowserHarness(home, plan, form, {
+    onRead: (state) => {
+      reads += 1;
+      if (reads === 2) {
+        state.resume.uploaderReady = true;
+        state.text = 'This job is no longer accepting applications';
+      }
+    },
+  });
+  harness.state.resume.uploaderReady = false;
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'stopped');
+  assert.equal(result.kind, 'closed');
+  assert.equal(harness.log.some((e) => e.op === 'upload'), false);
 });
 
 test('fillApply handles Lever CV parse wait, settle re-check and clearing prefilled fields', (t) => {

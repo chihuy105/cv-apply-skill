@@ -165,7 +165,7 @@ function readOnScreen(snapshot, ctx, field) {
     return { read: readAshbyField(field, ashbyEntry(snapshot, key), { pdfName: ctx.plan.pdf.name }), controls: [], opts };
   }
   const controls = controlsFor(snapshot, ctx.page.source, field.fieldKey);
-  return { read: readField(field, controls, { snapshot, pdfName: ctx.plan.pdf.name, options: opts }), controls, opts };
+  return { read: readField(field, controls, { snapshot, pdfName: ctx.plan.pdf.name, options: opts, source: ctx.page.source }), controls, opts };
 }
 
 function verify(snapshot, ctx, { resumePending = false } = {}) {
@@ -586,7 +586,21 @@ function throwStop(stop) {
   throw new FormStop(stop.kind, stop.reason, { pageText: stop.pageText });
 }
 
+function waitForUploader(browser, ctx, limits) {
+  let waited = 0;
+  while (true) {
+    const snapshot = browser.read();
+    const stop = pageStop(snapshot, ctx.page);
+    if (stop) throwStop(stop);
+    if (!snapshot.resume.group || snapshot.resume.uploaderReady || waited >= limits.formReadyMs) return;
+    browser.wait(limits.pollMs);
+    waited += limits.pollMs;
+  }
+}
+
 function uploadResume(browser, ctx, limits) {
+  const greenhouse = ctx.page.source === 'greenhouse';
+  if (greenhouse) waitForUploader(browser, ctx, limits);
   browser.upload(ctx.page.resumeSelector);
   if (ctx.page.source === 'lever') {
     let resumeWaited = 0;
@@ -614,6 +628,9 @@ function uploadResume(browser, ctx, limits) {
   while (!hasResume(snapshot)) {
     const stop = pageStop(snapshot, ctx.page);
     if (stop) throwStop(stop);
+    if (greenhouse && snapshot.alerts.length > 0) {
+      throw new FormStop('error', 'The form shows an error message.', { pageText: snapshot.alerts.join(' | ').slice(0, 300) });
+    }
     if (resumeWaited >= limits.resumeMs[ctx.page.source]) {
       throw new FormStop('upload', `${site} did not show the CV file after the upload.`);
     }

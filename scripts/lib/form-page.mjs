@@ -275,6 +275,9 @@ export function validateSnapshot(raw) {
       working: resume.working === true,
       success: resume.success === true,
       failure: resume.failure === true,
+      group: resume.group === true,
+      fieldText: clip(resume.fieldText, 1000),
+      uploaderReady: resume.uploaderReady === true,
     },
     headings: stringList(doc.headings, 10, 300),
     dialogs: stringList(doc.dialogs, 5, 1000),
@@ -462,9 +465,14 @@ export function controlsFor(snapshot, source, fieldKey) {
   return snapshot.controls.filter((control) => (source === 'greenhouse' ? control.id === key : control.name === key));
 }
 
-export function readField(field, controls, { snapshot, pdfName = null, options = [] } = {}) {
+export function readField(field, controls, { snapshot, pdfName = null, options = [], source = null } = {}) {
   const list = Array.isArray(controls) ? controls : [];
   if (field.kind === 'file') {
+    const resumeKey = String(field.fieldKey ?? '').split(',')[0].trim() === 'resume';
+    if (source === 'greenhouse' && snapshot?.resume?.group === true && (field.origin === 'cv-pdf' || resumeKey)) {
+      const shown = Boolean(pdfName) && String(snapshot.resume.fieldText ?? '').includes(pdfName);
+      return { present: true, onScreen: shown ? pdfName : null };
+    }
     const present = list.length > 0;
     const foundInFiles = Boolean(pdfName) && list.some((control) => Array.isArray(control.files) && control.files.includes(pdfName));
     const foundInText = Boolean(pdfName) && typeof snapshot?.text === 'string' && snapshot.text.includes(pdfName);

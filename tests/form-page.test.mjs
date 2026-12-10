@@ -269,6 +269,18 @@ test('readField and compareField handle every control kind, visibility and toler
   assert.equal(resumeTextRead.present, true);
   assert.equal(resumeTextRead.onScreen, 'ada-cv.pdf');
 
+  const ghPending = emptySnapshot({
+    text: 'ada-cv.pdf',
+    controls: [{ tag: 'input', type: 'file', id: 'resume', name: 'resume', visible: false, files: ['ada-cv.pdf'] }],
+    resume: { working: false, success: false, failure: false, group: true, fieldText: 'Resume/CV* Attach Enter manually', uploaderReady: true },
+  });
+  assert.equal(readField(resumeField, controlsFor(ghPending, 'greenhouse', 'resume'), { snapshot: ghPending, pdfName: 'ada-cv.pdf', source: 'greenhouse' }).onScreen, null);
+  const ghAttached = emptySnapshot({ resume: { working: false, success: false, failure: false, group: true, fieldText: 'Resume/CV* ada-cv.pdf', uploaderReady: true } });
+  const ghAttachedRead = readField(resumeField, [], { snapshot: ghAttached, pdfName: 'ada-cv.pdf', source: 'greenhouse' });
+  assert.equal(ghAttachedRead.present, true);
+  assert.equal(ghAttachedRead.onScreen, 'ada-cv.pdf');
+  assert.equal(readField(resumeField, controlsFor(snapshot, 'greenhouse', 'resume'), { snapshot, pdfName: 'ada-cv.pdf', source: 'greenhouse' }).onScreen, 'ada-cv.pdf');
+
   assert.equal(readField(textField, controlsFor(snapshot, 'greenhouse', 'does_not_exist'), { snapshot }).present, false);
   assert.equal(readField(textField, controlsFor(snapshot, 'greenhouse', 'q_hidden'), { snapshot }).present, false);
   assert.equal(fieldSelector('greenhouse', 'first_name,extra'), '[id="first_name"]');
@@ -497,6 +509,22 @@ test('READ_SCRIPT and guardScript read saved Greenhouse and Lever forms in real 
   assert.ok(resume);
   assert.equal(resume.type, 'file');
   assert.equal(resume.visible, false);
+  assert.equal(ghSnap.resume.group, true);
+  assert.equal(ghSnap.resume.uploaderReady, false);
+  assert.match(ghSnap.resume.fieldText, /Resume\/CV/);
+  assert.equal(ghSnap.resume.fieldText.includes('ada-cv.pdf'), false);
+
+  await run(['eval', '--stdin'], "(() => { fetch('/uncacheable_attributes/presigned_fields?fields[]=resume&fields[]=cover_letter'); return true; })()");
+  let ghReady = validateSnapshot(await evalJson(READ_SCRIPT));
+  for (let attempt = 0; attempt < 30 && !ghReady.resume.uploaderReady; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    ghReady = validateSnapshot(await evalJson(READ_SCRIPT));
+  }
+  assert.equal(ghReady.resume.uploaderReady, true);
+
+  await run(['eval', '--stdin'], "(() => { const name = document.createElement('p'); name.textContent = 'ada-cv.pdf'; document.querySelector('[aria-labelledby=\"upload-label-resume\"]').appendChild(name); return true; })()");
+  const ghAttachedSnap = validateSnapshot(await evalJson(READ_SCRIPT));
+  assert.equal(ghAttachedSnap.resume.fieldText.includes('ada-cv.pdf'), true);
 
   await run(['eval', '--stdin'], '(() => { document.getElementById("cv-fixture-menu").style.display = "block"; return true; })()');
   const ghMenuSnap = validateSnapshot(await evalJson(READ_SCRIPT));
@@ -545,7 +573,7 @@ test('READ_SCRIPT and guardScript read saved Greenhouse and Lever forms in real 
   const radios = lvSnap.controls.filter((control) => control.type === 'radio');
   assert.ok(radios.length > 0);
   assert.ok(radios.some((control) => control.value === 'Yes') && radios.some((control) => control.value === 'No'));
-  assert.deepEqual(lvSnap.resume, { working: false, success: false, failure: false });
+  assert.deepEqual(lvSnap.resume, { working: false, success: false, failure: false, group: false, fieldText: '', uploaderReady: false });
 
   await run(['eval', '--stdin'], '(() => { document.querySelector(".resume-upload-success").style.display = "inline-block"; return true; })()');
   const lvSuccess = validateSnapshot(await evalJson(READ_SCRIPT));
