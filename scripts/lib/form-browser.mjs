@@ -105,6 +105,10 @@ export const READ_SCRIPT = String.raw`(() => {
       else if (widget === 'checkbox-group') optionNodes = Array.from(entry.querySelectorAll('.ashby-application-form-input-checkbox-group-option-label'));
       const survey = node.closest('.ashby-survey-form-container');
       const sectionTitle = survey ? survey.querySelector('.ashby-application-form-section-header-title') : null;
+      const valueNode = widget === 'textarea' ? entry.querySelector('textarea') : widget === 'text' || widget === 'autocomplete' ? entry.querySelector('input:not([type="hidden"]):not([type="radio"]):not([type="checkbox"]):not([type="file"])') : null;
+      const fileNode = widget === 'file' ? entry.querySelector('input[type="file"]') : null;
+      const choiceGroup = widget === 'radio-group' || widget === 'checkbox-group';
+      const chosen = widget === 'yesno' ? optionNodes.filter((option) => option.getAttribute('aria-pressed') === 'true') : choiceGroup ? optionNodes.filter((option) => Boolean(option.control && option.control.checked)) : [];
       fieldEntries.push({
         path: clip(node.getAttribute('data-field-path'), 301),
         title: clip(title ? title.innerText : '', 2001),
@@ -115,6 +119,13 @@ export const READ_SCRIPT = String.raw`(() => {
         widget,
         inputType: input ? clip((input.getAttribute('type') || 'text').toLowerCase(), 40) : '',
         options: optionNodes.slice(0, 501).map((option) => clip(option.innerText, 201)),
+        optionFor: choiceGroup ? optionNodes.slice(0, 501).map((option) => clip(option.htmlFor, 300)) : [],
+        selected: chosen.slice(0, 501).map((option) => clip(option.innerText, 201)),
+        value: valueNode ? clip(valueNode.value, 4000) : '',
+        inputId: valueNode ? clip(valueNode.id, 300) : '',
+        files: fileNode && fileNode.files ? Array.from(fileNode.files).slice(0, 10).map((file) => clip(file.name, 300)) : [],
+        text: widget === 'file' ? clip(entry.innerText, 1000) : '',
+        busy: Array.from(entry.querySelectorAll('[role="progressbar"], [aria-busy="true"]')).some(shown),
         visible: shown(entry),
         survey: Boolean(survey),
         section: clip(sectionTitle ? sectionTitle.innerText : '', 300),
@@ -192,8 +203,14 @@ export function guardScript(selector) {
   const wrapping = element.closest('label');
   if (wrapping) labels.push(wrapping.innerText);
   const clickable = element.closest('button, input[type="submit"], input[type="image"], [role="button"], a[href]');
-  const submitLike = Boolean(element.closest('#btn-submit, .template-btn-submit, button[type="submit"], input[type="submit"], input[type="image"], button[form]')) || Boolean(clickable && clickable.tagName === 'BUTTON' && (clickable.getAttribute('type') || 'submit').toLowerCase() === 'submit') || Boolean(clickable && clickable.tagName === 'A');
+  const submitLike = Boolean(element.closest('#btn-submit, .template-btn-submit, .ashby-application-form-submit-button, button[type="submit"], input[type="submit"], input[type="image"], button[form]')) || Boolean(clickable && clickable.tagName === 'BUTTON' && (clickable.getAttribute('type') || 'submit').toLowerCase() === 'submit') || Boolean(clickable && clickable.tagName === 'A');
   const reactSelectPart = element.getAttribute('role') === 'option' || element.getAttribute('role') === 'combobox' || /(^|\s)select__input(\s|$)/.test(element.className || '') || Boolean(element.closest('[class*="select__control"]'));
+  const pathOf = (start) => {
+    let found = null;
+    for (let current = start ? start.closest('[data-field-path]') : null; current; current = current.parentElement ? current.parentElement.closest('[data-field-path]') : null) found = current;
+    return found ? clip(found.getAttribute('data-field-path'), 300) : '';
+  };
+  const control = element.tagName === 'LABEL' ? element.control : null;
   return JSON.stringify({
     count: 1,
     tag: element.tagName.toLowerCase(),
@@ -208,6 +225,19 @@ export function guardScript(selector) {
     multiline: element.tagName === 'TEXTAREA',
     submitLike,
     reactSelectPart,
+    typeAttr: element.hasAttribute('type') ? clip(element.getAttribute('type'), 40).toLowerCase() : null,
+    yesnoOption: element.matches('.ashby-application-form-input-yesno-option'),
+    inYesno: Boolean(element.closest('.ashby-application-form-input-yesno')),
+    dataOption: clip(element.getAttribute('data-option'), 40).toLowerCase(),
+    formOwner: Boolean(element.form),
+    formAttr: element.hasAttribute('form'),
+    inSubmitArea: Boolean(element.closest('a[href], #btn-submit, .template-btn-submit, .ashby-application-form-submit-button, input[type="submit"], input[type="image"]')),
+    fieldPath: pathOf(element),
+    optionLabel: element.matches('.ashby-application-form-input-radio-group-option-label, .ashby-application-form-input-checkbox-group-option-label'),
+    controlType: control ? clip(control.getAttribute('type'), 40).toLowerCase() : '',
+    controlFieldPath: control ? pathOf(control) : '',
+    controlDisabled: Boolean(control && control.disabled),
+    interactiveChild: Boolean(element.querySelector('a[href], button, input[type="submit"], input[type="image"], [role="button"]')),
     visible: shown(element),
     disabled: element.disabled === true || element.getAttribute('aria-disabled') === 'true',
   });
@@ -308,6 +338,16 @@ export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = nul
       guard(selector, 'click');
       call('click', ['click', selector]);
     },
+    press(selector, label) {
+      assertWritable('press');
+      guard(selector, 'press', label);
+      call('click', ['click', selector]);
+    },
+    pick(selector, label) {
+      assertWritable('pick');
+      guard(selector, 'pick', label);
+      call('click', ['click', selector]);
+    },
     upload(selector) {
       assertWritable('upload');
       if (selector !== page.resumeSelector) {
@@ -336,10 +376,12 @@ export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = nul
     },
     checkSubmit() {
       assertWritable('submit');
+      if (!page.submitSelector) throw new FormStop('refused', 'cv-apply does not send applications on this job site yet.');
       guard(page.submitSelector, 'submit');
     },
     submit() {
       assertWritable('submit');
+      if (!page.submitSelector) throw new FormStop('refused', 'cv-apply does not send applications on this job site yet.');
       guard(page.submitSelector, 'submit');
       submitted = true;
       clicked = true;

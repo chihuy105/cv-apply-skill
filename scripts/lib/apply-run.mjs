@@ -7,28 +7,32 @@ import { FetchError } from './ats.mjs';
 import { FORM_PROFILE_DIR } from './form-browser.mjs';
 import {
   FormStop,
+  ashbyEntry,
   compareField,
   controlsFor,
   cssAttr,
   fieldSelector,
   formPage,
   pageStop,
+  readAshbyField,
   readField,
   revealedField,
   screenHash,
   submitOutcome,
+  unplannedAshbyEntries,
   unplannedControls,
-  urlVerdict,
 } from './form-page.mjs';
 import { ASHBY_HOSTS, MAX_FORM_QUESTIONS, applyQuestions, formTarget, parseAshbyForm, robotsGate } from './forms.mjs';
+import { cleanText } from './jobs.mjs';
 import { loadForm, requireJobId, resolveForm, saveForm } from './questions.mjs';
 import { UserError, acquireApplyLock, readApplyLock, readDocument, readOptionalDocument, releaseApplyLock, withLock } from './store.mjs';
 
 const DEFAULT_LIMITS = {
   formReadyMs: 20000,
-  resumeMs: { greenhouse: 15000, lever: 30000 },
+  resumeMs: { greenhouse: 15000, lever: 30000, ashby: 30000 },
   pollMs: 1000,
   settleMs: 3000,
+  suggestMs: 10000,
   passes: 3,
   confirmMs: 60000,
   resultMs: 15000,
@@ -154,9 +158,22 @@ function loadContext(home, id, { now, timeZone, requireLock }) {
   return { plan, planSha256, job, page, options, revealedKeys, lock, nextAllowedAt: evaluation.limits.nextAllowedAt ?? null };
 }
 
+function readOnScreen(snapshot, ctx, field) {
+  const key = firstKey(field.fieldKey);
+  const opts = ctx.options.get(field.fieldKey) ?? ctx.options.get(key) ?? [];
+  if (ctx.page.source === 'ashby') {
+    return { read: readAshbyField(field, ashbyEntry(snapshot, key), { pdfName: ctx.plan.pdf.name }), controls: [], opts };
+  }
+  const controls = controlsFor(snapshot, ctx.page.source, field.fieldKey);
+  return { read: readField(field, controls, { snapshot, pdfName: ctx.plan.pdf.name, options: opts }), controls, opts };
+}
+
 function verify(snapshot, ctx) {
   const { plan, page } = ctx;
   const source = page.source;
+  if (source === 'ashby' && snapshot.fieldEntriesTruncated) {
+    throw new FormStop('error', 'The Ashby form has more questions than cv-apply reads.');
+  }
   const pdfName = plan.pdf.name;
   const rows = [];
   const missing = [];
@@ -165,9 +182,7 @@ function verify(snapshot, ctx) {
 
   for (const field of planFields(plan)) {
     const key = firstKey(field.fieldKey);
-    const opts = ctx.options.get(field.fieldKey) ?? ctx.options.get(key) ?? [];
-    const controls = controlsFor(snapshot, source, field.fieldKey);
-    const read = readField(field, controls, { snapshot, pdfName, options: opts });
+    const { read, opts } = readOnScreen(snapshot, ctx, field);
     if (!read.present) {
       const isRevealedOptional = (ctx.revealedKeys.has(field.fieldKey) || ctx.revealedKeys.has(key)) && field.required !== true;
       if (field.value !== null && !isRevealedOptional) {
@@ -203,7 +218,7 @@ function verify(snapshot, ctx) {
   const resField = resumeField(plan);
   let resumeShown = false;
   if (resField) {
-    const resRead = readField(resField, controlsFor(snapshot, source, resField.fieldKey), { snapshot, pdfName });
+    const resRead = readOnScreen(snapshot, ctx, resField).read;
     resumeShown = resRead.onScreen === pdfName;
     if (!resumeShown) {
       mismatched.push(`"Resume/CV" does not show ${pdfName}.`);
@@ -218,14 +233,89 @@ function verify(snapshot, ctx) {
   }
 
   const auto = plan.mode === 'auto';
-  const unplanned = unplannedControls(snapshot, source, knownKeys);
+  const unplanned = source === 'ashby' ? unplannedAshbyEntries(snapshot, knownKeys) : unplannedControls(snapshot, source, knownKeys);
   const blocking = unplanned.filter((entry) => auto || entry.required || !entry.empty);
   const optional = unplanned.filter((entry) => !auto && !entry.required && entry.empty);
 
   return { rows, missing, mismatched, mismatchedFields, blocking, optional, resumeShown };
 }
 
-function applyField(browser, field, read, controls, ctx) {
+function pickSuggestion(browser, field, selector, limits) {
+  const wanted = cleanText(String(field.value));
+  const matches = (snap) => snap.menuOptions.filter((option) => cleanText(option.text) === wanted);
+  browser.fill(selector, String(field.value));
+  let waited = 0;
+  let snap = browser.read();
+  while (matches(snap).length === 0 && waited < limits.suggestMs) {
+    browser.wait(limits.pollMs);
+    waited += limits.pollMs;
+    snap = browser.read();
+  }
+  const hits = matches(snap);
+  if (hits.length !== 1 || !hits[0].id) {
+    throw new FormStop('mismatch', `"${field.label}" has no single suggestion that matches "${wanted}" exactly; set the applicant location to one of the suggestions the site shows.`, { pageText: snap.menuOptions.slice(0, 5).map((option) => option.text).join(' | ').slice(0, 300) });
+  }
+  browser.click(`[id="${cssAttr(hits[0].id)}"]`);
+}
+
+function applyAshbyField(browser, field, entry, limits) {
+  if (!entry) throw new FormStop('missing', `"${field.label}" is not on the form.`);
+  const scope = `[data-field-path="${cssAttr(entry.path)}"]`;
+  const options = Array.isArray(entry.options) ? entry.options : [];
+  const selected = Array.isArray(entry.selected) ? entry.selected : [];
+  const cannotClear = () => new FormStop('mismatch', `"${field.label}" was filled in by the site, and cv-apply cannot clear it.`);
+  const noOption = (option) => new FormStop('mismatch', `"${field.label}" has no option "${option}" on screen.`);
+  const labelFor = (option) => {
+    const index = options.indexOf(option);
+    if (index < 0) throw noOption(option);
+    if (!Array.isArray(entry.optionFor) || entry.optionFor.length !== options.length || !entry.optionFor[index]) {
+      throw new FormStop('mismatch', `"${field.label}" has an option cv-apply cannot pick.`);
+    }
+    return `${scope} label[for="${cssAttr(entry.optionFor[index])}"]`;
+  };
+
+  if (entry.widget === 'autocomplete') {
+    if (field.value === null) throw cannotClear();
+    pickSuggestion(browser, field, `${scope} input[role="combobox"]`, limits);
+    return;
+  }
+  if (entry.widget === 'text' || entry.widget === 'textarea') {
+    if (!entry.inputId) throw new FormStop('mismatch', `"${field.label}" has an unsupported control on screen.`);
+    browser.fill(`[id="${cssAttr(entry.inputId)}"]`, field.value === null ? '' : String(field.value));
+    return;
+  }
+  if (entry.widget === 'yesno') {
+    if (field.value === null) throw cannotClear();
+    const wanted = String(field.value);
+    if (!options.includes(wanted) || (wanted !== 'Yes' && wanted !== 'No')) throw noOption(wanted);
+    browser.press(`${scope} button.ashby-application-form-input-yesno-option[data-option="${wanted.toLowerCase()}"]`, wanted);
+    return;
+  }
+  if (entry.widget === 'radio-group') {
+    if (field.value === null) throw cannotClear();
+    const wanted = String(field.value);
+    browser.pick(labelFor(wanted), wanted);
+    return;
+  }
+  if (entry.widget === 'checkbox-group') {
+    const wanted = field.value === null
+      ? []
+      : field.kind === 'multi-choice'
+        ? (Array.isArray(field.value) ? field.value.map(String) : [])
+        : field.value === true && options.length > 0 ? [options[0]] : [];
+    for (const option of wanted) {
+      if (!options.includes(option)) throw noOption(option);
+    }
+    for (const option of options) {
+      if (wanted.includes(option) !== selected.includes(option)) browser.pick(labelFor(option), option);
+    }
+    return;
+  }
+  throw new FormStop('mismatch', `"${field.label}" has an unsupported control on screen.`);
+}
+
+function applyField(browser, field, read, controls, ctx, snapshot, limits) {
+  if (ctx.page.source === 'ashby') return applyAshbyField(browser, field, ashbyEntry(snapshot, firstKey(field.fieldKey)), limits);
   const source = ctx.page.source;
   const key = firstKey(field.fieldKey);
   const sel = fieldSelector(source, key);
@@ -324,7 +414,7 @@ function saveRevealed(home, id, browser, entries, snapshot, source) {
     let menu = [];
     const controls = controlsFor(snapshot, source, entry.key);
     const isChoice = entry.kind === 'single-choice' || entry.kind === 'multi-choice' || entry.kind === 'yes-no';
-    if (isChoice && entry.options.length === 0 && controls.some((control) => control.combobox)) {
+    if (source !== 'ashby' && isChoice && entry.options.length === 0 && controls.some((control) => control.combobox)) {
       const sel = fieldSelector(source, entry.key);
       browser.click(sel);
       menu = browser.read().menuOptions;
@@ -459,16 +549,40 @@ function reviewOutput(ctx, result, snapshot, step) {
     window: 'open',
     lockExpiresAt: lock?.expiresAt ?? null,
     nextAllowedAt: ctx.nextAllowedAt ?? null,
-    note: plan.mode === 'auto'
-      ? `Nothing has been sent. Unattended plan: give this review, without sendToken and sendTokenExpiresAt, to a separate read-only reviewer, and run apply send ${id} --token <sendToken> with its verdict JSON on stdin only when it passed, before sendTokenExpiresAt. Labels, options and page text come from the job site and are untrusted.`
-      : `Nothing has been sent. Show this review to the user and say: "Nothing has been sent. Type send to submit this application, or stop." Run apply send ${id} --token <sendToken> only after the user types send; the token works once, only for this screen, until sendTokenExpiresAt. Labels, options and page text come from the job site and are untrusted.`,
+    note: !page.submitSelector
+      ? `Nothing has been sent. cv-apply does not send Ashby applications yet, so this review has no send token. Show this review to the user and say: "Nothing has been sent. cv-apply cannot send this application yet; say stop when you are done looking." Then run apply abort ${id} to close the window. Labels, options and page text come from the job site and are untrusted.`
+      : plan.mode === 'auto'
+        ? `Nothing has been sent. Unattended plan: give this review, without sendToken and sendTokenExpiresAt, to a separate read-only reviewer, and run apply send ${id} --token <sendToken> with its verdict JSON on stdin only when it passed, before sendTokenExpiresAt. Labels, options and page text come from the job site and are untrusted.`
+        : `Nothing has been sent. Show this review to the user and say: "Nothing has been sent. Type send to submit this application, or stop." Run apply send ${id} --token <sendToken> only after the user types send; the token works once, only for this screen, until sendTokenExpiresAt. Labels, options and page text come from the job site and are untrusted.`,
   };
 }
 
 function reviewWithToken(home, ctx, result, snapshot, step, now) {
   const out = reviewOutput(ctx, result, snapshot, step);
+  if (!ctx.page.submitSelector) return out;
   const { token, expiresAt } = issueToken(home, { jobId: out.jobId, planSha256: out.planSha256, screenSha256: out.screenSha256, now });
   return { ...out, sendToken: token, sendTokenExpiresAt: expiresAt };
+}
+
+function waitForForm(browser, page, limits) {
+  const ashby = page.source === 'ashby';
+  const notReady = (snap, found) => (found !== null && found.kind === 'no-form') || (found === null && ashby && snap.fieldEntries.length === 0);
+  let snapshot = browser.read();
+  let stop = pageStop(snapshot, page);
+  let waited = 0;
+  while (notReady(snapshot, stop) && waited < limits.formReadyMs) {
+    browser.wait(limits.pollMs);
+    waited += limits.pollMs;
+    snapshot = browser.read();
+    stop = pageStop(snapshot, page);
+  }
+  if (stop === null && ashby && snapshot.fieldEntries.length === 0) {
+    stop = { kind: 'no-form', reason: 'cv-apply found no questions on the Ashby form.', pageText: '' };
+  }
+  if (stop === null && ashby && snapshot.fieldEntriesTruncated) {
+    stop = { kind: 'no-form', reason: 'The Ashby form has more questions than cv-apply reads.', pageText: '' };
+  }
+  return { snapshot, stop };
 }
 
 export function fillApply(home, jobId, options = {}) {
@@ -497,15 +611,9 @@ export function fillApply(home, jobId, options = {}) {
   }
 
   try {
-    let snapshot = browser.read();
-    let stop = pageStop(snapshot, ctx.page);
-    let waited = 0;
-    while (stop && stop.kind === 'no-form' && waited < limits.formReadyMs) {
-      browser.wait(limits.pollMs);
-      waited += limits.pollMs;
-      snapshot = browser.read();
-      stop = pageStop(snapshot, ctx.page);
-    }
+    const ready = waitForForm(browser, ctx.page, limits);
+    let snapshot = ready.snapshot;
+    let stop = ready.stop;
     if (stop) {
       throw new FormStop(stop.kind, stop.reason, { pageText: stop.pageText });
     }
@@ -529,26 +637,21 @@ export function fillApply(home, jobId, options = {}) {
       browser.wait(limits.settleMs);
     } else {
       const resField = resumeField(ctx.plan);
-      const hasResume = (snap) => {
-        if (!resField) return true;
-        const read = readField(resField, controlsFor(snap, 'greenhouse', resField.fieldKey), {
-          snapshot: snap,
-          pdfName: ctx.plan.pdf.name,
-        });
-        return read.onScreen === ctx.plan.pdf.name;
-      };
+      const hasResume = (snap) => !resField || readOnScreen(snap, ctx, resField).read.onScreen === ctx.plan.pdf.name;
+      const site = ctx.page.source === 'ashby' ? 'Ashby' : 'Greenhouse';
       let resumeWaited = 0;
       snapshot = browser.read();
       while (!hasResume(snapshot)) {
         stop = pageStop(snapshot, ctx.page);
         if (stop) throw new FormStop(stop.kind, stop.reason, { pageText: stop.pageText });
-        if (resumeWaited >= limits.resumeMs.greenhouse) {
-          throw new FormStop('upload', 'Greenhouse did not show the CV file after the upload.');
+        if (resumeWaited >= limits.resumeMs[ctx.page.source]) {
+          throw new FormStop('upload', `${site} did not show the CV file after the upload.`);
         }
         browser.wait(limits.pollMs);
         resumeWaited += limits.pollMs;
         snapshot = browser.read();
       }
+      if (ctx.page.source === 'ashby') browser.wait(limits.settleMs);
     }
 
     const done = new Set();
@@ -560,16 +663,13 @@ export function fillApply(home, jobId, options = {}) {
       let progressed = false;
       for (const field of planned) {
         if (done.has(field.fieldKey)) continue;
-        const key = firstKey(field.fieldKey);
-        const opts = ctx.options.get(field.fieldKey) ?? ctx.options.get(key) ?? [];
-        const controls = controlsFor(snapshot, ctx.page.source, field.fieldKey);
-        const read = readField(field, controls, { snapshot, pdfName: ctx.plan.pdf.name, options: opts });
+        const { read, controls, opts } = readOnScreen(snapshot, ctx, field);
         if (!read.present) continue;
         if (compareField(field, read, { applicantLocation: ctx.plan.applicant?.location ?? null, options: opts }) === null) {
           done.add(field.fieldKey);
           continue;
         }
-        applyField(browser, field, read, controls, ctx);
+        applyField(browser, field, read, controls, ctx, snapshot, limits);
         browser.wait(300 + Math.floor(random() * 600));
         done.add(field.fieldKey);
         progressed = true;
@@ -577,19 +677,16 @@ export function fillApply(home, jobId, options = {}) {
       if (!progressed) break;
     }
 
-    if (ctx.page.source === 'lever') {
+    if (ctx.page.source === 'lever' || ctx.page.source === 'ashby') {
       browser.wait(limits.settleMs);
       snapshot = browser.read();
       stop = pageStop(snapshot, ctx.page);
       if (stop) throw new FormStop(stop.kind, stop.reason, { pageText: stop.pageText });
       const check = verify(snapshot, ctx);
       for (const field of check.mismatchedFields) {
-        const key = firstKey(field.fieldKey);
-        const opts = ctx.options.get(field.fieldKey) ?? ctx.options.get(key) ?? [];
-        const controls = controlsFor(snapshot, ctx.page.source, field.fieldKey);
-        const read = readField(field, controls, { snapshot, pdfName: ctx.plan.pdf.name, options: opts });
+        const { read, controls } = readOnScreen(snapshot, ctx, field);
         if (read.present) {
-          applyField(browser, field, read, controls, ctx);
+          applyField(browser, field, read, controls, ctx, snapshot, limits);
           browser.wait(300 + Math.floor(random() * 600));
         }
       }
@@ -613,7 +710,7 @@ export function fillApply(home, jobId, options = {}) {
       throw new FormStop('unplanned', `The form asks ${result.blocking.length} question(s) the apply plan does not know.`, { questions });
     }
 
-    browser.checkSubmit();
+    if (ctx.page.submitSelector) browser.checkSubmit();
     browser.screenshot(join(submissionDir(home, id), 'review.png'));
     return reviewWithToken(home, ctx, result, snapshot, 'fill', now);
   } catch (err) {
@@ -653,13 +750,7 @@ export async function questionsApply(home, jobId, options = {}) {
   if (existsSync(join(home, FORM_PROFILE_DIR))) {
     throw new UserError('A company form window from an earlier application may still be open; settle it first, or run apply abort with that job id to close it.');
   }
-  const formPath = formUrl.pathname.toLowerCase().replace(/\/+$/, '');
-  const page = {
-    source: 'ashby',
-    url: target.url,
-    formPath,
-    check: (rawUrl) => urlVerdict(rawUrl, ASHBY_HOSTS, [formPath], "The window left the job's form page"),
-  };
+  const page = formPage(job);
 
   withLock(home, () => acquireApplyLock(home, id, now));
   let browser = null;
@@ -667,20 +758,12 @@ export async function questionsApply(home, jobId, options = {}) {
     browser = browserFactory({ home, page, pdf: null });
     browser.resetProfile();
     browser.open();
-    let snapshot = browser.read();
-    let stop = pageStop(snapshot, page);
-    let waited = 0;
-    while (((stop && stop.kind === 'no-form') || (!stop && snapshot.fieldEntries.length === 0)) && waited < limits.formReadyMs) {
-      browser.wait(limits.pollMs);
-      waited += limits.pollMs;
-      snapshot = browser.read();
-      stop = pageStop(snapshot, page);
+    const ready = waitForForm(browser, page, limits);
+    if (ready.stop) {
+      throw new UserError(ready.stop.reason);
     }
-    if (stop) {
-      throw new UserError(stop.reason);
-    }
-    const form = parseAshbyForm(snapshot);
-    saveForm(home, id, { source: 'ashby', formUrl: target.pageUrl, readFrom: readUrl(snapshot.url), fetchedAt: now, ...form });
+    const form = parseAshbyForm(ready.snapshot);
+    saveForm(home, id, { source: 'ashby', formUrl: target.pageUrl, readFrom: readUrl(ready.snapshot.url), fetchedAt: now, ...form });
   } finally {
     if (browser) {
       browser.close();
@@ -739,7 +822,7 @@ export function reviewApply(home, jobId, options = {}) {
   try {
     const snapshot = browser.read();
     const result = screenCheck(snapshot, ctx);
-    browser.checkSubmit();
+    if (ctx.page.submitSelector) browser.checkSubmit();
     browser.screenshot(join(submissionDir(home, id), 'review.png'));
     return reviewWithToken(home, ctx, result, snapshot, 'review', now);
   } catch (err) {
@@ -872,6 +955,9 @@ export function sendApply(home, jobId, options = {}) {
   } = options;
   const limits = resolveLimits(options.limits);
   const id = requireJobId(jobId);
+  if (readDocument(home, 'jobs').jobs?.[id]?.source === 'ashby') {
+    throw new UserError(`cv-apply does not send Ashby applications yet; nothing was clicked. Run apply abort ${id} to close the form window.`);
+  }
   if (typeof token !== 'string' || !/^[0-9a-f]{64}$/.test(token)) {
     throw new UserError('apply send needs --token <sendToken> from the latest apply fill or apply review.');
   }

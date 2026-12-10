@@ -294,7 +294,7 @@ Do this before every application with a pdf auto profile, and when the user asks
 
 Ask whether cv-apply should fill application forms for jobs the user picks; it is optional, and every job site is off until the user turns it on.
 `status` shows each site under `apply.sources`.
-cv-apply fills Greenhouse and Lever forms (see `references/applying.md`); turn on Ashby only when the user asks, and say its forms are not filled yet.
+cv-apply fills Greenhouse, Lever and Ashby forms (see `references/applying.md`); it sends Greenhouse and Lever forms after the user types send, and fills Ashby forms only up to the review step, so turn on Ashby only when the user asks and say its forms are not sent yet.
 Filling a form needs agent-browser (step 4) on both browser paths.
 
 - The first time a company site is turned on, show this exact text word for word and wait for the user's agreement:

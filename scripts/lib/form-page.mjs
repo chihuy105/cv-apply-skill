@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { cleanText } from './jobs.mjs';
-import { MAX_LABEL, MAX_OPTION_LABEL, MAX_OPTIONS, formTarget } from './forms.mjs';
+import { MAX_LABEL, MAX_OPTION_LABEL, MAX_OPTIONS, ASHBY_HOSTS, formTarget } from './forms.mjs';
 import { questionIdFor } from './questions.mjs';
 import { BOARD_NAME } from './sources.mjs';
 import { UserError } from './store.mjs';
@@ -16,6 +16,7 @@ export class FormStop extends UserError {
 export const FORM_HOSTS = {
   greenhouse: ['job-boards.greenhouse.io', 'boards.greenhouse.io'],
   lever: ['jobs.lever.co', 'jobs.eu.lever.co'],
+  ashby: ASHBY_HOSTS,
 };
 
 export const SENSITIVE_TEXT = /\bpass(?:word|code)s?\b|\bone[\s-]?time (?:code|password|passcode|pin)\b|\botp\b|\bverification code\b|\bsecurity code\b|\bsign[\s-]?(?:in|on)\b|\blog[\s-]?(?:in|on)\b|\bcreate (?:an )?account\b/i;
@@ -61,7 +62,7 @@ export function urlVerdict(rawUrl, hosts, allowedPaths, leftText) {
 
 export function formPage(job) {
   if (!job || typeof job !== 'object') {
-    throw new UserError('cv-apply fills only Greenhouse and Lever forms.');
+    throw new UserError('cv-apply fills only Greenhouse, Lever and Ashby forms.');
   }
   let url;
   let resumeSelector;
@@ -92,8 +93,15 @@ export function formPage(job) {
     expectedPath = new URL(url).pathname.toLowerCase().replace(/\/+$/, '');
     submitSelector = 'form#application-form #btn-submit, form#application-form .template-btn-submit';
     confirmationPath = expectedPath.replace(/\/apply$/, '/thanks');
+  } else if (source === 'ashby') {
+    const target = formTarget(job);
+    url = target.url;
+    resumeSelector = '[id="_systemfield_resume"]';
+    expectedPath = new URL(url).pathname.toLowerCase().replace(/\/+$/, '');
+    submitSelector = null;
+    confirmationPath = null;
   } else {
-    throw new UserError('cv-apply fills only Greenhouse and Lever forms.');
+    throw new UserError('cv-apply fills only Greenhouse, Lever and Ashby forms.');
   }
 
   const verdict = (rawUrl, allowedPaths, leftText) => urlVerdict(rawUrl, FORM_HOSTS[source], allowedPaths, leftText);
@@ -109,7 +117,7 @@ export function formPage(job) {
       return verdict(rawUrl, [expectedPath], "The window left the job's form page");
     },
     checkSubmitted(rawUrl) {
-      return verdict(rawUrl, [expectedPath, confirmationPath], "After the submit the window left the job's own pages");
+      return verdict(rawUrl, confirmationPath ? [expectedPath, confirmationPath] : [expectedPath], "After the submit the window left the job's own pages");
     },
   };
 }
@@ -130,6 +138,20 @@ export function guardVerdict(info, action, { text = '' } = {}) {
     if (!isButton || info.submitLike !== true) return "cv-apply refused to submit: the target is not the form's submit button.";
     if (info.visible !== true || info.disabled === true) return 'cv-apply refused to submit: the submit button is hidden or disabled.';
     if (!SUBMIT_TEXT.test(String(info.text ?? ''))) return 'cv-apply refused to submit: the button does not say submit, apply or send.';
+    return null;
+  }
+  if (action === 'press') {
+    const expected = cleanText(String(text ?? ''));
+    const allowed = expected !== '' && !SUBMIT_TEXT.test(expected) && info.tag === 'button' && info.yesnoOption === true && info.inYesno === true && (info.dataOption === 'yes' || info.dataOption === 'no') && (info.typeAttr === null || info.typeAttr === 'button') && info.formOwner !== true && info.formAttr !== true && info.inSubmitArea !== true && typeof info.fieldPath === 'string' && info.fieldPath !== '' && cleanText(String(info.text ?? '')) === expected;
+    if (!allowed) return 'cv-apply presses only a Yes or No answer button of a form question, never a submit button or link.';
+    if (info.visible !== true || info.disabled === true) return 'cv-apply refused to press: the answer button is hidden or disabled.';
+    return null;
+  }
+  if (action === 'pick') {
+    const expected = cleanText(String(text ?? ''));
+    const allowed = expected !== '' && info.tag === 'label' && info.optionLabel === true && (info.controlType === 'radio' || info.controlType === 'checkbox') && typeof info.fieldPath === 'string' && info.fieldPath !== '' && info.controlFieldPath === info.fieldPath && info.submitLike !== true && info.interactiveChild !== true && cleanText(String(info.text ?? '')) === expected;
+    if (!allowed) return "cv-apply clicks only an answer option's own label in a form question.";
+    if (info.visible !== true || info.controlDisabled === true) return 'cv-apply refused to pick: the answer option is hidden or disabled.';
     return null;
   }
   if (action === 'click') {
@@ -173,6 +195,13 @@ function objOf(value) {
 function stringList(value, maxItems, maxChars) {
   if (!Array.isArray(value)) return [];
   return value.slice(0, maxItems).map((item) => clip(item, maxChars)).filter(Boolean);
+}
+
+function optionPairs(item) {
+  const rawOptions = Array.isArray(item.options) ? item.options.slice(0, MAX_OPTIONS + 1) : [];
+  const rawFor = Array.isArray(item.optionFor) ? item.optionFor : [];
+  const pairs = rawOptions.map((option, index) => [clip(option, MAX_OPTION_LABEL + 1), clip(rawFor[index], 300)]).filter(([option]) => option);
+  return { options: pairs.map(([option]) => option), optionFor: rawFor.length > 0 ? pairs.map(([, target]) => target) : [] };
 }
 
 export function validateSnapshot(raw) {
@@ -255,6 +284,7 @@ export function validateSnapshot(raw) {
     },
     fieldEntries: rawEntries.map((rawEntry) => {
       const item = objOf(rawEntry);
+      const pairs = optionPairs(item);
       return {
         path: clip(item.path, 301),
         title: clip(item.title, MAX_LABEL + 1),
@@ -264,7 +294,14 @@ export function validateSnapshot(raw) {
         description: clip(item.description, 1000),
         widget: clip(item.widget, 40),
         inputType: clip(item.inputType, 40),
-        options: stringList(item.options, MAX_OPTIONS + 1, MAX_OPTION_LABEL + 1),
+        options: pairs.options,
+        optionFor: pairs.optionFor,
+        selected: stringList(item.selected, MAX_OPTIONS + 1, MAX_OPTION_LABEL + 1),
+        value: clip(item.value, 4000),
+        inputId: clip(item.inputId, 300),
+        files: stringList(item.files, 10, 300),
+        text: clip(item.text, 1000),
+        busy: item.busy === true,
         visible: item.visible === true,
         survey: item.survey === true,
         section: clip(item.section, 300),
@@ -581,10 +618,57 @@ export function unplannedControls(snapshot, source, knownKeys) {
   return results;
 }
 
+const ASHBY_KINDS = { text: 'text', textarea: 'text', yesno: 'yes-no', 'radio-group': 'single-choice', 'checkbox-group': 'multi-choice' };
+
+export function ashbyEntry(snapshot, fieldKey) {
+  const key = String(fieldKey ?? '').split(',')[0].trim();
+  if (!key || !snapshot || !Array.isArray(snapshot.fieldEntries)) return null;
+  return snapshot.fieldEntries.find((entry) => entry.path === key) ?? null;
+}
+
+export function readAshbyField(field, entry, { pdfName = null } = {}) {
+  if (!entry) return { present: false, onScreen: field.kind === 'file' ? null : '' };
+  if (field.kind === 'file') {
+    const shown = Boolean(pdfName) && entry.busy !== true && typeof entry.text === 'string' && entry.text.includes(pdfName);
+    return { present: true, onScreen: shown ? pdfName : null };
+  }
+  const present = entry.visible === true;
+  const selected = Array.isArray(entry.selected) ? entry.selected : [];
+  if (field.kind === 'multi-choice' || field.kind === 'checkbox') return { present, onScreen: selected };
+  if (field.kind === 'yes-no' || field.kind === 'single-choice') return { present, onScreen: selected[0] ?? '' };
+  return { present, onScreen: String(entry.value ?? '').trim() };
+}
+
+export function unplannedAshbyEntries(snapshot, knownKeys) {
+  const known = knownKeys instanceof Set ? knownKeys : new Set(knownKeys);
+  const results = [];
+  for (const entry of Array.isArray(snapshot?.fieldEntries) ? snapshot.fieldEntries : []) {
+    if (entry.visible !== true || !entry.path || known.has(entry.path)) continue;
+    const options = Array.isArray(entry.options) ? entry.options : [];
+    const selected = Array.isArray(entry.selected) ? entry.selected : [];
+    const files = Array.isArray(entry.files) ? entry.files : [];
+    let kind = ASHBY_KINDS[entry.widget] ?? 'on-screen-only';
+    if (kind === 'multi-choice' && options.length === 1) kind = 'checkbox';
+    results.push({
+      key: entry.path,
+      label: cleanText(entry.title).replace(/\s*\*$/, ''),
+      required: entry.hasTitle !== true || entry.titleRequired === true || entry.controlRequired === true,
+      kind,
+      multiline: entry.widget === 'textarea',
+      options: kind === 'text' || kind === 'on-screen-only' ? [] : options,
+      empty: cleanText(entry.value) === '' && selected.length === 0 && files.length === 0,
+    });
+  }
+  return results;
+}
+
+const REVEALED_KINDS = new Set(['text', 'single-choice', 'multi-choice', 'yes-no', 'checkbox']);
+
 export function revealedField(entry, menuOptions = []) {
   if (!entry || typeof entry !== 'object') return null;
   const label = cleanText(entry.label).replace(/\*$/, '').trim();
   if (!label || label.length > MAX_LABEL) return null;
+  if (!REVEALED_KINDS.has(entry.kind)) return null;
 
   const rawOptions = Array.isArray(entry.options) && entry.options.length > 0
     ? entry.options
@@ -616,7 +700,7 @@ export function revealedField(entry, menuOptions = []) {
     description: '',
     required: entry.required === true,
     kind,
-    multiline: false,
+    multiline: entry.multiline === true,
     options,
     block: null,
     questionId: questionIdFor(label),

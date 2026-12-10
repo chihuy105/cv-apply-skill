@@ -9,7 +9,7 @@ import { beginSubmit, issueToken, listPending, prepareApply } from '../scripts/l
 import { closeFormWindow, fillApply, questionsApply, resultApply, reviewApply, sendApply } from '../scripts/lib/apply-run.mjs';
 import { FORM_PROFILE_DIR } from '../scripts/lib/form-browser.mjs';
 import { FormStop, validateSnapshot } from '../scripts/lib/form-page.mjs';
-import { parseGreenhouseForm, parseLeverForm } from '../scripts/lib/forms.mjs';
+import { parseAshbyForm, parseGreenhouseForm, parseLeverForm } from '../scripts/lib/forms.mjs';
 import { answerQuestion, loadForm, saveForm } from '../scripts/lib/questions.mjs';
 import { disableApply, disableUnattended, enableApply, enableUnattended, setApplicant, upsertProfile } from '../scripts/lib/settings.mjs';
 import { UserError, acquireApplyLock, initHome, readApplyLock, readDocument, readOptionalDocument, updateDocument } from '../scripts/lib/store.mjs';
@@ -20,7 +20,7 @@ const leverHtml = readFileSync(new URL('./fixtures/lever-apply.html', import.met
 const NOW = '2026-12-01T10:00:00.000Z';
 const TZ = 'Asia/Ho_Chi_Minh';
 const PDF_BYTES = Buffer.from('%PDF-1.4\n1 0 obj << /Type /Pages /Count 1 /Kids [2 0 R] >> endobj\n2 0 obj << /Type /Page >> endobj\n%%EOF\n', 'latin1');
-const FAST_LIMITS = { formReadyMs: 50, resumeMs: { greenhouse: 50, lever: 50 }, pollMs: 1, settleMs: 1, passes: 3, confirmMs: 5, resultMs: 5, strikes: 3 };
+const FAST_LIMITS = { formReadyMs: 50, resumeMs: { greenhouse: 50, lever: 50, ashby: 50 }, pollMs: 1, settleMs: 1, suggestMs: 5, passes: 3, confirmMs: 5, resultMs: 5, strikes: 3 };
 
 function makeHome(t) {
   const dir = mkdtempSync(join(tmpdir(), 'cv-apply-run-'));
@@ -1470,14 +1470,6 @@ test('questionsApply reads and saves an Ashby form, enforces page stops, robots,
   assert.equal(byKey.get('_systemfield_location')?.value, 'Remote, Canada');
   assert.equal(byKey.get('_systemfield_resume')?.value, 'backend.pdf');
   assert.equal(byKey.get('_systemfield_resume')?.origin, 'cv-pdf');
-
-  let fillFactoryCalled = false;
-  assert.throws(
-    () => fillApply(home, jobId, { browserFactory: () => { fillFactoryCalled = true; return {}; }, now: NOW, timeZone: TZ }),
-    (err) => err instanceof UserError && /fills only Greenhouse and Lever forms/.test(err.message),
-  );
-  assert.equal(fillFactoryCalled, false);
-  assert.equal(readApplyLock(home, NOW), null);
 });
 
 test('questionsApply rejects wrong host, sensitive inputs, and waits once when form is not ready', async (t) => {
@@ -1709,4 +1701,381 @@ test('an unattended submit that meets an emailed code keeps the window for the u
   assert.equal(readApplyLock(home, NOW)?.jobId, jobId);
   assert.equal(readOptionalDocument(home, 'pending').pending.length, 1);
   assert.equal(listPending(home).held[0].kind, 'waiting-for-user');
+});
+
+function ashbyFillEntries() {
+  const base = ashbySnapshot();
+  return [
+    ...base.fieldEntries,
+    {
+      hasTitle: true,
+      title: 'What is your current age?',
+      titleRequired: false,
+      controlRequired: false,
+      description: '',
+      widget: 'radio-group',
+      inputType: '',
+      options: ['Under 30', '30-39'],
+      optionFor: ['age-0', 'age-1'],
+      visible: true,
+      survey: true,
+      section: 'Diversity Survey',
+    },
+    {
+      hasTitle: true,
+      title: 'Languages',
+      titleRequired: true,
+      controlRequired: false,
+      description: '',
+      widget: 'checkbox-group',
+      inputType: '',
+      options: ['English', 'French'],
+      optionFor: ['lang-0', 'lang-1'],
+      visible: true,
+      survey: false,
+      section: '',
+    },
+  ].map((entry, index, list) => {
+    if (entry.path) return entry;
+    const isAge = entry.widget === 'radio-group';
+    return { ...entry, path: isAge ? 'q_age' : 'q_langs' };
+  });
+}
+
+function setupAshbyFill(t) {
+  const { home, jobId, uuid, cvId } = setupAshby(t);
+  const formUrl = `https://jobs.ashbyhq.com/ashby/${uuid}`;
+  const readFrom = `https://jobs.ashbyhq.com/ashby/${uuid}/application`;
+  const snapshot = ashbySnapshot({ fieldEntries: ashbyFillEntries() });
+  const form = parseAshbyForm(validateSnapshot(snapshot));
+  saveForm(home, jobId, { source: 'ashby', formUrl, readFrom, fetchedAt: NOW, ...form });
+
+  for (const [fieldKey, value] of [
+    ['q_linkedin', 'https://www.linkedin.com/in/janedoe'],
+    ['q_sponsor', 'No'],
+    ['q_age', '30-39'],
+    ['q_langs', ['English']],
+  ]) {
+    const questionId = form.fields.find((f) => f.fieldKey === fieldKey).questionId;
+    answerQuestion(home, { jobId, questionId, value, scope: 'never' }, { now: NOW });
+  }
+
+  updateDocument(home, 'config', (config) => {
+    setApplicant(
+      config,
+      {
+        firstName: 'Jane',
+        lastName: 'Doe',
+        email: 'jane@example.com',
+        phone: '+1 555 0100',
+        location: 'London, Greater London, England, United Kingdom',
+        currentCompany: 'Current Co',
+        links: [{ label: 'LinkedIn', url: 'https://www.linkedin.com/in/janedoe' }],
+        cvId,
+      },
+      { confirmed: true, now: NOW },
+    );
+  });
+
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(plan.ready, true, JSON.stringify(plan.gates));
+  return { home, jobId, plan };
+}
+
+function createAshbyFillHarness(home, entries, hooks = {}) {
+  const normalized = structuredClone(entries).map((entry) => ({
+    ...entry,
+    visible: entry.visible ?? true,
+    ...(entry.widget === 'text' || entry.widget === 'textarea' ? { inputId: entry.inputId ?? entry.path, value: entry.value ?? '' } : {}),
+  }));
+  const state = {
+    url: 'https://jobs.ashbyhq.com/ashby/7458d4e9-da2e-47bd-98cb-adfda43d42b2/application',
+    title: 'Engineering Manager @ Ashby',
+    text: 'Application form',
+    form: { found: true, id: 'form' },
+    controls: [],
+    menuOptions: [],
+    iframes: [],
+    alerts: [],
+    sensitiveInputs: 0,
+    submit: { present: true, visible: true, disabled: false, text: 'Submit Application' },
+    resume: { working: false, success: false, failure: false },
+    fieldEntries: normalized,
+  };
+  const log = [];
+
+  function factory(opts) {
+    const { page } = opts;
+    const profileDir = join(home, FORM_PROFILE_DIR);
+    let clicked = false;
+    return {
+      resetProfile() {
+        log.push({ op: 'resetProfile' });
+        mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+      },
+      close() {
+        log.push({ op: 'close' });
+      },
+      removeProfile() {
+        log.push({ op: 'removeProfile' });
+        rmSync(profileDir, { recursive: true, force: true });
+      },
+      open() {
+        log.push({ op: 'open', url: page.url });
+      },
+      url() {
+        log.push({ op: 'url' });
+        return state.url;
+      },
+      read() {
+        log.push({ op: 'read' });
+        hooks.onRead?.(state);
+        return validateSnapshot(structuredClone(state));
+      },
+      fill(selector, text) {
+        log.push({ op: 'fill', selector, text });
+        if (selector === '[data-field-path="_systemfield_location"] input[role="combobox"]') {
+          const loc = state.fieldEntries.find((e) => e.path === '_systemfield_location');
+          if (loc) loc.value = text;
+          const suggestions = hooks.suggestions ?? ['London, Greater London, England, United Kingdom', 'London, Ontario, Canada'];
+          state.menuOptions = suggestions.map((item, i) => ({ id: `:r${i + 3}:`, text: item, selected: false }));
+          return;
+        }
+        const idMatch = /\[id="([^"]+)"\]/.exec(selector);
+        if (idMatch) {
+          const entry = state.fieldEntries.find((e) => e.inputId === idMatch[1]);
+          if (entry) entry.value = text;
+        }
+      },
+      click(selector) {
+        log.push({ op: 'click', selector });
+        const idMatch = /^\[id="(:r\d+:)"\]$/.exec(selector);
+        if (idMatch) {
+          const option = state.menuOptions.find((item) => item.id === idMatch[1]);
+          const loc = state.fieldEntries.find((e) => e.path === '_systemfield_location');
+          if (option && loc) loc.value = option.text;
+          state.menuOptions = [];
+        }
+      },
+      press(selector, label) {
+        log.push({ op: 'press', selector, label });
+        const pathMatch = /\[data-field-path="([^"]+)"\]/.exec(selector);
+        if (pathMatch) {
+          const entry = state.fieldEntries.find((e) => e.path === pathMatch[1]);
+          if (entry) entry.selected = [label];
+        }
+      },
+      pick(selector, label) {
+        log.push({ op: 'pick', selector, label });
+        const forMatch = /label\[for="([^"]+)"\]/.exec(selector);
+        if (forMatch) {
+          const entry = state.fieldEntries.find((e) => Array.isArray(e.optionFor) && e.optionFor.includes(forMatch[1]));
+          if (entry) {
+            if (entry.widget === 'radio-group') {
+              entry.selected = [label];
+            } else {
+              const current = Array.isArray(entry.selected) ? entry.selected : [];
+              entry.selected = current.includes(label) ? current.filter((item) => item !== label) : [...current, label];
+            }
+          }
+        }
+      },
+      upload(selector) {
+        log.push({ op: 'upload', selector });
+        if (!hooks.noResumeText) {
+          const res = state.fieldEntries.find((e) => e.path === '_systemfield_resume');
+          if (res) {
+            res.text = 'Resume backend.pdf Replace';
+            res.files = ['backend.pdf'];
+          }
+        }
+      },
+      checkSubmit() {
+        log.push({ op: 'checkSubmit' });
+      },
+      submit() {
+        log.push({ op: 'submit' });
+        clicked = true;
+      },
+      wasClicked() {
+        return clicked;
+      },
+      screenshot(path) {
+        log.push({ op: 'screenshot', path });
+        writeFileSync(path, 'PNG', { mode: 0o600 });
+      },
+      wait(ms) {
+        log.push({ op: 'wait', ms });
+      },
+    };
+  }
+
+  return { state, log, factory };
+}
+
+test('fillApply fills an Ashby form to review without a send token and never checks or clicks submit', (t) => {
+  const { home, jobId } = setupAshbyFill(t);
+  const harness = createAshbyFillHarness(home, ashbyFillEntries());
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'review');
+  assert.equal(result.sendToken, undefined);
+  assert.equal(result.sendTokenExpiresAt, undefined);
+  assert.match(result.note, /does not send Ashby applications yet/);
+
+  const row = (key) => result.fields.find((r) => r.fieldKey === key);
+  assert.equal(row('_systemfield_name').onScreen, 'Jane Doe');
+  assert.equal(row('_systemfield_location').onScreen, 'London, Greater London, England, United Kingdom');
+  assert.equal(row('q_sponsor').onScreen, 'No');
+  assert.equal(row('q_age').onScreen, '30-39');
+  assert.deepEqual(row('q_langs').onScreen, ['English']);
+
+  const ops = harness.log.map((e) => e.op);
+  assert.equal(ops[0], 'resetProfile');
+  assert.equal(ops[1], 'open');
+  const uploadEntry = harness.log.find((e) => e.op === 'upload');
+  assert.equal(uploadEntry.selector, '[id="_systemfield_resume"]');
+  assert.ok(ops.indexOf('upload') < ops.indexOf('fill'));
+  const pressEntry = harness.log.find((e) => e.op === 'press');
+  assert.equal(pressEntry.label, 'No');
+  assert.match(pressEntry.selector, /data-option="no"/);
+  assert.ok(harness.log.some((e) => e.op === 'pick' && e.selector === '[data-field-path="q_age"] label[for="age-1"]'));
+  assert.ok(harness.log.some((e) => e.op === 'click' && e.selector === '[id=":r3:"]'));
+  assert.equal(ops.includes('checkSubmit'), false);
+  assert.equal(ops.includes('submit'), false);
+
+  assert.equal((readOptionalDocument(home, 'pending').tokens ?? []).length, 0);
+  const shotPath = join(home, result.screenshot);
+  assert.equal(existsSync(shotPath), true);
+  assert.equal(statSync(shotPath).mode & 0o777, 0o600);
+  assert.equal(readApplyLock(home, NOW)?.jobId, jobId);
+});
+
+test('an Ashby location with no single exact suggestion stops and lists the suggestions', (t) => {
+  const { home, jobId } = setupAshbyFill(t);
+  const harness = createAshbyFillHarness(home, ashbyFillEntries(), {
+    suggestions: ['London, Ontario, Canada', 'Londonderry, Northern Ireland, United Kingdom'],
+  });
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'stopped');
+  assert.equal(result.kind, 'mismatch');
+  assert.ok(result.pageText.includes('London, Ontario, Canada'));
+  assert.equal(result.window, 'closed');
+  assert.equal(readApplyLock(home, NOW), null);
+});
+
+test('an Ashby resume that never shows stops with kind upload before filling', (t) => {
+  const { home, jobId } = setupAshbyFill(t);
+  const harness = createAshbyFillHarness(home, ashbyFillEntries(), { noResumeText: true });
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'stopped');
+  assert.equal(result.kind, 'upload');
+  assert.match(result.reason, /Ashby did not show the CV file/);
+  assert.equal(harness.log.some((e) => e.op === 'fill'), false);
+});
+
+test('an Ashby form with no field entries stops before uploading the CV', (t) => {
+  const { home, jobId } = setupAshbyFill(t);
+  const harness = createAshbyFillHarness(home, []);
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'stopped');
+  assert.equal(result.kind, 'no-form');
+  assert.equal(harness.log.some((e) => e.op === 'upload'), false);
+});
+
+test('the Ashby settle re-check refills a field the page changed after the first pass', (t) => {
+  const { home, jobId } = setupAshbyFill(t);
+  let overwrote = false;
+  const harness = createAshbyFillHarness(home, ashbyFillEntries(), {
+    onRead(state) {
+      const name = state.fieldEntries.find((e) => e.path === '_systemfield_name');
+      if (!overwrote && name && name.value === 'Jane Doe') {
+        overwrote = true;
+        name.value = 'Parsed Name';
+      }
+    },
+  });
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'review');
+  assert.equal(result.fields.find((r) => r.fieldKey === '_systemfield_name').onScreen, 'Jane Doe');
+  assert.equal(harness.log.filter((e) => e.op === 'fill' && e.selector === '[id="_systemfield_name"]').length, 2);
+});
+
+test('an unknown required Ashby question stops the fill and is saved for the user', (t) => {
+  const { home, jobId } = setupAshbyFill(t);
+  const entries = [
+    ...ashbyFillEntries(),
+    {
+      path: 'q_new',
+      hasTitle: true,
+      title: 'Are you over 18?',
+      titleRequired: true,
+      controlRequired: false,
+      description: '',
+      widget: 'yesno',
+      inputType: '',
+      options: ['Yes', 'No'],
+      visible: true,
+      survey: false,
+      section: '',
+    },
+  ];
+  const harness = createAshbyFillHarness(home, entries);
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'stopped');
+  assert.equal(result.kind, 'unplanned');
+  assert.ok(loadForm(home, jobId).fields.some((f) => f.fieldKey === 'q_new'));
+});
+
+test('reviewApply on an open Ashby form returns a review without a token', (t) => {
+  const { home, jobId } = setupAshbyFill(t);
+  const harness = createAshbyFillHarness(home, ashbyFillEntries());
+
+  const filled = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(filled.outcome, 'review');
+  const logLenBefore = harness.log.length;
+
+  const reviewed = reviewApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ });
+  assert.equal(reviewed.outcome, 'review');
+  assert.equal(reviewed.step, 'review');
+  assert.equal(reviewed.sendToken, undefined);
+  assert.equal(harness.log.slice(logLenBefore).some((e) => e.op === 'checkSubmit'), false);
+});
+
+test('apply send refuses an Ashby job before the token, the plan or the browser', (t) => {
+  const { home, jobId } = setupAshbyFill(t);
+  const harness = createAshbyFillHarness(home, ashbyFillEntries());
+  const filled = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(filled.outcome, 'review');
+
+  let called = false;
+  const browserFactory = () => {
+    called = true;
+    return {};
+  };
+  assert.throws(
+    () => sendApply(home, jobId, { browserFactory, token: 'a'.repeat(64), now: NOW, timeZone: TZ }),
+    (err) => err instanceof UserError && /does not send Ashby applications yet/.test(err.message),
+  );
+  assert.throws(
+    () => sendApply(home, jobId, { browserFactory, token: undefined, now: NOW, timeZone: TZ }),
+    (err) => err instanceof UserError && /does not send Ashby applications yet/.test(err.message),
+  );
+  assert.equal(called, false);
+  assert.deepEqual(readOptionalDocument(home, 'pending').pending ?? [], []);
+});
+
+test('apply prepare --unattended refuses an Ashby job', (t) => {
+  const { home, jobId } = setupAshbyFill(t);
+  turnOnUnattended(home);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ, unattended: true });
+  assert.equal(plan.ready, false);
+  const gate = plan.gates.find((g) => g.gate === 'unattended');
+  assert.equal(gate?.ok, false);
+  assert.match(gate?.reason, /does not send Ashby applications yet/);
 });

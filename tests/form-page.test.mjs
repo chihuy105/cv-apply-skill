@@ -17,10 +17,12 @@ import {
   formPage,
   guardVerdict,
   pageStop,
+  readAshbyField,
   readField,
   revealedField,
   screenHash,
   submitOutcome,
+  unplannedAshbyEntries,
   unplannedControls,
   urlVerdict,
   validateSnapshot,
@@ -88,13 +90,17 @@ test('formPage validates Greenhouse and Lever URLs and checks allowed hosts and 
   assert.match(euLever.check(`https://jobs.eu.lever.co/palantir/00000000-0000-0000-0000-000000000000/apply`), /left the job's form page/);
   assert.match(euLever.check(`https://jobs.eu.lever.co/other/${uuid}/apply`), /left the job's form page/);
 
-  assert.throws(
-    () => formPage({ source: 'ashby', url: 'https://jobs.ashbyhq.com/acme/123' }),
-    (err) => err instanceof UserError && /Greenhouse and Lever/.test(err.message),
-  );
+  const ashbyPage = formPage({ source: 'ashby', url: 'https://jobs.ashbyhq.com/acme/7458d4e9-da2e-47bd-98cb-adfda43d42b2' });
+  assert.equal(ashbyPage.source, 'ashby');
+  assert.equal(ashbyPage.url, 'https://jobs.ashbyhq.com/acme/7458d4e9-da2e-47bd-98cb-adfda43d42b2/application');
+  assert.equal(ashbyPage.resumeSelector, '[id="_systemfield_resume"]');
+  assert.equal(ashbyPage.submitSelector, null);
+  assert.equal(ashbyPage.confirmationPath, null);
+  assert.equal(ashbyPage.check(ashbyPage.url), null);
+  assert.match(ashbyPage.check('https://evil.example/acme/7458d4e9-da2e-47bd-98cb-adfda43d42b2/application'), /left the job's form page/);
   assert.throws(
     () => formPage({ source: 'linkedin', sourceId: '123456' }),
-    (err) => err instanceof UserError && /Greenhouse and Lever/.test(err.message),
+    (err) => err instanceof UserError && /Greenhouse, Lever and Ashby/.test(err.message),
   );
 });
 
@@ -383,7 +389,6 @@ process.stdout.write(JSON.stringify({ success: true, data: { ok: true } }) + '\\
     pdf: { file: 'pdfs/ada.pdf', name: 'ada.pdf', sha256: pdfSha },
   });
 
-  assert.equal('press' in browser, false);
   assert.equal('keyboard' in browser, false);
   assert.equal('evaluate' in browser, false);
   assert.equal('cookies' in browser, false);
@@ -775,6 +780,54 @@ test('READ_SCRIPT reads saved Ashby form in real agent-browser and parseAshbyFor
   assert.ok(form.fields.every((field) => typeof field.questionId === 'string' && field.questionId.length > 0));
   assert.deepEqual(form.onScreenOnly, []);
 
+  const nameEntry = snap.fieldEntries.find((entry) => entry.path === '_systemfield_name');
+  assert.equal(nameEntry?.inputId, '_systemfield_name');
+  assert.equal(nameEntry?.value, '');
+  assert.equal(snap.fieldEntries.find((entry) => entry.path === '_systemfield_location')?.widget, 'autocomplete');
+  const ageEntry = snap.fieldEntries.find((entry) => entry.path === 'cf0f1bc7-7ce6-4eb3-aebc-b6562141cb68');
+  assert.equal(ageEntry?.options.length, 6);
+  assert.equal(ageEntry?.optionFor.length, 6);
+  assert.deepEqual(ageEntry?.selected, []);
+  assert.deepEqual(snap.fieldEntries.find((entry) => entry.path === '9dbddae8-2594-40be-b4b9-92420e945f18')?.selected, []);
+
+  const buttonCount = await evalJson('(() => { const list = Array.from(document.querySelectorAll("button")); list.forEach((btn, i) => btn.setAttribute("data-test-button", String(i))); return JSON.stringify(list.length); })()');
+  const passedButtons = [];
+  const refusedTexts = [];
+  for (let i = 0; i < buttonCount; i += 1) {
+    const info = await evalJson(guardScript(`[data-test-button="${i}"]`));
+    const verdict = guardVerdict(info, 'press', { text: info.text });
+    if (verdict === null) passedButtons.push(info.text);
+    else refusedTexts.push(info.text);
+  }
+  assert.deepEqual(passedButtons, ['Yes', 'No']);
+  assert.ok(refusedTexts.includes('Submit Application'));
+  assert.equal(refusedTexts.filter((text) => text === 'Upload File').length, 2);
+  assert.ok(refusedTexts.includes('Upload file'));
+  assert.ok(refusedTexts.some((text) => text !== 'Yes' && text !== 'No' && text !== 'Submit Application' && text !== 'Upload File' && text !== 'Upload file'));
+
+  const ageOptionSel = `[data-field-path="cf0f1bc7-7ce6-4eb3-aebc-b6562141cb68"] label[for="${ageEntry.optionFor[1]}"]`;
+  const ageGuard = await evalJson(guardScript(ageOptionSel));
+  assert.equal(guardVerdict(ageGuard, 'pick', { text: '30-39' }), null);
+  assert.notEqual(guardVerdict(ageGuard, 'pick', { text: 'Under 30' }), null);
+  await run(['click', ageOptionSel]);
+  const afterAgeSnap = validateSnapshot(await evalJson(READ_SCRIPT));
+  assert.deepEqual(afterAgeSnap.fieldEntries.find((entry) => entry.path === 'cf0f1bc7-7ce6-4eb3-aebc-b6562141cb68')?.selected, ['30-39']);
+
+  const ethEntry = snap.fieldEntries.find((entry) => entry.path === '1e21d43f-548e-481a-aa5f-f048c73f3de3');
+  const ethOptionText = ethEntry.options[0];
+  const ethOptionSel = `[data-field-path="1e21d43f-548e-481a-aa5f-f048c73f3de3"] label[for="${ethEntry.optionFor[0]}"]`;
+  const ethGuard = await evalJson(guardScript(ethOptionSel));
+  assert.equal(guardVerdict(ethGuard, 'pick', { text: ethOptionText }), null);
+  await run(['click', ethOptionSel]);
+  const afterEthClick = validateSnapshot(await evalJson(READ_SCRIPT));
+  assert.ok(afterEthClick.fieldEntries.find((entry) => entry.path === '1e21d43f-548e-481a-aa5f-f048c73f3de3')?.selected.includes(ethOptionText));
+  await run(['click', ethOptionSel]);
+  const afterEthUnclick = validateSnapshot(await evalJson(READ_SCRIPT));
+  assert.equal(afterEthUnclick.fieldEntries.find((entry) => entry.path === '1e21d43f-548e-481a-aa5f-f048c73f3de3')?.selected.includes(ethOptionText), false);
+
+  const titleGuard = await evalJson(guardScript('label[for="cf0f1bc7-7ce6-4eb3-aebc-b6562141cb68"]'));
+  assert.notEqual(guardVerdict(titleGuard, 'pick', { text: 'What is your current age?' }), null);
+
   await run(['eval', '--stdin'], `(() => {
     const loc = document.querySelector('label[for="_systemfield_location"]');
     for (const cls of [...loc.classList]) {
@@ -894,4 +947,141 @@ test('parseAshbyForm handles edge cases, drift canary, unsupported widgets, tel 
 
   assert.equal(urlVerdict('https://jobs.ashbyhq.com/ashby/x/application', ['jobs.ashbyhq.com'], ['/ashby/x/application'], 'L'), null);
   assert.match(urlVerdict('https://evil.example/ashby/x/application', ['jobs.ashbyhq.com'], ['/ashby/x/application'], 'L'), /now on https:\/\/evil\.example/);
+});
+
+test('guardVerdict press and pick allow only Ashby answer controls', () => {
+  const pressBase = {
+    count: 1,
+    tag: 'button',
+    typeAttr: null,
+    yesnoOption: true,
+    inYesno: true,
+    dataOption: 'no',
+    formOwner: false,
+    formAttr: false,
+    inSubmitArea: false,
+    fieldPath: 'q1',
+    submitLike: true,
+    visible: true,
+    disabled: false,
+    text: 'No',
+  };
+  assert.equal(guardVerdict(pressBase, 'press', { text: 'No' }), null);
+  for (const [override, opts] of [
+    [{}, { text: '' }],
+    [{}, { text: 'Yes' }],
+    [{ typeAttr: 'submit' }, { text: 'No' }],
+    [{ formOwner: true }, { text: 'No' }],
+    [{ formAttr: true }, { text: 'No' }],
+    [{ inSubmitArea: true }, { text: 'No' }],
+    [{ yesnoOption: false }, { text: 'No' }],
+    [{ inYesno: false }, { text: 'No' }],
+    [{ dataOption: 'maybe' }, { text: 'No' }],
+    [{ fieldPath: '' }, { text: 'No' }],
+    [{ tag: 'a' }, { text: 'No' }],
+  ]) {
+    assert.notEqual(guardVerdict({ ...pressBase, ...override }, 'press', opts), null);
+  }
+  assert.match(guardVerdict({ ...pressBase, visible: false }, 'press', { text: 'No' }), /hidden or disabled/);
+
+  const pickBase = {
+    count: 1,
+    tag: 'label',
+    optionLabel: true,
+    controlType: 'radio',
+    fieldPath: 'q2',
+    controlFieldPath: 'q2',
+    submitLike: false,
+    interactiveChild: false,
+    controlDisabled: false,
+    visible: true,
+    text: '30-39',
+  };
+  assert.equal(guardVerdict(pickBase, 'pick', { text: '30-39' }), null);
+  assert.equal(guardVerdict({ ...pickBase, controlType: 'checkbox' }, 'pick', { text: '30-39' }), null);
+  for (const [override, opts] of [
+    [{}, { text: '' }],
+    [{}, { text: 'Under 30' }],
+    [{ tag: 'div' }, { text: '30-39' }],
+    [{ optionLabel: false }, { text: '30-39' }],
+    [{ controlType: 'text' }, { text: '30-39' }],
+    [{ fieldPath: '', controlFieldPath: '' }, { text: '30-39' }],
+    [{ controlFieldPath: 'other' }, { text: '30-39' }],
+    [{ submitLike: true }, { text: '30-39' }],
+    [{ interactiveChild: true }, { text: '30-39' }],
+    [{ controlDisabled: true }, { text: '30-39' }],
+  ]) {
+    assert.notEqual(guardVerdict({ ...pickBase, ...override }, 'pick', opts), null);
+  }
+});
+
+test('validateSnapshot keeps Ashby options and optionFor aligned, and readAshbyField and unplannedAshbyEntries read entries', () => {
+  const snap = validateSnapshot({
+    fieldEntries: [
+      { path: 'e1', options: ['A', '', 'C'], optionFor: ['a', 'b', 'c'] },
+      { path: 'e2', options: ['X', 'Y'] },
+    ],
+  });
+  assert.deepEqual(snap.fieldEntries[0].options, ['A', 'C']);
+  assert.deepEqual(snap.fieldEntries[0].optionFor, ['a', 'c']);
+  assert.deepEqual(snap.fieldEntries[1].optionFor, []);
+
+  assert.deepEqual(readAshbyField({ kind: 'text' }, { visible: true, value: ' Jane ' }), { present: true, onScreen: 'Jane' });
+  assert.deepEqual(readAshbyField({ kind: 'yes-no' }, { visible: true, selected: ['No'] }), { present: true, onScreen: 'No' });
+  assert.deepEqual(readAshbyField({ kind: 'multi-choice' }, { visible: true, selected: ['English', 'French'] }), { present: true, onScreen: ['English', 'French'] });
+  assert.deepEqual(readAshbyField({ kind: 'file' }, { text: 'Resume backend.pdf Replace', busy: false }, { pdfName: 'backend.pdf' }), { present: true, onScreen: 'backend.pdf' });
+  assert.deepEqual(readAshbyField({ kind: 'file' }, { text: 'Resume backend.pdf Replace', busy: true }, { pdfName: 'backend.pdf' }), { present: true, onScreen: null });
+  assert.deepEqual(readAshbyField({ kind: 'text' }, null), { present: false, onScreen: '' });
+  assert.deepEqual(readAshbyField({ kind: 'file' }, null, { pdfName: 'backend.pdf' }), { present: false, onScreen: null });
+
+  const unplanned = unplannedAshbyEntries({
+    fieldEntries: [
+      { path: 'k', title: 'Known', hasTitle: true, widget: 'text', visible: true, value: '' },
+      { path: 'u_yn', title: 'Sponsor?*', hasTitle: true, titleRequired: true, widget: 'yesno', options: ['Yes', 'No'], visible: true, value: '' },
+      { path: 'u_txt', title: 'Website', hasTitle: true, titleRequired: false, controlRequired: false, widget: 'text', visible: true, value: '' },
+      { path: 'u_date', title: 'Start date', hasTitle: true, titleRequired: false, widget: 'date', visible: true, value: '' },
+      { path: 'u_hid', title: 'Hidden', hasTitle: true, titleRequired: true, widget: 'text', visible: false, value: '' },
+    ],
+  }, ['k']);
+  assert.equal(unplanned.length, 3);
+  assert.deepEqual(unplanned.map((entry) => entry.key), ['u_yn', 'u_txt', 'u_date']);
+  assert.equal(unplanned[0].kind, 'yes-no');
+  assert.equal(unplanned[0].required, true);
+  assert.equal(unplanned[0].empty, true);
+  assert.equal(unplanned[1].required, false);
+  assert.equal(unplanned[1].empty, true);
+  assert.equal(unplanned[2].kind, 'on-screen-only');
+
+  assert.equal(revealedField({ key: 'x', label: 'When can you start?', kind: 'on-screen-only', options: [], required: true }, []), null);
+});
+
+test('createFormBrowser refuses checkSubmit and submit on Ashby pages without a submitSelector', (t) => {
+  const tmp = makeTmp(t);
+  const home = join(tmp, 'home');
+  mkdirSync(home, { recursive: true });
+  const binPath = join(tmp, 'fake-agent-browser');
+  const logPath = join(tmp, 'ab.log');
+
+  const fakeScript = `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs';
+const argv = process.argv.slice(2);
+appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ argv }) + '\\n');
+process.stdout.write(JSON.stringify({ success: true, data: { ok: true } }) + '\\n');
+`;
+  writeFileSync(binPath, fakeScript, { mode: 0o755 });
+  chmodSync(binPath, 0o755);
+
+  const page = { ...formPage({ source: 'ashby', url: 'https://jobs.ashbyhq.com/acme/7458d4e9-da2e-47bd-98cb-adfda43d42b2' }) };
+  const browser = createFormBrowser({ bin: binPath, home, page });
+
+  assert.throws(
+    () => browser.checkSubmit(),
+    (err) => err instanceof FormStop && err.kind === 'refused',
+  );
+  assert.throws(
+    () => browser.submit(),
+    (err) => err instanceof FormStop && err.kind === 'refused',
+  );
+  const logs = existsSync(logPath) ? readFileSync(logPath, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line)) : [];
+  assert.equal(logs.some((entry) => entry.argv.includes('click')), false);
 });
