@@ -401,6 +401,16 @@ test('E: max-writes, unsyncable answers and legacy answers', (t) => {
   assert.equal(result.writes.some((item) => item.args.questionId === eeoLegacyId), false);
   assert.equal(result.writes.some((item) => item.args.questionId === noticeId), true);
   assert.equal(readDocument(home, 'questions').questions.find((entry) => entry.id === noticeId).answers[0].category, 'notice');
+
+  const longLabel = 'Which university did you last attend?';
+  const longId = questionIdFor(longLabel);
+  const longOptions = Array.from({ length: 600 }, (_, index) => `University ${index + 1}`);
+  const longJob = addLeverJob(home, '77777777-8888-4999-8aaa-bbbbbbbbbbbb', 'Canada');
+  saveForm(home, longJob, { source: 'lever', formUrl: null, readFrom: null, fetchedAt: NOW, fields: [{ questionId: longId, fieldKey: 'q1', label: longLabel, description: '', required: true, kind: 'single-choice', multiline: false, options: longOptions, block: null, search: true }], standard: [], onScreenOnly: [] });
+  answerQuestion(home, { questionId: longId, jobId: longJob, value: 'University 450' }, { now: NOW });
+  const longResult = syncAnswers(home, { pages: [page(EMAIL, [])] }, { now: NOW });
+  assert.equal(longResult.skipped.some((item) => item.questionId === longId && item.reason.includes('more than 100 options')), true);
+  assert.equal(longResult.writes.some((item) => item.args.questionId === longId), false);
 });
 
 test('F: a scope change on the page does not duplicate', (t) => {
