@@ -12,8 +12,10 @@ import {
   buildStatus,
   disableApply,
   disableSource,
+  disableUnattended,
   enableApply,
   enableSource,
+  enableUnattended,
   listBoards,
   listSources,
   markSignedIn,
@@ -36,7 +38,7 @@ import { addManualJobFromInput } from './lib/manual.mjs';
 import { forgetDescription, showJob } from './lib/descriptions.mjs';
 import { parseSearchUrl } from './lib/search-url.mjs';
 import { listApplications, listJobs, markApplicationSynced, recordApplication, selectJobs, unselectJobs, updateApplication } from './lib/applications.mjs';
-import { abortApply, completeSubmit, forgetSubmission, listPending, prepareApply, removePending } from './lib/apply.mjs';
+import { abortApply, completeSubmit, forgetSubmission, listPending, prepareApply, releaseHold, removePending } from './lib/apply.mjs';
 import { closeFormWindow, fillApply, resultApply, reviewApply, sendApply } from './lib/apply-run.mjs';
 import { createFormBrowser } from './lib/form-browser.mjs';
 import { decideCvForJob, matchCvTags } from './lib/cv-match.mjs';
@@ -69,16 +71,19 @@ const USAGE = `Usage: cv-apply <command>
   apply update                (status or notes update as JSON on stdin)
   apply list [--status <s...>] [--unsynced]
   apply questions <jobId>     (reads a Greenhouse or Lever job's application form; sends nothing)
-  apply prepare <jobId> [--allow-same-company]  (builds and checks the apply plan; sends nothing)
+  apply prepare <jobId> [--allow-same-company] [--unattended]  (builds and checks the apply plan; sends nothing)
   apply fill <jobId>            (fills the job's Greenhouse or Lever form in its own window and stops for review with a send token; sends nothing)
   apply review <jobId>          (reads the open form window again; sends nothing)
-  apply send <jobId> --token <token>  (sends the reviewed form once; only after the user typed send)
+  apply send <jobId> --token <token>  (sends the reviewed form once; only after the user typed send, or for an unattended plan with the passed auto review as JSON on stdin)
   apply result <jobId>          (reads the form window again after apply send; never clicks)
   apply abort <jobId>
   apply pending [confirm|remove <jobId>]
   apply forget <jobId>         (deletes that job's saved submission plan and evidence)
   apply on <greenhouse|lever|ashby|linkedin> [--accept-risk]
   apply off <greenhouse|lever|ashby|linkedin>
+  apply unattended on --accept-risk   (lets cv-apply send shortlisted jobs without the user's send)
+  apply unattended off
+  apply unattended retry <jobId>      (lets unattended sending try a job it stopped on again)
   applicant show
   applicant set [--confirmed]  (applicant details as JSON on stdin; saved only with --confirmed)
   question list [--job <jobId>]
@@ -161,6 +166,7 @@ async function run(argv) {
       job: { type: 'string' },
       confirmed: { type: 'boolean' },
       'allow-same-company': { type: 'boolean' },
+      unattended: { type: 'boolean' },
       token: { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     },
@@ -340,7 +346,7 @@ async function run(argv) {
         return 0;
       }
       if (sub === 'prepare' && rest.length === 1) {
-        print(prepareApply(home, rest[0], { allowSameCompany: values['allow-same-company'] === true }));
+        print(prepareApply(home, rest[0], { allowSameCompany: values['allow-same-company'] === true, unattended: values.unattended === true }));
         return 0;
       }
       if (sub === 'fill' && rest.length === 1) {
@@ -354,7 +360,9 @@ async function run(argv) {
         return result.outcome === 'review' ? 0 : 3;
       }
       if (sub === 'send' && rest.length === 1) {
-        const result = await sendApply(home, rest[0], { browserFactory: formBrowserFactory, token: values.token });
+        const raw = process.stdin.isTTY ? '' : readStdin();
+        const autoReview = raw.trim() ? parseJson(raw, 'The auto review input') : null;
+        const result = await sendApply(home, rest[0], { browserFactory: formBrowserFactory, token: values.token, autoReview });
         print(result);
         return result.outcome === 'sent' ? 0 : 3;
       }
@@ -387,6 +395,20 @@ async function run(argv) {
       if (sub === 'forget' && rest.length === 1) {
         print(forgetSubmission(home, rest[0]));
         return 0;
+      }
+      if (sub === 'unattended') {
+        if (rest.length === 1 && rest[0] === 'on') {
+          print(updateDocument(home, 'config', (config) => enableUnattended(config, values['accept-risk'] === true)));
+          return 0;
+        }
+        if (rest.length === 1 && rest[0] === 'off') {
+          print(updateDocument(home, 'config', (config) => disableUnattended(config)));
+          return 0;
+        }
+        if (rest.length === 2 && rest[0] === 'retry') {
+          print(releaseHold(home, rest[1]));
+          return 0;
+        }
       }
       if (sub === 'on' && rest.length === 1) {
         print(updateDocument(home, 'config', (config) => enableApply(config, rest[0], values['accept-risk'] === true)));

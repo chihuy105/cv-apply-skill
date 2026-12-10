@@ -9,6 +9,7 @@ import {
   COMPANY_APPLY_NOTICE,
   EXPERIENCE_LEVELS,
   SENIORITY_CUT_YEARS,
+  UNATTENDED_NOTICE,
   addToBlocklist,
   addBoard,
   buildStatus,
@@ -16,8 +17,10 @@ import {
   compareVersions,
   disableApply,
   disableSource,
+  disableUnattended,
   enableApply,
   enableSource,
+  enableUnattended,
   listApplySources,
   listSources,
   markSignedIn,
@@ -874,4 +877,39 @@ test('buildStatus on Chrome path reports pdf auto as unavailable without adding 
   assert.ok(!status.missing.includes('agent-browser'));
   assert.equal(status.profiles[0].pdf.autoAvailable, false);
   assert.equal(status.profiles[0].pdf.generated.cvUpdatedAt, '2026-12-01T10:00:00.000Z');
+});
+
+test('enableUnattended needs accept-risk, survives apply switch writes, and disableUnattended turns it off', () => {
+  const config = defaultDocument('config');
+  const t1 = '2026-12-01T10:00:00.000Z';
+  const t2 = '2026-12-01T11:00:00.000Z';
+  assert.throws(
+    () => enableUnattended(config, false, t1),
+    (err) => err instanceof UserError && err.message.includes('cannot recall') && err.message.includes('--accept-risk'),
+  );
+  assert.equal(config.apply.unattended, null);
+  const on = enableUnattended(config, true, t1);
+  assert.equal(on.unattended, true);
+  assert.equal(on.notice, UNATTENDED_NOTICE);
+  assert.deepEqual(config.apply.unattended, { enabledAt: t1, riskAcceptedAt: t1 });
+  enableApply(config, 'greenhouse', false, t2);
+  disableApply(config, 'lever');
+  assert.deepEqual(config.apply.unattended, { enabledAt: t1, riskAcceptedAt: t1 });
+  assert.deepEqual(disableUnattended(config), { unattended: false, wasOn: true });
+  assert.equal(config.apply.unattended, null);
+  assert.deepEqual(disableUnattended(config), { unattended: false, wasOn: false });
+});
+
+test('buildStatus reports unattended sending and held jobs', () => {
+  const config = defaultDocument('config');
+  const base = { home: '/tmp/cv-apply-home', profiles: defaultDocument('profiles'), agentBrowserVersion: null, browserProfileExists: false, fileExists: () => false, now: '2026-12-01T10:00:00.000Z', timeZone: 'UTC' };
+  const offStatus = buildStatus({ ...base, config });
+  assert.deepEqual(offStatus.apply.unattended, { on: false, enabledAt: null, riskAcceptedAt: null });
+  assert.equal(offStatus.apply.held, 0);
+  enableUnattended(config, true, '2026-12-01T09:00:00.000Z');
+  const pending = { schemaVersion: 1, pending: [], tokens: [], limits: {}, holds: [{ jobId: 'greenhouse:1', identityKeys: ['greenhouse:1'], kind: 'check', reason: 'A human check is on screen.', at: '2026-12-01T09:30:00.000Z' }] };
+  const onStatus = buildStatus({ ...base, config, pending });
+  assert.equal(onStatus.apply.unattended.on, true);
+  assert.equal(onStatus.apply.unattended.enabledAt, '2026-12-01T09:00:00.000Z');
+  assert.equal(onStatus.apply.held, 1);
 });

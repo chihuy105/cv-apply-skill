@@ -200,9 +200,14 @@ export function recordStop(limits, apply, { source, kind, now, timeZone }) {
   if (!STOP_KINDS.includes(kind)) throw new UserError(`The stop kind must be one of: ${STOP_KINDS.join(', ')}.`);
   const effects = [];
   if (SUBMIT_FAILURES.has(kind)) {
+    const today = localDateOf(now, timeZone);
+    if (limits.pausedLocalDate && limits.pausedLocalDate !== today) {
+      limits.pausedLocalDate = null;
+      limits.streaks.failedSubmits = 0;
+    }
     limits.streaks.failedSubmits += 1;
     if (limits.streaks.failedSubmits >= 2) {
-      limits.pausedLocalDate = localDateOf(now, timeZone);
+      limits.pausedLocalDate = today;
       effects.push('all-paused-today');
     }
   }

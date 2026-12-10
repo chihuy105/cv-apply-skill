@@ -16,12 +16,15 @@ export const SUBMISSIONS_DIR = 'submissions';
 export const TOKEN_MS = 15 * 60 * 1000;
 export const SUBMISSION_RETENTION_DAYS = 180;
 export const SAME_COMPANY_DAYS = 30;
+export const UNATTENDED_MATCH_PERCENT = 75;
+export const MAX_REVIEW_NOTES = 500;
+export const AUTO_REVIEW_FILE = 'auto-review.json';
 export const MAX_PDF_BYTES = 10 * 1024 * 1024;
 export const ATS_SOURCES = ['greenhouse', 'lever', 'ashby'];
 const DAY_MS = 24 * 60 * 60 * 1000;
 const SHA256 = /^[0-9a-f]{64}$/;
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
-const EVIDENCE_FILES = ['plan.json', 'review.png', 'confirmation.png', 'confirmation.txt'];
+const EVIDENCE_FILES = ['plan.json', 'review.png', 'confirmation.png', 'confirmation.txt', AUTO_REVIEW_FILE];
 const MAX_CONFIRMATION = 4000;
 
 function sha256(buffer) {
@@ -100,6 +103,37 @@ function takenKeys(jobsDoc, appsDoc, pendingDoc) {
   record(pendingDoc?.pending, 'pending');
   record(appsDoc?.applications, 'application');
   return taken;
+}
+
+function holdList(pendingDoc) {
+  return (Array.isArray(pendingDoc?.holds) ? pendingDoc.holds : []).filter((hold) => hold && typeof hold.jobId === 'string');
+}
+
+function holdKeys(hold) {
+  return [hold.jobId, ...(Array.isArray(hold.identityKeys) ? hold.identityKeys.filter((key) => typeof key === 'string') : [])];
+}
+
+function heldEntry(pendingDoc, keys) {
+  const wanted = new Set(keys);
+  return holdList(pendingDoc).find((hold) => holdKeys(hold).some((key) => wanted.has(key))) ?? null;
+}
+
+export function parseAutoReview(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new UserError('An unattended send needs the auto review as JSON on stdin: {"verdict": "passed" or "failed", "screenSha256": "<the screenSha256 of the review>", "notes": "<short text>"}.');
+  }
+  for (const key of Object.keys(raw)) {
+    if (!['verdict', 'screenSha256', 'notes'].includes(key)) throw new UserError(`The auto review has an unknown field "${key}".`);
+  }
+  if (raw.verdict !== 'passed' && raw.verdict !== 'failed') throw new UserError('The auto review verdict must be passed or failed.');
+  if (typeof raw.screenSha256 !== 'string' || !SHA256.test(raw.screenSha256)) {
+    throw new UserError('The auto review screenSha256 must be the 64-character screenSha256 of the review it checked.');
+  }
+  const notes = raw.notes === undefined || raw.notes === null ? '' : raw.notes;
+  if (typeof notes !== 'string') throw new UserError('The auto review notes must be text.');
+  const cleaned = notes.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').trim();
+  if (cleaned.length > MAX_REVIEW_NOTES) throw new UserError(`The auto review notes must be at most ${MAX_REVIEW_NOTES} characters.`);
+  return { verdict: raw.verdict, screenSha256: raw.screenSha256, notes: cleaned };
 }
 
 export function pdfInfo(home, profile) {
@@ -373,7 +407,7 @@ function buildFields({ home, job, applicant, pdf }) {
   };
 }
 
-export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pendingDoc, job, allowSameCompany = false, now, timeZone, ignorePacing = false }) {
+export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pendingDoc, job, allowSameCompany = false, mode = 'assisted', now, timeZone, ignorePacing = false }) {
   const profiles = Array.isArray(profilesDoc?.profiles) ? profilesDoc.profiles : [];
   const profile = job.selectedProfileId ? profiles.find((item) => item && item.id === job.selectedProfileId) ?? null : null;
 
@@ -466,6 +500,28 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
     ? null
     : `${requiredMissing.length} required ${requiredMissing.length === 1 ? 'field or question needs' : 'fields or questions need'} an answer or cannot be filled automatically.`;
 
+  let unattendedReason = null;
+  if (mode === 'auto') {
+    const hold = heldEntry(pendingDoc, keys);
+    const unknownBlocks = (Array.isArray(formBundle.onScreenOnly) ? formBundle.onScreenOnly : []).filter((entry) => !entry || !entry.fieldKey);
+    const overlap = job.cvDecision && typeof job.cvDecision.overlapPercent === 'number' ? job.cvDecision.overlapPercent : null;
+    if (!apply.unattended) {
+      unattendedReason = 'Unattended sending is off; the user turns it on with apply unattended on --accept-risk.';
+    } else if (job.source === 'linkedin') {
+      unattendedReason = 'cv-apply does not send LinkedIn applications unattended.';
+    } else if (formBundle.form.known !== true) {
+      unattendedReason = 'cv-apply sends unattended only to Greenhouse and Lever forms it has read with apply questions.';
+    } else if (unknownBlocks.length > 0) {
+      unattendedReason = `The form has questions cv-apply can only see on screen (${unknownBlocks.map((entry) => entry?.label || 'unnamed').join(', ').slice(0, 300)}); apply to this job with the user.`;
+    } else if (allowSameCompany) {
+      unattendedReason = 'Applying to the same company again within 30 days needs the user\'s send; prepare it without --unattended.';
+    } else if (overlap === null || overlap < UNATTENDED_MATCH_PERCENT) {
+      unattendedReason = `Unattended sending needs a CV match of ${UNATTENDED_MATCH_PERCENT}% or more; the saved match is ${overlap ?? 0}%.`;
+    } else if (hold) {
+      unattendedReason = `cv-apply stopped on this job at ${hold.at} (${hold.kind}: ${hold.reason}) and left it for the user; apply to it with the user, or let unattended sending try it again with apply unattended retry ${job.id}.`;
+    }
+  }
+
   const limits = allowance({
     config,
     limits: normalizeLimits(pendingDoc?.limits),
@@ -489,6 +545,7 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
     { gate: 'questions', ok: questionsReason === null, reason: questionsReason },
     { gate: 'limits', ok: limits.ok, reason: limits.ok ? null : limits.reasons.join(' ') },
   ];
+  if (mode === 'auto') gates.push({ gate: 'unattended', ok: unattendedReason === null, reason: unattendedReason });
 
   return {
     gates,
@@ -504,7 +561,8 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
   };
 }
 
-export function prepareApply(home, jobId, { allowSameCompany = false, now = new Date().toISOString(), timeZone = systemTimeZone() } = {}) {
+export function prepareApply(home, jobId, { allowSameCompany = false, unattended = false, now = new Date().toISOString(), timeZone = systemTimeZone() } = {}) {
+  const mode = unattended === true ? 'auto' : 'assisted';
   const id = requireJobId(jobId);
   return withLock(home, () => {
     assertNoApplyLock(home, now);
@@ -523,6 +581,7 @@ export function prepareApply(home, jobId, { allowSameCompany = false, now = new 
       pendingDoc,
       job,
       allowSameCompany,
+      mode,
       now,
       timeZone,
       ignorePacing: true,
@@ -536,7 +595,7 @@ export function prepareApply(home, jobId, { allowSameCompany = false, now = new 
       company: job.company ?? null,
       url: job.url ?? null,
       location: job.location ?? null,
-      mode: 'assisted',
+      mode,
       allowSameCompany: allowSameCompany === true,
       preparedAt: now,
       profile: evaluation.profile
@@ -638,7 +697,7 @@ export function issueToken(home, { jobId, planSha256, screenSha256, now = new Da
   });
 }
 
-export function beginSubmit(home, { jobId, token, planSha256, screenSha256, now = new Date().toISOString(), timeZone = systemTimeZone(), random = Math.random }) {
+export function beginSubmit(home, { jobId, token, planSha256, screenSha256, autoReview = null, now = new Date().toISOString(), timeZone = systemTimeZone(), random = Math.random }) {
   const id = requireJobId(jobId);
   return withLock(home, () => {
     const lock = readApplyLock(home, now);
@@ -683,6 +742,14 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, now 
     if (!SUBMITTED_MODES.includes(plan.mode)) {
       throw new UserError(`The apply plan mode "${plan.mode}" cannot be submitted.`);
     }
+    let review = null;
+    if (plan.mode === 'auto') {
+      review = parseAutoReview(autoReview);
+      if (review.verdict !== 'passed') throw new UserError('The auto review did not pass; nothing was sent.');
+      if (review.screenSha256 !== entry.screenSha256) throw new UserError('The auto review is for another screen than this send token; fill the form again.');
+    } else if (autoReview !== null && autoReview !== undefined) {
+      throw new UserError('An auto review is read only for an unattended plan; this plan needs the user\'s send.');
+    }
 
     const config = readDocument(home, 'config');
     const profilesDoc = readDocument(home, 'profiles');
@@ -698,6 +765,7 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, now 
       pendingDoc,
       job,
       allowSameCompany: plan.allowSameCompany === true,
+      mode: plan.mode,
       now,
       timeZone,
       ignorePacing: false,
@@ -741,7 +809,9 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, now 
       planSha256,
       screenSha256,
       evidence: { folder: submissionFolder(job.id), files: [] },
+      ...(review ? { autoReview: { ...review, reviewedAt: now } } : {}),
     };
+    if (review) writePrivateJson(join(submissionDir(home, job.id), AUTO_REVIEW_FILE), record.autoReview);
     pendingDoc.pending.push(record);
     const limits = normalizeLimits(pendingDoc.limits);
     noteSubmit(limits, job.source, now, random);
@@ -783,6 +853,7 @@ export function completeSubmit(home, { jobId, confirmationText = null, confirmed
         writeFileSync(join(dir, 'confirmation.txt'), `${cleaned}\n`, { mode: 0o600 });
       }
     }
+    if (pending.mode !== 'auto') rmSync(join(dir, AUTO_REVIEW_FILE), { force: true });
     const files = [];
     for (const name of EVIDENCE_FILES) {
       const filePath = join(dir, name);
@@ -792,9 +863,14 @@ export function completeSubmit(home, { jobId, confirmationText = null, confirmed
       }
     }
     const evidence = { folder, files };
-    const notes = `Submitted by cv-apply on ${pending.localDate}, ${confirmedBy === 'screen' ? 'confirmed on screen' : 'confirmed by the user'}.`;
+    const how = confirmedBy === 'screen' ? 'confirmed on screen' : 'confirmed by the user';
+    const notes = pending.mode === 'auto'
+      ? `Submitted by cv-apply on ${pending.localDate} in unattended mode, ${how}.`
+      : `Submitted by cv-apply on ${pending.localDate}, ${how}.`;
     const { entry, mcpPayload } = addSubmittedApplication(jobsDoc, appsDoc, { ...pending, evidence }, { notes, now });
     pendingDoc.pending.splice(index, 1);
+    const doneKeys = new Set([id, ...(Array.isArray(pending.identityKeys) ? pending.identityKeys : [])]);
+    pendingDoc.holds = holdList(pendingDoc).filter((hold) => !holdKeys(hold).some((key) => doneKeys.has(key)));
     const limits = normalizeLimits(pendingDoc.limits);
     noteSuccess(limits, pending.source);
     pendingDoc.limits = limits;
@@ -811,20 +887,41 @@ export function recordApplyStop(home, { jobId, kind, now = new Date().toISOStrin
   const id = requireJobId(jobId);
   return withLock(home, () => {
     const config = readDocument(home, 'config');
-    const jobsDoc = readDocument(home, 'jobs');
     const pendingDoc = readOptionalDocument(home, 'pending');
-    if (!Array.isArray(pendingDoc.pending)) pendingDoc.pending = [];
-    const index = pendingDoc.pending.findIndex((item) => item && item.jobId === id);
-    const pending = index >= 0 ? pendingDoc.pending[index] : null;
-    const source = pending ? pending.source : findJob(jobsDoc, id).source;
+    const pending = (Array.isArray(pendingDoc.pending) ? pendingDoc.pending : []).find((item) => item && item.jobId === id) ?? null;
+    const source = pending ? pending.source : findJob(readDocument(home, 'jobs'), id).source;
     const limits = normalizeLimits(pendingDoc.limits);
     const result = recordStop(limits, applySettings(config), { source, kind, now, timeZone });
     pendingDoc.limits = limits;
-    if (kind === 'failed-submit' && index >= 0) pendingDoc.pending.splice(index, 1);
-    if (readApplyLock(home, now)?.jobId === id) releaseApplyLock(home, id, now);
-    writeDocument(home, 'config', config);
     writeDocument(home, 'pending', pendingDoc);
+    if (result.effects.includes('linkedin-switched-off')) writeDocument(home, 'config', config);
     return result;
+  });
+}
+
+export function addHold(home, { jobId, kind, reason, now = new Date().toISOString() }) {
+  const id = requireJobId(jobId);
+  return withLock(home, () => {
+    const pendingDoc = readOptionalDocument(home, 'pending');
+    const jobs = readDocument(home, 'jobs').jobs ?? {};
+    const keys = Object.hasOwn(jobs, id) ? identityKeys(jobs[id]) : [id];
+    const entry = { jobId: id, identityKeys: keys, kind: String(kind ?? 'stop').slice(0, 40), reason: String(reason ?? '').slice(0, 300), at: now };
+    pendingDoc.holds = [...holdList(pendingDoc).filter((hold) => hold.jobId !== id), entry];
+    writeDocument(home, 'pending', pendingDoc);
+    return entry;
+  });
+}
+
+export function releaseHold(home, jobId) {
+  const id = requireJobId(jobId);
+  return withLock(home, () => {
+    const pendingDoc = readOptionalDocument(home, 'pending');
+    const before = holdList(pendingDoc);
+    const holds = before.filter((hold) => hold.jobId !== id);
+    if (holds.length === before.length) throw new UserError(`cv-apply holds no stopped unattended application for ${id}.`);
+    pendingDoc.holds = holds;
+    writeDocument(home, 'pending', pendingDoc);
+    return { jobId: id, released: true };
   });
 }
 
@@ -858,7 +955,8 @@ export function listPending(home) {
     submittedAt: item.submittedAt,
     localDate: item.localDate,
   }));
-  return { pending, lock: readApplyLock(home) };
+  const held = holdList(pendingDoc).map((hold) => ({ jobId: hold.jobId, kind: hold.kind, reason: hold.reason, at: hold.at }));
+  return { pending, held, lock: readApplyLock(home) };
 }
 
 export function removePending(home, jobId, { now = new Date().toISOString() } = {}) {
