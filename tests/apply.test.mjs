@@ -915,6 +915,28 @@ test('unattended prepare writes mode auto and its gate refuses off, other source
   }
 });
 
+test('an AI-written draft is planned with origin ai-draft and keeps the job from unattended sending', (t) => {
+  const { home, jobId, form } = setupReadyHome(t);
+  updateDocument(home, 'config', (config) => enableUnattended(config, true, NOW));
+  assert.equal(prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ }).ready, true);
+
+  const whyId = form.fields.find((f) => f.fieldKey === 'question_1006').questionId;
+  answerQuestion(home, { jobId, questionId: whyId, value: 'Example Corp builds the payments tooling I have worked on for five years, and I want to grow its Python services.', source: 'ai-draft' }, { now: NOW });
+  const assisted = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(assisted.ready, true);
+  assert.equal(assisted.fields.find((f) => f.fieldKey === 'question_1006').origin, 'ai-draft');
+
+  const auto = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+  assert.equal(auto.ready, false);
+  assert.deepEqual(auto.gates.filter((g) => !g.ok).map((g) => g.gate), ['unattended']);
+  assert.match(gateOf(auto, 'unattended').reason, /AI-written draft \(Why do you want to join Example Corp\?\).*typed send/);
+
+  answerQuestion(home, { jobId, questionId: whyId, value: 'I have built payments tooling in Python for five years and want to do that at Example Corp.' }, { now: NOW });
+  const mine = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+  assert.equal(mine.ready, true, JSON.stringify(mine.gates));
+  assert.equal(mine.fields.find((f) => f.fieldKey === 'question_1006').origin, 'question-bank');
+});
+
 test('parseAutoReview accepts only verdict, screenSha256 and short notes', () => {
   assert.deepEqual(parseAutoReview({ verdict: 'passed', screenSha256: SCREEN_SHA, notes: '  ok\n ' }), { verdict: 'passed', screenSha256: SCREEN_SHA, notes: 'ok' });
   assert.throws(() => parseAutoReview(null), UserError);

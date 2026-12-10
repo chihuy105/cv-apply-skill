@@ -124,6 +124,12 @@ test('A: classifyField categorizes and sets scopes and sensitivity', () => {
     ['Name Pronunciation | How do you pronounce your name?', 'text', false, null, { category: 'other', scopes: ['never'] }],
     ['Would you be willing to relocate?', 'yes-no', false, null, { category: 'relocation', scopes: ['never'], sensitive: false }],
     ['Have you ever been convicted of a criminal offence?', 'yes-no', false, null, { category: 'background', scopes: ['never'], sensitive: true }],
+    ['Why do you want to join Example Corp?', 'text', true, null, { category: 'other', scopes: ['never'], sensitive: false, draftable: true }],
+    ['Why do you want to join Example Corp?', 'text', false, null, { category: 'other', draftable: false }],
+    ['Links to your GitHub and portfolio', 'text', true, null, { category: 'other', draftable: false }],
+    ['Please explain your visa situation', 'text', true, null, { category: 'work-authorisation', draftable: false }],
+    ['Anything else you would like to share', 'text', true, 'eeoc', { category: 'eeo', draftable: false }],
+    ['Which languages do you speak?', 'multi-choice', false, null, { category: 'other', draftable: false }],
   ];
   for (const [label, kind, multiline, block, expected] of cases) {
     const actual = classifyField({ label, kind, multiline, block });
@@ -608,4 +614,89 @@ test('K: CLI question answer, question list --job and apply questions refusals',
   const liRes = runCli(home, ['apply', 'questions', 'linkedin:4012345678']);
   assert.equal(liRes.status, 2);
   assert.match(JSON.parse(liRes.stderr).error, /only for Greenhouse and Lever/);
+});
+
+test('L: AI-written drafts are kept per job, offered as candidates for similar questions and refused where the AI must not write', (t) => {
+  const home = makeHome(t);
+  addLeverJob(home, UUID_A, 'Canada');
+  addLeverJob(home, UUID_B, 'Canada');
+  addLeverJob(home, UUID_C, 'Poland');
+
+  const whyId = saveHandMadeForm(home, JOB_A, { label: 'Why do you want to work at Example Corp?', kind: 'text', multiline: true });
+  const fresh = resolveForm(home, JOB_A);
+  assert.equal(fresh.questions[0].draftable, true);
+  assert.deepEqual(fresh.questions[0].answer.draftCandidates, []);
+  assert.equal(fresh.counts.draftable, 1);
+
+  const draftA = 'I want to build reliable backend services at Example Corp, because its payments platform matches my five years of Python work.';
+  const savedA = answerQuestion(home, { questionId: whyId, jobId: JOB_A, value: draftA, source: 'ai-draft' }, { now: NOW });
+  assert.equal(savedA.saved.source, 'ai-draft');
+  assert.equal(savedA.saved.scope, 'never');
+  const afterA = resolveForm(home, JOB_A);
+  assert.equal(afterA.questions[0].answer.state, 'saved');
+  assert.equal(afterA.questions[0].answer.source, 'ai-draft');
+  assert.equal(afterA.counts.draftable, 0);
+
+  saveHandMadeForm(home, JOB_B, { label: 'Why do you want to work at Example Corp?', kind: 'text', multiline: true });
+  const sameWording = resolveForm(home, JOB_B).questions[0];
+  assert.equal(sameWording.answer.state, 'ask');
+  assert.equal(sameWording.answer.reason, 'job-only');
+  assert.equal(sameWording.answer.draftCandidates.length, 1);
+  assert.equal(sameWording.answer.draftCandidates[0].value, draftA);
+  assert.equal(sameWording.answer.draftCandidates[0].similarity, 1);
+  assert.equal(sameWording.answer.draftCandidates[0].givenFor, JOB_A);
+  assert.equal(sameWording.answer.draftCandidates[0].company, 'Example Corp');
+  assert.equal(sameWording.answer.draftCandidates[0].jobTitle, 'Backend Engineer');
+  assert.equal(sameWording.answer.draftCandidates[0].source, 'ai-draft');
+  assert.throws(() => answerQuestion(home, { questionId: whyId, jobId: JOB_B, value: `  ${draftA.toUpperCase()} `, source: 'ai-draft' }, { now: NOW }), /rewrite it for/);
+  const adopted = answerQuestion(home, { questionId: whyId, jobId: JOB_B, value: draftA }, { now: NOW });
+  assert.equal(adopted.saved.source, 'manual');
+
+  const similarId = saveHandMadeForm(home, JOB_C, { label: 'Why do you want to work at Stripe?', kind: 'text', multiline: true });
+  const similar = resolveForm(home, JOB_C).questions[0];
+  assert.equal(similar.answer.state, 'ask');
+  assert.equal(similar.answer.reason, 'no-answer');
+  assert.equal(similar.answer.draftCandidates.length, 1);
+  assert.equal(similar.answer.draftCandidates[0].questionId, whyId);
+  assert.ok(similar.answer.draftCandidates[0].similarity >= 0.5 && similar.answer.draftCandidates[0].similarity < 1);
+  const rewritten = answerQuestion(home, { questionId: similarId, jobId: JOB_C, value: 'Stripe runs the payments infrastructure I have spent five years building in Python, and I want to help scale it.', source: 'ai-draft' }, { now: NOW });
+  assert.equal(rewritten.saved.source, 'ai-draft');
+
+  const oneLineId = saveHandMadeForm(home, JOB_C, { label: 'Why do you want to work at Stripe? (one line)', kind: 'text' });
+  assert.throws(() => answerQuestion(home, { questionId: oneLineId, jobId: JOB_C, value: 'Payments at scale.', source: 'ai-draft' }), /own words/);
+  assert.throws(() => answerQuestion(home, { questionId: oneLineId, jobId: JOB_C, value: 'line one\nline two' }), /one line/);
+  assert.throws(() => answerQuestion(home, { questionId: oneLineId, jobId: JOB_C, value: 'Payments at scale.', source: 'robot' }), /source must be one of/);
+
+  const linksId = saveHandMadeForm(home, JOB_C, { label: 'Links to your GitHub and portfolio', kind: 'text', multiline: true });
+  assert.throws(() => answerQuestion(home, { questionId: linksId, jobId: JOB_C, value: 'https://github.com/jane', source: 'ai-draft' }), /own words/);
+  const visaId = saveHandMadeForm(home, JOB_C, { label: 'Please explain your visa situation', kind: 'text', multiline: true });
+  assert.throws(() => answerQuestion(home, { questionId: visaId, jobId: JOB_C, value: 'I hold a work permit.', source: 'ai-draft' }), /own words/);
+
+  const eeoText = 'I would rather describe myself in my own words.';
+  const shareId = saveHandMadeForm(home, JOB_A, { label: 'Anything else you would like to share', kind: 'text', multiline: true, block: 'eeoc' });
+  assert.throws(() => answerQuestion(home, { questionId: shareId, jobId: JOB_A, value: eeoText, source: 'ai-draft' }), /own words/);
+  answerQuestion(home, { questionId: shareId, jobId: JOB_A, value: eeoText }, { now: NOW });
+  saveHandMadeForm(home, JOB_B, { label: 'Anything else you would like to share', kind: 'text', multiline: true });
+  const shareB = resolveForm(home, JOB_B).questions[0];
+  assert.equal(shareB.draftable, true);
+  assert.ok(shareB.answer.draftCandidates.every((candidate) => candidate.value !== eeoText));
+
+  updateDocument(home, 'questions', (doc) => {
+    const entry = doc.questions.find((item) => item.id === whyId);
+    for (const answer of entry.answers) {
+      delete answer.source;
+      delete answer.draftable;
+    }
+  });
+  assert.ok(listQuestions(home).find((q) => q.id === whyId).answers.every((answer) => answer.source === 'manual'));
+  addLeverJob(home, UUID_D, 'Canada');
+  saveHandMadeForm(home, JOB_D, { label: 'Why do you want to work at Example Corp?', kind: 'text', multiline: true });
+  assert.ok(resolveForm(home, JOB_D).questions[0].answer.draftCandidates.every((candidate) => candidate.questionId !== whyId));
+
+  const cliHome = makeHome(t);
+  addLeverJob(cliHome, UUID_A, 'Canada');
+  const cliWhyId = saveHandMadeForm(cliHome, JOB_A, { label: 'Why do you want to work at Example Corp?', kind: 'text', multiline: true });
+  const cliRes = runCli(cliHome, ['question', 'answer'], JSON.stringify({ questionId: cliWhyId, jobId: JOB_A, value: draftA, source: 'ai-draft' }));
+  assert.equal(cliRes.status, 0, cliRes.stderr);
+  assert.equal(JSON.parse(cliRes.stdout).saved.source, 'ai-draft');
 });

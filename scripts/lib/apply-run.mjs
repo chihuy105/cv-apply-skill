@@ -118,8 +118,8 @@ function loadContext(home, id, { now, timeZone, requireLock }) {
   if (!sameApplicant) {
     throw new UserError('The confirmed applicant details changed since the apply plan was prepared; run apply prepare again.');
   }
-  const currentSignature = JSON.stringify(evaluation.fields.map((field) => [field.fieldKey, field.value]));
-  const planSignature = JSON.stringify((plan.fields ?? []).map((field) => [field.fieldKey, field.value]));
+  const currentSignature = JSON.stringify(evaluation.fields.map((field) => [field.fieldKey, field.value, field.origin]));
+  const planSignature = JSON.stringify((plan.fields ?? []).map((field) => [field.fieldKey, field.value, field.origin]));
   if (currentSignature !== planSignature) {
     throw new UserError('The saved answers or the form changed since the apply plan was prepared; run apply prepare again.');
   }
