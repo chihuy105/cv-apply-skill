@@ -90,22 +90,20 @@ function parseCandidates(rawCandidates) {
   });
 }
 
+export function profileTags(profile) {
+  if (Array.isArray(profile.tags) && profile.tags.length > 0) return profile.tags;
+  return Array.isArray(profile.search?.keywords) ? profile.search.keywords : [];
+}
+
 function loadProfileCandidates(home) {
   const doc = readDocument(home, 'profiles');
   const profiles = Array.isArray(doc.profiles) ? doc.profiles : [];
-  return profiles.map((profile) => {
-    const tags = Array.isArray(profile.tags) && profile.tags.length > 0
-      ? profile.tags
-      : Array.isArray(profile.search?.keywords)
-        ? profile.search.keywords
-        : [];
-    return {
-      cvId: profile.cvId,
-      profileId: profile.id,
-      cvTitle: profile.cvTitle ?? null,
-      tags,
-    };
-  });
+  return profiles.map((profile) => ({
+    cvId: profile.cvId,
+    profileId: profile.id,
+    cvTitle: profile.cvTitle ?? null,
+    tags: profileTags(profile),
+  }));
 }
 
 function findJob(jobsDoc, jobId) {
@@ -240,4 +238,69 @@ export function decideCvForJob(home, input, { jobId: positionalJobId = null, now
     writeDocument(home, 'jobs', jobsDoc);
     return { ...result, saved: true };
   });
+}
+
+const VARIANT_ACTIONS = new Set(['needs-variant', 'needs-variant-confirm']);
+
+export function currentCvDecision(job) {
+  const decision = job.cvDecision;
+  if (!decision || typeof decision !== 'object' || Array.isArray(decision)) return null;
+  if (decision.jobTitle !== (job.title ?? null) || decision.descriptionSha256 !== (job.descriptionSha256 ?? null)) return null;
+  return decision;
+}
+
+export function tailoredCopyReviewed(profile) {
+  const review = profile.review;
+  return Boolean(review) && (review.verdict === 'passed' || review.verdict === 'flagged') && review.protectedFieldsMatch === true;
+}
+
+function reviewReason(profile) {
+  return `Tailored CV profile ${profile.id} needs a passed or flagged review with protectedFieldsMatch: true.`;
+}
+
+function variantReason(job, profile, decision) {
+  if (profile.basedOnCvId) {
+    return `Tailored CV profile ${profile.id} does not reach ${CV_MATCH_THRESHOLD_PERCENT}% on the saved job tags of ${job.id}; run cv decide ${job.id} again with list_cvs candidates, or save the copy's tags with profile upsert and run job select ${job.id} --profile ${profile.id} again.`;
+  }
+  const best = typeof decision.overlapPercent === 'number' ? `, best ${decision.overlapPercent}%` : '';
+  return `No CV matched ${job.id} at ${CV_MATCH_THRESHOLD_PERCENT}% or more (saved decision ${decision.action}${best}); make a tailored copy for it and select the job with the copy's profile, or apply by hand and record it with apply record.`;
+}
+
+export function cvDecisionGate(job, profile) {
+  if (!profile) return { ok: false, reason: `Shortlist the job first with job select ${job.id} --profile <id>.` };
+  const decision = currentCvDecision(job);
+  if (!decision) {
+    return { ok: false, reason: `Run cv decide ${job.id} again; its saved result is missing or older than the job's title or description.` };
+  }
+  if (VARIANT_ACTIONS.has(decision.action)) {
+    if (profile.basedOnCvId && !tailoredCopyReviewed(profile)) return { ok: false, reason: reviewReason(profile) };
+    return { ok: false, reason: variantReason(job, profile, decision) };
+  }
+  if (decision.action !== 'use') {
+    return { ok: false, reason: `The saved CV decision for ${job.id} is ${decision.action ?? 'not use'}, not use.` };
+  }
+  if (decision.cvId !== profile.cvId) {
+    return { ok: false, reason: `The saved CV decision chose ${decision.cvId}, not ${profile.cvId} of profile ${profile.id}.` };
+  }
+  if (typeof decision.overlapPercent !== 'number' || decision.overlapPercent < CV_MATCH_THRESHOLD_PERCENT) {
+    return { ok: false, reason: `The saved CV match is ${decision.overlapPercent ?? 0}%, below ${CV_MATCH_THRESHOLD_PERCENT}%.` };
+  }
+  if (profile.basedOnCvId && !tailoredCopyReviewed(profile)) return { ok: false, reason: reviewReason(profile) };
+  return { ok: true, reason: null };
+}
+
+export function recheckTailoredCopy(job, profile, now = new Date().toISOString()) {
+  if (!profile || !profile.basedOnCvId || typeof profile.cvId !== 'string' || !profile.cvId || !tailoredCopyReviewed(profile)) return false;
+  const decision = currentCvDecision(job);
+  if (!decision || (decision.action === 'use' && decision.cvId === profile.cvId)) return false;
+  if (!Array.isArray(decision.jobTags) || decision.jobTags.length === 0) return false;
+  if (!Array.isArray(profile.tags) || profile.tags.length === 0) return false;
+  const score = matchCvTags({ cvTags: profile.tags, jobTags: decision.jobTags });
+  if (!score.matches) return false;
+  job.cvDecision = cvDecisionRecord(
+    { action: 'use', cvId: profile.cvId, profileId: profile.id, overlapPercent: score.overlapPercent, jobTags: decision.jobTags, jobTagSource: decision.jobTagSource ?? null },
+    job,
+    now,
+  );
+  return true;
 }

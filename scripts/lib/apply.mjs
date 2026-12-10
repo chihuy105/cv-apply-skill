@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync
 import { dirname, join, resolve, sep } from 'node:path';
 import { addSubmittedApplication } from './applications.mjs';
 import { APPLY_SOURCES, SUBMITTED_MODES, allowance, localDateOf, noteSubmit, noteSuccess, normalizeLimits, recordStop, submittedRecords, systemTimeZone, utcDateOf } from './apply-limits.mjs';
-import { CV_MATCH_THRESHOLD_PERCENT } from './cv-match.mjs';
+import { cvDecisionGate } from './cv-match.mjs';
 import { createDuplicateIndex, normalizeText } from './dedupe.mjs';
 import { jobKey } from './jobs.mjs';
 import { readGeneratedPdf } from './pdf.mjs';
@@ -174,30 +174,6 @@ export function pdfInfo(home, profile) {
       sha256: sha256(buffer),
     },
   };
-}
-
-function cvGate(job, profile) {
-  if (!profile) return { ok: false, reason: `Shortlist the job first with job select ${job.id} --profile <id>.` };
-  const decision = job.cvDecision;
-  if (!decision || typeof decision !== 'object' || Array.isArray(decision) || decision.jobTitle !== (job.title ?? null) || decision.descriptionSha256 !== (job.descriptionSha256 ?? null)) {
-    return { ok: false, reason: `Run cv decide ${job.id} again; its saved result is missing or older than the job's title or description.` };
-  }
-  if (decision.action !== 'use') {
-    return { ok: false, reason: `The saved CV decision for ${job.id} is ${decision.action ?? 'not use'}, not use.` };
-  }
-  if (decision.cvId !== profile.cvId) {
-    return { ok: false, reason: `The saved CV decision chose ${decision.cvId}, not ${profile.cvId} of profile ${profile.id}.` };
-  }
-  if (typeof decision.overlapPercent !== 'number' || decision.overlapPercent < CV_MATCH_THRESHOLD_PERCENT) {
-    return { ok: false, reason: `The saved CV match is ${decision.overlapPercent ?? 0}%, below ${CV_MATCH_THRESHOLD_PERCENT}%.` };
-  }
-  if (profile.basedOnCvId) {
-    const review = profile.review;
-    if (!review || (review.verdict !== 'passed' && review.verdict !== 'flagged') || review.protectedFieldsMatch !== true) {
-      return { ok: false, reason: `Tailored CV profile ${profile.id} needs a passed or flagged review with protectedFieldsMatch: true.` };
-    }
-  }
-  return { ok: true, reason: null };
 }
 
 function daysBetween(fromDate, toDate) {
@@ -435,7 +411,7 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
     }
   }
 
-  const cv = cvGate(job, profile);
+  const cv = cvDecisionGate(job, profile);
   const pdfResult = pdfInfo(home, profile);
   const pdf = pdfResult.ok ? pdfResult.pdf : null;
   const applicant = applicantOf(config);
