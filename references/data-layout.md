@@ -282,7 +282,7 @@ Written only by the CLI's apply commands; a missing file reads as empty.
 ```
 
 - `pending`: submits cv-apply clicked Send for whose confirmation it has not seen, each with the job's details, `profileId`, `cvId`, `pdfSha256`, `mode`, `submittedAt`, `localDate`, `utcDate`, `identityKeys`, `planSha256`, `screenSha256` and `evidence`. They count against the daily cap, the duplicate check and the 30-day company rule, but they are not in `applications.json`, so they are never synced; `apply pending confirm` turns one into an application and `apply pending remove` drops it.
-- `tokens`: single-use send tokens, stored only as SHA-256 hashes with the plan and screen hashes they belong to, valid for 15 minutes; used, voided and expired entries are dropped a day later.
+- `tokens`: single-use send tokens, stored only as SHA-256 hashes with the plan and screen hashes they belong to, valid for 15 minutes; used, voided and expired entries more than a day old are dropped when the next token is issued.
 - `limits`: the pacing and stop state. `pacing` holds `lastSubmitAt` and `nextAt` (4 to 9 minutes between two submits on the same site, 2 minutes across sites); `pausedLocalDate` is set after two failed or unconfirmed submits in a row and stops all applying for that local day; `streaks` counts those failures. `linkedin` (`rampStartedAt`, `week1Days`, `limitNoticeAt`, `pausedUtcDate`) holds the LinkedIn limits the code enforces per UTC day: 2 a day in the first week (on at most 4 days), 3 in the second and 5 after, halved for 7 days after a limit notice, only between 09:00 and 19:00 local time, and paused for the UTC day after any LinkedIn notice or two LinkedIn stops in a row.
 
 ## submissions/

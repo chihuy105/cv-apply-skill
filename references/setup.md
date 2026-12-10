@@ -70,7 +70,7 @@ Skip this step and step 3 when `status` lists at least one profile, except in th
 
 - `list_cvs` has a tailored copy (`basedOn` set) that no profile uses as its `cvId`: go to step 3 and save a profile for that CV only.
 - Step 1 found a profile whose CV is not in this account: go to step 3 for that profile only.
-- The user asks to add a job category: run only item 5 below for it, with the source CV and years of experience of the existing own-CV profile, then step 3 for its profile and step 9 for its PDF choice.
+- The user asks to add a job category: run only item 5 below for it, with the source CV and years of experience of the existing own-CV profile, then step 3 for its profile and step 10 for its PDF choice.
 
 Use the `list_cvs` result from step 1 (or call `list_cvs` again if CVs changed).
 Keep one question per turn in short plain sentences.
@@ -137,7 +137,7 @@ Always serialize the JSON as **one single physical line** (escaping any line bre
 To change a profile, send the same JSON with its `id` from `profile list`.
 To delete one, run `<cv-apply> profile remove <id>`.
 
-## Step 4: agent-browser (agent-browser path only)
+## Step 4: agent-browser
 
 First pick the browser path (SKILL.md, "Which browser").
 When the user says they are not ready for LinkedIn, skip steps 4 to 6 for now and go on with step 7; step 12 then names the LinkedIn sign-in as still missing and offers steps 4 to 6 for when they are ready.
