@@ -154,7 +154,6 @@ Nothing is filled in or sent: cv-apply only reads the public form and saves the 
 6. List the `onScreenOnly` questions so the user knows they are answered on the job's page itself.
 7. To see saved answers run `<cv-apply> question list`; to see one job's questions again without reading the site run `<cv-apply> question list --job <jobId>`; to delete a saved answer run `<cv-apply> question forget <questionId>` (all its answers) or add `--job <jobId>` (only the answers given for that job).
 
-## Future applying release
+## Applications cv-apply sends
 
-Auto-submitting applications on job sites remains a future release.
-When a future applying release submits an application, it will reuse the same `apply record` -> `record_job_application` -> `apply mark-synced` pipeline immediately after submission.
+When `apply send` or `apply result` sees the site's confirmation, cv-apply records the application locally by itself and prints `mcpPayload`; record it on CVBuilderKit with `record_job_application` and `apply mark-synced` as in "Mark a job applied" above, without running `apply record` again.

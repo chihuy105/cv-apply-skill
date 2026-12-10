@@ -36,8 +36,8 @@ import { addManualJobFromInput } from './lib/manual.mjs';
 import { forgetDescription, showJob } from './lib/descriptions.mjs';
 import { parseSearchUrl } from './lib/search-url.mjs';
 import { listApplications, listJobs, markApplicationSynced, recordApplication, selectJobs, unselectJobs, updateApplication } from './lib/applications.mjs';
-import { abortApply, completeSubmit, forgetSubmission, listPending, prepareApply, removePending } from './lib/apply.mjs';
-import { closeFormWindow, fillApply, reviewApply } from './lib/apply-run.mjs';
+import { abortApply, completeSubmit, forgetSubmission, listPending, prepareApply, recordApplyStop } from './lib/apply.mjs';
+import { closeFormWindow, fillApply, resultApply, reviewApply, sendApply } from './lib/apply-run.mjs';
 import { createFormBrowser } from './lib/form-browser.mjs';
 import { decideCvForJob, matchCvTags } from './lib/cv-match.mjs';
 import { readJobTags } from './lib/job-tags.mjs';
@@ -70,8 +70,10 @@ const USAGE = `Usage: cv-apply <command>
   apply list [--status <s...>] [--unsynced]
   apply questions <jobId>     (reads a Greenhouse or Lever job's application form; sends nothing)
   apply prepare <jobId> [--allow-same-company]  (builds and checks the apply plan; sends nothing)
-  apply fill <jobId>            (fills the job's Greenhouse or Lever form in its own window and stops for review; sends nothing)
+  apply fill <jobId>            (fills the job's Greenhouse or Lever form in its own window and stops for review with a send token; sends nothing)
   apply review <jobId>          (reads the open form window again; sends nothing)
+  apply send <jobId> --token <token>  (sends the reviewed form once; only after the user typed send)
+  apply result <jobId>          (reads the form window again after apply send; never clicks)
   apply abort <jobId>
   apply pending [confirm|remove <jobId>]
   apply forget <jobId>         (deletes that job's saved submission plan and evidence)
@@ -159,6 +161,7 @@ async function run(argv) {
       job: { type: 'string' },
       confirmed: { type: 'boolean' },
       'allow-same-company': { type: 'boolean' },
+      token: { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     },
   });
@@ -350,6 +353,16 @@ async function run(argv) {
         print(result);
         return result.outcome === 'review' ? 0 : 3;
       }
+      if (sub === 'send' && rest.length === 1) {
+        const result = await sendApply(home, rest[0], { browserFactory: formBrowserFactory, token: values.token });
+        print(result);
+        return result.outcome === 'sent' ? 0 : 3;
+      }
+      if (sub === 'result' && rest.length === 1) {
+        const result = await resultApply(home, rest[0], { browserFactory: formBrowserFactory });
+        print(result);
+        return result.outcome === 'sent' ? 0 : 3;
+      }
       if (sub === 'abort' && rest.length === 1) {
         const result = abortApply(home, rest[0]);
         print({ ...result, windowClosed: closeFormWindow(home, { browserFactory: formBrowserFactory }) });
@@ -360,14 +373,19 @@ async function run(argv) {
           print(listPending(home));
           return 0;
         }
-        if (rest.length === 2 && rest[0] === 'confirm') {
-          assertNoApplyLock(home);
-          print(completeSubmit(home, { jobId: rest[1], confirmedBy: 'user' }));
-          return 0;
-        }
-        if (rest.length === 2 && rest[0] === 'remove') {
-          assertNoApplyLock(home);
-          print(removePending(home, rest[1]));
+        if (rest.length === 2 && (rest[0] === 'confirm' || rest[0] === 'remove')) {
+          const jobId = rest[1];
+          const lock = readApplyLock(home);
+          if (lock && lock.jobId !== jobId) {
+            throw new UserError(`An application for ${lock.jobId} is in progress; finish it or run apply abort ${lock.jobId} first.`);
+          }
+          if (!listPending(home).pending.some((item) => item.jobId === jobId)) {
+            throw new UserError(`No pending submit found for ${jobId}.`);
+          }
+          const result = rest[0] === 'confirm'
+            ? completeSubmit(home, { jobId, confirmedBy: 'user' })
+            : { jobId, removed: true, ...recordApplyStop(home, { jobId, kind: 'failed-submit' }) };
+          print({ ...result, windowClosed: closeFormWindow(home, { browserFactory: formBrowserFactory }) });
           return 0;
         }
       }

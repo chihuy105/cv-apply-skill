@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -20,6 +20,7 @@ import {
   readField,
   revealedField,
   screenHash,
+  submitOutcome,
   unplannedControls,
   validateSnapshot,
 } from '../scripts/lib/form-page.mjs';
@@ -28,6 +29,8 @@ import { UserError } from '../scripts/lib/store.mjs';
 
 const greenhouseFixture = readFileSync(new URL('./fixtures/greenhouse-form.html', import.meta.url), 'utf8');
 const leverFixture = readFileSync(new URL('./fixtures/lever-form.html', import.meta.url), 'utf8');
+const greenhouseConfirmationFixture = readFileSync(new URL('./fixtures/greenhouse-confirmation.html', import.meta.url), 'utf8');
+const leverThanksFixture = readFileSync(new URL('./fixtures/lever-thanks.html', import.meta.url), 'utf8');
 const probe = spawnSync('agent-browser', ['--version'], { encoding: 'utf8' });
 const hasAgentBrowser = !probe.error && probe.status === 0;
 const execFileAsync = promisify(execFile);
@@ -511,9 +514,17 @@ test('READ_SCRIPT and guardScript read saved Greenhouse and Lever forms in real 
   assert.equal(ghFirstGuard.tag, 'input');
   assert.equal(ghFirstGuard.submitLike, false);
 
-  const ghSubmitGuard = await evalJson(guardScript('button[type="submit"]'));
+  const ghSubmitGuard = await evalJson(guardScript('form#application-form button[type="submit"]'));
   assert.equal(ghSubmitGuard.count, 1);
   assert.equal(ghSubmitGuard.submitLike, true);
+  assert.equal(ghSubmitGuard.visible, true);
+  assert.equal(ghSubmitGuard.disabled, false);
+  assert.match(ghSubmitGuard.text, /submit/i);
+
+  currentHtml = greenhouseConfirmationFixture;
+  await run(['open', `http://127.0.0.1:${port}/gitlab/jobs/8704363002/confirmation`]);
+  const ghConfSnap = validateSnapshot(await evalJson(READ_SCRIPT));
+  assert.ok(ghConfSnap.headings.some((heading) => /Thank you for applying/.test(heading)));
 
   currentHtml = leverFixture;
   await run(['open', `http://127.0.0.1:${port}/palantir/6ed76ce8-4156-4b60-b120-403538bd66cd/apply`]);
@@ -531,7 +542,142 @@ test('READ_SCRIPT and guardScript read saved Greenhouse and Lever forms in real 
   const lvSuccess = validateSnapshot(await evalJson(READ_SCRIPT));
   assert.equal(lvSuccess.resume.success, true);
 
-  const lvSubmitGuard = await evalJson(guardScript('button[type="submit"]'));
+  const lvSubmitGuard = await evalJson(guardScript('form#application-form #btn-submit, form#application-form .template-btn-submit'));
   assert.equal(lvSubmitGuard.count, 1);
   assert.equal(lvSubmitGuard.submitLike, true);
+  assert.equal(lvSubmitGuard.visible, true);
+  assert.equal(lvSubmitGuard.disabled, false);
+
+  currentHtml = leverThanksFixture;
+  await run(['open', `http://127.0.0.1:${port}/palantir/ac978161-6f46-4f6b-ad9e-a258e642751c/thanks`]);
+  const lvThanksSnap = validateSnapshot(await evalJson(READ_SCRIPT));
+  assert.equal(lvThanksSnap.confirmation.success, true);
+  assert.match(lvThanksSnap.confirmation.text, /Application submitted/);
+});
+
+test('formPage checks submit selectors and checkSubmitted rules for Greenhouse and Lever', () => {
+  const ghPage = formPage({ source: 'greenhouse', sourceId: '8955474002', board: 'gitlab' });
+  assert.equal(ghPage.submitSelector, 'form#application-form button[type="submit"]');
+  assert.equal(ghPage.confirmationPath, '/gitlab/jobs/8955474002/confirmation');
+  assert.equal(ghPage.checkSubmitted('https://job-boards.greenhouse.io/gitlab/jobs/8955474002'), null);
+  assert.equal(ghPage.checkSubmitted('https://job-boards.greenhouse.io/gitlab/jobs/8955474002/confirmation'), null);
+  assert.match(ghPage.check('https://job-boards.greenhouse.io/gitlab/jobs/8955474002/confirmation'), /left the job's form page/);
+  assert.match(ghPage.checkSubmitted('http://job-boards.greenhouse.io/gitlab/jobs/8955474002/confirmation'), /left the job's own pages/);
+  assert.match(ghPage.checkSubmitted('https://evil.example/gitlab/jobs/8955474002/confirmation'), /left the job's own pages/);
+  assert.match(ghPage.checkSubmitted('https://job-boards.greenhouse.io/gitlab/jobs/1/confirmation'), /left the job's own pages/);
+  assert.match(ghPage.checkSubmitted('https://job-boards.greenhouse.io:8443/gitlab/jobs/8955474002/confirmation'), /left the job's own pages/);
+
+  const uuid = '6ed76ce8-4156-4b60-b120-403538bd66cd';
+  const lvPage = formPage({ source: 'lever', url: `https://jobs.eu.lever.co/palantir/${uuid}` });
+  assert.equal(lvPage.submitSelector, 'form#application-form #btn-submit, form#application-form .template-btn-submit');
+  assert.equal(lvPage.confirmationPath, `/palantir/${uuid}/thanks`);
+  assert.equal(lvPage.checkSubmitted(`https://jobs.eu.lever.co/palantir/${uuid}/apply`), null);
+  assert.equal(lvPage.checkSubmitted(`https://jobs.eu.lever.co/palantir/${uuid}/thanks`), null);
+  assert.match(lvPage.check(`https://jobs.eu.lever.co/palantir/${uuid}/thanks`), /left the job's form page/);
+  assert.match(lvPage.checkSubmitted(`http://jobs.eu.lever.co/palantir/${uuid}/thanks`), /left the job's own pages/);
+  assert.match(lvPage.checkSubmitted(`https://jobs.eu.lever.co:8443/palantir/${uuid}/thanks`), /left the job's own pages/);
+  assert.match(lvPage.checkSubmitted(`https://jobs.eu.lever.co/palantir/00000000-0000-0000-0000-000000000000/thanks`), /left the job's own pages/);
+});
+
+test('guardVerdict enforces submit button rules', () => {
+  const valid = { count: 1, tag: 'button', type: 'submit', submitLike: true, visible: true, disabled: false, text: 'Submit application' };
+  assert.equal(guardVerdict(valid, 'submit'), null);
+  assert.match(guardVerdict({ ...valid, visible: false }, 'submit'), /hidden or disabled/);
+  assert.match(guardVerdict({ ...valid, disabled: true }, 'submit'), /hidden or disabled/);
+  assert.match(guardVerdict({ ...valid, submitLike: false }, 'submit'), /not the form's submit button/);
+  assert.match(guardVerdict({ ...valid, text: 'Cancel' }, 'submit'), /does not say submit, apply or send/);
+  assert.match(guardVerdict({ ...valid, tag: 'a' }, 'submit'), /not the form's submit button/);
+  assert.match(guardVerdict({ ...valid, count: 2 }, 'submit'), /matches 2 elements/);
+  assert.match(guardVerdict({ ...valid, label: 'Sign in' }, 'submit'), /sign-in, password or verification/);
+});
+
+test('submitOutcome classifies left, confirmed, check, code, error and waiting in order', () => {
+  const ghPage = formPage({ source: 'greenhouse', sourceId: '8955474002', board: 'gitlab' });
+  const confUrl = 'https://job-boards.greenhouse.io/gitlab/jobs/8955474002/confirmation';
+
+  assert.equal(submitOutcome(emptySnapshot({ url: confUrl, headings: ['Thank you for applying to GitLab!'] }), ghPage).kind, 'confirmed');
+  assert.equal(submitOutcome(emptySnapshot({ url: confUrl, headings: [] }), ghPage).kind, 'waiting');
+  assert.equal(submitOutcome(emptySnapshot({ iframes: [{ host: 'www.google.com', path: '/recaptcha/api2/anchor', width: 304, height: 78, visible: true }] }), ghPage).kind, 'check');
+  assert.equal(submitOutcome(emptySnapshot({ codeInputs: 1 }), ghPage).kind, 'code');
+  assert.equal(submitOutcome(emptySnapshot({ dialogs: ['We sent a verification code to your email'] }), ghPage).kind, 'code');
+  assert.equal(submitOutcome(emptySnapshot({ text: 'Please enter the security code shown earlier' }), ghPage).kind, 'waiting');
+  assert.equal(submitOutcome(emptySnapshot({ alerts: ['Please fix the error'] }), ghPage).kind, 'error');
+  assert.equal(submitOutcome(emptySnapshot({ url: 'https://evil.example/other' }), ghPage).kind, 'left');
+
+  const uuid = '6ed76ce8-4156-4b60-b120-403538bd66cd';
+  const lvPage = formPage({ source: 'lever', url: `https://jobs.lever.co/palantir/${uuid}` });
+  const thanksUrl = `https://jobs.lever.co/palantir/${uuid}/thanks`;
+  assert.equal(submitOutcome(emptySnapshot({ url: thanksUrl, confirmation: { success: true, text: 'Application submitted!' } }), lvPage).kind, 'confirmed');
+  assert.equal(submitOutcome(emptySnapshot({ url: thanksUrl, confirmation: { success: false, text: 'Application submitted!' } }), lvPage).kind, 'waiting');
+});
+
+test('createFormBrowser submit flips to post-submit read-only state and supports afterSubmit mode', (t) => {
+  const tmp = makeTmp(t);
+  const home = join(tmp, 'home');
+  mkdirSync(home, { recursive: true });
+  const binPath = join(tmp, 'fake-agent-browser');
+  const logPath = join(tmp, 'ab.log');
+  const statePath = join(tmp, 'state.json');
+
+  const fakeScript = `#!/usr/bin/env node
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+const argv = process.argv.slice(2);
+appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ argv }) + '\\n');
+const state = existsSync(${JSON.stringify(statePath)}) ? JSON.parse(readFileSync(${JSON.stringify(statePath)}, 'utf8')) : {};
+if (argv.includes('url')) {
+  process.stdout.write(JSON.stringify({ success: true, data: { url: state.url || 'https://job-boards.greenhouse.io/gitlab/jobs/8955474002' } }) + '\\n');
+  process.exit(0);
+}
+if (argv.includes('eval')) {
+  process.stdout.write(JSON.stringify({ success: true, data: { result: JSON.stringify(state.guard || { count: 1, tag: 'button', type: 'submit', submitLike: true, visible: true, disabled: false, text: 'Submit application' }) } }) + '\\n');
+  process.exit(0);
+}
+if (argv.includes('screenshot')) {
+  const idx = argv.indexOf('screenshot');
+  writeFileSync(argv[idx + 1], 'PNG');
+  process.stdout.write(JSON.stringify({ success: true, data: { path: argv[idx + 1] } }) + '\\n');
+  process.exit(0);
+}
+process.stdout.write(JSON.stringify({ success: true, data: { ok: true } }) + '\\n');
+`;
+  writeFileSync(binPath, fakeScript, { mode: 0o755 });
+  chmodSync(binPath, 0o755);
+
+  const page = formPage({ source: 'greenhouse', sourceId: '8955474002', board: 'gitlab' });
+  const profileDir = join(home, FORM_PROFILE_DIR);
+  const expectedPrefix = ['--session', FORM_SESSION, '--json', '--profile', profileDir, '--headed', '--no-webmcp'];
+  const browser = createFormBrowser({ bin: binPath, home, page });
+
+  writeFileSync(statePath, JSON.stringify({
+    guard: { count: 1, tag: 'button', type: 'submit', submitLike: true, visible: true, disabled: false, text: 'Submit application' },
+  }));
+  browser.submit();
+
+  const logsAfterSubmit = readFileSync(logPath, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  const clickLogs = logsAfterSubmit.filter((entry) => entry.argv.includes('click'));
+  assert.equal(clickLogs.length, 1);
+  assert.deepEqual(clickLogs[0].argv.slice(expectedPrefix.length), ['click', 'form#application-form button[type="submit"]']);
+
+  const countBeforeFill = logsAfterSubmit.length;
+  assert.throws(
+    () => browser.fill('[id="first_name"]', 'Ada'),
+    (err) => err instanceof FormStop && err.kind === 'refused',
+  );
+  const logsAfterFill = readFileSync(logPath, 'utf8').trim().split('\n');
+  assert.equal(logsAfterFill.length, countBeforeFill);
+
+  writeFileSync(statePath, JSON.stringify({ url: 'https://job-boards.greenhouse.io/gitlab/jobs/8955474002/confirmation' }));
+  const shotPath = join(tmp, 'confirmation.png');
+  assert.doesNotThrow(() => browser.screenshot(shotPath));
+  assert.equal(existsSync(shotPath), true);
+
+  const readOnlyBrowser = createFormBrowser({ bin: binPath, home, page, afterSubmit: true });
+  for (const fn of [
+    () => readOnlyBrowser.fill('[id="first_name"]', 'Ada'),
+    () => readOnlyBrowser.click('[id="first_name"]'),
+    () => readOnlyBrowser.open(),
+    () => readOnlyBrowser.submit(),
+  ]) {
+    assert.throws(fn, (err) => err instanceof FormStop && err.kind === 'refused');
+  }
 });

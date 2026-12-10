@@ -91,6 +91,11 @@ export const READ_SCRIPT = String.raw`(() => {
   const sensitiveInputs = Array.from(document.querySelectorAll('input')).filter((node) => shown(node) && (node.type === 'password' || /one-time-code|current-password|new-password/.test(node.getAttribute('autocomplete') || ''))).length;
   const button = form ? form.querySelector('#btn-submit, .template-btn-submit') || form.querySelector('button[type="submit"], input[type="submit"]') : null;
   const state = (selector) => shown(document.querySelector(selector));
+  const headings = Array.from(document.querySelectorAll('h1, h2, h3')).filter(shown).slice(0, 10).map((node) => clip(node.innerText, 300)).filter(Boolean);
+  const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"]')).filter(shown).slice(0, 5).map((node) => clip(node.innerText, 1000)).filter(Boolean);
+  const codeField = /security[\s_-]?code|verification[\s_-]?code|one[\s_-]?time|\botp\b|security-input|passcode/i;
+  const codeInputs = Array.from(document.querySelectorAll('input')).filter((node) => shown(node) && node.type !== 'hidden' && codeField.test([node.id, node.getAttribute('name'), node.getAttribute('aria-label'), node.getAttribute('placeholder'), labelOf(node)].join(' '))).length;
+  const successNode = document.querySelector('[data-qa="msg-submit-success"]');
   return JSON.stringify({
     url: location.href,
     title: clip(document.title, 300),
@@ -103,6 +108,10 @@ export const READ_SCRIPT = String.raw`(() => {
     sensitiveInputs,
     submit: { present: Boolean(button), visible: shown(button), disabled: Boolean(button && (button.disabled || button.getAttribute('aria-disabled') === 'true')), text: button ? clip(button.innerText || button.value, 200) : '' },
     resume: { working: state('.resume-upload-working'), success: state('.resume-upload-success'), failure: state('.resume-upload-failure') },
+    headings,
+    dialogs,
+    codeInputs,
+    confirmation: { success: shown(successNode), text: successNode ? clip(successNode.innerText, 300) : '' },
   });
 })()`;
 
@@ -118,6 +127,15 @@ export function guardScript(selector) {
   if (nodes.length !== 1) return JSON.stringify({ count: nodes.length });
   const element = nodes[0];
   const clip = (value, max) => String(value == null ? '' : value).replace(/\s+/g, ' ').trim().slice(0, max);
+  const shown = (node) => {
+    if (!node || !node.isConnected) return false;
+    for (let current = node; current && current.nodeType === 1; current = current.parentElement) {
+      const style = getComputedStyle(current);
+      if (style.display === 'none' || style.visibility === 'hidden') return false;
+    }
+    const box = node.getBoundingClientRect();
+    return box.width > 2 && box.height > 2;
+  };
   const labels = [];
   if (element.id) {
     for (const label of document.querySelectorAll('label[for="' + CSS.escape(element.id) + '"]')) labels.push(label.innerText);
@@ -136,16 +154,18 @@ export function guardScript(selector) {
     autocomplete: clip(element.getAttribute('autocomplete'), 60).toLowerCase(),
     ariaLabel: clip(element.getAttribute('aria-label'), 300),
     label: clip(labels.join(' '), 600),
-    text: clip(element.innerText, 200),
+    text: clip(element.innerText || element.value, 200),
     role: clip(element.getAttribute('role'), 40),
     multiline: element.tagName === 'TEXTAREA',
     submitLike,
     reactSelectPart,
+    visible: shown(element),
+    disabled: element.disabled === true || element.getAttribute('aria-disabled') === 'true',
   });
 })()`;
 }
 
-export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = null, timeouts = {}, spawn }) {
+export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = null, timeouts = {}, spawn, afterSubmit = false }) {
   const profileDir = join(home, FORM_PROFILE_DIR);
   const { call, limits } = createAgentBrowserCall({
     bin,
@@ -156,8 +176,17 @@ export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = nul
     ...(spawn ? { spawn } : {}),
   });
 
+  let submitted = afterSubmit === true;
+  let clicked = false;
+
+  function assertWritable(action) {
+    if (submitted) {
+      throw new FormStop('refused', `cv-apply refused to ${action}: the application was already submitted, so cv-apply changes nothing on the page.`);
+    }
+  }
+
   function checkHost() {
-    const hostReason = page.check(api.url());
+    const hostReason = submitted ? page.checkSubmitted(api.url()) : page.check(api.url());
     if (hostReason !== null) throw new FormStop('host', hostReason);
   }
 
@@ -190,6 +219,7 @@ export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = nul
       rmSync(profileDir, { recursive: true, force: true });
     },
     open() {
+      assertWritable('open');
       call('open', ['open', page.url], { timeout: limits.open });
     },
     url() {
@@ -205,26 +235,32 @@ export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = nul
       return validateSnapshot(parsed);
     },
     fill(selector, text) {
+      assertWritable('fill');
       guard(selector, 'fill', text);
       call('fill', ['fill', selector, text]);
     },
     check(selector) {
+      assertWritable('check');
       guard(selector, 'check');
       call('check', ['check', selector]);
     },
     uncheck(selector) {
+      assertWritable('uncheck');
       guard(selector, 'uncheck');
       call('uncheck', ['uncheck', selector]);
     },
     select(selector, label) {
+      assertWritable('select');
       guard(selector, 'select');
       call('select', ['select', selector, label]);
     },
     click(selector) {
+      assertWritable('click');
       guard(selector, 'click');
       call('click', ['click', selector]);
     },
     upload(selector) {
+      assertWritable('upload');
       if (selector !== page.resumeSelector) {
         throw new FormStop('upload', "cv-apply uploads the CV only into the form's resume field.");
       }
@@ -248,6 +284,20 @@ export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = nul
       }
       guard(selector, 'upload');
       call('upload', ['upload', selector, path]);
+    },
+    checkSubmit() {
+      assertWritable('submit');
+      guard(page.submitSelector, 'submit');
+    },
+    submit() {
+      assertWritable('submit');
+      guard(page.submitSelector, 'submit');
+      submitted = true;
+      clicked = true;
+      call('click', ['click', page.submitSelector]);
+    },
+    wasClicked() {
+      return clicked;
     },
     screenshot(path) {
       checkHost();

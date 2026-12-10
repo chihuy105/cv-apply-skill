@@ -1,6 +1,6 @@
 # cv-apply
 
-A skill for Claude, Codex and Antigravity that finds LinkedIn jobs for your [CVBuilderKit](https://cvbuilderkit.com) CVs, matches jobs to your CVs by tags, creates tailored CV copies for other job categories, shortlists jobs, tracks your applied jobs on CVBuilderKit and, in later releases, auto-applies.
+A skill for Claude, Codex and Antigravity that finds LinkedIn jobs for your [CVBuilderKit](https://cvbuilderkit.com) CVs, matches jobs to your CVs by tags, creates tailored CV copies for other job categories, shortlists jobs, tracks your applied jobs on CVBuilderKit, and fills and sends a Greenhouse or Lever job application for you after you type send.
 You talk to it in plain words; you never need to type a terminal command.
 
 > **Warning: your LinkedIn account can be banned.**
@@ -43,10 +43,11 @@ Check "Before you start" first; the three sections after it walk through each ap
 - cv-apply now saves the descriptions of company-board jobs that match your search profiles on your computer, never sends them to CVBuilderKit, and the AI model in your chat reads them when it matches a job to a CV or writes a tailored copy.
 - Paste a job link or a job description and cv-apply adds that one job to the same local list; cv-apply never opens the link in a browser, and for a Greenhouse, Lever or Ashby job on a company board you listed it also reads the job's description from the board's public job API.
 - Tell cv-apply when you applied to a job, or ask to see or update your applied jobs (status `applied`, `interviewing`, `offer`, `rejected` or `withdrawn`, plus notes); applied jobs sync to your [CVBuilderKit applied-jobs dashboard](https://cvbuilderkit.com/applications) (permanent deletion is on the website).
+- Ask cv-apply to apply to a picked Greenhouse or Lever job and it fills the job's form in its own visible window, shows you every answer and a screenshot, and sends it only after you type send; when the site asks for an emailed code or a human check after the send, you finish it yourself in that window. Sent applications are recorded on your CVBuilderKit dashboard.
 - Discovered jobs, search profiles, saved descriptions and browser state stay strictly local in `~/.cv-apply`; only jobs you mark applied and finished tailored CVs sync to CVBuilderKit, with a local mirror in `~/.cv-apply/applications.json` for deduplication and offline fallback.
 
 This release ships setup with CV onboarding and tailored CV copies, status, job discovery (including opt-in ITviec and TopDev searches), tag-based CV matching and job shortlisting, adding jobs by hand, and applied-job tracking synced to CVBuilderKit.
-Auto-submitting applications on job sites comes in a later release.
+Sending Greenhouse and Lever applications after you type send is new in this release; LinkedIn Easy Apply, Ashby and sending without your send come in a later release.
 
 ## Before you start
 
