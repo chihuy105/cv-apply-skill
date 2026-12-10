@@ -43,7 +43,7 @@ import { closeFormWindow, fillApply, questionsApply, resultApply, reviewApply, s
 import { createFormBrowser } from './lib/form-browser.mjs';
 import { decideCvForJob, matchCvTags } from './lib/cv-match.mjs';
 import { readJobTags } from './lib/job-tags.mjs';
-import { answerQuestion, forgetQuestion, listQuestions } from './lib/questions.mjs';
+import { answerQuestion, forgetQuestion, listQuestions, searchOptions } from './lib/questions.mjs';
 import { generatePdf, readGeneratedPdf } from './lib/pdf.mjs';
 
 const USAGE = `Usage: cv-apply <command>
@@ -87,6 +87,7 @@ const USAGE = `Usage: cv-apply <command>
   applicant set [--confirmed]  (applicant details as JSON on stdin; saved only with --confirmed)
   question list [--job <jobId>]
   question answer             (one answer as JSON on stdin)
+  question options <jobId> <questionId> --search <words>  (searches one choice question's options; writes nothing)
   question forget <questionId> [--job <jobId>]
   cv match                    (CV tags and job tags as JSON on stdin)
   cv decide [jobId]           (job tags and optional candidates as JSON on stdin)
@@ -167,6 +168,7 @@ async function run(argv) {
       'allow-same-company': { type: 'boolean' },
       unattended: { type: 'boolean' },
       token: { type: 'string' },
+      search: { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     },
   });
@@ -425,6 +427,10 @@ async function run(argv) {
       }
       if (sub === 'answer' && rest.length === 0) {
         print(answerQuestion(home, parseJson(readStdin(), 'The answer input')));
+        return 0;
+      }
+      if (sub === 'options' && rest.length === 2 && values.search !== undefined) {
+        print(searchOptions(home, { jobId: rest[0], questionId: rest[1], search: values.search }));
         return 0;
       }
       if (sub === 'forget' && rest.length === 1) {

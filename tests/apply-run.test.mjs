@@ -10,7 +10,7 @@ import { closeFormWindow, fillApply, questionsApply, resultApply, reviewApply, s
 import { FORM_PROFILE_DIR } from '../scripts/lib/form-browser.mjs';
 import { FormStop, validateSnapshot } from '../scripts/lib/form-page.mjs';
 import { parseAshbyForm, parseGreenhouseForm, parseLeverForm } from '../scripts/lib/forms.mjs';
-import { answerQuestion, loadForm, saveForm } from '../scripts/lib/questions.mjs';
+import { answerQuestion, forgetQuestion, loadForm, saveForm } from '../scripts/lib/questions.mjs';
 import { disableApply, disableUnattended, enableApply, enableUnattended, setApplicant, upsertProfile } from '../scripts/lib/settings.mjs';
 import { UserError, acquireApplyLock, initHome, readApplyLock, readDocument, readOptionalDocument, updateDocument } from '../scripts/lib/store.mjs';
 
@@ -458,7 +458,7 @@ function createFakeBrowserHarness(home, plan, savedForm, hooks = {}) {
       select(selector, label) {
         log.push({ op: 'select', selector, label });
         for (const c of state.controls.filter((item) => matchSelector(item, selector))) {
-          c.selected = [label];
+          if (!Array.isArray(c.options) || c.options.includes(label)) c.selected = [label];
         }
       },
       click(selector) {
@@ -581,6 +581,52 @@ test('fillApply handles Lever CV parse wait, settle re-check and clearing prefil
   assert.equal(result.fields.find((r) => r.fieldKey === 'email').onScreen, 'jane@example.com');
   assert.equal(result.fields.find((r) => r.fieldKey === 'org').onScreen, '');
   assert.equal(harness.log.filter((e) => e.op === 'fill' && e.selector === '[name="email"]').length, 2);
+});
+
+test('fillApply selects a long Lever dropdown answer saved by search and reads it back', (t) => {
+  const { home, jobId, form } = setupLever(t);
+  const heard = form.fields.find((f) => f.label.startsWith('How did you hear'));
+  const options = Array.from({ length: 3300 }, (_, i) => `Source ${i + 1}`);
+  options.splice(2600, 0, 'Stanford University');
+  heard.options = options;
+  heard.search = true;
+  const pageUrl = `https://jobs.lever.co/examplecorp/${jobId.slice('lever:'.length)}/apply`;
+  saveForm(home, jobId, { source: 'lever', formUrl: pageUrl, readFrom: pageUrl, fetchedAt: NOW, ...form });
+  answerQuestion(home, { jobId, questionId: heard.questionId, value: 'Stanford University', scope: 'never' }, { now: NOW });
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(plan.ready, true);
+  const harness = createFakeBrowserHarness(home, plan, form, {
+    onUpload(state) {
+      state.resume.success = true;
+    },
+  });
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'review');
+  assert.equal(result.fields.find((r) => r.fieldKey === heard.fieldKey).onScreen, 'Stanford University');
+  assert.ok(harness.log.some((e) => e.op === 'select' && e.selector === `[name="${heard.fieldKey}"]` && e.label === 'Stanford University'));
+});
+
+test('fillApply leaves an optional unanswered Lever dropdown empty and reaches review', (t) => {
+  const { home, jobId, form } = setupLever(t);
+  const heard = form.fields.find((f) => f.label.startsWith('How did you hear'));
+  heard.required = false;
+  const pageUrl = `https://jobs.lever.co/examplecorp/${jobId.slice('lever:'.length)}/apply`;
+  saveForm(home, jobId, { source: 'lever', formUrl: pageUrl, readFrom: pageUrl, fetchedAt: NOW, ...form });
+  forgetQuestion(home, heard.questionId);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(plan.ready, true);
+  assert.equal(plan.fields.find((f) => f.fieldKey === heard.fieldKey).value, null);
+  const harness = createFakeBrowserHarness(home, plan, form, {
+    onUpload(state) {
+      state.resume.success = true;
+    },
+  });
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'review');
+  assert.equal(result.fields.find((r) => r.fieldKey === heard.fieldKey).onScreen, '');
+  assert.equal(harness.log.some((e) => e.op === 'select' && e.selector === `[name="${heard.fieldKey}"]`), false);
 });
 
 test('fillApply stops on persistent mismatch, closes window and releases lock', (t) => {
@@ -818,6 +864,37 @@ test('combobox missing option stops with mismatch naming the option', (t) => {
   assert.equal(res.outcome, 'stopped');
   assert.equal(res.kind, 'mismatch');
   assert.match(res.reason, /Canada/);
+});
+
+test('combobox waits for filtered menu option to appear before picking', (t) => {
+  const { home, jobId, form } = setupGreenhouse(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  let stashed = null;
+  let delayedReads = 0;
+  const harness = createFakeBrowserHarness(home, plan, form, {
+    onRead(state) {
+      if (stashed === null && delayedReads === 0 && state.menuOptions.some((o) => o.id.startsWith('react-select-question_1005-option-'))) {
+        stashed = state.menuOptions;
+        state.menuOptions = [];
+        delayedReads = 1;
+      } else if (delayedReads === 1) {
+        state.menuOptions = [];
+        delayedReads = 2;
+      } else if (delayedReads === 2 && stashed !== null) {
+        state.menuOptions = stashed;
+        stashed = null;
+        delayedReads = 3;
+      }
+    },
+  });
+
+  const res = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(res.outcome, 'review');
+  assert.equal(res.fields.find((r) => r.fieldKey === 'question_1005').onScreen, 'Canada');
+  const fillIdx = harness.log.findIndex((e) => e.op === 'fill' && e.selector === '[id="question_1005"]');
+  const clickIdx = harness.log.findIndex((e, i) => i > fillIdx && e.op === 'click' && e.selector.includes('react-select-question_1005-option-'));
+  assert.ok(fillIdx >= 0 && clickIdx > fillIdx);
+  assert.ok(harness.log.slice(fillIdx + 1, clickIdx).some((e) => e.op === 'wait'));
 });
 
 test('open throwing cleans up window, profile and lock before rethrowing', (t) => {

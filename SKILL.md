@@ -107,6 +107,7 @@ Exit 1 is an unexpected error, or a discovery run in which a source failed: show
 | `apply pending [confirm\|remove <jobId>]` / `apply forget <jobId>` | Lists pending submits and held jobs (`held`), or settles one after `apply abort` (`confirm` records it as an application, `remove` drops it; hard rule 12) / deletes a job's saved apply plan and screenshots. |
 | `question list [--job <jobId>]` | Lists the saved answers in the question bank, or with `--job` the questions of that job's saved form and their answer state. |
 | `question answer` | Saves the user's answer to one question of a saved form, read as JSON on stdin (`questionId`, `jobId`, `value`, optional `scope`, and `"source": "ai-draft"` only for an AI-written draft the user accepted on a `draftable` question); cv-apply sets the category, sensitivity and how far the answer is reused. |
+| `question options <jobId> <questionId> --search <words>` | Searches the options of one choice question of a saved form, the only way to see the options of a long dropdown (`search: true`), and prints at most 20 exact option texts that contain every word, closest first, with how many matched; writes nothing. |
 | `question forget <questionId> [--job <jobId>]` | Deletes a saved question with all its answers, or with `--job` only the answers given for that job. |
 
 ## What to do

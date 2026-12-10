@@ -13,6 +13,7 @@ export const MAX_REDIRECTS = 3;
 export const ASHBY_HOSTS = ['jobs.ashbyhq.com'];
 export const MAX_FORM_QUESTIONS = 100;
 export const MAX_OPTIONS = 500;
+export const MAX_SEARCH_OPTIONS = 10000;
 export const MAX_LABEL = 2000;
 export const MAX_OPTION_LABEL = 200;
 const MAX_LISTED = 100;
@@ -165,13 +166,14 @@ function standardField(form, fieldKey, label, required, kind, role = null) {
   form.standard.push({ fieldKey, label: clipped(label, MAX_SHORT_LABEL), required, kind, ...(role ? { role } : {}) });
 }
 
-function optionList(labels) {
+function optionList(labels, { searchable = false } = {}) {
   const options = labels.map(textOf).filter(Boolean);
   if (options.length === 0) return { reason: 'has no options cv-apply can read' };
-  if (options.length > MAX_OPTIONS) return { reason: `has ${options.length} options, more than the ${MAX_OPTIONS} cv-apply lists` };
+  if (!searchable && options.length > MAX_OPTIONS) return { reason: `has ${options.length} options, more than the ${MAX_OPTIONS} cv-apply lists` };
+  if (options.length > MAX_SEARCH_OPTIONS) return { reason: `has ${options.length} options, more than the ${MAX_SEARCH_OPTIONS} cv-apply searches` };
   if (options.some((option) => option.length > MAX_OPTION_LABEL)) return { reason: `has an option longer than ${MAX_OPTION_LABEL} characters` };
   if (new Set(options).size !== options.length) return { reason: 'lists the same option twice' };
-  return { options };
+  return { options, search: options.length > MAX_OPTIONS };
 }
 
 function choiceKind(options, multiple) {
@@ -222,9 +224,9 @@ function readGreenhouseQuestion(form, raw, block) {
     return addField(form, { fieldKey: names[0], label, description, required, kind: 'text', multiline: field.type === 'textarea', options: [], block });
   }
   if (field.type === 'multi_value_single_select' || field.type === 'multi_value_multi_select') {
-    const list = optionList((Array.isArray(field.values) ? field.values : []).map((value) => objectOf(value).label));
+    const list = optionList((Array.isArray(field.values) ? field.values : []).map((value) => objectOf(value).label), { searchable: field.type === 'multi_value_single_select' });
     if (list.reason) return skip(form, names[0], label, required, list.reason);
-    return addField(form, { fieldKey: names[0], label, description, required, kind: choiceKind(list.options, field.type === 'multi_value_multi_select'), multiline: false, options: list.options, block });
+    return addField(form, { fieldKey: names[0], label, description, required, kind: choiceKind(list.options, field.type === 'multi_value_multi_select'), multiline: false, options: list.options, block, ...(list.search ? { search: true } : {}) });
   }
   return skip(form, names[0], label, required, 'has an input type cv-apply does not read');
 }
@@ -273,9 +275,9 @@ function readLeverField(form, field, fieldKey) {
   const type = typeof field.type === 'string' ? field.type : '';
   if (type === 'text' || type === 'textarea') return addField(form, { fieldKey, label, description, required, kind: 'text', multiline: type === 'textarea', options: [], block: null });
   if (type === 'multiple-choice' || type === 'dropdown' || type === 'multiple-select') {
-    const list = optionList((Array.isArray(field.options) ? field.options : []).map((option) => objectOf(option).text));
+    const list = optionList((Array.isArray(field.options) ? field.options : []).map((option) => objectOf(option).text), { searchable: type === 'dropdown' });
     if (list.reason) return skip(form, fieldKey, label, required, list.reason);
-    return addField(form, { fieldKey, label, description, required, kind: choiceKind(list.options, type === 'multiple-select'), multiline: false, options: list.options, block: null });
+    return addField(form, { fieldKey, label, description, required, kind: choiceKind(list.options, type === 'multiple-select'), multiline: false, options: list.options, block: null, ...(list.search ? { search: true } : {}) });
   }
   return skip(form, fieldKey, label, required, `is a ${clipped(cleanText(type), 40) || 'custom'} question cv-apply does not read`);
 }

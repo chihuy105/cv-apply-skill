@@ -557,6 +557,27 @@ test('READ_SCRIPT and guardScript read saved Greenhouse and Lever forms in real 
   assert.equal(lvSubmitGuard.visible, true);
   assert.equal(lvSubmitGuard.disabled, false);
 
+  const schoolName = 'cards[3da58b41-acf5-40a1-945e-c7f047ef8050][field0]';
+  const schoolSelect = `[name="${schoolName}"]`;
+  const longSchools = Array.from({ length: 3300 }, (_, i) => `School ${i + 1}`);
+  longSchools.splice(2000, 0, 'Stanford University');
+  const selectStart = leverFixture.indexOf(`<select name="${schoolName}"`);
+  const selectEnd = leverFixture.indexOf('</select>', selectStart);
+  assert.ok(selectStart > 0 && selectEnd > selectStart);
+  currentHtml = `${leverFixture.slice(0, selectStart)}<select name="${schoolName}" required><option value="">Click Here</option>${longSchools.map((school) => `<option value="${school}">${school}</option>`).join('')}${leverFixture.slice(selectEnd)}`;
+  await run(['open', `http://127.0.0.1:${port}/palantir/6ed76ce8-4156-4b60-b120-403538bd66cd/apply`]);
+  const longSnap = validateSnapshot(await evalJson(READ_SCRIPT));
+  const untouched = longSnap.controls.find((control) => control.name === schoolName);
+  assert.deepEqual(untouched.selected, []);
+  assert.equal(untouched.options.length, 500);
+  assert.equal(untouched.options.includes('Click Here'), false);
+  const schoolGuard = await evalJson(guardScript(schoolSelect));
+  assert.equal(schoolGuard.text, '');
+  assert.equal(guardVerdict(schoolGuard, 'select'), null);
+  await run(['select', schoolSelect, 'Stanford University']);
+  const pickedSnap = validateSnapshot(await evalJson(READ_SCRIPT));
+  assert.deepEqual(pickedSnap.controls.find((control) => control.name === schoolName).selected, ['Stanford University']);
+
   currentHtml = leverThanksFixture;
   await run(['open', `http://127.0.0.1:${port}/palantir/ac978161-6f46-4f6b-ad9e-a258e642751c/thanks`]);
   const lvThanksSnap = validateSnapshot(await evalJson(READ_SCRIPT));

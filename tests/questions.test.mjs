@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { allowedApplyUrl, applyQuestions, fetchForm, formTarget, parseGreenhouseForm, parseLeverForm } from '../scripts/lib/forms.mjs';
 import { parseManualJob } from '../scripts/lib/manual.mjs';
-import { answerQuestion, classifyField, currencyKey, forgetQuestion, listQuestions, questionIdFor, regionKey, resolveForm, saveForm } from '../scripts/lib/questions.mjs';
+import { answerQuestion, classifyField, currencyKey, forgetQuestion, listQuestions, questionIdFor, regionKey, resolveForm, saveForm, searchOptions } from '../scripts/lib/questions.mjs';
 import { UserError, initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
 
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
@@ -218,6 +218,19 @@ test('E: parseGreenhouseForm maps fields, standard, onScreenOnly and compliance'
 
   assert.throws(() => parseGreenhouseForm('not json'), UserError);
   assert.throws(() => parseGreenhouseForm('{}'), UserError);
+
+  const schoolValues = Array.from({ length: 600 }, (_, i) => ({ label: `School ${i + 1}`, value: i + 1 }));
+  const ghLong = parseGreenhouseForm(JSON.stringify({
+    questions: [
+      { label: 'Which school did you attend?', required: true, fields: [{ name: 'question_9001', type: 'multi_value_single_select', values: schoolValues }] },
+      { label: 'Which schools did you attend?', required: false, fields: [{ name: 'question_9002', type: 'multi_value_multi_select', values: schoolValues }] },
+    ],
+  }));
+  assert.equal(ghLong.fields.length, 1);
+  assert.equal(ghLong.fields[0].fieldKey, 'question_9001');
+  assert.equal(ghLong.fields[0].search, true);
+  assert.equal(ghLong.onScreenOnly[0].fieldKey, 'question_9002');
+  assert.match(ghLong.onScreenOnly[0].reason, /more than the 500 cv-apply lists/);
 });
 
 test('F: parseLeverForm maps standard, urls, cards and skips unsafe shapes', () => {
@@ -275,16 +288,27 @@ test('F: parseLeverForm maps standard, urls, cards and skips unsafe shapes', () 
   assert.throws(() => parseLeverForm('<html><body>This job is closed</body></html>'), UserError);
 
   const encodeValue = (obj) => JSON.stringify(obj).replace(/&/g, '&amp;').replace(/"/g, '&quot;');
-  const options501 = Array.from({ length: 501 }, (_, i) => ({ text: `Option ${i + 1}` }));
-  const cardMany = {
+  const manyCard = (type, count) => ({
     text: 'Card',
     type: 'posting',
-    fields: [{ type: 'dropdown', text: 'Pick one', description: '', required: true, options: options501 }],
-  };
-  const manyHtml = `<form><input name="name" required><input name="email" required><input type="hidden" name="cards[11111111-2222-4333-8444-555555555555][baseTemplate]" value="${encodeValue(cardMany)}"></form>`;
-  const manyParsed = parseLeverForm(manyHtml);
-  assert.equal(manyParsed.fields.length, 0);
-  assert.match(manyParsed.onScreenOnly[0].reason, /more than the 500/);
+    fields: [{ type, text: 'Pick one', description: '', required: true, options: Array.from({ length: count }, (_, i) => ({ text: `Option ${i + 1}` })) }],
+  });
+  const cardHtml = (card) => `<form><input name="name" required><input name="email" required><input type="hidden" name="cards[11111111-2222-4333-8444-555555555555][baseTemplate]" value="${encodeValue(card)}"></form>`;
+  const longParsed = parseLeverForm(cardHtml(manyCard('dropdown', 3301)));
+  assert.equal(longParsed.fields.length, 1);
+  assert.equal(longParsed.fields[0].kind, 'single-choice');
+  assert.equal(longParsed.fields[0].search, true);
+  assert.equal(longParsed.fields[0].options.length, 3301);
+  assert.deepEqual(longParsed.onScreenOnly, []);
+  assert.equal(parseLeverForm(cardHtml(manyCard('dropdown', 500))).fields[0].search, undefined);
+  for (const type of ['multiple-select', 'multiple-choice']) {
+    const parsed = parseLeverForm(cardHtml(manyCard(type, 501)));
+    assert.equal(parsed.fields.length, 0);
+    assert.match(parsed.onScreenOnly[0].reason, /more than the 500 cv-apply lists/);
+  }
+  const hugeParsed = parseLeverForm(cardHtml(manyCard('dropdown', 10001)));
+  assert.equal(hugeParsed.fields.length, 0);
+  assert.match(hugeParsed.onScreenOnly[0].reason, /more than the 10000 cv-apply searches/);
 
   const cardDup1 = { text: 'C1', type: 'posting', fields: [{ type: 'text', text: 'Anything else?', description: '', required: false }] };
   const cardDup2 = { text: 'C2', type: 'posting', fields: [{ type: 'text', text: 'Anything else?', description: '', required: false }] };
@@ -614,6 +638,15 @@ test('K: CLI question answer, question list --job and apply questions refusals',
   const liRes = runCli(home, ['apply', 'questions', 'linkedin:4012345678']);
   assert.equal(liRes.status, 2);
   assert.match(JSON.parse(liRes.stderr).error, /only for Greenhouse and Lever/);
+
+  const optRes = runCli(home, ['question', 'options', JOB_A, authorizedId, '--search', 'yes']);
+  assert.equal(optRes.status, 0);
+  assert.deepEqual(JSON.parse(optRes.stdout).matches, ['Yes']);
+  const optNoSearch = runCli(home, ['question', 'options', JOB_A, authorizedId]);
+  assert.equal(optNoSearch.status, 2);
+  const optShort = runCli(home, ['question', 'options', JOB_A, authorizedId, '--search', 'y']);
+  assert.equal(optShort.status, 2);
+  assert.match(JSON.parse(optShort.stderr).error, /--search must be/);
 });
 
 test('L: AI-written drafts are kept per job, offered as candidates for similar questions and refused where the AI must not write', (t) => {
@@ -699,4 +732,61 @@ test('L: AI-written drafts are kept per job, offered as candidates for similar q
   const cliRes = runCli(cliHome, ['question', 'answer'], JSON.stringify({ questionId: cliWhyId, jobId: JOB_A, value: draftA, source: 'ai-draft' }));
   assert.equal(cliRes.status, 0, cliRes.stderr);
   assert.equal(JSON.parse(cliRes.stdout).saved.source, 'ai-draft');
+});
+
+test('M: a long dropdown is listed by count, searched by words and answered with the exact option', (t) => {
+  const home = makeHome(t);
+  addLeverJob(home, UUID_A, 'Canada');
+  addLeverJob(home, UUID_B, 'Canada');
+  const schools = Array.from({ length: 3296 }, (_, i) => `School ${String(i + 1).padStart(4, '0')}`);
+  schools.splice(1200, 0, 'Stanford University Online', 'Stanford University', 'École Polytechnique Fédérale de Lausanne');
+  schools.push('Đại học Bách khoa Hà Nội', 'Other - School Not Listed');
+  const label = 'Which university are you currently attending or did you last attend?';
+  const field = { questionId: questionIdFor(label), fieldKey: 'cards[x][field0]', label, description: '', required: true, kind: 'single-choice', multiline: false, options: schools, block: null, search: true };
+  for (const id of [JOB_A, JOB_B]) {
+    saveForm(home, id, { source: 'lever', formUrl: null, readFrom: null, fetchedAt: NOW, fields: [field], standard: [], onScreenOnly: [] });
+  }
+
+  const listed = resolveForm(home, JOB_A).questions[0];
+  assert.deepEqual(listed.options, []);
+  assert.equal(listed.search, true);
+  assert.equal(listed.optionCount, 3301);
+  assert.equal(listed.answer.state, 'ask');
+  assert.deepEqual(listed.scopes, ['never']);
+
+  const search = (text) => searchOptions(home, { jobId: JOB_A, questionId: field.questionId, search: text });
+  const found = search('stanford');
+  assert.deepEqual(found.matches, ['Stanford University Online', 'Stanford University']);
+  assert.equal(found.matchCount, 2);
+  assert.equal(found.optionCount, 3301);
+  assert.equal(found.search, true);
+  assert.match(found.note, /untrusted/);
+  assert.deepEqual(search('Stanford University').matches, ['Stanford University', 'Stanford University Online']);
+  assert.deepEqual(search('ecole lausanne').matches, ['École Polytechnique Fédérale de Lausanne']);
+  assert.deepEqual(search('dai hoc bach khoa').matches, ['Đại học Bách khoa Hà Nội']);
+  const many = search('school');
+  assert.equal(many.matches.length, 20);
+  assert.equal(many.matchCount, 3297);
+  assert.equal(many.matches[0], 'School 0001');
+  assert.deepEqual(search('zzzz').matches, []);
+  for (const text of ['s', '--', 'a!', 'x'.repeat(101)]) {
+    assert.throws(() => search(text), /--search must be/);
+  }
+  assert.throws(() => searchOptions(home, { jobId: JOB_A, questionId: 'q-000000000000', search: 'stanford' }), /is not a question on the saved form/);
+
+  assert.throws(() => answerQuestion(home, { questionId: field.questionId, jobId: JOB_A, value: 'Stanford' }, { now: NOW }), /closest options: "Stanford University Online", "Stanford University"/);
+  assert.throws(() => answerQuestion(home, { questionId: field.questionId, jobId: JOB_A, value: 'Harvard' }, { now: NOW }), /no option contains those words/);
+  assert.throws(() => answerQuestion(home, { questionId: field.questionId, jobId: JOB_A, value: 7 }, { now: NOW }), /no option contains those words/);
+
+  const saved = answerQuestion(home, { questionId: field.questionId, jobId: JOB_A, value: 'Stanford University' }, { now: NOW });
+  assert.equal(saved.saved.value, 'Stanford University');
+  assert.equal(saved.saved.scope, 'never');
+  const stored = readDocument(home, 'questions').questions.find((entry) => entry.id === field.questionId).answers[0];
+  assert.deepEqual(stored.options, []);
+  const reread = resolveForm(home, JOB_A).questions[0].answer;
+  assert.equal(reread.state, 'saved');
+  assert.equal(reread.value, 'Stanford University');
+  const elsewhere = resolveForm(home, JOB_B).questions[0].answer;
+  assert.equal(elsewhere.state, 'ask');
+  assert.equal(elsewhere.reason, 'job-only');
 });
