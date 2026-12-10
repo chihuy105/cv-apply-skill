@@ -976,6 +976,9 @@ test('CLI apply unattended on, off and retry, prepare --unattended, and apply se
   assert.equal(refused.status, 2);
   assert.match(JSON.parse(refused.stderr).error, /--accept-risk/);
   assert.equal(readDocument(home, 'config').apply?.unattended ?? null, null);
+  const wrongCommand = runCli(home, ['source', 'unattended', 'on', '--accept-risk']);
+  assert.equal(wrongCommand.status, 2);
+  assert.equal(readDocument(home, 'config').apply?.unattended ?? null, null);
 
   const on = runCli(home, ['apply', 'unattended', 'on', '--accept-risk']);
   assert.equal(on.status, 0, on.stderr);

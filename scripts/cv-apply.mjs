@@ -523,20 +523,6 @@ async function run(argv) {
       }
       throw usage();
     case 'source':
-      if (sub === 'unattended') {
-        if (rest.length === 1 && rest[0] === 'on') {
-          print(updateDocument(home, 'config', (config) => enableUnattended(config, values['accept-risk'] === true)));
-          return 0;
-        }
-        if (rest.length === 1 && rest[0] === 'off') {
-          print(updateDocument(home, 'config', (config) => disableUnattended(config)));
-          return 0;
-        }
-        if (rest.length === 2 && rest[0] === 'retry') {
-          print(releaseHold(home, rest[1]));
-          return 0;
-        }
-      }
       if (sub === 'on' && rest.length === 1) {
         print(updateDocument(home, 'config', (config) => enableSource(config, rest[0])));
         return 0;
