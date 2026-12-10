@@ -511,6 +511,8 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
       unattendedReason = 'Unattended sending is off; the user turns it on with apply unattended on --accept-risk.';
     } else if (job.source === 'linkedin') {
       unattendedReason = 'cv-apply does not send LinkedIn applications unattended.';
+    } else if (job.source === 'ashby') {
+      unattendedReason = 'cv-apply does not send Ashby applications yet.';
     } else if (formBundle.form.known !== true) {
       unattendedReason = 'cv-apply sends unattended only to Greenhouse and Lever forms it has read with apply questions.';
     } else if (unknownBlocks.length > 0) {
