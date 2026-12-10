@@ -202,3 +202,21 @@ test('recordStop and noteSuccess manage streaks, pauses, halving, and LinkedIn s
 
   assert.throws(() => recordStop(failLimits, streakApply, { source: 'greenhouse', kind: 'bogus', now, timeZone: tz }), UserError);
 });
+
+test('recordStop restarts the failed-submit streak on the local day after a pause', () => {
+  const tz = 'Asia/Ho_Chi_Minh';
+  const day1 = '2026-12-01T03:00:00.000Z';
+  const day2 = '2026-12-02T03:00:00.000Z';
+  const apply = { sources: {}, linkedinApplyRiskAcceptedAt: null, linkedinOff: null };
+  const limits = normalizeLimits({});
+  recordStop(limits, apply, { source: 'greenhouse', kind: 'unconfirmed-submit', now: day1, timeZone: tz });
+  recordStop(limits, apply, { source: 'lever', kind: 'failed-submit', now: day1, timeZone: tz });
+  assert.equal(limits.pausedLocalDate, '2026-12-01');
+  const next = recordStop(limits, apply, { source: 'greenhouse', kind: 'unconfirmed-submit', now: day2, timeZone: tz });
+  assert.deepEqual(next.effects, []);
+  assert.equal(limits.streaks.failedSubmits, 1);
+  assert.equal(limits.pausedLocalDate, null);
+  const second = recordStop(limits, apply, { source: 'greenhouse', kind: 'unconfirmed-submit', now: day2, timeZone: tz });
+  assert.deepEqual(second.effects, ['all-paused-today']);
+  assert.equal(limits.pausedLocalDate, '2026-12-02');
+});
