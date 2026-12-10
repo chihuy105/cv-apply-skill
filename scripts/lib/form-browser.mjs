@@ -54,8 +54,9 @@ export const READ_SCRIPT = String.raw`(() => {
         const single = box ? box.querySelector('[class*="single-value"]') : null;
         selected = multi.length ? multi : single ? [clip(single.innerText, 200)] : [];
       } else if (element.tagName === 'SELECT') {
-        options = Array.from(element.options).slice(0, 500).map((option) => clip(option.text, 200));
-        selected = Array.from(element.selectedOptions).map((option) => clip(option.text, 200)).filter(Boolean);
+        const real = Array.from(element.options).filter((option) => !option.disabled && option.value.trim() !== '');
+        options = real.slice(0, 500).map((option) => clip(option.text, 200));
+        selected = real.filter((option) => option.selected).map((option) => clip(option.text, 200)).filter(Boolean);
       }
       controls.push({
         tag: element.tagName.toLowerCase(),
@@ -225,7 +226,7 @@ export function guardScript(selector) {
     autocomplete: clip(element.getAttribute('autocomplete'), 60).toLowerCase(),
     ariaLabel: clip(element.getAttribute('aria-label'), 300),
     label: clip(labels.join(' '), 600),
-    text: clip(element.innerText || element.value, 200),
+    text: element.tagName === 'SELECT' ? '' : clip(element.innerText || element.value, 200),
     role: clip(element.getAttribute('role'), 40),
     multiline: element.tagName === 'TEXTAREA',
     submitLike,

@@ -240,10 +240,9 @@ function verify(snapshot, ctx, { resumePending = false } = {}) {
   return { rows, missing, mismatched, mismatchedFields, blocking, optional, resumeShown };
 }
 
-function pickSuggestion(browser, field, selector, limits) {
-  const wanted = cleanText(String(field.value));
+function waitForMenuOption(browser, text, limits) {
+  const wanted = cleanText(String(text));
   const matches = (snap) => snap.menuOptions.filter((option) => cleanText(option.text) === wanted);
-  browser.fill(selector, String(field.value));
   let waited = 0;
   let snap = browser.read();
   while (matches(snap).length === 0 && waited < limits.suggestMs) {
@@ -251,7 +250,13 @@ function pickSuggestion(browser, field, selector, limits) {
     waited += limits.pollMs;
     snap = browser.read();
   }
-  const hits = matches(snap);
+  return { snap, hits: matches(snap) };
+}
+
+function pickSuggestion(browser, field, selector, limits) {
+  const wanted = cleanText(String(field.value));
+  browser.fill(selector, String(field.value));
+  const { snap, hits } = waitForMenuOption(browser, wanted, limits);
   if (hits.length !== 1 || !hits[0].id) {
     throw new FormStop('mismatch', `"${field.label}" has no single suggestion that matches "${wanted}" exactly; set the applicant location to one of the suggestions the site shows.`, { pageText: snap.menuOptions.slice(0, 5).map((option) => option.text).join(' | ').slice(0, 300) });
   }
@@ -368,12 +373,11 @@ function applyField(browser, field, read, controls, ctx, snapshot, limits) {
       if (current.includes(label)) continue;
       browser.click(sel);
       browser.fill(sel, label);
-      const snap = browser.read();
-      const hit = snap.menuOptions.filter((option) => option.text === label);
-      if (hit.length !== 1 || !hit[0].id) {
+      const { hits } = waitForMenuOption(browser, label, limits);
+      if (hits.length !== 1 || !hits[0].id) {
         throw new FormStop('mismatch', `"${field.label}" has no option "${label}" on screen.`);
       }
-      browser.click(`[id="${cssAttr(hit[0].id)}"]`);
+      browser.click(`[id="${cssAttr(hits[0].id)}"]`);
     }
     return;
   }

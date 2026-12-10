@@ -251,6 +251,7 @@ function saveArgs(entry, answer, category, jobs) {
   if (!CATEGORY_SCOPES[category].includes(scope)) return { reason: `CVBuilderKit does not allow ${scope} reuse for ${category} questions` };
   const jobId = typeof answer.jobId === 'string' && JOB_ID.test(answer.jobId) ? answer.jobId : null;
   if (scope === 'never' && jobId === null) return { reason: 'the answer names no job' };
+  if (answer.search === true) return { reason: `the form offered more than ${MAX_OPTIONS} options` };
   const options = answer.kind === 'text' || answer.kind === 'number' ? [] : (Array.isArray(answer.options) ? answer.options : []).map((option) => singleLine(option));
   if (options.length > MAX_OPTIONS) return { reason: `the form offered more than ${MAX_OPTIONS} options` };
   if (options.some((option) => !option || option.length > MAX_OPTION)) return { reason: `an option is empty or longer than ${MAX_OPTION} characters` };
