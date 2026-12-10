@@ -1,6 +1,6 @@
 # cv-apply
 
-A skill for Claude, Codex and Antigravity that finds LinkedIn jobs for your [CVBuilderKit](https://cvbuilderkit.com) CVs, matches jobs to your CVs by tags, creates tailored CV copies for other job categories, shortlists jobs, tracks your applied jobs on CVBuilderKit, and fills and sends a Greenhouse or Lever job application for you after you type send.
+A skill for Claude, Codex and Antigravity that finds LinkedIn jobs for your [CVBuilderKit](https://cvbuilderkit.com) CVs, matches jobs to your CVs by tags, creates tailored CV copies for other job categories, shortlists jobs, tracks your applied jobs on CVBuilderKit, and fills and sends a Greenhouse, Lever or Ashby job application for you after you type send.
 You talk to it in plain words; you never need to type a terminal command.
 
 > **Warning: your LinkedIn account can be banned.**
@@ -137,7 +137,7 @@ Setup talks you through each step and asks one thing at a time:
 4. It checks your LinkedIn sign-in. With Claude in Chrome it uses your own Chrome. Otherwise it opens a separate browser window: sign in to LinkedIn there yourself, once, and finish any security check yourself. If you are not ready for LinkedIn yet, say so and setup goes on without it.
 5. It shows the LinkedIn warning and asks for the daily auto-submit cap. Keep it at 0 unless you accept the risk.
 6. It asks for companies to never apply to, optional company job boards and Vietnamese job sites, and whether each profile uses a CV PDF generated from CVBuilderKit or one you upload.
-7. It reads your contact details from your CV for you to confirm, and asks whether cv-apply may fill Greenhouse and Lever application forms; both are optional.
+7. It reads your contact details from your CV for you to confirm, and asks whether cv-apply may fill Greenhouse, Lever and Ashby application forms; each is optional.
 
 Afterwards, say "find jobs" to look for new jobs, pick jobs to shortlist or match against your CVs, ask to make a tailored CV for another kind of job, paste a job link or a job description to add one job by hand, tell cv-apply when you applied to a job or ask to view or update your applied jobs (also visible at [cvbuilderkit.com/applications](https://cvbuilderkit.com/applications)), and say "cv-apply status" to see what is set up.
 

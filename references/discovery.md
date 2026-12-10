@@ -121,7 +121,7 @@ Run this step right after Step 3 when there are new jobs, or whenever the user e
    - Report a job as shortlisted only after `job select` exits 0 (`status: "potential"` and `selectedProfileId` set).
    - To remove jobs from the shortlist, run `<cv-apply> job unselect <jobId>...` (returns `potential` jobs to `new` and clears `selectedProfileId`).
    - To view the current shortlist, run `<cv-apply> job list --status potential`.
-   - For a shortlisted Greenhouse or Lever job, offer to fill its application form for the user to check (`references/applying.md`). For any other job the user applies on the job's own page; once they apply, they can say "I applied" to record and sync it (`references/applications.md`).
+   - For a shortlisted Greenhouse, Lever or Ashby job, offer to fill its application form for the user to check (`references/applying.md`). For any other job the user applies on the job's own page; once they apply, they can say "I applied" to record and sync it (`references/applications.md`).
 
 ## What is stored
 
