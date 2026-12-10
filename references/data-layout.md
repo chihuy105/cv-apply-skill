@@ -55,6 +55,7 @@ A change that breaks a format raises the version and ships a migration.
 - `browser`: the agent-browser session name, the profile folder relative to the data folder, and when the session last passed the guard twice.
 - `apply.sources`: job sites applying is on for, such as `{ "greenhouse": { "enabledAt": "<time>" } }`, set by `apply on` and removed by `apply off`; keys are `greenhouse`, `lever`, `ashby` and `linkedin`, a missing key means off, and every site is off by default.
 - `apply.linkedinApplyRiskAcceptedAt` and `apply.linkedinOff`: written by `apply on linkedin --accept-risk` and by a LinkedIn verification, restriction or automation warning (`{ "reason", "at" }`, which also switches LinkedIn off). cv-apply has no LinkedIn apply flow, and the skill never turns LinkedIn applying on.
+- `apply.unattended`: missing or null means unattended sending is off (the default); `apply unattended on --accept-risk` writes `{ "enabledAt", "riskAcceptedAt" }` and `apply unattended off` sets it back to null.
 - `applicant`: null until `applicant set --confirmed` saves `{ firstName, lastName, email, phone, location, currentCompany, links, cvId, confirmedAt }`; `phone`, `location` and `currentCompany` may be null, and `links` holds at most 10 `{ label, url }` entries with https links. Every apply plan copies its contact fields from it, and `pdf generate` checks its name on the PDF.
 
 ## profiles.json
@@ -210,7 +211,7 @@ Local mirror of applied jobs kept for offline fallback, repost deduplication and
 - `profileId` / `cvId`: optional local search profile slug and linked CVBuilderKit CV id (`null` when an external PDF or no CV was used).
 - `source`: local job source (`linkedin`, `greenhouse`, `lever`, `ashby`, `itviec`, `topdev` or `manual`); `ats` maps `manual` to `other` for CVBuilderKit.
 - `appliedDate`: `YYYY-MM-DD` calendar date, by default today in this computer's time zone; `localDate`: the local calendar day the record was written, used for the daily cap; `submittedAt`, `statusUpdatedAt` and `updatedAt` are UTC timestamps.
-- `mode`: `manual` for an application the user sent and recorded with `apply record`; `assisted` (the user confirmed the send) or `auto` for one cv-apply sent itself. `apply record` refuses `mode`, `localDate`, `evidence`, `pdfSha256` and `identityKeys` in its input.
+- `mode`: `manual` for an application the user sent and recorded with `apply record`; `assisted` (the user typed send) or `auto` (sent in unattended mode after a separate reviewer passed the form, with notes "Submitted by cv-apply on <date> in unattended mode, ...") for one cv-apply sent itself. `apply record` refuses `mode`, `localDate`, `evidence`, `pdfSha256` and `identityKeys` in its input.
 - Applications cv-apply sent also carry `pdfSha256` (the SHA-256 of the CV PDF sent), `identityKeys` (the job ids that count as this job for the duplicate check) and `evidence` (`{ folder, files }` naming its `submissions/` folder and files, or null after `apply forget` or the 180-day clean-up, which also set `evidenceForgottenAt`); their `notes` start "Submitted by cv-apply on <date>".
 - `status`: `applied`, `interviewing`, `offer`, `rejected` or `withdrawn` (legacy `submitted` entries are read as `applied`).
 - `remoteId` and `syncedAt`: CVBuilderKit's application UUID and sync timestamp set by `apply mark-synced`; `null` while unsynced.
@@ -276,19 +277,21 @@ Written only by the CLI's apply commands; a missing file reads as empty.
 {
   "schemaVersion": 1,
   "pending": [],
+  "holds": [],
   "tokens": [],
   "limits": {}
 }
 ```
 
-- `pending`: submits cv-apply clicked Send for whose confirmation it has not seen, each with the job's details, `profileId`, `cvId`, `pdfSha256`, `mode`, `submittedAt`, `localDate`, `utcDate`, `identityKeys`, `planSha256`, `screenSha256` and `evidence`. They count against the daily cap, the duplicate check and the 30-day company rule, but they are not in `applications.json`, so they are never synced; `apply pending confirm` turns one into an application and `apply pending remove` drops it.
+- `pending`: submits cv-apply clicked Send for whose confirmation it has not seen, each with the job's details, `profileId`, `cvId`, `pdfSha256`, `mode`, `submittedAt`, `localDate`, `utcDate`, `identityKeys`, `planSha256`, `screenSha256`, `evidence` and, for an unattended send, `autoReview` (`verdict`, `screenSha256`, `notes`, `reviewedAt`). They count against the daily cap, the duplicate check and the 30-day company rule, but they are not in `applications.json`, so they are never synced; `apply pending confirm` turns one into an application and `apply pending remove` drops it.
+- `holds`: jobs unattended sending stopped on, each `{ jobId, identityKeys, kind, reason, at }` with `reason` at most 300 characters; `apply prepare --unattended` refuses a held job, also through its identity keys, and only a confirmed send or `apply unattended retry <jobId>` removes it. A missing `holds` reads as empty.
 - `tokens`: single-use send tokens, stored only as SHA-256 hashes with the plan and screen hashes they belong to, valid for 15 minutes; used, voided and expired entries more than a day old are dropped when the next token is issued.
 - `limits`: the pacing and stop state. `pacing` holds `lastSubmitAt` and `nextAt` (4 to 9 minutes between two submits on the same site, 2 minutes across sites); `pausedLocalDate` is set after two failed or unconfirmed submits in a row and stops all applying for that local day; `streaks` counts those failures. `linkedin` (`rampStartedAt`, `week1Days`, `limitNoticeAt`, `pausedUtcDate`) holds the LinkedIn limits the code enforces per UTC day: 2 a day in the first week (on at most 4 days), 3 in the second and 5 after, halved for 7 days after a limit notice, only between 09:00 and 19:00 local time, and paused for the UTC day after any LinkedIn notice or two LinkedIn stops in a row.
 
 ## submissions/
 
-`apply prepare` writes `submissions/<source>_<sourceId>/plan.json` (folder 0700, files 0600): the job, the profile and CV, the `cv decide` result, the CV PDF (its file, name, page count and SHA-256), the confirmed applicant details, every field with its `value` and `origin` (`applicant`, `question-bank` with its `savedAt`, `cv-pdf` or `left-empty`), `missing`, `onScreenOnly`, `identityKeys`, every gate with its `reason`, `ready` and `mode: "assisted"`.
-`apply fill` adds `review.png`; a recorded submit can add `confirmation.png` and `confirmation.txt` (at most 4,000 characters).
+`apply prepare` writes `submissions/<source>_<sourceId>/plan.json` (folder 0700, files 0600): the job, the profile and CV, the `cv decide` result, the CV PDF (its file, name, page count and SHA-256), the confirmed applicant details, every field with its `value` and `origin` (`applicant`, `question-bank` with its `savedAt`, `cv-pdf` or `left-empty`), `missing`, `onScreenOnly`, `identityKeys`, every gate with its `reason`, `ready` and `mode` (`"assisted"`, or `"auto"` with `--unattended`, which also adds the `unattended` gate).
+`apply fill` adds `review.png`; a recorded submit can add `confirmation.png` and `confirmation.txt` (at most 4,000 characters), and an unattended send adds `auto-review.json`, the reviewer's verdict.
 These files hold personal data (contact details and answers such as salary or visa) and are never uploaded.
 `apply forget <jobId>` deletes one folder; otherwise a folder is deleted 180 days after its application's last status change (`statusUpdatedAt`, else `submittedAt`), or for a job never applied to 180 days after its `plan.json` was written, never while that application is in progress or pending. The clean-up runs during `apply prepare` and when a submit is recorded.
 
