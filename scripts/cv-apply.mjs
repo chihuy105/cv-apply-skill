@@ -71,9 +71,9 @@ const USAGE = `Usage: cv-apply <command>
   apply list [--status <s...>] [--unsynced]
   apply questions <jobId>     (reads a Greenhouse, Lever or Ashby job's application form; an Ashby form in a read-only window; sends nothing)
   apply prepare <jobId> [--allow-same-company] [--unattended]  (builds and checks the apply plan; sends nothing)
-  apply fill <jobId>            (fills the job's Greenhouse, Lever or Ashby form in its own window and stops for review; a send token only for Greenhouse and Lever; sends nothing)
+  apply fill <jobId>            (fills the job's Greenhouse, Lever or Ashby form in its own window and stops for review with a send token; sends nothing)
   apply review <jobId>          (reads the open form window again; sends nothing)
-  apply send <jobId> --token <token>  (sends the reviewed Greenhouse or Lever form once; refuses Ashby; only after the user typed send, or for an unattended plan with the passed auto review as JSON on stdin)
+  apply send <jobId> --token <token>  (sends the reviewed Greenhouse, Lever or Ashby form once; only after the user typed send, or for an unattended Greenhouse or Lever plan with the passed auto review as JSON on stdin)
   apply result <jobId>          (reads the form window again after apply send; never clicks)
   apply abort <jobId>
   apply pending [confirm|remove <jobId>]

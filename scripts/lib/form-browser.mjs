@@ -137,12 +137,14 @@ export const READ_SCRIPT = String.raw`(() => {
     const box = frame.getBoundingClientRect();
     let host = '';
     let path = '';
+    let badge = Boolean(frame.closest('.grecaptcha-badge'));
     try {
       const parsed = new URL(frame.getAttribute('src') || '', location.href);
       host = parsed.hostname;
       path = parsed.pathname + parsed.hash;
+      if (parsed.searchParams.get('size') === 'invisible') badge = true;
     } catch (error) {}
-    return { host: clip(host, 300), path: clip(path, 300), width: Math.round(box.width), height: Math.round(box.height), visible: shown(frame) };
+    return { host: clip(host, 300), path: clip(path, 300), width: Math.round(box.width), height: Math.round(box.height), visible: shown(frame), badge };
   });
   const scope = form || document.body;
   const alerts = Array.from(scope.querySelectorAll('[role="alert"], [aria-live="assertive"], .error, .error-message, .application-error, [id$="-error"]')).filter((node) => shown(node) && clip(node.innerText, 300)).slice(0, 20).map((node) => clip(node.innerText, 300));
@@ -153,7 +155,10 @@ export const READ_SCRIPT = String.raw`(() => {
   const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"]')).filter(shown).slice(0, 5).map((node) => clip(node.innerText, 1000)).filter(Boolean);
   const codeField = /security[\s_-]?code|verification[\s_-]?code|one[\s_-]?time|\botp\b|security-input|passcode/i;
   const codeInputs = Array.from(document.querySelectorAll('input')).filter((node) => shown(node) && node.type !== 'hidden' && codeField.test([node.id, node.getAttribute('name'), node.getAttribute('aria-label'), node.getAttribute('placeholder'), labelOf(node)].join(' '))).length;
-  const successNode = document.querySelector('[data-qa="msg-submit-success"]');
+  const firstShown = (selector) => Array.from(document.querySelectorAll(selector)).find((node) => shown(node) && clip(node.innerText, 300)) || null;
+  const successNode = firstShown('[data-qa="msg-submit-success"], .ashby-application-form-success-container');
+  const failureNode = firstShown('.ashby-application-form-failure-container, .ashby-application-form-blocked-application-container');
+  const ashbyFormShown = shown(ashbyEmail) || shown(document.querySelector('button.ashby-application-form-submit-button'));
   return JSON.stringify({
     url: location.href,
     title: clip(document.title, 300),
@@ -169,7 +174,7 @@ export const READ_SCRIPT = String.raw`(() => {
     headings,
     dialogs,
     codeInputs,
-    confirmation: { success: shown(successNode), text: successNode ? clip(successNode.innerText, 300) : '' },
+    confirmation: { success: Boolean(successNode), text: successNode ? clip(successNode.innerText, 300) : '', failure: Boolean(failureNode), failureText: failureNode ? clip(failureNode.innerText, 300) : '', formShown: ashbyFormShown },
     fieldEntries,
     fieldEntriesTruncated,
   });
@@ -376,12 +381,10 @@ export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = nul
     },
     checkSubmit() {
       assertWritable('submit');
-      if (!page.submitSelector) throw new FormStop('refused', 'cv-apply does not send applications on this job site yet.');
       guard(page.submitSelector, 'submit');
     },
     submit() {
       assertWritable('submit');
-      if (!page.submitSelector) throw new FormStop('refused', 'cv-apply does not send applications on this job site yet.');
       guard(page.submitSelector, 'submit');
       submitted = true;
       clicked = true;

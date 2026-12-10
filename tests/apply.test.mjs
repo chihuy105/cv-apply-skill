@@ -903,7 +903,7 @@ test('unattended prepare writes mode auto and its gate refuses off, other source
   assert.throws(() => releaseHold(home, jobId), UserError);
   assert.equal(prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ }).ready, true);
 
-  for (const [source, sourceId, pattern] of [['linkedin', '5555555', /LinkedIn/], ['ashby', 'examplecorp-1111', /does not send Ashby applications yet/]]) {
+  for (const [source, sourceId, pattern] of [['linkedin', '5555555', /LinkedIn/], ['ashby', 'examplecorp-1111', /only after the user types send/]]) {
     const otherId = `${source}:${sourceId}`;
     updateDocument(home, 'config', (config) => enableApply(config, source, true, NOW));
     updateDocument(home, 'jobs', (doc) => {

@@ -94,9 +94,10 @@ test('formPage validates Greenhouse and Lever URLs and checks allowed hosts and 
   assert.equal(ashbyPage.source, 'ashby');
   assert.equal(ashbyPage.url, 'https://jobs.ashbyhq.com/acme/7458d4e9-da2e-47bd-98cb-adfda43d42b2/application');
   assert.equal(ashbyPage.resumeSelector, '[id="_systemfield_resume"]');
-  assert.equal(ashbyPage.submitSelector, null);
-  assert.equal(ashbyPage.confirmationPath, null);
+  assert.equal(ashbyPage.submitSelector, 'button.ashby-application-form-submit-button');
+  assert.equal(ashbyPage.confirmationPath, '/acme/7458d4e9-da2e-47bd-98cb-adfda43d42b2/application');
   assert.equal(ashbyPage.check(ashbyPage.url), null);
+  assert.equal(ashbyPage.checkSubmitted(ashbyPage.url), null);
   assert.match(ashbyPage.check('https://evil.example/acme/7458d4e9-da2e-47bd-98cb-adfda43d42b2/application'), /left the job's form page/);
   assert.throws(
     () => formPage({ source: 'linkedin', sourceId: '123456' }),
@@ -619,6 +620,62 @@ test('submitOutcome classifies left, confirmed, check, code, error and waiting i
   assert.equal(submitOutcome(emptySnapshot({ url: thanksUrl, confirmation: { success: false, text: 'Application submitted!' } }), lvPage).kind, 'waiting');
 });
 
+test('submitOutcome reads Ashby success, failure, blocked, badge and challenge states', () => {
+  const ashbyPage = formPage({ source: 'ashby', url: 'https://jobs.ashbyhq.com/acme/7458d4e9-da2e-47bd-98cb-adfda43d42b2' });
+  const appUrl = ashbyPage.url;
+
+  const confirmed = submitOutcome(emptySnapshot({
+    url: appUrl,
+    confirmation: { success: true, text: 'Success Thanks for applying!', failure: false, failureText: '', formShown: false },
+  }), ashbyPage);
+  assert.equal(confirmed.kind, 'confirmed');
+  assert.equal(confirmed.text, 'Success Thanks for applying!');
+
+  assert.equal(submitOutcome(emptySnapshot({
+    url: appUrl,
+    confirmation: { success: true, text: 'Success', failure: false, failureText: '', formShown: true },
+  }), ashbyPage).kind, 'waiting');
+
+  assert.equal(submitOutcome(emptySnapshot({
+    url: appUrl,
+    confirmation: { success: true, text: 'Success', failure: true, failureText: "We couldn't submit your application", formShown: false },
+  }), ashbyPage).kind, 'error');
+
+  const failed = submitOutcome(emptySnapshot({
+    url: appUrl,
+    confirmation: { success: false, text: '', failure: true, failureText: "We couldn't submit your application Please try again.", formShown: true },
+  }), ashbyPage);
+  assert.equal(failed.kind, 'error');
+  assert.equal(failed.text, "We couldn't submit your application Please try again.");
+
+  assert.equal(submitOutcome(emptySnapshot({
+    url: appUrl,
+    confirmation: { success: false, text: '', failure: true, failureText: "We couldn't submit your application", formShown: true },
+    iframes: [{ host: 'www.recaptcha.net', path: '/recaptcha/enterprise/bframe', width: 400, height: 580, visible: true }],
+  }), ashbyPage).kind, 'check');
+
+  assert.equal(submitOutcome(emptySnapshot({
+    url: appUrl,
+    iframes: [{ host: 'www.recaptcha.net', path: '/recaptcha/enterprise/anchor', width: 256, height: 60, visible: true, badge: true }],
+  }), ashbyPage).kind, 'waiting');
+
+  assert.equal(submitOutcome(emptySnapshot({
+    url: appUrl,
+    iframes: [{ host: 'www.recaptcha.net', path: '/recaptcha/enterprise/anchor', width: 256, height: 60, visible: true, badge: false }],
+  }), ashbyPage).kind, 'check');
+
+  assert.equal(submitOutcome(emptySnapshot({ url: appUrl }), ashbyPage).kind, 'waiting');
+  assert.equal(submitOutcome(emptySnapshot({ url: 'https://evil.example/other' }), ashbyPage).kind, 'left');
+
+  const ghPage = formPage({ source: 'greenhouse', sourceId: '8955474002', board: 'gitlab' });
+  assert.equal(submitOutcome(emptySnapshot({
+    iframes: [{ host: 'www.google.com', path: '/recaptcha/api2/anchor', width: 256, height: 60, visible: true, badge: true }],
+  }), ghPage).kind, 'waiting');
+  assert.equal(submitOutcome(emptySnapshot({
+    iframes: [{ host: 'www.google.com', path: '/recaptcha/api2/anchor', width: 256, height: 60, visible: true, badge: false }],
+  }), ghPage).kind, 'check');
+});
+
 test('createFormBrowser submit flips to post-submit read-only state and supports afterSubmit mode', (t) => {
   const tmp = makeTmp(t);
   const home = join(tmp, 'home');
@@ -841,6 +898,62 @@ test('READ_SCRIPT reads saved Ashby form in real agent-browser and parseAshbyFor
   const flippedStd = new Map(flipped.standard.map((entry) => [entry.fieldKey, entry]));
   assert.equal(flippedStd.get('_systemfield_resume')?.required, true);
   assert.equal(flippedStd.get('_systemfield_location')?.required, false);
+
+  assert.equal(guardVerdict(await evalJson(guardScript('button.ashby-application-form-submit-button')), 'submit'), null);
+
+  const initialConfSnap = validateSnapshot(await evalJson(READ_SCRIPT));
+  assert.equal(initialConfSnap.confirmation.formShown, true);
+  assert.equal(initialConfSnap.confirmation.success, false);
+  assert.equal(initialConfSnap.confirmation.failure, false);
+
+  const failureHtml = '<div class="ashby-application-form-failure-container" role="alert"><h3>We couldn\'t submit your application</h3><p>Please try again.</p></div>';
+  await run(['eval', '--stdin'], `(() => {
+    const formEl = document.getElementById('form');
+    const wrap = document.createElement('div');
+    wrap.innerHTML = ${JSON.stringify(failureHtml)};
+    formEl.prepend(wrap.firstElementChild);
+    const badgeWrap = document.createElement('div');
+    badgeWrap.className = 'grecaptcha-badge';
+    badgeWrap.style.cssText = 'width:256px;height:60px';
+    const f1 = document.createElement('iframe');
+    f1.src = 'about:blank';
+    f1.style.cssText = 'width:256px;height:60px;border:0';
+    badgeWrap.appendChild(f1);
+    document.body.appendChild(badgeWrap);
+    const f2 = document.createElement('iframe');
+    f2.src = 'about:blank?size=invisible';
+    f2.style.cssText = 'width:256px;height:60px;border:0';
+    document.body.appendChild(f2);
+    return true;
+  })()`);
+  const failureSnap = validateSnapshot(await evalJson(READ_SCRIPT));
+  assert.equal(failureSnap.confirmation.failure, true);
+  assert.ok(failureSnap.confirmation.failureText.includes("couldn't submit"));
+  assert.equal(failureSnap.confirmation.formShown, true);
+  const blankFrames = failureSnap.iframes.filter((frame) => frame.host === '');
+  assert.equal(blankFrames.length, 2);
+  assert.ok(blankFrames.every((frame) => frame.badge === true));
+
+  const successHtml = '<div class="ashby-application-form-success-container" role="status"><h2>Success</h2><p>Thanks for applying.</p></div>';
+  await run(['eval', '--stdin'], `(() => {
+    document.getElementById('form').innerHTML = ${JSON.stringify(successHtml)};
+    return true;
+  })()`);
+  const successSnap = validateSnapshot(await evalJson(READ_SCRIPT));
+  assert.equal(successSnap.confirmation.success, true);
+  assert.ok(successSnap.confirmation.text.includes('Thanks for applying'));
+  assert.equal(successSnap.confirmation.failure, false);
+  assert.equal(successSnap.confirmation.formShown, false);
+
+  const blockedHtml = '<div class="ashby-application-form-blocked-application-container" role="alert"><h3>We couldn\'t submit your application</h3><div>Applications are closed for you.</div></div>';
+  await run(['eval', '--stdin'], `(() => {
+    document.getElementById('form').innerHTML = ${JSON.stringify(blockedHtml)};
+    return true;
+  })()`);
+  const blockedSnap = validateSnapshot(await evalJson(READ_SCRIPT));
+  assert.equal(blockedSnap.confirmation.failure, true);
+  assert.equal(blockedSnap.confirmation.success, false);
+  assert.equal(blockedSnap.confirmation.formShown, false);
 });
 
 test('parseAshbyForm handles edge cases, drift canary, unsupported widgets, tel rules and urlVerdict', () => {
@@ -1055,33 +1168,46 @@ test('validateSnapshot keeps Ashby options and optionFor aligned, and readAshbyF
   assert.equal(revealedField({ key: 'x', label: 'When can you start?', kind: 'on-screen-only', options: [], required: true }, []), null);
 });
 
-test('createFormBrowser refuses checkSubmit and submit on Ashby pages without a submitSelector', (t) => {
+test('createFormBrowser guards and clicks the Ashby submit button once', (t) => {
   const tmp = makeTmp(t);
   const home = join(tmp, 'home');
   mkdirSync(home, { recursive: true });
   const binPath = join(tmp, 'fake-agent-browser');
   const logPath = join(tmp, 'ab.log');
 
+  const ashbyPage = formPage({ source: 'ashby', url: 'https://jobs.ashbyhq.com/acme/7458d4e9-da2e-47bd-98cb-adfda43d42b2' });
   const fakeScript = `#!/usr/bin/env node
 import { appendFileSync } from 'node:fs';
 const argv = process.argv.slice(2);
 appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ argv }) + '\\n');
+if (argv.includes('url')) {
+  process.stdout.write(JSON.stringify({ success: true, data: { url: ${JSON.stringify(ashbyPage.url)} } }) + '\\n');
+  process.exit(0);
+}
+if (argv.includes('eval')) {
+  process.stdout.write(JSON.stringify({ success: true, data: { result: JSON.stringify({ count: 1, tag: 'button', type: '', submitLike: true, visible: true, disabled: false, text: 'Submit Application' }) } }) + '\\n');
+  process.exit(0);
+}
 process.stdout.write(JSON.stringify({ success: true, data: { ok: true } }) + '\\n');
 `;
   writeFileSync(binPath, fakeScript, { mode: 0o755 });
   chmodSync(binPath, 0o755);
 
-  const page = { ...formPage({ source: 'ashby', url: 'https://jobs.ashbyhq.com/acme/7458d4e9-da2e-47bd-98cb-adfda43d42b2' }) };
-  const browser = createFormBrowser({ bin: binPath, home, page });
+  const expectedPrefix = ['--session', FORM_SESSION, '--json', '--profile', join(home, FORM_PROFILE_DIR), '--headed', '--no-webmcp'];
+  const browser = createFormBrowser({ bin: binPath, home, page: ashbyPage });
+
+  browser.checkSubmit();
+  let logs = readFileSync(logPath, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
+  assert.equal(logs.some((entry) => entry.argv.includes('click')), false);
+
+  browser.submit();
+  logs = readFileSync(logPath, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
+  const clickLogs = logs.filter((entry) => entry.argv.includes('click'));
+  assert.equal(clickLogs.length, 1);
+  assert.deepEqual(clickLogs[0].argv.slice(expectedPrefix.length), ['click', 'button.ashby-application-form-submit-button']);
 
   assert.throws(
-    () => browser.checkSubmit(),
+    () => browser.fill('[id="_systemfield_name"]', 'Ada'),
     (err) => err instanceof FormStop && err.kind === 'refused',
   );
-  assert.throws(
-    () => browser.submit(),
-    (err) => err instanceof FormStop && err.kind === 'refused',
-  );
-  const logs = existsSync(logPath) ? readFileSync(logPath, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line)) : [];
-  assert.equal(logs.some((entry) => entry.argv.includes('click')), false);
 });
