@@ -5,14 +5,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { prepareApply } from '../scripts/lib/apply.mjs';
-import { closeFormWindow, fillApply, reviewApply } from '../scripts/lib/apply-run.mjs';
+import { beginSubmit, issueToken, prepareApply } from '../scripts/lib/apply.mjs';
+import { closeFormWindow, fillApply, resultApply, reviewApply, sendApply } from '../scripts/lib/apply-run.mjs';
 import { FORM_PROFILE_DIR } from '../scripts/lib/form-browser.mjs';
-import { validateSnapshot } from '../scripts/lib/form-page.mjs';
+import { FormStop, validateSnapshot } from '../scripts/lib/form-page.mjs';
 import { parseGreenhouseForm, parseLeverForm } from '../scripts/lib/forms.mjs';
 import { answerQuestion, loadForm, saveForm } from '../scripts/lib/questions.mjs';
 import { disableApply, enableApply, setApplicant, upsertProfile } from '../scripts/lib/settings.mjs';
-import { UserError, acquireApplyLock, initHome, readApplyLock, readOptionalDocument, updateDocument } from '../scripts/lib/store.mjs';
+import { UserError, acquireApplyLock, initHome, readApplyLock, readDocument, readOptionalDocument, updateDocument } from '../scripts/lib/store.mjs';
 
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
 const greenhouseRaw = readFileSync(new URL('./fixtures/greenhouse-questions.json', import.meta.url), 'utf8');
@@ -20,7 +20,7 @@ const leverHtml = readFileSync(new URL('./fixtures/lever-apply.html', import.met
 const NOW = '2026-12-01T10:00:00.000Z';
 const TZ = 'Asia/Ho_Chi_Minh';
 const PDF_BYTES = Buffer.from('%PDF-1.4\n1 0 obj << /Type /Pages /Count 1 /Kids [2 0 R] >> endobj\n2 0 obj << /Type /Page >> endobj\n%%EOF\n', 'latin1');
-const FAST_LIMITS = { formReadyMs: 50, resumeMs: { greenhouse: 50, lever: 50 }, pollMs: 1, settleMs: 1, passes: 3 };
+const FAST_LIMITS = { formReadyMs: 50, resumeMs: { greenhouse: 50, lever: 50 }, pollMs: 1, settleMs: 1, passes: 3, confirmMs: 5, resultMs: 5, strikes: 3 };
 
 function makeHome(t) {
   const dir = mkdtempSync(join(tmpdir(), 'cv-apply-run-'));
@@ -379,11 +379,15 @@ function matchSelector(control, selector) {
 function createFakeBrowserHarness(home, plan, savedForm, hooks = {}) {
   const state = buildStateFromPlan(home, plan, savedForm);
   const log = [];
+  const factoryCalls = [];
   let openComboKey = null;
   let leverReadAfterUpload = 0;
 
-  function factory({ page }) {
+  function factory(opts) {
+    const { page } = opts;
+    factoryCalls.push(opts);
     const profileDir = join(home, FORM_PROFILE_DIR);
+    let clicked = false;
     return {
       resetProfile() {
         log.push({ op: 'resetProfile' });
@@ -487,6 +491,20 @@ function createFakeBrowserHarness(home, plan, savedForm, hooks = {}) {
         if (target) target.files = [plan.pdf.name];
         if (hooks.onUpload) hooks.onUpload(state);
       },
+      checkSubmit() {
+        log.push({ op: 'checkSubmit' });
+        if (hooks.refuseCheckSubmit) throw new FormStop('refused', 'refused');
+      },
+      submit() {
+        log.push({ op: 'submit' });
+        if (hooks.refuseSubmit) throw new FormStop('refused', 'refused');
+        clicked = true;
+        hooks.onSubmit?.(state);
+        if (hooks.submitThrows) throw new Error('click timed out');
+      },
+      wasClicked() {
+        return clicked;
+      },
       screenshot(path) {
         log.push({ op: 'screenshot', path });
         writeFileSync(path, 'PNG', { mode: 0o600 });
@@ -497,10 +515,10 @@ function createFakeBrowserHarness(home, plan, savedForm, hooks = {}) {
     };
   }
 
-  return { state, log, factory };
+  return { state, log, factoryCalls, factory };
 }
 
-test('fillApply fills a Greenhouse form to review without tokens or submit calls', (t) => {
+test('fillApply fills a Greenhouse form to review with one send token and no submit call', (t) => {
   const { home, jobId, form } = setupGreenhouse(t);
   const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
   const harness = createFakeBrowserHarness(home, plan, form);
@@ -509,6 +527,8 @@ test('fillApply fills a Greenhouse form to review without tokens or submit calls
   assert.equal(result.outcome, 'review');
   assert.equal(result.step, 'fill');
   assert.match(result.screenSha256, /^[0-9a-f]{64}$/);
+  assert.match(result.sendToken, /^[0-9a-f]{64}$/);
+  assert.equal(result.sendTokenExpiresAt, '2026-12-01T10:15:00.000Z');
   assert.equal(result.window, 'open');
   assert.match(result.note, /Nothing has been sent/);
   assert.equal(result.fields.find((r) => r.fieldKey === 'first_name').onScreen, 'Jane');
@@ -519,6 +539,8 @@ test('fillApply fills a Greenhouse form to review without tokens or submit calls
   assert.equal(ops[0], 'resetProfile');
   assert.equal(ops[1], 'open');
   assert.ok(ops.indexOf('upload') < ops.indexOf('fill'));
+  assert.ok(ops.includes('checkSubmit'));
+  assert.equal(ops.includes('submit'), false);
   assert.equal(harness.log.some((e) => /submit/i.test(e.selector || '')), false);
 
   const shotPath = join(home, result.screenshot);
@@ -526,7 +548,7 @@ test('fillApply fills a Greenhouse form to review without tokens or submit calls
   assert.equal(statSync(shotPath).mode & 0o777, 0o600);
   assert.equal(readApplyLock(home, NOW)?.jobId, jobId);
   const pending = readOptionalDocument(home, 'pending');
-  assert.deepEqual(pending.tokens, []);
+  assert.equal(pending.tokens.length, 1);
   assert.deepEqual(pending.pending, []);
 });
 
@@ -687,7 +709,7 @@ test('captcha check keeps window and lock open, and reviewApply finishes without
   assert.equal(reviewed.step, 'review');
   assert.equal(statSync(formPath).mtimeMs, mtimeBefore);
   const reviewOps = harness.log.slice(logLenBefore).map((e) => e.op);
-  assert.deepEqual(reviewOps, ['read', 'screenshot']);
+  assert.deepEqual(reviewOps, ['read', 'checkSubmit', 'screenshot']);
 });
 
 test('reviewApply requires lock and fillApply refuses when lock is held for another job', (t) => {
@@ -900,4 +922,327 @@ process.stdout.write(JSON.stringify({ success: true, data: { ok: true } }) + '\\
   assert.equal(JSON.parse(secondAbort.stdout).windowClosed, false);
   const countAfterSecondAbort = readFileSync(logPath, 'utf8').trim().split('\n').length;
   assert.equal(countAfterSecondAbort, countBeforeSecondAbort);
+});
+
+test('sendApply confirms Greenhouse submission, records application and cleans up window and lock', (t) => {
+  const { home, jobId, form } = setupGreenhouse(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const harness = createFakeBrowserHarness(home, plan, form, {
+    onSubmit(state) {
+      state.url = 'https://job-boards.greenhouse.io/examplecorp/jobs/4012345/confirmation';
+      state.form = { found: false, id: '' };
+      state.headings = ['Thank you for applying to Example Corp!'];
+    },
+  });
+
+  const filled = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  const sent = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(sent.outcome, 'sent');
+  assert.equal(sent.step, 'send');
+  assert.equal(sent.confirmation, 'Thank you for applying to Example Corp!');
+  assert.equal(sent.window, 'closed');
+  assert.ok(sent.mcpPayload);
+
+  const ops = harness.log.map((e) => e.op);
+  const submitIdx = ops.indexOf('submit');
+  assert.equal(ops.filter((op) => op === 'submit').length, 1);
+  assert.ok(ops.indexOf('close', submitIdx) > submitIdx);
+  assert.ok(ops.indexOf('removeProfile', submitIdx) > submitIdx);
+
+  assert.equal(readApplyLock(home, NOW), null);
+  assert.deepEqual(readOptionalDocument(home, 'pending').pending, []);
+  const app = readDocument(home, 'applications').applications.find((item) => item.jobId === jobId);
+  assert.ok(app);
+  assert.equal(app.mode, 'assisted');
+
+  const subDir = join(home, 'submissions', 'greenhouse_4012345');
+  assert.equal(existsSync(join(subDir, 'confirmation.png')), true);
+  assert.equal(existsSync(join(subDir, 'confirmation.txt')), true);
+  assert.equal(statSync(join(subDir, 'confirmation.png')).mode & 0o777, 0o600);
+  assert.equal(statSync(join(subDir, 'confirmation.txt')).mode & 0o777, 0o600);
+});
+
+test('sendApply confirms Lever submission', (t) => {
+  const { home, jobId, form } = setupLever(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const thanksUrl = plan.form.formUrl.replace(/\/apply$/, '/thanks');
+  const harness = createFakeBrowserHarness(home, plan, form, {
+    leverFinishAt: 2,
+    onUpload(state) {
+      state.resume.working = true;
+    },
+    onSubmit(state) {
+      state.url = thanksUrl;
+      state.form = { found: false, id: '' };
+      state.confirmation = { success: true, text: 'Application submitted!' };
+    },
+  });
+
+  const filled = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  const sent = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(sent.outcome, 'sent');
+  assert.equal(sent.confirmation, 'Application submitted!');
+});
+
+test('sendApply stops as mismatch when a field changes on screen after review', (t) => {
+  const { home, jobId, form } = setupGreenhouse(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const harness = createFakeBrowserHarness(home, plan, form);
+
+  const filled = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  harness.state.controls.find((c) => c.id === 'first_name').value = 'Changed';
+
+  const res = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(res.outcome, 'stopped');
+  assert.equal(res.kind, 'mismatch');
+  assert.equal(harness.log.some((e) => e.op === 'submit'), false);
+  assert.equal(readApplyLock(home, NOW), null);
+  const pending = readOptionalDocument(home, 'pending');
+  assert.deepEqual(pending.pending, []);
+  assert.equal(pending.tokens[0].usedAt, null);
+});
+
+test('sendApply rejects invalid, unknown, reused or expired tokens before clicking submit', (t) => {
+  const { home, jobId, form } = setupGreenhouse(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const harness = createFakeBrowserHarness(home, plan, form);
+
+  const filled = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+
+  let factoryCalls = 0;
+  assert.throws(
+    () => sendApply(home, jobId, { browserFactory: () => { factoryCalls += 1; return {}; }, token: 'not-hex', now: NOW, timeZone: TZ, limits: FAST_LIMITS }),
+    (err) => err instanceof UserError && /--token/.test(err.message),
+  );
+  assert.equal(factoryCalls, 0);
+
+  assert.throws(
+    () => sendApply(home, jobId, { browserFactory: harness.factory, token: 'a'.repeat(64), now: NOW, timeZone: TZ, limits: FAST_LIMITS }),
+    (err) => err instanceof UserError,
+  );
+  assert.equal(readApplyLock(home, NOW)?.jobId, jobId);
+  assert.equal(harness.log.some((e) => e.op === 'submit'), false);
+
+  const unconfirmed = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(unconfirmed.outcome, 'unconfirmed');
+  assert.equal(harness.log.filter((e) => e.op === 'submit').length, 1);
+
+  assert.throws(
+    () => sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, now: NOW, timeZone: TZ, limits: FAST_LIMITS }),
+    (err) => err instanceof UserError,
+  );
+  assert.equal(harness.log.filter((e) => e.op === 'submit').length, 1);
+
+  const { home: home2, jobId: jobId2, form: form2 } = setupGreenhouse(t);
+  const plan2 = prepareApply(home2, jobId2, { now: NOW, timeZone: TZ });
+  const harness2 = createFakeBrowserHarness(home2, plan2, form2);
+  const filled2 = fillApply(home2, jobId2, { browserFactory: harness2.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  const expiredAt = '2026-12-01T10:16:00.000Z';
+  assert.throws(
+    () => sendApply(home2, jobId2, { browserFactory: harness2.factory, token: filled2.sendToken, now: expiredAt, timeZone: TZ, limits: FAST_LIMITS }),
+    (err) => err instanceof UserError && /expired/.test(err.message),
+  );
+  assert.equal(harness2.log.some((e) => e.op === 'submit'), false);
+});
+
+test('sendApply hands over post-submit code check and resultApply completes after confirmation', (t) => {
+  const { home, jobId, form } = setupGreenhouse(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const harness = createFakeBrowserHarness(home, plan, form, {
+    onSubmit(state) {
+      state.headings = ['Enter the security code sent to your email'];
+    },
+  });
+
+  const filled = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  const waiting = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(waiting.outcome, 'waiting-for-user');
+  assert.equal(waiting.kind, 'code');
+  assert.equal(waiting.window, 'open');
+  assert.equal(readApplyLock(home, NOW)?.jobId, jobId);
+  assert.equal(readOptionalDocument(home, 'pending').pending.length, 1);
+  assert.equal(harness.log.some((e) => e.op === 'close'), false);
+
+  harness.state.url = 'https://job-boards.greenhouse.io/examplecorp/jobs/4012345/confirmation';
+  harness.state.form = { found: false, id: '' };
+  harness.state.headings = ['Thank you for applying to Example Corp!'];
+
+  const callsBefore = harness.factoryCalls.length;
+  const res = resultApply(home, jobId, { browserFactory: harness.factory, now: NOW, limits: FAST_LIMITS });
+  assert.equal(res.outcome, 'sent');
+  assert.equal(harness.factoryCalls[callsBefore].afterSubmit, true);
+});
+
+test('sendApply hands over post-submit captcha as waiting-for-user kind check', (t) => {
+  const { home, jobId, form } = setupGreenhouse(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const harness = createFakeBrowserHarness(home, plan, form, {
+    onSubmit(state) {
+      state.iframes.push({ host: 'www.google.com', path: '/recaptcha/api2/bframe', width: 400, height: 580, visible: true });
+    },
+  });
+
+  const filled = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  const res = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(res.outcome, 'waiting-for-user');
+  assert.equal(res.kind, 'check');
+});
+
+test('body text mentioning security code alone does not trigger waiting-for-user', (t) => {
+  const { home, jobId, form } = setupGreenhouse(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const harness = createFakeBrowserHarness(home, plan, form, {
+    onSubmit(state) {
+      state.text = 'This job requires working on security code systems.';
+    },
+  });
+
+  const filled = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  const res = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(res.outcome, 'unconfirmed');
+});
+
+test('unconfirmed submit keeps window, lock, pending and zero failed-submit streak, and blocks re-fill', (t) => {
+  const { home, jobId, form } = setupGreenhouse(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const harness = createFakeBrowserHarness(home, plan, form);
+
+  const filled = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  const res = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(res.outcome, 'unconfirmed');
+  assert.equal(res.window, 'open');
+  assert.equal(readApplyLock(home, NOW)?.jobId, jobId);
+  const pendingDoc = readOptionalDocument(home, 'pending');
+  assert.equal(pendingDoc.pending.length, 1);
+  assert.equal(pendingDoc.limits?.streaks?.failedSubmits ?? 0, 0);
+
+  assert.throws(
+    () => fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS }),
+    (err) => err instanceof UserError && /pending submit/.test(err.message),
+  );
+  assert.throws(
+    () => reviewApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ }),
+    (err) => err instanceof UserError && /pending submit/.test(err.message),
+  );
+});
+
+test('submit guard refusal inside submit removes pending, closes window and releases lock', (t) => {
+  const { home, jobId, form } = setupGreenhouse(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const harness = createFakeBrowserHarness(home, plan, form, { refuseSubmit: true });
+
+  const filled = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  const res = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(res.outcome, 'stopped');
+  assert.equal(res.kind, 'refused');
+  assert.deepEqual(readOptionalDocument(home, 'pending').pending, []);
+  assert.equal(readApplyLock(home, NOW), null);
+});
+
+test('submit call throwing after click still polls and confirms', (t) => {
+  const { home, jobId, form } = setupGreenhouse(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const harness = createFakeBrowserHarness(home, plan, form, {
+    submitThrows: true,
+    onSubmit(state) {
+      state.url = 'https://job-boards.greenhouse.io/examplecorp/jobs/4012345/confirmation';
+      state.form = { found: false, id: '' };
+      state.headings = ['Thank you for applying to Example Corp!'];
+    },
+  });
+
+  const filled = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  const res = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(res.outcome, 'sent');
+});
+
+test('transient post-submit alert followed by confirmation resolves to sent', (t) => {
+  const { home, jobId, form } = setupGreenhouse(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  let readsAfterSubmit = 0;
+  let submitted = false;
+  const harness = createFakeBrowserHarness(home, plan, form, {
+    onSubmit(state) {
+      submitted = true;
+      state.alerts = ['Submitting'];
+    },
+    onRead(state) {
+      if (!submitted) return;
+      readsAfterSubmit += 1;
+      if (readsAfterSubmit >= 2) {
+        state.alerts = [];
+        state.url = 'https://job-boards.greenhouse.io/examplecorp/jobs/4012345/confirmation';
+        state.form = { found: false, id: '' };
+        state.headings = ['Thank you for applying to Example Corp!'];
+      }
+    },
+  });
+
+  const filled = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  const res = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(res.outcome, 'sent');
+});
+
+test('leaving job pages after submit returns unconfirmed with kind left', (t) => {
+  const { home, jobId, form } = setupGreenhouse(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const harness = createFakeBrowserHarness(home, plan, form, {
+    onSubmit(state) {
+      state.url = 'https://careers.example.com/thank-you';
+    },
+  });
+
+  const filled = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  const res = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(res.outcome, 'unconfirmed');
+  assert.equal(res.kind, 'left');
+});
+
+test('resultApply rejects missing pending record and another job holding lock', (t) => {
+  const { home, jobId } = setupGreenhouse(t);
+  assert.throws(
+    () => resultApply(home, jobId, { browserFactory: () => ({}), now: NOW }),
+    (err) => err instanceof UserError && /No submitted application/.test(err.message),
+  );
+
+  updateDocument(home, 'pending', (doc) => {
+    doc.pending.push({ jobId, source: 'greenhouse' });
+  });
+  acquireApplyLock(home, 'lever:11111111-1111-1111-1111-111111111111', NOW);
+  assert.throws(
+    () => resultApply(home, jobId, { browserFactory: () => ({}), now: NOW }),
+    (err) => err instanceof UserError && /in progress/.test(err.message),
+  );
+});
+
+test('CLI apply send, result and pending remove handle tokens and locks', (t) => {
+  const { home, jobId } = setupGreenhouse(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+
+  const missingToken = runCli(home, ['apply', 'send', jobId]);
+  assert.equal(missingToken.status, 2);
+
+  const noPendingResult = runCli(home, ['apply', 'result', jobId]);
+  assert.equal(noPendingResult.status, 2);
+
+  const liveNow = new Date().toISOString();
+  acquireApplyLock(home, jobId, liveNow);
+  const issued = issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: 'b'.repeat(64), now: liveNow });
+  beginSubmit(home, { jobId, token: issued.token, planSha256: plan.planSha256, screenSha256: 'b'.repeat(64), now: liveNow, timeZone: TZ });
+  assert.equal(readApplyLock(home)?.jobId, jobId);
+
+  const refused = runCli(home, ['apply', 'pending', 'remove', jobId]);
+  assert.equal(refused.status, 2);
+  assert.match(JSON.parse(refused.stderr).error, /in progress/);
+  assert.equal(readOptionalDocument(home, 'pending').pending.length, 1);
+
+  const aborted = runCli(home, ['apply', 'abort', jobId]);
+  assert.equal(aborted.status, 0, aborted.stderr);
+  assert.equal(readApplyLock(home), null);
+  assert.equal(readOptionalDocument(home, 'pending').pending.length, 1);
+
+  const removed = runCli(home, ['apply', 'pending', 'remove', jobId]);
+  assert.equal(removed.status, 0, removed.stderr);
+  assert.equal(JSON.parse(removed.stdout).removed, true);
+  assert.deepEqual(readOptionalDocument(home, 'pending').pending, []);
 });

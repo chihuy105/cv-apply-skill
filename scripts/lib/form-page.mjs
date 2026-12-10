@@ -52,6 +52,8 @@ export function formPage(job) {
   let url;
   let resumeSelector;
   let expectedPath;
+  let submitSelector;
+  let confirmationPath;
   const source = job.source;
   if (source === 'greenhouse') {
     if (typeof job.sourceId === 'string' && job.sourceId.startsWith('eu-')) {
@@ -67,35 +69,51 @@ export function formPage(job) {
     expectedPath = `/${board}/jobs/${job.sourceId}`;
     url = `https://job-boards.greenhouse.io${expectedPath}`;
     resumeSelector = '[id="resume"]';
+    submitSelector = 'form#application-form button[type="submit"]';
+    confirmationPath = `${expectedPath}/confirmation`;
   } else if (source === 'lever') {
     const target = formTarget(job);
     url = target.url;
     resumeSelector = '[name="resume"]';
     expectedPath = new URL(url).pathname.toLowerCase().replace(/\/+$/, '');
+    submitSelector = 'form#application-form #btn-submit, form#application-form .template-btn-submit';
+    confirmationPath = expectedPath.replace(/\/apply$/, '/thanks');
   } else {
     throw new UserError('cv-apply fills only Greenhouse and Lever forms.');
   }
+
+  const verdict = (rawUrl, allowedPaths, leftText) => {
+    let parsed;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      return `${leftText} (now on an unknown address).`;
+    }
+    const pathname = parsed.pathname.toLowerCase().replace(/\/+$/, '');
+    const allowed = FORM_HOSTS[source].includes(parsed.hostname);
+    if (parsed.protocol !== 'https:' || parsed.username !== '' || parsed.password !== '' || parsed.port !== '' || !allowed || !allowedPaths.includes(pathname)) {
+      return `${leftText} (now on ${hostLabel(rawUrl)}).`;
+    }
+    return null;
+  };
 
   return {
     source,
     url,
     resumeSelector,
+    submitSelector,
+    formPath: expectedPath,
+    confirmationPath,
     check(rawUrl) {
-      let parsed;
-      try {
-        parsed = new URL(rawUrl);
-      } catch {
-        return "The window left the job's form page (now on an unknown address).";
-      }
-      const pathname = parsed.pathname.toLowerCase().replace(/\/+$/, '');
-      const allowed = FORM_HOSTS[source].includes(parsed.hostname);
-      if (parsed.protocol !== 'https:' || parsed.username !== '' || parsed.password !== '' || parsed.port !== '' || !allowed || pathname !== expectedPath) {
-        return `The window left the job's form page (now on ${hostLabel(rawUrl)}).`;
-      }
-      return null;
+      return verdict(rawUrl, [expectedPath], "The window left the job's form page");
+    },
+    checkSubmitted(rawUrl) {
+      return verdict(rawUrl, [expectedPath, confirmationPath], "After the submit the window left the job's own pages");
     },
   };
 }
+
+const SUBMIT_TEXT = /\b(?:submit|apply|send)\b/i;
 
 export function guardVerdict(info, action, { text = '' } = {}) {
   if (!info || info.count !== 1) {
@@ -105,6 +123,13 @@ export function guardVerdict(info, action, { text = '' } = {}) {
   const textFields = [info.id, info.name, info.ariaLabel, info.label, info.text].join(' ');
   if (info.type === 'password' || /one-time-code|current-password|new-password/.test(autocomplete) || SENSITIVE_TEXT.test(textFields)) {
     return 'cv-apply never types into or clicks a sign-in, password or verification field.';
+  }
+  if (action === 'submit') {
+    const isButton = info.tag === 'button' || (info.tag === 'input' && (info.type === 'submit' || info.type === 'button'));
+    if (!isButton || info.submitLike !== true) return "cv-apply refused to submit: the target is not the form's submit button.";
+    if (info.visible !== true || info.disabled === true) return 'cv-apply refused to submit: the submit button is hidden or disabled.';
+    if (!SUBMIT_TEXT.test(String(info.text ?? ''))) return 'cv-apply refused to submit: the button does not say submit, apply or send.';
+    return null;
   }
   if (action === 'click') {
     if (info.reactSelectPart === true && info.submitLike !== true) return null;
@@ -154,6 +179,7 @@ export function validateSnapshot(raw) {
   const form = objOf(doc.form);
   const submit = objOf(doc.submit);
   const resume = objOf(doc.resume);
+  const confirmation = objOf(doc.confirmation);
   const rawControls = Array.isArray(doc.controls) ? doc.controls.slice(0, 400) : [];
   const rawMenu = Array.isArray(doc.menuOptions) ? doc.menuOptions.slice(0, 500) : [];
   const rawIframes = Array.isArray(doc.iframes) ? doc.iframes.slice(0, 50) : [];
@@ -218,6 +244,13 @@ export function validateSnapshot(raw) {
       success: resume.success === true,
       failure: resume.failure === true,
     },
+    headings: stringList(doc.headings, 10, 300),
+    dialogs: stringList(doc.dialogs, 5, 1000),
+    codeInputs: Number.isSafeInteger(doc.codeInputs) && doc.codeInputs > 0 ? doc.codeInputs : 0,
+    confirmation: {
+      success: confirmation.success === true,
+      text: clip(confirmation.text, 300),
+    },
   };
 }
 
@@ -226,6 +259,16 @@ function matchRegion(text, match) {
   const start = Math.max(0, match.index - 60);
   const end = Math.min(text.length, match.index + match[0].length + 140);
   return cleanText(text.slice(start, end)).slice(0, 300);
+}
+
+function visibleChallenge(snapshot, { anchor = false } = {}) {
+  return snapshot.iframes.some((frame) => {
+    if (!frame.visible || frame.width * frame.height < 10000) return false;
+    if (hostMatches(frame.host, 'hcaptcha.com') || frame.host === 'challenges.cloudflare.com') return true;
+    const isGoogleRecaptchaHost = hostMatches(frame.host, 'google.com') || hostMatches(frame.host, 'recaptcha.net') || hostMatches(frame.host, 'gstatic.com');
+    if (!isGoogleRecaptchaHost || !frame.path.includes('/recaptcha/')) return false;
+    return frame.path.includes('bframe') || (anchor && frame.path.includes('anchor'));
+  });
 }
 
 export function pageStop(snapshot, page) {
@@ -246,12 +289,7 @@ export function pageStop(snapshot, page) {
       pageText: '',
     };
   }
-  const challenge = snapshot.iframes.find((frame) => {
-    if (!frame.visible || frame.width * frame.height < 10000) return false;
-    if (hostMatches(frame.host, 'hcaptcha.com') || frame.host === 'challenges.cloudflare.com') return true;
-    const isGoogleRecaptchaHost = hostMatches(frame.host, 'google.com') || hostMatches(frame.host, 'recaptcha.net') || hostMatches(frame.host, 'gstatic.com');
-    return isGoogleRecaptchaHost && frame.path.includes('/recaptcha/') && frame.path.includes('bframe');
-  });
+  const challenge = visibleChallenge(snapshot);
   if (challenge) {
     return {
       kind: 'check',
@@ -283,6 +321,54 @@ export function pageStop(snapshot, page) {
     };
   }
   return null;
+}
+
+export const CODE_TEXT = /\bsecurity code\b|\bverification code\b|\bone[\s-]?time (?:code|password|passcode)\b|\bcode (?:has been |was )?sent to\b|\benter the (?:\d+[\s-]character )?code\b/i;
+export const CONFIRMED_TEXT = {
+  greenhouse: /\bthank you for applying\b|\bapplication (?:has been |was )?(?:received|submitted)\b/i,
+  lever: /\bapplication submitted\b/i,
+};
+
+export function submitOutcome(snapshot, page) {
+  const left = page.checkSubmitted(snapshot.url);
+  if (left !== null) {
+    return { kind: 'left', reason: left, text: '' };
+  }
+  let pathname = '';
+  try {
+    pathname = new URL(snapshot.url).pathname.toLowerCase().replace(/\/+$/, '');
+  } catch {
+    pathname = '';
+  }
+  if (pathname === page.confirmationPath) {
+    const pattern = CONFIRMED_TEXT[page.source];
+    const marker = page.source === 'lever'
+      ? (snapshot.confirmation.success && pattern.test(snapshot.confirmation.text) ? snapshot.confirmation.text : '')
+      : snapshot.headings.find((heading) => pattern.test(heading)) ?? '';
+    if (marker) {
+      return { kind: 'confirmed', reason: 'The site shows its application confirmation.', text: marker };
+    }
+  }
+  if (visibleChallenge(snapshot, { anchor: true })) {
+    return {
+      kind: 'check',
+      reason: 'After the submit the site shows a human check; the user must clear it in the open window. cv-apply never tries to get past it.',
+      text: '',
+    };
+  }
+  const codeField = snapshot.codeInputs > 0 || snapshot.sensitiveInputs > 0;
+  const codeText = [...snapshot.headings, ...snapshot.alerts, ...snapshot.dialogs].some((text) => CODE_TEXT.test(text));
+  if (codeField || codeText) {
+    return {
+      kind: 'code',
+      reason: 'After the submit the site asks for a code, for example one sent by email; the user must enter it in the open window. cv-apply never types it.',
+      text: '',
+    };
+  }
+  if (pathname === page.formPath && snapshot.alerts.length > 0) {
+    return { kind: 'error', reason: 'The form shows an error message after the submit.', text: snapshot.alerts.join(' | ').slice(0, 300) };
+  }
+  return { kind: 'waiting', reason: 'The site has not confirmed the application yet.', text: '' };
 }
 
 export function cssAttr(value) {

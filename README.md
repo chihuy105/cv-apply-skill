@@ -1,6 +1,6 @@
 # cv-apply
 
-A skill for Claude, Codex and Antigravity that finds LinkedIn jobs for your [CVBuilderKit](https://cvbuilderkit.com) CVs, matches jobs to your CVs by tags, creates tailored CV copies for other job categories, shortlists jobs, tracks your applied jobs on CVBuilderKit, and fills a picked Greenhouse or Lever job's application form for you to check.
+A skill for Claude, Codex and Antigravity that finds LinkedIn jobs for your [CVBuilderKit](https://cvbuilderkit.com) CVs, matches jobs to your CVs by tags, creates tailored CV copies for other job categories, shortlists jobs, tracks your applied jobs on CVBuilderKit, and fills and sends a Greenhouse or Lever job application for you after you type send.
 You talk to it in plain words; you never need to type a terminal command.
 
 > **Warning: your LinkedIn account can be banned.**
@@ -42,12 +42,12 @@ Check "Before you start" first; the three sections after it walk through each ap
 - You can also list companies whose public Greenhouse, Lever or Ashby job board each run checks; jobs whose title has one of your keywords are kept.
 - cv-apply now saves the descriptions of company-board jobs that match your search profiles on your computer, never sends them to CVBuilderKit, and the AI model in your chat reads them when it matches a job to a CV or writes a tailored copy.
 - Paste a job link or a job description and cv-apply adds that one job to the same local list; cv-apply never opens the link in a browser, and for a Greenhouse, Lever or Ashby job on a company board you listed it also reads the job's description from the board's public job API.
-- Turn on applying for Greenhouse or Lever (every job site is off by default) and confirm your contact details once, and cv-apply fills a picked job's application form in its own visible browser window, with a fresh empty browser profile, and stops on the filled form for you to check. It checks first that the job is within your daily limit (0 by default, at most 10 a day), that you have not applied to that company in the last 30 days or to that job before, and that the company is not on your blocklist. cv-apply does not apply on LinkedIn.
+- Turn on applying for Greenhouse or Lever (every job site is off by default) and confirm your contact details once, and cv-apply fills a picked job's application form in its own visible browser window, with a fresh empty browser profile, stops on the filled form for you to check, and sends it only after you type send; when the site asks for an emailed code or a human check after the send, you finish it yourself in that window. It checks first that the job is within your daily limit (0 by default, at most 10 a day), that you have not applied to that company in the last 30 days or to that job before, and that the company is not on your blocklist. cv-apply does not apply on LinkedIn.
 - Tell cv-apply when you applied to a job, or ask to see or update your applied jobs (status `applied`, `interviewing`, `offer`, `rejected` or `withdrawn`, plus notes); applied jobs sync to your [CVBuilderKit applied-jobs dashboard](https://cvbuilderkit.com/applications) (permanent deletion is on the website).
 - Discovered jobs, search profiles, saved descriptions and browser state stay strictly local in `~/.cv-apply`; only jobs you mark applied and finished tailored CVs sync to CVBuilderKit, with a local mirror in `~/.cv-apply/applications.json` for deduplication and offline fallback.
 
-This release ships setup with CV onboarding and tailored CV copies, status, job discovery (including opt-in ITviec and TopDev searches), tag-based CV matching and job shortlisting, adding jobs by hand, applied-job tracking synced to CVBuilderKit, and filling Greenhouse and Lever application forms for you to check.
-cv-apply does not apply on LinkedIn, Ashby, ITviec or TopDev.
+This release ships setup with CV onboarding and tailored CV copies, status, job discovery (including opt-in ITviec and TopDev searches), tag-based CV matching and job shortlisting, adding jobs by hand, applied-job tracking synced to CVBuilderKit, and filling and sending Greenhouse and Lever applications after you type send.
+cv-apply does not apply on LinkedIn, Ashby, ITviec or TopDev, and never sends an application without your send.
 
 ## Before you start
 
