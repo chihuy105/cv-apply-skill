@@ -152,6 +152,8 @@ export const READ_SCRIPT = String.raw`(() => {
   const sensitiveInputs = Array.from(document.querySelectorAll('input')).filter((node) => shown(node) && (node.type === 'password' || /one-time-code|current-password|new-password/.test(node.getAttribute('autocomplete') || ''))).length;
   const button = form ? form.querySelector('#btn-submit, .template-btn-submit') || form.querySelector('button[type="submit"], input[type="submit"]') : null;
   const state = (selector) => shown(document.querySelector(selector));
+  const resumeGroup = document.querySelector('[aria-labelledby="upload-label-resume"]');
+  const presigned = performance.getEntriesByType('resource').find((entry) => entry.name.includes('/uncacheable_attributes/presigned_fields') && entry.responseEnd > 0);
   const headings = Array.from(document.querySelectorAll('h1, h2, h3')).filter(shown).slice(0, 10).map((node) => clip(node.innerText, 300)).filter(Boolean);
   const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"]')).filter(shown).slice(0, 5).map((node) => clip(node.innerText, 1000)).filter(Boolean);
   const codeField = /security[\s_-]?code|verification[\s_-]?code|one[\s_-]?time|\botp\b|security-input|passcode/i;
@@ -171,7 +173,7 @@ export const READ_SCRIPT = String.raw`(() => {
     alerts,
     sensitiveInputs,
     submit: { present: Boolean(button), visible: shown(button), disabled: Boolean(button && (button.disabled || button.getAttribute('aria-disabled') === 'true')), text: button ? clip(button.innerText || button.value, 200) : '' },
-    resume: { working: state('.resume-upload-working'), success: state('.resume-upload-success'), failure: state('.resume-upload-failure') },
+    resume: { working: state('.resume-upload-working'), success: state('.resume-upload-success'), failure: state('.resume-upload-failure'), group: Boolean(resumeGroup), fieldText: clip(resumeGroup ? resumeGroup.innerText : '', 1000), uploaderReady: Boolean(presigned) && performance.now() - presigned.responseEnd >= 250 },
     headings,
     dialogs,
     codeInputs,
