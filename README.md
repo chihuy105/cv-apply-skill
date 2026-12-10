@@ -46,7 +46,7 @@ Check "Before you start" first; the three sections after it walk through each ap
 - Tell cv-apply when you applied to a job, or ask to see or update your applied jobs (status `applied`, `interviewing`, `offer`, `rejected` or `withdrawn`, plus notes); applied jobs sync to your [CVBuilderKit applied-jobs dashboard](https://cvbuilderkit.com/applications) (permanent deletion is on the website).
 - Discovered jobs, search profiles, saved descriptions and browser state stay strictly local in `~/.cv-apply`; only jobs you mark applied and finished tailored CVs sync to CVBuilderKit, with a local mirror in `~/.cv-apply/applications.json` for deduplication and offline fallback.
 
-This release ships setup with CV onboarding and tailored CV copies, status, job discovery (including opt-in ITviec and TopDev searches), tag-based CV matching and job shortlisting, adding jobs by hand, applied-job tracking synced to CVBuilderKit, and filling and sending Greenhouse and Lever applications after you type send, or unattended once you turn that on.
+This release ships setup with CV onboarding and tailored CV copies, status, job discovery (including opt-in ITviec and TopDev searches), tag-based CV matching and job shortlisting, adding jobs by hand, applied-job tracking synced to CVBuilderKit, and filling and sending Greenhouse, Lever and Ashby applications after you type send, or Greenhouse and Lever ones unattended once you turn that on.
 cv-apply does not apply on LinkedIn, ITviec or TopDev, never sends an Ashby application without your send, and never sends any application without your send unless you turned unattended sending on.
 
 ## Before you start

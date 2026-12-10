@@ -234,7 +234,6 @@ export function validateSnapshot(raw) {
         autocomplete: clip(item.autocomplete, 300),
         required: item.required === true,
         visible: item.visible === true,
-        badge: item.badge === true,
         disabled: item.disabled === true,
         ariaHidden: item.ariaHidden === true,
         combobox: item.combobox === true,
@@ -308,7 +307,6 @@ export function validateSnapshot(raw) {
         text: clip(item.text, 1000),
         busy: item.busy === true,
         visible: item.visible === true,
-        badge: item.badge === true,
         survey: item.survey === true,
         section: clip(item.section, 300),
       };
