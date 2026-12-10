@@ -80,7 +80,7 @@ export function formTarget(job) {
     return { source: 'ashby', url: `${page}/application`, pageUrl: page };
   }
   const label = SOURCES[job.source]?.label ?? 'this site';
-  throw new UserError(`cv-apply can list application questions only for Greenhouse, Lever and Ashby jobs; the questions of ${label} jobs are known only on screen.`);
+  throw new UserError(`cv-apply can list application questions only for Greenhouse and Lever jobs and, read on screen, Ashby jobs; the questions of ${label} jobs are known only on screen.`);
 }
 
 function hostLabel(raw) {
