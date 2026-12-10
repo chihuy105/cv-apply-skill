@@ -98,8 +98,8 @@ export function formPage(job) {
     url = target.url;
     resumeSelector = '[id="_systemfield_resume"]';
     expectedPath = new URL(url).pathname.toLowerCase().replace(/\/+$/, '');
-    submitSelector = null;
-    confirmationPath = null;
+    submitSelector = 'button.ashby-application-form-submit-button';
+    confirmationPath = expectedPath;
   } else {
     throw new UserError('cv-apply fills only Greenhouse, Lever and Ashby forms.');
   }
@@ -117,7 +117,7 @@ export function formPage(job) {
       return verdict(rawUrl, [expectedPath], "The window left the job's form page");
     },
     checkSubmitted(rawUrl) {
-      return verdict(rawUrl, confirmationPath ? [expectedPath, confirmationPath] : [expectedPath], "After the submit the window left the job's own pages");
+      return verdict(rawUrl, [expectedPath, confirmationPath], "After the submit the window left the job's own pages");
     },
   };
 }
@@ -234,6 +234,7 @@ export function validateSnapshot(raw) {
         autocomplete: clip(item.autocomplete, 300),
         required: item.required === true,
         visible: item.visible === true,
+        badge: item.badge === true,
         disabled: item.disabled === true,
         ariaHidden: item.ariaHidden === true,
         combobox: item.combobox === true,
@@ -260,6 +261,7 @@ export function validateSnapshot(raw) {
         width: Number.isFinite(item.width) ? item.width : 0,
         height: Number.isFinite(item.height) ? item.height : 0,
         visible: item.visible === true,
+        badge: item.badge === true,
       };
     }),
     alerts: stringList(doc.alerts, 20, 300),
@@ -281,6 +283,9 @@ export function validateSnapshot(raw) {
     confirmation: {
       success: confirmation.success === true,
       text: clip(confirmation.text, 300),
+      failure: confirmation.failure === true,
+      failureText: clip(confirmation.failureText, 300),
+      formShown: confirmation.formShown === true,
     },
     fieldEntries: rawEntries.map((rawEntry) => {
       const item = objOf(rawEntry);
@@ -303,6 +308,7 @@ export function validateSnapshot(raw) {
         text: clip(item.text, 1000),
         busy: item.busy === true,
         visible: item.visible === true,
+        badge: item.badge === true,
         survey: item.survey === true,
         section: clip(item.section, 300),
       };
@@ -324,7 +330,7 @@ function visibleChallenge(snapshot, { anchor = false } = {}) {
     if (hostMatches(frame.host, 'hcaptcha.com') || frame.host === 'challenges.cloudflare.com') return true;
     const isGoogleRecaptchaHost = hostMatches(frame.host, 'google.com') || hostMatches(frame.host, 'recaptcha.net') || hostMatches(frame.host, 'gstatic.com');
     if (!isGoogleRecaptchaHost || !frame.path.includes('/recaptcha/')) return false;
-    return frame.path.includes('bframe') || (anchor && frame.path.includes('anchor'));
+    return frame.path.includes('bframe') || (anchor && !frame.badge && frame.path.includes('anchor'));
   });
 }
 
@@ -398,10 +404,15 @@ export function submitOutcome(snapshot, page) {
     pathname = '';
   }
   if (pathname === page.confirmationPath) {
-    const pattern = CONFIRMED_TEXT[page.source];
-    const marker = page.source === 'lever'
-      ? (snapshot.confirmation.success && pattern.test(snapshot.confirmation.text) ? snapshot.confirmation.text : '')
-      : snapshot.headings.find((heading) => pattern.test(heading)) ?? '';
+    const { confirmation } = snapshot;
+    let marker = '';
+    if (page.source === 'greenhouse') {
+      marker = snapshot.headings.find((heading) => CONFIRMED_TEXT.greenhouse.test(heading)) ?? '';
+    } else if (page.source === 'lever') {
+      marker = confirmation.success && CONFIRMED_TEXT.lever.test(confirmation.text) ? confirmation.text : '';
+    } else if (page.source === 'ashby') {
+      marker = confirmation.success && !confirmation.failure && !confirmation.formShown ? confirmation.text : '';
+    }
     if (marker) {
       return { kind: 'confirmed', reason: 'The site shows its application confirmation.', text: marker };
     }
@@ -412,6 +423,9 @@ export function submitOutcome(snapshot, page) {
       reason: 'After the submit the site shows a human check; the user must clear it in the open window. cv-apply never tries to get past it.',
       text: '',
     };
+  }
+  if (page.source === 'ashby' && snapshot.confirmation.failure) {
+    return { kind: 'error', reason: 'Ashby says it could not submit the application.', text: snapshot.confirmation.failureText };
   }
   const codeField = snapshot.codeInputs > 0 || snapshot.sensitiveInputs > 0;
   const codeText = [...snapshot.headings, ...snapshot.alerts, ...snapshot.dialogs].some((text) => CODE_TEXT.test(text));

@@ -1889,6 +1889,7 @@ function createAshbyFillHarness(home, entries, hooks = {}) {
             res.files = ['backend.pdf'];
           }
         }
+        hooks.onUpload?.(state);
       },
       checkSubmit() {
         log.push({ op: 'checkSubmit' });
@@ -1896,6 +1897,7 @@ function createAshbyFillHarness(home, entries, hooks = {}) {
       submit() {
         log.push({ op: 'submit' });
         clicked = true;
+        hooks.onSubmit?.(state);
       },
       wasClicked() {
         return clicked;
@@ -1913,15 +1915,14 @@ function createAshbyFillHarness(home, entries, hooks = {}) {
   return { state, log, factory };
 }
 
-test('fillApply fills an Ashby form to review without a send token and never checks or clicks submit', (t) => {
+test('fillApply fills an Ashby form, uploads the CV last and returns one send token', (t) => {
   const { home, jobId } = setupAshbyFill(t);
   const harness = createAshbyFillHarness(home, ashbyFillEntries());
 
   const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(result.outcome, 'review');
-  assert.equal(result.sendToken, undefined);
-  assert.equal(result.sendTokenExpiresAt, undefined);
-  assert.match(result.note, /does not send Ashby applications yet/);
+  assert.equal(typeof result.sendToken, 'string');
+  assert.ok(result.sendTokenExpiresAt);
 
   const row = (key) => result.fields.find((r) => r.fieldKey === key);
   assert.equal(row('_systemfield_name').onScreen, 'Jane Doe');
@@ -1935,16 +1936,24 @@ test('fillApply fills an Ashby form to review without a send token and never che
   assert.equal(ops[1], 'open');
   const uploadEntry = harness.log.find((e) => e.op === 'upload');
   assert.equal(uploadEntry.selector, '[id="_systemfield_resume"]');
-  assert.ok(ops.indexOf('upload') < ops.indexOf('fill'));
+  const uploadIdx = ops.indexOf('upload');
+  assert.ok(uploadIdx > 0);
+  for (const op of ['fill', 'press', 'pick', 'click']) {
+    const idx = ops.indexOf(op);
+    assert.ok(idx >= 0 && idx < uploadIdx, `${op} should appear before upload`);
+  }
+  const afterUpload = harness.log.slice(uploadIdx + 1);
+  assert.equal(afterUpload.some((e) => e.op === 'press' || e.op === 'pick' || e.op === 'click'), false);
   const pressEntry = harness.log.find((e) => e.op === 'press');
   assert.equal(pressEntry.label, 'No');
   assert.match(pressEntry.selector, /data-option="no"/);
   assert.ok(harness.log.some((e) => e.op === 'pick' && e.selector === '[data-field-path="q_age"] label[for="age-1"]'));
   assert.ok(harness.log.some((e) => e.op === 'click' && e.selector === '[id=":r3:"]'));
-  assert.equal(ops.includes('checkSubmit'), false);
+  assert.equal(ops.slice(0, uploadIdx).filter((op) => op === 'checkSubmit').length, 1);
+  assert.equal(afterUpload.filter((e) => e.op === 'checkSubmit').length, 1);
   assert.equal(ops.includes('submit'), false);
 
-  assert.equal((readOptionalDocument(home, 'pending').tokens ?? []).length, 0);
+  assert.equal((readOptionalDocument(home, 'pending').tokens ?? []).length, 1);
   const shotPath = join(home, result.screenshot);
   assert.equal(existsSync(shotPath), true);
   assert.equal(statSync(shotPath).mode & 0o777, 0o600);
@@ -1962,10 +1971,11 @@ test('an Ashby location with no single exact suggestion stops and lists the sugg
   assert.equal(result.kind, 'mismatch');
   assert.ok(result.pageText.includes('London, Ontario, Canada'));
   assert.equal(result.window, 'closed');
+  assert.equal(harness.log.some((e) => e.op === 'upload'), false);
   assert.equal(readApplyLock(home, NOW), null);
 });
 
-test('an Ashby resume that never shows stops with kind upload before filling', (t) => {
+test('an Ashby resume that never shows stops with kind upload after the questions were filled', (t) => {
   const { home, jobId } = setupAshbyFill(t);
   const harness = createAshbyFillHarness(home, ashbyFillEntries(), { noResumeText: true });
 
@@ -1973,7 +1983,9 @@ test('an Ashby resume that never shows stops with kind upload before filling', (
   assert.equal(result.outcome, 'stopped');
   assert.equal(result.kind, 'upload');
   assert.match(result.reason, /Ashby did not show the CV file/);
-  assert.equal(harness.log.some((e) => e.op === 'fill'), false);
+  const fillIdx = harness.log.findIndex((e) => e.op === 'fill');
+  const uploadIdx = harness.log.findIndex((e) => e.op === 'upload');
+  assert.ok(fillIdx >= 0 && fillIdx < uploadIdx);
 });
 
 test('an Ashby form with no field entries stops before uploading the CV', (t) => {
@@ -2029,10 +2041,44 @@ test('an unknown required Ashby question stops the fill and is saved for the use
   const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(result.outcome, 'stopped');
   assert.equal(result.kind, 'unplanned');
+  assert.equal(harness.log.some((e) => e.op === 'upload'), false);
   assert.ok(loadForm(home, jobId).fields.some((f) => f.fieldKey === 'q_new'));
 });
 
-test('reviewApply on an open Ashby form returns a review without a token', (t) => {
+test('an Ashby form error before the CV upload stops without uploading', (t) => {
+  const { home, jobId } = setupAshbyFill(t);
+  const harness = createAshbyFillHarness(home, ashbyFillEntries(), {
+    onRead(state) {
+      const loc = state.fieldEntries.find((e) => e.path === '_systemfield_location');
+      if (loc && loc.value === 'London, Greater London, England, United Kingdom' && state.alerts.length === 0) {
+        state.alerts.push('Something went wrong');
+      }
+    },
+  });
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'stopped');
+  assert.equal(result.kind, 'error');
+  assert.equal(harness.log.some((e) => e.op === 'upload'), false);
+});
+
+test('the Ashby refill after the CV upload restores a field the upload changed', (t) => {
+  const { home, jobId } = setupAshbyFill(t);
+  const harness = createAshbyFillHarness(home, ashbyFillEntries(), {
+    onUpload(state) {
+      const name = state.fieldEntries.find((e) => e.path === '_systemfield_name');
+      if (name) name.value = 'Parsed Name';
+    },
+  });
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'review');
+  assert.equal(result.fields.find((r) => r.fieldKey === '_systemfield_name').onScreen, 'Jane Doe');
+  const uploadIdx = harness.log.findIndex((e) => e.op === 'upload');
+  assert.ok(harness.log.slice(uploadIdx + 1).some((e) => e.op === 'fill' && e.selector === '[id="_systemfield_name"]'));
+});
+
+test('reviewApply on an open Ashby form returns a review with a new send token', (t) => {
   const { home, jobId } = setupAshbyFill(t);
   const harness = createAshbyFillHarness(home, ashbyFillEntries());
 
@@ -2043,31 +2089,64 @@ test('reviewApply on an open Ashby form returns a review without a token', (t) =
   const reviewed = reviewApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ });
   assert.equal(reviewed.outcome, 'review');
   assert.equal(reviewed.step, 'review');
-  assert.equal(reviewed.sendToken, undefined);
-  assert.equal(harness.log.slice(logLenBefore).some((e) => e.op === 'checkSubmit'), false);
+  assert.equal(typeof reviewed.sendToken, 'string');
+  assert.equal(harness.log.slice(logLenBefore).some((e) => e.op === 'checkSubmit'), true);
 });
 
-test('apply send refuses an Ashby job before the token, the plan or the browser', (t) => {
+test('sendApply confirms an Ashby submission on its success message', (t) => {
   const { home, jobId } = setupAshbyFill(t);
-  const harness = createAshbyFillHarness(home, ashbyFillEntries());
-  const filled = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
-  assert.equal(filled.outcome, 'review');
+  const harness = createAshbyFillHarness(home, ashbyFillEntries(), {
+    onSubmit(state) {
+      state.fieldEntries = [];
+      state.form = { found: false, id: '' };
+      state.confirmation = { success: true, text: 'Success Thanks for applying to Ashby.', failure: false, failureText: '', formShown: false };
+    },
+  });
 
-  let called = false;
-  const browserFactory = () => {
-    called = true;
-    return {};
-  };
-  assert.throws(
-    () => sendApply(home, jobId, { browserFactory, token: 'a'.repeat(64), now: NOW, timeZone: TZ }),
-    (err) => err instanceof UserError && /does not send Ashby applications yet/.test(err.message),
-  );
-  assert.throws(
-    () => sendApply(home, jobId, { browserFactory, token: undefined, now: NOW, timeZone: TZ }),
-    (err) => err instanceof UserError && /does not send Ashby applications yet/.test(err.message),
-  );
-  assert.equal(called, false);
-  assert.deepEqual(readOptionalDocument(home, 'pending').pending ?? [], []);
+  const filled = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  const sent = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(sent.outcome, 'sent');
+  assert.equal(sent.confirmation, 'Success Thanks for applying to Ashby.');
+  assert.equal(sent.window, 'closed');
+  assert.equal(harness.log.filter((e) => e.op === 'submit').length, 1);
+  assert.equal(readApplyLock(home, NOW), null);
+  assert.deepEqual(readOptionalDocument(home, 'pending').pending, []);
+  assert.ok(readDocument(home, 'applications').applications.some((item) => item.jobId === jobId));
+});
+
+test('an Ashby failure message after the click leaves the send unconfirmed', (t) => {
+  const { home, jobId } = setupAshbyFill(t);
+  const harness = createAshbyFillHarness(home, ashbyFillEntries(), {
+    onSubmit(state) {
+      state.confirmation = { success: false, text: '', failure: true, failureText: "We couldn't submit your application Please try again.", formShown: true };
+    },
+  });
+
+  const filled = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  const res = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(res.outcome, 'unconfirmed');
+  assert.equal(res.kind, 'error');
+  assert.ok(res.pageText.includes("couldn't submit"));
+  assert.equal(res.window, 'open');
+  assert.equal(harness.log.filter((e) => e.op === 'submit').length, 1);
+  assert.ok(readOptionalDocument(home, 'pending').pending.some((item) => item.jobId === jobId));
+});
+
+test('an Ashby blocked message after the click leaves the send unconfirmed', (t) => {
+  const { home, jobId } = setupAshbyFill(t);
+  const harness = createAshbyFillHarness(home, ashbyFillEntries(), {
+    onSubmit(state) {
+      state.fieldEntries = [];
+      state.form = { found: false, id: '' };
+      state.confirmation = { success: false, text: '', failure: true, failureText: "We couldn't submit your application Applications are closed for you.", formShown: false };
+    },
+  });
+
+  const filled = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  const res = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(res.outcome, 'unconfirmed');
+  assert.equal(res.kind, 'error');
+  assert.equal(harness.log.filter((e) => e.op === 'submit').length, 1);
 });
 
 test('apply prepare --unattended refuses an Ashby job', (t) => {
@@ -2077,5 +2156,5 @@ test('apply prepare --unattended refuses an Ashby job', (t) => {
   assert.equal(plan.ready, false);
   const gate = plan.gates.find((g) => g.gate === 'unattended');
   assert.equal(gate?.ok, false);
-  assert.match(gate?.reason, /does not send Ashby applications yet/);
+  assert.match(gate?.reason, /only after the user types send/);
 });

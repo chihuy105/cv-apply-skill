@@ -82,7 +82,7 @@ Keep one question per turn in short plain sentences.
    - Whenever the user drags or attaches a CV file, import it with `import_cv` as in step 1, call `list_cvs` again (waiting a minute once if it is still being read), and run `<cv-apply> connector record --cv-count <new number of CVs>` on its own before continuing.
 2. **Derive job areas from the chosen source CV**:
    - Read the chosen source CV with `get_cv`.
-   - Propose 1 to 3 job areas backed by the CV's headline or job titles in its experience; skills only refine an area's keywords and never create an area on their own (for example, headline "Flutter Developer" with skill "React" gives Mobile with keywords Flutter, iOS, Android, Mobile — not Frontend).
+   - Propose 1 to 3 job areas backed by the CV's headline or job titles in its experience; skills only refine an area's keywords and never create an area on their own (for example, headline "Flutter Developer" with skill "React" gives Mobile with keywords Flutter, iOS, Android, Mobile - not Frontend).
    - Tell the user those job areas in one sentence each.
    - Make sure the source CV has short lowercase tags (up to 20, 1 to 40 characters each). If its `tags` list from `list_cvs` is empty and the connector offers a tool ending in `update_cv_tags`, save those tags on the CV with `update_cv_tags`; if `update_cv_tags` is not offered, store them on the local profile in step 3.
 3. **Ask which areas to search and which other categories to apply for**:
@@ -294,7 +294,7 @@ Do this before every application with a pdf auto profile, and when the user asks
 
 Ask whether cv-apply should fill application forms for jobs the user picks; it is optional, and every job site is off until the user turns it on.
 `status` shows each site under `apply.sources`.
-cv-apply fills Greenhouse, Lever and Ashby forms (see `references/applying.md`); it sends Greenhouse and Lever forms after the user types send, and fills Ashby forms only up to the review step, so turn on Ashby only when the user asks and say its forms are not sent yet.
+cv-apply fills Greenhouse, Lever and Ashby forms (see `references/applying.md`) and sends each one only after the user types send.
 Filling a form needs agent-browser (step 4) on both browser paths.
 
 - The first time a company site is turned on, show this exact text word for word and wait for the user's agreement:

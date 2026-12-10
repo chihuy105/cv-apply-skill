@@ -512,7 +512,7 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
     } else if (job.source === 'linkedin') {
       unattendedReason = 'cv-apply does not send LinkedIn applications unattended.';
     } else if (job.source === 'ashby') {
-      unattendedReason = 'cv-apply does not send Ashby applications yet.';
+      unattendedReason = 'cv-apply sends Ashby applications only after the user types send.';
     } else if (formBundle.form.known !== true) {
       unattendedReason = 'cv-apply sends unattended only to Greenhouse and Lever forms it has read with apply questions.';
     } else if (unknownBlocks.length > 0) {
