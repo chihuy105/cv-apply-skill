@@ -70,7 +70,7 @@ Skip this step and step 3 when `status` lists at least one profile, except in th
 
 - `list_cvs` has a tailored copy (`basedOn` set) that no profile uses as its `cvId`: go to step 3 and save a profile for that CV only.
 - Step 1 found a profile whose CV is not in this account: go to step 3 for that profile only.
-- The user asks to add a job category: run only item 5 below for it, with the source CV and years of experience of the existing own-CV profile, then step 3 for its profile and step 9 for its PDF choice.
+- The user asks to add a job category: run only item 5 below for it, with the source CV and years of experience of the existing own-CV profile, then step 3 for its profile and step 10 for its PDF choice.
 
 Use the `list_cvs` result from step 1 (or call `list_cvs` again if CVs changed).
 Keep one question per turn in short plain sentences.
@@ -125,6 +125,7 @@ For each profile confirm, one at a time:
 - yearsOfExperience: number 0 to 80 from step 2 (the CLI derives `experienceLevel` automatically)
 - tags: short lowercase tags from the CV (up to 50, used by `cv decide` for 60% job matching)
 - basedOnCvId: for a tailored CV copy only, the source CV's id (omit or null for an original CV)
+- review: for a tailored CV copy only, the automatic review result as `references/cv-variants.md` Step 6 says (omit for an original CV)
 
 You may suggest keywords from the CV's headline and skills (read with `get_cv`), keeping own-CV keywords within its supported areas, and the user confirms every keyword.
 Always serialize the JSON as **one single physical line** (escaping any line breaks as `\n`) inside a quoted heredoc so quotes, `$` and untrusted text stay literal and cannot end the heredoc early:
@@ -136,12 +137,12 @@ Always serialize the JSON as **one single physical line** (escaping any line bre
 To change a profile, send the same JSON with its `id` from `profile list`.
 To delete one, run `<cv-apply> profile remove <id>`.
 
-## Step 4: agent-browser (agent-browser path only)
+## Step 4: agent-browser
 
 First pick the browser path (SKILL.md, "Which browser").
-When the user says they are not ready for LinkedIn, skip steps 4 to 6 for now and go on with step 7; step 10 then names the LinkedIn sign-in as still missing and offers steps 4 to 6 for when they are ready.
+When the user says they are not ready for LinkedIn, skip steps 4 to 6 for now and go on with step 7; step 12 then names the LinkedIn sign-in as still missing and offers steps 4 to 6 for when they are ready.
 
-Skip this step on the Claude in Chrome path.
+On the Claude in Chrome path, skip this step for now; steps 8, 10 and 11 come back to it, because ITviec and TopDev, generated PDFs and filling company job forms need agent-browser on both paths.
 The user never runs an install command by hand: you run it after they say yes.
 On Codex, the install writes outside the project folder and downloads from the internet, so Codex may ask the user to approve the command; on Antigravity (`agy`) in Ask mode, `agy` also asks before running each command; say so before running it.
 
@@ -230,7 +231,11 @@ Show this warning word for word, then ask for a number:
 - 0, or no answer: run `<cv-apply> cap set 0`.
 - Above 0: ask "Do you accept the risk of a LinkedIn restriction or ban for this account?" Only after a clear yes, run `<cv-apply> cap set <n> --accept-risk`.
 
-Tell the user that auto-submitting on job sites ships in a later release, so the cap is stored now and used then.
+Then tell the user in plain words:
+
+- The cap counts every application cv-apply sends, on every job site, per calendar day in this computer's time zone.
+- It is at most 10, and `cap set` refuses more; an older setting above 10 is kept but used as 10, and `status` then shows `apply.cap.ceilingApplied: true`.
+- With 0, `apply prepare` marks no apply plan ready.
 
 ## Step 7: Company blocklist
 
@@ -248,11 +253,29 @@ Run `<cv-apply> board list` to show them, or `<cv-apply> board remove <source> <
 Ask whether to also search ITviec and TopDev, Vietnamese IT job sites read through agent-browser.
 Run `<cv-apply> source on itviec` and `<cv-apply> source on topdev` for the sites the user wants; `<cv-apply> source list` shows their settings.
 
-## Step 9: CV PDF per profile
+## Step 9: Applicant details
+
+cv-apply fills company job forms with the applicant details, and checks the name on a generated CV PDF against them: name, email, phone, location, current company and profile links, saved once after the user confirms them.
+Skip this step when `status` shows `apply.applicant` set, unless the user asks to change the details or their CV header changed.
+
+1. Run `<cv-apply> applicant show`; it prints the saved details, or `null`.
+2. Read the header of the user's own CV (the own-CV profile's `cvId`) with the CVBuilderKit connector (`get_cv`), and take every value only from it (hard rule 3).
+3. Build one single-line JSON object with `firstName`, `lastName`, `email`, optional `phone`, `location` and `currentCompany` (null when the CV has none), `links` (a list of at most 10 `{"label": "...", "url": "https://..."}` entries) and `cvId`, and preview it without saving:
+
+       <cv-apply> applicant set <<'APPLICANT_JSON'
+       {"firstName": "<first name>", "lastName": "<last name>", "email": "<email>", "phone": "<phone or null>", "location": "<location or null>", "currentCompany": "<company or null>", "links": [{"label": "LinkedIn", "url": "https://www.linkedin.com/in/<name>"}], "cvId": "<cvId>"}
+       APPLICANT_JSON
+
+4. Show the user every value, and for details saved before also the `changes` list, and ask whether they are right; take any correction the user gives.
+5. Only after a clear yes, run the same command with `--confirmed` (`<cv-apply> applicant set --confirmed <<'APPLICANT_JSON'` and the same JSON).
+
+Exit 2 means a value was refused, for example an email that is not valid or a link that is not https; tell the user why and ask again.
+
+## Step 10: CV PDF per profile
 
 For each profile ask whether cv-apply should generate the PDF from the CVBuilderKit CV, or use a PDF the user already has.
 Each new generated PDF counts as one download in the user's daily CVBuilderKit download limit; a PDF already made for the same version of that CV is reused without a download.
-Generating needs agent-browser (step 4) on both browser paths, and the confirmed applicant details, because cv-apply checks the applicant's name on the first page.
+Generating needs agent-browser (step 4) on both browser paths, and the confirmed applicant details (step 9), because cv-apply checks the applicant's name on the first page.
 
 - Generate: `<cv-apply> pdf auto <id>`.
 - Own PDF: ask for the file path, then `<cv-apply> pdf own <id> "<path>"`; the file is copied into the data folder.
@@ -267,9 +290,24 @@ Do this before every application with a pdf auto profile, and when the user asks
 4. The print link opens the CV without sign-in until it expires, so it goes only on stdin: never in a command argument, a reply to the user, a file or a log.
 5. On success tell the user the PDF was made and how many pages it has. On exit 2, tell the user in plain words what failed and never retry by yourself, because each new link uses another download; offer `<cv-apply> pdf own <id> "<path>"` with the PDF downloaded from cvbuilderkit.com instead.
 
-## Step 10: Finish
+## Step 11: Applying on job sites (optional)
+
+Ask whether cv-apply should fill application forms for jobs the user picks; it is optional, and every job site is off until the user turns it on.
+`status` shows each site under `apply.sources`.
+cv-apply fills Greenhouse and Lever forms (see `references/applying.md`); turn on Ashby only when the user asks, and say its forms are not filled yet.
+Filling a form needs agent-browser (step 4) on both browser paths.
+
+- The first time a company site is turned on, show this exact text word for word and wait for the user's agreement:
+
+  > cv-apply will fill and send company job forms in a browser window you can watch. Some sites use automatic checks against automated forms; cv-apply stops at any check and never gets past one.
+
+  Then run `<cv-apply> apply on greenhouse`, `<cv-apply> apply on lever` or `<cv-apply> apply on ashby` for each site the user wants.
+- To turn a site off, run `<cv-apply> apply off <source>`.
+- LinkedIn: never run `<cv-apply> apply on linkedin` (hard rule 6), even when the user asks; tell them plainly that cv-apply cannot apply on LinkedIn yet. When `status` shows LinkedIn applying on, tell the user and offer `<cv-apply> apply off linkedin`.
+
+## Step 12: Finish
 
 Run `<cv-apply> status`.
-When `configured` is true, summarise in a few plain sentences: each profile and its CV, the daily cap, the blocklist, the company job boards and the PDF choices.
+When `configured` is true, summarise in a few plain sentences: each profile and its CV, the daily cap, the blocklist, the company job boards, the PDF choices, the applicant details and which job sites applying is on for.
 When something is still listed under `missing`, name it and offer to do that step.
 Offer to look for jobs now; when the user agrees, read `references/discovery.md` in the skill folder and follow it.
