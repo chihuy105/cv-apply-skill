@@ -1082,3 +1082,41 @@ test('job select refuses a job its saved cv decide result does not support and r
   assert.equal(typeof cliDecision.decidedAt, 'string');
   assert.equal(Number.isNaN(Date.parse(cliDecision.decidedAt)), false);
 });
+
+test('job select never promotes a tailored copy that has no tags of its own', (t) => {
+  const home = makeHome(t);
+  addMobileProfile(home);
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'mobile-notags',
+      name: 'mobile-notags',
+      description: 'Tailored mobile roles',
+      cvId: 'cv-mobile-notags',
+      cvTitle: 'mobile-notags CV',
+      basedOnCvId: 'cv-mobile-1',
+      review: { verdict: 'passed', protectedFieldsMatch: true },
+      search: {
+        keywords: ['Go', 'Kafka', 'Flutter'],
+        locations: ['Ho Chi Minh City'],
+        workTypes: ['hybrid'],
+        seniority: ['mid-senior'],
+        postedWithin: 'week',
+      },
+    }, NOW);
+  });
+  updateDocument(home, 'jobs', (doc) => {
+    mergeJobs(doc, [{ profileId: 'mobile', card: linkedInCard({ id: '4500000001', url: 'https://www.linkedin.com/jobs/view/4500000001/', company: 'Acme 4500000001', title: 'Senior Flutter Go Engineer' }) }], { now: NOW });
+  });
+  decideCvForJob(
+    home,
+    { jobTags: ['Go', 'Kafka', 'Redis', 'Flutter'], candidates: [{ cvId: 'cv-mobile-1', profileId: 'mobile', tags: ['Flutter', 'Go'] }] },
+    { jobId: 'linkedin:4500000001', now: NOW },
+  );
+  assert.throws(
+    () => selectJobs(home, ['linkedin:4500000001'], 'mobile-notags', { now: '2026-12-02T09:00:00.000Z' }),
+    (err) => err instanceof UserError && err.message.startsWith('Tailored CV profile mobile-notags does not reach 60% on the saved job tags of linkedin:4500000001'),
+  );
+  const decision = readDocument(home, 'jobs').jobs['linkedin:4500000001'].cvDecision;
+  assert.equal(decision.action, 'needs-variant');
+  assert.equal(decision.decidedAt, NOW);
+});

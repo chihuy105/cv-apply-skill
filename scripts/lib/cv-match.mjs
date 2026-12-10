@@ -294,7 +294,8 @@ export function recheckTailoredCopy(job, profile, now = new Date().toISOString()
   const decision = currentCvDecision(job);
   if (!decision || (decision.action === 'use' && decision.cvId === profile.cvId)) return false;
   if (!Array.isArray(decision.jobTags) || decision.jobTags.length === 0) return false;
-  const score = matchCvTags({ cvTags: profileTags(profile), jobTags: decision.jobTags });
+  if (!Array.isArray(profile.tags) || profile.tags.length === 0) return false;
+  const score = matchCvTags({ cvTags: profile.tags, jobTags: decision.jobTags });
   if (!score.matches) return false;
   job.cvDecision = cvDecisionRecord(
     { action: 'use', cvId: profile.cvId, profileId: profile.id, overlapPercent: score.overlapPercent, jobTags: decision.jobTags, jobTagSource: decision.jobTagSource ?? null },
