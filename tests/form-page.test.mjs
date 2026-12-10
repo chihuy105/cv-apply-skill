@@ -22,13 +22,16 @@ import {
   screenHash,
   submitOutcome,
   unplannedControls,
+  urlVerdict,
   validateSnapshot,
 } from '../scripts/lib/form-page.mjs';
+import { parseAshbyForm } from '../scripts/lib/forms.mjs';
 import { questionIdFor } from '../scripts/lib/questions.mjs';
 import { UserError } from '../scripts/lib/store.mjs';
 
 const greenhouseFixture = readFileSync(new URL('./fixtures/greenhouse-form.html', import.meta.url), 'utf8');
 const leverFixture = readFileSync(new URL('./fixtures/lever-form.html', import.meta.url), 'utf8');
+const ashbyFixture = readFileSync(new URL('./fixtures/ashby-form.html', import.meta.url), 'utf8');
 const greenhouseConfirmationFixture = readFileSync(new URL('./fixtures/greenhouse-confirmation.html', import.meta.url), 'utf8');
 const leverThanksFixture = readFileSync(new URL('./fixtures/lever-thanks.html', import.meta.url), 'utf8');
 const probe = spawnSync('agent-browser', ['--version'], { encoding: 'utf8' });
@@ -680,4 +683,215 @@ process.stdout.write(JSON.stringify({ success: true, data: { ok: true } }) + '\\
   ]) {
     assert.throws(fn, (err) => err instanceof FormStop && err.kind === 'refused');
   }
+});
+
+test('READ_SCRIPT reads saved Ashby form in real agent-browser and parseAshbyForm classifies every entry', { skip: hasAgentBrowser ? false : 'agent-browser is not installed' }, async (t) => {
+  const server = createServer((request, response) => {
+    response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    response.end(ashbyFixture);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const profileDir = mkdtempSync(join(tmpdir(), 'cv-apply-real-ashby-'));
+  const session = `cv-apply-ashby-test-${process.pid}`;
+  const launch = ['--session', session, '--json', '--profile', profileDir, '--no-webmcp'];
+  t.after(() => {
+    spawnSync('agent-browser', [...launch, 'close'], { encoding: 'utf8', timeout: 30000 });
+    server.close();
+    rmSync(profileDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+
+  const run = async (args, input) => {
+    const child = execFileAsync('agent-browser', [...launch, ...args], { encoding: 'utf8', timeout: 120000, maxBuffer: 64 * 1024 * 1024 });
+    child.child.stdin.end(input ?? '');
+    const { stdout } = await child;
+    return JSON.parse(stdout).data;
+  };
+  const evalJson = async (script) => {
+    const data = await run(['eval', '--stdin'], script);
+    return JSON.parse(typeof data === 'string' ? data : data.result);
+  };
+
+  const port = server.address().port;
+  await run(['open', `http://127.0.0.1:${port}/ashby/7458d4e9-da2e-47bd-98cb-adfda43d42b2/application`]);
+
+  const snap = validateSnapshot(await evalJson(READ_SCRIPT));
+  assert.equal(snap.form.found, true);
+  assert.equal(snap.form.id, 'form');
+  assert.equal(snap.fieldEntriesTruncated, false);
+  assert.ok(snap.fieldEntries.every((entry) => entry.path !== ''));
+
+  const form = parseAshbyForm(snap);
+  const stdByKey = new Map(form.standard.map((entry) => [entry.fieldKey, entry]));
+  assert.equal(stdByKey.get('_systemfield_name')?.role, 'name');
+  assert.equal(stdByKey.get('_systemfield_name')?.required, true);
+  assert.equal(stdByKey.get('_systemfield_name')?.kind, 'text');
+  assert.equal(stdByKey.get('_systemfield_email')?.role, 'email');
+  assert.equal(stdByKey.get('_systemfield_email')?.required, true);
+  assert.equal(stdByKey.get('4b71793a-c95c-4cc9-9d06-02e6ef7c5777')?.role, 'phone');
+  assert.equal(stdByKey.get('4b71793a-c95c-4cc9-9d06-02e6ef7c5777')?.required, true);
+  assert.equal(stdByKey.get('6686ff1d-a7f9-484b-af56-4c32ff8cd99f')?.role, 'cover_letter');
+  assert.equal(stdByKey.get('6686ff1d-a7f9-484b-af56-4c32ff8cd99f')?.kind, 'file');
+  assert.equal(stdByKey.get('6686ff1d-a7f9-484b-af56-4c32ff8cd99f')?.required, false);
+  assert.equal(stdByKey.get('_systemfield_resume')?.role, 'resume');
+  assert.equal(stdByKey.get('_systemfield_resume')?.kind, 'file');
+  assert.equal(stdByKey.get('_systemfield_resume')?.required, false);
+  assert.equal(stdByKey.get('_systemfield_location')?.role, 'location');
+  assert.equal(stdByKey.get('_systemfield_location')?.kind, 'text');
+  assert.equal(stdByKey.get('_systemfield_location')?.required, true);
+
+  const fieldByKey = new Map(form.fields.map((entry) => [entry.fieldKey, entry]));
+  assert.equal(fieldByKey.get('2f73c135-4c72-40cf-84bc-ba7700192f2f')?.kind, 'text');
+  assert.equal(fieldByKey.get('2f73c135-4c72-40cf-84bc-ba7700192f2f')?.required, true);
+  assert.equal(fieldByKey.get('2f73c135-4c72-40cf-84bc-ba7700192f2f')?.block, null);
+  assert.equal(fieldByKey.get('c96f681c-a8cf-4bf2-b6cf-fc08420a01d8')?.kind, 'text');
+  assert.equal(fieldByKey.get('c96f681c-a8cf-4bf2-b6cf-fc08420a01d8')?.required, false);
+  assert.equal(fieldByKey.get('9dbddae8-2594-40be-b4b9-92420e945f18')?.kind, 'yes-no');
+  assert.equal(fieldByKey.get('9dbddae8-2594-40be-b4b9-92420e945f18')?.required, true);
+  assert.deepEqual(fieldByKey.get('9dbddae8-2594-40be-b4b9-92420e945f18')?.options, ['Yes', 'No']);
+  for (const id of ['f890254e-5bf6-483d-87cb-a8cb9ec59a83', '5668eabe-daee-426a-bfac-e22ee07a4a5e']) {
+    assert.equal(fieldByKey.get(id)?.kind, 'text');
+    assert.equal(fieldByKey.get(id)?.multiline, true);
+    assert.equal(fieldByKey.get(id)?.required, true);
+  }
+  const gender = fieldByKey.get('cf0f1bc7-7ce6-4eb3-aebc-b6562141cb68');
+  assert.equal(gender?.kind, 'single-choice');
+  assert.equal(gender?.options.length, 6);
+  assert.ok(gender?.options.includes('I prefer not to answer'));
+  assert.equal(gender?.block, 'eeoc');
+  assert.equal(gender?.required, false);
+
+  assert.equal(fieldByKey.get('8d7dcc65-3a0b-476a-b679-574b869780bb')?.kind, 'single-choice');
+  assert.equal(fieldByKey.get('8d7dcc65-3a0b-476a-b679-574b869780bb')?.options.length, 5);
+  assert.equal(fieldByKey.get('8d7dcc65-3a0b-476a-b679-574b869780bb')?.block, 'eeoc');
+
+  assert.equal(fieldByKey.get('1e21d43f-548e-481a-aa5f-f048c73f3de3')?.kind, 'multi-choice');
+  assert.equal(fieldByKey.get('1e21d43f-548e-481a-aa5f-f048c73f3de3')?.options.length, 8);
+  assert.equal(fieldByKey.get('1e21d43f-548e-481a-aa5f-f048c73f3de3')?.block, 'eeoc');
+
+  assert.equal(fieldByKey.get('a76e67f9-eeb8-4d06-a9a5-b1596a9726e7')?.kind, 'multi-choice');
+  assert.equal(fieldByKey.get('a76e67f9-eeb8-4d06-a9a5-b1596a9726e7')?.options.length, 7);
+  assert.equal(fieldByKey.get('a76e67f9-eeb8-4d06-a9a5-b1596a9726e7')?.block, 'eeoc');
+
+  assert.ok(form.fields.every((field) => typeof field.questionId === 'string' && field.questionId.length > 0));
+  assert.deepEqual(form.onScreenOnly, []);
+
+  await run(['eval', '--stdin'], `(() => {
+    const loc = document.querySelector('label[for="_systemfield_location"]');
+    for (const cls of [...loc.classList]) {
+      if (cls.startsWith('_required_')) loc.classList.remove(cls);
+    }
+    const res = document.querySelector('label[for="_systemfield_resume"]');
+    res.classList.add('_required_f7cvd_91');
+    return true;
+  })()`);
+  const flipped = parseAshbyForm(validateSnapshot(await evalJson(READ_SCRIPT)));
+  const flippedStd = new Map(flipped.standard.map((entry) => [entry.fieldKey, entry]));
+  assert.equal(flippedStd.get('_systemfield_resume')?.required, true);
+  assert.equal(flippedStd.get('_systemfield_location')?.required, false);
+});
+
+test('parseAshbyForm handles edge cases, drift canary, unsupported widgets, tel rules and urlVerdict', () => {
+  const baseEntry = {
+    hasTitle: true,
+    titleRequired: false,
+    controlRequired: false,
+    description: '',
+    widget: 'text',
+    inputType: 'text',
+    options: [],
+    visible: true,
+    survey: false,
+    section: '',
+  };
+  const makeSnap = (extraEntries, overrides = {}) => validateSnapshot({
+    url: 'https://jobs.ashbyhq.com/ashby/7458d4e9-da2e-47bd-98cb-adfda43d42b2/application',
+    form: { found: true, id: 'form' },
+    fieldEntries: [
+      { ...baseEntry, path: '_systemfield_name', title: 'Name', titleRequired: true, controlRequired: true },
+      { ...baseEntry, path: '_systemfield_email', title: 'Email', titleRequired: true, controlRequired: true, inputType: 'email' },
+      ...extraEntries,
+    ],
+    ...overrides,
+  });
+
+  assert.throws(
+    () => parseAshbyForm(validateSnapshot({
+      url: 'https://jobs.ashbyhq.com/ashby/x/application',
+      form: { found: true, id: 'form' },
+      fieldEntries: [
+        { ...baseEntry, path: '_systemfield_name', title: 'Name', titleRequired: false, controlRequired: true },
+        { ...baseEntry, path: '_systemfield_email', title: 'Email', titleRequired: false, controlRequired: true, inputType: 'email' },
+      ],
+    })),
+    (err) => err instanceof UserError && /could not tell which Ashby questions are required/.test(err.message),
+  );
+
+  assert.throws(
+    () => parseAshbyForm(makeSnap([], { fieldEntriesTruncated: true })),
+    (err) => err instanceof UserError && /more questions than cv-apply reads/.test(err.message),
+  );
+
+  assert.throws(
+    () => parseAshbyForm(validateSnapshot({ url: 'https://jobs.ashbyhq.com/ashby/x/application', form: { found: true, id: 'form' }, fieldEntries: [] })),
+    (err) => err instanceof UserError && /found no questions/.test(err.message),
+  );
+
+  assert.throws(
+    () => parseAshbyForm(validateSnapshot({
+      url: 'https://jobs.ashbyhq.com/ashby/x/application',
+      form: { found: true, id: 'form' },
+      fieldEntries: [{ ...baseEntry, path: '_systemfield_name', title: 'Name', titleRequired: true, controlRequired: true }],
+    })),
+    (err) => err instanceof UserError && /no email field/.test(err.message),
+  );
+
+  const unsupportedForm = parseAshbyForm(makeSnap([
+    { ...baseEntry, path: 'u_auto', title: 'City', widget: 'autocomplete' },
+    { ...baseEntry, path: 'u_drop', title: 'Source', widget: 'dropdown' },
+    { ...baseEntry, path: 'u_date', title: 'Start date', widget: 'date' },
+    { ...baseEntry, path: 'u_edu', title: 'Education', widget: 'education' },
+    { ...baseEntry, path: 'u_unk', title: 'Custom', widget: 'unknown' },
+    { ...baseEntry, path: 'u_file', title: 'Portfolio', widget: 'file' },
+  ]));
+  const skipByKey = new Map(unsupportedForm.onScreenOnly.map((entry) => [entry.fieldKey, entry]));
+  assert.match(skipByKey.get('u_auto')?.reason, /search-as-you-type/);
+  assert.match(skipByKey.get('u_drop')?.reason, /dropdown/);
+  assert.match(skipByKey.get('u_date')?.reason, /date question/);
+  assert.match(skipByKey.get('u_edu')?.reason, /education history/);
+  assert.match(skipByKey.get('u_unk')?.reason, /question type/);
+  assert.equal(skipByKey.get('u_file')?.reason, 'asks for a file cv-apply does not upload');
+
+  const telForm = parseAshbyForm(makeSnap([
+    { ...baseEntry, path: 'p_emerg', title: 'Emergency contact phone', inputType: 'tel' },
+    { ...baseEntry, path: 'p_one', title: 'Phone', inputType: 'tel' },
+    { ...baseEntry, path: 'p_two', title: 'Phone number', inputType: 'tel' },
+  ]));
+  assert.equal(telForm.standard.find((entry) => entry.fieldKey === 'p_one')?.role, 'phone');
+  assert.equal(telForm.fields.find((entry) => entry.fieldKey === 'p_emerg')?.kind, 'text');
+  assert.equal(telForm.fields.find((entry) => entry.fieldKey === 'p_two')?.kind, 'text');
+
+  const surveyForm = parseAshbyForm(makeSnap([
+    { ...baseEntry, path: 's_cand', title: 'Work preferences', survey: true, section: 'Candidate Questionnaire' },
+    { ...baseEntry, path: 's_eeo', title: 'Gender', survey: true, section: 'Diversity Survey' },
+  ]));
+  assert.equal(surveyForm.fields.find((entry) => entry.fieldKey === 's_cand')?.block, null);
+  assert.equal(surveyForm.fields.find((entry) => entry.fieldKey === 's_eeo')?.block, 'eeoc');
+
+  const noTitleForm = parseAshbyForm(makeSnap([
+    { ...baseEntry, path: 'q_notitle', title: '', hasTitle: false },
+  ]));
+  assert.deepEqual(noTitleForm.onScreenOnly[0], {
+    fieldKey: 'q_notitle',
+    label: '',
+    required: true,
+    reason: 'has no question text',
+  });
+
+  const longOptForm = parseAshbyForm(makeSnap([
+    { ...baseEntry, path: 'q_longopt', title: 'Pick one', widget: 'radio-group', options: ['a'.repeat(205), 'Ok'] },
+  ]));
+  assert.equal(longOptForm.onScreenOnly[0]?.reason, 'has an option longer than 200 characters');
+
+  assert.equal(urlVerdict('https://jobs.ashbyhq.com/ashby/x/application', ['jobs.ashbyhq.com'], ['/ashby/x/application'], 'L'), null);
+  assert.match(urlVerdict('https://evil.example/ashby/x/application', ['jobs.ashbyhq.com'], ['/ashby/x/application'], 'L'), /now on https:\/\/evil\.example/);
 });

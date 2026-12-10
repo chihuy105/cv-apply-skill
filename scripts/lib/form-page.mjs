@@ -45,6 +45,20 @@ function hostLabel(raw) {
   }
 }
 
+export function urlVerdict(rawUrl, hosts, allowedPaths, leftText) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return `${leftText} (now on an unknown address).`;
+  }
+  const pathname = parsed.pathname.toLowerCase().replace(/\/+$/, '');
+  if (parsed.protocol !== 'https:' || parsed.username !== '' || parsed.password !== '' || parsed.port !== '' || !hosts.includes(parsed.hostname) || !allowedPaths.includes(pathname)) {
+    return `${leftText} (now on ${hostLabel(rawUrl)}).`;
+  }
+  return null;
+}
+
 export function formPage(job) {
   if (!job || typeof job !== 'object') {
     throw new UserError('cv-apply fills only Greenhouse and Lever forms.');
@@ -82,20 +96,7 @@ export function formPage(job) {
     throw new UserError('cv-apply fills only Greenhouse and Lever forms.');
   }
 
-  const verdict = (rawUrl, allowedPaths, leftText) => {
-    let parsed;
-    try {
-      parsed = new URL(rawUrl);
-    } catch {
-      return `${leftText} (now on an unknown address).`;
-    }
-    const pathname = parsed.pathname.toLowerCase().replace(/\/+$/, '');
-    const allowed = FORM_HOSTS[source].includes(parsed.hostname);
-    if (parsed.protocol !== 'https:' || parsed.username !== '' || parsed.password !== '' || parsed.port !== '' || !allowed || !allowedPaths.includes(pathname)) {
-      return `${leftText} (now on ${hostLabel(rawUrl)}).`;
-    }
-    return null;
-  };
+  const verdict = (rawUrl, allowedPaths, leftText) => urlVerdict(rawUrl, FORM_HOSTS[source], allowedPaths, leftText);
 
   return {
     source,
@@ -183,6 +184,7 @@ export function validateSnapshot(raw) {
   const rawControls = Array.isArray(doc.controls) ? doc.controls.slice(0, 400) : [];
   const rawMenu = Array.isArray(doc.menuOptions) ? doc.menuOptions.slice(0, 500) : [];
   const rawIframes = Array.isArray(doc.iframes) ? doc.iframes.slice(0, 50) : [];
+  const rawEntries = Array.isArray(doc.fieldEntries) ? doc.fieldEntries.slice(0, 200) : [];
 
   return {
     url: clip(doc.url, 2000),
@@ -251,6 +253,24 @@ export function validateSnapshot(raw) {
       success: confirmation.success === true,
       text: clip(confirmation.text, 300),
     },
+    fieldEntries: rawEntries.map((rawEntry) => {
+      const item = objOf(rawEntry);
+      return {
+        path: clip(item.path, 301),
+        title: clip(item.title, MAX_LABEL + 1),
+        hasTitle: item.hasTitle === true,
+        titleRequired: item.titleRequired === true,
+        controlRequired: item.controlRequired === true,
+        description: clip(item.description, 1000),
+        widget: clip(item.widget, 40),
+        inputType: clip(item.inputType, 40),
+        options: stringList(item.options, MAX_OPTIONS + 1, MAX_OPTION_LABEL + 1),
+        visible: item.visible === true,
+        survey: item.survey === true,
+        section: clip(item.section, 300),
+      };
+    }),
+    fieldEntriesTruncated: doc.fieldEntriesTruncated === true || (Array.isArray(doc.fieldEntries) && doc.fieldEntries.length > 200),
   };
 }
 

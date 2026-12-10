@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { beginSubmit, issueToken, listPending, prepareApply } from '../scripts/lib/apply.mjs';
-import { closeFormWindow, fillApply, resultApply, reviewApply, sendApply } from '../scripts/lib/apply-run.mjs';
+import { closeFormWindow, fillApply, questionsApply, resultApply, reviewApply, sendApply } from '../scripts/lib/apply-run.mjs';
 import { FORM_PROFILE_DIR } from '../scripts/lib/form-browser.mjs';
 import { FormStop, validateSnapshot } from '../scripts/lib/form-page.mjs';
 import { parseGreenhouseForm, parseLeverForm } from '../scripts/lib/forms.mjs';
@@ -1250,6 +1250,305 @@ test('CLI apply send, result and pending remove handle tokens and locks', (t) =>
   assert.equal(removed.status, 0, removed.stderr);
   assert.equal(JSON.parse(removed.stdout).removed, true);
   assert.deepEqual(readOptionalDocument(home, 'pending').pending, []);
+});
+
+function stubFetch(routes) {
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push({ url, init });
+    const route = routes[url];
+    if (route instanceof Error) throw route;
+    if (!route) return new Response('missing', { status: 599 });
+    return new Response(route.body ?? '', { status: route.status ?? 200 });
+  };
+  return { fetchImpl, calls };
+}
+
+function setupAshby(t) {
+  const home = makeHome(t);
+  const uuid = '7458d4e9-da2e-47bd-98cb-adfda43d42b2';
+  const jobId = `ashby:${uuid}`;
+  const profileId = 'backend';
+  const cvId = 'cv-backend-1';
+  const title = 'Engineering Manager';
+
+  updateDocument(home, 'profiles', (doc) => {
+    const profile = upsertProfile(
+      doc,
+      {
+        id: profileId,
+        name: 'Backend',
+        description: 'Backend roles',
+        cvId,
+        cvTitle: 'Backend CV',
+        search: {
+          keywords: ['Python'],
+          locations: ['Remote, Canada'],
+          workTypes: ['remote'],
+          seniority: ['mid-senior'],
+          postedWithin: 'week',
+        },
+      },
+      NOW,
+    );
+    writeFileSync(join(home, `pdfs/${profileId}.pdf`), PDF_BYTES, { mode: 0o600 });
+    profile.pdf = { autoGenerate: false, ownPdf: `pdfs/${profileId}.pdf` };
+  });
+
+  updateDocument(home, 'config', (config) => {
+    setApplicant(
+      config,
+      {
+        firstName: 'Jane',
+        lastName: 'Doe',
+        email: 'jane@example.com',
+        phone: '+1 555 0100',
+        location: 'Remote, Canada',
+        currentCompany: 'Current Co',
+        links: [{ label: 'LinkedIn', url: 'https://www.linkedin.com/in/janedoe' }],
+        cvId,
+      },
+      { confirmed: true, now: NOW },
+    );
+    enableApply(config, 'ashby', false, NOW);
+    config.autoSubmit.dailyCap = 3;
+    config.autoSubmit.riskAcceptedAt = NOW;
+  });
+
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[jobId] = {
+      id: jobId,
+      source: 'ashby',
+      sourceId: uuid,
+      board: 'ashby',
+      url: `https://jobs.ashbyhq.com/ashby/${uuid}`,
+      title,
+      company: 'Ashby',
+      location: 'Remote, Canada',
+      status: 'potential',
+      selectedProfileId: profileId,
+      descriptionSha256: null,
+      alternates: [],
+      cvDecision: {
+        action: 'use',
+        cvId,
+        profileId,
+        overlapPercent: 75,
+        jobTitle: title,
+        descriptionSha256: null,
+        decidedAt: NOW,
+      },
+    };
+  });
+
+  return { home, jobId, uuid, profileId, cvId };
+}
+
+function ashbySnapshot(overrides = {}) {
+  const baseEntry = {
+    hasTitle: true,
+    titleRequired: false,
+    controlRequired: false,
+    description: '',
+    widget: 'text',
+    inputType: 'text',
+    options: [],
+    visible: true,
+    survey: false,
+    section: '',
+  };
+  return {
+    url: 'https://jobs.ashbyhq.com/ashby/7458d4e9-da2e-47bd-98cb-adfda43d42b2/application',
+    form: { found: true, id: 'form' },
+    fieldEntries: [
+      { ...baseEntry, path: '_systemfield_name', title: 'Name', titleRequired: true, controlRequired: true },
+      { ...baseEntry, path: '_systemfield_email', title: 'Email', titleRequired: true, controlRequired: true, inputType: 'email' },
+      { ...baseEntry, path: '_systemfield_resume', title: 'Resume', widget: 'file' },
+      { ...baseEntry, path: '_systemfield_location', title: 'Location', widget: 'autocomplete', titleRequired: true },
+      { ...baseEntry, path: '4b71793a-c95c-4cc9-9d06-02e6ef7c5777', title: 'Phone', inputType: 'tel', titleRequired: true },
+      { ...baseEntry, path: 'q_linkedin', title: 'LinkedIn Profile', titleRequired: true, controlRequired: true },
+      { ...baseEntry, path: 'q_sponsor', title: 'Will you now or in the future require sponsorship?', widget: 'yesno', options: ['Yes', 'No'], titleRequired: true },
+    ],
+    ...overrides,
+  };
+}
+
+function createAshbyReadHarness(home, reads) {
+  const calls = [];
+  let factoryCount = 0;
+  let readIndex = 0;
+  const profileDir = join(home, FORM_PROFILE_DIR);
+  const factory = () => {
+    factoryCount += 1;
+    return {
+      resetProfile() {
+        calls.push('resetProfile');
+        mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+      },
+      open() {
+        calls.push('open');
+      },
+      read() {
+        calls.push('read');
+        const idx = Math.min(readIndex, reads.length - 1);
+        readIndex += 1;
+        return validateSnapshot(structuredClone(reads[idx]));
+      },
+      wait(ms) {
+        calls.push(`wait:${ms}`);
+      },
+      close() {
+        calls.push('close');
+      },
+      removeProfile() {
+        calls.push('removeProfile');
+        rmSync(profileDir, { recursive: true, force: true });
+      },
+      fill() {
+        calls.push('fill');
+      },
+      click() {
+        calls.push('click');
+      },
+      check() {
+        calls.push('check');
+      },
+      select() {
+        calls.push('select');
+      },
+      upload() {
+        calls.push('upload');
+      },
+      submit() {
+        calls.push('submit');
+      },
+    };
+  };
+  return { factory, calls, getFactoryCount: () => factoryCount };
+}
+
+const ASHBY_ROBOTS = { 'https://jobs.ashbyhq.com/robots.txt': { body: 'User-agent: *\nDisallow: /api/\n' } };
+
+test('questionsApply reads and saves an Ashby form, enforces page stops, robots, locks and prepareApply', async (t) => {
+  const { home, jobId, uuid } = setupAshby(t);
+  const { fetchImpl } = stubFetch(ASHBY_ROBOTS);
+  const harness = createAshbyReadHarness(home, [ashbySnapshot()]);
+
+  const resolved = await questionsApply(home, jobId, { browserFactory: harness.factory, fetchImpl, now: NOW, limits: FAST_LIMITS });
+  assert.equal(resolved.counts.questions, 2);
+
+  const saved = loadForm(home, jobId);
+  assert.equal(saved.source, 'ashby');
+  assert.equal(saved.formUrl, `https://jobs.ashbyhq.com/ashby/${uuid}`);
+  assert.equal(saved.readFrom, `https://jobs.ashbyhq.com/ashby/${uuid}/application`);
+  const roles = new Map(saved.standard.map((entry) => [entry.fieldKey, entry.role]));
+  assert.equal(roles.get('_systemfield_name'), 'name');
+  assert.equal(roles.get('_systemfield_email'), 'email');
+  assert.equal(roles.get('_systemfield_resume'), 'resume');
+  assert.equal(roles.get('_systemfield_location'), 'location');
+  assert.equal(roles.get('4b71793a-c95c-4cc9-9d06-02e6ef7c5777'), 'phone');
+
+  assert.deepEqual(harness.calls, ['resetProfile', 'open', 'read', 'close', 'removeProfile']);
+  for (const forbidden of ['fill', 'click', 'check', 'select', 'upload', 'submit']) {
+    assert.equal(harness.calls.includes(forbidden), false);
+  }
+  assert.equal(readApplyLock(home, NOW), null);
+  assert.equal(existsSync(join(home, FORM_PROFILE_DIR)), false);
+
+  const linkedinQ = resolved.questions.find((q) => q.fieldKey === 'q_linkedin');
+  const sponsorQ = resolved.questions.find((q) => q.fieldKey === 'q_sponsor');
+  answerQuestion(home, { jobId, questionId: linkedinQ.questionId, value: 'https://www.linkedin.com/in/janedoe', scope: 'never' }, { now: NOW });
+  answerQuestion(home, { jobId, questionId: sponsorQ.questionId, value: 'No', scope: 'never' }, { now: NOW });
+
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(plan.ready, true);
+  const byKey = new Map(plan.fields.map((f) => [f.fieldKey, f]));
+  assert.equal(byKey.get('_systemfield_name')?.value, 'Jane Doe');
+  assert.equal(byKey.get('_systemfield_name')?.origin, 'applicant');
+  assert.equal(byKey.get('_systemfield_email')?.value, 'jane@example.com');
+  assert.equal(byKey.get('4b71793a-c95c-4cc9-9d06-02e6ef7c5777')?.value, '+1 555 0100');
+  assert.equal(byKey.get('_systemfield_location')?.value, 'Remote, Canada');
+  assert.equal(byKey.get('_systemfield_resume')?.value, 'backend.pdf');
+  assert.equal(byKey.get('_systemfield_resume')?.origin, 'cv-pdf');
+
+  let fillFactoryCalled = false;
+  assert.throws(
+    () => fillApply(home, jobId, { browserFactory: () => { fillFactoryCalled = true; return {}; }, now: NOW, timeZone: TZ }),
+    (err) => err instanceof UserError && /fills only Greenhouse and Lever forms/.test(err.message),
+  );
+  assert.equal(fillFactoryCalled, false);
+  assert.equal(readApplyLock(home, NOW), null);
+});
+
+test('questionsApply rejects wrong host, sensitive inputs, and waits once when form is not ready', async (t) => {
+  const s1 = setupAshby(t);
+  const { fetchImpl } = stubFetch(ASHBY_ROBOTS);
+  const evilHarness = createAshbyReadHarness(s1.home, [ashbySnapshot({ url: 'https://evil.example/ashby/7458d4e9-da2e-47bd-98cb-adfda43d42b2/application' })]);
+  await assert.rejects(
+    () => questionsApply(s1.home, s1.jobId, { browserFactory: evilHarness.factory, fetchImpl, now: NOW, limits: FAST_LIMITS }),
+    (err) => err instanceof UserError && /left the job's form page/.test(err.message),
+  );
+  assert.throws(() => loadForm(s1.home, s1.jobId));
+  assert.equal(readApplyLock(s1.home, NOW), null);
+  assert.ok(evilHarness.calls.includes('close'));
+  assert.ok(evilHarness.calls.includes('removeProfile'));
+
+  const s2 = setupAshby(t);
+  const signInHarness = createAshbyReadHarness(s2.home, [ashbySnapshot({ sensitiveInputs: 1 })]);
+  await assert.rejects(
+    () => questionsApply(s2.home, s2.jobId, { browserFactory: signInHarness.factory, fetchImpl, now: NOW, limits: FAST_LIMITS }),
+    (err) => err instanceof UserError && /sign-in, password or verification code/.test(err.message),
+  );
+  assert.equal(readApplyLock(s2.home, NOW), null);
+
+  const s3 = setupAshby(t);
+  const retryHarness = createAshbyReadHarness(s3.home, [ashbySnapshot({ form: { found: false, id: '' }, fieldEntries: [] }), ashbySnapshot()]);
+  const res = await questionsApply(s3.home, s3.jobId, { browserFactory: retryHarness.factory, fetchImpl, now: NOW, limits: FAST_LIMITS });
+  assert.equal(res.counts.questions, 2);
+  assert.equal(retryHarness.calls.filter((c) => c.startsWith('wait:')).length, 1);
+});
+
+test('questionsApply rejects robots disallow, robots network failure, apply lock, form-profile, and delegates non-Ashby', async (t) => {
+  const s1 = setupAshby(t);
+  const h1 = createAshbyReadHarness(s1.home, []);
+  await assert.rejects(
+    () => questionsApply(s1.home, s1.jobId, { browserFactory: h1.factory, fetchImpl: stubFetch({ 'https://jobs.ashbyhq.com/robots.txt': { body: 'User-agent: *\nDisallow: /\n' } }).fetchImpl, now: NOW }),
+    (err) => err instanceof UserError && /does not allow reading/.test(err.message),
+  );
+  assert.equal(h1.getFactoryCount(), 0);
+
+  await assert.rejects(
+    () => questionsApply(s1.home, s1.jobId, { browserFactory: h1.factory, fetchImpl: stubFetch({ 'https://jobs.ashbyhq.com/robots.txt': new Error('network down') }).fetchImpl, now: NOW }),
+    (err) => err instanceof UserError && /Ashby could not be read/.test(err.message),
+  );
+  assert.equal(h1.getFactoryCount(), 0);
+
+  const { fetchImpl } = stubFetch(ASHBY_ROBOTS);
+  acquireApplyLock(s1.home, 'greenhouse:999', NOW);
+  await assert.rejects(
+    () => questionsApply(s1.home, s1.jobId, { browserFactory: h1.factory, fetchImpl, now: NOW }),
+    (err) => err instanceof UserError && /in progress/.test(err.message),
+  );
+  assert.equal(h1.getFactoryCount(), 0);
+
+  const s2 = setupAshby(t);
+  const h2 = createAshbyReadHarness(s2.home, []);
+  mkdirSync(join(s2.home, FORM_PROFILE_DIR), { recursive: true });
+  await assert.rejects(
+    () => questionsApply(s2.home, s2.jobId, { browserFactory: h2.factory, fetchImpl, now: NOW }),
+    (err) => err instanceof UserError && /may still be open/.test(err.message),
+  );
+  assert.equal(h2.getFactoryCount(), 0);
+
+  const gh = setupGreenhouse(t);
+  const ghHarness = createAshbyReadHarness(gh.home, []);
+  const ghFetch = stubFetch({
+    'https://boards-api.greenhouse.io/robots.txt': { body: 'User-agent: *\nAllow: /\n' },
+    'https://boards-api.greenhouse.io/v1/boards/examplecorp/jobs/4012345?questions=true': { body: greenhouseRaw },
+  });
+  const ghRes = await questionsApply(gh.home, gh.jobId, { browserFactory: ghHarness.factory, fetchImpl: ghFetch.fetchImpl, now: NOW });
+  assert.ok(ghRes.questions.length > 0);
+  assert.equal(ghHarness.getFactoryCount(), 0);
 });
 
 test('unattended fill and send records mode auto, the auto review and an unattended dashboard note', (t) => {

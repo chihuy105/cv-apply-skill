@@ -37,7 +37,10 @@ export const READ_SCRIPT = String.raw`(() => {
   };
   const isCombo = (element) => element.tagName === 'INPUT' && (element.getAttribute('role') === 'combobox' || /(^|\s)select__input(\s|$)/.test(element.className || ''));
   const anchor = document.querySelector('#first_name') || document.querySelector('input[name="email"]');
-  const form = document.querySelector('form#application-form') || (anchor ? anchor.closest('form') : null);
+  const ashbyEmail = document.getElementById('_systemfield_email');
+  const ashbyBox = ashbyEmail ? ashbyEmail.closest('.ashby-application-form-container') : null;
+  const ashbyScope = ashbyEmail ? ashbyEmail.closest('form, [role="tabpanel"]') || (ashbyBox ? ashbyBox.parentElement : null) : null;
+  const form = document.querySelector('form#application-form') || (anchor ? anchor.closest('form') : null) || ashbyScope;
   const controls = [];
   if (form) {
     for (const element of Array.from(form.querySelectorAll('input, select, textarea')).slice(0, 400)) {
@@ -71,6 +74,50 @@ export const READ_SCRIPT = String.raw`(() => {
         files: type === 'file' && element.files ? Array.from(element.files).slice(0, 10).map((file) => clip(file.name, 300)) : [],
         options,
         selected,
+      });
+    }
+  }
+  const hasClass = (node, name) => Boolean(node && (node.matches('.' + name) || node.querySelector('.' + name)));
+  const fieldEntries = [];
+  let fieldEntriesTruncated = false;
+  if (form) {
+    const pathNodes = Array.from(form.querySelectorAll('[data-field-path]')).filter((node) => !(node.parentElement && node.parentElement.closest('[data-field-path]')));
+    fieldEntriesTruncated = pathNodes.length > 200;
+    for (const node of pathNodes.slice(0, 200)) {
+      const entry = node.matches('.ashby-application-form-field-entry') ? node : node.querySelector('.ashby-application-form-field-entry') || node;
+      const title = entry.querySelector('.ashby-application-form-question-title');
+      const description = entry.querySelector('.ashby-application-form-question-description');
+      let widget = 'unknown';
+      if (hasClass(entry, 'ashby-application-form-input-yesno')) widget = 'yesno';
+      else if (hasClass(entry, 'ashby-application-form-input-radio-group')) widget = 'radio-group';
+      else if (hasClass(entry, 'ashby-application-form-input-checkbox-group')) widget = 'checkbox-group';
+      else if (hasClass(entry, 'ashby-application-form-input-file')) widget = 'file';
+      else if (hasClass(entry, 'ashby-application-form-input-autocomplete')) widget = 'autocomplete';
+      else if (hasClass(entry, 'ashby-application-form-input-dropdown')) widget = 'dropdown';
+      else if (hasClass(entry, 'ashby-application-form-input-date')) widget = 'date';
+      else if (hasClass(entry, 'ashby-application-form-input-education-entry') || hasClass(entry, 'ashby-application-form-input-education-add')) widget = 'education';
+      else if (entry.querySelector('textarea')) widget = 'textarea';
+      else if (entry.querySelector('input')) widget = 'text';
+      const input = widget === 'text' ? entry.querySelector('input') : null;
+      let optionNodes = [];
+      if (widget === 'yesno') optionNodes = Array.from(entry.querySelectorAll('.ashby-application-form-input-yesno-option'));
+      else if (widget === 'radio-group') optionNodes = Array.from(entry.querySelectorAll('.ashby-application-form-input-radio-group-option-label'));
+      else if (widget === 'checkbox-group') optionNodes = Array.from(entry.querySelectorAll('.ashby-application-form-input-checkbox-group-option-label'));
+      const survey = node.closest('.ashby-survey-form-container');
+      const sectionTitle = survey ? survey.querySelector('.ashby-application-form-section-header-title') : null;
+      fieldEntries.push({
+        path: clip(node.getAttribute('data-field-path'), 301),
+        title: clip(title ? title.innerText : '', 2001),
+        hasTitle: Boolean(title),
+        titleRequired: Boolean(title && /(^|\s)_required_/.test(String(title.className || ''))),
+        controlRequired: Boolean(entry.querySelector('input[required], textarea[required], select[required]')),
+        description: clip(description ? description.innerText : '', 1000),
+        widget,
+        inputType: input ? clip((input.getAttribute('type') || 'text').toLowerCase(), 40) : '',
+        options: optionNodes.slice(0, 501).map((option) => clip(option.innerText, 201)),
+        visible: shown(entry),
+        survey: Boolean(survey),
+        section: clip(sectionTitle ? sectionTitle.innerText : '', 300),
       });
     }
   }
@@ -112,6 +159,8 @@ export const READ_SCRIPT = String.raw`(() => {
     dialogs,
     codeInputs,
     confirmation: { success: shown(successNode), text: successNode ? clip(successNode.innerText, 300) : '' },
+    fieldEntries,
+    fieldEntriesTruncated,
   });
 })()`;
 
