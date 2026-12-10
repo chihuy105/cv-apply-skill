@@ -183,7 +183,7 @@ The employer's site receives what is typed into its form and the CV file as soon
 - Two failed or unconfirmed submits in a row stop all applying for the rest of that day.
 - The company blocklist, and one application per company every 30 days, comparing company names without legal endings such as Inc., LLC, Ltd., GmbH or JSC; pass `--allow-same-company` only after the user confirmed (hard rule 12).
 - No second application to the same job: its own id, the ids of its reposts (`alternates`) and the company-board job a LinkedIn job's apply link points to all count, for applications and pending submits alike.
-- A fresh `cv decide` result that chose the profile's CV at 60% or more; a tailored copy also needs its automatic review saved on its profile with `protectedFieldsMatch: true` (`references/cv-variants.md`, Step 6).
+- A fresh `cv decide` result that chose the profile's CV at 60% or more; a tailored copy also needs its automatic review saved on its profile with `protectedFieldsMatch: true` (`references/cv-variants.md`, Step 6). `job select` runs the same check and refuses a job that fails it, and with a reviewed tailored copy's profile it re-checks the copy against the job's saved tags, so a copy made for the job needs no second `cv decide` when it reaches 60%.
 - Every required question answered (`references/applications.md`, "Answer application questions").
 
 While an application is in progress (from `apply fill` until `apply abort` or a confirmed send, at most two hours), discovery, `apply questions`, `apply prepare`, `apply record`, `pdf generate` and `apply pending confirm` or `remove` refuse to run; `status` shows it under `apply.lock`.

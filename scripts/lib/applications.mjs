@@ -1,5 +1,6 @@
 import { localDateOf, systemTimeZone } from './apply-limits.mjs';
 import { titleMatches } from './ats.mjs';
+import { currentCvDecision, cvDecisionGate, recheckTailoredCopy } from './cv-match.mjs';
 import { createDuplicateIndex, duplicateKey, normalizeText } from './dedupe.mjs';
 import { jobKey, normalizeTitle } from './jobs.mjs';
 import { normalizeCompanyName } from './settings.mjs';
@@ -120,10 +121,9 @@ export function parseAppliedDate(value, now = new Date().toISOString(), timeZone
 }
 
 function savedDecisionChoseProfile(job, profile) {
-  const decision = job.cvDecision;
-  if (!decision || typeof decision !== 'object' || Array.isArray(decision) || decision.action !== 'use') return false;
-  if (typeof profile.cvId !== 'string' || !profile.cvId || decision.cvId !== profile.cvId) return false;
-  return decision.jobTitle === (job.title ?? null) && decision.descriptionSha256 === (job.descriptionSha256 ?? null);
+  const decision = currentCvDecision(job);
+  if (!decision || decision.action !== 'use') return false;
+  return typeof profile.cvId === 'string' && profile.cvId !== '' && decision.cvId === profile.cvId;
 }
 
 export function jobFitsProfile(job, profile) {
@@ -235,7 +235,7 @@ function cleanJobIdList(jobIds, label) {
   return out;
 }
 
-export function selectJobs(home, jobIds, profileId) {
+export function selectJobs(home, jobIds, profileId, { now = new Date().toISOString() } = {}) {
   const ids = cleanJobIdList(jobIds, 'job select');
   const cleanProfileId = cleanOptionalId(profileId, 'profileId', 100);
   if (!cleanProfileId) throw new UserError('job select needs --profile <id>.');
@@ -265,7 +265,11 @@ export function selectJobs(home, jobIds, profileId) {
       if (job.status === 'closed') {
         throw new UserError(`Job "${job.id}" is closed and cannot be selected.`);
       }
-      if (!jobFitsProfile(job, profile)) {
+      recheckTailoredCopy(job, profile, now);
+      if (currentCvDecision(job)) {
+        const gate = cvDecisionGate(job, profile);
+        if (!gate.ok) throw new UserError(gate.reason);
+      } else if (!jobFitsProfile(job, profile)) {
         throw new UserError(`This job is outside the job areas of profile ${profile.name}.`);
       }
       if (!seenCanonical.has(job.id)) {
@@ -283,7 +287,7 @@ export function selectJobs(home, jobIds, profileId) {
     return {
       profileId: profile.id,
       cvId: profile.cvId,
-      selected: resolved.map(summarizeJob),
+      selected: resolved.map((job) => ({ ...summarizeJob(job), cvCheck: cvDecisionGate(job, profile) })),
     };
   });
 }

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { listApplications, recordApplication } from '../scripts/lib/applications.mjs';
+import { listApplications, recordApplication, selectJobs } from '../scripts/lib/applications.mjs';
 import {
   abortApply,
   addHold,
@@ -1025,4 +1025,36 @@ test('CLI apply unattended on, off and retry, prepare --unattended, and apply se
   assert.equal(send.status, 2);
   assert.match(JSON.parse(send.stderr).error, /unattended plan/);
   assert.equal(readOptionalDocument(home, 'pending').pending.length, 0);
+});
+
+test('prepareApply cv gate explains a needs-variant decision and passes after job select re-checks a tailored copy', (t) => {
+  const { home, jobId, profileId } = setupReadyHome(t);
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[jobId].cvDecision = {
+      action: 'needs-variant',
+      cvId: null,
+      profileId: null,
+      overlapPercent: 50,
+      jobTags: ['Python', 'Django'],
+      jobTagSource: 'input',
+      jobTitle: doc.jobs[jobId].title,
+      descriptionSha256: null,
+      decidedAt: NOW,
+    };
+  });
+  let plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.deepEqual(plan.gates.filter((g) => !g.ok).map((g) => g.gate), ['cv']);
+  assert.match(gateOf(plan, 'cv').reason, /^No CV matched greenhouse:4012345 at 60% or more \(saved decision needs-variant, best 50%\)/);
+
+  updateDocument(home, 'profiles', (doc) => {
+    const profile = doc.profiles.find((p) => p.id === profileId);
+    profile.basedOnCvId = 'cv-base-1';
+    profile.tags = ['Python', 'Django'];
+    profile.review = { verdict: 'passed', protectedFieldsMatch: true, reviewedAt: NOW };
+  });
+  const selected = selectJobs(home, [jobId], profileId, { now: NOW });
+  assert.equal(selected.selected[0].cvCheck.ok, true);
+  plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(plan.ready, true);
+  assert.equal(gateOf(plan, 'cv').ok, true);
 });
