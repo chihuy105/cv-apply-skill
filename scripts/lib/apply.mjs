@@ -336,7 +336,7 @@ function buildFields({ home, job, applicant, pdf }) {
         kind: question.kind,
         required: question.required,
         value: question.answer.value,
-        origin: 'question-bank',
+        origin: question.answer.source === 'ai-draft' ? 'ai-draft' : 'question-bank',
         savedAt: question.answer.savedAt,
         scope: question.answer.scope,
         givenFor: question.answer.givenFor,
@@ -507,6 +507,7 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
     const hold = heldEntry(pendingDoc, keys);
     const unknownBlocks = (Array.isArray(formBundle.onScreenOnly) ? formBundle.onScreenOnly : []).filter((entry) => !entry || !entry.fieldKey);
     const overlap = job.cvDecision && typeof job.cvDecision.overlapPercent === 'number' ? job.cvDecision.overlapPercent : null;
+    const aiDrafts = (Array.isArray(formBundle.fields) ? formBundle.fields : []).filter((field) => field.origin === 'ai-draft');
     if (!apply.unattended) {
       unattendedReason = 'Unattended sending is off; the user turns it on with apply unattended on --accept-risk.';
     } else if (job.source === 'linkedin') {
@@ -521,6 +522,8 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
       unattendedReason = 'Applying to the same company again within 30 days needs the user\'s send; prepare it without --unattended.';
     } else if (overlap === null || overlap < UNATTENDED_MATCH_PERCENT) {
       unattendedReason = `Unattended sending needs a CV match of ${UNATTENDED_MATCH_PERCENT}% or more; the saved match is ${overlap ?? 0}%.`;
+    } else if (aiDrafts.length > 0) {
+      unattendedReason = `${aiDrafts.length === 1 ? 'An answer on this form is an AI-written draft' : `${aiDrafts.length} answers on this form are AI-written drafts`} (${aiDrafts.map((field) => field.label).join(', ').slice(0, 300)}); cv-apply sends an AI-written answer only after the user saw it and typed send, so apply to this job with the user.`;
     } else if (hold) {
       unattendedReason = `cv-apply stopped on this job at ${hold.at} (${hold.kind}: ${hold.reason}) and left it for the user; apply to it with the user, or let unattended sending try it again with apply unattended retry ${job.id}.`;
     }

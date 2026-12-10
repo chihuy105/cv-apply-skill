@@ -13,7 +13,9 @@ export const MAX_NUMBER_ANSWER = 1000000000;
 export const MAX_FORMS = 300;
 export const FORMS_DIR = 'forms';
 const JOB_ID = new RegExp(`^(?:${JOB_SOURCES.join('|')}):[A-Za-z0-9_-]{1,64}$`);
-const ANSWER_KEYS = ['questionId', 'jobId', 'fieldKey', 'value', 'scope'];
+export const SOURCES = ['manual', 'ai-draft'];
+export const MAX_DRAFT_CANDIDATES = 5;
+const ANSWER_KEYS = ['questionId', 'jobId', 'fieldKey', 'value', 'scope', 'source'];
 const RULES = [
   { category: 'legal', scopes: ['never'], sensitive: true, phrases: ['non compete', 'noncompete', 'restrictive covenant', 'data protection', 'nda', 'gdpr', 'terms', 'policy', 'privacy'], stems: ['agree', 'consent', 'certif', 'attest', 'acknowledg', 'arbitrat', 'confidential', 'disclos', 'warrant'] },
   { category: 'background', scopes: ['never'], sensitive: true, phrases: ['background'], stems: ['criminal', 'convict', 'felon'] },
@@ -33,6 +35,7 @@ const PERIODS = [['year', ['per year', 'a year', 'annual', 'annually', 'yearly',
 const WORK_PHRASES = ['work from home', 'on site', 'in office', 'fully remote'];
 const WORK_WORDS = new Set(['remote', 'hybrid', 'onsite', 'anywhere', 'worldwide', 'global', 'flexible', 'wfh']);
 const UMBRELLA_REGIONS = ['emea', 'europe', 'eu', 'apac', 'asia', 'latam', 'amer', 'americas', 'north america', 'south america', 'latin america', 'africa', 'middle east', 'mena', 'oceania', 'nordics', 'dach', 'benelux', 'international'];
+const DRAFT_STOP_WORDS = new Set(['the', 'and', 'you', 'your', 'are', 'for', 'with', 'this', 'that', 'our', 'from', 'have', 'has', 'was', 'were', 'will', 'would', 'can', 'could', 'any', 'about', 'please', 'tell', 'what', 'why', 'how', 'when', 'where', 'which', 'who', 'did', 'does', 'describe', 'share', 'briefly']);
 
 export function questionIdFor(label) {
   return `q-${createHash('sha256').update(normalizeText(label)).digest('hex').slice(0, 12)}`;
@@ -46,10 +49,17 @@ function ruleFor(text, block) {
 }
 
 export function classifyField({ label, kind, multiline = false, block = null }) {
-  let rule = ruleFor(normalizeText(label), block);
-  if (rule.category === 'link' && (kind !== 'text' || multiline)) rule = OTHER;
+  const matched = ruleFor(normalizeText(label), block);
+  const rule = matched.category === 'link' && (kind !== 'text' || multiline) ? OTHER : matched;
   const answerKind = rule.category === 'years' && kind === 'text' && !multiline ? 'number' : kind;
-  return { category: rule.category, scopes: multiline ? ['never'] : [...rule.scopes], sensitive: rule.sensitive, kind: answerKind, unit: answerKind === 'number' ? 'years' : null };
+  return {
+    category: rule.category,
+    scopes: multiline ? ['never'] : [...rule.scopes],
+    sensitive: rule.sensitive,
+    kind: answerKind,
+    unit: answerKind === 'number' ? 'years' : null,
+    draftable: matched === OTHER && kind === 'text' && multiline === true,
+  };
 }
 
 function stripWorkWords(text) {
@@ -190,7 +200,56 @@ function trimAnswers(entry) {
 }
 
 function publicAnswer(answer) {
-  return { value: answer.value, kind: answer.kind, scope: answer.scope, givenFor: answer.jobId, region: answer.region ?? null, currency: answer.currency ?? null, savedAt: answer.savedAt };
+  return { value: answer.value, kind: answer.kind, scope: answer.scope, givenFor: answer.jobId, region: answer.region ?? null, currency: answer.currency ?? null, source: answer.source ?? 'manual', savedAt: answer.savedAt };
+}
+
+function isDraftAnswer(answer) {
+  return answer.draftable === true && answer.kind === 'text' && typeof answer.value === 'string';
+}
+
+function labelTokens(text) {
+  return new Set(normalizeText(typeof text === 'string' ? text : '').split(' ').filter((token) => token.length >= 3 && !DRAFT_STOP_WORDS.has(token)));
+}
+
+function labelSimilarity(a, b) {
+  if (a.size === 0 || b.size === 0) return 0;
+  let shared = 0;
+  for (const token of a) if (b.has(token)) shared += 1;
+  return (2 * shared) / (a.size + b.size);
+}
+
+function draftCandidates({ bank, field, jobId, jobs }) {
+  const target = labelTokens(field.label);
+  const found = [];
+  for (const entry of bank) {
+    const similarity = entry.id === field.questionId ? 1 : labelSimilarity(target, labelTokens(entry.text));
+    for (const answer of entry.answers) {
+      if (answer.jobId === jobId || !isDraftAnswer(answer)) continue;
+      const job = jobs[answer.jobId] ?? null;
+      found.push({
+        questionId: entry.id,
+        label: entry.text ?? null,
+        value: answer.value,
+        source: answer.source ?? 'manual',
+        givenFor: answer.jobId,
+        jobTitle: job?.title ?? null,
+        company: job?.company ?? null,
+        savedAt: answer.savedAt,
+        similarity: Math.round(similarity * 100) / 100,
+      });
+    }
+  }
+  found.sort((a, b) => b.similarity - a.similarity || String(b.savedAt).localeCompare(String(a.savedAt)));
+  const seen = new Set();
+  const picked = [];
+  for (const candidate of found) {
+    const key = normalizeText(candidate.value);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    picked.push(candidate);
+    if (picked.length === MAX_DRAFT_CANDIDATES) break;
+  }
+  return picked;
 }
 
 function sameList(a, b) {
@@ -220,7 +279,7 @@ function refusal(answer, { field, classified, jobId, region, currency }) {
   return 'job-only';
 }
 
-export function resolveField({ bank, field, job }) {
+export function resolveField({ bank, field, job, jobs = {} }) {
   const classified = classifyField(field);
   const question = {
     questionId: field.questionId,
@@ -235,9 +294,11 @@ export function resolveField({ bank, field, job }) {
     category: classified.category,
     scopes: classified.scopes,
     sensitive: classified.sensitive,
+    draftable: classified.draftable,
   };
+  const ask = (reason) => ({ ...question, answer: classified.draftable ? { state: 'ask', reason, draftCandidates: draftCandidates({ bank, field, jobId: job.id, jobs }) } : { state: 'ask', reason } });
   const entry = bank.find((item) => item.id === field.questionId);
-  if (!entry || entry.answers.length === 0) return { ...question, answer: { state: 'ask', reason: 'no-answer' } };
+  if (!entry || entry.answers.length === 0) return ask('no-answer');
   const context = { field, classified, jobId: job.id, region: regionKey(job.location), currency: currencyKey(field.label) };
   const usable = [];
   let reason = null;
@@ -246,18 +307,19 @@ export function resolveField({ bank, field, job }) {
     if (why === null) usable.push(answer);
     else if (reason === null) reason = why;
   }
-  if (usable.length === 0) return { ...question, answer: { state: 'ask', reason } };
+  if (usable.length === 0) return ask(reason);
   usable.sort((a, b) => Number(b.jobId === job.id) - Number(a.jobId === job.id) || String(b.savedAt).localeCompare(String(a.savedAt)));
   const chosen = usable[0];
-  return { ...question, answer: { state: 'saved', value: chosen.value, scope: chosen.scope, givenFor: chosen.jobId, savedAt: chosen.savedAt } };
+  return { ...question, answer: { state: 'saved', value: chosen.value, scope: chosen.scope, givenFor: chosen.jobId, source: chosen.source ?? 'manual', savedAt: chosen.savedAt } };
 }
 
 export function resolveForm(home, jobId) {
   const id = requireJobId(jobId);
   const form = loadForm(home, id);
-  const job = readDocument(home, 'jobs').jobs[id] ?? { location: null };
+  const jobs = readDocument(home, 'jobs').jobs ?? {};
+  const job = jobs[id] ?? { location: null };
   const bank = bankOf(readDocument(home, 'questions'));
-  const questions = form.fields.map((field) => resolveField({ bank, field, job: { ...job, id } }));
+  const questions = form.fields.map((field) => resolveField({ bank, field, job: { ...job, id }, jobs }));
   const toAsk = questions.filter((question) => question.answer.state === 'ask');
   return {
     jobId: id,
@@ -274,6 +336,7 @@ export function resolveForm(home, jobId) {
       saved: questions.length - toAsk.length,
       toAsk: toAsk.length,
       requiredToAsk: toAsk.filter((question) => question.required).length,
+      draftable: toAsk.filter((question) => question.draftable).length,
       onScreenOnly: form.onScreenOnly.length,
     },
     note: 'Questions that appear only after an earlier answer, and everything under onScreenOnly, are known only on screen.',
@@ -296,7 +359,13 @@ export function answerQuestion(home, input, { now = new Date().toISOString() } =
   const classified = classifyField(field);
   const scope = input.scope === undefined ? classified.scopes[0] : input.scope;
   if (!classified.scopes.includes(scope)) throw new UserError(`scope ${JSON.stringify(scope)} is not allowed for this question; allowed: ${classified.scopes.join(', ')}.`);
+  const source = input.source === undefined ? 'manual' : input.source;
+  if (!SOURCES.includes(source)) throw new UserError(`source must be one of: ${SOURCES.join(', ')}.`);
+  if (source === 'ai-draft' && !classified.draftable) {
+    throw new UserError('cv-apply keeps an AI-written answer only for a multi-line free-text question that is not about the applicant\'s eligibility, pay, links, background or demographics; ask the user for this answer in their own words.');
+  }
   const value = checkValue(input.value, classified.kind, field.options);
+  if (classified.kind === 'text' && field.multiline !== true && value.includes('\n')) throw new UserError('value must be one line for this single-line question.');
   const answer = {
     value,
     kind: classified.kind,
@@ -305,11 +374,18 @@ export function answerQuestion(home, input, { now = new Date().toISOString() } =
     jobId,
     region: scope === 'region' ? regionKey(job.location) : null,
     currency: scope === 'currency' ? currencyKey(field.label) : null,
+    source,
+    draftable: classified.draftable,
     savedAt: now,
   };
   const key = reuseKey(answer);
   return updateDocument(home, 'questions', (doc) => {
     const bank = bankOf(doc);
+    if (source === 'ai-draft') {
+      const normalized = normalizeText(value);
+      const same = bank.flatMap((item) => item.answers).find((item) => item.jobId !== jobId && isDraftAnswer(item) && normalizeText(item.value) === normalized);
+      if (same) throw new UserError(`This AI-written answer is word for word the answer saved for ${same.jobId}; rewrite it for ${jobId} before saving it.`);
+    }
     let entry = bank.find((item) => item.id === field.questionId);
     if (!entry) {
       if (bank.length >= MAX_QUESTIONS) throw new UserError(`The question bank already holds ${MAX_QUESTIONS} questions; remove old ones with question forget first.`);

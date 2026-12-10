@@ -769,6 +769,25 @@ test('fillApply re-runs gates and rejects disabled source, changed answers or ch
   assert.equal(calls, 0);
 });
 
+test('fillApply asks for a new plan when only an answer source changed', (t) => {
+  const { home, jobId, form } = setupGreenhouse(t);
+  const whyId = form.fields.find((f) => f.fieldKey === 'question_1006').questionId;
+  const text = 'I have built payments tooling in Python for five years and want to do that at Example Corp.';
+  answerQuestion(home, { jobId, questionId: whyId, value: text }, { now: NOW });
+  prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  answerQuestion(home, { jobId, questionId: whyId, value: text, source: 'ai-draft' }, { now: NOW });
+  let calls = 0;
+  const factory = () => {
+    calls += 1;
+    return {};
+  };
+  assert.throws(
+    () => fillApply(home, jobId, { browserFactory: factory, now: NOW, timeZone: TZ }),
+    (err) => err instanceof UserError && /saved answers or the form changed/.test(err.message),
+  );
+  assert.equal(calls, 0);
+});
+
 test('optional empty unknown control goes in leftEmpty; prefilled optional unknown stops as unplanned', (t) => {
   const { home, jobId, form } = setupGreenhouse(t);
   const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
