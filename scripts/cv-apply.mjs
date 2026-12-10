@@ -37,11 +37,10 @@ import { forgetDescription, showJob } from './lib/descriptions.mjs';
 import { parseSearchUrl } from './lib/search-url.mjs';
 import { listApplications, listJobs, markApplicationSynced, recordApplication, selectJobs, unselectJobs, updateApplication } from './lib/applications.mjs';
 import { abortApply, completeSubmit, forgetSubmission, listPending, prepareApply, removePending } from './lib/apply.mjs';
-import { closeFormWindow, fillApply, resultApply, reviewApply, sendApply } from './lib/apply-run.mjs';
+import { closeFormWindow, fillApply, questionsApply, resultApply, reviewApply, sendApply } from './lib/apply-run.mjs';
 import { createFormBrowser } from './lib/form-browser.mjs';
 import { decideCvForJob, matchCvTags } from './lib/cv-match.mjs';
 import { readJobTags } from './lib/job-tags.mjs';
-import { applyQuestions } from './lib/forms.mjs';
 import { answerQuestion, forgetQuestion, listQuestions } from './lib/questions.mjs';
 import { generatePdf, readGeneratedPdf } from './lib/pdf.mjs';
 
@@ -68,7 +67,7 @@ const USAGE = `Usage: cv-apply <command>
   apply mark-synced <jobId> --remote-id <uuid>
   apply update                (status or notes update as JSON on stdin)
   apply list [--status <s...>] [--unsynced]
-  apply questions <jobId>     (reads a Greenhouse or Lever job's application form; sends nothing)
+  apply questions <jobId>     (reads a Greenhouse, Lever or Ashby job's application form; an Ashby form in a read-only window; sends nothing)
   apply prepare <jobId> [--allow-same-company]  (builds and checks the apply plan; sends nothing)
   apply fill <jobId>            (fills the job's Greenhouse or Lever form in its own window and stops for review with a send token; sends nothing)
   apply review <jobId>          (reads the open form window again; sends nothing)
@@ -336,7 +335,7 @@ async function run(argv) {
       }
       if (sub === 'questions' && rest.length === 1) {
         assertNoApplyLock(home);
-        print(await applyQuestions(home, rest[0]));
+        print(await questionsApply(home, rest[0], { browserFactory: formBrowserFactory }));
         return 0;
       }
       if (sub === 'prepare' && rest.length === 1) {

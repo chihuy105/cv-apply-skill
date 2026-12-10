@@ -3,6 +3,7 @@ import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { abortApply, beginSubmit, completeSubmit, evaluateGates, issueToken, removePending, submissionDir, submissionFolder } from './apply.mjs';
 import { systemTimeZone } from './apply-limits.mjs';
+import { FetchError } from './ats.mjs';
 import { FORM_PROFILE_DIR } from './form-browser.mjs';
 import {
   FormStop,
@@ -17,10 +18,11 @@ import {
   screenHash,
   submitOutcome,
   unplannedControls,
+  urlVerdict,
 } from './form-page.mjs';
-import { MAX_FORM_QUESTIONS } from './forms.mjs';
-import { loadForm, requireJobId, saveForm } from './questions.mjs';
-import { UserError, acquireApplyLock, readApplyLock, readDocument, readOptionalDocument, withLock } from './store.mjs';
+import { ASHBY_HOSTS, MAX_FORM_QUESTIONS, applyQuestions, formTarget, parseAshbyForm, robotsGate } from './forms.mjs';
+import { loadForm, requireJobId, resolveForm, saveForm } from './questions.mjs';
+import { UserError, acquireApplyLock, readApplyLock, readDocument, readOptionalDocument, releaseApplyLock, withLock } from './store.mjs';
 
 const DEFAULT_LIMITS = {
   formReadyMs: 20000,
@@ -607,6 +609,76 @@ export function fillApply(home, jobId, options = {}) {
   } catch (err) {
     return handleStop(err, { browser, home, id, now });
   }
+}
+
+function readUrl(raw) {
+  try {
+    const parsed = new URL(raw);
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return null;
+  }
+}
+
+export async function questionsApply(home, jobId, options = {}) {
+  const { browserFactory, fetchImpl = fetch, now = new Date().toISOString() } = options;
+  const limits = resolveLimits(options.limits);
+  const id = requireJobId(jobId);
+  const job = readDocument(home, 'jobs').jobs?.[id];
+  if (!job) {
+    throw new UserError(`${id} is not in jobs.json; run job list to find the job id.`);
+  }
+  if (job.source !== 'ashby') {
+    return applyQuestions(home, id, { fetchImpl, now });
+  }
+
+  const target = formTarget(job);
+  const formUrl = new URL(target.url);
+  try {
+    await robotsGate(fetchImpl, ASHBY_HOSTS)(formUrl);
+  } catch (err) {
+    if (err instanceof FetchError) throw new UserError(`Ashby could not be read: ${err.message}.`);
+    throw err;
+  }
+  if (existsSync(join(home, FORM_PROFILE_DIR))) {
+    throw new UserError('A company form window from an earlier application may still be open; settle it first, or run apply abort with that job id to close it.');
+  }
+  const formPath = formUrl.pathname.toLowerCase().replace(/\/+$/, '');
+  const page = {
+    source: 'ashby',
+    url: target.url,
+    formPath,
+    check: (rawUrl) => urlVerdict(rawUrl, ASHBY_HOSTS, [formPath], "The window left the job's form page"),
+  };
+
+  withLock(home, () => acquireApplyLock(home, id, now));
+  let browser = null;
+  try {
+    browser = browserFactory({ home, page, pdf: null });
+    browser.resetProfile();
+    browser.open();
+    let snapshot = browser.read();
+    let stop = pageStop(snapshot, page);
+    let waited = 0;
+    while (((stop && stop.kind === 'no-form') || (!stop && snapshot.fieldEntries.length === 0)) && waited < limits.formReadyMs) {
+      browser.wait(limits.pollMs);
+      waited += limits.pollMs;
+      snapshot = browser.read();
+      stop = pageStop(snapshot, page);
+    }
+    if (stop) {
+      throw new UserError(stop.reason);
+    }
+    const form = parseAshbyForm(snapshot);
+    saveForm(home, id, { source: 'ashby', formUrl: target.pageUrl, readFrom: readUrl(snapshot.url), fetchedAt: now, ...form });
+  } finally {
+    if (browser) {
+      browser.close();
+      browser.removeProfile();
+    }
+    withLock(home, () => releaseApplyLock(home, id, now));
+  }
+  return resolveForm(home, id);
 }
 
 function screenCheck(snapshot, ctx) {

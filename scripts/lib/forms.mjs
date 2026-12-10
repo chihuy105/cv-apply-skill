@@ -10,6 +10,7 @@ export const FORM_SOURCES = {
   lever: { label: 'Lever', hosts: ['jobs.lever.co', 'jobs.eu.lever.co'], maxBytes: 4 * 1024 * 1024, timeoutMs: 30000, accept: 'text/html,application/xhtml+xml;q=0.9' },
 };
 export const MAX_REDIRECTS = 3;
+export const ASHBY_HOSTS = ['jobs.ashbyhq.com'];
 export const MAX_FORM_QUESTIONS = 100;
 export const MAX_OPTIONS = 500;
 export const MAX_LABEL = 2000;
@@ -35,6 +36,16 @@ const CONTROL_TAG = /<(input|select|textarea)\b([^>]*)>/gi;
 const ATTRIBUTE = /([^\s=/"'>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g;
 const CARD_TEMPLATE = /^cards\[([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\]\[baseTemplate\]$/i;
 const URL_FIELD = /^urls\[([^\]]{1,60})\]$/;
+const ASHBY_EEO_SECTION = /\b(?:diversity|eeoc?|equal (?:employment )?opportunity|demographic|self[\s-]?identif)/i;
+const ASHBY_PHONE = /\b(?:phone|mobile|telephone)\b/i;
+const ASHBY_NOT_OWN_PHONE = /\b(?:reference|referee|emergency|referr)/i;
+const ASHBY_UNSUPPORTED = {
+  autocomplete: 'is a search-as-you-type question cv-apply does not read',
+  dropdown: 'is a dropdown cv-apply does not read yet',
+  date: 'is a date question cv-apply does not read',
+  education: 'is an education history question cv-apply does not read',
+  unknown: 'is a question type cv-apply does not read',
+};
 
 export function allowedApplyUrl(raw, hosts = APPLY_HOSTS) {
   let url;
@@ -61,8 +72,15 @@ export function formTarget(job) {
     const page = `https://${url.hostname}/${parts[0]}/${parts[1].toLowerCase()}`;
     return { source: 'lever', url: `${page}/apply`, pageUrl: page };
   }
+  if (job.source === 'ashby') {
+    const url = allowedApplyUrl(typeof job.url === 'string' ? job.url : '', ASHBY_HOSTS);
+    const parts = url ? url.pathname.split('/').filter(Boolean) : [];
+    if (url === null || parts.length !== 2 || !BOARD_NAME.test(parts[0]) || !UUID.test(parts[1])) throw new UserError("This Ashby job's saved link is not a jobs.ashbyhq.com job link, so cv-apply cannot read its questions.");
+    const page = `https://jobs.ashbyhq.com/${parts[0]}/${parts[1].toLowerCase()}`;
+    return { source: 'ashby', url: `${page}/application`, pageUrl: page };
+  }
   const label = SOURCES[job.source]?.label ?? 'this site';
-  throw new UserError(`cv-apply can list application questions only for Greenhouse and Lever jobs; the questions of ${label} jobs are known only on screen.`);
+  throw new UserError(`cv-apply can list application questions only for Greenhouse, Lever and Ashby jobs; the questions of ${label} jobs are known only on screen.`);
 }
 
 function hostLabel(raw) {
@@ -92,7 +110,7 @@ async function fetchAllowed(fetchImpl, startUrl, { hosts, maxBytes, timeoutMs, a
   }
 }
 
-function robotsGate(fetchImpl, hosts) {
+export function robotsGate(fetchImpl, hosts) {
   const byHost = new Map();
   return async (url) => {
     if (!byHost.has(url.hostname)) {
@@ -143,8 +161,8 @@ function skip(form, fieldKey, label, required, reason) {
   form.onScreenOnly.push({ fieldKey, label: clipped(label, MAX_SHORT_LABEL), required, reason });
 }
 
-function standardField(form, fieldKey, label, required, kind) {
-  form.standard.push({ fieldKey, label: clipped(label, MAX_SHORT_LABEL), required, kind });
+function standardField(form, fieldKey, label, required, kind, role = null) {
+  form.standard.push({ fieldKey, label: clipped(label, MAX_SHORT_LABEL), required, kind, ...(role ? { role } : {}) });
 }
 
 function optionList(labels) {
@@ -307,6 +325,72 @@ export function parseLeverForm(html) {
     claimed.add(name);
     skip(form, name, name, isRequired(name), 'is a form control cv-apply does not read');
   }
+  return finishForm(form);
+}
+
+export function parseAshbyForm(snapshot) {
+  const doc = objectOf(snapshot);
+  if (doc.fieldEntriesTruncated === true) throw new UserError('The Ashby form has more questions than cv-apply reads, so cv-apply saved nothing.');
+  const entries = (Array.isArray(doc.fieldEntries) ? doc.fieldEntries : []).map(objectOf).filter((entry) => entry.visible === true);
+  if (entries.length === 0) throw new UserError('cv-apply found no questions on the Ashby form, so it saved nothing.');
+  if (entries.some((entry) => entry.controlRequired === true) && !entries.some((entry) => entry.titleRequired === true)) {
+    throw new UserError('cv-apply could not tell which Ashby questions are required, because the page no longer marks them the way cv-apply expects, so it saved nothing.');
+  }
+  const form = emptyForm();
+  let phoneTaken = false;
+  for (const entry of entries) {
+    const key = typeof entry.path === 'string' ? entry.path : '';
+    const label = textOf(entry.title).replace(/\s*\*$/, '');
+    const required = entry.hasTitle !== true || entry.titleRequired === true || entry.controlRequired === true;
+    const widget = typeof entry.widget === 'string' && entry.widget ? entry.widget : 'unknown';
+    if (!key) {
+      skip(form, null, label, required, 'has no field name');
+      continue;
+    }
+    if (key === '_systemfield_name' && widget === 'text') {
+      standardField(form, key, label || 'Name', required, 'text', 'name');
+      continue;
+    }
+    if (key === '_systemfield_email' && widget === 'text') {
+      standardField(form, key, label || 'Email', required, 'text', 'email');
+      continue;
+    }
+    if (key === '_systemfield_resume' && widget === 'file') {
+      standardField(form, key, label || 'Resume', required, 'file', 'resume');
+      continue;
+    }
+    if (key === '_systemfield_location' && widget === 'autocomplete') {
+      standardField(form, key, label || 'Location', required, 'text', 'location');
+      continue;
+    }
+    if (widget === 'file') {
+      if (/\bcover letter\b/i.test(label)) standardField(form, key, label, required, 'file', 'cover_letter');
+      else skip(form, key, label, required, 'asks for a file cv-apply does not upload');
+      continue;
+    }
+    if (widget === 'text' && entry.inputType === 'tel' && !phoneTaken && ASHBY_PHONE.test(label) && !ASHBY_NOT_OWN_PHONE.test(label)) {
+      phoneTaken = true;
+      standardField(form, key, label, required, 'text', 'phone');
+      continue;
+    }
+    const block = entry.survey === true && ASHBY_EEO_SECTION.test(textOf(entry.section)) ? 'eeoc' : null;
+    const description = clipped(textOf(entry.description), MAX_DESCRIPTION);
+    if (widget === 'text' || widget === 'textarea') {
+      addField(form, { fieldKey: key, label, description, required, kind: 'text', multiline: widget === 'textarea', options: [], block });
+      continue;
+    }
+    if (widget === 'yesno' || widget === 'radio-group' || widget === 'checkbox-group') {
+      const list = optionList(Array.isArray(entry.options) ? entry.options : []);
+      if (list.reason) {
+        skip(form, key, label, required, list.reason);
+        continue;
+      }
+      addField(form, { fieldKey: key, label, description, required, kind: choiceKind(list.options, widget === 'checkbox-group'), multiline: false, options: list.options, block });
+      continue;
+    }
+    skip(form, key, label, required, ASHBY_UNSUPPORTED[widget] ?? ASHBY_UNSUPPORTED.unknown);
+  }
+  if (!form.standard.some((entry) => entry.role === 'email')) throw new UserError('The Ashby page has no email field cv-apply recognises, so it saved nothing.');
   return finishForm(form);
 }
 

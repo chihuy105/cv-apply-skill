@@ -182,7 +182,9 @@ function matchApplicantLink(applicant, questionLabel) {
 
 function fillStandardField(entry, { applicant, pdf, missing }) {
   const required = entry.required === true;
-  const names = typeof entry.fieldKey === 'string' ? entry.fieldKey.split(',').map((part) => part.trim()).filter(Boolean) : [];
+  const names = typeof entry.role === 'string' && entry.role
+    ? [entry.role]
+    : typeof entry.fieldKey === 'string' ? entry.fieldKey.split(',').map((part) => part.trim()).filter(Boolean) : [];
   let value = null;
   let origin = 'left-empty';
   let applicantField = false;
@@ -246,7 +248,7 @@ function fillStandardField(entry, { applicant, pdf, missing }) {
 }
 
 function buildFields({ home, job, applicant, pdf }) {
-  const parsedSource = job.source === 'lever' || (job.source === 'greenhouse' && !String(job.sourceId).startsWith('eu-'));
+  const parsedSource = job.source === 'lever' || job.source === 'ashby' || (job.source === 'greenhouse' && !String(job.sourceId).startsWith('eu-'));
   if (!parsedSource) {
     return {
       form: {
