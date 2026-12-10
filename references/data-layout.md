@@ -220,7 +220,7 @@ Local mirror of applied jobs kept for offline fallback, repost deduplication and
 
 ## questions.json
 
-Written only by `question answer` and `question forget`; `apply questions` never writes it.
+Written only by `question answer`, `question forget` and the `question sync` commands; `apply questions` never writes it.
 
 ```json
 {
@@ -263,9 +263,16 @@ Written only by `question answer` and `question forget`; `apply questions` never
   - `currency`: `<ISO code>/<year|month|hour>` read from the question's wording, such as `USD/year`, or null when the wording names no single currency and period; an answer with a null currency is used only for `jobId`.
   - `source`: `manual` (the user's own answer, or an earlier answer the user picked unchanged) or `ai-draft` (written by the AI for this job and accepted by the user as written); an answer without it reads as `manual`. `question answer` accepts `ai-draft` only for a `draftable` question, so such an answer is always `never` scope.
   - `draftable`: true when the answer was given to a multi-line free-text question cv-apply lets the AI draft (no rule matched its wording, so not a link, eligibility, pay, legal, background or demographic question, and not in a demographic block). Only such answers are offered as `draftCandidates`; answers saved before this field existed are never offered.
+  - `category`: the category cv-apply worked out when the answer was saved, or the page's category for an answer that came from CVBuilderKit; answers saved before answer sync existed have none, and such an answer is sent to CVBuilderKit only when its job's saved form shows it is not a diversity or background-check question.
+  - `remote`: present once the answer is synced with CVBuilderKit: `id` (the answer's id there), `updatedAt` (the page's last change time exactly as CVBuilderKit wrote it) and `base` (the answer as both sides last agreed, which tells a change made here from a change made on the page).
+    `pushBase` is present only between `question sync` and `question sync record`.
   - A saved answer is reused only when the new form asks the same wording with the same kind of answer, every saved option is still on the form exactly (a checkbox needs the identical option list), its scope is still allowed, and the job, its region or its currency matches as above; an answer given for the same job wins over others.
   - For a `draftable` question with no answer for its job, `apply questions` and `question list --job` list up to 5 earlier draftable answers given for other jobs under `answer.draftCandidates` (most similar wording first, then newest, each with `similarity` from 0 to 1 and the earlier job's `jobTitle` and `company`); they are a starting point the AI rewrites, never filled in as they are.
 - At most 2000 questions; `question answer` refuses a new question when the bank is full.
+- `sync`: `accountEmail` (the lower-case email of the CVBuilderKit account the bank syncs with, set by the first `question sync --bind`), `boundAt`, `lastSyncAt` and `tombstones` (answers deleted here with `question forget` that may still be on CVBuilderKit, each `{ remoteId, updatedAt, questionId, forgottenAt }`, at most 2000, oldest dropped first).
+  The next sync deletes a tombstoned answer on CVBuilderKit unless the page changed it after the forget, in which case the page's version comes back here.
+  `question sync unbind` empties all of it and removes every `remote`.
+  A missing `sync` reads as not linked.
 - An older file whose entries have no `answers` list is read with an empty one.
 
 ## forms/
