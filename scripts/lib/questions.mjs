@@ -41,6 +41,7 @@ const ANSWER_HINTS = 5;
 const MIN_SEARCH = 2;
 const MAX_SEARCH = 100;
 const CHOICE_KINDS = new Set(['yes-no', 'single-choice', 'multi-choice', 'checkbox']);
+export const MAX_TOMBSTONES = 2000;
 
 export function questionIdFor(label) {
   return `q-${createHash('sha256').update(normalizeText(label)).digest('hex').slice(0, 12)}`;
@@ -65,6 +66,14 @@ export function classifyField({ label, kind, multiline = false, block = null }) 
     unit: answerKind === 'number' ? 'years' : null,
     draftable: matched === OTHER && kind === 'text' && multiline === true,
   };
+}
+
+export function categoryOfText(label) {
+  return ruleFor(normalizeText(String(label ?? '')), null).category;
+}
+
+export function isSensitiveCategory(category) {
+  return (RULES.find((rule) => rule.category === category) ?? OTHER).sensitive;
 }
 
 function stripWorkWords(text) {
@@ -133,12 +142,33 @@ export function loadForm(home, jobId) {
   return doc;
 }
 
-function bankOf(doc) {
+export function bankOf(doc) {
   if (!Array.isArray(doc.questions)) doc.questions = [];
   for (const entry of doc.questions) {
     if (!Array.isArray(entry.answers)) entry.answers = [];
   }
   return doc.questions;
+}
+
+export function syncStateOf(doc) {
+  if (!doc.sync || typeof doc.sync !== 'object' || Array.isArray(doc.sync)) doc.sync = {};
+  const sync = doc.sync;
+  if (typeof sync.accountEmail !== 'string') sync.accountEmail = null;
+  if (typeof sync.boundAt !== 'string') sync.boundAt = null;
+  if (typeof sync.lastSyncAt !== 'string') sync.lastSyncAt = null;
+  if (!Array.isArray(sync.tombstones)) sync.tombstones = [];
+  return sync;
+}
+
+function tombstoneLinked(doc, questionId, removed, now) {
+  const linked = removed.filter((answer) => answer.remote && typeof answer.remote.id === 'string');
+  if (linked.length === 0) return;
+  const sync = syncStateOf(doc);
+  for (const answer of linked) {
+    sync.tombstones = sync.tombstones.filter((stone) => stone.remoteId !== answer.remote.id);
+    sync.tombstones.push({ remoteId: answer.remote.id, updatedAt: typeof answer.remote.updatedAt === 'string' ? answer.remote.updatedAt : null, questionId, forgottenAt: now });
+  }
+  if (sync.tombstones.length > MAX_TOMBSTONES) sync.tombstones.splice(0, sync.tombstones.length - MAX_TOMBSTONES);
 }
 
 function optionHint(options) {
@@ -172,7 +202,7 @@ function choiceRefusal(value, options, search) {
   return `value must be exactly one of the form's ${options.length} options; ${found}. Find the exact text with question options <jobId> <questionId> --search <words>.`;
 }
 
-function checkValue(value, kind, options, { search = false } = {}) {
+export function checkValue(value, kind, options, { search = false } = {}) {
   if (kind === 'text') {
     if (typeof value !== 'string') throw new UserError('value must be text for this question.');
     const text = value.replace(/\r\n?/g, '\n').replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/g, ' ').trim();
@@ -202,7 +232,7 @@ function checkValue(value, kind, options, { search = false } = {}) {
   throw new UserError(`cv-apply cannot save an answer for a ${kind} question.`);
 }
 
-function reuseKey(answer) {
+export function reuseKey(answer) {
   if (answer.scope === 'global') return 'global';
   if (answer.scope === 'region' && answer.region) return `region:${answer.region}`;
   if (answer.scope === 'currency' && answer.currency) return `currency:${answer.currency}`;
@@ -403,12 +433,14 @@ export function answerQuestion(home, input, { now = new Date().toISOString() } =
     value,
     kind: classified.kind,
     options: field.search === true ? [] : [...field.options],
+    ...(field.search === true ? { search: true } : {}),
     scope,
     jobId,
     region: scope === 'region' ? regionKey(job.location) : null,
     currency: scope === 'currency' ? currencyKey(field.label) : null,
     source,
     draftable: classified.draftable,
+    category: classified.category,
     savedAt: now,
   };
   const key = reuseKey(answer);
@@ -429,6 +461,8 @@ export function answerQuestion(home, input, { now = new Date().toISOString() } =
     entry.category = classified.category;
     entry.sensitive = classified.sensitive;
     entry.updatedAt = now;
+    const linked = entry.answers.find((item) => reuseKey(item) === key && item.remote && typeof item.remote.id === 'string');
+    if (linked) answer.remote = { ...linked.remote };
     entry.answers = entry.answers.filter((item) => reuseKey(item) !== key);
     entry.answers.push(answer);
     trimAnswers(entry);
@@ -473,7 +507,7 @@ export function searchOptions(home, { jobId, questionId, search }) {
   };
 }
 
-export function forgetQuestion(home, questionId, { jobId = null } = {}) {
+export function forgetQuestion(home, questionId, { jobId = null, now = new Date().toISOString() } = {}) {
   if (typeof questionId !== 'string' || !questionId) throw new UserError('question forget needs a question id from question list.');
   const job = jobId === null ? null : requireJobId(jobId);
   return updateDocument(home, 'questions', (doc) => {
@@ -483,14 +517,15 @@ export function forgetQuestion(home, questionId, { jobId = null } = {}) {
     const entry = bank[index];
     if (job === null) {
       bank.splice(index, 1);
+      tombstoneLinked(doc, entry.id, entry.answers, now);
       return { questionId, answersRemoved: entry.answers.length, questionRemoved: true };
     }
-    const before = entry.answers.length;
+    const removed = entry.answers.filter((answer) => answer.jobId === job);
+    if (removed.length === 0) throw new UserError(`${questionId} has no answer given for ${job}.`);
     entry.answers = entry.answers.filter((answer) => answer.jobId !== job);
-    const answersRemoved = before - entry.answers.length;
-    if (answersRemoved === 0) throw new UserError(`${questionId} has no answer given for ${job}.`);
+    tombstoneLinked(doc, entry.id, removed, now);
     const questionRemoved = entry.answers.length === 0;
     if (questionRemoved) bank.splice(index, 1);
-    return { questionId, answersRemoved, questionRemoved };
+    return { questionId, answersRemoved: removed.length, questionRemoved };
   });
 }

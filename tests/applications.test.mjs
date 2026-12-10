@@ -887,7 +887,7 @@ test('job select and apply record honour a saved cv decide result', (t) => {
   );
   const otherCvCli = runCli(home, ['job', 'select', 'linkedin:4300000003', '--profile', 'mobile']);
   assert.equal(otherCvCli.status, 2);
-  assert.equal(JSON.parse(otherCvCli.stderr).error, 'This job is outside the job areas of profile Mobile.');
+  assert.equal(JSON.parse(otherCvCli.stderr).error, 'The saved CV decision chose cv-other, not cv-mobile-1 of profile mobile.');
 
   decideCvForJob(
     home,
@@ -897,7 +897,10 @@ test('job select and apply record honour a saved cv decide result', (t) => {
     },
     { jobId: 'linkedin:4300000004', now: NOW },
   );
-  assert.throws(() => selectJobs(home, ['linkedin:4300000004'], 'mobile'), expectedErr);
+  assert.throws(
+    () => selectJobs(home, ['linkedin:4300000004'], 'mobile'),
+    (err) => err instanceof UserError && err.message.startsWith('No CV matched linkedin:4300000004 at 60% or more (saved decision needs-variant, best 25%)'),
+  );
 
   decideCvForJob(
     home,
@@ -981,4 +984,139 @@ test('recordApplication sets localDate and default appliedDate from timeZone, an
   assert.equal(listed.applications[0].mode, 'manual');
   assert.equal(listed.applications[0].localDate, '2026-12-02');
   assert.equal(listed.applications[0].evidence, null);
+});
+
+test('job select refuses a job its saved cv decide result does not support and re-checks a tailored copy', (t) => {
+  const home = makeHome(t);
+  addMobileProfile(home);
+  const LATER = '2026-12-02T09:00:00.000Z';
+  const copy = (id, cvId, tags, review) => ({
+    id,
+    name: id,
+    description: 'Tailored mobile roles',
+    cvId,
+    cvTitle: `${id} CV`,
+    basedOnCvId: 'cv-mobile-1',
+    tags,
+    ...(review ? { review } : {}),
+    search: {
+      keywords: ['Flutter'],
+      locations: ['Ho Chi Minh City'],
+      workTypes: ['hybrid'],
+      seniority: ['mid-senior'],
+      postedWithin: 'week',
+    },
+  });
+  const passed = { verdict: 'passed', protectedFieldsMatch: true };
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, copy('mobile-go', 'cv-mobile-go', ['Go', 'Kafka', 'Flutter'], passed), NOW);
+    upsertProfile(doc, copy('mobile-thin', 'cv-mobile-thin', ['Go'], passed), NOW);
+    upsertProfile(doc, copy('mobile-unrev', 'cv-mobile-unrev', ['Go', 'Kafka', 'Flutter'], null), NOW);
+  });
+  const ids = ['4400000001', '4400000002', '4400000003', '4400000004', '4400000005', '4400000006'];
+  updateDocument(home, 'jobs', (doc) => {
+    mergeJobs(
+      doc,
+      ids.map((id) => ({ profileId: 'mobile', card: linkedInCard({ id, url: `https://www.linkedin.com/jobs/view/${id}/`, company: `Acme ${id}`, title: 'Senior Flutter Go Engineer' }) })),
+      { now: NOW },
+    );
+  });
+  const variantDecide = (jobId) => decideCvForJob(
+    home,
+    { jobTags: ['Go', 'Kafka', 'Redis', 'Flutter'], candidates: [{ cvId: 'cv-mobile-1', profileId: 'mobile', tags: ['Flutter', 'Go'] }] },
+    { jobId, now: NOW },
+  );
+  const jobOf = (jobId) => readDocument(home, 'jobs').jobs[jobId];
+
+  variantDecide('linkedin:4400000001');
+  assert.throws(
+    () => selectJobs(home, ['linkedin:4400000001'], 'mobile'),
+    (err) => err instanceof UserError && err.message.startsWith('No CV matched linkedin:4400000001 at 60% or more (saved decision needs-variant, best 50%)'),
+  );
+  assert.equal(jobOf('linkedin:4400000001').status, 'new');
+
+  const copySelected = selectJobs(home, ['linkedin:4400000001'], 'mobile-go', { now: LATER });
+  assert.deepEqual(copySelected.selected[0].cvCheck, { ok: true, reason: null });
+  const recheck = jobOf('linkedin:4400000001').cvDecision;
+  assert.equal(recheck.action, 'use');
+  assert.equal(recheck.cvId, 'cv-mobile-go');
+  assert.equal(recheck.profileId, 'mobile-go');
+  assert.equal(recheck.overlapPercent, 75);
+  assert.deepEqual(recheck.jobTags, ['Go', 'Kafka', 'Redis', 'Flutter']);
+  assert.equal(recheck.decidedAt, LATER);
+
+  variantDecide('linkedin:4400000002');
+  assert.throws(
+    () => selectJobs(home, ['linkedin:4400000002'], 'mobile-thin', { now: LATER }),
+    (err) => err instanceof UserError && err.message.startsWith('Tailored CV profile mobile-thin does not reach 60% on the saved job tags of linkedin:4400000002'),
+  );
+  assert.equal(jobOf('linkedin:4400000002').cvDecision.action, 'needs-variant');
+
+  variantDecide('linkedin:4400000003');
+  assert.throws(
+    () => selectJobs(home, ['linkedin:4400000003'], 'mobile-unrev', { now: LATER }),
+    (err) => err instanceof UserError && err.message === 'Tailored CV profile mobile-unrev needs a passed or flagged review with protectedFieldsMatch: true.',
+  );
+  assert.equal(jobOf('linkedin:4400000003').cvDecision.action, 'needs-variant');
+
+  decideCvForJob(
+    home,
+    { jobTags: ['Go', 'Kafka'], candidates: [{ cvId: 'cv-mobile-go', profileId: 'mobile-go', tags: ['Go', 'Kafka'] }] },
+    { jobId: 'linkedin:4400000004', now: NOW },
+  );
+  selectJobs(home, ['linkedin:4400000004'], 'mobile-go', { now: LATER });
+  assert.equal(jobOf('linkedin:4400000004').cvDecision.overlapPercent, 100);
+  assert.equal(jobOf('linkedin:4400000004').cvDecision.decidedAt, NOW);
+
+  const undecided = selectJobs(home, ['linkedin:4400000005'], 'mobile');
+  assert.equal(undecided.selected[0].status, 'potential');
+  assert.equal(undecided.selected[0].cvCheck.ok, false);
+  assert.match(undecided.selected[0].cvCheck.reason, /^Run cv decide linkedin:4400000005 again/);
+
+  variantDecide('linkedin:4400000006');
+  const cli = runCli(home, ['job', 'select', 'linkedin:4400000006', '--profile', 'mobile-go']);
+  assert.equal(cli.status, 0, cli.stderr);
+  assert.equal(JSON.parse(cli.stdout).selected[0].cvCheck.ok, true);
+  const cliDecision = jobOf('linkedin:4400000006').cvDecision;
+  assert.equal(cliDecision.action, 'use');
+  assert.equal(typeof cliDecision.decidedAt, 'string');
+  assert.equal(Number.isNaN(Date.parse(cliDecision.decidedAt)), false);
+});
+
+test('job select never promotes a tailored copy that has no tags of its own', (t) => {
+  const home = makeHome(t);
+  addMobileProfile(home);
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'mobile-notags',
+      name: 'mobile-notags',
+      description: 'Tailored mobile roles',
+      cvId: 'cv-mobile-notags',
+      cvTitle: 'mobile-notags CV',
+      basedOnCvId: 'cv-mobile-1',
+      review: { verdict: 'passed', protectedFieldsMatch: true },
+      search: {
+        keywords: ['Go', 'Kafka', 'Flutter'],
+        locations: ['Ho Chi Minh City'],
+        workTypes: ['hybrid'],
+        seniority: ['mid-senior'],
+        postedWithin: 'week',
+      },
+    }, NOW);
+  });
+  updateDocument(home, 'jobs', (doc) => {
+    mergeJobs(doc, [{ profileId: 'mobile', card: linkedInCard({ id: '4500000001', url: 'https://www.linkedin.com/jobs/view/4500000001/', company: 'Acme 4500000001', title: 'Senior Flutter Go Engineer' }) }], { now: NOW });
+  });
+  decideCvForJob(
+    home,
+    { jobTags: ['Go', 'Kafka', 'Redis', 'Flutter'], candidates: [{ cvId: 'cv-mobile-1', profileId: 'mobile', tags: ['Flutter', 'Go'] }] },
+    { jobId: 'linkedin:4500000001', now: NOW },
+  );
+  assert.throws(
+    () => selectJobs(home, ['linkedin:4500000001'], 'mobile-notags', { now: '2026-12-02T09:00:00.000Z' }),
+    (err) => err instanceof UserError && err.message.startsWith('Tailored CV profile mobile-notags does not reach 60% on the saved job tags of linkedin:4500000001'),
+  );
+  const decision = readDocument(home, 'jobs').jobs['linkedin:4500000001'].cvDecision;
+  assert.equal(decision.action, 'needs-variant');
+  assert.equal(decision.decidedAt, NOW);
 });

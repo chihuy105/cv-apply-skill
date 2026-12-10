@@ -159,8 +159,8 @@ Written by discovery and by `job add`; one entry per job, keyed `<source>:<sourc
 - Description retention: a saved description is deleted 60 days after its job is closed (`closedAt`) or skipped (`skippedAt`, or `descriptionFetchedAt` when `skippedAt` is missing); applied jobs keep theirs. The `descriptions/` folder keeps at most 3,000 files, and when more remain the descriptions of closed and skipped jobs go first, then those of the jobs seen longest ago, never `potential` or applied ones; `.txt` files no job points to are deleted.
 - `status`: `new`, `potential`, `eligible`, `applied`, `skipped` or `closed`.
 - `selectedProfileId`: the profile id set by `job select` when `status` becomes `potential`, cleared to `null` by `job unselect`; `potential` jobs are never closed as unseen.
-- `cvDecision`: the last `cv decide <jobId>` result for this job, replaced by each decide: `action` (`use`, `needs-variant` or `needs-variant-confirm`), `cvId` and `profileId` (null unless `use`), `overlapPercent` (the best CV's, or null when there was no CV), `jobTags` and `jobTagSource` as decide printed them, the job's `jobTitle` and `descriptionSha256` at that moment, and `decidedAt`. Missing means no decide has run.
-  `job select` and `apply record` count a job as inside a profile's job areas when `action` is `use` with that profile's `cvId` and the job's title and saved description are still the ones it was decided on.
+- `cvDecision`: the last `cv decide <jobId>` result for this job, replaced by each decide, and by `job select` with a reviewed tailored copy's profile when the copy reaches 60% on the saved `jobTags` (same tags, `action: "use"`, the copy's `cvId` and `profileId`): `action` (`use`, `needs-variant` or `needs-variant-confirm`), `cvId` and `profileId` (null unless `use`), `overlapPercent` (the best CV's, or null when there was no CV), `jobTags` and `jobTagSource` as decide printed them, the job's `jobTitle` and `descriptionSha256` at that moment, and `decidedAt`. Missing means no decide has run.
+  `apply record` counts a job as inside a profile's job areas when `action` is `use` with that profile's `cvId` and the job's title and saved description are still the ones it was decided on; `job select` accepts a job with such a fresh result only when it passes the apply CV check (`use` with that profile's `cvId` at 60% or more, and a reviewed copy for a tailored profile).
 - Dedupe: a job key already in the file is the same job.
   A new id whose company, title and location match a stored job, ignoring case, spacing, punctuation and Unicode width, is a duplicate (a LinkedIn repost, or the same job added by hand) when that job was first seen within the last 30 days or has been applied for (`status: "applied"` or listed in `applications.json`) at any age.
   A duplicate is not stored as its own job: its id and link go into that job's `alternates`, and an id already listed there stays a duplicate of that job.
@@ -220,7 +220,7 @@ Local mirror of applied jobs kept for offline fallback, repost deduplication and
 
 ## questions.json
 
-Written only by `question answer` and `question forget`; `apply questions` never writes it.
+Written only by `question answer`, `question forget` and the `question sync` commands; `apply questions` never writes it.
 
 ```json
 {
@@ -263,9 +263,16 @@ Written only by `question answer` and `question forget`; `apply questions` never
   - `currency`: `<ISO code>/<year|month|hour>` read from the question's wording, such as `USD/year`, or null when the wording names no single currency and period; an answer with a null currency is used only for `jobId`.
   - `source`: `manual` (the user's own answer, or an earlier answer the user picked unchanged) or `ai-draft` (written by the AI for this job and accepted by the user as written); an answer without it reads as `manual`. `question answer` accepts `ai-draft` only for a `draftable` question, so such an answer is always `never` scope.
   - `draftable`: true when the answer was given to a multi-line free-text question cv-apply lets the AI draft (no rule matched its wording, so not a link, eligibility, pay, legal, background or demographic question, and not in a demographic block). Only such answers are offered as `draftCandidates`; answers saved before this field existed are never offered.
+  - `category`: the category cv-apply worked out when the answer was saved, or the page's category for an answer that came from CVBuilderKit; answers saved before answer sync existed have none, and such an answer is sent to CVBuilderKit only when its job's saved form shows it is not a diversity or background-check question.
+  - `remote`: present once the answer is synced with CVBuilderKit: `id` (the answer's id there), `updatedAt` (the page's last change time exactly as CVBuilderKit wrote it) and `base` (the answer as both sides last agreed, which tells a change made here from a change made on the page).
+    `pushBase` is present only between `question sync` and `question sync record`.
   - A saved answer is reused only when the new form asks the same wording with the same kind of answer, every saved option is still on the form exactly (a checkbox needs the identical option list), its scope is still allowed, and the job, its region or its currency matches as above; an answer given for the same job wins over others.
   - For a `draftable` question with no answer for its job, `apply questions` and `question list --job` list up to 5 earlier draftable answers given for other jobs under `answer.draftCandidates` (most similar wording first, then newest, each with `similarity` from 0 to 1 and the earlier job's `jobTitle` and `company`); they are a starting point the AI rewrites, never filled in as they are.
 - At most 2000 questions; `question answer` refuses a new question when the bank is full.
+- `sync`: `accountEmail` (the lower-case email of the CVBuilderKit account the bank syncs with, set by the first `question sync --bind`), `boundAt`, `lastSyncAt` and `tombstones` (answers deleted here with `question forget` that may still be on CVBuilderKit, each `{ remoteId, updatedAt, questionId, forgottenAt }`, at most 2000, oldest dropped first).
+  The next sync deletes a tombstoned answer on CVBuilderKit unless the page changed it after the forget, in which case the page's version comes back here.
+  `question sync unbind` empties all of it and removes every `remote`.
+  A missing `sync` reads as not linked.
 - An older file whose entries have no `answers` list is read with an empty one.
 
 ## forms/

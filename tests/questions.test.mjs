@@ -734,6 +734,33 @@ test('L: AI-written drafts are kept per job, offered as candidates for similar q
   assert.equal(JSON.parse(cliRes.stdout).saved.source, 'ai-draft');
 });
 
+test('M: answers carry their category, re-answering keeps the remote link and forget leaves tombstones only for linked answers', (t) => {
+  const home = makeHome(t);
+  addLeverJob(home, UUID_A, 'Canada');
+  const qId = saveHandMadeForm(home, JOB_A, { label: 'Are you legally authorized to work here?', kind: 'yes-no', options: ['Yes', 'No'] });
+  answerQuestion(home, { questionId: qId, jobId: JOB_A, value: 'Yes' }, { now: NOW });
+  assert.equal(readDocument(home, 'questions').questions[0].answers[0].category, 'work-authorisation');
+
+  updateDocument(home, 'questions', (doc) => {
+    doc.questions[0].answers[0].remote = { id: 'r1', updatedAt: '2026-12-10 01:00:00', base: 'x' };
+  });
+  answerQuestion(home, { questionId: qId, jobId: JOB_A, value: 'No' }, { now: NOW });
+  const afterReplace = readDocument(home, 'questions').questions.find((entry) => entry.id === qId);
+  assert.equal(afterReplace.answers.length, 1);
+  assert.equal(afterReplace.answers[0].value, 'No');
+  assert.equal(afterReplace.answers[0].remote.id, 'r1');
+
+  const forgotJob = forgetQuestion(home, qId, { jobId: JOB_A, now: NOW });
+  assert.deepEqual(forgotJob, { questionId: qId, answersRemoved: 1, questionRemoved: true });
+  assert.deepEqual(readDocument(home, 'questions').sync.tombstones, [
+    { remoteId: 'r1', updatedAt: '2026-12-10 01:00:00', questionId: qId, forgottenAt: NOW },
+  ]);
+
+  answerQuestion(home, { questionId: qId, jobId: JOB_A, value: 'Yes' }, { now: NOW });
+  forgetQuestion(home, qId, { now: NOW });
+  assert.equal(readDocument(home, 'questions').sync.tombstones.length, 1);
+});
+
 test('M: a long dropdown is listed by count, searched by words and answered with the exact option', (t) => {
   const home = makeHome(t);
   addLeverJob(home, UUID_A, 'Canada');

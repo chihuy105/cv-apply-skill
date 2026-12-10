@@ -44,6 +44,7 @@ import { createFormBrowser } from './lib/form-browser.mjs';
 import { decideCvForJob, matchCvTags } from './lib/cv-match.mjs';
 import { readJobTags } from './lib/job-tags.mjs';
 import { answerQuestion, forgetQuestion, listQuestions, searchOptions } from './lib/questions.mjs';
+import { DEFAULT_MAX_WRITES, recordSync, syncAnswers, unbindSync } from './lib/answer-sync.mjs';
 import { generatePdf, readGeneratedPdf } from './lib/pdf.mjs';
 
 const USAGE = `Usage: cv-apply <command>
@@ -89,6 +90,9 @@ const USAGE = `Usage: cv-apply <command>
   question answer             (one answer as JSON on stdin)
   question options <jobId> <questionId> --search <words>  (searches one choice question's options; writes nothing)
   question forget <questionId> [--job <jobId>]
+  question sync [--bind] [--max-writes <n>]  (every list_application_answers page as JSON on stdin)
+  question sync record        (save and delete results as JSON on stdin)
+  question sync unbind
   cv match                    (CV tags and job tags as JSON on stdin)
   cv decide [jobId]           (job tags and optional candidates as JSON on stdin)
   cap set <n> [--accept-risk]
@@ -168,6 +172,8 @@ async function run(argv) {
       'allow-same-company': { type: 'boolean' },
       unattended: { type: 'boolean' },
       token: { type: 'string' },
+      bind: { type: 'boolean' },
+      'max-writes': { type: 'string' },
       search: { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     },
@@ -435,6 +441,20 @@ async function run(argv) {
       }
       if (sub === 'forget' && rest.length === 1) {
         print(forgetQuestion(home, rest[0], { jobId: values.job ?? null }));
+        return 0;
+      }
+      if (sub === 'sync' && rest.length === 0) {
+        const raw = values['max-writes'];
+        const maxWrites = raw === undefined ? DEFAULT_MAX_WRITES : /^\d+$/.test(raw) ? Number(raw) : Number.NaN;
+        print(syncAnswers(home, parseJson(readStdin(), 'The sync input'), { bind: values.bind === true, maxWrites }));
+        return 0;
+      }
+      if (sub === 'sync' && rest.length === 1 && rest[0] === 'record') {
+        print(recordSync(home, parseJson(readStdin(), 'The sync record input')));
+        return 0;
+      }
+      if (sub === 'sync' && rest.length === 1 && rest[0] === 'unbind') {
+        print(unbindSync(home));
         return 0;
       }
       throw usage();
