@@ -9,21 +9,24 @@ import { fileURLToPath } from 'node:url';
 import { listApplications, recordApplication } from '../scripts/lib/applications.mjs';
 import {
   abortApply,
+  addHold,
   beginSubmit,
   completeSubmit,
   forgetSubmission,
   issueToken,
   listPending,
+  parseAutoReview,
   prepareApply,
   pruneSubmissions,
   recordApplyStop,
+  releaseHold,
   removePending,
 } from '../scripts/lib/apply.mjs';
 import { allowance, normalizeLimits, submittedRecords } from '../scripts/lib/apply-limits.mjs';
 import { withRunLock } from '../scripts/lib/discover.mjs';
 import { parseGreenhouseForm } from '../scripts/lib/forms.mjs';
-import { answerQuestion, requireJobId, saveForm } from '../scripts/lib/questions.mjs';
-import { disableApply, enableApply, setApplicant, upsertProfile, useAutoPdf } from '../scripts/lib/settings.mjs';
+import { answerQuestion, loadForm, requireJobId, saveForm } from '../scripts/lib/questions.mjs';
+import { disableApply, enableApply, enableUnattended, setApplicant, upsertProfile, useAutoPdf } from '../scripts/lib/settings.mjs';
 import { UserError, acquireApplyLock, initHome, readApplyLock, readDocument, readOptionalDocument, updateDocument, withLock } from '../scripts/lib/store.mjs';
 
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
@@ -653,9 +656,12 @@ test('pending lifecycle, completeSubmit, CLI confirm, removePending, and recordA
     /pending submit/,
   );
 
-  recordApplyStop(home, { jobId, kind: 'failed-submit', now: NOW, timeZone: TZ });
-  assert.equal(readDocument(home, 'pending').pending.length, 0);
+  const stop = recordApplyStop(home, { jobId, kind: 'failed-submit', now: NOW, timeZone: TZ });
+  assert.deepEqual(stop.effects, []);
+  assert.equal(readDocument(home, 'pending').pending.length, 1);
   assert.equal(readDocument(home, 'pending').limits.streaks.failedSubmits, 1);
+  removePending(home, jobId, { now: NOW });
+  assert.equal(readDocument(home, 'pending').pending.length, 0);
 
   const plan2 = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
   withLock(home, () => acquireApplyLock(home, jobId, NOW));
@@ -852,4 +858,146 @@ test('static invariants: no child_process/fetch in apply modules, no token/submi
   for (const symbol of ['issueToken', 'beginSubmit', 'recordApplyStop']) {
     assert.equal(cliSrc.includes(symbol), false);
   }
+});
+
+test('unattended prepare writes mode auto and its gate refuses off, other sources, same company, a match under 75%, unread on-screen blocks and held jobs', (t) => {
+  const { home, jobId, profileId, cvId } = setupReadyHome(t);
+  const off = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+  assert.equal(off.mode, 'auto');
+  assert.equal(off.ready, false);
+  assert.deepEqual(off.gates.filter((g) => !g.ok).map((g) => g.gate), ['unattended']);
+  assert.match(gateOf(off, 'unattended').reason, /apply unattended on --accept-risk/);
+
+  updateDocument(home, 'config', (config) => enableUnattended(config, true, NOW));
+  const ready = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+  assert.equal(ready.ready, true, JSON.stringify(ready.gates));
+  assert.equal(gateOf(ready, 'unattended').ok, true);
+  assert.equal(gateOf(prepareApply(home, jobId, { now: NOW, timeZone: TZ }), 'unattended'), undefined);
+
+  const same = prepareApply(home, jobId, { unattended: true, allowSameCompany: true, now: NOW, timeZone: TZ });
+  assert.match(gateOf(same, 'unattended').reason, /without --unattended/);
+
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[jobId].cvDecision.overlapPercent = 74;
+  });
+  const low = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+  assert.equal(gateOf(low, 'cv').ok, true);
+  assert.match(gateOf(low, 'unattended').reason, /75%/);
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[jobId].cvDecision.overlapPercent = 75;
+  });
+
+  const saved = loadForm(home, jobId);
+  saveForm(home, jobId, { ...saved, onScreenOnly: [...saved.onScreenOnly, { fieldKey: null, label: 'Demographic questions', required: false, reason: 'demographic questions are known only on screen' }] });
+  const blocks = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+  assert.match(gateOf(blocks, 'unattended').reason, /only see on screen \(Demographic questions\)/);
+  assert.equal(gateOf(prepareApply(home, jobId, { now: NOW, timeZone: TZ }), 'questions').ok, true);
+  saveForm(home, jobId, saved);
+
+  addHold(home, { jobId, kind: 'check', reason: 'A human check is on screen.', now: NOW });
+  const held = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+  assert.match(gateOf(held, 'unattended').reason, new RegExp(`apply unattended retry ${jobId}`));
+  assert.equal(prepareApply(home, jobId, { now: NOW, timeZone: TZ }).ready, true);
+  assert.equal(listPending(home).held.length, 1);
+  assert.deepEqual(releaseHold(home, jobId), { jobId, released: true });
+  assert.throws(() => releaseHold(home, jobId), UserError);
+  assert.equal(prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ }).ready, true);
+
+  for (const [source, sourceId, pattern] of [['linkedin', '5555555', /LinkedIn/], ['ashby', 'examplecorp-1111', /Greenhouse and Lever/]]) {
+    const otherId = `${source}:${sourceId}`;
+    updateDocument(home, 'config', (config) => enableApply(config, source, true, NOW));
+    updateDocument(home, 'jobs', (doc) => {
+      doc.jobs[otherId] = { ...doc.jobs[jobId], id: otherId, source, sourceId, url: null, company: `Other ${source}`, cvDecision: { action: 'use', cvId, profileId, overlapPercent: 80, jobTitle: doc.jobs[jobId].title, descriptionSha256: null, decidedAt: NOW } };
+    });
+    const other = prepareApply(home, otherId, { unattended: true, now: NOW, timeZone: TZ });
+    assert.equal(gateOf(other, 'unattended').ok, false);
+    assert.match(gateOf(other, 'unattended').reason, pattern);
+  }
+});
+
+test('parseAutoReview accepts only verdict, screenSha256 and short notes', () => {
+  assert.deepEqual(parseAutoReview({ verdict: 'passed', screenSha256: SCREEN_SHA, notes: '  ok\n ' }), { verdict: 'passed', screenSha256: SCREEN_SHA, notes: 'ok' });
+  assert.throws(() => parseAutoReview(null), UserError);
+  assert.throws(() => parseAutoReview({ verdict: 'yes', screenSha256: SCREEN_SHA }), UserError);
+  assert.throws(() => parseAutoReview({ verdict: 'passed', screenSha256: 'abc' }), UserError);
+  assert.throws(() => parseAutoReview({ verdict: 'passed', screenSha256: SCREEN_SHA, notes: 'x'.repeat(501) }), UserError);
+  assert.throws(() => parseAutoReview({ verdict: 'passed', screenSha256: SCREEN_SHA, extra: 1 }), UserError);
+});
+
+test('beginSubmit needs a passed auto review bound to the token screen for an unattended plan and keeps it as evidence', (t) => {
+  const { home, jobId } = setupReadyHome(t);
+  updateDocument(home, 'config', (config) => enableUnattended(config, true, NOW));
+  const plan = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+  withLock(home, () => acquireApplyLock(home, jobId, NOW));
+  const issue = () => issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, now: NOW }).token;
+  const begin = (token, autoReview) => beginSubmit(home, { jobId, token, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, autoReview, now: NOW, timeZone: TZ, random: () => 0 });
+
+  assert.throws(() => begin(issue(), null), (err) => err instanceof UserError && /auto review/.test(err.message));
+  assert.throws(() => begin(issue(), { verdict: 'failed', screenSha256: SCREEN_SHA }), (err) => err instanceof UserError && /did not pass/.test(err.message));
+  assert.throws(() => begin(issue(), { verdict: 'passed', screenSha256: OTHER_SCREEN_SHA }), (err) => err instanceof UserError && /another screen/.test(err.message));
+  assert.equal(readDocument(home, 'pending').pending.length, 0);
+
+  const record = begin(issue(), { verdict: 'passed', screenSha256: SCREEN_SHA, notes: 'Every field matches the plan.' });
+  assert.equal(record.mode, 'auto');
+  assert.deepEqual(record.autoReview, { verdict: 'passed', screenSha256: SCREEN_SHA, notes: 'Every field matches the plan.', reviewedAt: NOW });
+  const reviewPath = join(home, 'submissions/greenhouse_4012345/auto-review.json');
+  assert.equal(statSync(reviewPath).mode & 0o777, 0o600);
+  assert.equal(JSON.parse(readFileSync(reviewPath, 'utf8')).verdict, 'passed');
+
+  addHold(home, { jobId, kind: 'check', reason: 'An earlier stop.', now: NOW });
+  const done = completeSubmit(home, { jobId, confirmationText: 'Thank you for applying', confirmedBy: 'screen', now: NOW, timeZone: TZ });
+  assert.equal(done.application.mode, 'auto');
+  assert.match(done.application.notes, /in unattended mode, confirmed on screen/);
+  assert.match(done.mcpPayload.notes, /unattended mode/);
+  assert.equal(done.application.evidence.files.includes('auto-review.json'), true);
+  assert.deepEqual(listPending(home).held, []);
+
+  const assisted = setupReadyHome(t);
+  const aPlan = prepareApply(assisted.home, assisted.jobId, { now: NOW, timeZone: TZ });
+  withLock(assisted.home, () => acquireApplyLock(assisted.home, assisted.jobId, NOW));
+  const aIssue = () => issueToken(assisted.home, { jobId: assisted.jobId, planSha256: aPlan.planSha256, screenSha256: SCREEN_SHA, now: NOW }).token;
+  assert.throws(
+    () => beginSubmit(assisted.home, { jobId: assisted.jobId, token: aIssue(), planSha256: aPlan.planSha256, screenSha256: SCREEN_SHA, autoReview: { verdict: 'passed', screenSha256: SCREEN_SHA }, now: NOW, timeZone: TZ }),
+    (err) => err instanceof UserError && /unattended plan/.test(err.message),
+  );
+  const stale = join(assisted.home, 'submissions/greenhouse_4012345/auto-review.json');
+  writeFileSync(stale, '{}', { mode: 0o600 });
+  beginSubmit(assisted.home, { jobId: assisted.jobId, token: aIssue(), planSha256: aPlan.planSha256, screenSha256: SCREEN_SHA, now: NOW, timeZone: TZ, random: () => 0 });
+  const aDone = completeSubmit(assisted.home, { jobId: assisted.jobId, confirmedBy: 'user', now: NOW, timeZone: TZ });
+  assert.equal(aDone.application.mode, 'assisted');
+  assert.equal(existsSync(stale), false);
+  assert.equal(aDone.application.evidence.files.includes('auto-review.json'), false);
+  assert.doesNotMatch(aDone.application.notes, /unattended/);
+});
+
+test('CLI apply unattended on, off and retry, prepare --unattended, and apply send review input', (t) => {
+  const { home, jobId } = setupReadyHome(t);
+  const refused = runCli(home, ['apply', 'unattended', 'on']);
+  assert.equal(refused.status, 2);
+  assert.match(JSON.parse(refused.stderr).error, /--accept-risk/);
+  assert.equal(readDocument(home, 'config').apply?.unattended ?? null, null);
+
+  const on = runCli(home, ['apply', 'unattended', 'on', '--accept-risk']);
+  assert.equal(on.status, 0, on.stderr);
+  assert.equal(JSON.parse(on.stdout).unattended, true);
+  const prepared = runCli(home, ['apply', 'prepare', jobId, '--unattended']);
+  assert.equal(prepared.status, 0, prepared.stderr);
+  assert.equal(JSON.parse(prepared.stdout).mode, 'auto');
+  const status = runCli(home, ['status', '--browser', 'chrome']);
+  assert.equal(status.status, 0, status.stderr);
+  assert.equal(JSON.parse(status.stdout).apply.unattended.on, true);
+  const noHold = runCli(home, ['apply', 'unattended', 'retry', jobId]);
+  assert.equal(noHold.status, 2);
+  const off = runCli(home, ['apply', 'unattended', 'off']);
+  assert.equal(off.status, 0, off.stderr);
+  assert.equal(readDocument(home, 'config').apply.unattended, null);
+
+  const liveNow = new Date().toISOString();
+  const assistedPlan = prepareApply(home, jobId, { now: liveNow, timeZone: TZ });
+  withLock(home, () => acquireApplyLock(home, jobId, liveNow));
+  const { token } = issueToken(home, { jobId, planSha256: assistedPlan.planSha256, screenSha256: SCREEN_SHA, now: liveNow });
+  const send = runCli(home, ['apply', 'send', jobId, '--token', token], JSON.stringify({ verdict: 'passed', screenSha256: SCREEN_SHA }));
+  assert.equal(send.status, 2);
+  assert.match(JSON.parse(send.stderr).error, /unattended plan/);
+  assert.equal(readOptionalDocument(home, 'pending').pending.length, 0);
 });

@@ -273,10 +273,15 @@ export function applySettings(config) {
   const raw = config.apply && typeof config.apply === 'object' && !Array.isArray(config.apply) ? config.apply : {};
   const sources = raw.sources && typeof raw.sources === 'object' && !Array.isArray(raw.sources) ? raw.sources : {};
   const off = raw.linkedinOff && typeof raw.linkedinOff === 'object' && typeof raw.linkedinOff.reason === 'string' && typeof raw.linkedinOff.at === 'string' ? raw.linkedinOff : null;
+  const unattendedRaw = raw.unattended && typeof raw.unattended === 'object' && !Array.isArray(raw.unattended) ? raw.unattended : null;
+  const unattended = unattendedRaw && typeof unattendedRaw.enabledAt === 'string'
+    ? { enabledAt: unattendedRaw.enabledAt, riskAcceptedAt: typeof unattendedRaw.riskAcceptedAt === 'string' ? unattendedRaw.riskAcceptedAt : unattendedRaw.enabledAt }
+    : null;
   config.apply = {
     sources,
     linkedinApplyRiskAcceptedAt: typeof raw.linkedinApplyRiskAcceptedAt === 'string' ? raw.linkedinApplyRiskAcceptedAt : null,
     linkedinOff: off,
+    unattended,
   };
   return config.apply;
 }
@@ -311,6 +316,24 @@ export function disableApply(config, raw) {
   const source = applySource(raw);
   delete applySettings(config).sources[source];
   return { source, on: false, sources: listApplySources(config) };
+}
+
+export const UNATTENDED_NOTICE = 'With unattended sending on, cv-apply sends the applications for jobs you shortlisted without asking you before each one, once every check passes: at most your daily cap, one at a time and several minutes apart. Each application goes out in your name, you are answerable for what it says, and cv-apply cannot recall it once it is sent. Some employers treat applications they see as automated less favourably. cv-apply stops and leaves the job for you at any human check, emailed code, error, or question it does not know or has no saved answer for. You can turn it off at any time with apply unattended off. Do you want cv-apply to send applications without asking you each time?';
+
+export function enableUnattended(config, acceptRisk, now = new Date().toISOString()) {
+  const apply = applySettings(config);
+  if (acceptRisk !== true) {
+    throw new UserError(`${UNATTENDED_NOTICE} Turning on unattended sending needs --accept-risk, passed only after the user has read this notice and answered yes.`);
+  }
+  apply.unattended = { enabledAt: now, riskAcceptedAt: now };
+  return { unattended: true, enabledAt: now, riskAcceptedAt: now, notice: UNATTENDED_NOTICE, cap: effectiveCap(config) };
+}
+
+export function disableUnattended(config) {
+  const apply = applySettings(config);
+  const wasOn = apply.unattended !== null;
+  apply.unattended = null;
+  return { unattended: false, wasOn };
 }
 
 const APPLICANT_KEYS = ['firstName', 'lastName', 'email', 'phone', 'location', 'currentCompany', 'links', 'cvId'];
@@ -567,6 +590,8 @@ function applyStatus({ config, pending, applications, applyLock, now, timeZone }
     linkedin: { ...linkedin, usedToday: linkedinUsed, remaining: Math.max(0, linkedin.ceiling - linkedinUsed), utcDate: utcDateOf(now), pausedToday: limits.linkedin.pausedUtcDate === utcDateOf(now), rampStartedAt: limits.linkedin.rampStartedAt },
     pausedToday: limits.pausedLocalDate === localDateOf(now, timeZone),
     pending: pendingList.length,
+    held: pending && Array.isArray(pending.holds) ? pending.holds.length : 0,
+    unattended: apply.unattended ? { on: true, enabledAt: apply.unattended.enabledAt, riskAcceptedAt: apply.unattended.riskAcceptedAt } : { on: false, enabledAt: null, riskAcceptedAt: null },
     lock: applyLock,
     applicant: applicant ? { confirmedAt: applicant.confirmedAt, cvId: applicant.cvId } : null,
     generatedPdfs: true,

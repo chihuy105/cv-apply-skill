@@ -5,13 +5,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { beginSubmit, issueToken, prepareApply } from '../scripts/lib/apply.mjs';
+import { beginSubmit, issueToken, listPending, prepareApply } from '../scripts/lib/apply.mjs';
 import { closeFormWindow, fillApply, resultApply, reviewApply, sendApply } from '../scripts/lib/apply-run.mjs';
 import { FORM_PROFILE_DIR } from '../scripts/lib/form-browser.mjs';
 import { FormStop, validateSnapshot } from '../scripts/lib/form-page.mjs';
 import { parseGreenhouseForm, parseLeverForm } from '../scripts/lib/forms.mjs';
 import { answerQuestion, loadForm, saveForm } from '../scripts/lib/questions.mjs';
-import { disableApply, enableApply, setApplicant, upsertProfile } from '../scripts/lib/settings.mjs';
+import { disableApply, disableUnattended, enableApply, enableUnattended, setApplicant, upsertProfile } from '../scripts/lib/settings.mjs';
 import { UserError, acquireApplyLock, initHome, readApplyLock, readDocument, readOptionalDocument, updateDocument } from '../scripts/lib/store.mjs';
 
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
@@ -35,6 +35,10 @@ function runCli(home, args, envExtra = {}) {
     env: { ...process.env, CV_APPLY_HOME: home, TZ: 'UTC', ...envExtra },
     encoding: 'utf8',
   });
+}
+
+function turnOnUnattended(home) {
+  updateDocument(home, 'config', (config) => enableUnattended(config, true, NOW));
 }
 
 function readyGreenhouseFixture() {
@@ -1102,7 +1106,7 @@ test('body text mentioning security code alone does not trigger waiting-for-user
   assert.equal(res.outcome, 'unconfirmed');
 });
 
-test('unconfirmed submit keeps window, lock, pending and zero failed-submit streak, and blocks re-fill', (t) => {
+test('unconfirmed submit keeps window, lock and pending, counts one failed-submit streak, and blocks re-fill', (t) => {
   const { home, jobId, form } = setupGreenhouse(t);
   const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
   const harness = createFakeBrowserHarness(home, plan, form);
@@ -1114,7 +1118,7 @@ test('unconfirmed submit keeps window, lock, pending and zero failed-submit stre
   assert.equal(readApplyLock(home, NOW)?.jobId, jobId);
   const pendingDoc = readOptionalDocument(home, 'pending');
   assert.equal(pendingDoc.pending.length, 1);
-  assert.equal(pendingDoc.limits?.streaks?.failedSubmits ?? 0, 0);
+  assert.equal(pendingDoc.limits.streaks.failedSubmits, 1);
 
   assert.throws(
     () => fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS }),
@@ -1137,6 +1141,7 @@ test('submit guard refusal inside submit removes pending, closes window and rele
   assert.equal(res.kind, 'refused');
   assert.deepEqual(readOptionalDocument(home, 'pending').pending, []);
   assert.equal(readApplyLock(home, NOW), null);
+  assert.equal(readOptionalDocument(home, 'pending').limits.streaks.failedSubmits, 1);
 });
 
 test('submit call throwing after click still polls and confirms', (t) => {
@@ -1245,4 +1250,164 @@ test('CLI apply send, result and pending remove handle tokens and locks', (t) =>
   assert.equal(removed.status, 0, removed.stderr);
   assert.equal(JSON.parse(removed.stdout).removed, true);
   assert.deepEqual(readOptionalDocument(home, 'pending').pending, []);
+});
+
+test('unattended fill and send records mode auto, the auto review and an unattended dashboard note', (t) => {
+  const { home, jobId, form } = setupGreenhouse(t);
+  turnOnUnattended(home);
+  const plan = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+  assert.equal(plan.ready, true, JSON.stringify(plan.gates));
+  const harness = createFakeBrowserHarness(home, plan, form, {
+    onSubmit(state) {
+      state.url = 'https://job-boards.greenhouse.io/examplecorp/jobs/4012345/confirmation';
+      state.form = { found: false, id: '' };
+      state.headings = ['Thank you for applying to Example Corp!'];
+    },
+  });
+  const filled = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(filled.outcome, 'review');
+  assert.equal(filled.mode, 'auto');
+  assert.match(filled.note, /read-only reviewer/);
+  const sent = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, autoReview: { verdict: 'passed', screenSha256: filled.screenSha256, notes: 'Every field matches the plan.' }, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(sent.outcome, 'sent');
+  assert.equal(harness.log.filter((e) => e.op === 'submit').length, 1);
+  const app = readDocument(home, 'applications').applications.find((item) => item.jobId === jobId);
+  assert.equal(app.mode, 'auto');
+  assert.match(app.notes, /in unattended mode, confirmed on screen/);
+  assert.match(sent.mcpPayload.notes, /unattended mode/);
+  assert.equal(app.evidence.files.includes('auto-review.json'), true);
+  assert.equal(readApplyLock(home, NOW), null);
+});
+
+test('unattended send clicks nothing without a passed review or after unattended is turned off, and closes the window', (t) => {
+  const a = setupGreenhouse(t);
+  turnOnUnattended(a.home);
+  const aPlan = prepareApply(a.home, a.jobId, { unattended: true, now: NOW, timeZone: TZ });
+  const aHarness = createFakeBrowserHarness(a.home, aPlan, a.form);
+  const aFilled = fillApply(a.home, a.jobId, { browserFactory: aHarness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.throws(
+    () => sendApply(a.home, a.jobId, { browserFactory: aHarness.factory, token: aFilled.sendToken, now: NOW, timeZone: TZ, limits: FAST_LIMITS }),
+    (err) => err instanceof UserError && /auto review/.test(err.message),
+  );
+  assert.equal(aHarness.log.some((e) => e.op === 'submit'), false);
+  assert.equal(readApplyLock(a.home, NOW), null);
+  assert.equal(existsSync(join(a.home, FORM_PROFILE_DIR)), false);
+
+  const b = setupGreenhouse(t);
+  turnOnUnattended(b.home);
+  const bPlan = prepareApply(b.home, b.jobId, { unattended: true, now: NOW, timeZone: TZ });
+  const bHarness = createFakeBrowserHarness(b.home, bPlan, b.form);
+  const bFilled = fillApply(b.home, b.jobId, { browserFactory: bHarness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  const stopped = sendApply(b.home, b.jobId, { browserFactory: bHarness.factory, token: bFilled.sendToken, autoReview: { verdict: 'failed', screenSha256: bFilled.screenSha256, notes: 'The email on screen differs.' }, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(stopped.outcome, 'stopped');
+  assert.equal(stopped.kind, 'review');
+  assert.equal(stopped.window, 'closed');
+  assert.equal(stopped.held, true);
+  assert.equal(bHarness.log.some((e) => e.op === 'submit'), false);
+  assert.equal(readApplyLock(b.home, NOW), null);
+  assert.equal(listPending(b.home).held.find((h) => h.jobId === b.jobId)?.kind, 'review');
+
+  const c = setupGreenhouse(t);
+  turnOnUnattended(c.home);
+  const cPlan = prepareApply(c.home, c.jobId, { unattended: true, now: NOW, timeZone: TZ });
+  const cHarness = createFakeBrowserHarness(c.home, cPlan, c.form);
+  const cFilled = fillApply(c.home, c.jobId, { browserFactory: cHarness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  updateDocument(c.home, 'config', (config) => disableUnattended(config));
+  assert.throws(
+    () => sendApply(c.home, c.jobId, { browserFactory: cHarness.factory, token: cFilled.sendToken, autoReview: { verdict: 'passed', screenSha256: cFilled.screenSha256 }, now: NOW, timeZone: TZ, limits: FAST_LIMITS }),
+    (err) => err instanceof UserError && /Unattended sending is off/.test(err.message),
+  );
+  assert.equal(cHarness.log.some((e) => e.op === 'submit'), false);
+  assert.equal(readApplyLock(c.home, NOW), null);
+  assert.deepEqual(readOptionalDocument(c.home, 'pending').pending, []);
+});
+
+test('an unattended check stop closes the window, releases the lock and holds the job', (t) => {
+  const { home, jobId, form } = setupGreenhouse(t);
+  turnOnUnattended(home);
+  const plan = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+  let injected = false;
+  const harness = createFakeBrowserHarness(home, plan, form, {
+    onRead(state) {
+      if (!injected && state.controls.find((c) => c.id === 'first_name').value === 'Jane') {
+        injected = true;
+        state.iframes.push({ host: 'www.google.com', path: '/recaptcha/api2/bframe', width: 400, height: 580, visible: true });
+      }
+    },
+  });
+  const stopped = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(stopped.outcome, 'stopped');
+  assert.equal(stopped.kind, 'check');
+  assert.equal(stopped.window, 'closed');
+  assert.equal(readApplyLock(home, NOW), null);
+  assert.equal(existsSync(join(home, FORM_PROFILE_DIR)), false);
+  assert.equal(listPending(home).held[0].kind, 'check');
+  const again = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+  assert.equal(again.ready, false);
+  assert.match(again.gates.find((g) => g.gate === 'unattended').reason, /apply unattended retry/);
+});
+
+test('an unattended fill stops on an optional unknown question that the assisted fill leaves empty', (t) => {
+  const { home, jobId, form } = setupGreenhouse(t);
+  turnOnUnattended(home);
+  const plan = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+  const harness = createFakeBrowserHarness(home, plan, form);
+  harness.state.controls.push({ tag: 'input', type: 'text', id: 'extra_opt', name: 'extra_opt', label: 'How did you hear?', required: false, visible: true, value: '' });
+  const res = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(res.outcome, 'stopped');
+  assert.equal(res.kind, 'unplanned');
+  assert.equal(res.window, 'closed');
+  assert.equal(listPending(home).held[0].kind, 'unplanned');
+});
+
+test('an unattended fill waits for the pacing time before opening a window', (t) => {
+  const { home, jobId } = setupGreenhouse(t);
+  turnOnUnattended(home);
+  prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+  updateDocument(home, 'pending', (doc) => {
+    doc.limits = { pacing: { lastSubmitAt: NOW, nextAt: { any: '2026-12-01T10:05:00.000Z' } } };
+  });
+  let calls = 0;
+  assert.throws(
+    () => fillApply(home, jobId, { browserFactory: () => { calls += 1; return {}; }, now: NOW, timeZone: TZ }),
+    (err) => err instanceof UserError && /2026-12-01T10:05:00.000Z/.test(err.message),
+  );
+  assert.equal(calls, 0);
+  assert.equal(readApplyLock(home, NOW), null);
+});
+
+test('a second unconfirmed submit in a row pauses applying for the day, and apply result does not count again', (t) => {
+  const { home, jobId, form } = setupGreenhouse(t);
+  updateDocument(home, 'pending', (doc) => {
+    doc.limits = { streaks: { failedSubmits: 1 } };
+  });
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const harness = createFakeBrowserHarness(home, plan, form);
+  const filled = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  const res = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(res.outcome, 'unconfirmed');
+  const limits = readOptionalDocument(home, 'pending').limits;
+  assert.equal(limits.streaks.failedSubmits, 2);
+  assert.equal(limits.pausedLocalDate, '2026-12-01');
+  const again = resultApply(home, jobId, { browserFactory: harness.factory, now: NOW, limits: FAST_LIMITS });
+  assert.equal(again.outcome, 'unconfirmed');
+  assert.equal(readOptionalDocument(home, 'pending').limits.streaks.failedSubmits, 2);
+});
+
+test('an unattended submit that meets an emailed code keeps the window for the user and holds the job', (t) => {
+  const { home, jobId, form } = setupGreenhouse(t);
+  turnOnUnattended(home);
+  const plan = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+  const harness = createFakeBrowserHarness(home, plan, form, {
+    onSubmit(state) {
+      state.headings = ['Enter the security code sent to your email'];
+    },
+  });
+  const filled = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  const res = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, autoReview: { verdict: 'passed', screenSha256: filled.screenSha256 }, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(res.outcome, 'waiting-for-user');
+  assert.equal(res.window, 'open');
+  assert.equal(readApplyLock(home, NOW)?.jobId, jobId);
+  assert.equal(readOptionalDocument(home, 'pending').pending.length, 1);
+  assert.equal(listPending(home).held[0].kind, 'waiting-for-user');
 });
