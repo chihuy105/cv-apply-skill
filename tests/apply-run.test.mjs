@@ -1215,7 +1215,7 @@ test('resultApply rejects missing pending record and another job holding lock', 
   );
 });
 
-test('CLI apply send, result and pending remove handle tokens, locks and streaks', (t) => {
+test('CLI apply send, result and pending remove handle tokens and locks', (t) => {
   const { home, jobId } = setupGreenhouse(t);
   const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
 
@@ -1231,11 +1231,18 @@ test('CLI apply send, result and pending remove handle tokens, locks and streaks
   beginSubmit(home, { jobId, token: issued.token, planSha256: plan.planSha256, screenSha256: 'b'.repeat(64), now: liveNow, timeZone: TZ });
   assert.equal(readApplyLock(home)?.jobId, jobId);
 
+  const refused = runCli(home, ['apply', 'pending', 'remove', jobId]);
+  assert.equal(refused.status, 2);
+  assert.match(JSON.parse(refused.stderr).error, /in progress/);
+  assert.equal(readOptionalDocument(home, 'pending').pending.length, 1);
+
+  const aborted = runCli(home, ['apply', 'abort', jobId]);
+  assert.equal(aborted.status, 0, aborted.stderr);
+  assert.equal(readApplyLock(home), null);
+  assert.equal(readOptionalDocument(home, 'pending').pending.length, 1);
+
   const removed = runCli(home, ['apply', 'pending', 'remove', jobId]);
   assert.equal(removed.status, 0, removed.stderr);
-  const removedOut = JSON.parse(removed.stdout);
-  assert.equal(removedOut.removed, true);
+  assert.equal(JSON.parse(removed.stdout).removed, true);
   assert.deepEqual(readOptionalDocument(home, 'pending').pending, []);
-  assert.equal(readApplyLock(home), null);
-  assert.equal(readOptionalDocument(home, 'pending').limits.streaks.failedSubmits, 1);
 });

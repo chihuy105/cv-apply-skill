@@ -36,7 +36,7 @@ import { addManualJobFromInput } from './lib/manual.mjs';
 import { forgetDescription, showJob } from './lib/descriptions.mjs';
 import { parseSearchUrl } from './lib/search-url.mjs';
 import { listApplications, listJobs, markApplicationSynced, recordApplication, selectJobs, unselectJobs, updateApplication } from './lib/applications.mjs';
-import { abortApply, completeSubmit, forgetSubmission, listPending, prepareApply, recordApplyStop } from './lib/apply.mjs';
+import { abortApply, completeSubmit, forgetSubmission, listPending, prepareApply, removePending } from './lib/apply.mjs';
 import { closeFormWindow, fillApply, resultApply, reviewApply, sendApply } from './lib/apply-run.mjs';
 import { createFormBrowser } from './lib/form-browser.mjs';
 import { decideCvForJob, matchCvTags } from './lib/cv-match.mjs';
@@ -373,19 +373,14 @@ async function run(argv) {
           print(listPending(home));
           return 0;
         }
-        if (rest.length === 2 && (rest[0] === 'confirm' || rest[0] === 'remove')) {
-          const jobId = rest[1];
-          const lock = readApplyLock(home);
-          if (lock && lock.jobId !== jobId) {
-            throw new UserError(`An application for ${lock.jobId} is in progress; finish it or run apply abort ${lock.jobId} first.`);
-          }
-          if (!listPending(home).pending.some((item) => item.jobId === jobId)) {
-            throw new UserError(`No pending submit found for ${jobId}.`);
-          }
-          const result = rest[0] === 'confirm'
-            ? completeSubmit(home, { jobId, confirmedBy: 'user' })
-            : { jobId, removed: true, ...recordApplyStop(home, { jobId, kind: 'failed-submit' }) };
-          print({ ...result, windowClosed: closeFormWindow(home, { browserFactory: formBrowserFactory }) });
+        if (rest.length === 2 && rest[0] === 'confirm') {
+          assertNoApplyLock(home);
+          print(completeSubmit(home, { jobId: rest[1], confirmedBy: 'user' }));
+          return 0;
+        }
+        if (rest.length === 2 && rest[0] === 'remove') {
+          assertNoApplyLock(home);
+          print(removePending(home, rest[1]));
           return 0;
         }
       }

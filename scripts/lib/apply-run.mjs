@@ -703,7 +703,7 @@ function handOverOutput(id, outcome, step) {
     kind: outcome.kind,
     reason: outcome.reason,
     window: 'open',
-    next: `The user finishes it in the open window and says done; then run apply result ${id}. If the user says stop, ask whether the site said the application was sent, then run apply pending confirm ${id} if it was or apply pending remove ${id} if it was not.`,
+    next: `The user finishes it in the open window and says done; then run apply result ${id}. If the user says stop, ask whether the site said the application was sent, run apply abort ${id}, then run apply pending confirm ${id} if it was sent or apply pending remove ${id} if it was not.`,
     note: MAY_BE_SENT,
   };
 }
@@ -717,7 +717,7 @@ function unconfirmedOutput(id, outcome, step) {
     reason: outcome.reason,
     pageText: outcome.text || null,
     window: outcome.kind === 'no-window' ? 'closed' : 'open',
-    next: `Ask the user to look at the open window and their email. If the application was sent, run apply pending confirm ${id}; if it was not, run apply pending remove ${id}. To read the window again, run apply result ${id}.`,
+    next: `Ask the user to look at the open window and their email. To read the window again, run apply result ${id}. When the user has said whether the application was sent, run apply abort ${id}, then apply pending confirm ${id} if it was sent or apply pending remove ${id} if it was not.`,
     note: MAY_BE_SENT,
   };
 }

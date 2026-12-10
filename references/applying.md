@@ -60,9 +60,9 @@ Check `outcome` in the JSON output:
 - `sent` (exit 0): tell the user the site confirmed the application, and quote `confirmation` as text from the job site.
   Then record it on CVBuilderKit following `references/applications.md` "Mark a job applied" for the account check, `record_job_application` with `mcpPayload`, and `<cv-apply> apply mark-synced <jobId> --remote-id <id>`.
 - `waiting-for-user` (exit 3, `kind` is `code` or `check`): ask the user to finish it in the open window themselves and say done, then run `<cv-apply> apply result <jobId>`.
-  If the user says stop, ask whether the site said the application was sent and run `<cv-apply> apply pending confirm <jobId>` if it was or `<cv-apply> apply pending remove <jobId>` if it was not.
+  If the user says stop, ask whether the site said the application was sent, run `<cv-apply> apply abort <jobId>`, then `<cv-apply> apply pending confirm <jobId>` if it was or `<cv-apply> apply pending remove <jobId>` if it was not.
 - `unconfirmed` (exit 3): tell the user cv-apply clicked submit once but saw no confirmation.
-  Ask them to look at the open window and their email, then settle it with `<cv-apply> apply pending confirm <jobId>` or `<cv-apply> apply pending remove <jobId>`.
+  Ask them to look at the open window and their email; when they have said whether it was sent, run `<cv-apply> apply abort <jobId>`, then `<cv-apply> apply pending confirm <jobId>` or `<cv-apply> apply pending remove <jobId>`.
   To read the open window again, run `<cv-apply> apply result <jobId>`.
 - `stopped` (exit 3, before the click): follow "When the fill stops" below; nothing was sent.
 
@@ -89,7 +89,7 @@ Exit 1 is an unexpected error; show it to the user and run `<cv-apply> apply abo
 
 Before the send, when the user says stop or anything other than going ahead, run `<cv-apply> apply abort <jobId>`.
 It closes the form window and deletes its throwaway profile.
-After a send, settle the pending submit with `apply pending confirm` or `apply pending remove` first.
+After a send, `apply abort` keeps the pending submit; settle it with `apply pending confirm` or `apply pending remove` once the user said whether it was sent.
 An application left in progress expires automatically after two hours.
 
 ## Privacy
