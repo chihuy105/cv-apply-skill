@@ -11,6 +11,7 @@ export const DETAIL_BUDGET_MS = 300000;
 export const UNREADABLE_IN_A_ROW = 2;
 export const MAX_APPLY_URL = 2000;
 export const MAX_DETAIL_HTML = 400000;
+export const DETAIL_FAILURE_REASONS = ['no-read', 'wrong-page', 'wrong-job', 'no-description'];
 const JOB_ID = /^\d{6,20}$/;
 const ABOUT_HEADING = /<h2\b[^>]*>\s*About the job\s*<\/h2>/i;
 const TEXT_BOX = /<[a-zA-Z][a-zA-Z0-9-]*\b[^>]*\bdata-testid="expandable-text-box"[^>]*>/gi;
@@ -143,7 +144,7 @@ export function detailCandidates(jobs) {
 }
 
 export function emptyDetailResult(limit) {
-  return { descriptionSource: 'detail-page', limit, texts: new Map(), details: new Map(), failed: [], deferred: 0, opened: 0, reason: null, stop: null };
+  return { descriptionSource: 'detail-page', limit, texts: new Map(), details: new Map(), failed: [], failures: [], deferred: 0, opened: 0, reason: null, stop: null };
 }
 
 export function jobIdOfUrl(url) {
@@ -165,7 +166,16 @@ function parseDetailRead(raw) {
   return value && typeof value === 'object' && typeof value.html === 'string' ? value : null;
 }
 
-export async function readDetailPages({ picked, limit, openPage, isBrowserError = () => false, sleep, random = Math.random, now = Date.now }) {
+function readPageOutcome(job, check, read) {
+  if (read === null) return { failure: 'no-read' };
+  if (jobIdOfUrl(check.url) !== job.sourceId) return { failure: 'wrong-page' };
+  const parsed = parseJobPage(read.html, job.sourceId);
+  if (parsed.jobShown === false) return { failure: 'wrong-job' };
+  if (parsed.description === null) return { failure: 'no-description' };
+  return { failure: null, parsed };
+}
+
+export async function readDetailPages({ picked, limit, openPage, onPage = async () => {}, isBrowserError = () => false, sleep, random = Math.random, now = Date.now }) {
   const result = emptyDetailResult(limit);
   result.deferred = picked.deferred;
   if (picked.jobs.length === 0) return result;
@@ -193,9 +203,20 @@ export async function readDetailPages({ picked, limit, openPage, isBrowserError 
         leave(null);
         break;
       }
-      const parsed = read !== null && jobIdOfUrl(check.url) === job.sourceId ? parseJobPage(read.html, job.sourceId) : null;
-      if (parsed === null || parsed.jobShown === false || parsed.description === null) {
+      const outcome = readPageOutcome(job, check, read);
+      const page =
+        outcome.failure === null
+          ? { job, url, text: outcome.parsed.description, detail: { easyApply: outcome.parsed.easyApply, applyUrl: outcome.parsed.applyUrl }, failure: null }
+          : { job, url, text: null, detail: null, failure: outcome.failure };
+      try {
+        await onPage(page);
+      } catch (err) {
+        leave(`jobs.json was not updated with LinkedIn job page ${url}: ${err instanceof Error ? err.message : String(err)}; the rest are read in a later run.`);
+        break;
+      }
+      if (page.failure !== null) {
         result.failed.push(job.id);
+        result.failures.push({ jobId: job.id, url, reason: page.failure });
         unreadable += 1;
         if (unreadable >= UNREADABLE_IN_A_ROW) {
           position += 1;
@@ -205,8 +226,8 @@ export async function readDetailPages({ picked, limit, openPage, isBrowserError 
         continue;
       }
       unreadable = 0;
-      result.texts.set(job.id, parsed.description);
-      result.details.set(job.id, { easyApply: parsed.easyApply, applyUrl: parsed.applyUrl });
+      result.texts.set(job.id, page.text);
+      result.details.set(job.id, page.detail);
     }
   } catch (err) {
     if (!isBrowserError(err)) throw err;
@@ -215,7 +236,7 @@ export async function readDetailPages({ picked, limit, openPage, isBrowserError 
   return result;
 }
 
-export async function readLinkedInDetails({ browser, guard, isBrowserError = () => false, candidates, profiles, blocklist = [], limit, sleep, random = Math.random, now = Date.now }) {
+export async function readLinkedInDetails({ browser, guard, isBrowserError = () => false, candidates, profiles, blocklist = [], limit, onPage = async () => {}, sleep, random = Math.random, now = Date.now }) {
   const picked = pickDetailJobs(candidates, { profiles, blocklist, limit });
   let opened = false;
   const openPage = (url) => {
@@ -234,7 +255,7 @@ export async function readLinkedInDetails({ browser, guard, isBrowserError = () 
     return { check, read };
   };
   try {
-    return await readDetailPages({ picked, limit, openPage, isBrowserError, sleep, random, now });
+    return await readDetailPages({ picked, limit, openPage, onPage, isBrowserError, sleep, random, now });
   } finally {
     if (opened) {
       try {

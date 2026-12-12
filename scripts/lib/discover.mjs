@@ -214,7 +214,7 @@ export function newRunSummary({ startedAt, pages, headed, profileIds, browser })
     searches: [],
     totals: { pages: 0, found: 0, new: 0, seenAgain: 0, reposts: 0, blocked: 0, closed: 0, incomplete: 0, unrecognisedPages: 0 },
     newJobs: [],
-    descriptions: { saved: 0, fromBoardLists: 0, readOneByOne: 0, deferred: 0, failed: 0, removed: 0, reason: null, jobPages: { limit: 0, opened: 0, saved: 0, failed: 0, deferred: 0, reason: null, stop: null } },
+    descriptions: { saved: 0, fromBoardLists: 0, readOneByOne: 0, deferred: 0, failed: 0, removed: 0, reason: null, jobPages: { limit: 0, opened: 0, saved: 0, failed: 0, failures: [], deferred: 0, reason: null, stop: null } },
     files: null,
   };
 }
@@ -424,67 +424,96 @@ function noteDescriptions(summary, note) {
   summary.descriptions.reason = summary.descriptions.reason ? `${summary.descriptions.reason} ${note}` : note;
 }
 
+function applyDescriptionReads(home, doc, { textsBySource, details, failed, reasons = new Map(), now }) {
+  for (const id of failed) {
+    if (!Object.hasOwn(doc.jobs, id) || doc.jobs[id].descriptionFile) continue;
+    doc.jobs[id].descriptionFailedAt = now;
+    if (reasons.has(id)) doc.jobs[id].descriptionFailedReason = reasons.get(id);
+    else delete doc.jobs[id].descriptionFailedReason;
+  }
+  const saved = {};
+  const errors = [];
+  for (const [kind, texts] of textsBySource) {
+    const written = saveBoardDescriptions(home, doc, texts, { now, onlyMissing: true, source: kind });
+    if (written.errors.length > 0) errors.push(`${written.errors.length} job descriptions could not be saved: ${written.errors.join('; ')}`);
+    saved[kind] = written.saved;
+  }
+  for (const [id, detail] of details) {
+    if (!Object.hasOwn(doc.jobs, id)) continue;
+    if (detail.easyApply === true || detail.easyApply === false) doc.jobs[id].easyApply = detail.easyApply;
+    if (typeof detail.applyUrl === 'string' && detail.applyUrl) doc.jobs[id].applyUrl = detail.applyUrl;
+  }
+  return { saved, errors };
+}
+
 export function saveDescriptionReads(home, { textsBySource, details, failed, now }) {
   return updateDocument(home, 'jobs', (doc) => {
-    for (const id of failed) {
-      if (Object.hasOwn(doc.jobs, id) && !doc.jobs[id].descriptionFile) doc.jobs[id].descriptionFailedAt = now;
-    }
-    const saved = {};
-    const errors = [];
-    for (const [kind, texts] of textsBySource) {
-      const written = saveBoardDescriptions(home, doc, texts, { now, onlyMissing: true, source: kind });
-      if (written.errors.length > 0) errors.push(`${written.errors.length} job descriptions could not be saved: ${written.errors.join('; ')}`);
-      saved[kind] = written.saved;
-    }
-    for (const [id, detail] of details) {
-      if (!Object.hasOwn(doc.jobs, id)) continue;
-      if (detail.easyApply === true || detail.easyApply === false) doc.jobs[id].easyApply = detail.easyApply;
-      if (typeof detail.applyUrl === 'string' && detail.applyUrl) doc.jobs[id].applyUrl = detail.applyUrl;
-    }
+    const { saved, errors } = applyDescriptionReads(home, doc, { textsBySource, details, failed, now });
     const appliedIds = appliedJobIds(readDocument(home, 'applications'));
     return { saved, errors, removed: pruneDescriptions(home, doc, { now, appliedIds }) };
   });
 }
 
-async function readDescriptionsOneByOne({ home, summary, sources, candidates, now }) {
+export function detailPageSaver(home, { now }) {
+  const counts = { saved: 0, errors: [] };
+  const onPage = async ({ job, text, detail, failure }) => {
+    const written = updateDocument(home, 'jobs', (doc) =>
+      applyDescriptionReads(home, doc, {
+        textsBySource: new Map([['detail-page', text === null ? new Map() : new Map([[job.id, text]])]]),
+        details: detail === null ? new Map() : new Map([[job.id, detail]]),
+        failed: failure === null ? [] : [job.id],
+        reasons: failure === null ? new Map() : new Map([[job.id, failure]]),
+        now: now(),
+      }),
+    );
+    counts.saved += written.saved['detail-page'] ?? 0;
+    counts.errors.push(...written.errors);
+  };
+  return { onPage, counts };
+}
+
+async function readDescriptionsOneByOne({ home, summary, sources, candidates, clock }) {
   const report = summary.descriptions;
   const pages = report.jobPages;
   const textsBySource = new Map();
   const details = new Map();
   const failed = [];
+  const saver = detailPageSaver(home, { now: () => clock().toISOString() });
   for (const { source, describe } of sources) {
     if (typeof describe !== 'function') continue;
     const own = candidates.filter((job) => job.id.startsWith(`${source}:`));
     if (own.length === 0) continue;
     let result;
     try {
-      result = await describe(own);
+      result = await describe(own, { onPage: saver.onPage });
     } catch (err) {
       noteDescriptions(summary, `Job descriptions were not read one by one: ${messageOf(err)}`);
       continue;
     }
     const kind = result.descriptionSource ?? 'board-api';
+    if (kind === 'detail-page') {
+      pages.opened += result.opened ?? 0;
+      pages.failed += result.failed.length;
+      pages.failures.push(...(result.failures ?? []));
+      pages.deferred += result.deferred;
+      if (result.reason) pages.reason = pages.reason ? `${pages.reason} ${result.reason}` : result.reason;
+      if (result.stop) recordDetailStop(summary, result.stop);
+      continue;
+    }
     if (!textsBySource.has(kind)) textsBySource.set(kind, new Map());
     for (const [id, text] of result.texts) textsBySource.get(kind).set(id, text);
     for (const [id, detail] of result.details ?? []) details.set(id, detail);
     failed.push(...result.failed);
-    if (kind === 'detail-page') {
-      pages.opened += result.opened ?? 0;
-      pages.failed += result.failed.length;
-      pages.deferred += result.deferred;
-      if (result.reason) pages.reason = pages.reason ? `${pages.reason} ${result.reason}` : result.reason;
-      if (result.stop) recordDetailStop(summary, result.stop);
-    } else {
-      report.failed += result.failed.length;
-      report.deferred += result.deferred;
-      if (result.reason) noteDescriptions(summary, result.reason);
-    }
+    report.failed += result.failed.length;
+    report.deferred += result.deferred;
+    if (result.reason) noteDescriptions(summary, result.reason);
   }
+  pages.saved = saver.counts.saved;
+  for (const note of saver.counts.errors) noteDescriptions(summary, note);
   try {
-    const { saved, errors, removed } = saveDescriptionReads(home, { textsBySource, details, failed, now });
+    const { saved, errors, removed } = saveDescriptionReads(home, { textsBySource, details, failed, now: clock().toISOString() });
     for (const note of errors) noteDescriptions(summary, note);
     report.readOneByOne = saved['board-api'] ?? 0;
-    pages.saved = saved['detail-page'] ?? 0;
     report.removed = removed;
   } catch (err) {
     noteDescriptions(summary, `jobs.json was not updated with job descriptions: ${messageOf(err)}`);
@@ -519,7 +548,7 @@ export async function finishRun({ home, summary, found, scopes, blocklist, clock
   } catch (err) {
     writeError = `jobs.json was not updated: ${messageOf(err)}`;
   }
-  if (candidates !== null) await readDescriptionsOneByOne({ home, summary, sources, candidates, now: clock().toISOString() });
+  if (candidates !== null) await readDescriptionsOneByOne({ home, summary, sources, candidates, clock });
   for (const entry of summary.sources) {
     for (const key of SOURCE_COUNTS) summary.totals[key] += entry[key];
   }
@@ -630,7 +659,7 @@ export async function discover({
           } catch {}
         }
       },
-      describe: async (candidates) => {
+      describe: async (candidates, { onPage } = {}) => {
         if (linkedinStatus !== 'ok' || detail.perRun === 0) return emptyDetailResult(detailLimit);
         return readLinkedInDetails({
           browser,
@@ -640,6 +669,7 @@ export async function discover({
           profiles: selected,
           blocklist: config.companyBlocklist,
           limit: detailLimit,
+          onPage,
           sleep,
           random,
           now: () => clock().getTime(),

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { DETAIL_BUDGET_MS, DETAIL_MIN_DELAY_MS, DETAIL_READ_SCRIPT, DETAIL_SETTLE_MS, externalApplyUrl, parseJobPage, pickDetailJobs, readLinkedInDetails } from '../scripts/lib/linkedin-detail.mjs';
+import { DETAIL_BUDGET_MS, DETAIL_FAILURE_REASONS, DETAIL_MIN_DELAY_MS, DETAIL_READ_SCRIPT, DETAIL_SETTLE_MS, externalApplyUrl, parseJobPage, pickDetailJobs, readLinkedInDetails } from '../scripts/lib/linkedin-detail.mjs';
 import { LINKEDIN_DETAIL_DEFAULT, LINKEDIN_DETAIL_MAX, LINKEDIN_DETAIL_SPARE, linkedinDetailLimit, linkedinDetailToday, normalizeCompanyName, setLinkedinDetail } from '../scripts/lib/settings.mjs';
 import { UserError, initHome, readDocument } from '../scripts/lib/store.mjs';
 
@@ -61,7 +61,7 @@ function fakeBrowser(pages) {
     evaluate(script) {
       calls.push(['evaluate']);
       assert.equal(script, DETAIL_READ_SCRIPT);
-      return JSON.stringify({ url: current.finalUrl ?? 'about:blank', html: current.html });
+      return current.raw ?? JSON.stringify({ url: current.finalUrl ?? 'about:blank', html: current.html });
     },
     close() {
       calls.push(['close']);
@@ -194,10 +194,58 @@ test('readLinkedInDetails marks a wrong page or a page without a description as 
   });
   const result = await readLinkedInDetails({ browser, guard, candidates: ['4200000001', '4200000002', '4200000003'].map((id) => candidate(id)), profiles, limit: 10, sleep: async () => {}, random: () => 0, now: () => 0 });
   assert.deepEqual(result.failed, ['linkedin:4200000001', 'linkedin:4200000002']);
+  assert.deepEqual(result.failures.map((entry) => entry.reason), ['wrong-page', 'no-description']);
   assert.equal(result.opened, 2);
   assert.equal(result.deferred, 1);
   assert.match(result.reason, /2 LinkedIn job pages in a row/);
   assert.equal(result.stop, null);
+});
+
+test('readLinkedInDetails hands each page to onPage before the next page opens, with a fixed reason for each failure', async () => {
+  const ids = ['4200000001', '4200000002', '4200000003', '4200000004', '4200000005', '4200000006', '4200000007'];
+  const browser = fakeBrowser({
+    [jobUrl(ids[0])]: jobPage(ids[0]),
+    [jobUrl(ids[1])]: { ...jobPage(ids[1]), finalUrl: jobUrl('4200000999') },
+    [jobUrl(ids[2])]: jobPage(ids[2]),
+    [jobUrl(ids[3])]: { html: fixture.replaceAll(JOB_ID, '4200000999') },
+    [jobUrl(ids[4])]: jobPage(ids[4]),
+    [jobUrl(ids[5])]: { html: '<div>nothing here</div>' },
+    [jobUrl(ids[6])]: { raw: 'not json' },
+  });
+  const seen = [];
+  const onPage = async ({ job, url, text, detail, failure }) => {
+    seen.push({ id: job.id, url, text: text === null ? null : 'text', detail, failure, opened: browser.calls.filter(([method]) => method === 'open').length });
+  };
+  const result = await readLinkedInDetails({ browser, guard, candidates: ids.map((id) => candidate(id)), profiles, limit: 10, onPage, sleep: async () => {}, random: () => 0, now: () => 0 });
+  assert.deepEqual(DETAIL_FAILURE_REASONS, ['no-read', 'wrong-page', 'wrong-job', 'no-description']);
+  assert.deepEqual(seen.map((page) => page.opened), [1, 2, 3, 4, 5, 6, 7]);
+  assert.deepEqual(seen.map((page) => page.failure), [null, 'wrong-page', null, 'wrong-job', null, 'no-description', 'no-read']);
+  assert.deepEqual(seen[0].detail, { easyApply: true, applyUrl: null });
+  assert.equal(seen[0].text, 'text');
+  assert.equal(seen[1].text, null);
+  assert.equal(seen[1].detail, null);
+  assert.deepEqual(result.failures, [
+    { jobId: `linkedin:${ids[1]}`, url: jobUrl(ids[1]), reason: 'wrong-page' },
+    { jobId: `linkedin:${ids[3]}`, url: jobUrl(ids[3]), reason: 'wrong-job' },
+    { jobId: `linkedin:${ids[5]}`, url: jobUrl(ids[5]), reason: 'no-description' },
+    { jobId: `linkedin:${ids[6]}`, url: jobUrl(ids[6]), reason: 'no-read' },
+  ]);
+  assert.match(result.reason, /2 LinkedIn job pages in a row/);
+});
+
+test('readLinkedInDetails stops when onPage fails and leaves that page for a later run', async () => {
+  const ids = ['4200000001', '4200000002', '4200000003'];
+  const browser = fakeBrowser(Object.fromEntries(ids.map((id) => [jobUrl(id), jobPage(id)])));
+  const onPage = async ({ job }) => {
+    if (job.id === `linkedin:${ids[1]}`) throw new Error('disk full');
+  };
+  const result = await readLinkedInDetails({ browser, guard, candidates: ids.map((id) => candidate(id)), profiles, limit: 10, onPage, sleep: async () => {}, random: () => 0, now: () => 0 });
+  assert.deepEqual([...result.texts.keys()], [`linkedin:${ids[0]}`]);
+  assert.deepEqual(result.failed, []);
+  assert.equal(result.opened, 2);
+  assert.equal(result.deferred, 2);
+  assert.equal(result.reason, `jobs.json was not updated with LinkedIn job page ${jobUrl(ids[1])}: disk full; the rest are read in a later run.`);
+  assert.deepEqual(browser.calls.at(-1), ['close']);
 });
 
 test('readLinkedInDetails keeps what it read when the browser fails, and rethrows other errors', async () => {
