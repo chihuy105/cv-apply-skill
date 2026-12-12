@@ -280,6 +280,7 @@ Skip this step when `status` shows `apply.applicant` set, unless the user asks t
 1. Run `<cv-apply> applicant show`; it prints the saved details, or `null`.
 2. Read the header of the user's own CV (the own-CV profile's `cvId`) with the CVBuilderKit connector (`get_cv`), and take every value only from it (hard rule 3). When that CV is a local PDF CV, take the values from the top of its text (`<cv-apply> cv local show <cvId>`), or, when `textReadable` is false, from your own read of the PDF as "Use your own PDF CV" says, or ask the user to type them; `cvId` is then the local id.
 3. Build one single-line JSON object with `firstName`, `lastName`, `email`, optional `phone`, `location` and `currentCompany` (null when the CV has none), `links` (a list of at most 10 `{"label": "...", "url": "https://..."}` entries) and `cvId`, and preview it without saving:
+   `location` is the city and country the user lives in, such as `Toronto, Ontario, Canada`; when the CV header gives only a work mode such as `Remote`, ask the user for their city and country, because job forms such as Lever's accept only a real place.
 
        <cv-apply> applicant set <<'APPLICANT_JSON'
        {"firstName": "<first name>", "lastName": "<last name>", "email": "<email>", "phone": "<phone or null>", "location": "<location or null>", "currentCompany": "<company or null>", "links": [{"label": "LinkedIn", "url": "https://www.linkedin.com/in/<name>"}], "cvId": "<cvId>"}

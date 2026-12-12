@@ -1,0 +1,989 @@
+import { FormStop, SENSITIVE_TEXT } from './form-page.mjs';
+import { cleanText, decodeEntities } from './jobs.mjs';
+import { questionIdFor } from './questions.mjs';
+import { UserError } from './store.mjs';
+
+export const LINKEDIN_HOST = 'www.linkedin.com';
+export const MAX_DIALOG_HTML = 400000;
+export const MAX_OTHER_DIALOG_HTML = 50000;
+export const LINKEDIN_MAX_PDF_BYTES = 2 * 1024 * 1024;
+export const ADVANCE_TEXTS = ['Next', 'Review', 'Continue'];
+export const SUBMIT_TEXT = 'Submit application';
+export const UPLOAD_BUTTON_TEXT = 'Upload resume';
+export const EASY_APPLY_LABEL = 'Easy Apply to this job';
+export const DISCARD_HEADING = 'Save this application?';
+export const LINKEDIN_SEND_LATER = 'cv-apply cannot send LinkedIn applications yet; the filled application stays unsent in cv-apply\'s LinkedIn window until apply abort <jobId> discards it.';
+
+export function refSelector(ref) {
+  return `[data-cv-apply-ref="${String(ref).replace(/[^0-9]/g, '')}"]`;
+}
+
+export const UPLOAD_SELECTOR = '[data-cv-apply-upload]';
+
+export function linkedinPage(job) {
+  if (!job || job.source !== 'linkedin' || !/^\d{6,20}$/.test(String(job.sourceId ?? ''))) {
+    throw new UserError('This LinkedIn job has no valid job number in jobs.json.');
+  }
+  const id = String(job.sourceId);
+  const url = `https://${LINKEDIN_HOST}/jobs/view/${id}/`;
+  return {
+    source: 'linkedin',
+    jobNumber: id,
+    url,
+    check(rawUrl) {
+      let parsed;
+      try {
+        parsed = new URL(rawUrl);
+      } catch {
+        return "The window left the job's LinkedIn page (now on an unknown address).";
+      }
+      const path = parsed.pathname.replace(/\/+$/, '');
+      const own = path === `/jobs/view/${id}` || path.startsWith(`/jobs/view/${id}/`);
+      if (parsed.protocol !== 'https:' || parsed.hostname !== LINKEDIN_HOST || parsed.port !== '' || parsed.username !== '' || parsed.password !== '' || !own) {
+        return `The window left the job's LinkedIn page (now on ${parsed.protocol}//${parsed.host}${parsed.pathname}).`;
+      }
+      return null;
+    },
+  };
+}
+
+export function phoneMatches(applicantPhone, countryText, localNumber) {
+  const digits = (value) => String(value ?? '').replace(/\D/g, '');
+  const local = digits(localNumber).replace(/^0+/, '');
+  const wanted = String(applicantPhone ?? '').trim();
+  if (!wanted) return local === '';
+  if (!local) return false;
+  if (wanted.startsWith('+')) {
+    const code = /\(\+(\d{1,4})\)/.exec(String(countryText ?? ''));
+    return Boolean(code) && digits(wanted) === `${code[1]}${local}`;
+  }
+  return digits(wanted).replace(/^0+/, '') === local;
+}
+
+const NOTICE_PATTERNS = [
+  ['verification', /\bsecurity (?:check|verification)\b|\bverification code\b|\bverify your identity\b|\bidentity verification\b|\bconfirm (?:that )?it(?:'|’)?s (?:really )?you\b/i],
+  ['captcha', /\bcaptcha\b|\bare you a robot\b|\bverify (?:that )?you(?:'|’)?re (?:a )?human\b/i],
+  ['restriction', /\b(?:account|profile)\b[^.]{0,60}\b(?:restricted|suspended)\b|\btemporarily (?:restricted|limited|suspended)\b|\brestricted your account\b/i],
+  ['automation-warning', /\bautomat(?:ed|ion)\s+(?:tools?|software|activity|behaviou?r|scripts?)\b|\bbots?\b|\bbrowser extensions?\b|\bscraping\b|\bthird[- ]party (?:software|tools?)\b/i],
+  ['limit', /\b(?:reached|hit|exceeded)\b[^.]{0,60}\blimit\b|\blimit\b[^.]{0,40}\b(?:applications?|easy apply)\b|\b(?:applications?|easy apply)\b[^.]{0,40}\blimit\b/i],
+  ['speed', /\btoo (?:fast|quickly|many)\b|\bslow down\b/i],
+  ['unusual-activity', /\b(?:unusual|suspicious)\b[^.]{0,40}\bactivity\b/i],
+];
+
+export function classifyNotice(text) {
+  const value = cleanText(String(text ?? ''));
+  if (!value) return null;
+  for (const [kind, pattern] of NOTICE_PATTERNS) {
+    if (pattern.test(value)) return kind;
+  }
+  return null;
+}
+
+const CHALLENGE_HOSTS = ['arkoselabs.com', 'funcaptcha.com', 'hcaptcha.com', 'recaptcha.net', 'challenges.cloudflare.com'];
+
+export function challengeFrame(frames) {
+  return (Array.isArray(frames) ? frames : []).some((frame) => {
+    if (!frame || frame.visible !== true || Number(frame.width) * Number(frame.height) < 10000) return false;
+    const host = String(frame.host ?? '').toLowerCase();
+    if (CHALLENGE_HOSTS.some((domain) => host === domain || host.endsWith(`.${domain}`))) return true;
+    const google = ['google.com', 'gstatic.com'].some((domain) => host === domain || host.endsWith(`.${domain}`));
+    return google && String(frame.path ?? '').includes('/recaptcha/');
+  });
+}
+
+const FILL_TYPES = new Set(['', 'text', 'tel', 'number', 'email', 'url', 'search']);
+const BUTTON_ACTIONS = new Set(['open', 'advance', 'upload-button', 'dismiss', 'discard']);
+
+export function linkedinGuardVerdict(info, action, expected = '') {
+  if (!info || info.count !== 1) return `cv-apply refused to ${action}: the target matches ${info?.count ?? 0} elements, not exactly one.`;
+  const text = cleanText(String(info.text ?? ''));
+  const aria = cleanText(String(info.ariaLabel ?? ''));
+  if (info.type === 'password' || /one-time-code|current-password|new-password/.test(String(info.autocomplete ?? '')) || SENSITIVE_TEXT.test([info.ariaLabel, info.label, info.text].join(' '))) {
+    return 'cv-apply never types into or clicks a sign-in, password or verification field.';
+  }
+  if (info.formSubmit === true) return `cv-apply refused to ${action}: the target is a submit control.`;
+  if (info.disabled === true) return `cv-apply refused to ${action}: the target is disabled.`;
+  if (action !== 'upload' && info.visible !== true) return `cv-apply refused to ${action}: the target is hidden.`;
+  if (BUTTON_ACTIONS.has(action)) {
+    if (info.tag !== 'button' || /submit/i.test(`${text} ${aria}`)) return `cv-apply refused to ${action}: the target is not the expected button.`;
+    if (action === 'open') return info.inDialog !== true && aria === EASY_APPLY_LABEL ? null : "cv-apply opens only the job page's own Easy Apply button.";
+    if (action === 'advance') return info.inEasyApply === true && info.inFooter === true && ADVANCE_TEXTS.includes(text) && text === cleanText(String(expected)) ? null : "cv-apply moves on only with the Easy Apply dialog's Next, Review or Continue button.";
+    if (action === 'upload-button') return info.inEasyApply === true && info.inFooter !== true && text === UPLOAD_BUTTON_TEXT ? null : "cv-apply clicks only the Easy Apply dialog's Upload resume button.";
+    if (action === 'dismiss') return info.inEasyApply === true && info.dismiss === true && aria === 'Dismiss' ? null : 'cv-apply closes only the Easy Apply dialog, with its Dismiss button.';
+    return info.inDialog === true && info.inEasyApply !== true && cleanText(String(info.dialogHeading ?? '')) === DISCARD_HEADING && text === 'Discard' ? null : 'cv-apply answers the Save this application prompt only with Discard.';
+  }
+  if (action === 'upload') {
+    return info.tag === 'input' && info.type === 'file' && (info.uploadMarked === true || info.inEasyApply === true) ? null : 'cv-apply refused to upload: the target is not the file input the Upload resume button opened.';
+  }
+  if (info.inEasyApply !== true) return `cv-apply refused to ${action}: the target is not inside the Easy Apply dialog.`;
+  if (action === 'fill') {
+    const allowed = info.tag === 'textarea' || (info.tag === 'input' && FILL_TYPES.has(String(info.type ?? '')));
+    if (!allowed) return 'cv-apply refused to fill: the target is not a text input or textarea.';
+    if (/[\r\n]/.test(String(expected)) && info.tag !== 'textarea') return 'cv-apply refused to fill a multi-line value into a single-line input.';
+    return null;
+  }
+  if (action === 'select') return info.tag === 'select' ? null : 'cv-apply refused to select: the target is not a select element.';
+  if (action === 'check' || action === 'uncheck') return info.tag === 'input' && (info.type === 'checkbox' || info.type === 'radio') ? null : `cv-apply refused to ${action}: the target is not a checkbox or radio button.`;
+  return `cv-apply refused to ${action}: unsupported action.`;
+}
+
+export const LINKEDIN_READ_SCRIPT = String.raw`(() => {
+  const clip = (value, max) => String(value == null ? '' : value).replace(/\s+/g, ' ').trim().slice(0, max);
+  const shown = (element) => {
+    if (!element || !element.isConnected) return false;
+    for (let node = element; node && node.nodeType === 1; node = node.parentElement) {
+      const style = getComputedStyle(node);
+      if (style.display === 'none' || style.visibility === 'hidden') return false;
+    }
+    const box = element.getBoundingClientRect();
+    return box.width > 2 && box.height > 2;
+  };
+  for (const old of document.querySelectorAll('[data-cv-apply-ref]')) old.removeAttribute('data-cv-apply-ref');
+  let next = 0;
+  const mark = (element) => {
+    next += 1;
+    element.setAttribute('data-cv-apply-ref', String(next));
+    return String(next);
+  };
+  const candidates = Array.from(document.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]')).filter(shown);
+  const dialogs = candidates.filter((element) => !candidates.some((other) => other !== element && other.contains(element))).slice(0, 5);
+  const easy = dialogs.find((element) => Boolean(element.querySelector('[data-sdui-screen*="easyapply" i]'))) || null;
+  const state = [];
+  for (const dialog of dialogs) {
+    for (const element of Array.from(dialog.querySelectorAll('input, select, textarea, button, a[href]')).slice(0, 600)) {
+      const ref = mark(element);
+      const tag = element.tagName.toLowerCase();
+      const type = clip(element.getAttribute('type') || (tag === 'input' ? 'text' : tag), 40).toLowerCase();
+      state.push({
+        ref,
+        tag,
+        type,
+        id: clip(element.id, 300),
+        value: tag === 'button' || tag === 'a' || type === 'file' ? '' : clip(element.value, 4000),
+        checked: element.checked === true,
+        selected: tag === 'select' ? Array.from(element.selectedOptions).map((option) => clip(option.text, 200)).filter(Boolean) : [],
+        disabled: element.disabled === true || element.getAttribute('aria-disabled') === 'true',
+        visible: shown(element),
+      });
+    }
+  }
+  const inDialog = (element) => dialogs.some((dialog) => dialog.contains(element));
+  const applyButtons = Array.from(document.querySelectorAll('button[aria-label="Easy Apply to this job"]')).filter((element) => !inDialog(element) && shown(element));
+  const applyButton = { count: applyButtons.length, ref: applyButtons.length === 1 ? mark(applyButtons[0]) : '' };
+  const top = document.querySelector('section[aria-label="Primary content"]');
+  const alerts = Array.from(document.querySelectorAll('[role="alert"], [aria-live="assertive"]')).filter((element) => shown(element) && !(easy && easy.contains(element))).map((element) => clip(element.innerText, 500)).filter(Boolean).slice(0, 20);
+  const toasts = Array.from(document.querySelectorAll('[data-testid="toasts-title"]')).map((title) => (title.parentElement ? clip(title.parentElement.innerText.replace(title.innerText, ''), 500) : '')).filter(Boolean).slice(0, 20);
+  const iframes = Array.from(document.querySelectorAll('iframe')).slice(0, 50).map((frame) => {
+    const box = frame.getBoundingClientRect();
+    let host = '';
+    let path = '';
+    try {
+      const parsed = new URL(frame.getAttribute('src') || '', location.href);
+      host = parsed.hostname;
+      path = parsed.pathname;
+    } catch (error) {}
+    return { host: clip(host, 300), path: clip(path, 300), visible: shown(frame), width: Math.round(box.width), height: Math.round(box.height) };
+  });
+  const sensitiveInputs = Array.from(document.querySelectorAll('input')).filter((element) => shown(element) && (element.type === 'password' || /one-time-code|current-password|new-password/.test(element.getAttribute('autocomplete') || ''))).length;
+  return JSON.stringify({
+    url: location.href,
+    title: clip(document.title, 300),
+    easyApply: easy ? easy.outerHTML.slice(0, ${MAX_DIALOG_HTML}) : null,
+    otherDialogs: dialogs.filter((dialog) => dialog !== easy).map((dialog) => dialog.outerHTML.slice(0, ${MAX_OTHER_DIALOG_HTML})),
+    state,
+    applyButton,
+    topText: clip(top ? top.innerText : '', 2000),
+    alerts,
+    toasts,
+    iframes,
+    sensitiveInputs,
+  });
+})()`;
+
+export function linkedinGuardScript(selector) {
+  return String.raw`(() => {
+  const selector = ${JSON.stringify(String(selector))};
+  const clip = (value, max) => String(value == null ? '' : value).replace(/\s+/g, ' ').trim().slice(0, max);
+  const shown = (element) => {
+    if (!element || !element.isConnected) return false;
+    for (let node = element; node && node.nodeType === 1; node = node.parentElement) {
+      const style = getComputedStyle(node);
+      if (style.display === 'none' || style.visibility === 'hidden') return false;
+    }
+    const box = element.getBoundingClientRect();
+    return box.width > 2 && box.height > 2;
+  };
+  let nodes;
+  try {
+    nodes = Array.from(document.querySelectorAll(selector));
+  } catch (error) {
+    return JSON.stringify({ count: -1 });
+  }
+  if (nodes.length !== 1) return JSON.stringify({ count: nodes.length });
+  const element = nodes[0];
+  const dialog = element.closest('dialog, [role="dialog"], [role="alertdialog"], [aria-modal="true"]');
+  const easy = Boolean(dialog && dialog.querySelector('[data-sdui-screen*="easyapply" i]'));
+  const heading = dialog ? dialog.querySelector('h1, h2, h3') : null;
+  const labels = [];
+  if (element.id) {
+    for (const label of document.querySelectorAll('label[for="' + CSS.escape(element.id) + '"]')) labels.push(label.innerText);
+  }
+  const tag = element.tagName.toLowerCase();
+  return JSON.stringify({
+    count: 1,
+    tag,
+    type: clip(element.getAttribute('type') || (tag === 'input' ? 'text' : ''), 40).toLowerCase(),
+    text: tag === 'select' ? '' : clip(element.innerText || element.value, 200),
+    ariaLabel: clip(element.getAttribute('aria-label'), 300),
+    label: clip(labels.join(' '), 600),
+    autocomplete: clip(element.getAttribute('autocomplete'), 60).toLowerCase(),
+    inDialog: Boolean(dialog),
+    inEasyApply: easy,
+    dialogHeading: clip(heading ? heading.innerText : '', 300),
+    inFooter: Boolean(element.closest('footer')),
+    dismiss: element.hasAttribute('data-dialog-dismiss'),
+    uploadMarked: element.hasAttribute('data-cv-apply-upload'),
+    formSubmit: tag === 'button' ? (element.getAttribute('type') || 'submit').toLowerCase() === 'submit' && Boolean(element.form) : tag === 'input' && /^(submit|image)$/i.test(element.type),
+    visible: shown(element),
+    disabled: element.disabled === true || element.getAttribute('aria-disabled') === 'true',
+  });
+})()`;
+}
+
+export const UPLOAD_HOOK_SCRIPT = String.raw`(() => {
+  for (const old of document.querySelectorAll('[data-cv-apply-upload]')) old.removeAttribute('data-cv-apply-upload');
+  if (!window.__cvApplyUploadHook) {
+    window.__cvApplyUploadHook = true;
+    const isFile = (node) => node instanceof HTMLInputElement && String(node.type).toLowerCase() === 'file';
+    const keep = (input) => {
+      if (!input.isConnected) {
+        input.style.display = 'none';
+        document.body.appendChild(input);
+      }
+      input.setAttribute('data-cv-apply-upload', '1');
+    };
+    const click = HTMLInputElement.prototype.click;
+    HTMLInputElement.prototype.click = function () {
+      if (isFile(this)) {
+        keep(this);
+        return undefined;
+      }
+      return click.call(this);
+    };
+    if (typeof HTMLInputElement.prototype.showPicker === 'function') {
+      const showPicker = HTMLInputElement.prototype.showPicker;
+      HTMLInputElement.prototype.showPicker = function () {
+        if (isFile(this)) {
+          keep(this);
+          return undefined;
+        }
+        return showPicker.call(this);
+      };
+    }
+    if (typeof window.showOpenFilePicker === 'function') {
+      window.showOpenFilePicker = () => Promise.reject(new DOMException('cv-apply attaches the CV itself.', 'AbortError'));
+    }
+    document.addEventListener('click', (event) => {
+      if (isFile(event.target)) {
+        event.preventDefault();
+        keep(event.target);
+      }
+    }, true);
+  }
+  return JSON.stringify({ installed: true });
+})()`;
+
+const VOID_ELEMENTS = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'source', 'track', 'wbr']);
+const SKIP_TEXT_INPUTS = new Set(['hidden', 'file', 'submit', 'button', 'image', 'reset']);
+
+export function parseHtml(html) {
+  const source = String(html ?? '');
+  const root = { tag: '#root', attrs: {}, children: [], parent: null };
+  const stack = [root];
+  const len = source.length;
+  let i = 0;
+
+  const pushText = (raw) => {
+    if (!raw) return;
+    const parent = stack[stack.length - 1];
+    parent.children.push({ tag: '#text', text: decodeEntities(raw), parent });
+  };
+
+  while (i < len) {
+    const lt = source.indexOf('<', i);
+    if (lt === -1) {
+      pushText(source.slice(i));
+      break;
+    }
+    if (lt > i) pushText(source.slice(i, lt));
+
+    if (source.startsWith('<!--', lt)) {
+      const end = source.indexOf('-->', lt + 4);
+      i = end === -1 ? len : end + 3;
+      continue;
+    }
+
+    if (source.startsWith('<!', lt) || source.startsWith('<?', lt)) {
+      const end = source.indexOf('>', lt + 2);
+      i = end === -1 ? len : end + 1;
+      continue;
+    }
+
+    if (source[lt + 1] === '/') {
+      const endMatch = /^<\/([a-zA-Z][a-zA-Z0-9:-]*)\s*>/.exec(source.slice(lt));
+      if (endMatch) {
+        const closeTag = endMatch[1].toLowerCase();
+        for (let k = stack.length - 1; k >= 1; k -= 1) {
+          if (stack[k].tag === closeTag) {
+            stack.length = k;
+            break;
+          }
+        }
+        i = lt + endMatch[0].length;
+        continue;
+      }
+      const gt = source.indexOf('>', lt + 2);
+      i = gt === -1 ? len : gt + 1;
+      continue;
+    }
+
+    const nameMatch = /^<([a-zA-Z][a-zA-Z0-9:-]*)/.exec(source.slice(lt));
+    if (!nameMatch) {
+      pushText('<');
+      i = lt + 1;
+      continue;
+    }
+
+    const tag = nameMatch[1].toLowerCase();
+    let cursor = lt + nameMatch[0].length;
+    const attrs = {};
+    let selfClosing = false;
+
+    while (cursor < len) {
+      while (cursor < len && /\s/.test(source[cursor])) cursor += 1;
+      if (cursor >= len) break;
+      if (source[cursor] === '>') {
+        cursor += 1;
+        break;
+      }
+      if (source[cursor] === '/' && source[cursor + 1] === '>') {
+        selfClosing = true;
+        cursor += 2;
+        break;
+      }
+      const attrStart = cursor;
+      while (cursor < len && !/[\s=/>]/.test(source[cursor])) cursor += 1;
+      if (cursor === attrStart) {
+        cursor += 1;
+        continue;
+      }
+      const attrName = source.slice(attrStart, cursor).toLowerCase();
+      while (cursor < len && /\s/.test(source[cursor])) cursor += 1;
+      let attrValue = '';
+      if (source[cursor] === '=') {
+        cursor += 1;
+        while (cursor < len && /\s/.test(source[cursor])) cursor += 1;
+        const quote = source[cursor];
+        if (quote === '"' || quote === "'") {
+          cursor += 1;
+          const closeQuote = source.indexOf(quote, cursor);
+          if (closeQuote === -1) {
+            attrValue = decodeEntities(source.slice(cursor));
+            cursor = len;
+          } else {
+            attrValue = decodeEntities(source.slice(cursor, closeQuote));
+            cursor = closeQuote + 1;
+          }
+        } else {
+          const valStart = cursor;
+          while (cursor < len && !/[\s>]/.test(source[cursor])) cursor += 1;
+          attrValue = decodeEntities(source.slice(valStart, cursor));
+        }
+      }
+      if (!(attrName in attrs)) attrs[attrName] = attrValue;
+    }
+
+    const parent = stack[stack.length - 1];
+    const node = { tag, attrs, children: [], parent };
+    parent.children.push(node);
+
+    if (tag === 'script' || tag === 'style') {
+      if (!selfClosing) {
+        const closeRe = new RegExp(`</${tag}\\s*>`, 'i');
+        const closeMatch = closeRe.exec(source.slice(cursor));
+        i = closeMatch ? cursor + closeMatch.index + closeMatch[0].length : len;
+      } else {
+        i = cursor;
+      }
+      continue;
+    }
+
+    if (!VOID_ELEMENTS.has(tag) && !selfClosing) {
+      stack.push(node);
+    }
+    i = cursor;
+  }
+
+  return root;
+}
+
+export function textOf(node) {
+  if (!node) return '';
+  const parts = [];
+  const walk = (cur) => {
+    if (cur.tag === '#text') {
+      if (cur.text) parts.push(cur.text);
+      return;
+    }
+    for (const child of cur.children) walk(child);
+  };
+  walk(node);
+  return cleanText(parts.join(' '));
+}
+
+export function findAll(node, predicate) {
+  const results = [];
+  const walk = (cur) => {
+    if (!cur) return;
+    if (cur.tag !== '#root' && cur.tag !== '#text') {
+      if (predicate(cur)) results.push(cur);
+    }
+    if (Array.isArray(cur.children)) {
+      for (const child of cur.children) walk(child);
+    }
+  };
+  walk(node);
+  return results;
+}
+
+export function closest(node, predicate) {
+  for (let cur = node; cur && cur.tag !== '#root'; cur = cur.parent) {
+    if (cur.tag !== '#text' && predicate(cur)) return cur;
+  }
+  return null;
+}
+
+export function validateLinkedInRead(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || typeof raw.url !== 'string') {
+    throw new FormStop('error', 'cv-apply could not read the LinkedIn page.');
+  }
+  const state = (Array.isArray(raw.state) ? raw.state : [])
+    .filter((item) => item && typeof item === 'object' && !Array.isArray(item))
+    .slice(0, 600)
+    .map((item) => ({
+      ref: String(item.ref ?? '').replace(/[^0-9]/g, ''),
+      tag: cleanText(item.tag ?? '').toLowerCase().slice(0, 40),
+      type: cleanText(item.type ?? '').toLowerCase().slice(0, 40),
+      id: String(item.id ?? '').slice(0, 300),
+      value: cleanText(item.value ?? '').slice(0, 4000),
+      checked: item.checked === true,
+      selected: (Array.isArray(item.selected) ? item.selected : [])
+        .filter((s) => typeof s === 'string')
+        .map((s) => cleanText(s).slice(0, 200))
+        .filter(Boolean)
+        .slice(0, 100),
+      disabled: item.disabled === true,
+      visible: item.visible === true,
+    }))
+    .filter((item) => item.ref !== '');
+  return {
+    url: String(raw.url).slice(0, 4000),
+    title: cleanText(raw.title ?? '').slice(0, 300),
+    easyApply: typeof raw.easyApply === 'string' ? raw.easyApply.slice(0, MAX_DIALOG_HTML) : null,
+    otherDialogs: (Array.isArray(raw.otherDialogs) ? raw.otherDialogs : [])
+      .filter((item) => typeof item === 'string')
+      .slice(0, 5)
+      .map((item) => item.slice(0, MAX_OTHER_DIALOG_HTML)),
+    state,
+    applyButton: {
+      count: Number.isFinite(raw.applyButton?.count) ? Math.max(0, Math.trunc(raw.applyButton.count)) : 0,
+      ref: String(raw.applyButton?.ref ?? '').replace(/[^0-9]/g, ''),
+    },
+    topText: cleanText(raw.topText ?? '').slice(0, 2000),
+    alerts: (Array.isArray(raw.alerts) ? raw.alerts : [])
+      .filter((item) => typeof item === 'string')
+      .map((item) => cleanText(item).slice(0, 500))
+      .filter(Boolean)
+      .slice(0, 20),
+    toasts: (Array.isArray(raw.toasts) ? raw.toasts : [])
+      .filter((item) => typeof item === 'string')
+      .map((item) => cleanText(item).slice(0, 500))
+      .filter(Boolean)
+      .slice(0, 20),
+    iframes: (Array.isArray(raw.iframes) ? raw.iframes : [])
+      .filter((item) => item && typeof item === 'object' && !Array.isArray(item))
+      .slice(0, 50)
+      .map((item) => ({
+        host: cleanText(item.host ?? '').slice(0, 300),
+        path: cleanText(item.path ?? '').slice(0, 300),
+        visible: item.visible === true,
+        width: Number.isFinite(item.width) ? Math.round(item.width) : 0,
+        height: Number.isFinite(item.height) ? Math.round(item.height) : 0,
+      })),
+    sensitiveInputs: Number.isFinite(raw.sensitiveInputs) ? Math.max(0, Math.trunc(raw.sensitiveInputs)) : 0,
+  };
+}
+
+function labelForMap(root) {
+  const map = new Map();
+  for (const label of findAll(root, (n) => n.tag === 'label' && Boolean(n.attrs.for))) {
+    const id = label.attrs.for;
+    const raw = textOf(label);
+    if (!raw) continue;
+    if (!map.has(id)) map.set(id, []);
+    map.get(id).push(raw);
+  }
+  return map;
+}
+
+function parseResumeSection(root, stateByRef, claimedRefs) {
+  const fieldsets = findAll(
+    root,
+    (n) => n.tag === 'fieldset' && n.attrs.role === 'radiogroup' && findAll(n, (c) => c.attrs.id === 'easyApplyUploadedResumeRef').length > 0,
+  );
+  if (fieldsets.length === 0) return null;
+  const fieldset = fieldsets[0];
+  const slot = findAll(fieldset, (c) => c.attrs.id === 'easyApplyUploadedResumeRef')[0];
+  const uploadSlotEmpty = !slot.children.some((c) => c.tag !== '#text');
+  const rows = [];
+  for (const radio of findAll(fieldset, (n) => n.tag === 'input' && (n.attrs.type ?? '').toLowerCase() === 'radio' && Boolean(n.attrs['data-cv-apply-ref']))) {
+    const ref = radio.attrs['data-cv-apply-ref'];
+    claimedRefs.add(ref);
+    const st = stateByRef.get(ref);
+    const rowEl = closest(
+      radio,
+      (n) =>
+        n !== fieldset &&
+        ('data-display-contents' in n.attrs ||
+          (findAll(n, (c) => c.tag === 'input' && (c.attrs.type ?? '').toLowerCase() === 'radio').length === 1 &&
+            findAll(n, (c) => c.attrs.role === 'button').length === 1)),
+    );
+    let date = '';
+    if (rowEl) {
+      for (const p of findAll(rowEl, (c) => c.tag === 'p')) {
+        const text = textOf(p);
+        if (/^\d{1,2}\/\d{1,2}\/\d{4}$/.test(text)) {
+          date = text;
+          break;
+        }
+      }
+    }
+    rows.push({
+      ref,
+      id: radio.attrs.id ?? '',
+      name: cleanText(radio.attrs['aria-label'] ?? ''),
+      date,
+      checked: st?.checked === true,
+    });
+  }
+  return { rows, uploadSlotEmpty };
+}
+
+function optionTextFor(ctrl, groupEl, labelsByFor) {
+  const inputType = (ctrl.attrs.type ?? '').toLowerCase();
+  const aria = cleanText(ctrl.attrs['aria-label'] ?? '');
+  for (let cur = ctrl.parent; cur && cur !== groupEl; cur = cur.parent) {
+    const count = findAll(cur, (n) => n.tag === 'input' && (n.attrs.type ?? '').toLowerCase() === inputType).length;
+    if (count !== 1) break;
+    const text = textOf(cur);
+    if (text && text !== aria) return text;
+  }
+  const forLabels = ctrl.attrs.id ? labelsByFor.get(ctrl.attrs.id) : null;
+  if (forLabels && forLabels.length > 0) {
+    const joined = cleanText(forLabels.join(' '));
+    if (joined && joined !== aria) return joined;
+  }
+  return '';
+}
+
+function promptParagraphFor(controls, groupEl) {
+  const focusEl = closest(controls[0], (n) => (n.attrs.componentkey ?? '').startsWith('easyApplyFieldFocus_'));
+  if (focusEl) {
+    for (const child of focusEl.children) {
+      if (child.tag === 'p') {
+        const t = textOf(child);
+        if (t) return t;
+      }
+    }
+  }
+  const start = focusEl || groupEl;
+  const parentLimit = start?.parent || null;
+  for (let cur = start; cur && cur !== parentLimit?.parent; cur = cur.parent) {
+    const p = cur.parent;
+    if (!p) break;
+    const idx = p.children.indexOf(cur);
+    for (let j = idx - 1; j >= 0; j -= 1) {
+      const sib = p.children[j];
+      if (sib.tag === 'p') {
+        const t = textOf(sib);
+        if (t) return t;
+      }
+    }
+    if (p === parentLimit) break;
+  }
+  return '';
+}
+
+export function parseEasyApplyDialog(html, stateByRef = new Map()) {
+  const root = parseHtml(html);
+  const headingEl = findAll(root, (n) => n.tag === 'h2' && Boolean(closest(n, (p) => p.tag === 'header')))[0];
+  const heading = headingEl ? textOf(headingEl) : '';
+
+  let progress = null;
+  for (const el of findAll(root, (n) => !n.children.some((c) => c.tag === 'div' || c.tag === 'p'))) {
+    const match = /^(\d{1,3})\s+percent complete$/i.exec(textOf(el));
+    if (match) {
+      progress = Number.parseInt(match[1], 10);
+      break;
+    }
+  }
+
+  let pages = null;
+  for (const el of findAll(root, (n) => n.tag === 'p' || !n.children.some((c) => c.tag === 'div' || c.tag === 'p'))) {
+    const match = /^(\d+)\/(\d+)\s+pages$/i.exec(textOf(el));
+    if (match) {
+      pages = { current: Number.parseInt(match[1], 10), total: Number.parseInt(match[2], 10) };
+      break;
+    }
+  }
+
+  const lazy = findAll(root, (n) => n.attrs['data-testid'] === 'lazy-column')[0] || null;
+  let stepTitle = '';
+  if (lazy) {
+    const firstH3 = findAll(lazy, (n) => n.tag === 'h3')[0];
+    const firstP = findAll(lazy, (n) => n.tag === 'p')[0];
+    const titleNode = firstH3 || firstP;
+    if (titleNode) stepTitle = textOf(titleNode).replace(/\*$/, '').trim();
+  }
+
+  const review = findAll(root, (n) => n.tag === 'h3' && textOf(n) === 'Review your application').length > 0;
+
+  const dismissBtn = findAll(
+    root,
+    (n) => n.tag === 'button' && 'data-dialog-dismiss' in n.attrs && cleanText(n.attrs['aria-label'] ?? '') === 'Dismiss' && Boolean(n.attrs['data-cv-apply-ref']),
+  )[0];
+  const dismissRef = dismissBtn ? dismissBtn.attrs['data-cv-apply-ref'] : null;
+
+  const footer = findAll(root, (n) => n.tag === 'button' && Boolean(n.attrs['data-cv-apply-ref']) && Boolean(closest(n, (p) => p.tag === 'footer'))).map((btn) => {
+    const ref = btn.attrs['data-cv-apply-ref'];
+    return { ref, text: textOf(btn), disabled: stateByRef.get(ref)?.disabled === true };
+  });
+
+  const uploadBtn = findAll(
+    root,
+    (n) => n.tag === 'button' && Boolean(n.attrs['data-cv-apply-ref']) && !closest(n, (p) => p.tag === 'footer') && textOf(n) === UPLOAD_BUTTON_TEXT,
+  )[0];
+  const uploadRef = uploadBtn ? uploadBtn.attrs['data-cv-apply-ref'] : null;
+
+  const labelsByFor = labelForMap(root);
+  const claimedRefs = new Set();
+
+  const contact = { email: null, phoneCountry: null, phone: null };
+  for (const ctrl of findAll(root, (n) => (n.tag === 'select' || n.tag === 'input') && Boolean(n.attrs['data-cv-apply-ref']))) {
+    const id = ctrl.attrs.id;
+    if (!id || !labelsByFor.has(id)) continue;
+    const rawLabel = cleanText(labelsByFor.get(id).join(' '));
+    const cleanLabel = rawLabel.replace(/\*$/, '').trim();
+    const required = 'required' in ctrl.attrs || ctrl.attrs['aria-required'] === 'true' || rawLabel.endsWith('*');
+    const ref = ctrl.attrs['data-cv-apply-ref'];
+    const st = stateByRef.get(ref);
+    if (cleanLabel === 'Email address' && ctrl.tag === 'select' && !contact.email) {
+      contact.email = { ref, label: 'Email address', required, onScreen: st?.selected?.[0] ?? '' };
+      claimedRefs.add(ref);
+    } else if (cleanLabel === 'Phone country code' && ctrl.tag === 'select' && !contact.phoneCountry) {
+      contact.phoneCountry = { ref, label: 'Phone country code', required, onScreen: st?.selected?.[0] ?? '' };
+      claimedRefs.add(ref);
+    } else if (cleanLabel === 'Mobile phone number' && ctrl.tag === 'input' && !contact.phone) {
+      contact.phone = { ref, label: 'Mobile phone number', required, onScreen: st?.value ?? '' };
+      claimedRefs.add(ref);
+    }
+  }
+
+  const resume = parseResumeSection(root, stateByRef, claimedRefs);
+
+  let follow = null;
+  const followCtrl = findAll(
+    root,
+    (n) =>
+      n.tag === 'input' &&
+      (n.attrs.type ?? '').toLowerCase() === 'checkbox' &&
+      Boolean(n.attrs['data-cv-apply-ref']) &&
+      cleanText(n.attrs['aria-label'] ?? '').startsWith('Follow '),
+  )[0];
+  if (followCtrl) {
+    const ref = followCtrl.attrs['data-cv-apply-ref'];
+    claimedRefs.add(ref);
+    follow = {
+      ref,
+      label: cleanText(followCtrl.attrs['aria-label'] ?? ''),
+      checked: stateByRef.get(ref)?.checked === true,
+    };
+  }
+
+  const groups = new Map();
+  for (const ctrl of findAll(
+    root,
+    (n) => (n.tag === 'input' || n.tag === 'select' || n.tag === 'textarea') && Boolean(n.attrs['data-cv-apply-ref']),
+  )) {
+    const ref = ctrl.attrs['data-cv-apply-ref'];
+    if (claimedRefs.has(ref)) continue;
+    const type = ctrl.tag === 'input' ? cleanText(ctrl.attrs.type ?? 'text').toLowerCase() || 'text' : ctrl.tag;
+    if (ctrl.tag === 'input' && SKIP_TEXT_INPUTS.has(type)) continue;
+
+    const focusEl = closest(ctrl, (n) => (n.attrs.componentkey ?? '').startsWith('easyApplyFieldFocus_'));
+    let groupKey;
+    let groupEl;
+    if (focusEl) {
+      groupKey = `fk:${focusEl.attrs.componentkey}`;
+      groupEl = focusEl;
+    } else if (type === 'radio' && ctrl.attrs.name) {
+      groupKey = `rg:${ctrl.attrs.name}`;
+      groupEl = closest(ctrl, (n) => n.tag === 'fieldset' || n.attrs.role === 'radiogroup') || ctrl.parent;
+    } else {
+      groupKey = `ref:${ref}`;
+      groupEl = ctrl;
+    }
+    if (!groups.has(groupKey)) {
+      groups.set(groupKey, { groupEl, focusKey: focusEl ? focusEl.attrs.componentkey : '', controls: [] });
+    }
+    groups.get(groupKey).controls.push(ctrl);
+  }
+
+  const questions = [];
+  for (const group of groups.values()) {
+    const { groupEl, focusKey, controls } = group;
+    const first = controls[0];
+    const ariaLabel = cleanText(first.attrs['aria-label'] ?? '');
+    const forRaw = first.attrs.id && labelsByFor.has(first.attrs.id) ? cleanText(labelsByFor.get(first.attrs.id).join(' ')) : '';
+    const promptRaw = promptParagraphFor(controls, groupEl);
+    const rawLabel = ariaLabel || forRaw || promptRaw;
+    const label = cleanText(rawLabel).replace(/\*$/, '').trim();
+    const required =
+      controls.some((c) => 'required' in c.attrs || c.attrs['aria-required'] === 'true') ||
+      rawLabel.endsWith('*') ||
+      promptRaw.endsWith('*');
+
+    const digitMatches = focusKey ? [...focusKey.matchAll(/\d{6,}/g)] : [];
+    const key = digitMatches.length > 0 ? `li-${digitMatches[digitMatches.length - 1][0]}` : `li-${questionIdFor(label).slice(2)}`;
+
+    const firstTag = first.tag;
+    const firstType = firstTag === 'input' ? cleanText(first.attrs.type ?? 'text').toLowerCase() || 'text' : firstTag;
+
+    let kind;
+    let multiline = false;
+    let options = [];
+    const mappedControls = [];
+    let onScreen;
+
+    if (firstTag === 'textarea') {
+      kind = 'text';
+      multiline = true;
+      const ref = first.attrs['data-cv-apply-ref'];
+      mappedControls.push({ ref, tag: firstTag, type: 'textarea', option: '' });
+      onScreen = stateByRef.get(ref)?.value ?? '';
+    } else if (firstTag === 'select') {
+      kind = 'single-choice';
+      options = findAll(first, (n) => n.tag === 'option' && (n.attrs.value ?? '') !== '').map((opt) => textOf(opt)).filter(Boolean);
+      const ref = first.attrs['data-cv-apply-ref'];
+      mappedControls.push({ ref, tag: firstTag, type: 'select', option: '' });
+      onScreen = stateByRef.get(ref)?.selected?.[0] ?? '';
+    } else if (firstType === 'radio') {
+      for (const ctrl of controls) {
+        const ref = ctrl.attrs['data-cv-apply-ref'];
+        const option = optionTextFor(ctrl, groupEl, labelsByFor);
+        if (option) options.push(option);
+        mappedControls.push({ ref, tag: ctrl.tag, type: 'radio', option });
+      }
+      kind = options.length === 2 && [...options].sort().join('|') === 'No|Yes' ? 'yes-no' : 'single-choice';
+      const checked = mappedControls.find((c) => stateByRef.get(c.ref)?.checked === true);
+      onScreen = checked ? checked.option : '';
+    } else if (firstType === 'checkbox') {
+      for (const ctrl of controls) {
+        const ref = ctrl.attrs['data-cv-apply-ref'];
+        const option = optionTextFor(ctrl, groupEl, labelsByFor);
+        if (option) options.push(option);
+        mappedControls.push({ ref, tag: ctrl.tag, type: 'checkbox', option });
+      }
+      if (controls.length >= 2) {
+        kind = 'multi-choice';
+        onScreen = mappedControls.filter((c) => stateByRef.get(c.ref)?.checked === true).map((c) => c.option);
+      } else {
+        kind = 'checkbox';
+        onScreen = stateByRef.get(mappedControls[0].ref)?.checked === true;
+      }
+    } else {
+      kind = 'text';
+      const ref = first.attrs['data-cv-apply-ref'];
+      mappedControls.push({ ref, tag: firstTag, type: firstType, option: '' });
+      onScreen = stateByRef.get(ref)?.value ?? '';
+    }
+
+    questions.push({
+      key,
+      label,
+      required,
+      kind,
+      multiline,
+      options,
+      controls: mappedControls,
+      onScreen,
+    });
+  }
+
+  const errors = [];
+  for (const el of findAll(root, (n) => (n.attrs.id ?? '').startsWith('error-message-') || n.attrs.role === 'alert')) {
+    const t = textOf(el);
+    if (t) errors.push(t);
+  }
+
+  const alertsInside = [];
+  for (const el of findAll(root, (n) => n.attrs.role === 'alert' || n.attrs['aria-live'] === 'assertive')) {
+    const t = textOf(el);
+    if (t) alertsInside.push(t);
+  }
+
+  const text = textOf(root).slice(0, 20000);
+  const final = footer.some((btn) => btn.text === SUBMIT_TEXT);
+  const contactLabels = [contact.email, contact.phoneCountry, contact.phone].filter(Boolean).map((item) => item.label).sort();
+  const pageKey = JSON.stringify([progress, pages, stepTitle, contactLabels, resume ? 'resume' : '', questions.map((q) => q.key).sort()]);
+
+  return {
+    heading,
+    progress,
+    pages,
+    stepTitle,
+    review,
+    dismissRef,
+    footer,
+    uploadRef,
+    contact,
+    resume,
+    follow,
+    questions,
+    errors,
+    alertsInside,
+    text,
+    final,
+    pageKey,
+  };
+}
+
+export function parseOtherDialog(html, stateByRef = new Map()) {
+  const root = parseHtml(html);
+  const headingEl = findAll(root, (n) => n.tag === 'h1' || n.tag === 'h2' || n.tag === 'h3')[0];
+  const heading = headingEl ? textOf(headingEl) : '';
+  const text = textOf(root).slice(0, 2000);
+  const isDiscardPrompt = heading === DISCARD_HEADING;
+  let discardRef = null;
+  let saveRef = null;
+  for (const btn of findAll(root, (n) => n.tag === 'button' && Boolean(n.attrs['data-cv-apply-ref']))) {
+    const ref = btn.attrs['data-cv-apply-ref'];
+    const label = textOf(btn);
+    if (label === 'Discard' && !discardRef && stateByRef.get(ref)?.disabled !== true) discardRef = ref;
+    if (label === 'Save' && !saveRef && stateByRef.get(ref)?.disabled !== true) saveRef = ref;
+  }
+  return { heading, text, discardRef, saveRef, isDiscardPrompt };
+}
+
+export function parseLinkedInRead(raw) {
+  const data = validateLinkedInRead(raw);
+  const stateByRef = new Map(data.state.map((entry) => [entry.ref, entry]));
+  return {
+    url: data.url,
+    title: data.title,
+    dialog: data.easyApply ? parseEasyApplyDialog(data.easyApply, stateByRef) : null,
+    otherDialogs: data.otherDialogs.map((html) => parseOtherDialog(html, stateByRef)),
+    applyButton: data.applyButton,
+    applied: /\bApplied\b[^.]{0,40}\bago\b|\bApplication (?:submitted|sent)\b/i.test(data.topText),
+    closed: /\bNo longer accepting applications\b/i.test(data.topText),
+    alerts: data.alerts,
+    toasts: data.toasts,
+    challenge: challengeFrame(data.iframes),
+    sensitiveInputs: data.sensitiveInputs,
+  };
+}
+
+export function pageNotice(model, { allowDiscardPrompt = false } = {}) {
+  if (!model) return null;
+  if (model.sensitiveInputs > 0) {
+    return {
+      kind: 'verification',
+      record: 'verification',
+      reason: 'LinkedIn showed a password or verification code field; cv-apply stopped and never gets past a LinkedIn check.',
+      pageText: null,
+    };
+  }
+  if (model.challenge) {
+    return {
+      kind: 'captcha',
+      record: 'captcha',
+      reason: 'LinkedIn showed a captcha or challenge frame; cv-apply stopped and never gets past a LinkedIn check.',
+      pageText: null,
+    };
+  }
+  for (const other of model.otherDialogs ?? []) {
+    if (allowDiscardPrompt && other.isDiscardPrompt) continue;
+    const text = cleanText(other.text || other.heading || '').slice(0, 300);
+    const kind = classifyNotice(`${other.heading ?? ''} ${other.text ?? ''}`);
+    if (kind) {
+      return {
+        kind,
+        record: kind,
+        reason: `LinkedIn showed a notice cv-apply treats as ${kind}; cv-apply stopped and never gets past a LinkedIn check.`,
+        pageText: text || null,
+      };
+    }
+    return {
+      kind: 'notice',
+      record: 'unusual-activity',
+      reason: 'LinkedIn showed an unexpected dialog; cv-apply stopped and paused LinkedIn applying for today.',
+      pageText: text || null,
+    };
+  }
+  for (const alert of model.alerts ?? []) {
+    const text = cleanText(alert).slice(0, 300);
+    if (!text) continue;
+    const kind = classifyNotice(text);
+    if (kind) {
+      return {
+        kind,
+        record: kind,
+        reason: `LinkedIn showed a notice cv-apply treats as ${kind}; cv-apply stopped and never gets past a LinkedIn check.`,
+        pageText: text,
+      };
+    }
+    return {
+      kind: 'notice',
+      record: 'unusual-activity',
+      reason: 'LinkedIn showed an unexpected alert; cv-apply stopped and paused LinkedIn applying for today.',
+      pageText: text,
+    };
+  }
+  for (const toast of model.toasts ?? []) {
+    const text = cleanText(toast).slice(0, 300);
+    if (!text) continue;
+    const kind = classifyNotice(text);
+    if (kind) {
+      return {
+        kind,
+        record: kind,
+        reason: `LinkedIn showed a notice cv-apply treats as ${kind}; cv-apply stopped and never gets past a LinkedIn check.`,
+        pageText: text,
+      };
+    }
+  }
+  for (const alert of model.dialog?.alertsInside ?? []) {
+    const text = cleanText(alert).slice(0, 300);
+    if (!text) continue;
+    const kind = classifyNotice(text);
+    if (kind) {
+      return {
+        kind,
+        record: kind,
+        reason: `LinkedIn showed a notice cv-apply treats as ${kind}; cv-apply stopped and never gets past a LinkedIn check.`,
+        pageText: text,
+      };
+    }
+  }
+  return null;
+}

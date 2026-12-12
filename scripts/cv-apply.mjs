@@ -42,8 +42,9 @@ import { forgetDescription, showJob } from './lib/descriptions.mjs';
 import { parseSearchUrl } from './lib/search-url.mjs';
 import { listApplications, listJobs, markApplicationSynced, recordApplication, selectJobs, unselectJobs, updateApplication } from './lib/applications.mjs';
 import { abortApply, completeSubmit, forgetSubmission, listPending, prepareApply, releaseHold, removePending } from './lib/apply.mjs';
-import { closeFormWindow, fillApply, questionsApply, resultApply, reviewApply, sendApply } from './lib/apply-run.mjs';
+import { closeApplyWindow, fillApply, questionsApply, resultApply, reviewApply, sendApply } from './lib/apply-run.mjs';
 import { createFormBrowser } from './lib/form-browser.mjs';
+import { createLinkedInBrowser } from './lib/linkedin-browser.mjs';
 import { decideCvForJob, matchCvTags } from './lib/cv-match.mjs';
 import { readJobTags } from './lib/job-tags.mjs';
 import { answerQuestion, forgetQuestion, listQuestions, searchOptions } from './lib/questions.mjs';
@@ -206,6 +207,7 @@ async function run(argv) {
   }
   const home = resolveHome();
   const formBrowserFactory = (options) => createFormBrowser({ bin: process.env.CV_APPLY_AGENT_BROWSER || 'agent-browser', ...options });
+  const linkedinBrowserFactory = (options) => createLinkedInBrowser({ bin: process.env.CV_APPLY_AGENT_BROWSER || 'agent-browser', ...options });
   switch (command) {
     case 'init':
       print({ home, created: initHome(home) });
@@ -393,7 +395,7 @@ async function run(argv) {
         return 0;
       }
       if (sub === 'fill' && rest.length === 1) {
-        const result = await fillApply(home, rest[0], { browserFactory: formBrowserFactory });
+        const result = await fillApply(home, rest[0], { browserFactory: formBrowserFactory, linkedinBrowserFactory });
         print(result);
         return result.outcome === 'review' ? 0 : 3;
       }
@@ -415,8 +417,13 @@ async function run(argv) {
         return result.outcome === 'sent' ? 0 : 3;
       }
       if (sub === 'abort' && rest.length === 1) {
-        const result = abortApply(home, rest[0]);
-        print({ ...result, windowClosed: closeFormWindow(home, { browserFactory: formBrowserFactory }) });
+        const lockHeld = readApplyLock(home)?.jobId === rest[0];
+        let windowClosed = false;
+        try {
+          windowClosed = closeApplyWindow(home, rest[0], { browserFactory: formBrowserFactory, linkedinBrowserFactory, lockHeld });
+        } finally {
+          print({ ...abortApply(home, rest[0]), windowClosed });
+        }
         return 0;
       }
       if (sub === 'pending') {
