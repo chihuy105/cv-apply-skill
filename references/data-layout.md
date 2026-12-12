@@ -54,7 +54,7 @@ A change that breaks a format raises the version and ships a migration.
 - `sources`: opt-in Vietnamese job sources, with enabled entries such as `{ "itviec": { "enabledAt": "<time>" } }`; a missing key means that source is off.
 - `connector`: the last successful `list_cvs` call and how many CVs it returned.
 - `browser`: the agent-browser session name, the profile folder relative to the data folder, and when the session last passed the guard twice.
-- `linkedinDetail`: `{ "perRun": <n> }`, written by `detail set`: how many new LinkedIn jobs' own pages one agent-browser `discover` run may open to save their descriptions, 0 to 25; missing means 10, and a hand-edited number outside 0 to 25 is read as the nearer of the two.
+- `linkedinDetail`: `{ "perRun": <n> }`, written by `detail set`: how many new LinkedIn jobs' own pages one discovery run may open to save their descriptions (`discover` on the agent-browser path, `discover detail plan` on the Claude in Chrome path), 0 to 25; missing means 10, and a hand-edited number outside 0 to 25 is read as the nearer of the two.
 - `apply.sources`: job sites applying is on for, such as `{ "greenhouse": { "enabledAt": "<time>" } }`, set by `apply on` and removed by `apply off`; keys are `greenhouse`, `lever`, `ashby` and `linkedin`, a missing key means off, and every site is off by default.
 - `apply.linkedinApplyRiskAcceptedAt` and `apply.linkedinOff`: written by `apply on linkedin --accept-risk` and by a LinkedIn verification, restriction or automation warning (`{ "reason", "at" }`, which also switches LinkedIn off). cv-apply has no LinkedIn apply flow, and the skill never turns LinkedIn applying on.
 - `apply.unattended`: missing or null means unattended sending is off (the default); `apply unattended on --accept-risk` writes `{ "enabledAt", "riskAcceptedAt" }` and `apply unattended off` sets it back to null.
@@ -322,5 +322,6 @@ These files hold personal data (contact details and answers such as salary or vi
 ## runs/
 
 Each run writes `<UTC timestamp>.json` with the counts and outcomes, and `<UTC timestamp>.md` with the same summary in plain sentences.
+`discover detail ingest` later rewrites both files of a Claude in Chrome run once, in place, to add its LinkedIn job page counts.
 Each summary lists every job source the run read under `sources`, with its status (`ok`, `blocked`, `skipped` or `error`) and its counts; `references/discovery.md`, section "Run summary", lists every field.
 Unrecognised ITviec and TopDev pages can also save bounded link evidence under `runs/fallback/<run>-<source>-<n>.json` for a grounded skill reading.

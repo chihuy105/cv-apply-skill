@@ -1,19 +1,27 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { UserError, readDocument } from './store.mjs';
 import { classifyLinkedInPage } from './linkedin-guard.mjs';
 import { buildSearchUrls } from './search-url.mjs';
 import { buildCard, cleanText } from './jobs.mjs';
-import { listBoards } from './settings.mjs';
+import { linkedinDetailLimit, listBoards } from './settings.mjs';
 import { boardSources } from './ats.mjs';
+import { DETAIL_BUDGET_REASON, DETAIL_FINDER_SOURCE, detailCandidates, detailPageUrl, jobIdOfUrl, pickDetailJobs, readDetailPages } from './linkedin-detail.mjs';
 import {
   CARD_FINDER_SOURCE,
+  EXIT_CODES,
+  RUN_ID,
   linkedInResult,
   newProfileEntry,
   newRunSummary,
   newSearch,
   onJobsPage,
   parsePages,
+  recordDetailStop,
   recordPage,
+  rewriteRunSummary,
   runDiscovery,
+  saveDescriptionReads,
   selectProfiles,
   stopRun,
   withRunLock,
@@ -22,7 +30,7 @@ import {
 export const FEED_URL = 'https://www.linkedin.com/feed/';
 export const MEMBER_PATHS = ['/mynetwork/', '/messaging/', '/notifications/'];
 export const GUEST_PATHS = ['/login', '/signup', '/uas/login', '/authwall'];
-export const LIMITS = { url: 2048, title: 500, text: 300, time: 40, lines: 8, headings: 20, cards: 60 };
+export const LIMITS = { url: 2048, title: 500, text: 300, time: 40, lines: 8, headings: 20, cards: 60, detailHtml: 60000 };
 const EMPTY_HEADING = /^(?:No results found|No matching jobs found)$/i;
 const LOCATION_PREFIX = 'Location ';
 const UNCONFIRMED_REASON = 'Could not confirm that Chrome is signed in to LinkedIn on this page.';
@@ -38,8 +46,7 @@ export function readChecksum(text) {
   return hash.toString(16).padStart(8, '0');
 }
 
-export const CHROME_READ_SCRIPT = String.raw`(() => {
-  ${readChecksum.toString()}
+const PAGE_SOURCE = String.raw`${readChecksum.toString()}
   const memberPaths = ${JSON.stringify(MEMBER_PATHS)};
   const guestPaths = ${JSON.stringify(GUEST_PATHS)};
   const limits = ${JSON.stringify(LIMITS)};
@@ -47,6 +54,14 @@ export const CHROME_READ_SCRIPT = String.raw`(() => {
     const text = String(value ?? '').replace(/\s+/g, ' ').trim();
     return text.length > max ? text.slice(0, max) : text;
   };
+  const pageLinks = () => {
+    const anchors = Array.from(document.querySelectorAll('a[href]'));
+    const count = (paths) => anchors.filter((anchor) => /(^|\.)linkedin\.com$/i.test(anchor.hostname) && paths.some((path) => anchor.pathname.startsWith(path))).length;
+    return { member: count(memberPaths), guest: count(guestPaths) };
+  };`;
+
+export const CHROME_READ_SCRIPT = String.raw`(() => {
+  ${PAGE_SOURCE}
   ${CARD_FINDER_SOURCE}
   const query = new URLSearchParams(location.search);
   const pageKey = [location.pathname, query.get('keywords'), query.get('start')].join('|');
@@ -75,16 +90,49 @@ export const CHROME_READ_SCRIPT = String.raw`(() => {
     if (!known || JSON.stringify(card).length > JSON.stringify(known).length) seen.set(id, card);
   }
   if (last) last.scrollIntoView({ block: 'center' });
-  const anchors = Array.from(document.querySelectorAll('a[href]'));
-  const count = (paths) => anchors.filter((anchor) => /(^|\.)linkedin\.com$/i.test(anchor.hostname) && paths.some((path) => anchor.pathname.startsWith(path))).length;
   const located = Array.from(document.querySelectorAll('[aria-label]')).find((element) => (element.getAttribute('aria-label') || '').startsWith('Location '));
   const read = {
     url: clip(location.href, limits.url),
     title: clip(document.title, limits.title),
-    links: { member: count(memberPaths), guest: count(guestPaths) },
+    links: pageLinks(),
     locationLabel: located ? clip(located.getAttribute('aria-label'), limits.text) : null,
     headings: Array.from(document.querySelectorAll('h1, h2, h3')).map((heading) => clip(heading.textContent, limits.text)).filter(Boolean).slice(0, limits.headings),
     cards: Array.from(seen.values()).slice(0, limits.cards),
+  };
+  return { read, sum: readChecksum(JSON.stringify(read)) };
+})()`;
+
+export const CHROME_DETAIL_READ_SCRIPT = String.raw`(() => {
+  ${PAGE_SOURCE}
+  ${DETAIL_FINDER_SOURCE}
+  const kept = ['aria-label', 'href', 'data-testid', 'componentkey'];
+  const compact = (element) => {
+    const copy = element.cloneNode(true);
+    copy.querySelectorAll('svg, img, picture, video, audio, canvas, style, script, template, iframe, noscript').forEach((node) => node.remove());
+    for (const node of [copy, ...copy.querySelectorAll('*')]) {
+      for (const name of node.getAttributeNames()) {
+        if (!kept.includes(name)) node.removeAttribute(name);
+      }
+    }
+    return copy.outerHTML;
+  };
+  const parts = [];
+  if (box) {
+    const keyed = top ? [top, ...top.querySelectorAll('[componentkey]')] : [];
+    const keys = keyed
+      .map((element) => (element.getAttribute('componentkey') || '').replace(/[^A-Za-z0-9_-]/g, ''))
+      .filter((key) => key.startsWith('JobDetails'))
+      .map((key) => '<i componentkey="' + key + '"></i>');
+    const controls = top ? Array.from(top.querySelectorAll('button[aria-label], a[aria-label]')).filter((element) => /^\s*(?:Easy Apply|Apply)\b/i.test(element.getAttribute('aria-label') || '')).map(compact) : [];
+    parts.push('<section aria-label="Primary content">' + keys.join('') + controls.join('') + '</section>');
+    if (heading) parts.push('<h2>About the job</h2>');
+    parts.push(compact(box));
+  }
+  const read = {
+    url: clip(location.href, limits.url),
+    title: clip(document.title, limits.title),
+    links: pageLinks(),
+    html: parts.join('\n').slice(0, limits.detailHtml),
   };
   return { read, sum: readChecksum(JSON.stringify(read)) };
 })()`;
@@ -106,18 +154,26 @@ function checkCount(value, label) {
   if (!Number.isInteger(value) || value < 0) reject(label, 'must be a whole number of 0 or more.');
 }
 
-export function validateReadEntry(entry, label) {
+function checkSum(entry, label) {
   if (!isObject(entry) || !isObject(entry.read)) reject(label, 'must be the object the read script returned, with read and sum.');
   if (typeof entry.sum !== 'string' || !/^[0-9a-f]{8}$/.test(entry.sum)) reject(label, 'has no valid sum; paste the read script result exactly as the tool returned it.');
-  const { read } = entry;
-  if (readChecksum(JSON.stringify(read)) !== entry.sum) {
+  if (readChecksum(JSON.stringify(entry.read)) !== entry.sum) {
     reject(label, 'does not match its sum; paste the read script result exactly as the tool returned it, without retyping or reordering anything, or read that page again.');
   }
+  return entry.read;
+}
+
+function checkPage(read, label) {
   checkText(read.url, `${label} read.url`, LIMITS.url, false);
   checkText(read.title, `${label} read.title`, LIMITS.title, false);
   if (!isObject(read.links)) reject(`${label} read.links`, 'must be an object.');
   checkCount(read.links.member, `${label} read.links.member`);
   checkCount(read.links.guest, `${label} read.links.guest`);
+}
+
+export function validateReadEntry(entry, label) {
+  const read = checkSum(entry, label);
+  checkPage(read, label);
   checkText(read.locationLabel, `${label} read.locationLabel`, LIMITS.text, true);
   if (!Array.isArray(read.headings) || read.headings.length > LIMITS.headings) reject(`${label} read.headings`, `must be a list of at most ${LIMITS.headings} entries.`);
   read.headings.forEach((heading, index) => checkText(heading, `${label} read.headings[${index}]`, LIMITS.text, false));
@@ -135,6 +191,13 @@ export function validateReadEntry(entry, label) {
     checkText(card.link, `${where}.link`, LIMITS.text, true);
     checkText(card.time, `${where}.time`, LIMITS.time, true);
   });
+  return read;
+}
+
+export function validateDetailReadEntry(entry, label) {
+  const read = checkSum(entry, label);
+  checkPage(read, label);
+  checkText(read.html, `${label} read.html`, LIMITS.detailHtml, false);
   return read;
 }
 
@@ -294,5 +357,124 @@ export async function ingestChromeRun({ home, profileIds = [], pages = 1, input,
     };
     const sources = [linkedin, ...boardSources({ boards: listBoards(config), profiles: selected, summary, fetchImpl, sleep })];
     return runDiscovery({ home, summary, sources, blocklist: config.companyBlocklist, clock });
+  });
+}
+
+function loadChromeRun(home, runId) {
+  if (typeof runId !== 'string' || !RUN_ID.test(runId)) throw new UserError('--run must be the run id that discover ingest printed, like 20261212T081500Z.');
+  let run;
+  try {
+    run = JSON.parse(readFileSync(join(home, 'runs', `${runId}.json`), 'utf8'));
+  } catch {
+    throw new UserError(`runs/${runId}.json is missing or could not be read; use the run id that discover ingest printed.`);
+  }
+  if (!isObject(run) || run.kind !== 'discover' || run.id !== runId || !isObject(run.options) || run.options.browser !== 'chrome') {
+    throw new UserError(`Run ${runId} is not a Claude in Chrome discovery run; an agent-browser discover run reads its LinkedIn job pages itself.`);
+  }
+  const pages = isObject(run.descriptions) ? run.descriptions.jobPages : null;
+  if (!isObject(pages)) throw new UserError(`Run ${runId} was written by an older cv-apply that had no LinkedIn job pages; run discover plan and discover ingest again.`);
+  if (pages.opened > 0 || pages.stop !== null || pages.reason !== null) {
+    throw new UserError(`Run ${runId} already has its LinkedIn job pages read; run discover plan and discover ingest again for a new run.`);
+  }
+  return run;
+}
+
+function buildDetailPlan(home, runId) {
+  const run = loadChromeRun(home, runId);
+  const config = readDocument(home, 'config');
+  const limit = linkedinDetailLimit(config);
+  const linkedin = Array.isArray(run.sources) ? run.sources.find((entry) => isObject(entry) && entry.source === 'linkedin') : undefined;
+  let picked = { jobs: [], deferred: 0 };
+  let reason = null;
+  if (!linkedin || linkedin.status !== 'ok') {
+    reason = `LinkedIn was not read in run ${runId}, so no LinkedIn job pages are opened.`;
+  } else {
+    const profileIds = Array.isArray(run.options.profileIds) ? run.options.profileIds : [];
+    const profiles = readDocument(home, 'profiles').profiles.filter((profile) => profileIds.includes(profile.id));
+    const seen = Object.values(readDocument(home, 'jobs').jobs).filter((job) => isObject(job) && job.lastSeenAt === run.startedAt);
+    picked = pickDetailJobs(detailCandidates(seen), { profiles, blocklist: config.companyBlocklist, limit });
+  }
+  const targets = picked.jobs.map((job, n) => ({ n, jobId: job.id, url: detailPageUrl(job.sourceId) }));
+  const planId = readChecksum(JSON.stringify([runId, targets.map((target) => [target.jobId, target.url])]));
+  return { picked, plan: { browser: 'chrome', runId, planId, limit, deferred: picked.deferred, reason, targets, readScript: CHROME_DETAIL_READ_SCRIPT } };
+}
+
+export function planChromeDetails({ home, runId }) {
+  return buildDetailPlan(home, runId).plan;
+}
+
+function detailReads(input, plan, picked) {
+  if (!Array.isArray(input.pages) || input.pages.length === 0) {
+    throw new UserError('The detail ingest input needs a pages list that starts with job page 0; when discover detail plan printed no targets, skip discover detail ingest.');
+  }
+  const owners = new Map(picked.jobs.map((job, n) => [job.sourceId, n]));
+  return input.pages.map((entry, index) => {
+    if (!isObject(entry) || entry.n !== index) throw new UserError(`pages[${index}] needs n ${index}: paste the job pages in plan order, starting at 0, without gaps.`);
+    if (index >= plan.targets.length) throw new UserError(`pages[${index}] has no job page in the plan, which lists ${plan.targets.length}.`);
+    const read = validateDetailReadEntry(entry, `Job page ${index}`);
+    const shown = jobIdOfUrl(read.url);
+    if (shown !== null && shown !== picked.jobs[index].sourceId && owners.has(shown)) {
+      throw new UserError(`Job page ${index} was read at ${read.url}, which is job page ${owners.get(shown)} of the plan; check that each result is pasted with its own n.`);
+    }
+    return read;
+  });
+}
+
+export async function ingestChromeDetails({ home, runId, input, clock = () => new Date() }) {
+  const { picked, plan } = buildDetailPlan(home, runId);
+  if (!isObject(input)) throw new UserError('The detail ingest input must be one JSON object with planId and pages.');
+  if (input.planId !== plan.planId) {
+    throw new UserError('The job pages to read changed since discover detail plan ran; run discover detail plan again and read its pages again.');
+  }
+  const reads = detailReads(input, plan, picked);
+  return withRunLock(home, async () => {
+    const run = loadChromeRun(home, runId);
+    const byUrl = new Map(reads.map((read, n) => [plan.targets[n].url, read]));
+    const result = await readDetailPages({
+      picked: { jobs: picked.jobs.slice(0, reads.length), deferred: picked.deferred },
+      limit: plan.limit,
+      openPage: (url) => {
+        const read = byUrl.get(url);
+        return { check: { ...checkChromePage(read), url: read.url }, read: { url: read.url, html: read.html } };
+      },
+      sleep: async () => {},
+      now: () => 0,
+    });
+    const tail = picked.jobs.length - reads.length;
+    if (tail > 0 && result.stop === null && result.reason === null) {
+      if (input.timeUp !== true) {
+        throw new UserError(`Job page ${reads.length} (${plan.targets[reads.length].url}) is missing; read it, or stop only at a sign-in, verification, captcha or non-LinkedIn page, after two job pages in a row with an empty html, or at the time limit with "timeUp": true.`);
+      }
+      result.reason = DETAIL_BUDGET_REASON;
+    }
+    result.deferred += tail;
+    const notes = result.reason ? [result.reason] : [];
+    let saved = 0;
+    let removed = 0;
+    try {
+      const written = saveDescriptionReads(home, { textsBySource: new Map([['detail-page', result.texts]]), details: result.details, failed: result.failed, now: clock().toISOString() });
+      notes.push(...written.errors);
+      saved = written.saved['detail-page'] ?? 0;
+      removed = written.removed;
+    } catch (err) {
+      notes.push(`jobs.json was not updated with job descriptions: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    Object.assign(run.descriptions.jobPages, {
+      limit: plan.limit,
+      opened: result.opened,
+      saved,
+      failed: result.failed.length,
+      deferred: result.deferred,
+      reason: notes.length > 0 ? notes.join(' ') : null,
+      stop: result.stop,
+    });
+    run.descriptions.saved += saved;
+    run.descriptions.removed += removed;
+    if (result.stop) {
+      recordDetailStop(run, result.stop);
+      run.outcome = 'stopped';
+    }
+    rewriteRunSummary(home, run);
+    return { summary: run, exitCode: result.stop ? EXIT_CODES.stopped : EXIT_CODES.completed };
   });
 }

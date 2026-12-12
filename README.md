@@ -36,7 +36,7 @@ Check "Before you start" first; the three sections after it walk through each ap
 - For each profile you choose whether cv-apply generates the CV PDF from CVBuilderKit or uses a PDF you upload. A profile that uses your own PDF CV sends that PDF.
 - Ask cv-apply to remove or replace an old CV: it deletes a PDF CV it keeps on your computer (and, after you confirm, the search profile that uses it), and it deletes CVs from your CVBuilderKit account only after it showed you the exact list (title, id and last edit date) and you said yes. It tells you first when a search profile, a tailored copy or an applied job still uses one, and setup offers to clear out CVs no search profile uses. Deleting a CV cannot be undone.
 - A generated PDF is printed from CVBuilderKit in a separate, short-lived browser window, checked for one to three pages, real text and your name, and reused until you change that CV, so each version of a CV uses one CVBuilderKit download.
-- Say "find jobs" and cv-apply reads LinkedIn job search results for each profile, read-only, and keeps every job it finds in a local file.
+- Say "find jobs" and cv-apply reads LinkedIn job search results for each profile, read-only, keeps every job it finds in a local file, and opens up to 10 new matching jobs' own LinkedIn pages per run to save their descriptions (you can change the number or turn it off).
 - Pick jobs to apply to and cv-apply matches each job against your CVs' tags at a 60% threshold: a matching CV (`>= 60%`) is reused and the job is shortlisted, a job outside a CV's areas is refused for that CV, and when no existing CV fits closely enough cv-apply creates a new tailored copy, checked automatically before it is created. When the job is far from your CVs (under 20% tag overlap) or the check flags the copy, cv-apply first shows you the new skills and headline and creates the copy only after you say yes. Each copy has a "Based on `<original>`" label on your CVBuilderKit dashboard so you can review it afterwards.
 - You can opt in to ITviec and TopDev keyword searches, read through agent-browser.
 - When ITviec asks you to confirm you are human, cv-apply opens a browser window, you finish the check yourself and say continue, and it reads ITviec again; it never solves the check for you.
@@ -309,7 +309,7 @@ You can delete any job's saved description with `job forget` (ask to forget that
 When cv-apply fills an application form, the plan, a screenshot and your answers are saved in `~/.cv-apply/submissions/` on your computer only; you can ask cv-apply to forget them for one job at any time, and they are deleted automatically 180 days after the application last changed.
 The form window uses its own empty browser profile, deleted after each application, so employer sites never see your LinkedIn session.
 On the agent-browser path, `~/.cv-apply/browser-profile` is the dedicated browser profile that holds your LinkedIn session cookies: never share, sync or commit it.
-With Claude in Chrome, cv-apply reads LinkedIn in a new tab of your own Chrome, closes it when done, and never touches your other tabs, cookies or passwords.
+With Claude in Chrome, cv-apply reads LinkedIn search pages and new jobs' own pages in a new tab of your own Chrome, closes it when done, and never touches your other tabs, cookies or passwords.
 On the agent-browser path your personal Chrome and its profiles are never used.
 The file formats are documented in [references/data-layout.md](references/data-layout.md).
 
