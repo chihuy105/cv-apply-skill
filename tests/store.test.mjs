@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { DIRS, FILES, UserError, defaultDocument, initHome, readDocument, resolveHome, updateDocument, writeDocument } from '../scripts/lib/store.mjs';
+import { DIRS, FILES, UserError, browserSessions, defaultDocument, initHome, readDocument, resolveHome, updateDocument, writeDocument } from '../scripts/lib/store.mjs';
 
 function makeTmp(t) {
   const dir = mkdtempSync(join(tmpdir(), 'cv-apply-'));
@@ -128,4 +128,22 @@ test('default config omits scoring and existing config with scoring still reads'
   writeFileSync(join(home, 'config.json'), `${JSON.stringify(legacyConfig, null, 2)}\n`);
   const loaded = readDocument(home, 'config');
   assert.deepEqual(loaded, legacyConfig);
+});
+
+test('browserSessions gives each data folder its own stable session names', (t) => {
+  const tmp = makeTmp(t);
+  const a = join(tmp, 'a');
+  const before = browserSessions(a);
+  assert.match(before.linkedin, /^cv-apply-[0-9a-f]{12}$/);
+  assert.match(before.form, /^cv-apply-form-[0-9a-f]{12}$/);
+  assert.equal(before.form.slice('cv-apply-form-'.length), before.linkedin.slice('cv-apply-'.length));
+  mkdirSync(a);
+  assert.deepEqual(browserSessions(a), before);
+  assert.deepEqual(browserSessions(`${a}/`), before);
+  assert.notDeepEqual(browserSessions(join(tmp, 'b')), before);
+  const link = join(tmp, 'link');
+  symlinkSync(tmp, link);
+  assert.deepEqual(browserSessions(join(link, 'a')), before);
+  assert.deepEqual(browserSessions(join(link, 'c', 'd')), browserSessions(join(tmp, 'c', 'd')));
+  assert.equal('session' in defaultDocument('config').browser, false);
 });

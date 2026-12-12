@@ -5,8 +5,8 @@ import { BrowserError, createAgentBrowserCall, readString } from './discover.mjs
 import { FormStop, guardVerdict, validateSnapshot } from './form-page.mjs';
 import { cleanText } from './jobs.mjs';
 import { isSafePdfName } from './local-cv.mjs';
+import { browserSessions } from './store.mjs';
 
-export const FORM_SESSION = 'cv-apply-form';
 export const FORM_PROFILE_DIR = 'form-profile';
 export const FORM_UPLOAD_DIR = 'form-upload';
 
@@ -286,7 +286,7 @@ function coveredStop(err) {
   return new FormStop('covered', "Something on the job's page covers a part of the form cv-apply needs to use, even after cv-apply moved it to the middle of the window.", { pageText: cleanText(match[1]).slice(0, 120) });
 }
 
-export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = null, timeouts = {}, spawn, afterSubmit = false, session = FORM_SESSION, headed = true }) {
+export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = null, timeouts = {}, spawn, afterSubmit = false, session = browserSessions(home).form, headed = true }) {
   const profileDir = join(home, FORM_PROFILE_DIR);
   const uploadDir = join(home, FORM_UPLOAD_DIR);
   const { call, limits } = createAgentBrowserCall({
