@@ -36,6 +36,7 @@ const leverFixture = readFileSync(new URL('./fixtures/lever-form.html', import.m
 const ashbyFixture = readFileSync(new URL('./fixtures/ashby-form.html', import.meta.url), 'utf8');
 const greenhouseConfirmationFixture = readFileSync(new URL('./fixtures/greenhouse-confirmation.html', import.meta.url), 'utf8');
 const leverThanksFixture = readFileSync(new URL('./fixtures/lever-thanks.html', import.meta.url), 'utf8');
+const greenhouseLocationRead = JSON.parse(readFileSync(new URL('./fixtures/greenhouse-location-read.json', import.meta.url), 'utf8'));
 const probe = spawnSync('agent-browser', ['--version'], { encoding: 'utf8' });
 const hasAgentBrowser = !probe.error && probe.status === 0;
 const execFileAsync = promisify(execFile);
@@ -285,6 +286,26 @@ test('readField and compareField handle every control kind, visibility and toler
   assert.equal(readField(textField, controlsFor(snapshot, 'greenhouse', 'q_hidden'), { snapshot }).present, false);
   assert.equal(fieldSelector('greenhouse', 'first_name,extra'), '[id="first_name"]');
   assert.equal(fieldSelector('lever', 'cards[1][field0]', 'Yes'), '[name="cards[1][field0]"][value="Yes"]');
+});
+
+test('a saved Greenhouse page read maps the location field to its candidate-location place picker', () => {
+  const snapshot = validateSnapshot(structuredClone(greenhouseLocationRead));
+  const controls = controlsFor(snapshot, 'greenhouse', 'location');
+  assert.equal(controls.length, 1);
+  assert.equal(controls[0].id, 'candidate-location');
+  assert.equal(controls[0].combobox, true);
+  assert.equal(controls[0].required, true);
+
+  const field = { fieldKey: 'location', label: 'Location', kind: 'text', origin: 'applicant', value: 'London, England, United Kingdom' };
+  const read = readField(field, controls, { snapshot, source: 'greenhouse' });
+  assert.deepEqual(read, { present: true, onScreen: 'London, England, United Kingdom' });
+  assert.equal(compareField(field, read, { applicantLocation: field.value }), null);
+  assert.match(compareField({ ...field, value: 'London, Ontario, Canada' }, read, { applicantLocation: 'London, Ontario, Canada' }), /"Location" shows "London, England, United Kingdom"/);
+
+  const known = new Set(['first_name', 'last_name', 'preferred_name', 'email', 'phone', 'location', 'resume', 'resume_text', 'cover_letter', 'cover_letter_text', 'question_31032358002', 'question_31032359002', 'question_32181260002', 'question_32184243002']);
+  assert.deepEqual(unplannedControls(snapshot, 'greenhouse', known), []);
+  const withoutLocation = new Set([...known].filter((key) => key !== 'location'));
+  assert.equal(unplannedControls(snapshot, 'greenhouse', withoutLocation).some((entry) => entry.key === 'candidate-location'), true);
 });
 
 test('unplannedControls and revealedField filter, group and validate discovered fields', () => {

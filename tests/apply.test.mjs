@@ -207,6 +207,27 @@ test('prepareApply produces a ready plan with 0700/0600 permissions, exact sha25
   assert.equal(yearsQ.value, 5);
 });
 
+test('prepareApply refuses a Greenhouse form saved with the location listed more than once', (t) => {
+  const { home, jobId, form } = setupReadyHome(t);
+  saveForm(home, jobId, {
+    source: 'greenhouse',
+    formUrl: 'https://job-boards.greenhouse.io/examplecorp/jobs/4012345',
+    readFrom: 'https://boards-api.greenhouse.io/v1/boards/examplecorp/jobs/4012345?questions=true',
+    fetchedAt: NOW,
+    ...form,
+    standard: [
+      ...form.standard,
+      { fieldKey: 'location', label: 'Longitude', required: true, kind: 'text' },
+      { fieldKey: 'location', label: 'Latitude', required: true, kind: 'text' },
+      { fieldKey: 'location', label: 'Location', required: true, kind: 'text' },
+    ],
+  });
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(plan.ready, false);
+  assert.equal(gateOf(plan, 'form').ok, false);
+  assert.match(gateOf(plan, 'form').reason, new RegExp(`apply questions ${jobId}`));
+});
+
 test('prepareApply uploads a local PDF CV under the applicant name and its id never goes to CVBuilderKit', (t) => {
   const { home, jobId, profileId } = setupReadyHome(t);
   const dir = mkdtempSync(join(tmpdir(), 'cv-apply-local-src-'));

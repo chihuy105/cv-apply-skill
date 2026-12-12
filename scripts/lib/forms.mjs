@@ -241,10 +241,7 @@ export function parseGreenhouseForm(text) {
   if (!doc || typeof doc !== 'object' || !Array.isArray(doc.questions)) throw new UserError('Greenhouse sent no application questions for this job.');
   const form = emptyForm();
   for (const raw of doc.questions) readGreenhouseQuestion(form, raw, null);
-  for (const raw of Array.isArray(doc.location_questions) ? doc.location_questions : []) {
-    const question = objectOf(raw);
-    standardField(form, 'location', textOf(question.label) || 'Location', question.required === true, 'text');
-  }
+  for (const raw of Array.isArray(doc.location_questions) ? doc.location_questions : []) readGreenhouseQuestion(form, raw, null);
   for (const rawBlock of Array.isArray(doc.compliance) ? doc.compliance : []) {
     const block = objectOf(rawBlock);
     for (const raw of Array.isArray(block.questions) ? block.questions : []) {
