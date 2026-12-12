@@ -324,7 +324,7 @@ Filling a form needs agent-browser (step 4) on both browser paths.
 
   Then run `<cv-apply> apply on greenhouse`, `<cv-apply> apply on lever` or `<cv-apply> apply on ashby` for each site the user wants.
 - To turn a site off, run `<cv-apply> apply off <source>`.
-- Unattended sending, which sends shortlisted jobs without the user's send, is a separate switch and stays off unless the user asks for it; then follow `references/applying.md`, "Unattended sending".
+- Unattended sending, which sends shortlisted jobs without the user's send, is a separate switch and stays off unless the user asks for it, and so is its AI answers switch; then follow `references/applying.md`, "Unattended sending".
 - LinkedIn: never run `<cv-apply> apply on linkedin` (hard rule 6), even when the user asks; tell them plainly that cv-apply cannot apply on LinkedIn yet. When `status` shows LinkedIn applying on, tell the user and offer `<cv-apply> apply off linkedin`.
 
 ## Step 12: Finish
