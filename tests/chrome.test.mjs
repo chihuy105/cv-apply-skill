@@ -418,7 +418,7 @@ test('discover detail ingest saves descriptions and apply details into the same 
   const { summary, exitCode } = await ingestChromeDetails({ home, runId, input, clock: FIXED });
   assert.equal(exitCode, 0);
   assert.equal(summary.id, runId);
-  assert.deepEqual(summary.descriptions.jobPages, { limit: 10, opened: 3, saved: 3, failed: 0, deferred: 0, reason: null, stop: null });
+  assert.deepEqual(summary.descriptions.jobPages, { limit: 10, opened: 3, saved: 3, failed: 0, failures: [], deferred: 0, reason: null, stop: null });
   assert.equal(summary.descriptions.saved, 3);
   assert.equal(runFiles(home).length, 2);
   assert.deepEqual(savedRun(home, runId).descriptions.jobPages, summary.descriptions.jobPages);
@@ -456,6 +456,8 @@ test('discover detail ingest stops at a guard page and after two unreadable page
   assert.deepEqual({ opened: summary.descriptions.jobPages.opened, failed: summary.descriptions.jobPages.failed, deferred: summary.descriptions.jobPages.deferred }, { opened: 2, failed: 2, deferred: 1 });
   assert.match(summary.descriptions.jobPages.reason, /2 LinkedIn job pages in a row/);
   assert.equal(readDocument(unreadable.home, 'jobs').jobs[`linkedin:${ids[0]}`].descriptionFailedAt, FIXED().toISOString());
+  assert.equal(readDocument(unreadable.home, 'jobs').jobs[`linkedin:${ids[0]}`].descriptionFailedReason, 'no-description');
+  assert.deepEqual(summary.descriptions.jobPages.failures.map((entry) => entry.reason), ['no-description', 'no-description']);
 });
 
 test('discover detail ingest accepts a shorter read only at the time limit', async (t) => {

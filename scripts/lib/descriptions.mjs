@@ -106,6 +106,7 @@ export function writeJobDescription(home, job, text, { source, now }) {
   job.descriptionSha256 = sha256(cleaned);
   job.descriptionTruncated = truncated;
   delete job.descriptionFailedAt;
+  delete job.descriptionFailedReason;
   delete job.descriptionForgottenAt;
   return true;
 }
@@ -216,6 +217,7 @@ export function forgetDescription(home, jobId, { now = new Date().toISOString() 
     const job = findJob(doc, jobId);
     const forgotten = removeDescriptionFile(home, job);
     delete job.descriptionFailedAt;
+    delete job.descriptionFailedReason;
     job.descriptionForgottenAt = now;
     return { id: job.id, forgotten };
   });

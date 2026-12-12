@@ -12,6 +12,7 @@ import {
   CARD_FINDER_SOURCE,
   EXIT_CODES,
   RUN_ID,
+  detailPageSaver,
   linkedInResult,
   newProfileEntry,
   newRunSummary,
@@ -451,40 +452,44 @@ export async function ingestChromeDetails({ home, runId, input, clock = () => ne
   return withRunLock(home, async () => {
     const run = loadChromeRun(home, runId);
     const byUrl = new Map(reads.map((read, n) => [targets[n].url, read]));
-    const result = await readDetailPages({
-      picked: { jobs: jobs.slice(0, reads.length), deferred: eligible - jobs.length },
-      limit,
-      openPage: (url) => {
-        const read = byUrl.get(url);
-        return { check: { ...checkChromePage(read), url: read.url }, read: { url: read.url, html: read.html } };
-      },
-      sleep: async () => {},
-      now: () => 0,
-    });
+    const walk = (onPage) =>
+      readDetailPages({
+        picked: { jobs: jobs.slice(0, reads.length), deferred: eligible - jobs.length },
+        limit,
+        openPage: (url) => {
+          const read = byUrl.get(url);
+          return { check: { ...checkChromePage(read), url: read.url }, read: { url: read.url, html: read.html } };
+        },
+        onPage,
+        sleep: async () => {},
+        now: () => 0,
+      });
+    const checked = await walk(undefined);
     const tail = jobs.length - reads.length;
-    if (tail > 0 && result.stop === null && result.reason === null) {
-      if (input.timeUp !== true) {
-        throw new UserError(`Job page ${reads.length} (${targets[reads.length].url}) is missing; read it, or stop only at a sign-in, verification, captcha or non-LinkedIn page, after two job pages in a row with an empty html, or at the time limit with "timeUp": true.`);
-      }
-      result.reason = DETAIL_BUDGET_REASON;
+    const short = tail > 0 && checked.stop === null && checked.reason === null;
+    if (short && input.timeUp !== true) {
+      throw new UserError(`Job page ${reads.length} (${targets[reads.length].url}) is missing; read it, or stop only at a sign-in, verification, captcha or non-LinkedIn page, after two job pages in a row with an empty html, or at the time limit with "timeUp": true.`);
     }
+    const saver = detailPageSaver(home, { now: () => clock().toISOString() });
+    const result = await walk(saver.onPage);
+    if (result.stop === null && checked.stop !== null) result.stop = checked.stop;
     result.deferred += tail;
     const notes = result.reason ? [result.reason] : [];
-    let saved = 0;
+    if (short) notes.push(DETAIL_BUDGET_REASON);
+    notes.push(...saver.counts.errors);
     let removed = 0;
     try {
-      const written = saveDescriptionReads(home, { textsBySource: new Map([['detail-page', result.texts]]), details: result.details, failed: result.failed, now: clock().toISOString() });
-      notes.push(...written.errors);
-      saved = written.saved['detail-page'] ?? 0;
-      removed = written.removed;
+      removed = saveDescriptionReads(home, { textsBySource: new Map(), details: new Map(), failed: [], now: clock().toISOString() }).removed;
     } catch (err) {
       notes.push(`jobs.json was not updated with job descriptions: ${err instanceof Error ? err.message : String(err)}`);
     }
+    const saved = saver.counts.saved;
     Object.assign(run.descriptions.jobPages, {
       limit,
       opened: result.opened,
       saved,
       failed: result.failed.length,
+      failures: result.failures,
       deferred: result.deferred,
       reason: notes.length > 0 ? notes.join(' ') : null,
       stop: result.stop,
