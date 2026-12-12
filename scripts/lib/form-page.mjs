@@ -231,6 +231,7 @@ export function validateSnapshot(raw) {
         id: clip(item.id, 300),
         name: clip(item.name, 300),
         label: clip(item.label, 2000),
+        groupLabel: clip(item.groupLabel, 2000),
         autocomplete: clip(item.autocomplete, 300),
         required: item.required === true,
         visible: item.visible === true,
@@ -626,7 +627,8 @@ export function unplannedControls(snapshot, source, knownKeys) {
   const results = [];
   for (const [key, group] of groups.entries()) {
     const first = group[0];
-    const label = cleanText(group.map((control) => control.label).find(Boolean) ?? '');
+    const listByName = source === 'greenhouse' && first.type === 'checkbox' && first.name === key && group.length > 1;
+    const label = cleanText((listByName ? group.map((control) => control.groupLabel).find(Boolean) : null) ?? group.map((control) => control.label).find(Boolean) ?? '');
     const required = group.some((control) => control.required === true) || label.endsWith('*');
     let kind = 'text';
     let options = [];

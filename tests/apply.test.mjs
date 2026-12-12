@@ -26,7 +26,7 @@ import {
 import { allowance, normalizeLimits, submittedRecords } from '../scripts/lib/apply-limits.mjs';
 import { withRunLock } from '../scripts/lib/discover.mjs';
 import { parseGreenhouseForm } from '../scripts/lib/forms.mjs';
-import { answerQuestion, loadForm, mentionsSensitive, requireJobId, saveForm } from '../scripts/lib/questions.mjs';
+import { answerQuestion, loadForm, mentionsSensitive, questionIdFor, requireJobId, saveForm } from '../scripts/lib/questions.mjs';
 import { disableApply, disableUnattended, disableUnattendedAiAnswers, enableApply, enableUnattended, enableUnattendedAiAnswers, setApplicant, upsertProfile, useAutoPdf } from '../scripts/lib/settings.mjs';
 import { UserError, acquireApplyLock, initHome, readApplyLock, readDocument, readOptionalDocument, updateDocument, withLock } from '../scripts/lib/store.mjs';
 import { SAMPLE_CV_TEXT, buildPdf } from './helpers/pdf-fixtures.mjs';
@@ -226,6 +226,89 @@ test('prepareApply refuses a Greenhouse form saved with the location listed more
   assert.equal(plan.ready, false);
   assert.equal(gateOf(plan, 'form').ok, false);
   assert.match(gateOf(plan, 'form').reason, new RegExp(`apply questions ${jobId}`));
+});
+
+const greenhouseDemographicRaw = readFileSync(new URL('./fixtures/greenhouse-demographic.json', import.meta.url), 'utf8');
+
+function saveWithFields(home, jobId, form, fields, extra = {}) {
+  saveForm(home, jobId, {
+    source: 'greenhouse',
+    formUrl: 'https://job-boards.greenhouse.io/examplecorp/jobs/4012345',
+    readFrom: 'https://boards-api.greenhouse.io/v1/boards/examplecorp/jobs/4012345?questions=true',
+    fetchedAt: NOW,
+    ...form,
+    fields: [...form.fields, ...fields],
+    ...extra,
+  });
+}
+
+function eeoField(fieldKey, label, options, { block = 'eeoc', kind = 'single-choice' } = {}) {
+  return { fieldKey, label, description: '', required: true, kind, multiline: false, options, block, questionId: questionIdFor(label) };
+}
+
+test('prepareApply refuses a Greenhouse form saved before cv-apply read its demographic questions', (t) => {
+  const { home, jobId, form } = setupReadyHome(t);
+  saveWithFields(home, jobId, form, [], { onScreenOnly: [...form.onScreenOnly, { fieldKey: null, label: 'Voluntary Self Identification', required: false, reason: 'demographic questions are known only on screen' }] });
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(plan.ready, false);
+  assert.equal(gateOf(plan, 'form').ok, false);
+  assert.match(gateOf(plan, 'form').reason, new RegExp(`apply questions ${jobId}`));
+});
+
+test('prepareApply declines required demographic questions with no saved answer, keeps saved ones, and needs the user for the consent', (t) => {
+  const { home, jobId, form } = setupReadyHome(t);
+  const discord = parseGreenhouseForm(greenhouseDemographicRaw);
+  const extra = discord.fields.filter((f) => f.block === 'eeoc' || f.fieldKey === 'gdpr_demographic_data_consent_given');
+  saveWithFields(home, jobId, form, extra);
+
+  const waiting = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(waiting.ready, false);
+  assert.deepEqual(waiting.missing.map((m) => m.fieldKey), ['gdpr_demographic_data_consent_given']);
+  const before = new Map(waiting.fields.map((f) => [f.fieldKey, f]));
+  for (const key of ['4033064002', '4033065002', '4033066002', '4033067002']) {
+    assert.equal(before.get(key).value, "I don't wish to answer");
+    assert.equal(before.get(key).origin, 'eeo-decline');
+  }
+  for (const key of ['4033068002', '4033069002', '4033070002']) {
+    assert.equal(before.get(key).value, null);
+    assert.equal(before.get(key).origin, 'left-empty');
+  }
+
+  const consent = extra.find((f) => f.fieldKey === 'gdpr_demographic_data_consent_given');
+  const gender = extra.find((f) => f.fieldKey === '4033064002');
+  answerQuestion(home, { jobId, questionId: consent.questionId, value: true }, { now: NOW });
+  answerQuestion(home, { jobId, questionId: gender.questionId, value: 'Female' }, { now: NOW });
+  const ready = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(ready.ready, true, JSON.stringify(ready.gates));
+  const after = new Map(ready.fields.map((f) => [f.fieldKey, f]));
+  assert.equal(after.get('4033064002').value, 'Female');
+  assert.equal(after.get('4033064002').origin, 'question-bank');
+  assert.equal(after.get('gdpr_demographic_data_consent_given').value, true);
+  assert.equal(after.get('4033065002').origin, 'eeo-decline');
+  const bank = readDocument(home, 'questions').questions;
+  assert.equal(bank.some((entry) => entry.answers.some((answer) => answer.value === "I don't wish to answer")), false);
+
+  updateDocument(home, 'config', (config) => enableUnattended(config, true, NOW));
+  const auto = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+  assert.equal(gateOf(auto, 'unattended').ok, false);
+  assert.match(gateOf(auto, 'unattended').reason, /3 required diversity \(EEO\) questions/);
+});
+
+test('prepareApply declines only an EEO-block question whose options hold exactly one decline wording', (t) => {
+  const { home, jobId, form } = setupReadyHome(t);
+  saveWithFields(home, jobId, form, [
+    eeoField('eeo_a', 'Disability status', ['Yes, I have a disability', 'No, I do not have a disability', 'I do not want to answer']),
+    eeoField('eeo_b', 'Gender', ['Male', 'Female']),
+    eeoField('eeo_c', 'Race', ['Asian', 'Decline To Self Identify', 'I prefer not to say']),
+    eeoField('eeo_d', 'Are you 18 years of age or older?', ['Yes', 'No', 'Prefer not to say'], { block: null }),
+    eeoField('eeo_e', 'Veteran status', ['I am not a protected veteran', 'Decline To Self Identify'], { kind: 'multi-choice' }),
+  ]);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const byKey = new Map(plan.fields.map((f) => [f.fieldKey, f]));
+  assert.equal(byKey.get('eeo_a').value, 'I do not want to answer');
+  assert.equal(byKey.get('eeo_a').origin, 'eeo-decline');
+  assert.deepEqual(byKey.get('eeo_e').value, ['Decline To Self Identify']);
+  assert.deepEqual(plan.missing.map((m) => m.fieldKey).sort(), ['eeo_b', 'eeo_c', 'eeo_d']);
 });
 
 test('prepareApply uploads a local PDF CV under the applicant name and its id never goes to CVBuilderKit', (t) => {
@@ -942,9 +1025,9 @@ test('unattended prepare writes mode auto and its gate refuses off, other source
   });
 
   const saved = loadForm(home, jobId);
-  saveForm(home, jobId, { ...saved, onScreenOnly: [...saved.onScreenOnly, { fieldKey: null, label: 'Demographic questions', required: false, reason: 'demographic questions are known only on screen' }] });
+  saveForm(home, jobId, { ...saved, onScreenOnly: [...saved.onScreenOnly, { fieldKey: null, label: 'Custom questions', required: false, reason: 'could not be read' }] });
   const blocks = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
-  assert.match(gateOf(blocks, 'unattended').reason, /only see on screen \(Demographic questions\)/);
+  assert.match(gateOf(blocks, 'unattended').reason, /only see on screen \(Custom questions\)/);
   assert.equal(gateOf(prepareApply(home, jobId, { now: NOW, timeZone: TZ }), 'questions').ok, true);
   saveForm(home, jobId, saved);
 

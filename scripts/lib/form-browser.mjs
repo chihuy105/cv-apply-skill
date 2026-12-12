@@ -38,6 +38,11 @@ export const READ_SCRIPT = String.raw`(() => {
     if (!parts.length && element.getAttribute('aria-label')) parts.push(element.getAttribute('aria-label'));
     return clip(parts.join(' '), 2000);
   };
+  const groupLabelOf = (element) => {
+    const fieldset = element.closest('fieldset');
+    const legend = fieldset ? Array.from(fieldset.children).find((child) => child.tagName === 'LEGEND') : null;
+    return legend ? clip(legend.innerText, 2000) : '';
+  };
   const isCombo = (element) => element.tagName === 'INPUT' && (element.getAttribute('role') === 'combobox' || /(^|\s)select__input(\s|$)/.test(element.className || ''));
   const anchor = document.querySelector('#first_name') || document.querySelector('input[name="email"]');
   const ashbyEmail = document.getElementById('_systemfield_email');
@@ -67,6 +72,7 @@ export const READ_SCRIPT = String.raw`(() => {
         id: clip(element.id, 300),
         name: clip(element.getAttribute('name'), 300),
         label: labelOf(element),
+        groupLabel: groupLabelOf(element),
         autocomplete: clip(element.getAttribute('autocomplete'), 60),
         required: element.required === true || element.getAttribute('aria-required') === 'true',
         visible: shown(element),
