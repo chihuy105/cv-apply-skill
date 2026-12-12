@@ -77,7 +77,8 @@ The steps below are written for a Mac or Windows computer.
    Claude asks before it runs each command; read what it says and allow it.
 2. **Start a new session** when Claude says it is done, so Claude loads cv-apply, and say "set up cv-apply".
 3. **Sign in to CVBuilderKit when the browser opens.**
-   If no browser window opens, Claude gives you a link to open instead.
+   Claude asks to run a command that opens the sign-in page; allow it.
+   If no browser window opens, Claude gives you the link to open instead and, when it can, puts it on your clipboard.
 4. **Optional: connect Claude in Chrome**, so cv-apply reads LinkedIn in your own Chrome, where you are already signed in.
    Install the [Claude extension](https://chromewebstore.google.com/detail/claude/fcoeoabgfenejglbffodgkkbkcdhcgfn) in Chrome and sign in to it with your Claude account.
    In Claude Code, type `/chrome` and turn it on by default.

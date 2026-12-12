@@ -46,13 +46,16 @@ import { readJobTags } from './lib/job-tags.mjs';
 import { answerQuestion, forgetQuestion, listQuestions, searchOptions } from './lib/questions.mjs';
 import { DEFAULT_MAX_WRITES, recordSync, syncAnswers, unbindSync } from './lib/answer-sync.mjs';
 import { generatePdf, readGeneratedPdf } from './lib/pdf.mjs';
+import { openSignInLink, parseSignInLink } from './lib/sign-in-link.mjs';
 import { addLocalCv, listLocalCvs, readLocalCv, removeLocalCv, showLocalCv } from './lib/local-cv.mjs';
 import { planCvDeletion, recordDeletedCvs } from './lib/cv-delete.mjs';
+import { checkCvForSampleContent } from './lib/sample-content.mjs';
 
 const USAGE = `Usage: cv-apply <command>
   init
   status [--browser chrome|agent-browser]
   connector record --cv-count <n>
+  connector open              (the CVBuilderKit sign-in link on stdin; opens it in the default browser)
   browser mark-signed-in
   guard --url <url> [--title <title>] [--cookies-stdin]
   chrome script
@@ -97,6 +100,7 @@ const USAGE = `Usage: cv-apply <command>
   question sync unbind
   cv match                    (CV tags and job tags as JSON on stdin)
   cv decide [jobId]           (job tags and optional candidates as JSON on stdin)
+  cv check                    (the get_cv result as JSON on stdin; reports CVBuilderKit example content per section)
   cv local add <path>         (copies a PDF CV on this computer into the data folder; prints its local cvId, text and suggested tags)
   cv local show <cvId>
   cv local list
@@ -226,6 +230,10 @@ async function run(argv) {
       return 0;
     }
     case 'connector':
+      if (sub === 'open' && rest.length === 0) {
+        print(await openSignInLink(parseSignInLink(readStdin())));
+        return 0;
+      }
       if (sub !== 'record' || rest.length > 0) throw usage();
       print(updateDocument(home, 'config', (config) => recordConnector(config, values['cv-count'])));
       return 0;
@@ -477,6 +485,10 @@ async function run(argv) {
         const raw = jobId && process.stdin.isTTY ? '' : readStdin();
         const input = jobId && !raw.trim() ? {} : parseJson(raw, 'The cv decide input');
         print(decideCvForJob(home, input, { jobId }));
+        return 0;
+      }
+      if (sub === 'check' && rest.length === 0) {
+        print(checkCvForSampleContent(parseJson(readStdin(), 'The cv check input')));
         return 0;
       }
       if (sub === 'delete' && rest.length === 1 && rest[0] === 'plan') {

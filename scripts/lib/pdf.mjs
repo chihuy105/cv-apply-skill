@@ -5,6 +5,9 @@ import { join, resolve, sep } from 'node:path';
 import { inflateSync } from 'node:zlib';
 import { MIN_AGENT_BROWSER, applicantOf, compareVersions, isLocalCvId } from './settings.mjs';
 import { UserError, assertNoApplyLock, readDocument, withLock } from './store.mjs';
+import { foldForMatch } from './text-fold.mjs';
+export { foldForMatch };
+import { findSampleContentInText, sampleContentReason } from './sample-content.mjs';
 
 export const AUTO_PDF_DIR = 'pdfs/auto';
 export const PRINT_HOST = 'cvbuilderkit.com';
@@ -35,16 +38,6 @@ function sha256(buffer) {
 
 function sleepSync(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
-
-export function foldForMatch(text) {
-  return String(text ?? '')
-    .normalize('NFKD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/đ/g, 'd')
-    .replace(/Đ/g, 'D')
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}]+/gu, '');
 }
 
 export function countPdfPages(buffer) {
@@ -246,6 +239,10 @@ export async function generatePdf({ home, profileId, input, agentBrowserVersion,
   if (!paths) throw new UserError(`The CV id of search profile ${profileId} cannot be used as a file name, so cv-apply cannot generate its PDF; use pdf own ${profileId} <path>.`);
   const cached = readGeneratedPdf(home, profile.cvId);
   if (cached && cached.generated.cvUpdatedAt === cvUpdatedAt) {
+    const sample = findSampleContentInPdf(readFileSync(paths.pdf));
+    if (sample.length > 0) {
+      throw new UserError(sampleContentReason(sample, `run pdf generate ${profileId} again with the CV's new updatedAt from list_cvs`));
+    }
     return { profileId, cvId: profile.cvId, cached: true, needsPrintLink: false, printLinkUnused: url !== null, pdf: cached };
   }
   const applicant = applicantOf(readDocument(home, 'config'));
@@ -912,6 +909,16 @@ export function inspectPdf(buffer) {
   return { pages };
 }
 
+export function findSampleContentInPdf(buffer) {
+  let doc;
+  try {
+    doc = inspectPdf(buffer);
+  } catch {
+    return [];
+  }
+  return findSampleContentInText(doc.pages.map((page) => page.text).join('\n'));
+}
+
 export function checkGeneratedPdf(buffer, applicant) {
   if (!Buffer.isBuffer(buffer) || buffer.length > MAX_GENERATED_PDF_BYTES) {
     throw new UserError('The generated PDF failed its check: it is larger than 10 MB.');
@@ -946,6 +953,10 @@ export function checkGeneratedPdf(buffer, applicant) {
     if (foldForMatch(doc.pages[i].text).length < MIN_OTHER_PAGE_CHARS) {
       throw new UserError(`The generated PDF failed its check: page ${i + 1} is blank.`);
     }
+  }
+  const sample = findSampleContentInText(doc.pages.map((page) => page.text).join('\n'));
+  if (sample.length > 0) {
+    throw new UserError(`The generated PDF failed its check: ${sampleContentReason(sample, 'run pdf generate again')} Nothing was saved, and this print used one CVBuilderKit download.`);
   }
   return { pages: doc.pages.length };
 }
