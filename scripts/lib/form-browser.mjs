@@ -254,6 +254,37 @@ export function guardScript(selector) {
 })()`;
 }
 
+export function checkedPdfBytes(home, pdf) {
+  if (!pdf || typeof pdf.file !== 'string' || typeof pdf.sha256 !== 'string' || !isSafePdfName(pdf.name)) {
+    throw new FormStop('upload', 'The CV PDF changed since the apply plan was prepared; run apply prepare again.');
+  }
+  let base;
+  let path;
+  try {
+    base = realpathSync(join(home, 'pdfs'));
+    path = realpathSync(join(home, pdf.file));
+  } catch {
+    throw new FormStop('upload', 'The CV PDF changed since the apply plan was prepared; run apply prepare again.');
+  }
+  if (!path.startsWith(base + sep)) {
+    throw new FormStop('upload', 'The CV PDF changed since the apply plan was prepared; run apply prepare again.');
+  }
+  const bytes = readFileSync(path);
+  if (createHash('sha256').update(bytes).digest('hex') !== pdf.sha256) {
+    throw new FormStop('upload', 'The CV PDF changed since the apply plan was prepared; run apply prepare again.');
+  }
+  return bytes;
+}
+
+export function stagePdf(dir, name, bytes) {
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  chmodSync(dir, 0o700);
+  const staged = join(dir, name);
+  writeFileSync(staged, bytes, { mode: 0o600 });
+  return staged;
+}
+
 export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = null, timeouts = {}, spawn, afterSubmit = false }) {
   const profileDir = join(home, FORM_PROFILE_DIR);
   const uploadDir = join(home, FORM_UPLOAD_DIR);
@@ -366,32 +397,9 @@ export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = nul
       if (selector !== page.resumeSelector) {
         throw new FormStop('upload', "cv-apply uploads the CV only into the form's resume field.");
       }
-      if (!pdf || typeof pdf.file !== 'string' || typeof pdf.sha256 !== 'string' || !isSafePdfName(pdf.name)) {
-        throw new FormStop('upload', 'The CV PDF changed since the apply plan was prepared; run apply prepare again.');
-      }
-      let base;
-      let path;
-      try {
-        base = realpathSync(join(home, 'pdfs'));
-        path = realpathSync(join(home, pdf.file));
-      } catch {
-        throw new FormStop('upload', 'The CV PDF changed since the apply plan was prepared; run apply prepare again.');
-      }
-      if (!path.startsWith(base + sep)) {
-        throw new FormStop('upload', 'The CV PDF changed since the apply plan was prepared; run apply prepare again.');
-      }
-      const bytes = readFileSync(path);
-      const actualSha = createHash('sha256').update(bytes).digest('hex');
-      if (actualSha !== pdf.sha256) {
-        throw new FormStop('upload', 'The CV PDF changed since the apply plan was prepared; run apply prepare again.');
-      }
+      const bytes = checkedPdfBytes(home, pdf);
       guard(selector, 'upload');
-      rmSync(uploadDir, { recursive: true, force: true });
-      mkdirSync(uploadDir, { recursive: true, mode: 0o700 });
-      chmodSync(uploadDir, 0o700);
-      const staged = join(uploadDir, pdf.name);
-      writeFileSync(staged, bytes, { mode: 0o600 });
-      call('upload', ['upload', selector, staged]);
+      call('upload', ['upload', selector, stagePdf(uploadDir, pdf.name, bytes)]);
     },
     checkSubmit() {
       assertWritable('submit');

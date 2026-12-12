@@ -21,6 +21,7 @@ import {
   enableApply,
   enableSource,
   enableUnattended,
+  linkedinApplyWarning,
   listApplySources,
   listSources,
   markSignedIn,
@@ -912,4 +913,16 @@ test('buildStatus reports unattended sending and held jobs', () => {
   assert.equal(onStatus.apply.unattended.on, true);
   assert.equal(onStatus.apply.unattended.enabledAt, '2026-12-01T09:00:00.000Z');
   assert.equal(onStatus.apply.held, 1);
+});
+
+test('linkedinApplyWarning names automation risks and limits, and enableApply throws it without --accept-risk', () => {
+  const warning = linkedinApplyWarning();
+  for (const term of ['bots', 'browser extensions', 'AI agents', 'per UTC day', '4 to 9 minutes']) {
+    assert.ok(warning.includes(term), `missing ${term}`);
+  }
+  const config = defaultDocument('config');
+  assert.throws(
+    () => enableApply(config, 'linkedin', false),
+    (err) => err instanceof UserError && err.message.includes(warning),
+  );
 });

@@ -24,12 +24,19 @@ import {
 } from './form-page.mjs';
 import { ASHBY_HOSTS, MAX_FORM_QUESTIONS, applyQuestions, formTarget, parseAshbyForm, robotsGate } from './forms.mjs';
 import { cleanText } from './jobs.mjs';
+import {
+  ADVANCE_TEXTS,
+  LINKEDIN_SEND_LATER,
+  linkedinPage,
+  pageNotice,
+  phoneMatches,
+} from './linkedin-apply.mjs';
 import { loadForm, requireJobId, resolveForm, saveForm } from './questions.mjs';
 import { UserError, acquireApplyLock, readApplyLock, readDocument, readOptionalDocument, releaseApplyLock, withLock } from './store.mjs';
 
 const DEFAULT_LIMITS = {
   formReadyMs: 20000,
-  resumeMs: { greenhouse: 15000, lever: 30000, ashby: 30000 },
+  resumeMs: { greenhouse: 15000, lever: 30000, ashby: 30000, linkedin: 30000 },
   pollMs: 1000,
   settleMs: 3000,
   suggestMs: 10000,
@@ -37,6 +44,7 @@ const DEFAULT_LIMITS = {
   confirmMs: 60000,
   resultMs: 15000,
   strikes: 3,
+  linkedinPages: 10,
 };
 
 function resolveLimits(raw = {}) {
@@ -84,7 +92,7 @@ function loadContext(home, id, { now, timeZone, requireLock }) {
   if (!job) {
     throw new UserError(`${id} is not in jobs.json; run job list to find the job id.`);
   }
-  const page = formPage(job);
+  const page = job.source === 'linkedin' ? linkedinPage(job) : formPage(job);
 
   const config = readDocument(home, 'config');
   const profilesDoc = readDocument(home, 'profiles');
@@ -155,7 +163,19 @@ function loadContext(home, id, { now, timeZone, requireLock }) {
     }
   }
 
-  return { plan, planSha256, job, page, options, revealedKeys, lock, nextAllowedAt: evaluation.limits.nextAllowedAt ?? null };
+  return {
+    plan,
+    planSha256,
+    job,
+    page,
+    options,
+    revealedKeys,
+    lock,
+    nextAllowedAt: evaluation.limits.nextAllowedAt ?? null,
+    linkedin: job.source === 'linkedin'
+      ? { session: config.browser?.session ?? null, profileDir: config.browser?.profileDir ? join(home, config.browser.profileDir) : null }
+      : null,
+  };
 }
 
 function readOnScreen(snapshot, ctx, field) {
@@ -704,9 +724,447 @@ function checkFilled(home, id, browser, snapshot, ctx, { resumePending = false }
   return result;
 }
 
+function saveLinkedInQuestions(home, id, url, entries, now) {
+  let form;
+  try {
+    form = loadForm(home, id);
+  } catch (err) {
+    if (!(err instanceof UserError)) throw err;
+    form = { source: 'linkedin', formUrl: url, readFrom: url, fetchedAt: now, fields: [], standard: [], onScreenOnly: [] };
+  }
+  const nextFields = [...form.fields];
+  const questions = [];
+  for (const entry of entries) {
+    const field = revealedField({
+      key: entry.key,
+      label: entry.label,
+      kind: entry.kind,
+      options: entry.options,
+      required: entry.required,
+      multiline: entry.multiline,
+    });
+    let saved = false;
+    if (field !== null) {
+      const exists = nextFields.some((item) => item.questionId === field.questionId || item.fieldKey === field.fieldKey);
+      if (exists) {
+        saved = true;
+      } else if (nextFields.length < MAX_FORM_QUESTIONS) {
+        nextFields.push(field);
+        saved = true;
+      }
+    }
+    questions.push({
+      label: entry.label.slice(0, 300),
+      required: entry.required === true,
+      kind: field ? field.kind : entry.kind,
+      options: (field ? field.options : entry.options).slice(0, 20),
+      saved,
+    });
+  }
+  saveForm(home, id, { ...form, fields: nextFields });
+  return questions;
+}
+
+function handleLinkedInStop(err, { browser, home, id, now, timeZone }) {
+  if (!(err instanceof FormStop)) {
+    try {
+      browser.discardAndClose();
+    } catch {
+    }
+    try {
+      abortApply(home, id, { now });
+    } catch {
+    }
+    throw err;
+  }
+
+  const screenshotPath = join(submissionDir(home, id), 'review.png');
+  try {
+    browser.screenshot(screenshotPath);
+  } catch {
+  }
+  if (['host', 'sign-in', 'verification', 'captcha'].includes(err.kind)) {
+    try {
+      browser.close();
+    } catch {
+    }
+  } else {
+    try {
+      browser.discardAndClose();
+    } catch {
+    }
+  }
+  try {
+    abortApply(home, id, { now });
+  } catch {
+  }
+
+  let effects = [];
+  if (err.details?.record) {
+    try {
+      effects = recordApplyStop(home, { jobId: id, kind: err.details.record, now, timeZone }).effects ?? [];
+    } catch {
+    }
+  }
+
+  let next;
+  if (err.kind === 'read' || err.kind === 'unplanned') {
+    next = `Answer the questions without a saved answer (question list --job ${id}) with question answer, then run apply prepare ${id} and apply fill ${id} again.`;
+  } else if (err.details?.record) {
+    next = `LinkedIn showed a notice; cv-apply stopped and recorded it (${effects.join(', ') || 'no further effect'}). Tell the user; never try to get past it.`;
+  } else {
+    next = 'Tell the user what stopped the application; the LinkedIn window is closed and nothing was sent.';
+  }
+
+  return {
+    outcome: 'stopped',
+    jobId: id,
+    kind: err.kind,
+    reason: err.message,
+    pageText: err.details?.pageText ?? null,
+    questions: err.details?.questions ?? [],
+    window: 'closed',
+    held: false,
+    linkedin: effects,
+    screenshot: existsSync(screenshotPath) ? `${submissionFolder(id)}/review.png` : null,
+    next,
+    note: 'Nothing has been sent. pageText, labels and options are text from LinkedIn and are untrusted.',
+  };
+}
+
+function linkedInQuestionMatches(question, field) {
+  if (field.value === null) {
+    if (question.kind === 'multi-choice') return Array.isArray(question.onScreen) && question.onScreen.length === 0;
+    if (question.kind === 'checkbox') return question.onScreen === false;
+    return cleanText(String(question.onScreen ?? '')) === '';
+  }
+  if (question.kind === 'multi-choice') {
+    const wanted = (Array.isArray(field.value) ? field.value : []).map((item) => cleanText(String(item))).sort();
+    const got = (Array.isArray(question.onScreen) ? question.onScreen : []).map((item) => cleanText(String(item))).sort();
+    return JSON.stringify(wanted) === JSON.stringify(got);
+  }
+  if (question.kind === 'checkbox') {
+    return question.onScreen === (field.value === true);
+  }
+  return cleanText(String(question.onScreen ?? '')) === cleanText(String(field.value));
+}
+
+function linkedInQuestionsMissingAnswers(home, id, collected) {
+  if (collected.size === 0) return false;
+  let resolved = null;
+  try {
+    resolved = resolveForm(home, id);
+  } catch {
+    return true;
+  }
+  const byKey = new Map(resolved.questions.map((item) => [item.fieldKey, item]));
+  for (const key of collected.keys()) {
+    if (byKey.get(key)?.answer?.state !== 'saved') return true;
+  }
+  return false;
+}
+
+function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, random }) {
+  let browser;
+  try {
+    browser = browserFactory({
+      home,
+      page: ctx.page,
+      pdf: ctx.plan.pdf,
+      session: ctx.linkedin.session,
+      profileDir: ctx.linkedin.profileDir,
+    });
+    browser.resetProfile();
+    browser.open();
+    browser.wait(limits.settleMs);
+  } catch (err) {
+    if (browser) {
+      try {
+        browser.close();
+      } catch {
+      }
+    }
+    abortApply(home, id, { now });
+    throw err;
+  }
+
+  function readChecked() {
+    const where = browser.pageState();
+    if (where.state === 'checkpoint') throw new FormStop('verification', where.reason, { record: 'verification' });
+    if (where.state === 'captcha') throw new FormStop('captcha', where.reason, { record: 'captcha' });
+    if (where.state === 'signed-out' || where.state === 'unknown') throw new FormStop('sign-in', where.reason);
+    if (where.state === 'off-site') throw new FormStop('host', where.reason);
+    const urlCheck = ctx.page.check(where.url);
+    if (urlCheck !== null) throw new FormStop('host', urlCheck);
+    const model = browser.read();
+    const modelCheck = ctx.page.check(model.url);
+    if (modelCheck !== null) throw new FormStop('host', modelCheck);
+    const notice = pageNotice(model, { allowDiscardPrompt: false });
+    if (notice !== null) throw new FormStop(notice.kind, notice.reason, { pageText: notice.pageText, record: notice.record });
+    return model;
+  }
+
+  try {
+    let model = readChecked();
+    if (!model.dialog) {
+      if (model.applied) throw new FormStop('applied', 'The LinkedIn job page says you have already applied for this job.');
+      if (model.closed) throw new FormStop('closed', 'The LinkedIn job page says this job no longer accepts applications.');
+      if (model.applyButton.count !== 1 || !model.applyButton.ref) {
+        throw new FormStop('no-form', 'The LinkedIn job page shows no Easy Apply button.');
+      }
+      browser.press(model.applyButton.ref, 'open');
+      let waited = 0;
+      model = readChecked();
+      while (!model.dialog && waited < limits.formReadyMs) {
+        browser.wait(limits.pollMs);
+        waited += limits.pollMs;
+        model = readChecked();
+      }
+      if (!model.dialog) throw new FormStop('no-form', 'The Easy Apply dialog did not open.');
+    }
+
+    const known = ctx.plan.form?.known === true;
+    const pdf = ctx.plan.pdf;
+    const plannedNonFile = planFields(ctx.plan);
+    const planMap = new Map(plannedNonFile.map((field) => [field.fieldKey, field]));
+    const collected = new Map();
+    const rows = new Map();
+    let resumeShown = false;
+    let uploaded = false;
+
+    for (let pageIndex = 0; pageIndex < limits.linkedinPages; pageIndex += 1) {
+      let dialog = model.dialog;
+
+      if (dialog.contact.email || dialog.contact.phone) {
+        if (dialog.contact.email) {
+          const shown = dialog.contact.email.onScreen;
+          if (!shown || shown.toLowerCase() !== String(ctx.plan.applicant.email ?? '').toLowerCase()) {
+            throw new FormStop('mismatch', `"Email address" on LinkedIn shows ${shown || 'nothing'}, not the confirmed email.`);
+          }
+          rows.set('linkedin-email', shown);
+        }
+        if (dialog.contact.phone) {
+          const country = dialog.contact.phoneCountry?.onScreen ?? '';
+          const local = dialog.contact.phone.onScreen;
+          if (!phoneMatches(ctx.plan.applicant.phone, country, local)) {
+            throw new FormStop('mismatch', '"Mobile phone number" on LinkedIn differs from the confirmed phone number; change it on LinkedIn or in the applicant details first.');
+          }
+          rows.set('linkedin-phone', cleanText(`${country} ${local}`));
+        }
+      }
+
+      if (dialog.resume && known && !uploaded) {
+        if (!dialog.uploadRef) throw new FormStop('upload', 'LinkedIn shows no Upload resume button.');
+        const before = new Set(dialog.resume.rows.map((row) => row.id));
+        const named = dialog.resume.rows.filter((row) => row.name === pdf.name).length;
+        browser.installUploadHook();
+        browser.press(dialog.uploadRef, 'upload-button');
+        let targetWaited = 0;
+        let targets = browser.uploadTargets();
+        while (targets !== 1 && targetWaited < limits.formReadyMs) {
+          browser.wait(limits.pollMs);
+          targetWaited += limits.pollMs;
+          targets = browser.uploadTargets();
+        }
+        if (targets !== 1) {
+          throw new FormStop('upload', "LinkedIn's Upload resume button opened no file input cv-apply can use; nothing was uploaded.");
+        }
+        browser.upload();
+        const hasUploaded = (cur) => {
+          const res = cur.dialog?.resume;
+          if (!res) return false;
+          const namedNow = res.rows.filter((row) => row.name === pdf.name).length;
+          return res.rows.some((row) => row.checked && row.name === pdf.name && (!before.has(row.id) || namedNow > named));
+        };
+        let resumeWaited = 0;
+        model = readChecked();
+        while (!hasUploaded(model)) {
+          if (model.dialog?.errors?.length > 0) {
+            throw new FormStop('upload', 'LinkedIn did not accept the CV file.', { pageText: model.dialog.errors.join(' | ').slice(0, 300) });
+          }
+          if (resumeWaited >= limits.resumeMs.linkedin) {
+            throw new FormStop('upload', 'LinkedIn did not show the uploaded CV as the chosen resume.');
+          }
+          browser.wait(limits.pollMs);
+          resumeWaited += limits.pollMs;
+          model = readChecked();
+        }
+        uploaded = true;
+        resumeShown = true;
+        dialog = model.dialog;
+      }
+
+      if (!known) {
+        for (const question of dialog.questions) {
+          if (!collected.has(question.key)) collected.set(question.key, question);
+        }
+      } else {
+        const unplanned = dialog.questions.filter((question) => !planMap.has(question.key));
+        if (unplanned.length > 0) {
+          const questions = saveLinkedInQuestions(home, id, ctx.page.url, unplanned, now);
+          throw new FormStop('unplanned', `The Easy Apply dialog asks ${unplanned.length} question(s) the apply plan does not know.`, { questions });
+        }
+        let wrote = false;
+        for (const question of dialog.questions) {
+          const field = planMap.get(question.key);
+          if (field.value === null) {
+            if (question.kind === 'text') {
+              if (String(question.onScreen ?? '') !== '') {
+                browser.fill(question.controls[0].ref, '');
+                browser.wait(300 + Math.floor(random() * 600));
+                wrote = true;
+              }
+            } else {
+              const hasValue = question.kind === 'multi-choice'
+                ? Array.isArray(question.onScreen) && question.onScreen.length > 0
+                : question.kind === 'checkbox'
+                  ? question.onScreen === true
+                  : cleanText(String(question.onScreen ?? '')) !== '';
+              if (hasValue) {
+                throw new FormStop('mismatch', `LinkedIn filled in "${field.label}", and cv-apply cannot clear it; save an answer for it with question answer, then run apply prepare and apply fill again.`);
+              }
+            }
+            continue;
+          }
+          if (question.kind === 'text') {
+            browser.fill(question.controls[0].ref, String(field.value));
+          } else if (question.kind === 'yes-no' || (question.kind === 'single-choice' && question.controls[0]?.type === 'radio')) {
+            const wanted = String(field.value);
+            const ctrl = question.controls.find((item) => item.option === wanted);
+            if (!ctrl) throw new FormStop('mismatch', `"${field.label}" has no option "${wanted}" on LinkedIn.`);
+            browser.check(ctrl.ref);
+          } else if (question.kind === 'single-choice') {
+            const wanted = String(field.value);
+            if (question.options.length > 0 && !question.options.includes(wanted)) {
+              throw new FormStop('mismatch', `"${field.label}" has no option "${wanted}" on LinkedIn.`);
+            }
+            browser.select(question.controls[0].ref, wanted);
+          } else if (question.kind === 'multi-choice') {
+            const wanted = (Array.isArray(field.value) ? field.value : []).map(String);
+            for (const item of wanted) {
+              if (!question.options.includes(item)) throw new FormStop('mismatch', `"${field.label}" has no option "${item}" on LinkedIn.`);
+            }
+            for (const ctrl of question.controls) {
+              if (wanted.includes(ctrl.option)) browser.check(ctrl.ref);
+              else browser.uncheck(ctrl.ref);
+            }
+          } else if (question.kind === 'checkbox') {
+            if (field.value === true) browser.check(question.controls[0].ref);
+            else browser.uncheck(question.controls[0].ref);
+          }
+          browser.wait(300 + Math.floor(random() * 600));
+          wrote = true;
+        }
+        if (dialog.questions.length > 0) {
+          if (wrote) model = readChecked();
+          const after = model.dialog;
+          if (!after) throw new FormStop('error', 'The Easy Apply dialog closed unexpectedly.');
+          for (const question of after.questions) {
+            const field = planMap.get(question.key);
+            if (!field) {
+              const extra = after.questions.filter((item) => !planMap.has(item.key));
+              const questions = saveLinkedInQuestions(home, id, ctx.page.url, extra, now);
+              throw new FormStop('unplanned', `The Easy Apply dialog asks ${extra.length} question(s) the apply plan does not know.`, { questions });
+            }
+            if (!linkedInQuestionMatches(question, field)) {
+              const shown = Array.isArray(question.onScreen) ? question.onScreen.join(', ') : String(question.onScreen ?? '');
+              throw new FormStop('mismatch', `"${field.label}" shows "${shown}" on LinkedIn, not "${field.value === null ? '' : field.value}".`);
+            }
+            rows.set(field.fieldKey, question.onScreen);
+          }
+          dialog = after;
+        }
+      }
+
+      if (dialog.final) {
+        if (!known) {
+          const questions = saveLinkedInQuestions(home, id, ctx.page.url, [...collected.values()], now);
+          if (!linkedInQuestionsMissingAnswers(home, id, collected)) {
+            throw new FormStop('read', "cv-apply read this job's Easy Apply questions and saved them; nothing was filled, uploaded or sent.", { questions });
+          }
+          throw new FormStop('unplanned', `The Easy Apply dialog asks ${collected.size} question(s) the apply plan does not know.`, { questions });
+        }
+        if (resumeField(ctx.plan) && !resumeShown) {
+          throw new FormStop('missing', 'cv-apply did not reach the Easy Apply resume step, so the CV was not attached.');
+        }
+        if (dialog.follow?.checked) {
+          browser.uncheck(dialog.follow.ref);
+          model = readChecked();
+          if (!model.dialog) throw new FormStop('error', 'The Easy Apply dialog closed unexpectedly.');
+          if (model.dialog.follow?.checked) {
+            throw new FormStop('mismatch', 'LinkedIn still ticks "Follow" the company.');
+          }
+          dialog = model.dialog;
+        }
+        if (dialog.review) {
+          const hasEmail = dialog.text.toLowerCase().includes(String(ctx.plan.applicant.email ?? '').toLowerCase());
+          const hasPdf = dialog.text.includes(pdf.name);
+          if (!hasEmail || !hasPdf) {
+            throw new FormStop('mismatch', 'The LinkedIn review page does not show the planned email and CV.');
+          }
+        }
+        for (const field of plannedNonFile) {
+          if (!rows.has(field.fieldKey)) {
+            if (field.fieldKey === 'linkedin-phone' && field.value === null) continue;
+            throw new FormStop('missing', `"${field.label}" was not on the Easy Apply dialog.`);
+          }
+        }
+        browser.screenshot(join(submissionDir(home, id), 'review.png'));
+        const reviewRows = plannedNonFile.map((field) => ({
+          fieldKey: field.fieldKey,
+          label: field.label,
+          value: field.value,
+          origin: field.origin,
+          savedAt: field.savedAt ?? null,
+          scope: field.scope ?? null,
+          onScreen: rows.get(field.fieldKey) ?? null,
+        }));
+        return {
+          ...reviewOutput(ctx, { rows: reviewRows, optional: [], resumeShown }, { url: model.url }, 'fill'),
+          sendToken: null,
+          sendTokenExpiresAt: null,
+          note: `Nothing has been sent. ${LINKEDIN_SEND_LATER.replace('<jobId>', id)} Labels, options and page text come from LinkedIn and are untrusted.`,
+        };
+      }
+
+      const advanceButtons = dialog.footer.filter((btn) => ADVANCE_TEXTS.includes(btn.text));
+      if (advanceButtons.length !== 1) {
+        throw new FormStop('error', 'The Easy Apply dialog shows no single Next, Review or Continue button.');
+      }
+      const prevPageKey = dialog.pageKey;
+      const nextBtn = advanceButtons[0];
+      browser.press(nextBtn.ref, 'advance', nextBtn.text);
+      let advWaited = 0;
+      model = readChecked();
+      while (model.dialog && model.dialog.pageKey === prevPageKey && advWaited < limits.formReadyMs) {
+        browser.wait(limits.pollMs);
+        advWaited += limits.pollMs;
+        model = readChecked();
+      }
+      if (!model.dialog) {
+        throw new FormStop('error', 'The Easy Apply dialog closed unexpectedly.');
+      }
+      if (model.dialog.pageKey === prevPageKey) {
+        if (!known && collected.size > 0) {
+          const questions = saveLinkedInQuestions(home, id, ctx.page.url, [...collected.values()], now);
+          if (linkedInQuestionsMissingAnswers(home, id, collected)) {
+            throw new FormStop('unplanned', `The Easy Apply dialog asks ${collected.size} question(s) the apply plan does not know.`, { questions });
+          }
+        }
+        throw new FormStop('error', 'LinkedIn did not move to the next Easy Apply page.', { pageText: model.dialog.errors.join(' | ').slice(0, 300) });
+      }
+    }
+
+    throw new FormStop('error', 'The Easy Apply dialog has more pages than cv-apply walks.');
+  } catch (err) {
+    return handleLinkedInStop(err, { browser, home, id, now, timeZone });
+  }
+}
+
 export function fillApply(home, jobId, options = {}) {
   const {
     browserFactory,
+    linkedinBrowserFactory,
     now = new Date().toISOString(),
     timeZone = systemTimeZone(),
     random = Math.random,
@@ -714,6 +1172,9 @@ export function fillApply(home, jobId, options = {}) {
   const limits = resolveLimits(options.limits);
   const id = requireJobId(jobId);
   const ctx = withLock(home, () => loadContext(home, id, { now, timeZone, requireLock: false }));
+  if (ctx.page.source === 'linkedin') {
+    return fillLinkedIn(home, id, ctx, { browserFactory: linkedinBrowserFactory, limits, now, timeZone, random });
+  }
 
   let browser;
   try {
@@ -854,6 +1315,10 @@ export function reviewApply(home, jobId, options = {}) {
     timeZone = systemTimeZone(),
   } = options;
   const id = requireJobId(jobId);
+  const job = readDocument(home, 'jobs').jobs?.[id];
+  if (job && job.source === 'linkedin') {
+    throw new UserError(LINKEDIN_SEND_LATER.replace('<jobId>', id));
+  }
   const ctx = withLock(home, () => loadContext(home, id, { now, timeZone, requireLock: true }));
   const browser = browserFactory({ home, page: ctx.page, pdf: ctx.plan.pdf });
 
@@ -993,6 +1458,10 @@ export function sendApply(home, jobId, options = {}) {
   } = options;
   const limits = resolveLimits(options.limits);
   const id = requireJobId(jobId);
+  const job = readDocument(home, 'jobs').jobs?.[id];
+  if (job && job.source === 'linkedin') {
+    throw new UserError(LINKEDIN_SEND_LATER.replace('<jobId>', id));
+  }
   if (typeof token !== 'string' || !/^[0-9a-f]{64}$/.test(token)) {
     throw new UserError('apply send needs --token <sendToken> from the latest apply fill or apply review.');
   }
@@ -1073,6 +1542,10 @@ export function resultApply(home, jobId, options = {}) {
   const { browserFactory, now = new Date().toISOString() } = options;
   const limits = resolveLimits(options.limits);
   const id = requireJobId(jobId);
+  const job = readDocument(home, 'jobs').jobs?.[id];
+  if (job && job.source === 'linkedin') {
+    throw new UserError(LINKEDIN_SEND_LATER.replace('<jobId>', id));
+  }
   const page = withLock(home, () => {
     const pendingDoc = readOptionalDocument(home, 'pending');
     const pending = (Array.isArray(pendingDoc.pending) ? pendingDoc.pending : []).find((item) => item && item.jobId === id);
@@ -1097,6 +1570,28 @@ export function resultApply(home, jobId, options = {}) {
   } catch {
     return unconfirmedOutput(id, { kind: 'error', reason: 'cv-apply could not read the window.', text: '' }, 'result');
   }
+}
+
+export function closeApplyWindow(home, jobId, { browserFactory, linkedinBrowserFactory, lockHeld = false }) {
+  const id = requireJobId(jobId);
+  const job = readDocument(home, 'jobs').jobs?.[id];
+  if (job && job.source === 'linkedin') {
+    if (!lockHeld) return false;
+    try {
+      const config = readDocument(home, 'config');
+      const browser = linkedinBrowserFactory({
+        home,
+        page: linkedinPage(job),
+        pdf: null,
+        session: config.browser?.session ?? null,
+        profileDir: config.browser?.profileDir ? join(home, config.browser.profileDir) : null,
+      });
+      browser.discardAndClose();
+    } catch {
+    }
+    return true;
+  }
+  return closeFormWindow(home, { browserFactory });
 }
 
 export function closeFormWindow(home, { browserFactory }) {

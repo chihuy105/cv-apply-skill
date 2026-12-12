@@ -2,7 +2,24 @@ import { chmodSync, closeSync, copyFileSync, existsSync, openSync, readSync, sta
 import { join, resolve } from 'node:path';
 import { UserError } from './store.mjs';
 import { BOARD_NAME, BOARD_REGIONS, BOARD_SOURCES, SOURCES, VN_SOURCES } from './sources.mjs';
-import { APPLY_SOURCES, DAILY_CEILING, countLinkedinUtcDay, countLocalDay, effectiveCap, linkedinCeiling, localDateOf, normalizeLimits, submittedRecords, systemTimeZone, utcDateOf } from './apply-limits.mjs';
+import {
+  APPLY_SOURCES,
+  DAILY_CEILING,
+  LINKEDIN_END_HOUR,
+  LINKEDIN_MAX_PER_DAY,
+  LINKEDIN_START_HOUR,
+  LINKEDIN_WEEK1_PER_DAY,
+  LINKEDIN_WEEK2_PER_DAY,
+  countLinkedinUtcDay,
+  countLocalDay,
+  effectiveCap,
+  linkedinCeiling,
+  localDateOf,
+  normalizeLimits,
+  submittedRecords,
+  systemTimeZone,
+  utcDateOf,
+} from './apply-limits.mjs';
 
 export const WORK_TYPES = ['onsite', 'hybrid', 'remote'];
 export const SENIORITY = ['internship', 'entry', 'associate', 'mid-senior', 'director', 'executive'];
@@ -307,8 +324,8 @@ export function setLinkedinDetail(config, raw) {
 
 export const COMPANY_APPLY_NOTICE = 'cv-apply will fill and send company job forms in a browser window you can watch. Some sites use automatic checks against automated forms; cv-apply stops at any check and never gets past one.';
 
-export function linkedinApplyWarning(perDay = 5) {
-  return `Filling in LinkedIn applications with cv-apply breaks LinkedIn's User Agreement, which forbids bots and automated tools. LinkedIn may restrict or permanently ban this account, and you could lose your connections and messages. cv-apply handles at most ${perDay} LinkedIn applications a day, one at a time, and stops at any LinkedIn warning, but it cannot make this safe. Do you accept this risk for this account?`;
+export function linkedinApplyWarning() {
+  return `LinkedIn's User Agreement forbids bots, browser extensions and AI agents that automate activity on LinkedIn, and applying with cv-apply is that kind of automation. LinkedIn may restrict or permanently ban this account, and you could lose your connections and messages. cv-apply applies from its own browser window that you signed in to yourself, at most ${LINKEDIN_WEEK1_PER_DAY} applications a day in the first week, ${LINKEDIN_WEEK2_PER_DAY} in the second and ${LINKEDIN_MAX_PER_DAY} after that (counted per UTC day), one at a time, 4 to 9 minutes apart and only between ${String(LINKEDIN_START_HOUR).padStart(2, '0')}:00 and ${LINKEDIN_END_HOUR}:00 your time. It stops all LinkedIn applying at any LinkedIn limit, warning or security check and never gets past one, but it cannot make this safe. Do you accept this risk for this account?`;
 }
 
 export function applySettings(config) {
