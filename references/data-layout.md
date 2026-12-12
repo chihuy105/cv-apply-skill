@@ -1,7 +1,7 @@
 # cv-apply data folder
 
 Local cv-apply data (settings, search profiles, discovered jobs, pasted descriptions, run summaries, CV PDFs, the dedicated browser profile and the local applications mirror) lives on the user's machine in one folder, by default `~/.cv-apply`; the `CV_APPLY_HOME` environment variable moves it.
-Jobs the user marks applied sync to their CVBuilderKit account (`https://cvbuilderkit.com/applications`) through the CVBuilderKit connector, and tailored CV copies created through `create_cv_variant` live in the user's CVBuilderKit account; discovered/unapplied jobs and pasted job descriptions stay strictly local on the user's machine (and in their AI chat when pasted).
+Jobs the user marks applied sync to their CVBuilderKit account (`https://cvbuilderkit.com/applications`) through the CVBuilderKit connector, and tailored CV copies created through `create_cv_variant` live in the user's CVBuilderKit account; discovered/unapplied jobs and pasted job descriptions stay strictly local on the user's machine (and in their AI chat when pasted). Local PDF CVs added with `cv local add` stay on this computer and leave it only as the CV file uploaded to a job form.
 It sits outside the skill folder, so updating or reinstalling the skill keeps the data.
 The folder is created with mode 0700 and every file with mode 0600, because it holds LinkedIn session cookies and personal job data.
 Only the CLI writes the JSON files: it takes the `.lock` folder for each change and replaces a file atomically.
@@ -16,12 +16,13 @@ Only the CLI writes the JSON files: it takes the `.lock` folder for each change 
       questions.json      the application question bank
       pending.json        pending submits, send-token hashes and the daily limits state
       runs/               one summary per run: <UTC timestamp>.json and .md
-      pdfs/               <profile id>.pdf, the user's own CV PDFs; auto/<CV id>.pdf and auto/<CV id>.json, generated CV PDFs and what each was made from
+      pdfs/               <profile id>.pdf, the user's own CV PDFs; auto/<CV id>.pdf and auto/<CV id>.json, generated CV PDFs and what each was made from; local/<local CV id>/, the local PDF CVs added with cv local add
       descriptions/       <source>_<sourceId>.txt, job descriptions saved from company job boards or pasted when adding a job by hand
       forms/              <source>_<sourceId>.json, a job's application form as apply questions last read it
       submissions/        <source>_<sourceId>/, a job's apply plan, screenshots and confirmation
       browser-profile/    the dedicated agent-browser profile with the LinkedIn session; never share it
       form-profile/       the throwaway profile of the form window, deleted after each application
+      form-upload/        the copy of the CV PDF attached to the form, named <First>_<Last>_CV.pdf from the confirmed applicant; deleted with form-profile/
       .apply-lock/        present while an application is in progress (at most two hours)
 
 ## Versioning
@@ -92,6 +93,7 @@ A change that breaks a format raises the version and ships a migration.
 ```
 
 - `id`: the slug of the name, unique; `cvId` is unique too, so each category CV has exactly one profile.
+- `cvId`: a CVBuilderKit CV id, or a local PDF CV id (`local-` and 16 hex characters, see "pdfs/local/"), which is always an original CV, so its `basedOnCvId` stays null. For a local CV, `pdf` is `{ "autoGenerate": false, "ownPdf": "pdfs/local/<cvId>/<file name>" }`, and `pdf auto`, `pdf own` and `pdf generate` refuse the profile.
 - `name` up to 60 characters, `description` up to 500.
 - `basedOnCvId`: null for an original CV, or the source CV's id for a tailored CV copy created with `create_cv_variant` (must differ from `cvId`).
 - `review`: only on a tailored CV copy (`basedOnCvId` set): `{ "verdict": "passed" | "flagged", "protectedFieldsMatch": true | false, "reviewedAt": "<time>" }` from the automatic review and the `create_cv_variant` response, saved by `profile upsert`; an upsert for the same CV without `review` keeps the saved one. `apply prepare` refuses a tailored copy without a review whose `protectedFieldsMatch` is true.
@@ -104,6 +106,13 @@ A change that breaks a format raises the version and ships a migration.
 - `search.postedWithin`: `day`, `week` or `month`.
 - `search.minSalary`: null, or a positive `amount`, a 3-letter ISO `currency` and a `period` of `year`, `month` or `hour`.
 - `pdf.autoGenerate`: true means cv-apply uses the PDF that `pdf generate` made from the CVBuilderKit CV, saved as `pdfs/auto/<cvId>.pdf` next to `pdfs/auto/<cvId>.json` (`cvId`, `cvUpdatedAt` from list_cvs, `generatedAt`, `sha256`, `bytes`, `pages`) and reused while the CV's `updatedAt` is unchanged; false means it uploads `pdf.ownPdf`, a path relative to the data folder.
+
+## pdfs/local/
+
+One folder per local PDF CV, `pdfs/local/<cvId>/`, written by `cv local add` (folder mode 0700, files 0600).
+It holds the PDF under the user's own file name made safe (letters, digits, dots, dashes and underscores only; employers see this name on the uploaded file) and `meta.json` with `cvId`, `title` (the original file name without `.pdf`), `fileName`, `sha256`, `bytes`, `pages` and `addedAt`.
+The id is `local-` and the first 16 hex characters of the PDF's sha256, so adding the same file again gives the same id; a PDF whose content no longer matches `sha256` counts as missing, and `status` then lists `pdf:<profile id>` for the profile that uses it.
+`cv local remove` deletes the folder, and refuses while a profile uses it or an application is in progress.
 
 ## jobs.json
 
@@ -208,7 +217,7 @@ Local mirror of applied jobs kept for offline fallback, repost deduplication and
 ```
 
 - `jobId`: the `jobs.json` key (also sent as `externalJobKey` to CVBuilderKit for per-user idempotency).
-- `profileId` / `cvId`: optional local search profile slug and linked CVBuilderKit CV id (`null` when an external PDF or no CV was used).
+- `profileId` / `cvId`: optional local search profile slug and linked CV id: a CVBuilderKit CV id, a local PDF CV id (kept on this computer and left out of the CVBuilderKit payload), or `null` when another PDF or no CV was used.
 - `source`: local job source (`linkedin`, `greenhouse`, `lever`, `ashby`, `itviec`, `topdev` or `manual`); `ats` maps `manual` to `other` for CVBuilderKit.
 - `appliedDate`: `YYYY-MM-DD` calendar date, by default today in this computer's time zone; `localDate`: the local calendar day the record was written, used for the daily cap; `submittedAt`, `statusUpdatedAt` and `updatedAt` are UTC timestamps.
 - `mode`: `manual` for an application the user sent and recorded with `apply record`; `assisted` (the user typed send) or `auto` (sent in unattended mode after a separate reviewer passed the form, with notes "Submitted by cv-apply on <date> in unattended mode, ...") for one cv-apply sent itself. `apply record` refuses `mode`, `localDate`, `evidence`, `pdfSha256` and `identityKeys` in its input.

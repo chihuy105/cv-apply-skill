@@ -47,6 +47,7 @@ import { answerQuestion, forgetQuestion, listQuestions, searchOptions } from './
 import { DEFAULT_MAX_WRITES, recordSync, syncAnswers, unbindSync } from './lib/answer-sync.mjs';
 import { generatePdf, readGeneratedPdf } from './lib/pdf.mjs';
 import { openSignInLink, parseSignInLink } from './lib/sign-in-link.mjs';
+import { addLocalCv, listLocalCvs, readLocalCv, removeLocalCv, showLocalCv } from './lib/local-cv.mjs';
 
 const USAGE = `Usage: cv-apply <command>
   init
@@ -97,6 +98,10 @@ const USAGE = `Usage: cv-apply <command>
   question sync unbind
   cv match                    (CV tags and job tags as JSON on stdin)
   cv decide [jobId]           (job tags and optional candidates as JSON on stdin)
+  cv local add <path>         (copies a PDF CV on this computer into the data folder; prints its local cvId, text and suggested tags)
+  cv local show <cvId>
+  cv local list
+  cv local remove <cvId>
   cap set <n> [--accept-risk]
   profile upsert              (one profile as JSON on stdin)
   profile from-url            (one LinkedIn job search URL on stdin)
@@ -214,6 +219,7 @@ async function run(argv) {
           applications: readOptionalDocument(home, 'applications'),
           applyLock: readApplyLock(home),
           generatedPdf: (cvId) => readGeneratedPdf(home, cvId),
+          localCv: (cvId) => readLocalCv(home, cvId),
         }),
       });
       return 0;
@@ -476,6 +482,25 @@ async function run(argv) {
         print(decideCvForJob(home, input, { jobId }));
         return 0;
       }
+      if (sub === 'local') {
+        const [action, arg, ...extra] = rest;
+        if (action === 'add' && arg !== undefined && extra.length === 0) {
+          print(addLocalCv(home, arg));
+          return 0;
+        }
+        if (action === 'show' && arg !== undefined && extra.length === 0) {
+          print(showLocalCv(home, arg));
+          return 0;
+        }
+        if (action === 'list' && arg === undefined) {
+          print(listLocalCvs(home));
+          return 0;
+        }
+        if (action === 'remove' && arg !== undefined && extra.length === 0) {
+          print(removeLocalCv(home, arg));
+          return 0;
+        }
+      }
       throw usage();
     case 'cap':
       if (sub !== 'set' || rest.length !== 1) throw usage();
@@ -488,7 +513,7 @@ async function run(argv) {
       }
       if (sub === 'upsert' && rest.length === 0) {
         const input = parseJson(readStdin(), 'The profile input');
-        print(updateDocument(home, 'profiles', (doc) => upsertProfile(doc, input)));
+        print(updateDocument(home, 'profiles', (doc) => upsertProfile(doc, input, undefined, { localCv: (id) => readLocalCv(home, id) })));
         return 0;
       }
       if (sub === 'from-url' && rest.length === 0) {

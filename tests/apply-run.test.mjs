@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { beginSubmit, issueToken, listPending, prepareApply } from '../scripts/lib/apply.mjs';
 import { closeFormWindow, fillApply, questionsApply, resultApply, reviewApply, sendApply } from '../scripts/lib/apply-run.mjs';
-import { FORM_PROFILE_DIR } from '../scripts/lib/form-browser.mjs';
+import { FORM_PROFILE_DIR, FORM_UPLOAD_DIR } from '../scripts/lib/form-browser.mjs';
 import { FormStop, validateSnapshot } from '../scripts/lib/form-page.mjs';
 import { parseAshbyForm, parseGreenhouseForm, parseLeverForm } from '../scripts/lib/forms.mjs';
 import { answerQuestion, forgetQuestion, loadForm, saveForm } from '../scripts/lib/questions.mjs';
@@ -388,7 +388,7 @@ function createFakeBrowserHarness(home, plan, savedForm, hooks = {}) {
   let leverReadAfterUpload = 0;
 
   function factory(opts) {
-    const { page } = opts;
+    const { page, pdf } = opts;
     factoryCalls.push(opts);
     const profileDir = join(home, FORM_PROFILE_DIR);
     let clicked = false;
@@ -917,6 +917,18 @@ test('fillApply re-runs gates and rejects disabled source, changed answers or ch
     (err) => err instanceof UserError && /CV PDF changed/.test(err.message),
   );
   assert.equal(calls, 0);
+
+  writeFileSync(join(home, 'pdfs/backend.pdf'), PDF_BYTES);
+  const freshPlan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const planPath = join(home, freshPlan.planFile);
+  const editedPlan = JSON.parse(readFileSync(planPath, 'utf8'));
+  editedPlan.pdf.name = 'backend.pdf';
+  writeFileSync(planPath, JSON.stringify(editedPlan, null, 2));
+  assert.throws(
+    () => fillApply(home, jobId, { browserFactory: factory, now: NOW, timeZone: TZ }),
+    (err) => err instanceof UserError && /CV PDF changed/.test(err.message),
+  );
+  assert.equal(calls, 0);
 });
 
 test('fillApply asks for a new plan when only an answer source changed', (t) => {
@@ -1045,14 +1057,21 @@ test('closeFormWindow returns false without profile dir and true after closing a
       },
     };
   };
+  const uploadDir = join(home, FORM_UPLOAD_DIR);
+  mkdirSync(uploadDir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(uploadDir, 'Jane_Doe_CV.pdf'), PDF_BYTES, { mode: 0o600 });
   assert.equal(closeFormWindow(home, { browserFactory: factory }), false);
   assert.equal(calls, 0);
+  assert.equal(existsSync(uploadDir), false);
 
   const profileDir = join(home, FORM_PROFILE_DIR);
   mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+  mkdirSync(uploadDir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(uploadDir, 'Jane_Doe_CV.pdf'), PDF_BYTES, { mode: 0o600 });
   assert.equal(closeFormWindow(home, { browserFactory: factory }), true);
   assert.equal(calls, 3);
   assert.equal(existsSync(profileDir), false);
+  assert.equal(existsSync(uploadDir), false);
 });
 
 test('CLI apply fill, review and abort work with fake agent-browser executable', (t) => {
@@ -1668,7 +1687,7 @@ test('questionsApply reads and saves an Ashby form, enforces page stops, robots,
   assert.equal(byKey.get('_systemfield_email')?.value, 'jane@example.com');
   assert.equal(byKey.get('4b71793a-c95c-4cc9-9d06-02e6ef7c5777')?.value, '+1 555 0100');
   assert.equal(byKey.get('_systemfield_location')?.value, 'Remote, Canada');
-  assert.equal(byKey.get('_systemfield_resume')?.value, 'backend.pdf');
+  assert.equal(byKey.get('_systemfield_resume')?.value, 'Jane_Doe_CV.pdf');
   assert.equal(byKey.get('_systemfield_resume')?.origin, 'cv-pdf');
 });
 
@@ -2005,7 +2024,7 @@ function createAshbyFillHarness(home, entries, hooks = {}) {
   const log = [];
 
   function factory(opts) {
-    const { page } = opts;
+    const { page, pdf } = opts;
     const profileDir = join(home, FORM_PROFILE_DIR);
     let clicked = false;
     return {
@@ -2085,8 +2104,8 @@ function createAshbyFillHarness(home, entries, hooks = {}) {
         if (!hooks.noResumeText) {
           const res = state.fieldEntries.find((e) => e.path === '_systemfield_resume');
           if (res) {
-            res.text = 'Resume backend.pdf Replace';
-            res.files = ['backend.pdf'];
+            res.text = `Resume ${pdf.name} Replace`;
+            res.files = [pdf.name];
           }
         }
         hooks.onUpload?.(state);

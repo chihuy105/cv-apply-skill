@@ -19,6 +19,19 @@ export const SENIORITY_CUT_YEARS = Object.freeze({
 });
 export const MAX_EXPERIENCE_YEARS = 80;
 export const MAX_PROFILE_TAGS = 50;
+export const LOCAL_CV_ID = /^local-[0-9a-f]{16}$/;
+
+export function isLocalCvId(value) {
+  return typeof value === 'string' && LOCAL_CV_ID.test(value);
+}
+
+export function hasLocalPrefix(value) {
+  return typeof value === 'string' && /^local-/i.test(value.trim());
+}
+
+function localPdfRefusal(profile) {
+  return `Search profile ${profile.id} uses the local PDF CV "${profile.cvTitle}" as its CV file; to use another PDF, add it with cv local add <path> and save the profile with the cvId it prints.`;
+}
 
 const ID_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
@@ -182,7 +195,7 @@ function profileReview(raw, basedOnCvId, now) {
   return { verdict: raw.verdict, protectedFieldsMatch: raw.protectedFieldsMatch, reviewedAt };
 }
 
-export function upsertProfile(doc, input, now = new Date().toISOString()) {
+export function upsertProfile(doc, input, now = new Date().toISOString(), { localCv = () => null } = {}) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new UserError('The profile must be a JSON object.');
   const name = text(input.name, 'name', 60);
   const id = input.id === undefined || input.id === null ? slugify(name) : input.id;
@@ -193,6 +206,17 @@ export function upsertProfile(doc, input, now = new Date().toISOString()) {
   const basedOnCvId = optionalText(input.basedOnCvId, 'basedOnCvId', 100);
   if (basedOnCvId !== null && basedOnCvId === cvId) {
     throw new UserError('basedOnCvId cannot be the same as cvId.');
+  }
+  if (hasLocalPrefix(cvId) && !isLocalCvId(cvId)) {
+    throw new UserError(`cvId ${cvId} looks like a local CV id but is not one; copy the cvId that cv local add or cv local list printed.`);
+  }
+  if (hasLocalPrefix(basedOnCvId)) {
+    throw new UserError('A tailored CV copy needs a CVBuilderKit CV as its source; a local PDF CV cannot be one.');
+  }
+  const local = isLocalCvId(cvId) ? localCv(cvId) : null;
+  if (isLocalCvId(cvId)) {
+    if (!local) throw new UserError(`No local CV ${cvId}; add the PDF with cv local add <path> first.`);
+    if (basedOnCvId !== null) throw new UserError('A local PDF CV is an original CV; leave basedOnCvId out for it.');
   }
   const yearsOfExperience = input.yearsOfExperience === undefined || input.yearsOfExperience === null
     ? null
@@ -238,7 +262,7 @@ export function upsertProfile(doc, input, now = new Date().toISOString()) {
       postedWithin,
       minSalary: minSalary(search.minSalary),
     },
-    pdf: existing ? existing.pdf : { autoGenerate: true, ownPdf: null },
+    pdf: local ? { autoGenerate: false, ownPdf: local.file } : existing && !isLocalCvId(existing.cvId) ? existing.pdf : { autoGenerate: true, ownPdf: null },
     createdAt: existing ? existing.createdAt : now,
     updatedAt: now,
   };
@@ -529,6 +553,7 @@ export function assertPdf(path) {
 
 export function useOwnPdf(home, doc, id, sourcePath) {
   const profile = findProfile(doc, id);
+  if (isLocalCvId(profile.cvId)) throw new UserError(localPdfRefusal(profile));
   const source = resolve(sourcePath);
   assertPdf(source);
   const relative = `pdfs/${id}.pdf`;
@@ -541,6 +566,7 @@ export function useOwnPdf(home, doc, id, sourcePath) {
 
 export function useAutoPdf(doc, id) {
   const profile = findProfile(doc, id);
+  if (isLocalCvId(profile.cvId)) throw new UserError(localPdfRefusal(profile));
   profile.pdf = { autoGenerate: true, ownPdf: profile.pdf ? profile.pdf.ownPdf : null };
   return profile;
 }
@@ -598,7 +624,7 @@ function applyStatus({ config, pending, applications, applyLock, now, timeZone }
   };
 }
 
-export function buildStatus({ home, config, profiles, agentBrowserVersion, browserProfileExists, fileExists, browser = 'agent-browser', pending = null, applications = null, applyLock = null, generatedPdf = () => null, now = new Date().toISOString(), timeZone = systemTimeZone() }) {
+export function buildStatus({ home, config, profiles, agentBrowserVersion, browserProfileExists, fileExists, browser = 'agent-browser', pending = null, applications = null, applyLock = null, generatedPdf = () => null, localCv = () => null, now = new Date().toISOString(), timeZone = systemTimeZone() }) {
   const missing = [];
   const agentBrowser = {
     installed: Boolean(agentBrowserVersion),
@@ -614,8 +640,9 @@ export function buildStatus({ home, config, profiles, agentBrowserVersion, brows
   }
   if (profiles.profiles.length === 0) missing.push('search-profiles');
   const profileSummaries = profiles.profiles.map((profile) => {
-    const auto = profile.pdf.autoGenerate === true;
-    const ready = auto || (Boolean(profile.pdf.ownPdf) && fileExists(profile.pdf.ownPdf));
+    const local = isLocalCvId(profile.cvId);
+    const auto = !local && profile.pdf.autoGenerate === true;
+    const ready = local ? Boolean(localCv(profile.cvId)) : auto || (Boolean(profile.pdf.ownPdf) && fileExists(profile.pdf.ownPdf));
     if (!ready) missing.push(`pdf:${profile.id}`);
     const generated = auto ? generatedPdf(profile.cvId) : null;
     return {
@@ -623,6 +650,7 @@ export function buildStatus({ home, config, profiles, agentBrowserVersion, brows
       name: profile.name,
       cvId: profile.cvId,
       cvTitle: profile.cvTitle,
+      localCv: local,
       basedOnCvId: profile.basedOnCvId ?? null,
       yearsOfExperience: profile.yearsOfExperience ?? null,
       experienceLevel: profile.experienceLevel ?? null,
@@ -630,7 +658,7 @@ export function buildStatus({ home, config, profiles, agentBrowserVersion, brows
         autoGenerate: profile.pdf.autoGenerate,
         ownPdf: profile.pdf.ownPdf,
         ready,
-        autoAvailable: agentBrowser.supported,
+        autoAvailable: !local && agentBrowser.supported,
         generated: generated ? { file: generated.file, pages: generated.pages, cvUpdatedAt: generated.generated.cvUpdatedAt, generatedAt: generated.generated.generatedAt } : null,
       },
     };

@@ -1,11 +1,13 @@
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join, sep } from 'node:path';
 import { createAgentBrowserCall, readString } from './discover.mjs';
 import { FormStop, guardVerdict, validateSnapshot } from './form-page.mjs';
+import { isSafePdfName } from './local-cv.mjs';
 
 export const FORM_SESSION = 'cv-apply-form';
 export const FORM_PROFILE_DIR = 'form-profile';
+export const FORM_UPLOAD_DIR = 'form-upload';
 
 export const READ_SCRIPT = String.raw`(() => {
   const clip = (value, max) => String(value == null ? '' : value).replace(/\s+/g, ' ').trim().slice(0, max);
@@ -254,6 +256,7 @@ export function guardScript(selector) {
 
 export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = null, timeouts = {}, spawn, afterSubmit = false }) {
   const profileDir = join(home, FORM_PROFILE_DIR);
+  const uploadDir = join(home, FORM_UPLOAD_DIR);
   const { call, limits } = createAgentBrowserCall({
     bin,
     session: FORM_SESSION,
@@ -293,6 +296,7 @@ export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = nul
     resetProfile() {
       api.close();
       rmSync(profileDir, { recursive: true, force: true });
+      rmSync(uploadDir, { recursive: true, force: true });
       mkdirSync(profileDir, { recursive: true, mode: 0o700 });
       chmodSync(profileDir, 0o700);
     },
@@ -304,6 +308,7 @@ export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = nul
     },
     removeProfile() {
       rmSync(profileDir, { recursive: true, force: true });
+      rmSync(uploadDir, { recursive: true, force: true });
     },
     open() {
       assertWritable('open');
@@ -361,7 +366,7 @@ export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = nul
       if (selector !== page.resumeSelector) {
         throw new FormStop('upload', "cv-apply uploads the CV only into the form's resume field.");
       }
-      if (!pdf || typeof pdf.file !== 'string' || typeof pdf.sha256 !== 'string') {
+      if (!pdf || typeof pdf.file !== 'string' || typeof pdf.sha256 !== 'string' || !isSafePdfName(pdf.name)) {
         throw new FormStop('upload', 'The CV PDF changed since the apply plan was prepared; run apply prepare again.');
       }
       let base;
@@ -375,12 +380,18 @@ export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = nul
       if (!path.startsWith(base + sep)) {
         throw new FormStop('upload', 'The CV PDF changed since the apply plan was prepared; run apply prepare again.');
       }
-      const actualSha = createHash('sha256').update(readFileSync(path)).digest('hex');
+      const bytes = readFileSync(path);
+      const actualSha = createHash('sha256').update(bytes).digest('hex');
       if (actualSha !== pdf.sha256) {
         throw new FormStop('upload', 'The CV PDF changed since the apply plan was prepared; run apply prepare again.');
       }
       guard(selector, 'upload');
-      call('upload', ['upload', selector, path]);
+      rmSync(uploadDir, { recursive: true, force: true });
+      mkdirSync(uploadDir, { recursive: true, mode: 0o700 });
+      chmodSync(uploadDir, 0o700);
+      const staged = join(uploadDir, pdf.name);
+      writeFileSync(staged, bytes, { mode: 0o600 });
+      call('upload', ['upload', selector, staged]);
     },
     checkSubmit() {
       assertWritable('submit');

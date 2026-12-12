@@ -28,10 +28,12 @@ function sha256(text) {
   return createHash('sha256').update(text).digest('hex');
 }
 
-export function neutralizeMarkers(text) {
+export function neutralizeMarkers(text, name = 'JOB_DESCRIPTION') {
+  const open = new RegExp(`<+(?=${name})`, 'g');
+  const close = new RegExp(`(?<=${name})>+`, 'g');
   let current = String(text ?? '');
   for (;;) {
-    const next = current.replace(/<+(?=JOB_DESCRIPTION)/g, '').replace(/(?<=JOB_DESCRIPTION)>+/g, '');
+    const next = current.replace(open, '').replace(close, '');
     if (next === current) return next;
     current = next;
   }

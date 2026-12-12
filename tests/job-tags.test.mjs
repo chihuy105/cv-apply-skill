@@ -12,6 +12,7 @@ import {
   MAX_JOB_TAGS,
   TAG_DISPLAY_FORMS,
   canonicalTagKey,
+  extractCvTags,
   extractJobTags,
   normalizeTag,
 } from '../scripts/lib/job-tags.mjs';
@@ -350,4 +351,11 @@ test('benchmark fixture meets shape, per-entry recall, micro precision/recall, n
       }
     }
   }
+});
+
+test('extractCvTags ranks a repeated skill above an earlier single mention', () => {
+  const tags = extractCvTags('Java once in 2015. Then Flutter, Flutter and Flutter apps with Dart and Dart tooling.');
+  assert.deepEqual(tags.slice(0, 3), ['flutter', 'dart', 'java']);
+  assert.deepEqual(extractCvTags('Office manager with ten years of reporting.'), []);
+  assert.deepEqual(extractCvTags(''), []);
 });

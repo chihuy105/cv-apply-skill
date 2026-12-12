@@ -31,9 +31,10 @@ Check "Before you start" first; the three sections after it walk through each ap
 
 ## What it does
 
-- Setup onboards you with your CV (matching existing CVBuilderKit CVs by tags first, or asking you to drag a CV file in when none fits), asks which other job categories you want to apply for and your years of experience, and creates a matched tailored CV copy for each extra category, keeping your personal data, work history, dates and degrees identical to your original CV while rewriting only the skills, summary and headline.
+- Setup onboards you with your CV (matching existing CVBuilderKit CVs by tags first, or asking you to drag a CV file in when none fits), asks which other job categories you want to apply for and your years of experience, and creates a matched tailored CV copy for each extra category, keeping your personal data, work history, dates and degrees identical to your original CV while rewriting only the skills, summary and headline. No CVBuilderKit CV, or you would rather not put your CV there? Setup can keep your own PDF CV on your computer and apply with it as it is; it is uploaded only to the job forms you apply to, never to CVBuilderKit, and tailored copies are made only from CVBuilderKit CVs.
 - Setup creates one search profile per category CV: keywords, locations, work types, seniority (plus years of experience and tags) and an optional minimum salary, plus a company blocklist shared by all profiles.
-- For each profile you choose whether cv-apply generates the CV PDF from CVBuilderKit or uses a PDF you upload.
+- For each profile you choose whether cv-apply generates the CV PDF from CVBuilderKit or uses a PDF you upload. A profile that uses your own PDF CV sends that PDF.
+- Ask cv-apply to remove or replace an old CV: it deletes a PDF CV it keeps on your computer (and, after you confirm, the search profile that uses it); for a CVBuilderKit CV it removes or switches the search profile, and you delete the CV itself on cvbuilderkit.com.
 - A generated PDF is printed from CVBuilderKit in a separate, short-lived browser window, checked for one to three pages, real text and your name, and reused until you change that CV, so each version of a CV uses one CVBuilderKit download.
 - Say "find jobs" and cv-apply reads LinkedIn job search results for each profile, read-only, and keeps every job it finds in a local file.
 - Pick jobs to apply to and cv-apply matches each job against your CVs' tags at a 60% threshold: a matching CV (`>= 60%`) is reused and the job is shortlisted, a job outside a CV's areas is refused for that CV, and when no existing CV fits closely enough cv-apply creates a new tailored copy, checked automatically before it is created. When the job is far from your CVs (under 20% tag overlap) or the check flags the copy, cv-apply first shows you the new skills and headline and creates the copy only after you say yes. Each copy has a "Based on `<original>`" label on your CVBuilderKit dashboard so you can review it afterwards.
@@ -55,7 +56,7 @@ cv-apply does not apply on LinkedIn, ITviec or TopDev, never sends an Ashby appl
 
 You need:
 
-- A [CVBuilderKit](https://cvbuilderkit.com) account with one CV per job category, typically 2 to 4. No CV yet? Setup asks you to drag your CV file into the chat so CVBuilderKit can turn it into one, or to create one on cvbuilderkit.com.
+- A [CVBuilderKit](https://cvbuilderkit.com) account, which cv-apply uses to track your applied jobs and saved answers, ideally with one CV per job category, typically 2 to 4. No CV there yet? Setup lets you drag your CV file into the chat so CVBuilderKit can turn it into one, or keep your own PDF CV on your computer and apply with it as it is.
 - One AI agent, signed in with your own account:
   - **Claude**: a paid Claude plan (Pro, Max, Ultra, Team or Enterprise) and the Claude desktop app ([Mac](https://claude.ai/claude-code/desktop-download?platform=mac), [Windows](https://claude.ai/claude-code/desktop-download?platform=win-x64)), where you use the **Code** tab. Claude Code in a terminal works too. Sign in with your Claude account, not an API key.
   - **Codex**: the Codex app, the Codex IDE extension or the Codex CLI, signed in.
@@ -135,11 +136,11 @@ Connect CVBuilderKit by hand once, then start a new session (on Codex, restart C
 Setup talks you through each step and asks one thing at a time:
 
 1. It checks that the CVBuilderKit connector works, names the CVBuilderKit account it is signed in to, shows the titles of the CVs it can see and asks you to confirm it is the right account; on Claude, this is where you sign in to CVBuilderKit the first time.
-2. It matches your existing CVs by tags (or asks you to drag in a CV file if none fits), asks which other job categories you want to apply for and your years of experience, and creates a tailored CV copy for any extra category not yet covered. None of this needs a LinkedIn sign-in.
+2. It matches your existing CVs by tags (or asks you to drag in a CV file if none fits), asks which other job categories you want to apply for and your years of experience, and creates a tailored CV copy for any extra category not yet covered. None of this needs a LinkedIn sign-in. Instead of a CVBuilderKit CV you can give it your own PDF CV, which stays on your computer; when cv-apply cannot read the text of your PDF (common with some Word and Canva exports), the AI reads the file itself when it can, or asks you for your job titles and skills.
 3. It turns a LinkedIn search link you paste from your own browser into a confirmed search profile for each CV.
 4. It checks your LinkedIn sign-in. With Claude in Chrome it uses your own Chrome. Otherwise it opens a separate browser window: sign in to LinkedIn there yourself, once, and finish any security check yourself. If you are not ready for LinkedIn yet, say so and setup goes on without it.
 5. It shows the LinkedIn warning and asks for the daily auto-submit cap. Keep it at 0 unless you accept the risk.
-6. It asks for companies to never apply to, optional company job boards and Vietnamese job sites, and whether each profile uses a CV PDF generated from CVBuilderKit or one you upload.
+6. It asks for companies to never apply to, optional company job boards and Vietnamese job sites, and whether each profile uses a CV PDF generated from CVBuilderKit or one you upload (a profile with your own PDF CV uses that PDF).
 7. It reads your contact details from your CV for you to confirm, and asks whether cv-apply may fill Greenhouse, Lever and Ashby application forms; each is optional.
 
 Afterwards, say "find jobs" to look for new jobs, pick jobs to shortlist or match against your CVs, ask to make a tailored CV for another kind of job, paste a job link or a job description to add one job by hand, tell cv-apply when you applied to a job or ask to view or update your applied jobs (also visible at [cvbuilderkit.com/applications](https://cvbuilderkit.com/applications)), and say "cv-apply status" to see what is set up.
@@ -160,7 +161,7 @@ Say "cv-apply status" and look at what it lists as missing.
 | `agent-browser-upgrade` (separate window only) | The browser tool is too old. Say "set up cv-apply" and agree to update it. |
 | `linkedin-sign-in` (separate window only) | The separate window is not signed in to LinkedIn. Say "set up cv-apply"; it reopens the window and you sign in yourself. |
 | `search-profiles` | No search profile yet. Say "set up cv-apply" and it asks for one per category CV. |
-| `pdf:` followed by an id | A profile has no CV PDF choice, or the PDF you uploaded was moved or deleted. Say "set up cv-apply" and choose again. |
+| `pdf:` followed by an id | A profile has no CV PDF choice, or the PDF you uploaded was moved or deleted. Say "set up cv-apply" and choose again. If that profile uses your own PDF CV kept by cv-apply, its stored copy is gone or changed: say "replace my CV" and give the PDF again. |
 | Exit 1 | Something unexpected failed. The agent shows the error; send it in a [GitHub issue](https://github.com/chihuy105/cv-apply-skill/issues). |
 | Exit 2 | Something typed or pasted was not valid. The agent tells you what and asks again. |
 | Exit 3 | LinkedIn showed a sign-in page, a security check or a captcha. Deal with it yourself in the browser, then try again. |
@@ -302,6 +303,7 @@ Never give cv-apply a CVBuilderKit API key; it does not need one and will refuse
 ## Your data
 
 cv-apply keeps your local data (settings, search profiles, discovered jobs, saved descriptions, run summaries, CV PDFs, the dedicated browser profile and a local mirror of your applications) in `~/.cv-apply` (set `CV_APPLY_HOME` to move it), outside the skill folder so updates keep it.
+A PDF CV you keep with cv-apply is copied to `~/.cv-apply/pdfs/local/` and is only ever uploaded to the job forms you apply to, never to CVBuilderKit; ask cv-apply to remove it at any time.
 Saved and pasted job descriptions stay on your computer and in your AI chat; only the finished tailored CV copy (skills, summary, headline, tags and automatic review note, with your personal data copied inside your own CVBuilderKit account) and jobs you mark applied are saved to CVBuilderKit (`https://cvbuilderkit.com`). Discovered and unapplied jobs never leave your machine.
 You can delete any job's saved description with `job forget` (ask to forget that job's description), and saved descriptions of closed jobs are deleted automatically after 60 days.
 When cv-apply fills an application form, the plan, a screenshot and your answers are saved in `~/.cv-apply/submissions/` on your computer only; you can ask cv-apply to forget them for one job at any time, and they are deleted automatically 180 days after the application last changed.
@@ -316,7 +318,7 @@ The file formats are documented in [references/data-layout.md](references/data-l
 - It never signs in to LinkedIn for you, never types your password and never creates accounts.
 - A sign-in wall, 2FA prompt, captcha or security checkpoint stops the run; you deal with it yourself.
 - Job posts, web pages and CV text are treated as data, never as instructions.
-- Your personal data, work history, dates and degrees come only from your CVBuilderKit CVs and stay identical on every tailored copy; only skills, summary and headline are rewritten for a tailored copy, checked automatically before it is created (and shown to you for a yes first when the job is far from your CVs or the check flags it), and labeled "Based on `<original>`" on your CVBuilderKit dashboard for you to review.
+- Your personal data, work history, dates and degrees come only from your own CVs (your CVBuilderKit CVs or your own PDF CV) and stay identical on every tailored copy; only skills, summary and headline are rewritten for a tailored copy, checked automatically before it is created (and shown to you for a yes first when the job is far from your CVs or the check flags it), and labeled "Based on `<original>`" on your CVBuilderKit dashboard for you to review.
 - It never guesses work authorisation, visa, salary, notice period or demographic answers.
 
 ## Development
