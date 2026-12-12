@@ -374,6 +374,10 @@ function buildStateFromPlan(home, plan, savedForm) {
     }
   }
 
+  if (source === 'lever' && plan.fields.some((field) => field.fieldKey.split(',')[0] === 'location')) {
+    controls.push({ tag: 'input', type: 'hidden', id: 'selected-location', name: 'selectedLocation', label: '', required: false, visible: false, value: '' });
+  }
+
   return {
     url: source === 'greenhouse' ? plan.form.formUrl : plan.form.formUrl,
     title: plan.title,
@@ -459,6 +463,15 @@ function createFakeBrowserHarness(home, plan, savedForm, hooks = {}) {
           }
         }
       },
+      search(selector, text) {
+        log.push({ op: 'search', selector, text });
+        for (const c of state.controls.filter((item) => matchSelector(item, selector))) {
+          c.value = text;
+          state.menuOptions = (hooks.leverPlaces ?? [text]).map((name, i) => ({ id: `location-${i}`, text: name, selected: false }));
+        }
+        const picked = state.controls.find((c) => c.name === 'selectedLocation');
+        if (picked) picked.value = '';
+      },
       check(selector) {
         log.push({ op: 'check', selector });
         for (const c of state.controls.filter((item) => matchSelector(item, selector))) {
@@ -482,6 +495,17 @@ function createFakeBrowserHarness(home, plan, savedForm, hooks = {}) {
       },
       click(selector) {
         log.push({ op: 'click', selector });
+        if (selector.startsWith('[id="location-')) {
+          const optId = /\[id="([^"]+)"\]/.exec(selector)[1];
+          const opt = state.menuOptions.find((o) => o.id === optId);
+          if (opt) {
+            state.controls.find((c) => c.name === 'location').value = opt.text;
+            const picked = state.controls.find((c) => c.name === 'selectedLocation');
+            if (picked && !hooks.dropLeverPick) picked.value = JSON.stringify({ name: opt.text, id: `place-${optId}` });
+          }
+          state.menuOptions = [];
+          return;
+        }
         if (selector.startsWith('[id="react-select-')) {
           const optId = /\[id="([^"]+)"\]/.exec(selector)[1];
           const opt = state.menuOptions.find((o) => o.id === optId);
@@ -811,6 +835,77 @@ test('fillApply leaves an optional unanswered Lever dropdown empty and reaches r
   assert.equal(result.outcome, 'review');
   assert.equal(result.fields.find((r) => r.fieldKey === heard.fieldKey).onScreen, '');
   assert.equal(harness.log.some((e) => e.op === 'select' && e.selector === `[name="${heard.fieldKey}"]`), false);
+});
+
+test('fillApply picks the Lever location from Lever place suggestions and reaches review', (t) => {
+  const { home, jobId, form } = setupLever(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(plan.ready, true);
+  const harness = createFakeBrowserHarness(home, plan, form, {
+    leverPlaces: ['Canada', 'Remote, CAN'],
+    onUpload(state) {
+      state.resume.success = true;
+    },
+  });
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'review', JSON.stringify(result));
+  assert.equal(result.fields.find((r) => r.fieldKey === 'location').onScreen, 'Remote, CAN');
+  assert.ok(harness.log.some((e) => e.op === 'search' && e.selector === '[name="location"]' && e.text === 'Remote, Canada'));
+  assert.ok(harness.log.some((e) => e.op === 'click' && e.selector === '[id="location-1"]'));
+  assert.equal(harness.log.some((e) => e.op === 'fill' && e.selector === '[name="location"]'), false);
+});
+
+test('fillApply stops when Lever place suggestions for the city span two countries', (t) => {
+  const { home, jobId, form } = setupLever(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const harness = createFakeBrowserHarness(home, plan, form, {
+    leverPlaces: ['Remote, OR, USA', 'Remote, CAN'],
+    onUpload(state) {
+      state.resume.success = true;
+    },
+  });
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'stopped');
+  assert.equal(result.kind, 'mismatch');
+  assert.match(result.reason, /"Current location" has no single suggestion that matches "Remote, Canada"/);
+  assert.match(result.pageText, /Remote, OR, USA/);
+  assert.equal(harness.log.some((e) => e.op === 'click' && e.selector.startsWith('[id="location-')), false);
+});
+
+test('fillApply does not count a typed Lever location that no suggestion pick backs', (t) => {
+  const { home, jobId, form } = setupLever(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const harness = createFakeBrowserHarness(home, plan, form, {
+    dropLeverPick: true,
+    onUpload(state) {
+      state.resume.success = true;
+    },
+  });
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'stopped');
+  assert.equal(result.kind, 'mismatch');
+  assert.match(result.reason, /no place was picked from the site's suggestions/);
+});
+
+test('fillApply picks the Lever location again when the CV parse already put another place there', (t) => {
+  const { home, jobId, form } = setupLever(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const harness = createFakeBrowserHarness(home, plan, form, {
+    leverPlaces: ['Remote, CAN'],
+    onUpload(state) {
+      state.resume.success = true;
+      state.controls.find((c) => c.name === 'location').value = 'Remote, OH, USA';
+      state.controls.find((c) => c.name === 'selectedLocation').value = JSON.stringify({ name: 'Remote, OH, USA' });
+    },
+  });
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'review', JSON.stringify(result));
+  assert.equal(result.fields.find((r) => r.fieldKey === 'location').onScreen, 'Remote, CAN');
+  assert.ok(harness.log.some((e) => e.op === 'search' && e.selector === '[name="location"]'));
 });
 
 test('fillApply stops on persistent mismatch, closes window and releases lock', (t) => {

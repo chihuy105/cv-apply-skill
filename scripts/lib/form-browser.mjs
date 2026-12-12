@@ -136,7 +136,7 @@ export const READ_SCRIPT = String.raw`(() => {
       });
     }
   }
-  const menuOptions = Array.from(document.querySelectorAll('[role="option"]')).filter(shown).slice(0, 500).map((node) => ({ id: clip(node.id, 300), text: clip(node.innerText, 200), selected: node.getAttribute('aria-selected') === 'true' }));
+  const menuOptions = Array.from(document.querySelectorAll('[role="option"], .dropdown-results > .dropdown-location')).filter(shown).slice(0, 500).map((node) => ({ id: clip(node.id, 300), text: clip(node.innerText, 200), selected: node.getAttribute('aria-selected') === 'true' }));
   const iframes = Array.from(document.querySelectorAll('iframe')).slice(0, 50).map((frame) => {
     const box = frame.getBoundingClientRect();
     let host = '';
@@ -238,6 +238,8 @@ export function guardScript(selector, { reveal = false } = {}) {
   const clickable = element.closest('button, input[type="submit"], input[type="image"], [role="button"], a[href]');
   const submitLike = Boolean(element.closest('#btn-submit, .template-btn-submit, .ashby-application-form-submit-button, button[type="submit"], input[type="submit"], input[type="image"], button[form]')) || Boolean(clickable && clickable.tagName === 'BUTTON' && (clickable.getAttribute('type') || 'submit').toLowerCase() === 'submit') || Boolean(clickable && clickable.tagName === 'A');
   const reactSelectPart = element.getAttribute('role') === 'option' || element.getAttribute('role') === 'combobox' || /(^|\s)select__input(\s|$)/.test(element.className || '') || Boolean(element.closest('[class*="select__control"]'));
+  const locationField = element.closest('.application-field');
+  const locationOption = element.matches('.dropdown-results > .dropdown-location') && Boolean(locationField && locationField.querySelector('input.location-input'));
   const pathOf = (start) => {
     let found = null;
     for (let current = start ? start.closest('[data-field-path]') : null; current; current = current.parentElement ? current.parentElement.closest('[data-field-path]') : null) found = current;
@@ -258,6 +260,7 @@ export function guardScript(selector, { reveal = false } = {}) {
     multiline: element.tagName === 'TEXTAREA',
     submitLike,
     reactSelectPart,
+    locationOption,
     typeAttr: element.hasAttribute('type') ? clip(element.getAttribute('type'), 40).toLowerCase() : null,
     yesnoOption: element.matches('.ashby-application-form-input-yesno-option'),
     inYesno: Boolean(element.closest('.ashby-application-form-input-yesno')),
@@ -370,6 +373,13 @@ export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = nul
       assertWritable('fill');
       guard(selector, 'fill', { text, reveal: true });
       act('fill', ['fill', selector, text]);
+    },
+    search(selector, text) {
+      assertWritable('fill');
+      guard(selector, 'fill', { text, reveal: true });
+      act('fill', ['fill', selector, text]);
+      act('focus', ['focus', selector]);
+      act('press', ['press', 'End']);
     },
     check(selector) {
       assertWritable('check');
