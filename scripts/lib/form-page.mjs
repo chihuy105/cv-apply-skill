@@ -170,7 +170,9 @@ export function guardVerdict(info, action, { text = '' } = {}) {
     return null;
   }
   if (action === 'check' || action === 'uncheck') {
-    if (info.tag === 'input' && (info.type === 'checkbox' || info.type === 'radio') && info.submitLike !== true) return null;
+    if (info.tag === 'input' && (info.type === 'checkbox' || info.type === 'radio') && info.submitLike !== true) {
+      return info.disabled === true ? `cv-apply refused to ${action}: the checkbox or radio button is disabled.` : null;
+    }
     return `cv-apply refused to ${action}: the target is not a checkbox or radio button.`;
   }
   if (action === 'select') {

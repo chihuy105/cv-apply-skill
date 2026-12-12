@@ -28,7 +28,7 @@ import {
   unplannedAshbyEntries,
   unplannedControls,
 } from './form-page.mjs';
-import { ASHBY_HOSTS, MAX_FORM_QUESTIONS, applyQuestions, formTarget, parseAshbyForm, robotsGate } from './forms.mjs';
+import { ASHBY_HOSTS, GREENHOUSE_API_CONSENTS, GREENHOUSE_LEGACY_CONSENT, MAX_FORM_QUESTIONS, applyQuestions, formTarget, parseAshbyForm, robotsGate } from './forms.mjs';
 import { cleanText } from './jobs.mjs';
 import {
   ADVANCE_TEXTS,
@@ -206,12 +206,14 @@ function verify(snapshot, ctx, { resumePending = false } = {}) {
   const mismatched = [];
   const mismatchedFields = [];
 
+  const legacyConsentShown = source === 'greenhouse' && controlsFor(snapshot, source, GREENHOUSE_LEGACY_CONSENT).some((control) => control.visible === true);
   for (const field of planFields(plan)) {
     const key = firstKey(field.fieldKey);
     const { read, opts } = readOnScreen(snapshot, ctx, field);
     if (!read.present) {
       const isRevealedOptional = (ctx.revealedKeys.has(field.fieldKey) || ctx.revealedKeys.has(key)) && field.required !== true;
-      if (field.value !== null && !isRevealedOptional) {
+      const replacedByLegacyConsent = legacyConsentShown && GREENHOUSE_API_CONSENTS.has(key);
+      if (field.value !== null && !isRevealedOptional && !replacedByLegacyConsent) {
         missing.push(field);
       }
       rows.push({
@@ -723,7 +725,9 @@ function fillPasses(browser, ctx, limits, random) {
     const snapshot = browser.read();
     const stop = pageStop(snapshot, ctx.page);
     if (stop) throwStop(stop);
+    const lastPass = pass === limits.passes - 1;
     let progressed = false;
+    let deferred = false;
     for (const field of planned) {
       if (done.has(field.fieldKey)) continue;
       const { read, controls, opts } = readOnScreen(snapshot, ctx, field);
@@ -733,12 +737,19 @@ function fillPasses(browser, ctx, limits, random) {
         done.add(field.fieldKey);
         continue;
       }
+      if (!lastPass && controls.length > 0 && controls.every((control) => control.disabled === true)) {
+        deferred = true;
+        continue;
+      }
       applyField(browser, field, read, controls, ctx, snapshot, limits);
       browser.wait(300 + Math.floor(random() * 600));
       done.add(field.fieldKey);
       progressed = true;
     }
-    if (!progressed) break;
+    if (!progressed) {
+      if (!deferred) break;
+      browser.wait(limits.pollMs);
+    }
   }
 }
 

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { allowedApplyUrl, applyQuestions, fetchForm, formTarget, parseGreenhouseForm, parseLeverForm } from '../scripts/lib/forms.mjs';
+import { GREENHOUSE_API_CONSENTS, allowedApplyUrl, applyQuestions, fetchForm, formTarget, parseGreenhouseForm, parseLeverForm } from '../scripts/lib/forms.mjs';
 import { parseManualJob } from '../scripts/lib/manual.mjs';
 import { answerQuestion, classifyField, currencyKey, forgetQuestion, listQuestions, questionIdFor, regionKey, resolveForm, saveForm, searchOptions } from '../scripts/lib/questions.mjs';
 import { UserError, initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
@@ -284,6 +284,35 @@ test('E3: parseGreenhouseForm reads Greenhouse demographic questions as EEO fiel
     odd.onScreenOnly.filter((entry) => entry.label === 'Gender' || entry.label === 'Race and Ethnicity').map((entry) => [entry.fieldKey, entry.reason]),
     [[null, 'has no question id'], ['4033065002', 'has an input type cv-apply does not read']],
   );
+});
+
+const greenhouseGdprFixture = readFileSync(new URL('./fixtures/greenhouse-gdpr.json', import.meta.url), 'utf8');
+
+test('parseGreenhouseForm plans Greenhouse privacy consent checkboxes from data_compliance', () => {
+  const parsed = parseGreenhouseForm(greenhouseGdprFixture);
+  const consents = parsed.fields.filter((f) => f.fieldKey.startsWith('gdpr_'));
+  assert.deepEqual(consents.map((f) => [f.fieldKey, f.required, f.kind, f.block]), [
+    ['gdpr_processing_consent_given', true, 'checkbox', null],
+    ['gdpr_retention_consent_given', false, 'checkbox', null],
+  ]);
+  assert.equal(consents[0].label, 'By checking this box, I agree to allow Dataiku to store and process my data for the purpose of considering my eligibility regarding my current application for employment.');
+  assert.equal(consents[1].label, 'By checking this box, I agree to allow Dataiku to retain my data for future opportunities for employment for up to 720 days after the conclusion of consideration of my current application for employment.');
+  for (const field of consents) {
+    assert.deepEqual(field.options, []);
+    assert.equal(classifyField(field).category, 'legal');
+    assert.deepEqual(classifyField(field).scopes, ['never']);
+  }
+
+  const doc = JSON.parse(greenhouseGdprFixture);
+  doc.data_compliance = [{ type: 'gdpr', requires_consent: true, requires_processing_consent: false, requires_retention_consent: true, retention_period: null, demographic_data_consent_applies: false }];
+  doc.company_name = '';
+  const retentionOnly = parseGreenhouseForm(JSON.stringify(doc)).fields.filter((f) => f.fieldKey.startsWith('gdpr_'));
+  assert.deepEqual(retentionOnly.map((f) => f.fieldKey), ['gdpr_retention_consent_given']);
+  assert.equal(retentionOnly[0].label, 'By checking this box, I agree to allow the employer to retain my data for future opportunities for employment after the conclusion of consideration of my current application for employment.');
+
+  doc.data_compliance = [{ type: 'gdpr', requires_consent: false, requires_processing_consent: false, requires_retention_consent: false, retention_period: null, demographic_data_consent_applies: false }];
+  assert.equal(parseGreenhouseForm(JSON.stringify(doc)).fields.some((f) => f.fieldKey.startsWith('gdpr_')), false);
+  assert.equal(parseGreenhouseForm(greenhouseDemographicFixture).fields.some((f) => GREENHOUSE_API_CONSENTS.has(f.fieldKey)), false);
 });
 
 test('F: parseLeverForm maps standard, urls, cards and skips unsafe shapes', () => {

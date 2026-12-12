@@ -293,6 +293,7 @@ Written only by `question answer`, `question forget` and the `question sync` com
 A form is read only from Greenhouse's public job API (`boards-api.greenhouse.io`) or a Lever apply page (`jobs.lever.co`, `jobs.eu.lever.co`), over HTTPS, after checking robots.txt, following at most 3 redirects that stay on those sites; nothing is posted and no cookie is sent.
 Questions that appear only after an earlier answer are not in the saved form.
 Greenhouse's voluntary self-identification (demographic) questions are saved as diversity questions with their question number as `fieldKey`, and the consent checkbox Greenhouse shows under them as the required checkbox question `gdpr_demographic_data_consent_given`, worded with Greenhouse's standard text; `apply prepare` refuses a form saved before cv-apply read them until `apply questions` reads it again.
+Greenhouse's privacy consent boxes are saved the same way, worded with Greenhouse's standard text: `gdpr_processing_consent_given` (required) when the job's API says processing consent is required, and `gdpr_retention_consent_given` (optional) when retention consent is; each is a legal consent the user answers for each job, a required box answered no keeps `apply prepare` from being ready, and an optional box left unanswered stays unticked.
 
 ## pending.json
 
