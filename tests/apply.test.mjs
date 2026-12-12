@@ -3,10 +3,11 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { listApplications, recordApplication, selectJobs } from '../scripts/lib/applications.mjs';
+import { buildMcpPayload, listApplications, recordApplication, selectJobs } from '../scripts/lib/applications.mjs';
+import { addLocalCv, readLocalCv } from '../scripts/lib/local-cv.mjs';
 import {
   abortApply,
   addHold,
@@ -201,6 +202,35 @@ test('prepareApply produces a ready plan with 0700/0600 permissions, exact sha25
   const yearsQ = plan.fields.find((f) => f.fieldKey === 'question_1007');
   assert.equal(yearsQ.origin, 'question-bank');
   assert.equal(yearsQ.value, 5);
+});
+
+test('prepareApply uploads a local PDF CV under its own file name and its id never goes to CVBuilderKit', (t) => {
+  const { home, jobId, profileId } = setupReadyHome(t);
+  const dir = mkdtempSync(join(tmpdir(), 'cv-apply-local-src-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const source = join(dir, 'Jane Doe Resume.pdf');
+  writeFileSync(source, PDF_BYTES);
+  const cv = addLocalCv(home, source, { now: NOW });
+  updateDocument(home, 'profiles', (doc) => upsertProfile(
+    doc,
+    { id: profileId, name: 'Backend', description: 'Backend Python roles', cvId: cv.cvId, cvTitle: cv.cvTitle, search: { keywords: ['Python'], locations: ['Remote, Canada'] } },
+    NOW,
+    { localCv: (id) => readLocalCv(home, id) },
+  ));
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[jobId].cvDecision.cvId = cv.cvId;
+  });
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(plan.ready, true, JSON.stringify(plan.gates.filter((g) => !g.ok)));
+  assert.equal(plan.pdf.file, `pdfs/local/${cv.cvId}/Jane_Doe_Resume.pdf`);
+  assert.equal(plan.pdf.name, 'Jane_Doe_Resume.pdf');
+  assert.equal(basename(plan.pdf.file), plan.pdf.name);
+  assert.equal(plan.pdf.sha256, sha256(PDF_BYTES));
+  assert.equal(plan.pdf.pages, 1);
+  assert.equal(plan.fields.find((f) => f.fieldKey === 'resume,resume_text').value, 'Jane_Doe_Resume.pdf');
+  assert.equal(buildMcpPayload({ jobId, status: 'applied', appliedDate: '2026-12-01', cvId: cv.cvId }).cvId, undefined);
+  assert.equal(buildMcpPayload({ jobId, status: 'applied', appliedDate: '2026-12-01', cvId: 'LOCAL-typo' }).cvId, undefined);
+  assert.equal(buildMcpPayload({ jobId, status: 'applied', appliedDate: '2026-12-01', cvId: 'cv-backend-1' }).cvId, 'cv-backend-1');
 });
 
 test('prepareApply evaluates each gate failing on its own', (t) => {
