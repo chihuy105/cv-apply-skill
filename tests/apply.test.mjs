@@ -1549,19 +1549,66 @@ test('prepareApply plans LinkedIn Easy Apply fields, saved form questions, and L
   assert.equal(gateOf(ghOk, 'pdf').ok, true);
 });
 
-test('prepareApply is not ready for a Greenhouse job on the EU job boards and says why', (t) => {
-  for (const change of [{ url: 'https://job-boards.eu.greenhouse.io/examplecorp/jobs/4012345' }, { sourceId: 'eu-4012345' }]) {
+test('prepareApply readies a Greenhouse EU job only with a matching saved page and refuses careers sites, old forms and legacy eu- ids', (t) => {
+  const euUrl = 'https://job-boards.eu.greenhouse.io/examplecorp/jobs/4012345';
+  const resave = (home, jobId, form, page) => {
+    saveForm(home, jobId, {
+      source: 'greenhouse',
+      formUrl: page && page.region === 'eu' ? euUrl : 'https://job-boards.greenhouse.io/examplecorp/jobs/4012345',
+      readFrom: 'https://boards-api.greenhouse.io/v1/boards/examplecorp/jobs/4012345?questions=true',
+      fetchedAt: NOW,
+      ...form,
+      page,
+    });
+  };
+
+  {
+    const { home, jobId, form } = setupReadyHome(t);
+    updateDocument(home, 'jobs', (doc) => {
+      doc.jobs[jobId].url = euUrl;
+    });
+    resave(home, jobId, form, { url: euUrl, region: 'eu' });
+    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(gateOf(plan, 'form').ok, true, JSON.stringify(plan.gates));
+    assert.equal(plan.ready, true, JSON.stringify(plan.gates));
+
+    updateDocument(home, 'config', (config) => enableUnattended(config, true, NOW));
+    const auto = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+    assert.equal(auto.ready, false);
+    assert.match(gateOf(auto, 'unattended').reason, /EU job boards only after the user types send/);
+  }
+
+  {
+    const { home, jobId, form } = setupReadyHome(t);
+    resave(home, jobId, form, { url: euUrl, region: 'eu' });
+    const mismatch = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(gateOf(mismatch, 'form').ok, false);
+    assert.match(gateOf(mismatch, 'form').reason, new RegExp(`another Greenhouse job board.*apply questions ${jobId}`));
+
+    resave(home, jobId, form, { url: 'https://www.example.com/careers?gh_jid=4012345', region: null });
+    const careers = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(careers.ready, false);
+    assert.match(gateOf(careers, 'form').reason, /careers site \(www\.example\.com\)/);
+
+    resave(home, jobId, form, { url: null, region: null });
+    assert.match(gateOf(prepareApply(home, jobId, { now: NOW, timeZone: TZ }), 'form').reason, /did not say where the job page/);
+
+    resave(home, jobId, form, undefined);
+    const old = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(gateOf(old, 'form').ok, false);
+    assert.match(gateOf(old, 'form').reason, new RegExp(`read before cv-apply checked which Greenhouse job board.*apply questions ${jobId}`));
+  }
+
+  {
     const { home, jobId } = setupReadyHome(t);
     updateDocument(home, 'jobs', (doc) => {
-      Object.assign(doc.jobs[jobId], change);
+      doc.jobs[jobId].sourceId = 'eu-4012345';
     });
-    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
-    assert.equal(plan.ready, false);
-    assert.equal(plan.form.known, false);
-    assert.equal(gateOf(plan, 'form').ok, false);
-    assert.match(gateOf(plan, 'form').reason, /Greenhouse's EU job boards/);
+    const legacy = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(legacy.ready, false);
+    assert.match(gateOf(legacy, 'form').reason, /earlier cv-apply/);
   }
+
   const { home, jobId } = setupReadyHome(t);
-  const usPlan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
-  assert.equal(gateOf(usPlan, 'form').ok, true);
+  assert.equal(gateOf(prepareApply(home, jobId, { now: NOW, timeZone: TZ }), 'form').ok, true);
 });

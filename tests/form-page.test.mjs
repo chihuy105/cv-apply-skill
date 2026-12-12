@@ -84,12 +84,16 @@ test('formPage validates Greenhouse and Lever URLs and checks allowed hosts and 
 
   assert.throws(
     () => formPage({ source: 'greenhouse', sourceId: 'eu-8955474002', board: 'gitlab' }),
-    (err) => err instanceof UserError && /US job boards/.test(err.message),
+    (err) => err instanceof UserError && /earlier cv-apply/.test(err.message),
   );
-  assert.throws(
-    () => formPage({ source: 'greenhouse', sourceId: '4999299101', board: 'idnow', url: 'https://job-boards.eu.greenhouse.io/idnow/jobs/4999299101' }),
-    (err) => err instanceof UserError && /US job boards/.test(err.message),
-  );
+  const euPage = formPage({ source: 'greenhouse', sourceId: '4999299101', board: 'IDnow', url: 'https://job-boards.eu.greenhouse.io/idnow/jobs/4999299101' });
+  assert.equal(euPage.url, 'https://job-boards.eu.greenhouse.io/idnow/jobs/4999299101');
+  assert.equal(euPage.check('https://job-boards.eu.greenhouse.io/idnow/jobs/4999299101'), null);
+  assert.equal(euPage.checkSubmitted('https://job-boards.eu.greenhouse.io/idnow/jobs/4999299101/confirmation'), null);
+  assert.match(euPage.check('https://job-boards.greenhouse.io/idnow/jobs/4999299101'), /https:\/\/job-boards\.greenhouse\.io/);
+  assert.match(euPage.check('https://boards.greenhouse.io/idnow/jobs/4999299101'), /left the job's form page/);
+  assert.match(euPage.checkSubmitted('https://job-boards.greenhouse.io/idnow/jobs/4999299101/confirmation'), /left the job's own pages/);
+  assert.match(ghPage.check('https://job-boards.eu.greenhouse.io/gitlab/jobs/8955474002'), /https:\/\/job-boards\.eu\.greenhouse\.io/);
   assert.equal(formPage({ source: 'greenhouse', sourceId: '4999299101', board: 'idnow', url: 'https://job-boards.greenhouse.io/idnow/jobs/4999299101' }).url, 'https://job-boards.greenhouse.io/idnow/jobs/4999299101');
 
   const uuid = '6ed76ce8-4156-4b60-b120-403538bd66cd';

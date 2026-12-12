@@ -216,6 +216,13 @@ test('E: parseGreenhouseForm maps fields, standard, onScreenOnly and compliance'
     assert.match(field.questionId, /^q-[0-9a-f]{12}$/);
   }
 
+  assert.deepEqual(parsed.page, { url: 'https://job-boards.greenhouse.io/examplecorp/jobs/4012345', region: 'us' });
+  const pageOf = (absolute_url) => parseGreenhouseForm(JSON.stringify({ absolute_url, questions: [] })).page;
+  assert.deepEqual(pageOf('https://job-boards.eu.greenhouse.io/idnow/jobs/4999299101'), { url: 'https://job-boards.eu.greenhouse.io/idnow/jobs/4999299101', region: 'eu' });
+  assert.deepEqual(pageOf('https://www.storyblok.com/job?gh_jid=4995084101'), { url: 'https://www.storyblok.com/job?gh_jid=4995084101', region: null });
+  assert.deepEqual(pageOf('https://job-boards.eu.greenhouse.io.evil.example/idnow/jobs/1'), { url: 'https://job-boards.eu.greenhouse.io.evil.example/idnow/jobs/1', region: null });
+  assert.deepEqual(pageOf(undefined), { url: null, region: null });
+
   assert.throws(() => parseGreenhouseForm('not json'), UserError);
   assert.throws(() => parseGreenhouseForm('{}'), UserError);
 
@@ -404,7 +411,7 @@ test('F: parseLeverForm maps standard, urls, cards and skips unsafe shapes', () 
 });
 
 test('G: formTarget and allowedApplyUrl enforce supported sources and safe URLs', () => {
-  assert.throws(() => formTarget({ source: 'greenhouse', sourceId: 'eu-123', board: 'acme' }), /EU job boards/);
+  assert.throws(() => formTarget({ source: 'greenhouse', sourceId: 'eu-123', board: 'acme' }), /earlier cv-apply/);
   assert.throws(() => formTarget({ source: 'greenhouse', sourceId: '123', board: null }), /board name/);
   assert.throws(() => formTarget({ source: 'linkedin', sourceId: '4012345678' }), /only for Greenhouse and Lever/);
   assert.throws(() => formTarget({ source: 'manual', sourceId: 'abc' }), UserError);
@@ -688,6 +695,32 @@ test('J: applyQuestions saves form with 0600 mode without touching questions.jso
   assert.deepEqual(readDocument(home, 'questions').questions, []);
 
   await assert.rejects(() => applyQuestions(home, 'lever:not-saved-0000', { fetchImpl, now: NOW }), /not in jobs.json/);
+});
+
+test('J2: applyQuestions moves a Greenhouse job link to the job board Greenhouse names and saves the page', async (t) => {
+  const home = makeHome(t);
+  const id = 'greenhouse:4999299101';
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[id] = { id, source: 'greenhouse', sourceId: '4999299101', board: 'IDnow', url: 'https://job-boards.greenhouse.io/idnow/jobs/4999299101', title: 'HR Generalist', company: 'IDnow', location: 'Romania', status: 'new', alternates: [] };
+  });
+  const apiUrl = 'https://boards-api.greenhouse.io/v1/boards/idnow/jobs/4999299101?questions=true';
+  const body = (absolute_url) => JSON.stringify({ absolute_url, questions: [{ label: 'First Name', required: true, fields: [{ name: 'first_name', type: 'input_text', values: [] }] }] });
+  const robots = { status: 200, body: 'User-agent: *\nAllow: /\n' };
+
+  const eu = stubFetch({ 'https://boards-api.greenhouse.io/robots.txt': robots, [apiUrl]: { status: 200, body: body('https://job-boards.eu.greenhouse.io/idnow/jobs/4999299101') } });
+  const euResult = await applyQuestions(home, id, { fetchImpl: eu.fetchImpl, now: NOW });
+  assert.equal(readDocument(home, 'jobs').jobs[id].url, 'https://job-boards.eu.greenhouse.io/idnow/jobs/4999299101');
+  assert.equal(euResult.formUrl, 'https://job-boards.eu.greenhouse.io/idnow/jobs/4999299101');
+  assert.deepEqual(euResult.page, { url: 'https://job-boards.eu.greenhouse.io/idnow/jobs/4999299101', region: 'eu' });
+
+  const us = stubFetch({ 'https://boards-api.greenhouse.io/robots.txt': robots, [apiUrl]: { status: 200, body: body('https://job-boards.greenhouse.io/idnow/jobs/4999299101') } });
+  await applyQuestions(home, id, { fetchImpl: us.fetchImpl, now: NOW });
+  assert.equal(readDocument(home, 'jobs').jobs[id].url, 'https://job-boards.greenhouse.io/idnow/jobs/4999299101');
+
+  const careers = stubFetch({ 'https://boards-api.greenhouse.io/robots.txt': robots, [apiUrl]: { status: 200, body: body('https://www.idnow.io/careers/?gh_jid=4999299101') } });
+  const careersResult = await applyQuestions(home, id, { fetchImpl: careers.fetchImpl, now: NOW });
+  assert.equal(readDocument(home, 'jobs').jobs[id].url, 'https://job-boards.greenhouse.io/idnow/jobs/4999299101');
+  assert.equal(careersResult.page.region, null);
 });
 
 test('K: CLI question answer, question list --job and apply questions refusals', (t) => {

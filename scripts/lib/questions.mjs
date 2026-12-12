@@ -398,6 +398,7 @@ export function resolveForm(home, jobId) {
     formUrl: form.formUrl ?? null,
     readFrom: form.readFrom ?? null,
     fetchedAt: form.fetchedAt ?? null,
+    page: form.page ?? null,
     questions,
     standard: form.standard,
     onScreenOnly: form.onScreenOnly,
