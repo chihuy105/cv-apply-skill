@@ -529,7 +529,7 @@ export function readField(field, controls, { snapshot, pdfName = null, options =
     const text = String(list[0].value ?? '').trim();
     return { present, onScreen: text, picked: text !== '' && leverPickedName(snapshot) === cleanText(text) };
   }
-  const combo =list.find((control) => control.combobox === true);
+  const combo = list.find((control) => control.combobox === true);
   if (combo) {
     const selected = Array.isArray(combo.selected) ? combo.selected : [];
     const multi = field.kind === 'multi-choice' || field.kind === 'checkbox';
