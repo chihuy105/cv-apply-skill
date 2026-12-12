@@ -46,12 +46,14 @@ import { readJobTags } from './lib/job-tags.mjs';
 import { answerQuestion, forgetQuestion, listQuestions, searchOptions } from './lib/questions.mjs';
 import { DEFAULT_MAX_WRITES, recordSync, syncAnswers, unbindSync } from './lib/answer-sync.mjs';
 import { generatePdf, readGeneratedPdf } from './lib/pdf.mjs';
+import { openSignInLink, parseSignInLink } from './lib/sign-in-link.mjs';
 import { addLocalCv, listLocalCvs, readLocalCv, removeLocalCv, showLocalCv } from './lib/local-cv.mjs';
 
 const USAGE = `Usage: cv-apply <command>
   init
   status [--browser chrome|agent-browser]
   connector record --cv-count <n>
+  connector open              (the CVBuilderKit sign-in link on stdin; opens it in the default browser)
   browser mark-signed-in
   guard --url <url> [--title <title>] [--cookies-stdin]
   chrome script
@@ -223,6 +225,10 @@ async function run(argv) {
       return 0;
     }
     case 'connector':
+      if (sub === 'open' && rest.length === 0) {
+        print(await openSignInLink(parseSignInLink(readStdin())));
+        return 0;
+      }
       if (sub !== 'record' || rest.length > 0) throw usage();
       print(updateDocument(home, 'config', (config) => recordConnector(config, values['cv-count'])));
       return 0;
