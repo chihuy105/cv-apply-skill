@@ -1,17 +1,18 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { deflateSync } from 'node:zlib';
 import { selectJobs } from '../scripts/lib/applications.mjs';
 import { decideCvForJob } from '../scripts/lib/cv-match.mjs';
 import { addLocalCv, employerFileName, isSafePdfName, listLocalCvs, readLocalCv, removeLocalCv, safeFileName, showLocalCv } from '../scripts/lib/local-cv.mjs';
 import {
   checkGeneratedPdf,
   checkPrintLink,
+  findSampleContentInPdf,
   foldForMatch,
   generatePdf,
   inspectPdf,
@@ -20,6 +21,7 @@ import {
 } from '../scripts/lib/pdf.mjs';
 import { isLocalCvId, setApplicant, upsertProfile, useAutoPdf, useOwnPdf } from '../scripts/lib/settings.mjs';
 import { UserError, acquireApplyLock, initHome, releaseApplyLock, updateDocument } from '../scripts/lib/store.mjs';
+import { SAMPLE_CV_TEXT, buildPdf } from './helpers/pdf-fixtures.mjs';
 
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
 const fixturePath = fileURLToPath(new URL('./fixtures/chrome-print.pdf', import.meta.url));
@@ -46,39 +48,6 @@ function runCli(home, args, input = undefined, envExtra = {}) {
     input,
     encoding: 'utf8',
   });
-}
-
-function buildPdf(pages, { width = 595.28, height = 1133.86, compress = true, toUnicode = true, viaForm = false } = {}) {
-  const chars = [...new Set(pages.join(''))];
-  const code = (ch) => (chars.indexOf(ch) + 1).toString(16).padStart(4, '0').toUpperCase();
-  const hex = (text) => [...text].map(code).join('');
-  const utf16 = (ch) => Buffer.from(ch, 'utf16le').swap16().toString('hex').toUpperCase();
-  const encode = (dict, data) => {
-    const raw = Buffer.from(data, 'latin1');
-    const body = compress ? deflateSync(raw) : raw;
-    return Buffer.concat([Buffer.from(`<< ${dict}${compress ? ' /Filter /FlateDecode' : ''} /Length ${body.length} >>\nstream\n`, 'latin1'), body, Buffer.from('\nendstream', 'latin1')]);
-  };
-  const cmap = `/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n${chars.length} beginbfchar\n${chars.map((ch) => `<${code(ch)}> <${utf16(ch)}>`).join('\n')}\nendbfchar\nendcmap\nend\nend`;
-  const objects = [];
-  objects[1] = Buffer.from('<< /Type /Catalog /Pages 2 0 R >>', 'latin1');
-  objects[3] = Buffer.from(`<< /Type /Font /Subtype /Type0 /BaseFont /Test /Encoding /Identity-H${toUnicode ? ' /ToUnicode 4 0 R' : ''} >>`, 'latin1');
-  objects[4] = encode('', cmap);
-  const kids = [];
-  pages.forEach((text, index) => {
-    const pageNum = 5 + index * 3;
-    const draw = `BT /F1 12 Tf 40 1000 Td [<${hex(text.slice(0, Math.ceil(text.length / 2)))}> -120 <${hex(text.slice(Math.ceil(text.length / 2)))}>] TJ ET`;
-    objects[pageNum + 2] = encode('/Type /XObject /Subtype /Form /BBox [0 0 600 1200] /Resources << /Font << /F1 3 0 R >> >>', draw);
-    objects[pageNum + 1] = encode('', viaForm ? '/X1 Do' : draw);
-    objects[pageNum] = Buffer.from(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${width} ${height}] /Resources << /Font << /F1 3 0 R >> /XObject << /X1 ${pageNum + 2} 0 R >> >> /Contents ${pageNum + 1} 0 R >>`, 'latin1');
-    kids.push(`${pageNum} 0 R`);
-  });
-  objects[2] = Buffer.from(`<< /Type /Pages /Kids [${kids.join(' ')}] /Count ${pages.length} >>`, 'latin1');
-  const parts = [Buffer.from('%PDF-1.4\n', 'latin1')];
-  objects.forEach((body, num) => {
-    if (body) parts.push(Buffer.from(`${num} 0 obj\n`, 'latin1'), body, Buffer.from('\nendobj\n', 'latin1'));
-  });
-  parts.push(Buffer.from('trailer\n<< /Root 1 0 R >>\n%%EOF\n', 'latin1'));
-  return Buffer.concat(parts);
 }
 
 function setupProfileHome(t, { withApplicant = true } = {}) {
@@ -839,4 +808,74 @@ test('cv local CLI adds, shows, lists and removes a local CV', (t) => {
   assert.equal(runCli(home, ['cv', 'local', 'remove', cvId]).status, 0);
   assert.equal(runCli(home, ['cv', 'local', 'add']).status, 2);
   assert.equal(runCli(home, ['cv', 'local', 'show', 'local-0000000000000000']).status, 2);
+});
+
+test('checkGeneratedPdf and findSampleContentInPdf reject template example content and pass unreadable or clean PDFs', () => {
+  assert.throws(
+    () => checkGeneratedPdf(buildPdf([`${LONG} ${SAMPLE_CV_TEXT}`]), APPLICANT),
+    (err) => err instanceof UserError && /example content/.test(err.message) && /Summary/.test(err.message) && /Experience/.test(err.message),
+  );
+  assert.deepEqual(checkGeneratedPdf(fixtureBuf, APPLICANT), { pages: 1 });
+  assert.deepEqual(findSampleContentInPdf(Buffer.from('%PDF-1.4\ngarbage without catalog', 'latin1')), []);
+  assert.deepEqual(findSampleContentInPdf(fixtureBuf), []);
+});
+
+test('generatePdf refuses template example content on fresh print and on cached PDF reuse', async (t) => {
+  const home = setupProfileHome(t);
+  const token = `${b64url('{"alg":"HS256"}')}.${b64url(JSON.stringify({ cv: 'cv-backend-1' }))}.sig_part_1234567890`;
+  const printUrl = `https://cvbuilderkit.com/print#t=${token}`;
+  const defaultTargets = [{ targetId: 'T1', type: 'page', url: printUrl }];
+  const taintedPdf = buildPdf([`${LONG} ${SAMPLE_CV_TEXT}`]);
+
+  {
+    const { factory } = makeFakeBrowserFactory();
+    const { WebSocketImpl } = makeFakeWebSocketClass({ targets: defaultTargets, pdfBuffer: taintedPdf });
+    await assert.rejects(
+      () => generatePdf({
+        home,
+        profileId: 'backend',
+        input: { cvUpdatedAt: '2026-12-01T10:00:00.000Z', url: printUrl },
+        agentBrowserVersion: '0.38.1',
+        browserFactory: factory,
+        now: () => NOW,
+        sleep: () => {},
+        WebSocketImpl,
+      }),
+      (err) => err instanceof UserError && /example content/.test(err.message),
+    );
+    assert.equal(existsSync(join(home, 'pdfs/auto/cv-backend-1.pdf')), false);
+  }
+
+  {
+    const autoDir = join(home, 'pdfs/auto');
+    mkdirSync(autoDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(autoDir, 'cv-backend-1.pdf'), taintedPdf, { mode: 0o600 });
+    writeFileSync(
+      join(autoDir, 'cv-backend-1.json'),
+      `${JSON.stringify({
+        cvId: 'cv-backend-1',
+        cvUpdatedAt: '2026-12-01T10:00:00.000Z',
+        generatedAt: NOW,
+        sha256: createHash('sha256').update(taintedPdf).digest('hex'),
+        bytes: taintedPdf.length,
+        pages: 1,
+      }, null, 2)}\n`,
+      { mode: 0o600 },
+    );
+
+    const { factory } = makeFakeBrowserFactory();
+    const { WebSocketImpl } = makeFakeWebSocketClass({ targets: defaultTargets });
+    await assert.rejects(
+      () => generatePdf({
+        home,
+        profileId: 'backend',
+        input: { cvUpdatedAt: '2026-12-01T10:00:00.000Z' },
+        agentBrowserVersion: '0.38.1',
+        browserFactory: factory,
+        sleep: () => {},
+        WebSocketImpl,
+      }),
+      (err) => err instanceof UserError && /example content/.test(err.message) && /pdf generate backend again/.test(err.message),
+    );
+  }
 });

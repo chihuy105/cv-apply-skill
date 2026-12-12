@@ -296,9 +296,10 @@ Do this before every application with a pdf auto profile, and when the user asks
 
 1. Call `list_cvs` and take the `updatedAt` of the profile's CV (its `cvId` is in `<cv-apply> profile list`).
 2. Run `<cv-apply> pdf generate <id>` with `{"cvUpdatedAt": "<updatedAt>"}` on stdin. `cached: true` means the saved PDF already matches that version of the CV: stop here, no download is used.
-3. Only when it answers `needsPrintLink: true`, call `get_cv_print_link` with that `cvId` (this uses one download) and, within 5 minutes, run `<cv-apply> pdf generate <id>` again with `{"cvUpdatedAt": "<updatedAt>", "url": "<the url it returned>"}` on stdin, for example through a quoted heredoc.
-4. The print link opens the CV without sign-in until it expires, so it goes only on stdin: never in a command argument, a reply to the user, a file or a log.
-5. On success tell the user the PDF was made and how many pages it has. On exit 2, tell the user in plain words what failed and never retry by yourself, because each new link uses another download; offer `<cv-apply> pdf own <id> "<path>"` with the PDF downloaded from cvbuilderkit.com instead.
+3. Only when it answers `needsPrintLink: true`, first read the CV with `get_cv` and run `<cv-apply> cv check` with that result's JSON on stdin, decoded from between its markers. When `clean` is false, tell the user in plain words which sections still hold CVBuilderKit's example text (its `reason`), ask them to delete or replace that text on cvbuilderkit.com, and stop here without calling `get_cv_print_link`. Never remove or edit those sections yourself.
+4. When `clean` is true, call `get_cv_print_link` with that `cvId` (this uses one download) and, within 5 minutes, run `<cv-apply> pdf generate <id>` again with `{"cvUpdatedAt": "<updatedAt>", "url": "<the url it returned>"}` on stdin, for example through a quoted heredoc.
+5. The print link opens the CV without sign-in until it expires, so it goes only on stdin: never in a command argument, a reply to the user, a file or a log.
+6. On success tell the user the PDF was made and how many pages it has. On exit 2, tell the user in plain words what failed and never retry by yourself, because each new link uses another download. When the refusal says the CV still holds CVBuilderKit's example content, name those sections and ask the user to fix the CV first; never offer a PDF downloaded from that same CV. For any other failure, offer `<cv-apply> pdf own <id> "<path>"` with the PDF downloaded from cvbuilderkit.com instead.
 
 ## Step 11: Applying on job sites (optional)
 
