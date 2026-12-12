@@ -28,6 +28,19 @@ const SHA256 = /^[0-9a-f]{64}$/;
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const EVIDENCE_FILES = ['plan.json', 'review.png', 'confirmation.png', 'confirmation.txt', AUTO_REVIEW_FILE];
 const MAX_CONFIRMATION = 4000;
+const OLD_DEMOGRAPHIC_REASON = 'demographic questions are known only on screen';
+const DECLINE_KINDS = new Set(['yes-no', 'single-choice', 'multi-choice']);
+const DECLINE_PHRASES = ['decline', 'declined', 'don t wish', 'dont wish', 'do not wish', 'don t want to', 'dont want to', 'do not want to', 'prefer not', 'rather not', 'choose not', 'wish not to', 'not to answer', 'not to say', 'not to disclose', 'not to self identify'];
+
+function declineOption(question) {
+  if (!DECLINE_KINDS.has(question.kind) || !Array.isArray(question.options)) return null;
+  const matches = question.options.filter((option) => {
+    const padded = ` ${normalizeText(option)} `;
+    return DECLINE_PHRASES.some((phrase) => padded.includes(` ${phrase} `));
+  });
+  if (matches.length !== 1) return null;
+  return question.kind === 'multi-choice' ? [matches[0]] : matches[0];
+}
 
 function sha256(buffer) {
   return createHash('sha256').update(buffer).digest('hex');
@@ -326,6 +339,17 @@ function buildFields({ home, job, applicant, pdf }) {
     };
   }
 
+  if (job.source === 'greenhouse' && resolved.onScreenOnly.some((entry) => entry && !entry.fieldKey && entry.reason === OLD_DEMOGRAPHIC_REASON)) {
+    const reason = `The saved form of ${job.id} was read before cv-apply could fill its diversity questions; read it again with apply questions ${job.id}.`;
+    return {
+      form: { known: false, reason },
+      formGate: { gate: 'form', ok: false, reason },
+      fields: [],
+      missing: [],
+      onScreenOnly: [],
+    };
+  }
+
   const fields = [];
   const missing = [];
 
@@ -367,6 +391,20 @@ function buildFields({ home, job, applicant, pdf }) {
         });
         continue;
       }
+    }
+    const decline = question.required && question.block === 'eeoc' ? declineOption(question) : null;
+    if (decline !== null) {
+      fields.push({
+        section: 'question',
+        fieldKey: question.fieldKey,
+        questionId: question.questionId,
+        label: question.label,
+        kind: question.kind,
+        required: true,
+        value: decline,
+        origin: 'eeo-decline',
+      });
+      continue;
     }
     fields.push({
       section: 'question',
@@ -519,6 +557,7 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
     const aiDrafts = (Array.isArray(formBundle.fields) ? formBundle.fields : []).filter((field) => field.origin === 'ai-draft');
     const unsafeDrafts = aiDrafts.filter((field) => field.draftable !== true || field.scope !== 'never' || field.givenFor !== job.id || mentionsSensitive(field.description ?? ''));
     const draftLabels = (list) => list.map((field) => field.label).join(', ').slice(0, 300);
+    const declined = (Array.isArray(formBundle.fields) ? formBundle.fields : []).filter((field) => field.origin === 'eeo-decline');
     if (!apply.unattended) {
       unattendedReason = 'Unattended sending is off; the user turns it on with apply unattended on --accept-risk.';
     } else if (job.source === 'linkedin') {
@@ -529,6 +568,8 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
       unattendedReason = 'cv-apply sends unattended only to Greenhouse and Lever forms it has read with apply questions.';
     } else if (unknownBlocks.length > 0) {
       unattendedReason = `The form has questions cv-apply can only see on screen (${unknownBlocks.map((entry) => entry?.label || 'unnamed').join(', ').slice(0, 300)}); apply to this job with the user.`;
+    } else if (declined.length > 0) {
+      unattendedReason = `${declined.length === 1 ? 'A required diversity (EEO) question on this form has' : `${declined.length} required diversity (EEO) questions on this form have`} no saved answer (${draftLabels(declined)}); cv-apply picks the form's decline option only when the user sends, so save the user's own answers, such as "I don't wish to answer" for every job, or apply to this job with the user.`;
     } else if (allowSameCompany) {
       unattendedReason = 'Applying to the same company again within 30 days needs the user\'s send; prepare it without --unattended.';
     } else if (overlap === null || overlap < UNATTENDED_MATCH_PERCENT) {

@@ -247,6 +247,45 @@ test('E2: parseGreenhouseForm reads location questions as one location field and
   assert.equal(labels.includes('Latitude'), false);
 });
 
+const greenhouseDemographicFixture = readFileSync(new URL('./fixtures/greenhouse-demographic.json', import.meta.url), 'utf8');
+
+test('E3: parseGreenhouseForm reads Greenhouse demographic questions as EEO fields and plans their consent checkbox', () => {
+  const parsed = parseGreenhouseForm(greenhouseDemographicFixture);
+  const demographic = parsed.fields.filter((f) => f.block === 'eeoc');
+  assert.deepEqual(demographic.map((f) => [f.fieldKey, f.label, f.required, f.kind]), [
+    ['4033064002', 'Gender', true, 'single-choice'],
+    ['4033065002', 'Race and Ethnicity', true, 'single-choice'],
+    ['4033066002', 'Veteran Status', true, 'single-choice'],
+    ['4033067002', 'Disability Status', true, 'single-choice'],
+    ['4033068002', 'Gender Identity (optional)', false, 'single-choice'],
+    ['4033069002', 'Race or Ethnicity (optional)', false, 'multi-choice'],
+    ['4033070002', 'I consider myself a member of the LGBTQ+ community. (optional)', false, 'single-choice'],
+  ]);
+  assert.deepEqual(demographic[0].options, ['Male', 'Female', "I don't wish to answer"]);
+  for (const field of demographic) assert.equal(classifyField(field).category, 'eeo');
+  const consent = parsed.fields.find((f) => f.fieldKey === 'gdpr_demographic_data_consent_given');
+  assert.equal(consent.label, 'By checking this box, I consent to Discord collecting, storing, and processing my responses to the demographic data surveys above.');
+  assert.equal(consent.kind, 'checkbox');
+  assert.equal(consent.required, true);
+  assert.deepEqual(consent.options, []);
+  assert.equal(consent.block, null);
+  assert.equal(classifyField(consent).category, 'legal');
+  assert.deepEqual(classifyField(consent).scopes, ['never']);
+  assert.equal(parsed.onScreenOnly.some((entry) => entry.label === 'Voluntary Self Identification'), false);
+  assert.equal(classifyField({ label: 'I consider myself a member of the LGBTQ+ community.', kind: 'single-choice' }).category, 'eeo');
+
+  const doc = JSON.parse(greenhouseDemographicFixture);
+  doc.data_compliance = [];
+  assert.equal(parseGreenhouseForm(JSON.stringify(doc)).fields.some((f) => f.fieldKey === 'gdpr_demographic_data_consent_given'), false);
+  doc.demographic_questions.questions[0].id = null;
+  doc.demographic_questions.questions[1].type = 'free_form';
+  const odd = parseGreenhouseForm(JSON.stringify(doc));
+  assert.deepEqual(
+    odd.onScreenOnly.filter((entry) => entry.label === 'Gender' || entry.label === 'Race and Ethnicity').map((entry) => [entry.fieldKey, entry.reason]),
+    [[null, 'has no question id'], ['4033065002', 'has an input type cv-apply does not read']],
+  );
+});
+
 test('F: parseLeverForm maps standard, urls, cards and skips unsafe shapes', () => {
   const parsed = parseLeverForm(leverFixture);
   assert.deepEqual(
