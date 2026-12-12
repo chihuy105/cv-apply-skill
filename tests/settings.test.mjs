@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import {
   COMPANY_APPLY_NOTICE,
   EXPERIENCE_LEVELS,
+  MIN_AGENT_BROWSER,
   SENIORITY_CUT_YEARS,
   UNATTENDED_AI_ANSWERS_NOTICE,
   UNATTENDED_NOTICE,
@@ -41,7 +42,7 @@ import {
   useAutoPdf,
   useOwnPdf,
 } from '../scripts/lib/settings.mjs';
-import { UserError, defaultDocument, initHome, readDocument } from '../scripts/lib/store.mjs';
+import { UserError, browserSessions, defaultDocument, initHome, readDocument } from '../scripts/lib/store.mjs';
 
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
 
@@ -307,6 +308,7 @@ test('buildStatus computes missing checklist items and readiness', () => {
   assert.deepEqual(initial.missing, ['connector', 'agent-browser', 'linkedin-sign-in', 'search-profiles']);
   assert.deepEqual(initial.verifyEachRun, ['connector', 'linkedin-session']);
   assert.equal(initial.browser.profileDir, join(home, 'browser-profile'));
+  assert.equal(initial.browser.session, browserSessions(home).linkedin);
 
   recordConnector(config, '2', '2026-11-30T00:00:00.000Z');
   markSignedIn(config, '0.30.0', '2026-11-30T00:00:00.000Z');
@@ -348,6 +350,18 @@ test('buildStatus computes missing checklist items and readiness', () => {
     fileExists: () => false,
   });
   assert.equal(Object.hasOwn(legacyStatus, 'scoring'), false);
+});
+
+test('status keeps an upgraded LinkedIn sign-in and derives the session name instead of the stored one', () => {
+  const home = '/tmp/cv-apply-legacy-home';
+  const config = defaultDocument('config');
+  config.browser = { session: 'cv-apply', profileDir: 'browser-profile', signedInAt: '2026-11-30T00:00:00.000Z', agentBrowserVersion: MIN_AGENT_BROWSER };
+  const status = buildStatus({ home, config, profiles: defaultDocument('profiles'), agentBrowserVersion: MIN_AGENT_BROWSER, browserProfileExists: true, fileExists: () => false });
+  assert.equal(status.missing.includes('linkedin-sign-in'), false);
+  assert.equal(status.browser.session, browserSessions(home).linkedin);
+  assert.notEqual(status.browser.session, 'cv-apply');
+  assert.equal(status.browser.profileDir, join(home, 'browser-profile'));
+  assert.equal(status.browser.signedInAt, '2026-11-30T00:00:00.000Z');
 });
 
 test('buildStatus on the Claude in Chrome path needs no agent-browser or dedicated profile', () => {

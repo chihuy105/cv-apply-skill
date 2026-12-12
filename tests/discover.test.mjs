@@ -10,7 +10,7 @@ import { classifyLinkedInPage } from '../scripts/lib/linkedin-guard.mjs';
 import { buildSearchUrl } from '../scripts/lib/search-url.mjs';
 import { MIN_AGENT_BROWSER, addBoard, upsertProfile } from '../scripts/lib/settings.mjs';
 import { identityKeys } from '../scripts/lib/apply.mjs';
-import { UserError, initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
+import { UserError, browserSessions, initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
 
 const fixture = readFileSync(new URL('./fixtures/linkedin-search-cards.html', import.meta.url), 'utf8');
 const liveFixture = readFileSync(new URL('./fixtures/linkedin-search-results-live.html', import.meta.url), 'utf8');
@@ -227,15 +227,20 @@ function linkedinCard(id, title = 'Senior Flutter Engineer') {
 test('discover skips reposts, keeps them as alternates and closes unseen new jobs after a complete run', async (t) => {
   const home = setupHome(t, { withLeader: false });
   seedJobs(home);
+  updateDocument(home, 'config', (config) => {
+    config.browser.session = 'cv-apply';
+  });
+  const browser = makeFakeBrowser();
   const { summary, exitCode } = await discover({
     home,
     agentBrowserVersion: MIN_AGENT_BROWSER,
-    browserFactory: makeFakeBrowser().factory,
+    browserFactory: browser.factory,
     sleep: async () => {},
     random: () => 0.5,
     clock: () => new Date(FIXED_TIME),
   });
   assert.equal(exitCode, 0);
+  assert.equal(browser.calls.find((call) => call.method === 'create').options.session, browserSessions(home).linkedin);
   assert.equal(summary.totals.pages, 2);
   assert.equal(summary.totals.reposts, 4);
   assert.equal(summary.totals.new, 2);

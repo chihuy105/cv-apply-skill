@@ -41,7 +41,7 @@ A change that breaks a format raises the version and ships a migration.
   "boards": [],
   "sources": {},
   "connector": { "verifiedAt": null, "cvCount": null },
-  "browser": { "session": "cv-apply", "profileDir": "browser-profile", "signedInAt": null, "agentBrowserVersion": null },
+  "browser": { "profileDir": "browser-profile", "signedInAt": null, "agentBrowserVersion": null },
   "apply": { "sources": {}, "linkedinApplyRiskAcceptedAt": null, "linkedinOff": null },
   "applicant": null
 }
@@ -53,7 +53,7 @@ A change that breaks a format raises the version and ships a migration.
 - `boards`: company job boards discovery reads after LinkedIn, each `{ "source": "greenhouse", "board": "acme", "company": "Acme", "addedAt": "<time>" }` with `source` one of `greenhouse`, `lever` or `ashby`; `board` is the company part of the board's link, in lower case for Greenhouse and Ashby and as the link writes it for Lever, whose board names are case-sensitive; `company` is the name the user gave, used on every job from that board. A Lever board on `jobs.eu.lever.co` also has `"region": "eu"`; no `region` means Lever's US job boards. At most 30. A file written before this field existed reads a missing `boards` as empty.
 - `sources`: opt-in Vietnamese job sources, with enabled entries such as `{ "itviec": { "enabledAt": "<time>" } }`; a missing key means that source is off.
 - `connector`: the last successful `list_cvs` call and how many CVs it returned.
-- `browser`: the agent-browser session name, the profile folder relative to the data folder, and when the session last passed the guard twice.
+- `browser`: the profile folder relative to the data folder, and when the session last passed the guard twice. The agent-browser session names are not stored: cv-apply derives them from the data folder's path (`cv-apply-<id>` for the LinkedIn, ITviec and TopDev window, `cv-apply-form-<id>` for application forms), so each data folder has its own windows, and `status` prints the first as `browser.session`. A `session` left in a file written by an older version is ignored.
 - `linkedinDetail`: `{ "perRun": <n> }`, written by `detail set`: how many new LinkedIn jobs' own pages one discovery run may open to save their descriptions (`discover` on the agent-browser path, `discover detail plan` on the Claude in Chrome path), 0 to 25; missing means 10, and a hand-edited number outside 0 to 25 is read as the nearer of the two.
 - `apply.sources`: job sites applying is on for, such as `{ "greenhouse": { "enabledAt": "<time>" } }`, set by `apply on` and removed by `apply off`; keys are `greenhouse`, `lever`, `ashby` and `linkedin`, a missing key means off, and every site is off by default.
 - `apply.linkedinApplyRiskAcceptedAt` and `apply.linkedinOff`: written by `apply on linkedin --accept-risk` and by a LinkedIn verification, restriction or automation warning (`{ "reason", "at" }`, which also switches LinkedIn off). cv-apply has no LinkedIn apply flow, and the skill never turns LinkedIn applying on.

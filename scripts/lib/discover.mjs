@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { DISCOVER_LOCK_DIR, UserError, assertNoApplyLock, discoverLockLive, readDocument, updateDocument, withLock } from './store.mjs';
+import { DISCOVER_LOCK_DIR, UserError, assertNoApplyLock, browserSessions, discoverLockLive, readDocument, updateDocument, withLock } from './store.mjs';
 import { MIN_AGENT_BROWSER, compareVersions, linkedinDetailLimit, listBoards, listSources } from './settings.mjs';
 import { classifyLinkedInPage, hasSessionCookie } from './linkedin-guard.mjs';
 import { MAX_PAGES, PAGE_SIZE, buildSearchUrls } from './search-url.mjs';
@@ -85,6 +85,7 @@ export function readString(data, key) {
 }
 
 export function createAgentBrowserCall({ bin = 'agent-browser', session, profileDir, headed = false, quiet: quietSession = false, timeouts = {}, spawn = spawnSync }) {
+  if (typeof session !== 'string' || !session.trim()) throw new Error('An agent-browser session name is required.');
   const limits = { ...DEFAULT_TIMEOUTS, ...timeouts };
   const launch = ['--profile', profileDir, ...(headed ? ['--headed'] : []), '--no-webmcp'];
   function call(name, args, { input, timeout = limits.other, quiet = quietSession } = {}) {
@@ -604,7 +605,7 @@ export async function discover({
   return withRunLock(home, async () => {
     const summary = newRunSummary({ startedAt: clock().toISOString(), pages: pageCount, headed, profileIds: selected.map((profile) => profile.id), browser: 'agent-browser' });
     const runBrowser = wantLinkedIn || (activeVnSources.length > 0 && browserReady);
-    const browser = runBrowser ? browserFactory({ session: config.browser.session, profileDir: join(home, config.browser.profileDir), headed }) : null;
+    const browser = runBrowser ? browserFactory({ session: browserSessions(home).linkedin, profileDir: join(home, config.browser.profileDir), headed }) : null;
     const detailLimit = wantLinkedIn ? linkedinDetailLimit(config) : 0;
     summary.descriptions.jobPages.limit = detailLimit;
     let linkedinStatus = null;

@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { FILES, UserError, assertNoApplyLock, initHome, readApplyLock, readDocument, readOptionalDocument, resolveHome, updateDocument } from './lib/store.mjs';
+import { FILES, UserError, assertNoApplyLock, browserSessions, initHome, readApplyLock, readDocument, readOptionalDocument, resolveHome, updateDocument } from './lib/store.mjs';
 import {
   BROWSER_PATHS,
   addBoard,
@@ -647,7 +647,7 @@ async function run(argv) {
       }
       if (sub === 'check' && rest.length === 1) {
         const config = readDocument(home, 'config');
-        const browser = createAgentBrowser({ bin: process.env.CV_APPLY_AGENT_BROWSER || 'agent-browser', session: config.browser.session, profileDir: join(home, config.browser.profileDir), headed: true });
+        const browser = createAgentBrowser({ bin: process.env.CV_APPLY_AGENT_BROWSER || 'agent-browser', session: browserSessions(home).linkedin, profileDir: join(home, config.browser.profileDir), headed: true });
         if (values.done) {
           const result = await withRunLock(home, () => finishCheckWindow({ source: rest[0], browser }));
           print(result);

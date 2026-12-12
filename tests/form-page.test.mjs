@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
-import { FORM_PROFILE_DIR, FORM_SESSION, FORM_UPLOAD_DIR, READ_SCRIPT, createFormBrowser, guardScript } from '../scripts/lib/form-browser.mjs';
+import { FORM_PROFILE_DIR, FORM_UPLOAD_DIR, READ_SCRIPT, createFormBrowser, guardScript } from '../scripts/lib/form-browser.mjs';
 import {
   FormStop,
   SENSITIVE_TEXT,
@@ -30,7 +30,7 @@ import {
 } from '../scripts/lib/form-page.mjs';
 import { parseAshbyForm } from '../scripts/lib/forms.mjs';
 import { questionIdFor } from '../scripts/lib/questions.mjs';
-import { UserError } from '../scripts/lib/store.mjs';
+import { UserError, browserSessions } from '../scripts/lib/store.mjs';
 
 const greenhouseFixture = readFileSync(new URL('./fixtures/greenhouse-form.html', import.meta.url), 'utf8');
 const leverFixture = readFileSync(new URL('./fixtures/lever-form.html', import.meta.url), 'utf8');
@@ -488,7 +488,7 @@ process.stdout.write(JSON.stringify({ success: true, data: { ok: true } }) + '\\
   );
 
   const logs = readFileSync(logPath, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
-  const expectedPrefix = ['--session', FORM_SESSION, '--json', '--profile', profileDir, '--headed', '--no-webmcp'];
+  const expectedPrefix = ['--session', browserSessions(home).form, '--json', '--profile', profileDir, '--headed', '--no-webmcp'];
   for (const entry of logs) {
     assert.deepEqual(entry.argv.slice(0, expectedPrefix.length), expectedPrefix);
   }
@@ -800,7 +800,7 @@ process.stdout.write(JSON.stringify({ success: true, data: { ok: true } }) + '\\
 
   const page = formPage({ source: 'greenhouse', sourceId: '8955474002', board: 'gitlab' });
   const profileDir = join(home, FORM_PROFILE_DIR);
-  const expectedPrefix = ['--session', FORM_SESSION, '--json', '--profile', profileDir, '--headed', '--no-webmcp'];
+  const expectedPrefix = ['--session', browserSessions(home).form, '--json', '--profile', profileDir, '--headed', '--no-webmcp'];
   const browser = createFormBrowser({ bin: binPath, home, page });
 
   writeFileSync(statePath, JSON.stringify({
@@ -1012,6 +1012,36 @@ test('createFormBrowser moves a control out from under the Lever cookie banner o
     (err) => err instanceof FormStop && err.kind === 'covered',
   );
   assert.equal(browser.wasClicked(), false);
+});
+
+test('two data folders open application forms in their own agent-browser windows', { skip: hasAgentBrowser ? false : 'agent-browser is not installed' }, (t) => {
+  const pageDir = mkdtempSync(join(tmpdir(), 'cv-apply-side-page-'));
+  const windows = ['a', 'b'].map((name) => {
+    const home = mkdtempSync(join(tmpdir(), `cv-apply-side-${name}-`));
+    const pagePath = join(pageDir, `apply-${name}.html`);
+    writeFileSync(pagePath, `<!doctype html><html><head><title>Form ${name}</title></head><body><form id="application-form"><input id="name" name="name"></form></body></html>`);
+    const url = pathToFileURL(pagePath).href;
+    const page = { source: 'lever', url, check: () => null, checkSubmitted: () => null, resumeSelector: '#resume', submitSelector: '#submit' };
+    return { home, url, browser: createFormBrowser({ home, page, headed: false }) };
+  });
+  t.after(() => {
+    for (const { home, browser } of windows) {
+      try {
+        browser.close();
+      } catch {
+      }
+      rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+    rmSync(pageDir, { recursive: true, force: true });
+  });
+  assert.notEqual(browserSessions(windows[0].home).form, browserSessions(windows[1].home).form);
+  for (const { browser } of windows) {
+    browser.resetProfile();
+    browser.open();
+  }
+  for (const { url, browser } of windows) {
+    assert.equal(browser.url(), url);
+  }
 });
 
 test('READ_SCRIPT reads saved Ashby form in real agent-browser and parseAshbyForm classifies every entry', { skip: hasAgentBrowser ? false : 'agent-browser is not installed' }, async (t) => {
@@ -1460,7 +1490,7 @@ process.stdout.write(JSON.stringify({ success: true, data: { ok: true } }) + '\\
   writeFileSync(binPath, fakeScript, { mode: 0o755 });
   chmodSync(binPath, 0o755);
 
-  const expectedPrefix = ['--session', FORM_SESSION, '--json', '--profile', join(home, FORM_PROFILE_DIR), '--headed', '--no-webmcp'];
+  const expectedPrefix = ['--session', browserSessions(home).form, '--json', '--profile', join(home, FORM_PROFILE_DIR), '--headed', '--no-webmcp'];
   const browser = createFormBrowser({ bin: binPath, home, page: ashbyPage });
 
   browser.checkSubmit();
