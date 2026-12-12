@@ -38,6 +38,7 @@ const ashbyFixture = readFileSync(new URL('./fixtures/ashby-form.html', import.m
 const greenhouseConfirmationFixture = readFileSync(new URL('./fixtures/greenhouse-confirmation.html', import.meta.url), 'utf8');
 const leverThanksFixture = readFileSync(new URL('./fixtures/lever-thanks.html', import.meta.url), 'utf8');
 const greenhouseLocationRead = JSON.parse(readFileSync(new URL('./fixtures/greenhouse-location-read.json', import.meta.url), 'utf8'));
+const greenhouseCheckboxRead = JSON.parse(readFileSync(new URL('./fixtures/greenhouse-checkbox-read.json', import.meta.url), 'utf8'));
 const probe = spawnSync('agent-browser', ['--version'], { encoding: 'utf8' });
 const hasAgentBrowser = !probe.error && probe.status === 0;
 const execFileAsync = promisify(execFile);
@@ -307,6 +308,43 @@ test('a saved Greenhouse page read maps the location field to its candidate-loca
   assert.deepEqual(unplannedControls(snapshot, 'greenhouse', known), []);
   const withoutLocation = new Set([...known].filter((key) => key !== 'location'));
   assert.equal(unplannedControls(snapshot, 'greenhouse', withoutLocation).some((entry) => entry.key === 'candidate-location'), true);
+});
+
+test('a saved Greenhouse page read maps a checkbox-list question to its checkboxes by name and label', () => {
+  const snapshot = validateSnapshot(structuredClone(greenhouseCheckboxRead));
+  const key = 'question_38697187002[]';
+  const labels = ['TikTok', 'Meta / Instagram / Facebook', 'WhatNot', 'YouTube', 'Other', 'None'];
+  const controls = controlsFor(snapshot, 'greenhouse', key);
+  assert.deepEqual(controls.map((control) => control.label), labels);
+  assert.equal(controls.every((control) => control.type === 'checkbox' && control.id.startsWith(`${key}_`)), true);
+
+  const field = { fieldKey: key, label: 'Do you have experience in the Creator Economy beyond Twitch?', kind: 'multi-choice', origin: 'question-bank', value: ['None'] };
+  const empty = readField(field, controls, { snapshot, options: labels, source: 'greenhouse' });
+  assert.deepEqual(empty, { present: true, onScreen: [] });
+  assert.match(compareField(field, empty), /shows \[\] but the plan says \["None"\]/);
+
+  const checked = validateSnapshot(structuredClone(greenhouseCheckboxRead));
+  checked.controls.find((control) => control.name === key && control.label === 'None').checked = true;
+  const read = readField(field, controlsFor(checked, 'greenhouse', key), { snapshot: checked, options: labels, source: 'greenhouse' });
+  assert.deepEqual(read, { present: true, onScreen: ['None'] });
+  assert.equal(compareField(field, read), null);
+
+  const group = (known) => unplannedControls(snapshot, 'greenhouse', known).filter((entry) => entry.key.startsWith('question_38697187002')).map(({ key: entryKey, kind, options, required, empty: isEmpty }) => ({ key: entryKey, kind, options, required, empty: isEmpty }));
+  assert.deepEqual(group(new Set([key])), []);
+  assert.deepEqual(group(new Set()), [{ key, kind: 'multi-choice', options: labels, required: true, empty: true }]);
+});
+
+test('an unplanned Greenhouse consent checkbox is grouped by name with no options and stays known by its id', () => {
+  const label = `By checking this box, I consent to ${'the collection of my answers '.repeat(10)}`.trim();
+  const snapshot = emptySnapshot({ controls: [{ tag: 'input', type: 'checkbox', id: 'gdpr_demographic_data_consent_given_1', name: 'gdpr_demographic_data_consent_given', label, required: true, visible: true, value: '1', checked: false }] });
+  const entries = unplannedControls(snapshot, 'greenhouse', new Set());
+  assert.deepEqual(entries.map(({ key, kind, options, required }) => ({ key, kind, options, required })), [{ key: 'gdpr_demographic_data_consent_given', kind: 'checkbox', options: [], required: true }]);
+  const revealed = revealedField(entries[0]);
+  assert.equal(revealed.fieldKey, 'gdpr_demographic_data_consent_given');
+  assert.equal(revealed.kind, 'checkbox');
+  assert.deepEqual(revealed.options, []);
+  assert.deepEqual(unplannedControls(snapshot, 'greenhouse', new Set(['gdpr_demographic_data_consent_given_1'])), []);
+  assert.deepEqual(unplannedControls(snapshot, 'greenhouse', new Set(['gdpr_demographic_data_consent_given'])), []);
 });
 
 test('unplannedControls and revealedField filter, group and validate discovered fields', () => {
