@@ -48,6 +48,7 @@ import { DEFAULT_MAX_WRITES, recordSync, syncAnswers, unbindSync } from './lib/a
 import { generatePdf, readGeneratedPdf } from './lib/pdf.mjs';
 import { openSignInLink, parseSignInLink } from './lib/sign-in-link.mjs';
 import { addLocalCv, listLocalCvs, readLocalCv, removeLocalCv, showLocalCv } from './lib/local-cv.mjs';
+import { planCvDeletion, recordDeletedCvs } from './lib/cv-delete.mjs';
 import { checkCvForSampleContent } from './lib/sample-content.mjs';
 
 const USAGE = `Usage: cv-apply <command>
@@ -104,6 +105,8 @@ const USAGE = `Usage: cv-apply <command>
   cv local show <cvId>
   cv local list
   cv local remove <cvId>
+  cv delete plan              (the list_cvs result, every list_job_applications page and the cvIds to remove as JSON on stdin; writes nothing)
+  cv delete record            (the cvIds delete_cv deleted as JSON on stdin; deletes their generated PDFs)
   cap set <n> [--accept-risk]
   profile upsert              (one profile as JSON on stdin)
   profile from-url            (one LinkedIn job search URL on stdin)
@@ -486,6 +489,14 @@ async function run(argv) {
       }
       if (sub === 'check' && rest.length === 0) {
         print(checkCvForSampleContent(parseJson(readStdin(), 'The cv check input')));
+        return 0;
+      }
+      if (sub === 'delete' && rest.length === 1 && rest[0] === 'plan') {
+        print(planCvDeletion(home, parseJson(readStdin(), 'The cv delete plan input')));
+        return 0;
+      }
+      if (sub === 'delete' && rest.length === 1 && rest[0] === 'record') {
+        print(recordDeletedCvs(home, parseJson(readStdin(), 'The cv delete record input')));
         return 0;
       }
       if (sub === 'local') {
