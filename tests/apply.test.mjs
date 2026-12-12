@@ -375,6 +375,7 @@ test('prepareApply evaluates each gate failing on its own', (t) => {
         title: 'Backend Engineer',
         company: 'LinkedIn Co',
         location: 'Remote',
+        easyApply: true,
         status: 'potential',
         selectedProfileId: profileId,
         descriptionSha256: null,
@@ -514,6 +515,7 @@ test('prepareApply evaluates each gate failing on its own', (t) => {
         title: 'Backend Engineer (Python)',
         company: 'Different Name Corp',
         location: 'Remote, Canada',
+        easyApply: true,
         status: 'potential',
         selectedProfileId: profileId,
         descriptionSha256: null,
@@ -536,7 +538,10 @@ test('prepareApply evaluates each gate failing on its own', (t) => {
     updateDocument(home, 'applications', (doc) => {
       doc.applications = [];
     });
-    updateDocument(home, 'config', (config) => enableApply(config, 'linkedin', true, NOW));
+    updateDocument(home, 'config', (config) => {
+      enableApply(config, 'linkedin', true, NOW);
+      config.browser.signedInAt = NOW;
+    });
     updateDocument(home, 'pending', (doc) => {
       doc.pending.push({
         jobId,
@@ -1408,4 +1413,102 @@ test('the pdf gate refuses a CV PDF that still holds CVBuilderKit example conten
       (err) => err instanceof UserError && /example content/.test(err.message),
     );
   }
+});
+
+test('prepareApply plans LinkedIn Easy Apply fields, saved form questions, and LinkedIn-specific gates', (t) => {
+  const { home, jobId: ghJobId, profileId, cvId } = setupReadyHome(t);
+  const liJobId = 'linkedin:4000000001';
+  updateDocument(home, 'config', (config) => {
+    enableApply(config, 'linkedin', true, NOW);
+    config.browser.signedInAt = NOW;
+  });
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[liJobId] = {
+      id: liJobId,
+      source: 'linkedin',
+      sourceId: '4000000001',
+      url: 'https://www.linkedin.com/jobs/view/4000000001/',
+      title: 'Backend Engineer (Python)',
+      company: 'LinkedIn Easy Co',
+      location: 'Remote, Canada',
+      easyApply: true,
+      status: 'potential',
+      selectedProfileId: profileId,
+      descriptionSha256: null,
+      alternates: [],
+      cvDecision: { action: 'use', cvId, profileId, overlapPercent: 80, jobTitle: 'Backend Engineer (Python)', descriptionSha256: null, decidedAt: NOW },
+    };
+  });
+
+  const initial = prepareApply(home, liJobId, { now: NOW, timeZone: TZ });
+  assert.equal(initial.ready, true);
+  assert.equal(initial.form.known, false);
+  assert.equal(initial.form.onScreen, true);
+  assert.deepEqual(
+    initial.fields.map((f) => f.fieldKey),
+    ['resume', 'linkedin-email', 'linkedin-phone'],
+  );
+
+  saveForm(home, liJobId, {
+    source: 'linkedin',
+    formUrl: 'https://www.linkedin.com/jobs/view/4000000001/',
+    readFrom: 'https://www.linkedin.com/jobs/view/4000000001/',
+    fetchedAt: NOW,
+    fields: [
+      {
+        fieldKey: 'li-32963561420',
+        label: 'How many years of work experience do you have with React.js?',
+        description: '',
+        required: true,
+        kind: 'text',
+        multiline: false,
+        options: [],
+        block: null,
+        questionId: 'q-react-years',
+        revealed: true,
+      },
+    ],
+    standard: [],
+    onScreenOnly: [],
+  });
+  answerQuestion(home, { jobId: liJobId, questionId: 'q-react-years', value: '6', scope: 'global' }, { now: NOW });
+
+  const withForm = prepareApply(home, liJobId, { now: NOW, timeZone: TZ });
+  assert.equal(withForm.ready, true);
+  assert.equal(withForm.form.known, true);
+  const reactField = withForm.fields.find((f) => f.fieldKey === 'li-32963561420');
+  assert.ok(reactField);
+  assert.equal(reactField.origin, 'question-bank');
+  assert.equal(reactField.value, 6);
+
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[liJobId].easyApply = false;
+  });
+  const notEasy = prepareApply(home, liJobId, { now: NOW, timeZone: TZ });
+  assert.equal(notEasy.ready, false);
+  assert.deepEqual(notEasy.gates.filter((g) => !g.ok).map((g) => g.gate), ['form']);
+
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[liJobId].easyApply = true;
+  });
+  updateDocument(home, 'config', (config) => {
+    config.browser.signedInAt = null;
+  });
+  const notSignedIn = prepareApply(home, liJobId, { now: NOW, timeZone: TZ });
+  assert.equal(notSignedIn.ready, false);
+  assert.deepEqual(notSignedIn.gates.filter((g) => !g.ok).map((g) => g.gate), ['source']);
+
+  updateDocument(home, 'config', (config) => {
+    config.browser.signedInAt = NOW;
+  });
+  const twoMbPdf = Buffer.concat([PDF_BYTES, Buffer.alloc(2 * 1024 * 1024 - PDF_BYTES.length, 0x20)]);
+  writeFileSync(join(home, `pdfs/${profileId}.pdf`), twoMbPdf, { mode: 0o600 });
+
+  const tooBigLi = prepareApply(home, liJobId, { now: NOW, timeZone: TZ });
+  assert.equal(tooBigLi.ready, false);
+  assert.deepEqual(tooBigLi.gates.filter((g) => !g.ok).map((g) => g.gate), ['pdf']);
+  assert.match(gateOf(tooBigLi, 'pdf').reason, /under 2 MB/);
+
+  const ghOk = prepareApply(home, ghJobId, { now: NOW, timeZone: TZ });
+  assert.equal(gateOf(ghOk, 'pdf').ok, true);
 });

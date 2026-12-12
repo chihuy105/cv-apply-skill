@@ -6,13 +6,14 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { beginSubmit, issueToken, listPending, prepareApply } from '../scripts/lib/apply.mjs';
-import { closeFormWindow, fillApply, questionsApply, resultApply, reviewApply, sendApply } from '../scripts/lib/apply-run.mjs';
+import { closeApplyWindow, closeFormWindow, fillApply, questionsApply, resultApply, reviewApply, sendApply } from '../scripts/lib/apply-run.mjs';
 import { FORM_PROFILE_DIR, FORM_UPLOAD_DIR } from '../scripts/lib/form-browser.mjs';
 import { FormStop, validateSnapshot } from '../scripts/lib/form-page.mjs';
 import { parseAshbyForm, parseGreenhouseForm, parseLeverForm } from '../scripts/lib/forms.mjs';
+import { LINKEDIN_SEND_LATER, parseLinkedInRead } from '../scripts/lib/linkedin-apply.mjs';
 import { answerQuestion, forgetQuestion, loadForm, saveForm } from '../scripts/lib/questions.mjs';
 import { disableApply, disableUnattended, enableApply, enableUnattended, setApplicant, upsertProfile } from '../scripts/lib/settings.mjs';
-import { UserError, acquireApplyLock, initHome, readApplyLock, readDocument, readOptionalDocument, updateDocument } from '../scripts/lib/store.mjs';
+import { UserError, acquireApplyLock, browserSessions, initHome, readApplyLock, readDocument, readOptionalDocument, updateDocument } from '../scripts/lib/store.mjs';
 
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
 const greenhouseRaw = readFileSync(new URL('./fixtures/greenhouse-questions.json', import.meta.url), 'utf8');
@@ -20,7 +21,8 @@ const leverHtml = readFileSync(new URL('./fixtures/lever-apply.html', import.met
 const NOW = '2026-12-01T10:00:00.000Z';
 const TZ = 'Asia/Ho_Chi_Minh';
 const PDF_BYTES = Buffer.from('%PDF-1.4\n1 0 obj << /Type /Pages /Count 1 /Kids [2 0 R] >> endobj\n2 0 obj << /Type /Page >> endobj\n%%EOF\n', 'latin1');
-const FAST_LIMITS = { formReadyMs: 50, resumeMs: { greenhouse: 50, lever: 50, ashby: 50 }, pollMs: 1, settleMs: 1, suggestMs: 5, passes: 3, confirmMs: 5, resultMs: 5, strikes: 3 };
+const FAST_LIMITS = { formReadyMs: 50, resumeMs: { greenhouse: 50, lever: 50, ashby: 50, linkedin: 50 }, pollMs: 1, settleMs: 1, suggestMs: 5, passes: 3, confirmMs: 5, resultMs: 5, strikes: 3, linkedinPages: 10 };
+const linkedinEasyApplyRaw = readFileSync(new URL('./fixtures/linkedin-easy-apply.html', import.meta.url), 'utf8');
 
 function makeHome(t) {
   const dir = mkdtempSync(join(tmpdir(), 'cv-apply-run-'));
@@ -2586,4 +2588,462 @@ test('apply prepare --unattended refuses an Ashby job', (t) => {
   const gate = plan.gates.find((g) => g.gate === 'unattended');
   assert.equal(gate?.ok, false);
   assert.match(gate?.reason, /only after the user types send/);
+});
+
+function splitLinkedInStates(raw) {
+  const parts = raw.split(/<!-- state: (\w+) -->/);
+  const out = {};
+  for (let i = 1; i < parts.length; i += 2) {
+    out[parts[i]] = parts[i + 1].trim();
+  }
+  return out;
+}
+
+const linkedinStates = splitLinkedInStates(linkedinEasyApplyRaw);
+
+function tagLinkedInRefs(html) {
+  let n = 0;
+  const refs = [];
+  const tagged = html.replace(/<(input|select|textarea|button|a)(\s[^>]*?)?>/gi, (full, tagName, attrPart = '') => {
+    if (tagName.toLowerCase() === 'a' && !/\bhref\s*=/.test(attrPart)) return full;
+    n += 1;
+    const ref = String(n);
+    const attrs = {};
+    for (const m of attrPart.matchAll(/([a-zA-Z0-9:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g)) {
+      attrs[m[1].toLowerCase()] = m[2] ?? m[3] ?? m[4] ?? '';
+    }
+    const textMatch = new RegExp(`^<${tagName}[^>]*>([\\s\\S]*?)</${tagName}>`, 'i').exec(html.slice(html.indexOf(full)));
+    const innerText = textMatch ? textMatch[1].replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim() : '';
+    refs.push({ ref, tag: tagName.toLowerCase(), id: attrs.id ?? '', name: attrs.name ?? '', attrs, innerText });
+    return `<${tagName}${attrPart} data-cv-apply-ref="${ref}">`;
+  });
+  return { html: tagged, refs };
+}
+
+function setupLinkedIn(t, { email = 'alex@example.com', phone = '+84 123 456 789' } = {}) {
+  const home = makeHome(t);
+  const jobId = 'linkedin:4000000001';
+  const profileId = 'backend';
+  const cvId = 'cv-backend-1';
+  const profileDir = join(home, 'browser-profile');
+  mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(profileDir, 'Cookies'), 'li-cookie');
+
+  updateDocument(home, 'profiles', (doc) => {
+    const profile = upsertProfile(
+      doc,
+      {
+        id: profileId,
+        name: 'Backend',
+        description: 'Backend Python roles',
+        cvId,
+        cvTitle: 'Backend CV',
+        search: { keywords: ['Python'], locations: ['Testland'], workTypes: ['remote'], seniority: ['mid-senior'], postedWithin: 'week' },
+      },
+      NOW,
+    );
+    writeFileSync(join(home, `pdfs/${profileId}.pdf`), PDF_BYTES, { mode: 0o600 });
+    profile.pdf = { autoGenerate: false, ownPdf: `pdfs/${profileId}.pdf` };
+  });
+
+  updateDocument(home, 'config', (config) => {
+    setApplicant(
+      config,
+      {
+        firstName: 'Alex',
+        lastName: 'Example',
+        email,
+        phone,
+        location: 'Testland',
+        currentCompany: 'Example Corp',
+        links: [],
+        cvId,
+      },
+      { confirmed: true, now: NOW },
+    );
+    enableApply(config, 'linkedin', true, NOW);
+    config.autoSubmit.dailyCap = 3;
+    config.browser.profileDir = 'browser-profile';
+    config.browser.signedInAt = NOW;
+  });
+
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[jobId] = {
+      id: jobId,
+      source: 'linkedin',
+      sourceId: '4000000001',
+      url: 'https://www.linkedin.com/jobs/view/4000000001/',
+      title: 'Senior Engineer',
+      company: 'Example Labs',
+      location: 'Testland',
+      easyApply: true,
+      status: 'potential',
+      selectedProfileId: profileId,
+      descriptionSha256: null,
+      alternates: [],
+      cvDecision: { action: 'use', cvId, profileId, overlapPercent: 85, jobTitle: 'Senior Engineer', descriptionSha256: null, decidedAt: NOW },
+    };
+  });
+
+  return { home, jobId, profileDir, cookieFile: join(profileDir, 'Cookies') };
+}
+
+function createFakeLinkedInHarness(hooks = {}) {
+  const log = [];
+  let step = hooks.initialStep ?? 'job-page';
+  let uploaded = false;
+  let uploadHookInstalled = false;
+  let targets = 0;
+  let currentRefs = [];
+  const inputValues = new Map();
+  const checkedState = new Map([
+    ['_r_1a_', true],
+    ['_r_1e_', false],
+    ['_r_59_', true],
+    ['_r_5b_', false],
+    ['_r_5g_', true],
+  ]);
+  const selectedState = new Map([
+    ['_r_11_', [hooks.emailOnScreen ?? 'alex@example.com']],
+    ['_r_13_', [hooks.countryOnScreen ?? 'Vietnam (+84)']],
+  ]);
+  const order = ['contact', 'resume', 'questions', 'review'];
+
+  function buildDialogHtml(pdfName) {
+    if (step === 'job-page' || step === 'discard') return null;
+    let html = linkedinStates[step];
+    if (step === 'resume' && uploaded && pdfName) {
+      const slot = '<div id="easyApplyUploadedResumeRef" componentkey="easyApplyUploadedResumeRef"></div>';
+      const row = `<div id="easyApplyUploadedResumeRef" componentkey="easyApplyUploadedResumeRef"><div data-display-contents="true"><div><div><div role="button" tabindex="0"><p>PDF</p><p><span>${pdfName}</span></p><p>12/12/2026</p></div></div><div><div aria-label="${pdfName}"><input id="_r_uploaded_" aria-label="${pdfName}" tabindex="0" type="radio" checked="" name="radio-group-_r_16_"><label for="_r_uploaded_"></label></div></div></div></div></div>`;
+      html = html.replace(slot, row);
+      checkedState.set('_r_1a_', false);
+      checkedState.set('_r_uploaded_', true);
+    }
+    if (step === 'questions' && hooks.extraQuestionHtml) {
+      html = html.replace('</div></div></div></div></div><div><div><hr role="presentation"><footer>', `${hooks.extraQuestionHtml}</div></div></div></div></div><div><div><hr role="presentation"><footer>`);
+    }
+    if (step === 'review' && uploaded && pdfName) {
+      html = html.replace('Alex_Example_Resume.pdf', pdfName);
+    }
+    return html;
+  }
+
+  function factory(opts) {
+    const { page, pdf, session } = opts;
+    log.push({ op: 'factory', session });
+    return {
+      resetProfile() {
+        log.push({ op: 'resetProfile' });
+      },
+      removeProfile() {
+        log.push({ op: 'removeProfile' });
+      },
+      close() {
+        log.push({ op: 'close' });
+      },
+      open() {
+        log.push({ op: 'open', url: page.url });
+      },
+      pageState() {
+        log.push({ op: 'pageState' });
+        if (hooks.pageState) return hooks.pageState({ step, url: page.url });
+        return { state: 'ok', reason: 'Signed in to LinkedIn in the dedicated profile.', url: page.url };
+      },
+      read() {
+        log.push({ op: 'read', step });
+        const dialogHtml = buildDialogHtml(pdf?.name ?? null);
+        const taggedDialog = dialogHtml ? tagLinkedInRefs(dialogHtml) : { html: null, refs: [] };
+        const otherHtmls = [];
+        if (step === 'discard') otherHtmls.push(linkedinStates.discard);
+        if (hooks.otherDialogs) otherHtmls.push(...hooks.otherDialogs);
+        const taggedOthers = otherHtmls.map((h) => tagLinkedInRefs(h));
+        const allRefs = [...taggedDialog.refs, ...taggedOthers.flatMap((o) => o.refs)];
+        currentRefs = allRefs;
+        const state = allRefs.map((r) => {
+          const type = (r.attrs.type ?? (r.tag === 'input' ? 'text' : r.tag)).toLowerCase();
+          return {
+            ref: r.ref,
+            tag: r.tag,
+            type,
+            id: r.id,
+            value: inputValues.has(r.id) ? inputValues.get(r.id) : (r.tag === 'button' || r.tag === 'a' || type === 'file' ? '' : (r.attrs.value ?? '')),
+            checked: checkedState.has(r.id) ? checkedState.get(r.id) : 'checked' in r.attrs,
+            selected: selectedState.has(r.id) ? selectedState.get(r.id) : [],
+            disabled: false,
+            visible: true,
+          };
+        });
+        const raw = {
+          url: page.url,
+          title: 'Senior Engineer | LinkedIn',
+          easyApply: taggedDialog.html,
+          otherDialogs: taggedOthers.map((o) => o.html),
+          state,
+          applyButton: step === 'job-page' ? { count: 1, ref: '100' } : { count: 0, ref: '' },
+          topText: hooks.topText ?? '',
+          alerts: hooks.alerts ? hooks.alerts({ step }) : [],
+          toasts: hooks.toasts ?? [],
+          iframes: hooks.iframes ?? [],
+          sensitiveInputs: hooks.sensitiveInputs ?? 0,
+        };
+        return parseLinkedInRead(raw);
+      },
+      press(ref, action, expected = '') {
+        const refEntry = currentRefs.find((r) => r.ref === ref);
+        const text = refEntry?.innerText || refEntry?.attrs?.['aria-label'] || expected || action;
+        log.push({ op: 'press', ref, action, expected, text });
+        if (action === 'open') step = 'contact';
+        else if (action === 'advance') {
+          const idx = order.indexOf(step);
+          if (idx >= 0 && idx < order.length - 1) step = order[idx + 1];
+        } else if (action === 'upload-button') {
+          targets = hooks.uploadTargets !== undefined ? hooks.uploadTargets : (uploadHookInstalled ? 1 : 0);
+        } else if (action === 'dismiss') {
+          step = 'discard';
+        } else if (action === 'discard') {
+          step = 'job-page';
+        }
+      },
+      fill(ref, text) {
+        log.push({ op: 'fill', ref, text });
+        const refEntry = currentRefs.find((r) => r.ref === ref);
+        if (refEntry?.id) inputValues.set(refEntry.id, text);
+      },
+      select(ref, label) {
+        log.push({ op: 'select', ref, label });
+        const refEntry = currentRefs.find((r) => r.ref === ref);
+        if (refEntry?.id) selectedState.set(refEntry.id, [label]);
+      },
+      check(ref) {
+        log.push({ op: 'check', ref });
+        const refEntry = currentRefs.find((r) => r.ref === ref);
+        if (refEntry?.id) {
+          if (refEntry.name) {
+            for (const other of currentRefs) {
+              if (other.name === refEntry.name && other.id) checkedState.set(other.id, false);
+            }
+          }
+          checkedState.set(refEntry.id, true);
+        }
+      },
+      uncheck(ref) {
+        log.push({ op: 'uncheck', ref });
+        const refEntry = currentRefs.find((r) => r.ref === ref);
+        if (refEntry?.id) checkedState.set(refEntry.id, false);
+      },
+      installUploadHook() {
+        log.push({ op: 'installUploadHook' });
+        uploadHookInstalled = true;
+      },
+      uploadTargets() {
+        log.push({ op: 'uploadTargets' });
+        return targets;
+      },
+      upload() {
+        log.push({ op: 'upload' });
+        uploaded = true;
+      },
+      screenshot(path) {
+        log.push({ op: 'screenshot', path });
+        writeFileSync(path, 'png');
+      },
+      wait(ms) {
+        log.push({ op: 'wait', ms });
+      },
+      discardAndClose() {
+        log.push({ op: 'discardAndClose' });
+        step = 'job-page';
+      },
+    };
+  }
+
+  return { factory, log };
+}
+
+test('LinkedIn read walk collects questions without uploading or filling, then stops read when answered', (t) => {
+  const { home, jobId, cookieFile } = setupLinkedIn(t);
+  const plan1 = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(plan1.ready, true, JSON.stringify(plan1.gates));
+  assert.equal(plan1.form.known, false);
+
+  const harness1 = createFakeLinkedInHarness();
+  const res1 = fillApply(home, jobId, { linkedinBrowserFactory: harness1.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+  assert.equal(res1.outcome, 'stopped');
+  assert.equal(res1.kind, 'unplanned');
+  assert.equal(res1.questions.length, 3);
+  assert.equal(harness1.log.some((e) => ['upload', 'fill', 'check', 'select'].includes(e.op)), false);
+  assert.equal(harness1.log.some((e) => e.op === 'discardAndClose'), true);
+  assert.equal(readApplyLock(home, NOW), null);
+  assert.equal(existsSync(cookieFile), true);
+
+  const savedForm = loadForm(home, jobId);
+  assert.equal(savedForm.source, 'linkedin');
+  assert.equal(savedForm.fields.length, 3);
+
+  for (const [fieldKey, value] of [
+    ['li-32963561428', 'Yes'],
+    ['li-32963561420', '6'],
+    ['li-32963561412', '1'],
+  ]) {
+    const qid = savedForm.fields.find((f) => f.fieldKey === fieldKey).questionId;
+    answerQuestion(home, { jobId, questionId: qid, value, scope: 'never' }, { now: NOW });
+  }
+  rmSync(join(home, 'forms', `${jobId.replace(':', '_')}.json`));
+
+  const plan2 = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(plan2.form.known, false);
+  const harness2 = createFakeLinkedInHarness();
+  const res2 = fillApply(home, jobId, { linkedinBrowserFactory: harness2.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+  assert.equal(res2.outcome, 'stopped');
+  assert.equal(res2.kind, 'read');
+  assert.equal(harness2.log.some((e) => e.op === 'discardAndClose'), true);
+  assert.equal(existsSync(cookieFile), true);
+});
+
+test('LinkedIn full walk uploads CV, fills answers, unticks Follow, stops at review without submit or send token', (t) => {
+  const { home, jobId, cookieFile } = setupLinkedIn(t);
+  prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const hRead = createFakeLinkedInHarness();
+  fillApply(home, jobId, { linkedinBrowserFactory: hRead.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+
+  const form = loadForm(home, jobId);
+  for (const [fieldKey, value] of [
+    ['li-32963561428', 'Yes'],
+    ['li-32963561420', '6'],
+    ['li-32963561412', '1'],
+  ]) {
+    const qid = form.fields.find((f) => f.fieldKey === fieldKey).questionId;
+    answerQuestion(home, { jobId, questionId: qid, value, scope: 'never' }, { now: NOW });
+  }
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(plan.ready, true);
+  assert.equal(plan.form.known, true);
+
+  const harness = createFakeLinkedInHarness();
+  const res = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+  assert.equal(res.outcome, 'review');
+  assert.equal(res.sendToken, null);
+  assert.equal(res.sendTokenExpiresAt, null);
+  assert.equal(res.window, 'open');
+  assert.ok(res.note.includes(LINKEDIN_SEND_LATER.replace('<jobId>', jobId)));
+  assert.equal(harness.log.filter((e) => e.op === 'upload').length, 1);
+  assert.equal(harness.log.some((e) => e.op === 'uncheck'), true);
+  assert.equal(harness.log.some((e) => e.op === 'press' && /submit/i.test(e.text)), false);
+  assert.equal(readApplyLock(home, NOW)?.jobId, jobId);
+  assert.equal(harness.log.find((e) => e.op === 'factory')?.session, browserSessions(home).linkedin);
+  assert.equal(existsSync(cookieFile), true);
+});
+
+test('LinkedIn walk stops on contact mismatch, upload failure, unplanned question, notices, and checkpoint', (t) => {
+  {
+    const { home, jobId, cookieFile } = setupLinkedIn(t);
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const harness = createFakeLinkedInHarness({ emailOnScreen: 'alex.work@example.com' });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.kind, 'mismatch');
+    assert.equal(harness.log.some((e) => e.op === 'upload'), false);
+    assert.equal(harness.log.some((e) => e.op === 'discardAndClose'), true);
+    assert.equal(readApplyLock(home, NOW), null);
+    assert.equal(existsSync(cookieFile), true);
+  }
+
+  {
+    const { home, jobId, cookieFile } = setupLinkedIn(t);
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const hRead = createFakeLinkedInHarness();
+    fillApply(home, jobId, { linkedinBrowserFactory: hRead.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    const form = loadForm(home, jobId);
+    for (const [fieldKey, value] of [['li-32963561428', 'Yes'], ['li-32963561420', '6'], ['li-32963561412', '1']]) {
+      answerQuestion(home, { jobId, questionId: form.fields.find((f) => f.fieldKey === fieldKey).questionId, value, scope: 'never' }, { now: NOW });
+    }
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+
+    const hUpload = createFakeLinkedInHarness({ uploadTargets: 0 });
+    const resUpload = fillApply(home, jobId, { linkedinBrowserFactory: hUpload.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(resUpload.kind, 'upload');
+    assert.equal(existsSync(cookieFile), true);
+
+    const hAlert = createFakeLinkedInHarness({ alerts: () => ['Your account has been temporarily restricted'] });
+    const resAlert = fillApply(home, jobId, { linkedinBrowserFactory: hAlert.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(resAlert.kind, 'restriction');
+    assert.ok(resAlert.linkedin.includes('linkedin-switched-off'));
+    assert.ok(readDocument(home, 'config').apply.linkedinOff);
+    assert.equal(existsSync(cookieFile), true);
+  }
+
+  {
+    const { home, jobId, cookieFile } = setupLinkedIn(t);
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const hRead = createFakeLinkedInHarness();
+    fillApply(home, jobId, { linkedinBrowserFactory: hRead.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    const form = loadForm(home, jobId);
+    for (const [fieldKey, value] of [['li-32963561428', 'Yes'], ['li-32963561420', '6'], ['li-32963561412', '1']]) {
+      answerQuestion(home, { jobId, questionId: form.fields.find((f) => f.fieldKey === fieldKey).questionId, value, scope: 'never' }, { now: NOW });
+    }
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+
+    const extraHtml = '<div componentkey="easyApplyFieldFocus_ea_validation_p2_0_999888777"><p>Why do you want to join?*</p><input id="_r_extra_" aria-label="Why do you want to join?" type="text" value=""></div>';
+    const hExtra = createFakeLinkedInHarness({ extraQuestionHtml: extraHtml });
+    const resExtra = fillApply(home, jobId, { linkedinBrowserFactory: hExtra.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(resExtra.kind, 'unplanned');
+    assert.equal(loadForm(home, jobId).fields.some((f) => f.fieldKey === 'li-999888777'), true);
+    assert.equal(existsSync(cookieFile), true);
+  }
+
+  {
+    const { home, jobId, cookieFile } = setupLinkedIn(t);
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const hOther = createFakeLinkedInHarness({ otherDialogs: ['<dialog open><h2>Notice</h2><p>Unexpected popup</p></dialog>'] });
+    const resOther = fillApply(home, jobId, { linkedinBrowserFactory: hOther.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(resOther.kind, 'notice');
+    assert.ok(resOther.linkedin.includes('linkedin-paused-today'));
+    assert.equal(existsSync(cookieFile), true);
+  }
+
+  {
+    const { home, jobId, cookieFile } = setupLinkedIn(t);
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const hCheckpoint = createFakeLinkedInHarness({ pageState: () => ({ state: 'checkpoint', reason: 'Checkpoint reached.', url: 'https://www.linkedin.com/checkpoint/challenge/' }) });
+    const resCheckpoint = fillApply(home, jobId, { linkedinBrowserFactory: hCheckpoint.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(resCheckpoint.kind, 'verification');
+    assert.equal(hCheckpoint.log.some((e) => e.op === 'close'), true);
+    assert.equal(hCheckpoint.log.some((e) => e.op === 'discardAndClose'), false);
+    assert.equal(existsSync(cookieFile), true);
+  }
+});
+
+test('reviewApply, sendApply and resultApply refuse LinkedIn jobs without opening a browser', (t) => {
+  const { home, jobId } = setupLinkedIn(t);
+  let called = false;
+  const factory = () => {
+    called = true;
+    throw new Error('should not be called');
+  };
+  for (const fn of [
+    () => reviewApply(home, jobId, { linkedinBrowserFactory: factory, browserFactory: factory, now: NOW, timeZone: TZ }),
+    () => sendApply(home, jobId, { linkedinBrowserFactory: factory, browserFactory: factory, token: 'a'.repeat(64), now: NOW, timeZone: TZ }),
+    () => resultApply(home, jobId, { linkedinBrowserFactory: factory, browserFactory: factory, now: NOW, timeZone: TZ }),
+  ]) {
+    assert.throws(fn, (err) => err instanceof UserError && /cannot send LinkedIn applications yet/.test(err.message));
+  }
+  assert.equal(called, false);
+
+  const stubDir = mkdtempSync(join(tmpdir(), 'cv-apply-stub-'));
+  t.after(() => rmSync(stubDir, { recursive: true, force: true }));
+  const stub = join(stubDir, 'agent-browser');
+  writeFileSync(stub, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  const cliRes = runCli(home, ['apply', 'send', jobId, '--token', 'a'.repeat(64)], { CV_APPLY_AGENT_BROWSER: stub });
+  assert.equal(cliRes.status, 2);
+});
+
+test('closeApplyWindow discards LinkedIn application only when lockHeld is true and keeps profile dir', (t) => {
+  const { home, jobId, cookieFile } = setupLinkedIn(t);
+  const harness = createFakeLinkedInHarness({ initialStep: 'review' });
+  assert.equal(closeApplyWindow(home, jobId, { linkedinBrowserFactory: harness.factory, browserFactory: () => { throw new Error('unused'); }, lockHeld: false }), false);
+  assert.equal(harness.log.length, 0);
+
+  assert.equal(closeApplyWindow(home, jobId, { linkedinBrowserFactory: harness.factory, browserFactory: () => { throw new Error('unused'); }, lockHeld: true }), true);
+  assert.equal(harness.log.find((e) => e.op === 'factory')?.session, browserSessions(home).linkedin);
+  assert.equal(harness.log.filter((e) => e.op === 'discardAndClose').length, 1);
+  assert.equal(existsSync(cookieFile), true);
 });

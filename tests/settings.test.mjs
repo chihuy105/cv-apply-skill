@@ -25,6 +25,7 @@ import {
   enableSource,
   enableUnattended,
   enableUnattendedAiAnswers,
+  linkedinApplyWarning,
   listApplySources,
   listSources,
   markSignedIn,
@@ -966,4 +967,16 @@ test('enableUnattendedAiAnswers needs unattended sending and accept-risk, surviv
   enableUnattended(config, true, t3);
   assert.equal(config.apply.unattended.aiAnswers, null);
   assert.deepEqual(disableUnattendedAiAnswers(config), { aiAnswers: false, wasOn: false });
+});
+
+test('linkedinApplyWarning names automation risks and limits, and enableApply throws it without --accept-risk', () => {
+  const warning = linkedinApplyWarning();
+  for (const term of ['bots', 'browser extensions', 'AI agents', 'per UTC day', '4 to 9 minutes']) {
+    assert.ok(warning.includes(term), `missing ${term}`);
+  }
+  const config = defaultDocument('config');
+  assert.throws(
+    () => enableApply(config, 'linkedin', false),
+    (err) => err instanceof UserError && err.message.includes(warning),
+  );
 });
