@@ -6,6 +6,7 @@ import { APPLY_SOURCES, SUBMITTED_MODES, allowance, localDateOf, noteSubmit, not
 import { cvDecisionGate } from './cv-match.mjs';
 import { createDuplicateIndex, normalizeText } from './dedupe.mjs';
 import { jobKey } from './jobs.mjs';
+import { LINKEDIN_MAX_PDF_BYTES } from './linkedin-apply.mjs';
 import { employerFileName, readLocalCv } from './local-cv.mjs';
 import { countPdfPages, findSampleContentInPdf, readGeneratedPdf } from './pdf.mjs';
 import { mentionsSensitive, requireJobId, resolveForm } from './questions.mjs';
@@ -290,73 +291,9 @@ function fillStandardField(entry, { applicant, pdf, missing }) {
   };
 }
 
-function buildFields({ home, job, applicant, pdf }) {
-  const parsedSource = job.source === 'lever' || job.source === 'ashby' || (job.source === 'greenhouse' && !String(job.sourceId).startsWith('eu-'));
-  if (!parsedSource) {
-    return {
-      form: {
-        known: false,
-        onScreen: true,
-        reason: 'This form is known only on screen; the site adapter reads every field before anything is filled.',
-      },
-      formGate: { gate: 'form', ok: true, reason: null },
-      fields: [
-        { section: 'standard', fieldKey: 'resume', label: 'Resume/CV', kind: 'file', required: true, value: pdf ? pdf.name : null, origin: 'cv-pdf' },
-        { section: 'standard', fieldKey: 'first_name', label: 'First Name', kind: 'text', required: true, value: applicant ? applicant.firstName : null, origin: 'applicant' },
-        { section: 'standard', fieldKey: 'last_name', label: 'Last Name', kind: 'text', required: true, value: applicant ? applicant.lastName : null, origin: 'applicant' },
-        { section: 'standard', fieldKey: 'email', label: 'Email', kind: 'text', required: true, value: applicant ? applicant.email : null, origin: 'applicant' },
-        { section: 'standard', fieldKey: 'phone', label: 'Phone', kind: 'text', required: false, value: applicant ? applicant.phone : null, origin: 'applicant' },
-        { section: 'standard', fieldKey: 'location', label: 'Location', kind: 'text', required: false, value: applicant ? applicant.location : null, origin: 'applicant' },
-        { section: 'standard', fieldKey: 'org', label: 'Current company', kind: 'text', required: false, value: applicant ? applicant.currentCompany : null, origin: 'applicant' },
-      ],
-      missing: [],
-      onScreenOnly: [],
-    };
-  }
-
-  let resolved;
-  try {
-    resolved = resolveForm(home, job.id);
-  } catch (err) {
-    if (!(err instanceof UserError)) throw err;
-    return {
-      form: { known: false, reason: err.message },
-      formGate: { gate: 'form', ok: false, reason: `Read the form first with apply questions ${job.id}. ${err.message}` },
-      fields: [],
-      missing: [],
-      onScreenOnly: [],
-    };
-  }
-
-  if (job.source === 'greenhouse' && resolved.standard.filter((entry) => entry.fieldKey === 'location').length > 1) {
-    const reason = `The saved form of ${job.id} lists the location more than once; read it again with apply questions ${job.id}.`;
-    return {
-      form: { known: false, reason },
-      formGate: { gate: 'form', ok: false, reason },
-      fields: [],
-      missing: [],
-      onScreenOnly: [],
-    };
-  }
-
-  if (job.source === 'greenhouse' && resolved.onScreenOnly.some((entry) => entry && !entry.fieldKey && entry.reason === OLD_DEMOGRAPHIC_REASON)) {
-    const reason = `The saved form of ${job.id} was read before cv-apply could fill its diversity questions; read it again with apply questions ${job.id}.`;
-    return {
-      form: { known: false, reason },
-      formGate: { gate: 'form', ok: false, reason },
-      fields: [],
-      missing: [],
-      onScreenOnly: [],
-    };
-  }
-
+function questionFields(resolved, applicant) {
   const fields = [];
   const missing = [];
-
-  for (const entry of resolved.standard) {
-    fields.push(fillStandardField(entry, { applicant, pdf, missing }));
-  }
-
   for (const question of resolved.questions) {
     if (question.answer.state === 'saved') {
       const aiDraft = question.answer.source === 'ai-draft';
@@ -435,6 +372,113 @@ function buildFields({ home, job, applicant, pdf }) {
       });
     }
   }
+  return { fields, missing };
+}
+
+function buildFields({ home, job, applicant, pdf }) {
+  if (job.source === 'linkedin') {
+    const standard = [
+      { section: 'standard', fieldKey: 'resume', label: 'Resume', kind: 'file', required: true, value: pdf ? pdf.name : null, origin: 'cv-pdf' },
+      { section: 'standard', fieldKey: 'linkedin-email', label: 'Email address', kind: 'single-choice', required: true, value: applicant ? applicant.email : null, origin: 'applicant' },
+      { section: 'standard', fieldKey: 'linkedin-phone', label: 'Mobile phone number', kind: 'text', required: false, value: applicant ? applicant.phone ?? null : null, origin: 'applicant' },
+    ];
+    const formGate = job.easyApply === true
+      ? { gate: 'form', ok: true, reason: null }
+      : { gate: 'form', ok: false, reason: 'cv-apply applies on LinkedIn only to Easy Apply jobs; this job has no Easy Apply button saved from its job page.' };
+    let resolved = null;
+    try {
+      resolved = resolveForm(home, job.id);
+    } catch (err) {
+      if (!(err instanceof UserError)) throw err;
+    }
+    if (!resolved) {
+      return {
+        form: { known: false, onScreen: true, source: 'linkedin', reason: 'LinkedIn Easy Apply questions are known only in the dialog; apply fill reads them first, then the plan lists them.' },
+        formGate,
+        fields: standard,
+        missing: [],
+        onScreenOnly: [],
+      };
+    }
+    const questions = questionFields(resolved, applicant);
+    return {
+      form: { known: true, onScreen: true, source: 'linkedin', formUrl: resolved.formUrl, readFrom: resolved.readFrom, fetchedAt: resolved.fetchedAt, counts: resolved.counts },
+      formGate,
+      fields: [...standard, ...questions.fields],
+      missing: questions.missing,
+      onScreenOnly: [],
+    };
+  }
+
+  const parsedSource = job.source === 'lever' || job.source === 'ashby' || (job.source === 'greenhouse' && !String(job.sourceId).startsWith('eu-'));
+  if (!parsedSource) {
+    return {
+      form: {
+        known: false,
+        onScreen: true,
+        reason: 'This form is known only on screen; the site adapter reads every field before anything is filled.',
+      },
+      formGate: { gate: 'form', ok: true, reason: null },
+      fields: [
+        { section: 'standard', fieldKey: 'resume', label: 'Resume/CV', kind: 'file', required: true, value: pdf ? pdf.name : null, origin: 'cv-pdf' },
+        { section: 'standard', fieldKey: 'first_name', label: 'First Name', kind: 'text', required: true, value: applicant ? applicant.firstName : null, origin: 'applicant' },
+        { section: 'standard', fieldKey: 'last_name', label: 'Last Name', kind: 'text', required: true, value: applicant ? applicant.lastName : null, origin: 'applicant' },
+        { section: 'standard', fieldKey: 'email', label: 'Email', kind: 'text', required: true, value: applicant ? applicant.email : null, origin: 'applicant' },
+        { section: 'standard', fieldKey: 'phone', label: 'Phone', kind: 'text', required: false, value: applicant ? applicant.phone : null, origin: 'applicant' },
+        { section: 'standard', fieldKey: 'location', label: 'Location', kind: 'text', required: false, value: applicant ? applicant.location : null, origin: 'applicant' },
+        { section: 'standard', fieldKey: 'org', label: 'Current company', kind: 'text', required: false, value: applicant ? applicant.currentCompany : null, origin: 'applicant' },
+      ],
+      missing: [],
+      onScreenOnly: [],
+    };
+  }
+
+  let resolved;
+  try {
+    resolved = resolveForm(home, job.id);
+  } catch (err) {
+    if (!(err instanceof UserError)) throw err;
+    return {
+      form: { known: false, reason: err.message },
+      formGate: { gate: 'form', ok: false, reason: `Read the form first with apply questions ${job.id}. ${err.message}` },
+      fields: [],
+      missing: [],
+      onScreenOnly: [],
+    };
+  }
+
+  if (job.source === 'greenhouse' && resolved.standard.filter((entry) => entry.fieldKey === 'location').length > 1) {
+    const reason = `The saved form of ${job.id} lists the location more than once; read it again with apply questions ${job.id}.`;
+    return {
+      form: { known: false, reason },
+      formGate: { gate: 'form', ok: false, reason },
+      fields: [],
+      missing: [],
+      onScreenOnly: [],
+    };
+  }
+
+  if (job.source === 'greenhouse' && resolved.onScreenOnly.some((entry) => entry && !entry.fieldKey && entry.reason === OLD_DEMOGRAPHIC_REASON)) {
+    const reason = `The saved form of ${job.id} was read before cv-apply could fill its diversity questions; read it again with apply questions ${job.id}.`;
+    return {
+      form: { known: false, reason },
+      formGate: { gate: 'form', ok: false, reason },
+      fields: [],
+      missing: [],
+      onScreenOnly: [],
+    };
+  }
+
+  const fields = [];
+  const missing = [];
+
+  for (const entry of resolved.standard) {
+    fields.push(fillStandardField(entry, { applicant, pdf, missing }));
+  }
+
+  const questions = questionFields(resolved, applicant);
+  fields.push(...questions.fields);
+  missing.push(...questions.missing);
 
   for (const entry of resolved.onScreenOnly) {
     if (entry.required === true) {
@@ -488,6 +532,8 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
       sourceReason = `LinkedIn applying was switched off after a ${apply.linkedinOff.reason} notice at ${apply.linkedinOff.at}; only the user can turn it on again with apply on linkedin --accept-risk.`;
     } else if (!apply.linkedinApplyRiskAcceptedAt) {
       sourceReason = 'LinkedIn applying needs --accept-risk; turn it on with apply on linkedin --accept-risk.';
+    } else if (!config.browser || !config.browser.signedInAt) {
+      sourceReason = "Sign in to LinkedIn in cv-apply's own browser first (setup step 5); cv-apply applies on LinkedIn only from that window.";
     }
   }
 
@@ -495,6 +541,12 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
   const applicant = applicantOf(config);
   const pdfResult = pdfInfo(home, profile, applicant);
   const pdf = pdfResult.ok ? pdfResult.pdf : null;
+  const pdfBytes = pdf ? (Number.isSafeInteger(pdf.bytes) ? pdf.bytes : statSync(join(home, pdf.file)).size) : 0;
+  const pdfReason = !pdfResult.ok
+    ? pdfResult.reason
+    : job.source === 'linkedin' && pdfBytes >= LINKEDIN_MAX_PDF_BYTES
+      ? `LinkedIn takes CV files under 2 MB; this PDF is ${(pdfBytes / 1048576).toFixed(1)} MB.`
+      : null;
 
   const jobCompanyKey = companyKey(job.company);
   let blocklistReason = null;
@@ -606,7 +658,7 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
     { gate: 'job', ok: jobReason === null, reason: jobReason },
     { gate: 'source', ok: sourceReason === null, reason: sourceReason },
     { gate: 'cv', ok: cv.ok, reason: cv.reason },
-    { gate: 'pdf', ok: pdfResult.ok, reason: pdfResult.ok ? null : pdfResult.reason },
+    { gate: 'pdf', ok: pdfReason === null, reason: pdfReason },
     { gate: 'applicant', ok: applicant !== null, reason: applicant ? null : 'Confirm the applicant details first with applicant set.' },
     { gate: 'blocklist', ok: blocklistReason === null, reason: blocklistReason },
     { gate: 'duplicate', ok: duplicateReason === null, reason: duplicateReason },
