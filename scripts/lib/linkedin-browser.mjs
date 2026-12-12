@@ -1,9 +1,9 @@
-import { rmSync } from 'node:fs';
+import { chmodSync, existsSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { createAgentBrowserCall, readString } from './discover.mjs';
 import { checkedPdfBytes, stagePdf } from './form-browser.mjs';
 import { FormStop } from './form-page.mjs';
-import { LINKEDIN_READ_SCRIPT, UPLOAD_HOOK_SCRIPT, UPLOAD_SELECTOR, linkedinGuardScript, linkedinGuardVerdict, parseLinkedInRead, refSelector } from './linkedin-apply.mjs';
+import { LINKEDIN_READ_SCRIPT, SUBMIT_TEXT, UPLOAD_HOOK_SCRIPT, UPLOAD_SELECTOR, linkedinGuardScript, linkedinGuardVerdict, parseLinkedInRead, refSelector } from './linkedin-apply.mjs';
 import { classifyLinkedInPage, hasSessionCookie } from './linkedin-guard.mjs';
 
 export const LINKEDIN_UPLOAD_DIR = 'linkedin-upload';
@@ -14,6 +14,11 @@ export function createLinkedInBrowser({ bin = 'agent-browser', home, page, pdf =
   }
   const uploadDir = join(home, LINKEDIN_UPLOAD_DIR);
   const { call, limits } = createAgentBrowserCall({ bin, session, profileDir, headed: true, timeouts, ...(spawn ? { spawn } : {}) });
+  let clicked = false;
+
+  function assertWritable(action) {
+    if (clicked) throw new FormStop('refused', `cv-apply refused to ${action}: Submit application was already clicked.`);
+  }
 
   function evaluate(script) {
     return readString(call('eval', ['eval', '--stdin'], { input: script, timeout: limits.eval }), 'result');
@@ -63,31 +68,37 @@ export function createLinkedInBrowser({ bin = 'agent-browser', home, page, pdf =
       return parseLinkedInRead(raw);
     },
     press(ref, action, expected = '') {
+      assertWritable(action);
       const selector = refSelector(ref);
       guard(selector, action, expected);
       call('click', ['click', selector]);
     },
     fill(ref, text) {
+      assertWritable('fill');
       const selector = refSelector(ref);
       guard(selector, 'fill', text);
       call('fill', ['fill', selector, text]);
     },
     select(ref, label) {
+      assertWritable('select');
       const selector = refSelector(ref);
       guard(selector, 'select');
       call('select', ['select', selector, label]);
     },
     check(ref) {
+      assertWritable('check');
       const selector = refSelector(ref);
       guard(selector, 'check');
       call('check', ['check', selector]);
     },
     uncheck(ref) {
+      assertWritable('uncheck');
       const selector = refSelector(ref);
       guard(selector, 'uncheck');
       call('uncheck', ['uncheck', selector]);
     },
     installUploadHook() {
+      assertWritable('installUploadHook');
       evaluate(UPLOAD_HOOK_SCRIPT);
     },
     uploadTargets() {
@@ -98,18 +109,31 @@ export function createLinkedInBrowser({ bin = 'agent-browser', home, page, pdf =
       }
     },
     upload() {
+      assertWritable('upload');
       const bytes = checkedPdfBytes(home, pdf);
       guard(UPLOAD_SELECTOR, 'upload');
       call('upload', ['upload', UPLOAD_SELECTOR, stagePdf(uploadDir, pdf.name, bytes)]);
     },
+    submit(ref) {
+      assertWritable('submit');
+      const selector = refSelector(ref);
+      guard(selector, 'submit', SUBMIT_TEXT);
+      clicked = true;
+      call('click', ['click', selector]);
+    },
+    wasClicked() {
+      return clicked;
+    },
     screenshot(path) {
       call('screenshot', ['screenshot', path]);
+      if (existsSync(path)) chmodSync(path, 0o600);
     },
     wait(ms) {
       call('wait', ['wait', String(ms)], { timeout: ms + limits.other });
     },
     discardAndClose() {
       try {
+        if (clicked) return;
         let model = api.read();
         if (model.dialog && model.dialog.dismissRef) {
           api.press(model.dialog.dismissRef, 'dismiss');
