@@ -1,5 +1,6 @@
 import { keywordText } from './ats.mjs';
 import { CLIP_NOTE, findJob, readDescriptionText } from './descriptions.mjs';
+import { MAX_PROFILE_TAGS } from './settings.mjs';
 import { readDocument } from './store.mjs';
 
 export const MAX_JOB_TAGS = 12;
@@ -258,6 +259,37 @@ export function extractJobTags({ title = '', description = null } = {}) {
     fromDescription,
     descriptionUsed: lines.length > 0,
   };
+}
+
+export function extractCvTags(text) {
+  const raw = String(text ?? '');
+  const plain = ` ${normalizeTag(raw)} `;
+  const stats = [];
+  ENTRIES.forEach((entry, order) => {
+    let count = 0;
+    let first = Number.POSITIVE_INFINITY;
+    for (const phrase of entry.phrases) {
+      const needle = ` ${phrase} `;
+      let at = plain.indexOf(needle);
+      while (at >= 0) {
+        count += 1;
+        if (at < first) first = at;
+        at = plain.indexOf(needle, at + needle.length - 1);
+      }
+    }
+    for (const re of entry.raw) {
+      const global = new RegExp(re.source, re.flags.includes('g') ? re.flags : `${re.flags}g`);
+      for (const match of raw.matchAll(global)) {
+        count += 1;
+        if (match.index < first) first = match.index;
+      }
+    }
+    if (count > 0) stats.push({ tag: entry.tag, count, first, order });
+  });
+  return stats
+    .sort((a, b) => b.count - a.count || a.first - b.first || a.order - b.order)
+    .slice(0, MAX_PROFILE_TAGS)
+    .map((stat) => stat.tag);
 }
 
 export function readJobTags(home, jobId) {

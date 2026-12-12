@@ -3,7 +3,7 @@ import { titleMatches } from './ats.mjs';
 import { currentCvDecision, cvDecisionGate, recheckTailoredCopy } from './cv-match.mjs';
 import { createDuplicateIndex, duplicateKey, normalizeText } from './dedupe.mjs';
 import { jobKey, normalizeTitle } from './jobs.mjs';
-import { normalizeCompanyName } from './settings.mjs';
+import { hasLocalPrefix, normalizeCompanyName } from './settings.mjs';
 import { hashId, identifyJobUrl } from './sources.mjs';
 import { UserError, assertNoApplyLock, readDocument, readOptionalDocument, updateDocument, withLock, writeDocument } from './store.mjs';
 
@@ -162,7 +162,7 @@ export function buildMcpPayload(entry, job = null) {
   };
   if (url) payload.jobUrl = url;
   if (location) payload.location = location;
-  if (entry.cvId) payload.cvId = entry.cvId;
+  if (entry.cvId && !hasLocalPrefix(entry.cvId)) payload.cvId = entry.cvId;
   return payload;
 }
 

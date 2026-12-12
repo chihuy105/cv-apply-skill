@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, st
 import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { inflateSync } from 'node:zlib';
-import { MIN_AGENT_BROWSER, applicantOf, compareVersions } from './settings.mjs';
+import { MIN_AGENT_BROWSER, applicantOf, compareVersions, isLocalCvId } from './settings.mjs';
 import { UserError, assertNoApplyLock, readDocument, withLock } from './store.mjs';
 
 export const AUTO_PDF_DIR = 'pdfs/auto';
@@ -47,8 +47,13 @@ export function foldForMatch(text) {
     .replace(/[^\p{L}\p{N}]+/gu, '');
 }
 
+export function countPdfPages(buffer) {
+  const matches = buffer.toString('latin1').match(/\/Type\s*\/Page(?![A-Za-z])/g);
+  return matches && matches.length > 0 ? matches.length : null;
+}
+
 export function generatedPdfPaths(home, cvId) {
-  if (typeof cvId !== 'string' || !CV_ID.test(cvId)) return null;
+  if (typeof cvId !== 'string' || !CV_ID.test(cvId) || isLocalCvId(cvId)) return null;
   const dir = resolve(home, AUTO_PDF_DIR);
   const pdf = resolve(dir, `${cvId}.pdf`);
   const meta = resolve(dir, `${cvId}.json`);
@@ -230,8 +235,11 @@ export async function printPage({ cdpUrl, host, WebSocketImpl, timeoutMs = PRINT
 
 export async function generatePdf({ home, profileId, input, agentBrowserVersion, browserFactory, now = () => new Date().toISOString(), clock = Date.now, sleep = sleepSync, WebSocketImpl = globalThis.WebSocket }) {
   assertNoApplyLock(home);
-  const { cvUpdatedAt, url } = parseInput(input);
   const profile = readDocument(home, 'profiles').profiles.find((item) => item.id === profileId);
+  if (profile && isLocalCvId(profile.cvId)) {
+    throw new UserError(`Search profile ${profileId} uses a local PDF CV, which is already its CV file; cv-apply generates PDFs only from CVBuilderKit CVs.`);
+  }
+  const { cvUpdatedAt, url } = parseInput(input);
   if (!profile) throw new UserError(`No search profile "${profileId}"; run profile list to see them.`);
   if (profile.pdf?.autoGenerate !== true) throw new UserError(`Search profile ${profileId} uses its own PDF; run pdf auto ${profileId} first to let cv-apply generate it.`);
   const paths = generatedPdfPaths(home, profile.cvId);
