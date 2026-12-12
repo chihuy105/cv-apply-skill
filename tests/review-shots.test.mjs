@@ -25,6 +25,7 @@ function makeTmp(t) {
 
 function makeFakeDom({
   url = 'https://job-boards.greenhouse.io/gitlab/jobs/8955474002',
+  innerWidth = 1200,
   innerHeight = 800,
   scrollY = 0,
   docScrollHeight = 3000,
@@ -32,6 +33,7 @@ function makeFakeDom({
   queryMap = {},
 } = {}) {
   const styles = new Map();
+  const allNodes = [];
   const body = {
     nodeType: 1,
     isConnected: true,
@@ -64,6 +66,7 @@ function makeFakeDom({
 
   const state = { scrollY, scrollX: 0 };
   const windowObj = {
+    innerWidth,
     innerHeight,
     get scrollY() {
       return state.scrollY;
@@ -122,6 +125,7 @@ function makeFakeDom({
       },
     };
     styles.set(node, style);
+    allNodes.push(node);
     return node;
   }
 
@@ -130,7 +134,9 @@ function makeFakeDom({
     documentElement,
     scrollingElement: documentElement,
     querySelectorAll(selector) {
-      return queryMap[selector] || [];
+      if (selector in queryMap) return queryMap[selector];
+      if (selector === 'body *') return allNodes;
+      return [];
     },
   };
 
@@ -177,6 +183,18 @@ test('reviewShotTops computes ordered overlapping tops and handles edge cases', 
   assert.equal(
     reviewShotTops({ found: true, view: 100, regionTop: 0, regionBottom: 3000, maxScroll: 5000 }, MAX_REVIEW_SHOTS),
     null,
+  );
+  assert.deepEqual(
+    reviewShotTops({ found: true, view: 800, regionTop: 1000, regionBottom: 3000, maxScroll: 4000, coverTop: 80, coverBottom: 84 }),
+    [896, 1436, 1976, 2308],
+  );
+  assert.deepEqual(
+    reviewShotTops({ found: true, view: 800, regionTop: 1000, regionBottom: 3000, maxScroll: 4000, coverTop: 300, coverBottom: 300 }),
+    [976, 1656, 2224],
+  );
+  assert.deepEqual(
+    reviewShotTops({ found: true, view: 800, regionTop: 1000, regionBottom: 3000, maxScroll: 4000, coverTop: -50, coverBottom: 'bad' }),
+    [976, 1656, 2224],
   );
 });
 
@@ -390,6 +408,8 @@ test('reviewScrollScript measures document, ancestor scroller, ashby union, and 
   assert.equal(ancMeasure.regionTop, 200);
   assert.equal(ancMeasure.regionBottom, 1200);
   assert.equal(ancMeasure.maxScroll, 1000);
+  assert.equal(ancMeasure.coverTop, 0);
+  assert.equal(ancMeasure.coverBottom, 0);
 
   const ashbyDom = makeFakeDom({ innerHeight: 800, docScrollHeight: 2500 });
   const hiddenEntry = ashbyDom.makeNode({
@@ -443,6 +463,8 @@ test('reviewScrollScript measures document, ancestor scroller, ashby union, and 
   assert.equal(liDescMeasure.regionTop, 0);
   assert.equal(liDescMeasure.regionBottom, 1400);
   assert.equal(liDescMeasure.view, 500);
+  assert.equal(liDescMeasure.coverTop, 0);
+  assert.equal(liDescMeasure.coverBottom, 0);
 
   const liMissingDom = makeFakeDom({ url: 'https://www.linkedin.com/jobs/view/1/' });
   const hiddenModal = liMissingDom.makeNode({
@@ -453,6 +475,54 @@ test('reviewScrollScript measures document, ancestor scroller, ashby union, and 
   liMissingDom.setQuery(REVIEW_REGIONS.linkedin.region, [orphanRegion]);
   const liMissingMeasure = JSON.parse(vm.runInNewContext(reviewScrollScript(REVIEW_REGIONS.linkedin, null), liMissingDom.sandbox));
   assert.deepEqual(liMissingMeasure, { found: false, url: 'https://www.linkedin.com/jobs/view/1/' });
+
+  const bottomBannerDom = makeFakeDom({ innerWidth: 1200, innerHeight: 800, scrollY: 0, docScrollHeight: 3000 });
+  const bottomBannerForm = bottomBannerDom.makeNode({
+    rect: { top: 200, bottom: 2000, width: 700, height: 1800 },
+  });
+  bottomBannerDom.makeNode({
+    rect: { top: 716, bottom: 800, width: 1200, height: 84 },
+    style: { display: 'block', visibility: 'visible', overflowY: 'visible', position: 'fixed' },
+  });
+  bottomBannerDom.setQuery(REVIEW_REGIONS.lever.region, [bottomBannerForm]);
+  const bottomBannerMeasure = JSON.parse(vm.runInNewContext(reviewScrollScript(REVIEW_REGIONS.lever, null), bottomBannerDom.sandbox));
+  assert.equal(bottomBannerMeasure.coverTop, 0);
+  assert.equal(bottomBannerMeasure.coverBottom, 84);
+
+  const stickyHeaderDom = makeFakeDom({ innerWidth: 1200, innerHeight: 800, scrollY: 0, docScrollHeight: 3000 });
+  const stickyHeaderForm = stickyHeaderDom.makeNode({
+    rect: { top: 200, bottom: 2000, width: 700, height: 1800 },
+  });
+  stickyHeaderDom.makeNode({
+    rect: { top: 0, bottom: 80, width: 1200, height: 80 },
+    style: { display: 'block', visibility: 'visible', overflowY: 'visible', position: 'sticky' },
+  });
+  stickyHeaderDom.setQuery(REVIEW_REGIONS.ashby.region, [stickyHeaderForm]);
+  const stickyHeaderMeasure = JSON.parse(vm.runInNewContext(reviewScrollScript(REVIEW_REGIONS.ashby, null), stickyHeaderDom.sandbox));
+  assert.equal(stickyHeaderMeasure.coverTop, 80);
+  assert.equal(stickyHeaderMeasure.coverBottom, 0);
+
+  const ignoredOverlayDom = makeFakeDom({ innerWidth: 1200, innerHeight: 800, scrollY: 0, docScrollHeight: 3000 });
+  const wrapperFixed = ignoredOverlayDom.makeNode({
+    rect: { top: 0, bottom: 80, width: 1200, height: 80 },
+    style: { display: 'block', visibility: 'visible', overflowY: 'visible', position: 'fixed' },
+  });
+  const ignoredForm = ignoredOverlayDom.makeNode({
+    parent: wrapperFixed,
+    rect: { top: 200, bottom: 2000, width: 700, height: 1800 },
+  });
+  ignoredOverlayDom.makeNode({
+    rect: { top: 740, bottom: 800, width: 400, height: 60 },
+    style: { display: 'block', visibility: 'visible', overflowY: 'visible', position: 'fixed' },
+  });
+  ignoredOverlayDom.makeNode({
+    rect: { top: 450, bottom: 800, width: 1200, height: 350 },
+    style: { display: 'block', visibility: 'visible', overflowY: 'visible', position: 'fixed' },
+  });
+  ignoredOverlayDom.setQuery(REVIEW_REGIONS.greenhouse.region, [ignoredForm]);
+  const ignoredMeasure = JSON.parse(vm.runInNewContext(reviewScrollScript(REVIEW_REGIONS.greenhouse, null), ignoredOverlayDom.sandbox));
+  assert.equal(ignoredMeasure.coverTop, 0);
+  assert.equal(ignoredMeasure.coverBottom, 0);
 });
 
 test('createFormBrowser reviewShots measures, scrolls, shoots parts in order with mode 0600', (t) => {

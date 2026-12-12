@@ -76,7 +76,20 @@ export function reviewScrollScript({ region, modal }, top = null) {
     regionTop = Math.min(...boxes.map((box) => box.top)) - origin + scrollTop;
     regionBottom = Math.max(...boxes.map((box) => box.bottom)) - origin + scrollTop;
   }
-  return JSON.stringify({ found: regionBottom > regionTop, fixed: false, url: location.href, scrollTop, view, regionTop, regionBottom, maxScroll });
+  let coverTop = 0;
+  let coverBottom = 0;
+  if (page) {
+    for (const node of Array.from(document.querySelectorAll('body *')).slice(0, 20000)) {
+      const style = getComputedStyle(node);
+      if (style.position !== 'fixed' && style.position !== 'sticky') continue;
+      if (!shown(node) || nodes.some((item) => node.contains(item) || item.contains(node))) continue;
+      const box = node.getBoundingClientRect();
+      if (box.width < window.innerWidth * 0.5 || box.height > view * 0.4) continue;
+      if (box.top <= 1 && box.bottom > 0) coverTop = Math.max(coverTop, box.bottom);
+      else if (box.bottom >= view - 1 && box.top < view) coverBottom = Math.max(coverBottom, view - box.top);
+    }
+  }
+  return JSON.stringify({ found: regionBottom > regionTop, fixed: false, url: location.href, scrollTop, view, regionTop, regionBottom, maxScroll, coverTop, coverBottom });
 })()`;
 }
 
@@ -85,11 +98,18 @@ export function reviewShotTops(measure, max = MAX_REVIEW_SHOTS) {
   if (measure.fixed === true) return [];
   const { view, regionTop, regionBottom, maxScroll } = measure;
   if (![view, regionTop, regionBottom, maxScroll].every(Number.isFinite) || view <= 0 || regionBottom <= regionTop) return null;
+  let coverTop = Number.isFinite(measure.coverTop) ? Math.max(0, measure.coverTop) : 0;
+  let coverBottom = Number.isFinite(measure.coverBottom) ? Math.max(0, measure.coverBottom) : 0;
+  if (view - coverTop - coverBottom < view * 0.3) {
+    coverTop = 0;
+    coverBottom = 0;
+  }
+  const usable = view - coverTop - coverBottom;
   const limit = Math.max(0, Math.round(maxScroll));
   const clamp = (value) => Math.min(Math.max(0, Math.round(value)), limit);
-  const start = clamp(regionTop - REVIEW_SHOT_MARGIN);
-  const end = Math.max(start, clamp(regionBottom + REVIEW_SHOT_MARGIN - view));
-  const step = Math.max(1, Math.floor(view * (1 - REVIEW_SHOT_OVERLAP)));
+  const start = clamp(regionTop - REVIEW_SHOT_MARGIN - coverTop);
+  const end = Math.max(start, clamp(regionBottom + REVIEW_SHOT_MARGIN + coverBottom - view));
+  const step = Math.max(1, Math.floor(usable * (1 - REVIEW_SHOT_OVERLAP)));
   const tops = [start];
   while (tops[tops.length - 1] < end) {
     tops.push(Math.min(tops[tops.length - 1] + step, end));
