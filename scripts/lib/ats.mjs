@@ -1,6 +1,6 @@
 import { cleanDescription, greenhouseContentText, htmlToText } from './descriptions.mjs';
 import { cleanText } from './jobs.mjs';
-import { BOARD_NAME, SOURCES } from './sources.mjs';
+import { BOARD_NAME, GREENHOUSE_PAGE_HOSTS, SOURCES, greenhouseRegionOfUrl } from './sources.mjs';
 
 export const USER_AGENT = 'cv-apply (+https://github.com/chihuy105/cv-apply-skill)';
 export const ROBOTS_TOKEN = 'cv-apply';
@@ -243,8 +243,9 @@ export function parseGreenhouseJobs(text, entry) {
     if (!Number.isSafeInteger(item.id) || item.id <= 0 || title === null) return null;
     const id = String(item.id);
     const location = clip(objectOf(item.location).name, MAX_LOCATION);
+    const pageHost = GREENHOUSE_PAGE_HOSTS[greenhouseRegionOfUrl(item.absolute_url) ?? 'us'][0];
     return {
-      card: boardCard('greenhouse', entry, { id, url: `https://job-boards.greenhouse.io/${board}/jobs/${id}`, title, location, workType: workTypeOf(location), postedAt: isoDate(item.first_published) }),
+      card: boardCard('greenhouse', entry, { id, url: `https://${pageHost}/${board}/jobs/${id}`, title, location, workType: workTypeOf(location), postedAt: isoDate(item.first_published) }),
       description: null,
     };
   });
@@ -308,7 +309,7 @@ const READERS = {
   greenhouse: {
     path: (board) => `/v1/boards/${encodeURIComponent(board.board)}/jobs`,
     parse: parseGreenhouseJobs,
-    notFound: (board) => `Greenhouse has no job board named "${board.board}" on its US job boards (boards-api.greenhouse.io); check the name in the board's link. Boards on Greenhouse's EU job boards cannot be read.`,
+    notFound: (board) => `Greenhouse has no job board named "${board.board}"; check the name in the board's link.`,
   },
   lever: {
     path: (board) => `/v0/postings/${encodeURIComponent(board.board)}?mode=json`,

@@ -4,7 +4,7 @@ import { foldForMatch } from './text-fold.mjs';
 import { countryCode, countryName, sameRegion } from './countries.mjs';
 import { MAX_LABEL, MAX_OPTION_LABEL, MAX_OPTIONS, ASHBY_HOSTS, formTarget } from './forms.mjs';
 import { questionIdFor } from './questions.mjs';
-import { BOARD_NAME } from './sources.mjs';
+import { BOARD_NAME, greenhouseRegionOfUrl } from './sources.mjs';
 import { UserError } from './store.mjs';
 
 export class FormStop extends UserError {
@@ -73,7 +73,7 @@ export function formPage(job) {
   let confirmationPath;
   const source = job.source;
   if (source === 'greenhouse') {
-    if (typeof job.sourceId === 'string' && job.sourceId.startsWith('eu-')) {
+    if ((typeof job.sourceId === 'string' && job.sourceId.startsWith('eu-')) || greenhouseRegionOfUrl(job.url) === 'eu') {
       throw new UserError("cv-apply fills only Greenhouse forms on its US job boards; this job's form is known only on screen.");
     }
     if (typeof job.sourceId !== 'string' || !NUMERIC_ID.test(job.sourceId)) {

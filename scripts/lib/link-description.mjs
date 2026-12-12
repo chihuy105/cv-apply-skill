@@ -65,7 +65,6 @@ export async function readLinkDescription({ card, board, fetchImpl = globalThis.
   }
   const id = typeof card?.id === 'string' ? card.id : '';
   if (source === 'greenhouse') {
-    if (id.startsWith('eu-')) return fail("Greenhouse's EU job boards cannot be read.");
     if (!NUMERIC_ID.test(id)) return fail(`${label} job id is not valid.`);
   } else if (!id) {
     return fail(`${label} job id is not valid.`);
