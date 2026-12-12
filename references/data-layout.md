@@ -105,7 +105,7 @@ A change that breaks a format raises the version and ships a migration.
 - `search.seniority`: any of `internship`, `entry`, `associate`, `mid-senior`, `director`, `executive` (LinkedIn experience levels); empty means any.
 - `search.postedWithin`: `day`, `week` or `month`.
 - `search.minSalary`: null, or a positive `amount`, a 3-letter ISO `currency` and a `period` of `year`, `month` or `hour`.
-- `pdf.autoGenerate`: true means cv-apply uses the PDF that `pdf generate` made from the CVBuilderKit CV, saved as `pdfs/auto/<cvId>.pdf` next to `pdfs/auto/<cvId>.json` (`cvId`, `cvUpdatedAt` from list_cvs, `generatedAt`, `sha256`, `bytes`, `pages`) and reused while the CV's `updatedAt` is unchanged; false means it uploads `pdf.ownPdf`, a path relative to the data folder.
+- `pdf.autoGenerate`: true means cv-apply uses the PDF that `pdf generate` made from the CVBuilderKit CV, saved as `pdfs/auto/<cvId>.pdf` next to `pdfs/auto/<cvId>.json` (`cvId`, `cvUpdatedAt` from list_cvs, `generatedAt`, `sha256`, `bytes`, `pages`) and reused while the CV's `updatedAt` is unchanged; false means it uploads `pdf.ownPdf`, a path relative to the data folder. `cv delete record` deletes both files of a CV after `delete_cv` deleted it on CVBuilderKit.
 
 ## pdfs/local/
 

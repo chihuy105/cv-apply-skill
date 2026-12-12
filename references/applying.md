@@ -102,6 +102,7 @@ It is off by default and only the user turns it on.
 It never sends LinkedIn jobs, Greenhouse EU job boards, forms not read with `apply questions`, forms with question blocks cv-apply can only see on screen, jobs prepared with `--allow-same-company`, jobs whose saved `cv decide` match is under 75%, or jobs whose plan holds an AI-written draft answer.
 The daily cap, pacing, duplicate check, 30-day company rule, blocklist and the pause after two failed or unconfirmed submits still apply.
 Shortlisting stays the user's pick (`job select`).
+It never deletes a CV, on CVBuilderKit or on this computer, and never removes a search profile (hard rule 13).
 
 ### Turn it on
 
