@@ -229,6 +229,7 @@ test('prepareApply refuses a Greenhouse form saved with the location listed more
 });
 
 const greenhouseDemographicRaw = readFileSync(new URL('./fixtures/greenhouse-demographic.json', import.meta.url), 'utf8');
+const greenhouseGdprRaw = readFileSync(new URL('./fixtures/greenhouse-gdpr.json', import.meta.url), 'utf8');
 
 function saveWithFields(home, jobId, form, fields, extra = {}) {
   saveForm(home, jobId, {
@@ -292,6 +293,41 @@ test('prepareApply declines required demographic questions with no saved answer,
   const auto = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
   assert.equal(gateOf(auto, 'unattended').ok, false);
   assert.match(gateOf(auto, 'unattended').reason, /3 required diversity \(EEO\) questions/);
+});
+
+test('prepareApply keeps required Greenhouse privacy consent unready unless true and leaves optional retention unticked', (t) => {
+  const { home, jobId, form } = setupReadyHome(t);
+  const consents = parseGreenhouseForm(greenhouseGdprRaw).fields.filter((f) => f.fieldKey.startsWith('gdpr_'));
+  saveWithFields(home, jobId, form, consents);
+
+  const unanswered = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(unanswered.ready, false);
+  assert.deepEqual(unanswered.missing.map((m) => m.fieldKey), ['gdpr_processing_consent_given']);
+  const retentionInitial = unanswered.fields.find((f) => f.fieldKey === 'gdpr_retention_consent_given');
+  assert.equal(retentionInitial.value, null);
+  assert.equal(retentionInitial.origin, 'left-empty');
+
+  const processing = consents.find((f) => f.fieldKey === 'gdpr_processing_consent_given');
+  answerQuestion(home, { jobId, questionId: processing.questionId, value: false }, { now: NOW });
+  const answeredNo = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(answeredNo.ready, false);
+  const processingMissing = answeredNo.missing.find((m) => m.fieldKey === 'gdpr_processing_consent_given');
+  assert.ok(processingMissing);
+  assert.match(processingMissing.reason, /only ticked/);
+
+  answerQuestion(home, { jobId, questionId: processing.questionId, value: true }, { now: NOW });
+  const ready = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(ready.ready, true, JSON.stringify(ready.gates));
+  assert.equal(ready.fields.find((f) => f.fieldKey === 'gdpr_processing_consent_given').value, true);
+  const retentionReady = ready.fields.find((f) => f.fieldKey === 'gdpr_retention_consent_given');
+  assert.equal(retentionReady.value, null);
+  assert.equal(retentionReady.origin, 'left-empty');
+
+  updateDocument(home, 'config', (config) => enableUnattended(config, true, NOW));
+  const auto = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+  const retentionAuto = auto.fields.find((f) => f.fieldKey === 'gdpr_retention_consent_given');
+  assert.equal(retentionAuto.value, null);
+  assert.equal(retentionAuto.origin, 'left-empty');
 });
 
 test('prepareApply declines only an EEO-block question whose options hold exactly one decline wording', (t) => {

@@ -350,6 +350,49 @@ test('an unplanned Greenhouse consent checkbox is grouped by name with no option
 
 const greenhouseDemographicRead = JSON.parse(readFileSync(new URL('./fixtures/greenhouse-demographic-read.json', import.meta.url), 'utf8'));
 const greenhouseDemographicApi = readFileSync(new URL('./fixtures/greenhouse-demographic.json', import.meta.url), 'utf8');
+const greenhouseGdprRead = JSON.parse(readFileSync(new URL('./fixtures/greenhouse-gdpr-read.json', import.meta.url), 'utf8'));
+
+test('a saved Dataiku page read matches both Greenhouse GDPR consent boxes and guardVerdict refuses a disabled checkbox', () => {
+  const snapshot = validateSnapshot(structuredClone(greenhouseGdprRead));
+  const processingControls = controlsFor(snapshot, 'greenhouse', 'gdpr_processing_consent_given');
+  assert.deepEqual(processingControls.map((control) => control.id), ['gdpr_processing_consent_given_1']);
+  const retentionControls = controlsFor(snapshot, 'greenhouse', 'gdpr_retention_consent_given');
+  assert.deepEqual(retentionControls.map((control) => control.id), ['gdpr_retention_consent_given_1']);
+
+  const readRetention = readField(
+    { fieldKey: 'gdpr_retention_consent_given', label: 'Retention', kind: 'checkbox', value: null },
+    retentionControls,
+    { snapshot, options: [], source: 'greenhouse' },
+  );
+  assert.equal(readRetention.present, true);
+
+  const known = new Set();
+  for (const control of snapshot.controls) {
+    if (control.name?.startsWith('gdpr_')) continue;
+    if (control.id) known.add(control.id);
+    if (control.type === 'checkbox' && control.name) known.add(control.name);
+  }
+  const unplanned = unplannedControls(snapshot, 'greenhouse', known);
+  assert.deepEqual(
+    unplanned.map(({ key, kind, required }) => ({ key, kind, required })),
+    [
+      { key: 'gdpr_processing_consent_given', kind: 'checkbox', required: true },
+      { key: 'gdpr_retention_consent_given', kind: 'checkbox', required: false },
+    ],
+  );
+  known.add('gdpr_processing_consent_given');
+  known.add('gdpr_retention_consent_given');
+  assert.deepEqual(unplannedControls(snapshot, 'greenhouse', known), []);
+
+  assert.equal(
+    guardVerdict({ count: 1, tag: 'input', type: 'checkbox', visible: true, disabled: true }, 'check'),
+    'cv-apply refused to check: the checkbox or radio button is disabled.',
+  );
+  assert.equal(
+    guardVerdict({ count: 1, tag: 'input', type: 'checkbox', visible: true, disabled: false }, 'check'),
+    null,
+  );
+});
 
 test('a saved Discord page read has no required unplanned control once its demographic questions and consent checkbox are planned', () => {
   const snapshot = validateSnapshot(structuredClone(greenhouseDemographicRead));

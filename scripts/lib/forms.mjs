@@ -24,6 +24,10 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const NUMERIC_ID = /^\d{1,20}$/;
 const GREENHOUSE_STANDARD = new Set(['first_name', 'last_name', 'preferred_name', 'email', 'phone', 'location', 'resume', 'resume_text', 'cover_letter', 'cover_letter_text']);
 const GREENHOUSE_DEMOGRAPHIC_CONSENT = 'gdpr_demographic_data_consent_given';
+const GREENHOUSE_PROCESSING_CONSENT = 'gdpr_processing_consent_given';
+const GREENHOUSE_RETENTION_CONSENT = 'gdpr_retention_consent_given';
+export const GREENHOUSE_API_CONSENTS = new Set([GREENHOUSE_PROCESSING_CONSENT, GREENHOUSE_RETENTION_CONSENT]);
+export const GREENHOUSE_LEGACY_CONSENT = 'gdpr_consent_given';
 const LEVER_STANDARD = [
   ['resume', 'Resume/CV', 'file'],
   ['name', 'Full name', 'text'],
@@ -262,16 +266,42 @@ export function parseGreenhouseForm(text) {
       else skip(form, null, textOf(objectOf(raw).label), objectOf(raw).required === true, 'is in a compliance section cv-apply does not read');
     }
   }
+  const compliance = (Array.isArray(doc.data_compliance) ? doc.data_compliance : []).map(objectOf);
+  const company = textOf(doc.company_name) || 'the employer';
   const demographic = objectOf(doc.demographic_questions);
   const demographicQuestions = Array.isArray(demographic.questions) ? demographic.questions : [];
   for (const raw of demographicQuestions) readGreenhouseDemographic(form, raw);
-  const consentApplies = (Array.isArray(doc.data_compliance) ? doc.data_compliance : []).some((entry) => objectOf(entry).demographic_data_consent_applies === true);
-  if (demographicQuestions.length > 0 && consentApplies) {
+  if (demographicQuestions.length > 0 && compliance.some((entry) => entry.demographic_data_consent_applies === true)) {
     addField(form, {
       fieldKey: GREENHOUSE_DEMOGRAPHIC_CONSENT,
-      label: `By checking this box, I consent to ${textOf(doc.company_name) || 'the employer'} collecting, storing, and processing my responses to the demographic data surveys above.`,
+      label: `By checking this box, I consent to ${company} collecting, storing, and processing my responses to the demographic data surveys above.`,
       description: '',
       required: true,
+      kind: 'checkbox',
+      multiline: false,
+      options: [],
+      block: null,
+    });
+  }
+  if (compliance.some((entry) => entry.requires_processing_consent === true)) {
+    addField(form, {
+      fieldKey: GREENHOUSE_PROCESSING_CONSENT,
+      label: `By checking this box, I agree to allow ${company} to store and process my data for the purpose of considering my eligibility regarding my current application for employment.`,
+      description: '',
+      required: true,
+      kind: 'checkbox',
+      multiline: false,
+      options: [],
+      block: null,
+    });
+  }
+  if (compliance.some((entry) => entry.requires_retention_consent === true)) {
+    const days = compliance.map((entry) => entry.retention_period).find((value) => Number.isInteger(value) && value > 0);
+    addField(form, {
+      fieldKey: GREENHOUSE_RETENTION_CONSENT,
+      label: `By checking this box, I agree to allow ${company} to retain my data for future opportunities for employment${days ? ` for up to ${days} days` : ''} after the conclusion of consideration of my current application for employment.`,
+      description: '',
+      required: false,
       kind: 'checkbox',
       multiline: false,
       options: [],

@@ -480,6 +480,7 @@ function createFakeBrowserHarness(home, plan, savedForm, hooks = {}) {
           }
           c.checked = true;
         }
+        if (hooks.onCheck) hooks.onCheck(selector, state);
       },
       uncheck(selector) {
         log.push({ op: 'uncheck', selector });
@@ -2586,4 +2587,115 @@ test('apply prepare --unattended refuses an Ashby job', (t) => {
   const gate = plan.gates.find((g) => g.gate === 'unattended');
   assert.equal(gate?.ok, false);
   assert.match(gate?.reason, /only after the user types send/);
+});
+
+function setupGreenhouseWithGdpr(t, { answerRetention = false } = {}) {
+  const setup = setupGreenhouse(t);
+  const doc = JSON.parse(readyGreenhouseFixture());
+  doc.company_name = 'Dataiku';
+  doc.data_compliance = [
+    {
+      type: 'gdpr',
+      requires_consent: true,
+      requires_processing_consent: true,
+      requires_retention_consent: true,
+      retention_period: 720,
+      demographic_data_consent_applies: false,
+    },
+  ];
+  const form = parseGreenhouseForm(JSON.stringify(doc));
+  saveForm(setup.home, setup.jobId, {
+    source: 'greenhouse',
+    formUrl: 'https://job-boards.greenhouse.io/examplecorp/jobs/4012345',
+    readFrom: 'https://boards-api.greenhouse.io/v1/boards/examplecorp/jobs/4012345?questions=true',
+    fetchedAt: NOW,
+    ...form,
+  });
+  const processing = form.fields.find((f) => f.fieldKey === 'gdpr_processing_consent_given');
+  answerQuestion(setup.home, { jobId: setup.jobId, questionId: processing.questionId, value: true }, { now: NOW });
+  if (answerRetention) {
+    const retention = form.fields.find((f) => f.fieldKey === 'gdpr_retention_consent_given');
+    answerQuestion(setup.home, { jobId: setup.jobId, questionId: retention.questionId, value: true }, { now: NOW });
+  }
+  return { ...setup, form };
+}
+
+test('fillApply ticks Greenhouse privacy consent boxes in order, waiting for the retention box to enable', (t) => {
+  const { home, jobId, form } = setupGreenhouseWithGdpr(t, { answerRetention: true });
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const harness = createFakeBrowserHarness(home, plan, form, {
+    onCheck(selector, state) {
+      if (selector === '[id="gdpr_processing_consent_given_1"]') {
+        const retentionControl = state.controls.find((c) => c.id === 'gdpr_retention_consent_given_1');
+        if (retentionControl) retentionControl.disabled = false;
+      }
+    },
+  });
+  harness.state.controls = harness.state.controls.filter(
+    (c) => c.name !== 'gdpr_processing_consent_given' && c.name !== 'gdpr_retention_consent_given',
+  );
+  harness.state.controls.push(
+    {
+      tag: 'input',
+      type: 'checkbox',
+      id: 'gdpr_processing_consent_given_1',
+      name: 'gdpr_processing_consent_given',
+      label: form.fields.find((f) => f.fieldKey === 'gdpr_processing_consent_given').label,
+      required: true,
+      visible: true,
+      disabled: false,
+      value: '1',
+      checked: false,
+    },
+    {
+      tag: 'input',
+      type: 'checkbox',
+      id: 'gdpr_retention_consent_given_1',
+      name: 'gdpr_retention_consent_given',
+      label: form.fields.find((f) => f.fieldKey === 'gdpr_retention_consent_given').label,
+      required: false,
+      visible: true,
+      disabled: true,
+      value: '1',
+      checked: false,
+    },
+  );
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'review', JSON.stringify(result));
+  assert.equal(harness.state.controls.find((c) => c.id === 'gdpr_processing_consent_given_1').checked, true);
+  assert.equal(harness.state.controls.find((c) => c.id === 'gdpr_retention_consent_given_1').checked, true);
+
+  const processingIdx = harness.log.findIndex((e) => e.op === 'check' && e.selector === '[id="gdpr_processing_consent_given_1"]');
+  const retentionIdx = harness.log.findIndex((e) => e.op === 'check' && e.selector === '[id="gdpr_retention_consent_given_1"]');
+  assert.ok(processingIdx >= 0);
+  assert.ok(retentionIdx > processingIdx);
+  assert.ok(harness.log.slice(processingIdx + 1, retentionIdx).some((e) => e.op === 'read'));
+});
+
+test('fillApply stops and asks for a legacy Greenhouse consent box instead of reporting the planned ones missing', (t) => {
+  const { home, jobId, form } = setupGreenhouseWithGdpr(t, { answerRetention: false });
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const harness = createFakeBrowserHarness(home, plan, form);
+  harness.state.controls = harness.state.controls.filter(
+    (c) => c.name !== 'gdpr_processing_consent_given' && c.name !== 'gdpr_retention_consent_given',
+  );
+  harness.state.controls.push({
+    tag: 'input',
+    type: 'checkbox',
+    id: 'gdpr_consent_given_1',
+    name: 'gdpr_consent_given',
+    label: 'Dataiku has my consent to collect, store, and process my data for the purpose of considering my employment, and for up to 720 days thereafter.*',
+    required: true,
+    visible: true,
+    disabled: false,
+    value: '1',
+    checked: false,
+  });
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'stopped');
+  assert.equal(result.kind, 'unplanned');
+  const saved = loadForm(home, jobId);
+  assert.ok(saved.fields.some((f) => f.fieldKey === 'gdpr_consent_given'));
 });

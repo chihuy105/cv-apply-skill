@@ -374,6 +374,15 @@ function buildFields({ home, job, applicant, pdf }) {
         givenFor: question.answer.givenFor,
         ...(aiDraft ? { draftable: question.draftable === true, description: typeof question.description === 'string' ? question.description : '' } : {}),
       });
+      if (question.required && question.kind === 'checkbox' && question.answer.value === false) {
+        missing.push({
+          fieldKey: question.fieldKey,
+          questionId: question.questionId,
+          label: question.label,
+          required: true,
+          reason: 'The form accepts this box only ticked, and the saved answer is no; cv-apply can apply only after the user answers yes.',
+        });
+      }
       continue;
     }
     if (question.category === 'link') {
