@@ -176,7 +176,8 @@ A Lever board whose link is on `jobs.eu.lever.co` is added with `--region eu`; a
 Lever board names keep their capital letters, because Lever treats `Acme` and `acme` as different boards; Greenhouse and Ashby board names are stored in lower case.
 `board remove <source> <board>` takes one off and `board list` shows them; at most 30 boards can be listed in all.
 A board on Greenhouse's EU job boards (`https://job-boards.eu.greenhouse.io/<board>`) is added and read the same way, with no extra setting: Greenhouse has no separate EU job board API, and `boards-api.greenhouse.io` answers for EU boards too.
-A job that Greenhouse links to `job-boards.eu.greenhouse.io` or `boards.eu.greenhouse.io` keeps a link on `job-boards.eu.greenhouse.io`; cv-apply does not fill forms on Greenhouse's EU job boards yet.
+A job that Greenhouse links to `job-boards.eu.greenhouse.io` or `boards.eu.greenhouse.io` keeps a link on `job-boards.eu.greenhouse.io`.
+A job found before cv-apply read EU boards keeps its older `job-boards.greenhouse.io` link until `apply questions` reads its form, which moves it to the EU link.
 
 The CLI reads each board with one request: `https://boards-api.greenhouse.io/v1/boards/<board>/jobs`, `https://api.lever.co/v0/postings/<board>?mode=json` (`https://api.eu.lever.co/v0/postings/<board>?mode=json` for `--region eu`) or `https://api.ashbyhq.com/posting-api/job-board/<board>`.
 For Lever it then asks for the jobs past the ones it got (`skip=<count>&limit=1`), and when more come back or that check fails, the board counts as not read completely.

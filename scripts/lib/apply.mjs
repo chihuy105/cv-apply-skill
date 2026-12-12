@@ -5,6 +5,7 @@ import { addSubmittedApplication } from './applications.mjs';
 import { APPLY_SOURCES, SUBMITTED_MODES, allowance, localDateOf, noteSubmit, noteSuccess, normalizeLimits, recordStop, submittedRecords, systemTimeZone, utcDateOf } from './apply-limits.mjs';
 import { cvDecisionGate } from './cv-match.mjs';
 import { createDuplicateIndex, normalizeText } from './dedupe.mjs';
+import { LEGACY_EU_GREENHOUSE } from './forms.mjs';
 import { jobKey } from './jobs.mjs';
 import { LINKEDIN_MAX_PDF_BYTES } from './linkedin-apply.mjs';
 import { employerFileName, readLocalCv } from './local-cv.mjs';
@@ -375,6 +376,27 @@ function questionFields(resolved, applicant) {
   return { fields, missing };
 }
 
+function greenhousePageReason(job, page) {
+  if (!page || typeof page !== 'object') {
+    return `The saved form of ${job.id} was read before cv-apply checked which Greenhouse job board serves this job; read it again with apply questions ${job.id}.`;
+  }
+  if (page.region !== 'us' && page.region !== 'eu') {
+    let host = null;
+    try {
+      host = typeof page.url === 'string' ? new URL(page.url).hostname : null;
+    } catch {
+      host = null;
+    }
+    return host
+      ? `Greenhouse sends applicants for ${job.id} to the company's own careers site (${host}), where cv-apply does not fill forms; apply to this job on that page.`
+      : `Greenhouse did not say where the job page of ${job.id} is, so cv-apply does not fill its form; apply to this job on its own page.`;
+  }
+  if (page.region !== (greenhouseRegionOfUrl(job.url) ?? 'us')) {
+    return `The saved form of ${job.id} belongs to another Greenhouse job board than the job's saved link; read it again with apply questions ${job.id}.`;
+  }
+  return null;
+}
+
 function buildFields({ home, job, applicant, pdf }) {
   if (job.source === 'linkedin') {
     const standard = [
@@ -410,8 +432,8 @@ function buildFields({ home, job, applicant, pdf }) {
     };
   }
 
-  const euGreenhouse = job.source === 'greenhouse' && (String(job.sourceId).startsWith('eu-') || greenhouseRegionOfUrl(job.url) === 'eu');
-  const parsedSource = job.source === 'lever' || job.source === 'ashby' || (job.source === 'greenhouse' && !euGreenhouse);
+  const legacyEuGreenhouse = job.source === 'greenhouse' && String(job.sourceId).startsWith('eu-');
+  const parsedSource = job.source === 'lever' || job.source === 'ashby' || (job.source === 'greenhouse' && !legacyEuGreenhouse);
   if (!parsedSource) {
     return {
       form: {
@@ -419,8 +441,8 @@ function buildFields({ home, job, applicant, pdf }) {
         onScreen: true,
         reason: 'This form is known only on screen; the site adapter reads every field before anything is filled.',
       },
-      formGate: euGreenhouse
-        ? { gate: 'form', ok: false, reason: "cv-apply does not fill forms on Greenhouse's EU job boards yet; apply to this job on its own page." }
+      formGate: legacyEuGreenhouse
+        ? { gate: 'form', ok: false, reason: LEGACY_EU_GREENHOUSE }
         : { gate: 'form', ok: true, reason: null },
       fields: [
         { section: 'standard', fieldKey: 'resume', label: 'Resume/CV', kind: 'file', required: true, value: pdf ? pdf.name : null, origin: 'cv-pdf' },
@@ -466,6 +488,17 @@ function buildFields({ home, job, applicant, pdf }) {
     return {
       form: { known: false, reason },
       formGate: { gate: 'form', ok: false, reason },
+      fields: [],
+      missing: [],
+      onScreenOnly: [],
+    };
+  }
+
+  const pageReason = job.source === 'greenhouse' ? greenhousePageReason(job, resolved.page) : null;
+  if (pageReason) {
+    return {
+      form: { known: false, reason: pageReason },
+      formGate: { gate: 'form', ok: false, reason: pageReason },
       fields: [],
       missing: [],
       onScreenOnly: [],
@@ -628,6 +661,8 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
       unattendedReason = 'cv-apply does not send LinkedIn applications unattended.';
     } else if (job.source === 'ashby') {
       unattendedReason = 'cv-apply sends Ashby applications only after the user types send.';
+    } else if (job.source === 'greenhouse' && greenhouseRegionOfUrl(job.url) === 'eu') {
+      unattendedReason = "cv-apply sends applications on Greenhouse's EU job boards only after the user types send.";
     } else if (formBundle.form.known !== true) {
       unattendedReason = 'cv-apply sends unattended only to Greenhouse and Lever forms it has read with apply questions.';
     } else if (unknownBlocks.length > 0) {

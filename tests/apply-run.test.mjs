@@ -687,6 +687,50 @@ test('fillApply stops with host when the form window never leaves about:blank', 
   assert.equal(result.kind, 'host');
 });
 
+function moveGreenhouseToEu(home, jobId, form) {
+  const euUrl = 'https://job-boards.eu.greenhouse.io/examplecorp/jobs/4012345';
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[jobId].url = euUrl;
+  });
+  const euForm = { ...form, page: { url: euUrl, region: 'eu' } };
+  saveForm(home, jobId, {
+    source: 'greenhouse',
+    formUrl: euUrl,
+    readFrom: 'https://boards-api.greenhouse.io/v1/boards/examplecorp/jobs/4012345?questions=true',
+    fetchedAt: NOW,
+    ...euForm,
+  });
+  return euForm;
+}
+
+test('fillApply fills a Greenhouse EU form on the EU job board to review', (t) => {
+  const { home, jobId, form } = setupGreenhouse(t);
+  const euForm = moveGreenhouseToEu(home, jobId, form);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(plan.ready, true, JSON.stringify(plan.gates));
+  const harness = createFakeBrowserHarness(home, plan, euForm);
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'review');
+  const open = harness.log.find((e) => e.op === 'open');
+  assert.equal(open.url, 'https://job-boards.eu.greenhouse.io/examplecorp/jobs/4012345');
+});
+
+test('fillApply stops with host when a Greenhouse EU form window moves to the US job board', (t) => {
+  const { home, jobId, form } = setupGreenhouse(t);
+  const euForm = moveGreenhouseToEu(home, jobId, form);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const harness = createFakeBrowserHarness(home, plan, euForm, {
+    onRead: (state) => {
+      state.url = 'https://job-boards.greenhouse.io/examplecorp/jobs/4012345';
+    },
+  });
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'stopped');
+  assert.equal(result.kind, 'host');
+});
+
 test('fillApply stops when no Greenhouse place suggestion matches the applicant location exactly', (t) => {
   const { home, jobId, form } = setupGreenhouseWithLocation(t);
   const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
