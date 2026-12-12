@@ -26,7 +26,7 @@ import {
 import { allowance, normalizeLimits, submittedRecords } from '../scripts/lib/apply-limits.mjs';
 import { withRunLock } from '../scripts/lib/discover.mjs';
 import { parseGreenhouseForm } from '../scripts/lib/forms.mjs';
-import { answerQuestion, loadForm, requireJobId, saveForm } from '../scripts/lib/questions.mjs';
+import { answerQuestion, loadForm, mentionsSensitive, requireJobId, saveForm } from '../scripts/lib/questions.mjs';
 import { disableApply, disableUnattended, disableUnattendedAiAnswers, enableApply, enableUnattended, enableUnattendedAiAnswers, setApplicant, upsertProfile, useAutoPdf } from '../scripts/lib/settings.mjs';
 import { UserError, acquireApplyLock, initHome, readApplyLock, readDocument, readOptionalDocument, updateDocument, withLock } from '../scripts/lib/store.mjs';
 
@@ -1026,6 +1026,15 @@ test('even with AI answers on, the unattended gate refuses an AI-written answer 
   assert.equal(gateOf(sensitivePlan, 'unattended').ok, false);
   assert.match(gateOf(sensitivePlan, 'unattended').reason, /not a free-text answer written for this job/);
 
+  saveForm(home, jobId, {
+    ...saved,
+    fields: saved.fields.map((f) => (f.fieldKey === 'question_1006' ? { ...f, description: 'Have you previously worked at Example Corp? Please also state your salary expectations.' } : f)),
+  });
+  answerQuestion(home, { jobId, questionId: whyId, value: 'I have shipped backend payment APIs in Python and want to build them with Example Corp.', source: 'ai-draft' }, { now: NOW });
+  const mixedPlan = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+  assert.equal(gateOf(mixedPlan, 'unattended').ok, false);
+  assert.match(gateOf(mixedPlan, 'unattended').reason, /not a free-text answer written for this job/);
+
   saveForm(home, jobId, saved);
   const q5Id = form.fields.find((f) => f.fieldKey === 'question_1005').questionId;
   updateDocument(home, 'questions', (doc) => {
@@ -1040,6 +1049,15 @@ test('even with AI answers on, the unattended gate refuses an AI-written answer 
 
   const assisted = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
   assert.equal(assisted.ready, true);
+});
+
+test('mentionsSensitive checks every sensitive rule, not only the first match', () => {
+  assert.equal(mentionsSensitive('Have you previously worked at Acme? Please state your salary expectations.'), true);
+  assert.equal(mentionsSensitive('Would you relocate? Do you need visa sponsorship?'), true);
+  assert.equal(mentionsSensitive('State your gender.'), true);
+  assert.equal(mentionsSensitive('Share how you use AI. Feel free to include a link to your GitHub or portfolio.'), false);
+  assert.equal(mentionsSensitive('A few sentences are enough.'), false);
+  assert.equal(mentionsSensitive(''), false);
 });
 
 test('answerQuestion still refuses an AI-written answer on a question that is not draftable while AI answers are on', (t) => {

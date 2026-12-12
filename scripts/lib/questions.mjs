@@ -76,6 +76,13 @@ export function isSensitiveCategory(category) {
   return (RULES.find((rule) => rule.category === category) ?? OTHER).sensitive;
 }
 
+export function mentionsSensitive(text) {
+  const normalized = normalizeText(String(text ?? ''));
+  const padded = ` ${normalized} `;
+  const tokens = normalized.split(' ').filter(Boolean);
+  return RULES.some((rule) => rule.sensitive && (rule.phrases.some((phrase) => padded.includes(` ${phrase} `)) || rule.stems.some((stem) => tokens.some((token) => token.startsWith(stem)))));
+}
+
 function stripWorkWords(text) {
   let padded = ` ${text} `;
   for (const phrase of WORK_PHRASES) padded = padded.split(` ${phrase} `).join(' ');

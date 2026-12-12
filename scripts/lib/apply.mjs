@@ -8,7 +8,7 @@ import { createDuplicateIndex, normalizeText } from './dedupe.mjs';
 import { jobKey } from './jobs.mjs';
 import { employerFileName, readLocalCv } from './local-cv.mjs';
 import { countPdfPages, readGeneratedPdf } from './pdf.mjs';
-import { categoryOfText, isSensitiveCategory, requireJobId, resolveForm } from './questions.mjs';
+import { mentionsSensitive, requireJobId, resolveForm } from './questions.mjs';
 import { applicantOf, applySettings, companyKey, isLocalCvId, listApplySources } from './settings.mjs';
 import { SOURCES, identifyJobUrl } from './sources.mjs';
 import { SCHEMA_VERSION, UserError, assertNoApplyLock, readApplyLock, readDocument, readOptionalDocument, releaseApplyLock, withLock, writeDocument } from './store.mjs';
@@ -494,7 +494,7 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
     const unknownBlocks = (Array.isArray(formBundle.onScreenOnly) ? formBundle.onScreenOnly : []).filter((entry) => !entry || !entry.fieldKey);
     const overlap = job.cvDecision && typeof job.cvDecision.overlapPercent === 'number' ? job.cvDecision.overlapPercent : null;
     const aiDrafts = (Array.isArray(formBundle.fields) ? formBundle.fields : []).filter((field) => field.origin === 'ai-draft');
-    const unsafeDrafts = aiDrafts.filter((field) => field.draftable !== true || field.scope !== 'never' || field.givenFor !== job.id || isSensitiveCategory(categoryOfText(field.description ?? '')));
+    const unsafeDrafts = aiDrafts.filter((field) => field.draftable !== true || field.scope !== 'never' || field.givenFor !== job.id || mentionsSensitive(field.description ?? ''));
     const draftLabels = (list) => list.map((field) => field.label).join(', ').slice(0, 300);
     if (!apply.unattended) {
       unattendedReason = 'Unattended sending is off; the user turns it on with apply unattended on --accept-risk.';
