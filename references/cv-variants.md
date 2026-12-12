@@ -158,7 +158,7 @@ Handle every response carefully:
   4. Tell the user plainly that the tailored CV is ready, give its `editorUrl` (`https://cvbuilderkit.com/cv/<cvId>`), summarise what was rewritten (skills, summary, headline, and any skills added that were not in their original CV), and note that they can review or edit the copy anytime on their CVBuilderKit dashboard (`https://cvbuilderkit.com`), where it appears labeled `Based on <original title>`.
 - **Account CV cap (`cv_limit_reached`)**:
   - Copies per original CV are unlimited up to the user's account CV limit.
-  - When `create_cv_variant` returns `Error code: cv_limit_reached` (or says the account has reached its CV limit), tell the user plainly that their CVBuilderKit account has reached its CV limit and ask them to delete an existing CV on `https://cvbuilderkit.com` or upgrade their account to make room.
+  - When `create_cv_variant` returns `Error code: cv_limit_reached` (or says the account has reached its CV limit), tell the user plainly that their CVBuilderKit account has reached its CV limit, and offer to remove CVs they no longer need (`references/setup.md`, "Remove or replace a CV"), or let them delete one on `https://cvbuilderkit.com` or upgrade their account to make room. Once room is freed, run Step 4b again for the same draft before calling `create_cv_variant`.
   - Never invent a plan name or price. Stop creating more copies until room is freed.
 - **Uncertain create result (timeout or network error)**:
   - Before retrying `create_cv_variant`, call `list_cvs` to check whether a copy with matching `basedOn.cvId`, `targetCategory` and `title` was just created.

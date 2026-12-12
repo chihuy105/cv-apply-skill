@@ -459,10 +459,18 @@ export function fieldSelector(source, fieldKey, optionValue = null) {
   return base;
 }
 
+const GREENHOUSE_SCREEN_IDS = new Map([['location', ['location', 'candidate-location']]]);
+
+function screenKeys(source, key) {
+  return source === 'greenhouse' ? GREENHOUSE_SCREEN_IDS.get(key) ?? [key] : [key];
+}
+
 export function controlsFor(snapshot, source, fieldKey) {
   const key = String(fieldKey ?? '').split(',')[0].trim();
   if (!key || !snapshot || !Array.isArray(snapshot.controls)) return [];
-  return snapshot.controls.filter((control) => (source === 'greenhouse' ? control.id === key : control.name === key));
+  if (source !== 'greenhouse') return snapshot.controls.filter((control) => control.name === key);
+  const ids = screenKeys(source, key);
+  return snapshot.controls.filter((control) => ids.includes(control.id));
 }
 
 export function readField(field, controls, { snapshot, pdfName = null, options = [], source = null } = {}) {
@@ -587,7 +595,7 @@ export function compareField(field, read, { applicantLocation = null, options = 
 }
 
 export function unplannedControls(snapshot, source, knownKeys) {
-  const known = knownKeys instanceof Set ? knownKeys : new Set(knownKeys);
+  const known = new Set([...knownKeys].flatMap((key) => screenKeys(source, key)));
   const ignored = new Set(IGNORED_KEYS[source] ?? []);
   const groups = new Map();
 

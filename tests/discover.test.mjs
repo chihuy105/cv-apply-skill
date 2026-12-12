@@ -9,12 +9,14 @@ import { BrowserError, LOAD_CARDS_SCRIPT, createAgentBrowser, discover, newRunSu
 import { classifyLinkedInPage } from '../scripts/lib/linkedin-guard.mjs';
 import { buildSearchUrl } from '../scripts/lib/search-url.mjs';
 import { MIN_AGENT_BROWSER, addBoard, upsertProfile } from '../scripts/lib/settings.mjs';
+import { identityKeys } from '../scripts/lib/apply.mjs';
 import { UserError, initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
 
 const fixture = readFileSync(new URL('./fixtures/linkedin-search-cards.html', import.meta.url), 'utf8');
 const liveFixture = readFileSync(new URL('./fixtures/linkedin-search-results-live.html', import.meta.url), 'utf8');
 const greenhouseFixture = readFileSync(new URL('./fixtures/ats-greenhouse.json', import.meta.url), 'utf8');
 const itviecFixture = readFileSync(new URL('./fixtures/itviec-search.html', import.meta.url), 'utf8');
+const jobPageFixture = readFileSync(new URL('./fixtures/linkedin-job-page.html', import.meta.url), 'utf8');
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
 const FIXED_TIME = '2026-11-30T10:20:30.000Z';
 
@@ -46,6 +48,7 @@ function setupHome(t, { withLeader = true } = {}) {
   updateDocument(home, 'config', (config) => {
     config.browser.signedInAt = '2026-11-30T00:00:00.000Z';
     config.companyBlocklist = ['Contoso Ltd'];
+    config.linkedinDetail = { perRun: 0 };
   });
   updateDocument(home, 'profiles', (doc) => {
     upsertProfile(doc, {
@@ -82,7 +85,7 @@ function setupHome(t, { withLeader = true } = {}) {
   return home;
 }
 
-function makeFakeBrowser({ pagesByLocation = {}, pagesByOpenIndex = {}, throwOnOpenIndex = null } = {}) {
+function makeFakeBrowser({ pagesByLocation = {}, pagesByOpenIndex = {}, throwOnOpenIndex = null, jobPage = null } = {}) {
   const calls = [];
   let openIndex = -1;
   let current = null;
@@ -100,7 +103,9 @@ function makeFakeBrowser({ pagesByLocation = {}, pagesByOpenIndex = {}, throwOnO
     };
     const byLoc = typeof pagesByLocation[loc] === 'function' ? pagesByLocation[loc](openedUrl, index) : pagesByLocation[loc];
     const byIdx = typeof pagesByOpenIndex[index] === 'function' ? pagesByOpenIndex[index](openedUrl, index) : pagesByOpenIndex[index];
-    return { ...base, ...(byLoc ?? {}), ...(byIdx ?? {}) };
+    const view = /\/jobs\/view\/(\d+)\//.exec(openedUrl);
+    const byJob = view && typeof jobPage === 'function' ? jobPage(view[1], openedUrl) : null;
+    return { ...base, ...(byLoc ?? {}), ...(byIdx ?? {}), ...(byJob ?? {}) };
   }
 
   function activePage() {
@@ -157,7 +162,7 @@ function makeFakeBrowser({ pagesByLocation = {}, pagesByOpenIndex = {}, throwOnO
       },
       evaluate(script) {
         calls.push({ method: 'evaluate', script });
-        return page.evaluateResult;
+        return activePage().evaluateResult;
       },
     };
   };
@@ -203,6 +208,20 @@ function seedJobs(home) {
   updateDocument(home, 'applications', (doc) => {
     doc.applications.push({ jobId: 'linkedin:4000000002', profileId: 'mobile', cvId: 'cv-1', submittedAt: '2026-01-02T00:00:00.000Z', mode: 'manual', ats: 'linkedin', status: 'submitted', notes: '' });
   });
+}
+
+function flutterCards() {
+  return ['4300000001', '4300000002', '4300000003']
+    .map((id, index) => `<li><div componentkey="job-card-component-ref-${id}"><a href="https://www.linkedin.com/jobs/view/${id}/"><p><span aria-hidden="true">${index === 2 ? 'Backend Engineer' : 'Senior Flutter Engineer'} ${id}</span></p></a><p>Acme Mobile ${id}</p><p>Remote</p></div></li>`)
+    .join('');
+}
+
+function detailJobPage(fields = {}) {
+  return (id, url) => ({ title: 'Senior Flutter Engineer | Acme | LinkedIn', evaluateResult: JSON.stringify({ url, html: jobPageFixture.replaceAll('4200000001', id) }), ...fields });
+}
+
+function linkedinCard(id, title = 'Senior Flutter Engineer') {
+  return { id, source: 'linkedin', url: `https://www.linkedin.com/jobs/view/${id}/`, title, company: `Acme ${id}`, location: 'Remote', workType: null, postedAt: null, easyApply: null };
 }
 
 test('discover skips reposts, keeps them as alternates and closes unseen new jobs after a complete run', async (t) => {
@@ -1368,4 +1387,133 @@ test('runDiscovery prunes closed descriptions older than 60 days', async (t) => 
   assert.equal(summary.descriptions.removed, 1);
   assert.equal(existsSync(join(home, 'descriptions', 'greenhouse_901.txt')), false);
   assert.equal(readDocument(home, 'jobs').jobs['greenhouse:901'].descriptionFile, undefined);
+});
+
+test('discover opens new matching LinkedIn job pages after saving jobs and saves their descriptions', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  updateDocument(home, 'config', (config) => {
+    config.linkedinDetail = { perRun: 2 };
+  });
+  const { factory, calls } = makeFakeBrowser({ pagesByLocation: { Remote: { cardsHtml: flutterCards() }, Singapore: { cardsHtml: flutterCards() } }, jobPage: detailJobPage() });
+  const { summary, exitCode } = await discover({ home, agentBrowserVersion: MIN_AGENT_BROWSER, browserFactory: factory, sleep: async () => {}, random: () => 0.5, clock: () => new Date(FIXED_TIME) });
+  assert.equal(exitCode, 0);
+  assert.deepEqual(summary.descriptions.jobPages, { limit: 2, opened: 2, saved: 2, failed: 0, deferred: 0, reason: null, stop: null });
+  assert.equal(summary.descriptions.saved, 2);
+  const opened = calls.filter((call) => call.method === 'open' && call.url.includes('/jobs/view/')).map((call) => call.url);
+  assert.deepEqual(opened, ['https://www.linkedin.com/jobs/view/4300000001/', 'https://www.linkedin.com/jobs/view/4300000002/']);
+  assert.equal(calls.at(-1).method, 'close');
+  const jobs = readDocument(home, 'jobs').jobs;
+  for (const id of ['linkedin:4300000001', 'linkedin:4300000002']) {
+    assert.equal(jobs[id].descriptionSource, 'detail-page');
+    assert.equal(jobs[id].easyApply, true);
+    assert.ok(readFileSync(join(home, jobs[id].descriptionFile), 'utf8').startsWith('Senior Flutter Engineer\n'));
+  }
+  assert.equal(jobs['linkedin:4300000003'].descriptionFile, undefined);
+  assert.match(readFileSync(join(home, summary.files.markdown), 'utf8'), /## LinkedIn job pages/);
+});
+
+test('discover stops with exit 3 when a LinkedIn job page shows a wall, after jobs were saved and closed', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  updateDocument(home, 'config', (config) => {
+    config.linkedinDetail = { perRun: 2 };
+  });
+  const { factory, calls } = makeFakeBrowser({ pagesByLocation: { Remote: { cardsHtml: flutterCards() }, Singapore: { cardsHtml: flutterCards() } }, jobPage: detailJobPage({ url: 'https://www.linkedin.com/checkpoint/challenge/abc' }) });
+  const { summary, exitCode } = await discover({ home, agentBrowserVersion: MIN_AGENT_BROWSER, browserFactory: factory, sleep: async () => {}, random: () => 0.5, clock: () => new Date(FIXED_TIME) });
+  assert.equal(exitCode, 3);
+  assert.equal(summary.outcome, 'stopped');
+  assert.equal(summary.sources[0].status, 'ok');
+  assert.equal(summary.stop.state, 'checkpoint');
+  assert.equal(summary.stop.searchUrl, 'https://www.linkedin.com/jobs/view/4300000001/');
+  assert.equal(summary.descriptions.jobPages.stop.state, 'checkpoint');
+  assert.equal(summary.descriptions.jobPages.opened, 1);
+  assert.equal(summary.descriptions.jobPages.deferred, 2);
+  assert.equal(calls.filter((call) => call.method === 'open' && call.url.includes('/jobs/view/')).length, 1);
+  const jobs = readDocument(home, 'jobs').jobs;
+  assert.equal(jobs['linkedin:4300000001'].status, 'new');
+  assert.equal(jobs['linkedin:4300000001'].descriptionFile, undefined);
+});
+
+test('discover opens no job page when the LinkedIn search itself was stopped', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  updateDocument(home, 'config', (config) => {
+    config.linkedinDetail = { perRun: 2 };
+  });
+  const { factory, calls } = makeFakeBrowser({ pagesByLocation: { Remote: { url: 'https://www.linkedin.com/checkpoint/challenge/abc' } }, jobPage: detailJobPage() });
+  const { summary, exitCode } = await discover({ home, agentBrowserVersion: MIN_AGENT_BROWSER, browserFactory: factory, sleep: async () => {}, random: () => 0.5, clock: () => new Date(FIXED_TIME) });
+  assert.equal(exitCode, 3);
+  assert.equal(calls.some((call) => call.method === 'open' && call.url.includes('/jobs/view/')), false);
+  assert.equal(summary.descriptions.jobPages.opened, 0);
+});
+
+test('runDiscovery lets a LinkedIn job page stop replace a blocked ITviec stop', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  const linkedin = {
+    source: 'linkedin',
+    read: async (found) => {
+      found.push({ profileId: 'mobile', card: linkedinCard('4300000001') });
+      return { status: 'ok', reason: null, complete: true, closeScope: { profileIds: ['mobile'] } };
+    },
+    describe: async () => ({ descriptionSource: 'detail-page', limit: 2, texts: new Map(), details: new Map(), failed: [], deferred: 1, opened: 1, reason: null, stop: { state: 'checkpoint', reason: 'LinkedIn is showing a security checkpoint, verification code or 2FA step.', url: 'https://www.linkedin.com/jobs/view/4300000001/' } }),
+  };
+  const itviec = { source: 'itviec', read: async () => ({ status: 'blocked', reason: 'ITviec showed a check page.' }) };
+  const { summary, exitCode } = await runDiscovery({ home, summary: runnerSummary(), sources: [linkedin, itviec], blocklist: [], clock: () => new Date(FIXED_TIME) });
+  assert.equal(exitCode, 3);
+  assert.equal(summary.stop.state, 'checkpoint');
+  assert.equal(summary.stop.searchUrl, 'https://www.linkedin.com/jobs/view/4300000001/');
+  assert.equal(summary.descriptions.jobPages.stop.state, 'checkpoint');
+});
+
+test('runDiscovery saves job page details, keeps Greenhouse counters apart and never touches a pasted description', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  mkdirSync(join(home, 'descriptions'), { recursive: true, mode: 0o700 });
+  writeFileSync(join(home, 'descriptions', 'linkedin_4300000002.txt'), 'Pasted by hand.\n', { mode: 0o600 });
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs['linkedin:4300000002'] = seededJob('linkedin:4300000002', { title: 'Senior Flutter Engineer', company: 'Acme 4300000002', normalizedCompany: 'acme 4300000002', descriptionFile: 'descriptions/linkedin_4300000002.txt', descriptionSource: 'pasted' });
+  });
+  const seen = [];
+  const linkedin = {
+    source: 'linkedin',
+    read: async (found) => {
+      found.push({ profileId: 'mobile', card: linkedinCard('4300000001') }, { profileId: 'mobile', card: linkedinCard('4300000002') });
+      return { status: 'ok', reason: null, complete: true, closeScope: { profileIds: ['mobile'] } };
+    },
+    describe: async (candidates) => {
+      seen.push(...candidates.map((job) => job.id));
+      return {
+        descriptionSource: 'detail-page',
+        limit: 2,
+        texts: new Map([['linkedin:4300000001', 'Role from the job page']]),
+        details: new Map([['linkedin:4300000001', { easyApply: false, applyUrl: 'https://job-boards.greenhouse.io/acme/jobs/123' }]]),
+        failed: [],
+        deferred: 2,
+        opened: 1,
+        reason: 'linkedin note',
+        stop: null,
+      };
+    },
+  };
+  const greenhouse = {
+    source: 'greenhouse',
+    read: async (found) => {
+      found.push({ profileId: 'mobile', card: { id: '501', source: 'greenhouse', board: 'acme', url: 'https://job-boards.greenhouse.io/acme/jobs/501', title: 'Flutter Engineer', company: 'Acme', location: 'Remote', workType: null, postedAt: null, easyApply: null } });
+      return { status: 'ok', reason: null, complete: true, closeScope: { profileIds: ['mobile'], boards: ['acme'] } };
+    },
+    describe: async () => ({ texts: new Map(), fetched: 0, failed: ['greenhouse:501'], deferred: 0, reason: 'greenhouse note' }),
+  };
+  const { summary, exitCode } = await runDiscovery({ home, summary: runnerSummary(), sources: [linkedin, greenhouse], blocklist: [], clock: () => new Date(FIXED_TIME) });
+  assert.equal(exitCode, 0);
+  assert.deepEqual(seen, ['linkedin:4300000001']);
+  assert.equal(summary.descriptions.failed, 1);
+  assert.equal(summary.descriptions.deferred, 0);
+  assert.equal(summary.descriptions.reason, 'greenhouse note');
+  assert.equal(summary.descriptions.readOneByOne, 0);
+  assert.deepEqual(summary.descriptions.jobPages, { limit: 0, opened: 1, saved: 1, failed: 0, deferred: 2, reason: 'linkedin note', stop: null });
+  assert.equal(summary.descriptions.saved, 1);
+  const jobs = readDocument(home, 'jobs').jobs;
+  assert.equal(jobs['linkedin:4300000001'].descriptionSource, 'detail-page');
+  assert.equal(jobs['linkedin:4300000001'].easyApply, false);
+  assert.equal(jobs['linkedin:4300000001'].applyUrl, 'https://job-boards.greenhouse.io/acme/jobs/123');
+  assert.ok(identityKeys(jobs['linkedin:4300000001']).includes('greenhouse:123'));
+  assert.equal(readFileSync(join(home, 'descriptions', 'linkedin_4300000002.txt'), 'utf8'), 'Pasted by hand.\n');
+  assert.equal(jobs['linkedin:4300000002'].descriptionSource, 'pasted');
 });

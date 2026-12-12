@@ -28,6 +28,7 @@ import {
   removeProfile,
   setApplicant,
   setDailyCap,
+  setLinkedinDetail,
   upsertProfile,
   useAutoPdf,
   useOwnPdf,
@@ -35,7 +36,7 @@ import {
 import { classifyLinkedInPage, hasSessionCookie } from './lib/linkedin-guard.mjs';
 import { createAgentBrowser, discover, withRunLock } from './lib/discover.mjs';
 import { VN_SOURCE_TERMS, applyFallback, finishCheckWindow, openCheckWindow, planFallback } from './lib/vn-boards.mjs';
-import { checkChromeSession, chromeScript, ingestChromeRun, planChromeRun, validateReadEntry } from './lib/chrome.mjs';
+import { checkChromeSession, chromeScript, ingestChromeDetails, ingestChromeRun, planChromeDetails, planChromeRun, validateReadEntry } from './lib/chrome.mjs';
 import { addManualJobFromInput } from './lib/manual.mjs';
 import { forgetDescription, showJob } from './lib/descriptions.mjs';
 import { parseSearchUrl } from './lib/search-url.mjs';
@@ -48,12 +49,16 @@ import { readJobTags } from './lib/job-tags.mjs';
 import { answerQuestion, forgetQuestion, listQuestions, searchOptions } from './lib/questions.mjs';
 import { DEFAULT_MAX_WRITES, recordSync, syncAnswers, unbindSync } from './lib/answer-sync.mjs';
 import { generatePdf, readGeneratedPdf } from './lib/pdf.mjs';
+import { openSignInLink, parseSignInLink } from './lib/sign-in-link.mjs';
 import { addLocalCv, listLocalCvs, readLocalCv, removeLocalCv, showLocalCv } from './lib/local-cv.mjs';
+import { planCvDeletion, recordDeletedCvs } from './lib/cv-delete.mjs';
+import { checkCvForSampleContent } from './lib/sample-content.mjs';
 
 const USAGE = `Usage: cv-apply <command>
   init
   status [--browser chrome|agent-browser]
   connector record --cv-count <n>
+  connector open              (the CVBuilderKit sign-in link on stdin; opens it in the default browser)
   browser mark-signed-in
   guard --url <url> [--title <title>] [--cookies-stdin]
   chrome script
@@ -61,6 +66,8 @@ const USAGE = `Usage: cv-apply <command>
   discover [--profile <id>]... [--pages <1-5>] [--headed] [--source <key>]...
   discover plan [--profile <id>]... [--pages <1-5>]
   discover ingest [--profile <id>]... [--pages <1-5>]   (Claude in Chrome reads as JSON on stdin)
+  discover detail plan --run <id>     (Claude in Chrome: the LinkedIn job pages to read after discover ingest)
+  discover detail ingest --run <id>   (Claude in Chrome job page reads as JSON on stdin)
   discover fallback           (the skill's reading of a saved page as JSON on stdin)
   job add                     (one job as JSON on stdin)
   job list [--status <s...>] [--company <q>] [--limit <n>]
@@ -100,11 +107,15 @@ const USAGE = `Usage: cv-apply <command>
   question sync unbind
   cv match                    (CV tags and job tags as JSON on stdin)
   cv decide [jobId]           (job tags and optional candidates as JSON on stdin)
+  cv check                    (the get_cv result as JSON on stdin; reports CVBuilderKit example content per section)
   cv local add <path>         (copies a PDF CV on this computer into the data folder; prints its local cvId, text and suggested tags)
   cv local show <cvId>
   cv local list
   cv local remove <cvId>
+  cv delete plan              (the list_cvs result, every list_job_applications page and the cvIds to remove as JSON on stdin; writes nothing)
+  cv delete record            (the cvIds delete_cv deleted as JSON on stdin; deletes their generated PDFs)
   cap set <n> [--accept-risk]
+  detail set <n>              (LinkedIn job pages one discovery run may open, 0 to 25, default 10)
   profile upsert              (one profile as JSON on stdin)
   profile from-url            (one LinkedIn job search URL on stdin)
   profile remove <id>
@@ -166,6 +177,7 @@ async function run(argv) {
       'accept-risk': { type: 'boolean' },
       profile: { type: 'string', multiple: true },
       pages: { type: 'string' },
+      run: { type: 'string' },
       source: { type: 'string', multiple: true },
       done: { type: 'boolean' },
       headed: { type: 'boolean' },
@@ -227,6 +239,10 @@ async function run(argv) {
       return 0;
     }
     case 'connector':
+      if (sub === 'open' && rest.length === 0) {
+        print(await openSignInLink(parseSignInLink(readStdin())));
+        return 0;
+      }
       if (sub !== 'record' || rest.length > 0) throw usage();
       print(updateDocument(home, 'config', (config) => recordConnector(config, values['cv-count'])));
       return 0;
@@ -257,6 +273,16 @@ async function run(argv) {
       throw usage();
     }
     case 'discover': {
+      if (sub === 'detail' && rest.length === 1 && (rest[0] === 'plan' || rest[0] === 'ingest')) {
+        if (values.source || values.headed || values.profile || values.pages) throw new UserError('discover detail takes only --run <id>.');
+        if (rest[0] === 'plan') {
+          print(planChromeDetails({ home, runId: values.run }));
+          return 0;
+        }
+        const { summary, exitCode } = await ingestChromeDetails({ home, runId: values.run, input: parseJson(readStdin(), 'The detail ingest input') });
+        print(summary);
+        return exitCode;
+      }
       if ((sub === 'plan' || sub === 'ingest') && rest.length === 0) {
         if (values.source) throw new UserError('--source applies only to the agent-browser discover command.');
         if (values.headed) throw new UserError('--headed applies only to the agent-browser discover command.');
@@ -488,6 +514,18 @@ async function run(argv) {
         print(decideCvForJob(home, input, { jobId }));
         return 0;
       }
+      if (sub === 'check' && rest.length === 0) {
+        print(checkCvForSampleContent(parseJson(readStdin(), 'The cv check input')));
+        return 0;
+      }
+      if (sub === 'delete' && rest.length === 1 && rest[0] === 'plan') {
+        print(planCvDeletion(home, parseJson(readStdin(), 'The cv delete plan input')));
+        return 0;
+      }
+      if (sub === 'delete' && rest.length === 1 && rest[0] === 'record') {
+        print(recordDeletedCvs(home, parseJson(readStdin(), 'The cv delete record input')));
+        return 0;
+      }
       if (sub === 'local') {
         const [action, arg, ...extra] = rest;
         if (action === 'add' && arg !== undefined && extra.length === 0) {
@@ -511,6 +549,10 @@ async function run(argv) {
     case 'cap':
       if (sub !== 'set' || rest.length !== 1) throw usage();
       print(updateDocument(home, 'config', (config) => setDailyCap(config, rest[0], values['accept-risk'] === true)));
+      return 0;
+    case 'detail':
+      if (sub !== 'set' || rest.length !== 1) throw usage();
+      print(updateDocument(home, 'config', (config) => setLinkedinDetail(config, rest[0])));
       return 0;
     case 'profile': {
       if (sub === 'list' && rest.length === 0) {

@@ -233,6 +233,20 @@ test('E: parseGreenhouseForm maps fields, standard, onScreenOnly and compliance'
   assert.match(ghLong.onScreenOnly[0].reason, /more than the 500 cv-apply lists/);
 });
 
+test('E2: parseGreenhouseForm reads location questions as one location field and drops the hidden coordinates', () => {
+  const doc = JSON.parse(greenhouseFixture);
+  doc.location_questions = [
+    { description: null, label: 'Longitude', required: true, fields: [{ name: 'longitude', type: 'input_hidden', values: [] }] },
+    { description: null, label: 'Latitude', required: true, fields: [{ name: 'latitude', type: 'input_hidden', values: [] }] },
+    { description: null, label: 'Location', required: true, fields: [{ name: 'location', type: 'input_text', values: [] }] },
+  ];
+  const parsed = parseGreenhouseForm(JSON.stringify(doc));
+  assert.deepEqual(parsed.standard.filter((f) => f.fieldKey === 'location'), [{ fieldKey: 'location', label: 'Location', required: true, kind: 'text' }]);
+  const labels = [...parsed.fields, ...parsed.standard, ...parsed.onScreenOnly].map((f) => f.label);
+  assert.equal(labels.includes('Longitude'), false);
+  assert.equal(labels.includes('Latitude'), false);
+});
+
 test('F: parseLeverForm maps standard, urls, cards and skips unsafe shapes', () => {
   const parsed = parseLeverForm(leverFixture);
   assert.deepEqual(

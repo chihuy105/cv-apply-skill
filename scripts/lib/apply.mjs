@@ -7,8 +7,9 @@ import { cvDecisionGate } from './cv-match.mjs';
 import { createDuplicateIndex, normalizeText } from './dedupe.mjs';
 import { jobKey } from './jobs.mjs';
 import { employerFileName, readLocalCv } from './local-cv.mjs';
-import { countPdfPages, readGeneratedPdf } from './pdf.mjs';
+import { countPdfPages, findSampleContentInPdf, readGeneratedPdf } from './pdf.mjs';
 import { mentionsSensitive, requireJobId, resolveForm } from './questions.mjs';
+import { sampleContentReason } from './sample-content.mjs';
 import { applicantOf, applySettings, companyKey, isLocalCvId, listApplySources } from './settings.mjs';
 import { SOURCES, identifyJobUrl } from './sources.mjs';
 import { SCHEMA_VERSION, UserError, assertNoApplyLock, readApplyLock, readDocument, readOptionalDocument, releaseApplyLock, withLock, writeDocument } from './store.mjs';
@@ -137,6 +138,11 @@ export function parseAutoReview(raw) {
   return { verdict: raw.verdict, screenSha256: raw.screenSha256, notes: cleaned };
 }
 
+function sampleContentRefusal(buffer, nextStep) {
+  const sample = findSampleContentInPdf(buffer);
+  return sample.length > 0 ? { ok: false, reason: sampleContentReason(sample, nextStep) } : null;
+}
+
 export function pdfInfo(home, profile, applicant) {
   if (!profile) return { ok: false, reason: 'Select a search profile first.' };
   const name = employerFileName(applicant);
@@ -145,11 +151,15 @@ export function pdfInfo(home, profile, applicant) {
     if (!local) {
       return { ok: false, reason: `The local PDF CV ${profile.cvId} of this search profile is missing or changed; add the PDF again with cv local add <path> and save the profile with the cvId it prints.` };
     }
+    const refusal = sampleContentRefusal(readFileSync(join(home, local.file)), `add the fixed PDF with cv local add <path> and save search profile ${profile.id} with the cvId it prints`);
+    if (refusal) return refusal;
     return { ok: true, pdf: { file: local.file, name, bytes: local.bytes, pages: local.pages, sha256: local.sha256 } };
   }
   if (profile.pdf?.autoGenerate === true) {
     const generated = readGeneratedPdf(home, profile.cvId);
     if (!generated) return { ok: false, reason: `This search profile is set to pdf auto and has no generated CV PDF yet; run pdf generate ${profile.id} first.` };
+    const refusal = sampleContentRefusal(readFileSync(join(home, generated.file)), `run pdf generate ${profile.id} again`);
+    if (refusal) return refusal;
     return { ok: true, pdf: { ...generated, name } };
   }
   const expected = `pdfs/${profile.id}.pdf`;
@@ -171,6 +181,8 @@ export function pdfInfo(home, profile, applicant) {
   if (buffer.subarray(0, 5).toString('latin1') !== '%PDF-') {
     return { ok: false, reason: `${expected} is not a valid PDF file.` };
   }
+  const refusal = sampleContentRefusal(buffer, `set the fixed PDF with pdf own ${profile.id} <path>`);
+  if (refusal) return refusal;
   const pages = countPdfPages(buffer);
   return {
     ok: true,
@@ -297,6 +309,17 @@ function buildFields({ home, job, applicant, pdf }) {
     return {
       form: { known: false, reason: err.message },
       formGate: { gate: 'form', ok: false, reason: `Read the form first with apply questions ${job.id}. ${err.message}` },
+      fields: [],
+      missing: [],
+      onScreenOnly: [],
+    };
+  }
+
+  if (job.source === 'greenhouse' && resolved.standard.filter((entry) => entry.fieldKey === 'location').length > 1) {
+    const reason = `The saved form of ${job.id} lists the location more than once; read it again with apply questions ${job.id}.`;
+    return {
+      form: { known: false, reason },
+      formGate: { gate: 'form', ok: false, reason },
       fields: [],
       missing: [],
       onScreenOnly: [],

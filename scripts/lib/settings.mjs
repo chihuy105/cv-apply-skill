@@ -287,6 +287,24 @@ export function setDailyCap(config, raw, acceptRisk, now = new Date().toISOStrin
   return { ...config.autoSubmit, ...effectiveCap(config) };
 }
 
+export const LINKEDIN_DETAIL_DEFAULT = 10;
+export const LINKEDIN_DETAIL_MAX = 25;
+
+export function linkedinDetailLimit(config) {
+  const stored = config && config.linkedinDetail && typeof config.linkedinDetail === 'object' && !Array.isArray(config.linkedinDetail) ? config.linkedinDetail.perRun : undefined;
+  if (!Number.isSafeInteger(stored)) return LINKEDIN_DETAIL_DEFAULT;
+  return Math.min(Math.max(stored, 0), LINKEDIN_DETAIL_MAX);
+}
+
+export function setLinkedinDetail(config, raw) {
+  const value = typeof raw === 'number' ? raw : /^\d+$/.test(String(raw ?? '').trim()) ? Number(String(raw).trim()) : Number.NaN;
+  if (!Number.isSafeInteger(value) || value < 0 || value > LINKEDIN_DETAIL_MAX) {
+    throw new UserError(`The number of LinkedIn job pages one discovery run may open must be a whole number from 0 to ${LINKEDIN_DETAIL_MAX}.`);
+  }
+  config.linkedinDetail = { perRun: value };
+  return { linkedinDetail: { perRun: value, max: LINKEDIN_DETAIL_MAX } };
+}
+
 export const COMPANY_APPLY_NOTICE = 'cv-apply will fill and send company job forms in a browser window you can watch. Some sites use automatic checks against automated forms; cv-apply stops at any check and never gets past one.';
 
 export function linkedinApplyWarning(perDay = 5) {
@@ -707,6 +725,7 @@ export function buildStatus({ home, config, profiles, agentBrowserVersion, brows
       signedInAt: config.browser.signedInAt,
     },
     autoSubmit: config.autoSubmit,
+    linkedinDetail: { perRun: linkedinDetailLimit(config), max: LINKEDIN_DETAIL_MAX },
     apply: applyStatus({ config, pending, applications, applyLock, now, timeZone }),
     companyBlocklist: config.companyBlocklist,
     boards: listBoards(config),
