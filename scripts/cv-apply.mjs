@@ -407,7 +407,7 @@ async function run(argv) {
       if (sub === 'send' && rest.length === 1) {
         const raw = process.stdin.isTTY ? '' : readStdin();
         const autoReview = raw.trim() ? parseJson(raw, 'The auto review input') : null;
-        const result = await sendApply(home, rest[0], { browserFactory: formBrowserFactory, token: values.token, autoReview });
+        const result = await sendApply(home, rest[0], { browserFactory: formBrowserFactory, linkedinBrowserFactory, token: values.token, autoReview });
         print(result);
         return result.outcome === 'sent' ? 0 : 3;
       }

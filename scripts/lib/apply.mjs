@@ -621,12 +621,12 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
     const declined = (Array.isArray(formBundle.fields) ? formBundle.fields : []).filter((field) => field.origin === 'eeo-decline');
     if (!apply.unattended) {
       unattendedReason = 'Unattended sending is off; the user turns it on with apply unattended on --accept-risk.';
-    } else if (job.source === 'linkedin') {
-      unattendedReason = 'cv-apply does not send LinkedIn applications unattended.';
     } else if (job.source === 'ashby') {
       unattendedReason = 'cv-apply sends Ashby applications only after the user types send.';
     } else if (formBundle.form.known !== true) {
-      unattendedReason = 'cv-apply sends unattended only to Greenhouse and Lever forms it has read with apply questions.';
+      unattendedReason = job.source === 'linkedin'
+        ? `cv-apply sends a LinkedIn job unattended only after apply fill read its Easy Apply questions; with the user, run apply prepare ${job.id} and apply fill ${job.id}, then answer the questions it saved.`
+        : 'cv-apply sends unattended only to Greenhouse and Lever forms it has read with apply questions.';
     } else if (unknownBlocks.length > 0) {
       unattendedReason = `The form has questions cv-apply can only see on screen (${unknownBlocks.map((entry) => entry?.label || 'unnamed').join(', ').slice(0, 300)}); apply to this job with the user.`;
     } else if (declined.length > 0) {

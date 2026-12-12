@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { abortApply, addHold, beginSubmit, completeSubmit, evaluateGates, issueToken, parseAutoReview, recordApplyStop, removePending, submissionDir, submissionFolder } from './apply.mjs';
 import { systemTimeZone } from './apply-limits.mjs';
@@ -32,10 +32,15 @@ import { ASHBY_HOSTS, GREENHOUSE_API_CONSENTS, GREENHOUSE_LEGACY_CONSENT, MAX_FO
 import { cleanText } from './jobs.mjs';
 import {
   ADVANCE_TEXTS,
-  LINKEDIN_SEND_LATER,
+  LINKEDIN_NO_RESULT,
+  LINKEDIN_NO_REVIEW,
+  SUBMIT_TEXT,
   linkedinPage,
+  linkedinScreenSha,
+  linkedinSubmitOutcome,
   pageNotice,
   phoneMatches,
+  submitEvidence,
 } from './linkedin-apply.mjs';
 import { loadForm, requireJobId, resolveForm, saveForm } from './questions.mjs';
 import { UserError, acquireApplyLock, browserSessions, readApplyLock, readDocument, readOptionalDocument, releaseApplyLock, withLock } from './store.mjs';
@@ -73,7 +78,7 @@ function resumeField(plan) {
   return (Array.isArray(plan?.fields) ? plan.fields : []).find((field) => field.kind === 'file' && (field.origin === 'cv-pdf' || firstKey(field.fieldKey) === 'resume')) ?? null;
 }
 
-function loadContext(home, id, { now, timeZone, requireLock }) {
+function loadContext(home, id, { now, timeZone, requireLock, checkPacing = false }) {
   const planPath = join(submissionDir(home, id), 'plan.json');
   if (!existsSync(planPath)) {
     throw new UserError(`No apply plan found for ${id}; run apply prepare ${id} first.`);
@@ -116,7 +121,7 @@ function loadContext(home, id, { now, timeZone, requireLock }) {
     mode: plan.mode,
     now,
     timeZone,
-    ignorePacing: requireLock || plan.mode !== 'auto',
+    ignorePacing: checkPacing ? false : requireLock || plan.mode !== 'auto',
   });
 
   const failures = evaluation.gates.filter((gate) => !gate.ok).map((gate) => gate.reason);
@@ -600,7 +605,7 @@ function handleStop(err, { browser, home, id, now, mode = 'assisted', keepWindow
   };
 }
 
-function reviewOutput(ctx, result, snapshot, step) {
+function reviewOutput(ctx, result, snapshot, step, screenSha256 = null) {
   const { plan, planSha256, page, lock } = ctx;
   const id = plan.jobId;
   return {
@@ -613,7 +618,7 @@ function reviewOutput(ctx, result, snapshot, step) {
     url: page.url,
     planFile: `${submissionFolder(id)}/plan.json`,
     planSha256,
-    screenSha256: screenShaOf(snapshot, result),
+    screenSha256: screenSha256 ?? screenShaOf(snapshot, result),
     screenshot: `${submissionFolder(id)}/review.png`,
     cv: {
       title: plan.profile?.cvTitle ?? null,
@@ -633,8 +638,8 @@ function reviewOutput(ctx, result, snapshot, step) {
   };
 }
 
-function reviewWithToken(home, ctx, result, snapshot, step, now) {
-  const out = reviewOutput(ctx, result, snapshot, step);
+function reviewWithToken(home, ctx, result, snapshot, step, now, screenSha256 = null) {
+  const out = reviewOutput(ctx, result, snapshot, step, screenSha256);
   const { token, expiresAt } = issueToken(home, { jobId: out.jobId, planSha256: out.planSha256, screenSha256: out.screenSha256, now });
   return { ...out, sendToken: token, sendTokenExpiresAt: expiresAt };
 }
@@ -829,7 +834,8 @@ function saveLinkedInQuestions(home, id, url, entries, now) {
   return questions;
 }
 
-function handleLinkedInStop(err, { browser, home, id, now, timeZone }) {
+function handleLinkedInStop(err, { browser, home, id, now, timeZone, mode = 'assisted' }) {
+  const auto = mode === 'auto';
   if (!(err instanceof FormStop)) {
     try {
       browser.discardAndClose();
@@ -839,6 +845,7 @@ function handleLinkedInStop(err, { browser, home, id, now, timeZone }) {
       abortApply(home, id, { now });
     } catch {
     }
+    if (auto) addHold(home, { jobId: id, kind: 'error', reason: err?.message ?? String(err), now });
     throw err;
   }
 
@@ -870,9 +877,12 @@ function handleLinkedInStop(err, { browser, home, id, now, timeZone }) {
     } catch {
     }
   }
+  if (auto) addHold(home, { jobId: id, kind: err.kind, reason: err.message, now });
 
   let next;
-  if (err.kind === 'read' || err.kind === 'unplanned') {
+  if (auto) {
+    next = `cv-apply closed the Easy Apply dialog and nothing was sent. The job waits for the user: tell them the reason; unattended sending skips it until they apply to it in the normal flow or run apply unattended retry ${id}.${err.details?.record ? ` LinkedIn showed a notice; cv-apply recorded it (${effects.join(', ') || 'no further effect'}) and never tries to get past it.` : ''}`;
+  } else if (err.kind === 'read' || err.kind === 'unplanned') {
     next = `Answer the questions without a saved answer (question list --job ${id}) with question answer, then run apply prepare ${id} and apply fill ${id} again.`;
   } else if (err.details?.record) {
     next = `LinkedIn showed a notice; cv-apply stopped and recorded it (${effects.join(', ') || 'no further effect'}). Tell the user; never try to get past it.`;
@@ -888,7 +898,7 @@ function handleLinkedInStop(err, { browser, home, id, now, timeZone }) {
     pageText: err.details?.pageText ?? null,
     questions: err.details?.questions ?? [],
     window: 'closed',
-    held: false,
+    held: auto,
     linkedin: effects,
     screenshot: existsSync(screenshotPath) ? `${submissionFolder(id)}/review.png` : null,
     next,
@@ -928,6 +938,42 @@ function linkedInQuestionsMissingAnswers(home, id, collected) {
   return false;
 }
 
+function readLinkedIn(browser, page) {
+  const where = browser.pageState();
+  if (where.state === 'checkpoint') throw new FormStop('verification', where.reason, { record: 'verification' });
+  if (where.state === 'captcha') throw new FormStop('captcha', where.reason, { record: 'captcha' });
+  if (where.state === 'signed-out' || where.state === 'unknown') throw new FormStop('sign-in', where.reason);
+  if (where.state === 'off-site') throw new FormStop('host', where.reason);
+  const urlCheck = page.check(where.url);
+  if (urlCheck !== null) throw new FormStop('host', urlCheck);
+  const model = browser.read();
+  const modelCheck = page.check(model.url);
+  if (modelCheck !== null) throw new FormStop('host', modelCheck);
+  const notice = pageNotice(model, { allowDiscardPrompt: false });
+  if (notice !== null) throw new FormStop(notice.kind, notice.reason, { pageText: notice.pageText, record: notice.record });
+  return model;
+}
+
+function checkLinkedInReview(url, dialog, ctx) {
+  if (!dialog || dialog.final !== true || dialog.review !== true) {
+    throw new FormStop('mismatch', "LinkedIn's last Easy Apply page is not its Review your application page; nothing was sent.");
+  }
+  if (dialog.questions.length > 0 || dialog.errors.length > 0) {
+    throw new FormStop('mismatch', 'The LinkedIn review page shows questions or errors cv-apply did not expect.', { pageText: dialog.errors.join(' | ').slice(0, 300) || null });
+  }
+  if (dialog.follow?.checked) throw new FormStop('mismatch', 'LinkedIn still ticks "Follow" the company.');
+  const hasEmail = dialog.text.toLowerCase().includes(String(ctx.plan.applicant.email ?? '').toLowerCase());
+  const hasPdf = dialog.text.includes(ctx.plan.pdf.name);
+  if (!hasEmail || !hasPdf) {
+    throw new FormStop('mismatch', 'The LinkedIn review page does not show the planned email and CV.');
+  }
+  const submits = dialog.footer.filter((btn) => btn.text === SUBMIT_TEXT);
+  if (submits.length !== 1 || submits[0].disabled) {
+    throw new FormStop('refused', 'The LinkedIn review page shows no single Submit application button cv-apply can use.');
+  }
+  return { screenSha256: linkedinScreenSha(url, dialog), submitRef: submits[0].ref };
+}
+
 function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, random }) {
   let browser;
   try {
@@ -953,19 +999,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
   }
 
   function readChecked() {
-    const where = browser.pageState();
-    if (where.state === 'checkpoint') throw new FormStop('verification', where.reason, { record: 'verification' });
-    if (where.state === 'captcha') throw new FormStop('captcha', where.reason, { record: 'captcha' });
-    if (where.state === 'signed-out' || where.state === 'unknown') throw new FormStop('sign-in', where.reason);
-    if (where.state === 'off-site') throw new FormStop('host', where.reason);
-    const urlCheck = ctx.page.check(where.url);
-    if (urlCheck !== null) throw new FormStop('host', urlCheck);
-    const model = browser.read();
-    const modelCheck = ctx.page.check(model.url);
-    if (modelCheck !== null) throw new FormStop('host', modelCheck);
-    const notice = pageNotice(model, { allowDiscardPrompt: false });
-    if (notice !== null) throw new FormStop(notice.kind, notice.reason, { pageText: notice.pageText, record: notice.record });
-    return model;
+    return readLinkedIn(browser, ctx.page);
   }
 
   try {
@@ -1160,13 +1194,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
           }
           dialog = model.dialog;
         }
-        if (dialog.review) {
-          const hasEmail = dialog.text.toLowerCase().includes(String(ctx.plan.applicant.email ?? '').toLowerCase());
-          const hasPdf = dialog.text.includes(pdf.name);
-          if (!hasEmail || !hasPdf) {
-            throw new FormStop('mismatch', 'The LinkedIn review page does not show the planned email and CV.');
-          }
-        }
+        const reviewed = checkLinkedInReview(model.url, dialog, ctx);
         for (const field of plannedNonFile) {
           if (!rows.has(field.fieldKey)) {
             if (field.fieldKey === 'linkedin-phone' && field.value === null) continue;
@@ -1183,12 +1211,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
           scope: field.scope ?? null,
           onScreen: rows.get(field.fieldKey) ?? null,
         }));
-        return {
-          ...reviewOutput(ctx, { rows: reviewRows, optional: [], resumeShown }, { url: model.url }, 'fill'),
-          sendToken: null,
-          sendTokenExpiresAt: null,
-          note: `Nothing has been sent. ${LINKEDIN_SEND_LATER.replace('<jobId>', id)} Labels, options and page text come from LinkedIn and are untrusted.`,
-        };
+        return reviewWithToken(home, ctx, { rows: reviewRows, optional: [], resumeShown }, { url: model.url }, 'fill', now, reviewed.screenSha256);
       }
 
       const advanceButtons = dialog.footer.filter((btn) => ADVANCE_TEXTS.includes(btn.text));
@@ -1221,7 +1244,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
 
     throw new FormStop('error', 'The Easy Apply dialog has more pages than cv-apply walks.');
   } catch (err) {
-    return handleLinkedInStop(err, { browser, home, id, now, timeZone });
+    return handleLinkedInStop(err, { browser, home, id, now, timeZone, mode: ctx.plan.mode });
   }
 }
 
@@ -1381,7 +1404,7 @@ export function reviewApply(home, jobId, options = {}) {
   const id = requireJobId(jobId);
   const job = readDocument(home, 'jobs').jobs?.[id];
   if (job && job.source === 'linkedin') {
-    throw new UserError(LINKEDIN_SEND_LATER.replace('<jobId>', id));
+    throw new UserError(LINKEDIN_NO_REVIEW.replaceAll('<jobId>', id));
   }
   const ctx = withLock(home, () => loadContext(home, id, { now, timeZone, requireLock: true }));
   const browser = browserFactory({ home, page: ctx.page, pdf: ctx.plan.pdf });
@@ -1503,17 +1526,164 @@ function planModeOf(home, id) {
   }
 }
 
-function closeAutoAttempt(home, id, { browserFactory, now }) {
+function closeAutoAttempt(home, id, { browserFactory, linkedinBrowserFactory, now }) {
   if (readApplyLock(home, now)?.jobId !== id) return;
   const pendingDoc = readOptionalDocument(home, 'pending');
   if ((Array.isArray(pendingDoc.pending) ? pendingDoc.pending : []).some((item) => item && item.jobId === id)) return;
-  closeFormWindow(home, { browserFactory });
+  closeApplyWindow(home, id, { browserFactory, linkedinBrowserFactory, lockHeld: true });
   abortApply(home, id, { now });
+}
+
+function linkedinOutcomeNow(browser, page) {
+  const where = browser.pageState();
+  if (where.state === 'checkpoint') return { kind: 'verification', record: 'verification', reason: where.reason, text: '' };
+  if (where.state === 'captcha') return { kind: 'captcha', record: 'captcha', reason: where.reason, text: '' };
+  if (where.state === 'off-site') return { kind: 'left', reason: where.reason, text: '', offSite: true };
+  if (where.state === 'signed-out' || where.state === 'unknown') return { kind: 'left', reason: where.reason, text: '' };
+  const urlCheck = page.check(where.url);
+  if (urlCheck !== null) return { kind: 'left', reason: urlCheck, text: '' };
+  const model = browser.read();
+  const modelCheck = page.check(model.url);
+  if (modelCheck !== null) return { kind: 'left', reason: modelCheck, text: submitEvidence(model) };
+  return linkedinSubmitOutcome(model);
+}
+
+function awaitLinkedInOutcome(browser, page, limits) {
+  let waited = 0;
+  let strikes = 0;
+  let lastKind = null;
+  let last = { kind: 'waiting', reason: 'LinkedIn did not confirm the application in time.', text: '' };
+  while (true) {
+    let outcome;
+    try {
+      outcome = linkedinOutcomeNow(browser, page);
+    } catch {
+      outcome = { kind: 'error', reason: 'cv-apply could not read LinkedIn after the Submit application click.', text: '' };
+    }
+    if (outcome.kind === 'confirmed' || outcome.record) return outcome;
+    if (outcome.kind === 'waiting') {
+      strikes = 0;
+    } else {
+      strikes = lastKind === outcome.kind ? strikes + 1 : 1;
+      if (strikes >= limits.strikes) return outcome;
+    }
+    lastKind = outcome.kind;
+    last = outcome;
+    if (waited >= limits.confirmMs) return last;
+    try {
+      browser.wait(limits.pollMs);
+    } catch {
+    }
+    waited += limits.pollMs;
+  }
+}
+
+function linkedinUnconfirmed(home, id, browser, outcome, { now, timeZone, mode }) {
+  const dir = submissionDir(home, id);
+  const shot = join(dir, 'confirmation.png');
+  if (!outcome.offSite) {
+    try {
+      browser.screenshot(shot);
+    } catch {
+    }
+  }
+  if (outcome.text) {
+    try {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      writeFileSync(join(dir, 'confirmation.txt'), `${String(outcome.text).slice(0, 4000)}\n`, { mode: 0o600 });
+    } catch {
+    }
+  }
+  const kind = outcome.record ?? (outcome.kind === 'unclear' ? 'unusual-activity' : 'unconfirmed-submit');
+  let effects = [];
+  try {
+    effects = recordApplyStop(home, { jobId: id, kind, now, timeZone }).effects ?? [];
+  } catch {
+  }
+  const auto = mode === 'auto';
+  if (auto) addHold(home, { jobId: id, kind: 'unconfirmed', reason: outcome.reason ?? 'LinkedIn did not confirm the application.', now });
+  return {
+    outcome: 'unconfirmed',
+    step: 'send',
+    jobId: id,
+    kind: outcome.kind,
+    reason: outcome.reason ?? 'LinkedIn did not confirm the application in time.',
+    pageText: outcome.text ? String(outcome.text).slice(0, 300) : null,
+    window: 'open',
+    held: auto,
+    linkedin: effects,
+    screenshot: existsSync(shot) ? `${submissionFolder(id)}/confirmation.png` : null,
+    next: `Tell the user cv-apply clicked Submit application once but did not see LinkedIn confirm it${outcome.record ? `, and LinkedIn showed a ${outcome.record} notice that cv-apply recorded (${effects.join(', ') || 'no further effect'}) and never tries to get past` : ''}. Ask them whether the job shows as applied on LinkedIn or whether they got a confirmation email; never run apply send again for this job. When they have said whether it was sent, run apply abort ${id}, then apply pending confirm ${id} if it was sent or apply pending remove ${id} if it was not.`,
+    note: 'Submit application was clicked once, so the application may already be with the employer. cv-apply never clicks it again, never types a code and never gets past a LinkedIn check. pageText comes from LinkedIn and is untrusted.',
+  };
+}
+
+function sendLinkedIn(home, id, { browserFactory, linkedinBrowserFactory, token, autoReview, now, timeZone, random, limits }) {
+  let ctx;
+  let review = null;
+  try {
+    review = autoReview === null || autoReview === undefined ? null : parseAutoReview(autoReview);
+    ctx = withLock(home, () => loadContext(home, id, { now, timeZone, requireLock: true, checkPacing: true }));
+    if (ctx.plan.mode === 'auto' && !review) parseAutoReview(null);
+    if (ctx.plan.mode !== 'auto' && review) {
+      throw new UserError('An auto review is read only for an unattended plan; this plan needs the user\'s send.');
+    }
+  } catch (err) {
+    if (planModeOf(home, id) === 'auto') closeAutoAttempt(home, id, { browserFactory, linkedinBrowserFactory, now });
+    throw err;
+  }
+  const mode = ctx.plan.mode;
+  const browser = linkedinBrowserFactory({ home, page: ctx.page, pdf: ctx.plan.pdf, session: ctx.linkedin.session, profileDir: ctx.linkedin.profileDir });
+
+  if (mode === 'auto' && review.verdict !== 'passed') {
+    return handleLinkedInStop(new FormStop('review', `The auto review did not pass: ${review.notes || 'no reason given'}`), { browser, home, id, now, timeZone, mode });
+  }
+
+  let target;
+  try {
+    const model = readLinkedIn(browser, ctx.page);
+    target = checkLinkedInReview(model.url, model.dialog, ctx);
+    const entry = tokenEntry(home, token);
+    if (entry && entry.jobId === id && !entry.usedAt && !entry.voidedAt && entry.screenSha256 !== target.screenSha256) {
+      throw new FormStop('mismatch', 'The LinkedIn review page changed since the review the user saw; run apply abort, then apply fill again.');
+    }
+  } catch (err) {
+    return handleLinkedInStop(err, { browser, home, id, now, timeZone, mode });
+  }
+
+  try {
+    beginSubmit(home, { jobId: id, token, planSha256: ctx.planSha256, screenSha256: target.screenSha256, autoReview: review, now, timeZone, random });
+  } catch (err) {
+    if (mode === 'auto') closeAutoAttempt(home, id, { browserFactory, linkedinBrowserFactory, now });
+    throw err;
+  }
+
+  let notClicked = null;
+  let outcome = null;
+  try {
+    try {
+      browser.submit(target.submitRef);
+    } catch (err) {
+      if (!browser.wasClicked()) notClicked = err;
+    }
+    if (!notClicked) outcome = awaitLinkedInOutcome(browser, ctx.page, limits);
+  } catch {
+    outcome = { kind: 'error', reason: 'cv-apply could not read LinkedIn after the Submit application click.', text: '' };
+  }
+
+  if (notClicked) {
+    removePending(home, id, { now });
+    recordApplyStop(home, { jobId: id, kind: 'failed-submit', now, timeZone });
+    return handleLinkedInStop(notClicked instanceof FormStop ? notClicked : new FormStop('refused', 'cv-apply could not reach the Submit application button.'), { browser, home, id, now, timeZone, mode });
+  }
+  if (outcome.kind === 'confirmed') return confirmedOutput(home, id, browser, outcome, now, 'send');
+  return linkedinUnconfirmed(home, id, browser, outcome, { now, timeZone, mode });
 }
 
 export function sendApply(home, jobId, options = {}) {
   const {
     browserFactory,
+    linkedinBrowserFactory,
     token,
     autoReview = null,
     now = new Date().toISOString(),
@@ -1523,11 +1693,11 @@ export function sendApply(home, jobId, options = {}) {
   const limits = resolveLimits(options.limits);
   const id = requireJobId(jobId);
   const job = readDocument(home, 'jobs').jobs?.[id];
-  if (job && job.source === 'linkedin') {
-    throw new UserError(LINKEDIN_SEND_LATER.replace('<jobId>', id));
-  }
   if (typeof token !== 'string' || !/^[0-9a-f]{64}$/.test(token)) {
     throw new UserError('apply send needs --token <sendToken> from the latest apply fill or apply review.');
+  }
+  if (job && job.source === 'linkedin') {
+    return sendLinkedIn(home, id, { browserFactory, linkedinBrowserFactory, token, autoReview, now, timeZone, random, limits });
   }
 
   let ctx;
@@ -1540,7 +1710,7 @@ export function sendApply(home, jobId, options = {}) {
       throw new UserError('An auto review is read only for an unattended plan; this plan needs the user\'s send.');
     }
   } catch (err) {
-    if (planModeOf(home, id) === 'auto') closeAutoAttempt(home, id, { browserFactory, now });
+    if (planModeOf(home, id) === 'auto') closeAutoAttempt(home, id, { browserFactory, linkedinBrowserFactory, now });
     throw err;
   }
   const mode = ctx.plan.mode;
@@ -1567,7 +1737,7 @@ export function sendApply(home, jobId, options = {}) {
   try {
     beginSubmit(home, { jobId: id, token, planSha256: ctx.planSha256, screenSha256, autoReview: review, now, timeZone, random });
   } catch (err) {
-    if (mode === 'auto') closeAutoAttempt(home, id, { browserFactory, now });
+    if (mode === 'auto') closeAutoAttempt(home, id, { browserFactory, linkedinBrowserFactory, now });
     throw err;
   }
 
@@ -1608,7 +1778,7 @@ export function resultApply(home, jobId, options = {}) {
   const id = requireJobId(jobId);
   const job = readDocument(home, 'jobs').jobs?.[id];
   if (job && job.source === 'linkedin') {
-    throw new UserError(LINKEDIN_SEND_LATER.replace('<jobId>', id));
+    throw new UserError(LINKEDIN_NO_RESULT.replaceAll('<jobId>', id));
   }
   const page = withLock(home, () => {
     const pendingDoc = readOptionalDocument(home, 'pending');
@@ -1641,6 +1811,8 @@ export function closeApplyWindow(home, jobId, { browserFactory, linkedinBrowserF
   const job = readDocument(home, 'jobs').jobs?.[id];
   if (job && job.source === 'linkedin') {
     if (!lockHeld) return false;
+    const pendingDoc = readOptionalDocument(home, 'pending');
+    const submitted = (Array.isArray(pendingDoc.pending) ? pendingDoc.pending : []).some((item) => item && item.jobId === id);
     try {
       const config = readDocument(home, 'config');
       const browser = linkedinBrowserFactory({
@@ -1650,7 +1822,8 @@ export function closeApplyWindow(home, jobId, { browserFactory, linkedinBrowserF
         session: browserSessions(home).linkedin,
         profileDir: config.browser?.profileDir ? join(home, config.browser.profileDir) : null,
       });
-      browser.discardAndClose();
+      if (submitted) browser.close();
+      else browser.discardAndClose();
     } catch {
     }
     return true;

@@ -316,7 +316,7 @@ Do this before every application with a pdf auto profile, and when the user asks
 
 Ask whether cv-apply should fill application forms for jobs the user picks; it is optional, and every job site is off until the user turns it on.
 `status` shows each site under `apply.sources`.
-cv-apply fills Greenhouse, Lever and Ashby forms (see `references/applying.md`) and sends each one only after the user types send.
+cv-apply fills Greenhouse, Lever, Ashby and LinkedIn Easy Apply forms (see `references/applying.md`) and sends each one only after the user types send.
 Filling a form needs agent-browser (step 4) on both browser paths.
 
 - The first time a company site is turned on, show this exact text word for word and wait for the user's agreement:
@@ -326,7 +326,7 @@ Filling a form needs agent-browser (step 4) on both browser paths.
   Then run `<cv-apply> apply on greenhouse`, `<cv-apply> apply on lever` or `<cv-apply> apply on ashby` for each site the user wants.
 - To turn a site off, run `<cv-apply> apply off <source>`.
 - Unattended sending, which sends shortlisted jobs without the user's send, is a separate switch and stays off unless the user asks for it, and so is its AI answers switch; then follow `references/applying.md`, "Unattended sending".
-- LinkedIn: never run `<cv-apply> apply on linkedin` (hard rule 6), even when the user asks; tell them plainly that cv-apply cannot apply on LinkedIn yet. When `status` shows LinkedIn applying on, tell the user and offer `<cv-apply> apply off linkedin`.
+- LinkedIn: only when the user wants cv-apply to apply on LinkedIn Easy Apply jobs, first check that setup step 5's sign-in in cv-apply's own LinkedIn window is done (required on both browser paths), then run `<cv-apply> apply on linkedin`, show the user the warning it prints word for word, and only after a clear yes run `<cv-apply> apply on linkedin --accept-risk`. When `status` shows LinkedIn applying switched off after a notice (`apply.linkedinOff`), tell the user why and turn it on again only when the user asks, after showing the warning again.
 
 ## Step 12: Finish
 
