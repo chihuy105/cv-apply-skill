@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { DISCOVER_LOCK_DIR, UserError, assertNoApplyLock, discoverLockLive, readDocument, updateDocument, withLock } from './store.mjs';
+import { DISCOVER_LOCK_DIR, UserError, assertNoApplyLock, browserSessions, discoverLockLive, readDocument, updateDocument, withLock } from './store.mjs';
 import { MIN_AGENT_BROWSER, compareVersions, linkedinDetailLimit, listBoards, listSources } from './settings.mjs';
 import { classifyLinkedInPage, hasSessionCookie } from './linkedin-guard.mjs';
 import { MAX_PAGES, PAGE_SIZE, buildSearchUrls } from './search-url.mjs';
@@ -11,7 +11,7 @@ import { BOARD_NAME, SOURCES } from './sources.mjs';
 import { acceptsBoardDescription, pruneDescriptions, saveBoardDescriptions } from './descriptions.mjs';
 import { boardSources } from './ats.mjs';
 import { vnSources } from './vn-boards.mjs';
-import { emptyDetailResult, readLinkedInDetails } from './linkedin-detail.mjs';
+import { detailCandidates, emptyDetailResult, readLinkedInDetails } from './linkedin-detail.mjs';
 
 export const EXIT_CODES = { completed: 0, failed: 1, stopped: 3, 'layout-unrecognised': 4 };
 export const DEFAULT_TIMEOUTS = { open: 60000, eval: 120000, close: 15000, other: 30000 };
@@ -19,7 +19,9 @@ export const SETTLE_MS = 2500;
 export const MIN_DELAY_MS = 3000;
 export const DELAY_SPREAD_MS = 4000;
 export const DISCOVER_SOURCES = ['linkedin', 'greenhouse', 'lever', 'ashby', 'itviec', 'topdev'];
+export const RUN_ID = /^\d{8}T\d{6}Z(?:-\d{1,2})?$/;
 const NO_SESSION = /no (?:active |running )?(?:browser|session)|not running|not open|no such session|session not found/i;
+const PROFILE_IN_USE = /SingletonLock|ProcessSingleton|profile (?:directory )?is (?:already )?in use/i;
 
 export const CARD_FINDER_SOURCE = String.raw`const jobLink = /\/jobs\/view\/(?:[^\/?"]*-)?(\d{6,})/;
   const idOf = (element) => {
@@ -84,6 +86,7 @@ export function readString(data, key) {
 }
 
 export function createAgentBrowserCall({ bin = 'agent-browser', session, profileDir, headed = false, quiet: quietSession = false, timeouts = {}, spawn = spawnSync }) {
+  if (typeof session !== 'string' || !session.trim()) throw new Error('An agent-browser session name is required.');
   const limits = { ...DEFAULT_TIMEOUTS, ...timeouts };
   const launch = ['--profile', profileDir, ...(headed ? ['--headed'] : []), '--no-webmcp'];
   function call(name, args, { input, timeout = limits.other, quiet = quietSession } = {}) {
@@ -99,6 +102,9 @@ export function createAgentBrowserCall({ bin = 'agent-browser', session, profile
       parsed = null;
     }
     if (result.status !== 0 || !parsed || typeof parsed !== 'object' || parsed.success === false) {
+      if (PROFILE_IN_USE.test(`${result.stdout ?? ''}\n${result.stderr ?? ''}`)) {
+        throw new BrowserError(`agent-browser ${name} failed: the browser profile folder ${profileDir} is already open in another agent-browser window, for example one an older cv-apply version left open under the session name cv-apply. Close that window (agent-browser --session cv-apply --profile "${profileDir}" close) and try again.`);
+      }
       const detail = quiet ? '' : parsed && typeof parsed.error === 'string' ? parsed.error : lastLine(result.stderr) || lastLine(result.stdout);
       const code = result.status !== 0 ? ` (exit ${result.status})` : '';
       throw new BrowserError(`agent-browser ${name} failed${code}${detail ? `: ${detail}` : ''}`);
@@ -349,6 +355,19 @@ export function writeRunSummary(home, summary) {
   throw new Error(`No free run summary name in ${dir}.`);
 }
 
+export function rewriteRunSummary(home, summary) {
+  if (typeof summary.id !== 'string' || !RUN_ID.test(summary.id)) throw new Error('The run summary has no valid id.');
+  const dir = join(home, 'runs');
+  const write = (name, text) => {
+    const path = join(dir, name);
+    const tmp = `${path}.tmp-${process.pid}`;
+    writeFileSync(tmp, text, { mode: 0o600 });
+    renameSync(tmp, path);
+  };
+  write(`${summary.id}.json`, `${JSON.stringify(summary, null, 2)}\n`);
+  write(`${summary.id}.md`, formatRunMarkdown(summary));
+}
+
 const OUTCOME_COUNTS = { new: 'new', 'seen-again': 'seenAgain', repost: 'reposts', blocked: 'blocked' };
 const SOURCE_COUNTS = ['found', 'new', 'seenAgain', 'reposts', 'blocked', 'closed'];
 
@@ -392,29 +411,38 @@ function greenhouseCandidates(doc, found) {
 
 function linkedinCandidates(doc, found) {
   const ids = new Set(found.filter(({ card }) => card.source === 'linkedin').map(({ card }) => jobKey(card.source, card.id)));
-  return [...ids]
-    .filter((id) => Object.hasOwn(doc.jobs, id))
-    .map((id) => doc.jobs[id])
-    .filter((job) => job.status === 'new' && acceptsBoardDescription(job, 'detail-page') && !job.descriptionFile)
-    .map((job) => ({
-      id: job.id,
-      sourceId: job.sourceId,
-      title: job.title,
-      normalizedCompany: job.normalizedCompany ?? null,
-      postedAt: job.postedAt ?? null,
-      firstSeenAt: job.firstSeenAt ?? null,
-      descriptionFailedAt: job.descriptionFailedAt ?? null,
-      profileIds: Array.isArray(job.profileIds) ? [...job.profileIds] : [],
-    }));
+  return detailCandidates([...ids].filter((id) => Object.hasOwn(doc.jobs, id)).map((id) => doc.jobs[id]));
 }
 
-function recordDetailStop(summary, stop) {
+export function recordDetailStop(summary, stop) {
   summary.descriptions.jobPages.stop = stop;
   if (summary.stop === null || summary.stop.state === 'blocked') summary.stop = { state: stop.state, reason: stop.reason, profileId: null, searchUrl: stop.url };
 }
 
 function noteDescriptions(summary, note) {
   summary.descriptions.reason = summary.descriptions.reason ? `${summary.descriptions.reason} ${note}` : note;
+}
+
+export function saveDescriptionReads(home, { textsBySource, details, failed, now }) {
+  return updateDocument(home, 'jobs', (doc) => {
+    for (const id of failed) {
+      if (Object.hasOwn(doc.jobs, id) && !doc.jobs[id].descriptionFile) doc.jobs[id].descriptionFailedAt = now;
+    }
+    const saved = {};
+    const errors = [];
+    for (const [kind, texts] of textsBySource) {
+      const written = saveBoardDescriptions(home, doc, texts, { now, onlyMissing: true, source: kind });
+      if (written.errors.length > 0) errors.push(`${written.errors.length} job descriptions could not be saved: ${written.errors.join('; ')}`);
+      saved[kind] = written.saved;
+    }
+    for (const [id, detail] of details) {
+      if (!Object.hasOwn(doc.jobs, id)) continue;
+      if (detail.easyApply === true || detail.easyApply === false) doc.jobs[id].easyApply = detail.easyApply;
+      if (typeof detail.applyUrl === 'string' && detail.applyUrl) doc.jobs[id].applyUrl = detail.applyUrl;
+    }
+    const appliedIds = appliedJobIds(readDocument(home, 'applications'));
+    return { saved, errors, removed: pruneDescriptions(home, doc, { now, appliedIds }) };
+  });
 }
 
 async function readDescriptionsOneByOne({ home, summary, sources, candidates, now }) {
@@ -452,24 +480,8 @@ async function readDescriptionsOneByOne({ home, summary, sources, candidates, no
     }
   }
   try {
-    const { saved, removed } = updateDocument(home, 'jobs', (doc) => {
-      for (const id of failed) {
-        if (Object.hasOwn(doc.jobs, id) && !doc.jobs[id].descriptionFile) doc.jobs[id].descriptionFailedAt = now;
-      }
-      const savedBySource = {};
-      for (const [kind, texts] of textsBySource) {
-        const written = saveBoardDescriptions(home, doc, texts, { now, onlyMissing: true, source: kind });
-        if (written.errors.length > 0) noteDescriptions(summary, `${written.errors.length} job descriptions could not be saved: ${written.errors.join('; ')}`);
-        savedBySource[kind] = written.saved;
-      }
-      for (const [id, detail] of details) {
-        if (!Object.hasOwn(doc.jobs, id)) continue;
-        if (detail.easyApply === true || detail.easyApply === false) doc.jobs[id].easyApply = detail.easyApply;
-        if (typeof detail.applyUrl === 'string' && detail.applyUrl) doc.jobs[id].applyUrl = detail.applyUrl;
-      }
-      const appliedIds = appliedJobIds(readDocument(home, 'applications'));
-      return { saved: savedBySource, removed: pruneDescriptions(home, doc, { now, appliedIds }) };
-    });
+    const { saved, errors, removed } = saveDescriptionReads(home, { textsBySource, details, failed, now });
+    for (const note of errors) noteDescriptions(summary, note);
     report.readOneByOne = saved['board-api'] ?? 0;
     pages.saved = saved['detail-page'] ?? 0;
     report.removed = removed;
@@ -597,7 +609,7 @@ export async function discover({
   return withRunLock(home, async () => {
     const summary = newRunSummary({ startedAt: clock().toISOString(), pages: pageCount, headed, profileIds: selected.map((profile) => profile.id), browser: 'agent-browser' });
     const runBrowser = wantLinkedIn || (activeVnSources.length > 0 && browserReady);
-    const browser = runBrowser ? browserFactory({ session: config.browser.session, profileDir: join(home, config.browser.profileDir), headed }) : null;
+    const browser = runBrowser ? browserFactory({ session: browserSessions(home).linkedin, profileDir: join(home, config.browser.profileDir), headed }) : null;
     const detailLimit = wantLinkedIn ? linkedinDetailLimit(config) : 0;
     summary.descriptions.jobPages.limit = detailLimit;
     let linkedinStatus = null;

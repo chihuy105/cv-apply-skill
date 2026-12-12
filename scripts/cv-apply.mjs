@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { FILES, UserError, assertNoApplyLock, initHome, readApplyLock, readDocument, readOptionalDocument, resolveHome, updateDocument } from './lib/store.mjs';
+import { FILES, UserError, assertNoApplyLock, browserSessions, initHome, readApplyLock, readDocument, readOptionalDocument, resolveHome, updateDocument } from './lib/store.mjs';
 import {
   BROWSER_PATHS,
   addBoard,
@@ -13,9 +13,11 @@ import {
   disableApply,
   disableSource,
   disableUnattended,
+  disableUnattendedAiAnswers,
   enableApply,
   enableSource,
   enableUnattended,
+  enableUnattendedAiAnswers,
   listBoards,
   listSources,
   markSignedIn,
@@ -34,7 +36,7 @@ import {
 import { classifyLinkedInPage, hasSessionCookie } from './lib/linkedin-guard.mjs';
 import { createAgentBrowser, discover, withRunLock } from './lib/discover.mjs';
 import { VN_SOURCE_TERMS, applyFallback, finishCheckWindow, openCheckWindow, planFallback } from './lib/vn-boards.mjs';
-import { checkChromeSession, chromeScript, ingestChromeRun, planChromeRun, validateReadEntry } from './lib/chrome.mjs';
+import { checkChromeSession, chromeScript, ingestChromeDetails, ingestChromeRun, planChromeDetails, planChromeRun, validateReadEntry } from './lib/chrome.mjs';
 import { addManualJobFromInput } from './lib/manual.mjs';
 import { forgetDescription, showJob } from './lib/descriptions.mjs';
 import { parseSearchUrl } from './lib/search-url.mjs';
@@ -65,6 +67,8 @@ const USAGE = `Usage: cv-apply <command>
   discover [--profile <id>]... [--pages <1-5>] [--headed] [--source <key>]...
   discover plan [--profile <id>]... [--pages <1-5>]
   discover ingest [--profile <id>]... [--pages <1-5>]   (Claude in Chrome reads as JSON on stdin)
+  discover detail plan --run <id>     (Claude in Chrome: the LinkedIn job pages to read after discover ingest)
+  discover detail ingest --run <id>   (Claude in Chrome job page reads as JSON on stdin)
   discover fallback           (the skill's reading of a saved page as JSON on stdin)
   job add                     (one job as JSON on stdin)
   job list [--status <s...>] [--company <q>] [--limit <n>]
@@ -91,6 +95,8 @@ const USAGE = `Usage: cv-apply <command>
   apply unattended on --accept-risk   (lets cv-apply send shortlisted jobs without the user's send)
   apply unattended off
   apply unattended retry <jobId>      (lets unattended sending try a job it stopped on again)
+  apply unattended ai-answers on --accept-risk  (lets unattended sending send free-text answers the AI wrote; unattended sending must be on)
+  apply unattended ai-answers off
   applicant show
   applicant set [--confirmed]  (applicant details as JSON on stdin; saved only with --confirmed)
   question list [--job <jobId>]
@@ -110,7 +116,7 @@ const USAGE = `Usage: cv-apply <command>
   cv delete plan              (the list_cvs result, every list_job_applications page and the cvIds to remove as JSON on stdin; writes nothing)
   cv delete record            (the cvIds delete_cv deleted as JSON on stdin; deletes their generated PDFs)
   cap set <n> [--accept-risk]
-  detail set <n>              (LinkedIn job pages one agent-browser discovery run may open, 0 to 25, default 10)
+  detail set <n>              (LinkedIn job pages one discovery run may open, 0 to 25, default 10)
   profile upsert              (one profile as JSON on stdin)
   profile from-url            (one LinkedIn job search URL on stdin)
   profile remove <id>
@@ -172,6 +178,7 @@ async function run(argv) {
       'accept-risk': { type: 'boolean' },
       profile: { type: 'string', multiple: true },
       pages: { type: 'string' },
+      run: { type: 'string' },
       source: { type: 'string', multiple: true },
       done: { type: 'boolean' },
       headed: { type: 'boolean' },
@@ -268,6 +275,16 @@ async function run(argv) {
       throw usage();
     }
     case 'discover': {
+      if (sub === 'detail' && rest.length === 1 && (rest[0] === 'plan' || rest[0] === 'ingest')) {
+        if (values.source || values.headed || values.profile || values.pages) throw new UserError('discover detail takes only --run <id>.');
+        if (rest[0] === 'plan') {
+          print(planChromeDetails({ home, runId: values.run }));
+          return 0;
+        }
+        const { summary, exitCode } = await ingestChromeDetails({ home, runId: values.run, input: parseJson(readStdin(), 'The detail ingest input') });
+        print(summary);
+        return exitCode;
+      }
       if ((sub === 'plan' || sub === 'ingest') && rest.length === 0) {
         if (values.source) throw new UserError('--source applies only to the agent-browser discover command.');
         if (values.headed) throw new UserError('--headed applies only to the agent-browser discover command.');
@@ -440,6 +457,14 @@ async function run(argv) {
         }
         if (rest.length === 2 && rest[0] === 'retry') {
           print(releaseHold(home, rest[1]));
+          return 0;
+        }
+        if (rest.length === 2 && rest[0] === 'ai-answers' && rest[1] === 'on') {
+          print(updateDocument(home, 'config', (config) => enableUnattendedAiAnswers(config, values['accept-risk'] === true)));
+          return 0;
+        }
+        if (rest.length === 2 && rest[0] === 'ai-answers' && rest[1] === 'off') {
+          print(updateDocument(home, 'config', (config) => disableUnattendedAiAnswers(config)));
           return 0;
         }
       }
@@ -629,7 +654,7 @@ async function run(argv) {
       }
       if (sub === 'check' && rest.length === 1) {
         const config = readDocument(home, 'config');
-        const browser = createAgentBrowser({ bin: process.env.CV_APPLY_AGENT_BROWSER || 'agent-browser', session: config.browser.session, profileDir: join(home, config.browser.profileDir), headed: true });
+        const browser = createAgentBrowser({ bin: process.env.CV_APPLY_AGENT_BROWSER || 'agent-browser', session: browserSessions(home).linkedin, profileDir: join(home, config.browser.profileDir), headed: true });
         if (values.done) {
           const result = await withRunLock(home, () => finishCheckWindow({ source: rest[0], browser }));
           print(result);

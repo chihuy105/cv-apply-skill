@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { cleanText } from './jobs.mjs';
+import { foldForMatch } from './text-fold.mjs';
 import { MAX_LABEL, MAX_OPTION_LABEL, MAX_OPTIONS, ASHBY_HOSTS, formTarget } from './forms.mjs';
 import { questionIdFor } from './questions.mjs';
 import { BOARD_NAME } from './sources.mjs';
@@ -155,7 +156,7 @@ export function guardVerdict(info, action, { text = '' } = {}) {
     return null;
   }
   if (action === 'click') {
-    if (info.reactSelectPart === true && info.submitLike !== true) return null;
+    if ((info.reactSelectPart === true || info.locationOption === true) && info.submitLike !== true) return null;
     return 'cv-apply clicks only parts of a dropdown, never a button or link.';
   }
   if (action === 'fill') {
@@ -231,6 +232,7 @@ export function validateSnapshot(raw) {
         id: clip(item.id, 300),
         name: clip(item.name, 300),
         label: clip(item.label, 2000),
+        groupLabel: clip(item.groupLabel, 2000),
         autocomplete: clip(item.autocomplete, 300),
         required: item.required === true,
         visible: item.visible === true,
@@ -459,10 +461,60 @@ export function fieldSelector(source, fieldKey, optionValue = null) {
   return base;
 }
 
+export function optionText(source, control) {
+  return source === 'greenhouse' ? cleanText(control.label) : control.value;
+}
+
+export function optionSelector(source, fieldKey, control) {
+  return source === 'greenhouse' ? `[id="${cssAttr(control.id)}"]` : fieldSelector(source, fieldKey, control.value);
+}
+
+const GREENHOUSE_SCREEN_IDS = new Map([['location', ['location', 'candidate-location']]]);
+
+function screenKeys(source, key) {
+  return source === 'greenhouse' ? GREENHOUSE_SCREEN_IDS.get(key) ?? [key] : [key];
+}
+
 export function controlsFor(snapshot, source, fieldKey) {
   const key = String(fieldKey ?? '').split(',')[0].trim();
   if (!key || !snapshot || !Array.isArray(snapshot.controls)) return [];
-  return snapshot.controls.filter((control) => (source === 'greenhouse' ? control.id === key : control.name === key));
+  if (source !== 'greenhouse') return snapshot.controls.filter((control) => control.name === key);
+  const ids = screenKeys(source, key);
+  return snapshot.controls.filter((control) => ids.includes(control.id) || (control.type === 'checkbox' && control.name === key));
+}
+
+function placeHead(text) {
+  return foldForMatch(String(text ?? '').split(',')[0]);
+}
+
+function placeTail(text) {
+  return foldForMatch(String(text ?? '').split(',').at(-1));
+}
+
+export function choosePlace(options, wanted) {
+  const target = cleanText(String(wanted ?? ''));
+  const list = Array.isArray(options) ? options : [];
+  const exact = list.filter((option) => cleanText(String(option?.text ?? '')) === target);
+  if (exact.length > 0) return exact.length === 1 ? exact[0] : null;
+  const head = placeHead(target);
+  if (!head) return null;
+  const same = list.filter((option) => placeHead(option?.text) === head);
+  if (same.length === 0) return null;
+  return new Set(same.map((option) => placeTail(option.text))).size === 1 ? same[0] : null;
+}
+
+export function isLeverPlace(source, field) {
+  return source === 'lever' && field?.origin === 'applicant' && String(field?.fieldKey ?? '').split(',')[0].trim() === 'location';
+}
+
+function leverPickedName(snapshot) {
+  const hidden = (Array.isArray(snapshot?.controls) ? snapshot.controls : []).find((control) => control.name === 'selectedLocation');
+  try {
+    const picked = JSON.parse(String(hidden?.value ?? ''));
+    return picked && typeof picked.name === 'string' ? cleanText(picked.name) : '';
+  } catch {
+    return '';
+  }
 }
 
 export function readField(field, controls, { snapshot, pdfName = null, options = [], source = null } = {}) {
@@ -481,6 +533,10 @@ export function readField(field, controls, { snapshot, pdfName = null, options =
   const present = list.length > 0 && list.some((control) => control.visible === true);
   if (list.length === 0) {
     return { present: false, onScreen: '' };
+  }
+  if (isLeverPlace(source, field)) {
+    const text = String(list[0].value ?? '').trim();
+    return { present, onScreen: text, picked: text !== '' && leverPickedName(snapshot) === cleanText(text) };
   }
   const combo = list.find((control) => control.combobox === true);
   if (combo) {
@@ -503,11 +559,12 @@ export function readField(field, controls, { snapshot, pdfName = null, options =
       return { present, onScreen: list[0].checked === true };
     }
     if (list.length === 1 && field.kind === 'checkbox' && options.length > 0) {
-      return { present, onScreen: list[0].checked === true ? [list[0].value || options[0]] : [] };
+      const shown = source === 'greenhouse' ? options[0] : list[0].value || options[0];
+      return { present, onScreen: list[0].checked === true ? [shown] : [] };
     }
     return {
       present,
-      onScreen: list.filter((control) => control.type === 'checkbox' && control.checked === true).map((control) => control.value),
+      onScreen: list.filter((control) => control.type === 'checkbox' && control.checked === true).map((control) => optionText(source, control)),
     };
   }
   return { present, onScreen: String(list[0].value ?? '').trim() };
@@ -537,6 +594,11 @@ export function compareField(field, read, { applicantLocation = null, options = 
   if (field.kind === 'text' || field.kind === 'number') {
     const actual = cleanText(String(onScreen ?? ''));
     const expected = cleanText(String(value));
+    if (typeof read?.picked === 'boolean') {
+      if (!read.picked) return `"${field.label}" shows "${actual}" but no place was picked from the site's suggestions for "${expected}".`;
+      if (placeHead(actual) !== '' && placeHead(actual) === placeHead(expected)) return null;
+      return `"${field.label}" shows "${actual}" but the plan says "${expected}".`;
+    }
     if (actual === expected) return null;
     const firstKey = String(field.fieldKey ?? '').split(',')[0].trim();
     const locValue = applicantLocation ? cleanText(applicantLocation) : expected;
@@ -587,15 +649,17 @@ export function compareField(field, read, { applicantLocation = null, options = 
 }
 
 export function unplannedControls(snapshot, source, knownKeys) {
-  const known = knownKeys instanceof Set ? knownKeys : new Set(knownKeys);
+  const known = new Set([...knownKeys].flatMap((key) => screenKeys(source, key)));
   const ignored = new Set(IGNORED_KEYS[source] ?? []);
   const groups = new Map();
 
   for (const control of Array.isArray(snapshot?.controls) ? snapshot.controls : []) {
     if (control.visible !== true || control.ariaHidden === true) continue;
     if (SKIP_UNPLANNED_TYPES.has(control.type)) continue;
-    const key = source === 'greenhouse' ? control.id : control.name;
+    const byName = source === 'greenhouse' && control.type === 'checkbox' && Boolean(control.name);
+    const key = source === 'greenhouse' && !byName ? control.id : control.name;
     if (!key || known.has(key) || ignored.has(key)) continue;
+    if (byName && (known.has(control.id) || ignored.has(control.id))) continue;
     let group = groups.get(key);
     if (!group) {
       group = [];
@@ -607,7 +671,8 @@ export function unplannedControls(snapshot, source, knownKeys) {
   const results = [];
   for (const [key, group] of groups.entries()) {
     const first = group[0];
-    const label = cleanText(group.map((control) => control.label).find(Boolean) ?? '');
+    const listByName = source === 'greenhouse' && first.type === 'checkbox' && first.name === key && group.length > 1;
+    const label = cleanText((listByName ? group.map((control) => control.groupLabel).find(Boolean) : null) ?? group.map((control) => control.label).find(Boolean) ?? '');
     const required = group.some((control) => control.required === true) || label.endsWith('*');
     let kind = 'text';
     let options = [];
@@ -627,7 +692,7 @@ export function unplannedControls(snapshot, source, knownKeys) {
       empty = !group.some((control) => control.checked === true);
     } else if (group.some((control) => control.type === 'checkbox')) {
       kind = group.length > 1 ? 'multi-choice' : 'checkbox';
-      options = group.map((control) => cleanText(control.value)).filter(Boolean);
+      options = source === 'greenhouse' && kind === 'checkbox' ? [] : group.map((control) => cleanText(optionText(source, control))).filter(Boolean);
       empty = !group.some((control) => control.checked === true);
     } else {
       empty = !group.some((control) => cleanText(control.value) !== '');

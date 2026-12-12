@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join, sep } from 'node:path';
-import { createAgentBrowserCall, readString } from './discover.mjs';
+import { BrowserError, createAgentBrowserCall, readString } from './discover.mjs';
 import { FormStop, guardVerdict, validateSnapshot } from './form-page.mjs';
+import { cleanText } from './jobs.mjs';
 import { isSafePdfName } from './local-cv.mjs';
+import { browserSessions } from './store.mjs';
 
-export const FORM_SESSION = 'cv-apply-form';
 export const FORM_PROFILE_DIR = 'form-profile';
 export const FORM_UPLOAD_DIR = 'form-upload';
 
@@ -37,6 +38,11 @@ export const READ_SCRIPT = String.raw`(() => {
     if (!parts.length && element.getAttribute('aria-label')) parts.push(element.getAttribute('aria-label'));
     return clip(parts.join(' '), 2000);
   };
+  const groupLabelOf = (element) => {
+    const fieldset = element.closest('fieldset');
+    const legend = fieldset ? Array.from(fieldset.children).find((child) => child.tagName === 'LEGEND') : null;
+    return legend ? clip(legend.innerText, 2000) : '';
+  };
   const isCombo = (element) => element.tagName === 'INPUT' && (element.getAttribute('role') === 'combobox' || /(^|\s)select__input(\s|$)/.test(element.className || ''));
   const anchor = document.querySelector('#first_name') || document.querySelector('input[name="email"]');
   const ashbyEmail = document.getElementById('_systemfield_email');
@@ -66,6 +72,7 @@ export const READ_SCRIPT = String.raw`(() => {
         id: clip(element.id, 300),
         name: clip(element.getAttribute('name'), 300),
         label: labelOf(element),
+        groupLabel: groupLabelOf(element),
         autocomplete: clip(element.getAttribute('autocomplete'), 60),
         required: element.required === true || element.getAttribute('aria-required') === 'true',
         visible: shown(element),
@@ -135,7 +142,7 @@ export const READ_SCRIPT = String.raw`(() => {
       });
     }
   }
-  const menuOptions = Array.from(document.querySelectorAll('[role="option"]')).filter(shown).slice(0, 500).map((node) => ({ id: clip(node.id, 300), text: clip(node.innerText, 200), selected: node.getAttribute('aria-selected') === 'true' }));
+  const menuOptions = Array.from(document.querySelectorAll('[role="option"], .dropdown-results > .dropdown-location')).filter(shown).slice(0, 500).map((node) => ({ id: clip(node.id, 300), text: clip(node.innerText, 200), selected: node.getAttribute('aria-selected') === 'true' }));
   const iframes = Array.from(document.querySelectorAll('iframe')).slice(0, 50).map((frame) => {
     const box = frame.getBoundingClientRect();
     let host = '';
@@ -185,9 +192,10 @@ export const READ_SCRIPT = String.raw`(() => {
   });
 })()`;
 
-export function guardScript(selector) {
+export function guardScript(selector, { reveal = false } = {}) {
   return String.raw`(() => {
   const selector = ${JSON.stringify(selector)};
+  const reveal = ${reveal ? 'true' : 'false'};
   let nodes;
   try {
     nodes = Array.from(document.querySelectorAll(selector));
@@ -206,6 +214,27 @@ export function guardScript(selector) {
     const box = node.getBoundingClientRect();
     return box.width > 2 && box.height > 2;
   };
+  let moved = false;
+  if (reveal && shown(element) && element.disabled !== true) {
+    const up = (node) => node.parentNode || node.host || null;
+    const related = (hit) => {
+      for (let node = hit; node; node = up(node)) if (node === element) return true;
+      for (let node = element; node; node = up(node)) if (node === hit) return true;
+      const hitLabel = hit.closest ? hit.closest('label') : null;
+      if (hitLabel && (hitLabel.control === element || hitLabel.contains(element))) return true;
+      const ownLabel = element.closest('label');
+      return Boolean(ownLabel && ownLabel.contains(hit));
+    };
+    const box = element.getBoundingClientRect();
+    const x = box.left + box.width / 2;
+    const y = box.top + box.height / 2;
+    const inView = x >= 0 && y >= 0 && x < window.innerWidth && y < window.innerHeight;
+    const hit = inView ? document.elementFromPoint(x, y) : null;
+    if (!inView || (hit && !related(hit))) {
+      element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+      moved = true;
+    }
+  }
   const labels = [];
   if (element.id) {
     for (const label of document.querySelectorAll('label[for="' + CSS.escape(element.id) + '"]')) labels.push(label.innerText);
@@ -215,6 +244,8 @@ export function guardScript(selector) {
   const clickable = element.closest('button, input[type="submit"], input[type="image"], [role="button"], a[href]');
   const submitLike = Boolean(element.closest('#btn-submit, .template-btn-submit, .ashby-application-form-submit-button, button[type="submit"], input[type="submit"], input[type="image"], button[form]')) || Boolean(clickable && clickable.tagName === 'BUTTON' && (clickable.getAttribute('type') || 'submit').toLowerCase() === 'submit') || Boolean(clickable && clickable.tagName === 'A');
   const reactSelectPart = element.getAttribute('role') === 'option' || element.getAttribute('role') === 'combobox' || /(^|\s)select__input(\s|$)/.test(element.className || '') || Boolean(element.closest('[class*="select__control"]'));
+  const locationField = element.closest('.application-field');
+  const locationOption = element.matches('.dropdown-results > .dropdown-location') && Boolean(locationField && locationField.querySelector('input.location-input'));
   const pathOf = (start) => {
     let found = null;
     for (let current = start ? start.closest('[data-field-path]') : null; current; current = current.parentElement ? current.parentElement.closest('[data-field-path]') : null) found = current;
@@ -235,6 +266,7 @@ export function guardScript(selector) {
     multiline: element.tagName === 'TEXTAREA',
     submitLike,
     reactSelectPart,
+    locationOption,
     typeAttr: element.hasAttribute('type') ? clip(element.getAttribute('type'), 40).toLowerCase() : null,
     yesnoOption: element.matches('.ashby-application-form-input-yesno-option'),
     inYesno: Boolean(element.closest('.ashby-application-form-input-yesno')),
@@ -250,6 +282,7 @@ export function guardScript(selector) {
     interactiveChild: Boolean(element.querySelector('a[href], button, input[type="submit"], input[type="image"], [role="button"]')),
     visible: shown(element),
     disabled: element.disabled === true || element.getAttribute('aria-disabled') === 'true',
+    moved,
   });
 })()`;
 }
@@ -285,14 +318,22 @@ export function stagePdf(dir, name, bytes) {
   return staged;
 }
 
-export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = null, timeouts = {}, spawn, afterSubmit = false }) {
+const COVERED = / is covered by (<[^>]*>)/;
+
+function coveredStop(err) {
+  const match = err instanceof BrowserError ? COVERED.exec(err.message) : null;
+  if (!match) return null;
+  return new FormStop('covered', "Something on the job's page covers a part of the form cv-apply needs to use, even after cv-apply moved it to the middle of the window.", { pageText: cleanText(match[1]).slice(0, 120) });
+}
+
+export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = null, timeouts = {}, spawn, afterSubmit = false, session = browserSessions(home).form, headed = true }) {
   const profileDir = join(home, FORM_PROFILE_DIR);
   const uploadDir = join(home, FORM_UPLOAD_DIR);
   const { call, limits } = createAgentBrowserCall({
     bin,
-    session: FORM_SESSION,
+    session,
     profileDir,
-    headed: true,
+    headed,
     timeouts,
     ...(spawn ? { spawn } : {}),
   });
@@ -311,16 +352,24 @@ export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = nul
     if (hostReason !== null) throw new FormStop('host', hostReason);
   }
 
-  function guard(selector, action, text = '') {
+  function guard(selector, action, { text = '', reveal = false } = {}) {
     checkHost();
     let info;
     try {
-      info = JSON.parse(readString(call('eval', ['eval', '--stdin'], { input: guardScript(selector), timeout: limits.eval }), 'result'));
+      info = JSON.parse(readString(call('eval', ['eval', '--stdin'], { input: guardScript(selector, { reveal }), timeout: limits.eval }), 'result'));
     } catch {
       throw new FormStop('error', 'cv-apply could not inspect the target element.');
     }
     const verdict = guardVerdict(info, action, { text });
     if (verdict !== null) throw new FormStop('refused', verdict);
+  }
+
+  function act(name, args) {
+    try {
+      call(name, args);
+    } catch (err) {
+      throw coveredStop(err) ?? err;
+    }
   }
 
   const api = {
@@ -359,18 +408,25 @@ export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = nul
     },
     fill(selector, text) {
       assertWritable('fill');
-      guard(selector, 'fill', text);
-      call('fill', ['fill', selector, text]);
+      guard(selector, 'fill', { text, reveal: true });
+      act('fill', ['fill', selector, text]);
+    },
+    search(selector, text) {
+      assertWritable('fill');
+      guard(selector, 'fill', { text, reveal: true });
+      act('fill', ['fill', selector, text]);
+      act('focus', ['focus', selector]);
+      act('press', ['press', 'End']);
     },
     check(selector) {
       assertWritable('check');
-      guard(selector, 'check');
-      call('check', ['check', selector]);
+      guard(selector, 'check', { reveal: true });
+      act('check', ['check', selector]);
     },
     uncheck(selector) {
       assertWritable('uncheck');
-      guard(selector, 'uncheck');
-      call('uncheck', ['uncheck', selector]);
+      guard(selector, 'uncheck', { reveal: true });
+      act('uncheck', ['uncheck', selector]);
     },
     select(selector, label) {
       assertWritable('select');
@@ -379,18 +435,18 @@ export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = nul
     },
     click(selector) {
       assertWritable('click');
-      guard(selector, 'click');
-      call('click', ['click', selector]);
+      guard(selector, 'click', { reveal: true });
+      act('click', ['click', selector]);
     },
     press(selector, label) {
       assertWritable('press');
-      guard(selector, 'press', label);
-      call('click', ['click', selector]);
+      guard(selector, 'press', { text: label, reveal: true });
+      act('click', ['click', selector]);
     },
     pick(selector, label) {
       assertWritable('pick');
-      guard(selector, 'pick', label);
-      call('click', ['click', selector]);
+      guard(selector, 'pick', { text: label, reveal: true });
+      act('click', ['click', selector]);
     },
     upload(selector) {
       assertWritable('upload');
@@ -407,10 +463,18 @@ export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = nul
     },
     submit() {
       assertWritable('submit');
-      guard(page.submitSelector, 'submit');
+      guard(page.submitSelector, 'submit', { reveal: true });
       submitted = true;
       clicked = true;
-      call('click', ['click', page.submitSelector]);
+      try {
+        call('click', ['click', page.submitSelector]);
+      } catch (err) {
+        const stop = coveredStop(err);
+        if (stop === null) throw err;
+        submitted = false;
+        clicked = false;
+        throw stop;
+      }
     },
     wasClicked() {
       return clicked;

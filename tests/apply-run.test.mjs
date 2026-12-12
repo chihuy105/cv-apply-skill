@@ -13,7 +13,7 @@ import { parseAshbyForm, parseGreenhouseForm, parseLeverForm } from '../scripts/
 import { LINKEDIN_SEND_LATER, parseLinkedInRead } from '../scripts/lib/linkedin-apply.mjs';
 import { answerQuestion, forgetQuestion, loadForm, saveForm } from '../scripts/lib/questions.mjs';
 import { disableApply, disableUnattended, enableApply, enableUnattended, setApplicant, upsertProfile } from '../scripts/lib/settings.mjs';
-import { UserError, acquireApplyLock, initHome, readApplyLock, readDocument, readOptionalDocument, updateDocument } from '../scripts/lib/store.mjs';
+import { UserError, acquireApplyLock, browserSessions, initHome, readApplyLock, readDocument, readOptionalDocument, updateDocument } from '../scripts/lib/store.mjs';
 
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
 const greenhouseRaw = readFileSync(new URL('./fixtures/greenhouse-questions.json', import.meta.url), 'utf8');
@@ -149,6 +149,25 @@ function setupGreenhouse(t) {
   return { home, jobId, profileId, cvId, form };
 }
 
+function setupGreenhouseWithLocation(t) {
+  const setup = setupGreenhouse(t);
+  const doc = JSON.parse(readyGreenhouseFixture());
+  doc.location_questions = [
+    { description: null, label: 'Longitude', required: true, fields: [{ name: 'longitude', type: 'input_hidden', values: [] }] },
+    { description: null, label: 'Latitude', required: true, fields: [{ name: 'latitude', type: 'input_hidden', values: [] }] },
+    { description: null, label: 'Location', required: true, fields: [{ name: 'location', type: 'input_text', values: [] }] },
+  ];
+  const form = parseGreenhouseForm(JSON.stringify(doc));
+  saveForm(setup.home, setup.jobId, {
+    source: 'greenhouse',
+    formUrl: 'https://job-boards.greenhouse.io/examplecorp/jobs/4012345',
+    readFrom: 'https://boards-api.greenhouse.io/v1/boards/examplecorp/jobs/4012345?questions=true',
+    fetchedAt: NOW,
+    ...form,
+  });
+  return { ...setup, form };
+}
+
 function setupLever(t) {
   const home = makeHome(t);
   const uuid = '6ed76ce8-4156-4b60-b120-403538bd66cd';
@@ -257,7 +276,7 @@ function buildStateFromPlan(home, plan, savedForm) {
   for (const field of plan.fields) {
     const key = field.fieldKey.split(',')[0];
     const formField = fieldByKey.get(key);
-    const id = source === 'greenhouse' ? key : '';
+    const id = source === 'greenhouse' ? (key === 'location' ? 'candidate-location' : key) : '';
     const name = source === 'lever' ? key : key;
 
     if (field.kind === 'file') {
@@ -275,7 +294,7 @@ function buildStateFromPlan(home, plan, savedForm) {
     }
 
     if (source === 'greenhouse') {
-      if (field.kind === 'yes-no' || field.kind === 'single-choice' || field.kind === 'multi-choice' || field.kind === 'checkbox') {
+      if (key === 'location' || field.kind === 'yes-no' || field.kind === 'single-choice' || field.kind === 'multi-choice' || field.kind === 'checkbox') {
         controls.push({
           tag: 'input',
           type: 'text',
@@ -355,6 +374,10 @@ function buildStateFromPlan(home, plan, savedForm) {
         value: '',
       });
     }
+  }
+
+  if (source === 'lever' && plan.fields.some((field) => field.fieldKey.split(',')[0] === 'location')) {
+    controls.push({ tag: 'input', type: 'hidden', id: 'selected-location', name: 'selectedLocation', label: '', required: false, visible: false, value: '' });
   }
 
   return {
@@ -442,6 +465,15 @@ function createFakeBrowserHarness(home, plan, savedForm, hooks = {}) {
           }
         }
       },
+      search(selector, text) {
+        log.push({ op: 'search', selector, text });
+        for (const c of state.controls.filter((item) => matchSelector(item, selector))) {
+          c.value = text;
+          state.menuOptions = (hooks.leverPlaces ?? [text]).map((name, i) => ({ id: `location-${i}`, text: name, selected: false }));
+        }
+        const picked = state.controls.find((c) => c.name === 'selectedLocation');
+        if (picked) picked.value = '';
+      },
       check(selector) {
         log.push({ op: 'check', selector });
         for (const c of state.controls.filter((item) => matchSelector(item, selector))) {
@@ -465,6 +497,17 @@ function createFakeBrowserHarness(home, plan, savedForm, hooks = {}) {
       },
       click(selector) {
         log.push({ op: 'click', selector });
+        if (selector.startsWith('[id="location-')) {
+          const optId = /\[id="([^"]+)"\]/.exec(selector)[1];
+          const opt = state.menuOptions.find((o) => o.id === optId);
+          if (opt) {
+            state.controls.find((c) => c.name === 'location').value = opt.text;
+            const picked = state.controls.find((c) => c.name === 'selectedLocation');
+            if (picked && !hooks.dropLeverPick) picked.value = JSON.stringify({ name: opt.text, id: `place-${optId}` });
+          }
+          state.menuOptions = [];
+          return;
+        }
         if (selector.startsWith('[id="react-select-')) {
           const optId = /\[id="([^"]+)"\]/.exec(selector)[1];
           const opt = state.menuOptions.find((o) => o.id === optId);
@@ -557,6 +600,102 @@ test('fillApply fills a Greenhouse form to review with one send token and no sub
   const pending = readOptionalDocument(home, 'pending');
   assert.equal(pending.tokens.length, 1);
   assert.deepEqual(pending.pending, []);
+});
+
+test('fillApply picks the Greenhouse location from the place suggestions and reaches review', (t) => {
+  const { home, jobId, form } = setupGreenhouseWithLocation(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(plan.ready, true, JSON.stringify(plan.gates.filter((g) => !g.ok)));
+  assert.deepEqual(plan.fields.filter((f) => f.fieldKey === 'location').map((f) => f.label), ['Location']);
+  const harness = createFakeBrowserHarness(home, plan, form, { menuOverride: { 'candidate-location': ['Remote, Canada', 'Remote, Ontario, Canada'] } });
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'review', JSON.stringify(result));
+  assert.equal(result.fields.find((r) => r.fieldKey === 'location').onScreen, 'Remote, Canada');
+  const openAt = harness.log.findIndex((e) => e.op === 'click' && e.selector === '[id="candidate-location"]');
+  const typeAt = harness.log.findIndex((e) => e.op === 'fill' && e.selector === '[id="candidate-location"]');
+  const pickAt = harness.log.findIndex((e) => e.op === 'click' && e.selector === '[id="react-select-candidate-location-option-0"]');
+  assert.ok(openAt >= 0 && openAt < typeAt && typeAt < pickAt, JSON.stringify(harness.log));
+});
+
+test('fillApply checks Greenhouse checkbox-list options by their own ids and labels and reaches review', (t) => {
+  const { home, jobId, form } = setupGreenhouse(t);
+  answerQuestion(home, { jobId, questionId: form.fields.find((f) => f.fieldKey === 'question_1008').questionId, value: ['English', 'French'], scope: 'never' }, { now: NOW });
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(plan.ready, true, JSON.stringify(plan.gates.filter((g) => !g.ok)));
+  const harness = createFakeBrowserHarness(home, plan, form);
+  const checkbox = (key, value, label, checked = false) => ({ tag: 'input', type: 'checkbox', id: `${key}_${value}`, name: key, label, required: false, visible: true, value, checked });
+  harness.state.controls = [
+    ...harness.state.controls.filter((c) => c.id !== 'question_1008' && c.id !== 'question_1011'),
+    checkbox('question_1008', '4001', 'English'),
+    checkbox('question_1008', '4002', 'Vietnamese', true),
+    checkbox('question_1008', '4003', 'French'),
+    checkbox('question_1011', '5001', 'I certify'),
+  ];
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'review', JSON.stringify(result));
+  assert.deepEqual(result.fields.find((r) => r.fieldKey === 'question_1008').onScreen, ['English', 'French']);
+  assert.deepEqual(result.fields.find((r) => r.fieldKey === 'question_1011').onScreen, ['I certify']);
+  const toggled = harness.log.filter((e) => e.op === 'check' || e.op === 'uncheck').map((e) => `${e.op} ${e.selector}`).sort();
+  assert.deepEqual(toggled, ['check [id="question_1008_4001"]', 'check [id="question_1008_4003"]', 'check [id="question_1011_5001"]', 'uncheck [id="question_1008_4002"]']);
+});
+
+test('fillApply lists what the menu showed when a Greenhouse dropdown has no exact option', (t) => {
+  const { home, jobId, form } = setupGreenhouse(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const harness = createFakeBrowserHarness(home, plan, form, { menuOverride: { question_1002: ['Not sure', 'Maybe'] } });
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'stopped', JSON.stringify(result));
+  assert.equal(result.kind, 'mismatch');
+  assert.match(result.reason, /has no option "No" on screen/);
+  assert.equal(result.pageText, 'Not sure');
+});
+
+test('fillApply waits while the new form window is still on about:blank', (t) => {
+  const { home, jobId, form } = setupGreenhouse(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  let reads = 0;
+  let formUrl = null;
+  const harness = createFakeBrowserHarness(home, plan, form, {
+    onRead: (state) => {
+      reads += 1;
+      if (formUrl === null) formUrl = state.url;
+      state.url = reads <= 2 ? 'about:blank' : formUrl;
+    },
+  });
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'review', JSON.stringify(result));
+  assert.ok(reads > 3);
+});
+
+test('fillApply stops with host when the form window never leaves about:blank', (t) => {
+  const { home, jobId, form } = setupGreenhouse(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const harness = createFakeBrowserHarness(home, plan, form, {
+    onRead: (state) => {
+      state.url = 'about:blank';
+    },
+  });
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'stopped');
+  assert.equal(result.kind, 'host');
+});
+
+test('fillApply stops when no Greenhouse place suggestion matches the applicant location exactly', (t) => {
+  const { home, jobId, form } = setupGreenhouseWithLocation(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const harness = createFakeBrowserHarness(home, plan, form, { menuOverride: { 'candidate-location': ['Remote, Ontario, Canada'] } });
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'stopped');
+  assert.equal(result.kind, 'mismatch');
+  assert.match(result.reason, /"Location" has no single suggestion/);
+  assert.equal(result.pageText, 'Remote, Ontario, Canada');
+  assert.ok(harness.log.some((e) => e.op === 'fill' && e.selector === '[id="candidate-location"]' && e.text === 'Remote'), JSON.stringify(harness.log));
 });
 
 test('fillApply waits for the Greenhouse uploader before attaching the CV', (t) => {
@@ -733,6 +872,77 @@ test('fillApply leaves an optional unanswered Lever dropdown empty and reaches r
   assert.equal(result.outcome, 'review');
   assert.equal(result.fields.find((r) => r.fieldKey === heard.fieldKey).onScreen, '');
   assert.equal(harness.log.some((e) => e.op === 'select' && e.selector === `[name="${heard.fieldKey}"]`), false);
+});
+
+test('fillApply picks the Lever location from Lever place suggestions and reaches review', (t) => {
+  const { home, jobId, form } = setupLever(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(plan.ready, true);
+  const harness = createFakeBrowserHarness(home, plan, form, {
+    leverPlaces: ['Canada', 'Remote, CAN'],
+    onUpload(state) {
+      state.resume.success = true;
+    },
+  });
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'review', JSON.stringify(result));
+  assert.equal(result.fields.find((r) => r.fieldKey === 'location').onScreen, 'Remote, CAN');
+  assert.ok(harness.log.some((e) => e.op === 'search' && e.selector === '[name="location"]' && e.text === 'Remote, Canada'));
+  assert.ok(harness.log.some((e) => e.op === 'click' && e.selector === '[id="location-1"]'));
+  assert.equal(harness.log.some((e) => e.op === 'fill' && e.selector === '[name="location"]'), false);
+});
+
+test('fillApply stops when Lever place suggestions for the city span two countries', (t) => {
+  const { home, jobId, form } = setupLever(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const harness = createFakeBrowserHarness(home, plan, form, {
+    leverPlaces: ['Remote, OR, USA', 'Remote, CAN'],
+    onUpload(state) {
+      state.resume.success = true;
+    },
+  });
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'stopped');
+  assert.equal(result.kind, 'mismatch');
+  assert.match(result.reason, /"Current location" has no single suggestion that matches "Remote, Canada"/);
+  assert.match(result.pageText, /Remote, OR, USA/);
+  assert.equal(harness.log.some((e) => e.op === 'click' && e.selector.startsWith('[id="location-')), false);
+});
+
+test('fillApply does not count a typed Lever location that no suggestion pick backs', (t) => {
+  const { home, jobId, form } = setupLever(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const harness = createFakeBrowserHarness(home, plan, form, {
+    dropLeverPick: true,
+    onUpload(state) {
+      state.resume.success = true;
+    },
+  });
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'stopped');
+  assert.equal(result.kind, 'mismatch');
+  assert.match(result.reason, /no place was picked from the site's suggestions/);
+});
+
+test('fillApply picks the Lever location again when the CV parse already put another place there', (t) => {
+  const { home, jobId, form } = setupLever(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const harness = createFakeBrowserHarness(home, plan, form, {
+    leverPlaces: ['Remote, CAN'],
+    onUpload(state) {
+      state.resume.success = true;
+      state.controls.find((c) => c.name === 'location').value = 'Remote, OH, USA';
+      state.controls.find((c) => c.name === 'selectedLocation').value = JSON.stringify({ name: 'Remote, OH, USA' });
+    },
+  });
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'review', JSON.stringify(result));
+  assert.equal(result.fields.find((r) => r.fieldKey === 'location').onScreen, 'Remote, CAN');
+  assert.ok(harness.log.some((e) => e.op === 'search' && e.selector === '[name="location"]'));
 });
 
 test('fillApply stops on persistent mismatch, closes window and releases lock', (t) => {
@@ -2453,7 +2663,6 @@ function setupLinkedIn(t, { email = 'alex@example.com', phone = '+84 123 456 789
     );
     enableApply(config, 'linkedin', true, NOW);
     config.autoSubmit.dailyCap = 3;
-    config.browser.session = 'cv-apply';
     config.browser.profileDir = 'browser-profile';
     config.browser.signedInAt = NOW;
   });
@@ -2520,7 +2729,8 @@ function createFakeLinkedInHarness(hooks = {}) {
   }
 
   function factory(opts) {
-    const { page, pdf } = opts;
+    const { page, pdf, session } = opts;
+    log.push({ op: 'factory', session });
     return {
       resetProfile() {
         log.push({ op: 'resetProfile' });
@@ -2720,6 +2930,7 @@ test('LinkedIn full walk uploads CV, fills answers, unticks Follow, stops at rev
   assert.equal(harness.log.some((e) => e.op === 'uncheck'), true);
   assert.equal(harness.log.some((e) => e.op === 'press' && /submit/i.test(e.text)), false);
   assert.equal(readApplyLock(home, NOW)?.jobId, jobId);
+  assert.equal(harness.log.find((e) => e.op === 'factory')?.session, browserSessions(home).linkedin);
   assert.equal(existsSync(cookieFile), true);
 });
 
@@ -2832,6 +3043,7 @@ test('closeApplyWindow discards LinkedIn application only when lockHeld is true 
   assert.equal(harness.log.length, 0);
 
   assert.equal(closeApplyWindow(home, jobId, { linkedinBrowserFactory: harness.factory, browserFactory: () => { throw new Error('unused'); }, lockHeld: true }), true);
+  assert.equal(harness.log.find((e) => e.op === 'factory')?.session, browserSessions(home).linkedin);
   assert.equal(harness.log.filter((e) => e.op === 'discardAndClose').length, 1);
   assert.equal(existsSync(cookieFile), true);
 });

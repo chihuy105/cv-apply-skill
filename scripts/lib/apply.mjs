@@ -9,7 +9,7 @@ import { jobKey } from './jobs.mjs';
 import { LINKEDIN_MAX_PDF_BYTES } from './linkedin-apply.mjs';
 import { employerFileName, readLocalCv } from './local-cv.mjs';
 import { countPdfPages, findSampleContentInPdf, readGeneratedPdf } from './pdf.mjs';
-import { requireJobId, resolveForm } from './questions.mjs';
+import { mentionsSensitive, requireJobId, resolveForm } from './questions.mjs';
 import { sampleContentReason } from './sample-content.mjs';
 import { applicantOf, applySettings, companyKey, isLocalCvId, listApplySources } from './settings.mjs';
 import { SOURCES, identifyJobUrl } from './sources.mjs';
@@ -29,6 +29,19 @@ const SHA256 = /^[0-9a-f]{64}$/;
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const EVIDENCE_FILES = ['plan.json', 'review.png', 'confirmation.png', 'confirmation.txt', AUTO_REVIEW_FILE];
 const MAX_CONFIRMATION = 4000;
+const OLD_DEMOGRAPHIC_REASON = 'demographic questions are known only on screen';
+const DECLINE_KINDS = new Set(['yes-no', 'single-choice', 'multi-choice']);
+const DECLINE_PHRASES = ['decline', 'declined', 'don t wish', 'dont wish', 'do not wish', 'don t want to', 'dont want to', 'do not want to', 'prefer not', 'rather not', 'choose not', 'wish not to', 'not to answer', 'not to say', 'not to disclose', 'not to self identify'];
+
+function declineOption(question) {
+  if (!DECLINE_KINDS.has(question.kind) || !Array.isArray(question.options)) return null;
+  const matches = question.options.filter((option) => {
+    const padded = ` ${normalizeText(option)} `;
+    return DECLINE_PHRASES.some((phrase) => padded.includes(` ${phrase} `));
+  });
+  if (matches.length !== 1) return null;
+  return question.kind === 'multi-choice' ? [matches[0]] : matches[0];
+}
 
 function sha256(buffer) {
   return createHash('sha256').update(buffer).digest('hex');
@@ -283,6 +296,7 @@ function questionFields(resolved, applicant) {
   const missing = [];
   for (const question of resolved.questions) {
     if (question.answer.state === 'saved') {
+      const aiDraft = question.answer.source === 'ai-draft';
       fields.push({
         section: 'question',
         fieldKey: question.fieldKey,
@@ -291,10 +305,11 @@ function questionFields(resolved, applicant) {
         kind: question.kind,
         required: question.required,
         value: question.answer.value,
-        origin: question.answer.source === 'ai-draft' ? 'ai-draft' : 'question-bank',
+        origin: aiDraft ? 'ai-draft' : 'question-bank',
         savedAt: question.answer.savedAt,
         scope: question.answer.scope,
         givenFor: question.answer.givenFor,
+        ...(aiDraft ? { draftable: question.draftable === true, description: typeof question.description === 'string' ? question.description : '' } : {}),
       });
       continue;
     }
@@ -313,6 +328,20 @@ function questionFields(resolved, applicant) {
         });
         continue;
       }
+    }
+    const decline = question.required && question.block === 'eeoc' ? declineOption(question) : null;
+    if (decline !== null) {
+      fields.push({
+        section: 'question',
+        fieldKey: question.fieldKey,
+        questionId: question.questionId,
+        label: question.label,
+        kind: question.kind,
+        required: true,
+        value: decline,
+        origin: 'eeo-decline',
+      });
+      continue;
     }
     fields.push({
       section: 'question',
@@ -403,6 +432,28 @@ function buildFields({ home, job, applicant, pdf }) {
     return {
       form: { known: false, reason: err.message },
       formGate: { gate: 'form', ok: false, reason: `Read the form first with apply questions ${job.id}. ${err.message}` },
+      fields: [],
+      missing: [],
+      onScreenOnly: [],
+    };
+  }
+
+  if (job.source === 'greenhouse' && resolved.standard.filter((entry) => entry.fieldKey === 'location').length > 1) {
+    const reason = `The saved form of ${job.id} lists the location more than once; read it again with apply questions ${job.id}.`;
+    return {
+      form: { known: false, reason },
+      formGate: { gate: 'form', ok: false, reason },
+      fields: [],
+      missing: [],
+      onScreenOnly: [],
+    };
+  }
+
+  if (job.source === 'greenhouse' && resolved.onScreenOnly.some((entry) => entry && !entry.fieldKey && entry.reason === OLD_DEMOGRAPHIC_REASON)) {
+    const reason = `The saved form of ${job.id} was read before cv-apply could fill its diversity questions; read it again with apply questions ${job.id}.`;
+    return {
+      form: { known: false, reason },
+      formGate: { gate: 'form', ok: false, reason },
       fields: [],
       missing: [],
       onScreenOnly: [],
@@ -556,6 +607,9 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
     const unknownBlocks = (Array.isArray(formBundle.onScreenOnly) ? formBundle.onScreenOnly : []).filter((entry) => !entry || !entry.fieldKey);
     const overlap = job.cvDecision && typeof job.cvDecision.overlapPercent === 'number' ? job.cvDecision.overlapPercent : null;
     const aiDrafts = (Array.isArray(formBundle.fields) ? formBundle.fields : []).filter((field) => field.origin === 'ai-draft');
+    const unsafeDrafts = aiDrafts.filter((field) => field.draftable !== true || field.scope !== 'never' || field.givenFor !== job.id || mentionsSensitive(field.description ?? ''));
+    const draftLabels = (list) => list.map((field) => field.label).join(', ').slice(0, 300);
+    const declined = (Array.isArray(formBundle.fields) ? formBundle.fields : []).filter((field) => field.origin === 'eeo-decline');
     if (!apply.unattended) {
       unattendedReason = 'Unattended sending is off; the user turns it on with apply unattended on --accept-risk.';
     } else if (job.source === 'linkedin') {
@@ -566,12 +620,16 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
       unattendedReason = 'cv-apply sends unattended only to Greenhouse and Lever forms it has read with apply questions.';
     } else if (unknownBlocks.length > 0) {
       unattendedReason = `The form has questions cv-apply can only see on screen (${unknownBlocks.map((entry) => entry?.label || 'unnamed').join(', ').slice(0, 300)}); apply to this job with the user.`;
+    } else if (declined.length > 0) {
+      unattendedReason = `${declined.length === 1 ? 'A required diversity (EEO) question on this form has' : `${declined.length} required diversity (EEO) questions on this form have`} no saved answer (${draftLabels(declined)}); cv-apply picks the form's decline option only when the user sends, so save the user's own answers, such as "I don't wish to answer" for every job, or apply to this job with the user.`;
     } else if (allowSameCompany) {
       unattendedReason = 'Applying to the same company again within 30 days needs the user\'s send; prepare it without --unattended.';
     } else if (overlap === null || overlap < UNATTENDED_MATCH_PERCENT) {
       unattendedReason = `Unattended sending needs a CV match of ${UNATTENDED_MATCH_PERCENT}% or more; the saved match is ${overlap ?? 0}%.`;
-    } else if (aiDrafts.length > 0) {
-      unattendedReason = `${aiDrafts.length === 1 ? 'An answer on this form is an AI-written draft' : `${aiDrafts.length} answers on this form are AI-written drafts`} (${aiDrafts.map((field) => field.label).join(', ').slice(0, 300)}); cv-apply sends an AI-written answer only after the user saw it and typed send, so apply to this job with the user.`;
+    } else if (unsafeDrafts.length > 0) {
+      unattendedReason = `${unsafeDrafts.length === 1 ? 'An AI-written answer on this form is' : `${unsafeDrafts.length} AI-written answers on this form are`} not a free-text answer written for this job on a question that asks nothing sensitive (${draftLabels(unsafeDrafts)}); cv-apply never sends such an answer unattended, so apply to this job with the user.`;
+    } else if (aiDrafts.length > 0 && !apply.unattended.aiAnswers) {
+      unattendedReason = `${aiDrafts.length === 1 ? 'An answer on this form is an AI-written draft' : `${aiDrafts.length} answers on this form are AI-written drafts`} (${draftLabels(aiDrafts)}); cv-apply sends an AI-written answer unattended only while AI answers are on, which only the user turns on with apply unattended ai-answers on --accept-risk, so apply to this job with the user.`;
     } else if (hold) {
       unattendedReason = `cv-apply stopped on this job at ${hold.at} (${hold.kind}: ${hold.reason}) and left it for the user; apply to it with the user, or let unattended sending try it again with apply unattended retry ${job.id}.`;
     }
@@ -863,6 +921,7 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, auto
       identityKeys: Array.isArray(plan.identityKeys) ? [...plan.identityKeys] : identityKeys(job),
       planSha256,
       screenSha256,
+      aiAnswers: (Array.isArray(plan.fields) ? plan.fields : []).filter((field) => field && field.origin === 'ai-draft').length,
       evidence: { folder: submissionFolder(job.id), files: [] },
       ...(review ? { autoReview: { ...review, reviewedAt: now } } : {}),
     };
@@ -919,9 +978,11 @@ export function completeSubmit(home, { jobId, confirmationText = null, confirmed
     }
     const evidence = { folder, files };
     const how = confirmedBy === 'screen' ? 'confirmed on screen' : 'confirmed by the user';
+    const aiCount = Number.isInteger(pending.aiAnswers) ? pending.aiAnswers : 0;
+    const ai = aiCount === 0 ? '' : aiCount === 1 ? ', with one AI-written answer' : `, with ${aiCount} AI-written answers`;
     const notes = pending.mode === 'auto'
-      ? `Submitted by cv-apply on ${pending.localDate} in unattended mode, ${how}.`
-      : `Submitted by cv-apply on ${pending.localDate}, ${how}.`;
+      ? `Submitted by cv-apply on ${pending.localDate} in unattended mode, ${how}${ai}.`
+      : `Submitted by cv-apply on ${pending.localDate}, ${how}${ai}.`;
     const { entry, mcpPayload } = addSubmittedApplication(jobsDoc, appsDoc, { ...pending, evidence }, { notes, now });
     pendingDoc.pending.splice(index, 1);
     const doneKeys = new Set([id, ...(Array.isArray(pending.identityKeys) ? pending.identityKeys : [])]);

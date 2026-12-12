@@ -1,6 +1,6 @@
 import { chmodSync, closeSync, copyFileSync, existsSync, openSync, readSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { UserError } from './store.mjs';
+import { UserError, browserSessions } from './store.mjs';
 import { BOARD_NAME, BOARD_REGIONS, BOARD_SOURCES, SOURCES, VN_SOURCES } from './sources.mjs';
 import {
   APPLY_SOURCES,
@@ -333,8 +333,12 @@ export function applySettings(config) {
   const sources = raw.sources && typeof raw.sources === 'object' && !Array.isArray(raw.sources) ? raw.sources : {};
   const off = raw.linkedinOff && typeof raw.linkedinOff === 'object' && typeof raw.linkedinOff.reason === 'string' && typeof raw.linkedinOff.at === 'string' ? raw.linkedinOff : null;
   const unattendedRaw = raw.unattended && typeof raw.unattended === 'object' && !Array.isArray(raw.unattended) ? raw.unattended : null;
+  const aiRaw = unattendedRaw && unattendedRaw.aiAnswers && typeof unattendedRaw.aiAnswers === 'object' && !Array.isArray(unattendedRaw.aiAnswers) ? unattendedRaw.aiAnswers : null;
+  const aiAnswers = aiRaw && typeof aiRaw.enabledAt === 'string'
+    ? { enabledAt: aiRaw.enabledAt, riskAcceptedAt: typeof aiRaw.riskAcceptedAt === 'string' ? aiRaw.riskAcceptedAt : aiRaw.enabledAt }
+    : null;
   const unattended = unattendedRaw && typeof unattendedRaw.enabledAt === 'string'
-    ? { enabledAt: unattendedRaw.enabledAt, riskAcceptedAt: typeof unattendedRaw.riskAcceptedAt === 'string' ? unattendedRaw.riskAcceptedAt : unattendedRaw.enabledAt }
+    ? { enabledAt: unattendedRaw.enabledAt, riskAcceptedAt: typeof unattendedRaw.riskAcceptedAt === 'string' ? unattendedRaw.riskAcceptedAt : unattendedRaw.enabledAt, aiAnswers }
     : null;
   config.apply = {
     sources,
@@ -384,15 +388,38 @@ export function enableUnattended(config, acceptRisk, now = new Date().toISOStrin
   if (acceptRisk !== true) {
     throw new UserError(`${UNATTENDED_NOTICE} Turning on unattended sending needs --accept-risk, passed only after the user has read this notice and answered yes.`);
   }
-  apply.unattended = { enabledAt: now, riskAcceptedAt: now };
-  return { unattended: true, enabledAt: now, riskAcceptedAt: now, notice: UNATTENDED_NOTICE, cap: effectiveCap(config) };
+  const aiAnswers = apply.unattended ? apply.unattended.aiAnswers : null;
+  apply.unattended = { enabledAt: now, riskAcceptedAt: now, aiAnswers };
+  return { unattended: true, enabledAt: now, riskAcceptedAt: now, aiAnswers: aiAnswers !== null, notice: UNATTENDED_NOTICE, cap: effectiveCap(config) };
 }
 
 export function disableUnattended(config) {
   const apply = applySettings(config);
   const wasOn = apply.unattended !== null;
+  const aiAnswersWasOn = Boolean(apply.unattended && apply.unattended.aiAnswers);
   apply.unattended = null;
-  return { unattended: false, wasOn };
+  return { unattended: false, wasOn, aiAnswersWasOn };
+}
+
+export const UNATTENDED_AI_ANSWERS_NOTICE = 'With AI answers on, during unattended sending the AI in your chat writes the answers to required free-text questions such as "Why do you want to join us?" from your CV and the job description, and cv-apply sends them without showing them to you first. A separate AI reviewer checks every filled form, these answers included, and nothing is sent unless it passes. The AI never writes answers to diversity (EEO), background-check, legal, salary, work-authorisation or notice-period questions, or to questions about facts only you know; a job with such a question still waits for you. Each AI-written answer is saved for that job only, marked as AI-written, and shows on your CVBuilderKit Application answers page once your answers sync. These answers go out in your name and cannot be recalled once sent. You can turn AI answers off at any time with apply unattended ai-answers off, and turning unattended sending off turns them off too. Do you want the AI to write and send these answers for you?';
+
+export function enableUnattendedAiAnswers(config, acceptRisk, now = new Date().toISOString()) {
+  const apply = applySettings(config);
+  if (!apply.unattended) {
+    throw new UserError('AI answers work only during unattended sending; turn unattended sending on first with apply unattended on --accept-risk.');
+  }
+  if (acceptRisk !== true) {
+    throw new UserError(`${UNATTENDED_AI_ANSWERS_NOTICE} Turning on AI answers needs --accept-risk, passed only after the user has read this notice and answered yes.`);
+  }
+  apply.unattended.aiAnswers = { enabledAt: now, riskAcceptedAt: now };
+  return { aiAnswers: true, enabledAt: now, riskAcceptedAt: now, notice: UNATTENDED_AI_ANSWERS_NOTICE };
+}
+
+export function disableUnattendedAiAnswers(config) {
+  const apply = applySettings(config);
+  const wasOn = Boolean(apply.unattended && apply.unattended.aiAnswers);
+  if (apply.unattended) apply.unattended.aiAnswers = null;
+  return { aiAnswers: false, wasOn };
 }
 
 const APPLICANT_KEYS = ['firstName', 'lastName', 'email', 'phone', 'location', 'currentCompany', 'links', 'cvId'];
@@ -652,7 +679,9 @@ function applyStatus({ config, pending, applications, applyLock, now, timeZone }
     pausedToday: limits.pausedLocalDate === localDateOf(now, timeZone),
     pending: pendingList.length,
     held: pending && Array.isArray(pending.holds) ? pending.holds.length : 0,
-    unattended: apply.unattended ? { on: true, enabledAt: apply.unattended.enabledAt, riskAcceptedAt: apply.unattended.riskAcceptedAt } : { on: false, enabledAt: null, riskAcceptedAt: null },
+    unattended: apply.unattended
+      ? { on: true, enabledAt: apply.unattended.enabledAt, riskAcceptedAt: apply.unattended.riskAcceptedAt, aiAnswers: apply.unattended.aiAnswers ? { on: true, enabledAt: apply.unattended.aiAnswers.enabledAt, riskAcceptedAt: apply.unattended.aiAnswers.riskAcceptedAt } : { on: false, enabledAt: null, riskAcceptedAt: null } }
+      : { on: false, enabledAt: null, riskAcceptedAt: null, aiAnswers: { on: false, enabledAt: null, riskAcceptedAt: null } },
     lock: applyLock,
     applicant: applicant ? { confirmedAt: applicant.confirmedAt, cvId: applicant.cvId } : null,
     generatedPdfs: true,
@@ -707,7 +736,7 @@ export function buildStatus({ home, config, profiles, agentBrowserVersion, brows
     connector: config.connector,
     agentBrowser,
     browser: {
-      session: config.browser.session,
+      session: browserSessions(home).linkedin,
       profileDir: join(home, config.browser.profileDir),
       profileDirExists: browserProfileExists,
       signedInAt: config.browser.signedInAt,

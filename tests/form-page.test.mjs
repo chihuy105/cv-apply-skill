@@ -5,12 +5,14 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
-import { FORM_PROFILE_DIR, FORM_SESSION, FORM_UPLOAD_DIR, READ_SCRIPT, createFormBrowser, guardScript } from '../scripts/lib/form-browser.mjs';
+import { FORM_PROFILE_DIR, FORM_UPLOAD_DIR, READ_SCRIPT, createFormBrowser, guardScript } from '../scripts/lib/form-browser.mjs';
 import {
   FormStop,
   SENSITIVE_TEXT,
+  choosePlace,
   compareField,
   controlsFor,
   fieldSelector,
@@ -27,15 +29,17 @@ import {
   urlVerdict,
   validateSnapshot,
 } from '../scripts/lib/form-page.mjs';
-import { parseAshbyForm } from '../scripts/lib/forms.mjs';
+import { parseAshbyForm, parseGreenhouseForm } from '../scripts/lib/forms.mjs';
 import { questionIdFor } from '../scripts/lib/questions.mjs';
-import { UserError } from '../scripts/lib/store.mjs';
+import { UserError, browserSessions } from '../scripts/lib/store.mjs';
 
 const greenhouseFixture = readFileSync(new URL('./fixtures/greenhouse-form.html', import.meta.url), 'utf8');
 const leverFixture = readFileSync(new URL('./fixtures/lever-form.html', import.meta.url), 'utf8');
 const ashbyFixture = readFileSync(new URL('./fixtures/ashby-form.html', import.meta.url), 'utf8');
 const greenhouseConfirmationFixture = readFileSync(new URL('./fixtures/greenhouse-confirmation.html', import.meta.url), 'utf8');
 const leverThanksFixture = readFileSync(new URL('./fixtures/lever-thanks.html', import.meta.url), 'utf8');
+const greenhouseLocationRead = JSON.parse(readFileSync(new URL('./fixtures/greenhouse-location-read.json', import.meta.url), 'utf8'));
+const greenhouseCheckboxRead = JSON.parse(readFileSync(new URL('./fixtures/greenhouse-checkbox-read.json', import.meta.url), 'utf8'));
 const probe = spawnSync('agent-browser', ['--version'], { encoding: 'utf8' });
 const hasAgentBrowser = !probe.error && probe.status === 0;
 const execFileAsync = promisify(execFile);
@@ -287,6 +291,135 @@ test('readField and compareField handle every control kind, visibility and toler
   assert.equal(fieldSelector('lever', 'cards[1][field0]', 'Yes'), '[name="cards[1][field0]"][value="Yes"]');
 });
 
+test('a saved Greenhouse page read maps the location field to its candidate-location place picker', () => {
+  const snapshot = validateSnapshot(structuredClone(greenhouseLocationRead));
+  const controls = controlsFor(snapshot, 'greenhouse', 'location');
+  assert.equal(controls.length, 1);
+  assert.equal(controls[0].id, 'candidate-location');
+  assert.equal(controls[0].combobox, true);
+  assert.equal(controls[0].required, true);
+
+  const field = { fieldKey: 'location', label: 'Location', kind: 'text', origin: 'applicant', value: 'London, England, United Kingdom' };
+  const read = readField(field, controls, { snapshot, source: 'greenhouse' });
+  assert.deepEqual(read, { present: true, onScreen: 'London, England, United Kingdom' });
+  assert.equal(compareField(field, read, { applicantLocation: field.value }), null);
+  assert.match(compareField({ ...field, value: 'London, Ontario, Canada' }, read, { applicantLocation: 'London, Ontario, Canada' }), /"Location" shows "London, England, United Kingdom"/);
+
+  const known = new Set(['first_name', 'last_name', 'preferred_name', 'email', 'phone', 'location', 'resume', 'resume_text', 'cover_letter', 'cover_letter_text', 'question_31032358002', 'question_31032359002', 'question_32181260002', 'question_32184243002']);
+  assert.deepEqual(unplannedControls(snapshot, 'greenhouse', known), []);
+  const withoutLocation = new Set([...known].filter((key) => key !== 'location'));
+  assert.equal(unplannedControls(snapshot, 'greenhouse', withoutLocation).some((entry) => entry.key === 'candidate-location'), true);
+});
+
+test('a saved Greenhouse page read maps a checkbox-list question to its checkboxes by name and label', () => {
+  const snapshot = validateSnapshot(structuredClone(greenhouseCheckboxRead));
+  const key = 'question_38697187002[]';
+  const labels = ['TikTok', 'Meta / Instagram / Facebook', 'WhatNot', 'YouTube', 'Other', 'None'];
+  const controls = controlsFor(snapshot, 'greenhouse', key);
+  assert.deepEqual(controls.map((control) => control.label), labels);
+  assert.equal(controls.every((control) => control.type === 'checkbox' && control.id.startsWith(`${key}_`)), true);
+
+  const field = { fieldKey: key, label: 'Do you have experience in the Creator Economy beyond Twitch?', kind: 'multi-choice', origin: 'question-bank', value: ['None'] };
+  const empty = readField(field, controls, { snapshot, options: labels, source: 'greenhouse' });
+  assert.deepEqual(empty, { present: true, onScreen: [] });
+  assert.match(compareField(field, empty), /shows \[\] but the plan says \["None"\]/);
+
+  const checked = validateSnapshot(structuredClone(greenhouseCheckboxRead));
+  checked.controls.find((control) => control.name === key && control.label === 'None').checked = true;
+  const read = readField(field, controlsFor(checked, 'greenhouse', key), { snapshot: checked, options: labels, source: 'greenhouse' });
+  assert.deepEqual(read, { present: true, onScreen: ['None'] });
+  assert.equal(compareField(field, read), null);
+
+  const group = (known) => unplannedControls(snapshot, 'greenhouse', known).filter((entry) => entry.key.startsWith('question_38697187002')).map(({ key: entryKey, kind, options, required, empty: isEmpty }) => ({ key: entryKey, kind, options, required, empty: isEmpty }));
+  assert.deepEqual(group(new Set([key])), []);
+  assert.deepEqual(group(new Set()), [{ key, kind: 'multi-choice', options: labels, required: true, empty: true }]);
+});
+
+test('an unplanned Greenhouse consent checkbox is grouped by name with no options and stays known by its id', () => {
+  const label = `By checking this box, I consent to ${'the collection of my answers '.repeat(10)}`.trim();
+  const snapshot = emptySnapshot({ controls: [{ tag: 'input', type: 'checkbox', id: 'gdpr_demographic_data_consent_given_1', name: 'gdpr_demographic_data_consent_given', label, required: true, visible: true, value: '1', checked: false }] });
+  const entries = unplannedControls(snapshot, 'greenhouse', new Set());
+  assert.deepEqual(entries.map(({ key, kind, options, required }) => ({ key, kind, options, required })), [{ key: 'gdpr_demographic_data_consent_given', kind: 'checkbox', options: [], required: true }]);
+  const revealed = revealedField(entries[0]);
+  assert.equal(revealed.fieldKey, 'gdpr_demographic_data_consent_given');
+  assert.equal(revealed.kind, 'checkbox');
+  assert.deepEqual(revealed.options, []);
+  assert.deepEqual(unplannedControls(snapshot, 'greenhouse', new Set(['gdpr_demographic_data_consent_given_1'])), []);
+  assert.deepEqual(unplannedControls(snapshot, 'greenhouse', new Set(['gdpr_demographic_data_consent_given'])), []);
+});
+
+const greenhouseDemographicRead = JSON.parse(readFileSync(new URL('./fixtures/greenhouse-demographic-read.json', import.meta.url), 'utf8'));
+const greenhouseDemographicApi = readFileSync(new URL('./fixtures/greenhouse-demographic.json', import.meta.url), 'utf8');
+
+test('a saved Discord page read has no required unplanned control once its demographic questions and consent checkbox are planned', () => {
+  const snapshot = validateSnapshot(structuredClone(greenhouseDemographicRead));
+  const form = parseGreenhouseForm(greenhouseDemographicApi);
+  const known = new Set([...form.standard, ...form.fields].flatMap((entry) => String(entry.fieldKey).split(',').map((key) => key.trim())));
+  assert.deepEqual(unplannedControls(snapshot, 'greenhouse', known).filter((entry) => entry.required), []);
+  for (const field of form.fields.filter((f) => f.block === 'eeoc')) {
+    const controls = controlsFor(snapshot, 'greenhouse', field.fieldKey);
+    assert.equal(controls.length, 1, field.fieldKey);
+    assert.equal(controls[0].combobox, true, field.fieldKey);
+  }
+  const consentControls = controlsFor(snapshot, 'greenhouse', 'gdpr_demographic_data_consent_given');
+  assert.deepEqual(consentControls.map((control) => control.id), ['gdpr_demographic_data_consent_given_1']);
+  const read = readField({ fieldKey: 'gdpr_demographic_data_consent_given', label: 'Consent', kind: 'checkbox', value: true }, consentControls, { snapshot, options: [], source: 'greenhouse' });
+  assert.deepEqual(read, { present: true, onScreen: false });
+});
+
+test('an unplanned Greenhouse checkbox list takes its question text from its legend, not its first option', () => {
+  const raw = structuredClone(greenhouseCheckboxRead);
+  for (const control of raw.controls) {
+    if (control.name === 'question_38697187002[]') control.groupLabel = 'Do you have experience in the Creator Economy beyond Twitch? *';
+  }
+  const snapshot = validateSnapshot(raw);
+  const entry = unplannedControls(snapshot, 'greenhouse', new Set()).find((item) => item.key === 'question_38697187002[]');
+  assert.equal(entry.label, 'Do you have experience in the Creator Economy beyond Twitch? *');
+  assert.equal(entry.required, true);
+  assert.equal(revealedField(entry).label, 'Do you have experience in the Creator Economy beyond Twitch?');
+  const single = emptySnapshot({ controls: [{ tag: 'input', type: 'checkbox', id: 'consent_1', name: 'consent', label: 'I agree', groupLabel: 'Consent section', required: true, visible: true, value: '1', checked: false }] });
+  assert.equal(unplannedControls(single, 'greenhouse', new Set())[0].label, 'I agree');
+});
+
+test('choosePlace picks the same-city Lever place only when one country remains', () => {
+  const rows = (names) => names.map((text, i) => ({ id: `location-${i}`, text, selected: false }));
+  assert.equal(choosePlace(rows(['Toronto, ON, CAN']), 'Toronto, Ontario, Canada')?.id, 'location-0');
+  assert.equal(choosePlace(rows(['Ho Chi Minh City, Ho Chi Minh, VNM', 'Ho Chi Minh City, VNM']), 'Ho Chi Minh City, Vietnam')?.id, 'location-0');
+  assert.equal(choosePlace(rows(['London, ON, CAN', 'London, Greater London, England, GBR']), 'London, Greater London, England, GBR')?.id, 'location-1');
+  assert.equal(choosePlace(rows(['Toronto, ON, CAN', 'Toronto, OH, USA', 'Toronto, Durham, England, GBR', 'Toronto, IN, USA']), 'Toronto'), null);
+  assert.equal(choosePlace(rows(['Canada', 'Cañada, Alicante, Comunidad Valenciana, ESP']), 'Remote, Canada'), null);
+  assert.equal(choosePlace([], 'Toronto, Ontario, Canada'), null);
+});
+
+test('a Lever location counts as filled only when a place suggestion was picked', () => {
+  const field = { fieldKey: 'location', label: 'Current location', kind: 'text', origin: 'applicant', value: 'Toronto, Ontario, Canada' };
+  const snap = (text, hidden) => ({
+    controls: [
+      { tag: 'input', type: 'text', id: 'location-input', name: 'location', visible: true, value: text },
+      { tag: 'input', type: 'hidden', id: 'selected-location', name: 'selectedLocation', visible: false, value: hidden },
+    ],
+  });
+  const read = (snapshot) => readField(field, controlsFor(snapshot, 'lever', 'location'), { snapshot, source: 'lever' });
+  const picked = read(snap('Toronto, ON, CAN', JSON.stringify({ name: 'Toronto, ON, CAN', id: '8ad109e4993f75b443a030d2ec55c492edd9c842' })));
+  assert.deepEqual(picked, { present: true, onScreen: 'Toronto, ON, CAN', picked: true });
+  assert.equal(compareField(field, picked, { applicantLocation: field.value }), null);
+  const typed = read(snap('Toronto, Ontario, Canada', ''));
+  assert.equal(typed.picked, false);
+  assert.match(compareField(field, typed, { applicantLocation: field.value }), /no place was picked from the site's suggestions/);
+  assert.equal(read(snap('', JSON.stringify({ name: '' }))).picked, false);
+  const elsewhere = read(snap('London, Greater London, England, GBR', JSON.stringify({ name: 'London, Greater London, England, GBR', id: 'x' })));
+  assert.match(compareField(field, elsewhere, { applicantLocation: field.value }), /shows "London, Greater London, England, GBR" but the plan says "Toronto, Ontario, Canada"/);
+  const greenhouse = readField(field, [{ tag: 'input', type: 'text', id: 'location', name: 'location', visible: true, value: 'Toronto, Ontario, Canada' }], { snapshot: { controls: [] }, source: 'greenhouse' });
+  assert.equal('picked' in greenhouse, false);
+  assert.equal(compareField(field, greenhouse, { applicantLocation: field.value }), null);
+});
+
+test('guardVerdict lets cv-apply click a Lever place suggestion row', () => {
+  assert.equal(guardVerdict({ count: 1, tag: 'div', locationOption: true, submitLike: false }, 'click'), null);
+  assert.match(guardVerdict({ count: 1, tag: 'div', locationOption: false, reactSelectPart: false }, 'click'), /clicks only parts of a dropdown/);
+  assert.match(guardVerdict({ count: 1, tag: 'div', locationOption: true, submitLike: true }, 'click'), /clicks only parts of a dropdown/);
+});
+
 test('unplannedControls and revealedField filter, group and validate discovered fields', () => {
   const snapshot = emptySnapshot({
     controls: [
@@ -466,7 +599,7 @@ process.stdout.write(JSON.stringify({ success: true, data: { ok: true } }) + '\\
   );
 
   const logs = readFileSync(logPath, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
-  const expectedPrefix = ['--session', FORM_SESSION, '--json', '--profile', profileDir, '--headed', '--no-webmcp'];
+  const expectedPrefix = ['--session', browserSessions(home).form, '--json', '--profile', profileDir, '--headed', '--no-webmcp'];
   for (const entry of logs) {
     assert.deepEqual(entry.argv.slice(0, expectedPrefix.length), expectedPrefix);
   }
@@ -778,7 +911,7 @@ process.stdout.write(JSON.stringify({ success: true, data: { ok: true } }) + '\\
 
   const page = formPage({ source: 'greenhouse', sourceId: '8955474002', board: 'gitlab' });
   const profileDir = join(home, FORM_PROFILE_DIR);
-  const expectedPrefix = ['--session', FORM_SESSION, '--json', '--profile', profileDir, '--headed', '--no-webmcp'];
+  const expectedPrefix = ['--session', browserSessions(home).form, '--json', '--profile', profileDir, '--headed', '--no-webmcp'];
   const browser = createFormBrowser({ bin: binPath, home, page });
 
   writeFileSync(statePath, JSON.stringify({
@@ -812,6 +945,304 @@ process.stdout.write(JSON.stringify({ success: true, data: { ok: true } }) + '\\
     () => readOnlyBrowser.submit(),
   ]) {
     assert.throws(fn, (err) => err instanceof FormStop && err.kind === 'refused');
+  }
+});
+
+test('createFormBrowser turns a covered click into a covered stop and leaves a covered submit unclicked', (t) => {
+  const tmp = makeTmp(t);
+  const home = join(tmp, 'home');
+  mkdirSync(home, { recursive: true });
+  const binPath = join(tmp, 'fake-agent-browser');
+  const logPath = join(tmp, 'ab.log');
+  const statePath = join(tmp, 'state.json');
+
+  const fakeScript = `#!/usr/bin/env node
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
+const argv = process.argv.slice(2);
+const stdin = readFileSync(0, 'utf8');
+appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ argv, stdin }) + '\\n');
+const state = existsSync(${JSON.stringify(statePath)}) ? JSON.parse(readFileSync(${JSON.stringify(statePath)}, 'utf8')) : {};
+if (argv.includes('url')) {
+  process.stdout.write(JSON.stringify({ success: true, data: { url: 'https://job-boards.greenhouse.io/gitlab/jobs/8955474002' } }) + '\\n');
+  process.exit(0);
+}
+if (argv.includes('eval')) {
+  process.stdout.write(JSON.stringify({ success: true, data: { result: JSON.stringify(state.guard) } }) + '\\n');
+  process.exit(0);
+}
+if (state.fail && (argv.includes('click') || argv.includes('check'))) {
+  process.stdout.write(JSON.stringify({ success: false, error: state.fail }) + '\\n');
+  process.exit(1);
+}
+process.stdout.write(JSON.stringify({ success: true, data: { ok: true } }) + '\\n');
+`;
+  writeFileSync(binPath, fakeScript, { mode: 0o755 });
+  chmodSync(binPath, 0o755);
+
+  const page = formPage({ source: 'greenhouse', sourceId: '8955474002', board: 'gitlab' });
+  const browser = createFormBrowser({ bin: binPath, home, page });
+  const radioGuard = { count: 1, tag: 'input', type: 'radio', visible: true, disabled: false };
+  const submitGuard = { count: 1, tag: 'button', type: 'submit', submitLike: true, visible: true, disabled: false, text: 'Submit application' };
+  const covered = "Element '[id=\"question_1\"]' is covered by <h4.text-white> at its click point, so the input would land on that element instead. Dismiss or interact with the covering element first (it is often a dialog, banner, or sticky header).";
+  const logs = () => readFileSync(logPath, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+
+  writeFileSync(statePath, JSON.stringify({ guard: radioGuard, fail: covered }));
+  assert.throws(
+    () => browser.check('[id="question_1"]'),
+    (err) => err instanceof FormStop && err.kind === 'covered' && err.details.pageText === '<h4.text-white>' && !err.message.includes('<h4'),
+  );
+  const checkEval = logs().filter((entry) => entry.argv.includes('eval')).at(-1);
+  assert.ok(checkEval.stdin.includes('const reveal = true;'));
+
+  writeFileSync(statePath, JSON.stringify({ guard: submitGuard, fail: covered }));
+  browser.checkSubmit();
+  const submitCheckEval = logs().filter((entry) => entry.argv.includes('eval')).at(-1);
+  assert.ok(submitCheckEval.stdin.includes('const reveal = false;'));
+
+  assert.throws(
+    () => browser.submit(),
+    (err) => err instanceof FormStop && err.kind === 'covered',
+  );
+  assert.equal(browser.wasClicked(), false);
+  const submitEval = logs().filter((entry) => entry.argv.includes('eval')).at(-1);
+  assert.ok(submitEval.stdin.includes('const reveal = true;'));
+
+  writeFileSync(statePath, JSON.stringify({ guard: { count: 1, tag: 'input', type: 'text' } }));
+  assert.doesNotThrow(() => browser.fill('[id="first_name"]', 'Ada'));
+
+  writeFileSync(statePath, JSON.stringify({ guard: submitGuard, fail: 'timed out waiting for the page' }));
+  assert.throws(
+    () => browser.submit(),
+    (err) => !(err instanceof FormStop) && /timed out waiting for the page/.test(err.message),
+  );
+  assert.equal(browser.wasClicked(), true);
+});
+
+test('createFormBrowser moves a control out from under the Lever cookie banner on the saved Palantir form in real agent-browser', { skip: hasAgentBrowser ? false : 'agent-browser is not installed' }, async (t) => {
+  const banner = '<div role="dialog" aria-live="polite" aria-label="cookieconsent" class="cc-window cc-banner cc-type-opt-in cc-theme-block cc-bottom" style="position:fixed;left:0;right:0;bottom:0;height:84px;z-index:9999;overflow:hidden;background:#111"><div class="momentum-body"><div class="message message-inverse flex-column"><div class="message-buttons cc-desktop" style="position:absolute;right:16px;top:24px"><button class="button button-sm cc-btn cc-deny">Deny</button><button class="button button-sm button-primary cc-btn cc-allow">Accept</button></div><h4 class="text-white" style="margin:0;color:#fff;height:84px;line-height:84px;padding-left:16px">Privacy Notice</h4></div></div></div>';
+  const html = leverFixture.replace('</body>', `${banner}</body>`);
+  const home = mkdtempSync(join(tmpdir(), 'cv-apply-cover-'));
+  const pageDir = mkdtempSync(join(tmpdir(), 'cv-apply-cover-page-'));
+  const pagePath = join(pageDir, 'apply.html');
+  writeFileSync(pagePath, html);
+  const session = `cv-apply-cover-test-${process.pid}`;
+  const url = pathToFileURL(pagePath).href;
+  const page = {
+    source: 'lever',
+    url,
+    check: () => null,
+    checkSubmitted: () => null,
+    resumeSelector: '[id="resume-upload-input"]',
+    submitSelector: 'form#application-form #btn-submit, form#application-form .template-btn-submit',
+  };
+  const browser = createFormBrowser({ home, page, session, headed: false });
+  t.after(() => {
+    browser.close();
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    rmSync(pageDir, { recursive: true, force: true });
+  });
+
+  const launch = ['--session', session, '--json', '--profile', join(home, FORM_PROFILE_DIR), '--no-webmcp'];
+  const run = (args, input) => {
+    const result = spawnSync('agent-browser', [...launch, ...args], { encoding: 'utf8', timeout: 120000, input: input ?? '', maxBuffer: 64 * 1024 * 1024 });
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    return JSON.parse(result.stdout).data;
+  };
+  const evalJson = (script) => {
+    const data = run(['eval', '--stdin'], script);
+    return JSON.parse(typeof data === 'string' ? data : data.result);
+  };
+  const consent = '[name="cards[73796cde-fc01-4758-9002-c85155f3503d][field0]"][value="Yes, I consent"]';
+  const noConsent = '[name="cards[73796cde-fc01-4758-9002-c85155f3503d][field0]"][value="No, I do not consent"]';
+  const submitButton = '#btn-submit';
+  const underBanner = (selector) => `(() => {
+    const element = document.querySelector(${JSON.stringify(selector)});
+    const box = element.getBoundingClientRect();
+    window.scrollBy(0, box.top + box.height / 2 - (window.innerHeight - 40));
+    return JSON.stringify(true);
+  })()`;
+  const probe = (selector) => `(() => {
+    const element = document.querySelector(${JSON.stringify(selector)});
+    const box = element.getBoundingClientRect();
+    const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+    const banner = document.querySelector('.cc-window');
+    const style = banner ? getComputedStyle(banner) : null;
+    return JSON.stringify({
+      checked: element.checked === true,
+      underBanner: Boolean(hit && hit.closest('.cc-window')),
+      hitSelf: hit === element,
+      bannerShown: Boolean(banner && banner.isConnected && style.display !== 'none' && style.visibility !== 'hidden'),
+      scrollY: window.scrollY,
+      cookie: document.cookie,
+    });
+  })()`;
+
+  browser.resetProfile();
+  browser.open();
+  run(['set', 'viewport', '1280', '720']);
+
+  evalJson(underBanner(consent));
+  const before = evalJson(probe(consent));
+  assert.equal(before.underBanner, true);
+  assert.equal(before.checked, false);
+  browser.check(consent);
+  const after = evalJson(probe(consent));
+  assert.equal(after.checked, true);
+  assert.equal(after.hitSelf, true);
+  assert.equal(after.bannerShown, true);
+  assert.equal(after.cookie.includes('cookieconsent_status'), false);
+
+  evalJson(underBanner(submitButton));
+  const submitBefore = evalJson(probe(submitButton));
+  assert.equal(submitBefore.underBanner, true);
+  browser.checkSubmit();
+  assert.equal(evalJson(probe(submitButton)).scrollY, submitBefore.scrollY);
+
+  evalJson(`(() => {
+    const overlay = document.createElement('div');
+    overlay.id = 'cv-fixture-modal';
+    overlay.style.cssText = 'position:fixed;inset:0;z-index:10000;background:rgba(0,0,0,0.4)';
+    document.body.appendChild(overlay);
+    return JSON.stringify(true);
+  })()`);
+  assert.throws(
+    () => browser.check(noConsent),
+    (err) => err instanceof FormStop && err.kind === 'covered' && err.details.pageText.includes('cv-fixture-modal'),
+  );
+  assert.deepEqual(
+    evalJson(`(() => JSON.stringify({
+      yes: document.querySelector(${JSON.stringify(consent)}).checked,
+      no: document.querySelector(${JSON.stringify(noConsent)}).checked,
+      overlay: Boolean(document.getElementById('cv-fixture-modal')),
+      banner: Boolean(document.querySelector('.cc-window')),
+    }))()`),
+    { yes: true, no: false, overlay: true, banner: true },
+  );
+  assert.throws(
+    () => browser.submit(),
+    (err) => err instanceof FormStop && err.kind === 'covered',
+  );
+  assert.equal(browser.wasClicked(), false);
+});
+
+test('createFormBrowser picks a Lever place suggestion that survives the next field on the saved Palantir form in real agent-browser', { skip: hasAgentBrowser ? false : 'agent-browser is not installed' }, async (t) => {
+  const stub = `<script>(() => {
+  const places = { 'Toronto, Ontario, Canada': [{ name: 'Toronto, ON, CAN', id: '8ad109e4993f75b443a030d2ec55c492edd9c842' }] };
+  const input = document.getElementById('location-input');
+  const hidden = document.getElementById('selected-location');
+  const box = document.querySelector('.dropdown-container');
+  const results = document.querySelector('.dropdown-results');
+  let found;
+  let timer;
+  const empty = () => { results.innerHTML = ''; found = undefined; };
+  box.style.display = 'none';
+  input.addEventListener('input', () => { box.style.display = 'flex'; });
+  input.addEventListener('keydown', (event) => {
+    if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Enter'].includes(event.key)) return;
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      empty();
+      found = places[input.value] || [];
+      found.forEach((place, index) => {
+        const row = document.createElement('div');
+        row.className = 'break-word dropdown-location width-full py1 px2';
+        row.id = 'location-' + index;
+        row.textContent = place.name;
+        results.appendChild(row);
+      });
+    }, 500);
+  });
+  input.addEventListener('blur', () => {
+    if (box.style.display !== 'none') {
+      box.style.display = 'none';
+      empty();
+      input.value = '';
+      hidden.value = '';
+    }
+  });
+  document.addEventListener('mousedown', (event) => {
+    const row = event.target.closest('.dropdown-location');
+    if (!row) return;
+    box.style.display = 'none';
+    input.value = row.textContent;
+    hidden.value = JSON.stringify(found[Number(row.id.split('-')[1])]);
+    empty();
+  });
+})();</script>`;
+  const html = leverFixture.replace('</body>', `${stub}</body>`);
+  const home = mkdtempSync(join(tmpdir(), 'cv-apply-place-'));
+  const pageDir = mkdtempSync(join(tmpdir(), 'cv-apply-place-page-'));
+  const pagePath = join(pageDir, 'apply.html');
+  writeFileSync(pagePath, html);
+  const session = `cv-apply-place-test-${process.pid}`;
+  const page = {
+    source: 'lever',
+    url: pathToFileURL(pagePath).href,
+    check: () => null,
+    checkSubmitted: () => null,
+    resumeSelector: '[id="resume-upload-input"]',
+    submitSelector: 'form#application-form #btn-submit, form#application-form .template-btn-submit',
+  };
+  const browser = createFormBrowser({ home, page, session, headed: false });
+  t.after(() => {
+    browser.close();
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    rmSync(pageDir, { recursive: true, force: true });
+  });
+  const field = { fieldKey: 'location', label: 'Current location', kind: 'text', origin: 'applicant', value: 'Toronto, Ontario, Canada' };
+  const onScreen = () => {
+    const snapshot = browser.read();
+    return readField(field, controlsFor(snapshot, 'lever', 'location'), { snapshot, source: 'lever' });
+  };
+
+  browser.resetProfile();
+  browser.open();
+  browser.fill('[name="location"]', field.value);
+  browser.fill('[name="org"]', 'Example Co');
+  assert.deepEqual(onScreen(), { present: true, onScreen: '', picked: false });
+
+  browser.search('[name="location"]', field.value);
+  let rows = [];
+  for (let tries = 0; tries < 20 && rows.length === 0; tries += 1) {
+    browser.wait(250);
+    rows = browser.read().menuOptions;
+  }
+  assert.deepEqual(rows.map((row) => [row.id, row.text]), [['location-0', 'Toronto, ON, CAN']]);
+  browser.click(`[id="${choosePlace(rows, field.value).id}"]`);
+  browser.fill('[name="org"]', 'Example Co');
+  browser.wait(500);
+  const after = onScreen();
+  assert.deepEqual(after, { present: true, onScreen: 'Toronto, ON, CAN', picked: true });
+  assert.equal(compareField(field, after, { applicantLocation: field.value }), null);
+});
+
+test('two data folders open application forms in their own agent-browser windows', { skip: hasAgentBrowser ? false : 'agent-browser is not installed' }, (t) => {
+  const pageDir = mkdtempSync(join(tmpdir(), 'cv-apply-side-page-'));
+  const windows = ['a', 'b'].map((name) => {
+    const home = mkdtempSync(join(tmpdir(), `cv-apply-side-${name}-`));
+    const pagePath = join(pageDir, `apply-${name}.html`);
+    writeFileSync(pagePath, `<!doctype html><html><head><title>Form ${name}</title></head><body><form id="application-form"><input id="name" name="name"></form></body></html>`);
+    const url = pathToFileURL(pagePath).href;
+    const page = { source: 'lever', url, check: () => null, checkSubmitted: () => null, resumeSelector: '#resume', submitSelector: '#submit' };
+    return { home, url, browser: createFormBrowser({ home, page, headed: false }) };
+  });
+  t.after(() => {
+    for (const { home, browser } of windows) {
+      try {
+        browser.close();
+      } catch {
+      }
+      rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+    rmSync(pageDir, { recursive: true, force: true });
+  });
+  assert.notEqual(browserSessions(windows[0].home).form, browserSessions(windows[1].home).form);
+  for (const { browser } of windows) {
+    browser.resetProfile();
+    browser.open();
+  }
+  for (const { url, browser } of windows) {
+    assert.equal(browser.url(), url);
   }
 });
 
@@ -1261,7 +1692,7 @@ process.stdout.write(JSON.stringify({ success: true, data: { ok: true } }) + '\\
   writeFileSync(binPath, fakeScript, { mode: 0o755 });
   chmodSync(binPath, 0o755);
 
-  const expectedPrefix = ['--session', FORM_SESSION, '--json', '--profile', join(home, FORM_PROFILE_DIR), '--headed', '--no-webmcp'];
+  const expectedPrefix = ['--session', browserSessions(home).form, '--json', '--profile', join(home, FORM_PROFILE_DIR), '--headed', '--no-webmcp'];
   const browser = createFormBrowser({ bin: binPath, home, page: ashbyPage });
 
   browser.checkSubmit();

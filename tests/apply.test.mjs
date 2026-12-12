@@ -26,8 +26,8 @@ import {
 import { allowance, normalizeLimits, submittedRecords } from '../scripts/lib/apply-limits.mjs';
 import { withRunLock } from '../scripts/lib/discover.mjs';
 import { parseGreenhouseForm } from '../scripts/lib/forms.mjs';
-import { answerQuestion, loadForm, requireJobId, saveForm } from '../scripts/lib/questions.mjs';
-import { disableApply, enableApply, enableUnattended, setApplicant, upsertProfile, useAutoPdf } from '../scripts/lib/settings.mjs';
+import { answerQuestion, loadForm, mentionsSensitive, questionIdFor, requireJobId, saveForm } from '../scripts/lib/questions.mjs';
+import { disableApply, disableUnattended, disableUnattendedAiAnswers, enableApply, enableUnattended, enableUnattendedAiAnswers, setApplicant, upsertProfile, useAutoPdf } from '../scripts/lib/settings.mjs';
 import { UserError, acquireApplyLock, initHome, readApplyLock, readDocument, readOptionalDocument, updateDocument, withLock } from '../scripts/lib/store.mjs';
 import { SAMPLE_CV_TEXT, buildPdf } from './helpers/pdf-fixtures.mjs';
 
@@ -205,6 +205,110 @@ test('prepareApply produces a ready plan with 0700/0600 permissions, exact sha25
   const yearsQ = plan.fields.find((f) => f.fieldKey === 'question_1007');
   assert.equal(yearsQ.origin, 'question-bank');
   assert.equal(yearsQ.value, 5);
+});
+
+test('prepareApply refuses a Greenhouse form saved with the location listed more than once', (t) => {
+  const { home, jobId, form } = setupReadyHome(t);
+  saveForm(home, jobId, {
+    source: 'greenhouse',
+    formUrl: 'https://job-boards.greenhouse.io/examplecorp/jobs/4012345',
+    readFrom: 'https://boards-api.greenhouse.io/v1/boards/examplecorp/jobs/4012345?questions=true',
+    fetchedAt: NOW,
+    ...form,
+    standard: [
+      ...form.standard,
+      { fieldKey: 'location', label: 'Longitude', required: true, kind: 'text' },
+      { fieldKey: 'location', label: 'Latitude', required: true, kind: 'text' },
+      { fieldKey: 'location', label: 'Location', required: true, kind: 'text' },
+    ],
+  });
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(plan.ready, false);
+  assert.equal(gateOf(plan, 'form').ok, false);
+  assert.match(gateOf(plan, 'form').reason, new RegExp(`apply questions ${jobId}`));
+});
+
+const greenhouseDemographicRaw = readFileSync(new URL('./fixtures/greenhouse-demographic.json', import.meta.url), 'utf8');
+
+function saveWithFields(home, jobId, form, fields, extra = {}) {
+  saveForm(home, jobId, {
+    source: 'greenhouse',
+    formUrl: 'https://job-boards.greenhouse.io/examplecorp/jobs/4012345',
+    readFrom: 'https://boards-api.greenhouse.io/v1/boards/examplecorp/jobs/4012345?questions=true',
+    fetchedAt: NOW,
+    ...form,
+    fields: [...form.fields, ...fields],
+    ...extra,
+  });
+}
+
+function eeoField(fieldKey, label, options, { block = 'eeoc', kind = 'single-choice' } = {}) {
+  return { fieldKey, label, description: '', required: true, kind, multiline: false, options, block, questionId: questionIdFor(label) };
+}
+
+test('prepareApply refuses a Greenhouse form saved before cv-apply read its demographic questions', (t) => {
+  const { home, jobId, form } = setupReadyHome(t);
+  saveWithFields(home, jobId, form, [], { onScreenOnly: [...form.onScreenOnly, { fieldKey: null, label: 'Voluntary Self Identification', required: false, reason: 'demographic questions are known only on screen' }] });
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(plan.ready, false);
+  assert.equal(gateOf(plan, 'form').ok, false);
+  assert.match(gateOf(plan, 'form').reason, new RegExp(`apply questions ${jobId}`));
+});
+
+test('prepareApply declines required demographic questions with no saved answer, keeps saved ones, and needs the user for the consent', (t) => {
+  const { home, jobId, form } = setupReadyHome(t);
+  const discord = parseGreenhouseForm(greenhouseDemographicRaw);
+  const extra = discord.fields.filter((f) => f.block === 'eeoc' || f.fieldKey === 'gdpr_demographic_data_consent_given');
+  saveWithFields(home, jobId, form, extra);
+
+  const waiting = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(waiting.ready, false);
+  assert.deepEqual(waiting.missing.map((m) => m.fieldKey), ['gdpr_demographic_data_consent_given']);
+  const before = new Map(waiting.fields.map((f) => [f.fieldKey, f]));
+  for (const key of ['4033064002', '4033065002', '4033066002', '4033067002']) {
+    assert.equal(before.get(key).value, "I don't wish to answer");
+    assert.equal(before.get(key).origin, 'eeo-decline');
+  }
+  for (const key of ['4033068002', '4033069002', '4033070002']) {
+    assert.equal(before.get(key).value, null);
+    assert.equal(before.get(key).origin, 'left-empty');
+  }
+
+  const consent = extra.find((f) => f.fieldKey === 'gdpr_demographic_data_consent_given');
+  const gender = extra.find((f) => f.fieldKey === '4033064002');
+  answerQuestion(home, { jobId, questionId: consent.questionId, value: true }, { now: NOW });
+  answerQuestion(home, { jobId, questionId: gender.questionId, value: 'Female' }, { now: NOW });
+  const ready = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(ready.ready, true, JSON.stringify(ready.gates));
+  const after = new Map(ready.fields.map((f) => [f.fieldKey, f]));
+  assert.equal(after.get('4033064002').value, 'Female');
+  assert.equal(after.get('4033064002').origin, 'question-bank');
+  assert.equal(after.get('gdpr_demographic_data_consent_given').value, true);
+  assert.equal(after.get('4033065002').origin, 'eeo-decline');
+  const bank = readDocument(home, 'questions').questions;
+  assert.equal(bank.some((entry) => entry.answers.some((answer) => answer.value === "I don't wish to answer")), false);
+
+  updateDocument(home, 'config', (config) => enableUnattended(config, true, NOW));
+  const auto = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+  assert.equal(gateOf(auto, 'unattended').ok, false);
+  assert.match(gateOf(auto, 'unattended').reason, /3 required diversity \(EEO\) questions/);
+});
+
+test('prepareApply declines only an EEO-block question whose options hold exactly one decline wording', (t) => {
+  const { home, jobId, form } = setupReadyHome(t);
+  saveWithFields(home, jobId, form, [
+    eeoField('eeo_a', 'Disability status', ['Yes, I have a disability', 'No, I do not have a disability', 'I do not want to answer']),
+    eeoField('eeo_b', 'Gender', ['Male', 'Female']),
+    eeoField('eeo_c', 'Race', ['Asian', 'Decline To Self Identify', 'I prefer not to say']),
+    eeoField('eeo_d', 'Are you 18 years of age or older?', ['Yes', 'No', 'Prefer not to say'], { block: null }),
+    eeoField('eeo_e', 'Veteran status', ['I am not a protected veteran', 'Decline To Self Identify'], { kind: 'multi-choice' }),
+  ]);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const byKey = new Map(plan.fields.map((f) => [f.fieldKey, f]));
+  assert.equal(byKey.get('eeo_a').value, 'I do not want to answer');
+  assert.equal(byKey.get('eeo_a').origin, 'eeo-decline');
+  assert.deepEqual(byKey.get('eeo_e').value, ['Decline To Self Identify']);
+  assert.deepEqual(plan.missing.map((m) => m.fieldKey).sort(), ['eeo_b', 'eeo_c', 'eeo_d']);
 });
 
 test('prepareApply uploads a local PDF CV under the applicant name and its id never goes to CVBuilderKit', (t) => {
@@ -926,9 +1030,9 @@ test('unattended prepare writes mode auto and its gate refuses off, other source
   });
 
   const saved = loadForm(home, jobId);
-  saveForm(home, jobId, { ...saved, onScreenOnly: [...saved.onScreenOnly, { fieldKey: null, label: 'Demographic questions', required: false, reason: 'demographic questions are known only on screen' }] });
+  saveForm(home, jobId, { ...saved, onScreenOnly: [...saved.onScreenOnly, { fieldKey: null, label: 'Custom questions', required: false, reason: 'could not be read' }] });
   const blocks = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
-  assert.match(gateOf(blocks, 'unattended').reason, /only see on screen \(Demographic questions\)/);
+  assert.match(gateOf(blocks, 'unattended').reason, /only see on screen \(Custom questions\)/);
   assert.equal(gateOf(prepareApply(home, jobId, { now: NOW, timeZone: TZ }), 'questions').ok, true);
   saveForm(home, jobId, saved);
 
@@ -967,12 +1071,146 @@ test('an AI-written draft is planned with origin ai-draft and keeps the job from
   const auto = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
   assert.equal(auto.ready, false);
   assert.deepEqual(auto.gates.filter((g) => !g.ok).map((g) => g.gate), ['unattended']);
-  assert.match(gateOf(auto, 'unattended').reason, /AI-written draft \(Why do you want to join Example Corp\?\).*typed send/);
+  assert.match(gateOf(auto, 'unattended').reason, /AI-written draft \(Why do you want to join Example Corp\?\).*apply unattended ai-answers on --accept-risk/);
 
   answerQuestion(home, { jobId, questionId: whyId, value: 'I have built payments tooling in Python for five years and want to do that at Example Corp.' }, { now: NOW });
   const mine = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
   assert.equal(mine.ready, true, JSON.stringify(mine.gates));
   assert.equal(mine.fields.find((f) => f.fieldKey === 'question_1006').origin, 'question-bank');
+});
+
+test('with AI answers on an AI-written answer for this job is sent unattended, and turning AI answers or unattended sending off refuses it again', (t) => {
+  const { home, jobId, form } = setupReadyHome(t);
+  updateDocument(home, 'config', (config) => {
+    enableUnattended(config, true, NOW);
+    enableUnattendedAiAnswers(config, true, NOW);
+  });
+  const whyId = form.fields.find((f) => f.fieldKey === 'question_1006').questionId;
+  answerQuestion(home, { jobId, questionId: whyId, value: 'Example Corp builds the payments tooling I have worked on for five years, and I want to grow its Python services.', source: 'ai-draft' }, { now: NOW });
+
+  const plan = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+  assert.equal(plan.ready, true, JSON.stringify(plan.gates));
+  const field = plan.fields.find((f) => f.fieldKey === 'question_1006');
+  assert.equal(field.origin, 'ai-draft');
+  assert.equal(field.draftable, true);
+  assert.equal(typeof field.description, 'string');
+
+  updateDocument(home, 'config', (config) => disableUnattendedAiAnswers(config));
+  const aiOff = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+  assert.equal(gateOf(aiOff, 'unattended').ok, false);
+  assert.match(gateOf(aiOff, 'unattended').reason, /ai-answers on --accept-risk/);
+
+  updateDocument(home, 'config', (config) => enableUnattendedAiAnswers(config, true, NOW));
+  assert.equal(prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ }).ready, true);
+
+  updateDocument(home, 'config', (config) => {
+    disableUnattended(config);
+    enableUnattended(config, true, NOW);
+  });
+  const reEnabled = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+  assert.equal(gateOf(reEnabled, 'unattended').ok, false);
+});
+
+test('even with AI answers on, the unattended gate refuses an AI-written answer that is not a safe free-text answer for this job', (t) => {
+  const { home, jobId, form } = setupReadyHome(t);
+  updateDocument(home, 'config', (config) => {
+    enableUnattended(config, true, NOW);
+    enableUnattendedAiAnswers(config, true, NOW);
+  });
+
+  const saved = loadForm(home, jobId);
+  const whyId = form.fields.find((f) => f.fieldKey === 'question_1006').questionId;
+  saveForm(home, jobId, {
+    ...saved,
+    fields: saved.fields.map((f) => (f.fieldKey === 'question_1006' ? { ...f, description: 'Share how you use AI. Feel free to include a link to your GitHub or portfolio.' } : f)),
+  });
+  answerQuestion(home, { jobId, questionId: whyId, value: 'I use AI tools to speed up code reviews and write test fixtures for Python services.', source: 'ai-draft' }, { now: NOW });
+  const linkDescPlan = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+  assert.equal(linkDescPlan.ready, true, JSON.stringify(linkDescPlan.gates));
+
+  saveForm(home, jobId, {
+    ...saved,
+    fields: saved.fields.map((f) => (f.fieldKey === 'question_1006' ? { ...f, description: 'Please also state your salary expectations.' } : f)),
+  });
+  answerQuestion(home, { jobId, questionId: whyId, value: 'Example Corp builds the payments tooling I have worked on for five years.', source: 'ai-draft' }, { now: NOW });
+  const sensitivePlan = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+  assert.equal(gateOf(sensitivePlan, 'unattended').ok, false);
+  assert.match(gateOf(sensitivePlan, 'unattended').reason, /not a free-text answer written for this job/);
+
+  saveForm(home, jobId, {
+    ...saved,
+    fields: saved.fields.map((f) => (f.fieldKey === 'question_1006' ? { ...f, description: 'Have you previously worked at Example Corp? Please also state your salary expectations.' } : f)),
+  });
+  answerQuestion(home, { jobId, questionId: whyId, value: 'I have shipped backend payment APIs in Python and want to build them with Example Corp.', source: 'ai-draft' }, { now: NOW });
+  const mixedPlan = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+  assert.equal(gateOf(mixedPlan, 'unattended').ok, false);
+  assert.match(gateOf(mixedPlan, 'unattended').reason, /not a free-text answer written for this job/);
+
+  saveForm(home, jobId, saved);
+  const q5Id = form.fields.find((f) => f.fieldKey === 'question_1005').questionId;
+  updateDocument(home, 'questions', (doc) => {
+    const entry = doc.questions.find((q) => q.id === q5Id);
+    entry.answers.forEach((a) => {
+      a.source = 'ai-draft';
+    });
+  });
+  const nonDraftablePlan = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+  assert.equal(gateOf(nonDraftablePlan, 'unattended').ok, false);
+  assert.match(gateOf(nonDraftablePlan, 'unattended').reason, /not a free-text answer written for this job/);
+
+  const assisted = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(assisted.ready, true);
+});
+
+test('mentionsSensitive checks every sensitive rule, not only the first match', () => {
+  assert.equal(mentionsSensitive('Have you previously worked at Acme? Please state your salary expectations.'), true);
+  assert.equal(mentionsSensitive('Would you relocate? Do you need visa sponsorship?'), true);
+  assert.equal(mentionsSensitive('State your gender.'), true);
+  assert.equal(mentionsSensitive('Share how you use AI. Feel free to include a link to your GitHub or portfolio.'), false);
+  assert.equal(mentionsSensitive('A few sentences are enough.'), false);
+  assert.equal(mentionsSensitive(''), false);
+});
+
+test('answerQuestion still refuses an AI-written answer on a question that is not draftable while AI answers are on', (t) => {
+  const { home, jobId, form } = setupReadyHome(t);
+  updateDocument(home, 'config', (config) => {
+    enableUnattended(config, true, NOW);
+    enableUnattendedAiAnswers(config, true, NOW);
+  });
+  for (const [fieldKey, value] of [['question_1002', 'No'], ['question_1003', 'No'], ['question_1004', 'No'], ['question_1005', 'Canada'], ['question_1007', 5]]) {
+    const questionId = form.fields.find((f) => f.fieldKey === fieldKey).questionId;
+    assert.throws(
+      () => answerQuestion(home, { jobId, questionId, value, source: 'ai-draft' }, { now: NOW }),
+      (err) => err instanceof UserError && /AI-written answer only for a multi-line free-text question/.test(err.message),
+    );
+  }
+});
+
+test('an unattended send with an AI-written answer records the count, and the send is refused once AI answers are turned off', (t) => {
+  const { home, jobId, form } = setupReadyHome(t);
+  updateDocument(home, 'config', (config) => {
+    enableUnattended(config, true, NOW);
+    enableUnattendedAiAnswers(config, true, NOW);
+  });
+  const whyId = form.fields.find((f) => f.fieldKey === 'question_1006').questionId;
+  answerQuestion(home, { jobId, questionId: whyId, value: 'Example Corp builds the payments tooling I have worked on for five years.', source: 'ai-draft' }, { now: NOW });
+
+  const plan = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+  withLock(home, () => acquireApplyLock(home, jobId, NOW));
+  const issue = () => issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, now: NOW }).token;
+
+  updateDocument(home, 'config', (config) => disableUnattendedAiAnswers(config));
+  assert.throws(
+    () => beginSubmit(home, { jobId, token: issue(), planSha256: plan.planSha256, screenSha256: SCREEN_SHA, autoReview: { verdict: 'passed', screenSha256: SCREEN_SHA }, now: NOW, timeZone: TZ, random: () => 0 }),
+    (err) => err instanceof UserError && /ai-answers on --accept-risk/.test(err.message),
+  );
+
+  updateDocument(home, 'config', (config) => enableUnattendedAiAnswers(config, true, NOW));
+  const record = beginSubmit(home, { jobId, token: issue(), planSha256: plan.planSha256, screenSha256: SCREEN_SHA, autoReview: { verdict: 'passed', screenSha256: SCREEN_SHA }, now: NOW, timeZone: TZ, random: () => 0 });
+  assert.equal(record.aiAnswers, 1);
+
+  const result = completeSubmit(home, { jobId, confirmedBy: 'screen', now: NOW, timeZone: TZ });
+  assert.match(result.application.notes, /in unattended mode, confirmed on screen, with one AI-written answer\./);
 });
 
 test('parseAutoReview accepts only verdict, screenSha256 and short notes', () => {
@@ -1032,6 +1270,9 @@ test('beginSubmit needs a passed auto review bound to the token screen for an un
 
 test('CLI apply unattended on, off and retry, prepare --unattended, and apply send review input', (t) => {
   const { home, jobId } = setupReadyHome(t);
+  const aiBeforeUnattended = runCli(home, ['apply', 'unattended', 'ai-answers', 'on', '--accept-risk']);
+  assert.equal(aiBeforeUnattended.status, 2);
+  assert.match(JSON.parse(aiBeforeUnattended.stderr).error, /turn unattended sending on first/);
   const refused = runCli(home, ['apply', 'unattended', 'on']);
   assert.equal(refused.status, 2);
   assert.match(JSON.parse(refused.stderr).error, /--accept-risk/);
@@ -1043,12 +1284,24 @@ test('CLI apply unattended on, off and retry, prepare --unattended, and apply se
   const on = runCli(home, ['apply', 'unattended', 'on', '--accept-risk']);
   assert.equal(on.status, 0, on.stderr);
   assert.equal(JSON.parse(on.stdout).unattended, true);
+  const aiRefused = runCli(home, ['apply', 'unattended', 'ai-answers', 'on']);
+  assert.equal(aiRefused.status, 2);
+  assert.match(JSON.parse(aiRefused.stderr).error, /--accept-risk/);
+  assert.equal(readDocument(home, 'config').apply.unattended.aiAnswers, null);
+  const aiOn = runCli(home, ['apply', 'unattended', 'ai-answers', 'on', '--accept-risk']);
+  assert.equal(aiOn.status, 0, aiOn.stderr);
+  assert.equal(JSON.parse(aiOn.stdout).aiAnswers, true);
   const prepared = runCli(home, ['apply', 'prepare', jobId, '--unattended']);
   assert.equal(prepared.status, 0, prepared.stderr);
   assert.equal(JSON.parse(prepared.stdout).mode, 'auto');
   const status = runCli(home, ['status', '--browser', 'chrome']);
   assert.equal(status.status, 0, status.stderr);
-  assert.equal(JSON.parse(status.stdout).apply.unattended.on, true);
+  const parsedStatus = JSON.parse(status.stdout);
+  assert.equal(parsedStatus.apply.unattended.on, true);
+  assert.equal(parsedStatus.apply.unattended.aiAnswers.on, true);
+  const aiOff = runCli(home, ['apply', 'unattended', 'ai-answers', 'off']);
+  assert.equal(aiOff.status, 0, aiOff.stderr);
+  assert.deepEqual(JSON.parse(aiOff.stdout), { aiAnswers: false, wasOn: true });
   const noHold = runCli(home, ['apply', 'unattended', 'retry', jobId]);
   assert.equal(noHold.status, 2);
   const off = runCli(home, ['apply', 'unattended', 'off']);

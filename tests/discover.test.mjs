@@ -10,7 +10,7 @@ import { classifyLinkedInPage } from '../scripts/lib/linkedin-guard.mjs';
 import { buildSearchUrl } from '../scripts/lib/search-url.mjs';
 import { MIN_AGENT_BROWSER, addBoard, upsertProfile } from '../scripts/lib/settings.mjs';
 import { identityKeys } from '../scripts/lib/apply.mjs';
-import { UserError, initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
+import { UserError, browserSessions, initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
 
 const fixture = readFileSync(new URL('./fixtures/linkedin-search-cards.html', import.meta.url), 'utf8');
 const liveFixture = readFileSync(new URL('./fixtures/linkedin-search-results-live.html', import.meta.url), 'utf8');
@@ -227,15 +227,20 @@ function linkedinCard(id, title = 'Senior Flutter Engineer') {
 test('discover skips reposts, keeps them as alternates and closes unseen new jobs after a complete run', async (t) => {
   const home = setupHome(t, { withLeader: false });
   seedJobs(home);
+  updateDocument(home, 'config', (config) => {
+    config.browser.session = 'cv-apply';
+  });
+  const browser = makeFakeBrowser();
   const { summary, exitCode } = await discover({
     home,
     agentBrowserVersion: MIN_AGENT_BROWSER,
-    browserFactory: makeFakeBrowser().factory,
+    browserFactory: browser.factory,
     sleep: async () => {},
     random: () => 0.5,
     clock: () => new Date(FIXED_TIME),
   });
   assert.equal(exitCode, 0);
+  assert.equal(browser.calls.find((call) => call.method === 'create').options.session, browserSessions(home).linkedin);
   assert.equal(summary.totals.pages, 2);
   assert.equal(summary.totals.reposts, 4);
   assert.equal(summary.totals.new, 2);
@@ -966,6 +971,10 @@ if (process.env.FAKE_AB_LOG) {
   appendFileSync(process.env.FAKE_AB_LOG, JSON.stringify({ argv, stdin }) + '\\n');
 }
 const state = existsSync(${JSON.stringify(statePath)}) ? JSON.parse(readFileSync(${JSON.stringify(statePath)}, 'utf8')) : {};
+if (state.profileLocked && argv.includes('open')) {
+  process.stderr.write('Chrome exited early (exit code: 21) Failed to create /x/browser-profile/SingletonLock: File exists (17)\\n');
+  process.exit(1);
+}
 if (argv.includes('close')) {
   if (state.closeMode === 'no-session') {
     process.stdout.write(JSON.stringify({ success: false, error: 'No active session' }) + '\\n');
@@ -1071,6 +1080,11 @@ process.stdout.write(JSON.stringify({ success: true, data: { url: 'https://www.l
   assert.throws(
     () => fastTimeoutBrowser.wait(10),
     (err) => err instanceof BrowserError && /timed out/.test(err.message),
+  );
+  writeFileSync(statePath, JSON.stringify({ profileLocked: true }));
+  assert.throws(
+    () => browser.open('https://www.linkedin.com/feed/'),
+    (err) => err instanceof BrowserError && err.message.includes('is already open in another agent-browser window') && err.message.includes(profileDir),
   );
 });
 

@@ -8,7 +8,9 @@ import { fileURLToPath } from 'node:url';
 import {
   COMPANY_APPLY_NOTICE,
   EXPERIENCE_LEVELS,
+  MIN_AGENT_BROWSER,
   SENIORITY_CUT_YEARS,
+  UNATTENDED_AI_ANSWERS_NOTICE,
   UNATTENDED_NOTICE,
   addToBlocklist,
   addBoard,
@@ -18,9 +20,11 @@ import {
   disableApply,
   disableSource,
   disableUnattended,
+  disableUnattendedAiAnswers,
   enableApply,
   enableSource,
   enableUnattended,
+  enableUnattendedAiAnswers,
   linkedinApplyWarning,
   listApplySources,
   listSources,
@@ -39,7 +43,7 @@ import {
   useAutoPdf,
   useOwnPdf,
 } from '../scripts/lib/settings.mjs';
-import { UserError, defaultDocument, initHome, readDocument } from '../scripts/lib/store.mjs';
+import { UserError, browserSessions, defaultDocument, initHome, readDocument } from '../scripts/lib/store.mjs';
 
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
 
@@ -305,6 +309,7 @@ test('buildStatus computes missing checklist items and readiness', () => {
   assert.deepEqual(initial.missing, ['connector', 'agent-browser', 'linkedin-sign-in', 'search-profiles']);
   assert.deepEqual(initial.verifyEachRun, ['connector', 'linkedin-session']);
   assert.equal(initial.browser.profileDir, join(home, 'browser-profile'));
+  assert.equal(initial.browser.session, browserSessions(home).linkedin);
 
   recordConnector(config, '2', '2026-11-30T00:00:00.000Z');
   markSignedIn(config, '0.30.0', '2026-11-30T00:00:00.000Z');
@@ -346,6 +351,18 @@ test('buildStatus computes missing checklist items and readiness', () => {
     fileExists: () => false,
   });
   assert.equal(Object.hasOwn(legacyStatus, 'scoring'), false);
+});
+
+test('status keeps an upgraded LinkedIn sign-in and derives the session name instead of the stored one', () => {
+  const home = '/tmp/cv-apply-legacy-home';
+  const config = defaultDocument('config');
+  config.browser = { session: 'cv-apply', profileDir: 'browser-profile', signedInAt: '2026-11-30T00:00:00.000Z', agentBrowserVersion: MIN_AGENT_BROWSER };
+  const status = buildStatus({ home, config, profiles: defaultDocument('profiles'), agentBrowserVersion: MIN_AGENT_BROWSER, browserProfileExists: true, fileExists: () => false });
+  assert.equal(status.missing.includes('linkedin-sign-in'), false);
+  assert.equal(status.browser.session, browserSessions(home).linkedin);
+  assert.notEqual(status.browser.session, 'cv-apply');
+  assert.equal(status.browser.profileDir, join(home, 'browser-profile'));
+  assert.equal(status.browser.signedInAt, '2026-11-30T00:00:00.000Z');
 });
 
 test('buildStatus on the Claude in Chrome path needs no agent-browser or dedicated profile', () => {
@@ -892,20 +909,20 @@ test('enableUnattended needs accept-risk, survives apply switch writes, and disa
   const on = enableUnattended(config, true, t1);
   assert.equal(on.unattended, true);
   assert.equal(on.notice, UNATTENDED_NOTICE);
-  assert.deepEqual(config.apply.unattended, { enabledAt: t1, riskAcceptedAt: t1 });
+  assert.deepEqual(config.apply.unattended, { enabledAt: t1, riskAcceptedAt: t1, aiAnswers: null });
   enableApply(config, 'greenhouse', false, t2);
   disableApply(config, 'lever');
-  assert.deepEqual(config.apply.unattended, { enabledAt: t1, riskAcceptedAt: t1 });
-  assert.deepEqual(disableUnattended(config), { unattended: false, wasOn: true });
+  assert.deepEqual(config.apply.unattended, { enabledAt: t1, riskAcceptedAt: t1, aiAnswers: null });
+  assert.deepEqual(disableUnattended(config), { unattended: false, wasOn: true, aiAnswersWasOn: false });
   assert.equal(config.apply.unattended, null);
-  assert.deepEqual(disableUnattended(config), { unattended: false, wasOn: false });
+  assert.deepEqual(disableUnattended(config), { unattended: false, wasOn: false, aiAnswersWasOn: false });
 });
 
 test('buildStatus reports unattended sending and held jobs', () => {
   const config = defaultDocument('config');
   const base = { home: '/tmp/cv-apply-home', profiles: defaultDocument('profiles'), agentBrowserVersion: null, browserProfileExists: false, fileExists: () => false, now: '2026-12-01T10:00:00.000Z', timeZone: 'UTC' };
   const offStatus = buildStatus({ ...base, config });
-  assert.deepEqual(offStatus.apply.unattended, { on: false, enabledAt: null, riskAcceptedAt: null });
+  assert.deepEqual(offStatus.apply.unattended, { on: false, enabledAt: null, riskAcceptedAt: null, aiAnswers: { on: false, enabledAt: null, riskAcceptedAt: null } });
   assert.equal(offStatus.apply.held, 0);
   enableUnattended(config, true, '2026-12-01T09:00:00.000Z');
   const pending = { schemaVersion: 1, pending: [], tokens: [], limits: {}, holds: [{ jobId: 'greenhouse:1', identityKeys: ['greenhouse:1'], kind: 'check', reason: 'A human check is on screen.', at: '2026-12-01T09:30:00.000Z' }] };
@@ -913,6 +930,43 @@ test('buildStatus reports unattended sending and held jobs', () => {
   assert.equal(onStatus.apply.unattended.on, true);
   assert.equal(onStatus.apply.unattended.enabledAt, '2026-12-01T09:00:00.000Z');
   assert.equal(onStatus.apply.held, 1);
+  assert.equal(onStatus.apply.unattended.aiAnswers.on, false);
+  enableUnattendedAiAnswers(config, true, '2026-12-01T09:10:00.000Z');
+  assert.deepEqual(buildStatus({ ...base, config, pending }).apply.unattended.aiAnswers, { on: true, enabledAt: '2026-12-01T09:10:00.000Z', riskAcceptedAt: '2026-12-01T09:10:00.000Z' });
+});
+
+test('enableUnattendedAiAnswers needs unattended sending and accept-risk, survives apply switch writes, and turning unattended off turns it off', () => {
+  const config = defaultDocument('config');
+  const t1 = '2026-12-01T10:00:00.000Z';
+  const t2 = '2026-12-01T11:00:00.000Z';
+  const t3 = '2026-12-01T12:00:00.000Z';
+  assert.equal(UNATTENDED_NOTICE.includes('AI answers'), false);
+  assert.throws(
+    () => enableUnattendedAiAnswers(config, true, t1),
+    (err) => err instanceof UserError && /turn unattended sending on first/.test(err.message),
+  );
+  enableUnattended(config, true, t1);
+  assert.throws(
+    () => enableUnattendedAiAnswers(config, false, t2),
+    (err) => err instanceof UserError && err.message.includes('cannot be recalled') && err.message.includes('--accept-risk'),
+  );
+  assert.equal(config.apply.unattended.aiAnswers, null);
+  const aiOn = enableUnattendedAiAnswers(config, true, t2);
+  assert.equal(aiOn.aiAnswers, true);
+  assert.equal(aiOn.notice, UNATTENDED_AI_ANSWERS_NOTICE);
+  enableApply(config, 'greenhouse', false, t2);
+  disableApply(config, 'lever');
+  assert.deepEqual(config.apply.unattended.aiAnswers, { enabledAt: t2, riskAcceptedAt: t2 });
+  const reOn = enableUnattended(config, true, t3);
+  assert.equal(reOn.aiAnswers, true);
+  assert.deepEqual(config.apply.unattended.aiAnswers, { enabledAt: t2, riskAcceptedAt: t2 });
+  assert.deepEqual(disableUnattendedAiAnswers(config), { aiAnswers: false, wasOn: true });
+  assert.equal(config.apply.unattended.aiAnswers, null);
+  enableUnattendedAiAnswers(config, true, t2);
+  assert.equal(disableUnattended(config).aiAnswersWasOn, true);
+  enableUnattended(config, true, t3);
+  assert.equal(config.apply.unattended.aiAnswers, null);
+  assert.deepEqual(disableUnattendedAiAnswers(config), { aiAnswers: false, wasOn: false });
 });
 
 test('linkedinApplyWarning names automation risks and limits, and enableApply throws it without --accept-risk', () => {
