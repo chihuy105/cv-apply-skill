@@ -117,8 +117,11 @@ function idOf(target) {
   return target.jobId.slice('linkedin:'.length);
 }
 
-async function chromeRun(t, cards = cardsRange(0, 3)) {
+async function chromeRun(t, cards = cardsRange(0, 3), dailyCap = 10) {
   const home = setupHome(t);
+  updateDocument(home, 'config', (config) => {
+    config.autoSubmit.dailyCap = dailyCap;
+  });
   const plan = planChromeRun({ home, pages: '1' });
   const input = {
     planId: plan.planId,
@@ -487,6 +490,37 @@ test('discover detail ingest rejects hand-copy changes, gaps, a wrong n and a ch
   assert.ok(Object.values(readDocument(home, 'jobs').jobs).every((job) => !job.descriptionFile));
 });
 
+test('discover detail plan and ingest follow today\'s daily cap plus 3 spare and accept a prefix after a send', async (t) => {
+  const capOne = await chromeRun(t, cardsRange(0, 6), 1);
+  const planOne = planChromeDetails({ home: capOne.home, runId: capOne.runId, clock: FIXED, timeZone: 'UTC' });
+  assert.equal(planOne.limit, 4);
+  assert.equal(planOne.targets.length, 4);
+  assert.equal(planOne.deferred, 2);
+  assert.equal(planOne.reason, null);
+
+  const capZero = await chromeRun(t, cardsRange(0, 5), 0);
+  const planZero = planChromeDetails({ home: capZero.home, runId: capZero.runId, clock: FIXED, timeZone: 'UTC' });
+  assert.deepEqual(planZero.targets, []);
+  assert.equal(planZero.limit, 0);
+  assert.equal(planZero.deferred, 5);
+  assert.match(planZero.reason, /daily cap is 0/);
+
+  updateDocument(capOne.home, 'applications', (doc) => {
+    doc.applications.push({ jobId: 'greenhouse:1', mode: 'assisted', submittedAt: FIXED().toISOString(), localDate: '2026-12-03' });
+  });
+  assert.equal(planChromeDetails({ home: capOne.home, runId: capOne.runId, clock: FIXED, timeZone: 'UTC' }).limit, 0);
+  const reads = planOne.targets.map((target) => jobRead(idOf(target)));
+  const ingested = await ingestChromeDetails({ home: capOne.home, runId: capOne.runId, input: jobPages(planOne, reads), clock: FIXED, timeZone: 'UTC' });
+  assert.equal(ingested.exitCode, 0);
+  assert.equal(ingested.summary.descriptions.jobPages.saved, 4);
+  assert.equal(ingested.summary.descriptions.jobPages.limit, planOne.targets.length);
+  assert.equal(ingested.summary.descriptions.jobPages.deferred, 2);
+
+  const other = await chromeRun(t, cardsRange(0, 4), 1);
+  const otherInput = jobPages({ planId: '00000000' }, [jobRead('4500000000')]);
+  await assert.rejects(ingestChromeDetails({ home: other.home, runId: other.runId, input: otherInput, clock: FIXED, timeZone: 'UTC' }), /changed since discover detail plan/);
+});
+
 test('validateDetailReadEntry checks the sum and the page fields', () => {
   const good = entry(jobRead('4500000000'));
   assert.equal(validateDetailReadEntry(good, 'Job page 0'), good.read);
@@ -535,6 +569,9 @@ test('cv-apply CLI chrome and discover plan/ingest commands', (t) => {
 
 test('cv-apply CLI discover detail plan and ingest commands', (t) => {
   const home = setupHome(t);
+  updateDocument(home, 'config', (config) => {
+    config.autoSubmit.dailyCap = 10;
+  });
   const env = { ...process.env, CV_APPLY_HOME: home, CV_APPLY_AGENT_BROWSER: '/nonexistent/agent-browser' };
   const cli = (args, input) => spawnSync(process.execPath, [cliPath, ...args], { env, encoding: 'utf8', input });
   const plan = JSON.parse(cli(['discover', 'plan']).stdout);
