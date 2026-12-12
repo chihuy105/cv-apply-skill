@@ -147,6 +147,25 @@ function setupGreenhouse(t) {
   return { home, jobId, profileId, cvId, form };
 }
 
+function setupGreenhouseWithLocation(t) {
+  const setup = setupGreenhouse(t);
+  const doc = JSON.parse(readyGreenhouseFixture());
+  doc.location_questions = [
+    { description: null, label: 'Longitude', required: true, fields: [{ name: 'longitude', type: 'input_hidden', values: [] }] },
+    { description: null, label: 'Latitude', required: true, fields: [{ name: 'latitude', type: 'input_hidden', values: [] }] },
+    { description: null, label: 'Location', required: true, fields: [{ name: 'location', type: 'input_text', values: [] }] },
+  ];
+  const form = parseGreenhouseForm(JSON.stringify(doc));
+  saveForm(setup.home, setup.jobId, {
+    source: 'greenhouse',
+    formUrl: 'https://job-boards.greenhouse.io/examplecorp/jobs/4012345',
+    readFrom: 'https://boards-api.greenhouse.io/v1/boards/examplecorp/jobs/4012345?questions=true',
+    fetchedAt: NOW,
+    ...form,
+  });
+  return { ...setup, form };
+}
+
 function setupLever(t) {
   const home = makeHome(t);
   const uuid = '6ed76ce8-4156-4b60-b120-403538bd66cd';
@@ -255,7 +274,7 @@ function buildStateFromPlan(home, plan, savedForm) {
   for (const field of plan.fields) {
     const key = field.fieldKey.split(',')[0];
     const formField = fieldByKey.get(key);
-    const id = source === 'greenhouse' ? key : '';
+    const id = source === 'greenhouse' ? (key === 'location' ? 'candidate-location' : key) : '';
     const name = source === 'lever' ? key : key;
 
     if (field.kind === 'file') {
@@ -273,7 +292,7 @@ function buildStateFromPlan(home, plan, savedForm) {
     }
 
     if (source === 'greenhouse') {
-      if (field.kind === 'yes-no' || field.kind === 'single-choice' || field.kind === 'multi-choice' || field.kind === 'checkbox') {
+      if (key === 'location' || field.kind === 'yes-no' || field.kind === 'single-choice' || field.kind === 'multi-choice' || field.kind === 'checkbox') {
         controls.push({
           tag: 'input',
           type: 'text',
@@ -555,6 +574,33 @@ test('fillApply fills a Greenhouse form to review with one send token and no sub
   const pending = readOptionalDocument(home, 'pending');
   assert.equal(pending.tokens.length, 1);
   assert.deepEqual(pending.pending, []);
+});
+
+test('fillApply picks the Greenhouse location from the place suggestions and reaches review', (t) => {
+  const { home, jobId, form } = setupGreenhouseWithLocation(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(plan.ready, true, JSON.stringify(plan.gates.filter((g) => !g.ok)));
+  assert.deepEqual(plan.fields.filter((f) => f.fieldKey === 'location').map((f) => f.label), ['Location']);
+  const harness = createFakeBrowserHarness(home, plan, form, { menuOverride: { 'candidate-location': ['Remote, Canada', 'Remote, Ontario, Canada'] } });
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'review', JSON.stringify(result));
+  assert.equal(result.fields.find((r) => r.fieldKey === 'location').onScreen, 'Remote, Canada');
+  const openAt = harness.log.findIndex((e) => e.op === 'click' && e.selector === '[id="candidate-location"]');
+  const typeAt = harness.log.findIndex((e) => e.op === 'fill' && e.selector === '[id="candidate-location"]');
+  const pickAt = harness.log.findIndex((e) => e.op === 'click' && e.selector === '[id="react-select-candidate-location-option-0"]');
+  assert.ok(openAt >= 0 && openAt < typeAt && typeAt < pickAt, JSON.stringify(harness.log));
+});
+
+test('fillApply stops when no Greenhouse place suggestion matches the applicant location exactly', (t) => {
+  const { home, jobId, form } = setupGreenhouseWithLocation(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const harness = createFakeBrowserHarness(home, plan, form, { menuOverride: { 'candidate-location': ['Remote, Ontario, Canada'] } });
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'stopped');
+  assert.equal(result.kind, 'mismatch');
+  assert.match(result.reason, /"Location" has no single suggestion/);
 });
 
 test('fillApply waits for the Greenhouse uploader before attaching the CV', (t) => {

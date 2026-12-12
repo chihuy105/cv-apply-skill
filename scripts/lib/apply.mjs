@@ -315,6 +315,17 @@ function buildFields({ home, job, applicant, pdf }) {
     };
   }
 
+  if (job.source === 'greenhouse' && resolved.standard.filter((entry) => entry.fieldKey === 'location').length > 1) {
+    const reason = `The saved form of ${job.id} lists the location more than once; read it again with apply questions ${job.id}.`;
+    return {
+      form: { known: false, reason },
+      formGate: { gate: 'form', ok: false, reason },
+      fields: [],
+      missing: [],
+      onScreenOnly: [],
+    };
+  }
+
   const fields = [];
   const missing = [];
 

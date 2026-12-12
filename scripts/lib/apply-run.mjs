@@ -345,6 +345,13 @@ function applyField(browser, field, read, controls, ctx, snapshot, limits) {
     return;
   }
 
+  if (source === 'greenhouse' && key === 'location' && firstControl.combobox) {
+    const comboSel = `[id="${cssAttr(firstControl.id)}"]`;
+    browser.click(comboSel);
+    pickSuggestion(browser, field, comboSel, limits);
+    return;
+  }
+
   if (field.kind === 'text' || field.kind === 'number') {
     browser.fill(sel, String(field.value));
     return;
