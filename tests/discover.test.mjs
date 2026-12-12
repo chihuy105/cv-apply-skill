@@ -971,6 +971,10 @@ if (process.env.FAKE_AB_LOG) {
   appendFileSync(process.env.FAKE_AB_LOG, JSON.stringify({ argv, stdin }) + '\\n');
 }
 const state = existsSync(${JSON.stringify(statePath)}) ? JSON.parse(readFileSync(${JSON.stringify(statePath)}, 'utf8')) : {};
+if (state.profileLocked && argv.includes('open')) {
+  process.stderr.write('Chrome exited early (exit code: 21) Failed to create /x/browser-profile/SingletonLock: File exists (17)\\n');
+  process.exit(1);
+}
 if (argv.includes('close')) {
   if (state.closeMode === 'no-session') {
     process.stdout.write(JSON.stringify({ success: false, error: 'No active session' }) + '\\n');
@@ -1076,6 +1080,11 @@ process.stdout.write(JSON.stringify({ success: true, data: { url: 'https://www.l
   assert.throws(
     () => fastTimeoutBrowser.wait(10),
     (err) => err instanceof BrowserError && /timed out/.test(err.message),
+  );
+  writeFileSync(statePath, JSON.stringify({ profileLocked: true }));
+  assert.throws(
+    () => browser.open('https://www.linkedin.com/feed/'),
+    (err) => err instanceof BrowserError && err.message.includes('is already open in another agent-browser window') && err.message.includes(profileDir),
   );
 });
 

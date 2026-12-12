@@ -21,6 +21,7 @@ export const DELAY_SPREAD_MS = 4000;
 export const DISCOVER_SOURCES = ['linkedin', 'greenhouse', 'lever', 'ashby', 'itviec', 'topdev'];
 export const RUN_ID = /^\d{8}T\d{6}Z(?:-\d{1,2})?$/;
 const NO_SESSION = /no (?:active |running )?(?:browser|session)|not running|not open|no such session|session not found/i;
+const PROFILE_IN_USE = /SingletonLock|ProcessSingleton|profile (?:directory )?is (?:already )?in use/i;
 
 export const CARD_FINDER_SOURCE = String.raw`const jobLink = /\/jobs\/view\/(?:[^\/?"]*-)?(\d{6,})/;
   const idOf = (element) => {
@@ -101,6 +102,9 @@ export function createAgentBrowserCall({ bin = 'agent-browser', session, profile
       parsed = null;
     }
     if (result.status !== 0 || !parsed || typeof parsed !== 'object' || parsed.success === false) {
+      if (PROFILE_IN_USE.test(`${result.stdout ?? ''}\n${result.stderr ?? ''}`)) {
+        throw new BrowserError(`agent-browser ${name} failed: the browser profile folder ${profileDir} is already open in another agent-browser window, for example one an older cv-apply version left open under the session name cv-apply. Close that window (agent-browser --session cv-apply --profile "${profileDir}" close) and try again.`);
+      }
       const detail = quiet ? '' : parsed && typeof parsed.error === 'string' ? parsed.error : lastLine(result.stderr) || lastLine(result.stdout);
       const code = result.status !== 0 ? ` (exit ${result.status})` : '';
       throw new BrowserError(`agent-browser ${name} failed${code}${detail ? `: ${detail}` : ''}`);
