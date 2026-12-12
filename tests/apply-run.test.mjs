@@ -592,6 +592,38 @@ test('fillApply picks the Greenhouse location from the place suggestions and rea
   assert.ok(openAt >= 0 && openAt < typeAt && typeAt < pickAt, JSON.stringify(harness.log));
 });
 
+test('fillApply waits while the new form window is still on about:blank', (t) => {
+  const { home, jobId, form } = setupGreenhouse(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  let reads = 0;
+  let formUrl = null;
+  const harness = createFakeBrowserHarness(home, plan, form, {
+    onRead: (state) => {
+      reads += 1;
+      if (formUrl === null) formUrl = state.url;
+      state.url = reads <= 2 ? 'about:blank' : formUrl;
+    },
+  });
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'review', JSON.stringify(result));
+  assert.ok(reads > 3);
+});
+
+test('fillApply stops with host when the form window never leaves about:blank', (t) => {
+  const { home, jobId, form } = setupGreenhouse(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const harness = createFakeBrowserHarness(home, plan, form, {
+    onRead: (state) => {
+      state.url = 'about:blank';
+    },
+  });
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'stopped');
+  assert.equal(result.kind, 'host');
+});
+
 test('fillApply stops when no Greenhouse place suggestion matches the applicant location exactly', (t) => {
   const { home, jobId, form } = setupGreenhouseWithLocation(t);
   const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });

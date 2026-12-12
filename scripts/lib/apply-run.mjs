@@ -589,7 +589,7 @@ function reviewWithToken(home, ctx, result, snapshot, step, now) {
 
 function waitForForm(browser, page, limits) {
   const ashby = page.source === 'ashby';
-  const notReady = (snap, found) => (found !== null && found.kind === 'no-form') || (found === null && ashby && snap.fieldEntries.length === 0);
+  const notReady = (snap, found) => (found !== null && (found.kind === 'no-form' || (found.kind === 'host' && /^about:/i.test(snap.url)))) || (found === null && ashby && snap.fieldEntries.length === 0);
   let snapshot = browser.read();
   let stop = pageStop(snapshot, page);
   let waited = 0;
