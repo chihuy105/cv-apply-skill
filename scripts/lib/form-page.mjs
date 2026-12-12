@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { cleanText } from './jobs.mjs';
 import { foldForMatch } from './text-fold.mjs';
+import { countryCode, countryName, sameRegion } from './countries.mjs';
 import { MAX_LABEL, MAX_OPTION_LABEL, MAX_OPTIONS, ASHBY_HOSTS, formTarget } from './forms.mjs';
 import { questionIdFor } from './questions.mjs';
 import { BOARD_NAME } from './sources.mjs';
@@ -485,12 +486,26 @@ export function controlsFor(snapshot, source, fieldKey) {
   return snapshot.controls.filter((control) => ids.includes(control.id) || (control.type === 'checkbox' && control.name === key));
 }
 
-function placeHead(text) {
-  return foldForMatch(String(text ?? '').split(',')[0]);
+const WORK_MODES = new Set(['remote', 'anywhere', 'worldwide', 'global', 'hybrid', 'onsite', 'wfh', 'workfromhome', 'fullyremote', 'remoteonly']);
+
+export function placeParts(text) {
+  const parts = cleanText(String(text ?? ''))
+    .replace(/\(([^)]*)\)/g, ',$1,')
+    .split(/,|\s[-–|/]\s/)
+    .map((part) => part.trim())
+    .filter((part) => part !== '' && !WORK_MODES.has(foldForMatch(part)));
+  const country = parts.length > 0 ? countryCode(parts.at(-1)) : null;
+  const rest = country ? parts.slice(0, -1) : parts;
+  return {
+    country,
+    city: country && rest.length > 0 ? rest[0] : null,
+    regions: country ? rest.slice(1) : [],
+    query: parts.join(', '),
+  };
 }
 
-function placeTail(text) {
-  return foldForMatch(String(text ?? '').split(',').at(-1));
+function regionsWithin(country, inner, outer) {
+  return inner.every((region) => outer.some((other) => sameRegion(country, region, other)));
 }
 
 export function choosePlace(options, wanted) {
@@ -498,11 +513,41 @@ export function choosePlace(options, wanted) {
   const list = Array.isArray(options) ? options : [];
   const exact = list.filter((option) => cleanText(String(option?.text ?? '')) === target);
   if (exact.length > 0) return exact.length === 1 ? exact[0] : null;
-  const head = placeHead(target);
-  if (!head) return null;
-  const same = list.filter((option) => placeHead(option?.text) === head);
-  if (same.length === 0) return null;
-  return new Set(same.map((option) => placeTail(option.text))).size === 1 ? same[0] : null;
+  const place = placeParts(target);
+  if (!place.country) return null;
+  const rows = list
+    .map((option) => ({ option, parts: placeParts(option?.text) }))
+    .filter((row) => row.parts.country === place.country);
+  if (!place.city) return rows.find((row) => !row.parts.city)?.option ?? null;
+  const city = foldForMatch(place.city);
+  const same = rows.filter((row) => row.parts.city && foldForMatch(row.parts.city) === city);
+  const fitting = place.regions.length === 0
+    ? same
+    : same.filter((row) => row.parts.regions.length === 0 || place.regions.some((region) => row.parts.regions.some((other) => sameRegion(place.country, region, other))));
+  if (fitting.length === 0) return null;
+  const clash = fitting.some((a) => fitting.some((b) => a !== b
+    && a.parts.regions.length > 0
+    && b.parts.regions.length > 0
+    && !regionsWithin(place.country, a.parts.regions, b.parts.regions)
+    && !regionsWithin(place.country, b.parts.regions, a.parts.regions)));
+  return clash ? null : fitting[0].option;
+}
+
+export function placeSearches(wanted) {
+  const place = placeParts(wanted);
+  const first = place.query || cleanText(String(wanted ?? ''));
+  const searches = first ? [first] : [];
+  if (place.city && foldForMatch(place.city) !== foldForMatch(first)) searches.push(place.city);
+  return searches;
+}
+
+export function placeQuestion(label, wanted) {
+  const place = placeParts(wanted);
+  const next = 'save it as the applicant location, and run apply prepare and apply fill again.';
+  if (!place.country) return `"${label}" needs a real place from the site's suggestions, and "${cleanText(String(wanted ?? ''))}" names no country; ask the user for the city and country they live in, ${next}`;
+  const country = countryName(place.country);
+  if (!place.city) return `"${label}" has no site suggestion for ${country} on its own; ask the user which city in ${country} they live in, ${next}`;
+  return `"${label}" has no single site suggestion for ${place.city} in ${country}; ask the user which of the suggestions the site shows is where they live, or for their city and country, ${next}`;
 }
 
 export function isLeverPlace(source, field) {
@@ -598,7 +643,7 @@ export function compareField(field, read, { applicantLocation = null, options = 
     const expected = cleanText(String(value));
     if (typeof read?.picked === 'boolean') {
       if (!read.picked) return `"${field.label}" shows "${actual}" but no place was picked from the site's suggestions for "${expected}".`;
-      if (placeHead(actual) !== '' && placeHead(actual) === placeHead(expected)) return null;
+      if (actual !== '' && choosePlace([{ id: 'shown', text: actual }], expected)) return null;
       return `"${field.label}" shows "${actual}" but the plan says "${expected}".`;
     }
     if (actual === expected) return null;

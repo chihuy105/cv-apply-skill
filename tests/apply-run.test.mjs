@@ -168,7 +168,7 @@ function setupGreenhouseWithLocation(t) {
   return { ...setup, form };
 }
 
-function setupLever(t) {
+function setupLever(t, { location = 'Remote, Canada' } = {}) {
   const home = makeHome(t);
   const uuid = '6ed76ce8-4156-4b60-b120-403538bd66cd';
   const jobId = `lever:${uuid}`;
@@ -207,7 +207,7 @@ function setupLever(t) {
         lastName: 'Doe',
         email: 'jane@example.com',
         phone: '+1 555 0100',
-        location: 'Remote, Canada',
+        location,
         currentCompany: null,
         links: [{ label: 'LinkedIn', url: 'https://www.linkedin.com/in/janedoe' }],
         cvId,
@@ -469,7 +469,8 @@ function createFakeBrowserHarness(home, plan, savedForm, hooks = {}) {
         log.push({ op: 'search', selector, text });
         for (const c of state.controls.filter((item) => matchSelector(item, selector))) {
           c.value = text;
-          state.menuOptions = (hooks.leverPlaces ?? [text]).map((name, i) => ({ id: `location-${i}`, text: name, selected: false }));
+          const places = typeof hooks.leverPlaces === 'function' ? hooks.leverPlaces(text) : hooks.leverPlaces ?? [text];
+          state.menuOptions = places.map((name, i) => ({ id: `location-${i}`, text: name, selected: false }));
         }
         const picked = state.controls.find((c) => c.name === 'selectedLocation');
         if (picked) picked.value = '';
@@ -875,12 +876,12 @@ test('fillApply leaves an optional unanswered Lever dropdown empty and reaches r
   assert.equal(harness.log.some((e) => e.op === 'select' && e.selector === `[name="${heard.fieldKey}"]`), false);
 });
 
-test('fillApply picks the Lever location from Lever place suggestions and reaches review', (t) => {
+test('fillApply picks the Lever country place for a remote applicant location and reaches review', (t) => {
   const { home, jobId, form } = setupLever(t);
   const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
   assert.equal(plan.ready, true);
   const harness = createFakeBrowserHarness(home, plan, form, {
-    leverPlaces: ['Canada', 'Remote, CAN'],
+    leverPlaces: ['Cañada, Alicante, Comunidad Valenciana, ESP', 'Canada'],
     onUpload(state) {
       state.resume.success = true;
     },
@@ -888,17 +889,17 @@ test('fillApply picks the Lever location from Lever place suggestions and reache
 
   const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(result.outcome, 'review', JSON.stringify(result));
-  assert.equal(result.fields.find((r) => r.fieldKey === 'location').onScreen, 'Remote, CAN');
-  assert.ok(harness.log.some((e) => e.op === 'search' && e.selector === '[name="location"]' && e.text === 'Remote, Canada'));
+  assert.equal(result.fields.find((r) => r.fieldKey === 'location').onScreen, 'Canada');
+  assert.ok(harness.log.some((e) => e.op === 'search' && e.selector === '[name="location"]' && e.text === 'Canada'));
   assert.ok(harness.log.some((e) => e.op === 'click' && e.selector === '[id="location-1"]'));
   assert.equal(harness.log.some((e) => e.op === 'fill' && e.selector === '[name="location"]'), false);
 });
 
-test('fillApply stops when Lever place suggestions for the city span two countries', (t) => {
+test('fillApply stops and asks for a city when Lever has no country place for a remote location', (t) => {
   const { home, jobId, form } = setupLever(t);
   const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
   const harness = createFakeBrowserHarness(home, plan, form, {
-    leverPlaces: ['Remote, OR, USA', 'Remote, CAN'],
+    leverPlaces: ['Remote, OR, USA', 'Toronto, ON, CAN'],
     onUpload(state) {
       state.resume.success = true;
     },
@@ -907,8 +908,60 @@ test('fillApply stops when Lever place suggestions for the city span two countri
   const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(result.outcome, 'stopped');
   assert.equal(result.kind, 'mismatch');
-  assert.match(result.reason, /"Current location" has no single suggestion that matches "Remote, Canada"/);
+  assert.match(result.reason, /"Current location" has no site suggestion for Canada on its own; ask the user which city in Canada they live in/);
   assert.match(result.pageText, /Remote, OR, USA/);
+  assert.equal(harness.log.some((e) => e.op === 'click' && e.selector.startsWith('[id="location-')), false);
+});
+
+test('fillApply refuses a lone Lever place in another country and asks the user', (t) => {
+  const { home, jobId, form } = setupLever(t, { location: 'London, England, United Kingdom' });
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const harness = createFakeBrowserHarness(home, plan, form, {
+    leverPlaces: ['London, ON, CAN'],
+    onUpload(state) {
+      state.resume.success = true;
+    },
+  });
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'stopped');
+  assert.equal(result.kind, 'mismatch');
+  assert.match(result.reason, /"Current location" has no single site suggestion for London in United Kingdom/);
+  assert.equal(result.pageText, 'London, ON, CAN');
+  assert.deepEqual(harness.log.filter((e) => e.op === 'search').map((e) => e.text), ['London, England, United Kingdom', 'London']);
+  assert.equal(harness.log.some((e) => e.op === 'click' && e.selector.startsWith('[id="location-')), false);
+});
+
+test('fillApply finds the Lever place in the applicant country through the city search', (t) => {
+  const { home, jobId, form } = setupLever(t, { location: 'London, England, United Kingdom' });
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const harness = createFakeBrowserHarness(home, plan, form, {
+    leverPlaces: (text) => (text === 'London' ? ['London, ON, CAN', 'London, Greater London, England, GBR'] : []),
+    onUpload(state) {
+      state.resume.success = true;
+    },
+  });
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'review', JSON.stringify(result));
+  assert.equal(result.fields.find((r) => r.fieldKey === 'location').onScreen, 'London, Greater London, England, GBR');
+  assert.ok(harness.log.some((e) => e.op === 'click' && e.selector === '[id="location-1"]'));
+});
+
+test('fillApply stops and asks for a country when the applicant location names none', (t) => {
+  const { home, jobId, form } = setupLever(t, { location: 'Toronto' });
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const harness = createFakeBrowserHarness(home, plan, form, {
+    leverPlaces: ['Toronto, ON, CAN'],
+    onUpload(state) {
+      state.resume.success = true;
+    },
+  });
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'stopped');
+  assert.equal(result.kind, 'mismatch');
+  assert.match(result.reason, /"Toronto" names no country; ask the user for the city and country they live in/);
   assert.equal(harness.log.some((e) => e.op === 'click' && e.selector.startsWith('[id="location-')), false);
 });
 
@@ -932,7 +985,7 @@ test('fillApply picks the Lever location again when the CV parse already put ano
   const { home, jobId, form } = setupLever(t);
   const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
   const harness = createFakeBrowserHarness(home, plan, form, {
-    leverPlaces: ['Remote, CAN'],
+    leverPlaces: ['Canada'],
     onUpload(state) {
       state.resume.success = true;
       state.controls.find((c) => c.name === 'location').value = 'Remote, OH, USA';
@@ -942,7 +995,7 @@ test('fillApply picks the Lever location again when the CV parse already put ano
 
   const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(result.outcome, 'review', JSON.stringify(result));
-  assert.equal(result.fields.find((r) => r.fieldKey === 'location').onScreen, 'Remote, CAN');
+  assert.equal(result.fields.find((r) => r.fieldKey === 'location').onScreen, 'Canada');
   assert.ok(harness.log.some((e) => e.op === 'search' && e.selector === '[name="location"]'));
 });
 

@@ -19,6 +19,8 @@ import {
   formPage,
   guardVerdict,
   pageStop,
+  placeQuestion,
+  placeSearches,
   readAshbyField,
   readField,
   revealedField,
@@ -424,14 +426,37 @@ test('an unplanned Greenhouse checkbox list takes its question text from its leg
   assert.equal(unplannedControls(single, 'greenhouse', new Set())[0].label, 'I agree');
 });
 
-test('choosePlace picks the same-city Lever place only when one country remains', () => {
+test('choosePlace picks only a Lever place in the applicant country', () => {
   const rows = (names) => names.map((text, i) => ({ id: `location-${i}`, text, selected: false }));
   assert.equal(choosePlace(rows(['Toronto, ON, CAN']), 'Toronto, Ontario, Canada')?.id, 'location-0');
   assert.equal(choosePlace(rows(['Ho Chi Minh City, Ho Chi Minh, VNM', 'Ho Chi Minh City, VNM']), 'Ho Chi Minh City, Vietnam')?.id, 'location-0');
   assert.equal(choosePlace(rows(['London, ON, CAN', 'London, Greater London, England, GBR']), 'London, Greater London, England, GBR')?.id, 'location-1');
+  assert.equal(choosePlace(rows(['London, ON, CAN', 'London, Greater London, England, GBR']), 'London, England, United Kingdom')?.id, 'location-1');
+  assert.equal(choosePlace(rows(['London, ON, CAN']), 'London, England, United Kingdom'), null);
+  assert.equal(choosePlace(rows(['Toronto, ON, CAN']), 'Toronto, Germany'), null);
   assert.equal(choosePlace(rows(['Toronto, ON, CAN', 'Toronto, OH, USA', 'Toronto, Durham, England, GBR', 'Toronto, IN, USA']), 'Toronto'), null);
-  assert.equal(choosePlace(rows(['Canada', 'Cañada, Alicante, Comunidad Valenciana, ESP']), 'Remote, Canada'), null);
+  assert.equal(choosePlace(rows(['Toronto, ON, CAN', 'Toronto, OH, USA', 'Toronto, Durham, England, GBR']), 'Toronto, Canada')?.id, 'location-0');
+  assert.equal(choosePlace(rows(['Toronto, ON, CAN']), 'Toronto'), null);
+  assert.equal(choosePlace(rows(['Canada', 'Cañada, Alicante, Comunidad Valenciana, ESP']), 'Remote, Canada')?.id, 'location-0');
+  assert.equal(choosePlace(rows(['Cañada, Alicante, Comunidad Valenciana, ESP', 'Canada']), 'Canada (Remote)')?.id, 'location-1');
+  assert.equal(choosePlace(rows(['Toronto, ON, CAN', 'Remote, OR, USA']), 'Remote, Canada'), null);
+  assert.equal(choosePlace(rows(['Springfield, IL, USA', 'Springfield, MO, USA']), 'Springfield, USA'), null);
+  assert.equal(choosePlace(rows(['Springfield, IL, USA', 'Springfield, MO, USA']), 'Springfield, Missouri, USA')?.id, 'location-1');
+  assert.equal(choosePlace(rows(['Paris, TN, USA']), 'Paris, Texas, USA'), null);
+  assert.equal(choosePlace(rows(['Denver, CO, USA']), 'Denver, California, USA'), null);
+  assert.equal(choosePlace(rows(['Seattle, WA, USA']), 'Remote / US'), null);
+  assert.equal(choosePlace(rows(['United States', 'Seattle, WA, USA']), 'Remote / US')?.id, 'location-0');
   assert.equal(choosePlace([], 'Toronto, Ontario, Canada'), null);
+});
+
+test('placeSearches and placeQuestion turn the applicant location into Lever searches and a question', () => {
+  assert.deepEqual(placeSearches('Remote, Canada'), ['Canada']);
+  assert.deepEqual(placeSearches('Canada (Remote)'), ['Canada']);
+  assert.deepEqual(placeSearches('Toronto, Ontario, Canada'), ['Toronto, Ontario, Canada', 'Toronto']);
+  assert.deepEqual(placeSearches('Remote'), ['Remote']);
+  assert.match(placeQuestion('Current location', 'Toronto'), /^"Current location" needs a real place from the site's suggestions, and "Toronto" names no country; ask the user for the city and country they live in, save it as the applicant location/);
+  assert.match(placeQuestion('Current location', 'Remote, Canada'), /^"Current location" has no site suggestion for Canada on its own; ask the user which city in Canada they live in/);
+  assert.match(placeQuestion('Current location', 'London, England, United Kingdom'), /^"Current location" has no single site suggestion for London in United Kingdom; ask the user which of the suggestions the site shows is where they live/);
 });
 
 test('a Lever location counts as filled only when a place suggestion was picked', () => {
@@ -452,6 +477,12 @@ test('a Lever location counts as filled only when a place suggestion was picked'
   assert.equal(read(snap('', JSON.stringify({ name: '' }))).picked, false);
   const elsewhere = read(snap('London, Greater London, England, GBR', JSON.stringify({ name: 'London, Greater London, England, GBR', id: 'x' })));
   assert.match(compareField(field, elsewhere, { applicantLocation: field.value }), /shows "London, Greater London, England, GBR" but the plan says "Toronto, Ontario, Canada"/);
+  const remote = { ...field, value: 'Remote, Canada' };
+  const country = read(snap('Canada', JSON.stringify({ name: 'Canada', id: 'c' })));
+  assert.equal(compareField(remote, country, { applicantLocation: remote.value }), null);
+  const london = { ...field, value: 'London, England, United Kingdom' };
+  const lookalike = read(snap('London, ON, CAN', JSON.stringify({ name: 'London, ON, CAN', id: 'l' })));
+  assert.match(compareField(london, lookalike, { applicantLocation: london.value }), /shows "London, ON, CAN" but the plan says "London, England, United Kingdom"/);
   const greenhouse = readField(field, [{ tag: 'input', type: 'text', id: 'location', name: 'location', visible: true, value: 'Toronto, Ontario, Canada' }], { snapshot: { controls: [] }, source: 'greenhouse' });
   assert.equal('picked' in greenhouse, false);
   assert.equal(compareField(field, greenhouse, { applicantLocation: field.value }), null);
