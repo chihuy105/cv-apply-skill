@@ -1008,11 +1008,19 @@ test('even with AI answers on, the unattended gate refuses an AI-written answer 
   });
 
   const saved = loadForm(home, jobId);
+  const whyId = form.fields.find((f) => f.fieldKey === 'question_1006').questionId;
+  saveForm(home, jobId, {
+    ...saved,
+    fields: saved.fields.map((f) => (f.fieldKey === 'question_1006' ? { ...f, description: 'Share how you use AI. Feel free to include a link to your GitHub or portfolio.' } : f)),
+  });
+  answerQuestion(home, { jobId, questionId: whyId, value: 'I use AI tools to speed up code reviews and write test fixtures for Python services.', source: 'ai-draft' }, { now: NOW });
+  const linkDescPlan = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+  assert.equal(linkDescPlan.ready, true, JSON.stringify(linkDescPlan.gates));
+
   saveForm(home, jobId, {
     ...saved,
     fields: saved.fields.map((f) => (f.fieldKey === 'question_1006' ? { ...f, description: 'Please also state your salary expectations.' } : f)),
   });
-  const whyId = form.fields.find((f) => f.fieldKey === 'question_1006').questionId;
   answerQuestion(home, { jobId, questionId: whyId, value: 'Example Corp builds the payments tooling I have worked on for five years.', source: 'ai-draft' }, { now: NOW });
   const sensitivePlan = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
   assert.equal(gateOf(sensitivePlan, 'unattended').ok, false);
