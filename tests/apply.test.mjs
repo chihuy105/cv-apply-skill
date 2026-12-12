@@ -669,7 +669,7 @@ test('apply lock blocks discover, prepare, record, questions, and abortApply enf
     rmSync(dir, { recursive: true, force: true });
     acquireApplyLock(home, jobId, NOW);
   });
-  const { token } = issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, now: NOW });
+  const { token } = issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, screenshots: 2, now: NOW });
   const aborted = abortApply(home, jobId, { now: NOW });
   assert.equal(aborted.released, true);
   assert.equal(aborted.tokensVoided, 1);
@@ -693,12 +693,12 @@ test('issueToken and beginSubmit enforce lock, single-use burn, expiry, screen h
   const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
 
   assert.throws(
-    () => issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, now: NOW }),
+    () => issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, screenshots: 2, now: NOW }),
     UserError,
   );
 
   withLock(home, () => acquireApplyLock(home, jobId, NOW));
-  const issued = issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, now: NOW });
+  const issued = issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, screenshots: 2, now: NOW });
   assert.match(issued.token, /^[0-9a-f]{64}$/);
   const pendingRaw = readFileSync(join(home, 'pending.json'), 'utf8');
   assert.equal(pendingRaw.includes(issued.token), false);
@@ -727,7 +727,7 @@ test('issueToken and beginSubmit enforce lock, single-use burn, expiry, screen h
     doc.pending = [];
   });
 
-  const tExpired = issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, now: NOW });
+  const tExpired = issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, screenshots: 2, now: NOW });
   const after16Min = new Date(Date.parse(NOW) + 16 * 60 * 1000).toISOString();
   assert.throws(
     () => beginSubmit(home, { jobId, token: tExpired.token, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, now: after16Min, timeZone: TZ }),
@@ -735,14 +735,14 @@ test('issueToken and beginSubmit enforce lock, single-use burn, expiry, screen h
   );
   assert.ok(readDocument(home, 'pending').tokens.find((x) => x.tokenSha256 === sha256(tExpired.token)).usedAt);
 
-  const tScreen = issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, now: NOW });
+  const tScreen = issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, screenshots: 2, now: NOW });
   assert.throws(
     () => beginSubmit(home, { jobId, token: tScreen.token, planSha256: plan.planSha256, screenSha256: OTHER_SCREEN_SHA, now: NOW, timeZone: TZ }),
     /does not match/,
   );
   assert.ok(readDocument(home, 'pending').tokens.find((x) => x.tokenSha256 === sha256(tScreen.token)).usedAt);
 
-  const tSwitchOff = issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, now: NOW });
+  const tSwitchOff = issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, screenshots: 2, now: NOW });
   updateDocument(home, 'config', (config) => disableApply(config, 'greenhouse'));
   assert.throws(
     () => beginSubmit(home, { jobId, token: tSwitchOff.token, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, now: NOW, timeZone: TZ }),
@@ -751,7 +751,7 @@ test('issueToken and beginSubmit enforce lock, single-use burn, expiry, screen h
   assert.ok(readDocument(home, 'pending').tokens.find((x) => x.tokenSha256 === sha256(tSwitchOff.token)).usedAt);
 
   updateDocument(home, 'config', (config) => enableApply(config, 'greenhouse', false, NOW));
-  const tEditedPlan = issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, now: NOW });
+  const tEditedPlan = issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, screenshots: 2, now: NOW });
   writeFileSync(join(home, 'submissions/greenhouse_4012345/plan.json'), '{"tampered":true}\n', { mode: 0o600 });
   assert.throws(
     () => beginSubmit(home, { jobId, token: tEditedPlan.token, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, now: NOW, timeZone: TZ }),
@@ -766,7 +766,7 @@ test('issueToken and beginSubmit enforce lock, single-use burn, expiry, screen h
   assert.equal(notReady.ready, false);
   withLock(home, () => acquireApplyLock(home, jobId, NOW));
   assert.throws(
-    () => issueToken(home, { jobId, planSha256: notReady.planSha256, screenSha256: SCREEN_SHA, now: NOW }),
+    () => issueToken(home, { jobId, planSha256: notReady.planSha256, screenSha256: SCREEN_SHA, screenshots: 2, now: NOW }),
     /not ready/,
   );
 });
@@ -776,7 +776,7 @@ test('pending lifecycle, completeSubmit, CLI confirm, removePending, and recordA
   const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
 
   withLock(home, () => acquireApplyLock(home, jobId, NOW));
-  const { token } = issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, now: NOW });
+  const { token } = issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, screenshots: 2, now: NOW });
   beginSubmit(home, { jobId, token, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, now: NOW, timeZone: TZ, random: () => 0 });
 
   assert.equal(listApplications(home, { unsynced: true }).total, 0);
@@ -807,7 +807,7 @@ test('pending lifecycle, completeSubmit, CLI confirm, removePending, and recordA
 
   const plan2 = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
   withLock(home, () => acquireApplyLock(home, jobId, NOW));
-  const t2 = issueToken(home, { jobId, planSha256: plan2.planSha256, screenSha256: SCREEN_SHA, now: NOW });
+  const t2 = issueToken(home, { jobId, planSha256: plan2.planSha256, screenSha256: SCREEN_SHA, screenshots: 2, now: NOW });
   const pending2 = beginSubmit(home, { jobId, token: t2.token, planSha256: plan2.planSha256, screenSha256: SCREEN_SHA, now: '2026-12-01T10:10:00.000Z', timeZone: TZ, random: () => 0 });
 
   const confirmCli = runCli(home, ['apply', 'pending', 'confirm', jobId]);
@@ -824,7 +824,7 @@ test('pending lifecycle, completeSubmit, CLI confirm, removePending, and recordA
   const home2 = setupReadyHome(t);
   const p2 = prepareApply(home2.home, home2.jobId, { now: NOW, timeZone: TZ });
   withLock(home2.home, () => acquireApplyLock(home2.home, home2.jobId, NOW));
-  const tok2 = issueToken(home2.home, { jobId: home2.jobId, planSha256: p2.planSha256, screenSha256: SCREEN_SHA, now: NOW });
+  const tok2 = issueToken(home2.home, { jobId: home2.jobId, planSha256: p2.planSha256, screenSha256: SCREEN_SHA, screenshots: 2, now: NOW });
   beginSubmit(home2.home, { jobId: home2.jobId, token: tok2.token, planSha256: p2.planSha256, screenSha256: SCREEN_SHA, now: NOW, timeZone: TZ, random: () => 0 });
   const res2 = completeSubmit(home2.home, { jobId: home2.jobId, confirmationText: '  Thank you\tfor applying!\nWe received it.  ', confirmedBy: 'screen', now: NOW, timeZone: TZ });
   const confPath = join(home2.home, 'submissions/greenhouse_4012345/confirmation.txt');
@@ -835,7 +835,7 @@ test('pending lifecycle, completeSubmit, CLI confirm, removePending, and recordA
   const home3 = setupReadyHome(t);
   const p3 = prepareApply(home3.home, home3.jobId, { now: NOW, timeZone: TZ });
   withLock(home3.home, () => acquireApplyLock(home3.home, home3.jobId, NOW));
-  const tok3 = issueToken(home3.home, { jobId: home3.jobId, planSha256: p3.planSha256, screenSha256: SCREEN_SHA, now: NOW });
+  const tok3 = issueToken(home3.home, { jobId: home3.jobId, planSha256: p3.planSha256, screenSha256: SCREEN_SHA, screenshots: 2, now: NOW });
   beginSubmit(home3.home, { jobId: home3.jobId, token: tok3.token, planSha256: p3.planSha256, screenSha256: SCREEN_SHA, now: NOW, timeZone: TZ, random: () => 0 });
   assert.equal(listPending(home3.home).pending.length, 1);
   removePending(home3.home, home3.jobId, { now: NOW });
@@ -863,7 +863,7 @@ test('apply pending confirm and remove refuse while an apply lock is held', (t) 
   const liveNow = new Date().toISOString();
 
   withLock(home, () => acquireApplyLock(home, jobId, liveNow));
-  const { token } = issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, now: NOW });
+  const { token } = issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, screenshots: 2, now: NOW });
   beginSubmit(home, { jobId, token, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, now: NOW, timeZone: TZ, random: () => 0 });
 
   for (const action of ['confirm', 'remove']) {
@@ -896,7 +896,7 @@ test('forgetSubmission enforces lock/pending checks, deletes folder, clears evid
   withLock(home, () => acquireApplyLock(home, jobId, NOW));
   assert.throws(() => forgetSubmission(home, jobId, { now: NOW }), /in progress/);
 
-  const tok = issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, now: NOW });
+  const tok = issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, screenshots: 2, now: NOW });
   beginSubmit(home, { jobId, token: tok.token, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, now: NOW, timeZone: TZ, random: () => 0 });
   abortApply(home, jobId, { now: NOW });
   assert.throws(() => forgetSubmission(home, jobId, { now: NOW }), /pending submit/);
@@ -1197,29 +1197,37 @@ test('an unattended send with an AI-written answer records the count, and the se
 
   const plan = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
   withLock(home, () => acquireApplyLock(home, jobId, NOW));
-  const issue = () => issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, now: NOW }).token;
+  const issue = () => issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, screenshots: 2, now: NOW }).token;
 
   updateDocument(home, 'config', (config) => disableUnattendedAiAnswers(config));
   assert.throws(
-    () => beginSubmit(home, { jobId, token: issue(), planSha256: plan.planSha256, screenSha256: SCREEN_SHA, autoReview: { verdict: 'passed', screenSha256: SCREEN_SHA }, now: NOW, timeZone: TZ, random: () => 0 }),
+    () => beginSubmit(home, { jobId, token: issue(), planSha256: plan.planSha256, screenSha256: SCREEN_SHA, autoReview: { verdict: 'passed', screenSha256: SCREEN_SHA, screenshots: 2 }, now: NOW, timeZone: TZ, random: () => 0 }),
     (err) => err instanceof UserError && /ai-answers on --accept-risk/.test(err.message),
   );
 
   updateDocument(home, 'config', (config) => enableUnattendedAiAnswers(config, true, NOW));
-  const record = beginSubmit(home, { jobId, token: issue(), planSha256: plan.planSha256, screenSha256: SCREEN_SHA, autoReview: { verdict: 'passed', screenSha256: SCREEN_SHA }, now: NOW, timeZone: TZ, random: () => 0 });
+  const record = beginSubmit(home, { jobId, token: issue(), planSha256: plan.planSha256, screenSha256: SCREEN_SHA, autoReview: { verdict: 'passed', screenSha256: SCREEN_SHA, screenshots: 2 }, now: NOW, timeZone: TZ, random: () => 0 });
   assert.equal(record.aiAnswers, 1);
 
   const result = completeSubmit(home, { jobId, confirmedBy: 'screen', now: NOW, timeZone: TZ });
   assert.match(result.application.notes, /in unattended mode, confirmed on screen, with one AI-written answer\./);
 });
 
-test('parseAutoReview accepts only verdict, screenSha256 and short notes', () => {
-  assert.deepEqual(parseAutoReview({ verdict: 'passed', screenSha256: SCREEN_SHA, notes: '  ok\n ' }), { verdict: 'passed', screenSha256: SCREEN_SHA, notes: 'ok' });
+test('parseAutoReview accepts only verdict, screenSha256, screenshots and short notes', () => {
+  assert.deepEqual(
+    parseAutoReview({ verdict: 'passed', screenSha256: SCREEN_SHA, screenshots: 3, notes: '  ok\n ' }),
+    { verdict: 'passed', screenSha256: SCREEN_SHA, screenshots: 3, notes: 'ok' },
+  );
   assert.throws(() => parseAutoReview(null), UserError);
-  assert.throws(() => parseAutoReview({ verdict: 'yes', screenSha256: SCREEN_SHA }), UserError);
-  assert.throws(() => parseAutoReview({ verdict: 'passed', screenSha256: 'abc' }), UserError);
-  assert.throws(() => parseAutoReview({ verdict: 'passed', screenSha256: SCREEN_SHA, notes: 'x'.repeat(501) }), UserError);
-  assert.throws(() => parseAutoReview({ verdict: 'passed', screenSha256: SCREEN_SHA, extra: 1 }), UserError);
+  assert.throws(() => parseAutoReview({ verdict: 'yes', screenSha256: SCREEN_SHA, screenshots: 1 }), UserError);
+  assert.throws(() => parseAutoReview({ verdict: 'passed', screenSha256: 'abc', screenshots: 1 }), UserError);
+  assert.throws(() => parseAutoReview({ verdict: 'passed', screenSha256: SCREEN_SHA }), UserError);
+  assert.throws(() => parseAutoReview({ verdict: 'passed', screenSha256: SCREEN_SHA, screenshots: 0 }), UserError);
+  assert.throws(() => parseAutoReview({ verdict: 'passed', screenSha256: SCREEN_SHA, screenshots: 26 }), UserError);
+  assert.throws(() => parseAutoReview({ verdict: 'passed', screenSha256: SCREEN_SHA, screenshots: 1.5 }), UserError);
+  assert.throws(() => parseAutoReview({ verdict: 'passed', screenSha256: SCREEN_SHA, screenshots: '2' }), UserError);
+  assert.throws(() => parseAutoReview({ verdict: 'passed', screenSha256: SCREEN_SHA, screenshots: 1, notes: 'x'.repeat(501) }), UserError);
+  assert.throws(() => parseAutoReview({ verdict: 'passed', screenSha256: SCREEN_SHA, screenshots: 1, extra: 1 }), UserError);
 });
 
 test('beginSubmit needs a passed auto review bound to the token screen for an unattended plan and keeps it as evidence', (t) => {
@@ -1227,35 +1235,46 @@ test('beginSubmit needs a passed auto review bound to the token screen for an un
   updateDocument(home, 'config', (config) => enableUnattended(config, true, NOW));
   const plan = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
   withLock(home, () => acquireApplyLock(home, jobId, NOW));
-  const issue = () => issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, now: NOW }).token;
+  const issue = () => issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, screenshots: 2, now: NOW }).token;
   const begin = (token, autoReview) => beginSubmit(home, { jobId, token, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, autoReview, now: NOW, timeZone: TZ, random: () => 0 });
 
   assert.throws(() => begin(issue(), null), (err) => err instanceof UserError && /auto review/.test(err.message));
-  assert.throws(() => begin(issue(), { verdict: 'failed', screenSha256: SCREEN_SHA }), (err) => err instanceof UserError && /did not pass/.test(err.message));
-  assert.throws(() => begin(issue(), { verdict: 'passed', screenSha256: OTHER_SCREEN_SHA }), (err) => err instanceof UserError && /another screen/.test(err.message));
+  assert.throws(() => begin(issue(), { verdict: 'failed', screenSha256: SCREEN_SHA, screenshots: 2 }), (err) => err instanceof UserError && /did not pass/.test(err.message));
+  assert.throws(() => begin(issue(), { verdict: 'passed', screenSha256: OTHER_SCREEN_SHA, screenshots: 2 }), (err) => err instanceof UserError && /another screen/.test(err.message));
+  assert.throws(() => begin(issue(), { verdict: 'passed', screenSha256: SCREEN_SHA, screenshots: 1 }), (err) => err instanceof UserError && /1 of the 2 review screenshots/.test(err.message));
+  const legacyToken = issue();
+  updateDocument(home, 'pending', (doc) => {
+    delete doc.tokens[doc.tokens.length - 1].screenshots;
+  });
+  assert.throws(() => begin(legacyToken, { verdict: 'passed', screenSha256: SCREEN_SHA, screenshots: 2 }), (err) => err instanceof UserError && /fill the form again/.test(err.message));
   assert.equal(readDocument(home, 'pending').pending.length, 0);
 
-  const record = begin(issue(), { verdict: 'passed', screenSha256: SCREEN_SHA, notes: 'Every field matches the plan.' });
+  const record = begin(issue(), { verdict: 'passed', screenSha256: SCREEN_SHA, screenshots: 2, notes: 'Every field matches the plan.' });
   assert.equal(record.mode, 'auto');
-  assert.deepEqual(record.autoReview, { verdict: 'passed', screenSha256: SCREEN_SHA, notes: 'Every field matches the plan.', reviewedAt: NOW });
+  assert.deepEqual(record.autoReview, { verdict: 'passed', screenSha256: SCREEN_SHA, screenshots: 2, notes: 'Every field matches the plan.', reviewedAt: NOW });
   const reviewPath = join(home, 'submissions/greenhouse_4012345/auto-review.json');
   assert.equal(statSync(reviewPath).mode & 0o777, 0o600);
   assert.equal(JSON.parse(readFileSync(reviewPath, 'utf8')).verdict, 'passed');
 
+  const subDir = join(home, 'submissions/greenhouse_4012345');
+  writeFileSync(join(subDir, 'review-1.png'), 'PNG1', { mode: 0o600 });
+  writeFileSync(join(subDir, 'review-2.png'), 'PNG2', { mode: 0o600 });
+  writeFileSync(join(subDir, 'review.png'), 'LEGACY', { mode: 0o600 });
   addHold(home, { jobId, kind: 'check', reason: 'An earlier stop.', now: NOW });
   const done = completeSubmit(home, { jobId, confirmationText: 'Thank you for applying', confirmedBy: 'screen', now: NOW, timeZone: TZ });
   assert.equal(done.application.mode, 'auto');
   assert.match(done.application.notes, /in unattended mode, confirmed on screen/);
   assert.match(done.mcpPayload.notes, /unattended mode/);
   assert.equal(done.application.evidence.files.includes('auto-review.json'), true);
+  assert.deepEqual(done.application.evidence.files, ['plan.json', 'review.png', 'confirmation.txt', 'auto-review.json', 'review-1.png', 'review-2.png']);
   assert.deepEqual(listPending(home).held, []);
 
   const assisted = setupReadyHome(t);
   const aPlan = prepareApply(assisted.home, assisted.jobId, { now: NOW, timeZone: TZ });
   withLock(assisted.home, () => acquireApplyLock(assisted.home, assisted.jobId, NOW));
-  const aIssue = () => issueToken(assisted.home, { jobId: assisted.jobId, planSha256: aPlan.planSha256, screenSha256: SCREEN_SHA, now: NOW }).token;
+  const aIssue = () => issueToken(assisted.home, { jobId: assisted.jobId, planSha256: aPlan.planSha256, screenSha256: SCREEN_SHA, screenshots: 2, now: NOW }).token;
   assert.throws(
-    () => beginSubmit(assisted.home, { jobId: assisted.jobId, token: aIssue(), planSha256: aPlan.planSha256, screenSha256: SCREEN_SHA, autoReview: { verdict: 'passed', screenSha256: SCREEN_SHA }, now: NOW, timeZone: TZ }),
+    () => beginSubmit(assisted.home, { jobId: assisted.jobId, token: aIssue(), planSha256: aPlan.planSha256, screenSha256: SCREEN_SHA, autoReview: { verdict: 'passed', screenSha256: SCREEN_SHA, screenshots: 2 }, now: NOW, timeZone: TZ }),
     (err) => err instanceof UserError && /unattended plan/.test(err.message),
   );
   const stale = join(assisted.home, 'submissions/greenhouse_4012345/auto-review.json');
@@ -1311,8 +1330,8 @@ test('CLI apply unattended on, off and retry, prepare --unattended, and apply se
   const liveNow = new Date().toISOString();
   const assistedPlan = prepareApply(home, jobId, { now: liveNow, timeZone: TZ });
   withLock(home, () => acquireApplyLock(home, jobId, liveNow));
-  const { token } = issueToken(home, { jobId, planSha256: assistedPlan.planSha256, screenSha256: SCREEN_SHA, now: liveNow });
-  const send = runCli(home, ['apply', 'send', jobId, '--token', token], JSON.stringify({ verdict: 'passed', screenSha256: SCREEN_SHA }));
+  const { token } = issueToken(home, { jobId, planSha256: assistedPlan.planSha256, screenSha256: SCREEN_SHA, screenshots: 2, now: liveNow });
+  const send = runCli(home, ['apply', 'send', jobId, '--token', token], JSON.stringify({ verdict: 'passed', screenSha256: SCREEN_SHA, screenshots: 2 }));
   assert.equal(send.status, 2);
   assert.match(JSON.parse(send.stderr).error, /unattended plan/);
   assert.equal(readOptionalDocument(home, 'pending').pending.length, 0);
@@ -1406,7 +1425,7 @@ test('the pdf gate refuses a CV PDF that still holds CVBuilderKit example conten
     const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
     assert.equal(plan.ready, true);
     withLock(home, () => acquireApplyLock(home, jobId, NOW));
-    const { token } = issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, now: NOW });
+    const { token } = issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, screenshots: 2, now: NOW });
     writeFileSync(join(home, 'pdfs/backend.pdf'), TAINTED_PDF, { mode: 0o600 });
     assert.throws(
       () => beginSubmit(home, { jobId, token, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, now: NOW, timeZone: TZ, random: () => 0 }),

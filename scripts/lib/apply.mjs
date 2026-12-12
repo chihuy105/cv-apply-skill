@@ -10,6 +10,7 @@ import { LINKEDIN_MAX_PDF_BYTES } from './linkedin-apply.mjs';
 import { employerFileName, readLocalCv } from './local-cv.mjs';
 import { countPdfPages, findSampleContentInPdf, readGeneratedPdf } from './pdf.mjs';
 import { mentionsSensitive, requireJobId, resolveForm } from './questions.mjs';
+import { MAX_REVIEW_SHOTS, listReviewShots } from './review-shots.mjs';
 import { sampleContentReason } from './sample-content.mjs';
 import { applicantOf, applySettings, companyKey, isLocalCvId, listApplySources } from './settings.mjs';
 import { SOURCES, identifyJobUrl } from './sources.mjs';
@@ -136,20 +137,23 @@ function heldEntry(pendingDoc, keys) {
 
 export function parseAutoReview(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new UserError('An unattended send needs the auto review as JSON on stdin: {"verdict": "passed" or "failed", "screenSha256": "<the screenSha256 of the review>", "notes": "<short text>"}.');
+    throw new UserError('An unattended send needs the auto review as JSON on stdin: {"verdict": "passed" or "failed", "screenSha256": "<the screenSha256 of the review>", "screenshots": <the number of review screenshots it checked>, "notes": "<short text>"}.');
   }
   for (const key of Object.keys(raw)) {
-    if (!['verdict', 'screenSha256', 'notes'].includes(key)) throw new UserError(`The auto review has an unknown field "${key}".`);
+    if (!['verdict', 'screenSha256', 'screenshots', 'notes'].includes(key)) throw new UserError(`The auto review has an unknown field "${key}".`);
   }
   if (raw.verdict !== 'passed' && raw.verdict !== 'failed') throw new UserError('The auto review verdict must be passed or failed.');
   if (typeof raw.screenSha256 !== 'string' || !SHA256.test(raw.screenSha256)) {
     throw new UserError('The auto review screenSha256 must be the 64-character screenSha256 of the review it checked.');
   }
+  if (!Number.isInteger(raw.screenshots) || raw.screenshots < 1 || raw.screenshots > MAX_REVIEW_SHOTS) {
+    throw new UserError(`The auto review screenshots must be the number of review screenshots it checked, from 1 to ${MAX_REVIEW_SHOTS}.`);
+  }
   const notes = raw.notes === undefined || raw.notes === null ? '' : raw.notes;
   if (typeof notes !== 'string') throw new UserError('The auto review notes must be text.');
   const cleaned = notes.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').trim();
   if (cleaned.length > MAX_REVIEW_NOTES) throw new UserError(`The auto review notes must be at most ${MAX_REVIEW_NOTES} characters.`);
-  return { verdict: raw.verdict, screenSha256: raw.screenSha256, notes: cleaned };
+  return { verdict: raw.verdict, screenSha256: raw.screenSha256, screenshots: raw.screenshots, notes: cleaned };
 }
 
 function sampleContentRefusal(buffer, nextStep) {
@@ -750,7 +754,7 @@ export function prepareApply(home, jobId, { allowSameCompany = false, unattended
   });
 }
 
-export function issueToken(home, { jobId, planSha256, screenSha256, now = new Date().toISOString() }) {
+export function issueToken(home, { jobId, planSha256, screenSha256, screenshots, now = new Date().toISOString() }) {
   const id = requireJobId(jobId);
   return withLock(home, () => {
     const lock = readApplyLock(home, now);
@@ -762,6 +766,9 @@ export function issueToken(home, { jobId, planSha256, screenSha256, now = new Da
     }
     if (typeof screenSha256 !== 'string' || !SHA256.test(screenSha256)) {
       throw new UserError('screenSha256 must be a 64-character hex SHA-256.');
+    }
+    if (!Number.isInteger(screenshots) || screenshots < 1 || screenshots > MAX_REVIEW_SHOTS) {
+      throw new UserError(`screenshots must be the number of review screenshots, from 1 to ${MAX_REVIEW_SHOTS}.`);
     }
     const planPath = join(submissionDir(home, id), 'plan.json');
     if (!existsSync(planPath)) {
@@ -800,6 +807,7 @@ export function issueToken(home, { jobId, planSha256, screenSha256, now = new Da
       jobId: id,
       planSha256,
       screenSha256,
+      screenshots,
       issuedAt: now,
       expiresAt,
       usedAt: null,
@@ -860,6 +868,8 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, auto
       review = parseAutoReview(autoReview);
       if (review.verdict !== 'passed') throw new UserError('The auto review did not pass; nothing was sent.');
       if (review.screenSha256 !== entry.screenSha256) throw new UserError('The auto review is for another screen than this send token; fill the form again.');
+      if (!Number.isInteger(entry.screenshots)) throw new UserError('This send token is from before cv-apply captured the whole form for the review; fill the form again.');
+      if (review.screenshots !== entry.screenshots) throw new UserError(`The auto review checked ${review.screenshots} of the ${entry.screenshots} review screenshots; nothing was sent. Give the reviewer every screenshot and fill the form again.`);
     } else if (autoReview !== null && autoReview !== undefined) {
       throw new UserError('An auto review is read only for an unattended plan; this plan needs the user\'s send.');
     }
@@ -969,7 +979,7 @@ export function completeSubmit(home, { jobId, confirmationText = null, confirmed
     }
     if (pending.mode !== 'auto') rmSync(join(dir, AUTO_REVIEW_FILE), { force: true });
     const files = [];
-    for (const name of EVIDENCE_FILES) {
+    for (const name of [...EVIDENCE_FILES, ...listReviewShots(dir)]) {
       const filePath = join(dir, name);
       if (existsSync(filePath)) {
         chmodSync(filePath, 0o600);

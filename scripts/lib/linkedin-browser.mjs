@@ -3,7 +3,8 @@ import { join } from 'node:path';
 import { createAgentBrowserCall, readString } from './discover.mjs';
 import { checkedPdfBytes, stagePdf } from './form-browser.mjs';
 import { FormStop } from './form-page.mjs';
-import { LINKEDIN_READ_SCRIPT, UPLOAD_HOOK_SCRIPT, UPLOAD_SELECTOR, linkedinGuardScript, linkedinGuardVerdict, parseLinkedInRead, refSelector } from './linkedin-apply.mjs';
+import { LINKEDIN_HOST, LINKEDIN_READ_SCRIPT, UPLOAD_HOOK_SCRIPT, UPLOAD_SELECTOR, linkedinGuardScript, linkedinGuardVerdict, parseLinkedInRead, refSelector } from './linkedin-apply.mjs';
+import { REVIEW_REGIONS, captureReviewShots, captureStopShot, reviewScrollScript } from './review-shots.mjs';
 import { classifyLinkedInPage, hasSessionCookie } from './linkedin-guard.mjs';
 
 export const LINKEDIN_UPLOAD_DIR = 'linkedin-upload';
@@ -102,8 +103,34 @@ export function createLinkedInBrowser({ bin = 'agent-browser', home, page, pdf =
       guard(UPLOAD_SELECTOR, 'upload');
       call('upload', ['upload', UPLOAD_SELECTOR, stagePdf(uploadDir, pdf.name, bytes)]);
     },
-    screenshot(path) {
-      call('screenshot', ['screenshot', path]);
+    reviewShots(dir) {
+      return captureReviewShots({
+        measure(top) {
+          try {
+            return JSON.parse(evaluate(reviewScrollScript(REVIEW_REGIONS.linkedin, top)));
+          } catch {
+            return null;
+          }
+        },
+        shoot(path) {
+          call('screenshot', ['screenshot', path]);
+        },
+        checkUrl(url) {
+          let host = '';
+          try {
+            host = new URL(String(url ?? '')).hostname;
+          } catch {
+          }
+          if (host !== LINKEDIN_HOST) throw new FormStop('host', 'The LinkedIn window left LinkedIn while cv-apply took the review screenshots.');
+        },
+      }, dir);
+    },
+    stopShot(dir) {
+      return captureStopShot({
+        shoot(path) {
+          call('screenshot', ['screenshot', path]);
+        },
+      }, dir);
     },
     wait(ms) {
       call('wait', ['wait', String(ms)], { timeout: ms + limits.other });

@@ -12,6 +12,7 @@ import { FormStop, validateSnapshot } from '../scripts/lib/form-page.mjs';
 import { parseAshbyForm, parseGreenhouseForm, parseLeverForm } from '../scripts/lib/forms.mjs';
 import { LINKEDIN_SEND_LATER, parseLinkedInRead } from '../scripts/lib/linkedin-apply.mjs';
 import { answerQuestion, forgetQuestion, loadForm, saveForm } from '../scripts/lib/questions.mjs';
+import { clearReviewShots } from '../scripts/lib/review-shots.mjs';
 import { disableApply, disableUnattended, enableApply, enableUnattended, setApplicant, upsertProfile } from '../scripts/lib/settings.mjs';
 import { UserError, acquireApplyLock, browserSessions, initHome, readApplyLock, readDocument, readOptionalDocument, updateDocument } from '../scripts/lib/store.mjs';
 
@@ -560,6 +561,20 @@ function createFakeBrowserHarness(home, plan, savedForm, hooks = {}) {
         log.push({ op: 'screenshot', path });
         writeFileSync(path, 'PNG', { mode: 0o600 });
       },
+      reviewShots(dir) {
+        log.push({ op: 'reviewShots', dir });
+        clearReviewShots(dir);
+        writeFileSync(join(dir, 'review-1.png'), 'PNG', { mode: 0o600 });
+        writeFileSync(join(dir, 'review-2.png'), 'PNG', { mode: 0o600 });
+        hooks.onReviewShots?.(state);
+        return ['review-1.png', 'review-2.png'];
+      },
+      stopShot(dir) {
+        log.push({ op: 'stopShot', dir });
+        clearReviewShots(dir);
+        writeFileSync(join(dir, 'review-1.png'), 'PNG', { mode: 0o600 });
+        return ['review-1.png'];
+      },
       wait(ms) {
         log.push({ op: 'wait', ms });
       },
@@ -594,12 +609,19 @@ test('fillApply fills a Greenhouse form to review with one send token and no sub
   assert.equal(ops.includes('submit'), false);
   assert.equal(harness.log.some((e) => /submit/i.test(e.selector || '')), false);
 
-  const shotPath = join(home, result.screenshot);
-  assert.equal(existsSync(shotPath), true);
-  assert.equal(statSync(shotPath).mode & 0o777, 0o600);
+  assert.deepEqual(result.screenshots, [
+    'submissions/greenhouse_4012345/review-1.png',
+    'submissions/greenhouse_4012345/review-2.png',
+  ]);
+  for (const rel of result.screenshots) {
+    const shotPath = join(home, rel);
+    assert.equal(existsSync(shotPath), true);
+    assert.equal(statSync(shotPath).mode & 0o777, 0o600);
+  }
   assert.equal(readApplyLock(home, NOW)?.jobId, jobId);
   const pending = readOptionalDocument(home, 'pending');
   assert.equal(pending.tokens.length, 1);
+  assert.equal(pending.tokens[0].screenshots, 2);
   assert.deepEqual(pending.pending, []);
 });
 
@@ -1128,7 +1150,7 @@ test('captcha check keeps window and lock open, and reviewApply finishes without
   assert.equal(reviewed.step, 'review');
   assert.equal(statSync(formPath).mtimeMs, mtimeBefore);
   const reviewOps = harness.log.slice(logLenBefore).map((e) => e.op);
-  assert.deepEqual(reviewOps, ['read', 'checkSubmit', 'screenshot']);
+  assert.deepEqual(reviewOps, ['read', 'checkSubmit', 'reviewShots', 'read', 'checkSubmit']);
 });
 
 test('reviewApply requires lock and fillApply refuses when lock is held for another job', (t) => {
@@ -1368,6 +1390,27 @@ if (argv.includes('screenshot')) {
   process.exit(0);
 }
 if (argv.includes('eval')) {
+  if (stdin.includes('REGION')) {
+    const match = /const TOP = ([^;]+);/.exec(stdin);
+    const parsedTop = match ? JSON.parse(match[1]) : null;
+    const scrollTop = parsedTop === null ? 0 : parsedTop;
+    process.stdout.write(JSON.stringify({
+      success: true,
+      data: {
+        result: JSON.stringify({
+          found: true,
+          fixed: false,
+          url: 'https://job-boards.greenhouse.io/examplecorp/jobs/4012345',
+          scrollTop,
+          view: 800,
+          regionTop: 0,
+          regionBottom: 1200,
+          maxScroll: 1000,
+        }),
+      },
+    }) + '\\n');
+    process.exit(0);
+  }
   const snap = {
     url: 'https://job-boards.greenhouse.io/examplecorp/jobs/4012345',
     title: 'Backend Engineer',
@@ -1716,7 +1759,7 @@ test('CLI apply send, result and pending remove handle tokens and locks', (t) =>
 
   const liveNow = new Date().toISOString();
   acquireApplyLock(home, jobId, liveNow);
-  const issued = issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: 'b'.repeat(64), now: liveNow });
+  const issued = issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: 'b'.repeat(64), screenshots: 2, now: liveNow });
   beginSubmit(home, { jobId, token: issued.token, planSha256: plan.planSha256, screenSha256: 'b'.repeat(64), now: liveNow, timeZone: TZ });
   assert.equal(readApplyLock(home)?.jobId, jobId);
 
@@ -2043,7 +2086,7 @@ test('unattended fill and send records mode auto, the auto review and an unatten
   assert.equal(filled.outcome, 'review');
   assert.equal(filled.mode, 'auto');
   assert.match(filled.note, /read-only reviewer/);
-  const sent = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, autoReview: { verdict: 'passed', screenSha256: filled.screenSha256, notes: 'Every field matches the plan.' }, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  const sent = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, autoReview: { verdict: 'passed', screenSha256: filled.screenSha256, screenshots: filled.screenshots.length, notes: 'Every field matches the plan.' }, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(sent.outcome, 'sent');
   assert.equal(harness.log.filter((e) => e.op === 'submit').length, 1);
   const app = readDocument(home, 'applications').applications.find((item) => item.jobId === jobId);
@@ -2073,11 +2116,19 @@ test('unattended send clicks nothing without a passed review or after unattended
   const bPlan = prepareApply(b.home, b.jobId, { unattended: true, now: NOW, timeZone: TZ });
   const bHarness = createFakeBrowserHarness(b.home, bPlan, b.form);
   const bFilled = fillApply(b.home, b.jobId, { browserFactory: bHarness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
-  const stopped = sendApply(b.home, b.jobId, { browserFactory: bHarness.factory, token: bFilled.sendToken, autoReview: { verdict: 'failed', screenSha256: bFilled.screenSha256, notes: 'The email on screen differs.' }, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  const stopped = sendApply(b.home, b.jobId, { browserFactory: bHarness.factory, token: bFilled.sendToken, autoReview: { verdict: 'failed', screenSha256: bFilled.screenSha256, screenshots: bFilled.screenshots.length, notes: 'The email on screen differs.' }, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(stopped.outcome, 'stopped');
   assert.equal(stopped.kind, 'review');
   assert.equal(stopped.window, 'closed');
   assert.equal(stopped.held, true);
+  assert.equal(bHarness.log.some((e) => e.op === 'stopShot'), false);
+  assert.deepEqual(stopped.screenshots, [
+    'submissions/greenhouse_4012345/review-1.png',
+    'submissions/greenhouse_4012345/review-2.png',
+  ]);
+  for (const rel of stopped.screenshots) {
+    assert.equal(existsSync(join(b.home, rel)), true);
+  }
   assert.equal(bHarness.log.some((e) => e.op === 'submit'), false);
   assert.equal(readApplyLock(b.home, NOW), null);
   assert.equal(listPending(b.home).held.find((h) => h.jobId === b.jobId)?.kind, 'review');
@@ -2089,7 +2140,7 @@ test('unattended send clicks nothing without a passed review or after unattended
   const cFilled = fillApply(c.home, c.jobId, { browserFactory: cHarness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   updateDocument(c.home, 'config', (config) => disableUnattended(config));
   assert.throws(
-    () => sendApply(c.home, c.jobId, { browserFactory: cHarness.factory, token: cFilled.sendToken, autoReview: { verdict: 'passed', screenSha256: cFilled.screenSha256 }, now: NOW, timeZone: TZ, limits: FAST_LIMITS }),
+    () => sendApply(c.home, c.jobId, { browserFactory: cHarness.factory, token: cFilled.sendToken, autoReview: { verdict: 'passed', screenSha256: cFilled.screenSha256, screenshots: cFilled.screenshots.length }, now: NOW, timeZone: TZ, limits: FAST_LIMITS }),
     (err) => err instanceof UserError && /Unattended sending is off/.test(err.message),
   );
   assert.equal(cHarness.log.some((e) => e.op === 'submit'), false);
@@ -2179,7 +2230,7 @@ test('an unattended submit that meets an emailed code keeps the window for the u
     },
   });
   const filled = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
-  const res = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, autoReview: { verdict: 'passed', screenSha256: filled.screenSha256 }, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  const res = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, autoReview: { verdict: 'passed', screenSha256: filled.screenSha256, screenshots: filled.screenshots.length }, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(res.outcome, 'waiting-for-user');
   assert.equal(res.window, 'open');
   assert.equal(readApplyLock(home, NOW)?.jobId, jobId);
@@ -2390,6 +2441,20 @@ function createAshbyFillHarness(home, entries, hooks = {}) {
         log.push({ op: 'screenshot', path });
         writeFileSync(path, 'PNG', { mode: 0o600 });
       },
+      reviewShots(dir) {
+        log.push({ op: 'reviewShots', dir });
+        clearReviewShots(dir);
+        writeFileSync(join(dir, 'review-1.png'), 'PNG', { mode: 0o600 });
+        writeFileSync(join(dir, 'review-2.png'), 'PNG', { mode: 0o600 });
+        hooks.onReviewShots?.(state);
+        return ['review-1.png', 'review-2.png'];
+      },
+      stopShot(dir) {
+        log.push({ op: 'stopShot', dir });
+        clearReviewShots(dir);
+        writeFileSync(join(dir, 'review-1.png'), 'PNG', { mode: 0o600 });
+        return ['review-1.png'];
+      },
       wait(ms) {
         log.push({ op: 'wait', ms });
       },
@@ -2434,13 +2499,19 @@ test('fillApply fills an Ashby form, uploads the CV last and returns one send to
   assert.ok(harness.log.some((e) => e.op === 'pick' && e.selector === '[data-field-path="q_age"] label[for="age-1"]'));
   assert.ok(harness.log.some((e) => e.op === 'click' && e.selector === '[id=":r3:"]'));
   assert.equal(ops.slice(0, uploadIdx).filter((op) => op === 'checkSubmit').length, 1);
-  assert.equal(afterUpload.filter((e) => e.op === 'checkSubmit').length, 1);
+  assert.equal(afterUpload.filter((e) => e.op === 'checkSubmit').length, 2);
   assert.equal(ops.includes('submit'), false);
 
   assert.equal((readOptionalDocument(home, 'pending').tokens ?? []).length, 1);
-  const shotPath = join(home, result.screenshot);
-  assert.equal(existsSync(shotPath), true);
-  assert.equal(statSync(shotPath).mode & 0o777, 0o600);
+  assert.deepEqual(result.screenshots, [
+    'submissions/ashby_7458d4e9-da2e-47bd-98cb-adfda43d42b2/review-1.png',
+    'submissions/ashby_7458d4e9-da2e-47bd-98cb-adfda43d42b2/review-2.png',
+  ]);
+  for (const rel of result.screenshots) {
+    const shotPath = join(home, rel);
+    assert.equal(existsSync(shotPath), true);
+    assert.equal(statSync(shotPath).mode & 0o777, 0o600);
+  }
   assert.equal(readApplyLock(home, NOW)?.jobId, jobId);
 });
 
@@ -2896,9 +2967,19 @@ function createFakeLinkedInHarness(hooks = {}) {
         log.push({ op: 'upload' });
         uploaded = true;
       },
-      screenshot(path) {
-        log.push({ op: 'screenshot', path });
-        writeFileSync(path, 'png');
+      reviewShots(dir) {
+        log.push({ op: 'reviewShots', dir });
+        clearReviewShots(dir);
+        writeFileSync(join(dir, 'review-1.png'), 'png', { mode: 0o600 });
+        writeFileSync(join(dir, 'review-2.png'), 'png', { mode: 0o600 });
+        hooks.onReviewShots?.({ setStep: (next) => { step = next; } });
+        return ['review-1.png', 'review-2.png'];
+      },
+      stopShot(dir) {
+        log.push({ op: 'stopShot', dir });
+        clearReviewShots(dir);
+        writeFileSync(join(dir, 'review-1.png'), 'png', { mode: 0o600 });
+        return ['review-1.png'];
       },
       wait(ms) {
         log.push({ op: 'wait', ms });
@@ -2978,6 +3059,13 @@ test('LinkedIn full walk uploads CV, fills answers, unticks Follow, stops at rev
   assert.equal(res.sendToken, null);
   assert.equal(res.sendTokenExpiresAt, null);
   assert.equal(res.window, 'open');
+  assert.deepEqual(res.screenshots, [
+    'submissions/linkedin_4000000001/review-1.png',
+    'submissions/linkedin_4000000001/review-2.png',
+  ]);
+  for (const rel of res.screenshots) {
+    assert.equal(existsSync(join(home, rel)), true);
+  }
   assert.ok(res.note.includes(LINKEDIN_SEND_LATER.replace('<jobId>', jobId)));
   assert.equal(harness.log.filter((e) => e.op === 'upload').length, 1);
   assert.equal(harness.log.some((e) => e.op === 'uncheck'), true);
@@ -3099,4 +3187,69 @@ test('closeApplyWindow discards LinkedIn application only when lockHeld is true 
   assert.equal(harness.log.find((e) => e.op === 'factory')?.session, browserSessions(home).linkedin);
   assert.equal(harness.log.filter((e) => e.op === 'discardAndClose').length, 1);
   assert.equal(existsSync(cookieFile), true);
+});
+
+test('reviewShots clears stale files, stops on mismatch during capture, and stopShot keeps one review-1.png', (t) => {
+  {
+    const { home, jobId, form } = setupGreenhouse(t);
+    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const subDir = join(home, 'submissions/greenhouse_4012345');
+    writeFileSync(join(subDir, 'review.png'), 'legacy', { mode: 0o600 });
+    writeFileSync(join(subDir, 'review-5.png'), 'stale', { mode: 0o600 });
+    const harness = createFakeBrowserHarness(home, plan, form);
+    const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+    assert.equal(result.outcome, 'review');
+    assert.equal(existsSync(join(subDir, 'review.png')), false);
+    assert.equal(existsSync(join(subDir, 'review-5.png')), false);
+  }
+
+  {
+    const { home, jobId, form } = setupGreenhouse(t);
+    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const harness = createFakeBrowserHarness(home, plan, form, {
+      onReviewShots(state) {
+        state.controls.find((c) => c.id === 'first_name').value = 'Changed';
+      },
+    });
+    const stopped = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+    assert.equal(stopped.outcome, 'stopped');
+    assert.equal(stopped.kind, 'mismatch');
+    assert.deepEqual(stopped.screenshots, ['submissions/greenhouse_4012345/review-1.png']);
+    assert.equal(existsSync(join(home, 'submissions/greenhouse_4012345/review-1.png')), true);
+    assert.equal(existsSync(join(home, 'submissions/greenhouse_4012345/review-2.png')), false);
+    assert.deepEqual(readOptionalDocument(home, 'pending').tokens, []);
+  }
+
+  {
+    const { home, jobId, form } = setupGreenhouse(t);
+    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const harness = createFakeBrowserHarness(home, plan, form);
+    harness.state.iframes.push({ host: 'www.google.com', path: '/recaptcha/api2/bframe', width: 400, height: 580, visible: true });
+    const stopped = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+    assert.equal(stopped.outcome, 'stopped');
+    assert.equal(stopped.kind, 'check');
+    assert.deepEqual(stopped.screenshots, ['submissions/greenhouse_4012345/review-1.png']);
+    assert.equal(existsSync(join(home, 'submissions/greenhouse_4012345/review-1.png')), true);
+  }
+
+  {
+    const { home, jobId } = setupLinkedIn(t);
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const hRead = createFakeLinkedInHarness();
+    fillApply(home, jobId, { linkedinBrowserFactory: hRead.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    const form = loadForm(home, jobId);
+    for (const [fieldKey, value] of [['li-32963561428', 'Yes'], ['li-32963561420', '6'], ['li-32963561412', '1']]) {
+      answerQuestion(home, { jobId, questionId: form.fields.find((f) => f.fieldKey === fieldKey).questionId, value, scope: 'never' }, { now: NOW });
+    }
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const hMismatch = createFakeLinkedInHarness({
+      onReviewShots({ setStep }) {
+        setStep('questions');
+      },
+    });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: hMismatch.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.outcome, 'stopped');
+    assert.equal(res.kind, 'mismatch');
+    assert.deepEqual(res.screenshots, ['submissions/linkedin_4000000001/review-1.png']);
+  }
 });

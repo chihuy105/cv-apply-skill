@@ -3,6 +3,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, w
 import { join, sep } from 'node:path';
 import { BrowserError, createAgentBrowserCall, readString } from './discover.mjs';
 import { FormStop, guardVerdict, validateSnapshot } from './form-page.mjs';
+import { REVIEW_REGIONS, captureReviewShots, captureStopShot, reviewScrollScript } from './review-shots.mjs';
 import { cleanText } from './jobs.mjs';
 import { isSafePdfName } from './local-cv.mjs';
 import { browserSessions } from './store.mjs';
@@ -483,6 +484,33 @@ export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = nul
       checkHost();
       call('screenshot', ['screenshot', path]);
       if (existsSync(path)) chmodSync(path, 0o600);
+    },
+    reviewShots(dir) {
+      checkHost();
+      return captureReviewShots({
+        measure(top) {
+          try {
+            return JSON.parse(readString(call('eval', ['eval', '--stdin'], { input: reviewScrollScript(REVIEW_REGIONS[page.source], top), timeout: limits.eval }), 'result'));
+          } catch {
+            return null;
+          }
+        },
+        shoot(path) {
+          call('screenshot', ['screenshot', path]);
+        },
+        checkUrl(url) {
+          const reason = page.check(String(url ?? ''));
+          if (reason !== null) throw new FormStop('host', reason);
+        },
+      }, dir);
+    },
+    stopShot(dir) {
+      return captureStopShot({
+        shoot(path) {
+          checkHost();
+          call('screenshot', ['screenshot', path]);
+        },
+      }, dir);
     },
     wait(ms) {
       call('wait', ['wait', String(ms)], { timeout: ms + limits.other });
