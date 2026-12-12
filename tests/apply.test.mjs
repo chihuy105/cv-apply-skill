@@ -29,6 +29,7 @@ import { parseGreenhouseForm } from '../scripts/lib/forms.mjs';
 import { answerQuestion, loadForm, requireJobId, saveForm } from '../scripts/lib/questions.mjs';
 import { disableApply, enableApply, enableUnattended, setApplicant, upsertProfile, useAutoPdf } from '../scripts/lib/settings.mjs';
 import { UserError, acquireApplyLock, initHome, readApplyLock, readDocument, readOptionalDocument, updateDocument, withLock } from '../scripts/lib/store.mjs';
+import { SAMPLE_CV_TEXT, buildPdf } from './helpers/pdf-fixtures.mjs';
 
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
 const greenhouseRaw = readFileSync(new URL('./fixtures/greenhouse-questions.json', import.meta.url), 'utf8');
@@ -37,6 +38,7 @@ const TZ = 'Asia/Ho_Chi_Minh';
 const SCREEN_SHA = 'a'.repeat(64);
 const OTHER_SCREEN_SHA = 'b'.repeat(64);
 const PDF_BYTES = Buffer.from('%PDF-1.4\n1 0 obj << /Type /Pages /Count 1 /Kids [2 0 R] >> endobj\n2 0 obj << /Type /Page >> endobj\n%%EOF\n', 'latin1');
+const TAINTED_PDF = buildPdf([`Jane Doe ${SAMPLE_CV_TEXT}`]);
 
 function sha256(buf) {
   return createHash('sha256').update(buf).digest('hex');
@@ -1088,4 +1090,69 @@ test('prepareApply cv gate explains a needs-variant decision and passes after jo
   plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
   assert.equal(plan.ready, true);
   assert.equal(gateOf(plan, 'cv').ok, true);
+});
+
+test('the pdf gate refuses a CV PDF that still holds CVBuilderKit example content', (t) => {
+  {
+    const { home, jobId } = setupReadyHome(t);
+    writeFileSync(join(home, 'pdfs/backend.pdf'), TAINTED_PDF, { mode: 0o600 });
+    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(plan.ready, false);
+    assert.deepEqual(plan.gates.filter((g) => !g.ok).map((g) => g.gate), ['pdf']);
+    const reason = gateOf(plan, 'pdf').reason;
+    assert.match(reason, /example content/);
+    assert.match(reason, /Experience/);
+    assert.match(reason, /pdf own backend/);
+  }
+
+  {
+    const { home, jobId, profileId, cvId } = setupReadyHome(t);
+    updateDocument(home, 'profiles', (doc) => useAutoPdf(doc, profileId));
+    mkdirSync(join(home, 'pdfs/auto'), { recursive: true, mode: 0o700 });
+    writeFileSync(join(home, `pdfs/auto/${cvId}.pdf`), TAINTED_PDF, { mode: 0o600 });
+    writeFileSync(
+      join(home, `pdfs/auto/${cvId}.json`),
+      `${JSON.stringify({ cvId, cvUpdatedAt: '2026-12-01T10:00:00.000Z', generatedAt: NOW, sha256: sha256(TAINTED_PDF), bytes: TAINTED_PDF.length, pages: 1 }, null, 2)}\n`,
+      { mode: 0o600 },
+    );
+    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(plan.ready, false);
+    assert.deepEqual(plan.gates.filter((g) => !g.ok).map((g) => g.gate), ['pdf']);
+    assert.match(gateOf(plan, 'pdf').reason, /pdf generate backend again/);
+  }
+
+  {
+    const { home, jobId, profileId } = setupReadyHome(t);
+    const dir = mkdtempSync(join(tmpdir(), 'cv-apply-local-tainted-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const source = join(dir, 'Jane Doe Resume.pdf');
+    writeFileSync(source, TAINTED_PDF);
+    const cv = addLocalCv(home, source, { now: NOW });
+    updateDocument(home, 'profiles', (doc) => upsertProfile(
+      doc,
+      { id: profileId, name: 'Backend', description: 'Backend Python roles', cvId: cv.cvId, cvTitle: cv.cvTitle, search: { keywords: ['Python'], locations: ['Remote, Canada'] } },
+      NOW,
+      { localCv: (id) => readLocalCv(home, id) },
+    ));
+    updateDocument(home, 'jobs', (doc) => {
+      doc.jobs[jobId].cvDecision.cvId = cv.cvId;
+    });
+    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(plan.ready, false);
+    assert.deepEqual(plan.gates.filter((g) => !g.ok).map((g) => g.gate), ['pdf']);
+    assert.match(gateOf(plan, 'pdf').reason, /cv local add/);
+  }
+
+  {
+    const { home, jobId } = setupReadyHome(t);
+    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(plan.ready, true);
+    withLock(home, () => acquireApplyLock(home, jobId, NOW));
+    const { token } = issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, now: NOW });
+    writeFileSync(join(home, 'pdfs/backend.pdf'), TAINTED_PDF, { mode: 0o600 });
+    assert.throws(
+      () => beginSubmit(home, { jobId, token, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, now: NOW, timeZone: TZ, random: () => 0 }),
+      (err) => err instanceof UserError && /example content/.test(err.message),
+    );
+  }
 });

@@ -48,6 +48,7 @@ import { DEFAULT_MAX_WRITES, recordSync, syncAnswers, unbindSync } from './lib/a
 import { generatePdf, readGeneratedPdf } from './lib/pdf.mjs';
 import { openSignInLink, parseSignInLink } from './lib/sign-in-link.mjs';
 import { addLocalCv, listLocalCvs, readLocalCv, removeLocalCv, showLocalCv } from './lib/local-cv.mjs';
+import { checkCvForSampleContent } from './lib/sample-content.mjs';
 
 const USAGE = `Usage: cv-apply <command>
   init
@@ -98,6 +99,7 @@ const USAGE = `Usage: cv-apply <command>
   question sync unbind
   cv match                    (CV tags and job tags as JSON on stdin)
   cv decide [jobId]           (job tags and optional candidates as JSON on stdin)
+  cv check                    (the get_cv result as JSON on stdin; reports CVBuilderKit example content per section)
   cv local add <path>         (copies a PDF CV on this computer into the data folder; prints its local cvId, text and suggested tags)
   cv local show <cvId>
   cv local list
@@ -480,6 +482,10 @@ async function run(argv) {
         const raw = jobId && process.stdin.isTTY ? '' : readStdin();
         const input = jobId && !raw.trim() ? {} : parseJson(raw, 'The cv decide input');
         print(decideCvForJob(home, input, { jobId }));
+        return 0;
+      }
+      if (sub === 'check' && rest.length === 0) {
+        print(checkCvForSampleContent(parseJson(readStdin(), 'The cv check input')));
         return 0;
       }
       if (sub === 'local') {
