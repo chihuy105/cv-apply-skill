@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFile, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
-import { FORM_PROFILE_DIR, FORM_SESSION, READ_SCRIPT, createFormBrowser, guardScript } from '../scripts/lib/form-browser.mjs';
+import { FORM_PROFILE_DIR, FORM_SESSION, FORM_UPLOAD_DIR, READ_SCRIPT, createFormBrowser, guardScript } from '../scripts/lib/form-browser.mjs';
 import {
   FormStop,
   SENSITIVE_TEXT,
@@ -399,7 +399,7 @@ process.stdout.write(JSON.stringify({ success: true, data: { ok: true } }) + '\\
     bin: binPath,
     home,
     page,
-    pdf: { file: 'pdfs/ada.pdf', name: 'ada.pdf', sha256: pdfSha },
+    pdf: { file: 'pdfs/ada.pdf', name: 'Ada_Lovelace_CV.pdf', sha256: pdfSha },
   });
 
   assert.equal('keyboard' in browser, false);
@@ -442,6 +442,22 @@ process.stdout.write(JSON.stringify({ success: true, data: { ok: true } }) + '\\
   );
 
   browser.upload('[id="resume"]');
+  const staged = join(home, FORM_UPLOAD_DIR, 'Ada_Lovelace_CV.pdf');
+  assert.deepEqual(readFileSync(staged), pdfBytes);
+  assert.equal(statSync(staged).mode & 0o777, 0o600);
+  assert.equal(statSync(join(home, FORM_UPLOAD_DIR)).mode & 0o777, 0o700);
+  assert.deepEqual(readFileSync(pdfPath), pdfBytes);
+
+  const badNameBrowser = createFormBrowser({
+    bin: binPath,
+    home,
+    page,
+    pdf: { file: 'pdfs/ada.pdf', name: '../evil.pdf', sha256: pdfSha },
+  });
+  assert.throws(
+    () => badNameBrowser.upload('[id="resume"]'),
+    (err) => err instanceof FormStop && err.kind === 'upload',
+  );
 
   writeFileSync(pdfPath, Buffer.from('tampered'));
   assert.throws(
@@ -457,7 +473,10 @@ process.stdout.write(JSON.stringify({ success: true, data: { ok: true } }) + '\\
   assert.equal(logs.some((entry) => entry.argv.includes('fill')), false);
   assert.equal(logs.some((entry) => entry.argv.includes('click')), false);
   const uploadLog = logs.find((entry) => entry.argv.includes('upload'));
-  assert.deepEqual(uploadLog.argv.slice(expectedPrefix.length), ['upload', '[id="resume"]', realpathSync(pdfPath)]);
+  assert.deepEqual(uploadLog.argv.slice(expectedPrefix.length), ['upload', '[id="resume"]', join(home, FORM_UPLOAD_DIR, 'Ada_Lovelace_CV.pdf')]);
+
+  browser.removeProfile();
+  assert.equal(existsSync(join(home, FORM_UPLOAD_DIR)), false);
 
   const missingBrowser = createFormBrowser({ bin: join(tmp, 'does-not-exist'), home, page });
   assert.doesNotThrow(() => missingBrowser.close());

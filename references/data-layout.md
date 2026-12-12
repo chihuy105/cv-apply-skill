@@ -22,6 +22,7 @@ Only the CLI writes the JSON files: it takes the `.lock` folder for each change 
       submissions/        <source>_<sourceId>/, a job's apply plan, screenshots and confirmation
       browser-profile/    the dedicated agent-browser profile with the LinkedIn session; never share it
       form-profile/       the throwaway profile of the form window, deleted after each application
+      form-upload/        the copy of the CV PDF attached to the form, named <First>_<Last>_CV.pdf from the confirmed applicant; deleted with form-profile/
       .apply-lock/        present while an application is in progress (at most two hours)
 
 ## Versioning

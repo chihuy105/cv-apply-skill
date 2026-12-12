@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { abortApply, addHold, beginSubmit, completeSubmit, evaluateGates, issueToken, parseAutoReview, recordApplyStop, removePending, submissionDir, submissionFolder } from './apply.mjs';
 import { systemTimeZone } from './apply-limits.mjs';
 import { FetchError } from './ats.mjs';
-import { FORM_PROFILE_DIR } from './form-browser.mjs';
+import { FORM_PROFILE_DIR, FORM_UPLOAD_DIR } from './form-browser.mjs';
 import {
   FormStop,
   ashbyEntry,
@@ -109,7 +109,7 @@ function loadContext(home, id, { now, timeZone, requireLock }) {
   if (failures.length > 0) {
     throw new UserError(failures.join(' '));
   }
-  if (!evaluation.pdf || !plan.pdf || evaluation.pdf.sha256 !== plan.pdf.sha256) {
+  if (!evaluation.pdf || !plan.pdf || evaluation.pdf.sha256 !== plan.pdf.sha256 || evaluation.pdf.name !== plan.pdf.name) {
     throw new UserError('The CV PDF changed since the apply plan was prepared; run apply prepare again.');
   }
   const applicantKeys = ['firstName', 'lastName', 'email', 'phone', 'location', 'currentCompany'];
@@ -1101,7 +1101,11 @@ export function resultApply(home, jobId, options = {}) {
 
 export function closeFormWindow(home, { browserFactory }) {
   const profileDir = join(home, FORM_PROFILE_DIR);
-  if (!existsSync(profileDir)) return false;
+  const uploadDir = join(home, FORM_UPLOAD_DIR);
+  if (!existsSync(profileDir)) {
+    rmSync(uploadDir, { recursive: true, force: true });
+    return false;
+  }
   try {
     const browser = browserFactory({ home, page: null, pdf: null });
     browser.close();
@@ -1109,5 +1113,6 @@ export function closeFormWindow(home, { browserFactory }) {
   } catch {
   }
   rmSync(profileDir, { recursive: true, force: true });
+  rmSync(uploadDir, { recursive: true, force: true });
   return true;
 }

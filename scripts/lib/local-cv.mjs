@@ -20,9 +20,8 @@ function sha256(buffer) {
   return createHash('sha256').update(buffer).digest('hex');
 }
 
-export function safeFileName(sourcePath) {
-  const stem = basename(String(sourcePath ?? ''))
-    .replace(/\.pdf$/i, '')
+function safeStem(text) {
+  return String(text ?? '')
     .normalize('NFKD')
     .replace(/[\u0300-\u036f]/g, '')
     .replace(/đ/g, 'd')
@@ -31,7 +30,20 @@ export function safeFileName(sourcePath) {
     .replace(/^[._-]+|[._-]+$/g, '')
     .slice(0, 96)
     .replace(/[._-]+$/g, '');
+}
+
+export function safeFileName(sourcePath) {
+  const stem = safeStem(basename(String(sourcePath ?? '')).replace(/\.pdf$/i, ''));
   return `${/[A-Za-z0-9]/.test(stem) ? stem : 'CV'}.pdf`;
+}
+
+export function employerFileName(applicant) {
+  const stem = safeStem(`${applicant?.firstName ?? ''} ${applicant?.lastName ?? ''}`);
+  return /[A-Za-z0-9]/.test(stem) ? `${stem}_CV.pdf` : 'CV.pdf';
+}
+
+export function isSafePdfName(name) {
+  return typeof name === 'string' && SAFE_NAME.test(name) && name === basename(name);
 }
 
 function cvTitleOf(sourcePath) {
