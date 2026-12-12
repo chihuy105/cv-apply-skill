@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { cleanText } from './jobs.mjs';
+import { foldForMatch } from './text-fold.mjs';
 import { MAX_LABEL, MAX_OPTION_LABEL, MAX_OPTIONS, ASHBY_HOSTS, formTarget } from './forms.mjs';
 import { questionIdFor } from './questions.mjs';
 import { BOARD_NAME } from './sources.mjs';
@@ -155,7 +156,7 @@ export function guardVerdict(info, action, { text = '' } = {}) {
     return null;
   }
   if (action === 'click') {
-    if (info.reactSelectPart === true && info.submitLike !== true) return null;
+    if ((info.reactSelectPart === true || info.locationOption === true) && info.submitLike !== true) return null;
     return 'cv-apply clicks only parts of a dropdown, never a button or link.';
   }
   if (action === 'fill') {
@@ -482,6 +483,40 @@ export function controlsFor(snapshot, source, fieldKey) {
   return snapshot.controls.filter((control) => ids.includes(control.id) || (control.type === 'checkbox' && control.name === key));
 }
 
+function placeHead(text) {
+  return foldForMatch(String(text ?? '').split(',')[0]);
+}
+
+function placeTail(text) {
+  return foldForMatch(String(text ?? '').split(',').at(-1));
+}
+
+export function choosePlace(options, wanted) {
+  const target = cleanText(String(wanted ?? ''));
+  const list = Array.isArray(options) ? options : [];
+  const exact = list.filter((option) => cleanText(String(option?.text ?? '')) === target);
+  if (exact.length > 0) return exact.length === 1 ? exact[0] : null;
+  const head = placeHead(target);
+  if (!head) return null;
+  const same = list.filter((option) => placeHead(option?.text) === head);
+  if (same.length === 0) return null;
+  return new Set(same.map((option) => placeTail(option.text))).size === 1 ? same[0] : null;
+}
+
+export function isLeverPlace(source, field) {
+  return source === 'lever' && field?.origin === 'applicant' && String(field?.fieldKey ?? '').split(',')[0].trim() === 'location';
+}
+
+function leverPickedName(snapshot) {
+  const hidden = (Array.isArray(snapshot?.controls) ? snapshot.controls : []).find((control) => control.name === 'selectedLocation');
+  try {
+    const picked = JSON.parse(String(hidden?.value ?? ''));
+    return picked && typeof picked.name === 'string' ? cleanText(picked.name) : '';
+  } catch {
+    return '';
+  }
+}
+
 export function readField(field, controls, { snapshot, pdfName = null, options = [], source = null } = {}) {
   const list = Array.isArray(controls) ? controls : [];
   if (field.kind === 'file') {
@@ -498,6 +533,10 @@ export function readField(field, controls, { snapshot, pdfName = null, options =
   const present = list.length > 0 && list.some((control) => control.visible === true);
   if (list.length === 0) {
     return { present: false, onScreen: '' };
+  }
+  if (isLeverPlace(source, field)) {
+    const text = String(list[0].value ?? '').trim();
+    return { present, onScreen: text, picked: text !== '' && leverPickedName(snapshot) === cleanText(text) };
   }
   const combo = list.find((control) => control.combobox === true);
   if (combo) {
@@ -555,6 +594,11 @@ export function compareField(field, read, { applicantLocation = null, options = 
   if (field.kind === 'text' || field.kind === 'number') {
     const actual = cleanText(String(onScreen ?? ''));
     const expected = cleanText(String(value));
+    if (typeof read?.picked === 'boolean') {
+      if (!read.picked) return `"${field.label}" shows "${actual}" but no place was picked from the site's suggestions for "${expected}".`;
+      if (placeHead(actual) !== '' && placeHead(actual) === placeHead(expected)) return null;
+      return `"${field.label}" shows "${actual}" but the plan says "${expected}".`;
+    }
     if (actual === expected) return null;
     const firstKey = String(field.fieldKey ?? '').split(',')[0].trim();
     const locValue = applicantLocation ? cleanText(applicantLocation) : expected;

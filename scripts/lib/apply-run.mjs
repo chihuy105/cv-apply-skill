@@ -8,11 +8,13 @@ import { FORM_PROFILE_DIR, FORM_UPLOAD_DIR } from './form-browser.mjs';
 import {
   FormStop,
   ashbyEntry,
+  choosePlace,
   compareField,
   controlsFor,
   cssAttr,
   fieldSelector,
   formPage,
+  isLeverPlace,
   optionSelector,
   optionText,
   pageStop,
@@ -242,23 +244,26 @@ function verify(snapshot, ctx, { resumePending = false } = {}) {
   return { rows, missing, mismatched, mismatchedFields, blocking, optional, resumeShown };
 }
 
-function waitForMenuOption(browser, text, limits) {
+function exactOptions(text) {
   const wanted = cleanText(String(text));
-  const matches = (snap) => snap.menuOptions.filter((option) => cleanText(option.text) === wanted);
+  return (options) => options.filter((option) => cleanText(option.text) === wanted);
+}
+
+function waitForMenuOption(browser, choose, limits) {
   let waited = 0;
   let snap = browser.read();
-  while (matches(snap).length === 0 && waited < limits.suggestMs) {
+  while (choose(snap.menuOptions).length === 0 && waited < limits.suggestMs) {
     browser.wait(limits.pollMs);
     waited += limits.pollMs;
     snap = browser.read();
   }
-  return { snap, hits: matches(snap) };
+  return { snap, hits: choose(snap.menuOptions) };
 }
 
-function suggestionsShown(browser, wanted, selector, limits, snap) {
+function suggestionsShown(browser, wanted, enter, limits, snap) {
   const head = wanted.split(',')[0].trim();
   if (snap.menuOptions.length > 0 || !head || head === wanted) return snap.menuOptions;
-  browser.fill(selector, head);
+  enter(head);
   let waited = 0;
   let next = browser.read();
   while (next.menuOptions.length === 0 && waited < limits.suggestMs) {
@@ -269,13 +274,20 @@ function suggestionsShown(browser, wanted, selector, limits, snap) {
   return next.menuOptions;
 }
 
-function pickSuggestion(browser, field, selector, limits) {
+function pickSuggestion(browser, field, selector, limits, { lever = false } = {}) {
   const wanted = cleanText(String(field.value));
-  browser.fill(selector, String(field.value));
-  const { snap, hits } = waitForMenuOption(browser, wanted, limits);
+  const enter = (text) => (lever ? browser.search(selector, text) : browser.fill(selector, text));
+  const choose = lever
+    ? (options) => {
+      const hit = choosePlace(options, wanted);
+      return hit ? [hit] : [];
+    }
+    : exactOptions(wanted);
+  enter(String(field.value));
+  const { snap, hits } = waitForMenuOption(browser, choose, limits);
   if (hits.length !== 1 || !hits[0].id) {
-    const shown = suggestionsShown(browser, wanted, selector, limits, snap);
-    throw new FormStop('mismatch', `"${field.label}" has no single suggestion that matches "${wanted}" exactly; set the applicant location to one of the suggestions the site shows.`, { pageText: shown.slice(0, 5).map((option) => option.text).join(' | ').slice(0, 300) });
+    const shown = suggestionsShown(browser, wanted, enter, limits, snap);
+    throw new FormStop('mismatch', `"${field.label}" has no single suggestion that matches "${wanted}"; set the applicant location to one of the suggestions the site shows.`, { pageText: shown.slice(0, 5).map((option) => option.text).join(' | ').slice(0, 300) });
   }
   browser.click(`[id="${cssAttr(hits[0].id)}"]`);
 }
@@ -366,6 +378,11 @@ function applyField(browser, field, read, controls, ctx, snapshot, limits) {
     return;
   }
 
+  if (isLeverPlace(source, field)) {
+    pickSuggestion(browser, field, sel, limits, { lever: true });
+    return;
+  }
+
   if (field.kind === 'text' || field.kind === 'number') {
     browser.fill(sel, String(field.value));
     return;
@@ -394,7 +411,7 @@ function applyField(browser, field, read, controls, ctx, snapshot, limits) {
       if (current.includes(label)) continue;
       browser.click(sel);
       browser.fill(sel, label);
-      const { snap, hits } = waitForMenuOption(browser, label, limits);
+      const { snap, hits } = waitForMenuOption(browser, exactOptions(label), limits);
       if (hits.length !== 1 || !hits[0].id) {
         throw new FormStop('mismatch', `"${field.label}" has no option "${label}" on screen.`, { pageText: snap.menuOptions.slice(0, 5).map((option) => option.text).join(' | ').slice(0, 300) });
       }
@@ -676,7 +693,8 @@ function fillPasses(browser, ctx, limits, random) {
       if (done.has(field.fieldKey)) continue;
       const { read, controls, opts } = readOnScreen(snapshot, ctx, field);
       if (!read.present) continue;
-      if (compareField(field, read, { applicantLocation: ctx.plan.applicant?.location ?? null, options: opts }) === null) {
+      const repick = pass === 0 && field.value !== null && isLeverPlace(ctx.page.source, field);
+      if (!repick && compareField(field, read, { applicantLocation: ctx.plan.applicant?.location ?? null, options: opts }) === null) {
         done.add(field.fieldKey);
         continue;
       }
