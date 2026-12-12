@@ -1,8 +1,9 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { DISCOVER_LOCK_DIR, UserError, assertNoApplyLock, browserSessions, discoverLockLive, readDocument, updateDocument, withLock } from './store.mjs';
-import { MIN_AGENT_BROWSER, compareVersions, linkedinDetailLimit, listBoards, listSources } from './settings.mjs';
+import { DISCOVER_LOCK_DIR, UserError, assertNoApplyLock, browserSessions, discoverLockLive, readDocument, readOptionalDocument, updateDocument, withLock } from './store.mjs';
+import { MIN_AGENT_BROWSER, compareVersions, linkedinDetailToday, listBoards, listSources } from './settings.mjs';
+import { systemTimeZone } from './apply-limits.mjs';
 import { classifyLinkedInPage, hasSessionCookie } from './linkedin-guard.mjs';
 import { MAX_PAGES, PAGE_SIZE, buildSearchUrls } from './search-url.mjs';
 import { appliedJobIds, formatRunMarkdown, jobKey, locationHonoured, mergeJobs, parseSearchResults } from './jobs.mjs';
@@ -578,6 +579,7 @@ export async function discover({
   random = Math.random,
   fetchImpl = globalThis.fetch,
   clock = () => new Date(),
+  timeZone = systemTimeZone(),
   sources: sourceKeys = [],
 }) {
   const pageCount = parsePages(pages);
@@ -610,7 +612,8 @@ export async function discover({
     const summary = newRunSummary({ startedAt: clock().toISOString(), pages: pageCount, headed, profileIds: selected.map((profile) => profile.id), browser: 'agent-browser' });
     const runBrowser = wantLinkedIn || (activeVnSources.length > 0 && browserReady);
     const browser = runBrowser ? browserFactory({ session: browserSessions(home).linkedin, profileDir: join(home, config.browser.profileDir), headed }) : null;
-    const detailLimit = wantLinkedIn ? linkedinDetailLimit(config) : 0;
+    const detail = wantLinkedIn ? linkedinDetailToday({ config, applications: readDocument(home, 'applications'), pending: readOptionalDocument(home, 'pending'), now: summary.startedAt, timeZone }) : null;
+    const detailLimit = detail ? detail.limit : 0;
     summary.descriptions.jobPages.limit = detailLimit;
     let linkedinStatus = null;
     const linkedin = {
@@ -619,6 +622,7 @@ export async function discover({
         try {
           const result = await readAll({ browser, profiles: selected, pages: pageCount, summary, found, sleep, random });
           linkedinStatus = result.status;
+          if (linkedinStatus === 'ok' && detail.reason) summary.descriptions.jobPages.reason = detail.reason;
           return result;
         } finally {
           try {
@@ -627,7 +631,7 @@ export async function discover({
         }
       },
       describe: async (candidates) => {
-        if (linkedinStatus !== 'ok') return emptyDetailResult(detailLimit);
+        if (linkedinStatus !== 'ok' || detail.perRun === 0) return emptyDetailResult(detailLimit);
         return readLinkedInDetails({
           browser,
           guard: guardPage,

@@ -1,10 +1,11 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { UserError, readDocument } from './store.mjs';
+import { UserError, readDocument, readOptionalDocument } from './store.mjs';
 import { classifyLinkedInPage } from './linkedin-guard.mjs';
 import { buildSearchUrls } from './search-url.mjs';
 import { buildCard, cleanText } from './jobs.mjs';
-import { linkedinDetailLimit, listBoards } from './settings.mjs';
+import { linkedinDetailToday, listBoards } from './settings.mjs';
+import { systemTimeZone } from './apply-limits.mjs';
 import { boardSources } from './ats.mjs';
 import { DETAIL_BUDGET_REASON, DETAIL_FINDER_SOURCE, detailCandidates, detailPageUrl, jobIdOfUrl, pickDetailJobs, readDetailPages } from './linkedin-detail.mjs';
 import {
@@ -379,28 +380,39 @@ function loadChromeRun(home, runId) {
   return run;
 }
 
-function buildDetailPlan(home, runId) {
+function detailPlanId(runId, jobs) {
+  return readChecksum(JSON.stringify([runId, jobs.map((job) => [job.id, detailPageUrl(job.sourceId)])]));
+}
+
+function detailTargets(jobs) {
+  return jobs.map((job, n) => ({ n, jobId: job.id, url: detailPageUrl(job.sourceId) }));
+}
+
+function buildDetailPlan(home, runId, { clock = () => new Date(), timeZone = systemTimeZone() } = {}) {
   const run = loadChromeRun(home, runId);
   const config = readDocument(home, 'config');
-  const limit = linkedinDetailLimit(config);
+  const today = linkedinDetailToday({ config, applications: readDocument(home, 'applications'), pending: readOptionalDocument(home, 'pending'), now: clock().toISOString(), timeZone });
   const linkedin = Array.isArray(run.sources) ? run.sources.find((entry) => isObject(entry) && entry.source === 'linkedin') : undefined;
-  let picked = { jobs: [], deferred: 0 };
+  let ranked = { jobs: [], deferred: 0 };
   let reason = null;
   if (!linkedin || linkedin.status !== 'ok') {
     reason = `LinkedIn was not read in run ${runId}, so no LinkedIn job pages are opened.`;
-  } else {
+  } else if (today.perRun > 0) {
     const profileIds = Array.isArray(run.options.profileIds) ? run.options.profileIds : [];
     const profiles = readDocument(home, 'profiles').profiles.filter((profile) => profileIds.includes(profile.id));
     const seen = Object.values(readDocument(home, 'jobs').jobs).filter((job) => isObject(job) && job.lastSeenAt === run.startedAt);
-    picked = pickDetailJobs(detailCandidates(seen), { profiles, blocklist: config.companyBlocklist, limit });
+    ranked = pickDetailJobs(detailCandidates(seen), { profiles, blocklist: config.companyBlocklist, limit: today.perRun });
+    if (today.limit === 0) reason = today.reason;
   }
-  const targets = picked.jobs.map((job, n) => ({ n, jobId: job.id, url: detailPageUrl(job.sourceId) }));
-  const planId = readChecksum(JSON.stringify([runId, targets.map((target) => [target.jobId, target.url])]));
-  return { picked, plan: { browser: 'chrome', runId, planId, limit, deferred: picked.deferred, reason, targets, readScript: CHROME_DETAIL_READ_SCRIPT } };
+  const eligible = ranked.jobs.length + ranked.deferred;
+  const jobs = ranked.jobs.slice(0, today.limit);
+  const picked = { jobs, deferred: eligible - jobs.length };
+  const plan = { browser: 'chrome', runId, planId: detailPlanId(runId, jobs), limit: today.limit, deferred: picked.deferred, reason, targets: detailTargets(jobs), readScript: CHROME_DETAIL_READ_SCRIPT };
+  return { picked, ranked, eligible, plan };
 }
 
-export function planChromeDetails({ home, runId }) {
-  return buildDetailPlan(home, runId).plan;
+export function planChromeDetails({ home, runId, clock = () => new Date(), timeZone = systemTimeZone() }) {
+  return buildDetailPlan(home, runId, { clock, timeZone }).plan;
 }
 
 function detailReads(input, plan, picked) {
@@ -420,19 +432,28 @@ function detailReads(input, plan, picked) {
   });
 }
 
-export async function ingestChromeDetails({ home, runId, input, clock = () => new Date() }) {
-  const { picked, plan } = buildDetailPlan(home, runId);
+export async function ingestChromeDetails({ home, runId, input, clock = () => new Date(), timeZone = systemTimeZone() }) {
+  const { picked, ranked, eligible, plan } = buildDetailPlan(home, runId, { clock, timeZone });
   if (!isObject(input)) throw new UserError('The detail ingest input must be one JSON object with planId and pages.');
-  if (input.planId !== plan.planId) {
+  let jobs = input.planId === plan.planId ? picked.jobs : null;
+  let limit = plan.limit;
+  for (let n = 1; jobs === null && n <= ranked.jobs.length; n += 1) {
+    if (detailPlanId(runId, ranked.jobs.slice(0, n)) === input.planId) {
+      jobs = ranked.jobs.slice(0, n);
+      limit = n;
+    }
+  }
+  if (jobs === null) {
     throw new UserError('The job pages to read changed since discover detail plan ran; run discover detail plan again and read its pages again.');
   }
-  const reads = detailReads(input, plan, picked);
+  const targets = detailTargets(jobs);
+  const reads = detailReads(input, { targets }, { jobs });
   return withRunLock(home, async () => {
     const run = loadChromeRun(home, runId);
-    const byUrl = new Map(reads.map((read, n) => [plan.targets[n].url, read]));
+    const byUrl = new Map(reads.map((read, n) => [targets[n].url, read]));
     const result = await readDetailPages({
-      picked: { jobs: picked.jobs.slice(0, reads.length), deferred: picked.deferred },
-      limit: plan.limit,
+      picked: { jobs: jobs.slice(0, reads.length), deferred: eligible - jobs.length },
+      limit,
       openPage: (url) => {
         const read = byUrl.get(url);
         return { check: { ...checkChromePage(read), url: read.url }, read: { url: read.url, html: read.html } };
@@ -440,10 +461,10 @@ export async function ingestChromeDetails({ home, runId, input, clock = () => ne
       sleep: async () => {},
       now: () => 0,
     });
-    const tail = picked.jobs.length - reads.length;
+    const tail = jobs.length - reads.length;
     if (tail > 0 && result.stop === null && result.reason === null) {
       if (input.timeUp !== true) {
-        throw new UserError(`Job page ${reads.length} (${plan.targets[reads.length].url}) is missing; read it, or stop only at a sign-in, verification, captcha or non-LinkedIn page, after two job pages in a row with an empty html, or at the time limit with "timeUp": true.`);
+        throw new UserError(`Job page ${reads.length} (${targets[reads.length].url}) is missing; read it, or stop only at a sign-in, verification, captcha or non-LinkedIn page, after two job pages in a row with an empty html, or at the time limit with "timeUp": true.`);
       }
       result.reason = DETAIL_BUDGET_REASON;
     }
@@ -460,7 +481,7 @@ export async function ingestChromeDetails({ home, runId, input, clock = () => ne
       notes.push(`jobs.json was not updated with job descriptions: ${err instanceof Error ? err.message : String(err)}`);
     }
     Object.assign(run.descriptions.jobPages, {
-      limit: plan.limit,
+      limit,
       opened: result.opened,
       saved,
       failed: result.failed.length,

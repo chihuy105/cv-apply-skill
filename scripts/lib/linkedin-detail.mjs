@@ -107,7 +107,7 @@ export function parseJobPage(html, jobId) {
 }
 
 export function pickDetailJobs(candidates, { profiles, blocklist = [], limit }) {
-  if (!Number.isInteger(limit) || limit <= 0) return { jobs: [], deferred: 0 };
+  if (!Number.isInteger(limit) || limit < 0) return { jobs: [], deferred: 0 };
   const blocked = new Set(blocklist.map(normalizeCompanyName));
   const text = (value) => (typeof value === 'string' ? value : '');
   const eligible = candidates

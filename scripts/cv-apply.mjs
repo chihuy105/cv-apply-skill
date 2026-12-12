@@ -115,7 +115,7 @@ const USAGE = `Usage: cv-apply <command>
   cv delete plan              (the list_cvs result, every list_job_applications page and the cvIds to remove as JSON on stdin; writes nothing)
   cv delete record            (the cvIds delete_cv deleted as JSON on stdin; deletes their generated PDFs)
   cap set <n> [--accept-risk]
-  detail set <n>              (LinkedIn job pages one discovery run may open, 0 to 25, default 10)
+  detail set <n>              (most LinkedIn job pages one discovery run may open, 0 to 10, default 10; a run opens at most today's remaining applies plus 3)
   profile upsert              (one profile as JSON on stdin)
   profile from-url            (one LinkedIn job search URL on stdin)
   profile remove <id>
