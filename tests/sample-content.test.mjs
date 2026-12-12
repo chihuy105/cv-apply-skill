@@ -207,6 +207,7 @@ test('findSampleContentInText matches distinctive phrases and avoids real-world 
     'Senior Developer at Meridian Health, BSc University of Texas at Austin, AWS Certified Developer - Associate, TypeScript, React, Node.js, GPA 3.8/4',
   );
   assert.deepEqual(miss, []);
+  assert.deepEqual(findSampleContentInText('John Doe, linkedin.com/in/johndoe1990, john.doe@acme.io'), []);
 });
 
 test('sampleContentReason shortens examples past 60 characters and caps at two per section', () => {

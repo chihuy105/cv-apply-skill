@@ -5,7 +5,7 @@ const MAX_EXAMPLES = 2;
 const MAX_EXAMPLE_CHARS = 60;
 
 export const SAMPLE_MARKERS = [
-  { section: 'Header', phrases: ['john.doe@example.com', 'linkedin.com/in/johndoe'] },
+  { section: 'Header', phrases: ['john.doe@example.com'] },
   {
     section: 'Summary',
     phrases: ['Software engineer with 4 years building web products in small teams', 'leaving it better documented than it was found'],
