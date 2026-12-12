@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { beginSubmit, issueToken, listPending, prepareApply } from '../scripts/lib/apply.mjs';
+import { FILL_TRACE_FILE, beginSubmit, issueToken, listPending, prepareApply, submissionDir } from '../scripts/lib/apply.mjs';
 import { closeApplyWindow, closeFormWindow, fillApply, questionsApply, resultApply, reviewApply, sendApply } from '../scripts/lib/apply-run.mjs';
 import { FORM_PROFILE_DIR, FORM_UPLOAD_DIR } from '../scripts/lib/form-browser.mjs';
 import { FormStop, validateSnapshot } from '../scripts/lib/form-page.mjs';
@@ -499,6 +499,13 @@ function createFakeBrowserHarness(home, plan, savedForm, hooks = {}) {
       },
       click(selector) {
         log.push({ op: 'click', selector });
+        if (hooks.refuseClick) {
+          const count = hooks.refuseClick(selector, state);
+          if (Number.isInteger(count)) {
+            if (state.menuOptions.length === 0) openComboKey = null;
+            throw new FormStop('refused', `cv-apply refused to click: the target matches ${count} elements, not exactly one.`, { targetCount: count });
+          }
+        }
         if (selector.startsWith('[id="location-')) {
           const optId = /\[id="([^"]+)"\]/.exec(selector)[1];
           const opt = state.menuOptions.find((o) => o.id === optId);
@@ -563,6 +570,9 @@ function createFakeBrowserHarness(home, plan, savedForm, hooks = {}) {
       },
       wait(ms) {
         log.push({ op: 'wait', ms });
+      },
+      trace() {
+        return hooks.trace ? hooks.trace() : { truncated: false, dropped: 0, calls: log.map((entry) => ({ call: entry.op, target: entry.selector ?? null })) };
       },
     };
   }
@@ -2334,6 +2344,12 @@ function createAshbyFillHarness(home, entries, hooks = {}) {
       },
       click(selector) {
         log.push({ op: 'click', selector });
+        if (hooks.refuseClick) {
+          const count = hooks.refuseClick(selector, state);
+          if (Number.isInteger(count)) {
+            throw new FormStop('refused', `cv-apply refused to click: the target matches ${count} elements, not exactly one.`, { targetCount: count });
+          }
+        }
         const idMatch = /^\[id="(:r\d+:)"\]$/.exec(selector);
         if (idMatch) {
           const option = state.menuOptions.find((item) => item.id === idMatch[1]);
@@ -2393,6 +2409,9 @@ function createAshbyFillHarness(home, entries, hooks = {}) {
       },
       wait(ms) {
         log.push({ op: 'wait', ms });
+      },
+      trace() {
+        return hooks.trace ? hooks.trace() : { truncated: false, dropped: 0, calls: log.map((entry) => ({ call: entry.op, target: entry.selector ?? null })) };
       },
     };
   }
@@ -3211,4 +3230,236 @@ test('fillApply stops and asks for a legacy Greenhouse consent box instead of re
   assert.equal(result.kind, 'unplanned');
   const saved = loadForm(home, jobId);
   assert.ok(saved.fields.some((f) => f.fieldKey === 'gdpr_consent_given'));
+});
+
+test('a Greenhouse dropdown option that re-rendered before the click is re-read and picked', (t) => {
+  const { home, jobId, form } = setupGreenhouse(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  let refused = false;
+  const harness = createFakeBrowserHarness(home, plan, form, {
+    refuseClick(selector, state) {
+      if (!refused && selector.startsWith('[id="react-select-question_1005-option-')) {
+        refused = true;
+        state.menuOptions = state.menuOptions.map((option) => ({ ...option, id: 'react-select-question_1005-option-9' }));
+        return 0;
+      }
+      return null;
+    },
+  });
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'review');
+  assert.equal(result.fields.find((r) => r.fieldKey === 'question_1005').onScreen, 'Canada');
+  assert.ok(harness.log.some((e) => e.op === 'click' && e.selector === '[id="react-select-question_1005-option-9"]'));
+  assert.equal(harness.log.some((e) => e.op === 'submit'), false);
+});
+
+test('a Greenhouse dropdown option that keeps vanishing stops as refused after three clicks', (t) => {
+  const { home, jobId, form } = setupGreenhouse(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const harness = createFakeBrowserHarness(home, plan, form, {
+    refuseClick(selector) {
+      return selector.startsWith('[id="react-select-question_1005-option-') ? 0 : null;
+    },
+  });
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'stopped');
+  assert.equal(result.kind, 'refused');
+  assert.equal(result.window, 'closed');
+  assert.equal(harness.log.filter((e) => e.op === 'click' && e.selector.startsWith('[id="react-select-question_1005-option-')).length, 3);
+  assert.equal(harness.log.some((e) => e.op === 'submit'), false);
+});
+
+test('a Greenhouse dropdown refusal that is not a vanished target is not retried', (t) => {
+  const { home, jobId, form } = setupGreenhouse(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const harness = createFakeBrowserHarness(home, plan, form, {
+    refuseClick(selector) {
+      return selector.startsWith('[id="react-select-question_1005-option-') ? 2 : null;
+    },
+  });
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'stopped');
+  assert.equal(result.kind, 'refused');
+  assert.equal(harness.log.filter((e) => e.op === 'click' && e.selector.startsWith('[id="react-select-question_1005-option-')).length, 1);
+  assert.equal(harness.log.some((e) => e.op === 'submit'), false);
+});
+
+test('a Greenhouse dropdown whose menu closed before the click is reopened and picked', (t) => {
+  const { home, jobId, form } = setupGreenhouse(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  let refused = false;
+  const harness = createFakeBrowserHarness(home, plan, form, {
+    refuseClick(selector, state) {
+      if (!refused && selector.startsWith('[id="react-select-question_1005-option-')) {
+        refused = true;
+        state.menuOptions = [];
+        return 0;
+      }
+      return null;
+    },
+  });
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'review');
+  assert.equal(result.fields.find((r) => r.fieldKey === 'question_1005').onScreen, 'Canada');
+  const refusedIdx = harness.log.findIndex((e) => e.op === 'click' && e.selector.startsWith('[id="react-select-question_1005-option-'));
+  const reopenClickIdx = harness.log.findIndex((e, i) => i > refusedIdx && e.op === 'click' && e.selector === '[id="question_1005"]');
+  const reopenFillIdx = harness.log.findIndex((e, i) => i > reopenClickIdx && e.op === 'fill' && e.selector === '[id="question_1005"]');
+  const pickedIdx = harness.log.findIndex((e, i) => i > reopenFillIdx && e.op === 'click' && e.selector.startsWith('[id="react-select-question_1005-option-'));
+  assert.ok(refusedIdx >= 0 && reopenClickIdx > refusedIdx && reopenFillIdx > reopenClickIdx && pickedIdx > reopenFillIdx);
+  assert.equal(harness.log.some((e) => e.op === 'submit'), false);
+});
+
+test('a Greenhouse location suggestion whose menu closed before the click is reopened and picked', (t) => {
+  const { home, jobId, form } = setupGreenhouseWithLocation(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  let refused = false;
+  const harness = createFakeBrowserHarness(home, plan, form, {
+    menuOverride: { 'candidate-location': ['Remote, Canada', 'Remote, Ontario, Canada'] },
+    refuseClick(selector, state) {
+      if (!refused && selector === '[id="react-select-candidate-location-option-0"]') {
+        refused = true;
+        state.menuOptions = [];
+        return 0;
+      }
+      return null;
+    },
+  });
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'review');
+  assert.equal(result.fields.find((r) => r.fieldKey === 'location').onScreen, 'Remote, Canada');
+  const refusedIdx = harness.log.findIndex((e) => e.op === 'click' && e.selector === '[id="react-select-candidate-location-option-0"]');
+  assert.ok(refusedIdx >= 0);
+  assert.ok(harness.log.slice(refusedIdx + 1).some((e) => e.op === 'click' && e.selector === '[id="candidate-location"]'));
+  assert.equal(harness.log.some((e) => e.op === 'submit'), false);
+});
+
+test('a Lever place suggestion that vanished before the click is searched again and picked', (t) => {
+  const { home, jobId, form } = setupLever(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  let refused = false;
+  const harness = createFakeBrowserHarness(home, plan, form, {
+    leverPlaces: ['Cañada, Alicante, Comunidad Valenciana, ESP', 'Canada'],
+    onUpload(state) {
+      state.resume.success = true;
+    },
+    refuseClick(selector, state) {
+      if (!refused && selector.startsWith('[id="location-')) {
+        refused = true;
+        state.menuOptions = [];
+        return 0;
+      }
+      return null;
+    },
+  });
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'review');
+  assert.equal(result.fields.find((r) => r.fieldKey === 'location').onScreen, 'Canada');
+  const refusedIdx = harness.log.findIndex((e) => e.op === 'click' && e.selector.startsWith('[id="location-'));
+  assert.ok(refusedIdx >= 0);
+  assert.ok(harness.log.slice(refusedIdx + 1).some((e) => e.op === 'search'));
+  assert.equal(harness.log.some((e) => e.op === 'submit'), false);
+});
+
+test('apply fill writes a private fill trace on review and on a stop', (t) => {
+  const { home, jobId, form } = setupGreenhouse(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const harness = createFakeBrowserHarness(home, plan, form);
+
+  const reviewRes = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(reviewRes.outcome, 'review');
+  assert.equal(harness.log.some((e) => e.op === 'submit'), false);
+
+  const tracePath = join(submissionDir(home, jobId), FILL_TRACE_FILE);
+  assert.equal(existsSync(tracePath), true);
+  assert.equal(statSync(tracePath).mode & 0o777, 0o600);
+  const reviewTrace = JSON.parse(readFileSync(tracePath, 'utf8'));
+  assert.equal(reviewTrace.outcome, 'review');
+  assert.equal(reviewTrace.kind, null);
+  assert.equal(reviewTrace.jobId, jobId);
+  assert.equal(reviewTrace.startedAt, NOW);
+  assert.deepEqual(reviewTrace.calls, harness.log.map((entry) => ({ call: entry.op, target: entry.selector ?? null })));
+
+  const stopSetup = setupGreenhouse(t);
+  const stopPlan = prepareApply(stopSetup.home, stopSetup.jobId, { now: NOW, timeZone: TZ });
+  const stopHarness = createFakeBrowserHarness(stopSetup.home, stopPlan, stopSetup.form, {
+    refuseClick(selector) {
+      return selector.startsWith('[id="react-select-question_1005-option-') ? 2 : null;
+    },
+  });
+
+  const stopRes = fillApply(stopSetup.home, stopSetup.jobId, { browserFactory: stopHarness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(stopRes.outcome, 'stopped');
+  assert.equal(stopHarness.log.some((e) => e.op === 'submit'), false);
+
+  const stopTracePath = join(submissionDir(stopSetup.home, stopSetup.jobId), FILL_TRACE_FILE);
+  assert.equal(existsSync(stopTracePath), true);
+  assert.equal(statSync(stopTracePath).mode & 0o777, 0o600);
+  const stopTrace = JSON.parse(readFileSync(stopTracePath, 'utf8'));
+  assert.equal(stopTrace.outcome, 'stopped');
+  assert.equal(stopTrace.kind, 'refused');
+});
+
+test('a failing fill trace never changes the fill result', (t) => {
+  const { home, jobId, form } = setupGreenhouse(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const harness = createFakeBrowserHarness(home, plan, form, {
+    trace() {
+      throw new Error('trace boom');
+    },
+  });
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'review');
+  assert.equal(existsSync(join(submissionDir(home, jobId), FILL_TRACE_FILE)), false);
+  assert.equal(harness.log.some((e) => e.op === 'submit'), false);
+});
+
+test('apply fill writes an error trace when the window cannot open', (t) => {
+  const { home, jobId, form } = setupGreenhouse(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const harness = createFakeBrowserHarness(home, plan, form, {
+    onOpen() {
+      throw new Error('launch failed');
+    },
+  });
+
+  assert.throws(
+    () => fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS }),
+    (err) => err instanceof Error && err.message === 'launch failed',
+  );
+  const tracePath = join(submissionDir(home, jobId), FILL_TRACE_FILE);
+  assert.equal(existsSync(tracePath), true);
+  const trace = JSON.parse(readFileSync(tracePath, 'utf8'));
+  assert.equal(trace.outcome, 'error');
+  assert.equal(trace.kind, 'Error');
+  assert.equal(harness.log.some((e) => e.op === 'submit'), false);
+});
+
+test('an Ashby autocomplete suggestion that vanished before the click is refilled and picked', (t) => {
+  const { home, jobId } = setupAshbyFill(t);
+  let refused = false;
+  const harness = createAshbyFillHarness(home, ashbyFillEntries(), {
+    refuseClick(selector, state) {
+      if (!refused && selector === '[id=":r3:"]') {
+        refused = true;
+        state.menuOptions = [];
+        return 0;
+      }
+      return null;
+    },
+  });
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'review');
+  assert.equal(result.fields.find((r) => r.fieldKey === '_systemfield_location').onScreen, 'London, Greater London, England, United Kingdom');
+  const refusedIdx = harness.log.findIndex((e) => e.op === 'click' && e.selector === '[id=":r3:"]');
+  assert.ok(refusedIdx >= 0);
+  assert.ok(harness.log.slice(refusedIdx + 1).some((e) => e.op === 'fill' && e.selector === '[data-field-path="_systemfield_location"] input[role="combobox"]'));
+  assert.equal(harness.log.some((e) => e.op === 'submit'), false);
 });

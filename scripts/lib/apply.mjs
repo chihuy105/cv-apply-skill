@@ -22,6 +22,7 @@ export const SAME_COMPANY_DAYS = 30;
 export const UNATTENDED_MATCH_PERCENT = 75;
 export const MAX_REVIEW_NOTES = 500;
 export const AUTO_REVIEW_FILE = 'auto-review.json';
+export const FILL_TRACE_FILE = 'fill-trace.json';
 export const MAX_PDF_BYTES = 10 * 1024 * 1024;
 export const ATS_SOURCES = ['greenhouse', 'lever', 'ashby'];
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -60,7 +61,7 @@ export function submissionFolder(jobId) {
   return `${SUBMISSIONS_DIR}/${id.replace(':', '_')}`;
 }
 
-function writePrivateJson(path, value) {
+export function writePrivateJson(path, value) {
   const dir = dirname(path);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   chmodSync(dir, 0o700);

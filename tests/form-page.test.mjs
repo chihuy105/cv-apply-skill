@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
-import { FORM_PROFILE_DIR, FORM_UPLOAD_DIR, READ_SCRIPT, createFormBrowser, guardScript } from '../scripts/lib/form-browser.mjs';
+import { FORM_PROFILE_DIR, FORM_UPLOAD_DIR, MAX_TRACE_CALLS, READ_SCRIPT, createFormBrowser, guardScript } from '../scripts/lib/form-browser.mjs';
 import {
   FormStop,
   SENSITIVE_TEXT,
@@ -1788,4 +1788,138 @@ process.stdout.write(JSON.stringify({ success: true, data: { ok: true } }) + '\\
     () => browser.fill('[id="_systemfield_name"]', 'Ada'),
     (err) => err instanceof FormStop && err.kind === 'refused',
   );
+});
+
+test('createFormBrowser keeps a redacted trace of its browser calls and marks a vanished target with targetCount 0', (t) => {
+  const tmp = makeTmp(t);
+  const home = join(tmp, 'home');
+  mkdirSync(join(home, 'pdfs'), { recursive: true });
+  const pdfPath = join(home, 'pdfs', 'ada.pdf');
+  const pdfBytes = Buffer.from('%PDF-1.4\nfake-cv\n');
+  writeFileSync(pdfPath, pdfBytes);
+  const pdfSha = createHash('sha256').update(pdfBytes).digest('hex');
+
+  const binPath = join(tmp, 'fake-agent-browser');
+  const statePath = join(tmp, 'state.json');
+
+  const fakeScript = `#!/usr/bin/env node
+import { existsSync, readFileSync } from 'node:fs';
+const argv = process.argv.slice(2);
+const state = existsSync(${JSON.stringify(statePath)}) ? JSON.parse(readFileSync(${JSON.stringify(statePath)}, 'utf8')) : {};
+if (argv.includes('fill') && state.failFill) {
+  process.stdout.write(JSON.stringify({ success: false, error: 'fill failed typing Ada Secret Answer at https://job-boards.greenhouse.io/gitlab/jobs/1?token=abc123' }) + '\\n');
+  process.exit(1);
+}
+if (argv.includes('url')) {
+  process.stdout.write(JSON.stringify({ success: true, data: { url: state.url || 'https://job-boards.greenhouse.io/gitlab/jobs/8955474002' } }) + '\\n');
+  process.exit(0);
+}
+if (argv.includes('eval')) {
+  process.stdout.write(JSON.stringify({ success: true, data: { result: JSON.stringify(state.guard || { count: 1, tag: 'input', type: 'text' }) } }) + '\\n');
+  process.exit(0);
+}
+process.stdout.write(JSON.stringify({ success: true, data: { ok: true } }) + '\\n');
+`;
+  writeFileSync(binPath, fakeScript, { mode: 0o755 });
+  chmodSync(binPath, 0o755);
+
+  let tick = 1000;
+  const clock = () => {
+    const current = tick;
+    tick += 10;
+    return current;
+  };
+
+  const page = formPage({ source: 'greenhouse', sourceId: '8955474002', board: 'gitlab' });
+  const browser = createFormBrowser({
+    bin: binPath,
+    home,
+    page,
+    pdf: { file: 'pdfs/ada.pdf', name: 'Ada_Lovelace_CV.pdf', sha256: pdfSha },
+    clock,
+  });
+
+  browser.open();
+  browser.fill('[id="first_name"]', 'Ada Secret Answer');
+  writeFileSync(statePath, JSON.stringify({ guard: { count: 1, tag: 'input', type: 'file' } }));
+  browser.upload('[id="resume"]');
+  browser.screenshot(join(home, 'submissions', 'shot.png'));
+  browser.read();
+
+  writeFileSync(statePath, JSON.stringify({ guard: { count: 0 } }));
+  assert.throws(
+    () => browser.click('[id="react-select-x-option-0"]'),
+    (err) => err instanceof FormStop && err.kind === 'refused' && err.details?.targetCount === 0,
+  );
+
+  writeFileSync(statePath, JSON.stringify({ guard: { count: 2 } }));
+  assert.throws(
+    () => browser.click('[id="react-select-x-option-0"]'),
+    (err) => err instanceof FormStop && err.kind === 'refused' && err.details?.targetCount === 2,
+  );
+
+  writeFileSync(statePath, JSON.stringify({ failFill: true, guard: { count: 1, tag: 'input', type: 'text' } }));
+  assert.throws(
+    () => browser.fill('[id="first_name"]', 'Ada Secret Answer'),
+  );
+
+  const trace = browser.trace();
+  const serialized = JSON.stringify(trace);
+  assert.equal(serialized.includes('Ada Secret Answer'), false);
+  assert.equal(serialized.includes('token=abc123'), false);
+  assert.equal(serialized.includes('Ada_Lovelace_CV'), false);
+  assert.equal(serialized.includes(home), false);
+  assert.equal(serialized.includes('shot.png'), false);
+
+  assert.ok(trace.calls.some((entry) => entry.call === 'guard' && entry.guard?.count === 0 && typeof entry.refused === 'string'));
+  const readEntry = trace.calls.find((entry) => entry.call === 'read');
+  assert.ok(readEntry);
+  assert.equal(typeof readEntry.read?.controls, 'number');
+  assert.equal(typeof readEntry.read?.alerts, 'number');
+  assert.equal(typeof readEntry.read?.menuOptionCount, 'number');
+  assert.ok(Array.isArray(readEntry.read?.menuOptions));
+
+  const fillEntry = trace.calls.find((entry) => entry.call === 'fill' && !entry.error);
+  assert.deepEqual(fillEntry?.target, '[id="first_name"]');
+  assert.equal('text' in fillEntry, false);
+
+  const errorEntry = trace.calls.find((entry) => typeof entry.error === 'string');
+  assert.ok(errorEntry);
+  assert.ok(errorEntry.error.includes('<redacted>'));
+  assert.ok(errorEntry.error.includes('https://job-boards.greenhouse.io/gitlab/jobs/1'));
+  assert.equal(errorEntry.error.includes('?token'), false);
+
+  for (const entry of trace.calls) {
+    assert.equal(typeof entry.at, 'number');
+    assert.equal(typeof entry.ms, 'number');
+  }
+});
+
+test('createFormBrowser keeps only the newest MAX_TRACE_CALLS calls', (t) => {
+  const tmp = makeTmp(t);
+  const home = join(tmp, 'home');
+  mkdirSync(home, { recursive: true });
+  let tick = 1000;
+  const clock = () => {
+    const current = tick;
+    tick += 10;
+    return current;
+  };
+  const page = formPage({ source: 'greenhouse', sourceId: '8955474002', board: 'gitlab' });
+  const browser = createFormBrowser({
+    home,
+    page,
+    clock,
+    spawn: () => ({ status: 0, stdout: JSON.stringify({ success: true, data: { ok: true } }) + '\n', stderr: '' }),
+  });
+
+  for (let i = 0; i < MAX_TRACE_CALLS + 5; i += 1) {
+    browser.wait(1);
+  }
+
+  const trace = browser.trace();
+  assert.equal(trace.dropped, 5);
+  assert.equal(trace.truncated, true);
+  assert.equal(trace.calls.length, MAX_TRACE_CALLS);
+  assert.ok(trace.calls[0].at > 0);
 });

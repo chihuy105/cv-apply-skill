@@ -320,16 +320,44 @@ export function stagePdf(dir, name, bytes) {
 
 const COVERED = / is covered by (<[^>]*>)/;
 
+export const MAX_TRACE_CALLS = 2000;
+const TARGET_CALLS = new Set(['fill', 'click', 'check', 'uncheck', 'select', 'focus', 'upload']);
+
+function pageOf(value) {
+  try {
+    const parsed = new URL(String(value));
+    return `${parsed.origin}${parsed.pathname}`.slice(0, 300);
+  } catch {
+    return '';
+  }
+}
+
+function scrub(message, secrets) {
+  let text = String(message ?? '');
+  for (const secret of secrets) {
+    if (typeof secret === 'string' && secret.length > 0) text = text.split(secret).join('<redacted>');
+  }
+  return text.replace(/(https?:\/\/[^\s?#"'<>]*)[?#][^\s"'<>]*/g, '$1').slice(0, 300);
+}
+
+function traceEntryOf(name, args) {
+  if (TARGET_CALLS.has(name)) return { call: name, target: String(args[1] ?? '').slice(0, 300) };
+  if (name === 'press') return { call: name, key: String(args[1] ?? '').slice(0, 40) };
+  if (name === 'wait') return { call: name, waitMs: Number(args[1]) };
+  if (name === 'open') return { call: name, url: pageOf(args[1]) };
+  return { call: name };
+}
+
 function coveredStop(err) {
   const match = err instanceof BrowserError ? COVERED.exec(err.message) : null;
   if (!match) return null;
   return new FormStop('covered', "Something on the job's page covers a part of the form cv-apply needs to use, even after cv-apply moved it to the middle of the window.", { pageText: cleanText(match[1]).slice(0, 120) });
 }
 
-export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = null, timeouts = {}, spawn, afterSubmit = false, session = browserSessions(home).form, headed = true }) {
+export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = null, timeouts = {}, spawn, afterSubmit = false, session = browserSessions(home).form, headed = true, clock = Date.now }) {
   const profileDir = join(home, FORM_PROFILE_DIR);
   const uploadDir = join(home, FORM_UPLOAD_DIR);
-  const { call, limits } = createAgentBrowserCall({
+  const { call: rawCall, limits } = createAgentBrowserCall({
     bin,
     session,
     profileDir,
@@ -337,6 +365,31 @@ export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = nul
     timeouts,
     ...(spawn ? { spawn } : {}),
   });
+
+  const started = clock();
+  const calls = [];
+  let dropped = 0;
+  let last = null;
+
+  function call(name, args, options) {
+    const at = clock();
+    const entry = { at: at - started, ...traceEntryOf(name, args) };
+    calls.push(entry);
+    if (calls.length > MAX_TRACE_CALLS) {
+      calls.shift();
+      dropped += 1;
+    }
+    last = entry;
+    try {
+      const data = rawCall(name, args, options);
+      entry.ms = clock() - at;
+      return data;
+    } catch (err) {
+      entry.ms = clock() - at;
+      entry.error = scrub(err?.message ?? err, [...args.slice(2), ...(name === 'screenshot' ? [args[1]] : []), home]);
+      throw err;
+    }
+  }
 
   let submitted = afterSubmit === true;
   let clicked = false;
@@ -358,10 +411,26 @@ export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = nul
     try {
       info = JSON.parse(readString(call('eval', ['eval', '--stdin'], { input: guardScript(selector, { reveal }), timeout: limits.eval }), 'result'));
     } catch {
+      if (last) last.call = 'guard';
       throw new FormStop('error', 'cv-apply could not inspect the target element.');
     }
+    const entry = last;
+    const count = Number.isInteger(info?.count) ? info.count : null;
+    entry.call = 'guard';
+    entry.guard = {
+      action,
+      target: String(selector).slice(0, 300),
+      count,
+      tag: typeof info?.tag === 'string' ? info.tag.slice(0, 40) : '',
+      role: typeof info?.role === 'string' ? info.role.slice(0, 40) : '',
+      visible: info?.visible === true,
+      moved: info?.moved === true,
+    };
     const verdict = guardVerdict(info, action, { text });
-    if (verdict !== null) throw new FormStop('refused', verdict);
+    if (verdict !== null) {
+      entry.refused = verdict.slice(0, 300);
+      throw new FormStop('refused', verdict, { targetCount: count });
+    }
   }
 
   function act(name, args) {
@@ -395,16 +464,30 @@ export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = nul
       call('open', ['open', page.url], { timeout: limits.open });
     },
     url() {
-      return readString(call('get url', ['get', 'url']), 'url');
+      const url = readString(call('get url', ['get', 'url']), 'url');
+      if (last) last.url = pageOf(url);
+      return url;
     },
     read() {
       let parsed;
       try {
         parsed = JSON.parse(readString(call('eval', ['eval', '--stdin'], { input: READ_SCRIPT, timeout: limits.eval }), 'result'));
       } catch {
+        if (last) last.call = 'read';
         throw new FormStop('error', 'cv-apply could not read the form page.');
       }
-      return validateSnapshot(parsed);
+      const entry = last;
+      const snapshot = validateSnapshot(parsed);
+      entry.call = 'read';
+      entry.read = {
+        url: pageOf(snapshot.url),
+        controls: snapshot.controls.length,
+        fieldEntries: snapshot.fieldEntries.length,
+        alerts: snapshot.alerts.length,
+        menuOptionCount: snapshot.menuOptions.length,
+        menuOptions: snapshot.menuOptions.slice(0, 20).map((option) => option.id),
+      };
+      return snapshot;
     },
     fill(selector, text) {
       assertWritable('fill');
@@ -478,6 +561,9 @@ export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = nul
     },
     wasClicked() {
       return clicked;
+    },
+    trace() {
+      return { truncated: dropped > 0, dropped, calls: structuredClone(calls) };
     },
     screenshot(path) {
       checkHost();

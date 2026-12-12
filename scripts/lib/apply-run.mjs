@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { abortApply, addHold, beginSubmit, completeSubmit, evaluateGates, issueToken, parseAutoReview, recordApplyStop, removePending, submissionDir, submissionFolder } from './apply.mjs';
+import { FILL_TRACE_FILE, abortApply, addHold, beginSubmit, completeSubmit, evaluateGates, issueToken, parseAutoReview, recordApplyStop, removePending, submissionDir, submissionFolder, writePrivateJson } from './apply.mjs';
 import { systemTimeZone } from './apply-limits.mjs';
 import { FetchError } from './ats.mjs';
 import { FORM_PROFILE_DIR, FORM_UPLOAD_DIR } from './form-browser.mjs';
@@ -284,6 +284,31 @@ function waitForMenuOption(browser, choose, limits) {
   return { snap, hits: choose(snap.menuOptions) };
 }
 
+const OPTION_CLICK_RETRIES = 2;
+
+function vanishedTarget(err) {
+  return err instanceof FormStop && err.kind === 'refused' && err.details?.targetCount === 0;
+}
+
+function clickMenuOption(browser, hit, choose, reopen, limits) {
+  let target = hit;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      browser.click(`[id="${cssAttr(target.id)}"]`);
+      return;
+    } catch (err) {
+      if (!vanishedTarget(err) || attempt >= OPTION_CLICK_RETRIES) throw err;
+      let found = waitForMenuOption(browser, choose, limits);
+      if (found.hits.length !== 1 || !found.hits[0].id) {
+        reopen(found.snap.menuOptions.length === 0);
+        found = waitForMenuOption(browser, choose, limits);
+      }
+      if (found.hits.length !== 1 || !found.hits[0].id) throw err;
+      target = found.hits[0];
+    }
+  }
+}
+
 function suggestionsShown(browser, wanted, enter, limits, snap) {
   const head = wanted.split(',')[0].trim();
   if (snap.menuOptions.length > 0 || !head || head === wanted) return snap.menuOptions;
@@ -298,16 +323,20 @@ function suggestionsShown(browser, wanted, enter, limits, snap) {
   return next.menuOptions;
 }
 
-function pickSuggestion(browser, field, selector, limits) {
+function pickSuggestion(browser, field, selector, limits, { clickToOpen = false } = {}) {
   const wanted = cleanText(String(field.value));
   const enter = (text) => browser.fill(selector, text);
   enter(String(field.value));
-  const { snap, hits } = waitForMenuOption(browser, exactOptions(wanted), limits);
+  const choose = exactOptions(wanted);
+  const { snap, hits } = waitForMenuOption(browser, choose, limits);
   if (hits.length !== 1 || !hits[0].id) {
     const shown = suggestionsShown(browser, wanted, enter, limits, snap);
     throw new FormStop('mismatch', `"${field.label}" has no single suggestion that matches "${wanted}"; set the applicant location to one of the suggestions the site shows.`, { pageText: shown.slice(0, 5).map((option) => option.text).join(' | ').slice(0, 300) });
   }
-  browser.click(`[id="${cssAttr(hits[0].id)}"]`);
+  clickMenuOption(browser, hits[0], choose, (closed) => {
+    if (closed && clickToOpen) browser.click(selector);
+    enter(String(field.value));
+  }, limits);
 }
 
 function pickLeverPlace(browser, field, selector, limits) {
@@ -321,7 +350,7 @@ function pickLeverPlace(browser, field, selector, limits) {
     browser.search(selector, text);
     const { snap, hits } = waitForMenuOption(browser, choose, limits);
     if (hits.length === 1) {
-      browser.click(`[id="${cssAttr(hits[0].id)}"]`);
+      clickMenuOption(browser, hits[0], choose, () => browser.search(selector, text), limits);
       return;
     }
     if (snap.menuOptions.length > 0) shown = snap.menuOptions;
@@ -411,7 +440,7 @@ function applyField(browser, field, read, controls, ctx, snapshot, limits) {
   if (source === 'greenhouse' && key === 'location' && firstControl.combobox) {
     const comboSel = `[id="${cssAttr(firstControl.id)}"]`;
     browser.click(comboSel);
-    pickSuggestion(browser, field, comboSel, limits);
+    pickSuggestion(browser, field, comboSel, limits, { clickToOpen: true });
     return;
   }
 
@@ -448,11 +477,15 @@ function applyField(browser, field, read, controls, ctx, snapshot, limits) {
       if (current.includes(label)) continue;
       browser.click(sel);
       browser.fill(sel, label);
-      const { snap, hits } = waitForMenuOption(browser, exactOptions(label), limits);
+      const choose = exactOptions(label);
+      const { snap, hits } = waitForMenuOption(browser, choose, limits);
       if (hits.length !== 1 || !hits[0].id) {
         throw new FormStop('mismatch', `"${field.label}" has no option "${label}" on screen.`, { pageText: snap.menuOptions.slice(0, 5).map((option) => option.text).join(' | ').slice(0, 300) });
       }
-      browser.click(`[id="${cssAttr(hits[0].id)}"]`);
+      clickMenuOption(browser, hits[0], choose, (closed) => {
+        if (closed) browser.click(sel);
+        browser.fill(sel, label);
+      }, limits);
     }
     return;
   }
@@ -1225,6 +1258,23 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
   }
 }
 
+function saveFillTrace(home, id, browser, startedAt, result, failure) {
+  if (!browser || typeof browser.trace !== 'function') return;
+  try {
+    const { calls, truncated, dropped } = browser.trace();
+    writePrivateJson(join(submissionDir(home, id), FILL_TRACE_FILE), {
+      jobId: id,
+      startedAt,
+      outcome: result ? result.outcome : 'error',
+      kind: result ? result.kind ?? null : failure?.name ?? 'Error',
+      truncated,
+      dropped,
+      calls,
+    });
+  } catch {
+  }
+}
+
 export function fillApply(home, jobId, options = {}) {
   const {
     browserFactory,
@@ -1240,44 +1290,55 @@ export function fillApply(home, jobId, options = {}) {
     return fillLinkedIn(home, id, ctx, { browserFactory: linkedinBrowserFactory, limits, now, timeZone, random });
   }
 
+  rmSync(join(submissionDir(home, id), FILL_TRACE_FILE), { force: true });
   let browser;
+  let outcome = null;
+  let failure = null;
   try {
-    browser = browserFactory({ home, page: ctx.page, pdf: ctx.plan.pdf });
-    browser.resetProfile();
-    browser.open();
-  } catch (err) {
-    if (browser) {
-      browser.close();
-      browser.removeProfile();
+    try {
+      browser = browserFactory({ home, page: ctx.page, pdf: ctx.plan.pdf });
+      browser.resetProfile();
+      browser.open();
+    } catch (err) {
+      if (browser) {
+        browser.close();
+        browser.removeProfile();
+      }
+      abortApply(home, id, { now });
+      throw err;
     }
-    abortApply(home, id, { now });
-    throw err;
-  }
 
-  try {
-    const ready = waitForForm(browser, ctx.page, limits);
-    if (ready.stop) throwStop(ready.stop);
+    try {
+      const ready = waitForForm(browser, ctx.page, limits);
+      if (ready.stop) throwStop(ready.stop);
 
-    if (ctx.page.source === 'ashby') {
-      fillPasses(browser, ctx, limits, random);
-      settleAndRefill(browser, ctx, limits, random);
-      checkFilled(home, id, browser, browser.read(), ctx, { resumePending: true });
+      if (ctx.page.source === 'ashby') {
+        fillPasses(browser, ctx, limits, random);
+        settleAndRefill(browser, ctx, limits, random);
+        checkFilled(home, id, browser, browser.read(), ctx, { resumePending: true });
+        browser.checkSubmit();
+        uploadResume(browser, ctx, limits);
+        settleAndRefill(browser, ctx, limits, random);
+      } else {
+        uploadResume(browser, ctx, limits);
+        fillPasses(browser, ctx, limits, random);
+        if (ctx.page.source === 'lever') settleAndRefill(browser, ctx, limits, random);
+      }
+
+      const snapshot = browser.read();
+      const result = checkFilled(home, id, browser, snapshot, ctx);
       browser.checkSubmit();
-      uploadResume(browser, ctx, limits);
-      settleAndRefill(browser, ctx, limits, random);
-    } else {
-      uploadResume(browser, ctx, limits);
-      fillPasses(browser, ctx, limits, random);
-      if (ctx.page.source === 'lever') settleAndRefill(browser, ctx, limits, random);
+      browser.screenshot(join(submissionDir(home, id), 'review.png'));
+      outcome = reviewWithToken(home, ctx, result, snapshot, 'fill', now);
+    } catch (err) {
+      outcome = handleStop(err, { browser, home, id, now, mode: ctx.plan.mode });
     }
-
-    const snapshot = browser.read();
-    const result = checkFilled(home, id, browser, snapshot, ctx);
-    browser.checkSubmit();
-    browser.screenshot(join(submissionDir(home, id), 'review.png'));
-    return reviewWithToken(home, ctx, result, snapshot, 'fill', now);
+    return outcome;
   } catch (err) {
-    return handleStop(err, { browser, home, id, now, mode: ctx.plan.mode });
+    failure = err;
+    throw err;
+  } finally {
+    saveFillTrace(home, id, browser, now, outcome, failure);
   }
 }
 
