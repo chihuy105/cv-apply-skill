@@ -23,7 +23,7 @@ const RULES = [
   { category: 'relocation', scopes: ['never'], sensitive: false, phrases: [], stems: ['relocat'] },
   { category: 'work-authorisation', scopes: ['region', 'never'], sensitive: true, phrases: ['right to work', 'work permit', 'permanent resident', 'green card', 'visa', 'legally'], stems: ['authori', 'sponsor', 'citizen', 'nationalit', 'immigra'] },
   { category: 'salary', scopes: ['currency', 'never'], sensitive: true, phrases: ['pay expectation', 'pay expectations', 'expected pay', 'pay range'], stems: ['salar', 'compensat', 'remunerat'] },
-  { category: 'eeo', scopes: ['never', 'global'], sensitive: true, phrases: ['gender', 'race', 'age', 'hispanic', 'latino', 'latina', 'latinx', 'sexual orientation', 'transgender', 'pronoun', 'pronouns'], stems: ['ethnic', 'veteran', 'disab'] },
+  { category: 'eeo', scopes: ['never', 'global'], sensitive: true, phrases: ['gender', 'race', 'age', 'hispanic', 'latino', 'latina', 'latinx', 'sexual orientation', 'transgender', 'pronoun', 'pronouns', 'lgbt', 'lgbtq', 'lgbtqia'], stems: ['ethnic', 'veteran', 'disab'] },
   { category: 'notice', scopes: ['global', 'never'], sensitive: true, phrases: ['notice period', 'weeks notice', 'week notice', 'days notice', 'day notice', 'months notice', 'month notice'], stems: [] },
   { category: 'years', scopes: ['global', 'never'], sensitive: false, phrases: ['how many years', 'years of experience', 'years experience', 'years of professional experience'], stems: [] },
   { category: 'link', scopes: ['global', 'never'], sensitive: false, phrases: ['linkedin', 'github', 'portfolio', 'website', 'personal site', 'twitter', 'url'], stems: [] },
@@ -365,6 +365,7 @@ export function resolveField({ bank, field, job, jobs = {} }) {
     scopes: classified.scopes,
     sensitive: classified.sensitive,
     draftable: classified.draftable,
+    block: field.block ?? null,
   };
   const ask = (reason) => ({ ...question, answer: classified.draftable ? { state: 'ask', reason, draftCandidates: draftCandidates({ bank, field, jobId: job.id, jobs }) } : { state: 'ask', reason } });
   const entry = bank.find((item) => item.id === field.questionId);

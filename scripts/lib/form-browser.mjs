@@ -5,8 +5,8 @@ import { BrowserError, createAgentBrowserCall, readString } from './discover.mjs
 import { FormStop, guardVerdict, validateSnapshot } from './form-page.mjs';
 import { cleanText } from './jobs.mjs';
 import { isSafePdfName } from './local-cv.mjs';
+import { browserSessions } from './store.mjs';
 
-export const FORM_SESSION = 'cv-apply-form';
 export const FORM_PROFILE_DIR = 'form-profile';
 export const FORM_UPLOAD_DIR = 'form-upload';
 
@@ -38,6 +38,11 @@ export const READ_SCRIPT = String.raw`(() => {
     if (!parts.length && element.getAttribute('aria-label')) parts.push(element.getAttribute('aria-label'));
     return clip(parts.join(' '), 2000);
   };
+  const groupLabelOf = (element) => {
+    const fieldset = element.closest('fieldset');
+    const legend = fieldset ? Array.from(fieldset.children).find((child) => child.tagName === 'LEGEND') : null;
+    return legend ? clip(legend.innerText, 2000) : '';
+  };
   const isCombo = (element) => element.tagName === 'INPUT' && (element.getAttribute('role') === 'combobox' || /(^|\s)select__input(\s|$)/.test(element.className || ''));
   const anchor = document.querySelector('#first_name') || document.querySelector('input[name="email"]');
   const ashbyEmail = document.getElementById('_systemfield_email');
@@ -67,6 +72,7 @@ export const READ_SCRIPT = String.raw`(() => {
         id: clip(element.id, 300),
         name: clip(element.getAttribute('name'), 300),
         label: labelOf(element),
+        groupLabel: groupLabelOf(element),
         autocomplete: clip(element.getAttribute('autocomplete'), 60),
         required: element.required === true || element.getAttribute('aria-required') === 'true',
         visible: shown(element),
@@ -289,7 +295,7 @@ function coveredStop(err) {
   return new FormStop('covered', "Something on the job's page covers a part of the form cv-apply needs to use, even after cv-apply moved it to the middle of the window.", { pageText: cleanText(match[1]).slice(0, 120) });
 }
 
-export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = null, timeouts = {}, spawn, afterSubmit = false, session = FORM_SESSION, headed = true }) {
+export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = null, timeouts = {}, spawn, afterSubmit = false, session = browserSessions(home).form, headed = true }) {
   const profileDir = join(home, FORM_PROFILE_DIR);
   const uploadDir = join(home, FORM_UPLOAD_DIR);
   const { call, limits } = createAgentBrowserCall({

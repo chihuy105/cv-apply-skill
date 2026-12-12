@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { DISCOVER_LOCK_DIR, UserError, assertNoApplyLock, discoverLockLive, readDocument, updateDocument, withLock } from './store.mjs';
+import { DISCOVER_LOCK_DIR, UserError, assertNoApplyLock, browserSessions, discoverLockLive, readDocument, updateDocument, withLock } from './store.mjs';
 import { MIN_AGENT_BROWSER, compareVersions, linkedinDetailLimit, listBoards, listSources } from './settings.mjs';
 import { classifyLinkedInPage, hasSessionCookie } from './linkedin-guard.mjs';
 import { MAX_PAGES, PAGE_SIZE, buildSearchUrls } from './search-url.mjs';
@@ -21,6 +21,7 @@ export const DELAY_SPREAD_MS = 4000;
 export const DISCOVER_SOURCES = ['linkedin', 'greenhouse', 'lever', 'ashby', 'itviec', 'topdev'];
 export const RUN_ID = /^\d{8}T\d{6}Z(?:-\d{1,2})?$/;
 const NO_SESSION = /no (?:active |running )?(?:browser|session)|not running|not open|no such session|session not found/i;
+const PROFILE_IN_USE = /SingletonLock|ProcessSingleton|profile (?:directory )?is (?:already )?in use/i;
 
 export const CARD_FINDER_SOURCE = String.raw`const jobLink = /\/jobs\/view\/(?:[^\/?"]*-)?(\d{6,})/;
   const idOf = (element) => {
@@ -85,6 +86,7 @@ export function readString(data, key) {
 }
 
 export function createAgentBrowserCall({ bin = 'agent-browser', session, profileDir, headed = false, quiet: quietSession = false, timeouts = {}, spawn = spawnSync }) {
+  if (typeof session !== 'string' || !session.trim()) throw new Error('An agent-browser session name is required.');
   const limits = { ...DEFAULT_TIMEOUTS, ...timeouts };
   const launch = ['--profile', profileDir, ...(headed ? ['--headed'] : []), '--no-webmcp'];
   function call(name, args, { input, timeout = limits.other, quiet = quietSession } = {}) {
@@ -100,6 +102,9 @@ export function createAgentBrowserCall({ bin = 'agent-browser', session, profile
       parsed = null;
     }
     if (result.status !== 0 || !parsed || typeof parsed !== 'object' || parsed.success === false) {
+      if (PROFILE_IN_USE.test(`${result.stdout ?? ''}\n${result.stderr ?? ''}`)) {
+        throw new BrowserError(`agent-browser ${name} failed: the browser profile folder ${profileDir} is already open in another agent-browser window, for example one an older cv-apply version left open under the session name cv-apply. Close that window (agent-browser --session cv-apply --profile "${profileDir}" close) and try again.`);
+      }
       const detail = quiet ? '' : parsed && typeof parsed.error === 'string' ? parsed.error : lastLine(result.stderr) || lastLine(result.stdout);
       const code = result.status !== 0 ? ` (exit ${result.status})` : '';
       throw new BrowserError(`agent-browser ${name} failed${code}${detail ? `: ${detail}` : ''}`);
@@ -604,7 +609,7 @@ export async function discover({
   return withRunLock(home, async () => {
     const summary = newRunSummary({ startedAt: clock().toISOString(), pages: pageCount, headed, profileIds: selected.map((profile) => profile.id), browser: 'agent-browser' });
     const runBrowser = wantLinkedIn || (activeVnSources.length > 0 && browserReady);
-    const browser = runBrowser ? browserFactory({ session: config.browser.session, profileDir: join(home, config.browser.profileDir), headed }) : null;
+    const browser = runBrowser ? browserFactory({ session: browserSessions(home).linkedin, profileDir: join(home, config.browser.profileDir), headed }) : null;
     const detailLimit = wantLinkedIn ? linkedinDetailLimit(config) : 0;
     summary.descriptions.jobPages.limit = detailLimit;
     let linkedinStatus = null;

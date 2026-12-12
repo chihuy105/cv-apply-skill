@@ -1,6 +1,6 @@
 import { chmodSync, closeSync, copyFileSync, existsSync, openSync, readSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { UserError } from './store.mjs';
+import { UserError, browserSessions } from './store.mjs';
 import { BOARD_NAME, BOARD_REGIONS, BOARD_SOURCES, SOURCES, VN_SOURCES } from './sources.mjs';
 import { APPLY_SOURCES, DAILY_CEILING, countLinkedinUtcDay, countLocalDay, effectiveCap, linkedinCeiling, localDateOf, normalizeLimits, submittedRecords, systemTimeZone, utcDateOf } from './apply-limits.mjs';
 
@@ -719,7 +719,7 @@ export function buildStatus({ home, config, profiles, agentBrowserVersion, brows
     connector: config.connector,
     agentBrowser,
     browser: {
-      session: config.browser.session,
+      session: browserSessions(home).linkedin,
       profileDir: join(home, config.browser.profileDir),
       profileDirExists: browserProfileExists,
       signedInAt: config.browser.signedInAt,

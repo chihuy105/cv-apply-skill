@@ -1,6 +1,7 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 
 export const SCHEMA_VERSION = 1;
 
@@ -26,6 +27,27 @@ export function resolveHome(env = process.env) {
   return join(homedir(), '.cv-apply');
 }
 
+function canonicalPath(path) {
+  const absolute = resolve(path);
+  const missing = [];
+  let current = absolute;
+  for (;;) {
+    try {
+      return join(realpathSync(current), ...missing);
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return absolute;
+      missing.unshift(basename(current));
+      current = parent;
+    }
+  }
+}
+
+export function browserSessions(home) {
+  const id = createHash('sha256').update(canonicalPath(home)).digest('hex').slice(0, 12);
+  return { linkedin: `cv-apply-${id}`, form: `cv-apply-form-${id}` };
+}
+
 export function defaultDocument(kind) {
   switch (kind) {
     case 'config':
@@ -36,7 +58,7 @@ export function defaultDocument(kind) {
         boards: [],
         sources: {},
         connector: { verifiedAt: null, cvCount: null },
-        browser: { session: 'cv-apply', profileDir: 'browser-profile', signedInAt: null, agentBrowserVersion: null },
+        browser: { profileDir: 'browser-profile', signedInAt: null, agentBrowserVersion: null },
         apply: { sources: {}, linkedinApplyRiskAcceptedAt: null, linkedinOff: null },
         applicant: null,
       };

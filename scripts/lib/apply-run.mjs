@@ -15,6 +15,8 @@ import {
   fieldSelector,
   formPage,
   isLeverPlace,
+  optionSelector,
+  optionText,
   pageStop,
   readAshbyField,
   readField,
@@ -353,18 +355,15 @@ function applyField(browser, field, read, controls, ctx, snapshot, limits) {
   const sel = fieldSelector(source, key);
   const opts = ctx.options.get(field.fieldKey) ?? ctx.options.get(key) ?? [];
   const firstControl = controls[0] ?? {};
+  const checkboxSel = (control) => (source !== 'greenhouse' && controls.length === 1 && field.kind === 'checkbox' && opts.length === 0 ? sel : optionSelector(source, key, control));
 
   if (field.value === null) {
     if (firstControl.combobox || firstControl.tag === 'select' || controls.some((control) => control.type === 'radio')) {
       throw new FormStop('mismatch', `"${field.label}" was filled in by the site, and cv-apply cannot clear it.`);
     }
     if (controls.some((control) => control.type === 'checkbox')) {
-      if (controls.length === 1 && field.kind === 'checkbox' && opts.length === 0) {
-        if (firstControl.checked) browser.uncheck(sel);
-      } else {
-        for (const control of controls) {
-          if (control.checked) browser.uncheck(fieldSelector(source, key, control.value));
-        }
+      for (const control of controls) {
+        if (control.checked) browser.uncheck(checkboxSel(control));
       }
       return;
     }
@@ -389,9 +388,9 @@ function applyField(browser, field, read, controls, ctx, snapshot, limits) {
     return;
   }
 
-  if (field.kind === 'checkbox' && !firstControl.combobox && firstControl.tag !== 'select' && controls.length === 1 && opts.length === 0) {
-    if (field.value === true && !firstControl.checked) browser.check(sel);
-    else if (field.value === false && firstControl.checked) browser.uncheck(sel);
+  if (field.kind === 'checkbox' && !firstControl.combobox && firstControl.tag !== 'select' && controls.length === 1 && (opts.length === 0 || source === 'greenhouse')) {
+    if (field.value === true && !firstControl.checked) browser.check(checkboxSel(firstControl));
+    else if (field.value === false && firstControl.checked) browser.uncheck(checkboxSel(firstControl));
     return;
   }
 
@@ -412,9 +411,9 @@ function applyField(browser, field, read, controls, ctx, snapshot, limits) {
       if (current.includes(label)) continue;
       browser.click(sel);
       browser.fill(sel, label);
-      const { hits } = waitForMenuOption(browser, exactOptions(label), limits);
+      const { snap, hits } = waitForMenuOption(browser, exactOptions(label), limits);
       if (hits.length !== 1 || !hits[0].id) {
-        throw new FormStop('mismatch', `"${field.label}" has no option "${label}" on screen.`);
+        throw new FormStop('mismatch', `"${field.label}" has no option "${label}" on screen.`, { pageText: snap.menuOptions.slice(0, 5).map((option) => option.text).join(' | ').slice(0, 300) });
       }
       browser.click(`[id="${cssAttr(hits[0].id)}"]`);
     }
@@ -439,11 +438,10 @@ function applyField(browser, field, read, controls, ctx, snapshot, limits) {
 
   if (controls.some((control) => control.type === 'checkbox')) {
     for (const control of controls) {
-      const want = wanted.includes(control.value);
+      const want = wanted.includes(optionText(source, control));
       if (control.checked !== want) {
-        const optionSel = fieldSelector(source, key, control.value);
-        if (want) browser.check(optionSel);
-        else browser.uncheck(optionSel);
+        if (want) browser.check(checkboxSel(control));
+        else browser.uncheck(checkboxSel(control));
       }
     }
     return;

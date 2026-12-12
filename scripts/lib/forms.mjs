@@ -23,6 +23,7 @@ const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const NUMERIC_ID = /^\d{1,20}$/;
 const GREENHOUSE_STANDARD = new Set(['first_name', 'last_name', 'preferred_name', 'email', 'phone', 'location', 'resume', 'resume_text', 'cover_letter', 'cover_letter_text']);
+const GREENHOUSE_DEMOGRAPHIC_CONSENT = 'gdpr_demographic_data_consent_given';
 const LEVER_STANDARD = [
   ['resume', 'Resume/CV', 'file'],
   ['name', 'Full name', 'text'],
@@ -231,6 +232,18 @@ function readGreenhouseQuestion(form, raw, block) {
   return skip(form, names[0], label, required, 'has an input type cv-apply does not read');
 }
 
+function readGreenhouseDemographic(form, raw) {
+  const question = objectOf(raw);
+  const label = textOf(question.label);
+  const required = question.required === true;
+  const id = typeof question.id === 'number' || typeof question.id === 'string' ? String(question.id) : '';
+  if (!NUMERIC_ID.test(id)) return skip(form, null, label, required, 'has no question id');
+  if (question.type !== 'multi_value_single_select' && question.type !== 'multi_value_multi_select') return skip(form, id, label, required, 'has an input type cv-apply does not read');
+  const list = optionList((Array.isArray(question.answer_options) ? question.answer_options : []).map((option) => objectOf(option).label));
+  if (list.reason) return skip(form, id, label, required, list.reason);
+  return addField(form, { fieldKey: id, label, description: '', required, kind: choiceKind(list.options, question.type === 'multi_value_multi_select'), multiline: false, options: list.options, block: 'eeoc' });
+}
+
 export function parseGreenhouseForm(text) {
   let doc;
   try {
@@ -250,8 +263,20 @@ export function parseGreenhouseForm(text) {
     }
   }
   const demographic = objectOf(doc.demographic_questions);
-  if (Array.isArray(demographic.questions) && demographic.questions.length > 0) {
-    skip(form, null, textOf(demographic.header) || 'Demographic questions', demographic.questions.some((question) => objectOf(question).required === true), 'demographic questions are known only on screen');
+  const demographicQuestions = Array.isArray(demographic.questions) ? demographic.questions : [];
+  for (const raw of demographicQuestions) readGreenhouseDemographic(form, raw);
+  const consentApplies = (Array.isArray(doc.data_compliance) ? doc.data_compliance : []).some((entry) => objectOf(entry).demographic_data_consent_applies === true);
+  if (demographicQuestions.length > 0 && consentApplies) {
+    addField(form, {
+      fieldKey: GREENHOUSE_DEMOGRAPHIC_CONSENT,
+      label: `By checking this box, I consent to ${textOf(doc.company_name) || 'the employer'} collecting, storing, and processing my responses to the demographic data surveys above.`,
+      description: '',
+      required: true,
+      kind: 'checkbox',
+      multiline: false,
+      options: [],
+      block: null,
+    });
   }
   return finishForm(form);
 }

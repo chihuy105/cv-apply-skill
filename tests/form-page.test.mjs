@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
-import { FORM_PROFILE_DIR, FORM_SESSION, FORM_UPLOAD_DIR, READ_SCRIPT, createFormBrowser, guardScript } from '../scripts/lib/form-browser.mjs';
+import { FORM_PROFILE_DIR, FORM_UPLOAD_DIR, READ_SCRIPT, createFormBrowser, guardScript } from '../scripts/lib/form-browser.mjs';
 import {
   FormStop,
   SENSITIVE_TEXT,
@@ -29,9 +29,9 @@ import {
   urlVerdict,
   validateSnapshot,
 } from '../scripts/lib/form-page.mjs';
-import { parseAshbyForm } from '../scripts/lib/forms.mjs';
+import { parseAshbyForm, parseGreenhouseForm } from '../scripts/lib/forms.mjs';
 import { questionIdFor } from '../scripts/lib/questions.mjs';
-import { UserError } from '../scripts/lib/store.mjs';
+import { UserError, browserSessions } from '../scripts/lib/store.mjs';
 
 const greenhouseFixture = readFileSync(new URL('./fixtures/greenhouse-form.html', import.meta.url), 'utf8');
 const leverFixture = readFileSync(new URL('./fixtures/lever-form.html', import.meta.url), 'utf8');
@@ -39,6 +39,7 @@ const ashbyFixture = readFileSync(new URL('./fixtures/ashby-form.html', import.m
 const greenhouseConfirmationFixture = readFileSync(new URL('./fixtures/greenhouse-confirmation.html', import.meta.url), 'utf8');
 const leverThanksFixture = readFileSync(new URL('./fixtures/lever-thanks.html', import.meta.url), 'utf8');
 const greenhouseLocationRead = JSON.parse(readFileSync(new URL('./fixtures/greenhouse-location-read.json', import.meta.url), 'utf8'));
+const greenhouseCheckboxRead = JSON.parse(readFileSync(new URL('./fixtures/greenhouse-checkbox-read.json', import.meta.url), 'utf8'));
 const probe = spawnSync('agent-browser', ['--version'], { encoding: 'utf8' });
 const hasAgentBrowser = !probe.error && probe.status === 0;
 const execFileAsync = promisify(execFile);
@@ -310,6 +311,76 @@ test('a saved Greenhouse page read maps the location field to its candidate-loca
   assert.equal(unplannedControls(snapshot, 'greenhouse', withoutLocation).some((entry) => entry.key === 'candidate-location'), true);
 });
 
+test('a saved Greenhouse page read maps a checkbox-list question to its checkboxes by name and label', () => {
+  const snapshot = validateSnapshot(structuredClone(greenhouseCheckboxRead));
+  const key = 'question_38697187002[]';
+  const labels = ['TikTok', 'Meta / Instagram / Facebook', 'WhatNot', 'YouTube', 'Other', 'None'];
+  const controls = controlsFor(snapshot, 'greenhouse', key);
+  assert.deepEqual(controls.map((control) => control.label), labels);
+  assert.equal(controls.every((control) => control.type === 'checkbox' && control.id.startsWith(`${key}_`)), true);
+
+  const field = { fieldKey: key, label: 'Do you have experience in the Creator Economy beyond Twitch?', kind: 'multi-choice', origin: 'question-bank', value: ['None'] };
+  const empty = readField(field, controls, { snapshot, options: labels, source: 'greenhouse' });
+  assert.deepEqual(empty, { present: true, onScreen: [] });
+  assert.match(compareField(field, empty), /shows \[\] but the plan says \["None"\]/);
+
+  const checked = validateSnapshot(structuredClone(greenhouseCheckboxRead));
+  checked.controls.find((control) => control.name === key && control.label === 'None').checked = true;
+  const read = readField(field, controlsFor(checked, 'greenhouse', key), { snapshot: checked, options: labels, source: 'greenhouse' });
+  assert.deepEqual(read, { present: true, onScreen: ['None'] });
+  assert.equal(compareField(field, read), null);
+
+  const group = (known) => unplannedControls(snapshot, 'greenhouse', known).filter((entry) => entry.key.startsWith('question_38697187002')).map(({ key: entryKey, kind, options, required, empty: isEmpty }) => ({ key: entryKey, kind, options, required, empty: isEmpty }));
+  assert.deepEqual(group(new Set([key])), []);
+  assert.deepEqual(group(new Set()), [{ key, kind: 'multi-choice', options: labels, required: true, empty: true }]);
+});
+
+test('an unplanned Greenhouse consent checkbox is grouped by name with no options and stays known by its id', () => {
+  const label = `By checking this box, I consent to ${'the collection of my answers '.repeat(10)}`.trim();
+  const snapshot = emptySnapshot({ controls: [{ tag: 'input', type: 'checkbox', id: 'gdpr_demographic_data_consent_given_1', name: 'gdpr_demographic_data_consent_given', label, required: true, visible: true, value: '1', checked: false }] });
+  const entries = unplannedControls(snapshot, 'greenhouse', new Set());
+  assert.deepEqual(entries.map(({ key, kind, options, required }) => ({ key, kind, options, required })), [{ key: 'gdpr_demographic_data_consent_given', kind: 'checkbox', options: [], required: true }]);
+  const revealed = revealedField(entries[0]);
+  assert.equal(revealed.fieldKey, 'gdpr_demographic_data_consent_given');
+  assert.equal(revealed.kind, 'checkbox');
+  assert.deepEqual(revealed.options, []);
+  assert.deepEqual(unplannedControls(snapshot, 'greenhouse', new Set(['gdpr_demographic_data_consent_given_1'])), []);
+  assert.deepEqual(unplannedControls(snapshot, 'greenhouse', new Set(['gdpr_demographic_data_consent_given'])), []);
+});
+
+const greenhouseDemographicRead = JSON.parse(readFileSync(new URL('./fixtures/greenhouse-demographic-read.json', import.meta.url), 'utf8'));
+const greenhouseDemographicApi = readFileSync(new URL('./fixtures/greenhouse-demographic.json', import.meta.url), 'utf8');
+
+test('a saved Discord page read has no required unplanned control once its demographic questions and consent checkbox are planned', () => {
+  const snapshot = validateSnapshot(structuredClone(greenhouseDemographicRead));
+  const form = parseGreenhouseForm(greenhouseDemographicApi);
+  const known = new Set([...form.standard, ...form.fields].flatMap((entry) => String(entry.fieldKey).split(',').map((key) => key.trim())));
+  assert.deepEqual(unplannedControls(snapshot, 'greenhouse', known).filter((entry) => entry.required), []);
+  for (const field of form.fields.filter((f) => f.block === 'eeoc')) {
+    const controls = controlsFor(snapshot, 'greenhouse', field.fieldKey);
+    assert.equal(controls.length, 1, field.fieldKey);
+    assert.equal(controls[0].combobox, true, field.fieldKey);
+  }
+  const consentControls = controlsFor(snapshot, 'greenhouse', 'gdpr_demographic_data_consent_given');
+  assert.deepEqual(consentControls.map((control) => control.id), ['gdpr_demographic_data_consent_given_1']);
+  const read = readField({ fieldKey: 'gdpr_demographic_data_consent_given', label: 'Consent', kind: 'checkbox', value: true }, consentControls, { snapshot, options: [], source: 'greenhouse' });
+  assert.deepEqual(read, { present: true, onScreen: false });
+});
+
+test('an unplanned Greenhouse checkbox list takes its question text from its legend, not its first option', () => {
+  const raw = structuredClone(greenhouseCheckboxRead);
+  for (const control of raw.controls) {
+    if (control.name === 'question_38697187002[]') control.groupLabel = 'Do you have experience in the Creator Economy beyond Twitch? *';
+  }
+  const snapshot = validateSnapshot(raw);
+  const entry = unplannedControls(snapshot, 'greenhouse', new Set()).find((item) => item.key === 'question_38697187002[]');
+  assert.equal(entry.label, 'Do you have experience in the Creator Economy beyond Twitch? *');
+  assert.equal(entry.required, true);
+  assert.equal(revealedField(entry).label, 'Do you have experience in the Creator Economy beyond Twitch?');
+  const single = emptySnapshot({ controls: [{ tag: 'input', type: 'checkbox', id: 'consent_1', name: 'consent', label: 'I agree', groupLabel: 'Consent section', required: true, visible: true, value: '1', checked: false }] });
+  assert.equal(unplannedControls(single, 'greenhouse', new Set())[0].label, 'I agree');
+});
+
 test('choosePlace picks the same-city Lever place only when one country remains', () => {
   const rows = (names) => names.map((text, i) => ({ id: `location-${i}`, text, selected: false }));
   assert.equal(choosePlace(rows(['Toronto, ON, CAN']), 'Toronto, Ontario, Canada')?.id, 'location-0');
@@ -528,7 +599,7 @@ process.stdout.write(JSON.stringify({ success: true, data: { ok: true } }) + '\\
   );
 
   const logs = readFileSync(logPath, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
-  const expectedPrefix = ['--session', FORM_SESSION, '--json', '--profile', profileDir, '--headed', '--no-webmcp'];
+  const expectedPrefix = ['--session', browserSessions(home).form, '--json', '--profile', profileDir, '--headed', '--no-webmcp'];
   for (const entry of logs) {
     assert.deepEqual(entry.argv.slice(0, expectedPrefix.length), expectedPrefix);
   }
@@ -840,7 +911,7 @@ process.stdout.write(JSON.stringify({ success: true, data: { ok: true } }) + '\\
 
   const page = formPage({ source: 'greenhouse', sourceId: '8955474002', board: 'gitlab' });
   const profileDir = join(home, FORM_PROFILE_DIR);
-  const expectedPrefix = ['--session', FORM_SESSION, '--json', '--profile', profileDir, '--headed', '--no-webmcp'];
+  const expectedPrefix = ['--session', browserSessions(home).form, '--json', '--profile', profileDir, '--headed', '--no-webmcp'];
   const browser = createFormBrowser({ bin: binPath, home, page });
 
   writeFileSync(statePath, JSON.stringify({
@@ -1143,6 +1214,36 @@ test('createFormBrowser picks a Lever place suggestion that survives the next fi
   const after = onScreen();
   assert.deepEqual(after, { present: true, onScreen: 'Toronto, ON, CAN', picked: true });
   assert.equal(compareField(field, after, { applicantLocation: field.value }), null);
+});
+
+test('two data folders open application forms in their own agent-browser windows', { skip: hasAgentBrowser ? false : 'agent-browser is not installed' }, (t) => {
+  const pageDir = mkdtempSync(join(tmpdir(), 'cv-apply-side-page-'));
+  const windows = ['a', 'b'].map((name) => {
+    const home = mkdtempSync(join(tmpdir(), `cv-apply-side-${name}-`));
+    const pagePath = join(pageDir, `apply-${name}.html`);
+    writeFileSync(pagePath, `<!doctype html><html><head><title>Form ${name}</title></head><body><form id="application-form"><input id="name" name="name"></form></body></html>`);
+    const url = pathToFileURL(pagePath).href;
+    const page = { source: 'lever', url, check: () => null, checkSubmitted: () => null, resumeSelector: '#resume', submitSelector: '#submit' };
+    return { home, url, browser: createFormBrowser({ home, page, headed: false }) };
+  });
+  t.after(() => {
+    for (const { home, browser } of windows) {
+      try {
+        browser.close();
+      } catch {
+      }
+      rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+    rmSync(pageDir, { recursive: true, force: true });
+  });
+  assert.notEqual(browserSessions(windows[0].home).form, browserSessions(windows[1].home).form);
+  for (const { browser } of windows) {
+    browser.resetProfile();
+    browser.open();
+  }
+  for (const { url, browser } of windows) {
+    assert.equal(browser.url(), url);
+  }
 });
 
 test('READ_SCRIPT reads saved Ashby form in real agent-browser and parseAshbyForm classifies every entry', { skip: hasAgentBrowser ? false : 'agent-browser is not installed' }, async (t) => {
@@ -1591,7 +1692,7 @@ process.stdout.write(JSON.stringify({ success: true, data: { ok: true } }) + '\\
   writeFileSync(binPath, fakeScript, { mode: 0o755 });
   chmodSync(binPath, 0o755);
 
-  const expectedPrefix = ['--session', FORM_SESSION, '--json', '--profile', join(home, FORM_PROFILE_DIR), '--headed', '--no-webmcp'];
+  const expectedPrefix = ['--session', browserSessions(home).form, '--json', '--profile', join(home, FORM_PROFILE_DIR), '--headed', '--no-webmcp'];
   const browser = createFormBrowser({ bin: binPath, home, page: ashbyPage });
 
   browser.checkSubmit();

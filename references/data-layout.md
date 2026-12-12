@@ -41,7 +41,7 @@ A change that breaks a format raises the version and ships a migration.
   "boards": [],
   "sources": {},
   "connector": { "verifiedAt": null, "cvCount": null },
-  "browser": { "session": "cv-apply", "profileDir": "browser-profile", "signedInAt": null, "agentBrowserVersion": null },
+  "browser": { "profileDir": "browser-profile", "signedInAt": null, "agentBrowserVersion": null },
   "apply": { "sources": {}, "linkedinApplyRiskAcceptedAt": null, "linkedinOff": null },
   "applicant": null
 }
@@ -53,7 +53,7 @@ A change that breaks a format raises the version and ships a migration.
 - `boards`: company job boards discovery reads after LinkedIn, each `{ "source": "greenhouse", "board": "acme", "company": "Acme", "addedAt": "<time>" }` with `source` one of `greenhouse`, `lever` or `ashby`; `board` is the company part of the board's link, in lower case for Greenhouse and Ashby and as the link writes it for Lever, whose board names are case-sensitive; `company` is the name the user gave, used on every job from that board. A Lever board on `jobs.eu.lever.co` also has `"region": "eu"`; no `region` means Lever's US job boards. At most 30. A file written before this field existed reads a missing `boards` as empty.
 - `sources`: opt-in Vietnamese job sources, with enabled entries such as `{ "itviec": { "enabledAt": "<time>" } }`; a missing key means that source is off.
 - `connector`: the last successful `list_cvs` call and how many CVs it returned.
-- `browser`: the agent-browser session name, the profile folder relative to the data folder, and when the session last passed the guard twice.
+- `browser`: the profile folder relative to the data folder, and when the session last passed the guard twice. The agent-browser session names are not stored: cv-apply derives them from the data folder's path (`cv-apply-<id>` for the LinkedIn, ITviec and TopDev window, `cv-apply-form-<id>` for application forms), so each data folder has its own windows, and `status` prints the first as `browser.session`. A `session` left in a file written by an older version is ignored.
 - `linkedinDetail`: `{ "perRun": <n> }`, written by `detail set`: how many new LinkedIn jobs' own pages one discovery run may open to save their descriptions (`discover` on the agent-browser path, `discover detail plan` on the Claude in Chrome path), 0 to 25; missing means 10, and a hand-edited number outside 0 to 25 is read as the nearer of the two.
 - `apply.sources`: job sites applying is on for, such as `{ "greenhouse": { "enabledAt": "<time>" } }`, set by `apply on` and removed by `apply off`; keys are `greenhouse`, `lever`, `ashby` and `linkedin`, a missing key means off, and every site is off by default.
 - `apply.linkedinApplyRiskAcceptedAt` and `apply.linkedinOff`: written by `apply on linkedin --accept-risk` and by a LinkedIn verification, restriction or automation warning (`{ "reason", "at" }`, which also switches LinkedIn off). cv-apply has no LinkedIn apply flow, and the skill never turns LinkedIn applying on.
@@ -292,6 +292,7 @@ Written only by `question answer`, `question forget` and the `question sync` com
 `apply questions` saves each job's application form as `forms/<source>_<sourceId>.json` (folder 0700, files 0600, at most 300 files, oldest removed first) with `source`, `formUrl` (the job's page), `readFrom` (the address actually read), `fetchedAt`, `fields` (questions the bank can answer, each with `questionId`, `fieldKey`, `label`, `description`, `required`, `kind`, `multiline`, `options` and `block`, plus `search: true` on a single-choice dropdown with 501 to 10,000 options, whose full list is kept here, left out of `apply questions` and `question list --job`, and searched with `question options`), `standard` (name, contact, CV and cover-letter fields, filled from the CV later) and `onScreenOnly` (questions it cannot list, each with a `reason`).
 A form is read only from Greenhouse's public job API (`boards-api.greenhouse.io`) or a Lever apply page (`jobs.lever.co`, `jobs.eu.lever.co`), over HTTPS, after checking robots.txt, following at most 3 redirects that stay on those sites; nothing is posted and no cookie is sent.
 Questions that appear only after an earlier answer are not in the saved form.
+Greenhouse's voluntary self-identification (demographic) questions are saved as diversity questions with their question number as `fieldKey`, and the consent checkbox Greenhouse shows under them as the required checkbox question `gdpr_demographic_data_consent_given`, worded with Greenhouse's standard text; `apply prepare` refuses a form saved before cv-apply read them until `apply questions` reads it again.
 
 ## pending.json
 
@@ -314,7 +315,7 @@ Written only by the CLI's apply commands; a missing file reads as empty.
 
 ## submissions/
 
-`apply prepare` writes `submissions/<source>_<sourceId>/plan.json` (folder 0700, files 0600): the job, the profile and CV, the `cv decide` result, the CV PDF (its file, name, page count and SHA-256), the confirmed applicant details, every field with its `value` and `origin` (`applicant`, `question-bank` with its `savedAt`, `ai-draft` for an AI-written answer from the question bank with its `savedAt`, `draftable` and the question's `description`, `cv-pdf` or `left-empty`), `missing`, `onScreenOnly`, `identityKeys`, every gate with its `reason`, `ready` and `mode` (`"assisted"`, or `"auto"` with `--unattended`, which also adds the `unattended` gate).
+`apply prepare` writes `submissions/<source>_<sourceId>/plan.json` (folder 0700, files 0600): the job, the profile and CV, the `cv decide` result, the CV PDF (its file, name, page count and SHA-256), the confirmed applicant details, every field with its `value` and `origin` (`applicant`, `question-bank` with its `savedAt`, `ai-draft` for an AI-written answer from the question bank with its `savedAt`, `draftable` and the question's `description`, `eeo-decline` for a required diversity (EEO) question with no saved answer that gets the form's own decline option such as "I don't wish to answer", `cv-pdf` or `left-empty`), `missing`, `onScreenOnly`, `identityKeys`, every gate with its `reason`, `ready` and `mode` (`"assisted"`, or `"auto"` with `--unattended`, which also adds the `unattended` gate).
 `apply fill` adds `review.png`; a recorded submit can add `confirmation.png` and `confirmation.txt` (at most 4,000 characters), and an unattended send adds `auto-review.json`, the reviewer's verdict.
 These files hold personal data (contact details and answers such as salary or visa) and are never uploaded.
 `apply forget <jobId>` deletes one folder; otherwise a folder is deleted 180 days after its application's last status change (`statusUpdatedAt`, else `submittedAt`), or for a job never applied to 180 days after its `plan.json` was written, never while that application is in progress or pending. The clean-up runs during `apply prepare` and when a submit is recorded.

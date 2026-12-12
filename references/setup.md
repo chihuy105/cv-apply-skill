@@ -208,26 +208,26 @@ Explain first: cv-apply uses its own browser profile at `browser.profileDir` fro
 After sign-in that folder holds the LinkedIn session cookies, so it must never be shared, synced or committed.
 LinkedIn can restrict accounts that use automation; the README and the step 6 warning explain the risk.
 
-Below, `<dir>` is `browser.profileDir` from `status`.
+Below, `<session>` is `browser.session` and `<dir>` is `browser.profileDir` from `status`; each cv-apply data folder has its own session name, so two cv-apply installs on one computer never share a window.
 agent-browser sends each command to the browser that was started with the same launch flags, so every command below repeats `--profile "<dir>" --headed`; a command without them talks to a different, empty browser.
 
 1. Open the sign-in page in a visible window:
 
-       agent-browser --session cv-apply --profile "<dir>" --headed open https://www.linkedin.com/login
+       agent-browser --session "<session>" --profile "<dir>" --headed open https://www.linkedin.com/login
 
 2. Tell the user: "Sign in to LinkedIn yourself in the window that just opened, finish any verification code or security check there yourself, then tell me when you are done."
    Do not read, type into, or click anything on that page while the user signs in.
 3. When the user says they are done, check the session:
 
-       agent-browser --session cv-apply --profile "<dir>" --headed open https://www.linkedin.com/feed/
-       agent-browser --session cv-apply --profile "<dir>" --headed get url
-       agent-browser --session cv-apply --profile "<dir>" --headed get title
-       agent-browser --session cv-apply --profile "<dir>" --headed --json cookies | <cv-apply> guard --url "<url>" --title "<title>" --cookies-stdin
+       agent-browser --session "<session>" --profile "<dir>" --headed open https://www.linkedin.com/feed/
+       agent-browser --session "<session>" --profile "<dir>" --headed get url
+       agent-browser --session "<session>" --profile "<dir>" --headed get title
+       agent-browser --session "<session>" --profile "<dir>" --headed --json cookies | <cv-apply> guard --url "<url>" --title "<title>" --cookies-stdin
 
    Never run the cookies command without the pipe into `guard`, and never show its output (hard rule 8).
-4. Prove the session survives a restart: close the browser with `agent-browser --session cv-apply --profile "<dir>" --headed close`, reopen it with `agent-browser --session cv-apply --profile "<dir>" --headed open https://www.linkedin.com/feed/`, and run the same `get url`, `get title` and guard lines again.
+4. Prove the session survives a restart: close the browser with `agent-browser --session "<session>" --profile "<dir>" --headed close`, reopen it with `agent-browser --session "<session>" --profile "<dir>" --headed open https://www.linkedin.com/feed/`, and run the same `get url`, `get title` and guard lines again.
 5. Only when both guard runs printed `state: "ok"`, run `<cv-apply> browser mark-signed-in`.
-6. Close the browser: `agent-browser --session cv-apply --profile "<dir>" --headed close`.
+6. Close the browser: `agent-browser --session "<session>" --profile "<dir>" --headed close`.
 
 When `guard` exits 3, stop and tell the user its `state` and `reason`:
 

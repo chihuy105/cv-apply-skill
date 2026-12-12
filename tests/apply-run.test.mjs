@@ -616,6 +616,41 @@ test('fillApply picks the Greenhouse location from the place suggestions and rea
   assert.ok(openAt >= 0 && openAt < typeAt && typeAt < pickAt, JSON.stringify(harness.log));
 });
 
+test('fillApply checks Greenhouse checkbox-list options by their own ids and labels and reaches review', (t) => {
+  const { home, jobId, form } = setupGreenhouse(t);
+  answerQuestion(home, { jobId, questionId: form.fields.find((f) => f.fieldKey === 'question_1008').questionId, value: ['English', 'French'], scope: 'never' }, { now: NOW });
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(plan.ready, true, JSON.stringify(plan.gates.filter((g) => !g.ok)));
+  const harness = createFakeBrowserHarness(home, plan, form);
+  const checkbox = (key, value, label, checked = false) => ({ tag: 'input', type: 'checkbox', id: `${key}_${value}`, name: key, label, required: false, visible: true, value, checked });
+  harness.state.controls = [
+    ...harness.state.controls.filter((c) => c.id !== 'question_1008' && c.id !== 'question_1011'),
+    checkbox('question_1008', '4001', 'English'),
+    checkbox('question_1008', '4002', 'Vietnamese', true),
+    checkbox('question_1008', '4003', 'French'),
+    checkbox('question_1011', '5001', 'I certify'),
+  ];
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'review', JSON.stringify(result));
+  assert.deepEqual(result.fields.find((r) => r.fieldKey === 'question_1008').onScreen, ['English', 'French']);
+  assert.deepEqual(result.fields.find((r) => r.fieldKey === 'question_1011').onScreen, ['I certify']);
+  const toggled = harness.log.filter((e) => e.op === 'check' || e.op === 'uncheck').map((e) => `${e.op} ${e.selector}`).sort();
+  assert.deepEqual(toggled, ['check [id="question_1008_4001"]', 'check [id="question_1008_4003"]', 'check [id="question_1011_5001"]', 'uncheck [id="question_1008_4002"]']);
+});
+
+test('fillApply lists what the menu showed when a Greenhouse dropdown has no exact option', (t) => {
+  const { home, jobId, form } = setupGreenhouse(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const harness = createFakeBrowserHarness(home, plan, form, { menuOverride: { question_1002: ['Not sure', 'Maybe'] } });
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'stopped', JSON.stringify(result));
+  assert.equal(result.kind, 'mismatch');
+  assert.match(result.reason, /has no option "No" on screen/);
+  assert.equal(result.pageText, 'Not sure');
+});
+
 test('fillApply waits while the new form window is still on about:blank', (t) => {
   const { home, jobId, form } = setupGreenhouse(t);
   const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
