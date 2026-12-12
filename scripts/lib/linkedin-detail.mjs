@@ -1,5 +1,5 @@
 import { titleMatches } from './ats.mjs';
-import { htmlToText } from './descriptions.mjs';
+import { acceptsBoardDescription, htmlToText } from './descriptions.mjs';
 import { decodeEntities, innerOfElementAt } from './jobs.mjs';
 import { normalizeCompanyName } from './settings.mjs';
 import { identifyJobUrl } from './sources.mjs';
@@ -22,13 +22,16 @@ const APPLY_CONTROL = /<(button|a)\b[^>]*\baria-label="\s*Apply\b[^"]*"[^>]*>/i;
 const HREF = /\bhref="([^"]*)"/i;
 const BUTTON = /<button\b[^>]*>[\s\S]*?<\/button>/gi;
 const REDIRECT_PATH = /^\/redir\/redirect\/?$/;
+export const DETAIL_BUDGET_REASON = `the ${DETAIL_BUDGET_MS / 1000} seconds cv-apply spends reading LinkedIn job pages per run were used up; the rest are read in a later run.`;
+
+export const DETAIL_FINDER_SOURCE = String.raw`const top = document.querySelector('section[aria-label="Primary content"]');
+  const heading = Array.from(document.querySelectorAll('h2')).find((element) => element.textContent.replace(/\s+/g, ' ').trim() === 'About the job');
+  const boxes = Array.from(document.querySelectorAll('[data-testid="expandable-text-box"]'));
+  const box = heading ? boxes.find((element) => heading.compareDocumentPosition(element) & Node.DOCUMENT_POSITION_FOLLOWING) : boxes[0];`;
 
 export const DETAIL_READ_SCRIPT = String.raw`(() => {
   const max = ${MAX_DETAIL_HTML};
-  const top = document.querySelector('section[aria-label="Primary content"]');
-  const heading = Array.from(document.querySelectorAll('h2')).find((element) => element.textContent.replace(/\s+/g, ' ').trim() === 'About the job');
-  const boxes = Array.from(document.querySelectorAll('[data-testid="expandable-text-box"]'));
-  const box = heading ? boxes.find((element) => heading.compareDocumentPosition(element) & Node.DOCUMENT_POSITION_FOLLOWING) : boxes[0];
+  ${DETAIL_FINDER_SOURCE}
   const parts = [];
   if (top) parts.push(top.outerHTML);
   if (heading) parts.push('<h2>About the job</h2>');
@@ -63,6 +66,10 @@ export function externalApplyUrl(raw) {
   if (url.protocol !== 'https:' || url.username || url.password || isLinkedInHost(url.hostname)) return null;
   const value = url.toString();
   return value.length <= MAX_APPLY_URL ? value : null;
+}
+
+export function detailPageUrl(sourceId) {
+  return `https://www.linkedin.com/jobs/view/${sourceId}/`;
 }
 
 function readDescription(html, from) {
@@ -120,11 +127,26 @@ export function pickDetailJobs(candidates, { profiles, blocklist = [], limit }) 
   return { jobs: eligible.slice(0, limit), deferred: Math.max(0, eligible.length - limit) };
 }
 
+export function detailCandidates(jobs) {
+  return jobs
+    .filter((job) => job && job.source === 'linkedin' && job.status === 'new' && acceptsBoardDescription(job, 'detail-page') && !job.descriptionFile)
+    .map((job) => ({
+      id: job.id,
+      sourceId: job.sourceId,
+      title: job.title,
+      normalizedCompany: job.normalizedCompany ?? null,
+      postedAt: job.postedAt ?? null,
+      firstSeenAt: job.firstSeenAt ?? null,
+      descriptionFailedAt: job.descriptionFailedAt ?? null,
+      profileIds: Array.isArray(job.profileIds) ? [...job.profileIds] : [],
+    }));
+}
+
 export function emptyDetailResult(limit) {
   return { descriptionSource: 'detail-page', limit, texts: new Map(), details: new Map(), failed: [], deferred: 0, opened: 0, reason: null, stop: null };
 }
 
-function jobIdOfUrl(url) {
+export function jobIdOfUrl(url) {
   try {
     const found = identifyJobUrl(url);
     return found.source === 'linkedin' ? found.sourceId : null;
@@ -143,9 +165,8 @@ function parseDetailRead(raw) {
   return value && typeof value === 'object' && typeof value.html === 'string' ? value : null;
 }
 
-export async function readLinkedInDetails({ browser, guard, isBrowserError = () => false, candidates, profiles, blocklist = [], limit, sleep, random = Math.random, now = Date.now }) {
+export async function readDetailPages({ picked, limit, openPage, isBrowserError = () => false, sleep, random = Math.random, now = Date.now }) {
   const result = emptyDetailResult(limit);
-  const picked = pickDetailJobs(candidates, { profiles, blocklist, limit });
   result.deferred = picked.deferred;
   if (picked.jobs.length === 0) return result;
   const started = now();
@@ -160,23 +181,13 @@ export async function readLinkedInDetails({ browser, guard, isBrowserError = () 
       const job = picked.jobs[position];
       const delay = DETAIL_MIN_DELAY_MS + Math.floor(random() * DETAIL_DELAY_SPREAD_MS);
       if (now() - started + delay + DETAIL_SETTLE_MS > DETAIL_BUDGET_MS) {
-        leave(`the ${DETAIL_BUDGET_MS / 1000} seconds cv-apply spends reading LinkedIn job pages per run were used up; the rest are read in a later run.`);
+        leave(DETAIL_BUDGET_REASON);
         break;
       }
       await sleep(delay);
-      const url = `https://www.linkedin.com/jobs/view/${job.sourceId}/`;
+      const url = detailPageUrl(job.sourceId);
       result.opened += 1;
-      browser.open(url);
-      let check = guard(browser);
-      if (check.state === 'ok') {
-        browser.wait(DETAIL_SETTLE_MS);
-        check = guard(browser);
-      }
-      let read = null;
-      if (check.state === 'ok') {
-        read = parseDetailRead(browser.evaluate(DETAIL_READ_SCRIPT));
-        check = guard(browser);
-      }
+      const { check, read } = await openPage(url);
       if (check.state !== 'ok') {
         result.stop = { state: check.state, reason: check.reason, url };
         leave(null);
@@ -200,12 +211,35 @@ export async function readLinkedInDetails({ browser, guard, isBrowserError = () 
   } catch (err) {
     if (!isBrowserError(err)) throw err;
     leave(`Reading LinkedIn job pages stopped: ${err.message}; the rest are read in a later run.`);
+  }
+  return result;
+}
+
+export async function readLinkedInDetails({ browser, guard, isBrowserError = () => false, candidates, profiles, blocklist = [], limit, sleep, random = Math.random, now = Date.now }) {
+  const picked = pickDetailJobs(candidates, { profiles, blocklist, limit });
+  let opened = false;
+  const openPage = (url) => {
+    opened = true;
+    browser.open(url);
+    let check = guard(browser);
+    if (check.state === 'ok') {
+      browser.wait(DETAIL_SETTLE_MS);
+      check = guard(browser);
+    }
+    let read = null;
+    if (check.state === 'ok') {
+      read = parseDetailRead(browser.evaluate(DETAIL_READ_SCRIPT));
+      check = guard(browser);
+    }
+    return { check, read };
+  };
+  try {
+    return await readDetailPages({ picked, limit, openPage, isBrowserError, sleep, random, now });
   } finally {
-    if (result.opened > 0) {
+    if (opened) {
       try {
         browser.close();
       } catch {}
     }
   }
-  return result;
 }

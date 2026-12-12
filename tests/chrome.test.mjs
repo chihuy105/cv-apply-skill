@@ -8,23 +8,33 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import {
+  CHROME_DETAIL_READ_SCRIPT,
   CHROME_READ_SCRIPT,
   FEED_URL,
   cardsFromRead,
   checkChromePage,
   checkChromeSession,
+  ingestChromeDetails,
   ingestChromeRun,
+  planChromeDetails,
   planChromeRun,
   readChecksum,
   readMatchesTarget,
+  validateDetailReadEntry,
   validateReadEntry,
 } from '../scripts/lib/chrome.mjs';
+import { newRunSummary, writeRunSummary } from '../scripts/lib/discover.mjs';
+import { parseJobPage } from '../scripts/lib/linkedin-detail.mjs';
 import { parseSearchResults } from '../scripts/lib/jobs.mjs';
-import { addBoard, upsertProfile } from '../scripts/lib/settings.mjs';
+import { addBoard, setLinkedinDetail, upsertProfile } from '../scripts/lib/settings.mjs';
 import { UserError, initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
 
 const liveFixture = readFileSync(new URL('./fixtures/linkedin-search-results-live.html', import.meta.url), 'utf8');
 const greenhouseFixture = readFileSync(new URL('./fixtures/ats-greenhouse.json', import.meta.url), 'utf8');
+const jobFixture = readFileSync(new URL('./fixtures/linkedin-job-page.html', import.meta.url), 'utf8');
+const FIXTURE_JOB = '4200000001';
+const EASY_BUTTON = '<button type="button" componentkey="00000000-0000-4000-8000-000000000003" aria-label="Easy Apply to this job"><span><svg aria-hidden="true"></svg><span>Easy Apply</span></span></button>';
+const EXTERNAL_APPLY = '<a href="https://www.linkedin.com/redir/redirect/?url=https%3A%2F%2Fjobs.example.com%2Fapply%2F1" aria-label="Apply on company website"><span>Apply</span></a>';
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
 const FIXED = () => new Date('2026-12-03T08:00:00.000Z');
 const MEMBER = { member: 3, guest: 0 };
@@ -85,6 +95,71 @@ function byId(cards) {
 function runFiles(home) {
   const runs = join(home, 'runs');
   return existsSync(runs) ? readdirSync(runs) : [];
+}
+
+function jobPageHtml(id, page = jobFixture) {
+  const html = page.replaceAll(FIXTURE_JOB, id);
+  const top = html.slice(html.indexOf('<section'), html.indexOf('</section>') + '</section>'.length);
+  const boxStart = html.indexOf('<span tabindex="-1" data-testid="expandable-text-box">');
+  const box = html.slice(boxStart, html.indexOf('</button></span>', boxStart) + '</button></span>'.length);
+  return [top, '<h2>About the job</h2>', box].join('\n');
+}
+
+function jobRead(id, overrides = {}) {
+  return { url: `https://www.linkedin.com/jobs/view/${id}/`, title: 'Flutter Engineer | LinkedIn', links: MEMBER, html: jobPageHtml(id), ...overrides };
+}
+
+function jobPages(plan, reads) {
+  return { planId: plan.planId, pages: reads.map((read, n) => ({ n, ...entry(read) })) };
+}
+
+function idOf(target) {
+  return target.jobId.slice('linkedin:'.length);
+}
+
+async function chromeRun(t, cards = cardsRange(0, 3)) {
+  const home = setupHome(t);
+  const plan = planChromeRun({ home, pages: '1' });
+  const input = {
+    planId: plan.planId,
+    session: entry(feedRead()),
+    pages: [
+      { n: 0, ...entry(searchRead(plan.targets[0].url, cards)) },
+      { n: 1, ...entry(searchRead(plan.targets[1].url, [], { headings: ['No results found'] })) },
+    ],
+  };
+  const { summary } = await ingestChromeRun({ home, pages: '1', input, clock: FIXED });
+  return { home, runId: summary.id };
+}
+
+function savedRun(home, runId) {
+  return JSON.parse(readFileSync(join(home, 'runs', `${runId}.json`), 'utf8'));
+}
+
+async function pageBrowser(t, name, respond) {
+  const server = createServer((request, response) => {
+    response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    response.end(respond(request.url));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const profileDir = mkdtempSync(join(tmpdir(), 'cv-apply-chrome-'));
+  const launch = ['--session', `cv-apply-test-${name}-${process.pid}`, '--json', '--profile', profileDir, '--no-webmcp'];
+  t.after(() => {
+    spawnSync('agent-browser', [...launch, 'close'], { encoding: 'utf8', timeout: 30000 });
+    server.close();
+    rmSync(profileDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+  const run = async (args, input) => {
+    const child = execFileAsync('agent-browser', [...launch, ...args], { encoding: 'utf8', timeout: 120000, maxBuffer: 64 * 1024 * 1024 });
+    child.child.stdin.end(input ?? '');
+    const { stdout } = await child;
+    return JSON.parse(stdout).data;
+  };
+  const evaluate = async (script) => {
+    const data = await run(['eval', '--stdin'], `JSON.stringify(${script})`);
+    return JSON.parse(typeof data === 'string' ? data : data.result);
+  };
+  return { run, evaluate, base: `http://127.0.0.1:${server.address().port}` };
 }
 
 test('validateReadEntry accepts an exact read and rejects any hand-copy change', () => {
@@ -294,6 +369,132 @@ test('ingestChromeRun reports a location LinkedIn ignored as layout-unrecognised
   assert.equal(Object.keys(readDocument(home, 'jobs').jobs).length, 2);
 });
 
+test('discover detail plan picks the run\'s new matching LinkedIn jobs up to the per-run cap', async (t) => {
+  const { home, runId } = await chromeRun(t, [...cardsRange(0, 3), card('4500000099', 'Flutter Lead', 'Contoso Ltd'), card('4500000050', 'Product Designer')]);
+  updateDocument(home, 'config', (config) => setLinkedinDetail(config, 2));
+  const plan = planChromeDetails({ home, runId });
+  assert.equal(plan.runId, runId);
+  assert.equal(plan.limit, 2);
+  assert.equal(plan.deferred, 1);
+  assert.equal(plan.reason, null);
+  assert.equal(plan.readScript, CHROME_DETAIL_READ_SCRIPT);
+  assert.deepEqual(plan.targets, [
+    { n: 0, jobId: 'linkedin:4500000000', url: 'https://www.linkedin.com/jobs/view/4500000000/' },
+    { n: 1, jobId: 'linkedin:4500000001', url: 'https://www.linkedin.com/jobs/view/4500000001/' },
+  ]);
+  assert.equal(planChromeDetails({ home, runId }).planId, plan.planId);
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs['linkedin:4500000000'].lastSeenAt = '2026-12-01T00:00:00.000Z';
+  });
+  assert.deepEqual(planChromeDetails({ home, runId }).targets.map((target) => target.jobId), ['linkedin:4500000001', 'linkedin:4500000002']);
+});
+
+test('discover detail plan refuses runs it cannot read job pages for', async (t) => {
+  const { home, runId } = await chromeRun(t);
+  assert.throws(() => planChromeDetails({ home, runId: 'latest' }), (err) => err instanceof UserError && /--run must be/.test(err.message));
+  assert.throws(() => planChromeDetails({ home, runId: '20261203T090000Z' }), /missing or could not be read/);
+  const other = newRunSummary({ startedAt: '2026-12-04T00:00:00.000Z', pages: 1, headed: false, profileIds: ['mobile'], browser: 'agent-browser' });
+  writeRunSummary(home, other);
+  assert.throws(() => planChromeDetails({ home, runId: other.id }), /not a Claude in Chrome discovery run/);
+  assert.equal(planChromeDetails({ home, runId }).targets.length, 3);
+
+  const blocked = setupHome(t);
+  const searchPlan = planChromeRun({ home: blocked, pages: '1' });
+  const { summary } = await ingestChromeRun({ home: blocked, pages: '1', clock: FIXED, input: { planId: searchPlan.planId, session: entry(feedRead({ url: 'https://www.linkedin.com/login', links: { member: 0, guest: 1 } })), pages: [] } });
+  const none = planChromeDetails({ home: blocked, runId: summary.id });
+  assert.deepEqual(none.targets, []);
+  assert.match(none.reason, /LinkedIn was not read/);
+});
+
+test('discover detail ingest saves descriptions and apply details into the same run summary', async (t) => {
+  const { home, runId } = await chromeRun(t);
+  const plan = planChromeDetails({ home, runId });
+  const ids = plan.targets.map(idOf);
+  const external = jobRead(ids[1], { html: jobPageHtml(ids[1], jobFixture.replace(EASY_BUTTON, EXTERNAL_APPLY)) });
+  const input = jobPages(plan, [jobRead(ids[0]), external, jobRead(ids[2])]);
+  const { summary, exitCode } = await ingestChromeDetails({ home, runId, input, clock: FIXED });
+  assert.equal(exitCode, 0);
+  assert.equal(summary.id, runId);
+  assert.deepEqual(summary.descriptions.jobPages, { limit: 10, opened: 3, saved: 3, failed: 0, deferred: 0, reason: null, stop: null });
+  assert.equal(summary.descriptions.saved, 3);
+  assert.equal(runFiles(home).length, 2);
+  assert.deepEqual(savedRun(home, runId).descriptions.jobPages, summary.descriptions.jobPages);
+  assert.match(readFileSync(join(home, 'runs', `${runId}.md`), 'utf8'), /## LinkedIn job pages/);
+  const jobs = readDocument(home, 'jobs').jobs;
+  assert.equal(jobs[`linkedin:${ids[0]}`].descriptionSource, 'detail-page');
+  assert.ok(jobs[`linkedin:${ids[0]}`].descriptionFile);
+  assert.equal(jobs[`linkedin:${ids[0]}`].easyApply, true);
+  assert.equal(jobs[`linkedin:${ids[1]}`].easyApply, false);
+  assert.equal(jobs[`linkedin:${ids[1]}`].applyUrl, 'https://jobs.example.com/apply/1');
+  await assert.rejects(ingestChromeDetails({ home, runId, input, clock: FIXED }), /already has its LinkedIn job pages read/);
+  assert.throws(() => planChromeDetails({ home, runId }), /already has its LinkedIn job pages read/);
+});
+
+test('discover detail ingest stops at a guard page and after two unreadable pages', async (t) => {
+  const stopped = await chromeRun(t);
+  const stopPlan = planChromeDetails({ home: stopped.home, runId: stopped.runId });
+  const stopIds = stopPlan.targets.map(idOf);
+  const checkpoint = jobRead(stopIds[1], { url: 'https://www.linkedin.com/checkpoint/challenge/abc', links: { member: 0, guest: 0 }, html: '' });
+  const first = await ingestChromeDetails({ home: stopped.home, runId: stopped.runId, input: jobPages(stopPlan, [jobRead(stopIds[0]), checkpoint]), clock: FIXED });
+  assert.equal(first.exitCode, 3);
+  assert.equal(first.summary.outcome, 'stopped');
+  assert.equal(first.summary.stop.state, 'checkpoint');
+  assert.equal(first.summary.stop.searchUrl, stopPlan.targets[1].url);
+  assert.deepEqual(
+    { opened: first.summary.descriptions.jobPages.opened, saved: first.summary.descriptions.jobPages.saved, deferred: first.summary.descriptions.jobPages.deferred, state: first.summary.descriptions.jobPages.stop.state },
+    { opened: 2, saved: 1, deferred: 2, state: 'checkpoint' },
+  );
+
+  const unreadable = await chromeRun(t);
+  const plan = planChromeDetails({ home: unreadable.home, runId: unreadable.runId });
+  const ids = plan.targets.map(idOf);
+  const { summary, exitCode } = await ingestChromeDetails({ home: unreadable.home, runId: unreadable.runId, input: jobPages(plan, [jobRead(ids[0], { html: '' }), jobRead(ids[1], { html: '' })]), clock: FIXED });
+  assert.equal(exitCode, 0);
+  assert.deepEqual({ opened: summary.descriptions.jobPages.opened, failed: summary.descriptions.jobPages.failed, deferred: summary.descriptions.jobPages.deferred }, { opened: 2, failed: 2, deferred: 1 });
+  assert.match(summary.descriptions.jobPages.reason, /2 LinkedIn job pages in a row/);
+  assert.equal(readDocument(unreadable.home, 'jobs').jobs[`linkedin:${ids[0]}`].descriptionFailedAt, FIXED().toISOString());
+});
+
+test('discover detail ingest accepts a shorter read only at the time limit', async (t) => {
+  const { home, runId } = await chromeRun(t);
+  const plan = planChromeDetails({ home, runId });
+  const ids = plan.targets.map(idOf);
+  const short = jobPages(plan, [jobRead(ids[0])]);
+  await assert.rejects(ingestChromeDetails({ home, runId, input: short, clock: FIXED }), (err) => err instanceof UserError && /Job page 1 .* is missing/.test(err.message));
+  assert.equal(savedRun(home, runId).descriptions.jobPages.opened, 0);
+  assert.equal(readDocument(home, 'jobs').jobs[`linkedin:${ids[0]}`].descriptionFile, undefined);
+  const { summary, exitCode } = await ingestChromeDetails({ home, runId, input: { ...short, timeUp: true }, clock: FIXED });
+  assert.equal(exitCode, 0);
+  assert.deepEqual({ opened: summary.descriptions.jobPages.opened, saved: summary.descriptions.jobPages.saved, deferred: summary.descriptions.jobPages.deferred }, { opened: 1, saved: 1, deferred: 2 });
+  assert.match(summary.descriptions.jobPages.reason, /were used up/);
+});
+
+test('discover detail ingest rejects hand-copy changes, gaps, a wrong n and a changed plan', async (t) => {
+  const { home, runId } = await chromeRun(t);
+  const plan = planChromeDetails({ home, runId });
+  const ids = plan.targets.map(idOf);
+  const good = jobPages(plan, [jobRead(ids[0]), jobRead(ids[1]), jobRead(ids[2])]);
+  const ingest = (input) => ingestChromeDetails({ home, runId, input, clock: FIXED });
+  await assert.rejects(ingest({ ...good, planId: 'deadbeef' }), /changed since discover detail plan/);
+  await assert.rejects(ingest({ planId: plan.planId, pages: [] }), /starts with job page 0/);
+  await assert.rejects(ingest({ planId: plan.planId, pages: [{ ...good.pages[1] }] }), /needs n 0/);
+  const changed = JSON.parse(JSON.stringify(good));
+  changed.pages[0].read.html = changed.pages[0].read.html.replace('Flutter', 'Kotlin');
+  await assert.rejects(ingest(changed), /does not match its sum/);
+  await assert.rejects(ingest(jobPages(plan, [jobRead(ids[1])])), /job page 1 of the plan/);
+  await assert.rejects(ingest(jobPages(plan, [jobRead(ids[0], { html: 'x'.repeat(60001) })])), /read\.html must be text of at most 60000/);
+  assert.equal(savedRun(home, runId).descriptions.jobPages.opened, 0);
+  assert.ok(Object.values(readDocument(home, 'jobs').jobs).every((job) => !job.descriptionFile));
+});
+
+test('validateDetailReadEntry checks the sum and the page fields', () => {
+  const good = entry(jobRead('4500000000'));
+  assert.equal(validateDetailReadEntry(good, 'Job page 0'), good.read);
+  assert.ok(CHROME_DETAIL_READ_SCRIPT.includes('function readChecksum(text)'));
+  assert.throws(() => validateDetailReadEntry(entry({ ...good.read, links: null }), 'Job page 0'), /read\.links must be an object/);
+  assert.throws(() => validateDetailReadEntry(entry({ ...good.read, html: null }), 'Job page 0'), /read\.html must be text/);
+});
+
 test('cv-apply CLI chrome and discover plan/ingest commands', (t) => {
   const home = setupHome(t);
   const env = { ...process.env, CV_APPLY_HOME: home, CV_APPLY_AGENT_BROWSER: '/nonexistent/agent-browser' };
@@ -332,33 +533,31 @@ test('cv-apply CLI chrome and discover plan/ingest commands', (t) => {
   assert.equal(cli(['status', '--browser', 'firefox']).status, 2);
 });
 
+test('cv-apply CLI discover detail plan and ingest commands', (t) => {
+  const home = setupHome(t);
+  const env = { ...process.env, CV_APPLY_HOME: home, CV_APPLY_AGENT_BROWSER: '/nonexistent/agent-browser' };
+  const cli = (args, input) => spawnSync(process.execPath, [cliPath, ...args], { env, encoding: 'utf8', input });
+  const plan = JSON.parse(cli(['discover', 'plan']).stdout);
+  const input = { planId: plan.planId, session: entry(feedRead()), pages: plan.targets.map((target, index) => ({ n: target.n, ...entry(searchRead(target.url, cardsRange(index * 10, 2))) })) };
+  const ingested = cli(['discover', 'ingest'], JSON.stringify(input));
+  assert.equal(ingested.status, 0, ingested.stderr);
+  const runId = JSON.parse(ingested.stdout).id;
+  assert.equal(cli(['discover', 'detail', 'plan']).status, 2);
+  assert.equal(cli(['discover', 'detail', 'plan', '--run', runId, '--pages', '2']).status, 2);
+  const planned = cli(['discover', 'detail', 'plan', '--run', runId]);
+  assert.equal(planned.status, 0, planned.stderr);
+  const detailPlan = JSON.parse(planned.stdout);
+  assert.equal(detailPlan.targets.length, 4);
+  const done = cli(['discover', 'detail', 'ingest', '--run', runId], JSON.stringify(jobPages(detailPlan, detailPlan.targets.map((target) => jobRead(idOf(target))))));
+  assert.equal(done.status, 0, done.stderr);
+  assert.equal(JSON.parse(done.stdout).descriptions.jobPages.saved, 4);
+});
+
 test('the read script reads the saved LinkedIn page like the HTML parser', { skip: hasAgentBrowser ? false : 'agent-browser is not installed' }, async (t) => {
   const page = `<!doctype html><html><head><title>Flutter jobs | LinkedIn</title></head><body><nav><a href="https://www.linkedin.com/mynetwork/">My Network</a></nav>${liveFixture}</body></html>`;
-  const server = createServer((request, response) => {
-    response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-    response.end(page);
-  });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const profileDir = mkdtempSync(join(tmpdir(), 'cv-apply-chrome-'));
-  const session = `cv-apply-test-${process.pid}`;
-  const launch = ['--session', session, '--json', '--profile', profileDir, '--no-webmcp'];
-  t.after(() => {
-    spawnSync('agent-browser', [...launch, 'close'], { encoding: 'utf8', timeout: 30000 });
-    server.close();
-    rmSync(profileDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-  });
-  const run = async (args, input) => {
-    const child = execFileAsync('agent-browser', [...launch, ...args], { encoding: 'utf8', timeout: 120000, maxBuffer: 64 * 1024 * 1024 });
-    child.child.stdin.end(input ?? '');
-    const { stdout } = await child;
-    return JSON.parse(stdout).data;
-  };
-  const evaluate = async () => {
-    const data = await run(['eval', '--stdin'], `JSON.stringify(${CHROME_READ_SCRIPT})`);
-    return JSON.parse(typeof data === 'string' ? data : data.result);
-  };
-  await run(['open', `http://127.0.0.1:${server.address().port}/jobs/search-results/?keywords=Flutter`]);
-  const read = validateReadEntry(await evaluate(), 'The read');
+  const { run, evaluate, base } = await pageBrowser(t, 'search', () => page);
+  await run(['open', `${base}/jobs/search-results/?keywords=Flutter`]);
+  const read = validateReadEntry(await evaluate(CHROME_READ_SCRIPT), 'The read');
   assert.deepEqual(read.links, { member: 1, guest: 0 });
   assert.deepEqual(byId(cardsFromRead(read).cards), byId(parseSearchResults(liveFixture).cards));
 
@@ -371,9 +570,33 @@ test('the read script reads the saved LinkedIn page like the HTML parser', { ski
     original.remove();
     return true;
   })()`);
-  const again = validateReadEntry(await evaluate(), 'The second read');
+  const again = validateReadEntry(await evaluate(CHROME_READ_SCRIPT), 'The second read');
   const ids = again.cards.map((item) => item.id);
   assert.ok(ids.includes('4999999999'));
   assert.ok(ids.includes('4488625975'));
   assert.equal(again.cards.length, read.cards.length + 1);
+});
+
+test('the job page read script returns a small part of the page that the job page parser reads like the saved page', { skip: hasAgentBrowser ? false : 'agent-browser is not installed' }, async (t) => {
+  const signedIn = jobFixture.replace('<body>', '<body><nav><a href="https://www.linkedin.com/notifications/">Notifications</a></nav>');
+  const pages = {
+    [`/jobs/view/${FIXTURE_JOB}/`]: signedIn,
+    '/jobs/view/4200000002/': signedIn.replaceAll(FIXTURE_JOB, '4200000002').replace(EASY_BUTTON, EXTERNAL_APPLY),
+    '/jobs/view/4200000003/': signedIn.replaceAll(FIXTURE_JOB, '4200000003').replaceAll('data-testid="expandable-text-box"', 'data-testid="other-box"'),
+  };
+  const { run, evaluate, base } = await pageBrowser(t, 'detail', (path) => pages[path] ?? '<!doctype html><title>Not found</title>');
+  const readAt = async (id) => {
+    await run(['open', `${base}/jobs/view/${id}/`]);
+    return validateDetailReadEntry(await evaluate(CHROME_DETAIL_READ_SCRIPT), `Job page ${id}`);
+  };
+  const easy = await readAt(FIXTURE_JOB);
+  assert.deepEqual(easy.links, { member: 1, guest: 0 });
+  assert.deepEqual(parseJobPage(easy.html, FIXTURE_JOB), parseJobPage(jobFixture, FIXTURE_JOB));
+  assert.ok(!easy.html.includes('class='));
+  assert.ok(!easy.html.includes('<svg'));
+  assert.ok(!easy.html.includes('Save the job'));
+  const external = await readAt('4200000002');
+  assert.deepEqual(parseJobPage(external.html, '4200000002'), { ...parseJobPage(jobFixture, FIXTURE_JOB), easyApply: false, applyUrl: 'https://jobs.example.com/apply/1' });
+  const empty = await readAt('4200000003');
+  assert.equal(empty.html, '');
 });
