@@ -152,7 +152,7 @@ Nothing is filled in or sent: cv-apply only reads the public form and saves the 
        ANSWER_JSON
 
    `value` is text for `text`, a number for `number`, the exact option text for `yes-no` and `single-choice`, a list of exact option texts for `multi-choice`, and `true` or `false` for `checkbox`.
-   Add `"source": "ai-draft"` only for an answer you wrote that the user accepted unchanged, as "Draft a free-text answer" says; leave `source` out for the user's own answers.
+   Add `"source": "ai-draft"` only for an answer you wrote that the user accepted unchanged, as "Draft a free-text answer" says, or for one you wrote during unattended sending with AI answers on (`references/applying.md`, "Write AI answers"); leave `source` out for the user's own answers.
    cv-apply decides from the question's wording how far an answer is reused: `never` (this job only: employer-specific questions, legal consents, background checks, relocation, free-text questions and anything it does not recognise), `region` (jobs whose location reads the same single place: work authorisation, visa, citizenship), `currency` (questions that ask in the same currency and period: salary) or `global` (every job: profile links, years with a skill, notice period).
    Add `"scope": "never"` when the user wants an answer kept for this job only.
    A demographic or EEO answer is kept for this job only unless the user says to reuse it for every job; only then add `"scope": "global"`.
@@ -181,7 +181,7 @@ Still ask the user instead of drafting when the question asks for a fact about t
    Changed by the user: save the user's version without `source`, because it is now their own answer.
    When the user says to use an earlier answer exactly as it was, save it without `source`, because the user picked it.
 5. `question answer` refuses an AI-written answer for a question that is not `draftable`, and one that matches word for word an answer saved for another job; rewrite it or ask the user.
-   An AI-written answer is kept for this job only, shows as an AI-written draft in the apply plan and the review, and keeps the job from unattended sending (`references/applying.md`, "Unattended sending").
+   An AI-written answer is kept for this job only, shows as an AI-written draft in the apply plan and the review, and keeps the job from unattended sending unless the user turned AI answers on (`references/applying.md`, "AI answers").
 
 ## Sync answers with CVBuilderKit
 

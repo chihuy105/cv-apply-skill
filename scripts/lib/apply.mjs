@@ -8,7 +8,7 @@ import { createDuplicateIndex, normalizeText } from './dedupe.mjs';
 import { jobKey } from './jobs.mjs';
 import { employerFileName, readLocalCv } from './local-cv.mjs';
 import { countPdfPages, readGeneratedPdf } from './pdf.mjs';
-import { requireJobId, resolveForm } from './questions.mjs';
+import { categoryOfText, requireJobId, resolveForm } from './questions.mjs';
 import { applicantOf, applySettings, companyKey, isLocalCvId, listApplySources } from './settings.mjs';
 import { SOURCES, identifyJobUrl } from './sources.mjs';
 import { SCHEMA_VERSION, UserError, assertNoApplyLock, readApplyLock, readDocument, readOptionalDocument, releaseApplyLock, withLock, writeDocument } from './store.mjs';
@@ -312,6 +312,7 @@ function buildFields({ home, job, applicant, pdf }) {
 
   for (const question of resolved.questions) {
     if (question.answer.state === 'saved') {
+      const aiDraft = question.answer.source === 'ai-draft';
       fields.push({
         section: 'question',
         fieldKey: question.fieldKey,
@@ -320,10 +321,11 @@ function buildFields({ home, job, applicant, pdf }) {
         kind: question.kind,
         required: question.required,
         value: question.answer.value,
-        origin: question.answer.source === 'ai-draft' ? 'ai-draft' : 'question-bank',
+        origin: aiDraft ? 'ai-draft' : 'question-bank',
         savedAt: question.answer.savedAt,
         scope: question.answer.scope,
         givenFor: question.answer.givenFor,
+        ...(aiDraft ? { draftable: question.draftable === true, description: typeof question.description === 'string' ? question.description : '' } : {}),
       });
       continue;
     }
@@ -492,6 +494,8 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
     const unknownBlocks = (Array.isArray(formBundle.onScreenOnly) ? formBundle.onScreenOnly : []).filter((entry) => !entry || !entry.fieldKey);
     const overlap = job.cvDecision && typeof job.cvDecision.overlapPercent === 'number' ? job.cvDecision.overlapPercent : null;
     const aiDrafts = (Array.isArray(formBundle.fields) ? formBundle.fields : []).filter((field) => field.origin === 'ai-draft');
+    const unsafeDrafts = aiDrafts.filter((field) => field.draftable !== true || field.scope !== 'never' || field.givenFor !== job.id || categoryOfText(field.description ?? '') !== 'other');
+    const draftLabels = (list) => list.map((field) => field.label).join(', ').slice(0, 300);
     if (!apply.unattended) {
       unattendedReason = 'Unattended sending is off; the user turns it on with apply unattended on --accept-risk.';
     } else if (job.source === 'linkedin') {
@@ -506,8 +510,10 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
       unattendedReason = 'Applying to the same company again within 30 days needs the user\'s send; prepare it without --unattended.';
     } else if (overlap === null || overlap < UNATTENDED_MATCH_PERCENT) {
       unattendedReason = `Unattended sending needs a CV match of ${UNATTENDED_MATCH_PERCENT}% or more; the saved match is ${overlap ?? 0}%.`;
-    } else if (aiDrafts.length > 0) {
-      unattendedReason = `${aiDrafts.length === 1 ? 'An answer on this form is an AI-written draft' : `${aiDrafts.length} answers on this form are AI-written drafts`} (${aiDrafts.map((field) => field.label).join(', ').slice(0, 300)}); cv-apply sends an AI-written answer only after the user saw it and typed send, so apply to this job with the user.`;
+    } else if (unsafeDrafts.length > 0) {
+      unattendedReason = `${unsafeDrafts.length === 1 ? 'An AI-written answer on this form is' : `${unsafeDrafts.length} AI-written answers on this form are`} not a free-text answer written for this job on a question that asks nothing sensitive (${draftLabels(unsafeDrafts)}); cv-apply never sends such an answer unattended, so apply to this job with the user.`;
+    } else if (aiDrafts.length > 0 && !apply.unattended.aiAnswers) {
+      unattendedReason = `${aiDrafts.length === 1 ? 'An answer on this form is an AI-written draft' : `${aiDrafts.length} answers on this form are AI-written drafts`} (${draftLabels(aiDrafts)}); cv-apply sends an AI-written answer unattended only while AI answers are on, which only the user turns on with apply unattended ai-answers on --accept-risk, so apply to this job with the user.`;
     } else if (hold) {
       unattendedReason = `cv-apply stopped on this job at ${hold.at} (${hold.kind}: ${hold.reason}) and left it for the user; apply to it with the user, or let unattended sending try it again with apply unattended retry ${job.id}.`;
     }
@@ -799,6 +805,7 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, auto
       identityKeys: Array.isArray(plan.identityKeys) ? [...plan.identityKeys] : identityKeys(job),
       planSha256,
       screenSha256,
+      aiAnswers: (Array.isArray(plan.fields) ? plan.fields : []).filter((field) => field && field.origin === 'ai-draft').length,
       evidence: { folder: submissionFolder(job.id), files: [] },
       ...(review ? { autoReview: { ...review, reviewedAt: now } } : {}),
     };
@@ -855,9 +862,11 @@ export function completeSubmit(home, { jobId, confirmationText = null, confirmed
     }
     const evidence = { folder, files };
     const how = confirmedBy === 'screen' ? 'confirmed on screen' : 'confirmed by the user';
+    const aiCount = Number.isInteger(pending.aiAnswers) ? pending.aiAnswers : 0;
+    const ai = aiCount === 0 ? '' : aiCount === 1 ? ', with one AI-written answer' : `, with ${aiCount} AI-written answers`;
     const notes = pending.mode === 'auto'
-      ? `Submitted by cv-apply on ${pending.localDate} in unattended mode, ${how}.`
-      : `Submitted by cv-apply on ${pending.localDate}, ${how}.`;
+      ? `Submitted by cv-apply on ${pending.localDate} in unattended mode, ${how}${ai}.`
+      : `Submitted by cv-apply on ${pending.localDate}, ${how}${ai}.`;
     const { entry, mcpPayload } = addSubmittedApplication(jobsDoc, appsDoc, { ...pending, evidence }, { notes, now });
     pendingDoc.pending.splice(index, 1);
     const doneKeys = new Set([id, ...(Array.isArray(pending.identityKeys) ? pending.identityKeys : [])]);

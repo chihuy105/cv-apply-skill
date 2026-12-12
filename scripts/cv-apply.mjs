@@ -13,9 +13,11 @@ import {
   disableApply,
   disableSource,
   disableUnattended,
+  disableUnattendedAiAnswers,
   enableApply,
   enableSource,
   enableUnattended,
+  enableUnattendedAiAnswers,
   listBoards,
   listSources,
   markSignedIn,
@@ -85,6 +87,8 @@ const USAGE = `Usage: cv-apply <command>
   apply unattended on --accept-risk   (lets cv-apply send shortlisted jobs without the user's send)
   apply unattended off
   apply unattended retry <jobId>      (lets unattended sending try a job it stopped on again)
+  apply unattended ai-answers on --accept-risk  (lets unattended sending send free-text answers the AI wrote; unattended sending must be on)
+  apply unattended ai-answers off
   applicant show
   applicant set [--confirmed]  (applicant details as JSON on stdin; saved only with --confirmed)
   question list [--job <jobId>]
@@ -420,6 +424,14 @@ async function run(argv) {
         }
         if (rest.length === 2 && rest[0] === 'retry') {
           print(releaseHold(home, rest[1]));
+          return 0;
+        }
+        if (rest.length === 2 && rest[0] === 'ai-answers' && rest[1] === 'on') {
+          print(updateDocument(home, 'config', (config) => enableUnattendedAiAnswers(config, values['accept-risk'] === true)));
+          return 0;
+        }
+        if (rest.length === 2 && rest[0] === 'ai-answers' && rest[1] === 'off') {
+          print(updateDocument(home, 'config', (config) => disableUnattendedAiAnswers(config)));
           return 0;
         }
       }

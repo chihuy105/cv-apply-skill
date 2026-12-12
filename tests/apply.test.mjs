@@ -27,7 +27,7 @@ import { allowance, normalizeLimits, submittedRecords } from '../scripts/lib/app
 import { withRunLock } from '../scripts/lib/discover.mjs';
 import { parseGreenhouseForm } from '../scripts/lib/forms.mjs';
 import { answerQuestion, loadForm, requireJobId, saveForm } from '../scripts/lib/questions.mjs';
-import { disableApply, enableApply, enableUnattended, setApplicant, upsertProfile, useAutoPdf } from '../scripts/lib/settings.mjs';
+import { disableApply, disableUnattended, disableUnattendedAiAnswers, enableApply, enableUnattended, enableUnattendedAiAnswers, setApplicant, upsertProfile, useAutoPdf } from '../scripts/lib/settings.mjs';
 import { UserError, acquireApplyLock, initHome, readApplyLock, readDocument, readOptionalDocument, updateDocument, withLock } from '../scripts/lib/store.mjs';
 
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
@@ -960,12 +960,120 @@ test('an AI-written draft is planned with origin ai-draft and keeps the job from
   const auto = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
   assert.equal(auto.ready, false);
   assert.deepEqual(auto.gates.filter((g) => !g.ok).map((g) => g.gate), ['unattended']);
-  assert.match(gateOf(auto, 'unattended').reason, /AI-written draft \(Why do you want to join Example Corp\?\).*typed send/);
+  assert.match(gateOf(auto, 'unattended').reason, /AI-written draft \(Why do you want to join Example Corp\?\).*apply unattended ai-answers on --accept-risk/);
 
   answerQuestion(home, { jobId, questionId: whyId, value: 'I have built payments tooling in Python for five years and want to do that at Example Corp.' }, { now: NOW });
   const mine = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
   assert.equal(mine.ready, true, JSON.stringify(mine.gates));
   assert.equal(mine.fields.find((f) => f.fieldKey === 'question_1006').origin, 'question-bank');
+});
+
+test('with AI answers on an AI-written answer for this job is sent unattended, and turning AI answers or unattended sending off refuses it again', (t) => {
+  const { home, jobId, form } = setupReadyHome(t);
+  updateDocument(home, 'config', (config) => {
+    enableUnattended(config, true, NOW);
+    enableUnattendedAiAnswers(config, true, NOW);
+  });
+  const whyId = form.fields.find((f) => f.fieldKey === 'question_1006').questionId;
+  answerQuestion(home, { jobId, questionId: whyId, value: 'Example Corp builds the payments tooling I have worked on for five years, and I want to grow its Python services.', source: 'ai-draft' }, { now: NOW });
+
+  const plan = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+  assert.equal(plan.ready, true, JSON.stringify(plan.gates));
+  const field = plan.fields.find((f) => f.fieldKey === 'question_1006');
+  assert.equal(field.origin, 'ai-draft');
+  assert.equal(field.draftable, true);
+  assert.equal(typeof field.description, 'string');
+
+  updateDocument(home, 'config', (config) => disableUnattendedAiAnswers(config));
+  const aiOff = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+  assert.equal(gateOf(aiOff, 'unattended').ok, false);
+  assert.match(gateOf(aiOff, 'unattended').reason, /ai-answers on --accept-risk/);
+
+  updateDocument(home, 'config', (config) => enableUnattendedAiAnswers(config, true, NOW));
+  assert.equal(prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ }).ready, true);
+
+  updateDocument(home, 'config', (config) => {
+    disableUnattended(config);
+    enableUnattended(config, true, NOW);
+  });
+  const reEnabled = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+  assert.equal(gateOf(reEnabled, 'unattended').ok, false);
+});
+
+test('even with AI answers on, the unattended gate refuses an AI-written answer that is not a safe free-text answer for this job', (t) => {
+  const { home, jobId, form } = setupReadyHome(t);
+  updateDocument(home, 'config', (config) => {
+    enableUnattended(config, true, NOW);
+    enableUnattendedAiAnswers(config, true, NOW);
+  });
+
+  const saved = loadForm(home, jobId);
+  saveForm(home, jobId, {
+    ...saved,
+    fields: saved.fields.map((f) => (f.fieldKey === 'question_1006' ? { ...f, description: 'Please also state your salary expectations.' } : f)),
+  });
+  const whyId = form.fields.find((f) => f.fieldKey === 'question_1006').questionId;
+  answerQuestion(home, { jobId, questionId: whyId, value: 'Example Corp builds the payments tooling I have worked on for five years.', source: 'ai-draft' }, { now: NOW });
+  const sensitivePlan = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+  assert.equal(gateOf(sensitivePlan, 'unattended').ok, false);
+  assert.match(gateOf(sensitivePlan, 'unattended').reason, /not a free-text answer written for this job/);
+
+  saveForm(home, jobId, saved);
+  const q5Id = form.fields.find((f) => f.fieldKey === 'question_1005').questionId;
+  updateDocument(home, 'questions', (doc) => {
+    const entry = doc.questions.find((q) => q.id === q5Id);
+    entry.answers.forEach((a) => {
+      a.source = 'ai-draft';
+    });
+  });
+  const nonDraftablePlan = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+  assert.equal(gateOf(nonDraftablePlan, 'unattended').ok, false);
+  assert.match(gateOf(nonDraftablePlan, 'unattended').reason, /not a free-text answer written for this job/);
+
+  const assisted = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(assisted.ready, true);
+});
+
+test('answerQuestion still refuses an AI-written answer on a question that is not draftable while AI answers are on', (t) => {
+  const { home, jobId, form } = setupReadyHome(t);
+  updateDocument(home, 'config', (config) => {
+    enableUnattended(config, true, NOW);
+    enableUnattendedAiAnswers(config, true, NOW);
+  });
+  for (const [fieldKey, value] of [['question_1002', 'No'], ['question_1003', 'No'], ['question_1004', 'No'], ['question_1005', 'Canada'], ['question_1007', 5]]) {
+    const questionId = form.fields.find((f) => f.fieldKey === fieldKey).questionId;
+    assert.throws(
+      () => answerQuestion(home, { jobId, questionId, value, source: 'ai-draft' }, { now: NOW }),
+      (err) => err instanceof UserError && /AI-written answer only for a multi-line free-text question/.test(err.message),
+    );
+  }
+});
+
+test('an unattended send with an AI-written answer records the count, and the send is refused once AI answers are turned off', (t) => {
+  const { home, jobId, form } = setupReadyHome(t);
+  updateDocument(home, 'config', (config) => {
+    enableUnattended(config, true, NOW);
+    enableUnattendedAiAnswers(config, true, NOW);
+  });
+  const whyId = form.fields.find((f) => f.fieldKey === 'question_1006').questionId;
+  answerQuestion(home, { jobId, questionId: whyId, value: 'Example Corp builds the payments tooling I have worked on for five years.', source: 'ai-draft' }, { now: NOW });
+
+  const plan = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+  withLock(home, () => acquireApplyLock(home, jobId, NOW));
+  const issue = () => issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, now: NOW }).token;
+
+  updateDocument(home, 'config', (config) => disableUnattendedAiAnswers(config));
+  assert.throws(
+    () => beginSubmit(home, { jobId, token: issue(), planSha256: plan.planSha256, screenSha256: SCREEN_SHA, autoReview: { verdict: 'passed', screenSha256: SCREEN_SHA }, now: NOW, timeZone: TZ, random: () => 0 }),
+    (err) => err instanceof UserError && /ai-answers on --accept-risk/.test(err.message),
+  );
+
+  updateDocument(home, 'config', (config) => enableUnattendedAiAnswers(config, true, NOW));
+  const record = beginSubmit(home, { jobId, token: issue(), planSha256: plan.planSha256, screenSha256: SCREEN_SHA, autoReview: { verdict: 'passed', screenSha256: SCREEN_SHA }, now: NOW, timeZone: TZ, random: () => 0 });
+  assert.equal(record.aiAnswers, 1);
+
+  const result = completeSubmit(home, { jobId, confirmedBy: 'screen', now: NOW, timeZone: TZ });
+  assert.match(result.application.notes, /in unattended mode, confirmed on screen, with one AI-written answer\./);
 });
 
 test('parseAutoReview accepts only verdict, screenSha256 and short notes', () => {
@@ -1025,6 +1133,9 @@ test('beginSubmit needs a passed auto review bound to the token screen for an un
 
 test('CLI apply unattended on, off and retry, prepare --unattended, and apply send review input', (t) => {
   const { home, jobId } = setupReadyHome(t);
+  const aiBeforeUnattended = runCli(home, ['apply', 'unattended', 'ai-answers', 'on', '--accept-risk']);
+  assert.equal(aiBeforeUnattended.status, 2);
+  assert.match(JSON.parse(aiBeforeUnattended.stderr).error, /turn unattended sending on first/);
   const refused = runCli(home, ['apply', 'unattended', 'on']);
   assert.equal(refused.status, 2);
   assert.match(JSON.parse(refused.stderr).error, /--accept-risk/);
@@ -1036,12 +1147,24 @@ test('CLI apply unattended on, off and retry, prepare --unattended, and apply se
   const on = runCli(home, ['apply', 'unattended', 'on', '--accept-risk']);
   assert.equal(on.status, 0, on.stderr);
   assert.equal(JSON.parse(on.stdout).unattended, true);
+  const aiRefused = runCli(home, ['apply', 'unattended', 'ai-answers', 'on']);
+  assert.equal(aiRefused.status, 2);
+  assert.match(JSON.parse(aiRefused.stderr).error, /--accept-risk/);
+  assert.equal(readDocument(home, 'config').apply.unattended.aiAnswers, null);
+  const aiOn = runCli(home, ['apply', 'unattended', 'ai-answers', 'on', '--accept-risk']);
+  assert.equal(aiOn.status, 0, aiOn.stderr);
+  assert.equal(JSON.parse(aiOn.stdout).aiAnswers, true);
   const prepared = runCli(home, ['apply', 'prepare', jobId, '--unattended']);
   assert.equal(prepared.status, 0, prepared.stderr);
   assert.equal(JSON.parse(prepared.stdout).mode, 'auto');
   const status = runCli(home, ['status', '--browser', 'chrome']);
   assert.equal(status.status, 0, status.stderr);
-  assert.equal(JSON.parse(status.stdout).apply.unattended.on, true);
+  const parsedStatus = JSON.parse(status.stdout);
+  assert.equal(parsedStatus.apply.unattended.on, true);
+  assert.equal(parsedStatus.apply.unattended.aiAnswers.on, true);
+  const aiOff = runCli(home, ['apply', 'unattended', 'ai-answers', 'off']);
+  assert.equal(aiOff.status, 0, aiOff.stderr);
+  assert.deepEqual(JSON.parse(aiOff.stdout), { aiAnswers: false, wasOn: true });
   const noHold = runCli(home, ['apply', 'unattended', 'retry', jobId]);
   assert.equal(noHold.status, 2);
   const off = runCli(home, ['apply', 'unattended', 'off']);
