@@ -253,12 +253,27 @@ function waitForMenuOption(browser, text, limits) {
   return { snap, hits: matches(snap) };
 }
 
+function suggestionsShown(browser, wanted, selector, limits, snap) {
+  const head = wanted.split(',')[0].trim();
+  if (snap.menuOptions.length > 0 || !head || head === wanted) return snap.menuOptions;
+  browser.fill(selector, head);
+  let waited = 0;
+  let next = browser.read();
+  while (next.menuOptions.length === 0 && waited < limits.suggestMs) {
+    browser.wait(limits.pollMs);
+    waited += limits.pollMs;
+    next = browser.read();
+  }
+  return next.menuOptions;
+}
+
 function pickSuggestion(browser, field, selector, limits) {
   const wanted = cleanText(String(field.value));
   browser.fill(selector, String(field.value));
   const { snap, hits } = waitForMenuOption(browser, wanted, limits);
   if (hits.length !== 1 || !hits[0].id) {
-    throw new FormStop('mismatch', `"${field.label}" has no single suggestion that matches "${wanted}" exactly; set the applicant location to one of the suggestions the site shows.`, { pageText: snap.menuOptions.slice(0, 5).map((option) => option.text).join(' | ').slice(0, 300) });
+    const shown = suggestionsShown(browser, wanted, selector, limits, snap);
+    throw new FormStop('mismatch', `"${field.label}" has no single suggestion that matches "${wanted}" exactly; set the applicant location to one of the suggestions the site shows.`, { pageText: shown.slice(0, 5).map((option) => option.text).join(' | ').slice(0, 300) });
   }
   browser.click(`[id="${cssAttr(hits[0].id)}"]`);
 }

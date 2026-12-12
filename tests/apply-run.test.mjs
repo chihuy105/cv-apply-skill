@@ -601,6 +601,8 @@ test('fillApply stops when no Greenhouse place suggestion matches the applicant 
   assert.equal(result.outcome, 'stopped');
   assert.equal(result.kind, 'mismatch');
   assert.match(result.reason, /"Location" has no single suggestion/);
+  assert.equal(result.pageText, 'Remote, Ontario, Canada');
+  assert.ok(harness.log.some((e) => e.op === 'fill' && e.selector === '[id="candidate-location"]' && e.text === 'Remote'), JSON.stringify(harness.log));
 });
 
 test('fillApply waits for the Greenhouse uploader before attaching the CV', (t) => {
