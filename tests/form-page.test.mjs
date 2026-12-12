@@ -5,6 +5,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
 import { FORM_PROFILE_DIR, FORM_SESSION, FORM_UPLOAD_DIR, READ_SCRIPT, createFormBrowser, guardScript } from '../scripts/lib/form-browser.mjs';
@@ -834,6 +835,183 @@ process.stdout.write(JSON.stringify({ success: true, data: { ok: true } }) + '\\
   ]) {
     assert.throws(fn, (err) => err instanceof FormStop && err.kind === 'refused');
   }
+});
+
+test('createFormBrowser turns a covered click into a covered stop and leaves a covered submit unclicked', (t) => {
+  const tmp = makeTmp(t);
+  const home = join(tmp, 'home');
+  mkdirSync(home, { recursive: true });
+  const binPath = join(tmp, 'fake-agent-browser');
+  const logPath = join(tmp, 'ab.log');
+  const statePath = join(tmp, 'state.json');
+
+  const fakeScript = `#!/usr/bin/env node
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
+const argv = process.argv.slice(2);
+const stdin = readFileSync(0, 'utf8');
+appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ argv, stdin }) + '\\n');
+const state = existsSync(${JSON.stringify(statePath)}) ? JSON.parse(readFileSync(${JSON.stringify(statePath)}, 'utf8')) : {};
+if (argv.includes('url')) {
+  process.stdout.write(JSON.stringify({ success: true, data: { url: 'https://job-boards.greenhouse.io/gitlab/jobs/8955474002' } }) + '\\n');
+  process.exit(0);
+}
+if (argv.includes('eval')) {
+  process.stdout.write(JSON.stringify({ success: true, data: { result: JSON.stringify(state.guard) } }) + '\\n');
+  process.exit(0);
+}
+if (state.fail && (argv.includes('click') || argv.includes('check'))) {
+  process.stdout.write(JSON.stringify({ success: false, error: state.fail }) + '\\n');
+  process.exit(1);
+}
+process.stdout.write(JSON.stringify({ success: true, data: { ok: true } }) + '\\n');
+`;
+  writeFileSync(binPath, fakeScript, { mode: 0o755 });
+  chmodSync(binPath, 0o755);
+
+  const page = formPage({ source: 'greenhouse', sourceId: '8955474002', board: 'gitlab' });
+  const browser = createFormBrowser({ bin: binPath, home, page });
+  const radioGuard = { count: 1, tag: 'input', type: 'radio', visible: true, disabled: false };
+  const submitGuard = { count: 1, tag: 'button', type: 'submit', submitLike: true, visible: true, disabled: false, text: 'Submit application' };
+  const covered = "Element '[id=\"question_1\"]' is covered by <h4.text-white> at its click point, so the input would land on that element instead. Dismiss or interact with the covering element first (it is often a dialog, banner, or sticky header).";
+  const logs = () => readFileSync(logPath, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+
+  writeFileSync(statePath, JSON.stringify({ guard: radioGuard, fail: covered }));
+  assert.throws(
+    () => browser.check('[id="question_1"]'),
+    (err) => err instanceof FormStop && err.kind === 'covered' && err.details.pageText === '<h4.text-white>' && !err.message.includes('<h4'),
+  );
+  const checkEval = logs().filter((entry) => entry.argv.includes('eval')).at(-1);
+  assert.ok(checkEval.stdin.includes('const reveal = true;'));
+
+  writeFileSync(statePath, JSON.stringify({ guard: submitGuard, fail: covered }));
+  browser.checkSubmit();
+  const submitCheckEval = logs().filter((entry) => entry.argv.includes('eval')).at(-1);
+  assert.ok(submitCheckEval.stdin.includes('const reveal = false;'));
+
+  assert.throws(
+    () => browser.submit(),
+    (err) => err instanceof FormStop && err.kind === 'covered',
+  );
+  assert.equal(browser.wasClicked(), false);
+  const submitEval = logs().filter((entry) => entry.argv.includes('eval')).at(-1);
+  assert.ok(submitEval.stdin.includes('const reveal = true;'));
+
+  writeFileSync(statePath, JSON.stringify({ guard: { count: 1, tag: 'input', type: 'text' } }));
+  assert.doesNotThrow(() => browser.fill('[id="first_name"]', 'Ada'));
+
+  writeFileSync(statePath, JSON.stringify({ guard: submitGuard, fail: 'timed out waiting for the page' }));
+  assert.throws(
+    () => browser.submit(),
+    (err) => !(err instanceof FormStop) && /timed out waiting for the page/.test(err.message),
+  );
+  assert.equal(browser.wasClicked(), true);
+});
+
+test('createFormBrowser moves a control out from under the Lever cookie banner on the saved Palantir form in real agent-browser', { skip: hasAgentBrowser ? false : 'agent-browser is not installed' }, async (t) => {
+  const banner = '<div role="dialog" aria-live="polite" aria-label="cookieconsent" class="cc-window cc-banner cc-type-opt-in cc-theme-block cc-bottom" style="position:fixed;left:0;right:0;bottom:0;height:84px;z-index:9999;overflow:hidden;background:#111"><div class="momentum-body"><div class="message message-inverse flex-column"><div class="message-buttons cc-desktop" style="position:absolute;right:16px;top:24px"><button class="button button-sm cc-btn cc-deny">Deny</button><button class="button button-sm button-primary cc-btn cc-allow">Accept</button></div><h4 class="text-white" style="margin:0;color:#fff;height:84px;line-height:84px;padding-left:16px">Privacy Notice</h4></div></div></div>';
+  const html = leverFixture.replace('</body>', `${banner}</body>`);
+  const home = mkdtempSync(join(tmpdir(), 'cv-apply-cover-'));
+  const pageDir = mkdtempSync(join(tmpdir(), 'cv-apply-cover-page-'));
+  const pagePath = join(pageDir, 'apply.html');
+  writeFileSync(pagePath, html);
+  const session = `cv-apply-cover-test-${process.pid}`;
+  const url = pathToFileURL(pagePath).href;
+  const page = {
+    source: 'lever',
+    url,
+    check: () => null,
+    checkSubmitted: () => null,
+    resumeSelector: '[id="resume-upload-input"]',
+    submitSelector: 'form#application-form #btn-submit, form#application-form .template-btn-submit',
+  };
+  const browser = createFormBrowser({ home, page, session, headed: false });
+  t.after(() => {
+    browser.close();
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    rmSync(pageDir, { recursive: true, force: true });
+  });
+
+  const launch = ['--session', session, '--json', '--profile', join(home, FORM_PROFILE_DIR), '--no-webmcp'];
+  const run = (args, input) => {
+    const result = spawnSync('agent-browser', [...launch, ...args], { encoding: 'utf8', timeout: 120000, input: input ?? '', maxBuffer: 64 * 1024 * 1024 });
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    return JSON.parse(result.stdout).data;
+  };
+  const evalJson = (script) => {
+    const data = run(['eval', '--stdin'], script);
+    return JSON.parse(typeof data === 'string' ? data : data.result);
+  };
+  const consent = '[name="cards[73796cde-fc01-4758-9002-c85155f3503d][field0]"][value="Yes, I consent"]';
+  const noConsent = '[name="cards[73796cde-fc01-4758-9002-c85155f3503d][field0]"][value="No, I do not consent"]';
+  const submitButton = '#btn-submit';
+  const underBanner = (selector) => `(() => {
+    const element = document.querySelector(${JSON.stringify(selector)});
+    const box = element.getBoundingClientRect();
+    window.scrollBy(0, box.top + box.height / 2 - (window.innerHeight - 40));
+    return JSON.stringify(true);
+  })()`;
+  const probe = (selector) => `(() => {
+    const element = document.querySelector(${JSON.stringify(selector)});
+    const box = element.getBoundingClientRect();
+    const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+    const banner = document.querySelector('.cc-window');
+    const style = banner ? getComputedStyle(banner) : null;
+    return JSON.stringify({
+      checked: element.checked === true,
+      underBanner: Boolean(hit && hit.closest('.cc-window')),
+      hitSelf: hit === element,
+      bannerShown: Boolean(banner && banner.isConnected && style.display !== 'none' && style.visibility !== 'hidden'),
+      scrollY: window.scrollY,
+      cookie: document.cookie,
+    });
+  })()`;
+
+  browser.resetProfile();
+  browser.open();
+  run(['set', 'viewport', '1280', '720']);
+
+  evalJson(underBanner(consent));
+  const before = evalJson(probe(consent));
+  assert.equal(before.underBanner, true);
+  assert.equal(before.checked, false);
+  browser.check(consent);
+  const after = evalJson(probe(consent));
+  assert.equal(after.checked, true);
+  assert.equal(after.hitSelf, true);
+  assert.equal(after.bannerShown, true);
+  assert.equal(after.cookie.includes('cookieconsent_status'), false);
+
+  evalJson(underBanner(submitButton));
+  const submitBefore = evalJson(probe(submitButton));
+  assert.equal(submitBefore.underBanner, true);
+  browser.checkSubmit();
+  assert.equal(evalJson(probe(submitButton)).scrollY, submitBefore.scrollY);
+
+  evalJson(`(() => {
+    const overlay = document.createElement('div');
+    overlay.id = 'cv-fixture-modal';
+    overlay.style.cssText = 'position:fixed;inset:0;z-index:10000;background:rgba(0,0,0,0.4)';
+    document.body.appendChild(overlay);
+    return JSON.stringify(true);
+  })()`);
+  assert.throws(
+    () => browser.check(noConsent),
+    (err) => err instanceof FormStop && err.kind === 'covered' && err.details.pageText.includes('cv-fixture-modal'),
+  );
+  assert.deepEqual(
+    evalJson(`(() => JSON.stringify({
+      yes: document.querySelector(${JSON.stringify(consent)}).checked,
+      no: document.querySelector(${JSON.stringify(noConsent)}).checked,
+      overlay: Boolean(document.getElementById('cv-fixture-modal')),
+      banner: Boolean(document.querySelector('.cc-window')),
+    }))()`),
+    { yes: true, no: false, overlay: true, banner: true },
+  );
+  assert.throws(
+    () => browser.submit(),
+    (err) => err instanceof FormStop && err.kind === 'covered',
+  );
+  assert.equal(browser.wasClicked(), false);
 });
 
 test('READ_SCRIPT reads saved Ashby form in real agent-browser and parseAshbyForm classifies every entry', { skip: hasAgentBrowser ? false : 'agent-browser is not installed' }, async (t) => {
