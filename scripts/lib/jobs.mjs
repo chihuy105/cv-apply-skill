@@ -379,12 +379,21 @@ function searchLine(search) {
   return `- ${label} "${search.keyword}" (${search.profileIds.join(', ')}): ${status}`;
 }
 
+function jobPagesLine(pages) {
+  const counts = `${pages.opened} of at most ${pages.limit} opened, ${pages.saved} descriptions saved, ${pages.failed} could not be read, ${pages.deferred} left for a later run.`;
+  const stop = pages.stop ? ` Stopped (${pages.stop.state}) at ${pages.stop.url}: ${pages.stop.reason}` : '';
+  const reason = pages.reason ? ` Reason: ${pages.reason}` : '';
+  return `- ${counts}${stop}${reason}`;
+}
+
 export function formatRunMarkdown(summary) {
   const lines = [`# cv-apply discovery run ${summary.id}`, '', `Started ${summary.startedAt}, finished ${summary.finishedAt}.`, outcomeSentence(summary), ''];
   if (summary.allSourcesFailed) lines.push(ALL_SOURCES_FAILED, '');
   lines.push('## Sources', '');
   for (const entry of summary.sources) lines.push(sourceLine(entry));
   lines.push('');
+  const jobPages = summary.descriptions && summary.descriptions.jobPages;
+  if (jobPages && (jobPages.opened > 0 || jobPages.stop || jobPages.reason)) lines.push('## LinkedIn job pages', '', jobPagesLine(jobPages), '');
   const boards = Array.isArray(summary.boards) ? summary.boards : [];
   if (boards.length > 0) {
     lines.push('## Company job boards', '');

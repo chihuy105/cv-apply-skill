@@ -9,7 +9,7 @@ export const MAX_DESCRIPTION = 50000;
 export const MAX_DESCRIPTION_FILES = 3000;
 export const DESCRIPTION_RETENTION_DAYS = 60;
 export const DESCRIPTIONS_DIR = 'descriptions';
-export const DESCRIPTION_SOURCES = ['board-api', 'pasted'];
+export const DESCRIPTION_SOURCES = ['board-api', 'detail-page', 'pasted'];
 export const OPEN_MARKER = '<<<JOB_DESCRIPTION';
 export const CLOSE_MARKER = 'JOB_DESCRIPTION>>>';
 export const CLIP_NOTE = '[cv-apply: the rest of this description was cut at 50,000 characters]';
@@ -117,21 +117,21 @@ function removeDescriptionFile(home, job) {
   return had;
 }
 
-export function acceptsBoardDescription(job) {
+export function acceptsBoardDescription(job, source = 'board-api') {
   if (!job || typeof job !== 'object' || job.descriptionForgottenAt) return false;
   if (job.status === 'closed' || job.status === 'skipped') return false;
-  return !job.descriptionFile || job.descriptionSource === 'board-api';
+  return !job.descriptionFile || job.descriptionSource === source;
 }
 
-export function saveBoardDescriptions(home, doc, texts, { now, onlyMissing = false }) {
+export function saveBoardDescriptions(home, doc, texts, { now, onlyMissing = false, source = 'board-api' }) {
   const result = { saved: 0, errors: [] };
   for (const [id, text] of texts) {
     const job = Object.hasOwn(doc.jobs, id) ? doc.jobs[id] : null;
-    if (!acceptsBoardDescription(job) || (onlyMissing && job.descriptionFile)) continue;
+    if (!acceptsBoardDescription(job, source) || (onlyMissing && job.descriptionFile)) continue;
     const cleaned = cleanDescription(text);
     if (!cleaned || (job.descriptionFile && job.descriptionSha256 === sha256(cleaned))) continue;
     try {
-      if (writeJobDescription(home, job, cleaned, { source: 'board-api', now })) result.saved += 1;
+      if (writeJobDescription(home, job, cleaned, { source, now })) result.saved += 1;
     } catch (err) {
       result.errors.push(`${id}: ${err instanceof Error ? err.message : String(err)}`);
     }

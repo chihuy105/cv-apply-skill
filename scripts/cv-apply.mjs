@@ -26,6 +26,7 @@ import {
   removeProfile,
   setApplicant,
   setDailyCap,
+  setLinkedinDetail,
   upsertProfile,
   useAutoPdf,
   useOwnPdf,
@@ -101,6 +102,7 @@ const USAGE = `Usage: cv-apply <command>
   cv local list
   cv local remove <cvId>
   cap set <n> [--accept-risk]
+  detail set <n>              (LinkedIn job pages one agent-browser discovery run may open, 0 to 25, default 10)
   profile upsert              (one profile as JSON on stdin)
   profile from-url            (one LinkedIn job search URL on stdin)
   profile remove <id>
@@ -499,6 +501,10 @@ async function run(argv) {
     case 'cap':
       if (sub !== 'set' || rest.length !== 1) throw usage();
       print(updateDocument(home, 'config', (config) => setDailyCap(config, rest[0], values['accept-risk'] === true)));
+      return 0;
+    case 'detail':
+      if (sub !== 'set' || rest.length !== 1) throw usage();
+      print(updateDocument(home, 'config', (config) => setLinkedinDetail(config, rest[0])));
       return 0;
     case 'profile': {
       if (sub === 'list' && rest.length === 0) {
