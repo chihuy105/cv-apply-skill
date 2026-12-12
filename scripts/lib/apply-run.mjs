@@ -18,6 +18,8 @@ import {
   optionSelector,
   optionText,
   pageStop,
+  placeQuestion,
+  placeSearches,
   readAshbyField,
   readField,
   revealedField,
@@ -294,22 +296,35 @@ function suggestionsShown(browser, wanted, enter, limits, snap) {
   return next.menuOptions;
 }
 
-function pickSuggestion(browser, field, selector, limits, { lever = false } = {}) {
+function pickSuggestion(browser, field, selector, limits) {
   const wanted = cleanText(String(field.value));
-  const enter = (text) => (lever ? browser.search(selector, text) : browser.fill(selector, text));
-  const choose = lever
-    ? (options) => {
-      const hit = choosePlace(options, wanted);
-      return hit ? [hit] : [];
-    }
-    : exactOptions(wanted);
+  const enter = (text) => browser.fill(selector, text);
   enter(String(field.value));
-  const { snap, hits } = waitForMenuOption(browser, choose, limits);
+  const { snap, hits } = waitForMenuOption(browser, exactOptions(wanted), limits);
   if (hits.length !== 1 || !hits[0].id) {
     const shown = suggestionsShown(browser, wanted, enter, limits, snap);
     throw new FormStop('mismatch', `"${field.label}" has no single suggestion that matches "${wanted}"; set the applicant location to one of the suggestions the site shows.`, { pageText: shown.slice(0, 5).map((option) => option.text).join(' | ').slice(0, 300) });
   }
   browser.click(`[id="${cssAttr(hits[0].id)}"]`);
+}
+
+function pickLeverPlace(browser, field, selector, limits) {
+  const wanted = cleanText(String(field.value));
+  const choose = (options) => {
+    const hit = choosePlace(options, wanted);
+    return hit && hit.id ? [hit] : [];
+  };
+  let shown = [];
+  for (const text of placeSearches(wanted)) {
+    browser.search(selector, text);
+    const { snap, hits } = waitForMenuOption(browser, choose, limits);
+    if (hits.length === 1) {
+      browser.click(`[id="${cssAttr(hits[0].id)}"]`);
+      return;
+    }
+    if (snap.menuOptions.length > 0) shown = snap.menuOptions;
+  }
+  throw new FormStop('mismatch', placeQuestion(field.label, wanted), { pageText: shown.slice(0, 5).map((option) => option.text).join(' | ').slice(0, 300) });
 }
 
 function applyAshbyField(browser, field, entry, limits) {
@@ -399,7 +414,7 @@ function applyField(browser, field, read, controls, ctx, snapshot, limits) {
   }
 
   if (isLeverPlace(source, field)) {
-    pickSuggestion(browser, field, sel, limits, { lever: true });
+    pickLeverPlace(browser, field, sel, limits);
     return;
   }
 
