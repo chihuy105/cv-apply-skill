@@ -85,6 +85,24 @@ test('parseGreenhouseJobs maps synthetic fixture data and validates entries', ()
   assert.throws(() => parseGreenhouseJobs('{}', entry), FetchError);
 });
 
+test('parseGreenhouseJobs links jobs on Greenhouse EU job boards to the EU host and keeps the job number as id', () => {
+  const doc = {
+    jobs: [
+      { id: 4999299101, title: 'Pre-Sales Engineer', absolute_url: 'https://job-boards.eu.greenhouse.io/idnow/jobs/4999299101', location: { name: 'Munich, Germany' } },
+      { id: 4999299102, title: 'Backend Engineer', absolute_url: 'https://job-boards.eu.greenhouse.io.evil.example/idnow/jobs/4999299102', location: { name: 'Munich, Germany' } },
+      { id: 4999299103, title: 'Mobile Engineer', absolute_url: 'https://boards.greenhouse.io/idnow/jobs/4999299103', location: { name: 'Remote' } },
+    ],
+    meta: { total: 3 },
+  };
+  const parsed = parseGreenhouseJobs(JSON.stringify(doc), { board: 'IDnow', company: 'IDnow' });
+  assert.deepEqual(parsed.cards.map((card) => [card.id, card.url]), [
+    ['4999299101', 'https://job-boards.eu.greenhouse.io/idnow/jobs/4999299101'],
+    ['4999299102', 'https://job-boards.greenhouse.io/idnow/jobs/4999299102'],
+    ['4999299103', 'https://job-boards.greenhouse.io/idnow/jobs/4999299103'],
+  ]);
+  for (const card of parsed.cards) assert.equal(identifyJobUrl(card.url).sourceId, card.id);
+});
+
 test('matchingProfiles returns one id for each profile with a matching keyword', () => {
   assert.deepEqual(matchingProfiles('Senior Flutter Engineer', profiles), ['mobile']);
   assert.deepEqual(matchingProfiles('Senior C++ Engineer', profiles), []);

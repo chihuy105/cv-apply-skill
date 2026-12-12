@@ -12,7 +12,7 @@ import { countPdfPages, findSampleContentInPdf, readGeneratedPdf } from './pdf.m
 import { mentionsSensitive, requireJobId, resolveForm } from './questions.mjs';
 import { sampleContentReason } from './sample-content.mjs';
 import { applicantOf, applySettings, companyKey, isLocalCvId, listApplySources } from './settings.mjs';
-import { SOURCES, identifyJobUrl } from './sources.mjs';
+import { SOURCES, greenhouseRegionOfUrl, identifyJobUrl } from './sources.mjs';
 import { SCHEMA_VERSION, UserError, assertNoApplyLock, readApplyLock, readDocument, readOptionalDocument, releaseApplyLock, withLock, writeDocument } from './store.mjs';
 
 export const SUBMISSIONS_DIR = 'submissions';
@@ -410,7 +410,8 @@ function buildFields({ home, job, applicant, pdf }) {
     };
   }
 
-  const parsedSource = job.source === 'lever' || job.source === 'ashby' || (job.source === 'greenhouse' && !String(job.sourceId).startsWith('eu-'));
+  const euGreenhouse = job.source === 'greenhouse' && (String(job.sourceId).startsWith('eu-') || greenhouseRegionOfUrl(job.url) === 'eu');
+  const parsedSource = job.source === 'lever' || job.source === 'ashby' || (job.source === 'greenhouse' && !euGreenhouse);
   if (!parsedSource) {
     return {
       form: {
@@ -418,7 +419,9 @@ function buildFields({ home, job, applicant, pdf }) {
         onScreen: true,
         reason: 'This form is known only on screen; the site adapter reads every field before anything is filled.',
       },
-      formGate: { gate: 'form', ok: true, reason: null },
+      formGate: euGreenhouse
+        ? { gate: 'form', ok: false, reason: "cv-apply does not fill forms on Greenhouse's EU job boards yet; apply to this job on its own page." }
+        : { gate: 'form', ok: true, reason: null },
       fields: [
         { section: 'standard', fieldKey: 'resume', label: 'Resume/CV', kind: 'file', required: true, value: pdf ? pdf.name : null, origin: 'cv-pdf' },
         { section: 'standard', fieldKey: 'first_name', label: 'First Name', kind: 'text', required: true, value: applicant ? applicant.firstName : null, origin: 'applicant' },

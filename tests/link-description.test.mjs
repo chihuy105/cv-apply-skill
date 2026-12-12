@@ -198,19 +198,24 @@ test('addManualJobFromInput makes no network call and adds no note when precondi
   assert.equal(stub.calls.length, 0);
 });
 
-test('addManualJobFromInput notes Greenhouse EU ids without making network calls', async (t) => {
+test('addManualJobFromInput reads the description of a job on Greenhouse EU job boards through the Greenhouse job board API', async (t) => {
   const home = makeHome(t, [{ source: 'greenhouse', board: 'fabrikam', company: 'Fabrikam' }]);
-  const stub = stubFetch({});
+  const stub = stubFetch({
+    'https://boards-api.greenhouse.io/robots.txt': { body: 'User-agent: *\nDisallow: /embed/\n' },
+    'https://boards-api.greenhouse.io/v1/boards/fabrikam/jobs/8172510': { body: greenhouseFixture },
+  });
   const result = await addManualJobFromInput(
     home,
     { title: 'Engineer', company: 'Fabrikam', url: 'https://job-boards.eu.greenhouse.io/fabrikam/jobs/8172510' },
-    { now: NOW, fetchImpl: stub.fetchImpl },
+    { now: NOW, fetchImpl: stub.fetchImpl, sleep: async () => {} },
   );
   assert.equal(result.outcome, 'new');
-  assert.equal(result.id, 'greenhouse:eu-8172510');
-  assert.match(result.descriptionNote, /EU/);
-  assert.equal(result.job.descriptionFile, undefined);
-  assert.equal(stub.calls.length, 0);
+  assert.equal(result.id, 'greenhouse:8172510');
+  assert.equal(result.job.url, 'https://job-boards.eu.greenhouse.io/fabrikam/jobs/8172510');
+  assert.equal('descriptionNote' in result, false);
+  assert.equal(result.job.descriptionSource, 'board-api');
+  assert.equal(readFileSync(join(home, result.job.descriptionFile), 'utf8'), 'Build things.\n- Python\n- Go\n');
+  assert.deepEqual(stub.calls.map((call) => call.url), ['https://boards-api.greenhouse.io/robots.txt', 'https://boards-api.greenhouse.io/v1/boards/fabrikam/jobs/8172510']);
 });
 
 test('addManualJobFromInput adds job with descriptionNote when fetch or parse fails', async (t) => {

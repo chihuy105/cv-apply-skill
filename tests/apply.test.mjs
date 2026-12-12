@@ -1548,3 +1548,20 @@ test('prepareApply plans LinkedIn Easy Apply fields, saved form questions, and L
   const ghOk = prepareApply(home, ghJobId, { now: NOW, timeZone: TZ });
   assert.equal(gateOf(ghOk, 'pdf').ok, true);
 });
+
+test('prepareApply is not ready for a Greenhouse job on the EU job boards and says why', (t) => {
+  for (const change of [{ url: 'https://job-boards.eu.greenhouse.io/examplecorp/jobs/4012345' }, { sourceId: 'eu-4012345' }]) {
+    const { home, jobId } = setupReadyHome(t);
+    updateDocument(home, 'jobs', (doc) => {
+      Object.assign(doc.jobs[jobId], change);
+    });
+    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(plan.ready, false);
+    assert.equal(plan.form.known, false);
+    assert.equal(gateOf(plan, 'form').ok, false);
+    assert.match(gateOf(plan, 'form').reason, /Greenhouse's EU job boards/);
+  }
+  const { home, jobId } = setupReadyHome(t);
+  const usPlan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(gateOf(usPlan, 'form').ok, true);
+});
