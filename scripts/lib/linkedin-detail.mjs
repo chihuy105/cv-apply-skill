@@ -1,0 +1,211 @@
+import { titleMatches } from './ats.mjs';
+import { htmlToText } from './descriptions.mjs';
+import { decodeEntities, innerOfElementAt } from './jobs.mjs';
+import { normalizeCompanyName } from './settings.mjs';
+import { identifyJobUrl } from './sources.mjs';
+
+export const DETAIL_SETTLE_MS = 2500;
+export const DETAIL_MIN_DELAY_MS = 8000;
+export const DETAIL_DELAY_SPREAD_MS = 7000;
+export const DETAIL_BUDGET_MS = 300000;
+export const UNREADABLE_IN_A_ROW = 2;
+export const MAX_APPLY_URL = 2000;
+export const MAX_DETAIL_HTML = 400000;
+const JOB_ID = /^\d{6,20}$/;
+const ABOUT_HEADING = /<h2\b[^>]*>\s*About the job\s*<\/h2>/i;
+const TEXT_BOX = /<[a-zA-Z][a-zA-Z0-9-]*\b[^>]*\bdata-testid="expandable-text-box"[^>]*>/gi;
+const TOP_CARD = /<section\b[^>]*\baria-label="Primary content"[^>]*>/i;
+const PAGE_JOB_KEY = /\bcomponentkey="JobDetails[A-Za-z_]*_(\d{6,20})"/g;
+const NEXT_SECTION = /\bcomponentkey="JobDetails/;
+const EASY_APPLY = /<(?:button|a)\b[^>]*\baria-label="\s*Easy Apply\b[^"]*"/i;
+const APPLY_CONTROL = /<(button|a)\b[^>]*\baria-label="\s*Apply\b[^"]*"[^>]*>/i;
+const HREF = /\bhref="([^"]*)"/i;
+const BUTTON = /<button\b[^>]*>[\s\S]*?<\/button>/gi;
+const REDIRECT_PATH = /^\/redir\/redirect\/?$/;
+
+export const DETAIL_READ_SCRIPT = String.raw`(() => {
+  const max = ${MAX_DETAIL_HTML};
+  const top = document.querySelector('section[aria-label="Primary content"]');
+  const heading = Array.from(document.querySelectorAll('h2')).find((element) => element.textContent.replace(/\s+/g, ' ').trim() === 'About the job');
+  const boxes = Array.from(document.querySelectorAll('[data-testid="expandable-text-box"]'));
+  const box = heading ? boxes.find((element) => heading.compareDocumentPosition(element) & Node.DOCUMENT_POSITION_FOLLOWING) : boxes[0];
+  const parts = [];
+  if (top) parts.push(top.outerHTML);
+  if (heading) parts.push('<h2>About the job</h2>');
+  if (box) parts.push(box.outerHTML);
+  return JSON.stringify({ url: location.href, html: parts.join('\n').slice(0, max) });
+})()`;
+
+function isLinkedInHost(hostname) {
+  const host = String(hostname ?? '').toLowerCase();
+  return host === 'linkedin.com' || host.endsWith('.linkedin.com');
+}
+
+export function externalApplyUrl(raw) {
+  const text = decodeEntities(String(raw ?? '')).trim();
+  if (!text) return null;
+  let url;
+  try {
+    url = new URL(text, 'https://www.linkedin.com');
+  } catch {
+    return null;
+  }
+  if (isLinkedInHost(url.hostname)) {
+    if (!REDIRECT_PATH.test(url.pathname)) return null;
+    const target = url.searchParams.get('url');
+    if (!target) return null;
+    try {
+      url = new URL(target);
+    } catch {
+      return null;
+    }
+  }
+  if (url.protocol !== 'https:' || url.username || url.password || isLinkedInHost(url.hostname)) return null;
+  const value = url.toString();
+  return value.length <= MAX_APPLY_URL ? value : null;
+}
+
+function readDescription(html, from) {
+  const box = [...html.matchAll(TEXT_BOX)].find((match) => match.index >= from);
+  if (!box) return { start: null, text: null };
+  const rest = html.slice(box.index);
+  const end = rest.search(NEXT_SECTION);
+  const scoped = end > 0 ? rest.slice(0, end) : rest;
+  const text = htmlToText(innerOfElementAt(scoped, 0).replace(BUTTON, ' '));
+  return { start: box.index, text: text || null };
+}
+
+export function parseJobPage(html, jobId) {
+  const source = String(html ?? '');
+  const ids = [...source.matchAll(PAGE_JOB_KEY)].map((match) => match[1]);
+  const jobShown = ids.length === 0 ? null : ids.includes(String(jobId));
+  const heading = ABOUT_HEADING.exec(source);
+  const description = readDescription(source, heading ? heading.index : 0);
+  const end = heading ? heading.index : description.start ?? source.length;
+  const card = TOP_CARD.exec(source);
+  const top = source.slice(card && card.index < end ? card.index : 0, end);
+  let easyApply = null;
+  let applyUrl = null;
+  if (EASY_APPLY.test(top)) {
+    easyApply = true;
+  } else {
+    const control = APPLY_CONTROL.exec(top);
+    if (control) {
+      easyApply = false;
+      const href = control[1].toLowerCase() === 'a' ? HREF.exec(control[0]) : null;
+      applyUrl = href ? externalApplyUrl(href[1]) : null;
+    }
+  }
+  return { jobShown, description: description.text, easyApply, applyUrl };
+}
+
+export function pickDetailJobs(candidates, { profiles, blocklist = [], limit }) {
+  if (!Number.isInteger(limit) || limit <= 0) return { jobs: [], deferred: 0 };
+  const blocked = new Set(blocklist.map(normalizeCompanyName));
+  const text = (value) => (typeof value === 'string' ? value : '');
+  const eligible = candidates
+    .filter((job) => JOB_ID.test(String(job.sourceId ?? '')))
+    .filter((job) => !(job.normalizedCompany && blocked.has(job.normalizedCompany)))
+    .filter((job) => profiles.some((profile) => (job.profileIds ?? []).includes(profile.id) && profile.search.keywords.some((keyword) => titleMatches(job.title, keyword))))
+    .sort((a, b) => {
+      const fa = text(a.descriptionFailedAt);
+      const fb = text(b.descriptionFailedAt);
+      if ((fa === '') !== (fb === '')) return fa === '' ? -1 : 1;
+      if (fa !== fb) return fa.localeCompare(fb);
+      const pa = text(a.postedAt);
+      const pb = text(b.postedAt);
+      if ((pa === '') !== (pb === '')) return pa === '' ? 1 : -1;
+      return pb.localeCompare(pa) || text(b.firstSeenAt).localeCompare(text(a.firstSeenAt)) || a.id.localeCompare(b.id);
+    });
+  return { jobs: eligible.slice(0, limit), deferred: Math.max(0, eligible.length - limit) };
+}
+
+export function emptyDetailResult(limit) {
+  return { descriptionSource: 'detail-page', limit, texts: new Map(), details: new Map(), failed: [], deferred: 0, opened: 0, reason: null, stop: null };
+}
+
+function jobIdOfUrl(url) {
+  try {
+    const found = identifyJobUrl(url);
+    return found.source === 'linkedin' ? found.sourceId : null;
+  } catch {
+    return null;
+  }
+}
+
+function parseDetailRead(raw) {
+  let value;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  return value && typeof value === 'object' && typeof value.html === 'string' ? value : null;
+}
+
+export async function readLinkedInDetails({ browser, guard, isBrowserError = () => false, candidates, profiles, blocklist = [], limit, sleep, random = Math.random, now = Date.now }) {
+  const result = emptyDetailResult(limit);
+  const picked = pickDetailJobs(candidates, { profiles, blocklist, limit });
+  result.deferred = picked.deferred;
+  if (picked.jobs.length === 0) return result;
+  const started = now();
+  let position = 0;
+  let unreadable = 0;
+  const leave = (reason) => {
+    result.deferred += picked.jobs.length - position;
+    if (reason) result.reason = reason;
+  };
+  try {
+    for (; position < picked.jobs.length; position += 1) {
+      const job = picked.jobs[position];
+      const delay = DETAIL_MIN_DELAY_MS + Math.floor(random() * DETAIL_DELAY_SPREAD_MS);
+      if (now() - started + delay + DETAIL_SETTLE_MS > DETAIL_BUDGET_MS) {
+        leave(`the ${DETAIL_BUDGET_MS / 1000} seconds cv-apply spends reading LinkedIn job pages per run were used up; the rest are read in a later run.`);
+        break;
+      }
+      await sleep(delay);
+      const url = `https://www.linkedin.com/jobs/view/${job.sourceId}/`;
+      result.opened += 1;
+      browser.open(url);
+      let check = guard(browser);
+      if (check.state === 'ok') {
+        browser.wait(DETAIL_SETTLE_MS);
+        check = guard(browser);
+      }
+      let read = null;
+      if (check.state === 'ok') {
+        read = parseDetailRead(browser.evaluate(DETAIL_READ_SCRIPT));
+        check = guard(browser);
+      }
+      if (check.state !== 'ok') {
+        result.stop = { state: check.state, reason: check.reason, url };
+        leave(null);
+        break;
+      }
+      const parsed = read !== null && jobIdOfUrl(check.url) === job.sourceId ? parseJobPage(read.html, job.sourceId) : null;
+      if (parsed === null || parsed.jobShown === false || parsed.description === null) {
+        result.failed.push(job.id);
+        unreadable += 1;
+        if (unreadable >= UNREADABLE_IN_A_ROW) {
+          position += 1;
+          leave(`${UNREADABLE_IN_A_ROW} LinkedIn job pages in a row showed no job description cv-apply could read (the last was ${url}), so LinkedIn's job page may have changed; the rest are read in a later run.`);
+          break;
+        }
+        continue;
+      }
+      unreadable = 0;
+      result.texts.set(job.id, parsed.description);
+      result.details.set(job.id, { easyApply: parsed.easyApply, applyUrl: parsed.applyUrl });
+    }
+  } catch (err) {
+    if (!isBrowserError(err)) throw err;
+    leave(`Reading LinkedIn job pages stopped: ${err.message}; the rest are read in a later run.`);
+  } finally {
+    if (result.opened > 0) {
+      try {
+        browser.close();
+      } catch {}
+    }
+  }
+  return result;
+}
