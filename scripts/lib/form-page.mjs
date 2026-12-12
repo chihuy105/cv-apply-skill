@@ -459,6 +459,14 @@ export function fieldSelector(source, fieldKey, optionValue = null) {
   return base;
 }
 
+export function optionText(source, control) {
+  return source === 'greenhouse' ? cleanText(control.label) : control.value;
+}
+
+export function optionSelector(source, fieldKey, control) {
+  return source === 'greenhouse' ? `[id="${cssAttr(control.id)}"]` : fieldSelector(source, fieldKey, control.value);
+}
+
 const GREENHOUSE_SCREEN_IDS = new Map([['location', ['location', 'candidate-location']]]);
 
 function screenKeys(source, key) {
@@ -470,7 +478,7 @@ export function controlsFor(snapshot, source, fieldKey) {
   if (!key || !snapshot || !Array.isArray(snapshot.controls)) return [];
   if (source !== 'greenhouse') return snapshot.controls.filter((control) => control.name === key);
   const ids = screenKeys(source, key);
-  return snapshot.controls.filter((control) => ids.includes(control.id));
+  return snapshot.controls.filter((control) => ids.includes(control.id) || (control.type === 'checkbox' && control.name === key));
 }
 
 export function readField(field, controls, { snapshot, pdfName = null, options = [], source = null } = {}) {
@@ -511,11 +519,12 @@ export function readField(field, controls, { snapshot, pdfName = null, options =
       return { present, onScreen: list[0].checked === true };
     }
     if (list.length === 1 && field.kind === 'checkbox' && options.length > 0) {
-      return { present, onScreen: list[0].checked === true ? [list[0].value || options[0]] : [] };
+      const shown = source === 'greenhouse' ? options[0] : list[0].value || options[0];
+      return { present, onScreen: list[0].checked === true ? [shown] : [] };
     }
     return {
       present,
-      onScreen: list.filter((control) => control.type === 'checkbox' && control.checked === true).map((control) => control.value),
+      onScreen: list.filter((control) => control.type === 'checkbox' && control.checked === true).map((control) => optionText(source, control)),
     };
   }
   return { present, onScreen: String(list[0].value ?? '').trim() };
@@ -602,8 +611,10 @@ export function unplannedControls(snapshot, source, knownKeys) {
   for (const control of Array.isArray(snapshot?.controls) ? snapshot.controls : []) {
     if (control.visible !== true || control.ariaHidden === true) continue;
     if (SKIP_UNPLANNED_TYPES.has(control.type)) continue;
-    const key = source === 'greenhouse' ? control.id : control.name;
+    const byName = source === 'greenhouse' && control.type === 'checkbox' && Boolean(control.name);
+    const key = source === 'greenhouse' && !byName ? control.id : control.name;
     if (!key || known.has(key) || ignored.has(key)) continue;
+    if (byName && (known.has(control.id) || ignored.has(control.id))) continue;
     let group = groups.get(key);
     if (!group) {
       group = [];
@@ -635,7 +646,7 @@ export function unplannedControls(snapshot, source, knownKeys) {
       empty = !group.some((control) => control.checked === true);
     } else if (group.some((control) => control.type === 'checkbox')) {
       kind = group.length > 1 ? 'multi-choice' : 'checkbox';
-      options = group.map((control) => cleanText(control.value)).filter(Boolean);
+      options = source === 'greenhouse' && kind === 'checkbox' ? [] : group.map((control) => cleanText(optionText(source, control))).filter(Boolean);
       empty = !group.some((control) => control.checked === true);
     } else {
       empty = !group.some((control) => cleanText(control.value) !== '');
