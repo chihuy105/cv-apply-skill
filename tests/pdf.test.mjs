@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { deflateSync } from 'node:zlib';
 import { selectJobs } from '../scripts/lib/applications.mjs';
 import { decideCvForJob } from '../scripts/lib/cv-match.mjs';
-import { addLocalCv, listLocalCvs, readLocalCv, removeLocalCv, safeFileName, showLocalCv } from '../scripts/lib/local-cv.mjs';
+import { addLocalCv, employerFileName, isSafePdfName, listLocalCvs, readLocalCv, removeLocalCv, safeFileName, showLocalCv } from '../scripts/lib/local-cv.mjs';
 import {
   checkGeneratedPdf,
   checkPrintLink,
@@ -729,6 +729,20 @@ test('safeFileName keeps employer-facing file names readable', () => {
   assert.equal(safeFileName('/x/简历.pdf'), 'CV.pdf');
   assert.equal(safeFileName(`/x/${'a'.repeat(150)}.pdf`), `${'a'.repeat(96)}.pdf`);
   assert.equal(safeFileName('/x/Dev_PhanHuuChi_Leader.pdf'), 'Dev_PhanHuuChi_Leader.pdf');
+});
+
+test('employerFileName builds the uploaded CV name from the applicant name', () => {
+  assert.equal(employerFileName({ firstName: 'Jane', lastName: 'Doe' }), 'Jane_Doe_CV.pdf');
+  assert.equal(employerFileName({ firstName: 'Nguyễn Văn', lastName: 'Đức' }), 'Nguyen_Van_Duc_CV.pdf');
+  assert.equal(employerFileName({ firstName: 'A/B', lastName: '..' }), 'A_B_CV.pdf');
+  assert.equal(employerFileName({ firstName: '李', lastName: '王' }), 'CV.pdf');
+  assert.equal(employerFileName(null), 'CV.pdf');
+  assert.equal(isSafePdfName('Jane_Doe_CV.pdf'), true);
+  assert.equal(isSafePdfName('CV.pdf'), true);
+  assert.equal(isSafePdfName('../Jane.pdf'), false);
+  assert.equal(isSafePdfName('.Jane.pdf'), false);
+  assert.equal(isSafePdfName('Jane.txt'), false);
+  assert.equal(isSafePdfName(undefined), false);
 });
 
 test('cv local add keeps a PDF it cannot read and refuses non-PDFs and files over 10 MB', (t) => {

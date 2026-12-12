@@ -6,7 +6,7 @@ import { APPLY_SOURCES, SUBMITTED_MODES, allowance, localDateOf, noteSubmit, not
 import { cvDecisionGate } from './cv-match.mjs';
 import { createDuplicateIndex, normalizeText } from './dedupe.mjs';
 import { jobKey } from './jobs.mjs';
-import { readLocalCv } from './local-cv.mjs';
+import { employerFileName, readLocalCv } from './local-cv.mjs';
 import { countPdfPages, readGeneratedPdf } from './pdf.mjs';
 import { requireJobId, resolveForm } from './questions.mjs';
 import { applicantOf, applySettings, companyKey, isLocalCvId, listApplySources } from './settings.mjs';
@@ -137,19 +137,20 @@ export function parseAutoReview(raw) {
   return { verdict: raw.verdict, screenSha256: raw.screenSha256, notes: cleaned };
 }
 
-export function pdfInfo(home, profile) {
+export function pdfInfo(home, profile, applicant) {
   if (!profile) return { ok: false, reason: 'Select a search profile first.' };
+  const name = employerFileName(applicant);
   if (isLocalCvId(profile.cvId)) {
     const local = readLocalCv(home, profile.cvId);
     if (!local) {
       return { ok: false, reason: `The local PDF CV ${profile.cvId} of this search profile is missing or changed; add the PDF again with cv local add <path> and save the profile with the cvId it prints.` };
     }
-    return { ok: true, pdf: { file: local.file, name: local.name, bytes: local.bytes, pages: local.pages, sha256: local.sha256 } };
+    return { ok: true, pdf: { file: local.file, name, bytes: local.bytes, pages: local.pages, sha256: local.sha256 } };
   }
   if (profile.pdf?.autoGenerate === true) {
     const generated = readGeneratedPdf(home, profile.cvId);
     if (!generated) return { ok: false, reason: `This search profile is set to pdf auto and has no generated CV PDF yet; run pdf generate ${profile.id} first.` };
-    return { ok: true, pdf: generated };
+    return { ok: true, pdf: { ...generated, name } };
   }
   const expected = `pdfs/${profile.id}.pdf`;
   if (profile.pdf?.ownPdf !== expected) {
@@ -175,7 +176,7 @@ export function pdfInfo(home, profile) {
     ok: true,
     pdf: {
       file: expected,
-      name: `${profile.id}.pdf`,
+      name,
       bytes: buffer.length,
       pages,
       sha256: sha256(buffer),
@@ -419,9 +420,9 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
   }
 
   const cv = cvDecisionGate(job, profile);
-  const pdfResult = pdfInfo(home, profile);
-  const pdf = pdfResult.ok ? pdfResult.pdf : null;
   const applicant = applicantOf(config);
+  const pdfResult = pdfInfo(home, profile, applicant);
+  const pdf = pdfResult.ok ? pdfResult.pdf : null;
 
   const jobCompanyKey = companyKey(job.company);
   let blocklistReason = null;
@@ -761,7 +762,7 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, auto
       ignorePacing: false,
     });
     const failures = evaluation.gates.filter((gate) => !gate.ok).map((gate) => gate.reason);
-    if (evaluation.pdf && (!plan.pdf || evaluation.pdf.sha256 !== plan.pdf.sha256)) {
+    if (evaluation.pdf && (!plan.pdf || evaluation.pdf.sha256 !== plan.pdf.sha256 || evaluation.pdf.name !== plan.pdf.name)) {
       failures.push('The CV PDF changed since the apply plan was prepared; run apply prepare again.');
     }
     const currentApplicant = evaluation.applicant;
