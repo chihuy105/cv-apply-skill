@@ -229,6 +229,7 @@ test('prepareApply refuses a Greenhouse form saved with the location listed more
 });
 
 const greenhouseDemographicRaw = readFileSync(new URL('./fixtures/greenhouse-demographic.json', import.meta.url), 'utf8');
+const greenhouseGdprRaw = readFileSync(new URL('./fixtures/greenhouse-gdpr.json', import.meta.url), 'utf8');
 
 function saveWithFields(home, jobId, form, fields, extra = {}) {
   saveForm(home, jobId, {
@@ -292,6 +293,41 @@ test('prepareApply declines required demographic questions with no saved answer,
   const auto = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
   assert.equal(gateOf(auto, 'unattended').ok, false);
   assert.match(gateOf(auto, 'unattended').reason, /3 required diversity \(EEO\) questions/);
+});
+
+test('prepareApply keeps required Greenhouse privacy consent unready unless true and leaves optional retention unticked', (t) => {
+  const { home, jobId, form } = setupReadyHome(t);
+  const consents = parseGreenhouseForm(greenhouseGdprRaw).fields.filter((f) => f.fieldKey.startsWith('gdpr_'));
+  saveWithFields(home, jobId, form, consents);
+
+  const unanswered = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(unanswered.ready, false);
+  assert.deepEqual(unanswered.missing.map((m) => m.fieldKey), ['gdpr_processing_consent_given']);
+  const retentionInitial = unanswered.fields.find((f) => f.fieldKey === 'gdpr_retention_consent_given');
+  assert.equal(retentionInitial.value, null);
+  assert.equal(retentionInitial.origin, 'left-empty');
+
+  const processing = consents.find((f) => f.fieldKey === 'gdpr_processing_consent_given');
+  answerQuestion(home, { jobId, questionId: processing.questionId, value: false }, { now: NOW });
+  const answeredNo = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(answeredNo.ready, false);
+  const processingMissing = answeredNo.missing.find((m) => m.fieldKey === 'gdpr_processing_consent_given');
+  assert.ok(processingMissing);
+  assert.match(processingMissing.reason, /only ticked/);
+
+  answerQuestion(home, { jobId, questionId: processing.questionId, value: true }, { now: NOW });
+  const ready = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(ready.ready, true, JSON.stringify(ready.gates));
+  assert.equal(ready.fields.find((f) => f.fieldKey === 'gdpr_processing_consent_given').value, true);
+  const retentionReady = ready.fields.find((f) => f.fieldKey === 'gdpr_retention_consent_given');
+  assert.equal(retentionReady.value, null);
+  assert.equal(retentionReady.origin, 'left-empty');
+
+  updateDocument(home, 'config', (config) => enableUnattended(config, true, NOW));
+  const auto = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+  const retentionAuto = auto.fields.find((f) => f.fieldKey === 'gdpr_retention_consent_given');
+  assert.equal(retentionAuto.value, null);
+  assert.equal(retentionAuto.origin, 'left-empty');
 });
 
 test('prepareApply declines only an EEO-block question whose options hold exactly one decline wording', (t) => {
@@ -1530,4 +1566,68 @@ test('prepareApply plans LinkedIn Easy Apply fields, saved form questions, and L
 
   const ghOk = prepareApply(home, ghJobId, { now: NOW, timeZone: TZ });
   assert.equal(gateOf(ghOk, 'pdf').ok, true);
+});
+
+test('prepareApply readies a Greenhouse EU job only with a matching saved page and refuses careers sites, old forms and legacy eu- ids', (t) => {
+  const euUrl = 'https://job-boards.eu.greenhouse.io/examplecorp/jobs/4012345';
+  const resave = (home, jobId, form, page) => {
+    saveForm(home, jobId, {
+      source: 'greenhouse',
+      formUrl: page && page.region === 'eu' ? euUrl : 'https://job-boards.greenhouse.io/examplecorp/jobs/4012345',
+      readFrom: 'https://boards-api.greenhouse.io/v1/boards/examplecorp/jobs/4012345?questions=true',
+      fetchedAt: NOW,
+      ...form,
+      page,
+    });
+  };
+
+  {
+    const { home, jobId, form } = setupReadyHome(t);
+    updateDocument(home, 'jobs', (doc) => {
+      doc.jobs[jobId].url = euUrl;
+    });
+    resave(home, jobId, form, { url: euUrl, region: 'eu' });
+    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(gateOf(plan, 'form').ok, true, JSON.stringify(plan.gates));
+    assert.equal(plan.ready, true, JSON.stringify(plan.gates));
+
+    updateDocument(home, 'config', (config) => enableUnattended(config, true, NOW));
+    const auto = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+    assert.equal(auto.ready, false);
+    assert.match(gateOf(auto, 'unattended').reason, /EU job boards only after the user types send/);
+  }
+
+  {
+    const { home, jobId, form } = setupReadyHome(t);
+    resave(home, jobId, form, { url: euUrl, region: 'eu' });
+    const mismatch = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(gateOf(mismatch, 'form').ok, false);
+    assert.match(gateOf(mismatch, 'form').reason, new RegExp(`another Greenhouse job board.*apply questions ${jobId}`));
+
+    resave(home, jobId, form, { url: 'https://www.example.com/careers?gh_jid=4012345', region: null });
+    const careers = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(careers.ready, false);
+    assert.match(gateOf(careers, 'form').reason, /careers site \(www\.example\.com\)/);
+
+    resave(home, jobId, form, { url: null, region: null });
+    assert.match(gateOf(prepareApply(home, jobId, { now: NOW, timeZone: TZ }), 'form').reason, /did not say where the job page/);
+
+    resave(home, jobId, form, undefined);
+    const old = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(gateOf(old, 'form').ok, false);
+    assert.match(gateOf(old, 'form').reason, new RegExp(`read before cv-apply checked which Greenhouse job board.*apply questions ${jobId}`));
+  }
+
+  {
+    const { home, jobId } = setupReadyHome(t);
+    updateDocument(home, 'jobs', (doc) => {
+      doc.jobs[jobId].sourceId = 'eu-4012345';
+    });
+    const legacy = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(legacy.ready, false);
+    assert.match(gateOf(legacy, 'form').reason, /earlier cv-apply/);
+  }
+
+  const { home, jobId } = setupReadyHome(t);
+  assert.equal(gateOf(prepareApply(home, jobId, { now: NOW, timeZone: TZ }), 'form').ok, true);
 });

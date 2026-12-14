@@ -1,10 +1,12 @@
 import { FetchError, MAX_ROBOTS_BYTES, ROBOTS_TIMEOUT_MS, fetchCapped, parseRobots, robotsAllows, robotsUnavailable } from './ats.mjs';
 import { cleanText, decodeEntities, toText } from './jobs.mjs';
 import { questionIdFor, requireJobId, resolveForm, saveForm } from './questions.mjs';
-import { BOARD_NAME, SOURCES } from './sources.mjs';
-import { UserError, readDocument } from './store.mjs';
+import { BOARD_NAME, GREENHOUSE_PAGE_HOSTS, SOURCES, greenhouseRegionOfUrl } from './sources.mjs';
+import { UserError, readDocument, withLock, writeDocument } from './store.mjs';
 
-export const APPLY_HOSTS = ['boards-api.greenhouse.io', 'job-boards.greenhouse.io', 'boards.greenhouse.io', 'jobs.lever.co', 'jobs.eu.lever.co', 'api.lever.co', 'api.eu.lever.co', 'jobs.ashbyhq.com', 'api.ashbyhq.com', 'www.linkedin.com'];
+export const APPLY_HOSTS = ['boards-api.greenhouse.io', ...GREENHOUSE_PAGE_HOSTS.us, ...GREENHOUSE_PAGE_HOSTS.eu, 'jobs.lever.co', 'jobs.eu.lever.co', 'api.lever.co', 'api.eu.lever.co', 'jobs.ashbyhq.com', 'api.ashbyhq.com', 'www.linkedin.com'];
+export const LEGACY_EU_GREENHOUSE = "This job was saved by an earlier cv-apply from a link on Greenhouse's EU job boards, so cv-apply does not read or fill its form; apply to this job on its own page.";
+const MAX_PAGE_URL = 2000;
 export const FORM_SOURCES = {
   greenhouse: { label: 'Greenhouse', hosts: ['boards-api.greenhouse.io', 'job-boards.greenhouse.io', 'boards.greenhouse.io'], maxBytes: 2 * 1024 * 1024, timeoutMs: 20000, accept: 'application/json' },
   lever: { label: 'Lever', hosts: ['jobs.lever.co', 'jobs.eu.lever.co'], maxBytes: 4 * 1024 * 1024, timeoutMs: 30000, accept: 'text/html,application/xhtml+xml;q=0.9' },
@@ -24,6 +26,10 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const NUMERIC_ID = /^\d{1,20}$/;
 const GREENHOUSE_STANDARD = new Set(['first_name', 'last_name', 'preferred_name', 'email', 'phone', 'location', 'resume', 'resume_text', 'cover_letter', 'cover_letter_text']);
 const GREENHOUSE_DEMOGRAPHIC_CONSENT = 'gdpr_demographic_data_consent_given';
+const GREENHOUSE_PROCESSING_CONSENT = 'gdpr_processing_consent_given';
+const GREENHOUSE_RETENTION_CONSENT = 'gdpr_retention_consent_given';
+export const GREENHOUSE_API_CONSENTS = new Set([GREENHOUSE_PROCESSING_CONSENT, GREENHOUSE_RETENTION_CONSENT]);
+export const GREENHOUSE_LEGACY_CONSENT = 'gdpr_consent_given';
 const LEVER_STANDARD = [
   ['resume', 'Resume/CV', 'file'],
   ['name', 'Full name', 'text'],
@@ -62,7 +68,7 @@ export function allowedApplyUrl(raw, hosts = APPLY_HOSTS) {
 
 export function formTarget(job) {
   if (job.source === 'greenhouse') {
-    if (typeof job.sourceId === 'string' && job.sourceId.startsWith('eu-')) throw new UserError("This job is on Greenhouse's EU job boards, whose application questions cv-apply cannot read; its questions are known only on screen.");
+    if (typeof job.sourceId === 'string' && job.sourceId.startsWith('eu-')) throw new UserError(LEGACY_EU_GREENHOUSE);
     if (typeof job.sourceId !== 'string' || !NUMERIC_ID.test(job.sourceId)) throw new UserError('This Greenhouse job has no valid job number in jobs.json.');
     if (typeof job.board !== 'string' || !BOARD_NAME.test(job.board)) throw new UserError("cv-apply does not know this job's Greenhouse board name, so it cannot read its questions; add the job again with its job-boards.greenhouse.io link.");
     return { source: 'greenhouse', url: `https://boards-api.greenhouse.io/v1/boards/${encodeURIComponent(job.board.toLowerCase())}/jobs/${job.sourceId}?questions=true`, pageUrl: job.url ?? null };
@@ -244,6 +250,11 @@ function readGreenhouseDemographic(form, raw) {
   return addField(form, { fieldKey: id, label, description: '', required, kind: choiceKind(list.options, question.type === 'multi_value_multi_select'), multiline: false, options: list.options, block: 'eeoc' });
 }
 
+function greenhousePage(raw) {
+  const url = typeof raw === 'string' && raw.length > 0 && raw.length <= MAX_PAGE_URL ? raw : null;
+  return { url, region: url === null ? null : greenhouseRegionOfUrl(url) };
+}
+
 export function parseGreenhouseForm(text) {
   let doc;
   try {
@@ -262,14 +273,15 @@ export function parseGreenhouseForm(text) {
       else skip(form, null, textOf(objectOf(raw).label), objectOf(raw).required === true, 'is in a compliance section cv-apply does not read');
     }
   }
+  const compliance = (Array.isArray(doc.data_compliance) ? doc.data_compliance : []).map(objectOf);
+  const company = textOf(doc.company_name) || 'the employer';
   const demographic = objectOf(doc.demographic_questions);
   const demographicQuestions = Array.isArray(demographic.questions) ? demographic.questions : [];
   for (const raw of demographicQuestions) readGreenhouseDemographic(form, raw);
-  const consentApplies = (Array.isArray(doc.data_compliance) ? doc.data_compliance : []).some((entry) => objectOf(entry).demographic_data_consent_applies === true);
-  if (demographicQuestions.length > 0 && consentApplies) {
+  if (demographicQuestions.length > 0 && compliance.some((entry) => entry.demographic_data_consent_applies === true)) {
     addField(form, {
       fieldKey: GREENHOUSE_DEMOGRAPHIC_CONSENT,
-      label: `By checking this box, I consent to ${textOf(doc.company_name) || 'the employer'} collecting, storing, and processing my responses to the demographic data surveys above.`,
+      label: `By checking this box, I consent to ${company} collecting, storing, and processing my responses to the demographic data surveys above.`,
       description: '',
       required: true,
       kind: 'checkbox',
@@ -278,7 +290,32 @@ export function parseGreenhouseForm(text) {
       block: null,
     });
   }
-  return finishForm(form);
+  if (compliance.some((entry) => entry.requires_processing_consent === true)) {
+    addField(form, {
+      fieldKey: GREENHOUSE_PROCESSING_CONSENT,
+      label: `By checking this box, I agree to allow ${company} to store and process my data for the purpose of considering my eligibility regarding my current application for employment.`,
+      description: '',
+      required: true,
+      kind: 'checkbox',
+      multiline: false,
+      options: [],
+      block: null,
+    });
+  }
+  if (compliance.some((entry) => entry.requires_retention_consent === true)) {
+    const days = compliance.map((entry) => entry.retention_period).find((value) => Number.isInteger(value) && value > 0);
+    addField(form, {
+      fieldKey: GREENHOUSE_RETENTION_CONSENT,
+      label: `By checking this box, I agree to allow ${company} to retain my data for future opportunities for employment${days ? ` for up to ${days} days` : ''} after the conclusion of consideration of my current application for employment.`,
+      description: '',
+      required: false,
+      kind: 'checkbox',
+      multiline: false,
+      options: [],
+      block: null,
+    });
+  }
+  return { ...finishForm(form), page: greenhousePage(doc.absolute_url) };
 }
 
 function attributesOf(raw) {
@@ -418,13 +455,34 @@ export function parseAshbyForm(snapshot) {
   return finishForm(form);
 }
 
+function settleGreenhouseUrl(home, id, region) {
+  return withLock(home, () => {
+    const doc = readDocument(home, 'jobs');
+    const job = doc.jobs?.[id];
+    if (!job || job.source !== 'greenhouse' || typeof job.board !== 'string' || !BOARD_NAME.test(job.board)) {
+      throw new UserError(`${id} changed in jobs.json while cv-apply read its form; run apply questions ${id} again.`);
+    }
+    const url = `https://${GREENHOUSE_PAGE_HOSTS[region][0]}/${job.board.toLowerCase()}/jobs/${job.sourceId}`;
+    if (job.url !== url) {
+      job.url = url;
+      writeDocument(home, 'jobs', doc);
+    }
+    return url;
+  });
+}
+
 export async function applyQuestions(home, jobId, { fetchImpl = fetch, now = new Date().toISOString() } = {}) {
   const id = requireJobId(jobId);
   const job = readDocument(home, 'jobs').jobs[id];
   if (!job) throw new UserError(`${id} is not in jobs.json; run job list to find the job id.`);
   const target = formTarget(job);
   const fetched = await fetchForm(target, { fetchImpl });
-  const form = target.source === 'greenhouse' ? parseGreenhouseForm(fetched.text) : parseLeverForm(fetched.text);
-  saveForm(home, id, { source: target.source, formUrl: target.pageUrl, readFrom: fetched.url, fetchedAt: now, ...form });
+  if (target.source === 'greenhouse') {
+    const form = parseGreenhouseForm(fetched.text);
+    const formUrl = form.page.region === null ? target.pageUrl : settleGreenhouseUrl(home, id, form.page.region);
+    saveForm(home, id, { source: target.source, formUrl, readFrom: fetched.url, fetchedAt: now, ...form });
+  } else {
+    saveForm(home, id, { source: target.source, formUrl: target.pageUrl, readFrom: fetched.url, fetchedAt: now, ...parseLeverForm(fetched.text) });
+  }
   return resolveForm(home, id);
 }

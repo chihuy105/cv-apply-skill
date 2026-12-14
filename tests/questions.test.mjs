@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { allowedApplyUrl, applyQuestions, fetchForm, formTarget, parseGreenhouseForm, parseLeverForm } from '../scripts/lib/forms.mjs';
+import { GREENHOUSE_API_CONSENTS, allowedApplyUrl, applyQuestions, fetchForm, formTarget, parseGreenhouseForm, parseLeverForm } from '../scripts/lib/forms.mjs';
 import { parseManualJob } from '../scripts/lib/manual.mjs';
 import { answerQuestion, classifyField, currencyKey, forgetQuestion, listQuestions, questionIdFor, regionKey, resolveForm, saveForm, searchOptions } from '../scripts/lib/questions.mjs';
 import { UserError, initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
@@ -216,6 +216,13 @@ test('E: parseGreenhouseForm maps fields, standard, onScreenOnly and compliance'
     assert.match(field.questionId, /^q-[0-9a-f]{12}$/);
   }
 
+  assert.deepEqual(parsed.page, { url: 'https://job-boards.greenhouse.io/examplecorp/jobs/4012345', region: 'us' });
+  const pageOf = (absolute_url) => parseGreenhouseForm(JSON.stringify({ absolute_url, questions: [] })).page;
+  assert.deepEqual(pageOf('https://job-boards.eu.greenhouse.io/idnow/jobs/4999299101'), { url: 'https://job-boards.eu.greenhouse.io/idnow/jobs/4999299101', region: 'eu' });
+  assert.deepEqual(pageOf('https://www.storyblok.com/job?gh_jid=4995084101'), { url: 'https://www.storyblok.com/job?gh_jid=4995084101', region: null });
+  assert.deepEqual(pageOf('https://job-boards.eu.greenhouse.io.evil.example/idnow/jobs/1'), { url: 'https://job-boards.eu.greenhouse.io.evil.example/idnow/jobs/1', region: null });
+  assert.deepEqual(pageOf(undefined), { url: null, region: null });
+
   assert.throws(() => parseGreenhouseForm('not json'), UserError);
   assert.throws(() => parseGreenhouseForm('{}'), UserError);
 
@@ -284,6 +291,35 @@ test('E3: parseGreenhouseForm reads Greenhouse demographic questions as EEO fiel
     odd.onScreenOnly.filter((entry) => entry.label === 'Gender' || entry.label === 'Race and Ethnicity').map((entry) => [entry.fieldKey, entry.reason]),
     [[null, 'has no question id'], ['4033065002', 'has an input type cv-apply does not read']],
   );
+});
+
+const greenhouseGdprFixture = readFileSync(new URL('./fixtures/greenhouse-gdpr.json', import.meta.url), 'utf8');
+
+test('parseGreenhouseForm plans Greenhouse privacy consent checkboxes from data_compliance', () => {
+  const parsed = parseGreenhouseForm(greenhouseGdprFixture);
+  const consents = parsed.fields.filter((f) => f.fieldKey.startsWith('gdpr_'));
+  assert.deepEqual(consents.map((f) => [f.fieldKey, f.required, f.kind, f.block]), [
+    ['gdpr_processing_consent_given', true, 'checkbox', null],
+    ['gdpr_retention_consent_given', false, 'checkbox', null],
+  ]);
+  assert.equal(consents[0].label, 'By checking this box, I agree to allow Dataiku to store and process my data for the purpose of considering my eligibility regarding my current application for employment.');
+  assert.equal(consents[1].label, 'By checking this box, I agree to allow Dataiku to retain my data for future opportunities for employment for up to 720 days after the conclusion of consideration of my current application for employment.');
+  for (const field of consents) {
+    assert.deepEqual(field.options, []);
+    assert.equal(classifyField(field).category, 'legal');
+    assert.deepEqual(classifyField(field).scopes, ['never']);
+  }
+
+  const doc = JSON.parse(greenhouseGdprFixture);
+  doc.data_compliance = [{ type: 'gdpr', requires_consent: true, requires_processing_consent: false, requires_retention_consent: true, retention_period: null, demographic_data_consent_applies: false }];
+  doc.company_name = '';
+  const retentionOnly = parseGreenhouseForm(JSON.stringify(doc)).fields.filter((f) => f.fieldKey.startsWith('gdpr_'));
+  assert.deepEqual(retentionOnly.map((f) => f.fieldKey), ['gdpr_retention_consent_given']);
+  assert.equal(retentionOnly[0].label, 'By checking this box, I agree to allow the employer to retain my data for future opportunities for employment after the conclusion of consideration of my current application for employment.');
+
+  doc.data_compliance = [{ type: 'gdpr', requires_consent: false, requires_processing_consent: false, requires_retention_consent: false, retention_period: null, demographic_data_consent_applies: false }];
+  assert.equal(parseGreenhouseForm(JSON.stringify(doc)).fields.some((f) => f.fieldKey.startsWith('gdpr_')), false);
+  assert.equal(parseGreenhouseForm(greenhouseDemographicFixture).fields.some((f) => GREENHOUSE_API_CONSENTS.has(f.fieldKey)), false);
 });
 
 test('F: parseLeverForm maps standard, urls, cards and skips unsafe shapes', () => {
@@ -375,7 +411,7 @@ test('F: parseLeverForm maps standard, urls, cards and skips unsafe shapes', () 
 });
 
 test('G: formTarget and allowedApplyUrl enforce supported sources and safe URLs', () => {
-  assert.throws(() => formTarget({ source: 'greenhouse', sourceId: 'eu-123', board: 'acme' }), /EU job boards/);
+  assert.throws(() => formTarget({ source: 'greenhouse', sourceId: 'eu-123', board: 'acme' }), /earlier cv-apply/);
   assert.throws(() => formTarget({ source: 'greenhouse', sourceId: '123', board: null }), /board name/);
   assert.throws(() => formTarget({ source: 'linkedin', sourceId: '4012345678' }), /only for Greenhouse and Lever/);
   assert.throws(() => formTarget({ source: 'manual', sourceId: 'abc' }), UserError);
@@ -659,6 +695,32 @@ test('J: applyQuestions saves form with 0600 mode without touching questions.jso
   assert.deepEqual(readDocument(home, 'questions').questions, []);
 
   await assert.rejects(() => applyQuestions(home, 'lever:not-saved-0000', { fetchImpl, now: NOW }), /not in jobs.json/);
+});
+
+test('J2: applyQuestions moves a Greenhouse job link to the job board Greenhouse names and saves the page', async (t) => {
+  const home = makeHome(t);
+  const id = 'greenhouse:4999299101';
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[id] = { id, source: 'greenhouse', sourceId: '4999299101', board: 'IDnow', url: 'https://job-boards.greenhouse.io/idnow/jobs/4999299101', title: 'HR Generalist', company: 'IDnow', location: 'Romania', status: 'new', alternates: [] };
+  });
+  const apiUrl = 'https://boards-api.greenhouse.io/v1/boards/idnow/jobs/4999299101?questions=true';
+  const body = (absolute_url) => JSON.stringify({ absolute_url, questions: [{ label: 'First Name', required: true, fields: [{ name: 'first_name', type: 'input_text', values: [] }] }] });
+  const robots = { status: 200, body: 'User-agent: *\nAllow: /\n' };
+
+  const eu = stubFetch({ 'https://boards-api.greenhouse.io/robots.txt': robots, [apiUrl]: { status: 200, body: body('https://job-boards.eu.greenhouse.io/idnow/jobs/4999299101') } });
+  const euResult = await applyQuestions(home, id, { fetchImpl: eu.fetchImpl, now: NOW });
+  assert.equal(readDocument(home, 'jobs').jobs[id].url, 'https://job-boards.eu.greenhouse.io/idnow/jobs/4999299101');
+  assert.equal(euResult.formUrl, 'https://job-boards.eu.greenhouse.io/idnow/jobs/4999299101');
+  assert.deepEqual(euResult.page, { url: 'https://job-boards.eu.greenhouse.io/idnow/jobs/4999299101', region: 'eu' });
+
+  const us = stubFetch({ 'https://boards-api.greenhouse.io/robots.txt': robots, [apiUrl]: { status: 200, body: body('https://job-boards.greenhouse.io/idnow/jobs/4999299101') } });
+  await applyQuestions(home, id, { fetchImpl: us.fetchImpl, now: NOW });
+  assert.equal(readDocument(home, 'jobs').jobs[id].url, 'https://job-boards.greenhouse.io/idnow/jobs/4999299101');
+
+  const careers = stubFetch({ 'https://boards-api.greenhouse.io/robots.txt': robots, [apiUrl]: { status: 200, body: body('https://www.idnow.io/careers/?gh_jid=4999299101') } });
+  const careersResult = await applyQuestions(home, id, { fetchImpl: careers.fetchImpl, now: NOW });
+  assert.equal(readDocument(home, 'jobs').jobs[id].url, 'https://job-boards.greenhouse.io/idnow/jobs/4999299101');
+  assert.equal(careersResult.page.region, null);
 });
 
 test('K: CLI question answer, question list --job and apply questions refusals', (t) => {

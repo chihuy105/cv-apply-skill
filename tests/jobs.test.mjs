@@ -521,3 +521,42 @@ test('formatRunMarkdown names the other sources after a stop or failure and show
   assert.ok(failed.includes('Outcome: failed. board down Jobs read before the failure, and jobs from the other sources, were saved.'));
   assert.ok(failed.includes('- LinkedIn: read completely; 0 jobs found, 0 new, 0 already known, 0 skipped as reposts, 0 skipped as blocklisted, 0 closed as unseen.\n'));
 });
+
+test('formatRunMarkdown lists LinkedIn job page failures with reasons and tolerates summaries without failures', () => {
+  const base = {
+    id: '20261130T000000Z',
+    startedAt: '2026-11-30T00:00:00.000Z',
+    finishedAt: '2026-11-30T00:01:00.000Z',
+    outcome: 'completed',
+    stop: null,
+    error: null,
+    allSourcesFailed: false,
+    sources: [],
+    profiles: [],
+    totals: { closed: 0 },
+    newJobs: [],
+  };
+  const withFailures = formatRunMarkdown({
+    ...base,
+    descriptions: {
+      jobPages: {
+        limit: 3,
+        opened: 2,
+        saved: 1,
+        failed: 1,
+        failures: [{ jobId: 'linkedin:4300000001', url: 'https://www.linkedin.com/jobs/view/4300000001/', reason: 'wrong-job' }],
+        deferred: 1,
+        reason: null,
+        stop: null,
+      },
+    },
+  });
+  assert.ok(withFailures.includes('Could not read: https://www.linkedin.com/jobs/view/4300000001/ (wrong-job).'));
+  const withoutFailures = formatRunMarkdown({
+    ...base,
+    descriptions: {
+      jobPages: { limit: 3, opened: 2, saved: 1, failed: 1, deferred: 1, reason: null, stop: null },
+    },
+  });
+  assert.equal(withoutFailures.includes('Could not read'), false);
+});

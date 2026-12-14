@@ -381,9 +381,10 @@ function searchLine(search) {
 
 function jobPagesLine(pages) {
   const counts = `${pages.opened} of at most ${pages.limit} opened, ${pages.saved} descriptions saved, ${pages.failed} could not be read, ${pages.deferred} left for a later run.`;
+  const failures = Array.isArray(pages.failures) && pages.failures.length > 0 ? ` Could not read: ${pages.failures.map((entry) => `${entry.url} (${entry.reason})`).join(', ')}.` : '';
   const stop = pages.stop ? ` Stopped (${pages.stop.state}) at ${pages.stop.url}: ${pages.stop.reason}` : '';
   const reason = pages.reason ? ` Reason: ${pages.reason}` : '';
-  return `- ${counts}${stop}${reason}`;
+  return `- ${counts}${failures}${stop}${reason}`;
 }
 
 export function formatRunMarkdown(summary) {

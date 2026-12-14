@@ -10,8 +10,8 @@ import {
   LINKEDIN_START_HOUR,
   LINKEDIN_WEEK1_PER_DAY,
   LINKEDIN_WEEK2_PER_DAY,
+  capToday,
   countLinkedinUtcDay,
-  countLocalDay,
   effectiveCap,
   linkedinCeiling,
   localDateOf,
@@ -305,7 +305,8 @@ export function setDailyCap(config, raw, acceptRisk, now = new Date().toISOStrin
 }
 
 export const LINKEDIN_DETAIL_DEFAULT = 10;
-export const LINKEDIN_DETAIL_MAX = 25;
+export const LINKEDIN_DETAIL_MAX = 10;
+export const LINKEDIN_DETAIL_SPARE = 3;
 
 export function linkedinDetailLimit(config) {
   const stored = config && config.linkedinDetail && typeof config.linkedinDetail === 'object' && !Array.isArray(config.linkedinDetail) ? config.linkedinDetail.perRun : undefined;
@@ -320,6 +321,25 @@ export function setLinkedinDetail(config, raw) {
   }
   config.linkedinDetail = { perRun: value };
   return { linkedinDetail: { perRun: value, max: LINKEDIN_DETAIL_MAX } };
+}
+
+function recordsOf(applications, pending) {
+  return submittedRecords(applications && Array.isArray(applications.applications) ? applications.applications : [], pending && Array.isArray(pending.pending) ? pending.pending : []);
+}
+
+export function linkedinDetailToday({ config, applications, pending, now, timeZone }) {
+  const perRun = linkedinDetailLimit(config);
+  const cap = capToday(config, recordsOf(applications, pending), now, timeZone);
+  const limit = cap.remainingToday === 0 ? 0 : Math.min(perRun, cap.remainingToday + LINKEDIN_DETAIL_SPARE);
+  let reason = null;
+  if (perRun > 0 && cap.effectiveCap === 0) reason = 'The daily cap is 0, so cv-apply opens no LinkedIn job pages: it reads job pages only for jobs it can still apply to today.';
+  else if (perRun > 0 && cap.remainingToday === 0) reason = `Today's daily cap of ${cap.effectiveCap} is used up, so cv-apply opens no LinkedIn job pages until tomorrow.`;
+  return { perRun, spare: LINKEDIN_DETAIL_SPARE, remainingToday: cap.remainingToday, limit, reason };
+}
+
+function linkedinDetailStatus(options) {
+  const today = linkedinDetailToday(options);
+  return { perRun: today.perRun, max: LINKEDIN_DETAIL_MAX, spare: today.spare, today: today.limit };
 }
 
 export const COMPANY_APPLY_NOTICE = 'cv-apply will fill and send company job forms in a browser window you can watch. Some sites use automatic checks against automated forms; cv-apply stops at any check and never gets past one.';
@@ -664,9 +684,7 @@ function applyStatus({ config, pending, applications, applyLock, now, timeZone }
   const apply = applySettings(config);
   const limits = normalizeLimits(pending && pending.limits);
   const pendingList = pending && Array.isArray(pending.pending) ? pending.pending : [];
-  const records = submittedRecords(applications && Array.isArray(applications.applications) ? applications.applications : [], pendingList);
-  const cap = effectiveCap(config);
-  const usedToday = countLocalDay(records, now, timeZone);
+  const records = recordsOf(applications, pending);
   const linkedin = linkedinCeiling(limits, now);
   const linkedinUsed = countLinkedinUtcDay(records, now);
   const applicant = applicantOf(config);
@@ -674,7 +692,7 @@ function applyStatus({ config, pending, applications, applyLock, now, timeZone }
     sources: listApplySources(config),
     linkedinApplyRiskAcceptedAt: apply.linkedinApplyRiskAcceptedAt,
     linkedinOff: apply.linkedinOff,
-    cap: { ...cap, usedToday, remainingToday: Math.max(0, cap.effectiveCap - usedToday), localDate: localDateOf(now, timeZone) },
+    cap: { ...capToday(config, records, now, timeZone), localDate: localDateOf(now, timeZone) },
     linkedin: { ...linkedin, usedToday: linkedinUsed, remaining: Math.max(0, linkedin.ceiling - linkedinUsed), utcDate: utcDateOf(now), pausedToday: limits.linkedin.pausedUtcDate === utcDateOf(now), rampStartedAt: limits.linkedin.rampStartedAt },
     pausedToday: limits.pausedLocalDate === localDateOf(now, timeZone),
     pending: pendingList.length,
@@ -742,7 +760,7 @@ export function buildStatus({ home, config, profiles, agentBrowserVersion, brows
       signedInAt: config.browser.signedInAt,
     },
     autoSubmit: config.autoSubmit,
-    linkedinDetail: { perRun: linkedinDetailLimit(config), max: LINKEDIN_DETAIL_MAX },
+    linkedinDetail: linkedinDetailStatus({ config, applications, pending, now, timeZone }),
     apply: applyStatus({ config, pending, applications, applyLock, now, timeZone }),
     companyBlocklist: config.companyBlocklist,
     boards: listBoards(config),

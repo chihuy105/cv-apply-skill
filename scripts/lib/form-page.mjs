@@ -2,9 +2,9 @@ import { createHash } from 'node:crypto';
 import { cleanText } from './jobs.mjs';
 import { foldForMatch } from './text-fold.mjs';
 import { countryCode, countryName, sameRegion } from './countries.mjs';
-import { MAX_LABEL, MAX_OPTION_LABEL, MAX_OPTIONS, ASHBY_HOSTS, formTarget } from './forms.mjs';
+import { MAX_LABEL, MAX_OPTION_LABEL, MAX_OPTIONS, ASHBY_HOSTS, LEGACY_EU_GREENHOUSE, formTarget } from './forms.mjs';
 import { questionIdFor } from './questions.mjs';
-import { BOARD_NAME } from './sources.mjs';
+import { BOARD_NAME, GREENHOUSE_PAGE_HOSTS, greenhouseRegionOfUrl } from './sources.mjs';
 import { UserError } from './store.mjs';
 
 export class FormStop extends UserError {
@@ -16,7 +16,6 @@ export class FormStop extends UserError {
 }
 
 export const FORM_HOSTS = {
-  greenhouse: ['job-boards.greenhouse.io', 'boards.greenhouse.io'],
   lever: ['jobs.lever.co', 'jobs.eu.lever.co'],
   ashby: ASHBY_HOSTS,
 };
@@ -71,10 +70,11 @@ export function formPage(job) {
   let expectedPath;
   let submitSelector;
   let confirmationPath;
+  let hosts;
   const source = job.source;
   if (source === 'greenhouse') {
     if (typeof job.sourceId === 'string' && job.sourceId.startsWith('eu-')) {
-      throw new UserError("cv-apply fills only Greenhouse forms on its US job boards; this job's form is known only on screen.");
+      throw new UserError(LEGACY_EU_GREENHOUSE);
     }
     if (typeof job.sourceId !== 'string' || !NUMERIC_ID.test(job.sourceId)) {
       throw new UserError('This Greenhouse job has no valid job number in jobs.json.');
@@ -83,12 +83,14 @@ export function formPage(job) {
       throw new UserError("cv-apply does not know this job's Greenhouse board name, so it cannot read its questions; add the job again with its job-boards.greenhouse.io link.");
     }
     const board = job.board.toLowerCase();
+    hosts = GREENHOUSE_PAGE_HOSTS[greenhouseRegionOfUrl(job.url) ?? 'us'];
     expectedPath = `/${board}/jobs/${job.sourceId}`;
-    url = `https://job-boards.greenhouse.io${expectedPath}`;
+    url = `https://${hosts[0]}${expectedPath}`;
     resumeSelector = '[id="resume"]';
     submitSelector = 'form#application-form button[type="submit"]';
     confirmationPath = `${expectedPath}/confirmation`;
   } else if (source === 'lever') {
+    hosts = FORM_HOSTS.lever;
     const target = formTarget(job);
     url = target.url;
     resumeSelector = '[name="resume"]';
@@ -96,6 +98,7 @@ export function formPage(job) {
     submitSelector = 'form#application-form #btn-submit, form#application-form .template-btn-submit';
     confirmationPath = expectedPath.replace(/\/apply$/, '/thanks');
   } else if (source === 'ashby') {
+    hosts = FORM_HOSTS.ashby;
     const target = formTarget(job);
     url = target.url;
     resumeSelector = '[id="_systemfield_resume"]';
@@ -106,7 +109,7 @@ export function formPage(job) {
     throw new UserError('cv-apply fills only Greenhouse, Lever and Ashby forms.');
   }
 
-  const verdict = (rawUrl, allowedPaths, leftText) => urlVerdict(rawUrl, FORM_HOSTS[source], allowedPaths, leftText);
+  const verdict = (rawUrl, allowedPaths, leftText) => urlVerdict(rawUrl, hosts, allowedPaths, leftText);
 
   return {
     source,
@@ -170,7 +173,9 @@ export function guardVerdict(info, action, { text = '' } = {}) {
     return null;
   }
   if (action === 'check' || action === 'uncheck') {
-    if (info.tag === 'input' && (info.type === 'checkbox' || info.type === 'radio') && info.submitLike !== true) return null;
+    if (info.tag === 'input' && (info.type === 'checkbox' || info.type === 'radio') && info.submitLike !== true) {
+      return info.disabled === true ? `cv-apply refused to ${action}: the checkbox or radio button is disabled.` : null;
+    }
     return `cv-apply refused to ${action}: the target is not a checkbox or radio button.`;
   }
   if (action === 'select') {
