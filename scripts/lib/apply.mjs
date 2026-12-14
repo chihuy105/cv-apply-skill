@@ -311,10 +311,11 @@ function questionFields(resolved, applicant) {
         kind: question.kind,
         required: question.required,
         value: question.answer.value,
-        origin: aiDraft ? 'ai-draft' : 'question-bank',
+        origin: aiDraft ? 'ai-draft' : question.answer.origin ?? 'question-bank',
         savedAt: question.answer.savedAt,
         scope: question.answer.scope,
         givenFor: question.answer.givenFor,
+        ...(question.answer.standard ? { standard: question.answer.standard } : {}),
         ...(aiDraft ? { draftable: question.draftable === true, description: typeof question.description === 'string' ? question.description : '' } : {}),
       });
       if (question.required && question.kind === 'checkbox' && question.answer.value === false) {

@@ -47,7 +47,7 @@ import { createFormBrowser } from './lib/form-browser.mjs';
 import { createLinkedInBrowser } from './lib/linkedin-browser.mjs';
 import { decideCvForJob, matchCvTags } from './lib/cv-match.mjs';
 import { readJobTags } from './lib/job-tags.mjs';
-import { answerQuestion, forgetQuestion, listQuestions, searchOptions } from './lib/questions.mjs';
+import { answerQuestion, forgetQuestion, forgetStandardAnswer, listQuestions, listStandardAnswers, searchOptions, setStandardAnswer } from './lib/questions.mjs';
 import { DEFAULT_MAX_WRITES, recordSync, syncAnswers, unbindSync } from './lib/answer-sync.mjs';
 import { generatePdf, readGeneratedPdf } from './lib/pdf.mjs';
 import { openSignInLink, parseSignInLink } from './lib/sign-in-link.mjs';
@@ -103,6 +103,9 @@ const USAGE = `Usage: cv-apply <command>
   question answer             (one answer as JSON on stdin)
   question options <jobId> <questionId> --search <words>  (searches one choice question's options; writes nothing)
   question forget <questionId> [--job <jobId>]
+  question standard           (lists the standard screening answers and the location taken from the applicant details)
+  question standard set       (one standard answer as JSON on stdin: topic, value, and country or currency where the topic takes one)
+  question standard forget <topic> [<country or currency>]
   question sync [--bind] [--max-writes <n>]  (every list_application_answers page as JSON on stdin)
   question sync record        (save and delete results as JSON on stdin)
   question sync unbind
@@ -492,6 +495,18 @@ async function run(argv) {
       }
       if (sub === 'forget' && rest.length === 1) {
         print(forgetQuestion(home, rest[0], { jobId: values.job ?? null }));
+        return 0;
+      }
+      if (sub === 'standard' && rest.length === 0) {
+        print(listStandardAnswers(home));
+        return 0;
+      }
+      if (sub === 'standard' && rest.length === 1 && rest[0] === 'set') {
+        print(setStandardAnswer(home, parseJson(readStdin(), 'The standard answer input')));
+        return 0;
+      }
+      if (sub === 'standard' && rest.length >= 2 && rest[0] === 'forget') {
+        print(forgetStandardAnswer(home, rest[1], rest.length > 2 ? rest.slice(2).join(' ') : null));
         return 0;
       }
       if (sub === 'sync' && rest.length === 0) {

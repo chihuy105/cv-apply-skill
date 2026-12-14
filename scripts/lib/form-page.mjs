@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { cleanText } from './jobs.mjs';
 import { foldForMatch } from './text-fold.mjs';
-import { countryCode, countryName, sameRegion } from './countries.mjs';
+import { countryName, placeParts, sameRegion } from './countries.mjs';
 import { MAX_LABEL, MAX_OPTION_LABEL, MAX_OPTIONS, ASHBY_HOSTS, LEGACY_EU_GREENHOUSE, formTarget } from './forms.mjs';
 import { questionIdFor } from './questions.mjs';
 import { BOARD_NAME, GREENHOUSE_PAGE_HOSTS, greenhouseRegionOfUrl } from './sources.mjs';
@@ -487,24 +487,6 @@ export function controlsFor(snapshot, source, fieldKey) {
   if (source !== 'greenhouse') return snapshot.controls.filter((control) => control.name === key);
   const ids = screenKeys(source, key);
   return snapshot.controls.filter((control) => ids.includes(control.id) || (control.type === 'checkbox' && control.name === key));
-}
-
-const WORK_MODES = new Set(['remote', 'anywhere', 'worldwide', 'global', 'hybrid', 'onsite', 'wfh', 'workfromhome', 'fullyremote', 'remoteonly']);
-
-export function placeParts(text) {
-  const parts = cleanText(String(text ?? ''))
-    .replace(/\(([^)]*)\)/g, ',$1,')
-    .split(/,|\s[-–|/]\s/)
-    .map((part) => part.trim())
-    .filter((part) => part !== '' && !WORK_MODES.has(foldForMatch(part)));
-  const country = parts.length > 0 ? countryCode(parts.at(-1)) : null;
-  const rest = country ? parts.slice(0, -1) : parts;
-  return {
-    country,
-    city: country && rest.length > 0 ? rest[0] : null,
-    regions: country ? rest.slice(1) : [],
-    query: parts.join(', '),
-  };
 }
 
 function regionsWithin(country, inner, outer) {
