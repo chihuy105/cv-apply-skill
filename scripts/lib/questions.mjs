@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { countryCode, countryName, isRegionName, parseCountryInput, placeParts } from './countries.mjs';
 import { normalizeText } from './dedupe.mjs';
+import { applicantOf } from './settings.mjs';
 import { JOB_SOURCES } from './sources.mjs';
 import { SCHEMA_VERSION, UserError, readDocument, updateDocument, withLock } from './store.mjs';
 
@@ -42,6 +44,32 @@ const MIN_SEARCH = 2;
 const MAX_SEARCH = 100;
 const CHOICE_KINDS = new Set(['yes-no', 'single-choice', 'multi-choice', 'checkbox']);
 export const MAX_TOMBSTONES = 2000;
+export const STANDARD_TOPICS = ['work-authorisation', 'sponsorship', 'salary', 'notice', 'years', 'relocation'];
+export const MAX_STANDARD = 100;
+export const MAX_STANDARD_TEXT = 200;
+export const MAX_STANDARD_YEARS = 80;
+const STANDARD_KEYS = {
+  'work-authorisation': ['topic', 'value', 'country'],
+  sponsorship: ['topic', 'value', 'country'],
+  salary: ['topic', 'value', 'currency'],
+  notice: ['topic', 'value'],
+  years: ['topic', 'value'],
+  relocation: ['topic', 'value'],
+};
+const STANDARD_NOTE = 'A per-question answer saved with question answer always wins over a standard answer. Standard answers stay on this computer and are not synced with CVBuilderKit.';
+const NEGATION_WORDS = new Set(['not', 'no', 'never', 'neither', 'nor', 'without', 'unable', 'cannot', 'ineligible', 'exempt', 'except', 't', 'dont', 'wont', 'arent', 'cant', 'isnt', 'doesnt', 'didnt', 'havent', 'hasnt', 'wouldnt', 'couldnt']);
+const OVERALL_YEARS_WORDS = new Set(['how', 'many', 'years', 'year', 'of', 'total', 'overall', 'professional', 'work', 'working', 'experience', 'do', 'you', 'have', 'what', 'is', 'your', 'number', 'full', 'time', 'paid']);
+const AUTHORISED_WORDS = new Set(['are', 'you', 'legally', 'lawfully', 'authorized', 'authorised', 'eligible', 'to', 'work', 'in', 'the', 'for', 'which', 'country', 'applying', 'apply', 'this', 'role', 'position', 'job', 'location', 'do', 'have', 'right', 'is', 'currently']);
+const SPONSORSHIP_WORDS = new Set(['will', 'you', 'now', 'or', 'in', 'the', 'future', 'require', 'need', 'sponsorship', 'for', 'employment', 'visa', 'status', 'e', 'g', 'h', '1b', 'etc', 'to', 'work', 'this', 'role', 'position', 'job', 'location', 'country', 'do', 'does', 'would', 'any', 'an', 'a', 'immigration', 'which', 'applying', 'are', 'be', 'is']);
+const NOTICE_WORDS = new Set(['what', 'is', 'your', 'notice', 'period', 'current', 'how', 'long', 'the']);
+const RELOCATION_WORDS = new Set(['are', 'you', 'willing', 'to', 'relocate', 'relocating', 'relocation', 'open', 'would', 'be', 'do', 'consider', 'if', 'required', 'for', 'this', 'role', 'position', 'job', 'the', 'a', 'new', 'city']);
+const PAY_INTENT_STEMS = ['expect', 'desir', 'target'];
+const PAY_HISTORY_WORDS = new Set(['current', 'currently', 'previous', 'prior', 'last', 'past', 'existing', 'present', 'minimum', 'min', 'bonus', 'equity', 'commission', 'history']);
+const LOCATION_LABELS = new Set(['location', 'current location', 'your location', 'what is your location', 'what is your current location', 'where are you located', 'where are you currently located', 'where are you based', 'where are you currently based', 'where do you live', 'where do you currently live']);
+const CITY_LABELS = new Set(['city', 'current city', 'city of residence', 'current city of residence', 'what city do you live in', 'which city do you live in']);
+const COUNTRY_LABELS = new Set(['country', 'country of residence', 'current country of residence', 'what is your country of residence', 'what is your current country of residence', 'which country do you live in', 'what country do you live in', 'which country are you based in', 'in which country do you reside', 'in which country do you currently reside']);
+const SHORT_COUNTRY_TOKENS = new Set(['us', 'uk', 'usa']);
+const SHORT_COUNTRY_CAPITALS = /\b(?:USA|US|UK)\b|\bU\.S\.|\bU\.K\./;
 
 export function questionIdFor(label) {
   return `q-${createHash('sha256').update(normalizeText(label)).digest('hex').slice(0, 12)}`;
@@ -347,7 +375,132 @@ function refusal(answer, { field, classified, jobId, region, currency }) {
   return 'job-only';
 }
 
-export function resolveField({ bank, field, job, jobs = {} }) {
+function labelWords(text) {
+  return normalizeText(String(text ?? '')).split(' ').filter(Boolean);
+}
+
+function onlyWords(words, allowed) {
+  return words.length > 0 && words.every((word) => allowed.has(word));
+}
+
+function splitCountries(label) {
+  const raw = String(label ?? '');
+  const words = labelWords(raw);
+  const capitals = SHORT_COUNTRY_CAPITALS.test(raw);
+  const codes = new Set();
+  const rest = [];
+  let collision = false;
+  for (let index = 0; index < words.length;) {
+    let used = 0;
+    for (let size = Math.min(3, words.length - index); size >= 1; size -= 1) {
+      const gram = words.slice(index, index + size).join(' ');
+      const code = countryCode(gram);
+      if (!code || (SHORT_COUNTRY_TOKENS.has(gram.replace(/ /g, '')) && !capitals)) continue;
+      if (isRegionName(gram)) collision = true;
+      codes.add(code);
+      used = size;
+      break;
+    }
+    if (used === 0) {
+      rest.push(words[index]);
+      index += 1;
+    } else {
+      index += used;
+    }
+  }
+  return { codes, rest, collision };
+}
+
+function placeCountry(location) {
+  if (typeof location !== 'string' || regionKey(location) === null) return null;
+  const place = placeParts(location);
+  if (!place.country) return null;
+  return isRegionName(place.query.split(', ').at(-1)) ? null : place.country;
+}
+
+function workIntent(label) {
+  const { codes, rest, collision } = splitCountries(label);
+  if (collision || codes.size > 1) return null;
+  const country = codes.size === 1 ? [...codes][0] : null;
+  if (rest.some((word) => word.startsWith('sponsor'))) {
+    if (!rest.includes('sponsorship') || !(rest.includes('require') || rest.includes('need'))) return null;
+    return onlyWords(rest, SPONSORSHIP_WORDS) ? { topic: 'sponsorship', country } : null;
+  }
+  if (!onlyWords(rest, AUTHORISED_WORDS) || !rest.includes('work')) return null;
+  return rest.some((word) => word.startsWith('authori') || word === 'eligible' || word === 'right') ? { topic: 'work-authorisation', country } : null;
+}
+
+function overallYears(words) {
+  return onlyWords(words, OVERALL_YEARS_WORDS) && words.includes('experience') && (words.includes('years') || words.includes('year'));
+}
+
+function expectedPay(words) {
+  return words.some((word) => PAY_INTENT_STEMS.some((stem) => word.startsWith(stem))) && !words.some((word) => PAY_HISTORY_WORDS.has(word));
+}
+
+function willingToRelocate(words) {
+  return onlyWords(words, RELOCATION_WORDS) && words.some((word) => word.startsWith('relocat')) && words.some((word) => word === 'willing' || word === 'open' || word === 'consider');
+}
+
+function standardEntry(standard, topic, country = null, currency = null) {
+  return standard.find((item) => item.topic === topic && item.country === country && item.currency === currency) ?? null;
+}
+
+function fromEntry(entry, scope) {
+  return entry ? { value: entry.value, scope, topic: entry.topic, country: entry.country, currency: entry.currency, savedAt: entry.savedAt } : null;
+}
+
+function applicantPlace(field, kind, applicant) {
+  if (!applicant || typeof applicant.location !== 'string' || !applicant.location.trim()) return null;
+  const label = normalizeText(String(field.label ?? ''));
+  const place = placeParts(applicant.location);
+  const base = { scope: 'global', topic: 'location', country: null, currency: null, savedAt: applicant.confirmedAt };
+  if (kind === 'text' && LOCATION_LABELS.has(label) && place.query) return { ...base, value: place.query };
+  if (kind === 'text' && CITY_LABELS.has(label) && place.city) return { ...base, value: place.city };
+  if (!COUNTRY_LABELS.has(label)) return null;
+  const country = placeCountry(applicant.location);
+  if (!country) return null;
+  if (kind === 'text') return { ...base, value: countryName(country) };
+  if (kind !== 'single-choice') return null;
+  const hits = (Array.isArray(field.options) ? field.options : []).filter((option) => countryCode(option) === country);
+  return hits.length === 1 ? { ...base, value: hits[0] } : null;
+}
+
+export function matchStandard({ standard = [], applicant = null, field, classified, job }) {
+  if (field.multiline === true || String(field.description ?? '').trim() !== '' || field.block === 'eeoc') return null;
+  const kind = classified.kind;
+  const choice = kind === 'yes-no' || kind === 'single-choice';
+  const words = labelWords(field.label);
+  if (words.some((word) => NEGATION_WORDS.has(word))) return null;
+  let found = null;
+  if (classified.category === 'years') {
+    if (kind === 'number' && overallYears(words)) found = fromEntry(standardEntry(standard, 'years'), 'global');
+  } else if (classified.category === 'notice') {
+    if (kind === 'text' && words.includes('notice') && onlyWords(words, NOTICE_WORDS)) found = fromEntry(standardEntry(standard, 'notice'), 'global');
+  } else if (classified.category === 'salary') {
+    const currency = currencyKey(field.label);
+    if (currency !== null && (kind === 'text' || choice) && expectedPay(words)) found = fromEntry(standardEntry(standard, 'salary', null, currency), 'currency');
+  } else if (classified.category === 'relocation') {
+    if (choice && willingToRelocate(words)) found = fromEntry(standardEntry(standard, 'relocation'), 'global');
+  } else if (classified.category === 'work-authorisation') {
+    const intent = choice ? workIntent(field.label) : null;
+    const country = intent ? intent.country ?? placeCountry(job?.location) : null;
+    if (country) found = fromEntry(standardEntry(standard, intent.topic, country), 'region');
+  } else if (classified.category === 'other') {
+    found = applicantPlace(field, kind, applicant);
+  }
+  if (!found) return null;
+  let value;
+  try {
+    value = checkValue(found.value, kind, Array.isArray(field.options) ? field.options : []);
+  } catch {
+    return null;
+  }
+  if (typeof value === 'string' && value.includes('\n')) return null;
+  return { state: 'saved', value, scope: found.scope, givenFor: null, source: 'manual', origin: 'standard-answer', savedAt: found.savedAt, standard: { topic: found.topic, country: found.country, currency: found.currency } };
+}
+
+export function resolveField({ bank, field, job, jobs = {}, standard = [], applicant = null }) {
   const classified = classifyField(field);
   const question = {
     questionId: field.questionId,
@@ -368,8 +521,12 @@ export function resolveField({ bank, field, job, jobs = {} }) {
     block: field.block ?? null,
   };
   const ask = (reason) => ({ ...question, answer: classified.draftable ? { state: 'ask', reason, draftCandidates: draftCandidates({ bank, field, jobId: job.id, jobs }) } : { state: 'ask', reason } });
+  const fallback = (reason) => {
+    const matched = matchStandard({ standard, applicant, field, classified, job });
+    return matched ? { ...question, answer: matched } : ask(reason);
+  };
   const entry = bank.find((item) => item.id === field.questionId);
-  if (!entry || entry.answers.length === 0) return ask('no-answer');
+  if (!entry || entry.answers.length === 0) return fallback('no-answer');
   const context = { field, classified, jobId: job.id, region: regionKey(job.location), currency: currencyKey(field.label) };
   const usable = [];
   let reason = null;
@@ -378,7 +535,7 @@ export function resolveField({ bank, field, job, jobs = {} }) {
     if (why === null) usable.push(answer);
     else if (reason === null) reason = why;
   }
-  if (usable.length === 0) return ask(reason);
+  if (usable.length === 0) return fallback(reason);
   usable.sort((a, b) => Number(b.jobId === job.id) - Number(a.jobId === job.id) || String(b.savedAt).localeCompare(String(a.savedAt)));
   const chosen = usable[0];
   return { ...question, answer: { state: 'saved', value: chosen.value, scope: chosen.scope, givenFor: chosen.jobId, source: chosen.source ?? 'manual', savedAt: chosen.savedAt } };
@@ -389,8 +546,11 @@ export function resolveForm(home, jobId) {
   const form = loadForm(home, id);
   const jobs = readDocument(home, 'jobs').jobs ?? {};
   const job = jobs[id] ?? { location: null };
-  const bank = bankOf(readDocument(home, 'questions'));
-  const questions = form.fields.map((field) => resolveField({ bank, field, job: { ...job, id }, jobs }));
+  const questionsDoc = readDocument(home, 'questions');
+  const bank = bankOf(questionsDoc);
+  const standard = standardOf(questionsDoc);
+  const applicant = applicantOf(readDocument(home, 'config'));
+  const questions = form.fields.map((field) => resolveField({ bank, field, job: { ...job, id }, jobs, standard, applicant }));
   const toAsk = questions.filter((question) => question.answer.state === 'ask');
   return {
     jobId: id,
@@ -406,6 +566,7 @@ export function resolveForm(home, jobId) {
       questions: questions.length,
       required: questions.filter((question) => question.required).length,
       saved: questions.length - toAsk.length,
+      standard: questions.filter((question) => question.answer.state === 'saved' && question.answer.standard).length,
       toAsk: toAsk.length,
       requiredToAsk: toAsk.filter((question) => question.required).length,
       draftable: toAsk.filter((question) => question.draftable).length,
@@ -536,5 +697,124 @@ export function forgetQuestion(home, questionId, { jobId = null, now = new Date(
     const questionRemoved = entry.answers.length === 0;
     if (questionRemoved) bank.splice(index, 1);
     return { questionId, answersRemoved: removed.length, questionRemoved };
+  });
+}
+
+export function standardOf(doc) {
+  if (!Array.isArray(doc.standard)) doc.standard = [];
+  doc.standard = doc.standard.filter((item) => item && typeof item === 'object' && !Array.isArray(item) && STANDARD_TOPICS.includes(item.topic));
+  for (const item of doc.standard) {
+    if (typeof item.country !== 'string') item.country = null;
+    if (typeof item.currency !== 'string') item.currency = null;
+  }
+  return doc.standard;
+}
+
+function standardCountry(raw) {
+  const code = typeof raw === 'string' ? parseCountryInput(raw) : null;
+  if (!code) throw new UserError('country must name one country, such as Canada, CA or CAN.');
+  return code;
+}
+
+function standardCurrency(raw) {
+  const match = typeof raw === 'string' ? /^([A-Z]{3})\/(year|month|hour)$/.exec(raw.trim()) : null;
+  if (!match || !CURRENCY_CODES.includes(match[1])) throw new UserError(`currency must be <code>/<year|month|hour>, such as USD/year, with one of these codes: ${CURRENCY_CODES.join(', ')}.`);
+  return `${match[1]}/${match[2]}`;
+}
+
+function standardValue(topic, raw) {
+  if (topic === 'work-authorisation' || topic === 'sponsorship' || topic === 'relocation') {
+    const text = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+    if (text === 'yes') return 'Yes';
+    if (text === 'no') return 'No';
+    throw new UserError(`value must be Yes or No for ${topic}.`);
+  }
+  if (topic === 'years') {
+    const years = checkValue(raw, 'number', []);
+    if (years > MAX_STANDARD_YEARS) throw new UserError(`value must be a number of years from 0 to ${MAX_STANDARD_YEARS}.`);
+    return years;
+  }
+  const text = checkValue(raw, 'text', []);
+  if (text.includes('\n') || text.length > MAX_STANDARD_TEXT) throw new UserError(`value must be one line of at most ${MAX_STANDARD_TEXT} characters.`);
+  return text;
+}
+
+function publicStandard(entry) {
+  return { topic: entry.topic, value: entry.value, country: entry.country, countryName: entry.country ? countryName(entry.country) : null, currency: entry.currency, savedAt: entry.savedAt };
+}
+
+function standardNote(entry) {
+  const place = entry.country ? countryName(entry.country) : null;
+  if (entry.topic === 'work-authorisation') return `Used for yes-or-no questions that ask only whether you may work in ${place}: questions that name ${place}, or that name no country on a job in ${place}.`;
+  if (entry.topic === 'sponsorship') return `Used for questions that ask only whether you will need visa sponsorship to work in ${place}: questions that name ${place}, or that name no country on a job in ${place}.`;
+  if (entry.topic === 'salary') {
+    const [code, period] = entry.currency.split('/');
+    return `Used for expected-salary questions that ask in ${code} per ${period}; never for current or past pay.`;
+  }
+  if (entry.topic === 'notice') return 'Used for one-line questions that ask only for your notice period.';
+  if (entry.topic === 'years') return 'Used only for questions that ask your overall years of work experience, never for years with one skill or tool.';
+  return 'Used for questions that ask only whether you are willing to relocate, never for a named place or for relocation help.';
+}
+
+function standardTopic(topic) {
+  if (topic === 'location') throw new UserError('cv-apply answers location questions from the confirmed applicant details; change the location with applicant set.');
+  if (!STANDARD_TOPICS.includes(topic)) {
+    throw new UserError(`topic must be one of: ${STANDARD_TOPICS.join(', ')}. Diversity (EEO), background-check, legal-consent and employer questions are answered for each job and never get a standard answer.`);
+  }
+  return topic;
+}
+
+export function setStandardAnswer(home, input, { now = new Date().toISOString() } = {}) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new UserError('The standard answer must be a JSON object.');
+  const topic = standardTopic(input.topic);
+  for (const key of Object.keys(input)) {
+    if (!STANDARD_KEYS[topic].includes(key)) throw new UserError(`${key} is not accepted for ${topic}; accepted keys: ${STANDARD_KEYS[topic].join(', ')}.`);
+  }
+  const country = STANDARD_KEYS[topic].includes('country') ? standardCountry(input.country) : null;
+  const currency = STANDARD_KEYS[topic].includes('currency') ? standardCurrency(input.currency) : null;
+  const value = standardValue(topic, input.value);
+  const entry = { topic, value, country, currency, savedAt: now };
+  return updateDocument(home, 'questions', (doc) => {
+    const standard = standardOf(doc);
+    const index = standard.findIndex((item) => item.topic === topic && item.country === country && item.currency === currency);
+    if (index >= 0) standard.splice(index, 1);
+    else if (standard.length >= MAX_STANDARD) throw new UserError(`cv-apply already keeps ${MAX_STANDARD} standard answers; remove one with question standard forget first.`);
+    standard.push(entry);
+    return { saved: publicStandard(entry), replaced: index >= 0, reuse: standardNote(entry), note: STANDARD_NOTE };
+  });
+}
+
+export function listStandardAnswers(home) {
+  const standard = standardOf(readDocument(home, 'questions'));
+  const applicant = applicantOf(readDocument(home, 'config'));
+  const location = applicant && typeof applicant.location === 'string' && applicant.location.trim() ? { value: applicant.location, from: 'applicant', confirmedAt: applicant.confirmedAt } : null;
+  return {
+    answers: standard.map((entry) => ({ ...publicStandard(entry), reuse: standardNote(entry) })),
+    location,
+    missing: STANDARD_TOPICS.filter((topic) => !standard.some((entry) => entry.topic === topic)),
+    note: STANDARD_NOTE,
+  };
+}
+
+export function forgetStandardAnswer(home, rawTopic, qualifier = null) {
+  const topic = standardTopic(rawTopic);
+  const keys = STANDARD_KEYS[topic];
+  let country = null;
+  let currency = null;
+  if (keys.includes('country')) {
+    if (qualifier === null) throw new UserError(`question standard forget ${topic} needs the country, such as Canada.`);
+    country = standardCountry(qualifier);
+  } else if (keys.includes('currency')) {
+    if (qualifier === null) throw new UserError(`question standard forget ${topic} needs the currency, such as USD/year.`);
+    currency = standardCurrency(qualifier);
+  } else if (qualifier !== null) {
+    throw new UserError(`${topic} has one standard answer; run question standard forget ${topic} with nothing after it.`);
+  }
+  return updateDocument(home, 'questions', (doc) => {
+    const standard = standardOf(doc);
+    const index = standard.findIndex((item) => item.topic === topic && item.country === country && item.currency === currency);
+    if (index < 0) throw new UserError(`No standard answer is saved for ${topic}${country ? ` in ${countryName(country)}` : ''}${currency ? ` in ${currency}` : ''}; run question standard to see them.`);
+    const [removed] = standard.splice(index, 1);
+    return { removed: publicStandard(removed) };
   });
 }

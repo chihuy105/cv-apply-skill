@@ -1,3 +1,4 @@
+import { cleanText } from './jobs.mjs';
 import { foldForMatch } from './text-fold.mjs';
 
 export const ALPHA3 = Object.freeze({
@@ -91,4 +92,37 @@ function regionKey(country, text) {
 export function sameRegion(country, left, right) {
   const a = regionKey(country, left);
   return a !== '' && a === regionKey(country, right);
+}
+
+const ALPHA2 = new Set(Object.values(ALPHA3));
+const REGION_NAME_KEYS = new Set(Object.values(REGION_CODES).flatMap((regions) => Object.values(regions).map((name) => foldForMatch(name))));
+const WORK_MODES = new Set(['remote', 'anywhere', 'worldwide', 'global', 'hybrid', 'onsite', 'wfh', 'workfromhome', 'fullyremote', 'remoteonly']);
+
+export function parseCountryInput(text) {
+  const raw = String(text ?? '').trim();
+  const upper = raw.toUpperCase();
+  if (/^[A-Za-z]{2}$/.test(raw) && ALPHA2.has(upper)) return upper;
+  if (/^[A-Za-z]{3}$/.test(raw) && ALPHA3[upper]) return ALPHA3[upper];
+  return countryCode(raw);
+}
+
+export function isRegionName(text) {
+  const key = foldForMatch(text);
+  return key !== '' && REGION_NAME_KEYS.has(key);
+}
+
+export function placeParts(text) {
+  const parts = cleanText(String(text ?? ''))
+    .replace(/\(([^)]*)\)/g, ',$1,')
+    .split(/,|\s[-–|/]\s/)
+    .map((part) => part.trim())
+    .filter((part) => part !== '' && !WORK_MODES.has(foldForMatch(part)));
+  const country = parts.length > 0 ? countryCode(parts.at(-1)) : null;
+  const rest = country ? parts.slice(0, -1) : parts;
+  return {
+    country,
+    city: country && rest.length > 0 ? rest[0] : null,
+    regions: country ? rest.slice(1) : [],
+    query: parts.join(', '),
+  };
 }

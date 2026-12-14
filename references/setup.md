@@ -291,6 +291,8 @@ Skip this step when `status` shows `apply.applicant` set, unless the user asks t
 
 Exit 2 means a value was refused, for example an email that is not valid or a link that is not https; tell the user why and ask again.
 
+Then, unless `<cv-apply> question standard` already lists `answers`, offer to save the user's standard screening answers now, so applying does not stop at the first work authorisation, salary or notice question: follow `references/applications.md`, "Save standard answers".
+
 ## Step 10: CV PDF per profile
 
 For each profile ask whether cv-apply should generate the PDF from the CVBuilderKit CV, or use a PDF the user already has.
@@ -331,7 +333,7 @@ Filling a form needs agent-browser (step 4) on both browser paths.
 ## Step 12: Finish
 
 Run `<cv-apply> status`.
-When `configured` is true, summarise in a few plain sentences: each profile and its CV, the daily cap, the blocklist, the company job boards, the PDF choices, the applicant details and which job sites applying is on for.
+When `configured` is true, summarise in a few plain sentences: each profile and its CV, the daily cap, the blocklist, the company job boards, the PDF choices, the applicant details, the standard answers and which job sites applying is on for.
 When something is still listed under `missing`, name it and offer to do that step.
 Then call `list_cvs` again. When it has CVs that no search profile uses (compare each CV's id with the `cvId` of every profile in `status`) or empty ones (`parseStatus` `empty` or `failed`), say how many in one sentence and offer once to remove them from the CVBuilderKit account.
 Only when the user says yes, follow "Remove or replace a CV" below; otherwise leave them.
