@@ -83,6 +83,7 @@ A change that breaks a format raises the version and ships a migration.
         "workTypes": ["remote"],
         "seniority": ["mid-senior"],
         "postedWithin": "week",
+        "easyApplyOnly": false,
         "minSalary": { "amount": 3000, "currency": "USD", "period": "month" }
       },
       "pdf": { "autoGenerate": true, "ownPdf": null },
@@ -107,6 +108,7 @@ A change that breaks a format raises the version and ships a migration.
 - `search.workTypes`: any of `onsite`, `hybrid`, `remote`; empty means any.
 - `search.seniority`: any of `internship`, `entry`, `associate`, `mid-senior`, `director`, `executive` (LinkedIn experience levels); empty means any.
 - `search.postedWithin`: `day`, `week` or `month`.
+- `search.easyApplyOnly`: true sends LinkedIn's Easy Apply filter (`f_AL=true`) so the search lists only Easy Apply jobs; false (the default) lists every job.
 - `search.minSalary`: null, or a positive `amount`, a 3-letter ISO `currency` and a `period` of `year`, `month` or `hour`.
 - `pdf.autoGenerate`: true means cv-apply uses the PDF that `pdf generate` made from the CVBuilderKit CV, saved as `pdfs/auto/<cvId>.pdf` next to `pdfs/auto/<cvId>.json` (`cvId`, `cvUpdatedAt` from list_cvs, `generatedAt`, `sha256`, `bytes`, `pages`) and reused while the CV's `updatedAt` is unchanged; false means it uploads `pdf.ownPdf`, a path relative to the data folder. `cv delete record` deletes both files of a CV after `delete_cv` deleted it on CVBuilderKit.
 

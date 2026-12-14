@@ -89,7 +89,8 @@ test('parseSearchUrl maps LinkedIn search terms and filters', () => {
       workTypes: ['remote', 'hybrid'],
       seniority: ['mid-senior'],
       postedWithin: 'week',
-      ignored: ['f_AL'],
+      easyApplyOnly: true,
+      ignored: [],
     },
   );
 });
@@ -103,6 +104,7 @@ test('parseSearchUrl accepts redirected result URLs and missing location names',
       workTypes: [],
       seniority: [],
       postedWithin: 'month',
+      easyApplyOnly: false,
       ignored: [],
     },
   );
@@ -121,6 +123,15 @@ test('parseSearchUrl round trips supported search filters', () => {
   assert.deepEqual(parsed.workTypes, search.workTypes);
   assert.deepEqual(parsed.seniority, search.seniority);
   assert.equal(parsed.postedWithin, search.postedWithin);
+  assert.equal(parsed.easyApplyOnly, false);
+  assert.equal(parseSearchUrl(buildSearchUrl({ ...search, easyApplyOnly: true }, 'Ho Chi Minh City')).easyApplyOnly, true);
+});
+
+test('buildSearchUrl sends the Easy Apply filter only when the profile asks for it', () => {
+  const base = { keywords: ['Mobile'], postedWithin: 'week' };
+  assert.equal(new URL(buildSearchUrl(base, 'Vietnam')).searchParams.has('f_AL'), false);
+  assert.equal(new URL(buildSearchUrl({ ...base, easyApplyOnly: false }, 'Vietnam')).searchParams.has('f_AL'), false);
+  assert.equal(new URL(buildSearchUrl({ ...base, easyApplyOnly: true }, 'Vietnam')).searchParams.get('f_AL'), 'true');
 });
 
 test('parseSearchUrl rejects non-LinkedIn job search URLs', () => {
