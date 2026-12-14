@@ -246,7 +246,7 @@ test('ingestChromeRun saves jobs and writes the run summary', async (t) => {
   assert.equal(exitCode, 0);
   assert.equal(summary.outcome, 'completed');
   assert.equal(summary.options.browser, 'chrome');
-  assert.deepEqual(summary.totals, { pages: 2, found: 5, new: 4, seenAgain: 0, reposts: 0, blocked: 1, closed: 0, incomplete: 0, unrecognisedPages: 0 });
+  assert.deepEqual(summary.totals, { pages: 2, found: 5, new: 4, seenAgain: 0, reposts: 0, blocked: 1, closed: 0, incomplete: 0, unrecognisedPages: 0, locationIgnored: 0 });
   assert.equal(Object.keys(readDocument(home, 'jobs').jobs).length, 4);
   assert.equal(runFiles(home).length, 2);
   assert.deepEqual(summary.sources.map((entry) => [entry.source, entry.status, entry.complete]), [['linkedin', 'ok', true]]);
@@ -349,7 +349,7 @@ test('ingestChromeRun rejects a changed plan and a read pasted against the wrong
   assert.deepEqual(runFiles(home), []);
 });
 
-test('ingestChromeRun reports a location LinkedIn ignored as layout-unrecognised', async (t) => {
+test('ingestChromeRun reports a location LinkedIn ignored as location-ignored', async (t) => {
   const home = setupHome(t);
   const plan = planChromeRun({ home, pages: '1' });
   const misplaced = [card('4500000201', 'Flutter Developer', 'Acme', 'Toronto, Canada (Hybrid)')];
@@ -367,8 +367,9 @@ test('ingestChromeRun reports a location LinkedIn ignored as layout-unrecognised
     },
   });
   assert.equal(exitCode, 4);
-  assert.equal(summary.outcome, 'layout-unrecognised');
+  assert.equal(summary.outcome, 'location-ignored');
   assert.equal(summary.profiles[0].searches[1].locationShown, 'Canada');
+  assert.equal(summary.profiles[0].searches[1].finalUrl, plan.targets[1].url);
   assert.equal(Object.keys(readDocument(home, 'jobs').jobs).length, 2);
 });
 
@@ -638,4 +639,59 @@ test('the job page read script returns a small part of the page that the job pag
   assert.deepEqual(parseJobPage(external.html, '4200000002'), { ...parseJobPage(jobFixture, FIXTURE_JOB), easyApply: false, applyUrl: 'https://jobs.example.com/apply/1' });
   const empty = await readAt('4200000003');
   assert.equal(empty.html, '');
+});
+
+test('planChromeRun targets carry locationMode', (t) => {
+  const home = setupHome(t);
+  const initialPlan = planChromeRun({ home, pages: '1' });
+  assert.deepEqual(initialPlan.targets.map((target) => target.locationMode), ['all', 'all']);
+  updateDocument(home, 'profiles', (doc) => {
+    doc.profiles[0].search.locationMode = 'fallback';
+  });
+  const fallbackPlan = planChromeRun({ home, pages: '1' });
+  assert.deepEqual(fallbackPlan.targets.map((target) => target.locationMode), ['fallback', 'fallback']);
+});
+
+test('ingestChromeRun skips unread later location when fallback earlier location had cards', async (t) => {
+  const home = setupHome(t);
+  updateDocument(home, 'profiles', (doc) => {
+    doc.profiles[0].search.locationMode = 'fallback';
+  });
+  const plan = planChromeRun({ home, pages: '1' });
+  const { summary, exitCode } = await ingestChromeRun({
+    home,
+    pages: '1',
+    clock: FIXED,
+    input: {
+      planId: plan.planId,
+      session: entry(feedRead()),
+      pages: [{ n: 0, ...entry(searchRead(plan.targets[0].url, cardsRange(0, 2))) }],
+    },
+  });
+  assert.equal(exitCode, 0);
+  assert.deepEqual(summary.profiles[0].skippedLocations, ['Singapore']);
+  assert.equal(Object.keys(readDocument(home, 'jobs').jobs).length, 2);
+});
+
+test('ingestChromeRun refuses a missing later location when the earlier fallback location was ignored by LinkedIn', async (t) => {
+  const home = setupHome(t);
+  updateDocument(home, 'profiles', (doc) => {
+    doc.profiles[0].search.locationMode = 'fallback';
+  });
+  const plan = planChromeRun({ home, pages: '1' });
+  const misplaced = [card('4500000201', 'Flutter Developer', 'Acme', 'Toronto, Canada (Hybrid)')];
+  await assert.rejects(
+    ingestChromeRun({
+      home,
+      pages: '1',
+      clock: FIXED,
+      input: {
+        planId: plan.planId,
+        session: entry(feedRead()),
+        pages: [{ n: 0, ...entry(searchRead(plan.targets[0].url, misplaced, { locationLabel: 'Location Canada' })) }],
+      },
+    }),
+    (err) => err instanceof UserError && /is missing/.test(err.message),
+  );
+  assert.deepEqual(runFiles(home), []);
 });

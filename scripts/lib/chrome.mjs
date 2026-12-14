@@ -14,6 +14,7 @@ import {
   RUN_ID,
   detailPageSaver,
   linkedInResult,
+  locationGate,
   newProfileEntry,
   newRunSummary,
   newSearch,
@@ -279,10 +280,10 @@ function buildPlan(home, profileIds, pages) {
   const targets = [];
   for (const profile of selected) {
     for (const target of buildSearchUrls(profile, { pages: pageCount })) {
-      targets.push({ n: targets.length, profileId: profile.id, profileName: profile.name, location: target.location, page: target.page, url: target.url });
+      targets.push({ n: targets.length, profileId: profile.id, profileName: profile.name, location: target.location, locationMode: profile.search.locationMode ?? 'all', page: target.page, url: target.url });
     }
   }
-  const planId = readChecksum(JSON.stringify(targets.map((target) => [target.profileId, target.location, target.page, target.url])));
+  const planId = readChecksum(JSON.stringify(targets.map((target) => [target.profileId, target.location, target.locationMode, target.page, target.url])));
   return {
     selected,
     plan: { browser: 'chrome', planId, pages: pageCount, profileIds: selected.map((profile) => profile.id), sessionUrl: FEED_URL, targets, readScript: CHROME_READ_SCRIPT },
@@ -309,18 +310,22 @@ function readPages(input, targets) {
 
 function readTargets({ summary, found, selected, targets, reads }) {
   const entries = new Map();
+  const gates = new Map();
   const finished = new Set();
   for (const target of targets) {
     const key = JSON.stringify([target.profileId, target.location]);
     if (finished.has(key)) continue;
-    const read = reads.get(target.n);
-    if (!read) {
-      throw new UserError(`Page ${target.n} (${target.profileName}, ${target.location}, page ${target.page + 1}) is missing; read it, or stop only at a sign-in, verification, captcha or non-LinkedIn page.`);
-    }
     if (!entries.has(target.profileId)) {
       const entry = newProfileEntry(selected.find((profile) => profile.id === target.profileId));
       entries.set(target.profileId, entry);
+      gates.set(target.profileId, locationGate(entry));
       summary.profiles.push(entry);
+    }
+    const gate = gates.get(target.profileId);
+    if (gate.skips(target.location)) continue;
+    const read = reads.get(target.n);
+    if (!read) {
+      throw new UserError(`Page ${target.n} (${target.profileName}, ${target.location}, page ${target.page + 1}) is missing; read it, or stop only at a sign-in, verification, captcha or non-LinkedIn page.`);
     }
     summary.totals.pages += 1;
     const search = newSearch(target);
@@ -333,7 +338,9 @@ function readTargets({ summary, found, selected, targets, reads }) {
     const jobsPage = onJobsPage(read.url);
     const parsed = jobsPage ? cardsFromRead(read) : { cards: [], incomplete: [], emptyMarker: false, locationFilter: null };
     const page = jobsPage ? { emptyMarker: parsed.emptyMarker, locationFilter: parsed.locationFilter } : null;
-    if (recordPage({ search, location: target.location, profileId: target.profileId, parsed, page, found })) finished.add(key);
+    const done = recordPage({ search, location: target.location, profileId: target.profileId, parsed, page, found, finalUrl: read.url });
+    gate.record(target.location, search);
+    if (done) finished.add(key);
   }
   return linkedInResult(summary);
 }

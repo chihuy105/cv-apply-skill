@@ -1,0 +1,359 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { syncAnswers } from '../scripts/lib/answer-sync.mjs';
+import { revealedField } from '../scripts/lib/form-page.mjs';
+import { parseGreenhouseForm, parseLeverForm } from '../scripts/lib/forms.mjs';
+import { parseEasyApplyDialog } from '../scripts/lib/linkedin-apply.mjs';
+import { answerQuestion, forgetStandardAnswer, listStandardAnswers, questionIdFor, resolveForm, saveForm, setStandardAnswer } from '../scripts/lib/questions.mjs';
+import { UserError, initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
+
+const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
+const leverFixture = readFileSync(new URL('./fixtures/lever-apply.html', import.meta.url), 'utf8');
+const greenhouseFixture = readFileSync(new URL('./fixtures/greenhouse-questions.json', import.meta.url), 'utf8');
+const linkedInFixture = readFileSync(new URL('./fixtures/linkedin-easy-apply.html', import.meta.url), 'utf8');
+const NOW = '2026-12-14T10:00:00.000Z';
+
+const LEVER_A = 'lever:6ed76ce8-4156-4b60-b120-403538bd66cd';
+const LEVER_B = 'lever:11111111-2222-4333-8444-555555555555';
+const LEVER_C = 'lever:22222222-3333-4444-8555-666666666666';
+const LEVER_D = 'lever:33333333-4444-4555-8666-777777777777';
+const LEVER_E = 'lever:44444444-5555-4666-8777-888888888888';
+
+const AUTHORISED = 'Are you legally authorized to work in the country for which you are applying?';
+const SPONSORSHIP_PREFIX = 'Will you now or in the future require sponsorship';
+const EDUCATION = "Have you completed the following level of education: Bachelor's Degree?";
+const REACT_YEARS = 'How many years of work experience do you have with React.js?';
+const SWIFT_YEARS = 'How many years of work experience do you have with Swift (Programming Language)?';
+const OVERALL_YEARS = 'How many years of work experience do you have?';
+const CANADA_AUTHORISED = 'Are you legally authorized to work in Canada?';
+
+function makeHome(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'cv-apply-standard-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const home = join(dir, 'home');
+  initHome(home);
+  return home;
+}
+
+function addJob(home, id, source, location) {
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[id] = {
+      id,
+      source,
+      sourceId: id.split(':')[1],
+      url: `https://example.com/${id.split(':')[1]}`,
+      title: 'Engineer',
+      company: 'Example Corp',
+      location,
+      status: 'new',
+    };
+  });
+}
+
+function setApplicant(home, location) {
+  updateDocument(home, 'config', (config) => {
+    config.applicant = { firstName: 'Alex', lastName: 'Example', email: 'alex@example.com', phone: null, location, currentCompany: null, links: [], cvId: 'cv-1', confirmedAt: NOW };
+  });
+}
+
+function saveFields(home, jobId, source, fields) {
+  saveForm(home, jobId, { source, formUrl: null, readFrom: null, fetchedAt: NOW, fields, standard: [], onScreenOnly: [] });
+}
+
+function field(label, kind, { options = [], multiline = false, description = '', block = null, key = null } = {}) {
+  return { questionId: questionIdFor(label), fieldKey: key ?? questionIdFor(label), label, description, required: true, kind, multiline, options, block };
+}
+
+function saveStandards(home) {
+  setStandardAnswer(home, { topic: 'work-authorisation', value: 'Yes', country: 'Canada' }, { now: NOW });
+  setStandardAnswer(home, { topic: 'sponsorship', value: 'No', country: 'Canada' }, { now: NOW });
+  setStandardAnswer(home, { topic: 'salary', value: '90000', currency: 'USD/year' }, { now: NOW });
+  setStandardAnswer(home, { topic: 'notice', value: '2 weeks' }, { now: NOW });
+  setStandardAnswer(home, { topic: 'years', value: 6 }, { now: NOW });
+  setStandardAnswer(home, { topic: 'relocation', value: 'Yes' }, { now: NOW });
+}
+
+function answerOf(resolved, label) {
+  const question = resolved.questions.find((item) => item.label === label);
+  assert.ok(question, `no question labelled ${label}`);
+  return question.answer;
+}
+
+function answerStarting(resolved, prefix) {
+  const question = resolved.questions.find((item) => item.label.startsWith(prefix));
+  assert.ok(question, `no question starting ${prefix}`);
+  return question.answer;
+}
+
+function linkedInState(name) {
+  const parts = linkedInFixture.split(/<!-- state: (\w+) -->/);
+  return parts[parts.indexOf(name) + 1].trim();
+}
+
+function linkedInQuestions(html) {
+  let next = 0;
+  const tagged = html.replace(/<(input|select|textarea|button)\b/g, (match) => `${match} data-cv-apply-ref="${(next += 1)}"`);
+  return parseEasyApplyDialog(tagged).questions;
+}
+
+function linkedInFields(html) {
+  const questions = linkedInQuestions(html);
+  assert.equal(questions.length, 3);
+  return questions.map((q) => {
+    const revealed = revealedField({ key: q.key, label: q.label, kind: q.kind, options: q.options, required: q.required, multiline: q.multiline });
+    assert.ok(revealed);
+    return revealed;
+  });
+}
+
+function runCli(home, args, input = undefined) {
+  return spawnSync(process.execPath, [cliPath, ...args], {
+    env: { ...process.env, CV_APPLY_HOME: home },
+    input,
+    encoding: 'utf8',
+  });
+}
+
+function refuses(pattern) {
+  return (err) => err instanceof UserError && pattern.test(err.message);
+}
+
+test('setStandardAnswer validates topics, keys, countries, currencies and values', (t) => {
+  const home = makeHome(t);
+  const first = setStandardAnswer(home, { topic: 'work-authorisation', value: 'Yes', country: 'Canada' }, { now: NOW });
+  assert.equal(first.saved.country, 'CA');
+  assert.equal(first.saved.countryName, 'Canada');
+  assert.equal(first.replaced, false);
+  assert.equal(setStandardAnswer(home, { topic: 'work-authorisation', value: 'No', country: 'CA' }, { now: NOW }).replaced, true);
+  assert.equal(setStandardAnswer(home, { topic: 'work-authorisation', value: 'Yes', country: 'CAN' }, { now: NOW }).saved.country, 'CA');
+  assert.equal(setStandardAnswer(home, { topic: 'relocation', value: 'yes' }, { now: NOW }).saved.value, 'Yes');
+  assert.equal(setStandardAnswer(home, { topic: 'years', value: '6' }, { now: NOW }).saved.value, 6);
+
+  const refused = [
+    [{ topic: 'eeo', value: 'x' }, /never get a standard answer/],
+    [{ topic: 'location', value: 'x' }, /applicant set/],
+    [{ topic: 'notice', value: '2 weeks', country: 'Canada' }, /not accepted/],
+    [{ topic: 'sponsorship', value: 'No' }, /country must name/],
+    [{ topic: 'sponsorship', value: 'No', country: 'Atlantis' }, /country must name/],
+    [{ topic: 'salary', value: '90000', currency: 'usd/year' }, /currency must be/],
+    [{ topic: 'salary', value: '90000', currency: 'USD/week' }, /currency must be/],
+    [{ topic: 'years', value: 81 }, /0 to 80/],
+    [{ topic: 'notice', value: 'two\nweeks' }, /one line/],
+    [{ topic: 'work-authorisation', value: 'Maybe', country: 'Canada' }, /Yes or No/],
+  ];
+  for (const [input, pattern] of refused) {
+    assert.throws(() => setStandardAnswer(home, input, { now: NOW }), refuses(pattern), JSON.stringify(input));
+  }
+});
+
+test('listStandardAnswers and forgetStandardAnswer', (t) => {
+  const home = makeHome(t);
+  saveStandards(home);
+  setApplicant(home, 'Ho Chi Minh City, Vietnam');
+  const listed = listStandardAnswers(home);
+  assert.equal(listed.answers.length, 6);
+  for (const answer of listed.answers) assert.equal(typeof answer.reuse, 'string');
+  assert.deepEqual(listed.missing, []);
+  assert.equal(listed.location.value, 'Ho Chi Minh City, Vietnam');
+
+  assert.throws(() => forgetStandardAnswer(home, 'work-authorisation', null), refuses(/needs the country/));
+  assert.throws(() => forgetStandardAnswer(home, 'notice', 'x'), refuses(/one standard answer/));
+  forgetStandardAnswer(home, 'salary', 'USD/year');
+  forgetStandardAnswer(home, 'work-authorisation', 'Canada');
+  const after = listStandardAnswers(home);
+  assert.equal(after.answers.length, 4);
+  assert.ok(after.missing.includes('salary'));
+  assert.ok(after.missing.includes('work-authorisation'));
+  assert.throws(() => forgetStandardAnswer(home, 'salary', 'USD/year'), refuses(/No standard answer/));
+});
+
+test("Lever form: work authorisation and sponsorship come from standard answers only for the job's country", (t) => {
+  const home = makeHome(t);
+  const parsed = parseLeverForm(leverFixture);
+  saveStandards(home);
+  addJob(home, LEVER_A, 'lever', 'Toronto, Ontario, Canada');
+  saveForm(home, LEVER_A, { source: 'lever', formUrl: null, readFrom: null, fetchedAt: NOW, ...parsed });
+  const resolved = resolveForm(home, LEVER_A);
+
+  const authorised = answerOf(resolved, AUTHORISED);
+  assert.equal(authorised.state, 'saved');
+  assert.equal(authorised.value, 'Yes');
+  assert.equal(authorised.scope, 'region');
+  assert.equal(authorised.origin, 'standard-answer');
+  assert.deepEqual(authorised.standard, { topic: 'work-authorisation', country: 'CA', currency: null });
+  assert.equal(authorised.givenFor, null);
+
+  const sponsorship = answerStarting(resolved, SPONSORSHIP_PREFIX);
+  assert.equal(sponsorship.state, 'saved');
+  assert.equal(sponsorship.value, 'No');
+  assert.equal(sponsorship.standard.topic, 'sponsorship');
+  assert.equal(resolved.counts.standard, 2);
+  assert.equal(answerOf(resolved, 'LinkedIn URL').state, 'ask');
+  assert.equal(answerOf(resolved, 'Why do you want to work at Example Corp?').state, 'ask');
+
+  const others = [[LEVER_B, 'Remote'], [LEVER_C, 'Atlanta, Georgia'], [LEVER_D, 'Remote, North America']];
+  for (const [id, location] of others) {
+    addJob(home, id, 'lever', location);
+    saveForm(home, id, { source: 'lever', formUrl: null, readFrom: null, fetchedAt: NOW, ...parsed });
+    const other = resolveForm(home, id);
+    assert.equal(answerOf(other, AUTHORISED).state, 'ask', location);
+    assert.equal(answerStarting(other, SPONSORSHIP_PREFIX).state, 'ask', location);
+  }
+});
+
+test('Greenhouse form: skill years, own-place sponsorship, EEO and legal questions are never filled; country of residence comes from the applicant', (t) => {
+  const home = makeHome(t);
+  const parsed = parseGreenhouseForm(greenhouseFixture);
+  const jobId = 'greenhouse:4012345';
+  addJob(home, jobId, 'greenhouse', 'Toronto, Ontario, Canada');
+  saveForm(home, jobId, { source: 'greenhouse', formUrl: null, readFrom: null, fetchedAt: NOW, ...parsed });
+  saveStandards(home);
+  setApplicant(home, 'Ho Chi Minh City, Vietnam');
+  const resolved = resolveForm(home, jobId);
+
+  assert.equal(answerOf(resolved, 'How many years of experience do you have with Python?').state, 'ask');
+  assert.equal(answerStarting(resolved, 'Will you now or in the future require sponsorship for a visa to remain').state, 'ask');
+  const residence = answerOf(resolved, 'What is your current country of residence?');
+  assert.equal(residence.state, 'saved');
+  assert.equal(residence.value, 'Vietnam');
+  assert.equal(residence.standard.topic, 'location');
+  assert.equal(residence.origin, 'standard-answer');
+  assert.equal(answerOf(resolved, 'VeteranStatus').state, 'ask');
+  assert.equal(answerOf(resolved, 'I certify that the information I submit is accurate').state, 'ask');
+  assert.equal(answerOf(resolved, 'Have you previously worked at or consulted for Example Corp?').state, 'ask');
+});
+
+test('LinkedIn capture: technology years and education stay unanswered with only overall years saved', (t) => {
+  const home = makeHome(t);
+  const fields = linkedInFields(linkedInState('questions'));
+  const jobId = 'linkedin:4000000003';
+  addJob(home, jobId, 'linkedin', 'Canada (Remote)');
+  saveFields(home, jobId, 'linkedin', fields);
+  setStandardAnswer(home, { topic: 'years', value: 6 }, { now: NOW });
+  setStandardAnswer(home, { topic: 'work-authorisation', value: 'Yes', country: 'Canada' }, { now: NOW });
+  const resolved = resolveForm(home, jobId);
+
+  for (const label of [EDUCATION, REACT_YEARS, SWIFT_YEARS]) assert.equal(answerOf(resolved, label).state, 'ask', label);
+  assert.equal(resolved.counts.standard, 0);
+});
+
+test('Synthetic LinkedIn state (labels replaced in the scrubbed capture): overall years and work authorisation are filled', (t) => {
+  const home = makeHome(t);
+  const html = linkedInState('questions').split(REACT_YEARS).join(OVERALL_YEARS).split(EDUCATION).join(CANADA_AUTHORISED);
+  const fields = linkedInFields(html);
+  const jobId = 'linkedin:4000000002';
+  addJob(home, jobId, 'linkedin', 'Canada (Remote)');
+  saveFields(home, jobId, 'linkedin', fields);
+  setStandardAnswer(home, { topic: 'years', value: 6 }, { now: NOW });
+  setStandardAnswer(home, { topic: 'work-authorisation', value: 'Yes', country: 'Canada' }, { now: NOW });
+  const resolved = resolveForm(home, jobId);
+
+  const years = answerOf(resolved, OVERALL_YEARS);
+  assert.equal(years.state, 'saved');
+  assert.strictEqual(years.value, 6);
+  assert.equal(years.standard.topic, 'years');
+  const authorised = answerOf(resolved, CANADA_AUTHORISED);
+  assert.equal(authorised.state, 'saved');
+  assert.equal(authorised.value, 'Yes');
+  assert.equal(authorised.standard.country, 'CA');
+  assert.equal(answerOf(resolved, SWIFT_YEARS).state, 'ask');
+});
+
+test('A per-question answer wins over a standard answer', (t) => {
+  const home = makeHome(t);
+  const parsed = parseLeverForm(leverFixture);
+  saveStandards(home);
+  addJob(home, LEVER_A, 'lever', 'Toronto, Ontario, Canada');
+  saveForm(home, LEVER_A, { source: 'lever', formUrl: null, readFrom: null, fetchedAt: NOW, ...parsed });
+  answerQuestion(home, { jobId: LEVER_A, questionId: questionIdFor(AUTHORISED), value: 'No' }, { now: NOW });
+  const authorised = answerOf(resolveForm(home, LEVER_A), AUTHORISED);
+  assert.equal(authorised.state, 'saved');
+  assert.equal(authorised.value, 'No');
+  assert.equal(authorised.standard, undefined);
+});
+
+test('Matchers fail closed on wording they do not fully understand', (t) => {
+  const home = makeHome(t);
+  const yesNo = ['Yes', 'No'];
+  const rows = [
+    ['Are you legally authorized to work in Canada?', 'yes-no', yesNo, {}, 'Yes'],
+    ['Are you legally authorized to work in the United States?', 'yes-no', yesNo, {}, null],
+    ['Are you legally authorized to work in the US without sponsorship?', 'yes-no', yesNo, {}, null],
+    ['Are you not authorized to work in Canada?', 'yes-no', yesNo, {}, null],
+    ["Don't you require sponsorship to work in Canada?", 'yes-no', yesNo, {}, null],
+    ['Will you now or in the future require sponsorship to work in Canada?', 'yes-no', yesNo, {}, 'No'],
+    ['Have you ever been sponsored for a visa?', 'yes-no', yesNo, {}, null],
+    ['Are you authorized to work in Canada or the UK?', 'yes-no', yesNo, {}, null],
+    ['Are you authorized to work in Georgia?', 'yes-no', yesNo, {}, null],
+    ['Are you authorized to work in North America?', 'yes-no', yesNo, {}, null],
+    ['Are you a Canadian citizen?', 'yes-no', yesNo, {}, null],
+    ['Will you require sponsorship?', 'single-choice', ['No', 'Yes, H-1B', 'Yes, other'], {}, 'No'],
+    ['What is your expected salary in USD per year?', 'text', [], {}, '90000'],
+    ['What is your current salary in USD per year?', 'text', [], {}, null],
+    ['What is your expected salary?', 'text', [], {}, null],
+    ['What is your expected salary in EUR per year?', 'text', [], {}, null],
+    ['What is your notice period?', 'text', [], {}, '2 weeks'],
+    ['What is your notice period?', 'text', [], { description: 'In days', key: 'notice-days' }, null],
+    ['How many days notice do you need to give?', 'text', [], {}, null],
+    ['How many years of work experience do you have?', 'text', [], {}, 6],
+    ['How many years of relevant experience do you have?', 'text', [], {}, null],
+    ['Are you willing to relocate?', 'yes-no', yesNo, {}, 'Yes'],
+    ['Are you willing to relocate to Austin, TX?', 'yes-no', yesNo, {}, null],
+    ['Do you require relocation assistance?', 'yes-no', yesNo, {}, null],
+    ['Where are you currently located?', 'text', [], {}, 'Ho Chi Minh City, Vietnam'],
+    ['Current city', 'text', [], {}, 'Ho Chi Minh City'],
+    ['What is your gender?', 'single-choice', ['Male', 'Female', 'Decline to self-identify'], {}, null],
+    ['Have you ever been convicted of a crime?', 'yes-no', yesNo, {}, null],
+    ['Why are you willing to relocate?', 'text', [], { multiline: true }, null],
+  ];
+  const fields = rows.map(([label, kind, options, extra], index) => field(label, kind, { options, ...extra, key: extra.key ?? `row-${index}` }));
+  addJob(home, LEVER_E, 'lever', 'Toronto, Ontario, Canada');
+  saveFields(home, LEVER_E, 'lever', fields);
+  saveStandards(home);
+  setApplicant(home, 'Ho Chi Minh City, Vietnam');
+  const resolved = resolveForm(home, LEVER_E);
+
+  rows.forEach(([label, , , , expected], index) => {
+    const question = resolved.questions.find((item) => item.fieldKey === fields[index].fieldKey);
+    assert.ok(question, label);
+    if (expected === null) {
+      assert.equal(question.answer.state, 'ask', `${label} should ask, got ${JSON.stringify(question.answer.value)}`);
+    } else {
+      assert.equal(question.answer.state, 'saved', `${label} should be saved`);
+      assert.deepEqual(question.answer.value, expected, label);
+    }
+  });
+});
+
+test('question sync keeps standard answers', (t) => {
+  const home = makeHome(t);
+  saveStandards(home);
+  syncAnswers(home, { pages: [{ account: { email: 'alex@example.com' }, counts: { total: 0 }, hasMore: false, answers: [] }] }, { bind: true, now: NOW });
+  assert.equal(readDocument(home, 'questions').standard.length, 6);
+});
+
+test('CLI question standard set, list and forget', (t) => {
+  const home = makeHome(t);
+  const set = runCli(home, ['question', 'standard', 'set'], JSON.stringify({ topic: 'years', value: 7 }));
+  assert.equal(set.status, 0, set.stderr);
+  assert.equal(JSON.parse(set.stdout).saved.value, 7);
+
+  const listed = runCli(home, ['question', 'standard']);
+  assert.equal(listed.status, 0, listed.stderr);
+  assert.equal(JSON.parse(listed.stdout).answers.length, 1);
+
+  const refused = runCli(home, ['question', 'standard', 'set'], JSON.stringify({ topic: 'eeo', value: 'x' }));
+  assert.equal(refused.status, 2);
+
+  const missing = runCli(home, ['question', 'standard', 'forget', 'work-authorisation', 'United', 'States']);
+  assert.equal(missing.status, 2);
+  assert.match(missing.stderr, /No standard answer/);
+
+  const forgotten = runCli(home, ['question', 'standard', 'forget', 'years']);
+  assert.equal(forgotten.status, 0, forgotten.stderr);
+});

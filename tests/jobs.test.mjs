@@ -319,6 +319,35 @@ test('formatRunMarkdown reports location ignored by LinkedIn separately from Not
   assert.equal(markdown.includes('Not recognised:'), false);
 });
 
+test('formatRunMarkdown reports location-ignored without blaming a site change', () => {
+  const markdown = formatRunMarkdown({
+    id: '20261130T000000Z',
+    startedAt: '2026-11-30T00:00:00.000Z',
+    finishedAt: '2026-11-30T00:01:00.000Z',
+    outcome: 'location-ignored',
+    stop: null,
+    allSourcesFailed: false,
+    sources: [],
+    profiles: [
+      {
+        id: 'mobile',
+        name: 'Mobile',
+        searches: [{ location: 'Vietnam', page: 0, recognised: false, locationShown: 'Canada' }],
+        found: 0,
+        new: 0,
+        seenAgain: 0,
+        reposts: 0,
+        blocked: 0,
+      },
+    ],
+    totals: { closed: 0 },
+    newJobs: [],
+  });
+  assert.ok(markdown.includes('Outcome: LinkedIn searched a different place than the profile asked for'));
+  assert.ok(markdown.includes('Set the location again from a LinkedIn search URL'));
+  assert.equal(markdown.includes('may need an update'), false);
+});
+
 test('mergeJobs keeps same-title jobs in different locations apart', () => {
   const { cards } = parseSearchResults(liveFixture);
   const doc = { schemaVersion: 1, jobs: {} };

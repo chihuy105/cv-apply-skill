@@ -8,6 +8,14 @@ export function normalizeText(text) {
   return String(text).normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 }
 
+export function placeMatches(wanted, text) {
+  if (!wanted || !text) return false;
+  const a = normalizeText(wanted);
+  const b = normalizeText(text);
+  if (!a || !b) return false;
+  return ` ${b} `.includes(` ${a} `) || ` ${a} `.includes(` ${b} `);
+}
+
 export function duplicateKey({ company, title, location }) {
   const normalizedCompany = company ? normalizeCompanyName(company) : '';
   const normalizedTitle = title ? normalizeText(title) : '';
@@ -95,9 +103,13 @@ export function reopenIfClosedUnseen(job) {
   return true;
 }
 
-export function closeUnseenJobs(jobs, { now, source, profileIds, boards = null, appliedIds = [] }) {
+export function closeUnseenJobs(jobs, { now, source, profileIds, boards = null, places = null, appliedIds = [] }) {
   const isApplied = appliedTo(appliedIds);
   const searched = new Set(profileIds);
+  const placeSearched = (profileId, location) => {
+    const list = places && Array.isArray(places[profileId]) ? places[profileId] : null;
+    return list === null || list.some((place) => placeMatches(place, location));
+  };
   const boardSet = Array.isArray(boards) ? new Set(boards.map((board) => String(board).toLowerCase())) : null;
   const nowTime = timeOf(now);
   const closed = [];
@@ -105,7 +117,7 @@ export function closeUnseenJobs(jobs, { now, source, profileIds, boards = null, 
   for (const job of Object.values(jobs)) {
     if (job.source !== source || job.status !== 'new' || isApplied(job)) continue;
     if (boardSet !== null && (typeof job.board !== 'string' || !boardSet.has(job.board.toLowerCase()))) continue;
-    if (!Array.isArray(job.profileIds) || !job.profileIds.some((id) => searched.has(id))) continue;
+    if (!Array.isArray(job.profileIds) || !job.profileIds.some((id) => searched.has(id) && placeSearched(id, job.location))) continue;
     const seen = lastSeenTime(job);
     if (seen === null || nowTime - seen <= CLOSE_UNSEEN_DAYS * DAY_MS) continue;
     job.status = 'closed';
