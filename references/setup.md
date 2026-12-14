@@ -123,7 +123,7 @@ Keep one question per turn in short plain sentences.
 Run this step once for each CV decided in step 2 (the original CV's profile first, then each extra-category CV's profile); each CV gets exactly one search profile.
 For each profile, ask the user to open LinkedIn Jobs in their own everyday browser (never a cv-apply browser window), run the search for this category with its location and filters, and paste the address bar URL.
 Run it through `<cv-apply> profile from-url <<'SEARCH_URL'` / `<url>` / `SEARCH_URL` as a quoted heredoc, like the profile upsert command below.
-Use `keywords`, `location`, `workTypes`, `seniority` and `postedWithin` from the JSON output as the starting answers and ask the user to confirm them.
+Use `keywords`, `location`, `workTypes`, `seniority`, `postedWithin` and `easyApplyOnly` from the JSON output as the starting answers and ask the user to confirm them.
 Tell the user which filters in `ignored` cv-apply does not keep.
 Then ask about where to search, one question at a time:
 
