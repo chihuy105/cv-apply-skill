@@ -277,6 +277,7 @@ export function upsertProfile(doc, input, now = new Date().toISOString(), { loca
       workTypes: enumList(search.workTypes, 'search.workTypes', WORK_TYPES),
       seniority: enumList(search.seniority, 'search.seniority', SENIORITY),
       postedWithin,
+      easyApplyOnly: easyApplyOnly(search.easyApplyOnly),
       minSalary: minSalary(search.minSalary),
     },
     pdf: local ? { autoGenerate: false, ownPdf: local.file } : existing && !isLocalCvId(existing.cvId) ? existing.pdf : { autoGenerate: true, ownPdf: null },
@@ -286,6 +287,12 @@ export function upsertProfile(doc, input, now = new Date().toISOString(), { loca
   if (existing) doc.profiles[doc.profiles.indexOf(existing)] = profile;
   else doc.profiles.push(profile);
   return profile;
+}
+
+function easyApplyOnly(raw) {
+  if (raw === undefined || raw === null) return false;
+  if (typeof raw !== 'boolean') throw new UserError('search.easyApplyOnly must be true or false.');
+  return raw;
 }
 
 export function removeProfile(doc, id) {

@@ -428,7 +428,8 @@ test('CLI profile from-url reads a LinkedIn search URL from stdin without writin
     workTypes: ['remote', 'hybrid'],
     seniority: ['mid-senior'],
     postedWithin: 'week',
-    ignored: ['f_AL'],
+    easyApplyOnly: true,
+    ignored: [],
   });
   assert.equal(existsSync(home), false);
   const rejected = runCli(home, ['profile', 'from-url'], 'https://www.linkedin.com/feed/');

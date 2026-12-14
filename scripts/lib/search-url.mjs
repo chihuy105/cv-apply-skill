@@ -8,7 +8,7 @@ const WORK_TYPE_CODES = { onsite: '1', remote: '2', hybrid: '3' };
 const SENIORITY_CODES = { internship: '1', entry: '2', associate: '3', 'mid-senior': '4', director: '5', executive: '6' };
 const POSTED_CODES = { day: 'r86400', week: 'r604800', month: 'r2592000' };
 const SEARCH_HOST = /^(?:www\.|[a-z]{2}\.)?linkedin\.com$/;
-const MAPPED_PARAMS = new Set(['keywords', 'geoId', 'location', 'f_TPR', 'f_WT', 'f_E']);
+const MAPPED_PARAMS = new Set(['keywords', 'geoId', 'location', 'f_TPR', 'f_WT', 'f_E', 'f_AL']);
 const NOISE_PARAMS = new Set(['currentJobId', 'origin', 'refresh', 'position', 'pageNum', 'start', 'sortBy', 'trk', 'lipi', 'skipRedirect', 'infoNotice', 'originToLandingJobPostings', 'distance', 'geoUrn']);
 
 export function keywordQuery(keywords) {
@@ -34,6 +34,7 @@ export function buildSearchUrl(search, location, page = 0) {
   if (workTypes.length > 0) params.set('f_WT', workTypes.join(','));
   const seniority = (search.seniority ?? []).map((level) => SENIORITY_CODES[level]).filter(Boolean);
   if (seniority.length > 0) params.set('f_E', seniority.join(','));
+  if (search.easyApplyOnly === true) params.set('f_AL', 'true');
   params.set('sortBy', 'DD');
   if (page > 0) params.set('start', String(page * PAGE_SIZE));
   return `${SEARCH_BASE}?${params.toString()}`;
@@ -94,6 +95,7 @@ export function parseSearchUrl(raw) {
     workTypes: codes(params.get('f_WT'), WORK_TYPE_CODES),
     seniority: codes(params.get('f_E'), SENIORITY_CODES),
     postedWithin: postedWithin(params.get('f_TPR')),
+    easyApplyOnly: params.get('f_AL') === 'true',
     ignored,
   };
 }

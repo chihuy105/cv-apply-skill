@@ -409,7 +409,7 @@ function buildFields({ home, job, applicant, pdf }) {
       { section: 'standard', fieldKey: 'linkedin-email', label: 'Email address', kind: 'single-choice', required: true, value: applicant ? applicant.email : null, origin: 'applicant' },
       { section: 'standard', fieldKey: 'linkedin-phone', label: 'Mobile phone number', kind: 'text', required: false, value: applicant ? applicant.phone ?? null : null, origin: 'applicant' },
     ];
-    const formGate = job.easyApply === true
+    const formGate = job.easyApply === true || (job.easyApply === null && job.origin === 'manual')
       ? { gate: 'form', ok: true, reason: null }
       : { gate: 'form', ok: false, reason: 'cv-apply applies on LinkedIn only to Easy Apply jobs; this job has no Easy Apply button saved from its job page.' };
     let resolved = null;

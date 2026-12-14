@@ -1544,7 +1544,24 @@ test('prepareApply plans LinkedIn Easy Apply fields, saved form questions, and L
   assert.deepEqual(notEasy.gates.filter((g) => !g.ok).map((g) => g.gate), ['form']);
 
   updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[liJobId].easyApply = null;
+  });
+  const unread = prepareApply(home, liJobId, { now: NOW, timeZone: TZ });
+  assert.deepEqual(unread.gates.filter((g) => !g.ok).map((g) => g.gate), ['form']);
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[liJobId].origin = 'manual';
+  });
+  const pasted = prepareApply(home, liJobId, { now: NOW, timeZone: TZ });
+  assert.equal(pasted.ready, true, JSON.stringify(pasted.gates));
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[liJobId].easyApply = false;
+  });
+  const pastedNotEasy = prepareApply(home, liJobId, { now: NOW, timeZone: TZ });
+  assert.deepEqual(pastedNotEasy.gates.filter((g) => !g.ok).map((g) => g.gate), ['form']);
+
+  updateDocument(home, 'jobs', (doc) => {
     doc.jobs[liJobId].easyApply = true;
+    delete doc.jobs[liJobId].origin;
   });
   updateDocument(home, 'config', (config) => {
     config.browser.signedInAt = null;
