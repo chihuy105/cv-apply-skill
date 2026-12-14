@@ -103,6 +103,8 @@ A change that breaks a format raises the version and ships a migration.
 - `tags`: up to 50 short tags used by `cv decide` for 60% overlap matching (falls back to `search.keywords` when empty).
 - `search.keywords`: 1 to 10 entries.
 - `search.locations`: 1 to 10 entries, each `{ name, geoId }` where `name` is the place as LinkedIn names it and `geoId` is LinkedIn's numeric location id or null; a plain string from an older file is read as a name with no geoId.
+- `search.locationMode`: `all` (default; every location is searched each run) or `fallback` (locations are searched in order and a run stops at the first location whose pages had at least one job card for that place); a profile saved without it is read as `all`.
+- `profile upsert` takes each location as a name, `{ "name" }`, `{ "searchUrl" }` with an optional `name` (cv-apply reads the geoId from that LinkedIn search URL and refuses one without a geoId or whose place does not match the name), or `{ "name", "geoId" }` only when a saved profile already stores that same name and geoId; any other geoId is refused, so a location id always comes from LinkedIn.
 - `search.workTypes`: any of `onsite`, `hybrid`, `remote`; empty means any.
 - `search.seniority`: any of `internship`, `entry`, `associate`, `mid-senior`, `director`, `executive` (LinkedIn experience levels); empty means any.
 - `search.postedWithin`: `day`, `week` or `month`.
@@ -235,7 +237,7 @@ Local mirror of applied jobs kept for offline fallback, repost deduplication and
 
 ## questions.json
 
-Written only by `question answer`, `question forget` and the `question sync` commands; `apply questions` never writes it.
+Written only by `question answer`, `question forget`, `question standard set`, `question standard forget` and the `question sync` commands; `apply questions` never writes it.
 
 ```json
 {
@@ -264,6 +266,9 @@ Written only by `question answer`, `question forget` and the `question sync` com
       "createdAt": "2026-12-09T10:00:00.000Z",
       "updatedAt": "2026-12-09T10:00:00.000Z"
     }
+  ],
+  "standard": [
+    { "topic": "work-authorisation", "value": "Yes", "country": "CA", "currency": null, "savedAt": "2026-12-14T10:00:00.000Z" }
   ]
 }
 ```
@@ -283,6 +288,11 @@ Written only by `question answer`, `question forget` and the `question sync` com
     `pushBase` is present only between `question sync` and `question sync record`.
   - A saved answer is reused only when the new form asks the same wording with the same kind of answer, every saved option is still on the form exactly (a checkbox needs the identical option list), its scope is still allowed, and the job, its region or its currency matches as above; an answer given for the same job wins over others.
   - For a `draftable` question with no answer for its job, `apply questions` and `question list --job` list up to 5 earlier draftable answers given for other jobs under `answer.draftCandidates` (most similar wording first, then newest, each with `similarity` from 0 to 1 and the earlier job's `jobTitle` and `company`); they are a starting point the AI rewrites, never filled in as they are.
+- `standard`: the user's standard screening answers, saved with `question standard set` before any form is read, at most 100, one per `topic`, `country` and `currency`, each with `savedAt`: `work-authorisation` and `sponsorship` (`value` `Yes` or `No`, `country` the ISO 3166 two-letter code it is about), `salary` (one-line text `value`, `currency` such as `USD/year`), `notice` (one-line text), `years` (overall years, a number from 0 to 80) and `relocation` (`Yes` or `No`); `country` and `currency` are null where the topic takes none.
+  A form question gets a standard answer only when no answer saved for that question applies, the question has no description and is not multi-line, its wording uses only words cv-apply knows for that topic with no negation, and the value is valid for the question (a choice question needs that exact option): overall years only for questions about overall years of experience, never years with a skill; work authorisation and sponsorship only for the country the question names, or for the job's country when it names none, never for questions about the applicant's current location; salary only for expected pay in the same currency and period; relocation only for willingness to relocate with no place named.
+  Location, city and country-of-residence questions take the confirmed applicant location instead.
+  Such an answer shows `origin` `standard-answer` and `standard` (`topic`, `country`, `currency`; topic `location` for the applicant location) in `apply questions`, `question list --job` and the apply plan.
+  Standard answers are never synced with CVBuilderKit; a missing `standard` reads as none.
 - At most 2000 questions; `question answer` refuses a new question when the bank is full.
 - `sync`: `accountEmail` (the lower-case email of the CVBuilderKit account the bank syncs with, set by the first `question sync --bind`), `boundAt`, `lastSyncAt` and `tombstones` (answers deleted here with `question forget` that may still be on CVBuilderKit, each `{ remoteId, updatedAt, questionId, forgottenAt }`, at most 2000, oldest dropped first).
   The next sync deletes a tombstoned answer on CVBuilderKit unless the page changed it after the forget, in which case the page's version comes back here.

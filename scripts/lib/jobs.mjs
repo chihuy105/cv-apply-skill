@@ -1,6 +1,8 @@
-import { CLOSE_UNSEEN_DAYS, createDuplicateIndex, normalizeText, reopenIfClosedUnseen } from './dedupe.mjs';
+import { CLOSE_UNSEEN_DAYS, createDuplicateIndex, normalizeText, placeMatches, reopenIfClosedUnseen } from './dedupe.mjs';
 import { normalizeCompanyName } from './settings.mjs';
 import { JOB_SOURCES, SOURCES } from './sources.mjs';
+
+export { placeMatches } from './dedupe.mjs';
 
 const ID_REF = /data-occludable-job-id="(\d{6,})"|data-job-id="(\d{6,})"|componentkey="job-card-component-ref-(\d{6,})"|urn:li:jobPosting:(\d{6,})|\/jobs\/view\/(?:[a-z0-9%-]*-)?(\d{6,})/gi;
 const EMPTY_MARKER = /jobs-search-no-results|jobs-search-two-pane__no-results|no-results-banner|No matching jobs found|<h2\b[^>]*>\s*No results found\s*<\/h2>/i;
@@ -202,14 +204,6 @@ export function normalizeTitle(title) {
   return normalizeText(title);
 }
 
-export function placeMatches(wanted, text) {
-  if (!wanted || !text) return false;
-  const a = normalizeText(wanted);
-  const b = normalizeText(text);
-  if (!a || !b) return false;
-  return ` ${b} `.includes(` ${a} `) || ` ${a} `.includes(` ${b} `);
-}
-
 export function locationHonoured(wanted, { locationFilter, cards }) {
   if (!locationFilter || placeMatches(wanted, locationFilter)) return true;
   const want = normalizeText(wanted);
@@ -327,6 +321,8 @@ function outcomeSentence(summary) {
       return `Outcome: stopped (${summary.stop.state}). ${summary.stop.reason} Jobs read before the stop${others} were saved.`;
     case 'layout-unrecognised':
       return 'Outcome: some result pages could not be used: either no job cards cv-apply could read, or the site searched something other than what was asked. The skill may need an update for a site change. Jobs from the other pages were saved.';
+    case 'location-ignored':
+      return 'Outcome: LinkedIn searched a different place than the profile asked for, so no jobs from those searches were saved; the profile sections below name each place. Jobs from the other pages were saved.';
     default:
       return `Outcome: failed. ${summary.error} Jobs read before the failure${others} were saved.`;
   }
@@ -414,7 +410,17 @@ export function formatRunMarkdown(summary) {
     const unrecognised = profile.searches.filter((search) => !search.recognised && !search.locationShown);
     if (unrecognised.length > 0) lines.push(`Not recognised: ${unrecognised.map((search) => `${search.location} page ${search.page + 1}`).join(', ')}.`);
     const misplaced = profile.searches.filter((search) => search.locationShown);
-    if (misplaced.length > 0) lines.push(`Location ignored by LinkedIn: ${misplaced.map((search) => `${search.location} page ${search.page + 1} showed ${search.locationShown}`).join(', ')}; jobs from those pages were not saved.`);
+    if (misplaced.length > 0) lines.push(`Location ignored by LinkedIn: ${misplaced.map((search) => `${search.location} page ${search.page + 1} showed ${search.locationShown}`).join(', ')}; jobs from those pages were not saved. Set the location again from a LinkedIn search URL for the place (setup step 3).`);
+    const skipped = Array.isArray(profile.skippedLocations) ? profile.skippedLocations : [];
+    const tried = [...new Set(profile.searches.map((search) => search.location))];
+    if (profile.locationMode === 'fallback' && (tried.length > 1 || skipped.length > 0)) {
+      const triedText = tried.map((place) => {
+        const cards = profile.searches.filter((search) => search.location === place).reduce((sum, search) => sum + search.cards, 0);
+        return `${place} (${cards === 0 ? 'no jobs' : `${cards} ${cards === 1 ? 'job' : 'jobs'}`})`;
+      });
+      lines.push(`Locations tried in order: ${triedText.join(', ')}.`);
+      if (skipped.length > 0) lines.push(`Not searched because an earlier place had jobs: ${skipped.join(', ')}.`);
+    }
     lines.push('');
   }
   const closed = summary.totals.closed;

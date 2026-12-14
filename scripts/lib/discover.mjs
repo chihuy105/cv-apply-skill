@@ -14,7 +14,7 @@ import { boardSources } from './ats.mjs';
 import { vnSources } from './vn-boards.mjs';
 import { detailCandidates, emptyDetailResult, readLinkedInDetails } from './linkedin-detail.mjs';
 
-export const EXIT_CODES = { completed: 0, failed: 1, stopped: 3, 'layout-unrecognised': 4 };
+export const EXIT_CODES = { completed: 0, failed: 1, stopped: 3, 'layout-unrecognised': 4, 'location-ignored': 4 };
 export const DEFAULT_TIMEOUTS = { open: 60000, eval: 120000, close: 15000, other: 30000 };
 export const SETTLE_MS = 2500;
 export const MIN_DELAY_MS = 3000;
@@ -212,7 +212,7 @@ export function newRunSummary({ startedAt, pages, headed, profileIds, browser })
     profiles: [],
     boards: [],
     searches: [],
-    totals: { pages: 0, found: 0, new: 0, seenAgain: 0, reposts: 0, blocked: 0, closed: 0, incomplete: 0, unrecognisedPages: 0 },
+    totals: { pages: 0, found: 0, new: 0, seenAgain: 0, reposts: 0, blocked: 0, closed: 0, incomplete: 0, unrecognisedPages: 0, locationIgnored: 0 },
     newJobs: [],
     descriptions: { saved: 0, fromBoardLists: 0, readOneByOne: 0, deferred: 0, failed: 0, removed: 0, reason: null, jobPages: { limit: 0, opened: 0, saved: 0, failed: 0, failures: [], deferred: 0, reason: null, stop: null } },
     files: null,
@@ -224,14 +224,29 @@ export function newSourceEntry(source) {
 }
 
 export function newProfileEntry(profile) {
-  return { id: profile.id, name: profile.name, searches: [], found: 0, new: 0, seenAgain: 0, reposts: 0, blocked: 0 };
+  return { id: profile.id, name: profile.name, locationMode: profile.search.locationMode ?? 'all', skippedLocations: [], searches: [], found: 0, new: 0, seenAgain: 0, reposts: 0, blocked: 0 };
+}
+
+export function locationGate(entry) {
+  let jobsAt = null;
+  return {
+    skips(location) {
+      if (jobsAt === null || location === jobsAt) return false;
+      if (!entry.skippedLocations.includes(location)) entry.skippedLocations.push(location);
+      return true;
+    },
+    record(location, search) {
+      if (entry.locationMode === 'fallback' && jobsAt === null && search.cards > 0) jobsAt = location;
+    },
+  };
 }
 
 export function newSearch(target) {
-  return { location: target.location, page: target.page, url: target.url, cards: 0, incomplete: 0, empty: false, recognised: true, locationShown: null };
+  return { location: target.location, page: target.page, url: target.url, finalUrl: null, cards: 0, incomplete: 0, empty: false, recognised: true, locationShown: null };
 }
 
-export function recordPage({ search, location, profileId, parsed, page, found }) {
+export function recordPage({ search, location, profileId, parsed, page, found, finalUrl = null }) {
+  search.finalUrl = finalUrl;
   if (page !== null && !locationHonoured(location, { locationFilter: page.locationFilter, cards: parsed.cards })) {
     search.locationShown = page.locationFilter;
     search.recognised = false;
@@ -290,17 +305,40 @@ export function onJobsPage(url) {
   }
 }
 
-const LINKEDIN_UNUSABLE = 'None of the LinkedIn result pages could be used: they had no job cards cv-apply could read, or LinkedIn searched a different location than asked.';
+const LINKEDIN_UNUSABLE = 'None of the LinkedIn result pages could be used: they had no job cards cv-apply could read.';
+const LINKEDIN_NONE_USABLE = 'None of the LinkedIn result pages could be used.';
+const LINKEDIN_SOME_UNREADABLE = 'Some LinkedIn result pages had no job cards cv-apply could read.';
 
 export function stopRun(summary, check, profileId, searchUrl) {
   if (summary.stop === null) summary.stop = { state: check.state, reason: check.reason, profileId, searchUrl };
   return { status: 'blocked', reason: check.reason };
 }
 
+export function locationIgnoredNote(searches) {
+  const shown = new Map();
+  for (const search of searches) {
+    if (search.locationShown && !shown.has(search.location)) shown.set(search.location, search.locationShown);
+  }
+  if (shown.size === 0) return null;
+  const places = [...shown].map(([asked, seen]) => `${asked} (LinkedIn showed ${seen})`).join(', ');
+  const one = shown.size === 1;
+  return `LinkedIn searched a different place than asked for ${places}, so no jobs from ${one ? 'that search were' : 'those searches were'} saved; set ${one ? 'that location' : 'those locations'} again from a LinkedIn search URL for the place.`;
+}
+
 export function linkedInResult(summary) {
   const searches = summary.profiles.flatMap((entry) => entry.searches);
-  if (searches.length > 0 && searches.every((search) => !search.recognised)) return { status: 'error', reason: LINKEDIN_UNUSABLE, layout: true };
-  return { status: 'ok', reason: null, complete: searches.every((search) => search.recognised), closeScope: { profileIds: summary.options.profileIds } };
+  const misplaced = locationIgnoredNote(searches);
+  const unreadable = searches.some((search) => !search.recognised && !search.locationShown);
+  if (searches.length > 0 && unreadable && searches.every((search) => !search.recognised)) {
+    return { status: 'error', reason: misplaced ? `${LINKEDIN_NONE_USABLE} ${LINKEDIN_SOME_UNREADABLE} ${misplaced}` : LINKEDIN_UNUSABLE, layout: true };
+  }
+  const reason = [unreadable ? LINKEDIN_SOME_UNREADABLE : null, misplaced].filter(Boolean).join(' ') || null;
+  const places = {};
+  for (const entry of summary.profiles) {
+    if (entry.skippedLocations.length > 0) places[entry.id] = [...new Set(entry.searches.map((search) => search.location))];
+  }
+  const closeScope = Object.keys(places).length > 0 ? { profileIds: summary.options.profileIds, places } : { profileIds: summary.options.profileIds };
+  return { status: 'ok', reason, complete: searches.every((search) => search.recognised), closeScope };
 }
 
 async function readAll({ browser, profiles, pages, summary, found, sleep, random }) {
@@ -309,8 +347,9 @@ async function readAll({ browser, profiles, pages, summary, found, sleep, random
     const entry = newProfileEntry(profile);
     summary.profiles.push(entry);
     let finishedLocation = null;
+    const gate = locationGate(entry);
     for (const target of buildSearchUrls(profile, { pages })) {
-      if (target.location === finishedLocation) continue;
+      if (target.location === finishedLocation || gate.skips(target.location)) continue;
       if (summary.totals.pages > 0) await sleep(MIN_DELAY_MS + Math.floor(random() * DELAY_SPREAD_MS));
       summary.totals.pages += 1;
       const search = newSearch(target);
@@ -327,7 +366,9 @@ async function readAll({ browser, profiles, pages, summary, found, sleep, random
       const jobsPage = onJobsPage(check.url);
       const parsed = parseSearchResults(jobsPage ? cardsHtml : '');
       const page = jobsPage ? parseSearchResults(browser.bodyHtml()) : null;
-      if (recordPage({ search, location: target.location, profileId: profile.id, parsed, page, found })) finishedLocation = target.location;
+      const done = recordPage({ search, location: target.location, profileId: profile.id, parsed, page, found, finalUrl: check.url });
+      gate.record(target.location, search);
+      if (done) finishedLocation = target.location;
     }
   }
   return linkedInResult(summary);
@@ -379,7 +420,7 @@ function messageOf(err) {
 function runOutcome(summary) {
   if (summary.stop !== null || summary.sources.some((entry) => entry.status === 'blocked')) return 'stopped';
   if (summary.error !== null) return 'failed';
-  if (summary.totals.unrecognisedPages > 0) return 'layout-unrecognised';
+  if (summary.totals.unrecognisedPages > 0) return summary.totals.locationIgnored === summary.totals.unrecognisedPages ? 'location-ignored' : 'layout-unrecognised';
   return 'completed';
 }
 
@@ -528,7 +569,7 @@ export async function finishRun({ home, summary, found, scopes, blocklist, clock
     const appliedIds = appliedJobIds(readDocument(home, 'applications'));
     const { outcomes, newJobs, closed, boardSaved, pending } = updateDocument(home, 'jobs', (doc) => {
       const merged = mergeJobs(doc, found, { now: summary.startedAt, blocklist, appliedIds });
-      const closedByScope = scopes.map((scope) => ({ source: scope.source, count: closeUnseenJobs(doc.jobs, { now: summary.startedAt, source: scope.source, profileIds: scope.profileIds, boards: scope.boards ?? null, appliedIds }).length }));
+      const closedByScope = scopes.map((scope) => ({ source: scope.source, count: closeUnseenJobs(doc.jobs, { now: summary.startedAt, source: scope.source, profileIds: scope.profileIds, boards: scope.boards ?? null, places: scope.places ?? null, appliedIds }).length }));
       const boardSaved = saveBoardDescriptions(home, doc, boardListTexts(found), { now: summary.startedAt });
       return { ...merged, closed: closedByScope, boardSaved, pending: [...greenhouseCandidates(doc, found), ...linkedinCandidates(doc, found)] };
     });
@@ -556,6 +597,7 @@ export async function finishRun({ home, summary, found, scopes, blocklist, clock
     for (const search of entry.searches) {
       summary.totals.incomplete += search.incomplete;
       if (!search.recognised) summary.totals.unrecognisedPages += 1;
+      if (!search.recognised && search.locationShown) summary.totals.locationIgnored += 1;
     }
   }
   for (const search of summary.searches) {

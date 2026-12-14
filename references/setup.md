@@ -125,16 +125,26 @@ For each profile, ask the user to open LinkedIn Jobs in their own everyday brows
 Run it through `<cv-apply> profile from-url <<'SEARCH_URL'` / `<url>` / `SEARCH_URL` as a quoted heredoc, like the profile upsert command below.
 Use `keywords`, `location`, `workTypes`, `seniority`, `postedWithin` and `easyApplyOnly` from the JSON output as the starting answers and ask the user to confirm them.
 Tell the user which filters in `ignored` cv-apply does not keep.
-For every further location, ask for one more pasted search URL for that place and take only its `location`.
-When `location.name` is null, ask for the place name as LinkedIn shows it in the search's Location filter; the run checks it against that filter.
-When `location.geoId` is null, including when typed by hand or no URL is available, save the location without one and say LinkedIn may ignore it; a run then reports it with `locationShown` instead of saving wrong-place jobs.
+Then ask about where to search, one question at a time:
+
+1. Which country the user lives in or wants to work from; that is the first location.
+2. Whether they want remote jobs only; when yes, set `workTypes` to `["remote"]`.
+3. Which other countries to try, in order, for example Australia, Singapore, United Arab Emirates and United Kingdom; none is fine.
+4. When they named other countries: try them only while the countries before them found no job (`"locationMode": "fallback"`, recommended), or search every country every run (`"locationMode": "all"`).
+
+For every location after the first, ask the user to run the same search on LinkedIn with only the location changed, picking the place from LinkedIn's location suggestions, and paste that URL too.
+Send each location to `profile upsert` as `{"searchUrl": "<the URL the user pasted for that place>"}`, adding `"name"` only when `location.name` is null: then ask for the place name as LinkedIn shows it in the search's Location filter, because the run checks it against that filter.
+cv-apply takes LinkedIn's location id (geoId) from that URL; never type a geoId yourself, from memory or from an example, because LinkedIn searches another place for an id it does not take, and `profile upsert` refuses a geoId that no URL gave.
+When `location.geoId` is null, or the user has no URL for a place, save it by name alone (`{"name": "<place>"}`) and say LinkedIn may ignore it; a run then reports it with `locationShown` instead of saving wrong-place jobs.
+LinkedIn did not search worldwide when asked (on 2026-12-14 it ignored the Worldwide id 92000000 and searched England), so offer the countries above with the remote option instead of a worldwide search.
 The user never needs to sign in anywhere for this.
 For each profile confirm, one at a time:
 
 - name: the category, for example "Mobile" (up to 60 characters)
 - description: one line on the roles it targets, for example "Senior Flutter and iOS roles in product companies" (up to 500 characters)
 - keywords: job titles or skills to search for, 1 to 10 (for the own-CV profile, keep only keywords for areas the CV supports)
-- locations: 1 to 10 places, each a name and, from a pasted URL, LinkedIn's location id (geoId)
+- locations: 1 to 10 places in the order to try, each from a pasted LinkedIn search URL (`searchUrl`) or a name alone
+- location mode: `all` (every place every run) or `fallback` (later places only while the earlier ones found no job)
 - work types: any of onsite, hybrid, remote (none means any)
 - seniority: any of internship, entry, associate, mid-senior, director, executive (none means any)
 - posted within: day, week (default) or month
@@ -148,7 +158,7 @@ You may suggest keywords from the CV's headline and skills (read with `get_cv`, 
 Always serialize the JSON as **one single physical line** (escaping any line breaks as `\n`) inside a quoted heredoc so quotes, `$` and untrusted text stay literal and cannot end the heredoc early:
 
     <cv-apply> profile upsert <<'PROFILE_JSON'
-    {"name": "Mobile", "description": "Senior Flutter and iOS roles", "cvId": "<id from list_cvs>", "cvTitle": "<title from list_cvs>", "basedOnCvId": null, "yearsOfExperience": 6, "tags": ["flutter", "dart", "ios", "mobile"], "search": {"keywords": ["Flutter", "iOS"], "locations": [{"name": "Vietnam", "geoId": "104195383"}], "workTypes": ["remote"], "seniority": ["mid-senior"], "postedWithin": "week", "minSalary": {"amount": 3000, "currency": "USD", "period": "month"}}}
+    {"name": "Mobile", "description": "Senior Flutter and iOS roles", "cvId": "<id from list_cvs>", "cvTitle": "<title from list_cvs>", "basedOnCvId": null, "yearsOfExperience": 6, "tags": ["flutter", "dart", "ios", "mobile"], "search": {"keywords": ["Flutter", "iOS"], "locations": [{"searchUrl": "<the LinkedIn search URL the user pasted for their country>"}, {"searchUrl": "<the LinkedIn search URL the user pasted for the next country>"}], "locationMode": "fallback", "workTypes": ["remote"], "seniority": ["mid-senior"], "postedWithin": "week", "minSalary": {"amount": 3000, "currency": "USD", "period": "month"}}}
     PROFILE_JSON
 
 For a local PDF CV use the `cvId` and `cvTitle` that `cv local add` printed, leave `basedOnCvId` and `review` out, and always send `tags`; cv-apply then uses that PDF as the profile's CV file, so step 10 needs no choice for it.
@@ -291,6 +301,8 @@ Skip this step when `status` shows `apply.applicant` set, unless the user asks t
 
 Exit 2 means a value was refused, for example an email that is not valid or a link that is not https; tell the user why and ask again.
 
+Then, unless `<cv-apply> question standard` already lists `answers`, offer to save the user's standard screening answers now, so applying does not stop at the first work authorisation, salary or notice question: follow `references/applications.md`, "Save standard answers".
+
 ## Step 10: CV PDF per profile
 
 For each profile ask whether cv-apply should generate the PDF from the CVBuilderKit CV, or use a PDF the user already has.
@@ -331,7 +343,7 @@ Filling a form needs agent-browser (step 4) on both browser paths.
 ## Step 12: Finish
 
 Run `<cv-apply> status`.
-When `configured` is true, summarise in a few plain sentences: each profile and its CV, the daily cap, the blocklist, the company job boards, the PDF choices, the applicant details and which job sites applying is on for.
+When `configured` is true, summarise in a few plain sentences: each profile and its CV, the daily cap, the blocklist, the company job boards, the PDF choices, the applicant details, the standard answers and which job sites applying is on for.
 When something is still listed under `missing`, name it and offer to do that step.
 Then call `list_cvs` again. When it has CVs that no search profile uses (compare each CV's id with the `cvId` of every profile in `status`) or empty ones (`parseStatus` `empty` or `failed`), say how many in one sentence and offer once to remove them from the CVBuilderKit account.
 Only when the user says yes, follow "Remove or replace a CV" below; otherwise leave them.
