@@ -231,7 +231,7 @@ test('Greenhouse form: skill years, own-place sponsorship, EEO and legal questio
 test('LinkedIn capture: technology years and education stay unanswered with only overall years saved', (t) => {
   const home = makeHome(t);
   const fields = linkedInFields(linkedInState('questions'));
-  const jobId = 'linkedin:4498640172';
+  const jobId = 'linkedin:4000000003';
   addJob(home, jobId, 'linkedin', 'Canada (Remote)');
   saveFields(home, jobId, 'linkedin', fields);
   setStandardAnswer(home, { topic: 'years', value: 6 }, { now: NOW });

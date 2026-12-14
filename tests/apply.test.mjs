@@ -26,7 +26,7 @@ import {
 import { allowance, normalizeLimits, submittedRecords } from '../scripts/lib/apply-limits.mjs';
 import { withRunLock } from '../scripts/lib/discover.mjs';
 import { parseGreenhouseForm } from '../scripts/lib/forms.mjs';
-import { answerQuestion, loadForm, mentionsSensitive, questionIdFor, requireJobId, saveForm } from '../scripts/lib/questions.mjs';
+import { answerQuestion, loadForm, mentionsSensitive, questionIdFor, requireJobId, saveForm, setStandardAnswer } from '../scripts/lib/questions.mjs';
 import { disableApply, disableUnattended, disableUnattendedAiAnswers, enableApply, enableUnattended, enableUnattendedAiAnswers, setApplicant, upsertProfile, useAutoPdf } from '../scripts/lib/settings.mjs';
 import { UserError, acquireApplyLock, initHome, readApplyLock, readDocument, readOptionalDocument, updateDocument, withLock } from '../scripts/lib/store.mjs';
 import { SAMPLE_CV_TEXT, buildPdf } from './helpers/pdf-fixtures.mjs';
@@ -1522,11 +1522,25 @@ test('prepareApply plans LinkedIn Easy Apply fields, saved form questions, and L
         questionId: 'q-react-years',
         revealed: true,
       },
+      {
+        fieldKey: 'li-32963561428',
+        label: 'Are you legally authorized to work in Canada?',
+        description: '',
+        required: true,
+        kind: 'yes-no',
+        multiline: false,
+        options: ['Yes', 'No'],
+        block: null,
+        questionId: 'q-canada-authorized',
+        revealed: true,
+      },
     ],
     standard: [],
     onScreenOnly: [],
   });
   answerQuestion(home, { jobId: liJobId, questionId: 'q-react-years', value: '6', scope: 'global' }, { now: NOW });
+
+  setStandardAnswer(home, { topic: 'work-authorisation', value: 'Yes', country: 'Canada' }, { now: NOW });
 
   const withForm = prepareApply(home, liJobId, { now: NOW, timeZone: TZ });
   assert.equal(withForm.ready, true);
@@ -1535,6 +1549,12 @@ test('prepareApply plans LinkedIn Easy Apply fields, saved form questions, and L
   assert.ok(reactField);
   assert.equal(reactField.origin, 'question-bank');
   assert.equal(reactField.value, 6);
+  const authField = withForm.fields.find((f) => f.fieldKey === 'li-32963561428');
+  assert.ok(authField);
+  assert.equal(authField.origin, 'standard-answer');
+  assert.equal(authField.value, 'Yes');
+  assert.equal(authField.scope, 'region');
+  assert.deepEqual(authField.standard, { topic: 'work-authorisation', country: 'CA', currency: null });
 
   updateDocument(home, 'jobs', (doc) => {
     doc.jobs[liJobId].easyApply = false;
