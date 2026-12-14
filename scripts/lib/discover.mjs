@@ -224,7 +224,21 @@ export function newSourceEntry(source) {
 }
 
 export function newProfileEntry(profile) {
-  return { id: profile.id, name: profile.name, searches: [], found: 0, new: 0, seenAgain: 0, reposts: 0, blocked: 0 };
+  return { id: profile.id, name: profile.name, locationMode: profile.search.locationMode ?? 'all', skippedLocations: [], searches: [], found: 0, new: 0, seenAgain: 0, reposts: 0, blocked: 0 };
+}
+
+export function locationGate(entry) {
+  let jobsAt = null;
+  return {
+    skips(location) {
+      if (jobsAt === null || location === jobsAt) return false;
+      if (!entry.skippedLocations.includes(location)) entry.skippedLocations.push(location);
+      return true;
+    },
+    record(location, search) {
+      if (entry.locationMode === 'fallback' && jobsAt === null && search.cards > 0) jobsAt = location;
+    },
+  };
 }
 
 export function newSearch(target) {
@@ -319,7 +333,12 @@ export function linkedInResult(summary) {
     return { status: 'error', reason: misplaced ? `${LINKEDIN_NONE_USABLE} ${LINKEDIN_SOME_UNREADABLE} ${misplaced}` : LINKEDIN_UNUSABLE, layout: true };
   }
   const reason = [unreadable ? LINKEDIN_SOME_UNREADABLE : null, misplaced].filter(Boolean).join(' ') || null;
-  return { status: 'ok', reason, complete: searches.every((search) => search.recognised), closeScope: { profileIds: summary.options.profileIds } };
+  const places = {};
+  for (const entry of summary.profiles) {
+    if (entry.skippedLocations.length > 0) places[entry.id] = [...new Set(entry.searches.map((search) => search.location))];
+  }
+  const closeScope = Object.keys(places).length > 0 ? { profileIds: summary.options.profileIds, places } : { profileIds: summary.options.profileIds };
+  return { status: 'ok', reason, complete: searches.every((search) => search.recognised), closeScope };
 }
 
 async function readAll({ browser, profiles, pages, summary, found, sleep, random }) {
@@ -328,8 +347,9 @@ async function readAll({ browser, profiles, pages, summary, found, sleep, random
     const entry = newProfileEntry(profile);
     summary.profiles.push(entry);
     let finishedLocation = null;
+    const gate = locationGate(entry);
     for (const target of buildSearchUrls(profile, { pages })) {
-      if (target.location === finishedLocation) continue;
+      if (target.location === finishedLocation || gate.skips(target.location)) continue;
       if (summary.totals.pages > 0) await sleep(MIN_DELAY_MS + Math.floor(random() * DELAY_SPREAD_MS));
       summary.totals.pages += 1;
       const search = newSearch(target);
@@ -346,7 +366,9 @@ async function readAll({ browser, profiles, pages, summary, found, sleep, random
       const jobsPage = onJobsPage(check.url);
       const parsed = parseSearchResults(jobsPage ? cardsHtml : '');
       const page = jobsPage ? parseSearchResults(browser.bodyHtml()) : null;
-      if (recordPage({ search, location: target.location, profileId: profile.id, parsed, page, found, finalUrl: check.url })) finishedLocation = target.location;
+      const done = recordPage({ search, location: target.location, profileId: profile.id, parsed, page, found, finalUrl: check.url });
+      gate.record(target.location, search);
+      if (done) finishedLocation = target.location;
     }
   }
   return linkedInResult(summary);
@@ -547,7 +569,7 @@ export async function finishRun({ home, summary, found, scopes, blocklist, clock
     const appliedIds = appliedJobIds(readDocument(home, 'applications'));
     const { outcomes, newJobs, closed, boardSaved, pending } = updateDocument(home, 'jobs', (doc) => {
       const merged = mergeJobs(doc, found, { now: summary.startedAt, blocklist, appliedIds });
-      const closedByScope = scopes.map((scope) => ({ source: scope.source, count: closeUnseenJobs(doc.jobs, { now: summary.startedAt, source: scope.source, profileIds: scope.profileIds, boards: scope.boards ?? null, appliedIds }).length }));
+      const closedByScope = scopes.map((scope) => ({ source: scope.source, count: closeUnseenJobs(doc.jobs, { now: summary.startedAt, source: scope.source, profileIds: scope.profileIds, boards: scope.boards ?? null, places: scope.places ?? null, appliedIds }).length }));
       const boardSaved = saveBoardDescriptions(home, doc, boardListTexts(found), { now: summary.startedAt });
       return { ...merged, closed: closedByScope, boardSaved, pending: [...greenhouseCandidates(doc, found), ...linkedinCandidates(doc, found)] };
     });

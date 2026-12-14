@@ -102,6 +102,7 @@ test('upsertProfile creates a valid profile with defaults', () => {
   const profile = upsertProfile(doc, validProfile(), now);
   assert.equal(profile.id, 'mobile');
   assert.equal(profile.search.postedWithin, 'week');
+  assert.equal(profile.search.locationMode, 'all');
   assert.deepEqual(profile.search.locations, [{ name: 'Remote', geoId: null }]);
   assert.equal(profile.search.minSalary, null);
   assert.deepEqual(profile.pdf, { autoGenerate: true, ownPdf: null });
@@ -151,6 +152,16 @@ test('upsertProfile rejects invalid inputs with UserError', () => {
   for (const input of badInputs) {
     assert.throws(() => upsertProfile(doc, input), UserError);
   }
+});
+
+test('upsertProfile defaults search.locationMode to all, accepts fallback, and rejects unknown values', () => {
+  const doc = defaultDocument('profiles');
+  const fallback = upsertProfile(doc, validProfile({ search: { ...validProfile().search, locationMode: 'fallback' } }));
+  assert.equal(fallback.search.locationMode, 'fallback');
+  assert.throws(
+    () => upsertProfile(doc, validProfile({ search: { ...validProfile().search, locationMode: 'first' } })),
+    (err) => err instanceof UserError && /search\.locationMode must be one of: all, fallback/.test(err.message),
+  );
 });
 
 test('upsertProfile rejects duplicate cvId across different profiles', () => {

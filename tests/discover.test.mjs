@@ -14,6 +14,7 @@ import { UserError, browserSessions, initHome, readDocument, updateDocument } fr
 
 const fixture = readFileSync(new URL('./fixtures/linkedin-search-cards.html', import.meta.url), 'utf8');
 const liveFixture = readFileSync(new URL('./fixtures/linkedin-search-results-live.html', import.meta.url), 'utf8');
+const emptyFixture = readFileSync(new URL('./fixtures/linkedin-search-results-empty.html', import.meta.url), 'utf8');
 const greenhouseFixture = readFileSync(new URL('./fixtures/ats-greenhouse.json', import.meta.url), 'utf8');
 const itviecFixture = readFileSync(new URL('./fixtures/itviec-search.html', import.meta.url), 'utf8');
 const jobPageFixture = readFileSync(new URL('./fixtures/linkedin-job-page.html', import.meta.url), 'utf8');
@@ -1672,4 +1673,126 @@ test('discover records descriptionFailedReason on failed LinkedIn job pages and 
   assert.deepEqual(summary.descriptions.jobPages.failures, [{ jobId: 'linkedin:4300000001', url: 'https://www.linkedin.com/jobs/view/4300000001/', reason: 'no-description' }]);
   assert.equal(summary.descriptions.jobPages.saved, 1);
   assert.ok(readFileSync(join(home, summary.files.markdown), 'utf8').includes('Could not read: https://www.linkedin.com/jobs/view/4300000001/ (no-description).'));
+});
+
+test('discover fallback stops at the first place with jobs and skips later locations', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  updateDocument(home, 'profiles', (doc) => {
+    doc.profiles[0].search.locations = [{ name: 'Remote', geoId: null }, { name: 'Singapore', geoId: null }, { name: 'Australia', geoId: null }];
+    doc.profiles[0].search.locationMode = 'fallback';
+  });
+  const { factory, calls } = makeFakeBrowser({
+    pagesByLocation: {
+      Remote: { cardsHtml: '', bodyHtml: emptyFixture },
+    },
+  });
+
+  const { summary, exitCode } = await discover({
+    home,
+    agentBrowserVersion: MIN_AGENT_BROWSER,
+    browserFactory: factory,
+    sleep: async () => {},
+    random: () => 0.5,
+    clock: () => new Date(FIXED_TIME),
+  });
+
+  assert.equal(exitCode, 0);
+  const opens = calls.filter((call) => call.method === 'open');
+  assert.equal(opens.length, 2);
+  assert.equal(new URL(opens[0].url).searchParams.get('location'), 'Remote');
+  assert.equal(new URL(opens[1].url).searchParams.get('location'), 'Singapore');
+  assert.equal(summary.profiles[0].locationMode, 'fallback');
+  assert.deepEqual(summary.profiles[0].skippedLocations, ['Australia']);
+  const markdown = readFileSync(join(home, summary.files.markdown), 'utf8');
+  assert.ok(markdown.includes('Locations tried in order: Remote (no jobs), Singapore ('));
+  assert.ok(markdown.includes('Not searched because an earlier place had jobs: Australia.'));
+});
+
+test('discover fallback falls through when LinkedIn ignores the earlier location', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  updateDocument(home, 'profiles', (doc) => {
+    doc.profiles[0].search.locations = [{ name: 'Singapore', geoId: null }, { name: 'Remote', geoId: null }];
+    doc.profiles[0].search.locationMode = 'fallback';
+  });
+  const { factory, calls } = makeFakeBrowser({
+    pagesByLocation: {
+      Singapore: {
+        bodyHtml: '<div role="button" aria-label="Location Canada"></div>',
+        cardsHtml: liveFixture,
+      },
+    },
+  });
+
+  const { summary } = await discover({
+    home,
+    agentBrowserVersion: MIN_AGENT_BROWSER,
+    browserFactory: factory,
+    sleep: async () => {},
+    random: () => 0.5,
+    clock: () => new Date(FIXED_TIME),
+  });
+
+  assert.equal(calls.filter((call) => call.method === 'open').length, 2);
+  assert.equal(summary.profiles[0].searches[0].locationShown, 'Canada');
+  assert.deepEqual(summary.profiles[0].skippedLocations, []);
+  assert.equal(summary.outcome, 'location-ignored');
+  const jobsDoc = readDocument(home, 'jobs');
+  assert.equal(jobsDoc.jobs['linkedin:4488625975'], undefined);
+  assert.ok(jobsDoc.jobs['linkedin:4100000001']);
+});
+
+test('discover mode all searches every location even when the first has jobs', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  const { factory, calls } = makeFakeBrowser();
+
+  const { summary, exitCode } = await discover({
+    home,
+    agentBrowserVersion: MIN_AGENT_BROWSER,
+    browserFactory: factory,
+    sleep: async () => {},
+    random: () => 0.5,
+    clock: () => new Date(FIXED_TIME),
+  });
+
+  assert.equal(exitCode, 0);
+  assert.equal(calls.filter((call) => call.method === 'open').length, 2);
+  assert.equal(summary.profiles[0].locationMode, 'all');
+  assert.deepEqual(summary.profiles[0].skippedLocations, []);
+});
+
+test('discover fallback closes unseen jobs only in places that run searched', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  updateDocument(home, 'profiles', (doc) => {
+    doc.profiles[0].search.locations = [{ name: 'Remote', geoId: null }, { name: 'Australia', geoId: null }];
+    doc.profiles[0].search.locationMode = 'fallback';
+  });
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs['linkedin:4000000011'] = seededJob('linkedin:4000000011', {
+      profileIds: ['mobile'],
+      firstSeenAt: '2026-09-01T00:00:00.000Z',
+      lastSeenAt: '2026-09-01T00:00:00.000Z',
+      location: 'Remote',
+    });
+    doc.jobs['linkedin:4000000012'] = seededJob('linkedin:4000000012', {
+      profileIds: ['mobile'],
+      firstSeenAt: '2026-09-01T00:00:00.000Z',
+      lastSeenAt: '2026-09-01T00:00:00.000Z',
+      location: 'Sydney, Australia',
+    });
+  });
+  const { factory } = makeFakeBrowser();
+
+  const { exitCode } = await discover({
+    home,
+    agentBrowserVersion: MIN_AGENT_BROWSER,
+    browserFactory: factory,
+    sleep: async () => {},
+    random: () => 0.5,
+    clock: () => new Date(FIXED_TIME),
+  });
+
+  assert.equal(exitCode, 0);
+  const jobs = readDocument(home, 'jobs').jobs;
+  assert.equal(jobs['linkedin:4000000011'].status, 'closed');
+  assert.equal(jobs['linkedin:4000000012'].status, 'new');
 });

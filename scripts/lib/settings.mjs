@@ -26,6 +26,7 @@ import {
 export const WORK_TYPES = ['onsite', 'hybrid', 'remote'];
 export const SENIORITY = ['internship', 'entry', 'associate', 'mid-senior', 'director', 'executive'];
 export const POSTED_WITHIN = ['day', 'week', 'month'];
+export const LOCATION_MODES = ['all', 'fallback'];
 export const SALARY_PERIODS = ['year', 'month', 'hour'];
 export const MIN_AGENT_BROWSER = '0.38.1';
 export const BROWSER_PATHS = ['agent-browser', 'chrome'];
@@ -300,6 +301,8 @@ export function upsertProfile(doc, input, now = new Date().toISOString(), { loca
   if (typeof search !== 'object' || Array.isArray(search)) throw new UserError('search must be an object.');
   const postedWithin = search.postedWithin === undefined || search.postedWithin === null ? 'week' : search.postedWithin;
   if (!POSTED_WITHIN.includes(postedWithin)) throw new UserError(`search.postedWithin must be one of: ${POSTED_WITHIN.join(', ')}.`);
+  const locationMode = search.locationMode === undefined || search.locationMode === null ? 'all' : search.locationMode;
+  if (!LOCATION_MODES.includes(locationMode)) throw new UserError(`search.locationMode must be one of: ${LOCATION_MODES.join(', ')}.`);
   const clash = doc.profiles.find((item) => item.cvId === cvId && item.id !== id);
   if (clash) throw new UserError(`CV ${cvId} already backs search profile "${clash.id}"; each category CV has exactly one search profile.`);
   const existing = doc.profiles.find((item) => item.id === id);
@@ -318,6 +321,7 @@ export function upsertProfile(doc, input, now = new Date().toISOString(), { loca
     search: {
       keywords: textList(search.keywords, 'search.keywords', 10, 100),
       locations: locationList(search.locations, savedLocationIds(doc.profiles)),
+      locationMode,
       workTypes: enumList(search.workTypes, 'search.workTypes', WORK_TYPES),
       seniority: enumList(search.seniority, 'search.seniority', SENIORITY),
       postedWithin,
