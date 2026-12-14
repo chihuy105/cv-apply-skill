@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { selectJobs } from '../scripts/lib/applications.mjs';
 import { decideCvForJob } from '../scripts/lib/cv-match.mjs';
+import { extractCvTags } from '../scripts/lib/job-tags.mjs';
 import { addLocalCv, employerFileName, isSafePdfName, listLocalCvs, readLocalCv, removeLocalCv, safeFileName, showLocalCv } from '../scripts/lib/local-cv.mjs';
 import {
   checkGeneratedPdf,
@@ -21,7 +22,7 @@ import {
 } from '../scripts/lib/pdf.mjs';
 import { isLocalCvId, setApplicant, upsertProfile, useAutoPdf, useOwnPdf } from '../scripts/lib/settings.mjs';
 import { UserError, acquireApplyLock, initHome, releaseApplyLock, updateDocument } from '../scripts/lib/store.mjs';
-import { SAMPLE_CV_TEXT, buildPdf } from './helpers/pdf-fixtures.mjs';
+import { DESIGNED_CV_LINES, SAMPLE_CV_TEXT, buildContentPdf, buildDesignedPdf, buildPdf } from './helpers/pdf-fixtures.mjs';
 
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
 const fixturePath = fileURLToPath(new URL('./fixtures/chrome-print.pdf', import.meta.url));
@@ -181,6 +182,41 @@ test('synthetic compressed, uncompressed, and Form XObject PDFs pass checkGenera
   assert.deepEqual(checkGeneratedPdf(buildPdf([LONG], { compress: true }), APPLICANT), { pages: 1 });
   assert.deepEqual(checkGeneratedPdf(buildPdf([LONG], { compress: false }), APPLICANT), { pages: 1 });
   assert.deepEqual(checkGeneratedPdf(buildPdf([LONG], { viaForm: true }), APPLICANT), { pages: 1 });
+});
+
+const DESIGNED_TEXT = DESIGNED_CV_LINES.join(' ');
+
+function readText(buffer) {
+  return inspectPdf(buffer).pages.map((page) => page.text).join(' ').replace(/\s+/g, ' ').trim();
+}
+
+test('letter-spaced PDFs placed glyph by glyph read back as words and give their skill tags', () => {
+  for (const font of ['type3', 'type0', 'truetype']) {
+    for (const spaceGlyph of [true, false]) {
+      assert.equal(readText(buildDesignedPdf(DESIGNED_CV_LINES, { font, spaceGlyph })), DESIGNED_TEXT, `${font} spaceGlyph=${spaceGlyph}`);
+    }
+  }
+  const tags = extractCvTags(readText(buildDesignedPdf(DESIGNED_CV_LINES)));
+  for (const tag of ['flutter', 'dart', 'mobile', 'ios', 'android', 'kotlin']) assert.ok(tags.includes(tag), tag);
+  assert.ok(!tags.includes('r'));
+});
+
+test('glyphs placed without font widths still read every letter', () => {
+  assert.equal(foldForMatch(readText(buildDesignedPdf(DESIGNED_CV_LINES, { font: 'none' }))), foldForMatch(DESIGNED_TEXT));
+});
+
+test('same-line moves honour backward jumps, small overlaps, Tc, Tw, Tz, TJ and q/Q', () => {
+  const cases = [
+    [({ hex, advance }) => `BT /F1 16 Tf 1 0 0 -1 48 80 Tm ${hex('Dart')} Tj ${(-advance('Dart', 16) - 20).toFixed(4)} 0 Td ${hex('Kotlin')} Tj ET`, 'Dart Kotlin'],
+    [({ hex, advance }) => `BT /F1 16 Tf 1 0 0 -1 48 80 Tm ${hex('Flu')} Tj ${(advance('Flu', 16) - 1.6).toFixed(4)} 0 Td ${hex('tter')} Tj ET`, 'Flutter'],
+    [({ hex, advance }) => `q BT /F1 16 Tf 20 Tc 1 0 0 -1 48 80 Tm ${hex('Ko')} Tj ${(advance('Ko', 16) + 40).toFixed(4)} 0 Td ${hex('tlin')} Tj ET Q BT /F1 16 Tf 1 0 0 -1 48 120 Tm ${hex('Da')} Tj ${advance('Da', 16).toFixed(4)} 0 Td ${hex('rt')} Tj ET`, 'Kotlin Dart'],
+    [({ hex, advance }) => `BT /F1 16 Tf 10 Tw 1 0 0 -1 48 80 Tm ${hex('Dart Kot')} Tj ${(advance('Dart Kot', 16) + 10).toFixed(4)} 0 Td ${hex('lin')} Tj ET`, 'Dart Kotlin'],
+    [({ hex, advance }) => `BT /F1 16 Tf 200 Tz 1 0 0 -1 48 80 Tm ${hex('Flu')} Tj ${(advance('Flu', 16) * 2).toFixed(4)} 0 Td ${hex('tter')} Tj ET`, 'Flutter'],
+    [({ hex, advance }) => `BT /F1 16 Tf 1 0 0 -1 48 80 Tm [${hex('Fl')} -500 ${hex('ut')}] TJ ${(advance('Flut', 16) + 8).toFixed(4)} 0 Td ${hex('ter')} Tj ET`, 'Flutter'],
+  ];
+  for (const [draw, expected] of cases) {
+    assert.equal(readText(buildContentPdf('DartKotlinFlutter ', draw)), expected);
+  }
 });
 
 test('checkGeneratedPdf refuses invalid page counts, widths, unreadable text, blank pages, and non-PDFs', () => {
@@ -689,6 +725,15 @@ test('cv local add stores a PDF once under its own file name and prints marked t
   assert.equal(addLocalCv(home, source, { now: NOW }).added, true);
   writeFileSync(join(home, first.file), Buffer.concat([readFileSync(join(home, first.file)), Buffer.from('\n')]));
   assert.equal(readLocalCv(home, first.cvId), null);
+});
+
+test('cv local add suggests the skill tags of a letter-spaced designed PDF', (t) => {
+  const home = makeHome(t);
+  const added = addLocalCv(home, localCvSource(t, 'Lan_Pham_Designed.pdf', buildDesignedPdf(DESIGNED_CV_LINES)), { now: NOW });
+  assert.equal(added.textReadable, true);
+  assert.ok(added.text.includes('Built Flutter and Dart apps for iOS and Android with Kotlin modules'));
+  for (const tag of ['flutter', 'dart', 'mobile']) assert.ok(added.suggestedTags.includes(tag), tag);
+  assert.ok(!added.suggestedTags.includes('r'));
 });
 
 test('safeFileName keeps employer-facing file names readable', () => {
