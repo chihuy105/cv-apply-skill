@@ -5,8 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { DETAIL_BUDGET_MS, DETAIL_MIN_DELAY_MS, DETAIL_READ_SCRIPT, DETAIL_SETTLE_MS, externalApplyUrl, parseJobPage, pickDetailJobs, readLinkedInDetails } from '../scripts/lib/linkedin-detail.mjs';
-import { LINKEDIN_DETAIL_DEFAULT, LINKEDIN_DETAIL_MAX, linkedinDetailLimit, normalizeCompanyName, setLinkedinDetail } from '../scripts/lib/settings.mjs';
+import { DETAIL_BUDGET_MS, DETAIL_FAILURE_REASONS, DETAIL_MIN_DELAY_MS, DETAIL_READ_SCRIPT, DETAIL_SETTLE_MS, externalApplyUrl, parseJobPage, pickDetailJobs, readLinkedInDetails } from '../scripts/lib/linkedin-detail.mjs';
+import { LINKEDIN_DETAIL_DEFAULT, LINKEDIN_DETAIL_MAX, LINKEDIN_DETAIL_SPARE, linkedinDetailLimit, linkedinDetailToday, normalizeCompanyName, setLinkedinDetail } from '../scripts/lib/settings.mjs';
 import { UserError, initHome, readDocument } from '../scripts/lib/store.mjs';
 
 const fixture = readFileSync(new URL('./fixtures/linkedin-job-page.html', import.meta.url), 'utf8');
@@ -61,7 +61,7 @@ function fakeBrowser(pages) {
     evaluate(script) {
       calls.push(['evaluate']);
       assert.equal(script, DETAIL_READ_SCRIPT);
-      return JSON.stringify({ url: current.finalUrl ?? 'about:blank', html: current.html });
+      return current.raw ?? JSON.stringify({ url: current.finalUrl ?? 'about:blank', html: current.html });
     },
     close() {
       calls.push(['close']);
@@ -145,7 +145,8 @@ test('pickDetailJobs keeps titled, unblocked jobs of the run profiles, fresh and
   assert.deepEqual(picked.jobs.map((job) => job.sourceId), ['4200000002', '4200000001', '4200000003', '4200000007']);
   assert.equal(picked.deferred, 1);
   assert.deepEqual(pickDetailJobs(candidates, { profiles, blocklist: ['Contoso Ltd'], limit: 10 }).jobs.at(-1).sourceId, '4200000004');
-  assert.deepEqual(pickDetailJobs(candidates, { profiles, blocklist: [], limit: 0 }), { jobs: [], deferred: 0 });
+  assert.deepEqual(pickDetailJobs(candidates, { profiles, blocklist: [], limit: 0 }), { jobs: [], deferred: 6 });
+  assert.deepEqual(pickDetailJobs(candidates, { profiles, blocklist: [], limit: -1 }), { jobs: [], deferred: 0 });
 });
 
 test('readLinkedInDetails reads each picked job page with a pause, three guards and one close', async () => {
@@ -193,10 +194,58 @@ test('readLinkedInDetails marks a wrong page or a page without a description as 
   });
   const result = await readLinkedInDetails({ browser, guard, candidates: ['4200000001', '4200000002', '4200000003'].map((id) => candidate(id)), profiles, limit: 10, sleep: async () => {}, random: () => 0, now: () => 0 });
   assert.deepEqual(result.failed, ['linkedin:4200000001', 'linkedin:4200000002']);
+  assert.deepEqual(result.failures.map((entry) => entry.reason), ['wrong-page', 'no-description']);
   assert.equal(result.opened, 2);
   assert.equal(result.deferred, 1);
   assert.match(result.reason, /2 LinkedIn job pages in a row/);
   assert.equal(result.stop, null);
+});
+
+test('readLinkedInDetails hands each page to onPage before the next page opens, with a fixed reason for each failure', async () => {
+  const ids = ['4200000001', '4200000002', '4200000003', '4200000004', '4200000005', '4200000006', '4200000007'];
+  const browser = fakeBrowser({
+    [jobUrl(ids[0])]: jobPage(ids[0]),
+    [jobUrl(ids[1])]: { ...jobPage(ids[1]), finalUrl: jobUrl('4200000999') },
+    [jobUrl(ids[2])]: jobPage(ids[2]),
+    [jobUrl(ids[3])]: { html: fixture.replaceAll(JOB_ID, '4200000999') },
+    [jobUrl(ids[4])]: jobPage(ids[4]),
+    [jobUrl(ids[5])]: { html: '<div>nothing here</div>' },
+    [jobUrl(ids[6])]: { raw: 'not json' },
+  });
+  const seen = [];
+  const onPage = async ({ job, url, text, detail, failure }) => {
+    seen.push({ id: job.id, url, text: text === null ? null : 'text', detail, failure, opened: browser.calls.filter(([method]) => method === 'open').length });
+  };
+  const result = await readLinkedInDetails({ browser, guard, candidates: ids.map((id) => candidate(id)), profiles, limit: 10, onPage, sleep: async () => {}, random: () => 0, now: () => 0 });
+  assert.deepEqual(DETAIL_FAILURE_REASONS, ['no-read', 'wrong-page', 'wrong-job', 'no-description']);
+  assert.deepEqual(seen.map((page) => page.opened), [1, 2, 3, 4, 5, 6, 7]);
+  assert.deepEqual(seen.map((page) => page.failure), [null, 'wrong-page', null, 'wrong-job', null, 'no-description', 'no-read']);
+  assert.deepEqual(seen[0].detail, { easyApply: true, applyUrl: null });
+  assert.equal(seen[0].text, 'text');
+  assert.equal(seen[1].text, null);
+  assert.equal(seen[1].detail, null);
+  assert.deepEqual(result.failures, [
+    { jobId: `linkedin:${ids[1]}`, url: jobUrl(ids[1]), reason: 'wrong-page' },
+    { jobId: `linkedin:${ids[3]}`, url: jobUrl(ids[3]), reason: 'wrong-job' },
+    { jobId: `linkedin:${ids[5]}`, url: jobUrl(ids[5]), reason: 'no-description' },
+    { jobId: `linkedin:${ids[6]}`, url: jobUrl(ids[6]), reason: 'no-read' },
+  ]);
+  assert.match(result.reason, /2 LinkedIn job pages in a row/);
+});
+
+test('readLinkedInDetails stops when onPage fails and leaves that page for a later run', async () => {
+  const ids = ['4200000001', '4200000002', '4200000003'];
+  const browser = fakeBrowser(Object.fromEntries(ids.map((id) => [jobUrl(id), jobPage(id)])));
+  const onPage = async ({ job }) => {
+    if (job.id === `linkedin:${ids[1]}`) throw new Error('disk full');
+  };
+  const result = await readLinkedInDetails({ browser, guard, candidates: ids.map((id) => candidate(id)), profiles, limit: 10, onPage, sleep: async () => {}, random: () => 0, now: () => 0 });
+  assert.deepEqual([...result.texts.keys()], [`linkedin:${ids[0]}`]);
+  assert.deepEqual(result.failed, []);
+  assert.equal(result.opened, 2);
+  assert.equal(result.deferred, 2);
+  assert.equal(result.reason, `jobs.json was not updated with LinkedIn job page ${jobUrl(ids[1])}: disk full; the rest are read in a later run.`);
+  assert.deepEqual(browser.calls.at(-1), ['close']);
 });
 
 test('readLinkedInDetails keeps what it read when the browser fails, and rethrows other errors', async () => {
@@ -217,7 +266,7 @@ test('readLinkedInDetails opens nothing when turned off and stops at its time bu
   const off = fakeBrowser({});
   const none = await readLinkedInDetails({ browser: off, guard, candidates: [candidate('4200000001')], profiles, limit: 0, sleep: async () => {}, random: () => 0, now: () => 0 });
   assert.equal(none.opened, 0);
-  assert.equal(none.deferred, 0);
+  assert.equal(none.deferred, 1);
   assert.deepEqual(off.calls, []);
   const ids = ['4200000001', '4200000002', '4200000003'];
   const browser = fakeBrowser(Object.fromEntries(ids.map((id) => [jobUrl(id), jobPage(id)])));
@@ -229,17 +278,58 @@ test('readLinkedInDetails opens nothing when turned off and stops at its time bu
   assert.match(result.reason, /used up/);
 });
 
-test('detail set accepts 0 to 25, defaults to 10 and clamps a hand-edited number', () => {
+test('detail set accepts 0 to 10, defaults to 10 and clamps a hand-edited number', () => {
   const config = {};
+  assert.equal(LINKEDIN_DETAIL_MAX, 10);
   assert.equal(linkedinDetailLimit(config), LINKEDIN_DETAIL_DEFAULT);
   assert.deepEqual(setLinkedinDetail(config, '2'), { linkedinDetail: { perRun: 2, max: LINKEDIN_DETAIL_MAX } });
   assert.equal(linkedinDetailLimit(config), 2);
   setLinkedinDetail(config, 0);
   assert.equal(linkedinDetailLimit(config), 0);
-  for (const bad of ['26', '-1', '2.5', 'ten', '']) assert.throws(() => setLinkedinDetail(config, bad), UserError);
+  for (const bad of ['11', '26', '-1', '2.5', 'ten', '']) assert.throws(() => setLinkedinDetail(config, bad), UserError);
   assert.equal(linkedinDetailLimit({ linkedinDetail: { perRun: 99 } }), LINKEDIN_DETAIL_MAX);
   assert.equal(linkedinDetailLimit({ linkedinDetail: { perRun: -3 } }), 0);
   assert.equal(linkedinDetailLimit({ linkedinDetail: { perRun: '5' } }), LINKEDIN_DETAIL_DEFAULT);
+});
+
+test('linkedinDetailToday matches job pages to today\'s remaining applies plus 3', () => {
+  const now = '2026-12-12T03:00:00.000Z';
+  const timeZone = 'UTC';
+  assert.equal(LINKEDIN_DETAIL_SPARE, 3);
+  const cfg = (dailyCap, perRun = 10) => ({ autoSubmit: { dailyCap }, linkedinDetail: { perRun } });
+  const sent = (jobId, localDate, submittedAt = `${localDate}T01:00:00.000Z`) => ({ jobId, mode: 'assisted', submittedAt, localDate });
+
+  const capZero = linkedinDetailToday({ config: cfg(0, 10), applications: { applications: [] }, pending: null, now, timeZone });
+  assert.equal(capZero.limit, 0);
+  assert.equal(capZero.spare, 3);
+  assert.match(capZero.reason, /daily cap is 0/);
+
+  const usedUp = linkedinDetailToday({ config: cfg(2, 10), applications: { applications: [sent('greenhouse:1', '2026-12-12'), sent('greenhouse:2', '2026-12-12')] }, pending: null, now, timeZone });
+  assert.equal(usedUp.limit, 0);
+  assert.match(usedUp.reason, /used up/);
+
+  const oneSent = linkedinDetailToday({ config: cfg(2, 10), applications: { applications: [sent('greenhouse:1', '2026-12-12')] }, pending: null, now, timeZone });
+  assert.equal(oneSent.limit, 4);
+  assert.equal(oneSent.reason, null);
+
+  const freshTen = linkedinDetailToday({ config: cfg(10, 10), applications: { applications: [] }, pending: null, now, timeZone });
+  assert.equal(freshTen.limit, 10);
+  assert.equal(freshTen.reason, null);
+
+  const lowerPerRun = linkedinDetailToday({ config: cfg(10, 2), applications: { applications: [] }, pending: null, now, timeZone });
+  assert.equal(lowerPerRun.limit, 2);
+  assert.equal(lowerPerRun.reason, null);
+
+  const detailOff = linkedinDetailToday({ config: cfg(0, 0), applications: { applications: [] }, pending: null, now, timeZone });
+  assert.equal(detailOff.limit, 0);
+  assert.equal(detailOff.reason, null);
+
+  const yesterday = linkedinDetailToday({ config: cfg(1, 10), applications: { applications: [sent('greenhouse:1', '2026-12-11')] }, pending: null, now, timeZone });
+  assert.equal(yesterday.limit, 4);
+
+  const pendingCounts = linkedinDetailToday({ config: cfg(1, 10), applications: { applications: [] }, pending: { pending: [sent('greenhouse:1', '2026-12-12')] }, now, timeZone });
+  assert.equal(pendingCounts.limit, 0);
+  assert.match(pendingCounts.reason, /used up/);
 });
 
 test('the detail set command saves the number and status prints it', (t) => {
@@ -253,7 +343,7 @@ test('the detail set command saves the number and status prints it', (t) => {
   assert.deepEqual(readDocument(home, 'config').linkedinDetail, { perRun: 2 });
   const status = spawnSync(process.execPath, [cliPath, 'status'], { env, encoding: 'utf8' });
   assert.equal(status.status, 0, status.stderr);
-  assert.deepEqual(JSON.parse(status.stdout).linkedinDetail, { perRun: 2, max: LINKEDIN_DETAIL_MAX });
+  assert.deepEqual(JSON.parse(status.stdout).linkedinDetail, { perRun: 2, max: LINKEDIN_DETAIL_MAX, spare: 3, today: 0 });
   const bad = spawnSync(process.execPath, [cliPath, 'detail', 'set', '30'], { env, encoding: 'utf8' });
   assert.equal(bad.status, 2);
 });

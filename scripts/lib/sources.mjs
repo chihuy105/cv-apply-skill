@@ -17,14 +17,15 @@ export const VN_SOURCES = ['itviec', 'topdev'];
 const MAX_URL = 2000;
 const TRACKING_PARAM = /^(?:utm_.+|gclid|fbclid|msclkid)$/i;
 const LINKEDIN_VIEW = /^\/(?:comm\/)?jobs\/view\/(?:[^/]*-)?(\d{6,})\/?$/;
+export const GREENHOUSE_PAGE_HOSTS = {
+  us: ['job-boards.greenhouse.io', 'boards.greenhouse.io'],
+  eu: ['job-boards.eu.greenhouse.io', 'boards.eu.greenhouse.io'],
+};
 const ATS_HOSTS = new Map([
-  ['boards.greenhouse.io', { source: 'greenhouse', region: null }],
-  ['job-boards.greenhouse.io', { source: 'greenhouse', region: null }],
-  ['boards.eu.greenhouse.io', { source: 'greenhouse', region: 'eu' }],
-  ['job-boards.eu.greenhouse.io', { source: 'greenhouse', region: 'eu' }],
-  ['jobs.lever.co', { source: 'lever', region: null }],
-  ['jobs.eu.lever.co', { source: 'lever', region: null }],
-  ['jobs.ashbyhq.com', { source: 'ashby', region: null }],
+  ...Object.values(GREENHOUSE_PAGE_HOSTS).flat().map((host) => [host, 'greenhouse']),
+  ['jobs.lever.co', 'lever'],
+  ['jobs.eu.lever.co', 'lever'],
+  ['jobs.ashbyhq.com', 'ashby'],
 ]);
 const ATS_EXAMPLES = {
   greenhouse: 'https://job-boards.greenhouse.io/<company>/jobs/<number>',
@@ -109,19 +110,29 @@ function topdevJob(url) {
   return { sourceId: match[1], url: `https://topdev.vn/detail-jobs/${slug}` };
 }
 
-function greenhouseJob(url, region) {
+function greenhouseJob(url) {
   const parts = pathParts(url);
-  const prefix = region ? `${region}-` : '';
   if (parts.length === 3 && parts[1] === 'jobs' && BOARD_NAME.test(parts[0]) && NUMERIC_ID.test(parts[2])) {
-    return { sourceId: `${prefix}${parts[2]}`, board: parts[0], url: `https://${url.hostname}/${parts[0]}/jobs/${parts[2]}` };
+    return { sourceId: parts[2], board: parts[0], url: `https://${url.hostname}/${parts[0]}/jobs/${parts[2]}` };
   }
   const token = url.searchParams.get('token');
   if (parts.length === 2 && parts[0] === 'embed' && parts[1] === 'job_app' && token !== null && NUMERIC_ID.test(token)) {
     const board = url.searchParams.get('for');
-    if (board !== null && BOARD_NAME.test(board)) return { sourceId: `${prefix}${token}`, board, url: `https://${url.hostname}/${board}/jobs/${token}` };
-    return { sourceId: `${prefix}${token}`, board: null, url: `https://${url.hostname}/embed/job_app?token=${token}` };
+    if (board !== null && BOARD_NAME.test(board)) return { sourceId: token, board, url: `https://${url.hostname}/${board}/jobs/${token}` };
+    return { sourceId: token, board: null, url: `https://${url.hostname}/embed/job_app?token=${token}` };
   }
   return null;
+}
+
+export function greenhouseRegionOfUrl(raw) {
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'https:' || url.username !== '' || url.password !== '' || url.port !== '') return null;
+  return Object.keys(GREENHOUSE_PAGE_HOSTS).find((region) => GREENHOUSE_PAGE_HOSTS[region].includes(url.hostname)) ?? null;
 }
 
 function postingJob(url, formSuffix) {
@@ -140,11 +151,11 @@ export function identifyJobUrl(raw) {
     if (!id) throw new UserError(`This LinkedIn link is not a job link; use the job's own link, which looks like https://www.linkedin.com/jobs/view/<number>/.`);
     return { source: 'linkedin', sourceId: id, url: `https://www.linkedin.com/jobs/view/${id}/` };
   }
-  const host = ATS_HOSTS.get(url.hostname);
-  if (host) {
-    const job = host.source === 'greenhouse' ? greenhouseJob(url, host.region) : postingJob(url, FORM_SUFFIX[host.source]);
-    if (!job) throw new UserError(`This ${SOURCES[host.source].label} link is not a job link; use the job's own link, which looks like ${ATS_EXAMPLES[host.source]}.`);
-    return { source: host.source, sourceId: job.sourceId, board: job.board, url: job.url };
+  const atsSource = ATS_HOSTS.get(url.hostname);
+  if (atsSource) {
+    const job = atsSource === 'greenhouse' ? greenhouseJob(url) : postingJob(url, FORM_SUFFIX[atsSource]);
+    if (!job) throw new UserError(`This ${SOURCES[atsSource].label} link is not a job link; use the job's own link, which looks like ${ATS_EXAMPLES[atsSource]}.`);
+    return { source: atsSource, sourceId: job.sourceId, board: job.board, url: job.url };
   }
   const vnSource = VN_HOSTS.get(url.hostname);
   if (vnSource) {

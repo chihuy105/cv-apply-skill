@@ -114,6 +114,12 @@ export function countLocalDay(records, now, timeZone) {
   return records.filter((entry) => (dateOrNull(entry.localDate) ?? localDateOf(entry.submittedAt, timeZone)) === today).length;
 }
 
+export function capToday(config, records, now, timeZone) {
+  const cap = effectiveCap(config);
+  const usedToday = countLocalDay(records, now, timeZone);
+  return { ...cap, usedToday, remainingToday: Math.max(0, cap.effectiveCap - usedToday) };
+}
+
 export function countLinkedinUtcDay(records, now) {
   const today = utcDateOf(now);
   return records.filter((entry) => entry.source === 'linkedin' && utcDateOf(entry.submittedAt) === today).length;
@@ -151,9 +157,8 @@ export function paceCheck(limits, source, now) {
 
 export function allowance({ config, limits, records, source, now, timeZone, ignorePacing = false }) {
   const reasons = [];
-  const cap = effectiveCap(config);
-  const usedToday = countLocalDay(records, now, timeZone);
-  const remainingToday = Math.max(0, cap.effectiveCap - usedToday);
+  const cap = capToday(config, records, now, timeZone);
+  const { usedToday, remainingToday } = cap;
   if (!APPLY_SOURCES.includes(source)) reasons.push(`cv-apply cannot send applications on ${source} jobs.`);
   if (cap.effectiveCap === 0) reasons.push('The daily cap is 0; it must be raised with cap set <n> --accept-risk first.');
   else if (remainingToday === 0) reasons.push(`Today's cap of ${cap.effectiveCap} is used up (${usedToday} sent or pending today).`);
@@ -172,7 +177,7 @@ export function allowance({ config, limits, records, source, now, timeZone, igno
   }
   const pace = paceCheck(limits, source, now);
   if (!pace.ok && !ignorePacing) reasons.push(`The next application may be sent at ${pace.nextAllowedAt}.`);
-  return { ok: reasons.length === 0, reasons, cap: { ...cap, usedToday, remainingToday }, linkedin, nextAllowedAt: pace.nextAllowedAt };
+  return { ok: reasons.length === 0, reasons, cap, linkedin, nextAllowedAt: pace.nextAllowedAt };
 }
 
 export function noteSubmit(limits, source, now, random = Math.random) {

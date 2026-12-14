@@ -118,6 +118,7 @@ test('writeJobDescription writes 0600 file, 0700 dir, sha256 of unclipped text a
   const home = makeHome(t);
   const job = makeJob('greenhouse:1', {
     descriptionFailedAt: '2026-11-01T00:00:00.000Z',
+    descriptionFailedReason: 'no-description',
     descriptionForgottenAt: '2026-11-02T00:00:00.000Z',
   });
   const longText = `${'word '.repeat(12000)}end`;
@@ -129,6 +130,7 @@ test('writeJobDescription writes 0600 file, 0700 dir, sha256 of unclipped text a
   assert.equal(job.descriptionTruncated, true);
   assert.equal(job.descriptionSha256, createHash('sha256').update(cleanDescription(longText)).digest('hex'));
   assert.equal(job.descriptionFailedAt, undefined);
+  assert.equal(job.descriptionFailedReason, undefined);
   assert.equal(job.descriptionForgottenAt, undefined);
   const dir = join(home, 'descriptions');
   const file = join(home, job.descriptionFile);
@@ -248,6 +250,7 @@ test('forgetDescription deletes file, clears metadata, sets timestamp and allows
   const added = addManualJob(home, { title: 'Engineer', company: 'Acme', url: 'https://job-boards.greenhouse.io/acme/jobs/55', description: 'Original.' }, { now: NOW });
   assert.equal(added.job.descriptionSource, 'pasted');
 
+  updateDocument(home, 'jobs', (doc) => { doc.jobs['greenhouse:55'].descriptionFailedReason = 'no-description'; });
   const forgotten = forgetDescription(home, 'greenhouse:55', { now: '2026-12-02T00:00:00.000Z' });
   assert.deepEqual(forgotten, { id: 'greenhouse:55', forgotten: true });
   assert.equal(existsSync(join(home, 'descriptions', 'greenhouse_55.txt')), false);
@@ -257,6 +260,7 @@ test('forgetDescription deletes file, clears metadata, sets timestamp and allows
   assert.equal(stored.descriptionFetchedAt, undefined);
   assert.equal(stored.descriptionSha256, undefined);
   assert.equal(stored.descriptionTruncated, undefined);
+  assert.equal(stored.descriptionFailedReason, undefined);
   assert.equal(stored.descriptionForgottenAt, '2026-12-02T00:00:00.000Z');
 
   const again = forgetDescription(home, 'greenhouse:55', { now: '2026-12-03T00:00:00.000Z' });

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { JOB_SOURCES, canonicalJobUrl, hashId, identifyJobUrl } from '../scripts/lib/sources.mjs';
+import { JOB_SOURCES, canonicalJobUrl, greenhouseRegionOfUrl, hashId, identifyJobUrl } from '../scripts/lib/sources.mjs';
 import { jobKey } from '../scripts/lib/jobs.mjs';
 import { UserError } from '../scripts/lib/store.mjs';
 
@@ -81,7 +81,9 @@ test('identifyJobUrl keys Greenhouse, Lever and Ashby job links by the provider 
     ['https://job-boards.greenhouse.io/acme/jobs/8172510/?gh_src=abc&utm_source=x', { source: 'greenhouse', sourceId: '8172510', board: 'acme', url: 'https://job-boards.greenhouse.io/acme/jobs/8172510' }],
     ['https://job-boards.greenhouse.io/embed/job_app?for=acme&token=8172510', { source: 'greenhouse', sourceId: '8172510', board: 'acme', url: 'https://job-boards.greenhouse.io/acme/jobs/8172510' }],
     ['https://boards.greenhouse.io/embed/job_app?token=8172510', { source: 'greenhouse', sourceId: '8172510', board: null, url: 'https://boards.greenhouse.io/embed/job_app?token=8172510' }],
-    ['https://job-boards.eu.greenhouse.io/acme/jobs/4400123', { source: 'greenhouse', sourceId: 'eu-4400123', board: 'acme', url: 'https://job-boards.eu.greenhouse.io/acme/jobs/4400123' }],
+    ['https://job-boards.eu.greenhouse.io/acme/jobs/4400123', { source: 'greenhouse', sourceId: '4400123', board: 'acme', url: 'https://job-boards.eu.greenhouse.io/acme/jobs/4400123' }],
+    ['https://boards.eu.greenhouse.io/acme/jobs/4400123?gh_src=x', { source: 'greenhouse', sourceId: '4400123', board: 'acme', url: 'https://boards.eu.greenhouse.io/acme/jobs/4400123' }],
+    ['https://job-boards.eu.greenhouse.io/embed/job_app?for=acme&token=4400123', { source: 'greenhouse', sourceId: '4400123', board: 'acme', url: 'https://job-boards.eu.greenhouse.io/acme/jobs/4400123' }],
     ['https://careers.acme.example/jobs/search?gh_jid=8172510&utm_medium=x', { source: 'greenhouse', sourceId: '8172510', board: null, url: 'https://careers.acme.example/jobs/search?gh_jid=8172510' }],
     [`https://jobs.lever.co/acme/${lever.toUpperCase()}/apply?lever-source=LinkedIn`, { source: 'lever', sourceId: lever, board: 'acme', url: `https://jobs.lever.co/acme/${lever}` }],
     [`https://jobs.eu.lever.co/acme/${lever}/`, { source: 'lever', sourceId: lever, board: 'acme', url: `https://jobs.eu.lever.co/acme/${lever}` }],
@@ -110,11 +112,33 @@ test('identifyJobUrl keeps lookalike hosts and non-numeric gh_jid links under ma
     'https://jobs.lever.co.evil.example/acme/ad208490-4052-4f91-a57e-433f2d1e484b',
     'https://evil-greenhouse.io/acme/jobs/8172510',
     'https://greenhouse.io.example.com/acme/jobs/8172510',
+    'https://job-boards.eu.greenhouse.io.evil.example/acme/jobs/8172510',
+    'https://eu.greenhouse.io/acme/jobs/8172510',
     'https://careers.acme.example/jobs?gh_jid=abc',
     'http://constructor/acme/jobs/1',
   ]) {
     const identity = identifyJobUrl(raw);
     assert.equal(identity.source, 'manual', raw);
     assert.equal('board' in identity, false, raw);
+  }
+});
+
+test('greenhouseRegionOfUrl names the region only for exact Greenhouse job page hosts over https', () => {
+  assert.equal(greenhouseRegionOfUrl('https://job-boards.greenhouse.io/acme/jobs/1'), 'us');
+  assert.equal(greenhouseRegionOfUrl('https://boards.greenhouse.io/acme/jobs/1'), 'us');
+  assert.equal(greenhouseRegionOfUrl('https://job-boards.eu.greenhouse.io/acme/jobs/1'), 'eu');
+  assert.equal(greenhouseRegionOfUrl('https://boards.eu.greenhouse.io/acme/jobs/1'), 'eu');
+  for (const raw of [
+    'http://job-boards.eu.greenhouse.io/acme/jobs/1',
+    'https://job-boards.eu.greenhouse.io.evil.example/acme/jobs/1',
+    'https://eu.greenhouse.io/acme/jobs/1',
+    'https://user@job-boards.eu.greenhouse.io/acme/jobs/1',
+    'https://job-boards.eu.greenhouse.io:8443/acme/jobs/1',
+    'https://careers.example.com/jobs?gh_jid=1',
+    'not a url',
+    undefined,
+    null,
+  ]) {
+    assert.equal(greenhouseRegionOfUrl(raw), null, String(raw));
   }
 });

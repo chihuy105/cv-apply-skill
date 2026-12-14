@@ -29,6 +29,10 @@ const MAX_DECODED_BYTES = 64 * 1024 * 1024;
 const MAX_DEPTH = 8;
 const MAX_TREE_DEPTH = 20;
 const MAX_CMAP_ENTRIES = 65536;
+const SPACE_GAP_EM = 0.2;
+const BACKWARD_GAP_EM = 1;
+const MAX_STATE_DEPTH = 64;
+const NO_FONT = { decode: () => '', measure: () => null };
 const PRINT_STATE_SCRIPT = "String(document.documentElement.getAttribute('data-print-state') || '')";
 const UNREADABLE_PDF_MSG = 'The generated file is not a PDF cv-apply can read; nothing was saved.';
 
@@ -711,22 +715,119 @@ function parseCMap(buffer, defaultWidth) {
   return { width, map };
 }
 
-function buildFontDecoder(ctx, fontObj, cache) {
+function finiteNumber(ctx, value) {
+  const num = ctx.resolveValue(value);
+  return typeof num === 'number' && Number.isFinite(num) ? num : null;
+}
+
+function simpleFontMetrics(ctx, dict, subtype) {
+  const widths = ctx.resolveValue(dict.Widths);
+  const firstChar = finiteNumber(ctx, dict.FirstChar);
+  if (!Array.isArray(widths) || firstChar === null) return null;
+  let scale = 0.001;
+  if (subtype === 'Type3') {
+    const matrix = ctx.resolveValue(dict.FontMatrix);
+    const a = Array.isArray(matrix) ? finiteNumber(ctx, matrix[0]) : null;
+    if (a === null || a === 0) return null;
+    scale = a;
+  }
+  const descriptor = ctx.resolveValue(dict.FontDescriptor);
+  const missing = descriptor && typeof descriptor === 'object' && !Array.isArray(descriptor) ? finiteNumber(ctx, descriptor.MissingWidth) ?? 0 : 0;
+  const list = widths.slice(0, MAX_CMAP_ENTRIES).map((item) => finiteNumber(ctx, item));
+  return {
+    bytesPerCode: 1,
+    widthOf: (code) => (list[code - firstChar] ?? missing) * scale,
+  };
+}
+
+function cidFontMetrics(ctx, dict) {
+  const encoding = ctx.resolveValue(dict.Encoding);
+  if (!(encoding instanceof PdfName) || encoding.name !== 'Identity-H') return null;
+  const descendants = ctx.resolveValue(dict.DescendantFonts);
+  const cidFont = Array.isArray(descendants) ? ctx.resolveValue(descendants[0]) : null;
+  if (!cidFont || typeof cidFont !== 'object' || Array.isArray(cidFont)) return null;
+  const defaultWidth = finiteNumber(ctx, cidFont.DW) ?? 1000;
+  const single = new Map();
+  const ranges = [];
+  const w = ctx.resolveValue(cidFont.W);
+  const items = Array.isArray(w) ? w : [];
+  let budget = MAX_CMAP_ENTRIES;
+  let i = 0;
+  while (i < items.length && budget > 0) {
+    const first = finiteNumber(ctx, items[i]);
+    if (first === null) break;
+    const next = ctx.resolveValue(items[i + 1]);
+    if (Array.isArray(next)) {
+      for (let offset = 0; offset < next.length && budget > 0; offset += 1) {
+        const width = finiteNumber(ctx, next[offset]);
+        if (width !== null) single.set(first + offset, width);
+        budget -= 1;
+      }
+      i += 2;
+    } else {
+      const last = finiteNumber(ctx, next);
+      const width = finiteNumber(ctx, items[i + 2]);
+      if (last === null || width === null) break;
+      if (last >= first) ranges.push({ first, last, width });
+      budget -= 1;
+      i += 3;
+    }
+  }
+  ranges.sort((a, b) => a.first - b.first);
+  const rangeWidth = (code) => {
+    let lo = 0;
+    let hi = ranges.length - 1;
+    let found = null;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (ranges[mid].first <= code) {
+        found = ranges[mid];
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return found && code <= found.last ? found.width : null;
+  };
+  return {
+    bytesPerCode: 2,
+    widthOf: (code) => (single.get(code) ?? rangeWidth(code) ?? defaultWidth) / 1000,
+  };
+}
+
+function measureRun(metrics, bytes) {
+  if (!metrics) return null;
+  const step = metrics.bytesPerCode;
+  let em = 0;
+  let glyphs = 0;
+  let spaces = 0;
+  for (let i = 0; i + step <= bytes.length; i += step) {
+    let code = 0;
+    for (let k = 0; k < step; k += 1) code = (code << 8) | bytes[i + k];
+    em += metrics.widthOf(code);
+    glyphs += 1;
+    if (step === 1 && code === 32) spaces += 1;
+  }
+  return { em, glyphs, spaces };
+}
+
+function buildFont(ctx, fontObj, cache) {
   const dict = ctx.resolveValue(fontObj);
-  if (!dict || typeof dict !== 'object') return () => '';
+  if (!dict || typeof dict !== 'object') return NO_FONT;
   const refNum = fontObj instanceof PdfRef ? fontObj.num : null;
   if (refNum !== null && cache.has(refNum)) return cache.get(refNum);
   const subtype = ctx.resolveValue(dict.Subtype);
-  const isType0 = subtype instanceof PdfName && subtype.name === 'Type0';
-  let decoder;
+  const subtypeName = subtype instanceof PdfName ? subtype.name : '';
+  const isType0 = subtypeName === 'Type0';
+  let decode;
   if (dict.ToUnicode) {
     const entry = ctx.resolveEntry(dict.ToUnicode);
     const cmapBytes = ctx.decodeStream(entry);
     if (!cmapBytes) {
-      decoder = () => '';
+      decode = () => '';
     } else {
       const cmap = parseCMap(cmapBytes, isType0 ? 2 : 1);
-      decoder = (bytes) => {
+      decode = (bytes) => {
         let out = '';
         for (let i = 0; i + cmap.width <= bytes.length; i += cmap.width) {
           let code = 0;
@@ -738,12 +839,14 @@ function buildFontDecoder(ctx, fontObj, cache) {
       };
     }
   } else if (isType0) {
-    decoder = () => '';
+    decode = () => '';
   } else {
-    decoder = (bytes) => bytes.toString('latin1');
+    decode = (bytes) => bytes.toString('latin1');
   }
-  if (refNum !== null) cache.set(refNum, decoder);
-  return decoder;
+  const metrics = isType0 ? cidFontMetrics(ctx, dict) : simpleFontMetrics(ctx, dict, subtypeName);
+  const font = { decode, measure: (bytes) => measureRun(metrics, bytes) };
+  if (refNum !== null) cache.set(refNum, font);
+  return font;
 }
 
 function skipInlineImage(text, pos) {
@@ -770,12 +873,38 @@ function interpretContent(ctx, buffer, resources, fontCache, depth = 0, seenForm
   const resDict = ctx.resolveValue(resources) || {};
   const fontMap = ctx.resolveValue(resDict.Font) || {};
   const xobjMap = ctx.resolveValue(resDict.XObject) || {};
-  let currentDecoder = () => '';
+  const number = (value, fallback) => (typeof value === 'number' && Number.isFinite(value) ? value : fallback);
+  let state = { font: NO_FONT, size: 0, charSpace: 0, wordSpace: 0, scale: 1 };
+  const saved = [];
+  let lineAdvance = 0;
+  let lineMeasured = true;
   let out = '';
   const operands = [];
   let pos = 0;
   const pushSpace = () => {
     if (out.length > 0 && !/\s$/.test(out)) out += ' ';
+  };
+  const startLine = () => {
+    lineAdvance = 0;
+    lineMeasured = true;
+  };
+  const show = (bytes) => {
+    out += state.font.decode(bytes);
+    const run = state.font.measure(bytes);
+    if (!run) {
+      lineMeasured = false;
+      return;
+    }
+    lineAdvance += (run.em * state.size + run.glyphs * state.charSpace + run.spaces * state.wordSpace) * state.scale;
+  };
+  const moveOnLine = (tx, ty) => {
+    const em = Math.abs(state.size * state.scale);
+    if (!lineMeasured || em === 0 || typeof tx !== 'number' || !Number.isFinite(tx) || typeof ty !== 'number' || !Number.isFinite(ty) || Math.abs(ty) > 0.001) {
+      pushSpace();
+      return;
+    }
+    const gap = tx - lineAdvance;
+    if (gap > SPACE_GAP_EM * em || gap < -BACKWARD_GAP_EM * em) pushSpace();
   };
   while (pos < text.length) {
     pos = skipWsAndComments(text, pos);
@@ -795,22 +924,50 @@ function interpretContent(ctx, buffer, resources, fontCache, depth = 0, seenForm
     if (op === 'BI') {
       pos = skipInlineImage(text, pos);
       operands.length = 0;
+    } else if (op === 'q') {
+      saved.push({ ...state });
+      if (saved.length > MAX_STATE_DEPTH) saved.shift();
+      operands.length = 0;
+    } else if (op === 'Q') {
+      if (saved.length > 0) state = saved.pop();
+      operands.length = 0;
     } else if (op === 'Tf') {
       const fontName = operands[operands.length - 2];
       if (fontName instanceof PdfName && fontMap && typeof fontMap === 'object') {
         const fontRef = fontMap[fontName.name];
-        currentDecoder = fontRef ? buildFontDecoder(ctx, fontRef, fontCache) : () => '';
+        state.font = fontRef ? buildFont(ctx, fontRef, fontCache) : NO_FONT;
       }
+      state.size = number(operands[operands.length - 1], 0);
       operands.length = 0;
-    } else if (op === 'Tj' || op === "'" || op === '"') {
+    } else if (op === 'Tc') {
+      state.charSpace = number(operands[operands.length - 1], 0);
+      operands.length = 0;
+    } else if (op === 'Tw') {
+      state.wordSpace = number(operands[operands.length - 1], 0);
+      operands.length = 0;
+    } else if (op === 'Tz') {
+      state.scale = number(operands[operands.length - 1], 100) / 100;
+      operands.length = 0;
+    } else if (op === 'Tj') {
       const str = operands[operands.length - 1];
-      if (str instanceof PdfBytes) out += currentDecoder(str.bytes);
+      if (str instanceof PdfBytes) show(str.bytes);
+      operands.length = 0;
+    } else if (op === "'" || op === '"') {
+      if (op === '"') {
+        state.wordSpace = number(operands[operands.length - 3], state.wordSpace);
+        state.charSpace = number(operands[operands.length - 2], state.charSpace);
+      }
+      pushSpace();
+      startLine();
+      const str = operands[operands.length - 1];
+      if (str instanceof PdfBytes) show(str.bytes);
       operands.length = 0;
     } else if (op === 'TJ') {
       const arr = operands[operands.length - 1];
       if (Array.isArray(arr)) {
         for (const item of arr) {
-          if (item instanceof PdfBytes) out += currentDecoder(item.bytes);
+          if (item instanceof PdfBytes) show(item.bytes);
+          else if (typeof item === 'number' && Number.isFinite(item)) lineAdvance -= (item / 1000) * state.size * state.scale;
         }
       }
       operands.length = 0;
@@ -834,8 +991,16 @@ function interpretContent(ctx, buffer, resources, fontCache, depth = 0, seenForm
         }
       }
       operands.length = 0;
-    } else if (op === 'T*' || op === 'Td' || op === 'TD' || op === 'Tm' || op === 'ET') {
+    } else if (op === 'Td' || op === 'TD') {
+      moveOnLine(operands[operands.length - 2], operands[operands.length - 1]);
+      startLine();
+      operands.length = 0;
+    } else if (op === 'BT') {
+      startLine();
+      operands.length = 0;
+    } else if (op === 'T*' || op === 'Tm' || op === 'ET') {
       pushSpace();
+      startLine();
       operands.length = 0;
     } else {
       operands.length = 0;

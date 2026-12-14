@@ -5,14 +5,16 @@ import { addSubmittedApplication } from './applications.mjs';
 import { APPLY_SOURCES, SUBMITTED_MODES, allowance, localDateOf, noteSubmit, noteSuccess, normalizeLimits, recordStop, submittedRecords, systemTimeZone, utcDateOf } from './apply-limits.mjs';
 import { cvDecisionGate } from './cv-match.mjs';
 import { createDuplicateIndex, normalizeText } from './dedupe.mjs';
+import { LEGACY_EU_GREENHOUSE } from './forms.mjs';
 import { jobKey } from './jobs.mjs';
 import { LINKEDIN_MAX_PDF_BYTES } from './linkedin-apply.mjs';
 import { employerFileName, readLocalCv } from './local-cv.mjs';
 import { countPdfPages, findSampleContentInPdf, readGeneratedPdf } from './pdf.mjs';
 import { mentionsSensitive, requireJobId, resolveForm } from './questions.mjs';
+import { MAX_REVIEW_SHOTS, listReviewShots } from './review-shots.mjs';
 import { sampleContentReason } from './sample-content.mjs';
 import { applicantOf, applySettings, companyKey, isLocalCvId, listApplySources } from './settings.mjs';
-import { SOURCES, identifyJobUrl } from './sources.mjs';
+import { SOURCES, greenhouseRegionOfUrl, identifyJobUrl } from './sources.mjs';
 import { SCHEMA_VERSION, UserError, assertNoApplyLock, readApplyLock, readDocument, readOptionalDocument, releaseApplyLock, withLock, writeDocument } from './store.mjs';
 
 export const SUBMISSIONS_DIR = 'submissions';
@@ -22,6 +24,7 @@ export const SAME_COMPANY_DAYS = 30;
 export const UNATTENDED_MATCH_PERCENT = 75;
 export const MAX_REVIEW_NOTES = 500;
 export const AUTO_REVIEW_FILE = 'auto-review.json';
+export const FILL_TRACE_FILE = 'fill-trace.json';
 export const MAX_PDF_BYTES = 10 * 1024 * 1024;
 export const ATS_SOURCES = ['greenhouse', 'lever', 'ashby'];
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -60,7 +63,7 @@ export function submissionFolder(jobId) {
   return `${SUBMISSIONS_DIR}/${id.replace(':', '_')}`;
 }
 
-function writePrivateJson(path, value) {
+export function writePrivateJson(path, value) {
   const dir = dirname(path);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   chmodSync(dir, 0o700);
@@ -136,20 +139,23 @@ function heldEntry(pendingDoc, keys) {
 
 export function parseAutoReview(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new UserError('An unattended send needs the auto review as JSON on stdin: {"verdict": "passed" or "failed", "screenSha256": "<the screenSha256 of the review>", "notes": "<short text>"}.');
+    throw new UserError('An unattended send needs the auto review as JSON on stdin: {"verdict": "passed" or "failed", "screenSha256": "<the screenSha256 of the review>", "screenshots": <the number of review screenshots it checked>, "notes": "<short text>"}.');
   }
   for (const key of Object.keys(raw)) {
-    if (!['verdict', 'screenSha256', 'notes'].includes(key)) throw new UserError(`The auto review has an unknown field "${key}".`);
+    if (!['verdict', 'screenSha256', 'screenshots', 'notes'].includes(key)) throw new UserError(`The auto review has an unknown field "${key}".`);
   }
   if (raw.verdict !== 'passed' && raw.verdict !== 'failed') throw new UserError('The auto review verdict must be passed or failed.');
   if (typeof raw.screenSha256 !== 'string' || !SHA256.test(raw.screenSha256)) {
     throw new UserError('The auto review screenSha256 must be the 64-character screenSha256 of the review it checked.');
   }
+  if (!Number.isInteger(raw.screenshots) || raw.screenshots < 1 || raw.screenshots > MAX_REVIEW_SHOTS) {
+    throw new UserError(`The auto review screenshots must be the number of review screenshots it checked, from 1 to ${MAX_REVIEW_SHOTS}.`);
+  }
   const notes = raw.notes === undefined || raw.notes === null ? '' : raw.notes;
   if (typeof notes !== 'string') throw new UserError('The auto review notes must be text.');
   const cleaned = notes.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').trim();
   if (cleaned.length > MAX_REVIEW_NOTES) throw new UserError(`The auto review notes must be at most ${MAX_REVIEW_NOTES} characters.`);
-  return { verdict: raw.verdict, screenSha256: raw.screenSha256, notes: cleaned };
+  return { verdict: raw.verdict, screenSha256: raw.screenSha256, screenshots: raw.screenshots, notes: cleaned };
 }
 
 function sampleContentRefusal(buffer, nextStep) {
@@ -311,6 +317,15 @@ function questionFields(resolved, applicant) {
         givenFor: question.answer.givenFor,
         ...(aiDraft ? { draftable: question.draftable === true, description: typeof question.description === 'string' ? question.description : '' } : {}),
       });
+      if (question.required && question.kind === 'checkbox' && question.answer.value === false) {
+        missing.push({
+          fieldKey: question.fieldKey,
+          questionId: question.questionId,
+          label: question.label,
+          required: true,
+          reason: 'The form accepts this box only ticked, and the saved answer is no; cv-apply can apply only after the user answers yes.',
+        });
+      }
       continue;
     }
     if (question.category === 'link') {
@@ -366,6 +381,27 @@ function questionFields(resolved, applicant) {
   return { fields, missing };
 }
 
+function greenhousePageReason(job, page) {
+  if (!page || typeof page !== 'object') {
+    return `The saved form of ${job.id} was read before cv-apply checked which Greenhouse job board serves this job; read it again with apply questions ${job.id}.`;
+  }
+  if (page.region !== 'us' && page.region !== 'eu') {
+    let host = null;
+    try {
+      host = typeof page.url === 'string' ? new URL(page.url).hostname : null;
+    } catch {
+      host = null;
+    }
+    return host
+      ? `Greenhouse sends applicants for ${job.id} to the company's own careers site (${host}), where cv-apply does not fill forms; apply to this job on that page.`
+      : `Greenhouse did not say where the job page of ${job.id} is, so cv-apply does not fill its form; apply to this job on its own page.`;
+  }
+  if (page.region !== (greenhouseRegionOfUrl(job.url) ?? 'us')) {
+    return `The saved form of ${job.id} belongs to another Greenhouse job board than the job's saved link; read it again with apply questions ${job.id}.`;
+  }
+  return null;
+}
+
 function buildFields({ home, job, applicant, pdf }) {
   if (job.source === 'linkedin') {
     const standard = [
@@ -401,7 +437,8 @@ function buildFields({ home, job, applicant, pdf }) {
     };
   }
 
-  const parsedSource = job.source === 'lever' || job.source === 'ashby' || (job.source === 'greenhouse' && !String(job.sourceId).startsWith('eu-'));
+  const legacyEuGreenhouse = job.source === 'greenhouse' && String(job.sourceId).startsWith('eu-');
+  const parsedSource = job.source === 'lever' || job.source === 'ashby' || (job.source === 'greenhouse' && !legacyEuGreenhouse);
   if (!parsedSource) {
     return {
       form: {
@@ -409,7 +446,9 @@ function buildFields({ home, job, applicant, pdf }) {
         onScreen: true,
         reason: 'This form is known only on screen; the site adapter reads every field before anything is filled.',
       },
-      formGate: { gate: 'form', ok: true, reason: null },
+      formGate: legacyEuGreenhouse
+        ? { gate: 'form', ok: false, reason: LEGACY_EU_GREENHOUSE }
+        : { gate: 'form', ok: true, reason: null },
       fields: [
         { section: 'standard', fieldKey: 'resume', label: 'Resume/CV', kind: 'file', required: true, value: pdf ? pdf.name : null, origin: 'cv-pdf' },
         { section: 'standard', fieldKey: 'first_name', label: 'First Name', kind: 'text', required: true, value: applicant ? applicant.firstName : null, origin: 'applicant' },
@@ -454,6 +493,17 @@ function buildFields({ home, job, applicant, pdf }) {
     return {
       form: { known: false, reason },
       formGate: { gate: 'form', ok: false, reason },
+      fields: [],
+      missing: [],
+      onScreenOnly: [],
+    };
+  }
+
+  const pageReason = job.source === 'greenhouse' ? greenhousePageReason(job, resolved.page) : null;
+  if (pageReason) {
+    return {
+      form: { known: false, reason: pageReason },
+      formGate: { gate: 'form', ok: false, reason: pageReason },
       fields: [],
       missing: [],
       onScreenOnly: [],
@@ -614,6 +664,8 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
       unattendedReason = 'Unattended sending is off; the user turns it on with apply unattended on --accept-risk.';
     } else if (job.source === 'ashby') {
       unattendedReason = 'cv-apply sends Ashby applications only after the user types send.';
+    } else if (job.source === 'greenhouse' && greenhouseRegionOfUrl(job.url) === 'eu') {
+      unattendedReason = "cv-apply sends applications on Greenhouse's EU job boards only after the user types send.";
     } else if (formBundle.form.known !== true) {
       unattendedReason = job.source === 'linkedin'
         ? `cv-apply sends a LinkedIn job unattended only after apply fill read its Easy Apply questions; with the user, run apply prepare ${job.id} and apply fill ${job.id}, then answer the questions it saved.`
@@ -750,7 +802,7 @@ export function prepareApply(home, jobId, { allowSameCompany = false, unattended
   });
 }
 
-export function issueToken(home, { jobId, planSha256, screenSha256, now = new Date().toISOString() }) {
+export function issueToken(home, { jobId, planSha256, screenSha256, screenshots, now = new Date().toISOString() }) {
   const id = requireJobId(jobId);
   return withLock(home, () => {
     const lock = readApplyLock(home, now);
@@ -762,6 +814,9 @@ export function issueToken(home, { jobId, planSha256, screenSha256, now = new Da
     }
     if (typeof screenSha256 !== 'string' || !SHA256.test(screenSha256)) {
       throw new UserError('screenSha256 must be a 64-character hex SHA-256.');
+    }
+    if (!Number.isInteger(screenshots) || screenshots < 1 || screenshots > MAX_REVIEW_SHOTS) {
+      throw new UserError(`screenshots must be the number of review screenshots, from 1 to ${MAX_REVIEW_SHOTS}.`);
     }
     const planPath = join(submissionDir(home, id), 'plan.json');
     if (!existsSync(planPath)) {
@@ -800,6 +855,7 @@ export function issueToken(home, { jobId, planSha256, screenSha256, now = new Da
       jobId: id,
       planSha256,
       screenSha256,
+      screenshots,
       issuedAt: now,
       expiresAt,
       usedAt: null,
@@ -860,6 +916,8 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, auto
       review = parseAutoReview(autoReview);
       if (review.verdict !== 'passed') throw new UserError('The auto review did not pass; nothing was sent.');
       if (review.screenSha256 !== entry.screenSha256) throw new UserError('The auto review is for another screen than this send token; fill the form again.');
+      if (!Number.isInteger(entry.screenshots)) throw new UserError('This send token is from before cv-apply captured the whole form for the review; fill the form again.');
+      if (review.screenshots !== entry.screenshots) throw new UserError(`The auto review checked ${review.screenshots} of the ${entry.screenshots} review screenshots; nothing was sent. Give the reviewer every screenshot and fill the form again.`);
     } else if (autoReview !== null && autoReview !== undefined) {
       throw new UserError('An auto review is read only for an unattended plan; this plan needs the user\'s send.');
     }
@@ -969,7 +1027,7 @@ export function completeSubmit(home, { jobId, confirmationText = null, confirmed
     }
     if (pending.mode !== 'auto') rmSync(join(dir, AUTO_REVIEW_FILE), { force: true });
     const files = [];
-    for (const name of EVIDENCE_FILES) {
+    for (const name of [...EVIDENCE_FILES, ...listReviewShots(dir)]) {
       const filePath = join(dir, name);
       if (existsSync(filePath)) {
         chmodSync(filePath, 0o600);
