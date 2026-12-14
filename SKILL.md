@@ -57,7 +57,7 @@ It prints JSON.
 Exit 0 is success.
 Exit 2 is a usage or validation error with `{"error": "..."}` on stderr: tell the user what was wrong in plain words and ask again.
 Exit 3 is a guard stop (see hard rule 7); in discovery, jobs from the sources that were read are still saved.
-Exit 4 means discovery could not read some LinkedIn, ITviec or TopDev result pages (a layout change); jobs from the other pages were saved.
+Exit 4 means discovery could not use some LinkedIn, ITviec or TopDev result pages: a layout change (`layout-unrecognised`) or LinkedIn searching a different place than asked (`location-ignored`); jobs from the other pages were saved.
 Exit 1 is an unexpected error, or a discovery run in which a source failed: show it; for discovery follow `references/discovery.md`, step 3.
 
 | Command | What it does |
@@ -72,7 +72,7 @@ Exit 1 is an unexpected error, or a discovery run in which a source failed: show
 | `chrome check` | Claude in Chrome path: reads one `readScript` result on stdin, taken on the LinkedIn feed, and prints whether Chrome is signed in to LinkedIn. |
 | `cap set <n> [--accept-risk]` | Sets the daily auto-submit cap (0 to 10, default 0) that every application cv-apply sends counts against, on every job site, per calendar day in this computer's time zone; above 0 needs `--accept-risk`. |
 | `detail set <n>` | Sets how many new LinkedIn jobs' own pages one discovery run may open to save their descriptions, on both browser paths (`discover` on the agent-browser path, `discover detail plan` on the Claude in Chrome path), 0 to 10, default 10; 0 turns it off. A run opens at most today's remaining applies under the daily cap plus 3 (`status` shows it as `linkedinDetail.today`), so none while the cap is 0 or used up. |
-| `profile upsert` | Adds or replaces one search profile, read as JSON on stdin (supports optional `basedOnCvId`, `yearsOfExperience`, `experienceLevel`, `tags` and, for a tailored CV copy, `review`). `cvId` may be a local CV id from `cv local add`, for an original CV only. |
+| `profile upsert` | Adds or replaces one search profile, read as JSON on stdin (supports optional `basedOnCvId`, `yearsOfExperience`, `experienceLevel`, `tags` and, for a tailored CV copy, `review`). Each `search.locations` entry is a place name or `{"searchUrl": "<pasted LinkedIn search URL>"}`; a location id (geoId) is taken only from such a URL, never typed. `search.locationMode` `fallback` tries the locations in order until one has jobs; `all` (default) searches every one. `cvId` may be a local CV id from `cv local add`, for an original CV only. |
 | `profile from-url` | Reads one LinkedIn job search URL on stdin and prints its keywords, location (name and geoId) and filters as JSON; writes nothing. |
 | `profile remove <id>` / `profile list` | Removes one search profile / lists them. |
 | `pdf auto <id>` / `pdf own <id> <path>` | Per profile: let cv-apply generate the CV PDF from CVBuilderKit, or copy the user's own PDF. A profile whose CV is a local PDF CV already uses that PDF; `pdf auto`, `pdf own` and `pdf generate` refuse it. |

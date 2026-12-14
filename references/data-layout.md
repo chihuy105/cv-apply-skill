@@ -102,6 +102,8 @@ A change that breaks a format raises the version and ships a migration.
 - `tags`: up to 50 short tags used by `cv decide` for 60% overlap matching (falls back to `search.keywords` when empty).
 - `search.keywords`: 1 to 10 entries.
 - `search.locations`: 1 to 10 entries, each `{ name, geoId }` where `name` is the place as LinkedIn names it and `geoId` is LinkedIn's numeric location id or null; a plain string from an older file is read as a name with no geoId.
+- `search.locationMode`: `all` (default; every location is searched each run) or `fallback` (locations are searched in order and a run stops at the first location whose pages had at least one job card for that place); a profile saved without it is read as `all`.
+- `profile upsert` takes each location as a name, `{ "name" }`, `{ "searchUrl" }` with an optional `name` (cv-apply reads the geoId from that LinkedIn search URL and refuses one without a geoId or whose place does not match the name), or `{ "name", "geoId" }` only when a saved profile already stores that same name and geoId; any other geoId is refused, so a location id always comes from LinkedIn.
 - `search.workTypes`: any of `onsite`, `hybrid`, `remote`; empty means any.
 - `search.seniority`: any of `internship`, `entry`, `associate`, `mid-senior`, `director`, `executive` (LinkedIn experience levels); empty means any.
 - `search.postedWithin`: `day`, `week` or `month`.

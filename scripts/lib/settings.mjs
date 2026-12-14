@@ -2,6 +2,8 @@ import { chmodSync, closeSync, copyFileSync, existsSync, openSync, readSync, sta
 import { join, resolve } from 'node:path';
 import { UserError, browserSessions } from './store.mjs';
 import { BOARD_NAME, BOARD_REGIONS, BOARD_SOURCES, SOURCES, VN_SOURCES } from './sources.mjs';
+import { parseSearchUrl } from './search-url.mjs';
+import { placeMatches } from './jobs.mjs';
 import {
   APPLY_SOURCES,
   DAILY_CEILING,
@@ -24,6 +26,7 @@ import {
 export const WORK_TYPES = ['onsite', 'hybrid', 'remote'];
 export const SENIORITY = ['internship', 'entry', 'associate', 'mid-senior', 'director', 'executive'];
 export const POSTED_WITHIN = ['day', 'week', 'month'];
+export const LOCATION_MODES = ['all', 'fallback'];
 export const SALARY_PERIODS = ['year', 'month', 'hour'];
 export const MIN_AGENT_BROWSER = '0.38.1';
 export const BROWSER_PATHS = ['agent-browser', 'chrome'];
@@ -118,21 +121,63 @@ function textList(value, label, maxItems, maxLength) {
   return out;
 }
 
-function locationList(value) {
+function placeKey(name, geoId) {
+  return JSON.stringify([name.trim().toLowerCase(), geoId]);
+}
+
+function savedLocationIds(profiles) {
+  const known = new Set();
+  for (const profile of Array.isArray(profiles) ? profiles : []) {
+    const list = profile && profile.search && Array.isArray(profile.search.locations) ? profile.search.locations : [];
+    for (const item of list) {
+      if (item && typeof item === 'object' && typeof item.name === 'string' && item.geoId !== undefined && item.geoId !== null) known.add(placeKey(item.name, String(item.geoId)));
+    }
+  }
+  return known;
+}
+
+function locationFromUrl(entry) {
+  const parsed = parseSearchUrl(entry.searchUrl);
+  const urlName = parsed.location.name;
+  const given = entry.name === undefined || entry.name === null ? null : text(entry.name, 'Each search.locations name', 100);
+  const name = given ?? urlName;
+  if (!name) throw new UserError("That LinkedIn search URL names no place; add the place as LinkedIn shows it in the search's Location filter as name.");
+  if (given !== null && urlName !== null && !placeMatches(given, urlName)) {
+    throw new UserError(`search.locations name "${given}" does not match the place its LinkedIn search URL searched ("${urlName}"); use that place's name or leave name out.`);
+  }
+  const geoId = parsed.location.geoId;
+  if (geoId === null) {
+    throw new UserError(`The LinkedIn search URL for "${name}" carries no location id (geoId); pick the place from LinkedIn's location suggestions, search again and paste that address, or give the name alone without searchUrl.`);
+  }
+  const typed = entry.geoId === undefined || entry.geoId === null ? null : String(entry.geoId).trim();
+  if (typed !== null && typed !== geoId) throw new UserError(`search.locations geoId for "${name}" differs from the location id in its LinkedIn search URL; leave geoId out.`);
+  return { name, geoId };
+}
+
+function locationList(value, known = new Set()) {
   const list = value === undefined || value === null ? [] : value;
   if (!Array.isArray(list)) throw new UserError('search.locations must be a list.');
   const out = [];
   const seen = new Set();
   for (const item of list) {
-    const entry = typeof item === 'string' ? { name: item, geoId: null } : item;
-    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw new UserError('Each search.locations entry must be a place name or an object with name and geoId.');
-    const name = text(entry.name, 'Each search.locations name', 100);
-    const raw = entry.geoId === undefined || entry.geoId === null ? null : String(entry.geoId).trim();
-    if (raw !== null && !/^\d{1,15}$/.test(raw)) throw new UserError(`search.locations geoId for "${name}" must be digits only, as in LinkedIn's geoId URL parameter.`);
-    const key = name.toLowerCase();
+    const entry = typeof item === 'string' ? { name: item } : item;
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw new UserError('Each search.locations entry must be a place name, an object with name, or an object with searchUrl.');
+    let place;
+    if (entry.searchUrl !== undefined && entry.searchUrl !== null) {
+      place = locationFromUrl(entry);
+    } else {
+      const name = text(entry.name, 'Each search.locations name', 100);
+      const raw = entry.geoId === undefined || entry.geoId === null ? null : String(entry.geoId).trim();
+      if (raw !== null && !/^\d{1,15}$/.test(raw)) throw new UserError(`search.locations geoId for "${name}" must be digits only, as in LinkedIn's geoId URL parameter.`);
+      if (raw !== null && !known.has(placeKey(name, raw))) {
+        throw new UserError(`search.locations "${name}" has a location id (geoId) that did not come from LinkedIn; pass the LinkedIn search URL the user ran for that place as searchUrl, or leave geoId out.`);
+      }
+      place = { name, geoId: raw };
+    }
+    const key = place.name.toLowerCase();
     if (!seen.has(key)) {
       seen.add(key);
-      out.push({ name, geoId: raw });
+      out.push(place);
     }
   }
   if (out.length === 0) throw new UserError('search.locations needs at least one entry.');
@@ -256,6 +301,8 @@ export function upsertProfile(doc, input, now = new Date().toISOString(), { loca
   if (typeof search !== 'object' || Array.isArray(search)) throw new UserError('search must be an object.');
   const postedWithin = search.postedWithin === undefined || search.postedWithin === null ? 'week' : search.postedWithin;
   if (!POSTED_WITHIN.includes(postedWithin)) throw new UserError(`search.postedWithin must be one of: ${POSTED_WITHIN.join(', ')}.`);
+  const locationMode = search.locationMode === undefined || search.locationMode === null ? 'all' : search.locationMode;
+  if (!LOCATION_MODES.includes(locationMode)) throw new UserError(`search.locationMode must be one of: ${LOCATION_MODES.join(', ')}.`);
   const clash = doc.profiles.find((item) => item.cvId === cvId && item.id !== id);
   if (clash) throw new UserError(`CV ${cvId} already backs search profile "${clash.id}"; each category CV has exactly one search profile.`);
   const existing = doc.profiles.find((item) => item.id === id);
@@ -273,7 +320,8 @@ export function upsertProfile(doc, input, now = new Date().toISOString(), { loca
     review: review !== undefined ? review : keptReview,
     search: {
       keywords: textList(search.keywords, 'search.keywords', 10, 100),
-      locations: locationList(search.locations),
+      locations: locationList(search.locations, savedLocationIds(doc.profiles)),
+      locationMode,
       workTypes: enumList(search.workTypes, 'search.workTypes', WORK_TYPES),
       seniority: enumList(search.seniority, 'search.seniority', SENIORITY),
       postedWithin,
