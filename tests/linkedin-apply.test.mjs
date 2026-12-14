@@ -11,12 +11,15 @@ import {
   linkedinGuardScript,
   linkedinGuardVerdict,
   linkedinPage,
+  linkedinScreenSha,
+  linkedinSubmitOutcome,
   pageNotice,
   parseEasyApplyDialog,
   parseHtml,
   parseLinkedInRead,
   parseOtherDialog,
   phoneMatches,
+  submitEvidence,
 } from '../scripts/lib/linkedin-apply.mjs';
 import { LINKEDIN_UPLOAD_DIR, createLinkedInBrowser } from '../scripts/lib/linkedin-browser.mjs';
 import { initHome } from '../scripts/lib/store.mjs';
@@ -273,6 +276,13 @@ test('linkedinGuardVerdict enforces strict click, fill, upload and submit rules'
   };
 
   assert.ok(linkedinGuardVerdict({ ...base, text: 'Submit application' }, 'advance', 'Submit application'));
+  assert.equal(linkedinGuardVerdict({ ...base, text: 'Submit application' }, 'submit', 'Submit application'), null);
+  assert.ok(linkedinGuardVerdict({ ...base, text: 'Submit application', inFooter: false }, 'submit', 'Submit application'));
+  assert.ok(linkedinGuardVerdict({ ...base, text: 'Submit application', inEasyApply: false }, 'submit', 'Submit application'));
+  assert.ok(linkedinGuardVerdict({ ...base, text: 'Submit application', visible: false }, 'submit', 'Submit application'));
+  assert.ok(linkedinGuardVerdict({ ...base, text: 'Submit application', disabled: true }, 'submit', 'Submit application'));
+  assert.ok(linkedinGuardVerdict({ ...base, text: 'Next' }, 'submit', 'Submit application'));
+  assert.ok(linkedinGuardVerdict({ ...base, text: 'Submit application' }, 'submit', 'Next'));
   assert.equal(linkedinGuardVerdict(base, 'advance', 'Next'), null);
   assert.ok(linkedinGuardVerdict({ ...base, inEasyApply: false, dialogHeading: 'Save this application?', text: 'Save', inFooter: false }, 'discard'));
   assert.equal(linkedinGuardVerdict({ ...base, inEasyApply: false, inDialog: false, inFooter: false, text: 'Easy Apply', ariaLabel: 'Easy Apply to this job' }, 'open'), null);
@@ -308,7 +318,7 @@ test('in-page browser scripts compile cleanly', () => {
   assert.ok(parseHtml('<p>ok</p>'));
 });
 
-test('createLinkedInBrowser passes session/profile flags, preserves profile dir, has no submit, and guards before click', () => {
+test('createLinkedInBrowser passes session/profile flags, preserves profile dir, guards submit, and allows at most one submit click', () => {
   const dir = mkdtempSync(join(tmpdir(), 'cv-apply-li-browser-'));
   try {
     const home = join(dir, 'home');
@@ -331,9 +341,6 @@ test('createLinkedInBrowser passes session/profile flags, preserves profile dir,
 
     const page = linkedinPage({ source: 'linkedin', sourceId: '4000000001' });
     const browser = createLinkedInBrowser({ home, page, session: 'cv-apply-li', profileDir, spawn });
-
-    assert.equal('submit' in browser, false);
-    assert.equal(browser.submit, undefined);
 
     guardReply = {
       count: 1,
@@ -360,6 +367,31 @@ test('createLinkedInBrowser passes session/profile flags, preserves profile dir,
     );
     assert.equal(calls.some((c) => c.args.includes('click')), false);
     assert.equal(calls.some((c) => c.args.includes('eval')), true);
+    assert.equal(browser.wasClicked(), false);
+
+    browser.submit('1');
+    assert.equal(browser.wasClicked(), true);
+    assert.equal(calls.filter((c) => c.args.includes('click')).length, 1);
+
+    for (const fn of [
+      () => browser.press('1', 'advance', 'Next'),
+      () => browser.fill('2', 'hello'),
+      () => browser.check('3'),
+      () => browser.submit('1'),
+    ]) {
+      assert.throws(fn, (err) => err instanceof FormStop && err.kind === 'refused');
+    }
+    assert.equal(calls.filter((c) => c.args.includes('click')).length, 1);
+
+    const browser2 = createLinkedInBrowser({ home, page, session: 'cv-apply-li', profileDir, spawn });
+    const callsBeforeRefused = calls.length;
+    guardReply = { ...guardReply, inFooter: false };
+    assert.throws(
+      () => browser2.submit('1'),
+      (err) => err instanceof FormStop && err.kind === 'refused',
+    );
+    assert.equal(browser2.wasClicked(), false);
+    assert.equal(calls.slice(callsBeforeRefused).some((c) => c.args.includes('click')), false);
 
     browser.close();
     browser.removeProfile();
@@ -379,4 +411,105 @@ test('createLinkedInBrowser passes session/profile flags, preserves profile dir,
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('linkedinScreenSha hashes the Easy Apply screen subtree, ignores notification counts, and changes on Follow or path', () => {
+  const url = 'https://www.linkedin.com/jobs/view/4000000001/';
+  const parseReview = (html, followChecked) => {
+    const tagged = withRefs(html);
+    const state = stateFor(tagged.refs, { _r_5g_: { checked: followChecked } });
+    return parseEasyApplyDialog(tagged.html, state);
+  };
+
+  const d1 = parseReview(states.review, true);
+  const d2 = parseReview(states.review, true);
+  assert.equal(linkedinScreenSha(url, d1), linkedinScreenSha(url, d2));
+  assert.equal(d1.screenText.includes('notifications'), false);
+  assert.equal(d1.screenText.includes('alex@example.com'), true);
+
+  const dNotif = parseReview(states.review.replace('0 notifications', '1 notification'), true);
+  assert.equal(linkedinScreenSha(url, dNotif), linkedinScreenSha(url, d1));
+
+  const dUnchecked = parseReview(states.review, false);
+  assert.notEqual(linkedinScreenSha(url, dUnchecked), linkedinScreenSha(url, d1));
+
+  assert.notEqual(linkedinScreenSha('https://www.linkedin.com/jobs/view/4000000002/', d1), linkedinScreenSha(url, d1));
+});
+
+test('linkedinSubmitOutcome classifies invented post-submit outcomes and submitEvidence captures alerts', () => {
+  const baseRaw = {
+    url: 'https://www.linkedin.com/jobs/view/4000000001/',
+    title: 'Senior Engineer | LinkedIn',
+    easyApply: null,
+    otherDialogs: [],
+    state: [],
+    applyButton: { count: 0, ref: '' },
+    topText: '',
+    alerts: [],
+    toasts: [],
+    iframes: [],
+    sensitiveInputs: 0,
+  };
+
+  const reviewTagged = withRefs(states.review);
+  const reviewModel = parseLinkedInRead({
+    ...baseRaw,
+    easyApply: reviewTagged.html,
+    state: [...stateFor(reviewTagged.refs).values()],
+  });
+  assert.equal(linkedinSubmitOutcome(reviewModel).kind, 'waiting');
+
+  const sentDialogModel = parseLinkedInRead({
+    ...baseRaw,
+    otherDialogs: ['<dialog open><h2>Application sent</h2><p>Your application was sent to Example Labs!</p><button type="button">Done</button></dialog>'],
+  });
+  assert.equal(linkedinSubmitOutcome(sentDialogModel).kind, 'confirmed');
+
+  const reviewWithSuccessHtml = states.review.replace('Review your application</h3>', 'Review your application</h3><p>Your application was sent to Example Labs!</p>');
+  const reviewWithSuccessTagged = withRefs(reviewWithSuccessHtml);
+  const stillOpenModel = parseLinkedInRead({
+    ...baseRaw,
+    easyApply: reviewWithSuccessTagged.html,
+    state: [...stateFor(reviewWithSuccessTagged.refs).values()],
+  });
+  assert.notEqual(linkedinSubmitOutcome(stillOpenModel).kind, 'confirmed');
+
+  const appliedTopModel = parseLinkedInRead({
+    ...baseRaw,
+    topText: 'Applied 1 second ago',
+  });
+  assert.equal(linkedinSubmitOutcome(appliedTopModel).kind, 'confirmed');
+
+  const limitModel = parseLinkedInRead({
+    ...baseRaw,
+    alerts: ["You've reached the Easy Apply application limit for today"],
+  });
+  const limitOutcome = linkedinSubmitOutcome(limitModel);
+  assert.equal(limitOutcome.kind, 'limit');
+  assert.equal(limitOutcome.record, 'limit');
+  assert.ok(submitEvidence(limitModel).includes('alert:'));
+
+  const captchaModel = parseLinkedInRead({
+    ...baseRaw,
+    iframes: [{ host: 'client-api.arkoselabs.com', path: '/fc/api/', visible: true, width: 400, height: 400 }],
+  });
+  assert.equal(linkedinSubmitOutcome(captchaModel).kind, 'captcha');
+
+  const verificationModel = parseLinkedInRead({
+    ...baseRaw,
+    sensitiveInputs: 1,
+  });
+  assert.equal(linkedinSubmitOutcome(verificationModel).kind, 'verification');
+
+  const failedDialogModel = parseLinkedInRead({
+    ...baseRaw,
+    otherDialogs: ['<dialog open><h2>Something went wrong</h2><p>Your application could not be sent.</p></dialog>'],
+  });
+  assert.equal(linkedinSubmitOutcome(failedDialogModel).kind, 'unclear');
+
+  const unknownDialogModel = parseLinkedInRead({
+    ...baseRaw,
+    otherDialogs: ['<dialog open><h2>Add your skills</h2><p>Stand out to recruiters.</p></dialog>'],
+  });
+  assert.equal(linkedinSubmitOutcome(unknownDialogModel).kind, 'unclear');
 });

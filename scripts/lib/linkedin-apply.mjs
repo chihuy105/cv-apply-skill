@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { FormStop, SENSITIVE_TEXT } from './form-page.mjs';
 import { cleanText, decodeEntities } from './jobs.mjs';
 import { questionIdFor } from './questions.mjs';
@@ -12,7 +13,10 @@ export const SUBMIT_TEXT = 'Submit application';
 export const UPLOAD_BUTTON_TEXT = 'Upload resume';
 export const EASY_APPLY_LABEL = 'Easy Apply to this job';
 export const DISCARD_HEADING = 'Save this application?';
-export const LINKEDIN_SEND_LATER = 'cv-apply cannot send LinkedIn applications yet; the filled application stays unsent in cv-apply\'s LinkedIn window until apply abort <jobId> discards it.';
+export const LINKEDIN_NO_REVIEW = 'cv-apply does not read a filled LinkedIn application again; run apply abort <jobId>, then apply fill <jobId> for a new review.';
+export const LINKEDIN_NO_RESULT = 'cv-apply does not read LinkedIn again after the Submit application click; ask the user whether LinkedIn shows the job as applied or sent a confirmation email, then run apply abort <jobId> and apply pending confirm <jobId> or apply pending remove <jobId>.';
+export const CONFIRM_TEXT = /\byour application was sent\b|\bapplication (?:sent|submitted)\b/i;
+export const NOT_SENT_TEXT = /\b(?:not|n['’]t|unable to|failed to|could not)\b[^.]{0,40}\b(?:sen[dt]|submit(?:ted)?)\b/i;
 
 export function refSelector(ref) {
   return `[data-cv-apply-ref="${String(ref).replace(/[^0-9]/g, '')}"]`;
@@ -104,6 +108,9 @@ export function linkedinGuardVerdict(info, action, expected = '') {
   if (info.formSubmit === true) return `cv-apply refused to ${action}: the target is a submit control.`;
   if (info.disabled === true) return `cv-apply refused to ${action}: the target is disabled.`;
   if (action !== 'upload' && info.visible !== true) return `cv-apply refused to ${action}: the target is hidden.`;
+  if (action === 'submit') {
+    return info.tag === 'button' && info.inEasyApply === true && info.inFooter === true && text === SUBMIT_TEXT && text === cleanText(String(expected)) ? null : "cv-apply clicks only the Easy Apply dialog's own Submit application button.";
+  }
   if (BUTTON_ACTIONS.has(action)) {
     if (info.tag !== 'button' || /submit/i.test(`${text} ${aria}`)) return `cv-apply refused to ${action}: the target is not the expected button.`;
     if (action === 'open') return info.inDialog !== true && aria === EASY_APPLY_LABEL ? null : "cv-apply opens only the job page's own Easy Apply button.";
@@ -427,7 +434,7 @@ export function parseHtml(html) {
   return root;
 }
 
-export function textOf(node) {
+export function textOf(node, skip = null) {
   if (!node) return '';
   const parts = [];
   const walk = (cur) => {
@@ -435,6 +442,7 @@ export function textOf(node) {
       if (cur.text) parts.push(cur.text);
       return;
     }
+    if (skip && cur.tag !== '#root' && skip(cur)) return;
     for (const child of cur.children) walk(child);
   };
   walk(node);
@@ -842,6 +850,8 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
     if (t) alertsInside.push(t);
   }
 
+  const screen = findAll(root, (n) => /easyapply/i.test(n.attrs['data-sdui-screen'] ?? ''))[0] ?? null;
+  const screenText = screen ? textOf(screen, (n) => n.attrs.role === 'status' || 'aria-live' in n.attrs).slice(0, 20000) : '';
   const text = textOf(root).slice(0, 20000);
   const final = footer.some((btn) => btn.text === SUBMIT_TEXT);
   const contactLabels = [contact.email, contact.phoneCountry, contact.phone].filter(Boolean).map((item) => item.label).sort();
@@ -863,6 +873,7 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
     errors,
     alertsInside,
     text,
+    screenText,
     final,
     pageKey,
   };
@@ -894,6 +905,7 @@ export function parseLinkedInRead(raw) {
     dialog: data.easyApply ? parseEasyApplyDialog(data.easyApply, stateByRef) : null,
     otherDialogs: data.otherDialogs.map((html) => parseOtherDialog(html, stateByRef)),
     applyButton: data.applyButton,
+    topText: data.topText,
     applied: /\bApplied\b[^.]{0,40}\bago\b|\bApplication (?:submitted|sent)\b/i.test(data.topText),
     closed: /\bNo longer accepting applications\b/i.test(data.topText),
     alerts: data.alerts,
@@ -986,4 +998,68 @@ export function pageNotice(model, { allowDiscardPrompt = false } = {}) {
     }
   }
   return null;
+}
+
+export function linkedinScreenSha(url, dialog) {
+  let page = '';
+  try {
+    const parsed = new URL(url);
+    page = `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    page = '';
+  }
+  const payload = {
+    page,
+    pageKey: dialog?.pageKey ?? '',
+    text: dialog?.screenText ?? '',
+    footer: (dialog?.footer ?? []).map((btn) => btn.text),
+    follow: dialog?.follow ? dialog.follow.checked === true : null,
+  };
+  return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+}
+
+export function submitEvidence(model) {
+  if (!model) return '';
+  const lines = [
+    `url: ${model.url ?? ''}`,
+    `title: ${model.title ?? ''}`,
+    `top: ${model.topText ?? ''}`,
+    `dialog: ${model.dialog ? `${model.dialog.heading} | ${model.dialog.text}` : ''}`,
+    `errors: ${(model.dialog?.errors ?? []).join(' | ')}`,
+    ...(model.otherDialogs ?? []).map((other) => `other: ${other.heading ?? ''} | ${other.text ?? ''}`),
+    ...(model.alerts ?? []).map((alert) => `alert: ${alert}`),
+    ...(model.toasts ?? []).map((toast) => `toast: ${toast}`),
+  ];
+  return lines.map((line) => cleanText(line).slice(0, 1500)).join('\n').slice(0, 4000);
+}
+
+export function linkedinSubmitOutcome(model) {
+  if (!model) return { kind: 'waiting', reason: 'LinkedIn did not confirm the application in time.', text: '' };
+  const evidence = submitEvidence(model);
+  if (model.sensitiveInputs > 0 || model.challenge) {
+    const check = pageNotice(model);
+    return { kind: check.kind, record: check.record, reason: check.reason, text: evidence };
+  }
+  const notice = pageNotice(model, { allowDiscardPrompt: false });
+  if (notice && notice.kind !== 'notice') {
+    return { kind: notice.kind, record: notice.record, reason: notice.reason, text: evidence };
+  }
+  const dialog = model.dialog;
+  const reviewOpen = Boolean(dialog && (dialog.final || dialog.review));
+  const errors = dialog?.errors?.length ?? 0;
+  const texts = [
+    dialog ? `${dialog.heading} ${dialog.text}` : '',
+    ...(model.otherDialogs ?? []).map((other) => `${other.heading ?? ''} ${other.text ?? ''}`),
+    ...(model.toasts ?? []),
+  ].map((item) => cleanText(item));
+  const failed = [...texts, ...(model.alerts ?? [])].some((item) => NOT_SENT_TEXT.test(item));
+  if (!reviewOpen && errors === 0 && !failed) {
+    const hit = texts.find((item) => CONFIRM_TEXT.test(item));
+    if (hit) return { kind: 'confirmed', reason: null, text: hit.slice(0, 500) };
+    if (model.applied) return { kind: 'confirmed', reason: null, text: cleanText(model.topText ?? '').slice(0, 500) || 'LinkedIn shows the job as applied.' };
+  }
+  if (errors > 0 || notice || failed) {
+    return { kind: 'unclear', reason: 'LinkedIn showed a message cv-apply does not recognise after the Submit application click.', text: evidence };
+  }
+  return { kind: 'waiting', reason: 'LinkedIn did not confirm the application in time.', text: evidence };
 }
