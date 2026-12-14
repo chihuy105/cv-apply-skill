@@ -125,16 +125,18 @@ For each profile, ask the user to open LinkedIn Jobs in their own everyday brows
 Run it through `<cv-apply> profile from-url <<'SEARCH_URL'` / `<url>` / `SEARCH_URL` as a quoted heredoc, like the profile upsert command below.
 Use `keywords`, `location`, `workTypes`, `seniority` and `postedWithin` from the JSON output as the starting answers and ask the user to confirm them.
 Tell the user which filters in `ignored` cv-apply does not keep.
-For every further location, ask for one more pasted search URL for that place and take only its `location`.
-When `location.name` is null, ask for the place name as LinkedIn shows it in the search's Location filter; the run checks it against that filter.
-When `location.geoId` is null, including when typed by hand or no URL is available, save the location without one and say LinkedIn may ignore it; a run then reports it with `locationShown` instead of saving wrong-place jobs.
+For every further location, ask for one more pasted search URL for that place.
+Send each location to `profile upsert` as `{"searchUrl": "<the URL the user pasted for that place>"}`, adding `"name"` only when `location.name` is null: then ask for the place name as LinkedIn shows it in the search's Location filter, because the run checks it against that filter.
+cv-apply takes LinkedIn's location id (geoId) from that URL; never type a geoId yourself, from memory or from an example, because LinkedIn searches another place for an id it does not take, and `profile upsert` refuses a geoId that no URL gave.
+When `location.geoId` is null, or the user has no URL for a place, save it by name alone (`{"name": "<place>"}`) and say LinkedIn may ignore it; a run then reports it with `locationShown` instead of saving wrong-place jobs.
+For a worldwide or remote-anywhere search, ask the user to run that search on LinkedIn themselves and paste its URL like any other place; whether LinkedIn honours it shows on the first run (on 2026-12-14 LinkedIn ignored the Worldwide id 92000000 and searched England), and when it does not, offer the countries they want plus the remote work type instead.
 The user never needs to sign in anywhere for this.
 For each profile confirm, one at a time:
 
 - name: the category, for example "Mobile" (up to 60 characters)
 - description: one line on the roles it targets, for example "Senior Flutter and iOS roles in product companies" (up to 500 characters)
 - keywords: job titles or skills to search for, 1 to 10 (for the own-CV profile, keep only keywords for areas the CV supports)
-- locations: 1 to 10 places, each a name and, from a pasted URL, LinkedIn's location id (geoId)
+- locations: 1 to 10 places, each from a pasted LinkedIn search URL (`searchUrl`) or a name alone
 - work types: any of onsite, hybrid, remote (none means any)
 - seniority: any of internship, entry, associate, mid-senior, director, executive (none means any)
 - posted within: day, week (default) or month
@@ -148,7 +150,7 @@ You may suggest keywords from the CV's headline and skills (read with `get_cv`, 
 Always serialize the JSON as **one single physical line** (escaping any line breaks as `\n`) inside a quoted heredoc so quotes, `$` and untrusted text stay literal and cannot end the heredoc early:
 
     <cv-apply> profile upsert <<'PROFILE_JSON'
-    {"name": "Mobile", "description": "Senior Flutter and iOS roles", "cvId": "<id from list_cvs>", "cvTitle": "<title from list_cvs>", "basedOnCvId": null, "yearsOfExperience": 6, "tags": ["flutter", "dart", "ios", "mobile"], "search": {"keywords": ["Flutter", "iOS"], "locations": [{"name": "Vietnam", "geoId": "104195383"}], "workTypes": ["remote"], "seniority": ["mid-senior"], "postedWithin": "week", "minSalary": {"amount": 3000, "currency": "USD", "period": "month"}}}
+    {"name": "Mobile", "description": "Senior Flutter and iOS roles", "cvId": "<id from list_cvs>", "cvTitle": "<title from list_cvs>", "basedOnCvId": null, "yearsOfExperience": 6, "tags": ["flutter", "dart", "ios", "mobile"], "search": {"keywords": ["Flutter", "iOS"], "locations": [{"searchUrl": "<the LinkedIn search URL the user pasted for this place>"}], "workTypes": ["remote"], "seniority": ["mid-senior"], "postedWithin": "week", "minSalary": {"amount": 3000, "currency": "USD", "period": "month"}}}
     PROFILE_JSON
 
 For a local PDF CV use the `cvId` and `cvTitle` that `cv local add` printed, leave `basedOnCvId` and `review` out, and always send `tags`; cv-apply then uses that PDF as the profile's CV file, so step 10 needs no choice for it.

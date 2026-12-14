@@ -333,7 +333,7 @@ function readTargets({ summary, found, selected, targets, reads }) {
     const jobsPage = onJobsPage(read.url);
     const parsed = jobsPage ? cardsFromRead(read) : { cards: [], incomplete: [], emptyMarker: false, locationFilter: null };
     const page = jobsPage ? { emptyMarker: parsed.emptyMarker, locationFilter: parsed.locationFilter } : null;
-    if (recordPage({ search, location: target.location, profileId: target.profileId, parsed, page, found })) finished.add(key);
+    if (recordPage({ search, location: target.location, profileId: target.profileId, parsed, page, found, finalUrl: read.url })) finished.add(key);
   }
   return linkedInResult(summary);
 }

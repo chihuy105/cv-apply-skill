@@ -179,15 +179,47 @@ test('upsertProfile deduplicates keywords case-insensitively and stores minSalar
   assert.deepEqual(profile.search.minSalary, { amount: 3000, currency: 'USD', period: 'month' });
 });
 
-test('upsertProfile accepts location geoIds and deduplicates names case-insensitively', () => {
+const VIETNAM_URL = 'https://www.linkedin.com/jobs/search/?keywords=Flutter&geoId=104195383&location=Vietnam';
+
+test('upsertProfile takes a location id from a LinkedIn search URL and deduplicates names case-insensitively', () => {
   const doc = defaultDocument('profiles');
   const profile = upsertProfile(doc, validProfile({
-    search: {
-      ...validProfile().search,
-      locations: [{ name: 'Vietnam', geoId: 104195383 }, { name: 'vIeTnAm', geoId: '9' }],
-    },
+    search: { ...validProfile().search, locations: [{ searchUrl: VIETNAM_URL }, { name: 'vIeTnAm', searchUrl: VIETNAM_URL }] },
   }));
   assert.deepEqual(profile.search.locations, [{ name: 'Vietnam', geoId: '104195383' }]);
+});
+
+test('upsertProfile refuses a location id that no LinkedIn search URL gave', () => {
+  assert.throws(
+    () => upsertProfile(defaultDocument('profiles'), validProfile({ search: { ...validProfile().search, locations: [{ name: 'Worldwide', geoId: '92000000' }] } })),
+    (err) => err instanceof UserError && /did not come from LinkedIn/.test(err.message),
+  );
+});
+
+test('upsertProfile keeps a saved location id on edits and on a new profile that copies it', () => {
+  const doc = defaultDocument('profiles');
+  const first = upsertProfile(doc, validProfile({ search: { ...validProfile().search, locations: [{ searchUrl: VIETNAM_URL }] } }));
+  const edited = upsertProfile(doc, validProfile({ id: first.id, search: { ...validProfile().search, locations: first.search.locations } }));
+  assert.deepEqual(edited.search.locations, [{ name: 'Vietnam', geoId: '104195383' }]);
+  const copy = upsertProfile(doc, validProfile({ name: 'Backend', cvId: 'cv_2', cvTitle: 'Backend CV', search: { ...validProfile().search, locations: [{ name: 'vietnam', geoId: '104195383' }] } }));
+  assert.deepEqual(copy.search.locations, [{ name: 'vietnam', geoId: '104195383' }]);
+});
+
+test('upsertProfile refuses a search URL with no location id, a mismatched name or a different geoId', () => {
+  const invalid = [
+    [{ searchUrl: 'https://www.linkedin.com/jobs/search/?keywords=Flutter&location=Vietnam' }],
+    [{ name: 'Worldwide', searchUrl: VIETNAM_URL }],
+    [{ searchUrl: VIETNAM_URL, geoId: '92000000' }],
+    [{ searchUrl: 'https://www.linkedin.com/jobs/search/?keywords=Flutter&geoId=104195383' }],
+    [{ searchUrl: 'https://example.com/jobs/search/?geoId=104195383&location=Vietnam' }],
+  ];
+  for (const locations of invalid) {
+    assert.throws(() => upsertProfile(defaultDocument('profiles'), validProfile({ search: { ...validProfile().search, locations } })), UserError);
+  }
+  const named = upsertProfile(defaultDocument('profiles'), validProfile({
+    search: { ...validProfile().search, locations: [{ name: 'Vietnam', searchUrl: 'https://www.linkedin.com/jobs/search/?keywords=Flutter&geoId=104195383' }] },
+  }));
+  assert.deepEqual(named.search.locations, [{ name: 'Vietnam', geoId: '104195383' }]);
 });
 
 test('upsertProfile rejects invalid location geoIds, missing names and more than 10 places', () => {

@@ -327,6 +327,8 @@ function outcomeSentence(summary) {
       return `Outcome: stopped (${summary.stop.state}). ${summary.stop.reason} Jobs read before the stop${others} were saved.`;
     case 'layout-unrecognised':
       return 'Outcome: some result pages could not be used: either no job cards cv-apply could read, or the site searched something other than what was asked. The skill may need an update for a site change. Jobs from the other pages were saved.';
+    case 'location-ignored':
+      return 'Outcome: LinkedIn searched a different place than the profile asked for, so no jobs from those searches were saved; the profile sections below name each place. Jobs from the other pages were saved.';
     default:
       return `Outcome: failed. ${summary.error} Jobs read before the failure${others} were saved.`;
   }
@@ -414,7 +416,7 @@ export function formatRunMarkdown(summary) {
     const unrecognised = profile.searches.filter((search) => !search.recognised && !search.locationShown);
     if (unrecognised.length > 0) lines.push(`Not recognised: ${unrecognised.map((search) => `${search.location} page ${search.page + 1}`).join(', ')}.`);
     const misplaced = profile.searches.filter((search) => search.locationShown);
-    if (misplaced.length > 0) lines.push(`Location ignored by LinkedIn: ${misplaced.map((search) => `${search.location} page ${search.page + 1} showed ${search.locationShown}`).join(', ')}; jobs from those pages were not saved.`);
+    if (misplaced.length > 0) lines.push(`Location ignored by LinkedIn: ${misplaced.map((search) => `${search.location} page ${search.page + 1} showed ${search.locationShown}`).join(', ')}; jobs from those pages were not saved. Set the location again from a LinkedIn search URL for the place (setup step 3).`);
     lines.push('');
   }
   const closed = summary.totals.closed;
