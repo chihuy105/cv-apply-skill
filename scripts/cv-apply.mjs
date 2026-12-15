@@ -11,10 +11,12 @@ import {
   applicantOf,
   buildStatus,
   disableApply,
+  disableAutopilot,
   disableSource,
   disableUnattended,
   disableUnattendedAiAnswers,
   enableApply,
+  enableAutopilot,
   enableSource,
   enableUnattended,
   enableUnattendedAiAnswers,
@@ -55,6 +57,7 @@ import { openSignInLink, parseSignInLink } from './lib/sign-in-link.mjs';
 import { addLocalCv, listLocalCvs, readLocalCv, removeLocalCv, showLocalCv } from './lib/local-cv.mjs';
 import { planCvDeletion, recordDeletedCvs } from './lib/cv-delete.mjs';
 import { checkCvForSampleContent } from './lib/sample-content.mjs';
+import { checkReachable, preflightAutopilot, reportAutopilot, shortlistAutopilot } from './lib/autopilot.mjs';
 
 const USAGE = `Usage: cv-apply <command>
   init
@@ -100,6 +103,11 @@ const USAGE = `Usage: cv-apply <command>
   apply unattended retry <jobId>      (lets unattended sending try a job it stopped on again)
   apply unattended ai-answers on --accept-risk  (lets unattended sending send free-text answers the AI wrote; unattended sending must be on)
   apply unattended ai-answers off
+  autopilot preflight [--browser chrome|agent-browser] [--network]  (read-only: what stops hands-off applying; prints ready, blockers, warnings and info)
+  autopilot on --accept-risk  (runs the preflight, then turns on autopilot and unattended sending; only after the user read the notice and said yes)
+  autopilot off               (turns off autopilot and unattended sending)
+  autopilot shortlist [--max <n>] [--profile <id>]...  (autopilot only: decides CVs for new jobs and shortlists the matching ones; sends nothing)
+  autopilot report [--since <ISO timestamp>]  (read-only: what was sent, what waits for the user, today's cap; default last 24 hours)
   applicant show
   applicant set [--confirmed]  (applicant details as JSON on stdin; saved only with --confirmed)
   question list [--job <jobId>]
@@ -168,6 +176,39 @@ function hasEntries(path) {
   return existsSync(path) && readdirSync(path).length > 0;
 }
 
+function cliStatus(home, browser) {
+  const config = readDocument(home, 'config');
+  const profiles = readDocument(home, 'profiles');
+  return buildStatus({
+    home,
+    config,
+    profiles,
+    agentBrowserVersion: agentBrowserVersion(),
+    browserProfileExists: hasEntries(join(home, config.browser.profileDir)),
+    fileExists: (relative) => existsSync(join(home, relative)),
+    browser,
+    pending: readOptionalDocument(home, 'pending'),
+    applications: readOptionalDocument(home, 'applications'),
+    applyLock: readApplyLock(home),
+    generatedPdf: (cvId) => readGeneratedPdf(home, cvId),
+    localCv: (cvId) => readLocalCv(home, cvId),
+  });
+}
+
+async function cliPreflight(home, { browser, network }) {
+  if (!BROWSER_PATHS.includes(browser)) throw new UserError('--browser must be chrome or agent-browser.');
+  if (!existsSync(join(home, FILES.config))) {
+    return { ready: false, blockers: [{ id: 'setup', reason: `cv-apply has no data folder at ${home} yet.`, fix: 'Run init, then finish onboarding.' }], warnings: [], info: [] };
+  }
+  const reach = network ? { linkedin: await checkReachable('www.linkedin.com') } : null;
+  return preflightAutopilot({
+    status: cliStatus(home, browser),
+    standard: listStandardAnswers(home),
+    network: reach,
+    profiles: readDocument(home, 'profiles'),
+  });
+}
+
 function usage() {
   return new UserError(USAGE);
 }
@@ -204,6 +245,9 @@ async function run(argv) {
       bind: { type: 'boolean' },
       'max-writes': { type: 'string' },
       search: { type: 'string' },
+      since: { type: 'string' },
+      max: { type: 'string' },
+      network: { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
   });
@@ -226,25 +270,7 @@ async function run(argv) {
         print({ home, initialized: false, configured: false, missing: ['init'] });
         return 0;
       }
-      const config = readDocument(home, 'config');
-      const profiles = readDocument(home, 'profiles');
-      print({
-        initialized: true,
-        ...buildStatus({
-          home,
-          config,
-          profiles,
-          agentBrowserVersion: agentBrowserVersion(),
-          browserProfileExists: hasEntries(join(home, config.browser.profileDir)),
-          fileExists: (relative) => existsSync(join(home, relative)),
-          browser,
-          pending: readOptionalDocument(home, 'pending'),
-          applications: readOptionalDocument(home, 'applications'),
-          applyLock: readApplyLock(home),
-          generatedPdf: (cvId) => readGeneratedPdf(home, cvId),
-          localCv: (cvId) => readLocalCv(home, cvId),
-        }),
-      });
+      print({ initialized: true, ...cliStatus(home, browser) });
       return 0;
     }
     case 'connector':
@@ -496,6 +522,36 @@ async function run(argv) {
         return 0;
       }
       throw usage();
+    case 'autopilot': {
+      if (sub === 'preflight' && rest.length === 0) {
+        print(await cliPreflight(home, { browser: values.browser ?? 'chrome', network: values.network === true }));
+        return 0;
+      }
+      if (sub === 'on' && rest.length === 0) {
+        if (values['accept-risk'] !== true) {
+          enableAutopilot(readDocument(home, 'config'), false);
+        }
+        const preflight = await cliPreflight(home, { browser: values.browser ?? 'chrome', network: false });
+        if (!preflight.ready) {
+          throw new UserError(`Autopilot cannot start yet: ${preflight.blockers.map((blocker) => `${blocker.reason} ${blocker.fix}`).join(' ')}`);
+        }
+        print({ ...updateDocument(home, 'config', (config) => enableAutopilot(config, true)), warnings: preflight.warnings });
+        return 0;
+      }
+      if (sub === 'off' && rest.length === 0) {
+        print(updateDocument(home, 'config', (config) => disableAutopilot(config)));
+        return 0;
+      }
+      if (sub === 'shortlist' && rest.length === 0) {
+        print(shortlistAutopilot(home, { max: values.max ?? null, profileIds: values.profile ?? [] }));
+        return 0;
+      }
+      if (sub === 'report' && rest.length === 0) {
+        print(reportAutopilot(home, { since: values.since ?? null }));
+        return 0;
+      }
+      throw usage();
+    }
     case 'question':
       if (sub === 'list' && rest.length === 0) {
         print(listQuestions(home, { jobId: values.job ?? null }));

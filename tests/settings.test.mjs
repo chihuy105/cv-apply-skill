@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
+  AUTOPILOT_NOTICE,
   COMPANY_APPLY_NOTICE,
   EXPERIENCE_LEVELS,
   MIN_AGENT_BROWSER,
@@ -17,11 +18,14 @@ import {
   buildStatus,
   companyKey,
   compareVersions,
+  applySettings,
   disableApply,
+  disableAutopilot,
   disableSource,
   disableUnattended,
   disableUnattendedAiAnswers,
   enableApply,
+  enableAutopilot,
   enableSource,
   enableUnattended,
   enableUnattendedAiAnswers,
@@ -1023,4 +1027,75 @@ test('linkedinApplyWarning names automation risks and limits, and enableApply th
     () => enableApply(config, 'linkedin', false),
     (err) => err instanceof UserError && err.message.includes(warning),
   );
+});
+
+test('applySettings keeps autopilot, drops a malformed one and fills the default', () => {
+  const config = defaultDocument('config');
+  assert.equal(applySettings(config).autopilot, null);
+  config.apply = { autopilot: { enabledAt: '2026-12-01T10:00:00.000Z' }, unknownKey: true };
+  assert.deepEqual(applySettings(config).autopilot, { enabledAt: '2026-12-01T10:00:00.000Z', riskAcceptedAt: '2026-12-01T10:00:00.000Z' });
+  assert.equal(Object.hasOwn(config.apply, 'unknownKey'), false);
+  config.apply = { autopilot: { enabledAt: '2026-12-01T10:00:00.000Z', riskAcceptedAt: '2026-12-01T09:00:00.000Z' } };
+  assert.deepEqual(applySettings(config).autopilot, { enabledAt: '2026-12-01T10:00:00.000Z', riskAcceptedAt: '2026-12-01T09:00:00.000Z' });
+  for (const bad of [true, 'on', [], { riskAcceptedAt: '2026-12-01T10:00:00.000Z' }, { enabledAt: 5 }]) {
+    config.apply = { autopilot: bad };
+    assert.equal(applySettings(config).autopilot, null);
+  }
+});
+
+test('enableAutopilot needs accept-risk, turns unattended sending on and keeps AI answers', () => {
+  const config = defaultDocument('config');
+  const t1 = '2026-12-01T10:00:00.000Z';
+  const t2 = '2026-12-01T11:00:00.000Z';
+  assert.throws(
+    () => enableAutopilot(config, false, t1),
+    (err) => err instanceof UserError && err.message.startsWith(AUTOPILOT_NOTICE) && err.message.includes('--accept-risk') && err.message.includes('cannot recall'),
+  );
+  assert.throws(() => enableAutopilot(config, undefined, t1), UserError);
+  assert.equal(config.apply.autopilot, null);
+  assert.equal(config.apply.unattended, null);
+  config.autoSubmit.dailyCap = 4;
+  const on = enableAutopilot(config, true, t1);
+  assert.deepEqual(on, { autopilot: true, enabledAt: t1, unattended: true, aiAnswers: false, notice: AUTOPILOT_NOTICE, cap: { dailyCap: 4, effectiveCap: 4, ceiling: 10, ceilingApplied: false } });
+  assert.deepEqual(config.apply.autopilot, { enabledAt: t1, riskAcceptedAt: t1 });
+  assert.deepEqual(config.apply.unattended, { enabledAt: t1, riskAcceptedAt: t1, aiAnswers: null });
+  enableUnattendedAiAnswers(config, true, t1);
+  assert.equal(enableAutopilot(config, true, t2).aiAnswers, true);
+  assert.deepEqual(config.apply.unattended.aiAnswers, { enabledAt: t1, riskAcceptedAt: t1 });
+  enableApply(config, 'greenhouse', false, t2);
+  disableApply(config, 'lever');
+  assert.deepEqual(config.apply.autopilot, { enabledAt: t2, riskAcceptedAt: t2 });
+});
+
+test('disableAutopilot and disableUnattended both clear autopilot and unattended sending', () => {
+  const config = defaultDocument('config');
+  const t1 = '2026-12-01T10:00:00.000Z';
+  assert.deepEqual(disableAutopilot(config), { autopilot: false, wasOn: false, unattendedWasOn: false });
+  enableAutopilot(config, true, t1);
+  enableUnattendedAiAnswers(config, true, t1);
+  assert.deepEqual(disableAutopilot(config), { autopilot: false, wasOn: true, unattendedWasOn: true });
+  assert.equal(config.apply.autopilot, null);
+  assert.equal(config.apply.unattended, null);
+
+  enableAutopilot(config, true, t1);
+  assert.deepEqual(disableUnattended(config), { unattended: false, wasOn: true, aiAnswersWasOn: false });
+  assert.equal(config.apply.autopilot, null);
+  assert.equal(config.apply.unattended, null);
+
+  enableUnattended(config, true, t1);
+  assert.equal(config.apply.autopilot, null);
+  disableAutopilot(config);
+  assert.equal(config.apply.unattended, null);
+});
+
+test('buildStatus reports autopilot next to unattended sending, and only while both are on', () => {
+  const config = defaultDocument('config');
+  const base = { home: '/tmp/cv-apply-home', profiles: defaultDocument('profiles'), agentBrowserVersion: null, browserProfileExists: false, fileExists: () => false, now: '2026-12-01T10:00:00.000Z', timeZone: 'UTC' };
+  assert.deepEqual(buildStatus({ ...base, config }).apply.autopilot, { on: false, enabledAt: null, riskAcceptedAt: null });
+  enableAutopilot(config, true, '2026-12-01T09:00:00.000Z');
+  const on = buildStatus({ ...base, config }).apply;
+  assert.deepEqual(on.autopilot, { on: true, enabledAt: '2026-12-01T09:00:00.000Z', riskAcceptedAt: '2026-12-01T09:00:00.000Z' });
+  assert.equal(on.unattended.on, true);
+  config.apply.unattended = null;
+  assert.equal(buildStatus({ ...base, config }).apply.autopilot.on, false);
 });

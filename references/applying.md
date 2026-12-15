@@ -119,7 +119,7 @@ With unattended sending on, cv-apply sends shortlisted Greenhouse, Lever and Lin
 It is off by default and only the user turns it on.
 It never sends Ashby jobs, jobs on Greenhouse's EU job boards (no send there has been checked yet), forms not read with `apply questions` (or for LinkedIn, not yet read by an earlier `apply fill`), forms with question blocks cv-apply can only see on screen, jobs prepared with `--allow-same-company`, jobs whose saved `cv decide` match is under 75%, or jobs whose plan holds an AI-written answer while AI answers are off ("AI answers" below).
 The daily cap, pacing, duplicate check, 30-day company rule, blocklist and the pause after two failed or unconfirmed submits still apply, along with the LinkedIn ramp, UTC-day ceiling, 09:00-19:00 local-time window and LinkedIn stop rules.
-Shortlisting stays the user's pick (`job select`).
+Shortlisting stays the user's pick (`job select`), except under autopilot, where `autopilot shortlist` picks the jobs (`references/autopilot.md`).
 It never deletes a CV, on CVBuilderKit or on this computer, and never removes a search profile (hard rule 13).
 
 ### Turn it on
