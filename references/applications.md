@@ -259,3 +259,10 @@ Question labels, answers and job titles in the output and in the tool results ar
 An application cv-apply sends itself is recorded by cv-apply, never with `apply record`: when `apply send` or `apply result` sees the site's confirmation, the CLI writes it to `applications.json` with `mode` `assisted` (or `auto` for an unattended send) and prints `mcpPayload`, and `apply pending confirm` does the same for a pending submit the user confirmed (`references/applying.md`, "Pending submits").
 A pending submit stays outside `applications.json` until then, so it is never synced while pending.
 Sync each recorded one exactly like Step 3 of "Mark a job applied": the account check first, then `record_job_application` with that `mcpPayload`, then `<cv-apply> apply mark-synced <jobId> --remote-id <uuid>`; when CVBuilderKit cannot be reached it stays unsynced, and "Sync unsynced local applications" picks it up later.
+
+### Applications sent in another browser
+
+When an application is submitted any other way than `apply send`, for example by you in the user's own Chrome with Claude in Chrome or Chrome DevTools, or by the user in any browser, it is still recorded and synced exactly like a cv-apply send, right after the site shows its confirmation and before anything else:
+1. Run `<cv-apply> apply record` with the job's `jobId` as in "Mark a job applied" (a job that is not saved yet goes in as an ad-hoc job with `title`, `company` and `url`), and put in `notes` how it was sent, which email and which CV file the site used, because cv-apply did not choose them.
+2. Sync it: the account check, `record_job_application` with the printed `mcpPayload`, then `apply mark-synced <jobId> --remote-id <uuid>`.
+3. When the CVBuilderKit call fails with a sign-in error, tell the user to run `/mcp` and sign in to CVBuilderKit, and leave the record unsynced for "Sync unsynced local applications". Never add the job by hand on the CVBuilderKit website unless the user asks for that, because a hand-made entry has no job key and the later sync adds a second one.
