@@ -81,7 +81,7 @@ export function preflightAutopilot({ status, standard, network = null, profiles 
   }
 
   if (!status.connector || !status.connector.verifiedAt) {
-    warnings.push(entry('connector', 'The CVBuilderKit connection was never verified. Sending still works; syncing the applications to CVBuilderKit waits until it is.', 'Run /mcp to sign in to CVBuilderKit, then connector record --cv-count <n>.'));
+    blockers.push(entry('connector', 'The CVBuilderKit connector is not signed in. cv-apply records every application on the CVBuilderKit dashboard through that connector only, never by using a browser on the website.', 'Ask the user to sign in to CVBuilderKit (the connector sign-in in setup step 1, or /mcp), call list_cvs, then run connector record --cv-count <n>.'));
   }
   const missingTopics = Array.isArray(standard?.missing) ? standard.missing : [];
   if (missingTopics.length > 0) {

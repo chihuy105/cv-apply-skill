@@ -178,9 +178,11 @@ test('preflight blockers each carry id, reason and fix', () => {
   assert.doesNotMatch(setup.reason, /connector/);
 });
 
-test('preflight does not count the connector, or items with their own blocker, as setup', () => {
-  const result = preflightAutopilot({ status: okStatus({ missing: ['connector'] }), standard: STANDARD_OK });
-  assert.equal(result.ready, true);
+test('preflight blocks on an unverified connector with its own blocker, not as setup', () => {
+  const result = preflightAutopilot({ status: okStatus({ missing: ['connector'], connector: { verifiedAt: null, cvCount: null } }), standard: STANDARD_OK });
+  assert.equal(result.ready, false);
+  assert.deepEqual(ids(result.blockers), ['connector']);
+  assert.match(result.blockers[0].reason, /never by using a browser/);
   assert.deepEqual(ids(result.warnings), []);
   const profiles = preflightAutopilot({ status: okStatus({ missing: ['search-profiles'], profiles: [] }), standard: STANDARD_OK });
   assert.deepEqual(ids(profiles.blockers), ['profiles']);
@@ -206,15 +208,15 @@ test('preflight LinkedIn blocker covers sign-in, risk acceptance and a LinkedIn 
   assert.equal(offSource.blockers.some((item) => item.id === 'linkedin'), false);
 });
 
-test('preflight warnings never block: connector, standard answers, work types and LinkedIn network', () => {
+test('preflight warnings never block: standard answers, work types and LinkedIn network', () => {
   const result = preflightAutopilot({
-    status: okStatus({ connector: { verifiedAt: null, cvCount: null } }),
+    status: okStatus(),
     standard: { missing: ['salary', 'notice'] },
     profiles: { profiles: [{ id: 'backend', search: { workTypes: [] } }, { id: 'ops', search: { workTypes: ['remote'] } }, { id: 'data', search: {} }] },
     network: { linkedin: { host: 'www.linkedin.com', reachable: false, ms: 8000, reason: 'timed out after 8s' } },
   });
   assert.equal(result.ready, true);
-  assert.deepEqual(ids(result.warnings), ['connector', 'standard-answers', 'worktype', 'worktype', 'linkedin-network']);
+  assert.deepEqual(ids(result.warnings), ['standard-answers', 'worktype', 'worktype', 'linkedin-network']);
   assert.match(result.warnings.find((item) => item.id === 'standard-answers').reason, /salary, notice/);
   const worktypes = result.warnings.filter((item) => item.id === 'worktype');
   assert.match(worktypes[0].reason, /backend/);
@@ -241,8 +243,8 @@ test('preflight works on a real buildStatus on the Claude in Chrome path', () =>
   const profiles = defaultDocument('profiles');
   const status = buildStatus({ home: '/tmp/cv-apply-autopilot', config, profiles, agentBrowserVersion: '0.40.0', browserProfileExists: false, fileExists: () => true, browser: 'chrome', now: NOW, timeZone: TZ });
   const result = preflightAutopilot({ status, standard: { missing: [] }, profiles });
-  assert.deepEqual(ids(result.blockers), ['applicant', 'cap', 'apply-source', 'profiles']);
-  assert.deepEqual(ids(result.warnings), ['connector']);
+  assert.deepEqual(ids(result.blockers), ['applicant', 'cap', 'apply-source', 'profiles', 'connector']);
+  assert.deepEqual(ids(result.warnings), []);
 });
 
 function fakeConnect(behaviour) {
