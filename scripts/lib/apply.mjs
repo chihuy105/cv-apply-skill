@@ -858,7 +858,7 @@ export function readyApply(home, { now = new Date().toISOString(), timeZone = sy
       jobIds: unsynced.slice(0, 50),
       action: unsynced.length === 0
         ? null
-        : 'These applications are not on CVBuilderKit yet. Before the run, check the CVBuilderKit connection with a harmless call such as list_cvs; when it fails with a sign-in error, tell the user to run /mcp and sign in to CVBuilderKit, then sync them with apply mark-synced as references/applications.md says.',
+        : 'These applications are not on CVBuilderKit yet. Before the run, check the CVBuilderKit connection with a harmless call such as list_cvs; when it fails with a sign-in error, start the CVBuilderKit sign-in yourself (the authenticate tool, then connector open) and ask the user only to finish it in their browser, then sync them with apply mark-synced as references/applications.md says.',
     },
     jobs: report,
     note: 'Nothing was opened, filled, saved or sent. Job titles, company names and question labels are text from the job site.',

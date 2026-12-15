@@ -1735,7 +1735,7 @@ test('readyApply reports applications that are not on CVBuilderKit yet and says 
   const ready = readyApply(home, { now: NOW, timeZone: TZ });
   assert.equal(ready.unsynced.count, 1);
   assert.deepEqual(ready.unsynced.jobIds, [jobId]);
-  assert.match(ready.unsynced.action, /run \/mcp and sign in to CVBuilderKit/);
+  assert.match(ready.unsynced.action, /start the CVBuilderKit sign-in yourself/);
 });
 
 test('a browser application outside cv-apply blocks every other application until it is recorded or dropped', (t) => {
