@@ -107,6 +107,11 @@ export function parseJobPage(html, jobId) {
   return { jobShown, description: description.text, easyApply, applyUrl };
 }
 
+function acceptsWorkType(profile, workType) {
+  const wanted = Array.isArray(profile.search.workTypes) ? profile.search.workTypes : [];
+  return workType === null || wanted.length === 0 || wanted.includes(workType);
+}
+
 export function pickDetailJobs(candidates, { profiles, blocklist = [], limit }) {
   if (!Number.isInteger(limit) || limit < 0) return { jobs: [], deferred: 0 };
   const blocked = new Set(blocklist.map(normalizeCompanyName));
@@ -114,7 +119,7 @@ export function pickDetailJobs(candidates, { profiles, blocklist = [], limit }) 
   const eligible = candidates
     .filter((job) => JOB_ID.test(String(job.sourceId ?? '')))
     .filter((job) => !(job.normalizedCompany && blocked.has(job.normalizedCompany)))
-    .filter((job) => profiles.some((profile) => (job.profileIds ?? []).includes(profile.id) && profile.search.keywords.some((keyword) => titleMatches(job.title, keyword))))
+    .filter((job) => profiles.some((profile) => (job.profileIds ?? []).includes(profile.id) && profile.search.keywords.some((keyword) => titleMatches(job.title, keyword)) && acceptsWorkType(profile, job.workType ?? null)))
     .sort((a, b) => {
       const fa = text(a.descriptionFailedAt);
       const fb = text(b.descriptionFailedAt);
@@ -135,6 +140,7 @@ export function detailCandidates(jobs) {
       id: job.id,
       sourceId: job.sourceId,
       title: job.title,
+      workType: job.workType ?? null,
       normalizedCompany: job.normalizedCompany ?? null,
       postedAt: job.postedAt ?? null,
       firstSeenAt: job.firstSeenAt ?? null,

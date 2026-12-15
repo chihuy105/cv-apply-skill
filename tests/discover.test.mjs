@@ -1181,6 +1181,49 @@ test('discover reports location-ignored when every LinkedIn search was misplaced
   assert.equal(markdown.includes('LinkedIn searched a different place than asked'), true);
 });
 
+test('discover notes work type and seniority filters LinkedIn dropped, keeps the outcome and saves the jobs', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  const { factory } = makeFakeBrowser({
+    pagesByLocation: {
+      Singapore: (openedUrl) => {
+        const redirected = new URL(openedUrl);
+        redirected.pathname = '/jobs/search-results/';
+        redirected.searchParams.delete('f_WT');
+        redirected.searchParams.delete('f_E');
+        return { url: redirected.toString() };
+      },
+    },
+  });
+
+  const { summary, exitCode } = await discover({
+    home,
+    agentBrowserVersion: MIN_AGENT_BROWSER,
+    browserFactory: factory,
+    sleep: async () => {},
+    random: () => 0.5,
+    clock: () => new Date(FIXED_TIME),
+  });
+
+  assert.equal(exitCode, 0);
+  assert.equal(summary.outcome, 'completed');
+  assert.equal(summary.totals.filtersDropped, 1);
+  assert.equal(summary.totals.unrecognisedPages, 0);
+  const remote = summary.profiles[0].searches.find((search) => search.location === 'Remote');
+  assert.deepEqual(remote.filtersDropped, []);
+  const singapore = summary.profiles[0].searches.find((search) => search.location === 'Singapore');
+  assert.deepEqual(singapore.filtersDropped, ['workType', 'seniority']);
+  assert.ok(singapore.finalUrl.includes('/jobs/search-results/'));
+  assert.equal(singapore.recognised, true);
+  assert.ok(singapore.cards > 0);
+  const linkedin = summary.sources.find((entry) => entry.source === 'linkedin');
+  assert.equal(linkedin.status, 'ok');
+  assert.match(linkedin.reason, /LinkedIn ignored the work type and seniority filters the search profile asked for on Singapore page 1/);
+  const markdown = readFileSync(join(home, summary.files.markdown), 'utf8');
+  assert.ok(markdown.includes('Filters ignored by LinkedIn: Singapore page 1 dropped the work type and seniority filter'));
+  assert.equal(markdown.includes('Outcome: completed.'), true);
+  assert.ok(readDocument(home, 'jobs').jobs['linkedin:4100000001']);
+});
+
 test('discover reports layout-unrecognised when one search is misplaced and another has no readable cards', async (t) => {
   const home = setupHome(t, { withLeader: false });
   const { factory } = makeFakeBrowser({

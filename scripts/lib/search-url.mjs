@@ -99,3 +99,30 @@ export function parseSearchUrl(raw) {
     ignored,
   };
 }
+
+export const FILTER_WORDS = { workType: 'work type', seniority: 'seniority' };
+const DROPPABLE_FILTERS = [['f_WT', 'workType'], ['f_E', 'seniority']];
+
+function filterCodes(raw) {
+  return String(raw ?? '')
+    .split(',')
+    .map((code) => code.trim())
+    .filter(Boolean);
+}
+
+export function droppedFilters(requestedUrl, finalUrl) {
+  let requested;
+  let final;
+  try {
+    requested = new URL(requestedUrl).searchParams;
+    final = new URL(finalUrl).searchParams;
+  } catch {
+    return [];
+  }
+  return DROPPABLE_FILTERS.filter(([param]) => {
+    const asked = filterCodes(requested.get(param));
+    if (asked.length === 0) return false;
+    const kept = new Set(filterCodes(final.get(param)));
+    return asked.some((code) => !kept.has(code));
+  }).map(([, name]) => name);
+}

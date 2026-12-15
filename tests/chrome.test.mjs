@@ -246,7 +246,7 @@ test('ingestChromeRun saves jobs and writes the run summary', async (t) => {
   assert.equal(exitCode, 0);
   assert.equal(summary.outcome, 'completed');
   assert.equal(summary.options.browser, 'chrome');
-  assert.deepEqual(summary.totals, { pages: 2, found: 5, new: 4, seenAgain: 0, reposts: 0, blocked: 1, closed: 0, incomplete: 0, unrecognisedPages: 0, locationIgnored: 0 });
+  assert.deepEqual(summary.totals, { pages: 2, found: 5, new: 4, seenAgain: 0, reposts: 0, blocked: 1, closed: 0, incomplete: 0, unrecognisedPages: 0, locationIgnored: 0, filtersDropped: 0 });
   assert.equal(Object.keys(readDocument(home, 'jobs').jobs).length, 4);
   assert.equal(runFiles(home).length, 2);
   assert.deepEqual(summary.sources.map((entry) => [entry.source, entry.status, entry.complete]), [['linkedin', 'ok', true]]);

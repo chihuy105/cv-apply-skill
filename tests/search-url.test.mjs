@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { buildSearchUrl, buildSearchUrls, keywordQuery, parseSearchUrl } from '../scripts/lib/search-url.mjs';
+import { buildSearchUrl, buildSearchUrls, droppedFilters, keywordQuery, parseSearchUrl } from '../scripts/lib/search-url.mjs';
 import { UserError } from '../scripts/lib/store.mjs';
 
 test('buildSearchUrls expands locations and pages in order with expected parameters', () => {
@@ -178,4 +178,14 @@ test('buildSearchUrl omits empty workTypes and seniority and maps postedWithin c
 
 test('keywordQuery sanitizes quotes, collapses whitespace and drops blank keywords', () => {
   assert.equal(keywordQuery(['Senior "Flutter"', 'React   Native', '   ']), '"Senior Flutter" OR "React Native"');
+});
+
+test('droppedFilters names each requested work type or seniority filter the final address no longer carries', () => {
+  const asked = 'https://www.linkedin.com/jobs/search/?keywords=%22Flutter%22&location=Singapore&f_WT=2&f_E=4&sortBy=DD';
+  assert.deepEqual(droppedFilters(asked, asked), []);
+  assert.deepEqual(droppedFilters(asked, 'https://www.linkedin.com/jobs/search-results/?keywords=%22Flutter%22&location=Singapore'), ['workType', 'seniority']);
+  assert.deepEqual(droppedFilters(asked, 'https://www.linkedin.com/jobs/search-results/?keywords=%22Flutter%22&f_E=4'), ['workType']);
+  assert.deepEqual(droppedFilters(asked, 'https://www.linkedin.com/jobs/search-results/?f_WT=3%2C2&f_E=4'), []);
+  assert.deepEqual(droppedFilters('https://www.linkedin.com/jobs/search/?keywords=a', 'https://www.linkedin.com/jobs/search-results/'), []);
+  assert.deepEqual(droppedFilters(asked, null), []);
 });

@@ -96,7 +96,7 @@ export function preflightAutopilot({ status, standard, network = null, profiles 
     }
   }
   if (network && network.linkedin && network.linkedin.reachable === false) {
-    warnings.push(entry('linkedin-network', `${LINKEDIN_HOST} was not reachable from this network (${network.linkedin.reason ?? 'no reason given'}).`, "cv-apply's own browser cannot open LinkedIn from this network; LinkedIn Easy Apply jobs will fail until that works. Greenhouse and Lever jobs are unaffected."));
+    warnings.push(entry('linkedin-network', `This computer's direct connection check to ${LINKEDIN_HOST} failed (${network.linkedin.reason ?? 'no reason given'}).`, "cv-apply's own browser may still open LinkedIn; a discovery run shows whether it does. If it cannot, LinkedIn Easy Apply jobs fail until it can, while Greenhouse and Lever jobs are unaffected."));
   }
 
   const aiAnswers = apply.unattended && apply.unattended.aiAnswers && apply.unattended.aiAnswers.on === true;
