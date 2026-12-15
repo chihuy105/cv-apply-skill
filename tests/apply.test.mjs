@@ -1715,6 +1715,8 @@ test('readyApply lists every shortlisted job with its blockers and open question
   assert.equal(ready.jobs[0].jobId, jobId);
   assert.equal(ready.jobs[0].workType, 'remote');
   assert.equal(readFileSync(join(home, 'jobs.json'), 'utf8'), before);
+  assert.equal(ready.unsynced.count, 0);
+  assert.equal(ready.unsynced.action, null);
 
   updateDocument(home, 'jobs', (doc) => {
     doc.jobs[jobId].workType = 'onsite';
@@ -1724,4 +1726,13 @@ test('readyApply lists every shortlisted job with its blockers and open question
   assert.equal(blocked.jobs[0].ready, false);
   assert.deepEqual(blocked.blockedByGate.worktype, 1);
   assert.ok(blocked.jobs[0].blockers.some((b) => b.gate === 'worktype'));
+});
+
+test('readyApply reports applications that are not on CVBuilderKit yet and says how to fix it', (t) => {
+  const { home, jobId } = setupReadyHome(t);
+  recordApplication(home, { jobId, status: 'applied', appliedDate: '2026-12-01' }, { now: NOW, timeZone: TZ });
+  const ready = readyApply(home, { now: NOW, timeZone: TZ });
+  assert.equal(ready.unsynced.count, 1);
+  assert.deepEqual(ready.unsynced.jobIds, [jobId]);
+  assert.match(ready.unsynced.action, /run \/mcp and sign in to CVBuilderKit/);
 });

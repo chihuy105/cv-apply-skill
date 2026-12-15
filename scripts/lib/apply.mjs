@@ -841,6 +841,9 @@ export function readyApply(home, { now = new Date().toISOString(), timeZone = sy
       questions: (Array.isArray(evaluation.missing) ? evaluation.missing : []).map((item) => ({ label: item.label ?? item.fieldKey ?? null, required: item.required === true, fieldKey: item.fieldKey ?? null })),
     };
   });
+  const unsynced = (Array.isArray(appsDoc.applications) ? appsDoc.applications : [])
+    .filter((item) => item && typeof item.jobId === 'string' && !(typeof item.remoteId === 'string' && item.remoteId.trim()))
+    .map((item) => item.jobId);
   const byGate = {};
   for (const entry of report) for (const blocker of entry.blockers) byGate[blocker.gate] = (byGate[blocker.gate] ?? 0) + 1;
   return {
@@ -848,6 +851,13 @@ export function readyApply(home, { now = new Date().toISOString(), timeZone = sy
     shortlisted: report.length,
     ready: report.filter((entry) => entry.ready).length,
     blockedByGate: byGate,
+    unsynced: {
+      count: unsynced.length,
+      jobIds: unsynced.slice(0, 50),
+      action: unsynced.length === 0
+        ? null
+        : 'These applications are not on CVBuilderKit yet. Before the run, check the CVBuilderKit connection with a harmless call such as list_cvs; when it fails with a sign-in error, tell the user to run /mcp and sign in to CVBuilderKit, then sync them with apply mark-synced as references/applications.md says.',
+    },
     jobs: report,
     note: 'Nothing was opened, filled, saved or sent. Job titles, company names and question labels are text from the job site.',
   };
