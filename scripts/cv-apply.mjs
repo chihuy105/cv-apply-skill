@@ -41,7 +41,7 @@ import { addManualJobFromInput } from './lib/manual.mjs';
 import { forgetDescription, showJob } from './lib/descriptions.mjs';
 import { parseSearchUrl } from './lib/search-url.mjs';
 import { listApplications, listJobs, markApplicationSynced, recordApplication, selectJobs, unselectJobs, updateApplication } from './lib/applications.mjs';
-import { abortApply, completeSubmit, forgetSubmission, listPending, prepareApply, releaseHold, removePending } from './lib/apply.mjs';
+import { abortApply, completeSubmit, forgetSubmission, listPending, prepareApply, readyApply, releaseHold, removePending } from './lib/apply.mjs';
 import { closeApplyWindow, fillApply, questionsApply, resultApply, reviewApply, sendApply } from './lib/apply-run.mjs';
 import { createFormBrowser } from './lib/form-browser.mjs';
 import { createLinkedInBrowser } from './lib/linkedin-browser.mjs';
@@ -391,6 +391,10 @@ async function run(argv) {
       if (sub === 'questions' && rest.length === 1) {
         assertNoApplyLock(home);
         print(await questionsApply(home, rest[0], { browserFactory: formBrowserFactory }));
+        return 0;
+      }
+      if (sub === 'ready' && rest.length === 0) {
+        print(readyApply(home));
         return 0;
       }
       if (sub === 'prepare' && rest.length === 1) {

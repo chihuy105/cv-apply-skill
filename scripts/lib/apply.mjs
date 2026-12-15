@@ -551,6 +551,21 @@ function buildFields({ home, job, applicant, pdf }) {
   };
 }
 
+const WORK_TYPE_WORDS = { onsite: 'on-site', hybrid: 'hybrid', remote: 'remote' };
+
+export function workTypeMismatch(job, profile) {
+  const wanted = Array.isArray(profile?.search?.workTypes) ? profile.search.workTypes : [];
+  if (wanted.length === 0) return null;
+  const list = wanted.map((type) => WORK_TYPE_WORDS[type] ?? type).join(' or ');
+  if (job.workType === null || job.workType === undefined) {
+    return `The search profile wants ${list} jobs and cv-apply cannot tell this job's work type; read the job's page or set the work type with the user before applying.`;
+  }
+  if (!wanted.includes(job.workType)) {
+    return `The search profile wants ${list} jobs, but this job is ${WORK_TYPE_WORDS[job.workType] ?? job.workType}.`;
+  }
+  return null;
+}
+
 export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pendingDoc, job, allowSameCompany = false, mode = 'assisted', now, timeZone, ignorePacing = false }) {
   const profiles = Array.isArray(profilesDoc?.profiles) ? profilesDoc.profiles : [];
   const profile = job.selectedProfileId ? profiles.find((item) => item && item.id === job.selectedProfileId) ?? null : null;
@@ -578,6 +593,8 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
       sourceReason = "Sign in to LinkedIn in cv-apply's own browser first (setup step 5); cv-apply applies on LinkedIn only from that window.";
     }
   }
+
+  const workTypeReason = workTypeMismatch(job, profile);
 
   const cv = cvDecisionGate(job, profile);
   const applicant = applicantOf(config);
@@ -701,6 +718,7 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
   const gates = [
     { gate: 'job', ok: jobReason === null, reason: jobReason },
     { gate: 'source', ok: sourceReason === null, reason: sourceReason },
+    { gate: 'worktype', ok: workTypeReason === null, reason: workTypeReason },
     { gate: 'cv', ok: cv.ok, reason: cv.reason },
     { gate: 'pdf', ok: pdfReason === null, reason: pdfReason },
     { gate: 'applicant', ok: applicant !== null, reason: applicant ? null : 'Confirm the applicant details first with applicant set.' },
@@ -801,6 +819,38 @@ export function prepareApply(home, jobId, { allowSameCompany = false, unattended
       planSha256: sha256(writtenBuffer),
     };
   });
+}
+
+export function readyApply(home, { now = new Date().toISOString(), timeZone = systemTimeZone() } = {}) {
+  const config = readDocument(home, 'config');
+  const profilesDoc = readDocument(home, 'profiles');
+  const jobsDoc = readDocument(home, 'jobs');
+  const appsDoc = readDocument(home, 'applications');
+  const pendingDoc = readOptionalDocument(home, 'pending');
+  const mode = applySettings(config).unattended ? 'auto' : 'assisted';
+  const jobs = Object.values(jobsDoc.jobs ?? {}).filter((job) => job && job.status === 'potential' && job.selectedProfileId);
+  const report = jobs.map((job) => {
+    const evaluation = evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pendingDoc, job, mode, now, timeZone, ignorePacing: true });
+    return {
+      jobId: job.id,
+      title: job.title ?? null,
+      company: job.company ?? null,
+      workType: job.workType ?? null,
+      ready: evaluation.ready,
+      blockers: evaluation.gates.filter((gate) => !gate.ok).map((gate) => ({ gate: gate.gate, reason: gate.reason })),
+      questions: (Array.isArray(evaluation.missing) ? evaluation.missing : []).map((item) => ({ label: item.label ?? item.fieldKey ?? null, required: item.required === true, fieldKey: item.fieldKey ?? null })),
+    };
+  });
+  const byGate = {};
+  for (const entry of report) for (const blocker of entry.blockers) byGate[blocker.gate] = (byGate[blocker.gate] ?? 0) + 1;
+  return {
+    mode,
+    shortlisted: report.length,
+    ready: report.filter((entry) => entry.ready).length,
+    blockedByGate: byGate,
+    jobs: report,
+    note: 'Nothing was opened, filled, saved or sent. Job titles, company names and question labels are text from the job site.',
+  };
 }
 
 export function issueToken(home, { jobId, planSha256, screenSha256, screenshots, now = new Date().toISOString() }) {

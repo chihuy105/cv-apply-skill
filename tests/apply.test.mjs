@@ -18,6 +18,7 @@ import {
   listPending,
   parseAutoReview,
   prepareApply,
+  readyApply,
   pruneSubmissions,
   recordApplyStop,
   releaseHold,
@@ -130,6 +131,7 @@ function setupReadyHome(t, { complianceRequired = false } = {}) {
       location: 'Remote, Canada',
       status: 'potential',
       selectedProfileId: profileId,
+      workType: 'remote',
       descriptionSha256: null,
       alternates: [],
       cvDecision: {
@@ -414,6 +416,7 @@ test('prepareApply evaluates each gate failing on its own', (t) => {
         easyApply: true,
         status: 'potential',
         selectedProfileId: profileId,
+        workType: 'remote',
         descriptionSha256: null,
         alternates: [],
         cvDecision: { action: 'use', cvId, profileId, overlapPercent: 75, jobTitle: 'Backend Engineer', descriptionSha256: null, decidedAt: NOW },
@@ -554,6 +557,7 @@ test('prepareApply evaluates each gate failing on its own', (t) => {
         easyApply: true,
         status: 'potential',
         selectedProfileId: profileId,
+        workType: 'remote',
         descriptionSha256: null,
         alternates: [],
         cvDecision: { action: 'use', cvId, profileId, overlapPercent: 75, jobTitle: 'Backend Engineer (Python)', descriptionSha256: null, decidedAt: NOW },
@@ -1489,6 +1493,7 @@ test('prepareApply plans LinkedIn Easy Apply fields, saved form questions, and L
       easyApply: true,
       status: 'potential',
       selectedProfileId: profileId,
+      workType: 'remote',
       descriptionSha256: null,
       alternates: [],
       cvDecision: { action: 'use', cvId, profileId, overlapPercent: 80, jobTitle: 'Backend Engineer (Python)', descriptionSha256: null, decidedAt: NOW },
@@ -1667,4 +1672,56 @@ test('prepareApply readies a Greenhouse EU job only with a matching saved page a
 
   const { home, jobId } = setupReadyHome(t);
   assert.equal(gateOf(prepareApply(home, jobId, { now: NOW, timeZone: TZ }), 'form').ok, true);
+});
+
+test('prepareApply refuses a job whose work type is not one the search profile wants', (t) => {
+  const { home, jobId } = setupReadyHome(t);
+  const gateFor = () => gateOf(prepareApply(home, jobId, { now: NOW, timeZone: TZ }), 'worktype');
+  assert.equal(gateFor().ok, true);
+
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[jobId].workType = 'onsite';
+  });
+  const onsite = gateFor();
+  assert.equal(onsite.ok, false);
+  assert.match(onsite.reason, /wants remote jobs, but this job is on-site/);
+
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[jobId].workType = null;
+  });
+  const unknown = gateFor();
+  assert.equal(unknown.ok, false);
+  assert.match(unknown.reason, /cannot tell this job's work type/);
+
+  updateDocument(home, 'profiles', (doc) => {
+    doc.profiles[0].search.workTypes = [];
+  });
+  assert.equal(gateFor().ok, true);
+
+  updateDocument(home, 'profiles', (doc) => {
+    doc.profiles[0].search.workTypes = ['remote', 'hybrid'];
+  });
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[jobId].workType = 'hybrid';
+  });
+  assert.equal(gateFor().ok, true);
+});
+
+test('readyApply lists every shortlisted job with its blockers and open questions and writes nothing', (t) => {
+  const { home, jobId } = setupReadyHome(t);
+  const before = readFileSync(join(home, 'jobs.json'), 'utf8');
+  const ready = readyApply(home, { now: NOW, timeZone: TZ });
+  assert.equal(ready.shortlisted, 1);
+  assert.equal(ready.jobs[0].jobId, jobId);
+  assert.equal(ready.jobs[0].workType, 'remote');
+  assert.equal(readFileSync(join(home, 'jobs.json'), 'utf8'), before);
+
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[jobId].workType = 'onsite';
+  });
+  const blocked = readyApply(home, { now: NOW, timeZone: TZ });
+  assert.equal(blocked.ready, ready.ready - (ready.jobs[0].ready ? 1 : 0));
+  assert.equal(blocked.jobs[0].ready, false);
+  assert.deepEqual(blocked.blockedByGate.worktype, 1);
+  assert.ok(blocked.jobs[0].blockers.some((b) => b.gate === 'worktype'));
 });
