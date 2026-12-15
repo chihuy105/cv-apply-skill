@@ -15,6 +15,7 @@ import { MAX_REVIEW_SHOTS, listReviewShots } from './review-shots.mjs';
 import { sampleContentReason } from './sample-content.mjs';
 import { applicantOf, applySettings, companyKey, isLocalCvId, listApplySources } from './settings.mjs';
 import { SOURCES, greenhouseRegionOfUrl, identifyJobUrl } from './sources.mjs';
+import { assertNoOpenBrowserApply } from './browser-apply.mjs';
 import { SCHEMA_VERSION, UserError, assertNoApplyLock, readApplyLock, readDocument, readOptionalDocument, releaseApplyLock, withLock, writeDocument } from './store.mjs';
 
 export const SUBMISSIONS_DIR = 'submissions';
@@ -750,6 +751,7 @@ export function prepareApply(home, jobId, { allowSameCompany = false, unattended
   const id = requireJobId(jobId);
   return withLock(home, () => {
     assertNoApplyLock(home, now);
+    assertNoOpenBrowserApply(home);
     const config = readDocument(home, 'config');
     const profilesDoc = readDocument(home, 'profiles');
     const jobsDoc = readDocument(home, 'jobs');

@@ -249,6 +249,9 @@ export function assertNoApplyLock(home, now = new Date().toISOString()) {
 
 export function acquireApplyLock(home, jobId, now = new Date().toISOString()) {
   if (discoverLockLive(home, Date.parse(now))) throw new UserError('A discovery run is in progress; wait for it to finish before starting an application.');
+  const browserOpen = readOptionalDocument(home, 'pending')?.browserApplies;
+  const openBrowser = Array.isArray(browserOpen) ? browserOpen.find((item) => item && typeof item.jobId === 'string') : null;
+  if (openBrowser) throw new UserError(`An application for ${openBrowser.jobId} was started in a browser outside cv-apply at ${openBrowser.startedAt} and is not recorded yet; record it with apply record or drop it with apply browser-abort ${openBrowser.jobId} before starting another one.`);
   const held = readApplyLock(home, now);
   if (held) throw new UserError(`An application for ${held.jobId ?? 'a job'} is already in progress until ${held.expiresAt}; finish it or run apply abort ${held.jobId ?? '<jobId>'} first.`);
   const lock = join(home, APPLY_LOCK_DIR);

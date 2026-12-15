@@ -5,6 +5,7 @@ import { createDuplicateIndex, duplicateKey, normalizeText } from './dedupe.mjs'
 import { jobKey, normalizeTitle } from './jobs.mjs';
 import { hasLocalPrefix, normalizeCompanyName } from './settings.mjs';
 import { hashId, identifyJobUrl } from './sources.mjs';
+import { closeBrowserApply } from './browser-apply.mjs';
 import { UserError, assertNoApplyLock, readDocument, readOptionalDocument, updateDocument, withLock, writeDocument } from './store.mjs';
 
 export const APPLICATION_STATUSES = ['applied', 'interviewing', 'offer', 'rejected', 'withdrawn'];
@@ -413,7 +414,7 @@ export function recordApplication(home, input, { now = new Date().toISOString(),
     adHocIdentity = adHocJobIdentity({ title: inputTitle, company: inputCompany, location: inputLocation, url: input.url, appliedDate });
   }
 
-  return withLock(home, () => {
+  const recorded = withLock(home, () => {
     assertNoApplyLock(home, now);
     const jobsDoc = readDocument(home, 'jobs');
     const appsDoc = readDocument(home, 'applications');
@@ -568,6 +569,8 @@ export function recordApplication(home, input, { now = new Date().toISOString(),
       mcpPayload: buildMcpPayload(entry, canonicalJob),
     };
   });
+  for (const id of new Set([rawJobId, recorded.jobId].filter(Boolean))) closeBrowserApply(home, id);
+  return recorded;
 }
 
 export function addSubmittedApplication(jobsDoc, appsDoc, pending, { notes, now }) {

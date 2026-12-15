@@ -24,6 +24,7 @@ import {
   releaseHold,
   removePending,
 } from '../scripts/lib/apply.mjs';
+import { abortBrowserApply, startBrowserApply } from '../scripts/lib/browser-apply.mjs';
 import { allowance, normalizeLimits, submittedRecords } from '../scripts/lib/apply-limits.mjs';
 import { withRunLock } from '../scripts/lib/discover.mjs';
 import { parseGreenhouseForm } from '../scripts/lib/forms.mjs';
@@ -1735,4 +1736,32 @@ test('readyApply reports applications that are not on CVBuilderKit yet and says 
   assert.equal(ready.unsynced.count, 1);
   assert.deepEqual(ready.unsynced.jobIds, [jobId]);
   assert.match(ready.unsynced.action, /run \/mcp and sign in to CVBuilderKit/);
+});
+
+test('a browser application outside cv-apply blocks every other application until it is recorded or dropped', (t) => {
+  const { home, jobId } = setupReadyHome(t);
+  const started = startBrowserApply(home, jobId, { route: 'chrome', now: NOW });
+  assert.equal(started.jobId, jobId);
+  assert.equal(started.route, 'chrome');
+  assert.throws(() => prepareApply(home, jobId, { now: NOW, timeZone: TZ }), /not recorded yet/);
+  assert.throws(() => startBrowserApply(home, 'greenhouse:other', { now: NOW }), UserError);
+  assert.throws(() => withLock(home, () => acquireApplyLock(home, jobId, NOW)), /not recorded yet/);
+
+  const aborted = abortBrowserApply(home, jobId);
+  assert.equal(aborted.dropped, true);
+  assert.equal(prepareApply(home, jobId, { now: NOW, timeZone: TZ }).jobId, jobId);
+
+  startBrowserApply(home, jobId, { route: 'devtools', now: NOW });
+  const recorded = recordApplication(home, { jobId, status: 'applied', appliedDate: '2026-12-01', notes: 'sent in Chrome' }, { now: NOW, timeZone: TZ });
+  assert.equal(recorded.outcome, 'recorded');
+  assert.equal(readDocument(home, 'pending').browserApplies.length, 0);
+  assert.equal(abortBrowserApply(home, jobId).dropped, false);
+});
+
+test('startBrowserApply refuses an unknown or already applied job and a bad route', (t) => {
+  const { home, jobId } = setupReadyHome(t);
+  assert.throws(() => startBrowserApply(home, 'linkedin:0', { now: NOW }), /not found/);
+  assert.throws(() => startBrowserApply(home, jobId, { route: 'vpn', now: NOW }), /--route must be/);
+  recordApplication(home, { jobId, status: 'applied', appliedDate: '2026-12-01' }, { now: NOW, timeZone: TZ });
+  assert.throws(() => startBrowserApply(home, jobId, { now: NOW }), /already marked applied/);
 });

@@ -262,6 +262,8 @@ Sync each recorded one exactly like Step 3 of "Mark a job applied": the account 
 
 ### Applications sent in another browser
 
+Before you start such an application, run `<cv-apply> apply browser-start <jobId> --route chrome` (or `devtools`). cv-apply cannot see that browser, so this marks the job as open: until it is recorded in step 1 below, or dropped with `<cv-apply> apply browser-abort <jobId>` when the user decides not to send it, cv-apply refuses to prepare, fill or send any other application.
+
 When an application is submitted any other way than `apply send`, for example by you in the user's own Chrome with Claude in Chrome or Chrome DevTools, or by the user in any browser, it is still recorded and synced exactly like a cv-apply send, right after the site shows its confirmation and before anything else:
 1. Run `<cv-apply> apply record` with the job's `jobId` as in "Mark a job applied" (a job that is not saved yet goes in as an ad-hoc job with `title`, `company` and `url`), and put in `notes` how it was sent, which email and which CV file the site used, because cv-apply did not choose them.
 2. Sync it: the account check, `record_job_application` with the printed `mcpPayload`, then `apply mark-synced <jobId> --remote-id <uuid>`.
