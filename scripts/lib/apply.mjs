@@ -1032,6 +1032,8 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, auto
       company: job.company ?? plan.company,
       url: job.url ?? null,
       location: job.location ?? null,
+      workType: job.workType ?? null,
+      cvTitle: evaluation.profile.cvTitle ?? null,
       profileId: evaluation.profile.id,
       cvId: evaluation.profile.cvId,
       pdfSha256: evaluation.pdf.sha256,

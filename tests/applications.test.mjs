@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   MAX_NOTES,
+  buildMcpPayload,
   listApplications,
   listJobs,
   markApplicationSynced,
@@ -217,6 +218,7 @@ test('recordApplication and CLI apply record update existing and alternate jobs,
     externalJobKey: 'linkedin:4012345678',
     jobUrl: 'https://www.linkedin.com/jobs/view/4012345678/',
     location: 'Ho Chi Minh City, Vietnam',
+    workType: 'hybrid',
     cvId: 'cv-mobile-1',
   });
 
@@ -1119,4 +1121,18 @@ test('job select never promotes a tailored copy that has no tags of its own', (t
   const decision = readDocument(home, 'jobs').jobs['linkedin:4500000001'].cvDecision;
   assert.equal(decision.action, 'needs-variant');
   assert.equal(decision.decidedAt, NOW);
+});
+
+test('buildMcpPayload sends the work type, and names a local PDF CV in the notes because CVBuilderKit cannot link it', () => {
+  const entry = { jobId: 'greenhouse:1', title: 'Flutter Engineer', company: 'Acme', source: 'greenhouse', appliedDate: '2026-12-15', status: 'applied', notes: 'Submitted by cv-apply.', location: 'Remote, Singapore', workType: 'remote', cvId: 'local-0123456789abcdef', cvTitle: 'Leader.pdf' };
+  const payload = buildMcpPayload(entry);
+  assert.equal(payload.workType, 'remote');
+  assert.equal('cvId' in payload, false);
+  assert.match(payload.notes, /^Submitted by cv-apply\. CV used: Leader\.pdf /);
+  assert.equal(buildMcpPayload({ ...entry, notes: payload.notes }).notes, payload.notes);
+  const linked = buildMcpPayload({ ...entry, cvId: 'cv-1', workType: 'office' });
+  assert.equal(linked.cvId, 'cv-1');
+  assert.equal('workType' in linked, false);
+  assert.equal(linked.notes, 'Submitted by cv-apply.');
+  assert.equal(buildMcpPayload({ ...entry, workType: null }, { workType: 'hybrid' }).workType, 'hybrid');
 });
