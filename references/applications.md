@@ -66,11 +66,11 @@ Check the CLI JSON output:
 ### Step 3: Sync to CVBuilderKit
 
 1. Run the **Account check (once per session)** above.
-   - If the connector is unavailable, offline, or fails with a sign-in error, stop syncing and tell the user plainly that the application is saved locally on their machine and can be synced once CVBuilderKit is reconnected (offer setup's sign-in steps if it was a sign-in error).
+   - If the connector is unavailable or fails with a sign-in error, stop syncing, tell the user plainly that the application is saved locally on their machine, and ask them to sign in to CVBuilderKit now (setup step 1, "Open the sign-in page", or `/mcp`); when they say they are done, call `list_cvs`, and continue with this step through the connector. Never record it on the CVBuilderKit website with a browser or by hand (hard rule 14).
    - If the user says the connected account is the wrong one, leave the local entry unsynced and offer to switch accounts.
 2. Check whether the CVBuilderKit MCP server offers a tool whose name ends in `record_job_application` (search deferred tools first if needed).
    - If the tool is not offered, tell the user plainly that the application is saved locally and can be synced once the CVBuilderKit connector offers application tracking.
-3. Call `record_job_application` with the `mcpPayload` object from Step 2 (`jobTitle`, `company`, `source`, `appliedDate`, `status`, `notes`, `externalJobKey`, plus optional `jobUrl`, `location`, `cvId`).
+3. Call `record_job_application` with the `mcpPayload` object from Step 2 (`jobTitle`, `company`, `source`, `appliedDate`, `status`, `notes`, `externalJobKey`, plus optional `jobUrl`, `location`, `cvId`), `workType`). The dashboard shows the job's work type (`remote`, `hybrid` or `onsite`), its location and the CV used, so never drop those fields from the payload; the one exception is `workType` while the tool's input schema does not list it yet (an older CVBuilderKit server), when you remove just that field. A CV that is the user's own PDF has no `cvId`; its title is in `notes` instead.
    - `externalJobKey` is `jobId` and acts as the per-user idempotency key on CVBuilderKit: retrying a lost response returns the existing record with its canonical `id` and `alreadyRecorded: true` without creating a duplicate or overwriting edits made on the website.
    - If the call fails (network error, expired OAuth, quota limit), tell the user plainly that the application is saved locally on their machine and can be synced later once reconnected.
 4. On success (whether newly created or `alreadyRecorded: true`), run:
@@ -85,7 +85,7 @@ Use this when the user asks to sync applications recorded while offline or after
 
 1. Run `<cv-apply> apply list --unsynced`.
    - If `total` is 0, tell the user all local applications are already synced.
-2. Run the **Account check (once per session)** above. If offline or not signed in, stop and say why.
+2. Run the **Account check (once per session)** above. If offline or not signed in, stop, say why and ask the user to sign in to CVBuilderKit (setup step 1, "Open the sign-in page", or `/mcp`); when they are done, call `list_cvs` and go on. Never sync through the website.
 3. Because local entries do not store an account owner, show the confirmed CVBuilderKit `account.email` and list the unsynced applications (title, company, applied date) and ask the user to confirm these entries belong in that CVBuilderKit account before uploading.
 4. After the user confirms, for each unsynced entry:
    - Run `<cv-apply> apply record` with a single-line JSON object `{"jobId": "<jobId>"}` to get its `mcpPayload` (this is idempotent and does not overwrite local fields).
@@ -267,4 +267,4 @@ Before you start such an application, run `<cv-apply> apply browser-start <jobId
 When an application is submitted any other way than `apply send`, for example by you in the user's own Chrome with Claude in Chrome or Chrome DevTools, or by the user in any browser, it is still recorded and synced exactly like a cv-apply send, right after the site shows its confirmation and before anything else:
 1. Run `<cv-apply> apply record` with the job's `jobId` as in "Mark a job applied" (a job that is not saved yet goes in as an ad-hoc job with `title`, `company` and `url`), and put in `notes` how it was sent, which email and which CV file the site used, because cv-apply did not choose them.
 2. Sync it: the account check, `record_job_application` with the printed `mcpPayload`, then `apply mark-synced <jobId> --remote-id <uuid>`.
-3. When the CVBuilderKit call fails with a sign-in error, tell the user to run `/mcp` and sign in to CVBuilderKit, and leave the record unsynced for "Sync unsynced local applications". Never add the job by hand on the CVBuilderKit website unless the user asks for that, because a hand-made entry has no job key and the later sync adds a second one.
+3. When the CVBuilderKit call fails with a sign-in error, start the sign-in yourself (setup step 1, "Open the sign-in page") and ask the user only to finish it in their browser, and leave the record unsynced for "Sync unsynced local applications". Never add the job on the CVBuilderKit website, by hand or with a browser tool, not even when the user asks (hard rule 14): a hand-made entry has no job key and the later sync adds a second one. Ask the user to sign in and sync through the connector instead.

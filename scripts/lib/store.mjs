@@ -59,7 +59,7 @@ export function defaultDocument(kind) {
         sources: {},
         connector: { verifiedAt: null, cvCount: null },
         browser: { profileDir: 'browser-profile', signedInAt: null, agentBrowserVersion: null },
-        apply: { sources: {}, linkedinApplyRiskAcceptedAt: null, linkedinOff: null },
+        apply: { sources: {}, linkedinApplyRiskAcceptedAt: null, linkedinOff: null, autopilot: null },
         applicant: null,
       };
     case 'profiles':

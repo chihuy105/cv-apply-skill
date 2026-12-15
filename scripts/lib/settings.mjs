@@ -415,11 +415,16 @@ export function applySettings(config) {
   const unattended = unattendedRaw && typeof unattendedRaw.enabledAt === 'string'
     ? { enabledAt: unattendedRaw.enabledAt, riskAcceptedAt: typeof unattendedRaw.riskAcceptedAt === 'string' ? unattendedRaw.riskAcceptedAt : unattendedRaw.enabledAt, aiAnswers }
     : null;
+  const autopilotRaw = raw.autopilot && typeof raw.autopilot === 'object' && !Array.isArray(raw.autopilot) ? raw.autopilot : null;
+  const autopilot = autopilotRaw && typeof autopilotRaw.enabledAt === 'string'
+    ? { enabledAt: autopilotRaw.enabledAt, riskAcceptedAt: typeof autopilotRaw.riskAcceptedAt === 'string' ? autopilotRaw.riskAcceptedAt : autopilotRaw.enabledAt }
+    : null;
   config.apply = {
     sources,
     linkedinApplyRiskAcceptedAt: typeof raw.linkedinApplyRiskAcceptedAt === 'string' ? raw.linkedinApplyRiskAcceptedAt : null,
     linkedinOff: off,
     unattended,
+    autopilot,
   };
   return config.apply;
 }
@@ -473,7 +478,27 @@ export function disableUnattended(config) {
   const wasOn = apply.unattended !== null;
   const aiAnswersWasOn = Boolean(apply.unattended && apply.unattended.aiAnswers);
   apply.unattended = null;
+  apply.autopilot = null;
   return { unattended: false, wasOn, aiAnswersWasOn };
+}
+
+export const AUTOPILOT_NOTICE = 'With autopilot on, cv-apply works on its own after setup: on each run it finds new jobs, shortlists the ones that match your CV at 75% or more and fit your search profile, answers their questions from your saved answers, and sends the applications without asking you, at most your daily cap a day, one at a time and several minutes apart, after a separate reviewer checked each filled form. You check the results afterwards on your CVBuilderKit applications page and in the report cv-apply prints. Each application goes out in your name, you are answerable for what it says, and cv-apply cannot recall it once it is sent. Some employers treat applications they see as automated less favourably. cv-apply stops and leaves a job for you at any human check, emailed code, error, or question it has no saved answer for; those jobs wait for you in the report. You can turn autopilot off at any time with autopilot off, which also turns unattended sending off. Do you want cv-apply to apply on its own from now on?';
+
+export function enableAutopilot(config, acceptRisk, now = new Date().toISOString()) {
+  applySettings(config);
+  if (acceptRisk !== true) {
+    throw new UserError(`${AUTOPILOT_NOTICE} Turning on autopilot needs --accept-risk, passed only after the user has read this notice and answered yes.`);
+  }
+  const unattended = enableUnattended(config, true, now);
+  applySettings(config).autopilot = { enabledAt: now, riskAcceptedAt: now };
+  return { autopilot: true, enabledAt: now, unattended: true, aiAnswers: unattended.aiAnswers, notice: AUTOPILOT_NOTICE, cap: effectiveCap(config) };
+}
+
+export function disableAutopilot(config) {
+  const apply = applySettings(config);
+  const wasOn = apply.autopilot !== null;
+  const { wasOn: unattendedWasOn } = disableUnattended(config);
+  return { autopilot: false, wasOn, unattendedWasOn };
 }
 
 export const UNATTENDED_AI_ANSWERS_NOTICE = 'With AI answers on, during unattended sending the AI in your chat writes the answers to required free-text questions such as "Why do you want to join us?" from your CV and the job description, and cv-apply sends them without showing them to you first. A separate AI reviewer checks every filled form, these answers included, and nothing is sent unless it passes. The AI never writes answers to diversity (EEO), background-check, legal, salary, work-authorisation or notice-period questions, or to questions about facts only you know; a job with such a question still waits for you. Each AI-written answer is saved for that job only, marked as AI-written, and shows on your CVBuilderKit Application answers page once your answers sync. These answers go out in your name and cannot be recalled once sent. You can turn AI answers off at any time with apply unattended ai-answers off, and turning unattended sending off turns them off too. Do you want the AI to write and send these answers for you?';
@@ -735,7 +760,7 @@ export function compareVersions(a, b) {
   return 0;
 }
 
-function applyStatus({ config, pending, applications, applyLock, now, timeZone }) {
+export function applyStatus({ config, pending, applications, applyLock, now, timeZone }) {
   const apply = applySettings(config);
   const limits = normalizeLimits(pending && pending.limits);
   const pendingList = pending && Array.isArray(pending.pending) ? pending.pending : [];
@@ -752,6 +777,9 @@ function applyStatus({ config, pending, applications, applyLock, now, timeZone }
     pausedToday: limits.pausedLocalDate === localDateOf(now, timeZone),
     pending: pendingList.length,
     held: pending && Array.isArray(pending.holds) ? pending.holds.length : 0,
+    autopilot: apply.autopilot && apply.unattended
+      ? { on: true, enabledAt: apply.autopilot.enabledAt, riskAcceptedAt: apply.autopilot.riskAcceptedAt }
+      : { on: false, enabledAt: null, riskAcceptedAt: null },
     unattended: apply.unattended
       ? { on: true, enabledAt: apply.unattended.enabledAt, riskAcceptedAt: apply.unattended.riskAcceptedAt, aiAnswers: apply.unattended.aiAnswers ? { on: true, enabledAt: apply.unattended.aiAnswers.enabledAt, riskAcceptedAt: apply.unattended.aiAnswers.riskAcceptedAt } : { on: false, enabledAt: null, riskAcceptedAt: null } }
       : { on: false, enabledAt: null, riskAcceptedAt: null, aiAnswers: { on: false, enabledAt: null, riskAcceptedAt: null } },

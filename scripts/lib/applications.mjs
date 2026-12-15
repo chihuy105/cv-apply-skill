@@ -11,6 +11,7 @@ import { UserError, assertNoApplyLock, readDocument, readOptionalDocument, updat
 export const APPLICATION_STATUSES = ['applied', 'interviewing', 'offer', 'rejected', 'withdrawn'];
 export const JOB_STATUSES = ['new', 'potential', 'eligible', 'applied', 'skipped', 'closed'];
 export const MCP_SOURCES = new Set(['linkedin', 'greenhouse', 'lever', 'ashby', 'itviec', 'topdev']);
+export const MCP_WORK_TYPES = new Set(['remote', 'hybrid', 'onsite']);
 export const MAX_TITLE = 300;
 export const MAX_COMPANY = 200;
 export const MAX_LOCATION = 200;
@@ -163,7 +164,15 @@ export function buildMcpPayload(entry, job = null) {
   };
   if (url) payload.jobUrl = url;
   if (location) payload.location = location;
-  if (entry.cvId && !hasLocalPrefix(entry.cvId)) payload.cvId = entry.cvId;
+  const workType = entry.workType ?? job?.workType ?? null;
+  if (MCP_WORK_TYPES.has(workType)) payload.workType = workType;
+  if (entry.cvId && !hasLocalPrefix(entry.cvId)) {
+    payload.cvId = entry.cvId;
+  } else if (entry.cvId && typeof entry.cvTitle === 'string' && entry.cvTitle.trim()) {
+    // CVBuilderKit does not know the user's own PDF CVs, so the dashboard shows which one was used in the notes.
+    const used = `CV used: ${entry.cvTitle.trim()} (the user's own PDF CV, kept on their computer).`;
+    if (!payload.notes.includes(used)) payload.notes = payload.notes ? `${payload.notes} ${used}` : used;
+  }
   return payload;
 }
 
@@ -538,6 +547,8 @@ export function recordApplication(home, input, { now = new Date().toISOString(),
       url,
       source,
       location,
+      workType: MCP_WORK_TYPES.has(canonicalJob.workType) ? canonicalJob.workType : null,
+      cvTitle: areaProfile && typeof areaProfile.cvTitle === 'string' ? areaProfile.cvTitle : null,
       appliedDate,
       localDate: localDateOf(now, timeZone),
       submittedAt: now,
@@ -589,6 +600,8 @@ export function addSubmittedApplication(jobsDoc, appsDoc, pending, { notes, now 
     url: pending.url ?? null,
     source: pending.source,
     location: pending.location ?? null,
+    workType: MCP_WORK_TYPES.has(pending.workType) ? pending.workType : null,
+    cvTitle: typeof pending.cvTitle === 'string' ? pending.cvTitle : null,
     appliedDate: pending.localDate,
     localDate: pending.localDate,
     submittedAt: pending.submittedAt,

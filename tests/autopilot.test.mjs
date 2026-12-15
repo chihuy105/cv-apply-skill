@@ -1,0 +1,655 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { UNATTENDED_MATCH_PERCENT, addHold } from '../scripts/lib/apply.mjs';
+import { checkReachable, preflightAutopilot, reportAutopilot, shortlistAutopilot } from '../scripts/lib/autopilot.mjs';
+import { writeJobDescription } from '../scripts/lib/descriptions.mjs';
+import { AUTOPILOT_NOTICE, buildStatus, enableApply, enableAutopilot, setApplicant, upsertProfile } from '../scripts/lib/settings.mjs';
+import { UserError, acquireApplyLock, defaultDocument, initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
+
+const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
+const NOW = '2026-12-10T10:00:00.000Z';
+const TZ = 'UTC';
+const DESCRIPTION = 'Requirements\n- Go and PostgreSQL\n- Kubernetes';
+const BACKEND_TAGS = ['backend', 'go', 'postgresql', 'kubernetes'];
+
+function makeHome(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'cv-apply-autopilot-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const home = join(dir, 'home');
+  initHome(home);
+  return home;
+}
+
+function runCli(home, args, input) {
+  return spawnSync(process.execPath, [cliPath, ...args], {
+    encoding: 'utf8',
+    input,
+    env: { ...process.env, CV_APPLY_HOME: home, CV_APPLY_AGENT_BROWSER: '/nonexistent/agent-browser', TZ: 'UTC' },
+  });
+}
+
+function profileInput(overrides = {}) {
+  return {
+    id: 'backend',
+    name: 'Backend',
+    description: 'Backend roles',
+    cvId: 'cv-backend',
+    cvTitle: 'Backend CV',
+    tags: BACKEND_TAGS,
+    search: { keywords: ['Backend'], locations: ['Remote'], workTypes: ['remote'] },
+    ...overrides,
+  };
+}
+
+function setupConfig(home, { cap = 3, sources = ['greenhouse', 'lever', 'linkedin'], autopilot = true } = {}) {
+  updateDocument(home, 'config', (config) => {
+    for (const source of sources) enableApply(config, source, true, NOW);
+    config.browser.signedInAt = NOW;
+    config.autoSubmit = { dailyCap: cap, riskAcceptedAt: NOW };
+    if (autopilot) enableAutopilot(config, true, NOW);
+  });
+}
+
+function setupProfiles(home, inputs = [profileInput()]) {
+  updateDocument(home, 'profiles', (doc) => {
+    for (const input of inputs) upsertProfile(doc, input, NOW);
+  });
+}
+
+function job(id, overrides = {}) {
+  const [source, sourceId] = id.split(':');
+  const urls = {
+    greenhouse: `https://job-boards.greenhouse.io/acme/jobs/${sourceId}`,
+    lever: `https://jobs.lever.co/acme/${sourceId}`,
+    ashby: `https://jobs.ashbyhq.com/acme/${sourceId}`,
+    linkedin: `https://www.linkedin.com/jobs/view/${sourceId}/`,
+  };
+  return {
+    id,
+    source,
+    sourceId,
+    url: urls[source],
+    title: 'Backend Engineer',
+    company: `Company ${sourceId}`,
+    location: 'Remote',
+    workType: 'remote',
+    status: 'new',
+    firstSeenAt: '2026-12-01T00:00:00.000Z',
+    lastSeenAt: '2026-12-09T00:00:00.000Z',
+    alternates: [],
+    profileIds: [],
+    easyApply: source === 'linkedin' ? true : null,
+    ...overrides,
+  };
+}
+
+function addJobs(home, jobs, { description = DESCRIPTION, decision = { cvId: 'cv-backend', profileId: 'backend', overlapPercent: 100 } } = {}) {
+  updateDocument(home, 'jobs', (doc) => {
+    for (const item of jobs) {
+      doc.jobs[item.id] = item;
+      if (description !== null && !item.noDescription) writeJobDescription(home, item, description, { source: 'board-api', now: NOW });
+      delete item.noDescription;
+      if (decision !== null && !item.noDecision) {
+        item.cvDecision = { action: 'use', jobTags: BACKEND_TAGS, jobTagSource: 'job-description', jobTitle: item.title, descriptionSha256: item.descriptionSha256 ?? null, decidedAt: NOW, ...decision };
+      }
+      delete item.noDecision;
+    }
+  });
+}
+
+function shortlist(home, options = {}) {
+  return shortlistAutopilot(home, { now: NOW, timeZone: TZ, ...options });
+}
+
+function jobsOf(home) {
+  return readDocument(home, 'jobs').jobs;
+}
+
+function world(t, options = {}) {
+  const home = makeHome(t);
+  setupConfig(home, options);
+  setupProfiles(home);
+  return home;
+}
+
+function okStatus(overrides = {}) {
+  return {
+    missing: [],
+    agentBrowser: { installed: true, version: '0.40.0', minimum: '0.38.1', supported: true },
+    connector: { verifiedAt: NOW, cvCount: 2 },
+    browser: { signedInAt: NOW },
+    apply: {
+      sources: [{ source: 'greenhouse', on: true }, { source: 'lever', on: false }, { source: 'ashby', on: false }, { source: 'linkedin', on: false }],
+      linkedinApplyRiskAcceptedAt: null,
+      linkedinOff: null,
+      cap: { effectiveCap: 3, usedToday: 1, remainingToday: 2 },
+      applicant: { confirmedAt: NOW, cvId: 'cv-backend' },
+      held: 0,
+      pending: 0,
+      unattended: { on: true, aiAnswers: { on: true } },
+    },
+    profiles: [{ id: 'backend' }],
+    ...overrides,
+  };
+}
+
+function withApply(overrides) {
+  const status = okStatus();
+  status.apply = { ...status.apply, ...overrides };
+  return status;
+}
+
+const STANDARD_OK = { missing: [] };
+const ids = (list) => list.map((item) => item.id);
+
+test('preflight is ready when nothing blocks, and lists info', () => {
+  const result = preflightAutopilot({ status: okStatus(), standard: STANDARD_OK, profiles: { profiles: [{ id: 'backend', search: { workTypes: ['remote'] } }] } });
+  assert.equal(result.ready, true);
+  assert.deepEqual(result.blockers, []);
+  assert.deepEqual(result.warnings, []);
+  assert.deepEqual(ids(result.info), ['cap-remaining']);
+  assert.match(result.info[0].reason, /2 of 3/);
+});
+
+test('preflight blockers each carry id, reason and fix', () => {
+  const cases = [
+    ['setup', okStatus({ missing: ['pdf:backend'] })],
+    ['agent-browser', okStatus({ agentBrowser: { installed: false, version: null, minimum: '0.38.1', supported: false } })],
+    ['applicant', withApply({ applicant: null })],
+    ['cap', withApply({ cap: { effectiveCap: 0, usedToday: 0, remainingToday: 0 } })],
+    ['apply-source', withApply({ sources: [{ source: 'greenhouse', on: false }] })],
+    ['profiles', okStatus({ profiles: [] })],
+  ];
+  for (const [id, status] of cases) {
+    const result = preflightAutopilot({ status, standard: STANDARD_OK });
+    assert.equal(result.ready, false, id);
+    const blocker = result.blockers.find((item) => item.id === id);
+    assert.ok(blocker, `${id} blocker`);
+    assert.ok(blocker.reason && blocker.fix, `${id} reason and fix`);
+  }
+  const setup = preflightAutopilot({ status: okStatus({ missing: ['pdf:backend', 'connector'] }), standard: STANDARD_OK }).blockers.find((item) => item.id === 'setup');
+  assert.match(setup.reason, /pdf:backend/);
+  assert.doesNotMatch(setup.reason, /connector/);
+});
+
+test('preflight blocks on an unverified connector with its own blocker, not as setup', () => {
+  const result = preflightAutopilot({ status: okStatus({ missing: ['connector'], connector: { verifiedAt: null, cvCount: null } }), standard: STANDARD_OK });
+  assert.equal(result.ready, false);
+  assert.deepEqual(ids(result.blockers), ['connector']);
+  assert.match(result.blockers[0].reason, /never by using a browser/);
+  assert.deepEqual(ids(result.warnings), []);
+  const profiles = preflightAutopilot({ status: okStatus({ missing: ['search-profiles'], profiles: [] }), standard: STANDARD_OK });
+  assert.deepEqual(ids(profiles.blockers), ['profiles']);
+});
+
+test('preflight treats an Ashby-only apply source as no usable source', () => {
+  const result = preflightAutopilot({ status: withApply({ sources: [{ source: 'ashby', on: true }] }), standard: STANDARD_OK });
+  assert.equal(result.ready, false);
+  assert.match(result.blockers.find((item) => item.id === 'apply-source').reason, /Ashby/);
+});
+
+test('preflight LinkedIn blocker covers sign-in, risk acceptance and a LinkedIn stop', () => {
+  const linkedinOn = [{ source: 'linkedin', on: true }];
+  const base = { sources: linkedinOn, linkedinApplyRiskAcceptedAt: NOW };
+  assert.equal(preflightAutopilot({ status: withApply(base), standard: STANDARD_OK }).ready, true);
+  const unsigned = preflightAutopilot({ status: { ...withApply(base), browser: { signedInAt: null } }, standard: STANDARD_OK });
+  assert.match(unsigned.blockers.find((item) => item.id === 'linkedin').reason, /not signed in/);
+  const noRisk = preflightAutopilot({ status: withApply({ ...base, linkedinApplyRiskAcceptedAt: null }), standard: STANDARD_OK });
+  assert.match(noRisk.blockers.find((item) => item.id === 'linkedin').reason, /not accepted/);
+  const off = preflightAutopilot({ status: withApply({ ...base, linkedinOff: { reason: 'captcha', at: NOW } }), standard: STANDARD_OK });
+  assert.match(off.blockers.find((item) => item.id === 'linkedin').reason, /captcha/);
+  const offSource = preflightAutopilot({ status: { ...okStatus(), browser: { signedInAt: null } }, standard: STANDARD_OK });
+  assert.equal(offSource.blockers.some((item) => item.id === 'linkedin'), false);
+});
+
+test('preflight warnings never block: standard answers, work types and LinkedIn network', () => {
+  const result = preflightAutopilot({
+    status: okStatus(),
+    standard: { missing: ['salary', 'notice'] },
+    profiles: { profiles: [{ id: 'backend', search: { workTypes: [] } }, { id: 'ops', search: { workTypes: ['remote'] } }, { id: 'data', search: {} }] },
+    network: { linkedin: { host: 'www.linkedin.com', reachable: false, ms: 8000, reason: 'timed out after 8s' } },
+  });
+  assert.equal(result.ready, true);
+  assert.deepEqual(ids(result.warnings), ['standard-answers', 'worktype', 'worktype', 'linkedin-network']);
+  assert.match(result.warnings.find((item) => item.id === 'standard-answers').reason, /salary, notice/);
+  const worktypes = result.warnings.filter((item) => item.id === 'worktype');
+  assert.match(worktypes[0].reason, /backend/);
+  assert.match(worktypes[0].reason, /searches any work type/);
+  assert.match(worktypes[1].reason, /data/);
+  const network = result.warnings.find((item) => item.id === 'linkedin-network');
+  assert.match(network.reason, /timed out after 8s/);
+  assert.match(network.fix, /Greenhouse and Lever jobs are unaffected/);
+  const reachable = preflightAutopilot({ status: okStatus(), standard: STANDARD_OK, network: { linkedin: { reachable: true, reason: null } } });
+  assert.deepEqual(reachable.warnings, []);
+});
+
+test('preflight info reports AI answers off, held and pending counts', () => {
+  const status = withApply({ held: 2, pending: 1, unattended: { on: true, aiAnswers: { on: false } } });
+  const result = preflightAutopilot({ status, standard: STANDARD_OK });
+  assert.deepEqual(ids(result.info), ['ai-answers', 'held', 'pending', 'cap-remaining']);
+  assert.match(result.info[0].reason, /wait for you/);
+  assert.match(result.info[1].reason, /^2 jobs/);
+  assert.match(result.info[2].reason, /^1 submit is/);
+});
+
+test('preflight works on a real buildStatus on the Claude in Chrome path', () => {
+  const config = defaultDocument('config');
+  const profiles = defaultDocument('profiles');
+  const status = buildStatus({ home: '/tmp/cv-apply-autopilot', config, profiles, agentBrowserVersion: '0.40.0', browserProfileExists: false, fileExists: () => true, browser: 'chrome', now: NOW, timeZone: TZ });
+  const result = preflightAutopilot({ status, standard: { missing: [] }, profiles });
+  assert.deepEqual(ids(result.blockers), ['applicant', 'cap', 'apply-source', 'profiles', 'connector']);
+  assert.deepEqual(ids(result.warnings), []);
+});
+
+function fakeConnect(behaviour) {
+  const calls = [];
+  const connect = (options) => {
+    const socket = new EventEmitter();
+    socket.destroyed = false;
+    socket.destroy = () => {
+      socket.destroyed = true;
+    };
+    calls.push({ options, socket });
+    queueMicrotask(() => behaviour(socket));
+    return socket;
+  };
+  return { connect, calls };
+}
+
+test('checkReachable reports a completed TLS handshake and destroys the socket', async () => {
+  const { connect, calls } = fakeConnect((socket) => socket.emit('secureConnect'));
+  const result = await checkReachable('www.linkedin.com', { connect });
+  assert.equal(result.host, 'www.linkedin.com');
+  assert.equal(result.reachable, true);
+  assert.equal(result.reason, null);
+  assert.equal(typeof result.ms, 'number');
+  assert.deepEqual(calls[0].options, { host: 'www.linkedin.com', port: 443, servername: 'www.linkedin.com' });
+  assert.equal(calls[0].socket.destroyed, true);
+});
+
+test('checkReachable times out without throwing and destroys the socket', async () => {
+  const { connect, calls } = fakeConnect(() => {});
+  const result = await checkReachable('example.test', { connect, timeoutMs: 20, port: 8443 });
+  assert.equal(result.reachable, false);
+  assert.equal(result.reason, 'timed out after 0.02s');
+  assert.equal(calls[0].options.port, 8443);
+  assert.equal(calls[0].socket.destroyed, true);
+  const slow = await checkReachable('example.test', { connect, timeoutMs: 1000 });
+  assert.equal(slow.reason, 'timed out after 1s');
+});
+
+test('checkReachable reports an error code, a message, a close and a synchronous throw', async () => {
+  const coded = await checkReachable('example.test', { connect: fakeConnect((socket) => socket.emit('error', Object.assign(new Error('boom'), { code: 'ECONNREFUSED' }))).connect });
+  assert.deepEqual({ reachable: coded.reachable, reason: coded.reason }, { reachable: false, reason: 'ECONNREFUSED' });
+  const plain = await checkReachable('example.test', { connect: fakeConnect((socket) => socket.emit('error', new Error('something   went wrong'))).connect });
+  assert.equal(plain.reason, 'something went wrong');
+  const closed = await checkReachable('example.test', { connect: fakeConnect((socket) => socket.emit('close')).connect });
+  assert.equal(closed.reason, 'connection closed');
+  const thrown = await checkReachable('example.test', {
+    connect: () => {
+      throw Object.assign(new Error('bad'), { code: 'ERR_INVALID_ARG_VALUE' });
+    },
+  });
+  assert.deepEqual({ reachable: thrown.reachable, reason: thrown.reason }, { reachable: false, reason: 'ERR_INVALID_ARG_VALUE' });
+});
+
+test('shortlist refuses unless both autopilot and unattended sending are on', (t) => {
+  const off = world(t, { autopilot: false });
+  assert.throws(() => shortlist(off), (err) => err instanceof UserError && /Autopilot is off/.test(err.message));
+  const half = world(t, { autopilot: false });
+  updateDocument(half, 'config', (config) => {
+    config.apply.autopilot = { enabledAt: NOW, riskAcceptedAt: NOW };
+  });
+  assert.throws(() => shortlist(half), (err) => err instanceof UserError && /Autopilot is off/.test(err.message));
+});
+
+test('shortlist refuses while an application is in progress', (t) => {
+  const home = world(t);
+  acquireApplyLock(home, 'greenhouse:1', NOW);
+  assert.throws(() => shortlist(home), (err) => err instanceof UserError && /in progress/.test(err.message));
+});
+
+test('shortlist selects an eligible job of each unattended source with the profile that holds its CV', (t) => {
+  const home = world(t);
+  addJobs(home, [job('greenhouse:101'), job('lever:aaaa0000-0000-4000-8000-000000000001'), job('linkedin:4200000001')]);
+  const result = shortlist(home);
+  assert.deepEqual(result.selected.map((item) => item.source).sort(), ['greenhouse', 'lever', 'linkedin']);
+  for (const item of result.selected) {
+    assert.equal(item.profileId, 'backend');
+    assert.equal(item.overlapPercent, 100);
+    assert.equal(jobsOf(home)[item.jobId].status, 'potential');
+    assert.equal(jobsOf(home)[item.jobId].selectedProfileId, 'backend');
+  }
+  assert.equal(result.queueBefore, 0);
+  assert.equal(result.decided, 0);
+  assert.deepEqual(result.skipped, {});
+  assert.match(result.note, /Nothing was opened or sent/);
+});
+
+test('shortlist never selects Ashby, EU Greenhouse, a non-Easy-Apply LinkedIn job or a manual job', (t) => {
+  const home = world(t);
+  addJobs(home, [
+    job('ashby:7e5a2b1c-0000-4000-8000-000000000001'),
+    job('greenhouse:102', { url: 'https://job-boards.eu.greenhouse.io/acme/jobs/102' }),
+    job('greenhouse:eu-103'),
+    job('linkedin:4200000002', { easyApply: false }),
+    job('linkedin:4200000003', { easyApply: null }),
+    job('manual:abc'),
+    job('greenhouse:104'),
+  ]);
+  const result = shortlist(home);
+  assert.deepEqual(result.selected.map((item) => item.jobId), ['greenhouse:104']);
+  assert.equal(result.skipped['not-unattended-source'], 6);
+  for (const id of ['ashby:7e5a2b1c-0000-4000-8000-000000000001', 'greenhouse:102', 'greenhouse:eu-103', 'linkedin:4200000002', 'linkedin:4200000003', 'manual:abc']) {
+    assert.equal(jobsOf(home)[id].status, 'new', id);
+  }
+});
+
+test('shortlist skips low matches, needs-variant jobs and jobs outside the match, and keeps the 75 percent line', (t) => {
+  const home = world(t);
+  assert.equal(UNATTENDED_MATCH_PERCENT, 75);
+  addJobs(home, [job('greenhouse:201')], { decision: { cvId: 'cv-backend', profileId: 'backend', overlapPercent: 75 } });
+  addJobs(home, [job('greenhouse:202')], { decision: { cvId: 'cv-backend', profileId: 'backend', overlapPercent: 74.99 } });
+  addJobs(home, [job('greenhouse:203')], { decision: { action: 'needs-variant', cvId: null, profileId: null, overlapPercent: 40 } });
+  addJobs(home, [job('greenhouse:204')], { decision: { action: 'needs-variant-confirm', cvId: null, profileId: null, overlapPercent: 5 } });
+  addJobs(home, [job('greenhouse:205')], { decision: { cvId: 'cv-other', profileId: 'other', overlapPercent: 90 } });
+  const result = shortlist(home);
+  assert.deepEqual(result.selected.map((item) => item.jobId), ['greenhouse:201']);
+  assert.equal(result.skipped['low-match'], 1);
+  assert.equal(result.skipped['needs-variant'], 2);
+  assert.equal(result.skipped.profile, 1);
+  assert.deepEqual(result.needsVariant.sort(), ['greenhouse:203', 'greenhouse:204']);
+});
+
+test('shortlist applies the work type, blocklist, duplicate, company and source checks', (t) => {
+  const home = world(t, { sources: ['greenhouse'] });
+  updateDocument(home, 'config', (config) => {
+    config.companyBlocklist = ['Blocked Co'];
+  });
+  updateDocument(home, 'applications', (doc) => {
+    doc.applications.push({ jobId: 'greenhouse:301', source: 'greenhouse', company: 'Already Applied', status: 'applied', appliedDate: '2026-11-01', submittedAt: '2026-11-01T10:00:00.000Z', mode: 'auto' });
+    doc.applications.push({ jobId: 'greenhouse:999', source: 'greenhouse', company: 'Recent Co', status: 'applied', appliedDate: '2026-12-05', submittedAt: '2026-12-05T10:00:00.000Z', mode: 'auto' });
+  });
+  addJobs(home, [
+    job('greenhouse:300', { workType: 'onsite' }),
+    job('greenhouse:301'),
+    job('greenhouse:302', { company: 'Blocked Co' }),
+    job('greenhouse:303', { company: 'Recent Co' }),
+    job('lever:11111111-1111-4111-8111-111111111111'),
+    job('greenhouse:304'),
+  ]);
+  const result = shortlist(home);
+  assert.deepEqual(result.selected.map((item) => item.jobId), ['greenhouse:304']);
+  assert.equal(result.skipped.worktype, 1);
+  assert.equal(result.skipped.duplicate, 1);
+  assert.equal(result.skipped.blocklist, 1);
+  assert.equal(result.skipped.company, 1);
+  assert.equal(result.skipped.source, 1);
+});
+
+test('shortlist skips a job whose description is missing, lists it and never decides it', (t) => {
+  const home = world(t);
+  addJobs(home, [job('greenhouse:401', { noDescription: true, noDecision: true })]);
+  addJobs(home, [job('greenhouse:402')]);
+  const result = shortlist(home);
+  assert.deepEqual(result.selected.map((item) => item.jobId), ['greenhouse:402']);
+  assert.deepEqual(result.noDescription, ['greenhouse:401']);
+  assert.equal(result.skipped['no-description'], 1);
+  assert.equal(result.decided, 0);
+  assert.equal(jobsOf(home)['greenhouse:401'].cvDecision, undefined);
+});
+
+test('shortlist decides jobs that have a description but no current decision', (t) => {
+  const home = world(t);
+  addJobs(home, [job('greenhouse:501', { noDecision: true }), job('greenhouse:502', { noDecision: true })]);
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs['greenhouse:502'].cvDecision = { action: 'use', cvId: 'cv-backend', profileId: 'backend', overlapPercent: 100, jobTitle: 'An older title', descriptionSha256: doc.jobs['greenhouse:502'].descriptionSha256, decidedAt: NOW };
+  });
+  addJobs(home, [job('greenhouse:503', { company: 'Other Co' })], { decision: { cvId: 'cv-backend', profileId: 'backend', overlapPercent: 100 } });
+  const result = shortlist(home);
+  assert.equal(result.decided, 2);
+  assert.equal(result.selected.length, 3);
+  assert.equal(jobsOf(home)['greenhouse:501'].cvDecision.action, 'use');
+  assert.equal(jobsOf(home)['greenhouse:501'].cvDecision.decidedAt, NOW);
+  assert.equal(jobsOf(home)['greenhouse:502'].cvDecision.jobTitle, 'Backend Engineer');
+});
+
+test('shortlist saves a needs-variant decision for a poor match and does not select it', (t) => {
+  const home = world(t);
+  addJobs(home, [job('greenhouse:511', { title: 'Pastry Chef', noDecision: true })], { description: 'Requirements\n- Baking and laminating dough' });
+  const result = shortlist(home);
+  assert.equal(result.decided, 1);
+  assert.deepEqual(result.selected, []);
+  assert.deepEqual(result.needsVariant, ['greenhouse:511']);
+  assert.match(jobsOf(home)['greenhouse:511'].cvDecision.action, /^needs-variant/);
+});
+
+test('shortlist takes at most one job per company, ranks by match then recency, and skips companies already queued', (t) => {
+  const home = world(t);
+  addJobs(home, [
+    job('greenhouse:601', { company: 'Twin Co', lastSeenAt: '2026-12-01T00:00:00.000Z' }),
+    job('greenhouse:602', { company: 'Twin Co, Inc.', lastSeenAt: '2026-12-09T00:00:00.000Z' }),
+    job('greenhouse:603', { company: 'Queued Co' }),
+    job('greenhouse:604', { company: 'Solo Co' }),
+  ]);
+  addJobs(home, [job('greenhouse:605', { company: 'Queued Co', status: 'potential', selectedProfileId: 'backend' })]);
+  const result = shortlist(home);
+  assert.deepEqual(result.selected.map((item) => item.jobId).sort(), ['greenhouse:602', 'greenhouse:604']);
+  assert.equal(result.skipped['company-queued'], 2);
+  assert.equal(result.queueBefore, 1);
+  assert.equal(jobsOf(home)['greenhouse:601'].status, 'new');
+
+  const ranked = world(t);
+  addJobs(ranked, [job('greenhouse:611', { lastSeenAt: '2026-12-02T00:00:00.000Z' }), job('greenhouse:612', { lastSeenAt: '2026-12-08T00:00:00.000Z' })]);
+  addJobs(ranked, [job('greenhouse:613', { lastSeenAt: '2026-12-01T00:00:00.000Z' })], { decision: { cvId: 'cv-backend', profileId: 'backend', overlapPercent: 100 } });
+  updateDocument(ranked, 'jobs', (doc) => {
+    doc.jobs['greenhouse:611'].cvDecision.overlapPercent = 80;
+    doc.jobs['greenhouse:612'].cvDecision.overlapPercent = 80;
+  });
+  assert.deepEqual(shortlist(ranked).selected.map((item) => item.jobId), ['greenhouse:613', 'greenhouse:612', 'greenhouse:611']);
+});
+
+test('shortlist fills the queue up to the target: twice the cap, between 3 and 20, or --max', (t) => {
+  const many = (home, count) => addJobs(home, Array.from({ length: count }, (_, index) => job(`greenhouse:${700 + index}`)));
+
+  const capThree = world(t, { cap: 3 });
+  many(capThree, 10);
+  const first = shortlist(capThree);
+  assert.equal(first.target, 6);
+  assert.equal(first.selected.length, 6);
+  assert.equal(first.skipped['queue-full'], 4);
+  const again = shortlist(capThree);
+  assert.equal(again.queueBefore, 6);
+  assert.equal(again.selected.length, 0);
+  assert.equal(again.skipped['queue-full'], 4);
+
+  const capOne = world(t, { cap: 1 });
+  many(capOne, 10);
+  assert.equal(shortlist(capOne).target, 3);
+
+  const capTen = world(t, { cap: 10 });
+  many(capTen, 25);
+  const big = shortlist(capTen);
+  assert.equal(big.target, 20);
+  assert.equal(big.selected.length, 20);
+
+  const capped = world(t, { cap: 3 });
+  many(capped, 10);
+  const max = shortlist(capped, { max: 2 });
+  assert.equal(max.target, 2);
+  assert.equal(max.selected.length, 2);
+  assert.equal(shortlist(capped, { max: '4' }).selected.length, 2);
+  assert.throws(() => shortlist(capped, { max: '-1' }), (err) => err instanceof UserError && /--max/.test(err.message));
+  assert.throws(() => shortlist(capped, { max: 'many' }), (err) => err instanceof UserError && /--max/.test(err.message));
+});
+
+test('shortlist can be limited to chosen profiles and refuses an unknown one', (t) => {
+  const home = makeHome(t);
+  setupConfig(home);
+  setupProfiles(home, [
+    profileInput(),
+    profileInput({ id: 'data', name: 'Data', cvId: 'cv-data', cvTitle: 'Data CV', search: { keywords: ['Data'], locations: ['Remote'], workTypes: ['remote'] } }),
+  ]);
+  addJobs(home, [job('greenhouse:801')], { decision: { cvId: 'cv-backend', profileId: 'backend', overlapPercent: 100 } });
+  addJobs(home, [job('greenhouse:802')], { decision: { cvId: 'cv-data', profileId: 'data', overlapPercent: 100 } });
+  const only = shortlist(home, { profileIds: ['data'] });
+  assert.deepEqual(only.selected.map((item) => [item.jobId, item.profileId]), [['greenhouse:802', 'data']]);
+  assert.equal(only.skipped.profile, 1);
+  const rest = shortlist(home);
+  assert.deepEqual(rest.selected.map((item) => [item.jobId, item.profileId]), [['greenhouse:801', 'backend']]);
+  assert.throws(() => shortlist(home, { profileIds: ['nope'] }), (err) => err instanceof UserError && /No search profile/.test(err.message));
+});
+
+test('shortlist leaves jobs that are not new alone', (t) => {
+  const home = world(t);
+  addJobs(home, [job('greenhouse:901', { status: 'skipped' }), job('greenhouse:902', { status: 'applied' }), job('greenhouse:903', { status: 'closed' }), job('greenhouse:904', { hidden: true }), job('greenhouse:905')]);
+  const result = shortlist(home);
+  assert.deepEqual(result.selected.map((item) => item.jobId), ['greenhouse:905']);
+  assert.deepEqual(result.skipped, {});
+});
+
+function reportWorld(t) {
+  const home = world(t);
+  addJobs(home, [
+    job('greenhouse:1001', { company: 'Held Co', status: 'potential', selectedProfileId: 'backend' }),
+    job('greenhouse:1002', { company: 'Blocked Co', status: 'potential', selectedProfileId: 'backend' }),
+    job('greenhouse:1003', { company: 'Sent Co', status: 'applied' }),
+    job('greenhouse:1004', { company: 'Old Co', status: 'applied' }),
+    job('greenhouse:1005', { company: 'Pending Co', status: 'applied' }),
+  ]);
+  updateDocument(home, 'applications', (doc) => {
+    doc.applications.push(
+      { jobId: 'greenhouse:1003', source: 'greenhouse', title: 'Backend Engineer', company: 'Sent Co', status: 'applied', appliedDate: '2026-12-10', localDate: '2026-12-10', submittedAt: '2026-12-10T08:00:00.000Z', mode: 'auto', remoteId: '6f9619ff-8b86-4011-b42d-00c04fc964ff' },
+      { jobId: 'greenhouse:1004', source: 'greenhouse', title: 'Backend Engineer', company: 'Old Co', status: 'applied', appliedDate: '2026-12-01', localDate: '2026-12-01', submittedAt: '2026-12-01T08:00:00.000Z', mode: 'assisted' },
+      { jobId: 'lever:newer', source: 'lever', title: 'Platform Engineer', company: 'Newer Co', status: 'applied', appliedDate: '2026-12-10', localDate: '2026-12-10', submittedAt: '2026-12-10T09:00:00.000Z', mode: 'auto' },
+    );
+  });
+  updateDocument(home, 'pending', (doc) => {
+    doc.pending.push({ jobId: 'greenhouse:1005', source: 'greenhouse', title: 'Backend Engineer', company: 'Pending Co', mode: 'auto', submittedAt: '2026-12-10T09:30:00.000Z', localDate: '2026-12-10' });
+  });
+  addHold(home, { jobId: 'greenhouse:1001', kind: 'check', reason: 'A human check is on screen.', now: '2026-12-10T09:45:00.000Z' });
+  return home;
+}
+
+test('report lists what was sent, what waits for the user and today\'s cap', (t) => {
+  const home = reportWorld(t);
+  const report = reportAutopilot(home, { now: NOW, timeZone: TZ });
+  assert.equal(report.generatedAt, NOW);
+  assert.deepEqual(report.autopilot, { on: true, enabledAt: NOW });
+  assert.equal(report.since, '2026-12-09T10:00:00.000Z');
+  assert.equal(report.dashboardUrl, 'https://cvbuilderkit.com/applications');
+  assert.deepEqual(report.sent.map((item) => [item.jobId, item.synced]), [['lever:newer', false], ['greenhouse:1003', true]]);
+  assert.deepEqual(Object.keys(report.sent[0]).sort(), ['company', 'jobId', 'mode', 'source', 'submittedAt', 'synced', 'title']);
+  assert.equal(report.sent[0].company, 'Newer Co');
+  assert.equal(report.today.sent, 3);
+  assert.equal(report.today.capRemaining, 0);
+  assert.equal(report.today.pausedToday, false);
+  assert.equal(report.today.linkedinOff, null);
+  assert.equal(typeof report.today.linkedinRemaining, 'number');
+  assert.deepEqual(report.needsYou.held, [{ jobId: 'greenhouse:1001', title: 'Backend Engineer', company: 'Held Co', kind: 'check', reason: 'A human check is on screen.', at: '2026-12-10T09:45:00.000Z' }]);
+  assert.equal(report.needsYou.pending.length, 1);
+  assert.equal(report.needsYou.pending[0].jobId, 'greenhouse:1005');
+  assert.equal(report.needsYou.pending[0].company, 'Pending Co');
+  assert.deepEqual(report.needsYou.blocked.map((item) => item.jobId), ['greenhouse:1002']);
+  const blocked = report.needsYou.blocked[0];
+  assert.equal(blocked.company, 'Blocked Co');
+  assert.ok(blocked.blockers.length > 0);
+  assert.ok(blocked.blockers.every((entry) => typeof entry.gate === 'string' && entry.gate !== 'limits'));
+  assert.deepEqual(blocked.questions, []);
+  assert.deepEqual(report.needsYou.unsynced.jobIds.sort(), ['greenhouse:1004', 'lever:newer']);
+  assert.equal(report.needsYou.unsynced.count, 2);
+  assert.match(report.needsYou.unsynced.action, /apply mark-synced/);
+  assert.equal(report.queue.shortlisted, 2);
+  assert.equal(report.queue.ready, 0);
+  assert.match(report.note, /text from the job site/);
+});
+
+test('report honours since and rejects a bad timestamp', (t) => {
+  const home = reportWorld(t);
+  const wide = reportAutopilot(home, { since: '2026-11-30T00:00:00Z', now: NOW, timeZone: TZ });
+  assert.equal(wide.since, '2026-11-30T00:00:00.000Z');
+  assert.equal(wide.sent.length, 3);
+  const narrow = reportAutopilot(home, { since: '2026-12-10T08:30:00Z', now: NOW, timeZone: TZ });
+  assert.deepEqual(narrow.sent.map((item) => item.jobId), ['lever:newer']);
+  assert.throws(() => reportAutopilot(home, { since: 'yesterday', now: NOW, timeZone: TZ }), (err) => err instanceof UserError && /--since/.test(err.message));
+});
+
+test('report is read-only and works with autopilot off', (t) => {
+  const home = world(t, { autopilot: false });
+  const before = JSON.stringify([readDocument(home, 'config'), readDocument(home, 'jobs'), readDocument(home, 'applications')]);
+  const report = reportAutopilot(home, { now: NOW, timeZone: TZ });
+  assert.deepEqual(report.autopilot, { on: false, enabledAt: null });
+  assert.deepEqual(report.sent, []);
+  assert.deepEqual(report.needsYou.held, []);
+  assert.equal(JSON.stringify([readDocument(home, 'config'), readDocument(home, 'jobs'), readDocument(home, 'applications')]), before);
+});
+
+test('CLI autopilot on needs --accept-risk, then the preflight, then turns autopilot and unattended on', (t) => {
+  const home = makeHome(t);
+  const noRisk = runCli(home, ['autopilot', 'on']);
+  assert.equal(noRisk.status, 2);
+  assert.ok(JSON.parse(noRisk.stderr).error.includes(AUTOPILOT_NOTICE));
+  assert.match(JSON.parse(noRisk.stderr).error, /--accept-risk/);
+
+  const blocked = runCli(home, ['autopilot', 'on', '--accept-risk']);
+  assert.equal(blocked.status, 2);
+  assert.match(JSON.parse(blocked.stderr).error, /Autopilot cannot start yet/);
+  assert.equal(readDocument(home, 'config').apply.autopilot ?? null, null);
+  assert.equal(readDocument(home, 'config').apply.unattended ?? null, null);
+});
+
+test('CLI autopilot preflight, on, status, off, shortlist and report end to end', (t) => {
+  const home = makeHome(t);
+  setupConfig(home, { autopilot: false });
+  setupProfiles(home);
+  updateDocument(home, 'config', (config) => {
+    setApplicant(config, { firstName: 'Jane', lastName: 'Doe', email: 'jane@example.com', cvId: 'cv-backend' }, { confirmed: true, now: NOW });
+    config.connector = { verifiedAt: NOW, cvCount: 1 };
+  });
+  const pre = runCli(home, ['autopilot', 'preflight']);
+  assert.equal(pre.status, 0, pre.stderr);
+  const preflight = JSON.parse(pre.stdout);
+  assert.equal(preflight.ready, false);
+  assert.ok(ids(preflight.blockers).includes('agent-browser'));
+  assert.ok(Array.isArray(preflight.warnings) && Array.isArray(preflight.info));
+
+  const shortlistOff = runCli(home, ['autopilot', 'shortlist']);
+  assert.equal(shortlistOff.status, 2);
+  assert.match(JSON.parse(shortlistOff.stderr).error, /Autopilot is off/);
+
+  updateDocument(home, 'config', (config) => enableAutopilot(config, true, NOW));
+  const status = JSON.parse(runCli(home, ['status', '--browser', 'chrome']).stdout);
+  assert.deepEqual(status.apply.autopilot, { on: true, enabledAt: NOW, riskAcceptedAt: NOW });
+  assert.equal(status.apply.unattended.on, true);
+
+  addJobs(home, [job('greenhouse:1101')]);
+  const listed = runCli(home, ['autopilot', 'shortlist', '--max', '1', '--profile', 'backend']);
+  assert.equal(listed.status, 0, listed.stderr);
+  const result = JSON.parse(listed.stdout);
+  assert.deepEqual(result.selected.map((item) => item.jobId), ['greenhouse:1101']);
+  assert.equal(result.target, 1);
+  assert.equal(readDocument(home, 'jobs').jobs['greenhouse:1101'].status, 'potential');
+
+  const reported = runCli(home, ['autopilot', 'report', '--since', '2026-12-01T00:00:00Z']);
+  assert.equal(reported.status, 0, reported.stderr);
+  const report = JSON.parse(reported.stdout);
+  assert.equal(report.autopilot.on, true);
+  assert.equal(report.since, '2026-12-01T00:00:00.000Z');
+  assert.equal(report.queue.shortlisted, 1);
+  assert.equal(runCli(home, ['autopilot', 'report', '--since', 'soon']).status, 2);
+
+  const off = runCli(home, ['autopilot', 'off']);
+  assert.equal(off.status, 0, off.stderr);
+  assert.deepEqual(JSON.parse(off.stdout), { autopilot: false, wasOn: true, unattendedWasOn: true });
+  const config = readDocument(home, 'config');
+  assert.equal(config.apply.autopilot, null);
+  assert.equal(config.apply.unattended, null);
+  assert.equal(runCli(home, ['autopilot', 'bogus']).status, 2);
+  assert.equal(runCli(home, ['autopilot', 'preflight', '--browser', 'firefox']).status, 2);
+});
