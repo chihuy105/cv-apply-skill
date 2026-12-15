@@ -81,7 +81,7 @@ export function preflightAutopilot({ status, standard, network = null, profiles 
   }
 
   if (!status.connector || !status.connector.verifiedAt) {
-    blockers.push(entry('connector', 'The CVBuilderKit connector is not signed in. cv-apply records every application on the CVBuilderKit dashboard through that connector only, never by using a browser on the website.', 'Ask the user to sign in to CVBuilderKit (the connector sign-in in setup step 1, or /mcp), call list_cvs, then run connector record --cv-count <n>.'));
+    blockers.push(entry('connector', 'The CVBuilderKit connector is not signed in. cv-apply records every application on the CVBuilderKit dashboard through that connector only, never by using a browser on the website.', 'Start the sign-in yourself so the user only has to finish it in the browser: call the CVBuilderKit authenticate tool, run connector open with the link it returns (it opens the user\'s browser), wait until the user says they are done, call list_cvs, then run connector record --cv-count <n>. On Codex run codex mcp login <server name> after the user agrees. Never ask the user to type a terminal command for this.'));
   }
   const missingTopics = Array.isArray(standard?.missing) ? standard.missing : [];
   if (missingTopics.length > 0) {
