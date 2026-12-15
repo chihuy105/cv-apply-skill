@@ -18,11 +18,13 @@ import {
   listPending,
   parseAutoReview,
   prepareApply,
+  readyApply,
   pruneSubmissions,
   recordApplyStop,
   releaseHold,
   removePending,
 } from '../scripts/lib/apply.mjs';
+import { abortBrowserApply, startBrowserApply } from '../scripts/lib/browser-apply.mjs';
 import { allowance, normalizeLimits, submittedRecords } from '../scripts/lib/apply-limits.mjs';
 import { withRunLock } from '../scripts/lib/discover.mjs';
 import { parseGreenhouseForm } from '../scripts/lib/forms.mjs';
@@ -130,6 +132,7 @@ function setupReadyHome(t, { complianceRequired = false } = {}) {
       location: 'Remote, Canada',
       status: 'potential',
       selectedProfileId: profileId,
+      workType: 'remote',
       descriptionSha256: null,
       alternates: [],
       cvDecision: {
@@ -414,6 +417,7 @@ test('prepareApply evaluates each gate failing on its own', (t) => {
         easyApply: true,
         status: 'potential',
         selectedProfileId: profileId,
+        workType: 'remote',
         descriptionSha256: null,
         alternates: [],
         cvDecision: { action: 'use', cvId, profileId, overlapPercent: 75, jobTitle: 'Backend Engineer', descriptionSha256: null, decidedAt: NOW },
@@ -554,6 +558,7 @@ test('prepareApply evaluates each gate failing on its own', (t) => {
         easyApply: true,
         status: 'potential',
         selectedProfileId: profileId,
+        workType: 'remote',
         descriptionSha256: null,
         alternates: [],
         cvDecision: { action: 'use', cvId, profileId, overlapPercent: 75, jobTitle: 'Backend Engineer (Python)', descriptionSha256: null, decidedAt: NOW },
@@ -1489,6 +1494,7 @@ test('prepareApply plans LinkedIn Easy Apply fields, saved form questions, and L
       easyApply: true,
       status: 'potential',
       selectedProfileId: profileId,
+      workType: 'remote',
       descriptionSha256: null,
       alternates: [],
       cvDecision: { action: 'use', cvId, profileId, overlapPercent: 80, jobTitle: 'Backend Engineer (Python)', descriptionSha256: null, decidedAt: NOW },
@@ -1667,4 +1673,95 @@ test('prepareApply readies a Greenhouse EU job only with a matching saved page a
 
   const { home, jobId } = setupReadyHome(t);
   assert.equal(gateOf(prepareApply(home, jobId, { now: NOW, timeZone: TZ }), 'form').ok, true);
+});
+
+test('prepareApply refuses a job whose work type is not one the search profile wants', (t) => {
+  const { home, jobId } = setupReadyHome(t);
+  const gateFor = () => gateOf(prepareApply(home, jobId, { now: NOW, timeZone: TZ }), 'worktype');
+  assert.equal(gateFor().ok, true);
+
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[jobId].workType = 'onsite';
+  });
+  const onsite = gateFor();
+  assert.equal(onsite.ok, false);
+  assert.match(onsite.reason, /wants remote jobs, but this job is on-site/);
+
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[jobId].workType = null;
+  });
+  const unknown = gateFor();
+  assert.equal(unknown.ok, false);
+  assert.match(unknown.reason, /cannot tell this job's work type/);
+
+  updateDocument(home, 'profiles', (doc) => {
+    doc.profiles[0].search.workTypes = [];
+  });
+  assert.equal(gateFor().ok, true);
+
+  updateDocument(home, 'profiles', (doc) => {
+    doc.profiles[0].search.workTypes = ['remote', 'hybrid'];
+  });
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[jobId].workType = 'hybrid';
+  });
+  assert.equal(gateFor().ok, true);
+});
+
+test('readyApply lists every shortlisted job with its blockers and open questions and writes nothing', (t) => {
+  const { home, jobId } = setupReadyHome(t);
+  const before = readFileSync(join(home, 'jobs.json'), 'utf8');
+  const ready = readyApply(home, { now: NOW, timeZone: TZ });
+  assert.equal(ready.shortlisted, 1);
+  assert.equal(ready.jobs[0].jobId, jobId);
+  assert.equal(ready.jobs[0].workType, 'remote');
+  assert.equal(readFileSync(join(home, 'jobs.json'), 'utf8'), before);
+  assert.equal(ready.unsynced.count, 0);
+  assert.equal(ready.unsynced.action, null);
+
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[jobId].workType = 'onsite';
+  });
+  const blocked = readyApply(home, { now: NOW, timeZone: TZ });
+  assert.equal(blocked.ready, ready.ready - (ready.jobs[0].ready ? 1 : 0));
+  assert.equal(blocked.jobs[0].ready, false);
+  assert.deepEqual(blocked.blockedByGate.worktype, 1);
+  assert.ok(blocked.jobs[0].blockers.some((b) => b.gate === 'worktype'));
+});
+
+test('readyApply reports applications that are not on CVBuilderKit yet and says how to fix it', (t) => {
+  const { home, jobId } = setupReadyHome(t);
+  recordApplication(home, { jobId, status: 'applied', appliedDate: '2026-12-01' }, { now: NOW, timeZone: TZ });
+  const ready = readyApply(home, { now: NOW, timeZone: TZ });
+  assert.equal(ready.unsynced.count, 1);
+  assert.deepEqual(ready.unsynced.jobIds, [jobId]);
+  assert.match(ready.unsynced.action, /run \/mcp and sign in to CVBuilderKit/);
+});
+
+test('a browser application outside cv-apply blocks every other application until it is recorded or dropped', (t) => {
+  const { home, jobId } = setupReadyHome(t);
+  const started = startBrowserApply(home, jobId, { route: 'chrome', now: NOW });
+  assert.equal(started.jobId, jobId);
+  assert.equal(started.route, 'chrome');
+  assert.throws(() => prepareApply(home, jobId, { now: NOW, timeZone: TZ }), /not recorded yet/);
+  assert.throws(() => startBrowserApply(home, 'greenhouse:other', { now: NOW }), UserError);
+  assert.throws(() => withLock(home, () => acquireApplyLock(home, jobId, NOW)), /not recorded yet/);
+
+  const aborted = abortBrowserApply(home, jobId);
+  assert.equal(aborted.dropped, true);
+  assert.equal(prepareApply(home, jobId, { now: NOW, timeZone: TZ }).jobId, jobId);
+
+  startBrowserApply(home, jobId, { route: 'devtools', now: NOW });
+  const recorded = recordApplication(home, { jobId, status: 'applied', appliedDate: '2026-12-01', notes: 'sent in Chrome' }, { now: NOW, timeZone: TZ });
+  assert.equal(recorded.outcome, 'recorded');
+  assert.equal(readDocument(home, 'pending').browserApplies.length, 0);
+  assert.equal(abortBrowserApply(home, jobId).dropped, false);
+});
+
+test('startBrowserApply refuses an unknown or already applied job and a bad route', (t) => {
+  const { home, jobId } = setupReadyHome(t);
+  assert.throws(() => startBrowserApply(home, 'linkedin:0', { now: NOW }), /not found/);
+  assert.throws(() => startBrowserApply(home, jobId, { route: 'vpn', now: NOW }), /--route must be/);
+  recordApplication(home, { jobId, status: 'applied', appliedDate: '2026-12-01' }, { now: NOW, timeZone: TZ });
+  assert.throws(() => startBrowserApply(home, jobId, { now: NOW }), /already marked applied/);
 });

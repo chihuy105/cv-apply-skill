@@ -41,7 +41,8 @@ import { addManualJobFromInput } from './lib/manual.mjs';
 import { forgetDescription, showJob } from './lib/descriptions.mjs';
 import { parseSearchUrl } from './lib/search-url.mjs';
 import { listApplications, listJobs, markApplicationSynced, recordApplication, selectJobs, unselectJobs, updateApplication } from './lib/applications.mjs';
-import { abortApply, completeSubmit, forgetSubmission, listPending, prepareApply, releaseHold, removePending } from './lib/apply.mjs';
+import { abortBrowserApply, startBrowserApply } from './lib/browser-apply.mjs';
+import { abortApply, completeSubmit, forgetSubmission, listPending, prepareApply, readyApply, releaseHold, removePending } from './lib/apply.mjs';
 import { closeApplyWindow, fillApply, questionsApply, resultApply, reviewApply, sendApply } from './lib/apply-run.mjs';
 import { createFormBrowser } from './lib/form-browser.mjs';
 import { createLinkedInBrowser } from './lib/linkedin-browser.mjs';
@@ -83,6 +84,8 @@ const USAGE = `Usage: cv-apply <command>
   apply list [--status <s...>] [--unsynced]
   apply questions <jobId>     (reads a Greenhouse, Lever or Ashby job's application form; an Ashby form in a read-only window; sends nothing)
   apply prepare <jobId> [--allow-same-company] [--unattended]  (builds and checks the apply plan; sends nothing)
+  apply ready  (read-only: every shortlisted job's blockers and open questions, and applications not on CVBuilderKit yet)
+  apply browser-start <jobId> [--route chrome|devtools|other] / apply browser-abort <jobId>  (marks an application you submit in another browser; no other application starts until it is recorded or dropped)
   apply fill <jobId>            (fills the job's Greenhouse, Lever or Ashby form in its own window and stops for review with a send token; sends nothing)
   apply review <jobId>          (reads the open form window again; sends nothing)
   apply send <jobId> --token <token>  (sends the reviewed Greenhouse, Lever or Ashby form once; only after the user typed send, or for an unattended Greenhouse or Lever plan with the passed auto review as JSON on stdin)
@@ -195,6 +198,7 @@ async function run(argv) {
       job: { type: 'string' },
       confirmed: { type: 'boolean' },
       'allow-same-company': { type: 'boolean' },
+      route: { type: 'string' },
       unattended: { type: 'boolean' },
       token: { type: 'string' },
       bind: { type: 'boolean' },
@@ -391,6 +395,18 @@ async function run(argv) {
       if (sub === 'questions' && rest.length === 1) {
         assertNoApplyLock(home);
         print(await questionsApply(home, rest[0], { browserFactory: formBrowserFactory }));
+        return 0;
+      }
+      if (sub === 'browser-start' && rest.length === 1) {
+        print(startBrowserApply(home, rest[0], { route: values.route ?? 'chrome' }));
+        return 0;
+      }
+      if (sub === 'browser-abort' && rest.length === 1) {
+        print(abortBrowserApply(home, rest[0]));
+        return 0;
+      }
+      if (sub === 'ready' && rest.length === 0) {
+        print(readyApply(home));
         return 0;
       }
       if (sub === 'prepare' && rest.length === 1) {

@@ -112,6 +112,7 @@ function setupGreenhouse(t) {
       location: 'Remote, Canada',
       status: 'potential',
       selectedProfileId: profileId,
+      workType: 'remote',
       descriptionSha256: null,
       alternates: [],
       cvDecision: {
@@ -232,6 +233,7 @@ function setupLever(t, { location = 'Remote, Canada' } = {}) {
       location: 'Remote, Canada',
       status: 'potential',
       selectedProfileId: profileId,
+      workType: 'remote',
       descriptionSha256: null,
       alternates: [],
       cvDecision: {
@@ -1909,6 +1911,7 @@ function setupAshby(t) {
       location: 'Remote, Canada',
       status: 'potential',
       selectedProfileId: profileId,
+      workType: 'remote',
       descriptionSha256: null,
       alternates: [],
       cvDecision: {
@@ -2867,6 +2870,7 @@ function setupLinkedIn(t, { email = 'alex@example.com', phone = '+84 123 456 789
       easyApply: true,
       status: 'potential',
       selectedProfileId: profileId,
+      workType: 'remote',
       descriptionSha256: null,
       alternates: [],
       cvDecision: { action: 'use', cvId, profileId, overlapPercent: 85, jobTitle: 'Senior Engineer', descriptionSha256: null, decidedAt: NOW },
