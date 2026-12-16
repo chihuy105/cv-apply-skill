@@ -5,7 +5,7 @@ import { DISCOVER_LOCK_DIR, UserError, assertNoApplyLock, browserSessions, disco
 import { MIN_AGENT_BROWSER, compareVersions, linkedinDetailToday, listBoards, listSources } from './settings.mjs';
 import { systemTimeZone } from './apply-limits.mjs';
 import { classifyLinkedInPage, hasSessionCookie } from './linkedin-guard.mjs';
-import { MAX_PAGES, PAGE_SIZE, buildSearchUrls } from './search-url.mjs';
+import { FILTER_WORDS, MAX_PAGES, PAGE_SIZE, buildSearchUrls, droppedFilters } from './search-url.mjs';
 import { appliedJobIds, formatRunMarkdown, jobKey, locationHonoured, mergeJobs, parseSearchResults } from './jobs.mjs';
 import { closeUnseenJobs } from './dedupe.mjs';
 import { BOARD_NAME, SOURCES } from './sources.mjs';
@@ -212,7 +212,7 @@ export function newRunSummary({ startedAt, pages, headed, profileIds, browser })
     profiles: [],
     boards: [],
     searches: [],
-    totals: { pages: 0, found: 0, new: 0, seenAgain: 0, reposts: 0, blocked: 0, closed: 0, incomplete: 0, unrecognisedPages: 0, locationIgnored: 0 },
+    totals: { pages: 0, found: 0, new: 0, seenAgain: 0, reposts: 0, blocked: 0, closed: 0, incomplete: 0, unrecognisedPages: 0, locationIgnored: 0, filtersDropped: 0 },
     newJobs: [],
     descriptions: { saved: 0, fromBoardLists: 0, readOneByOne: 0, deferred: 0, failed: 0, removed: 0, reason: null, jobPages: { limit: 0, opened: 0, saved: 0, failed: 0, failures: [], deferred: 0, reason: null, stop: null } },
     files: null,
@@ -242,7 +242,7 @@ export function locationGate(entry) {
 }
 
 export function newSearch(target) {
-  return { location: target.location, page: target.page, url: target.url, finalUrl: null, cards: 0, incomplete: 0, empty: false, recognised: true, locationShown: null };
+  return { location: target.location, page: target.page, url: target.url, finalUrl: null, cards: 0, incomplete: 0, empty: false, recognised: true, locationShown: null, filtersDropped: [] };
 }
 
 export function recordPage({ search, location, profileId, parsed, page, found, finalUrl = null }) {
@@ -252,6 +252,7 @@ export function recordPage({ search, location, profileId, parsed, page, found, f
     search.recognised = false;
     return true;
   }
+  if (page !== null && finalUrl !== null) search.filtersDropped = droppedFilters(search.url, finalUrl);
   search.cards = parsed.cards.length;
   search.incomplete = parsed.incomplete.length;
   for (const card of parsed.cards) found.push({ profileId, card });
@@ -325,14 +326,27 @@ export function locationIgnoredNote(searches) {
   return `LinkedIn searched a different place than asked for ${places}, so no jobs from ${one ? 'that search were' : 'those searches were'} saved; set ${one ? 'that location' : 'those locations'} again from a LinkedIn search URL for the place.`;
 }
 
+const FILTER_KINDS = { workType: 'work types', seniority: 'seniority levels' };
+
+export function filtersDroppedNote(searches) {
+  const dropped = searches.filter((search) => Array.isArray(search.filtersDropped) && search.filtersDropped.length > 0);
+  if (dropped.length === 0) return null;
+  const names = [...new Set(dropped.flatMap((search) => search.filtersDropped))];
+  const filters = `${names.map((name) => FILTER_WORDS[name] ?? name).join(' and ')} ${names.length === 1 ? 'filter' : 'filters'}`;
+  const pages = dropped.map((search) => `${search.location} page ${search.page + 1}`).join(', ');
+  const one = dropped.length === 1;
+  return `LinkedIn ignored the ${filters} the search profile asked for on ${pages}, so the jobs saved from ${one ? 'that page' : 'those pages'} may include ${names.map((name) => FILTER_KINDS[name] ?? name).join(' or ')} the profile did not ask for.`;
+}
+
 export function linkedInResult(summary) {
   const searches = summary.profiles.flatMap((entry) => entry.searches);
   const misplaced = locationIgnoredNote(searches);
+  const ignoredFilters = filtersDroppedNote(searches);
   const unreadable = searches.some((search) => !search.recognised && !search.locationShown);
   if (searches.length > 0 && unreadable && searches.every((search) => !search.recognised)) {
     return { status: 'error', reason: misplaced ? `${LINKEDIN_NONE_USABLE} ${LINKEDIN_SOME_UNREADABLE} ${misplaced}` : LINKEDIN_UNUSABLE, layout: true };
   }
-  const reason = [unreadable ? LINKEDIN_SOME_UNREADABLE : null, misplaced].filter(Boolean).join(' ') || null;
+  const reason = [unreadable ? LINKEDIN_SOME_UNREADABLE : null, misplaced, ignoredFilters].filter(Boolean).join(' ') || null;
   const places = {};
   for (const entry of summary.profiles) {
     if (entry.skippedLocations.length > 0) places[entry.id] = [...new Set(entry.searches.map((search) => search.location))];
@@ -598,6 +612,7 @@ export async function finishRun({ home, summary, found, scopes, blocklist, clock
       summary.totals.incomplete += search.incomplete;
       if (!search.recognised) summary.totals.unrecognisedPages += 1;
       if (!search.recognised && search.locationShown) summary.totals.locationIgnored += 1;
+      if (Array.isArray(search.filtersDropped) && search.filtersDropped.length > 0) summary.totals.filtersDropped += 1;
     }
   }
   for (const search of summary.searches) {

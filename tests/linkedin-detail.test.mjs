@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { DETAIL_BUDGET_MS, DETAIL_FAILURE_REASONS, DETAIL_MIN_DELAY_MS, DETAIL_READ_SCRIPT, DETAIL_SETTLE_MS, externalApplyUrl, parseJobPage, pickDetailJobs, readLinkedInDetails } from '../scripts/lib/linkedin-detail.mjs';
+import { DETAIL_BUDGET_MS, DETAIL_FAILURE_REASONS, DETAIL_MIN_DELAY_MS, DETAIL_READ_SCRIPT, DETAIL_SETTLE_MS, detailCandidates, externalApplyUrl, parseJobPage, pickDetailJobs, readLinkedInDetails } from '../scripts/lib/linkedin-detail.mjs';
 import { LINKEDIN_DETAIL_DEFAULT, LINKEDIN_DETAIL_MAX, LINKEDIN_DETAIL_SPARE, linkedinDetailLimit, linkedinDetailToday, normalizeCompanyName, setLinkedinDetail } from '../scripts/lib/settings.mjs';
 import { UserError, initHome, readDocument } from '../scripts/lib/store.mjs';
 
@@ -147,6 +147,36 @@ test('pickDetailJobs keeps titled, unblocked jobs of the run profiles, fresh and
   assert.deepEqual(pickDetailJobs(candidates, { profiles, blocklist: ['Contoso Ltd'], limit: 10 }).jobs.at(-1).sourceId, '4200000004');
   assert.deepEqual(pickDetailJobs(candidates, { profiles, blocklist: [], limit: 0 }), { jobs: [], deferred: 6 });
   assert.deepEqual(pickDetailJobs(candidates, { profiles, blocklist: [], limit: -1 }), { jobs: [], deferred: 0 });
+});
+
+test('pickDetailJobs skips a job whose known work type no matching profile accepts', () => {
+  const remoteOnly = [
+    { id: 'mobile', search: { keywords: ['Flutter'], workTypes: ['remote'] } },
+    { id: 'leader', search: { keywords: ['Engineering Manager'], workTypes: [] } },
+  ];
+  const candidates = [
+    candidate('4200000001', { workType: 'hybrid' }),
+    candidate('4200000002', { workType: 'remote' }),
+    candidate('4200000003', { workType: null }),
+    candidate('4200000004'),
+    candidate('4200000005', { title: 'Engineering Manager, Flutter', workType: 'onsite', profileIds: ['mobile', 'leader'] }),
+    candidate('4200000006', { workType: 'onsite', profileIds: ['mobile', 'leader'] }),
+  ];
+  const picked = pickDetailJobs(candidates, { profiles: remoteOnly, limit: 10 });
+  assert.deepEqual(picked.jobs.map((job) => job.sourceId).sort(), ['4200000002', '4200000003', '4200000004', '4200000005']);
+  assert.equal(picked.deferred, 0);
+  const anyType = pickDetailJobs(candidates, { profiles: [{ id: 'mobile', search: { keywords: ['Flutter'] } }], limit: 10 });
+  assert.ok(anyType.jobs.some((job) => job.sourceId === '4200000001'));
+});
+
+test('detailCandidates carries the job work type, null when unknown', () => {
+  const base = { source: 'linkedin', status: 'new', title: 'Flutter Engineer', profileIds: ['mobile'] };
+  const [hybrid, unknown] = detailCandidates([
+    { ...base, id: 'linkedin:4200000001', sourceId: '4200000001', workType: 'hybrid' },
+    { ...base, id: 'linkedin:4200000002', sourceId: '4200000002' },
+  ]);
+  assert.equal(hybrid.workType, 'hybrid');
+  assert.equal(unknown.workType, null);
 });
 
 test('readLinkedInDetails reads each picked job page with a pause, three guards and one close', async () => {

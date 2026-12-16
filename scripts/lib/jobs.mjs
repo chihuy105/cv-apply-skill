@@ -1,6 +1,7 @@
 import { CLOSE_UNSEEN_DAYS, createDuplicateIndex, normalizeText, placeMatches, reopenIfClosedUnseen } from './dedupe.mjs';
 import { normalizeCompanyName } from './settings.mjs';
 import { JOB_SOURCES, SOURCES } from './sources.mjs';
+import { FILTER_WORDS } from './search-url.mjs';
 
 export { placeMatches } from './dedupe.mjs';
 
@@ -411,6 +412,8 @@ export function formatRunMarkdown(summary) {
     if (unrecognised.length > 0) lines.push(`Not recognised: ${unrecognised.map((search) => `${search.location} page ${search.page + 1}`).join(', ')}.`);
     const misplaced = profile.searches.filter((search) => search.locationShown);
     if (misplaced.length > 0) lines.push(`Location ignored by LinkedIn: ${misplaced.map((search) => `${search.location} page ${search.page + 1} showed ${search.locationShown}`).join(', ')}; jobs from those pages were not saved. Set the location again from a LinkedIn search URL for the place (setup step 3).`);
+    const filtered = profile.searches.filter((search) => Array.isArray(search.filtersDropped) && search.filtersDropped.length > 0);
+    if (filtered.length > 0) lines.push(`Filters ignored by LinkedIn: ${filtered.map((search) => `${search.location} page ${search.page + 1} dropped the ${search.filtersDropped.map((name) => FILTER_WORDS[name] ?? name).join(' and ')} filter`).join(', ')}; jobs from those pages were saved, but may not match the profile's work type or seniority.`);
     const skipped = Array.isArray(profile.skippedLocations) ? profile.skippedLocations : [];
     const tried = [...new Set(profile.searches.map((search) => search.location))];
     if (profile.locationMode === 'fallback' && (tried.length > 1 || skipped.length > 0)) {
