@@ -6,7 +6,7 @@ import { MIN_AGENT_BROWSER, compareVersions, linkedinDetailToday, listBoards, li
 import { systemTimeZone } from './apply-limits.mjs';
 import { classifyLinkedInPage, hasSessionCookie } from './linkedin-guard.mjs';
 import { FILTER_WORDS, MAX_PAGES, PAGE_SIZE, buildSearchUrls, droppedFilters } from './search-url.mjs';
-import { appliedJobIds, formatRunMarkdown, jobKey, locationHonoured, mergeJobs, parseSearchResults } from './jobs.mjs';
+import { appliedJobIds, formatRunMarkdown, jobKey, locationHonoured, mergeJobs, parseSearchResults, reconcileJobWorkType } from './jobs.mjs';
 import { closeUnseenJobs, createDuplicateIndex } from './dedupe.mjs';
 import { BOARD_NAME, jobRoutes, SOURCES } from './sources.mjs';
 import { acceptsBoardDescription, pruneDescriptions, saveBoardDescriptions } from './descriptions.mjs';
@@ -496,58 +496,80 @@ function noteDescriptions(summary, note) {
   summary.descriptions.reason = summary.descriptions.reason ? `${summary.descriptions.reason} ${note}` : note;
 }
 
-function applyDescriptionReads(home, doc, { textsBySource, details, failed, reasons = new Map(), now }) {
+function isProtectedJob(job, applied) {
+  return !job || job.status === 'applied' || applied.has(job.id) || job.status === 'skipped' || job.status === 'closed';
+}
+
+function applyDescriptionReads(home, doc, { textsBySource, details, failed, reasons = new Map(), now, observedAt = now, appliedIds = [] }) {
   const index = createDuplicateIndex(doc.jobs);
   const canonicalIdOf = (id) => (Object.hasOwn(doc.jobs, id) ? doc.jobs[id] : index.alternateOf(id))?.id ?? id;
+  const applied = new Set(appliedIds);
   for (const rawId of failed) {
     const id = canonicalIdOf(rawId);
-    if (!Object.hasOwn(doc.jobs, id) || doc.jobs[id].descriptionFile) continue;
-    doc.jobs[id].descriptionFailedAt = now;
+    if (!Object.hasOwn(doc.jobs, id)) continue;
+    const job = doc.jobs[id];
+    if (isProtectedJob(job, applied) || job.descriptionFile) continue;
+    job.descriptionFailedAt = now;
     const reason = reasons.get(rawId) ?? reasons.get(id);
-    if (reason !== undefined) doc.jobs[id].descriptionFailedReason = reason;
-    else delete doc.jobs[id].descriptionFailedReason;
+    if (reason !== undefined) job.descriptionFailedReason = reason;
+    else delete job.descriptionFailedReason;
   }
   const saved = {};
   const errors = [];
   for (const [kind, texts] of textsBySource) {
-    const remapped = new Map();
+    const activeTexts = new Map();
     for (const [rawId, text] of texts) {
       const id = canonicalIdOf(rawId);
-      if (!remapped.has(id)) remapped.set(id, text);
+      if (Object.hasOwn(doc.jobs, id) && !isProtectedJob(doc.jobs[id], applied) && !activeTexts.has(id)) {
+        activeTexts.set(id, text);
+      }
     }
-    const written = saveBoardDescriptions(home, doc, remapped, { now, onlyMissing: true, source: kind });
+    const written = saveBoardDescriptions(home, doc, activeTexts, { now, onlyMissing: true, source: kind });
     if (written.errors.length > 0) errors.push(`${written.errors.length} job descriptions could not be saved: ${written.errors.join('; ')}`);
     saved[kind] = written.saved;
   }
   for (const [rawId, detail] of details) {
     const id = canonicalIdOf(rawId);
     if (!Object.hasOwn(doc.jobs, id)) continue;
-    if (detail.easyApply === true || detail.easyApply === false) doc.jobs[id].easyApply = detail.easyApply;
-    if (typeof detail.applyUrl === 'string' && detail.applyUrl) doc.jobs[id].applyUrl = detail.applyUrl;
+    const job = doc.jobs[id];
+    if (isProtectedJob(job, applied)) continue;
+    if (detail.easyApply === true || detail.easyApply === false) job.easyApply = detail.easyApply;
+    if (typeof detail.applyUrl === 'string' && detail.applyUrl) job.applyUrl = detail.applyUrl;
+    if (Object.hasOwn(detail, 'workType') || detail.workTypeConflict === true) {
+      reconcileJobWorkType(
+        job,
+        { workType: detail.workType ?? null, conflict: detail.workTypeConflict === true, origin: 'board' },
+        { now: observedAt ?? now, isApplied: false },
+      );
+    }
   }
   return { saved, errors };
 }
 
-export function saveDescriptionReads(home, { textsBySource, details, failed, now }) {
+export function saveDescriptionReads(home, { textsBySource, details, failed, now, observedAt = now }) {
   return updateDocument(home, 'jobs', (doc) => {
-    const { saved, errors } = applyDescriptionReads(home, doc, { textsBySource, details, failed, now });
     const appliedIds = appliedJobIds(readDocument(home, 'applications'), doc);
+    const { saved, errors } = applyDescriptionReads(home, doc, { textsBySource, details, failed, now, observedAt, appliedIds });
     return { saved, errors, removed: pruneDescriptions(home, doc, { now, appliedIds }) };
   });
 }
 
-export function detailPageSaver(home, { now }) {
+export function detailPageSaver(home, { now, observedAt = null }) {
   const counts = { saved: 0, errors: [] };
   const onPage = async ({ job, text, detail, failure }) => {
-    const written = updateDocument(home, 'jobs', (doc) =>
-      applyDescriptionReads(home, doc, {
+    const written = updateDocument(home, 'jobs', (doc) => {
+      const currentNow = now();
+      const appliedIds = appliedJobIds(readDocument(home, 'applications'), doc);
+      return applyDescriptionReads(home, doc, {
         textsBySource: new Map([['detail-page', text === null ? new Map() : new Map([[job.id, text]])]]),
         details: detail === null ? new Map() : new Map([[job.id, detail]]),
         failed: failure === null ? [] : [job.id],
         reasons: failure === null ? new Map() : new Map([[job.id, failure]]),
-        now: now(),
-      }),
-    );
+        now: currentNow,
+        observedAt: observedAt ?? currentNow,
+        appliedIds,
+      });
+    });
     counts.saved += written.saved['detail-page'] ?? 0;
     counts.errors.push(...written.errors);
   };
@@ -560,7 +582,7 @@ async function readDescriptionsOneByOne({ home, summary, sources, candidates, cl
   const textsBySource = new Map();
   const details = new Map();
   const failed = [];
-  const saver = detailPageSaver(home, { now: () => clock().toISOString() });
+  const saver = detailPageSaver(home, { now: () => clock().toISOString(), observedAt: summary.startedAt });
   const runDescriber = async (source, describe, own, targetTexts, targetDetails, targetFailed) => {
     let result;
     try {
@@ -596,7 +618,7 @@ async function readDescriptionsOneByOne({ home, summary, sources, candidates, cl
   }
   let removedTotal = 0;
   try {
-    const { saved, errors, removed } = saveDescriptionReads(home, { textsBySource, details, failed, now: clock().toISOString() });
+    const { saved, errors, removed } = saveDescriptionReads(home, { textsBySource, details, failed, now: clock().toISOString(), observedAt: summary.startedAt });
     for (const note of errors) noteDescriptions(summary, note);
     report.readOneByOne = saved['board-api'] ?? 0;
     removedTotal += removed;
@@ -620,7 +642,7 @@ async function readDescriptionsOneByOne({ home, summary, sources, candidates, cl
   for (const note of saver.counts.errors) noteDescriptions(summary, note);
   if (ranDetailPhase || pages.saved > 0) {
     try {
-      const { saved, errors, removed } = saveDescriptionReads(home, { textsBySource: afterTexts, details: afterDetails, failed: afterFailed, now: clock().toISOString() });
+      const { saved, errors, removed } = saveDescriptionReads(home, { textsBySource: afterTexts, details: afterDetails, failed: afterFailed, now: clock().toISOString(), observedAt: summary.startedAt });
       for (const note of errors) noteDescriptions(summary, note);
       report.readOneByOne += saved['board-api'] ?? 0;
       removedTotal += removed;
@@ -638,9 +660,11 @@ export async function finishRun({ home, summary, found, scopes, blocklist, clock
   try {
     const { outcomes, newJobs, closed, boardSaved, pending } = updateDocument(home, 'jobs', (doc) => {
       const appliedIds = appliedJobIds(readDocument(home, 'applications'), doc);
+      const applied = new Set(appliedIds);
       const merged = mergeJobs(doc, found, { now: summary.startedAt, blocklist, appliedIds });
       const closedByScope = scopes.map((scope) => ({ source: scope.source, count: closeUnseenJobs(doc.jobs, { now: summary.startedAt, source: scope.source, profileIds: scope.profileIds, boards: scope.boards ?? null, places: scope.places ?? null, appliedIds }).length }));
-      const boardSaved = saveBoardDescriptions(home, doc, boardListTexts(doc, found), { now: summary.startedAt });
+      const activeBoardTexts = new Map([...boardListTexts(doc, found)].filter(([id]) => !isProtectedJob(doc.jobs[id], applied)));
+      const boardSaved = saveBoardDescriptions(home, doc, activeBoardTexts, { now: summary.startedAt });
       return { ...merged, closed: closedByScope, boardSaved, pending: [...greenhouseCandidates(doc, found), ...linkedinCandidates(doc, found)] };
     });
     for (const { profileId, source, outcome } of outcomes) {

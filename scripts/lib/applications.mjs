@@ -179,7 +179,7 @@ export function buildMcpPayload(entry, job = null) {
 function summarizeJob(job) {
   const employer = selectFormRoute(job);
   const hasAltEmployer = employer && employer.id !== job.id && ['greenhouse', 'lever', 'ashby'].includes(employer.source);
-  return {
+  const summary = {
     id: job.id,
     source: job.source ?? null,
     title: job.title ?? null,
@@ -196,6 +196,8 @@ function summarizeJob(job) {
     bestProfileId: job.bestProfileId ?? null,
     selectedProfileId: job.selectedProfileId ?? null,
   };
+  if (job.workTypeConflict === true) summary.workTypeConflict = true;
+  return summary;
 }
 
 function companyMatches(company, query) {
