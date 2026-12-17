@@ -15,7 +15,7 @@ const NAMED_ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp:
 const COMPANY_CLASSES = ['job-card-container__primary-description', 'job-card-container__company-name', 'artdeco-entity-lockup__subtitle', 'base-search-card__subtitle'];
 const LOCATION_CLASSES = ['job-card-container__metadata-item', 'job-search-card__location', 'job-card-container__metadata-wrapper', 'artdeco-entity-lockup__caption'];
 const WORK_TYPE_TEXT = { remote: 'remote', hybrid: 'hybrid', 'on-site': 'onsite', onsite: 'onsite' };
-const DESCRIPTIVE_FIELDS = ['url', 'title', 'company', 'location', 'workType', 'postedAt', 'easyApply'];
+const OTHER_DESCRIPTIVE_FIELDS = ['url', 'title', 'company', 'location', 'postedAt', 'easyApply'];
 const MAX_TITLE = 300;
 const MAX_COMPANY = 200;
 const MAX_LOCATION = 200;
@@ -175,6 +175,12 @@ function parseCard(id, html) {
   });
 }
 
+export function normalizeWorkType(value) {
+  if (typeof value !== 'string') return null;
+  const key = cleanText(value).toLowerCase();
+  return Object.hasOwn(WORK_TYPE_TEXT, key) ? WORK_TYPE_TEXT[key] : null;
+}
+
 export function parseSearchResults(html) {
   const source = String(html ?? '');
   const byId = new Map();
@@ -185,8 +191,18 @@ export function parseSearchResults(html) {
       byId.set(segment.id, card);
       continue;
     }
-    for (const key of DESCRIPTIVE_FIELDS) {
+    for (const key of OTHER_DESCRIPTIVE_FIELDS) {
       if (known[key] === null && card[key] !== null) known[key] = card[key];
+    }
+    const knownWt = normalizeWorkType(known.workType);
+    const cardWt = normalizeWorkType(card.workType);
+    if (known.workTypeConflict === true) {
+      known.workType = null;
+    } else if (card.workTypeConflict === true || (knownWt !== null && cardWt !== null && knownWt !== cardWt)) {
+      known.workType = null;
+      known.workTypeConflict = true;
+    } else if (knownWt === null && cardWt !== null) {
+      known.workType = cardWt;
     }
   }
   const cards = [];
@@ -224,9 +240,93 @@ function recordAlternate(job, id, url, now) {
   else job.alternates.push({ id, url, firstSeenAt: now, lastSeenAt: now });
 }
 
+function timeOf(value) {
+  const ms = typeof value === 'string' ? Date.parse(value) : Number.NaN;
+  return Number.isNaN(ms) ? null : ms;
+}
+
+function invalidateWorkTypeState(job) {
+  if (job.status === 'potential') job.status = 'new';
+  job.selectedProfileId = null;
+  delete job.cvDecision;
+  job.score = null;
+  job.bestProfileId = null;
+  job.gaps = [];
+  job.workTypeRevision = (Number.isInteger(job.workTypeRevision) && job.workTypeRevision >= 0 ? job.workTypeRevision : 0) + 1;
+}
+
+export function reconcileJobWorkType(job, observation, { now, isApplied = false } = {}) {
+  if (!job || isApplied || job.status === 'applied' || job.status === 'skipped' || job.status === 'closed') return;
+  const incomingConflict = observation?.conflict === true;
+  const normalized = incomingConflict ? null : normalizeWorkType(observation?.workType);
+  if (!incomingConflict && normalized === null) return;
+
+  const origin = observation?.origin === 'manual' ? 'manual' : 'board';
+  const jobIsManual = job.origin === 'manual' || job.workTypeOrigin === 'manual';
+  const prevWorkType = normalizeWorkType(job.workType);
+  const prevConflict = job.workTypeConflict === true;
+  if (origin === 'manual' && !jobIsManual && (prevWorkType !== null || prevConflict)) return;
+
+  const prevTime = timeOf(job.workTypeObservedAt);
+  const obsTime = timeOf(now);
+  let sameRunConflict = false;
+  if (!jobIsManual && prevTime !== null && obsTime !== null) {
+    if (obsTime < prevTime) return;
+    if (obsTime === prevTime) {
+      if (!prevConflict && !incomingConflict && (prevWorkType === null || normalized === prevWorkType)) {
+        if (prevWorkType === normalized) return;
+      } else {
+        sameRunConflict = true;
+      }
+    }
+  }
+
+  const nextConflict = incomingConflict || sameRunConflict;
+  const nextWorkType = nextConflict ? null : normalized;
+  job.workType = nextWorkType;
+  if (nextConflict) job.workTypeConflict = true;
+  else delete job.workTypeConflict;
+  job.workTypeObservedAt = now;
+  if (!sameRunConflict && origin === 'manual') job.workTypeOrigin = 'manual';
+  else delete job.workTypeOrigin;
+
+  if (prevWorkType !== nextWorkType || prevConflict !== nextConflict) invalidateWorkTypeState(job);
+}
+
+function resolveBucket(bucket, origin) {
+  if (bucket.conflict || bucket.values.size > 1) return { workType: null, conflict: true, origin };
+  if (bucket.values.size === 1) return { workType: [...bucket.values][0], conflict: false, origin };
+  return null;
+}
+
+function aggregateWorkTypes(found, blocked) {
+  const map = new Map();
+  for (const { card } of found) {
+    const key = jobKey(card.source, card.id);
+    const normalizedCompany = card.company ? normalizeCompanyName(card.company) : null;
+    if (normalizedCompany && blocked.has(normalizedCompany)) continue;
+    let entry = map.get(key);
+    if (!entry) {
+      entry = { board: { values: new Set(), conflict: false }, manual: { values: new Set(), conflict: false } };
+      map.set(key, entry);
+    }
+    const bucket = card.origin === 'manual' ? entry.manual : entry.board;
+    if (card.workTypeConflict === true) bucket.conflict = true;
+    const wt = normalizeWorkType(card.workType);
+    if (wt !== null) bucket.values.add(wt);
+  }
+  const resolved = new Map();
+  for (const [key, entry] of map) {
+    resolved.set(key, resolveBucket(entry.board, 'board') ?? resolveBucket(entry.manual, 'manual') ?? { workType: null, conflict: false, origin: 'board' });
+  }
+  return resolved;
+}
+
 export function mergeJobs(doc, found, { now, blocklist = [], appliedIds = [] }) {
   const blocked = new Set(blocklist.map(normalizeCompanyName));
   const index = createDuplicateIndex(doc.jobs, { appliedIds });
+  const batchObs = aggregateWorkTypes(found, blocked);
+  const reconciledKeys = new Set();
   const outcomes = [];
   const newIds = [];
   for (const { profileId, card } of found) {
@@ -240,21 +340,30 @@ export function mergeJobs(doc, found, { now, blocklist = [], appliedIds = [] }) 
     if (existing) {
       existing.lastSeenAt = now;
       addProfile(existing, profileId);
-      if (existing.origin === 'manual' && card.origin !== 'manual') {
-        for (const field of DESCRIPTIVE_FIELDS) {
-          if (card[field] !== null && card[field] !== undefined) existing[field] = card[field];
+      const isApplied = index.isApplied(existing);
+      if (!isApplied) {
+        reopenIfClosedUnseen(existing);
+        if (!reconciledKeys.has(key)) {
+          reconciledKeys.add(key);
+          const obs = batchObs.get(key);
+          if (obs) reconcileJobWorkType(existing, obs, { now, isApplied: false });
         }
-        existing.normalizedTitle = existing.title ? normalizeTitle(existing.title) : null;
-        existing.normalizedCompany = existing.company ? normalizeCompanyName(existing.company) : null;
-        delete existing.origin;
+        if (existing.origin === 'manual' && card.origin !== 'manual') {
+          for (const field of OTHER_DESCRIPTIVE_FIELDS) {
+            if (card[field] !== null && card[field] !== undefined) existing[field] = card[field];
+          }
+          existing.normalizedTitle = existing.title ? normalizeTitle(existing.title) : null;
+          existing.normalizedCompany = existing.company ? normalizeCompanyName(existing.company) : null;
+          if (existing.workType !== null && !existing.workTypeObservedAt) existing.workTypeOrigin = 'manual';
+          delete existing.origin;
+        }
+        for (const field of OTHER_DESCRIPTIVE_FIELDS) {
+          if ((existing[field] === null || existing[field] === undefined) && card[field] !== null && card[field] !== undefined) existing[field] = card[field];
+        }
+        if (typeof card.board === 'string' && (existing.board === null || existing.board === undefined)) existing.board = card.board;
+        if (!existing.normalizedTitle && existing.title) existing.normalizedTitle = normalizeTitle(existing.title);
+        if (!existing.normalizedCompany && existing.company) existing.normalizedCompany = normalizeCompanyName(existing.company);
       }
-      for (const field of DESCRIPTIVE_FIELDS) {
-        if ((existing[field] === null || existing[field] === undefined) && card[field] !== null && card[field] !== undefined) existing[field] = card[field];
-      }
-      if (typeof card.board === 'string' && (existing.board === null || existing.board === undefined)) existing.board = card.board;
-      if (!existing.normalizedTitle && existing.title) existing.normalizedTitle = normalizeTitle(existing.title);
-      if (!existing.normalizedCompany && existing.company) existing.normalizedCompany = normalizeCompanyName(existing.company);
-      if (!index.isApplied(existing)) reopenIfClosedUnseen(existing);
       index.add(existing);
       outcomes.push({ profileId, source: card.source, id: key, outcome: 'seen-again' });
       continue;
@@ -268,6 +377,7 @@ export function mergeJobs(doc, found, { now, blocklist = [], appliedIds = [] }) 
       outcomes.push({ profileId, source: card.source, id: key, outcome: 'repost', repostOf: original.id });
       continue;
     }
+    const obs = batchObs.get(key) ?? { workType: null, conflict: false, origin: card.origin === 'manual' ? 'manual' : 'board' };
     const job = {
       id: key,
       source: card.source,
@@ -278,7 +388,7 @@ export function mergeJobs(doc, found, { now, blocklist = [], appliedIds = [] }) 
       company: card.company,
       normalizedCompany,
       location: card.location,
-      workType: card.workType,
+      workType: obs.conflict ? null : obs.workType,
       postedAt: card.postedAt,
       firstSeenAt: now,
       lastSeenAt: now,
@@ -294,8 +404,12 @@ export function mergeJobs(doc, found, { now, blocklist = [], appliedIds = [] }) 
       gaps: [],
       hidden: false,
     };
+    if (obs.conflict) job.workTypeConflict = true;
+    if (obs.conflict || obs.workType !== null) job.workTypeObservedAt = now;
+    if (obs.origin === 'manual' && (obs.conflict || obs.workType !== null)) job.workTypeOrigin = 'manual';
     if (card.origin === 'manual') job.origin = 'manual';
     if (card.board !== undefined) job.board = card.board;
+    reconciledKeys.add(key);
     doc.jobs[key] = job;
     index.add(job);
     newIds.push(key);

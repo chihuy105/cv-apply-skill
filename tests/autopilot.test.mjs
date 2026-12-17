@@ -699,40 +699,43 @@ test('readiness separates setupComplete, runtime route availability, eligible qu
       env: { ...process.env, CV_APPLY_HOME: home, CV_APPLY_AGENT_BROWSER: stubBrowser, TZ: 'UTC' },
     });
 
-  const outsidePreflight = preflightAutopilot({
-    status: buildStatus({
-      home,
-      config: readDocument(home, 'config'),
-      profiles: readDocument(home, 'profiles'),
-      agentBrowserVersion: '0.40.0',
-      browserProfileExists: true,
-      fileExists: () => true,
-      browser: 'chrome',
-      pending: defaultDocument('pending'),
-      applications: defaultDocument('applications'),
-      now: '2026-12-10T22:00:00.000Z',
-      timeZone: 'UTC',
-    }),
-    standard: STANDARD_OK,
-    profiles: readDocument(home, 'profiles'),
+  const outsideReadiness = autopilotReadiness(home, {
     now: '2026-12-10T22:00:00.000Z',
     timeZone: 'UTC',
+    agentBrowserVersion: '0.40.0',
+    browserProfileExists: true,
+  });
+  const outsidePreflight = preflightAutopilot({
+    status: outsideReadiness.status,
+    standard: STANDARD_OK,
+    profiles: readDocument(home, 'profiles'),
+    readiness: outsideReadiness,
   });
   assert.equal(outsidePreflight.setupComplete, true);
   assert.equal(outsidePreflight.ready, false);
   assert.equal(outsidePreflight.canSendNow, false);
   assert.match(outsidePreflight.info.find((item) => item.id === 'cap-remaining').reason, /raw/i);
 
-  const pacedPreflight = preflightAutopilot({
-    status: withApply({
-      pacing: { nextAt: { greenhouse: '2026-12-10T12:05:00.000Z' } },
-    }),
-    standard: STANDARD_OK,
+  const pacedHome = fullReadyHome(t, { sources: ['greenhouse'], cap: 3, autopilot: true });
+  updateDocument(pacedHome, 'pending', (doc) => {
+    doc.limits = { pacing: { nextAt: { greenhouse: '2026-12-10T12:05:00.000Z' } } };
+  });
+  const pacedReal = autopilotReadiness(pacedHome, {
     now: '2026-12-10T12:00:00.000Z',
     timeZone: 'UTC',
+    agentBrowserVersion: '0.40.0',
+    browserProfileExists: true,
+  });
+  const pacedPreflight = preflightAutopilot({
+    status: { ...pacedReal.status, readiness: pacedReal },
+    standard: STANDARD_OK,
+    profiles: readDocument(pacedHome, 'profiles'),
   });
   assert.equal(pacedPreflight.ready, false);
   assert.equal(pacedPreflight.nextRestart.at, '2026-12-10T12:05:00.000Z');
+  const minimalPaused = preflightAutopilot({ status: withApply({ pausedToday: true }), standard: STANDARD_OK });
+  assert.equal(minimalPaused.ready, false);
+  assert.equal(minimalPaused.nextRestart, null);
 
   const todayUtc = new Date().toISOString().slice(0, 10);
   updateDocument(home, 'pending', (doc) => {
@@ -786,19 +789,35 @@ test('readiness separates setupComplete, runtime route availability, eligible qu
 
 test('readiness handles mixed routes, source-only setup failures, eligible shortlist exclusions, unattended off, locks, pacing, DST and ramp', (t) => {
   const mixedSetupHome = fullReadyHome(t, { sources: ['greenhouse', 'linkedin'], cap: 5, autopilot: true });
+  addJobs(mixedSetupHome, [job('greenhouse:1001', { status: 'potential', selectedProfileId: 'backend' })]);
+  seedKnownForm(mixedSetupHome, 'greenhouse:1001');
   updateDocument(mixedSetupHome, 'config', (config) => {
     config.browser.signedInAt = null;
   });
   const mixedSetup = autopilotReadiness(mixedSetupHome, { now: NOW, timeZone: TZ });
   assert.equal(mixedSetup.setupComplete, false);
+  assert.equal(mixedSetup.ready, false);
+  assert.equal(mixedSetup.canSendNow, false);
+  assert.equal(mixedSetup.queue.canSendNow, false);
+  assert.equal(mixedSetup.queue.ready, 0);
+  assert.equal(mixedSetup.queue.eligible, 1);
   assert.equal(mixedSetup.routes.greenhouse.setupOk, true);
   assert.equal(mixedSetup.routes.greenhouse.available, true);
+  assert.equal(mixedSetup.routes.greenhouse.eligibleJobs, 1);
   assert.equal(mixedSetup.routes.linkedin.setupOk, false);
   assert.equal(mixedSetup.routes.linkedin.available, false);
   assert.ok(mixedSetup.setupBlockers.some((item) => item.id === 'linkedin'));
   assert.ok(mixedSetup.reasons.some((reason) => /not signed in/i.test(reason)));
+  const mixedSetupPreflight = preflightAutopilot({ status: mixedSetup.status, standard: STANDARD_OK, readiness: mixedSetup });
+  assert.equal(mixedSetupPreflight.setupComplete, false);
+  assert.equal(mixedSetupPreflight.ready, false);
+  assert.equal(mixedSetupPreflight.canSendNow, false);
   const mixedSetupReport = reportAutopilot(mixedSetupHome, { now: NOW, timeZone: TZ });
   assert.equal(mixedSetupReport.setupComplete, false);
+  assert.equal(mixedSetupReport.ready, false);
+  assert.equal(mixedSetupReport.canSendNow, false);
+  assert.equal(mixedSetupReport.queue.eligible, 1);
+  assert.equal(mixedSetupReport.queue.ready, 0);
   assert.ok(mixedSetupReport.setupBlockers.some((item) => item.id === 'linkedin'));
   assert.ok(mixedSetupReport.reasons.some((reason) => /not signed in/i.test(reason)));
 

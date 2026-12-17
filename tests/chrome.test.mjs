@@ -457,8 +457,10 @@ test('discover detail ingest saves descriptions and apply details into the same 
   assert.equal(jobs[`linkedin:${ids[0]}`].descriptionSource, 'detail-page');
   assert.ok(jobs[`linkedin:${ids[0]}`].descriptionFile);
   assert.equal(jobs[`linkedin:${ids[0]}`].easyApply, true);
+  assert.equal(jobs[`linkedin:${ids[0]}`].workType, 'remote');
   assert.equal(jobs[`linkedin:${ids[1]}`].easyApply, false);
   assert.equal(jobs[`linkedin:${ids[1]}`].applyUrl, 'https://jobs.example.com/apply/1');
+  assert.equal(jobs[`linkedin:${ids[1]}`].workType, 'remote');
   await assert.rejects(ingestChromeDetails({ home, runId, input, clock: FIXED }), /already has its LinkedIn job pages read/);
   assert.throws(() => planChromeDetails({ home, runId }), /already has its LinkedIn job pages read/);
 });
@@ -652,6 +654,10 @@ test('the job page read script returns a small part of the page that the job pag
     [`/jobs/view/${FIXTURE_JOB}/`]: signedIn,
     '/jobs/view/4200000002/': signedIn.replaceAll(FIXTURE_JOB, '4200000002').replace(EASY_BUTTON, EXTERNAL_APPLY),
     '/jobs/view/4200000003/': signedIn.replaceAll(FIXTURE_JOB, '4200000003').replaceAll('data-testid="expandable-text-box"', 'data-testid="other-box"'),
+    '/jobs/view/4200000004/': signedIn
+      .replaceAll(FIXTURE_JOB, '4200000004')
+      .replace('<span>Remote</span>', '<span>Full-time</span>')
+      .replace('<section class="bjx01a bjx02b" aria-label="Primary content">', '<section class="bjx01a bjx02b" aria-label="Primary content"><h1><span>Remote</span></h1><div role="heading"><span>Remote</span></div><div><span>Hybrid</span></div>'),
   };
   const { run, evaluate, base } = await pageBrowser(t, 'detail', (path) => pages[path] ?? '<!doctype html><title>Not found</title>');
   const readAt = async (id) => {
@@ -664,10 +670,16 @@ test('the job page read script returns a small part of the page that the job pag
   assert.ok(!easy.html.includes('class='));
   assert.ok(!easy.html.includes('<svg'));
   assert.ok(!easy.html.includes('Save the job'));
+  assert.ok(!easy.html.includes('90K CAD'));
   const external = await readAt('4200000002');
   assert.deepEqual(parseJobPage(external.html, '4200000002'), { ...parseJobPage(jobFixture, FIXTURE_JOB), easyApply: false, applyUrl: 'https://jobs.example.com/apply/1' });
   const empty = await readAt('4200000003');
   assert.equal(empty.html, '');
+  const decoy = await readAt('4200000004');
+  const decoyPrimary = decoy.html.slice(0, decoy.html.indexOf('</section>') + '</section>'.length);
+  assert.equal(decoyPrimary.includes('Remote'), false);
+  assert.equal(decoyPrimary.includes('Hybrid'), false);
+  assert.equal(parseJobPage(decoy.html, '4200000004').workType, null);
 });
 
 test('planChromeRun targets carry locationMode', (t) => {
@@ -870,4 +882,78 @@ test('Chrome ingest and detail plan account for distinct IDs, zero targets, appr
   assert.equal(perJob.get('linkedin:4500000401').outcome, 'deferred');
   assert.equal(perJob.get('linkedin:4500000401').reason, 'stopped');
   assert.equal(perJob.get('linkedin:4500000403').reason, 'blocked');
+});
+
+test('ingestChromeDetails threads run.startedAt for same-run conflicts, later resolutions, stale older reads and applied guard', async (t) => {
+  const { home, runId } = await chromeRun(t);
+  const plan = planChromeDetails({ home, runId, clock: FIXED });
+  const ids = plan.targets.map(idOf);
+  const laterClock = () => new Date('2026-12-03T12:00:00.000Z');
+  const onsitePage = jobPageHtml(ids[0], jobFixture.replace('<span>Remote</span>', '<span>On-site</span>'));
+  const appliedPage = jobPageHtml(ids[1], jobFixture.replace('<span>Remote</span>', '<span>Hybrid</span>'));
+  updateDocument(home, 'applications', (doc) => {
+    doc.applications.push({ jobId: `linkedin:${ids[1]}`, appliedDate: '2026-12-03', status: 'applied' });
+  });
+  await ingestChromeDetails({
+    home,
+    runId,
+    input: jobPages(plan, [jobRead(ids[0], { html: onsitePage }), jobRead(ids[1], { html: appliedPage }), jobRead(ids[2])]),
+    clock: laterClock,
+  });
+  const jobs1 = readDocument(home, 'jobs').jobs;
+  assert.equal(jobs1[`linkedin:${ids[0]}`].workType, null);
+  assert.equal(jobs1[`linkedin:${ids[0]}`].workTypeConflict, true);
+  assert.equal(jobs1[`linkedin:${ids[1]}`].workType, 'remote');
+  assert.equal(jobs1[`linkedin:${ids[1]}`].workTypeConflict, undefined);
+  assert.equal(jobs1[`linkedin:${ids[2]}`].workType, 'remote');
+  assert.equal(jobs1[`linkedin:${ids[2]}`].workTypeConflict, undefined);
+
+  const run2Clock = () => new Date('2026-12-04T08:00:00.000Z');
+  const searchPlan2 = planChromeRun({ home, pages: '1' });
+  updateDocument(home, 'jobs', (doc) => {
+    delete doc.jobs[`linkedin:${ids[0]}`].descriptionFile;
+  });
+  const card0Unspecified = card(ids[0], 'Flutter Engineer 0', 'Acme', 'Canada');
+  const card2Hybrid = card(ids[2], 'Flutter Engineer 2', 'Acme', 'Canada (Hybrid)');
+  const ingest2 = await ingestChromeRun({
+    home,
+    pages: '1',
+    clock: run2Clock,
+    input: {
+      planId: searchPlan2.planId,
+      session: entry(feedRead()),
+      pages: searchPlan2.targets.map((target) => ({ n: target.n, ...entry(searchRead(target.url, [card0Unspecified, card2Hybrid])) })),
+    },
+  });
+  const detailPlan2 = planChromeDetails({ home, runId: ingest2.summary.id, clock: run2Clock });
+  assert.ok(detailPlan2.targets.some((tgt) => idOf(tgt) === ids[0]));
+  await ingestChromeDetails({
+    home,
+    runId: ingest2.summary.id,
+    input: jobPages(detailPlan2, detailPlan2.targets.map((tgt) => (idOf(tgt) === ids[0] ? jobRead(ids[0], { html: onsitePage }) : jobRead(idOf(tgt))))),
+    clock: () => new Date('2026-12-04T09:00:00.000Z'),
+  });
+  const jobs2 = readDocument(home, 'jobs').jobs;
+  assert.equal(jobs2[`linkedin:${ids[0]}`].workType, 'onsite');
+  assert.equal(jobs2[`linkedin:${ids[0]}`].workTypeConflict, undefined);
+  assert.equal(jobs2[`linkedin:${ids[0]}`].workTypeObservedAt, '2026-12-04T08:00:00.000Z');
+
+  const delayedRun = await chromeRun(t, cardsRange(0, 1));
+  const delayedId = delayedRun.runId;
+  const delayedPlan = planChromeDetails({ home: delayedRun.home, runId: delayedId, clock: FIXED });
+  const delayedJobId = idOf(delayedPlan.targets[0]);
+  updateDocument(delayedRun.home, 'jobs', (doc) => {
+    doc.jobs[`linkedin:${delayedJobId}`].workType = 'remote';
+    doc.jobs[`linkedin:${delayedJobId}`].workTypeObservedAt = '2026-12-05T08:00:00.000Z';
+  });
+  await ingestChromeDetails({
+    home: delayedRun.home,
+    runId: delayedId,
+    input: jobPages(delayedPlan, [jobRead(delayedJobId, { html: jobPageHtml(delayedJobId, jobFixture.replace('<span>Remote</span>', '<span>On-site</span>')) })]),
+    clock: () => new Date('2026-12-05T09:00:00.000Z'),
+  });
+  const delayedJob = readDocument(delayedRun.home, 'jobs').jobs[`linkedin:${delayedJobId}`];
+  assert.equal(delayedJob.workType, 'remote');
+  assert.equal(delayedJob.workTypeObservedAt, '2026-12-05T08:00:00.000Z');
+  assert.equal(delayedJob.workTypeConflict, undefined);
 });

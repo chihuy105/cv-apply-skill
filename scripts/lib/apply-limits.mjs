@@ -72,7 +72,7 @@ function addUtcDays(dateStr, days) {
   return new Date(Date.parse(`${dateStr}T00:00:00.000Z`) + days * DAY_MS).toISOString().slice(0, 10);
 }
 
-export function localTimeInstant(dateStr, hour, timeZone) {
+function localTimeInstant(dateStr, hour, timeZone) {
   const [year, month, day] = dateStr.split('-').map(Number);
   const wantWall = Date.UTC(year, month - 1, day, hour, 0, 0);
   let ms = wantWall;
