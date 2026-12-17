@@ -14,7 +14,7 @@ import { loadForm, mentionsSensitive, requireJobId, resolveForm } from './questi
 import { MAX_REVIEW_SHOTS, listReviewShots } from './review-shots.mjs';
 import { sampleContentReason } from './sample-content.mjs';
 import { applicantOf, applySettings, companyKey, isLocalCvId, listApplySources } from './settings.mjs';
-import { SOURCES, collectAppliedKeys, findCanonicalJob, greenhouseRegionOfUrl, identifyJobUrl, jobIdentityKeys, publicRoute, selectApplyRoute, verifiedJobIds } from './sources.mjs';
+import { SOURCES, collectAppliedKeys, findCanonicalJob, greenhouseRegionOfUrl, identifyJobUrl, jobIdentityKeys, publicRoute, selectApplyRoute, selectFormRoute, verifiedJobIds } from './sources.mjs';
 import { assertNoOpenBrowserApply } from './browser-apply.mjs';
 import { SCHEMA_VERSION, UserError, assertNoApplyLock, readApplyLock, readDocument, readOptionalDocument, releaseApplyLock, withLock, writeDocument } from './store.mjs';
 
@@ -90,7 +90,7 @@ function canonicalIdOf(home, jobId) {
   }
 }
 
-function isGreenhouseFormUnsupported(home) {
+export function isGreenhouseFormUnsupported(home) {
   return (route) => {
     if (!route || route.source !== 'greenhouse') return false;
     try {
@@ -100,6 +100,18 @@ function isGreenhouseFormUnsupported(home) {
       return false;
     }
   };
+}
+
+function formRouteFlag(job, route) {
+  return route?.id && (route.id !== job.id || selectFormRoute(job)?.id !== route.id)
+    ? ` --route ${route.id}`
+    : '';
+}
+
+function assistedRouteFlag(home, config, job, route) {
+  return route?.id && (route.id !== job.id || selectApplyRoute(job, { config, mode: 'assisted', isRouteRejected: isGreenhouseFormUnsupported(home) })?.id !== route.id)
+    ? ` --route ${route.id}`
+    : '';
 }
 
 export function identityKeys(job) {
@@ -364,7 +376,7 @@ function questionFields(resolved, applicant) {
 
 function greenhousePageReason(job, route, page) {
   if (!page || typeof page !== 'object') {
-    return `The saved form of ${job.id} was read before cv-apply checked which Greenhouse job board serves this job; read it again with apply questions ${job.id}.`;
+    return `The saved form of ${job.id} was read before cv-apply checked which Greenhouse job board serves this job; read it again with apply questions ${job.id}${formRouteFlag(job, route)}.`;
   }
   if (page.region !== 'us' && page.region !== 'eu') {
     let host = null;
@@ -378,7 +390,7 @@ function greenhousePageReason(job, route, page) {
       : `Greenhouse did not say where the job page of ${job.id} is, so cv-apply does not fill its form; apply to this job on its own page.`;
   }
   if (page.region !== (greenhouseRegionOfUrl(route.url) ?? 'us')) {
-    return `The saved form of ${job.id} belongs to another Greenhouse job board than the job's saved link; read it again with apply questions ${job.id}.`;
+    return `The saved form of ${job.id} belongs to another Greenhouse job board than the job's saved link; read it again with apply questions ${job.id}${formRouteFlag(job, route)}.`;
   }
   return null;
 }
@@ -451,7 +463,7 @@ function buildFields({ home, job, route, applicant, pdf }) {
     if (!(err instanceof UserError)) throw err;
     return {
       form: { known: false, reason: err.message },
-      formGate: { gate: 'form', ok: false, reason: `Read the form first with apply questions ${job.id}. ${err.message}` },
+      formGate: { gate: 'form', ok: false, reason: `Read the form first with apply questions ${job.id}${formRouteFlag(job, route)}. ${err.message}` },
       fields: [],
       missing: [],
       onScreenOnly: [],
@@ -459,7 +471,7 @@ function buildFields({ home, job, route, applicant, pdf }) {
   }
 
   if (route.source === 'greenhouse' && resolved.standard.filter((entry) => entry.fieldKey === 'location').length > 1) {
-    const reason = `The saved form of ${job.id} lists the location more than once; read it again with apply questions ${job.id}.`;
+    const reason = `The saved form of ${job.id} lists the location more than once; read it again with apply questions ${job.id}${formRouteFlag(job, route)}.`;
     return {
       form: { known: false, reason },
       formGate: { gate: 'form', ok: false, reason },
@@ -470,7 +482,7 @@ function buildFields({ home, job, route, applicant, pdf }) {
   }
 
   if (route.source === 'greenhouse' && resolved.onScreenOnly.some((entry) => entry && !entry.fieldKey && entry.reason === OLD_DEMOGRAPHIC_REASON)) {
-    const reason = `The saved form of ${job.id} was read before cv-apply could fill its diversity questions; read it again with apply questions ${job.id}.`;
+    const reason = `The saved form of ${job.id} was read before cv-apply could fill its diversity questions; read it again with apply questions ${job.id}${formRouteFlag(job, route)}.`;
     return {
       form: { known: false, reason },
       formGate: { gate: 'form', ok: false, reason },
@@ -483,7 +495,7 @@ function buildFields({ home, job, route, applicant, pdf }) {
   let destinationReason = null;
   if (route.source === 'greenhouse') {
     if (resolved.source !== 'greenhouse' || (typeof resolved.board === 'string' && typeof route.board === 'string' && resolved.board.toLowerCase() !== route.board.toLowerCase())) {
-      destinationReason = `The saved form of ${job.id} belongs to another Greenhouse job board than the job's saved link; read it again with apply questions ${job.id}.`;
+      destinationReason = `The saved form of ${job.id} belongs to another Greenhouse job board than the job's saved link; read it again with apply questions ${job.id}${formRouteFlag(job, route)}.`;
     } else {
       destinationReason = greenhousePageReason(job, route, resolved.page);
     }
@@ -499,7 +511,7 @@ function buildFields({ home, job, route, applicant, pdf }) {
     } catch {}
     if (resolved.source !== route.source || !expectedUrl || resolvedUrl !== expectedUrl) {
       const label = SOURCES[route.source]?.label ?? route.source;
-      destinationReason = `The saved form of ${job.id} belongs to another ${label} job link than the job's saved link; read it again with apply questions ${job.id}.`;
+      destinationReason = `The saved form of ${job.id} belongs to another ${label} job link than the job's saved link; read it again with apply questions ${job.id}${formRouteFlag(job, route)}.`;
     }
   }
   if (destinationReason) {
@@ -720,7 +732,7 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
       unattendedReason = "cv-apply sends applications on Greenhouse's EU job boards only after the user types send.";
     } else if (formBundle.form.known !== true) {
       unattendedReason = activeRoute.source === 'linkedin'
-        ? `cv-apply sends a LinkedIn job unattended only after apply fill read its Easy Apply questions; with the user, run apply prepare ${job.id} and apply fill ${job.id}, then answer the questions it saved.`
+        ? `cv-apply sends a LinkedIn job unattended only after apply fill read its Easy Apply questions; with the user, run apply prepare ${job.id}${assistedRouteFlag(home, config, job, activeRoute)} and apply fill ${job.id}, then answer the questions it saved.`
         : 'cv-apply sends unattended only to Greenhouse and Lever forms it has read with apply questions.';
     } else if (unknownBlocks.length > 0) {
       unattendedReason = `The form has questions cv-apply can only see on screen (${unknownBlocks.map((entry) => entry?.label || 'unnamed').join(', ').slice(0, 300)}); apply to this job with the user.`;

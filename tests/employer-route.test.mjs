@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { listJobs, recordApplication, selectJobs } from '../scripts/lib/applications.mjs';
 import {
   abortApply,
@@ -15,18 +17,20 @@ import {
   submissionDir,
 } from '../scripts/lib/apply.mjs';
 import { closeApplyWindow, fillApply, questionsApply, resultApply, reviewApply, sendApply } from '../scripts/lib/apply-run.mjs';
+import { reportAutopilot, shortlistAutopilot } from '../scripts/lib/autopilot.mjs';
+import { abortBrowserApply, closeBrowserApply, openBrowserApplies, startBrowserApply } from '../scripts/lib/browser-apply.mjs';
 import { FORM_PROFILE_DIR } from '../scripts/lib/form-browser.mjs';
 import { validateSnapshot } from '../scripts/lib/form-page.mjs';
 import { parseGreenhouseForm, parseLeverForm } from '../scripts/lib/forms.mjs';
 import { buildCvDecisionRecord } from '../scripts/lib/cv-match.mjs';
-import { forgetDescription } from '../scripts/lib/descriptions.mjs';
+import { MAX_DESCRIPTION_FILES, forgetDescription, pruneDescriptions, writeJobDescription } from '../scripts/lib/descriptions.mjs';
 import { newRunSummary, runDiscovery } from '../scripts/lib/discover.mjs';
 import { parseLinkedInRead } from '../scripts/lib/linkedin-apply.mjs';
 import { addManualJob, addManualJobFromInput } from '../scripts/lib/manual.mjs';
-import { answerQuestion, forgetQuestion, loadForm, resolveForm, saveForm } from '../scripts/lib/questions.mjs';
+import { answerQuestion, forgetQuestion, listQuestions, loadForm, resolveForm, saveForm, searchOptions } from '../scripts/lib/questions.mjs';
 import { clearReviewShots } from '../scripts/lib/review-shots.mjs';
-import { addBoard, disableApply, enableApply, enableUnattended, setApplicant, upsertProfile } from '../scripts/lib/settings.mjs';
-import { UserError, initHome, readDocument, readOptionalDocument, updateDocument } from '../scripts/lib/store.mjs';
+import { addBoard, disableApply, enableApply, enableAutopilot, enableUnattended, setApplicant, upsertProfile } from '../scripts/lib/settings.mjs';
+import { UserError, acquireApplyLock, initHome, readDocument, readOptionalDocument, updateDocument } from '../scripts/lib/store.mjs';
 import {
   findCanonicalJob,
   hasVerifiedEmployerUrl,
@@ -41,8 +45,17 @@ import {
 
 const NOW = '2026-12-01T10:00:00.000Z';
 const TZ = 'Asia/Ho_Chi_Minh';
+const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
 const PDF_BYTES = Buffer.from('%PDF-1.4\n1 0 obj << /Type /Pages /Count 1 /Kids [2 0 R] >> endobj\n2 0 obj << /Type /Page >> endobj\n%%EOF\n', 'latin1');
 const FAST_LIMITS = { formReadyMs: 50, resumeMs: { greenhouse: 50, lever: 50, ashby: 50, linkedin: 50 }, pollMs: 1, settleMs: 1, suggestMs: 5, passes: 3, confirmMs: 5, resultMs: 5, strikes: 3, linkedinPages: 10 };
+
+function runCli(home, args, { input = undefined, env = {} } = {}) {
+  return spawnSync(process.execPath, [cliPath, ...args], {
+    env: { ...process.env, CV_APPLY_HOME: home, TZ, ...env },
+    input,
+    encoding: 'utf8',
+  });
+}
 
 const greenhouseRaw = readFileSync(new URL('./fixtures/greenhouse-questions.json', import.meta.url), 'utf8');
 const leverHtml = readFileSync(new URL('./fixtures/lever-apply.html', import.meta.url), 'utf8');
@@ -1137,4 +1150,702 @@ test('10. Unified duplicate and pending protection across canonical, alternate, 
   assert.deepEqual(jobIdentityKeys(readDocument(home, 'jobs').jobs['linkedin:4000000090']), ['linkedin:4000000090', `lever:${leverId}`, 'greenhouse:445566']);
   assert.equal(unattendedApplyRoute(readDocument(home, 'jobs').jobs['linkedin:4000000090'], readDocument(home, 'config')).id, `lever:${leverId}`);
   assert.equal(selectFormRoute(readDocument(home, 'jobs').jobs['linkedin:4000000090']).id, `lever:${leverId}`);
+});
+
+test('11. Autopilot route wiring & mixed-route workflows', async (t) => {
+  // Part A: Non-Easy-Apply LinkedIn with US Greenhouse alternate is shortlisted without failing form gate, and review jobs surface in reportAutopilot
+  const homeA = makeHome(t);
+  setupProfileAndApplicant(homeA, { linkedin: true, greenhouse: true });
+  updateDocument(homeA, 'config', (config) => {
+    enableUnattended(config, true, NOW);
+    enableAutopilot(config, true, NOW);
+  });
+
+  updateDocument(homeA, 'jobs', (doc) => {
+    const shortlistJob = {
+      id: 'linkedin:4100000001',
+      source: 'linkedin',
+      sourceId: '4100000001',
+      url: 'https://www.linkedin.com/jobs/view/4100000001/',
+      title: 'Backend Engineer',
+      company: 'AutoCo',
+      location: 'Remote, Canada',
+      workType: 'remote',
+      easyApply: false,
+      status: 'new',
+      selectedProfileId: null,
+      lastSeenAt: NOW,
+      alternates: [
+        { id: 'greenhouse:101010', url: 'https://job-boards.greenhouse.io/autoco/jobs/101010', board: 'autoco', region: 'us', firstSeenAt: NOW, lastSeenAt: NOW },
+      ],
+    };
+    writeJobDescription(homeA, shortlistJob, 'Backend Python PostgreSQL engineer role.', { source: 'board-api', now: NOW });
+    shortlistJob.cvDecision = makeFreshDecision(homeA, shortlistJob);
+    doc.jobs[shortlistJob.id] = shortlistJob;
+
+    const reviewJob = {
+      id: 'linkedin:4100000002',
+      source: 'linkedin',
+      sourceId: '4100000002',
+      url: 'https://www.linkedin.com/jobs/view/4100000002/',
+      title: 'Backend Engineer Review',
+      company: 'ReviewCo',
+      location: 'Remote, Canada',
+      workType: 'remote',
+      easyApply: false,
+      status: 'new',
+      selectedProfileId: null,
+      lastSeenAt: NOW,
+      alternates: [
+        { id: 'greenhouse:202020', url: 'https://job-boards.greenhouse.io/reviewco/jobs/202020', board: 'reviewco', region: 'us', firstSeenAt: NOW, lastSeenAt: NOW },
+      ],
+    };
+    writeJobDescription(homeA, reviewJob, 'Backend Python PostgreSQL role needing review.', { source: 'board-api', now: NOW });
+    reviewJob.cvDecision = makeFreshDecision(homeA, reviewJob, {
+      needsReview: true,
+      reviewReasons: ['Only generic tags matched.'],
+    });
+    doc.jobs[reviewJob.id] = reviewJob;
+  });
+
+  const slA = shortlistAutopilot(homeA, { now: NOW, timeZone: TZ });
+  assert.equal(slA.selected.length, 1);
+  assert.equal(slA.selected[0].jobId, 'linkedin:4100000001');
+  assert.equal(slA.selected[0].source, 'greenhouse');
+  assert.equal(slA.selected[0].route.id, 'greenhouse:101010');
+  assert.equal(slA.needsReview.length, 1);
+  assert.equal(slA.needsReview[0].jobId, 'linkedin:4100000002');
+
+  const repA = reportAutopilot(homeA, { now: NOW, timeZone: TZ });
+  assert.equal(repA.needsYou.review.length, 1);
+  assert.equal(repA.needsYou.review[0].jobId, 'linkedin:4100000002');
+
+  // Part B: EU Greenhouse primary + LinkedIn Easy Apply alternate -> selects LinkedIn, pins recovery --route, fills and saves Easy Apply form
+  const homeB = makeHome(t);
+  setupProfileAndApplicant(homeB, { linkedin: true, greenhouse: true });
+  updateDocument(homeB, 'config', (config) => {
+    enableUnattended(config, true, NOW);
+    enableAutopilot(config, true, NOW);
+  });
+
+  updateDocument(homeB, 'jobs', (doc) => {
+    const euMixed = {
+      id: 'greenhouse:303030',
+      source: 'greenhouse',
+      sourceId: '303030',
+      board: 'euco',
+      region: 'eu',
+      url: 'https://job-boards.eu.greenhouse.io/euco/jobs/303030',
+      title: 'EU Mixed Engineer',
+      company: 'EuCo',
+      location: 'Remote, Canada',
+      workType: 'remote',
+      status: 'new',
+      selectedProfileId: null,
+      lastSeenAt: NOW,
+      alternates: [
+        { id: 'linkedin:4100000003', url: 'https://www.linkedin.com/jobs/view/4100000003/', easyApply: true, firstSeenAt: NOW, lastSeenAt: NOW },
+      ],
+    };
+    writeJobDescription(homeB, euMixed, 'EU Mixed Python PostgreSQL role.', { source: 'board-api', now: NOW });
+    euMixed.cvDecision = makeFreshDecision(homeB, euMixed);
+    doc.jobs[euMixed.id] = euMixed;
+  });
+
+  const slB = shortlistAutopilot(homeB, { now: NOW, timeZone: TZ });
+  assert.equal(slB.selected.length, 1);
+  assert.equal(slB.selected[0].jobId, 'greenhouse:303030');
+  assert.equal(slB.selected[0].source, 'linkedin');
+  assert.equal(slB.selected[0].route.id, 'linkedin:4100000003');
+
+  const readyB = readyApply(homeB, { now: NOW, timeZone: TZ });
+  assert.equal(readyB.jobs[0].route.id, 'linkedin:4100000003');
+
+  const unreadyAutoB = prepareApply(homeB, 'greenhouse:303030', { unattended: true, now: NOW, timeZone: TZ });
+  assert.equal(unreadyAutoB.ready, false);
+  assert.match(
+    unreadyAutoB.gates.find((g) => g.gate === 'unattended')?.reason ?? '',
+    /apply prepare greenhouse:303030 --route linkedin:4100000003/,
+  );
+
+  const pinnedB = prepareApply(homeB, 'greenhouse:303030', { route: 'linkedin:4100000003', now: NOW, timeZone: TZ });
+  assert.equal(pinnedB.ready, true);
+  assert.equal(pinnedB.routePinned, true);
+
+  const liHarnessB = createFakeLinkedInHarness();
+  const fillB = fillApply(homeB, 'greenhouse:303030', { linkedinBrowserFactory: liHarnessB.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+  assert.equal(fillB.outcome, 'stopped');
+  assert.equal(fillB.kind, 'unplanned');
+  assert.match(fillB.next, /question list --job greenhouse:303030 --route linkedin:4100000003/);
+  assert.match(fillB.next, /question answer --route linkedin:4100000003/);
+  assert.match(fillB.next, /apply prepare greenhouse:303030 --route linkedin:4100000003/);
+
+  const resolvedB = resolveForm(homeB, 'greenhouse:303030', { route: 'linkedin:4100000003' });
+  for (const q of resolvedB.questions) {
+    if (q.answer.state === 'ask') {
+      answerQuestion(homeB, {
+        jobId: 'greenhouse:303030',
+        questionId: q.questionId,
+        value: q.kind === 'number' ? 5 : q.options[0] ?? 'Yes',
+        scope: 'never',
+      }, { now: NOW, route: 'linkedin:4100000003' });
+    }
+  }
+  const readyAutoB = prepareApply(homeB, 'greenhouse:303030', { unattended: true, now: NOW, timeZone: TZ });
+  assert.equal(readyAutoB.ready, true);
+  assert.equal(readyAutoB.route.id, 'linkedin:4100000003');
+
+  // Part C: Careers-site rejected primary Greenhouse + Lever US alternate -> selects Lever, recovery cites --route lever:..., questionsApply reads Lever
+  const homeC = makeHome(t);
+  setupProfileAndApplicant(homeC, { linkedin: false, greenhouse: true, lever: true });
+  updateDocument(homeC, 'config', (config) => {
+    enableUnattended(config, true, NOW);
+    enableAutopilot(config, true, NOW);
+  });
+
+  const leverAltId = '4d5e6f7a-0000-4000-8000-000000000001';
+  saveForm(homeC, 'greenhouse:404040', {
+    jobId: 'greenhouse:404040',
+    source: 'greenhouse',
+    board: 'rejectco',
+    region: null,
+    formUrl: 'https://job-boards.greenhouse.io/rejectco/jobs/404040',
+    readFrom: 'https://boards-api.greenhouse.io/v1/boards/rejectco/jobs/404040?questions=true',
+    fetchedAt: NOW,
+    page: { region: null, url: 'https://careers.rejectco.example/apply' },
+    fields: [],
+    standard: [],
+    onScreenOnly: [],
+  });
+
+  updateDocument(homeC, 'jobs', (doc) => {
+    const ghWithLever = {
+      id: 'greenhouse:404040',
+      source: 'greenhouse',
+      sourceId: '404040',
+      board: 'rejectco',
+      region: 'us',
+      url: 'https://job-boards.greenhouse.io/rejectco/jobs/404040',
+      title: 'Lever Fallback Engineer',
+      company: 'RejectCo',
+      location: 'Remote, Canada',
+      workType: 'remote',
+      status: 'new',
+      selectedProfileId: null,
+      lastSeenAt: NOW,
+      alternates: [
+        { id: `lever:${leverAltId}`, url: `https://jobs.lever.co/rejectco/${leverAltId}`, board: 'rejectco', region: 'us', firstSeenAt: NOW, lastSeenAt: NOW },
+      ],
+    };
+    writeJobDescription(homeC, ghWithLever, 'Lever fallback Python role.', { source: 'board-api', now: NOW });
+    ghWithLever.cvDecision = makeFreshDecision(homeC, ghWithLever);
+    doc.jobs[ghWithLever.id] = ghWithLever;
+  });
+
+  const slC = shortlistAutopilot(homeC, { now: NOW, timeZone: TZ });
+  assert.equal(slC.selected.length, 1);
+  assert.equal(slC.selected[0].source, 'lever');
+  assert.equal(slC.selected[0].route.id, `lever:${leverAltId}`);
+
+  const prepMissingLever = prepareApply(homeC, 'greenhouse:404040', { now: NOW, timeZone: TZ });
+  assert.equal(prepMissingLever.ready, false);
+  assert.match(
+    prepMissingLever.gates.find((g) => g.gate === 'form')?.reason ?? '',
+    new RegExp(`apply questions greenhouse:404040 --route lever:${leverAltId}`),
+  );
+
+  const leverFetch = fakeFetchFor([
+    ['https://jobs.lever.co/robots.txt', { status: 404 }],
+    [`https://jobs.lever.co/rejectco/${leverAltId}/apply`, { text: leverHtml, contentType: 'text/html' }],
+  ]);
+  const leverQ = await questionsApply(homeC, 'greenhouse:404040', { route: `lever:${leverAltId}`, fetchImpl: leverFetch, now: NOW });
+  assert.equal(leverQ.source, 'lever');
+  assert.equal(leverQ.routeJobId, `lever:${leverAltId}`);
+
+  // Part D: Confirmed careers-site Greenhouse + non-Easy-Apply LinkedIn -> skipped as not-unattended-source
+  const homeD = makeHome(t);
+  setupProfileAndApplicant(homeD, { linkedin: true, greenhouse: true });
+  updateDocument(homeD, 'config', (config) => {
+    enableUnattended(config, true, NOW);
+    enableAutopilot(config, true, NOW);
+  });
+  saveForm(homeD, 'greenhouse:505050', {
+    jobId: 'linkedin:4100000004',
+    routeJobId: 'greenhouse:505050',
+    source: 'greenhouse',
+    board: 'deadendco',
+    region: null,
+    formUrl: 'https://job-boards.greenhouse.io/deadendco/jobs/505050',
+    readFrom: 'https://boards-api.greenhouse.io/v1/boards/deadendco/jobs/505050?questions=true',
+    fetchedAt: NOW,
+    page: { region: null, url: 'https://careers.deadendco.example/apply' },
+    fields: [],
+    standard: [],
+    onScreenOnly: [],
+  });
+  updateDocument(homeD, 'jobs', (doc) => {
+    const deadEnd = {
+      id: 'linkedin:4100000004',
+      source: 'linkedin',
+      sourceId: '4100000004',
+      url: 'https://www.linkedin.com/jobs/view/4100000004/',
+      title: 'Dead End Role',
+      company: 'DeadEndCo',
+      location: 'Remote, Canada',
+      workType: 'remote',
+      easyApply: false,
+      status: 'new',
+      selectedProfileId: null,
+      lastSeenAt: NOW,
+      alternates: [
+        { id: 'greenhouse:505050', url: 'https://job-boards.greenhouse.io/deadendco/jobs/505050', board: 'deadendco', region: 'us', firstSeenAt: NOW, lastSeenAt: NOW },
+      ],
+    };
+    writeJobDescription(homeD, deadEnd, 'DeadEnd role description.', { source: 'board-api', now: NOW });
+    deadEnd.cvDecision = makeFreshDecision(homeD, deadEnd);
+    doc.jobs[deadEnd.id] = deadEnd;
+  });
+
+  const slD = shortlistAutopilot(homeD, { now: NOW, timeZone: TZ });
+  assert.equal(slD.selected.length, 0);
+  assert.equal(slD.skipped['not-unattended-source'], 1);
+});
+
+test('12. browser-apply.mjs canonicalization, unified duplicate/pending guard, and verified-only close/abort', (t) => {
+  const home = makeHome(t);
+  setupProfileAndApplicant(home, { linkedin: true, greenhouse: true });
+
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs['linkedin:4200000001'] = {
+      id: 'linkedin:4200000001',
+      source: 'linkedin',
+      sourceId: '4200000001',
+      url: 'https://www.linkedin.com/jobs/view/4200000001/',
+      title: 'Browser Apply Canonical Role',
+      company: 'BrowserCo',
+      location: 'Remote, Canada',
+      workType: 'remote',
+      easyApply: false,
+      applyUrl: 'https://job-boards.greenhouse.io/browserco/jobs/710002',
+      status: 'potential',
+      selectedProfileId: 'backend',
+      alternates: [
+        { id: 'greenhouse:710001', url: 'https://job-boards.greenhouse.io/browserco/jobs/710001', board: 'browserco', region: 'us', firstSeenAt: NOW, lastSeenAt: NOW },
+      ],
+    };
+    doc.jobs['greenhouse:710002'] = {
+      id: 'greenhouse:710002',
+      source: 'greenhouse',
+      sourceId: '710002',
+      board: 'browserco',
+      url: 'https://job-boards.greenhouse.io/browserco/jobs/710002',
+      title: 'Separate ApplyUrl Job',
+      company: 'BrowserCo',
+      location: 'Remote, Canada',
+      workType: 'remote',
+      status: 'potential',
+      selectedProfileId: 'backend',
+      alternates: [],
+    };
+  });
+
+  // Starting via alternate ID canonicalizes jobId, records routeJobId and identityKeys, and refreshing updates the same marker
+  const startedAlt = startBrowserApply(home, 'greenhouse:710001', { route: 'chrome', now: NOW });
+  assert.equal(startedAlt.jobId, 'linkedin:4200000001');
+  assert.equal(startedAlt.routeJobId, 'greenhouse:710001');
+  assert.deepEqual(startedAlt.identityKeys, ['linkedin:4200000001', 'greenhouse:710001', 'greenhouse:710002']);
+
+  const refreshed = startBrowserApply(home, 'linkedin:4200000001', { route: 'devtools', now: '2026-12-01T10:05:00.000Z' });
+  assert.equal(refreshed.jobId, 'linkedin:4200000001');
+  assert.equal(refreshed.routeJobId, undefined);
+  assert.equal(openBrowserApplies(home).length, 1);
+
+  // Untrusted applyUrl-linked separate job must NOT drop or abort the open marker
+  assert.equal(closeBrowserApply(home, 'greenhouse:710002'), 0);
+  const wrongAbort = abortBrowserApply(home, 'greenhouse:710002');
+  assert.equal(wrongAbort.jobId, 'greenhouse:710002');
+  assert.equal(wrongAbort.dropped, false);
+  assert.equal(openBrowserApplies(home).length, 1);
+
+  // Verified alternate ID DOES abort the open marker and returns canonical jobId
+  const rightAbort = abortBrowserApply(home, 'greenhouse:710001');
+  assert.equal(rightAbort.jobId, 'linkedin:4200000001');
+  assert.equal(rightAbort.dropped, true);
+  assert.equal(openBrowserApplies(home).length, 0);
+
+  // Unified duplicate guard in applications.json (canonical, alternate, and applyUrl-linked in both directions)
+  for (const appJobId of ['linkedin:4200000001', 'greenhouse:710001', 'greenhouse:710002']) {
+    updateDocument(home, 'applications', (doc) => {
+      doc.applications = [{ jobId: appJobId, title: 'Role', company: 'BrowserCo', source: 'greenhouse', mode: 'manual', appliedDate: '2026-12-01', status: 'applied' }];
+    });
+    assert.throws(
+      () => startBrowserApply(home, 'linkedin:4200000001', { now: NOW }),
+      (err) => err instanceof UserError && /already marked applied/.test(err.message),
+    );
+    assert.throws(
+      () => startBrowserApply(home, 'greenhouse:710002', { now: NOW }),
+      (err) => err instanceof UserError && /already marked applied/.test(err.message),
+    );
+  }
+  updateDocument(home, 'applications', (doc) => { doc.applications = []; });
+
+  // Unified pending guard in pending.json
+  updateDocument(home, 'pending', (doc) => {
+    doc.pending = [{ jobId: 'greenhouse:710001', source: 'greenhouse', title: 'Role', company: 'BrowserCo', localDate: '2026-12-01', submittedAt: NOW }];
+  });
+  assert.throws(
+    () => startBrowserApply(home, 'linkedin:4200000001', { now: NOW }),
+    (err) => err instanceof UserError && /pending submit/.test(err.message),
+  );
+  assert.throws(
+    () => startBrowserApply(home, 'greenhouse:710002', { now: NOW }),
+    (err) => err instanceof UserError && /pending submit/.test(err.message),
+  );
+  updateDocument(home, 'pending', (doc) => { doc.pending = []; });
+
+  // Refuses missing or malformed applications.json
+  writeFileSync(join(home, 'applications.json'), JSON.stringify({ schemaVersion: 1, applications: {} }), { mode: 0o600 });
+  assert.throws(
+    () => startBrowserApply(home, 'linkedin:4200000001', { now: NOW }),
+    (err) => err instanceof UserError && /invalid applications list/.test(err.message),
+  );
+  rmSync(join(home, 'applications.json'));
+  assert.throws(
+    () => startBrowserApply(home, 'linkedin:4200000001', { now: NOW }),
+    (err) => err instanceof UserError && /applications\.json is missing/.test(err.message),
+  );
+});
+
+test('13. pruneDescriptions applied-key expansion across both inputs and both pruning paths', (t) => {
+  const mkDescJob = (home, doc, id, fields = {}) => {
+    const relative = `descriptions/${id.replace(':', '_')}.txt`;
+    mkdirSync(join(home, 'descriptions'), { recursive: true, mode: 0o700 });
+    writeFileSync(join(home, relative), `${id} desc\n`, { mode: 0o600 });
+    doc.jobs[id] = {
+      id,
+      source: id.split(':')[0],
+      sourceId: id.split(':')[1],
+      title: id,
+      company: 'PruneCo',
+      location: 'Remote',
+      status: 'closed',
+      closedAt: '2026-01-01T00:00:00.000Z',
+      lastSeenAt: '2026-01-01T00:00:00.000Z',
+      descriptionFile: relative,
+      descriptionSource: 'board-api',
+      descriptionFetchedAt: '2026-01-01T00:00:00.000Z',
+      descriptionSha256: 'a'.repeat(64),
+      descriptionTruncated: false,
+      alternates: [],
+      ...fields,
+    };
+    return doc.jobs[id];
+  };
+
+  // Path 1: 60-day age pruning with appliedIds alone (non-applied job status)
+  const ageHome1 = makeHome(t);
+  const ageDoc1 = { schemaVersion: 1, jobs: {} };
+  mkDescJob(ageHome1, ageDoc1, 'linkedin:4300000001', {
+    applyUrl: 'https://job-boards.greenhouse.io/pruneco/jobs/810002',
+    alternates: [{ id: 'greenhouse:810001', url: 'https://job-boards.greenhouse.io/pruneco/jobs/810001', firstSeenAt: NOW, lastSeenAt: NOW }],
+  });
+  mkDescJob(ageHome1, ageDoc1, 'greenhouse:810002');
+  mkDescJob(ageHome1, ageDoc1, 'greenhouse:810999');
+
+  const ageRemoved1 = pruneDescriptions(ageHome1, ageDoc1, { now: NOW, appliedIds: ['greenhouse:810001'] });
+  assert.equal(ageRemoved1, 1);
+  assert.ok(ageDoc1.jobs['linkedin:4300000001'].descriptionFile);
+  assert.ok(ageDoc1.jobs['greenhouse:810002'].descriptionFile);
+  assert.equal(ageDoc1.jobs['greenhouse:810999'].descriptionFile, undefined);
+
+  // Path 1b: 60-day age pruning with status === 'applied' alone (appliedIds: [])
+  const ageHome2 = makeHome(t);
+  const ageDoc2 = { schemaVersion: 1, jobs: {} };
+  mkDescJob(ageHome2, ageDoc2, 'linkedin:4300000002', {
+    status: 'applied',
+    applyUrl: 'https://job-boards.greenhouse.io/pruneco/jobs/820002',
+  });
+  mkDescJob(ageHome2, ageDoc2, 'greenhouse:820002');
+  mkDescJob(ageHome2, ageDoc2, 'greenhouse:820999');
+
+  const ageRemoved2 = pruneDescriptions(ageHome2, ageDoc2, { now: NOW, appliedIds: [] });
+  assert.equal(ageRemoved2, 1);
+  assert.ok(ageDoc2.jobs['linkedin:4300000002'].descriptionFile);
+  assert.ok(ageDoc2.jobs['greenhouse:820002'].descriptionFile);
+  assert.equal(ageDoc2.jobs['greenhouse:820999'].descriptionFile, undefined);
+
+  // Path 2: 3,000-file cap pruning with appliedIds alone AND status === 'applied' alone
+  const capHome1 = makeHome(t);
+  const capDoc1 = { schemaVersion: 1, jobs: {} };
+  for (let i = 0; i < MAX_DESCRIPTION_FILES - 2; i += 1) {
+    mkDescJob(capHome1, capDoc1, `greenhouse:p${i}`, { status: 'potential', closedAt: undefined });
+  }
+  mkDescJob(capHome1, capDoc1, 'linkedin:4300000003', {
+    closedAt: NOW,
+    applyUrl: 'https://job-boards.greenhouse.io/pruneco/jobs/830002',
+    alternates: [{ id: 'greenhouse:830001', url: 'https://job-boards.greenhouse.io/pruneco/jobs/830001', firstSeenAt: NOW, lastSeenAt: NOW }],
+  });
+  mkDescJob(capHome1, capDoc1, 'greenhouse:830002', { closedAt: NOW });
+  mkDescJob(capHome1, capDoc1, 'greenhouse:830999', { closedAt: NOW });
+
+  const capRemoved1 = pruneDescriptions(capHome1, capDoc1, { now: NOW, appliedIds: ['greenhouse:830001'] });
+  assert.equal(capRemoved1, 1);
+  assert.ok(capDoc1.jobs['linkedin:4300000003'].descriptionFile);
+  assert.ok(capDoc1.jobs['greenhouse:830002'].descriptionFile);
+  assert.equal(capDoc1.jobs['greenhouse:830999'].descriptionFile, undefined);
+  assert.equal(readdirSync(join(capHome1, 'descriptions')).length, MAX_DESCRIPTION_FILES);
+
+  const capHome2 = makeHome(t);
+  const capDoc2 = { schemaVersion: 1, jobs: {} };
+  for (let i = 0; i < MAX_DESCRIPTION_FILES - 2; i += 1) {
+    mkDescJob(capHome2, capDoc2, `greenhouse:q${i}`, { status: 'potential', closedAt: undefined });
+  }
+  mkDescJob(capHome2, capDoc2, 'linkedin:4300000004', {
+    status: 'applied',
+    closedAt: NOW,
+    applyUrl: 'https://job-boards.greenhouse.io/pruneco/jobs/840002',
+  });
+  mkDescJob(capHome2, capDoc2, 'greenhouse:840002', { closedAt: NOW });
+  mkDescJob(capHome2, capDoc2, 'greenhouse:840999', { closedAt: NOW });
+
+  const capRemoved2 = pruneDescriptions(capHome2, capDoc2, { now: NOW, appliedIds: [] });
+  assert.equal(capRemoved2, 1);
+  assert.ok(capDoc2.jobs['linkedin:4300000004'].descriptionFile);
+  assert.ok(capDoc2.jobs['greenhouse:840002'].descriptionFile);
+  assert.equal(capDoc2.jobs['greenhouse:840999'].descriptionFile, undefined);
+  assert.equal(readdirSync(join(capHome2, 'descriptions')).length, MAX_DESCRIPTION_FILES);
+});
+
+test('14. questions.mjs and CLI --route across apply questions, apply prepare, question list --job, question answer, question options', (t) => {
+  const home = makeHome(t);
+  setupProfileAndApplicant(home, { linkedin: true, greenhouse: true, lever: true });
+
+  const leverAltId = '5e6f7a8b-0000-4000-8000-000000000001';
+  updateDocument(home, 'jobs', (doc) => {
+    const entry = {
+      id: 'greenhouse:606060',
+      source: 'greenhouse',
+      sourceId: '606060',
+      board: 'dualco',
+      region: 'us',
+      url: 'https://job-boards.greenhouse.io/dualco/jobs/606060',
+      title: 'Dual Form Engineer',
+      company: 'DualCo',
+      location: 'Remote, Canada',
+      workType: 'remote',
+      status: 'potential',
+      selectedProfileId: 'backend',
+      alternates: [
+        { id: `lever:${leverAltId}`, url: `https://jobs.lever.co/dualco/${leverAltId}`, board: 'dualco', region: 'us', firstSeenAt: NOW, lastSeenAt: NOW },
+      ],
+    };
+    entry.cvDecision = makeFreshDecision(home, entry);
+    doc.jobs[entry.id] = entry;
+  });
+
+  saveForm(home, 'greenhouse:606060', {
+    jobId: 'greenhouse:606060',
+    source: 'greenhouse',
+    board: 'dualco',
+    region: 'us',
+    formUrl: 'https://job-boards.greenhouse.io/dualco/jobs/606060',
+    readFrom: 'https://boards-api.greenhouse.io/v1/boards/dualco/jobs/606060?questions=true',
+    fetchedAt: NOW,
+    page: { region: 'us', url: 'https://job-boards.greenhouse.io/dualco/jobs/606060' },
+    fields: [
+      { questionId: 'q-aaaaaaaaaaaa', fieldKey: 'question_1', label: 'Greenhouse question', required: true, kind: 'text', multiline: false, options: [], block: null },
+    ],
+    standard: [],
+    onScreenOnly: [],
+  });
+
+  const manyUniversities = Array.from({ length: 505 }, (_, i) => `University ${i}`);
+  manyUniversities[42] = 'Waterloo Institute of Technology';
+  saveForm(home, `lever:${leverAltId}`, {
+    jobId: 'greenhouse:606060',
+    routeJobId: `lever:${leverAltId}`,
+    source: 'lever',
+    board: 'dualco',
+    region: 'us',
+    formUrl: `https://jobs.lever.co/dualco/${leverAltId}/apply`,
+    readFrom: `https://jobs.lever.co/dualco/${leverAltId}/apply`,
+    fetchedAt: NOW,
+    fields: [
+      { questionId: 'q-bbbbbbbbbbbb', fieldKey: 'cards[c1][field0]', label: 'Lever school', required: true, kind: 'single-choice', multiline: false, search: true, options: manyUniversities, block: null },
+    ],
+    standard: [],
+    onScreenOnly: [],
+  });
+
+  // CLI apply prepare --route pins chosen route; empty/invalid --route exits 2
+  const prepLever = runCli(home, ['apply', 'prepare', 'greenhouse:606060', '--route', 'lever']);
+  assert.equal(prepLever.status, 0, prepLever.stderr);
+  const prepLeverJson = JSON.parse(prepLever.stdout);
+  assert.equal(prepLeverJson.route.id, `lever:${leverAltId}`);
+  assert.equal(prepLeverJson.routePinned, true);
+
+  assert.equal(runCli(home, ['apply', 'prepare', 'greenhouse:606060', '--route', '']).status, 2);
+  assert.equal(runCli(home, ['apply', 'prepare', 'greenhouse:606060', '--route', 'ashby']).status, 2);
+  assert.equal(runCli(home, ['apply', 'questions', 'greenhouse:606060', '--route', '']).status, 2);
+  assert.equal(runCli(home, ['apply', 'questions', 'greenhouse:606060', '--route', 'ashby']).status, 2);
+
+  // CLI question list --job --route operates on chosen form; --route without --job exits 2
+  assert.equal(runCli(home, ['question', 'list', '--route', 'lever']).status, 2);
+
+  const listGh = runCli(home, ['question', 'list', '--job', 'greenhouse:606060', '--route', 'greenhouse']);
+  assert.equal(listGh.status, 0, listGh.stderr);
+  assert.equal(JSON.parse(listGh.stdout).questions[0].questionId, 'q-aaaaaaaaaaaa');
+
+  const listLever = runCli(home, ['question', 'list', '--job', 'greenhouse:606060', '--route', `lever:${leverAltId}`]);
+  assert.equal(listLever.status, 0, listLever.stderr);
+  assert.equal(JSON.parse(listLever.stdout).questions[0].questionId, 'q-bbbbbbbbbbbb');
+
+  // CLI question options --route searches selected form
+  const optLever = runCli(home, ['question', 'options', 'greenhouse:606060', 'q-bbbbbbbbbbbb', '--search', 'Waterloo', '--route', 'lever']);
+  assert.equal(optLever.status, 0, optLever.stderr);
+  assert.deepEqual(JSON.parse(optLever.stdout).matches, ['Waterloo Institute of Technology']);
+
+  // CLI question answer --route saves answer against selected form even when another form was pinned
+  const ansGh = runCli(home, ['question', 'answer', '--route', 'greenhouse'], {
+    input: JSON.stringify({ jobId: 'greenhouse:606060', questionId: 'q-aaaaaaaaaaaa', value: 'GH answer' }),
+  });
+  assert.equal(ansGh.status, 0, ansGh.stderr);
+  assert.equal(JSON.parse(ansGh.stdout).saved.value, 'GH answer');
+
+  const ansLever = runCli(home, ['question', 'answer', '--route', 'lever'], {
+    input: JSON.stringify({ jobId: 'greenhouse:606060', questionId: 'q-bbbbbbbbbbbb', value: 'Waterloo Institute of Technology' }),
+  });
+  assert.equal(ansLever.status, 0, ansLever.stderr);
+  assert.equal(JSON.parse(ansLever.stdout).saved.value, 'Waterloo Institute of Technology');
+
+  // Cached form with NO matching job in jobs.json: unqualified succeeds, explicit route throws UserError
+  saveForm(home, 'greenhouse:909090', {
+    jobId: 'greenhouse:909090',
+    source: 'greenhouse',
+    board: 'ghostco',
+    region: 'us',
+    formUrl: 'https://job-boards.greenhouse.io/ghostco/jobs/909090',
+    readFrom: 'https://boards-api.greenhouse.io/v1/boards/ghostco/jobs/909090?questions=true',
+    fetchedAt: NOW,
+    fields: [
+      { questionId: 'q-cccccccccccc', fieldKey: 'question_2', label: 'Ghost choice', required: true, kind: 'single-choice', multiline: false, options: ['Alpha', 'Beta'], block: null },
+    ],
+    standard: [],
+    onScreenOnly: [],
+  });
+  const orphanList = listQuestions(home, { jobId: 'greenhouse:909090' });
+  assert.equal(orphanList.questions[0].questionId, 'q-cccccccccccc');
+  const orphanSearch = searchOptions(home, { jobId: 'greenhouse:909090', questionId: 'q-cccccccccccc', search: 'Alpha' });
+  assert.deepEqual(orphanSearch.matches, ['Alpha']);
+
+  assert.throws(
+    () => listQuestions(home, { jobId: 'greenhouse:909090', route: 'greenhouse' }),
+    (err) => err instanceof UserError && /is not in jobs\.json/.test(err.message),
+  );
+  assert.throws(
+    () => searchOptions(home, { jobId: 'greenhouse:909090', questionId: 'q-cccccccccccc', search: 'Alpha', route: 'greenhouse' }),
+    (err) => err instanceof UserError && /is not in jobs\.json/.test(err.message),
+  );
+});
+
+test('15. CLI apply abort <alternateId> canonical lock & LinkedIn window close', (t) => {
+  const home = makeHome(t);
+  setupProfileAndApplicant(home, { linkedin: true, greenhouse: true });
+
+  updateDocument(home, 'jobs', (doc) => {
+    const entry = {
+      id: 'linkedin:4400000001',
+      source: 'linkedin',
+      sourceId: '4400000001',
+      url: 'https://www.linkedin.com/jobs/view/4400000001/',
+      title: 'Abort Alt Role',
+      company: 'AbortCo',
+      location: 'Remote, Canada',
+      workType: 'remote',
+      easyApply: true,
+      status: 'potential',
+      selectedProfileId: 'backend',
+      alternates: [
+        { id: 'greenhouse:777888', url: 'https://job-boards.greenhouse.io/abortco/jobs/777888', board: 'abortco', region: 'us', firstSeenAt: NOW, lastSeenAt: NOW },
+      ],
+    };
+    entry.cvDecision = makeFreshDecision(home, entry);
+    doc.jobs[entry.id] = entry;
+  });
+
+  // Pin LinkedIn route in plan and acquire apply lock on canonical linkedin:4400000001
+  const prep = prepareApply(home, 'linkedin:4400000001', { route: 'linkedin', now: NOW, timeZone: TZ });
+  assert.equal(prep.ready, true);
+  acquireApplyLock(home, 'linkedin:4400000001', { now: NOW });
+
+  const binDir = mkdtempSync(join(tmpdir(), 'cv-apply-fake-ab-'));
+  t.after(() => rmSync(binDir, { recursive: true, force: true }));
+  const logPath = join(binDir, 'calls.log');
+  const statePath = join(binDir, 'state.json');
+  const binPath = join(binDir, 'agent-browser');
+  writeFileSync(statePath, JSON.stringify({ dismissed: false }), 'utf8');
+
+  const script = `#!/usr/bin/env node
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+const argv = process.argv.slice(2);
+const stdin = argv.includes('--stdin') ? readFileSync(0, 'utf8') : '';
+appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ argv }) + '\\n');
+const st = JSON.parse(readFileSync(${JSON.stringify(statePath)}, 'utf8'));
+if (argv.includes('--version')) { process.stdout.write('agent-browser 1.0.0\\n'); process.exit(0); }
+if (argv.includes('click')) {
+  if (argv.some((a) => a.includes('data-cv-apply-ref="1"'))) {
+    writeFileSync(${JSON.stringify(statePath)}, JSON.stringify({ dismissed: true }));
+  }
+  process.stdout.write(JSON.stringify({ success: true, data: { ok: true } }) + '\\n');
+  process.exit(0);
+}
+if (argv.includes('eval')) {
+  if (stdin.includes('const selector = ')) {
+    const isRef1 = stdin.includes('[data-cv-apply-ref=\\\\"1\\\\"]');
+    const info = isRef1
+      ? { count: 1, tag: 'button', text: 'Dismiss', ariaLabel: 'Dismiss', visible: true, disabled: false, formSubmit: false, inEasyApply: true, dismiss: true }
+      : { count: 1, tag: 'button', text: 'Discard', ariaLabel: '', visible: true, disabled: false, formSubmit: false, inDialog: true, inEasyApply: false, dialogHeading: 'Save this application?' };
+    process.stdout.write(JSON.stringify({ success: true, data: { result: JSON.stringify(info) } }) + '\\n');
+    process.exit(0);
+  }
+  const readModel = !st.dismissed
+    ? {
+        url: 'https://www.linkedin.com/jobs/view/4400000001/',
+        title: 'Abort Alt Role | LinkedIn',
+        easyApply: '<div data-test-id="jobs-easy-apply-modal"><button data-dialog-dismiss="" aria-label="Dismiss" data-cv-apply-ref="1">Dismiss</button></div>',
+        otherDialogs: [],
+        state: [{ ref: '1', tag: 'button', type: 'button', id: '', value: '', checked: false, selected: [], disabled: false, visible: true }],
+        applyButton: { count: 0, ref: '' },
+        topText: '', alerts: [], toasts: [], iframes: [], sensitiveInputs: 0,
+      }
+    : {
+        url: 'https://www.linkedin.com/jobs/view/4400000001/',
+        title: 'Abort Alt Role | LinkedIn',
+        easyApply: null,
+        otherDialogs: ['<div role="dialog"><h2>Save this application?</h2><button data-cv-apply-ref="2">Discard</button></div>'],
+        state: [{ ref: '2', tag: 'button', type: 'button', id: '', value: '', checked: false, selected: [], disabled: false, visible: true }],
+        applyButton: { count: 0, ref: '' },
+        topText: '', alerts: [], toasts: [], iframes: [], sensitiveInputs: 0,
+      };
+  process.stdout.write(JSON.stringify({ success: true, data: { result: JSON.stringify(readModel) } }) + '\\n');
+  process.exit(0);
+}
+process.stdout.write(JSON.stringify({ success: true, data: { ok: true } }) + '\\n');
+`;
+  writeFileSync(binPath, script, { mode: 0o755 });
+  chmodSync(binPath, 0o755);
+
+  const aborted = runCli(home, ['apply', 'abort', 'greenhouse:777888'], {
+    env: { CV_APPLY_AGENT_BROWSER: binPath },
+  });
+  assert.equal(aborted.status, 0, aborted.stderr);
+  const out = JSON.parse(aborted.stdout);
+  assert.equal(out.jobId, 'linkedin:4400000001');
+  assert.equal(out.released, true);
+  assert.equal(out.windowClosed, true);
+
+  const calls = readFileSync(logPath, 'utf8').trim().split('\n').map((line) => JSON.parse(line).argv);
+  assert.ok(calls.some((argv) => argv.includes('click') && argv.some((a) => a.includes('data-cv-apply-ref="1"'))));
+  assert.ok(calls.some((argv) => argv.includes('click') && argv.some((a) => a.includes('data-cv-apply-ref="2"'))));
+  assert.ok(calls.some((argv) => argv.includes('close')));
 });

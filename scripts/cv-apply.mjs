@@ -86,8 +86,8 @@ const USAGE = `Usage: cv-apply <command>
   apply mark-synced <jobId> --remote-id <uuid>
   apply update                (status or notes update as JSON on stdin)
   apply list [--status <s...>] [--unsynced]
-  apply questions <jobId>     (reads a Greenhouse, Lever or Ashby job's application form; an Ashby form in a read-only window; sends nothing)
-  apply prepare <jobId> [--allow-same-company] [--unattended]  (builds and checks the apply plan; sends nothing)
+  apply questions <jobId> [--route <id|source>]  (reads a Greenhouse, Lever or Ashby job's application form; an Ashby form in a read-only window; sends nothing)
+  apply prepare <jobId> [--route <id|source>] [--allow-same-company] [--unattended]  (builds and checks the apply plan; sends nothing)
   apply ready  (read-only: every shortlisted job's blockers and open questions, and applications not on CVBuilderKit yet)
   apply browser-start <jobId> [--route chrome|devtools|other] / apply browser-abort <jobId>  (marks an application you submit in another browser; no other application starts until it is recorded or dropped)
   apply fill <jobId>            (fills the job's Greenhouse, Lever or Ashby form in its own window and stops for review with a send token; sends nothing)
@@ -111,9 +111,9 @@ const USAGE = `Usage: cv-apply <command>
   autopilot report [--since <ISO timestamp>]  (read-only: what was sent, what waits for the user, today's cap; default last 24 hours)
   applicant show
   applicant set [--confirmed]  (applicant details as JSON on stdin; saved only with --confirmed)
-  question list [--job <jobId>]
-  question answer             (one answer as JSON on stdin)
-  question options <jobId> <questionId> --search <words>  (searches one choice question's options; writes nothing)
+  question list [--job <jobId>] [--route <id|source>]
+  question answer [--route <id|source>]  (one answer as JSON on stdin)
+  question options <jobId> <questionId> --search <words> [--route <id|source>]  (searches one choice question's options; writes nothing)
   question forget <questionId> [--job <jobId>]
   question standard           (lists the standard screening answers and the location taken from the applicant details)
   question standard set       (one standard answer as JSON on stdin: topic, value, and country or currency where the topic takes one)
@@ -269,6 +269,13 @@ async function cliPreflight(home, { browser, network }) {
 
 function usage() {
   return new UserError(USAGE);
+}
+
+function optionalRoute(raw) {
+  if (raw === undefined) return null;
+  const trimmed = String(raw).trim();
+  if (!trimmed) throw new UserError('--route must be a job id or source name.');
+  return trimmed;
 }
 
 async function run(argv) {
@@ -478,7 +485,7 @@ async function run(argv) {
       }
       if (sub === 'questions' && rest.length === 1) {
         assertNoApplyLock(home);
-        print(await questionsApply(home, rest[0], { browserFactory: formBrowserFactory }));
+        print(await questionsApply(home, rest[0], { browserFactory: formBrowserFactory, route: optionalRoute(values.route) }));
         return 0;
       }
       if (sub === 'browser-start' && rest.length === 1) {
@@ -494,7 +501,7 @@ async function run(argv) {
         return 0;
       }
       if (sub === 'prepare' && rest.length === 1) {
-        print(prepareApply(home, rest[0], { allowSameCompany: values['allow-same-company'] === true, unattended: values.unattended === true }));
+        print(prepareApply(home, rest[0], { allowSameCompany: values['allow-same-company'] === true, unattended: values.unattended === true, route: optionalRoute(values.route) }));
         return 0;
       }
       if (sub === 'fill' && rest.length === 1) {
@@ -520,10 +527,9 @@ async function run(argv) {
         return result.outcome === 'sent' ? 0 : 3;
       }
       if (sub === 'abort' && rest.length === 1) {
-        const lockHeld = readApplyLock(home)?.jobId === rest[0];
         let windowClosed = false;
         try {
-          windowClosed = closeApplyWindow(home, rest[0], { browserFactory: formBrowserFactory, linkedinBrowserFactory, lockHeld });
+          windowClosed = closeApplyWindow(home, rest[0], { browserFactory: formBrowserFactory, linkedinBrowserFactory });
         } finally {
           print({ ...abortApply(home, rest[0]), windowClosed });
         }
@@ -615,15 +621,16 @@ async function run(argv) {
     }
     case 'question':
       if (sub === 'list' && rest.length === 0) {
-        print(listQuestions(home, { jobId: values.job ?? null }));
+        if (values.route !== undefined && !values.job) throw new UserError('--route applies only with --job.');
+        print(listQuestions(home, { jobId: values.job ?? null, route: optionalRoute(values.route) }));
         return 0;
       }
       if (sub === 'answer' && rest.length === 0) {
-        print(answerQuestion(home, parseJson(readStdin(), 'The answer input')));
+        print(answerQuestion(home, parseJson(readStdin(), 'The answer input'), { route: optionalRoute(values.route) }));
         return 0;
       }
       if (sub === 'options' && rest.length === 2 && values.search !== undefined) {
-        print(searchOptions(home, { jobId: rest[0], questionId: rest[1], search: values.search }));
+        print(searchOptions(home, { jobId: rest[0], questionId: rest[1], search: values.search, route: optionalRoute(values.route) }));
         return 0;
       }
       if (sub === 'forget' && rest.length === 1) {
