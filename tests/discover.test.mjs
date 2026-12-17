@@ -1541,7 +1541,36 @@ test('discover opens new matching LinkedIn job pages after saving jobs and saves
   const { summary, exitCode } = await discover({ home, agentBrowserVersion: MIN_AGENT_BROWSER, browserFactory: factory, sleep: async () => {}, random: () => 0.5, clock: () => new Date(FIXED_TIME) });
   assert.equal(exitCode, 0);
   assert.equal(firstSavedBeforeSecond, 'descriptions/linkedin_4300000001.txt');
-  assert.deepEqual(summary.descriptions.jobPages, { limit: 2, opened: 2, saved: 2, failed: 0, failures: [], deferred: 0, reason: null, stop: null });
+  assert.deepEqual(summary.descriptions.jobPages, {
+    limit: 2,
+    opened: 2,
+    saved: 2,
+    failed: 0,
+    failures: [],
+    deferred: 0,
+    reason: null,
+    stop: null,
+    counts: {
+      sightings: 6,
+      distinct: 3,
+      alreadyDescribed: 0,
+      excluded: 1,
+      eligible: 2,
+      exact: 2,
+      variant: 0,
+      selected: 2,
+      opened: 2,
+      saved: 2,
+      failed: 0,
+      deferred: 0,
+      excludedByReason: { blocked: 0, repost: 0, status: 0, forgotten: 0, invalid: 0, profile: 0, title: 1, workType: 0, laterRun: 0 },
+    },
+    jobs: [
+      { jobId: 'linkedin:4300000001', sourceId: '4300000001', title: 'Senior Flutter Engineer 4300000001', mergeOutcome: 'new', outcome: 'saved', reason: 'exact', match: 'exact', detail: 'Saved description from LinkedIn job page.' },
+      { jobId: 'linkedin:4300000002', sourceId: '4300000002', title: 'Senior Flutter Engineer 4300000002', mergeOutcome: 'new', outcome: 'saved', reason: 'exact', match: 'exact', detail: 'Saved description from LinkedIn job page.' },
+      { jobId: 'linkedin:4300000003', sourceId: '4300000003', title: 'Backend Engineer 4300000003', mergeOutcome: 'new', outcome: 'excluded', reason: 'title', match: null, detail: 'Job title did not match any search profile keyword.' },
+    ],
+  });
   assert.equal(summary.descriptions.saved, 2);
   const opened = calls.filter((call) => call.method === 'open' && call.url.includes('/jobs/view/')).map((call) => call.url);
   assert.deepEqual(opened, ['https://www.linkedin.com/jobs/view/4300000001/', 'https://www.linkedin.com/jobs/view/4300000002/']);
@@ -1654,7 +1683,35 @@ test('runDiscovery saves job page details, keeps Greenhouse counters apart and n
   assert.equal(summary.descriptions.deferred, 0);
   assert.equal(summary.descriptions.reason, 'greenhouse note');
   assert.equal(summary.descriptions.readOneByOne, 0);
-  assert.deepEqual(summary.descriptions.jobPages, { limit: 0, opened: 1, saved: 1, failed: 0, failures: [], deferred: 2, reason: 'linkedin note', stop: null });
+  assert.deepEqual(summary.descriptions.jobPages, {
+    limit: 0,
+    opened: 1,
+    saved: 1,
+    failed: 0,
+    failures: [],
+    deferred: 2,
+    reason: 'linkedin note',
+    stop: null,
+    counts: {
+      sightings: 2,
+      distinct: 2,
+      alreadyDescribed: 1,
+      excluded: 0,
+      eligible: 1,
+      exact: 1,
+      variant: 0,
+      selected: 1,
+      opened: 1,
+      saved: 1,
+      failed: 0,
+      deferred: 2,
+      excludedByReason: { blocked: 0, repost: 0, status: 0, forgotten: 0, invalid: 0, profile: 0, title: 0, workType: 0, laterRun: 0 },
+    },
+    jobs: [
+      { jobId: 'linkedin:4300000001', sourceId: '4300000001', title: 'Senior Flutter Engineer', mergeOutcome: 'new', outcome: 'saved', reason: 'exact', match: 'exact', detail: 'Saved description from LinkedIn job page.' },
+      { jobId: 'linkedin:4300000002', sourceId: '4300000002', title: 'Senior Flutter Engineer', mergeOutcome: 'seen-again', outcome: 'already-described', reason: 'already-described', match: null, detail: 'Already has a saved description (pasted).' },
+    ],
+  });
   assert.equal(summary.descriptions.saved, 1);
   const jobs = readDocument(home, 'jobs').jobs;
   assert.equal(jobs['linkedin:4300000001'].descriptionSource, 'detail-page');
@@ -1838,4 +1895,221 @@ test('discover fallback closes unseen jobs only in places that run searched', as
   const jobs = readDocument(home, 'jobs').jobs;
   assert.equal(jobs['linkedin:4000000011'].status, 'closed');
   assert.equal(jobs['linkedin:4000000012'].status, 'new');
+});
+
+test('discover accounts once per distinct LinkedIn ID across sightings, exclusions, approved variant, ATS protection and interrupts', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  updateDocument(home, 'config', (config) => {
+    config.autoSubmit.dailyCap = 10;
+    config.linkedinDetail = { perRun: 3 };
+    addBoard(config, { source: 'greenhouse', board: 'examplecorp', company: 'Example Corp' });
+  });
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'mobile',
+      name: 'Mobile',
+      description: 'Mobile roles',
+      cvId: 'cv-1',
+      cvTitle: 'Mobile CV',
+      search: { keywords: ['Mobile Developer'], locations: ['Remote', 'Singapore'], workTypes: ['remote'], postedWithin: 'week' },
+    });
+    upsertProfile(doc, {
+      id: 'backend',
+      name: 'Backend',
+      description: 'Backend roles',
+      cvId: 'cv-2',
+      cvTitle: 'Backend CV',
+      search: { keywords: ['Backend Engineer'], locations: ['Remote'], workTypes: ['onsite'], postedWithin: 'week' },
+    });
+  });
+  mkdirSync(join(home, 'descriptions'), { recursive: true, mode: 0o700 });
+  writeFileSync(join(home, 'descriptions', 'linkedin_4300000101.txt'), 'Saved desc.\n', { mode: 0o600 });
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs['linkedin:4300000101'] = seededJob('linkedin:4300000101', { title: 'Mobile Developer', company: 'Known Co', descriptionFile: 'descriptions/linkedin_4300000101.txt', descriptionSource: 'pasted' });
+    doc.jobs['linkedin:4300000102'] = seededJob('linkedin:4300000102', { title: 'Mobile Developer', company: 'Forgotten Co', descriptionForgottenAt: '2026-11-29T00:00:00.000Z' });
+    doc.jobs['linkedin:4300000103'] = seededJob('linkedin:4300000103', { title: 'Mobile Developer', company: 'Applied Co', status: 'applied' });
+    doc.jobs['linkedin:4300000104'] = seededJob('linkedin:4300000104', { title: 'Mobile Developer', company: 'Original Repost Co', location: 'Remote', firstSeenAt: '2026-11-25T00:00:00.000Z', lastSeenAt: '2026-11-25T00:00:00.000Z' });
+  });
+  const cardHtml = (id, title, company, place) =>
+    `<li><div componentkey="job-card-component-ref-${id}"><a href="https://www.linkedin.com/jobs/view/${id}/"><p><span aria-hidden="true">${title}</span></p></a><p>${company}</p><p>${place}</p></div></li>`;
+  const remoteCards = [
+    cardHtml('4300000101', 'Mobile Developer', 'Known Co', 'Remote'),
+    cardHtml('4300000102', 'Mobile Developer', 'Forgotten Co', 'Remote'),
+    cardHtml('4300000103', 'Mobile Developer', 'Applied Co', 'Remote'),
+    cardHtml('4300000105', 'Mobile Developer', 'Original Repost Co', 'Remote'),
+    cardHtml('4300000105', 'Mobile Developer', 'Original Repost Co', 'Remote'),
+    cardHtml('4300000106', 'Mobile Developer', 'Contoso Ltd', 'Remote'),
+    cardHtml('4300000107', 'Product Designer', 'Design Co', 'Remote'),
+    cardHtml('4300000108', 'Mobile Application Developer', 'Mixed Onsite Co', 'Remote (On-site)'),
+    cardHtml('4300000109', 'Senior Mobile Application Developer', 'New Variant Co', 'Remote (Remote)'),
+    cardHtml('4300000110', 'Mobile Developer', 'Older Exact Co', 'Remote'),
+    cardHtml('4300000111', 'Mobile Developer', 'Deferred Variant Target', 'Remote'),
+    cardHtml('4300000112', 'Mobile Application Developer', 'Deferred Extra Co', 'Remote (Remote)'),
+  ].join('');
+  const singaporeCards = [
+    cardHtml('4300000109', 'Senior Mobile Application Developer', 'New Variant Co', 'Remote (Remote)'),
+    cardHtml('4300000110', 'Mobile Developer', 'Older Exact Co', 'Remote'),
+  ].join('');
+  const backendCards = [
+    cardHtml('4300000108', 'Mobile Application Developer', 'Mixed Onsite Co', 'Remote (On-site)'),
+  ].join('');
+  const pageBuilder = detailJobPage();
+  const { factory, calls } = makeFakeBrowser({
+    pagesByOpenIndex: {
+      0: { cardsHtml: remoteCards },
+      1: { cardsHtml: singaporeCards },
+      2: { cardsHtml: backendCards },
+    },
+    jobPage: (id, url) => {
+      if (id === '4300000111') {
+        return { ...pageBuilder(id, url), evaluateResult: JSON.stringify({ url, html: '<div>no box</div>' }) };
+      }
+      return pageBuilder(id, url);
+    },
+  });
+  const ghVariantPayload = JSON.stringify({
+    jobs: [
+      { id: 901, title: 'Senior Mobile Application Developer', company_name: 'Example Corp', location: { name: 'Remote' }, absolute_url: 'https://job-boards.greenhouse.io/examplecorp/jobs/901', updated_at: '2026-11-29T00:00:00.000Z' },
+      { id: 902, title: 'Mobile Developer', company_name: 'Example Corp', location: { name: 'Remote' }, absolute_url: 'https://job-boards.greenhouse.io/examplecorp/jobs/902', updated_at: '2026-11-29T00:00:00.000Z' },
+    ],
+  });
+  const fetchImpl = async (url) => (url.endsWith('/robots.txt') ? new Response('User-agent: *\n') : new Response(ghVariantPayload));
+  const { summary, exitCode } = await discover({
+    home,
+    agentBrowserVersion: MIN_AGENT_BROWSER,
+    browserFactory: factory,
+    fetchImpl,
+    sleep: async () => {},
+    random: () => 0.5,
+    clock: () => new Date(FIXED_TIME),
+  });
+  assert.equal(exitCode, 0);
+  // ATS must not widen Mobile Developer -> Mobile Application Developer
+  const jobs = readDocument(home, 'jobs').jobs;
+  assert.equal(jobs['greenhouse:901'], undefined);
+  assert.ok(jobs['greenhouse:902']);
+
+  // Exact matches (4300000110, 4300000111) are opened before newer variant (4300000109), and 4300000112 is deferred by cap
+  const openedUrls = calls.filter((call) => call.method === 'open' && call.url.includes('/jobs/view/')).map((call) => call.url);
+  assert.deepEqual(openedUrls, [
+    'https://www.linkedin.com/jobs/view/4300000110/',
+    'https://www.linkedin.com/jobs/view/4300000111/',
+    'https://www.linkedin.com/jobs/view/4300000109/',
+  ]);
+  assert.equal(jobs['linkedin:4300000109'].descriptionSource, 'detail-page');
+  assert.equal(jobs['linkedin:4300000110'].descriptionSource, 'detail-page');
+
+  const jp = summary.descriptions.jobPages;
+  assert.equal(jp.counts.sightings, 14);
+  assert.equal(jp.counts.distinct, 11);
+  assert.equal(jp.counts.alreadyDescribed, 1);
+  assert.equal(jp.counts.excluded, 6);
+  assert.equal(jp.counts.eligible, 4);
+  assert.equal(jp.counts.exact, 2);
+  assert.equal(jp.counts.variant, 2);
+  assert.equal(jp.counts.selected, 3);
+  assert.equal(jp.counts.saved, 2);
+  assert.equal(jp.counts.failed, 1);
+  assert.equal(jp.counts.deferred, 1);
+  assert.equal(jp.counts.excludedByReason.blocked, 1);
+  assert.equal(jp.counts.excludedByReason.forgotten, 1);
+  assert.equal(jp.counts.excludedByReason.status, 1);
+  assert.equal(jp.counts.excludedByReason.title, 1);
+  assert.equal(jp.counts.excludedByReason.workType, 1);
+  assert.equal(jp.counts.excludedByReason.repost, 1);
+  const byJob = new Map(jp.jobs.map((entry) => [entry.jobId, entry]));
+  assert.equal(byJob.get('linkedin:4300000101').outcome, 'already-described');
+  assert.equal(byJob.get('linkedin:4300000102').reason, 'forgotten');
+  assert.equal(byJob.get('linkedin:4300000103').reason, 'status');
+  assert.equal(byJob.get('linkedin:4300000105').reason, 'repost');
+  assert.equal(byJob.get('linkedin:4300000106').reason, 'blocked');
+  assert.equal(byJob.get('linkedin:4300000107').reason, 'title');
+  assert.equal(byJob.get('linkedin:4300000108').reason, 'work-type');
+  assert.equal(byJob.get('linkedin:4300000109').outcome, 'saved');
+  assert.equal(byJob.get('linkedin:4300000109').match, 'variant');
+  assert.equal(byJob.get('linkedin:4300000110').outcome, 'saved');
+  assert.equal(byJob.get('linkedin:4300000110').match, 'exact');
+  assert.equal(byJob.get('linkedin:4300000111').outcome, 'failed');
+  assert.equal(byJob.get('linkedin:4300000112').outcome, 'deferred');
+  const markdown = readFileSync(join(home, summary.files.markdown), 'utf8');
+  assert.match(markdown, /11 distinct LinkedIn jobs/);
+});
+
+test('discover explains zero selections for no hits, excluded-only, detail off, and reconciles interrupted reads', async (t) => {
+  // 1. No hits
+  const noHitsHome = setupHome(t, { withLeader: false });
+  updateDocument(noHitsHome, 'config', (config) => {
+    config.autoSubmit.dailyCap = 5;
+    config.linkedinDetail = { perRun: 5 };
+  });
+  const noHitsBrowser = makeFakeBrowser({ pagesByLocation: { Remote: { cardsHtml: '', bodyHtml: emptyFixture }, Singapore: { cardsHtml: '', bodyHtml: emptyFixture } } });
+  const noHits = await discover({ home: noHitsHome, agentBrowserVersion: MIN_AGENT_BROWSER, browserFactory: noHitsBrowser.factory, sleep: async () => {}, random: () => 0.5, clock: () => new Date(FIXED_TIME) });
+  assert.equal(noHits.exitCode, 0);
+  assert.equal(noHits.summary.descriptions.jobPages.counts.distinct, 0);
+  assert.equal(noHits.summary.descriptions.jobPages.counts.selected, 0);
+  assert.ok(noHits.summary.descriptions.jobPages.reason);
+  assert.match(readFileSync(join(noHitsHome, noHits.summary.files.markdown), 'utf8'), /## LinkedIn job pages[\s\S]*0 distinct LinkedIn jobs/);
+
+  // 2. All excluded (title mismatch)
+  const exclHome = setupHome(t, { withLeader: false });
+  updateDocument(exclHome, 'config', (config) => {
+    config.autoSubmit.dailyCap = 5;
+    config.linkedinDetail = { perRun: 5 };
+  });
+  const exclHtml = '<li><div componentkey="job-card-component-ref-4300000201"><a href="https://www.linkedin.com/jobs/view/4300000201/"><p><span aria-hidden="true">Product Manager</span></p></a><p>Acme</p><p>Remote</p></div></li>';
+  const exclBrowser = makeFakeBrowser({ pagesByLocation: { Remote: { cardsHtml: exclHtml }, Singapore: { cardsHtml: '', bodyHtml: emptyFixture } } });
+  const excl = await discover({ home: exclHome, agentBrowserVersion: MIN_AGENT_BROWSER, browserFactory: exclBrowser.factory, sleep: async () => {}, random: () => 0.5, clock: () => new Date(FIXED_TIME) });
+  assert.equal(excl.exitCode, 0);
+  assert.equal(excl.summary.descriptions.jobPages.counts.distinct, 1);
+  assert.equal(excl.summary.descriptions.jobPages.counts.excluded, 1);
+  assert.equal(excl.summary.descriptions.jobPages.counts.selected, 0);
+  assert.match(excl.summary.descriptions.jobPages.reason, /0 of 1 distinct LinkedIn/);
+  assert.match(readFileSync(join(exclHome, excl.summary.files.markdown), 'utf8'), /## LinkedIn job pages/);
+
+  // 3. Detail off (perRun: 0) with eligible jobs
+  const offHome = setupHome(t, { withLeader: false });
+  updateDocument(offHome, 'config', (config) => {
+    config.autoSubmit.dailyCap = 5;
+    config.linkedinDetail = { perRun: 0 };
+  });
+  const offBrowser = makeFakeBrowser({ pagesByLocation: { Remote: { cardsHtml: flutterCards() }, Singapore: { cardsHtml: '', bodyHtml: emptyFixture } } });
+  const off = await discover({ home: offHome, agentBrowserVersion: MIN_AGENT_BROWSER, browserFactory: offBrowser.factory, sleep: async () => {}, random: () => 0.5, clock: () => new Date(FIXED_TIME) });
+  assert.equal(off.exitCode, 0);
+  assert.equal(off.summary.descriptions.jobPages.counts.eligible, 2);
+  assert.equal(off.summary.descriptions.jobPages.counts.selected, 0);
+  assert.equal(off.summary.descriptions.jobPages.deferred, 2);
+  assert.match(off.summary.descriptions.jobPages.reason, /detail set 0|turned off/);
+
+  // 4. Interrupted read (checkpoint on 2nd page) reconciles per-job deferred IDs
+  const stopHome = setupHome(t, { withLeader: false });
+  updateDocument(stopHome, 'config', (config) => {
+    config.autoSubmit.dailyCap = 10;
+    config.linkedinDetail = { perRun: 5 };
+  });
+  const pageBuilder = detailJobPage();
+  const stopBrowser = makeFakeBrowser({
+    pagesByLocation: { Remote: { cardsHtml: flutterCards() }, Singapore: { cardsHtml: '', bodyHtml: emptyFixture } },
+    jobPage: (id, url) => (id === '4300000002' ? { ...pageBuilder(id, url), url: 'https://www.linkedin.com/checkpoint/challenge/abc' } : pageBuilder(id, url)),
+  });
+  const stopped = await discover({ home: stopHome, agentBrowserVersion: MIN_AGENT_BROWSER, browserFactory: stopBrowser.factory, sleep: async () => {}, random: () => 0.5, clock: () => new Date(FIXED_TIME) });
+  assert.equal(stopped.exitCode, 3);
+  assert.equal(stopped.summary.descriptions.jobPages.counts.saved, 1);
+  assert.equal(stopped.summary.descriptions.jobPages.counts.deferred, 1);
+  const stopJobs = new Map(stopped.summary.descriptions.jobPages.jobs.map((entry) => [entry.jobId, entry]));
+  assert.equal(stopJobs.get('linkedin:4300000001').outcome, 'saved');
+  assert.equal(stopJobs.get('linkedin:4300000002').outcome, 'deferred');
+  assert.equal(stopJobs.get('linkedin:4300000002').reason, 'stopped');
+});
+
+test('discover keeps no-LinkedIn Markdown behavior when LinkedIn is not a source', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  updateDocument(home, 'config', (config) => {
+    addBoard(config, { source: 'greenhouse', board: 'examplecorp', company: 'Example Corp' });
+  });
+  const fetchImpl = async (url) => (url.endsWith('/robots.txt') ? new Response('User-agent: *\n') : new Response(greenhouseFixture));
+  const { summary, exitCode } = await discover({ home, sources: ['greenhouse'], agentBrowserVersion: MIN_AGENT_BROWSER, browserFactory: makeFakeBrowser().factory, fetchImpl, sleep: async () => {}, random: () => 0.5, clock: () => new Date(FIXED_TIME) });
+  assert.equal(exitCode, 0);
+  assert.equal(summary.descriptions.jobPages.counts.distinct, 0);
+  assert.equal(summary.descriptions.jobPages.reason, null);
+  assert.equal(readFileSync(join(home, summary.files.markdown), 'utf8').includes('## LinkedIn job pages'), false);
 });

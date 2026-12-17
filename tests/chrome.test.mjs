@@ -419,7 +419,36 @@ test('discover detail ingest saves descriptions and apply details into the same 
   const { summary, exitCode } = await ingestChromeDetails({ home, runId, input, clock: FIXED });
   assert.equal(exitCode, 0);
   assert.equal(summary.id, runId);
-  assert.deepEqual(summary.descriptions.jobPages, { limit: 10, opened: 3, saved: 3, failed: 0, failures: [], deferred: 0, reason: null, stop: null });
+  assert.deepEqual(summary.descriptions.jobPages, {
+    limit: 10,
+    opened: 3,
+    saved: 3,
+    failed: 0,
+    failures: [],
+    deferred: 0,
+    reason: null,
+    stop: null,
+    counts: {
+      sightings: 3,
+      distinct: 3,
+      alreadyDescribed: 0,
+      excluded: 0,
+      eligible: 3,
+      exact: 3,
+      variant: 0,
+      selected: 3,
+      opened: 3,
+      saved: 3,
+      failed: 0,
+      deferred: 0,
+      excludedByReason: { blocked: 0, repost: 0, status: 0, forgotten: 0, invalid: 0, profile: 0, title: 0, workType: 0, laterRun: 0 },
+    },
+    jobs: [
+      { jobId: 'linkedin:4500000000', sourceId: '4500000000', title: 'Flutter Engineer 0', mergeOutcome: 'new', outcome: 'saved', reason: 'exact', match: 'exact', detail: 'Saved description from LinkedIn job page.' },
+      { jobId: 'linkedin:4500000001', sourceId: '4500000001', title: 'Flutter Engineer 1', mergeOutcome: 'new', outcome: 'saved', reason: 'exact', match: 'exact', detail: 'Saved description from LinkedIn job page.' },
+      { jobId: 'linkedin:4500000002', sourceId: '4500000002', title: 'Flutter Engineer 2', mergeOutcome: 'new', outcome: 'saved', reason: 'exact', match: 'exact', detail: 'Saved description from LinkedIn job page.' },
+    ],
+  });
   assert.equal(summary.descriptions.saved, 3);
   assert.equal(runFiles(home).length, 2);
   assert.deepEqual(savedRun(home, runId).descriptions.jobPages, summary.descriptions.jobPages);
@@ -694,4 +723,132 @@ test('ingestChromeRun refuses a missing later location when the earlier fallback
     (err) => err instanceof UserError && /is missing/.test(err.message),
   );
   assert.deepEqual(runFiles(home), []);
+});
+
+test('Chrome ingest and detail plan account for distinct IDs, zero targets, approved variant, live rechecks and exclude old unrelated jobs', async (t) => {
+  const home = setupHome(t);
+  updateDocument(home, 'config', (config) => {
+    config.autoSubmit.dailyCap = 5;
+  });
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'mobile',
+      name: 'Mobile',
+      description: 'Mobile roles',
+      cvId: 'cv-1',
+      cvTitle: 'Mobile CV',
+      search: { keywords: ['Mobile Developer'], locations: ['Remote', 'Singapore'], workTypes: ['remote'], postedWithin: 'week' },
+    });
+  });
+  // Unrelated job already in jobs.json with same timestamp should NEVER be picked
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs['linkedin:4599999999'] = {
+      id: 'linkedin:4599999999',
+      source: 'linkedin',
+      sourceId: '4599999999',
+      url: 'https://www.linkedin.com/jobs/view/4599999999/',
+      title: 'Mobile Developer',
+      normalizedTitle: 'mobile developer',
+      company: 'Old Unrelated Co',
+      normalizedCompany: 'old unrelated co',
+      location: 'Remote',
+      workType: 'remote',
+      postedAt: '2026-12-03',
+      firstSeenAt: '2026-12-01T00:00:00.000Z',
+      lastSeenAt: FIXED().toISOString(),
+      profileIds: ['mobile'],
+      alternates: [],
+      status: 'new',
+    };
+  });
+
+  // 1. Zero-target run: only blocked & title-excluded cards -> planChromeDetails must not trip already-read guard
+  const planZero = planChromeRun({ home, pages: '1' });
+  const zeroIngest = await ingestChromeRun({
+    home,
+    pages: '1',
+    clock: FIXED,
+    input: {
+      planId: planZero.planId,
+      session: entry(feedRead()),
+      pages: [
+        { n: 0, ...entry(searchRead(planZero.targets[0].url, [card('4500000301', 'Mobile Developer', 'Contoso Ltd'), card('4500000302', 'Product Designer', 'Acme')])) },
+        { n: 1, ...entry(searchRead(planZero.targets[1].url, [], { headings: ['No results found'] })) },
+      ],
+    },
+  });
+  assert.equal(zeroIngest.exitCode, 0);
+  assert.equal(zeroIngest.summary.descriptions.jobPages.counts.distinct, 2);
+  assert.equal(zeroIngest.summary.descriptions.jobPages.counts.selected, 0);
+  assert.ok(zeroIngest.summary.descriptions.jobPages.reason);
+
+  const detailPlanZero = planChromeDetails({ home, runId: zeroIngest.summary.id, clock: FIXED });
+  assert.deepEqual(detailPlanZero.targets, []);
+  assert.equal(detailPlanZero.counts.distinct, 2);
+  assert.equal(detailPlanZero.counts.excluded, 2);
+  assert.match(detailPlanZero.reason, /0 of 2 distinct LinkedIn/);
+
+  // 2. Cap-0 initially, then raised before detail plan -> rechecks live cap, profiles, blocklist, exact before variant
+  updateDocument(home, 'config', (config) => {
+    config.autoSubmit.dailyCap = 0;
+  });
+  const planTwo = planChromeRun({ home, pages: '1' });
+  const ingestTwo = await ingestChromeRun({
+    home,
+    pages: '1',
+    clock: () => new Date('2026-12-03T09:00:00.000Z'),
+    input: {
+      planId: planTwo.planId,
+      session: entry(feedRead()),
+      pages: [
+        {
+          n: 0,
+          ...entry(searchRead(planTwo.targets[0].url, [
+            card('4500000401', 'Senior Mobile Application Developer', 'Variant Co', 'Remote (Remote)'),
+            card('4500000402', 'Mobile Developer', 'Exact Co', 'Remote (Remote)'),
+            card('4500000403', 'Mobile Developer', 'Late Block Co', 'Remote (Remote)'),
+          ])),
+        },
+        {
+          n: 1,
+          ...entry(searchRead(planTwo.targets[1].url, [
+            card('4500000401', 'Senior Mobile Application Developer', 'Variant Co', 'Remote (Remote)'),
+          ])),
+        },
+      ],
+    },
+  });
+  assert.equal(ingestTwo.summary.descriptions.jobPages.counts.distinct, 3);
+  assert.equal(ingestTwo.summary.descriptions.jobPages.counts.eligible, 3);
+  assert.equal(ingestTwo.summary.descriptions.jobPages.counts.selected, 0);
+  assert.match(ingestTwo.summary.descriptions.jobPages.reason, /daily cap is 0/);
+
+  // User raises cap and adds Late Block Co to blocklist before detail plan
+  updateDocument(home, 'config', (config) => {
+    config.autoSubmit.dailyCap = 5;
+    config.companyBlocklist.push('Late Block Co');
+  });
+  const detailPlanTwo = planChromeDetails({ home, runId: ingestTwo.summary.id, clock: FIXED });
+  assert.equal(detailPlanTwo.counts.distinct, 3);
+  assert.equal(detailPlanTwo.counts.excludedByReason.blocked, 1);
+  assert.deepEqual(detailPlanTwo.targets.map((target) => target.jobId), ['linkedin:4500000402', 'linkedin:4500000401']);
+  assert.equal(detailPlanTwo.targets.some((target) => target.jobId === 'linkedin:4599999999'), false);
+
+  // Partial / interrupted detail ingest reconciles saved + deferred
+  const stopRead = jobRead('4500000401', { url: 'https://www.linkedin.com/checkpoint/challenge/abc', links: { member: 0, guest: 0 }, html: '' });
+  const detailIngested = await ingestChromeDetails({
+    home,
+    runId: ingestTwo.summary.id,
+    input: jobPages(detailPlanTwo, [jobRead('4500000402'), stopRead]),
+    clock: FIXED,
+  });
+  assert.equal(detailIngested.exitCode, 3);
+  assert.equal(detailIngested.summary.descriptions.jobPages.counts.saved, 1);
+  assert.equal(detailIngested.summary.descriptions.jobPages.counts.deferred, 1);
+  const perJob = new Map(detailIngested.summary.descriptions.jobPages.jobs.map((item) => [item.jobId, item]));
+  assert.equal(perJob.get('linkedin:4500000402').outcome, 'saved');
+  assert.equal(perJob.get('linkedin:4500000402').match, 'exact');
+  assert.equal(perJob.get('linkedin:4500000401').outcome, 'deferred');
+  assert.equal(perJob.get('linkedin:4500000401').reason, 'stopped');
+  assert.equal(perJob.get('linkedin:4500000403').reason, 'blocked');
 });

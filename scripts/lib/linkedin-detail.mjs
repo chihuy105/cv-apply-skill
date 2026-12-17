@@ -1,4 +1,4 @@
-import { titleMatches } from './ats.mjs';
+import { keywordText, titleMatches } from './ats.mjs';
 import { acceptsBoardDescription, htmlToText } from './descriptions.mjs';
 import { decodeEntities, innerOfElementAt } from './jobs.mjs';
 import { normalizeCompanyName } from './settings.mjs';
@@ -108,29 +108,75 @@ export function parseJobPage(html, jobId) {
 }
 
 function acceptsWorkType(profile, workType) {
-  const wanted = Array.isArray(profile.search.workTypes) ? profile.search.workTypes : [];
+  const wanted = Array.isArray(profile.search?.workTypes) ? profile.search.workTypes : [];
   return workType === null || wanted.length === 0 || wanted.includes(workType);
+}
+
+function titleMatchTier(title, keyword) {
+  if (titleMatches(title, keyword)) return 'exact';
+  if (keywordText(keyword) === 'mobile developer' && titleMatches(title, 'Mobile Application Developer')) return 'variant';
+  return null;
+}
+
+function matchProfileDetail(job, profiles) {
+  const profileIds = Array.isArray(job.profileIds) ? job.profileIds : [];
+  const byId = profiles.filter((profile) => profile && profileIds.includes(profile.id));
+  if (byId.length === 0) {
+    return { ok: false, reason: 'profile', detail: 'Not found by any search profile in this run.' };
+  }
+  const matched = [];
+  for (const profile of byId) {
+    const keywords = Array.isArray(profile.search?.keywords) ? profile.search.keywords : [];
+    let best = null;
+    for (const keyword of keywords) {
+      const tier = titleMatchTier(job.title, keyword);
+      if (tier === 'exact') {
+        best = 'exact';
+        break;
+      }
+      if (tier === 'variant') best = 'variant';
+    }
+    if (best !== null) matched.push({ profile, tier: best });
+  }
+  if (matched.length === 0) {
+    return { ok: false, reason: 'title', detail: 'Job title did not match any search profile keyword.' };
+  }
+  const accepted = matched.filter(({ profile }) => acceptsWorkType(profile, job.workType ?? null));
+  if (accepted.length === 0) {
+    return { ok: false, reason: 'work-type', detail: `Work type "${job.workType}" is not accepted by the matching search profile.` };
+  }
+  return { ok: true, tier: accepted.some(({ tier }) => tier === 'exact') ? 'exact' : 'variant' };
+}
+
+function compareDetailCandidates(a, b, tierA = 'exact', tierB = 'exact') {
+  const text = (value) => (typeof value === 'string' ? value : '');
+  const ta = tierA === 'variant' ? 1 : 0;
+  const tb = tierB === 'variant' ? 1 : 0;
+  if (ta !== tb) return ta - tb;
+  const fa = text(a.descriptionFailedAt);
+  const fb = text(b.descriptionFailedAt);
+  if ((fa === '') !== (fb === '')) return fa === '' ? -1 : 1;
+  if (fa !== fb) return fa.localeCompare(fb);
+  const pa = text(a.postedAt);
+  const pb = text(b.postedAt);
+  if ((pa === '') !== (pb === '')) return pa === '' ? 1 : -1;
+  return pb.localeCompare(pa) || text(b.firstSeenAt).localeCompare(text(a.firstSeenAt)) || a.id.localeCompare(b.id);
 }
 
 export function pickDetailJobs(candidates, { profiles, blocklist = [], limit }) {
   if (!Number.isInteger(limit) || limit < 0) return { jobs: [], deferred: 0 };
   const blocked = new Set(blocklist.map(normalizeCompanyName));
-  const text = (value) => (typeof value === 'string' ? value : '');
-  const eligible = candidates
-    .filter((job) => JOB_ID.test(String(job.sourceId ?? '')))
-    .filter((job) => !(job.normalizedCompany && blocked.has(job.normalizedCompany)))
-    .filter((job) => profiles.some((profile) => (job.profileIds ?? []).includes(profile.id) && profile.search.keywords.some((keyword) => titleMatches(job.title, keyword)) && acceptsWorkType(profile, job.workType ?? null)))
-    .sort((a, b) => {
-      const fa = text(a.descriptionFailedAt);
-      const fb = text(b.descriptionFailedAt);
-      if ((fa === '') !== (fb === '')) return fa === '' ? -1 : 1;
-      if (fa !== fb) return fa.localeCompare(fb);
-      const pa = text(a.postedAt);
-      const pb = text(b.postedAt);
-      if ((pa === '') !== (pb === '')) return pa === '' ? 1 : -1;
-      return pb.localeCompare(pa) || text(b.firstSeenAt).localeCompare(text(a.firstSeenAt)) || a.id.localeCompare(b.id);
-    });
-  return { jobs: eligible.slice(0, limit), deferred: Math.max(0, eligible.length - limit) };
+  const matched = [];
+  for (const job of candidates) {
+    if (!JOB_ID.test(String(job.sourceId ?? ''))) continue;
+    if (job.normalizedCompany && blocked.has(job.normalizedCompany)) continue;
+    const match = matchProfileDetail(job, profiles);
+    if (!match.ok) continue;
+    matched.push({ job, tier: match.tier });
+  }
+  matched.sort((a, b) => compareDetailCandidates(a.job, b.job, a.tier, b.tier));
+  const jobs = matched.slice(0, limit).map((entry) => entry.job);
+  return { jobs, deferred: Math.max(0, matched.length - limit) };
 }
 
 export function detailCandidates(jobs) {
@@ -149,8 +195,322 @@ export function detailCandidates(jobs) {
     }));
 }
 
+export function emptyJobPageCounts() {
+  return {
+    sightings: 0,
+    distinct: 0,
+    alreadyDescribed: 0,
+    excluded: 0,
+    eligible: 0,
+    exact: 0,
+    variant: 0,
+    selected: 0,
+    opened: 0,
+    saved: 0,
+    failed: 0,
+    deferred: 0,
+    excludedByReason: {
+      blocked: 0,
+      repost: 0,
+      status: 0,
+      forgotten: 0,
+      invalid: 0,
+      profile: 0,
+      title: 0,
+      workType: 0,
+      laterRun: 0,
+    },
+  };
+}
+
 export function emptyDetailResult(limit) {
-  return { descriptionSource: 'detail-page', limit, texts: new Map(), details: new Map(), failed: [], failures: [], deferred: 0, opened: 0, reason: null, stop: null };
+  return {
+    descriptionSource: 'detail-page',
+    limit,
+    texts: new Map(),
+    details: new Map(),
+    failed: [],
+    failures: [],
+    deferred: 0,
+    opened: 0,
+    reason: null,
+    stop: null,
+    counts: emptyJobPageCounts(),
+    jobs: [],
+  };
+}
+
+export function collectLinkedInSightings(found, outcomes) {
+  const byId = new Map();
+  let sightings = 0;
+  const count = Math.min(Array.isArray(found) ? found.length : 0, Array.isArray(outcomes) ? outcomes.length : 0);
+  for (let i = 0; i < count; i += 1) {
+    const entry = found[i];
+    const out = outcomes[i];
+    if (!entry || !out || out.source !== 'linkedin') continue;
+    sightings += 1;
+    const card = entry.card ?? {};
+    const existing = byId.get(out.id);
+    const normalizedCompany = card.company ? normalizeCompanyName(card.company) : null;
+    if (!existing) {
+      byId.set(out.id, {
+        id: out.id,
+        sourceId: card.id ?? out.id.slice('linkedin:'.length),
+        title: card.title ?? null,
+        company: card.company ?? null,
+        normalizedCompany,
+        workType: card.workType ?? null,
+        postedAt: card.postedAt ?? null,
+        profileIds: entry.profileId ? [entry.profileId] : [],
+        mergeOutcome: out.outcome,
+        repostOf: out.repostOf ?? null,
+      });
+      continue;
+    }
+    if (entry.profileId && !existing.profileIds.includes(entry.profileId)) existing.profileIds.push(entry.profileId);
+    if (!existing.title && card.title) existing.title = card.title;
+    if (!existing.company && card.company) existing.company = card.company;
+    if (!existing.normalizedCompany && normalizedCompany) existing.normalizedCompany = normalizedCompany;
+    if (existing.workType === null && card.workType !== null && card.workType !== undefined) existing.workType = card.workType;
+    if (!existing.postedAt && card.postedAt) existing.postedAt = card.postedAt;
+    if (out.outcome === 'new') existing.mergeOutcome = 'new';
+    else if (out.outcome === 'seen-again' && existing.mergeOutcome !== 'new') existing.mergeOutcome = 'seen-again';
+    if (!existing.repostOf && out.repostOf) existing.repostOf = out.repostOf;
+  }
+  return { sightings, distinct: [...byId.values()] };
+}
+
+const EXCLUDED_COUNT_KEY = {
+  blocked: 'blocked',
+  repost: 'repost',
+  status: 'status',
+  forgotten: 'forgotten',
+  invalid: 'invalid',
+  profile: 'profile',
+  title: 'title',
+  'work-type': 'workType',
+  'later-run': 'laterRun',
+};
+
+const EXCLUDED_LABEL = {
+  blocked: 'blocklisted company',
+  repost: 'repost',
+  status: 'not new',
+  forgotten: 'description forgotten',
+  invalid: 'invalid id',
+  profile: 'different search profile',
+  title: 'title mismatch',
+  workType: 'work-type mismatch',
+  laterRun: 'updated by a later run',
+};
+
+function candidateFromLive(job) {
+  return {
+    id: job.id,
+    sourceId: job.sourceId,
+    title: job.title,
+    workType: job.workType ?? null,
+    normalizedCompany: job.normalizedCompany ?? null,
+    postedAt: job.postedAt ?? null,
+    firstSeenAt: job.firstSeenAt ?? null,
+    descriptionFailedAt: job.descriptionFailedAt ?? null,
+    profileIds: Array.isArray(job.profileIds) ? [...job.profileIds] : [],
+  };
+}
+
+function zeroSelectionReason({ counts, searchStatus, searchReason, perRun, limit, detailReason }) {
+  if (searchStatus !== 'ok') {
+    return searchReason || `LinkedIn search did not finish (${searchStatus}), so no LinkedIn job pages were opened.`;
+  }
+  if (counts.distinct === 0) {
+    return 'LinkedIn found 0 jobs in this run, so no LinkedIn job pages were opened.';
+  }
+  if (counts.eligible === 0) {
+    const parts = [];
+    if (counts.alreadyDescribed > 0) parts.push(`${counts.alreadyDescribed} already described`);
+    for (const [key, value] of Object.entries(counts.excludedByReason)) {
+      if (value > 0) parts.push(`${value} ${EXCLUDED_LABEL[key]}`);
+    }
+    const detail = parts.length > 0 ? `: ${parts.join(', ')}` : '';
+    return `0 of ${counts.distinct} distinct LinkedIn ${counts.distinct === 1 ? 'job' : 'jobs'} qualified for job page reading${detail}.`;
+  }
+  if (perRun === 0) {
+    return `LinkedIn job page reading is turned off (detail set 0), so ${counts.eligible} eligible ${counts.eligible === 1 ? 'job was' : 'jobs were'} left for a later run.`;
+  }
+  if (limit <= 0) {
+    return detailReason || 'No LinkedIn job pages could be opened in this run.';
+  }
+  return null;
+}
+
+export function classifyLinkedInDetailRun({
+  sightings = 0,
+  distinct = [],
+  liveJobs = {},
+  profiles = [],
+  blocklist = [],
+  limit = 0,
+  perRun = 0,
+  detailReason = null,
+  searchStatus = 'ok',
+  searchReason = null,
+  runStartedAt = null,
+  checkLastSeen = false,
+}) {
+  const blocked = new Set(blocklist.map(normalizeCompanyName));
+  const counts = emptyJobPageCounts();
+  counts.sightings = sightings;
+  counts.distinct = distinct.length;
+  const eligibleItems = [];
+  const entriesById = new Map();
+
+  for (const item of distinct) {
+    const live = Object.hasOwn(liveJobs, item.id) ? liveJobs[item.id] : null;
+    const companyKey = live?.normalizedCompany ?? item.normalizedCompany ?? null;
+    const title = live?.title ?? item.title ?? null;
+    const base = {
+      jobId: item.id,
+      sourceId: item.sourceId,
+      title,
+      mergeOutcome: item.mergeOutcome,
+      outcome: 'excluded',
+      reason: 'status',
+      match: null,
+      detail: '',
+    };
+    const exclude = (reason, detail) => {
+      counts.excluded += 1;
+      const key = EXCLUDED_COUNT_KEY[reason];
+      if (key) counts.excludedByReason[key] += 1;
+      entriesById.set(item.id, { ...base, outcome: 'excluded', reason, detail });
+    };
+
+    if (item.mergeOutcome === 'blocked' || (companyKey && blocked.has(companyKey))) {
+      exclude('blocked', 'Company is on the blocklist.');
+    } else if (item.mergeOutcome === 'repost') {
+      exclude('repost', item.repostOf ? `Repost of ${item.repostOf}.` : 'Detected as a repost.');
+    } else if (!JOB_ID.test(String(item.sourceId ?? ''))) {
+      exclude('invalid', 'Invalid LinkedIn job id.');
+    } else if (!live) {
+      exclude('status', 'Job is no longer in jobs.json.');
+    } else if (checkLastSeen && runStartedAt && live.lastSeenAt !== runStartedAt) {
+      exclude('later-run', 'Job was updated by a later run.');
+    } else if (live.status !== 'new') {
+      exclude('status', `Job status is ${live.status}, not new.`);
+    } else if (live.descriptionFile) {
+      counts.alreadyDescribed += 1;
+      entriesById.set(item.id, {
+        ...base,
+        outcome: 'already-described',
+        reason: 'already-described',
+        detail: `Already has a saved description (${live.descriptionSource ?? 'saved'}).`,
+      });
+    } else if (live.descriptionForgottenAt || !acceptsBoardDescription(live, 'detail-page')) {
+      exclude('forgotten', 'Saved description was forgotten with job forget.');
+    } else {
+      const profileIds = Array.isArray(live.profileIds) && live.profileIds.length > 0 ? live.profileIds : item.profileIds;
+      const match = matchProfileDetail({ ...live, profileIds }, profiles);
+      if (!match.ok) {
+        exclude(match.reason, match.detail);
+      } else {
+        counts.eligible += 1;
+        if (match.tier === 'variant') counts.variant += 1;
+        else counts.exact += 1;
+        eligibleItems.push({ base, candidate: candidateFromLive({ ...live, profileIds }), tier: match.tier });
+      }
+    }
+  }
+
+  eligibleItems.sort((a, b) => compareDetailCandidates(a.candidate, b.candidate, a.tier, b.tier));
+  const canSelect = searchStatus === 'ok' && Number.isInteger(perRun) && perRun > 0 && Number.isInteger(limit) && limit > 0;
+  const selectedItems = canSelect ? eligibleItems.slice(0, limit) : [];
+  const deferredItems = canSelect ? eligibleItems.slice(limit) : eligibleItems;
+  counts.selected = selectedItems.length;
+  counts.deferred = deferredItems.length;
+
+  const tierById = new Map();
+  for (const { base, tier } of selectedItems) {
+    tierById.set(base.jobId, tier);
+    entriesById.set(base.jobId, {
+      ...base,
+      outcome: 'selected',
+      reason: tier,
+      match: tier,
+      detail: tier === 'variant' ? 'Matched Mobile Developer via approved Mobile Application Developer variant.' : 'Matched search profile keyword.',
+    });
+  }
+  const deferReason =
+    searchStatus === 'blocked'
+      ? 'search-stopped'
+      : searchStatus !== 'ok'
+        ? 'search-failed'
+        : perRun === 0
+          ? 'disabled'
+          : !Number.isInteger(limit) || limit <= 0
+            ? detailReason && /daily cap is 0/.test(detailReason)
+              ? 'cap-zero'
+              : 'cap-used'
+            : 'limit';
+  const deferDetail =
+    deferReason === 'limit'
+      ? 'Left for a later run because this run reached its job page limit.'
+      : deferReason === 'disabled'
+        ? 'Job page reading is turned off (detail set 0).'
+        : deferReason === 'cap-zero' || deferReason === 'cap-used'
+          ? detailReason || 'Daily cap allows no job page reads right now.'
+          : 'LinkedIn search did not complete.';
+  for (const { base, tier } of deferredItems) {
+    tierById.set(base.jobId, tier);
+    entriesById.set(base.jobId, {
+      ...base,
+      outcome: 'deferred',
+      reason: deferReason,
+      match: tier,
+      detail: deferDetail,
+    });
+  }
+
+  const jobs = distinct.map((item) => entriesById.get(item.id));
+  const reason = selectedItems.length === 0 ? zeroSelectionReason({ counts, searchStatus, searchReason, perRun, limit, detailReason }) : null;
+  return {
+    picked: { jobs: selectedItems.map((item) => item.candidate), deferred: deferredItems.length },
+    tierById,
+    counts,
+    jobs,
+    reason,
+  };
+}
+
+export function reconcileDetailOutcome({ counts, jobs, tierById = new Map(), result, savedIds = null }) {
+  const nextCounts = { ...emptyJobPageCounts(), ...counts, excludedByReason: { ...emptyJobPageCounts().excludedByReason, ...(counts?.excludedByReason ?? {}) } };
+  const saved = savedIds instanceof Set ? savedIds : new Set(result.texts ? result.texts.keys() : []);
+  const failureMap = new Map((Array.isArray(result.failures) ? result.failures : []).map((entry) => [entry.jobId, entry.reason]));
+  const stopReason = result.stop
+    ? 'stopped'
+    : result.reason && /in a row/.test(result.reason)
+      ? 'unreadable-limit'
+      : result.reason && /used up|time limit/.test(result.reason)
+        ? 'budget'
+        : result.reason && /jobs\.json was not updated/.test(result.reason)
+          ? 'write-error'
+          : 'browser-error';
+  const nextJobs = (Array.isArray(jobs) ? jobs : []).map((entry) => {
+    if (entry.outcome !== 'selected') return entry;
+    const tier = tierById.get(entry.jobId) ?? entry.match ?? 'exact';
+    if (saved.has(entry.jobId)) {
+      return { ...entry, outcome: 'saved', reason: tier, match: tier, detail: 'Saved description from LinkedIn job page.' };
+    }
+    if (failureMap.has(entry.jobId)) {
+      const reason = failureMap.get(entry.jobId);
+      return { ...entry, outcome: 'failed', reason, match: tier, detail: `Could not read LinkedIn job page (${reason}).` };
+    }
+    return { ...entry, outcome: 'deferred', reason: stopReason, match: tier, detail: result.stop?.reason ?? result.reason ?? 'Left for a later run.' };
+  });
+  nextCounts.opened = result.opened ?? 0;
+  nextCounts.saved = nextJobs.length > 0 ? nextJobs.filter((entry) => entry.outcome === 'saved').length : saved.size;
+  nextCounts.failed = nextJobs.length > 0 ? nextJobs.filter((entry) => entry.outcome === 'failed').length : failureMap.size;
+  nextCounts.deferred = Math.max(result.deferred ?? 0, nextJobs.filter((entry) => entry.outcome === 'deferred').length);
+  return { counts: nextCounts, jobs: nextJobs };
 }
 
 export function jobIdOfUrl(url) {
@@ -242,8 +602,8 @@ export async function readDetailPages({ picked, limit, openPage, onPage = async 
   return result;
 }
 
-export async function readLinkedInDetails({ browser, guard, isBrowserError = () => false, candidates, profiles, blocklist = [], limit, onPage = async () => {}, sleep, random = Math.random, now = Date.now }) {
-  const picked = pickDetailJobs(candidates, { profiles, blocklist, limit });
+export async function readLinkedInDetails({ browser, guard, isBrowserError = () => false, candidates, profiles, blocklist = [], limit, picked: prePicked = null, onPage = async () => {}, sleep, random = Math.random, now = Date.now }) {
+  const picked = prePicked ?? pickDetailJobs(candidates, { profiles, blocklist, limit });
   let opened = false;
   const openPage = (url) => {
     opened = true;
