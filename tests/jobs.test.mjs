@@ -615,7 +615,6 @@ test('mergeJobs refreshes work type in both directions, clears stale matching st
     descriptionSource: 'detail-page',
   });
 
-  // No-op on missing / unrecognized work type preserves known workType, selection, and workTypeObservedAt
   mergeJobs(doc, [{ profileId: 'mobile', card: { ...remoteCard, workType: null } }], { now: '2026-11-30T12:00:00.000Z' });
   mergeJobs(doc, [{ profileId: 'mobile', card: { ...remoteCard, workType: 'contract' } }], { now: '2026-11-30T13:00:00.000Z' });
   assert.equal(job.workType, 'remote');
@@ -623,7 +622,6 @@ test('mergeJobs refreshes work type in both directions, clears stale matching st
   assert.equal(job.status, 'potential');
   assert.equal(job.selectedProfileId, 'mobile');
 
-  // Identical evidence updates workTypeObservedAt without clearing matching state or bumping revision
   mergeJobs(doc, [{ profileId: 'mobile', card: remoteCard }], { now: '2026-11-30T14:00:00.000Z' });
   assert.equal(job.workType, 'remote');
   assert.equal(job.workTypeObservedAt, '2026-11-30T14:00:00.000Z');
@@ -632,7 +630,6 @@ test('mergeJobs refreshes work type in both directions, clears stale matching st
   assert.equal(job.cvDecision.action, 'use');
   assert.equal(job.workTypeRevision ?? 0, 0);
 
-  // Material change remote -> onsite resets potential/selection/cvDecision/cached fields, keeps description/history/flags
   mergeJobs(doc, [{ profileId: 'mobile', card: onsiteCard }], { now: t2 });
   assert.equal(job.workType, 'onsite');
   assert.equal(job.workTypeObservedAt, t2);
@@ -647,7 +644,6 @@ test('mergeJobs refreshes work type in both directions, clears stale matching st
   assert.equal(job.firstSeenAt, t1);
   assert.equal(job.workTypeRevision, 1);
 
-  // Reverse direction onsite -> remote
   Object.assign(job, {
     status: 'potential',
     selectedProfileId: 'mobile',
@@ -674,7 +670,6 @@ test('mergeJobs flags simultaneous disagreement regardless of order or duplicate
   const hybridCard = parseSearchResults(fixture).cards[0];
   const nullCard = { ...remoteCard, workType: null };
 
-  // Duplicate segments in parseSearchResults for the same id
   const dupSegHtml = `${fixture.replace('(Hybrid)', '(Remote)')}\n${fixture.replace('(Hybrid)', '(On-site)')}`;
   const parsedDup = parseSearchResults(dupSegHtml);
   const dupCard = parsedDup.cards.find((c) => c.id === '4100000001');
@@ -697,18 +692,15 @@ test('mergeJobs flags simultaneous disagreement regardless of order or duplicate
     assert.equal(job.status, 'new');
     assert.equal(job.selectedProfileId, null);
 
-    // Missing data does not clear conflict
     mergeJobs(doc, [{ profileId: 'p1', card: nullCard }], { now: '2026-12-02T00:00:00.000Z' });
     assert.equal(job.workType, null);
     assert.equal(job.workTypeConflict, true);
 
-    // Fresh consistent evidence clears conflict
     mergeJobs(doc, [{ profileId: 'p1', card: hybridCard }], { now: '2026-12-03T00:00:00.000Z' });
     assert.equal(job.workType, 'hybrid');
     assert.equal(job.workTypeConflict, undefined);
   }
 
-  // One explicit + one null in the same batch is NOT a conflict (either order)
   const docOk = { schemaVersion: 1, jobs: {} };
   mergeJobs(docOk, [{ profileId: 'p1', card: nullCard }, { profileId: 'p2', card: remoteCard }], { now: '2026-11-30T00:00:00.000Z' });
   assert.equal(docOk.jobs['linkedin:4100000001'].workType, 'remote');
@@ -719,7 +711,6 @@ test('mergeJobs protects applied, inactive, reposts, and manual/board precedence
   const remoteCard = parseSearchResults(fixture.replace('(Hybrid)', '(Remote)')).cards[0];
   const onsiteCard = parseSearchResults(fixture.replace('(Hybrid)', '(On-site)')).cards[0];
 
-  // Applied by status and by appliedIds: preserves missing fields and prevents descriptive overwrites
   for (const mode of ['status', 'appliedIds']) {
     const doc = { schemaVersion: 1, jobs: {} };
     mergeJobs(doc, [{ profileId: 'mobile', card: { ...remoteCard, workType: null, postedAt: null, location: null } }], { now: '2026-11-20T00:00:00.000Z' });
@@ -735,7 +726,6 @@ test('mergeJobs protects applied, inactive, reposts, and manual/board precedence
     assert.equal(job.workTypeConflict, undefined);
   }
 
-  // Inactive skipped & non-unseen closed keep workType; reopened unseen updates workType
   const inactiveDoc = { schemaVersion: 1, jobs: {} };
   mergeJobs(inactiveDoc, [{ profileId: 'mobile', card: remoteCard }], { now: '2026-11-20T00:00:00.000Z' });
   inactiveDoc.jobs['linkedin:4100000001'].status = 'skipped';
@@ -752,7 +742,6 @@ test('mergeJobs protects applied, inactive, reposts, and manual/board precedence
   assert.equal(inactiveDoc.jobs['linkedin:4100000001'].status, 'new');
   assert.equal(inactiveDoc.jobs['linkedin:4100000001'].workType, 'onsite');
 
-  // Repost with different id does not change original workType
   const repostDoc = { schemaVersion: 1, jobs: {} };
   mergeJobs(repostDoc, [{ profileId: 'mobile', card: remoteCard }], { now: '2026-11-20T00:00:00.000Z' });
   repostDoc.jobs['linkedin:4100000001'].status = 'potential';
@@ -761,7 +750,6 @@ test('mergeJobs protects applied, inactive, reposts, and manual/board precedence
   assert.equal(repostDoc.jobs['linkedin:4100000001'].workType, 'remote');
   assert.equal(repostDoc.jobs['linkedin:4100000001'].status, 'potential');
 
-  // Manual repeat never supersedes explicit board data; board takeover invalidates stale selection
   const manualDoc = { schemaVersion: 1, jobs: {} };
   mergeJobs(manualDoc, [{ profileId: null, card: { ...remoteCard, origin: 'manual' } }], { now: '2026-11-20T00:00:00.000Z' });
   manualDoc.jobs['linkedin:4100000001'].status = 'potential';

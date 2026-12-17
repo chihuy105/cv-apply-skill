@@ -130,15 +130,10 @@ test('parseJobPage extracts exact top-card work-type badges only from scoped pri
   assert.equal(parseJobPage(noBadge, JOB_ID).workType, null);
   assert.equal(parseJobPage(noBadge, JOB_ID).workTypeConflict, false);
 
-  // Contradictory badges in primary content
-  const contradicted = fixture.replace(
-    '<span>Full-time</span>',
-    '<span>On-site</span>',
-  );
+  const contradicted = fixture.replace('<span>Full-time</span>', '<span>On-site</span>');
   assert.equal(parseJobPage(contradicted, JOB_ID).workType, null);
   assert.equal(parseJobPage(contradicted, JOB_ID).workTypeConflict, true);
 
-  // Ignore company/title/location/description/recommendations mentioning Remote or On-site
   const noisy = noBadge
     .replace('Northwind Mobile', 'Remote')
     .replace('<p>Senior Flutter Engineer</p>', '<p>Remote</p>')
@@ -148,7 +143,21 @@ test('parseJobPage extracts exact top-card work-type badges only from scoped pri
   assert.equal(parseJobPage(noisy, JOB_ID).workType, null);
   assert.equal(parseJobPage(noisy, JOB_ID).workTypeConflict, false);
 
-  // Wrong job must not trust work type badge
+  for (const decoy of [
+    '<h1><span>Remote</span></h1>',
+    '<div role="heading"><span>Remote</span></div>',
+    '<div><span>Remote</span></div>',
+    '<div role="heading"><a href="https://www.linkedin.com/"><span>Remote</span></a></div>',
+  ]) {
+    const withDecoy = noBadge.replace(
+      '<section class="bjx01a bjx02b" aria-label="Primary content">',
+      `<section class="bjx01a bjx02b" aria-label="Primary content">${decoy}`,
+    );
+    const parsedDecoy = parseJobPage(withDecoy, JOB_ID);
+    assert.equal(parsedDecoy.workType, null, decoy);
+    assert.equal(parsedDecoy.workTypeConflict, false, decoy);
+  }
+
   assert.equal(parseJobPage(fixture, '4200000999').jobShown, false);
   assert.equal(parseJobPage(fixture, '4200000999').workType, null);
   assert.equal(parseJobPage(fixture, '4200000999').workTypeConflict, false);
@@ -429,57 +438,111 @@ test('finishRun threads run timestamp to detail saver for same-run conflict vs l
     });
   });
 
-  // Run 1: advancing clock between startedAt and detail page read; card says remote, detail page says onsite -> same-run conflict
-  let ticks1 = 0;
-  const clock1 = () => new Date(Date.parse('2026-12-01T10:00:00.000Z') + (ticks1++ * 15000));
-  const run1Summary = newRunSummary({ startedAt: '2026-12-01T10:00:00.000Z', pages: 1, headed: false, profileIds: ['mobile'], browser: 'agent-browser' });
-  run1Summary.sources.push({ source: 'linkedin', label: 'LinkedIn', status: 'ok', complete: true, reason: null, found: 0, new: 0, seenAgain: 0, reposts: 0, blocked: 0, closed: 0 });
-  const card1 = { id: JOB_ID, source: 'linkedin', url: jobUrl(JOB_ID), title: 'Senior Flutter Engineer', company: 'Northwind Mobile', location: 'Canada', workType: 'remote', postedAt: null, easyApply: null };
-  const detailSource1 = {
-    source: 'linkedin',
-    describe: async (candidates, { onPage }) => {
-      const parsed = parseJobPage(fixture.replace('<span>Remote</span>', '<span>On-site</span>'), JOB_ID);
-      await onPage({ job: candidates[0], url: jobUrl(JOB_ID), text: parsed.description, detail: { easyApply: parsed.easyApply, applyUrl: parsed.applyUrl, workType: parsed.workType, workTypeConflict: parsed.workTypeConflict }, failure: null });
-      return { descriptionSource: 'detail-page', limit: 10, texts: new Map(), details: new Map(), failed: [], deferred: 0, opened: 1, reason: null, stop: null };
-    },
+  const baseCard = { id: JOB_ID, source: 'linkedin', url: jobUrl(JOB_ID), title: 'Senior Flutter Engineer', company: 'Northwind Mobile', location: 'Canada', postedAt: null, easyApply: null };
+  const runFinish = async (startedAt, cardWorkType, badgeText, stepMs = 15000) => {
+    let ticks = 0;
+    const clock = () => new Date(Date.parse(startedAt) + (ticks++ * stepMs));
+    const summary = newRunSummary({ startedAt, pages: 1, headed: false, profileIds: ['mobile'], browser: 'agent-browser' });
+    summary.sources.push({ source: 'linkedin', label: 'LinkedIn', status: 'ok', complete: true, reason: null, found: 0, new: 0, seenAgain: 0, reposts: 0, blocked: 0, closed: 0 });
+    const detailSource = {
+      source: 'linkedin',
+      describe: async (candidates, { onPage }) => {
+        const parsed = parseJobPage(fixture.replace('<span>Remote</span>', `<span>${badgeText}</span>`), JOB_ID);
+        await onPage({
+          job: candidates[0],
+          url: jobUrl(JOB_ID),
+          text: parsed.description,
+          detail: { easyApply: parsed.easyApply, applyUrl: parsed.applyUrl, workType: parsed.workType, workTypeConflict: parsed.workTypeConflict },
+          failure: null,
+        });
+        return { descriptionSource: 'detail-page', limit: 10, texts: new Map(), details: new Map(), failed: [], deferred: 0, opened: 1, reason: null, stop: null };
+      },
+    };
+    await finishRun({ home, summary, found: [{ profileId: 'mobile', card: { ...baseCard, workType: cardWorkType } }], scopes: [], blocklist: [], clock, sources: [detailSource] });
+    return readDocument(home, 'jobs').jobs[`linkedin:${JOB_ID}`];
   };
-  await finishRun({ home, summary: run1Summary, found: [{ profileId: 'mobile', card: card1 }], scopes: [], blocklist: [], clock: clock1, sources: [detailSource1] });
-  const afterRun1 = readDocument(home, 'jobs').jobs[`linkedin:${JOB_ID}`];
+
+  const afterRun1 = await runFinish('2026-12-01T10:00:00.000Z', 'remote', 'On-site', 15000);
   assert.equal(afterRun1.workType, null);
   assert.equal(afterRun1.workTypeConflict, true);
   assert.equal(afterRun1.workTypeObservedAt, '2026-12-01T10:00:00.000Z');
 
-  // Run 2: later run where card has workType: null (unspecified) and detail page has explicit onsite -> clears conflict and saves onsite
-  let ticks2 = 0;
-  const clock2 = () => new Date(Date.parse('2026-12-02T10:00:00.000Z') + (ticks2++ * 20000));
-  const run2Summary = newRunSummary({ startedAt: '2026-12-02T10:00:00.000Z', pages: 1, headed: false, profileIds: ['mobile'], browser: 'agent-browser' });
-  run2Summary.sources.push({ source: 'linkedin', label: 'LinkedIn', status: 'ok', complete: true, reason: null, found: 0, new: 0, seenAgain: 0, reposts: 0, blocked: 0, closed: 0 });
   updateDocument(home, 'jobs', (doc) => {
     delete doc.jobs[`linkedin:${JOB_ID}`].descriptionFile;
   });
-  await finishRun({ home, summary: run2Summary, found: [{ profileId: 'mobile', card: { ...card1, workType: null } }], scopes: [], blocklist: [], clock: clock2, sources: [detailSource1] });
-  const afterRun2 = readDocument(home, 'jobs').jobs[`linkedin:${JOB_ID}`];
+  const afterRun2 = await runFinish('2026-12-02T10:00:00.000Z', null, 'On-site', 20000);
   assert.equal(afterRun2.workType, 'onsite');
   assert.equal(afterRun2.workTypeConflict, undefined);
   assert.equal(afterRun2.workTypeObservedAt, '2026-12-02T10:00:00.000Z');
 
-  // Run 3: card unspecified (null), detail page has explicit hybrid -> replaces stale onsite without conflict
-  const run3Summary = newRunSummary({ startedAt: '2026-12-03T10:00:00.000Z', pages: 1, headed: false, profileIds: ['mobile'], browser: 'agent-browser' });
-  run3Summary.sources.push({ source: 'linkedin', label: 'LinkedIn', status: 'ok', complete: true, reason: null, found: 0, new: 0, seenAgain: 0, reposts: 0, blocked: 0, closed: 0 });
   updateDocument(home, 'jobs', (doc) => {
     delete doc.jobs[`linkedin:${JOB_ID}`].descriptionFile;
   });
-  const hybridDetail = {
-    source: 'linkedin',
-    describe: async (candidates, { onPage }) => {
-      const parsed = parseJobPage(fixture.replace('<span>Remote</span>', '<span>Hybrid</span>'), JOB_ID);
-      await onPage({ job: candidates[0], url: jobUrl(JOB_ID), text: parsed.description, detail: { easyApply: parsed.easyApply, applyUrl: parsed.applyUrl, workType: parsed.workType, workTypeConflict: parsed.workTypeConflict }, failure: null });
-      return { descriptionSource: 'detail-page', limit: 10, texts: new Map(), details: new Map(), failed: [], deferred: 0, opened: 1, reason: null, stop: null };
-    },
-  };
-  await finishRun({ home, summary: run3Summary, found: [{ profileId: 'mobile', card: { ...card1, workType: null } }], scopes: [], blocklist: [], clock: () => new Date('2026-12-03T10:01:00.000Z'), sources: [hybridDetail] });
-  const afterRun3 = readDocument(home, 'jobs').jobs[`linkedin:${JOB_ID}`];
+  const afterRun3 = await runFinish('2026-12-03T10:00:00.000Z', null, 'Hybrid', 60000);
   assert.equal(afterRun3.workType, 'hybrid');
   assert.equal(afterRun3.workTypeConflict, undefined);
   assert.equal(afterRun3.workTypeObservedAt, '2026-12-03T10:00:00.000Z');
+});
+
+test('finishRun protects board-api descriptions of applied jobs from board list overwrites', async (t) => {
+  for (const mode of ['status', 'applications']) {
+    const home = mkdtempSync(join(tmpdir(), 'cv-apply-board-applied-'));
+    t.after(() => rmSync(home, { recursive: true, force: true }));
+    initHome(home);
+    updateDocument(home, 'jobs', (doc) => {
+      doc.jobs['lever:job-1'] = {
+        id: 'lever:job-1',
+        source: 'lever',
+        sourceId: 'job-1',
+        board: 'acme',
+        url: 'https://jobs.lever.co/acme/job-1',
+        title: 'Flutter Engineer',
+        normalizedTitle: 'flutter engineer',
+        company: 'Acme',
+        normalizedCompany: 'acme',
+        location: 'Remote',
+        workType: 'remote',
+        postedAt: null,
+        firstSeenAt: '2026-11-30T00:00:00.000Z',
+        lastSeenAt: '2026-11-30T00:00:00.000Z',
+        profileIds: ['mobile'],
+        alternates: [],
+        easyApply: null,
+        applyUrl: null,
+        status: mode === 'status' ? 'applied' : 'new',
+        closedAt: null,
+        closedReason: null,
+        score: null,
+        bestProfileId: null,
+        gaps: [],
+        hidden: false,
+        descriptionFile: 'descriptions/lever_job-1.txt',
+        descriptionSource: 'board-api',
+        descriptionSha256: 'orig-sha',
+      };
+    });
+    if (mode === 'applications') {
+      updateDocument(home, 'applications', (doc) => {
+        doc.applications.push({ jobId: 'lever:job-1', appliedDate: '2026-12-01', status: 'applied' });
+      });
+    }
+    const summary = newRunSummary({ startedAt: '2026-12-02T00:00:00.000Z', pages: 1, headed: false, profileIds: ['mobile'], browser: 'agent-browser' });
+    summary.sources.push({ source: 'lever', label: 'Lever', status: 'ok', complete: true, reason: null, found: 0, new: 0, seenAgain: 0, reposts: 0, blocked: 0, closed: 0 });
+    await finishRun({
+      home,
+      summary,
+      found: [{
+        profileId: 'mobile',
+        card: { id: 'job-1', source: 'lever', board: 'acme', url: 'https://jobs.lever.co/acme/job-1', title: 'Flutter Engineer', company: 'Acme', location: 'Onsite', workType: 'onsite', postedAt: null, easyApply: null },
+        description: 'Changed board description text.',
+      }],
+      scopes: [],
+      blocklist: [],
+      clock: () => new Date('2026-12-02T00:00:00.000Z'),
+      sources: [],
+    });
+    const saved = readDocument(home, 'jobs').jobs['lever:job-1'];
+    assert.equal(saved.workType, 'remote');
+    assert.equal(saved.descriptionSha256, 'orig-sha');
+  }
 });

@@ -84,7 +84,8 @@ Job pages load 8 to 15 seconds apart, within 5 minutes per run, and the rest wai
 The CLI checks the session on every job page right after it opens, after it settles and after it is read; a sign-in wall, checkpoint, captcha or a session it cannot confirm stops all further job pages and stops the run (exit 3), after the jobs from search pages and boards were already saved.
 Two job pages in a row without a description it can read stop the job pages for that run.
 Each job page result is saved to jobs.json as soon as it is read, so a run that stops or is killed partway keeps the pages read so far and a later run does not open them again; a job page that could not be read gets the job's `descriptionFailedAt` and `descriptionFailedReason`.
-On each job page it reads only the job description, any explicit top-card work-type badge when shown, whether the job uses Easy Apply, and the link of an external Apply button when the page shows it without a click; it never clicks, types or scrolls there.
+On each job page it reads only the job description, any explicit top-card work-type badge when shown, whether the job uses Easy Apply, and the link of an external Apply button when the page shows it without a click.
+It never clicks, types or scrolls there.
 Lower the most it may open with `<cv-apply> detail set <n>` (0 to 10), which counts on both browser paths; `detail set 0` turns job pages off. More job pages mean more automated page loads on the LinkedIn account.
 
 ## Step 3: Report the result
@@ -160,7 +161,7 @@ Run this step right after Step 3 when there are new jobs, or whenever the user e
 Each job lands in `jobs.json` keyed `linkedin:<LinkedIn job id>`, in the format `references/data-layout.md` describes, with `status: "new"` and the search profiles that found it.
 A job from a company job board lands keyed `greenhouse:<job number>`, `lever:<posting id>` or `ashby:<posting id>`, with the board's name in lower case in `board` and the profiles whose keyword matched its title.
 A job from ITviec is keyed `itviec:<20 hex characters>`, the first 20 hex characters of a SHA-256 hash of its job link name, and a TopDev job is keyed `topdev:<number>`, using the number at the end of its job link.
-A job seen again keeps its first-seen time and its status; its last-seen time and profile list are updated.
+A job seen again keeps its first-seen time and updates its last-seen time and profile list, keeping its status unless its work type changes.
 When an active job's explicit work type changes, cv-apply returns a `potential` status to `new`, clears its selection, CV decision and cached matching fields, and invalidates prior apply plans while preserving applied history and inactive `skipped` or `closed` jobs.
 Conflicting explicit work-type evidence in the same run sets `workTypeConflict` and blocks applying until fresh consistent evidence resolves it.
 Jobs from blocklisted companies are not stored.

@@ -7,7 +7,7 @@ import { buildCard, cleanText } from './jobs.mjs';
 import { linkedinDetailToday, listBoards } from './settings.mjs';
 import { systemTimeZone } from './apply-limits.mjs';
 import { boardSources } from './ats.mjs';
-import { DETAIL_BUDGET_REASON, DETAIL_FINDER_SOURCE, detailCandidates, detailPageUrl, jobIdOfUrl, pickDetailJobs, readDetailPages } from './linkedin-detail.mjs';
+import { DETAIL_BUDGET_REASON, DETAIL_FINDER_SOURCE, TOP_CARD_BADGE_SOURCE, detailCandidates, detailPageUrl, jobIdOfUrl, pickDetailJobs, readDetailPages } from './linkedin-detail.mjs';
 import {
   CARD_FINDER_SOURCE,
   EXIT_CODES,
@@ -127,26 +127,8 @@ export const CHROME_DETAIL_READ_SCRIPT = String.raw`(() => {
       .filter((key) => key.startsWith('JobDetails'))
       .map((key) => '<i componentkey="' + key + '"></i>');
     const controls = top ? Array.from(top.querySelectorAll('button[aria-label], a[aria-label]')).filter((element) => /^\s*(?:Easy Apply|Apply)\b/i.test(element.getAttribute('aria-label') || '')).map(compact) : [];
-    const badgeEls = [];
-    if (top) {
-      for (const element of top.querySelectorAll('a, button, li, span')) {
-        if (element.closest('p') || element.querySelector('p')) continue;
-        const tag = element.tagName.toLowerCase();
-        const label = element.getAttribute('aria-label') || '';
-        const href = element.getAttribute('href') || '';
-        if ((tag === 'a' || tag === 'button') && (/^\s*(?:Company,|Easy Apply\b|Apply\b|Save\b|More options\b)/i.test(label) || /\/(?:company|jobs)\//i.test(href))) continue;
-        const container = element.closest('a, button, li');
-        if (container && container !== element) continue;
-        if (badgeEls.some((prev) => prev.contains(element))) continue;
-        const probe = element.cloneNode(true);
-        probe.querySelectorAll('svg, style, script, noscript, template').forEach((node) => node.remove());
-        const text = clip(probe.textContent, 40).toLowerCase();
-        if (!/^(?:remote|hybrid|on-site|onsite)$/.test(text)) continue;
-        badgeEls.push(element);
-        if (badgeEls.length >= 8) break;
-      }
-    }
-    const badges = badgeEls.map(compact);
+    ${TOP_CARD_BADGE_SOURCE}
+    const badges = collectTopCardBadges(top, clip).map(compact);
     parts.push('<section aria-label="Primary content">' + keys.join('') + badges.join('') + controls.join('') + '</section>');
     if (heading) parts.push('<h2>About the job</h2>');
     parts.push(compact(box));

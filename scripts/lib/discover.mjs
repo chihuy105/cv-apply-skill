@@ -479,13 +479,16 @@ function noteDescriptions(summary, note) {
   summary.descriptions.reason = summary.descriptions.reason ? `${summary.descriptions.reason} ${note}` : note;
 }
 
+function isProtectedJob(job, applied) {
+  return !job || job.status === 'applied' || applied.has(job.id) || job.status === 'skipped' || job.status === 'closed';
+}
+
 function applyDescriptionReads(home, doc, { textsBySource, details, failed, reasons = new Map(), now, observedAt = now, appliedIds = [] }) {
   const applied = new Set(appliedIds);
-  const isProtected = (job) => !job || job.status === 'applied' || applied.has(job.id) || job.status === 'skipped' || job.status === 'closed';
   for (const id of failed) {
     if (!Object.hasOwn(doc.jobs, id)) continue;
     const job = doc.jobs[id];
-    if (isProtected(job) || job.descriptionFile) continue;
+    if (isProtectedJob(job, applied) || job.descriptionFile) continue;
     job.descriptionFailedAt = now;
     if (reasons.has(id)) job.descriptionFailedReason = reasons.get(id);
     else delete job.descriptionFailedReason;
@@ -493,7 +496,7 @@ function applyDescriptionReads(home, doc, { textsBySource, details, failed, reas
   const saved = {};
   const errors = [];
   for (const [kind, texts] of textsBySource) {
-    const activeTexts = new Map([...texts].filter(([id]) => Object.hasOwn(doc.jobs, id) && !isProtected(doc.jobs[id])));
+    const activeTexts = new Map([...texts].filter(([id]) => Object.hasOwn(doc.jobs, id) && !isProtectedJob(doc.jobs[id], applied)));
     const written = saveBoardDescriptions(home, doc, activeTexts, { now, onlyMissing: true, source: kind });
     if (written.errors.length > 0) errors.push(`${written.errors.length} job descriptions could not be saved: ${written.errors.join('; ')}`);
     saved[kind] = written.saved;
@@ -501,7 +504,7 @@ function applyDescriptionReads(home, doc, { textsBySource, details, failed, reas
   for (const [id, detail] of details) {
     if (!Object.hasOwn(doc.jobs, id)) continue;
     const job = doc.jobs[id];
-    if (isProtected(job)) continue;
+    if (isProtectedJob(job, applied)) continue;
     if (detail.easyApply === true || detail.easyApply === false) job.easyApply = detail.easyApply;
     if (typeof detail.applyUrl === 'string' && detail.applyUrl) job.applyUrl = detail.applyUrl;
     if (Object.hasOwn(detail, 'workType') || detail.workTypeConflict === true) {
@@ -600,9 +603,11 @@ export async function finishRun({ home, summary, found, scopes, blocklist, clock
   try {
     const { outcomes, newJobs, closed, boardSaved, pending } = updateDocument(home, 'jobs', (doc) => {
       const appliedIds = appliedJobIds(readDocument(home, 'applications'));
+      const applied = new Set(appliedIds);
       const merged = mergeJobs(doc, found, { now: summary.startedAt, blocklist, appliedIds });
       const closedByScope = scopes.map((scope) => ({ source: scope.source, count: closeUnseenJobs(doc.jobs, { now: summary.startedAt, source: scope.source, profileIds: scope.profileIds, boards: scope.boards ?? null, places: scope.places ?? null, appliedIds }).length }));
-      const boardSaved = saveBoardDescriptions(home, doc, boardListTexts(found), { now: summary.startedAt });
+      const activeBoardTexts = new Map([...boardListTexts(found)].filter(([id]) => !isProtectedJob(doc.jobs[id], applied)));
+      const boardSaved = saveBoardDescriptions(home, doc, activeBoardTexts, { now: summary.startedAt });
       return { ...merged, closed: closedByScope, boardSaved, pending: [...greenhouseCandidates(doc, found), ...linkedinCandidates(doc, found)] };
     });
     for (const { profileId, source, outcome } of outcomes) {

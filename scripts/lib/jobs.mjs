@@ -256,64 +256,47 @@ function invalidateWorkTypeState(job) {
 }
 
 export function reconcileJobWorkType(job, observation, { now, isApplied = false } = {}) {
-  if (!job || isApplied || job.status === 'applied' || job.status === 'skipped' || job.status === 'closed') {
-    return { changed: false, conflicted: Boolean(job?.workTypeConflict), skipped: true };
-  }
-  const conflict = observation?.conflict === true;
-  const normalized = conflict ? null : normalizeWorkType(observation?.workType);
-  if (!conflict && normalized === null) {
-    return { changed: false, conflicted: Boolean(job.workTypeConflict), skipped: false };
-  }
+  if (!job || isApplied || job.status === 'applied' || job.status === 'skipped' || job.status === 'closed') return;
+  const incomingConflict = observation?.conflict === true;
+  const normalized = incomingConflict ? null : normalizeWorkType(observation?.workType);
+  if (!incomingConflict && normalized === null) return;
+
   const origin = observation?.origin === 'manual' ? 'manual' : 'board';
   const jobIsManual = job.origin === 'manual' || job.workTypeOrigin === 'manual';
   const prevWorkType = normalizeWorkType(job.workType);
   const prevConflict = job.workTypeConflict === true;
-  if (origin === 'manual' && !jobIsManual && (prevWorkType !== null || prevConflict)) {
-    return { changed: false, conflicted: prevConflict, skipped: false };
-  }
+  if (origin === 'manual' && !jobIsManual && (prevWorkType !== null || prevConflict)) return;
+
   const prevTime = timeOf(job.workTypeObservedAt);
   const obsTime = timeOf(now);
+  let sameRunConflict = false;
   if (!jobIsManual && prevTime !== null && obsTime !== null) {
-    if (obsTime < prevTime) {
-      return { changed: false, conflicted: prevConflict, skipped: false };
-    }
+    if (obsTime < prevTime) return;
     if (obsTime === prevTime) {
-      if (prevConflict || conflict || (prevWorkType !== null && normalized !== prevWorkType)) {
-        job.workType = null;
-        job.workTypeConflict = true;
-        job.workTypeObservedAt = now;
-        delete job.workTypeOrigin;
-        if (prevWorkType !== null || !prevConflict) {
-          invalidateWorkTypeState(job);
-          return { changed: true, conflicted: true, skipped: false };
-        }
-        return { changed: false, conflicted: true, skipped: false };
+      if (!prevConflict && !incomingConflict && (prevWorkType === null || normalized === prevWorkType)) {
+        if (prevWorkType === normalized) return;
+      } else {
+        sameRunConflict = true;
       }
-      return { changed: false, conflicted: false, skipped: false };
     }
   }
-  if (conflict) {
-    job.workType = null;
-    job.workTypeConflict = true;
-    job.workTypeObservedAt = now;
-    if (origin === 'manual') job.workTypeOrigin = 'manual';
-    else delete job.workTypeOrigin;
-    if (prevWorkType !== null || !prevConflict) {
-      invalidateWorkTypeState(job);
-      return { changed: true, conflicted: true, skipped: false };
-    }
-    return { changed: false, conflicted: true, skipped: false };
-  }
-  job.workType = normalized;
-  delete job.workTypeConflict;
+
+  const nextConflict = incomingConflict || sameRunConflict;
+  const nextWorkType = nextConflict ? null : normalized;
+  job.workType = nextWorkType;
+  if (nextConflict) job.workTypeConflict = true;
+  else delete job.workTypeConflict;
   job.workTypeObservedAt = now;
-  if (origin === 'manual') job.workTypeOrigin = 'manual';
+  if (!sameRunConflict && origin === 'manual') job.workTypeOrigin = 'manual';
   else delete job.workTypeOrigin;
-  if (prevWorkType !== normalized || prevConflict) {
-    invalidateWorkTypeState(job);
-    return { changed: true, conflicted: false, skipped: false };
-  }
-  return { changed: false, conflicted: false, skipped: false };
+
+  if (prevWorkType !== nextWorkType || prevConflict !== nextConflict) invalidateWorkTypeState(job);
+}
+
+function resolveBucket(bucket, origin) {
+  if (bucket.conflict || bucket.values.size > 1) return { workType: null, conflict: true, origin };
+  if (bucket.values.size === 1) return { workType: [...bucket.values][0], conflict: false, origin };
+  return null;
 }
 
 function aggregateWorkTypes(found, blocked) {
@@ -334,17 +317,7 @@ function aggregateWorkTypes(found, blocked) {
   }
   const resolved = new Map();
   for (const [key, entry] of map) {
-    if (entry.board.conflict || entry.board.values.size > 1) {
-      resolved.set(key, { workType: null, conflict: true, origin: 'board' });
-    } else if (entry.board.values.size === 1) {
-      resolved.set(key, { workType: [...entry.board.values][0], conflict: false, origin: 'board' });
-    } else if (entry.manual.conflict || entry.manual.values.size > 1) {
-      resolved.set(key, { workType: null, conflict: true, origin: 'manual' });
-    } else if (entry.manual.values.size === 1) {
-      resolved.set(key, { workType: [...entry.manual.values][0], conflict: false, origin: 'manual' });
-    } else {
-      resolved.set(key, { workType: null, conflict: false, origin: 'board' });
-    }
+    resolved.set(key, resolveBucket(entry.board, 'board') ?? resolveBucket(entry.manual, 'manual') ?? { workType: null, conflict: false, origin: 'board' });
   }
   return resolved;
 }

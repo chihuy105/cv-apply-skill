@@ -1746,19 +1746,17 @@ test('workTypeConflict blocks unrestricted and unattended applying and surfaces 
 });
 
 test('fillApply, issueToken, and beginSubmit reject stale plans after work type round-trip or unverifiable snapshot', (t) => {
-  const { home, jobId, profileId, cvId } = setupReadyHome(t);
+  const { home, jobId, profileId } = setupReadyHome(t);
   const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
   assert.equal(plan.ready, true);
   assert.equal(plan.workType, 'remote');
   assert.equal(plan.workTypeRevision, 0);
 
-  // Issue a valid token before the workType round-trip and keep lock held for beginSubmit check
   const { home: submitHome, jobId: submitJobId, profileId: submitProfileId, cvId: submitCvId } = setupReadyHome(t);
   const submitPlan = prepareApply(submitHome, submitJobId, { now: NOW, timeZone: TZ });
   withLock(submitHome, () => acquireApplyLock(submitHome, submitJobId, NOW));
   const tokenForSubmit = issueToken(submitHome, { jobId: submitJobId, planSha256: submitPlan.planSha256, screenSha256: SCREEN_SHA, screenshots: 2, now: NOW });
 
-  // Round-trip workType: remote -> onsite -> remote, then validly re-decide and re-select without prepareApply
   const baseCard = {
     id: '4012345',
     source: 'greenhouse',
@@ -1781,7 +1779,6 @@ test('fillApply, issueToken, and beginSubmit reject stale plans after work type 
     selectJobs(targetHome, [jobId], profileId, { now: '2026-12-01T10:03:00.000Z' });
   }
 
-  // fillApply must reject without touching browserFactory or acquiring lock
   assert.throws(
     () => fillApply(home, jobId, {
       now: '2026-12-01T10:04:00.000Z',
@@ -1792,21 +1789,18 @@ test('fillApply, issueToken, and beginSubmit reject stale plans after work type 
   );
   assert.equal(readApplyLock(home, '2026-12-01T10:04:00.000Z'), null);
 
-  // issueToken must reject stale plan
   withLock(home, () => acquireApplyLock(home, jobId, '2026-12-01T10:04:00.000Z'));
   assert.throws(
     () => issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, screenshots: 2, now: '2026-12-01T10:04:00.000Z' }),
     (err) => err instanceof UserError && /run apply prepare .* again/.test(err.message),
   );
 
-  // beginSubmit must reject stale plan and still consume the token
   assert.throws(
     () => beginSubmit(submitHome, { jobId: submitJobId, token: tokenForSubmit.token, planSha256: submitPlan.planSha256, screenSha256: SCREEN_SHA, now: '2026-12-01T10:04:00.000Z', timeZone: TZ }),
     (err) => err instanceof UserError && /run apply prepare .* again/.test(err.message),
   );
   assert.ok(readDocument(submitHome, 'pending').tokens.find((x) => x.tokenSha256 === sha256(tokenForSubmit.token)).usedAt);
 
-  // Unverifiable plan (missing workType snapshot) must also be rejected
   abortApply(home, jobId, { now: '2026-12-01T10:04:00.000Z' });
   const { home: legacyHome, jobId: legacyId } = setupReadyHome(t);
   const legacyPlan = prepareApply(legacyHome, legacyId, { now: NOW, timeZone: TZ });
