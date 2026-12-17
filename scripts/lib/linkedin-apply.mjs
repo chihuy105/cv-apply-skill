@@ -879,12 +879,62 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
   };
 }
 
+const INTERACTIVE_ROLES = new Set([
+  'button', 'link', 'checkbox', 'radio', 'switch', 'textbox',
+  'combobox', 'listbox', 'slider', 'spinbutton', 'menuitem', 'tab', 'option',
+]);
+
+function isStandardDismissButton(node) {
+  if (node.tag !== 'button') return false;
+  if (!('data-dialog-dismiss' in node.attrs)) return false;
+  if (cleanText(node.attrs['aria-label'] ?? '') !== 'Dismiss') return false;
+  const type = (node.attrs.type ?? 'button').toLowerCase();
+  return type === 'button' && textOf(node) === '';
+}
+
+function isLoadingEasyApplyDialog(root, heading, fullText) {
+  if (!/^Apply to \S/.test(heading)) return false;
+  const hasAlertRole = findAll(root, (n) => {
+    const role = (n.attrs.role ?? '').toLowerCase();
+    const live = (n.attrs['aria-live'] ?? '').toLowerCase();
+    return role === 'alertdialog' || role === 'alert' || live === 'assertive';
+  }).length > 0;
+  if (hasAlertRole) return false;
+  if (findAll(root, (n) => 'data-sdui-screen' in n.attrs).length > 0) return false;
+  let dismissCount = 0;
+  const hasUnexpectedControl = findAll(root, (n) => {
+    if (n.tag === 'input' || n.tag === 'select' || n.tag === 'textarea' || n.tag === 'a' || n.tag === 'form' || n.tag === 'iframe') {
+      return true;
+    }
+    if (n.tag === 'button') {
+      if (!isStandardDismissButton(n)) return true;
+      dismissCount += 1;
+      return dismissCount > 1;
+    }
+    return INTERACTIVE_ROLES.has((n.attrs.role ?? '').toLowerCase());
+  }).length > 0;
+  if (hasUnexpectedControl) return false;
+  const hasToastZero = findAll(root, (n) => n.attrs['data-testid'] === 'toasts-title' && textOf(n) === '0 notifications').length > 0;
+  const textMatches = fullText === heading || (hasToastZero && fullText === `${heading} 0 notifications`);
+  if (!textMatches) return false;
+  const hasDialogContent = findAll(root, (n) => n.attrs['data-testid'] === 'dialog-content').length > 0;
+  const hasSpinner = findAll(root, (n) => (
+    n.tag === 'progress' ||
+    (n.attrs.role ?? '').toLowerCase() === 'progressbar' ||
+    n.attrs['aria-busy'] === 'true' ||
+    /\b(?:spinner|loader|loading)\b/i.test(`${n.attrs.class ?? ''} ${n.attrs['data-testid'] ?? ''}`)
+  )).length > 0;
+  return hasDialogContent || hasSpinner || hasToastZero;
+}
+
 export function parseOtherDialog(html, stateByRef = new Map()) {
   const root = parseHtml(html);
   const headingEl = findAll(root, (n) => n.tag === 'h1' || n.tag === 'h2' || n.tag === 'h3')[0];
   const heading = headingEl ? textOf(headingEl) : '';
-  const text = textOf(root).slice(0, 2000);
+  const fullText = textOf(root);
+  const text = fullText.slice(0, 2000);
   const isDiscardPrompt = heading === DISCARD_HEADING;
+  const isLoadingEasyApply = isLoadingEasyApplyDialog(root, heading, fullText);
   let discardRef = null;
   let saveRef = null;
   for (const btn of findAll(root, (n) => n.tag === 'button' && Boolean(n.attrs['data-cv-apply-ref']))) {
@@ -893,7 +943,7 @@ export function parseOtherDialog(html, stateByRef = new Map()) {
     if (label === 'Discard' && !discardRef && stateByRef.get(ref)?.disabled !== true) discardRef = ref;
     if (label === 'Save' && !saveRef && stateByRef.get(ref)?.disabled !== true) saveRef = ref;
   }
-  return { heading, text, discardRef, saveRef, isDiscardPrompt };
+  return { heading, text, discardRef, saveRef, isDiscardPrompt, isLoadingEasyApply };
 }
 
 export function parseLinkedInRead(raw) {
@@ -915,7 +965,7 @@ export function parseLinkedInRead(raw) {
   };
 }
 
-export function pageNotice(model, { allowDiscardPrompt = false } = {}) {
+export function pageNotice(model, { allowDiscardPrompt = false, allowLoadingEasyApply = false } = {}) {
   if (!model) return null;
   if (model.sensitiveInputs > 0) {
     return {
@@ -945,6 +995,7 @@ export function pageNotice(model, { allowDiscardPrompt = false } = {}) {
         pageText: text || null,
       };
     }
+    if (allowLoadingEasyApply && !model.dialog && other.isLoadingEasyApply) continue;
     return {
       kind: 'notice',
       record: 'unusual-activity',

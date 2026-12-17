@@ -2887,6 +2887,7 @@ function createFakeLinkedInHarness(hooks = {}) {
   let uploaded = false;
   let uploadHookInstalled = false;
   let targets = 0;
+  let loadingRemaining = 0;
   let currentRefs = [];
   const inputValues = new Map();
   const checkedState = new Map([
@@ -2948,9 +2949,12 @@ function createFakeLinkedInHarness(hooks = {}) {
       },
       read() {
         log.push({ op: 'read', step });
-        const dialogHtml = buildDialogHtml(pdf?.name ?? null);
+        const showLoading = step === 'contact' && loadingRemaining > 0;
+        if (showLoading) loadingRemaining -= 1;
+        const dialogHtml = showLoading ? null : buildDialogHtml(pdf?.name ?? null);
         const taggedDialog = dialogHtml ? tagLinkedInRefs(dialogHtml) : { html: null, refs: [] };
         const otherHtmls = [];
+        if (showLoading && hooks.loadingHtml) otherHtmls.push(hooks.loadingHtml);
         if (step === 'discard') otherHtmls.push(linkedinStates.discard);
         if (step === 'sent') {
           otherHtmls.push('<dialog open><h2>Application sent</h2><p>Your application was sent to Example Labs!</p><button type="button">Done</button></dialog>');
@@ -2995,8 +2999,10 @@ function createFakeLinkedInHarness(hooks = {}) {
         const refEntry = currentRefs.find((r) => r.ref === ref);
         const text = refEntry?.innerText || refEntry?.attrs?.['aria-label'] || expected || action;
         log.push({ op: 'press', ref, action, expected, text });
-        if (action === 'open') step = 'contact';
-        else if (action === 'advance') {
+        if (action === 'open') {
+          step = 'contact';
+          loadingRemaining = hooks.loadingReads ?? 0;
+        } else if (action === 'advance') {
           const idx = order.indexOf(step);
           if (idx >= 0 && idx < order.length - 1) step = order[idx + 1];
         } else if (action === 'upload-button') {
@@ -3441,6 +3447,53 @@ test('LinkedIn walk stops on contact mismatch, upload failure, unplanned questio
     assert.equal(hCheckpoint.log.some((e) => e.op === 'close'), true);
     assert.equal(hCheckpoint.log.some((e) => e.op === 'discardAndClose'), false);
     assert.equal(existsSync(cookieFile), true);
+  }
+});
+
+test('LinkedIn fill polls past loading Easy Apply shell, expires as no-form without pause, and still pauses on unknown post-click dialog', (t) => {
+  const loadingShell = '<dialog data-testid="dialog" aria-labelledby="dialog-header" open=""><button type="button" data-dialog-dismiss="" aria-label="Dismiss"><span></span></button><div><header id="dialog-header"><h2>Apply to Crossing Hurdles</h2></header><div data-testid="dialog-content"><div class="mystery-ring"></div></div></div><section><h2 data-testid="toasts-title">0 notifications</h2></section></dialog>';
+
+  {
+    const { home, jobId } = answeredLinkedIn(t);
+    const harness = createFakeLinkedInHarness({ loadingReads: 3, loadingHtml: loadingShell });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.outcome, 'review');
+    assert.match(res.sendToken, /^[0-9a-f]{64}$/);
+    const openIdx = harness.log.findIndex((e) => e.op === 'press' && e.action === 'open');
+    assert.equal(harness.log.filter((e) => e.op === 'press' && e.action === 'open').length, 1);
+    assert.equal(harness.log.slice(openIdx).filter((e) => e.op === 'wait' && e.ms === FAST_LIMITS.pollMs).length, 3);
+    assert.equal(harness.log.filter((e) => e.op === 'upload').length, 1);
+    assert.equal(harness.log.some((e) => e.op === 'uncheck'), true);
+    assert.equal(readOptionalDocument(home, 'pending')?.limits?.linkedin?.pausedUtcDate ?? null, null);
+  }
+
+  {
+    const { home, jobId } = setupLinkedIn(t);
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const harness = createFakeLinkedInHarness({ loadingReads: 1000, loadingHtml: loadingShell });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.outcome, 'stopped');
+    assert.equal(res.kind, 'no-form');
+    assert.equal(res.linkedin.includes('linkedin-paused-today'), false);
+    assert.equal(readOptionalDocument(home, 'pending')?.limits?.linkedin?.pausedUtcDate ?? null, null);
+    const openIdx = harness.log.findIndex((e) => e.op === 'press' && e.action === 'open');
+    assert.equal(harness.log.filter((e) => e.op === 'press' && e.action === 'open').length, 1);
+    assert.equal(harness.log.slice(openIdx).filter((e) => e.op === 'wait' && e.ms === FAST_LIMITS.pollMs).length, FAST_LIMITS.formReadyMs / FAST_LIMITS.pollMs);
+  }
+
+  {
+    const { home, jobId } = setupLinkedIn(t);
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const harness = createFakeLinkedInHarness({
+      loadingReads: 1,
+      loadingHtml: '<dialog open><h2>Notice</h2><p>Unexpected popup</p></dialog>',
+    });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.outcome, 'stopped');
+    assert.equal(res.kind, 'notice');
+    assert.ok(res.linkedin.includes('linkedin-paused-today'));
+    const openIdx = harness.log.findIndex((e) => e.op === 'press' && e.action === 'open');
+    assert.equal(harness.log.slice(openIdx).filter((e) => e.op === 'wait' && e.ms === FAST_LIMITS.pollMs).length, 0);
   }
 });
 

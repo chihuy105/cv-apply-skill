@@ -255,6 +255,108 @@ test('pageNotice handles dialogs, alerts, toasts, sensitive inputs and challenge
   assert.equal(captcha.kind, 'captcha');
 });
 
+test('pageNotice allows only an empty loading Easy Apply shell when allowLoadingEasyApply is enabled', () => {
+  const baseRaw = {
+    url: 'https://www.linkedin.com/jobs/view/4000000001/',
+    title: 'Job',
+    easyApply: null,
+    otherDialogs: [],
+    state: [],
+    applyButton: { count: 1, ref: '1' },
+    topText: '',
+    alerts: [],
+    toasts: [],
+    iframes: [],
+    sensitiveInputs: 0,
+  };
+
+  const loadingShell = '<dialog data-testid="dialog" aria-labelledby="dialog-header" open=""><button type="button" data-dialog-dismiss="" aria-label="Dismiss"><span></span></button><div><header id="dialog-header"><h2>Apply to Crossing Hurdles</h2></header><div data-testid="dialog-content"><div class="mystery-ring"></div></div></div><section><h2 data-testid="toasts-title">0 notifications</h2></section></dialog>';
+  const bareSpinnerShell = '<dialog data-testid="dialog" aria-labelledby="dialog-header" open=""><button type="button" data-dialog-dismiss="" aria-label="Dismiss"><span></span></button><div><header id="dialog-header"><h2>Apply to Crossing Hurdles</h2></header><div data-testid="dialog-content"><div role="progressbar"></div></div></div></dialog>';
+
+  const loadingRead = parseLinkedInRead({ ...baseRaw, otherDialogs: [loadingShell] });
+  const bareRead = parseLinkedInRead({ ...baseRaw, otherDialogs: [bareSpinnerShell] });
+
+  assert.equal(pageNotice(loadingRead).kind, 'notice');
+  assert.equal(pageNotice(loadingRead).record, 'unusual-activity');
+  assert.equal(pageNotice(bareRead).kind, 'notice');
+  assert.equal(pageNotice(bareRead).record, 'unusual-activity');
+
+  assert.equal(pageNotice(loadingRead, { allowLoadingEasyApply: true }), null);
+  assert.equal(pageNotice(bareRead, { allowLoadingEasyApply: true }), null);
+
+  const contactTagged = withRefs(states.contact);
+  const loadedWithExtra = parseLinkedInRead({
+    ...baseRaw,
+    easyApply: contactTagged.html,
+    otherDialogs: [loadingShell],
+    state: [...stateFor(contactTagged.refs).values()],
+  });
+  const loadedExtraNotice = pageNotice(loadedWithExtra, { allowLoadingEasyApply: true });
+  assert.equal(loadedExtraNotice.kind, 'notice');
+  assert.equal(loadedExtraNotice.record, 'unusual-activity');
+
+  for (const html of [
+    '<dialog open><h2>Something unexpected</h2><p>Please pause</p></dialog>',
+    '<dialog open><h2>Apply to Crossing Hurdles</h2></dialog>',
+    '<dialog open role="alertdialog"><header><h2>Apply to Crossing Hurdles</h2></header><div data-testid="dialog-content"><div role="progressbar"></div></div></dialog>',
+    '<dialog open><header><h2>Apply to Crossing Hurdles</h2></header><div data-testid="dialog-content"><p>Unexpected text</p></div><section><h2 data-testid="toasts-title">0 notifications</h2></section></dialog>',
+    '<dialog open><button type="button" data-dialog-dismiss="" aria-label="Dismiss"></button><header><h2>Apply to Crossing Hurdles</h2></header><div data-testid="dialog-content"><button type="button"></button></div></dialog>',
+    '<dialog open><header><h2>Apply to Crossing Hurdles</h2></header><div data-testid="dialog-content"><input type="text"></div></dialog>',
+    '<dialog open><header><h2>Apply to Crossing Hurdles</h2></header><div data-testid="dialog-content"><a href="https://example.com"></a></div></dialog>',
+  ]) {
+    const notice = pageNotice(parseLinkedInRead({ ...baseRaw, otherDialogs: [html] }), { allowLoadingEasyApply: true });
+    assert.equal(notice.kind, 'notice', html);
+    assert.equal(notice.record, 'unusual-activity', html);
+  }
+
+  const recognizedNotice = pageNotice(
+    parseLinkedInRead({
+      ...baseRaw,
+      otherDialogs: ['<dialog open><header><h2>Apply to Security check</h2></header><div data-testid="dialog-content"></div></dialog>'],
+    }),
+    { allowLoadingEasyApply: true },
+  );
+  assert.equal(recognizedNotice.kind, 'verification');
+
+  const concurrentDialog = pageNotice(
+    parseLinkedInRead({
+      ...baseRaw,
+      otherDialogs: [loadingShell, '<dialog open><h2>Notice</h2><p>Please pause</p></dialog>'],
+    }),
+    { allowLoadingEasyApply: true },
+  );
+  assert.equal(concurrentDialog.kind, 'notice');
+  assert.equal(concurrentDialog.record, 'unusual-activity');
+
+  const alertWins = pageNotice(
+    parseLinkedInRead({ ...baseRaw, otherDialogs: [loadingShell], alerts: ['Your account has been temporarily restricted'] }),
+    { allowLoadingEasyApply: true },
+  );
+  assert.equal(alertWins.kind, 'restriction');
+
+  const toastWins = pageNotice(
+    parseLinkedInRead({ ...baseRaw, otherDialogs: [loadingShell], toasts: ["You're applying too fast"] }),
+    { allowLoadingEasyApply: true },
+  );
+  assert.equal(toastWins.kind, 'speed');
+
+  const sensitiveWins = pageNotice(
+    parseLinkedInRead({ ...baseRaw, otherDialogs: [loadingShell], sensitiveInputs: 1 }),
+    { allowLoadingEasyApply: true },
+  );
+  assert.equal(sensitiveWins.kind, 'verification');
+
+  const captchaWins = pageNotice(
+    parseLinkedInRead({
+      ...baseRaw,
+      otherDialogs: [loadingShell],
+      iframes: [{ host: 'client-api.arkoselabs.com', path: '/fc/api/', visible: true, width: 300, height: 300 }],
+    }),
+    { allowLoadingEasyApply: true },
+  );
+  assert.equal(captchaWins.kind, 'captcha');
+});
+
 test('linkedinGuardVerdict enforces strict click, fill, upload and submit rules', () => {
   const base = {
     count: 1,
