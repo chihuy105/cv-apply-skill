@@ -976,7 +976,7 @@ function linkedInQuestionsMissingAnswers(home, id, collected) {
   return false;
 }
 
-function readLinkedIn(browser, page) {
+function readLinkedIn(browser, page, { allowLoadingEasyApply = false } = {}) {
   const where = browser.pageState();
   if (where.state === 'checkpoint') throw new FormStop('verification', where.reason, { record: 'verification' });
   if (where.state === 'captcha') throw new FormStop('captcha', where.reason, { record: 'captcha' });
@@ -987,7 +987,7 @@ function readLinkedIn(browser, page) {
   const model = browser.read();
   const modelCheck = page.check(model.url);
   if (modelCheck !== null) throw new FormStop('host', modelCheck);
-  const notice = pageNotice(model, { allowDiscardPrompt: false });
+  const notice = pageNotice(model, { allowDiscardPrompt: false, allowLoadingEasyApply });
   if (notice !== null) throw new FormStop(notice.kind, notice.reason, { pageText: notice.pageText, record: notice.record });
   return model;
 }
@@ -1036,8 +1036,8 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
     throw err;
   }
 
-  function readChecked() {
-    return readLinkedIn(browser, ctx.page);
+  function readChecked(opts) {
+    return readLinkedIn(browser, ctx.page, opts);
   }
 
   try {
@@ -1049,12 +1049,13 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
         throw new FormStop('no-form', 'The LinkedIn job page shows no Easy Apply button.');
       }
       browser.press(model.applyButton.ref, 'open');
+      const openingRead = { allowLoadingEasyApply: true };
       let waited = 0;
-      model = readChecked();
+      model = readChecked(openingRead);
       while (!model.dialog && waited < limits.formReadyMs) {
         browser.wait(limits.pollMs);
         waited += limits.pollMs;
-        model = readChecked();
+        model = readChecked(openingRead);
       }
       if (!model.dialog) throw new FormStop('no-form', 'The Easy Apply dialog did not open.');
     }
