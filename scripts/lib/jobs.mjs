@@ -525,12 +525,33 @@ function searchLine(search) {
   return `- ${label} "${search.keyword}" (${search.profileIds.join(', ')}): ${status}`;
 }
 
+const EXCLUDED_SUMMARY_LABELS = {
+  blocked: 'blocklisted',
+  repost: 'repost',
+  status: 'not new',
+  forgotten: 'forgotten',
+  invalid: 'invalid id',
+  profile: 'different profile',
+  title: 'title mismatch',
+  workType: 'work type',
+  laterRun: 'later run',
+};
+
 function jobPagesLine(pages) {
   const counts = `${pages.opened} of at most ${pages.limit} opened, ${pages.saved} descriptions saved, ${pages.failed} could not be read, ${pages.deferred} left for a later run.`;
+  const summaryCounts = pages.counts && typeof pages.counts === 'object' ? pages.counts : null;
+  let prefix = '';
+  if (summaryCounts) {
+    const excludedParts = Object.entries(summaryCounts.excludedByReason ?? {})
+      .filter(([, value]) => value > 0)
+      .map(([key, value]) => `${value} ${EXCLUDED_SUMMARY_LABELS[key] ?? key}`);
+    const excludedDetail = excludedParts.length > 0 ? ` (${excludedParts.join(', ')})` : '';
+    prefix = `${summaryCounts.distinct} distinct LinkedIn ${summaryCounts.distinct === 1 ? 'job' : 'jobs'} (${summaryCounts.sightings} ${summaryCounts.sightings === 1 ? 'sighting' : 'sightings'}): ${summaryCounts.alreadyDescribed} already described, ${summaryCounts.excluded} excluded${excludedDetail}, ${summaryCounts.eligible} eligible (${summaryCounts.exact} exact, ${summaryCounts.variant} variant), ${summaryCounts.selected} selected; `;
+  }
   const failures = Array.isArray(pages.failures) && pages.failures.length > 0 ? ` Could not read: ${pages.failures.map((entry) => `${entry.url} (${entry.reason})`).join(', ')}.` : '';
   const stop = pages.stop ? ` Stopped (${pages.stop.state}) at ${pages.stop.url}: ${pages.stop.reason}` : '';
   const reason = pages.reason ? ` Reason: ${pages.reason}` : '';
-  return `- ${counts}${failures}${stop}${reason}`;
+  return `- ${prefix}${counts}${failures}${stop}${reason}`;
 }
 
 export function formatRunMarkdown(summary) {
@@ -539,8 +560,9 @@ export function formatRunMarkdown(summary) {
   lines.push('## Sources', '');
   for (const entry of summary.sources) lines.push(sourceLine(entry));
   lines.push('');
+  const hasLinkedIn = Array.isArray(summary.sources) && summary.sources.some((entry) => entry && entry.source === 'linkedin');
   const jobPages = summary.descriptions && summary.descriptions.jobPages;
-  if (jobPages && (jobPages.opened > 0 || jobPages.stop || jobPages.reason)) lines.push('## LinkedIn job pages', '', jobPagesLine(jobPages), '');
+  if (jobPages && (hasLinkedIn || jobPages.opened > 0 || jobPages.stop || jobPages.reason)) lines.push('## LinkedIn job pages', '', jobPagesLine(jobPages), '');
   const boards = Array.isArray(summary.boards) ? summary.boards : [];
   if (boards.length > 0) {
     lines.push('## Company job boards', '');

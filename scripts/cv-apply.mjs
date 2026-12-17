@@ -57,7 +57,8 @@ import { openSignInLink, parseSignInLink } from './lib/sign-in-link.mjs';
 import { addLocalCv, listLocalCvs, readLocalCv, removeLocalCv, showLocalCv } from './lib/local-cv.mjs';
 import { planCvDeletion, recordDeletedCvs } from './lib/cv-delete.mjs';
 import { checkCvForSampleContent } from './lib/sample-content.mjs';
-import { checkReachable, preflightAutopilot, reportAutopilot, shortlistAutopilot } from './lib/autopilot.mjs';
+import { systemTimeZone } from './lib/apply-limits.mjs';
+import { autopilotReadiness, checkReachable, preflightAutopilot, reportAutopilot, shortlistAutopilot } from './lib/autopilot.mjs';
 
 const USAGE = `Usage: cv-apply <command>
   init
@@ -176,36 +177,93 @@ function hasEntries(path) {
   return existsSync(path) && readdirSync(path).length > 0;
 }
 
-function cliStatus(home, browser) {
+function publicReadiness(readiness) {
+  return {
+    setupComplete: readiness.setupComplete,
+    ready: readiness.ready,
+    canSendNow: readiness.canSendNow,
+    setupBlockers: readiness.setupBlockers,
+    reasons: readiness.reasons,
+    timeZone: readiness.timeZone,
+    generatedAt: readiness.generatedAt,
+    pausedToday: readiness.pausedToday,
+    linkedinPausedToday: readiness.linkedinPausedToday,
+    effectivePaused: readiness.effectivePaused,
+    discoverLock: readiness.discoverLock,
+    browserApply: readiness.browserApply,
+    cap: readiness.cap,
+    routes: readiness.routes,
+    queue: readiness.queue,
+    nextRestart: readiness.nextRestart,
+  };
+}
+
+function readHomeState(home, browser, { now = new Date().toISOString(), timeZone = systemTimeZone() } = {}) {
   const config = readDocument(home, 'config');
-  const profiles = readDocument(home, 'profiles');
-  return buildStatus({
+  const profilesDoc = readOptionalDocument(home, 'profiles');
+  const jobsDoc = readOptionalDocument(home, 'jobs');
+  const appsDoc = readOptionalDocument(home, 'applications');
+  const pendingDoc = readOptionalDocument(home, 'pending');
+  const applyLock = readApplyLock(home, now);
+  const abVersion = agentBrowserVersion();
+  const status = buildStatus({
     home,
     config,
-    profiles,
-    agentBrowserVersion: agentBrowserVersion(),
+    profiles: profilesDoc,
+    agentBrowserVersion: abVersion,
     browserProfileExists: hasEntries(join(home, config.browser.profileDir)),
     fileExists: (relative) => existsSync(join(home, relative)),
     browser,
-    pending: readOptionalDocument(home, 'pending'),
-    applications: readOptionalDocument(home, 'applications'),
-    applyLock: readApplyLock(home),
+    pending: pendingDoc,
+    applications: appsDoc,
+    applyLock,
     generatedPdf: (cvId) => readGeneratedPdf(home, cvId),
     localCv: (cvId) => readLocalCv(home, cvId),
+    now,
+    timeZone,
   });
+  const readiness = autopilotReadiness(home, {
+    now,
+    timeZone,
+    status,
+    config,
+    profilesDoc,
+    jobsDoc,
+    appsDoc,
+    pendingDoc,
+    applyLock,
+    agentBrowserVersion: abVersion,
+    browser,
+  });
+  return { config, profilesDoc, status, readiness, now, timeZone };
+}
+
+function cliStatus(home, browser) {
+  const { status, readiness } = readHomeState(home, browser);
+  return { ...status, setupComplete: readiness.setupComplete, readiness: publicReadiness(readiness) };
 }
 
 async function cliPreflight(home, { browser, network }) {
   if (!BROWSER_PATHS.includes(browser)) throw new UserError('--browser must be chrome or agent-browser.');
   if (!existsSync(join(home, FILES.config))) {
-    return { ready: false, blockers: [{ id: 'setup', reason: `cv-apply has no data folder at ${home} yet.`, fix: 'Run init, then finish onboarding.' }], warnings: [], info: [] };
+    return {
+      setupComplete: false,
+      ready: false,
+      canSendNow: false,
+      blockers: [{ id: 'setup', reason: `cv-apply has no data folder at ${home} yet.`, fix: 'Run init, then finish onboarding.' }],
+      warnings: [],
+      info: [],
+    };
   }
   const reach = network ? { linkedin: await checkReachable('www.linkedin.com') } : null;
+  const { status, profilesDoc, readiness } = readHomeState(home, browser);
+  const standard = existsSync(join(home, FILES.questions)) ? listStandardAnswers(home) : { missing: [] };
   return preflightAutopilot({
-    status: cliStatus(home, browser),
-    standard: listStandardAnswers(home),
+    status,
+    standard,
     network: reach,
-    profiles: readDocument(home, 'profiles'),
+    profiles: profilesDoc,
+    readiness,
   });
 }
 
@@ -532,7 +590,7 @@ async function run(argv) {
           enableAutopilot(readDocument(home, 'config'), false);
         }
         const preflight = await cliPreflight(home, { browser: values.browser ?? 'chrome', network: false });
-        if (!preflight.ready) {
+        if (!preflight.setupComplete) {
           throw new UserError(`Autopilot cannot start yet: ${preflight.blockers.map((blocker) => `${blocker.reason} ${blocker.fix}`).join(' ')}`);
         }
         print({ ...updateDocument(home, 'config', (config) => enableAutopilot(config, true)), warnings: preflight.warnings });
@@ -547,7 +605,10 @@ async function run(argv) {
         return 0;
       }
       if (sub === 'report' && rest.length === 0) {
-        print(reportAutopilot(home, { since: values.since ?? null }));
+        const browser = values.browser ?? 'chrome';
+        if (!BROWSER_PATHS.includes(browser)) throw new UserError('--browser must be chrome or agent-browser.');
+        const { status, readiness, now, timeZone } = readHomeState(home, browser);
+        print(reportAutopilot(home, { since: values.since ?? null, now, timeZone, status, readiness }));
         return 0;
       }
       throw usage();

@@ -1,18 +1,19 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { selectJobs } from '../scripts/lib/applications.mjs';
 import { UNATTENDED_MATCH_PERCENT, addHold } from '../scripts/lib/apply.mjs';
-import { checkReachable, preflightAutopilot, reportAutopilot, shortlistAutopilot } from '../scripts/lib/autopilot.mjs';
+import { autopilotReadiness, checkReachable, preflightAutopilot, reportAutopilot, shortlistAutopilot } from '../scripts/lib/autopilot.mjs';
 import { buildCvDecisionRecord, decideCvForJob } from '../scripts/lib/cv-match.mjs';
 import { writeJobDescription } from '../scripts/lib/descriptions.mjs';
+import { saveForm } from '../scripts/lib/questions.mjs';
 import { AUTOPILOT_NOTICE, buildStatus, enableApply, enableAutopilot, setApplicant, upsertProfile, useOwnPdf } from '../scripts/lib/settings.mjs';
-import { UserError, acquireApplyLock, defaultDocument, initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
+import { DISCOVER_LOCK_DIR, UserError, acquireApplyLock, defaultDocument, initHome, readDocument, releaseApplyLock, updateDocument } from '../scripts/lib/store.mjs';
 
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
 const NOW = '2026-12-10T10:00:00.000Z';
@@ -661,6 +662,360 @@ test('CLI autopilot preflight, on, status, off, shortlist and report end to end'
   assert.equal(config.apply.unattended, null);
   assert.equal(runCli(home, ['autopilot', 'bogus']).status, 2);
   assert.equal(runCli(home, ['autopilot', 'preflight', '--browser', 'firefox']).status, 2);
+});
+
+const PDF_BYTES = Buffer.from('%PDF-1.4\n1 0 obj << /Type /Pages /Count 1 /Kids [2 0 R] >> endobj\n2 0 obj << /Type /Page >> endobj\n%%EOF\n', 'latin1');
+
+function fullReadyHome(t, { sources = ['greenhouse', 'linkedin'], cap = 5, autopilot = true } = {}) {
+  const home = world(t, { cap, sources, autopilot });
+  mkdirSync(join(home, 'pdfs'), { recursive: true, mode: 0o700 });
+  writeFileSync(join(home, 'pdfs/backend.pdf'), PDF_BYTES, { mode: 0o600 });
+  updateDocument(home, 'profiles', (doc) => {
+    doc.profiles[0].pdf = { autoGenerate: false, ownPdf: 'pdfs/backend.pdf' };
+  });
+  updateDocument(home, 'config', (config) => {
+    setApplicant(config, { firstName: 'Jane', lastName: 'Doe', email: 'jane@example.com', cvId: 'cv-backend' }, { confirmed: true, now: NOW });
+    config.connector = { verifiedAt: NOW, cvCount: 1 };
+    if (sources.includes('linkedin')) {
+      config.browser.signedInAt = NOW;
+    }
+  });
+  return home;
+}
+
+function seedKnownForm(home, jobId) {
+  saveForm(home, jobId, {
+    source: jobId.split(':')[0],
+    formUrl: 'https://example.com',
+    fetchedAt: NOW,
+    readFrom: 'api',
+    page: { region: 'us', url: 'https://job-boards.greenhouse.io/acme/jobs/1' },
+    standard: [],
+    fields: [],
+    onScreenOnly: [],
+  });
+}
+
+test('readiness separates setupComplete, runtime route availability, eligible queue, and canSendNow', (t) => {
+  const home = fullReadyHome(t, { sources: ['linkedin'], cap: 3, autopilot: false });
+  const stubBrowser = join(home, '..', 'agent-browser');
+  writeFileSync(stubBrowser, '#!/bin/sh\necho "agent-browser 0.40.0"\n', { mode: 0o755 });
+  chmodSync(stubBrowser, 0o755);
+  const runWithBrowser = (args, input) =>
+    spawnSync(process.execPath, [cliPath, ...args], {
+      encoding: 'utf8',
+      input,
+      env: { ...process.env, CV_APPLY_HOME: home, CV_APPLY_AGENT_BROWSER: stubBrowser, TZ: 'UTC' },
+    });
+
+  const outsideReadiness = autopilotReadiness(home, {
+    now: '2026-12-10T22:00:00.000Z',
+    timeZone: 'UTC',
+    agentBrowserVersion: '0.40.0',
+    browserProfileExists: true,
+  });
+  const outsidePreflight = preflightAutopilot({
+    status: outsideReadiness.status,
+    standard: STANDARD_OK,
+    profiles: readDocument(home, 'profiles'),
+    readiness: outsideReadiness,
+  });
+  assert.equal(outsidePreflight.setupComplete, true);
+  assert.equal(outsidePreflight.ready, false);
+  assert.equal(outsidePreflight.canSendNow, false);
+  assert.match(outsidePreflight.info.find((item) => item.id === 'cap-remaining').reason, /raw/i);
+
+  const pacedHome = fullReadyHome(t, { sources: ['greenhouse'], cap: 3, autopilot: true });
+  updateDocument(pacedHome, 'pending', (doc) => {
+    doc.limits = { pacing: { nextAt: { greenhouse: '2026-12-10T12:05:00.000Z' } } };
+  });
+  const pacedReal = autopilotReadiness(pacedHome, {
+    now: '2026-12-10T12:00:00.000Z',
+    timeZone: 'UTC',
+    agentBrowserVersion: '0.40.0',
+    browserProfileExists: true,
+  });
+  const pacedPreflight = preflightAutopilot({
+    status: { ...pacedReal.status, readiness: pacedReal },
+    standard: STANDARD_OK,
+    profiles: readDocument(pacedHome, 'profiles'),
+  });
+  assert.equal(pacedPreflight.ready, false);
+  assert.equal(pacedPreflight.nextRestart.at, '2026-12-10T12:05:00.000Z');
+  const minimalPaused = preflightAutopilot({ status: withApply({ pausedToday: true }), standard: STANDARD_OK });
+  assert.equal(minimalPaused.ready, false);
+  assert.equal(minimalPaused.nextRestart, null);
+
+  const todayUtc = new Date().toISOString().slice(0, 10);
+  updateDocument(home, 'pending', (doc) => {
+    doc.limits = { linkedin: { pausedUtcDate: todayUtc } };
+  });
+  const onRes = runWithBrowser(['autopilot', 'on', '--accept-risk']);
+  assert.equal(onRes.status, 0, onRes.stderr);
+  const onOut = JSON.parse(onRes.stdout);
+  assert.equal(onOut.autopilot, true);
+  assert.equal(Object.hasOwn(onOut, 'canSendNow'), false);
+  assert.equal(Object.hasOwn(onOut, 'routes'), false);
+
+  const snapshotBefore = ['config.json', 'pending.json', 'jobs.json', 'applications.json'].map((f) => readFileSync(join(home, f), 'utf8'));
+  const preRes = runWithBrowser(['autopilot', 'preflight', '--browser', 'chrome']);
+  assert.equal(preRes.status, 0, preRes.stderr);
+  const pre = JSON.parse(preRes.stdout);
+  assert.equal(pre.setupComplete, true);
+  assert.equal(pre.ready, false);
+  assert.equal(pre.canSendNow, false);
+  assert.equal(pre.pausedToday, false);
+  assert.equal(pre.linkedinPausedToday, true);
+  assert.equal(pre.effectivePaused, true);
+  assert.equal(pre.routes.linkedin.available, false);
+  assert.equal(pre.routes.linkedin.effectiveRemaining, 0);
+  assert.ok(pre.routes.linkedin.rawRemaining > 0);
+  assert.ok(pre.nextRestart && pre.nextRestart.at && pre.nextRestart.local && pre.nextRestart.timeZone);
+  assert.equal(pre.nextRestart.subjectToRecheck, true);
+  assert.doesNotMatch(JSON.stringify(pre.blockers), /toggle|turn off pause|clear pause/i);
+
+  const statusRes = runWithBrowser(['status', '--browser', 'chrome']);
+  assert.equal(statusRes.status, 0, statusRes.stderr);
+  const st = JSON.parse(statusRes.stdout);
+  assert.equal(st.setupComplete, true);
+  assert.equal(st.readiness.ready, false);
+  assert.equal(st.readiness.effectivePaused, true);
+  assert.equal(st.readiness.cap.effectiveRemaining, 0);
+  assert.ok(st.readiness.cap.rawRemaining > 0);
+  assert.equal(st.readiness.routes.linkedin.effectiveRemaining, 0);
+
+  const cliReportRes = runWithBrowser(['autopilot', 'report']);
+  assert.equal(cliReportRes.status, 0, cliReportRes.stderr);
+  const cliReport = JSON.parse(cliReportRes.stdout);
+  assert.equal(cliReport.setupComplete, true);
+  assert.equal(cliReport.ready, false);
+  assert.equal(cliReport.today.effectivePaused, true);
+  assert.equal(cliReport.today.capRemaining, 0);
+  assert.ok(cliReport.today.capRawRemaining > 0);
+  const snapshotAfter = ['config.json', 'pending.json', 'jobs.json', 'applications.json'].map((f) => readFileSync(join(home, f), 'utf8'));
+  assert.deepEqual(snapshotAfter, snapshotBefore);
+});
+
+test('readiness handles mixed routes, source-only setup failures, eligible shortlist exclusions, unattended off, locks, pacing, DST and ramp', (t) => {
+  const mixedSetupHome = fullReadyHome(t, { sources: ['greenhouse', 'linkedin'], cap: 5, autopilot: true });
+  addJobs(mixedSetupHome, [job('greenhouse:1001', { status: 'potential', selectedProfileId: 'backend' })]);
+  seedKnownForm(mixedSetupHome, 'greenhouse:1001');
+  updateDocument(mixedSetupHome, 'config', (config) => {
+    config.browser.signedInAt = null;
+  });
+  const mixedSetup = autopilotReadiness(mixedSetupHome, { now: NOW, timeZone: TZ });
+  assert.equal(mixedSetup.setupComplete, false);
+  assert.equal(mixedSetup.ready, false);
+  assert.equal(mixedSetup.canSendNow, false);
+  assert.equal(mixedSetup.queue.canSendNow, false);
+  assert.equal(mixedSetup.queue.ready, 0);
+  assert.equal(mixedSetup.queue.eligible, 1);
+  assert.equal(mixedSetup.routes.greenhouse.setupOk, true);
+  assert.equal(mixedSetup.routes.greenhouse.available, true);
+  assert.equal(mixedSetup.routes.greenhouse.eligibleJobs, 1);
+  assert.equal(mixedSetup.routes.linkedin.setupOk, false);
+  assert.equal(mixedSetup.routes.linkedin.available, false);
+  assert.ok(mixedSetup.setupBlockers.some((item) => item.id === 'linkedin'));
+  assert.ok(mixedSetup.reasons.some((reason) => /not signed in/i.test(reason)));
+  const mixedSetupPreflight = preflightAutopilot({ status: mixedSetup.status, standard: STANDARD_OK, readiness: mixedSetup });
+  assert.equal(mixedSetupPreflight.setupComplete, false);
+  assert.equal(mixedSetupPreflight.ready, false);
+  assert.equal(mixedSetupPreflight.canSendNow, false);
+  const mixedSetupReport = reportAutopilot(mixedSetupHome, { now: NOW, timeZone: TZ });
+  assert.equal(mixedSetupReport.setupComplete, false);
+  assert.equal(mixedSetupReport.ready, false);
+  assert.equal(mixedSetupReport.canSendNow, false);
+  assert.equal(mixedSetupReport.queue.eligible, 1);
+  assert.equal(mixedSetupReport.queue.ready, 0);
+  assert.ok(mixedSetupReport.setupBlockers.some((item) => item.id === 'linkedin'));
+  assert.ok(mixedSetupReport.reasons.some((reason) => /not signed in/i.test(reason)));
+
+  const home = fullReadyHome(t, { sources: ['greenhouse', 'linkedin'], cap: 5, autopilot: true });
+  addJobs(home, [
+    job('linkedin:4200000001', { status: 'potential', selectedProfileId: 'backend', easyApply: true }),
+    job('ashby:7e5a2b1c-0000-4000-8000-000000000001', { status: 'potential', selectedProfileId: 'backend' }),
+    job('greenhouse:1002', { url: 'https://job-boards.eu.greenhouse.io/acme/jobs/1002', status: 'potential', selectedProfileId: 'backend' }),
+    job('greenhouse:1003', { status: 'potential', selectedProfileId: 'backend' }),
+    job('greenhouse:1004', { status: 'potential', selectedProfileId: 'backend' }),
+  ]);
+  addJobs(home, [job('greenhouse:1005', { status: 'potential', selectedProfileId: 'backend' })], { decision: { cvId: 'cv-backend', profileId: 'backend', overlapPercent: 60 } });
+  seedKnownForm(home, 'linkedin:4200000001');
+  seedKnownForm(home, 'greenhouse:1004');
+  seedKnownForm(home, 'greenhouse:1005');
+  addHold(home, { jobId: 'greenhouse:1004', kind: 'check', reason: 'Captcha', now: NOW });
+  updateDocument(home, 'pending', (doc) => {
+    doc.limits = { linkedin: { pausedUtcDate: '2026-12-10' } };
+  });
+
+  const mixedReport = reportAutopilot(home, { now: NOW, timeZone: TZ });
+  assert.equal(mixedReport.setupComplete, true);
+  assert.equal(mixedReport.ready, true);
+  assert.equal(mixedReport.today.pausedToday, false);
+  assert.equal(mixedReport.today.linkedinPausedToday, true);
+  assert.equal(mixedReport.today.effectivePaused, false);
+  assert.equal(mixedReport.today.linkedinRemaining, 0);
+  assert.ok(mixedReport.today.linkedinRawRemaining > 0);
+  assert.equal(mixedReport.queue.eligible, 1);
+  assert.equal(mixedReport.queue.ready, 0);
+  assert.equal(mixedReport.canSendNow, false);
+  assert.equal(mixedReport.routes.greenhouse.available, true);
+  assert.equal(mixedReport.routes.linkedin.available, false);
+
+  addJobs(home, [job('greenhouse:1006', { status: 'potential', selectedProfileId: 'backend' })]);
+  seedKnownForm(home, 'greenhouse:1006');
+  const activeReport = reportAutopilot(home, { now: NOW, timeZone: TZ });
+  assert.equal(activeReport.queue.eligible, 2);
+  assert.equal(activeReport.queue.ready, 1);
+  assert.equal(activeReport.canSendNow, true);
+
+  updateDocument(home, 'config', (config) => {
+    config.apply.autopilot = null;
+    config.apply.unattended = null;
+  });
+  const assistedReport = reportAutopilot(home, { now: NOW, timeZone: TZ });
+  assert.equal(assistedReport.queue.eligible, 0);
+  assert.equal(assistedReport.queue.ready, 0);
+  assert.equal(assistedReport.queue.unattendedEnabled, false);
+  assert.equal(assistedReport.canSendNow, false);
+
+  updateDocument(home, 'config', (config) => enableAutopilot(config, true, NOW));
+  acquireApplyLock(home, 'greenhouse:1006', NOW);
+  const beforeConfig = JSON.stringify(readDocument(home, 'config'));
+  const beforeJobs = JSON.stringify(readDocument(home, 'jobs'));
+  const lockReport = reportAutopilot(home, { now: NOW, timeZone: TZ });
+  assert.equal(lockReport.ready, false);
+  assert.equal(lockReport.canSendNow, false);
+  assert.ok(lockReport.today.lock);
+  assert.equal(lockReport.nextRestart.at, lockReport.today.lock.expiresAt);
+  assert.equal(JSON.stringify(readDocument(home, 'config')), beforeConfig);
+  assert.equal(JSON.stringify(readDocument(home, 'jobs')), beforeJobs);
+  releaseApplyLock(home, 'greenhouse:1006', NOW);
+
+  const emptyHome = fullReadyHome(t, { sources: ['greenhouse'], cap: 5, autopilot: true });
+  const emptyReport = reportAutopilot(emptyHome, { now: NOW, timeZone: TZ });
+  assert.equal(emptyReport.setupComplete, true);
+  assert.equal(emptyReport.ready, true);
+  assert.equal(emptyReport.canSendNow, false);
+  assert.equal(emptyReport.queue.eligible, 0);
+
+  updateDocument(emptyHome, 'pending', (doc) => {
+    doc.limits = { pausedLocalDate: '2026-12-10' };
+  });
+  const localPaused = reportAutopilot(emptyHome, { now: NOW, timeZone: 'Asia/Ho_Chi_Minh' });
+  assert.equal(localPaused.ready, false);
+  assert.equal(localPaused.today.pausedToday, true);
+  assert.equal(localPaused.today.effectivePaused, true);
+  assert.equal(localPaused.today.capRemaining, 0);
+  assert.equal(localPaused.today.capRawRemaining, 5);
+  assert.equal(localPaused.nextRestart.timeZone, 'Asia/Ho_Chi_Minh');
+  assert.equal(localPaused.nextRestart.local, '2026-12-11 00:00');
+  updateDocument(emptyHome, 'pending', (doc) => {
+    doc.limits = {};
+  });
+
+  mkdirSync(join(emptyHome, DISCOVER_LOCK_DIR), { recursive: true });
+  writeFileSync(join(emptyHome, DISCOVER_LOCK_DIR, 'owner.json'), JSON.stringify({ pid: process.pid, startedAt: NOW }));
+  const discLock = reportAutopilot(emptyHome, { now: NOW, timeZone: TZ });
+  assert.equal(discLock.ready, false);
+  assert.equal(discLock.today.discoverLock, true);
+  assert.equal(discLock.nextRestart, null);
+  rmSync(join(emptyHome, DISCOVER_LOCK_DIR), { recursive: true, force: true });
+
+  updateDocument(emptyHome, 'pending', (doc) => {
+    doc.browserApplies = [{ jobId: 'greenhouse:1006', route: 'chrome', startedAt: NOW }];
+  });
+  const extApply = reportAutopilot(emptyHome, { now: NOW, timeZone: TZ });
+  assert.equal(extApply.ready, false);
+  assert.ok(extApply.today.browserApply);
+  assert.equal(extApply.nextRestart, null);
+  updateDocument(emptyHome, 'pending', (doc) => {
+    doc.browserApplies = [];
+  });
+
+  const offLiHome = fullReadyHome(t, { sources: ['linkedin'], cap: 3, autopilot: true });
+  updateDocument(offLiHome, 'config', (config) => {
+    config.apply.linkedinOff = { reason: 'captcha', at: NOW };
+  });
+  const offLi = reportAutopilot(offLiHome, { now: NOW, timeZone: TZ });
+  assert.equal(offLi.setupComplete, false);
+  assert.equal(offLi.ready, false);
+  assert.equal(offLi.nextRestart, null);
+});
+
+test('readiness computes local vs UTC restart with DST, pacing, week-1 4-day ramp, halvedUntil, and partial home safety', (t) => {
+  const partialHome = makeHome(t);
+  rmSync(join(partialHome, 'jobs.json'), { force: true });
+  rmSync(join(partialHome, 'applications.json'), { force: true });
+  const partialStatus = runCli(partialHome, ['status', '--browser', 'chrome']);
+  assert.equal(partialStatus.status, 0, partialStatus.stderr);
+  const partialPreflight = runCli(partialHome, ['autopilot', 'preflight', '--browser', 'chrome']);
+  assert.equal(partialPreflight.status, 0, partialPreflight.stderr);
+
+  const home = fullReadyHome(t, { sources: ['linkedin'], cap: 5, autopilot: true });
+  updateDocument(home, 'pending', (doc) => {
+    doc.limits = {
+      linkedin: {
+        rampStartedAt: '2026-03-04T15:00:00.000Z',
+        week1Days: ['2026-03-04', '2026-03-05', '2026-03-06', '2026-03-07'],
+      },
+    };
+  });
+  const rampReport = reportAutopilot(home, { now: '2026-03-08T15:00:00.000Z', timeZone: 'America/New_York' });
+  assert.equal(rampReport.ready, false);
+  assert.equal(rampReport.nextRestart.timeZone, 'America/New_York');
+  assert.equal(rampReport.nextRestart.local, '2026-03-11 09:00');
+  assert.equal(rampReport.nextRestart.at, '2026-03-11T13:00:00.000Z');
+
+  updateDocument(home, 'pending', (doc) => {
+    doc.limits = {
+      pacing: { nextAt: { linkedin: '2026-12-10T19:05:00.000Z' } },
+    };
+  });
+  const paceReport = reportAutopilot(home, { now: '2026-12-10T18:55:00.000Z', timeZone: 'UTC' });
+  assert.equal(paceReport.ready, false);
+  assert.equal(paceReport.nextRestart.at, '2026-12-11T09:00:00.000Z');
+
+  updateDocument(home, 'pending', (doc) => {
+    doc.limits = {
+      linkedin: {
+        rampStartedAt: '2026-11-01T10:00:00.000Z',
+        limitNoticeAt: '2026-12-03T14:30:00.000Z',
+      },
+    };
+    doc.pending = [
+      { jobId: 'linkedin:1', source: 'linkedin', mode: 'auto', submittedAt: '2026-12-10T10:00:00.000Z', localDate: '2026-12-10' },
+      { jobId: 'linkedin:2', source: 'linkedin', mode: 'auto', submittedAt: '2026-12-10T11:00:00.000Z', localDate: '2026-12-10' },
+    ];
+  });
+  const halveReport = reportAutopilot(home, { now: '2026-12-10T12:00:00.000Z', timeZone: 'UTC' });
+  assert.equal(halveReport.ready, false);
+  assert.equal(halveReport.nextRestart.at, '2026-12-10T14:30:00.000Z');
+});
+
+test('readiness counts canonical LinkedIn job routed to verified Greenhouse against Greenhouse when LinkedIn is paused', (t) => {
+  const routeHome = fullReadyHome(t, { sources: ['greenhouse', 'linkedin'], cap: 5, autopilot: true });
+  addJobs(routeHome, [
+    job('linkedin:4200000777', {
+      status: 'potential',
+      selectedProfileId: 'backend',
+      easyApply: false,
+      applyUrl: 'https://job-boards.greenhouse.io/acme/jobs/777',
+      alternates: [{ id: 'greenhouse:777', url: 'https://job-boards.greenhouse.io/acme/jobs/777', board: 'acme', firstSeenAt: NOW, lastSeenAt: NOW }],
+    }),
+  ]);
+  seedKnownForm(routeHome, 'greenhouse:777');
+  updateDocument(routeHome, 'pending', (doc) => {
+    doc.limits = { linkedin: { pausedUtcDate: '2026-12-10' } };
+  });
+  const routed = reportAutopilot(routeHome, { now: NOW, timeZone: TZ });
+  assert.equal(routed.routes.greenhouse.available, true);
+  assert.equal(routed.routes.linkedin.available, false);
+  assert.equal(routed.routes.greenhouse.eligibleJobs, 1);
+  assert.equal(routed.routes.linkedin.eligibleJobs, 0);
+  assert.equal(routed.queue.eligible, 1);
+  assert.equal(routed.queue.ready, 1);
+  assert.equal(routed.canSendNow, true);
+  assert.deepEqual(routed.queue.bySource, { greenhouse: { shortlisted: 1, eligible: 1 } });
 });
 
 test('shortlist recomputes stale profile tags and changed CV PDF revision before shortlisting', (t) => {
