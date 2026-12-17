@@ -46,11 +46,51 @@ export function systemTimeZone() {
   return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
 }
 
-function zonedParts(iso, timeZone) {
+function zonedParts(iso, timeZone, withMinutes = false) {
   const parts = {};
-  const format = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23' });
+  const options = { timeZone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23' };
+  if (withMinutes) {
+    options.minute = '2-digit';
+    options.second = '2-digit';
+  }
+  const format = new Intl.DateTimeFormat('en-CA', options);
   for (const part of format.formatToParts(new Date(timeOf(iso)))) parts[part.type] = part.value;
   return parts;
+}
+
+export function formatLocalTime(iso, timeZone) {
+  const parts = zonedParts(iso, timeZone, true);
+  return {
+    at: new Date(timeOf(iso)).toISOString(),
+    local: `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}`,
+    timeZone,
+    subjectToRecheck: true,
+  };
+}
+
+function addUtcDays(dateStr, days) {
+  return new Date(Date.parse(`${dateStr}T00:00:00.000Z`) + days * DAY_MS).toISOString().slice(0, 10);
+}
+
+function localTimeInstant(dateStr, hour, timeZone) {
+  const [year, month, day] = dateStr.split('-').map(Number);
+  const wantWall = Date.UTC(year, month - 1, day, hour, 0, 0);
+  let ms = wantWall;
+  for (let i = 0; i < 4; i += 1) {
+    const parts = zonedParts(new Date(ms).toISOString(), timeZone, true);
+    const gotWall = Date.UTC(Number(parts.year), Number(parts.month) - 1, Number(parts.day), Number(parts.hour), Number(parts.minute), Number(parts.second));
+    const diff = wantWall - gotWall;
+    if (diff === 0) break;
+    ms += diff;
+  }
+  for (let step = 0; step < 8; step += 1) {
+    const iso = new Date(ms).toISOString();
+    const gotDate = localDateOf(iso, timeZone);
+    const gotHour = localHourOf(iso, timeZone);
+    if (gotDate > dateStr || (gotDate === dateStr && gotHour >= hour)) break;
+    ms += 15 * 60 * 1000;
+  }
+  return ms;
 }
 
 export function localDateOf(iso, timeZone) {
@@ -178,6 +218,55 @@ export function allowance({ config, limits, records, source, now, timeZone, igno
   const pace = paceCheck(limits, source, now);
   if (!pace.ok && !ignorePacing) reasons.push(`The next application may be sent at ${pace.nextAllowedAt}.`);
   return { ok: reasons.length === 0, reasons, cap, linkedin, nextAllowedAt: pace.nextAllowedAt };
+}
+
+export function nextAllowanceAt({ config, limits, records, source, now, timeZone, applyLock = null, discoverLock = false, browserApply = null, horizonDays = 15 }) {
+  const current = allowance({ config, limits, records, source, now, timeZone, ignorePacing: false });
+  if (!APPLY_SOURCES.includes(source) || current.cap.effectiveCap === 0) {
+    return { available: false, allowance: current, nextRestart: null };
+  }
+  if (source === 'linkedin' && config && config.apply && config.apply.linkedinOff) {
+    return { available: false, allowance: current, nextRestart: null };
+  }
+  if (discoverLock || browserApply) {
+    return { available: false, allowance: current, nextRestart: null };
+  }
+  if (current.ok && !applyLock) {
+    return { available: true, allowance: current, nextRestart: null };
+  }
+  const nowMs = timeOf(now);
+  const lockMs = applyLock && isoOrNull(applyLock.expiresAt) ? Date.parse(applyLock.expiresAt) : null;
+  const minMs = lockMs !== null && lockMs > nowMs ? lockMs : nowMs;
+  const candidates = new Set([minMs]);
+  for (const value of [limits.pacing?.nextAt?.any, limits.pacing?.nextAt?.[source], current.linkedin?.halvedUntil]) {
+    if (isoOrNull(value)) {
+      const ms = Date.parse(value);
+      if (ms >= minMs) candidates.add(ms);
+    }
+  }
+  const utcBase = utcDateOf(now);
+  const localBase = localDateOf(now, timeZone);
+  for (let d = 0; d <= horizonDays; d += 1) {
+    const utcDay = addUtcDays(utcBase, d);
+    const utcMs = Date.parse(`${utcDay}T00:00:00.000Z`);
+    if (utcMs >= minMs) candidates.add(utcMs);
+    const localDay = addUtcDays(localBase, d);
+    const localMidnight = localTimeInstant(localDay, 0, timeZone);
+    if (localMidnight >= minMs) candidates.add(localMidnight);
+    if (source === 'linkedin') {
+      const nineAm = localTimeInstant(localDay, LINKEDIN_START_HOUR, timeZone);
+      if (nineAm >= minMs) candidates.add(nineAm);
+    }
+  }
+  const sorted = [...candidates].filter((t) => Number.isFinite(t) && t >= minMs).sort((a, b) => a - b);
+  for (const t of sorted) {
+    const candidateIso = new Date(t).toISOString();
+    const probe = allowance({ config, limits, records, source, now: candidateIso, timeZone, ignorePacing: false });
+    if (probe.ok) {
+      return { available: false, allowance: current, nextRestart: formatLocalTime(candidateIso, timeZone) };
+    }
+  }
+  return { available: false, allowance: current, nextRestart: null };
 }
 
 export function noteSubmit(limits, source, now, random = Math.random) {

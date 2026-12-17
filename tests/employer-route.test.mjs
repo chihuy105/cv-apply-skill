@@ -702,7 +702,7 @@ test('4. Deferred or failed Greenhouse alternate description keeps LinkedIn deta
           profileId: 'backend',
           card: {
             id: '4000000030', source: 'linkedin', url: 'https://www.linkedin.com/jobs/view/4000000030/',
-            title: 'Deferred Role', company: 'DefCo', location: 'Remote', workType: 'remote', postedAt: null, easyApply: false,
+            title: 'Backend Deferred Role', company: 'DefCo', location: 'Remote', workType: 'remote', postedAt: null, easyApply: false,
           },
         });
         return { status: 'ok', reason: null, complete: true };
@@ -720,7 +720,7 @@ test('4. Deferred or failed Greenhouse alternate description keeps LinkedIn deta
           card: {
             id: '880011', source: 'greenhouse', board: 'defco',
             url: 'https://job-boards.greenhouse.io/defco/jobs/880011',
-            title: 'Deferred Role', company: 'DefCo', location: 'Remote', workType: 'remote', postedAt: null, easyApply: null,
+            title: 'Backend Deferred Role', company: 'DefCo', location: 'Remote', workType: 'remote', postedAt: null, easyApply: null,
           },
         });
         return { status: 'ok', reason: null, complete: true };
