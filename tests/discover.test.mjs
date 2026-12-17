@@ -1314,6 +1314,7 @@ test('runDiscovery respects pasted, legacy, forgotten, closed, blocklisted and r
   mkdirSync(join(home, 'descriptions'), { recursive: true, mode: 0o700 });
   writeFileSync(join(home, 'descriptions', 'lever_0a1b2c3d-0000-4000-8000-000000000001.txt'), 'Pasted.\n', { mode: 0o600 });
   writeFileSync(join(home, 'descriptions', 'lever_0a1b2c3d-0000-4000-8000-000000000002.txt'), 'Legacy.\n', { mode: 0o600 });
+  writeFileSync(join(home, 'descriptions', 'linkedin_4000000009.txt'), 'Original.\n', { mode: 0o600 });
   updateDocument(home, 'jobs', (doc) => {
     doc.jobs['lever:0a1b2c3d-0000-4000-8000-000000000001'] = seededJob('lever:0a1b2c3d-0000-4000-8000-000000000001', {
       source: 'lever',
@@ -1349,6 +1350,8 @@ test('runDiscovery respects pasted, legacy, forgotten, closed, blocklisted and r
       normalizedCompany: 'fabrikam',
       location: 'Remote',
       firstSeenAt: '2026-11-20T00:00:00.000Z',
+      descriptionFile: 'descriptions/linkedin_4000000009.txt',
+      descriptionSource: 'detail-page',
     });
   });
   const card = (id, company = 'Acme', title = 'Old Role') => ({
@@ -1379,6 +1382,7 @@ test('runDiscovery respects pasted, legacy, forgotten, closed, blocklisted and r
   assert.equal(summary.descriptions.fromBoardLists, 0);
   assert.equal(readFileSync(join(home, 'descriptions', 'lever_0a1b2c3d-0000-4000-8000-000000000001.txt'), 'utf8'), 'Pasted.\n');
   assert.equal(readFileSync(join(home, 'descriptions', 'lever_0a1b2c3d-0000-4000-8000-000000000002.txt'), 'utf8'), 'Legacy.\n');
+  assert.equal(readFileSync(join(home, 'descriptions', 'linkedin_4000000009.txt'), 'utf8'), 'Original.\n');
   assert.equal(existsSync(join(home, 'descriptions', 'lever_0a1b2c3d-0000-4000-8000-000000000003.txt')), false);
   assert.equal(existsSync(join(home, 'descriptions', 'lever_0a1b2c3d-0000-4000-8000-000000000004.txt')), false);
   assert.equal(existsSync(join(home, 'descriptions', 'lever_0a1b2c3d-0000-4000-8000-000000000005.txt')), false);
@@ -2162,4 +2166,110 @@ test('discover uses current run profileIds rather than historical profileIds on 
   assert.equal(jp.counts.eligible, 0);
   assert.equal(jp.counts.excludedByReason.workType, 1);
   assert.equal(jp.jobs[0].reason, 'work-type');
+});
+
+test('discover classifies LinkedIn details after saving employer descriptions, sparing detail slots and keeping fallback', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  updateDocument(home, 'config', (config) => {
+    config.autoSubmit.dailyCap = 10;
+    config.linkedinDetail = { perRun: 2 };
+    addBoard(config, { source: 'greenhouse', board: 'examplecorp', company: 'Example Corp' });
+  });
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'mobile',
+      name: 'Mobile',
+      description: 'Mobile roles',
+      cvId: 'cv-1',
+      cvTitle: 'Mobile CV',
+      search: { keywords: ['Mobile Developer'], locations: ['Remote'], workTypes: ['remote'], postedWithin: 'week' },
+    });
+  });
+  const cardHtml = [
+    '<li><div componentkey="job-card-component-ref-4300000911"><a href="https://www.linkedin.com/jobs/view/4300000911/"><p><span aria-hidden="true">Mobile Developer</span></p></a><p>Example Corp</p><p>Remote (Remote)</p></div></li>',
+    '<li><div componentkey="job-card-component-ref-4300000912"><a href="https://www.linkedin.com/jobs/view/4300000912/"><p><span aria-hidden="true">Senior Mobile Developer</span></p></a><p>Example Corp</p><p>Remote (Remote)</p></div></li>',
+    '<li><div componentkey="job-card-component-ref-4300000913"><a href="https://www.linkedin.com/jobs/view/4300000913/"><p><span aria-hidden="true">Mobile Developer</span></p></a><p>Solo Mobile Co</p><p>Remote (Remote)</p></div></li>',
+  ].join('');
+  const { factory, calls } = makeFakeBrowser({
+    pagesByOpenIndex: { 0: { cardsHtml: cardHtml } },
+    jobPage: detailJobPage(),
+  });
+  const boardPayload = JSON.stringify({
+    jobs: [
+      { id: 911, title: 'Mobile Developer', company_name: 'Example Corp', location: { name: 'Remote' }, absolute_url: 'https://job-boards.greenhouse.io/examplecorp/jobs/911', updated_at: '2026-11-29T00:00:00.000Z' },
+      { id: 912, title: 'Senior Mobile Developer', company_name: 'Example Corp', location: { name: 'Remote' }, absolute_url: 'https://job-boards.greenhouse.io/examplecorp/jobs/912', updated_at: '2026-11-29T00:00:00.000Z' },
+    ],
+  });
+  const fetchImpl = async (url) => {
+    if (url.endsWith('/robots.txt')) return new Response('User-agent: *\n');
+    if (url.endsWith('/jobs')) return new Response(boardPayload);
+    if (url.endsWith('/jobs/911')) return new Response(JSON.stringify({ id: 911, content: '<p>From Greenhouse alias 911.</p>' }));
+    return new Response('Not found', { status: 404 });
+  };
+  const { summary, exitCode } = await discover({
+    home,
+    agentBrowserVersion: MIN_AGENT_BROWSER,
+    browserFactory: factory,
+    fetchImpl,
+    sleep: async () => {},
+    random: () => 0.5,
+    clock: () => new Date(FIXED_TIME),
+  });
+  assert.equal(exitCode, 0);
+  const openedUrls = calls.filter((call) => call.method === 'open' && call.url.includes('/jobs/view/')).map((call) => call.url);
+  assert.deepEqual(openedUrls, [
+    'https://www.linkedin.com/jobs/view/4300000913/',
+    'https://www.linkedin.com/jobs/view/4300000912/',
+  ]);
+  const jp = summary.descriptions.jobPages;
+  assert.equal(jp.counts.alreadyDescribed, 1);
+  assert.equal(jp.counts.selected, 2);
+  assert.equal(jp.counts.saved, 2);
+  assert.equal(jp.counts.deferred, 0);
+  assert.equal(jp.deferred, 0);
+  const byJob = new Map(jp.jobs.map((entry) => [entry.jobId, entry]));
+  assert.equal(byJob.get('linkedin:4300000911').outcome, 'already-described');
+  assert.equal(byJob.get('linkedin:4300000912').outcome, 'saved');
+  assert.equal(byJob.get('linkedin:4300000913').outcome, 'saved');
+
+  const onlyFilledHome = setupHome(t, { withLeader: false });
+  updateDocument(onlyFilledHome, 'config', (config) => {
+    config.autoSubmit.dailyCap = 10;
+    config.linkedinDetail = { perRun: 2 };
+    addBoard(config, { source: 'greenhouse', board: 'examplecorp', company: 'Example Corp' });
+  });
+  updateDocument(onlyFilledHome, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'mobile',
+      name: 'Mobile',
+      description: 'Mobile roles',
+      cvId: 'cv-1',
+      cvTitle: 'Mobile CV',
+      search: { keywords: ['Mobile Developer'], locations: ['Remote'], workTypes: ['remote'], postedWithin: 'week' },
+    });
+  });
+  const onlyFilledCard = '<li><div componentkey="job-card-component-ref-4300000915"><a href="https://www.linkedin.com/jobs/view/4300000915/"><p><span aria-hidden="true">Mobile Developer</span></p></a><p>Example Corp</p><p>Remote (Remote)</p></div></li>';
+  const onlyFilledBrowser = makeFakeBrowser({ pagesByOpenIndex: { 0: { cardsHtml: onlyFilledCard } }, jobPage: detailJobPage() });
+  const onlyFilledFetch = async (url) => {
+    if (url.endsWith('/robots.txt')) return new Response('User-agent: *\n');
+    if (url.endsWith('/jobs')) {
+      return new Response(JSON.stringify({ jobs: [{ id: 915, title: 'Mobile Developer', company_name: 'Example Corp', location: { name: 'Remote' }, absolute_url: 'https://job-boards.greenhouse.io/examplecorp/jobs/915', updated_at: '2026-11-29T00:00:00.000Z' }] }));
+    }
+    return new Response(JSON.stringify({ id: 915, content: '<p>Filled before LinkedIn.</p>' }));
+  };
+  const onlyFilled = await discover({
+    home: onlyFilledHome,
+    agentBrowserVersion: MIN_AGENT_BROWSER,
+    browserFactory: onlyFilledBrowser.factory,
+    fetchImpl: onlyFilledFetch,
+    sleep: async () => {},
+    random: () => 0.5,
+    clock: () => new Date(FIXED_TIME),
+  });
+  assert.equal(onlyFilled.exitCode, 0);
+  assert.equal(onlyFilledBrowser.calls.some((call) => call.method === 'open' && call.url.includes('/jobs/view/')), false);
+  assert.equal(onlyFilled.summary.descriptions.jobPages.counts.alreadyDescribed, 1);
+  assert.equal(onlyFilled.summary.descriptions.jobPages.counts.selected, 0);
+  assert.equal(onlyFilled.summary.descriptions.jobPages.counts.deferred, 0);
+  assert.match(onlyFilled.summary.descriptions.jobPages.reason, /1 already described/);
 });

@@ -399,7 +399,7 @@ export function autopilotReadiness(home, {
   const jobsMap = jobsOf(jobsDoc);
   const bySource = {};
   for (const item of ready.jobs) {
-    const src = jobsMap[item.jobId]?.source ?? item.jobId.split(':')[0];
+    const src = item.source ?? item.route?.source ?? jobsMap[item.jobId]?.source ?? item.jobId.split(':')[0];
     if (!bySource[src]) bySource[src] = { shortlisted: 0, eligible: 0 };
     bySource[src].shortlisted += 1;
     if (unattendedEnabled && item.blockers.every((blocker) => blocker.gate === 'limits')) {

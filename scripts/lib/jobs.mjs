@@ -1,6 +1,6 @@
 import { CLOSE_UNSEEN_DAYS, createDuplicateIndex, normalizeText, placeMatches, reopenIfClosedUnseen } from './dedupe.mjs';
 import { normalizeCompanyName } from './settings.mjs';
-import { JOB_SOURCES, SOURCES } from './sources.mjs';
+import { collectAppliedKeys, hasVerifiedEmployerUrl, JOB_SOURCES, routeRegionOfUrl, SOURCES } from './sources.mjs';
 import { FILTER_WORDS } from './search-url.mjs';
 
 export { placeMatches } from './dedupe.mjs';
@@ -233,11 +233,47 @@ function addProfile(job, profileId) {
   if (!job.profileIds.includes(profileId)) job.profileIds.push(profileId);
 }
 
-function recordAlternate(job, id, url, now) {
+function upgradeDestination(target, card, { isPrimary }) {
+  const verifiedCard = hasVerifiedEmployerUrl(card.source, card.url);
+  if (typeof card.board === 'string' && card.board) {
+    if (!target.board || (target.origin === 'manual' && card.origin !== 'manual') || (verifiedCard && target.board !== card.board)) {
+      target.board = card.board;
+    }
+  }
+  if (card.url) {
+    const verifiedTarget = hasVerifiedEmployerUrl(card.source, target.url);
+    const cardRegion = routeRegionOfUrl(card.source, card.url);
+    const targetRegion = routeRegionOfUrl(card.source, target.url);
+    const upgradesToEu = verifiedCard && cardRegion === 'eu' && targetRegion !== 'eu';
+    if (!target.url || (verifiedCard && (!verifiedTarget || target.origin === 'manual' || card.origin !== 'manual' || upgradesToEu))) {
+      target.url = card.url;
+    }
+  }
+  if (!isPrimary) {
+    const region = routeRegionOfUrl(card.source, target.url ?? card.url);
+    if (region !== null) target.region = region;
+  }
+}
+
+function recordAlternate(job, card, id, now) {
   if (!Array.isArray(job.alternates)) job.alternates = [];
   const known = job.alternates.find((alternate) => alternate.id === id);
-  if (known) known.lastSeenAt = now;
-  else job.alternates.push({ id, url, firstSeenAt: now, lastSeenAt: now });
+  if (known) {
+    known.lastSeenAt = now;
+    upgradeDestination(known, card, { isPrimary: false });
+    if (job.source !== card.source && typeof card.easyApply === 'boolean') known.easyApply = card.easyApply;
+    if (known.origin === 'manual' && card.origin !== 'manual') delete known.origin;
+    return;
+  }
+  const entry = { id, url: card.url, firstSeenAt: now, lastSeenAt: now };
+  if (typeof card.board === 'string' && card.board) entry.board = card.board;
+  const region = routeRegionOfUrl(card.source, card.url);
+  if (region !== null) entry.region = region;
+  if (job.source !== card.source) {
+    if (typeof card.easyApply === 'boolean') entry.easyApply = card.easyApply;
+    if (card.origin === 'manual') entry.origin = 'manual';
+  }
+  job.alternates.push(entry);
 }
 
 function timeOf(value) {
@@ -360,7 +396,7 @@ export function mergeJobs(doc, found, { now, blocklist = [], appliedIds = [] }) 
         for (const field of OTHER_DESCRIPTIVE_FIELDS) {
           if ((existing[field] === null || existing[field] === undefined) && card[field] !== null && card[field] !== undefined) existing[field] = card[field];
         }
-        if (typeof card.board === 'string' && (existing.board === null || existing.board === undefined)) existing.board = card.board;
+        upgradeDestination(existing, card, { isPrimary: true });
         if (!existing.normalizedTitle && existing.title) existing.normalizedTitle = normalizeTitle(existing.title);
         if (!existing.normalizedCompany && existing.company) existing.normalizedCompany = normalizeCompanyName(existing.company);
       }
@@ -370,7 +406,7 @@ export function mergeJobs(doc, found, { now, blocklist = [], appliedIds = [] }) 
     }
     const original = index.alternateOf(key) ?? index.findRepost(card, now);
     if (original) {
-      recordAlternate(original, key, card.url, now);
+      recordAlternate(original, card, key, now);
       addProfile(original, profileId);
       if (!index.isApplied(original)) reopenIfClosedUnseen(original);
       index.add(original);
@@ -422,9 +458,8 @@ export function mergeJobs(doc, found, { now, blocklist = [], appliedIds = [] }) 
   return { outcomes, newJobs };
 }
 
-export function appliedJobIds(applicationsDoc) {
-  const applications = applicationsDoc.applications;
-  return Array.isArray(applications) ? applications.map((application) => application.jobId).filter((id) => typeof id === 'string') : [];
+export function appliedJobIds(applicationsDoc, jobsDoc = null) {
+  return [...collectAppliedKeys(jobsDoc?.jobs ?? {}, applicationsDoc?.applications ?? [])];
 }
 
 function outcomeSentence(summary) {

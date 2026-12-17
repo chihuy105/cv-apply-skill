@@ -1,4 +1,5 @@
 import { normalizeCompanyName } from './settings.mjs';
+import { jobIdentityKeys } from './sources.mjs';
 
 export const REPOST_WINDOW_DAYS = 30;
 export const CLOSE_UNSEEN_DAYS = 30;
@@ -34,7 +35,7 @@ function alternatesOf(job) {
 
 function appliedTo(appliedIds) {
   const ids = new Set(appliedIds);
-  return (job) => job.status === 'applied' || ids.has(job.id);
+  return (job) => job.status === 'applied' || jobIdentityKeys(job).some((key) => ids.has(key));
 }
 
 export function lastSeenTime(job) {

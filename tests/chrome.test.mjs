@@ -884,6 +884,84 @@ test('Chrome ingest and detail plan account for distinct IDs, zero targets, appr
   assert.equal(perJob.get('linkedin:4500000403').reason, 'blocked');
 });
 
+test('Chrome ingest reflects employer descriptions saved onto LinkedIn aliases before planning detail budget', async (t) => {
+  const home = setupHome(t);
+  updateDocument(home, 'config', (config) => {
+    config.autoSubmit.dailyCap = 5;
+    config.linkedinDetail = { perRun: 1 };
+    addBoard(config, { source: 'greenhouse', board: 'examplecorp', company: 'Example Corp' });
+  });
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'mobile',
+      name: 'Mobile',
+      description: 'Mobile roles',
+      cvId: 'cv-1',
+      cvTitle: 'Mobile CV',
+      search: { keywords: ['Mobile Developer'], locations: ['Remote'], workTypes: ['remote'], postedWithin: 'week' },
+    });
+  });
+  const plan = planChromeRun({ home, pages: '1' });
+  const ghJobs = {
+    jobs: [
+      { id: 501, title: 'Mobile Developer', company_name: 'Example Corp', location: { name: 'Remote' }, absolute_url: 'https://job-boards.greenhouse.io/examplecorp/jobs/501', updated_at: '2026-12-03T08:00:00.000Z' },
+    ],
+  };
+  const fetchImpl = async (url) => {
+    if (url.endsWith('/robots.txt')) return new Response('User-agent: *\n');
+    if (url.endsWith('/jobs')) return new Response(JSON.stringify(ghJobs));
+    return new Response(JSON.stringify({ id: 501, content: '<p>Employer description for alias 501.</p>' }));
+  };
+  const ingested = await ingestChromeRun({
+    home,
+    pages: '1',
+    clock: FIXED,
+    fetchImpl,
+    sleep: async () => {},
+    input: {
+      planId: plan.planId,
+      session: entry(feedRead()),
+      pages: [
+        {
+          n: 0,
+          ...entry(searchRead(plan.targets[0].url, [
+            card('4500000501', 'Mobile Developer', 'Example Corp', 'Remote (Remote)'),
+            card('4500000502', 'Mobile Developer', 'Only LinkedIn Co', 'Remote (Remote)'),
+          ])),
+        },
+      ],
+    },
+  });
+  assert.equal(ingested.exitCode, 0);
+  const jp = ingested.summary.descriptions.jobPages;
+  assert.equal(jp.counts.alreadyDescribed, 1);
+  assert.equal(jp.counts.selected, 1);
+  assert.equal(jp.counts.deferred, 0);
+  const detailPlan = planChromeDetails({ home, runId: ingested.summary.id, clock: FIXED });
+  assert.deepEqual(detailPlan.targets.map((target) => target.jobId), ['linkedin:4500000502']);
+
+  const zeroPlan = planChromeRun({ home, pages: '1' });
+  const zeroIngest = await ingestChromeRun({
+    home,
+    pages: '1',
+    clock: () => new Date('2026-12-03T10:00:00.000Z'),
+    fetchImpl,
+    sleep: async () => {},
+    input: {
+      planId: zeroPlan.planId,
+      session: entry(feedRead()),
+      pages: [{ n: 0, ...entry(searchRead(zeroPlan.targets[0].url, [card('4500000501', 'Mobile Developer', 'Example Corp', 'Remote (Remote)')])) }],
+    },
+  });
+  assert.equal(zeroIngest.summary.descriptions.jobPages.counts.alreadyDescribed, 1);
+  assert.equal(zeroIngest.summary.descriptions.jobPages.counts.selected, 0);
+  assert.equal(zeroIngest.summary.descriptions.jobPages.counts.deferred, 0);
+  assert.match(zeroIngest.summary.descriptions.jobPages.reason, /1 already described/);
+  const zeroDetailPlan = planChromeDetails({ home, runId: zeroIngest.summary.id, clock: FIXED });
+  assert.deepEqual(zeroDetailPlan.targets, []);
+  assert.match(zeroDetailPlan.reason, /1 already described/);
+});
+
 test('ingestChromeDetails threads run.startedAt for same-run conflicts, later resolutions, stale older reads and applied guard', async (t) => {
   const { home, runId } = await chromeRun(t);
   const plan = planChromeDetails({ home, runId, clock: FIXED });

@@ -992,6 +992,32 @@ test('readiness computes local vs UTC restart with DST, pacing, week-1 4-day ram
   assert.equal(halveReport.nextRestart.at, '2026-12-10T14:30:00.000Z');
 });
 
+test('readiness counts canonical LinkedIn job routed to verified Greenhouse against Greenhouse when LinkedIn is paused', (t) => {
+  const routeHome = fullReadyHome(t, { sources: ['greenhouse', 'linkedin'], cap: 5, autopilot: true });
+  addJobs(routeHome, [
+    job('linkedin:4200000777', {
+      status: 'potential',
+      selectedProfileId: 'backend',
+      easyApply: false,
+      applyUrl: 'https://job-boards.greenhouse.io/acme/jobs/777',
+      alternates: [{ id: 'greenhouse:777', url: 'https://job-boards.greenhouse.io/acme/jobs/777', board: 'acme', firstSeenAt: NOW, lastSeenAt: NOW }],
+    }),
+  ]);
+  seedKnownForm(routeHome, 'greenhouse:777');
+  updateDocument(routeHome, 'pending', (doc) => {
+    doc.limits = { linkedin: { pausedUtcDate: '2026-12-10' } };
+  });
+  const routed = reportAutopilot(routeHome, { now: NOW, timeZone: TZ });
+  assert.equal(routed.routes.greenhouse.available, true);
+  assert.equal(routed.routes.linkedin.available, false);
+  assert.equal(routed.routes.greenhouse.eligibleJobs, 1);
+  assert.equal(routed.routes.linkedin.eligibleJobs, 0);
+  assert.equal(routed.queue.eligible, 1);
+  assert.equal(routed.queue.ready, 1);
+  assert.equal(routed.canSendNow, true);
+  assert.deepEqual(routed.queue.bySource, { greenhouse: { shortlisted: 1, eligible: 1 } });
+});
+
 test('shortlist recomputes stale profile tags and changed CV PDF revision before shortlisting', (t) => {
   const home = world(t);
   mkdirSync(join(home, 'pdfs'), { recursive: true });

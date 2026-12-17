@@ -52,8 +52,9 @@ export function parseManualJob(input) {
 export function addManualJob(home, input, { now = new Date().toISOString(), fetched = null } = {}) {
   const { card, description } = parseManualJob(input);
   const config = readDocument(home, 'config');
-  const appliedIds = appliedJobIds(readDocument(home, 'applications'));
+  const appsDoc = readDocument(home, 'applications');
   return updateDocument(home, 'jobs', (doc) => {
+    const appliedIds = appliedJobIds(appsDoc, doc);
     const [result] = mergeJobs(doc, [{ profileId: null, card }], { now, blocklist: config.companyBlocklist, appliedIds }).outcomes;
     if (result.outcome === 'blocked') return { id: result.id, outcome: 'blocked', duplicateOf: null, job: null };
     const duplicateOf = result.outcome === 'repost' ? result.repostOf : null;
@@ -71,7 +72,7 @@ export function addManualJob(home, input, { now = new Date().toISOString(), fetc
   });
 }
 
-function shouldFetchLinkDescription(home, card, description) {
+function shouldFetchLinkDescription(home, card, description, now) {
   if (description !== null) return null;
   if (!BOARD_SOURCES.includes(card.source) || typeof card.board !== 'string') return null;
   const config = readDocument(home, 'config');
@@ -82,14 +83,15 @@ function shouldFetchLinkDescription(home, card, description) {
   if (companyKey && blocklist.some((item) => normalizeCompanyName(item) === companyKey)) return null;
   const jobs = readDocument(home, 'jobs').jobs;
   const key = jobKey(card.source, card.id);
-  const existing = (Object.hasOwn(jobs, key) ? jobs[key] : null) ?? createDuplicateIndex(jobs).alternateOf(key);
+  const index = createDuplicateIndex(jobs);
+  const existing = (Object.hasOwn(jobs, key) ? jobs[key] : null) ?? index.alternateOf(key) ?? index.findRepost(card, now);
   if (existing && (existing.descriptionFile || existing.descriptionForgottenAt)) return null;
   return board;
 }
 
 export async function addManualJobFromInput(home, input, { now = new Date().toISOString(), fetchImpl = globalThis.fetch, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) } = {}) {
   const { card, description } = parseManualJob(input);
-  const board = shouldFetchLinkDescription(home, card, description);
+  const board = shouldFetchLinkDescription(home, card, description, now);
   if (!board) return addManualJob(home, input, { now });
   const fetched = await readLinkDescription({ card, board, fetchImpl, sleep });
   return addManualJob(home, input, { now, fetched });
