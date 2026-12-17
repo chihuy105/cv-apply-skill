@@ -1,7 +1,7 @@
 import { FetchError, MAX_ROBOTS_BYTES, ROBOTS_TIMEOUT_MS, fetchCapped, parseRobots, robotsAllows, robotsUnavailable } from './ats.mjs';
 import { cleanText, decodeEntities, toText } from './jobs.mjs';
 import { questionIdFor, requireJobId, resolveForm, saveForm } from './questions.mjs';
-import { BOARD_NAME, GREENHOUSE_PAGE_HOSTS, SOURCES, greenhouseRegionOfUrl } from './sources.mjs';
+import { BOARD_NAME, GREENHOUSE_PAGE_HOSTS, SOURCES, findCanonicalJob, greenhouseRegionOfUrl, identifyJobUrl, selectFormRoute } from './sources.mjs';
 import { UserError, readDocument, withLock, writeDocument } from './store.mjs';
 
 export const APPLY_HOSTS = ['boards-api.greenhouse.io', ...GREENHOUSE_PAGE_HOSTS.us, ...GREENHOUSE_PAGE_HOSTS.eu, 'jobs.lever.co', 'jobs.eu.lever.co', 'api.lever.co', 'api.eu.lever.co', 'jobs.ashbyhq.com', 'api.ashbyhq.com', 'www.linkedin.com'];
@@ -455,34 +455,64 @@ export function parseAshbyForm(snapshot) {
   return finishForm(form);
 }
 
-function settleGreenhouseUrl(home, id, region) {
+function settleGreenhouseUrl(home, canonicalId, routeId, region) {
   return withLock(home, () => {
     const doc = readDocument(home, 'jobs');
-    const job = doc.jobs?.[id];
-    if (!job || job.source !== 'greenhouse' || typeof job.board !== 'string' || !BOARD_NAME.test(job.board)) {
-      throw new UserError(`${id} changed in jobs.json while cv-apply read its form; run apply questions ${id} again.`);
+    const job = doc.jobs?.[canonicalId];
+    if (routeId === canonicalId) {
+      if (!job || job.source !== 'greenhouse' || typeof job.board !== 'string' || !BOARD_NAME.test(job.board)) {
+        throw new UserError(`${canonicalId} changed in jobs.json while cv-apply read its form; run apply questions ${canonicalId} again.`);
+      }
+      const url = `https://${GREENHOUSE_PAGE_HOSTS[region][0]}/${job.board.toLowerCase()}/jobs/${job.sourceId}`;
+      if (job.url !== url) {
+        job.url = url;
+        writeDocument(home, 'jobs', doc);
+      }
+      return url;
     }
-    const url = `https://${GREENHOUSE_PAGE_HOSTS[region][0]}/${job.board.toLowerCase()}/jobs/${job.sourceId}`;
-    if (job.url !== url) {
-      job.url = url;
+    const alt = Array.isArray(job?.alternates) ? job.alternates.find((entry) => entry && entry.id === routeId) : null;
+    const sourceId = typeof alt?.id === 'string' && alt.id.startsWith('greenhouse:') ? alt.id.slice('greenhouse:'.length) : '';
+    let board = typeof alt?.board === 'string' && alt.board ? alt.board : null;
+    if (!board && typeof alt?.url === 'string') {
+      try {
+        const found = identifyJobUrl(alt.url);
+        if (found.source === 'greenhouse' && found.sourceId === sourceId && typeof found.board === 'string' && found.board) board = found.board;
+      } catch {}
+    }
+    if (!alt || !NUMERIC_ID.test(sourceId) || typeof board !== 'string' || !BOARD_NAME.test(board)) {
+      throw new UserError(`${canonicalId} changed in jobs.json while cv-apply read its form; run apply questions ${canonicalId} again.`);
+    }
+    const url = `https://${GREENHOUSE_PAGE_HOSTS[region][0]}/${board.toLowerCase()}/jobs/${sourceId}`;
+    if (alt.url !== url || alt.region !== region || alt.board !== board) {
+      alt.url = url;
+      alt.region = region;
+      alt.board = board;
       writeDocument(home, 'jobs', doc);
     }
     return url;
   });
 }
 
-export async function applyQuestions(home, jobId, { fetchImpl = fetch, now = new Date().toISOString() } = {}) {
+export async function applyQuestions(home, jobId, { fetchImpl = fetch, now = new Date().toISOString(), route = null } = {}) {
   const id = requireJobId(jobId);
-  const job = readDocument(home, 'jobs').jobs[id];
+  const job = findCanonicalJob(readDocument(home, 'jobs').jobs ?? {}, id);
   if (!job) throw new UserError(`${id} is not in jobs.json; run job list to find the job id.`);
-  const target = formTarget(job);
+  const selected = selectFormRoute(job, id, { route });
+  const target = formTarget(selected);
   const fetched = await fetchForm(target, { fetchImpl });
+  const meta = {
+    jobId: job.id,
+    ...(selected.id !== job.id ? { routeJobId: selected.id } : {}),
+    board: selected.board ?? null,
+    region: selected.region ?? null,
+  };
   if (target.source === 'greenhouse') {
     const form = parseGreenhouseForm(fetched.text);
-    const formUrl = form.page.region === null ? target.pageUrl : settleGreenhouseUrl(home, id, form.page.region);
-    saveForm(home, id, { source: target.source, formUrl, readFrom: fetched.url, fetchedAt: now, ...form });
+    const formUrl = form.page.region === null ? target.pageUrl : settleGreenhouseUrl(home, job.id, selected.id, form.page.region);
+    meta.region = form.page.region ?? selected.region ?? null;
+    saveForm(home, selected.id, { ...meta, source: target.source, formUrl, readFrom: fetched.url, fetchedAt: now, ...form });
   } else {
-    saveForm(home, id, { source: target.source, formUrl: target.pageUrl, readFrom: fetched.url, fetchedAt: now, ...parseLeverForm(fetched.text) });
+    saveForm(home, selected.id, { ...meta, source: target.source, formUrl: target.pageUrl, readFrom: fetched.url, fetchedAt: now, ...parseLeverForm(fetched.text) });
   }
-  return resolveForm(home, id);
+  return resolveForm(home, job.id, { routeId: selected.id });
 }

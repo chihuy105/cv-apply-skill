@@ -124,6 +124,8 @@ function greenhouseJob(url) {
   return null;
 }
 
+export const EMPLOYER_APPLY_SOURCES = ['greenhouse', 'lever', 'ashby'];
+
 export function greenhouseRegionOfUrl(raw) {
   let url;
   try {
@@ -135,12 +137,54 @@ export function greenhouseRegionOfUrl(raw) {
   return Object.keys(GREENHOUSE_PAGE_HOSTS).find((region) => GREENHOUSE_PAGE_HOSTS[region].includes(url.hostname)) ?? null;
 }
 
+export function leverRegionOfUrl(raw) {
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'https:' || url.username !== '' || url.password !== '' || url.port !== '') return null;
+  if (url.hostname === 'jobs.eu.lever.co') return 'eu';
+  if (url.hostname === 'jobs.lever.co') return 'us';
+  return null;
+}
+
+export function routeRegionOfUrl(source, url) {
+  if (source === 'greenhouse') return greenhouseRegionOfUrl(url);
+  if (source === 'lever') return leverRegionOfUrl(url);
+  return null;
+}
+
 function postingJob(url, formSuffix) {
   const parts = pathParts(url);
   const shapeOk = parts.length === 2 || (parts.length === 3 && parts[2] === formSuffix);
   if (!shapeOk || !BOARD_NAME.test(parts[0]) || !UUID.test(parts[1])) return null;
   const id = parts[1].toLowerCase();
   return { sourceId: id, board: parts[0], url: `https://${url.hostname}/${parts[0]}/${id}` };
+}
+
+export function hasVerifiedEmployerUrl(source, raw) {
+  if (typeof raw !== 'string') return false;
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== 'https:' || url.username !== '' || url.password !== '' || url.port !== '') return false;
+  if (source === 'greenhouse') {
+    if (greenhouseRegionOfUrl(raw) === null) return false;
+    const parts = pathParts(url);
+    return parts.length === 3 && parts[1] === 'jobs' && BOARD_NAME.test(parts[0]) && NUMERIC_ID.test(parts[2]);
+  }
+  if (source === 'lever') {
+    return (url.hostname === 'jobs.lever.co' || url.hostname === 'jobs.eu.lever.co') && postingJob(url, 'apply') !== null;
+  }
+  if (source === 'ashby') {
+    return url.hostname === 'jobs.ashbyhq.com' && postingJob(url, 'application') !== null;
+  }
+  return false;
 }
 
 export function identifyJobUrl(raw) {
@@ -166,4 +210,286 @@ export function identifyJobUrl(raw) {
   const ghJid = url.searchParams.get('gh_jid');
   if (ghJid !== null && NUMERIC_ID.test(ghJid)) return { source: 'greenhouse', sourceId: ghJid, board: null, url: canonical };
   return { source: 'manual', sourceId: hashId(canonical), url: canonical };
+}
+
+export function parseJobId(id) {
+  if (typeof id !== 'string') return null;
+  const colon = id.indexOf(':');
+  if (colon <= 0) return null;
+  const source = id.slice(0, colon);
+  const sourceId = id.slice(colon + 1);
+  if (!JOB_SOURCES.includes(source) || !/^[A-Za-z0-9_-]{1,64}$/.test(sourceId)) return null;
+  return { source, sourceId };
+}
+
+export function verifiedJobIds(job) {
+  if (!job || typeof job !== 'object') return [];
+  const ids = new Set();
+  if (typeof job.id === 'string' && job.id) ids.add(job.id);
+  for (const alt of Array.isArray(job.alternates) ? job.alternates : []) {
+    if (alt && typeof alt.id === 'string' && alt.id) ids.add(alt.id);
+  }
+  return [...ids];
+}
+
+export function jobIdentityKeys(job) {
+  const keys = new Set(verifiedJobIds(job));
+  if (job && typeof job.applyUrl === 'string' && job.applyUrl) {
+    try {
+      const found = identifyJobUrl(job.applyUrl);
+      if (EMPLOYER_APPLY_SOURCES.includes(found.source)) keys.add(`${found.source}:${found.sourceId}`);
+    } catch {}
+  }
+  return [...keys];
+}
+
+export function collectAppliedKeys(jobsMap, entries) {
+  const keys = new Set();
+  for (const entry of Array.isArray(entries) ? entries : []) {
+    if (!entry || typeof entry !== 'object') continue;
+    if (typeof entry.jobId === 'string' && entry.jobId) keys.add(entry.jobId);
+    if (typeof entry.routeJobId === 'string' && entry.routeJobId) keys.add(entry.routeJobId);
+    if (Array.isArray(entry.identityKeys)) {
+      for (const key of entry.identityKeys) {
+        if (typeof key === 'string' && key) keys.add(key);
+      }
+    }
+  }
+  const jobEntries = Object.values(jobsMap && typeof jobsMap === 'object' ? jobsMap : {})
+    .filter((job) => job && typeof job === 'object')
+    .map((job) => jobIdentityKeys(job));
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const jobKeys of jobEntries) {
+      if (!jobKeys.some((key) => keys.has(key))) continue;
+      for (const key of jobKeys) {
+        if (!keys.has(key)) {
+          keys.add(key);
+          changed = true;
+        }
+      }
+    }
+  }
+  return keys;
+}
+
+export function findCanonicalJob(jobsMap, jobId) {
+  if (!jobsMap || typeof jobsMap !== 'object' || typeof jobId !== 'string' || !jobId) return null;
+  if (Object.hasOwn(jobsMap, jobId)) return jobsMap[jobId];
+  for (const job of Object.values(jobsMap)) {
+    if (Array.isArray(job?.alternates) && job.alternates.some((alt) => alt && alt.id === jobId)) return job;
+  }
+  return null;
+}
+
+export function jobRoutes(job) {
+  if (!job || typeof job !== 'object' || typeof job.id !== 'string' || !job.id) return [];
+  const seen = new Set();
+  const routes = [];
+  const parsedPrimary = parseJobId(job.id);
+  const primarySource = job.source ?? parsedPrimary?.source ?? null;
+  const primarySourceId = job.sourceId ?? parsedPrimary?.sourceId ?? '';
+  let primaryUrl = typeof job.url === 'string' ? job.url : null;
+  let primaryBoard = typeof job.board === 'string' && job.board ? job.board : null;
+  let primaryRegion = typeof job.region === 'string' && job.region ? job.region : null;
+  if (primaryUrl && primarySource && (!primaryBoard || primaryRegion === null) && EMPLOYER_APPLY_SOURCES.includes(primarySource)) {
+    try {
+      const found = identifyJobUrl(primaryUrl);
+      if (found.source === primarySource && found.sourceId === primarySourceId) {
+        if (!primaryBoard && typeof found.board === 'string' && found.board) primaryBoard = found.board;
+        if (hasVerifiedEmployerUrl(primarySource, found.url)) primaryUrl = found.url;
+      }
+    } catch {}
+  }
+  if (primaryRegion === null && primaryUrl && primarySource) {
+    primaryRegion = routeRegionOfUrl(primarySource, primaryUrl);
+  }
+  seen.add(job.id);
+  routes.push({
+    id: job.id,
+    source: primarySource,
+    sourceId: primarySourceId,
+    url: primaryUrl,
+    board: primaryBoard,
+    region: primaryRegion,
+    easyApply: typeof job.easyApply === 'boolean' ? job.easyApply : null,
+    origin: typeof job.origin === 'string' ? job.origin : null,
+    primary: true,
+  });
+
+  for (const alt of Array.isArray(job.alternates) ? job.alternates : []) {
+    if (!alt || typeof alt !== 'object' || typeof alt.id !== 'string' || !alt.id || seen.has(alt.id)) continue;
+    const parsed = parseJobId(alt.id);
+    if (!parsed) continue;
+    const { source, sourceId } = parsed;
+    let url = typeof alt.url === 'string' ? alt.url : null;
+    let board = typeof alt.board === 'string' && alt.board ? alt.board : null;
+    let region = typeof alt.region === 'string' && alt.region ? alt.region : null;
+    if (url && (!board || region === null)) {
+      try {
+        const found = identifyJobUrl(url);
+        if (found.source === source && found.sourceId === sourceId) {
+          if (!board && typeof found.board === 'string' && found.board) board = found.board;
+          if (hasVerifiedEmployerUrl(source, found.url)) url = found.url;
+        }
+      } catch {}
+    }
+    if (region === null && url) region = routeRegionOfUrl(source, url);
+    seen.add(alt.id);
+    routes.push({
+      id: alt.id,
+      source,
+      sourceId,
+      url,
+      board,
+      region,
+      easyApply: typeof alt.easyApply === 'boolean' ? alt.easyApply : null,
+      origin: typeof alt.origin === 'string' ? alt.origin : null,
+      primary: false,
+    });
+  }
+  return routes;
+}
+
+export function isSupportedEmployerRoute(route) {
+  if (!route) return false;
+  if (route.source === 'greenhouse') {
+    return NUMERIC_ID.test(String(route.sourceId ?? '')) && typeof route.board === 'string' && BOARD_NAME.test(route.board);
+  }
+  if (route.source === 'lever') return hasVerifiedEmployerUrl('lever', route.url);
+  if (route.source === 'ashby') return hasVerifiedEmployerUrl('ashby', route.url);
+  return false;
+}
+
+export function isSupportedLinkedInRoute(route) {
+  return Boolean(route && route.source === 'linkedin' && (route.easyApply === true || (route.easyApply === null && route.origin === 'manual')));
+}
+
+export function isUnattendedEmployerRoute(route) {
+  if (!isSupportedEmployerRoute(route)) return false;
+  if (route.source === 'lever') return true;
+  if (route.source === 'greenhouse') return (route.region ?? greenhouseRegionOfUrl(route.url)) !== 'eu';
+  return false;
+}
+
+export function isUnattendedLinkedInRoute(route) {
+  return Boolean(route && route.source === 'linkedin' && route.easyApply === true);
+}
+
+export function isSourceEnabled(config, source) {
+  const entry = config?.apply?.sources?.[source];
+  if (!entry || typeof entry.enabledAt !== 'string') return false;
+  if (source === 'linkedin') {
+    return !config?.apply?.linkedinOff
+      && Boolean(config?.apply?.linkedinApplyRiskAcceptedAt)
+      && Boolean(config?.browser?.signedInAt);
+  }
+  return true;
+}
+
+function employerTier(route) {
+  if (route.source === 'greenhouse') {
+    return (route.region ?? greenhouseRegionOfUrl(route.url)) === 'eu' ? 2 : 0;
+  }
+  if (route.source === 'lever') return 1;
+  if (route.source === 'ashby') return 3;
+  return 4;
+}
+
+function compareLex(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function compareApplyRoutes(a, b) {
+  const tierDiff = employerTier(a) - employerTier(b);
+  if (tierDiff !== 0) return tierDiff;
+  if (a.primary !== b.primary) return a.primary ? -1 : 1;
+  return compareLex(a.id, b.id);
+}
+
+function compareFormRoutes(a, b) {
+  if (a.primary !== b.primary) return a.primary ? -1 : 1;
+  const tierDiff = employerTier(a) - employerTier(b);
+  if (tierDiff !== 0) return tierDiff;
+  return compareLex(a.id, b.id);
+}
+
+export function matchExplicitRoute(routes, selector) {
+  const sel = typeof selector === 'string' ? selector.trim() : '';
+  if (!sel) throw new UserError('route must be a job id or source name.');
+  const exact = routes.find((r) => r.id === sel);
+  if (exact) return exact;
+  if (JOB_SOURCES.includes(sel)) {
+    const matches = routes.filter((r) => r.source === sel).sort(compareApplyRoutes);
+    if (matches.length > 0) return matches[0];
+  }
+  throw new UserError(`${routes[0]?.id ?? 'This job'} has no verified route matching "${sel}".`);
+}
+
+export function selectFormRoute(job, requestedId = null, { route = null } = {}) {
+  const routes = jobRoutes(job);
+  if (route !== null && route !== undefined && route !== '') {
+    return matchExplicitRoute(routes, route);
+  }
+  if (requestedId && requestedId !== job?.id) {
+    const requested = routes.find((r) => r.id === requestedId);
+    if (requested && isSupportedEmployerRoute(requested)) return requested;
+  }
+  const supported = routes.filter(isSupportedEmployerRoute).sort(compareFormRoutes);
+  if (supported.length > 0) return supported[0];
+  return routes[0] ?? null;
+}
+
+export function selectApplyRoute(job, { config = null, mode = 'assisted', preferredRouteId = null, route = null, isRouteRejected = null } = {}) {
+  const routes = jobRoutes(job);
+  if (route !== null && route !== undefined && route !== '') {
+    return matchExplicitRoute(routes, route);
+  }
+  if (preferredRouteId) {
+    const pinned = routes.find((r) => r.id === preferredRouteId);
+    if (pinned) return pinned;
+  }
+  const rejected = (r) => typeof isRouteRejected === 'function' && isRouteRejected(r) === true;
+  const enabled = (r) => isSourceEnabled(config, r.source);
+  const nonRejected = routes.filter((r) => !rejected(r));
+  const pick = (list, pred) => list.filter(pred).sort(compareApplyRoutes)[0] ?? null;
+
+  if (mode === 'auto') {
+    return pick(nonRejected, (r) => isUnattendedEmployerRoute(r) && enabled(r))
+      ?? pick(nonRejected, (r) => isUnattendedLinkedInRoute(r) && enabled(r))
+      ?? pick(nonRejected, (r) => isSupportedEmployerRoute(r) && enabled(r))
+      ?? pick(nonRejected, (r) => isSupportedEmployerRoute(r))
+      ?? pick(nonRejected, (r) => isUnattendedLinkedInRoute(r) || isSupportedLinkedInRoute(r))
+      ?? pick(routes, (r) => isSupportedEmployerRoute(r))
+      ?? routes[0]
+      ?? null;
+  }
+
+  return pick(nonRejected, (r) => isSupportedEmployerRoute(r) && enabled(r))
+    ?? pick(nonRejected, (r) => isSupportedLinkedInRoute(r) && enabled(r))
+    ?? pick(nonRejected, (r) => isSupportedEmployerRoute(r))
+    ?? pick(nonRejected, (r) => isSupportedLinkedInRoute(r))
+    ?? pick(routes, (r) => isSupportedEmployerRoute(r))
+    ?? routes[0]
+    ?? null;
+}
+
+export function unattendedApplyRoute(job, config, options = {}) {
+  const selected = selectApplyRoute(job, { ...options, config, mode: 'auto' });
+  const rejected = typeof options?.isRouteRejected === 'function' && options.isRouteRejected(selected) === true;
+  if (!selected || rejected) return null;
+  if (isUnattendedEmployerRoute(selected) || isUnattendedLinkedInRoute(selected)) return selected;
+  return null;
+}
+
+export function publicRoute(route) {
+  if (!route) return null;
+  return {
+    id: route.id,
+    source: route.source,
+    url: route.url ?? null,
+    board: route.board ?? null,
+    region: route.region ?? null,
+  };
 }

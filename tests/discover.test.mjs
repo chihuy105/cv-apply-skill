@@ -1314,6 +1314,7 @@ test('runDiscovery respects pasted, legacy, forgotten, closed, blocklisted and r
   mkdirSync(join(home, 'descriptions'), { recursive: true, mode: 0o700 });
   writeFileSync(join(home, 'descriptions', 'lever_0a1b2c3d-0000-4000-8000-000000000001.txt'), 'Pasted.\n', { mode: 0o600 });
   writeFileSync(join(home, 'descriptions', 'lever_0a1b2c3d-0000-4000-8000-000000000002.txt'), 'Legacy.\n', { mode: 0o600 });
+  writeFileSync(join(home, 'descriptions', 'linkedin_4000000009.txt'), 'Original.\n', { mode: 0o600 });
   updateDocument(home, 'jobs', (doc) => {
     doc.jobs['lever:0a1b2c3d-0000-4000-8000-000000000001'] = seededJob('lever:0a1b2c3d-0000-4000-8000-000000000001', {
       source: 'lever',
@@ -1349,6 +1350,8 @@ test('runDiscovery respects pasted, legacy, forgotten, closed, blocklisted and r
       normalizedCompany: 'fabrikam',
       location: 'Remote',
       firstSeenAt: '2026-11-20T00:00:00.000Z',
+      descriptionFile: 'descriptions/linkedin_4000000009.txt',
+      descriptionSource: 'detail-page',
     });
   });
   const card = (id, company = 'Acme', title = 'Old Role') => ({
@@ -1379,6 +1382,7 @@ test('runDiscovery respects pasted, legacy, forgotten, closed, blocklisted and r
   assert.equal(summary.descriptions.fromBoardLists, 0);
   assert.equal(readFileSync(join(home, 'descriptions', 'lever_0a1b2c3d-0000-4000-8000-000000000001.txt'), 'utf8'), 'Pasted.\n');
   assert.equal(readFileSync(join(home, 'descriptions', 'lever_0a1b2c3d-0000-4000-8000-000000000002.txt'), 'utf8'), 'Legacy.\n');
+  assert.equal(readFileSync(join(home, 'descriptions', 'linkedin_4000000009.txt'), 'utf8'), 'Original.\n');
   assert.equal(existsSync(join(home, 'descriptions', 'lever_0a1b2c3d-0000-4000-8000-000000000003.txt')), false);
   assert.equal(existsSync(join(home, 'descriptions', 'lever_0a1b2c3d-0000-4000-8000-000000000004.txt')), false);
   assert.equal(existsSync(join(home, 'descriptions', 'lever_0a1b2c3d-0000-4000-8000-000000000005.txt')), false);

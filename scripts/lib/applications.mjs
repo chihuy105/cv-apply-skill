@@ -4,7 +4,7 @@ import { currentCvDecision, cvDecisionGate, recheckTailoredCopy } from './cv-mat
 import { createDuplicateIndex, duplicateKey, normalizeText } from './dedupe.mjs';
 import { jobKey, normalizeTitle } from './jobs.mjs';
 import { hasLocalPrefix, normalizeCompanyName } from './settings.mjs';
-import { hashId, identifyJobUrl } from './sources.mjs';
+import { collectAppliedKeys, findCanonicalJob, hashId, identifyJobUrl, jobIdentityKeys, publicRoute, selectFormRoute } from './sources.mjs';
 import { closeBrowserApply } from './browser-apply.mjs';
 import { UserError, assertNoApplyLock, readDocument, readOptionalDocument, updateDocument, withLock, writeDocument } from './store.mjs';
 
@@ -177,6 +177,8 @@ export function buildMcpPayload(entry, job = null) {
 }
 
 function summarizeJob(job) {
+  const employer = selectFormRoute(job);
+  const hasAltEmployer = employer && employer.id !== job.id && ['greenhouse', 'lever', 'ashby'].includes(employer.source);
   return {
     id: job.id,
     source: job.source ?? null,
@@ -184,6 +186,7 @@ function summarizeJob(job) {
     company: job.company ?? null,
     location: job.location ?? null,
     url: job.url ?? null,
+    ...(hasAltEmployer ? { applyRoute: publicRoute(employer) } : {}),
     status: job.status ?? 'new',
     workType: job.workType ?? null,
     firstSeenAt: job.firstSeenAt ?? null,
@@ -447,30 +450,46 @@ export function recordApplication(home, input, { now = new Date().toISOString(),
       resolvedJobId = canonicalJob ? canonicalJob.id : adHocIdentity.jobId;
     }
 
+    const candidateKeys = new Set(canonicalJob ? jobIdentityKeys(canonicalJob) : [resolvedJobId]);
+    if (rawJobId) candidateKeys.add(rawJobId);
+    if (adHocIdentity?.jobId) candidateKeys.add(adHocIdentity.jobId);
+
     const pendingDoc = readOptionalDocument(home, 'pending');
-    if (Array.isArray(pendingDoc.pending) && pendingDoc.pending.some((item) => item && item.jobId === resolvedJobId)) {
-      throw new UserError(`cv-apply has a pending submit for ${resolvedJobId}; ask the user whether it was sent, then run apply pending confirm ${resolvedJobId} or apply pending remove ${resolvedJobId}.`);
+    const pendingList = Array.isArray(pendingDoc.pending) ? pendingDoc.pending : [];
+    const pendingMatch = pendingList.find((item) => {
+      if (!item || typeof item !== 'object') return false;
+      const itemKeys = collectAppliedKeys(jobsDoc.jobs, [item]);
+      return [...candidateKeys].some((key) => itemKeys.has(key));
+    });
+    if (pendingMatch) {
+      const pendingId = pendingMatch.jobId ?? resolvedJobId;
+      throw new UserError(`cv-apply has a pending submit for ${pendingId}; ask the user whether it was sent, then run apply pending confirm ${pendingId} or apply pending remove ${pendingId}.`);
     }
 
-    const existing = appsDoc.applications.find((entry) => entry && entry.jobId === resolvedJobId) ?? null;
+    const existing = appsDoc.applications.find((entry) => {
+      if (!entry || typeof entry !== 'object') return false;
+      const entryKeys = collectAppliedKeys(jobsDoc.jobs, [entry]);
+      return [...candidateKeys].some((key) => entryKeys.has(key));
+    }) ?? null;
 
     if (existing) {
+      const matchedJob = canonicalJob ?? (existing.jobId ? findCanonicalJob(jobsDoc.jobs, existing.jobId) : null);
       let jobsDirty = false;
-      if (canonicalJob && (canonicalJob.status !== 'applied' || canonicalJob.closedAt !== null || canonicalJob.closedReason !== null)) {
-        canonicalJob.status = 'applied';
-        canonicalJob.closedAt = null;
-        canonicalJob.closedReason = null;
+      if (matchedJob && (matchedJob.status !== 'applied' || matchedJob.closedAt !== null || matchedJob.closedReason !== null)) {
+        matchedJob.status = 'applied';
+        matchedJob.closedAt = null;
+        matchedJob.closedReason = null;
         jobsDirty = true;
       }
       if (jobsDirty) writeDocument(home, 'jobs', jobsDoc);
       return {
         outcome: 'already-recorded',
         alreadyRecorded: true,
-        jobId: resolvedJobId,
+        jobId: existing.jobId ?? resolvedJobId,
         outOfArea: Boolean(existing.outOfArea),
         warning: typeof existing.warning === 'string' ? existing.warning : null,
         application: { ...existing },
-        mcpPayload: buildMcpPayload(existing, canonicalJob),
+        mcpPayload: buildMcpPayload(existing, matchedJob),
       };
     }
 
@@ -585,7 +604,7 @@ export function recordApplication(home, input, { now = new Date().toISOString(),
 }
 
 export function addSubmittedApplication(jobsDoc, appsDoc, pending, { notes, now }) {
-  const job = jobsDoc.jobs[pending.jobId] ?? null;
+  const job = findCanonicalJob(jobsDoc.jobs ?? {}, pending.jobId);
   if (job) {
     job.status = 'applied';
     job.closedAt = null;
@@ -593,6 +612,7 @@ export function addSubmittedApplication(jobsDoc, appsDoc, pending, { notes, now 
   }
   const entry = {
     jobId: pending.jobId,
+    ...(pending.routeJobId ? { routeJobId: pending.routeJobId } : {}),
     profileId: pending.profileId ?? null,
     cvId: pending.cvId ?? null,
     title: pending.title,
