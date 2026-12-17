@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { countryCode, countryName, isRegionName, parseCountryInput, placeParts } from './countries.mjs';
 import { normalizeText } from './dedupe.mjs';
 import { applicantOf } from './settings.mjs';
-import { JOB_SOURCES } from './sources.mjs';
+import { JOB_SOURCES, findCanonicalJob, jobRoutes, selectApplyRoute, selectFormRoute, verifiedJobIds } from './sources.mjs';
 import { SCHEMA_VERSION, UserError, readDocument, updateDocument, withLock } from './store.mjs';
 
 export const SCOPES = ['never', 'region', 'currency', 'global'];
@@ -144,6 +144,66 @@ function formPath(home, jobId) {
   return join(home, FORMS_DIR, `${jobId.replace(':', '_')}.json`);
 }
 
+function formExists(home, jobId) {
+  return existsSync(formPath(home, requireJobId(jobId)));
+}
+
+function readJobsMapSafe(home) {
+  try {
+    return readDocument(home, 'jobs').jobs ?? {};
+  } catch {
+    return {};
+  }
+}
+
+function readConfigSafe(home) {
+  try {
+    return readDocument(home, 'config');
+  } catch {
+    return null;
+  }
+}
+
+function readPinnedFormId(home, canonicalId) {
+  const planPath = join(home, 'submissions', `${canonicalId.replace(':', '_')}`, 'plan.json');
+  if (!existsSync(planPath)) return null;
+  try {
+    const plan = JSON.parse(readFileSync(planPath, 'utf8'));
+    if (plan?.routePinned === true && typeof plan.route?.id === 'string' && formExists(home, plan.route.id)) {
+      return plan.route.id;
+    }
+  } catch {}
+  return null;
+}
+
+function resolveJobAndFormId(home, requestedId, { routeId = null, route = null, config = null } = {}) {
+  const jobs = readJobsMapSafe(home);
+  const job = findCanonicalJob(jobs, requestedId);
+  const canonicalId = job ? job.id : requestedId;
+  let formId = requestedId;
+  if (routeId) {
+    formId = routeId;
+  } else if (job) {
+    if (route !== null && route !== undefined && route !== '') {
+      formId = selectApplyRoute(job, { config, route }).id;
+    } else if (requestedId !== canonicalId && formExists(home, requestedId)) {
+      formId = requestedId;
+    } else {
+      const pinnedId = readPinnedFormId(home, canonicalId);
+      const applyRouteId = selectApplyRoute(job, { config })?.id;
+      const formRouteId = selectFormRoute(job)?.id;
+      const anyExisting = jobRoutes(job).find((entry) => formExists(home, entry.id))?.id ?? null;
+      if (pinnedId) formId = pinnedId;
+      else if (applyRouteId && formExists(home, applyRouteId)) formId = applyRouteId;
+      else if (formRouteId && formExists(home, formRouteId)) formId = formRouteId;
+      else if (anyExisting) formId = anyExisting;
+      else formId = canonicalId;
+    }
+  }
+  const verifiedIds = new Set(job ? verifiedJobIds(job) : [canonicalId]);
+  return { job, jobs, canonicalId, formId, verifiedIds };
+}
+
 export function saveForm(home, jobId, form) {
   const id = requireJobId(jobId);
   withLock(home, () => {
@@ -161,10 +221,11 @@ export function saveForm(home, jobId, form) {
   });
 }
 
-export function loadForm(home, jobId) {
+export function loadForm(home, jobId, { missingJobId = null } = {}) {
   const id = requireJobId(jobId);
+  const labelId = missingJobId ?? id;
   const path = formPath(home, id);
-  if (!existsSync(path)) throw new UserError(`cv-apply has not read the application form of ${id} yet; run apply questions ${id} first.`);
+  if (!existsSync(path)) throw new UserError(`cv-apply has not read the application form of ${labelId} yet; run apply questions ${labelId} first.`);
   let doc;
   try {
     doc = JSON.parse(readFileSync(path, 'utf8'));
@@ -172,7 +233,7 @@ export function loadForm(home, jobId) {
     doc = null;
   }
   if (!doc || typeof doc !== 'object' || !Array.isArray(doc.fields) || !Array.isArray(doc.standard) || !Array.isArray(doc.onScreenOnly)) {
-    throw new UserError(`The saved form of ${id} cannot be read; run apply questions ${id} again.`);
+    throw new UserError(`The saved form of ${labelId} cannot be read; run apply questions ${labelId} again.`);
   }
   return doc;
 }
@@ -314,13 +375,13 @@ function labelSimilarity(a, b) {
   return (2 * shared) / (a.size + b.size);
 }
 
-function draftCandidates({ bank, field, jobId, jobs }) {
+function draftCandidates({ bank, field, jobId, verifiedIds = new Set([jobId]), jobs }) {
   const target = labelTokens(field.label);
   const found = [];
   for (const entry of bank) {
     const similarity = entry.id === field.questionId ? 1 : labelSimilarity(target, labelTokens(entry.text));
     for (const answer of entry.answers) {
-      if (answer.jobId === jobId || !isDraftAnswer(answer)) continue;
+      if (verifiedIds.has(answer.jobId) || !isDraftAnswer(answer)) continue;
       const job = jobs[answer.jobId] ?? null;
       found.push({
         questionId: entry.id,
@@ -359,11 +420,11 @@ function optionsStillMatch(answer, field, kind) {
   return true;
 }
 
-function refusal(answer, { field, classified, jobId, region, currency }) {
+function refusal(answer, { field, classified, jobId, verifiedIds = new Set([jobId]), region, currency }) {
   if (answer.kind !== classified.kind) return 'kind-changed';
   if (!classified.scopes.includes(answer.scope)) return 'scope-changed';
   if (!optionsStillMatch(answer, field, classified.kind)) return 'options-changed';
-  if (answer.jobId === jobId || answer.scope === 'global') return null;
+  if (answer.jobId === jobId || verifiedIds.has(answer.jobId) || answer.scope === 'global') return null;
   if (answer.scope === 'region') {
     if (region === null || !answer.region) return 'region-unknown';
     return answer.region === region ? null : 'region-differs';
@@ -500,7 +561,8 @@ export function matchStandard({ standard = [], applicant = null, field, classifi
   return { state: 'saved', value, scope: found.scope, givenFor: null, source: 'manual', origin: 'standard-answer', savedAt: found.savedAt, standard: { topic: found.topic, country: found.country, currency: found.currency } };
 }
 
-export function resolveField({ bank, field, job, jobs = {}, standard = [], applicant = null }) {
+export function resolveField({ bank, field, job, jobs = {}, standard = [], applicant = null, verifiedIds = null }) {
+  const ids = verifiedIds ?? new Set(verifiedJobIds(job));
   const classified = classifyField(field);
   const question = {
     questionId: field.questionId,
@@ -520,14 +582,14 @@ export function resolveField({ bank, field, job, jobs = {}, standard = [], appli
     draftable: classified.draftable,
     block: field.block ?? null,
   };
-  const ask = (reason) => ({ ...question, answer: classified.draftable ? { state: 'ask', reason, draftCandidates: draftCandidates({ bank, field, jobId: job.id, jobs }) } : { state: 'ask', reason } });
+  const ask = (reason) => ({ ...question, answer: classified.draftable ? { state: 'ask', reason, draftCandidates: draftCandidates({ bank, field, jobId: job.id, verifiedIds: ids, jobs }) } : { state: 'ask', reason } });
   const fallback = (reason) => {
     const matched = matchStandard({ standard, applicant, field, classified, job });
     return matched ? { ...question, answer: matched } : ask(reason);
   };
   const entry = bank.find((item) => item.id === field.questionId);
   if (!entry || entry.answers.length === 0) return fallback('no-answer');
-  const context = { field, classified, jobId: job.id, region: regionKey(job.location), currency: currencyKey(field.label) };
+  const context = { field, classified, jobId: job.id, verifiedIds: ids, region: regionKey(job.location), currency: currencyKey(field.label) };
   const usable = [];
   let reason = null;
   for (const answer of entry.answers) {
@@ -536,25 +598,28 @@ export function resolveField({ bank, field, job, jobs = {}, standard = [], appli
     else if (reason === null) reason = why;
   }
   if (usable.length === 0) return fallback(reason);
-  usable.sort((a, b) => Number(b.jobId === job.id) - Number(a.jobId === job.id) || String(b.savedAt).localeCompare(String(a.savedAt)));
+  usable.sort((a, b) => Number(b.jobId === job.id) - Number(a.jobId === job.id) || Number(ids.has(b.jobId)) - Number(ids.has(a.jobId)) || String(b.savedAt).localeCompare(String(a.savedAt)));
   const chosen = usable[0];
   return { ...question, answer: { state: 'saved', value: chosen.value, scope: chosen.scope, givenFor: chosen.jobId, source: chosen.source ?? 'manual', savedAt: chosen.savedAt } };
 }
 
-export function resolveForm(home, jobId) {
+export function resolveForm(home, jobId, { routeId = null, route = null, config = null } = {}) {
   const id = requireJobId(jobId);
-  const form = loadForm(home, id);
-  const jobs = readDocument(home, 'jobs').jobs ?? {};
-  const job = jobs[id] ?? { location: null };
+  const cfg = config ?? readConfigSafe(home);
+  const { job, jobs, canonicalId, formId, verifiedIds } = resolveJobAndFormId(home, id, { routeId, route, config: cfg });
+  const form = loadForm(home, formId, { missingJobId: canonicalId });
   const questionsDoc = readDocument(home, 'questions');
   const bank = bankOf(questionsDoc);
   const standard = standardOf(questionsDoc);
-  const applicant = applicantOf(readDocument(home, 'config'));
-  const questions = form.fields.map((field) => resolveField({ bank, field, job: { ...job, id }, jobs, standard, applicant }));
+  const applicant = applicantOf(cfg ?? readDocument(home, 'config'));
+  const questions = form.fields.map((field) => resolveField({ bank, field, job: { ...(job ?? { location: null }), id: canonicalId }, jobs, standard, applicant, verifiedIds }));
   const toAsk = questions.filter((question) => question.answer.state === 'ask');
   return {
-    jobId: id,
+    jobId: canonicalId,
+    ...(formId !== canonicalId ? { routeJobId: formId } : {}),
     source: form.source ?? null,
+    ...(form.board !== undefined ? { board: form.board } : {}),
+    ...(form.region !== undefined ? { region: form.region } : {}),
     formUrl: form.formUrl ?? null,
     readFrom: form.readFrom ?? null,
     fetchedAt: form.fetchedAt ?? null,
@@ -581,14 +646,14 @@ export function answerQuestion(home, input, { now = new Date().toISOString() } =
   for (const key of Object.keys(input)) {
     if (!ANSWER_KEYS.includes(key)) throw new UserError(`${key} is not accepted; cv-apply sets the category, sensitivity and allowed reuse itself. Accepted keys: ${ANSWER_KEYS.join(', ')}.`);
   }
-  const jobId = requireJobId(input.jobId);
+  const requestedId = requireJobId(input.jobId);
   if (typeof input.questionId !== 'string' || !input.questionId) throw new UserError('questionId is required; take it from apply questions or question list --job.');
   if (input.fieldKey !== undefined && typeof input.fieldKey !== 'string') throw new UserError('fieldKey must be text.');
-  const form = loadForm(home, jobId);
+  const { job, canonicalId, formId, verifiedIds } = resolveJobAndFormId(home, requestedId, { config: readConfigSafe(home) });
+  if (!job) throw new UserError(`${requestedId} is not in jobs.json.`);
+  const form = loadForm(home, formId, { missingJobId: canonicalId });
   const field = form.fields.find((item) => item.questionId === input.questionId && (input.fieldKey === undefined || item.fieldKey === input.fieldKey));
-  if (!field) throw new UserError(`${input.questionId} is not a question on the saved form of ${jobId}; run question list --job ${jobId} to see its questions.`);
-  const job = readDocument(home, 'jobs').jobs[jobId];
-  if (!job) throw new UserError(`${jobId} is not in jobs.json.`);
+  if (!field) throw new UserError(`${input.questionId} is not a question on the saved form of ${canonicalId}; run question list --job ${canonicalId} to see its questions.`);
   const classified = classifyField(field);
   const scope = input.scope === undefined ? classified.scopes[0] : input.scope;
   if (!classified.scopes.includes(scope)) throw new UserError(`scope ${JSON.stringify(scope)} is not allowed for this question; allowed: ${classified.scopes.join(', ')}.`);
@@ -605,7 +670,7 @@ export function answerQuestion(home, input, { now = new Date().toISOString() } =
     options: field.search === true ? [] : [...field.options],
     ...(field.search === true ? { search: true } : {}),
     scope,
-    jobId,
+    jobId: canonicalId,
     region: scope === 'region' ? regionKey(job.location) : null,
     currency: scope === 'currency' ? currencyKey(field.label) : null,
     source,
@@ -614,12 +679,16 @@ export function answerQuestion(home, input, { now = new Date().toISOString() } =
     savedAt: now,
   };
   const key = reuseKey(answer);
+  const jobScopedKeys = key.startsWith('job:')
+    ? new Set([...verifiedIds].map((id) => `job:${id}`))
+    : new Set([key]);
+  const matchesReplaced = (item) => jobScopedKeys.has(reuseKey(item));
   return updateDocument(home, 'questions', (doc) => {
     const bank = bankOf(doc);
     if (source === 'ai-draft') {
       const normalized = normalizeText(value);
-      const same = bank.flatMap((item) => item.answers).find((item) => item.jobId !== jobId && isDraftAnswer(item) && normalizeText(item.value) === normalized);
-      if (same) throw new UserError(`This AI-written answer is word for word the answer saved for ${same.jobId}; rewrite it for ${jobId} before saving it.`);
+      const same = bank.flatMap((item) => item.answers).find((item) => item.jobId !== canonicalId && !verifiedIds.has(item.jobId) && isDraftAnswer(item) && normalizeText(item.value) === normalized);
+      if (same) throw new UserError(`This AI-written answer is word for word the answer saved for ${same.jobId}; rewrite it for ${canonicalId} before saving it.`);
     }
     let entry = bank.find((item) => item.id === field.questionId);
     if (!entry) {
@@ -631,9 +700,9 @@ export function answerQuestion(home, input, { now = new Date().toISOString() } =
     entry.category = classified.category;
     entry.sensitive = classified.sensitive;
     entry.updatedAt = now;
-    const linked = entry.answers.find((item) => reuseKey(item) === key && item.remote && typeof item.remote.id === 'string');
+    const linked = entry.answers.find((item) => matchesReplaced(item) && item.remote && typeof item.remote.id === 'string');
     if (linked) answer.remote = { ...linked.remote };
-    entry.answers = entry.answers.filter((item) => reuseKey(item) !== key);
+    entry.answers = entry.answers.filter((item) => !matchesReplaced(item));
     entry.answers.push(answer);
     trimAnswers(entry);
     return { questionId: entry.id, text: entry.text, category: entry.category, sensitive: entry.sensitive, saved: publicAnswer(answer), reuse: reuseNote(answer) };
@@ -659,14 +728,15 @@ export function searchOptions(home, { jobId, questionId, search }) {
   if (text.length < MIN_SEARCH || text.length > MAX_SEARCH || foldText(text).replace(/ /g, '').length < MIN_SEARCH) {
     throw new UserError(`--search must be ${MIN_SEARCH} to ${MAX_SEARCH} characters with at least ${MIN_SEARCH} letters or digits.`);
   }
-  const form = loadForm(home, id);
+  const { canonicalId, formId } = resolveJobAndFormId(home, id, { config: readConfigSafe(home) });
+  const form = loadForm(home, formId, { missingJobId: canonicalId });
   const field = form.fields.find((item) => item.questionId === questionId);
-  if (!field) throw new UserError(`${questionId} is not a question on the saved form of ${id}; run question list --job ${id} to see its questions.`);
+  if (!field) throw new UserError(`${questionId} is not a question on the saved form of ${canonicalId}; run question list --job ${canonicalId} to see its questions.`);
   const options = Array.isArray(field.options) ? field.options : [];
   if (!CHOICE_KINDS.has(field.kind) || options.length === 0) throw new UserError(`${questionId} is not a choice question, so it has no options to search.`);
   const matches = matchOptions(options, text);
   return {
-    jobId: id,
+    jobId: canonicalId,
     questionId,
     label: field.label,
     search: field.search === true,
@@ -679,20 +749,22 @@ export function searchOptions(home, { jobId, questionId, search }) {
 
 export function forgetQuestion(home, questionId, { jobId = null, now = new Date().toISOString() } = {}) {
   if (typeof questionId !== 'string' || !questionId) throw new UserError('question forget needs a question id from question list.');
-  const job = jobId === null ? null : requireJobId(jobId);
+  const requestedJob = jobId === null ? null : requireJobId(jobId);
+  const resolved = requestedJob === null ? null : resolveJobAndFormId(home, requestedJob);
   return updateDocument(home, 'questions', (doc) => {
     const bank = bankOf(doc);
     const index = bank.findIndex((entry) => entry.id === questionId);
     if (index < 0) throw new UserError(`${questionId} is not in the question bank; run question list to see saved questions.`);
     const entry = bank[index];
-    if (job === null) {
+    if (requestedJob === null) {
       bank.splice(index, 1);
       tombstoneLinked(doc, entry.id, entry.answers, now);
       return { questionId, answersRemoved: entry.answers.length, questionRemoved: true };
     }
-    const removed = entry.answers.filter((answer) => answer.jobId === job);
-    if (removed.length === 0) throw new UserError(`${questionId} has no answer given for ${job}.`);
-    entry.answers = entry.answers.filter((answer) => answer.jobId !== job);
+    const { canonicalId, verifiedIds } = resolved;
+    const removed = entry.answers.filter((answer) => verifiedIds.has(answer.jobId));
+    if (removed.length === 0) throw new UserError(`${questionId} has no answer given for ${canonicalId}.`);
+    entry.answers = entry.answers.filter((answer) => !verifiedIds.has(answer.jobId));
     tombstoneLinked(doc, entry.id, removed, now);
     const questionRemoved = entry.answers.length === 0;
     if (questionRemoved) bank.splice(index, 1);

@@ -213,7 +213,7 @@ test('addManualJob keys ATS job links by provider id and fills the board when a 
   assert.equal(viaBoard.id, 'greenhouse:8172510');
   const stored = readDocument(home, 'jobs').jobs['greenhouse:8172510'];
   assert.equal(stored.board, 'fabrikam');
-  assert.equal(stored.url, 'https://careers.fabrikam.example/jobs?gh_jid=8172510');
+  assert.equal(stored.url, 'https://job-boards.greenhouse.io/fabrikam/jobs/8172510');
 
   const lever = addManualJob(home, { title: 'iOS Engineer', company: 'Tailspin', url: 'https://jobs.lever.co/tailspin/AD208490-4052-4F91-A57E-433F2D1E484B/apply' }, { now: NOW });
   assert.equal(lever.outcome, 'new');

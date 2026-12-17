@@ -6,16 +6,15 @@ import { APPLY_SOURCES, SUBMITTED_MODES, allowance, localDateOf, noteSubmit, not
 import { UNATTENDED_MATCH_PERCENT, cvDecisionGate, resolveCvDecision, unattendedMatchIssue } from './cv-match.mjs';
 export { UNATTENDED_MATCH_PERCENT };
 import { createDuplicateIndex, normalizeText } from './dedupe.mjs';
-import { LEGACY_EU_GREENHOUSE } from './forms.mjs';
-import { jobKey } from './jobs.mjs';
+import { formTarget, LEGACY_EU_GREENHOUSE } from './forms.mjs';
 import { LINKEDIN_MAX_PDF_BYTES } from './linkedin-apply.mjs';
 import { employerFileName, readLocalCv } from './local-cv.mjs';
 import { findSampleContentInPdf, readGeneratedPdf, readOwnPdf } from './pdf.mjs';
-import { mentionsSensitive, requireJobId, resolveForm } from './questions.mjs';
+import { loadForm, mentionsSensitive, requireJobId, resolveForm } from './questions.mjs';
 import { MAX_REVIEW_SHOTS, listReviewShots } from './review-shots.mjs';
 import { sampleContentReason } from './sample-content.mjs';
 import { applicantOf, applySettings, companyKey, isLocalCvId, listApplySources } from './settings.mjs';
-import { SOURCES, greenhouseRegionOfUrl, identifyJobUrl } from './sources.mjs';
+import { SOURCES, collectAppliedKeys, findCanonicalJob, greenhouseRegionOfUrl, identifyJobUrl, jobIdentityKeys, publicRoute, selectApplyRoute, verifiedJobIds } from './sources.mjs';
 import { assertNoOpenBrowserApply } from './browser-apply.mjs';
 import { SCHEMA_VERSION, UserError, assertNoApplyLock, readApplyLock, readDocument, readOptionalDocument, releaseApplyLock, withLock, writeDocument } from './store.mjs';
 
@@ -77,27 +76,34 @@ export function writePrivateJson(path, value) {
 
 function findJob(jobsDoc, jobId) {
   const jobs = jobsDoc && jobsDoc.jobs && typeof jobsDoc.jobs === 'object' && !Array.isArray(jobsDoc.jobs) ? jobsDoc.jobs : {};
-  const job = Object.hasOwn(jobs, jobId) ? jobs[jobId] : createDuplicateIndex(jobs).alternateOf(jobId);
+  const job = findCanonicalJob(jobs, jobId);
   if (!job) throw new UserError(`${jobId} is not in jobs.json; run job list to find the job id.`);
   return job;
 }
 
-export function identityKeys(job) {
-  const keys = new Set();
-  if (!job || typeof job !== 'object') return [];
-  if (typeof job.id === 'string' && job.id) keys.add(job.id);
-  if (Array.isArray(job.alternates)) {
-    for (const alternate of job.alternates) {
-      if (alternate && typeof alternate.id === 'string' && alternate.id) keys.add(alternate.id);
-    }
+function canonicalIdOf(home, jobId) {
+  try {
+    const jobs = readDocument(home, 'jobs').jobs ?? {};
+    return findCanonicalJob(jobs, jobId)?.id ?? jobId;
+  } catch {
+    return jobId;
   }
-  if (typeof job.applyUrl === 'string' && job.applyUrl) {
+}
+
+function isGreenhouseFormUnsupported(home) {
+  return (route) => {
+    if (!route || route.source !== 'greenhouse') return false;
     try {
-      const found = identifyJobUrl(job.applyUrl);
-      if (ATS_SOURCES.includes(found.source)) keys.add(jobKey(found.source, found.sourceId));
-    } catch {}
-  }
-  return [...keys];
+      const form = loadForm(home, route.id);
+      return Boolean(form?.page && typeof form.page === 'object' && form.page.region === null);
+    } catch {
+      return false;
+    }
+  };
+}
+
+export function identityKeys(job) {
+  return jobIdentityKeys(job);
 }
 
 function takenKeys(jobsDoc, appsDoc, pendingDoc) {
@@ -106,16 +112,7 @@ function takenKeys(jobsDoc, appsDoc, pendingDoc) {
   const record = (entries, kind) => {
     for (const entry of Array.isArray(entries) ? entries : []) {
       if (!entry || typeof entry.jobId !== 'string') continue;
-      const keys = new Set([entry.jobId]);
-      if (Array.isArray(entry.identityKeys)) {
-        for (const key of entry.identityKeys) {
-          if (typeof key === 'string' && key) keys.add(key);
-        }
-      }
-      if (Object.hasOwn(jobs, entry.jobId)) {
-        for (const key of identityKeys(jobs[entry.jobId])) keys.add(key);
-      }
-      for (const key of keys) {
+      for (const key of collectAppliedKeys(jobs, [entry])) {
         if (!taken.has(key)) taken.set(key, { jobId: entry.jobId, kind });
       }
     }
@@ -365,7 +362,7 @@ function questionFields(resolved, applicant) {
   return { fields, missing };
 }
 
-function greenhousePageReason(job, page) {
+function greenhousePageReason(job, route, page) {
   if (!page || typeof page !== 'object') {
     return `The saved form of ${job.id} was read before cv-apply checked which Greenhouse job board serves this job; read it again with apply questions ${job.id}.`;
   }
@@ -380,25 +377,25 @@ function greenhousePageReason(job, page) {
       ? `Greenhouse sends applicants for ${job.id} to the company's own careers site (${host}), where cv-apply does not fill forms; apply to this job on that page.`
       : `Greenhouse did not say where the job page of ${job.id} is, so cv-apply does not fill its form; apply to this job on its own page.`;
   }
-  if (page.region !== (greenhouseRegionOfUrl(job.url) ?? 'us')) {
+  if (page.region !== (greenhouseRegionOfUrl(route.url) ?? 'us')) {
     return `The saved form of ${job.id} belongs to another Greenhouse job board than the job's saved link; read it again with apply questions ${job.id}.`;
   }
   return null;
 }
 
-function buildFields({ home, job, applicant, pdf }) {
-  if (job.source === 'linkedin') {
+function buildFields({ home, job, route, applicant, pdf }) {
+  if (route.source === 'linkedin') {
     const standard = [
       { section: 'standard', fieldKey: 'resume', label: 'Resume', kind: 'file', required: true, value: pdf ? pdf.name : null, origin: 'cv-pdf' },
       { section: 'standard', fieldKey: 'linkedin-email', label: 'Email address', kind: 'single-choice', required: true, value: applicant ? applicant.email : null, origin: 'applicant' },
       { section: 'standard', fieldKey: 'linkedin-phone', label: 'Mobile phone number', kind: 'text', required: false, value: applicant ? applicant.phone ?? null : null, origin: 'applicant' },
     ];
-    const formGate = job.easyApply === true || (job.easyApply === null && job.origin === 'manual')
+    const formGate = route.easyApply === true || (route.easyApply === null && route.origin === 'manual')
       ? { gate: 'form', ok: true, reason: null }
       : { gate: 'form', ok: false, reason: 'cv-apply applies on LinkedIn only to Easy Apply jobs; this job has no Easy Apply button saved from its job page.' };
     let resolved = null;
     try {
-      resolved = resolveForm(home, job.id);
+      resolved = resolveForm(home, job.id, { routeId: route.id });
     } catch (err) {
       if (!(err instanceof UserError)) throw err;
     }
@@ -421,8 +418,8 @@ function buildFields({ home, job, applicant, pdf }) {
     };
   }
 
-  const legacyEuGreenhouse = job.source === 'greenhouse' && String(job.sourceId).startsWith('eu-');
-  const parsedSource = job.source === 'lever' || job.source === 'ashby' || (job.source === 'greenhouse' && !legacyEuGreenhouse);
+  const legacyEuGreenhouse = route.source === 'greenhouse' && String(route.sourceId).startsWith('eu-');
+  const parsedSource = route.source === 'lever' || route.source === 'ashby' || (route.source === 'greenhouse' && !legacyEuGreenhouse);
   if (!parsedSource) {
     return {
       form: {
@@ -449,7 +446,7 @@ function buildFields({ home, job, applicant, pdf }) {
 
   let resolved;
   try {
-    resolved = resolveForm(home, job.id);
+    resolved = resolveForm(home, job.id, { routeId: route.id });
   } catch (err) {
     if (!(err instanceof UserError)) throw err;
     return {
@@ -461,7 +458,7 @@ function buildFields({ home, job, applicant, pdf }) {
     };
   }
 
-  if (job.source === 'greenhouse' && resolved.standard.filter((entry) => entry.fieldKey === 'location').length > 1) {
+  if (route.source === 'greenhouse' && resolved.standard.filter((entry) => entry.fieldKey === 'location').length > 1) {
     const reason = `The saved form of ${job.id} lists the location more than once; read it again with apply questions ${job.id}.`;
     return {
       form: { known: false, reason },
@@ -472,7 +469,7 @@ function buildFields({ home, job, applicant, pdf }) {
     };
   }
 
-  if (job.source === 'greenhouse' && resolved.onScreenOnly.some((entry) => entry && !entry.fieldKey && entry.reason === OLD_DEMOGRAPHIC_REASON)) {
+  if (route.source === 'greenhouse' && resolved.onScreenOnly.some((entry) => entry && !entry.fieldKey && entry.reason === OLD_DEMOGRAPHIC_REASON)) {
     const reason = `The saved form of ${job.id} was read before cv-apply could fill its diversity questions; read it again with apply questions ${job.id}.`;
     return {
       form: { known: false, reason },
@@ -483,11 +480,32 @@ function buildFields({ home, job, applicant, pdf }) {
     };
   }
 
-  const pageReason = job.source === 'greenhouse' ? greenhousePageReason(job, resolved.page) : null;
-  if (pageReason) {
+  let destinationReason = null;
+  if (route.source === 'greenhouse') {
+    if (resolved.source !== 'greenhouse' || (typeof resolved.board === 'string' && typeof route.board === 'string' && resolved.board.toLowerCase() !== route.board.toLowerCase())) {
+      destinationReason = `The saved form of ${job.id} belongs to another Greenhouse job board than the job's saved link; read it again with apply questions ${job.id}.`;
+    } else {
+      destinationReason = greenhousePageReason(job, route, resolved.page);
+    }
+  } else {
+    let expectedUrl = null;
+    let resolvedUrl = null;
+    try {
+      expectedUrl = formTarget(route).pageUrl;
+      if (typeof resolved.formUrl === 'string') {
+        const parsed = identifyJobUrl(resolved.formUrl);
+        if (parsed.source === route.source) resolvedUrl = parsed.url;
+      }
+    } catch {}
+    if (resolved.source !== route.source || !expectedUrl || resolvedUrl !== expectedUrl) {
+      const label = SOURCES[route.source]?.label ?? route.source;
+      destinationReason = `The saved form of ${job.id} belongs to another ${label} job link than the job's saved link; read it again with apply questions ${job.id}.`;
+    }
+  }
+  if (destinationReason) {
     return {
-      form: { known: false, reason: pageReason },
-      formGate: { gate: 'form', ok: false, reason: pageReason },
+      form: { known: false, reason: destinationReason },
+      formGate: { gate: 'form', ok: false, reason: destinationReason },
       fields: [],
       missing: [],
       onScreenOnly: [],
@@ -573,7 +591,7 @@ export function assertPlanWorkTypeCurrent(plan, job) {
   }
 }
 
-export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pendingDoc, job, allowSameCompany = false, mode = 'assisted', now, timeZone, ignorePacing = false }) {
+export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pendingDoc, job, allowSameCompany = false, mode = 'assisted', now, timeZone, ignorePacing = false, route = null, preferredRouteId = null }) {
   const profiles = Array.isArray(profilesDoc?.profiles) ? profilesDoc.profiles : [];
   const profile = job.selectedProfileId ? profiles.find((item) => item && item.id === job.selectedProfileId) ?? null : null;
 
@@ -583,15 +601,22 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
   else if (job.status !== 'potential' || !job.selectedProfileId) jobReason = `Shortlist the job first with job select ${job.id} --profile <id>.`;
   else if (!profile) jobReason = `The selected search profile "${job.selectedProfileId}" is not in profiles.json.`;
 
-  const label = SOURCES[job.source]?.label ?? job.source;
+  const activeRoute = selectApplyRoute(job, {
+    config,
+    mode,
+    route,
+    preferredRouteId,
+    isRouteRejected: isGreenhouseFormUnsupported(home),
+  });
+  const label = SOURCES[activeRoute.source]?.label ?? activeRoute.source;
   const apply = applySettings(config);
-  const sourceSwitch = listApplySources(config).find((item) => item.source === job.source);
+  const sourceSwitch = listApplySources(config).find((item) => item.source === activeRoute.source);
   let sourceReason = null;
-  if (!APPLY_SOURCES.includes(job.source)) {
+  if (!APPLY_SOURCES.includes(activeRoute.source)) {
     sourceReason = `cv-apply cannot send applications for ${label} jobs.`;
   } else if (!sourceSwitch || !sourceSwitch.on) {
-    sourceReason = `Applying on ${label} is off; the user turns it on with apply on ${job.source}.`;
-  } else if (job.source === 'linkedin') {
+    sourceReason = `Applying on ${label} is off; the user turns it on with apply on ${activeRoute.source}.`;
+  } else if (activeRoute.source === 'linkedin') {
     if (apply.linkedinOff) {
       sourceReason = `LinkedIn applying was switched off after a ${apply.linkedinOff.reason} notice at ${apply.linkedinOff.at}; only the user can turn it on again with apply on linkedin --accept-risk.`;
     } else if (!apply.linkedinApplyRiskAcceptedAt) {
@@ -611,7 +636,7 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
   const pdfBytes = pdf ? (Number.isSafeInteger(pdf.bytes) ? pdf.bytes : statSync(join(home, pdf.file)).size) : 0;
   const pdfReason = !pdfResult.ok
     ? pdfResult.reason
-    : job.source === 'linkedin' && pdfBytes >= LINKEDIN_MAX_PDF_BYTES
+    : activeRoute.source === 'linkedin' && pdfBytes >= LINKEDIN_MAX_PDF_BYTES
       ? `LinkedIn takes CV files under 2 MB; this PDF is ${(pdfBytes / 1048576).toFixed(1)} MB.`
       : null;
 
@@ -671,7 +696,7 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
     }
   }
 
-  const formBundle = buildFields({ home, job, applicant, pdf });
+  const formBundle = buildFields({ home, job, route: activeRoute, applicant, pdf });
   const requiredMissing = formBundle.missing.filter((item) => item.required);
   const questionsReason = requiredMissing.length === 0
     ? null
@@ -680,20 +705,21 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
   let unattendedReason = null;
   if (mode === 'auto') {
     const hold = heldEntry(pendingDoc, keys);
+    const verifiedIds = new Set(verifiedJobIds(job));
     const unknownBlocks = (Array.isArray(formBundle.onScreenOnly) ? formBundle.onScreenOnly : []).filter((entry) => !entry || !entry.fieldKey);
     const cvAutoIssue = unattendedMatchIssue(resolvedCv.decision, UNATTENDED_MATCH_PERCENT);
     const aiDrafts = (Array.isArray(formBundle.fields) ? formBundle.fields : []).filter((field) => field.origin === 'ai-draft');
-    const unsafeDrafts = aiDrafts.filter((field) => field.draftable !== true || field.scope !== 'never' || field.givenFor !== job.id || mentionsSensitive(field.description ?? ''));
+    const unsafeDrafts = aiDrafts.filter((field) => field.draftable !== true || field.scope !== 'never' || (field.givenFor !== job.id && !verifiedIds.has(field.givenFor)) || mentionsSensitive(field.description ?? ''));
     const draftLabels = (list) => list.map((field) => field.label).join(', ').slice(0, 300);
     const declined = (Array.isArray(formBundle.fields) ? formBundle.fields : []).filter((field) => field.origin === 'eeo-decline');
     if (!apply.unattended) {
       unattendedReason = 'Unattended sending is off; the user turns it on with apply unattended on --accept-risk.';
-    } else if (job.source === 'ashby') {
+    } else if (activeRoute.source === 'ashby') {
       unattendedReason = 'cv-apply sends Ashby applications only after the user types send.';
-    } else if (job.source === 'greenhouse' && greenhouseRegionOfUrl(job.url) === 'eu') {
+    } else if (activeRoute.source === 'greenhouse' && (activeRoute.region ?? greenhouseRegionOfUrl(activeRoute.url)) === 'eu') {
       unattendedReason = "cv-apply sends applications on Greenhouse's EU job boards only after the user types send.";
     } else if (formBundle.form.known !== true) {
-      unattendedReason = job.source === 'linkedin'
+      unattendedReason = activeRoute.source === 'linkedin'
         ? `cv-apply sends a LinkedIn job unattended only after apply fill read its Easy Apply questions; with the user, run apply prepare ${job.id} and apply fill ${job.id}, then answer the questions it saved.`
         : 'cv-apply sends unattended only to Greenhouse and Lever forms it has read with apply questions.';
     } else if (unknownBlocks.length > 0) {
@@ -717,7 +743,7 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
     config,
     limits: normalizeLimits(pendingDoc?.limits),
     records: submittedRecords(appsDoc?.applications, pendingDoc?.pending),
-    source: job.source,
+    source: activeRoute.source,
     now,
     timeZone,
     ignorePacing,
@@ -742,6 +768,7 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
   return {
     gates,
     ready: gates.every((gate) => gate.ok),
+    route: activeRoute,
     profile,
     pdf,
     applicant,
@@ -755,7 +782,7 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
   };
 }
 
-export function prepareApply(home, jobId, { allowSameCompany = false, unattended = false, now = new Date().toISOString(), timeZone = systemTimeZone() } = {}) {
+export function prepareApply(home, jobId, { allowSameCompany = false, unattended = false, route = null, now = new Date().toISOString(), timeZone = systemTimeZone() } = {}) {
   const mode = unattended === true ? 'auto' : 'assisted';
   const id = requireJobId(jobId);
   return withLock(home, () => {
@@ -780,6 +807,7 @@ export function prepareApply(home, jobId, { allowSameCompany = false, unattended
       now,
       timeZone,
       ignorePacing: true,
+      route,
     });
     if (evaluation.cvDecisionRecomputed && evaluation.cvDecision) {
       job.cvDecision = evaluation.cvDecision;
@@ -790,10 +818,12 @@ export function prepareApply(home, jobId, { allowSameCompany = false, unattended
       schemaVersion: SCHEMA_VERSION,
       kind: 'apply-plan',
       jobId: job.id,
-      source: job.source,
+      source: evaluation.route.source,
       title: job.title ?? null,
       company: job.company ?? null,
-      url: job.url ?? null,
+      url: evaluation.route.url ?? job.url ?? null,
+      route: publicRoute(evaluation.route),
+      ...(route ? { routePinned: true } : {}),
       location: job.location ?? null,
       workType: job.workType ?? null,
       workTypeRevision: workTypeRevisionOf(job),
@@ -862,6 +892,8 @@ export function readyApply(home, { now = new Date().toISOString(), timeZone = sy
     const evaluation = evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pendingDoc, job, mode, now, timeZone, ignorePacing: true });
     return {
       jobId: job.id,
+      source: evaluation.route.source,
+      route: publicRoute(evaluation.route),
       title: job.title ?? null,
       company: job.company ?? null,
       workType: job.workType ?? null,
@@ -893,7 +925,7 @@ export function readyApply(home, { now = new Date().toISOString(), timeZone = sy
 }
 
 export function issueToken(home, { jobId, planSha256, screenSha256, screenshots, now = new Date().toISOString() }) {
-  const id = requireJobId(jobId);
+  const id = canonicalIdOf(home, requireJobId(jobId));
   return withLock(home, () => {
     const lock = readApplyLock(home, now);
     if (!lock || lock.jobId !== id) {
@@ -960,7 +992,7 @@ export function issueToken(home, { jobId, planSha256, screenSha256, screenshots,
 }
 
 export function beginSubmit(home, { jobId, token, planSha256, screenSha256, autoReview = null, now = new Date().toISOString(), timeZone = systemTimeZone(), random = Math.random }) {
-  const id = requireJobId(jobId);
+  const id = canonicalIdOf(home, requireJobId(jobId));
   return withLock(home, () => {
     const lock = readApplyLock(home, now);
     if (!lock || lock.jobId !== id) {
@@ -1033,6 +1065,7 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, auto
       now,
       timeZone,
       ignorePacing: false,
+      preferredRouteId: plan.route?.id ?? null,
     });
     if (evaluation.cvDecisionRecomputed && evaluation.cvDecision) {
       job.cvDecision = evaluation.cvDecision;
@@ -1044,6 +1077,9 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, auto
     }
     assertPlanWorkTypeCurrent(plan, job);
     const failures = [];
+    if (plan.source !== evaluation.route.source || (plan.url ?? null) !== (evaluation.route.url ?? null) || (plan.route?.id ?? plan.jobId) !== evaluation.route.id) {
+      failures.push('The application route changed since the apply plan was prepared; run apply prepare again.');
+    }
     if (
       evaluation.cvDecision &&
       (!plan.cvDecision ||
@@ -1076,10 +1112,13 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, auto
 
     const record = {
       jobId: job.id,
-      source: job.source,
+      source: evaluation.route.source,
       title: job.title ?? plan.title,
       company: job.company ?? plan.company,
-      url: job.url ?? null,
+      url: evaluation.route.url ?? job.url ?? null,
+      ...(evaluation.route.id !== job.id ? { routeJobId: evaluation.route.id } : {}),
+      ...(evaluation.route.board ? { board: evaluation.route.board } : {}),
+      ...(evaluation.route.region ? { region: evaluation.route.region } : {}),
       location: job.location ?? null,
       workType: job.workType ?? null,
       cvTitle: evaluation.profile.cvTitle ?? null,
@@ -1090,7 +1129,7 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, auto
       submittedAt: now,
       localDate: localDateOf(now, timeZone),
       utcDate: utcDateOf(now),
-      identityKeys: Array.isArray(plan.identityKeys) ? [...plan.identityKeys] : identityKeys(job),
+      identityKeys: identityKeys(job),
       planSha256,
       screenSha256,
       aiAnswers: (Array.isArray(plan.fields) ? plan.fields : []).filter((field) => field && field.origin === 'ai-draft').length,
@@ -1100,33 +1139,43 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, auto
     if (review) writePrivateJson(join(submissionDir(home, job.id), AUTO_REVIEW_FILE), record.autoReview);
     pendingDoc.pending.push(record);
     const limits = normalizeLimits(pendingDoc.limits);
-    noteSubmit(limits, job.source, now, random);
+    noteSubmit(limits, evaluation.route.source, now, random);
     pendingDoc.limits = limits;
     writeDocument(home, 'pending', pendingDoc);
     return record;
   });
 }
 
+function pendingMatchesId(item, canonicalId, rawId) {
+  if (!item || typeof item !== 'object') return false;
+  return item.jobId === canonicalId || item.routeJobId === rawId || (Array.isArray(item.identityKeys) && item.identityKeys.includes(rawId));
+}
+
 export function completeSubmit(home, { jobId, confirmationText = null, confirmedBy = 'screen', now = new Date().toISOString(), timeZone = systemTimeZone() }) {
-  const id = requireJobId(jobId);
+  const rawId = requireJobId(jobId);
+  const id = canonicalIdOf(home, rawId);
   return withLock(home, () => {
     const pendingDoc = readOptionalDocument(home, 'pending');
     if (!Array.isArray(pendingDoc.pending)) pendingDoc.pending = [];
-    const index = pendingDoc.pending.findIndex((item) => item && item.jobId === id);
-    if (index < 0) throw new UserError(`No pending submit found for ${id}.`);
+    const index = pendingDoc.pending.findIndex((item) => pendingMatchesId(item, id, rawId));
+    if (index < 0) throw new UserError(`No pending submit found for ${rawId}.`);
     const pending = pendingDoc.pending[index];
+    const canonicalId = pending.jobId;
     const jobsDoc = readDocument(home, 'jobs');
     const appsDoc = readDocument(home, 'applications');
-    const existing = Array.isArray(appsDoc.applications) ? appsDoc.applications.find((entry) => entry && entry.jobId === id) ?? null : null;
+    const pendingKeys = collectAppliedKeys(jobsDoc.jobs, [pending]);
+    const existing = Array.isArray(appsDoc.applications)
+      ? appsDoc.applications.find((entry) => entry && [...collectAppliedKeys(jobsDoc.jobs, [entry])].some((key) => pendingKeys.has(key))) ?? null
+      : null;
     if (existing) {
       pendingDoc.pending.splice(index, 1);
-      if (readApplyLock(home, now)?.jobId === id) releaseApplyLock(home, id, now);
+      if (readApplyLock(home, now)?.jobId === canonicalId) releaseApplyLock(home, canonicalId, now);
       writeDocument(home, 'pending', pendingDoc);
       return { outcome: 'already-recorded', application: existing };
     }
 
-    const dir = submissionDir(home, id);
-    const folder = submissionFolder(id);
+    const dir = submissionDir(home, canonicalId);
+    const folder = submissionFolder(canonicalId);
     if (typeof confirmationText === 'string') {
       const cleaned = confirmationText
         .replace(/\r\n?/g, '\n')
@@ -1157,12 +1206,12 @@ export function completeSubmit(home, { jobId, confirmationText = null, confirmed
       : `Submitted by cv-apply on ${pending.localDate}, ${how}${ai}.`;
     const { entry, mcpPayload } = addSubmittedApplication(jobsDoc, appsDoc, { ...pending, evidence }, { notes, now });
     pendingDoc.pending.splice(index, 1);
-    const doneKeys = new Set([id, ...(Array.isArray(pending.identityKeys) ? pending.identityKeys : [])]);
+    const doneKeys = new Set([canonicalId, rawId, ...(pending.routeJobId ? [pending.routeJobId] : []), ...(Array.isArray(pending.identityKeys) ? pending.identityKeys : [])]);
     pendingDoc.holds = holdList(pendingDoc).filter((hold) => !holdKeys(hold).some((key) => doneKeys.has(key)));
     const limits = normalizeLimits(pendingDoc.limits);
     noteSuccess(limits, pending.source);
     pendingDoc.limits = limits;
-    if (readApplyLock(home, now)?.jobId === id) releaseApplyLock(home, id, now);
+    if (readApplyLock(home, now)?.jobId === canonicalId) releaseApplyLock(home, canonicalId, now);
     pruneSubmissions({ home, appsDoc, pendingDoc, now });
     writeDocument(home, 'jobs', jobsDoc);
     writeDocument(home, 'applications', appsDoc);
@@ -1171,15 +1220,29 @@ export function completeSubmit(home, { jobId, confirmationText = null, confirmed
   });
 }
 
-export function recordApplyStop(home, { jobId, kind, now = new Date().toISOString(), timeZone = systemTimeZone() }) {
-  const id = requireJobId(jobId);
+export function recordApplyStop(home, { jobId, kind, source = null, now = new Date().toISOString(), timeZone = systemTimeZone() }) {
+  const rawId = requireJobId(jobId);
+  const id = canonicalIdOf(home, rawId);
   return withLock(home, () => {
     const config = readDocument(home, 'config');
     const pendingDoc = readOptionalDocument(home, 'pending');
-    const pending = (Array.isArray(pendingDoc.pending) ? pendingDoc.pending : []).find((item) => item && item.jobId === id) ?? null;
-    const source = pending ? pending.source : findJob(readDocument(home, 'jobs'), id).source;
+    const pending = (Array.isArray(pendingDoc.pending) ? pendingDoc.pending : []).find((item) => pendingMatchesId(item, id, rawId)) ?? null;
+    let stopSource = typeof source === 'string' && source ? source : pending?.source ?? null;
+    if (!stopSource) {
+      const planPath = join(submissionDir(home, id), 'plan.json');
+      if (existsSync(planPath)) {
+        try {
+          const plan = JSON.parse(readFileSync(planPath, 'utf8'));
+          if (plan && plan.jobId === id && typeof plan.source === 'string' && plan.source) stopSource = plan.source;
+        } catch {}
+      }
+    }
+    if (!stopSource) {
+      const job = findJob(readDocument(home, 'jobs'), id);
+      stopSource = selectApplyRoute(job, { config }).source;
+    }
     const limits = normalizeLimits(pendingDoc.limits);
-    const result = recordStop(limits, applySettings(config), { source, kind, now, timeZone });
+    const result = recordStop(limits, applySettings(config), { source: stopSource, kind, now, timeZone });
     pendingDoc.limits = limits;
     writeDocument(home, 'pending', pendingDoc);
     if (result.effects.includes('linkedin-switched-off')) writeDocument(home, 'config', config);
@@ -1188,25 +1251,29 @@ export function recordApplyStop(home, { jobId, kind, now = new Date().toISOStrin
 }
 
 export function addHold(home, { jobId, kind, reason, now = new Date().toISOString() }) {
-  const id = requireJobId(jobId);
+  const rawId = requireJobId(jobId);
   return withLock(home, () => {
     const pendingDoc = readOptionalDocument(home, 'pending');
     const jobs = readDocument(home, 'jobs').jobs ?? {};
-    const keys = Object.hasOwn(jobs, id) ? identityKeys(jobs[id]) : [id];
+    const job = findCanonicalJob(jobs, rawId);
+    const id = job ? job.id : rawId;
+    const keys = job ? identityKeys(job) : [id];
+    const keySet = new Set(keys);
     const entry = { jobId: id, identityKeys: keys, kind: String(kind ?? 'stop').slice(0, 40), reason: String(reason ?? '').slice(0, 300), at: now };
-    pendingDoc.holds = [...holdList(pendingDoc).filter((hold) => hold.jobId !== id), entry];
+    pendingDoc.holds = [...holdList(pendingDoc).filter((hold) => hold.jobId !== id && !holdKeys(hold).some((key) => keySet.has(key))), entry];
     writeDocument(home, 'pending', pendingDoc);
     return entry;
   });
 }
 
 export function releaseHold(home, jobId) {
-  const id = requireJobId(jobId);
+  const rawId = requireJobId(jobId);
+  const id = canonicalIdOf(home, rawId);
   return withLock(home, () => {
     const pendingDoc = readOptionalDocument(home, 'pending');
     const before = holdList(pendingDoc);
-    const holds = before.filter((hold) => hold.jobId !== id);
-    if (holds.length === before.length) throw new UserError(`cv-apply holds no stopped unattended application for ${id}.`);
+    const holds = before.filter((hold) => hold.jobId !== id && !holdKeys(hold).includes(rawId));
+    if (holds.length === before.length) throw new UserError(`cv-apply holds no stopped unattended application for ${rawId}.`);
     pendingDoc.holds = holds;
     writeDocument(home, 'pending', pendingDoc);
     return { jobId: id, released: true };
@@ -1214,7 +1281,7 @@ export function releaseHold(home, jobId) {
 }
 
 export function abortApply(home, jobId, { now = new Date().toISOString() } = {}) {
-  const id = requireJobId(jobId);
+  const id = canonicalIdOf(home, requireJobId(jobId));
   return withLock(home, () => {
     const released = releaseApplyLock(home, id, now);
     const pendingDoc = readOptionalDocument(home, 'pending');
@@ -1248,21 +1315,23 @@ export function listPending(home) {
 }
 
 export function removePending(home, jobId, { now = new Date().toISOString() } = {}) {
-  const id = requireJobId(jobId);
+  const rawId = requireJobId(jobId);
+  const id = canonicalIdOf(home, rawId);
   return withLock(home, () => {
     const pendingDoc = readOptionalDocument(home, 'pending');
     if (!Array.isArray(pendingDoc.pending)) pendingDoc.pending = [];
-    const index = pendingDoc.pending.findIndex((item) => item && item.jobId === id);
-    if (index < 0) throw new UserError(`No pending submit found for ${id}.`);
+    const index = pendingDoc.pending.findIndex((item) => pendingMatchesId(item, id, rawId));
+    if (index < 0) throw new UserError(`No pending submit found for ${rawId}.`);
+    const removedId = pendingDoc.pending[index].jobId;
     pendingDoc.pending.splice(index, 1);
-    if (readApplyLock(home, now)?.jobId === id) releaseApplyLock(home, id, now);
+    if (readApplyLock(home, now)?.jobId === removedId) releaseApplyLock(home, removedId, now);
     writeDocument(home, 'pending', pendingDoc);
-    return { jobId: id, removed: true };
+    return { jobId: removedId, removed: true };
   });
 }
 
 export function forgetSubmission(home, jobId, { now = new Date().toISOString() } = {}) {
-  const id = requireJobId(jobId);
+  const id = canonicalIdOf(home, requireJobId(jobId));
   return withLock(home, () => {
     if (readApplyLock(home, now)?.jobId === id) {
       throw new UserError(`An application for ${id} is in progress; run apply abort ${id} first.`);

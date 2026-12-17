@@ -44,6 +44,7 @@ import {
 } from './linkedin-apply.mjs';
 import { loadForm, requireJobId, resolveForm, saveForm } from './questions.mjs';
 import { listReviewShots } from './review-shots.mjs';
+import { findCanonicalJob, jobRoutes, selectApplyRoute, selectFormRoute } from './sources.mjs';
 import { UserError, acquireApplyLock, browserSessions, readApplyLock, readDocument, readOptionalDocument, releaseApplyLock, withLock, writeDocument } from './store.mjs';
 
 const DEFAULT_LIMITS = {
@@ -79,7 +80,54 @@ function resumeField(plan) {
   return (Array.isArray(plan?.fields) ? plan.fields : []).find((field) => field.kind === 'file' && (field.origin === 'cv-pdf' || firstKey(field.fieldKey) === 'resume')) ?? null;
 }
 
-function loadContext(home, id, { now, timeZone, requireLock, checkPacing = false }) {
+function resolveCanonical(home, jobId) {
+  const jobs = readDocument(home, 'jobs').jobs ?? {};
+  const job = findCanonicalJob(jobs, jobId);
+  return { id: job ? job.id : jobId, job };
+}
+
+function readPlanSafe(home, id) {
+  const planPath = join(submissionDir(home, id), 'plan.json');
+  if (!existsSync(planPath)) return null;
+  try {
+    const plan = JSON.parse(readFileSync(planPath, 'utf8'));
+    return plan && typeof plan === 'object' ? plan : null;
+  } catch {
+    return null;
+  }
+}
+
+function findMatchingPending(pendingDoc, canonicalId, requestedId) {
+  const list = Array.isArray(pendingDoc?.pending) ? pendingDoc.pending : [];
+  return list.find((item) => item && (
+    item.jobId === canonicalId ||
+    item.routeJobId === requestedId ||
+    (Array.isArray(item.identityKeys) && item.identityKeys.includes(requestedId))
+  )) ?? null;
+}
+
+function routeFromPending(pending, job) {
+  const routeId = pending.routeJobId ?? pending.jobId;
+  const matchingRoute = job ? jobRoutes(job).find((entry) => entry.id === routeId) : null;
+  const colon = typeof routeId === 'string' ? routeId.indexOf(':') : -1;
+  const sourceId = colon > 0 ? routeId.slice(colon + 1) : '';
+  return {
+    id: routeId,
+    source: pending.source,
+    sourceId,
+    url: pending.url ?? null,
+    board: pending.board ?? matchingRoute?.board ?? null,
+    region: pending.region ?? matchingRoute?.region ?? null,
+  };
+}
+
+function loadContext(home, requestedId, { now, timeZone, requireLock, checkPacing = false }) {
+  const jobsDoc = readDocument(home, 'jobs');
+  const job = findCanonicalJob(jobsDoc.jobs ?? {}, requestedId);
+  if (!job) {
+    throw new UserError(`${requestedId} is not in jobs.json; run job list to find the job id.`);
+  }
+  const id = job.id;
   const planPath = join(submissionDir(home, id), 'plan.json');
   if (!existsSync(planPath)) {
     throw new UserError(`No apply plan found for ${id}; run apply prepare ${id} first.`);
@@ -99,13 +147,6 @@ function loadContext(home, id, { now, timeZone, requireLock, checkPacing = false
     throw new UserError(`The apply plan for ${id} is not ready; resolve its failing gates and run apply prepare again.`);
   }
 
-  const jobsDoc = readDocument(home, 'jobs');
-  const job = jobsDoc.jobs?.[id];
-  if (!job) {
-    throw new UserError(`${id} is not in jobs.json; run job list to find the job id.`);
-  }
-  const page = job.source === 'linkedin' ? linkedinPage(job) : formPage(job);
-
   const config = readDocument(home, 'config');
   const profilesDoc = readDocument(home, 'profiles');
   const appsDoc = readDocument(home, 'applications');
@@ -123,12 +164,17 @@ function loadContext(home, id, { now, timeZone, requireLock, checkPacing = false
     now,
     timeZone,
     ignorePacing: checkPacing ? false : requireLock || plan.mode !== 'auto',
+    preferredRouteId: plan.route?.id ?? null,
   });
 
   if (evaluation.cvDecisionRecomputed && evaluation.cvDecision) {
     job.cvDecision = evaluation.cvDecision;
     writeDocument(home, 'jobs', jobsDoc);
   }
+  if (plan.source !== evaluation.route.source || (plan.url ?? null) !== (evaluation.route.url ?? null) || (plan.route?.id ?? plan.jobId) !== evaluation.route.id) {
+    throw new UserError('The application route changed since the apply plan was prepared; run apply prepare again.');
+  }
+  const page = evaluation.route.source === 'linkedin' ? linkedinPage(evaluation.route) : formPage(evaluation.route);
 
   const failures = evaluation.gates.filter((gate) => !gate.ok).map((gate) => gate.reason);
   if (failures.length > 0) {
@@ -172,7 +218,7 @@ function loadContext(home, id, { now, timeZone, requireLock, checkPacing = false
 
   let form = null;
   try {
-    form = loadForm(home, id);
+    form = loadForm(home, evaluation.route.id);
   } catch {
     form = null;
   }
@@ -195,12 +241,13 @@ function loadContext(home, id, { now, timeZone, requireLock, checkPacing = false
     plan,
     planSha256,
     job,
+    route: evaluation.route,
     page,
     options,
     revealedKeys,
     lock,
     nextAllowedAt: evaluation.limits.nextAllowedAt ?? null,
-    linkedin: job.source === 'linkedin'
+    linkedin: evaluation.route.source === 'linkedin'
       ? { session: browserSessions(home).linkedin, profileDir: config.browser?.profileDir ? join(home, config.browser.profileDir) : null }
       : null,
   };
@@ -542,7 +589,7 @@ function applyField(browser, field, read, controls, ctx, snapshot, limits) {
   throw new FormStop('mismatch', `"${field.label}" has an unsupported control on screen.`);
 }
 
-function saveRevealed(home, id, browser, entries, snapshot, source) {
+function saveRevealed(home, id, browser, entries, snapshot, source, formId = id) {
   const prepared = entries.map((entry) => {
     let menu = [];
     const controls = controlsFor(snapshot, source, entry.key);
@@ -559,7 +606,7 @@ function saveRevealed(home, id, browser, entries, snapshot, source) {
 
   let form = null;
   try {
-    form = loadForm(home, id);
+    form = loadForm(home, formId);
   } catch {
     form = null;
   }
@@ -600,7 +647,7 @@ function saveRevealed(home, id, browser, entries, snapshot, source) {
   }
 
   if (added) {
-    saveForm(home, id, { ...form, fields: nextFields });
+    saveForm(home, formId, { ...form, jobId: id, ...(formId !== id ? { routeJobId: formId } : {}), fields: nextFields });
   }
   return questions;
 }
@@ -839,19 +886,19 @@ function checkFilled(home, id, browser, snapshot, ctx, { resumePending = false }
     throw new FormStop('missing', `${result.missing.map((field) => `"${field.label}"`).join(', ')} ${result.missing.length === 1 ? 'is' : 'are'} not on the form.`);
   }
   if (result.blocking.length > 0) {
-    const questions = saveRevealed(home, id, browser, result.blocking, snapshot, ctx.page.source);
+    const questions = saveRevealed(home, id, browser, result.blocking, snapshot, ctx.page.source, ctx.route?.id ?? id);
     throw new FormStop('unplanned', `The form asks ${result.blocking.length} question(s) the apply plan does not know.`, { questions });
   }
   return result;
 }
 
-function saveLinkedInQuestions(home, id, url, entries, now) {
+function saveLinkedInQuestions(home, id, url, entries, now, formId = id) {
   let form;
   try {
-    form = loadForm(home, id);
+    form = loadForm(home, formId);
   } catch (err) {
     if (!(err instanceof UserError)) throw err;
-    form = { source: 'linkedin', formUrl: url, readFrom: url, fetchedAt: now, fields: [], standard: [], onScreenOnly: [] };
+    form = { jobId: id, ...(formId !== id ? { routeJobId: formId } : {}), source: 'linkedin', formUrl: url, readFrom: url, fetchedAt: now, fields: [], standard: [], onScreenOnly: [] };
   }
   const nextFields = [...form.fields];
   const questions = [];
@@ -882,7 +929,7 @@ function saveLinkedInQuestions(home, id, url, entries, now) {
       saved,
     });
   }
-  saveForm(home, id, { ...form, fields: nextFields });
+  saveForm(home, formId, { ...form, jobId: id, ...(formId !== id ? { routeJobId: formId } : {}), fields: nextFields });
   return questions;
 }
 
@@ -927,7 +974,7 @@ function handleLinkedInStop(err, { browser, home, id, now, timeZone, mode = 'ass
   let effects = [];
   if (err.details?.record) {
     try {
-      effects = recordApplyStop(home, { jobId: id, kind: err.details.record, now, timeZone }).effects ?? [];
+      effects = recordApplyStop(home, { jobId: id, kind: err.details.record, source: 'linkedin', now, timeZone }).effects ?? [];
     } catch {
     }
   }
@@ -977,11 +1024,11 @@ function linkedInQuestionMatches(question, field) {
   return cleanText(String(question.onScreen ?? '')) === cleanText(String(field.value));
 }
 
-function linkedInQuestionsMissingAnswers(home, id, collected) {
+function linkedInQuestionsMissingAnswers(home, id, collected, formId = id) {
   if (collected.size === 0) return false;
   let resolved = null;
   try {
-    resolved = resolveForm(home, id);
+    resolved = resolveForm(home, id, { routeId: formId });
   } catch {
     return true;
   }
@@ -1154,7 +1201,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
       } else {
         const unplanned = dialog.questions.filter((question) => !planMap.has(question.key));
         if (unplanned.length > 0) {
-          const questions = saveLinkedInQuestions(home, id, ctx.page.url, unplanned, now);
+          const questions = saveLinkedInQuestions(home, id, ctx.page.url, unplanned, now, ctx.route?.id ?? id);
           throw new FormStop('unplanned', `The Easy Apply dialog asks ${unplanned.length} question(s) the apply plan does not know.`, { questions });
         }
         let wrote = false;
@@ -1216,7 +1263,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
             const field = planMap.get(question.key);
             if (!field) {
               const extra = after.questions.filter((item) => !planMap.has(item.key));
-              const questions = saveLinkedInQuestions(home, id, ctx.page.url, extra, now);
+              const questions = saveLinkedInQuestions(home, id, ctx.page.url, extra, now, ctx.route?.id ?? id);
               throw new FormStop('unplanned', `The Easy Apply dialog asks ${extra.length} question(s) the apply plan does not know.`, { questions });
             }
             if (!linkedInQuestionMatches(question, field)) {
@@ -1231,8 +1278,9 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
 
       if (dialog.final) {
         if (!known) {
-          const questions = saveLinkedInQuestions(home, id, ctx.page.url, [...collected.values()], now);
-          if (!linkedInQuestionsMissingAnswers(home, id, collected)) {
+          const formId = ctx.route?.id ?? id;
+          const questions = saveLinkedInQuestions(home, id, ctx.page.url, [...collected.values()], now, formId);
+          if (!linkedInQuestionsMissingAnswers(home, id, collected, formId)) {
             throw new FormStop('read', "cv-apply read this job's Easy Apply questions and saved them; nothing was filled, uploaded or sent.", { questions });
           }
           throw new FormStop('unplanned', `The Easy Apply dialog asks ${collected.size} question(s) the apply plan does not know.`, { questions });
@@ -1292,8 +1340,9 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
       }
       if (model.dialog.pageKey === prevPageKey) {
         if (!known && collected.size > 0) {
-          const questions = saveLinkedInQuestions(home, id, ctx.page.url, [...collected.values()], now);
-          if (linkedInQuestionsMissingAnswers(home, id, collected)) {
+          const formId = ctx.route?.id ?? id;
+          const questions = saveLinkedInQuestions(home, id, ctx.page.url, [...collected.values()], now, formId);
+          if (linkedInQuestionsMissingAnswers(home, id, collected, formId)) {
             throw new FormStop('unplanned', `The Easy Apply dialog asks ${collected.size} question(s) the apply plan does not know.`, { questions });
           }
         }
@@ -1333,8 +1382,9 @@ export function fillApply(home, jobId, options = {}) {
     random = Math.random,
   } = options;
   const limits = resolveLimits(options.limits);
-  const id = requireJobId(jobId);
-  const ctx = withLock(home, () => loadContext(home, id, { now, timeZone, requireLock: false }));
+  const requestedId = requireJobId(jobId);
+  const ctx = withLock(home, () => loadContext(home, requestedId, { now, timeZone, requireLock: false }));
+  const id = ctx.job.id;
   if (ctx.page.source === 'linkedin') {
     return fillLinkedIn(home, id, ctx, { browserFactory: linkedinBrowserFactory, limits, now, timeZone, random });
   }
@@ -1402,18 +1452,19 @@ function readUrl(raw) {
 }
 
 export async function questionsApply(home, jobId, options = {}) {
-  const { browserFactory, fetchImpl = fetch, now = new Date().toISOString() } = options;
+  const { browserFactory, fetchImpl = fetch, now = new Date().toISOString(), route = null } = options;
   const limits = resolveLimits(options.limits);
-  const id = requireJobId(jobId);
-  const job = readDocument(home, 'jobs').jobs?.[id];
+  const requestedId = requireJobId(jobId);
+  const { id, job } = resolveCanonical(home, requestedId);
   if (!job) {
-    throw new UserError(`${id} is not in jobs.json; run job list to find the job id.`);
+    throw new UserError(`${requestedId} is not in jobs.json; run job list to find the job id.`);
   }
-  if (job.source !== 'ashby') {
-    return applyQuestions(home, id, { fetchImpl, now });
+  const selected = selectFormRoute(job, requestedId, { route });
+  if (selected.source !== 'ashby') {
+    return applyQuestions(home, requestedId, { fetchImpl, now, route });
   }
 
-  const target = formTarget(job);
+  const target = formTarget(selected);
   const formUrl = new URL(target.url);
   try {
     await robotsGate(fetchImpl, ASHBY_HOSTS)(formUrl);
@@ -1424,7 +1475,7 @@ export async function questionsApply(home, jobId, options = {}) {
   if (existsSync(join(home, FORM_PROFILE_DIR))) {
     throw new UserError('A company form window from an earlier application may still be open; settle it first, or run apply abort with that job id to close it.');
   }
-  const page = formPage(job);
+  const page = formPage(selected);
 
   withLock(home, () => acquireApplyLock(home, id, now));
   let browser = null;
@@ -1437,7 +1488,17 @@ export async function questionsApply(home, jobId, options = {}) {
       throw new UserError(ready.stop.reason);
     }
     const form = parseAshbyForm(ready.snapshot);
-    saveForm(home, id, { source: 'ashby', formUrl: target.pageUrl, readFrom: readUrl(ready.snapshot.url), fetchedAt: now, ...form });
+    saveForm(home, selected.id, {
+      jobId: id,
+      ...(selected.id !== id ? { routeJobId: selected.id } : {}),
+      board: selected.board ?? null,
+      region: null,
+      source: 'ashby',
+      formUrl: target.pageUrl,
+      readFrom: readUrl(ready.snapshot.url),
+      fetchedAt: now,
+      ...form,
+    });
   } finally {
     if (browser) {
       browser.close();
@@ -1445,7 +1506,7 @@ export async function questionsApply(home, jobId, options = {}) {
     }
     withLock(home, () => releaseApplyLock(home, id, now));
   }
-  return resolveForm(home, id);
+  return resolveForm(home, id, { routeId: selected.id });
 }
 
 function screenCheck(snapshot, ctx) {
@@ -1502,12 +1563,13 @@ export function reviewApply(home, jobId, options = {}) {
     now = new Date().toISOString(),
     timeZone = systemTimeZone(),
   } = options;
-  const id = requireJobId(jobId);
-  const job = readDocument(home, 'jobs').jobs?.[id];
-  if (job && job.source === 'linkedin') {
+  const requestedId = requireJobId(jobId);
+  const { id, job } = resolveCanonical(home, requestedId);
+  const activeSource = readPlanSafe(home, id)?.source ?? (job ? selectApplyRoute(job, { config: readDocument(home, 'config') }).source : null);
+  if (activeSource === 'linkedin') {
     throw new UserError(LINKEDIN_NO_REVIEW.replaceAll('<jobId>', id));
   }
-  const ctx = withLock(home, () => loadContext(home, id, { now, timeZone, requireLock: true }));
+  const ctx = withLock(home, () => loadContext(home, requestedId, { now, timeZone, requireLock: true }));
   const browser = browserFactory({ home, page: ctx.page, pdf: ctx.plan.pdf });
 
   try {
@@ -1699,7 +1761,7 @@ function linkedinUnconfirmed(home, id, browser, outcome, { now, timeZone, mode }
   const kind = outcome.record ?? (outcome.kind === 'unclear' ? 'unusual-activity' : 'unconfirmed-submit');
   let effects = [];
   try {
-    effects = recordApplyStop(home, { jobId: id, kind, now, timeZone }).effects ?? [];
+    effects = recordApplyStop(home, { jobId: id, kind, source: 'linkedin', now, timeZone }).effects ?? [];
   } catch {
   }
   const auto = mode === 'auto';
@@ -1775,7 +1837,7 @@ function sendLinkedIn(home, id, { browserFactory, linkedinBrowserFactory, token,
 
   if (notClicked) {
     removePending(home, id, { now });
-    recordApplyStop(home, { jobId: id, kind: 'failed-submit', now, timeZone });
+    recordApplyStop(home, { jobId: id, kind: 'failed-submit', source: ctx.route.source, now, timeZone });
     return handleLinkedInStop(notClicked instanceof FormStop ? notClicked : new FormStop('refused', 'cv-apply could not reach the Submit application button.'), { browser, home, id, now, timeZone, mode });
   }
   if (outcome.kind === 'confirmed') return confirmedOutput(home, id, browser, outcome, now, 'send');
@@ -1793,12 +1855,13 @@ export function sendApply(home, jobId, options = {}) {
     random = Math.random,
   } = options;
   const limits = resolveLimits(options.limits);
-  const id = requireJobId(jobId);
-  const job = readDocument(home, 'jobs').jobs?.[id];
+  const requestedId = requireJobId(jobId);
+  const { id, job } = resolveCanonical(home, requestedId);
   if (typeof token !== 'string' || !/^[0-9a-f]{64}$/.test(token)) {
     throw new UserError('apply send needs --token <sendToken> from the latest apply fill or apply review.');
   }
-  if (job && job.source === 'linkedin') {
+  const activeSource = readPlanSafe(home, id)?.source ?? (job ? selectApplyRoute(job, { config: readDocument(home, 'config') }).source : null);
+  if (activeSource === 'linkedin') {
     return sendLinkedIn(home, id, { browserFactory, linkedinBrowserFactory, token, autoReview, now, timeZone, random, limits });
   }
 
@@ -1858,7 +1921,7 @@ export function sendApply(home, jobId, options = {}) {
 
   if (notClicked) {
     removePending(home, id, { now });
-    recordApplyStop(home, { jobId: id, kind: 'failed-submit', now, timeZone });
+    recordApplyStop(home, { jobId: id, kind: 'failed-submit', source: ctx.route.source, now, timeZone });
     return handleStop(notClicked instanceof FormStop ? notClicked : new FormStop('refused', 'cv-apply could not reach the submit button.'), { browser, home, id, now, mode });
   }
 
@@ -1868,7 +1931,7 @@ export function sendApply(home, jobId, options = {}) {
       ? (outcome.kind === 'code' ? 'verification' : 'captcha')
       : null;
   if (stopKind) {
-    recordApplyStop(home, { jobId: id, kind: stopKind, now, timeZone });
+    recordApplyStop(home, { jobId: id, kind: stopKind, source: ctx.route.source, now, timeZone });
     if (mode === 'auto') addHold(home, { jobId: id, kind: outcome.outcome, reason: outcome.reason, now });
   }
   return outcome;
@@ -1877,49 +1940,66 @@ export function sendApply(home, jobId, options = {}) {
 export function resultApply(home, jobId, options = {}) {
   const { browserFactory, now = new Date().toISOString() } = options;
   const limits = resolveLimits(options.limits);
-  const id = requireJobId(jobId);
-  const job = readDocument(home, 'jobs').jobs?.[id];
-  if (job && job.source === 'linkedin') {
-    throw new UserError(LINKEDIN_NO_RESULT.replaceAll('<jobId>', id));
-  }
-  const page = withLock(home, () => {
+  const requestedId = requireJobId(jobId);
+  const { id: canonicalId, job } = resolveCanonical(home, requestedId);
+  const { pendingId, page } = withLock(home, () => {
     const pendingDoc = readOptionalDocument(home, 'pending');
-    const pending = (Array.isArray(pendingDoc.pending) ? pendingDoc.pending : []).find((item) => item && item.jobId === id);
+    const pending = findMatchingPending(pendingDoc, canonicalId, requestedId);
     if (!pending) {
-      throw new UserError(`No submitted application for ${id} is waiting for a result; apply result only reads the window after apply send.`);
+      const activeSource = readPlanSafe(home, canonicalId)?.source ?? (job ? selectApplyRoute(job, { config: readDocument(home, 'config') }).source : null);
+      if (activeSource === 'linkedin') {
+        throw new UserError(LINKEDIN_NO_RESULT.replaceAll('<jobId>', canonicalId));
+      }
+      throw new UserError(`No submitted application for ${requestedId} is waiting for a result; apply result only reads the window after apply send.`);
+    }
+    if (pending.source === 'linkedin') {
+      throw new UserError(LINKEDIN_NO_RESULT.replaceAll('<jobId>', pending.jobId));
     }
     const lock = readApplyLock(home, now);
-    if (lock && lock.jobId !== id) {
+    if (lock && lock.jobId !== pending.jobId) {
       throw new UserError(`An application for ${lock.jobId} is in progress; finish it or run apply abort ${lock.jobId} first.`);
     }
-    if (!lock) acquireApplyLock(home, id, now);
-    const job = readDocument(home, 'jobs').jobs?.[id];
-    if (!job) throw new UserError(`${id} is not in jobs.json; run job list to find the job id.`);
-    return formPage(job);
+    if (!lock) acquireApplyLock(home, pending.jobId, now);
+    return { pendingId: pending.jobId, page: formPage(routeFromPending(pending, job)) };
   });
   if (!existsSync(join(home, FORM_PROFILE_DIR))) {
-    return unconfirmedOutput(id, { kind: 'no-window', reason: 'The form window is closed, so cv-apply cannot read the result.', text: '' }, 'result');
+    return unconfirmedOutput(pendingId, { kind: 'no-window', reason: 'The form window is closed, so cv-apply cannot read the result.', text: '' }, 'result');
   }
   const browser = browserFactory({ home, page, pdf: null, afterSubmit: true });
   try {
-    return awaitOutcome(home, id, browser, page, { now, budgetMs: limits.resultMs, limits, step: 'result' });
+    return awaitOutcome(home, pendingId, browser, page, { now, budgetMs: limits.resultMs, limits, step: 'result' });
   } catch {
-    return unconfirmedOutput(id, { kind: 'error', reason: 'cv-apply could not read the window.', text: '' }, 'result');
+    return unconfirmedOutput(pendingId, { kind: 'error', reason: 'cv-apply could not read the window.', text: '' }, 'result');
   }
 }
 
 export function closeApplyWindow(home, jobId, { browserFactory, linkedinBrowserFactory, lockHeld = false }) {
-  const id = requireJobId(jobId);
-  const job = readDocument(home, 'jobs').jobs?.[id];
-  if (job && job.source === 'linkedin') {
+  const requestedId = requireJobId(jobId);
+  const { id, job } = resolveCanonical(home, requestedId);
+  const pendingDoc = readOptionalDocument(home, 'pending');
+  const pending = findMatchingPending(pendingDoc, id, requestedId);
+  const plan = readPlanSafe(home, id);
+  let activeSource = null;
+  let activeRoute = null;
+  if (pending) {
+    activeSource = pending.source;
+    activeRoute = routeFromPending(pending, job);
+  } else if (plan?.source) {
+    activeSource = plan.source;
+    const matched = plan.route?.id && job ? jobRoutes(job).find((entry) => entry.id === plan.route.id) ?? null : null;
+    activeRoute = matched ?? plan.route ?? (job ? selectApplyRoute(job, { config: readDocument(home, 'config') }) : null);
+  } else if (job) {
+    activeRoute = selectApplyRoute(job, { config: readDocument(home, 'config') });
+    activeSource = activeRoute?.source ?? null;
+  }
+  if (activeSource === 'linkedin') {
     if (!lockHeld) return false;
-    const pendingDoc = readOptionalDocument(home, 'pending');
-    const submitted = (Array.isArray(pendingDoc.pending) ? pendingDoc.pending : []).some((item) => item && item.jobId === id);
+    const submitted = Boolean(pending);
     try {
       const config = readDocument(home, 'config');
       const browser = linkedinBrowserFactory({
         home,
-        page: linkedinPage(job),
+        page: linkedinPage(activeRoute ?? job),
         pdf: null,
         session: browserSessions(home).linkedin,
         profileDir: config.browser?.profileDir ? join(home, config.browser.profileDir) : null,
