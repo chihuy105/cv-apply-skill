@@ -349,6 +349,66 @@ test('ingestChromeRun rejects a changed plan and a read pasted against the wrong
   assert.deepEqual(runFiles(home), []);
 });
 
+test('ingestChromeDetails threads run.startedAt for same-run conflicts, later resolutions, stale protection and applied guard', async (t) => {
+  // 1. Separate process later clock still detects same-run conflict against run.startedAt
+  const { home, runId } = await chromeRun(t);
+  const plan = planChromeDetails({ home, runId, clock: FIXED });
+  const ids = plan.targets.map(idOf);
+  const laterClock = () => new Date('2026-12-03T12:00:00.000Z');
+  const onsitePage = jobPageHtml(ids[0], jobFixture.replace('<span>Remote</span>', '<span>On-site</span>'));
+  const appliedPage = jobPageHtml(ids[1], jobFixture.replace('<span>Remote</span>', '<span>Hybrid</span>'));
+  updateDocument(home, 'applications', (doc) => {
+    doc.applications.push({ jobId: `linkedin:${ids[1]}`, appliedDate: '2026-12-03', status: 'applied' });
+  });
+  await ingestChromeDetails({
+    home,
+    runId,
+    input: jobPages(plan, [jobRead(ids[0], { html: onsitePage }), jobRead(ids[1], { html: appliedPage }), jobRead(ids[2])]),
+    clock: laterClock,
+  });
+  const jobs1 = readDocument(home, 'jobs').jobs;
+  assert.equal(jobs1[`linkedin:${ids[0]}`].workType, null);
+  assert.equal(jobs1[`linkedin:${ids[0]}`].workTypeConflict, true);
+  // Applied job recorded after search ingest is skipped by detail ingest
+  assert.equal(jobs1[`linkedin:${ids[1]}`].workType, 'remote');
+  assert.equal(jobs1[`linkedin:${ids[1]}`].workTypeConflict, undefined);
+  // Consistent remote detail preserves remote
+  assert.equal(jobs1[`linkedin:${ids[2]}`].workType, 'remote');
+  assert.equal(jobs1[`linkedin:${ids[2]}`].workTypeConflict, undefined);
+
+  // 2. Later run with unspecified card resolves prior conflict using detail badge; stale older detail does not override newer data
+  const run2Clock = () => new Date('2026-12-04T08:00:00.000Z');
+  const searchPlan2 = planChromeRun({ home, pages: '1' });
+  updateDocument(home, 'jobs', (doc) => {
+    delete doc.jobs[`linkedin:${ids[0]}`].descriptionFile;
+  });
+  const card0Unspecified = card(ids[0], 'Flutter Engineer 0', 'Acme', 'Canada');
+  const card2Hybrid = card(ids[2], 'Flutter Engineer 2', 'Acme', 'Canada (Hybrid)');
+  const ingest2 = await ingestChromeRun({
+    home,
+    pages: '1',
+    clock: run2Clock,
+    input: {
+      planId: searchPlan2.planId,
+      session: entry(feedRead()),
+      pages: searchPlan2.targets.map((target) => ({ n: target.n, ...entry(searchRead(target.url, [card0Unspecified, card2Hybrid])) })),
+    },
+  });
+  const detailPlan2 = planChromeDetails({ home, runId: ingest2.summary.id, clock: run2Clock });
+  const target0 = detailPlan2.targets.find((tgt) => idOf(tgt) === ids[0]);
+  assert.ok(target0);
+  await ingestChromeDetails({
+    home,
+    runId: ingest2.summary.id,
+    input: jobPages(detailPlan2, detailPlan2.targets.map((tgt) => (idOf(tgt) === ids[0] ? jobRead(ids[0], { html: onsitePage }) : jobRead(idOf(tgt))))),
+    clock: () => new Date('2026-12-04T09:00:00.000Z'),
+  });
+  const jobs2 = readDocument(home, 'jobs').jobs;
+  assert.equal(jobs2[`linkedin:${ids[0]}`].workType, 'onsite');
+  assert.equal(jobs2[`linkedin:${ids[0]}`].workTypeConflict, undefined);
+  assert.equal(jobs2[`linkedin:${ids[0]}`].workTypeObservedAt, '2026-12-04T08:00:00.000Z');
+});
+
 test('ingestChromeRun reports a location LinkedIn ignored as location-ignored', async (t) => {
   const home = setupHome(t);
   const plan = planChromeRun({ home, pages: '1' });
@@ -428,8 +488,10 @@ test('discover detail ingest saves descriptions and apply details into the same 
   assert.equal(jobs[`linkedin:${ids[0]}`].descriptionSource, 'detail-page');
   assert.ok(jobs[`linkedin:${ids[0]}`].descriptionFile);
   assert.equal(jobs[`linkedin:${ids[0]}`].easyApply, true);
+  assert.equal(jobs[`linkedin:${ids[0]}`].workType, 'remote');
   assert.equal(jobs[`linkedin:${ids[1]}`].easyApply, false);
   assert.equal(jobs[`linkedin:${ids[1]}`].applyUrl, 'https://jobs.example.com/apply/1');
+  assert.equal(jobs[`linkedin:${ids[1]}`].workType, 'remote');
   await assert.rejects(ingestChromeDetails({ home, runId, input, clock: FIXED }), /already has its LinkedIn job pages read/);
   assert.throws(() => planChromeDetails({ home, runId }), /already has its LinkedIn job pages read/);
 });
@@ -635,6 +697,7 @@ test('the job page read script returns a small part of the page that the job pag
   assert.ok(!easy.html.includes('class='));
   assert.ok(!easy.html.includes('<svg'));
   assert.ok(!easy.html.includes('Save the job'));
+  assert.ok(!easy.html.includes('90K CAD'));
   const external = await readAt('4200000002');
   assert.deepEqual(parseJobPage(external.html, '4200000002'), { ...parseJobPage(jobFixture, FIXTURE_JOB), easyApply: false, applyUrl: 'https://jobs.example.com/apply/1' });
   const empty = await readAt('4200000003');
@@ -694,4 +757,64 @@ test('ingestChromeRun refuses a missing later location when the earlier fallback
     (err) => err instanceof UserError && /is missing/.test(err.message),
   );
   assert.deepEqual(runFiles(home), []);
+});
+
+test('ingestChromeDetails threads run.startedAt for same-run conflicts, later resolutions, stale protection and applied guard', async (t) => {
+  // 1. Separate process later clock still detects same-run conflict against run.startedAt
+  const { home, runId } = await chromeRun(t);
+  const plan = planChromeDetails({ home, runId, clock: FIXED });
+  const ids = plan.targets.map(idOf);
+  const laterClock = () => new Date('2026-12-03T12:00:00.000Z');
+  const onsitePage = jobPageHtml(ids[0], jobFixture.replace('<span>Remote</span>', '<span>On-site</span>'));
+  const appliedPage = jobPageHtml(ids[1], jobFixture.replace('<span>Remote</span>', '<span>Hybrid</span>'));
+  updateDocument(home, 'applications', (doc) => {
+    doc.applications.push({ jobId: `linkedin:${ids[1]}`, appliedDate: '2026-12-03', status: 'applied' });
+  });
+  await ingestChromeDetails({
+    home,
+    runId,
+    input: jobPages(plan, [jobRead(ids[0], { html: onsitePage }), jobRead(ids[1], { html: appliedPage }), jobRead(ids[2])]),
+    clock: laterClock,
+  });
+  const jobs1 = readDocument(home, 'jobs').jobs;
+  assert.equal(jobs1[`linkedin:${ids[0]}`].workType, null);
+  assert.equal(jobs1[`linkedin:${ids[0]}`].workTypeConflict, true);
+  // Applied job recorded after search ingest is skipped by detail ingest
+  assert.equal(jobs1[`linkedin:${ids[1]}`].workType, 'remote');
+  assert.equal(jobs1[`linkedin:${ids[1]}`].workTypeConflict, undefined);
+  // Consistent remote detail preserves remote
+  assert.equal(jobs1[`linkedin:${ids[2]}`].workType, 'remote');
+  assert.equal(jobs1[`linkedin:${ids[2]}`].workTypeConflict, undefined);
+
+  // 2. Later run with unspecified card resolves prior conflict using detail badge; stale older detail does not override newer data
+  const run2Clock = () => new Date('2026-12-04T08:00:00.000Z');
+  const searchPlan2 = planChromeRun({ home, pages: '1' });
+  updateDocument(home, 'jobs', (doc) => {
+    delete doc.jobs[`linkedin:${ids[0]}`].descriptionFile;
+  });
+  const card0Unspecified = card(ids[0], 'Flutter Engineer 0', 'Acme', 'Canada');
+  const card2Hybrid = card(ids[2], 'Flutter Engineer 2', 'Acme', 'Canada (Hybrid)');
+  const ingest2 = await ingestChromeRun({
+    home,
+    pages: '1',
+    clock: run2Clock,
+    input: {
+      planId: searchPlan2.planId,
+      session: entry(feedRead()),
+      pages: searchPlan2.targets.map((target) => ({ n: target.n, ...entry(searchRead(target.url, [card0Unspecified, card2Hybrid])) })),
+    },
+  });
+  const detailPlan2 = planChromeDetails({ home, runId: ingest2.summary.id, clock: run2Clock });
+  const target0 = detailPlan2.targets.find((tgt) => idOf(tgt) === ids[0]);
+  assert.ok(target0);
+  await ingestChromeDetails({
+    home,
+    runId: ingest2.summary.id,
+    input: jobPages(detailPlan2, detailPlan2.targets.map((tgt) => (idOf(tgt) === ids[0] ? jobRead(ids[0], { html: onsitePage }) : jobRead(idOf(tgt))))),
+    clock: () => new Date('2026-12-04T09:00:00.000Z'),
+  });
+  const jobs2 = readDocument(home, 'jobs').jobs;
+  assert.equal(jobs2[`linkedin:${ids[0]}`].workType, 'onsite');
+  assert.equal(jobs2[`linkedin:${ids[0]}`].workTypeConflict, undefined);
+  assert.equal(jobs2[`linkedin:${ids[0]}`].workTypeObservedAt, '2026-12-04T08:00:00.000Z');
 });

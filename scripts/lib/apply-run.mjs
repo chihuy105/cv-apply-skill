@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { FILL_TRACE_FILE, abortApply, addHold, beginSubmit, completeSubmit, evaluateGates, issueToken, parseAutoReview, recordApplyStop, removePending, submissionDir, submissionFolder, writePrivateJson } from './apply.mjs';
+import { FILL_TRACE_FILE, abortApply, addHold, assertPlanWorkTypeCurrent, beginSubmit, completeSubmit, evaluateGates, issueToken, parseAutoReview, recordApplyStop, removePending, submissionDir, submissionFolder, writePrivateJson } from './apply.mjs';
 import { systemTimeZone } from './apply-limits.mjs';
 import { FetchError } from './ats.mjs';
 import { FORM_PROFILE_DIR, FORM_UPLOAD_DIR } from './form-browser.mjs';
@@ -129,6 +129,7 @@ function loadContext(home, id, { now, timeZone, requireLock, checkPacing = false
   if (failures.length > 0) {
     throw new UserError(failures.join(' '));
   }
+  assertPlanWorkTypeCurrent(plan, job);
   if (!evaluation.pdf || !plan.pdf || evaluation.pdf.sha256 !== plan.pdf.sha256 || evaluation.pdf.name !== plan.pdf.name) {
     throw new UserError('The CV PDF changed since the apply plan was prepared; run apply prepare again.');
   }

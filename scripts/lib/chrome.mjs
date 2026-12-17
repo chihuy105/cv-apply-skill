@@ -127,7 +127,27 @@ export const CHROME_DETAIL_READ_SCRIPT = String.raw`(() => {
       .filter((key) => key.startsWith('JobDetails'))
       .map((key) => '<i componentkey="' + key + '"></i>');
     const controls = top ? Array.from(top.querySelectorAll('button[aria-label], a[aria-label]')).filter((element) => /^\s*(?:Easy Apply|Apply)\b/i.test(element.getAttribute('aria-label') || '')).map(compact) : [];
-    parts.push('<section aria-label="Primary content">' + keys.join('') + controls.join('') + '</section>');
+    const badgeEls = [];
+    if (top) {
+      for (const element of top.querySelectorAll('a, button, li, span')) {
+        if (element.closest('p') || element.querySelector('p')) continue;
+        const tag = element.tagName.toLowerCase();
+        const label = element.getAttribute('aria-label') || '';
+        const href = element.getAttribute('href') || '';
+        if ((tag === 'a' || tag === 'button') && (/^\s*(?:Company,|Easy Apply\b|Apply\b|Save\b|More options\b)/i.test(label) || /\/(?:company|jobs)\//i.test(href))) continue;
+        const container = element.closest('a, button, li');
+        if (container && container !== element) continue;
+        if (badgeEls.some((prev) => prev.contains(element))) continue;
+        const probe = element.cloneNode(true);
+        probe.querySelectorAll('svg, style, script, noscript, template').forEach((node) => node.remove());
+        const text = clip(probe.textContent, 40).toLowerCase();
+        if (!/^(?:remote|hybrid|on-site|onsite)$/.test(text)) continue;
+        badgeEls.push(element);
+        if (badgeEls.length >= 8) break;
+      }
+    }
+    const badges = badgeEls.map(compact);
+    parts.push('<section aria-label="Primary content">' + keys.join('') + badges.join('') + controls.join('') + '</section>');
     if (heading) parts.push('<h2>About the job</h2>');
     parts.push(compact(box));
   }
@@ -477,7 +497,7 @@ export async function ingestChromeDetails({ home, runId, input, clock = () => ne
     if (short && input.timeUp !== true) {
       throw new UserError(`Job page ${reads.length} (${targets[reads.length].url}) is missing; read it, or stop only at a sign-in, verification, captcha or non-LinkedIn page, after two job pages in a row with an empty html, or at the time limit with "timeUp": true.`);
     }
-    const saver = detailPageSaver(home, { now: () => clock().toISOString() });
+    const saver = detailPageSaver(home, { now: () => clock().toISOString(), observedAt: run.startedAt });
     const result = await walk(saver.onPage);
     if (result.stop === null && checked.stop !== null) result.stop = checked.stop;
     result.deferred += tail;
@@ -486,7 +506,7 @@ export async function ingestChromeDetails({ home, runId, input, clock = () => ne
     notes.push(...saver.counts.errors);
     let removed = 0;
     try {
-      removed = saveDescriptionReads(home, { textsBySource: new Map(), details: new Map(), failed: [], now: clock().toISOString() }).removed;
+      removed = saveDescriptionReads(home, { textsBySource: new Map(), details: new Map(), failed: [], now: clock().toISOString(), observedAt: run.startedAt }).removed;
     } catch (err) {
       notes.push(`jobs.json was not updated with job descriptions: ${err instanceof Error ? err.message : String(err)}`);
     }

@@ -6,8 +6,9 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { DETAIL_BUDGET_MS, DETAIL_FAILURE_REASONS, DETAIL_MIN_DELAY_MS, DETAIL_READ_SCRIPT, DETAIL_SETTLE_MS, detailCandidates, externalApplyUrl, parseJobPage, pickDetailJobs, readLinkedInDetails } from '../scripts/lib/linkedin-detail.mjs';
-import { LINKEDIN_DETAIL_DEFAULT, LINKEDIN_DETAIL_MAX, LINKEDIN_DETAIL_SPARE, linkedinDetailLimit, linkedinDetailToday, normalizeCompanyName, setLinkedinDetail } from '../scripts/lib/settings.mjs';
-import { UserError, initHome, readDocument } from '../scripts/lib/store.mjs';
+import { finishRun, newRunSummary } from '../scripts/lib/discover.mjs';
+import { LINKEDIN_DETAIL_DEFAULT, LINKEDIN_DETAIL_MAX, LINKEDIN_DETAIL_SPARE, linkedinDetailLimit, linkedinDetailToday, normalizeCompanyName, setLinkedinDetail, upsertProfile } from '../scripts/lib/settings.mjs';
+import { UserError, initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
 
 const fixture = readFileSync(new URL('./fixtures/linkedin-job-page.html', import.meta.url), 'utf8');
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
@@ -88,6 +89,8 @@ test('parseJobPage reads the description, Easy Apply and the job id from the sav
     assert.equal(page.jobShown, true);
     assert.equal(page.easyApply, true);
     assert.equal(page.applyUrl, null);
+    assert.equal(page.workType, 'remote');
+    assert.equal(page.workTypeConflict, false);
     assert.ok(page.description.startsWith('Senior Flutter Engineer\n'), page.description);
     assert.ok(page.description.includes('\n- Build features in Flutter and Dart.\n'), page.description);
     assert.ok(page.description.includes('iOS and Android & work with designers'), page.description);
@@ -98,8 +101,8 @@ test('parseJobPage reads the description, Easy Apply and the job id from the sav
 });
 
 test('parseJobPage finds nothing on a page without a description box', () => {
-  assert.deepEqual(parseJobPage('<section aria-label="Primary content"><p>Title</p></section>', JOB_ID), { jobShown: null, description: null, easyApply: null, applyUrl: null });
-  assert.deepEqual(parseJobPage('', JOB_ID), { jobShown: null, description: null, easyApply: null, applyUrl: null });
+  assert.deepEqual(parseJobPage('<section aria-label="Primary content"><p>Title</p></section>', JOB_ID), { jobShown: null, description: null, easyApply: null, applyUrl: null, workType: null, workTypeConflict: false });
+  assert.deepEqual(parseJobPage('', JOB_ID), { jobShown: null, description: null, easyApply: null, applyUrl: null, workType: null, workTypeConflict: false });
 });
 
 test('parseJobPage reads an external Apply link without a click (synthetic layout, not seen live)', () => {
@@ -116,6 +119,39 @@ test('parseJobPage reads an external Apply link without a click (synthetic layou
 test('parseJobPage ignores apply links inside the job description', () => {
   const html = fixture.replace('<p>Nice to have:', '<p><a href="https://evil.example/apply" aria-label="Apply now">Apply now</a></p><p>Nice to have:');
   assert.deepEqual(applyOf(parseJobPage(html, JOB_ID)), { easyApply: true, applyUrl: null });
+});
+
+test('parseJobPage extracts exact top-card work-type badges only from scoped primary content on verified job', () => {
+  assert.equal(parseJobPage(fixture.replace('<span>Remote</span>', '<span>Hybrid</span>'), JOB_ID).workType, 'hybrid');
+  assert.equal(parseJobPage(fixture.replace('<span>Remote</span>', '<span>On-site</span>'), JOB_ID).workType, 'onsite');
+  assert.equal(parseJobPage(fixture.replace('<span>Remote</span>', '<span>Onsite</span>'), JOB_ID).workType, 'onsite');
+
+  const noBadge = fixture.replace('<span>Remote</span>', '<span>Full-time</span>');
+  assert.equal(parseJobPage(noBadge, JOB_ID).workType, null);
+  assert.equal(parseJobPage(noBadge, JOB_ID).workTypeConflict, false);
+
+  // Contradictory badges in primary content
+  const contradicted = fixture.replace(
+    '<span>Full-time</span>',
+    '<span>On-site</span>',
+  );
+  assert.equal(parseJobPage(contradicted, JOB_ID).workType, null);
+  assert.equal(parseJobPage(contradicted, JOB_ID).workTypeConflict, true);
+
+  // Ignore company/title/location/description/recommendations mentioning Remote or On-site
+  const noisy = noBadge
+    .replace('Northwind Mobile', 'Remote')
+    .replace('<p>Senior Flutter Engineer</p>', '<p>Remote</p>')
+    .replace('<span>Canada</span>', '<span>Remote</span>')
+    .replace('Nice to have:', 'On-site Hybrid Remote. Nice to have:')
+    .replace('</main>', '<section aria-label="Recommendations"><a><span>Hybrid</span></a></section></main>');
+  assert.equal(parseJobPage(noisy, JOB_ID).workType, null);
+  assert.equal(parseJobPage(noisy, JOB_ID).workTypeConflict, false);
+
+  // Wrong job must not trust work type badge
+  assert.equal(parseJobPage(fixture, '4200000999').jobShown, false);
+  assert.equal(parseJobPage(fixture, '4200000999').workType, null);
+  assert.equal(parseJobPage(fixture, '4200000999').workTypeConflict, false);
 });
 
 test('externalApplyUrl keeps only https links off LinkedIn of at most 2000 characters', () => {
@@ -190,7 +226,7 @@ test('readLinkedInDetails reads each picked job page with a pause, three guards 
   assert.equal(result.opened, 2);
   assert.deepEqual([...result.texts.keys()], ['linkedin:4200000001', 'linkedin:4200000002']);
   assert.ok(result.texts.get('linkedin:4200000002').startsWith('Senior Flutter Engineer\n'));
-  assert.deepEqual(result.details.get('linkedin:4200000001'), { easyApply: true, applyUrl: null });
+  assert.deepEqual(result.details.get('linkedin:4200000001'), { easyApply: true, applyUrl: null, workType: 'remote', workTypeConflict: false });
   assert.deepEqual(result.failed, []);
   assert.equal(result.deferred, 0);
   assert.equal(result.reason, null);
@@ -250,7 +286,7 @@ test('readLinkedInDetails hands each page to onPage before the next page opens, 
   assert.deepEqual(DETAIL_FAILURE_REASONS, ['no-read', 'wrong-page', 'wrong-job', 'no-description']);
   assert.deepEqual(seen.map((page) => page.opened), [1, 2, 3, 4, 5, 6, 7]);
   assert.deepEqual(seen.map((page) => page.failure), [null, 'wrong-page', null, 'wrong-job', null, 'no-description', 'no-read']);
-  assert.deepEqual(seen[0].detail, { easyApply: true, applyUrl: null });
+  assert.deepEqual(seen[0].detail, { easyApply: true, applyUrl: null, workType: 'remote', workTypeConflict: false });
   assert.equal(seen[0].text, 'text');
   assert.equal(seen[1].text, null);
   assert.equal(seen[1].detail, null);
@@ -376,4 +412,74 @@ test('the detail set command saves the number and status prints it', (t) => {
   assert.deepEqual(JSON.parse(status.stdout).linkedinDetail, { perRun: 2, max: LINKEDIN_DETAIL_MAX, spare: 3, today: 0 });
   const bad = spawnSync(process.execPath, [cliPath, 'detail', 'set', '30'], { env, encoding: 'utf8' });
   assert.equal(bad.status, 2);
+});
+
+test('finishRun threads run timestamp to detail saver for same-run conflict vs later detail resolution', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'cv-apply-detail-wt-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  initHome(home);
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'mobile',
+      name: 'Mobile',
+      description: 'Mobile roles',
+      cvId: 'cv-1',
+      cvTitle: 'Mobile CV',
+      search: { keywords: ['Flutter'], locations: ['Remote'], workTypes: [] },
+    });
+  });
+
+  // Run 1: advancing clock between startedAt and detail page read; card says remote, detail page says onsite -> same-run conflict
+  let ticks1 = 0;
+  const clock1 = () => new Date(Date.parse('2026-12-01T10:00:00.000Z') + (ticks1++ * 15000));
+  const run1Summary = newRunSummary({ startedAt: '2026-12-01T10:00:00.000Z', pages: 1, headed: false, profileIds: ['mobile'], browser: 'agent-browser' });
+  run1Summary.sources.push({ source: 'linkedin', label: 'LinkedIn', status: 'ok', complete: true, reason: null, found: 0, new: 0, seenAgain: 0, reposts: 0, blocked: 0, closed: 0 });
+  const card1 = { id: JOB_ID, source: 'linkedin', url: jobUrl(JOB_ID), title: 'Senior Flutter Engineer', company: 'Northwind Mobile', location: 'Canada', workType: 'remote', postedAt: null, easyApply: null };
+  const detailSource1 = {
+    source: 'linkedin',
+    describe: async (candidates, { onPage }) => {
+      const parsed = parseJobPage(fixture.replace('<span>Remote</span>', '<span>On-site</span>'), JOB_ID);
+      await onPage({ job: candidates[0], url: jobUrl(JOB_ID), text: parsed.description, detail: { easyApply: parsed.easyApply, applyUrl: parsed.applyUrl, workType: parsed.workType, workTypeConflict: parsed.workTypeConflict }, failure: null });
+      return { descriptionSource: 'detail-page', limit: 10, texts: new Map(), details: new Map(), failed: [], deferred: 0, opened: 1, reason: null, stop: null };
+    },
+  };
+  await finishRun({ home, summary: run1Summary, found: [{ profileId: 'mobile', card: card1 }], scopes: [], blocklist: [], clock: clock1, sources: [detailSource1] });
+  const afterRun1 = readDocument(home, 'jobs').jobs[`linkedin:${JOB_ID}`];
+  assert.equal(afterRun1.workType, null);
+  assert.equal(afterRun1.workTypeConflict, true);
+  assert.equal(afterRun1.workTypeObservedAt, '2026-12-01T10:00:00.000Z');
+
+  // Run 2: later run where card has workType: null (unspecified) and detail page has explicit onsite -> clears conflict and saves onsite
+  let ticks2 = 0;
+  const clock2 = () => new Date(Date.parse('2026-12-02T10:00:00.000Z') + (ticks2++ * 20000));
+  const run2Summary = newRunSummary({ startedAt: '2026-12-02T10:00:00.000Z', pages: 1, headed: false, profileIds: ['mobile'], browser: 'agent-browser' });
+  run2Summary.sources.push({ source: 'linkedin', label: 'LinkedIn', status: 'ok', complete: true, reason: null, found: 0, new: 0, seenAgain: 0, reposts: 0, blocked: 0, closed: 0 });
+  updateDocument(home, 'jobs', (doc) => {
+    delete doc.jobs[`linkedin:${JOB_ID}`].descriptionFile;
+  });
+  await finishRun({ home, summary: run2Summary, found: [{ profileId: 'mobile', card: { ...card1, workType: null } }], scopes: [], blocklist: [], clock: clock2, sources: [detailSource1] });
+  const afterRun2 = readDocument(home, 'jobs').jobs[`linkedin:${JOB_ID}`];
+  assert.equal(afterRun2.workType, 'onsite');
+  assert.equal(afterRun2.workTypeConflict, undefined);
+  assert.equal(afterRun2.workTypeObservedAt, '2026-12-02T10:00:00.000Z');
+
+  // Run 3: card unspecified (null), detail page has explicit hybrid -> replaces stale onsite without conflict
+  const run3Summary = newRunSummary({ startedAt: '2026-12-03T10:00:00.000Z', pages: 1, headed: false, profileIds: ['mobile'], browser: 'agent-browser' });
+  run3Summary.sources.push({ source: 'linkedin', label: 'LinkedIn', status: 'ok', complete: true, reason: null, found: 0, new: 0, seenAgain: 0, reposts: 0, blocked: 0, closed: 0 });
+  updateDocument(home, 'jobs', (doc) => {
+    delete doc.jobs[`linkedin:${JOB_ID}`].descriptionFile;
+  });
+  const hybridDetail = {
+    source: 'linkedin',
+    describe: async (candidates, { onPage }) => {
+      const parsed = parseJobPage(fixture.replace('<span>Remote</span>', '<span>Hybrid</span>'), JOB_ID);
+      await onPage({ job: candidates[0], url: jobUrl(JOB_ID), text: parsed.description, detail: { easyApply: parsed.easyApply, applyUrl: parsed.applyUrl, workType: parsed.workType, workTypeConflict: parsed.workTypeConflict }, failure: null });
+      return { descriptionSource: 'detail-page', limit: 10, texts: new Map(), details: new Map(), failed: [], deferred: 0, opened: 1, reason: null, stop: null };
+    },
+  };
+  await finishRun({ home, summary: run3Summary, found: [{ profileId: 'mobile', card: { ...card1, workType: null } }], scopes: [], blocklist: [], clock: () => new Date('2026-12-03T10:01:00.000Z'), sources: [hybridDetail] });
+  const afterRun3 = readDocument(home, 'jobs').jobs[`linkedin:${JOB_ID}`];
+  assert.equal(afterRun3.workType, 'hybrid');
+  assert.equal(afterRun3.workTypeConflict, undefined);
+  assert.equal(afterRun3.workTypeObservedAt, '2026-12-03T10:00:00.000Z');
 });

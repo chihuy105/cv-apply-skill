@@ -555,6 +555,9 @@ function buildFields({ home, job, applicant, pdf }) {
 const WORK_TYPE_WORDS = { onsite: 'on-site', hybrid: 'hybrid', remote: 'remote' };
 
 export function workTypeMismatch(job, profile) {
+  if (job?.workTypeConflict === true) {
+    return `Conflicting work type evidence was seen for ${job.id} (workTypeConflict); review and resolve the job's work type before applying.`;
+  }
   const wanted = Array.isArray(profile?.search?.workTypes) ? profile.search.workTypes : [];
   if (wanted.length === 0) return null;
   const list = wanted.map((type) => WORK_TYPE_WORDS[type] ?? type).join(' or ');
@@ -565,6 +568,22 @@ export function workTypeMismatch(job, profile) {
     return `The search profile wants ${list} jobs, but this job is ${WORK_TYPE_WORDS[job.workType] ?? job.workType}.`;
   }
   return null;
+}
+
+export function assertPlanWorkTypeCurrent(plan, job) {
+  if (job?.workTypeConflict === true) {
+    throw new UserError(`Conflicting work type evidence was seen for ${job.id} (workTypeConflict); review and resolve the job's work type, then run apply prepare ${job.id} again.`);
+  }
+  const hasWorkType = plan && typeof plan === 'object' && Object.hasOwn(plan, 'workType');
+  const hasRevision = plan && typeof plan === 'object' && Number.isInteger(plan.workTypeRevision) && plan.workTypeRevision >= 0;
+  if (!hasWorkType || !hasRevision) {
+    throw new UserError(`The apply plan for ${job.id} has no work type snapshot; run apply prepare ${job.id} again.`);
+  }
+  const currentWorkType = job.workType ?? null;
+  const currentRevision = Number.isInteger(job.workTypeRevision) && job.workTypeRevision >= 0 ? job.workTypeRevision : 0;
+  if (plan.workType !== currentWorkType || plan.workTypeRevision !== currentRevision) {
+    throw new UserError(`The job's work type changed since the apply plan was prepared; run apply prepare ${job.id} again.`);
+  }
 }
 
 export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pendingDoc, job, allowSameCompany = false, mode = 'assisted', now, timeZone, ignorePacing = false }) {
@@ -781,6 +800,8 @@ export function prepareApply(home, jobId, { allowSameCompany = false, unattended
       company: job.company ?? null,
       url: job.url ?? null,
       location: job.location ?? null,
+      workType: job.workType ?? null,
+      workTypeRevision: Number.isInteger(job.workTypeRevision) && job.workTypeRevision >= 0 ? job.workTypeRevision : 0,
       mode,
       allowSameCompany: allowSameCompany === true,
       preparedAt: now,
@@ -896,6 +917,9 @@ export function issueToken(home, { jobId, planSha256, screenSha256, screenshots,
     if (plan.ready !== true) {
       throw new UserError(`The apply plan for ${id} is not ready; resolve all failing gates first.`);
     }
+    const jobsDoc = readDocument(home, 'jobs');
+    const job = findJob(jobsDoc, id);
+    assertPlanWorkTypeCurrent(plan, job);
     const pendingDoc = readOptionalDocument(home, 'pending');
     if (!Array.isArray(pendingDoc.tokens)) pendingDoc.tokens = [];
     if (!Array.isArray(pendingDoc.pending)) pendingDoc.pending = [];
@@ -1024,6 +1048,7 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, auto
     if (failures.length > 0) {
       throw new UserError(failures.join(' '));
     }
+    assertPlanWorkTypeCurrent(plan, job);
 
     const record = {
       jobId: job.id,

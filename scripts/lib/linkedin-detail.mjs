@@ -1,6 +1,6 @@
 import { titleMatches } from './ats.mjs';
 import { acceptsBoardDescription, htmlToText } from './descriptions.mjs';
-import { decodeEntities, innerOfElementAt } from './jobs.mjs';
+import { decodeEntities, innerOfElementAt, normalizeWorkType, toText } from './jobs.mjs';
 import { normalizeCompanyName } from './settings.mjs';
 import { identifyJobUrl } from './sources.mjs';
 
@@ -23,6 +23,10 @@ const APPLY_CONTROL = /<(button|a)\b[^>]*\baria-label="\s*Apply\b[^"]*"[^>]*>/i;
 const HREF = /\bhref="([^"]*)"/i;
 const BUTTON = /<button\b[^>]*>[\s\S]*?<\/button>/gi;
 const REDIRECT_PATH = /^\/redir\/redirect\/?$/;
+const BADGE_TAG = /<(a|button|li|span)\b[^>]*>/gi;
+const EXCLUDED_LABEL = /^\s*(?:Company,|Easy Apply\b|Apply\b|Save\b|More options\b)/i;
+const EXCLUDED_HREF = /\/(?:company|jobs)\//i;
+const NON_BADGE_BLOCKS = /<!--[\s\S]*?-->|<(script|style|svg|noscript|template|p)\b[\s\S]*?<\/\1>/gi;
 export const DETAIL_BUDGET_REASON = `the ${DETAIL_BUDGET_MS / 1000} seconds cv-apply spends reading LinkedIn job pages per run were used up; the rest are read in a later run.`;
 
 export const DETAIL_FINDER_SOURCE = String.raw`const top = document.querySelector('section[aria-label="Primary content"]');
@@ -83,6 +87,41 @@ function readDescription(html, from) {
   return { start: box.index, text: text || null };
 }
 
+function extractTopCardWorkType(primaryHtml) {
+  if (!primaryHtml) return { workType: null, workTypeConflict: false };
+  const cleaned = primaryHtml.replace(NON_BADGE_BLOCKS, ' ');
+  const found = new Set();
+  BADGE_TAG.lastIndex = 0;
+  for (let match = BADGE_TAG.exec(cleaned); match; match = BADGE_TAG.exec(cleaned)) {
+    const tag = match[1].toLowerCase();
+    const openTag = match[0];
+    const inner = innerOfElementAt(cleaned, match.index);
+    const closeEnd = Math.min(cleaned.length, match.index + openTag.length + inner.length + tag.length + 3);
+    const labelMatch = /\baria-label="([^"]*)"/i.exec(openTag);
+    const hrefMatch = /\bhref="([^"]*)"/i.exec(openTag);
+    const label = labelMatch ? decodeEntities(labelMatch[1]) : '';
+    const href = hrefMatch ? decodeEntities(hrefMatch[1]) : '';
+    if ((tag === 'a' || tag === 'button') && (EXCLUDED_LABEL.test(label) || EXCLUDED_HREF.test(href))) {
+      BADGE_TAG.lastIndex = closeEnd;
+      continue;
+    }
+    if (tag === 'a' || tag === 'button' || tag === 'li') {
+      const wt = normalizeWorkType(toText(inner));
+      if (wt !== null) found.add(wt);
+      BADGE_TAG.lastIndex = closeEnd;
+      continue;
+    }
+    const wt = normalizeWorkType(toText(inner));
+    if (wt !== null) {
+      found.add(wt);
+      BADGE_TAG.lastIndex = closeEnd;
+    }
+  }
+  if (found.size > 1) return { workType: null, workTypeConflict: true };
+  if (found.size === 1) return { workType: [...found][0], workTypeConflict: false };
+  return { workType: null, workTypeConflict: false };
+}
+
 export function parseJobPage(html, jobId) {
   const source = String(html ?? '');
   const ids = [...source.matchAll(PAGE_JOB_KEY)].map((match) => match[1]);
@@ -104,7 +143,9 @@ export function parseJobPage(html, jobId) {
       applyUrl = href ? externalApplyUrl(href[1]) : null;
     }
   }
-  return { jobShown, description: description.text, easyApply, applyUrl };
+  const primaryHtml = card && card.index < end && jobShown !== false ? innerOfElementAt(source, card.index) : '';
+  const { workType, workTypeConflict } = extractTopCardWorkType(primaryHtml);
+  return { jobShown, description: description.text, easyApply, applyUrl, workType, workTypeConflict };
 }
 
 function acceptsWorkType(profile, workType) {
@@ -212,7 +253,18 @@ export async function readDetailPages({ picked, limit, openPage, onPage = async 
       const outcome = readPageOutcome(job, check, read);
       const page =
         outcome.failure === null
-          ? { job, url, text: outcome.parsed.description, detail: { easyApply: outcome.parsed.easyApply, applyUrl: outcome.parsed.applyUrl }, failure: null }
+          ? {
+              job,
+              url,
+              text: outcome.parsed.description,
+              detail: {
+                easyApply: outcome.parsed.easyApply,
+                applyUrl: outcome.parsed.applyUrl,
+                workType: outcome.parsed.workType,
+                workTypeConflict: outcome.parsed.workTypeConflict,
+              },
+              failure: null,
+            }
           : { job, url, text: null, detail: null, failure: outcome.failure };
       try {
         await onPage(page);

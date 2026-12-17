@@ -109,6 +109,7 @@ test('mergeJobs inserts new jobs, skips blocklisted companies and updates existi
     normalizedCompany: 'northwind labs',
     location: 'Ho Chi Minh City, Vietnam',
     workType: 'hybrid',
+    workTypeObservedAt: firstNow,
     postedAt: '2026-11-28',
     firstSeenAt: firstNow,
     lastSeenAt: firstNow,
@@ -588,4 +589,188 @@ test('formatRunMarkdown lists LinkedIn job page failures with reasons and tolera
     },
   });
   assert.equal(withoutFailures.includes('Could not read'), false);
+});
+
+test('mergeJobs refreshes work type in both directions, clears stale matching state and preserves history', () => {
+  const remoteHtml = fixture.replace('(Hybrid)', '(Remote)');
+  const onsiteHtml = fixture.replace('(Hybrid)', '(On-site)');
+  const [remoteCard] = parseSearchResults(remoteHtml).cards;
+  const [onsiteCard] = parseSearchResults(onsiteHtml).cards;
+
+  const doc = { schemaVersion: 1, jobs: {} };
+  const t1 = '2026-11-30T00:00:00.000Z';
+  const t2 = '2026-12-01T00:00:00.000Z';
+  const t3 = '2026-12-02T00:00:00.000Z';
+  mergeJobs(doc, [{ profileId: 'mobile', card: remoteCard }], { now: t1 });
+  const job = doc.jobs['linkedin:4100000001'];
+  Object.assign(job, {
+    status: 'potential',
+    selectedProfileId: 'mobile',
+    cvDecision: { action: 'use', cvId: 'cv-1', overlapPercent: 85, decidedAt: t1 },
+    score: 85,
+    bestProfileId: 'mobile',
+    gaps: ['kotlin'],
+    hidden: true,
+    descriptionFile: 'descriptions/linkedin_4100000001.txt',
+    descriptionSource: 'detail-page',
+  });
+
+  // No-op on missing / unrecognized work type preserves known workType, selection, and workTypeObservedAt
+  mergeJobs(doc, [{ profileId: 'mobile', card: { ...remoteCard, workType: null } }], { now: '2026-11-30T12:00:00.000Z' });
+  mergeJobs(doc, [{ profileId: 'mobile', card: { ...remoteCard, workType: 'contract' } }], { now: '2026-11-30T13:00:00.000Z' });
+  assert.equal(job.workType, 'remote');
+  assert.equal(job.workTypeObservedAt, t1);
+  assert.equal(job.status, 'potential');
+  assert.equal(job.selectedProfileId, 'mobile');
+
+  // Identical evidence updates workTypeObservedAt without clearing matching state or bumping revision
+  mergeJobs(doc, [{ profileId: 'mobile', card: remoteCard }], { now: '2026-11-30T14:00:00.000Z' });
+  assert.equal(job.workType, 'remote');
+  assert.equal(job.workTypeObservedAt, '2026-11-30T14:00:00.000Z');
+  assert.equal(job.status, 'potential');
+  assert.equal(job.selectedProfileId, 'mobile');
+  assert.equal(job.cvDecision.action, 'use');
+  assert.equal(job.workTypeRevision ?? 0, 0);
+
+  // Material change remote -> onsite resets potential/selection/cvDecision/cached fields, keeps description/history/flags
+  mergeJobs(doc, [{ profileId: 'mobile', card: onsiteCard }], { now: t2 });
+  assert.equal(job.workType, 'onsite');
+  assert.equal(job.workTypeObservedAt, t2);
+  assert.equal(job.status, 'new');
+  assert.equal(job.selectedProfileId, null);
+  assert.equal(job.cvDecision, undefined);
+  assert.equal(job.score, null);
+  assert.equal(job.bestProfileId, null);
+  assert.deepEqual(job.gaps, []);
+  assert.equal(job.hidden, true);
+  assert.equal(job.descriptionFile, 'descriptions/linkedin_4100000001.txt');
+  assert.equal(job.firstSeenAt, t1);
+  assert.equal(job.workTypeRevision, 1);
+
+  // Reverse direction onsite -> remote
+  Object.assign(job, {
+    status: 'potential',
+    selectedProfileId: 'mobile',
+    cvDecision: { action: 'use', cvId: 'cv-1', overlapPercent: 85, decidedAt: t2 },
+    score: 85,
+    bestProfileId: 'mobile',
+    gaps: ['swift'],
+  });
+  mergeJobs(doc, [{ profileId: 'mobile', card: remoteCard }], { now: t3 });
+  assert.equal(job.workType, 'remote');
+  assert.equal(job.workTypeObservedAt, t3);
+  assert.equal(job.status, 'new');
+  assert.equal(job.selectedProfileId, null);
+  assert.equal(job.cvDecision, undefined);
+  assert.equal(job.score, null);
+  assert.equal(job.bestProfileId, null);
+  assert.deepEqual(job.gaps, []);
+  assert.equal(job.workTypeRevision, 2);
+});
+
+test('mergeJobs flags simultaneous disagreement regardless of order or duplicates and clears on fresh consistent evidence', () => {
+  const remoteCard = parseSearchResults(fixture.replace('(Hybrid)', '(Remote)')).cards[0];
+  const onsiteCard = parseSearchResults(fixture.replace('(Hybrid)', '(On-site)')).cards[0];
+  const hybridCard = parseSearchResults(fixture).cards[0];
+  const nullCard = { ...remoteCard, workType: null };
+
+  // Duplicate segments in parseSearchResults for the same id
+  const dupSegHtml = `${fixture.replace('(Hybrid)', '(Remote)')}\n${fixture.replace('(Hybrid)', '(On-site)')}`;
+  const parsedDup = parseSearchResults(dupSegHtml);
+  const dupCard = parsedDup.cards.find((c) => c.id === '4100000001');
+  assert.equal(dupCard.workType, null);
+  assert.equal(dupCard.workTypeConflict, true);
+
+  for (const entries of [
+    [{ profileId: 'p1', card: remoteCard }, { profileId: 'p2', card: onsiteCard }],
+    [{ profileId: 'p1', card: onsiteCard }, { profileId: 'p2', card: remoteCard }],
+    [{ profileId: 'p1', card: remoteCard }, { profileId: 'p2', card: onsiteCard }, { profileId: 'p3', card: onsiteCard }],
+  ]) {
+    const doc = { schemaVersion: 1, jobs: {} };
+    mergeJobs(doc, [{ profileId: 'p1', card: remoteCard }], { now: '2026-11-30T00:00:00.000Z' });
+    doc.jobs['linkedin:4100000001'].status = 'potential';
+    doc.jobs['linkedin:4100000001'].selectedProfileId = 'p1';
+    mergeJobs(doc, entries, { now: '2026-12-01T00:00:00.000Z' });
+    const job = doc.jobs['linkedin:4100000001'];
+    assert.equal(job.workType, null);
+    assert.equal(job.workTypeConflict, true);
+    assert.equal(job.status, 'new');
+    assert.equal(job.selectedProfileId, null);
+
+    // Missing data does not clear conflict
+    mergeJobs(doc, [{ profileId: 'p1', card: nullCard }], { now: '2026-12-02T00:00:00.000Z' });
+    assert.equal(job.workType, null);
+    assert.equal(job.workTypeConflict, true);
+
+    // Fresh consistent evidence clears conflict
+    mergeJobs(doc, [{ profileId: 'p1', card: hybridCard }], { now: '2026-12-03T00:00:00.000Z' });
+    assert.equal(job.workType, 'hybrid');
+    assert.equal(job.workTypeConflict, undefined);
+  }
+
+  // One explicit + one null in the same batch is NOT a conflict (either order)
+  const docOk = { schemaVersion: 1, jobs: {} };
+  mergeJobs(docOk, [{ profileId: 'p1', card: nullCard }, { profileId: 'p2', card: remoteCard }], { now: '2026-11-30T00:00:00.000Z' });
+  assert.equal(docOk.jobs['linkedin:4100000001'].workType, 'remote');
+  assert.equal(docOk.jobs['linkedin:4100000001'].workTypeConflict, undefined);
+});
+
+test('mergeJobs protects applied, inactive, reposts, and manual/board precedence on workType', () => {
+  const remoteCard = parseSearchResults(fixture.replace('(Hybrid)', '(Remote)')).cards[0];
+  const onsiteCard = parseSearchResults(fixture.replace('(Hybrid)', '(On-site)')).cards[0];
+
+  // Applied by status and by appliedIds: preserves missing fields and prevents descriptive overwrites
+  for (const mode of ['status', 'appliedIds']) {
+    const doc = { schemaVersion: 1, jobs: {} };
+    mergeJobs(doc, [{ profileId: 'mobile', card: { ...remoteCard, workType: null, postedAt: null, location: null } }], { now: '2026-11-20T00:00:00.000Z' });
+    const job = doc.jobs['linkedin:4100000001'];
+    if (mode === 'status') job.status = 'applied';
+    mergeJobs(doc, [{ profileId: 'leader', card: onsiteCard }], {
+      now: '2026-11-30T00:00:00.000Z',
+      appliedIds: mode === 'appliedIds' ? ['linkedin:4100000001'] : [],
+    });
+    assert.equal(job.workType, null);
+    assert.equal(job.postedAt, null);
+    assert.equal(job.location, null);
+    assert.equal(job.workTypeConflict, undefined);
+  }
+
+  // Inactive skipped & non-unseen closed keep workType; reopened unseen updates workType
+  const inactiveDoc = { schemaVersion: 1, jobs: {} };
+  mergeJobs(inactiveDoc, [{ profileId: 'mobile', card: remoteCard }], { now: '2026-11-20T00:00:00.000Z' });
+  inactiveDoc.jobs['linkedin:4100000001'].status = 'skipped';
+  mergeJobs(inactiveDoc, [{ profileId: 'mobile', card: onsiteCard }], { now: '2026-11-25T00:00:00.000Z' });
+  assert.equal(inactiveDoc.jobs['linkedin:4100000001'].workType, 'remote');
+
+  inactiveDoc.jobs['linkedin:4100000001'].status = 'closed';
+  inactiveDoc.jobs['linkedin:4100000001'].closedReason = 'manual';
+  mergeJobs(inactiveDoc, [{ profileId: 'mobile', card: onsiteCard }], { now: '2026-11-26T00:00:00.000Z' });
+  assert.equal(inactiveDoc.jobs['linkedin:4100000001'].workType, 'remote');
+
+  inactiveDoc.jobs['linkedin:4100000001'].closedReason = 'unseen';
+  mergeJobs(inactiveDoc, [{ profileId: 'mobile', card: onsiteCard }], { now: '2026-11-27T00:00:00.000Z' });
+  assert.equal(inactiveDoc.jobs['linkedin:4100000001'].status, 'new');
+  assert.equal(inactiveDoc.jobs['linkedin:4100000001'].workType, 'onsite');
+
+  // Repost with different id does not change original workType
+  const repostDoc = { schemaVersion: 1, jobs: {} };
+  mergeJobs(repostDoc, [{ profileId: 'mobile', card: remoteCard }], { now: '2026-11-20T00:00:00.000Z' });
+  repostDoc.jobs['linkedin:4100000001'].status = 'potential';
+  repostDoc.jobs['linkedin:4100000001'].selectedProfileId = 'mobile';
+  mergeJobs(repostDoc, [{ profileId: 'leader', card: { ...onsiteCard, id: '4100000999', url: 'https://www.linkedin.com/jobs/view/4100000999/' } }], { now: '2026-11-25T00:00:00.000Z' });
+  assert.equal(repostDoc.jobs['linkedin:4100000001'].workType, 'remote');
+  assert.equal(repostDoc.jobs['linkedin:4100000001'].status, 'potential');
+
+  // Manual repeat never supersedes explicit board data; board takeover invalidates stale selection
+  const manualDoc = { schemaVersion: 1, jobs: {} };
+  mergeJobs(manualDoc, [{ profileId: null, card: { ...remoteCard, origin: 'manual' } }], { now: '2026-11-20T00:00:00.000Z' });
+  manualDoc.jobs['linkedin:4100000001'].status = 'potential';
+  manualDoc.jobs['linkedin:4100000001'].selectedProfileId = 'mobile';
+  mergeJobs(manualDoc, [{ profileId: 'mobile', card: onsiteCard }], { now: '2026-11-25T00:00:00.000Z' });
+  assert.equal(manualDoc.jobs['linkedin:4100000001'].workType, 'onsite');
+  assert.equal(manualDoc.jobs['linkedin:4100000001'].status, 'new');
+  assert.equal(manualDoc.jobs['linkedin:4100000001'].selectedProfileId, null);
+
+  mergeJobs(manualDoc, [{ profileId: null, card: { ...remoteCard, origin: 'manual' } }], { now: '2026-11-30T00:00:00.000Z' });
+  assert.equal(manualDoc.jobs['linkedin:4100000001'].workType, 'onsite');
 });
