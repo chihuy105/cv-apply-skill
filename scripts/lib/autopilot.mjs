@@ -1,8 +1,8 @@
 import tls from 'node:tls';
 import { selectJobs } from './applications.mjs';
-import { evaluateGates, listPending, readyApply, UNATTENDED_MATCH_PERCENT } from './apply.mjs';
+import { evaluateGates, listPending, readyApply } from './apply.mjs';
 import { effectiveCap, systemTimeZone } from './apply-limits.mjs';
-import { currentCvDecision, decideCvForJob } from './cv-match.mjs';
+import { UNATTENDED_MATCH_PERCENT, currentCvDecision, decideCvForJob, recomputeCvDecision, resolveCvDecision } from './cv-match.mjs';
 import { readDescriptionText } from './descriptions.mjs';
 import { applySettings, applyStatus, companyKey } from './settings.mjs';
 import { greenhouseRegionOfUrl } from './sources.mjs';
@@ -174,8 +174,24 @@ function timeOf(value) {
   return Number.isNaN(ms) ? 0 : ms;
 }
 
-function summary(job, profile, overlapPercent) {
-  return { jobId: job.id, title: job.title ?? null, company: job.company ?? null, source: job.source, profileId: profile.id, overlapPercent };
+function summary(job, profile, overlapPercent, matchedSkills = []) {
+  return { jobId: job.id, title: job.title ?? null, company: job.company ?? null, source: job.source, profileId: profile.id, overlapPercent, matchedSkills };
+}
+
+function reviewReasonsOf(decision) {
+  if (Array.isArray(decision.reviewReasons) && decision.reviewReasons.length > 0) return decision.reviewReasons;
+  return ['Match used external candidate data that needs refresh or review.'];
+}
+
+function reviewSummary(job, decision) {
+  return {
+    jobId: job.id,
+    title: job.title ?? null,
+    company: job.company ?? null,
+    overlapPercent: typeof decision.overlapPercent === 'number' ? decision.overlapPercent : 0,
+    matchedSkills: Array.isArray(decision.matchedSkills) ? decision.matchedSkills : [],
+    reviewReasons: reviewReasonsOf(decision),
+  };
 }
 
 export function shortlistAutopilot(home, { max = null, profileIds = [], now = new Date().toISOString(), timeZone = systemTimeZone() } = {}) {
@@ -186,8 +202,8 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
     throw new UserError('Autopilot is off; cv-apply shortlists on its own only while autopilot is on. The user turns it on with autopilot on --accept-risk after reading the notice.');
   }
   const wantedMax = parseMax(max);
-  const profilesDoc = readDocument(home, 'profiles');
-  const profiles = Array.isArray(profilesDoc.profiles) ? profilesDoc.profiles : [];
+  let profilesDoc = readDocument(home, 'profiles');
+  let profiles = Array.isArray(profilesDoc.profiles) ? profilesDoc.profiles : [];
   const onlyProfiles = Array.isArray(profileIds) ? profileIds : [];
   for (const id of onlyProfiles) {
     if (!profiles.some((profile) => profile && profile.id === id)) throw new UserError(`No search profile with id "${id}"; run profile list to see the ids.`);
@@ -196,6 +212,7 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
   const skipped = {};
   const noDescription = [];
   const needsVariant = [];
+  const needsReview = [];
   const refusals = [];
   let decided = 0;
 
@@ -210,20 +227,28 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
       if (noDescription.length < MAX_LISTED) noDescription.push(job.id);
       continue;
     }
-    if (currentCvDecision(job)) continue;
+    if (currentCvDecision(job, { home, profilesDoc })) continue;
     if (decided >= MAX_DECISIONS_PER_CALL) {
       count(skipped, 'decision-limit');
       continue;
     }
     try {
-      decideCvForJob(home, {}, { jobId: job.id, now });
-      decided += 1;
+      if (job.cvDecision && typeof job.cvDecision === 'object' && !Array.isArray(job.cvDecision)) {
+        const res = recomputeCvDecision(home, job.id, { now });
+        if (res.recomputed) decided += 1;
+        if (!res.fresh) count(skipped, 'stale-decision');
+      } else {
+        decideCvForJob(home, {}, { jobId: job.id, now });
+        decided += 1;
+      }
     } catch (err) {
       if (!(err instanceof UserError)) throw err;
       count(skipped, 'decide-failed');
     }
   }
 
+  profilesDoc = readDocument(home, 'profiles');
+  profiles = Array.isArray(profilesDoc.profiles) ? profilesDoc.profiles : [];
   const jobsDoc = readDocument(home, 'jobs');
   const appsDoc = readDocument(home, 'applications');
   const pendingDoc = readOptionalDocument(home, 'pending');
@@ -237,7 +262,7 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
   const ranked = [];
   for (const job of allJobs.filter(isNewJob)) {
     if (!unattendedSource(job) || readDescriptionText(home, job) === null) continue;
-    const decision = currentCvDecision(job);
+    const decision = currentCvDecision(job, { home, profilesDoc });
     if (!decision) continue;
     if (VARIANT_ACTIONS.has(decision.action)) {
       count(skipped, 'needs-variant');
@@ -248,22 +273,29 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
       count(skipped, 'cv');
       continue;
     }
+    if (decision.needsReview === true || decision.unverifiedExternalCandidate === true) {
+      count(skipped, 'needs-review');
+      if (needsReview.length < MAX_LISTED) needsReview.push(reviewSummary(job, decision));
+      continue;
+    }
     const overlap = typeof decision.overlapPercent === 'number' ? decision.overlapPercent : 0;
     if (overlap < UNATTENDED_MATCH_PERCENT) {
       count(skipped, 'low-match');
       continue;
     }
-    const profile = profiles.find((item) => item && item.cvId === decision.cvId && (onlyProfiles.length === 0 || onlyProfiles.includes(item.id)));
-    if (!profile) {
+    const profile = decision.profileId
+      ? profiles.find((item) => item && item.id === decision.profileId && item.cvId === decision.cvId)
+      : profiles.find((item) => item && item.cvId === decision.cvId);
+    if (!profile || (onlyProfiles.length > 0 && !onlyProfiles.includes(profile.id))) {
       count(skipped, 'profile');
       continue;
     }
-    ranked.push({ job, profile, overlap });
+    ranked.push({ job, profile, overlap, matchedSkills: Array.isArray(decision.matchedSkills) ? decision.matchedSkills : [] });
   }
   ranked.sort((a, b) => b.overlap - a.overlap || timeOf(b.job.lastSeenAt) - timeOf(a.job.lastSeenAt) || a.job.id.localeCompare(b.job.id));
 
   const selected = [];
-  for (const { job, profile, overlap } of ranked) {
+  for (const { job, profile, overlap, matchedSkills } of ranked) {
     if (selected.length >= room) {
       count(skipped, 'queue-full');
       continue;
@@ -281,16 +313,20 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
       count(skipped, failed.gate);
       continue;
     }
+    let sel;
     try {
-      selectJobs(home, [job.id], profile.id, { now });
+      sel = selectJobs(home, [job.id], profile.id, { now, unattended: true });
     } catch (err) {
       if (!(err instanceof UserError)) throw err;
       count(skipped, 'refused');
       if (refusals.length < MAX_LISTED) refusals.push({ jobId: job.id, reason: err.message });
       continue;
     }
+    const committed = sel?.selected?.[0]?.cvMatch;
+    const committedOverlap = typeof committed?.overlapPercent === 'number' ? committed.overlapPercent : overlap;
+    const committedSkills = Array.isArray(committed?.matchedSkills) ? committed.matchedSkills : matchedSkills;
     if (key) taken.add(key);
-    selected.push(summary(job, profile, overlap));
+    selected.push(summary(job, profile, committedOverlap, committedSkills));
   }
 
   return {
@@ -300,9 +336,10 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
     decided,
     skipped,
     needsVariant,
+    needsReview,
     noDescription,
     refusals,
-    note: `Only jobs with a saved description, a current CV match of ${UNATTENDED_MATCH_PERCENT}% or more, a Greenhouse (not EU), Lever or LinkedIn Easy Apply source and passing source, work type, CV, blocklist, duplicate and company checks were shortlisted, at most one per company. Nothing was opened or sent. ${UNTRUSTED_NOTE}`,
+    note: `Only jobs with a saved description, a current CV match of ${UNATTENDED_MATCH_PERCENT}% or more without review triggers, a Greenhouse (not EU), Lever or LinkedIn Easy Apply source and passing source, work type, CV, blocklist, duplicate and company checks were shortlisted, at most one per company. Generic-only matches and unverified must-haves were left in needsReview. Nothing was opened or sent. ${UNTRUSTED_NOTE}`,
   };
 }
 
@@ -316,6 +353,7 @@ function parseSince(raw, now) {
 export function reportAutopilot(home, { since = null, now = new Date().toISOString(), timeZone = systemTimeZone() } = {}) {
   const from = parseSince(since, now);
   const config = readDocument(home, 'config');
+  const profilesDoc = readDocument(home, 'profiles');
   const jobsDoc = readDocument(home, 'jobs');
   const appsDoc = readDocument(home, 'applications');
   const pendingDoc = readOptionalDocument(home, 'pending');
@@ -354,6 +392,14 @@ export function reportAutopilot(home, { since = null, now = new Date().toISOStri
       blockers: actionable(item),
       questions: item.questions.map((question) => question.label).filter((label) => typeof label === 'string' && label !== ''),
     }));
+  const review = Object.values(jobs)
+    .filter(isNewJob)
+    .filter((job) => unattendedSource(job) && readDescriptionText(home, job) !== null)
+    .map((job) => ({ job, resolved: resolveCvDecision(home, profilesDoc, job, { now }) }))
+    .filter(({ resolved }) => resolved.decision && resolved.decision.action === 'use' && (resolved.decision.needsReview === true || resolved.decision.unverifiedExternalCandidate === true))
+    .map(({ job, resolved }) => reviewSummary(job, resolved.decision))
+    .sort((a, b) => b.overlapPercent - a.overlapPercent || a.jobId.localeCompare(b.jobId))
+    .slice(0, MAX_BLOCKED_LISTED);
 
   return {
     generatedAt: now,
@@ -368,7 +414,7 @@ export function reportAutopilot(home, { since = null, now = new Date().toISOStri
       linkedinOff: settings.linkedinOff,
     },
     sent,
-    needsYou: { held, pending, blocked, unsynced: ready.unsynced },
+    needsYou: { held, pending, blocked, review, unsynced: ready.unsynced },
     queue: {
       shortlisted: ready.shortlisted,
       ready: ready.jobs.filter((item) => actionable(item).length === 0).length,

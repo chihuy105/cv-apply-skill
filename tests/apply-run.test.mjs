@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { FILL_TRACE_FILE, beginSubmit, issueToken, listPending, prepareApply, releaseHold, submissionDir } from '../scripts/lib/apply.mjs';
 import { closeApplyWindow, closeFormWindow, fillApply, questionsApply, resultApply, reviewApply, sendApply } from '../scripts/lib/apply-run.mjs';
+import { buildCvDecisionRecord } from '../scripts/lib/cv-match.mjs';
 import { FORM_PROFILE_DIR, FORM_UPLOAD_DIR } from '../scripts/lib/form-browser.mjs';
 import { FormStop, validateSnapshot } from '../scripts/lib/form-page.mjs';
 import { parseAshbyForm, parseGreenhouseForm, parseLeverForm } from '../scripts/lib/forms.mjs';
@@ -50,6 +51,30 @@ function readyGreenhouseFixture() {
   return JSON.stringify(parsed);
 }
 
+function makeFreshDecision(home, job, overrides = {}) {
+  const profilesDoc = readDocument(home, 'profiles');
+  return buildCvDecisionRecord(
+    home,
+    profilesDoc,
+    job,
+    {
+      action: 'use',
+      cvId: 'cv-backend-1',
+      profileId: 'backend',
+      overlapPercent: 75,
+      jobTags: ['Backend', 'Python', 'PostgreSQL', 'AWS'],
+      jobTagSource: 'input',
+      matchedTags: ['Backend', 'Python', 'PostgreSQL'],
+      matchedSkills: ['Python', 'PostgreSQL'],
+      matchedRoles: ['Backend'],
+      missingTags: ['AWS'],
+      missingSkills: ['AWS'],
+      ...overrides,
+    },
+    NOW,
+  );
+}
+
 function setupGreenhouse(t) {
   const home = makeHome(t);
   const jobId = 'greenhouse:4012345';
@@ -66,6 +91,7 @@ function setupGreenhouse(t) {
         description: 'Backend Python roles',
         cvId,
         cvTitle: 'Backend CV',
+        tags: ['Backend', 'Python', 'PostgreSQL', 'AWS'],
         search: {
           keywords: ['Python'],
           locations: ['Remote, Canada'],
@@ -101,7 +127,7 @@ function setupGreenhouse(t) {
   });
 
   updateDocument(home, 'jobs', (doc) => {
-    doc.jobs[jobId] = {
+    const entry = {
       id: jobId,
       source: 'greenhouse',
       sourceId: '4012345',
@@ -115,16 +141,9 @@ function setupGreenhouse(t) {
       workType: 'remote',
       descriptionSha256: null,
       alternates: [],
-      cvDecision: {
-        action: 'use',
-        cvId,
-        profileId,
-        overlapPercent: 75,
-        jobTitle: title,
-        descriptionSha256: null,
-        decidedAt: NOW,
-      },
     };
+    entry.cvDecision = makeFreshDecision(home, entry, { cvId, profileId, overlapPercent: 75 });
+    doc.jobs[jobId] = entry;
   });
 
   const form = parseGreenhouseForm(readyGreenhouseFixture());
@@ -187,6 +206,7 @@ function setupLever(t, { location = 'Remote, Canada' } = {}) {
         description: 'Backend roles',
         cvId,
         cvTitle: 'Backend CV',
+        tags: ['Backend', 'Python', 'PostgreSQL', 'AWS'],
         search: {
           keywords: ['Python'],
           locations: ['Remote, Canada'],
@@ -222,7 +242,7 @@ function setupLever(t, { location = 'Remote, Canada' } = {}) {
   });
 
   updateDocument(home, 'jobs', (doc) => {
-    doc.jobs[jobId] = {
+    const entry = {
       id: jobId,
       source: 'lever',
       sourceId: uuid,
@@ -236,16 +256,9 @@ function setupLever(t, { location = 'Remote, Canada' } = {}) {
       workType: 'remote',
       descriptionSha256: null,
       alternates: [],
-      cvDecision: {
-        action: 'use',
-        cvId,
-        profileId,
-        overlapPercent: 75,
-        jobTitle: title,
-        descriptionSha256: null,
-        decidedAt: NOW,
-      },
     };
+    entry.cvDecision = makeFreshDecision(home, entry, { cvId, profileId, overlapPercent: 75 });
+    doc.jobs[jobId] = entry;
   });
 
   const form = parseLeverForm(leverHtml);
@@ -1865,6 +1878,7 @@ function setupAshby(t) {
         description: 'Backend roles',
         cvId,
         cvTitle: 'Backend CV',
+        tags: ['Backend', 'Python', 'PostgreSQL', 'AWS'],
         search: {
           keywords: ['Python'],
           locations: ['Remote, Canada'],
@@ -1900,7 +1914,7 @@ function setupAshby(t) {
   });
 
   updateDocument(home, 'jobs', (doc) => {
-    doc.jobs[jobId] = {
+    const entry = {
       id: jobId,
       source: 'ashby',
       sourceId: uuid,
@@ -1914,16 +1928,9 @@ function setupAshby(t) {
       workType: 'remote',
       descriptionSha256: null,
       alternates: [],
-      cvDecision: {
-        action: 'use',
-        cvId,
-        profileId,
-        overlapPercent: 75,
-        jobTitle: title,
-        descriptionSha256: null,
-        decidedAt: NOW,
-      },
     };
+    entry.cvDecision = makeFreshDecision(home, entry, { cvId, profileId, overlapPercent: 75 });
+    doc.jobs[jobId] = entry;
   });
 
   return { home, jobId, uuid, profileId, cvId };
@@ -2829,6 +2836,7 @@ function setupLinkedIn(t, { email = 'alex@example.com', phone = '+84 123 456 789
         description: 'Backend Python roles',
         cvId,
         cvTitle: 'Backend CV',
+        tags: ['Backend', 'Python', 'PostgreSQL', 'AWS'],
         search: { keywords: ['Python'], locations: ['Testland'], workTypes: ['remote'], seniority: ['mid-senior'], postedWithin: 'week' },
       },
       NOW,
@@ -2859,7 +2867,7 @@ function setupLinkedIn(t, { email = 'alex@example.com', phone = '+84 123 456 789
   });
 
   updateDocument(home, 'jobs', (doc) => {
-    doc.jobs[jobId] = {
+    const entry = {
       id: jobId,
       source: 'linkedin',
       sourceId: '4000000001',
@@ -2873,8 +2881,9 @@ function setupLinkedIn(t, { email = 'alex@example.com', phone = '+84 123 456 789
       workType: 'remote',
       descriptionSha256: null,
       alternates: [],
-      cvDecision: { action: 'use', cvId, profileId, overlapPercent: 85, jobTitle: 'Senior Engineer', descriptionSha256: null, decidedAt: NOW },
     };
+    entry.cvDecision = makeFreshDecision(home, entry, { cvId, profileId, overlapPercent: 85 });
+    doc.jobs[jobId] = entry;
   });
 
   return { home, jobId, profileDir, cookieFile: join(profileDir, 'Cookies') };
@@ -3940,4 +3949,24 @@ test('reviewShots clears stale files, stops on mismatch during capture, and stop
     assert.equal(res.kind, 'mismatch');
     assert.deepEqual(res.screenshots, ['submissions/linkedin_4000000001/review-1.png']);
   }
+});
+
+test('sendApply refuses and persists recomputed cvDecision when profile tags change after fillApply', (t) => {
+  const { home, jobId, form } = setupGreenhouse(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(plan.ready, true);
+  const harness = createFakeBrowserHarness(home, plan, form);
+  const filled = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(filled.outcome, 'review');
+
+  updateDocument(home, 'profiles', (doc) => {
+    doc.profiles[0].tags = ['Rust'];
+  });
+  assert.throws(
+    () => sendApply(home, jobId, { token: filled.sendToken, browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS }),
+    (err) => err instanceof UserError && /needs-variant-confirm|CV match changed/.test(err.message),
+  );
+  const updated = readDocument(home, 'jobs').jobs[jobId].cvDecision;
+  assert.equal(updated.action, 'needs-variant-confirm');
+  assert.equal(updated.overlapPercent, 0);
 });
