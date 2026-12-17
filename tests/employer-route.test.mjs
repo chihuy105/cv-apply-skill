@@ -18,6 +18,7 @@ import { closeApplyWindow, fillApply, questionsApply, resultApply, reviewApply, 
 import { FORM_PROFILE_DIR } from '../scripts/lib/form-browser.mjs';
 import { validateSnapshot } from '../scripts/lib/form-page.mjs';
 import { parseGreenhouseForm, parseLeverForm } from '../scripts/lib/forms.mjs';
+import { buildCvDecisionRecord } from '../scripts/lib/cv-match.mjs';
 import { forgetDescription } from '../scripts/lib/descriptions.mjs';
 import { newRunSummary, runDiscovery } from '../scripts/lib/discover.mjs';
 import { parseLinkedInRead } from '../scripts/lib/linkedin-apply.mjs';
@@ -55,6 +56,30 @@ function makeHome(t) {
   return home;
 }
 
+function makeFreshDecision(home, job, overrides = {}) {
+  const profilesDoc = readDocument(home, 'profiles');
+  return buildCvDecisionRecord(
+    home,
+    profilesDoc,
+    job,
+    {
+      action: 'use',
+      cvId: 'cv-backend-1',
+      profileId: 'backend',
+      overlapPercent: 85,
+      jobTags: ['Backend', 'Python', 'PostgreSQL', 'AWS'],
+      jobTagSource: 'input',
+      matchedTags: ['Backend', 'Python', 'PostgreSQL'],
+      matchedSkills: ['Python', 'PostgreSQL'],
+      matchedRoles: ['Backend'],
+      missingTags: ['AWS'],
+      missingSkills: ['AWS'],
+      ...overrides,
+    },
+    NOW,
+  );
+}
+
 function setupProfileAndApplicant(home, { linkedin = true, greenhouse = false, lever = false, ashby = false } = {}) {
   updateDocument(home, 'profiles', (doc) => {
     const profile = upsertProfile(
@@ -65,6 +90,7 @@ function setupProfileAndApplicant(home, { linkedin = true, greenhouse = false, l
         description: 'Backend roles',
         cvId: 'cv-backend-1',
         cvTitle: 'Backend CV',
+        tags: ['Backend', 'Python', 'PostgreSQL', 'AWS'],
         search: {
           keywords: ['Backend', 'Engineer', 'Python', 'Platform'],
           locations: ['Remote, Canada', 'Remote'],
@@ -454,15 +480,8 @@ test('1. Gap 4 end-to-end: LinkedIn non-Easy-Apply then Greenhouse US discovers 
   assert.equal(listed.jobs[0].applyRoute.region, 'us');
 
   updateDocument(home, 'jobs', (doc) => {
-    doc.jobs['linkedin:4000000001'].cvDecision = {
-      action: 'use',
-      cvId: 'cv-backend-1',
-      profileId: 'backend',
-      overlapPercent: 85,
-      jobTitle: 'Backend Engineer (Python)',
-      descriptionSha256: doc.jobs['linkedin:4000000001'].descriptionSha256,
-      decidedAt: NOW,
-    };
+    const job = doc.jobs['linkedin:4000000001'];
+    job.cvDecision = makeFreshDecision(home, job);
   });
   const selected = selectJobs(home, ['greenhouse:4012345'], 'backend', { now: NOW });
   assert.equal(selected.selected[0].id, 'linkedin:4000000001');
@@ -606,7 +625,7 @@ test('3. Greenhouse EU vs US region enforcement on alternate route and cached fo
   updateDocument(home, 'config', (config) => enableUnattended(config, true, NOW));
 
   updateDocument(home, 'jobs', (doc) => {
-    doc.jobs['linkedin:4000000020'] = {
+    const entry = {
       id: 'linkedin:4000000020',
       source: 'linkedin',
       sourceId: '4000000020',
@@ -621,8 +640,9 @@ test('3. Greenhouse EU vs US region enforcement on alternate route and cached fo
       alternates: [
         { id: 'greenhouse:770011', url: 'https://job-boards.greenhouse.io/euroco/jobs/770011', board: 'euroco', region: 'us', firstSeenAt: NOW, lastSeenAt: NOW },
       ],
-      cvDecision: { action: 'use', cvId: 'cv-backend-1', profileId: 'backend', overlapPercent: 85, jobTitle: 'EU Engineer', descriptionSha256: null, decidedAt: NOW },
     };
+    entry.cvDecision = makeFreshDecision(home, entry);
+    doc.jobs['linkedin:4000000020'] = entry;
   });
 
   const fetchEu = fakeFetchFor([
@@ -754,23 +774,26 @@ test('6. Confirmed unsupported Greenhouse careers site falls back to another ver
   const home = makeHome(t);
   setupProfileAndApplicant(home, { linkedin: true, greenhouse: true });
 
-  const makeJob = (withEasyApply) => ({
-    id: 'linkedin:4000000050',
-    source: 'linkedin',
-    sourceId: '4000000050',
-    url: 'https://www.linkedin.com/jobs/view/4000000050/',
-    title: 'Careers Site Role',
-    company: 'CustomCo',
-    location: 'Remote, Canada',
-    workType: 'remote',
-    easyApply: withEasyApply,
-    status: 'potential',
-    selectedProfileId: 'backend',
-    alternates: [
-      { id: 'greenhouse:550011', url: 'https://job-boards.greenhouse.io/customco/jobs/550011', board: 'customco', region: 'us', firstSeenAt: NOW, lastSeenAt: NOW },
-    ],
-    cvDecision: { action: 'use', cvId: 'cv-backend-1', profileId: 'backend', overlapPercent: 85, jobTitle: 'Careers Site Role', descriptionSha256: null, decidedAt: NOW },
-  });
+  const makeJob = (withEasyApply) => {
+    const entry = {
+      id: 'linkedin:4000000050',
+      source: 'linkedin',
+      sourceId: '4000000050',
+      url: 'https://www.linkedin.com/jobs/view/4000000050/',
+      title: 'Careers Site Role',
+      company: 'CustomCo',
+      location: 'Remote, Canada',
+      workType: 'remote',
+      easyApply: withEasyApply,
+      status: 'potential',
+      selectedProfileId: 'backend',
+      alternates: [
+        { id: 'greenhouse:550011', url: 'https://job-boards.greenhouse.io/customco/jobs/550011', board: 'customco', region: 'us', firstSeenAt: NOW, lastSeenAt: NOW },
+      ],
+    };
+    entry.cvDecision = makeFreshDecision(home, entry);
+    return entry;
+  };
 
   saveForm(home, 'greenhouse:550011', {
     jobId: 'linkedin:4000000050',
@@ -809,7 +832,7 @@ test('7. Mixed enabled routes: route="linkedin" pins assisted first-read through
 
   const ashbyId = '2b3c4d5e-0000-4000-8000-000000000001';
   updateDocument(home, 'jobs', (doc) => {
-    doc.jobs[`ashby:${ashbyId}`] = {
+    const entry = {
       id: `ashby:${ashbyId}`,
       source: 'ashby',
       sourceId: ashbyId,
@@ -825,8 +848,9 @@ test('7. Mixed enabled routes: route="linkedin" pins assisted first-read through
       alternates: [
         { id: 'linkedin:4000000060', url: 'https://www.linkedin.com/jobs/view/4000000060/', firstSeenAt: NOW, lastSeenAt: NOW, easyApply: true },
       ],
-      cvDecision: { action: 'use', cvId: 'cv-backend-1', profileId: 'backend', overlapPercent: 85, jobTitle: 'Mixed Route Role', descriptionSha256: null, decidedAt: NOW },
     };
+    entry.cvDecision = makeFreshDecision(home, entry);
+    doc.jobs[`ashby:${ashbyId}`] = entry;
   });
 
   // Assisted default picks Ashby, so explicit route:'linkedin' pins LinkedIn first-read
@@ -872,7 +896,7 @@ test('8. Persisted destination routes resultApply, closeApplyWindow, and recordA
   setupProfileAndApplicant(home, { linkedin: true, greenhouse: true });
 
   updateDocument(home, 'jobs', (doc) => {
-    doc.jobs['linkedin:4000000070'] = {
+    const entry = {
       id: 'linkedin:4000000070',
       source: 'linkedin',
       sourceId: '4000000070',
@@ -887,8 +911,9 @@ test('8. Persisted destination routes resultApply, closeApplyWindow, and recordA
       alternates: [
         { id: 'greenhouse:660011', url: 'https://job-boards.greenhouse.io/stopco/jobs/660011', board: 'stopco', region: 'us', firstSeenAt: NOW, lastSeenAt: NOW },
       ],
-      cvDecision: { action: 'use', cvId: 'cv-backend-1', profileId: 'backend', overlapPercent: 85, jobTitle: 'Stop Route Role', descriptionSha256: null, decidedAt: NOW },
     };
+    entry.cvDecision = makeFreshDecision(home, entry);
+    doc.jobs['linkedin:4000000070'] = entry;
   });
 
   const fetchImpl = fakeFetchFor([

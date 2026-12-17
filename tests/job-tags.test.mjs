@@ -14,7 +14,9 @@ import {
   canonicalTagKey,
   extractCvTags,
   extractJobTags,
+  isRoleTag,
   normalizeTag,
+  tagKind,
 } from '../scripts/lib/job-tags.mjs';
 import { mergeJobs } from '../scripts/lib/jobs.mjs';
 import { upsertProfile } from '../scripts/lib/settings.mjs';
@@ -358,4 +360,89 @@ test('extractCvTags ranks a repeated skill above an earlier single mention', () 
   assert.deepEqual(tags.slice(0, 3), ['flutter', 'dart', 'java']);
   assert.deepEqual(extractCvTags('Office manager with ten years of reporting.'), []);
   assert.deepEqual(extractCvTags(''), []);
+});
+
+test('tagKind and isRoleTag classify role tags vs skill and custom tags', () => {
+  for (const role of ['mobile', 'Backend', 'front-end', 'full stack', 'devops', 'sre', 'data engineering', 'data science', 'ml', 'qa', 'security']) {
+    assert.equal(tagKind(role), 'role', `${role} should be role`);
+    assert.equal(isRoleTag(role), true, `${role} should be isRoleTag`);
+  }
+  for (const skill of ['flutter', 'Go', 'PostgreSQL', 'LangGraph']) {
+    assert.equal(tagKind(skill), 'skill', `${skill} should be skill`);
+    assert.equal(isRoleTag(skill), false, `${skill} should not be isRoleTag`);
+  }
+});
+
+test('generic mobile collaboration description yields only role tag and empty must-haves', () => {
+  const res = extractJobTags({
+    title: 'Mobile Application Developer',
+    description: [
+      'About the role',
+      'Collaborate across product and design teams to deliver great customer experiences.',
+      'Requirements',
+      '- Strong communication and collaboration skills',
+      '- Ownership and teamwork in a fast-paced environment',
+    ].join('\n'),
+  });
+  assert.deepEqual(res.tags, ['mobile']);
+  assert.deepEqual(res.mustHaveTags, []);
+  assert.deepEqual(res.mustHaveGroups, []);
+  assert.deepEqual(res.unverifiedRequirements, []);
+});
+
+test('extractJobTags detects mandatory skill groups and excludes optional or example alternatives', () => {
+  const mandatory = extractJobTags({
+    title: 'Backend Engineer (Go)',
+    description: [
+      'Requirements',
+      '- Must have Go or Rust',
+      '- Required: PostgreSQL',
+    ].join('\n'),
+  });
+  assert.deepEqual(mandatory.mustHaveGroups, [['go'], ['go', 'rust'], ['postgresql']]);
+  assert.deepEqual(mandatory.mustHaveTags, ['go', 'rust', 'postgresql']);
+
+  const optional = extractJobTags({
+    title: 'Software Engineer',
+    description: [
+      'Requirements',
+      '- Bonus: Go or Rust is a plus',
+      '- Languages such as Go, Rust, or similar',
+      'Preferred',
+      '- Go or Rust',
+    ].join('\n'),
+  });
+  assert.deepEqual(optional.mustHaveGroups, []);
+  assert.deepEqual(optional.mustHaveTags, []);
+});
+
+test('extractJobTags flags unverified mandatory requirements and excludes optional clearance and license boilerplate', () => {
+  const hard = extractJobTags({
+    title: 'Enterprise Systems Engineer',
+    description: [
+      'Requirements',
+      '- Active US security clearance required',
+      '- Fluent in German is required',
+      '- Must hold an active CPA license',
+      '- Must reside in Germany',
+      'Must-haves',
+      '- 5+ years of SAP ABAP',
+    ].join('\n'),
+  });
+  assert.equal(hard.unverifiedRequirements.length, 5);
+  assert.match(hard.unverifiedRequirements[0], /security clearance/i);
+  assert.match(hard.unverifiedRequirements[1], /German/i);
+  assert.match(hard.unverifiedRequirements[2], /CPA license/i);
+  assert.match(hard.unverifiedRequirements[3], /reside in Germany/i);
+  assert.match(hard.unverifiedRequirements[4], /SAP ABAP/i);
+
+  const soft = extractJobTags({
+    title: 'Software Engineer',
+    description: [
+      'Requirements',
+      '- Active UK Security clearance or ability to obtain clearance is beneficial but not necessary',
+      '- Java is used under license from Oracle; trademark notice applies',
+    ].join('\n'),
+  });
+  assert.deepEqual(soft.unverifiedRequirements, []);
 });

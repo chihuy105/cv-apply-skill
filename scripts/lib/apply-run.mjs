@@ -45,7 +45,7 @@ import {
 import { loadForm, requireJobId, resolveForm, saveForm } from './questions.mjs';
 import { listReviewShots } from './review-shots.mjs';
 import { findCanonicalJob, jobRoutes, selectApplyRoute, selectFormRoute } from './sources.mjs';
-import { UserError, acquireApplyLock, browserSessions, readApplyLock, readDocument, readOptionalDocument, releaseApplyLock, withLock } from './store.mjs';
+import { UserError, acquireApplyLock, browserSessions, readApplyLock, readDocument, readOptionalDocument, releaseApplyLock, withLock, writeDocument } from './store.mjs';
 
 const DEFAULT_LIMITS = {
   formReadyMs: 20000,
@@ -167,6 +167,10 @@ function loadContext(home, requestedId, { now, timeZone, requireLock, checkPacin
     preferredRouteId: plan.route?.id ?? null,
   });
 
+  if (evaluation.cvDecisionRecomputed && evaluation.cvDecision) {
+    job.cvDecision = evaluation.cvDecision;
+    writeDocument(home, 'jobs', jobsDoc);
+  }
   if (plan.source !== evaluation.route.source || (plan.url ?? null) !== (evaluation.route.url ?? null) || (plan.route?.id ?? plan.jobId) !== evaluation.route.id) {
     throw new UserError('The application route changed since the apply plan was prepared; run apply prepare again.');
   }
@@ -190,6 +194,16 @@ function loadContext(home, requestedId, { now, timeZone, requireLock, checkPacin
   const planSignature = JSON.stringify((plan.fields ?? []).map((field) => [field.fieldKey, field.value, field.origin]));
   if (currentSignature !== planSignature) {
     throw new UserError('The saved answers or the form changed since the apply plan was prepared; run apply prepare again.');
+  }
+  if (
+    evaluation.cvDecision &&
+    (!plan.cvDecision ||
+      plan.cvDecision.fingerprint !== evaluation.cvDecision.fingerprint ||
+      plan.cvDecision.cvId !== evaluation.cvDecision.cvId ||
+      plan.cvDecision.overlapPercent !== evaluation.cvDecision.overlapPercent ||
+      Boolean(plan.cvDecision.needsReview) !== Boolean(evaluation.cvDecision.needsReview))
+  ) {
+    throw new UserError('The CV match changed since the apply plan was prepared; run apply prepare again.');
   }
 
   let lock;
