@@ -1,11 +1,11 @@
 import tls from 'node:tls';
 import { selectJobs } from './applications.mjs';
-import { evaluateGates, listPending, readyApply } from './apply.mjs';
+import { evaluateGates, isGreenhouseFormUnsupported, listPending, readyApply } from './apply.mjs';
 import { effectiveCap, systemTimeZone } from './apply-limits.mjs';
 import { UNATTENDED_MATCH_PERCENT, currentCvDecision, decideCvForJob, recomputeCvDecision, resolveCvDecision } from './cv-match.mjs';
 import { readDescriptionText } from './descriptions.mjs';
 import { applySettings, applyStatus, companyKey } from './settings.mjs';
-import { greenhouseRegionOfUrl } from './sources.mjs';
+import { findCanonicalJob, publicRoute, unattendedApplyRoute } from './sources.mjs';
 import { UserError, assertNoApplyLock, readDocument, readOptionalDocument } from './store.mjs';
 
 export const DASHBOARD_URL = 'https://cvbuilderkit.com/applications';
@@ -158,13 +158,6 @@ function isNewJob(job) {
   return Boolean(job) && typeof job === 'object' && (job.status ?? 'new') === 'new' && job.hidden !== true && typeof job.id === 'string';
 }
 
-function unattendedSource(job) {
-  if (job.source === 'lever') return true;
-  if (job.source === 'greenhouse') return greenhouseRegionOfUrl(job.url) !== 'eu' && !String(job.sourceId ?? '').startsWith('eu-');
-  if (job.source === 'linkedin') return job.easyApply === true;
-  return false;
-}
-
 function count(map, key) {
   map[key] = (map[key] ?? 0) + 1;
 }
@@ -174,8 +167,17 @@ function timeOf(value) {
   return Number.isNaN(ms) ? 0 : ms;
 }
 
-function summary(job, profile, overlapPercent, matchedSkills = []) {
-  return { jobId: job.id, title: job.title ?? null, company: job.company ?? null, source: job.source, profileId: profile.id, overlapPercent, matchedSkills };
+function summary(job, profile, overlapPercent, matchedSkills = [], route = null) {
+  return {
+    jobId: job.id,
+    title: job.title ?? null,
+    company: job.company ?? null,
+    source: route?.source ?? job.source,
+    route: route ? publicRoute(route) : null,
+    profileId: profile.id,
+    overlapPercent,
+    matchedSkills,
+  };
 }
 
 function reviewReasonsOf(decision) {
@@ -216,9 +218,12 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
   const refusals = [];
   let decided = 0;
 
+  const isRouteRejected = isGreenhouseFormUnsupported(home);
+  const unattendedRoute = (job) => unattendedApplyRoute(job, config, { isRouteRejected });
+
   const candidates = Object.values(jobsOf(readDocument(home, 'jobs'))).filter(isNewJob);
   for (const job of candidates) {
-    if (!unattendedSource(job)) {
+    if (!unattendedRoute(job)) {
       count(skipped, 'not-unattended-source');
       continue;
     }
@@ -261,7 +266,7 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
   const taken = new Set(queued.map((job) => companyKey(job.company)).filter(Boolean));
   const ranked = [];
   for (const job of allJobs.filter(isNewJob)) {
-    if (!unattendedSource(job) || readDescriptionText(home, job) === null) continue;
+    if (!unattendedRoute(job) || readDescriptionText(home, job) === null) continue;
     const decision = currentCvDecision(job, { home, profilesDoc });
     if (!decision) continue;
     if (VARIANT_ACTIONS.has(decision.action)) {
@@ -307,7 +312,7 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
     }
     const probe = { ...job, status: 'potential', selectedProfileId: profile.id };
     const evaluation = evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pendingDoc, job: probe, mode: 'auto', now, timeZone, ignorePacing: true });
-    const required = job.source === 'linkedin' ? [...SHORTLIST_GATES, 'form'] : SHORTLIST_GATES;
+    const required = evaluation.route.source === 'linkedin' ? [...SHORTLIST_GATES, 'form'] : SHORTLIST_GATES;
     const failed = evaluation.gates.find((gate) => required.includes(gate.gate) && !gate.ok);
     if (failed) {
       count(skipped, failed.gate);
@@ -326,7 +331,7 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
     const committedOverlap = typeof committed?.overlapPercent === 'number' ? committed.overlapPercent : overlap;
     const committedSkills = Array.isArray(committed?.matchedSkills) ? committed.matchedSkills : matchedSkills;
     if (key) taken.add(key);
-    selected.push(summary(job, profile, committedOverlap, committedSkills));
+    selected.push(summary(job, profile, committedOverlap, committedSkills, evaluation.route));
   }
 
   return {
@@ -362,7 +367,12 @@ export function reportAutopilot(home, { since = null, now = new Date().toISOStri
   const status = applyStatus({ config, pending: pendingDoc, applications: appsDoc, applyLock: null, now, timeZone });
   const lists = listPending(home);
   const ready = readyApply(home, { now, timeZone });
-  const nameOf = (jobId, own) => ({ title: own?.title ?? jobs[jobId]?.title ?? null, company: own?.company ?? jobs[jobId]?.company ?? null });
+  const isRouteRejected = isGreenhouseFormUnsupported(home);
+  const jobOf = (jobId) => findCanonicalJob(jobs, jobId);
+  const nameOf = (jobId, own) => {
+    const job = jobOf(jobId);
+    return { title: own?.title ?? job?.title ?? null, company: own?.company ?? job?.company ?? null };
+  };
   const fromMs = Date.parse(from);
 
   const sent = (Array.isArray(appsDoc.applications) ? appsDoc.applications : [])
@@ -372,7 +382,7 @@ export function reportAutopilot(home, { since = null, now = new Date().toISOStri
     .map((item) => ({
       jobId: item.jobId,
       ...nameOf(item.jobId, item),
-      source: item.source ?? jobs[item.jobId]?.source ?? null,
+      source: item.source ?? jobOf(item.jobId)?.source ?? null,
       submittedAt: item.submittedAt,
       mode: item.mode ?? 'manual',
       synced: typeof item.remoteId === 'string' && item.remoteId.trim() !== '',
@@ -394,7 +404,7 @@ export function reportAutopilot(home, { since = null, now = new Date().toISOStri
     }));
   const review = Object.values(jobs)
     .filter(isNewJob)
-    .filter((job) => unattendedSource(job) && readDescriptionText(home, job) !== null)
+    .filter((job) => unattendedApplyRoute(job, config, { isRouteRejected }) !== null && readDescriptionText(home, job) !== null)
     .map((job) => ({ job, resolved: resolveCvDecision(home, profilesDoc, job, { now }) }))
     .filter(({ resolved }) => resolved.decision && resolved.decision.action === 'use' && (resolved.decision.needsReview === true || resolved.decision.unverifiedExternalCandidate === true))
     .map(({ job, resolved }) => reviewSummary(job, resolved.decision))

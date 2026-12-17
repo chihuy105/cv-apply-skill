@@ -199,6 +199,8 @@ function resolveJobAndFormId(home, requestedId, { routeId = null, route = null, 
       else if (anyExisting) formId = anyExisting;
       else formId = canonicalId;
     }
+  } else if (route !== null && route !== undefined && route !== '') {
+    throw new UserError(`${requestedId} is not in jobs.json; run job list to find the job id.`);
   }
   const verifiedIds = new Set(job ? verifiedJobIds(job) : [canonicalId]);
   return { job, jobs, canonicalId, formId, verifiedIds };
@@ -641,7 +643,7 @@ export function resolveForm(home, jobId, { routeId = null, route = null, config 
   };
 }
 
-export function answerQuestion(home, input, { now = new Date().toISOString() } = {}) {
+export function answerQuestion(home, input, { now = new Date().toISOString(), route = null } = {}) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new UserError('The answer must be a JSON object.');
   for (const key of Object.keys(input)) {
     if (!ANSWER_KEYS.includes(key)) throw new UserError(`${key} is not accepted; cv-apply sets the category, sensitivity and allowed reuse itself. Accepted keys: ${ANSWER_KEYS.join(', ')}.`);
@@ -649,7 +651,7 @@ export function answerQuestion(home, input, { now = new Date().toISOString() } =
   const requestedId = requireJobId(input.jobId);
   if (typeof input.questionId !== 'string' || !input.questionId) throw new UserError('questionId is required; take it from apply questions or question list --job.');
   if (input.fieldKey !== undefined && typeof input.fieldKey !== 'string') throw new UserError('fieldKey must be text.');
-  const { job, canonicalId, formId, verifiedIds } = resolveJobAndFormId(home, requestedId, { config: readConfigSafe(home) });
+  const { job, canonicalId, formId, verifiedIds } = resolveJobAndFormId(home, requestedId, { route, config: readConfigSafe(home) });
   if (!job) throw new UserError(`${requestedId} is not in jobs.json.`);
   const form = loadForm(home, formId, { missingJobId: canonicalId });
   const field = form.fields.find((item) => item.questionId === input.questionId && (input.fieldKey === undefined || item.fieldKey === input.fieldKey));
@@ -709,8 +711,8 @@ export function answerQuestion(home, input, { now = new Date().toISOString() } =
   });
 }
 
-export function listQuestions(home, { jobId = null } = {}) {
-  if (jobId !== null) return resolveForm(home, jobId);
+export function listQuestions(home, { jobId = null, route = null } = {}) {
+  if (jobId !== null) return resolveForm(home, jobId, { route });
   return bankOf(readDocument(home, 'questions')).map((entry) => ({
     id: entry.id,
     text: entry.text ?? null,
@@ -721,14 +723,14 @@ export function listQuestions(home, { jobId = null } = {}) {
   }));
 }
 
-export function searchOptions(home, { jobId, questionId, search }) {
+export function searchOptions(home, { jobId, questionId, search, route = null }) {
   const id = requireJobId(jobId);
   if (typeof questionId !== 'string' || !questionId) throw new UserError('question options needs a question id from apply questions or question list --job.');
   const text = typeof search === 'string' ? search.trim() : '';
   if (text.length < MIN_SEARCH || text.length > MAX_SEARCH || foldText(text).replace(/ /g, '').length < MIN_SEARCH) {
     throw new UserError(`--search must be ${MIN_SEARCH} to ${MAX_SEARCH} characters with at least ${MIN_SEARCH} letters or digits.`);
   }
-  const { canonicalId, formId } = resolveJobAndFormId(home, id, { config: readConfigSafe(home) });
+  const { canonicalId, formId } = resolveJobAndFormId(home, id, { route, config: readConfigSafe(home) });
   const form = loadForm(home, formId, { missingJobId: canonicalId });
   const field = form.fields.find((item) => item.questionId === questionId);
   if (!field) throw new UserError(`${questionId} is not a question on the saved form of ${canonicalId}; run question list --job ${canonicalId} to see its questions.`);

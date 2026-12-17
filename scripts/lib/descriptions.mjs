@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, w
 import { join } from 'node:path';
 import { createDuplicateIndex, lastSeenTime } from './dedupe.mjs';
 import { toText } from './jobs.mjs';
+import { collectAppliedKeys, jobIdentityKeys } from './sources.mjs';
 import { UserError, readDocument, updateDocument } from './store.mjs';
 
 export const MAX_DESCRIPTION = 50000;
@@ -142,9 +143,14 @@ export function saveBoardDescriptions(home, doc, texts, { now, onlyMissing = fal
 
 export function pruneDescriptions(home, doc, { now, appliedIds = [] }) {
   const nowTime = timeOf(now);
-  const applied = new Set(appliedIds);
-  const isApplied = (job) => job.status === 'applied' || applied.has(job.id);
-  const jobs = Object.values(doc.jobs ?? {}).filter((job) => job && typeof job === 'object');
+  const jobsMap = doc.jobs && typeof doc.jobs === 'object' && !Array.isArray(doc.jobs) ? doc.jobs : {};
+  const jobs = Object.values(jobsMap).filter((job) => job && typeof job === 'object');
+  const appliedEntries = [
+    ...Array.from(appliedIds ?? []).filter((id) => typeof id === 'string' && id).map((jobId) => ({ jobId })),
+    ...jobs.filter((job) => job.status === 'applied' && typeof job.id === 'string' && job.id).map((job) => ({ jobId: job.id })),
+  ];
+  const applied = collectAppliedKeys(jobsMap, appliedEntries);
+  const isApplied = (job) => job.status === 'applied' || jobIdentityKeys(job).some((key) => applied.has(key));
   let removed = 0;
   const drop = (job) => {
     if (removeDescriptionFile(home, job)) removed += 1;
