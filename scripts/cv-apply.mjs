@@ -182,6 +182,8 @@ function publicReadiness(readiness) {
     setupComplete: readiness.setupComplete,
     ready: readiness.ready,
     canSendNow: readiness.canSendNow,
+    setupBlockers: readiness.setupBlockers,
+    reasons: readiness.reasons,
     timeZone: readiness.timeZone,
     generatedAt: readiness.generatedAt,
     pausedToday: readiness.pausedToday,
@@ -193,7 +195,6 @@ function publicReadiness(readiness) {
     routes: readiness.routes,
     queue: readiness.queue,
     nextRestart: readiness.nextRestart,
-    reasons: readiness.reasons,
   };
 }
 
@@ -592,14 +593,7 @@ async function run(argv) {
         if (!preflight.setupComplete) {
           throw new UserError(`Autopilot cannot start yet: ${preflight.blockers.map((blocker) => `${blocker.reason} ${blocker.fix}`).join(' ')}`);
         }
-        print({
-          ...updateDocument(home, 'config', (config) => enableAutopilot(config, true)),
-          warnings: preflight.warnings,
-          ready: preflight.ready,
-          canSendNow: preflight.canSendNow,
-          routes: preflight.routes,
-          nextRestart: preflight.nextRestart,
-        });
+        print({ ...updateDocument(home, 'config', (config) => enableAutopilot(config, true)), warnings: preflight.warnings });
         return 0;
       }
       if (sub === 'off' && rest.length === 0) {

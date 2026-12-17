@@ -1984,12 +1984,10 @@ test('discover accounts once per distinct LinkedIn ID across sightings, exclusio
     clock: () => new Date(FIXED_TIME),
   });
   assert.equal(exitCode, 0);
-  // ATS must not widen Mobile Developer -> Mobile Application Developer
   const jobs = readDocument(home, 'jobs').jobs;
   assert.equal(jobs['greenhouse:901'], undefined);
   assert.ok(jobs['greenhouse:902']);
 
-  // Exact matches (4300000110, 4300000111) are opened before newer variant (4300000109), and 4300000112 is deferred by cap
   const openedUrls = calls.filter((call) => call.method === 'open' && call.url.includes('/jobs/view/')).map((call) => call.url);
   assert.deepEqual(openedUrls, [
     'https://www.linkedin.com/jobs/view/4300000110/',
@@ -2036,7 +2034,6 @@ test('discover accounts once per distinct LinkedIn ID across sightings, exclusio
 });
 
 test('discover explains zero selections for no hits, excluded-only, detail off, and reconciles interrupted reads', async (t) => {
-  // 1. No hits
   const noHitsHome = setupHome(t, { withLeader: false });
   updateDocument(noHitsHome, 'config', (config) => {
     config.autoSubmit.dailyCap = 5;
@@ -2050,7 +2047,6 @@ test('discover explains zero selections for no hits, excluded-only, detail off, 
   assert.ok(noHits.summary.descriptions.jobPages.reason);
   assert.match(readFileSync(join(noHitsHome, noHits.summary.files.markdown), 'utf8'), /## LinkedIn job pages[\s\S]*0 distinct LinkedIn jobs/);
 
-  // 2. All excluded (title mismatch)
   const exclHome = setupHome(t, { withLeader: false });
   updateDocument(exclHome, 'config', (config) => {
     config.autoSubmit.dailyCap = 5;
@@ -2066,7 +2062,6 @@ test('discover explains zero selections for no hits, excluded-only, detail off, 
   assert.match(excl.summary.descriptions.jobPages.reason, /0 of 1 distinct LinkedIn/);
   assert.match(readFileSync(join(exclHome, excl.summary.files.markdown), 'utf8'), /## LinkedIn job pages/);
 
-  // 3. Detail off (perRun: 0) with eligible jobs
   const offHome = setupHome(t, { withLeader: false });
   updateDocument(offHome, 'config', (config) => {
     config.autoSubmit.dailyCap = 5;
@@ -2080,7 +2075,6 @@ test('discover explains zero selections for no hits, excluded-only, detail off, 
   assert.equal(off.summary.descriptions.jobPages.deferred, 2);
   assert.match(off.summary.descriptions.jobPages.reason, /detail set 0|turned off/);
 
-  // 4. Interrupted read (checkpoint on 2nd page) reconciles per-job deferred IDs
   const stopHome = setupHome(t, { withLeader: false });
   updateDocument(stopHome, 'config', (config) => {
     config.autoSubmit.dailyCap = 10;
@@ -2112,4 +2106,60 @@ test('discover keeps no-LinkedIn Markdown behavior when LinkedIn is not a source
   assert.equal(summary.descriptions.jobPages.counts.distinct, 0);
   assert.equal(summary.descriptions.jobPages.reason, null);
   assert.equal(readFileSync(join(home, summary.files.markdown), 'utf8').includes('## LinkedIn job pages'), false);
+});
+
+test('discover uses current run profileIds rather than historical profileIds on live jobs', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  updateDocument(home, 'config', (config) => {
+    config.autoSubmit.dailyCap = 5;
+    config.linkedinDetail = { perRun: 5 };
+  });
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'mobile-remote',
+      name: 'Mobile Remote',
+      description: 'Remote mobile roles',
+      cvId: 'cv-2',
+      cvTitle: 'Mobile CV',
+      search: { keywords: ['Mobile Developer'], locations: ['Remote'], workTypes: ['remote'], postedWithin: 'week' },
+    });
+    upsertProfile(doc, {
+      id: 'mobile-onsite',
+      name: 'Mobile Onsite',
+      description: 'Onsite mobile roles',
+      cvId: 'cv-3',
+      cvTitle: 'Onsite CV',
+      search: { keywords: ['Mobile Developer'], locations: ['Remote'], workTypes: ['onsite'], postedWithin: 'week' },
+    });
+  });
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs['linkedin:4300000901'] = seededJob('linkedin:4300000901', {
+      title: 'Mobile Developer',
+      company: 'Historical Co',
+      workType: 'remote',
+      profileIds: ['mobile-remote'],
+    });
+  });
+  const cardHtml = '<li><div componentkey="job-card-component-ref-4300000901"><a href="https://www.linkedin.com/jobs/view/4300000901/"><p><span aria-hidden="true">Mobile Developer</span></p></a><p>Historical Co</p><p>Remote (Remote)</p></div></li>';
+  const { factory, calls } = makeFakeBrowser({
+    pagesByOpenIndex: {
+      0: { cardsHtml: '', bodyHtml: emptyFixture },
+      1: { cardsHtml: cardHtml },
+    },
+  });
+  const { summary, exitCode } = await discover({
+    home,
+    profileIds: ['mobile-remote', 'mobile-onsite'],
+    agentBrowserVersion: MIN_AGENT_BROWSER,
+    browserFactory: factory,
+    sleep: async () => {},
+    random: () => 0.5,
+    clock: () => new Date(FIXED_TIME),
+  });
+  assert.equal(exitCode, 0);
+  assert.equal(calls.some((call) => call.method === 'open' && call.url.includes('/jobs/view/')), false);
+  const jp = summary.descriptions.jobPages;
+  assert.equal(jp.counts.eligible, 0);
+  assert.equal(jp.counts.excludedByReason.workType, 1);
+  assert.equal(jp.jobs[0].reason, 'work-type');
 });

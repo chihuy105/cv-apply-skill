@@ -182,17 +182,7 @@ export function pickDetailJobs(candidates, { profiles, blocklist = [], limit }) 
 export function detailCandidates(jobs) {
   return jobs
     .filter((job) => job && job.source === 'linkedin' && job.status === 'new' && acceptsBoardDescription(job, 'detail-page') && !job.descriptionFile)
-    .map((job) => ({
-      id: job.id,
-      sourceId: job.sourceId,
-      title: job.title,
-      workType: job.workType ?? null,
-      normalizedCompany: job.normalizedCompany ?? null,
-      postedAt: job.postedAt ?? null,
-      firstSeenAt: job.firstSeenAt ?? null,
-      descriptionFailedAt: job.descriptionFailedAt ?? null,
-      profileIds: Array.isArray(job.profileIds) ? [...job.profileIds] : [],
-    }));
+    .map(candidateFromLive);
 }
 
 export function emptyJobPageCounts() {
@@ -408,7 +398,7 @@ export function classifyLinkedInDetailRun({
     } else if (live.descriptionForgottenAt || !acceptsBoardDescription(live, 'detail-page')) {
       exclude('forgotten', 'Saved description was forgotten with job forget.');
     } else {
-      const profileIds = Array.isArray(live.profileIds) && live.profileIds.length > 0 ? live.profileIds : item.profileIds;
+      const profileIds = Array.isArray(item.profileIds) ? item.profileIds : [];
       const match = matchProfileDetail({ ...live, profileIds }, profiles);
       if (!match.ok) {
         exclude(match.reason, match.detail);

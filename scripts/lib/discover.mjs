@@ -564,14 +564,12 @@ async function readDescriptionsOneByOne({ home, summary, sources, candidates, cl
     if (result.reason) noteDescriptions(summary, result.reason);
   }
   pages.saved = saver.counts.saved;
-  if (linkedinClassification) {
+  if (linkedinClassification && detailResult !== null) {
     const reconciled = reconcileDetailOutcome({
       counts: pages.counts,
       jobs: pages.jobs,
       tierById: linkedinClassification.tierById,
-      result: detailResult
-        ? { ...detailResult, failures: pages.failures, stop: pages.stop, deferred: pages.deferred }
-        : { opened: pages.opened, failures: pages.failures, stop: pages.stop, deferred: pages.deferred, reason: pages.reason },
+      result: { ...detailResult, failures: pages.failures, stop: pages.stop, deferred: pages.deferred },
       savedIds: saver.savedIds,
     });
     pages.counts = reconciled.counts;

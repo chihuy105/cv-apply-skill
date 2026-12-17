@@ -740,7 +740,6 @@ test('Chrome ingest and detail plan account for distinct IDs, zero targets, appr
       search: { keywords: ['Mobile Developer'], locations: ['Remote', 'Singapore'], workTypes: ['remote'], postedWithin: 'week' },
     });
   });
-  // Unrelated job already in jobs.json with same timestamp should NEVER be picked
   updateDocument(home, 'jobs', (doc) => {
     doc.jobs['linkedin:4599999999'] = {
       id: 'linkedin:4599999999',
@@ -762,7 +761,6 @@ test('Chrome ingest and detail plan account for distinct IDs, zero targets, appr
     };
   });
 
-  // 1. Zero-target run: only blocked & title-excluded cards -> planChromeDetails must not trip already-read guard
   const planZero = planChromeRun({ home, pages: '1' });
   const zeroIngest = await ingestChromeRun({
     home,
@@ -788,7 +786,30 @@ test('Chrome ingest and detail plan account for distinct IDs, zero targets, appr
   assert.equal(detailPlanZero.counts.excluded, 2);
   assert.match(detailPlanZero.reason, /0 of 2 distinct LinkedIn/);
 
-  // 2. Cap-0 initially, then raised before detail plan -> rechecks live cap, profiles, blocklist, exact before variant
+  const planLive = planChromeRun({ home, pages: '1' });
+  const liveIngest = await ingestChromeRun({
+    home,
+    pages: '1',
+    clock: () => new Date('2026-12-03T08:30:00.000Z'),
+    input: {
+      planId: planLive.planId,
+      session: entry(feedRead()),
+      pages: [
+        { n: 0, ...entry(searchRead(planLive.targets[0].url, [card('4500000311', 'Mobile Developer', 'Ready Co', 'Remote (Remote)')])) },
+        { n: 1, ...entry(searchRead(planLive.targets[1].url, [], { headings: ['No results found'] })) },
+      ],
+    },
+  });
+  assert.equal(liveIngest.exitCode, 0);
+  assert.equal(liveIngest.summary.descriptions.jobPages.counts.selected, 1);
+  assert.equal(liveIngest.summary.descriptions.jobPages.counts.deferred, 0);
+  assert.equal(liveIngest.summary.descriptions.jobPages.jobs[0].outcome, 'selected');
+  assert.equal(liveIngest.summary.descriptions.jobPages.jobs[0].reason, 'exact');
+  assert.equal(savedRun(home, liveIngest.summary.id).descriptions.jobPages.jobs[0].outcome, 'selected');
+  assert.match(readFileSync(join(home, liveIngest.summary.files.markdown), 'utf8'), /1 selected; 0 of at most/);
+  const detailPlanLive = planChromeDetails({ home, runId: liveIngest.summary.id, clock: FIXED });
+  assert.deepEqual(detailPlanLive.targets.map((target) => target.jobId), ['linkedin:4500000311']);
+
   updateDocument(home, 'config', (config) => {
     config.autoSubmit.dailyCap = 0;
   });
@@ -823,7 +844,6 @@ test('Chrome ingest and detail plan account for distinct IDs, zero targets, appr
   assert.equal(ingestTwo.summary.descriptions.jobPages.counts.selected, 0);
   assert.match(ingestTwo.summary.descriptions.jobPages.reason, /daily cap is 0/);
 
-  // User raises cap and adds Late Block Co to blocklist before detail plan
   updateDocument(home, 'config', (config) => {
     config.autoSubmit.dailyCap = 5;
     config.companyBlocklist.push('Late Block Co');
@@ -834,7 +854,6 @@ test('Chrome ingest and detail plan account for distinct IDs, zero targets, appr
   assert.deepEqual(detailPlanTwo.targets.map((target) => target.jobId), ['linkedin:4500000402', 'linkedin:4500000401']);
   assert.equal(detailPlanTwo.targets.some((target) => target.jobId === 'linkedin:4599999999'), false);
 
-  // Partial / interrupted detail ingest reconciles saved + deferred
   const stopRead = jobRead('4500000401', { url: 'https://www.linkedin.com/checkpoint/challenge/abc', links: { member: 0, guest: 0 }, html: '' });
   const detailIngested = await ingestChromeDetails({
     home,
