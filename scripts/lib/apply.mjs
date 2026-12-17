@@ -3,13 +3,14 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync
 import { dirname, join, resolve, sep } from 'node:path';
 import { addSubmittedApplication } from './applications.mjs';
 import { APPLY_SOURCES, SUBMITTED_MODES, allowance, localDateOf, noteSubmit, noteSuccess, normalizeLimits, recordStop, submittedRecords, systemTimeZone, utcDateOf } from './apply-limits.mjs';
-import { cvDecisionGate } from './cv-match.mjs';
+import { UNATTENDED_MATCH_PERCENT, cvDecisionGate, resolveCvDecision, unattendedMatchIssue } from './cv-match.mjs';
+export { UNATTENDED_MATCH_PERCENT };
 import { createDuplicateIndex, normalizeText } from './dedupe.mjs';
 import { LEGACY_EU_GREENHOUSE } from './forms.mjs';
 import { jobKey } from './jobs.mjs';
 import { LINKEDIN_MAX_PDF_BYTES } from './linkedin-apply.mjs';
 import { employerFileName, readLocalCv } from './local-cv.mjs';
-import { countPdfPages, findSampleContentInPdf, readGeneratedPdf } from './pdf.mjs';
+import { findSampleContentInPdf, readGeneratedPdf, readOwnPdf } from './pdf.mjs';
 import { mentionsSensitive, requireJobId, resolveForm } from './questions.mjs';
 import { MAX_REVIEW_SHOTS, listReviewShots } from './review-shots.mjs';
 import { sampleContentReason } from './sample-content.mjs';
@@ -22,7 +23,6 @@ export const SUBMISSIONS_DIR = 'submissions';
 export const TOKEN_MS = 15 * 60 * 1000;
 export const SUBMISSION_RETENTION_DAYS = 180;
 export const SAME_COMPANY_DAYS = 30;
-export const UNATTENDED_MATCH_PERCENT = 75;
 export const MAX_REVIEW_NOTES = 500;
 export const AUTO_REVIEW_FILE = 'auto-review.json';
 export const FILL_TRACE_FILE = 'fill-trace.json';
@@ -183,36 +183,18 @@ export function pdfInfo(home, profile, applicant) {
     if (refusal) return refusal;
     return { ok: true, pdf: { ...generated, name } };
   }
-  const expected = `pdfs/${profile.id}.pdf`;
-  if (profile.pdf?.ownPdf !== expected) {
-    return { ok: false, reason: `This search profile has no CV PDF of its own; set it with pdf own ${profile.id} <path>.` };
-  }
-  const path = join(home, expected);
-  if (!existsSync(path)) {
-    return { ok: false, reason: `The CV PDF at ${expected} is missing; set it again with pdf own ${profile.id} <path>.` };
-  }
-  const stat = statSync(path);
-  if (!stat.isFile() || stat.size === 0) {
-    return { ok: false, reason: `The CV PDF at ${expected} is empty; set it again with pdf own ${profile.id} <path>.` };
-  }
-  if (stat.size > MAX_PDF_BYTES) {
-    return { ok: false, reason: `The CV PDF at ${expected} is larger than 10 MB; use a smaller PDF.` };
-  }
-  const buffer = readFileSync(path);
-  if (buffer.subarray(0, 5).toString('latin1') !== '%PDF-') {
-    return { ok: false, reason: `${expected} is not a valid PDF file.` };
-  }
-  const refusal = sampleContentRefusal(buffer, `set the fixed PDF with pdf own ${profile.id} <path>`);
+  const own = readOwnPdf(home, profile, { maxBytes: MAX_PDF_BYTES });
+  if (!own.ok) return { ok: false, reason: own.reason };
+  const refusal = sampleContentRefusal(own.buffer, `set the fixed PDF with pdf own ${profile.id} <path>`);
   if (refusal) return refusal;
-  const pages = countPdfPages(buffer);
   return {
     ok: true,
     pdf: {
-      file: expected,
+      file: own.file,
       name,
-      bytes: buffer.length,
-      pages,
-      sha256: sha256(buffer),
+      bytes: own.bytes,
+      pages: own.pages,
+      sha256: own.sha256,
     },
   };
 }
@@ -621,7 +603,8 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
 
   const workTypeReason = workTypeMismatch(job, profile);
 
-  const cv = cvDecisionGate(job, profile);
+  const resolvedCv = resolveCvDecision(home, profilesDoc, job, { now });
+  const cv = cvDecisionGate(job, profile, { home, profilesDoc, decision: resolvedCv.decision });
   const applicant = applicantOf(config);
   const pdfResult = pdfInfo(home, profile, applicant);
   const pdf = pdfResult.ok ? pdfResult.pdf : null;
@@ -698,7 +681,7 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
   if (mode === 'auto') {
     const hold = heldEntry(pendingDoc, keys);
     const unknownBlocks = (Array.isArray(formBundle.onScreenOnly) ? formBundle.onScreenOnly : []).filter((entry) => !entry || !entry.fieldKey);
-    const overlap = job.cvDecision && typeof job.cvDecision.overlapPercent === 'number' ? job.cvDecision.overlapPercent : null;
+    const cvAutoIssue = unattendedMatchIssue(resolvedCv.decision, UNATTENDED_MATCH_PERCENT);
     const aiDrafts = (Array.isArray(formBundle.fields) ? formBundle.fields : []).filter((field) => field.origin === 'ai-draft');
     const unsafeDrafts = aiDrafts.filter((field) => field.draftable !== true || field.scope !== 'never' || field.givenFor !== job.id || mentionsSensitive(field.description ?? ''));
     const draftLabels = (list) => list.map((field) => field.label).join(', ').slice(0, 300);
@@ -719,8 +702,8 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
       unattendedReason = `${declined.length === 1 ? 'A required diversity (EEO) question on this form has' : `${declined.length} required diversity (EEO) questions on this form have`} no saved answer (${draftLabels(declined)}); cv-apply picks the form's decline option only when the user sends, so save the user's own answers, such as "I don't wish to answer" for every job, or apply to this job with the user.`;
     } else if (allowSameCompany) {
       unattendedReason = 'Applying to the same company again within 30 days needs the user\'s send; prepare it without --unattended.';
-    } else if (overlap === null || overlap < UNATTENDED_MATCH_PERCENT) {
-      unattendedReason = `Unattended sending needs a CV match of ${UNATTENDED_MATCH_PERCENT}% or more; the saved match is ${overlap ?? 0}%.`;
+    } else if (cvAutoIssue) {
+      unattendedReason = cvAutoIssue;
     } else if (unsafeDrafts.length > 0) {
       unattendedReason = `${unsafeDrafts.length === 1 ? 'An AI-written answer on this form is' : `${unsafeDrafts.length} AI-written answers on this form are`} not a free-text answer written for this job on a question that asks nothing sensitive (${draftLabels(unsafeDrafts)}); cv-apply never sends such an answer unattended, so apply to this job with the user.`;
     } else if (aiDrafts.length > 0 && !apply.unattended.aiAnswers) {
@@ -767,6 +750,8 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
     missing: formBundle.missing,
     onScreenOnly: formBundle.onScreenOnly,
     limits,
+    cvDecision: resolvedCv.decision,
+    cvDecisionRecomputed: resolvedCv.recomputed,
   };
 }
 
@@ -796,6 +781,11 @@ export function prepareApply(home, jobId, { allowSameCompany = false, unattended
       timeZone,
       ignorePacing: true,
     });
+    if (evaluation.cvDecisionRecomputed && evaluation.cvDecision) {
+      job.cvDecision = evaluation.cvDecision;
+      writeDocument(home, 'jobs', jobsDoc);
+    }
+    const activeCv = evaluation.cvDecision ?? job.cvDecision ?? null;
     const plan = {
       schemaVersion: SCHEMA_VERSION,
       kind: 'apply-plan',
@@ -818,12 +808,23 @@ export function prepareApply(home, jobId, { allowSameCompany = false, unattended
             basedOnCvId: evaluation.profile.basedOnCvId ?? null,
           }
         : null,
-      cvDecision: job.cvDecision
+      cvDecision: activeCv
         ? {
-            action: job.cvDecision.action,
-            cvId: job.cvDecision.cvId,
-            overlapPercent: job.cvDecision.overlapPercent,
-            decidedAt: job.cvDecision.decidedAt,
+            action: activeCv.action,
+            cvId: activeCv.cvId,
+            profileId: activeCv.profileId ?? null,
+            overlapPercent: activeCv.overlapPercent,
+            matchedTags: activeCv.matchedTags ?? [],
+            matchedSkills: activeCv.matchedSkills ?? [],
+            missingSkills: activeCv.missingSkills ?? [],
+            missingMustHaves: activeCv.missingMustHaves ?? [],
+            unverifiedRequirements: activeCv.unverifiedRequirements ?? [],
+            genericOnly: Boolean(activeCv.genericOnly),
+            needsReview: Boolean(activeCv.needsReview),
+            reviewReasons: activeCv.reviewReasons ?? [],
+            rulesVersion: activeCv.rulesVersion ?? null,
+            fingerprint: activeCv.fingerprint ?? null,
+            decidedAt: activeCv.decidedAt,
           }
         : null,
       pdf: evaluation.pdf,
@@ -1033,7 +1034,26 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, auto
       timeZone,
       ignorePacing: false,
     });
-    const failures = evaluation.gates.filter((gate) => !gate.ok).map((gate) => gate.reason);
+    if (evaluation.cvDecisionRecomputed && evaluation.cvDecision) {
+      job.cvDecision = evaluation.cvDecision;
+      writeDocument(home, 'jobs', jobsDoc);
+    }
+    const gateFailures = evaluation.gates.filter((gate) => !gate.ok).map((gate) => gate.reason);
+    if (gateFailures.length > 0) {
+      throw new UserError(gateFailures.join(' '));
+    }
+    assertPlanWorkTypeCurrent(plan, job);
+    const failures = [];
+    if (
+      evaluation.cvDecision &&
+      (!plan.cvDecision ||
+        plan.cvDecision.fingerprint !== evaluation.cvDecision.fingerprint ||
+        plan.cvDecision.cvId !== evaluation.cvDecision.cvId ||
+        plan.cvDecision.overlapPercent !== evaluation.cvDecision.overlapPercent ||
+        Boolean(plan.cvDecision.needsReview) !== Boolean(evaluation.cvDecision.needsReview))
+    ) {
+      failures.push('The CV match changed since the apply plan was prepared; run apply prepare again.');
+    }
     if (evaluation.pdf && (!plan.pdf || evaluation.pdf.sha256 !== plan.pdf.sha256 || evaluation.pdf.name !== plan.pdf.name)) {
       failures.push('The CV PDF changed since the apply plan was prepared; run apply prepare again.');
     }
@@ -1053,7 +1073,6 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, auto
     if (failures.length > 0) {
       throw new UserError(failures.join(' '));
     }
-    assertPlanWorkTypeCurrent(plan, job);
 
     const record = {
       jobId: job.id,

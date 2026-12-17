@@ -1,6 +1,6 @@
 import { localDateOf, systemTimeZone } from './apply-limits.mjs';
 import { titleMatches } from './ats.mjs';
-import { currentCvDecision, cvDecisionGate, recheckTailoredCopy } from './cv-match.mjs';
+import { UNATTENDED_MATCH_PERCENT, currentCvDecision, cvDecisionGate, recheckTailoredCopy, resolveCvDecision, unattendedMatchIssue } from './cv-match.mjs';
 import { createDuplicateIndex, duplicateKey, normalizeText } from './dedupe.mjs';
 import { jobKey, normalizeTitle } from './jobs.mjs';
 import { hasLocalPrefix, normalizeCompanyName } from './settings.mjs';
@@ -122,16 +122,16 @@ export function parseAppliedDate(value, now = new Date().toISOString(), timeZone
   return trimmed;
 }
 
-function savedDecisionChoseProfile(job, profile) {
-  const decision = currentCvDecision(job);
+function savedDecisionChoseProfile(job, profile, options = {}) {
+  const decision = currentCvDecision(job, options);
   if (!decision || decision.action !== 'use') return false;
   return typeof profile.cvId === 'string' && profile.cvId !== '' && decision.cvId === profile.cvId;
 }
 
-export function jobFitsProfile(job, profile) {
+export function jobFitsProfile(job, profile, options = {}) {
   if (!job || !profile) return false;
   if (Array.isArray(job.profileIds) && job.profileIds.includes(profile.id)) return true;
-  if (savedDecisionChoseProfile(job, profile)) return true;
+  if (savedDecisionChoseProfile(job, profile, options)) return true;
   const keywords = Array.isArray(profile.search?.keywords) ? profile.search.keywords : [];
   if (typeof job.title !== 'string' || !job.title.trim()) return false;
   return keywords.some((keyword) => titleMatches(job.title, keyword));
@@ -247,7 +247,7 @@ function cleanJobIdList(jobIds, label) {
   return out;
 }
 
-export function selectJobs(home, jobIds, profileId, { now = new Date().toISOString() } = {}) {
+export function selectJobs(home, jobIds, profileId, { now = new Date().toISOString(), unattended = false } = {}) {
   const ids = cleanJobIdList(jobIds, 'job select');
   const cleanProfileId = cleanOptionalId(profileId, 'profileId', 100);
   if (!cleanProfileId) throw new UserError('job select needs --profile <id>.');
@@ -268,6 +268,7 @@ export function selectJobs(home, jobIds, profileId, { now = new Date().toISOStri
     const resolved = [];
     const seenCanonical = new Set();
 
+    let cvRecomputed = false;
     for (const rawId of ids) {
       const job = jobsDoc.jobs[rawId] ?? index.alternateOf(rawId);
       if (!job) throw new UserError(`Job "${rawId}" was not found in jobs.json.`);
@@ -277,11 +278,33 @@ export function selectJobs(home, jobIds, profileId, { now = new Date().toISOStri
       if (job.status === 'closed') {
         throw new UserError(`Job "${job.id}" is closed and cannot be selected.`);
       }
-      recheckTailoredCopy(job, profile, now);
-      if (currentCvDecision(job)) {
-        const gate = cvDecisionGate(job, profile);
-        if (!gate.ok) throw new UserError(gate.reason);
-      } else if (!jobFitsProfile(job, profile)) {
+      const resolvedCv = resolveCvDecision(home, profilesDoc, job, { now });
+      if (resolvedCv.recomputed && resolvedCv.decision) {
+        job.cvDecision = resolvedCv.decision;
+        cvRecomputed = true;
+      }
+      if (recheckTailoredCopy(job, profile, { home, profilesDoc, now })) {
+        cvRecomputed = true;
+      }
+      const current = currentCvDecision(job, { home, profilesDoc });
+      if (current) {
+        const gate = cvDecisionGate(job, profile, { home, profilesDoc, decision: current });
+        if (!gate.ok) {
+          if (cvRecomputed) writeDocument(home, 'jobs', jobsDoc);
+          throw new UserError(gate.reason);
+        }
+        if (unattended === true) {
+          const autoIssue = unattendedMatchIssue(current, UNATTENDED_MATCH_PERCENT);
+          if (autoIssue) {
+            if (cvRecomputed) writeDocument(home, 'jobs', jobsDoc);
+            throw new UserError(autoIssue);
+          }
+        }
+      } else if (unattended === true) {
+        if (cvRecomputed) writeDocument(home, 'jobs', jobsDoc);
+        throw new UserError(`Run cv decide ${job.id} again; its saved result is missing or stale.`);
+      } else if (!jobFitsProfile(job, profile, { home, profilesDoc })) {
+        if (cvRecomputed) writeDocument(home, 'jobs', jobsDoc);
         throw new UserError(`This job is outside the job areas of profile ${profile.name}.`);
       }
       if (!seenCanonical.has(job.id)) {
@@ -299,7 +322,23 @@ export function selectJobs(home, jobIds, profileId, { now = new Date().toISOStri
     return {
       profileId: profile.id,
       cvId: profile.cvId,
-      selected: resolved.map((job) => ({ ...summarizeJob(job), cvCheck: cvDecisionGate(job, profile) })),
+      selected: resolved.map((job) => {
+        const current = currentCvDecision(job, { home, profilesDoc });
+        const summary = { ...summarizeJob(job), cvCheck: cvDecisionGate(job, profile, { home, profilesDoc, decision: current }) };
+        if (current) {
+          summary.cvMatch = {
+            overlapPercent: current.overlapPercent ?? 0,
+            matchedSkills: Array.isArray(current.matchedSkills) ? current.matchedSkills : [],
+            missingSkills: Array.isArray(current.missingSkills) ? current.missingSkills : [],
+            missingMustHaves: Array.isArray(current.missingMustHaves) ? current.missingMustHaves : [],
+            unverifiedRequirements: Array.isArray(current.unverifiedRequirements) ? current.unverifiedRequirements : [],
+            genericOnly: Boolean(current.genericOnly),
+            needsReview: Boolean(current.needsReview),
+            reviewReasons: Array.isArray(current.reviewReasons) ? current.reviewReasons : [],
+          };
+        }
+        return summary;
+      }),
     };
   });
 }
@@ -537,7 +576,7 @@ export function recordApplication(home, input, { now = new Date().toISOString(),
       jobsDoc.jobs[resolvedJobId] = canonicalJob;
     }
 
-    const outOfArea = areaProfile !== null && !jobFitsProfile(canonicalJob, areaProfile);
+    const outOfArea = areaProfile !== null && !jobFitsProfile(canonicalJob, areaProfile, { home, profilesDoc: { profiles } });
     const warning = outOfArea ? `This job is outside ${areaProfile.cvTitle}'s areas.` : null;
 
     const entry = {

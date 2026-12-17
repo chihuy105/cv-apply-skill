@@ -1,21 +1,29 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { selectJobs, unselectJobs } from '../scripts/lib/applications.mjs';
 import {
+  CV_MATCH_RULES_VERSION,
   CV_MATCH_THRESHOLD_PERCENT,
   CV_VARIANT_CONFIRM_THRESHOLD_PERCENT,
+  currentCvDecision,
   decideCvForJob,
   matchCvTags,
   normalizeTag,
+  profileTags,
+  resolveCvDecision,
 } from '../scripts/lib/cv-match.mjs';
 import { writeJobDescription } from '../scripts/lib/descriptions.mjs';
 import { readJobTags } from '../scripts/lib/job-tags.mjs';
+import { addLocalCv, readLocalCv } from '../scripts/lib/local-cv.mjs';
 import { mergeJobs } from '../scripts/lib/jobs.mjs';
-import { upsertProfile } from '../scripts/lib/settings.mjs';
+import { readOwnPdf } from '../scripts/lib/pdf.mjs';
+import { upsertProfile, useOwnPdf } from '../scripts/lib/settings.mjs';
 import { UserError, initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
 
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
@@ -538,6 +546,33 @@ test('cv decide saves its result on the saved job', (t) => {
     overlapPercent: 100,
     jobTags: savedUse.jobTags,
     jobTagSource: 'input',
+    matchedTags: ['Go', 'Kafka'],
+    matchedSkills: ['Go', 'Kafka'],
+    matchedRoles: [],
+    missingTags: [],
+    missingSkills: [],
+    mustHaveTags: [],
+    mustHaveGroups: [],
+    missingMustHaves: [],
+    unverifiedRequirements: [],
+    genericOnly: false,
+    keywordOnlySkills: false,
+    unverifiedExternalCandidate: true,
+    needsReview: false,
+    reviewReasons: [],
+    candidateSource: 'input',
+    chosenCandidate: {
+      cvId: 'cv-a',
+      profileId: 'p-a',
+      tags: ['go', 'kafka'],
+      tagSource: 'cv-tags',
+      cvRevision: 'remote:unversioned',
+    },
+    profileIds: ['mobile'],
+    selectedProfileId: null,
+    rulesVersion: CV_MATCH_RULES_VERSION,
+    fingerprint: savedUse.fingerprint,
+    profilesFingerprint: savedUse.profilesFingerprint,
     jobTitle: 'Senior Go Engineer',
     descriptionSha256: null,
     decidedAt: NOW,
@@ -560,6 +595,33 @@ test('cv decide saves its result on the saved job', (t) => {
     overlapPercent: 25,
     jobTags: savedVariant.jobTags,
     jobTagSource: 'input',
+    matchedTags: ['Go'],
+    matchedSkills: ['Go'],
+    matchedRoles: [],
+    missingTags: ['Kafka', 'Redis', 'Docker'],
+    missingSkills: ['Kafka', 'Redis', 'Docker'],
+    mustHaveTags: [],
+    mustHaveGroups: [],
+    missingMustHaves: [],
+    unverifiedRequirements: [],
+    genericOnly: false,
+    keywordOnlySkills: false,
+    unverifiedExternalCandidate: true,
+    needsReview: false,
+    reviewReasons: [],
+    candidateSource: 'input',
+    chosenCandidate: {
+      cvId: 'cv-a',
+      profileId: 'p-a',
+      tags: ['go'],
+      tagSource: 'cv-tags',
+      cvRevision: 'remote:unversioned',
+    },
+    profileIds: ['mobile'],
+    selectedProfileId: null,
+    rulesVersion: CV_MATCH_RULES_VERSION,
+    fingerprint: savedVariant.fingerprint,
+    profilesFingerprint: savedVariant.profilesFingerprint,
     jobTitle: 'Senior Go Engineer',
     descriptionSha256: null,
     decidedAt: NOW,
@@ -579,6 +641,27 @@ test('cv decide saves its result on the saved job', (t) => {
     overlapPercent: null,
     jobTags: savedNoCandidates.jobTags,
     jobTagSource: 'input',
+    matchedTags: [],
+    matchedSkills: [],
+    matchedRoles: [],
+    missingTags: [],
+    missingSkills: [],
+    mustHaveTags: [],
+    mustHaveGroups: [],
+    missingMustHaves: [],
+    unverifiedRequirements: [],
+    genericOnly: false,
+    keywordOnlySkills: false,
+    unverifiedExternalCandidate: false,
+    needsReview: false,
+    reviewReasons: [],
+    candidateSource: 'input',
+    chosenCandidate: null,
+    profileIds: ['mobile'],
+    selectedProfileId: null,
+    rulesVersion: CV_MATCH_RULES_VERSION,
+    fingerprint: savedNoCandidates.fingerprint,
+    profilesFingerprint: savedNoCandidates.profilesFingerprint,
     jobTitle: 'Senior Go Engineer',
     descriptionSha256: null,
     decidedAt: NOW,
@@ -639,4 +722,353 @@ test('cv decide saves its result on the saved job', (t) => {
   const savedCliJob = readDocument(home, 'jobs').jobs['linkedin:500003'];
   assert.equal(savedCliJob.cvDecision.action, 'use');
   assert.equal(savedCliJob.cvDecision.cvId, 'cv-mobile');
+});
+
+function minimalPdfBytes(marker = 'Clean CV text') {
+  return Buffer.from(`%PDF-1.4\n1 0 obj\n<< /Type /Page >>\nendobj\n(${marker})\n%%EOF\n`, 'latin1');
+}
+
+function writeGeneratedPdfFixture(home, cvId, { cvUpdatedAt, marker }) {
+  const dir = join(home, 'pdfs', 'auto');
+  mkdirSync(dir, { recursive: true });
+  const buf = minimalPdfBytes(marker);
+  const sha = createHash('sha256').update(buf).digest('hex');
+  writeFileSync(join(dir, `${cvId}.pdf`), buf);
+  writeFileSync(join(dir, `${cvId}.json`), JSON.stringify({ cvId, cvUpdatedAt, generatedAt: NOW, sha256: sha, pages: 1 }));
+}
+
+function setupJob(home, id, { title = 'Backend Engineer', description = 'Requirements\n- Python\n- PostgreSQL\n- AWS', profileId = 'backend' } = {}) {
+  const [source, sourceId] = id.split(':');
+  updateDocument(home, 'jobs', (doc) => {
+    mergeJobs(doc, [{
+      profileId,
+      card: {
+        id: sourceId,
+        source,
+        url: `https://job-boards.greenhouse.io/acme/jobs/${sourceId}`,
+        title,
+        company: `Company ${sourceId}`,
+        location: 'Remote',
+        workType: 'remote',
+        postedAt: '2026-12-08',
+        easyApply: null,
+      },
+    }], { now: NOW });
+    if (description !== null) {
+      writeJobDescription(home, doc.jobs[id], description, { source: 'board-api', now: NOW });
+    }
+  });
+}
+
+test('stale profile tag change invalidates 66.67% decision and selectJobs recomputes and refuses', (t) => {
+  const home = makeHome(t);
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'backend',
+      name: 'Backend',
+      description: 'Backend roles',
+      cvId: 'cv-backend',
+      cvTitle: 'Backend CV',
+      tags: ['Python', 'PostgreSQL'],
+      search: { keywords: ['Backend'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+  });
+  setupJob(home, 'greenhouse:6102', {
+    title: 'Software Engineer',
+    description: 'Requirements\n- Python\n- PostgreSQL\n- Kubernetes',
+  });
+  const exactTwoThirds = decideCvForJob(home, {}, { jobId: 'greenhouse:6102', now: NOW });
+  assert.equal(exactTwoThirds.action, 'use');
+  assert.equal(exactTwoThirds.overlapPercent, 66.67);
+
+  updateDocument(home, 'profiles', (doc) => {
+    doc.profiles[0].tags = ['Rust'];
+  });
+  const profilesDoc = readDocument(home, 'profiles');
+  const staleJob = readDocument(home, 'jobs').jobs['greenhouse:6102'];
+  assert.equal(currentCvDecision(staleJob, { home, profilesDoc }), null);
+
+  const resolved = resolveCvDecision(home, profilesDoc, staleJob, { now: '2026-12-09T00:00:00.000Z' });
+  assert.equal(resolved.recomputed, true);
+  assert.equal(resolved.decision.action, 'needs-variant-confirm');
+  assert.equal(resolved.decision.overlapPercent, 0);
+
+  assert.throws(
+    () => selectJobs(home, ['greenhouse:6102'], 'backend', { now: '2026-12-09T00:00:00.000Z' }),
+    (err) => err instanceof UserError && /needs-variant-confirm/.test(err.message),
+  );
+  const persisted = readDocument(home, 'jobs').jobs['greenhouse:6102'].cvDecision;
+  assert.equal(persisted.action, 'needs-variant-confirm');
+  assert.equal(persisted.overlapPercent, 0);
+});
+
+test('CV revision changes (generated, own, local) invalidate fingerprint and readOwnPdf validates edge cases', (t) => {
+  const home = makeHome(t);
+  writeGeneratedPdfFixture(home, 'cv-gen', { cvUpdatedAt: '2026-12-08T00:00:00Z', marker: 'v1' });
+  mkdirSync(join(home, 'pdfs'), { recursive: true });
+  writeFileSync(join(home, 'pdfs', 'own-p.pdf'), minimalPdfBytes('own v1'));
+
+  const srcLocal = join(home, 'tmp-local.pdf');
+  writeFileSync(srcLocal, minimalPdfBytes('local v1'));
+  const localAdded = addLocalCv(home, srcLocal, { now: NOW });
+
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'gen-p',
+      name: 'Gen',
+      description: 'Gen roles',
+      cvId: 'cv-gen',
+      cvTitle: 'Gen CV',
+      tags: ['Python', 'PostgreSQL', 'AWS'],
+      pdf: { autoGenerate: true },
+      search: { keywords: ['Python'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+    upsertProfile(doc, {
+      id: 'own-p',
+      name: 'Own',
+      description: 'Own roles',
+      cvId: 'cv-own',
+      cvTitle: 'Own CV',
+      tags: ['Go', 'Docker'],
+      search: { keywords: ['Go'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+    useOwnPdf(home, doc, 'own-p', join(home, 'pdfs', 'own-p.pdf'));
+    upsertProfile(doc, {
+      id: 'loc-p',
+      name: 'Loc',
+      description: 'Local roles',
+      cvId: localAdded.cvId,
+      cvTitle: 'Local CV',
+      tags: ['Flutter', 'Dart'],
+      search: { keywords: ['Flutter'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW, { localCv: (id) => readLocalCv(home, id) });
+  });
+
+  setupJob(home, 'greenhouse:6201', { title: 'Software Engineer', description: 'Requirements\n- Python\n- PostgreSQL\n- AWS', profileId: 'gen-p' });
+  const genDec = decideCvForJob(home, {}, { jobId: 'greenhouse:6201', now: NOW });
+  assert.equal(genDec.action, 'use');
+  assert.ok(currentCvDecision(readDocument(home, 'jobs').jobs['greenhouse:6201'], { home }));
+
+  writeGeneratedPdfFixture(home, 'cv-gen', { cvUpdatedAt: '2026-12-09T00:00:00Z', marker: 'v2' });
+  assert.equal(currentCvDecision(readDocument(home, 'jobs').jobs['greenhouse:6201'], { home }), null);
+
+  setupJob(home, 'greenhouse:6202', { title: 'Software Engineer', description: 'Requirements\n- Go\n- Docker', profileId: 'own-p' });
+  decideCvForJob(home, {}, { jobId: 'greenhouse:6202', now: NOW });
+  assert.ok(currentCvDecision(readDocument(home, 'jobs').jobs['greenhouse:6202'], { home }));
+  writeFileSync(join(home, 'pdfs', 'own-p.pdf'), minimalPdfBytes('own v2'));
+  assert.equal(currentCvDecision(readDocument(home, 'jobs').jobs['greenhouse:6202'], { home }), null);
+
+  setupJob(home, 'greenhouse:6203', { title: 'Software Engineer', description: 'Requirements\n- Flutter\n- Dart', profileId: 'loc-p' });
+  decideCvForJob(home, {}, { jobId: 'greenhouse:6203', now: NOW });
+  assert.ok(currentCvDecision(readDocument(home, 'jobs').jobs['greenhouse:6203'], { home }));
+  const srcLocal2 = join(home, 'tmp-local-2.pdf');
+  writeFileSync(srcLocal2, minimalPdfBytes('local v2'));
+  const localAdded2 = addLocalCv(home, srcLocal2, { now: NOW });
+  updateDocument(home, 'profiles', (doc) => {
+    const p = doc.profiles.find((item) => item.id === 'loc-p');
+    p.cvId = localAdded2.cvId;
+  });
+  assert.equal(currentCvDecision(readDocument(home, 'jobs').jobs['greenhouse:6203'], { home }), null);
+
+  assert.equal(readOwnPdf(home, { id: 'own-p', pdf: { ownPdf: 'pdfs/other.pdf' } }).code, 'unexpected-path');
+  assert.equal(readOwnPdf(home, { id: 'missing-p', pdf: { ownPdf: 'pdfs/missing-p.pdf' } }).code, 'missing');
+  writeFileSync(join(home, 'pdfs', 'big-p.pdf'), Buffer.concat([Buffer.from('%PDF-1.4\n'), Buffer.alloc(10 * 1024 * 1024 + 5, 'a')]));
+  assert.equal(readOwnPdf(home, { id: 'big-p', pdf: { ownPdf: 'pdfs/big-p.pdf' } }).code, 'oversized');
+});
+
+test('adding a better matching profile invalidates prior needs-variant decision and selects the new CV', (t) => {
+  const home = makeHome(t);
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'mobile',
+      name: 'Mobile',
+      description: 'Mobile roles',
+      cvId: 'cv-mobile',
+      cvTitle: 'Mobile CV',
+      tags: ['Flutter', 'Dart'],
+      search: { keywords: ['Flutter'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+  });
+  setupJob(home, 'greenhouse:6301', { title: 'Software Engineer', description: 'Requirements\n- Python\n- PostgreSQL\n- AWS', profileId: 'mobile' });
+  const first = decideCvForJob(home, {}, { jobId: 'greenhouse:6301', now: NOW });
+  assert.equal(first.action, 'needs-variant-confirm');
+
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'backend',
+      name: 'Backend',
+      description: 'Backend roles',
+      cvId: 'cv-backend',
+      cvTitle: 'Backend CV',
+      tags: ['Python', 'PostgreSQL', 'AWS'],
+      search: { keywords: ['Python'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+  });
+  const profilesDoc = readDocument(home, 'profiles');
+  const job = readDocument(home, 'jobs').jobs['greenhouse:6301'];
+  assert.equal(currentCvDecision(job, { home, profilesDoc }), null);
+  const resolved = resolveCvDecision(home, profilesDoc, job, { now: '2026-12-09T00:00:00.000Z' });
+  assert.equal(resolved.recomputed, true);
+  assert.equal(resolved.decision.action, 'use');
+  assert.equal(resolved.decision.cvId, 'cv-backend');
+});
+
+test('remote-only external candidate changes fingerprint and flags unverifiedExternalCandidate', (t) => {
+  const home = makeHome(t);
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'backend',
+      name: 'Backend',
+      description: 'Backend roles',
+      cvId: 'cv-backend',
+      cvTitle: 'Backend CV',
+      tags: ['Go', 'Kafka'],
+      search: { keywords: ['Go'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+  });
+  setupJob(home, 'greenhouse:6401', { title: 'Software Engineer', description: 'Requirements\n- Go\n- Kafka' });
+
+  const d1 = decideCvForJob(home, {
+    jobTags: ['Go', 'Kafka'],
+    candidates: [{ cvId: 'cv-remote-only', tags: ['Go', 'Kafka'], cvUpdatedAt: '2026-12-08T00:00:00Z' }],
+  }, { jobId: 'greenhouse:6401', now: NOW });
+  assert.equal(d1.unverifiedExternalCandidate, true);
+
+  const d2 = decideCvForJob(home, {
+    jobTags: ['Go', 'Kafka'],
+    candidates: [{ cvId: 'cv-remote-only', tags: ['Go', 'Kafka'], cvUpdatedAt: '2026-12-09T00:00:00Z' }],
+  }, { jobId: 'greenhouse:6401', now: NOW });
+  assert.notEqual(d1.fingerprint, d2.fingerprint);
+  assert.equal(d1.profilesFingerprint, d2.profilesFingerprint);
+});
+
+test('generic-only mobile match scores 100% on role tag but flags genericOnly and needsReview', (t) => {
+  const home = makeHome(t);
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'mobile',
+      name: 'Mobile',
+      description: 'Mobile apps',
+      cvId: 'cv-mobile',
+      cvTitle: 'Mobile CV',
+      tags: ['mobile', 'flutter', 'dart'],
+      search: { keywords: ['mobile'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+  });
+  setupJob(home, 'greenhouse:6501', {
+    title: 'Mobile Application Developer',
+    description: 'Requirements\n- Strong communication and collaboration skills',
+    profileId: 'mobile',
+  });
+  const res = decideCvForJob(home, {}, { jobId: 'greenhouse:6501', now: NOW });
+  assert.equal(res.action, 'use');
+  assert.equal(res.overlapPercent, 100);
+  assert.deepEqual(res.matchedSkills, []);
+  assert.deepEqual(res.matchedRoles, ['mobile']);
+  assert.equal(res.genericOnly, true);
+  assert.equal(res.needsReview, true);
+  assert.match(res.reviewReasons[0], /generic role tags/i);
+});
+
+test('mandatory alternatives require at least one skill while optional alternatives do not trigger review', () => {
+  const neither = matchCvTags({
+    cvTags: ['python', 'postgresql', 'aws'],
+    jobTags: ['python', 'postgresql', 'aws', 'go'],
+    mustHaveGroups: [['go', 'rust']],
+  });
+  assert.equal(neither.overlapPercent, 75);
+  assert.deepEqual(neither.missingMustHaves, ['go or rust']);
+  assert.equal(neither.needsReview, true);
+
+  const either = matchCvTags({
+    cvTags: ['python', 'postgresql', 'aws', 'rust'],
+    jobTags: ['python', 'postgresql', 'aws', 'go'],
+    mustHaveGroups: [['go', 'rust']],
+  });
+  assert.deepEqual(either.missingMustHaves, []);
+  assert.equal(either.needsReview, false);
+
+  const optional = matchCvTags({
+    cvTags: ['python', 'postgresql', 'aws'],
+    jobTags: ['python', 'postgresql', 'aws'],
+    mustHaveGroups: [],
+  });
+  assert.equal(optional.needsReview, false);
+});
+
+test('keyword-only skills flag needsReview while tailored copies never fall back to search.keywords', (t) => {
+  const home = makeHome(t);
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'kw-only',
+      name: 'KW',
+      description: 'Backend roles',
+      cvId: 'cv-kw',
+      cvTitle: 'KW CV',
+      search: { keywords: ['Python', 'PostgreSQL'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+    upsertProfile(doc, {
+      id: 'tailored-empty',
+      name: 'Tailored Empty',
+      description: 'Tailored',
+      cvId: 'cv-tailored-empty',
+      cvTitle: 'Tailored Empty CV',
+      basedOnCvId: 'cv-kw',
+      search: { keywords: ['Python', 'PostgreSQL'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+  });
+  const profiles = readDocument(home, 'profiles').profiles;
+  assert.deepEqual(profileTags(profiles.find((p) => p.id === 'tailored-empty')), []);
+
+  setupJob(home, 'greenhouse:6601', { title: 'Software Engineer', description: 'Requirements\n- Python\n- PostgreSQL', profileId: 'kw-only' });
+  const res = decideCvForJob(home, {}, { jobId: 'greenhouse:6601', now: NOW });
+  assert.equal(res.action, 'use');
+  assert.equal(res.cvId, 'cv-kw');
+  assert.equal(res.keywordOnlySkills, true);
+  assert.equal(res.needsReview, true);
+  assert.match(res.reviewReasons[0], /search keywords/i);
+});
+
+test('tie-breaking associations (profileIds, selectedProfileId) invalidate on new association or unselect but stay fresh when selecting chosen profile', (t) => {
+  const home = makeHome(t);
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'alpha',
+      name: 'Alpha',
+      description: 'Alpha',
+      cvId: 'cv-alpha',
+      cvTitle: 'Alpha CV',
+      tags: ['Python', 'PostgreSQL'],
+      search: { keywords: ['Python'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+    upsertProfile(doc, {
+      id: 'beta',
+      name: 'Beta',
+      description: 'Beta',
+      cvId: 'cv-beta',
+      cvTitle: 'Beta CV',
+      tags: ['Python', 'PostgreSQL'],
+      search: { keywords: ['Python'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+  });
+  setupJob(home, 'greenhouse:6701', { title: 'Software Engineer', description: 'Requirements\n- Python\n- PostgreSQL', profileId: 'alpha' });
+  const first = decideCvForJob(home, {}, { jobId: 'greenhouse:6701', now: NOW });
+  assert.equal(first.profileId, 'alpha');
+
+  // Selecting the already-chosen profile keeps the decision fresh
+  selectJobs(home, ['greenhouse:6701'], 'alpha', { now: NOW });
+  const profilesDoc = readDocument(home, 'profiles');
+  assert.ok(currentCvDecision(readDocument(home, 'jobs').jobs['greenhouse:6701'], { home, profilesDoc }));
+
+  // Adding a second profileId association invalidates the tied decision
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs['greenhouse:6701'].profileIds.push('beta');
+  });
+  assert.equal(currentCvDecision(readDocument(home, 'jobs').jobs['greenhouse:6701'], { home, profilesDoc }), null);
+
+  // Re-decide after selecting beta or after association change, then unselect invalidates selectedProfileId
+  const second = decideCvForJob(home, {}, { jobId: 'greenhouse:6701', now: NOW });
+  assert.equal(second.profileId, 'alpha');
+  unselectJobs(home, ['greenhouse:6701']);
+  assert.equal(currentCvDecision(readDocument(home, 'jobs').jobs['greenhouse:6701'], { home, profilesDoc }), null);
 });
