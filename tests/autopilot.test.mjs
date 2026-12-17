@@ -1,15 +1,17 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { selectJobs } from '../scripts/lib/applications.mjs';
 import { UNATTENDED_MATCH_PERCENT, addHold } from '../scripts/lib/apply.mjs';
 import { checkReachable, preflightAutopilot, reportAutopilot, shortlistAutopilot } from '../scripts/lib/autopilot.mjs';
+import { buildCvDecisionRecord, decideCvForJob } from '../scripts/lib/cv-match.mjs';
 import { writeJobDescription } from '../scripts/lib/descriptions.mjs';
-import { AUTOPILOT_NOTICE, buildStatus, enableApply, enableAutopilot, setApplicant, upsertProfile } from '../scripts/lib/settings.mjs';
+import { AUTOPILOT_NOTICE, buildStatus, enableApply, enableAutopilot, setApplicant, upsertProfile, useOwnPdf } from '../scripts/lib/settings.mjs';
 import { UserError, acquireApplyLock, defaultDocument, initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
 
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
@@ -90,13 +92,20 @@ function job(id, overrides = {}) {
 }
 
 function addJobs(home, jobs, { description = DESCRIPTION, decision = { cvId: 'cv-backend', profileId: 'backend', overlapPercent: 100 } } = {}) {
+  const profilesDoc = readDocument(home, 'profiles');
   updateDocument(home, 'jobs', (doc) => {
     for (const item of jobs) {
       doc.jobs[item.id] = item;
       if (description !== null && !item.noDescription) writeJobDescription(home, item, description, { source: 'board-api', now: NOW });
       delete item.noDescription;
       if (decision !== null && !item.noDecision) {
-        item.cvDecision = { action: 'use', jobTags: BACKEND_TAGS, jobTagSource: 'job-description', jobTitle: item.title, descriptionSha256: item.descriptionSha256 ?? null, decidedAt: NOW, ...decision };
+        item.cvDecision = buildCvDecisionRecord(
+          home,
+          profilesDoc,
+          item,
+          { jobTags: BACKEND_TAGS, jobTagSource: 'job-description', ...decision },
+          NOW,
+        );
       }
       delete item.noDecision;
     }
@@ -652,4 +661,131 @@ test('CLI autopilot preflight, on, status, off, shortlist and report end to end'
   assert.equal(config.apply.unattended, null);
   assert.equal(runCli(home, ['autopilot', 'bogus']).status, 2);
   assert.equal(runCli(home, ['autopilot', 'preflight', '--browser', 'firefox']).status, 2);
+});
+
+test('shortlist recomputes stale profile tags and changed CV PDF revision before shortlisting', (t) => {
+  const home = world(t);
+  mkdirSync(join(home, 'pdfs'), { recursive: true });
+  writeFileSync(join(home, 'pdfs', 'backend.pdf'), '%PDF-1.4\n1 0 obj\n<< /Type /Page >>\nendobj\n(v1)\n%%EOF\n');
+  updateDocument(home, 'profiles', (doc) => {
+    useOwnPdf(home, doc, 'backend', join(home, 'pdfs', 'backend.pdf'));
+  });
+  addJobs(home, [job('greenhouse:1201')]);
+  const initialDecision = jobsOf(home)['greenhouse:1201'].cvDecision;
+  assert.equal(initialDecision.action, 'use');
+
+  // Change CV PDF bytes without changing profile tags -> stale fingerprint -> recomputed
+  writeFileSync(join(home, 'pdfs', 'backend.pdf'), '%PDF-1.4\n1 0 obj\n<< /Type /Page >>\nendobj\n(v2)\n%%EOF\n');
+  const firstRun = shortlist(home);
+  assert.equal(firstRun.decided, 1);
+  assert.equal(firstRun.selected.length, 1);
+  assert.deepEqual(firstRun.selected[0].matchedSkills, ['go', 'postgresql', 'kubernetes']);
+  assert.notEqual(jobsOf(home)['greenhouse:1201'].cvDecision.fingerprint, initialDecision.fingerprint);
+
+  // Now edit profile tags to ['rust'] on a new job with previously saved 100% decision -> recomputed & refused
+  addJobs(home, [job('greenhouse:1202', { company: 'Rustless Co' })]);
+  updateDocument(home, 'profiles', (doc) => {
+    doc.profiles[0].tags = ['rust'];
+  });
+  const secondRun = shortlist(home);
+  assert.equal(secondRun.decided, 1);
+  assert.deepEqual(secondRun.selected, []);
+  assert.equal(jobsOf(home)['greenhouse:1202'].status, 'new');
+  assert.equal(jobsOf(home)['greenhouse:1202'].cvDecision.action, 'needs-variant-confirm');
+});
+
+test('shortlist recomputes prior needs-variant when a better matching profile is added', (t) => {
+  const home = makeHome(t);
+  setupConfig(home);
+  setupProfiles(home, [profileInput({ id: 'mobile', name: 'Mobile', cvId: 'cv-mobile', cvTitle: 'Mobile CV', tags: ['flutter', 'dart'], search: { keywords: ['Flutter'], locations: ['Remote'], workTypes: ['remote'] } })]);
+  addJobs(home, [job('greenhouse:1210', { noDecision: true })]);
+  const first = shortlist(home);
+  assert.equal(first.decided, 1);
+  assert.equal(jobsOf(home)['greenhouse:1210'].cvDecision.action, 'needs-variant-confirm');
+
+  setupProfiles(home, [profileInput()]);
+  const second = shortlist(home);
+  assert.equal(second.decided, 1);
+  assert.deepEqual(second.selected.map((s) => s.jobId), ['greenhouse:1210']);
+});
+
+test('shortlist preserves explicit input jobTags/mustHaveTags across profile change and skips changed-job external candidate decisions', (t) => {
+  const home = world(t);
+  addJobs(home, [
+    job('greenhouse:1220', { company: 'Input Tags Co', noDecision: true }),
+    job('greenhouse:1221', { company: 'Changed Job Co', noDecision: true }),
+  ]);
+  decideCvForJob(home, {
+    jobTags: ['Go', 'PostgreSQL', 'Kubernetes'],
+    mustHaveTags: ['Rust'],
+    candidates: [{ cvId: 'cv-backend', profileId: 'backend', tags: ['Go', 'PostgreSQL', 'Kubernetes'] }],
+  }, { jobId: 'greenhouse:1220', now: NOW });
+
+  decideCvForJob(home, {
+    jobTags: ['Go', 'PostgreSQL'],
+    candidates: [{ cvId: 'cv-backend', profileId: 'backend', tags: ['Go', 'PostgreSQL'] }],
+  }, { jobId: 'greenhouse:1221', now: NOW });
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs['greenhouse:1221'].title = 'Changed Backend Title';
+  });
+
+  // Update backend profile to also have Rust -> greenhouse:1220 recomputes keeping input jobTags & mustHaveTags and passes!
+  updateDocument(home, 'profiles', (doc) => {
+    doc.profiles[0].tags = ['backend', 'go', 'postgresql', 'kubernetes', 'rust'];
+  });
+  const res = shortlist(home);
+  assert.deepEqual(res.selected.map((s) => s.jobId), ['greenhouse:1220']);
+  assert.deepEqual(jobsOf(home)['greenhouse:1220'].cvDecision.mustHaveTags, ['Rust']);
+  assert.equal(jobsOf(home)['greenhouse:1221'].status, 'new');
+  assert.equal(jobsOf(home)['greenhouse:1221'].cvDecision.jobTitle, 'Backend Engineer');
+  assert.equal(res.skipped['stale-decision'], 1);
+});
+
+test('shortlist routes generic-only and unverified must-have jobs to needsReview and reportAutopilot exposes them read-only', (t) => {
+  const home = makeHome(t);
+  setupConfig(home);
+  setupProfiles(home, [
+    profileInput({ id: 'mobile', name: 'Mobile', cvId: 'cv-mobile', cvTitle: 'Mobile CV', tags: ['mobile', 'flutter', 'dart'], search: { keywords: ['Mobile'], locations: ['Remote'], workTypes: ['remote'] } }),
+    profileInput(),
+  ]);
+  addJobs(home, [
+    job('greenhouse:1230', { title: 'Mobile Application Developer', company: 'Generic Mobile Co', noDecision: true }),
+  ], { description: 'Requirements\n- Strong communication and collaboration skills' });
+  addJobs(home, [
+    job('greenhouse:1231', { title: 'Backend Engineer', company: 'Clearance Co', noDecision: true }),
+  ], { description: 'Requirements\n- Go\n- PostgreSQL\n- Kubernetes\n- Active US security clearance required' });
+
+  const beforeShortlistReportSnapshot = JSON.stringify([readDocument(home, 'jobs'), readDocument(home, 'profiles')]);
+  const initialReport = reportAutopilot(home, { now: NOW, timeZone: TZ });
+  assert.deepEqual(initialReport.needsYou.review, []);
+  assert.equal(JSON.stringify([readDocument(home, 'jobs'), readDocument(home, 'profiles')]), beforeShortlistReportSnapshot);
+
+  const res = shortlist(home);
+  assert.deepEqual(res.selected, []);
+  assert.equal(res.skipped['needs-review'], 2);
+  assert.deepEqual(res.needsReview.map((item) => item.jobId).sort(), ['greenhouse:1230', 'greenhouse:1231']);
+  const mobileReview = res.needsReview.find((item) => item.jobId === 'greenhouse:1230');
+  assert.deepEqual(mobileReview.matchedSkills, []);
+  assert.match(mobileReview.reviewReasons[0], /generic role tags/i);
+
+  const afterSnapshot = JSON.stringify([readDocument(home, 'jobs'), readDocument(home, 'profiles')]);
+  const report = reportAutopilot(home, { now: NOW, timeZone: TZ });
+  assert.deepEqual(report.needsYou.review.map((item) => item.jobId).sort(), ['greenhouse:1230', 'greenhouse:1231']);
+  assert.equal(JSON.stringify([readDocument(home, 'jobs'), readDocument(home, 'profiles')]), afterSnapshot);
+});
+
+test('selectJobs with unattended: true enforces lock-time threshold and review recheck', (t) => {
+  const home = world(t);
+  addJobs(home, [job('greenhouse:1240', { title: 'Software Engineer', noDecision: true })], { description: 'Requirements\n- Go\n- PostgreSQL\n- Kubernetes' });
+  decideCvForJob(home, {}, { jobId: 'greenhouse:1240', now: NOW });
+  assert.equal(jobsOf(home)['greenhouse:1240'].cvDecision.overlapPercent, 100);
+  updateDocument(home, 'profiles', (doc) => {
+    doc.profiles[0].tags = ['go', 'postgresql'];
+  });
+  assert.throws(
+    () => selectJobs(home, ['greenhouse:1240'], 'backend', { now: NOW, unattended: true }),
+    (err) => err instanceof UserError && /75%/.test(err.message),
+  );
+  assert.equal(jobsOf(home)['greenhouse:1240'].status, 'new');
+  assert.equal(jobsOf(home)['greenhouse:1240'].cvDecision.overlapPercent, 66.67);
 });

@@ -7,6 +7,8 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { buildMcpPayload, listApplications, recordApplication, selectJobs } from '../scripts/lib/applications.mjs';
+import { buildCvDecisionRecord, decideCvForJob } from '../scripts/lib/cv-match.mjs';
+import { writeJobDescription } from '../scripts/lib/descriptions.mjs';
 import { addLocalCv, readLocalCv } from '../scripts/lib/local-cv.mjs';
 import {
   abortApply,
@@ -70,6 +72,30 @@ function readyGreenhouseFixture(rawJson = null) {
   return JSON.stringify(parsed);
 }
 
+function makeFreshDecision(home, job, overrides = {}) {
+  const profilesDoc = readDocument(home, 'profiles');
+  return buildCvDecisionRecord(
+    home,
+    profilesDoc,
+    job,
+    {
+      action: 'use',
+      cvId: 'cv-backend-1',
+      profileId: 'backend',
+      overlapPercent: 75,
+      jobTags: ['Backend', 'Python', 'PostgreSQL', 'AWS'],
+      jobTagSource: 'input',
+      matchedTags: ['Backend', 'Python', 'PostgreSQL'],
+      matchedSkills: ['Python', 'PostgreSQL'],
+      matchedRoles: ['Backend'],
+      missingTags: ['AWS'],
+      missingSkills: ['AWS'],
+      ...overrides,
+    },
+    NOW,
+  );
+}
+
 function setupReadyHome(t, { complianceRequired = false } = {}) {
   const home = makeHome(t);
   const jobId = 'greenhouse:4012345';
@@ -86,6 +112,7 @@ function setupReadyHome(t, { complianceRequired = false } = {}) {
         description: 'Backend Python roles',
         cvId,
         cvTitle: 'Backend CV',
+        tags: ['Backend', 'Python', 'PostgreSQL', 'AWS'],
         search: {
           keywords: ['Python'],
           locations: ['Remote, Canada'],
@@ -121,7 +148,7 @@ function setupReadyHome(t, { complianceRequired = false } = {}) {
   });
 
   updateDocument(home, 'jobs', (doc) => {
-    doc.jobs[jobId] = {
+    const entry = {
       id: jobId,
       source: 'greenhouse',
       sourceId: '4012345',
@@ -135,16 +162,9 @@ function setupReadyHome(t, { complianceRequired = false } = {}) {
       workType: 'remote',
       descriptionSha256: null,
       alternates: [],
-      cvDecision: {
-        action: 'use',
-        cvId,
-        profileId,
-        overlapPercent: 75,
-        jobTitle: title,
-        descriptionSha256: null,
-        decidedAt: NOW,
-      },
     };
+    entry.cvDecision = makeFreshDecision(home, entry, { cvId, profileId, overlapPercent: 75 });
+    doc.jobs[jobId] = entry;
   });
 
   const form = parseGreenhouseForm(readyGreenhouseFixture(complianceRequired));
@@ -359,12 +379,12 @@ test('prepareApply uploads a local PDF CV under the applicant name and its id ne
   const cv = addLocalCv(home, source, { now: NOW });
   updateDocument(home, 'profiles', (doc) => upsertProfile(
     doc,
-    { id: profileId, name: 'Backend', description: 'Backend Python roles', cvId: cv.cvId, cvTitle: cv.cvTitle, search: { keywords: ['Python'], locations: ['Remote, Canada'] } },
+    { id: profileId, name: 'Backend', description: 'Backend Python roles', cvId: cv.cvId, cvTitle: cv.cvTitle, tags: ['Backend', 'Python', 'PostgreSQL', 'AWS'], search: { keywords: ['Python'], locations: ['Remote, Canada'] } },
     NOW,
     { localCv: (id) => readLocalCv(home, id) },
   ));
   updateDocument(home, 'jobs', (doc) => {
-    doc.jobs[jobId].cvDecision.cvId = cv.cvId;
+    doc.jobs[jobId].cvDecision = makeFreshDecision(home, doc.jobs[jobId], { cvId: cv.cvId, profileId, overlapPercent: 100 });
   });
   const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
   assert.equal(plan.ready, true, JSON.stringify(plan.gates.filter((g) => !g.ok)));
@@ -406,7 +426,7 @@ test('prepareApply evaluates each gate failing on its own', (t) => {
       config.apply.linkedinApplyRiskAcceptedAt = null;
     });
     updateDocument(home, 'jobs', (doc) => {
-      doc.jobs[liJobId] = {
+      const entry = {
         id: liJobId,
         source: 'linkedin',
         sourceId: '9012345',
@@ -420,8 +440,9 @@ test('prepareApply evaluates each gate failing on its own', (t) => {
         workType: 'remote',
         descriptionSha256: null,
         alternates: [],
-        cvDecision: { action: 'use', cvId, profileId, overlapPercent: 75, jobTitle: 'Backend Engineer', descriptionSha256: null, decidedAt: NOW },
       };
+      entry.cvDecision = makeFreshDecision(home, entry, { cvId, profileId, overlapPercent: 75 });
+      doc.jobs[liJobId] = entry;
     });
     const plan = prepareApply(home, liJobId, { now: NOW, timeZone: TZ });
     assert.equal(plan.ready, false);
@@ -546,7 +567,7 @@ test('prepareApply evaluates each gate failing on its own', (t) => {
     const { home, jobId, profileId, cvId } = setupReadyHome(t);
     const liJobId = 'linkedin:8888888';
     updateDocument(home, 'jobs', (doc) => {
-      doc.jobs[liJobId] = {
+      const entry = {
         id: liJobId,
         source: 'linkedin',
         sourceId: '8888888',
@@ -561,8 +582,9 @@ test('prepareApply evaluates each gate failing on its own', (t) => {
         workType: 'remote',
         descriptionSha256: null,
         alternates: [],
-        cvDecision: { action: 'use', cvId, profileId, overlapPercent: 75, jobTitle: 'Backend Engineer (Python)', descriptionSha256: null, decidedAt: NOW },
       };
+      entry.cvDecision = makeFreshDecision(home, entry, { cvId, profileId, overlapPercent: 75 });
+      doc.jobs[liJobId] = entry;
     });
     updateDocument(home, 'applications', (doc) => {
       doc.applications.push({
@@ -1090,7 +1112,9 @@ test('unattended prepare writes mode auto and its gate refuses off, other source
     const otherId = `${source}:${sourceId}`;
     updateDocument(home, 'config', (config) => enableApply(config, source, true, NOW));
     updateDocument(home, 'jobs', (doc) => {
-      doc.jobs[otherId] = { ...doc.jobs[jobId], id: otherId, source, sourceId, url: null, company: `Other ${source}`, cvDecision: { action: 'use', cvId, profileId, overlapPercent: 80, jobTitle: doc.jobs[jobId].title, descriptionSha256: null, decidedAt: NOW } };
+      const entry = { ...doc.jobs[jobId], id: otherId, source, sourceId, url: null, company: `Other ${source}` };
+      entry.cvDecision = makeFreshDecision(home, entry, { cvId, profileId, overlapPercent: 80 });
+      doc.jobs[otherId] = entry;
     });
     const other = prepareApply(home, otherId, { unattended: true, now: NOW, timeZone: TZ });
     assert.equal(gateOf(other, 'unattended').ok, false);
@@ -1381,17 +1405,20 @@ test('CLI apply unattended on, off and retry, prepare --unattended, and apply se
 test('prepareApply cv gate explains a needs-variant decision and passes after job select re-checks a tailored copy', (t) => {
   const { home, jobId, profileId } = setupReadyHome(t);
   updateDocument(home, 'jobs', (doc) => {
-    doc.jobs[jobId].cvDecision = {
+    doc.jobs[jobId].cvDecision = makeFreshDecision(home, doc.jobs[jobId], {
       action: 'needs-variant',
       cvId: null,
       profileId: null,
       overlapPercent: 50,
       jobTags: ['Python', 'Django'],
       jobTagSource: 'input',
-      jobTitle: doc.jobs[jobId].title,
-      descriptionSha256: null,
-      decidedAt: NOW,
-    };
+      candidateSource: 'input',
+      matchedTags: ['Python'],
+      matchedSkills: ['Python'],
+      matchedRoles: [],
+      missingTags: ['Django'],
+      missingSkills: ['Django'],
+    });
   });
   let plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
   assert.deepEqual(plan.gates.filter((g) => !g.ok).map((g) => g.gate), ['cv']);
@@ -1448,12 +1475,12 @@ test('the pdf gate refuses a CV PDF that still holds CVBuilderKit example conten
     const cv = addLocalCv(home, source, { now: NOW });
     updateDocument(home, 'profiles', (doc) => upsertProfile(
       doc,
-      { id: profileId, name: 'Backend', description: 'Backend Python roles', cvId: cv.cvId, cvTitle: cv.cvTitle, search: { keywords: ['Python'], locations: ['Remote, Canada'] } },
+      { id: profileId, name: 'Backend', description: 'Backend Python roles', cvId: cv.cvId, cvTitle: cv.cvTitle, tags: ['Backend', 'Python', 'PostgreSQL', 'AWS'], search: { keywords: ['Python'], locations: ['Remote, Canada'] } },
       NOW,
       { localCv: (id) => readLocalCv(home, id) },
     ));
     updateDocument(home, 'jobs', (doc) => {
-      doc.jobs[jobId].cvDecision.cvId = cv.cvId;
+      doc.jobs[jobId].cvDecision = makeFreshDecision(home, doc.jobs[jobId], { cvId: cv.cvId, profileId, overlapPercent: 100 });
     });
     const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
     assert.equal(plan.ready, false);
@@ -1483,7 +1510,7 @@ test('prepareApply plans LinkedIn Easy Apply fields, saved form questions, and L
     config.browser.signedInAt = NOW;
   });
   updateDocument(home, 'jobs', (doc) => {
-    doc.jobs[liJobId] = {
+    const entry = {
       id: liJobId,
       source: 'linkedin',
       sourceId: '4000000001',
@@ -1497,8 +1524,9 @@ test('prepareApply plans LinkedIn Easy Apply fields, saved form questions, and L
       workType: 'remote',
       descriptionSha256: null,
       alternates: [],
-      cvDecision: { action: 'use', cvId, profileId, overlapPercent: 80, jobTitle: 'Backend Engineer (Python)', descriptionSha256: null, decidedAt: NOW },
     };
+    entry.cvDecision = makeFreshDecision(home, entry, { cvId, profileId, overlapPercent: 80 });
+    doc.jobs[liJobId] = entry;
   });
 
   const initial = prepareApply(home, liJobId, { now: NOW, timeZone: TZ });
@@ -1764,4 +1792,159 @@ test('startBrowserApply refuses an unknown or already applied job and a bad rout
   assert.throws(() => startBrowserApply(home, jobId, { route: 'vpn', now: NOW }), /--route must be/);
   recordApplication(home, { jobId, status: 'applied', appliedDate: '2026-12-01' }, { now: NOW, timeZone: TZ });
   assert.throws(() => startBrowserApply(home, jobId, { now: NOW }), /already marked applied/);
+});
+
+test('prepareApply recomputes stale profile tags to 0% and persists the updated cvDecision', (t) => {
+  const { home, jobId } = setupReadyHome(t);
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[jobId].title = 'Software Engineer';
+    writeJobDescription(home, doc.jobs[jobId], 'Requirements\n- Python\n- PostgreSQL\n- Kubernetes', { source: 'board-api', now: NOW });
+  });
+  updateDocument(home, 'profiles', (doc) => {
+    doc.profiles[0].tags = ['Python', 'PostgreSQL'];
+  });
+  decideCvForJob(home, {}, { jobId, now: NOW });
+  assert.equal(readDocument(home, 'jobs').jobs[jobId].cvDecision.action, 'use');
+  assert.equal(readDocument(home, 'jobs').jobs[jobId].cvDecision.overlapPercent, 66.67);
+
+  updateDocument(home, 'profiles', (doc) => {
+    doc.profiles[0].tags = ['rust'];
+  });
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(plan.ready, false);
+  assert.deepEqual(plan.gates.filter((g) => !g.ok).map((g) => g.gate), ['cv']);
+  const saved = readDocument(home, 'jobs').jobs[jobId].cvDecision;
+  assert.equal(saved.action, 'needs-variant-confirm');
+  assert.equal(saved.overlapPercent, 0);
+});
+
+test('beginSubmit refuses when profile tags or CV revision change after prepareApply', (t) => {
+  {
+    const { home, jobId } = setupReadyHome(t);
+    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(plan.ready, true);
+    assert.ok(plan.cvDecision.fingerprint);
+    assert.deepEqual(plan.cvDecision.matchedSkills, ['Python', 'PostgreSQL']);
+    withLock(home, () => acquireApplyLock(home, jobId, NOW));
+    const { token } = issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, screenshots: 2, now: NOW });
+    updateDocument(home, 'profiles', (doc) => {
+      doc.profiles[0].tags = ['Rust'];
+    });
+    assert.throws(
+      () => beginSubmit(home, { jobId, token, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, now: NOW, timeZone: TZ, random: () => 0 }),
+      (err) => err instanceof UserError && /needs-variant-confirm|CV match changed/.test(err.message),
+    );
+  }
+  {
+    const { home, jobId } = setupReadyHome(t);
+    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    withLock(home, () => acquireApplyLock(home, jobId, NOW));
+    const { token } = issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, screenshots: 2, now: NOW });
+    const updatedPdf = Buffer.from('%PDF-1.4\n1 0 obj << /Type /Pages /Count 1 /Kids [2 0 R] >> endobj\n2 0 obj << /Type /Page >> endobj\n(Updated CV)\n%%EOF\n', 'latin1');
+    writeFileSync(join(home, 'pdfs/backend.pdf'), updatedPdf, { mode: 0o600 });
+    assert.throws(
+      () => beginSubmit(home, { jobId, token, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, now: NOW, timeZone: TZ, random: () => 0 }),
+      (err) => err instanceof UserError && /CV PDF changed|CV match changed/.test(err.message),
+    );
+  }
+});
+
+test('unattended prepareApply blocks generic-only, missing must-have, unverified requirement, keyword-only, and unverified external candidate while keeping 75% bar', (t) => {
+  // Generic-only 100% match
+  {
+    const { home, jobId } = setupReadyHome(t);
+    updateDocument(home, 'config', (config) => enableUnattended(config, true, NOW));
+    updateDocument(home, 'profiles', (doc) => {
+      doc.profiles[0].tags = ['mobile', 'flutter', 'dart'];
+    });
+    updateDocument(home, 'jobs', (doc) => {
+      doc.jobs[jobId].title = 'Mobile Application Developer';
+      writeJobDescription(home, doc.jobs[jobId], 'Requirements\n- Strong communication and collaboration skills', { source: 'board-api', now: NOW });
+    });
+    decideCvForJob(home, {}, { jobId, now: NOW });
+    const assisted = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(assisted.ready, true);
+    assert.equal(assisted.cvDecision.genericOnly, true);
+    assert.equal(assisted.cvDecision.needsReview, true);
+
+    const auto = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+    assert.equal(auto.ready, false);
+    assert.equal(gateOf(auto, 'unattended').ok, false);
+    assert.match(gateOf(auto, 'unattended').reason, /paused for review.*generic role tags/i);
+  }
+
+  // 80% match missing a must-have skill and having an unverified requirement
+  {
+    const { home, jobId } = setupReadyHome(t);
+    updateDocument(home, 'config', (config) => enableUnattended(config, true, NOW));
+    updateDocument(home, 'profiles', (doc) => {
+      doc.profiles[0].tags = ['backend', 'python', 'postgresql', 'aws'];
+    });
+    updateDocument(home, 'jobs', (doc) => {
+      doc.jobs[jobId].title = 'Backend Engineer (Go)';
+      writeJobDescription(home, doc.jobs[jobId], 'Requirements\n- Python\n- PostgreSQL\n- AWS\n- Active US security clearance required', { source: 'board-api', now: NOW });
+    });
+    decideCvForJob(home, {}, { jobId, now: NOW });
+    const assisted = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(assisted.ready, true);
+    assert.deepEqual(assisted.cvDecision.missingMustHaves, ['go']);
+    assert.equal(assisted.cvDecision.unverifiedRequirements.length, 1);
+
+    const auto = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+    assert.equal(auto.ready, false);
+    assert.match(gateOf(auto, 'unattended').reason, /Missing must-have skills: go/i);
+    assert.match(gateOf(auto, 'unattended').reason, /security clearance/i);
+  }
+
+  // Keyword-only skills
+  {
+    const { home, jobId } = setupReadyHome(t);
+    updateDocument(home, 'config', (config) => enableUnattended(config, true, NOW));
+    updateDocument(home, 'profiles', (doc) => {
+      delete doc.profiles[0].tags;
+      doc.profiles[0].search.keywords = ['Backend', 'Python', 'PostgreSQL', 'AWS'];
+    });
+    updateDocument(home, 'jobs', (doc) => {
+      writeJobDescription(home, doc.jobs[jobId], 'Requirements\n- Python\n- PostgreSQL\n- AWS', { source: 'board-api', now: NOW });
+    });
+    decideCvForJob(home, {}, { jobId, now: NOW });
+    const auto = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+    assert.equal(auto.ready, false);
+    assert.match(gateOf(auto, 'unattended').reason, /search keywords/i);
+  }
+
+  // Unverified external candidate
+  {
+    const { home, jobId, profileId, cvId } = setupReadyHome(t);
+    updateDocument(home, 'config', (config) => enableUnattended(config, true, NOW));
+    decideCvForJob(home, {
+      jobTags: ['Backend', 'Python', 'PostgreSQL', 'AWS'],
+      candidates: [{ cvId, profileId, tags: ['Backend', 'Python', 'PostgreSQL', 'AWS'], cvUpdatedAt: '2026-12-09T00:00:00Z' }],
+    }, { jobId, now: NOW });
+    const assisted = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(assisted.ready, true);
+    const auto = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+    assert.equal(auto.ready, false);
+    assert.match(gateOf(auto, 'unattended').reason, /external candidate/i);
+  }
+});
+
+test('prepareApply pdf gate rejects unexpected ownPdf path, missing file, and oversized PDF via readOwnPdf', (t) => {
+  const { home, jobId } = setupReadyHome(t);
+  updateDocument(home, 'profiles', (doc) => {
+    doc.profiles[0].pdf = { autoGenerate: false, ownPdf: 'pdfs/other.pdf' };
+  });
+  let plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.match(gateOf(plan, 'pdf').reason, /no CV PDF of its own/);
+
+  updateDocument(home, 'profiles', (doc) => {
+    doc.profiles[0].pdf = { autoGenerate: false, ownPdf: 'pdfs/backend.pdf' };
+  });
+  rmSync(join(home, 'pdfs/backend.pdf'));
+  plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.match(gateOf(plan, 'pdf').reason, /is missing/);
+
+  writeFileSync(join(home, 'pdfs/backend.pdf'), Buffer.concat([Buffer.from('%PDF-1.4\n'), Buffer.alloc(10 * 1024 * 1024 + 5, 'a')]));
+  plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.match(gateOf(plan, 'pdf').reason, /larger than 10 MB/);
 });

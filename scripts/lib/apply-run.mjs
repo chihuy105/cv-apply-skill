@@ -44,7 +44,7 @@ import {
 } from './linkedin-apply.mjs';
 import { loadForm, requireJobId, resolveForm, saveForm } from './questions.mjs';
 import { listReviewShots } from './review-shots.mjs';
-import { UserError, acquireApplyLock, browserSessions, readApplyLock, readDocument, readOptionalDocument, releaseApplyLock, withLock } from './store.mjs';
+import { UserError, acquireApplyLock, browserSessions, readApplyLock, readDocument, readOptionalDocument, releaseApplyLock, withLock, writeDocument } from './store.mjs';
 
 const DEFAULT_LIMITS = {
   formReadyMs: 20000,
@@ -125,6 +125,11 @@ function loadContext(home, id, { now, timeZone, requireLock, checkPacing = false
     ignorePacing: checkPacing ? false : requireLock || plan.mode !== 'auto',
   });
 
+  if (evaluation.cvDecisionRecomputed && evaluation.cvDecision) {
+    job.cvDecision = evaluation.cvDecision;
+    writeDocument(home, 'jobs', jobsDoc);
+  }
+
   const failures = evaluation.gates.filter((gate) => !gate.ok).map((gate) => gate.reason);
   if (failures.length > 0) {
     throw new UserError(failures.join(' '));
@@ -142,6 +147,16 @@ function loadContext(home, id, { now, timeZone, requireLock, checkPacing = false
   const planSignature = JSON.stringify((plan.fields ?? []).map((field) => [field.fieldKey, field.value, field.origin]));
   if (currentSignature !== planSignature) {
     throw new UserError('The saved answers or the form changed since the apply plan was prepared; run apply prepare again.');
+  }
+  if (
+    evaluation.cvDecision &&
+    (!plan.cvDecision ||
+      plan.cvDecision.fingerprint !== evaluation.cvDecision.fingerprint ||
+      plan.cvDecision.cvId !== evaluation.cvDecision.cvId ||
+      plan.cvDecision.overlapPercent !== evaluation.cvDecision.overlapPercent ||
+      Boolean(plan.cvDecision.needsReview) !== Boolean(evaluation.cvDecision.needsReview))
+  ) {
+    throw new UserError('The CV match changed since the apply plan was prepared; run apply prepare again.');
   }
 
   let lock;

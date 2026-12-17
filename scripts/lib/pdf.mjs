@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { inflateSync } from 'node:zlib';
@@ -81,6 +81,79 @@ export function readGeneratedPdf(home, cvId) {
   } catch {
     return null;
   }
+}
+
+export function readOwnPdf(home, profile, { maxBytes = MAX_GENERATED_PDF_BYTES } = {}) {
+  const id = profile && typeof profile.id === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(profile.id) ? profile.id : null;
+  if (!id) {
+    return {
+      ok: false,
+      code: 'unexpected-path',
+      reason: `This search profile has no CV PDF of its own; set it with pdf own ${profile?.id ?? ''} <path>.`,
+    };
+  }
+  const expected = `pdfs/${id}.pdf`;
+  if (profile.pdf?.ownPdf !== expected) {
+    return {
+      ok: false,
+      code: 'unexpected-path',
+      reason: `This search profile has no CV PDF of its own; set it with pdf own ${id} <path>.`,
+    };
+  }
+  const dir = resolve(home, 'pdfs');
+  const path = resolve(home, expected);
+  if (!path.startsWith(dir + sep)) {
+    return {
+      ok: false,
+      code: 'unexpected-path',
+      reason: `This search profile has no CV PDF of its own; set it with pdf own ${id} <path>.`,
+    };
+  }
+  if (!existsSync(path)) {
+    return {
+      ok: false,
+      code: 'missing',
+      reason: `The CV PDF at ${expected} is missing; set it again with pdf own ${id} <path>.`,
+    };
+  }
+  const stat = lstatSync(path);
+  if (!stat.isFile()) {
+    return {
+      ok: false,
+      code: 'invalid-pdf',
+      reason: `${expected} is not a valid PDF file.`,
+    };
+  }
+  if (stat.size === 0) {
+    return {
+      ok: false,
+      code: 'empty',
+      reason: `The CV PDF at ${expected} is empty; set it again with pdf own ${id} <path>.`,
+    };
+  }
+  if (stat.size > maxBytes) {
+    return {
+      ok: false,
+      code: 'oversized',
+      reason: `The CV PDF at ${expected} is larger than 10 MB; use a smaller PDF.`,
+    };
+  }
+  const buffer = readFileSync(path);
+  if (buffer.subarray(0, 5).toString('latin1') !== '%PDF-') {
+    return {
+      ok: false,
+      code: 'invalid-pdf',
+      reason: `${expected} is not a valid PDF file.`,
+    };
+  }
+  return {
+    ok: true,
+    file: expected,
+    bytes: buffer.length,
+    pages: countPdfPages(buffer),
+    sha256: sha256(buffer),
+    buffer,
+  };
 }
 
 function printTokenCv(token) {
