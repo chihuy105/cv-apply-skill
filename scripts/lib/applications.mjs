@@ -177,7 +177,7 @@ export function buildMcpPayload(entry, job = null) {
 }
 
 function summarizeJob(job) {
-  return {
+  const summary = {
     id: job.id,
     source: job.source ?? null,
     title: job.title ?? null,
@@ -193,6 +193,8 @@ function summarizeJob(job) {
     bestProfileId: job.bestProfileId ?? null,
     selectedProfileId: job.selectedProfileId ?? null,
   };
+  if (job.workTypeConflict === true) summary.workTypeConflict = true;
+  return summary;
 }
 
 function companyMatches(company, query) {

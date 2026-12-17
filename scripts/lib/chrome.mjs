@@ -7,7 +7,7 @@ import { buildCard, cleanText } from './jobs.mjs';
 import { linkedinDetailToday, listBoards } from './settings.mjs';
 import { systemTimeZone } from './apply-limits.mjs';
 import { boardSources } from './ats.mjs';
-import { DETAIL_BUDGET_REASON, DETAIL_FINDER_SOURCE, detailCandidates, detailPageUrl, jobIdOfUrl, pickDetailJobs, readDetailPages } from './linkedin-detail.mjs';
+import { DETAIL_BUDGET_REASON, DETAIL_FINDER_SOURCE, TOP_CARD_BADGE_SOURCE, detailCandidates, detailPageUrl, jobIdOfUrl, pickDetailJobs, readDetailPages } from './linkedin-detail.mjs';
 import {
   CARD_FINDER_SOURCE,
   EXIT_CODES,
@@ -127,7 +127,9 @@ export const CHROME_DETAIL_READ_SCRIPT = String.raw`(() => {
       .filter((key) => key.startsWith('JobDetails'))
       .map((key) => '<i componentkey="' + key + '"></i>');
     const controls = top ? Array.from(top.querySelectorAll('button[aria-label], a[aria-label]')).filter((element) => /^\s*(?:Easy Apply|Apply)\b/i.test(element.getAttribute('aria-label') || '')).map(compact) : [];
-    parts.push('<section aria-label="Primary content">' + keys.join('') + controls.join('') + '</section>');
+    ${TOP_CARD_BADGE_SOURCE}
+    const badges = collectTopCardBadges(top, clip).map(compact);
+    parts.push('<section aria-label="Primary content">' + keys.join('') + badges.join('') + controls.join('') + '</section>');
     if (heading) parts.push('<h2>About the job</h2>');
     parts.push(compact(box));
   }
@@ -477,7 +479,7 @@ export async function ingestChromeDetails({ home, runId, input, clock = () => ne
     if (short && input.timeUp !== true) {
       throw new UserError(`Job page ${reads.length} (${targets[reads.length].url}) is missing; read it, or stop only at a sign-in, verification, captcha or non-LinkedIn page, after two job pages in a row with an empty html, or at the time limit with "timeUp": true.`);
     }
-    const saver = detailPageSaver(home, { now: () => clock().toISOString() });
+    const saver = detailPageSaver(home, { now: () => clock().toISOString(), observedAt: run.startedAt });
     const result = await walk(saver.onPage);
     if (result.stop === null && checked.stop !== null) result.stop = checked.stop;
     result.deferred += tail;
@@ -486,7 +488,7 @@ export async function ingestChromeDetails({ home, runId, input, clock = () => ne
     notes.push(...saver.counts.errors);
     let removed = 0;
     try {
-      removed = saveDescriptionReads(home, { textsBySource: new Map(), details: new Map(), failed: [], now: clock().toISOString() }).removed;
+      removed = saveDescriptionReads(home, { textsBySource: new Map(), details: new Map(), failed: [], now: clock().toISOString(), observedAt: run.startedAt }).removed;
     } catch (err) {
       notes.push(`jobs.json was not updated with job descriptions: ${err instanceof Error ? err.message : String(err)}`);
     }

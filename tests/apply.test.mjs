@@ -6,9 +6,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { buildMcpPayload, listApplications, recordApplication, selectJobs } from '../scripts/lib/applications.mjs';
+import { buildMcpPayload, listApplications, listJobs, recordApplication, selectJobs } from '../scripts/lib/applications.mjs';
+import { fillApply } from '../scripts/lib/apply-run.mjs';
 import { buildCvDecisionRecord, decideCvForJob } from '../scripts/lib/cv-match.mjs';
 import { writeJobDescription } from '../scripts/lib/descriptions.mjs';
+import { mergeJobs } from '../scripts/lib/jobs.mjs';
 import { addLocalCv, readLocalCv } from '../scripts/lib/local-cv.mjs';
 import {
   abortApply,
@@ -1734,6 +1736,122 @@ test('prepareApply refuses a job whose work type is not one the search profile w
     doc.jobs[jobId].workType = 'hybrid';
   });
   assert.equal(gateFor().ok, true);
+});
+
+test('workTypeConflict blocks unrestricted and unattended applying and surfaces only when conflicted in listJobs', (t) => {
+  const { home, jobId } = setupReadyHome(t);
+  const ordinary = listJobs(home).jobs.find((j) => j.id === jobId);
+  assert.equal('workTypeConflict' in ordinary, false);
+
+  updateDocument(home, 'profiles', (doc) => {
+    doc.profiles[0].search.workTypes = [];
+  });
+  updateDocument(home, 'config', (config) => {
+    enableUnattended(config, true, NOW);
+  });
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[jobId].workType = null;
+    doc.jobs[jobId].workTypeConflict = true;
+  });
+
+  const conflictedSummary = listJobs(home).jobs.find((j) => j.id === jobId);
+  assert.equal(conflictedSummary.workTypeConflict, true);
+
+  const assisted = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(assisted.ready, false);
+  assert.equal(gateOf(assisted, 'worktype').ok, false);
+  assert.match(gateOf(assisted, 'worktype').reason, /workTypeConflict/);
+
+  const auto = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+  assert.equal(auto.ready, false);
+  assert.equal(gateOf(auto, 'worktype').ok, false);
+  assert.match(gateOf(auto, 'worktype').reason, /workTypeConflict/);
+
+  const ready = readyApply(home, { now: NOW, timeZone: TZ });
+  assert.equal(ready.ready, 0);
+  assert.equal(ready.blockedByGate.worktype, 1);
+});
+
+test('fillApply, issueToken, and beginSubmit reject stale plans after work type round-trip or unverifiable snapshot', (t) => {
+  const { home, jobId, profileId } = setupReadyHome(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(plan.ready, true);
+  assert.equal(plan.workType, 'remote');
+  assert.equal(plan.workTypeRevision, 0);
+
+  const { home: submitHome, jobId: submitJobId, profileId: submitProfileId, cvId: submitCvId } = setupReadyHome(t);
+  const submitPlan = prepareApply(submitHome, submitJobId, { now: NOW, timeZone: TZ });
+  withLock(submitHome, () => acquireApplyLock(submitHome, submitJobId, NOW));
+  const tokenForSubmit = issueToken(submitHome, { jobId: submitJobId, planSha256: submitPlan.planSha256, screenSha256: SCREEN_SHA, screenshots: 2, now: NOW });
+
+  const baseCard = {
+    id: '4012345',
+    source: 'greenhouse',
+    board: 'examplecorp',
+    url: 'https://job-boards.greenhouse.io/examplecorp/jobs/4012345',
+    title: 'Backend Engineer (Python)',
+    company: 'Example Corp',
+    location: 'Remote, Canada',
+    postedAt: null,
+    easyApply: null,
+  };
+  for (const targetHome of [home, submitHome]) {
+    updateDocument(targetHome, 'jobs', (doc) => {
+      mergeJobs(doc, [{ profileId, card: { ...baseCard, workType: 'onsite' } }], { now: '2026-12-01T10:01:00.000Z' });
+    });
+    updateDocument(targetHome, 'jobs', (doc) => {
+      mergeJobs(doc, [{ profileId, card: { ...baseCard, workType: 'remote' } }], { now: '2026-12-01T10:02:00.000Z' });
+    });
+    decideCvForJob(targetHome, { jobId, jobTags: ['python'], candidates: [{ cvId: submitCvId, profileId: submitProfileId, cvTitle: 'Backend CV', tags: ['python'] }] }, { now: '2026-12-01T10:03:00.000Z' });
+    selectJobs(targetHome, [jobId], profileId, { now: '2026-12-01T10:03:00.000Z' });
+  }
+
+  assert.throws(
+    () => fillApply(home, jobId, {
+      now: '2026-12-01T10:04:00.000Z',
+      timeZone: TZ,
+      browserFactory: () => { throw new Error('browserFactory should not be called'); },
+    }),
+    (err) => err instanceof UserError && /run apply prepare .* again/.test(err.message),
+  );
+  assert.equal(readApplyLock(home, '2026-12-01T10:04:00.000Z'), null);
+
+  withLock(home, () => acquireApplyLock(home, jobId, '2026-12-01T10:04:00.000Z'));
+  assert.throws(
+    () => issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, screenshots: 2, now: '2026-12-01T10:04:00.000Z' }),
+    (err) => err instanceof UserError && /run apply prepare .* again/.test(err.message),
+  );
+
+  assert.throws(
+    () => beginSubmit(submitHome, { jobId: submitJobId, token: tokenForSubmit.token, planSha256: submitPlan.planSha256, screenSha256: SCREEN_SHA, now: '2026-12-01T10:04:00.000Z', timeZone: TZ }),
+    (err) => err instanceof UserError && /run apply prepare .* again/.test(err.message),
+  );
+  assert.ok(readDocument(submitHome, 'pending').tokens.find((x) => x.tokenSha256 === sha256(tokenForSubmit.token)).usedAt);
+
+  abortApply(home, jobId, { now: '2026-12-01T10:04:00.000Z' });
+  const { home: legacyHome, jobId: legacyId } = setupReadyHome(t);
+  const legacyPlan = prepareApply(legacyHome, legacyId, { now: NOW, timeZone: TZ });
+  const planPath = join(legacyHome, legacyPlan.planFile);
+  const stripped = JSON.parse(readFileSync(planPath, 'utf8'));
+  delete stripped.workType;
+  delete stripped.workTypeRevision;
+  const rawStripped = `${JSON.stringify(stripped, null, 2)}\n`;
+  writeFileSync(planPath, rawStripped, { mode: 0o600 });
+  const strippedSha = sha256(Buffer.from(rawStripped));
+
+  assert.throws(
+    () => fillApply(legacyHome, legacyId, {
+      now: NOW,
+      timeZone: TZ,
+      browserFactory: () => { throw new Error('browserFactory should not be called'); },
+    }),
+    (err) => err instanceof UserError && /run apply prepare .* again/.test(err.message),
+  );
+  withLock(legacyHome, () => acquireApplyLock(legacyHome, legacyId, NOW));
+  assert.throws(
+    () => issueToken(legacyHome, { jobId: legacyId, planSha256: strippedSha, screenSha256: SCREEN_SHA, screenshots: 2, now: NOW }),
+    (err) => err instanceof UserError && /run apply prepare .* again/.test(err.message),
+  );
 });
 
 test('readyApply lists every shortlisted job with its blockers and open questions and writes nothing', (t) => {
