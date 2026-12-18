@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { BrowserError, LOAD_CARDS_SCRIPT, createAgentBrowser, discover, itviecCandidates, newRunSummary, runDiscovery } from '../scripts/lib/discover.mjs';
-import { classifyLinkedInPage } from '../scripts/lib/linkedin-guard.mjs';
+import { LINKEDIN_DAILY_PAGE_LIMIT, classifyLinkedInPage } from '../scripts/lib/linkedin-guard.mjs';
 import { buildSearchUrl } from '../scripts/lib/search-url.mjs';
 import { MIN_AGENT_BROWSER, addBoard, setApplicant, upsertProfile } from '../scripts/lib/settings.mjs';
 import { identityKeys } from '../scripts/lib/apply.mjs';
@@ -2517,4 +2517,244 @@ test('itviecCandidates skips applied, potential, blocklisted, forgotten, and alr
     blocklist: ['Contoso Ltd'],
   });
   assert.deepEqual(candidates.map((c) => c.id), [`itviec:${hashId(slugs[0])}`]);
+});
+
+function cardHtml(id, { title = 'Senior Flutter Engineer', company = 'Northwind Labs', location = 'Singapore (Remote)', postedAt = '2026-11-28' } = {}) {
+  return `<li class="ember-view occludable-update scaffold-layout__list-item" data-occludable-job-id="${id}">
+  <div class="job-card-container" data-job-id="${id}">
+    <a class="job-card-container__link" href="/jobs/view/${id}/"><span aria-hidden="true"><strong>${title}</strong></span></a>
+    <div class="artdeco-entity-lockup__subtitle"><span class="job-card-container__primary-description">${company}</span></div>
+    <ul class="job-card-container__metadata-wrapper"><li class="job-card-container__metadata-item"><span dir="ltr">${location}</span></li></ul>
+    ${postedAt ? `<time datetime="${postedAt}">${postedAt}</time>` : ''}
+  </div>
+</li>`;
+}
+
+test('discover reports dropped and changed f_AL and f_TPR filters and unknown filter values', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  updateDocument(home, 'profiles', (doc) => {
+    doc.profiles[0].search.easyApplyOnly = true;
+  });
+  const { factory } = makeFakeBrowser({
+    pagesByLocation: {
+      Remote: (openedUrl) => {
+        const redirected = new URL(openedUrl);
+        redirected.pathname = '/jobs/search-results/';
+        redirected.searchParams.delete('f_AL');
+        redirected.searchParams.set('f_TPR', 'r2592000');
+        return { url: redirected.toString() };
+      },
+      Singapore: (openedUrl) => {
+        const redirected = new URL(openedUrl);
+        redirected.pathname = '/jobs/search-results/';
+        redirected.searchParams.set('f_AL', 'false');
+        redirected.searchParams.set('f_TPR', 'bogus');
+        return { url: redirected.toString() };
+      },
+    },
+  });
+
+  const { summary, exitCode } = await discover({
+    home,
+    agentBrowserVersion: MIN_AGENT_BROWSER,
+    browserFactory: factory,
+    sleep: async () => {},
+    random: () => 0.5,
+    clock: () => new Date(FIXED_TIME),
+  });
+
+  assert.equal(exitCode, 0);
+  assert.equal(summary.outcome, 'completed');
+  assert.equal(summary.totals.filtersDropped, 2);
+
+  const [remote, singapore] = summary.profiles[0].searches;
+  assert.deepEqual(remote.filtersDropped, ['postedWithin', 'easyApply']);
+  assert.deepEqual(remote.filterChecks.postedWithin, { param: 'f_TPR', requested: 'week', observed: 'month', status: 'dropped' });
+  assert.deepEqual(remote.filterChecks.easyApply, { param: 'f_AL', requested: true, observed: null, status: 'dropped' });
+
+  assert.deepEqual(singapore.filtersDropped, ['easyApply']);
+  assert.deepEqual(singapore.filterChecks.easyApply, { param: 'f_AL', requested: true, observed: false, status: 'dropped' });
+  assert.deepEqual(singapore.filterChecks.postedWithin, { param: 'f_TPR', requested: 'week', observed: null, status: 'unknown' });
+
+  const linkedin = summary.sources.find((entry) => entry.source === 'linkedin');
+  assert.equal(linkedin.status, 'ok');
+  assert.match(linkedin.reason, /posting date: requested week, observed month; Easy Apply: requested true, observed none/);
+  assert.match(linkedin.reason, /Easy Apply: requested true, observed false/);
+  assert.match(linkedin.reason, /Could not verify the posting date filter on Singapore page 1 \(posting date: requested week, observed unknown\)\./);
+
+  const markdown = readFileSync(join(home, summary.files.markdown), 'utf8');
+  assert.ok(markdown.includes('Remote page 1 dropped the posting date and Easy Apply filter (posting date: requested week, observed month; Easy Apply: requested true, observed none)'));
+  assert.ok(markdown.includes('Singapore page 1 dropped the Easy Apply filter (Easy Apply: requested true, observed false)'));
+  assert.ok(markdown.includes("may not match the profile's posting date or Easy Apply."));
+  assert.ok(markdown.includes('Filters not verified by LinkedIn: Singapore page 1 (posting date: requested week, observed unknown).'));
+});
+
+test('discover leaves filterChecks null on stopped unread search pages and emits no false unknown-filter warning', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  const { factory } = makeFakeBrowser({
+    pagesByLocation: {
+      Singapore: {
+        url: 'https://www.linkedin.com/checkpoint/challenge',
+        title: 'Security Verification | LinkedIn',
+      },
+    },
+  });
+
+  const { summary, exitCode } = await discover({
+    home,
+    agentBrowserVersion: MIN_AGENT_BROWSER,
+    browserFactory: factory,
+    sleep: async () => {},
+    random: () => 0.5,
+    clock: () => new Date(FIXED_TIME),
+  });
+
+  assert.equal(exitCode, 3);
+  assert.equal(summary.outcome, 'stopped');
+  const [remote, singapore] = summary.profiles[0].searches;
+  assert.ok(remote.filterChecks);
+  assert.equal(singapore.filterChecks, null);
+
+  const linkedin = summary.sources.find((entry) => entry.source === 'linkedin');
+  assert.equal(linkedin.reason.includes('Could not verify'), false);
+  const markdown = readFileSync(join(home, summary.files.markdown), 'utf8');
+  assert.equal(markdown.includes('Filters not verified by LinkedIn'), false);
+  assert.equal(markdown.includes('Singapore page 1'), false);
+});
+
+test('discover fallback continues past locations where no remaining card passes cardEligibleForFallback, saves all cards, and respects pages and detail limits', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  updateDocument(home, 'config', (config) => {
+    config.autoSubmit.dailyCap = 5;
+    config.linkedinDetail = { perRun: 1 };
+  });
+  updateDocument(home, 'profiles', (doc) => {
+    doc.profiles[0].search.locations = [
+      { name: 'Singapore', geoId: null },
+      { name: 'Remote', geoId: null },
+      { name: 'Australia', geoId: null },
+    ];
+    doc.profiles[0].search.locationMode = 'fallback';
+    doc.profiles[0].search.workTypes = ['remote'];
+    doc.profiles[0].search.firmLimits = { workType: true, country: true, seniority: true, postedWithin: true };
+  });
+
+  const sgUnfitCards = [
+    cardHtml('4400000101', { title: 'Senior Flutter Engineer', company: 'Contoso Ltd', location: 'Singapore (Remote)', postedAt: '2026-11-29' }),
+    cardHtml('4400000102', { title: 'Senior Flutter Engineer', company: 'Northwind Two', location: 'Singapore (On-site)', postedAt: '2026-11-29' }),
+    cardHtml('4400000103', { title: 'Senior Flutter Engineer', company: 'Northwind Three', location: 'Toronto, Canada (Remote)', postedAt: '2026-11-29' }),
+    cardHtml('4400000104', { title: 'Junior Flutter Engineer', company: 'Northwind Four', location: 'Singapore (Remote)', postedAt: '2026-11-29' }),
+    cardHtml('4400000105', { title: 'Senior Flutter Engineer', company: 'Northwind Five', location: 'Singapore (Remote)', postedAt: '2026-10-01' }),
+  ].join('\n');
+
+  const remotePage0Cards = Array.from({ length: 25 }, (_, index) =>
+    cardHtml(String(4400000200 + index), {
+      title: 'Senior Flutter Engineer',
+      company: 'Contoso Ltd',
+      location: 'Remote (Remote)',
+      postedAt: '2026-11-29',
+    }),
+  ).join('\n');
+  const remotePage1Cards = [
+    cardHtml('4400000301', { title: 'Senior Flutter Engineer', company: 'Bright Apps', location: 'Remote', postedAt: '2026-11-29' }),
+    cardHtml('4400000302', { title: 'Senior Flutter Engineer', company: 'Oak Mobile', location: 'Remote (Remote)', postedAt: '2026-11-29' }),
+  ].join('\n');
+
+  const { factory, calls } = makeFakeBrowser({
+    pagesByLocation: {
+      Singapore: { cardsHtml: sgUnfitCards },
+      Remote: (openedUrl) => {
+        const start = new URL(openedUrl).searchParams.get('start');
+        return { cardsHtml: start === '25' ? remotePage1Cards : remotePage0Cards };
+      },
+    },
+    jobPage: (id, openedUrl) => ({
+      evaluateResult: JSON.stringify({ url: openedUrl, html: jobPageFixture.replaceAll('4200000001', id) }),
+    }),
+  });
+
+  const { summary, exitCode } = await discover({
+    home,
+    pages: 2,
+    agentBrowserVersion: MIN_AGENT_BROWSER,
+    browserFactory: factory,
+    sleep: async () => {},
+    random: () => 0.5,
+    clock: () => new Date(FIXED_TIME),
+  });
+
+  assert.equal(exitCode, 0);
+  const searchOpens = calls
+    .filter((call) => call.method === 'open' && call.url.includes('/jobs/search/'))
+    .map((call) => `${new URL(call.url).searchParams.get('location')}:${new URL(call.url).searchParams.get('start') ?? '0'}`);
+  assert.deepEqual(searchOpens, ['Singapore:0', 'Remote:0', 'Remote:25']);
+
+  assert.deepEqual(summary.profiles[0].skippedLocations, ['Australia']);
+  const searches = summary.profiles[0].searches;
+  assert.equal(searches[0].cards, 5);
+  assert.equal(searches[0].eligibleCards, 0);
+  assert.equal(searches[1].cards, 25);
+  assert.equal(searches[1].eligibleCards, 0);
+  assert.equal(searches[2].cards, 2);
+  assert.equal(searches[2].eligibleCards, 2);
+
+  const jobs = readDocument(home, 'jobs').jobs;
+  for (const id of ['4400000102', '4400000103', '4400000104', '4400000105', '4400000301', '4400000302']) {
+    assert.ok(jobs[`linkedin:${id}`], `expected linkedin:${id} saved in jobs.json`);
+  }
+  assert.equal(summary.descriptions.jobPages.opened, 1);
+  assert.equal(summary.descriptions.jobPages.saved, 1);
+
+  const markdown = readFileSync(join(home, summary.files.markdown), 'utf8');
+  assert.ok(markdown.includes('Locations tried in order: Singapore (5 jobs, none fit), Remote (27 jobs).'));
+  assert.ok(markdown.includes('Not searched because an earlier place had jobs: Australia.'));
+});
+
+test('discover fallback stops before opening next location when daily page budget allows only 1 page load', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  updateDocument(home, 'profiles', (doc) => {
+    doc.profiles[0].search.locations = [
+      { name: 'Singapore', geoId: null },
+      { name: 'Remote', geoId: null },
+    ];
+    doc.profiles[0].search.locationMode = 'fallback';
+    doc.profiles[0].search.workTypes = ['remote'];
+  });
+  updateDocument(home, 'pending', (doc) => {
+    doc.limits = { linkedin: { dailyPageLoads: { utcDate: '2026-12-03', count: LINKEDIN_DAILY_PAGE_LIMIT - 1 } } };
+  });
+
+  const sgOnsite = cardHtml('4400000401', {
+    title: 'Senior Flutter Engineer',
+    company: 'Northwind Six',
+    location: 'Singapore (On-site)',
+    postedAt: '2026-12-02',
+  });
+  const { factory, calls } = makeFakeBrowser({
+    pagesByLocation: {
+      Singapore: { cardsHtml: sgOnsite },
+    },
+  });
+
+  const { summary, exitCode } = await discover({
+    home,
+    agentBrowserVersion: MIN_AGENT_BROWSER,
+    browserFactory: factory,
+    sleep: async () => {},
+    random: () => 0.5,
+    clock: () => new Date('2026-12-03T08:00:00.000Z'),
+  });
+
+  assert.equal(exitCode, 0);
+  const opens = calls.filter((call) => call.method === 'open');
+  assert.equal(opens.length, 1);
+  assert.equal(new URL(opens[0].url).searchParams.get('location'), 'Singapore');
+  assert.equal(summary.totals.pages, 1);
+  assert.ok(readDocument(home, 'jobs').jobs['linkedin:4400000401']);
+
+  const linkedin = summary.sources.find((entry) => entry.source === 'linkedin');
+  assert.equal(linkedin.status, 'ok');
+  assert.equal(linkedin.complete, false);
+  assert.match(linkedin.reason, /Today's cautious limit of 30 LinkedIn page loads/);
+  assert.equal(readDocument(home, 'pending').limits.linkedin.dailyPageLoads.count, LINKEDIN_DAILY_PAGE_LIMIT);
 });

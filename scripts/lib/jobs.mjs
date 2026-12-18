@@ -1,7 +1,7 @@
 import { CLOSE_UNSEEN_DAYS, createDuplicateIndex, normalizeText, placeMatches, reopenIfClosedUnseen } from './dedupe.mjs';
 import { normalizeCompanyName } from './settings.mjs';
 import { collectAppliedKeys, hasVerifiedEmployerUrl, JOB_SOURCES, routeRegionOfUrl, SOURCES } from './sources.mjs';
-import { FILTER_WORDS } from './search-url.mjs';
+import { FILTER_KEYS, FILTER_WORDS, formatFilterCheck } from './search-url.mjs';
 
 export { placeMatches } from './dedupe.mjs';
 
@@ -614,6 +614,13 @@ function itviecPagesLine(pages) {
   return `- ${counts}${failures}${stop}${reason}`;
 }
 
+function joinList(items, conjunction) {
+  if (items.length === 0) return '';
+  if (items.length === 1) return items[0];
+  if (items.length === 2) return `${items[0]} ${conjunction} ${items[1]}`;
+  return `${items.slice(0, -1).join(', ')} ${conjunction} ${items.at(-1)}`;
+}
+
 export function formatRunMarkdown(summary) {
   const lines = [`# cv-apply discovery run ${summary.id}`, '', `Started ${summary.startedAt}, finished ${summary.finishedAt}.`, outcomeSentence(summary), ''];
   if (summary.allSourcesFailed) lines.push(ALL_SOURCES_FAILED, '');
@@ -646,13 +653,36 @@ export function formatRunMarkdown(summary) {
     const misplaced = profile.searches.filter((search) => search.locationShown);
     if (misplaced.length > 0) lines.push(`Location ignored by LinkedIn: ${misplaced.map((search) => `${search.location} page ${search.page + 1} showed ${search.locationShown}`).join(', ')}; jobs from those pages were not saved. Set the location again from a LinkedIn search URL for the place (setup step 3).`);
     const filtered = profile.searches.filter((search) => Array.isArray(search.filtersDropped) && search.filtersDropped.length > 0);
-    if (filtered.length > 0) lines.push(`Filters ignored by LinkedIn: ${filtered.map((search) => `${search.location} page ${search.page + 1} dropped the ${search.filtersDropped.map((name) => FILTER_WORDS[name] ?? name).join(' and ')} filter`).join(', ')}; jobs from those pages were saved, but may not match the profile's work type or seniority.`);
+    if (filtered.length > 0) {
+      const allDroppedNames = [...new Set(filtered.flatMap((search) => search.filtersDropped))];
+      const pageTexts = filtered.map((search) => {
+        const names = joinList(search.filtersDropped.map((name) => FILTER_WORDS[name] ?? name), 'and');
+        const details = search.filterChecks && typeof search.filterChecks === 'object'
+          ? search.filtersDropped.filter((name) => search.filterChecks[name]).map((name) => formatFilterCheck(name, search.filterChecks[name]))
+          : [];
+        const suffix = details.length > 0 ? ` (${details.join('; ')})` : '';
+        return `${search.location} page ${search.page + 1} dropped the ${names} filter${suffix}`;
+      });
+      lines.push(`Filters ignored by LinkedIn: ${pageTexts.join(', ')}; jobs from those pages were saved, but may not match the profile's ${joinList(allDroppedNames.map((name) => FILTER_WORDS[name] ?? name), 'or')}.`);
+    }
+    const unknownPages = [];
+    for (const search of profile.searches) {
+      if (search.recognised === false || !search.filterChecks || typeof search.filterChecks !== 'object') continue;
+      const unknownKeys = FILTER_KEYS.filter((key) => search.filterChecks[key]?.status === 'unknown');
+      if (unknownKeys.length === 0) continue;
+      unknownPages.push(`${search.location} page ${search.page + 1} (${unknownKeys.map((key) => formatFilterCheck(key, search.filterChecks[key])).join('; ')})`);
+    }
+    if (unknownPages.length > 0) lines.push(`Filters not verified by LinkedIn: ${unknownPages.join(', ')}.`);
     const skipped = Array.isArray(profile.skippedLocations) ? profile.skippedLocations : [];
     const tried = [...new Set(profile.searches.map((search) => search.location))];
     if (profile.locationMode === 'fallback' && (tried.length > 1 || skipped.length > 0)) {
       const triedText = tried.map((place) => {
-        const cards = profile.searches.filter((search) => search.location === place).reduce((sum, search) => sum + search.cards, 0);
-        return `${place} (${cards === 0 ? 'no jobs' : `${cards} ${cards === 1 ? 'job' : 'jobs'}`})`;
+        const placeSearches = profile.searches.filter((search) => search.location === place);
+        const cards = placeSearches.reduce((sum, search) => sum + search.cards, 0);
+        const eligible = placeSearches.reduce((sum, search) => sum + (typeof search.eligibleCards === 'number' ? search.eligibleCards : search.cards), 0);
+        if (cards === 0) return `${place} (no jobs)`;
+        if (eligible === 0) return `${place} (${cards} ${cards === 1 ? 'job' : 'jobs'}, none fit)`;
+        return `${place} (${cards} ${cards === 1 ? 'job' : 'jobs'})`;
       });
       lines.push(`Locations tried in order: ${triedText.join(', ')}.`);
       if (skipped.length > 0) lines.push(`Not searched because an earlier place had jobs: ${skipped.join(', ')}.`);

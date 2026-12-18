@@ -24,6 +24,7 @@ import {
   validateReadEntry,
 } from '../scripts/lib/chrome.mjs';
 import { newRunSummary, writeRunSummary } from '../scripts/lib/discover.mjs';
+import { LINKEDIN_DAILY_PAGE_LIMIT } from '../scripts/lib/linkedin-guard.mjs';
 import { parseJobPage } from '../scripts/lib/linkedin-detail.mjs';
 import { parseSearchResults } from '../scripts/lib/jobs.mjs';
 import { addBoard, setLinkedinDetail, upsertProfile } from '../scripts/lib/settings.mjs';
@@ -1034,4 +1035,149 @@ test('ingestChromeDetails threads run.startedAt for same-run conflicts, later re
   assert.equal(delayedJob.workType, 'remote');
   assert.equal(delayedJob.workTypeObservedAt, '2026-12-05T08:00:00.000Z');
   assert.equal(delayedJob.workTypeConflict, undefined);
+});
+
+test('ingestChromeRun records filterChecks and filtersDropped for dropped, changed, and unparseable f_AL and f_TPR', async (t) => {
+  const home = setupHome(t);
+  updateDocument(home, 'profiles', (doc) => {
+    doc.profiles[0].search.easyApplyOnly = true;
+  });
+  const plan = planChromeRun({ home, pages: '1' });
+
+  const url0 = new URL(plan.targets[0].url);
+  url0.pathname = '/jobs/search-results/';
+  url0.searchParams.delete('f_AL');
+  url0.searchParams.set('f_TPR', 'r2592000');
+
+  const url1 = new URL(plan.targets[1].url);
+  url1.pathname = '/jobs/search-results/';
+  url1.searchParams.set('f_AL', 'false');
+  url1.searchParams.set('f_TPR', 'bogus');
+
+  const { summary, exitCode } = await ingestChromeRun({
+    home,
+    pages: '1',
+    clock: FIXED,
+    input: {
+      planId: plan.planId,
+      session: entry(feedRead()),
+      pages: [
+        { n: 0, ...entry(searchRead(url0.toString(), cardsRange(0, 1))) },
+        { n: 1, ...entry(searchRead(url1.toString(), cardsRange(1, 1))) },
+      ],
+    },
+  });
+
+  assert.equal(exitCode, 0);
+  assert.equal(summary.totals.filtersDropped, 2);
+  const [first, second] = summary.profiles[0].searches;
+  assert.deepEqual(first.filtersDropped, ['postedWithin', 'easyApply']);
+  assert.deepEqual(first.filterChecks.postedWithin, { param: 'f_TPR', requested: 'week', observed: 'month', status: 'dropped' });
+  assert.deepEqual(first.filterChecks.easyApply, { param: 'f_AL', requested: true, observed: null, status: 'dropped' });
+  assert.deepEqual(second.filtersDropped, ['easyApply']);
+  assert.deepEqual(second.filterChecks.easyApply, { param: 'f_AL', requested: true, observed: false, status: 'dropped' });
+  assert.deepEqual(second.filterChecks.postedWithin, { param: 'f_TPR', requested: 'week', observed: null, status: 'unknown' });
+});
+
+test('ingestChromeRun fallback refuses missing second location when first location cards fail cardEligibleForFallback, and advances when provided', async (t) => {
+  const home = setupHome(t);
+  updateDocument(home, 'profiles', (doc) => {
+    doc.profiles[0].search.locations = ['Remote', 'Singapore', 'Australia'];
+    doc.profiles[0].search.locationMode = 'fallback';
+    doc.profiles[0].search.workTypes = ['remote'];
+  });
+  const plan = planChromeRun({ home, pages: '1' });
+  const unfitFirst = [
+    card('4500000301', 'Flutter Engineer 1', 'Contoso Ltd', 'Remote (Remote)'),
+    card('4500000302', 'Flutter Engineer 2', 'Acme', 'Remote (On-site)'),
+  ];
+
+  await assert.rejects(
+    ingestChromeRun({
+      home,
+      pages: '1',
+      clock: FIXED,
+      input: {
+        planId: plan.planId,
+        session: entry(feedRead()),
+        pages: [{ n: 0, ...entry(searchRead(plan.targets[0].url, unfitFirst)) }],
+      },
+    }),
+    (err) => err instanceof UserError && /is missing/.test(err.message),
+  );
+  assert.deepEqual(runFiles(home), []);
+
+  const fitSecond = [card('4500000303', 'Flutter Engineer 3', 'Bright Apps', 'Singapore (Remote)')];
+  const { summary, exitCode } = await ingestChromeRun({
+    home,
+    pages: '1',
+    clock: FIXED,
+    input: {
+      planId: plan.planId,
+      session: entry(feedRead()),
+      pages: [
+        { n: 0, ...entry(searchRead(plan.targets[0].url, unfitFirst)) },
+        { n: 1, ...entry(searchRead(plan.targets[1].url, fitSecond)) },
+      ],
+    },
+  });
+
+  assert.equal(exitCode, 0);
+  assert.deepEqual(summary.profiles[0].skippedLocations, ['Australia']);
+  assert.equal(summary.profiles[0].searches[0].cards, 2);
+  assert.equal(summary.profiles[0].searches[0].eligibleCards, 0);
+  assert.equal(summary.profiles[0].searches[1].cards, 1);
+  assert.equal(summary.profiles[0].searches[1].eligibleCards, 1);
+  const jobs = readDocument(home, 'jobs').jobs;
+  assert.ok(jobs['linkedin:4500000302']);
+  assert.ok(jobs['linkedin:4500000303']);
+  assert.equal(jobs['linkedin:4500000301'], undefined);
+});
+
+test('planChromeRun exposes maxSearchPages and refuses when remaining <= 1, and ingestChromeRun stops fallback at maxSearchPages', async (t) => {
+  const homeExhausted = setupHome(t);
+  updateDocument(homeExhausted, 'pending', (doc) => {
+    doc.limits = { linkedin: { dailyPageLoads: { utcDate: '2026-12-03', count: LINKEDIN_DAILY_PAGE_LIMIT - 1 } } };
+  });
+  assert.throws(
+    () => planChromeRun({ home: homeExhausted, pages: '1', clock: FIXED, timeZone: 'UTC' }),
+    (err) => err instanceof UserError && /Today's cautious limit of 30 LinkedIn page loads/.test(err.message),
+  );
+
+  const home = setupHome(t);
+  updateDocument(home, 'profiles', (doc) => {
+    doc.profiles[0].search.locations = ['Remote', 'Singapore'];
+    doc.profiles[0].search.locationMode = 'fallback';
+    doc.profiles[0].search.workTypes = ['remote'];
+  });
+  updateDocument(home, 'pending', (doc) => {
+    doc.limits = { linkedin: { dailyPageLoads: { utcDate: '2026-12-03', count: LINKEDIN_DAILY_PAGE_LIMIT - 2 } } };
+  });
+
+  const plan = planChromeRun({ home, pages: '1', clock: FIXED, timeZone: 'UTC' });
+  assert.equal(plan.maxSearchPages, 1);
+
+  const unfitFirst = [card('4500000401', 'Flutter Engineer 1', 'Acme', 'Remote (On-site)')];
+  const { summary, exitCode } = await ingestChromeRun({
+    home,
+    pages: '1',
+    clock: FIXED,
+    timeZone: 'UTC',
+    input: {
+      planId: plan.planId,
+      session: entry(feedRead()),
+      pages: [{ n: 0, ...entry(searchRead(plan.targets[0].url, unfitFirst)) }],
+    },
+  });
+
+  assert.equal(exitCode, 0);
+  assert.equal(summary.totals.pages, 1);
+  assert.equal(summary.profiles[0].searches[0].eligibleCards, 0);
+  assert.ok(readDocument(home, 'jobs').jobs['linkedin:4500000401']);
+
+  const linkedin = summary.sources.find((entry) => entry.source === 'linkedin');
+  assert.equal(linkedin.status, 'ok');
+  assert.equal(linkedin.complete, false);
+  assert.match(linkedin.reason, /Today's cautious limit of 30 LinkedIn page loads/);
+  assert.equal(readDocument(home, 'pending').limits.linkedin.dailyPageLoads.count, LINKEDIN_DAILY_PAGE_LIMIT);
 });

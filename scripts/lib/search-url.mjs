@@ -100,29 +100,157 @@ export function parseSearchUrl(raw) {
   };
 }
 
-export const FILTER_WORDS = { workType: 'work type', seniority: 'seniority' };
-const DROPPABLE_FILTERS = [['f_WT', 'workType'], ['f_E', 'seniority']];
+export const FILTER_KEYS = ['workType', 'seniority', 'postedWithin', 'easyApply'];
+export const FILTER_WORDS = {
+  workType: 'work type',
+  seniority: 'seniority',
+  postedWithin: 'posting date',
+  easyApply: 'Easy Apply',
+};
+const POSTED_SECONDS = { 86400: 'day', 604800: 'week', 2592000: 'month' };
 
-function filterCodes(raw) {
-  return String(raw ?? '')
-    .split(',')
-    .map((code) => code.trim())
-    .filter(Boolean);
+function parseFinalSearchParams(finalUrl) {
+  if (typeof finalUrl !== 'string' || !finalUrl.trim()) return null;
+  let url;
+  try {
+    url = new URL(finalUrl);
+  } catch {
+    return null;
+  }
+  if (!SEARCH_HOST.test(url.hostname) || !url.pathname.startsWith('/jobs/search')) return null;
+  return url.searchParams;
+}
+
+function parseCodeListParam(raw, table) {
+  const reverse = Object.fromEntries(Object.entries(table).map(([name, code]) => [code, name]));
+  const codes = [];
+  const values = [];
+  for (const part of String(raw ?? '').split(',')) {
+    const code = part.trim();
+    if (!code) continue;
+    if (!codes.includes(code)) codes.push(code);
+    const value = reverse[code] ?? code;
+    if (!values.includes(value)) values.push(value);
+  }
+  return { present: codes.length > 0, codes, values };
+}
+
+function parsePostedParam(raw) {
+  const text = String(raw ?? '').trim();
+  if (!text) return { present: false, seconds: null, value: null };
+  const match = /^r(\d+)$/i.exec(text);
+  if (!match) return { present: true, seconds: null, value: null };
+  const seconds = Number(match[1]);
+  return { present: true, seconds, value: POSTED_SECONDS[seconds] ?? `r${seconds}` };
+}
+
+function parseEasyApplyParam(raw) {
+  const text = String(raw ?? '').trim().toLowerCase();
+  if (!text) return { present: false, value: null };
+  if (text === 'true') return { present: true, value: true };
+  if (text === 'false') return { present: true, value: false };
+  return { present: true, value: null };
+}
+
+function inspectCodeListFilter(param, table, reqParams, finalParams) {
+  const req = parseCodeListParam(reqParams.get(param), table);
+  const obs = finalParams ? parseCodeListParam(finalParams.get(param), table) : { present: false, codes: [], values: [] };
+  if (!req.present) {
+    return { param, requested: null, observed: obs.present ? obs.values : null, status: 'not-requested' };
+  }
+  if (finalParams === null) {
+    return { param, requested: req.values, observed: null, status: 'unknown' };
+  }
+  if (!obs.present) {
+    return { param, requested: req.values, observed: null, status: 'dropped' };
+  }
+  const kept = new Set(obs.codes);
+  const status = req.codes.every((code) => kept.has(code)) ? 'kept' : 'dropped';
+  return { param, requested: req.values, observed: obs.values, status };
+}
+
+function inspectPostedFilter(reqParams, finalParams) {
+  const req = parsePostedParam(reqParams.get('f_TPR'));
+  const obs = finalParams ? parsePostedParam(finalParams.get('f_TPR')) : { present: false, seconds: null, value: null };
+  if (!req.present || req.seconds === null) {
+    return { param: 'f_TPR', requested: null, observed: obs.value, status: 'not-requested' };
+  }
+  if (finalParams === null) {
+    return { param: 'f_TPR', requested: req.value, observed: null, status: 'unknown' };
+  }
+  if (!obs.present) {
+    return { param: 'f_TPR', requested: req.value, observed: null, status: 'dropped' };
+  }
+  if (obs.seconds === null) {
+    return { param: 'f_TPR', requested: req.value, observed: null, status: 'unknown' };
+  }
+  return {
+    param: 'f_TPR',
+    requested: req.value,
+    observed: obs.value,
+    status: obs.seconds === req.seconds ? 'kept' : 'dropped',
+  };
+}
+
+function inspectEasyApplyFilter(reqParams, finalParams) {
+  const req = parseEasyApplyParam(reqParams.get('f_AL'));
+  const obs = finalParams ? parseEasyApplyParam(finalParams.get('f_AL')) : { present: false, value: null };
+  if (!req.present || req.value !== true) {
+    return { param: 'f_AL', requested: null, observed: obs.value, status: 'not-requested' };
+  }
+  if (finalParams === null) {
+    return { param: 'f_AL', requested: true, observed: null, status: 'unknown' };
+  }
+  if (!obs.present) {
+    return { param: 'f_AL', requested: true, observed: null, status: 'dropped' };
+  }
+  if (obs.value === true) {
+    return { param: 'f_AL', requested: true, observed: true, status: 'kept' };
+  }
+  if (obs.value === false) {
+    return { param: 'f_AL', requested: true, observed: false, status: 'dropped' };
+  }
+  return { param: 'f_AL', requested: true, observed: null, status: 'unknown' };
+}
+
+export function inspectSearchFilters(requestedUrl, finalUrl) {
+  let reqParams;
+  try {
+    reqParams = new URL(requestedUrl).searchParams;
+  } catch {
+    return {
+      workType: { param: 'f_WT', requested: null, observed: null, status: 'not-requested' },
+      seniority: { param: 'f_E', requested: null, observed: null, status: 'not-requested' },
+      postedWithin: { param: 'f_TPR', requested: null, observed: null, status: 'not-requested' },
+      easyApply: { param: 'f_AL', requested: null, observed: null, status: 'not-requested' },
+    };
+  }
+  const finalParams = parseFinalSearchParams(finalUrl);
+  return {
+    workType: inspectCodeListFilter('f_WT', WORK_TYPE_CODES, reqParams, finalParams),
+    seniority: inspectCodeListFilter('f_E', SENIORITY_CODES, reqParams, finalParams),
+    postedWithin: inspectPostedFilter(reqParams, finalParams),
+    easyApply: inspectEasyApplyFilter(reqParams, finalParams),
+  };
+}
+
+export function droppedFiltersFromChecks(checks) {
+  return FILTER_KEYS.filter((key) => checks?.[key]?.status === 'dropped');
 }
 
 export function droppedFilters(requestedUrl, finalUrl) {
-  let requested;
-  let final;
-  try {
-    requested = new URL(requestedUrl).searchParams;
-    final = new URL(finalUrl).searchParams;
-  } catch {
-    return [];
-  }
-  return DROPPABLE_FILTERS.filter(([param]) => {
-    const asked = filterCodes(requested.get(param));
-    if (asked.length === 0) return false;
-    const kept = new Set(filterCodes(final.get(param)));
-    return asked.some((code) => !kept.has(code));
-  }).map(([, name]) => name);
+  return droppedFiltersFromChecks(inspectSearchFilters(requestedUrl, finalUrl));
+}
+
+function formatFilterValue(value) {
+  if (value === null || value === undefined) return null;
+  if (Array.isArray(value)) return value.length > 0 ? value.join(', ') : null;
+  if (typeof value === 'boolean') return value ? 'true' : 'false';
+  return String(value);
+}
+
+export function formatFilterCheck(key, check) {
+  const reqText = formatFilterValue(check?.requested) ?? 'none';
+  const obsText = check?.status === 'unknown' ? 'unknown' : (formatFilterValue(check?.observed) ?? 'none');
+  return `${FILTER_WORDS[key] ?? key}: requested ${reqText}, observed ${obsText}`;
 }
