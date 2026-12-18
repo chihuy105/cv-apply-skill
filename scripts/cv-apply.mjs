@@ -38,7 +38,7 @@ import {
   useAutoPdf,
   useOwnPdf,
 } from './lib/settings.mjs';
-import { classifyLinkedInPage, hasSessionCookie } from './lib/linkedin-guard.mjs';
+import { classifyLinkedInPage, hasSessionCookie, readLinkedInAccess, resumeLinkedInRest, updateLinkedInAccess } from './lib/linkedin-guard.mjs';
 import { createAgentBrowser, discover, withRunLock } from './lib/discover.mjs';
 import { VN_SOURCE_TERMS, applyFallback, finishCheckWindow, openCheckWindow, planFallback } from './lib/vn-boards.mjs';
 import { checkChromeSession, chromeScript, ingestChromeDetails, ingestChromeRun, planChromeDetails, planChromeRun, validateReadEntry } from './lib/chrome.mjs';
@@ -87,6 +87,8 @@ const USAGE = `Usage: cv-apply <command>
   connector open              (the CVBuilderKit sign-in link on stdin; opens it in the default browser)
   browser mark-signed-in
   guard --url <url> [--title <title>] [--cookies-stdin]
+  linkedin status             (read-only: saved LinkedIn rest time, discovery gap, and daily LinkedIn page-load count)
+  linkedin resume --network-changed | --opened-linkedin  (clears an active LinkedIn rest time after the user switched network for a network drop, or opened LinkedIn normally themselves after LinkedIn asked to stop)
   chrome script
   chrome check                (one Claude in Chrome read result on stdin)
   discover [--profile <id>]... [--pages <1-5>] [--headed] [--source <key>]...
@@ -295,7 +297,25 @@ async function cliPreflight(home, { browser, network, beforeConsent = false, sit
         : [],
     };
   }
-  const reach = network ? { linkedin: await checkReachable('www.linkedin.com') } : null;
+  let reach = null;
+  if (network) {
+    const access = readLinkedInAccess(home);
+    if (access.rest.active) {
+      reach = {
+        linkedin: {
+          host: 'www.linkedin.com',
+          reachable: false,
+          ms: 0,
+          skippedBecauseRest: true,
+          until: access.rest.until,
+          reason: `LinkedIn is resting until ${access.rest.untilLocal.local} (${access.rest.untilLocal.timeZone}, ${access.rest.until}) after ${access.rest.kind === 'linkedin-refused' ? 'LinkedIn asked to stop' : 'the network could not reach LinkedIn'}.`,
+          classification: { case: access.rest.kind, state: access.rest.state, reason: access.rest.reason },
+        },
+      };
+    } else {
+      reach = { linkedin: await checkReachable('www.linkedin.com') };
+    }
+  }
   const { status, profilesDoc, readiness } = readHomeState(home, browser);
   const standard = listStandardAnswers(home);
   return preflightAutopilot({
@@ -373,6 +393,8 @@ async function run(argv) {
       since: { type: 'string' },
       max: { type: 'string' },
       network: { type: 'boolean' },
+      'network-changed': { type: 'boolean' },
+      'opened-linkedin': { type: 'boolean' },
       'before-consent': { type: 'boolean' },
       site: { type: 'string', multiple: true },
       help: { type: 'boolean', short: 'h' },
@@ -433,6 +455,23 @@ async function run(argv) {
       const result = classifyLinkedInPage({ url: values.url, title: values.title ?? '', sessionCookie });
       print({ ...result, sessionCookie });
       return result.state === 'ok' ? 0 : 3;
+    }
+    case 'linkedin': {
+      if (sub === 'status' && rest.length === 0) {
+        print(readLinkedInAccess(home));
+        return 0;
+      }
+      if (sub === 'resume' && rest.length === 0) {
+        const netChanged = values['network-changed'] === true;
+        const openedLinkedin = values['opened-linkedin'] === true;
+        if (netChanged === openedLinkedin) {
+          throw new UserError('linkedin resume needs exactly one of --network-changed (after switching network for a network drop) or --opened-linkedin (after opening LinkedIn normally yourself when LinkedIn asked to stop).');
+        }
+        const mode = netChanged ? 'network-changed' : 'opened-linkedin';
+        print(updateLinkedInAccess(home, (limits) => resumeLinkedInRest(limits, { mode, now: new Date().toISOString(), timeZone: systemTimeZone() })));
+        return 0;
+      }
+      throw usage();
     }
     case 'chrome': {
       if (sub === 'script' && rest.length === 0) {

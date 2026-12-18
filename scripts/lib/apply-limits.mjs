@@ -1,4 +1,5 @@
 import { UserError } from './store.mjs';
+import { CASE_REFUSED, linkedinRestStatus, normalizeLinkedInAccess } from './linkedin-guard.mjs';
 
 export const DAILY_CEILING = 10;
 export const APPLY_SOURCES = ['greenhouse', 'lever', 'ashby', 'linkedin'];
@@ -125,6 +126,7 @@ export function normalizeLimits(raw) {
       week1Days: Array.isArray(linkedin.week1Days) ? linkedin.week1Days.filter((day) => dateOrNull(day)) : [],
       limitNoticeAt: isoOrNull(linkedin.limitNoticeAt),
       pausedUtcDate: dateOrNull(linkedin.pausedUtcDate),
+      ...normalizeLinkedInAccess(linkedin),
     },
     pausedLocalDate: dateOrNull(source.pausedLocalDate),
     pacing: { lastSubmitAt: isoOrNull(pacing.lastSubmitAt), nextAt },
@@ -207,7 +209,12 @@ export function allowance({ config, limits, records, source, now, timeZone, igno
   if (source === 'linkedin') {
     const ceiling = linkedinCeiling(limits, now);
     const used = countLinkedinUtcDay(records, now);
-    linkedin = { ...ceiling, usedToday: used, remaining: Math.max(0, ceiling.ceiling - used) };
+    const rest = linkedinRestStatus(limits, now, timeZone);
+    linkedin = { ...ceiling, usedToday: used, remaining: Math.max(0, ceiling.ceiling - used), rest };
+    if (rest.active) {
+      const cause = rest.kind === CASE_REFUSED ? 'LinkedIn asked cv-apply to stop' : 'the current network could not reach LinkedIn';
+      reasons.push(`LinkedIn is resting until ${rest.untilLocal.local} (${timeZone}, ${rest.until}) because ${cause}. ${rest.resumeHint}`);
+    }
     const off = config && config.apply ? config.apply.linkedinOff : null;
     if (off) reasons.push(`LinkedIn applying was switched off after a ${off.reason} notice at ${off.at}; only the user can turn it on again with apply on linkedin --accept-risk.`);
     if (limits.linkedin.pausedUtcDate === utcDateOf(now)) reasons.push('LinkedIn applying is stopped for the rest of this UTC day after a LinkedIn notice or two LinkedIn stops in a row.');
@@ -238,7 +245,7 @@ export function nextAllowanceAt({ config, limits, records, source, now, timeZone
   const lockMs = applyLock && isoOrNull(applyLock.expiresAt) ? Date.parse(applyLock.expiresAt) : null;
   const minMs = lockMs !== null && lockMs > nowMs ? lockMs : nowMs;
   const candidates = new Set([minMs]);
-  for (const value of [limits.pacing?.nextAt?.any, limits.pacing?.nextAt?.[source], current.linkedin?.halvedUntil]) {
+  for (const value of [limits.pacing?.nextAt?.any, limits.pacing?.nextAt?.[source], current.linkedin?.halvedUntil, source === 'linkedin' ? limits.linkedin?.rest?.until : null]) {
     if (isoOrNull(value)) {
       const ms = Date.parse(value);
       if (ms >= minMs) candidates.add(ms);

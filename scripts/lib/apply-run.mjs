@@ -1179,8 +1179,11 @@ function readLinkedIn(browser, page, { allowLoadingEasyApply = false } = {}) {
   const where = browser.pageState();
   if (where.state === 'checkpoint') throw new FormStop('verification', where.reason, { record: 'verification' });
   if (where.state === 'captcha') throw new FormStop('captcha', where.reason, { record: 'captcha' });
+  if (where.state === 'rate-limited') throw new FormStop('limit', where.reason, { record: 'limit' });
+  if (where.state === 'network-unreachable') throw new FormStop('error', where.reason);
   if (where.state === 'signed-out' || where.state === 'unknown') throw new FormStop('sign-in', where.reason);
   if (where.state === 'off-site') throw new FormStop('host', where.reason);
+  if (where.state !== 'ok') throw new FormStop('error', where.reason || 'LinkedIn page could not be verified.');
   const urlCheck = page.check(where.url);
   if (urlCheck !== null) throw new FormStop('host', urlCheck);
   const model = browser.read();
@@ -2054,8 +2057,11 @@ function linkedinOutcomeNow(browser, page) {
   const where = browser.pageState();
   if (where.state === 'checkpoint') return { kind: 'verification', record: 'verification', reason: where.reason, text: '' };
   if (where.state === 'captcha') return { kind: 'captcha', record: 'captcha', reason: where.reason, text: '' };
+  if (where.state === 'rate-limited') return { kind: 'limit', record: 'limit', reason: where.reason, text: '' };
+  if (where.state === 'network-unreachable') return { kind: 'error', reason: where.reason, text: '' };
   if (where.state === 'off-site') return { kind: 'left', reason: where.reason, text: '', offSite: true };
   if (where.state === 'signed-out' || where.state === 'unknown') return { kind: 'left', reason: where.reason, text: '' };
+  if (where.state !== 'ok') return { kind: 'error', reason: where.reason || 'LinkedIn page could not be verified.', text: '' };
   const urlCheck = page.check(where.url);
   if (urlCheck !== null) return { kind: 'left', reason: urlCheck, text: '' };
   const model = browser.read();

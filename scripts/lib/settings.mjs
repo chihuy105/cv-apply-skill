@@ -3,6 +3,7 @@ import { join, resolve } from 'node:path';
 import { UserError, browserSessions } from './store.mjs';
 import { BOARD_NAME, BOARD_REGIONS, BOARD_SOURCES, SOURCES, VN_SOURCES } from './sources.mjs';
 import { BOARD_LOCATION_FILTERS, BOARD_PRESETS, getBoardPreset } from './board-presets.mjs';
+import { CASE_REFUSED, CAUTIOUS_LIMIT_NOTE, linkedinDiscoveryGapStatus, linkedinPageBudgetStatus, linkedinRestStatus } from './linkedin-guard.mjs';
 import { parseSearchUrl } from './search-url.mjs';
 import { placeMatches } from './jobs.mjs';
 import {
@@ -386,10 +387,26 @@ function recordsOf(applications, pending) {
 export function linkedinDetailToday({ config, applications, pending, now, timeZone }) {
   const perRun = linkedinDetailLimit(config);
   const cap = capToday(config, recordsOf(applications, pending), now, timeZone);
-  const limit = cap.remainingToday === 0 ? 0 : Math.min(perRun, cap.remainingToday + LINKEDIN_DETAIL_SPARE);
+  const limits = normalizeLimits(pending && pending.limits);
+  const pageBudget = linkedinPageBudgetStatus(limits, now, timeZone);
+  const rest = linkedinRestStatus(limits, now, timeZone);
+  const baseLimit = cap.remainingToday === 0 ? 0 : Math.min(perRun, cap.remainingToday + LINKEDIN_DETAIL_SPARE);
+  let limit = baseLimit;
   let reason = null;
   if (perRun > 0 && cap.effectiveCap === 0) reason = 'The daily cap is 0, so cv-apply opens no LinkedIn job pages: it reads job pages only for jobs it can still apply to today.';
   else if (perRun > 0 && cap.remainingToday === 0) reason = `Today's daily cap of ${cap.effectiveCap} is used up, so cv-apply opens no LinkedIn job pages until tomorrow.`;
+  if (rest.active) {
+    limit = 0;
+    if (perRun > 0 && reason === null) {
+      const why = rest.kind === CASE_REFUSED ? 'LinkedIn asked cv-apply to stop' : 'the current network could not reach LinkedIn';
+      reason = `LinkedIn is resting until ${rest.untilLocal.local} (${rest.untilLocal.timeZone}, ${rest.until}) because ${why}, so cv-apply opens no LinkedIn job pages.`;
+    }
+  } else if (baseLimit > pageBudget.remaining) {
+    limit = pageBudget.remaining;
+    if (perRun > 0 && limit === 0 && reason === null) {
+      reason = `Today's cautious limit of ${pageBudget.limit} LinkedIn page loads is used up until ${pageBudget.resetsAtLocal.local} (${timeZone}, ${pageBudget.resetsAt}). ${CAUTIOUS_LIMIT_NOTE}`;
+    }
+  }
   return { perRun, spare: LINKEDIN_DETAIL_SPARE, remainingToday: cap.remainingToday, limit, reason };
 }
 
@@ -905,12 +922,13 @@ export function applyStatus({ config, pending, applications, applyLock, now, tim
   const linkedin = linkedinCeiling(limits, now);
   const linkedinUsed = countLinkedinUtcDay(records, now);
   const applicant = applicantOf(config);
+  const rest = linkedinRestStatus(limits, now, timeZone);
   return {
     sources: listApplySources(config),
     linkedinApplyRiskAcceptedAt: apply.linkedinApplyRiskAcceptedAt,
     linkedinOff: apply.linkedinOff,
     cap: { ...capToday(config, records, now, timeZone), localDate: localDateOf(now, timeZone) },
-    linkedin: { ...linkedin, usedToday: linkedinUsed, remaining: Math.max(0, linkedin.ceiling - linkedinUsed), utcDate: utcDateOf(now), pausedToday: limits.linkedin.pausedUtcDate === utcDateOf(now), rampStartedAt: limits.linkedin.rampStartedAt },
+    linkedin: { ...linkedin, usedToday: linkedinUsed, remaining: Math.max(0, linkedin.ceiling - linkedinUsed), utcDate: utcDateOf(now), pausedToday: limits.linkedin.pausedUtcDate === utcDateOf(now), rampStartedAt: limits.linkedin.rampStartedAt, rest },
     pausedToday: limits.pausedLocalDate === localDateOf(now, timeZone),
     pending: pendingList.length,
     held: pending && Array.isArray(pending.holds) ? pending.holds.length : 0,
@@ -965,6 +983,7 @@ export function buildStatus({ home, config, profiles, agentBrowserVersion, brows
       },
     };
   });
+  const limits = normalizeLimits(pending && pending.limits);
   return {
     home,
     configured: missing.length === 0,
@@ -981,6 +1000,12 @@ export function buildStatus({ home, config, profiles, agentBrowserVersion, brows
     },
     autoSubmit: config.autoSubmit,
     linkedinDetail: linkedinDetailStatus({ config, applications, pending, now, timeZone }),
+    linkedinAccess: {
+      rest: linkedinRestStatus(limits, now, timeZone),
+      discoveryGap: linkedinDiscoveryGapStatus(limits, now, timeZone),
+      pageLoads: linkedinPageBudgetStatus(limits, now, timeZone),
+      note: CAUTIOUS_LIMIT_NOTE,
+    },
     apply: applyStatus({ config, pending, applications, applyLock, now, timeZone }),
     companyBlocklist: config.companyBlocklist,
     boards: listBoards(config),
