@@ -978,6 +978,16 @@ test('printFailureCause maps agent-browser errors and scrubs secrets from unknow
   assert.equal(cleaned.includes('cvbuilderkit.com'), false);
   assert.equal(cleaned.includes('ws://'), false);
 
+  const cutToken = 'eyJhbGciOiJIUzI1NiJ9.eyJjdiI6ImN2LWJhY2tlbmQtMSJ9.abcDEF_ghi-JKLmnopqrstu';
+  const cutLink = `https://cvbuilderkit.com/print#t=${cutToken}`;
+  assert.equal(printFailureCause('sig cDEF_ghi-JKLmnopqrstu z', [cutToken]), 'sig z');
+  assert.equal(printFailureCause(cutToken.slice(0, 12), [cutToken]), 'the browser tool gave no reason');
+  assert.equal(printFailureCause('eyJjdiI6ImN2LWJhY2tlbmQtMSJ9', [cutToken]), 'the browser tool gave no reason');
+  assert.equal(
+    printFailureCause('cvbuilderkit failed over https after cDEF_ghi-JKLmnopqrstu', [cutLink, cutToken]),
+    'cvbuilderkit failed over https after',
+  );
+
   const home = setupProfileHome(t);
   const token = `${b64url('{"alg":"HS256"}')}.${b64url(JSON.stringify({ cv: 'cv-backend-1' }))}.sig_part_1234567890`;
   const printUrl = `https://cvbuilderkit.com/print#t=${token}`;

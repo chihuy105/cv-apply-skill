@@ -207,6 +207,39 @@ function parseInput(input) {
   return { cvUpdatedAt, url: input.url === undefined ? null : input.url };
 }
 
+function secretPieces(secrets) {
+  const pieces = [];
+  for (const s of secrets) {
+    if (!/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(s)) {
+      pieces.push(s);
+      continue;
+    }
+    try {
+      const parsed = new URL(s);
+      for (const raw of [parsed.search.slice(1), parsed.hash.slice(1)]) {
+        if (!raw) continue;
+        const params = new URLSearchParams(raw);
+        let hadParams = false;
+        for (const value of params.values()) {
+          if (value) {
+            pieces.push(value);
+            hadParams = true;
+          }
+        }
+        if (!hadParams || !raw.includes('=')) pieces.push(raw);
+      }
+      for (const seg of parsed.pathname.split('/')) {
+        if (seg.length >= 8 && !/^[a-z]+$/.test(seg)) {
+          pieces.push(seg);
+        }
+      }
+    } catch {
+      pieces.push(s);
+    }
+  }
+  return pieces;
+}
+
 export function printFailureCause(err, secrets = []) {
   const raw = typeof err === 'string' ? err : String(err?.message ?? err ?? '');
   if (err?.code === 'ENOENT' || /\bspawn(?:Sync)?\b.*\bENOENT\b/i.test(raw)) {
@@ -246,10 +279,35 @@ export function printFailureCause(err, secrets = []) {
   for (const secret of sortedSecrets) {
     text = text.split(secret).join(' ');
   }
+  const pieces = secretPieces(sortedSecrets);
+  const pieceGrams = new Set();
+  for (const piece of pieces) {
+    for (let i = 0; i <= piece.length - 8; i += 1) {
+      pieceGrams.add(piece.slice(i, i + 8));
+    }
+  }
   text = text
     .replace(/\b[A-Za-z][A-Za-z0-9+.-]*:\/\/\S*/g, ' ')
     .replace(/\bt=[^\s&#,;'")>]+/g, ' ')
     .replace(/(?=[A-Za-z0-9._~%+/=-]*\d)[A-Za-z0-9._~%+/=-]{16,}/g, ' ')
+    .replace(/[A-Za-z0-9._~%+/=-]{8,}/g, (run) => {
+      if (pieceGrams.size === 0) return run;
+      if (pieces.some((p) => p.includes(run))) return ' ';
+      const keep = new Array(run.length).fill(true);
+      let matched = false;
+      for (let i = 0; i <= run.length - 8; i += 1) {
+        if (pieceGrams.has(run.slice(i, i + 8))) {
+          matched = true;
+          for (let j = i; j < i + 8; j += 1) keep[j] = false;
+        }
+      }
+      if (!matched) return run;
+      let out = '';
+      for (let i = 0; i < run.length; i += 1) {
+        out += keep[i] ? run[i] : ' ';
+      }
+      return out;
+    })
     .replace(/[\u0000-\u001f\u007f-\u009f\s]+/g, ' ')
     .trim();
   if (text.length > 160) {
