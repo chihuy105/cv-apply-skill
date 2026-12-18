@@ -86,6 +86,72 @@ export function pruneHandoff({ home, now = new Date().toISOString() }) {
   return { removed, warnings };
 }
 
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/;
+
+export function normalizeAccountEmail(raw, label = 'account.email') {
+  if (typeof raw !== 'string') {
+    throw new UserError(`${label} must be a valid email address.`);
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 254 || CONTROL_CHARS.test(trimmed) || /\s/.test(trimmed) || !EMAIL_PATTERN.test(trimmed)) {
+    throw new UserError(`${label} is not a valid email address.`);
+  }
+  return trimmed.toLowerCase();
+}
+
+export function parseLiveAccount(input, label = 'The live CVBuilderKit account') {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new UserError(`${label} must be JSON containing account.email from list_cvs.`);
+  }
+  const account = Object.hasOwn(input, 'account') ? input.account : input;
+  if (!account || typeof account !== 'object' || Array.isArray(account) || !Object.hasOwn(account, 'email')) {
+    throw new UserError(`${label} has no account.email; pass the list_cvs result unchanged.`);
+  }
+  return { email: normalizeAccountEmail(account.email, 'account.email') };
+}
+
+export function readAppsSync(appsDoc) {
+  if (!appsDoc || typeof appsDoc !== 'object' || Array.isArray(appsDoc)) {
+    throw new UserError('applications.json is invalid; fix or restore it by hand.');
+  }
+  if (appsDoc.sync === undefined) {
+    return { accountEmail: null, boundAt: null };
+  }
+  if (!appsDoc.sync || typeof appsDoc.sync !== 'object' || Array.isArray(appsDoc.sync)) {
+    throw new UserError('applications.json has an invalid sync state; fix or restore it by hand.');
+  }
+  const { accountEmail, boundAt } = appsDoc.sync;
+  if (accountEmail === undefined || accountEmail === null) {
+    if (boundAt !== undefined && boundAt !== null) {
+      throw new UserError('applications.json has an invalid sync state; fix or restore it by hand.');
+    }
+    return { accountEmail: null, boundAt: null };
+  }
+  const normalized = normalizeAccountEmail(accountEmail, 'applications.json sync.accountEmail');
+  if (typeof boundAt !== 'string' || !boundAt.trim() || Number.isNaN(Date.parse(boundAt))) {
+    throw new UserError('applications.json has an invalid sync.boundAt; fix or restore it by hand.');
+  }
+  return { accountEmail: normalized, boundAt };
+}
+
+export function readEntryOwner(entry, label = 'Application') {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+    throw new UserError(`${label} entry is invalid; fix or restore it by hand.`);
+  }
+  if (entry.accountEmail === undefined || entry.accountEmail === null) {
+    return null;
+  }
+  if (typeof entry.accountEmail !== 'string') {
+    throw new UserError(`${label} has an invalid accountEmail; fix or restore it by hand.`);
+  }
+  return normalizeAccountEmail(entry.accountEmail, `${label} accountEmail`);
+}
+
+export function isApplicationSynced(entry) {
+  return Boolean(entry && typeof entry.remoteId === 'string' && entry.remoteId.trim() && typeof entry.syncedAt === 'string' && entry.syncedAt.trim());
+}
+
 function openEntries(pendingDoc) {
   return Array.isArray(pendingDoc?.browserApplies) ? pendingDoc.browserApplies.filter((item) => item && typeof item.jobId === 'string') : [];
 }
@@ -109,6 +175,10 @@ function matchesVerifiedEntry(jobs, item, rawId, targetCanonicalId) {
     || (typeof item.routeJobId === 'string' && (item.routeJobId === rawId || canonicalIdOf(jobs, item.routeJobId) === targetCanonicalId));
 }
 
+export function findOpenBrowserApply(pendingDoc, jobs, rawId, targetCanonicalId) {
+  return openEntries(pendingDoc).find((item) => matchesVerifiedEntry(jobs, item, rawId, targetCanonicalId)) ?? null;
+}
+
 export function openBrowserApplies(home) {
   return openEntries(readOptionalDocument(home, 'pending'));
 }
@@ -122,15 +192,6 @@ export function findOtherOpenBrowserApply(home, exceptJobId = null, { jobs = nul
   return entries.find((item) => !matchesVerifiedEntry(jobsMap, item, rawId, exceptCanonical)) ?? null;
 }
 
-export function findOpenBrowserApply(home, jobId, { jobs = null, pendingDoc = null } = {}) {
-  if (typeof jobId !== 'string' || !jobId.trim()) return null;
-  const rawId = jobId.trim();
-  const jobsMap = jobs ?? readJobsSafe(home);
-  const targetCanonical = canonicalIdOf(jobsMap, rawId);
-  const entries = openEntries(pendingDoc ?? readOptionalDocument(home, 'pending'));
-  return entries.find((item) => matchesVerifiedEntry(jobsMap, item, rawId, targetCanonical)) ?? null;
-}
-
 export function assertNoOpenBrowserApply(home, exceptJobId = null) {
   const open = findOtherOpenBrowserApply(home, exceptJobId);
   if (open) {
@@ -142,10 +203,11 @@ export function startBrowserApplyUnlocked(
   home,
   { jobsDoc, appsDoc, pendingDoc },
   jobId,
-  { route = 'chrome', now = new Date().toISOString(), handoff = null, extraIdentityKeys = [] } = {},
+  { route = 'chrome', account = null, requireAccount = true, now = new Date().toISOString(), handoff = null, extraIdentityKeys = [] } = {},
 ) {
   if (typeof jobId !== 'string' || !jobId.trim()) throw new UserError('apply browser-start needs a jobId.');
   if (!BROWSER_ROUTES.includes(route)) throw new UserError(`--route must be one of: ${BROWSER_ROUTES.join(', ')}.`);
+  const liveEmail = requireAccount ? parseLiveAccount(account, 'apply browser-start').email : null;
   const rawId = jobId.trim();
   assertNoApplyLock(home, now);
   if (!jobsDoc?.jobs || typeof jobsDoc.jobs !== 'object' || Array.isArray(jobsDoc.jobs)) {
@@ -154,6 +216,15 @@ export function startBrowserApplyUnlocked(
   const jobs = jobsDoc.jobs;
   if (!Array.isArray(appsDoc?.applications)) {
     throw new UserError('applications.json has an invalid applications list; fix or restore it by hand.');
+  }
+  const appsSync = readAppsSync(appsDoc);
+  if (requireAccount) {
+    if (appsSync.accountEmail === null) {
+      throw new UserError(`Applications are not bound to a CVBuilderKit account yet. Ask the user whether ${liveEmail} is the account to use, then run apply account --bind before starting a browser application.`);
+    }
+    if (appsSync.accountEmail !== liveEmail) {
+      throw new UserError(`Applications are bound to ${appsSync.accountEmail}, while the connector is signed in to ${liveEmail}. Sign in to ${appsSync.accountEmail} again or confirm switching accounts before starting a browser application.`);
+    }
   }
   const job = findCanonicalJob(jobs, rawId);
   if (!job) throw new UserError(`Job "${rawId}" was not found in jobs.json.`);
@@ -183,10 +254,23 @@ export function startBrowserApplyUnlocked(
   if (open) {
     throw new UserError(`An application for ${open.jobId} was started in a browser outside cv-apply at ${open.startedAt} and is not recorded yet; record it with apply record or drop it with apply browser-abort ${open.jobId} first.`);
   }
+  const existing = entries.find((item) => matchesVerifiedEntry(jobs, item, rawId, id)) ?? null;
+  let owner = appsSync.accountEmail;
+  if (existing) {
+    const existingOwner = readEntryOwner(existing, 'Open browser application');
+    if (requireAccount && existingOwner !== null && existingOwner !== liveEmail) {
+      throw new UserError(`The open browser application for ${existing.jobId} belongs to ${existingOwner}, while the connector is signed in to ${liveEmail}.`);
+    }
+    if (!requireAccount && existingOwner !== null && appsSync.accountEmail !== null && existingOwner !== appsSync.accountEmail) {
+      throw new UserError(`The open browser application for ${existing.jobId} belongs to ${existingOwner}, while applications are bound to ${appsSync.accountEmail}.`);
+    }
+    owner = existingOwner;
+  }
   const entry = {
     jobId: id,
     ...(rawId !== id ? { routeJobId: rawId } : {}),
     route,
+    accountEmail: owner,
     identityKeys: keys,
     startedAt: now,
     ...(handoff && typeof handoff === 'object' ? { handoff } : {}),
@@ -199,15 +283,16 @@ export function startBrowserApplyUnlocked(
   };
 }
 
-export function startBrowserApply(home, jobId, { route = 'chrome', now = new Date().toISOString() } = {}) {
+export function startBrowserApply(home, jobId, { route = 'chrome', account, now = new Date().toISOString() } = {}) {
   if (typeof jobId !== 'string' || !jobId.trim()) throw new UserError('apply browser-start needs a jobId.');
   if (!BROWSER_ROUTES.includes(route)) throw new UserError(`--route must be one of: ${BROWSER_ROUTES.join(', ')}.`);
+  parseLiveAccount(account, 'apply browser-start');
   return withLock(home, () => {
     assertNoApplyLock(home, now);
     const jobsDoc = readDocument(home, 'jobs');
     const appsDoc = readDocument(home, 'applications');
     const pendingDoc = readOptionalDocument(home, 'pending');
-    return startBrowserApplyUnlocked(home, { jobsDoc, appsDoc, pendingDoc }, jobId, { route, now });
+    return startBrowserApplyUnlocked(home, { jobsDoc, appsDoc, pendingDoc }, jobId, { route, account, requireAccount: true, now });
   });
 }
 

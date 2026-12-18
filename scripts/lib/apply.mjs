@@ -10,12 +10,12 @@ import { formTarget, LEGACY_EU_GREENHOUSE } from './forms.mjs';
 import { LINKEDIN_MAX_PDF_BYTES } from './linkedin-apply.mjs';
 import { employerFileName, readLocalCv } from './local-cv.mjs';
 import { findSampleContentInPdf, readGeneratedPdf, readOwnPdf } from './pdf.mjs';
-import { loadForm, mentionsSensitive, requireJobId, resolveForm } from './questions.mjs';
+import { linkedInFormProgress, loadForm, mentionsSensitive, requireJobId, resolveForm } from './questions.mjs';
 import { MAX_REVIEW_SHOTS, listReviewShots } from './review-shots.mjs';
 import { sampleContentReason } from './sample-content.mjs';
 import { applicantOf, applySettings, companyKey, isLocalCvId, listApplySources } from './settings.mjs';
 import { SOURCES, collectAppliedKeys, findCanonicalJob, greenhouseRegionOfUrl, identifyJobUrl, jobIdentityKeys, publicRoute, selectApplyRoute, selectFormRoute, verifiedJobIds } from './sources.mjs';
-import { assertNoOpenBrowserApply, pruneHandoff } from './browser-apply.mjs';
+import { assertNoOpenBrowserApply, isApplicationSynced, parseLiveAccount, pruneHandoff, readAppsSync, readEntryOwner } from './browser-apply.mjs';
 import { SCHEMA_VERSION, UserError, assertNoApplyLock, readApplyLock, readDocument, readOptionalDocument, releaseApplyLock, withLock, writeDocument } from './store.mjs';
 
 export const SUBMISSIONS_DIR = 'submissions';
@@ -413,7 +413,14 @@ function buildFields({ home, job, route, applicant, pdf }) {
     }
     if (!resolved) {
       return {
-        form: { known: false, onScreen: true, source: 'linkedin', reason: 'LinkedIn Easy Apply questions are known only in the dialog; apply fill reads them first, then the plan lists them.' },
+        form: {
+          known: false,
+          progress: 'unread',
+          onScreen: true,
+          source: 'linkedin',
+          reason: 'LinkedIn Easy Apply questions are known only in the dialog; apply fill reads them first, then the plan lists them.',
+          next: `Show this plan to the user, then run apply fill ${job.id} to read the Easy Apply questions without uploading or filling anything.`,
+        },
         formGate,
         fields: standard,
         missing: [],
@@ -421,8 +428,52 @@ function buildFields({ home, job, route, applicant, pdf }) {
       };
     }
     const questions = questionFields(resolved, applicant);
+    const progress = resolved.progress ?? { state: 'partial', complete: false, legacy: true, needs: 'continue', step: null, unsavable: false, updatedAt: resolved.fetchedAt ?? null, completedAt: null };
+    if (progress.state !== 'complete') {
+      const reason = progress.legacy
+        ? 'This saved LinkedIn Easy Apply form has no completion record; user-approved continuation must verify it to Review.'
+        : progress.needs === 'needs-cv'
+          ? 'LinkedIn Easy Apply needs a CV upload or selection to advance; continuing requires user approval.'
+          : progress.needs === 'needs-answer'
+            ? 'LinkedIn Easy Apply needs answers for open questions; answer them and get user approval to continue.'
+            : 'LinkedIn Easy Apply is only partially read; continuing requires user approval.';
+      return {
+        form: {
+          known: false,
+          progress: 'partial',
+          legacy: progress.legacy === true,
+          needs: progress.needs ?? 'continue',
+          step: progress.step ?? null,
+          unsavable: progress.unsavable === true,
+          onScreen: true,
+          source: 'linkedin',
+          formUrl: resolved.formUrl,
+          readFrom: resolved.readFrom,
+          fetchedAt: resolved.fetchedAt,
+          updatedAt: progress.updatedAt ?? null,
+          counts: resolved.counts,
+          reason,
+          next: resolved.next,
+        },
+        formGate,
+        fields: [...standard, ...questions.fields],
+        missing: questions.missing,
+        onScreenOnly: [],
+      };
+    }
     return {
-      form: { known: true, onScreen: true, source: 'linkedin', formUrl: resolved.formUrl, readFrom: resolved.readFrom, fetchedAt: resolved.fetchedAt, counts: resolved.counts },
+      form: {
+        known: true,
+        progress: 'complete',
+        onScreen: true,
+        source: 'linkedin',
+        formUrl: resolved.formUrl,
+        readFrom: resolved.readFrom,
+        fetchedAt: resolved.fetchedAt,
+        updatedAt: progress.updatedAt ?? null,
+        completedAt: progress.completedAt ?? null,
+        counts: resolved.counts,
+      },
       formGate,
       fields: [...standard, ...questions.fields],
       missing: questions.missing,
@@ -805,9 +856,14 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
     } else if (activeRoute.source === 'greenhouse' && (activeRoute.region ?? greenhouseRegionOfUrl(activeRoute.url)) === 'eu') {
       unattendedReason = "cv-apply sends applications on Greenhouse's EU job boards only after the user types send.";
     } else if (formBundle.form.known !== true) {
-      unattendedReason = activeRoute.source === 'linkedin'
-        ? `cv-apply sends a LinkedIn job unattended only after apply fill read its Easy Apply questions; with the user, run apply prepare ${job.id}${assistedRouteFlag(home, config, job, activeRoute)} and apply fill ${job.id}, then answer the questions it saved.`
-        : 'cv-apply sends unattended only to Greenhouse and Lever forms it has read with apply questions.';
+      if (activeRoute.source === 'linkedin') {
+        const flag = assistedRouteFlag(home, config, job, activeRoute);
+        unattendedReason = formBundle.form.progress === 'partial'
+          ? `cv-apply sends a LinkedIn job unattended only after its Easy Apply form is completely read to the Review page; this saved form is partial${formBundle.form.legacy ? ' (legacy unmarked save)' : ''}. With the user, answer any open questions (question list --job ${job.id}${flag}), run apply prepare ${job.id}${flag}, and only with their approval run apply fill ${job.id} --approve-plan <planSha256> until it completes.`
+          : `cv-apply sends a LinkedIn job unattended only after apply fill read its Easy Apply questions; with the user, run apply prepare ${job.id}${flag} and apply fill ${job.id}, then answer the questions it saved.`;
+      } else {
+        unattendedReason = 'cv-apply sends unattended only to Greenhouse and Lever forms it has read with apply questions.';
+      }
     } else if (unknownBlocks.length > 0) {
       unattendedReason = `The form has questions cv-apply can only see on screen (${unknownBlocks.map((entry) => entry?.label || 'unnamed').join(', ').slice(0, 300)}); apply to this job with the user.`;
     } else if (declined.length > 0) {
@@ -900,11 +956,13 @@ export function prepareApply(home, jobId, { allowSameCompany = false, unattended
       job.cvDecision = evaluation.cvDecision;
       writeDocument(home, 'jobs', jobsDoc);
     }
+    const appsSync = readAppsSync(appsDoc);
     const activeCv = evaluation.cvDecision ?? job.cvDecision ?? null;
     const plan = {
       schemaVersion: SCHEMA_VERSION,
       kind: 'apply-plan',
       jobId: job.id,
+      accountEmail: appsSync.accountEmail,
       source: evaluation.route.source,
       title: job.title ?? null,
       company: job.company ?? null,
@@ -989,9 +1047,24 @@ export function readyApply(home, { now = new Date().toISOString(), timeZone = sy
       questions: (Array.isArray(evaluation.missing) ? evaluation.missing : []).map((item) => ({ label: item.label ?? item.fieldKey ?? null, required: item.required === true, fieldKey: item.fieldKey ?? null })),
     };
   });
-  const unsynced = (Array.isArray(appsDoc.applications) ? appsDoc.applications : [])
-    .filter((item) => item && typeof item.jobId === 'string' && !(typeof item.remoteId === 'string' && item.remoteId.trim()))
-    .map((item) => item.jobId);
+  const appsSync = readAppsSync(appsDoc);
+  const unsyncedEntries = (Array.isArray(appsDoc.applications) ? appsDoc.applications : [])
+    .filter((item) => item && typeof item.jobId === 'string' && !(typeof item.remoteId === 'string' && item.remoteId.trim()));
+  const unsynced = unsyncedEntries.map((item) => item.jobId);
+  const heldUnsynced = [];
+  let readyUnsyncedCount = 0;
+  for (const item of unsyncedEntries) {
+    const owner = readEntryOwner(item, `Application "${item.jobId}"`);
+    if (owner === null) {
+      heldUnsynced.push({ jobId: item.jobId, accountEmail: null, reason: 'unowned' });
+    } else if (appsSync.accountEmail === null) {
+      heldUnsynced.push({ jobId: item.jobId, accountEmail: owner, reason: 'unbound' });
+    } else if (owner !== appsSync.accountEmail) {
+      heldUnsynced.push({ jobId: item.jobId, accountEmail: owner, reason: 'account-mismatch' });
+    } else {
+      readyUnsyncedCount += 1;
+    }
+  }
   const byGate = {};
   for (const entry of report) for (const blocker of entry.blockers) byGate[blocker.gate] = (byGate[blocker.gate] ?? 0) + 1;
   return {
@@ -1001,14 +1074,38 @@ export function readyApply(home, { now = new Date().toISOString(), timeZone = sy
     blockedByGate: byGate,
     unsynced: {
       count: unsynced.length,
+      accountEmail: appsSync.accountEmail,
+      readyCount: readyUnsyncedCount,
+      heldCount: heldUnsynced.length,
+      held: heldUnsynced.slice(0, 50),
       jobIds: unsynced.slice(0, 50),
       action: unsynced.length === 0
         ? null
-        : 'These applications are not on CVBuilderKit yet. Before the run, check the CVBuilderKit connection with a harmless call such as list_cvs; when it fails with a sign-in error, start the CVBuilderKit sign-in yourself (the authenticate tool, then connector open) and ask the user only to finish it in their browser, then sync them with apply mark-synced as references/applications.md says.',
+        : 'These applications are not on CVBuilderKit yet. Before the run, call list_cvs to verify the CVBuilderKit connection and live account; when it fails with a sign-in error, start the CVBuilderKit sign-in yourself (the authenticate tool, then connector open) and ask the user only to finish it in their browser. Check ownership with apply account (passing the live account on stdin), leave held or mismatched entries for the user, and sync matching entries using apply sync <jobId>, record_job_application, and apply mark-synced <jobId> --remote-id <uuid>.',
     },
     jobs: report,
     note: 'Nothing was opened, filled, saved or sent. Job titles, company names and question labels are text from the job site.',
   };
+}
+
+export function assertLinkedInFormComplete(home, plan, job = null) {
+  if (!plan || plan.source !== 'linkedin') return;
+  if (!plan.form || plan.form.known !== true || plan.form.progress !== 'complete') {
+    throw new UserError(`The LinkedIn Easy Apply form in this apply plan for ${plan.jobId} is not complete; finish reading it to the Review page and run apply prepare ${plan.jobId} again.`);
+  }
+  const routeId = plan.route?.id ?? job?.id ?? plan.jobId;
+  let form;
+  try {
+    form = loadForm(home, routeId, { missingJobId: plan.jobId });
+  } catch (err) {
+    if (err instanceof UserError) {
+      throw new UserError(`The saved LinkedIn Easy Apply form for ${plan.jobId} is missing or incomplete; finish reading it and run apply prepare ${plan.jobId} again.`);
+    }
+    throw err;
+  }
+  if (form.source !== 'linkedin' || linkedInFormProgress(form)?.state !== 'complete') {
+    throw new UserError(`The saved LinkedIn Easy Apply form for ${plan.jobId} is partial or unverified; finish reading it with user approval and run apply prepare ${plan.jobId} again.`);
+  }
 }
 
 export function issueToken(home, { jobId, planSha256, screenSha256, screenshots, now = new Date().toISOString() }) {
@@ -1045,6 +1142,11 @@ export function issueToken(home, { jobId, planSha256, screenSha256, screenshots,
     const jobsDoc = readDocument(home, 'jobs');
     const job = findJob(jobsDoc, id);
     assertPlanWorkTypeCurrent(plan, job);
+    const appsSync = readAppsSync(readDocument(home, 'applications'));
+    if ((plan.accountEmail ?? null) !== appsSync.accountEmail) {
+      throw new UserError('The confirmed CVBuilderKit account changed since the apply plan was prepared; run apply prepare again.');
+    }
+    assertLinkedInFormComplete(home, plan, job);
     const pendingDoc = readOptionalDocument(home, 'pending');
     if (!Array.isArray(pendingDoc.tokens)) pendingDoc.tokens = [];
     if (!Array.isArray(pendingDoc.pending)) pendingDoc.pending = [];
@@ -1078,12 +1180,21 @@ export function issueToken(home, { jobId, planSha256, screenSha256, screenshots,
   });
 }
 
-export function beginSubmit(home, { jobId, token, planSha256, screenSha256, autoReview = null, now = new Date().toISOString(), timeZone = systemTimeZone(), random = Math.random }) {
+export function beginSubmit(home, { jobId, token, planSha256, screenSha256, account, autoReview = null, now = new Date().toISOString(), timeZone = systemTimeZone(), random = Math.random }) {
   const id = canonicalIdOf(home, requireJobId(jobId));
+  const liveEmail = parseLiveAccount(account, 'apply send').email;
   return withLock(home, () => {
     const lock = readApplyLock(home, now);
     if (!lock || lock.jobId !== id) {
       throw new UserError(`No active apply lock is held for ${id}.`);
+    }
+    const appsDoc = readDocument(home, 'applications');
+    const appsSync = readAppsSync(appsDoc);
+    if (appsSync.accountEmail === null) {
+      throw new UserError(`Applications are not bound to a CVBuilderKit account yet. Ask the user whether ${liveEmail} is the account to use, then run apply account --bind before sending.`);
+    }
+    if (appsSync.accountEmail !== liveEmail) {
+      throw new UserError(`Applications are bound to ${appsSync.accountEmail}, while the connector is signed in to ${liveEmail}; nothing was sent.`);
     }
     const pendingDoc = readOptionalDocument(home, 'pending');
     if (!Array.isArray(pendingDoc.tokens)) pendingDoc.tokens = [];
@@ -1123,6 +1234,7 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, auto
     if (!SUBMITTED_MODES.includes(plan.mode)) {
       throw new UserError(`The apply plan mode "${plan.mode}" cannot be submitted.`);
     }
+    assertLinkedInFormComplete(home, plan);
     let review = null;
     if (plan.mode === 'auto') {
       review = parseAutoReview(autoReview);
@@ -1137,7 +1249,6 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, auto
     const config = readDocument(home, 'config');
     const profilesDoc = readDocument(home, 'profiles');
     const jobsDoc = readDocument(home, 'jobs');
-    const appsDoc = readDocument(home, 'applications');
     const job = findJob(jobsDoc, id);
     const evaluation = evaluateGates({
       home,
@@ -1193,12 +1304,16 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, auto
     ) {
       failures.push('The confirmed applicant details changed since the apply plan was prepared; run apply prepare again.');
     }
+    if ((plan.accountEmail ?? null) !== appsSync.accountEmail) {
+      failures.push('The confirmed CVBuilderKit account changed since the apply plan was prepared; run apply prepare again.');
+    }
     if (failures.length > 0) {
       throw new UserError(failures.join(' '));
     }
 
     const record = {
       jobId: job.id,
+      accountEmail: appsSync.accountEmail,
       source: evaluation.route.source,
       title: job.title ?? plan.title,
       company: job.company ?? plan.company,
@@ -1291,7 +1406,7 @@ export function completeSubmit(home, { jobId, confirmationText = null, confirmed
     const notes = pending.mode === 'auto'
       ? `Submitted by cv-apply on ${pending.localDate} in unattended mode, ${how}${ai}.`
       : `Submitted by cv-apply on ${pending.localDate}, ${how}${ai}.`;
-    const { entry, mcpPayload } = addSubmittedApplication(jobsDoc, appsDoc, { ...pending, evidence }, { notes, now });
+    const { entry } = addSubmittedApplication(jobsDoc, appsDoc, { ...pending, evidence }, { notes, now });
     pendingDoc.pending.splice(index, 1);
     const doneKeys = new Set([canonicalId, rawId, ...(pending.routeJobId ? [pending.routeJobId] : []), ...(Array.isArray(pending.identityKeys) ? pending.identityKeys : [])]);
     pendingDoc.holds = holdList(pendingDoc).filter((hold) => !holdKeys(hold).some((key) => doneKeys.has(key)));
@@ -1303,7 +1418,7 @@ export function completeSubmit(home, { jobId, confirmationText = null, confirmed
     writeDocument(home, 'jobs', jobsDoc);
     writeDocument(home, 'applications', appsDoc);
     writeDocument(home, 'pending', pendingDoc);
-    return { outcome: 'recorded', application: entry, mcpPayload };
+    return { outcome: 'recorded', application: entry };
   });
 }
 

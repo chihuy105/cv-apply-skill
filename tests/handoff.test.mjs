@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { completeSubmit, prepareApply, pruneSubmissions } from '../scripts/lib/apply.mjs';
-import { recordApplication, selectJobs } from '../scripts/lib/applications.mjs';
+import { bindApplicationsAccount, recordApplication, selectJobs, syncApplication } from '../scripts/lib/applications.mjs';
 import { abortBrowserApply, openBrowserApplies, startBrowserApply } from '../scripts/lib/browser-apply.mjs';
 import { buildCvDecisionRecord } from '../scripts/lib/cv-match.mjs';
 import { writeJobDescription } from '../scripts/lib/descriptions.mjs';
@@ -32,6 +32,7 @@ import { SAMPLE_CV_TEXT, buildPdf } from './helpers/pdf-fixtures.mjs';
 
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
 const NOW = '2026-12-01T10:00:00.000Z';
+const LIVE_ACCOUNT = { account: { email: 'duc@example.com' } };
 const CLEAN_PDF = buildPdf(['Nguyen Van Duc Senior Backend Engineer Python PostgreSQL Docker AWS 6 years experience']);
 const TAINTED_PDF = buildPdf([`Nguyen Van Duc ${SAMPLE_CV_TEXT}`]);
 const posixOnly = { skip: process.platform === 'win32' };
@@ -579,12 +580,14 @@ test('4. Safety gate refusals, bidirectional duplicate/applyUrl protection, work
     assert.equal(existsSync(handoffDir(home, 'itviec:l2')), false);
     rmSync(join(home, '.apply-lock'), { recursive: true, force: true });
 
+    bindApplicationsAccount(home, LIVE_ACCOUNT, { now: NOW });
     const openedL1 = await prepareHandoff(home, 'itviec:l1', {
       now: NOW,
       open: true,
       opener: async (url) => ({ opened: true, copied: false, url }),
     });
     assert.equal(openedL1.ready, true);
+    assert.equal(openedL1.browserApply.accountEmail, 'duc@example.com');
     assert.equal(openBrowserApplies(home).length, 1);
 
     // Competing handoff, startBrowserApply, and prepareApply for l2 must fail until l1 is recorded/aborted
@@ -593,7 +596,7 @@ test('4. Safety gate refusals, bidirectional duplicate/applyUrl protection, work
     assert.equal(competingHandoff.gates.find((g) => g.gate === 'lock').ok, false);
     assert.equal(existsSync(handoffDir(home, 'itviec:l2')), false);
 
-    assert.throws(() => startBrowserApply(home, 'itviec:l2', { now: NOW }), UserError);
+    assert.throws(() => startBrowserApply(home, 'itviec:l2', { account: LIVE_ACCOUNT, now: NOW }), /started in a browser outside cv-apply/);
     assert.throws(() => prepareApply(home, 'itviec:l2', { now: NOW }), UserError);
 
     abortBrowserApply(home, 'itviec:l1');
@@ -711,6 +714,33 @@ test('6. Route & CV preservation across apply record while ordinary manual recor
     ],
   });
 
+  // Unbound offline local-CV handoff + recordApplication keeps accountEmail: null
+  {
+    const localHome = makeHome(t);
+    const localCvId = setupProfileAndApplicant(localHome, { localPdfBytes: CLEAN_PDF });
+    addJob(localHome, {
+      id: 'itviec:local1',
+      source: 'itviec',
+      sourceId: 'local1',
+      url: 'https://itviec.com/it-jobs/local-1',
+      title: 'Backend Engineer',
+      company: 'Local Co',
+    });
+    const localHandoff = await prepareHandoff(localHome, 'itviec:local1', {
+      open: true,
+      now: NOW,
+      opener: async (url) => ({ opened: true, copied: false, url }),
+    });
+    assert.equal(localHandoff.ready, true);
+    assert.equal(localHandoff.browserApply.accountEmail, null);
+    const localRec = recordApplication(localHome, { jobId: 'itviec:local1', notes: 'Local CV offline' }, { now: NOW });
+    assert.equal(localRec.outcome, 'recorded');
+    assert.equal('mcpPayload' in localRec, false);
+    assert.equal(localRec.application.accountEmail, null);
+    assert.equal(localRec.application.cvId, localCvId);
+  }
+
+  bindApplicationsAccount(home, LIVE_ACCOUNT, { now: NOW });
   const handoffRes = await prepareHandoff(home, 'linkedin:777', {
     route: 'manual',
     open: true,
@@ -719,6 +749,7 @@ test('6. Route & CV preservation across apply record while ordinary manual recor
   });
   assert.equal(handoffRes.ready, true);
   assert.equal(handoffRes.job.targetUrl, topcvUrl);
+  assert.equal(handoffRes.browserApply.accountEmail, 'duc@example.com');
 
   // Change job's selectedProfileId AFTER handoff
   updateDocument(home, 'jobs', (doc) => {
@@ -727,17 +758,22 @@ test('6. Route & CV preservation across apply record while ordinary manual recor
 
   const recorded = recordApplication(home, { jobId: 'linkedin:777', appliedDate: '2026-12-01', notes: 'Applied on TopCV' }, { now: NOW });
   assert.equal(recorded.outcome, 'recorded');
+  assert.equal('mcpPayload' in recorded, false);
   assert.equal(recorded.jobId, 'linkedin:777');
+  assert.equal(recorded.application.accountEmail, 'duc@example.com');
   assert.equal(recorded.application.routeJobId, 'manual:topcv777');
   assert.equal(recorded.application.profileId, 'backend');
   assert.equal(recorded.application.cvId, 'cv-backend-1');
   assert.equal(recorded.application.url, topcvUrl);
-  assert.equal(recorded.mcpPayload.externalJobKey, 'linkedin:777');
-  assert.equal(recorded.mcpPayload.source, 'other');
-  assert.equal(recorded.mcpPayload.jobUrl, topcvUrl);
-  assert.equal(recorded.mcpPayload.cvId, 'cv-backend-1');
   assert.equal(openBrowserApplies(home).length, 0);
   assert.equal(existsSync(handoffDir(home, 'linkedin:777')), false);
+
+  const synced = syncApplication(home, 'linkedin:777', { account: LIVE_ACCOUNT });
+  assert.equal(synced.outcome, 'ready');
+  assert.equal(synced.mcpPayload.externalJobKey, 'linkedin:777');
+  assert.equal(synced.mcpPayload.source, 'other');
+  assert.equal(synced.mcpPayload.jobUrl, topcvUrl);
+  assert.equal(synced.mcpPayload.cvId, 'cv-backend-1');
 
   // Ordinary apply record without handoff uses canonical job fields unchanged
   addJob(home, {
@@ -750,10 +786,13 @@ test('6. Route & CV preservation across apply record while ordinary manual recor
     selectedProfileId: 'fullstack',
   });
   const ordinary = recordApplication(home, { jobId: 'linkedin:778', appliedDate: '2026-12-01' }, { now: NOW });
+  assert.equal('mcpPayload' in ordinary, false);
   assert.equal(ordinary.application.cvId, 'cv-fullstack-1');
-  assert.equal(ordinary.mcpPayload.source, 'linkedin');
-  assert.equal(ordinary.mcpPayload.jobUrl, 'https://www.linkedin.com/jobs/view/778/');
   assert.equal('routeJobId' in ordinary.application, false);
+  const ordinarySynced = syncApplication(home, 'linkedin:778', { account: LIVE_ACCOUNT });
+  assert.equal(ordinarySynced.outcome, 'ready');
+  assert.equal(ordinarySynced.mcpPayload.source, 'linkedin');
+  assert.equal(ordinarySynced.mcpPayload.jobUrl, 'https://www.linkedin.com/jobs/view/778/');
 });
 
 test('7. End-to-end offline CLI workflow (confirm + skip), hostile title, and missing description', posixOnly, (t) => {
@@ -831,6 +870,10 @@ test('7. End-to-end offline CLI workflow (confirm + skip), hostile title, and mi
   const selected = runCli(home, ['job', 'select', 'itviec:e2e1', '--profile', 'backend']);
   assert.equal(selected.status, 0, selected.stderr);
 
+  const bound = runCli(home, ['apply', 'account', '--bind'], JSON.stringify(LIVE_ACCOUNT));
+  assert.equal(bound.status, 0, bound.stderr);
+  assert.equal(JSON.parse(bound.stdout).bound, true);
+
   const handoff = runCli(home, ['apply', 'handoff', 'itviec:e2e1', '--open', '--reveal'], undefined, {
     CV_APPLY_LINK_OPENER: opener,
     CV_APPLY_FILE_REVEALER: revealer,
@@ -856,11 +899,18 @@ test('7. End-to-end offline CLI workflow (confirm + skip), hostile title, and mi
   assert.equal(recorded.status, 0, recorded.stderr);
   const recOut = JSON.parse(recorded.stdout);
   assert.equal(recOut.outcome, 'recorded');
-  assert.equal(recOut.mcpPayload.cvId, 'cv-backend-1');
-  assert.equal(recOut.mcpPayload.source, 'itviec');
-  assert.equal(recOut.mcpPayload.workType, 'hybrid');
-  assert.equal(recOut.mcpPayload.jobUrl, 'https://itviec.com/it-jobs/backend-e2e-1');
-  assert.equal(recOut.mcpPayload.externalJobKey, 'itviec:e2e1');
+  assert.equal('mcpPayload' in recOut, false);
+  assert.equal(recOut.application.accountEmail, 'duc@example.com');
   assert.equal(openBrowserApplies(home).length, 0);
   assert.equal(existsSync(out.cv.stagedPdfPath), false);
+
+  const synced = runCli(home, ['apply', 'sync', 'itviec:e2e1'], JSON.stringify(LIVE_ACCOUNT));
+  assert.equal(synced.status, 0, synced.stderr);
+  const syncOut = JSON.parse(synced.stdout);
+  assert.equal(syncOut.outcome, 'ready');
+  assert.equal(syncOut.mcpPayload.cvId, 'cv-backend-1');
+  assert.equal(syncOut.mcpPayload.source, 'itviec');
+  assert.equal(syncOut.mcpPayload.workType, 'hybrid');
+  assert.equal(syncOut.mcpPayload.jobUrl, 'https://itviec.com/it-jobs/backend-e2e-1');
+  assert.equal(syncOut.mcpPayload.externalJobKey, 'itviec:e2e1');
 });

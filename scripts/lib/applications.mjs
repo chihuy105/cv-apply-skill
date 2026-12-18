@@ -5,7 +5,16 @@ import { createDuplicateIndex, duplicateKey, normalizeText } from './dedupe.mjs'
 import { jobKey, normalizeTitle } from './jobs.mjs';
 import { hasLocalPrefix, normalizeCompanyName } from './settings.mjs';
 import { collectAppliedKeys, findCanonicalJob, hashId, identifyJobUrl, jobIdentityKeys, publicRoute, selectFormRoute } from './sources.mjs';
-import { closeBrowserApplyWithCleanup, findOpenBrowserApply } from './browser-apply.mjs';
+import {
+  assertNoOpenBrowserApply,
+  closeBrowserApplyWithCleanup,
+  findOpenBrowserApply,
+  isApplicationSynced,
+  normalizeAccountEmail,
+  parseLiveAccount,
+  readAppsSync,
+  readEntryOwner,
+} from './browser-apply.mjs';
 import { UserError, assertNoApplyLock, readDocument, readOptionalDocument, updateDocument, withLock, writeDocument } from './store.mjs';
 
 export const APPLICATION_STATUSES = ['applied', 'interviewing', 'offer', 'rejected', 'withdrawn'];
@@ -147,6 +156,9 @@ function readProfilesSafe(home) {
 }
 
 export function buildMcpPayload(entry, job = null) {
+  if (!entry || typeof entry.jobId !== 'string' || !entry.jobId.trim()) {
+    throw new UserError('Application has no valid canonical jobId.');
+  }
   const title = entry.title ?? job?.title ?? null;
   const company = entry.company ?? job?.company ?? null;
   const url = entry.url ?? job?.url ?? null;
@@ -451,9 +463,9 @@ export function recordApplication(home, input, { now = new Date().toISOString(),
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
     throw new UserError('The application input must be a JSON object.');
   }
-  for (const key of ['mode', 'localDate', 'evidence', 'pdfSha256', 'identityKeys']) {
+  for (const key of ['accountEmail', 'boundAt', 'mode', 'localDate', 'evidence', 'pdfSha256', 'identityKeys']) {
     if (Object.hasOwn(input, key)) {
-      throw new UserError('mode, localDate, evidence, pdfSha256 and identityKeys are set only by cv-apply itself, never by apply record.');
+      throw new UserError('accountEmail, mode, localDate, evidence, pdfSha256 and identityKeys are set only by cv-apply itself, never by apply record.');
     }
   }
   const rawJobId = cleanOptionalId(input.jobId, 'jobId', 100);
@@ -486,6 +498,7 @@ export function recordApplication(home, input, { now = new Date().toISOString(),
       throw new UserError('applications.json has an invalid applications list; fix or restore it by hand.');
     }
 
+    const sync = readAppsSync(appsDoc);
     const index = createDuplicateIndex(jobsDoc.jobs);
     let canonicalJob = null;
     let resolvedJobId = null;
@@ -522,6 +535,7 @@ export function recordApplication(home, input, { now = new Date().toISOString(),
     }) ?? null;
 
     if (existing) {
+      readEntryOwner(existing, `Application "${existing.jobId ?? resolvedJobId}"`);
       const matchedJob = canonicalJob ?? (existing.jobId ? findCanonicalJob(jobsDoc.jobs, existing.jobId) : null);
       let jobsDirty = false;
       if (matchedJob && (matchedJob.status !== 'applied' || matchedJob.closedAt !== null || matchedJob.closedReason !== null)) {
@@ -538,13 +552,11 @@ export function recordApplication(home, input, { now = new Date().toISOString(),
         outOfArea: Boolean(existing.outOfArea),
         warning: typeof existing.warning === 'string' ? existing.warning : null,
         application: { ...existing },
-        mcpPayload: buildMcpPayload(existing, matchedJob),
       };
     }
 
-    const openHandoff = canonicalJob
-      ? findOpenBrowserApply(home, canonicalJob.id, { jobs: jobsDoc.jobs, pendingDoc })?.handoff ?? null
-      : null;
+    const browserMatch = findOpenBrowserApply(pendingDoc, jobsDoc.jobs, rawJobId ?? resolvedJobId, resolvedJobId);
+    const openHandoff = canonicalJob ? (browserMatch?.handoff ?? null) : null;
 
     const title = canonicalJob ? (canonicalJob.title ?? inputTitle) : inputTitle;
     const company = canonicalJob ? (canonicalJob.company ?? inputCompany) : inputCompany;
@@ -614,9 +626,14 @@ export function recordApplication(home, input, { now = new Date().toISOString(),
     const outOfArea = areaProfile !== null && !jobFitsProfile(canonicalJob, areaProfile, { home, profilesDoc: { profiles } });
     const warning = outOfArea ? `This job is outside ${areaProfile.cvTitle}'s areas.` : null;
 
+    const accountEmail = browserMatch
+      ? readEntryOwner(browserMatch, 'Open browser application')
+      : sync.accountEmail;
+
     const entry = {
       jobId: resolvedJobId,
       ...(openHandoff?.routeJobId && openHandoff.routeJobId !== resolvedJobId ? { routeJobId: openHandoff.routeJobId } : {}),
+      accountEmail,
       profileId,
       cvId,
       title,
@@ -654,7 +671,6 @@ export function recordApplication(home, input, { now = new Date().toISOString(),
       outOfArea,
       warning,
       application: { ...entry },
-      mcpPayload: buildMcpPayload(entry, canonicalJob),
     };
   });
   const cleanupWarnings = new Set();
@@ -675,9 +691,11 @@ export function addSubmittedApplication(jobsDoc, appsDoc, pending, { notes, now 
     job.closedAt = null;
     job.closedReason = null;
   }
+  const accountEmail = readEntryOwner(pending, `Pending submit "${pending.jobId}"`);
   const entry = {
     jobId: pending.jobId,
     ...(pending.routeJobId ? { routeJobId: pending.routeJobId } : {}),
+    accountEmail,
     profileId: pending.profileId ?? null,
     cvId: pending.cvId ?? null,
     title: pending.title,
@@ -703,19 +721,298 @@ export function addSubmittedApplication(jobsDoc, appsDoc, pending, { notes, now 
     updatedAt: now,
   };
   appsDoc.applications.push(entry);
-  return { entry, mcpPayload: buildMcpPayload(entry, job) };
+  return { entry };
 }
 
-export function markApplicationSynced(home, jobId, remoteId, { now = new Date().toISOString() } = {}) {
+function summarizeUnsyncedQueue(appsDoc, liveEmail = null) {
+  const sync = readAppsSync(appsDoc);
+  const targetEmail = liveEmail ?? sync.accountEmail;
+  const ready = [];
+  const unowned = [];
+  const mismatched = [];
+  for (const entry of appsDoc.applications) {
+    if (!entry || typeof entry !== 'object') {
+      throw new UserError('applications.json has an invalid application entry; fix or restore it by hand.');
+    }
+    const owner = readEntryOwner(entry, `Application "${entry.jobId ?? 'unknown'}"`);
+    if (isApplicationSynced(entry)) continue;
+    const item = {
+      jobId: entry.jobId,
+      title: entry.title ?? null,
+      company: entry.company ?? null,
+      appliedDate: entry.appliedDate ?? (typeof entry.submittedAt === 'string' ? entry.submittedAt.slice(0, 10) : null),
+      accountEmail: owner,
+    };
+    if (owner === null) {
+      unowned.push({ ...item, reason: 'unowned' });
+    } else if (sync.accountEmail === null) {
+      mismatched.push({ ...item, reason: 'unbound' });
+    } else if (owner !== targetEmail || sync.accountEmail !== targetEmail) {
+      mismatched.push({ ...item, reason: owner !== sync.accountEmail ? 'account-mismatch' : 'live-mismatch' });
+    } else {
+      ready.push(entry.jobId);
+    }
+  }
+  return { sync, ready, unowned, mismatched };
+}
+
+export function checkApplicationsAccount(home, input) {
+  const liveEmail = parseLiveAccount(input, 'apply account').email;
+  const appsDoc = readDocument(home, 'applications');
+  if (!Array.isArray(appsDoc.applications)) {
+    throw new UserError('applications.json has an invalid applications list; fix or restore it by hand.');
+  }
+  const { sync, ready, unowned, mismatched } = summarizeUnsyncedQueue(appsDoc, liveEmail);
+  const bound = sync.accountEmail !== null;
+  const matches = bound && sync.accountEmail === liveEmail;
+  const heldCount = unowned.length + mismatched.length;
+  let action = null;
+  if (!bound) {
+    action = `Applications are not linked to a CVBuilderKit account yet. Ask the user whether ${liveEmail} is the account their applications should sync with, and run apply account --bind only after they say yes.`;
+  } else if (!matches) {
+    action = `Applications belong to ${sync.accountEmail}, while the connector is signed in to ${liveEmail}. Ask the user to sign in to ${sync.accountEmail} again, or run apply account --switch --confirmed only after they explicitly confirm switching from ${sync.accountEmail} to ${liveEmail}.`;
+  } else if (heldCount > 0) {
+    const parts = [];
+    if (unowned.length > 0) {
+      parts.push(`Ask the user once whether ${liveEmail} owns the listed unowned applications (${unowned.map((item) => item.jobId).join(', ')}) and run apply reconcile --confirmed after they confirm.`);
+    }
+    if (mismatched.length > 0) {
+      parts.push(`Leave applications owned by another account held until that original account is signed in (${mismatched.map((item) => `${item.jobId}: ${item.accountEmail}`).join(', ')}).`);
+    }
+    action = parts.join(' ');
+  }
+  return {
+    bound,
+    accountEmail: sync.accountEmail,
+    boundAt: sync.boundAt,
+    liveAccountEmail: liveEmail,
+    matches,
+    status: !bound ? 'unbound' : matches ? 'match' : 'mismatch',
+    unsynced: {
+      total: ready.length + heldCount,
+      readyCount: ready.length,
+      readyJobIds: ready,
+      heldCount,
+      unowned,
+      mismatched,
+    },
+    action,
+  };
+}
+
+export function bindApplicationsAccount(home, input, { now = new Date().toISOString() } = {}) {
+  const liveEmail = parseLiveAccount(input, 'apply account --bind').email;
+  return withLock(home, () => {
+    assertNoApplyLock(home, now);
+    assertNoOpenBrowserApply(home);
+    const appsDoc = readDocument(home, 'applications');
+    if (!Array.isArray(appsDoc.applications)) {
+      throw new UserError('applications.json has an invalid applications list; fix or restore it by hand.');
+    }
+    for (const entry of appsDoc.applications) {
+      readEntryOwner(entry, `Application "${entry?.jobId ?? 'unknown'}"`);
+    }
+    const sync = readAppsSync(appsDoc);
+    if (sync.accountEmail !== null) {
+      if (sync.accountEmail === liveEmail) {
+        return { bound: false, alreadyBound: true, accountEmail: sync.accountEmail, boundAt: sync.boundAt };
+      }
+      throw new UserError(
+        `Applications are already bound to ${sync.accountEmail}, while the connector is signed in to ${liveEmail}; nothing was changed. Sign in to ${sync.accountEmail} again, or run apply account --switch --confirmed only after the user explicitly confirms switching from ${sync.accountEmail} to ${liveEmail}.`,
+      );
+    }
+    appsDoc.sync = { accountEmail: liveEmail, boundAt: now };
+    writeDocument(home, 'applications', appsDoc);
+    return { bound: true, alreadyBound: false, accountEmail: liveEmail, boundAt: now };
+  });
+}
+
+export function switchApplicationsAccount(home, input, { confirmed = false, now = new Date().toISOString() } = {}) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new UserError('apply account --switch needs JSON with account, from, and to.');
+  }
+  const liveEmail = parseLiveAccount(input, 'apply account --switch').email;
+  if (!Object.hasOwn(input, 'from') || !Object.hasOwn(input, 'to')) {
+    throw new UserError('apply account --switch needs expected from and to account emails alongside account.');
+  }
+  const expectedFrom = normalizeAccountEmail(input.from, 'from');
+  const expectedTo = normalizeAccountEmail(input.to, 'to');
+  if (expectedTo !== liveEmail) {
+    throw new UserError(`Expected new account ${expectedTo} does not match the live CVBuilderKit account ${liveEmail}.`);
+  }
+  if (confirmed !== true) {
+    throw new UserError(
+      `Confirm with the user that applications should switch from ${expectedFrom} to ${expectedTo}, then run apply account --switch --confirmed. Existing application records stay pinned to their original owner.`,
+    );
+  }
+  return withLock(home, () => {
+    assertNoApplyLock(home, now);
+    assertNoOpenBrowserApply(home);
+    const appsDoc = readDocument(home, 'applications');
+    if (!Array.isArray(appsDoc.applications)) {
+      throw new UserError('applications.json has an invalid applications list; fix or restore it by hand.');
+    }
+    for (const entry of appsDoc.applications) {
+      readEntryOwner(entry, `Application "${entry?.jobId ?? 'unknown'}"`);
+    }
+    const sync = readAppsSync(appsDoc);
+    if (sync.accountEmail === null) {
+      throw new UserError('Applications are not bound to a CVBuilderKit account yet; run apply account --bind instead.');
+    }
+    if (sync.accountEmail !== expectedFrom) {
+      throw new UserError(`Applications are bound to ${sync.accountEmail}, not ${expectedFrom}; nothing was changed.`);
+    }
+    if (sync.accountEmail === liveEmail) {
+      throw new UserError(`Applications are already bound to ${liveEmail}; nothing was changed.`);
+    }
+    appsDoc.sync = { accountEmail: liveEmail, boundAt: now };
+    writeDocument(home, 'applications', appsDoc);
+    return {
+      switched: true,
+      from: expectedFrom,
+      to: liveEmail,
+      boundAt: now,
+      note: 'Existing application records keep their original accountEmail and were not relabeled.',
+    };
+  });
+}
+
+export function reconcileApplications(home, input, { confirmed = false, now = new Date().toISOString() } = {}) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new UserError('apply reconcile needs JSON with account and jobIds.');
+  }
+  const liveEmail = parseLiveAccount(input, 'apply reconcile').email;
+  const ids = cleanJobIdList(input.jobIds, 'apply reconcile');
+  if (confirmed !== true) {
+    throw new UserError(`Confirm with the user that ${liveEmail} owns the listed applications (${ids.join(', ')}), then run apply reconcile --confirmed.`);
+  }
+  return updateDocument(home, 'applications', (doc) => {
+    assertNoApplyLock(home, now);
+    if (!Array.isArray(doc.applications)) {
+      throw new UserError('applications.json has an invalid applications list; fix or restore it by hand.');
+    }
+    const sync = readAppsSync(doc);
+    if (sync.accountEmail === null) {
+      throw new UserError('Applications are not bound to a CVBuilderKit account yet; run apply account --bind first.');
+    }
+    if (sync.accountEmail !== liveEmail) {
+      throw new UserError(`Applications are bound to ${sync.accountEmail}, while the connector is signed in to ${liveEmail}; nothing was changed.`);
+    }
+    for (const entry of doc.applications) {
+      readEntryOwner(entry, `Application "${entry?.jobId ?? 'unknown'}"`);
+    }
+    const targets = [];
+    for (const id of ids) {
+      const entry = doc.applications.find((item) => item && item.jobId === id);
+      if (!entry) throw new UserError(`Application for "${id}" was not found.`);
+      if (isApplicationSynced(entry)) {
+        throw new UserError(`Application "${id}" is already synced and cannot be reconciled.`);
+      }
+      const owner = readEntryOwner(entry, `Application "${id}"`);
+      if (owner !== null) {
+        throw new UserError(
+          owner === liveEmail
+            ? `Application "${id}" already belongs to ${owner}.`
+            : `Application "${id}" belongs to ${owner} and cannot be moved to ${liveEmail}.`,
+        );
+      }
+      targets.push(entry);
+    }
+    for (const entry of targets) {
+      entry.accountEmail = liveEmail;
+      entry.updatedAt = now;
+    }
+    const remainingUnowned = doc.applications.filter(
+      (item) => item && typeof item === 'object' && !isApplicationSynced(item) && readEntryOwner(item) === null,
+    ).length;
+    return {
+      reconciled: ids,
+      accountEmail: liveEmail,
+      count: targets.length,
+      remainingUnowned,
+    };
+  });
+}
+
+export function syncApplication(home, jobId, { account } = {}) {
+  const cleanJobId = cleanOptionalId(jobId, 'jobId', 100);
+  if (!cleanJobId) throw new UserError('jobId is required.');
+  const liveEmail = parseLiveAccount(account, 'apply sync').email;
+  return withLock(home, () => {
+    const appsDoc = readDocument(home, 'applications');
+    if (!Array.isArray(appsDoc.applications)) {
+      throw new UserError('applications.json has an invalid applications list; fix or restore it by hand.');
+    }
+    const sync = readAppsSync(appsDoc);
+    if (sync.accountEmail === null) {
+      throw new UserError(`Applications are not bound to a CVBuilderKit account yet. Ask the user whether ${liveEmail} is the account to use and run apply account --bind before syncing.`);
+    }
+    if (sync.accountEmail !== liveEmail) {
+      throw new UserError(`Applications are bound to ${sync.accountEmail}, while the connector is signed in to ${liveEmail}. Sign in to ${sync.accountEmail} again or confirm switching accounts before syncing.`);
+    }
+    const entry = appsDoc.applications.find((item) => item && item.jobId === cleanJobId);
+    if (!entry) throw new UserError(`Application for "${cleanJobId}" was not found.`);
+    const owner = readEntryOwner(entry, `Application "${cleanJobId}"`);
+    if (owner === null) {
+      throw new UserError(`Application "${cleanJobId}" has no confirmed account owner yet. Ask the user whether it belongs to ${liveEmail} and run apply reconcile --confirmed before syncing.`);
+    }
+    if (owner !== liveEmail) {
+      throw new UserError(`Application "${cleanJobId}" belongs to ${owner}, while the connector is signed in to ${liveEmail}; leave it held until ${owner} is signed in.`);
+    }
+    if (isApplicationSynced(entry)) {
+      return {
+        outcome: 'already-synced',
+        alreadySynced: true,
+        jobId: entry.jobId,
+        accountEmail: owner,
+        remoteId: entry.remoteId,
+        syncedAt: entry.syncedAt,
+      };
+    }
+    let matchedJob = null;
+    try {
+      const jobsDoc = readDocument(home, 'jobs');
+      if (jobsDoc.jobs && typeof jobsDoc.jobs === 'object' && !Array.isArray(jobsDoc.jobs)) {
+        matchedJob = jobsDoc.jobs[entry.jobId] ?? findCanonicalJob(jobsDoc.jobs, entry.jobId);
+      }
+    } catch {
+      matchedJob = null;
+    }
+    return {
+      outcome: 'ready',
+      jobId: entry.jobId,
+      accountEmail: owner,
+      mcpPayload: buildMcpPayload(entry, matchedJob),
+      next: `Call record_job_application with mcpPayload, verify account.email if returned still matches ${owner}, then run apply mark-synced ${entry.jobId} --remote-id <the id it returned> with the live account on stdin.`,
+    };
+  });
+}
+
+export function markApplicationSynced(home, jobId, remoteId, { account, now = new Date().toISOString() } = {}) {
   const cleanJobId = cleanOptionalId(jobId, 'jobId', 100);
   if (!cleanJobId) throw new UserError('jobId is required.');
   const normalizedRemoteId = parseUuid(remoteId, 'remoteId');
+  const liveEmail = parseLiveAccount(account, 'apply mark-synced').email;
   return updateDocument(home, 'applications', (doc) => {
     if (!Array.isArray(doc.applications)) {
       throw new UserError('applications.json has an invalid applications list; fix or restore it by hand.');
     }
+    const sync = readAppsSync(doc);
+    if (sync.accountEmail === null) {
+      throw new UserError('Applications are not bound to a CVBuilderKit account yet; run apply account --bind first.');
+    }
+    if (sync.accountEmail !== liveEmail) {
+      throw new UserError(`Applications are bound to ${sync.accountEmail}, while the connector is signed in to ${liveEmail}; nothing was changed.`);
+    }
     const entry = doc.applications.find((item) => item && item.jobId === cleanJobId);
     if (!entry) throw new UserError(`Application for "${cleanJobId}" was not found.`);
+    const owner = readEntryOwner(entry, `Application "${cleanJobId}"`);
+    if (owner === null) {
+      throw new UserError(`Application "${cleanJobId}" has no confirmed account owner yet; reconcile it first.`);
+    }
+    if (owner !== liveEmail) {
+      throw new UserError(`Application "${cleanJobId}" belongs to ${owner}, while the connector is signed in to ${liveEmail}; nothing was changed.`);
+    }
     const conflict = doc.applications.find(
       (item) => item && item.jobId !== cleanJobId && typeof item.remoteId === 'string' && item.remoteId.toLowerCase() === normalizedRemoteId,
     );
@@ -777,6 +1074,7 @@ export function updateApplication(home, input, { now = new Date().toISOString() 
 
     const entry = byJobId ?? byRemoteId;
     if (!entry) throw new UserError(`Application for "${jobId ?? remoteId}" was not found.`);
+    readEntryOwner(entry, `Application "${entry.jobId ?? 'unknown'}"`);
 
     if (hasStatus) {
       if (normalizeStatus(entry.status) !== nextStatus) entry.statusUpdatedAt = now;
@@ -791,12 +1089,21 @@ export function updateApplication(home, input, { now = new Date().toISOString() 
   });
 }
 
-function projectApplication(entry, job) {
+function projectApplication(entry, job, boundEmail = null) {
   const status = normalizeStatus(entry.status);
   const appliedDate = entry.appliedDate ?? (typeof entry.submittedAt === 'string' ? entry.submittedAt.slice(0, 10) : null);
   const source = entry.source ?? job?.source ?? entry.ats ?? 'other';
+  const accountEmail = readEntryOwner(entry, `Application "${entry.jobId ?? 'unknown'}"`);
+  const synced = isApplicationSynced(entry);
+  let holdReason = null;
+  if (!synced) {
+    if (accountEmail === null) holdReason = 'unowned';
+    else if (boundEmail === null) holdReason = 'unbound';
+    else if (accountEmail !== boundEmail) holdReason = 'account-mismatch';
+  }
   return {
     jobId: entry.jobId,
+    accountEmail,
     profileId: entry.profileId ?? null,
     cvId: entry.cvId ?? null,
     title: entry.title ?? job?.title ?? null,
@@ -813,6 +1120,8 @@ function projectApplication(entry, job) {
     notes: typeof entry.notes === 'string' ? entry.notes : '',
     remoteId: entry.remoteId ?? null,
     syncedAt: entry.syncedAt ?? null,
+    held: holdReason !== null,
+    holdReason,
     statusUpdatedAt: entry.statusUpdatedAt ?? entry.submittedAt ?? null,
     updatedAt: entry.updatedAt ?? entry.submittedAt ?? null,
   };
@@ -824,6 +1133,7 @@ export function listApplications(home, { statuses = [], unsynced = false } = {})
   if (!Array.isArray(appsDoc.applications)) {
     throw new UserError('applications.json has an invalid applications list; fix or restore it by hand.');
   }
+  const sync = readAppsSync(appsDoc);
   let jobsMap = {};
   try {
     const jobsDoc = readDocument(home, 'jobs');
@@ -834,7 +1144,7 @@ export function listApplications(home, { statuses = [], unsynced = false } = {})
 
   const projected = appsDoc.applications
     .filter((entry) => entry && typeof entry === 'object')
-    .map((entry) => projectApplication(entry, jobsMap[entry.jobId] ?? null))
+    .map((entry) => projectApplication(entry, jobsMap[entry.jobId] ?? null, sync.accountEmail))
     .filter((entry) => {
       if (statusSet && !statusSet.has(entry.status)) return false;
       if (unsynced && entry.remoteId && entry.syncedAt) return false;
@@ -849,5 +1159,10 @@ export function listApplications(home, { statuses = [], unsynced = false } = {})
     return String(a.jobId ?? '').localeCompare(String(b.jobId ?? ''));
   });
 
-  return { total: projected.length, applications: projected };
+  return {
+    account: { accountEmail: sync.accountEmail, boundAt: sync.boundAt },
+    held: projected.filter((item) => item.held).length,
+    total: projected.length,
+    applications: projected,
+  };
 }

@@ -252,6 +252,7 @@ export async function prepareHandoff(
           job.id,
           {
             route: 'other',
+            requireAccount: false,
             now,
             extraIdentityKeys,
             handoff: {
