@@ -1,0 +1,689 @@
+import { REGION_CODES, countryCode, countryName, isRegionName, parseCountryInput, placeParts } from './countries.mjs';
+import { cleanText } from './jobs.mjs';
+import { foldForMatch } from './text-fold.mjs';
+
+const WORK_MODE_TOKENS = new Set([
+  'remote',
+  'hybrid',
+  'onsite',
+  'wfh',
+  'workfromhome',
+  'fullyremote',
+  'remoteonly',
+  'anywhere',
+  'worldwide',
+  'global',
+]);
+
+const CITY_COUNTRIES = new Map([
+  // Vietnam
+  ['hochiminh', 'VN'],
+  ['hochiminhcity', 'VN'],
+  ['hcmc', 'VN'],
+  ['hcm', 'VN'],
+  ['tphcm', 'VN'],
+  ['saigon', 'VN'],
+  ['thanhphohochiminh', 'VN'],
+  ['hanoi', 'VN'],
+  ['danang', 'VN'],
+  ['haiphong', 'VN'],
+  ['cantho', 'VN'],
+  ['binhduong', 'VN'],
+  ['dongnai', 'VN'],
+  ['bacninh', 'VN'],
+  ['nhatrang', 'VN'],
+  ['hue', 'VN'],
+  ['thuathienhue', 'VN'],
+  ['vungtau', 'VN'],
+  ['bariavungtau', 'VN'],
+  ['quynhon', 'VN'],
+  ['dalat', 'VN'],
+  ['bienhoa', 'VN'],
+  ['thuduc', 'VN'],
+  ['thudaumot', 'VN'],
+  ['bacgiang', 'VN'],
+  ['haiduong', 'VN'],
+  ['thainguyen', 'VN'],
+  ['vinh', 'VN'],
+  ['phuquoc', 'VN'],
+  ['halong', 'VN'],
+  ['quangninh', 'VN'],
+  ['longan', 'VN'],
+  ['hungyen', 'VN'],
+  ['namdinh', 'VN'],
+  // Global tech hubs
+  ['singapore', 'SG'],
+  ['tokyo', 'JP'],
+  ['osaka', 'JP'],
+  ['kyoto', 'JP'],
+  ['yokohama', 'JP'],
+  ['fukuoka', 'JP'],
+  ['seoul', 'KR'],
+  ['busan', 'KR'],
+  ['taipei', 'TW'],
+  ['taichung', 'TW'],
+  ['kaohsiung', 'TW'],
+  ['hongkong', 'HK'],
+  ['bangkok', 'TH'],
+  ['chiangmai', 'TH'],
+  ['kualalumpur', 'MY'],
+  ['penang', 'MY'],
+  ['jakarta', 'ID'],
+  ['bandung', 'ID'],
+  ['bali', 'ID'],
+  ['surabaya', 'ID'],
+  ['manila', 'PH'],
+  ['cebu', 'PH'],
+  ['makati', 'PH'],
+  ['taguig', 'PH'],
+  ['bengaluru', 'IN'],
+  ['bangalore', 'IN'],
+  ['hyderabad', 'IN'],
+  ['mumbai', 'IN'],
+  ['pune', 'IN'],
+  ['chennai', 'IN'],
+  ['gurugram', 'IN'],
+  ['gurgaon', 'IN'],
+  ['noida', 'IN'],
+  ['newdelhi', 'IN'],
+  ['sydney', 'AU'],
+  ['melbourne', 'AU'],
+  ['brisbane', 'AU'],
+  ['perth', 'AU'],
+  ['adelaide', 'AU'],
+  ['canberra', 'AU'],
+  ['auckland', 'NZ'],
+  ['wellington', 'NZ'],
+  ['london', 'GB'],
+  ['manchester', 'GB'],
+  ['edinburgh', 'GB'],
+  ['bristol', 'GB'],
+  ['belfast', 'GB'],
+  ['glasgow', 'GB'],
+  ['dublin', 'IE'],
+  ['berlin', 'DE'],
+  ['munich', 'DE'],
+  ['munchen', 'DE'],
+  ['frankfurt', 'DE'],
+  ['hamburg', 'DE'],
+  ['stuttgart', 'DE'],
+  ['cologne', 'DE'],
+  ['koln', 'DE'],
+  ['amsterdam', 'NL'],
+  ['rotterdam', 'NL'],
+  ['utrecht', 'NL'],
+  ['eindhoven', 'NL'],
+  ['paris', 'FR'],
+  ['lyon', 'FR'],
+  ['toulouse', 'FR'],
+  ['zurich', 'CH'],
+  ['geneva', 'CH'],
+  ['basel', 'CH'],
+  ['stockholm', 'SE'],
+  ['gothenburg', 'SE'],
+  ['warsaw', 'PL'],
+  ['krakow', 'PL'],
+  ['wroclaw', 'PL'],
+  ['gdansk', 'PL'],
+  ['prague', 'CZ'],
+  ['brno', 'CZ'],
+  ['barcelona', 'ES'],
+  ['madrid', 'ES'],
+  ['valencia', 'ES'],
+  ['lisbon', 'PT'],
+  ['porto', 'PT'],
+  ['milan', 'IT'],
+  ['rome', 'IT'],
+  ['turin', 'IT'],
+  ['toronto', 'CA'],
+  ['vancouver', 'CA'],
+  ['montreal', 'CA'],
+  ['ottawa', 'CA'],
+  ['calgary', 'CA'],
+  ['waterloo', 'CA'],
+  ['sanfrancisco', 'US'],
+  ['newyork', 'US'],
+  ['newyorkcity', 'US'],
+  ['nyc', 'US'],
+  ['seattle', 'US'],
+  ['austin', 'US'],
+  ['boston', 'US'],
+  ['losangeles', 'US'],
+  ['chicago', 'US'],
+  ['denver', 'US'],
+  ['atlanta', 'US'],
+  ['miami', 'US'],
+  ['sanjose', 'US'],
+  ['sandiego', 'US'],
+  ['mountainview', 'US'],
+  ['paloalto', 'US'],
+  ['menlopark', 'US'],
+  ['sunnyvale', 'US'],
+  ['redmond', 'US'],
+  ['bellevue', 'US'],
+  ['cupertino', 'US'],
+  ['washingtondc', 'US'],
+  ['dubai', 'AE'],
+  ['abudhabi', 'AE'],
+  ['telaviv', 'IL'],
+  ['jerusalem', 'IL'],
+  ['haifa', 'IL'],
+  ['beijing', 'CN'],
+  ['shanghai', 'CN'],
+  ['shenzhen', 'CN'],
+  ['guangzhou', 'CN'],
+  ['hangzhou', 'CN'],
+]);
+
+const EXPLICIT_SHORT_CODES = new Map([
+  ['US', 'US'],
+  ['UK', 'GB'],
+  ['GB', 'GB'],
+  ['VN', 'VN'],
+  ['SG', 'SG'],
+  ['AU', 'AU'],
+  ['DE', 'DE'],
+  ['JP', 'JP'],
+  ['KR', 'KR'],
+  ['NL', 'NL'],
+  ['FR', 'FR'],
+  ['CH', 'CH'],
+  ['IE', 'IE'],
+  ['NZ', 'NZ'],
+  ['ID', 'ID'],
+  ['MY', 'MY'],
+  ['TH', 'TH'],
+  ['PH', 'PH'],
+  ['TW', 'TW'],
+  ['HK', 'HK'],
+  ['AE', 'AE'],
+  ['IL', 'IL'],
+  ['PL', 'PL'],
+  ['CZ', 'CZ'],
+  ['SE', 'SE'],
+  ['ES', 'ES'],
+  ['PT', 'PT'],
+  ['IT', 'IT'],
+  ['CN', 'CN'],
+  ['HN', 'VN'],
+]);
+
+const REGION_MEMBERS = Object.freeze({
+  APAC: new Set(['VN', 'SG', 'JP', 'KR', 'TW', 'HK', 'TH', 'MY', 'ID', 'PH', 'IN', 'AU', 'NZ', 'CN', 'KH', 'LA', 'MM', 'BD', 'PK', 'LK', 'NP', 'BN', 'MO', 'MN']),
+  SEA: new Set(['VN', 'SG', 'TH', 'MY', 'ID', 'PH', 'KH', 'LA', 'MM', 'BN', 'TL']),
+  ANZ: new Set(['AU', 'NZ']),
+  EUROPE: new Set([
+    'AL', 'AD', 'AT', 'BA', 'BE', 'BG', 'BY', 'CH', 'CY', 'CZ', 'DE', 'DK', 'EE', 'ES', 'FI', 'FR', 'GB', 'GR', 'HR',
+    'HU', 'IE', 'IS', 'IT', 'LI', 'LT', 'LU', 'LV', 'MC', 'MD', 'ME', 'MK', 'MT', 'NL', 'NO', 'PL', 'PT', 'RO', 'RS',
+    'RU', 'SE', 'SI', 'SK', 'SM', 'UA', 'VA', 'XK',
+  ]),
+  EU: new Set([
+    'AT', 'BE', 'BG', 'CY', 'CZ', 'DE', 'DK', 'EE', 'ES', 'FI', 'FR', 'GR', 'HR', 'HU', 'IE', 'IT', 'LT', 'LU', 'LV',
+    'MT', 'NL', 'PL', 'PT', 'RO', 'SE', 'SI', 'SK',
+  ]),
+  EMEA: new Set([
+    'AL', 'AD', 'AT', 'BA', 'BE', 'BG', 'BY', 'CH', 'CY', 'CZ', 'DE', 'DK', 'EE', 'ES', 'FI', 'FR', 'GB', 'GR', 'HR',
+    'HU', 'IE', 'IS', 'IT', 'LI', 'LT', 'LU', 'LV', 'MC', 'MD', 'ME', 'MK', 'MT', 'NL', 'NO', 'PL', 'PT', 'RO', 'RS',
+    'RU', 'SE', 'SI', 'SK', 'SM', 'UA', 'VA',
+    'AE', 'BH', 'EG', 'IL', 'IQ', 'IR', 'JO', 'KW', 'LB', 'OM', 'PS', 'QA', 'SA', 'SY', 'TR', 'YE',
+    'DZ', 'AO', 'BJ', 'BW', 'BF', 'BI', 'CM', 'CV', 'CF', 'TD', 'KM', 'CG', 'CD', 'CI', 'DJ', 'GQ', 'ER', 'SZ', 'ET',
+    'GA', 'GM', 'GH', 'GN', 'GW', 'KE', 'LS', 'LR', 'LY', 'MG', 'MW', 'ML', 'MR', 'MU', 'MA', 'MZ', 'NA', 'NE', 'NG',
+    'RW', 'ST', 'SN', 'SC', 'SL', 'SO', 'ZA', 'SS', 'SD', 'TZ', 'TG', 'TN', 'UG', 'ZM', 'ZW',
+  ]),
+  NORTH_AMERICA: new Set(['US', 'CA', 'MX']),
+  LATAM: new Set(['AR', 'BO', 'BR', 'CL', 'CO', 'CR', 'CU', 'DO', 'EC', 'SV', 'GT', 'HN', 'MX', 'NI', 'PA', 'PY', 'PE', 'PR', 'UY', 'VE']),
+  AMERICAS: new Set([
+    'US', 'CA', 'MX', 'AR', 'BO', 'BR', 'CL', 'CO', 'CR', 'CU', 'DO', 'EC', 'SV', 'GT', 'HN', 'NI', 'PA', 'PY', 'PE',
+    'PR', 'UY', 'VE',
+  ]),
+});
+
+const REGION_LABELS = Object.freeze({
+  APAC: 'APAC',
+  SEA: 'Southeast Asia',
+  ANZ: 'Australia & New Zealand',
+  EUROPE: 'Europe',
+  EU: 'EU',
+  EMEA: 'EMEA',
+  NORTH_AMERICA: 'North America',
+  LATAM: 'Latin America',
+  AMERICAS: 'Americas',
+});
+
+let stateNameCountriesCache = null;
+function getStateNameCountries() {
+  if (stateNameCountriesCache) return stateNameCountriesCache;
+  const map = new Map();
+  for (const [country, states] of Object.entries(REGION_CODES)) {
+    for (const name of Object.values(states)) {
+      const key = foldForMatch(name);
+      if (!key) continue;
+      const list = map.get(key) ?? [];
+      if (!list.includes(country)) list.push(country);
+      map.set(key, list);
+    }
+  }
+  stateNameCountriesCache = map;
+  return map;
+}
+
+function foldPlain(text) {
+  return String(text ?? '')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'D')
+    .toLowerCase();
+}
+
+function stripWorkModes(text) {
+  return cleanText(
+    String(text ?? '')
+      .replace(/\b(?:fully\s+remote|remote\s+only|work\s+from\s+home|on[\s-]?site|remote|hybrid|wfh|worldwide|global|anywhere)\b/gi, ' ')
+      .replace(/\s*[-–|/:,]+\s*$/g, '')
+      .replace(/^\s*[-–|/:,]+\s*/g, ''),
+  );
+}
+
+function stateCodeCountries(token) {
+  const upper = String(token ?? '').trim().toUpperCase();
+  if (!/^[A-Z]{2,3}$/.test(upper)) return [];
+  const hits = [];
+  for (const [country, codes] of Object.entries(REGION_CODES)) {
+    if (Object.hasOwn(codes, upper)) hits.push(country);
+  }
+  return hits;
+}
+
+function resolveSinglePart(part, { allowShortCode = true } = {}) {
+  const cleaned = stripWorkModes(part);
+  if (!cleaned) return null;
+  const trimmed = cleaned.trim();
+
+  // Check explicit uppercase short codes like US, UK, VN, SG (but never bare CA)
+  if (allowShortCode && /^[A-Z]{2}$/.test(trimmed)) {
+    const code = EXPLICIT_SHORT_CODES.get(trimmed);
+    if (code) return code;
+  }
+  if (/^[A-Z]{3}$/.test(trimmed)) {
+    const code = countryCode(trimmed);
+    if (code) return code;
+  }
+
+  // Exact country / alias match (avoid matching bare "ca")
+  const folded = foldForMatch(trimmed);
+  if (!folded || WORK_MODE_TOKENS.has(folded)) return null;
+  if (folded === 'vn' && allowShortCode) return 'VN';
+  if (folded === 'hn' && /^\s*hn\s*$/i.test(trimmed)) return 'VN';
+  if (folded === 'hcm' || folded === 'tphcm' || folded === 'hcmc') return 'VN';
+  if (folded === 'ca') return null;
+
+  const byCountry = countryCode(trimmed);
+  if (byCountry) return byCountry;
+
+  const byCity = CITY_COUNTRIES.get(folded);
+  if (byCity) return byCity;
+
+  return null;
+}
+
+function resolveCommaSegment(segment) {
+  const rawParts = segment
+    .split(',')
+    .map((p) => stripWorkModes(p))
+    .filter(Boolean);
+  if (rawParts.length === 0) return [];
+  if (rawParts.length === 1) {
+    const c = resolveSinglePart(rawParts[0], { allowShortCode: true });
+    return c ? [c] : [];
+  }
+
+  const last = rawParts.at(-1).trim();
+  const lastCountry = resolveSinglePart(last, { allowShortCode: true });
+  const prev = rawParts.at(-2).trim();
+  const prevStateHits = stateCodeCountries(prev);
+  const prevStateNameHits = getStateNameCountries().get(foldForMatch(prev)) ?? [];
+
+  // City, ST, Country (e.g., "New York, NY, USA" or "London, Ontario, Canada")
+  if (lastCountry && rawParts.length >= 2) {
+    if (rawParts.length >= 3 && (prevStateHits.includes(lastCountry) || prevStateNameHits.includes(lastCountry))) {
+      return [lastCountry];
+    }
+    if (rawParts.length === 2) {
+      const firstCountry = resolveSinglePart(rawParts[0], { allowShortCode: true });
+      const firstIsExplicitCountry = Boolean(countryCode(rawParts[0]) || (/^[A-Z]{2,3}$/.test(rawParts[0]) && EXPLICIT_SHORT_CODES.has(rawParts[0])));
+      if (firstIsExplicitCountry && firstCountry && firstCountry !== lastCountry) {
+        return [firstCountry, lastCountry];
+      }
+      if (firstCountry && firstCountry !== lastCountry) {
+        // Check if rawParts[0] is a known city in a DIFFERENT country vs a shared city like London, Canada
+        const foldedFirst = foldForMatch(rawParts[0]);
+        if (foldedFirst === 'london' && lastCountry === 'CA') return ['CA'];
+        return [firstCountry, lastCountry];
+      }
+      return [lastCountry];
+    }
+    // Check if earlier parts are regions/districts of lastCountry
+    return [lastCountry];
+  }
+
+  // City, ST (e.g., "San Francisco, CA" -> US, "Toronto, ON" -> CA, "Sydney, NSW" -> AU)
+  if (/^[A-Z]{2,3}$/.test(last)) {
+    const stateHits = stateCodeCountries(last);
+    if (stateHits.length === 1) return stateHits;
+    if (stateHits.length > 1) {
+      const firstCountry = resolveSinglePart(rawParts[0], { allowShortCode: false });
+      if (firstCountry && stateHits.includes(firstCountry)) return [firstCountry];
+      return [stateHits[0]];
+    }
+  }
+
+  // City, StateName (e.g., "Austin, Texas" or "Toronto, Ontario")
+  const stateNameHits = getStateNameCountries().get(foldForMatch(last)) ?? [];
+  if (stateNameHits.length === 1 && isRegionName(last)) {
+    return stateNameHits;
+  }
+
+  // Fallback: resolve each comma part independently (e.g. "District 1, Ho Chi Minh City" or "HCMC, Singapore")
+  const out = [];
+  for (const part of rawParts) {
+    const c = resolveSinglePart(part, { allowShortCode: true });
+    if (c) out.push(c);
+    else {
+      const viaPlace = placeParts(part).country;
+      if (viaPlace) out.push(viaPlace);
+    }
+  }
+  return out;
+}
+
+function splitLocationSegments(text) {
+  const normalized = cleanText(String(text ?? ''))
+    .replace(/\(([^)]*)\)/g, ' | $1 | ')
+    .replace(/\s+(?:or|hoac|hoặc)\s+/gi, ' | ');
+  return normalized
+    .split(/\s*(?:;|\||\n|\/)\s*|\s+[-–—]\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+export function locationCountries(text) {
+  const raw = cleanText(String(text ?? ''));
+  if (!raw) return [];
+  const found = new Set();
+  for (const seg of splitLocationSegments(raw)) {
+    for (const code of resolveCommaSegment(seg)) {
+      if (code) found.add(code);
+    }
+  }
+  return [...found].sort();
+}
+
+export function detectRegions(text) {
+  const raw = cleanText(String(text ?? ''));
+  if (!raw) return [];
+  const plain = foldPlain(raw);
+  const found = new Set();
+  if (/\bapac\b|\basia[\s-]+pacific\b/.test(plain)) found.add('APAC');
+  if (/\bsoutheast\s+asia\b|\bsouth[\s-]+east\s+asia\b|\basean\b|\bremote[\s-]+sea\b|\bsea\s+only\b|\bin\s+sea\b/.test(plain)) found.add('SEA');
+  if (/\banz\b/.test(plain)) found.add('ANZ');
+  if (/\bemea\b/.test(plain)) found.add('EMEA');
+  if (/\beurope\b|\beuropean\b/.test(plain)) found.add('EUROPE');
+  if (/\beu\b/.test(plain)) found.add('EU');
+  if (/\bnorth\s+america\b|\bnamer\b/.test(plain)) found.add('NORTH_AMERICA');
+  if (/\blatam\b|\blatin\s+america\b|\bsouth\s+america\b/.test(plain)) found.add('LATAM');
+  if (/\bamericas\b/.test(plain)) found.add('AMERICAS');
+  return [...found];
+}
+
+export function parseLocation(text) {
+  const raw = cleanText(String(text ?? ''));
+  const plain = foldPlain(raw);
+  const countries = locationCountries(raw);
+  const regions = detectRegions(raw);
+  const isRemote = /\b(?:remote|wfh|work\s+from\s+home|fully\s+remote|remote\s+only|tu\s+xa)\b/.test(plain);
+  const isWorldwide = /\b(?:worldwide|global|anywhere\s+in\s+the\s+world|work\s+from\s+anywhere)\b/.test(plain)
+    || /\bremote\s*(?:[-–:/(]\s*)?anywhere\b/.test(plain);
+  const isUnspecified = !raw || (countries.length === 0 && regions.length === 0 && !isWorldwide);
+  return {
+    raw,
+    countries,
+    regions,
+    isRemote,
+    isWorldwide,
+    isUnspecified,
+  };
+}
+
+export function resolveProfileCountries(profile) {
+  const explicit = profile?.search?.firmLimits?.countries;
+  if (Array.isArray(explicit) && explicit.length > 0) {
+    const out = new Set();
+    for (const item of explicit) {
+      const parsed = parseCountryInput(item) ?? locationCountries(item)[0] ?? null;
+      if (parsed) out.add(parsed);
+    }
+    return [...out].sort();
+  }
+  const locations = Array.isArray(profile?.search?.locations) ? profile.search.locations : [];
+  const out = new Set();
+  for (const loc of locations) {
+    const name = typeof loc === 'string' ? loc : loc?.name;
+    for (const code of locationCountries(name)) out.add(code);
+  }
+  return [...out].sort();
+}
+
+const SKIP_CUE_LINE = /\b(?:equal\s+opportunity|without\s+regard\s+to|relocation\s+assistance|regardless\s+of\s+location|no\s+location\s+restriction)\b/;
+
+function resolveCuePlace(placeText) {
+  const countries = new Set(locationCountries(placeText));
+  const cleaned = cleanText(placeText);
+  if (/\b(?:u\.?\s*s\.?|united\s+states)\b/i.test(cleaned)) countries.add('US');
+  if (/\b(?:u\.?\s*k\.?|united\s+kingdom)\b/i.test(cleaned)) countries.add('GB');
+  const regions = detectRegions(cleaned);
+  return { countries: [...countries], regions };
+}
+
+export function extractDescriptionCountryCues(description) {
+  const raw = String(description ?? '');
+  if (!raw.trim()) return { restrictedCountries: [], eligibleCountries: [], restrictedRegions: [] };
+  const restrictedCountries = new Set();
+  const eligibleCountries = new Set();
+  const restrictedRegions = new Set();
+
+  const enRestrictPatterns = [
+    /\b(u\.?\s*s\.?|united\s+states|uk|united\s+kingdom|canada|eu|europe|emea|apac|sea|southeast\s+asia|latam|north\s+america|australia|singapore|vietnam|viet\s+nam)\s+only\b/gi,
+    /\b(?:must\s+(?:reside|live|be\s+(?:located|based))|residents?\s+of|authori[sz]ed\s+to\s+work\s+in|eligible\s+to\s+work\s+in|only\s+hiring\s+in|hiring\s+only\s+in|remote\s+(?:within|in))\s+(?:the\s+)?([a-z0-9\s,&/-]{2,60}?)(?:\s+only)?(?=[.;,\n()]|$)/gi,
+  ];
+  const viRestrictPatterns = [
+    /\bchi\s+tuyen\s+(?:ung\s+vien\s+)?tai\s+([a-z0-9\s,&/-]{2,60}?)(?=[.;,\n()]|$)/gi,
+    /\bbat\s+buoc\s+(?:sinh\s+song|cu\s+tru|lam\s+viec(?:\s+truc\s+tiep)?|o)\s+tai\s+([a-z0-9\s,&/-]{2,60}?)(?=[.;,\n()]|$)/gi,
+    /\bphai\s+(?:sinh\s+song|cu\s+tru|o|co\s+mat|lam\s+viec)\s+tai\s+([a-z0-9\s,&/-]{2,60}?)(?=[.;,\n()]|$)/gi,
+    /\bchi\s+danh\s+cho\s+(?:ung\s+vien\s+)?tai\s+([a-z0-9\s,&/-]{2,60}?)(?=[.;,\n()]|$)/gi,
+  ];
+  const positivePatterns = [
+    /\b(?:open\s+to\s+candidates\s+in|hiring\s+in|remote\s+from)\s+(?:the\s+)?([a-z0-9\s,&/-]{2,60}?)(?=[.;,\n()]|$)/gi,
+    /\b(?:tuyen\s+dung\s+tai|lam\s+viec\s+tai|ung\s+vien\s+tai)\s+([a-z0-9\s,&/-]{2,60}?)(?=[.;,\n()]|$)/gi,
+  ];
+
+  for (const line of raw.split(/\r?\n|[.!?]+/)) {
+    const plain = foldPlain(cleanText(line));
+    if (!plain || SKIP_CUE_LINE.test(plain)) continue;
+    for (const pat of enRestrictPatterns) {
+      pat.lastIndex = 0;
+      for (const m of plain.matchAll(pat)) {
+        const place = m[1];
+        const { countries, regions } = resolveCuePlace(place);
+        for (const c of countries) restrictedCountries.add(c);
+        for (const r of regions) restrictedRegions.add(r);
+      }
+    }
+    for (const pat of viRestrictPatterns) {
+      pat.lastIndex = 0;
+      for (const m of plain.matchAll(pat)) {
+        const { countries, regions } = resolveCuePlace(m[1]);
+        for (const c of countries) restrictedCountries.add(c);
+        for (const r of regions) restrictedRegions.add(r);
+      }
+    }
+    for (const pat of positivePatterns) {
+      pat.lastIndex = 0;
+      for (const m of plain.matchAll(pat)) {
+        const { countries } = resolveCuePlace(m[1]);
+        for (const c of countries) eligibleCountries.add(c);
+      }
+    }
+  }
+
+  return {
+    restrictedCountries: [...restrictedCountries].sort(),
+    eligibleCountries: [...eligibleCountries].sort(),
+    restrictedRegions: [...restrictedRegions].sort(),
+  };
+}
+
+function formatCountries(codes) {
+  return codes.map((code) => countryName(code) || code).join(', ');
+}
+
+function regionExcludesAll(regionId, allowedCountries) {
+  const members = REGION_MEMBERS[regionId];
+  if (!members) return false;
+  return allowedCountries.every((c) => !members.has(c));
+}
+
+function regionIncludesAny(regionId, allowedCountries) {
+  const members = REGION_MEMBERS[regionId];
+  if (!members) return false;
+  return allowedCountries.some((c) => members.has(c));
+}
+
+export function evaluateCountryEligibility({ location, description = null, allowedCountries = [] }) {
+  const allowed = [...new Set(allowedCountries)].sort();
+  const allowedSet = new Set(allowed);
+  const parsed = parseLocation(location);
+  const descCues = extractDescriptionCountryCues(description);
+  const allowedNames = formatCountries(allowed);
+
+  const base = {
+    observedCountries: parsed.countries,
+    observedRegions: parsed.regions,
+    restrictedCountries: descCues.restrictedCountries,
+    isRemoteOnly: parsed.isRemote && parsed.countries.length === 0 && parsed.regions.length === 0 && !parsed.isWorldwide,
+    isWorldwide: parsed.isWorldwide,
+    assumptions: [],
+  };
+
+  if (allowed.length === 0) {
+    return {
+      status: 'unknown',
+      ...base,
+      reason: 'No target countries could be resolved from the search profile.',
+    };
+  }
+
+  // Description restriction cues override even "Remote" or "Worldwide"
+  if (descCues.restrictedCountries.length > 0) {
+    const anyRestrictedAllowed = descCues.restrictedCountries.some((c) => allowedSet.has(c));
+    if (!anyRestrictedAllowed) {
+      return {
+        status: 'fail',
+        ...base,
+        reason: `Job description restricts eligibility to ${formatCountries(descCues.restrictedCountries)}, which excludes ${allowedNames}.`,
+      };
+    }
+    if (parsed.countries.length > 0 && !parsed.countries.some((c) => allowedSet.has(c))) {
+      return {
+        status: 'fail',
+        ...base,
+        reason: `Job location is ${formatCountries(parsed.countries)}, which is outside your firm country limit (${allowedNames}).`,
+      };
+    }
+    return { status: 'pass', ...base, reason: null };
+  }
+
+  if (parsed.countries.length > 0) {
+    const anyAllowed = parsed.countries.some((c) => allowedSet.has(c));
+    if (!anyAllowed) {
+      return {
+        status: 'fail',
+        ...base,
+        reason: `Job location is ${formatCountries(parsed.countries)}, which is outside your firm country limit (${allowedNames}).`,
+      };
+    }
+    const excludedRegion = descCues.restrictedRegions.find((r) => regionExcludesAll(r, allowed));
+    if (excludedRegion) {
+      return {
+        status: 'fail',
+        ...base,
+        reason: `Job description restricts eligibility to ${REGION_LABELS[excludedRegion] ?? excludedRegion}, which excludes ${allowedNames}.`,
+      };
+    }
+    return { status: 'pass', ...base, reason: null };
+  }
+
+  // No explicit countries in job.location
+  const allRegions = [...new Set([...parsed.regions, ...descCues.restrictedRegions])];
+  if (allRegions.length > 0) {
+    const excluding = allRegions.find((r) => regionExcludesAll(r, allowed));
+    const including = allRegions.find((r) => regionIncludesAny(r, allowed));
+    if (excluding && !including) {
+      return {
+        status: 'fail',
+        ...base,
+        reason: `Job location is ${REGION_LABELS[excluding] ?? excluding}, which excludes ${allowedNames}.`,
+      };
+    }
+    if (including) {
+      return {
+        status: 'unknown',
+        ...base,
+        reason: `Job lists regional location ${REGION_LABELS[including] ?? including}, which may still restrict specific countries and needs review for ${allowedNames}.`,
+      };
+    }
+  }
+
+  if (descCues.eligibleCountries.some((c) => allowedSet.has(c))) {
+    return { status: 'pass', ...base, reason: null };
+  }
+
+  if (parsed.isWorldwide) {
+    return {
+      status: 'pass',
+      ...base,
+      assumptions: ['Job states worldwide/anywhere remote eligibility; verify local payroll or contractor eligibility if needed.'],
+      reason: null,
+    };
+  }
+
+  if (parsed.isRemote) {
+    return {
+      status: 'unknown',
+      ...base,
+      reason: `"Remote" alone does not prove the job is open in ${allowedNames}.`,
+    };
+  }
+
+  return {
+    status: 'unknown',
+    ...base,
+    reason: parsed.raw
+      ? `Could not determine country from job location "${parsed.raw}" for firm country limit (${allowedNames}).`
+      : `Job has no location listed to verify firm country limit (${allowedNames}).`,
+  };
+}
+
+export function locationMatchesProfile(jobLocation, profile, { description = null } = {}) {
+  const allowedCountries = resolveProfileCountries(profile);
+  if (allowedCountries.length === 0) {
+    return { matched: true, status: 'pass', reason: null };
+  }
+  const result = evaluateCountryEligibility({ location: jobLocation, description, allowedCountries });
+  const strict = profile?.search?.firmLimits?.country === true;
+  return {
+    matched: strict ? result.status === 'pass' : result.status !== 'fail',
+    status: result.status,
+    reason: result.reason,
+  };
+}
