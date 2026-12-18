@@ -320,15 +320,16 @@ function readPages(input, targets) {
   return reads;
 }
 
-function readTargets({ summary, found, selected, targets, reads }) {
+function readTargets({ summary, found, selected, targets, reads, blocklist = [], timeZone = 'UTC' }) {
   const entries = new Map();
   const gates = new Map();
   const finished = new Set();
+  const profileById = new Map(selected.map((profile) => [profile.id, profile]));
   for (const target of targets) {
     const key = JSON.stringify([target.profileId, target.location]);
     if (finished.has(key)) continue;
     if (!entries.has(target.profileId)) {
-      const entry = newProfileEntry(selected.find((profile) => profile.id === target.profileId));
+      const entry = newProfileEntry(profileById.get(target.profileId));
       entries.set(target.profileId, entry);
       gates.set(target.profileId, locationGate(entry));
       summary.profiles.push(entry);
@@ -350,7 +351,19 @@ function readTargets({ summary, found, selected, targets, reads }) {
     const jobsPage = onJobsPage(read.url);
     const parsed = jobsPage ? cardsFromRead(read) : { cards: [], incomplete: [], emptyMarker: false, locationFilter: null };
     const page = jobsPage ? { emptyMarker: parsed.emptyMarker, locationFilter: parsed.locationFilter } : null;
-    const done = recordPage({ search, location: target.location, profileId: target.profileId, parsed, page, found, finalUrl: read.url });
+    const done = recordPage({
+      search,
+      location: target.location,
+      profileId: target.profileId,
+      profile: profileById.get(target.profileId) ?? null,
+      parsed,
+      page,
+      found,
+      finalUrl: read.url,
+      blocklist,
+      now: summary.startedAt,
+      timeZone,
+    });
     gate.record(target.location, search);
     if (done) finished.add(key);
   }
@@ -375,7 +388,7 @@ export async function ingestChromeRun({ home, profileIds = [], pages = 1, input,
       read: async (found) => {
         const sessionCheck = checkChromeSession(session);
         if (sessionCheck.state !== 'ok') return stopRun(summary, sessionCheck, null, FEED_URL);
-        return readTargets({ summary, found, selected, targets: plan.targets, reads });
+        return readTargets({ summary, found, selected, targets: plan.targets, reads, blocklist: config.companyBlocklist, timeZone });
       },
     };
     const sources = [linkedin, ...boardSources({ boards: listBoards(config), profiles: selected, summary, fetchImpl, sleep })];

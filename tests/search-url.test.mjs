@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { buildSearchUrl, buildSearchUrls, droppedFilters, keywordQuery, parseSearchUrl } from '../scripts/lib/search-url.mjs';
+import { FILTER_KEYS, buildSearchUrl, buildSearchUrls, droppedFilters, formatFilterCheck, inspectSearchFilters, keywordQuery, parseSearchUrl } from '../scripts/lib/search-url.mjs';
 import { UserError } from '../scripts/lib/store.mjs';
 
 test('buildSearchUrls expands locations and pages in order with expected parameters', () => {
@@ -188,4 +188,70 @@ test('droppedFilters names each requested work type or seniority filter the fina
   assert.deepEqual(droppedFilters(asked, 'https://www.linkedin.com/jobs/search-results/?f_WT=3%2C2&f_E=4'), []);
   assert.deepEqual(droppedFilters('https://www.linkedin.com/jobs/search/?keywords=a', 'https://www.linkedin.com/jobs/search-results/'), []);
   assert.deepEqual(droppedFilters(asked, null), []);
+});
+
+test('inspectSearchFilters checks all 4 filters for kept, dropped, unknown and not-requested states', () => {
+  const askedAll = 'https://www.linkedin.com/jobs/search/?keywords=%22Flutter%22&location=Singapore&f_TPR=r604800&f_WT=2&f_E=4&f_AL=true&sortBy=DD';
+  const kept = inspectSearchFilters(
+    askedAll,
+    'https://www.linkedin.com/jobs/search-results/?keywords=%22Flutter%22&f_TPR=r604800&f_WT=3%2C2&f_E=4%2C5&f_AL=TRUE',
+  );
+  assert.deepEqual(Object.keys(kept), FILTER_KEYS);
+  assert.deepEqual(kept, {
+    workType: { param: 'f_WT', requested: ['remote'], observed: ['hybrid', 'remote'], status: 'kept' },
+    seniority: { param: 'f_E', requested: ['mid-senior'], observed: ['mid-senior', 'director'], status: 'kept' },
+    postedWithin: { param: 'f_TPR', requested: 'week', observed: 'week', status: 'kept' },
+    easyApply: { param: 'f_AL', requested: true, observed: true, status: 'kept' },
+  });
+  assert.deepEqual(droppedFilters(askedAll, 'https://www.linkedin.com/jobs/search-results/?f_TPR=r604800&f_WT=2&f_E=4&f_AL=true'), []);
+
+  const omitted = inspectSearchFilters(askedAll, 'https://www.linkedin.com/jobs/search-results/?keywords=%22Flutter%22');
+  assert.deepEqual(omitted.postedWithin, { param: 'f_TPR', requested: 'week', observed: null, status: 'dropped' });
+  assert.deepEqual(omitted.easyApply, { param: 'f_AL', requested: true, observed: null, status: 'dropped' });
+  assert.deepEqual(droppedFilters(askedAll, 'https://www.linkedin.com/jobs/search-results/?keywords=%22Flutter%22'), [
+    'workType',
+    'seniority',
+    'postedWithin',
+    'easyApply',
+  ]);
+
+  const changed = inspectSearchFilters(
+    askedAll,
+    'https://www.linkedin.com/jobs/search-results/?f_WT=2&f_E=4&f_TPR=r2592000&f_AL=false',
+  );
+  assert.deepEqual(changed.postedWithin, { param: 'f_TPR', requested: 'week', observed: 'month', status: 'dropped' });
+  assert.deepEqual(changed.easyApply, { param: 'f_AL', requested: true, observed: false, status: 'dropped' });
+  assert.deepEqual(droppedFilters(askedAll, 'https://www.linkedin.com/jobs/search-results/?f_WT=2&f_E=4&f_TPR=r86400&f_AL=false'), [
+    'postedWithin',
+    'easyApply',
+  ]);
+
+  const unparseable = inspectSearchFilters(
+    askedAll,
+    'https://www.linkedin.com/jobs/search-results/?f_WT=2&f_E=4&f_TPR=bogus&f_AL=maybe',
+  );
+  assert.deepEqual(unparseable.postedWithin, { param: 'f_TPR', requested: 'week', observed: null, status: 'unknown' });
+  assert.deepEqual(unparseable.easyApply, { param: 'f_AL', requested: true, observed: null, status: 'unknown' });
+  assert.deepEqual(droppedFilters(askedAll, 'https://www.linkedin.com/jobs/search-results/?f_WT=2&f_E=4&f_TPR=bogus&f_AL=maybe'), []);
+
+  for (const badFinal of [null, 'https://www.linkedin.com/feed/']) {
+    const unknown = inspectSearchFilters(askedAll, badFinal);
+    for (const key of FILTER_KEYS) {
+      assert.equal(unknown[key].status, 'unknown', `${badFinal} ${key}`);
+      assert.equal(unknown[key].observed, null, `${badFinal} ${key}`);
+    }
+    assert.deepEqual(droppedFilters(askedAll, badFinal), []);
+  }
+
+  const minimal = 'https://www.linkedin.com/jobs/search/?keywords=%22Flutter%22&f_TPR=r604800';
+  const notRequested = inspectSearchFilters(minimal, 'https://www.linkedin.com/jobs/search-results/?f_TPR=r604800&f_WT=2&f_AL=false');
+  assert.deepEqual(notRequested.workType, { param: 'f_WT', requested: null, observed: ['remote'], status: 'not-requested' });
+  assert.deepEqual(notRequested.seniority, { param: 'f_E', requested: null, observed: null, status: 'not-requested' });
+  assert.deepEqual(notRequested.easyApply, { param: 'f_AL', requested: null, observed: false, status: 'not-requested' });
+
+  assert.equal(formatFilterCheck('postedWithin', kept.postedWithin), 'posting date: requested week, observed week');
+  assert.equal(formatFilterCheck('easyApply', omitted.easyApply), 'Easy Apply: requested true, observed none');
+  assert.equal(formatFilterCheck('postedWithin', changed.postedWithin), 'posting date: requested week, observed month');
+  assert.equal(formatFilterCheck('easyApply', changed.easyApply), 'Easy Apply: requested true, observed false');
+  assert.equal(formatFilterCheck('postedWithin', unparseable.postedWithin), 'posting date: requested week, observed unknown');
 });
