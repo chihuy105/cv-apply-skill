@@ -18,6 +18,7 @@ import {
   readEntryOwner,
 } from './browser-apply.mjs';
 import { readApprovedInboxEntry } from './inbox.mjs';
+import { computeTopSuggestion, evaluateJobFeedback, loadEffectiveFeedback } from './rejection-learning.mjs';
 import { UserError, assertNoApplyLock, readDocument, readOptionalDocument, updateDocument, withLock, writeDocument } from './store.mjs';
 
 export const APPLICATION_STATUSES = ['applied', 'interviewing', 'offer', 'rejected', 'withdrawn'];
@@ -231,7 +232,7 @@ function companyMatches(company, query) {
   return normalizeText(company).includes(normalizedQuery);
 }
 
-export function listJobs(home, { statuses = [], company = null, limit = null } = {}) {
+export function listJobs(home, { statuses = [], company = null, limit = null, ranked = false } = {}) {
   const statusSet = parseStatusFilters(statuses, JOB_STATUSES, 'status');
   const companyQuery = cleanLine(company, 'company', MAX_COMPANY, false);
   const parsedLimit = parseLimit(limit);
@@ -243,17 +244,56 @@ export function listJobs(home, { statuses = [], company = null, limit = null } =
     if (companyQuery && !companyMatches(job.company, companyQuery)) return false;
     return true;
   });
-  jobs.sort((a, b) => {
+  const { feedbackDoc, rejections } = loadEffectiveFeedback(home, { jobsDoc: doc });
+  const feedbackByJobId = new Map();
+  const feedbackFor = (job) => {
+    if (rejections.length === 0) return { learnedPenalty: 0, learnedNote: null };
+    const status = job.status ?? 'new';
+    if (status !== 'new' && status !== 'potential') return { learnedPenalty: 0, learnedNote: null };
+    if (!feedbackByJobId.has(job.id)) {
+      feedbackByJobId.set(job.id, evaluateJobFeedback(home, job, { rejections }));
+    }
+    return feedbackByJobId.get(job.id);
+  };
+  const baseCompare = (a, b) => {
     const seenCmp = String(b.lastSeenAt ?? '').localeCompare(String(a.lastSeenAt ?? ''));
     if (seenCmp !== 0) return seenCmp;
     const firstCmp = String(b.firstSeenAt ?? '').localeCompare(String(a.firstSeenAt ?? ''));
     if (firstCmp !== 0) return firstCmp;
     return String(a.id ?? '').localeCompare(String(b.id ?? ''));
-  });
+  };
+  if (ranked === true) {
+    jobs.sort((a, b) => {
+      const penCmp = feedbackFor(a).learnedPenalty - feedbackFor(b).learnedPenalty;
+      if (penCmp !== 0) return penCmp;
+      return baseCompare(a, b);
+    });
+  } else {
+    jobs.sort(baseCompare);
+  }
   const total = jobs.length;
   const selected = parsedLimit === null ? jobs : jobs.slice(0, parsedLimit);
   const profilesDoc = readOptionalDocument(home, 'profiles') ?? { profiles: [] };
-  return { total, jobs: selected.map((job) => summarizeJob(job, { home, profilesDoc })) };
+  const summarized = selected.map((job) => {
+    const summary = summarizeJob(job, { home, profilesDoc });
+    const fb = feedbackFor(job);
+    if (fb.learnedPenalty > 0) {
+      summary.learnedPenalty = fb.learnedPenalty;
+      summary.learnedNote = fb.learnedNote;
+    }
+    return summary;
+  });
+  if (ranked === true) {
+    const config = readOptionalDocument(home, 'config');
+    const suggestion = computeTopSuggestion({
+      rejections,
+      config,
+      profilesDoc,
+      dismissedSuggestions: feedbackDoc.dismissedSuggestions,
+    });
+    return { total, jobs: summarized, ...(suggestion ? { suggestion } : {}) };
+  }
+  return { total, jobs: summarized };
 }
 
 function cleanJobIdList(jobIds, label) {
@@ -350,6 +390,7 @@ export function selectJobsInDocs(home, { profilesDoc, jobsDoc }, jobIds, profile
   for (const job of resolved) {
     job.status = 'potential';
     job.selectedProfileId = profile.id;
+    job.selectedBy = unattended === true ? 'autopilot' : 'manual';
   }
 
   writeDocument(home, 'jobs', jobsDoc);
@@ -419,6 +460,7 @@ export function unselectJobs(home, jobIds) {
     for (const job of resolved) {
       if (job.status === 'potential') job.status = 'new';
       job.selectedProfileId = null;
+      delete job.selectedBy;
     }
 
     writeDocument(home, 'jobs', jobsDoc);
