@@ -520,10 +520,11 @@ export function recordLinkedInPageLoads(limits, count, now = new Date().toISOStr
   return linkedinPageBudgetStatus({ linkedin }, now);
 }
 
-export function checkLinkedInAccessGate(limits, { now = new Date().toISOString(), timeZone = systemTimeZone(), kind = 'discover' } = {}) {
+export function checkLinkedInAccessGate(limits, { now = new Date().toISOString(), timeZone = systemTimeZone(), kind = 'discover', minPages = 1 } = {}) {
   const rest = linkedinRestStatus(limits, now, timeZone);
   const discoveryGap = linkedinDiscoveryGapStatus(limits, now, timeZone);
   const pageLoads = linkedinPageBudgetStatus(limits, now, timeZone);
+  const needed = Number.isSafeInteger(minPages) && minPages > 0 ? minPages : 1;
   if (rest.active) {
     const why = rest.kind === CASE_REFUSED ? 'LinkedIn asked cv-apply to stop' : 'the current network could not reach LinkedIn';
     return {
@@ -551,14 +552,17 @@ export function checkLinkedInAccessGate(limits, { now = new Date().toISOString()
       pageLoads,
     };
   }
-  if (kind !== 'apply-send' && !pageLoads.ok) {
+  if (kind !== 'apply-send' && pageLoads.remaining < needed) {
+    const reason = pageLoads.remaining === 0
+      ? `Today's cautious limit of ${pageLoads.limit} LinkedIn page loads is used up until ${pageLoads.resetsAtLocal.local} (${pageLoads.resetsAtLocal.timeZone}, ${pageLoads.resetsAt}). ${CAUTIOUS_LIMIT_NOTE}`
+      : `Only ${pageLoads.remaining} of today's cautious limit of ${pageLoads.limit} LinkedIn page loads remain until ${pageLoads.resetsAtLocal.local} (${pageLoads.resetsAtLocal.timeZone}, ${pageLoads.resetsAt}), and this LinkedIn action needs at least ${needed}. ${CAUTIOUS_LIMIT_NOTE}`;
     return {
       ok: false,
       code: 'daily-page-limit',
       case: null,
       until: pageLoads.resetsAt,
       untilLocal: pageLoads.resetsAtLocal,
-      reason: `Today's cautious limit of ${pageLoads.limit} LinkedIn page loads is used up until ${pageLoads.resetsAtLocal.local} (${pageLoads.resetsAtLocal.timeZone}, ${pageLoads.resetsAt}). ${CAUTIOUS_LIMIT_NOTE}`,
+      reason,
       rest,
       discoveryGap,
       pageLoads,

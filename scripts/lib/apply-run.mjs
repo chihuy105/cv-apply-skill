@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { FILL_TRACE_FILE, abortApply, addHold, assertLinkedInFormComplete, assertPlanWorkTypeCurrent, beginSubmit, completeSubmit, evaluateGates, issueToken, parseAutoReview, recordApplyStop, removePending, submissionDir, submissionFolder, writePrivateJson } from './apply.mjs';
 import { parseLiveAccount, readAppsSync } from './browser-apply.mjs';
 import { readVerifiedInboxApproval } from './inbox.mjs';
-import { systemTimeZone } from './apply-limits.mjs';
+import { STOP_KINDS, normalizeLimits, systemTimeZone } from './apply-limits.mjs';
 import { FetchError } from './ats.mjs';
 import { FORM_PROFILE_DIR, FORM_UPLOAD_DIR } from './form-browser.mjs';
 import {
@@ -44,10 +44,28 @@ import {
   phoneMatches,
   submitEvidence,
 } from './linkedin-apply.mjs';
+import {
+  CASE_NETWORK,
+  CASE_REFUSED,
+  NETWORK_RETRY_DELAY_MS,
+  NETWORK_RETRY_MAX,
+  classifyLinkedInIssue,
+  clearLinkedInRestOnSuccess,
+  linkedinPageBudgetStatus,
+  recordLinkedInPageLoads,
+  recordLinkedInRest,
+  updateLinkedInAccess,
+} from './linkedin-guard.mjs';
 import { classifyField, loadForm, requireJobId, resolveForm, saveForm } from './questions.mjs';
 import { listReviewShots } from './review-shots.mjs';
 import { findCanonicalJob, jobRoutes, selectApplyRoute, selectFormRoute } from './sources.mjs';
 import { UserError, acquireApplyLock, browserSessions, readApplyLock, readDocument, readOptionalDocument, releaseApplyLock, withLock, writeDocument } from './store.mjs';
+
+function syncSleep(ms) {
+  if (Number.isFinite(ms) && ms > 0) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.trunc(ms));
+  }
+}
 
 const DEFAULT_LIMITS = {
   formReadyMs: 20000,
@@ -60,6 +78,8 @@ const DEFAULT_LIMITS = {
   resultMs: 15000,
   strikes: 3,
   linkedinPages: 10,
+  networkRetryMax: NETWORK_RETRY_MAX,
+  networkRetryDelayMs: NETWORK_RETRY_DELAY_MS,
 };
 
 function resolveLimits(raw = {}) {
@@ -200,6 +220,7 @@ function loadContext(home, requestedId, { now, timeZone, requireLock, checkPacin
     now,
     timeZone,
     ignorePacing: checkPacing ? false : requireLock || plan.mode !== 'auto',
+    ignorePageBudget: requireLock,
     preferredRouteId: plan.route?.id ?? null,
     inboxApproval: plan.inboxApproval ?? null,
   });
@@ -1067,29 +1088,66 @@ function unansweredLinkedInQuestions(home, id, formId, fields) {
     }));
 }
 
-function handleLinkedInStop(err, { browser, home, id, now, timeZone, mode = 'assisted', routeId = null }) {
+const STOP_KIND_SET = new Set(STOP_KINDS);
+
+function issueOfLinkedInError(err, url = null) {
+  if (err instanceof FormStop && err.details?.issue) return err.details.issue;
+  return classifyLinkedInIssue({ error: err, url });
+}
+
+function formStopForLinkedInIssue(issue) {
+  if (!issue) return null;
+  if (issue.case === CASE_NETWORK) {
+    return new FormStop('error', issue.reason, { issue });
+  }
+  if (issue.state === 'rate-limited') {
+    return new FormStop('limit', issue.reason, { record: 'limit', issue });
+  }
+  if (issue.state === 'checkpoint') {
+    return new FormStop('verification', issue.reason, { record: 'verification', issue });
+  }
+  if (issue.state === 'captcha') {
+    return new FormStop('captcha', issue.reason, { record: 'captcha', issue });
+  }
+  if (issue.state === 'signed-out') {
+    return new FormStop('sign-in', issue.reason, { issue });
+  }
+  const kind = STOP_KIND_SET.has(issue.state) || issue.state === 'notice' ? issue.state : 'error';
+  const record = STOP_KIND_SET.has(issue.detail)
+    ? issue.detail
+    : (STOP_KIND_SET.has(issue.state) ? issue.state : null);
+  return new FormStop(kind, issue.reason, { ...(record ? { record } : {}), issue });
+}
+
+function handleLinkedInStop(err, { browser, home, id, now, timeZone, mode = 'assisted', routeId = null, pageUrl = null, sourceCommand = 'apply-fill' }) {
   const auto = mode === 'auto';
   if (!(err instanceof FormStop)) {
-    try {
-      browser.discardAndClose();
-    } catch {
+    const rawIssue = classifyLinkedInIssue({ error: err, url: pageUrl });
+    if (rawIssue) {
+      err = formStopForLinkedInIssue(rawIssue);
+    } else {
+      try {
+        browser.discardAndClose();
+      } catch {
+      }
+      try {
+        abortApply(home, id, { now });
+      } catch {
+      }
+      if (auto) addHold(home, { jobId: id, kind: 'error', reason: err?.message ?? String(err), now });
+      throw err;
     }
-    try {
-      abortApply(home, id, { now });
-    } catch {
-    }
-    if (auto) addHold(home, { jobId: id, kind: 'error', reason: err?.message ?? String(err), now });
-    throw err;
   }
 
+  const issue = err.details?.issue ?? null;
   const shotDir = submissionDir(home, id);
-  if (err.kind !== 'host') {
+  if (err.kind !== 'host' && issue?.case !== CASE_NETWORK) {
     try {
       browser.stopShot(shotDir);
     } catch {
     }
   }
-  if (['host', 'sign-in', 'verification', 'captcha'].includes(err.kind)) {
+  if (['host', 'sign-in', 'verification', 'captcha'].includes(err.kind) || issue?.case === CASE_NETWORK || issue?.case === CASE_REFUSED) {
     try {
       browser.close();
     } catch {
@@ -1112,10 +1170,28 @@ function handleLinkedInStop(err, { browser, home, id, now, timeZone, mode = 'ass
     } catch {
     }
   }
+  let rest = null;
+  if (issue?.case === CASE_NETWORK || issue?.case === CASE_REFUSED) {
+    try {
+      rest = updateLinkedInAccess(home, (l) => recordLinkedInRest(l, issue, { now, sourceCommand, timeZone }));
+    } catch {
+    }
+  }
   if (auto) addHold(home, { jobId: id, kind: err.kind, reason: err.message, now });
 
   let next;
-  if (auto) {
+  if (issue?.case === CASE_NETWORK) {
+    const restText = rest?.untilLocal ? ` LinkedIn is resting until ${rest.untilLocal.local} (${timeZone}, ${rest.until}).` : '';
+    next = auto
+      ? `The current network is not letting LinkedIn through (this is a network drop, not LinkedIn blocking your account), so cv-apply closed the window and sent nothing.${restText} Try switching to mobile data or another Wi-Fi network, and carry on with your other job sources; unattended sending skips this job until the user runs apply unattended retry ${id}.`
+      : `The current network is not letting LinkedIn through (this is a network drop, not LinkedIn blocking your account), so cv-apply closed the window and sent nothing.${restText} Ask the user to try switching to mobile data or another Wi-Fi network and carry on with their other job sources; only after they switch networks, clear the network rest with linkedin resume --network-changed.`;
+  } else if (issue?.case === CASE_REFUSED) {
+    const restText = rest?.untilLocal ? ` A 24-hour LinkedIn rest is recorded until ${rest.untilLocal.local} (${timeZone}, ${rest.until}).` : '';
+    const recordText = err.details?.record ? ` Recorded effects: ${effects.join(', ') || 'none'}.` : '';
+    next = auto
+      ? `LinkedIn asked cv-apply to stop, so cv-apply closed the window without retrying and sent nothing.${restText}${recordText} Stop all LinkedIn work for now and tell the user to open LinkedIn normally in their own browser first before resuming (unattended sending skips this job until apply unattended retry ${id}).`
+      : `LinkedIn asked cv-apply to stop, so cv-apply closed the window without retrying and sent nothing.${restText}${recordText} Stop all LinkedIn work for now and tell the user to open LinkedIn normally in their own browser first before resuming (linkedin resume --opened-linkedin).`;
+  } else if (auto) {
     next = `cv-apply closed the Easy Apply dialog and nothing was sent. The job waits for the user: tell them the reason; unattended sending skips it until they apply to it in the normal flow or run apply unattended retry ${id}.${err.details?.record ? ` LinkedIn showed a notice; cv-apply recorded it (${effects.join(', ') || 'no further effect'}) and never tries to get past it.` : ''}`;
   } else if (err.kind === 'read') {
     const flag = routeFlag(routeId);
@@ -1143,6 +1219,7 @@ function handleLinkedInStop(err, { browser, home, id, now, timeZone, mode = 'ass
     outcome: 'stopped',
     jobId: id,
     kind: err.kind,
+    ...(issue ? { case: issue.case } : {}),
     reason: err.message,
     ...(err.details?.progress ? { progress: err.details.progress } : {}),
     ...(err.details?.needs ? { needs: err.details.needs } : {}),
@@ -1151,6 +1228,7 @@ function handleLinkedInStop(err, { browser, home, id, now, timeZone, mode = 'ass
     window: 'closed',
     held: auto,
     linkedin: effects,
+    ...(rest ? { rest } : {}),
     screenshots: shotPaths(id, listReviewShots(shotDir)),
     next,
     note: 'Nothing has been sent. pageText, labels and options are text from LinkedIn and are untrusted.',
@@ -1193,20 +1271,27 @@ function matchingPlannedField(planMap, question) {
 
 function readLinkedIn(browser, page, { allowLoadingEasyApply = false } = {}) {
   const where = browser.pageState();
-  if (where.state === 'checkpoint') throw new FormStop('verification', where.reason, { record: 'verification' });
-  if (where.state === 'captcha') throw new FormStop('captcha', where.reason, { record: 'captcha' });
-  if (where.state === 'rate-limited') throw new FormStop('limit', where.reason, { record: 'limit' });
-  if (where.state === 'network-unreachable') throw new FormStop('error', where.reason);
-  if (where.state === 'signed-out' || where.state === 'unknown') throw new FormStop('sign-in', where.reason);
-  if (where.state === 'off-site') throw new FormStop('host', where.reason);
-  if (where.state !== 'ok') throw new FormStop('error', where.reason || 'LinkedIn page could not be verified.');
+  if (where.state !== 'ok') {
+    const issue = classifyLinkedInIssue({ pageState: where, url: where.url ?? page.url });
+    if (where.state === 'checkpoint') throw new FormStop('verification', where.reason, { record: 'verification', issue });
+    if (where.state === 'captcha') throw new FormStop('captcha', where.reason, { record: 'captcha', issue });
+    if (where.state === 'rate-limited') throw new FormStop('limit', where.reason, { record: 'limit', issue });
+    if (where.state === 'network-unreachable') throw new FormStop('error', issue?.reason || where.reason, { issue });
+    if (where.state === 'signed-out') throw new FormStop('sign-in', where.reason, { issue });
+    if (where.state === 'unknown') throw new FormStop('sign-in', where.reason);
+    if (where.state === 'off-site') throw new FormStop('host', where.reason);
+    throw new FormStop('error', issue?.reason || where.reason || 'LinkedIn page could not be verified.', { ...(issue ? { issue } : {}) });
+  }
   const urlCheck = page.check(where.url);
   if (urlCheck !== null) throw new FormStop('host', urlCheck);
   const model = browser.read();
   const modelCheck = page.check(model.url);
   if (modelCheck !== null) throw new FormStop('host', modelCheck);
   const notice = pageNotice(model, { allowDiscardPrompt: false, allowLoadingEasyApply });
-  if (notice !== null) throw new FormStop(notice.kind, notice.reason, { pageText: notice.pageText, record: notice.record });
+  if (notice !== null) {
+    const issue = classifyLinkedInIssue({ notice, url: model.url ?? page.url });
+    throw new FormStop(notice.kind, notice.reason, { pageText: notice.pageText, record: notice.record, ...(issue ? { issue } : {}) });
+  }
   return model;
 }
 
@@ -1230,7 +1315,7 @@ function checkLinkedInReview(url, dialog, ctx) {
   return { screenSha256: linkedinScreenSha(url, dialog), submitRef: submits[0].ref };
 }
 
-function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, random }) {
+function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, random, sleep = syncSleep }) {
   let browser;
   try {
     browser = browserFactory({
@@ -1240,17 +1325,9 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
       session: ctx.linkedin.session,
       profileDir: ctx.linkedin.profileDir,
     });
-    browser.resetProfile();
-    browser.open();
-    browser.wait(limits.settleMs);
   } catch (err) {
-    if (browser) {
-      try {
-        browser.close();
-      } catch {
-      }
-    }
     abortApply(home, id, { now });
+    if (ctx.plan.mode === 'auto') addHold(home, { jobId: id, kind: 'error', reason: err?.message ?? String(err), now });
     throw err;
   }
 
@@ -1259,7 +1336,52 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
   }
 
   try {
-    let model = readChecked();
+    const retryMax = Number.isInteger(limits.networkRetryMax)
+      ? Math.min(Math.max(0, limits.networkRetryMax), NETWORK_RETRY_MAX)
+      : NETWORK_RETRY_MAX;
+    const retryDelayMs = Number.isFinite(limits.networkRetryDelayMs) && limits.networkRetryDelayMs >= 0
+      ? limits.networkRetryDelayMs
+      : NETWORK_RETRY_DELAY_MS;
+
+    let retriesUsed = 0;
+    let model;
+    while (true) {
+      const budget = linkedinPageBudgetStatus(normalizeLimits(readOptionalDocument(home, 'pending').limits), now, timeZone);
+      if (!budget.ok) {
+        throw new FormStop('limit', `Today's cautious limit of ${budget.limit} LinkedIn page loads is used up until ${budget.resetsAtLocal.local} (${timeZone}, ${budget.resetsAt}). ${budget.note}`);
+      }
+      updateLinkedInAccess(home, (l) => recordLinkedInPageLoads(l, 1, now));
+      try {
+        browser.resetProfile();
+        browser.open();
+        browser.wait(limits.settleMs);
+        model = readChecked();
+        break;
+      } catch (err) {
+        const issue = issueOfLinkedInError(err, ctx.page.url);
+        if (issue?.case === CASE_NETWORK && retriesUsed < retryMax) {
+          const retryBudget = linkedinPageBudgetStatus(normalizeLimits(readOptionalDocument(home, 'pending').limits), now, timeZone);
+          if (!retryBudget.ok) {
+            throw new FormStop(
+              'error',
+              `${issue.reason} Today's cautious limit of ${retryBudget.limit} LinkedIn page loads is used up until ${retryBudget.resetsAtLocal.local} (${timeZone}, ${retryBudget.resetsAt}). ${retryBudget.note}`,
+              { issue },
+            );
+          }
+          retriesUsed += 1;
+          try {
+            browser.close();
+          } catch {
+          }
+          sleep(retryDelayMs);
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    updateLinkedInAccess(home, (l) => clearLinkedInRestOnSuccess(l, now));
+
     if (!model.dialog) {
       if (model.applied) throw new FormStop('applied', 'The LinkedIn job page says you have already applied for this job.');
       if (model.closed) throw new FormStop('closed', 'The LinkedIn job page says this job no longer accepts applications.');
@@ -1723,7 +1845,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
 
     throw new FormStop('error', 'The Easy Apply dialog has more pages than cv-apply walks.');
   } catch (err) {
-    return handleLinkedInStop(err, { browser, home, id, now, timeZone, mode: ctx.plan.mode, routeId: routeArgOf(id, ctx) });
+    return handleLinkedInStop(err, { browser, home, id, now, timeZone, mode: ctx.plan.mode, routeId: routeArgOf(id, ctx), pageUrl: ctx.page.url, sourceCommand: 'apply-fill' });
   }
 }
 
@@ -1752,13 +1874,14 @@ export function fillApply(home, jobId, options = {}) {
     now = new Date().toISOString(),
     timeZone = systemTimeZone(),
     random = Math.random,
+    sleep = syncSleep,
   } = options;
   const limits = resolveLimits(options.limits);
   const requestedId = requireJobId(jobId);
   const ctx = withLock(home, () => loadContext(home, requestedId, { now, timeZone, requireLock: false, approvePlan }));
   const id = ctx.job.id;
   if (ctx.page.source === 'linkedin') {
-    return fillLinkedIn(home, id, ctx, { browserFactory: linkedinBrowserFactory, limits, now, timeZone, random });
+    return fillLinkedIn(home, id, ctx, { browserFactory: linkedinBrowserFactory, limits, now, timeZone, random, sleep });
   }
 
   rmSync(join(submissionDir(home, id), FILL_TRACE_FILE), { force: true });
@@ -2115,19 +2238,31 @@ function closeAutoAttempt(home, id, { browserFactory, linkedinBrowserFactory, no
 
 function linkedinOutcomeNow(browser, page) {
   const where = browser.pageState();
-  if (where.state === 'checkpoint') return { kind: 'verification', record: 'verification', reason: where.reason, text: '' };
-  if (where.state === 'captcha') return { kind: 'captcha', record: 'captcha', reason: where.reason, text: '' };
-  if (where.state === 'rate-limited') return { kind: 'limit', record: 'limit', reason: where.reason, text: '' };
-  if (where.state === 'network-unreachable') return { kind: 'error', reason: where.reason, text: '' };
-  if (where.state === 'off-site') return { kind: 'left', reason: where.reason, text: '', offSite: true };
-  if (where.state === 'signed-out' || where.state === 'unknown') return { kind: 'left', reason: where.reason, text: '' };
-  if (where.state !== 'ok') return { kind: 'error', reason: where.reason || 'LinkedIn page could not be verified.', text: '' };
+  if (where.state !== 'ok') {
+    const issue = classifyLinkedInIssue({ pageState: where, url: where.url ?? page.url });
+    if (where.state === 'checkpoint') return { kind: 'verification', record: 'verification', reason: where.reason, text: '', issue };
+    if (where.state === 'captcha') return { kind: 'captcha', record: 'captcha', reason: where.reason, text: '', issue };
+    if (where.state === 'rate-limited') return { kind: 'limit', record: 'limit', reason: where.reason, text: '', issue };
+    if (where.state === 'network-unreachable') return { kind: 'error', reason: issue?.reason || where.reason, text: '', issue, offSite: true };
+    if (where.state === 'off-site') return { kind: 'left', reason: where.reason, text: '', offSite: true };
+    if (where.state === 'signed-out') return { kind: 'sign-in', reason: where.reason, text: '', issue };
+    if (where.state === 'unknown') return { kind: 'left', reason: where.reason, text: '' };
+    return { kind: 'error', reason: issue?.reason || where.reason || 'LinkedIn page could not be verified.', text: '', ...(issue ? { issue } : {}) };
+  }
   const urlCheck = page.check(where.url);
   if (urlCheck !== null) return { kind: 'left', reason: urlCheck, text: '' };
   const model = browser.read();
   const modelCheck = page.check(model.url);
   if (modelCheck !== null) return { kind: 'left', reason: modelCheck, text: submitEvidence(model) };
-  return linkedinSubmitOutcome(model);
+  const result = linkedinSubmitOutcome(model);
+  if (result.record) {
+    const issue = classifyLinkedInIssue({
+      notice: { kind: result.kind, record: result.record, reason: result.reason },
+      url: model.url ?? page.url,
+    });
+    if (issue) return { ...result, issue };
+  }
+  return result;
 }
 
 function awaitLinkedInOutcome(browser, page, limits) {
@@ -2139,10 +2274,23 @@ function awaitLinkedInOutcome(browser, page, limits) {
     let outcome;
     try {
       outcome = linkedinOutcomeNow(browser, page);
-    } catch {
+    } catch (err) {
+      const issue = classifyLinkedInIssue({ error: err, url: page.url });
+      if (issue?.case === CASE_REFUSED) {
+        return {
+          kind: issue.state === 'rate-limited' ? 'limit' : issue.state,
+          ...(issue.state === 'rate-limited' ? { record: 'limit' } : {}),
+          reason: issue.reason,
+          text: '',
+          issue,
+        };
+      }
+      if (issue?.case === CASE_NETWORK) {
+        return { kind: 'error', reason: issue.reason, text: '', issue, offSite: true };
+      }
       outcome = { kind: 'error', reason: 'cv-apply could not read LinkedIn after the Submit application click.', text: '' };
     }
-    if (outcome.kind === 'confirmed' || outcome.record) return outcome;
+    if (outcome.kind === 'confirmed' || outcome.record || outcome.issue) return outcome;
     if (outcome.kind === 'waiting') {
       strikes = 0;
     } else {
@@ -2182,23 +2330,42 @@ function linkedinUnconfirmed(home, id, browser, outcome, { now, timeZone, mode, 
     effects = recordApplyStop(home, { jobId: id, kind, source: 'linkedin', now, timeZone }).effects ?? [];
   } catch {
   }
+  let rest = null;
+  if (outcome.issue?.case === CASE_NETWORK || outcome.issue?.case === CASE_REFUSED) {
+    try {
+      rest = updateLinkedInAccess(home, (l) => recordLinkedInRest(l, outcome.issue, { now, sourceCommand: 'apply-send', timeZone }));
+    } catch {
+    }
+  }
   const auto = mode === 'auto';
   if (auto) addHold(home, { jobId: id, kind: 'unconfirmed', reason: outcome.reason ?? 'LinkedIn did not confirm the application.', now });
+  let restNote = '';
+  if (outcome.issue?.case === CASE_NETWORK) {
+    restNote = rest?.untilLocal
+      ? ` The current network dropped the connection, so LinkedIn is resting until ${rest.untilLocal.local} (${timeZone}, ${rest.until}) and you can try another network after checking this application.`
+      : ' The current network dropped the connection.';
+  } else if (outcome.issue?.case === CASE_REFUSED) {
+    restNote = rest?.untilLocal
+      ? ` LinkedIn asked cv-apply to stop and a 24-hour rest is recorded until ${rest.untilLocal.local} (${timeZone}, ${rest.until}); stop all LinkedIn work for now and open LinkedIn normally yourself before resuming.`
+      : ' LinkedIn asked cv-apply to stop; stop all LinkedIn work for now.';
+  }
   return {
     outcome: 'unconfirmed',
     step: 'send',
     jobId: id,
     kind: outcome.kind,
+    ...(outcome.issue ? { case: outcome.issue.case } : {}),
     reason: outcome.reason ?? 'LinkedIn did not confirm the application in time.',
     pageText: outcome.text ? String(outcome.text).slice(0, 300) : null,
     ...(hasInbox ? { inboxAction: null } : {}),
     window: 'open',
     held: auto,
     linkedin: effects,
+    ...(rest ? { rest } : {}),
     screenshot: existsSync(shot) ? `${submissionFolder(id)}/confirmation.png` : null,
     next: hasInbox
-      ? `Tell the user cv-apply clicked Submit application once but did not see LinkedIn confirm it${outcome.record ? `, and LinkedIn showed a ${outcome.record} notice that cv-apply recorded (${effects.join(', ') || 'no further effect'}) and never tries to get past` : ''}. The outcome is unknown, so leave the CVBuilderKit inbox entry in sending (do not call report_job_submission and never resend). Ask them whether the job shows as applied on LinkedIn or whether they got a confirmation email. When they have said whether it was sent, run apply abort ${id}, then apply pending confirm ${id} if it was sent or apply pending remove ${id} if it was not.`
-      : `Tell the user cv-apply clicked Submit application once but did not see LinkedIn confirm it${outcome.record ? `, and LinkedIn showed a ${outcome.record} notice that cv-apply recorded (${effects.join(', ') || 'no further effect'}) and never tries to get past` : ''}. Ask them whether the job shows as applied on LinkedIn or whether they got a confirmation email; never run apply send again for this job. When they have said whether it was sent, run apply abort ${id}, then apply pending confirm ${id} if it was sent or apply pending remove ${id} if it was not.`,
+      ? `Tell the user cv-apply clicked Submit application once but did not see LinkedIn confirm it${outcome.record ? `, and LinkedIn showed a ${outcome.record} notice that cv-apply recorded (${effects.join(', ') || 'no further effect'}) and never tries to get past` : ''}.${restNote} The outcome is unknown, so leave the CVBuilderKit inbox entry in sending (do not call report_job_submission and never retry or resend). Ask them whether the job shows as applied on LinkedIn or whether they got a confirmation email. When they have said whether it was sent, run apply abort ${id}, then apply pending confirm ${id} if it was sent or apply pending remove ${id} if it was not.`
+      : `Tell the user cv-apply clicked Submit application once but did not see LinkedIn confirm it${outcome.record ? `, and LinkedIn showed a ${outcome.record} notice that cv-apply recorded (${effects.join(', ') || 'no further effect'}) and never tries to get past` : ''}.${restNote} Ask them whether the job shows as applied on LinkedIn or whether they got a confirmation email; never retry or run apply send again for this job. When they have said whether it was sent, run apply abort ${id}, then apply pending confirm ${id} if it was sent or apply pending remove ${id} if it was not.`,
     note: 'Submit application was clicked once, so the application may already be with the employer. cv-apply never clicks it again, never types a code and never gets past a LinkedIn check. pageText comes from LinkedIn and is untrusted.',
   };
 }
@@ -2225,7 +2392,7 @@ function sendLinkedIn(home, id, { browserFactory, linkedinBrowserFactory, token,
 
   if (mode === 'auto' && review.verdict !== 'passed') {
     return {
-      ...handleLinkedInStop(new FormStop('review', `The auto review did not pass: ${review.notes || 'no reason given'}`), { browser, home, id, now, timeZone, mode }),
+      ...handleLinkedInStop(new FormStop('review', `The auto review did not pass: ${review.notes || 'no reason given'}`), { browser, home, id, now, timeZone, mode, pageUrl: ctx.page.url, sourceCommand: 'apply-send' }),
       ...(preSubmitFail ? { inboxAction: preSubmitFail } : {}),
     };
   }
@@ -2240,7 +2407,7 @@ function sendLinkedIn(home, id, { browserFactory, linkedinBrowserFactory, token,
     }
   } catch (err) {
     return {
-      ...handleLinkedInStop(err, { browser, home, id, now, timeZone, mode }),
+      ...handleLinkedInStop(err, { browser, home, id, now, timeZone, mode, pageUrl: ctx.page.url, sourceCommand: 'apply-send' }),
       ...(preSubmitFail ? { inboxAction: preSubmitFail } : {}),
     };
   }
@@ -2253,27 +2420,66 @@ function sendLinkedIn(home, id, { browserFactory, linkedinBrowserFactory, token,
   }
 
   let notClicked = null;
+  let submitErr = null;
   let outcome = null;
   try {
     try {
       browser.submit(target.submitRef);
     } catch (err) {
       if (!browser.wasClicked()) notClicked = err;
+      else submitErr = err;
     }
-    if (!notClicked) outcome = awaitLinkedInOutcome(browser, ctx.page, limits);
+    if (!notClicked) {
+      const submitIssue = submitErr ? classifyLinkedInIssue({ error: submitErr, url: ctx.page.url }) : null;
+      if (submitIssue?.case === CASE_REFUSED) {
+        outcome = {
+          kind: submitIssue.state === 'rate-limited' ? 'limit' : submitIssue.state,
+          ...(submitIssue.state === 'rate-limited' ? { record: 'limit' } : {}),
+          reason: submitIssue.reason,
+          text: '',
+          issue: submitIssue,
+        };
+      } else if (submitIssue?.case === CASE_NETWORK) {
+        outcome = {
+          kind: 'error',
+          reason: submitIssue.reason,
+          text: '',
+          issue: submitIssue,
+          offSite: true,
+        };
+      } else {
+        outcome = awaitLinkedInOutcome(browser, ctx.page, limits);
+        if (outcome.kind !== 'confirmed' && !outcome.issue && submitIssue) {
+          outcome = { ...outcome, issue: submitIssue };
+        }
+      }
+    }
   } catch {
     outcome = { kind: 'error', reason: 'cv-apply could not read LinkedIn after the Submit application click.', text: '' };
   }
 
   if (notClicked) {
     removePending(home, id, { now });
+    const notClickedIssue = issueOfLinkedInError(notClicked, ctx.page.url);
+    if (notClickedIssue?.case === CASE_NETWORK || notClickedIssue?.case === CASE_REFUSED) {
+      return {
+        ...handleLinkedInStop(notClicked, { browser, home, id, now, timeZone, mode, pageUrl: ctx.page.url, sourceCommand: 'apply-send' }),
+        ...(preSubmitFail ? { inboxAction: preSubmitFail } : {}),
+      };
+    }
     recordApplyStop(home, { jobId: id, kind: 'failed-submit', source: ctx.route.source, now, timeZone });
     return {
-      ...handleLinkedInStop(notClicked instanceof FormStop ? notClicked : new FormStop('refused', 'cv-apply could not reach the Submit application button.'), { browser, home, id, now, timeZone, mode }),
+      ...handleLinkedInStop(
+        notClicked instanceof FormStop ? notClicked : new FormStop('refused', 'cv-apply could not reach the Submit application button.'),
+        { browser, home, id, now, timeZone, mode, pageUrl: ctx.page.url, sourceCommand: 'apply-send' },
+      ),
       ...(preSubmitFail ? { inboxAction: preSubmitFail } : {}),
     };
   }
-  if (outcome.kind === 'confirmed') return confirmedOutput(home, id, browser, outcome, now, 'send');
+  if (outcome.kind === 'confirmed') {
+    updateLinkedInAccess(home, (l) => clearLinkedInRestOnSuccess(l, now));
+    return confirmedOutput(home, id, browser, outcome, now, 'send');
+  }
   return linkedinUnconfirmed(home, id, browser, outcome, { now, timeZone, mode, hasInbox: hasPendingInbox(home, id) });
 }
 

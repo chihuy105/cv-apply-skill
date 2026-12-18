@@ -1,6 +1,6 @@
 import { chmodSync, existsSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { createAgentBrowserCall, readString } from './discover.mjs';
+import { BrowserError, createAgentBrowserCall, readString } from './discover.mjs';
 import { checkedPdfBytes, stagePdf } from './form-browser.mjs';
 import { FormStop } from './form-page.mjs';
 import { LINKEDIN_HOST, LINKEDIN_READ_SCRIPT, SUBMIT_TEXT, UPLOAD_HOOK_SCRIPT, UPLOAD_SELECTOR, linkedinGuardScript, linkedinGuardVerdict, parseLinkedInRead, refSelector } from './linkedin-apply.mjs';
@@ -29,7 +29,8 @@ export function createLinkedInBrowser({ bin = 'agent-browser', home, page, pdf =
     let info;
     try {
       info = JSON.parse(evaluate(linkedinGuardScript(selector)));
-    } catch {
+    } catch (err) {
+      if (err instanceof BrowserError) throw err;
       throw new FormStop('error', 'cv-apply could not inspect the target element on LinkedIn.');
     }
     const verdict = linkedinGuardVerdict(info, action, expected);
@@ -63,7 +64,8 @@ export function createLinkedInBrowser({ bin = 'agent-browser', home, page, pdf =
       let raw;
       try {
         raw = JSON.parse(evaluate(LINKEDIN_READ_SCRIPT));
-      } catch {
+      } catch (err) {
+        if (err instanceof BrowserError) throw err;
         throw new FormStop('error', 'cv-apply could not read the LinkedIn page.');
       }
       return parseLinkedInRead(raw);
@@ -105,7 +107,8 @@ export function createLinkedInBrowser({ bin = 'agent-browser', home, page, pdf =
     uploadTargets() {
       try {
         return JSON.parse(evaluate(linkedinGuardScript(UPLOAD_SELECTOR))).count;
-      } catch {
+      } catch (err) {
+        if (err instanceof BrowserError) throw err;
         return 0;
       }
     },
@@ -134,7 +137,8 @@ export function createLinkedInBrowser({ bin = 'agent-browser', home, page, pdf =
         measure(top) {
           try {
             return JSON.parse(evaluate(reviewScrollScript(REVIEW_REGIONS.linkedin, top)));
-          } catch {
+          } catch (err) {
+            if (err instanceof BrowserError) throw err;
             return null;
           }
         },
