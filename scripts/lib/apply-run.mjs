@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { FILL_TRACE_FILE, abortApply, addHold, assertPlanWorkTypeCurrent, beginSubmit, completeSubmit, evaluateGates, issueToken, parseAutoReview, recordApplyStop, removePending, submissionDir, submissionFolder, writePrivateJson } from './apply.mjs';
+import { FILL_TRACE_FILE, abortApply, addHold, assertLinkedInFormComplete, assertPlanWorkTypeCurrent, beginSubmit, completeSubmit, evaluateGates, issueToken, parseAutoReview, recordApplyStop, removePending, submissionDir, submissionFolder, writePrivateJson } from './apply.mjs';
 import { systemTimeZone } from './apply-limits.mjs';
 import { FetchError } from './ats.mjs';
 import { FORM_PROFILE_DIR, FORM_UPLOAD_DIR } from './form-browser.mjs';
@@ -42,7 +42,7 @@ import {
   phoneMatches,
   submitEvidence,
 } from './linkedin-apply.mjs';
-import { loadForm, requireJobId, resolveForm, saveForm } from './questions.mjs';
+import { classifyField, loadForm, requireJobId, resolveForm, saveForm } from './questions.mjs';
 import { listReviewShots } from './review-shots.mjs';
 import { findCanonicalJob, jobRoutes, selectApplyRoute, selectFormRoute } from './sources.mjs';
 import { UserError, acquireApplyLock, browserSessions, readApplyLock, readDocument, readOptionalDocument, releaseApplyLock, withLock, writeDocument } from './store.mjs';
@@ -129,7 +129,7 @@ function routeFromPending(pending, job) {
   };
 }
 
-function loadContext(home, requestedId, { now, timeZone, requireLock, checkPacing = false }) {
+function loadContext(home, requestedId, { now, timeZone, requireLock, checkPacing = false, approvePlan = undefined }) {
   const jobsDoc = readDocument(home, 'jobs');
   const job = findCanonicalJob(jobsDoc.jobs ?? {}, requestedId);
   if (!job) {
@@ -203,6 +203,20 @@ function loadContext(home, requestedId, { now, timeZone, requireLock, checkPacin
   if (currentSignature !== planSignature) {
     throw new UserError('The saved answers or the form changed since the apply plan was prepared; run apply prepare again.');
   }
+  const planKnown = Boolean(plan.form?.known);
+  const evalKnown = Boolean(evaluation.form?.known);
+  const planProgress = plan.form?.progress ?? null;
+  const evalProgress = evaluation.form?.progress ?? null;
+  if (
+    planKnown !== evalKnown ||
+    planProgress !== evalProgress ||
+    Boolean(plan.form?.legacy) !== Boolean(evaluation.form?.legacy) ||
+    (plan.form?.needs ?? null) !== (evaluation.form?.needs ?? null) ||
+    (plan.form?.updatedAt ?? null) !== (evaluation.form?.updatedAt ?? null) ||
+    (plan.form?.completedAt ?? null) !== (evaluation.form?.completedAt ?? null)
+  ) {
+    throw new UserError('The saved form changed since the apply plan was prepared; run apply prepare again.');
+  }
   if (
     evaluation.cvDecision &&
     (!plan.cvDecision ||
@@ -212,6 +226,25 @@ function loadContext(home, requestedId, { now, timeZone, requireLock, checkPacin
       Boolean(plan.cvDecision.needsReview) !== Boolean(evaluation.cvDecision.needsReview))
   ) {
     throw new UserError('The CV match changed since the apply plan was prepared; run apply prepare again.');
+  }
+
+  if (requireLock && evaluation.route.source === 'linkedin') {
+    assertLinkedInFormComplete(home, plan, job);
+  }
+  const hasApprovePlan = approvePlan !== undefined && approvePlan !== null;
+  const isLinkedInPartial = !requireLock && evaluation.route.source === 'linkedin' && evaluation.form?.progress === 'partial';
+  if (hasApprovePlan) {
+    if (plan.mode !== 'assisted') {
+      throw new UserError('--approve-plan is allowed only for an assisted apply plan, never for an unattended plan.');
+    }
+    if (!isLinkedInPartial) {
+      throw new UserError('--approve-plan applies only to continuing a partially read LinkedIn Easy Apply form.');
+    }
+    if (typeof approvePlan !== 'string' || !/^[0-9a-f]{64}$/.test(approvePlan) || approvePlan !== planSha256) {
+      throw new UserError('The --approve-plan hash does not match the current apply plan; run apply prepare again and get explicit user approval for the updated plan.');
+    }
+  } else if (isLinkedInPartial) {
+    throw new UserError(`This LinkedIn Easy Apply form is only partially read and continuing may upload your CV and fill saved answers; show the plan to the user and pass --approve-plan ${planSha256} on apply fill ${id} only with their approval.`);
   }
 
   let lock;
@@ -254,6 +287,7 @@ function loadContext(home, requestedId, { now, timeZone, requireLock, checkPacin
     options,
     revealedKeys,
     lock,
+    approvedContinuation: isLinkedInPartial,
     nextAllowedAt: evaluation.limits.nextAllowedAt ?? null,
     linkedin: evaluation.route.source === 'linkedin'
       ? { session: browserSessions(home).linkedin, profileDir: config.browser?.profileDir ? join(home, config.browser.profileDir) : null }
@@ -902,16 +936,17 @@ function checkFilled(home, id, browser, snapshot, ctx, { resumePending = false }
   return result;
 }
 
-function saveLinkedInQuestions(home, id, url, entries, now, formId = id) {
-  let form;
-  try {
-    form = loadForm(home, formId);
-  } catch (err) {
-    if (!(err instanceof UserError)) throw err;
-    form = { jobId: id, ...(formId !== id ? { routeJobId: formId } : {}), source: 'linkedin', formUrl: url, readFrom: url, fetchedAt: now, fields: [], standard: [], onScreenOnly: [] };
-  }
-  const nextFields = [...form.fields];
-  const questions = [];
+function sanitizedStep(pages) {
+  if (!pages || typeof pages !== 'object') return null;
+  const current = Number.isInteger(pages.current) && pages.current >= 1 ? pages.current : null;
+  const total = Number.isInteger(pages.total) && pages.total >= 1 ? pages.total : null;
+  return current !== null && total !== null ? { current, total } : null;
+}
+
+function toLinkedInFields(entries) {
+  const fields = [];
+  const summaries = [];
+  let unsavable = false;
   for (const entry of entries) {
     const field = revealedField({
       key: entry.key,
@@ -921,26 +956,86 @@ function saveLinkedInQuestions(home, id, url, entries, now, formId = id) {
       required: entry.required,
       multiline: entry.multiline,
     });
-    let saved = false;
-    if (field !== null) {
-      const exists = nextFields.some((item) => item.questionId === field.questionId || item.fieldKey === field.fieldKey);
-      if (exists) {
-        saved = true;
-      } else if (nextFields.length < MAX_FORM_QUESTIONS) {
-        nextFields.push(field);
-        saved = true;
-      }
-    }
-    questions.push({
-      label: entry.label.slice(0, 300),
+    if (field !== null) fields.push(field);
+    else unsavable = true;
+    summaries.push({
+      label: String(entry.label ?? '').slice(0, 300),
       required: entry.required === true,
       kind: field ? field.kind : entry.kind,
-      options: (field ? field.options : entry.options).slice(0, 20),
-      saved,
+      options: (field ? field.options : Array.isArray(entry.options) ? entry.options : []).slice(0, 20),
+      saved: field !== null,
     });
   }
-  saveForm(home, formId, { ...form, jobId: id, ...(formId !== id ? { routeJobId: formId } : {}), fields: nextFields });
-  return questions;
+  return { fields, summaries, unsavable };
+}
+
+function mergeLinkedInFields(existingFields, incomingFields) {
+  const merged = [...existingFields];
+  let unsavable = false;
+  for (const field of incomingFields) {
+    if (!field) {
+      unsavable = true;
+      continue;
+    }
+    const idx = merged.findIndex((item) => item.questionId === field.questionId || item.fieldKey === field.fieldKey);
+    if (idx >= 0) merged[idx] = field;
+    else if (merged.length < MAX_FORM_QUESTIONS) merged.push(field);
+    else unsavable = true;
+  }
+  return { fields: merged, unsavable };
+}
+
+function summarizeStoredFields(fields) {
+  return fields.map((field) => ({
+    label: String(field.label ?? '').slice(0, 300),
+    required: field.required === true,
+    kind: field.kind,
+    options: (Array.isArray(field.options) ? field.options : []).slice(0, 20),
+    saved: true,
+  }));
+}
+
+function saveLinkedInState({ home, id, formId, url, fields, progress, now }) {
+  let existing = null;
+  try {
+    existing = loadForm(home, formId);
+  } catch (err) {
+    if (!(err instanceof UserError)) throw err;
+  }
+  saveForm(home, formId, {
+    jobId: id,
+    ...(formId !== id ? { routeJobId: formId } : {}),
+    source: 'linkedin',
+    formUrl: existing?.formUrl ?? url,
+    readFrom: existing?.readFrom ?? url,
+    fetchedAt: existing?.fetchedAt ?? now,
+    fields,
+    standard: [],
+    onScreenOnly: [],
+    progress,
+  });
+}
+
+function unansweredLinkedInQuestions(home, id, formId, fields) {
+  if (!Array.isArray(fields) || fields.length === 0) return [];
+  let resolved = null;
+  try {
+    resolved = resolveForm(home, id, { routeId: formId });
+  } catch {
+    return summarizeStoredFields(fields);
+  }
+  return fields
+    .filter((field) => {
+      const match = resolved.questions.find((item) => item.questionId === field.questionId && item.fieldKey === field.fieldKey);
+      return match?.answer?.state !== 'saved';
+    })
+    .map((field) => ({
+      label: String(field.label ?? '').slice(0, 300),
+      required: field.required === true,
+      kind: field.kind,
+      options: (Array.isArray(field.options) ? field.options : []).slice(0, 20),
+      saved: true,
+    }));
 }
 
 function handleLinkedInStop(err, { browser, home, id, now, timeZone, mode = 'assisted', routeId = null }) {
@@ -993,9 +1088,22 @@ function handleLinkedInStop(err, { browser, home, id, now, timeZone, mode = 'ass
   let next;
   if (auto) {
     next = `cv-apply closed the Easy Apply dialog and nothing was sent. The job waits for the user: tell them the reason; unattended sending skips it until they apply to it in the normal flow or run apply unattended retry ${id}.${err.details?.record ? ` LinkedIn showed a notice; cv-apply recorded it (${effects.join(', ') || 'no further effect'}) and never tries to get past it.` : ''}`;
-  } else if (err.kind === 'read' || err.kind === 'unplanned') {
+  } else if (err.kind === 'read') {
     const flag = routeFlag(routeId);
-    next = `Answer the questions without a saved answer (question list --job ${id}${flag}) with question answer${flag}, then run apply prepare ${id}${flag} and apply fill ${id} again.`;
+    if (err.details?.complete === true) {
+      next = `Run apply prepare ${id}${flag} and apply fill ${id} to fill the complete form and stop for your send review.`;
+    } else if (err.details?.needs === 'needs-cv') {
+      next = `No CV was uploaded during first discovery and nothing was sent. Run apply prepare ${id}${flag}, show the plan to the user, and only with their approval run apply fill ${id} --approve-plan <planSha256> to upload the CV and continue reading.`;
+    } else {
+      next = `All questions seen so far already have saved answers, and first discovery wrote nothing. Run apply prepare ${id}${flag}, show the plan to the user, and only with their approval run apply fill ${id} --approve-plan <planSha256> to fill them and continue reading.`;
+    }
+  } else if (err.kind === 'unplanned') {
+    const flag = routeFlag(routeId);
+    if (err.details?.complete === true) {
+      next = `Answer the questions without a saved answer (question list --job ${id}${flag}) with question answer${flag}, then run apply prepare ${id}${flag} and apply fill ${id} again.`;
+    } else {
+      next = `Answer the open questions (question list --job ${id}${flag}) with question answer${flag}, then run apply prepare ${id}${flag} and only with the user's approval run apply fill ${id} --approve-plan <planSha256> to continue reading.`;
+    }
   } else if (err.details?.record) {
     next = `LinkedIn showed a notice; cv-apply stopped and recorded it (${effects.join(', ') || 'no further effect'}). Tell the user; never try to get past it.`;
   } else {
@@ -1007,6 +1115,8 @@ function handleLinkedInStop(err, { browser, home, id, now, timeZone, mode = 'ass
     jobId: id,
     kind: err.kind,
     reason: err.message,
+    ...(err.details?.progress ? { progress: err.details.progress } : {}),
+    ...(err.details?.needs ? { needs: err.details.needs } : {}),
     pageText: err.details?.pageText ?? null,
     questions: err.details?.questions ?? [],
     window: 'closed',
@@ -1035,19 +1145,21 @@ function linkedInQuestionMatches(question, field) {
   return cleanText(String(question.onScreen ?? '')) === cleanText(String(field.value));
 }
 
-function linkedInQuestionsMissingAnswers(home, id, collected, formId = id) {
-  if (collected.size === 0) return false;
-  let resolved = null;
-  try {
-    resolved = resolveForm(home, id, { routeId: formId });
-  } catch {
-    return true;
-  }
-  const byKey = new Map(resolved.questions.map((item) => [item.fieldKey, item]));
-  for (const key of collected.keys()) {
-    if (byKey.get(key)?.answer?.state !== 'saved') return true;
-  }
-  return false;
+function matchingPlannedField(planMap, question) {
+  const field = planMap.get(question.key);
+  if (!field) return null;
+  const screenField = revealedField({
+    key: question.key,
+    label: question.label,
+    kind: question.kind,
+    options: question.options,
+    required: question.required,
+    multiline: question.multiline,
+  });
+  if (!screenField) return null;
+  if (field.questionId && screenField.questionId !== field.questionId) return null;
+  if (classifyField(screenField).kind !== field.kind) return null;
+  return field;
 }
 
 function readLinkedIn(browser, page, { allowLoadingEasyApply = false } = {}) {
@@ -1134,14 +1246,225 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
       if (!model.dialog) throw new FormStop('no-form', 'The Easy Apply dialog did not open.');
     }
 
-    const known = ctx.plan.form?.known === true;
+    const formId = ctx.route?.id ?? id;
+    const isKnown = ctx.plan.form?.known === true && ctx.plan.form?.progress === 'complete';
+    const isContinuation = !isKnown && ctx.approvedContinuation === true && ctx.plan.form?.progress === 'partial';
+    const isDiscovery = !isKnown && !isContinuation;
     const pdf = ctx.plan.pdf;
     const plannedNonFile = planFields(ctx.plan);
     const planMap = new Map(plannedNonFile.map((field) => [field.fieldKey, field]));
-    const collected = new Map();
+    let existingSavedFields = [];
+    try {
+      existingSavedFields = [...(loadForm(home, formId).fields ?? [])];
+    } catch {
+      existingSavedFields = [];
+    }
+    let mergedSavedFields = [...existingSavedFields];
+    let observedFields = [];
+    let unsavable = false;
     const rows = new Map();
     let resumeShown = false;
     let uploaded = false;
+
+    const recordLinkedInEntries = (entries, { recordObserved = isDiscovery || isContinuation } = {}) => {
+      const converted = toLinkedInFields(entries);
+      if (converted.unsavable) unsavable = true;
+      if (recordObserved) {
+        const obsMerged = mergeLinkedInFields(observedFields, converted.fields);
+        if (obsMerged.unsavable) unsavable = true;
+        observedFields = obsMerged.fields;
+      }
+      const savedMerged = mergeLinkedInFields(mergedSavedFields, converted.fields);
+      if (savedMerged.unsavable) unsavable = true;
+      mergedSavedFields = savedMerged.fields;
+      return converted;
+    };
+
+    const savePartialCheckpoint = (dialog, needs = 'continue') => {
+      saveLinkedInState({
+        home,
+        id,
+        formId,
+        url: ctx.page.url,
+        fields: mergedSavedFields,
+        progress: {
+          state: 'partial',
+          complete: false,
+          needs,
+          step: sanitizedStep(dialog?.pages),
+          unsavable,
+          updatedAt: now,
+          completedAt: null,
+        },
+        now,
+      });
+    };
+
+    const stopUnplanned = (dialog, entries) => {
+      const converted = recordLinkedInEntries(entries, { recordObserved: isContinuation });
+      savePartialCheckpoint(dialog, 'continue');
+      const unanswered = unansweredLinkedInQuestions(home, id, formId, converted.fields);
+      if (unanswered.length > 0 || converted.unsavable) {
+        const listed = unanswered.length > 0 ? unanswered : converted.summaries;
+        savePartialCheckpoint(dialog, 'needs-answer');
+        throw new FormStop('unplanned', `The Easy Apply dialog asks ${listed.length} question(s) the apply plan does not know.`, {
+          questions: listed,
+          progress: 'partial',
+          needs: 'needs-answer',
+        });
+      }
+      throw new FormStop('read', 'The Easy Apply dialog revealed questions with saved answers that need plan approval before filling.', {
+        questions: [],
+        progress: 'partial',
+        needs: 'continue',
+      });
+    };
+
+    const stopBlockedStep = (dialog, { disabled }) => {
+      const pageErr = (dialog.errors ?? []).join(' | ').slice(0, 300) || null;
+      if (isDiscovery) {
+        const pageConverted = toLinkedInFields(dialog.questions);
+        const pageUnanswered = unansweredLinkedInQuestions(home, id, formId, pageConverted.fields);
+        const pageUnansweredRequired = pageUnanswered.filter((q) => q.required);
+        if (pageUnansweredRequired.length > 0 || (!dialog.resume && pageUnanswered.length > 0)) {
+          savePartialCheckpoint(dialog, 'needs-answer');
+          throw new FormStop('unplanned', `The Easy Apply dialog needs answers for ${pageUnanswered.length} question(s) before moving to the next page.`, {
+            questions: pageUnanswered,
+            progress: 'partial',
+            needs: 'needs-answer',
+            pageText: pageErr,
+          });
+        }
+        if (dialog.resume) {
+          savePartialCheckpoint(dialog, 'needs-cv');
+          throw new FormStop('read', 'LinkedIn needs a CV upload or selection on this step before advancing.', {
+            questions: [],
+            progress: 'partial',
+            needs: 'needs-cv',
+            pageText: pageErr,
+          });
+        }
+        if (dialog.questions.length > 0) {
+          savePartialCheckpoint(dialog, 'continue');
+          throw new FormStop('read', 'LinkedIn needs saved answers filled on this step before advancing.', {
+            questions: [],
+            progress: 'partial',
+            needs: 'continue',
+            pageText: pageErr,
+          });
+        }
+      }
+      if (isContinuation) {
+        savePartialCheckpoint(dialog, 'continue');
+      }
+      const message = disabled
+        ? 'LinkedIn kept the Next, Review or Continue button disabled on this Easy Apply page.'
+        : 'LinkedIn did not move to the next Easy Apply page.';
+      throw new FormStop('error', message, { progress: isKnown ? undefined : 'partial', pageText: pageErr });
+    };
+
+    const applyLinkedInQuestion = (question, field) => {
+      if (field.value === null) {
+        if (question.kind === 'text') {
+          if (String(question.onScreen ?? '') !== '') {
+            browser.fill(question.controls[0].ref, '');
+            return true;
+          }
+          return false;
+        }
+        const hasValue = question.kind === 'multi-choice'
+          ? Array.isArray(question.onScreen) && question.onScreen.length > 0
+          : question.kind === 'checkbox'
+            ? question.onScreen === true
+            : cleanText(String(question.onScreen ?? '')) !== '';
+        if (hasValue) {
+          throw new FormStop('mismatch', `LinkedIn filled in "${field.label}", and cv-apply cannot clear it; save an answer for it with question answer, then run apply prepare and apply fill again.`);
+        }
+        return false;
+      }
+      if (question.kind === 'text') {
+        browser.fill(question.controls[0].ref, String(field.value));
+      } else if (question.kind === 'yes-no' || (question.kind === 'single-choice' && question.controls[0]?.type === 'radio')) {
+        const wanted = String(field.value);
+        const ctrl = question.controls.find((item) => item.option === wanted);
+        if (!ctrl) throw new FormStop('mismatch', `"${field.label}" has no option "${wanted}" on LinkedIn.`);
+        browser.check(ctrl.ref);
+      } else if (question.kind === 'single-choice') {
+        const wanted = String(field.value);
+        if (question.options.length > 0 && !question.options.includes(wanted)) {
+          throw new FormStop('mismatch', `"${field.label}" has no option "${wanted}" on LinkedIn.`);
+        }
+        browser.select(question.controls[0].ref, wanted);
+      } else if (question.kind === 'multi-choice') {
+        const wanted = (Array.isArray(field.value) ? field.value : []).map(String);
+        for (const item of wanted) {
+          if (!question.options.includes(item)) throw new FormStop('mismatch', `"${field.label}" has no option "${item}" on LinkedIn.`);
+        }
+        for (const ctrl of question.controls) {
+          if (wanted.includes(ctrl.option)) browser.check(ctrl.ref);
+          else browser.uncheck(ctrl.ref);
+        }
+      } else if (question.kind === 'checkbox') {
+        if (field.value === true) browser.check(question.controls[0].ref);
+        else browser.uncheck(question.controls[0].ref);
+      }
+      return true;
+    };
+
+    const fillLinkedInPageQuestions = (initialDialog) => {
+      let cur = initialDialog;
+      const filledKeys = new Set();
+      const maxPasses = Math.max(limits.passes, 1) + 2;
+      for (let pass = 0; ; pass += 1) {
+        const unplanned = cur.questions.filter((question) => !matchingPlannedField(planMap, question));
+        if (unplanned.length > 0) {
+          stopUnplanned(cur, unplanned);
+        }
+        if (cur.questions.length === 0) return cur;
+
+        let wrote = false;
+        for (const question of cur.questions) {
+          if (filledKeys.has(question.key)) continue;
+          const field = matchingPlannedField(planMap, question);
+          if (applyLinkedInQuestion(question, field)) {
+            browser.wait(300 + Math.floor(random() * 600));
+            wrote = true;
+          }
+          filledKeys.add(question.key);
+        }
+
+        if (wrote) model = readChecked();
+        const after = model.dialog;
+        if (!after) throw new FormStop('error', 'The Easy Apply dialog closed unexpectedly.');
+        const extra = after.questions.filter((item) => !matchingPlannedField(planMap, item));
+        if (extra.length > 0) {
+          stopUnplanned(after, extra);
+        }
+        if (isContinuation) {
+          const beforeCount = observedFields.length;
+          recordLinkedInEntries(after.questions);
+          if (observedFields.length > beforeCount) savePartialCheckpoint(after, 'continue');
+        }
+        let hasPending = false;
+        for (const question of after.questions) {
+          if (!filledKeys.has(question.key)) {
+            hasPending = true;
+            continue;
+          }
+          const field = matchingPlannedField(planMap, question);
+          if (!linkedInQuestionMatches(question, field)) {
+            const shown = Array.isArray(question.onScreen) ? question.onScreen.join(', ') : String(question.onScreen ?? '');
+            throw new FormStop('mismatch', `"${field.label}" shows "${shown}" on LinkedIn, not "${field.value === null ? '' : field.value}".`);
+          }
+          rows.set(field.fieldKey, question.onScreen);
+        }
+        cur = after;
+        if (!hasPending) return cur;
+        if (pass + 1 >= maxPasses) {
+          throw new FormStop('error', 'The Easy Apply page kept revealing new questions without settling.');
+        }
+      }
+    };
 
     for (let pageIndex = 0; pageIndex < limits.linkedinPages; pageIndex += 1) {
       let dialog = model.dialog;
@@ -1164,137 +1487,143 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
         }
       }
 
-      if (dialog.resume && known && !uploaded) {
-        if (!dialog.uploadRef) throw new FormStop('upload', 'LinkedIn shows no Upload resume button.');
-        const before = new Set(dialog.resume.rows.map((row) => row.id));
-        const named = dialog.resume.rows.filter((row) => row.name === pdf.name).length;
-        browser.installUploadHook();
-        browser.press(dialog.uploadRef, 'upload-button');
-        let targetWaited = 0;
-        let targets = browser.uploadTargets();
-        while (targets !== 1 && targetWaited < limits.formReadyMs) {
-          browser.wait(limits.pollMs);
-          targetWaited += limits.pollMs;
-          targets = browser.uploadTargets();
-        }
-        if (targets !== 1) {
-          throw new FormStop('upload', "LinkedIn's Upload resume button opened no file input cv-apply can use; nothing was uploaded.");
-        }
-        browser.upload();
-        const hasUploaded = (cur) => {
-          const res = cur.dialog?.resume;
-          if (!res) return false;
-          const namedNow = res.rows.filter((row) => row.name === pdf.name).length;
-          return res.rows.some((row) => row.checked && row.name === pdf.name && (!before.has(row.id) || namedNow > named));
-        };
-        let resumeWaited = 0;
-        model = readChecked();
-        while (!hasUploaded(model)) {
-          if (model.dialog?.errors?.length > 0) {
-            throw new FormStop('upload', 'LinkedIn did not accept the CV file.', { pageText: model.dialog.errors.join(' | ').slice(0, 300) });
-          }
-          if (resumeWaited >= limits.resumeMs.linkedin) {
-            throw new FormStop('upload', 'LinkedIn did not show the uploaded CV as the chosen resume.');
-          }
-          browser.wait(limits.pollMs);
-          resumeWaited += limits.pollMs;
-          model = readChecked();
-        }
-        uploaded = true;
-        resumeShown = true;
-        dialog = model.dialog;
+      if (isDiscovery || isContinuation) {
+        recordLinkedInEntries(dialog.questions);
+        const hasStepUnplanned = isContinuation && dialog.questions.some((question) => !matchingPlannedField(planMap, question));
+        savePartialCheckpoint(dialog, hasStepUnplanned ? 'needs-answer' : 'continue');
       }
 
-      if (!known) {
-        for (const question of dialog.questions) {
-          if (!collected.has(question.key)) collected.set(question.key, question);
-        }
-      } else {
-        const unplanned = dialog.questions.filter((question) => !planMap.has(question.key));
+      if (!isDiscovery) {
+        const unplanned = dialog.questions.filter((question) => !matchingPlannedField(planMap, question));
         if (unplanned.length > 0) {
-          const questions = saveLinkedInQuestions(home, id, ctx.page.url, unplanned, now, ctx.route?.id ?? id);
-          throw new FormStop('unplanned', `The Easy Apply dialog asks ${unplanned.length} question(s) the apply plan does not know.`, { questions });
+          stopUnplanned(dialog, unplanned);
         }
-        let wrote = false;
-        for (const question of dialog.questions) {
-          const field = planMap.get(question.key);
-          if (field.value === null) {
-            if (question.kind === 'text') {
-              if (String(question.onScreen ?? '') !== '') {
-                browser.fill(question.controls[0].ref, '');
-                browser.wait(300 + Math.floor(random() * 600));
-                wrote = true;
-              }
-            } else {
-              const hasValue = question.kind === 'multi-choice'
-                ? Array.isArray(question.onScreen) && question.onScreen.length > 0
-                : question.kind === 'checkbox'
-                  ? question.onScreen === true
-                  : cleanText(String(question.onScreen ?? '')) !== '';
-              if (hasValue) {
-                throw new FormStop('mismatch', `LinkedIn filled in "${field.label}", and cv-apply cannot clear it; save an answer for it with question answer, then run apply prepare and apply fill again.`);
-              }
-            }
-            continue;
+
+        if (dialog.resume && !uploaded) {
+          if (!dialog.uploadRef) throw new FormStop('upload', 'LinkedIn shows no Upload resume button.');
+          const before = new Set(dialog.resume.rows.map((row) => row.id));
+          const named = dialog.resume.rows.filter((row) => row.name === pdf.name).length;
+          browser.installUploadHook();
+          browser.press(dialog.uploadRef, 'upload-button');
+          let targetWaited = 0;
+          let targets = browser.uploadTargets();
+          while (targets !== 1 && targetWaited < limits.formReadyMs) {
+            browser.wait(limits.pollMs);
+            targetWaited += limits.pollMs;
+            targets = browser.uploadTargets();
           }
-          if (question.kind === 'text') {
-            browser.fill(question.controls[0].ref, String(field.value));
-          } else if (question.kind === 'yes-no' || (question.kind === 'single-choice' && question.controls[0]?.type === 'radio')) {
-            const wanted = String(field.value);
-            const ctrl = question.controls.find((item) => item.option === wanted);
-            if (!ctrl) throw new FormStop('mismatch', `"${field.label}" has no option "${wanted}" on LinkedIn.`);
-            browser.check(ctrl.ref);
-          } else if (question.kind === 'single-choice') {
-            const wanted = String(field.value);
-            if (question.options.length > 0 && !question.options.includes(wanted)) {
-              throw new FormStop('mismatch', `"${field.label}" has no option "${wanted}" on LinkedIn.`);
-            }
-            browser.select(question.controls[0].ref, wanted);
-          } else if (question.kind === 'multi-choice') {
-            const wanted = (Array.isArray(field.value) ? field.value : []).map(String);
-            for (const item of wanted) {
-              if (!question.options.includes(item)) throw new FormStop('mismatch', `"${field.label}" has no option "${item}" on LinkedIn.`);
-            }
-            for (const ctrl of question.controls) {
-              if (wanted.includes(ctrl.option)) browser.check(ctrl.ref);
-              else browser.uncheck(ctrl.ref);
-            }
-          } else if (question.kind === 'checkbox') {
-            if (field.value === true) browser.check(question.controls[0].ref);
-            else browser.uncheck(question.controls[0].ref);
+          if (targets !== 1) {
+            throw new FormStop('upload', "LinkedIn's Upload resume button opened no file input cv-apply can use; nothing was uploaded.");
           }
-          browser.wait(300 + Math.floor(random() * 600));
-          wrote = true;
+          browser.upload();
+          const hasUploaded = (cur) => {
+            const res = cur.dialog?.resume;
+            if (!res) return false;
+            const namedNow = res.rows.filter((row) => row.name === pdf.name).length;
+            return res.rows.some((row) => row.checked && row.name === pdf.name && (!before.has(row.id) || namedNow > named));
+          };
+          let resumeWaited = 0;
+          model = readChecked();
+          while (!hasUploaded(model)) {
+            if (model.dialog?.errors?.length > 0) {
+              throw new FormStop('upload', 'LinkedIn did not accept the CV file.', { pageText: model.dialog.errors.join(' | ').slice(0, 300) });
+            }
+            if (resumeWaited >= limits.resumeMs.linkedin) {
+              throw new FormStop('upload', 'LinkedIn did not show the uploaded CV as the chosen resume.');
+            }
+            browser.wait(limits.pollMs);
+            resumeWaited += limits.pollMs;
+            model = readChecked();
+          }
+          uploaded = true;
+          resumeShown = true;
+          dialog = model.dialog;
+          if (isContinuation && dialog.questions.length > 0) {
+            const beforeCount = observedFields.length;
+            recordLinkedInEntries(dialog.questions);
+            if (observedFields.length > beforeCount) savePartialCheckpoint(dialog, 'continue');
+          }
         }
-        if (dialog.questions.length > 0) {
-          if (wrote) model = readChecked();
-          const after = model.dialog;
-          if (!after) throw new FormStop('error', 'The Easy Apply dialog closed unexpectedly.');
-          for (const question of after.questions) {
-            const field = planMap.get(question.key);
-            if (!field) {
-              const extra = after.questions.filter((item) => !planMap.has(item.key));
-              const questions = saveLinkedInQuestions(home, id, ctx.page.url, extra, now, ctx.route?.id ?? id);
-              throw new FormStop('unplanned', `The Easy Apply dialog asks ${extra.length} question(s) the apply plan does not know.`, { questions });
-            }
-            if (!linkedInQuestionMatches(question, field)) {
-              const shown = Array.isArray(question.onScreen) ? question.onScreen.join(', ') : String(question.onScreen ?? '');
-              throw new FormStop('mismatch', `"${field.label}" shows "${shown}" on LinkedIn, not "${field.value === null ? '' : field.value}".`);
-            }
-            rows.set(field.fieldKey, question.onScreen);
-          }
-          dialog = after;
-        }
+
+        dialog = fillLinkedInPageQuestions(dialog);
       }
 
       if (dialog.final) {
-        if (!known) {
-          const formId = ctx.route?.id ?? id;
-          const questions = saveLinkedInQuestions(home, id, ctx.page.url, [...collected.values()], now, formId);
-          if (!linkedInQuestionsMissingAnswers(home, id, collected, formId)) {
-            throw new FormStop('read', "cv-apply read this job's Easy Apply questions and saved them; nothing was filled, uploaded or sent.", { questions });
+        if (isDiscovery || isContinuation) {
+          if (dialog.review !== true) {
+            savePartialCheckpoint(dialog, 'continue');
+            throw new FormStop('mismatch', "LinkedIn's last Easy Apply page is not its Review your application page; nothing was sent.", { progress: 'partial' });
           }
-          throw new FormStop('unplanned', `The Easy Apply dialog asks ${collected.size} question(s) the apply plan does not know.`, { questions });
+          if (dialog.errors.length > 0) {
+            savePartialCheckpoint(dialog, 'continue');
+            throw new FormStop('error', 'The LinkedIn review page shows errors cv-apply did not expect.', {
+              progress: 'partial',
+              pageText: dialog.errors.join(' | ').slice(0, 300) || null,
+            });
+          }
+          if (dialog.questions.length > 0) {
+            const reviewUnanswered = unansweredLinkedInQuestions(home, id, formId, observedFields);
+            savePartialCheckpoint(dialog, reviewUnanswered.length > 0 ? 'needs-answer' : 'continue');
+            throw new FormStop('unplanned', `The Easy Apply review page still shows ${dialog.questions.length} question(s); nothing was sent.`, {
+              questions: reviewUnanswered,
+              progress: 'partial',
+              needs: reviewUnanswered.length > 0 ? 'needs-answer' : 'continue',
+            });
+          }
+          if (unsavable) {
+            savePartialCheckpoint(dialog, 'continue');
+            throw new FormStop('error', 'One or more questions on the Easy Apply dialog could not be saved.', { progress: 'partial' });
+          }
+          if (isContinuation) {
+            if (resumeField(ctx.plan) && !resumeShown) {
+              savePartialCheckpoint(dialog, 'needs-cv');
+              throw new FormStop('missing', 'cv-apply did not reach the Easy Apply resume step, so the CV was not attached.', { progress: 'partial', needs: 'needs-cv' });
+            }
+            const hasEmail = dialog.text.toLowerCase().includes(String(ctx.plan.applicant.email ?? '').toLowerCase());
+            const hasPdf = dialog.text.includes(ctx.plan.pdf.name);
+            if (!hasEmail || !hasPdf) {
+              savePartialCheckpoint(dialog, 'continue');
+              throw new FormStop('mismatch', 'The LinkedIn review page does not show the planned email and CV.', { progress: 'partial' });
+            }
+          }
+          saveLinkedInState({
+            home,
+            id,
+            formId,
+            url: ctx.page.url,
+            fields: observedFields,
+            progress: {
+              state: 'complete',
+              complete: true,
+              needs: null,
+              step: sanitizedStep(dialog.pages),
+              unsavable: false,
+              updatedAt: now,
+              completedAt: now,
+            },
+            now,
+          });
+          if (isContinuation) {
+            throw new FormStop('read', "cv-apply finished reading this job's Easy Apply form and saved all questions; run apply prepare and apply fill again to review and send.", {
+              questions: summarizeStoredFields(observedFields),
+              complete: true,
+              progress: 'complete',
+            });
+          }
+          const unanswered = unansweredLinkedInQuestions(home, id, formId, observedFields);
+          if (unanswered.length > 0) {
+            throw new FormStop('unplanned', `The Easy Apply dialog asks ${unanswered.length} question(s) the apply plan does not know.`, {
+              questions: unanswered,
+              complete: true,
+              progress: 'complete',
+              needs: 'needs-answer',
+            });
+          }
+          throw new FormStop('read', "cv-apply read this job's Easy Apply questions and saved them; nothing was filled, uploaded or sent.", {
+            questions: summarizeStoredFields(observedFields),
+            complete: true,
+            progress: 'complete',
+          });
         }
         if (resumeField(ctx.plan) && !resumeShown) {
           throw new FormStop('missing', 'cv-apply did not reach the Easy Apply resume step, so the CV was not attached.');
@@ -1312,6 +1641,9 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
         for (const field of plannedNonFile) {
           if (!rows.has(field.fieldKey)) {
             if (field.fieldKey === 'linkedin-phone' && field.value === null) continue;
+            if (field.fieldKey !== 'linkedin-email') {
+              savePartialCheckpoint(dialog, 'continue');
+            }
             throw new FormStop('missing', `"${field.label}" was not on the Easy Apply dialog.`);
           }
         }
@@ -1338,6 +1670,9 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
       }
       const prevPageKey = dialog.pageKey;
       const nextBtn = advanceButtons[0];
+      if (nextBtn.disabled) {
+        stopBlockedStep(dialog, { disabled: true });
+      }
       browser.press(nextBtn.ref, 'advance', nextBtn.text);
       let advWaited = 0;
       model = readChecked();
@@ -1350,14 +1685,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
         throw new FormStop('error', 'The Easy Apply dialog closed unexpectedly.');
       }
       if (model.dialog.pageKey === prevPageKey) {
-        if (!known && collected.size > 0) {
-          const formId = ctx.route?.id ?? id;
-          const questions = saveLinkedInQuestions(home, id, ctx.page.url, [...collected.values()], now, formId);
-          if (linkedInQuestionsMissingAnswers(home, id, collected, formId)) {
-            throw new FormStop('unplanned', `The Easy Apply dialog asks ${collected.size} question(s) the apply plan does not know.`, { questions });
-          }
-        }
-        throw new FormStop('error', 'LinkedIn did not move to the next Easy Apply page.', { pageText: model.dialog.errors.join(' | ').slice(0, 300) });
+        stopBlockedStep(model.dialog, { disabled: false });
       }
     }
 
@@ -1388,13 +1716,14 @@ export function fillApply(home, jobId, options = {}) {
   const {
     browserFactory,
     linkedinBrowserFactory,
+    approvePlan = undefined,
     now = new Date().toISOString(),
     timeZone = systemTimeZone(),
     random = Math.random,
   } = options;
   const limits = resolveLimits(options.limits);
   const requestedId = requireJobId(jobId);
-  const ctx = withLock(home, () => loadContext(home, requestedId, { now, timeZone, requireLock: false }));
+  const ctx = withLock(home, () => loadContext(home, requestedId, { now, timeZone, requireLock: false, approvePlan }));
   const id = ctx.job.id;
   if (ctx.page.source === 'linkedin') {
     return fillLinkedIn(home, id, ctx, { browserFactory: linkedinBrowserFactory, limits, now, timeZone, random });
