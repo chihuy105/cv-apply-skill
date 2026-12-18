@@ -446,3 +446,132 @@ test('extractJobTags flags unverified mandatory requirements and excludes option
   });
   assert.deepEqual(soft.unverifiedRequirements, []);
 });
+
+test('extractJobTags parses Vietnamese job ads, language/license/residency cues, and excludes Vietnamese soft skills and benefits', () => {
+  const vn = extractJobTags({
+    title: 'Senior Mobile Engineer',
+    description: [
+      'Mô tả công việc',
+      '- Phát triển ứng dụng di động quy mô lớn',
+      'Yêu cầu công việc',
+      '- Giao tiếp tốt, làm việc nhóm, chủ động, trách nhiệm',
+      '- Thành thạo tiếng Anh hoặc IELTS 6.5',
+      '- Bắt buộc có chứng chỉ AWS',
+      '- Bắt buộc làm việc trực tiếp tại TP.HCM',
+      'Kỹ năng bắt buộc',
+      '- Flutter hoặc React Native',
+      '- Dart',
+      'Ưu tiên',
+      '- Docker, Kubernetes',
+      'Quyền lợi',
+      '- Bảo hiểm sức khỏe toàn diện',
+      'Mức lương',
+      '- Thỏa thuận',
+    ].join('\n'),
+  });
+  assert.deepEqual(vn.mustHaveGroups, [['aws'], ['flutter', 'react native'], ['dart']]);
+  assert.deepEqual(vn.mustHaveTags, ['aws', 'flutter', 'react native', 'dart']);
+  assert.equal(vn.unverifiedRequirements.length, 3);
+  assert.match(vn.unverifiedRequirements[0], /tiếng Anh|IELTS/i);
+  assert.match(vn.unverifiedRequirements[1], /chứng chỉ AWS/i);
+  assert.match(vn.unverifiedRequirements[2], /TP\.HCM/i);
+  assert.equal(vn.unverifiedRequirements.some((item) => /Giao tiếp tốt/i.test(item)), false);
+  assert.equal(vn.tags.includes('flutter'), true);
+  assert.equal(vn.tags.includes('dart'), true);
+});
+
+test('extractJobTags handles inline headings and avoids treating requirement lines as bare headings', () => {
+  const bareLine = extractJobTags({
+    title: 'Mobile Engineer',
+    description: [
+      'Requirements',
+      'Must have Kotlin',
+    ].join('\n'),
+  });
+  assert.deepEqual(bareLine.mustHaveGroups, [['kotlin']]);
+
+  const colonHeading = extractJobTags({
+    title: 'Backend Engineer',
+    description: [
+      'Required skills:',
+      '- Go',
+    ].join('\n'),
+  });
+  assert.deepEqual(colonHeading.mustHaveGroups, [['go']]);
+
+  const vnInline = extractJobTags({
+    title: 'Mobile Engineer',
+    description: [
+      'Bắt buộc: Kotlin, Flutter',
+      'Ưu tiên: Docker',
+      '- Strong communication skills',
+    ].join('\n'),
+  });
+  assert.deepEqual(vnInline.mustHaveGroups, [['kotlin'], ['flutter']]);
+  assert.equal(vnInline.mustHaveTags.includes('docker'), false);
+  assert.equal(vnInline.tags.includes('docker'), false);
+  assert.equal(vnInline.tagEvidence.kotlin, 'Bắt buộc: Kotlin, Flutter');
+});
+
+test('extractJobTags parses mixed conjunction+disjunction clauses and flags ambiguous unparenthesized lines', () => {
+  const enGrouped = extractJobTags({
+    title: 'Mobile Engineer',
+    description: [
+      'Requirements',
+      '- Must have Java and (Kotlin or Swift)',
+    ].join('\n'),
+  });
+  assert.deepEqual(enGrouped.mustHaveGroups, [['java'], ['kotlin', 'swift']]);
+  assert.deepEqual(enGrouped.unverifiedRequirements, []);
+
+  const vnGrouped = extractJobTags({
+    title: 'Mobile Engineer',
+    description: [
+      'Yêu cầu bắt buộc',
+      '- Java và (Kotlin hoặc Swift)',
+    ].join('\n'),
+  });
+  assert.deepEqual(vnGrouped.mustHaveGroups, [['java'], ['kotlin', 'swift']]);
+  assert.deepEqual(vnGrouped.unverifiedRequirements, []);
+
+  const ambiguous = extractJobTags({
+    title: 'Platform Engineer',
+    description: [
+      'Requirements',
+      '- Must have Python or Go and Kubernetes',
+    ].join('\n'),
+  });
+  assert.deepEqual(ambiguous.mustHaveGroups, []);
+  assert.equal(ambiguous.unverifiedRequirements.length, 1);
+  assert.match(ambiguous.unverifiedRequirements[0], /Python or Go and Kubernetes/);
+});
+
+test('extractJobTags distinguishes general vs skill-specific experience years with requirements and tagEvidence excerpts', () => {
+  const res = extractJobTags({
+    title: 'Mobile Engineer',
+    description: [
+      'Requirements',
+      '- 3+ years of software engineering experience',
+      '- Tối thiểu 4 năm kinh nghiệm lập trình',
+      '- 5+ years of Kotlin',
+      '- 3 năm kinh nghiệm Flutter',
+    ].join('\n'),
+  });
+  const exp = res.requirements.find((r) => r.kind === 'experience');
+  assert.ok(exp);
+  assert.equal(exp.minYears, 4);
+  assert.equal(exp.mandatory, true);
+  assert.match(exp.excerpt, /4 năm kinh nghiệm/);
+
+  const skillExps = res.requirements.filter((r) => r.kind === 'skill-experience');
+  assert.equal(skillExps.length, 2);
+  assert.deepEqual(
+    skillExps.map((r) => ({ id: r.id, minYears: r.minYears, tags: r.tags, excerpt: r.excerpt })),
+    [
+      { id: 'skill-experience:kotlin:5', minYears: 5, tags: ['kotlin'], excerpt: '5+ years of Kotlin' },
+      { id: 'skill-experience:flutter:3', minYears: 3, tags: ['flutter'], excerpt: '3 năm kinh nghiệm Flutter' },
+    ],
+  );
+  assert.equal(res.tagEvidence.kotlin, '5+ years of Kotlin');
+  assert.equal(res.tagEvidence.flutter, '3 năm kinh nghiệm Flutter');
+});

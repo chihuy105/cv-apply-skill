@@ -2187,6 +2187,8 @@ test('beginSubmit refuses when profile tags or CV revision change after prepareA
     assert.equal(plan.ready, true);
     assert.ok(plan.cvDecision.fingerprint);
     assert.deepEqual(plan.cvDecision.matchedSkills, ['Python', 'PostgreSQL']);
+    assert.ok(plan.cvDecision.fitSummary);
+    assert.equal(plan.cvDecision.fitSummary.metCount, 3);
     withLock(home, () => acquireApplyLock(home, jobId, NOW));
     const { token } = issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, screenshots: 2, now: NOW });
     updateDocument(home, 'profiles', (doc) => {
@@ -2349,4 +2351,31 @@ test('beginSubmit enforces account binding and completeSubmit preserves pending 
   const legacyDone = completeSubmit(legacy.home, { jobId: legacy.jobId, confirmedBy: 'user', now: NOW, timeZone: TZ });
   assert.equal(legacyDone.outcome, 'recorded');
   assert.equal(legacyDone.application.accountEmail, null);
+});
+
+test('prepareApply includes fitSummary and blocks unattended when mandatory skill-duration or experience is unclear', (t) => {
+  const { home, jobId } = setupReadyHome(t);
+  updateDocument(home, 'config', (config) => enableUnattended(config, true, NOW));
+  updateDocument(home, 'profiles', (doc) => {
+    doc.profiles[0].yearsOfExperience = 6;
+  });
+  updateDocument(home, 'jobs', (doc) => {
+    writeJobDescription(
+      home,
+      doc.jobs[jobId],
+      'Requirements\n- 5+ years of Python\n- PostgreSQL\n- AWS',
+      { source: 'board-api', now: NOW },
+    );
+  });
+  decideCvForJob(home, {}, { jobId, now: NOW });
+
+  const assisted = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(assisted.ready, true);
+  assert.ok(assisted.cvDecision.fitSummary);
+  assert.equal(assisted.cvDecision.fitSummary.unclearCount, 1);
+
+  const auto = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+  assert.equal(auto.ready, false);
+  assert.equal(gateOf(auto, 'unattended').ok, false);
+  assert.match(gateOf(auto, 'unattended').reason, /skill-specific duration/i);
 });
