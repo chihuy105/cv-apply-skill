@@ -23,45 +23,59 @@ Ask all of these in one message, as a short numbered list:
 3. Where they live and whether remote only; any other countries to try in order.
 4. A check on their LinkedIn account, which they do themselves: the email on their CV is one of the confirmed emails under LinkedIn Settings, Sign in & security, Email addresses, and their phone number is saved there. Easy Apply uses the email and phone LinkedIn already shows, and cv-apply never changes them, so a different email stops every LinkedIn application.
 
-Then do, without asking anything else: setup step 1 (CVBuilderKit connector), the CV import or local PDF, and `profile from-url` for each pasted URL.
+Then do, without asking anything else: setup step 1 (CVBuilderKit connector — and only after confirming the account, read `list_cvs` including any `tags` and, if offered, `list_application_answers` for CVBuilderKit's `onboarding-*` answers), the CV import or local PDF, and `profile from-url` for each pasted URL.
 
 ### Message 2: confirm what you read, and the answers cv-apply cannot guess
 
-From the CV and the pasted URLs, work out and show in one message, to be confirmed with one reply: the job areas, each profile's name, keywords, work types, seniority and years of experience, and the applicant details from the CV header (setup step 9; the email must be the one from message 1, item 4).
-In the same message ask for the standard answers (`references/applications.md`, "Save standard answers"): work authorisation per country, visa sponsorship, salary expectation with currency, notice period, years of experience, relocation.
-Also ask: companies to never apply to (current employer), company job boards to watch (optional), and the daily cap (explain the cap and the LinkedIn ramp in one sentence, recommend 2 for the first week; any cap above 0 needs the account-ban acceptance in message 3).
-Also ask: should the AI write answers to required free-text questions such as "Why do you want to join us?" itself (recommended for full autonomy) or leave jobs with such questions for the user.
+From the CV, CVBuilderKit onboarding (`list_cvs` tags and the 8 `onboarding-*` IDs when present: `onboarding-work-type`, `onboarding-preferred-location`, `onboarding-work-authorisation`, `onboarding-visa-sponsorship`, `onboarding-salary`, `onboarding-notice-period`, `onboarding-years-experience`, `onboarding-relocation`), and the pasted URLs, work out and show in one message, to be confirmed with one reply: the job areas, each profile's name, keywords, work types, seniority and years of experience, and the applicant details from the CV header (setup step 9; keep preferred work location separate from current residence, and note that the email must be the one from message 1, item 4).
+In the same message:
+- Ask **which job sites** cv-apply should apply on (LinkedIn Easy Apply, Greenhouse, Lever — naming only the sites that fit their search/boards), and tell them declined sites stay off.
+- Check `<cv-apply> question standard` `coverage.missingItems` (and `coverage.unresolvedLocations`) for their selected countries and pay periods, show any matching CVBuilderKit onboarding answers for one confirmation, and ask for any still-missing standard answers (`references/applications.md`, "Save standard answers" — keeping "ask me" available for any item they prefer to answer per job).
+- Ask: companies to never apply to (current employer), company job boards to watch (optional), and the daily cap (explain the cap and the LinkedIn ramp in one sentence, recommend 2 for the first week; any cap above 0 needs the account-ban acceptance in message 3).
+- Ask: should the AI write answers to required free-text questions such as "Why do you want to join us?" itself (recommended for full autonomy) or leave jobs with such questions for the user.
 
-Save every answer the user gave with the commands setup.md names, in one go.
-Do setup step 10 (PDFs), step 4 and step 5 as setup.md says; step 5, signing in to LinkedIn in cv-apply's own window, is the only thing the user does by hand besides messages.
+Save every non-consent answer the user gave with the commands setup.md names, in one go (profiles, blocklist, boards, applicant details, standard answers, PDFs).
+Do setup step 4 (and step 5 ONLY if the user chose LinkedIn applying or LinkedIn discovery) as setup.md says; when LinkedIn is chosen, step 5 (signing in to LinkedIn in cv-apply's own window) is the only thing the user does by hand besides messages.
 
 ### Check the machine before asking for consent
 
-Run `<cv-apply> autopilot preflight --network`.
-Read `setupComplete`, `ready`, `canSendNow`, `routes`, `queue`, `nextRestart`, `blockers`, `warnings` and `info`:
+Run `<cv-apply> autopilot preflight --before-consent` with `--site <source>` for each job site the user chose (adding `--network` ONLY when LinkedIn was chosen).
+Read `machineReady`, `machineBlockers`, `consentBlockers`, `setupComplete`, `ready`, `canSendNow`, `routes`, `queue`, `nextRestart`, `blockers`, `warnings` and `info`:
 
-- `setupComplete` is true when all setup requirements are done, independent of the daily schedule, temporary pauses or an empty queue.
+- Check `machineReady` and fix **only** `machineBlockers` first (for example `setup`, `agent-browser`, `applicant`, `profiles`, `connector`, or `linkedin-sign-in` when LinkedIn was chosen). Never try to clear `consentBlockers` (`cap`, `apply-source`, `linkedin-consent`) before Message 3!
+- Check `reviewer-check` in `info`: before offering unattended sending, verify that this agent can run a separate read-only reviewer sub-agent (`references/applying.md`, "The loop") to inspect filled form screenshots. If this host cannot run a separate read-only sub-agent, tell the user plainly and offer assisted mode (where the user types `send` after reviewing each filled form) instead of autopilot.
+- `setupComplete` is true when all setup requirements (both machine and consent) are done, independent of the daily schedule, temporary pauses or an empty queue.
 - `ready` is true when `setupComplete` is true and at least one enabled automation route (`greenhouse`, `lever`, `linkedin`) can operate right now, even if the shortlist queue is empty and discovery is still needed.
 - `canSendNow` is true only when `setupComplete`, the autopilot and unattended switches, an available route and at least one eligible shortlisted job on that available route all hold.
-- Fix every setup blocker you can yourself and ask the user, in one message, for the rest.
 - When `setupComplete` is true and `ready` is false, report why each enabled route cannot operate (`routes.<source>.reasons`), distinguish global local-day pause (`pausedToday`) from LinkedIn UTC-day pause (`linkedinPausedToday`) and `effectivePaused`, label raw quota vs `effectiveRemaining` (zero while paused, locked or outside hours) and give `nextRestart` (`local` time with `timeZone` and ISO `at`, subject to recheck; null for off switches, discovery lock or external browser apply).
 - Never suggest toggling or clearing a pause, and never bypass or retry a stop.
 - `linkedin-network` warning: this computer's direct connection check to LinkedIn failed. That check is not cv-apply's browser, which may still open LinkedIn; a discovery run shows whether it does. Say so in plain words, and never claim the browser cannot open LinkedIn on this warning alone. Only when a discovery run cannot load LinkedIn pages either, say that LinkedIn Easy Apply jobs will fail until that works, while Greenhouse and Lever jobs are unaffected, and let the user decide whether to continue with the other job sites only. Never use a VPN, proxy or another browser to get around it (hard rule 6).
 - `connector` blocker: the CVBuilderKit sign-in is missing or expired. Every application is put on the dashboard through that connector, never by using a browser on the website (hard rule 14), so autopilot does not start without it. Start the sign-in yourself so the user only finishes it in their browser (setup step 1, "Open the sign-in page": the `authenticate` tool, then `<cv-apply> connector open`, which opens the browser; when that tool is not offered, run `claude mcp login <server name>` yourself on Claude Code or `codex mcp login <server name>` on Codex, after telling the user a page will open). Never ask the user to type a command for it. Wait until they say they are done, call `list_cvs`, run `connector record --cv-count <n>`, and run the preflight again.
-- `standard-answers` warning: jobs that ask a topic with no saved answer wait for the user. Offer to save them now.
+- `standard-answers` warning: jobs that ask a destination country, currency or topic with no saved answer wait for the user. Offer to save them now (or note any left as "ask me").
 
 ### Message 3: the one consent
 
-Show these word for word, together in one message, and ask one question: "Do you accept both, so cv-apply can apply on its own?":
+Compare the job sites and AI-answers choice the user picked against `status.apply.sources` and `status.apply.unattended.aiAnswers.on`: name the **exact job sites** that will be turned on, any previously enabled site or AI-answers switch that will be turned OFF because the user declined it, and confirm that declined sites stay off.
 
-1. When LinkedIn applying is wanted: the warning that `<cv-apply> apply on linkedin` prints.
-2. When the cap is above 0: the cap warning of setup step 6.
-3. The autopilot notice: `<cv-apply> autopilot on` without `--accept-risk` prints it and refuses.
-4. When the user chose AI answers: the AI answers notice that `<cv-apply> apply unattended ai-answers on` prints.
+Show every applicable notice below word for word, together in one message, before running any enable command, and ask one question: "Do you accept these notices, so cv-apply can apply on its own on the sites named above?":
 
-Only after a clear yes, run each of these on its own: `cap set <n> --accept-risk`, `apply on linkedin --accept-risk` (when wanted), `apply on greenhouse` and `apply on lever`, `autopilot on --accept-risk`, and, when chosen, `apply unattended ai-answers on --accept-risk`.
+1. When LinkedIn is chosen: the exact warning that `<cv-apply> apply on linkedin` prints (without `--accept-risk`).
+2. When Greenhouse or Lever is chosen for the first time: this exact company-form notice:
+
+   > cv-apply will fill and send company job forms in a browser window you can watch. Some sites use automatic checks against automated forms; cv-apply stops at any check and never gets past one.
+
+3. When the cap is above 0: the cap warning of setup step 6.
+4. The autopilot notice: `<cv-apply> autopilot on` without `--accept-risk` prints it and refuses.
+5. When the user chose AI answers, show this exact notice word for word (do NOT rely on running `apply unattended ai-answers on`, because it refuses with a different message while unattended sending is still off):
+
+   > With AI answers on, during unattended sending the AI in your chat writes the answers to required free-text questions such as "Why do you want to join us?" from your CV and the job description, and cv-apply sends them without showing them to you first. A separate AI reviewer checks every filled form, these answers included, and nothing is sent unless it passes. The AI never writes answers to diversity (EEO), background-check, legal, salary, work-authorisation or notice-period questions, or to questions about facts only you know; a job with such a question still waits for you. Each AI-written answer is saved for that job only, marked as AI-written, and shows on your CVBuilderKit Application answers page once your answers sync. These answers go out in your name and cannot be recalled once sent. You can turn AI answers off at any time with apply unattended ai-answers off, and turning unattended sending off turns them off too. Do you want the AI to write and send these answers for you?
+
+Only after a clear yes:
+1. On returning users, first turn off any previously enabled site or AI-answers switch the user declined (`<cv-apply> apply off <source>`, `<cv-apply> apply unattended ai-answers off`).
+2. Enable **only** the exact sites the user chose (`apply on linkedin --accept-risk`, `apply on greenhouse`, `apply on lever` — never turn on a declined site), run `cap set <n> --accept-risk`, run `autopilot on --accept-risk`, and (when chosen) run `apply unattended ai-answers on --accept-risk`.
+3. Run `<cv-apply> status` to verify the exact active switches match what the user agreed to.
 `autopilot on` checks `setupComplete` again (independent of schedule, pauses or queue) and refuses while a setup blocker is left; tell the user which, fix it and run it again.
-A no turns nothing on: tell the user setup is saved and they can say "turn on autopilot" later.
+A no turns nothing on: tell the user setup is saved, declined sites remain off, and they can say "turn on autopilot" later.
 
 Finish with: how to turn it off, where results appear (`https://cvbuilderkit.com/applications` and "show my autopilot report"), and when the next run happens (see "Make it recurring").
 Then offer to do the first run now. Suggest the user watches that first run, because the windows are visible.
@@ -84,11 +98,13 @@ The user does not need to be at the computer, but the computer must be on, cv-ap
    When `list_cvs` returns `account.email`, run `<cv-apply> apply account` with that fresh JSON on a quoted heredoc.
    - If `status` is `unbound` or `mismatch`, or any unsynced entry is `held` (`unowned` or `wrong_account`): in an interactive run, ask the user one plain grouped question (`references/applications.md`, "Reconcile unowned or held applications") or offer to switch accounts; in a scheduled or unattended run, stop and report the held items or account mismatch in step 9 instead of asking, rebinding, or bulk-claiming anything.
    - When the bound account matches and ready unsynced entries exist (or entries wait on an earlier account and now match the live account), sync only those matching entries with `<cv-apply> apply sync <jobId>` without asking a recurring confirmation prompt; also sync answers if the bank is bound.
-3. Find new jobs: `references/discovery.md` for the browser path you picked at onboarding (Claude in Chrome when the profile's LinkedIn reads fail in agent-browser). A guard stop (exit 3) on one source never stops the others; do not retry it.
+3. Find new jobs: `references/discovery.md` for the browser path you picked at onboarding (Claude in Chrome when the profile's LinkedIn reads fail in agent-browser). When LinkedIn applying is declined/off and the user only searches company boards (or ITviec/TopDev), pass explicit `--source` flags (for example `--source greenhouse --source lever`) to `discover` so LinkedIn is not opened. A guard stop (exit 3) on one source never stops the others; do not retry it.
 4. `<cv-apply> autopilot shortlist`. It decides every new job that has a description (and recomputes stale saved decisions), picks the ones that fit a profile at 75% or more without review triggers, work type and blocklist included, includes `matchedSkills` in each shortlisted summary, and shortlists up to the queue size. Jobs in `needsReview` (such as generic-only matches, missing or unverified must-haves, keyword-only skills, or unverified external candidates), `needsVariant` or `noDescription` are left for the report; never create a tailored CV copy during autopilot.
 5. `<cv-apply> apply ready`. For each shortlisted job, follow its selected `source` and `route` (`route.id`), passing `--route <route.id>` to `apply questions`, `apply prepare`, `question list --job`, and `question answer` whenever `route.id` differs from `jobId` or another route would be chosen by default (for example, an EU Greenhouse job whose unattended route is a LinkedIn Easy Apply alternate, or a job with a Lever alternate behind a Greenhouse primary), and bring it to a plan that is ready for unattended sending, without the user:
    - Greenhouse or Lever: `apply questions <jobId>` (with `--route <route.id>` when needed).
-   - LinkedIn Easy Apply whose plan says the form is not known yet: `apply prepare <jobId>` (no `--unattended`, with `--route <route.id>` when needed), then `apply fill <jobId>`; this first fill only reads the questions, never fills or sends, and stops with `read` or `unplanned`. Run it only while the plan's `form.known` is false.
+   - LinkedIn Easy Apply whose plan says `form.progress` is `"unread"` (`form.known` is false and no partial form is saved yet): `apply prepare <jobId>` (no `--unattended`, with `--route <route.id>` when needed), then `apply fill <jobId>`; this first discovery only reads without uploading, filling or sending.
+     Run it only while `form.progress` is `"unread"`, never when `form.progress` is `"partial"`.
+     If that discovery stops partial (for example needing CV upload or answers before advancing), or if the form is already `"partial"`, never resume it during autopilot; leave it for the report so the user can approve continuing later.
    - Answer what saved data answers: standard answers apply themselves; with AI answers on, write free-text answers as `references/applying.md`, "Write AI answers", says (passing `--route <route.id>` to `question list --job` and `question answer` when needed). Never answer a question about work authorisation, pay, notice period, legal consent, background checks or demographics unless the user's own saved answer covers it.
    - A job that still has an unanswered required question, a blocker or a stop is not asked about: leave it for the report and go on to the next job.
 6. For every job whose `apply prepare <jobId> --unattended` is ready on an available route (`routes.<source>.available`), run the loop in `references/applying.md`, "The loop" (fresh `list_cvs` before fill and before send, fill, a separate reviewer sub-agent, `apply send` with both `account` and `autoReview` on quoted single-line JSON stdin, and guarded `apply sync` afterwards).

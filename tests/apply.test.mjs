@@ -32,7 +32,7 @@ import { abortBrowserApply, startBrowserApply } from '../scripts/lib/browser-app
 import { allowance, normalizeLimits, submittedRecords } from '../scripts/lib/apply-limits.mjs';
 import { withRunLock } from '../scripts/lib/discover.mjs';
 import { parseGreenhouseForm } from '../scripts/lib/forms.mjs';
-import { answerQuestion, loadForm, mentionsSensitive, questionIdFor, requireJobId, saveForm, setStandardAnswer } from '../scripts/lib/questions.mjs';
+import { answerQuestion, loadForm, mentionsSensitive, questionIdFor, requireJobId, resolveForm, saveForm, setStandardAnswer } from '../scripts/lib/questions.mjs';
 import { disableApply, disableUnattended, disableUnattendedAiAnswers, enableApply, enableUnattended, enableUnattendedAiAnswers, setApplicant, upsertProfile, useAutoPdf } from '../scripts/lib/settings.mjs';
 import { UserError, acquireApplyLock, initHome, readApplyLock, readDocument, readOptionalDocument, updateDocument, withLock } from '../scripts/lib/store.mjs';
 import { SAMPLE_CV_TEXT, buildPdf } from './helpers/pdf-fixtures.mjs';
@@ -841,6 +841,189 @@ test('issueToken and beginSubmit enforce lock, single-use burn, expiry, screen h
   );
 });
 
+test('issueToken and beginSubmit reject absent, partial, and downgraded LinkedIn forms even with identical fields and ready plan', (t) => {
+  const { home, profileId, cvId } = setupReadyHome(t);
+  const liJobId = 'linkedin:4000000099';
+  updateDocument(home, 'config', (config) => {
+    enableApply(config, 'linkedin', true, NOW);
+    config.browser.signedInAt = NOW;
+  });
+  updateDocument(home, 'jobs', (doc) => {
+    const entry = {
+      id: liJobId,
+      source: 'linkedin',
+      sourceId: '4000000099',
+      url: 'https://www.linkedin.com/jobs/view/4000000099/',
+      title: 'Backend Engineer',
+      company: 'LinkedIn Co',
+      location: 'Remote, Canada',
+      easyApply: true,
+      status: 'potential',
+      selectedProfileId: profileId,
+      workType: 'remote',
+      descriptionSha256: null,
+      alternates: [],
+    };
+    entry.cvDecision = makeFreshDecision(home, entry, { cvId, profileId, overlapPercent: 85 });
+    doc.jobs[liJobId] = entry;
+  });
+
+  const unreadPlan = prepareApply(home, liJobId, { now: NOW, timeZone: TZ });
+  assert.equal(unreadPlan.ready, true);
+  assert.equal(unreadPlan.form.known, false);
+  assert.equal(unreadPlan.form.progress, 'unread');
+  withLock(home, () => acquireApplyLock(home, liJobId, NOW));
+  assert.throws(
+    () => issueToken(home, { jobId: liJobId, planSha256: unreadPlan.planSha256, screenSha256: SCREEN_SHA, screenshots: 2, now: NOW }),
+    UserError,
+  );
+  abortApply(home, liJobId, { now: NOW });
+
+  const fields = [
+    {
+      fieldKey: 'li-32963561420',
+      label: 'How many years of work experience do you have with React.js?',
+      description: '',
+      required: true,
+      kind: 'text',
+      multiline: false,
+      options: [],
+      block: null,
+      questionId: 'q-react-years',
+      revealed: true,
+    },
+  ];
+  saveForm(home, liJobId, {
+    source: 'linkedin',
+    formUrl: 'https://www.linkedin.com/jobs/view/4000000099/',
+    readFrom: 'https://www.linkedin.com/jobs/view/4000000099/',
+    fetchedAt: NOW,
+    fields,
+    standard: [],
+    onScreenOnly: [],
+    progress: { state: 'partial', complete: false, needs: 'continue', step: { current: 2, total: 4 }, unsavable: false, updatedAt: NOW, completedAt: null },
+  });
+  answerQuestion(home, { jobId: liJobId, questionId: 'q-react-years', value: '6', scope: 'global' }, { now: NOW });
+
+  const partialPlan = prepareApply(home, liJobId, { now: NOW, timeZone: TZ });
+  assert.equal(partialPlan.ready, true);
+  assert.equal(partialPlan.form.known, false);
+  assert.equal(partialPlan.form.progress, 'partial');
+  withLock(home, () => acquireApplyLock(home, liJobId, NOW));
+  assert.throws(
+    () => issueToken(home, { jobId: liJobId, planSha256: partialPlan.planSha256, screenSha256: SCREEN_SHA, screenshots: 2, now: NOW }),
+    UserError,
+  );
+  abortApply(home, liJobId, { now: NOW });
+
+  saveForm(home, liJobId, {
+    source: 'linkedin',
+    formUrl: 'https://www.linkedin.com/jobs/view/4000000099/',
+    readFrom: 'https://www.linkedin.com/jobs/view/4000000099/',
+    fetchedAt: NOW,
+    fields,
+    standard: [],
+    onScreenOnly: [],
+    progress: { state: 'complete', complete: true, needs: null, step: { current: 4, total: 4 }, unsavable: false, updatedAt: NOW, completedAt: NOW },
+  });
+  const completePlan = prepareApply(home, liJobId, { now: NOW, timeZone: TZ });
+  assert.equal(completePlan.ready, true);
+  assert.equal(completePlan.form.known, true);
+  assert.equal(completePlan.form.progress, 'complete');
+
+  withLock(home, () => acquireApplyLock(home, liJobId, NOW));
+  const issuedForDeleted = issueToken(home, { jobId: liJobId, planSha256: completePlan.planSha256, screenSha256: SCREEN_SHA, screenshots: 2, now: NOW });
+  rmSync(join(home, 'forms/linkedin_4000000099.json'));
+  assert.throws(
+    () => issueToken(home, { jobId: liJobId, planSha256: completePlan.planSha256, screenSha256: SCREEN_SHA, screenshots: 2, now: NOW }),
+    UserError,
+  );
+  assert.throws(
+    () => beginSubmit(home, { jobId: liJobId, token: issuedForDeleted.token, planSha256: completePlan.planSha256, screenSha256: SCREEN_SHA, now: NOW, timeZone: TZ, random: () => 0 }),
+    UserError,
+  );
+
+  saveForm(home, liJobId, {
+    source: 'linkedin',
+    formUrl: 'https://www.linkedin.com/jobs/view/4000000099/',
+    readFrom: 'https://www.linkedin.com/jobs/view/4000000099/',
+    fetchedAt: NOW,
+    fields,
+    standard: [],
+    onScreenOnly: [],
+    progress: { state: 'complete', complete: true, needs: null, step: { current: 4, total: 4 }, unsavable: false, updatedAt: NOW, completedAt: NOW },
+  });
+  const issuedForDowngrade = issueToken(home, { jobId: liJobId, planSha256: completePlan.planSha256, screenSha256: SCREEN_SHA, screenshots: 2, now: NOW });
+  saveForm(home, liJobId, {
+    source: 'linkedin',
+    formUrl: 'https://www.linkedin.com/jobs/view/4000000099/',
+    readFrom: 'https://www.linkedin.com/jobs/view/4000000099/',
+    fetchedAt: NOW,
+    fields,
+    standard: [],
+    onScreenOnly: [],
+    progress: { state: 'partial', complete: false, needs: 'continue', step: { current: 2, total: 4 }, unsavable: false, updatedAt: NOW, completedAt: null },
+  });
+  assert.throws(
+    () => issueToken(home, { jobId: liJobId, planSha256: completePlan.planSha256, screenSha256: SCREEN_SHA, screenshots: 2, now: NOW }),
+    UserError,
+  );
+  assert.throws(
+    () => beginSubmit(home, { jobId: liJobId, token: issuedForDowngrade.token, planSha256: completePlan.planSha256, screenSha256: SCREEN_SHA, now: NOW, timeZone: TZ, random: () => 0 }),
+    UserError,
+  );
+
+  saveForm(home, liJobId, {
+    source: 'linkedin',
+    formUrl: 'https://www.linkedin.com/jobs/view/4000000099/',
+    readFrom: 'https://www.linkedin.com/jobs/view/4000000099/',
+    fetchedAt: NOW,
+    fields,
+    standard: [],
+    onScreenOnly: [],
+    progress: { state: 'complete', complete: true, needs: null, step: { current: 4, total: 4 }, unsavable: false, updatedAt: NOW, completedAt: NOW },
+  });
+  const issuedForLegacy = issueToken(home, { jobId: liJobId, planSha256: completePlan.planSha256, screenSha256: SCREEN_SHA, screenshots: 2, now: NOW });
+  saveForm(home, liJobId, {
+    source: 'linkedin',
+    formUrl: 'https://www.linkedin.com/jobs/view/4000000099/',
+    readFrom: 'https://www.linkedin.com/jobs/view/4000000099/',
+    fetchedAt: NOW,
+    fields,
+    standard: [],
+    onScreenOnly: [],
+  });
+  assert.throws(
+    () => issueToken(home, { jobId: liJobId, planSha256: completePlan.planSha256, screenSha256: SCREEN_SHA, screenshots: 2, now: NOW }),
+    UserError,
+  );
+  assert.throws(
+    () => beginSubmit(home, { jobId: liJobId, token: issuedForLegacy.token, planSha256: completePlan.planSha256, screenSha256: SCREEN_SHA, now: NOW, timeZone: TZ, random: () => 0 }),
+    UserError,
+  );
+
+  const tamperedPath = join(home, 'submissions/linkedin_4000000099/plan.json');
+  const forged = { ...partialPlan, mode: 'assisted', ready: true };
+  delete forged.planSha256;
+  delete forged.planFile;
+  writeFileSync(tamperedPath, `${JSON.stringify(forged, null, 2)}\n`, { mode: 0o600 });
+  const forgedSha = sha256(readFileSync(tamperedPath));
+  saveForm(home, liJobId, {
+    source: 'linkedin',
+    formUrl: 'https://www.linkedin.com/jobs/view/4000000099/',
+    readFrom: 'https://www.linkedin.com/jobs/view/4000000099/',
+    fetchedAt: NOW,
+    fields,
+    standard: [],
+    onScreenOnly: [],
+    progress: { state: 'complete', complete: true, needs: null, step: { current: 4, total: 4 }, unsavable: false, updatedAt: NOW, completedAt: NOW },
+  });
+  assert.throws(
+    () => issueToken(home, { jobId: liJobId, planSha256: forgedSha, screenSha256: SCREEN_SHA, screenshots: 2, now: NOW }),
+    UserError,
+  );
+});
+
 test('pending lifecycle, completeSubmit, CLI confirm, removePending, and recordApplyStop work end to end', (t) => {
   const { home, jobId } = setupReadyHome(t);
   const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
@@ -1544,53 +1727,96 @@ test('prepareApply plans LinkedIn Easy Apply fields, saved form questions, and L
   const initial = prepareApply(home, liJobId, { now: NOW, timeZone: TZ });
   assert.equal(initial.ready, true);
   assert.equal(initial.form.known, false);
+  assert.equal(initial.form.progress, 'unread');
   assert.equal(initial.form.onScreen, true);
   assert.deepEqual(
     initial.fields.map((f) => f.fieldKey),
     ['resume', 'linkedin-email', 'linkedin-phone'],
   );
 
+  const liFields = [
+    {
+      fieldKey: 'li-32963561420',
+      label: 'How many years of work experience do you have with React.js?',
+      description: '',
+      required: true,
+      kind: 'text',
+      multiline: false,
+      options: [],
+      block: null,
+      questionId: 'q-react-years',
+      revealed: true,
+    },
+    {
+      fieldKey: 'li-32963561428',
+      label: 'Are you legally authorized to work in Canada?',
+      description: '',
+      required: true,
+      kind: 'yes-no',
+      multiline: false,
+      options: ['Yes', 'No'],
+      block: null,
+      questionId: 'q-canada-authorized',
+      revealed: true,
+    },
+  ];
   saveForm(home, liJobId, {
     source: 'linkedin',
     formUrl: 'https://www.linkedin.com/jobs/view/4000000001/',
     readFrom: 'https://www.linkedin.com/jobs/view/4000000001/',
     fetchedAt: NOW,
-    fields: [
-      {
-        fieldKey: 'li-32963561420',
-        label: 'How many years of work experience do you have with React.js?',
-        description: '',
-        required: true,
-        kind: 'text',
-        multiline: false,
-        options: [],
-        block: null,
-        questionId: 'q-react-years',
-        revealed: true,
-      },
-      {
-        fieldKey: 'li-32963561428',
-        label: 'Are you legally authorized to work in Canada?',
-        description: '',
-        required: true,
-        kind: 'yes-no',
-        multiline: false,
-        options: ['Yes', 'No'],
-        block: null,
-        questionId: 'q-canada-authorized',
-        revealed: true,
-      },
-    ],
+    fields: liFields,
     standard: [],
     onScreenOnly: [],
   });
-  answerQuestion(home, { jobId: liJobId, questionId: 'q-react-years', value: '6', scope: 'global' }, { now: NOW });
 
+  const legacyUnanswered = prepareApply(home, liJobId, { now: NOW, timeZone: TZ });
+  assert.equal(legacyUnanswered.ready, false);
+  assert.equal(legacyUnanswered.form.known, false);
+  assert.equal(legacyUnanswered.form.progress, 'partial');
+  assert.equal(legacyUnanswered.form.legacy, true);
+  assert.deepEqual(legacyUnanswered.gates.filter((g) => !g.ok).map((g) => g.gate), ['questions']);
+
+  answerQuestion(home, { jobId: liJobId, questionId: 'q-react-years', value: '6', scope: 'global' }, { now: NOW });
   setStandardAnswer(home, { topic: 'work-authorisation', value: 'Yes', country: 'Canada' }, { now: NOW });
+
+  const legacyResolved = resolveForm(home, liJobId);
+  assert.equal(legacyResolved.progress.state, 'partial');
+  assert.equal(legacyResolved.progress.legacy, true);
+  assert.equal(legacyResolved.questions.length, 2);
+
+  const legacyAssisted = prepareApply(home, liJobId, { now: NOW, timeZone: TZ });
+  assert.equal(legacyAssisted.ready, true);
+  assert.equal(legacyAssisted.form.known, false);
+  assert.equal(legacyAssisted.form.progress, 'partial');
+  assert.equal(legacyAssisted.form.legacy, true);
+  assert.ok(legacyAssisted.fields.some((f) => f.fieldKey === 'li-32963561420'));
+
+  updateDocument(home, 'config', (config) => enableUnattended(config, true, NOW));
+  const legacyAuto = prepareApply(home, liJobId, { unattended: true, now: NOW, timeZone: TZ });
+  assert.equal(legacyAuto.ready, false);
+  assert.deepEqual(legacyAuto.gates.filter((g) => !g.ok).map((g) => g.gate), ['unattended']);
+  assert.match(gateOf(legacyAuto, 'unattended').reason, /--approve-plan/);
+
+  saveForm(home, liJobId, {
+    source: 'linkedin',
+    formUrl: 'https://www.linkedin.com/jobs/view/4000000001/',
+    readFrom: 'https://www.linkedin.com/jobs/view/4000000001/',
+    fetchedAt: NOW,
+    fields: liFields,
+    standard: [],
+    onScreenOnly: [],
+    progress: { state: 'complete', complete: true, needs: null, step: { current: 4, total: 4 }, unsavable: false, updatedAt: NOW, completedAt: NOW },
+  });
+
+  const resolvedComplete = resolveForm(home, liJobId);
+  assert.equal(resolvedComplete.progress.state, 'complete');
+  assert.equal(resolvedComplete.progress.complete, true);
 
   const withForm = prepareApply(home, liJobId, { now: NOW, timeZone: TZ });
   assert.equal(withForm.ready, true);
   assert.equal(withForm.form.known, true);
+  assert.equal(withForm.form.progress, 'complete');
   const reactField = withForm.fields.find((f) => f.fieldKey === 'li-32963561420');
   assert.ok(reactField);
   assert.equal(reactField.origin, 'question-bank');

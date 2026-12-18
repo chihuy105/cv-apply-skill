@@ -231,15 +231,16 @@ Use this in setup (step 9) and whenever the user wants to save, change or remove
 cv-apply uses a standard answer for a new question on any Greenhouse, Lever, Ashby or LinkedIn Easy Apply form only when the question asks exactly that, in wording it fully understands, and no answer saved for the question itself applies; otherwise it asks, and it never works out another value from a standard answer.
 Location questions (where the user lives, their city or their country of residence) are answered from the confirmed applicant details (setup step 9), never from a standard answer.
 
-1. Run `<cv-apply> question standard` and show the user what is saved (`answers`, each with its `reuse` line) and the location taken from the applicant details.
-2. Ask about each topic in `missing`, one at a time, in plain words; skip any the user does not want to save.
+1. Run `<cv-apply> question standard` and show the user what is saved (`answers`, each with its `reuse` line), the location taken from the applicant details, and `coverage` (`countries`, `unresolvedLocations`, `currencies`, `unsupportedCurrencies`, `missingItems`).
+2. Inspect `coverage.missingItems`, `coverage.unresolvedLocations` and `coverage.unsupportedCurrencies` before the first planned send (never stop just because a topic already has one answer for a different country or currency), grouping missing items by destination country and pay period. Ask in plain words; the user can say "ask me" to leave any country, currency or topic unanswered and answer it per job.
    Take every value only from the user's own words: never from the CV or another job, and never suggest one (hard rule 9).
-   - Work authorisation and sponsorship: ask in which countries they may work, then for each country they name whether they would need visa sponsorship to work there. Save one `work-authorisation` answer and one `sponsorship` answer per country.
-   - Salary: ask for the expected salary with its currency and whether it is per year, month or hour; save one answer per currency and period they give, with `currency` such as `USD/year`, and `value` the text they gave, such as `90000` or `90,000 - 110,000`.
+   - Work authorisation and sponsorship: each destination country in `coverage.countries` (plus any other country they want to apply in) needs its own `work-authorisation` and `sponsorship` answer. Ask whether they may work in each listed country and whether they would need visa sponsorship there (or want to leave it as "ask me"). Save one `work-authorisation` answer and one `sponsorship` answer per country.
+   - Unresolved locations: when `coverage.unresolvedLocations` lists city-only or ambiguous places without a country (such as `Ho Chi Minh City`), clarify the country with the user before relying on standard answers there.
+   - Salary: ask for the expected salary for each currency and pay period in `coverage.salary.missing` (or any currency and period they give, such as `USD/year`); save one answer per supported currency and period (`currency` such as `USD/year`, `value` the text they gave such as `90000` or `90,000 - 110,000`). Unsupported salary currencies in `coverage.unsupportedCurrencies` stay "ask me" per job.
    - Notice period: the text they give, such as `2 weeks` or `Immediately`.
-   - Years: their overall years of professional experience as a number; when setup step 2 recorded years of experience, ask whether that number is the one to use. Years with one skill or tool are asked for each job and never saved here.
+   - Years: their overall years of professional experience as a number; when setup step 2 recorded years of experience, ask whether that number is the one to use. Overall years of experience is never converted into years with a specific skill or tool; skill-specific years are asked for each job and never saved here.
    - Relocation: whether they are willing to relocate, Yes or No.
-3. Save each answer with:
+3. Save each answer with (on Windows PowerShell, pipe a single-quoted UTF-8 here-string `@' ... '@ | <cv-apply> question standard set` instead of `<<'STANDARD_JSON'`):
 
        <cv-apply> question standard set <<'STANDARD_JSON'
        {"topic": "<topic>", "value": <the answer>, "country": "<country>", "currency": "<CODE/year|month|hour>"}
@@ -252,7 +253,7 @@ Location questions (where the user lives, their city or their country of residen
    Diversity (EEO), background-check, legal-consent and employer questions never get a standard answer; they are answered for each job and EEO and background-check answers stay on this computer.
 4. To remove one, run `<cv-apply> question standard forget <topic>`, adding the country for `work-authorisation` and `sponsorship` or the currency for `salary`, such as `<cv-apply> question standard forget salary USD/year`.
 
-Standard answers stay on this computer and do not sync with CVBuilderKit.
+Standard answers remain local on this computer and separate from the synced question bank on CVBuilderKit.
 An answer saved with `question answer` for a question always wins over a standard answer, so to change what one job's question gets, answer that question.
 
 ## Sync answers with CVBuilderKit

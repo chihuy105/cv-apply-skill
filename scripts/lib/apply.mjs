@@ -10,7 +10,7 @@ import { formTarget, LEGACY_EU_GREENHOUSE } from './forms.mjs';
 import { LINKEDIN_MAX_PDF_BYTES } from './linkedin-apply.mjs';
 import { employerFileName, readLocalCv } from './local-cv.mjs';
 import { findSampleContentInPdf, readGeneratedPdf, readOwnPdf } from './pdf.mjs';
-import { loadForm, mentionsSensitive, requireJobId, resolveForm } from './questions.mjs';
+import { linkedInFormProgress, loadForm, mentionsSensitive, requireJobId, resolveForm } from './questions.mjs';
 import { MAX_REVIEW_SHOTS, listReviewShots } from './review-shots.mjs';
 import { sampleContentReason } from './sample-content.mjs';
 import { applicantOf, applySettings, companyKey, isLocalCvId, listApplySources } from './settings.mjs';
@@ -413,7 +413,14 @@ function buildFields({ home, job, route, applicant, pdf }) {
     }
     if (!resolved) {
       return {
-        form: { known: false, onScreen: true, source: 'linkedin', reason: 'LinkedIn Easy Apply questions are known only in the dialog; apply fill reads them first, then the plan lists them.' },
+        form: {
+          known: false,
+          progress: 'unread',
+          onScreen: true,
+          source: 'linkedin',
+          reason: 'LinkedIn Easy Apply questions are known only in the dialog; apply fill reads them first, then the plan lists them.',
+          next: `Show this plan to the user, then run apply fill ${job.id} to read the Easy Apply questions without uploading or filling anything.`,
+        },
         formGate,
         fields: standard,
         missing: [],
@@ -421,8 +428,52 @@ function buildFields({ home, job, route, applicant, pdf }) {
       };
     }
     const questions = questionFields(resolved, applicant);
+    const progress = resolved.progress ?? { state: 'partial', complete: false, legacy: true, needs: 'continue', step: null, unsavable: false, updatedAt: resolved.fetchedAt ?? null, completedAt: null };
+    if (progress.state !== 'complete') {
+      const reason = progress.legacy
+        ? 'This saved LinkedIn Easy Apply form has no completion record; user-approved continuation must verify it to Review.'
+        : progress.needs === 'needs-cv'
+          ? 'LinkedIn Easy Apply needs a CV upload or selection to advance; continuing requires user approval.'
+          : progress.needs === 'needs-answer'
+            ? 'LinkedIn Easy Apply needs answers for open questions; answer them and get user approval to continue.'
+            : 'LinkedIn Easy Apply is only partially read; continuing requires user approval.';
+      return {
+        form: {
+          known: false,
+          progress: 'partial',
+          legacy: progress.legacy === true,
+          needs: progress.needs ?? 'continue',
+          step: progress.step ?? null,
+          unsavable: progress.unsavable === true,
+          onScreen: true,
+          source: 'linkedin',
+          formUrl: resolved.formUrl,
+          readFrom: resolved.readFrom,
+          fetchedAt: resolved.fetchedAt,
+          updatedAt: progress.updatedAt ?? null,
+          counts: resolved.counts,
+          reason,
+          next: resolved.next,
+        },
+        formGate,
+        fields: [...standard, ...questions.fields],
+        missing: questions.missing,
+        onScreenOnly: [],
+      };
+    }
     return {
-      form: { known: true, onScreen: true, source: 'linkedin', formUrl: resolved.formUrl, readFrom: resolved.readFrom, fetchedAt: resolved.fetchedAt, counts: resolved.counts },
+      form: {
+        known: true,
+        progress: 'complete',
+        onScreen: true,
+        source: 'linkedin',
+        formUrl: resolved.formUrl,
+        readFrom: resolved.readFrom,
+        fetchedAt: resolved.fetchedAt,
+        updatedAt: progress.updatedAt ?? null,
+        completedAt: progress.completedAt ?? null,
+        counts: resolved.counts,
+      },
       formGate,
       fields: [...standard, ...questions.fields],
       missing: questions.missing,
@@ -731,9 +782,14 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
     } else if (activeRoute.source === 'greenhouse' && (activeRoute.region ?? greenhouseRegionOfUrl(activeRoute.url)) === 'eu') {
       unattendedReason = "cv-apply sends applications on Greenhouse's EU job boards only after the user types send.";
     } else if (formBundle.form.known !== true) {
-      unattendedReason = activeRoute.source === 'linkedin'
-        ? `cv-apply sends a LinkedIn job unattended only after apply fill read its Easy Apply questions; with the user, run apply prepare ${job.id}${assistedRouteFlag(home, config, job, activeRoute)} and apply fill ${job.id}, then answer the questions it saved.`
-        : 'cv-apply sends unattended only to Greenhouse and Lever forms it has read with apply questions.';
+      if (activeRoute.source === 'linkedin') {
+        const flag = assistedRouteFlag(home, config, job, activeRoute);
+        unattendedReason = formBundle.form.progress === 'partial'
+          ? `cv-apply sends a LinkedIn job unattended only after its Easy Apply form is completely read to the Review page; this saved form is partial${formBundle.form.legacy ? ' (legacy unmarked save)' : ''}. With the user, answer any open questions (question list --job ${job.id}${flag}), run apply prepare ${job.id}${flag}, and only with their approval run apply fill ${job.id} --approve-plan <planSha256> until it completes.`
+          : `cv-apply sends a LinkedIn job unattended only after apply fill read its Easy Apply questions; with the user, run apply prepare ${job.id}${flag} and apply fill ${job.id}, then answer the questions it saved.`;
+      } else {
+        unattendedReason = 'cv-apply sends unattended only to Greenhouse and Lever forms it has read with apply questions.';
+      }
     } else if (unknownBlocks.length > 0) {
       unattendedReason = `The form has questions cv-apply can only see on screen (${unknownBlocks.map((entry) => entry?.label || 'unnamed').join(', ').slice(0, 300)}); apply to this job with the user.`;
     } else if (declined.length > 0) {
@@ -957,6 +1013,26 @@ export function readyApply(home, { now = new Date().toISOString(), timeZone = sy
   };
 }
 
+export function assertLinkedInFormComplete(home, plan, job = null) {
+  if (!plan || plan.source !== 'linkedin') return;
+  if (!plan.form || plan.form.known !== true || plan.form.progress !== 'complete') {
+    throw new UserError(`The LinkedIn Easy Apply form in this apply plan for ${plan.jobId} is not complete; finish reading it to the Review page and run apply prepare ${plan.jobId} again.`);
+  }
+  const routeId = plan.route?.id ?? job?.id ?? plan.jobId;
+  let form;
+  try {
+    form = loadForm(home, routeId, { missingJobId: plan.jobId });
+  } catch (err) {
+    if (err instanceof UserError) {
+      throw new UserError(`The saved LinkedIn Easy Apply form for ${plan.jobId} is missing or incomplete; finish reading it and run apply prepare ${plan.jobId} again.`);
+    }
+    throw err;
+  }
+  if (form.source !== 'linkedin' || linkedInFormProgress(form)?.state !== 'complete') {
+    throw new UserError(`The saved LinkedIn Easy Apply form for ${plan.jobId} is partial or unverified; finish reading it with user approval and run apply prepare ${plan.jobId} again.`);
+  }
+}
+
 export function issueToken(home, { jobId, planSha256, screenSha256, screenshots, now = new Date().toISOString() }) {
   const id = canonicalIdOf(home, requireJobId(jobId));
   return withLock(home, () => {
@@ -995,6 +1071,7 @@ export function issueToken(home, { jobId, planSha256, screenSha256, screenshots,
     if ((plan.accountEmail ?? null) !== appsSync.accountEmail) {
       throw new UserError('The confirmed CVBuilderKit account changed since the apply plan was prepared; run apply prepare again.');
     }
+    assertLinkedInFormComplete(home, plan, job);
     const pendingDoc = readOptionalDocument(home, 'pending');
     if (!Array.isArray(pendingDoc.tokens)) pendingDoc.tokens = [];
     if (!Array.isArray(pendingDoc.pending)) pendingDoc.pending = [];
@@ -1082,6 +1159,7 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, acco
     if (!SUBMITTED_MODES.includes(plan.mode)) {
       throw new UserError(`The apply plan mode "${plan.mode}" cannot be submitted.`);
     }
+    assertLinkedInFormComplete(home, plan);
     let review = null;
     if (plan.mode === 'auto') {
       review = parseAutoReview(autoReview);

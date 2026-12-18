@@ -71,11 +71,14 @@ import { addLocalCv, listLocalCvs, readLocalCv, removeLocalCv, showLocalCv } fro
 import { planCvDeletion, recordDeletedCvs } from './lib/cv-delete.mjs';
 import { checkCvForSampleContent } from './lib/sample-content.mjs';
 import { systemTimeZone } from './lib/apply-limits.mjs';
-import { autopilotReadiness, checkReachable, preflightAutopilot, reportAutopilot, shortlistAutopilot } from './lib/autopilot.mjs';
+import { autopilotReadiness, checkReachable, normalizeRequestedSites, preflightAutopilot, reportAutopilot, shortlistAutopilot } from './lib/autopilot.mjs';
+import { probeEnvironment } from './lib/environment.mjs';
+import { runPractice } from './lib/practice.mjs';
 
 const USAGE = `Usage: cv-apply <command>
   init
   status [--browser chrome|agent-browser]
+  practice [--headless]
   connector record --cv-count <n>
   connector open              (the CVBuilderKit sign-in link on stdin; opens it in the default browser)
   browser mark-signed-in
@@ -106,7 +109,7 @@ const USAGE = `Usage: cv-apply <command>
   apply prepare <jobId> [--route <id|source>] [--allow-same-company] [--unattended]  (builds and checks the apply plan; sends nothing)
   apply ready  (read-only: every shortlisted job's blockers and open questions, and applications not on CVBuilderKit yet)
   apply browser-start <jobId> [--route chrome|devtools|other] / apply browser-abort <jobId>  (marks an application you submit in another browser, reading fresh list_cvs account on stdin for browser-start; no other application starts until it is recorded or dropped)
-  apply fill <jobId>            (fills the job's Greenhouse, Lever or Ashby form in its own window and stops for review with a send token; sends nothing)
+  apply fill <jobId> [--approve-plan <planSha256>]  (fills the job's Greenhouse, Lever, Ashby or LinkedIn Easy Apply form and stops for review with a send token; sends nothing; continuing a partial LinkedIn read requires --approve-plan)
   apply review <jobId>          (reads the open form window again; sends nothing)
   apply send <jobId> --token <token>  (sends the reviewed Greenhouse, Lever, Ashby or LinkedIn Easy Apply form once with the fresh list_cvs account on stdin, plus separate autoReview for an unattended plan)
   apply result <jobId>          (reads the form window again after apply send; never clicks)
@@ -120,7 +123,7 @@ const USAGE = `Usage: cv-apply <command>
   apply unattended retry <jobId>      (lets unattended sending try a job it stopped on again)
   apply unattended ai-answers on --accept-risk  (lets unattended sending send free-text answers the AI wrote; unattended sending must be on)
   apply unattended ai-answers off
-  autopilot preflight [--browser chrome|agent-browser] [--network]  (read-only: what stops hands-off applying; prints ready, blockers, warnings and info)
+  autopilot preflight [--browser chrome|agent-browser] [--network] [--before-consent] [--site <greenhouse|lever|linkedin>]...  (read-only: what stops hands-off applying; prints ready, blockers, warnings and info)
   autopilot on --accept-risk  (runs the preflight, then turns on autopilot and unattended sending; only after the user read the notice and said yes)
   autopilot off               (turns off autopilot and unattended sending)
   autopilot shortlist [--max <n>] [--profile <id>]...  (autopilot only: decides CVs for new jobs and shortlists the matching ones; sends nothing)
@@ -184,7 +187,7 @@ function parseJson(raw, label) {
 
 function agentBrowserVersion() {
   const bin = process.env.CV_APPLY_AGENT_BROWSER || 'agent-browser';
-  const result = spawnSync(bin, ['--version'], { encoding: 'utf8', timeout: 15000 });
+  const result = spawnSync(bin, ['--version'], { encoding: 'utf8', timeout: 15000, windowsHide: true });
   if (result.error || result.status !== 0) return null;
   return parseAgentBrowserVersion(result.stdout);
 }
@@ -196,9 +199,12 @@ function hasEntries(path) {
 function publicReadiness(readiness) {
   return {
     setupComplete: readiness.setupComplete,
+    machineReady: readiness.machineReady,
     ready: readiness.ready,
     canSendNow: readiness.canSendNow,
     setupBlockers: readiness.setupBlockers,
+    machineBlockers: readiness.machineBlockers,
+    consentBlockers: readiness.consentBlockers,
     reasons: readiness.reasons,
     timeZone: readiness.timeZone,
     generatedAt: readiness.generatedAt,
@@ -214,19 +220,19 @@ function publicReadiness(readiness) {
   };
 }
 
-function readHomeState(home, browser, { now = new Date().toISOString(), timeZone = systemTimeZone() } = {}) {
+function readHomeState(home, browser, { now = new Date().toISOString(), timeZone = systemTimeZone(), abVersion = undefined } = {}) {
   const config = readDocument(home, 'config');
   const profilesDoc = readOptionalDocument(home, 'profiles');
   const jobsDoc = readOptionalDocument(home, 'jobs');
   const appsDoc = readOptionalDocument(home, 'applications');
   const pendingDoc = readOptionalDocument(home, 'pending');
   const applyLock = readApplyLock(home, now);
-  const abVersion = agentBrowserVersion();
+  const resolvedAbVersion = abVersion !== undefined ? abVersion : agentBrowserVersion();
   const status = buildStatus({
     home,
     config,
     profiles: profilesDoc,
-    agentBrowserVersion: abVersion,
+    agentBrowserVersion: resolvedAbVersion,
     browserProfileExists: hasEntries(join(home, config.browser.profileDir)),
     fileExists: (relative) => existsSync(join(home, relative)),
     browser,
@@ -248,38 +254,50 @@ function readHomeState(home, browser, { now = new Date().toISOString(), timeZone
     appsDoc,
     pendingDoc,
     applyLock,
-    agentBrowserVersion: abVersion,
+    agentBrowserVersion: resolvedAbVersion,
     browser,
   });
-  return { config, profilesDoc, status, readiness, now, timeZone };
+  return { config, profilesDoc, status, readiness, now, timeZone, abVersion: resolvedAbVersion };
 }
 
 function cliStatus(home, browser) {
-  const { status, readiness } = readHomeState(home, browser);
-  return { ...status, setupComplete: readiness.setupComplete, readiness: publicReadiness(readiness) };
+  const abVersion = agentBrowserVersion();
+  const environment = probeEnvironment({ agentBrowserVersion: abVersion });
+  const { status, readiness } = readHomeState(home, browser, { abVersion });
+  return { ...status, environment, setupComplete: readiness.setupComplete, readiness: publicReadiness(readiness) };
 }
 
-async function cliPreflight(home, { browser, network }) {
+async function cliPreflight(home, { browser, network, beforeConsent = false, sites = [] }) {
   if (!BROWSER_PATHS.includes(browser)) throw new UserError('--browser must be chrome or agent-browser.');
+  const requestedSites = normalizeRequestedSites(sites);
   if (!existsSync(join(home, FILES.config))) {
+    const initBlocker = { id: 'setup', reason: `cv-apply has no data folder at ${home} yet.`, fix: 'Run init, then finish onboarding.' };
     return {
       setupComplete: false,
+      machineReady: false,
       ready: false,
       canSendNow: false,
-      blockers: [{ id: 'setup', reason: `cv-apply has no data folder at ${home} yet.`, fix: 'Run init, then finish onboarding.' }],
+      ...(beforeConsent ? { phase: 'before-consent', requestedSites } : {}),
+      blockers: [initBlocker],
+      machineBlockers: [initBlocker],
+      consentBlockers: [],
       warnings: [],
-      info: [],
+      info: beforeConsent
+        ? [{ id: 'reviewer-check', reason: 'Before unattended sending begins, verify this agent can run a separate read-only reviewer sub-agent to inspect filled form screenshots.' }]
+        : [],
     };
   }
   const reach = network ? { linkedin: await checkReachable('www.linkedin.com') } : null;
   const { status, profilesDoc, readiness } = readHomeState(home, browser);
-  const standard = existsSync(join(home, FILES.questions)) ? listStandardAnswers(home) : { missing: [] };
+  const standard = listStandardAnswers(home);
   return preflightAutopilot({
     status,
     standard,
     network: reach,
     profiles: profilesDoc,
     readiness,
+    beforeConsent,
+    sites: requestedSites,
   });
 }
 
@@ -322,6 +340,7 @@ async function run(argv) {
       source: { type: 'string', multiple: true },
       done: { type: 'boolean' },
       headed: { type: 'boolean' },
+      headless: { type: 'boolean' },
       browser: { type: 'string' },
       company: { type: 'string' },
       region: { type: 'string' },
@@ -333,6 +352,7 @@ async function run(argv) {
       confirmed: { type: 'boolean' },
       'allow-same-company': { type: 'boolean' },
       route: { type: 'string' },
+      'approve-plan': { type: 'string' },
       unattended: { type: 'boolean' },
       token: { type: 'string' },
       bind: { type: 'boolean' },
@@ -342,6 +362,8 @@ async function run(argv) {
       since: { type: 'string' },
       max: { type: 'string' },
       network: { type: 'boolean' },
+      'before-consent': { type: 'boolean' },
+      site: { type: 'string', multiple: true },
       help: { type: 'boolean', short: 'h' },
     },
   });
@@ -349,6 +371,9 @@ async function run(argv) {
   if (!command || values.help) {
     process.stdout.write(`${USAGE}\n`);
     return 0;
+  }
+  if (values['approve-plan'] !== undefined && !(command === 'apply' && sub === 'fill' && rest.length === 1)) {
+    throw new UserError('--approve-plan applies only to apply fill <jobId>.');
   }
   const home = resolveHome();
   const formBrowserFactory = (options) => createFormBrowser({ bin: process.env.CV_APPLY_AGENT_BROWSER || 'agent-browser', ...options });
@@ -361,10 +386,20 @@ async function run(argv) {
       const browser = values.browser ?? 'agent-browser';
       if (!BROWSER_PATHS.includes(browser)) throw new UserError('--browser must be chrome or agent-browser.');
       if (!existsSync(join(home, FILES.config))) {
-        print({ home, initialized: false, configured: false, missing: ['init'] });
+        const environment = probeEnvironment({ agentBrowserVersion: agentBrowserVersion() });
+        print({ home, initialized: false, configured: false, missing: ['init'], environment });
         return 0;
       }
       print({ initialized: true, ...cliStatus(home, browser) });
+      return 0;
+    }
+    case 'practice': {
+      if (sub !== undefined || rest.length > 0) throw usage();
+      print(await runPractice(home, {
+        headed: values.headless !== true,
+        bin: process.env.CV_APPLY_AGENT_BROWSER || 'agent-browser',
+        agentBrowserVersion: agentBrowserVersion(),
+      }));
       return 0;
     }
     case 'connector':
@@ -559,7 +594,12 @@ async function run(argv) {
         return 0;
       }
       if (sub === 'fill' && rest.length === 1) {
-        const result = await fillApply(home, rest[0], { browserFactory: formBrowserFactory, linkedinBrowserFactory });
+        const approvePlan = values['approve-plan'];
+        const result = await fillApply(home, rest[0], {
+          browserFactory: formBrowserFactory,
+          linkedinBrowserFactory,
+          ...(approvePlan !== undefined ? { approvePlan } : {}),
+        });
         print(result);
         return result.outcome === 'review' ? 0 : 3;
       }
@@ -653,7 +693,12 @@ async function run(argv) {
       throw usage();
     case 'autopilot': {
       if (sub === 'preflight' && rest.length === 0) {
-        print(await cliPreflight(home, { browser: values.browser ?? 'chrome', network: values.network === true }));
+        print(await cliPreflight(home, {
+          browser: values.browser ?? 'chrome',
+          network: values.network === true,
+          beforeConsent: values['before-consent'] === true,
+          sites: values.site ?? [],
+        }));
         return 0;
       }
       if (sub === 'on' && rest.length === 0) {
