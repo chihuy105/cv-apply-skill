@@ -77,7 +77,7 @@ Call the `list_cvs` tool and go by the result below.
        Use `unsynced.unowned` and `unsynced.mismatched` to see which applications are waiting.
      - If `unsynced.heldCount` is greater than 0, follow `references/applications.md`, "Reconcile unowned or held applications", with one plain grouped question.
      Next, **only after this account is confirmed** (never on an unconfirmed or wrong account), check whether the connector offers a tool whose name ends in `list_application_answers`.
-     If offered, read the confirmed account's complete answer list (from `offset` 0 while `hasMore` is true, no filters) so steps 2, 3 and 9 can reuse any CVBuilderKit onboarding answers already saved (`onboarding-work-type`, `onboarding-preferred-location`, `onboarding-work-authorisation`, `onboarding-visa-sponsorship`, `onboarding-salary`, `onboarding-notice-period`, `onboarding-years-experience`, `onboarding-relocation`) with one short confirmation instead of asking twice.
+     If offered, read the confirmed account's complete answer list (from `offset` 0 while `hasMore` is true, no filters) so steps 2, 3 and 9 can reuse any CVBuilderKit onboarding answers already saved (`onboarding-work-type`, `onboarding-preferred-location`, `onboarding-work-authorisation`, `onboarding-visa-sponsorship`, `onboarding-salary`, `onboarding-notice-period`, `onboarding-years-experience`, `onboarding-relocation`) and sync standard answers with CVBuilderKit.
      Then go on to the next step in the same reply, as Step 0 says.
      When `status` lists profiles, compare each profile's `cvId` that does not start with `local-` with the ids `list_cvs` returned (a `local-` id is the user's own PDF CV on this computer and is never in `list_cvs`); for each profile whose CV is not in this account, tell the user the profile's name and offer to update or remove it in step 3.
 
@@ -342,9 +342,10 @@ Skip the applicant-details part (items 1 to 5 below) when `status` shows `apply.
 
 Exit 2 means a value was refused, for example an email that is not valid or a link that is not https; tell the user why and ask again.
 
+When the user confirmed their CVBuilderKit account in step 1 and the connector offers `list_application_answers`, `save_application_answer` and `delete_application_answer`, sync their saved answers with `<cv-apply> question sync` using that confirmed account's complete `list_application_answers` pages (asking once before passing `--bind` if the question bank is not linked yet, and reusing the pages read in step 1 or listing fresh from offset 0) so CVBuilderKit onboarding standard answers are pulled in and reused automatically without asking twice; show what was pulled so the user can check or change anything.
 Always run `<cv-apply> question standard` and inspect `coverage.missingItems` and `coverage.unresolvedLocations` (even when `apply.applicant` or some standard answers are already saved). Whenever `coverage.missingItems` or `coverage.unresolvedLocations` is non-empty:
-- If step 1 found matching CVBuilderKit onboarding answers (`onboarding-work-authorisation`, `onboarding-visa-sponsorship`, `onboarding-salary`, `onboarding-notice-period`, `onboarding-years-experience`, `onboarding-relocation`), show them to the user for confirmation and save the confirmed ones locally with `question standard set` (explaining in plain words that standard answers stay local on this computer for now and do not sync back).
-- For anything still missing in `coverage.missingItems` or `coverage.unresolvedLocations`, follow `references/applications.md`, "Save standard answers", keeping "ask me / skip" available for any item the user wants to answer per job.
+- Ask only for the remaining missing items or unclear locations, following `references/applications.md`, "Save standard answers", keeping "ask me / skip" available for any item the user wants to answer per job.
+- Save each new or changed standard answer with `question standard set`, then run `<cv-apply> question sync` (and run its `writes` and `question sync record`) when linked and connected so the user's standard answers stay in sync on CVBuilderKit (single-number salaries sync; salary ranges stay on this computer, and diversity (EEO), background-check and legal-consent answers never leave this computer).
 
 ## Step 10: CV PDF per profile
 

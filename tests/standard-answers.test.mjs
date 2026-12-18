@@ -330,11 +330,92 @@ test('Matchers fail closed on wording they do not fully understand', (t) => {
   });
 });
 
-test('question sync keeps standard answers', (t) => {
+test('question sync keeps standard answers and writes exact onboarding-* records', (t) => {
   const home = makeHome(t);
   saveStandards(home);
-  syncAnswers(home, { pages: [{ account: { email: 'alex@example.com' }, counts: { total: 0 }, hasMore: false, answers: [] }] }, { bind: true, now: NOW });
+  const res = syncAnswers(home, { pages: [{ account: { email: 'alex@example.com' }, counts: { total: 0 }, hasMore: false, answers: [] }] }, { bind: true, now: NOW });
   assert.equal(readDocument(home, 'questions').standard.length, 6);
+  assert.equal(res.writes.length, 6);
+  assert.deepEqual(
+    res.writes.map((w) => w.args.questionId).sort(),
+    [
+      'onboarding-notice-period',
+      'onboarding-relocation',
+      'onboarding-salary',
+      'onboarding-visa-sponsorship',
+      'onboarding-work-authorisation',
+      'onboarding-years-experience',
+    ],
+  );
+});
+
+test('synced onboarding standard answers fill forms automatically while per-question answers still win', (t) => {
+  const home = makeHome(t);
+  const parsed = parseLeverForm(leverFixture);
+  addJob(home, LEVER_A, 'lever', 'Toronto, Ontario, Canada');
+  saveForm(home, LEVER_A, { source: 'lever', formUrl: null, readFrom: null, fetchedAt: NOW, ...parsed });
+
+  syncAnswers(
+    home,
+    {
+      pages: [
+        {
+          account: { email: 'alex@example.com' },
+          counts: { total: 2 },
+          hasMore: false,
+          answers: [
+            {
+              id: 'onb-auth',
+              questionId: 'onboarding-work-authorisation',
+              label: 'Work authorisation in this country or region',
+              category: 'work-authorisation',
+              kind: 'yes-no',
+              options: ['Yes', 'No'],
+              value: 'Yes',
+              scope: 'region',
+              scopeKey: 'canada',
+              reuseKey: 'region:canada',
+              source: 'manual',
+              jobId: null,
+              jobTitle: null,
+              createdAt: '2026-12-14 09:00:00',
+              updatedAt: '2026-12-14 09:00:00',
+            },
+            {
+              id: 'onb-spon',
+              questionId: 'onboarding-visa-sponsorship',
+              label: 'Visa sponsorship requirement in this country or region',
+              category: 'work-authorisation',
+              kind: 'yes-no',
+              options: ['Yes', 'No'],
+              value: 'No',
+              scope: 'region',
+              scopeKey: 'canada',
+              reuseKey: 'region:canada',
+              source: 'manual',
+              jobId: null,
+              jobTitle: null,
+              createdAt: '2026-12-14 09:00:00',
+              updatedAt: '2026-12-14 09:00:00',
+            },
+          ],
+        },
+      ],
+    },
+    { bind: true, now: NOW },
+  );
+
+  const beforeOverride = resolveForm(home, LEVER_A);
+  assert.equal(answerOf(beforeOverride, AUTHORISED).state, 'saved');
+  assert.equal(answerOf(beforeOverride, AUTHORISED).value, 'Yes');
+  assert.equal(answerOf(beforeOverride, AUTHORISED).origin, 'standard-answer');
+  assert.equal(answerStarting(beforeOverride, SPONSORSHIP_PREFIX).value, 'No');
+
+  answerQuestion(home, { jobId: LEVER_A, questionId: questionIdFor(AUTHORISED), value: 'No' }, { now: NOW });
+  const afterOverride = resolveForm(home, LEVER_A);
+  assert.equal(answerOf(afterOverride, AUTHORISED).value, 'No');
+  assert.equal(answerOf(afterOverride, AUTHORISED).standard, undefined);
+  assert.equal(answerStarting(afterOverride, SPONSORSHIP_PREFIX).value, 'No');
 });
 
 test('CLI question standard set, list and forget', (t) => {

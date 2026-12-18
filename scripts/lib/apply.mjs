@@ -15,7 +15,7 @@ import { MAX_REVIEW_SHOTS, listReviewShots } from './review-shots.mjs';
 import { sampleContentReason } from './sample-content.mjs';
 import { applicantOf, applySettings, companyKey, isLocalCvId, listApplySources } from './settings.mjs';
 import { SOURCES, collectAppliedKeys, findCanonicalJob, greenhouseRegionOfUrl, identifyJobUrl, jobIdentityKeys, publicRoute, selectApplyRoute, selectFormRoute, verifiedJobIds } from './sources.mjs';
-import { assertNoOpenBrowserApply, isApplicationSynced, parseLiveAccount, readAppsSync, readEntryOwner } from './browser-apply.mjs';
+import { assertNoOpenBrowserApply, isApplicationSynced, parseLiveAccount, pruneHandoff, readAppsSync, readEntryOwner } from './browser-apply.mjs';
 import { SCHEMA_VERSION, UserError, assertNoApplyLock, readApplyLock, readDocument, readOptionalDocument, releaseApplyLock, withLock, writeDocument } from './store.mjs';
 
 export const SUBMISSIONS_DIR = 'submissions';
@@ -625,18 +625,34 @@ function workTypeRevisionOf(job) {
   return Number.isInteger(job?.workTypeRevision) && job.workTypeRevision >= 0 ? job.workTypeRevision : 0;
 }
 
-export function workTypeMismatch(job, profile) {
-  if (job?.workTypeConflict === true) return workTypeConflictReason(job.id);
+export function evaluateWorkType(job, profile, { allowUnknown = false } = {}) {
+  if (job?.workTypeConflict === true) return { reason: workTypeConflictReason(job.id), warning: null };
   const wanted = Array.isArray(profile?.search?.workTypes) ? profile.search.workTypes : [];
-  if (wanted.length === 0) return null;
+  if (wanted.length === 0) return { reason: null, warning: null };
   const list = wanted.map((type) => WORK_TYPE_WORDS[type] ?? type).join(' or ');
   if (job.workType === null || job.workType === undefined) {
-    return `The search profile wants ${list} jobs and cv-apply cannot tell this job's work type; read the job's page or set the work type with the user before applying.`;
+    if (allowUnknown) {
+      return {
+        reason: null,
+        warning: `The search profile wants ${list} jobs, and this job's work type is not saved; check the job page before applying.`,
+      };
+    }
+    return {
+      reason: `The search profile wants ${list} jobs and cv-apply cannot tell this job's work type; read the job's page or set the work type with the user before applying.`,
+      warning: null,
+    };
   }
   if (!wanted.includes(job.workType)) {
-    return `The search profile wants ${list} jobs, but this job is ${WORK_TYPE_WORDS[job.workType] ?? job.workType}.`;
+    return {
+      reason: `The search profile wants ${list} jobs, but this job is ${WORK_TYPE_WORDS[job.workType] ?? job.workType}.`,
+      warning: null,
+    };
   }
-  return null;
+  return { reason: null, warning: null };
+}
+
+export function workTypeMismatch(job, profile, { allowUnknown = false } = {}) {
+  return evaluateWorkType(job, profile, { allowUnknown }).reason;
 }
 
 export function assertPlanWorkTypeCurrent(plan, job) {
@@ -654,7 +670,21 @@ export function assertPlanWorkTypeCurrent(plan, job) {
   }
 }
 
-export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pendingDoc, job, allowSameCompany = false, mode = 'assisted', now, timeZone, ignorePacing = false, route = null, preferredRouteId = null }) {
+export function evaluateSharedGates({
+  home,
+  config,
+  profilesDoc,
+  jobsDoc,
+  appsDoc,
+  pendingDoc,
+  job,
+  allowSameCompany = false,
+  now,
+  timeZone,
+  allowUnknownWorkType = false,
+  pdfSizeCheck = null,
+  extraIdentityKeys = [],
+}) {
   const profiles = Array.isArray(profilesDoc?.profiles) ? profilesDoc.profiles : [];
   const profile = job.selectedProfileId ? profiles.find((item) => item && item.id === job.selectedProfileId) ?? null : null;
 
@@ -664,32 +694,7 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
   else if (job.status !== 'potential' || !job.selectedProfileId) jobReason = `Shortlist the job first with job select ${job.id} --profile <id>.`;
   else if (!profile) jobReason = `The selected search profile "${job.selectedProfileId}" is not in profiles.json.`;
 
-  const activeRoute = selectApplyRoute(job, {
-    config,
-    mode,
-    route,
-    preferredRouteId,
-    isRouteRejected: isGreenhouseFormUnsupported(home),
-  });
-  const label = SOURCES[activeRoute.source]?.label ?? activeRoute.source;
-  const apply = applySettings(config);
-  const sourceSwitch = listApplySources(config).find((item) => item.source === activeRoute.source);
-  let sourceReason = null;
-  if (!APPLY_SOURCES.includes(activeRoute.source)) {
-    sourceReason = `cv-apply cannot send applications for ${label} jobs.`;
-  } else if (!sourceSwitch || !sourceSwitch.on) {
-    sourceReason = `Applying on ${label} is off; the user turns it on with apply on ${activeRoute.source}.`;
-  } else if (activeRoute.source === 'linkedin') {
-    if (apply.linkedinOff) {
-      sourceReason = `LinkedIn applying was switched off after a ${apply.linkedinOff.reason} notice at ${apply.linkedinOff.at}; only the user can turn it on again with apply on linkedin --accept-risk.`;
-    } else if (!apply.linkedinApplyRiskAcceptedAt) {
-      sourceReason = 'LinkedIn applying needs --accept-risk; turn it on with apply on linkedin --accept-risk.';
-    } else if (!config.browser || !config.browser.signedInAt) {
-      sourceReason = "Sign in to LinkedIn in cv-apply's own browser first (setup step 5); cv-apply applies on LinkedIn only from that window.";
-    }
-  }
-
-  const workTypeReason = workTypeMismatch(job, profile);
+  const workType = evaluateWorkType(job, profile, { allowUnknown: allowUnknownWorkType });
 
   const resolvedCv = resolveCvDecision(home, profilesDoc, job, { now });
   const cv = cvDecisionGate(job, profile, { home, profilesDoc, decision: resolvedCv.decision });
@@ -699,8 +704,8 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
   const pdfBytes = pdf ? (Number.isSafeInteger(pdf.bytes) ? pdf.bytes : statSync(join(home, pdf.file)).size) : 0;
   const pdfReason = !pdfResult.ok
     ? pdfResult.reason
-    : activeRoute.source === 'linkedin' && pdfBytes >= LINKEDIN_MAX_PDF_BYTES
-      ? `LinkedIn takes CV files under 2 MB; this PDF is ${(pdfBytes / 1048576).toFixed(1)} MB.`
+    : typeof pdfSizeCheck === 'function'
+      ? pdfSizeCheck(pdfBytes)
       : null;
 
   const jobCompanyKey = companyKey(job.company);
@@ -715,7 +720,11 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
     if (blocked) blocklistReason = `Company "${job.company}" matches "${blocked}" on the company blocklist.`;
   }
 
-  const keys = identityKeys(job);
+  const keySet = new Set(identityKeys(job));
+  for (const extra of Array.isArray(extraIdentityKeys) ? extraIdentityKeys : []) {
+    if (typeof extra === 'string' && extra) keySet.add(extra);
+  }
+  const keys = [...keySet];
   const taken = takenKeys(jobsDoc, appsDoc, pendingDoc);
   let dupMatch = null;
   for (const key of keys) {
@@ -759,6 +768,71 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
     }
   }
 
+  return {
+    profile,
+    applicant,
+    pdf,
+    pdfBytes,
+    keys,
+    cvDecision: resolvedCv.decision,
+    cvDecisionRecomputed: resolvedCv.recomputed,
+    workTypeWarning: workType.warning,
+    jobGate: { gate: 'job', ok: jobReason === null, reason: jobReason },
+    workTypeGate: { gate: 'worktype', ok: workType.reason === null, reason: workType.reason },
+    cvGate: { gate: 'cv', ok: cv.ok, reason: cv.reason },
+    pdfGate: { gate: 'pdf', ok: pdfReason === null, reason: pdfReason },
+    applicantGate: { gate: 'applicant', ok: applicant !== null, reason: applicant ? null : 'Confirm the applicant details first with applicant set.' },
+    blocklistGate: { gate: 'blocklist', ok: blocklistReason === null, reason: blocklistReason },
+    duplicateGate: { gate: 'duplicate', ok: duplicateReason === null, reason: duplicateReason },
+    companyGate: { gate: 'company', ok: companyReason === null, reason: companyReason },
+  };
+}
+
+export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pendingDoc, job, allowSameCompany = false, mode = 'assisted', now, timeZone, ignorePacing = false, route = null, preferredRouteId = null }) {
+  const activeRoute = selectApplyRoute(job, {
+    config,
+    mode,
+    route,
+    preferredRouteId,
+    isRouteRejected: isGreenhouseFormUnsupported(home),
+  });
+  const shared = evaluateSharedGates({
+    home,
+    config,
+    profilesDoc,
+    jobsDoc,
+    appsDoc,
+    pendingDoc,
+    job,
+    allowSameCompany,
+    now,
+    timeZone,
+    allowUnknownWorkType: false,
+    pdfSizeCheck: (pdfBytes) => (
+      activeRoute.source === 'linkedin' && pdfBytes >= LINKEDIN_MAX_PDF_BYTES
+        ? `LinkedIn takes CV files under 2 MB; this PDF is ${(pdfBytes / 1048576).toFixed(1)} MB.`
+        : null
+    ),
+  });
+  const { profile, applicant, pdf, keys } = shared;
+  const label = SOURCES[activeRoute.source]?.label ?? activeRoute.source;
+  const apply = applySettings(config);
+  const sourceSwitch = listApplySources(config).find((item) => item.source === activeRoute.source);
+  let sourceReason = null;
+  if (!APPLY_SOURCES.includes(activeRoute.source)) {
+    sourceReason = `cv-apply cannot send applications for ${label} jobs.`;
+  } else if (!sourceSwitch || !sourceSwitch.on) {
+    sourceReason = `Applying on ${label} is off; the user turns it on with apply on ${activeRoute.source}.`;
+  } else if (activeRoute.source === 'linkedin') {
+    if (apply.linkedinOff) {
+      sourceReason = `LinkedIn applying was switched off after a ${apply.linkedinOff.reason} notice at ${apply.linkedinOff.at}; only the user can turn it on again with apply on linkedin --accept-risk.`;
+    } else if (!apply.linkedinApplyRiskAcceptedAt) {
+      sourceReason = 'LinkedIn applying needs --accept-risk; turn it on with apply on linkedin --accept-risk.';
+    } else if (!config.browser || !config.browser.signedInAt) {
+      sourceReason = "Sign in to LinkedIn in cv-apply's own browser first (setup step 5); cv-apply applies on LinkedIn only from that window.";
+    }
+  }
+
   const formBundle = buildFields({ home, job, route: activeRoute, applicant, pdf });
   const requiredMissing = formBundle.missing.filter((item) => item.required);
   const questionsReason = requiredMissing.length === 0
@@ -770,7 +844,7 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
     const hold = heldEntry(pendingDoc, keys);
     const verifiedIds = new Set(verifiedJobIds(job));
     const unknownBlocks = (Array.isArray(formBundle.onScreenOnly) ? formBundle.onScreenOnly : []).filter((entry) => !entry || !entry.fieldKey);
-    const cvAutoIssue = unattendedMatchIssue(resolvedCv.decision, UNATTENDED_MATCH_PERCENT);
+    const cvAutoIssue = unattendedMatchIssue(shared.cvDecision, UNATTENDED_MATCH_PERCENT);
     const aiDrafts = (Array.isArray(formBundle.fields) ? formBundle.fields : []).filter((field) => field.origin === 'ai-draft');
     const unsafeDrafts = aiDrafts.filter((field) => field.draftable !== true || field.scope !== 'never' || (field.givenFor !== job.id && !verifiedIds.has(field.givenFor)) || mentionsSensitive(field.description ?? ''));
     const draftLabels = (list) => list.map((field) => field.label).join(', ').slice(0, 300);
@@ -818,15 +892,15 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
   });
 
   const gates = [
-    { gate: 'job', ok: jobReason === null, reason: jobReason },
+    shared.jobGate,
     { gate: 'source', ok: sourceReason === null, reason: sourceReason },
-    { gate: 'worktype', ok: workTypeReason === null, reason: workTypeReason },
-    { gate: 'cv', ok: cv.ok, reason: cv.reason },
-    { gate: 'pdf', ok: pdfReason === null, reason: pdfReason },
-    { gate: 'applicant', ok: applicant !== null, reason: applicant ? null : 'Confirm the applicant details first with applicant set.' },
-    { gate: 'blocklist', ok: blocklistReason === null, reason: blocklistReason },
-    { gate: 'duplicate', ok: duplicateReason === null, reason: duplicateReason },
-    { gate: 'company', ok: companyReason === null, reason: companyReason },
+    shared.workTypeGate,
+    shared.cvGate,
+    shared.pdfGate,
+    shared.applicantGate,
+    shared.blocklistGate,
+    shared.duplicateGate,
+    shared.companyGate,
     formBundle.formGate,
     { gate: 'questions', ok: questionsReason === null, reason: questionsReason },
     { gate: 'limits', ok: limits.ok, reason: limits.ok ? null : limits.reasons.join(' ') },
@@ -845,8 +919,8 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
     missing: formBundle.missing,
     onScreenOnly: formBundle.onScreenOnly,
     limits,
-    cvDecision: resolvedCv.decision,
-    cvDecisionRecomputed: resolvedCv.recomputed,
+    cvDecision: shared.cvDecision,
+    cvDecisionRecomputed: shared.cvDecisionRecomputed,
   };
 }
 
@@ -855,6 +929,7 @@ export function prepareApply(home, jobId, { allowSameCompany = false, unattended
   const id = requireJobId(jobId);
   return withLock(home, () => {
     assertNoApplyLock(home, now);
+    pruneHandoff({ home, now });
     assertNoOpenBrowserApply(home);
     const config = readDocument(home, 'config');
     const profilesDoc = readDocument(home, 'profiles');
@@ -1488,8 +1563,16 @@ export function forgetSubmission(home, jobId, { now = new Date().toISOString() }
 }
 
 export function pruneSubmissions({ home, appsDoc, pendingDoc, now }) {
+  const handoffPrune = pruneHandoff({ home, now });
   const baseDir = join(home, SUBMISSIONS_DIR);
-  if (!existsSync(baseDir)) return { removed: [], appsChanged: false };
+  if (!existsSync(baseDir)) {
+    return {
+      removed: [],
+      appsChanged: false,
+      handoffRemoved: handoffPrune.removed,
+      ...(handoffPrune.warnings.length > 0 ? { handoffWarnings: handoffPrune.warnings } : {}),
+    };
+  }
   const lockJobId = readApplyLock(home, now)?.jobId ?? null;
   const pendingIds = new Set((Array.isArray(pendingDoc?.pending) ? pendingDoc.pending : []).map((item) => item?.jobId).filter(Boolean));
   const appsByJobId = new Map(
@@ -1524,5 +1607,10 @@ export function pruneSubmissions({ home, appsDoc, pendingDoc, now }) {
       }
     }
   }
-  return { removed, appsChanged };
+  return {
+    removed,
+    appsChanged,
+    handoffRemoved: handoffPrune.removed,
+    ...(handoffPrune.warnings.length > 0 ? { handoffWarnings: handoffPrune.warnings } : {}),
+  };
 }
