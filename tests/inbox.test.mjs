@@ -17,9 +17,11 @@ import { prepareHandoff } from '../scripts/lib/handoff.mjs';
 import {
   INBOX_FILE,
   INBOX_LIMITS,
+  entryKey,
   inboxStatus,
   ingestInboxList,
   planInboxPush,
+  readInboxDoc,
   recordInboxClaim,
   recordInboxPush,
   recordInboxReport,
@@ -1252,4 +1254,130 @@ test('12. guided handoff for approved Vietnamese ITviec job never auto-fills and
   assert.equal(connector.inboxJobs.get(approved.id).inboxState, 'applied');
   assert.equal(readDocument(home, 'applications').applications[0].remoteId, approved.id);
   assert.equal(connector.applications.length, 0);
+});
+
+test('13. recordInboxPush, recordInboxClaim, and recordInboxReport normalize absent job ids and reject malformed ones', (t) => {
+  const home = makeHome(t);
+  bindApplicationsAccount(home, LIVE_ACCOUNT, { now: NOW });
+  const jobId = 'greenhouse:999001';
+  const key = entryKey(ACCOUNT_EMAIL, jobId);
+
+  const pushRes = recordInboxPush(home, ` ${jobId} `, {
+    account: LIVE_ACCOUNT,
+    result: {
+      account: LIVE_ACCOUNT.account,
+      job: { id: 'app-absent-1', inboxState: 'found', inboxRevision: 'rev-1' },
+    },
+    now: NOW,
+  });
+  assert.deepEqual(pushRes, {
+    jobId,
+    applicationId: 'app-absent-1',
+    inboxState: 'found',
+    inboxRevision: 'rev-1',
+  });
+  let entry = readInboxDoc(home).entries[key];
+  assert.equal(entry.jobId, jobId);
+  assert.equal(entry.externalJobKey, jobId);
+  assert.equal(entry.inboxState, 'found');
+  assert.throws(
+    () => recordInboxPush(home, 'bad job id', {
+      account: LIVE_ACCOUNT,
+      result: {
+        account: LIVE_ACCOUNT.account,
+        job: { id: 'app-absent-1', inboxState: 'found', inboxRevision: 'rev-1' },
+      },
+      now: NOW,
+    }),
+    (err) => err instanceof UserError && /externalJobKey/.test(err.message),
+  );
+
+  const claimRes = recordInboxClaim(home, jobId, {
+    account: LIVE_ACCOUNT,
+    claim: {
+      account: LIVE_ACCOUNT.account,
+      attemptId: 'attempt-absent-1',
+      job: { id: 'app-absent-1', inboxState: 'sending', inboxRevision: 'rev-2' },
+    },
+    now: NOW,
+  });
+  assert.deepEqual(claimRes, {
+    jobId,
+    applicationId: 'app-absent-1',
+    attemptId: 'attempt-absent-1',
+    inboxState: 'sending',
+    inboxRevision: 'rev-2',
+  });
+  entry = readInboxDoc(home).entries[key];
+  assert.equal(entry.inboxState, 'sending');
+  assert.equal(entry.activeClaim.applicationId, 'app-absent-1');
+  assert.equal(entry.activeClaim.attemptId, 'attempt-absent-1');
+  assert.equal(entry.activeClaim.sendingRevision, 'rev-2');
+  assert.throws(
+    () => recordInboxClaim(home, 'bad job id', {
+      account: LIVE_ACCOUNT,
+      claim: {
+        account: LIVE_ACCOUNT.account,
+        attemptId: 'attempt-absent-1',
+        job: { id: 'app-absent-1', inboxState: 'sending', inboxRevision: 'rev-2' },
+      },
+      now: NOW,
+    }),
+    (err) => err instanceof UserError && /externalJobKey/.test(err.message),
+  );
+
+  const failedReportRes = recordInboxReport(home, jobId, {
+    account: LIVE_ACCOUNT,
+    report: {
+      account: LIVE_ACCOUNT.account,
+      outcome: 'failed',
+      job: { id: 'app-absent-1', inboxState: 'found', inboxRevision: 'rev-3' },
+    },
+    now: NOW,
+  });
+  assert.deepEqual(failedReportRes, {
+    jobId,
+    applicationId: 'app-absent-1',
+    outcome: 'failed',
+    inboxState: 'found',
+    inboxRevision: 'rev-3',
+    requiresReprepare: true,
+  });
+  entry = readInboxDoc(home).entries[key];
+  assert.equal(entry.inboxState, 'found');
+  assert.equal(entry.inboxRevision, 'rev-3');
+  assert.equal(entry.activeClaim, null);
+
+  const sentReportRes = recordInboxReport(home, jobId, {
+    account: LIVE_ACCOUNT,
+    report: {
+      account: LIVE_ACCOUNT.account,
+      outcome: 'sent',
+      job: { id: 'app-absent-1', inboxState: 'applied', inboxRevision: 'rev-4' },
+    },
+    now: NOW,
+  });
+  assert.deepEqual(sentReportRes, {
+    jobId,
+    applicationId: 'app-absent-1',
+    outcome: 'sent',
+    inboxState: 'applied',
+    inboxRevision: 'rev-4',
+  });
+  entry = readInboxDoc(home).entries[key];
+  assert.equal(entry.inboxState, 'applied');
+  assert.equal(entry.inboxRevision, 'rev-4');
+  assert.equal(entry.activeClaim, null);
+  assert.throws(
+    () => recordInboxReport(home, 'bad job id', {
+      account: LIVE_ACCOUNT,
+      report: {
+        account: LIVE_ACCOUNT.account,
+        outcome: 'failed',
+        job: { id: 'app-absent-1', inboxState: 'found', inboxRevision: 'rev-3' },
+      },
+      now: NOW,
+    }),
+    (err) => err instanceof UserError && /externalJobKey/.test(err.message),
+  );
 });

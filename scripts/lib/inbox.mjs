@@ -23,6 +23,7 @@ import {
   findCanonicalJob,
   isSafeHttpUrl,
   jobIdentityKeys,
+  normalizeInboxJobKey,
   parseJobId,
   publicRoute,
   resolveInboxJob,
