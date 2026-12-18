@@ -28,8 +28,9 @@ import {
   recordInboxToolsMissing,
   verifyInboxApproval,
 } from '../scripts/lib/inbox.mjs';
+import { recordSync, syncAnswers } from '../scripts/lib/answer-sync.mjs';
 import { addLocalCv } from '../scripts/lib/local-cv.mjs';
-import { answerQuestion, saveForm, setStandardAnswer } from '../scripts/lib/questions.mjs';
+import { answerQuestion, questionIdFor, saveForm, setStandardAnswer } from '../scripts/lib/questions.mjs';
 import {
   INBOX_REMOTE_SEND_NOTICE,
   INBOX_UPLOAD_NOTICE,
@@ -1380,4 +1381,152 @@ test('13. recordInboxPush, recordInboxClaim, and recordInboxReport normalize abs
     }),
     (err) => err instanceof UserError && /externalJobKey/.test(err.message),
   );
+});
+
+test('14. salary range sync compatibility across inbox prepare, verify drift, refusal, and blocked slots', (t) => {
+  const { home, jobId, connector } = setupGreenhouseHome(t);
+  updateDocument(home, 'config', (c) => enableInboxRemoteSend(c, true, NOW));
+
+  // Add an expected salary question in USD/month to the saved form
+  const salaryLabel = 'What is your expected salary in USD per month?';
+  const salaryQid = questionIdFor(salaryLabel);
+  const existingForm = JSON.parse(readFileSync(join(home, 'forms', `${jobId.replace(':', '_')}.json`), 'utf8'));
+  existingForm.fields.push({
+    questionId: salaryQid,
+    fieldKey: salaryQid,
+    label: salaryLabel,
+    description: '',
+    required: true,
+    kind: 'text',
+    multiline: false,
+    options: [],
+    block: null,
+  });
+  saveForm(home, jobId, existingForm);
+
+  // Also create a second job with NO saved form to cover the no-form fallback branch
+  const noFormJobId = 'greenhouse:4012346';
+  updateDocument(home, 'jobs', (doc) => {
+    const job = {
+      id: noFormJobId,
+      source: 'greenhouse',
+      sourceId: '4012346',
+      board: 'examplecorp',
+      url: 'https://job-boards.greenhouse.io/examplecorp/jobs/4012346',
+      title: 'Backend Engineer (No Form)',
+      company: 'Example Corp',
+      location: 'Remote, Canada',
+      status: 'potential',
+      selectedProfileId: 'backend',
+      workType: 'remote',
+      alternates: [],
+    };
+    writeJobDescription(home, job, 'Build Python backend services.', { source: 'board-api', now: NOW });
+    job.cvDecision = makeFreshDecision(home, job, { cvId: 'cv-backend-1', profileId: 'backend', overlapPercent: 80 });
+    doc.jobs[noFormJobId] = job;
+  });
+
+  // 1. Unsynced local salary range blocks prepare in BOTH saved-form and no-form branches
+  setStandardAnswer(home, { topic: 'salary', value: '2000-2500', currency: 'USD/month' }, { now: NOW });
+  const unsyncedPlan = planInboxPush(home, { account: LIVE_ACCOUNT, jobIds: [jobId, noFormJobId], prepare: true, now: NOW });
+  assert.equal(unsyncedPlan.calls.length, 2);
+  for (const call of unsyncedPlan.calls) {
+    assert.equal(call.targetState, 'found');
+    assert.equal(call.needsAnswerSync, true);
+    assert.ok(call.prepareBlockers.includes('unsynced-answers'));
+  }
+
+  // 2. Sync the salary range via syncAnswers + recordSync -> prepare attaches onboarding-salary range id
+  const buildRemotePage = () => ({
+    account: { email: ACCOUNT_EMAIL },
+    counts: { total: connector.answers.size },
+    hasMore: false,
+    answers: [...connector.answers.values()].map((a) => ({
+      ...a,
+      options: a.options ?? [],
+      source: a.source ?? 'manual',
+      jobTitle: null,
+      reuseKey: a.scope === 'global' ? 'global' : a.scope === 'region' ? `region:${a.scopeKey}` : a.scope === 'currency' ? `currency:${a.scopeKey}` : `job:${a.jobId}`,
+    })),
+  });
+
+  const syncPlan = syncAnswers(home, { pages: [buildRemotePage()] }, { now: NOW });
+  assert.equal(syncPlan.writes.length, 1);
+  assert.equal(syncPlan.writes[0].args.kind, 'text');
+  assert.equal(syncPlan.writes[0].args.value, '2000-2500');
+  const salaryRemote = {
+    id: 'ans-onboarding-salary-usd',
+    ...syncPlan.writes[0].args,
+    reuseKey: 'currency:USD/month',
+    updatedAt: '2026-12-01 11:00:00',
+  };
+  connector.putAnswer(salaryRemote);
+  recordSync(home, { saved: [salaryRemote] }, { now: NOW });
+
+  const preparedPlan = planInboxPush(home, { account: LIVE_ACCOUNT, jobIds: [jobId], prepare: true, now: NOW });
+  assert.equal(preparedPlan.calls[0].targetState, 'prepared');
+  assert.equal(preparedPlan.calls[0].unstoreableForRemote, false);
+  assert.ok(preparedPlan.calls[0].args.answerIds.includes('ans-onboarding-salary-usd'));
+
+  const pushed = connector.saveInboxJob(preparedPlan.calls[0].args);
+  recordInboxPush(home, jobId, { account: LIVE_ACCOUNT, result: pushed, materialHash: preparedPlan.calls[0].materialHash, now: NOW });
+  const approved = connector.approve(pushed.job.id);
+
+  const okVerify = verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(approved.id), now: NOW });
+  assert.equal(okVerify.valid, true);
+  assert.equal(okVerify.action, 'remote-send');
+
+  // 3a. Edit range on CVBuilderKit after approval -> verify detects answers-changed BEFORE answer sync
+  connector.putAnswer({ ...salaryRemote, value: '2200-2800', updatedAt: '2026-12-01 12:00:00' });
+  const driftBeforeSync = verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(approved.id), now: NOW });
+  assert.equal(driftBeforeSync.valid, false);
+  assert.ok(driftBeforeSync.driftReasons.includes('answers-changed'));
+
+  // 3b. Answer sync pulls the edited range into local questions.json -> verify STILL detects answers-changed via materialHash
+  syncAnswers(home, { pages: [buildRemotePage()] }, { now: NOW });
+  const driftAfterSyncRange = verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(approved.id), now: NOW });
+  assert.equal(driftAfterSyncRange.valid, false);
+  assert.ok(driftAfterSyncRange.driftReasons.includes('answers-changed'));
+
+  // 3c. Re-prepare at 2200-2800, then site switches range -> single number 2500 -> verify detects drift both before and after sync
+  const reprep = planInboxPush(home, { account: LIVE_ACCOUNT, jobIds: [jobId], prepare: true, now: NOW });
+  const repushed = connector.saveInboxJob(reprep.calls[0].args);
+  recordInboxPush(home, jobId, { account: LIVE_ACCOUNT, result: repushed, materialHash: reprep.calls[0].materialHash, now: NOW });
+  const reapproved = connector.approve(repushed.job.id);
+
+  connector.putAnswer({ ...salaryRemote, kind: 'number', value: 2500, updatedAt: '2026-12-01 13:00:00' });
+  const switchDriftBefore = verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(reapproved.id), now: NOW });
+  assert.equal(switchDriftBefore.valid, false);
+  assert.ok(switchDriftBefore.driftReasons.includes('answers-changed'));
+
+  syncAnswers(home, { pages: [buildRemotePage()] }, { now: NOW });
+  const switchDriftAfter = verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(reapproved.id), now: NOW });
+  assert.equal(switchDriftAfter.valid, false);
+  assert.ok(switchDriftAfter.driftReasons.includes('answers-changed'));
+
+  // 4a. Live-site refused range does not loop on needsAnswerSync and marks unstoreableForRemote: true (routing to assisted-send)
+  setStandardAnswer(home, { topic: 'salary', value: '3000-3500', currency: 'USD/month' }, { now: NOW });
+  syncAnswers(home, { pages: [buildRemotePage()] }, { now: NOW });
+  recordSync(home, { refused: [{ questionId: 'onboarding-salary', scopeKey: 'USD/month', value: '3000-3500' }] }, { now: NOW });
+  const refusedPlan = planInboxPush(home, { account: LIVE_ACCOUNT, jobIds: [jobId], prepare: true, now: NOW });
+  assert.equal(refusedPlan.calls[0].targetState, 'prepared');
+  assert.equal(refusedPlan.calls[0].needsAnswerSync, false);
+  assert.equal(refusedPlan.calls[0].unstoreableForRemote, true);
+  assert.equal(refusedPlan.calls[0].args.answerIds.includes('ans-onboarding-salary-usd'), false);
+  const refusedPushed = connector.saveInboxJob(refusedPlan.calls[0].args);
+  recordInboxPush(home, jobId, { account: LIVE_ACCOUNT, result: refusedPushed, materialHash: refusedPlan.calls[0].materialHash, now: NOW });
+  const refusedApproved = connector.approve(refusedPushed.job.id);
+  const refusedVerify = verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(refusedApproved.id), now: NOW });
+  assert.equal(refusedVerify.valid, true);
+  assert.equal(refusedVerify.action, 'assisted-send');
+
+  // 4b. Reserved custom remote slot ('negotiable') sets remoteBlocked -> no needsAnswerSync loop, unstoreableForRemote: true
+  setStandardAnswer(home, { topic: 'salary', value: '3200-3800', currency: 'USD/month' }, { now: NOW });
+  connector.putAnswer({ ...salaryRemote, kind: 'text', value: 'negotiable', updatedAt: '2026-12-01 14:00:00' });
+  syncAnswers(home, { pages: [buildRemotePage()] }, { now: NOW });
+  const blockedPlan = planInboxPush(home, { account: LIVE_ACCOUNT, jobIds: [noFormJobId], prepare: true, now: NOW });
+  assert.equal(blockedPlan.calls.length, 1);
+  assert.equal(blockedPlan.calls[0].targetState, 'prepared');
+  assert.equal(blockedPlan.calls[0].needsAnswerSync, false);
+  assert.equal(blockedPlan.calls[0].unstoreableForRemote, true);
 });

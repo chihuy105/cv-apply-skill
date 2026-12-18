@@ -11,6 +11,9 @@ import {
   isDirty,
   isLinked,
   isStandardDirty,
+  isStandardRemoteBlocked,
+  isStandardRemoteRefused,
+  isStandardRemoteUnstoreable,
   localFingerprint,
   recordSync,
   standardFingerprint,
@@ -18,7 +21,7 @@ import {
   syncAnswers,
   unbindSync,
 } from '../scripts/lib/answer-sync.mjs';
-import { answerQuestion, forgetQuestion, forgetStandardAnswer, listQuestions, listStandardAnswers, questionIdFor, resolveForm, saveForm, setStandardAnswer } from '../scripts/lib/questions.mjs';
+import { answerQuestion, extractOnboardingAnswers, forgetQuestion, forgetStandardAnswer, listQuestions, listStandardAnswers, questionIdFor, resolveForm, saveForm, setStandardAnswer } from '../scripts/lib/questions.mjs';
 import { UserError, initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
 
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
@@ -621,16 +624,19 @@ test('J: pushing all 6 local standard answers uses exact onboarding-* schema and
   setStandardAnswer(home, { topic: 'sponsorship', value: 'No', country: 'United States' }, { now: NOW });
   setStandardAnswer(home, { topic: 'salary', value: '95000', currency: 'USD/year' }, { now: NOW });
   setStandardAnswer(home, { topic: 'salary', value: '90,000 - 110,000', currency: 'CAD/year' }, { now: NOW });
+  setStandardAnswer(home, { topic: 'salary', value: 'negotiable', currency: 'EUR/year' }, { now: NOW });
   setStandardAnswer(home, { topic: 'notice', value: '30 days' }, { now: NOW });
   setStandardAnswer(home, { topic: 'years', value: 8 }, { now: NOW });
   setStandardAnswer(home, { topic: 'relocation', value: 'No' }, { now: NOW });
 
   const plan = syncAnswers(home, { pages: [page(EMAIL, [])] }, { bind: true, now: NOW });
-  assert.equal(plan.writes.length, 6);
+  assert.equal(plan.writes.length, 7);
   assert.equal(plan.skipped.length, 1);
-  assert.equal(plan.skipped[0].currency, 'CAD/year');
-  assert.match(plan.skipped[0].reason, /single number/i);
+  assert.equal(plan.skipped[0].currency, 'EUR/year');
+  assert.match(plan.skipped[0].reason, /min-max range/i);
 
+  const salaryWrites = plan.writes.filter((w) => w.args.questionId === 'onboarding-salary').map((w) => w.args);
+  assert.equal(salaryWrites.length, 2);
   const byId = new Map(plan.writes.map((w) => [w.args.questionId, w.args]));
   assert.deepEqual(byId.get('onboarding-work-authorisation'), {
     questionId: 'onboarding-work-authorisation',
@@ -658,7 +664,7 @@ test('J: pushing all 6 local standard answers uses exact onboarding-* schema and
     jobId: null,
     jobTitle: null,
   });
-  assert.deepEqual(byId.get('onboarding-salary'), {
+  assert.deepEqual(salaryWrites.find((w) => w.scopeKey === 'USD/year'), {
     questionId: 'onboarding-salary',
     label: 'Expected salary',
     category: 'salary',
@@ -667,6 +673,19 @@ test('J: pushing all 6 local standard answers uses exact onboarding-* schema and
     value: 95000,
     scope: 'currency',
     scopeKey: 'USD/year',
+    source: 'manual',
+    jobId: null,
+    jobTitle: null,
+  });
+  assert.deepEqual(salaryWrites.find((w) => w.scopeKey === 'CAD/year'), {
+    questionId: 'onboarding-salary',
+    label: 'Expected salary',
+    category: 'salary',
+    kind: 'text',
+    options: [],
+    value: '90000-110000',
+    scope: 'currency',
+    scopeKey: 'CAD/year',
     source: 'manual',
     jobId: null,
     jobTitle: null,
@@ -713,13 +732,15 @@ test('J: pushing all 6 local standard answers uses exact onboarding-* schema and
 
   const savedRecords = plan.writes.map((w, idx) => remote(w.args, { id: `std-${idx + 1}`, updatedAt: '2026-12-10 01:00:00' }));
   const rec = recordSync(home, { saved: savedRecords }, { now: NOW });
-  assert.equal(rec.linked, 6);
+  assert.equal(rec.linked, 7);
   assert.deepEqual(rec.unmatched, []);
 
   const quiet = syncAnswers(home, { pages: [page(EMAIL, savedRecords)] }, { now: NOW });
   assert.deepEqual(quiet.writes, []);
   assert.equal(quiet.skipped.length, 1);
+  assert.equal(quiet.skipped[0].currency, 'EUR/year');
   assert.equal(readDocument(home, 'questions').standard.find((item) => item.currency === 'CAD/year').value, '90,000 - 110,000');
+  assert.equal(readDocument(home, 'questions').standard.find((item) => item.currency === 'EUR/year').value, 'negotiable');
 });
 
 test('K: standard-answer edits, site conflicts, site deletes, forgets, unbind, and account mismatch', (t) => {
@@ -1164,12 +1185,37 @@ test('Q: shared fingerprint, canonicalValue, standardRemoteValue and dirty-check
 
   assert.deepEqual(standardRemoteValue({ topic: 'salary', value: ' 125000 ' }), { ok: true, kind: 'number', value: 125000 });
   assert.deepEqual(standardRemoteValue({ topic: 'salary', value: 125000 }), { ok: true, kind: 'number', value: 125000 });
-  assert.equal(standardRemoteValue({ topic: 'salary', value: '100k - 120k' }).ok, false);
+  assert.deepEqual(standardRemoteValue({ topic: 'salary', value: '2000-2500' }), { ok: true, kind: 'text', value: '2000-2500' });
+  assert.deepEqual(standardRemoteValue({ topic: 'salary', value: '2000 - 2500' }), { ok: true, kind: 'text', value: '2000-2500' });
+  assert.deepEqual(standardRemoteValue({ topic: 'salary', value: '2000–2500' }), { ok: true, kind: 'text', value: '2000-2500' });
+  assert.deepEqual(standardRemoteValue({ topic: 'salary', value: '2000 to 2500' }), { ok: true, kind: 'text', value: '2000-2500' });
+  assert.deepEqual(standardRemoteValue({ topic: 'salary', value: '90,000 - 110,000' }), { ok: true, kind: 'text', value: '90000-110000' });
+  assert.deepEqual(standardRemoteValue({ topic: 'salary', value: '0-2500' }), { ok: true, kind: 'text', value: '0-2500' });
+  assert.deepEqual(standardRemoteValue({ topic: 'salary', value: '2000.5-2500.75' }), { ok: true, kind: 'text', value: '2000.5-2500.75' });
+  for (const rejected of [
+    'negotiable',
+    '100k - 120k',
+    '$2000-$2500',
+    '2500-2000',
+    '2000-2000',
+    '2000-1000000001',
+    '1000000000.0000000000000001',
+  ]) {
+    assert.equal(standardRemoteValue({ topic: 'salary', value: rejected }).ok, false, `expected ${rejected} to stay local`);
+  }
   assert.equal(standardRemoteValue({ topic: 'unknown-topic', value: 'x' }).ok, false);
 
   assert.equal(
     standardFingerprint({ topic: 'salary', value: ' 125000 ', currency: 'USD/year' }),
     '[125000,"currency","USD/year","manual"]',
+  );
+  assert.equal(
+    standardFingerprint({ topic: 'salary', value: '90,000 - 110,000', currency: 'USD/year' }),
+    '["90000-110000","currency","USD/year","manual"]',
+  );
+  assert.equal(
+    standardFingerprint({ topic: 'salary', value: '2000 to 2500', currency: 'USD/month' }),
+    '["2000-2500","currency","USD/month","manual"]',
   );
   assert.equal(standardFingerprint({ topic: 'salary', value: '100k - 120k', currency: 'USD/year' }), null);
   assert.equal(standardFingerprint({ topic: 'unknown-topic', value: 'x' }), null);
@@ -1197,4 +1243,247 @@ test('Q: shared fingerprint, canonicalValue, standardRemoteValue and dirty-check
   assert.equal(isStandardDirty(cleanStandard), false);
   assert.equal(isStandardDirty({ ...cleanStandard, value: 'No' }), true);
   assert.equal(isStandardDirty({ ...cleanStandard, remote: { ...cleanStandard.remote, base: 'mismatch' } }), true);
+});
+
+test('R: two-way canonical salary range sync, extractOnboardingAnswers, strict rejection, and pending tombstone safety', (t) => {
+  const home = makeHome(t);
+  const canonicalRemote = remote({
+    questionId: 'onboarding-salary',
+    label: 'Expected salary',
+    category: 'salary',
+    kind: 'text',
+    options: [],
+    value: '2000-2500',
+    scope: 'currency',
+    scopeKey: 'USD/month',
+    source: 'manual',
+    jobId: null,
+    jobTitle: null,
+  }, { id: 'sal-canon', updatedAt: '2026-12-10 01:00:00' });
+
+  const extracted = extractOnboardingAnswers([page(EMAIL, [canonicalRemote])], { accountEmail: EMAIL });
+  assert.deepEqual(extracted.standardSuggestions, [{ topic: 'salary', value: '2000-2500', currency: 'USD/month' }]);
+  assert.deepEqual(extracted.skipped, []);
+
+  const pulled = syncAnswers(home, { pages: [page(EMAIL, [canonicalRemote])] }, { bind: true, now: NOW });
+  assert.equal(pulled.pulled.added, 1);
+  assert.deepEqual(pulled.writes, []);
+  const savedLocal = readDocument(home, 'questions').standard.find((item) => item.currency === 'USD/month');
+  assert.equal(savedLocal.value, '2000-2500');
+  assert.equal(savedLocal.remote.id, 'sal-canon');
+
+  const quiet = syncAnswers(home, { pages: [page(EMAIL, [canonicalRemote])] }, { now: NOW });
+  assert.deepEqual(quiet.writes, []);
+
+  const home2 = makeHome(t);
+  setStandardAnswer(home2, { topic: 'salary', value: '3000', currency: 'USD/month' }, { now: NOW });
+  const badRemote = (id, value, { options = [], currency = 'USD/month', updatedAt = '2026-12-10 01:00:00' } = {}) => remote({
+    questionId: 'onboarding-salary',
+    label: 'Expected salary',
+    category: 'salary',
+    kind: 'text',
+    options,
+    value,
+    scope: 'currency',
+    scopeKey: currency,
+    source: 'manual',
+    jobId: null,
+    jobTitle: null,
+  }, { id, updatedAt });
+
+  const badCases = [
+    badRemote('bad-pad', ' 2000-2500 ', { currency: 'USD/month' }),
+    badRemote('bad-space', '2000 - 2500', { currency: 'CAD/year' }),
+    badRemote('bad-comma', '90,000 - 110,000', { currency: 'GBP/year' }),
+    badRemote('bad-note', 'negotiable', { currency: 'EUR/year' }),
+    badRemote('bad-rev', '2500-2000', { currency: 'AUD/year' }),
+    badRemote('bad-eq', '2000-2000', { currency: 'NZD/year' }),
+    badRemote('bad-oob', '2000-1000000001', { currency: 'SGD/month' }),
+    badRemote('bad-opts', '2000-2500', { options: ['2000-2500'], currency: 'JPY/year' }),
+  ];
+
+  const strictPlan = syncAnswers(home2, { pages: [page(EMAIL, badCases)] }, { bind: true, now: NOW });
+  assert.deepEqual(strictPlan.writes, []);
+  for (const r of badCases) {
+    assert.equal(strictPlan.skipped.some((s) => s.answerId === r.id), true, `expected ${r.id} skipped`);
+  }
+  const usdEntry = readDocument(home2, 'questions').standard.find((item) => item.currency === 'USD/month');
+  assert.equal(isStandardRemoteBlocked(usdEntry), true);
+
+  // Linked record with unchanged timestamp that turns invalid remotely, plus pending tombstone for invalid record: neither accepted nor deleted.
+  const home3 = makeHome(t);
+  setStandardAnswer(home3, { topic: 'salary', value: '2000', currency: 'USD/month' }, { now: NOW });
+  setStandardAnswer(home3, { topic: 'salary', value: '3000', currency: 'CAD/year' }, { now: NOW });
+  const initialPlan = syncAnswers(home3, { pages: [page(EMAIL, [])] }, { bind: true, now: NOW });
+  const initialRecords = initialPlan.writes.map((w, idx) => remote(w.args, { id: `init-${idx + 1}`, updatedAt: '2026-12-10 01:00:00' }));
+  recordSync(home3, { saved: initialRecords }, { now: NOW });
+  forgetStandardAnswer(home3, 'salary', 'CAD/year', { now: NOW });
+
+  const mutatedUnchangedTimestamp = [
+    { ...initialRecords[0], kind: 'text', value: ' 2000-2500 ' },
+    { ...initialRecords[1], kind: 'text', value: 'negotiable' },
+  ];
+  const guarded = syncAnswers(home3, { pages: [page(EMAIL, mutatedUnchangedTimestamp)] }, { now: NOW });
+  assert.deepEqual(guarded.writes, []);
+  assert.equal(guarded.skipped.some((s) => s.answerId === 'init-1'), true);
+  assert.equal(guarded.skipped.some((s) => s.answerId === 'init-2'), true);
+  assert.equal(readDocument(home3, 'questions').sync.tombstones.some((stone) => stone.remoteId === 'init-2'), true);
+});
+
+test('S: switching single <-> range updates the same record without duplicating or touching other currencies', (t) => {
+  const home = makeHome(t);
+  setStandardAnswer(home, { topic: 'salary', value: '2000', currency: 'USD/month' }, { now: NOW });
+  setStandardAnswer(home, { topic: 'salary', value: '50000000', currency: 'VND/month' }, { now: NOW });
+
+  const p1 = syncAnswers(home, { pages: [page(EMAIL, [])] }, { bind: true, now: NOW });
+  const r1 = p1.writes.map((w, idx) => remote(w.args, { id: `s-${idx + 1}`, updatedAt: '2026-12-10 01:00:00' }));
+  recordSync(home, { saved: r1 }, { now: NOW });
+  const usdId = readDocument(home, 'questions').standard.find((i) => i.currency === 'USD/month').remote.id;
+
+  // Local single -> range
+  setStandardAnswer(home, { topic: 'salary', value: '2000 - 2500', currency: 'USD/month' }, { now: NOW });
+  const p2 = syncAnswers(home, { pages: [page(EMAIL, r1)] }, { now: NOW });
+  assert.equal(p2.writes.length, 1);
+  assert.equal(p2.writes[0].args.kind, 'text');
+  assert.equal(p2.writes[0].args.value, '2000-2500');
+  const r2Usd = remote(p2.writes[0].args, { id: usdId, updatedAt: '2026-12-10 02:00:00' });
+  const rec2 = recordSync(home, { saved: [r2Usd] }, { now: NOW });
+  assert.equal(rec2.linked, 1);
+  assert.equal(readDocument(home, 'questions').standard.find((i) => i.currency === 'USD/month').remote.id, usdId);
+
+  // Site range -> single
+  const r3Usd = { ...r2Usd, kind: 'number', value: 2300, updatedAt: '2026-12-10 03:00:00' };
+  const p3 = syncAnswers(home, { pages: [page(EMAIL, [r3Usd, r1[1]])] }, { now: NOW });
+  assert.equal(p3.pulled.updated, 1);
+  assert.deepEqual(p3.writes, []);
+  const afterSite = readDocument(home, 'questions').standard;
+  assert.equal(afterSite.length, 2);
+  assert.equal(afterSite.find((i) => i.currency === 'USD/month').value, '2300');
+  assert.equal(afterSite.find((i) => i.currency === 'USD/month').remote.id, usdId);
+  assert.equal(afterSite.find((i) => i.currency === 'VND/month').value, '50000000');
+});
+
+test('T: live-site refusal verifies pushBase, notifies once, avoids max-writes starvation, and recovers across currencies', (t) => {
+  const home = makeHome(t);
+  setStandardAnswer(home, { topic: 'salary', value: '2000-2500', currency: 'USD/month' }, { now: NOW });
+  setStandardAnswer(home, { topic: 'salary', value: '90000-110000', currency: 'CAD/year' }, { now: NOW });
+
+  const p1 = syncAnswers(home, { pages: [page(EMAIL, [])] }, { bind: true, now: NOW });
+  assert.equal(p1.writes.length, 2);
+
+  // Mismatched refusal value and currency go to unmatched without mutating state
+  const badRefusal = recordSync(home, {
+    refused: [
+      { questionId: 'onboarding-salary', scopeKey: 'USD/month', value: '2100-2600' },
+      { questionId: 'onboarding-salary', scopeKey: 'EUR/year', value: '50000-60000' },
+    ],
+  }, { now: NOW });
+  assert.equal(badRefusal.unmatched.length, 2);
+  assert.equal(badRefusal.salaryRangeFallback, undefined);
+
+  // Valid refusal for USD/month notifies once, keeps range local, clears pushBase
+  const ref1 = recordSync(home, {
+    refused: [{ questionId: 'onboarding-salary', scopeKey: 'USD/month', value: '2000-2500' }],
+  }, { now: NOW });
+  assert.deepEqual(ref1.unmatched, []);
+  assert.equal(ref1.salaryRangeFallback.shouldNotify, true);
+  assert.deepEqual(ref1.salaryRangeFallback.refused, ['USD/month']);
+  assert.match(ref1.salaryRangeFallback.message, /CVBuilderKit does not accept salary ranges yet/i);
+  const usdAfterRef1 = readDocument(home, 'questions').standard.find((i) => i.currency === 'USD/month');
+  assert.equal(usdAfterRef1.value, '2000-2500');
+  assert.equal(usdAfterRef1.pushBase, undefined);
+  assert.equal(isStandardRemoteRefused(usdAfterRef1), true);
+
+  // Replay without a fresh sync/pushBase goes to unmatched
+  const replay = recordSync(home, {
+    refused: [{ questionId: 'onboarding-salary', scopeKey: 'USD/month', value: '2000-2500' }],
+  }, { now: NOW });
+  assert.equal(replay.unmatched.length, 1);
+
+  // Add an ordinary write (notice) and check maxWrites=1 schedules notice BEFORE previously refused USD/month
+  setStandardAnswer(home, { topic: 'notice', value: '2 weeks' }, { now: NOW });
+  const capped = syncAnswers(home, { pages: [page(EMAIL, [])] }, { maxWrites: 1, now: NOW });
+  assert.equal(capped.writes.length, 1);
+  assert.equal(capped.writes[0].args.scopeKey, 'CAD/year');
+  assert.equal(capped.remaining, 2);
+
+  // Full plan orders notice and CAD/year before previously refused USD/month
+  const full = syncAnswers(home, { pages: [page(EMAIL, [])] }, { now: NOW });
+  assert.equal(full.writes.length, 3);
+  assert.equal(full.writes[2].args.scopeKey, 'USD/month');
+
+  // If user edits USD/month locally after sync set pushBase, stale refusal for old value goes to unmatched
+  setStandardAnswer(home, { topic: 'salary', value: '2200-2800', currency: 'USD/month' }, { now: NOW });
+  const staleAfterEdit = recordSync(home, {
+    refused: [{ questionId: 'onboarding-salary', scopeKey: 'USD/month', value: '2000-2500' }],
+  }, { now: NOW });
+  assert.equal(staleAfterEdit.unmatched.length, 1);
+
+  // Refusing CAD/year while notice is already recorded sets shouldNotify: false
+  const ref2 = recordSync(home, {
+    refused: [{ questionId: 'onboarding-salary', scopeKey: 'CAD/year', value: '90000-110000' }],
+  }, { now: NOW });
+  assert.equal(ref2.salaryRangeFallback.shouldNotify, false);
+  assert.equal(ref2.salaryRangeFallback.message, null);
+
+  // Push again and refuse USD/month (2200-2800) so both currencies are refused
+  syncAnswers(home, { pages: [page(EMAIL, [])] }, { now: NOW });
+  const ref3 = recordSync(home, {
+    refused: [{ questionId: 'onboarding-salary', scopeKey: 'USD/month', value: '2200-2800' }],
+  }, { now: NOW });
+  assert.equal(ref3.salaryRangeFallback.shouldNotify, false);
+
+  // Succeeding USD/month clears its remoteRefused, keeps salaryRangeRefusedNoticedAt while CAD/year is still refused
+  const pRecover1 = syncAnswers(home, { pages: [page(EMAIL, [])] }, { now: NOW });
+  const usdWrite = pRecover1.writes.find((w) => w.args.scopeKey === 'USD/month');
+  recordSync(home, { saved: [remote(usdWrite.args, { id: 'usd-ok', updatedAt: '2026-12-10 04:00:00' })] }, { now: NOW });
+  assert.equal(isStandardRemoteRefused(readDocument(home, 'questions').standard.find((i) => i.currency === 'USD/month')), false);
+  assert.notEqual(readDocument(home, 'questions').sync.salaryRangeRefusedNoticedAt, null);
+
+  // Succeeding CAD/year clears salaryRangeRefusedNoticedAt too
+  const cadWrite = pRecover1.writes.find((w) => w.args.scopeKey === 'CAD/year');
+  recordSync(home, { saved: [remote(cadWrite.args, { id: 'cad-ok', updatedAt: '2026-12-10 04:00:00' })] }, { now: NOW });
+  assert.equal(readDocument(home, 'questions').sync.salaryRangeRefusedNoticedAt, null);
+
+  // unbindSync clears remoteRefused and remoteBlocked
+  setStandardAnswer(home, { topic: 'salary', value: '3000-3500', currency: 'GBP/year' }, { now: NOW });
+  syncAnswers(home, { pages: [page(EMAIL, [remote(usdWrite.args, { id: 'usd-ok', updatedAt: '2026-12-10 04:00:00' }), remote(cadWrite.args, { id: 'cad-ok', updatedAt: '2026-12-10 04:00:00' })])] }, { now: NOW });
+  recordSync(home, { refused: [{ questionId: 'onboarding-salary', scopeKey: 'GBP/year', value: '3000-3500' }] }, { now: NOW });
+  assert.equal(isStandardRemoteRefused(readDocument(home, 'questions').standard.find((i) => i.currency === 'GBP/year')), true);
+  unbindSync(home);
+  const gbpAfterUnbind = readDocument(home, 'questions').standard.find((i) => i.currency === 'GBP/year');
+  assert.equal(gbpAfterUnbind.remoteRefused, undefined);
+  assert.equal(gbpAfterUnbind.remoteBlocked, undefined);
+});
+
+test('U: blocked-slot tracking marks remoteBlocked on reserved custom text and clears when resolved', (t) => {
+  const home = makeHome(t);
+  setStandardAnswer(home, { topic: 'salary', value: '2000-2500', currency: 'USD/month' }, { now: NOW });
+
+  const customSlot = remote({
+    questionId: 'onboarding-salary',
+    label: 'Expected salary',
+    category: 'salary',
+    kind: 'text',
+    options: [],
+    value: 'negotiable',
+    scope: 'currency',
+    scopeKey: 'USD/month',
+    source: 'manual',
+    jobId: null,
+    jobTitle: null,
+  }, { id: 'sal-custom', updatedAt: '2026-12-10 01:00:00' });
+
+  const blockedPlan = syncAnswers(home, { pages: [page(EMAIL, [customSlot])] }, { bind: true, now: NOW });
+  assert.deepEqual(blockedPlan.writes, []);
+  const entry = readDocument(home, 'questions').standard.find((i) => i.currency === 'USD/month');
+  assert.equal(isStandardRemoteBlocked(entry), true);
+  assert.equal(isStandardRemoteUnstoreable(entry), true);
+
+  // Removing the custom remote record clears remoteBlocked and allows pushing
+  const unblockedPlan = syncAnswers(home, { pages: [page(EMAIL, [])] }, { now: NOW });
+  assert.equal(unblockedPlan.writes.length, 1);
+  const clearedEntry = readDocument(home, 'questions').standard.find((i) => i.currency === 'USD/month');
+  assert.equal(isStandardRemoteBlocked(clearedEntry), false);
+  assert.equal(isStandardRemoteUnstoreable(clearedEntry), false);
 });
