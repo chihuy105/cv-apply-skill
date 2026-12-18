@@ -1,10 +1,35 @@
+import { countryName } from './countries.mjs';
 import { normalizeText } from './dedupe.mjs';
 import { JOB_SOURCES } from './sources.mjs';
-import { MAX_ANSWERS, MAX_QUESTIONS, SCOPES, SOURCES, bankOf, categoryOfText, checkValue, classifyField, isSensitiveCategory, loadForm, reuseKey, syncStateOf } from './questions.mjs';
+import {
+  ALL_ONBOARDING_QUESTION_IDS,
+  MAX_ANSWERS,
+  MAX_NUMBER_ANSWER,
+  MAX_QUESTIONS,
+  MAX_STANDARD,
+  NON_STANDARD_ONBOARDING_IDS,
+  SCOPES,
+  SOURCES,
+  STANDARD_REMOTE_SPECS,
+  STANDARD_TOPIC_BY_QUESTION_ID,
+  bankOf,
+  categoryOfText,
+  checkValue,
+  classifyField,
+  compareRemoteRecordsNewestFirst,
+  isSensitiveCategory,
+  loadForm,
+  normalizeRegionKey,
+  parseOnboardingStandardRecord,
+  reuseKey,
+  standardEntryKey,
+  standardOf,
+  syncStateOf,
+} from './questions.mjs';
 import { UserError, readDocument, updateDocument } from './store.mjs';
 
-export const REMOTE_CATEGORIES = ['legal', 'employer', 'relocation', 'work-authorisation', 'salary', 'notice', 'years', 'link', 'other'];
-export const LOCAL_ONLY_CATEGORIES = ['eeo', 'background'];
+export const REMOTE_CATEGORIES = ['employer', 'relocation', 'work-authorisation', 'salary', 'notice', 'years', 'link', 'other'];
+export const LOCAL_ONLY_CATEGORIES = ['eeo', 'background', 'legal'];
 export const DEFAULT_MAX_WRITES = 50;
 export const MAX_WRITES = 200;
 export const MAX_LABEL = 500;
@@ -15,7 +40,6 @@ const MAX_ID = 100;
 const KINDS = ['text', 'number', 'yes-no', 'single-choice', 'multi-choice', 'checkbox'];
 const CHOICE_KINDS = ['yes-no', 'single-choice', 'multi-choice'];
 const CATEGORY_SCOPES = {
-  legal: ['never'],
   employer: ['never'],
   relocation: ['never'],
   'work-authorisation': ['region', 'never'],
@@ -99,6 +123,14 @@ function serverReuseKey(raw) {
   return `job:${raw.jobId}`;
 }
 
+function derivedReuseKey(raw) {
+  if (raw.scope === 'global') return 'global';
+  if (raw.scope === 'region' && typeof raw.scopeKey === 'string' && raw.scopeKey) return `region:${raw.scopeKey}`;
+  if (raw.scope === 'currency' && typeof raw.scopeKey === 'string' && raw.scopeKey) return `currency:${raw.scopeKey}`;
+  if (raw.scope === 'never' && typeof raw.jobId === 'string' && raw.jobId) return `job:${raw.jobId}`;
+  return null;
+}
+
 function recordProblem(raw) {
   if (typeof raw.questionId !== 'string' || !QUESTION_ID.test(raw.questionId)) return 'question id';
   if (typeof raw.label !== 'string' || !singleLine(raw.label)) return 'label';
@@ -124,8 +156,10 @@ function readRecord(raw, where) {
   }
   const id = source.id.trim();
   const problem = recordProblem(source);
+  const questionId = typeof source.questionId === 'string' ? source.questionId : null;
+  const rawReuseKey = typeof source.reuseKey === 'string' && source.reuseKey ? source.reuseKey : derivedReuseKey(source);
   if (problem !== null) {
-    return { id, problem, questionId: typeof source.questionId === 'string' ? source.questionId : null, label: typeof source.label === 'string' ? singleLine(source.label).slice(0, MAX_LABEL) : null };
+    return { id, problem, questionId, reuseKey: rawReuseKey, label: typeof source.label === 'string' ? singleLine(source.label).slice(0, MAX_LABEL) : null };
   }
   return {
     id,
@@ -233,7 +267,7 @@ function pushCategory(home, entry, answer, forms) {
   if (LOCAL_ONLY_CATEGORIES.includes(entry.category) || LOCAL_ONLY_CATEGORIES.includes(categoryOfText(entry.text ?? ''))) return { localOnly: true };
   const known = typeof answer.category === 'string' ? answer.category : formCategory(home, answer, entry.id, forms);
   if (known === null) {
-    return { reason: 'it was saved before answer sync existed and its job form is gone, so cv-apply cannot tell whether it is a diversity or background-check answer; it stays on this computer' };
+    return { reason: 'it was saved before answer sync existed and its job form is gone, so cv-apply cannot tell whether it is a diversity, background-check or legal-consent answer; it stays on this computer' };
   }
   if (typeof answer.category !== 'string') answer.category = known;
   if (LOCAL_ONLY_CATEGORIES.includes(known)) return { localOnly: true };
@@ -279,26 +313,184 @@ function siteDraftable(record) {
   return record.source === 'ai-draft' && record.kind === 'text' && record.scope === 'never' && record.category === 'other' && categoryOfText(record.label) === 'other';
 }
 
+function standardScopeKey(entry) {
+  const spec = STANDARD_REMOTE_SPECS[entry.topic];
+  if (!spec) return null;
+  if (spec.scope === 'region') {
+    if (typeof entry.remote?.scopeKey === 'string' && entry.remote.scopeKey) return entry.remote.scopeKey;
+    return normalizeRegionKey(countryName(entry.country));
+  }
+  if (spec.scope === 'currency') return entry.currency;
+  return null;
+}
+
+function standardRemoteValue(entry) {
+  const spec = STANDARD_REMOTE_SPECS[entry.topic];
+  if (!spec) return { ok: false, reason: `unknown standard topic ${entry.topic}` };
+  if (entry.topic === 'salary') {
+    const text = typeof entry.value === 'number' && Number.isFinite(entry.value)
+      ? String(entry.value)
+      : typeof entry.value === 'string'
+        ? entry.value.trim()
+        : '';
+    if (!/^\d+(?:\.\d+)?$/.test(text)) {
+      return { ok: false, reason: 'CVBuilderKit onboarding stores expected salary as a single number, so salary ranges and text notes stay on this computer' };
+    }
+    const num = Number(text);
+    if (!Number.isFinite(num) || num < 0 || num > MAX_NUMBER_ANSWER) {
+      return { ok: false, reason: 'CVBuilderKit onboarding stores expected salary as a single number up to 1,000,000,000, so this value stays on this computer' };
+    }
+    return { ok: true, kind: 'number', value: num };
+  }
+  return { ok: true, kind: spec.kind, value: canonicalValue(spec.kind, entry.value) };
+}
+
+function standardFingerprint(entry, scopeKey = standardScopeKey(entry)) {
+  const val = standardRemoteValue(entry);
+  if (!val.ok) return null;
+  const spec = STANDARD_REMOTE_SPECS[entry.topic];
+  return fingerprint(val.kind, val.value, spec.scope, scopeKey, 'manual');
+}
+
+function isStandardDirty(entry) {
+  return !isLinked(entry) || standardFingerprint(entry) !== entry.remote.base;
+}
+
+function standardValuesDiffer(local, siteEntry, scopeKey) {
+  const localFp = standardFingerprint(local, scopeKey);
+  const siteFp = standardFingerprint(siteEntry, scopeKey);
+  if (localFp !== null && siteFp !== null) return localFp !== siteFp;
+  return String(local.value) !== String(siteEntry.value);
+}
+
+function takeSiteStandard(entry, parsedEntry, record, now) {
+  entry.topic = parsedEntry.topic;
+  entry.value = parsedEntry.value;
+  entry.country = parsedEntry.country;
+  entry.currency = parsedEntry.currency;
+  entry.savedAt = isoOf(record.updatedAt, now);
+  entry.remote = {
+    id: record.id,
+    updatedAt: record.updatedAt,
+    base: standardFingerprint(entry, record.scopeKey),
+    scopeKey: record.scopeKey,
+    label: record.label,
+  };
+  delete entry.pushBase;
+}
+
+function standardSaveArgs(entry) {
+  const spec = STANDARD_REMOTE_SPECS[entry.topic];
+  if (!spec) return { reason: `unknown standard topic ${entry.topic}` };
+  const val = standardRemoteValue(entry);
+  if (!val.ok) return { reason: val.reason };
+  const scopeKey = standardScopeKey(entry);
+  if (spec.scope === 'region' && !scopeKey) return { reason: 'the country or region is missing' };
+  if (spec.scope === 'currency' && (!scopeKey || !CURRENCY_KEY.test(scopeKey))) return { reason: 'the salary currency is invalid' };
+  const remoteLabel = typeof entry.remote?.label === 'string' ? singleLine(entry.remote.label) : '';
+  const label = remoteLabel && remoteLabel.length <= MAX_LABEL ? remoteLabel : spec.label;
+  return {
+    args: {
+      questionId: spec.questionId,
+      label,
+      category: spec.category,
+      kind: val.kind,
+      options: [...spec.options],
+      value: val.value,
+      scope: spec.scope,
+      scopeKey,
+      source: 'manual',
+      jobId: null,
+      jobTitle: null,
+    },
+  };
+}
+
+function mentionStandard(entry, label = null, extra = {}) {
+  const spec = STANDARD_REMOTE_SPECS[entry.topic];
+  const baseLabel = label || entry.remote?.label || spec.label;
+  const qualifier = entry.country ? countryName(entry.country) : entry.currency ?? null;
+  return {
+    questionId: spec.questionId,
+    label: qualifier ? `${baseLabel} (${qualifier})` : baseLabel,
+    topic: entry.topic,
+    ...(entry.country ? { country: entry.country } : {}),
+    ...(entry.currency ? { currency: entry.currency } : {}),
+    ...extra,
+  };
+}
+
+function preserveLocalStandard(sync, entry, remoteId, now) {
+  if (!Array.isArray(sync.preservedLocalStandard)) sync.preservedLocalStandard = [];
+  sync.preservedLocalStandard.push({
+    topic: entry.topic,
+    country: entry.country ?? null,
+    currency: entry.currency ?? null,
+    value: entry.value,
+    savedAt: entry.savedAt ?? null,
+    replacedAt: now,
+    remoteId,
+  });
+  if (sync.preservedLocalStandard.length > MAX_STANDARD) {
+    sync.preservedLocalStandard.splice(0, sync.preservedLocalStandard.length - MAX_STANDARD);
+  }
+}
+
 export function syncAnswers(home, input, { bind = false, maxWrites = DEFAULT_MAX_WRITES, now = new Date().toISOString() } = {}) {
   if (!Number.isInteger(maxWrites) || maxWrites < 1 || maxWrites > MAX_WRITES) throw new UserError(`--max-writes must be a whole number from 1 to ${MAX_WRITES}.`);
   const listing = readListing(input);
   const jobs = readDocument(home, 'jobs').jobs ?? {};
   return updateDocument(home, 'questions', (doc) => {
     const bank = bankOf(doc);
+    for (let index = bank.length - 1; index >= 0; index -= 1) {
+      if (ALL_ONBOARDING_QUESTION_IDS.has(bank[index].id)) bank.splice(index, 1);
+    }
+    const standard = standardOf(doc);
     const sync = syncStateOf(doc);
     const bound = bindAccount(sync, listing.email, bind, now);
-    const records = new Map(listing.records.filter((record) => record.problem === null).map((record) => [record.id, record]));
-    const skipped = listing.records
-      .filter((record) => record.problem !== null)
-      .map((record) => ({ answerId: record.id, questionId: record.questionId, label: record.label, reason: `cv-apply could not read this answer from CVBuilderKit (${record.problem}), so it is left as it is on both sides` }));
+
+    const ignoredOnboardingIds = new Set();
+    const reservedRemoteIds = new Set();
+    const reservedRemoteKeys = new Set();
+    const records = new Map();
+    const standardRecords = new Map();
+    const skipped = [];
+
+    const reserveRecord = (record) => {
+      reservedRemoteIds.add(record.id);
+      if (record.questionId && record.reuseKey) {
+        reservedRemoteKeys.add(`${record.questionId}::${record.reuseKey}`);
+      }
+    };
+
+    for (const record of listing.records) {
+      if (record.questionId && NON_STANDARD_ONBOARDING_IDS.has(record.questionId)) {
+        ignoredOnboardingIds.add(record.id);
+        reserveRecord(record);
+        continue;
+      }
+      if (record.problem !== null) {
+        reserveRecord(record);
+        skipped.push({ answerId: record.id, questionId: record.questionId, label: record.label, reason: `cv-apply could not read this answer from CVBuilderKit (${record.problem}), so it is left as it is on both sides` });
+        continue;
+      }
+      if (STANDARD_TOPIC_BY_QUESTION_ID[record.questionId]) {
+        standardRecords.set(record.id, record);
+      } else {
+        records.set(record.id, record);
+      }
+    }
+
     const pulled = { updated: 0, added: 0, removedBySite: [], keptLocal: [], siteVersionKept: [] };
     const mention = (entry) => ({ questionId: entry.id, label: entry.text ?? null });
 
     const deletes = [];
     const restored = new Set();
     sync.tombstones = sync.tombstones.filter((stone) => {
+      if (NON_STANDARD_ONBOARDING_IDS.has(stone.questionId) || ignoredOnboardingIds.has(stone.remoteId)) return false;
       if (!listing.ids.has(stone.remoteId)) return false;
-      const record = records.get(stone.remoteId);
+      if (reservedRemoteIds.has(stone.remoteId)) return true;
+      const record = records.get(stone.remoteId) ?? standardRecords.get(stone.remoteId);
       if (!record) return true;
       if (record.updatedAt === stone.updatedAt) {
         deletes.push({ stone, record });
@@ -384,6 +576,127 @@ export function syncAnswers(home, input, { bind = false, maxWrites = DEFAULT_MAX
       linkedIds.add(record.id);
     }
 
+    const standardOwners = new Map();
+    for (const entry of standard) {
+      if (!isLinked(entry)) continue;
+      if (standardOwners.has(entry.remote.id)) {
+        delete entry.remote;
+        delete entry.pushBase;
+        continue;
+      }
+      standardOwners.set(entry.remote.id, entry);
+    }
+    for (const [id, entry] of standardOwners) {
+      if (!standard.includes(entry)) continue;
+      if (!listing.ids.has(id)) {
+        if (isStandardDirty(entry)) {
+          delete entry.remote;
+          delete entry.pushBase;
+          pulled.keptLocal.push(mentionStandard(entry));
+        } else {
+          const index = standard.indexOf(entry);
+          if (index >= 0) standard.splice(index, 1);
+          pulled.removedBySite.push(mentionStandard(entry));
+        }
+        continue;
+      }
+      const record = standardRecords.get(id);
+      if (!record || record.updatedAt === entry.remote.updatedAt) continue;
+      const parsed = parseOnboardingStandardRecord(record, { strict: true });
+      if (!parsed.ok) {
+        reserveRecord(record);
+        skipped.push({ answerId: record.id, questionId: record.questionId, label: record.label, reason: parsed.reason });
+        continue;
+      }
+      const previousLocalValue = entry.value;
+      if (isStandardDirty(entry)) {
+        pulled.siteVersionKept.push(mentionStandard(entry, record.label, { previousLocalValue, siteValue: parsed.entry.value }));
+      }
+      takeSiteStandard(entry, parsed.entry, record, now);
+      const newKey = standardEntryKey(entry);
+      for (let index = standard.length - 1; index >= 0; index -= 1) {
+        const other = standard[index];
+        if (other === entry || standardEntryKey(other) !== newKey) continue;
+        if (!isLinked(other)) {
+          if (standardValuesDiffer(other, parsed.entry, record.scopeKey)) {
+            preserveLocalStandard(sync, other, record.id, now);
+            pulled.siteVersionKept.push(mentionStandard(other, record.label, { previousLocalValue: other.value, siteValue: parsed.entry.value }));
+          }
+        } else if (isStandardDirty(other)) {
+          pulled.siteVersionKept.push(mentionStandard(other, record.label, { previousLocalValue: other.value, siteValue: parsed.entry.value }));
+        }
+        standard.splice(index, 1);
+      }
+      pulled.updated += 1;
+    }
+
+    const linkedStandardIds = new Set();
+    const linkedStandardKeys = new Set();
+    for (const entry of standard) {
+      if (isLinked(entry)) {
+        linkedStandardIds.add(entry.remote.id);
+        linkedStandardKeys.add(standardEntryKey(entry));
+      }
+    }
+    const orderedStandardRecords = [...standardRecords.values()].sort(compareRemoteRecordsNewestFirst);
+    for (const record of orderedStandardRecords) {
+      if (linkedStandardIds.has(record.id) || pendingDelete.has(record.id)) continue;
+      const parsed = parseOnboardingStandardRecord(record, { strict: true });
+      if (!parsed.ok) {
+        reserveRecord(record);
+        skipped.push({ answerId: record.id, questionId: record.questionId, label: record.label, reason: parsed.reason });
+        continue;
+      }
+      const key = standardEntryKey(parsed.entry);
+      if (linkedStandardKeys.has(key)) {
+        reserveRecord(record);
+        skipped.push({
+          answerId: record.id,
+          questionId: record.questionId,
+          label: record.label,
+          reason: 'another CVBuilderKit answer for the same topic and country or currency is already synced, so this one is left as it is on CVBuilderKit',
+        });
+        continue;
+      }
+      const local = standard.find((item) => !isLinked(item) && standardEntryKey(item) === key);
+      if (local) {
+        if (standardValuesDiffer(local, parsed.entry, record.scopeKey)) {
+          preserveLocalStandard(sync, local, record.id, now);
+          pulled.siteVersionKept.push(mentionStandard(local, record.label, { previousLocalValue: local.value, siteValue: parsed.entry.value }));
+        }
+        takeSiteStandard(local, parsed.entry, record, now);
+        pulled.updated += 1;
+        linkedStandardIds.add(record.id);
+        linkedStandardKeys.add(key);
+        continue;
+      }
+      if (standard.length >= MAX_STANDARD) {
+        reserveRecord(record);
+        skipped.push({
+          answerId: record.id,
+          questionId: record.questionId,
+          label: record.label,
+          reason: `cv-apply already keeps ${MAX_STANDARD} standard answers on this computer`,
+        });
+        continue;
+      }
+      const created = {
+        topic: parsed.entry.topic,
+        value: parsed.entry.value,
+        country: parsed.entry.country,
+        currency: parsed.entry.currency,
+        savedAt: isoOf(record.updatedAt, now),
+      };
+      takeSiteStandard(created, parsed.entry, record, now);
+      standard.push(created);
+      pulled.added += 1;
+      if (restored.has(record.id)) {
+        pulled.siteVersionKept.push(mentionStandard(created, record.label, { siteValue: created.value }));
+      }
+      linkedStandardIds.add(record.id);
+      linkedStandardKeys.add(key);
+    }
+
     const forms = new Map();
     let localOnly = 0;
     const saves = [];
@@ -400,15 +713,54 @@ export function syncAnswers(home, input, { bind = false, maxWrites = DEFAULT_MAX
           skipped.push({ questionId: entry.id, label: entry.text ?? null, givenFor: answer.jobId ?? null, reason: built.reason });
           continue;
         }
+        const targetKey = `${built.args.questionId}::${serverReuseKey(built.args)}`;
+        if (reservedRemoteKeys.has(targetKey)) {
+          skipped.push({
+            questionId: entry.id,
+            label: entry.text ?? null,
+            givenFor: answer.jobId ?? null,
+            reason: 'CVBuilderKit already has an answer for this slot that cv-apply could not read, so it is left as it is on both sides',
+          });
+          continue;
+        }
         saves.push({ answer, write: { tool: 'save_application_answer', args: built.args } });
       }
+    }
+    for (const entry of standard) {
+      if (!isStandardDirty(entry)) continue;
+      const built = standardSaveArgs(entry);
+      if (built.reason) {
+        skipped.push({
+          questionId: STANDARD_REMOTE_SPECS[entry.topic]?.questionId ?? null,
+          topic: entry.topic,
+          ...(entry.country ? { country: entry.country } : {}),
+          ...(entry.currency ? { currency: entry.currency } : {}),
+          reason: built.reason,
+        });
+        continue;
+      }
+      const targetKey = `${built.args.questionId}::${serverReuseKey(built.args)}`;
+      if (reservedRemoteKeys.has(targetKey)) {
+        skipped.push({
+          questionId: built.args.questionId,
+          topic: entry.topic,
+          ...(entry.country ? { country: entry.country } : {}),
+          ...(entry.currency ? { currency: entry.currency } : {}),
+          reason: 'CVBuilderKit already has an answer for this slot that cv-apply could not read, so it is left as it is on both sides',
+        });
+        continue;
+      }
+      saves.push({ standard: entry, write: { tool: 'save_application_answer', args: built.args } });
     }
     const planned = [
       ...deletes.map(({ stone, record }) => ({ answer: null, write: { tool: 'delete_application_answer', args: { answerId: stone.remoteId }, label: record.label } })),
       ...saves,
     ];
     const chosen = planned.slice(0, maxWrites);
-    for (const item of chosen) if (item.answer) item.answer.pushBase = localFingerprint(item.answer);
+    for (const item of chosen) {
+      if (item.answer) item.answer.pushBase = localFingerprint(item.answer);
+      else if (item.standard) item.standard.pushBase = standardFingerprint(item.standard, item.write.args.scopeKey);
+    }
     sync.lastSyncAt = now;
     doc.questions = bank.filter((entry) => entry.answers.length > 0);
     return { account: listing.email, bound, pulled, writes: chosen.map((item) => item.write), remaining: planned.length - chosen.length, skipped, localOnly, note: NOTE };
@@ -432,9 +784,30 @@ export function recordSync(home, input, { now = new Date().toISOString() } = {})
     const sync = syncStateOf(doc);
     if (sync.accountEmail === null) throw new UserError('The question bank is not linked to a CVBuilderKit account; run question sync first.');
     const bank = bankOf(doc);
+    const standard = standardOf(doc);
     let linked = 0;
     const unmatched = [];
     for (const record of records) {
+      if (STANDARD_TOPIC_BY_QUESTION_ID[record.questionId]) {
+        const parsed = parseOnboardingStandardRecord(record, { strict: true });
+        if (!parsed.ok) {
+          unmatched.push({ answerId: record.id, questionId: record.questionId });
+          continue;
+        }
+        const key = standardEntryKey(parsed.entry);
+        const entry = standard.find((item) => standardEntryKey(item) === key && (!isLinked(item) || item.remote.id === record.id));
+        const owner = standard.find((item) => isLinked(item) && item.remote.id === record.id);
+        if (!entry || (owner && owner !== entry)) {
+          unmatched.push({ answerId: record.id, questionId: record.questionId });
+          continue;
+        }
+        const current = standardFingerprint(entry, record.scopeKey);
+        const base = typeof entry.pushBase === 'string' && entry.pushBase === current ? current : remoteFingerprint(record);
+        entry.remote = { id: record.id, updatedAt: record.updatedAt, base, scopeKey: record.scopeKey, label: record.label };
+        delete entry.pushBase;
+        linked += 1;
+        continue;
+      }
       const entry = bank.find((item) => item.id === record.questionId);
       const answer = entry ? entry.answers.find((item) => reuseKey(item) === record.reuseKey && (!isLinked(item) || item.remote.id === record.id)) : undefined;
       const owner = bank.flatMap((item) => item.answers).find((item) => isLinked(item) && item.remote.id === record.id);
@@ -453,6 +826,7 @@ export function recordSync(home, input, { now = new Date().toISOString() } = {})
     const before = sync.tombstones.length;
     sync.tombstones = sync.tombstones.filter((stone) => !gone.has(stone.remoteId));
     for (const entry of bank) for (const answer of entry.answers) if (isLinked(answer) && gone.has(answer.remote.id)) delete answer.remote;
+    for (const entry of standard) if (isLinked(entry) && gone.has(entry.remote.id)) delete entry.remote;
     sync.lastSyncAt = now;
     return { linked, unmatched, deletesRecorded: before - sync.tombstones.length };
   });
@@ -461,6 +835,7 @@ export function recordSync(home, input, { now = new Date().toISOString() } = {})
 export function unbindSync(home) {
   return updateDocument(home, 'questions', (doc) => {
     const bank = bankOf(doc);
+    const standard = standardOf(doc);
     const sync = syncStateOf(doc);
     const previous = sync.accountEmail;
     let linksCleared = 0;
@@ -472,6 +847,13 @@ export function unbindSync(home) {
         }
         delete answer.pushBase;
       }
+    }
+    for (const entry of standard) {
+      if (entry.remote) {
+        delete entry.remote;
+        linksCleared += 1;
+      }
+      delete entry.pushBase;
     }
     const tombstonesCleared = sync.tombstones.length;
     doc.sync = { accountEmail: null, boundAt: null, lastSyncAt: null, tombstones: [] };

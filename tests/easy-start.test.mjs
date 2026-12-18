@@ -743,6 +743,36 @@ test('extractOnboardingAnswers reads CVBuilderKit onboarding answers safely and 
     () => extractOnboardingAnswers(populated, { accountEmail: 'other@example.com' }),
     (err) => err instanceof UserError && /does not match|not the confirmed/i.test(err.message),
   );
+
+  const aliasConflict = extractOnboardingAnswers(
+    [
+      {
+        account: { email: 'user@example.com' },
+        answers: [
+          {
+            id: 'auth-new',
+            questionId: ONBOARDING_QUESTION_IDS.workAuthorisation,
+            value: 'Yes',
+            scope: 'region',
+            scopeKey: 'united states',
+            updatedAt: '2026-12-18 10:00:00',
+          },
+          {
+            id: 'auth-old',
+            questionId: ONBOARDING_QUESTION_IDS.workAuthorisation,
+            value: 'No',
+            scope: 'region',
+            scopeKey: 'us',
+            updatedAt: '2026-12-18 09:00:00',
+          },
+        ],
+      },
+    ],
+    { accountEmail: 'user@example.com' },
+  );
+  assert.deepEqual(aliasConflict.standardSuggestions, [
+    { topic: 'work-authorisation', value: 'Yes', country: 'US', countryName: 'United States' },
+  ]);
 });
 
 test('CLI handles Vietnamese UTF-8 stdin and spaces in CV_APPLY_HOME path cleanly', (t) => {

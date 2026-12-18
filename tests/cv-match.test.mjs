@@ -6,24 +6,27 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { prepareApply } from '../scripts/lib/apply.mjs';
 import { selectJobs, unselectJobs } from '../scripts/lib/applications.mjs';
 import {
   CV_MATCH_RULES_VERSION,
   CV_MATCH_THRESHOLD_PERCENT,
   CV_VARIANT_CONFIRM_THRESHOLD_PERCENT,
+  buildCvDecisionRecord,
   currentCvDecision,
   decideCvForJob,
   matchCvTags,
   normalizeTag,
   profileTags,
   resolveCvDecision,
+  unattendedMatchIssue,
 } from '../scripts/lib/cv-match.mjs';
-import { writeJobDescription } from '../scripts/lib/descriptions.mjs';
+import { forgetDescription, pruneDescriptions, showJob, writeJobDescription } from '../scripts/lib/descriptions.mjs';
 import { readJobTags } from '../scripts/lib/job-tags.mjs';
 import { addLocalCv, readLocalCv } from '../scripts/lib/local-cv.mjs';
 import { mergeJobs } from '../scripts/lib/jobs.mjs';
 import { readOwnPdf } from '../scripts/lib/pdf.mjs';
-import { upsertProfile, useOwnPdf } from '../scripts/lib/settings.mjs';
+import { enableApply, setApplicant, upsertProfile, useOwnPdf } from '../scripts/lib/settings.mjs';
 import { UserError, initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
 
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
@@ -555,11 +558,13 @@ test('cv decide saves its result on the saved job', (t) => {
     mustHaveGroups: [],
     missingMustHaves: [],
     unverifiedRequirements: [],
+    requirements: [],
     genericOnly: false,
     keywordOnlySkills: false,
     unverifiedExternalCandidate: true,
     needsReview: false,
     reviewReasons: [],
+    fitSummary: savedUse.fitSummary,
     candidateSource: 'input',
     chosenCandidate: {
       cvId: 'cv-a',
@@ -567,6 +572,7 @@ test('cv decide saves its result on the saved job', (t) => {
       tags: ['go', 'kafka'],
       tagSource: 'cv-tags',
       cvRevision: 'remote:unversioned',
+      yearsOfExperience: null,
     },
     profileIds: ['mobile'],
     selectedProfileId: null,
@@ -604,11 +610,13 @@ test('cv decide saves its result on the saved job', (t) => {
     mustHaveGroups: [],
     missingMustHaves: [],
     unverifiedRequirements: [],
+    requirements: [],
     genericOnly: false,
     keywordOnlySkills: false,
     unverifiedExternalCandidate: true,
     needsReview: false,
     reviewReasons: [],
+    fitSummary: savedVariant.bestCandidate.fitSummary,
     candidateSource: 'input',
     chosenCandidate: {
       cvId: 'cv-a',
@@ -616,6 +624,7 @@ test('cv decide saves its result on the saved job', (t) => {
       tags: ['go'],
       tagSource: 'cv-tags',
       cvRevision: 'remote:unversioned',
+      yearsOfExperience: null,
     },
     profileIds: ['mobile'],
     selectedProfileId: null,
@@ -650,11 +659,13 @@ test('cv decide saves its result on the saved job', (t) => {
     mustHaveGroups: [],
     missingMustHaves: [],
     unverifiedRequirements: [],
+    requirements: [],
     genericOnly: false,
     keywordOnlySkills: false,
     unverifiedExternalCandidate: false,
     needsReview: false,
     reviewReasons: [],
+    fitSummary: null,
     candidateSource: 'input',
     chosenCandidate: null,
     profileIds: ['mobile'],
@@ -1071,4 +1082,397 @@ test('tie-breaking associations (profileIds, selectedProfileId) invalidate on ne
   assert.equal(second.profileId, 'alpha');
   unselectJobs(home, ['greenhouse:6701']);
   assert.equal(currentCvDecision(readDocument(home, 'jobs').jobs['greenhouse:6701'], { home, profilesDoc }), null);
+});
+
+test('matchCvTags builds structured fitSummary headlines, counts, jobExcerpt, and honest cvSource', () => {
+  const tenSkills = ['Go', 'Python', 'PostgreSQL', 'Redis', 'Docker', 'Kubernetes', 'AWS', 'Terraform', 'Kotlin', 'Swift'];
+  const eight = matchCvTags({
+    cvTags: tenSkills.slice(0, 8),
+    jobTags: tenSkills,
+    mustHaveGroups: [['Kotlin']],
+    tagEvidence: { kotlin: 'Must have Kotlin', go: 'Go backend services' },
+    cvExcerpts: { go: 'Built Go microservices for 4 years' },
+  });
+  assert.equal(eight.fitSummary.summary, 'fits 8 of 10, missing Kotlin, Swift');
+  assert.equal(eight.fitSummary.metCount, 8);
+  assert.equal(eight.fitSummary.missingCount, 2);
+  assert.equal(eight.fitSummary.unclearCount, 0);
+  assert.equal(eight.fitSummary.totalCount, 10);
+  const goItem = eight.fitSummary.requirements.find((r) => r.id === 'skill:go');
+  assert.equal(goItem.evidence.jobExcerpt, 'Go backend services');
+  assert.equal(goItem.evidence.cvSource, 'cv-excerpt');
+  assert.equal(goItem.evidence.cvEvidence, 'Built Go microservices for 4 years');
+  const pgItem = eight.fitSummary.requirements.find((r) => r.id === 'skill:postgresql');
+  assert.equal(pgItem.evidence.cvSource, 'cv-tags');
+
+  const kw = matchCvTags({
+    cvTags: ['Go', 'Python', 'PostgreSQL'],
+    jobTags: ['Go', 'Python', 'PostgreSQL', 'Kotlin'],
+    mustHaveGroups: [['Kotlin']],
+    unverifiedRequirements: ['Active US security clearance required'],
+    tagSource: 'search-keywords',
+  });
+  assert.equal(kw.fitSummary.summary, 'fits 3 of 5, missing Kotlin (1 unclear)');
+  const kwGo = kw.fitSummary.requirements.find((r) => r.id === 'skill:go');
+  assert.equal(kwGo.evidence.cvSource, 'search-keywords');
+  assert.match(kwGo.evidence.cvEvidence, /Search keyword only \(unverified\)/);
+  assert.equal(kw.needsReview, true);
+
+  const four = matchCvTags({
+    cvTags: ['Go', 'Python'],
+    jobTags: ['Go', 'Python', 'Kotlin'],
+    unverifiedRequirements: ['Fluent in German required'],
+  });
+  assert.equal(four.fitSummary.summary, 'fits 2 of 4, missing Kotlin (1 unclear)');
+});
+
+test('general experience years evaluate met, missing, and unclear and invalidate on profile.yearsOfExperience change', (t) => {
+  const reqs = [
+    { id: 'skill:go', kind: 'skill', label: 'Go', tags: ['Go'], mandatory: false, minYears: null, excerpt: 'Go' },
+    { id: 'experience:3', kind: 'experience', label: '3+ years experience', tags: [], mandatory: true, minYears: 3, excerpt: '3+ years of software engineering experience' },
+  ];
+  const met = matchCvTags({ cvTags: ['Go'], jobTags: ['Go'], requirements: reqs, yearsOfExperience: 5 });
+  assert.equal(met.needsReview, false);
+  assert.equal(met.fitSummary.metCount, 2);
+  assert.equal(met.fitSummary.requirements[1].evidence.cvSource, 'profile-experience');
+
+  const missing = matchCvTags({ cvTags: ['Go'], jobTags: ['Go'], requirements: reqs, yearsOfExperience: 2 });
+  assert.equal(missing.needsReview, true);
+  assert.equal(missing.fitSummary.missingCount, 1);
+  assert.match(missing.reviewReasons[0], /2 years.*3\+ years/);
+
+  const unclear = matchCvTags({ cvTags: ['Go'], jobTags: ['Go'], requirements: reqs, yearsOfExperience: null });
+  assert.equal(unclear.needsReview, true);
+  assert.equal(unclear.fitSummary.unclearCount, 1);
+
+  const home = makeHome(t);
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'backend',
+      name: 'Backend',
+      description: 'Backend',
+      cvId: 'cv-backend',
+      cvTitle: 'Backend CV',
+      tags: ['Go', 'PostgreSQL', 'AWS'],
+      yearsOfExperience: 5,
+      search: { keywords: ['Go'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+  });
+  setupJob(home, 'greenhouse:6801', {
+    title: 'Software Engineer',
+    description: 'Requirements\n- 3+ years of software engineering experience\n- Go\n- PostgreSQL\n- AWS',
+  });
+  const first = decideCvForJob(home, {}, { jobId: 'greenhouse:6801', now: NOW });
+  assert.equal(first.needsReview, false);
+  assert.equal(first.fitSummary.metCount, 4);
+
+  updateDocument(home, 'profiles', (doc) => {
+    doc.profiles[0].yearsOfExperience = 2;
+  });
+  const job = readDocument(home, 'jobs').jobs['greenhouse:6801'];
+  const profilesDoc = readDocument(home, 'profiles');
+  assert.equal(currentCvDecision(job, { home, profilesDoc }), null);
+  const resolved = resolveCvDecision(home, profilesDoc, job, { now: NOW });
+  assert.equal(resolved.recomputed, true);
+  assert.equal(resolved.decision.needsReview, true);
+  assert.equal(resolved.decision.fitSummary.missingCount, 1);
+});
+
+test('skill-specific durations stay unclear even with matching skill tag and high general years', () => {
+  const en = matchCvTags({
+    cvTags: ['Kotlin', 'Flutter'],
+    jobTags: ['Kotlin', 'Flutter'],
+    yearsOfExperience: 8,
+    requirements: [
+      { id: 'skill-experience:kotlin:5', kind: 'skill-experience', label: '5+ years of Kotlin', tags: ['Kotlin'], mandatory: true, minYears: 5, excerpt: '5+ years of Kotlin' },
+      { id: 'skill-experience:flutter:3', kind: 'skill-experience', label: '3+ years of Flutter', tags: ['Flutter'], mandatory: true, minYears: 3, excerpt: '3 năm kinh nghiệm Flutter' },
+    ],
+  });
+  assert.equal(en.needsReview, true);
+  assert.deepEqual(en.fitSummary.unclear, ['5+ years of Kotlin', '3+ years of Flutter']);
+  assert.equal(en.fitSummary.requirements[0].status, 'unclear');
+  assert.equal(en.fitSummary.requirements[1].status, 'unclear');
+
+  const lacked = matchCvTags({
+    cvTags: ['Go'],
+    jobTags: ['Go', 'Kotlin'],
+    yearsOfExperience: 8,
+    requirements: [
+      { id: 'skill-experience:kotlin:5', kind: 'skill-experience', label: '5+ years of Kotlin', tags: ['Kotlin'], mandatory: true, minYears: 5, excerpt: '5+ years of Kotlin' },
+    ],
+  });
+  assert.equal(lacked.needsReview, true);
+  assert.deepEqual(lacked.fitSummary.missing, ['5+ years of Kotlin']);
+});
+
+test('external candidate yearsOfExperience handles omitted, 0, conflicting, and invalid values', (t) => {
+  const home = makeHome(t);
+  writeGeneratedPdfFixture(home, 'cv-backend', { cvUpdatedAt: '2026-12-01T00:00:00Z', marker: 'backend' });
+  writeGeneratedPdfFixture(home, 'cv-intern', { cvUpdatedAt: '2026-12-01T00:00:00Z', marker: 'intern' });
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'backend',
+      name: 'Backend',
+      description: 'Backend',
+      cvId: 'cv-backend',
+      cvTitle: 'Backend CV',
+      tags: ['Go', 'PostgreSQL'],
+      yearsOfExperience: 5,
+      pdf: { autoGenerate: true },
+      search: { keywords: ['Go'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+    upsertProfile(doc, {
+      id: 'intern',
+      name: 'Intern',
+      description: 'Intern',
+      cvId: 'cv-intern',
+      cvTitle: 'Intern CV',
+      tags: ['Python'],
+      yearsOfExperience: 0,
+      pdf: { autoGenerate: true },
+      search: { keywords: ['Python'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+  });
+  setupJob(home, 'greenhouse:6810', { title: 'Software Engineer', description: 'Requirements\n- 3+ years of software engineering experience\n- Go\n- PostgreSQL' });
+
+  const omitted = decideCvForJob(home, {
+    jobTags: ['Go', 'PostgreSQL'],
+    candidates: [{ cvId: 'cv-backend', profileId: 'backend', tags: ['Go', 'PostgreSQL'], cvUpdatedAt: '2026-12-01T00:00:00Z' }],
+  }, { jobId: 'greenhouse:6810', now: NOW });
+  assert.equal(omitted.unverifiedExternalCandidate, false);
+  assert.equal(omitted.chosenCandidate.yearsOfExperience, 5);
+  assert.equal(omitted.needsReview, false);
+
+  const zeroYears = decideCvForJob(home, {
+    jobTags: ['Python'],
+    candidates: [{ cvId: 'cv-intern', profileId: 'intern', tags: ['Python'], yearsOfExperience: 0, cvUpdatedAt: '2026-12-01T00:00:00Z' }],
+  });
+  assert.equal(zeroYears.unverifiedExternalCandidate, false);
+  assert.equal(zeroYears.chosenCandidate.yearsOfExperience, 0);
+
+  const conflicting = decideCvForJob(home, {
+    jobTags: ['Go', 'PostgreSQL'],
+    candidates: [{ cvId: 'cv-backend', profileId: 'backend', tags: ['Go', 'PostgreSQL'], yearsOfExperience: 7, cvUpdatedAt: '2026-12-01T00:00:00Z' }],
+  }, { jobId: 'greenhouse:6810', now: NOW });
+  assert.equal(conflicting.unverifiedExternalCandidate, true);
+
+  for (const bad of [-1, 81, 'five']) {
+    assert.throws(
+      () => decideCvForJob(home, {
+        jobTags: ['Go'],
+        candidates: [{ cvId: 'cv-backend', profileId: 'backend', tags: ['Go'], yearsOfExperience: bad }],
+      }),
+      UserError,
+    );
+  }
+});
+
+test('explicit jobTags on a saved job with description cannot suppress mandatory description requirements', (t) => {
+  const home = makeHome(t);
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'backend',
+      name: 'Backend',
+      description: 'Backend',
+      cvId: 'cv-backend',
+      cvTitle: 'Backend CV',
+      tags: ['Go', 'PostgreSQL'],
+      yearsOfExperience: 2,
+      search: { keywords: ['Go'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+  });
+  setupJob(home, 'greenhouse:6820', {
+    title: 'Software Engineer',
+    description: 'Requirements\n- 5+ years of software engineering experience\n- Must have Rust\n- Go\n- PostgreSQL',
+  });
+  const res = decideCvForJob(home, { jobTags: ['Go', 'PostgreSQL'] }, { jobId: 'greenhouse:6820', now: NOW });
+  assert.equal(res.overlapPercent, 100);
+  assert.equal(res.needsReview, true);
+  assert.deepEqual(res.missingMustHaves, ['rust']);
+  assert.equal(res.fitSummary.missing.includes('5+ years experience'), true);
+});
+
+test('explicit requirements decision stays fresh through currentCvDecision, selectJobs, and prepareApply', (t) => {
+  const home = makeHome(t);
+  mkdirSync(join(home, 'pdfs'), { recursive: true });
+  writeFileSync(join(home, 'pdfs', 'backend.pdf'), Buffer.from('%PDF-1.4\n1 0 obj << /Type /Pages /Count 1 /Kids [2 0 R] >> endobj\n2 0 obj << /Type /Page >> endobj\n(Clean CV)\n%%EOF\n', 'latin1'));
+  updateDocument(home, 'config', (config) => {
+    setApplicant(config, {
+      firstName: 'Alex',
+      lastName: 'Tran',
+      email: 'alex@example.com',
+      phone: '+1 555 0100',
+      location: 'Remote',
+      cvId: 'cv-backend',
+    }, { confirmed: true, now: NOW });
+    enableApply(config, 'greenhouse', false, NOW);
+  });
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'backend',
+      name: 'Backend',
+      description: 'Backend',
+      cvId: 'cv-backend',
+      cvTitle: 'Backend CV',
+      tags: ['Go', 'PostgreSQL'],
+      yearsOfExperience: 5,
+      search: { keywords: ['Go'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+    useOwnPdf(home, doc, 'backend', join(home, 'pdfs', 'backend.pdf'));
+  });
+  setupJob(home, 'greenhouse:6830', { title: 'Software Engineer', description: null });
+  const dec = decideCvForJob(home, {
+    jobTags: ['Go', 'PostgreSQL'],
+    requirements: [
+      { id: 'skill:go', kind: 'skill', label: 'Go', tags: ['Go'], mandatory: true, excerpt: 'Go' },
+      { id: 'skill:postgresql', kind: 'skill', label: 'PostgreSQL', tags: ['PostgreSQL'], mandatory: false, excerpt: 'PostgreSQL' },
+      { id: 'experience:3', kind: 'experience', label: '3+ years experience', tags: [], mandatory: true, minYears: 3, excerpt: '3+ years' },
+    ],
+  }, { jobId: 'greenhouse:6830', now: NOW });
+  assert.equal(dec.action, 'use');
+  const profilesDoc = readDocument(home, 'profiles');
+  assert.ok(currentCvDecision(readDocument(home, 'jobs').jobs['greenhouse:6830'], { home, profilesDoc }));
+
+  const sel = selectJobs(home, ['greenhouse:6830'], 'backend', { now: NOW });
+  assert.equal(sel.selected[0].cvMatch.fitSummary.metCount, 3);
+
+  const plan = prepareApply(home, 'greenhouse:6830', { now: NOW });
+  assert.equal(plan.cvDecision.fitSummary.metCount, 3);
+});
+
+test('v2->v3 migration preserves title must-haves at 75% and flags missing description file instead of fabricating a pass', (t) => {
+  const home = makeHome(t);
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'mobile',
+      name: 'Mobile',
+      description: 'Mobile',
+      cvId: 'cv-mobile',
+      cvTitle: 'Mobile CV',
+      tags: ['mobile', 'flutter', 'dart'],
+      search: { keywords: ['Mobile'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+  });
+  setupJob(home, 'greenhouse:6840', { title: 'Mobile Engineer (Flutter, Dart, Kotlin)', description: null, profileId: 'mobile' });
+  setupJob(home, 'greenhouse:6841', { title: 'Software Engineer', description: 'Requirements\n- Flutter\n- Dart', profileId: 'mobile' });
+  const profilesDoc = readDocument(home, 'profiles');
+
+  updateDocument(home, 'jobs', (doc) => {
+    const titleJob = doc.jobs['greenhouse:6840'];
+    titleJob.cvDecision = {
+      ...buildCvDecisionRecord(home, profilesDoc, titleJob, {
+        cvId: 'cv-mobile',
+        profileId: 'mobile',
+        overlapPercent: 75,
+        jobTags: ['mobile', 'flutter', 'dart', 'kotlin'],
+        jobTagSource: 'job-title',
+        matchedTags: ['mobile', 'flutter', 'dart'],
+      }, NOW),
+      rulesVersion: 2,
+    };
+    const descJob = doc.jobs['greenhouse:6841'];
+    descJob.cvDecision = {
+      ...buildCvDecisionRecord(home, profilesDoc, descJob, {
+        cvId: 'cv-mobile',
+        profileId: 'mobile',
+        overlapPercent: 100,
+        jobTags: ['flutter', 'dart'],
+        jobTagSource: 'job-description',
+      }, NOW),
+      rulesVersion: 2,
+    };
+    rmSync(join(home, descJob.descriptionFile));
+  });
+
+  const jobs = readDocument(home, 'jobs').jobs;
+  const titleResolved = resolveCvDecision(home, profilesDoc, jobs['greenhouse:6840'], { now: NOW });
+  assert.equal(titleResolved.recomputed, true);
+  assert.equal(titleResolved.decision.overlapPercent, 75);
+  assert.deepEqual(titleResolved.decision.missingMustHaves, ['kotlin']);
+  assert.equal(titleResolved.decision.needsReview, true);
+  assert.match(unattendedMatchIssue(titleResolved.decision) ?? '', /Missing must-have skills: kotlin/i);
+
+  const missingDescResolved = resolveCvDecision(home, profilesDoc, jobs['greenhouse:6841'], { now: NOW });
+  assert.equal(missingDescResolved.fresh, false);
+  assert.equal(missingDescResolved.recomputed, false);
+  assert.equal(missingDescResolved.staleReason, 'description-missing');
+  assert.equal(missingDescResolved.decision, null);
+});
+
+test('forgetDescription and pruneDescriptions clear description-derived cvDecision and showJob suppresses stale fitSummary', (t) => {
+  const home = makeHome(t);
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'backend',
+      name: 'Backend',
+      description: 'Backend',
+      cvId: 'cv-backend',
+      cvTitle: 'Backend CV',
+      tags: ['Backend', 'Go', 'PostgreSQL'],
+      search: { keywords: ['Go'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+  });
+  setupJob(home, 'greenhouse:6850', { title: 'Backend Engineer', description: 'Requirements\n- Go\n- PostgreSQL' });
+  setupJob(home, 'greenhouse:6851', { title: 'Backend Engineer', description: 'Requirements\n- Go\n- PostgreSQL' });
+  decideCvForJob(home, {}, { jobId: 'greenhouse:6850', now: NOW });
+  decideCvForJob(home, {}, { jobId: 'greenhouse:6851', now: NOW });
+
+  const shownFresh = showJob(home, 'greenhouse:6850');
+  assert.equal(shownFresh.fitSummaryStale, false);
+  assert.equal(shownFresh.fitSummary.metCount, 3);
+
+  updateDocument(home, 'profiles', (doc) => {
+    doc.profiles[0].tags = ['Rust'];
+  });
+  const shownStale = showJob(home, 'greenhouse:6850');
+  assert.equal(shownStale.fitSummaryStale, true);
+  assert.equal(shownStale.fitSummary, null);
+  assert.equal(shownStale.job.cvDecision.fitSummary, undefined);
+
+  forgetDescription(home, 'greenhouse:6850', { now: NOW });
+  assert.equal(readDocument(home, 'jobs').jobs['greenhouse:6850'].cvDecision, undefined);
+
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs['greenhouse:6851'].status = 'closed';
+    doc.jobs['greenhouse:6851'].closedAt = '2026-09-01T00:00:00.000Z';
+  });
+  updateDocument(home, 'jobs', (doc) => {
+    pruneDescriptions(home, doc, { now: NOW });
+  });
+  assert.equal(readDocument(home, 'jobs').jobs['greenhouse:6851'].cvDecision, undefined);
+});
+
+test('Vietnamese job ad decideCvForJob end-to-end produces fitSummary and needsReview for unclear Vietnamese must-haves', (t) => {
+  const home = makeHome(t);
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'mobile',
+      name: 'Mobile',
+      description: 'Mobile',
+      cvId: 'cv-mobile',
+      cvTitle: 'Mobile CV',
+      tags: ['mobile', 'flutter', 'dart'],
+      yearsOfExperience: 4,
+      search: { keywords: ['Flutter'], locations: ['Ho Chi Minh City'], workTypes: ['hybrid'] },
+    }, NOW);
+  });
+  setupJob(home, 'greenhouse:6860', {
+    title: 'Mobile Engineer',
+    profileId: 'mobile',
+    description: [
+      'Yêu cầu công việc',
+      '- Tối thiểu 3 năm kinh nghiệm phát triển phần mềm',
+      '- 3 năm kinh nghiệm Flutter',
+      '- Thành thạo tiếng Anh',
+      'Kỹ năng bắt buộc',
+      '- Flutter, Dart',
+    ].join('\n'),
+  });
+  const res = decideCvForJob(home, {}, { jobId: 'greenhouse:6860', now: NOW });
+  assert.equal(res.action, 'use');
+  assert.equal(res.needsReview, true);
+  assert.ok(res.fitSummary.met.includes('3+ years experience'));
+  assert.ok(res.fitSummary.unclear.includes('3+ years of flutter'));
+  assert.ok(res.fitSummary.unclear.some((item) => /tiếng Anh/i.test(item)));
+  assert.match(res.fitSummary.summary, /^fits \d+ of \d+ \(2 unclear\)$/);
 });

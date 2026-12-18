@@ -333,6 +333,8 @@ test('shortlist selects an eligible job of each unattended source with the profi
   for (const item of result.selected) {
     assert.equal(item.profileId, 'backend');
     assert.equal(item.overlapPercent, 100);
+    assert.ok(item.fitSummary);
+    assert.equal(item.fitSummary.metCount > 0, true);
     assert.equal(jobsOf(home)[item.jobId].status, 'potential');
     assert.equal(jobsOf(home)[item.jobId].selectedProfileId, 'backend');
   }
@@ -1126,11 +1128,35 @@ test('shortlist routes generic-only and unverified must-have jobs to needsReview
   const mobileReview = res.needsReview.find((item) => item.jobId === 'greenhouse:1230');
   assert.deepEqual(mobileReview.matchedSkills, []);
   assert.match(mobileReview.reviewReasons[0], /generic role tags/i);
+  assert.ok(mobileReview.fitSummary);
 
   const afterSnapshot = JSON.stringify([readDocument(home, 'jobs'), readDocument(home, 'profiles')]);
   const report = reportAutopilot(home, { now: NOW, timeZone: TZ });
   assert.deepEqual(report.needsYou.review.map((item) => item.jobId).sort(), ['greenhouse:1230', 'greenhouse:1231']);
+  assert.ok(report.needsYou.review[0].fitSummary);
   assert.equal(JSON.stringify([readDocument(home, 'jobs'), readDocument(home, 'profiles')]), afterSnapshot);
+});
+
+test('shortlist routes unclear mandatory experience requirement (yearsOfExperience: null) to needsReview', (t) => {
+  const home = world(t);
+  updateDocument(home, 'profiles', (doc) => {
+    doc.profiles[0].yearsOfExperience = null;
+  });
+  addJobs(home, [
+    job('greenhouse:1235', { title: 'Backend Engineer', company: 'Experience Co', noDecision: true }),
+  ], { description: 'Requirements\n- 4+ years of software engineering experience\n- Go\n- PostgreSQL\n- Kubernetes' });
+
+  const res = shortlist(home);
+  assert.deepEqual(res.selected, []);
+  assert.equal(res.skipped['needs-review'], 1);
+  assert.equal(res.needsReview.length, 1);
+  assert.equal(res.needsReview[0].jobId, 'greenhouse:1235');
+  assert.equal(res.needsReview[0].fitSummary.unclearCount, 1);
+  assert.match(res.needsReview[0].reviewReasons[0], /yearsOfExperience/);
+
+  const report = reportAutopilot(home, { now: NOW, timeZone: TZ });
+  assert.equal(report.needsYou.review.length, 1);
+  assert.equal(report.needsYou.review[0].fitSummary.unclearCount, 1);
 });
 
 test('selectJobs with unattended: true enforces lock-time threshold and review recheck', (t) => {

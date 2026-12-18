@@ -665,7 +665,7 @@ function timeOf(value) {
   return Number.isNaN(ms) ? 0 : ms;
 }
 
-function summary(job, profile, overlapPercent, matchedSkills = [], route = null) {
+function summary(job, profile, overlapPercent, matchedSkills = [], route = null, fitSummary = null) {
   return {
     jobId: job.id,
     title: job.title ?? null,
@@ -675,6 +675,7 @@ function summary(job, profile, overlapPercent, matchedSkills = [], route = null)
     profileId: profile.id,
     overlapPercent,
     matchedSkills,
+    fitSummary: fitSummary ?? null,
   };
 }
 
@@ -691,6 +692,7 @@ function reviewSummary(job, decision) {
     overlapPercent: typeof decision.overlapPercent === 'number' ? decision.overlapPercent : 0,
     matchedSkills: Array.isArray(decision.matchedSkills) ? decision.matchedSkills : [],
     reviewReasons: reviewReasonsOf(decision),
+    fitSummary: decision.fitSummary ?? null,
   };
 }
 
@@ -793,12 +795,12 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
       count(skipped, 'profile');
       continue;
     }
-    ranked.push({ job, profile, overlap, matchedSkills: Array.isArray(decision.matchedSkills) ? decision.matchedSkills : [] });
+    ranked.push({ job, profile, overlap, matchedSkills: Array.isArray(decision.matchedSkills) ? decision.matchedSkills : [], fitSummary: decision.fitSummary ?? null });
   }
   ranked.sort((a, b) => b.overlap - a.overlap || timeOf(b.job.lastSeenAt) - timeOf(a.job.lastSeenAt) || a.job.id.localeCompare(b.job.id));
 
   const selected = [];
-  for (const { job, profile, overlap, matchedSkills } of ranked) {
+  for (const { job, profile, overlap, matchedSkills, fitSummary } of ranked) {
     if (selected.length >= room) {
       count(skipped, 'queue-full');
       continue;
@@ -828,8 +830,9 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
     const committed = sel?.selected?.[0]?.cvMatch;
     const committedOverlap = typeof committed?.overlapPercent === 'number' ? committed.overlapPercent : overlap;
     const committedSkills = Array.isArray(committed?.matchedSkills) ? committed.matchedSkills : matchedSkills;
+    const committedFitSummary = committed?.fitSummary ?? fitSummary ?? null;
     if (key) taken.add(key);
-    selected.push(summary(job, profile, committedOverlap, committedSkills, evaluation.route));
+    selected.push(summary(job, profile, committedOverlap, committedSkills, evaluation.route, committedFitSummary));
   }
 
   return {
