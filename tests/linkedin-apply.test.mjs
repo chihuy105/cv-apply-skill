@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { FormStop } from '../scripts/lib/form-page.mjs';
+import { FormStop, NUMBER_FILL_REFUSAL } from '../scripts/lib/form-page.mjs';
 import {
   LINKEDIN_READ_SCRIPT,
   UPLOAD_HOOK_SCRIPT,
@@ -614,4 +614,91 @@ test('linkedinSubmitOutcome classifies invented post-submit outcomes and submitE
     otherDialogs: ['<dialog open><h2>Add your skills</h2><p>Stand out to recruiters.</p></dialog>'],
   });
   assert.equal(linkedinSubmitOutcome(unknownDialogModel).kind, 'unclear');
+});
+
+test('parseEasyApplyDialog, linkedinGuardVerdict, and createLinkedInBrowser handle number-only inputs', (t) => {
+  const numHtml = `
+    <div data-sdui-screen="easyapply">
+      <h2>Apply to Example Labs</h2>
+      <div role="progressbar" aria-valuenow="75"></div>
+      <span>Page 3 of 4</span>
+      <h3>Additional Questions</h3>
+      <form>
+        <div class="fb-dash-form-element" data-test-form-element>
+          <label for="sal_num">Expected salary (USD/year)*</label>
+          <input id="sal_num" type="number" required />
+        </div>
+        <div class="fb-dash-form-element" data-test-form-element>
+          <label for="yrs_num">How many years of work experience do you have?*</label>
+          <input id="yrs_num" type="number" required />
+        </div>
+        <div class="fb-dash-form-element" data-test-form-element>
+          <label for="not_num">Notice period</label>
+          <input id="not_num" type="number" />
+        </div>
+      </form>
+      <footer><button type="button">Next</button></footer>
+    </div>
+  `;
+  const { html, refs } = withRefs(numHtml);
+  const state = stateFor(refs);
+  const dialog = parseEasyApplyDialog(html, state);
+  assert.equal(dialog.questions.length, 3);
+  assert.deepEqual(
+    dialog.questions.map((q) => ({ label: q.label, kind: q.kind })),
+    [
+      { label: 'Expected salary (USD/year)', kind: 'number' },
+      { label: 'How many years of work experience do you have?', kind: 'number' },
+      { label: 'Notice period', kind: 'number' },
+    ],
+  );
+
+  const guardBase = {
+    count: 1,
+    tag: 'input',
+    type: 'number',
+    text: '',
+    ariaLabel: '',
+    label: 'Expected salary (USD/year)',
+    autocomplete: '',
+    inDialog: true,
+    inEasyApply: true,
+    dialogHeading: 'Apply to Example Labs',
+    inFooter: false,
+    dismiss: false,
+    uploadMarked: false,
+    formSubmit: false,
+    visible: true,
+    disabled: false,
+  };
+  assert.equal(linkedinGuardVerdict(guardBase, 'fill', ''), null);
+  assert.equal(linkedinGuardVerdict(guardBase, 'fill', '2500'), null);
+  assert.equal(linkedinGuardVerdict(guardBase, 'fill', '2500.5'), null);
+  for (const bad of ['2000-2500', '90,000', '2 weeks', ' 2500 ', '999999999.99999999', '0.0000001']) {
+    assert.equal(linkedinGuardVerdict(guardBase, 'fill', bad), NUMBER_FILL_REFUSAL, bad);
+  }
+
+  const root = mkdtempSync(join(tmpdir(), 'cv-apply-li-num-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const home = join(root, 'home');
+  initHome(home);
+  const profileDir = join(root, 'profile');
+  mkdirSync(profileDir, { recursive: true });
+  const page = linkedinPage({ source: 'linkedin', sourceId: '4000000001' });
+  const browser = createLinkedInBrowser({
+    home,
+    page,
+    session: 'cv-apply-li',
+    profileDir,
+    spawn: (_bin, args) => {
+      if (args.includes('eval')) {
+        return { status: 0, stdout: JSON.stringify({ success: true, data: { result: JSON.stringify(guardBase) } }), stderr: '' };
+      }
+      return { status: 0, stdout: JSON.stringify({ success: true, data: {} }), stderr: '' };
+    },
+  });
+  assert.throws(
+    () => browser.fill('1', '2000-2500'),
+    (err) => err instanceof FormStop && err.kind === 'refused' && err.details?.numberInput === true && err.message === NUMBER_FILL_REFUSAL,
+  );
 });

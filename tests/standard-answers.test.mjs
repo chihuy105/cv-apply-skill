@@ -1,15 +1,19 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { syncAnswers } from '../scripts/lib/answer-sync.mjs';
+import { bindApplicationsAccount } from '../scripts/lib/applications.mjs';
+import { prepareApply } from '../scripts/lib/apply.mjs';
+import { buildCvDecisionRecord } from '../scripts/lib/cv-match.mjs';
 import { revealedField } from '../scripts/lib/form-page.mjs';
 import { parseGreenhouseForm, parseLeverForm } from '../scripts/lib/forms.mjs';
 import { parseEasyApplyDialog } from '../scripts/lib/linkedin-apply.mjs';
-import { answerQuestion, currencyKey, forgetStandardAnswer, listStandardAnswers, questionIdFor, resolveForm, saveForm, setStandardAnswer } from '../scripts/lib/questions.mjs';
+import { answerQuestion, checkValue, currencyKey, forgetStandardAnswer, listStandardAnswers, normalizePlainSalaryDecimal, questionIdFor, resolveForm, saveForm, setStandardAnswer } from '../scripts/lib/questions.mjs';
+import { enableApply, enableUnattended, setApplicant as setApplicantConfig, upsertProfile } from '../scripts/lib/settings.mjs';
 import { UserError, initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
 
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
@@ -65,8 +69,8 @@ function saveFields(home, jobId, source, fields) {
   saveForm(home, jobId, { source, formUrl: null, readFrom: null, fetchedAt: NOW, fields, standard: [], onScreenOnly: [] });
 }
 
-function field(label, kind, { options = [], multiline = false, description = '', block = null, key = null } = {}) {
-  return { questionId: questionIdFor(label), fieldKey: key ?? questionIdFor(label), label, description, required: true, kind, multiline, options, block };
+function field(label, kind, { options = [], multiline = false, description = '', block = null, key = null, required = true } = {}) {
+  return { questionId: questionIdFor(label), fieldKey: key ?? questionIdFor(label), label, description, required, kind, multiline, options, block };
 }
 
 function saveStandards(home) {
@@ -541,4 +545,230 @@ test('currencyKey and resolveForm reject mixed currency and period alternatives'
   for (const q of resolved.questions) {
     assert.equal(q.answer.state, 'ask', `${q.label} must not guess currency/period`);
   }
+});
+
+test('number validation rejects lossy decimals and boundary overflows', (t) => {
+  for (const bad of ['999999999.99999999', '0.0000001', '1000000000.1', 1e-7, 1000000000.1]) {
+    assert.equal(normalizePlainSalaryDecimal(bad), null, String(bad));
+    assert.throws(() => checkValue(bad, 'number', []), UserError);
+  }
+  assert.equal(checkValue('2500.50', 'number', []), 2500.5);
+  assert.equal(checkValue(1000000000, 'number', []), 1000000000);
+
+  const home = makeHome(t);
+  setStandardAnswer(home, { topic: 'salary', value: '999999999.99999999', currency: 'USD/year' }, { now: NOW });
+  addJob(home, LEVER_A, 'lever', 'Remote');
+  saveFields(home, LEVER_A, 'lever', [field('Expected salary in USD per year', 'number')]);
+  const resolved = resolveForm(home, LEVER_A);
+  assert.equal(resolved.questions[0].answer.state, 'ask');
+  assert.equal(resolved.questions[0].answer.reason, 'salary-single-amount-required');
+});
+
+test('legacy text answers, same-job incompatible clarification, broader preservation, and number reuse on text', (t) => {
+  const home = makeHome(t);
+  addJob(home, LEVER_A, 'lever', 'Remote');
+  addJob(home, LEVER_B, 'lever', 'Remote');
+  addJob(home, LEVER_C, 'lever', 'Remote');
+
+  const salLabel = 'What is your expected salary in USD per month?';
+  const noticeLabel = 'Notice period';
+  const salId = questionIdFor(salLabel);
+  const noticeId = questionIdFor(noticeLabel);
+
+  // Legacy kind: 'text' numeric answers survive when field switches to kind: 'number'
+  saveFields(home, LEVER_A, 'lever', [field(salLabel, 'text'), field(noticeLabel, 'text')]);
+  answerQuestion(home, { jobId: LEVER_A, questionId: salId, value: '2500', scope: 'never' }, { now: NOW });
+  answerQuestion(home, { jobId: LEVER_A, questionId: noticeId, value: '30', scope: 'never' }, { now: NOW });
+  saveFields(home, LEVER_A, 'lever', [field(salLabel, 'number'), field(noticeLabel, 'number')]);
+  const resolvedA = resolveForm(home, LEVER_A);
+  assert.equal(answerOf(resolvedA, salLabel).state, 'saved');
+  assert.equal(answerOf(resolvedA, salLabel).value, '2500');
+  assert.equal(answerOf(resolvedA, noticeLabel).state, 'saved');
+  assert.equal(answerOf(resolvedA, noticeLabel).value, '30');
+
+  // Non-numeric text answers saved for the same job are refused without falling back to standard or another job
+  setStandardAnswer(home, { topic: 'salary', value: '2250', currency: 'USD/month' }, { now: NOW });
+  saveFields(home, LEVER_B, 'lever', [field(salLabel, 'text'), field(noticeLabel, 'text')]);
+  answerQuestion(home, { jobId: LEVER_B, questionId: salId, value: '2000-2500', scope: 'currency' }, { now: NOW });
+  answerQuestion(home, { jobId: LEVER_B, questionId: noticeId, value: '2 weeks', scope: 'global' }, { now: NOW });
+
+  // Attach remote ids to broader text answers in bank and also save another job's currency-scoped numeric salary
+  updateDocument(home, 'questions', (doc) => {
+    const salEntry = doc.questions.find((item) => item.id === salId);
+    salEntry.answers.find((item) => item.jobId === LEVER_B).remote = { id: 'rem-sal-1' };
+    const noticeEntry = doc.questions.find((item) => item.id === noticeId);
+    noticeEntry.answers.find((item) => item.jobId === LEVER_B).remote = { id: 'rem-not-1' };
+  });
+  saveFields(home, LEVER_C, 'lever', [field(salLabel, 'number'), field(noticeLabel, 'number')]);
+  answerQuestion(home, { jobId: LEVER_C, questionId: salId, value: 2300, scope: 'currency' }, { now: NOW });
+  // Ensure LEVER_B still has its own incompatible currency-scoped text answer (save LEVER_B's range explicitly)
+  saveFields(home, LEVER_B, 'lever', [field(salLabel, 'text'), field(noticeLabel, 'text')]);
+  answerQuestion(home, { jobId: LEVER_B, questionId: salId, value: '2000-2500', scope: 'never' }, { now: NOW });
+  saveFields(home, LEVER_B, 'lever', [field(salLabel, 'number'), field(noticeLabel, 'number')]);
+  const resolvedB = resolveForm(home, LEVER_B);
+  assert.equal(answerOf(resolvedB, salLabel).state, 'ask');
+  assert.equal(answerOf(resolvedB, salLabel).reason, 'salary-single-amount-required');
+  assert.equal(answerOf(resolvedB, noticeLabel).state, 'ask');
+  assert.equal(answerOf(resolvedB, noticeLabel).reason, 'number-value-required');
+
+  // Broader text answers + remote.id preserved when answering a number field with default scope
+  addJob(home, LEVER_D, 'lever', 'Remote');
+  addJob(home, LEVER_E, 'lever', 'Remote');
+  const salRangeLabel = 'Target salary in USD per month';
+  const salRangeId = questionIdFor(salRangeLabel);
+  saveFields(home, LEVER_D, 'lever', [field(salRangeLabel, 'text')]);
+  answerQuestion(home, { jobId: LEVER_D, questionId: salRangeId, value: '2000-2500' }, { now: NOW });
+  updateDocument(home, 'questions', (doc) => {
+    doc.questions.find((item) => item.id === salRangeId).answers[0].remote = { id: 'rem-range' };
+  });
+  saveFields(home, LEVER_E, 'lever', [field(salRangeLabel, 'number'), field(noticeLabel, 'number')]);
+  const savedOneSal = answerQuestion(home, { jobId: LEVER_E, questionId: salRangeId, value: 2500 }, { now: NOW });
+  assert.equal(savedOneSal.saved.scope, 'never');
+  const savedOneNot = answerQuestion(home, { jobId: LEVER_E, questionId: noticeId, value: 14 }, { now: NOW });
+  assert.equal(savedOneNot.saved.scope, 'never');
+
+  const qDoc = readDocument(home, 'questions');
+  const salRangeAnswers = qDoc.questions.find((item) => item.id === salRangeId).answers;
+  assert.equal(salRangeAnswers.find((item) => item.scope === 'currency')?.remote?.id, 'rem-range');
+  assert.equal(salRangeAnswers.find((item) => item.scope === 'currency')?.value, '2000-2500');
+  const noticeAnswers = qDoc.questions.find((item) => item.id === noticeId).answers;
+  assert.equal(noticeAnswers.find((item) => item.scope === 'global')?.remote?.id, 'rem-not-1');
+  assert.equal(noticeAnswers.find((item) => item.scope === 'global')?.value, '2 weeks');
+
+  // Text form still reuses preserved broader range/notice
+  saveFields(home, LEVER_D, 'lever', [field(salRangeLabel, 'text'), field(noticeLabel, 'text')]);
+  const resolvedD = resolveForm(home, LEVER_D);
+  assert.equal(answerOf(resolvedD, salRangeLabel).value, '2000-2500');
+  assert.equal(answerOf(resolvedD, noticeLabel).value, '2 weeks');
+
+  // Explicit scope replaces broader answer when requested
+  const explicit = answerQuestion(home, { jobId: LEVER_E, questionId: salRangeId, value: 2600, scope: 'currency' }, { now: NOW });
+  assert.equal(explicit.saved.scope, 'currency');
+
+  // Number answer reuses on single-line text, refused on multiline text
+  const customNumLabel = 'Team size led';
+  saveFields(home, LEVER_A, 'lever', [field(customNumLabel, 'number')]);
+  // Force global scope via bank entry or use notice-like global number
+  const otherNotLabel = 'How long is your notice period?';
+  saveFields(home, LEVER_A, 'lever', [field(otherNotLabel, 'number')]);
+  answerQuestion(home, { jobId: LEVER_A, questionId: questionIdFor(otherNotLabel), value: 30, scope: 'global' }, { now: NOW });
+  saveFields(home, LEVER_B, 'lever', [
+    field(otherNotLabel, 'text', { key: 'not-single' }),
+    field(otherNotLabel, 'text', { key: 'not-multi', multiline: true }),
+  ]);
+  const resolvedReuse = resolveForm(home, LEVER_B);
+  assert.equal(resolvedReuse.questions.find((q) => q.fieldKey === 'not-single').answer.state, 'saved');
+  assert.equal(resolvedReuse.questions.find((q) => q.fieldKey === 'not-single').answer.value, 30);
+  assert.equal(resolvedReuse.questions.find((q) => q.fieldKey === 'not-multi').answer.state, 'ask');
+  assert.equal(resolvedReuse.questions.find((q) => q.fieldKey === 'not-multi').answer.reason, 'kind-changed');
+});
+
+test('years and notice on number fields and unattended optional incompatible number blocking', (t) => {
+  const home = makeHome(t);
+  setStandardAnswer(home, { topic: 'years', value: 6 }, { now: NOW });
+  setStandardAnswer(home, { topic: 'notice', value: '2 weeks' }, { now: NOW });
+  setStandardAnswer(home, { topic: 'salary', value: '2000-2500', currency: 'USD/month' }, { now: NOW });
+
+  addJob(home, LEVER_A, 'lever', 'Remote, Canada');
+  saveFields(home, LEVER_A, 'lever', [
+    field(OVERALL_YEARS, 'number'),
+    field(REACT_YEARS, 'number'),
+    field('Notice period', 'number', { required: false }),
+    field('Expected salary in USD per month', 'number', { required: false }),
+    field('Portfolio bonus target', 'number', { required: false }),
+  ]);
+
+  const resolved = resolveForm(home, LEVER_A);
+  assert.equal(answerOf(resolved, OVERALL_YEARS).state, 'saved');
+  assert.equal(answerOf(resolved, OVERALL_YEARS).value, 6);
+  assert.equal(answerOf(resolved, REACT_YEARS).state, 'ask');
+  assert.equal(answerOf(resolved, 'Notice period').state, 'ask');
+  assert.equal(answerOf(resolved, 'Notice period').reason, 'number-value-required');
+  assert.equal(answerOf(resolved, 'Expected salary in USD per month').state, 'ask');
+  assert.equal(answerOf(resolved, 'Expected salary in USD per month').reason, 'salary-single-amount-required');
+  assert.equal(answerOf(resolved, 'Portfolio bonus target').state, 'ask');
+  assert.equal(answerOf(resolved, 'Portfolio bonus target').reason, 'no-answer');
+
+  // Set up profile/PDF/applicant/cvDecision for unattended prepareApply
+  const pdfBytes = Buffer.from('%PDF-1.4\n1 0 obj << /Type /Pages /Count 1 /Kids [2 0 R] >> endobj\n2 0 obj << /Type /Page >> endobj\n%%EOF\n', 'latin1');
+  updateDocument(home, 'profiles', (doc) => {
+    const profile = upsertProfile(doc, {
+      id: 'backend',
+      name: 'Backend',
+      description: 'Backend',
+      cvId: 'cv-1',
+      cvTitle: 'Backend CV',
+      tags: ['Backend', 'Python', 'PostgreSQL', 'AWS'],
+      search: { keywords: ['Python'], locations: ['Remote, Canada'], workTypes: ['remote'], seniority: ['mid-senior'], postedWithin: 'week' },
+    }, NOW);
+    writeFileSync(join(home, 'pdfs/backend.pdf'), pdfBytes, { mode: 0o600 });
+    profile.pdf = { autoGenerate: false, ownPdf: 'pdfs/backend.pdf' };
+  });
+  updateDocument(home, 'config', (cfg) => {
+    setApplicantConfig(cfg, { firstName: 'Jane', lastName: 'Doe', email: 'jane@example.com', phone: '+1 555 0100', location: 'Remote, Canada', currentCompany: null, links: [], cvId: 'cv-1' }, { confirmed: true, now: NOW });
+    enableApply(cfg, 'lever', false, NOW);
+    enableUnattended(cfg, true, NOW);
+    cfg.autoSubmit.dailyCap = 3;
+    cfg.autoSubmit.riskAcceptedAt = NOW;
+  });
+  bindApplicationsAccount(home, { account: { email: 'jane@example.com' } }, { now: NOW });
+  const profilesDoc = readDocument(home, 'profiles');
+  updateDocument(home, 'jobs', (doc) => {
+    const job = doc.jobs[LEVER_A];
+    job.board = 'example';
+    job.url = 'https://jobs.lever.co/example/6ed76ce8-4156-4b60-b120-403538bd66cd';
+    job.workType = 'remote';
+    job.status = 'potential';
+    job.selectedProfileId = 'backend';
+    job.cvDecision = buildCvDecisionRecord(home, profilesDoc, job, {
+      action: 'use',
+      cvId: 'cv-1',
+      profileId: 'backend',
+      overlapPercent: 80,
+      jobTags: ['Backend', 'Python', 'PostgreSQL', 'AWS'],
+      jobTagSource: 'input',
+      matchedTags: ['Backend', 'Python', 'PostgreSQL'],
+      matchedSkills: ['Python', 'PostgreSQL'],
+      matchedRoles: ['Backend'],
+      missingTags: ['AWS'],
+      missingSkills: ['AWS'],
+    }, NOW);
+  });
+
+  // Optional incompatible number fields block unattended prepareApply
+  saveForm(home, LEVER_A, {
+    source: 'lever',
+    formUrl: 'https://jobs.lever.co/example/6ed76ce8-4156-4b60-b120-403538bd66cd',
+    readFrom: 'https://jobs.lever.co/example/6ed76ce8-4156-4b60-b120-403538bd66cd/apply',
+    fetchedAt: NOW,
+    fields: [
+      field(OVERALL_YEARS, 'number'),
+      field('Notice period', 'number', { required: false }),
+      field('Expected salary in USD per month', 'number', { required: false }),
+    ],
+    standard: [],
+    onScreenOnly: [],
+  });
+  const blockedPlan = prepareApply(home, LEVER_A, { unattended: true, now: NOW, timeZone: 'UTC' });
+  assert.equal(blockedPlan.ready, false);
+  const unattendedGate = blockedPlan.gates.find((g) => g.gate === 'unattended');
+  assert.equal(unattendedGate?.ok, false);
+  assert.match(unattendedGate?.reason, /optional number-only/);
+
+  // Genuinely unanswered optional number field ('no-answer') still passes unattended as left-empty
+  saveForm(home, LEVER_A, {
+    source: 'lever',
+    formUrl: 'https://jobs.lever.co/example/6ed76ce8-4156-4b60-b120-403538bd66cd',
+    readFrom: 'https://jobs.lever.co/example/6ed76ce8-4156-4b60-b120-403538bd66cd/apply',
+    fetchedAt: NOW,
+    fields: [
+      field(OVERALL_YEARS, 'number'),
+      field('Portfolio bonus target', 'number', { required: false }),
+    ],
+    standard: [],
+    onScreenOnly: [],
+  });
+  const readyPlan = prepareApply(home, LEVER_A, { unattended: true, now: NOW, timeZone: 'UTC' });
+  assert.equal(readyPlan.ready, true, JSON.stringify(readyPlan.gates));
+  assert.equal(readyPlan.fields.find((f) => f.label === 'Portfolio bonus target')?.origin, 'left-empty');
 });

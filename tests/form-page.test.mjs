@@ -11,6 +11,7 @@ import { promisify } from 'node:util';
 import { FORM_PROFILE_DIR, FORM_UPLOAD_DIR, MAX_TRACE_CALLS, READ_SCRIPT, createFormBrowser, guardScript } from '../scripts/lib/form-browser.mjs';
 import {
   FormStop,
+  NUMBER_FILL_REFUSAL,
   SENSITIVE_TEXT,
   choosePlace,
   compareField,
@@ -31,7 +32,7 @@ import {
   urlVerdict,
   validateSnapshot,
 } from '../scripts/lib/form-page.mjs';
-import { parseAshbyForm, parseGreenhouseForm } from '../scripts/lib/forms.mjs';
+import { parseAshbyForm, parseGreenhouseForm, parseLeverForm } from '../scripts/lib/forms.mjs';
 import { questionIdFor } from '../scripts/lib/questions.mjs';
 import { UserError, browserSessions } from '../scripts/lib/store.mjs';
 
@@ -1926,4 +1927,177 @@ test('createFormBrowser keeps only the newest MAX_TRACE_CALLS calls', (t) => {
   assert.equal(trace.truncated, true);
   assert.equal(trace.calls.length, MAX_TRACE_CALLS);
   assert.ok(trace.calls[0].at > 0);
+});
+
+test('parseAshbyForm and parseLeverForm detect number-only inputs', () => {
+  const baseEntry = {
+    hasTitle: true,
+    titleRequired: false,
+    controlRequired: false,
+    description: '',
+    widget: 'text',
+    inputType: 'text',
+    options: [],
+    visible: true,
+    survey: false,
+    section: '',
+  };
+  const ashby = parseAshbyForm(validateSnapshot({
+    url: 'https://jobs.ashbyhq.com/ashby/7458d4e9-da2e-47bd-98cb-adfda43d42b2/application',
+    form: { found: true, id: 'form' },
+    fieldEntries: [
+      { ...baseEntry, path: '_systemfield_name', title: 'Name', titleRequired: true, controlRequired: true },
+      { ...baseEntry, path: '_systemfield_email', title: 'Email', titleRequired: true, controlRequired: true, inputType: 'email' },
+      { ...baseEntry, path: 'n_salary', title: 'Expected salary (USD/year)', inputType: 'number' },
+      { ...baseEntry, path: 'n_years', title: 'How many years of experience do you have?', inputType: 'number' },
+      { ...baseEntry, path: 'n_notice', title: 'Notice period', inputType: 'number' },
+      { ...baseEntry, path: 'n_other', title: 'Team size managed', inputType: 'number' },
+    ],
+  }));
+  const ashbyByKey = new Map(ashby.fields.map((field) => [field.fieldKey, field]));
+  for (const key of ['n_salary', 'n_years', 'n_notice', 'n_other']) {
+    assert.equal(ashbyByKey.get(key)?.kind, 'number');
+    assert.equal(ashbyByKey.get(key)?.multiline, false);
+  }
+
+  const cardTemplate = JSON.stringify({
+    fields: [
+      { id: 'f0', text: 'Expected salary (USD/year)', type: 'text', required: true },
+      { id: 'f1', text: 'Notice period in days', type: 'number', required: false },
+    ],
+  }).replace(/"/g, '&quot;');
+  const cardId = '11111111-1111-4111-8111-111111111111';
+  const lever = parseLeverForm(`
+    <form>
+      <input type="text" name="name" required />
+      <input type="email" name="email" required />
+      <input type="hidden" name="cards[${cardId}][baseTemplate]" value="${cardTemplate}" />
+      <input type="number" name="cards[${cardId}][field0]" required />
+      <input type="text" name="cards[${cardId}][field1]" />
+    </form>
+  `);
+  const leverByKey = new Map(lever.fields.map((field) => [field.fieldKey, field]));
+  assert.equal(leverByKey.get(`cards[${cardId}][field0]`)?.kind, 'number');
+  assert.equal(leverByKey.get(`cards[${cardId}][field0]`)?.multiline, false);
+  assert.equal(leverByKey.get(`cards[${cardId}][field1]`)?.kind, 'number');
+  assert.equal(leverByKey.get(`cards[${cardId}][field1]`)?.multiline, false);
+});
+
+test('READ_SCRIPT reads inputType number even when a hidden input precedes it in an Ashby entry', { skip: hasAgentBrowser ? false : 'agent-browser is not installed' }, async (t) => {
+  const html = `<!doctype html><html><body>
+    <div class="ashby-application-form-container">
+      <form id="form">
+        <div class="ashby-application-form-field-entry" data-field-path="_systemfield_email">
+          <label class="ashby-application-form-question-title _required_" for="_systemfield_email">Email</label>
+          <input id="_systemfield_email" type="email" required />
+        </div>
+        <div class="ashby-application-form-field-entry" data-field-path="sal_num">
+          <label class="ashby-application-form-question-title _required_" for="sal_num">Expected salary (USD/year)</label>
+          <input type="hidden" name="sal_num_hidden" value="1" />
+          <input id="sal_num" type="number" required />
+        </div>
+      </form>
+    </div>
+  </body></html>`;
+  const server = createServer((_request, response) => {
+    response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    response.end(html);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const profileDir = mkdtempSync(join(tmpdir(), 'cv-apply-real-ashby-num-'));
+  const session = `cv-apply-ashby-num-${process.pid}`;
+  const launch = ['--session', session, '--json', '--profile', profileDir, '--no-webmcp'];
+  t.after(() => {
+    spawnSync('agent-browser', [...launch, 'close'], { encoding: 'utf8', timeout: 30000 });
+    server.close();
+    rmSync(profileDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+
+  const run = async (args, input) => {
+    const child = execFileAsync('agent-browser', [...launch, ...args], { encoding: 'utf8', timeout: 120000, maxBuffer: 64 * 1024 * 1024 });
+    child.child.stdin.end(input ?? '');
+    const { stdout } = await child;
+    return JSON.parse(stdout).data;
+  };
+  const evalJson = async (script) => {
+    const data = await run(['eval', '--stdin'], script);
+    return JSON.parse(typeof data === 'string' ? data : data.result);
+  };
+
+  const port = server.address().port;
+  await run(['open', `http://127.0.0.1:${port}/ashby/test/application`]);
+  const snap = validateSnapshot(await evalJson(READ_SCRIPT));
+  const salaryEntry = snap.fieldEntries.find((entry) => entry.path === 'sal_num');
+  assert.equal(salaryEntry?.widget, 'text');
+  assert.equal(salaryEntry?.inputType, 'number');
+  assert.equal(salaryEntry?.inputId, 'sal_num');
+  const parsed = parseAshbyForm(snap);
+  assert.equal(parsed.fields.find((field) => field.fieldKey === 'sal_num')?.kind, 'number');
+});
+
+test('unplannedControls, unplannedAshbyEntries, revealedField, guardVerdict, createFormBrowser, and screenHash handle number inputs', () => {
+  const unplanned = unplannedControls({
+    controls: [
+      { tag: 'input', type: 'number', name: 'q_num', label: 'Expected salary (USD/year)', required: true, visible: true, value: '' },
+    ],
+  }, 'lever', new Set());
+  assert.equal(unplanned.length, 1);
+  assert.equal(unplanned[0].kind, 'number');
+
+  const ashbyUnplanned = unplannedAshbyEntries({
+    fieldEntries: [
+      { path: 'u_num', title: 'Notice period', hasTitle: true, titleRequired: true, widget: 'text', inputType: 'number', options: ['ignored'], visible: true, value: '' },
+    ],
+  }, []);
+  assert.equal(ashbyUnplanned.length, 1);
+  assert.equal(ashbyUnplanned[0].kind, 'number');
+  assert.deepEqual(ashbyUnplanned[0].options, []);
+
+  const rev = revealedField({ key: 'u_num', label: 'Notice period', required: true, kind: 'number', multiline: true, options: [] }, []);
+  assert.equal(rev?.kind, 'number');
+  assert.equal(rev?.multiline, false);
+
+  const numInfo = { count: 1, tag: 'input', type: 'number', id: 'sal', name: 'sal', autocomplete: '', ariaLabel: '', label: 'Salary', text: '', multiline: false, submitLike: false, reactSelectPart: false };
+  assert.equal(guardVerdict(numInfo, 'fill', { text: '' }), null);
+  assert.equal(guardVerdict(numInfo, 'fill', { text: '2500' }), null);
+  assert.equal(guardVerdict(numInfo, 'fill', { text: '2500.5' }), null);
+  for (const bad of ['2000-2500', '90,000', '2 weeks', '-10', ' 2500 ', '999999999.99999999', '0.0000001']) {
+    assert.equal(guardVerdict(numInfo, 'fill', { text: bad }), NUMBER_FILL_REFUSAL, bad);
+  }
+
+  const tmp = mkdtempSync(join(tmpdir(), 'cv-apply-guard-num-'));
+  try {
+    const home = join(tmp, 'home');
+    mkdirSync(home, { recursive: true });
+    const page = formPage({ source: 'greenhouse', sourceId: '8955474002', board: 'gitlab' });
+    const browser = createFormBrowser({
+      home,
+      page,
+      spawn: (_bin, args) => {
+        if (args.includes('url')) return { status: 0, stdout: JSON.stringify({ success: true, data: { url: page.url } }) + '\n', stderr: '' };
+        if (args.includes('eval')) return { status: 0, stdout: JSON.stringify({ success: true, data: { result: JSON.stringify(numInfo) } }) + '\n', stderr: '' };
+        return { status: 0, stdout: JSON.stringify({ success: true, data: { ok: true } }) + '\n', stderr: '' };
+      },
+    });
+    assert.throws(
+      () => browser.fill('[name="sal"]', '2000-2500'),
+      (err) => err instanceof FormStop && err.kind === 'refused' && err.details?.numberInput === true && err.message === NUMBER_FILL_REFUSAL,
+    );
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+
+  const textHash = screenHash({
+    url: 'https://job-boards.greenhouse.io/gitlab/jobs/8955474002',
+    fields: [{ fieldKey: 'q_sal', onScreen: '2000', controlKind: 'text' }],
+    resumeShown: true,
+    unplannedKeys: [],
+  });
+  const numberHash = screenHash({
+    url: 'https://job-boards.greenhouse.io/gitlab/jobs/8955474002',
+    fields: [{ fieldKey: 'q_sal', onScreen: '2000', controlKind: 'number' }],
+    resumeShown: true,
+    unplannedKeys: [],
+  });
+  assert.notEqual(textHash, numberHash);
 });

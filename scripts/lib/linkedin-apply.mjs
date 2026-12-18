@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
-import { FormStop, SENSITIVE_TEXT } from './form-page.mjs';
+import { FormStop, NUMBER_FILL_REFUSAL, SENSITIVE_TEXT } from './form-page.mjs';
 import { cleanText, decodeEntities } from './jobs.mjs';
-import { questionIdFor } from './questions.mjs';
+import { questionIdFor, salaryValueFitsField } from './questions.mjs';
 import { UserError } from './store.mjs';
 
 export const LINKEDIN_HOST = 'www.linkedin.com';
@@ -124,9 +124,14 @@ export function linkedinGuardVerdict(info, action, expected = '') {
   }
   if (info.inEasyApply !== true) return `cv-apply refused to ${action}: the target is not inside the Easy Apply dialog.`;
   if (action === 'fill') {
-    const allowed = info.tag === 'textarea' || (info.tag === 'input' && FILL_TYPES.has(String(info.type ?? '')));
+    const type = String(info.type ?? '').toLowerCase();
+    const allowed = info.tag === 'textarea' || (info.tag === 'input' && FILL_TYPES.has(type));
     if (!allowed) return 'cv-apply refused to fill: the target is not a text input or textarea.';
     if (/[\r\n]/.test(String(expected)) && info.tag !== 'textarea') return 'cv-apply refused to fill a multi-line value into a single-line input.';
+    const rawExpected = String(expected ?? '');
+    if (info.tag === 'input' && type === 'number' && rawExpected !== '' && (!/^\d+(?:\.\d+)?$/.test(rawExpected) || !salaryValueFitsField(rawExpected, { label: '' }, { kind: 'number' }))) {
+      return NUMBER_FILL_REFUSAL;
+    }
     return null;
   }
   if (action === 'select') return info.tag === 'select' ? null : 'cv-apply refused to select: the target is not a select element.';
@@ -820,7 +825,7 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
         onScreen = stateByRef.get(mappedControls[0].ref)?.checked === true;
       }
     } else {
-      kind = 'text';
+      kind = firstType === 'number' ? 'number' : 'text';
       const ref = first.attrs['data-cv-apply-ref'];
       mappedControls.push({ ref, tag: firstTag, type: firstType, option: '' });
       onScreen = stateByRef.get(ref)?.value ?? '';

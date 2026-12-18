@@ -10,10 +10,10 @@ import { FILL_TRACE_FILE, abortApply, beginSubmit, issueToken, listPending, prep
 import { closeApplyWindow, closeFormWindow, fillApply, questionsApply, resultApply, reviewApply, sendApply } from '../scripts/lib/apply-run.mjs';
 import { buildCvDecisionRecord } from '../scripts/lib/cv-match.mjs';
 import { FORM_PROFILE_DIR, FORM_UPLOAD_DIR } from '../scripts/lib/form-browser.mjs';
-import { FormStop, validateSnapshot } from '../scripts/lib/form-page.mjs';
+import { FormStop, NUMBER_FILL_REFUSAL, validateSnapshot } from '../scripts/lib/form-page.mjs';
 import { parseAshbyForm, parseGreenhouseForm, parseLeverForm } from '../scripts/lib/forms.mjs';
 import { LINKEDIN_NO_RESULT, LINKEDIN_NO_REVIEW, parseLinkedInRead } from '../scripts/lib/linkedin-apply.mjs';
-import { answerQuestion, forgetQuestion, loadForm, resolveForm, saveForm } from '../scripts/lib/questions.mjs';
+import { answerQuestion, forgetQuestion, loadForm, questionIdFor, resolveForm, saveForm, setStandardAnswer } from '../scripts/lib/questions.mjs';
 import { clearReviewShots } from '../scripts/lib/review-shots.mjs';
 import { disableApply, disableUnattended, enableApply, enableUnattended, setApplicant, upsertProfile } from '../scripts/lib/settings.mjs';
 import { UserError, acquireApplyLock, browserSessions, initHome, readApplyLock, readDocument, readOptionalDocument, updateDocument } from '../scripts/lib/store.mjs';
@@ -4497,5 +4497,347 @@ test('LinkedIn saves durable partial progress on empty-step interruption, preser
     assert.equal(saved.progress.state, 'partial');
     assert.equal(saved.progress.complete, false);
     assert.equal(saved.progress.unsavable, true);
+  }
+});
+
+test('fill-time number-input guards across Ashby, Greenhouse/Lever, late guard rejection, screenHash, and stale plans', (t) => {
+  // 1. Ashby: saved as text with range/notice facing live inputType: 'number' never fills, upgrades saved form to number, stops unplanned
+  for (const [fieldKey, label, badVal] of [
+    ['q_sal', 'Expected salary in USD per month', '2000-2500'],
+    ['q_notice', 'Notice period', '2 weeks'],
+  ]) {
+    const { home, jobId, uuid } = setupAshby(t);
+    const formUrl = `https://jobs.ashbyhq.com/ashby/${uuid}`;
+    const readFrom = `https://jobs.ashbyhq.com/ashby/${uuid}/application`;
+    const textEntries = [
+      ...ashbyFillEntries(),
+      { hasTitle: true, title: label, titleRequired: true, controlRequired: true, description: '', widget: 'text', inputType: 'text', options: [], visible: true, survey: false, section: '', path: fieldKey },
+    ];
+    const form = parseAshbyForm(validateSnapshot(ashbySnapshot({ fieldEntries: textEntries })));
+    saveForm(home, jobId, { source: 'ashby', formUrl, readFrom, fetchedAt: NOW, ...form });
+    for (const [k, v] of [['q_linkedin', 'https://www.linkedin.com/in/janedoe'], ['q_sponsor', 'No'], ['q_age', '30-39'], ['q_langs', ['English']], [fieldKey, badVal]]) {
+      answerQuestion(home, { jobId, questionId: form.fields.find((f) => f.fieldKey === k).questionId, value: v, scope: 'never' }, { now: NOW });
+    }
+    updateDocument(home, 'config', (cfg) => {
+      setApplicant(cfg, { firstName: 'Jane', lastName: 'Doe', email: 'jane@example.com', phone: '+1 555 0100', location: 'London, Greater London, England, United Kingdom', currentCompany: 'Current Co', links: [{ label: 'LinkedIn', url: 'https://www.linkedin.com/in/janedoe' }], cvId: 'cv-backend-1' }, { confirmed: true, now: NOW });
+    });
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+
+    const liveEntries = textEntries.map((e) => (e.path === fieldKey ? { ...e, inputType: 'number' } : e));
+    const harness = createAshbyFillHarness(home, liveEntries);
+    const res = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+    assert.equal(res.outcome, 'stopped');
+    assert.equal(res.kind, 'unplanned');
+    assert.match(res.reason, /accepts only one number/);
+    assert.equal(res.questions[0]?.kind, 'number');
+    assert.equal(harness.log.some((e) => e.op === 'fill' && e.selector === `[id="${fieldKey}"]`), false);
+    const updatedField = loadForm(home, jobId).fields.find((f) => f.fieldKey === fieldKey);
+    assert.equal(updatedField?.kind, 'number');
+    assert.equal(updatedField?.multiline, false);
+  }
+
+  // Ashby: saved as text with valid plain numeric '2500' facing inputType: 'number' fills '2500' and reaches review
+  {
+    const { home, jobId, uuid } = setupAshby(t);
+    const formUrl = `https://jobs.ashbyhq.com/ashby/${uuid}`;
+    const readFrom = `https://jobs.ashbyhq.com/ashby/${uuid}/application`;
+    const textEntries = [
+      ...ashbyFillEntries(),
+      { hasTitle: true, title: 'Expected salary in USD per month', titleRequired: true, controlRequired: true, description: '', widget: 'text', inputType: 'text', options: [], visible: true, survey: false, section: '', path: 'q_sal' },
+    ];
+    const form = parseAshbyForm(validateSnapshot(ashbySnapshot({ fieldEntries: textEntries })));
+    saveForm(home, jobId, { source: 'ashby', formUrl, readFrom, fetchedAt: NOW, ...form });
+    for (const [k, v] of [['q_linkedin', 'https://www.linkedin.com/in/janedoe'], ['q_sponsor', 'No'], ['q_age', '30-39'], ['q_langs', ['English']], ['q_sal', '2500']]) {
+      answerQuestion(home, { jobId, questionId: form.fields.find((f) => f.fieldKey === k).questionId, value: v, scope: 'never' }, { now: NOW });
+    }
+    updateDocument(home, 'config', (cfg) => {
+      setApplicant(cfg, { firstName: 'Jane', lastName: 'Doe', email: 'jane@example.com', phone: '+1 555 0100', location: 'London, Greater London, England, United Kingdom', currentCompany: 'Current Co', links: [{ label: 'LinkedIn', url: 'https://www.linkedin.com/in/janedoe' }], cvId: 'cv-backend-1' }, { confirmed: true, now: NOW });
+    });
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const liveEntries = textEntries.map((e) => (e.path === 'q_sal' ? { ...e, inputType: 'number' } : e));
+    const harness = createAshbyFillHarness(home, liveEntries);
+    const res = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+    assert.equal(res.outcome, 'review');
+    assert.equal(res.fields.find((r) => r.fieldKey === 'q_sal')?.onScreen, '2500');
+  }
+
+  // 2. Greenhouse/Lever: assisted stops unplanned + upgrades to number; unattended closes window and holds in pending.json
+  for (const auto of [false, true]) {
+    const { home, jobId } = setupGreenhouse(t);
+    const form = loadForm(home, jobId);
+    const salField = { fieldKey: 'question_sal', questionId: 'q-sal-num', label: 'Expected salary in USD per month', description: '', required: true, kind: 'text', multiline: false, options: [], block: null };
+    const nextForm = { ...form, fields: [...form.fields, salField] };
+    saveForm(home, jobId, nextForm);
+    answerQuestion(home, { jobId, questionId: salField.questionId, value: '2000-2500', scope: 'never' }, { now: NOW });
+    if (auto) turnOnUnattended(home);
+    const plan = prepareApply(home, jobId, { unattended: auto, now: NOW, timeZone: TZ });
+    assert.equal(plan.ready, true, JSON.stringify(plan.gates));
+
+    const harness = createFakeBrowserHarness(home, plan, nextForm);
+    const salCtrl = harness.state.controls.find((c) => c.name === 'question_sal');
+    salCtrl.type = 'number';
+
+    const res = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+    assert.equal(res.outcome, 'stopped');
+    assert.equal(res.kind, 'unplanned');
+    assert.equal(res.window, 'closed');
+    assert.equal(res.held, auto);
+    assert.equal(harness.log.some((e) => e.op === 'fill' && e.selector.includes('question_sal')), false);
+    assert.equal(loadForm(home, jobId).fields.find((f) => f.fieldKey === 'question_sal')?.kind, 'number');
+    if (auto) {
+      assert.equal(listPending(home).held.some((h) => h.jobId === jobId && h.kind === 'unplanned'), true);
+    }
+  }
+
+  // 3. Late guard-level numberInput: true rejection on Greenhouse upgrades saved form and holds in auto
+  for (const auto of [false, true]) {
+    const { home, jobId } = setupGreenhouse(t);
+    const form = loadForm(home, jobId);
+    const notField = { fieldKey: 'question_not', questionId: 'q-not-num', label: 'Notice period', description: '', required: true, kind: 'text', multiline: false, options: [], block: null };
+    const nextForm = { ...form, fields: [...form.fields, notField] };
+    saveForm(home, jobId, nextForm);
+    answerQuestion(home, { jobId, questionId: notField.questionId, value: '2 weeks', scope: 'never' }, { now: NOW });
+    if (auto) turnOnUnattended(home);
+    const plan = prepareApply(home, jobId, { unattended: auto, now: NOW, timeZone: TZ });
+
+    const harness = createFakeBrowserHarness(home, plan, nextForm);
+    const wrappedFactory = (opts) => {
+      const inner = harness.factory(opts);
+      return {
+        ...inner,
+        fill(selector, text) {
+          if (selector.includes('question_not')) {
+            throw new FormStop('refused', NUMBER_FILL_REFUSAL, { targetCount: 1, numberInput: true });
+          }
+          return inner.fill(selector, text);
+        },
+      };
+    };
+    const res = fillApply(home, jobId, { browserFactory: wrappedFactory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+    assert.equal(res.outcome, 'stopped');
+    assert.equal(res.kind, 'unplanned');
+    assert.equal(res.held, auto);
+    assert.equal(loadForm(home, jobId).fields.find((f) => f.fieldKey === 'question_not')?.kind, 'number');
+  }
+
+  // 4. Type-only change (text -> number keeping '2000') during reviewShots and between review and sendApply
+  {
+    const { home, jobId } = setupGreenhouse(t);
+    const form = loadForm(home, jobId);
+    const salField = { fieldKey: 'question_sal', questionId: 'q-sal-type-flip', label: 'Expected salary in USD per month', description: '', required: true, kind: 'text', multiline: false, options: [], block: null };
+    const nextForm = { ...form, fields: [...form.fields, salField] };
+    saveForm(home, jobId, nextForm);
+    answerQuestion(home, { jobId, questionId: salField.questionId, value: '2000', scope: 'never' }, { now: NOW });
+    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+
+    const harnessShotFlip = createFakeBrowserHarness(home, plan, nextForm, {
+      onReviewShots(state) {
+        state.controls.find((c) => c.name === 'question_sal').type = 'number';
+      },
+    });
+    const resShotFlip = fillApply(home, jobId, { browserFactory: harnessShotFlip.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+    assert.equal(resShotFlip.outcome, 'stopped');
+    assert.equal(resShotFlip.kind, 'mismatch');
+
+    const harnessSendFlip = createFakeBrowserHarness(home, plan, nextForm);
+    const reviewed = fillApply(home, jobId, { browserFactory: harnessSendFlip.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+    assert.equal(reviewed.outcome, 'review');
+    harnessSendFlip.state.controls.find((c) => c.name === 'question_sal').type = 'number';
+    const sendRes = sendApply(home, jobId, { browserFactory: harnessSendFlip.factory, token: reviewed.sendToken, account: LIVE_ACCOUNT, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+    assert.equal(sendRes.outcome, 'stopped');
+    assert.equal(sendRes.kind, 'mismatch');
+  }
+
+  // 5. Stale plan rejected by loadContext when saved form changes from text to number (including years whose classified kind was already number)
+  {
+    const { home, jobId } = setupGreenhouse(t);
+    const form = loadForm(home, jobId);
+    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(plan.ready, true);
+    const upgradedFields = form.fields.map((f) => (f.fieldKey === 'question_1007' ? { ...f, kind: 'number', multiline: false } : f));
+    saveForm(home, jobId, { ...form, fields: upgradedFields });
+    const harness = createFakeBrowserHarness(home, plan, form);
+    assert.throws(
+      () => fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS }),
+      (err) => err instanceof UserError && /saved answers or the form changed/.test(err.message),
+    );
+  }
+});
+
+test('LinkedIn Easy Apply number inputs: discovery, incompatible refusal, kind-change downgrade, and late guard recovery', (t) => {
+  const numQuestionsHtml = `
+    <div componentkey="easyApplyFieldFocus_ea_validation_p2_0_999000001"><p>How many years of work experience do you have?*</p><input id="_r_yrs_" aria-label="How many years of work experience do you have?" type="number" required="" /></div>
+    <div componentkey="easyApplyFieldFocus_ea_validation_p2_0_999000002"><p>Expected salary in USD per month*</p><input id="_r_sal_" aria-label="Expected salary in USD per month" type="number" required="" /></div>
+    <div componentkey="easyApplyFieldFocus_ea_validation_p2_0_999000003"><p>Notice period*</p><input id="_r_not_" aria-label="Notice period" type="number" required="" /></div>
+  `;
+  const withQuestions = (bodyHtml) => ({ step, html }) => {
+    if (step !== 'questions') return html;
+    return html.replace(
+      /<p>Additional Questions<\/p><div>[\s\S]*?<div><div><hr role="presentation"><footer>/,
+      `<p>Additional Questions</p><div>${bodyHtml}</div></div></div></div></div><div><div><hr role="presentation"><footer>`,
+    );
+  };
+  const replaceQuestions = withQuestions(numQuestionsHtml);
+
+  // 1. Discovery records kind: 'number', asks on salary range '2000-2500' and notice '2 weeks', fills years 6 and single salary 2500
+  {
+    const { home, jobId } = setupLinkedIn(t);
+    setStandardAnswer(home, { topic: 'years', value: 6 }, { now: NOW });
+    setStandardAnswer(home, { topic: 'salary', value: '2000-2500', currency: 'USD/month' }, { now: NOW });
+    setStandardAnswer(home, { topic: 'notice', value: '2 weeks' }, { now: NOW });
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+
+    const hDisc = createFakeLinkedInHarness({ transformHtml: replaceQuestions });
+    const resDisc = fillApply(home, jobId, { linkedinBrowserFactory: hDisc.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(resDisc.outcome, 'stopped');
+    assert.equal(resDisc.kind, 'unplanned');
+    assert.equal(resDisc.questions.length, 2);
+    assert.equal(hDisc.log.some((e) => e.op === 'fill'), false);
+
+    const saved = loadForm(home, jobId);
+    assert.deepEqual(saved.fields.map((f) => [f.fieldKey, f.kind]), [
+      ['li-999000001', 'number'],
+      ['li-999000002', 'number'],
+      ['li-999000003', 'number'],
+    ]);
+
+    const salQid = saved.fields.find((f) => f.fieldKey === 'li-999000002').questionId;
+    const notQid = saved.fields.find((f) => f.fieldKey === 'li-999000003').questionId;
+    answerQuestion(home, { jobId, questionId: salQid, value: 2500, scope: 'never' }, { now: NOW });
+    answerQuestion(home, { jobId, questionId: notQid, value: 30, scope: 'never' }, { now: NOW });
+
+    const prep = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(prep.ready, true, JSON.stringify(prep.gates));
+    const hFill = createFakeLinkedInHarness({ transformHtml: replaceQuestions });
+    const resFill = fillApply(home, jobId, { linkedinBrowserFactory: hFill.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(resFill.outcome, 'review');
+    assert.ok(hFill.log.some((e) => e.op === 'fill' && e.text === '6'));
+    assert.ok(hFill.log.some((e) => e.op === 'fill' && e.text === '2500'));
+    assert.ok(hFill.log.some((e) => e.op === 'fill' && e.text === '30'));
+  }
+
+  // 2. Complete saved LinkedIn form (kind: 'text') with salary range '2000-2500' facing <input type="number">
+  for (const auto of [false, true]) {
+    const { home, jobId } = setupLinkedIn(t);
+    const salLabel = 'Expected salary in USD per month';
+    const salQid = questionIdFor(salLabel);
+    saveForm(home, jobId, {
+      source: 'linkedin',
+      formUrl: 'https://www.linkedin.com/jobs/view/4000000001/',
+      readFrom: 'https://www.linkedin.com/jobs/view/4000000001/',
+      fetchedAt: NOW,
+      fields: [{ fieldKey: 'li-999000002', questionId: salQid, label: salLabel, description: '', required: true, kind: 'text', multiline: false, options: [], block: null, revealed: true }],
+      standard: [],
+      onScreenOnly: [],
+      progress: { state: 'complete', complete: true, needs: null, step: { current: 4, total: 4 }, unsavable: false, updatedAt: NOW, completedAt: NOW },
+    });
+    answerQuestion(home, { jobId, questionId: salQid, value: '2000-2500', scope: 'never' }, { now: NOW });
+    if (auto) turnOnUnattended(home);
+    const prep = prepareApply(home, jobId, { unattended: auto, now: NOW, timeZone: TZ });
+    assert.equal(prep.ready, true, JSON.stringify(prep.gates));
+
+    const salOnlyHtml = withQuestions('<div componentkey="easyApplyFieldFocus_ea_validation_p2_0_999000002"><p>Expected salary in USD per month*</p><input id="_r_sal_" aria-label="Expected salary in USD per month" type="number" required="" /></div>');
+    const h = createFakeLinkedInHarness({ transformHtml: salOnlyHtml });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: h.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.outcome, 'stopped');
+    assert.equal(res.kind, 'unplanned');
+    assert.equal(res.held, auto);
+    assert.equal(h.log.some((e) => e.op === 'fill'), false);
+    const downgraded = loadForm(home, jobId);
+    assert.equal(downgraded.progress.state, 'partial');
+    assert.equal(downgraded.fields[0].kind, 'number');
+  }
+
+  // 3. Complete saved LinkedIn form (kind: 'text') with valid '2500' or years facing <input type="number"> downgrades to partial without silently approving, preserves saved answer, then fills after prepare + --approve-plan
+  for (const [fieldKey, label, typeName, val, expectedFill] of [
+    ['li-999000002', 'Expected salary in USD per month', 'text', '2500', '2500'],
+    ['li-999000001', 'How many years of work experience do you have?', 'text', 6, '6'],
+  ]) {
+    const { home, jobId } = setupLinkedIn(t);
+    const qid = questionIdFor(label);
+    const idAttr = fieldKey === 'li-999000002' ? '_r_sal_' : '_r_yrs_';
+    saveForm(home, jobId, {
+      source: 'linkedin',
+      formUrl: 'https://www.linkedin.com/jobs/view/4000000001/',
+      readFrom: 'https://www.linkedin.com/jobs/view/4000000001/',
+      fetchedAt: NOW,
+      fields: [{ fieldKey, questionId: qid, label, description: '', required: true, kind: typeName, multiline: false, options: [], block: null, revealed: true }],
+      standard: [],
+      onScreenOnly: [],
+      progress: { state: 'complete', complete: true, needs: null, step: { current: 4, total: 4 }, unsavable: false, updatedAt: NOW, completedAt: NOW },
+    });
+    if (fieldKey === 'li-999000002') {
+      answerQuestion(home, { jobId, questionId: qid, value: val, scope: 'never' }, { now: NOW });
+    } else {
+      setStandardAnswer(home, { topic: 'years', value: val }, { now: NOW });
+    }
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+
+    const onlyNumHtml = withQuestions(`<div componentkey="easyApplyFieldFocus_ea_validation_p2_0_${fieldKey.slice(3)}"><p>${label}*</p><input id="${idAttr}" aria-label="${label}" type="number" required="" /></div>`);
+    const hFirst = createFakeLinkedInHarness({ transformHtml: onlyNumHtml });
+    const resFirst = fillApply(home, jobId, { linkedinBrowserFactory: hFirst.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(resFirst.outcome, 'stopped');
+    assert.equal(resFirst.kind, 'read');
+    assert.equal(hFirst.log.some((e) => e.op === 'fill'), false);
+    const afterDowngrade = loadForm(home, jobId);
+    assert.equal(afterDowngrade.progress.state, 'partial');
+    assert.equal(afterDowngrade.progress.needs, 'continue');
+    assert.equal(afterDowngrade.fields[0].kind, 'number');
+
+    const approvedPlan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const hSecond = createFakeLinkedInHarness({ transformHtml: onlyNumHtml });
+    const resSecond = fillApply(home, jobId, { linkedinBrowserFactory: hSecond.factory, approvePlan: approvedPlan.planSha256, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(resSecond.outcome, 'stopped');
+    assert.equal(resSecond.kind, 'read');
+    assert.equal(loadForm(home, jobId).progress.state, 'complete');
+    assert.ok(hSecond.log.some((e) => e.op === 'fill' && e.text === expectedFill));
+
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const hThird = createFakeLinkedInHarness({ transformHtml: onlyNumHtml });
+    const resThird = fillApply(home, jobId, { linkedinBrowserFactory: hThird.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(resThird.outcome, 'review');
+    assert.ok(hThird.log.some((e) => e.op === 'fill' && e.text === expectedFill));
+  }
+
+  // 4. Late guard-level numberInput: true on LinkedIn downgrades and stops unplanned (and holds in auto)
+  for (const auto of [false, true]) {
+    const { home, jobId } = setupLinkedIn(t);
+    const salLabel = 'Expected salary in USD per month';
+    const salQid = questionIdFor(salLabel);
+    saveForm(home, jobId, {
+      source: 'linkedin',
+      formUrl: 'https://www.linkedin.com/jobs/view/4000000001/',
+      readFrom: 'https://www.linkedin.com/jobs/view/4000000001/',
+      fetchedAt: NOW,
+      fields: [{ fieldKey: 'li-999000002', questionId: salQid, label: salLabel, description: '', required: true, kind: 'text', multiline: false, options: [], block: null, revealed: true }],
+      standard: [],
+      onScreenOnly: [],
+      progress: { state: 'complete', complete: true, needs: null, step: { current: 4, total: 4 }, unsavable: false, updatedAt: NOW, completedAt: NOW },
+    });
+    answerQuestion(home, { jobId, questionId: salQid, value: '2000-2500', scope: 'never' }, { now: NOW });
+    if (auto) turnOnUnattended(home);
+    prepareApply(home, jobId, { unattended: auto, now: NOW, timeZone: TZ });
+
+    const salTextHtml = withQuestions('<div componentkey="easyApplyFieldFocus_ea_validation_p2_0_999000002"><p>Expected salary in USD per month*</p><input id="_r_sal_" aria-label="Expected salary in USD per month" type="text" required="" /></div>');
+    const hLate = createFakeLinkedInHarness({ transformHtml: salTextHtml });
+    const wrappedFactory = (opts) => {
+      const inner = hLate.factory(opts);
+      return {
+        ...inner,
+        fill(ref, text) {
+          if (text === '2000-2500') {
+            throw new FormStop('refused', NUMBER_FILL_REFUSAL, { numberInput: true });
+          }
+          return inner.fill(ref, text);
+        },
+      };
+    };
+    const resLate = fillApply(home, jobId, { linkedinBrowserFactory: wrappedFactory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(resLate.outcome, 'stopped');
+    assert.equal(resLate.kind, 'unplanned');
+    assert.equal(resLate.held, auto);
+    const saved = loadForm(home, jobId);
+    assert.equal(saved.progress.state, 'partial');
+    assert.equal(saved.fields[0].kind, 'number');
   }
 });
