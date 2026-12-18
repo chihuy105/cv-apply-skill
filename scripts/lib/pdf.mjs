@@ -189,17 +189,22 @@ export function checkPrintLink(raw, cvId) {
   return url.href;
 }
 
+export function normalizeCvUpdatedAt(value) {
+  const raw = typeof value === 'string' ? value.trim() : '';
+  const zoned = ZONELESS_TIME.test(raw) ? `${raw.replace(' ', 'T')}Z` : raw;
+  const ms = raw && raw.length <= 40 ? Date.parse(zoned) : Number.NaN;
+  return Number.isNaN(ms) ? null : new Date(ms).toISOString();
+}
+
 function parseInput(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new UserError('pdf generate needs a JSON object on stdin with cvUpdatedAt and, when asked for, url.');
   for (const key of Object.keys(input)) {
     if (!INPUT_KEYS.includes(key)) throw new UserError(`${key} is not accepted. Accepted keys: ${INPUT_KEYS.join(', ')}.`);
   }
-  const raw = typeof input.cvUpdatedAt === 'string' ? input.cvUpdatedAt.trim() : '';
-  const zoned = ZONELESS_TIME.test(raw) ? `${raw.replace(' ', 'T')}Z` : raw;
-  const ms = raw && raw.length <= 40 ? Date.parse(zoned) : Number.NaN;
-  if (Number.isNaN(ms)) throw new UserError("cvUpdatedAt must be the CV's updatedAt time from list_cvs.");
+  const cvUpdatedAt = normalizeCvUpdatedAt(input.cvUpdatedAt);
+  if (!cvUpdatedAt) throw new UserError("cvUpdatedAt must be the CV's updatedAt time from list_cvs.");
   if (input.url !== undefined && (typeof input.url !== 'string' || !input.url.trim())) throw new UserError('url must be the link get_cv_print_link returned.');
-  return { cvUpdatedAt: new Date(ms).toISOString(), url: input.url === undefined ? null : input.url };
+  return { cvUpdatedAt, url: input.url === undefined ? null : input.url };
 }
 
 function scrub(message, ...secrets) {
@@ -315,7 +320,7 @@ export async function generatePdf({ home, profileId, input, agentBrowserVersion,
   const paths = generatedPdfPaths(home, profile.cvId);
   if (!paths) throw new UserError(`The CV id of search profile ${profileId} cannot be used as a file name, so cv-apply cannot generate its PDF; use pdf own ${profileId} <path>.`);
   const cached = readGeneratedPdf(home, profile.cvId);
-  if (cached && cached.generated.cvUpdatedAt === cvUpdatedAt) {
+  if (cached && normalizeCvUpdatedAt(cached.generated.cvUpdatedAt) === cvUpdatedAt) {
     const sample = findSampleContentInPdf(readFileSync(paths.pdf));
     if (sample.length > 0) {
       throw new UserError(sampleContentReason(sample, `run pdf generate ${profileId} again with the CV's new updatedAt from list_cvs`));

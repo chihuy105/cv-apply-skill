@@ -199,7 +199,7 @@ const USAGE = `Usage: cv-apply <command>
   inbox upload on [--accept-upload] / inbox upload off
   inbox remote-send on [--accept-risk] / inbox remote-send off
   inbox tools-missing
-  inbox push plan [jobId...] [--prepare]  (fresh list_cvs account on stdin)
+  inbox push plan [jobId...] [--prepare]  (fresh list_cvs account and cvs on stdin)
   inbox push record <jobId>               ({account, result, materialHash?, unstoreableForRemote?} on stdin)
   inbox pull                              ({account, pages} or single list_inbox_jobs result on stdin)
   inbox verify <jobId>                    ({listCvs, detail} on stdin)

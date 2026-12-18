@@ -3,7 +3,7 @@ import { createDuplicateIndex } from './dedupe.mjs';
 import { readDescriptionText } from './descriptions.mjs';
 import { canonicalTagKey, extractJobTags, isRoleTag, normalizeTag } from './job-tags.mjs';
 import { readLocalCv } from './local-cv.mjs';
-import { readGeneratedPdf, readOwnPdf } from './pdf.mjs';
+import { normalizeCvUpdatedAt, readGeneratedPdf, readOwnPdf } from './pdf.mjs';
 import { MAX_EXPERIENCE_YEARS, isLocalCvId, seniorityFromYears } from './settings.mjs';
 import { UserError, readDocument, withLock, writeDocument } from './store.mjs';
 import { unconfirmedCountryReason } from './board-presets.mjs';
@@ -244,16 +244,30 @@ function roundPercent(matched, total) {
   return Math.round((matched / total) * 10000) / 100;
 }
 
-function formatFitSummaryText({ metCount, totalCount, missingReqs, unclearCount }) {
-  if (totalCount === 0) return 'no requirements extracted';
-  let text = `fits ${metCount} of ${totalCount}`;
+function truncateFitLabel(label, max = 100) {
+  const clean = String(label ?? '').trim();
+  return clean.length <= max ? clean : `${clean.slice(0, max - 3)}...`;
+}
+
+function topFitLabels(items) {
+  return [...items.filter((r) => r?.mandatory), ...items.filter((r) => !r?.mandatory)]
+    .slice(0, 3)
+    .map((r) => truncateFitLabel(r.label));
+}
+
+export function formatFitSummaryText(requirements) {
+  if (!Array.isArray(requirements) || requirements.length === 0) return 'no requirements extracted';
+  const metCount = requirements.filter((r) => r?.status === 'met').length;
+  const missingReqs = requirements.filter((r) => r?.status === 'missing');
+  const unclearReqs = requirements.filter((r) => r?.status === 'unclear');
+  let text = `fits ${metCount} of ${requirements.length}`;
   if (missingReqs.length > 0) {
-    const ordered = [...missingReqs.filter((r) => r.mandatory), ...missingReqs.filter((r) => !r.mandatory)].map((r) => r.label);
-    const shown = ordered.slice(0, 3).join(', ');
-    text += `, missing ${shown}${missingReqs.length > 3 ? ` +${missingReqs.length - 3} more` : ''}`;
+    text += `, missing ${topFitLabels(missingReqs).join(', ')}${missingReqs.length > 3 ? ` +${missingReqs.length - 3} more` : ''}`;
   }
-  if (unclearCount > 0) {
-    text += ` (${unclearCount} unclear)`;
+  if (unclearReqs.length === 1) {
+    text += `. Please check 1 more yourself, because your CV does not clearly show it: ${topFitLabels(unclearReqs)[0]}`;
+  } else if (unclearReqs.length > 1) {
+    text += `. Please check ${unclearReqs.length} more yourself, because your CV does not clearly show them: ${topFitLabels(unclearReqs).join('; ')}${unclearReqs.length > 3 ? ` +${unclearReqs.length - 3} more` : ''}`;
   }
   return text;
 }
@@ -460,12 +474,7 @@ export function matchCvTags(input) {
   const missing = missingReqs.map((r) => r.label);
   const unclear = evaluatedReqs.filter((r) => r.status === 'unclear').map((r) => r.label);
   const fitSummary = {
-    summary: formatFitSummaryText({
-      metCount: met.length,
-      totalCount: evaluatedReqs.length,
-      missingReqs,
-      unclearCount: unclear.length,
-    }),
+    summary: formatFitSummaryText(evaluatedReqs),
     metCount: met.length,
     totalCount: evaluatedReqs.length,
     missingCount: missing.length,
@@ -611,7 +620,13 @@ function profileTagSource(profile) {
   return 'search-keywords';
 }
 
-export function cvRevisionOf(home, candidate, profile) {
+function sameCvUpdatedAt(a, b) {
+  const na = normalizeCvUpdatedAt(a);
+  const nb = normalizeCvUpdatedAt(b);
+  return (na ?? a) === (nb ?? b);
+}
+
+export function cvRevisionOf(home, candidate, profile, { includeAutoPdf = true } = {}) {
   const cvId = candidate?.cvId ?? profile?.cvId ?? '';
   const explicitRev = trimmedNonEmpty(candidate?.cvRevision)
     ?? trimmedNonEmpty(candidate?.cvUpdatedAt)
@@ -622,6 +637,9 @@ export function cvRevisionOf(home, candidate, profile) {
     return local ? `local:${local.sha256}` : 'local:missing';
   }
   if (profile) {
+    if (!includeAutoPdf && profile.pdf?.autoGenerate === true) {
+      return explicitRev ? `remote:${explicitRev}` : 'remote:unversioned';
+    }
     let pdfPart = 'pdf:none';
     let generatedUpdatedAt = null;
     if (profile.pdf?.autoGenerate === true) {
@@ -636,7 +654,7 @@ export function cvRevisionOf(home, candidate, profile) {
       const own = home ? readOwnPdf(home, profile) : null;
       pdfPart = own?.ok ? `own:${own.sha256}` : `own:${own?.code ?? 'missing'}`;
     }
-    if (explicitRev && (!generatedUpdatedAt || explicitRev !== generatedUpdatedAt)) {
+    if (explicitRev && (!generatedUpdatedAt || !sameCvUpdatedAt(explicitRev, generatedUpdatedAt))) {
       return `remote:${explicitRev}|${pdfPart}`;
     }
     return pdfPart;
@@ -649,7 +667,7 @@ export function cvRevisionOf(home, candidate, profile) {
   return 'remote:unversioned';
 }
 
-function profileCandidateSignatures(home, profilesDoc) {
+function profileCandidateSignatures(home, profilesDoc, { includeAutoPdf = true } = {}) {
   const profiles = Array.isArray(profilesDoc?.profiles) ? profilesDoc.profiles : [];
   return [...profiles]
     .sort((a, b) => String(a?.id ?? '').localeCompare(String(b?.id ?? '')) || String(a?.cvId ?? '').localeCompare(String(b?.cvId ?? '')))
@@ -658,7 +676,7 @@ function profileCandidateSignatures(home, profilesDoc) {
       cvId: profile.cvId,
       tags: canonicalTagKeys(profileTags(profile)),
       tagSource: profileTagSource(profile),
-      cvRevision: cvRevisionOf(home, null, profile),
+      cvRevision: cvRevisionOf(home, null, profile, { includeAutoPdf }),
       yearsOfExperience: profile.yearsOfExperience ?? null,
     }));
 }
@@ -667,6 +685,13 @@ export function profilesFingerprint(home, profilesDoc) {
   return sha256Text(JSON.stringify({
     rulesVersion: CV_MATCH_RULES_VERSION,
     profiles: profileCandidateSignatures(home, profilesDoc),
+  }));
+}
+
+export function profilesMatchFingerprint(home, profilesDoc) {
+  return sha256Text(JSON.stringify({
+    rulesVersion: CV_MATCH_RULES_VERSION,
+    profiles: profileCandidateSignatures(home, profilesDoc, { includeAutoPdf: false }),
   }));
 }
 
@@ -857,6 +882,7 @@ function evaluateDecision(home, input, job, { profilesDoc = null } = {}) {
   const rawProfiles = Array.isArray(resolvedProfilesDoc?.profiles) ? resolvedProfilesDoc.profiles : [];
   const localProfiles = profileCandidateSignatures(home, resolvedProfilesDoc);
   const pFingerprint = profilesFingerprint(home, resolvedProfilesDoc);
+  const pMatchFingerprint = profilesMatchFingerprint(home, resolvedProfilesDoc);
 
   const descText = job && home ? readDescriptionText(home, job) : null;
   const descRanked = descText !== null ? extractJobTags({ title: job?.title ?? '', description: descText }) : null;
@@ -1022,6 +1048,7 @@ function evaluateDecision(home, input, job, { profilesDoc = null } = {}) {
     rulesVersion: CV_MATCH_RULES_VERSION,
     fingerprint,
     profilesFingerprint: pFingerprint,
+    profilesMatchFingerprint: pMatchFingerprint,
     matchedTags: best ? best.matchedTags : [],
     matchedSkills: best ? best.matchedSkills : [],
     matchedRoles: best ? best.matchedRoles : [],
@@ -1103,6 +1130,7 @@ function cvDecisionRecord(result, job, now) {
     rulesVersion: CV_MATCH_RULES_VERSION,
     fingerprint: result.fingerprint,
     profilesFingerprint: result.profilesFingerprint,
+    profilesMatchFingerprint: result.profilesMatchFingerprint,
     jobTitle: job?.title ?? null,
     descriptionSha256: job?.descriptionSha256 ?? null,
     decidedAt: now,
@@ -1114,6 +1142,7 @@ export function buildCvDecisionRecord(home, profilesDoc, job, overrides = {}, no
   const rawProfiles = Array.isArray(resolvedProfilesDoc?.profiles) ? resolvedProfilesDoc.profiles : [];
   const localProfiles = profileCandidateSignatures(home, resolvedProfilesDoc);
   const pFingerprint = profilesFingerprint(home, resolvedProfilesDoc);
+  const pMatchFingerprint = profilesMatchFingerprint(home, resolvedProfilesDoc);
   const jobTags = Array.isArray(overrides.jobTags) ? overrides.jobTags : [];
   const jobTagSource = overrides.jobTagSource ?? 'job-description';
   const mustHaveTags = Array.isArray(overrides.mustHaveTags) ? overrides.mustHaveTags : [];
@@ -1225,6 +1254,7 @@ export function buildCvDecisionRecord(home, profilesDoc, job, overrides = {}, no
     rulesVersion: CV_MATCH_RULES_VERSION,
     fingerprint,
     profilesFingerprint: pFingerprint,
+    profilesMatchFingerprint: pMatchFingerprint,
     jobTitle: job?.title ?? null,
     descriptionSha256: job?.descriptionSha256 ?? null,
     decidedAt: overrides.decidedAt ?? now,
@@ -1347,12 +1377,39 @@ export function resolveCvDecision(home, profilesDoc, job, { now = new Date().toI
     return { decision: null, fresh: false, recomputed: false, staleReason: 'stale' };
   }
 
+  const canKeepSaved = !jobChanged
+    && Boolean(currentCvDecision(job))
+    && stale.candidateSource === 'input'
+    && stale.action === 'use'
+    && typeof stale.profilesMatchFingerprint === 'string'
+    && stale.profilesMatchFingerprint === result.profilesMatchFingerprint
+    && !(result.action === 'use' && result.cvId === stale.cvId)
+    && isGeneratedPdfNotNewer(home, stale.cvId, stale.decidedAt);
+
+  if (canKeepSaved) {
+    return {
+      decision: { ...stale, profilesFingerprint: result.profilesFingerprint },
+      fresh: true,
+      recomputed: true,
+      staleReason: 'pdf-changed',
+    };
+  }
+
   return {
     decision: cvDecisionRecord(result, job, now),
     fresh: true,
     recomputed: true,
     staleReason: jobChanged ? 'job-changed' : 'stale',
   };
+}
+
+function isGeneratedPdfNotNewer(home, cvId, decidedAt) {
+  const gen = home && cvId ? readGeneratedPdf(home, cvId) : null;
+  if (!gen) return true;
+  const pdfTime = normalizeCvUpdatedAt(gen.generated.cvUpdatedAt);
+  const decidedTime = normalizeCvUpdatedAt(decidedAt);
+  if (!pdfTime || !decidedTime) return false;
+  return Date.parse(pdfTime) <= Date.parse(decidedTime);
 }
 
 export function recomputeCvDecision(home, jobId, { now = new Date().toISOString() } = {}) {
@@ -1477,6 +1534,7 @@ export function recheckTailoredCopy(job, profile, optionsOrNow = new Date().toIS
   const rawProfiles = Array.isArray(profilesDoc?.profiles) ? profilesDoc.profiles : [];
   const localProfiles = profileCandidateSignatures(home, profilesDoc);
   const pFingerprint = profilesFingerprint(home, profilesDoc);
+  const pMatchFingerprint = profilesMatchFingerprint(home, profilesDoc);
   const fingerprint = cvDecisionFingerprint({
     jobTitle: job?.title ?? null,
     descriptionSha256: job?.descriptionSha256 ?? null,
@@ -1521,6 +1579,7 @@ export function recheckTailoredCopy(job, profile, optionsOrNow = new Date().toIS
       unverifiedExternalCandidate: false,
       fingerprint,
       profilesFingerprint: pFingerprint,
+      profilesMatchFingerprint: pMatchFingerprint,
       ...(countryRuleUnconfirmed ? { countryRuleUnconfirmed: true } : {}),
       ...score,
     },

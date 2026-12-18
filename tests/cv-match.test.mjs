@@ -15,9 +15,11 @@ import {
   buildCvDecisionRecord,
   currentCvDecision,
   decideCvForJob,
+  formatFitSummaryText,
   matchCvTags,
   normalizeTag,
   profileTags,
+  profilesMatchFingerprint,
   resolveCvDecision,
   unattendedMatchIssue,
 } from '../scripts/lib/cv-match.mjs';
@@ -26,7 +28,7 @@ import { readJobTags } from '../scripts/lib/job-tags.mjs';
 import { addLocalCv, readLocalCv } from '../scripts/lib/local-cv.mjs';
 import { mergeJobs } from '../scripts/lib/jobs.mjs';
 import { readOwnPdf } from '../scripts/lib/pdf.mjs';
-import { enableApply, setApplicant, upsertProfile, useOwnPdf } from '../scripts/lib/settings.mjs';
+import { enableApply, setApplicant, upsertProfile, useAutoPdf, useOwnPdf } from '../scripts/lib/settings.mjs';
 import { UserError, initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
 
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
@@ -579,6 +581,7 @@ test('cv decide saves its result on the saved job', (t) => {
     rulesVersion: CV_MATCH_RULES_VERSION,
     fingerprint: savedUse.fingerprint,
     profilesFingerprint: savedUse.profilesFingerprint,
+    profilesMatchFingerprint: savedUse.profilesMatchFingerprint,
     jobTitle: 'Senior Go Engineer',
     descriptionSha256: null,
     decidedAt: NOW,
@@ -631,6 +634,7 @@ test('cv decide saves its result on the saved job', (t) => {
     rulesVersion: CV_MATCH_RULES_VERSION,
     fingerprint: savedVariant.fingerprint,
     profilesFingerprint: savedVariant.profilesFingerprint,
+    profilesMatchFingerprint: savedVariant.profilesMatchFingerprint,
     jobTitle: 'Senior Go Engineer',
     descriptionSha256: null,
     decidedAt: NOW,
@@ -673,6 +677,7 @@ test('cv decide saves its result on the saved job', (t) => {
     rulesVersion: CV_MATCH_RULES_VERSION,
     fingerprint: savedNoCandidates.fingerprint,
     profilesFingerprint: savedNoCandidates.profilesFingerprint,
+    profilesMatchFingerprint: savedNoCandidates.profilesMatchFingerprint,
     jobTitle: 'Senior Go Engineer',
     descriptionSha256: null,
     decidedAt: NOW,
@@ -1112,7 +1117,7 @@ test('matchCvTags builds structured fitSummary headlines, counts, jobExcerpt, an
     unverifiedRequirements: ['Active US security clearance required'],
     tagSource: 'search-keywords',
   });
-  assert.equal(kw.fitSummary.summary, 'fits 3 of 5, missing Kotlin (1 unclear)');
+  assert.equal(kw.fitSummary.summary, 'fits 3 of 5, missing Kotlin. Please check 1 more yourself, because your CV does not clearly show it: Active US security clearance required');
   const kwGo = kw.fitSummary.requirements.find((r) => r.id === 'skill:go');
   assert.equal(kwGo.evidence.cvSource, 'search-keywords');
   assert.match(kwGo.evidence.cvEvidence, /Search keyword only \(unverified\)/);
@@ -1123,7 +1128,7 @@ test('matchCvTags builds structured fitSummary headlines, counts, jobExcerpt, an
     jobTags: ['Go', 'Python', 'Kotlin'],
     unverifiedRequirements: ['Fluent in German required'],
   });
-  assert.equal(four.fitSummary.summary, 'fits 2 of 4, missing Kotlin (1 unclear)');
+  assert.equal(four.fitSummary.summary, 'fits 2 of 4, missing Kotlin. Please check 1 more yourself, because your CV does not clearly show it: Fluent in German required');
 });
 
 test('general experience years evaluate met, missing, and unclear and invalidate on profile.yearsOfExperience change', (t) => {
@@ -1474,5 +1479,125 @@ test('Vietnamese job ad decideCvForJob end-to-end produces fitSummary and needsR
   assert.ok(res.fitSummary.met.includes('3+ years experience'));
   assert.ok(res.fitSummary.unclear.includes('3+ years of flutter'));
   assert.ok(res.fitSummary.unclear.some((item) => /tiếng Anh/i.test(item)));
-  assert.match(res.fitSummary.summary, /^fits \d+ of \d+ \(2 unclear\)$/);
+  assert.match(res.fitSummary.summary, /^fits \d+ of \d+\. Please check 2 more yourself, because your CV does not clearly show them: .+; .+$/);
+});
+
+test('generating a PDF keeps an input-candidate decision on a tagless profile unless CV, profile, or job changed', (t) => {
+  const home = makeHome(t);
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'backend',
+      name: 'Backend',
+      description: 'Backend roles',
+      cvId: 'cv-backend',
+      cvTitle: 'Backend CV',
+      search: { keywords: ['Java'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+    useAutoPdf(doc, 'backend');
+  });
+  setupJob(home, 'greenhouse:7010', {
+    title: 'Backend Engineer',
+    profileId: 'backend',
+    description: 'Requirements\n- Python\n- PostgreSQL\n- AWS',
+  });
+
+  const decided = decideCvForJob(home, {
+    candidates: [{
+      cvId: 'cv-backend',
+      profileId: 'backend',
+      cvUpdatedAt: '2026-12-08 09:00:00',
+      tags: ['Backend', 'Python', 'PostgreSQL', 'AWS'],
+    }],
+  }, { jobId: 'greenhouse:7010', now: NOW });
+  assert.equal(decided.action, 'use');
+  assert.equal(decided.cvId, 'cv-backend');
+  const originalMatchFp = profilesMatchFingerprint(home, readDocument(home, 'profiles'));
+  assert.equal(readDocument(home, 'jobs').jobs['greenhouse:7010'].cvDecision.profilesMatchFingerprint, originalMatchFp);
+
+  // Write generated PDF with cvUpdatedAt <= decidedAt -> saved decision survives with refreshed profilesFingerprint
+  writeGeneratedPdfFixture(home, 'cv-backend', { cvUpdatedAt: '2026-12-08T09:00:00.000Z', marker: 'Backend' });
+  const profilesAfterPdf = readDocument(home, 'profiles');
+  assert.equal(profilesMatchFingerprint(home, profilesAfterPdf), originalMatchFp);
+  const jobAfterPdf = readDocument(home, 'jobs').jobs['greenhouse:7010'];
+  const kept = resolveCvDecision(home, profilesAfterPdf, jobAfterPdf, { now: '2026-12-08T10:05:00.000Z' });
+  assert.equal(kept.fresh, true);
+  assert.equal(kept.recomputed, true);
+  assert.equal(kept.staleReason, 'pdf-changed');
+  assert.equal(kept.decision.action, 'use');
+  assert.equal(kept.decision.cvId, 'cv-backend');
+  assert.equal(kept.decision.overlapPercent, 100);
+  assert.notEqual(kept.decision.profilesFingerprint, jobAfterPdf.cvDecision.profilesFingerprint);
+
+  // PDF updated later than decidedAt -> saved decision is NOT kept
+  writeGeneratedPdfFixture(home, 'cv-backend', { cvUpdatedAt: '2026-12-08T10:01:00.000Z', marker: 'Backend v2' });
+  const newerPdf = resolveCvDecision(home, readDocument(home, 'profiles'), readDocument(home, 'jobs').jobs['greenhouse:7010'], { now: '2026-12-08T10:05:00.000Z' });
+  assert.notEqual(newerPdf.staleReason, 'pdf-changed');
+  assert.notEqual(newerPdf.decision?.action, 'use');
+
+  // Reset PDF to earlier time and re-save decision, then change profile yearsOfExperience -> NOT kept
+  writeGeneratedPdfFixture(home, 'cv-backend', { cvUpdatedAt: '2026-12-08T09:00:00.000Z', marker: 'Backend' });
+  decideCvForJob(home, {
+    candidates: [{ cvId: 'cv-backend', profileId: 'backend', cvUpdatedAt: '2026-12-08 09:00:00', tags: ['Backend', 'Python', 'PostgreSQL', 'AWS'] }],
+  }, { jobId: 'greenhouse:7010', now: NOW });
+  updateDocument(home, 'profiles', (doc) => { doc.profiles[0].yearsOfExperience = 5; });
+  const yearsChanged = resolveCvDecision(home, readDocument(home, 'profiles'), readDocument(home, 'jobs').jobs['greenhouse:7010'], { now: '2026-12-08T10:05:00.000Z' });
+  assert.notEqual(yearsChanged.staleReason, 'pdf-changed');
+
+  // Change profile tags -> NOT kept
+  updateDocument(home, 'profiles', (doc) => { doc.profiles[0].tags = ['Go']; });
+  const tagsChanged = resolveCvDecision(home, readDocument(home, 'profiles'), readDocument(home, 'jobs').jobs['greenhouse:7010'], { now: '2026-12-08T10:05:00.000Z' });
+  assert.notEqual(tagsChanged.staleReason, 'pdf-changed');
+
+  // Decision with zoneless cvUpdatedAt equal to PDF ISO time is not unverifiedExternalCandidate
+  updateDocument(home, 'profiles', (doc) => { doc.profiles[0].tags = ['Backend', 'Python', 'PostgreSQL', 'AWS']; });
+  const zonelessVerified = decideCvForJob(home, {
+    candidates: [{
+      cvId: 'cv-backend',
+      profileId: 'backend',
+      cvUpdatedAt: '2026-12-08 09:00:00',
+      tags: ['Backend', 'Python', 'PostgreSQL', 'AWS'],
+    }],
+  }, { jobId: 'greenhouse:7010', now: NOW });
+  assert.equal(zonelessVerified.unverifiedExternalCandidate, false);
+
+  // Change job title -> NOT kept (job-changed)
+  const jobWithChangedTitle = { ...readDocument(home, 'jobs').jobs['greenhouse:7010'], title: 'Staff Java Engineer' };
+  const titleChanged = resolveCvDecision(home, readDocument(home, 'profiles'), jobWithChangedTitle, { now: '2026-12-08T10:05:00.000Z' });
+  assert.equal(titleChanged.fresh, false);
+  assert.equal(titleChanged.staleReason, 'job-changed');
+});
+
+test('formatFitSummaryText handles multiple unclear items, mandatory priority, 100-char label cuts, and stays under 2000 chars', () => {
+  assert.equal(formatFitSummaryText([]), 'no requirements extracted');
+
+  const multiUnclear = formatFitSummaryText([
+    { status: 'met', label: 'Python', mandatory: true },
+    { status: 'unclear', label: 'Optional nice to have', mandatory: false },
+    { status: 'unclear', label: 'Must have clearance', mandatory: true },
+    { status: 'unclear', label: '3+ years of Go', mandatory: true },
+    { status: 'unclear', label: 'Must speak Japanese', mandatory: true },
+  ]);
+  assert.equal(
+    multiUnclear,
+    'fits 1 of 5. Please check 4 more yourself, because your CV does not clearly show them: Must have clearance; 3+ years of Go; Must speak Japanese +1 more',
+  );
+
+  const longMissing = 'M'.repeat(120);
+  const longUnclear = 'U'.repeat(120);
+  const cut = formatFitSummaryText([
+    { status: 'missing', label: longMissing, mandatory: true },
+    { status: 'unclear', label: longUnclear, mandatory: true },
+  ]);
+  assert.equal(
+    cut,
+    `fits 0 of 2, missing ${'M'.repeat(97)}.... Please check 1 more yourself, because your CV does not clearly show it: ${'U'.repeat(97)}...`,
+  );
+
+  const worst = [
+    ...Array.from({ length: 20 }, (_, i) => ({ status: 'missing', label: `Missing-${i}-${'x'.repeat(250)}`, mandatory: i < 5 })),
+    ...Array.from({ length: 20 }, (_, i) => ({ status: 'unclear', label: `Unclear-${i}-${'y'.repeat(250)}`, mandatory: i < 5 })),
+  ];
+  const worstText = formatFitSummaryText(worst);
+  assert.ok(worstText.length < 2000, `expected < 2000, got ${worstText.length}`);
+  assert.match(worstText, /fits 0 of 40, missing .+\.\.\. \+17 more\. Please check 20 more yourself, because your CV does not clearly show them: .+\.\.\. \+17 more$/);
 });
