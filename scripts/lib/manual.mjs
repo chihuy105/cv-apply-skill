@@ -2,7 +2,7 @@ import { UserError, readDocument, updateDocument } from './store.mjs';
 import { WORK_TYPES, findBoard, normalizeCompanyName } from './settings.mjs';
 import { createDuplicateIndex, duplicateKey, normalizeText } from './dedupe.mjs';
 import { appliedJobIds, jobKey, mergeJobs } from './jobs.mjs';
-import { BOARD_SOURCES, hashId, identifyJobUrl } from './sources.mjs';
+import { BOARD_SOURCES, detectManualSite, hashId, identifyJobUrl, jobSiteOf } from './sources.mjs';
 import { MAX_DESCRIPTION, acceptsBoardDescription, cleanDescription, pruneDescriptions, writeJobDescription } from './descriptions.mjs';
 import { readLinkDescription } from './link-description.mjs';
 
@@ -46,6 +46,13 @@ export function parseManualJob(input) {
   };
   const card = { id: identity.sourceId, source: identity.source, url: identity.url, title, company, location, workType, postedAt: null, easyApply: null, origin: 'manual' };
   if (identity.board !== undefined) card.board = identity.board;
+  if (identity.source === 'manual' && identity.url) {
+    const detected = detectManualSite(identity.url);
+    if (detected) {
+      card.site = detected.site;
+      card.siteLabel = detected.siteLabel;
+    }
+  }
   return { card, description };
 }
 
@@ -59,6 +66,13 @@ export function addManualJob(home, input, { now = new Date().toISOString(), fetc
     if (result.outcome === 'blocked') return { id: result.id, outcome: 'blocked', duplicateOf: null, job: null };
     const duplicateOf = result.outcome === 'repost' ? result.repostOf : null;
     const job = doc.jobs[duplicateOf ?? result.id];
+    if (job.source === 'manual' && !job.site && job.url) {
+      const detected = detectManualSite(job.url);
+      if (detected) {
+        job.site = detected.site;
+        job.siteLabel = detected.siteLabel;
+      }
+    }
     if (description !== null && !job.descriptionFile) {
       writeJobDescription(home, job, description, { source: 'pasted', now });
       pruneDescriptions(home, doc, { now, appliedIds });
@@ -66,7 +80,16 @@ export function addManualJob(home, input, { now = new Date().toISOString(), fetc
       writeJobDescription(home, job, fetched.text, { source: 'board-api', now });
       pruneDescriptions(home, doc, { now, appliedIds });
     }
-    const output = { id: result.id, outcome: OUTCOMES[result.outcome], duplicateOf, job: { ...job } };
+    const siteInfo = jobSiteOf(job);
+    const output = {
+      id: result.id,
+      outcome: OUTCOMES[result.outcome],
+      duplicateOf,
+      site: siteInfo.site,
+      siteLabel: siteInfo.siteLabel,
+      hasDescription: Boolean(job.descriptionFile),
+      job: { ...job },
+    };
     if (fetched && typeof fetched.note === 'string') output.descriptionNote = fetched.note;
     return output;
   });
