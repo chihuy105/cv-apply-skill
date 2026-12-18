@@ -304,6 +304,7 @@ function questionFields(resolved, applicant) {
         questionId: question.questionId,
         label: question.label,
         kind: question.kind,
+        controlKind: question.controlKind ?? question.kind,
         required: question.required,
         value: question.answer.value,
         origin: aiDraft ? 'ai-draft' : question.answer.origin ?? 'question-bank',
@@ -370,6 +371,14 @@ function questionFields(resolved, applicant) {
         questionId: question.questionId,
         label: question.label,
         required: true,
+        reason: question.answer.reason,
+      });
+    } else if (question.kind === 'number' && (question.answer.reason === 'salary-single-amount-required' || question.answer.reason === 'number-value-required')) {
+      missing.push({
+        fieldKey: question.fieldKey,
+        questionId: question.questionId,
+        label: question.label,
+        required: false,
         reason: question.answer.reason,
       });
     }
@@ -941,6 +950,7 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
     const unsafeDrafts = aiDrafts.filter((field) => field.draftable !== true || field.scope !== 'never' || (field.givenFor !== job.id && !verifiedIds.has(field.givenFor)) || mentionsSensitive(field.description ?? ''));
     const draftLabels = (list) => list.map((field) => field.label).join(', ').slice(0, 300);
     const declined = (Array.isArray(formBundle.fields) ? formBundle.fields : []).filter((field) => field.origin === 'eeo-decline');
+    const incompatibleNumber = (Array.isArray(formBundle.missing) ? formBundle.missing : []).filter((item) => !item.required && (item.reason === 'salary-single-amount-required' || item.reason === 'number-value-required'));
     const remoteSend = isInboxRemote ? inboxSettings(config).remoteSend : null;
     if (!isInboxRemote && !apply.unattended) {
       unattendedReason = 'Unattended sending is off; the user turns it on with apply unattended on --accept-risk.';
@@ -965,6 +975,8 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
       unattendedReason = `The form has questions cv-apply can only see on screen (${unknownBlocks.map((entry) => entry?.label || 'unnamed').join(', ').slice(0, 300)}); apply to this job with the user.`;
     } else if (declined.length > 0) {
       unattendedReason = `${declined.length === 1 ? 'A required diversity (EEO) question on this form has' : `${declined.length} required diversity (EEO) questions on this form have`} no saved answer (${draftLabels(declined)}); cv-apply picks the form's decline option only when the user sends, so save the user's own answers, such as "I don't wish to answer" for every job, or apply to this job with the user.`;
+    } else if (incompatibleNumber.length > 0) {
+      unattendedReason = `${incompatibleNumber.length === 1 ? 'An optional number-only question on this form has' : `${incompatibleNumber.length} optional number-only questions on this form have`} a saved answer that does not fit one number (${incompatibleNumber.map((item) => item.label).join(', ').slice(0, 300)}); ask the user for one number or apply to this job with the user.`;
     } else if (allowSameCompany) {
       unattendedReason = 'Applying to the same company again within 30 days needs the user\'s send; prepare it without --unattended.';
     } else if (cvAutoIssue) {

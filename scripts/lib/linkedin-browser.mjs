@@ -2,7 +2,7 @@ import { chmodSync, existsSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { BrowserError, createAgentBrowserCall, readString } from './discover.mjs';
 import { checkedPdfBytes, stagePdf } from './form-browser.mjs';
-import { FormStop } from './form-page.mjs';
+import { FormStop, NUMBER_FILL_REFUSAL } from './form-page.mjs';
 import { LINKEDIN_HOST, LINKEDIN_READ_SCRIPT, SUBMIT_TEXT, UPLOAD_HOOK_SCRIPT, UPLOAD_SELECTOR, linkedinGuardScript, linkedinGuardVerdict, parseLinkedInRead, refSelector } from './linkedin-apply.mjs';
 import { REVIEW_REGIONS, captureReviewShots, captureStopShot, reviewScrollScript } from './review-shots.mjs';
 import { classifyLinkedInPage, hasSessionCookie } from './linkedin-guard.mjs';
@@ -34,7 +34,7 @@ export function createLinkedInBrowser({ bin = 'agent-browser', home, page, pdf =
       throw new FormStop('error', 'cv-apply could not inspect the target element on LinkedIn.');
     }
     const verdict = linkedinGuardVerdict(info, action, expected);
-    if (verdict !== null) throw new FormStop('refused', verdict);
+    if (verdict !== null) throw new FormStop('refused', verdict, verdict === NUMBER_FILL_REFUSAL ? { numberInput: true } : {});
   }
 
   const api = {

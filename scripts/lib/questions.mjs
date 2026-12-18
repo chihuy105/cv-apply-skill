@@ -84,7 +84,9 @@ export function normalizePlainSalaryDecimal(raw) {
   const intPart = rawInt.replace(/^0+/, '') || '0';
   const fracPart = rawFrac.replace(/0+$/, '');
   if (intPart === String(MAX_NUMBER_ANSWER) && fracPart.length > 0) return null;
-  return { number: num, canonical: fracPart ? `${intPart}.${fracPart}` : intPart };
+  const canonical = fracPart ? `${intPart}.${fracPart}` : intPart;
+  if (String(num) !== canonical) return null;
+  return { number: num, canonical };
 }
 
 export function parseCanonicalSalaryRange(raw) {
@@ -434,9 +436,9 @@ export function checkValue(value, kind, options, { search = false } = {}) {
     return text;
   }
   if (kind === 'number') {
-    const number = typeof value === 'string' && /^\d+(?:\.\d+)?$/.test(value.trim()) ? Number(value.trim()) : value;
-    if (typeof number !== 'number' || !Number.isFinite(number) || number < 0 || number > MAX_NUMBER_ANSWER) throw new UserError('value must be a number of 0 or more for this question.');
-    return number;
+    const parsed = normalizePlainSalaryDecimal(value);
+    if (parsed === null) throw new UserError('value must be a number of 0 or more for this question.');
+    return parsed.number;
   }
   if (kind === 'yes-no' || kind === 'single-choice') {
     if (typeof value !== 'string' || !options.includes(value)) throw new UserError(choiceRefusal(value, options, search));
@@ -547,8 +549,22 @@ function optionsStillMatch(answer, field, kind) {
   return true;
 }
 
+function valueFitsNumberInput(value) {
+  if (typeof value === 'number') return salaryValueFitsField(value, { label: '' }, { kind: 'number' });
+  return typeof value === 'string' && /^\d+(?:\.\d+)?$/.test(value) && salaryValueFitsField(value, { label: '' }, { kind: 'number' });
+}
+
+const INCOMPATIBLE_REFUSALS = new Set(['salary-single-amount-required', 'number-value-required', 'kind-changed']);
+
 function refusal(answer, { field, classified, jobId, verifiedIds = new Set([jobId]), region, currency }) {
-  if (answer.kind !== classified.kind) return 'kind-changed';
+  if (classified.kind === 'number') {
+    if (answer.kind !== 'number' && answer.kind !== 'text') return 'kind-changed';
+    if (!valueFitsNumberInput(answer.value)) return classified.category === 'salary' ? 'salary-single-amount-required' : 'number-value-required';
+  } else if (answer.kind !== classified.kind) {
+    if (!(answer.kind === 'number' && classified.kind === 'text' && field.multiline !== true && valueFitsNumberInput(answer.value))) {
+      return 'kind-changed';
+    }
+  }
   if (!classified.scopes.includes(answer.scope)) return 'scope-changed';
   if (!optionsStillMatch(answer, field, classified.kind)) return 'options-changed';
   if (answer.jobId === jobId || verifiedIds.has(answer.jobId) || answer.scope === 'global') return null;
@@ -635,9 +651,26 @@ function isSingleAmountSalaryLabel(label) {
   return SINGLE_AMOUNT_SALARY_PHRASES.some((phrase) => padded.includes(` ${phrase} `));
 }
 
-function salaryValueFitsField(value, field, classified) {
+export function salaryValueFitsField(value, field, classified) {
   if (normalizePlainSalaryDecimal(typeof value === 'string' ? value.replace(INVISIBLE, '') : value) !== null) return true;
-  return classified.kind !== 'number' && !isSingleAmountSalaryLabel(field.label);
+  return classified.kind !== 'number' && !isSingleAmountSalaryLabel(field?.label);
+}
+
+function incompatibleStandardNumberReason({ standard = [], field, classified }) {
+  if (classified.kind !== 'number' || field.multiline === true || String(field.description ?? '').trim() !== '' || field.block === 'eeoc') return null;
+  const words = labelWords(field.label);
+  if (words.some((word) => NEGATION_WORDS.has(word))) return null;
+  if (classified.category === 'salary') {
+    const currency = currencyKey(field.label);
+    if (currency !== null && expectedPay(words) && standardEntry(standard, 'salary', null, currency)) {
+      return 'salary-single-amount-required';
+    }
+  } else if (classified.category === 'notice') {
+    if (words.includes('notice') && onlyWords(words, NOTICE_WORDS) && standardEntry(standard, 'notice')) {
+      return 'number-value-required';
+    }
+  }
+  return null;
 }
 
 function willingToRelocate(words) {
@@ -715,6 +748,7 @@ export function resolveField({ bank, field, job, jobs = {}, standard = [], appli
     description: field.description ?? '',
     required: field.required === true,
     kind: classified.kind,
+    controlKind: field.kind,
     unit: classified.unit,
     multiline: field.multiline === true,
     options: field.search === true ? [] : field.options,
@@ -729,18 +763,33 @@ export function resolveField({ bank, field, job, jobs = {}, standard = [], appli
   const ask = (reason) => ({ ...question, answer: classified.draftable ? { state: 'ask', reason, draftCandidates: draftCandidates({ bank, field, jobId: job.id, verifiedIds: ids, jobs }) } : { state: 'ask', reason } });
   const fallback = (reason) => {
     const matched = matchStandard({ standard, applicant, field, classified, job });
-    return matched ? { ...question, answer: matched } : ask(reason);
+    if (matched) return { ...question, answer: matched };
+    const nextReason = reason === 'no-answer'
+      ? incompatibleStandardNumberReason({ standard, field, classified }) ?? reason
+      : reason;
+    return ask(nextReason);
   };
   const entry = bank.find((item) => item.id === field.questionId);
   if (!entry || entry.answers.length === 0) return fallback('no-answer');
   const context = { field, classified, jobId: job.id, verifiedIds: ids, region: regionKey(job.location), currency: currencyKey(field.label) };
   const usable = [];
   let reason = null;
+  let hasUsableSameJob = false;
+  let sameJobRefusal = null;
   for (const answer of entry.answers) {
+    const sameJob = answer.jobId === job.id || ids.has(answer.jobId);
     const why = refusal(answer, context);
-    if (why === null) usable.push(answer);
-    else if (reason === null) reason = why;
+    if (why === null) {
+      usable.push(answer);
+      if (sameJob) hasUsableSameJob = true;
+    } else {
+      if (reason === null) reason = why;
+      if (sameJob && (sameJobRefusal === null || (!INCOMPATIBLE_REFUSALS.has(sameJobRefusal) && INCOMPATIBLE_REFUSALS.has(why)))) {
+        sameJobRefusal = why;
+      }
+    }
   }
+  if (!hasUsableSameJob && INCOMPATIBLE_REFUSALS.has(sameJobRefusal)) return ask(sameJobRefusal);
   if (usable.length === 0) return fallback(reason);
   usable.sort((a, b) => Number(b.jobId === job.id) - Number(a.jobId === job.id) || Number(ids.has(b.jobId)) - Number(ids.has(a.jobId)) || String(b.savedAt).localeCompare(String(a.savedAt)));
   const chosen = usable[0];
@@ -803,8 +852,8 @@ export function answerQuestion(home, input, { now = new Date().toISOString(), ro
   const field = fieldIndex >= 0 ? form.fields[fieldIndex] : null;
   if (!field) throw new UserError(`${input.questionId} is not a question on the saved form of ${canonicalId}; run question list --job ${canonicalId} to see its questions.`);
   const classified = classifyField(field);
-  const scope = input.scope === undefined ? classified.scopes[0] : input.scope;
-  if (!classified.scopes.includes(scope)) throw new UserError(`scope ${JSON.stringify(scope)} is not allowed for this question; allowed: ${classified.scopes.join(', ')}.`);
+  const requestedScope = input.scope === undefined ? classified.scopes[0] : input.scope;
+  if (!classified.scopes.includes(requestedScope)) throw new UserError(`scope ${JSON.stringify(requestedScope)} is not allowed for this question; allowed: ${classified.scopes.join(', ')}.`);
   const source = input.source === undefined ? 'manual' : input.source;
   if (!SOURCES.includes(source)) throw new UserError(`source must be one of: ${SOURCES.join(', ')}.`);
   if (source === 'ai-draft' && !classified.draftable) {
@@ -831,25 +880,6 @@ export function answerQuestion(home, input, { now = new Date().toISOString(), ro
     }
   }
 
-  const answer = {
-    value,
-    kind: classified.kind,
-    options: field.search === true ? [] : [...field.options],
-    ...(field.search === true ? { search: true } : {}),
-    scope,
-    jobId: canonicalId,
-    region: scope === 'region' ? regionKey(job.location) : null,
-    currency: scope === 'currency' ? currencyKey(field.label) : null,
-    source,
-    draftable: classified.draftable,
-    category: classified.category,
-    savedAt: now,
-  };
-  const key = reuseKey(answer);
-  const jobScopedKeys = key.startsWith('job:')
-    ? new Set([...verifiedIds].map((id) => `job:${id}`))
-    : new Set([key]);
-  const matchesReplaced = (item) => jobScopedKeys.has(reuseKey(item));
   const savedResult = updateDocument(home, 'questions', (doc) => {
     const bank = bankOf(doc);
     if (source === 'ai-draft') {
@@ -858,6 +888,37 @@ export function answerQuestion(home, input, { now = new Date().toISOString(), ro
       if (same) throw new UserError(`This AI-written answer is word for word the answer saved for ${same.jobId}; rewrite it for ${canonicalId} before saving it.`);
     }
     let entry = bank.find((item) => item.id === field.questionId);
+    let scope = requestedScope;
+    if (input.scope === undefined && classified.kind === 'number' && classified.scopes.includes('never') && entry) {
+      const defaultKey = reuseKey({
+        scope: classified.scopes[0],
+        jobId: canonicalId,
+        region: classified.scopes[0] === 'region' ? regionKey(job.location) : null,
+        currency: classified.scopes[0] === 'currency' ? currencyKey(field.label) : null,
+      });
+      if (!defaultKey.startsWith('job:') && entry.answers.some((item) => reuseKey(item) === defaultKey && item.kind === 'text' && !valueFitsNumberInput(item.value))) {
+        scope = 'never';
+      }
+    }
+    const answer = {
+      value,
+      kind: classified.kind,
+      options: field.search === true ? [] : [...field.options],
+      ...(field.search === true ? { search: true } : {}),
+      scope,
+      jobId: canonicalId,
+      region: scope === 'region' ? regionKey(job.location) : null,
+      currency: scope === 'currency' ? currencyKey(field.label) : null,
+      source,
+      draftable: classified.draftable,
+      category: classified.category,
+      savedAt: now,
+    };
+    const key = reuseKey(answer);
+    const jobScopedKeys = key.startsWith('job:')
+      ? new Set([...verifiedIds].map((id) => `job:${id}`))
+      : new Set([key]);
+    const matchesReplaced = (item) => jobScopedKeys.has(reuseKey(item));
     if (!entry) {
       if (bank.length >= MAX_QUESTIONS) throw new UserError(`The question bank already holds ${MAX_QUESTIONS} questions; remove old ones with question forget first.`);
       entry = { id: field.questionId, text: field.label, normalizedText: normalizeText(field.label), category: classified.category, sensitive: classified.sensitive, answers: [], createdAt: now, updatedAt: now };

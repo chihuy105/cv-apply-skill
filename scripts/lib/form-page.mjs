@@ -3,9 +3,11 @@ import { cleanText } from './jobs.mjs';
 import { foldForMatch } from './text-fold.mjs';
 import { countryName, placeParts, sameRegion } from './countries.mjs';
 import { MAX_LABEL, MAX_OPTION_LABEL, MAX_OPTIONS, ASHBY_HOSTS, LEGACY_EU_GREENHOUSE, formTarget } from './forms.mjs';
-import { questionIdFor } from './questions.mjs';
+import { questionIdFor, salaryValueFitsField } from './questions.mjs';
 import { BOARD_NAME, GREENHOUSE_PAGE_HOSTS, greenhouseRegionOfUrl } from './sources.mjs';
 import { UserError } from './store.mjs';
+
+export const NUMBER_FILL_REFUSAL = 'cv-apply refused to fill a non-numeric value into a number-only input.';
 
 export class FormStop extends UserError {
   constructor(kind, message, details = {}) {
@@ -164,11 +166,15 @@ export function guardVerdict(info, action, { text = '' } = {}) {
     return 'cv-apply clicks only parts of a dropdown, never a button or link.';
   }
   if (action === 'fill') {
-    const type = typeof info.type === 'string' ? info.type : '';
+    const type = typeof info.type === 'string' ? info.type.toLowerCase() : '';
     const allowedTarget = info.tag === 'textarea' || (info.tag === 'input' && FILL_TYPES.has(type));
     if (!allowedTarget) return 'cv-apply refused to fill: the target is not a text input or textarea.';
     if (/[\r\n]/.test(String(text)) && info.multiline !== true) {
       return 'cv-apply refused to fill a multi-line value into a single-line input.';
+    }
+    const rawText = String(text ?? '');
+    if (info.tag === 'input' && type === 'number' && rawText !== '' && (!/^\d+(?:\.\d+)?$/.test(rawText) || !salaryValueFitsField(rawText, { label: '' }, { kind: 'number' }))) {
+      return NUMBER_FILL_REFUSAL;
     }
     return null;
   }
@@ -727,6 +733,9 @@ export function unplannedControls(snapshot, source, knownKeys) {
       options = source === 'greenhouse' && kind === 'checkbox' ? [] : group.map((control) => cleanText(optionText(source, control))).filter(Boolean);
       empty = !group.some((control) => control.checked === true);
     } else {
+      if (group.some((control) => control.tag !== 'textarea' && String(control.type ?? '').toLowerCase() === 'number')) {
+        kind = 'number';
+      }
       empty = !group.some((control) => cleanText(control.value) !== '');
     }
 
@@ -765,6 +774,7 @@ export function unplannedAshbyEntries(snapshot, knownKeys) {
     const selected = Array.isArray(entry.selected) ? entry.selected : [];
     const files = Array.isArray(entry.files) ? entry.files : [];
     let kind = ASHBY_KINDS[entry.widget] ?? 'on-screen-only';
+    if (entry.widget === 'text' && String(entry.inputType ?? '').toLowerCase() === 'number') kind = 'number';
     if (kind === 'multi-choice' && options.length === 1) kind = 'checkbox';
     results.push({
       key: entry.path,
@@ -772,14 +782,14 @@ export function unplannedAshbyEntries(snapshot, knownKeys) {
       required: entry.hasTitle !== true || entry.titleRequired === true || entry.controlRequired === true,
       kind,
       multiline: entry.widget === 'textarea',
-      options: kind === 'text' || kind === 'on-screen-only' ? [] : options,
+      options: kind === 'text' || kind === 'number' || kind === 'on-screen-only' ? [] : options,
       empty: cleanText(entry.value) === '' && selected.length === 0 && files.length === 0,
     });
   }
   return results;
 }
 
-const REVEALED_KINDS = new Set(['text', 'single-choice', 'multi-choice', 'yes-no', 'checkbox']);
+const REVEALED_KINDS = new Set(['text', 'number', 'single-choice', 'multi-choice', 'yes-no', 'checkbox']);
 
 export function revealedField(entry, menuOptions = []) {
   if (!entry || typeof entry !== 'object') return null;
@@ -817,7 +827,7 @@ export function revealedField(entry, menuOptions = []) {
     description: '',
     required: entry.required === true,
     kind,
-    multiline: entry.multiline === true,
+    multiline: kind === 'text' && entry.multiline === true,
     options,
     block: null,
     questionId: questionIdFor(label),
@@ -835,7 +845,9 @@ export function screenHash({ url, fields, resumeShown, unplannedKeys }) {
   }
   const payload = {
     page,
-    fields: (Array.isArray(fields) ? fields : []).map((item) => [item.fieldKey, item.onScreen]),
+    fields: (Array.isArray(fields) ? fields : []).map((item) => (
+      item.controlKind !== undefined ? [item.fieldKey, item.onScreen, item.controlKind] : [item.fieldKey, item.onScreen]
+    )),
     resumeShown: resumeShown === true,
     unplanned: [...(unplannedKeys ?? [])].sort(),
   };

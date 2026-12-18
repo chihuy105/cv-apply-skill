@@ -56,7 +56,7 @@ import {
   recordLinkedInRest,
   updateLinkedInAccess,
 } from './linkedin-guard.mjs';
-import { classifyField, loadForm, requireJobId, resolveForm, saveForm } from './questions.mjs';
+import { classifyField, loadForm, requireJobId, resolveForm, saveForm, salaryValueFitsField } from './questions.mjs';
 import { listReviewShots } from './review-shots.mjs';
 import { findCanonicalJob, jobIdentityKeys, jobRoutes, selectApplyRoute, selectFormRoute } from './sources.mjs';
 import { UserError, acquireApplyLock, browserSessions, normalizeRunId, readApplyLock, readDocument, readOptionalDocument, releaseApplyLock, withLock, writeDocument } from './store.mjs';
@@ -283,8 +283,16 @@ function loadContext(home, requestedId, { now, timeZone, requireLock, checkPacin
   if (!sameApplicant) {
     throw new UserError('The confirmed applicant details changed since the apply plan was prepared; run apply prepare again.');
   }
-  const currentSignature = JSON.stringify(evaluation.fields.map((field) => [field.fieldKey, field.value, field.origin]));
-  const planSignature = JSON.stringify((plan.fields ?? []).map((field) => [field.fieldKey, field.value, field.origin]));
+  const hasPlanControlKind = (plan.fields ?? []).some((field) => field.section === 'question' && Object.hasOwn(field, 'controlKind'));
+  const fieldSig = (field) => [
+    field.fieldKey,
+    field.value,
+    field.origin,
+    field.kind ?? null,
+    ...(hasPlanControlKind ? [field.controlKind ?? null] : []),
+  ];
+  const currentSignature = JSON.stringify(evaluation.fields.map(fieldSig));
+  const planSignature = JSON.stringify((plan.fields ?? []).map(fieldSig));
   if (currentSignature !== planSignature) {
     throw new UserError('The saved answers or the form changed since the apply plan was prepared; run apply prepare again.');
   }
@@ -382,6 +390,7 @@ function loadContext(home, requestedId, { now, timeZone, requireLock, checkPacin
   }
 
   return {
+    home,
     plan,
     planSha256,
     job,
@@ -400,14 +409,84 @@ function loadContext(home, requestedId, { now, timeZone, requireLock, checkPacin
   };
 }
 
+function valueFitsNumberBox(value) {
+  if (value === null || value === undefined) return true;
+  if (typeof value === 'string') {
+    return /^\d+(?:\.\d+)?$/.test(value) && salaryValueFitsField(value, { label: '' }, { kind: 'number' });
+  }
+  return salaryValueFitsField(value, { label: '' }, { kind: 'number' });
+}
+
+function observedControlKind(source, entry, controls) {
+  if (source === 'ashby') {
+    if (entry?.widget === 'text' && String(entry.inputType ?? '').toLowerCase() === 'number') return 'number';
+    return entry?.widget ?? null;
+  }
+  if (controls.some((control) => control.tag !== 'textarea' && String(control.type ?? '').toLowerCase() === 'number')) {
+    return 'number';
+  }
+  const first = controls[0];
+  if (!first) return null;
+  if (first.combobox) return 'combobox';
+  if (first.tag === 'select') return 'select';
+  if (first.tag === 'textarea') return 'textarea';
+  return String(first.type ?? '').toLowerCase() || null;
+}
+
+function markSavedFormFieldNumber(home, id, formId, field) {
+  if (!home || !formId || !field) return false;
+  let form;
+  try {
+    form = loadForm(home, formId, { missingJobId: id });
+  } catch {
+    return false;
+  }
+  const key = firstKey(field.fieldKey);
+  let index = form.fields.findIndex((item) => item.fieldKey === field.fieldKey || firstKey(item.fieldKey) === key);
+  if (index < 0 && field.questionId) {
+    index = form.fields.findIndex((item) => item.questionId === field.questionId);
+  }
+  if (index < 0) return false;
+  const current = form.fields[index];
+  if (current.kind !== 'number' || current.multiline === true) {
+    const nextFields = [...form.fields];
+    nextFields[index] = { ...current, kind: 'number', multiline: false };
+    saveForm(home, formId, {
+      ...form,
+      jobId: id,
+      ...(formId !== id ? { routeJobId: formId } : {}),
+      fields: nextFields,
+    });
+  }
+  return true;
+}
+
+function stopNumberField(home, id, formId, field, { persist = true } = {}) {
+  const saved = persist ? markSavedFormFieldNumber(home, id, formId, field) : false;
+  throw new FormStop(
+    'unplanned',
+    `"${field.label}" accepts only one number on screen, so cv-apply did not fill it; ask the user for one number.`,
+    {
+      questions: [{
+        label: String(field.label ?? '').slice(0, 300),
+        required: field.required === true,
+        kind: 'number',
+        options: [],
+        saved,
+      }],
+    },
+  );
+}
+
 function readOnScreen(snapshot, ctx, field) {
   const key = firstKey(field.fieldKey);
   const opts = ctx.options.get(field.fieldKey) ?? ctx.options.get(key) ?? [];
   if (ctx.page.source === 'ashby') {
-    return { read: readAshbyField(field, ashbyEntry(snapshot, key), { pdfName: ctx.plan.pdf.name }), controls: [], opts };
+    const entry = ashbyEntry(snapshot, key);
+    return { read: readAshbyField(field, entry, { pdfName: ctx.plan.pdf.name }), controls: [], entry, opts };
   }
   const controls = controlsFor(snapshot, ctx.page.source, field.fieldKey);
-  return { read: readField(field, controls, { snapshot, pdfName: ctx.plan.pdf.name, options: opts, source: ctx.page.source }), controls, opts };
+  return { read: readField(field, controls, { snapshot, pdfName: ctx.plan.pdf.name, options: opts, source: ctx.page.source }), controls, entry: null, opts };
 }
 
 function verify(snapshot, ctx, { resumePending = false } = {}) {
@@ -418,14 +497,16 @@ function verify(snapshot, ctx, { resumePending = false } = {}) {
   }
   const pdfName = plan.pdf.name;
   const rows = [];
+  const screenFields = [];
   const missing = [];
   const mismatched = [];
   const mismatchedFields = [];
+  const numberMismatchFields = [];
 
   const legacyConsentShown = source === 'greenhouse' && controlsFor(snapshot, source, GREENHOUSE_LEGACY_CONSENT).some((control) => control.visible === true);
   for (const field of planFields(plan)) {
     const key = firstKey(field.fieldKey);
-    const { read, opts } = readOnScreen(snapshot, ctx, field);
+    const { read, controls, entry, opts } = readOnScreen(snapshot, ctx, field);
     if (!read.present) {
       const isRevealedOptional = (ctx.revealedKeys.has(field.fieldKey) || ctx.revealedKeys.has(key)) && field.required !== true;
       const replacedByLegacyConsent = legacyConsentShown && GREENHOUSE_API_CONSENTS.has(key);
@@ -441,7 +522,12 @@ function verify(snapshot, ctx, { resumePending = false } = {}) {
         scope: field.scope ?? null,
         onScreen: null,
       });
+      screenFields.push({ fieldKey: field.fieldKey, onScreen: null, controlKind: null });
       continue;
+    }
+    const controlKind = observedControlKind(source, entry, controls);
+    if ((controlKind === 'number' || field.kind === 'number') && !valueFitsNumberBox(field.value)) {
+      numberMismatchFields.push(field);
     }
     const problem = compareField(field, read, { applicantLocation: plan.applicant?.location ?? null, options: opts });
     if (problem !== null) {
@@ -457,6 +543,7 @@ function verify(snapshot, ctx, { resumePending = false } = {}) {
       scope: field.scope ?? null,
       onScreen: read.onScreen,
     });
+    screenFields.push({ fieldKey: field.fieldKey, onScreen: read.onScreen, controlKind });
   }
 
   const resField = resumeField(plan);
@@ -481,7 +568,7 @@ function verify(snapshot, ctx, { resumePending = false } = {}) {
   const blocking = unplanned.filter((entry) => auto || entry.required || !entry.empty);
   const optional = unplanned.filter((entry) => !auto && !entry.required && entry.empty);
 
-  return { rows, missing, mismatched, mismatchedFields, blocking, optional, resumeShown };
+  return { rows, screenFields, missing, mismatched, mismatchedFields, numberMismatchFields, blocking, optional, resumeShown };
 }
 
 function exactOptions(text) {
@@ -574,7 +661,7 @@ function pickLeverPlace(browser, field, selector, limits) {
   throw new FormStop('mismatch', placeQuestion(field.label, wanted), { pageText: shown.slice(0, 5).map((option) => option.text).join(' | ').slice(0, 300) });
 }
 
-function applyAshbyField(browser, field, entry, limits) {
+function applyAshbyField(browser, field, entry, limits, ctx) {
   if (!entry) throw new FormStop('missing', `"${field.label}" is not on the form.`);
   const scope = `[data-field-path="${cssAttr(entry.path)}"]`;
   const options = Array.isArray(entry.options) ? entry.options : [];
@@ -597,7 +684,18 @@ function applyAshbyField(browser, field, entry, limits) {
   }
   if (entry.widget === 'text' || entry.widget === 'textarea') {
     if (!entry.inputId) throw new FormStop('mismatch', `"${field.label}" has an unsupported control on screen.`);
-    browser.fill(`[id="${cssAttr(entry.inputId)}"]`, field.value === null ? '' : String(field.value));
+    const isNumberInput = entry.widget === 'text' && String(entry.inputType ?? '').toLowerCase() === 'number';
+    if ((isNumberInput || field.kind === 'number') && !valueFitsNumberBox(field.value)) {
+      stopNumberField(ctx.home, ctx.job.id, ctx.route?.id ?? ctx.job.id, field);
+    }
+    try {
+      browser.fill(`[id="${cssAttr(entry.inputId)}"]`, field.value === null ? '' : String(field.value));
+    } catch (err) {
+      if (err instanceof FormStop && err.details?.numberInput === true) {
+        stopNumberField(ctx.home, ctx.job.id, ctx.route?.id ?? ctx.job.id, field);
+      }
+      throw err;
+    }
     return;
   }
   if (entry.widget === 'yesno') {
@@ -631,7 +729,7 @@ function applyAshbyField(browser, field, entry, limits) {
 }
 
 function applyField(browser, field, read, controls, ctx, snapshot, limits) {
-  if (ctx.page.source === 'ashby') return applyAshbyField(browser, field, ashbyEntry(snapshot, firstKey(field.fieldKey)), limits);
+  if (ctx.page.source === 'ashby') return applyAshbyField(browser, field, ashbyEntry(snapshot, firstKey(field.fieldKey)), limits, ctx);
   const source = ctx.page.source;
   const key = firstKey(field.fieldKey);
   const sel = fieldSelector(source, key);
@@ -666,7 +764,18 @@ function applyField(browser, field, read, controls, ctx, snapshot, limits) {
   }
 
   if (field.kind === 'text' || field.kind === 'number') {
-    browser.fill(sel, String(field.value));
+    const isNumberInput = observedControlKind(source, null, controls) === 'number';
+    if ((isNumberInput || field.kind === 'number') && !valueFitsNumberBox(field.value)) {
+      stopNumberField(ctx.home, ctx.job.id, ctx.route?.id ?? ctx.job.id, field);
+    }
+    try {
+      browser.fill(sel, String(field.value));
+    } catch (err) {
+      if (err instanceof FormStop && err.details?.numberInput === true) {
+        stopNumberField(ctx.home, ctx.job.id, ctx.route?.id ?? ctx.job.id, field);
+      }
+      throw err;
+    }
     return;
   }
 
@@ -775,8 +884,12 @@ function saveRevealed(home, id, browser, entries, snapshot, source, formId = id)
   for (const { entry, menu, field } of prepared) {
     let saved = false;
     if (field !== null) {
-      const alreadyExists = nextFields.some((item) => item.questionId === field.questionId || item.fieldKey === field.fieldKey);
-      if (alreadyExists) {
+      const existingIndex = nextFields.findIndex((item) => item.questionId === field.questionId || item.fieldKey === field.fieldKey);
+      if (existingIndex >= 0) {
+        if (nextFields[existingIndex].kind === 'text' && field.kind === 'number') {
+          nextFields[existingIndex] = { ...nextFields[existingIndex], kind: 'number', multiline: false };
+          added = true;
+        }
         saved = true;
       } else if (nextFields.length < MAX_FORM_QUESTIONS) {
         nextFields.push(field);
@@ -1015,6 +1128,9 @@ function settleAndRefill(browser, ctx, limits, random) {
   const stop = pageStop(snapshot, ctx.page);
   if (stop) throwStop(stop);
   const check = verify(snapshot, ctx, { resumePending: true });
+  if (check.numberMismatchFields.length > 0) {
+    stopNumberField(ctx.home, ctx.job.id, ctx.route?.id ?? ctx.job.id, check.numberMismatchFields[0]);
+  }
   for (const field of check.mismatchedFields) {
     const { read, controls } = readOnScreen(snapshot, ctx, field);
     if (read.present) {
@@ -1030,6 +1146,21 @@ function checkFilled(home, id, browser, snapshot, ctx, { resumePending = false }
   const result = verify(snapshot, ctx, { resumePending });
   if (snapshot.alerts.length > 0) {
     throw new FormStop('error', 'The form shows an error message.', { pageText: snapshot.alerts.join(' | ').slice(0, 300) });
+  }
+  if (result.numberMismatchFields.length > 0) {
+    const formId = ctx.route?.id ?? id;
+    const questions = result.numberMismatchFields.map((field) => ({
+      label: String(field.label ?? '').slice(0, 300),
+      required: field.required === true,
+      kind: 'number',
+      options: [],
+      saved: markSavedFormFieldNumber(home, id, formId, field),
+    }));
+    throw new FormStop(
+      'unplanned',
+      `${result.numberMismatchFields.map((field) => `"${field.label}"`).join(', ')} ${result.numberMismatchFields.length === 1 ? 'accepts' : 'accept'} only one number on screen, so cv-apply did not fill it; ask the user for one number.`,
+      { questions },
+    );
   }
   if (result.mismatched.length > 0) {
     throw new FormStop('mismatch', result.mismatched.join(' '));
@@ -1329,6 +1460,7 @@ function matchingPlannedField(planMap, question) {
   if (!screenField) return null;
   if (field.questionId && screenField.questionId !== field.questionId) return null;
   if (classifyField(screenField).kind !== field.kind) return null;
+  if (typeof field.controlKind === 'string' && screenField.kind !== field.controlKind) return null;
   return field;
 }
 
@@ -1586,9 +1718,9 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
       throw new FormStop('error', message, { progress: isKnown ? undefined : 'partial', pageText: pageErr });
     };
 
-    const applyLinkedInQuestion = (question, field) => {
+    const applyLinkedInQuestion = (question, field, dialog) => {
       if (field.value === null) {
-        if (question.kind === 'text') {
+        if (question.kind === 'text' || question.kind === 'number') {
           if (String(question.onScreen ?? '') !== '') {
             browser.fill(question.controls[0].ref, '');
             return true;
@@ -1605,8 +1737,18 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
         }
         return false;
       }
-      if (question.kind === 'text') {
-        browser.fill(question.controls[0].ref, String(field.value));
+      if (question.kind === 'text' || question.kind === 'number') {
+        if ((question.kind === 'number' || field.kind === 'number') && !valueFitsNumberBox(field.value)) {
+          stopUnplanned(dialog, [{ ...question, kind: 'number' }]);
+        }
+        try {
+          browser.fill(question.controls[0].ref, String(field.value));
+        } catch (err) {
+          if (err instanceof FormStop && err.details?.numberInput === true) {
+            stopUnplanned(dialog, [{ ...question, kind: 'number' }]);
+          }
+          throw err;
+        }
       } else if (question.kind === 'yes-no' || (question.kind === 'single-choice' && question.controls[0]?.type === 'radio')) {
         const wanted = String(field.value);
         const ctrl = question.controls.find((item) => item.option === wanted);
@@ -1649,7 +1791,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
         for (const question of cur.questions) {
           if (filledKeys.has(question.key)) continue;
           const field = matchingPlannedField(planMap, question);
-          if (applyLinkedInQuestion(question, field)) {
+          if (applyLinkedInQuestion(question, field, cur)) {
             browser.wait(300 + Math.floor(random() * 600));
             wrote = true;
           }
@@ -2081,6 +2223,20 @@ function screenCheck(snapshot, ctx) {
   if (snapshot.alerts.length > 0) {
     throw new FormStop('error', 'The form shows an error message.', { pageText: snapshot.alerts.join(' | ').slice(0, 300) });
   }
+  if (result.numberMismatchFields.length > 0) {
+    const questions = result.numberMismatchFields.map((field) => ({
+      label: String(field.label ?? '').slice(0, 300),
+      required: field.required === true,
+      kind: 'number',
+      options: [],
+      saved: false,
+    }));
+    throw new FormStop(
+      'unplanned',
+      `${result.numberMismatchFields.map((field) => `"${field.label}"`).join(', ')} ${result.numberMismatchFields.length === 1 ? 'accepts' : 'accept'} only one number on screen, so cv-apply did not fill it; ask the user for one number.`,
+      { questions },
+    );
+  }
   if (result.mismatched.length > 0) {
     throw new FormStop('mismatch', result.mismatched.join(' '));
   }
@@ -2103,7 +2259,7 @@ function screenCheck(snapshot, ctx) {
 function screenShaOf(snapshot, result) {
   return screenHash({
     url: snapshot.url,
-    fields: result.rows,
+    fields: result.screenFields ?? result.rows,
     resumeShown: result.resumeShown,
     unplannedKeys: result.optional.map((entry) => entry.key),
   });
