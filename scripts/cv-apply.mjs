@@ -3,7 +3,8 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { FILES, UserError, assertNoApplyLock, browserSessions, initHome, readApplyLock, readDocument, readOptionalDocument, resolveHome, updateDocument } from './lib/store.mjs';
+import { FILES, UserError, assertNoApplyLock, browserSessions, initHome, normalizeRunId, readApplyLock, readDocument, readOptionalDocument, resolveHome, updateDocument } from './lib/store.mjs';
+import { findCanonicalJob } from './lib/sources.mjs';
 import {
   BROWSER_PATHS,
   addBoard,
@@ -89,6 +90,7 @@ import { planCvDeletion, recordDeletedCvs } from './lib/cv-delete.mjs';
 import { checkCvForSampleContent } from './lib/sample-content.mjs';
 import { systemTimeZone } from './lib/apply-limits.mjs';
 import { autopilotReadiness, checkReachable, normalizeRequestedSites, preflightAutopilot, reportAutopilot, shortlistAutopilot } from './lib/autopilot.mjs';
+import { applySuggestion, clearFeedback, dismissSuggestion, listFeedback, rejectJob, undoFeedback } from './lib/rejection-learning.mjs';
 import { probeEnvironment } from './lib/environment.mjs';
 import { runPractice } from './lib/practice.mjs';
 
@@ -111,9 +113,11 @@ const USAGE = `Usage: cv-apply <command>
   discover detail ingest --run <id>   (Claude in Chrome job page reads as JSON on stdin)
   discover fallback           (the skill's reading of a saved page as JSON on stdin)
   job add                     (one job as JSON on stdin)
-  job list [--status <s...>] [--company <q>] [--limit <n>]
+  job list [--status <s...>] [--company <q>] [--limit <n>] [--ranked]
   job select <jobId>... --profile <id>
   job unselect <jobId>...
+  job reject <jobId> [--reason <reason>] [--note <text>]  (marks a job skipped and learns optional feedback; never hides future jobs)
+  job feedback [list | undo <id> | clear | apply-suggestion <id> [--profile <id>] [--confirmed] | dismiss-suggestion <id>]
   job show <jobId>            (the job and its saved description)
   job tags <jobId>            (the job's ranked core tags from its title and saved description)
   job forget <jobId>          (deletes the job's saved description)
@@ -125,15 +129,15 @@ const USAGE = `Usage: cv-apply <command>
   apply update                (status or notes update as JSON on stdin)
   apply list [--status <s...>] [--unsynced]
   apply questions <jobId> [--route <id|source>]  (reads a Greenhouse, Lever or Ashby job's application form; an Ashby form in a read-only window; sends nothing)
-  apply prepare <jobId> [--route <id|source>] [--allow-same-company] [--unattended | --inbox-approved | --inbox-remote]  (builds and checks the apply plan; sends nothing)
+  apply prepare <jobId> [--route <id|source>] [--allow-same-company] [--unattended | --inbox-approved | --inbox-remote] [--run-id <id>]  (builds and checks the apply plan; sends nothing)
   apply handoff <jobId> [--open] [--reveal] [--allow-same-company] [--allow-firm-limits] [--route <id|source>] [--profile <id>]  (stages a private CV PDF and prepares an Apply Pack for manual submission; optional --open opens the link in your OS browser and --reveal highlights the PDF in Finder/Explorer)
   apply ready  (read-only: every shortlisted job's blockers and open questions, and applications not on CVBuilderKit yet)
   apply browser-start <jobId> [--route chrome|devtools|other] / apply browser-abort <jobId>  (marks an application you submit in another browser, reading fresh list_cvs account on stdin for browser-start; no other application starts until it is recorded or dropped)
-  apply fill <jobId> [--approve-plan <planSha256>]  (fills the job's Greenhouse, Lever, Ashby or LinkedIn Easy Apply form and stops for review with a send token; sends nothing; continuing a partial LinkedIn read requires --approve-plan)
-  apply review <jobId>          (reads the open form window again; sends nothing)
-  apply send <jobId> --token <token>  (sends the reviewed Greenhouse, Lever, Ashby or LinkedIn Easy Apply form once with the fresh list_cvs account on stdin, plus optional autoReview/inboxClaim)
+  apply fill <jobId> [--approve-plan <planSha256>] [--run-id <id>]  (fills the job's Greenhouse, Lever, Ashby or LinkedIn Easy Apply form and stops for review with a send token; sends nothing; continuing a partial LinkedIn read requires --approve-plan)
+  apply review <jobId> [--run-id <id>]  (reads the open form window again; sends nothing)
+  apply send <jobId> --token <token> [--run-id <id>]  (sends the reviewed Greenhouse, Lever, Ashby or LinkedIn Easy Apply form once with the fresh list_cvs account on stdin, plus optional autoReview/inboxClaim)
   apply result <jobId>          (reads the form window again after apply send; never clicks)
-  apply abort <jobId>
+  apply abort <jobId> [--run-id <id>]
   apply pending [confirm|remove <jobId>]
   apply forget <jobId>         (deletes that job's saved submission plan and evidence)
   apply on <greenhouse|lever|ashby|linkedin> [--accept-risk]
@@ -425,6 +429,10 @@ async function run(argv) {
       'opened-linkedin': { type: 'boolean' },
       'before-consent': { type: 'boolean' },
       site: { type: 'string', multiple: true },
+      reason: { type: 'string' },
+      note: { type: 'string' },
+      ranked: { type: 'boolean' },
+      'run-id': { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     },
   });
@@ -438,6 +446,9 @@ async function run(argv) {
   }
   if (values['allow-firm-limits'] === true && !(command === 'apply' && sub === 'handoff' && rest.length === 1)) {
     throw new UserError('--allow-firm-limits applies only to apply handoff <jobId>.');
+  }
+  if (values['run-id'] !== undefined && !(command === 'apply' && ['prepare', 'fill', 'review', 'send', 'abort'].includes(sub) && rest.length === 1)) {
+    throw new UserError('--run-id applies only to apply prepare|fill|review|send|abort <jobId>.');
   }
   const home = resolveHome();
   const formBrowserFactory = (options) => createFormBrowser({ bin: process.env.CV_APPLY_AGENT_BROWSER || 'agent-browser', ...options });
@@ -569,8 +580,49 @@ async function run(argv) {
         return 0;
       }
       if (sub === 'list' && rest.length === 0) {
-        print(listJobs(home, { statuses: values.status ?? [], company: values.company ?? null, limit: values.limit ?? null }));
+        print(listJobs(home, { statuses: values.status ?? [], company: values.company ?? null, limit: values.limit ?? null, ranked: values.ranked === true }));
         return 0;
+      }
+      if (sub === 'reject' && rest.length === 1) {
+        let reason = values.reason ?? null;
+        let note = values.note ?? null;
+        if (reason === null && note === null && !process.stdin.isTTY) {
+          const raw = readStdin().trim();
+          if (raw) {
+            const parsed = parseJson(raw, 'The job reject input');
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+              throw new UserError('job reject stdin must be a JSON object with optional reason and note.');
+            }
+            reason = Object.hasOwn(parsed, 'reason') ? parsed.reason : null;
+            note = Object.hasOwn(parsed, 'note') ? parsed.note : null;
+          }
+        }
+        print(rejectJob(home, rest[0], { reason, note }));
+        return 0;
+      }
+      if (sub === 'feedback') {
+        if (rest.length === 0 || (rest.length === 1 && rest[0] === 'list')) {
+          print(listFeedback(home));
+          return 0;
+        }
+        if (rest.length === 2 && rest[0] === 'undo') {
+          print(undoFeedback(home, rest[1]));
+          return 0;
+        }
+        if (rest.length === 1 && rest[0] === 'clear') {
+          print(clearFeedback(home));
+          return 0;
+        }
+        if (rest.length === 2 && rest[0] === 'apply-suggestion') {
+          const profiles = values.profile ?? [];
+          if (profiles.length > 1) throw new UserError('job feedback apply-suggestion takes at most one --profile <id>.');
+          print(applySuggestion(home, rest[1], { confirmed: values.confirmed === true, profileId: profiles[0] ?? null }));
+          return 0;
+        }
+        if (rest.length === 2 && rest[0] === 'dismiss-suggestion') {
+          print(dismissSuggestion(home, rest[1]));
+          return 0;
+        }
       }
       if (sub === 'select' && rest.length > 0) {
         const profiles = values.profile ?? [];
@@ -677,6 +729,7 @@ async function run(argv) {
           inboxApproved: values['inbox-approved'] === true,
           inboxRemote: values['inbox-remote'] === true,
           route: optionalRoute(values.route),
+          runId: values['run-id'] ?? null,
         }));
         return 0;
       }
@@ -699,12 +752,13 @@ async function run(argv) {
           browserFactory: formBrowserFactory,
           linkedinBrowserFactory,
           ...(approvePlan !== undefined ? { approvePlan } : {}),
+          runId: values['run-id'] ?? null,
         });
         print(result);
         return result.outcome === 'review' ? 0 : 3;
       }
       if (sub === 'review' && rest.length === 1) {
-        const result = await reviewApply(home, rest[0], { browserFactory: formBrowserFactory });
+        const result = await reviewApply(home, rest[0], { browserFactory: formBrowserFactory, runId: values['run-id'] ?? null });
         print(result);
         return result.outcome === 'review' ? 0 : 3;
       }
@@ -724,6 +778,7 @@ async function run(argv) {
           account: { account: parsed.account },
           autoReview,
           inboxClaim,
+          runId: values['run-id'] ?? null,
         });
         print(result);
         return result.outcome === 'sent' ? 0 : 3;
@@ -734,11 +789,25 @@ async function run(argv) {
         return result.outcome === 'sent' ? 0 : 3;
       }
       if (sub === 'abort' && rest.length === 1) {
+        const runId = values['run-id'] !== undefined ? normalizeRunId(values['run-id']) : null;
+        if (runId !== null) {
+          const held = readApplyLock(home);
+          if (held) {
+            const jobsMap = readOptionalDocument(home, 'jobs').jobs ?? {};
+            const canonical = findCanonicalJob(jobsMap, rest[0])?.id ?? rest[0];
+            if (held.jobId !== canonical) {
+              throw new UserError(`The application in progress is for ${held.jobId ?? 'another job'}, not ${canonical}.`);
+            }
+            if (held.runId !== runId) {
+              throw new UserError(`The application in progress for ${canonical} belongs to another run${held.runId ? ` (${held.runId})` : ''}; leaving it untouched.`);
+            }
+          }
+        }
         let windowClosed = false;
         try {
           windowClosed = closeApplyWindow(home, rest[0], { browserFactory: formBrowserFactory, linkedinBrowserFactory });
         } finally {
-          print({ ...abortApply(home, rest[0]), windowClosed });
+          print({ ...abortApply(home, rest[0], { runId }), windowClosed });
         }
         return 0;
       }

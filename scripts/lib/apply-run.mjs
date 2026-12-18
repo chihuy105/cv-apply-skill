@@ -46,8 +46,8 @@ import {
 } from './linkedin-apply.mjs';
 import { classifyField, loadForm, requireJobId, resolveForm, saveForm } from './questions.mjs';
 import { listReviewShots } from './review-shots.mjs';
-import { findCanonicalJob, jobRoutes, selectApplyRoute, selectFormRoute } from './sources.mjs';
-import { UserError, acquireApplyLock, browserSessions, readApplyLock, readDocument, readOptionalDocument, releaseApplyLock, withLock, writeDocument } from './store.mjs';
+import { findCanonicalJob, jobIdentityKeys, jobRoutes, selectApplyRoute, selectFormRoute } from './sources.mjs';
+import { UserError, acquireApplyLock, browserSessions, normalizeRunId, readApplyLock, readDocument, readOptionalDocument, releaseApplyLock, withLock, writeDocument } from './store.mjs';
 
 const DEFAULT_LIMITS = {
   formReadyMs: 20000,
@@ -131,7 +131,39 @@ function routeFromPending(pending, job) {
   };
 }
 
-function loadContext(home, requestedId, { now, timeZone, requireLock, checkPacing = false, liveAccount = null, approvePlan = undefined, allowClaimedInbox = false }) {
+function isLockOwnedByCaller(home, id, { runId = null, lockId = null, now = new Date().toISOString() } = {}) {
+  const lock = readApplyLock(home, now);
+  if (!lock || lock.jobId !== id) return false;
+  if (lock.runId !== null && lock.runId !== runId) return false;
+  if (runId !== null && lock.runId !== runId) return false;
+  if (lockId !== null && lock.lockId !== lockId) return false;
+  return true;
+}
+
+function hasOpenPendingOrClaim(home, id) {
+  try {
+    const pendingDoc = readOptionalDocument(home, 'pending');
+    const jobsMap = readDocument(home, 'jobs').jobs ?? {};
+    const job = findCanonicalJob(jobsMap, id);
+    const keys = new Set(job ? jobIdentityKeys(job) : [id]);
+    const hasPending = (Array.isArray(pendingDoc.pending) ? pendingDoc.pending : []).some((item) => {
+      if (!item || typeof item !== 'object') return false;
+      return [item.jobId, item.routeJobId, ...(Array.isArray(item.identityKeys) ? item.identityKeys : [])].some((k) => keys.has(k));
+    });
+    if (hasPending) return true;
+    const hasClaim = (Array.isArray(pendingDoc.claims) ? pendingDoc.claims : []).some((c) => {
+      if (!c || typeof c !== 'object') return false;
+      if (c.status === 'submitted') return false;
+      return [c.jobId, ...(Array.isArray(c.identityKeys) ? c.identityKeys : [])].some((k) => keys.has(k));
+    });
+    return hasClaim;
+  } catch {
+    return false;
+  }
+}
+
+function loadContext(home, requestedId, { now, timeZone, requireLock, checkPacing = false, liveAccount = null, approvePlan = undefined, allowClaimedInbox = false, runId = null }) {
+  const cleanRunId = normalizeRunId(runId);
   const jobsDoc = readDocument(home, 'jobs');
   const job = findCanonicalJob(jobsDoc.jobs ?? {}, requestedId);
   if (!job) {
@@ -155,6 +187,9 @@ function loadContext(home, requestedId, { now, timeZone, requireLock, checkPacin
   }
   if (plan.ready !== true) {
     throw new UserError(`The apply plan for ${id} is not ready; resolve its failing gates and run apply prepare again.`);
+  }
+  if (plan.runId && cleanRunId !== plan.runId) {
+    throw new UserError(`The apply plan for ${id} belongs to run ${plan.runId}; pass --run-id ${plan.runId} or prepare a new plan.`);
   }
 
   const config = readDocument(home, 'config');
@@ -282,8 +317,26 @@ function loadContext(home, requestedId, { now, timeZone, requireLock, checkPacin
     if (!lock || lock.jobId !== id) {
       throw new UserError(`No application for ${id} is in progress; run apply fill ${id} first.`);
     }
+    if ((lock.runId !== null && cleanRunId !== lock.runId) || (cleanRunId !== null && lock.runId !== cleanRunId)) {
+      throw new UserError(`Another run (${lock.runId ?? 'none'}) owns the active application for ${id}.`);
+    }
   } else {
-    lock = acquireApplyLock(home, id, now);
+    const keys = new Set(jobIdentityKeys(job));
+    const openPending = Array.isArray(pendingDoc.pending) ? pendingDoc.pending : [];
+    const conflictingClaim = (Array.isArray(pendingDoc.claims) ? pendingDoc.claims : []).find((c) => {
+      if (!c || typeof c !== 'object') return false;
+      const cKeys = [c.jobId, ...(Array.isArray(c.identityKeys) ? c.identityKeys : [])];
+      if (!cKeys.some((k) => keys.has(k))) return false;
+      if (c.status === 'submitted') {
+        return openPending.some((p) => p && [p.jobId, p.routeJobId, ...(Array.isArray(p.identityKeys) ? p.identityKeys : [])].some((k) => keys.has(k)));
+      }
+      return (c.runId && c.runId !== cleanRunId) || !cleanRunId;
+    });
+    if (conflictingClaim) {
+      throw new UserError(`Another run already claimed the send for ${id}; never send the same job twice.`);
+    }
+    const effectiveRunId = cleanRunId ?? plan.runId ?? null;
+    lock = acquireApplyLock(home, id, now, { runId: effectiveRunId });
   }
 
   let form = null;
@@ -316,6 +369,8 @@ function loadContext(home, requestedId, { now, timeZone, requireLock, checkPacin
     options,
     revealedKeys,
     lock,
+    runId: lock.runId ?? cleanRunId ?? plan.runId ?? null,
+    lockId: lock.lockId ?? null,
     approvedContinuation: isLinkedInPartial,
     nextAllowedAt: evaluation.limits.nextAllowedAt ?? null,
     linkedin: evaluation.route.source === 'linkedin'
@@ -723,13 +778,16 @@ function saveRevealed(home, id, browser, entries, snapshot, source, formId = id)
   return questions;
 }
 
-function handleStop(err, { browser, home, id, now, mode = 'assisted', keepWindowKinds = ['check'], routeId = null }) {
+function handleStop(err, { browser, home, id, now, mode = 'assisted', keepWindowKinds = ['check'], routeId = null, runId = null, lockId = null }) {
   const auto = mode === 'auto';
+  const ownsLock = isLockOwnedByCaller(home, id, { runId, lockId, now });
   if (!(err instanceof FormStop)) {
-    browser.close();
-    browser.removeProfile();
-    abortApply(home, id, { now });
-    if (auto) addHold(home, { jobId: id, kind: 'error', reason: err?.message ?? String(err), now });
+    if (ownsLock) {
+      browser.close();
+      browser.removeProfile();
+      abortApply(home, id, { now, runId });
+      if (auto) addHold(home, { jobId: id, kind: 'error', reason: err?.message ?? String(err), now });
+    }
     throw err;
   }
 
@@ -742,12 +800,12 @@ function handleStop(err, { browser, home, id, now, mode = 'assisted', keepWindow
   }
 
   const kept = !auto && keepWindowKinds.includes(err.kind);
-  if (!kept) {
+  if (!kept && ownsLock) {
     browser.close();
     browser.removeProfile();
-    abortApply(home, id, { now });
+    abortApply(home, id, { now, runId });
   }
-  if (auto) addHold(home, { jobId: id, kind: err.kind, reason: err.message, now });
+  if (auto && ownsLock) addHold(home, { jobId: id, kind: err.kind, reason: err.message, now });
 
   let next;
   if (auto) {
@@ -812,7 +870,7 @@ function reviewOutput(ctx, result, snapshot, step, shots, screenSha256 = null) {
 
 function reviewWithToken(home, ctx, result, snapshot, step, now, shots, screenSha256 = null) {
   const out = reviewOutput(ctx, result, snapshot, step, shots, screenSha256);
-  const { token, expiresAt } = issueToken(home, { jobId: out.jobId, planSha256: out.planSha256, screenSha256: out.screenSha256, screenshots: shots.length, now });
+  const { token, expiresAt } = issueToken(home, { jobId: out.jobId, planSha256: out.planSha256, screenSha256: out.screenSha256, screenshots: shots.length, runId: ctx.runId ?? null, now });
   return { ...out, sendToken: token, sendTokenExpiresAt: expiresAt };
 }
 
@@ -1067,18 +1125,21 @@ function unansweredLinkedInQuestions(home, id, formId, fields) {
     }));
 }
 
-function handleLinkedInStop(err, { browser, home, id, now, timeZone, mode = 'assisted', routeId = null }) {
+function handleLinkedInStop(err, { browser, home, id, now, timeZone, mode = 'assisted', routeId = null, runId = null, lockId = null }) {
   const auto = mode === 'auto';
+  const ownsLock = isLockOwnedByCaller(home, id, { runId, lockId, now });
   if (!(err instanceof FormStop)) {
-    try {
-      browser.discardAndClose();
-    } catch {
+    if (ownsLock) {
+      try {
+        browser.discardAndClose();
+      } catch {
+      }
+      try {
+        abortApply(home, id, { now, runId });
+      } catch {
+      }
+      if (auto) addHold(home, { jobId: id, kind: 'error', reason: err?.message ?? String(err), now });
     }
-    try {
-      abortApply(home, id, { now });
-    } catch {
-    }
-    if (auto) addHold(home, { jobId: id, kind: 'error', reason: err?.message ?? String(err), now });
     throw err;
   }
 
@@ -1089,20 +1150,22 @@ function handleLinkedInStop(err, { browser, home, id, now, timeZone, mode = 'ass
     } catch {
     }
   }
-  if (['host', 'sign-in', 'verification', 'captcha'].includes(err.kind)) {
+  if (ownsLock) {
+    if (['host', 'sign-in', 'verification', 'captcha'].includes(err.kind)) {
+      try {
+        browser.close();
+      } catch {
+      }
+    } else {
+      try {
+        browser.discardAndClose();
+      } catch {
+      }
+    }
     try {
-      browser.close();
+      abortApply(home, id, { now, runId });
     } catch {
     }
-  } else {
-    try {
-      browser.discardAndClose();
-    } catch {
-    }
-  }
-  try {
-    abortApply(home, id, { now });
-  } catch {
   }
 
   let effects = [];
@@ -1112,7 +1175,7 @@ function handleLinkedInStop(err, { browser, home, id, now, timeZone, mode = 'ass
     } catch {
     }
   }
-  if (auto) addHold(home, { jobId: id, kind: err.kind, reason: err.message, now });
+  if (auto && ownsLock) addHold(home, { jobId: id, kind: err.kind, reason: err.message, now });
 
   let next;
   if (auto) {
@@ -1250,7 +1313,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
       } catch {
       }
     }
-    abortApply(home, id, { now });
+    abortApply(home, id, { now, runId: ctx.runId });
     throw err;
   }
 
@@ -1723,7 +1786,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
 
     throw new FormStop('error', 'The Easy Apply dialog has more pages than cv-apply walks.');
   } catch (err) {
-    return handleLinkedInStop(err, { browser, home, id, now, timeZone, mode: ctx.plan.mode, routeId: routeArgOf(id, ctx) });
+    return handleLinkedInStop(err, { browser, home, id, now, timeZone, mode: ctx.plan.mode, routeId: routeArgOf(id, ctx), runId: ctx.runId, lockId: ctx.lockId });
   }
 }
 
@@ -1749,13 +1812,14 @@ export function fillApply(home, jobId, options = {}) {
     browserFactory,
     linkedinBrowserFactory,
     approvePlan = undefined,
+    runId = null,
     now = new Date().toISOString(),
     timeZone = systemTimeZone(),
     random = Math.random,
   } = options;
   const limits = resolveLimits(options.limits);
   const requestedId = requireJobId(jobId);
-  const ctx = withLock(home, () => loadContext(home, requestedId, { now, timeZone, requireLock: false, approvePlan }));
+  const ctx = withLock(home, () => loadContext(home, requestedId, { now, timeZone, requireLock: false, approvePlan, runId }));
   const id = ctx.job.id;
   if (ctx.page.source === 'linkedin') {
     return fillLinkedIn(home, id, ctx, { browserFactory: linkedinBrowserFactory, limits, now, timeZone, random });
@@ -1775,7 +1839,7 @@ export function fillApply(home, jobId, options = {}) {
         browser.close();
         browser.removeProfile();
       }
-      abortApply(home, id, { now });
+      abortApply(home, id, { now, runId: ctx.runId });
       throw err;
     }
 
@@ -1803,7 +1867,7 @@ export function fillApply(home, jobId, options = {}) {
       confirmUnchanged(browser, ctx, snapshot, result);
       outcome = reviewWithToken(home, ctx, result, snapshot, 'fill', now, shots);
     } catch (err) {
-      outcome = handleStop(err, { browser, home, id, now, mode: ctx.plan.mode, routeId: routeArgOf(id, ctx) });
+      outcome = handleStop(err, { browser, home, id, now, mode: ctx.plan.mode, routeId: routeArgOf(id, ctx), runId: ctx.runId, lockId: ctx.lockId });
     }
     return outcome;
   } catch (err) {
@@ -1932,6 +1996,7 @@ function shotPaths(id, names) {
 export function reviewApply(home, jobId, options = {}) {
   const {
     browserFactory,
+    runId = null,
     now = new Date().toISOString(),
     timeZone = systemTimeZone(),
   } = options;
@@ -1941,7 +2006,7 @@ export function reviewApply(home, jobId, options = {}) {
   if (activeSource === 'linkedin') {
     throw new UserError(LINKEDIN_NO_REVIEW.replaceAll('<jobId>', id));
   }
-  const ctx = withLock(home, () => loadContext(home, requestedId, { now, timeZone, requireLock: true }));
+  const ctx = withLock(home, () => loadContext(home, requestedId, { now, timeZone, requireLock: true, runId }));
   const browser = browserFactory({ home, page: ctx.page, pdf: ctx.plan.pdf });
 
   try {
@@ -1952,7 +2017,7 @@ export function reviewApply(home, jobId, options = {}) {
     confirmUnchanged(browser, ctx, snapshot, result);
     return reviewWithToken(home, ctx, result, snapshot, 'review', now, shots);
   } catch (err) {
-    return handleStop(err, { browser, home, id, now, mode: ctx.plan.mode, routeId: routeArgOf(id, ctx) });
+    return handleStop(err, { browser, home, id, now, mode: ctx.plan.mode, routeId: routeArgOf(id, ctx), runId: ctx.runId, lockId: ctx.lockId });
   }
 }
 
@@ -2105,12 +2170,11 @@ function planModeOf(home, id) {
   }
 }
 
-function closeAutoAttempt(home, id, { browserFactory, linkedinBrowserFactory, now }) {
-  if (readApplyLock(home, now)?.jobId !== id) return;
-  const pendingDoc = readOptionalDocument(home, 'pending');
-  if ((Array.isArray(pendingDoc.pending) ? pendingDoc.pending : []).some((item) => item && item.jobId === id)) return;
+function closeAutoAttempt(home, id, { browserFactory, linkedinBrowserFactory, now, runId = null, lockId = null }) {
+  if (!isLockOwnedByCaller(home, id, { runId, lockId, now })) return;
+  if (hasOpenPendingOrClaim(home, id)) return;
   closeApplyWindow(home, id, { browserFactory, linkedinBrowserFactory, lockHeld: true });
-  abortApply(home, id, { now });
+  abortApply(home, id, { now, runId });
 }
 
 function linkedinOutcomeNow(browser, page) {
@@ -2203,20 +2267,21 @@ function linkedinUnconfirmed(home, id, browser, outcome, { now, timeZone, mode, 
   };
 }
 
-function sendLinkedIn(home, id, { browserFactory, linkedinBrowserFactory, token, account, autoReview, inboxClaim = null, now, timeZone, random, limits }) {
+function sendLinkedIn(home, id, { browserFactory, linkedinBrowserFactory, token, account, autoReview, inboxClaim = null, runId = null, now, timeZone, random, limits }) {
+  const cleanRunId = normalizeRunId(runId);
   let ctx;
   let review = null;
   let liveAccount = null;
   try {
     liveAccount = parseLiveAccount(account, 'apply send');
     review = autoReview === null || autoReview === undefined ? null : parseAutoReview(autoReview);
-    ctx = withLock(home, () => loadContext(home, id, { now, timeZone, requireLock: true, checkPacing: true, liveAccount, allowClaimedInbox: true }));
+    ctx = withLock(home, () => loadContext(home, id, { now, timeZone, requireLock: true, checkPacing: true, liveAccount, allowClaimedInbox: true, runId: cleanRunId }));
     if (ctx.plan.mode === 'auto' && !review) parseAutoReview(null);
     if (ctx.plan.mode !== 'auto' && review) {
       throw new UserError('An auto review is read only for an unattended plan; this plan needs the user\'s send.');
     }
   } catch (err) {
-    if (planModeOf(home, id) === 'auto') closeAutoAttempt(home, id, { browserFactory, linkedinBrowserFactory, now });
+    if (planModeOf(home, id) === 'auto') closeAutoAttempt(home, id, { browserFactory, linkedinBrowserFactory, now, runId: cleanRunId });
     throw err;
   }
   const mode = ctx.plan.mode;
@@ -2224,8 +2289,11 @@ function sendLinkedIn(home, id, { browserFactory, linkedinBrowserFactory, token,
   const preSubmitFail = failedInboxAction(inboxClaim);
 
   if (mode === 'auto' && review.verdict !== 'passed') {
+    if (!isLockOwnedByCaller(home, id, { runId: ctx.runId, lockId: ctx.lockId, now }) || hasOpenPendingOrClaim(home, id)) {
+      throw new UserError(`Another run already claimed the send for ${id}; leaving the active session untouched.`);
+    }
     return {
-      ...handleLinkedInStop(new FormStop('review', `The auto review did not pass: ${review.notes || 'no reason given'}`), { browser, home, id, now, timeZone, mode }),
+      ...handleLinkedInStop(new FormStop('review', `The auto review did not pass: ${review.notes || 'no reason given'}`), { browser, home, id, now, timeZone, mode, runId: ctx.runId, lockId: ctx.lockId }),
       ...(preSubmitFail ? { inboxAction: preSubmitFail } : {}),
     };
   }
@@ -2239,16 +2307,19 @@ function sendLinkedIn(home, id, { browserFactory, linkedinBrowserFactory, token,
       throw new FormStop('mismatch', 'The LinkedIn review page changed since the review the user saw; run apply abort, then apply fill again.');
     }
   } catch (err) {
+    if (!isLockOwnedByCaller(home, id, { runId: ctx.runId, lockId: ctx.lockId, now }) || hasOpenPendingOrClaim(home, id)) {
+      throw new UserError(`Another run already claimed the send for ${id}; leaving the active session untouched.`);
+    }
     return {
-      ...handleLinkedInStop(err, { browser, home, id, now, timeZone, mode }),
+      ...handleLinkedInStop(err, { browser, home, id, now, timeZone, mode, runId: ctx.runId, lockId: ctx.lockId }),
       ...(preSubmitFail ? { inboxAction: preSubmitFail } : {}),
     };
   }
 
   try {
-    beginSubmit(home, { jobId: id, token, planSha256: ctx.planSha256, screenSha256: target.screenSha256, account: liveAccount, autoReview: review, inboxClaim, now, timeZone, random });
+    beginSubmit(home, { jobId: id, token, planSha256: ctx.planSha256, screenSha256: target.screenSha256, account: liveAccount, autoReview: review, inboxClaim, runId: ctx.runId, now, timeZone, random });
   } catch (err) {
-    if (mode === 'auto') closeAutoAttempt(home, id, { browserFactory, linkedinBrowserFactory, now });
+    if (mode === 'auto') closeAutoAttempt(home, id, { browserFactory, linkedinBrowserFactory, now, runId: ctx.runId, lockId: ctx.lockId });
     throw err;
   }
 
@@ -2269,7 +2340,7 @@ function sendLinkedIn(home, id, { browserFactory, linkedinBrowserFactory, token,
     removePending(home, id, { now });
     recordApplyStop(home, { jobId: id, kind: 'failed-submit', source: ctx.route.source, now, timeZone });
     return {
-      ...handleLinkedInStop(notClicked instanceof FormStop ? notClicked : new FormStop('refused', 'cv-apply could not reach the Submit application button.'), { browser, home, id, now, timeZone, mode }),
+      ...handleLinkedInStop(notClicked instanceof FormStop ? notClicked : new FormStop('refused', 'cv-apply could not reach the Submit application button.'), { browser, home, id, now, timeZone, mode, runId: ctx.runId, lockId: ctx.lockId }),
       ...(preSubmitFail ? { inboxAction: preSubmitFail } : {}),
     };
   }
@@ -2285,10 +2356,12 @@ export function sendApply(home, jobId, options = {}) {
     account,
     autoReview = null,
     inboxClaim = null,
+    runId = null,
     now = new Date().toISOString(),
     timeZone = systemTimeZone(),
     random = Math.random,
   } = options;
+  const cleanRunId = normalizeRunId(runId);
   const limits = resolveLimits(options.limits);
   const requestedId = requireJobId(jobId);
   const { id, job } = resolveCanonical(home, requestedId);
@@ -2297,7 +2370,7 @@ export function sendApply(home, jobId, options = {}) {
   }
   const activeSource = readPlanSafe(home, id)?.source ?? (job ? selectApplyRoute(job, { config: readDocument(home, 'config') }).source : null);
   if (activeSource === 'linkedin') {
-    return sendLinkedIn(home, id, { browserFactory, linkedinBrowserFactory, token, account, autoReview, inboxClaim, now, timeZone, random, limits });
+    return sendLinkedIn(home, id, { browserFactory, linkedinBrowserFactory, token, account, autoReview, inboxClaim, runId: cleanRunId, now, timeZone, random, limits });
   }
 
   let ctx;
@@ -2306,13 +2379,13 @@ export function sendApply(home, jobId, options = {}) {
   try {
     liveAccount = parseLiveAccount(account, 'apply send');
     review = autoReview === null || autoReview === undefined ? null : parseAutoReview(autoReview);
-    ctx = withLock(home, () => loadContext(home, id, { now, timeZone, requireLock: true, liveAccount, allowClaimedInbox: true }));
+    ctx = withLock(home, () => loadContext(home, id, { now, timeZone, requireLock: true, liveAccount, allowClaimedInbox: true, runId: cleanRunId }));
     if (ctx.plan.mode === 'auto' && !review) parseAutoReview(null);
     if (ctx.plan.mode !== 'auto' && review) {
       throw new UserError('An auto review is read only for an unattended plan; this plan needs the user\'s send.');
     }
   } catch (err) {
-    if (planModeOf(home, id) === 'auto') closeAutoAttempt(home, id, { browserFactory, linkedinBrowserFactory, now });
+    if (planModeOf(home, id) === 'auto') closeAutoAttempt(home, id, { browserFactory, linkedinBrowserFactory, now, runId: cleanRunId });
     throw err;
   }
   const mode = ctx.plan.mode;
@@ -2320,8 +2393,11 @@ export function sendApply(home, jobId, options = {}) {
   const preSubmitFail = failedInboxAction(inboxClaim);
 
   if (mode === 'auto' && review.verdict !== 'passed') {
+    if (!isLockOwnedByCaller(home, id, { runId: ctx.runId, lockId: ctx.lockId, now }) || hasOpenPendingOrClaim(home, id)) {
+      throw new UserError(`Another run already claimed the send for ${id}; leaving the active session untouched.`);
+    }
     return {
-      ...handleStop(new FormStop('review', `The auto review did not pass: ${review.notes || 'no reason given'}`), { browser, home, id, now, mode }),
+      ...handleStop(new FormStop('review', `The auto review did not pass: ${review.notes || 'no reason given'}`), { browser, home, id, now, mode, runId: ctx.runId, lockId: ctx.lockId }),
       ...(preSubmitFail ? { inboxAction: preSubmitFail } : {}),
     };
   }
@@ -2337,16 +2413,19 @@ export function sendApply(home, jobId, options = {}) {
     }
     browser.checkSubmit();
   } catch (err) {
+    if (!isLockOwnedByCaller(home, id, { runId: ctx.runId, lockId: ctx.lockId, now }) || hasOpenPendingOrClaim(home, id)) {
+      throw new UserError(`Another run already claimed the send for ${id}; leaving the active session untouched.`);
+    }
     return {
-      ...handleStop(err, { browser, home, id, now, mode }),
+      ...handleStop(err, { browser, home, id, now, mode, runId: ctx.runId, lockId: ctx.lockId }),
       ...(preSubmitFail ? { inboxAction: preSubmitFail } : {}),
     };
   }
 
   try {
-    beginSubmit(home, { jobId: id, token, planSha256: ctx.planSha256, screenSha256, account: liveAccount, autoReview: review, inboxClaim, now, timeZone, random });
+    beginSubmit(home, { jobId: id, token, planSha256: ctx.planSha256, screenSha256, account: liveAccount, autoReview: review, inboxClaim, runId: ctx.runId, now, timeZone, random });
   } catch (err) {
-    if (mode === 'auto') closeAutoAttempt(home, id, { browserFactory, linkedinBrowserFactory, now });
+    if (mode === 'auto') closeAutoAttempt(home, id, { browserFactory, linkedinBrowserFactory, now, runId: ctx.runId, lockId: ctx.lockId });
     throw err;
   }
 
@@ -2367,7 +2446,7 @@ export function sendApply(home, jobId, options = {}) {
     removePending(home, id, { now });
     recordApplyStop(home, { jobId: id, kind: 'failed-submit', source: ctx.route.source, now, timeZone });
     return {
-      ...handleStop(notClicked instanceof FormStop ? notClicked : new FormStop('refused', 'cv-apply could not reach the submit button.'), { browser, home, id, now, mode }),
+      ...handleStop(notClicked instanceof FormStop ? notClicked : new FormStop('refused', 'cv-apply could not reach the submit button.'), { browser, home, id, now, mode, runId: ctx.runId, lockId: ctx.lockId }),
       ...(preSubmitFail ? { inboxAction: preSubmitFail } : {}),
     };
   }

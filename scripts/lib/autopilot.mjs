@@ -1,4 +1,5 @@
-import { existsSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import tls from 'node:tls';
 import { selectJobs } from './applications.mjs';
@@ -16,15 +17,19 @@ import { CASE_REFUSED, classifyLinkedInIssue } from './linkedin-guard.mjs';
 import { evaluateFirmLimits } from './firm-limits.mjs';
 import { readLocalCv } from './local-cv.mjs';
 import { readGeneratedPdf } from './pdf.mjs';
+import { computeTopSuggestion, evaluateJobFeedback, loadEffectiveFeedback } from './rejection-learning.mjs';
 import { applySettings, applyStatus, buildStatus, companyKey } from './settings.mjs';
-import { SOURCES, findCanonicalJob, publicRoute, unattendedApplyRoute } from './sources.mjs';
-import { FILES, UserError, assertNoApplyLock, discoverLockLive, readApplyLock, readDocument, readOptionalDocument } from './store.mjs';
+import { SOURCES, findCanonicalJob, jobIdentityKeys, publicRoute, unattendedApplyRoute } from './sources.mjs';
+import { FILES, SCHEMA_VERSION, UserError, assertNoApplyLock, discoverLockLive, readApplyLock, readDocument, readOptionalDocument, withLock } from './store.mjs';
 
 export const DASHBOARD_URL = 'https://cvbuilderkit.com/applications';
 export const MAX_DECISIONS_PER_CALL = 200;
 export const MAX_LISTED = 50;
 export const MAX_BLOCKED_LISTED = 30;
 export const MAX_SENT_LISTED = 100;
+export const SHORTLIST_RUNS_DIR = 'runs/shortlist';
+export const MAX_SHORTLIST_RUNS = 50;
+export const MAX_EXCLUSIONS_LISTED = 100;
 export const QUEUE_MIN = 3;
 export const QUEUE_MAX = 20;
 export const REPORT_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -694,7 +699,7 @@ function timeOf(value) {
   return Number.isNaN(ms) ? 0 : ms;
 }
 
-function summary(job, profile, overlapPercent, matchedSkills = [], route = null, fitSummary = null) {
+function summary(job, profile, overlapPercent, matchedSkills = [], route = null, fitSummary = null, feedback = null) {
   return {
     jobId: job.id,
     title: job.title ?? null,
@@ -705,7 +710,124 @@ function summary(job, profile, overlapPercent, matchedSkills = [], route = null,
     overlapPercent,
     matchedSkills,
     fitSummary: fitSummary ?? null,
+    ...(feedback && feedback.learnedPenalty > 0 ? { learnedPenalty: feedback.learnedPenalty, learnedNote: feedback.learnedNote } : {}),
   };
+}
+
+function buildHeldKeySet(pendingDoc) {
+  const heldKeySet = new Set();
+  for (const hold of Array.isArray(pendingDoc?.holds) ? pendingDoc.holds : []) {
+    if (!hold || typeof hold !== 'object') continue;
+    if (typeof hold.jobId === 'string') heldKeySet.add(hold.jobId);
+    if (Array.isArray(hold.identityKeys)) {
+      for (const k of hold.identityKeys) {
+        if (typeof k === 'string') heldKeySet.add(k);
+      }
+    }
+  }
+  return heldKeySet;
+}
+
+const BLOCKED_CHECK_GATES = ['job', 'source', 'worktype', 'firm-limits', 'cv', 'blocklist', 'duplicate', 'company', 'questions'];
+
+function classifyQueuedJob(home, job, { config, profilesDoc, jobsDoc, appsDoc, pendingDoc, heldKeySet, isRouteRejected, now, timeZone }) {
+  if (jobIdentityKeys(job).some((k) => heldKeySet.has(k))) return 'held';
+  if (job.selectedBy === 'manual' || unattendedApplyRoute(job, config, { isRouteRejected }) === null) return 'manual';
+  const evaluation = evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pendingDoc, job, mode: 'auto', now, timeZone, ignorePacing: true });
+  const gateMap = new Map(evaluation.gates.map((g) => [g.gate, g]));
+  if (BLOCKED_CHECK_GATES.some((name) => gateMap.get(name)?.ok === false)) return 'blocked';
+  if (evaluation.firmLimits.hasFailure || evaluation.firmLimits.hasUnknown) return 'blocked';
+  if (evaluation.route.source === 'linkedin' && (gateMap.get('form')?.ok === false || evaluation.form?.progress === 'partial')) {
+    return 'blocked';
+  }
+  const isUnread = evaluation.form?.unread === true;
+  if (evaluation.route.source !== 'linkedin' && !isUnread && gateMap.get('form')?.ok === false) {
+    return 'blocked';
+  }
+  if (!isUnread && gateMap.get('unattended')?.ok === false) {
+    return 'blocked';
+  }
+  if (isUnread) {
+    const cv = evaluation.cvDecision;
+    if (!cv || cv.action !== 'use' || (cv.overlapPercent ?? 0) < UNATTENDED_MATCH_PERCENT || cv.needsReview === true || cv.unverifiedExternalCandidate === true) {
+      return 'blocked';
+    }
+  }
+  return 'ready';
+}
+
+function classifyQueuedJobs(home, queued, context) {
+  const counts = { total: queued.length, ready: 0, manual: 0, held: 0, blocked: 0 };
+  for (const job of queued) {
+    const bucket = classifyQueuedJob(home, job, context);
+    counts[bucket] += 1;
+  }
+  return counts;
+}
+
+function persistShortlistRun(home, runRecord) {
+  return withLock(home, () => {
+    const dir = join(home, SHORTLIST_RUNS_DIR);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    chmodSync(dir, 0o700);
+    const filePath = join(home, runRecord.runFile);
+    const tmpPath = `${filePath}.tmp-${process.pid}`;
+    writeFileSync(tmpPath, `${JSON.stringify(runRecord, null, 2)}\n`, { mode: 0o600 });
+    renameSync(tmpPath, filePath);
+    chmodSync(filePath, 0o600);
+
+    const files = readdirSync(dir).filter((name) => name.endsWith('.json'));
+    if (files.length > MAX_SHORTLIST_RUNS) {
+      const entries = files.map((name) => {
+        const full = join(dir, name);
+        let at = '';
+        try {
+          const parsed = JSON.parse(readFileSync(full, 'utf8'));
+          if (parsed && typeof parsed.at === 'string') at = parsed.at;
+        } catch {}
+        return { name, full, at };
+      });
+      entries.sort((a, b) => b.at.localeCompare(a.at) || b.name.localeCompare(a.name));
+      for (const stale of entries.slice(MAX_SHORTLIST_RUNS)) {
+        rmSync(stale.full, { force: true });
+      }
+    }
+  });
+}
+
+function readShortlistRuns(home) {
+  const dir = join(home, SHORTLIST_RUNS_DIR);
+  if (!existsSync(dir)) return [];
+  const runs = [];
+  for (const name of readdirSync(dir)) {
+    if (!name.endsWith('.json')) continue;
+    try {
+      const parsed = JSON.parse(readFileSync(join(dir, name), 'utf8'));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || typeof parsed.runId !== 'string') continue;
+      runs.push({
+        runId: parsed.runId,
+        runFile: parsed.runFile ?? `${SHORTLIST_RUNS_DIR}/${name}`,
+        at: typeof parsed.at === 'string' ? parsed.at : null,
+        target: parsed.target ?? null,
+        room: parsed.room ?? null,
+        queueBefore: parsed.queueBefore ?? null,
+        readyBefore: parsed.readyBefore ?? null,
+        queueBreakdown: parsed.queueBreakdown ?? null,
+        decided: parsed.decided ?? 0,
+        selectedCount: Number.isInteger(parsed.selectedCount) ? parsed.selectedCount : (Array.isArray(parsed.selected) ? parsed.selected.length : 0),
+        selected: Array.isArray(parsed.selected) ? parsed.selected : [],
+        excludedCount: Number.isInteger(parsed.excludedCount) ? parsed.excludedCount : (Array.isArray(parsed.excluded) ? parsed.excluded.length : 0),
+        excluded: Array.isArray(parsed.excluded) ? parsed.excluded : [],
+        skipped: parsed.skipped ?? {},
+        needsReview: Array.isArray(parsed.needsReview) ? parsed.needsReview : [],
+        refusals: Array.isArray(parsed.refusals) ? parsed.refusals : [],
+      });
+    } catch {
+      // Skip corrupt shortlist run files in read-only report
+    }
+  }
+  runs.sort((a, b) => String(b.at ?? '').localeCompare(String(a.at ?? '')) || b.runId.localeCompare(a.runId));
+  return runs;
 }
 
 function reviewReasonsOf(decision, extraReasons = null) {
@@ -744,6 +866,17 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
   }
 
   const skipped = {};
+  const excluded = [];
+  const addExcluded = (job, reason, detail = null) => {
+    if (excluded.length >= MAX_EXCLUSIONS_LISTED) return;
+    excluded.push({
+      jobId: job.id,
+      title: job.title ?? null,
+      company: job.company ?? null,
+      reason,
+      detail: detail ?? null,
+    });
+  };
   const noDescription = [];
   const needsVariant = [];
   const needsReview = [];
@@ -757,23 +890,29 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
   for (const job of candidates) {
     if (!unattendedRoute(job)) {
       count(skipped, 'not-unattended-source');
+      addExcluded(job, 'not-unattended-source', 'No enabled unattended Greenhouse (non-EU), Lever, or LinkedIn Easy Apply route.');
       continue;
     }
     if (readDescriptionText(home, job) === null) {
       count(skipped, 'no-description');
       if (noDescription.length < MAX_LISTED) noDescription.push(job.id);
+      addExcluded(job, 'no-description', 'Job has no saved description.');
       continue;
     }
     if (currentCvDecision(job, { home, profilesDoc })) continue;
     if (decided >= MAX_DECISIONS_PER_CALL) {
       count(skipped, 'decision-limit');
+      addExcluded(job, 'decision-limit', 'Reached per-call CV decision limit.');
       continue;
     }
     try {
       if (job.cvDecision && typeof job.cvDecision === 'object' && !Array.isArray(job.cvDecision)) {
         const res = recomputeCvDecision(home, job.id, { now });
         if (res.recomputed) decided += 1;
-        if (!res.fresh) count(skipped, 'stale-decision');
+        if (!res.fresh) {
+          count(skipped, 'stale-decision');
+          addExcluded(job, 'stale-decision', 'Saved CV decision is stale.');
+        }
       } else {
         decideCvForJob(home, {}, { jobId: job.id, now });
         decided += 1;
@@ -781,6 +920,7 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
     } catch (err) {
       if (!(err instanceof UserError)) throw err;
       count(skipped, 'decide-failed');
+      addExcluded(job, 'decide-failed', err.message);
     }
   }
 
@@ -792,11 +932,24 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
   const allJobs = Object.values(jobsOf(jobsDoc)).filter((job) => job && typeof job === 'object');
   const queued = allJobs.filter((job) => job.status === 'potential');
   const queueBefore = queued.length;
+  const heldKeySet = buildHeldKeySet(pendingDoc);
+  const queueBreakdown = classifyQueuedJobs(home, queued, {
+    config,
+    profilesDoc,
+    jobsDoc,
+    appsDoc,
+    pendingDoc,
+    heldKeySet,
+    isRouteRejected,
+    now,
+    timeZone,
+  });
+  const readyBefore = queueBreakdown.ready;
   const target = wantedMax ?? Math.min(QUEUE_MAX, Math.max(QUEUE_MIN, 2 * effectiveCap(config).effectiveCap));
-  const room = Math.max(0, target - queueBefore);
+  const room = Math.max(0, target - readyBefore);
 
   const taken = new Set(queued.map((job) => companyKey(job.company)).filter(Boolean));
-  const ranked = [];
+  const preGateCandidates = [];
   for (const job of allJobs.filter(isNewJob)) {
     if (!unattendedRoute(job) || readDescriptionText(home, job) === null) continue;
     const decision = currentCvDecision(job, { home, profilesDoc });
@@ -804,20 +957,24 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
     if (VARIANT_ACTIONS.has(decision.action)) {
       count(skipped, 'needs-variant');
       if (needsVariant.length < MAX_LISTED) needsVariant.push(job.id);
+      addExcluded(job, 'needs-variant', 'Job needs a tailored CV variant.');
       continue;
     }
     if (decision.action !== 'use') {
       count(skipped, 'cv');
+      addExcluded(job, 'cv', 'CV decision action is not use.');
       continue;
     }
     if (decision.needsReview === true || decision.unverifiedExternalCandidate === true) {
       count(skipped, 'needs-review');
       if (needsReview.length < MAX_LISTED) needsReview.push(reviewSummary(job, decision));
+      addExcluded(job, 'needs-review', reviewReasonsOf(decision).join(' '));
       continue;
     }
     const overlap = typeof decision.overlapPercent === 'number' ? decision.overlapPercent : 0;
     if (overlap < UNATTENDED_MATCH_PERCENT) {
       count(skipped, 'low-match');
+      addExcluded(job, 'low-match', `CV match overlap ${overlap}% is below ${UNATTENDED_MATCH_PERCENT}%.`);
       continue;
     }
     const profile = decision.profileId
@@ -825,14 +982,16 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
       : profiles.find((item) => item && item.cvId === decision.cvId);
     if (!profile || (onlyProfiles.length > 0 && !onlyProfiles.includes(profile.id))) {
       count(skipped, 'profile');
+      addExcluded(job, 'profile', 'Job does not match requested search profile.');
       continue;
     }
-    ranked.push({ job, profile, decision, overlap, matchedSkills: Array.isArray(decision.matchedSkills) ? decision.matchedSkills : [], fitSummary: decision.fitSummary ?? null });
+    preGateCandidates.push({ job, profile, decision, overlap, matchedSkills: Array.isArray(decision.matchedSkills) ? decision.matchedSkills : [], fitSummary: decision.fitSummary ?? null });
   }
-  ranked.sort((a, b) => b.overlap - a.overlap || timeOf(b.job.lastSeenAt) - timeOf(a.job.lastSeenAt) || a.job.id.localeCompare(b.job.id));
+  preGateCandidates.sort((a, b) => b.overlap - a.overlap || timeOf(b.job.lastSeenAt) - timeOf(a.job.lastSeenAt) || a.job.id.localeCompare(b.job.id));
 
-  const selected = [];
-  for (const { job, profile, decision, overlap, matchedSkills, fitSummary } of ranked) {
+  const gatePassing = [];
+  for (const cand of preGateCandidates) {
+    const { job, profile, decision } = cand;
     const probe = { ...job, status: 'potential', selectedProfileId: profile.id };
     const evaluation = evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pendingDoc, job: probe, mode: 'auto', now, timeZone, ignorePacing: true });
     const nonFirmGates = evaluation.route.source === 'linkedin'
@@ -841,28 +1000,51 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
     const failedPrereq = evaluation.gates.find((gate) => nonFirmGates.includes(gate.gate) && !gate.ok);
     if (failedPrereq) {
       count(skipped, failedPrereq.gate);
+      addExcluded(job, failedPrereq.gate, failedPrereq.reason);
       continue;
     }
     if (evaluation.firmLimits.hasFailure) {
       const onlyWorkType = evaluation.firmLimits.failures.every((item) => item.dimension === 'workType');
-      count(skipped, onlyWorkType ? 'worktype' : 'firm-limits');
+      const reasonKey = onlyWorkType ? 'worktype' : 'firm-limits';
+      count(skipped, reasonKey);
+      addExcluded(job, reasonKey, evaluation.firmLimits.failures.map((item) => item.reason).filter(Boolean).join(' '));
       continue;
     }
     if (evaluation.firmLimits.hasUnknown) {
       count(skipped, 'needs-review');
+      const extraReasons = evaluation.firmLimits.unknowns.map((item) => item.reason).filter(Boolean);
       if (needsReview.length < MAX_LISTED) {
-        const extraReasons = evaluation.firmLimits.unknowns.map((item) => item.reason).filter(Boolean);
         needsReview.push(reviewSummary(job, decision, extraReasons));
       }
+      addExcluded(job, 'needs-review', extraReasons.join(' '));
       continue;
     }
+    gatePassing.push({ ...cand, evaluation });
+  }
+
+  const { feedbackDoc, rejections } = loadEffectiveFeedback(home, { jobsDoc, appsDoc, pendingDoc });
+  const ranked = gatePassing.map((cand) => {
+    const fb = evaluateJobFeedback(home, cand.job, { rejections, description: readDescriptionText(home, cand.job) });
+    return { ...cand, learnedPenalty: fb.learnedPenalty, learnedNote: fb.learnedNote };
+  });
+  ranked.sort((a, b) => (
+    ((b.overlap - b.learnedPenalty) - (a.overlap - a.learnedPenalty))
+    || (b.overlap - a.overlap)
+    || (timeOf(b.job.lastSeenAt) - timeOf(a.job.lastSeenAt))
+    || a.job.id.localeCompare(b.job.id)
+  ));
+
+  const selected = [];
+  for (const { job, profile, overlap, matchedSkills, fitSummary, evaluation, learnedPenalty, learnedNote } of ranked) {
     if (selected.length >= room) {
       count(skipped, 'queue-full');
+      addExcluded(job, 'queue-full', `Ready shortlist target (${target}) is full.`);
       continue;
     }
     const key = companyKey(job.company);
     if (key && taken.has(key)) {
       count(skipped, 'company-queued');
+      addExcluded(job, 'company-queued', `Another job from ${job.company ?? key} is already queued.`);
       continue;
     }
     let sel;
@@ -872,6 +1054,7 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
       if (!(err instanceof UserError)) throw err;
       count(skipped, 'refused');
       if (refusals.length < MAX_LISTED) refusals.push({ jobId: job.id, reason: err.message });
+      addExcluded(job, 'refused', err.message);
       continue;
     }
     const committed = sel?.selected?.[0]?.cvMatch;
@@ -879,19 +1062,60 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
     const committedSkills = Array.isArray(committed?.matchedSkills) ? committed.matchedSkills : matchedSkills;
     const committedFitSummary = committed?.fitSummary ?? fitSummary ?? null;
     if (key) taken.add(key);
-    selected.push(summary(job, profile, committedOverlap, committedSkills, evaluation.route, committedFitSummary));
+    selected.push(summary(job, profile, committedOverlap, committedSkills, evaluation.route, committedFitSummary, { learnedPenalty, learnedNote }));
   }
 
-  return {
-    selected,
-    queueBefore,
+  const runId = `sl-${now.replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z')}-${randomBytes(3).toString('hex')}`;
+  const runFile = `${SHORTLIST_RUNS_DIR}/${runId}.json`;
+  const runRecord = {
+    schemaVersion: SCHEMA_VERSION,
+    kind: 'shortlist-run',
+    runId,
+    runFile,
+    at: now,
     target,
+    room,
+    queueBefore,
+    readyBefore,
+    queueBreakdown,
+    decided,
+    selectedCount: selected.length,
+    selected,
+    excludedCount: excluded.length,
+    excluded,
+    skipped,
+    needsVariant,
+    needsReview,
+    noDescription,
+    refusals,
+  };
+  persistShortlistRun(home, runRecord);
+
+  const suggestion = computeTopSuggestion({
+    rejections,
+    config,
+    profilesDoc,
+    dismissedSuggestions: feedbackDoc.dismissedSuggestions,
+  });
+
+  return {
+    runId,
+    runFile,
+    at: now,
+    selected,
+    excluded,
+    queueBefore,
+    readyBefore,
+    queueBreakdown,
+    target,
+    room,
     decided,
     skipped,
     needsVariant,
     needsReview,
     noDescription,
     refusals,
+    suggestion,
     note: `Only jobs with a saved description, a current CV match of ${UNATTENDED_MATCH_PERCENT}% or more without review triggers, a Greenhouse (not EU), Lever or LinkedIn Easy Apply source and passing source, work type, firm limits, CV, blocklist, duplicate and company checks were shortlisted, at most one per company. Generic-only matches, unverified must-haves, and unknown firm-limit checks were left in needsReview. Nothing was opened or sent. ${UNTRUSTED_NOTE}`,
   };
 }
@@ -996,6 +1220,36 @@ export function reportAutopilot(home, { since = null, now = new Date().toISOStri
     .sort((a, b) => b.overlapPercent - a.overlapPercent || a.jobId.localeCompare(b.jobId))
     .slice(0, MAX_BLOCKED_LISTED);
 
+  const queued = Object.values(jobs).filter((job) => job && typeof job === 'object' && job.status === 'potential');
+  const heldKeySet = buildHeldKeySet(pendingDoc);
+  const queueBreakdown = classifyQueuedJobs(home, queued, {
+    config,
+    profilesDoc,
+    jobsDoc,
+    appsDoc,
+    pendingDoc,
+    heldKeySet,
+    isRouteRejected,
+    now,
+    timeZone,
+  });
+
+  const allRuns = readShortlistRuns(home);
+  const lastShortlist = allRuns[0] ?? null;
+  const runsSince = allRuns.filter((run) => {
+    const ms = typeof run.at === 'string' ? Date.parse(run.at) : Number.NaN;
+    return !Number.isNaN(ms) && ms >= fromMs;
+  }).slice(0, 10);
+  const shortlistRuns = runsSince.length > 0 ? runsSince : (lastShortlist ? [lastShortlist] : []);
+
+  const { feedbackDoc, rejections } = loadEffectiveFeedback(home, { jobsDoc, appsDoc, pendingDoc });
+  const feedbackSuggestion = computeTopSuggestion({
+    rejections,
+    config,
+    profilesDoc,
+    dismissedSuggestions: feedbackDoc.dismissedSuggestions,
+  });
+
   return {
     generatedAt: now,
     autopilot: { on: status.autopilot.on, enabledAt: status.autopilot.enabledAt },
@@ -1027,9 +1281,18 @@ export function reportAutopilot(home, { since = null, now = new Date().toISOStri
       shortlisted: ready.shortlisted,
       ready: readiness.queue.ready,
       eligible: readiness.queue.eligible,
+      manual: queueBreakdown.manual,
+      held: queueBreakdown.held,
+      blocked: queueBreakdown.blocked,
       unattendedEnabled: readiness.queue.unattendedEnabled,
       canSendNow: readiness.canSendNow,
       bySource: readiness.queue.bySource,
+    },
+    lastShortlist,
+    shortlistRuns,
+    feedback: {
+      activeRejections: rejections.length,
+      suggestion: feedbackSuggestion,
     },
     routes: readiness.routes,
     nextRestart: readiness.nextRestart,
