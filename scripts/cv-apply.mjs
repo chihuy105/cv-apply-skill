@@ -42,7 +42,20 @@ import { checkChromeSession, chromeScript, ingestChromeDetails, ingestChromeRun,
 import { addManualJobFromInput } from './lib/manual.mjs';
 import { forgetDescription, showJob } from './lib/descriptions.mjs';
 import { parseSearchUrl } from './lib/search-url.mjs';
-import { listApplications, listJobs, markApplicationSynced, recordApplication, selectJobs, unselectJobs, updateApplication } from './lib/applications.mjs';
+import {
+  bindApplicationsAccount,
+  checkApplicationsAccount,
+  listApplications,
+  listJobs,
+  markApplicationSynced,
+  reconcileApplications,
+  recordApplication,
+  selectJobs,
+  switchApplicationsAccount,
+  syncApplication,
+  unselectJobs,
+  updateApplication,
+} from './lib/applications.mjs';
 import { abortBrowserApply, startBrowserApply } from './lib/browser-apply.mjs';
 import { abortApply, completeSubmit, forgetSubmission, listPending, prepareApply, readyApply, releaseHold, removePending } from './lib/apply.mjs';
 import { closeApplyWindow, fillApply, questionsApply, resultApply, reviewApply, sendApply } from './lib/apply-run.mjs';
@@ -82,17 +95,20 @@ const USAGE = `Usage: cv-apply <command>
   job show <jobId>            (the job and its saved description)
   job tags <jobId>            (the job's ranked core tags from its title and saved description)
   job forget <jobId>          (deletes the job's saved description)
+  apply account [--bind | --switch --confirmed]  (compares, binds or switches the CVBuilderKit account using fresh list_cvs JSON on stdin)
+  apply reconcile --confirmed (claims listed unowned unsynced jobIds for the confirmed account on stdin)
+  apply sync <jobId>          (fresh list_cvs account on stdin; prints CVBuilderKit payload only when binding and owner match)
   apply record                (one application as JSON on stdin)
-  apply mark-synced <jobId> --remote-id <uuid>
+  apply mark-synced <jobId> --remote-id <uuid>  (fresh list_cvs account on stdin)
   apply update                (status or notes update as JSON on stdin)
   apply list [--status <s...>] [--unsynced]
   apply questions <jobId> [--route <id|source>]  (reads a Greenhouse, Lever or Ashby job's application form; an Ashby form in a read-only window; sends nothing)
   apply prepare <jobId> [--route <id|source>] [--allow-same-company] [--unattended]  (builds and checks the apply plan; sends nothing)
   apply ready  (read-only: every shortlisted job's blockers and open questions, and applications not on CVBuilderKit yet)
-  apply browser-start <jobId> [--route chrome|devtools|other] / apply browser-abort <jobId>  (marks an application you submit in another browser; no other application starts until it is recorded or dropped)
+  apply browser-start <jobId> [--route chrome|devtools|other] / apply browser-abort <jobId>  (marks an application you submit in another browser, reading fresh list_cvs account on stdin for browser-start; no other application starts until it is recorded or dropped)
   apply fill <jobId>            (fills the job's Greenhouse, Lever or Ashby form in its own window and stops for review with a send token; sends nothing)
   apply review <jobId>          (reads the open form window again; sends nothing)
-  apply send <jobId> --token <token>  (sends the reviewed Greenhouse, Lever or Ashby form once; only after the user typed send, or for an unattended Greenhouse or Lever plan with the passed auto review as JSON on stdin)
+  apply send <jobId> --token <token>  (sends the reviewed Greenhouse, Lever, Ashby or LinkedIn Easy Apply form once with the fresh list_cvs account on stdin, plus separate autoReview for an unattended plan)
   apply result <jobId>          (reads the form window again after apply send; never clicks)
   apply abort <jobId>
   apply pending [confirm|remove <jobId>]
@@ -278,6 +294,18 @@ function optionalRoute(raw) {
   return trimmed;
 }
 
+function readAccountStdin(label) {
+  const rawText = process.stdin.isTTY ? '' : readStdin();
+  if (!rawText.trim()) {
+    throw new UserError(`${label} needs the fresh list_cvs account as JSON on stdin (for example {"account": {"email": "..."}}).`);
+  }
+  const parsed = parseJson(rawText, label);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !Object.hasOwn(parsed, 'account')) {
+    throw new UserError(`${label} needs JSON containing account.email from list_cvs.`);
+  }
+  return parsed;
+}
+
 async function run(argv) {
   const { values, positionals } = parseArgs({
     args: argv,
@@ -308,6 +336,7 @@ async function run(argv) {
       unattended: { type: 'boolean' },
       token: { type: 'string' },
       bind: { type: 'boolean' },
+      switch: { type: 'boolean' },
       'max-writes': { type: 'string' },
       search: { type: 'string' },
       since: { type: 'string' },
@@ -466,13 +495,37 @@ async function run(argv) {
       }
       throw usage();
     case 'apply':
+      if (sub === 'account' && rest.length === 0) {
+        if (values.bind && values.switch) throw new UserError('Pass either --bind or --switch, not both.');
+        const input = readAccountStdin('apply account');
+        if (values.bind === true) {
+          print(bindApplicationsAccount(home, input));
+        } else if (values.switch === true) {
+          print(switchApplicationsAccount(home, input, { confirmed: values.confirmed === true }));
+        } else {
+          if (values.confirmed === true) throw new UserError('--confirmed applies only with apply account --switch.');
+          print(checkApplicationsAccount(home, input));
+        }
+        return 0;
+      }
+      if (sub === 'reconcile' && rest.length === 0) {
+        const input = readAccountStdin('apply reconcile');
+        print(reconcileApplications(home, input, { confirmed: values.confirmed === true }));
+        return 0;
+      }
+      if (sub === 'sync' && rest.length === 1) {
+        const input = readAccountStdin('apply sync');
+        print(syncApplication(home, rest[0], { account: input }));
+        return 0;
+      }
       if (sub === 'record' && rest.length === 0) {
         print(recordApplication(home, parseJson(readStdin(), 'The application input')));
         return 0;
       }
       if (sub === 'mark-synced' && rest.length === 1) {
         if (!values['remote-id']) throw new UserError('apply mark-synced needs --remote-id <uuid>.');
-        print(markApplicationSynced(home, rest[0], values['remote-id']));
+        const input = readAccountStdin('apply mark-synced');
+        print(markApplicationSynced(home, rest[0], values['remote-id'], { account: input }));
         return 0;
       }
       if (sub === 'update' && rest.length === 0) {
@@ -489,7 +542,8 @@ async function run(argv) {
         return 0;
       }
       if (sub === 'browser-start' && rest.length === 1) {
-        print(startBrowserApply(home, rest[0], { route: values.route ?? 'chrome' }));
+        const input = readAccountStdin('apply browser-start');
+        print(startBrowserApply(home, rest[0], { route: values.route ?? 'chrome', account: input }));
         return 0;
       }
       if (sub === 'browser-abort' && rest.length === 1) {
@@ -515,9 +569,20 @@ async function run(argv) {
         return result.outcome === 'review' ? 0 : 3;
       }
       if (sub === 'send' && rest.length === 1) {
-        const raw = process.stdin.isTTY ? '' : readStdin();
-        const autoReview = raw.trim() ? parseJson(raw, 'The auto review input') : null;
-        const result = await sendApply(home, rest[0], { browserFactory: formBrowserFactory, linkedinBrowserFactory, token: values.token, autoReview });
+        const parsed = readAccountStdin('apply send');
+        for (const key of Object.keys(parsed)) {
+          if (!['account', 'autoReview', 'cvs'].includes(key)) {
+            throw new UserError(`apply send stdin has an unknown field "${key}"; pass {"account": ...} and optional "autoReview".`);
+          }
+        }
+        const autoReview = Object.hasOwn(parsed, 'autoReview') ? parsed.autoReview : null;
+        const result = await sendApply(home, rest[0], {
+          browserFactory: formBrowserFactory,
+          linkedinBrowserFactory,
+          token: values.token,
+          account: { account: parsed.account },
+          autoReview,
+        });
         print(result);
         return result.outcome === 'sent' ? 0 : 3;
       }

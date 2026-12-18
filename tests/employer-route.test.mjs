@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { listJobs, recordApplication, selectJobs } from '../scripts/lib/applications.mjs';
+import { bindApplicationsAccount, listJobs, recordApplication, selectJobs, syncApplication } from '../scripts/lib/applications.mjs';
 import {
   abortApply,
   beginSubmit,
@@ -48,6 +48,8 @@ const TZ = 'Asia/Ho_Chi_Minh';
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
 const PDF_BYTES = Buffer.from('%PDF-1.4\n1 0 obj << /Type /Pages /Count 1 /Kids [2 0 R] >> endobj\n2 0 obj << /Type /Page >> endobj\n%%EOF\n', 'latin1');
 const FAST_LIMITS = { formReadyMs: 50, resumeMs: { greenhouse: 50, lever: 50, ashby: 50, linkedin: 50 }, pollMs: 1, settleMs: 1, suggestMs: 5, passes: 3, confirmMs: 5, resultMs: 5, strikes: 3, linkedinPages: 10 };
+const ACCOUNT_EMAIL = 'alex@example.com';
+const LIVE_ACCOUNT = { account: { email: ACCOUNT_EMAIL } };
 
 function runCli(home, args, { input = undefined, env = {} } = {}) {
   return spawnSync(process.execPath, [cliPath, ...args], {
@@ -146,6 +148,7 @@ function setupProfileAndApplicant(home, { linkedin = true, greenhouse = false, l
     config.browser.profileDir = 'browser-profile';
     config.browser.signedInAt = NOW;
   });
+  bindApplicationsAccount(home, LIVE_ACCOUNT, { now: NOW });
 }
 
 function minimalGreenhousePayload(id = 4012345, { host = 'job-boards.greenhouse.io', board = 'examplecorp', extraQuestionLabel = 'Why Example Corp?' } = {}) {
@@ -530,14 +533,17 @@ test('1. Gap 4 end-to-end: LinkedIn non-Easy-Apply then Greenhouse US discovers 
   assert.equal(filled.outcome, 'review');
   assert.equal(harness.openedUrls[0], 'https://job-boards.greenhouse.io/examplecorp/jobs/4012345');
 
-  const sent = sendApply(home, 'linkedin:4000000001', { browserFactory: harness.factory, token: filled.sendToken, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+  const sent = sendApply(home, 'linkedin:4000000001', { browserFactory: harness.factory, token: filled.sendToken, account: LIVE_ACCOUNT, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
   assert.equal(sent.outcome, 'sent');
+  assert.equal('mcpPayload' in sent, false);
   const apps = readDocument(home, 'applications').applications;
   assert.equal(apps.length, 1);
   assert.equal(apps[0].jobId, 'linkedin:4000000001');
   assert.equal(apps[0].routeJobId, 'greenhouse:4012345');
   assert.equal(apps[0].source, 'greenhouse');
+  assert.equal(apps[0].accountEmail, ACCOUNT_EMAIL);
   assert.deepEqual(apps[0].identityKeys, ['linkedin:4000000001', 'greenhouse:4012345']);
+  assert.equal(syncApplication(home, 'linkedin:4000000001', { account: LIVE_ACCOUNT }).mcpPayload.externalJobKey, 'linkedin:4000000001');
 });
 
 test('2. Reverse discovery order, Lever/Ashby board-list descriptions, and Lever/Greenhouse EU upgrades on primary and alternate records', async (t) => {
@@ -944,7 +950,7 @@ test('8. Persisted destination routes resultApply, closeApplyWindow, and recordA
   // Turning off Greenhouse before send must block beginSubmit
   updateDocument(home, 'config', (config) => disableApply(config, 'greenhouse'));
   assert.throws(
-    () => beginSubmit(home, { jobId: 'linkedin:4000000070', token: filled.sendToken, planSha256: filled.planSha256, screenSha256: filled.screenSha256, now: NOW, timeZone: TZ }),
+    () => beginSubmit(home, { jobId: 'linkedin:4000000070', token: filled.sendToken, planSha256: filled.planSha256, screenSha256: filled.screenSha256, account: LIVE_ACCOUNT, now: NOW, timeZone: TZ }),
     (err) => err instanceof UserError && /Applying on Greenhouse is off/.test(err.message),
   );
 
@@ -967,7 +973,7 @@ test('8. Persisted destination routes resultApply, closeApplyWindow, and recordA
   updateDocument(home, 'config', (config) => enableApply(config, 'greenhouse', false, NOW));
   abortApply(home, 'linkedin:4000000070', { now: NOW });
   const filled2 = fillApply(home, 'linkedin:4000000070', { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
-  const sent2 = sendApply(home, 'linkedin:4000000070', { browserFactory: harness.factory, token: filled2.sendToken, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+  const sent2 = sendApply(home, 'linkedin:4000000070', { browserFactory: harness.factory, token: filled2.sendToken, account: LIVE_ACCOUNT, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
   assert.equal(sent2.outcome, 'unconfirmed');
 
   updateDocument(home, 'config', (config) => disableApply(config, 'greenhouse'));
@@ -1449,15 +1455,21 @@ test('12. browser-apply.mjs canonicalization, unified duplicate/pending guard, a
     };
   });
 
-  // Starting via alternate ID canonicalizes jobId, records routeJobId and identityKeys, and refreshing updates the same marker
-  const startedAlt = startBrowserApply(home, 'greenhouse:710001', { route: 'chrome', now: NOW });
+  // Starting via alternate ID canonicalizes jobId, records routeJobId and identityKeys, and refreshing updates the same marker without relabeling
+  assert.throws(
+    () => startBrowserApply(home, 'greenhouse:710001', { route: 'chrome', account: { account: { email: 'other@example.com' } }, now: NOW }),
+    (err) => err instanceof UserError && /alex@example\.com/.test(err.message),
+  );
+  const startedAlt = startBrowserApply(home, 'greenhouse:710001', { route: 'chrome', account: LIVE_ACCOUNT, now: NOW });
   assert.equal(startedAlt.jobId, 'linkedin:4200000001');
   assert.equal(startedAlt.routeJobId, 'greenhouse:710001');
+  assert.equal(startedAlt.accountEmail, ACCOUNT_EMAIL);
   assert.deepEqual(startedAlt.identityKeys, ['linkedin:4200000001', 'greenhouse:710001', 'greenhouse:710002']);
 
-  const refreshed = startBrowserApply(home, 'linkedin:4200000001', { route: 'devtools', now: '2026-12-01T10:05:00.000Z' });
+  const refreshed = startBrowserApply(home, 'linkedin:4200000001', { route: 'devtools', account: LIVE_ACCOUNT, now: '2026-12-01T10:05:00.000Z' });
   assert.equal(refreshed.jobId, 'linkedin:4200000001');
   assert.equal(refreshed.routeJobId, undefined);
+  assert.equal(refreshed.accountEmail, ACCOUNT_EMAIL);
   assert.equal(openBrowserApplies(home).length, 1);
 
   // Untrusted applyUrl-linked separate job must NOT drop or abort the open marker
@@ -1473,17 +1485,25 @@ test('12. browser-apply.mjs canonicalization, unified duplicate/pending guard, a
   assert.equal(rightAbort.dropped, true);
   assert.equal(openBrowserApplies(home).length, 0);
 
+  // Refreshing an open legacy browser apply (no accountEmail) must never relabel it
+  updateDocument(home, 'pending', (doc) => {
+    doc.browserApplies = [{ jobId: 'linkedin:4200000001', route: 'chrome', identityKeys: ['linkedin:4200000001', 'greenhouse:710001', 'greenhouse:710002'], startedAt: NOW }];
+  });
+  const refreshedLegacy = startBrowserApply(home, 'greenhouse:710001', { route: 'devtools', account: LIVE_ACCOUNT, now: '2026-12-01T10:06:00.000Z' });
+  assert.equal(refreshedLegacy.accountEmail, null);
+  abortBrowserApply(home, 'linkedin:4200000001');
+
   // Unified duplicate guard in applications.json (canonical, alternate, and applyUrl-linked in both directions)
   for (const appJobId of ['linkedin:4200000001', 'greenhouse:710001', 'greenhouse:710002']) {
     updateDocument(home, 'applications', (doc) => {
       doc.applications = [{ jobId: appJobId, title: 'Role', company: 'BrowserCo', source: 'greenhouse', mode: 'manual', appliedDate: '2026-12-01', status: 'applied' }];
     });
     assert.throws(
-      () => startBrowserApply(home, 'linkedin:4200000001', { now: NOW }),
+      () => startBrowserApply(home, 'linkedin:4200000001', { account: LIVE_ACCOUNT, now: NOW }),
       (err) => err instanceof UserError && /already marked applied/.test(err.message),
     );
     assert.throws(
-      () => startBrowserApply(home, 'greenhouse:710002', { now: NOW }),
+      () => startBrowserApply(home, 'greenhouse:710002', { account: LIVE_ACCOUNT, now: NOW }),
       (err) => err instanceof UserError && /already marked applied/.test(err.message),
     );
   }
@@ -1494,11 +1514,11 @@ test('12. browser-apply.mjs canonicalization, unified duplicate/pending guard, a
     doc.pending = [{ jobId: 'greenhouse:710001', source: 'greenhouse', title: 'Role', company: 'BrowserCo', localDate: '2026-12-01', submittedAt: NOW }];
   });
   assert.throws(
-    () => startBrowserApply(home, 'linkedin:4200000001', { now: NOW }),
+    () => startBrowserApply(home, 'linkedin:4200000001', { account: LIVE_ACCOUNT, now: NOW }),
     (err) => err instanceof UserError && /pending submit/.test(err.message),
   );
   assert.throws(
-    () => startBrowserApply(home, 'greenhouse:710002', { now: NOW }),
+    () => startBrowserApply(home, 'greenhouse:710002', { account: LIVE_ACCOUNT, now: NOW }),
     (err) => err instanceof UserError && /pending submit/.test(err.message),
   );
   updateDocument(home, 'pending', (doc) => { doc.pending = []; });
@@ -1506,12 +1526,12 @@ test('12. browser-apply.mjs canonicalization, unified duplicate/pending guard, a
   // Refuses missing or malformed applications.json
   writeFileSync(join(home, 'applications.json'), JSON.stringify({ schemaVersion: 1, applications: {} }), { mode: 0o600 });
   assert.throws(
-    () => startBrowserApply(home, 'linkedin:4200000001', { now: NOW }),
+    () => startBrowserApply(home, 'linkedin:4200000001', { account: LIVE_ACCOUNT, now: NOW }),
     (err) => err instanceof UserError && /invalid applications list/.test(err.message),
   );
   rmSync(join(home, 'applications.json'));
   assert.throws(
-    () => startBrowserApply(home, 'linkedin:4200000001', { now: NOW }),
+    () => startBrowserApply(home, 'linkedin:4200000001', { account: LIVE_ACCOUNT, now: NOW }),
     (err) => err instanceof UserError && /applications\.json is missing/.test(err.message),
   );
 });

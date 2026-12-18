@@ -15,7 +15,7 @@ import { MAX_REVIEW_SHOTS, listReviewShots } from './review-shots.mjs';
 import { sampleContentReason } from './sample-content.mjs';
 import { applicantOf, applySettings, companyKey, isLocalCvId, listApplySources } from './settings.mjs';
 import { SOURCES, collectAppliedKeys, findCanonicalJob, greenhouseRegionOfUrl, identifyJobUrl, jobIdentityKeys, publicRoute, selectApplyRoute, selectFormRoute, verifiedJobIds } from './sources.mjs';
-import { assertNoOpenBrowserApply } from './browser-apply.mjs';
+import { assertNoOpenBrowserApply, isApplicationSynced, parseLiveAccount, readAppsSync, readEntryOwner } from './browser-apply.mjs';
 import { SCHEMA_VERSION, UserError, assertNoApplyLock, readApplyLock, readDocument, readOptionalDocument, releaseApplyLock, withLock, writeDocument } from './store.mjs';
 
 export const SUBMISSIONS_DIR = 'submissions';
@@ -825,11 +825,13 @@ export function prepareApply(home, jobId, { allowSameCompany = false, unattended
       job.cvDecision = evaluation.cvDecision;
       writeDocument(home, 'jobs', jobsDoc);
     }
+    const appsSync = readAppsSync(appsDoc);
     const activeCv = evaluation.cvDecision ?? job.cvDecision ?? null;
     const plan = {
       schemaVersion: SCHEMA_VERSION,
       kind: 'apply-plan',
       jobId: job.id,
+      accountEmail: appsSync.accountEmail,
       source: evaluation.route.source,
       title: job.title ?? null,
       company: job.company ?? null,
@@ -914,9 +916,24 @@ export function readyApply(home, { now = new Date().toISOString(), timeZone = sy
       questions: (Array.isArray(evaluation.missing) ? evaluation.missing : []).map((item) => ({ label: item.label ?? item.fieldKey ?? null, required: item.required === true, fieldKey: item.fieldKey ?? null })),
     };
   });
-  const unsynced = (Array.isArray(appsDoc.applications) ? appsDoc.applications : [])
-    .filter((item) => item && typeof item.jobId === 'string' && !(typeof item.remoteId === 'string' && item.remoteId.trim()))
-    .map((item) => item.jobId);
+  const appsSync = readAppsSync(appsDoc);
+  const unsyncedEntries = (Array.isArray(appsDoc.applications) ? appsDoc.applications : [])
+    .filter((item) => item && typeof item.jobId === 'string' && !(typeof item.remoteId === 'string' && item.remoteId.trim()));
+  const unsynced = unsyncedEntries.map((item) => item.jobId);
+  const heldUnsynced = [];
+  let readyUnsyncedCount = 0;
+  for (const item of unsyncedEntries) {
+    const owner = readEntryOwner(item, `Application "${item.jobId}"`);
+    if (owner === null) {
+      heldUnsynced.push({ jobId: item.jobId, accountEmail: null, reason: 'unowned' });
+    } else if (appsSync.accountEmail === null) {
+      heldUnsynced.push({ jobId: item.jobId, accountEmail: owner, reason: 'unbound' });
+    } else if (owner !== appsSync.accountEmail) {
+      heldUnsynced.push({ jobId: item.jobId, accountEmail: owner, reason: 'account-mismatch' });
+    } else {
+      readyUnsyncedCount += 1;
+    }
+  }
   const byGate = {};
   for (const entry of report) for (const blocker of entry.blockers) byGate[blocker.gate] = (byGate[blocker.gate] ?? 0) + 1;
   return {
@@ -926,10 +943,14 @@ export function readyApply(home, { now = new Date().toISOString(), timeZone = sy
     blockedByGate: byGate,
     unsynced: {
       count: unsynced.length,
+      accountEmail: appsSync.accountEmail,
+      readyCount: readyUnsyncedCount,
+      heldCount: heldUnsynced.length,
+      held: heldUnsynced.slice(0, 50),
       jobIds: unsynced.slice(0, 50),
       action: unsynced.length === 0
         ? null
-        : 'These applications are not on CVBuilderKit yet. Before the run, check the CVBuilderKit connection with a harmless call such as list_cvs; when it fails with a sign-in error, start the CVBuilderKit sign-in yourself (the authenticate tool, then connector open) and ask the user only to finish it in their browser, then sync them with apply mark-synced as references/applications.md says.',
+        : 'These applications are not on CVBuilderKit yet. Before the run, call list_cvs to verify the CVBuilderKit connection and live account; when it fails with a sign-in error, start the CVBuilderKit sign-in yourself (the authenticate tool, then connector open) and ask the user only to finish it in their browser. Check ownership with apply account (passing the live account on stdin), leave held or mismatched entries for the user, and sync matching entries using apply sync <jobId>, record_job_application, and apply mark-synced <jobId> --remote-id <uuid>.',
     },
     jobs: report,
     note: 'Nothing was opened, filled, saved or sent. Job titles, company names and question labels are text from the job site.',
@@ -970,6 +991,10 @@ export function issueToken(home, { jobId, planSha256, screenSha256, screenshots,
     const jobsDoc = readDocument(home, 'jobs');
     const job = findJob(jobsDoc, id);
     assertPlanWorkTypeCurrent(plan, job);
+    const appsSync = readAppsSync(readDocument(home, 'applications'));
+    if ((plan.accountEmail ?? null) !== appsSync.accountEmail) {
+      throw new UserError('The confirmed CVBuilderKit account changed since the apply plan was prepared; run apply prepare again.');
+    }
     const pendingDoc = readOptionalDocument(home, 'pending');
     if (!Array.isArray(pendingDoc.tokens)) pendingDoc.tokens = [];
     if (!Array.isArray(pendingDoc.pending)) pendingDoc.pending = [];
@@ -1003,12 +1028,21 @@ export function issueToken(home, { jobId, planSha256, screenSha256, screenshots,
   });
 }
 
-export function beginSubmit(home, { jobId, token, planSha256, screenSha256, autoReview = null, now = new Date().toISOString(), timeZone = systemTimeZone(), random = Math.random }) {
+export function beginSubmit(home, { jobId, token, planSha256, screenSha256, account, autoReview = null, now = new Date().toISOString(), timeZone = systemTimeZone(), random = Math.random }) {
   const id = canonicalIdOf(home, requireJobId(jobId));
+  const liveEmail = parseLiveAccount(account, 'apply send').email;
   return withLock(home, () => {
     const lock = readApplyLock(home, now);
     if (!lock || lock.jobId !== id) {
       throw new UserError(`No active apply lock is held for ${id}.`);
+    }
+    const appsDoc = readDocument(home, 'applications');
+    const appsSync = readAppsSync(appsDoc);
+    if (appsSync.accountEmail === null) {
+      throw new UserError(`Applications are not bound to a CVBuilderKit account yet. Ask the user whether ${liveEmail} is the account to use, then run apply account --bind before sending.`);
+    }
+    if (appsSync.accountEmail !== liveEmail) {
+      throw new UserError(`Applications are bound to ${appsSync.accountEmail}, while the connector is signed in to ${liveEmail}; nothing was sent.`);
     }
     const pendingDoc = readOptionalDocument(home, 'pending');
     if (!Array.isArray(pendingDoc.tokens)) pendingDoc.tokens = [];
@@ -1062,7 +1096,6 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, auto
     const config = readDocument(home, 'config');
     const profilesDoc = readDocument(home, 'profiles');
     const jobsDoc = readDocument(home, 'jobs');
-    const appsDoc = readDocument(home, 'applications');
     const job = findJob(jobsDoc, id);
     const evaluation = evaluateGates({
       home,
@@ -1118,12 +1151,16 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, auto
     ) {
       failures.push('The confirmed applicant details changed since the apply plan was prepared; run apply prepare again.');
     }
+    if ((plan.accountEmail ?? null) !== appsSync.accountEmail) {
+      failures.push('The confirmed CVBuilderKit account changed since the apply plan was prepared; run apply prepare again.');
+    }
     if (failures.length > 0) {
       throw new UserError(failures.join(' '));
     }
 
     const record = {
       jobId: job.id,
+      accountEmail: appsSync.accountEmail,
       source: evaluation.route.source,
       title: job.title ?? plan.title,
       company: job.company ?? plan.company,
@@ -1216,7 +1253,7 @@ export function completeSubmit(home, { jobId, confirmationText = null, confirmed
     const notes = pending.mode === 'auto'
       ? `Submitted by cv-apply on ${pending.localDate} in unattended mode, ${how}${ai}.`
       : `Submitted by cv-apply on ${pending.localDate}, ${how}${ai}.`;
-    const { entry, mcpPayload } = addSubmittedApplication(jobsDoc, appsDoc, { ...pending, evidence }, { notes, now });
+    const { entry } = addSubmittedApplication(jobsDoc, appsDoc, { ...pending, evidence }, { notes, now });
     pendingDoc.pending.splice(index, 1);
     const doneKeys = new Set([canonicalId, rawId, ...(pending.routeJobId ? [pending.routeJobId] : []), ...(Array.isArray(pending.identityKeys) ? pending.identityKeys : [])]);
     pendingDoc.holds = holdList(pendingDoc).filter((hold) => !holdKeys(hold).some((key) => doneKeys.has(key)));
@@ -1228,7 +1265,7 @@ export function completeSubmit(home, { jobId, confirmationText = null, confirmed
     writeDocument(home, 'jobs', jobsDoc);
     writeDocument(home, 'applications', appsDoc);
     writeDocument(home, 'pending', pendingDoc);
-    return { outcome: 'recorded', application: entry, mcpPayload };
+    return { outcome: 'recorded', application: entry };
   });
 }
 

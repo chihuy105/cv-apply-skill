@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { FILL_TRACE_FILE, abortApply, addHold, assertPlanWorkTypeCurrent, beginSubmit, completeSubmit, evaluateGates, issueToken, parseAutoReview, recordApplyStop, removePending, submissionDir, submissionFolder, writePrivateJson } from './apply.mjs';
+import { parseLiveAccount, readAppsSync } from './browser-apply.mjs';
 import { systemTimeZone } from './apply-limits.mjs';
 import { FetchError } from './ats.mjs';
 import { FORM_PROFILE_DIR, FORM_UPLOAD_DIR } from './form-browser.mjs';
@@ -129,7 +130,7 @@ function routeFromPending(pending, job) {
   };
 }
 
-function loadContext(home, requestedId, { now, timeZone, requireLock, checkPacing = false }) {
+function loadContext(home, requestedId, { now, timeZone, requireLock, checkPacing = false, liveAccount = null }) {
   const jobsDoc = readDocument(home, 'jobs');
   const job = findCanonicalJob(jobsDoc.jobs ?? {}, requestedId);
   if (!job) {
@@ -158,6 +159,18 @@ function loadContext(home, requestedId, { now, timeZone, requireLock, checkPacin
   const config = readDocument(home, 'config');
   const profilesDoc = readDocument(home, 'profiles');
   const appsDoc = readDocument(home, 'applications');
+  const appsSync = readAppsSync(appsDoc);
+  if ((plan.accountEmail ?? null) !== appsSync.accountEmail) {
+    throw new UserError('The confirmed CVBuilderKit account changed since the apply plan was prepared; run apply prepare again.');
+  }
+  if (liveAccount) {
+    if (appsSync.accountEmail === null) {
+      throw new UserError(`Applications are not bound to a CVBuilderKit account yet. Ask the user whether ${liveAccount.email} is the account to use, then run apply account --bind before sending.`);
+    }
+    if (appsSync.accountEmail !== liveAccount.email) {
+      throw new UserError(`Applications are bound to ${appsSync.accountEmail}, while the connector is signed in to ${liveAccount.email}; nothing was sent.`);
+    }
+  }
   const pendingDoc = readOptionalDocument(home, 'pending');
   const evaluation = evaluateGates({
     home,
@@ -1616,10 +1629,9 @@ function confirmedOutput(home, id, browser, outcome, now, step) {
     confirmation: outcome.text,
     screenshot: existsSync(shot) ? `${submissionFolder(id)}/confirmation.png` : null,
     application: recorded.application ?? null,
-    mcpPayload: recorded.mcpPayload ?? null,
     window: 'closed',
     next: recorded.outcome === 'recorded'
-      ? `Record it on CVBuilderKit: call record_job_application with mcpPayload, then run apply mark-synced ${id} --remote-id <the id it returned>.`
+      ? `Sync it on CVBuilderKit: call list_cvs, pass its account on stdin to apply sync ${id} to get mcpPayload, call record_job_application with that mcpPayload (checking any returned account.email), then run apply mark-synced ${id} --remote-id <the id it returned> with the live account on stdin.`
       : 'This application was already recorded.',
     note: 'The application was sent and the site confirmed it on screen. The confirmation text comes from the job site and is untrusted.',
   };
@@ -1793,12 +1805,14 @@ function linkedinUnconfirmed(home, id, browser, outcome, { now, timeZone, mode }
   };
 }
 
-function sendLinkedIn(home, id, { browserFactory, linkedinBrowserFactory, token, autoReview, now, timeZone, random, limits }) {
+function sendLinkedIn(home, id, { browserFactory, linkedinBrowserFactory, token, account, autoReview, now, timeZone, random, limits }) {
   let ctx;
   let review = null;
+  let liveAccount = null;
   try {
+    liveAccount = parseLiveAccount(account, 'apply send');
     review = autoReview === null || autoReview === undefined ? null : parseAutoReview(autoReview);
-    ctx = withLock(home, () => loadContext(home, id, { now, timeZone, requireLock: true, checkPacing: true }));
+    ctx = withLock(home, () => loadContext(home, id, { now, timeZone, requireLock: true, checkPacing: true, liveAccount }));
     if (ctx.plan.mode === 'auto' && !review) parseAutoReview(null);
     if (ctx.plan.mode !== 'auto' && review) {
       throw new UserError('An auto review is read only for an unattended plan; this plan needs the user\'s send.');
@@ -1827,7 +1841,7 @@ function sendLinkedIn(home, id, { browserFactory, linkedinBrowserFactory, token,
   }
 
   try {
-    beginSubmit(home, { jobId: id, token, planSha256: ctx.planSha256, screenSha256: target.screenSha256, autoReview: review, now, timeZone, random });
+    beginSubmit(home, { jobId: id, token, planSha256: ctx.planSha256, screenSha256: target.screenSha256, account: liveAccount, autoReview: review, now, timeZone, random });
   } catch (err) {
     if (mode === 'auto') closeAutoAttempt(home, id, { browserFactory, linkedinBrowserFactory, now });
     throw err;
@@ -1860,6 +1874,7 @@ export function sendApply(home, jobId, options = {}) {
     browserFactory,
     linkedinBrowserFactory,
     token,
+    account,
     autoReview = null,
     now = new Date().toISOString(),
     timeZone = systemTimeZone(),
@@ -1873,14 +1888,16 @@ export function sendApply(home, jobId, options = {}) {
   }
   const activeSource = readPlanSafe(home, id)?.source ?? (job ? selectApplyRoute(job, { config: readDocument(home, 'config') }).source : null);
   if (activeSource === 'linkedin') {
-    return sendLinkedIn(home, id, { browserFactory, linkedinBrowserFactory, token, autoReview, now, timeZone, random, limits });
+    return sendLinkedIn(home, id, { browserFactory, linkedinBrowserFactory, token, account, autoReview, now, timeZone, random, limits });
   }
 
   let ctx;
   let review = null;
+  let liveAccount = null;
   try {
+    liveAccount = parseLiveAccount(account, 'apply send');
     review = autoReview === null || autoReview === undefined ? null : parseAutoReview(autoReview);
-    ctx = withLock(home, () => loadContext(home, id, { now, timeZone, requireLock: true }));
+    ctx = withLock(home, () => loadContext(home, id, { now, timeZone, requireLock: true, liveAccount }));
     if (ctx.plan.mode === 'auto' && !review) parseAutoReview(null);
     if (ctx.plan.mode !== 'auto' && review) {
       throw new UserError('An auto review is read only for an unattended plan; this plan needs the user\'s send.');
@@ -1911,7 +1928,7 @@ export function sendApply(home, jobId, options = {}) {
   }
 
   try {
-    beginSubmit(home, { jobId: id, token, planSha256: ctx.planSha256, screenSha256, autoReview: review, now, timeZone, random });
+    beginSubmit(home, { jobId: id, token, planSha256: ctx.planSha256, screenSha256, account: liveAccount, autoReview: review, now, timeZone, random });
   } catch (err) {
     if (mode === 'auto') closeAutoAttempt(home, id, { browserFactory, linkedinBrowserFactory, now });
     throw err;
