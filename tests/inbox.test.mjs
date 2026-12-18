@@ -1777,42 +1777,50 @@ test('planInboxPush emits pdfWarning for missing or stale auto PDF without block
 });
 
 test('full loop with decideCvForJob from candidates on tagless profile survives generating PDF and passes prepareApply', (t) => {
-  const { home, jobId, connector } = setupGreenhouseHome(t);
-  updateDocument(home, 'profiles', (doc) => {
-    delete doc.profiles[0].tags;
-    doc.profiles[0].search.keywords = ['Java'];
-    useAutoPdf(doc, 'backend');
-  });
-  connector.putCv({ id: 'cv-backend-1', title: 'Backend CV', version: 1, updatedAt: '2026-12-01 09:00:00' });
-  decideCvForJob(home, {
-    candidates: [{
-      cvId: 'cv-backend-1',
-      profileId: 'backend',
-      cvUpdatedAt: '2026-12-01 09:00:00',
-      tags: ['Backend', 'Python', 'PostgreSQL', 'AWS'],
-    }],
-  }, { jobId, now: NOW });
+  for (const dropMatchFingerprint of [false, true]) {
+    const { home, jobId, connector } = setupGreenhouseHome(t);
+    updateDocument(home, 'profiles', (doc) => {
+      delete doc.profiles[0].tags;
+      doc.profiles[0].search.keywords = ['Java'];
+      useAutoPdf(doc, 'backend');
+    });
+    connector.putCv({ id: 'cv-backend-1', title: 'Backend CV', version: 1, updatedAt: '2026-12-01 09:00:00' });
+    decideCvForJob(home, {
+      candidates: [{
+        cvId: 'cv-backend-1',
+        profileId: 'backend',
+        cvUpdatedAt: '2026-12-01 09:00:00',
+        tags: ['Backend', 'Python', 'PostgreSQL', 'AWS'],
+      }],
+    }, { jobId, now: NOW });
+    if (dropMatchFingerprint) {
+      updateDocument(home, 'jobs', (doc) => {
+        delete doc.jobs[jobId].cvDecision.profilesMatchFingerprint;
+      });
+    }
 
-  const plan = planInboxPush(home, { account: { ...LIVE_ACCOUNT, cvs: connector.listCvs().cvs }, jobIds: [jobId], prepare: true, now: NOW });
-  assert.equal(plan.calls[0].targetState, 'prepared');
-  const push = connector.saveInboxJob(plan.calls[0].args);
-  recordInboxPush(home, jobId, { account: LIVE_ACCOUNT, result: push, materialHash: plan.calls[0].materialHash, now: NOW });
-  const approved = connector.approve(push.job.id);
+    const plan = planInboxPush(home, { account: { ...LIVE_ACCOUNT, cvs: connector.listCvs().cvs }, jobIds: [jobId], prepare: true, now: NOW });
+    assert.equal(plan.calls[0].targetState, 'prepared');
+    const push = connector.saveInboxJob(plan.calls[0].args);
+    recordInboxPush(home, jobId, { account: LIVE_ACCOUNT, result: push, materialHash: plan.calls[0].materialHash, now: NOW });
+    const approved = connector.approve(push.job.id);
 
-  const missingVerify = verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(approved.id), now: NOW });
-  assert.equal(missingVerify.valid, false);
-  assert.equal(missingVerify.reprepare, false);
-  assert.deepEqual(missingVerify.needsPdf, { profileId: 'backend', cvId: 'cv-backend-1', cvUpdatedAt: '2026-12-01T09:00:00.000Z' });
+    const missingVerify = verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(approved.id), now: NOW });
+    assert.equal(missingVerify.valid, false);
+    assert.equal(missingVerify.reprepare, false);
+    assert.deepEqual(missingVerify.needsPdf, { profileId: 'backend', cvId: 'cv-backend-1', cvUpdatedAt: '2026-12-01T09:00:00.000Z' });
 
-  writeAutoPdfMeta(home, 'cv-backend-1', '2026-12-01T09:00:00.000Z');
-  const okVerify = verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(approved.id), now: NOW });
-  assert.equal(okVerify.valid, true);
-  assert.equal(okVerify.consumeArgs.revision, approved.inboxRevision);
+    writeAutoPdfMeta(home, 'cv-backend-1', '2026-12-01T09:00:00.000Z');
+    const okVerify = verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(approved.id), now: NOW });
+    assert.equal(okVerify.valid, true);
+    assert.equal(okVerify.consumeArgs.revision, approved.inboxRevision);
 
-  const prep = prepareApply(home, jobId, { inboxApproved: true, now: NOW, timeZone: TZ });
-  assert.equal(prep.ready, true, JSON.stringify(prep.gates));
-  const cvGate = prep.gates.find((g) => g.gate === 'cv');
-  if (cvGate) assert.equal(cvGate.ok, true);
+    const prep = prepareApply(home, jobId, { inboxApproved: true, now: NOW, timeZone: TZ });
+    assert.equal(prep.ready, true, JSON.stringify(prep.gates));
+    const cvGate = prep.gates.find((g) => g.gate === 'cv');
+    if (cvGate) assert.equal(cvGate.ok, true);
+    assert.equal(typeof readDocument(home, 'jobs').jobs[jobId].cvDecision.profilesMatchFingerprint, 'string');
+  }
 });
 
 test('planInboxPush rewrites legacy (N unclear) fitSummary using saved fitSummary.requirements', (t) => {

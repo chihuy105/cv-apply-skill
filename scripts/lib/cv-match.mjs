@@ -626,7 +626,7 @@ function sameCvUpdatedAt(a, b) {
   return (na ?? a) === (nb ?? b);
 }
 
-export function cvRevisionOf(home, candidate, profile, { includeAutoPdf = true } = {}) {
+export function cvRevisionOf(home, candidate, profile, { includeAutoPdf = true, absentAutoPdf = false } = {}) {
   const cvId = candidate?.cvId ?? profile?.cvId ?? '';
   const explicitRev = trimmedNonEmpty(candidate?.cvRevision)
     ?? trimmedNonEmpty(candidate?.cvUpdatedAt)
@@ -643,7 +643,8 @@ export function cvRevisionOf(home, candidate, profile, { includeAutoPdf = true }
     let pdfPart = 'pdf:none';
     let generatedUpdatedAt = null;
     if (profile.pdf?.autoGenerate === true) {
-      const gen = home ? readGeneratedPdf(home, cvId) : null;
+      const treatAbsent = absentAutoPdf === true || (typeof absentAutoPdf === 'string' && absentAutoPdf.length > 0 && cvId === absentAutoPdf);
+      const gen = !treatAbsent && home ? readGeneratedPdf(home, cvId) : null;
       if (gen) {
         generatedUpdatedAt = gen.generated.cvUpdatedAt;
         pdfPart = `generated:${gen.generated.cvUpdatedAt}:${gen.sha256}`;
@@ -667,7 +668,7 @@ export function cvRevisionOf(home, candidate, profile, { includeAutoPdf = true }
   return 'remote:unversioned';
 }
 
-function profileCandidateSignatures(home, profilesDoc, { includeAutoPdf = true } = {}) {
+function profileCandidateSignatures(home, profilesDoc, { includeAutoPdf = true, absentAutoPdf = false } = {}) {
   const profiles = Array.isArray(profilesDoc?.profiles) ? profilesDoc.profiles : [];
   return [...profiles]
     .sort((a, b) => String(a?.id ?? '').localeCompare(String(b?.id ?? '')) || String(a?.cvId ?? '').localeCompare(String(b?.cvId ?? '')))
@@ -676,23 +677,20 @@ function profileCandidateSignatures(home, profilesDoc, { includeAutoPdf = true }
       cvId: profile.cvId,
       tags: canonicalTagKeys(profileTags(profile)),
       tagSource: profileTagSource(profile),
-      cvRevision: cvRevisionOf(home, null, profile, { includeAutoPdf }),
+      cvRevision: cvRevisionOf(home, null, profile, { includeAutoPdf, absentAutoPdf }),
       yearsOfExperience: profile.yearsOfExperience ?? null,
     }));
 }
 
-export function profilesFingerprint(home, profilesDoc) {
+export function profilesFingerprint(home, profilesDoc, options = {}) {
   return sha256Text(JSON.stringify({
     rulesVersion: CV_MATCH_RULES_VERSION,
-    profiles: profileCandidateSignatures(home, profilesDoc),
+    profiles: profileCandidateSignatures(home, profilesDoc, options),
   }));
 }
 
 export function profilesMatchFingerprint(home, profilesDoc) {
-  return sha256Text(JSON.stringify({
-    rulesVersion: CV_MATCH_RULES_VERSION,
-    profiles: profileCandidateSignatures(home, profilesDoc, { includeAutoPdf: false }),
-  }));
+  return profilesFingerprint(home, profilesDoc, { includeAutoPdf: false });
 }
 
 function findLocalProfileForCandidate(profiles, candidate) {
@@ -1353,6 +1351,7 @@ export function resolveCvDecision(home, profilesDoc, job, { now = new Date().toI
     return { decision: null, fresh: false, recomputed: false, staleReason: 'job-changed' };
   }
 
+  const resolvedProfilesDoc = profilesDoc ?? (home ? readDocument(home, 'profiles') : { profiles: [] });
   let result;
   if (!jobChanged && stale.jobTagSource === 'input' && Array.isArray(stale.jobTags)) {
     result = evaluateDecision(
@@ -1365,30 +1364,40 @@ export function resolveCvDecision(home, profilesDoc, job, { now = new Date().toI
         ...(Array.isArray(stale.requirements) && stale.requirements.length > 0 ? { requirements: stale.requirements } : {}),
       },
       job,
-      { profilesDoc },
+      { profilesDoc: resolvedProfilesDoc },
     );
   } else if (desc !== null) {
-    result = evaluateDecision(home, {}, job, { profilesDoc });
+    result = evaluateDecision(home, {}, job, { profilesDoc: resolvedProfilesDoc });
   } else if (stale.jobTagSource === 'job-description') {
     return { decision: null, fresh: false, recomputed: false, staleReason: 'description-missing' };
   } else if (!jobChanged && (stale.jobTagSource === 'job-title' || !job.descriptionSha256)) {
-    result = evaluateDecision(home, {}, job, { profilesDoc });
+    result = evaluateDecision(home, {}, job, { profilesDoc: resolvedProfilesDoc });
   } else {
     return { decision: null, fresh: false, recomputed: false, staleReason: 'stale' };
   }
+
+  const matchesProfiles = typeof stale.profilesMatchFingerprint === 'string'
+    ? stale.profilesMatchFingerprint === result.profilesMatchFingerprint
+    : (
+        stale.profilesFingerprint === profilesFingerprint(home, resolvedProfilesDoc, { absentAutoPdf: stale.cvId })
+        || stale.profilesFingerprint === profilesFingerprint(home, resolvedProfilesDoc, { absentAutoPdf: true })
+      );
 
   const canKeepSaved = !jobChanged
     && Boolean(currentCvDecision(job))
     && stale.candidateSource === 'input'
     && stale.action === 'use'
-    && typeof stale.profilesMatchFingerprint === 'string'
-    && stale.profilesMatchFingerprint === result.profilesMatchFingerprint
+    && matchesProfiles
     && !(result.action === 'use' && result.cvId === stale.cvId)
     && isGeneratedPdfNotNewer(home, stale.cvId, stale.decidedAt);
 
   if (canKeepSaved) {
     return {
-      decision: { ...stale, profilesFingerprint: result.profilesFingerprint },
+      decision: {
+        ...stale,
+        profilesFingerprint: result.profilesFingerprint,
+        profilesMatchFingerprint: result.profilesMatchFingerprint,
+      },
       fresh: true,
       recomputed: true,
       staleReason: 'pdf-changed',

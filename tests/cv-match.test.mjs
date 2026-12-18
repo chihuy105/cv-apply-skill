@@ -1601,3 +1601,82 @@ test('formatFitSummaryText handles multiple unclear items, mandatory priority, 1
   assert.ok(worstText.length < 2000, `expected < 2000, got ${worstText.length}`);
   assert.match(worstText, /fits 0 of 40, missing .+\.\.\. \+17 more\. Please check 20 more yourself, because your CV does not clearly show them: .+\.\.\. \+17 more$/);
 });
+
+test('legacy decision without profilesMatchFingerprint survives PDF generation unless tags changed or older PDF existed', (t) => {
+  const home = makeHome(t);
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'backend',
+      name: 'Backend',
+      description: 'Backend roles',
+      cvId: 'cv-backend',
+      cvTitle: 'Backend CV',
+      search: { keywords: ['Java'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+    useAutoPdf(doc, 'backend');
+    upsertProfile(doc, {
+      id: 'frontend',
+      name: 'Frontend',
+      description: 'Frontend roles',
+      cvId: 'cv-frontend',
+      cvTitle: 'Frontend CV',
+      search: { keywords: ['React'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+    useAutoPdf(doc, 'frontend');
+  });
+  setupJob(home, 'greenhouse:7020', {
+    title: 'Backend Engineer',
+    profileId: 'backend',
+    description: 'Requirements\n- Python\n- PostgreSQL\n- AWS',
+  });
+
+  decideCvForJob(home, {
+    candidates: [{
+      cvId: 'cv-backend',
+      profileId: 'backend',
+      cvUpdatedAt: '2026-12-08 09:00:00',
+      tags: ['Backend', 'Python', 'PostgreSQL', 'AWS'],
+    }],
+  }, { jobId: 'greenhouse:7020', now: NOW });
+
+  // Simulate decision saved before profilesMatchFingerprint existed
+  updateDocument(home, 'jobs', (doc) => {
+    delete doc.jobs['greenhouse:7020'].cvDecision.profilesMatchFingerprint;
+  });
+
+  // Both chosen PDF and another pdf-auto profile's PDF are made -> still kept, and profilesMatchFingerprint is populated
+  writeGeneratedPdfFixture(home, 'cv-backend', { cvUpdatedAt: '2026-12-08T09:00:00.000Z', marker: 'Backend' });
+  writeGeneratedPdfFixture(home, 'cv-frontend', { cvUpdatedAt: '2026-12-08T09:00:00.000Z', marker: 'Frontend' });
+  const profilesDoc = readDocument(home, 'profiles');
+  const kept = resolveCvDecision(home, profilesDoc, readDocument(home, 'jobs').jobs['greenhouse:7020'], { now: '2026-12-08T10:05:00.000Z' });
+  assert.equal(kept.fresh, true);
+  assert.equal(kept.recomputed, true);
+  assert.equal(kept.staleReason, 'pdf-changed');
+  assert.equal(kept.decision.cvId, 'cv-backend');
+  assert.equal(kept.decision.profilesMatchFingerprint, profilesMatchFingerprint(home, profilesDoc));
+
+  // Old decision without field is NOT kept when profile tags changed
+  updateDocument(home, 'profiles', (doc) => { doc.profiles[0].tags = ['Go']; });
+  const tagsChanged = resolveCvDecision(home, readDocument(home, 'profiles'), readDocument(home, 'jobs').jobs['greenhouse:7020'], { now: '2026-12-08T10:05:00.000Z' });
+  assert.notEqual(tagsChanged.staleReason, 'pdf-changed');
+  assert.notEqual(tagsChanged.decision?.action, 'use');
+
+  // Old decision without field is NOT kept when an older PDF already existed at decide time
+  updateDocument(home, 'profiles', (doc) => { delete doc.profiles[0].tags; });
+  writeGeneratedPdfFixture(home, 'cv-backend', { cvUpdatedAt: '2026-12-08T08:00:00.000Z', marker: 'Backend Old' });
+  decideCvForJob(home, {
+    candidates: [{
+      cvId: 'cv-backend',
+      profileId: 'backend',
+      cvUpdatedAt: '2026-12-08 08:00:00',
+      tags: ['Backend', 'Python', 'PostgreSQL', 'AWS'],
+    }],
+  }, { jobId: 'greenhouse:7020', now: NOW });
+  updateDocument(home, 'jobs', (doc) => {
+    delete doc.jobs['greenhouse:7020'].cvDecision.profilesMatchFingerprint;
+  });
+  writeGeneratedPdfFixture(home, 'cv-backend', { cvUpdatedAt: '2026-12-08T09:00:00.000Z', marker: 'Backend Updated' });
+  const olderPdfExisted = resolveCvDecision(home, readDocument(home, 'profiles'), readDocument(home, 'jobs').jobs['greenhouse:7020'], { now: '2026-12-08T10:05:00.000Z' });
+  assert.notEqual(olderPdfExisted.staleReason, 'pdf-changed');
+  assert.notEqual(olderPdfExisted.decision?.action, 'use');
+});
