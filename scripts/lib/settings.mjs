@@ -2,6 +2,7 @@ import { chmodSync, closeSync, copyFileSync, existsSync, openSync, readSync, sta
 import { join, resolve } from 'node:path';
 import { UserError, browserSessions } from './store.mjs';
 import { BOARD_NAME, BOARD_REGIONS, BOARD_SOURCES, SOURCES, VN_SOURCES } from './sources.mjs';
+import { BOARD_LOCATION_FILTERS, BOARD_PRESETS, getBoardPreset } from './board-presets.mjs';
 import { parseSearchUrl } from './search-url.mjs';
 import { placeMatches } from './jobs.mjs';
 import {
@@ -30,7 +31,7 @@ export const LOCATION_MODES = ['all', 'fallback'];
 export const SALARY_PERIODS = ['year', 'month', 'hour'];
 export const MIN_AGENT_BROWSER = '0.38.1';
 export const BROWSER_PATHS = ['agent-browser', 'chrome'];
-export const MAX_BOARDS = 30;
+export const MAX_BOARDS = 50;
 export const EXPERIENCE_LEVELS = ['junior', 'mid', 'senior', 'lead'];
 export const SENIORITY_CUT_YEARS = Object.freeze({
   mid: 2,
@@ -658,6 +659,19 @@ function boardRegion(source, raw) {
   return value;
 }
 
+function boardLocationFilter(raw) {
+  if (raw === undefined || raw === null) return null;
+  const value = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (value === 'all' || value === 'none') return 'all';
+  if (BOARD_LOCATION_FILTERS.includes(value)) return value;
+  throw new UserError(`--location-filter must be one of: ${BOARD_LOCATION_FILTERS.join(', ')}, all.`);
+}
+
+function applyLocationFilter(entry, filter) {
+  if (filter === 'all') delete entry.locationFilter;
+  else if (filter !== null) entry.locationFilter = filter;
+}
+
 function sameBoard(item, source, name) {
   return item.source === source && typeof item.board === 'string' && item.board.toLowerCase() === name.toLowerCase();
 }
@@ -671,11 +685,12 @@ function applyRegion(entry, region) {
   else if (region === 'us') delete entry.region;
 }
 
-export function addBoard(config, { source, board, company, region }, now = new Date().toISOString()) {
+export function addBoard(config, { source, board, company, region, locationFilter }, now = new Date().toISOString()) {
   const key = boardSource(source);
   const name = boardName(board, key);
   const label = text(company, '--company', 200);
   const chosen = boardRegion(key, region);
+  const filter = boardLocationFilter(locationFilter);
   const boards = listBoards(config);
   config.boards = boards;
   const existing = boards.find((item) => sameBoard(item, key, name));
@@ -683,13 +698,135 @@ export function addBoard(config, { source, board, company, region }, now = new D
     existing.board = name;
     existing.company = label;
     applyRegion(existing, chosen);
+    applyLocationFilter(existing, filter);
+    delete existing.preset;
     return { board: existing, updated: true, boards };
   }
   if (boards.length >= MAX_BOARDS) throw new UserError(`cv-apply reads at most ${MAX_BOARDS} job boards; take one off with board remove first.`);
   const entry = { source: key, board: name, company: label, addedAt: now };
   applyRegion(entry, chosen);
+  applyLocationFilter(entry, filter);
   boards.push(entry);
   return { board: entry, updated: false, boards };
+}
+
+function resolvePresets(rawPresets) {
+  const list = Array.isArray(rawPresets) ? rawPresets : [rawPresets];
+  if (list.length === 0) throw new UserError('Give at least one board preset name.');
+  const presets = [];
+  const seen = new Set();
+  for (const raw of list) {
+    const preset = getBoardPreset(raw);
+    if (!seen.has(preset.id)) {
+      seen.add(preset.id);
+      presets.push(preset);
+    }
+  }
+  return presets;
+}
+
+export function addBoardPreset(config, rawPresets, now = new Date().toISOString()) {
+  const presets = resolvePresets(rawPresets);
+  const presetIds = presets.map((preset) => preset.id);
+  const boards = listBoards(config);
+  const toAdd = [];
+  const kept = [];
+  const seenNew = new Set();
+  const seenKept = new Set();
+  for (const preset of presets) {
+    for (const item of preset.boards) {
+      const existing = boards.find((entry) => entry && typeof entry === 'object' && sameBoard(entry, item.source, item.board));
+      if (existing) {
+        if (!seenKept.has(existing)) {
+          seenKept.add(existing);
+          kept.push(existing);
+        }
+        continue;
+      }
+      const key = `${item.source}:${item.board.toLowerCase()}`;
+      if (seenNew.has(key)) continue;
+      seenNew.add(key);
+      toAdd.push({
+        source: item.source,
+        board: item.board,
+        company: item.company,
+        addedAt: now,
+        ...(item.region ? { region: item.region } : {}),
+        ...(item.locationFilter ? { locationFilter: item.locationFilter } : {}),
+        preset: preset.id,
+      });
+    }
+  }
+  if (boards.length + toAdd.length > MAX_BOARDS) {
+    throw new UserError(`Adding ${toAdd.length} preset job boards would exceed the limit of ${MAX_BOARDS} job boards (currently ${boards.length}); take some off with board remove first.`);
+  }
+  config.boards = boards;
+  for (const entry of toAdd) boards.push(entry);
+  return {
+    presets: presetIds,
+    added: toAdd,
+    kept,
+    boards,
+    note: 'Added boards are read during discovery only; applying and unattended sending stay off until you turn them on.',
+  };
+}
+
+export function removeBoardPreset(config, rawPresets) {
+  const presets = resolvePresets(rawPresets);
+  const presetIds = presets.map((preset) => preset.id);
+  const targetIds = new Set(presetIds);
+  const boards = listBoards(config);
+  const removed = [];
+  const remaining = [];
+  for (const item of boards) {
+    if (item && typeof item === 'object' && typeof item.preset === 'string' && targetIds.has(item.preset)) {
+      removed.push(item);
+    } else {
+      remaining.push(item);
+    }
+  }
+  const presetBoards = presets.flatMap((preset) => preset.boards);
+  const keptManual = remaining.filter((item) => item && typeof item === 'object' && presetBoards.some((pb) => sameBoard(item, pb.source, pb.board)));
+  config.boards = remaining;
+  return { presets: presetIds, removed, keptManual, boards: config.boards };
+}
+
+export function listBoardPresetsStatus(config) {
+  const boards = listBoards(config);
+  const presets = BOARD_PRESETS.map((preset) => {
+    let presentBoards = 0;
+    let presetBoards = 0;
+    let directApplyBoards = 0;
+    let handOverBoards = 0;
+    for (const item of preset.boards) {
+      if (item.directApply === true) directApplyBoards += 1;
+      else if (item.directApply === false) handOverBoards += 1;
+      const existing = boards.find((entry) => entry && typeof entry === 'object' && sameBoard(entry, item.source, item.board));
+      if (existing) {
+        presentBoards += 1;
+        if (existing.preset === preset.id) presetBoards += 1;
+      }
+    }
+    return {
+      id: preset.id,
+      label: preset.label,
+      description: preset.description,
+      locationFilter: preset.locationFilter,
+      totalBoards: preset.boards.length,
+      directApplyBoards,
+      handOverBoards,
+      enabled: presentBoards === preset.boards.length,
+      presentBoards,
+      presetBoards,
+      boards: preset.boards.map((item) => ({ ...item })),
+    };
+  });
+  return {
+    maxBoards: MAX_BOARDS,
+    listedBoards: boards.length,
+    remainingSlots: Math.max(0, MAX_BOARDS - boards.length),
+    presets,
+  };
 }
 
 export function removeBoard(config, source, board) {

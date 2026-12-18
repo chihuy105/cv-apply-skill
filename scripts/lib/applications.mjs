@@ -188,7 +188,7 @@ export function buildMcpPayload(entry, job = null) {
   return payload;
 }
 
-function summarizeJob(job) {
+function summarizeJob(job, options = null) {
   const employer = selectFormRoute(job);
   const hasAltEmployer = employer && employer.id !== job.id && ['greenhouse', 'lever', 'ashby'].includes(employer.source);
   const siteInfo = jobSiteOf(job);
@@ -212,6 +212,10 @@ function summarizeJob(job) {
     selectedProfileId: job.selectedProfileId ?? null,
   };
   if (job.workTypeConflict === true) summary.workTypeConflict = true;
+  if (options && typeof options === 'object') {
+    const freshDecision = currentCvDecision(job, options);
+    if (freshDecision?.fitSummary) summary.fitSummary = freshDecision.fitSummary;
+  }
   return summary;
 }
 
@@ -245,7 +249,8 @@ export function listJobs(home, { statuses = [], company = null, limit = null } =
   });
   const total = jobs.length;
   const selected = parsedLimit === null ? jobs : jobs.slice(0, parsedLimit);
-  return { total, jobs: selected.map(summarizeJob) };
+  const profilesDoc = readOptionalDocument(home, 'profiles') ?? { profiles: [] };
+  return { total, jobs: selected.map((job) => summarizeJob(job, { home, profilesDoc })) };
 }
 
 function cleanJobIdList(jobIds, label) {
@@ -350,6 +355,7 @@ export function selectJobsInDocs(home, { profilesDoc, jobsDoc }, jobIds, profile
           genericOnly: Boolean(current.genericOnly),
           needsReview: Boolean(current.needsReview),
           reviewReasons: Array.isArray(current.reviewReasons) ? current.reviewReasons : [],
+          fitSummary: current.fitSummary ?? null,
         };
       }
       return summary;
@@ -403,7 +409,7 @@ export function unselectJobs(home, jobIds) {
 
     writeDocument(home, 'jobs', jobsDoc);
     return {
-      unselected: resolved.map(summarizeJob),
+      unselected: resolved.map((job) => summarizeJob(job)),
     };
   });
 }

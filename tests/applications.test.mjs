@@ -1441,3 +1441,99 @@ test('binding refuses active apply lock, sync filters local CV and refuses wrong
   assert.throws(() => checkApplicationsAccount(home, { account: { email: 'bob@example.com' } }), UserError);
   assert.throws(() => reconcileApplications(home, { account: { email: 'bob@example.com' }, jobIds: ['linkedin:4800000001'] }, { confirmed: true }), UserError);
 });
+
+test('tailored-copy selection rechecks general experience years (lower and unknown) and listJobs/selectJobs expose fresh vs stale fitSummary', (t) => {
+  const home = makeHome(t);
+  addMobileProfile(home);
+  const passed = { verdict: 'passed', protectedFieldsMatch: true };
+  updateDocument(home, 'profiles', (doc) => {
+    doc.profiles[0].yearsOfExperience = 5;
+    upsertProfile(doc, {
+      id: 'mobile-low-exp',
+      name: 'mobile-low-exp',
+      description: 'Tailored low exp',
+      cvId: 'cv-mobile-low-exp',
+      cvTitle: 'Low Exp CV',
+      basedOnCvId: 'cv-mobile-1',
+      tags: ['Go', 'Kafka', 'Flutter'],
+      yearsOfExperience: 2,
+      review: passed,
+      search: {
+        keywords: ['Flutter'],
+        locations: ['Ho Chi Minh City'],
+        workTypes: ['hybrid'],
+        seniority: ['mid-senior'],
+        postedWithin: 'week',
+      },
+    }, NOW);
+    upsertProfile(doc, {
+      id: 'mobile-unknown-exp',
+      name: 'mobile-unknown-exp',
+      description: 'Tailored unknown exp',
+      cvId: 'cv-mobile-unknown-exp',
+      cvTitle: 'Unknown Exp CV',
+      basedOnCvId: 'cv-mobile-1',
+      tags: ['Go', 'Kafka', 'Flutter'],
+      yearsOfExperience: null,
+      review: passed,
+      search: {
+        keywords: ['Flutter'],
+        locations: ['Ho Chi Minh City'],
+        workTypes: ['hybrid'],
+        seniority: ['mid-senior'],
+        postedWithin: 'week',
+      },
+    }, NOW);
+  });
+  updateDocument(home, 'jobs', (doc) => {
+    mergeJobs(
+      doc,
+      [
+        { profileId: 'mobile', card: linkedInCard({ id: '4900000001', url: 'https://www.linkedin.com/jobs/view/4900000001/', company: 'Acme Exp 1', title: 'Senior Flutter Go Engineer' }) },
+        { profileId: 'mobile', card: linkedInCard({ id: '4900000002', url: 'https://www.linkedin.com/jobs/view/4900000002/', company: 'Acme Exp 2', title: 'Senior Flutter Go Engineer' }) },
+      ],
+      { now: NOW },
+    );
+  });
+
+  const reqs = [
+    { id: 'skill:go', kind: 'skill', label: 'Go', tags: ['Go'], mandatory: false, excerpt: 'Go' },
+    { id: 'skill:kafka', kind: 'skill', label: 'Kafka', tags: ['Kafka'], mandatory: false, excerpt: 'Kafka' },
+    { id: 'skill:flutter', kind: 'skill', label: 'Flutter', tags: ['Flutter'], mandatory: false, excerpt: 'Flutter' },
+    { id: 'experience:4', kind: 'experience', label: '4+ years experience', tags: [], mandatory: true, minYears: 4, excerpt: '4+ years software engineering experience' },
+  ];
+  for (const jobId of ['linkedin:4900000001', 'linkedin:4900000002']) {
+    decideCvForJob(home, {
+      jobTags: ['Go', 'Kafka', 'Flutter'],
+      requirements: reqs,
+      candidates: [{ cvId: 'cv-mobile-1', profileId: 'mobile', tags: ['Flutter'] }],
+    }, { jobId, now: NOW });
+  }
+
+  assert.throws(
+    () => selectJobs(home, ['linkedin:4900000001'], 'mobile-low-exp', { now: NOW, unattended: true }),
+    (err) => err instanceof UserError && /4\+ years/.test(err.message),
+  );
+  const lowAssisted = selectJobs(home, ['linkedin:4900000001'], 'mobile-low-exp', { now: NOW });
+  assert.equal(lowAssisted.selected[0].cvMatch.needsReview, true);
+  assert.equal(lowAssisted.selected[0].cvMatch.fitSummary.missingCount, 1);
+
+  assert.throws(
+    () => selectJobs(home, ['linkedin:4900000002'], 'mobile-unknown-exp', { now: NOW, unattended: true }),
+    (err) => err instanceof UserError && /yearsOfExperience/.test(err.message),
+  );
+  const unknownAssisted = selectJobs(home, ['linkedin:4900000002'], 'mobile-unknown-exp', { now: NOW });
+  assert.equal(unknownAssisted.selected[0].cvMatch.needsReview, true);
+  assert.equal(unknownAssisted.selected[0].cvMatch.fitSummary.unclearCount, 1);
+
+  const listedFresh = listJobs(home);
+  const job1Fresh = listedFresh.jobs.find((j) => j.id === 'linkedin:4900000001');
+  assert.equal(job1Fresh.fitSummary.missingCount, 1);
+
+  updateDocument(home, 'profiles', (doc) => {
+    doc.profiles.find((p) => p.id === 'mobile-low-exp').tags = ['Rust'];
+  });
+  const listedStale = listJobs(home);
+  const job1Stale = listedStale.jobs.find((j) => j.id === 'linkedin:4900000001');
+  assert.equal(job1Stale.fitSummary, undefined);
+});

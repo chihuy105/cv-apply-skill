@@ -4,15 +4,19 @@ import { readDescriptionText } from './descriptions.mjs';
 import { canonicalTagKey, extractJobTags, isRoleTag, normalizeTag } from './job-tags.mjs';
 import { readLocalCv } from './local-cv.mjs';
 import { readGeneratedPdf, readOwnPdf } from './pdf.mjs';
-import { isLocalCvId } from './settings.mjs';
+import { MAX_EXPERIENCE_YEARS, isLocalCvId, seniorityFromYears } from './settings.mjs';
 import { UserError, readDocument, withLock, writeDocument } from './store.mjs';
+import { unconfirmedCountryReason } from './board-presets.mjs';
 
 export { normalizeTag };
 
-export const CV_MATCH_RULES_VERSION = 2;
+export const CV_MATCH_RULES_VERSION = 3;
 export const CV_MATCH_THRESHOLD_PERCENT = 60;
 export const CV_VARIANT_CONFIRM_THRESHOLD_PERCENT = 20;
 export const UNATTENDED_MATCH_PERCENT = 75;
+
+const VALID_REQ_KINDS = new Set(['skill', 'skill-group', 'experience', 'skill-experience', 'other']);
+const VALID_SECTIONS = new Set(['requirements', 'title', 'body', 'preferred', 'other']);
 
 function sha256Text(text) {
   return createHash('sha256').update(text).digest('hex');
@@ -20,6 +24,31 @@ function sha256Text(text) {
 
 function trimmedNonEmpty(value) {
   return typeof value === 'string' && value.trim() ? value.trim() : null;
+}
+
+function parseOptionalYears(value, label = 'yearsOfExperience') {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > MAX_EXPERIENCE_YEARS) {
+    throw new UserError(`${label} must be a number between 0 and ${MAX_EXPERIENCE_YEARS}.`);
+  }
+  seniorityFromYears(value);
+  return value;
+}
+
+function parseStringMap(value, label, maxLen = 140) {
+  if (value === undefined || value === null) return new Map();
+  if (typeof value !== 'object' || Array.isArray(value)) {
+    throw new UserError(`${label} must be an object mapping tags to text.`);
+  }
+  const map = new Map();
+  for (const [rawKey, rawVal] of Object.entries(value)) {
+    if (typeof rawVal !== 'string') throw new UserError(`${label}.${rawKey} must be text.`);
+    const key = canonicalTagKey(rawKey);
+    const text = rawVal.trim().slice(0, maxLen);
+    if (key && text && !map.has(key)) map.set(key, text);
+  }
+  return map;
 }
 
 function parseTagList(value, label) {
@@ -84,9 +113,149 @@ function canonicalMustHaveGroups(groups) {
   return normalized.sort((a, b) => a.join('|').localeCompare(b.join('|')));
 }
 
+function parseRequirements(value) {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) throw new UserError('requirements must be a list of requirement objects.');
+  return value.map((item, idx) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new UserError(`requirements[${idx}] must be an object.`);
+    }
+    if (!VALID_REQ_KINDS.has(item.kind)) {
+      throw new UserError(`requirements[${idx}].kind must be one of: ${[...VALID_REQ_KINDS].join(', ')}.`);
+    }
+    const label = trimmedNonEmpty(item.label);
+    if (!label) throw new UserError(`requirements[${idx}].label must be non-empty text.`);
+    if (label.length > 200) throw new UserError(`requirements[${idx}].label must be at most 200 characters.`);
+    const rawTags = item.tags !== undefined && item.tags !== null
+      ? item.tags
+      : (item.kind === 'skill' ? [label] : []);
+    const tagEntries = parseTagList(rawTags, `requirements[${idx}].tags`);
+    const mandatory = item.mandatory !== undefined ? Boolean(item.mandatory) : item.kind !== 'skill';
+    let section = null;
+    if (item.section !== undefined && item.section !== null) {
+      if (typeof item.section !== 'string' || !VALID_SECTIONS.has(item.section)) {
+        throw new UserError(`requirements[${idx}].section is invalid.`);
+      }
+      section = item.section;
+    }
+    let minYears = null;
+    if (item.kind === 'experience' || item.kind === 'skill-experience') {
+      if (typeof item.minYears !== 'number' || !Number.isFinite(item.minYears) || item.minYears <= 0 || item.minYears > MAX_EXPERIENCE_YEARS) {
+        throw new UserError(`requirements[${idx}].minYears must be a positive number up to ${MAX_EXPERIENCE_YEARS}.`);
+      }
+      minYears = item.minYears;
+    } else if (item.minYears !== undefined && item.minYears !== null) {
+      throw new UserError(`requirements[${idx}].minYears is only valid for experience requirements.`);
+    }
+    let excerpt = null;
+    if (item.excerpt !== undefined && item.excerpt !== null) {
+      if (typeof item.excerpt !== 'string') throw new UserError(`requirements[${idx}].excerpt must be text.`);
+      excerpt = item.excerpt.trim().slice(0, 140) || null;
+    }
+    const rawId = trimmedNonEmpty(item.id);
+    const id = rawId
+      ? rawId.slice(0, 128)
+      : (item.kind === 'experience'
+        ? `experience:${minYears}`
+        : item.kind === 'skill-experience'
+          ? `skill-experience:${tagEntries[0]?.key ?? 'unknown'}:${minYears}`
+          : item.kind === 'skill-group'
+            ? `group:${tagEntries.map((t) => t.key).sort().join('|')}`
+            : item.kind === 'skill'
+              ? `skill:${tagEntries[0]?.key ?? canonicalTagKey(label)}`
+              : `unverified:${sha256Text(label).slice(0, 8)}`);
+    return {
+      id,
+      kind: item.kind,
+      label,
+      tags: tagEntries.map((t) => t.raw),
+      mandatory,
+      section,
+      minYears,
+      excerpt,
+    };
+  });
+}
+
+function canonicalRequirements(reqs) {
+  if (!Array.isArray(reqs) || reqs.length === 0) return [];
+  return reqs
+    .map((req) => ({
+      id: String(req.id ?? ''),
+      kind: String(req.kind ?? ''),
+      label: String(req.label ?? ''),
+      tags: canonicalTagKeys(req.tags ?? []),
+      mandatory: Boolean(req.mandatory),
+      minYears: req.minYears ?? null,
+      excerpt: req.excerpt ?? null,
+    }))
+    .sort((a, b) => a.id.localeCompare(b.id) || a.kind.localeCompare(b.kind) || a.label.localeCompare(b.label));
+}
+
+function synthesizeRequirements({ jobEntries, effectiveGroups, unverifiedRequirements, tagEvidenceByKey }) {
+  const out = [];
+  const keysInGroups = new Set();
+  for (const group of effectiveGroups) {
+    const keys = group.map((entry) => entry.key);
+    for (const k of keys) keysInGroups.add(k);
+    const sorted = [...keys].sort();
+    const excerpt = keys.map((k) => tagEvidenceByKey.get(k)).find(Boolean) ?? null;
+    out.push({
+      id: group.length > 1 ? `group:${sorted.join('|')}` : `skill:${keys[0]}`,
+      kind: group.length > 1 ? 'skill-group' : 'skill',
+      label: group.length > 1 ? group.map((entry) => entry.raw).join(' or ') : group[0].raw,
+      tags: group.map((entry) => entry.raw),
+      mandatory: true,
+      section: null,
+      minYears: null,
+      excerpt,
+    });
+  }
+  for (const entry of jobEntries) {
+    if (keysInGroups.has(entry.key)) continue;
+    out.push({
+      id: `skill:${entry.key}`,
+      kind: 'skill',
+      label: entry.raw,
+      tags: [entry.raw],
+      mandatory: false,
+      section: null,
+      minYears: null,
+      excerpt: tagEvidenceByKey.get(entry.key) ?? null,
+    });
+  }
+  for (const excerpt of unverifiedRequirements) {
+    out.push({
+      id: `unverified:${sha256Text(excerpt).slice(0, 8)}`,
+      kind: 'other',
+      label: excerpt,
+      tags: [],
+      mandatory: true,
+      section: 'requirements',
+      minYears: null,
+      excerpt,
+    });
+  }
+  return out;
+}
+
 function roundPercent(matched, total) {
   if (total === 0) return 0;
   return Math.round((matched / total) * 10000) / 100;
+}
+
+function formatFitSummaryText({ metCount, totalCount, missingReqs, unclearCount }) {
+  if (totalCount === 0) return 'no requirements extracted';
+  let text = `fits ${metCount} of ${totalCount}`;
+  if (missingReqs.length > 0) {
+    const ordered = [...missingReqs.filter((r) => r.mandatory), ...missingReqs.filter((r) => !r.mandatory)].map((r) => r.label);
+    const shown = ordered.slice(0, 3).join(', ');
+    text += `, missing ${shown}${missingReqs.length > 3 ? ` +${missingReqs.length - 3} more` : ''}`;
+  }
+  if (unclearCount > 0) {
+    text += ` (${unclearCount} unclear)`;
+  }
+  return text;
 }
 
 export function matchCvTags(input) {
@@ -99,8 +268,15 @@ export function matchCvTags(input) {
   const mustHaveGroupEntries = input.mustHaveGroups !== undefined ? parseMustHaveGroups(input.mustHaveGroups) : [];
   const unverifiedRequirements = input.unverifiedRequirements !== undefined ? parseStringList(input.unverifiedRequirements, 'unverifiedRequirements') : [];
   const tagSource = input.tagSource === 'search-keywords' ? 'search-keywords' : 'cv-tags';
+  const countryRuleUnconfirmed = input.countryRuleUnconfirmed === true;
+  const countryRuleReason = typeof input.countryRuleReason === 'string' && input.countryRuleReason.trim() ? input.countryRuleReason.trim() : null;
+  const yearsOfExperience = input.yearsOfExperience !== undefined ? parseOptionalYears(input.yearsOfExperience, 'yearsOfExperience') : null;
+  const tagEvidenceByKey = parseStringMap(input.tagEvidence, 'tagEvidence');
+  const cvExcerptsByKey = parseStringMap(input.cvExcerpts, 'cvExcerpts');
+  const explicitRequirements = input.requirements !== undefined ? parseRequirements(input.requirements) : null;
 
   const cvSet = new Set(cvEntries.map((entry) => entry.key));
+  const cvRawByKey = new Map(cvEntries.map((entry) => [entry.key, entry.raw]));
   const matchedTags = [];
   const missingTags = [];
   for (const entry of jobEntries) {
@@ -132,6 +308,7 @@ export function matchCvTags(input) {
   const mustHaveTags = [];
   const seenMustHaveTag = new Set();
   const missingMustHaves = [];
+  const missingMustHaveKeySet = new Set();
   for (const group of effectiveGroups) {
     for (const entry of group) {
       if (!seenMustHaveTag.has(entry.key)) {
@@ -141,6 +318,7 @@ export function matchCvTags(input) {
     }
     if (!group.some((entry) => cvSet.has(entry.key))) {
       missingMustHaves.push(group.length === 1 ? group[0].raw : group.map((entry) => entry.raw).join(' or '));
+      missingMustHaveKeySet.add(group.map((entry) => entry.key).sort().join('|'));
     }
   }
   const mustHaveGroups = effectiveGroups.map((group) => group.map((entry) => entry.raw));
@@ -154,6 +332,151 @@ export function matchCvTags(input) {
   const needsVariantConfirm = jobTagCount === 0 || matchedCount * 100 < jobTagCount * CV_VARIANT_CONFIRM_THRESHOLD_PERCENT;
   const genericOnly = matchedCount > 0 && matchedSkills.length === 0;
   const keywordOnlySkills = tagSource === 'search-keywords' && matchedSkills.length > 0;
+
+  const requirementsToEval = explicitRequirements ?? synthesizeRequirements({
+    jobEntries,
+    effectiveGroups,
+    unverifiedRequirements,
+    tagEvidenceByKey,
+  });
+
+  const evaluatedReqs = requirementsToEval.map((req) => {
+    const reqTagKeys = req.tags.map((t) => canonicalTagKey(t)).filter(Boolean);
+    const jobExcerpt = req.excerpt ?? reqTagKeys.map((k) => tagEvidenceByKey.get(k)).find(Boolean) ?? null;
+
+    if (req.kind === 'skill' || req.kind === 'skill-group') {
+      const matchedKeys = reqTagKeys.filter((k) => cvSet.has(k));
+      if (matchedKeys.length > 0) {
+        const matchedRawTags = matchedKeys.map((k) => cvRawByKey.get(k) ?? k);
+        const excerpt = matchedKeys.map((k) => cvExcerptsByKey.get(k)).find(Boolean) ?? null;
+        let cvSource;
+        let cvEvidence;
+        if (excerpt) {
+          cvSource = 'cv-excerpt';
+          cvEvidence = excerpt;
+        } else if (tagSource === 'search-keywords') {
+          cvSource = 'search-keywords';
+          cvEvidence = `Search keyword only (unverified): ${matchedRawTags.join(', ')}`;
+        } else {
+          cvSource = 'cv-tags';
+          cvEvidence = `Saved CV tag: ${matchedRawTags.join(', ')}`;
+        }
+        return {
+          id: req.id,
+          kind: req.kind,
+          label: req.label,
+          mandatory: req.mandatory,
+          status: 'met',
+          evidence: { jobExcerpt, cvEvidence, cvSource },
+          reason: null,
+        };
+      }
+      return {
+        id: req.id,
+        kind: req.kind,
+        label: req.label,
+        mandatory: req.mandatory,
+        status: 'missing',
+        evidence: { jobExcerpt, cvEvidence: null, cvSource: null },
+        reason: req.mandatory ? `Missing must-have skill: ${req.label}` : `Not listed on CV: ${req.label}`,
+      };
+    }
+
+    if (req.kind === 'experience') {
+      if (yearsOfExperience !== null) {
+        const cvEvidence = `Profile experience: ${yearsOfExperience} years`;
+        if (yearsOfExperience >= req.minYears) {
+          return {
+            id: req.id,
+            kind: req.kind,
+            label: req.label,
+            mandatory: req.mandatory,
+            status: 'met',
+            evidence: { jobExcerpt, cvEvidence, cvSource: 'profile-experience' },
+            reason: null,
+          };
+        }
+        return {
+          id: req.id,
+          kind: req.kind,
+          label: req.label,
+          mandatory: req.mandatory,
+          status: 'missing',
+          evidence: { jobExcerpt, cvEvidence, cvSource: 'profile-experience' },
+          reason: `Profile lists ${yearsOfExperience} years of experience; job asks for ${req.minYears}+ years.`,
+        };
+      }
+      return {
+        id: req.id,
+        kind: req.kind,
+        label: req.label,
+        mandatory: req.mandatory,
+        status: 'unclear',
+        evidence: { jobExcerpt, cvEvidence: null, cvSource: null },
+        reason: `Profile has no saved yearsOfExperience to verify ${req.minYears}+ years.`,
+      };
+    }
+
+    if (req.kind === 'skill-experience') {
+      const matchedKeys = reqTagKeys.filter((k) => cvSet.has(k));
+      if (matchedKeys.length === 0) {
+        return {
+          id: req.id,
+          kind: req.kind,
+          label: req.label,
+          mandatory: req.mandatory,
+          status: 'missing',
+          evidence: { jobExcerpt, cvEvidence: null, cvSource: null },
+          reason: `Missing skill for duration requirement: ${req.label}.`,
+        };
+      }
+      const matchedRawTags = matchedKeys.map((k) => cvRawByKey.get(k) ?? k);
+      const cvSource = tagSource === 'search-keywords' ? 'search-keywords' : 'cv-tags';
+      const cvEvidence = `${cvSource === 'search-keywords' ? 'Search keyword only (unverified): ' : 'Saved CV tag: '}${matchedRawTags.join(', ')} (skill duration unverified)`;
+      return {
+        id: req.id,
+        kind: req.kind,
+        label: req.label,
+        mandatory: req.mandatory,
+        status: 'unclear',
+        evidence: { jobExcerpt, cvEvidence, cvSource },
+        reason: `CV lists ${matchedRawTags.join(', ')}, but skill-specific duration (${req.label}) cannot be verified from tags or general experience.`,
+      };
+    }
+
+    return {
+      id: req.id,
+      kind: req.kind,
+      label: req.label,
+      mandatory: req.mandatory,
+      status: 'unclear',
+      evidence: { jobExcerpt, cvEvidence: null, cvSource: null },
+      reason: 'Cannot verify this must-have requirement from CV tags alone.',
+    };
+  });
+
+  const met = evaluatedReqs.filter((r) => r.status === 'met').map((r) => r.label);
+  const missingReqs = evaluatedReqs.filter((r) => r.status === 'missing');
+  const missing = missingReqs.map((r) => r.label);
+  const unclear = evaluatedReqs.filter((r) => r.status === 'unclear').map((r) => r.label);
+  const fitSummary = {
+    summary: formatFitSummaryText({
+      metCount: met.length,
+      totalCount: evaluatedReqs.length,
+      missingReqs,
+      unclearCount: unclear.length,
+    }),
+    metCount: met.length,
+    totalCount: evaluatedReqs.length,
+    missingCount: missing.length,
+    unclearCount: unclear.length,
+    overlapPercent,
+    met,
+    missing,
+    unclear,
+    requirements: evaluatedReqs,
+  };
+
   const reviewReasons = [];
   if (genericOnly) {
     reviewReasons.push(`Only generic role tags matched (${matchedRoles.join(', ')}) with no specific supporting skills.`);
@@ -167,7 +490,31 @@ export function matchCvTags(input) {
   if (keywordOnlySkills) {
     reviewReasons.push('Matched skills came only from search keywords because the profile has no saved CV tags.');
   }
-  const needsReview = genericOnly || missingMustHaves.length > 0 || unverifiedRequirements.length > 0 || keywordOnlySkills;
+  if (countryRuleUnconfirmed) {
+    reviewReasons.push(countryRuleReason ?? unconfirmedCountryReason(null));
+  }
+  for (let idx = 0; idx < evaluatedReqs.length; idx += 1) {
+    const evReq = evaluatedReqs[idx];
+    const srcReq = requirementsToEval[idx];
+    if (!evReq.mandatory || evReq.status === 'met') continue;
+    if (evReq.kind === 'experience' || evReq.kind === 'skill-experience') {
+      if (evReq.reason) reviewReasons.push(evReq.reason);
+      continue;
+    }
+    if ((evReq.kind === 'skill' || evReq.kind === 'skill-group') && evReq.status === 'missing') {
+      const groupKey = srcReq.tags.map((t) => canonicalTagKey(t)).filter(Boolean).sort().join('|');
+      if (!missingMustHaveKeySet.has(groupKey) && evReq.reason) {
+        reviewReasons.push(evReq.reason);
+      }
+      continue;
+    }
+    if (evReq.kind === 'other' && evReq.status === 'unclear') {
+      if (!unverifiedRequirements.includes(evReq.label) && evReq.reason) {
+        reviewReasons.push(evReq.reason);
+      }
+    }
+  }
+  const needsReview = reviewReasons.length > 0;
 
   return {
     matches,
@@ -193,6 +540,8 @@ export function matchCvTags(input) {
     keywordOnlySkills,
     needsReview,
     reviewReasons,
+    ...(countryRuleUnconfirmed ? { countryRuleUnconfirmed: true } : {}),
+    fitSummary,
   };
 }
 
@@ -226,7 +575,27 @@ function parseCandidates(rawCandidates) {
       tagSource = item.tagSource;
     }
     if (!Array.isArray(item.tags)) throw new UserError(`candidates[${idx}].tags must be a list of strings.`);
-    return { cvId, profileId, cvTitle, tags: item.tags, tagSource, cvRevision, cvUpdatedAt, updatedAt };
+    const hasExplicitYears = Object.prototype.hasOwnProperty.call(item, 'yearsOfExperience') && item.yearsOfExperience !== undefined;
+    const yearsOfExperience = hasExplicitYears
+      ? parseOptionalYears(item.yearsOfExperience, `candidates[${idx}].yearsOfExperience`)
+      : undefined;
+    const cvExcerpts = item.cvExcerpts !== undefined && item.cvExcerpts !== null
+      ? item.cvExcerpts
+      : undefined;
+    if (cvExcerpts !== undefined) parseStringMap(cvExcerpts, `candidates[${idx}].cvExcerpts`);
+    return {
+      cvId,
+      profileId,
+      cvTitle,
+      tags: item.tags,
+      tagSource,
+      cvRevision,
+      cvUpdatedAt,
+      updatedAt,
+      yearsOfExperience,
+      hasExplicitYears,
+      cvExcerpts,
+    };
   });
 }
 
@@ -290,6 +659,7 @@ function profileCandidateSignatures(home, profilesDoc) {
       tags: canonicalTagKeys(profileTags(profile)),
       tagSource: profileTagSource(profile),
       cvRevision: cvRevisionOf(home, null, profile),
+      yearsOfExperience: profile.yearsOfExperience ?? null,
     }));
 }
 
@@ -311,12 +681,17 @@ function findLocalProfileForCandidate(profiles, candidate) {
 
 function candidateSignature(home, candidate, rawProfiles) {
   const localProfile = findLocalProfileForCandidate(rawProfiles, candidate);
+  const hasExplicitYears = candidate.hasExplicitYears === true || candidate.yearsOfExperience !== undefined;
+  const yearsOfExperience = hasExplicitYears
+    ? (candidate.yearsOfExperience ?? null)
+    : (localProfile?.yearsOfExperience ?? null);
   return {
     cvId: candidate.cvId,
     profileId: candidate.profileId ?? null,
     tags: canonicalTagKeys(candidate.tags),
     tagSource: candidate.tagSource ?? 'cv-tags',
     cvRevision: cvRevisionOf(home, candidate, localProfile),
+    yearsOfExperience,
   };
 }
 
@@ -336,10 +711,13 @@ export function cvDecisionFingerprint({
   inputJobTags = null,
   inputMustHaveTags = null,
   inputMustHaveGroups = null,
+  inputRequirements = null,
+  inputUnverifiedRequirements = null,
   candidateSource = 'profiles',
   candidates = [],
   localProfiles = [],
   profileIds = [],
+  countryRule = null,
 } = {}) {
   const isInputJob = jobTagSource === 'input';
   const normalizedCandidates = candidateSource === 'profiles'
@@ -357,10 +735,13 @@ export function cvDecisionFingerprint({
     inputJobTags: isInputJob ? canonicalTagKeys(inputJobTags) : null,
     inputMustHaveTags: isInputJob ? canonicalTagKeys(inputMustHaveTags) : null,
     inputMustHaveGroups: isInputJob ? canonicalMustHaveGroups(inputMustHaveGroups) : null,
+    inputRequirements: isInputJob ? canonicalRequirements(inputRequirements) : null,
+    inputUnverifiedRequirements: isInputJob ? parseStringList(inputUnverifiedRequirements ?? [], 'unverifiedRequirements').sort() : null,
     candidateSource,
     profileIds: [...new Set((profileIds ?? []).filter((id) => typeof id === 'string' && id.trim()).map((id) => id.trim()))].sort(),
     candidates: normalizedCandidates,
     localProfiles,
+    ...(countryRule !== null ? { countryRule } : {}),
   }));
 }
 
@@ -375,6 +756,8 @@ function loadProfileCandidates(profilesDoc) {
     cvRevision: null,
     cvUpdatedAt: profile.cvUpdatedAt ?? null,
     updatedAt: null,
+    yearsOfExperience: profile.yearsOfExperience ?? null,
+    hasExplicitYears: true,
   }));
 }
 
@@ -413,6 +796,61 @@ function isBrokenLocalRevision(rev) {
   return false;
 }
 
+function mergeMustHaveGroups(baseGroups, extraGroups) {
+  const merged = [];
+  const seen = new Set();
+  for (const group of [...baseGroups, ...extraGroups]) {
+    const entries = parseTagList(group, 'mustHaveGroups');
+    if (entries.length === 0) continue;
+    const key = entries.map((e) => e.key).sort().join('|');
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(entries.map((e) => e.raw));
+  }
+  return merged;
+}
+
+function mergeMustHaveTags(baseTags, mergedGroups) {
+  const seen = new Set();
+  const out = [];
+  for (const raw of baseTags) {
+    const key = canonicalTagKey(raw);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(raw);
+  }
+  for (const group of mergedGroups) {
+    for (const raw of group) {
+      const key = canonicalTagKey(raw);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      out.push(raw);
+    }
+  }
+  return out;
+}
+
+function mergeRequirementLists(baseReqs, extraReqs) {
+  const out = [];
+  const indexById = new Map();
+  for (const req of baseReqs) {
+    indexById.set(req.id, out.length);
+    out.push({ ...req });
+  }
+  for (const req of extraReqs) {
+    const existingIdx = indexById.get(req.id);
+    if (existingIdx !== undefined) {
+      if (req.mandatory && !out[existingIdx].mandatory) {
+        out[existingIdx] = { ...out[existingIdx], mandatory: true, excerpt: out[existingIdx].excerpt ?? req.excerpt ?? null };
+      }
+      continue;
+    }
+    indexById.set(req.id, out.length);
+    out.push({ ...req });
+  }
+  return out;
+}
+
 function evaluateDecision(home, input, job, { profilesDoc = null } = {}) {
   const resolvedJobId = job ? job.id : null;
   const resolvedProfilesDoc = profilesDoc ?? (home ? readDocument(home, 'profiles') : { profiles: [] });
@@ -420,10 +858,15 @@ function evaluateDecision(home, input, job, { profilesDoc = null } = {}) {
   const localProfiles = profileCandidateSignatures(home, resolvedProfilesDoc);
   const pFingerprint = profilesFingerprint(home, resolvedProfilesDoc);
 
+  const descText = job && home ? readDescriptionText(home, job) : null;
+  const descRanked = descText !== null ? extractJobTags({ title: job?.title ?? '', description: descText }) : null;
+
   let jobTags;
   let mustHaveTags = [];
   let mustHaveGroups = [];
   let unverifiedRequirements = [];
+  let evalRequirements = null;
+  let tagEvidence;
   let jobTagSource;
   if (input.jobTags !== undefined) {
     if (!Array.isArray(input.jobTags)) throw new UserError('jobTags must be a list of strings.');
@@ -431,17 +874,65 @@ function evaluateDecision(home, input, job, { profilesDoc = null } = {}) {
     mustHaveTags = input.mustHaveTags !== undefined ? parseTagList(input.mustHaveTags, 'mustHaveTags').map((entry) => entry.raw) : [];
     mustHaveGroups = input.mustHaveGroups !== undefined ? parseMustHaveGroups(input.mustHaveGroups).map((group) => group.map((entry) => entry.raw)) : [];
     unverifiedRequirements = input.unverifiedRequirements !== undefined ? parseStringList(input.unverifiedRequirements, 'unverifiedRequirements') : [];
+    const explicitReqs = input.requirements !== undefined ? parseRequirements(input.requirements) : null;
     jobTagSource = 'input';
+    if (descRanked !== null) {
+      tagEvidence = descRanked.tagEvidence;
+      mustHaveGroups = mergeMustHaveGroups(mustHaveGroups, descRanked.mustHaveGroups);
+      mustHaveTags = mergeMustHaveTags(mustHaveTags, mustHaveGroups);
+      const seenUnverified = new Set(unverifiedRequirements);
+      for (const item of descRanked.unverifiedRequirements) {
+        if (!seenUnverified.has(item)) {
+          seenUnverified.add(item);
+          unverifiedRequirements.push(item);
+        }
+      }
+      const descMandatoryReqs = descRanked.requirements.filter((req) => req.mandatory);
+      const descMandatoryNonGroup = descMandatoryReqs.filter((req) => req.kind === 'experience' || req.kind === 'skill-experience');
+      if (explicitReqs !== null) {
+        evalRequirements = mergeRequirementLists(explicitReqs, descMandatoryReqs);
+      } else if (descMandatoryNonGroup.length > 0) {
+        const jobEntriesForSynth = parseTagList(jobTags, 'jobTags');
+        const effectiveGroupsForSynth = [];
+        const seenSynthIds = new Set();
+        const synthKeysInGroups = new Set();
+        for (const group of parseMustHaveGroups(mustHaveGroups)) {
+          if (group.length === 0) continue;
+          const id = group.map((e) => e.key).sort().join('|');
+          if (seenSynthIds.has(id)) continue;
+          seenSynthIds.add(id);
+          effectiveGroupsForSynth.push(group);
+          for (const e of group) synthKeysInGroups.add(e.key);
+        }
+        for (const entry of parseTagList(mustHaveTags, 'mustHaveTags')) {
+          if (synthKeysInGroups.has(entry.key) || seenSynthIds.has(entry.key)) continue;
+          seenSynthIds.add(entry.key);
+          effectiveGroupsForSynth.push([entry]);
+        }
+        const synth = synthesizeRequirements({
+          jobEntries: jobEntriesForSynth,
+          effectiveGroups: effectiveGroupsForSynth,
+          unverifiedRequirements,
+          tagEvidenceByKey: parseStringMap(tagEvidence, 'tagEvidence'),
+        });
+        evalRequirements = mergeRequirementLists(synth, descMandatoryNonGroup);
+      }
+    } else if (explicitReqs !== null) {
+      evalRequirements = explicitReqs;
+    }
   } else {
     if (!job) throw new UserError('jobTags must be a list of strings, or give the jobId of a saved job so cv-apply ranks its tags.');
-    const ranked = extractJobTags({ title: job.title, description: readDescriptionText(home, job) });
+    const ranked = descRanked ?? extractJobTags({ title: job.title, description: null });
     jobTags = ranked.tags;
     mustHaveTags = ranked.mustHaveTags;
     mustHaveGroups = ranked.mustHaveGroups;
     unverifiedRequirements = ranked.unverifiedRequirements;
+    evalRequirements = ranked.requirements;
+    tagEvidence = ranked.tagEvidence;
     jobTagSource = ranked.descriptionUsed ? 'job-description' : 'job-title';
   }
   const jobEntries = parseTagList(jobTags, 'jobTags');
+  const storedRequirements = evalRequirements ?? [];
   const tagInfo = {
     jobTags: jobEntries.map((entry) => entry.raw),
     jobTagSource,
@@ -449,12 +940,17 @@ function evaluateDecision(home, input, job, { profilesDoc = null } = {}) {
     mustHaveTags,
     mustHaveGroups,
     unverifiedRequirements,
+    requirements: storedRequirements,
   };
   const explicitCandidates = Object.prototype.hasOwnProperty.call(input, 'candidates') && input.candidates !== undefined;
   const candidateSource = explicitCandidates ? 'input' : 'profiles';
   const candidates = explicitCandidates
     ? parseCandidates(input.candidates)
     : loadProfileCandidates(resolvedProfilesDoc);
+
+  const countryRule = job?.countryRule ?? null;
+  const countryRuleUnconfirmed = countryRule === 'unconfirmed';
+  const countryRuleReason = countryRuleUnconfirmed ? unconfirmedCountryReason(job) : null;
 
   const candidateSignatures = candidates.map((candidate) => candidateSignature(home, candidate, rawProfiles));
   const fingerprint = cvDecisionFingerprint({
@@ -464,10 +960,13 @@ function evaluateDecision(home, input, job, { profilesDoc = null } = {}) {
     inputJobTags: jobTagSource === 'input' ? tagInfo.jobTags : null,
     inputMustHaveTags: jobTagSource === 'input' ? mustHaveTags : null,
     inputMustHaveGroups: jobTagSource === 'input' ? mustHaveGroups : null,
+    inputRequirements: jobTagSource === 'input' ? storedRequirements : null,
+    inputUnverifiedRequirements: jobTagSource === 'input' ? unverifiedRequirements : null,
     candidateSource,
     candidates: candidateSignatures,
     localProfiles,
     profileIds: sortedProfileIds(job),
+    countryRule,
   });
 
   const evaluated = candidates.map((candidate, index) => {
@@ -477,7 +976,13 @@ function evaluateDecision(home, input, job, { profilesDoc = null } = {}) {
       mustHaveTags,
       mustHaveGroups,
       unverifiedRequirements,
+      ...(evalRequirements !== null ? { requirements: evalRequirements } : {}),
+      ...(tagEvidence !== undefined ? { tagEvidence } : {}),
+      ...(candidate.cvExcerpts !== undefined ? { cvExcerpts: candidate.cvExcerpts } : {}),
+      yearsOfExperience: candidateSignatures[index].yearsOfExperience,
       tagSource: candidate.tagSource ?? 'cv-tags',
+      countryRuleUnconfirmed,
+      countryRuleReason,
     });
     return {
       cvId: candidate.cvId,
@@ -503,6 +1008,7 @@ function evaluateDecision(home, input, job, { profilesDoc = null } = {}) {
       !localMatch
       || JSON.stringify(localMatch.tags) !== JSON.stringify(chosenCandidate.tags)
       || localMatch.cvRevision !== chosenCandidate.cvRevision
+      || localMatch.yearsOfExperience !== chosenCandidate.yearsOfExperience
       || isBrokenLocalRevision(localMatch.cvRevision)
     ) {
       unverifiedExternalCandidate = true;
@@ -524,8 +1030,10 @@ function evaluateDecision(home, input, job, { profilesDoc = null } = {}) {
     missingMustHaves: best ? best.missingMustHaves : [],
     genericOnly: best ? best.genericOnly : false,
     keywordOnlySkills: best ? best.keywordOnlySkills : false,
-    needsReview: best ? best.needsReview : false,
-    reviewReasons: best ? best.reviewReasons : [],
+    needsReview: best ? (best.needsReview || countryRuleUnconfirmed) : countryRuleUnconfirmed,
+    reviewReasons: best ? best.reviewReasons : (countryRuleUnconfirmed ? [countryRuleReason] : []),
+    ...(countryRuleUnconfirmed ? { countryRuleUnconfirmed: true } : {}),
+    fitSummary: best ? best.fitSummary : null,
   };
 
   if (jobEntries.length > 0 && best && best.matches) {
@@ -580,11 +1088,14 @@ function cvDecisionRecord(result, job, now) {
     mustHaveGroups: result.mustHaveGroups ?? [],
     missingMustHaves: best ? best.missingMustHaves : [],
     unverifiedRequirements: result.unverifiedRequirements ?? [],
+    requirements: result.requirements ?? [],
     genericOnly: best ? best.genericOnly : false,
     keywordOnlySkills: best ? best.keywordOnlySkills : false,
     unverifiedExternalCandidate: Boolean(result.unverifiedExternalCandidate),
-    needsReview: best ? best.needsReview : false,
-    reviewReasons: best ? best.reviewReasons : [],
+    needsReview: best ? best.needsReview : Boolean(result.needsReview),
+    reviewReasons: best ? best.reviewReasons : (Array.isArray(result.reviewReasons) ? result.reviewReasons : []),
+    ...(result.countryRuleUnconfirmed === true || job?.countryRule === 'unconfirmed' ? { countryRuleUnconfirmed: true } : {}),
+    fitSummary: best ? (best.fitSummary ?? null) : null,
     candidateSource: result.candidateSource ?? 'profiles',
     chosenCandidate: result.chosenCandidate ?? null,
     profileIds: sortedProfileIds(job),
@@ -608,6 +1119,7 @@ export function buildCvDecisionRecord(home, profilesDoc, job, overrides = {}, no
   const mustHaveTags = Array.isArray(overrides.mustHaveTags) ? overrides.mustHaveTags : [];
   const mustHaveGroups = Array.isArray(overrides.mustHaveGroups) ? overrides.mustHaveGroups : [];
   const unverifiedRequirements = Array.isArray(overrides.unverifiedRequirements) ? overrides.unverifiedRequirements : [];
+  const requirements = Array.isArray(overrides.requirements) ? parseRequirements(overrides.requirements) : [];
   const candidateSource = overrides.candidateSource ?? 'profiles';
   const rawProfile = rawProfiles.find((p) => (
     (overrides.profileId ? p.id === overrides.profileId : true)
@@ -625,6 +1137,7 @@ export function buildCvDecisionRecord(home, profilesDoc, job, overrides = {}, no
             tagSource: overrides.tagSource ?? (rawProfile ? profileTagSource(rawProfile) : 'cv-tags'),
             cvRevision: overrides.cvRevision ?? null,
             cvUpdatedAt: overrides.cvUpdatedAt ?? rawProfile?.cvUpdatedAt ?? null,
+            ...(overrides.yearsOfExperience !== undefined ? { yearsOfExperience: overrides.yearsOfExperience, hasExplicitYears: true } : {}),
           },
           rawProfiles,
         )
@@ -634,6 +1147,8 @@ export function buildCvDecisionRecord(home, profilesDoc, job, overrides = {}, no
     : (Array.isArray(overrides.candidates)
       ? overrides.candidates.map((c) => candidateSignature(home, c, rawProfiles))
       : (chosenCandidate ? [chosenCandidate] : []));
+  const countryRule = overrides.countryRule !== undefined ? overrides.countryRule : (job?.countryRule ?? null);
+  const countryRuleUnconfirmed = overrides.countryRuleUnconfirmed !== undefined ? Boolean(overrides.countryRuleUnconfirmed) : countryRule === 'unconfirmed';
   const fingerprint = cvDecisionFingerprint({
     jobTitle: job?.title ?? null,
     descriptionSha256: job?.descriptionSha256 ?? null,
@@ -641,10 +1156,13 @@ export function buildCvDecisionRecord(home, profilesDoc, job, overrides = {}, no
     inputJobTags: jobTagSource === 'input' ? jobTags : null,
     inputMustHaveTags: jobTagSource === 'input' ? mustHaveTags : null,
     inputMustHaveGroups: jobTagSource === 'input' ? mustHaveGroups : null,
+    inputRequirements: jobTagSource === 'input' ? requirements : null,
+    inputUnverifiedRequirements: jobTagSource === 'input' ? unverifiedRequirements : null,
     candidateSource,
     candidates,
     localProfiles,
     profileIds: sortedProfileIds(job),
+    countryRule,
   });
   const matchedTags = overrides.matchedTags ?? jobTags;
   const matchedSkills = overrides.matchedSkills ?? matchedTags.filter((tag) => !isRoleTag(tag));
@@ -654,14 +1172,33 @@ export function buildCvDecisionRecord(home, profilesDoc, job, overrides = {}, no
   const missingMustHaves = overrides.missingMustHaves ?? [];
   const genericOnly = overrides.genericOnly ?? (matchedTags.length > 0 && matchedSkills.length === 0);
   const keywordOnlySkills = overrides.keywordOnlySkills ?? false;
-  const needsReview = overrides.needsReview ?? (genericOnly || missingMustHaves.length > 0 || unverifiedRequirements.length > 0 || keywordOnlySkills);
-  const reviewReasons = overrides.reviewReasons ?? [];
+  const needsReview = overrides.needsReview ?? (genericOnly || missingMustHaves.length > 0 || unverifiedRequirements.length > 0 || keywordOnlySkills || countryRuleUnconfirmed);
+  const reviewReasons = overrides.reviewReasons ?? (countryRuleUnconfirmed ? [unconfirmedCountryReason(job)] : []);
   const action = overrides.action ?? 'use';
+  const overlapPercent = overrides.overlapPercent !== undefined ? overrides.overlapPercent : 100;
+  let fitSummary;
+  if (overrides.fitSummary !== undefined) {
+    fitSummary = overrides.fitSummary;
+  } else if (overlapPercent === null || (chosenCandidate === null && overrides.cvId === undefined && action !== 'use')) {
+    fitSummary = null;
+  } else {
+    const built = matchCvTags({
+      cvTags: overrides.cvTags ?? matchedTags,
+      jobTags,
+      mustHaveTags,
+      mustHaveGroups,
+      unverifiedRequirements,
+      ...(requirements.length > 0 ? { requirements } : {}),
+      yearsOfExperience: chosenCandidate?.yearsOfExperience ?? rawProfile?.yearsOfExperience ?? null,
+      tagSource: chosenCandidate?.tagSource ?? 'cv-tags',
+    });
+    fitSummary = { ...built.fitSummary, overlapPercent };
+  }
   return {
     action,
     cvId: overrides.cvId !== undefined ? overrides.cvId : (action === 'use' ? (rawProfile?.cvId ?? null) : null),
     profileId: overrides.profileId !== undefined ? overrides.profileId : (action === 'use' ? (rawProfile?.id ?? null) : null),
-    overlapPercent: overrides.overlapPercent !== undefined ? overrides.overlapPercent : 100,
+    overlapPercent,
     jobTags,
     jobTagSource,
     matchedTags,
@@ -673,11 +1210,14 @@ export function buildCvDecisionRecord(home, profilesDoc, job, overrides = {}, no
     mustHaveGroups,
     missingMustHaves,
     unverifiedRequirements,
+    requirements,
     genericOnly,
     keywordOnlySkills,
     unverifiedExternalCandidate: Boolean(overrides.unverifiedExternalCandidate),
     needsReview,
     reviewReasons,
+    ...(countryRuleUnconfirmed ? { countryRuleUnconfirmed: true } : {}),
+    fitSummary,
     candidateSource,
     chosenCandidate,
     profileIds: sortedProfileIds(job),
@@ -724,6 +1264,7 @@ export function currentCvDecision(job, { home = null, profilesDoc = null } = {})
   if (typeof decision.profilesFingerprint !== 'string' || !HEX64_RE.test(decision.profilesFingerprint)) return null;
   if (decision.candidateSource !== 'profiles' && decision.candidateSource !== 'input') return null;
   if (decision.jobTitle !== (job.title ?? null) || decision.descriptionSha256 !== (job.descriptionSha256 ?? null)) return null;
+  if ((job.countryRule === 'unconfirmed') !== (decision.countryRuleUnconfirmed === true)) return null;
 
   const currentProfileIds = sortedProfileIds(job);
   const savedProfileIds = Array.isArray(decision.profileIds)
@@ -749,10 +1290,13 @@ export function currentCvDecision(job, { home = null, profilesDoc = null } = {})
         inputJobTags: decision.jobTagSource === 'input' ? (decision.jobTags ?? []) : null,
         inputMustHaveTags: decision.jobTagSource === 'input' ? (decision.mustHaveTags ?? []) : null,
         inputMustHaveGroups: decision.jobTagSource === 'input' ? (decision.mustHaveGroups ?? []) : null,
+        inputRequirements: decision.jobTagSource === 'input' ? (decision.requirements ?? []) : null,
+        inputUnverifiedRequirements: decision.jobTagSource === 'input' ? (decision.unverifiedRequirements ?? []) : null,
         candidateSource: 'profiles',
         candidates: localProfiles,
         localProfiles,
         profileIds: currentProfileIds,
+        countryRule: job.countryRule ?? null,
       });
       if (decision.fingerprint !== expectedFingerprint) return null;
     }
@@ -788,14 +1332,17 @@ export function resolveCvDecision(home, profilesDoc, job, { now = new Date().toI
         ...(Array.isArray(stale.mustHaveTags) && stale.mustHaveTags.length > 0 ? { mustHaveTags: stale.mustHaveTags } : {}),
         ...(Array.isArray(stale.mustHaveGroups) && stale.mustHaveGroups.length > 0 ? { mustHaveGroups: stale.mustHaveGroups } : {}),
         ...(Array.isArray(stale.unverifiedRequirements) && stale.unverifiedRequirements.length > 0 ? { unverifiedRequirements: stale.unverifiedRequirements } : {}),
+        ...(Array.isArray(stale.requirements) && stale.requirements.length > 0 ? { requirements: stale.requirements } : {}),
       },
       job,
       { profilesDoc },
     );
   } else if (desc !== null) {
     result = evaluateDecision(home, {}, job, { profilesDoc });
-  } else if (!jobChanged && Array.isArray(stale.jobTags) && stale.jobTags.length > 0) {
-    result = evaluateDecision(home, { jobTags: stale.jobTags }, job, { profilesDoc });
+  } else if (stale.jobTagSource === 'job-description') {
+    return { decision: null, fresh: false, recomputed: false, staleReason: 'description-missing' };
+  } else if (!jobChanged && (stale.jobTagSource === 'job-title' || !job.descriptionSha256)) {
+    result = evaluateDecision(home, {}, job, { profilesDoc });
   } else {
     return { decision: null, fresh: false, recomputed: false, staleReason: 'stale' };
   }
@@ -896,20 +1443,40 @@ export function recheckTailoredCopy(job, profile, optionsOrNow = new Date().toIS
   const mustHaveTags = Array.isArray(decision.mustHaveTags) ? decision.mustHaveTags : [];
   const mustHaveGroups = Array.isArray(decision.mustHaveGroups) ? decision.mustHaveGroups : [];
   const unverifiedRequirements = Array.isArray(decision.unverifiedRequirements) ? decision.unverifiedRequirements : [];
+  const countryRule = job?.countryRule ?? null;
+  const countryRuleUnconfirmed = countryRule === 'unconfirmed';
+  const countryRuleReason = countryRuleUnconfirmed ? unconfirmedCountryReason(job) : null;
+  const jobTagSource = decision.jobTagSource ?? 'input';
+  let requirements = Array.isArray(decision.requirements) && decision.requirements.length > 0
+    ? parseRequirements(decision.requirements)
+    : [];
+  let tagEvidence;
+  if (jobTagSource !== 'input' && home) {
+    const extracted = extractJobTags({ title: job?.title ?? '', description: readDescriptionText(home, job) });
+    if (requirements.length === 0 && Array.isArray(extracted.requirements) && extracted.requirements.length > 0) {
+      requirements = extracted.requirements;
+    }
+    tagEvidence = extracted.tagEvidence;
+  }
+  const yearsOfExperience = parseOptionalYears(profile.yearsOfExperience ?? null, 'yearsOfExperience');
   const score = matchCvTags({
     cvTags: profile.tags,
     jobTags: decision.jobTags,
     mustHaveTags,
     mustHaveGroups,
     unverifiedRequirements,
+    ...(requirements.length > 0 ? { requirements } : {}),
+    ...(tagEvidence ? { tagEvidence } : {}),
+    yearsOfExperience,
     tagSource: 'cv-tags',
+    countryRuleUnconfirmed,
+    countryRuleReason,
   });
   if (!score.matches) return false;
 
   const rawProfiles = Array.isArray(profilesDoc?.profiles) ? profilesDoc.profiles : [];
   const localProfiles = profileCandidateSignatures(home, profilesDoc);
   const pFingerprint = profilesFingerprint(home, profilesDoc);
-  const jobTagSource = decision.jobTagSource ?? 'input';
   const fingerprint = cvDecisionFingerprint({
     jobTitle: job?.title ?? null,
     descriptionSha256: job?.descriptionSha256 ?? null,
@@ -917,14 +1484,25 @@ export function recheckTailoredCopy(job, profile, optionsOrNow = new Date().toIS
     inputJobTags: jobTagSource === 'input' ? decision.jobTags : null,
     inputMustHaveTags: jobTagSource === 'input' ? mustHaveTags : null,
     inputMustHaveGroups: jobTagSource === 'input' ? mustHaveGroups : null,
+    inputRequirements: jobTagSource === 'input' ? requirements : null,
+    inputUnverifiedRequirements: jobTagSource === 'input' ? unverifiedRequirements : null,
     candidateSource: 'profiles',
     candidates: localProfiles,
     localProfiles,
     profileIds: sortedProfileIds(job),
+    countryRule,
   });
   const chosenCandidate = candidateSignature(
     home,
-    { cvId: profile.cvId, profileId: profile.id, tags: profile.tags, tagSource: 'cv-tags', cvUpdatedAt: profile.cvUpdatedAt ?? null },
+    {
+      cvId: profile.cvId,
+      profileId: profile.id,
+      tags: profile.tags,
+      tagSource: 'cv-tags',
+      cvUpdatedAt: profile.cvUpdatedAt ?? null,
+      yearsOfExperience,
+      hasExplicitYears: true,
+    },
     rawProfiles,
   );
   job.cvDecision = cvDecisionRecord(
@@ -937,11 +1515,13 @@ export function recheckTailoredCopy(job, profile, optionsOrNow = new Date().toIS
       mustHaveTags,
       mustHaveGroups,
       unverifiedRequirements,
+      requirements,
       candidateSource: 'profiles',
       chosenCandidate,
       unverifiedExternalCandidate: false,
       fingerprint,
       profilesFingerprint: pFingerprint,
+      ...(countryRuleUnconfirmed ? { countryRuleUnconfirmed: true } : {}),
       ...score,
     },
     job,

@@ -765,6 +765,19 @@ async function readDescriptionsOneByOne({ home, summary, sources, candidates, it
   report.saved = report.fromBoardLists + report.readOneByOne + pages.saved + (report.itviecPages?.saved ?? 0);
 }
 
+function refreshNewJobsCountryRule(home, summary) {
+  if (!Array.isArray(summary.newJobs) || summary.newJobs.length === 0) return;
+  try {
+    const jobs = readOptionalDocument(home, 'jobs').jobs ?? {};
+    for (const entry of summary.newJobs) {
+      const live = jobs[entry.id];
+      if (live && live.countryRule) entry.countryRule = live.countryRule;
+      else if (live && Object.hasOwn(entry, 'countryRule') && !live.countryRule) delete entry.countryRule;
+    }
+  } catch {
+  }
+}
+
 export async function finishRun({ home, summary, found, scopes, blocklist, clock, sources = [], profiles = null, detail = null }) {
   let writeError = null;
   let candidates = null;
@@ -824,6 +837,7 @@ export async function finishRun({ home, summary, found, scopes, blocklist, clock
     writeError = `jobs.json was not updated: ${messageOf(err)}`;
   }
   if (candidates !== null) await readDescriptionsOneByOne({ home, summary, sources, candidates, itviecCandidates: itviecPending, clock, linkedinContext });
+  refreshNewJobsCountryRule(home, summary);
   for (const entry of summary.sources) {
     for (const key of SOURCE_COUNTS) summary.totals[key] += entry[key];
   }
