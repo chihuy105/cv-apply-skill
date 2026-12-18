@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { recordSync, syncAnswers, unbindSync } from '../scripts/lib/answer-sync.mjs';
-import { answerQuestion, forgetQuestion, listQuestions, questionIdFor, saveForm } from '../scripts/lib/questions.mjs';
+import { answerQuestion, forgetQuestion, forgetStandardAnswer, listQuestions, listStandardAnswers, questionIdFor, resolveForm, saveForm, setStandardAnswer } from '../scripts/lib/questions.mjs';
 import { UserError, initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
 
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
@@ -491,4 +491,582 @@ test('H: CLI question sync, record and unbind', (t) => {
   const unb = runCli(home, ['question', 'sync', 'unbind']);
   assert.equal(unb.status, 0, unb.stderr);
   assert.equal(JSON.parse(unb.stdout).unbound, 'user@example.com');
+});
+
+test('I: pulling all 6 standard onboarding answers populates standard, resolves forms, and stays quiet on second sync', (t) => {
+  const home = makeHome(t);
+  addLeverJob(home, UUID_A, 'Toronto, Ontario, Canada');
+  saveFields(home, JOB_A, [
+    { label: 'Are you legally authorized to work in Canada?', kind: 'yes-no', options: ['Yes', 'No'] },
+    { label: 'Will you now or in the future require sponsorship to work in Canada?', kind: 'yes-no', options: ['Yes', 'No'] },
+    { label: 'What is your expected salary in USD per year?', kind: 'text' },
+    { label: 'What is your notice period?', kind: 'text' },
+    { label: 'How many years of work experience do you have?', kind: 'number' },
+    { label: 'Are you willing to relocate?', kind: 'yes-no', options: ['Yes', 'No'] },
+  ]);
+
+  const onboardingRecords = [
+    remote({
+      questionId: 'onboarding-work-authorisation',
+      label: 'Work authorisation in this country or region',
+      category: 'work-authorisation',
+      kind: 'yes-no',
+      options: ['Yes', 'No'],
+      value: 'Yes',
+      scope: 'region',
+      scopeKey: 'canada',
+      source: 'manual',
+      jobId: null,
+      jobTitle: null,
+    }, { id: 'std-1', updatedAt: '2026-12-10 01:00:00' }),
+    remote({
+      questionId: 'onboarding-visa-sponsorship',
+      label: 'Visa sponsorship requirement in this country or region',
+      category: 'work-authorisation',
+      kind: 'yes-no',
+      options: ['Yes', 'No'],
+      value: 'No',
+      scope: 'region',
+      scopeKey: 'canada',
+      source: 'manual',
+      jobId: null,
+      jobTitle: null,
+    }, { id: 'std-2', updatedAt: '2026-12-10 01:00:00' }),
+    remote({
+      questionId: 'onboarding-salary',
+      label: 'Expected salary',
+      category: 'salary',
+      kind: 'number',
+      options: [],
+      value: 125000,
+      scope: 'currency',
+      scopeKey: 'USD/year',
+      source: 'manual',
+      jobId: null,
+      jobTitle: null,
+    }, { id: 'std-3', updatedAt: '2026-12-10 01:00:00' }),
+    remote({
+      questionId: 'onboarding-notice-period',
+      label: 'Notice period',
+      category: 'notice',
+      kind: 'text',
+      options: [],
+      value: '2 weeks',
+      scope: 'global',
+      scopeKey: null,
+      source: 'manual',
+      jobId: null,
+      jobTitle: null,
+    }, { id: 'std-4', updatedAt: '2026-12-10 01:00:00' }),
+    remote({
+      questionId: 'onboarding-years-experience',
+      label: 'Years of experience',
+      category: 'years',
+      kind: 'number',
+      options: [],
+      value: 7,
+      scope: 'global',
+      scopeKey: null,
+      source: 'manual',
+      jobId: null,
+      jobTitle: null,
+    }, { id: 'std-5', updatedAt: '2026-12-10 01:00:00' }),
+    remote({
+      questionId: 'onboarding-relocation',
+      label: 'Openness to relocation',
+      category: 'relocation',
+      kind: 'yes-no',
+      options: ['Yes', 'No'],
+      value: 'Yes',
+      scope: 'global',
+      scopeKey: null,
+      source: 'manual',
+      jobId: null,
+      jobTitle: null,
+    }, { id: 'std-6', updatedAt: '2026-12-10 01:00:00' }),
+  ];
+
+  const first = syncAnswers(home, { pages: [page(EMAIL, onboardingRecords)] }, { bind: true, now: NOW });
+  assert.equal(first.pulled.added, 6);
+  assert.deepEqual(first.writes, []);
+  assert.deepEqual(first.skipped, []);
+
+  const listed = listStandardAnswers(home);
+  assert.equal(listed.answers.length, 6);
+  const resolved = resolveForm(home, JOB_A);
+  assert.equal(resolved.counts.standard, 6);
+  assert.equal(resolved.questions.find((q) => q.label.includes('expected salary')).answer.value, '125000');
+
+  const second = syncAnswers(home, { pages: [page(EMAIL, onboardingRecords)] }, { now: NOW });
+  assert.equal(second.pulled.added, 0);
+  assert.equal(second.pulled.updated, 0);
+  assert.deepEqual(second.writes, []);
+});
+
+test('J: pushing all 6 local standard answers uses exact onboarding-* schema and numeric vs range salary rules', (t) => {
+  const home = makeHome(t);
+  setStandardAnswer(home, { topic: 'work-authorisation', value: 'Yes', country: 'United States' }, { now: NOW });
+  setStandardAnswer(home, { topic: 'sponsorship', value: 'No', country: 'United States' }, { now: NOW });
+  setStandardAnswer(home, { topic: 'salary', value: '95000', currency: 'USD/year' }, { now: NOW });
+  setStandardAnswer(home, { topic: 'salary', value: '90,000 - 110,000', currency: 'CAD/year' }, { now: NOW });
+  setStandardAnswer(home, { topic: 'notice', value: '30 days' }, { now: NOW });
+  setStandardAnswer(home, { topic: 'years', value: 8 }, { now: NOW });
+  setStandardAnswer(home, { topic: 'relocation', value: 'No' }, { now: NOW });
+
+  const plan = syncAnswers(home, { pages: [page(EMAIL, [])] }, { bind: true, now: NOW });
+  assert.equal(plan.writes.length, 6);
+  assert.equal(plan.skipped.length, 1);
+  assert.equal(plan.skipped[0].currency, 'CAD/year');
+  assert.match(plan.skipped[0].reason, /single number/i);
+
+  const byId = new Map(plan.writes.map((w) => [w.args.questionId, w.args]));
+  assert.deepEqual(byId.get('onboarding-work-authorisation'), {
+    questionId: 'onboarding-work-authorisation',
+    label: 'Work authorisation in this country or region',
+    category: 'work-authorisation',
+    kind: 'yes-no',
+    options: ['Yes', 'No'],
+    value: 'Yes',
+    scope: 'region',
+    scopeKey: 'united states',
+    source: 'manual',
+    jobId: null,
+    jobTitle: null,
+  });
+  assert.deepEqual(byId.get('onboarding-visa-sponsorship'), {
+    questionId: 'onboarding-visa-sponsorship',
+    label: 'Visa sponsorship requirement in this country or region',
+    category: 'work-authorisation',
+    kind: 'yes-no',
+    options: ['Yes', 'No'],
+    value: 'No',
+    scope: 'region',
+    scopeKey: 'united states',
+    source: 'manual',
+    jobId: null,
+    jobTitle: null,
+  });
+  assert.deepEqual(byId.get('onboarding-salary'), {
+    questionId: 'onboarding-salary',
+    label: 'Expected salary',
+    category: 'salary',
+    kind: 'number',
+    options: [],
+    value: 95000,
+    scope: 'currency',
+    scopeKey: 'USD/year',
+    source: 'manual',
+    jobId: null,
+    jobTitle: null,
+  });
+  assert.deepEqual(byId.get('onboarding-notice-period'), {
+    questionId: 'onboarding-notice-period',
+    label: 'Notice period',
+    category: 'notice',
+    kind: 'text',
+    options: [],
+    value: '30 days',
+    scope: 'global',
+    scopeKey: null,
+    source: 'manual',
+    jobId: null,
+    jobTitle: null,
+  });
+  assert.deepEqual(byId.get('onboarding-years-experience'), {
+    questionId: 'onboarding-years-experience',
+    label: 'Years of experience',
+    category: 'years',
+    kind: 'number',
+    options: [],
+    value: 8,
+    scope: 'global',
+    scopeKey: null,
+    source: 'manual',
+    jobId: null,
+    jobTitle: null,
+  });
+  assert.deepEqual(byId.get('onboarding-relocation'), {
+    questionId: 'onboarding-relocation',
+    label: 'Openness to relocation',
+    category: 'relocation',
+    kind: 'yes-no',
+    options: ['Yes', 'No'],
+    value: 'No',
+    scope: 'global',
+    scopeKey: null,
+    source: 'manual',
+    jobId: null,
+    jobTitle: null,
+  });
+
+  const savedRecords = plan.writes.map((w, idx) => remote(w.args, { id: `std-${idx + 1}`, updatedAt: '2026-12-10 01:00:00' }));
+  const rec = recordSync(home, { saved: savedRecords }, { now: NOW });
+  assert.equal(rec.linked, 6);
+  assert.deepEqual(rec.unmatched, []);
+
+  const quiet = syncAnswers(home, { pages: [page(EMAIL, savedRecords)] }, { now: NOW });
+  assert.deepEqual(quiet.writes, []);
+  assert.equal(quiet.skipped.length, 1);
+  assert.equal(readDocument(home, 'questions').standard.find((item) => item.currency === 'CAD/year').value, '90,000 - 110,000');
+});
+
+test('K: standard-answer edits, site conflicts, site deletes, forgets, unbind, and account mismatch', (t) => {
+  const home = makeHome(t);
+  setStandardAnswer(home, { topic: 'notice', value: '2 weeks' }, { now: NOW });
+  setStandardAnswer(home, { topic: 'years', value: 5 }, { now: NOW });
+  setStandardAnswer(home, { topic: 'relocation', value: 'Yes' }, { now: NOW });
+
+  const plan1 = syncAnswers(home, { pages: [page(EMAIL, [])] }, { bind: true, now: NOW });
+  const rNotice = remote(plan1.writes.find((w) => w.args.questionId === 'onboarding-notice-period').args, { id: 'rn', updatedAt: '2026-12-10 01:00:00' });
+  const rYears = remote(plan1.writes.find((w) => w.args.questionId === 'onboarding-years-experience').args, { id: 'ry', updatedAt: '2026-12-10 01:00:00' });
+  const rReloc = remote(plan1.writes.find((w) => w.args.questionId === 'onboarding-relocation').args, { id: 'rr', updatedAt: '2026-12-10 01:00:00' });
+  recordSync(home, { saved: [rNotice, rYears, rReloc] }, { now: NOW });
+
+  setStandardAnswer(home, { topic: 'notice', value: '4 weeks' }, { now: NOW });
+  setStandardAnswer(home, { topic: 'years', value: 6 }, { now: NOW });
+  assert.equal(readDocument(home, 'questions').standard.find((item) => item.topic === 'notice').remote.id, 'rn');
+
+  const rNoticeSiteEdit = { ...rNotice, value: '1 month', updatedAt: '2026-12-10 02:00:00' };
+  const conflictAndDelete = syncAnswers(home, { pages: [page(EMAIL, [rNoticeSiteEdit, rReloc])] }, { now: NOW });
+  assert.equal(conflictAndDelete.pulled.siteVersionKept.some((item) => item.topic === 'notice' && item.previousLocalValue === '4 weeks' && item.siteValue === '1 month'), true);
+  assert.equal(conflictAndDelete.pulled.keptLocal.some((item) => item.topic === 'years'), true);
+  assert.equal(conflictAndDelete.writes.length, 1);
+  assert.equal(conflictAndDelete.writes[0].args.questionId, 'onboarding-years-experience');
+  assert.equal(conflictAndDelete.writes[0].args.value, 6);
+
+  const rYearsNew = remote(conflictAndDelete.writes[0].args, { id: 'ry2', updatedAt: '2026-12-10 03:00:00' });
+  recordSync(home, { saved: [rYearsNew] }, { now: NOW });
+
+  const siteCleanDelete = syncAnswers(home, { pages: [page(EMAIL, [rNoticeSiteEdit, rYearsNew])] }, { now: NOW });
+  assert.equal(siteCleanDelete.pulled.removedBySite.some((item) => item.topic === 'relocation'), true);
+  assert.equal(readDocument(home, 'questions').standard.some((item) => item.topic === 'relocation'), false);
+
+  forgetStandardAnswer(home, 'years', null, { now: NOW });
+  const delPlan = syncAnswers(home, { pages: [page(EMAIL, [rNoticeSiteEdit, rYearsNew])] }, { now: NOW });
+  assert.deepEqual(delPlan.writes, [{ tool: 'delete_application_answer', args: { answerId: 'ry2' }, label: 'Years of experience' }]);
+  const delRec = recordSync(home, { deleted: ['ry2'] }, { now: NOW });
+  assert.equal(delRec.deletesRecorded, 1);
+  assert.deepEqual(readDocument(home, 'questions').sync.tombstones, []);
+
+  forgetStandardAnswer(home, 'notice', null, { now: NOW });
+  const rNoticeUpdatedAgain = { ...rNoticeSiteEdit, value: '6 weeks', updatedAt: '2026-12-10 04:00:00' };
+  const restored = syncAnswers(home, { pages: [page(EMAIL, [rNoticeUpdatedAgain])] }, { now: NOW });
+  assert.deepEqual(restored.writes, []);
+  assert.equal(restored.pulled.siteVersionKept.some((item) => item.topic === 'notice'), true);
+  assert.equal(readDocument(home, 'questions').standard.find((item) => item.topic === 'notice').value, '6 weeks');
+
+  const snapshotBeforeWrongAccount = readFileSync(join(home, 'questions.json'), 'utf8');
+  assert.equal(readDocument(home, 'applications').applications.length, 0);
+  assert.throws(
+    () => syncAnswers(home, { pages: [page('other@example.com', [])] }, { now: NOW }),
+    (err) => err instanceof UserError && /syncs with user@example\.com/.test(err.message),
+  );
+  assert.equal(readFileSync(join(home, 'questions.json'), 'utf8'), snapshotBeforeWrongAccount);
+
+  const unbound = unbindSync(home);
+  assert.equal(unbound.linksCleared, 1);
+  assert.equal(readDocument(home, 'questions').standard.every((item) => !('remote' in item) && !('pushBase' in item)), true);
+});
+
+test('L: out-of-scope onboarding IDs are ignored, legacy tombstones retired without deletes, and legacy onboarding mirrors pruned', (t) => {
+  const home = makeHome(t);
+  updateDocument(home, 'questions', (doc) => {
+    doc.sync = {
+      accountEmail: 'user@example.com',
+      boundAt: NOW,
+      lastSyncAt: NOW,
+      tombstones: [
+        { remoteId: 'wt-1', updatedAt: '2026-12-10 01:00:00', questionId: 'onboarding-work-type', forgottenAt: NOW },
+        { remoteId: 'pl-1', updatedAt: '2026-12-10 01:00:00', questionId: 'onboarding-preferred-location', forgottenAt: NOW },
+      ],
+    };
+    doc.questions.push({
+      id: 'onboarding-notice-period',
+      text: 'Notice period',
+      normalizedText: 'notice period',
+      category: 'notice',
+      sensitive: true,
+      answers: [{ value: '2 weeks', kind: 'text', options: [], scope: 'global', jobId: JOB_A, region: null, currency: null, source: 'manual', draftable: false, category: 'notice', savedAt: NOW }],
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+  });
+
+  const workTypeRec = {
+    id: 'wt-1',
+    questionId: 'onboarding-work-type',
+    label: 'Work type',
+    category: 'work-type',
+    kind: 'multi-choice',
+    options: ['onsite', 'hybrid', 'remote'],
+    value: ['remote', 'hybrid'],
+    scope: 'global',
+    scopeKey: null,
+    reuseKey: 'global',
+    source: 'manual',
+    jobId: null,
+    jobTitle: null,
+    createdAt: '2026-12-10 01:00:00',
+    updatedAt: '2026-12-10 01:00:00',
+  };
+  const prefLocRec = {
+    id: 'pl-1',
+    questionId: 'onboarding-preferred-location',
+    label: 'Preferred locations',
+    category: 'location',
+    kind: 'text',
+    options: [],
+    value: ['Singapore', 'Tokyo'],
+    scope: 'global',
+    scopeKey: null,
+    reuseKey: 'global',
+    source: 'manual',
+    jobId: null,
+    jobTitle: null,
+    createdAt: '2026-12-10 01:00:00',
+    updatedAt: '2026-12-10 01:00:00',
+  };
+
+  const res = syncAnswers(home, { pages: [page(EMAIL, [workTypeRec, prefLocRec])] }, { now: NOW });
+  assert.deepEqual(res.writes, []);
+  assert.deepEqual(res.skipped, []);
+  assert.equal(res.pulled.added, 0);
+  const doc = readDocument(home, 'questions');
+  assert.deepEqual(doc.questions, []);
+  assert.deepEqual(doc.standard, []);
+  assert.deepEqual(doc.sync.tombstones, []);
+});
+
+test('M: legal-consent checkboxes and legacy consent answers stay strictly local-only, and remote legal records are skipped', (t) => {
+  const home = makeHome(t);
+  addLeverJob(home, UUID_A, 'Canada');
+  const [consentId, legacyConsentId] = saveFields(home, JOB_A, [
+    { label: 'I acknowledge receipt of the Candidate Privacy Notice', kind: 'checkbox' },
+    { label: 'GDPR Data Processing Consent', kind: 'yes-no', options: ['Yes', 'No'] },
+  ]);
+  answerQuestion(home, { questionId: consentId, jobId: JOB_A, value: true }, { now: NOW });
+  answerQuestion(home, { questionId: legacyConsentId, jobId: JOB_A, value: 'Yes' }, { now: NOW });
+  updateDocument(home, 'questions', (doc) => {
+    const legacy = doc.questions.find((entry) => entry.id === legacyConsentId);
+    delete legacy.answers[0].category;
+    legacy.category = 'other';
+  });
+
+  const remoteLegal = remote({
+    questionId: questionIdFor('I agree to the terms and conditions'),
+    label: 'I agree to the terms and conditions',
+    category: 'legal',
+    kind: 'checkbox',
+    options: [],
+    value: true,
+    scope: 'never',
+    scopeKey: null,
+    source: 'manual',
+    jobId: JOB_A,
+    jobTitle: 'Backend Engineer',
+  }, { id: 'leg-1', updatedAt: '2026-12-10 01:00:00' });
+
+  const res = syncAnswers(home, { pages: [page(EMAIL, [remoteLegal])] }, { bind: true, now: NOW });
+  assert.equal(res.localOnly, 2);
+  assert.deepEqual(res.writes, []);
+  assert.equal(res.skipped.some((item) => item.answerId === 'leg-1' && /category/.test(item.reason)), true);
+  assert.equal(readDocument(home, 'questions').questions.length, 2);
+});
+
+test('N: pre-upgrade local standard conflicts preserve recoverable local copies and surface siteVersionKept', (t) => {
+  const home = makeHome(t);
+  setStandardAnswer(home, { topic: 'notice', value: '3 weeks' }, { now: NOW });
+  setStandardAnswer(home, { topic: 'years', value: 4 }, { now: NOW });
+  setStandardAnswer(home, { topic: 'relocation', value: 'No' }, { now: NOW });
+
+  const remoteNotice = remote({
+    questionId: 'onboarding-notice-period',
+    label: 'Notice period',
+    category: 'notice',
+    kind: 'text',
+    options: [],
+    value: '1 month',
+    scope: 'global',
+    scopeKey: null,
+    source: 'manual',
+    jobId: null,
+    jobTitle: null,
+  }, { id: 'rn-1', updatedAt: '2026-12-10 01:00:00' });
+
+  const res = syncAnswers(home, { pages: [page(EMAIL, [remoteNotice])] }, { bind: true, now: NOW });
+  assert.equal(res.pulled.updated, 1);
+  assert.equal(res.pulled.siteVersionKept.length, 1);
+  assert.deepEqual(res.pulled.siteVersionKept[0], {
+    questionId: 'onboarding-notice-period',
+    label: 'Notice period',
+    topic: 'notice',
+    previousLocalValue: '3 weeks',
+    siteValue: '1 month',
+  });
+  assert.equal(res.writes.length, 2);
+
+  const doc = readDocument(home, 'questions');
+  assert.equal(doc.standard.find((item) => item.topic === 'notice').value, '1 month');
+  assert.equal(doc.sync.preservedLocalStandard.length, 1);
+  assert.deepEqual(doc.sync.preservedLocalStandard[0], {
+    topic: 'notice',
+    country: null,
+    currency: null,
+    value: '3 weeks',
+    savedAt: NOW,
+    replacedAt: NOW,
+    remoteId: 'rn-1',
+  });
+});
+
+test('O: skipped/unsupported remote standard records reserve their slots against local saves and deletes', (t) => {
+  const home = makeHome(t);
+  setStandardAnswer(home, { topic: 'years', value: 5 }, { now: NOW });
+  setStandardAnswer(home, { topic: 'salary', value: '95000', currency: 'USD/year' }, { now: NOW });
+
+  const badYears = remote({
+    questionId: 'onboarding-years-experience',
+    label: 'Years of experience',
+    category: 'years',
+    kind: 'number',
+    options: [],
+    value: 99,
+    scope: 'global',
+    scopeKey: null,
+    source: 'manual',
+    jobId: null,
+    jobTitle: null,
+  }, { id: 'bad-y', updatedAt: '2026-12-10 01:00:00' });
+  const badCurr = remote({
+    questionId: 'onboarding-salary',
+    label: 'Expected salary',
+    category: 'salary',
+    kind: 'number',
+    options: [],
+    value: 50000,
+    scope: 'currency',
+    scopeKey: 'THB/month',
+    source: 'manual',
+    jobId: null,
+    jobTitle: null,
+  }, { id: 'bad-c', updatedAt: '2026-12-10 01:00:00' });
+  const badRegion = remote({
+    questionId: 'onboarding-work-authorisation',
+    label: 'Work authorisation in this country or region',
+    category: 'work-authorisation',
+    kind: 'yes-no',
+    options: ['Yes', 'No'],
+    value: 'Yes',
+    scope: 'region',
+    scopeKey: 'eu',
+    source: 'manual',
+    jobId: null,
+    jobTitle: null,
+  }, { id: 'bad-r', updatedAt: '2026-12-10 01:00:00' });
+  const badSalaryKind = remote({
+    questionId: 'onboarding-salary',
+    label: 'Expected salary',
+    category: 'salary',
+    kind: 'text',
+    options: [],
+    value: '90,000 - 110,000',
+    scope: 'currency',
+    scopeKey: 'USD/year',
+    source: 'manual',
+    jobId: null,
+    jobTitle: null,
+  }, { id: 'bad-s', updatedAt: '2026-12-10 01:00:00' });
+
+  const res = syncAnswers(home, { pages: [page(EMAIL, [badYears, badCurr, badRegion, badSalaryKind])] }, { bind: true, now: NOW });
+  assert.deepEqual(res.writes, []);
+  assert.equal(res.skipped.some((item) => item.answerId === 'bad-y'), true);
+  assert.equal(res.skipped.some((item) => item.answerId === 'bad-c'), true);
+  assert.equal(res.skipped.some((item) => item.answerId === 'bad-r'), true);
+  assert.equal(res.skipped.some((item) => item.answerId === 'bad-s'), true);
+  assert.equal(res.skipped.some((item) => item.topic === 'years' && /already has an answer/.test(item.reason)), true);
+  assert.equal(res.skipped.some((item) => item.topic === 'salary' && /already has an answer/.test(item.reason)), true);
+  assert.equal(readDocument(home, 'questions').standard.length, 2);
+});
+
+test('P: region aliases pick newest on pull, preserve linked alias and localized labels on push, and switch cleanly on forget', (t) => {
+  const home = makeHome(t);
+  const rNew = remote({
+    questionId: 'onboarding-work-authorisation',
+    label: 'Quyền làm việc tại quốc gia hoặc khu vực này',
+    category: 'work-authorisation',
+    kind: 'yes-no',
+    options: ['Yes', 'No'],
+    value: 'Yes',
+    scope: 'region',
+    scopeKey: 'united states',
+    source: 'manual',
+    jobId: null,
+    jobTitle: null,
+  }, { id: 'us-new', updatedAt: '2026-12-10 02:00:00' });
+  const rOld = remote({
+    questionId: 'onboarding-work-authorisation',
+    label: 'Work authorisation in this country or region',
+    category: 'work-authorisation',
+    kind: 'yes-no',
+    options: ['Yes', 'No'],
+    value: 'No',
+    scope: 'region',
+    scopeKey: 'us',
+    source: 'manual',
+    jobId: null,
+    jobTitle: null,
+  }, { id: 'us-old', updatedAt: '2026-12-10 01:00:00' });
+
+  const freshPull = syncAnswers(home, { pages: [page(EMAIL, [rOld, rNew])] }, { bind: true, now: NOW });
+  assert.equal(freshPull.pulled.added, 1);
+  assert.deepEqual(freshPull.writes, []);
+  assert.equal(freshPull.skipped.length, 1);
+  assert.equal(freshPull.skipped[0].answerId, 'us-old');
+  const linkedEntry = readDocument(home, 'questions').standard.find((item) => item.country === 'US');
+  assert.equal(linkedEntry.value, 'Yes');
+  assert.equal(linkedEntry.remote.id, 'us-new');
+  assert.equal(linkedEntry.remote.scopeKey, 'united states');
+
+  setStandardAnswer(home, { topic: 'work-authorisation', value: 'No', country: 'US' }, { now: NOW });
+  const localizedPush = syncAnswers(home, { pages: [page(EMAIL, [rOld, rNew])] }, { now: NOW });
+  assert.equal(localizedPush.writes.length, 1);
+  assert.equal(localizedPush.writes[0].args.label, 'Quyền làm việc tại quốc gia hoặc khu vực này');
+  assert.equal(localizedPush.writes[0].args.scopeKey, 'united states');
+
+  const home2 = makeHome(t);
+  updateDocument(home2, 'questions', (doc) => {
+    doc.sync = { accountEmail: 'user@example.com', boundAt: NOW, lastSyncAt: NOW, tombstones: [] };
+    doc.standard = [{
+      topic: 'work-authorisation',
+      value: 'No',
+      country: 'US',
+      currency: null,
+      savedAt: NOW,
+      remote: {
+        id: 'us-old',
+        updatedAt: '2026-12-10 01:00:00',
+        base: JSON.stringify(['No', 'region', 'us', 'manual']),
+        scopeKey: 'us',
+        label: 'Work authorisation in this country or region',
+      },
+    }];
+  });
+  setStandardAnswer(home2, { topic: 'work-authorisation', value: 'Yes', country: 'US' }, { now: NOW });
+  const aliasUpdate = syncAnswers(home2, { pages: [page(EMAIL, [rNew, rOld])] }, { now: NOW });
+  assert.equal(aliasUpdate.writes.length, 1);
+  assert.equal(aliasUpdate.writes[0].args.scopeKey, 'us');
+  assert.equal(aliasUpdate.skipped.some((item) => item.answerId === 'us-new'), true);
+  const rOldUpdated = remote(aliasUpdate.writes[0].args, { id: 'us-old', updatedAt: '2026-12-10 03:00:00' });
+  recordSync(home2, { saved: [rOldUpdated] }, { now: NOW });
+
+  forgetStandardAnswer(home2, 'work-authorisation', 'US', { now: NOW });
+  const delAndSwitch = syncAnswers(home2, { pages: [page(EMAIL, [rNew, rOldUpdated])] }, { now: NOW });
+  assert.deepEqual(delAndSwitch.writes, [{ tool: 'delete_application_answer', args: { answerId: 'us-old' }, label: 'Work authorisation in this country or region' }]);
+  recordSync(home2, { deleted: ['us-old'] }, { now: NOW });
+
+  const afterDeleted = syncAnswers(home2, { pages: [page(EMAIL, [rNew])] }, { now: NOW });
+  assert.deepEqual(afterDeleted.writes, []);
+  const switched = readDocument(home2, 'questions').standard.find((item) => item.country === 'US');
+  assert.equal(switched.remote.id, 'us-new');
+  assert.equal(switched.remote.scopeKey, 'united states');
 });
