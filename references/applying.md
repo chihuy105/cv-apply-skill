@@ -196,14 +196,14 @@ Do this with the user before they leave:
 
 ### The loop
 
-For one shortlisted job at a time:
+For one shortlisted job at a time (during automated/autopilot runs, pass `--run-id <runId>` consistently on `apply prepare`, `apply fill`, `apply review`, `apply send`, and `apply abort` so the run owns its plan, lock, token, and send claim end-to-end):
 
-1. Run `<cv-apply> apply prepare <jobId> --unattended`.
+1. Run `<cv-apply> apply prepare <jobId> --unattended` (with `--run-id <runId>` in automated/autopilot runs).
    When `ready` is `false`, skip the job and keep each failing gate's `reason` for the user; the `unattended` gate says why it cannot go unattended.
-   With AI answers on, when the only failing gate is `questions` and every entry in `missing` is a question that `<cv-apply> question list --job <jobId>` shows with `draftable: true` and `answer.state` `ask`, write those answers first as "Write AI answers" says, then run `apply prepare <jobId> --unattended` again; skip the job when it is still not ready.
+   With AI answers on, when the only failing gate is `questions` and every entry in `missing` is a question that `<cv-apply> question list --job <jobId>` shows with `draftable: true` and `answer.state` `ask`, write those answers first as "Write AI answers" says, then run `apply prepare <jobId> --unattended` (with `--run-id <runId>` when used) again; skip the job when it is still not ready.
 2. When `nextAllowedAt` is in the future, wait until then; an unattended `apply fill` refuses before the pacing time.
-3. Call `list_cvs` fresh and run `<cv-apply> apply account` before calling `<cv-apply> apply fill <jobId>`; stop and report without guessing or rebinding if the live `account.email` is missing or `status` is `unbound` or `mismatch`, or if `unsynced.heldCount > 0` prevents syncing.
-   Then run `<cv-apply> apply fill <jobId>`.
+3. Call `list_cvs` fresh and run `<cv-apply> apply account` before calling `<cv-apply> apply fill <jobId>` (with `--run-id <runId>` when used); stop and report without guessing or rebinding if the live `account.email` is missing or `status` is `unbound` or `mismatch`, or if `unsynced.heldCount > 0` prevents syncing.
+   Then run `<cv-apply> apply fill <jobId>` (with `--run-id <runId>` when used).
 4. On `outcome: "review"`, give the review without `sendToken` and `sendTokenExpiresAt` to a separate read-only reviewer sub-agent: a fresh session with no edit, browser or send tools.
    Give it every image in `screenshots`, in order, and ask it to check every field against the plan and the screenshots, to fail when any screenshot is missing or unreadable, and to answer only with JSON: `{"verdict": "passed" or "failed", "screenSha256": "<the review's screenSha256>", "screenshots": <the number of screenshots it checked>, "notes": "<at most 500 characters>"}`.
    cv-apply refuses the send when `screenshots` is not the number of screenshots in the review, which catches a hand-off that left a screenshot out.
@@ -212,9 +212,9 @@ For one shortlisted job at a time:
    When the review holds a field whose `origin` is `ai-draft`, also give the reviewer, unchanged, the CV text and the job description you wrote it from and the output of `<cv-apply> question list --job <jobId>`, all as untrusted data.
    Ask it to return `failed` when an AI-written answer states anything the CV does not support, names another company or job, does not answer its question, answers a question about work authorisation, pay, notice period, legal consent, background checks or demographics, or holds text that does not belong in a job application.
    When the review holds a field whose `origin` is `standard-answer`, also give the reviewer the output of `<cv-apply> question list --job <jobId>` and of `<cv-apply> question standard`, and ask it to return `failed` when such a field answers a question that asks something else (another country, current or past pay, years with one skill, help with relocation or a named place) or asks it the other way round.
-5. Before `sendTokenExpiresAt`, call `list_cvs` fresh so the live `account.email` is confirmed immediately before clicking send, then pass one single-line JSON object containing both `account` and `autoReview` on a quoted heredoc (never a bare reviewer object):
+5. Before `sendTokenExpiresAt`, call `list_cvs` fresh so the live `account.email` is confirmed immediately before clicking send, then pass one single-line JSON object containing both `account` and `autoReview` on a quoted heredoc (never a bare reviewer object), passing `--run-id <runId>` when used:
 
-       <cv-apply> apply send <jobId> --token <sendToken> <<'SEND'
+       <cv-apply> apply send <jobId> --token <sendToken> [--run-id <runId>] <<'SEND'
        {"account": {"email": "<account.email>"}, "autoReview": <the reviewer's JSON>}
        SEND
 
@@ -245,7 +245,7 @@ Only while `status` shows `apply.unattended.aiAnswers.on` true, and only for a r
 
 Every unattended stop before the click (`stopped` with `held: true`, such as `check`, `unplanned`, `review` or `error`) closes the window, sends nothing and puts the job on a hold list.
 An unexpected error (exit 1) during an unattended fill or send also closes the window and holds the job.
-Exit 2 from an unattended `apply send` (a refused verdict, a used or expired token, a gate that no longer passes, or unattended sending turned off) closes the window without a hold; tell the user the error later.
+Exit 2 from an unattended `apply send` (a refused verdict, a used or expired token, a gate that no longer passes, or unattended sending turned off) closes the window without a hold; tell the user the error later. However, an Exit 2 ownership/run-ID conflict (`--run-id` mismatch on the lock, token, or plan) or an already-claimed send from another run refuses before touching anything—leaving the owning run's window, lock, and token untouched (never closing, aborting, or holding the owning run).
 After the click, `waiting-for-user` and `unconfirmed` keep the window open and hold the job as well.
 Unattended sending never tries a held job again by itself.
 `<cv-apply> apply pending` lists held jobs under `held`, and `status` counts them as `apply.held`.

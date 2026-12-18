@@ -1,5 +1,6 @@
 import { keywordText, titleMatches } from './ats.mjs';
 import { acceptsBoardDescription, htmlToText } from './descriptions.mjs';
+import { normalizeFirmLimits } from './firm-limits.mjs';
 import { decodeEntities, innerOfElementAt, normalizeWorkType, toText } from './jobs.mjs';
 import { CASE_NETWORK, CASE_REFUSED, NETWORK_RETRY_DELAY_MS, NETWORK_RETRY_MAX, classifyLinkedInIssue } from './linkedin-guard.mjs';
 import { normalizeCompanyName } from './settings.mjs';
@@ -172,6 +173,7 @@ export function parseJobPage(html, jobId) {
 }
 
 function acceptsWorkType(profile, workType) {
+  if (!normalizeFirmLimits(profile).workType) return true;
   const wanted = Array.isArray(profile.search?.workTypes) ? profile.search.workTypes : [];
   return workType === null || wanted.length === 0 || wanted.includes(workType);
 }

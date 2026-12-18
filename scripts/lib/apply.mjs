@@ -19,7 +19,7 @@ import { applicantOf, applySettings, companyKey, inboxSettings, isLocalCvId, lis
 import { SOURCES, collectAppliedKeys, findCanonicalJob, greenhouseRegionOfUrl, identifyJobUrl, jobIdentityKeys, publicRoute, selectApplyRoute, selectFormRoute, verifiedJobIds } from './sources.mjs';
 import { assertNoOpenBrowserApply, isApplicationSynced, parseLiveAccount, pruneHandoff, readAppsSync, readEntryOwner } from './browser-apply.mjs';
 import { readVerifiedInboxApproval } from './inbox.mjs';
-import { SCHEMA_VERSION, UserError, assertNoApplyLock, readApplyLock, readDocument, readOptionalDocument, releaseApplyLock, withLock, writeDocument } from './store.mjs';
+import { SCHEMA_VERSION, UserError, assertNoApplyLock, normalizeRunId, readApplyLock, readDocument, readOptionalDocument, releaseApplyLock, withLock, writeDocument } from './store.mjs';
 
 export const SUBMISSIONS_DIR = 'submissions';
 export const TOKEN_MS = 15 * 60 * 1000;
@@ -418,6 +418,7 @@ function buildFields({ home, job, route, applicant, pdf }) {
       return {
         form: {
           known: false,
+          unread: true,
           progress: 'unread',
           onScreen: true,
           source: 'linkedin',
@@ -515,8 +516,16 @@ function buildFields({ home, job, route, applicant, pdf }) {
     resolved = resolveForm(home, job.id, { routeId: route.id });
   } catch (err) {
     if (!(err instanceof UserError)) throw err;
+    let unread = false;
+    try {
+      loadForm(home, route.id, { missingJobId: job.id });
+    } catch (loadErr) {
+      if (loadErr instanceof UserError && loadErr.message.includes('has not read the application form')) {
+        unread = true;
+      }
+    }
     return {
-      form: { known: false, reason: err.message },
+      form: { known: false, ...(unread ? { unread: true } : {}), reason: err.message },
       formGate: { gate: 'form', ok: false, reason: `Read the form first with apply questions ${job.id}${formRouteFlag(job, route)}. ${err.message}` },
       fields: [],
       missing: [],
@@ -1022,10 +1031,53 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
   };
 }
 
-export function prepareApply(home, jobId, { allowSameCompany = false, unattended = false, inboxApproved = false, inboxRemote = false, route = null, now = new Date().toISOString(), timeZone = systemTimeZone() } = {}) {
+function claimList(pendingDoc) {
+  return Array.isArray(pendingDoc?.claims) ? pendingDoc.claims.filter((c) => c && typeof c === 'object') : [];
+}
+
+function claimKeys(claim) {
+  return [...new Set([claim?.jobId, ...(Array.isArray(claim?.identityKeys) ? claim.identityKeys : [])].filter((k) => typeof k === 'string' && k))];
+}
+
+function isBackedByOpenPending(pendingDoc, claim) {
+  const openPending = Array.isArray(pendingDoc?.pending) ? pendingDoc.pending : [];
+  if (openPending.length === 0) return false;
+  const cKeys = new Set(claimKeys(claim));
+  return openPending.some((p) => {
+    if (!p || typeof p !== 'object') return false;
+    const pKeys = [p.jobId, p.routeJobId, ...(Array.isArray(p.identityKeys) ? p.identityKeys : [])];
+    return pKeys.some((k) => cKeys.has(k));
+  });
+}
+
+function isClaimActive(pendingDoc, claim) {
+  if (!claim || typeof claim !== 'object') return false;
+  if (claim.status !== 'submitted') return true;
+  return isBackedByOpenPending(pendingDoc, claim);
+}
+
+function findClaimForKeys(pendingDoc, keys) {
+  const keySet = new Set(Array.isArray(keys) ? keys : []);
+  return claimList(pendingDoc).find((claim) => isClaimActive(pendingDoc, claim) && claimKeys(claim).some((k) => keySet.has(k))) ?? null;
+}
+
+function assertNoConflictingClaim(pendingDoc, keys, { runId = null, lockId = null } = {}, labelJobId = '') {
+  const claim = findClaimForKeys(pendingDoc, keys);
+  if (!claim) return;
+  const ownerDiffers = claim.status === 'submitted'
+    || (claim.runId && claim.runId !== runId)
+    || (claim.lockId && claim.lockId !== lockId)
+    || (!runId && !lockId);
+  if (ownerDiffers) {
+    throw new UserError(`Another run already claimed the send for ${labelJobId || claim.jobId || 'this job'}; never send the same job twice.`);
+  }
+}
+
+export function prepareApply(home, jobId, { allowSameCompany = false, unattended = false, inboxApproved = false, inboxRemote = false, route = null, runId = null, now = new Date().toISOString(), timeZone = systemTimeZone() } = {}) {
   if (inboxRemote === true && unattended === true) {
     throw new UserError('Pass either --unattended or --inbox-remote, not both.');
   }
+  const cleanRunId = normalizeRunId(runId);
   const useInbox = inboxApproved === true || inboxRemote === true;
   const mode = unattended === true || inboxRemote === true ? 'auto' : 'assisted';
   const id = requireJobId(jobId);
@@ -1039,6 +1091,7 @@ export function prepareApply(home, jobId, { allowSameCompany = false, unattended
     const appsDoc = readDocument(home, 'applications');
     const pendingDoc = readOptionalDocument(home, 'pending');
     const job = findJob(jobsDoc, id);
+    assertNoConflictingClaim(pendingDoc, identityKeys(job), { runId: cleanRunId }, job.id);
     const appsSync = readAppsSync(appsDoc);
     let inboxApproval = null;
     if (useInbox) {
@@ -1076,6 +1129,7 @@ export function prepareApply(home, jobId, { allowSameCompany = false, unattended
       schemaVersion: SCHEMA_VERSION,
       kind: 'apply-plan',
       jobId: job.id,
+      ...(cleanRunId ? { runId: cleanRunId } : {}),
       accountEmail: appsSync.accountEmail,
       source: evaluation.route.source,
       title: job.title ?? null,
@@ -1225,12 +1279,16 @@ export function assertLinkedInFormComplete(home, plan, job = null) {
   }
 }
 
-export function issueToken(home, { jobId, planSha256, screenSha256, screenshots, now = new Date().toISOString() }) {
+export function issueToken(home, { jobId, planSha256, screenSha256, screenshots, runId = null, now = new Date().toISOString() }) {
   const id = canonicalIdOf(home, requireJobId(jobId));
+  const cleanRunId = normalizeRunId(runId);
   return withLock(home, () => {
     const lock = readApplyLock(home, now);
     if (!lock || lock.jobId !== id) {
       throw new UserError(`No active apply lock is held for ${id}.`);
+    }
+    if (lock.runId !== null && cleanRunId !== null && cleanRunId !== lock.runId) {
+      throw new UserError(`Another run (${lock.runId}) owns the active application for ${id}.`);
     }
     if (typeof planSha256 !== 'string' || !SHA256.test(planSha256)) {
       throw new UserError('planSha256 must be a 64-character hex SHA-256.');
@@ -1252,6 +1310,9 @@ export function issueToken(home, { jobId, planSha256, screenSha256, screenshots,
     const plan = JSON.parse(raw.toString('utf8'));
     if (plan.jobId !== id) {
       throw new UserError(`The apply plan is for ${plan.jobId}, not ${id}.`);
+    }
+    if (plan.runId && (cleanRunId ?? lock.runId) !== plan.runId) {
+      throw new UserError(`The apply plan for ${id} belongs to run ${plan.runId}.`);
     }
     if (plan.ready !== true) {
       throw new UserError(`The apply plan for ${id} is not ready; resolve all failing gates first.`);
@@ -1287,6 +1348,8 @@ export function issueToken(home, { jobId, planSha256, screenSha256, screenshots,
       planSha256,
       screenSha256,
       screenshots,
+      lockId: lock.lockId ?? null,
+      runId: lock.runId ?? plan.runId ?? cleanRunId ?? null,
       issuedAt: now,
       expiresAt,
       usedAt: null,
@@ -1297,13 +1360,20 @@ export function issueToken(home, { jobId, planSha256, screenSha256, screenshots,
   });
 }
 
-export function beginSubmit(home, { jobId, token, planSha256, screenSha256, account, autoReview = null, inboxClaim = null, now = new Date().toISOString(), timeZone = systemTimeZone(), random = Math.random }) {
+export function beginSubmit(home, { jobId, token, planSha256, screenSha256, account, autoReview = null, inboxClaim = null, runId = null, now = new Date().toISOString(), timeZone = systemTimeZone(), random = Math.random }) {
   const id = canonicalIdOf(home, requireJobId(jobId));
+  const cleanRunId = normalizeRunId(runId);
   const liveEmail = parseLiveAccount(account, 'apply send').email;
   return withLock(home, () => {
     const lock = readApplyLock(home, now);
     if (!lock || lock.jobId !== id) {
       throw new UserError(`No active apply lock is held for ${id}.`);
+    }
+    if (lock.runId !== null && cleanRunId !== lock.runId) {
+      throw new UserError(`Another run (${lock.runId}) owns the active application for ${id}.`);
+    }
+    if (lock.runId === null && cleanRunId !== null) {
+      throw new UserError(`The active application for ${id} does not belong to run ${cleanRunId}.`);
     }
     const appsDoc = readDocument(home, 'applications');
     const appsSync = readAppsSync(appsDoc);
@@ -1320,6 +1390,35 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, acco
     if (!entry) {
       throw new UserError('That send token is not valid; fill the form again to get a new one.');
     }
+    if (entry.lockId && lock.lockId && entry.lockId !== lock.lockId) {
+      throw new UserError(`That send token belongs to another apply session for ${id}; fill the form again.`);
+    }
+    const entryRunId = entry.runId ?? null;
+    if (entryRunId !== null && (cleanRunId ?? lock.runId ?? null) !== entryRunId) {
+      throw new UserError(`That send token belongs to run ${entryRunId}; leaving the active session untouched.`);
+    }
+    if (cleanRunId !== null && entryRunId !== cleanRunId) {
+      throw new UserError(`That send token does not belong to run ${cleanRunId}; leaving the active session untouched.`);
+    }
+    const planPath = join(submissionDir(home, id), 'plan.json');
+    if (!existsSync(planPath)) {
+      throw new UserError(`No apply plan found for ${id}; run apply prepare ${id} first.`);
+    }
+    const raw = readFileSync(planPath);
+    let parsedPlan = null;
+    try {
+      parsedPlan = JSON.parse(raw.toString('utf8'));
+    } catch {
+      parsedPlan = null;
+    }
+    if (parsedPlan?.runId && (cleanRunId ?? lock.runId ?? null) !== parsedPlan.runId) {
+      throw new UserError(`The apply plan for ${id} belongs to run ${parsedPlan.runId}.`);
+    }
+    const preJobs = readDocument(home, 'jobs').jobs ?? {};
+    const preJob = findCanonicalJob(preJobs, id);
+    const claimLookupKeys = preJob ? identityKeys(preJob) : [id];
+    assertNoConflictingClaim(pendingDoc, claimLookupKeys, { runId: cleanRunId ?? lock.runId ?? null, lockId: lock.lockId ?? null }, id);
+
     const mismatch = entry.jobId !== id || entry.planSha256 !== planSha256 || entry.screenSha256 !== screenSha256;
     const alreadyUsed = Boolean(entry.usedAt);
     const voided = Boolean(entry.voidedAt);
@@ -1336,15 +1435,10 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, acco
     entry.usedAt = now;
     writeDocument(home, 'pending', pendingDoc);
 
-    const planPath = join(submissionDir(home, id), 'plan.json');
-    if (!existsSync(planPath)) {
-      throw new UserError(`No apply plan found for ${id}; run apply prepare ${id} first.`);
-    }
-    const raw = readFileSync(planPath);
     if (sha256(raw) !== planSha256) {
       throw new UserError('The apply plan changed since it was prepared; run apply prepare again.');
     }
-    const plan = JSON.parse(raw.toString('utf8'));
+    const plan = parsedPlan ?? JSON.parse(raw.toString('utf8'));
     if (plan.jobId !== id) {
       throw new UserError(`The apply plan is for ${plan.jobId}, not ${id}.`);
     }
@@ -1458,8 +1552,12 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, acco
       throw new UserError(failures.join(' '));
     }
 
+    const effectiveRunId = cleanRunId ?? lock.runId ?? plan.runId ?? entry.runId ?? null;
+    const jobKeys = identityKeys(job);
     const record = {
       jobId: job.id,
+      ...(effectiveRunId ? { runId: effectiveRunId } : {}),
+      ...(lock.lockId ? { lockId: lock.lockId } : {}),
       accountEmail: appsSync.accountEmail,
       source: evaluation.route.source,
       title: job.title ?? plan.title,
@@ -1478,7 +1576,7 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, acco
       submittedAt: now,
       localDate: localDateOf(now, timeZone),
       utcDate: utcDateOf(now),
-      identityKeys: identityKeys(job),
+      identityKeys: jobKeys,
       planSha256,
       screenSha256,
       aiAnswers: (Array.isArray(plan.fields) ? plan.fields : []).filter((field) => field && field.origin === 'ai-draft').length,
@@ -1488,6 +1586,18 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, acco
     };
     if (review) writePrivateJson(join(submissionDir(home, job.id), AUTO_REVIEW_FILE), record.autoReview);
     pendingDoc.pending.push(record);
+    pendingDoc.claims = [
+      ...claimList(pendingDoc).filter((c) => isClaimActive(pendingDoc, c)),
+      {
+        claimId: `claim-${randomBytes(8).toString('hex')}`,
+        jobId: job.id,
+        identityKeys: jobKeys,
+        runId: effectiveRunId,
+        lockId: lock.lockId ?? null,
+        status: 'submitted',
+        claimedAt: now,
+      },
+    ];
     const limits = normalizeLimits(pendingDoc.limits);
     noteSubmit(limits, evaluation.route.source, now, random);
     pendingDoc.limits = limits;
@@ -1519,6 +1629,9 @@ export function completeSubmit(home, { jobId, confirmationText = null, confirmed
       : null;
     if (existing) {
       pendingDoc.pending.splice(index, 1);
+      if (Array.isArray(pendingDoc.claims)) {
+        pendingDoc.claims = claimList(pendingDoc).filter((c) => !claimKeys(c).some((k) => pendingKeys.has(k)));
+      }
       if (readApplyLock(home, now)?.jobId === canonicalId) releaseApplyLock(home, canonicalId, now);
       writeDocument(home, 'pending', pendingDoc);
       return { outcome: 'already-recorded', application: existing };
@@ -1558,6 +1671,9 @@ export function completeSubmit(home, { jobId, confirmationText = null, confirmed
     pendingDoc.pending.splice(index, 1);
     const doneKeys = new Set([canonicalId, rawId, ...(pending.routeJobId ? [pending.routeJobId] : []), ...(Array.isArray(pending.identityKeys) ? pending.identityKeys : [])]);
     pendingDoc.holds = holdList(pendingDoc).filter((hold) => !holdKeys(hold).some((key) => doneKeys.has(key)));
+    if (Array.isArray(pendingDoc.claims)) {
+      pendingDoc.claims = claimList(pendingDoc).filter((c) => !claimKeys(c).some((k) => doneKeys.has(k)));
+    }
     const limits = normalizeLimits(pendingDoc.limits);
     noteSuccess(limits, pending.source);
     pendingDoc.limits = limits;
@@ -1634,10 +1750,16 @@ export function releaseHold(home, jobId) {
   });
 }
 
-export function abortApply(home, jobId, { now = new Date().toISOString() } = {}) {
-  const id = canonicalIdOf(home, requireJobId(jobId));
+export function abortApply(home, jobId, { now = new Date().toISOString(), runId = null } = {}) {
+  const rawId = requireJobId(jobId);
+  const id = canonicalIdOf(home, rawId);
+  const cleanRunId = normalizeRunId(runId);
   return withLock(home, () => {
-    const released = releaseApplyLock(home, id, now);
+    const held = readApplyLock(home, now);
+    if (cleanRunId !== null && held && held.jobId === id && held.runId !== cleanRunId) {
+      throw new UserError(`The application in progress for ${id} belongs to another run${held.runId ? ` (${held.runId})` : ''}; leaving it untouched.`);
+    }
+    const released = releaseApplyLock(home, id, now, cleanRunId !== null ? { runId: cleanRunId } : {});
     const pendingDoc = readOptionalDocument(home, 'pending');
     let tokensVoided = 0;
     if (Array.isArray(pendingDoc.tokens)) {
@@ -1648,7 +1770,24 @@ export function abortApply(home, jobId, { now = new Date().toISOString() } = {})
         }
       }
     }
-    if (tokensVoided > 0) writeDocument(home, 'pending', pendingDoc);
+    let claimsUpdated = false;
+    if (Array.isArray(pendingDoc.claims)) {
+      const jobKeys = new Set([id, rawId]);
+      try {
+        const j = findCanonicalJob(readDocument(home, 'jobs').jobs ?? {}, id);
+        if (j) for (const k of identityKeys(j)) jobKeys.add(k);
+      } catch {}
+      const beforeLen = pendingDoc.claims.length;
+      pendingDoc.claims = claimList(pendingDoc).filter((c) => {
+        const matchesJob = claimKeys(c).some((k) => jobKeys.has(k));
+        if (!matchesJob) return true;
+        if (isBackedByOpenPending(pendingDoc, c)) return true;
+        if (cleanRunId !== null && c.runId && c.runId !== cleanRunId) return true;
+        return false;
+      });
+      claimsUpdated = pendingDoc.claims.length !== beforeLen;
+    }
+    if (tokensVoided > 0 || claimsUpdated) writeDocument(home, 'pending', pendingDoc);
     return { jobId: id, released, tokensVoided };
   });
 }
@@ -1676,9 +1815,19 @@ export function removePending(home, jobId, { now = new Date().toISOString() } = 
     if (!Array.isArray(pendingDoc.pending)) pendingDoc.pending = [];
     const index = pendingDoc.pending.findIndex((item) => pendingMatchesId(item, id, rawId));
     if (index < 0) throw new UserError(`No pending submit found for ${rawId}.`);
-    const removedId = pendingDoc.pending[index].jobId;
-    const removedInbox = pendingDoc.pending[index].inbox ?? null;
+    const removedPending = pendingDoc.pending[index];
+    const removedId = removedPending.jobId;
+    const removedInbox = removedPending.inbox ?? null;
+    const removedKeys = new Set([
+      removedId,
+      rawId,
+      ...(removedPending.routeJobId ? [removedPending.routeJobId] : []),
+      ...(Array.isArray(removedPending.identityKeys) ? removedPending.identityKeys : []),
+    ]);
     pendingDoc.pending.splice(index, 1);
+    if (Array.isArray(pendingDoc.claims)) {
+      pendingDoc.claims = claimList(pendingDoc).filter((c) => !claimKeys(c).some((k) => removedKeys.has(k)));
+    }
     if (readApplyLock(home, now)?.jobId === removedId) releaseApplyLock(home, removedId, now);
     writeDocument(home, 'pending', pendingDoc);
     return {

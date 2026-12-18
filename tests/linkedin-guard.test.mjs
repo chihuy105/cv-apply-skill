@@ -1384,9 +1384,10 @@ test('sendLinkedIn post-submit never retries on BrowserError or non-ok pageState
     const verified = verifyInboxApproval(home, jobId, { listCvs, detail, now: APPLY_NOW, timeZone: TZ });
     assert.equal(verified.valid, true, JSON.stringify(verified));
 
-    const prepInbox = prepareApply(home, jobId, { inboxApproved: true, now: APPLY_NOW, timeZone: TZ });
+    const prepInbox = prepareApply(home, jobId, { inboxApproved: true, runId: 'run-post-1', now: APPLY_NOW, timeZone: TZ });
     const { reviewModel, makeBrowserFactory } = makeLinkedInModels(prepInbox.pdf.name);
     const fillRes = fillApply(home, jobId, {
+      runId: 'run-post-1',
       now: APPLY_NOW,
       timeZone: TZ,
       limits: FAST_LIMITS,
@@ -1408,6 +1409,7 @@ test('sendLinkedIn post-submit never retries on BrowserError or non-ok pageState
     let postPageStateCalls = 0;
     const sendRes = sendApply(home, jobId, {
       token: fillRes.sendToken,
+      runId: 'run-post-1',
       account: { email: 'alex@example.com' },
       inboxClaim: { applicationId: 'app-li-1', attemptId: 'att-1', revision: 'rev-2' },
       now: APPLY_NOW,
@@ -1445,6 +1447,16 @@ test('sendLinkedIn post-submit never retries on BrowserError or non-ok pageState
     assert.equal(sendRes.case, scenario.expectedCase);
     assert.equal(sendRes.inboxAction, null);
     assert.equal(listPending(home).pending.length, 1);
+    const postPendingDoc = readOptionalDocument(home, 'pending');
+    assert.equal(postPendingDoc.claims.length, 1);
+    assert.equal(postPendingDoc.claims[0].status, 'submitted');
+    assert.equal(postPendingDoc.claims[0].runId, 'run-post-1');
+    abortApply(home, jobId, { now: APPLY_NOW, runId: 'run-post-1' });
+    assert.equal(readOptionalDocument(home, 'pending').claims.length, 1);
+    assert.throws(
+      () => prepareApply(home, jobId, { runId: 'run-other-2', now: APPLY_NOW, timeZone: TZ }),
+      /Another run already claimed the send/,
+    );
     assert.match(sendRes.next, /never retry or resend/i);
     assert.equal(readLinkedInAccess(home, { now: APPLY_NOW, timeZone: TZ }).rest.kind, scenario.expectedCase);
     assert.equal(FORBIDDEN_ADVICE.test(`${sendRes.reason} ${sendRes.next}`), false);
@@ -1543,9 +1555,10 @@ test('sendLinkedIn pre-submit notClicked on CASE_NETWORK or CASE_REFUSED skips f
       now: APPLY_NOW,
       timeZone: TZ,
     });
-    const prep = prepareApply(home, jobId, { inboxApproved: true, now: APPLY_NOW, timeZone: TZ });
+    const prep = prepareApply(home, jobId, { inboxApproved: true, runId: 'run-pre-1', now: APPLY_NOW, timeZone: TZ });
     const { reviewModel, makeBrowserFactory } = makeLinkedInModels(prep.pdf.name);
     const fillRes = fillApply(home, jobId, {
+      runId: 'run-pre-1',
       now: APPLY_NOW,
       timeZone: TZ,
       limits: FAST_LIMITS,
@@ -1562,8 +1575,10 @@ test('sendLinkedIn pre-submit notClicked on CASE_NETWORK or CASE_REFUSED skips f
       timeZone: TZ,
     });
 
+    let closed = false;
     const sendRes = sendApply(home, jobId, {
       token: fillRes.sendToken,
+      runId: 'run-pre-1',
       account: { email: 'alex@example.com' },
       inboxClaim: { applicationId: 'app-li-pre-1', attemptId: 'att-pre-1', revision: 'rev-1' },
       now: APPLY_NOW,
@@ -1573,7 +1588,7 @@ test('sendLinkedIn pre-submit notClicked on CASE_NETWORK or CASE_REFUSED skips f
       browserFactory: () => { throw new Error('unused'); },
       linkedinBrowserFactory: () => ({
         open() {},
-        close() {},
+        close() { closed = true; },
         wait() {},
         resetProfile() {},
         removeProfile() {},
@@ -1586,6 +1601,7 @@ test('sendLinkedIn pre-submit notClicked on CASE_NETWORK or CASE_REFUSED skips f
         stopShot: () => null,
       }),
     });
+    assert.equal(closed, true);
     assert.equal(sendRes.outcome, 'stopped');
     assert.equal(sendRes.kind, scenario.expectedKind);
     assert.equal(sendRes.case, scenario.expectedCase);
@@ -1595,6 +1611,8 @@ test('sendLinkedIn pre-submit notClicked on CASE_NETWORK or CASE_REFUSED skips f
       reason: 'definite-pre-submit-failure',
     });
     assert.equal(listPending(home).pending.length, 0);
+    assert.deepEqual(readOptionalDocument(home, 'pending').claims, []);
+    assert.equal(readApplyLock(home, APPLY_NOW), null);
     assert.equal(readOptionalDocument(home, 'pending').limits.streaks.failedSubmits, 0);
     assert.equal(readLinkedInAccess(home, { now: APPLY_NOW, timeZone: TZ }).rest.kind, scenario.expectedCase);
   }
