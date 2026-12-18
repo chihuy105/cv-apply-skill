@@ -1,20 +1,18 @@
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { canonicalValue, isDirty as isAnswerDirty, isStandardDirty, standardRemoteValue } from './answer-sync.mjs';
 import { normalizeAccountEmail, parseLiveAccount, readAppsSync, readEntryOwner } from './browser-apply.mjs';
 import { normalizeLimits, systemTimeZone } from './apply-limits.mjs';
-import { countryName } from './countries.mjs';
 import { currentCvDecision, cvDecisionGate, resolveCvDecision } from './cv-match.mjs';
 import { cleanDescription, readDescriptionText } from './descriptions.mjs';
 import { CASE_REFUSED, linkedinRestStatus } from './linkedin-guard.mjs';
 import { readGeneratedPdf } from './pdf.mjs';
 import {
-  MAX_NUMBER_ANSWER,
   STANDARD_REMOTE_SPECS,
   bankOf,
   categoryOfText,
   loadForm,
-  normalizeRegionKey,
   resolveForm,
   standardOf,
 } from './questions.mjs';
@@ -122,76 +120,6 @@ function normalizeUrlForCompare(raw) {
   } catch {
     return trimmed;
   }
-}
-
-function canonicalValue(kind, value) {
-  if (kind === 'text') return typeof value === 'string' ? stripInvisible(value).trim() : value;
-  if (kind === 'yes-no' || kind === 'single-choice') return typeof value === 'string' ? singleLine(value) : value;
-  if (kind === 'multi-choice') return Array.isArray(value) ? value.map((item) => (typeof item === 'string' ? singleLine(item) : item)) : value;
-  return value;
-}
-
-function localReuse(answer) {
-  if (answer.scope === 'global') return { scope: 'global', scopeKey: null };
-  if (answer.scope === 'region' && answer.region) return { scope: 'region', scopeKey: answer.region };
-  if (answer.scope === 'currency' && answer.currency) return { scope: 'currency', scopeKey: answer.currency };
-  return { scope: 'never', scopeKey: null };
-}
-
-function answerFingerprint(kind, value, scope, scopeKey, source) {
-  return JSON.stringify([canonicalValue(kind, value), scope, scopeKey ?? null, source === 'ai-draft' ? 'ai-draft' : 'manual']);
-}
-
-function localAnswerFingerprint(answer) {
-  const { scope, scopeKey } = localReuse(answer);
-  return answerFingerprint(answer.kind, answer.value, scope, scopeKey, answer.source);
-}
-
-function isAnswerDirty(answer) {
-  return !answer?.remote || typeof answer.remote.id !== 'string' || !answer.remote.id || localAnswerFingerprint(answer) !== answer.remote.base;
-}
-
-function standardScopeKey(entry) {
-  const spec = STANDARD_REMOTE_SPECS[entry.topic];
-  if (!spec) return null;
-  if (spec.scope === 'region') {
-    if (typeof entry.remote?.scopeKey === 'string' && entry.remote.scopeKey) return entry.remote.scopeKey;
-    return normalizeRegionKey(countryName(entry.country));
-  }
-  if (spec.scope === 'currency') return entry.currency;
-  return null;
-}
-
-function standardRemoteValue(entry) {
-  const spec = STANDARD_REMOTE_SPECS[entry.topic];
-  if (!spec) return { ok: false, reason: 'unknown' };
-  if (entry.topic === 'salary') {
-    const text = typeof entry.value === 'number' && Number.isFinite(entry.value)
-      ? String(entry.value)
-      : typeof entry.value === 'string'
-        ? entry.value.trim()
-        : '';
-    if (!/^\d+(?:\.\d+)?$/.test(text)) {
-      return { ok: false, unstoreable: true };
-    }
-    const num = Number(text);
-    if (!Number.isFinite(num) || num < 0 || num > MAX_NUMBER_ANSWER) {
-      return { ok: false, unstoreable: true };
-    }
-    return { ok: true, kind: 'number', value: num };
-  }
-  return { ok: true, kind: spec.kind, value: canonicalValue(spec.kind, entry.value) };
-}
-
-function standardFingerprint(entry, scopeKey = standardScopeKey(entry)) {
-  const val = standardRemoteValue(entry);
-  if (!val.ok) return null;
-  const spec = STANDARD_REMOTE_SPECS[entry.topic];
-  return answerFingerprint(val.kind, val.value, spec.scope, scopeKey, 'manual');
-}
-
-function isStandardDirty(entry) {
-  return !entry?.remote || typeof entry.remote.id !== 'string' || !entry.remote.id || standardFingerprint(entry) !== entry.remote.base;
 }
 
 function isGreenhouseFormUnsupportedLocal(home) {
