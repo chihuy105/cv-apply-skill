@@ -194,11 +194,15 @@ Written by discovery and by `job add`; one entry per job, keyed `<source>:<sourc
 
 ## applications.json
 
-Local mirror of applied jobs kept for offline fallback, repost deduplication and 30-day unseen-job protection; CVBuilderKit (`https://cvbuilderkit.com/applications`) is the system of record for viewing, editing and deleting applications.
+Local mirror of applied jobs kept for offline fallback, repost deduplication, account ownership and 30-day unseen-job protection; CVBuilderKit (`https://cvbuilderkit.com/applications`) is the system of record for viewing, editing and deleting applications.
 
 ```json
 {
   "schemaVersion": 1,
+  "sync": {
+    "accountEmail": "user@example.com",
+    "boundAt": "2026-12-07T09:50:00.000Z"
+  },
   "applications": [
     {
       "jobId": "linkedin:4012345678",
@@ -216,6 +220,7 @@ Local mirror of applied jobs kept for offline fallback, repost deduplication and
       "ats": "linkedin",
       "status": "applied",
       "notes": "",
+      "accountEmail": "user@example.com",
       "remoteId": "<CVBuilderKit application UUID or null>",
       "syncedAt": "2026-12-07T10:00:05.000Z",
       "statusUpdatedAt": "2026-12-07T10:00:00.000Z",
@@ -225,14 +230,18 @@ Local mirror of applied jobs kept for offline fallback, repost deduplication and
 }
 ```
 
-- `jobId`: the canonical `jobs.json` key (also sent as `externalJobKey` to CVBuilderKit for per-user idempotency); when submitted through a verified alternate route, `routeJobId` records that route's job id (`<source>:<sourceId>`).
+- `sync`: stores `accountEmail` (normalized lowercase email of the user-confirmed CVBuilderKit account) and `boundAt` (UTC timestamp), or is omitted / `null` until bound via `apply account --bind`.
+  Switching accounts requires explicit `--switch --confirmed` with `{"account":{"email":"<newEmail>"},"from":"<oldEmail>","to":"<newEmail>"}`, refuses while an apply or browser-apply lock is active, and never relabels existing applications.
+- `accountEmail` (per entry): normalized lowercase email of the owning CVBuilderKit account captured when recorded, or `null` for legacy or offline entries written while unbound.
+  Existing unowned (`accountEmail: null`) unsynced entries are never guessed automatically and wait until explicitly claimed with `apply reconcile --confirmed`; wrong-owner entries wait until their original owning account is both signed in live AND set as the current bound account (`apply account` shows them under `unsynced.mismatched` with reason `account-mismatch` or `live-mismatch`, and `apply list` shows `holdReason: "account-mismatch"`).
+- `jobId`: the canonical `jobs.json` key (also sent as `externalJobKey` to CVBuilderKit by `apply sync` for per-user idempotency); when submitted through a verified alternate route, `routeJobId` records that route's job id (`<source>:<sourceId>`).
 - `profileId` / `cvId`: optional local search profile slug and linked CV id: a CVBuilderKit CV id, a local PDF CV id (kept on this computer and left out of the CVBuilderKit payload), or `null` when another PDF or no CV was used.
 - `source`: local job source (`linkedin`, `greenhouse`, `lever`, `ashby`, `itviec`, `topdev` or `manual`); `ats` maps `manual` to `other` for CVBuilderKit.
 - `appliedDate`: `YYYY-MM-DD` calendar date, by default today in this computer's time zone; `localDate`: the local calendar day the record was written, used for the daily cap; `submittedAt`, `statusUpdatedAt` and `updatedAt` are UTC timestamps.
-- `mode`: `manual` for an application the user sent and recorded with `apply record`; `assisted` (the user typed send) or `auto` (sent in unattended mode after a separate reviewer passed the form, with notes "Submitted by cv-apply on <date> in unattended mode, ...") for one cv-apply sent itself. `apply record` refuses `mode`, `localDate`, `evidence`, `pdfSha256` and `identityKeys` in its input.
+- `mode`: `manual` for an application the user sent and recorded with `apply record`; `assisted` (the user typed send) or `auto` (sent in unattended mode after a separate reviewer passed the form, with notes "Submitted by cv-apply on <date> in unattended mode, ...") for one cv-apply sent itself. `apply record` refuses `mode`, `localDate`, `evidence`, `pdfSha256`, `identityKeys`, `accountEmail`, and `boundAt` in its input.
 - Applications cv-apply sent also carry `pdfSha256` (the SHA-256 of the CV PDF sent), `identityKeys` (the job ids that count as this job for the duplicate check) and `evidence` (`{ folder, files }` naming its `submissions/` folder and files, or null after `apply forget` or the 180-day clean-up, which also set `evidenceForgottenAt`); their `notes` start "Submitted by cv-apply on <date>".
 - `status`: `applied`, `interviewing`, `offer`, `rejected` or `withdrawn` (legacy `submitted` entries are read as `applied`).
-- `remoteId` and `syncedAt`: CVBuilderKit's application UUID and sync timestamp set by `apply mark-synced`; `null` while unsynced.
+- `remoteId` and `syncedAt`: CVBuilderKit's application UUID and sync timestamp set by `apply mark-synced` (which verifies the live account matches `sync.accountEmail` and the entry's `accountEmail`); `null` while unsynced.
 - `notes`: plain-text notes up to 4,000 characters; treated as untrusted data.
 - `outOfArea` and `warning`: optional fields recorded by `apply record` when the job is outside its profile's areas (recording is not blocked, and the warning is surfaced to the user).
 
@@ -324,15 +333,15 @@ Written only by the CLI's apply commands; a missing file reads as empty.
 }
 ```
 
-- `pending`: submits cv-apply clicked Send for whose confirmation it has not seen, each with the job's details, optional `routeJobId`, `board`, `region` (when sent through an alternate or employer route), `profileId`, `cvId`, `pdfSha256`, `mode`, `submittedAt`, `localDate`, `utcDate`, `identityKeys`, `planSha256`, `screenSha256`, `aiAnswers` (how many AI-written answers the plan held), `evidence` and, for an unattended send, `autoReview` (`verdict`, `screenSha256`, `screenshots`, `notes`, `reviewedAt`). They count against the daily cap, the duplicate check and the 30-day company rule, but they are not in `applications.json`, so they are never synced; `apply pending confirm` turns one into an application and `apply pending remove` drops it.
-- `browserApplies`: applications started in another browser via `apply browser-start`, each `{ jobId, routeJobId?, route, identityKeys, startedAt }` (`jobId` is canonical, `routeJobId` is present when started via an alternate id, and `identityKeys` stores all linked duplicate-guard keys).
+- `pending`: submits cv-apply clicked Send for whose confirmation it has not seen, each with `accountEmail` (the confirmed account pinned at send time), the job's details, optional `routeJobId`, `board`, `region` (when sent through an alternate or employer route), `profileId`, `cvId`, `pdfSha256`, `mode`, `submittedAt`, `localDate`, `utcDate`, `identityKeys`, `planSha256`, `screenSha256`, `aiAnswers` (how many AI-written answers the plan held), `evidence` and, for an unattended send, `autoReview` (`verdict`, `screenSha256`, `screenshots`, `notes`, `reviewedAt`). They count against the daily cap, the duplicate check and the 30-day company rule, but they are not in `applications.json`, so they are never synced; `apply pending confirm` turns one into an application while preserving its pinned `accountEmail` (or `null` for legacy pending submits) and `apply pending remove` drops it.
+- `browserApplies`: applications started in another browser via `apply browser-start`, each `{ jobId, routeJobId?, route, accountEmail, identityKeys, startedAt }` (`jobId` is canonical, `routeJobId` is present when started via an alternate id, `accountEmail` is verified live inside the lock and never relabeled on refresh, or stays `null` on an open legacy marker, and `identityKeys` stores all linked duplicate-guard keys).
 - `holds`: jobs unattended sending stopped on, each `{ jobId, identityKeys, kind, reason, at }` with `reason` at most 300 characters; `apply prepare --unattended` refuses a held job, also through its identity keys, and only a confirmed send or `apply unattended retry <jobId>` removes it. A missing `holds` reads as empty.
 - `tokens`: single-use send tokens, stored only as SHA-256 hashes with the plan and screen hashes they belong to, valid for 15 minutes; used, voided and expired entries more than a day old are dropped when the next token is issued.
 - `limits`: the pacing and stop state. `pacing` holds `lastSubmitAt` and `nextAt` (4 to 9 minutes between two submits on the same site, 2 minutes across sites); `pausedLocalDate` is set after two failed or unconfirmed submits in a row and stops all applying for that local day; `streaks` counts those failures. `linkedin` (`rampStartedAt`, `week1Days`, `limitNoticeAt`, `pausedUtcDate`) holds the LinkedIn limits the code enforces per UTC day: 2 a day in the first week (on at most 4 days), 3 in the second and 5 after, halved for 7 days after a limit notice, only between 09:00 and 19:00 local time, and paused for the UTC day after any LinkedIn notice or two LinkedIn stops in a row.
 
 ## submissions/
 
-`apply prepare` writes `submissions/<canonicalSource>_<canonicalId>/plan.json` (folder 0700, files 0600): the canonical job, the chosen `route` (`id`, `source`, `url`, `board`, `region`) and optional `routePinned` (true when `--route` was passed), the profile and CV, the `cv decide` snapshot (including `fingerprint`, `rulesVersion`, `matchedSkills`, `missingSkills`, `missingMustHaves`, `unverifiedRequirements`, `genericOnly`, `needsReview` and `reviewReasons`), the CV PDF (its file, name, page count and SHA-256), the confirmed applicant details, every field with its `value` and `origin` (`applicant`, `question-bank` with its `savedAt`, `ai-draft` for an AI-written answer from the question bank with its `savedAt`, `draftable` and the question's `description`, `eeo-decline` for a required diversity (EEO) question with no saved answer that gets the form's own decline option such as "I don't wish to answer", `cv-pdf` or `left-empty`), `missing`, `onScreenOnly`, `identityKeys`, every gate with its `reason`, `ready` and `mode` (`"assisted"`, or `"auto"` with `--unattended`, which also adds the `unattended` gate). `apply fill` and `apply send` reject the plan if the CV match changed since `apply prepare`.
+`apply prepare` writes `submissions/<canonicalSource>_<canonicalId>/plan.json` (folder 0700, files 0600): the canonical job, `accountEmail` (snapshot of the bound account at prepare time, or `null` if unbound), the chosen `route` (`id`, `source`, `url`, `board`, `region`) and optional `routePinned` (true when `--route` was passed), the profile and CV, the `cv decide` snapshot (including `fingerprint`, `rulesVersion`, `matchedSkills`, `missingSkills`, `missingMustHaves`, `unverifiedRequirements`, `genericOnly`, `needsReview` and `reviewReasons`), the CV PDF (its file, name, page count and SHA-256), the confirmed applicant details, every field with its `value` and `origin` (`applicant`, `question-bank` with its `savedAt`, `ai-draft` for an AI-written answer from the question bank with its `savedAt`, `draftable` and the question's `description`, `eeo-decline` for a required diversity (EEO) question with no saved answer that gets the form's own decline option such as "I don't wish to answer", `cv-pdf` or `left-empty`), `missing`, `onScreenOnly`, `identityKeys`, every gate with its `reason`, `ready` and `mode` (`"assisted"`, or `"auto"` with `--unattended`, which also adds the `unattended` gate). `apply fill` and `apply send` reject the plan if the CV match or bound account changed since `apply prepare`.
 `apply fill` and `apply review` add `review-1.png`, `review-2.png` and so on, screenshots that together cover the whole filled form from top to bottom (a stop keeps one, `review-1.png`); a recorded submit can add `confirmation.png` and `confirmation.txt` (at most 4,000 characters), and an unattended send adds `auto-review.json`, the reviewer's verdict.
 Each Greenhouse, Lever or Ashby `apply fill` also replaces `fill-trace.json`: `jobId`, `startedAt`, `outcome` (`review`, `stopped` or `error`), `kind`, and `calls`, the newest 2,000 browser calls in order (`dropped` counts older ones and sets `truncated`), each with its timing, its target selector, the page address without its query, what a form read found (counts and up to 20 menu option ids) and what a target check found (how many elements matched, and the refusal); typed text, chosen options, the CV file path and this folder's path are never written to it.
 These files hold personal data (contact details and answers such as salary or visa) and are never uploaded.

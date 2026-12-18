@@ -1,18 +1,23 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   MAX_NOTES,
+  bindApplicationsAccount,
   buildMcpPayload,
+  checkApplicationsAccount,
   listApplications,
   listJobs,
   markApplicationSynced,
+  reconcileApplications,
   recordApplication,
   selectJobs,
+  switchApplicationsAccount,
+  syncApplication,
   unselectJobs,
   updateApplication,
 } from '../scripts/lib/applications.mjs';
@@ -20,14 +25,17 @@ import { decideCvForJob } from '../scripts/lib/cv-match.mjs';
 import { closeUnseenJobs, createDuplicateIndex } from '../scripts/lib/dedupe.mjs';
 import { writeJobDescription } from '../scripts/lib/descriptions.mjs';
 import { appliedJobIds, mergeJobs } from '../scripts/lib/jobs.mjs';
+import { addLocalCv } from '../scripts/lib/local-cv.mjs';
 import { upsertProfile } from '../scripts/lib/settings.mjs';
-import { UserError, initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
+import { UserError, acquireApplyLock, initHome, readDocument, releaseApplyLock, updateDocument } from '../scripts/lib/store.mjs';
 
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
 const NOW = '2026-12-01T10:00:00.000Z';
 const UUID_A = 'A1B2C3D4-E5F6-4789-ABCD-0123456789EF';
 const UUID_A_LOWER = UUID_A.toLowerCase();
 const UUID_B = '11111111-2222-4333-8444-555555555555';
+const ACCOUNT_EMAIL = 'user@example.com';
+const LIVE_ACCOUNT = { account: { email: ACCOUNT_EMAIL } };
 
 function makeHome(t) {
   const dir = mkdtempSync(join(tmpdir(), 'cv-apply-apps-'));
@@ -152,8 +160,9 @@ test('listJobs and CLI job list filter, sort, slice, and validate options', (t) 
   assert.match(JSON.parse(badLimit.stderr).error, /limit must be between 1 and 500/);
 });
 
-test('recordApplication and CLI apply record update existing and alternate jobs, resolve profile cvId, and build mcpPayload', (t) => {
+test('recordApplication and CLI apply record update existing and alternate jobs, resolve profile cvId, and guard mcpPayload via apply sync', (t) => {
   const home = makeHome(t);
+  bindApplicationsAccount(home, LIVE_ACCOUNT, { now: NOW });
   addMobileProfile(home);
   updateDocument(home, 'jobs', (doc) => {
     mergeJobs(doc, [{ profileId: 'mobile', card: linkedInCard() }], { now: '2026-11-01T00:00:00.000Z' });
@@ -208,7 +217,12 @@ test('recordApplication and CLI apply record update existing and alternate jobs,
   assert.equal(recorded.application.cvId, 'cv-mobile-1');
   assert.equal(recorded.application.source, 'linkedin');
   assert.equal(recorded.application.status, 'applied');
-  assert.deepEqual(recorded.mcpPayload, {
+  assert.equal(recorded.application.accountEmail, ACCOUNT_EMAIL);
+  assert.equal('mcpPayload' in recorded, false);
+
+  const syncedPayload = syncApplication(home, 'linkedin:4012345678', { account: LIVE_ACCOUNT });
+  assert.equal(syncedPayload.outcome, 'ready');
+  assert.deepEqual(syncedPayload.mcpPayload, {
     jobTitle: 'Senior Flutter Engineer',
     company: 'Northwind Labs',
     source: 'linkedin',
@@ -234,14 +248,17 @@ test('recordApplication and CLI apply record update existing and alternate jobs,
   );
   assert.equal(explicitNullCv.outcome, 'recorded');
   assert.equal(explicitNullCv.application.cvId, null);
-  assert.equal(explicitNullCv.mcpPayload.source, 'itviec');
-  assert.equal('jobUrl' in explicitNullCv.mcpPayload, false);
-  assert.equal('location' in explicitNullCv.mcpPayload, false);
-  assert.equal('cvId' in explicitNullCv.mcpPayload, false);
+  assert.equal('mcpPayload' in explicitNullCv, false);
+  const explicitNullSync = syncApplication(home, 'itviec:991122', { account: LIVE_ACCOUNT });
+  assert.equal(explicitNullSync.mcpPayload.source, 'itviec');
+  assert.equal('jobUrl' in explicitNullSync.mcpPayload, false);
+  assert.equal('location' in explicitNullSync.mcpPayload, false);
+  assert.equal('cvId' in explicitNullSync.mcpPayload, false);
 });
 
 test('recordApplication handles ad-hoc URLs, offline referrals, and rejects invalid inputs', (t) => {
   const home = makeHome(t);
+  bindApplicationsAccount(home, LIVE_ACCOUNT, { now: NOW });
 
   const urlA = recordApplication(
     home,
@@ -267,7 +284,7 @@ test('recordApplication handles ad-hoc URLs, offline referrals, and rejects inva
   assert.equal(urlB.outcome, 'recorded');
   assert.notEqual(urlA.jobId, urlB.jobId);
   assert.equal(urlA.application.source, 'manual');
-  assert.equal(urlA.mcpPayload.source, 'other');
+  assert.equal(syncApplication(home, urlA.jobId, { account: LIVE_ACCOUNT }).mcpPayload.source, 'other');
 
   const jobsMap = readDocument(home, 'jobs').jobs;
   assert.equal(jobsMap[urlA.jobId].status, 'applied');
@@ -286,8 +303,9 @@ test('recordApplication handles ad-hoc URLs, offline referrals, and rejects inva
   );
   assert.match(offline.jobId, /^manual:[0-9a-f]{20}$/);
   assert.equal(offline.application.source, 'manual');
-  assert.equal('jobUrl' in offline.mcpPayload, false);
-  assert.equal(offline.mcpPayload.source, 'other');
+  const offlineSync = syncApplication(home, offline.jobId, { account: LIVE_ACCOUNT });
+  assert.equal('jobUrl' in offlineSync.mcpPayload, false);
+  assert.equal(offlineSync.mcpPayload.source, 'other');
 
   const offlineReplay = recordApplication(
     home,
@@ -327,6 +345,7 @@ test('recordApplication handles ad-hoc URLs, offline referrals, and rejects inva
 
 test('recordApplication replay preserves updated status, notes, remoteId, and timestamps', (t) => {
   const home = makeHome(t);
+  bindApplicationsAccount(home, LIVE_ACCOUNT, { now: NOW });
   updateDocument(home, 'jobs', (doc) => {
     mergeJobs(doc, [{ profileId: 'mobile', card: linkedInCard() }], { now: NOW });
   });
@@ -339,7 +358,11 @@ test('recordApplication replay preserves updated status, notes, remoteId, and ti
     { jobId: 'linkedin:4012345678', status: 'interviewing', notes: 'Phone screen passed' },
     { now: '2026-12-03T09:00:00.000Z' },
   );
-  const synced = markApplicationSynced(home, 'linkedin:4012345678', UUID_A, { now: '2026-12-03T10:00:00.000Z' });
+  const retrySync = syncApplication(home, 'linkedin:4012345678', { account: LIVE_ACCOUNT });
+  assert.equal(retrySync.mcpPayload.status, 'interviewing');
+  assert.equal(retrySync.mcpPayload.notes, 'Phone screen passed');
+
+  const synced = markApplicationSynced(home, 'linkedin:4012345678', UUID_A, { account: LIVE_ACCOUNT, now: '2026-12-03T10:00:00.000Z' });
   assert.equal(synced.remoteId, UUID_A_LOWER);
 
   const replayed = recordApplication(
@@ -349,18 +372,18 @@ test('recordApplication replay preserves updated status, notes, remoteId, and ti
   );
   assert.equal(replayed.outcome, 'already-recorded');
   assert.equal(replayed.alreadyRecorded, true);
+  assert.equal('mcpPayload' in replayed, false);
   assert.deepEqual(replayed.application, {
     ...updated,
     remoteId: UUID_A_LOWER,
     syncedAt: '2026-12-03T10:00:00.000Z',
     updatedAt: '2026-12-03T10:00:00.000Z',
   });
-  assert.equal(replayed.mcpPayload.status, 'interviewing');
-  assert.equal(replayed.mcpPayload.notes, 'Phone screen passed');
 });
 
-test('markApplicationSynced and CLI apply mark-synced enforce 1-to-1 remoteId integrity', (t) => {
+test('markApplicationSynced and CLI apply mark-synced enforce 1-to-1 remoteId integrity and account guard', (t) => {
   const home = makeHome(t);
+  bindApplicationsAccount(home, LIVE_ACCOUNT, { now: NOW });
   updateDocument(home, 'jobs', (doc) => {
     mergeJobs(
       doc,
@@ -374,35 +397,38 @@ test('markApplicationSynced and CLI apply mark-synced enforce 1-to-1 remoteId in
   recordApplication(home, { jobId: 'linkedin:4000000011', appliedDate: '2026-12-01' }, { now: NOW });
   recordApplication(home, { jobId: 'linkedin:4000000012', appliedDate: '2026-12-01' }, { now: NOW });
 
-  const missingFlag = runCli(home, ['apply', 'mark-synced', 'linkedin:4000000011']);
+  const missingFlag = runCli(home, ['apply', 'mark-synced', 'linkedin:4000000011'], JSON.stringify(LIVE_ACCOUNT));
   assert.equal(missingFlag.status, 2);
   assert.match(JSON.parse(missingFlag.stderr).error, /needs --remote-id/);
 
-  const badUuid = runCli(home, ['apply', 'mark-synced', 'linkedin:4000000011', '--remote-id', 'not-a-uuid']);
+  const badUuid = runCli(home, ['apply', 'mark-synced', 'linkedin:4000000011', '--remote-id', 'not-a-uuid'], JSON.stringify(LIVE_ACCOUNT));
   assert.equal(badUuid.status, 2);
   assert.match(JSON.parse(badUuid.stderr).error, /must be a valid UUID/);
 
-  const unknownJob = runCli(home, ['apply', 'mark-synced', 'linkedin:9999999999', '--remote-id', UUID_A]);
+  const unknownJob = runCli(home, ['apply', 'mark-synced', 'linkedin:9999999999', '--remote-id', UUID_A], JSON.stringify(LIVE_ACCOUNT));
   assert.equal(unknownJob.status, 2);
   assert.match(JSON.parse(unknownJob.stderr).error, /was not found/);
 
-  const ok = runCli(home, ['apply', 'mark-synced', 'linkedin:4000000011', '--remote-id', UUID_A]);
+  const missingAccount = runCli(home, ['apply', 'mark-synced', 'linkedin:4000000011', '--remote-id', UUID_A]);
+  assert.equal(missingAccount.status, 2);
+
+  const ok = runCli(home, ['apply', 'mark-synced', 'linkedin:4000000011', '--remote-id', UUID_A], JSON.stringify(LIVE_ACCOUNT));
   assert.equal(ok.status, 0, ok.stderr);
   const syncedEntry = JSON.parse(ok.stdout);
   assert.equal(syncedEntry.remoteId, UUID_A_LOWER);
   assert.ok(syncedEntry.syncedAt);
 
-  const repeatSame = markApplicationSynced(home, 'linkedin:4000000011', UUID_A_LOWER, { now: '2026-12-04T00:00:00.000Z' });
+  const repeatSame = markApplicationSynced(home, 'linkedin:4000000011', UUID_A_LOWER, { account: LIVE_ACCOUNT, now: '2026-12-04T00:00:00.000Z' });
   assert.equal(repeatSame.remoteId, UUID_A_LOWER);
   assert.equal(repeatSame.syncedAt, syncedEntry.syncedAt);
 
   const rawBeforeConflict = readFileSync(join(home, 'applications.json'), 'utf8');
 
-  const duplicateRemote = runCli(home, ['apply', 'mark-synced', 'linkedin:4000000012', '--remote-id', UUID_A]);
+  const duplicateRemote = runCli(home, ['apply', 'mark-synced', 'linkedin:4000000012', '--remote-id', UUID_A], JSON.stringify(LIVE_ACCOUNT));
   assert.equal(duplicateRemote.status, 2);
   assert.match(JSON.parse(duplicateRemote.stderr).error, /already linked to "linkedin:4000000011"/);
 
-  const overwriteRemote = runCli(home, ['apply', 'mark-synced', 'linkedin:4000000011', '--remote-id', UUID_B]);
+  const overwriteRemote = runCli(home, ['apply', 'mark-synced', 'linkedin:4000000011', '--remote-id', UUID_B], JSON.stringify(LIVE_ACCOUNT));
   assert.equal(overwriteRemote.status, 2);
   assert.match(JSON.parse(overwriteRemote.stderr).error, /already synced with remoteId/);
 
@@ -411,6 +437,7 @@ test('markApplicationSynced and CLI apply mark-synced enforce 1-to-1 remoteId in
 
 test('updateApplication and CLI apply update mutate status/notes by jobId or remoteId and reject invalid requests', (t) => {
   const home = makeHome(t);
+  bindApplicationsAccount(home, LIVE_ACCOUNT, { now: NOW });
   updateDocument(home, 'jobs', (doc) => {
     mergeJobs(
       doc,
@@ -423,8 +450,8 @@ test('updateApplication and CLI apply update mutate status/notes by jobId or rem
   });
   recordApplication(home, { jobId: 'linkedin:4000000021', appliedDate: '2026-12-01' }, { now: NOW });
   recordApplication(home, { jobId: 'linkedin:4000000022', appliedDate: '2026-12-01' }, { now: NOW });
-  markApplicationSynced(home, 'linkedin:4000000021', UUID_A, { now: NOW });
-  markApplicationSynced(home, 'linkedin:4000000022', UUID_B, { now: NOW });
+  markApplicationSynced(home, 'linkedin:4000000021', UUID_A, { account: LIVE_ACCOUNT, now: NOW });
+  markApplicationSynced(home, 'linkedin:4000000022', UUID_B, { account: LIVE_ACCOUNT, now: NOW });
 
   const statusChange = updateApplication(
     home,
@@ -481,6 +508,7 @@ test('updateApplication and CLI apply update mutate status/notes by jobId or rem
 
 test('listApplications and CLI apply list filter and support legacy submitted entries', (t) => {
   const home = makeHome(t);
+  bindApplicationsAccount(home, LIVE_ACCOUNT, { now: NOW });
   updateDocument(home, 'jobs', (doc) => {
     mergeJobs(
       doc,
@@ -507,7 +535,7 @@ test('listApplications and CLI apply list filter and support legacy submitted en
   });
 
   recordApplication(home, { jobId: 'linkedin:4000000032', appliedDate: '2026-12-01' }, { now: NOW });
-  markApplicationSynced(home, 'linkedin:4000000032', UUID_A, { now: NOW });
+  markApplicationSynced(home, 'linkedin:4000000032', UUID_A, { account: LIVE_ACCOUNT, now: NOW });
   recordApplication(home, { jobId: 'linkedin:4000000033', appliedDate: '2026-12-02', status: 'offer' }, { now: '2026-12-02T00:00:00.000Z' });
 
   const appliedUnsynced = runCli(home, ['apply', 'list', '--status', 'applied', '--unsynced']);
@@ -1135,4 +1163,281 @@ test('buildMcpPayload sends the work type, and names a local PDF CV in the notes
   assert.equal('workType' in linked, false);
   assert.equal(linked.notes, 'Submitted by cv-apply.');
   assert.equal(buildMcpPayload({ ...entry, workType: null }, { workType: 'hybrid' }).workType, 'hybrid');
+});
+
+test('account binding, comparison, explicit switch, and refusal during active apply or open browser session', (t) => {
+  const home = makeHome(t);
+  updateDocument(home, 'jobs', (doc) => {
+    mergeJobs(doc, [{ profileId: 'mobile', card: linkedInCard({ id: '4600000001' }) }], { now: NOW });
+  });
+  updateDocument(home, 'applications', (doc) => {
+    doc.applications.push({
+      jobId: 'linkedin:4600000001',
+      title: 'Legacy Role',
+      company: 'Legacy Co',
+      source: 'linkedin',
+      appliedDate: '2026-11-15',
+      status: 'applied',
+      notes: '',
+      remoteId: null,
+      syncedAt: null,
+    });
+  });
+
+  const beforeUnbound = readFileSync(join(home, 'applications.json'), 'utf8');
+  const checkUnbound = runCli(home, ['apply', 'account'], JSON.stringify({ account: { email: '  Alice@Example.COM  ' } }));
+  assert.equal(checkUnbound.status, 0, checkUnbound.stderr);
+  const unboundOut = JSON.parse(checkUnbound.stdout);
+  assert.equal(unboundOut.bound, false);
+  assert.equal(unboundOut.accountEmail, null);
+  assert.equal(unboundOut.liveAccountEmail, 'alice@example.com');
+  assert.equal(unboundOut.matches, false);
+  assert.equal(unboundOut.unsynced.heldCount, 1);
+  assert.equal(readFileSync(join(home, 'applications.json'), 'utf8'), beforeUnbound);
+
+  for (const bad of [{}, { account: {} }, { account: { email: '' } }, { account: { email: 'not-an-email' } }, { account: { email: 123 } }]) {
+    const res = runCli(home, ['apply', 'account', '--bind'], JSON.stringify(bad));
+    assert.equal(res.status, 2);
+  }
+
+  const boundRes = runCli(home, ['apply', 'account', '--bind'], JSON.stringify({ account: { email: '  Alice@Example.COM  ' } }));
+  assert.equal(boundRes.status, 0, boundRes.stderr);
+  const boundOut = JSON.parse(boundRes.stdout);
+  assert.equal(boundOut.bound, true);
+  assert.equal(boundOut.accountEmail, 'alice@example.com');
+  assert.ok(boundOut.boundAt);
+
+  const appsAfterBind = readDocument(home, 'applications');
+  assert.equal(appsAfterBind.sync.accountEmail, 'alice@example.com');
+  assert.equal(appsAfterBind.sync.boundAt, boundOut.boundAt);
+  assert.equal(appsAfterBind.applications[0].accountEmail ?? null, null);
+
+  const implicitSwitch = runCli(home, ['apply', 'account', '--bind'], JSON.stringify({ account: { email: 'bob@example.com' } }));
+  assert.equal(implicitSwitch.status, 2);
+  assert.match(JSON.parse(implicitSwitch.stderr).error, /alice@example\.com/);
+  assert.equal(readDocument(home, 'applications').sync.accountEmail, 'alice@example.com');
+
+  const unconfirmedSwitch = runCli(
+    home,
+    ['apply', 'account', '--switch'],
+    JSON.stringify({ account: { email: 'bob@example.com' }, from: 'alice@example.com', to: 'bob@example.com' }),
+  );
+  assert.equal(unconfirmedSwitch.status, 2);
+  assert.match(JSON.parse(unconfirmedSwitch.stderr).error, /--confirmed/);
+
+  const wrongFrom = runCli(
+    home,
+    ['apply', 'account', '--switch', '--confirmed'],
+    JSON.stringify({ account: { email: 'bob@example.com' }, from: 'other@example.com', to: 'bob@example.com' }),
+  );
+  assert.equal(wrongFrom.status, 2);
+
+  updateDocument(home, 'pending', (doc) => {
+    doc.browserApplies = [{ jobId: 'linkedin:4600000001', route: 'chrome', identityKeys: ['linkedin:4600000001'], startedAt: NOW }];
+  });
+  const blockedByBrowser = runCli(
+    home,
+    ['apply', 'account', '--switch', '--confirmed'],
+    JSON.stringify({ account: { email: 'bob@example.com' }, from: 'alice@example.com', to: 'bob@example.com' }),
+  );
+  assert.equal(blockedByBrowser.status, 2);
+  assert.match(JSON.parse(blockedByBrowser.stderr).error, /outside cv-apply/);
+  updateDocument(home, 'pending', (doc) => { doc.browserApplies = []; });
+
+  const switched = runCli(
+    home,
+    ['apply', 'account', '--switch', '--confirmed'],
+    JSON.stringify({ account: { email: '  Bob@Example.com ' }, from: 'alice@example.com', to: 'bob@example.com' }),
+  );
+  assert.equal(switched.status, 0, switched.stderr);
+  const switchedOut = JSON.parse(switched.stdout);
+  assert.equal(switchedOut.switched, true);
+  assert.equal(switchedOut.from, 'alice@example.com');
+  assert.equal(switchedOut.to, 'bob@example.com');
+  assert.equal(readDocument(home, 'applications').sync.accountEmail, 'bob@example.com');
+  assert.equal(readDocument(home, 'applications').applications[0].accountEmail ?? null, null);
+});
+
+test('apply record, apply sync, apply mark-synced, apply reconcile, and listApplications enforce account ownership and queue safety', (t) => {
+  const home = makeHome(t);
+  updateDocument(home, 'jobs', (doc) => {
+    mergeJobs(
+      doc,
+      [
+        { profileId: 'mobile', card: linkedInCard({ id: '4700000001', title: 'Job Unowned A' }) },
+        { profileId: 'mobile', card: linkedInCard({ id: '4700000002', title: 'Job Unowned B' }) },
+        { profileId: 'mobile', card: linkedInCard({ id: '4700000003', title: 'Job Alice' }) },
+        { profileId: 'mobile', card: linkedInCard({ id: '4700000004', title: 'Job Bob' }) },
+        { profileId: 'mobile', card: linkedInCard({ id: '4700000005', title: 'Job Browser Legacy' }) },
+      ],
+      { now: NOW },
+    );
+  });
+
+  const injected = runCli(
+    home,
+    ['apply', 'record'],
+    JSON.stringify({ jobId: 'linkedin:4700000001', accountEmail: 'alice@example.com', appliedDate: '2026-12-01' }),
+  );
+  assert.equal(injected.status, 2);
+  assert.match(JSON.parse(injected.stderr).error, /never by apply record/);
+
+  const unownedRec = recordApplication(home, { jobId: 'linkedin:4700000001', appliedDate: '2026-12-01' }, { now: NOW });
+  assert.equal(unownedRec.application.accountEmail, null);
+  assert.equal('mcpPayload' in unownedRec, false);
+  recordApplication(home, { jobId: 'linkedin:4700000002', appliedDate: '2026-12-01' }, { now: NOW });
+
+  const bindAlice = runCli(home, ['apply', 'account', '--bind'], JSON.stringify({ account: { email: 'alice@example.com' } }));
+  assert.equal(bindAlice.status, 0, bindAlice.stderr);
+
+  const replayUnowned = recordApplication(home, { jobId: 'linkedin:4700000001', appliedDate: '2026-12-01' }, { now: NOW });
+  assert.equal(replayUnowned.outcome, 'already-recorded');
+  assert.equal(replayUnowned.application.accountEmail ?? null, null);
+  assert.equal('mcpPayload' in replayUnowned, false);
+
+  const aliceRec = recordApplication(home, { jobId: 'linkedin:4700000003', appliedDate: '2026-12-01' }, { now: NOW });
+  assert.equal(aliceRec.application.accountEmail, 'alice@example.com');
+  assert.equal('mcpPayload' in aliceRec, false);
+
+  const syncUnowned = runCli(home, ['apply', 'sync', 'linkedin:4700000001'], JSON.stringify({ account: { email: 'alice@example.com' } }));
+  assert.equal(syncUnowned.status, 2);
+
+  const syncAlice = runCli(home, ['apply', 'sync', 'linkedin:4700000003'], JSON.stringify({ account: { email: 'alice@example.com' } }));
+  assert.equal(syncAlice.status, 0, syncAlice.stderr);
+  const syncAliceOut = JSON.parse(syncAlice.stdout);
+  assert.equal(syncAliceOut.outcome, 'ready');
+  assert.equal(syncAliceOut.mcpPayload.externalJobKey, 'linkedin:4700000003');
+
+  const markUnowned = runCli(
+    home,
+    ['apply', 'mark-synced', 'linkedin:4700000001', '--remote-id', UUID_A],
+    JSON.stringify({ account: { email: 'alice@example.com' } }),
+  );
+  assert.equal(markUnowned.status, 2);
+
+  const markAlice = runCli(
+    home,
+    ['apply', 'mark-synced', 'linkedin:4700000003', '--remote-id', UUID_A],
+    JSON.stringify({ account: { email: 'alice@example.com' } }),
+  );
+  assert.equal(markAlice.status, 0, markAlice.stderr);
+
+  const syncAlready = runCli(home, ['apply', 'sync', 'linkedin:4700000003'], JSON.stringify({ account: { email: 'alice@example.com' } }));
+  assert.equal(syncAlready.status, 0, syncAlready.stderr);
+  const syncAlreadyOut = JSON.parse(syncAlready.stdout);
+  assert.equal(syncAlreadyOut.outcome, 'already-synced');
+  assert.equal('mcpPayload' in syncAlreadyOut, false);
+
+  const switchBob = runCli(
+    home,
+    ['apply', 'account', '--switch', '--confirmed'],
+    JSON.stringify({ account: { email: 'bob@example.com' }, from: 'alice@example.com', to: 'bob@example.com' }),
+  );
+  assert.equal(switchBob.status, 0, switchBob.stderr);
+
+  recordApplication(home, { jobId: 'linkedin:4700000004', appliedDate: '2026-12-01' }, { now: NOW });
+
+  const conflictReconcile = runCli(
+    home,
+    ['apply', 'reconcile', '--confirmed'],
+    JSON.stringify({ account: { email: 'bob@example.com' }, jobIds: ['linkedin:4700000001', 'linkedin:4700000004'] }),
+  );
+  assert.equal(conflictReconcile.status, 2);
+  assert.equal(readDocument(home, 'applications').applications.find((a) => a.jobId === 'linkedin:4700000001').accountEmail ?? null, null);
+
+  const scopedReconcile = runCli(
+    home,
+    ['apply', 'reconcile', '--confirmed'],
+    JSON.stringify({ account: { email: 'bob@example.com' }, jobIds: ['linkedin:4700000001'] }),
+  );
+  assert.equal(scopedReconcile.status, 0, scopedReconcile.stderr);
+  const appsAfterReconcile = readDocument(home, 'applications').applications;
+  assert.equal(appsAfterReconcile.find((a) => a.jobId === 'linkedin:4700000001').accountEmail, 'bob@example.com');
+  assert.equal(appsAfterReconcile.find((a) => a.jobId === 'linkedin:4700000002').accountEmail ?? null, null);
+
+  updateDocument(home, 'pending', (doc) => {
+    doc.browserApplies = [{ jobId: 'linkedin:4700000005', route: 'chrome', identityKeys: ['linkedin:4700000005'], startedAt: NOW }];
+  });
+  const legacyBrowserRec = recordApplication(home, { jobId: 'linkedin:4700000005', appliedDate: '2026-12-01' }, { now: NOW });
+  assert.equal(legacyBrowserRec.application.accountEmail, null);
+
+  const listed = listApplications(home);
+  assert.equal(listed.account.accountEmail, 'bob@example.com');
+  assert.equal(listed.held, 2);
+  assert.equal(listed.applications.find((a) => a.jobId === 'linkedin:4700000002').held, true);
+  assert.equal(listed.applications.find((a) => a.jobId === 'linkedin:4700000001').held, false);
+});
+
+test('binding refuses active apply lock, sync filters local CV and refuses wrong owner, and malformed owners fail closed', (t) => {
+  const home = makeHome(t);
+  const pdfPath = join(home, '..', 'Local-CV.pdf');
+  writeFileSync(pdfPath, '%PDF-1.4\n1 0 obj << /Type /Pages /Count 1 /Kids [2 0 R] >> endobj\n2 0 obj << /Type /Page >> endobj\n%%EOF\n', 'latin1');
+  const localCv = addLocalCv(home, pdfPath, { now: NOW });
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'local-prof',
+      name: 'Local Profile',
+      description: 'Local CV roles',
+      cvId: localCv.cvId,
+      cvTitle: 'Local-CV.pdf',
+      search: { keywords: ['Flutter'], locations: ['Remote'], workTypes: ['remote'], seniority: ['mid-senior'], postedWithin: 'week' },
+    }, NOW, { localCv: () => localCv });
+  });
+  updateDocument(home, 'jobs', (doc) => {
+    mergeJobs(doc, [
+      { profileId: 'local-prof', card: linkedInCard({ id: '4800000001', title: 'Local CV Role' }) },
+      { profileId: 'local-prof', card: linkedInCard({ id: '4800000002', title: 'Alice Role' }) },
+    ], { now: NOW });
+  });
+
+  acquireApplyLock(home, 'linkedin:4800000001', NOW);
+  assert.throws(
+    () => bindApplicationsAccount(home, { account: { email: 'alice@example.com' } }, { now: NOW }),
+    (err) => err instanceof UserError && /in progress/.test(err.message),
+  );
+  releaseApplyLock(home, 'linkedin:4800000001', NOW);
+  const lockHome = makeHome(t);
+  bindApplicationsAccount(lockHome, { account: { email: 'alice@example.com' } }, { now: NOW });
+  acquireApplyLock(lockHome, 'linkedin:4800000001', NOW);
+  assert.throws(
+    () => switchApplicationsAccount(
+      lockHome,
+      { account: { email: 'bob@example.com' }, from: 'alice@example.com', to: 'bob@example.com' },
+      { confirmed: true, now: NOW },
+    ),
+    (err) => err instanceof UserError && /in progress/.test(err.message),
+  );
+
+  bindApplicationsAccount(home, { account: { email: 'alice@example.com' } }, { now: NOW });
+  recordApplication(home, { jobId: 'linkedin:4800000001', profileId: 'local-prof', appliedDate: '2026-12-01' }, { now: NOW });
+  const localSync = syncApplication(home, 'linkedin:4800000001', { account: { email: 'alice@example.com' } });
+  assert.equal('cvId' in localSync.mcpPayload, false);
+  assert.match(localSync.mcpPayload.notes, /CV used: Local-CV\.pdf/);
+  assert.equal(localSync.mcpPayload.externalJobKey, 'linkedin:4800000001');
+
+  recordApplication(home, { jobId: 'linkedin:4800000002', appliedDate: '2026-12-01' }, { now: NOW });
+  switchApplicationsAccount(
+    home,
+    { account: { email: 'bob@example.com' }, from: 'alice@example.com', to: 'bob@example.com' },
+    { confirmed: true, now: NOW },
+  );
+  assert.throws(
+    () => syncApplication(home, 'linkedin:4800000002', { account: { email: 'bob@example.com' } }),
+    (err) => err instanceof UserError && /alice@example\.com/.test(err.message),
+  );
+  assert.throws(
+    () => markApplicationSynced(home, 'linkedin:4800000002', UUID_A, { account: { email: 'bob@example.com' }, now: NOW }),
+    (err) => err instanceof UserError && /alice@example\.com/.test(err.message),
+  );
+  const checkBob = checkApplicationsAccount(home, { account: { email: 'bob@example.com' } });
+  assert.equal(checkBob.matches, true);
+  assert.equal(checkBob.unsynced.mismatched.length, 2);
+  assert.equal(checkBob.unsynced.readyCount, 0);
+
+  updateDocument(home, 'applications', (doc) => {
+    doc.applications[0].accountEmail = 'bad-email';
+  });
+  assert.throws(() => listApplications(home), (err) => err instanceof UserError && /accountEmail/.test(err.message));
+  assert.throws(() => checkApplicationsAccount(home, { account: { email: 'bob@example.com' } }), UserError);
+  assert.throws(() => reconcileApplications(home, { account: { email: 'bob@example.com' }, jobIds: ['linkedin:4800000001'] }, { confirmed: true }), UserError);
 });

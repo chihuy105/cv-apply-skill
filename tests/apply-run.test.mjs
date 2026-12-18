@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { bindApplicationsAccount, switchApplicationsAccount, syncApplication } from '../scripts/lib/applications.mjs';
 import { FILL_TRACE_FILE, abortApply, beginSubmit, issueToken, listPending, prepareApply, releaseHold, submissionDir } from '../scripts/lib/apply.mjs';
 import { closeApplyWindow, closeFormWindow, fillApply, questionsApply, resultApply, reviewApply, sendApply } from '../scripts/lib/apply-run.mjs';
 import { buildCvDecisionRecord } from '../scripts/lib/cv-match.mjs';
@@ -25,6 +26,10 @@ const TZ = 'Asia/Ho_Chi_Minh';
 const PDF_BYTES = Buffer.from('%PDF-1.4\n1 0 obj << /Type /Pages /Count 1 /Kids [2 0 R] >> endobj\n2 0 obj << /Type /Page >> endobj\n%%EOF\n', 'latin1');
 const FAST_LIMITS = { formReadyMs: 50, resumeMs: { greenhouse: 50, lever: 50, ashby: 50, linkedin: 50 }, pollMs: 1, settleMs: 1, suggestMs: 5, passes: 3, confirmMs: 5, resultMs: 5, strikes: 3, linkedinPages: 10 };
 const linkedinEasyApplyRaw = readFileSync(new URL('./fixtures/linkedin-easy-apply.html', import.meta.url), 'utf8');
+const ACCOUNT_EMAIL = 'jane@example.com';
+const LIVE_ACCOUNT = { account: { email: ACCOUNT_EMAIL } };
+const LINKEDIN_EMAIL = 'alex@example.com';
+const LINKEDIN_ACCOUNT = { account: { email: LINKEDIN_EMAIL } };
 
 function makeHome(t) {
   const dir = mkdtempSync(join(tmpdir(), 'cv-apply-run-'));
@@ -166,6 +171,7 @@ function setupGreenhouse(t) {
   for (const item of answers) {
     answerQuestion(home, { jobId, ...item }, { now: NOW });
   }
+  bindApplicationsAccount(home, LIVE_ACCOUNT, { now: NOW });
 
   return { home, jobId, profileId, cvId, form };
 }
@@ -280,6 +286,7 @@ function setupLever(t, { location = 'Remote, Canada' } = {}) {
   for (const item of answers) {
     answerQuestion(home, { jobId, ...item }, { now: NOW });
   }
+  bindApplicationsAccount(home, LIVE_ACCOUNT, { now: NOW });
 
   return { home, jobId, profileId, cvId, form };
 }
@@ -1537,12 +1544,14 @@ test('sendApply confirms Greenhouse submission, records application and cleans u
   });
 
   const filled = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
-  const sent = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  const sent = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, account: LIVE_ACCOUNT, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(sent.outcome, 'sent');
   assert.equal(sent.step, 'send');
   assert.equal(sent.confirmation, 'Thank you for applying to Example Corp!');
   assert.equal(sent.window, 'closed');
-  assert.ok(sent.mcpPayload);
+  assert.equal('mcpPayload' in sent, false);
+  assert.match(sent.next, /apply sync/);
+  assert.match(sent.next, /apply mark-synced/);
 
   const ops = harness.log.map((e) => e.op);
   const submitIdx = ops.indexOf('submit');
@@ -1555,6 +1564,8 @@ test('sendApply confirms Greenhouse submission, records application and cleans u
   const app = readDocument(home, 'applications').applications.find((item) => item.jobId === jobId);
   assert.ok(app);
   assert.equal(app.mode, 'assisted');
+  assert.equal(app.accountEmail, ACCOUNT_EMAIL);
+  assert.equal(syncApplication(home, jobId, { account: LIVE_ACCOUNT }).mcpPayload.externalJobKey, jobId);
 
   const subDir = join(home, 'submissions', 'greenhouse_4012345');
   assert.equal(existsSync(join(subDir, 'confirmation.png')), true);
@@ -1580,7 +1591,7 @@ test('sendApply confirms Lever submission', (t) => {
   });
 
   const filled = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
-  const sent = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  const sent = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, account: LIVE_ACCOUNT, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(sent.outcome, 'sent');
   assert.equal(sent.confirmation, 'Application submitted!');
 });
@@ -1593,7 +1604,7 @@ test('sendApply stops as mismatch when a field changes on screen after review', 
   const filled = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   harness.state.controls.find((c) => c.id === 'first_name').value = 'Changed';
 
-  const res = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  const res = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, account: LIVE_ACCOUNT, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(res.outcome, 'stopped');
   assert.equal(res.kind, 'mismatch');
   assert.equal(harness.log.some((e) => e.op === 'submit'), false);
@@ -1612,24 +1623,24 @@ test('sendApply rejects invalid, unknown, reused or expired tokens before clicki
 
   let factoryCalls = 0;
   assert.throws(
-    () => sendApply(home, jobId, { browserFactory: () => { factoryCalls += 1; return {}; }, token: 'not-hex', now: NOW, timeZone: TZ, limits: FAST_LIMITS }),
+    () => sendApply(home, jobId, { browserFactory: () => { factoryCalls += 1; return {}; }, token: 'not-hex', account: LIVE_ACCOUNT, now: NOW, timeZone: TZ, limits: FAST_LIMITS }),
     (err) => err instanceof UserError && /--token/.test(err.message),
   );
   assert.equal(factoryCalls, 0);
 
   assert.throws(
-    () => sendApply(home, jobId, { browserFactory: harness.factory, token: 'a'.repeat(64), now: NOW, timeZone: TZ, limits: FAST_LIMITS }),
+    () => sendApply(home, jobId, { browserFactory: harness.factory, token: 'a'.repeat(64), account: LIVE_ACCOUNT, now: NOW, timeZone: TZ, limits: FAST_LIMITS }),
     (err) => err instanceof UserError,
   );
   assert.equal(readApplyLock(home, NOW)?.jobId, jobId);
   assert.equal(harness.log.some((e) => e.op === 'submit'), false);
 
-  const unconfirmed = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  const unconfirmed = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, account: LIVE_ACCOUNT, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(unconfirmed.outcome, 'unconfirmed');
   assert.equal(harness.log.filter((e) => e.op === 'submit').length, 1);
 
   assert.throws(
-    () => sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, now: NOW, timeZone: TZ, limits: FAST_LIMITS }),
+    () => sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, account: LIVE_ACCOUNT, now: NOW, timeZone: TZ, limits: FAST_LIMITS }),
     (err) => err instanceof UserError,
   );
   assert.equal(harness.log.filter((e) => e.op === 'submit').length, 1);
@@ -1640,7 +1651,7 @@ test('sendApply rejects invalid, unknown, reused or expired tokens before clicki
   const filled2 = fillApply(home2, jobId2, { browserFactory: harness2.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   const expiredAt = '2026-12-01T10:16:00.000Z';
   assert.throws(
-    () => sendApply(home2, jobId2, { browserFactory: harness2.factory, token: filled2.sendToken, now: expiredAt, timeZone: TZ, limits: FAST_LIMITS }),
+    () => sendApply(home2, jobId2, { browserFactory: harness2.factory, token: filled2.sendToken, account: LIVE_ACCOUNT, now: expiredAt, timeZone: TZ, limits: FAST_LIMITS }),
     (err) => err instanceof UserError && /expired/.test(err.message),
   );
   assert.equal(harness2.log.some((e) => e.op === 'submit'), false);
@@ -1656,7 +1667,7 @@ test('sendApply hands over post-submit code check and resultApply completes afte
   });
 
   const filled = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
-  const waiting = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  const waiting = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, account: LIVE_ACCOUNT, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(waiting.outcome, 'waiting-for-user');
   assert.equal(waiting.kind, 'code');
   assert.equal(waiting.window, 'open');
@@ -1684,7 +1695,7 @@ test('sendApply hands over post-submit captcha as waiting-for-user kind check', 
   });
 
   const filled = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
-  const res = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  const res = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, account: LIVE_ACCOUNT, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(res.outcome, 'waiting-for-user');
   assert.equal(res.kind, 'check');
 });
@@ -1699,7 +1710,7 @@ test('body text mentioning security code alone does not trigger waiting-for-user
   });
 
   const filled = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
-  const res = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  const res = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, account: LIVE_ACCOUNT, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(res.outcome, 'unconfirmed');
 });
 
@@ -1709,7 +1720,7 @@ test('unconfirmed submit keeps window, lock and pending, counts one failed-submi
   const harness = createFakeBrowserHarness(home, plan, form);
 
   const filled = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
-  const res = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  const res = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, account: LIVE_ACCOUNT, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(res.outcome, 'unconfirmed');
   assert.equal(res.window, 'open');
   assert.equal(readApplyLock(home, NOW)?.jobId, jobId);
@@ -1733,7 +1744,7 @@ test('submit guard refusal inside submit removes pending, closes window and rele
   const harness = createFakeBrowserHarness(home, plan, form, { refuseSubmit: true });
 
   const filled = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
-  const res = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  const res = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, account: LIVE_ACCOUNT, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(res.outcome, 'stopped');
   assert.equal(res.kind, 'refused');
   assert.deepEqual(readOptionalDocument(home, 'pending').pending, []);
@@ -1754,7 +1765,7 @@ test('submit call throwing after click still polls and confirms', (t) => {
   });
 
   const filled = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
-  const res = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  const res = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, account: LIVE_ACCOUNT, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(res.outcome, 'sent');
 });
 
@@ -1781,7 +1792,7 @@ test('transient post-submit alert followed by confirmation resolves to sent', (t
   });
 
   const filled = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
-  const res = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  const res = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, account: LIVE_ACCOUNT, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(res.outcome, 'sent');
 });
 
@@ -1795,7 +1806,7 @@ test('leaving job pages after submit returns unconfirmed with kind left', (t) =>
   });
 
   const filled = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
-  const res = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  const res = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, account: LIVE_ACCOUNT, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(res.outcome, 'unconfirmed');
   assert.equal(res.kind, 'left');
 });
@@ -1830,7 +1841,7 @@ test('CLI apply send, result and pending remove handle tokens and locks', (t) =>
   const liveNow = new Date().toISOString();
   acquireApplyLock(home, jobId, liveNow);
   const issued = issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: 'b'.repeat(64), screenshots: 2, now: liveNow });
-  beginSubmit(home, { jobId, token: issued.token, planSha256: plan.planSha256, screenSha256: 'b'.repeat(64), now: liveNow, timeZone: TZ });
+  beginSubmit(home, { jobId, token: issued.token, planSha256: plan.planSha256, screenSha256: 'b'.repeat(64), account: LIVE_ACCOUNT, now: liveNow, timeZone: TZ });
   assert.equal(readApplyLock(home)?.jobId, jobId);
 
   const refused = runCli(home, ['apply', 'pending', 'remove', jobId]);
@@ -1932,6 +1943,7 @@ function setupAshby(t) {
     entry.cvDecision = makeFreshDecision(home, entry, { cvId, profileId, overlapPercent: 75 });
     doc.jobs[jobId] = entry;
   });
+  bindApplicationsAccount(home, LIVE_ACCOUNT, { now: NOW });
 
   return { home, jobId, uuid, profileId, cvId };
 }
@@ -2151,13 +2163,15 @@ test('unattended fill and send records mode auto, the auto review and an unatten
   assert.equal(filled.outcome, 'review');
   assert.equal(filled.mode, 'auto');
   assert.match(filled.note, /read-only reviewer/);
-  const sent = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, autoReview: { verdict: 'passed', screenSha256: filled.screenSha256, screenshots: filled.screenshots.length, notes: 'Every field matches the plan.' }, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  const sent = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, account: LIVE_ACCOUNT, autoReview: { verdict: 'passed', screenSha256: filled.screenSha256, screenshots: filled.screenshots.length, notes: 'Every field matches the plan.' }, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(sent.outcome, 'sent');
   assert.equal(harness.log.filter((e) => e.op === 'submit').length, 1);
   const app = readDocument(home, 'applications').applications.find((item) => item.jobId === jobId);
   assert.equal(app.mode, 'auto');
+  assert.equal(app.accountEmail, ACCOUNT_EMAIL);
+  assert.equal('mcpPayload' in sent, false);
   assert.match(app.notes, /in unattended mode, confirmed on screen/);
-  assert.match(sent.mcpPayload.notes, /unattended mode/);
+  assert.match(syncApplication(home, jobId, { account: LIVE_ACCOUNT }).mcpPayload.notes, /unattended mode/);
   assert.equal(app.evidence.files.includes('auto-review.json'), true);
   assert.equal(readApplyLock(home, NOW), null);
 });
@@ -2169,7 +2183,7 @@ test('unattended send clicks nothing without a passed review or after unattended
   const aHarness = createFakeBrowserHarness(a.home, aPlan, a.form);
   const aFilled = fillApply(a.home, a.jobId, { browserFactory: aHarness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.throws(
-    () => sendApply(a.home, a.jobId, { browserFactory: aHarness.factory, token: aFilled.sendToken, now: NOW, timeZone: TZ, limits: FAST_LIMITS }),
+    () => sendApply(a.home, a.jobId, { browserFactory: aHarness.factory, token: aFilled.sendToken, account: LIVE_ACCOUNT, now: NOW, timeZone: TZ, limits: FAST_LIMITS }),
     (err) => err instanceof UserError && /auto review/.test(err.message),
   );
   assert.equal(aHarness.log.some((e) => e.op === 'submit'), false);
@@ -2181,7 +2195,7 @@ test('unattended send clicks nothing without a passed review or after unattended
   const bPlan = prepareApply(b.home, b.jobId, { unattended: true, now: NOW, timeZone: TZ });
   const bHarness = createFakeBrowserHarness(b.home, bPlan, b.form);
   const bFilled = fillApply(b.home, b.jobId, { browserFactory: bHarness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
-  const stopped = sendApply(b.home, b.jobId, { browserFactory: bHarness.factory, token: bFilled.sendToken, autoReview: { verdict: 'failed', screenSha256: bFilled.screenSha256, screenshots: bFilled.screenshots.length, notes: 'The email on screen differs.' }, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  const stopped = sendApply(b.home, b.jobId, { browserFactory: bHarness.factory, token: bFilled.sendToken, account: LIVE_ACCOUNT, autoReview: { verdict: 'failed', screenSha256: bFilled.screenSha256, screenshots: bFilled.screenshots.length, notes: 'The email on screen differs.' }, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(stopped.outcome, 'stopped');
   assert.equal(stopped.kind, 'review');
   assert.equal(stopped.window, 'closed');
@@ -2205,7 +2219,7 @@ test('unattended send clicks nothing without a passed review or after unattended
   const cFilled = fillApply(c.home, c.jobId, { browserFactory: cHarness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   updateDocument(c.home, 'config', (config) => disableUnattended(config));
   assert.throws(
-    () => sendApply(c.home, c.jobId, { browserFactory: cHarness.factory, token: cFilled.sendToken, autoReview: { verdict: 'passed', screenSha256: cFilled.screenSha256, screenshots: cFilled.screenshots.length }, now: NOW, timeZone: TZ, limits: FAST_LIMITS }),
+    () => sendApply(c.home, c.jobId, { browserFactory: cHarness.factory, token: cFilled.sendToken, account: LIVE_ACCOUNT, autoReview: { verdict: 'passed', screenSha256: cFilled.screenSha256, screenshots: cFilled.screenshots.length }, now: NOW, timeZone: TZ, limits: FAST_LIMITS }),
     (err) => err instanceof UserError && /Unattended sending is off/.test(err.message),
   );
   assert.equal(cHarness.log.some((e) => e.op === 'submit'), false);
@@ -2275,7 +2289,7 @@ test('a second unconfirmed submit in a row pauses applying for the day, and appl
   const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
   const harness = createFakeBrowserHarness(home, plan, form);
   const filled = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
-  const res = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  const res = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, account: LIVE_ACCOUNT, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(res.outcome, 'unconfirmed');
   const limits = readOptionalDocument(home, 'pending').limits;
   assert.equal(limits.streaks.failedSubmits, 2);
@@ -2295,7 +2309,7 @@ test('an unattended submit that meets an emailed code keeps the window for the u
     },
   });
   const filled = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
-  const res = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, autoReview: { verdict: 'passed', screenSha256: filled.screenSha256, screenshots: filled.screenshots.length }, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  const res = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, account: LIVE_ACCOUNT, autoReview: { verdict: 'passed', screenSha256: filled.screenSha256, screenshots: filled.screenshots.length }, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(res.outcome, 'waiting-for-user');
   assert.equal(res.window, 'open');
   assert.equal(readApplyLock(home, NOW)?.jobId, jobId);
@@ -2733,7 +2747,7 @@ test('sendApply confirms an Ashby submission on its success message', (t) => {
   });
 
   const filled = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
-  const sent = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  const sent = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, account: LIVE_ACCOUNT, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(sent.outcome, 'sent');
   assert.equal(sent.confirmation, 'Success Thanks for applying to Ashby.');
   assert.equal(sent.window, 'closed');
@@ -2752,7 +2766,7 @@ test('an Ashby failure message after the click leaves the send unconfirmed', (t)
   });
 
   const filled = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
-  const res = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  const res = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, account: LIVE_ACCOUNT, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(res.outcome, 'unconfirmed');
   assert.equal(res.kind, 'error');
   assert.ok(res.pageText.includes("couldn't submit"));
@@ -2772,7 +2786,7 @@ test('an Ashby blocked message after the click leaves the send unconfirmed', (t)
   });
 
   const filled = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
-  const res = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  const res = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, account: LIVE_ACCOUNT, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(res.outcome, 'unconfirmed');
   assert.equal(res.kind, 'error');
   assert.equal(harness.log.filter((e) => e.op === 'submit').length, 1);
@@ -2885,6 +2899,7 @@ function setupLinkedIn(t, { email = 'alex@example.com', phone = '+84 123 456 789
     entry.cvDecision = makeFreshDecision(home, entry, { cvId, profileId, overlapPercent: 85 });
     doc.jobs[jobId] = entry;
   });
+  bindApplicationsAccount(home, { account: { email } }, { now: NOW });
 
   return { home, jobId, profileDir, cookieFile: join(profileDir, 'Cookies') };
 }
@@ -3214,16 +3229,20 @@ test('sendApply sends LinkedIn application once and confirms on invented confirm
     linkedinBrowserFactory: harness.factory,
     browserFactory: () => { throw new Error('unused'); },
     token: res.sendToken,
+    account: LINKEDIN_ACCOUNT,
     now: NOW,
     timeZone: TZ,
     limits: FAST_LIMITS,
     random: () => 0,
   });
   assert.equal(sent.outcome, 'sent');
+  assert.equal('mcpPayload' in sent, false);
   assert.equal(harness.log.filter((e) => e.op === 'submit').length, 1);
   const submitIdx = harness.log.findIndex((e) => e.op === 'submit');
   assert.equal(harness.log.slice(submitIdx + 1).some((e) => e.op === 'discardAndClose'), false);
-  assert.ok(readDocument(home, 'applications').applications.some((item) => item.jobId === jobId));
+  const app = readDocument(home, 'applications').applications.find((item) => item.jobId === jobId);
+  assert.ok(app);
+  assert.equal(app.accountEmail, LINKEDIN_EMAIL);
   assert.deepEqual(listPending(home).pending, []);
   assert.equal(readApplyLock(home, NOW), null);
   assert.equal(readOptionalDocument(home, 'pending').limits.linkedin.rampStartedAt, NOW);
@@ -3240,6 +3259,7 @@ test('sendApply leaves LinkedIn silent after click as unconfirmed, keeps pending
     linkedinBrowserFactory: harness.factory,
     browserFactory: () => { throw new Error('unused'); },
     token: res.sendToken,
+    account: LINKEDIN_ACCOUNT,
     now: NOW,
     timeZone: TZ,
     limits: FAST_LIMITS,
@@ -3258,6 +3278,7 @@ test('sendApply leaves LinkedIn silent after click as unconfirmed, keeps pending
       linkedinBrowserFactory: harness.factory,
       browserFactory: () => { throw new Error('unused'); },
       token: res.sendToken,
+      account: LINKEDIN_ACCOUNT,
       now: NOW,
       timeZone: TZ,
       limits: FAST_LIMITS,
@@ -3287,6 +3308,7 @@ test('sendApply records limit notice after LinkedIn Submit click', (t) => {
     linkedinBrowserFactory: harness.factory,
     browserFactory: () => { throw new Error('unused'); },
     token: res.sendToken,
+    account: LINKEDIN_ACCOUNT,
     now: NOW,
     timeZone: TZ,
     limits: FAST_LIMITS,
@@ -3309,6 +3331,7 @@ test('sendApply stops with mismatch when LinkedIn review page changed before cli
     linkedinBrowserFactory: harness.factory,
     browserFactory: () => { throw new Error('unused'); },
     token: res.sendToken,
+    account: LINKEDIN_ACCOUNT,
     now: NOW,
     timeZone: TZ,
     limits: FAST_LIMITS,
@@ -3340,6 +3363,7 @@ test('sendApply enforces LinkedIn pacing before clicking and leaves token unused
       linkedinBrowserFactory: harness.factory,
       browserFactory: () => { throw new Error('unused'); },
       token: res.sendToken,
+      account: LINKEDIN_ACCOUNT,
       now: NOW,
       timeZone: TZ,
       limits: FAST_LIMITS,
@@ -3366,6 +3390,7 @@ test('unattended LinkedIn fill and send holds on failed review and confirms on i
     linkedinBrowserFactory: hFail.factory,
     browserFactory: () => { throw new Error('unused'); },
     token: resFail.sendToken,
+    account: LINKEDIN_ACCOUNT,
     autoReview: { verdict: 'failed', screenSha256: resFail.screenSha256, screenshots: resFail.screenshots.length, notes: 'Example failure' },
     now: NOW,
     timeZone: TZ,
@@ -3389,6 +3414,7 @@ test('unattended LinkedIn fill and send holds on failed review and confirms on i
     linkedinBrowserFactory: hPass.factory,
     browserFactory: () => { throw new Error('unused'); },
     token: resPass.sendToken,
+    account: LINKEDIN_ACCOUNT,
     autoReview: { verdict: 'passed', screenSha256: resPass.screenSha256, screenshots: resPass.screenshots.length, notes: '' },
     now: NOW,
     timeZone: TZ,
@@ -3548,7 +3574,7 @@ test('reviewApply and resultApply refuse LinkedIn jobs without opening a browser
   t.after(() => rmSync(stubDir, { recursive: true, force: true }));
   const stub = join(stubDir, 'agent-browser');
   writeFileSync(stub, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
-  const cliRes = runCli(home, ['apply', 'send', jobId, '--token', 'a'.repeat(64)], { CV_APPLY_AGENT_BROWSER: stub });
+  const cliRes = runCli(home, ['apply', 'send', jobId, '--token', 'a'.repeat(64)], { CV_APPLY_AGENT_BROWSER: stub, input: JSON.stringify(LINKEDIN_ACCOUNT) });
   assert.equal(cliRes.status, 2);
 });
 
@@ -3984,12 +4010,76 @@ test('sendApply refuses and persists recomputed cvDecision when profile tags cha
     doc.profiles[0].tags = ['Rust'];
   });
   assert.throws(
-    () => sendApply(home, jobId, { token: filled.sendToken, browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS }),
+    () => sendApply(home, jobId, { token: filled.sendToken, browserFactory: harness.factory, account: LIVE_ACCOUNT, now: NOW, timeZone: TZ, limits: FAST_LIMITS }),
     (err) => err instanceof UserError && /needs-variant-confirm|CV match changed/.test(err.message),
   );
   const updated = readDocument(home, 'jobs').jobs[jobId].cvDecision;
   assert.equal(updated.action, 'needs-variant-confirm');
   assert.equal(updated.overlapPercent, 0);
+});
+
+test('fillApply and sendApply fail closed before uploads, clicks, or pending creation on missing, mismatched, or stale account binding', (t) => {
+  const gh = setupGreenhouse(t);
+  prepareApply(gh.home, gh.jobId, { now: NOW, timeZone: TZ });
+  switchApplicationsAccount(
+    gh.home,
+    { account: { email: 'other@example.com' }, from: ACCOUNT_EMAIL, to: 'other@example.com' },
+    { confirmed: true, now: '2026-12-01T10:02:00.000Z' },
+  );
+  let ghFactoryCalls = 0;
+  assert.throws(
+    () => fillApply(gh.home, gh.jobId, { browserFactory: () => { ghFactoryCalls += 1; return {}; }, now: NOW, timeZone: TZ, limits: FAST_LIMITS }),
+    (err) => err instanceof UserError && /run apply prepare again/.test(err.message),
+  );
+  assert.equal(ghFactoryCalls, 0);
+
+  const gh2 = setupGreenhouse(t);
+  const gh2Plan = prepareApply(gh2.home, gh2.jobId, { now: NOW, timeZone: TZ });
+  const gh2Harness = createFakeBrowserHarness(gh2.home, gh2Plan, gh2.form);
+  const gh2Filled = fillApply(gh2.home, gh2.jobId, { browserFactory: gh2Harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  const logBeforeMismatch = gh2Harness.log.length;
+  assert.throws(
+    () => sendApply(gh2.home, gh2.jobId, { browserFactory: gh2Harness.factory, token: gh2Filled.sendToken, account: { account: { email: 'wrong@example.com' } }, now: NOW, timeZone: TZ, limits: FAST_LIMITS }),
+    (err) => err instanceof UserError && /jane@example\.com/.test(err.message),
+  );
+  assert.throws(
+    () => sendApply(gh2.home, gh2.jobId, { browserFactory: gh2Harness.factory, token: gh2Filled.sendToken, now: NOW, timeZone: TZ, limits: FAST_LIMITS }),
+    (err) => err instanceof UserError && /account\.email/.test(err.message),
+  );
+  assert.equal(gh2Harness.log.length, logBeforeMismatch);
+  assert.equal(readOptionalDocument(gh2.home, 'pending').pending.length, 0);
+
+  const li = answeredLinkedIn(t);
+  const liHarness = createFakeLinkedInHarness();
+  const liFilled = fillApply(li.home, li.jobId, { linkedinBrowserFactory: liHarness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+  const liLogBefore = liHarness.log.length;
+  assert.throws(
+    () => sendApply(li.home, li.jobId, { linkedinBrowserFactory: liHarness.factory, browserFactory: () => { throw new Error('unused'); }, token: liFilled.sendToken, account: { account: { email: 'wrong@example.com' } }, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 }),
+    (err) => err instanceof UserError && /alex@example\.com/.test(err.message),
+  );
+  assert.equal(liHarness.log.length, liLogBefore);
+  assert.equal(readOptionalDocument(li.home, 'pending').pending.length, 0);
+
+  const unbound = setupGreenhouse(t);
+  updateDocument(unbound.home, 'applications', (doc) => {
+    delete doc.sync;
+  });
+  const unboundPlan = prepareApply(unbound.home, unbound.jobId, { now: NOW, timeZone: TZ });
+  const unboundHarness = createFakeBrowserHarness(unbound.home, unboundPlan, unbound.form);
+  const unboundFilled = fillApply(unbound.home, unbound.jobId, { browserFactory: unboundHarness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.throws(
+    () => sendApply(unbound.home, unbound.jobId, { browserFactory: unboundHarness.factory, token: unboundFilled.sendToken, account: LIVE_ACCOUNT, now: NOW, timeZone: TZ, limits: FAST_LIMITS }),
+    (err) => err instanceof UserError && /not bound/.test(err.message),
+  );
+  assert.equal(unboundHarness.log.some((e) => e.op === 'submit'), false);
+  assert.equal(readOptionalDocument(unbound.home, 'pending').pending.length, 0);
+
+  const cliSendEmpty = spawnSync(process.execPath, [cliPath, 'apply', 'send', gh2.jobId, '--token', gh2Filled.sendToken], {
+    env: { ...process.env, CV_APPLY_HOME: gh2.home, TZ: 'UTC' },
+    encoding: 'utf8',
+  });
+  assert.equal(cliSendEmpty.status, 2);
+  assert.match(JSON.parse(cliSendEmpty.stderr).error, /account/);
 });
 
 test('LinkedIn disabled Next and enabled stall on mandatory CV with no questions save partial progress, require approval, and never token until fresh complete plan', (t) => {
