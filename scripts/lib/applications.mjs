@@ -2,9 +2,11 @@ import { localDateOf, systemTimeZone } from './apply-limits.mjs';
 import { titleMatches } from './ats.mjs';
 import { UNATTENDED_MATCH_PERCENT, currentCvDecision, cvDecisionGate, recheckTailoredCopy, resolveCvDecision, unattendedMatchIssue } from './cv-match.mjs';
 import { createDuplicateIndex, duplicateKey, normalizeText } from './dedupe.mjs';
+import { readDescriptionText } from './descriptions.mjs';
+import { evaluateFirmLimits } from './firm-limits.mjs';
 import { jobKey, normalizeTitle } from './jobs.mjs';
 import { hasLocalPrefix, normalizeCompanyName } from './settings.mjs';
-import { collectAppliedKeys, findCanonicalJob, hashId, identifyJobUrl, jobIdentityKeys, publicRoute, selectFormRoute } from './sources.mjs';
+import { collectAppliedKeys, detectManualSite, findCanonicalJob, hashId, identifyJobUrl, jobIdentityKeys, jobSiteOf, publicRoute, selectFormRoute } from './sources.mjs';
 import {
   assertNoOpenBrowserApply,
   closeBrowserApplyWithCleanup,
@@ -192,9 +194,12 @@ export function buildMcpPayload(entry, job = null) {
 function summarizeJob(job, options = null) {
   const employer = selectFormRoute(job);
   const hasAltEmployer = employer && employer.id !== job.id && ['greenhouse', 'lever', 'ashby'].includes(employer.source);
+  const siteInfo = jobSiteOf(job);
   const summary = {
     id: job.id,
     source: job.source ?? null,
+    site: siteInfo.site,
+    siteLabel: siteInfo.siteLabel,
     title: job.title ?? null,
     company: job.company ?? null,
     location: job.location ?? null,
@@ -316,6 +321,17 @@ export function selectJobsInDocs(home, { profilesDoc, jobsDoc }, jobIds, profile
         if (autoIssue) {
           if (cvRecomputed) writeDocument(home, 'jobs', jobsDoc);
           throw new UserError(autoIssue);
+        }
+        const firmLimits = evaluateFirmLimits({
+          job,
+          profile,
+          description: home ? readDescriptionText(home, job) : null,
+          now,
+        });
+        if (firmLimits.hasFailure || firmLimits.hasUnknown) {
+          if (cvRecomputed) writeDocument(home, 'jobs', jobsDoc);
+          const reasons = [...firmLimits.failures, ...firmLimits.unknowns].map((item) => item.reason).filter(Boolean).join(' ');
+          throw new UserError(reasons || `Job "${job.id}" does not pass firm limits for unattended selection.`);
         }
       }
     } else if (unattended === true) {
@@ -463,6 +479,13 @@ function createManualAppliedJob({ jobId, source, sourceId, url, board, title, co
     origin: 'manual',
   };
   if (board !== undefined) job.board = board;
+  if (source === 'manual' && url) {
+    const detected = detectManualSite(url);
+    if (detected) {
+      job.site = detected.site;
+      job.siteLabel = detected.siteLabel;
+    }
+  }
   return job;
 }
 
@@ -641,6 +664,12 @@ export function recordApplication(home, input, { now = new Date().toISOString(),
       ? (readApprovedInboxEntry(home, accountEmail, resolvedJobId) ?? (rawJobId && rawJobId !== resolvedJobId ? readApprovedInboxEntry(home, accountEmail, rawJobId) : null))
       : null;
 
+    const detectedSite = source === 'manual'
+      ? (openHandoff?.site && openHandoff?.siteLabel
+        ? { site: openHandoff.site, siteLabel: openHandoff.siteLabel }
+        : detectManualSite(url) ?? (canonicalJob?.site && canonicalJob?.siteLabel ? { site: canonicalJob.site, siteLabel: canonicalJob.siteLabel } : null))
+      : null;
+
     const entry = {
       jobId: resolvedJobId,
       ...(openHandoff?.routeJobId && openHandoff.routeJobId !== resolvedJobId ? { routeJobId: openHandoff.routeJobId } : {}),
@@ -651,6 +680,7 @@ export function recordApplication(home, input, { now = new Date().toISOString(),
       company,
       url,
       source,
+      ...(detectedSite ? { site: detectedSite.site, siteLabel: detectedSite.siteLabel } : {}),
       location,
       workType: MCP_WORK_TYPES.has(canonicalJob.workType) ? canonicalJob.workType : null,
       cvTitle: areaProfile && typeof areaProfile.cvTitle === 'string' ? areaProfile.cvTitle : null,
@@ -1157,6 +1187,12 @@ function projectApplication(entry, job, boundEmail = null) {
     else if (boundEmail === null) holdReason = 'unbound';
     else if (accountEmail !== boundEmail) holdReason = 'account-mismatch';
   }
+  const siteInfo = jobSiteOf({
+    source,
+    url: entry.url ?? job?.url,
+    site: entry.site ?? job?.site,
+    siteLabel: entry.siteLabel ?? job?.siteLabel,
+  });
   return {
     jobId: entry.jobId,
     accountEmail,
@@ -1166,6 +1202,8 @@ function projectApplication(entry, job, boundEmail = null) {
     company: entry.company ?? job?.company ?? null,
     url: entry.url ?? job?.url ?? null,
     source,
+    site: siteInfo.site,
+    siteLabel: siteInfo.siteLabel,
     location: entry.location ?? job?.location ?? null,
     appliedDate,
     localDate: entry.localDate ?? null,

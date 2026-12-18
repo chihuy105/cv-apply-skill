@@ -6,6 +6,8 @@ import { APPLY_SOURCES, SUBMITTED_MODES, allowance, localDateOf, noteSubmit, not
 import { UNATTENDED_MATCH_PERCENT, cvDecisionGate, resolveCvDecision, unattendedMatchIssue } from './cv-match.mjs';
 export { UNATTENDED_MATCH_PERCENT };
 import { createDuplicateIndex, normalizeText } from './dedupe.mjs';
+import { readDescriptionText } from './descriptions.mjs';
+import { evaluateFirmLimits, normalizeFirmLimits } from './firm-limits.mjs';
 import { formTarget, LEGACY_EU_GREENHOUSE } from './forms.mjs';
 import { LINKEDIN_MAX_PDF_BYTES } from './linkedin-apply.mjs';
 import { employerFileName, readLocalCv } from './local-cv.mjs';
@@ -626,13 +628,21 @@ function workTypeRevisionOf(job) {
   return Number.isInteger(job?.workTypeRevision) && job.workTypeRevision >= 0 ? job.workTypeRevision : 0;
 }
 
-export function evaluateWorkType(job, profile, { allowUnknown = false } = {}) {
+export function evaluateWorkType(job, profile, { allowUnknown = false, allowFirmLimits = false } = {}) {
   if (job?.workTypeConflict === true) return { reason: workTypeConflictReason(job.id), warning: null };
+  const limits = normalizeFirmLimits(profile);
+  if (!limits.workType) return { reason: null, warning: null };
   const wanted = Array.isArray(profile?.search?.workTypes) ? profile.search.workTypes : [];
   if (wanted.length === 0) return { reason: null, warning: null };
   const list = wanted.map((type) => WORK_TYPE_WORDS[type] ?? type).join(' or ');
   if (job.workType === null || job.workType === undefined) {
-    if (allowUnknown) {
+    if (allowFirmLimits) {
+      return {
+        reason: null,
+        warning: `Continuing past firm work type limit: this job's work type is unknown; check the job page before applying.`,
+      };
+    }
+    if (allowUnknown && !limits.workTypeExplicit) {
       return {
         reason: null,
         warning: `The search profile wants ${list} jobs, and this job's work type is not saved; check the job page before applying.`,
@@ -644,6 +654,12 @@ export function evaluateWorkType(job, profile, { allowUnknown = false } = {}) {
     };
   }
   if (!wanted.includes(job.workType)) {
+    if (allowFirmLimits) {
+      return {
+        reason: null,
+        warning: `Continuing past firm work type limit: the search profile wants ${list} jobs, but this job is ${WORK_TYPE_WORDS[job.workType] ?? job.workType}.`,
+      };
+    }
     return {
       reason: `The search profile wants ${list} jobs, but this job is ${WORK_TYPE_WORDS[job.workType] ?? job.workType}.`,
       warning: null,
@@ -683,6 +699,8 @@ export function evaluateSharedGates({
   now,
   timeZone,
   allowUnknownWorkType = false,
+  allowFirmLimits = false,
+  handoffHint = false,
   pdfSizeCheck = null,
   extraIdentityKeys = [],
 }) {
@@ -695,7 +713,40 @@ export function evaluateSharedGates({
   else if (job.status !== 'potential' || !job.selectedProfileId) jobReason = `Shortlist the job first with job select ${job.id} --profile <id>.`;
   else if (!profile) jobReason = `The selected search profile "${job.selectedProfileId}" is not in profiles.json.`;
 
-  const workType = evaluateWorkType(job, profile, { allowUnknown: allowUnknownWorkType });
+  const workType = evaluateWorkType(job, profile, { allowUnknown: allowUnknownWorkType, allowFirmLimits });
+  const description = home ? readDescriptionText(home, job) : null;
+  const firmLimits = evaluateFirmLimits({
+    job,
+    profile,
+    description,
+    now,
+    timeZone,
+    allowUnknownWorkType,
+    allowFirmLimits,
+  });
+
+  const handoffSuffix = ' Pass --allow-firm-limits only after the user knowingly chooses to continue.';
+  const workTypeReason = workType.reason && handoffHint === true && !allowFirmLimits && job?.workTypeConflict !== true
+    ? `${workType.reason}${handoffSuffix}`
+    : workType.reason;
+
+  let firmLimitsReason = null;
+  if (firmLimits.nonWorkTypeBlocking.length > 0 && !allowFirmLimits) {
+    firmLimitsReason = firmLimits.nonWorkTypeBlocking.map((item) => item.reason).filter(Boolean).join(' ');
+    if (handoffHint === true && firmLimitsReason) {
+      firmLimitsReason = `${firmLimitsReason}${handoffSuffix}`;
+    }
+  }
+  const firmLimitsGate = { gate: 'firm-limits', ok: firmLimitsReason === null, reason: firmLimitsReason };
+
+  const firmLimitWarnings = [];
+  if (allowFirmLimits && firmLimits.overridden) {
+    for (const item of firmLimits.nonWorkTypeBlocking) {
+      if (item.reason) firmLimitWarnings.push(`Continuing past firm ${item.dimension} limit: ${item.reason}`);
+    }
+    if (workType.warning) firmLimitWarnings.push(workType.warning);
+  }
+  const firmLimitAssumptions = firmLimits.assumptions;
 
   const resolvedCv = resolveCvDecision(home, profilesDoc, job, { now });
   const cv = cvDecisionGate(job, profile, { home, profilesDoc, decision: resolvedCv.decision });
@@ -778,8 +829,12 @@ export function evaluateSharedGates({
     cvDecision: resolvedCv.decision,
     cvDecisionRecomputed: resolvedCv.recomputed,
     workTypeWarning: workType.warning,
+    firmLimits,
+    firmLimitsGate,
+    firmLimitWarnings,
+    firmLimitAssumptions,
     jobGate: { gate: 'job', ok: jobReason === null, reason: jobReason },
-    workTypeGate: { gate: 'worktype', ok: workType.reason === null, reason: workType.reason },
+    workTypeGate: { gate: 'worktype', ok: workTypeReason === null, reason: workTypeReason },
     cvGate: { gate: 'cv', ok: cv.ok, reason: cv.reason },
     pdfGate: { gate: 'pdf', ok: pdfReason === null, reason: pdfReason },
     applicantGate: { gate: 'applicant', ok: applicant !== null, reason: applicant ? null : 'Confirm the applicant details first with applicant set.' },
@@ -820,6 +875,7 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
     now,
     timeZone,
     allowUnknownWorkType: false,
+    allowFirmLimits: false,
     pdfSizeCheck: (pdfBytes) => (
       activeRoute.source === 'linkedin' && pdfBytes >= LINKEDIN_MAX_PDF_BYTES
         ? `LinkedIn takes CV files under 2 MB; this PDF is ${(pdfBytes / 1048576).toFixed(1)} MB.`
@@ -910,6 +966,8 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
       unattendedReason = `${aiDrafts.length === 1 ? 'An answer on this form is an AI-written draft' : `${aiDrafts.length} answers on this form are AI-written drafts`} (${draftLabels(aiDrafts)}); cv-apply sends an AI-written answer unattended only while AI answers are on, which only the user turns on with apply unattended ai-answers on --accept-risk, so apply to this job with the user.`;
     } else if (hold) {
       unattendedReason = `cv-apply stopped on this job at ${hold.at} (${hold.kind}: ${hold.reason}) and left it for the user; apply to it with the user, or let unattended sending try it again with apply unattended retry ${job.id}.`;
+    } else if (shared.firmLimits.hasUnknown) {
+      unattendedReason = `Unattended sending paused for review: ${shared.firmLimits.unknowns.map((item) => item.reason).filter(Boolean).join(' ')}`;
     }
   }
 
@@ -927,6 +985,7 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
     shared.jobGate,
     { gate: 'source', ok: sourceReason === null, reason: sourceReason },
     shared.workTypeGate,
+    shared.firmLimitsGate,
     shared.cvGate,
     shared.pdfGate,
     shared.applicantGate,
@@ -952,6 +1011,7 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
     missing: formBundle.missing,
     onScreenOnly: formBundle.onScreenOnly,
     limits,
+    firmLimits: shared.firmLimits,
     cvDecision: shared.cvDecision,
     cvDecisionRecomputed: shared.cvDecisionRecomputed,
   };
@@ -1061,6 +1121,7 @@ export function prepareApply(home, jobId, { allowSameCompany = false, unattended
       onScreenOnly: evaluation.onScreenOnly,
       identityKeys: identityKeys(job),
       gates: evaluation.gates,
+      firmLimits: evaluation.firmLimits,
       ready: evaluation.ready,
       nextAllowedAt: evaluation.limits.nextAllowedAt,
       note: 'Nothing has been sent. This plan only lists what cv-apply would fill; job titles, company names and question labels are text from the job site.',

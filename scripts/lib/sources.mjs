@@ -43,6 +43,27 @@ const VN_EXAMPLES = {
   itviec: 'https://itviec.com/it-jobs/<job-name>-<number>',
   topdev: 'https://topdev.vn/detail-jobs/<job-name>-<number>',
 };
+export const KNOWN_PORTAL_HOSTS = new Map([
+  ['topcv.vn', { site: 'topcv', siteLabel: 'TopCV' }],
+  ['www.topcv.vn', { site: 'topcv', siteLabel: 'TopCV' }],
+  ['vietnamworks.com', { site: 'vietnamworks', siteLabel: 'VietnamWorks' }],
+  ['www.vietnamworks.com', { site: 'vietnamworks', siteLabel: 'VietnamWorks' }],
+  ['careerviet.vn', { site: 'careerviet', siteLabel: 'CareerViet' }],
+  ['www.careerviet.vn', { site: 'careerviet', siteLabel: 'CareerViet' }],
+  ['vieclamit.careerviet.vn', { site: 'careerviet', siteLabel: 'CareerViet' }],
+  ['glints.com', { site: 'glints', siteLabel: 'Glints' }],
+  ['www.glints.com', { site: 'glints', siteLabel: 'Glints' }],
+  ['cake.me', { site: 'cake', siteLabel: 'Cake' }],
+  ['www.cake.me', { site: 'cake', siteLabel: 'Cake' }],
+  ['cakeresume.com', { site: 'cake', siteLabel: 'Cake' }],
+  ['www.cakeresume.com', { site: 'cake', siteLabel: 'Cake' }],
+  ['vieclam24h.vn', { site: 'vieclam24h', siteLabel: 'ViecLam24h' }],
+  ['www.vieclam24h.vn', { site: 'vieclam24h', siteLabel: 'ViecLam24h' }],
+  ['jobsgo.vn', { site: 'jobsgo', siteLabel: 'JobsGO' }],
+  ['www.jobsgo.vn', { site: 'jobsgo', siteLabel: 'JobsGO' }],
+  ['nodeflair.com', { site: 'nodeflair', siteLabel: 'NodeFlair' }],
+  ['www.nodeflair.com', { site: 'nodeflair', siteLabel: 'NodeFlair' }],
+]);
 export const ITVIEC_JOB_SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*-\d{1,10}$/;
 export const TOPDEV_JOB_SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*-(\d{5,10})$/;
 export const BOARD_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
@@ -210,6 +231,35 @@ export function identifyJobUrl(raw) {
   const ghJid = url.searchParams.get('gh_jid');
   if (ghJid !== null && NUMERIC_ID.test(ghJid)) return { source: 'greenhouse', sourceId: ghJid, board: null, url: canonical };
   return { source: 'manual', sourceId: hashId(canonical), url: canonical };
+}
+
+export function detectManualSite(rawUrl) {
+  if (typeof rawUrl !== 'string') return null;
+  const text = rawUrl.trim();
+  if (!text) return null;
+  let url;
+  try {
+    url = new URL(text);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+  if (url.username || url.password) return null;
+  const found = KNOWN_PORTAL_HOSTS.get(url.hostname.toLowerCase());
+  return found ? { site: found.site, siteLabel: found.siteLabel } : null;
+}
+
+export function jobSiteOf(job, { source = null, url = null } = {}) {
+  const src = source ?? job?.source ?? null;
+  if (src && src !== 'manual' && Object.hasOwn(SOURCES, src)) {
+    return { site: src, siteLabel: SOURCES[src].label };
+  }
+  const detected = detectManualSite(url ?? job?.url);
+  if (detected) return detected;
+  if (typeof job?.site === 'string' && job.site && typeof job?.siteLabel === 'string' && job.siteLabel) {
+    return { site: job.site, siteLabel: job.siteLabel };
+  }
+  return { site: 'manual', siteLabel: SOURCES.manual.label };
 }
 
 export function parseJobId(id) {

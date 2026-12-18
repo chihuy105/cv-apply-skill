@@ -2,16 +2,16 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DISCOVER_LOCK_DIR, UserError, assertNoApplyLock, browserSessions, discoverLockLive, readDocument, readOptionalDocument, updateDocument, withLock } from './store.mjs';
-import { MIN_AGENT_BROWSER, compareVersions, linkedinDetailToday, listBoards, listSources } from './settings.mjs';
+import { MIN_AGENT_BROWSER, compareVersions, linkedinDetailToday, listBoards, listSources, normalizeCompanyName } from './settings.mjs';
 import { systemTimeZone } from './apply-limits.mjs';
 import { classifyLinkedInPage, hasSessionCookie } from './linkedin-guard.mjs';
 import { FILTER_WORDS, MAX_PAGES, PAGE_SIZE, buildSearchUrls, droppedFilters } from './search-url.mjs';
 import { appliedJobIds, formatRunMarkdown, jobKey, locationHonoured, mergeJobs, parseSearchResults, reconcileJobWorkType } from './jobs.mjs';
 import { closeUnseenJobs, createDuplicateIndex } from './dedupe.mjs';
-import { BOARD_NAME, jobRoutes, SOURCES } from './sources.mjs';
+import { BOARD_NAME, identifyJobUrl, jobRoutes, SOURCES } from './sources.mjs';
 import { acceptsBoardDescription, pruneDescriptions, saveBoardDescriptions } from './descriptions.mjs';
 import { boardSources } from './ats.mjs';
-import { vnSources } from './vn-boards.mjs';
+import { emptyItviecPagesResult, vnSources } from './vn-boards.mjs';
 import { classifyLinkedInDetailRun, collectLinkedInSightings, emptyDetailResult, emptyJobPageCounts, readLinkedInDetails, reconcileDetailOutcome } from './linkedin-detail.mjs';
 
 export const EXIT_CODES = { completed: 0, failed: 1, stopped: 3, 'layout-unrecognised': 4, 'location-ignored': 4 };
@@ -482,6 +482,50 @@ function greenhouseCandidates(doc, found) {
     .map((entry) => entry.candidate);
 }
 
+export function itviecCandidates(doc, found, { appliedIds = [], blocklist = [] } = {}) {
+  const index = createDuplicateIndex(doc.jobs);
+  const applied = new Set(appliedIds);
+  const blocked = new Set(blocklist.map(normalizeCompanyName));
+  const byJobId = new Map();
+  for (const { card } of found) {
+    if (card.source !== 'itviec') continue;
+    const key = jobKey(card.source, card.id);
+    const job = Object.hasOwn(doc.jobs, key) ? doc.jobs[key] : index.alternateOf(key);
+    if (!job || byJobId.has(job.id)) continue;
+    if (job.status !== 'new' || applied.has(job.id) || job.descriptionFile || !acceptsBoardDescription(job, 'detail-page')) continue;
+    if (job.normalizedCompany && blocked.has(job.normalizedCompany)) continue;
+    let candidateUrl = null;
+    let candidateSourceId = null;
+    for (const rawUrl of [job.url, card.url]) {
+      if (typeof rawUrl !== 'string' || !rawUrl) continue;
+      try {
+        const foundId = identifyJobUrl(rawUrl);
+        if (foundId.source === 'itviec') {
+          if (job.source === 'itviec' && job.sourceId && foundId.sourceId !== job.sourceId) continue;
+          candidateUrl = foundId.url;
+          candidateSourceId = foundId.sourceId;
+          break;
+        }
+      } catch {}
+    }
+    if (!candidateUrl || !candidateSourceId) continue;
+    byJobId.set(job.id, {
+      job,
+      candidate: { id: job.id, sourceId: candidateSourceId, url: candidateUrl, title: job.title ?? card.title ?? null },
+    });
+  }
+  const failedAt = (job) => (typeof job.descriptionFailedAt === 'string' ? job.descriptionFailedAt : '');
+  return [...byJobId.values()]
+    .sort((a, b) => {
+      const fa = failedAt(a.job);
+      const fb = failedAt(b.job);
+      if ((fa === '') !== (fb === '')) return fa === '' ? -1 : 1;
+      if (fa !== fb) return fa.localeCompare(fb);
+      return String(b.job.firstSeenAt ?? '').localeCompare(String(a.job.firstSeenAt ?? '')) || a.job.id.localeCompare(b.job.id);
+    })
+    .map((entry) => entry.candidate);
+}
+
 export function recordDetailStop(summary, stop) {
   summary.descriptions.jobPages.stop = stop;
   if (summary.stop === null || summary.stop.state === 'blocked') summary.stop = { state: stop.state, reason: stop.reason, profileId: null, searchUrl: stop.url };
@@ -574,13 +618,14 @@ export function detailPageSaver(home, { now, observedAt = null }) {
   return { onPage, counts, savedIds };
 }
 
-async function readDescriptionsOneByOne({ home, summary, sources, candidates, clock, linkedinContext = null }) {
+async function readDescriptionsOneByOne({ home, summary, sources, candidates, itviecCandidates: itviecPending = [], clock, linkedinContext = null }) {
   const report = summary.descriptions;
   const pages = report.jobPages;
   const textsBySource = new Map();
   const details = new Map();
   const failed = [];
   const saver = detailPageSaver(home, { now: () => clock().toISOString(), observedAt: summary.startedAt });
+  const itviecSaver = detailPageSaver(home, { now: () => clock().toISOString(), observedAt: summary.startedAt });
   let detailResult = null;
   const runDescriber = async (describe, own, targetTexts, targetDetails, targetFailed) => {
     let result;
@@ -611,7 +656,7 @@ async function readDescriptionsOneByOne({ home, summary, sources, candidates, cl
   };
 
   for (const { source, describe } of sources) {
-    if (typeof describe !== 'function' || source === 'linkedin') continue;
+    if (typeof describe !== 'function' || source === 'linkedin' || source === 'itviec') continue;
     const own = candidates.filter((job) => job.id.startsWith(`${source}:`));
     if (own.length === 0) continue;
     await runDescriber(describe, own, textsBySource, details, failed);
@@ -674,7 +719,39 @@ async function readDescriptionsOneByOne({ home, summary, sources, candidates, cl
     pages.jobs = reconciled.jobs;
   }
   for (const note of saver.counts.errors) noteDescriptions(summary, note);
-  if (ranDetailPhase || pages.saved > 0) {
+
+  const itviecSource = sources.find((entry) => entry.source === 'itviec');
+  if (itviecSource) {
+    let itviecResult = emptyItviecPagesResult();
+    if (typeof itviecSource.describe === 'function') {
+      try {
+        itviecResult = await itviecSource.describe(itviecPending, { onPage: itviecSaver.onPage });
+      } catch (err) {
+        noteDescriptions(summary, `ITviec job pages were not read: ${messageOf(err)}`);
+      }
+    }
+    report.itviecPages = {
+      limit: itviecResult.limit,
+      opened: itviecResult.opened ?? 0,
+      saved: itviecSaver.counts.saved,
+      failed: Array.isArray(itviecResult.failed) ? itviecResult.failed.length : 0,
+      failures: Array.isArray(itviecResult.failures) ? itviecResult.failures : [],
+      deferred: itviecResult.deferred ?? 0,
+      reason: itviecResult.reason ?? null,
+      stop: itviecResult.stop ?? null,
+    };
+    for (const note of itviecSaver.counts.errors) noteDescriptions(summary, note);
+    if (itviecResult.stop && summary.stop === null) {
+      summary.stop = {
+        state: itviecResult.stop.state,
+        reason: itviecResult.stop.reason,
+        profileId: null,
+        searchUrl: itviecResult.stop.url,
+      };
+    }
+  }
+
+  if (ranDetailPhase || pages.saved > 0 || (report.itviecPages?.saved ?? 0) > 0) {
     try {
       const { saved, errors, removed } = saveDescriptionReads(home, { textsBySource: afterTexts, details: afterDetails, failed: afterFailed, now: clock().toISOString(), observedAt: summary.startedAt });
       for (const note of errors) noteDescriptions(summary, note);
@@ -685,7 +762,7 @@ async function readDescriptionsOneByOne({ home, summary, sources, candidates, cl
     }
   }
   report.removed = removedTotal;
-  report.saved = report.fromBoardLists + report.readOneByOne + pages.saved;
+  report.saved = report.fromBoardLists + report.readOneByOne + pages.saved + (report.itviecPages?.saved ?? 0);
 }
 
 function refreshNewJobsCountryRule(home, summary) {
@@ -704,6 +781,7 @@ function refreshNewJobsCountryRule(home, summary) {
 export async function finishRun({ home, summary, found, scopes, blocklist, clock, sources = [], profiles = null, detail = null }) {
   let writeError = null;
   let candidates = null;
+  let itviecPending = [];
   let linkedinContext = null;
   const hasLinkedIn = sources.some((entry) => entry.source === 'linkedin') || summary.sources.some((entry) => entry.source === 'linkedin');
   const selectedProfiles = profiles ?? readOptionalDocument(home, 'profiles').profiles.filter((profile) => summary.options.profileIds.includes(profile.id));
@@ -711,7 +789,7 @@ export async function finishRun({ home, summary, found, scopes, blocklist, clock
   const hasDescribe = typeof sources.find((entry) => entry.source === 'linkedin')?.describe === 'function';
   const detailLimits = detail ?? (hasDescribe ? { limit: Number.MAX_SAFE_INTEGER, perRun: Number.MAX_SAFE_INTEGER, reason: null } : { limit: summary.descriptions.jobPages.limit, perRun: summary.descriptions.jobPages.limit, reason: summary.descriptions.jobPages.reason });
   try {
-    const { outcomes, newJobs, closed, boardSaved, pending, sightings } = updateDocument(home, 'jobs', (doc) => {
+    const { outcomes, newJobs, closed, boardSaved, pending, itviecPending: nextItviecPending, sightings } = updateDocument(home, 'jobs', (doc) => {
       const appliedIds = appliedJobIds(readDocument(home, 'applications'), doc);
       const applied = new Set(appliedIds);
       const merged = mergeJobs(doc, found, { now: summary.startedAt, blocklist, appliedIds });
@@ -719,7 +797,14 @@ export async function finishRun({ home, summary, found, scopes, blocklist, clock
       const activeBoardTexts = new Map([...boardListTexts(doc, found)].filter(([id]) => !isProtectedJob(doc.jobs[id], applied)));
       const boardSaved = saveBoardDescriptions(home, doc, activeBoardTexts, { now: summary.startedAt });
       const sightings = hasLinkedIn ? collectLinkedInSightings(found, merged.outcomes) : null;
-      return { ...merged, closed: closedByScope, boardSaved, sightings, pending: greenhouseCandidates(doc, found) };
+      return {
+        ...merged,
+        closed: closedByScope,
+        boardSaved,
+        sightings,
+        pending: greenhouseCandidates(doc, found),
+        itviecPending: itviecCandidates(doc, found, { appliedIds, blocklist }),
+      };
     });
     for (const { profileId, source, outcome } of outcomes) {
       const field = OUTCOME_COUNTS[outcome];
@@ -747,10 +832,11 @@ export async function finishRun({ home, summary, found, scopes, blocklist, clock
       };
     }
     candidates = pending;
+    itviecPending = nextItviecPending;
   } catch (err) {
     writeError = `jobs.json was not updated: ${messageOf(err)}`;
   }
-  if (candidates !== null) await readDescriptionsOneByOne({ home, summary, sources, candidates, clock, linkedinContext });
+  if (candidates !== null) await readDescriptionsOneByOne({ home, summary, sources, candidates, itviecCandidates: itviecPending, clock, linkedinContext });
   refreshNewJobsCountryRule(home, summary);
   for (const entry of summary.sources) {
     for (const key of SOURCE_COUNTS) summary.totals[key] += entry[key];
@@ -884,8 +970,16 @@ export async function discover({
     const sources = [
       ...(wantLinkedIn ? [linkedin] : []),
       ...boardSources({ boards, profiles: selected, summary, fetchImpl, sleep }),
-      ...vnSources({ config, selected: wanted, profiles: selected, summary, browser, browserReady, browserReason, fetchImpl, sleep, now: () => clock().getTime(), random, home, runBase: runBaseOf(summary.startedAt) }),
+      ...vnSources({ config, selected: wanted, profiles: selected, summary, browser, browserReady, browserReason, fetchImpl, sleep, now: () => clock().getTime(), random, home, runBase: runBaseOf(summary.startedAt), pages: pageCount, headed }),
     ];
-    return runDiscovery({ home, summary, sources, blocklist: config.companyBlocklist, clock, profiles: selected, detail });
+    try {
+      return await runDiscovery({ home, summary, sources, blocklist: config.companyBlocklist, clock, profiles: selected, detail });
+    } finally {
+      if (browser) {
+        try {
+          browser.close();
+        } catch {}
+      }
+    }
   });
 }

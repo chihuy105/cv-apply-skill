@@ -189,11 +189,16 @@ For each profile confirm, one at a time:
 - work types: any of onsite, hybrid, remote (none means any)
 - seniority: any of internship, entry, associate, mid-senior, director, executive (none means any)
 - posted within: day, week (default) or month
-- minimum salary: optional; amount, 3-letter currency code and period (year, month or hour)
+- minimum salary: optional; amount, 3-letter currency code, period (year, month or hour), and optional `basis` (`gross` or `net`; omit when the user does not distinguish)
+- firm limits (`firmLimits`): optional object marking which fields stop `cv-apply` on its own if a job fails or does not say (`salary`, `country`, optional `countries` ISO codes/names when `country` is true, `seniority`, `workType`, `postedWithin`). Existing profiles keep behaving as before (`workTypes` enforced, other fields preference-only) until the user chooses firm limits.
 - yearsOfExperience: number 0 to 80 from step 2 (the CLI derives `experienceLevel` automatically)
 - tags: short lowercase tags from the CV (up to 50, used by `cv decide` for 60% job matching)
 - basedOnCvId: for a tailored CV copy only, the source CV's id (omit or null for an original CV)
 - review: for a tailored CV copy only, the automatic review result as `references/cv-variants.md` Step 6 says (omit for an original CV)
+
+Ask in one plain question which settings should be hard stop rules vs search preferences:
+*"Which of these should be firm limits (stop cv-apply from applying on its own if a job doesn't match or doesn't say) and which are just preferences? You can mark any of: minimum salary, country, seniority, work type, and posting date."*
+When the user marks minimum salary as a firm limit, also confirm whether their minimum is **gross** or **net** if they care (`cv-apply` never converts currencies or gross vs net silently and routes anything uncertain to review).
 
 You may suggest keywords from the CV's headline and skills (read with `get_cv`, or for a local PDF CV from its text), keeping own-CV keywords within its supported areas, and the user confirms every keyword.
 Always serialize the JSON as **one single physical line** (escaping any line breaks as `\n`) inside a quoted heredoc so quotes, `$` and untrusted text stay literal and cannot end the heredoc early:

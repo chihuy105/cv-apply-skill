@@ -20,7 +20,7 @@ import { isSafePdfName } from './local-cv.mjs';
 import { listStandardAnswers, loadForm, requireJobId } from './questions.mjs';
 import { isLocalCvId } from './settings.mjs';
 import { openExternalUrl, parseExternalUrl, revealFile } from './sign-in-link.mjs';
-import { findCanonicalJob, handoffUrlOf, identifyJobUrl, publicRoute, selectHandoffRoute } from './sources.mjs';
+import { detectManualSite, findCanonicalJob, handoffUrlOf, identifyJobUrl, jobSiteOf, publicRoute, selectHandoffRoute } from './sources.mjs';
 import { SCHEMA_VERSION, UserError, readApplyLock, readDocument, readOptionalDocument, withLock, writeDocument } from './store.mjs';
 
 export { HANDOFF_DIR, HANDOFF_RETENTION_DAYS, handoffDir, cleanupHandoff, pruneHandoff };
@@ -95,6 +95,7 @@ export async function prepareHandoff(
     open = false,
     reveal = false,
     allowSameCompany = false,
+    allowFirmLimits = false,
     route = null,
     profileId = null,
     now = new Date().toISOString(),
@@ -175,6 +176,8 @@ export async function prepareHandoff(
       now,
       timeZone,
       allowUnknownWorkType: true,
+      allowFirmLimits,
+      handoffHint: true,
       pdfSizeCheck: (bytes) => (
         bytes > HANDOFF_MAX_PDF_BYTES
           ? `Most Vietnamese job portals take CV PDFs up to 5 MB; this PDF is ${(bytes / 1048576).toFixed(1)} MB.`
@@ -195,13 +198,21 @@ export async function prepareHandoff(
       shared.duplicateGate,
       shared.companyGate,
       shared.workTypeGate,
+      shared.firmLimitsGate,
       shared.cvGate,
       shared.pdfGate,
       shared.applicantGate,
     ];
-    const warnings = [...(shared.workTypeWarning ? [shared.workTypeWarning] : [])];
+    const warnings = [
+      ...new Set([
+        ...(shared.workTypeWarning ? [shared.workTypeWarning] : []),
+        ...(shared.firmLimitWarnings ?? []),
+        ...(shared.firmLimitAssumptions ?? []).map((item) => `Assumption: ${item}`),
+      ]),
+    ];
     const ready = gates.every((g) => g.ok);
     const hasDescription = readDescriptionText(home, job) !== null;
+    const siteInfo = jobSiteOf(job, { source: activeRoute?.source ?? job.source, url: targetUrl ?? activeRoute?.url ?? job.url });
     const jobSummary = {
       id: job.id,
       title: job.title ?? null,
@@ -211,6 +222,8 @@ export async function prepareHandoff(
       targetUrl,
       targetUrlSource,
       source: activeRoute?.source ?? job.source ?? null,
+      site: siteInfo.site,
+      siteLabel: siteInfo.siteLabel,
       location: job.location ?? null,
       workType: job.workType ?? null,
       hasDescription,
@@ -226,6 +239,7 @@ export async function prepareHandoff(
         job: jobSummary,
         gates,
         warnings,
+        firmLimits: shared.firmLimits,
         cv: null,
         applicant: null,
         standardAnswers: null,
@@ -246,6 +260,8 @@ export async function prepareHandoff(
     if (open === true && targetUrl) {
       try {
         parseExternalUrl(targetUrl);
+        const handoffSource = activeRoute?.source ?? job.source ?? 'manual';
+        const handoffSite = handoffSource === 'manual' ? detectManualSite(targetUrl ?? activeRoute?.url ?? job.url) : null;
         browserApply = startBrowserApplyUnlocked(
           home,
           { jobsDoc, appsDoc, pendingDoc },
@@ -257,7 +273,8 @@ export async function prepareHandoff(
             extraIdentityKeys,
             handoff: {
               routeJobId: activeRoute && activeRoute.id !== job.id ? activeRoute.id : null,
-              source: activeRoute?.source ?? job.source ?? 'manual',
+              source: handoffSource,
+              ...(handoffSite ? { site: handoffSite.site, siteLabel: handoffSite.siteLabel } : {}),
               url: targetUrl,
               profileId: shared.profile.id,
               cvId: shared.profile.cvId,
@@ -280,6 +297,7 @@ export async function prepareHandoff(
       job: jobSummary,
       gates,
       warnings,
+      firmLimits: shared.firmLimits,
       cv: {
         profileId: shared.profile.id,
         profileName: shared.profile.name ?? shared.profile.id,

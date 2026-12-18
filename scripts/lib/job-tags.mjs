@@ -185,7 +185,7 @@ function foldDiacritics(text) {
 
 const PREFERRED_HEADINGS = [
   /\b(?:preferred|nice[\s-]to[\s-]haves?|bonus|pluses|plus points|extra credit|desired|good to have|great if|would be a plus|not required)\b/,
-  /\b(?:uu tien|diem cong|loi the|ky nang uu tien|yeu cau uu tien|khong bat buoc|la mot loi the|la diem cong)\b/,
+  /\b(?:uu tien|diem cong|loi the|ky nang uu tien|yeu cau uu tien|khong bat buoc|(?:se )?la mot loi the|la diem cong)\b/,
 ];
 const REQUIREMENT_HEADINGS = [
   /\b(?:requirements?|qualifications?|must[\s-]haves?)\b/,
@@ -200,7 +200,7 @@ const REQUIREMENT_HEADINGS = [
   /\bskills you'?ll need\b/,
   /\b(?:technologies we use|our tech)\b/,
   /\byour (?:experience|skills|background|profile)\b/,
-  /\b(?:yeu cau(?: cong viec| ung vien| chuyen mon| ky nang| bat buoc| toi thieu)?|ky nang (?:yeu cau|bat buoc)|dieu kien bat buoc|bat buoc|tieu chuan ung vien|ung vien ly tuong|ban can co|nhung gi ban can)\b/,
+  /\b(?:yeu cau(?: cong viec| ung vien| chuyen mon| ky nang| bat buoc| toi thieu| kinh nghiem)?|ky nang (?:yeu cau|bat buoc)|(?:ky nang|kinh nghiem) (?:va|&) (?:kinh nghiem|ky nang)|trinh do chuyen mon|dieu kien bat buoc|bat buoc|tieu chuan ung vien|ung vien ly tuong|ban can co|nhung gi ban can)\b/,
 ];
 const STRICT_MUST_HAVE_HEADINGS = /\bmust[\s-]haves?\b|\brequired (?:skills?|qualifications?|experience)\b|\bminimum requirements?\b|\b(?:bat buoc|yeu cau bat buoc|ky nang bat buoc|yeu cau toi thieu|dieu kien bat buoc)\b/;
 const MUST_HAVES_HEADING_RE = /\bmust[\s-]haves?\b|\b(?:bat buoc|yeu cau bat buoc|ky nang bat buoc)\b/;
@@ -222,13 +222,14 @@ const SOFT_SKILL_STOPWORDS = new Set([
   'critical', 'adaptability', 'flexible', 'multitasking', 'time', 'management',
   'must', 'have', 'mandatory', 'required', 'experience', 'working', 'across', 'teams',
   'giao', 'tiep', 'lam', 'viec', 'nhom', 'chu', 'dong', 'trach', 'nhiem', 'nhiet', 'tinh',
-  'sang', 'tao', 'tu', 'duy', 'logic', 'giai', 'quyet', 'van', 'de', 'ky', 'nang', 'mem',
-  'than', 'hoc', 'hoi', 'thich', 'nghi', 'nhanh', 'can', 'chi', 'tiet', 'ap', 'luc', 'cao',
-  'tot', 'kha', 'doc', 'lap', 'phoi', 'hop', 'co', 'va', 'hoac', 'trong', 'moi', 'truong',
+  'sang', 'tao', 'tu', 'duy', 'logic', 'phan', 'tich', 'giai', 'quyet', 'van', 'de', 'ky', 'nang', 'mem',
+  'than', 'thai', 'do', 'hoc', 'hoi', 'thich', 'nghi', 'nhanh', 'can', 'chi', 'tiet', 'ti', 'mi', 'dam', 'me',
+  'linh', 'hoat', 'chiu', 'duoc', 'ap', 'luc', 'cao', 'tot', 'manh', 'vung', 'kha', 'doc', 'lap', 'phoi',
+  'hop', 'voi', 'cac', 'bo', 'co', 'va', 'hoac', 'trong', 'moi', 'truong', 'bat', 'buoc',
 ]);
 const OTHER_HEADINGS = [
   /\b(?:benefits?|perks|compensation|salary|pay|about (?:us|the (?:company|team|role))|who we are|our (?:team|mission|culture|values)|what (?:you'?ll|you will) do|responsibilities|the role|the opportunity|equal (?:employment )?opportunity|eeo|how to apply|interview process|location|why join)\b/,
-  /\b(?:quyen loi|phuc loi|che do dai ngo|mo ta cong viec|trach nhiem cong viec|ve chung toi|gioi thieu cong ty|muc luong|thu nhap|luong thuong|dia diem lam viec|thoi gian lam viec|quy trinh phong van|cach thuc ung tuyen|tai sao ban se thich)\b/,
+  /\b(?:quyen loi|phuc loi|che do dai ngo|mo ta cong viec|trach nhiem cong viec|ve cong ty|ve chung toi|gioi thieu cong ty|muc luong|thu nhap|luong thuong|dia diem lam viec|thoi gian lam viec|quy trinh phong van|cach thuc ung tuyen|thong tin lien he|ly do de gia nhap|tai sao ban se (?:yeu )?thich(?: lam viec tai day)?)\b/,
 ];
 
 function classifyHeadingText(heading, { allowBareLabel = false } = {}) {
@@ -286,7 +287,7 @@ function headingOf(line) {
 
 function isPurelySoftSkillLine(line) {
   const folded = foldDiacritics(line);
-  if (/\b\d+\+?\s*(?:years?|nam)\b|\b(?:bachelor|master|phd|degree|diploma|license|certification|certified|cu nhan|thac si|tien si|bang cap|chung chi|kinh nghiem)\b/i.test(folded)) {
+  if (/\b\d+\+?\s*(?:years?|nam)\b|\b(?:bachelor|master|phd|degree|diploma|license|certification|certified|dai hoc|cu nhan|thac si|tien si|bang cap|chung chi|kinh nghiem)\b/i.test(folded)) {
     return false;
   }
   const tokens = folded
