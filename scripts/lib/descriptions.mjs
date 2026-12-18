@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { currentCvDecision } from './cv-match.mjs';
 import { createDuplicateIndex, lastSeenTime } from './dedupe.mjs';
 import { toText } from './jobs.mjs';
 import { collectAppliedKeys, jobIdentityKeys } from './sources.mjs';
-import { UserError, readDocument, updateDocument } from './store.mjs';
+import { UserError, readDocument, readOptionalDocument, updateDocument } from './store.mjs';
 
 export const MAX_DESCRIPTION = 50000;
 export const MAX_DESCRIPTION_FILES = 3000;
@@ -112,10 +113,21 @@ export function writeJobDescription(home, job, text, { source, now }) {
   return true;
 }
 
+function hasDescriptionDerivedDecision(job) {
+  const decision = job?.cvDecision;
+  if (!decision || typeof decision !== 'object' || Array.isArray(decision)) return false;
+  if (decision.descriptionSha256 != null || decision.jobTagSource === 'job-description') return true;
+  return Array.isArray(decision.fitSummary?.requirements)
+    && decision.fitSummary.requirements.some((r) => Boolean(r?.evidence?.jobExcerpt));
+}
+
 function removeDescriptionFile(home, job) {
   const had = typeof job.descriptionFile === 'string';
   if (had && SAFE_FILE.test(job.descriptionFile)) rmSync(join(home, job.descriptionFile), { force: true });
   for (const field of STORED_FIELDS) delete job[field];
+  if (had || hasDescriptionDerivedDecision(job)) {
+    delete job.cvDecision;
+  }
   return had;
 }
 
@@ -215,7 +227,26 @@ function readDescription(home, job) {
 
 export function showJob(home, jobId) {
   const job = findJob(readDocument(home, 'jobs'), jobId);
-  return { job: { ...job }, description: readDescription(home, job) };
+  const profilesDoc = readOptionalDocument(home, 'profiles') ?? { profiles: [] };
+  const jobOut = { ...job };
+  let fitSummary = null;
+  let fitSummaryStale = false;
+  if (jobOut.cvDecision && typeof jobOut.cvDecision === 'object' && !Array.isArray(jobOut.cvDecision)) {
+    const fresh = currentCvDecision(job, { home, profilesDoc });
+    if (fresh) {
+      fitSummary = fresh.fitSummary ?? null;
+    } else {
+      fitSummaryStale = true;
+      const { fitSummary: _dropped, ...restDecision } = jobOut.cvDecision;
+      jobOut.cvDecision = restDecision;
+    }
+  }
+  return {
+    job: jobOut,
+    description: readDescription(home, job),
+    fitSummary,
+    fitSummaryStale,
+  };
 }
 
 export function forgetDescription(home, jobId, { now = new Date().toISOString() } = {}) {
