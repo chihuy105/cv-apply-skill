@@ -231,9 +231,9 @@ Local mirror of applied jobs kept for offline fallback, repost deduplication, ac
 ```
 
 - `sync`: stores `accountEmail` (normalized lowercase email of the user-confirmed CVBuilderKit account) and `boundAt` (UTC timestamp), or is omitted / `null` until bound via `apply account --bind`.
-  Switching accounts requires explicit `--switch --confirmed` with `expectedPreviousEmail`, refuses while an apply or browser-apply lock is active, and never relabels existing applications.
+  Switching accounts requires explicit `--switch --confirmed` with `{"account":{"email":"<newEmail>"},"from":"<oldEmail>","to":"<newEmail>"}`, refuses while an apply or browser-apply lock is active, and never relabels existing applications.
 - `accountEmail` (per entry): normalized lowercase email of the owning CVBuilderKit account captured when recorded, or `null` for legacy or offline entries written while unbound.
-  Existing unowned (`accountEmail: null`) unsynced entries are never guessed automatically and wait until explicitly claimed with `apply reconcile --confirmed`; wrong-owner entries wait for their original account to sign in.
+  Existing unowned (`accountEmail: null`) unsynced entries are never guessed automatically and wait until explicitly claimed with `apply reconcile --confirmed`; wrong-owner entries wait until their original owning account is both signed in live AND set as the current bound account (`apply account` shows them under `unsynced.mismatched` with reason `account-mismatch` or `live-mismatch`, and `apply list` shows `holdReason: "account-mismatch"`).
 - `jobId`: the canonical `jobs.json` key (also sent as `externalJobKey` to CVBuilderKit by `apply sync` for per-user idempotency); when submitted through a verified alternate route, `routeJobId` records that route's job id (`<source>:<sourceId>`).
 - `profileId` / `cvId`: optional local search profile slug and linked CV id: a CVBuilderKit CV id, a local PDF CV id (kept on this computer and left out of the CVBuilderKit payload), or `null` when another PDF or no CV was used.
 - `source`: local job source (`linkedin`, `greenhouse`, `lever`, `ashby`, `itviec`, `topdev` or `manual`); `ats` maps `manual` to `other` for CVBuilderKit.

@@ -178,7 +178,7 @@ Even with AI answers on, `apply prepare --unattended` refuses an AI-written answ
 Do this with the user before they leave:
 
 1. Call `list_cvs` fresh and verify the bound account with `<cv-apply> apply account` (`references/applications.md`, "Live account check"), so sent applications record and sync to the right account.
-   If the account is unbound, mismatched or has unowned held entries, resolve that with one plain grouped question before starting an unattended run.
+   If `status` is `unbound` or `mismatch`, or `unsynced.heldCount > 0` (`unsynced.unowned` or `unsynced.mismatched`), resolve that with one plain grouped question (and re-run `apply account` afterwards, checking `unsynced.heldCount` even when `status` is `match`) before starting an unattended run.
 2. Check `<cv-apply> apply ready` to see each shortlisted job's selected `source` and `route` (`route.id`); pass `--route <route.id>` to `apply questions`, `apply prepare`, `question list --job`, and `question answer` whenever `route.id` differs from `jobId` or another route would be chosen by default (such as an EU Greenhouse job whose unattended route is a LinkedIn Easy Apply alternate, or a Lever alternate behind a Greenhouse primary).
    For every shortlisted job whose selected route is Greenhouse or Lever, run `<cv-apply> apply questions <jobId>` (with `--route <route.id>` when needed) and answer every open question with the user (`references/applications.md`, "Answer application questions").
    For every shortlisted job whose selected route is LinkedIn Easy Apply, run `<cv-apply> apply prepare <jobId>` (with `--route <route.id>` when needed) and `<cv-apply> apply fill <jobId>` with the user so cv-apply reads its Easy Apply form.
@@ -198,7 +198,7 @@ For one shortlisted job at a time:
    When `ready` is `false`, skip the job and keep each failing gate's `reason` for the user; the `unattended` gate says why it cannot go unattended.
    With AI answers on, when the only failing gate is `questions` and every entry in `missing` is a question that `<cv-apply> question list --job <jobId>` shows with `draftable: true` and `answer.state` `ask`, write those answers first as "Write AI answers" says, then run `apply prepare <jobId> --unattended` again; skip the job when it is still not ready.
 2. When `nextAllowedAt` is in the future, wait until then; an unattended `apply fill` refuses before the pacing time.
-3. Call `list_cvs` fresh and run `<cv-apply> apply account` before calling `<cv-apply> apply fill <jobId>`; stop and report without guessing or rebinding if the account is missing, mismatched or held.
+3. Call `list_cvs` fresh and run `<cv-apply> apply account` before calling `<cv-apply> apply fill <jobId>`; stop and report without guessing or rebinding if the live `account.email` is missing or `status` is `unbound` or `mismatch`, or if `unsynced.heldCount > 0` prevents syncing.
    Then run `<cv-apply> apply fill <jobId>`.
 4. On `outcome: "review"`, give the review without `sendToken` and `sendTokenExpiresAt` to a separate read-only reviewer sub-agent: a fresh session with no edit, browser or send tools.
    Give it every image in `screenshots`, in order, and ask it to check every field against the plan and the screenshots, to fail when any screenshot is missing or unreadable, and to answer only with JSON: `{"verdict": "passed" or "failed", "screenSha256": "<the review's screenSha256>", "screenshots": <the number of screenshots it checked>, "notes": "<at most 500 characters>"}`.
@@ -216,8 +216,8 @@ For one shortlisted job at a time:
 
    A `passed` verdict for that screen and matching bound account sends the form once; a `failed` verdict clicks nothing, closes the window and holds the job; a verdict for another screen or a mismatched/missing account is refused before clicking.
    The verdict is kept as `auto-review.json` in the job's submissions folder.
-6. On `sent`, sync it through guarded `apply sync <jobId>` as `references/applications.md`, "Applications cv-apply submits", says; the dashboard note says it was sent in unattended mode.
-   Never ask a prompt in an unattended run if `apply sync` says the entry is held or belongs to another account; stop and report it instead.
+6. On `sent`, call `list_cvs` fresh before running guarded `<cv-apply> apply sync <jobId>` (including on retries), and only call `record_job_application` when `apply sync` returns `outcome: "ready"` with `mcpPayload` (never on `alreadySynced: true` or missing payload), following `references/applications.md`, "Applications cv-apply submits"; the dashboard note says it was sent in unattended mode.
+   Never ask a prompt in an unattended run if `apply sync` says the entry is unowned or belongs to another account; stop and report it instead.
 7. Go on with the next job.
 
 Stop the loop when `apply send` returns `waiting-for-user` or `unconfirmed`, because the form window and the application in progress stay open for the user; when they are back, follow "After send".

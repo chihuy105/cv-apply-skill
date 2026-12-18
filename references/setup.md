@@ -48,7 +48,10 @@ Call the `list_cvs` tool and go by the result below.
       ACCOUNT
 
   When `status` is `unbound`, run `<cv-apply> apply account --bind` with that same confirmed `account` JSON on stdin as a separate step.
-  When `status` is already bound to a different email (`status: "mismatch"`), follow "Switch CVBuilderKit account" below and use `<cv-apply> apply account --switch --confirmed` only if the user explicitly confirms both the old and new emails.
+  When `status` is already bound to a different email (`status: "mismatch"`), follow "Switch CVBuilderKit account" below and use `<cv-apply> apply account --switch --confirmed` with `{"account":{"email":"<newEmail>"},"from":"<oldEmail>","to":"<newEmail>"}` only if the user explicitly confirms both the old and new emails.
+  Run `apply account` again after binding or switching.
+  Check `unsynced.heldCount` even when `status` is `match`.
+  Use `unsynced.unowned` and `unsynced.mismatched` to see which applications are waiting, and if `unsynced.heldCount` is greater than 0, follow `references/applications.md`, "Reconcile unowned or held applications".
   When the reply lists CVs that are all empty or failed (`parseStatus` `empty` or `failed`), say how many in the same message and that cv-apply can remove them from the account when setup is done (step 12).
   - When `status` already lists profiles, compare their CVs as in 4 below and go on to the next step in the same reply; never ask for a CV again.
   - Otherwise ask: "You can add your CV to CVBuilderKit, which also lets cv-apply make tailored copies of it for other kinds of jobs, or keep your own PDF CV on this computer and apply with it as it is. Which do you prefer?"
@@ -67,8 +70,12 @@ Call the `list_cvs` tool and go by the result below.
      This count refresh never changes the bound applications account.
      Next, check and bind the applications account as a distinct step using `<cv-apply> apply account` with the fresh `account.email` JSON on quoted heredoc stdin:
      - If `status` is `unbound`, run `<cv-apply> apply account --bind` with `{"account": {"email": "<account.email>"}}` on stdin to bind applications to that confirmed account.
-     - If `status` is `mismatch`, never rebind automatically: tell the user which account was bound before and which account is signed in now, ask whether they want to switch to the new account or switch their CVBuilderKit sign-in back, and run `<cv-apply> apply account --switch --confirmed` with `{"account": {"email": "<newEmail>"}, "expectedPreviousEmail": "<oldEmail>"}` only after an explicit yes.
-     - If `heldCount` is greater than 0 after checking or binding, follow `references/applications.md`, "Reconcile unowned or held applications", with one plain grouped question.
+     - If `status` is `mismatch`, never rebind automatically: tell the user which account was bound before and which account is signed in now, ask whether they want to switch to the new account or switch their CVBuilderKit sign-in back, and run `<cv-apply> apply account --switch --confirmed` with `{"account":{"email":"<newEmail>"},"from":"<oldEmail>","to":"<newEmail>"}` on a quoted heredoc only after an explicit yes.
+     - `--bind` and `--switch` return no queue counts.
+       Run `apply account` again after binding or switching.
+       Check `unsynced.heldCount` even when `status` is `match`.
+       Use `unsynced.unowned` and `unsynced.mismatched` to see which applications are waiting.
+     - If `unsynced.heldCount` is greater than 0, follow `references/applications.md`, "Reconcile unowned or held applications", with one plain grouped question.
      Next, **only after this account is confirmed** (never on an unconfirmed or wrong account), check whether the connector offers a tool whose name ends in `list_application_answers`.
      If offered, read the confirmed account's complete answer list (from `offset` 0 while `hasMore` is true, no filters) so steps 2, 3 and 9 can reuse any CVBuilderKit onboarding answers already saved (`onboarding-work-type`, `onboarding-preferred-location`, `onboarding-work-authorisation`, `onboarding-visa-sponsorship`, `onboarding-salary`, `onboarding-notice-period`, `onboarding-years-experience`, `onboarding-relocation`) with one short confirmation instead of asking twice.
      Then go on to the next step in the same reply, as Step 0 says.
