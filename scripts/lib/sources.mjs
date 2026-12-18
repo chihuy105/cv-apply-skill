@@ -237,7 +237,7 @@ export function jobIdentityKeys(job) {
   if (job && typeof job.applyUrl === 'string' && job.applyUrl) {
     try {
       const found = identifyJobUrl(job.applyUrl);
-      if (EMPLOYER_APPLY_SOURCES.includes(found.source)) keys.add(`${found.source}:${found.sourceId}`);
+      if (found.source !== 'linkedin') keys.add(`${found.source}:${found.sourceId}`);
     } catch {}
   }
   return [...keys];
@@ -481,6 +481,52 @@ export function unattendedApplyRoute(job, config, options = {}) {
   if (!selected || rejected) return null;
   if (isUnattendedEmployerRoute(selected) || isUnattendedLinkedInRoute(selected)) return selected;
   return null;
+}
+
+const UNSAFE_URL_CHARS = /[\s\u0000-\u001f\u007f]/;
+
+export function isSafeHttpUrl(raw, { httpsOnly = false } = {}) {
+  if (typeof raw !== 'string') return false;
+  const text = raw.trim();
+  if (!text || text.length > MAX_URL || UNSAFE_URL_CHARS.test(text)) return false;
+  let url;
+  try {
+    url = new URL(text);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== 'https:' && (httpsOnly || url.protocol !== 'http:')) return false;
+  return url.username === '' && url.password === '';
+}
+
+export function selectHandoffRoute(job, { route = null } = {}) {
+  const routes = jobRoutes(job);
+  if (route !== null && route !== undefined && route !== '') {
+    return matchExplicitRoute(routes, route);
+  }
+  if (routes.length === 0) return null;
+  if (isSafeHttpUrl(routes[0].url)) return routes[0];
+  return routes.find((r) => isSafeHttpUrl(r.url)) ?? routes[0];
+}
+
+export function handoffUrlOf(job, route, { formPageUrl = null } = {}) {
+  if (
+    route
+    && route.source === 'linkedin'
+    && route.primary === true
+    && route.easyApply !== true
+    && isSafeHttpUrl(job?.applyUrl, { httpsOnly: true })
+  ) {
+    return { url: new URL(job.applyUrl.trim()).href, urlSource: 'applyUrl' };
+  }
+  if (route && route.source === 'greenhouse' && isSafeHttpUrl(formPageUrl, { httpsOnly: true })) {
+    return { url: new URL(formPageUrl.trim()).href, urlSource: 'formPage' };
+  }
+  const candidate = route?.url ?? job?.url ?? null;
+  if (isSafeHttpUrl(candidate)) {
+    return { url: new URL(candidate.trim()).href, urlSource: 'route' };
+  }
+  return { url: null, urlSource: null };
 }
 
 export function publicRoute(route) {

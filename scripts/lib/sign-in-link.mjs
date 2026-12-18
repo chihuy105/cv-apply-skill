@@ -1,8 +1,11 @@
 import { spawn as spawnChild, spawnSync } from 'node:child_process';
+import { dirname } from 'node:path';
 import { UserError } from './store.mjs';
 
 const SIGN_IN_HOST = 'api.cvbuilderkit.com';
 const SIGN_IN_PATH = '/authorize';
+const MAX_URL = 2000;
+const UNSAFE_URL_CHARS = /[\s\u0000-\u001f\u007f]/;
 const OPEN_GRACE_MS = 3000;
 const CLIPBOARD_TIMEOUT_MS = 5000;
 
@@ -19,6 +22,26 @@ export function parseSignInLink(raw) {
   }
   if (url.protocol !== 'https:' || url.hostname !== SIGN_IN_HOST || url.port !== '' || url.username !== '' || url.password !== '' || url.hash !== '' || url.search === '' || url.pathname !== SIGN_IN_PATH) {
     throw new UserError(`The sign-in link must be a https://${SIGN_IN_HOST}${SIGN_IN_PATH} link from the CVBuilderKit authenticate tool.`);
+  }
+  return url.href;
+}
+
+export function parseExternalUrl(raw) {
+  const text = String(raw ?? '').trim();
+  if (text === '' || text.length > MAX_URL || UNSAFE_URL_CHARS.test(text)) {
+    throw new UserError('The job link must be a valid http:// or https:// URL without spaces or control characters.');
+  }
+  let url;
+  try {
+    url = new URL(text);
+  } catch {
+    throw new UserError('The job link is not a valid URL.');
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new UserError('The job link must start with http:// or https://.');
+  }
+  if (url.username !== '' || url.password !== '') {
+    throw new UserError('The job link must not contain a user name or password.');
   }
   return url.href;
 }
@@ -86,10 +109,47 @@ function copyToClipboard(url, { platform, env, runSync }) {
   return false;
 }
 
-export async function openSignInLink(url, { platform = process.platform, env = process.env, spawn = spawnChild, runSync = spawnSync, graceMs = OPEN_GRACE_MS } = {}) {
+async function openUrl(url, { platform = process.platform, env = process.env, spawn = spawnChild, runSync = spawnSync, graceMs = OPEN_GRACE_MS } = {}) {
   const opener = openerFor({ platform, env });
   const opened = opener.command ? await launch(opener.command, [...opener.args, url], spawn, graceMs) : false;
   if (opened) return { opened: true, copied: false, url };
   const copied = copyToClipboard(url, { platform, env, runSync });
   return { opened: false, copied, url, reason: opener.reason ?? 'The browser could not be opened.' };
+}
+
+export async function openSignInLink(url, options = {}) {
+  return openUrl(url, options);
+}
+
+export async function openExternalUrl(rawUrl, options = {}) {
+  const url = parseExternalUrl(rawUrl);
+  return openUrl(url, options);
+}
+
+export function revealerFor({ filePath, platform = process.platform, env = process.env } = {}) {
+  if (typeof filePath !== 'string' || filePath.trim() === '' || /[\u0000-\u001f\u007f]/.test(filePath)) {
+    return { reason: 'No valid file path was provided to reveal.' };
+  }
+  const override = typeof env.CV_APPLY_FILE_REVEALER === 'string' ? env.CV_APPLY_FILE_REVEALER.trim() : '';
+  if (override) return { command: override, args: [filePath] };
+  if (isRemoteShell(env)) {
+    return { reason: 'This is a remote (SSH) session, so a file manager opened here would not be on your screen.' };
+  }
+  if (platform === 'darwin') return { command: 'open', args: ['-R', filePath] };
+  if (platform === 'win32') return { command: 'explorer', args: [`/select,${filePath}`] };
+  if (platform === 'linux' && (env.DISPLAY || env.WAYLAND_DISPLAY)) {
+    return { command: 'xdg-open', args: [dirname(filePath)] };
+  }
+  return { reason: 'No desktop file manager display was found to reveal the CV file.' };
+}
+
+export async function revealFile(filePath, { platform = process.platform, env = process.env, spawn = spawnChild, graceMs = OPEN_GRACE_MS } = {}) {
+  const revealer = revealerFor({ filePath, platform, env });
+  if (!revealer.command) {
+    return { revealed: false, path: filePath, reason: revealer.reason };
+  }
+  const revealed = await launch(revealer.command, revealer.args, spawn, graceMs);
+  return revealed
+    ? { revealed: true, path: filePath }
+    : { revealed: false, path: filePath, reason: 'The file manager could not be opened.' };
 }
