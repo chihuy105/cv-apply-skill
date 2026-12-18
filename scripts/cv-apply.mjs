@@ -111,7 +111,7 @@ const USAGE = `Usage: cv-apply <command>
   apply list [--status <s...>] [--unsynced]
   apply questions <jobId> [--route <id|source>]  (reads a Greenhouse, Lever or Ashby job's application form; an Ashby form in a read-only window; sends nothing)
   apply prepare <jobId> [--route <id|source>] [--allow-same-company] [--unattended]  (builds and checks the apply plan; sends nothing)
-  apply handoff <jobId> [--open] [--reveal] [--allow-same-company] [--route <id|source>] [--profile <id>]  (stages a private CV PDF and prepares an Apply Pack for manual submission; optional --open opens the link in your OS browser and --reveal highlights the PDF in Finder/Explorer)
+  apply handoff <jobId> [--open] [--reveal] [--allow-same-company] [--allow-firm-limits] [--route <id|source>] [--profile <id>]  (stages a private CV PDF and prepares an Apply Pack for manual submission; optional --open opens the link in your OS browser and --reveal highlights the PDF in Finder/Explorer)
   apply ready  (read-only: every shortlisted job's blockers and open questions, and applications not on CVBuilderKit yet)
   apply browser-start <jobId> [--route chrome|devtools|other] / apply browser-abort <jobId>  (marks an application you submit in another browser, reading fresh list_cvs account on stdin for browser-start; no other application starts until it is recorded or dropped)
   apply fill <jobId> [--approve-plan <planSha256>]  (fills the job's Greenhouse, Lever, Ashby or LinkedIn Easy Apply form and stops for review with a send token; sends nothing; continuing a partial LinkedIn read requires --approve-plan)
@@ -360,6 +360,7 @@ async function run(argv) {
       job: { type: 'string' },
       confirmed: { type: 'boolean' },
       'allow-same-company': { type: 'boolean' },
+      'allow-firm-limits': { type: 'boolean' },
       route: { type: 'string' },
       open: { type: 'boolean' },
       reveal: { type: 'boolean' },
@@ -385,6 +386,9 @@ async function run(argv) {
   }
   if (values['approve-plan'] !== undefined && !(command === 'apply' && sub === 'fill' && rest.length === 1)) {
     throw new UserError('--approve-plan applies only to apply fill <jobId>.');
+  }
+  if (values['allow-firm-limits'] === true && !(command === 'apply' && sub === 'handoff' && rest.length === 1)) {
+    throw new UserError('--allow-firm-limits applies only to apply handoff <jobId>.');
   }
   const home = resolveHome();
   const formBrowserFactory = (options) => createFormBrowser({ bin: process.env.CV_APPLY_AGENT_BROWSER || 'agent-browser', ...options });
@@ -611,6 +615,7 @@ async function run(argv) {
           open: values.open === true,
           reveal: values.reveal === true,
           allowSameCompany: values['allow-same-company'] === true,
+          allowFirmLimits: values['allow-firm-limits'] === true,
           route: optionalRoute(values.route),
           profileId: profiles[0] ?? null,
         }));

@@ -2,6 +2,8 @@ import { localDateOf, systemTimeZone } from './apply-limits.mjs';
 import { titleMatches } from './ats.mjs';
 import { UNATTENDED_MATCH_PERCENT, currentCvDecision, cvDecisionGate, recheckTailoredCopy, resolveCvDecision, unattendedMatchIssue } from './cv-match.mjs';
 import { createDuplicateIndex, duplicateKey, normalizeText } from './dedupe.mjs';
+import { readDescriptionText } from './descriptions.mjs';
+import { evaluateFirmLimits } from './firm-limits.mjs';
 import { jobKey, normalizeTitle } from './jobs.mjs';
 import { hasLocalPrefix, normalizeCompanyName } from './settings.mjs';
 import { collectAppliedKeys, detectManualSite, findCanonicalJob, hashId, identifyJobUrl, jobIdentityKeys, jobSiteOf, publicRoute, selectFormRoute } from './sources.mjs';
@@ -318,6 +320,17 @@ export function selectJobsInDocs(home, { profilesDoc, jobsDoc }, jobIds, profile
         if (autoIssue) {
           if (cvRecomputed) writeDocument(home, 'jobs', jobsDoc);
           throw new UserError(autoIssue);
+        }
+        const firmLimits = evaluateFirmLimits({
+          job,
+          profile,
+          description: home ? readDescriptionText(home, job) : null,
+          now,
+        });
+        if (firmLimits.hasFailure || firmLimits.hasUnknown) {
+          if (cvRecomputed) writeDocument(home, 'jobs', jobsDoc);
+          const reasons = [...firmLimits.failures, ...firmLimits.unknowns].map((item) => item.reason).filter(Boolean).join(' ');
+          throw new UserError(reasons || `Job "${job.id}" does not pass firm limits for unattended selection.`);
         }
       }
     } else if (unattended === true) {

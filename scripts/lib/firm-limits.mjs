@@ -1,0 +1,891 @@
+import { localDateOf } from './apply-limits.mjs';
+import { countryName } from './countries.mjs';
+import { cleanText } from './jobs.mjs';
+import { evaluateCountryEligibility, locationCountries, resolveProfileCountries } from './location.mjs';
+import { foldForMatch } from './text-fold.mjs';
+
+export const FIRM_LIMIT_KEYS = ['salary', 'country', 'seniority', 'workType', 'postedWithin'];
+export const SALARY_BASES = ['gross', 'net'];
+export const POSTED_WITHIN_DAYS = Object.freeze({ day: 1, week: 7, month: 30 });
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const AMBIGUOUS_DOLLAR_COUNTRIES = new Set(['SG', 'AU', 'CA', 'HK', 'NZ']);
+const WORK_TYPE_WORDS = { onsite: 'on-site', hybrid: 'hybrid', remote: 'remote' };
+const SENIORITY_LABELS = {
+  internship: 'Internship',
+  entry: 'Entry level',
+  associate: 'Associate',
+  'mid-senior': 'Mid-Senior level',
+  director: 'Director',
+  executive: 'Executive',
+};
+
+const METRIC_NOISE_RE = /\b(?:series\s+[a-f]|funding|funded|raised|valuation|revenue|arr|mrr|gmv|users?|customers?|downloads?|transactions?|budget|employees?|headcount|von|doanh\s+thu|nguoi\s+dung|khach\s+hang|nhan\s+vien)\b/i;
+const EXPLICIT_SALARY_LABEL_RE = /\b(?:salary|compensation|remuneration|pay\s*range|base\s*pay|package|muc\s*luong|luong|thu\s+nhap|dai\s+ngo)\b\s*[:\-–]?/i;
+const SALARY_CUE_RE = /\b(?:salary|compensation|pay|remuneration|base|package|offer|luong|muc\s+luong|thu\s+nhap|dai\s+ngo|gross|up\s+to|upto|len\s+den|len\s+toi|toi\s+da|thoa\s+thuan|thuong\s+luong|canh\s+tranh|hap\s+dan|negotiable|competitive|attractive|you'?ll\s+love\s+it)\b|(?<![.\w/])net\b(?!\s*(?:core|framework|developer|engineer|stack|work|\d))/i;
+const NEGOTIABLE_RE = /\b(?:thoa\s+thuan|thuong\s+luong|canh\s+tranh|hap\s+dan|trao\s+doi\s+(?:khi\s+phong\s+van|truc\s+tiep)|negotiable|competitive|attractive|depending\s+on\s+experience|doe|commensurate\s+with\s+experience|you'?ll\s+love\s+it)\b/i;
+
+function foldPlain(text) {
+  return String(text ?? '')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'D')
+    .replace(/[’‘]/g, "'")
+    .toLowerCase();
+}
+
+export function normalizeFirmLimits(profile) {
+  const raw = profile?.search?.firmLimits;
+  const country = Boolean(raw?.country);
+  return {
+    salary: Boolean(raw?.salary),
+    country,
+    countries: country ? resolveProfileCountries(profile) : [],
+    seniority: Boolean(raw?.seniority),
+    workType: typeof raw?.workType === 'boolean'
+      ? raw.workType
+      : (Array.isArray(profile?.search?.workTypes) && profile.search.workTypes.length > 0),
+    workTypeExplicit: typeof raw?.workType === 'boolean',
+    postedWithin: Boolean(raw?.postedWithin),
+    anyExplicit: Boolean(raw && typeof raw === 'object' && Object.keys(raw).some((k) => FIRM_LIMIT_KEYS.includes(k))),
+  };
+}
+
+function parseNumericToken(numStr, multStr) {
+  let num;
+  if (/^\d{1,3}(?:\.\d{3})+$/.test(numStr)) {
+    num = Number(numStr.replace(/\./g, ''));
+  } else if (/^\d{1,3}(?:,\d{3})+$/.test(numStr)) {
+    num = Number(numStr.replace(/,/g, ''));
+  } else if (/^\d+,\d{1,2}$/.test(numStr)) {
+    num = Number.parseFloat(numStr.replace(',', '.'));
+  } else if (/^\d+\.\d{1,2}$/.test(numStr)) {
+    num = Number.parseFloat(numStr);
+  } else {
+    num = Number.parseFloat(numStr.replace(/,/g, ''));
+  }
+  if (!Number.isFinite(num) || num <= 0) return null;
+
+  const mult = multStr ? foldPlain(multStr).trim() : '';
+  let factor = 1;
+  if (mult === 'k') factor = 1000;
+  else if (mult === 'm' || mult === 'trieu' || mult === 'tr') factor = 1_000_000;
+  else if (mult === 'ty') factor = 1_000_000_000;
+  return { rawVal: num, value: num * factor, factor, mult };
+}
+
+function detectBasis(plainLine) {
+  const hasGross = /\bgross\b|\btruoc\s+thue\b|\bchua\s+tru\s+thue\b/.test(plainLine);
+  const hasNet = /(?<![.\w/])net\b(?!\s*(?:core|framework|developer|engineer|stack|work|\d))|\bsau\s+thue\b|\bthuc\s+nhan\b|\bthuc\s+linh\b/.test(plainLine);
+  if (hasGross && hasNet) return { basis: null, basisConflict: true };
+  if (hasGross) return { basis: 'gross', basisConflict: false };
+  if (hasNet) return { basis: 'net', basisConflict: false };
+  return { basis: null, basisConflict: false };
+}
+
+function detectPeriod(plainLine) {
+  if (/(?:\/|\bper\s+|\ba\s+|\bmoi\s+|\bhang\s+|\b1\s+)(?:mo|month|mth|thang)\b|\bmonthly\b/.test(plainLine)) {
+    return 'month';
+  }
+  if (/(?:\/|\bper\s+|\ba\s+|\bmoi\s+|\bhang\s+)(?:yr|year|y|nam)\b|\b(?:yearly|annual|annually|per\s+annum)\b|\bp\.?a\.?\b/.test(plainLine)) {
+    return 'year';
+  }
+  if (/(?:\/|\bper\s+|\ba\s+)(?:hr|hour|h|gio)\b|\bhourly\b/.test(plainLine)) {
+    return 'hour';
+  }
+  return null;
+}
+
+function detectCurrency(rawLine, plainLine, locationCountry) {
+  // Check non-USD currencies before bare '$'
+  if (/\bsgd\b|s\$|sg\$/i.test(rawLine)) return { currency: 'SGD', ambiguousReason: null };
+  if (/\baud\b|a\$|au\$/i.test(rawLine)) return { currency: 'AUD', ambiguousReason: null };
+  if (/\bcad\b|c\$|ca\$/i.test(rawLine)) return { currency: 'CAD', ambiguousReason: null };
+  if (/\bhkd\b|hk\$/i.test(rawLine)) return { currency: 'HKD', ambiguousReason: null };
+  if (/\bnzd\b|nz\$/i.test(rawLine)) return { currency: 'NZD', ambiguousReason: null };
+  if (/\beur\b|€/i.test(rawLine)) return { currency: 'EUR', ambiguousReason: null };
+  if (/\bgbp\b|£/i.test(rawLine)) return { currency: 'GBP', ambiguousReason: null };
+  if (/\bjpy\b|¥/i.test(rawLine)) return { currency: 'JPY', ambiguousReason: null };
+  if (/\bkrw\b|₩/i.test(rawLine)) return { currency: 'KRW', ambiguousReason: null };
+
+  const hasUsdExplicit = /us\$|\busd\b/i.test(rawLine);
+  const hasVndCue = /\b(?:vnd|dong|trieu)\b|₫|\d\s*tr\b|\d\s*ty\b|\d\s*d(?:\s|\/|$)/i.test(plainLine)
+    || /vnđ|đồng|\d\s*đ(?:\s|\/|$)/i.test(rawLine)
+    || (/\d\s*m\b/i.test(plainLine) && (/\b(?:luong|thu\s+nhap|thang|trieu)\b/.test(plainLine) || locationCountry === 'VN'));
+
+  // Strip prefixed '$' so we can detect bare '$' accurately
+  const strippedPrefixedDollars = rawLine.replace(/(?:us|sg|au|ca|hk|nz|[sachn])\$/gi, ' ');
+  const hasBareDollar = /\$/.test(strippedPrefixedDollars);
+
+  if (hasUsdExplicit && hasVndCue) return { currency: null, ambiguousReason: 'Salary line mixes USD and VND; verify currency.' };
+  if (hasVndCue && hasBareDollar) return { currency: null, ambiguousReason: 'Salary line mixes dollar and VND cues; verify currency.' };
+
+  if (hasUsdExplicit) return { currency: 'USD', ambiguousReason: null };
+  if (hasVndCue) return { currency: 'VND', ambiguousReason: null };
+  if (hasBareDollar) {
+    if (locationCountry && AMBIGUOUS_DOLLAR_COUNTRIES.has(locationCountry)) {
+      return {
+        currency: null,
+        ambiguousReason: `Bare "$" in a ${countryName(locationCountry)} job could mean local dollars or USD; verify the currency.`,
+      };
+    }
+    return { currency: 'USD', ambiguousReason: null };
+  }
+
+  return { currency: null, ambiguousReason: null };
+}
+
+function parseSalaryLine(rawLine, { locationCountry = null, isSalaryField = false } = {}) {
+  const plain = foldPlain(cleanText(rawLine));
+  if (!plain) return null;
+
+  const hasExplicitLabel = EXPLICIT_SALARY_LABEL_RE.test(plain);
+  if (METRIC_NOISE_RE.test(plain) && !hasExplicitLabel) return null;
+
+  const period = detectPeriod(plain);
+  const { currency, ambiguousReason } = detectCurrency(rawLine, plain, locationCountry);
+  const hasCue = isSalaryField || hasExplicitLabel || SALARY_CUE_RE.test(plain) || Boolean(currency && period);
+  if (!hasCue) return null;
+
+  const isNegotiable = NEGOTIABLE_RE.test(plain);
+  const { basis, basisConflict } = detectBasis(plain);
+
+  // Strip period words/ordinals like "13th month" or "12 months" so they aren't parsed as amounts
+  const numSource = plain
+    .replace(/\b\d+(?:st|nd|rd|th)\b/g, ' ')
+    .replace(/\b(?:12|13|14)\s*months?\b/g, ' ')
+    .replace(/\b\d+\s*\+?\s*(?:years?|yrs?|nam)\s*(?:of\s+)?(?:experience|exp|kinh\s+nghiem)\b/g, ' ');
+
+  const NUM_RE = /(\d{1,3}(?:[.,]\d{3})+|\d+(?:[.,]\d{1,2})?)\s*(trieu|tr|ty|k|m)?\b/g;
+
+  // Try range first: [from/tu] NUM1 [-|to|den|toi|~] NUM2
+  const RANGE_RE = new RegExp(
+    `(?:\\b(?:from|tu)\\s+)?(?:[a-z]{0,2}\\$|€|£|¥|₩)?\\s*(${NUM_RE.source})\\s*(?:-|–|—|~|\\bto\\b|\\bden\\b|\\btoi\\b)\\s*(?:[a-z]{0,2}\\$|€|£|¥|₩)?\\s*(${NUM_RE.source})`,
+    'i',
+  );
+  const rangeMatch = RANGE_RE.exec(numSource);
+  if (rangeMatch) {
+    if (ambiguousReason) {
+      return { status: 'ambiguous', min: null, max: null, currency: null, period, basis, qualifier: null, assumptions: [], uncertainty: ambiguousReason };
+    }
+    if (!currency) return null;
+    if (basisConflict) {
+      return { status: 'ambiguous', min: null, max: null, currency, period, basis: null, qualifier: null, assumptions: [], uncertainty: 'Salary line mentions both gross and net; verify tax basis.' };
+    }
+    let left = parseNumericToken(rangeMatch[2], rangeMatch[3]);
+    const right = parseNumericToken(rangeMatch[5], rangeMatch[6]);
+    if (!left || !right) return null;
+    if (!left.mult && right.factor > 1 && left.rawVal < 1000) {
+      left = { ...left, value: left.rawVal * right.factor, factor: right.factor, mult: right.mult };
+    }
+    if (left.value > right.value) {
+      return { status: 'ambiguous', min: null, max: null, currency, period, basis, qualifier: null, assumptions: [], uncertainty: 'Salary range has minimum higher than maximum.' };
+    }
+    const assumptions = [];
+    if (isNegotiable) assumptions.push('Salary ad also notes negotiable.');
+    return {
+      status: 'parsed',
+      min: left.value,
+      max: right.value,
+      currency,
+      period,
+      basis,
+      qualifier: 'range',
+      assumptions,
+      uncertainty: null,
+    };
+  }
+
+  // Try up-to: (up to | upto | len den | len toi | toi da | max | den | toi) NUM
+  const UP_TO_RE = new RegExp(
+    `\\b(?:up\\s+to|upto|len\\s+den|len\\s+toi|toi\\s+da|max|den|toi)\\s+(?:[a-z]{0,2}\\$|€|£|¥|₩)?\\s*(${NUM_RE.source})`,
+    'i',
+  );
+  const upToMatch = UP_TO_RE.exec(numSource);
+  if (upToMatch) {
+    if (ambiguousReason) {
+      return { status: 'ambiguous', min: null, max: null, currency: null, period, basis, qualifier: null, assumptions: [], uncertainty: ambiguousReason };
+    }
+    if (!currency) return null;
+    if (basisConflict) {
+      return { status: 'ambiguous', min: null, max: null, currency, period, basis: null, qualifier: null, assumptions: [], uncertainty: 'Salary line mentions both gross and net; verify tax basis.' };
+    }
+    const parsed = parseNumericToken(upToMatch[2], upToMatch[3]);
+    if (!parsed) return null;
+    const assumptions = [];
+    if (isNegotiable) assumptions.push('Salary ad also notes negotiable.');
+    return {
+      status: 'parsed',
+      min: null,
+      max: parsed.value,
+      currency,
+      period,
+      basis,
+      qualifier: 'up-to',
+      assumptions,
+      uncertainty: null,
+    };
+  }
+
+  // Try from / minimum: (from | minimum | min | at least | tu | tren | toi thieu) NUM OR NUM (+ | tro len | or more | and up)
+  const FROM_PREFIX_RE = new RegExp(
+    `\\b(?:from|minimum|min|at\\s+least|tu|tren|toi\\s+thieu)\\s+(?:[a-z]{0,2}\\$|€|£|¥|₩)?\\s*(${NUM_RE.source})`,
+    'i',
+  );
+  const FROM_SUFFIX_RE = new RegExp(
+    `(?:[a-z]{0,2}\\$|€|£|¥|₩)?\\s*(${NUM_RE.source})\\s*(?:\\+|\\b(?:tro\\s+len|or\\s+more|and\\s+up)\\b)`,
+    'i',
+  );
+  const fromMatch = FROM_PREFIX_RE.exec(numSource) ?? FROM_SUFFIX_RE.exec(numSource);
+  if (fromMatch) {
+    if (ambiguousReason) {
+      return { status: 'ambiguous', min: null, max: null, currency: null, period, basis, qualifier: null, assumptions: [], uncertainty: ambiguousReason };
+    }
+    if (!currency) return null;
+    if (basisConflict) {
+      return { status: 'ambiguous', min: null, max: null, currency, period, basis: null, qualifier: null, assumptions: [], uncertainty: 'Salary line mentions both gross and net; verify tax basis.' };
+    }
+    const parsed = parseNumericToken(fromMatch[2], fromMatch[3]);
+    if (!parsed) return null;
+    const assumptions = [];
+    if (isNegotiable) assumptions.push('Salary ad also notes negotiable.');
+    return {
+      status: 'parsed',
+      min: parsed.value,
+      max: null,
+      currency,
+      period,
+      basis,
+      qualifier: 'from',
+      assumptions,
+      uncertainty: null,
+    };
+  }
+
+  // Single exact numeric figure tied to currency/multiplier
+  const SINGLE_RE = new RegExp(
+    `(?:(?:us|sg|au|ca|hk|nz|[sachn])?\\$|€|£|¥|₩)\\s*(${NUM_RE.source})|(${NUM_RE.source})(?=\\s*(?:trieu|tr|ty|vnd|dong|usd|sgd|aud|cad|hkd|nzd|eur|gbp|jpy|krw|d\\b|\\/|gross|net|\\b(?:tro\\s+len)?\\b))`,
+    'gi',
+  );
+  const matches = [];
+  for (const m of numSource.matchAll(SINGLE_RE)) {
+    const numStr = m[2] ?? m[5];
+    const multStr = m[3] ?? m[6];
+    const parsed = parseNumericToken(numStr, multStr);
+    if (parsed) matches.push(parsed);
+  }
+  if (matches.length > 0) {
+    if (ambiguousReason) {
+      return { status: 'ambiguous', min: null, max: null, currency: null, period, basis, qualifier: null, assumptions: [], uncertainty: ambiguousReason };
+    }
+    if (!currency) return null;
+    if (basisConflict) {
+      return { status: 'ambiguous', min: null, max: null, currency, period, basis: null, qualifier: null, assumptions: [], uncertainty: 'Salary line mentions both gross and net; verify tax basis.' };
+    }
+    if (matches.length > 1 && new Set(matches.map((m) => m.value)).size > 1) {
+      return { status: 'ambiguous', min: null, max: null, currency, period, basis, qualifier: null, assumptions: [], uncertainty: 'Multiple salary numbers appear on the same line; verify which applies.' };
+    }
+    const assumptions = [];
+    if (isNegotiable) assumptions.push('Salary ad also notes negotiable.');
+    return {
+      status: 'parsed',
+      min: matches[0].value,
+      max: matches[0].value,
+      currency,
+      period,
+      basis,
+      qualifier: 'exact',
+      assumptions,
+      uncertainty: null,
+    };
+  }
+
+  if (ambiguousReason) {
+    return { status: 'ambiguous', min: null, max: null, currency: null, period, basis, qualifier: null, assumptions: [], uncertainty: ambiguousReason };
+  }
+
+  if (isNegotiable) {
+    return { status: 'negotiable', min: null, max: null, currency: null, period: null, basis, qualifier: null, assumptions: [], uncertainty: null };
+  }
+
+  return null;
+}
+
+export function parseSalaryText(text, { locationCountry = null, isSalaryField = false } = {}) {
+  const empty = { status: 'none', min: null, max: null, currency: null, period: null, basis: null, qualifier: null, assumptions: [], uncertainty: null };
+  if (typeof text !== 'string' || !text.trim()) return empty;
+
+  const lines = isSalaryField ? [cleanText(text)] : text.split(/\r?\n|(?<=[.!?;])\s+/);
+  const parsedCandidates = [];
+  let sawNegotiable = false;
+  let ambiguousCandidate = null;
+
+  for (const line of lines) {
+    const result = parseSalaryLine(line, { locationCountry, isSalaryField });
+    if (!result) continue;
+    if (result.status === 'ambiguous') {
+      ambiguousCandidate = result;
+      break;
+    }
+    if (result.status === 'negotiable') {
+      sawNegotiable = true;
+      continue;
+    }
+    if (result.status === 'parsed') {
+      parsedCandidates.push(result);
+    }
+  }
+
+  if (ambiguousCandidate) return ambiguousCandidate;
+
+  if (parsedCandidates.length > 0) {
+    const dedup = new Map();
+    for (const item of parsedCandidates) {
+      const key = `${item.currency}|${item.period}|${item.basis}|${item.min}|${item.max}|${item.qualifier}`;
+      if (!dedup.has(key)) dedup.set(key, item);
+    }
+    if (dedup.size > 1) {
+      return {
+        status: 'ambiguous',
+        min: null,
+        max: null,
+        currency: null,
+        period: null,
+        basis: null,
+        qualifier: null,
+        assumptions: [],
+        uncertainty: 'Job description lists multiple conflicting salary figures; verify which one applies.',
+      };
+    }
+    return [...dedup.values()][0];
+  }
+
+  if (sawNegotiable) {
+    return { status: 'negotiable', min: null, max: null, currency: null, period: null, basis: null, qualifier: null, assumptions: [], uncertainty: null };
+  }
+
+  return empty;
+}
+
+function formatMoney(amount, currency, period) {
+  const num = Number.isInteger(amount) ? amount.toLocaleString('en-US') : Number(amount.toFixed(2)).toLocaleString('en-US');
+  return `${num} ${currency}/${period}`;
+}
+
+export function evaluateSalaryLimit({ job, profile, description = null }) {
+  const minReq = profile?.search?.minSalary;
+  if (!minReq) {
+    return { dimension: 'salary', firm: false, status: 'not-set', requested: null, observed: null, assumptions: [], reason: null };
+  }
+
+  const locationCountry = locationCountries(job?.location)[0] ?? null;
+  let parsed = parseSalaryText(job?.salary, { locationCountry, isSalaryField: true });
+  if (parsed.status === 'none' || parsed.status === 'negotiable') {
+    const fromDesc = parseSalaryText(description, { locationCountry, isSalaryField: false });
+    if (fromDesc.status === 'parsed' || fromDesc.status === 'ambiguous' || (parsed.status === 'none' && fromDesc.status === 'negotiable')) {
+      parsed = fromDesc;
+    }
+  }
+
+  const reqLabel = `${formatMoney(minReq.amount, minReq.currency, minReq.period)}${minReq.basis ? ` (${minReq.basis})` : ''}`;
+
+  if (parsed.status === 'none') {
+    return {
+      dimension: 'salary',
+      firm: true,
+      status: 'unknown',
+      requested: minReq,
+      observed: null,
+      assumptions: [],
+      reason: `Job does not list a salary to verify your firm minimum (${reqLabel}).`,
+    };
+  }
+  if (parsed.status === 'negotiable') {
+    return {
+      dimension: 'salary',
+      firm: true,
+      status: 'unknown',
+      requested: minReq,
+      observed: parsed,
+      assumptions: [],
+      reason: `Job lists salary as negotiable/competitive rather than a number to verify your firm minimum (${reqLabel}).`,
+    };
+  }
+  if (parsed.status === 'ambiguous') {
+    return {
+      dimension: 'salary',
+      firm: true,
+      status: 'unknown',
+      requested: minReq,
+      observed: parsed,
+      assumptions: [],
+      reason: parsed.uncertainty ?? `Job salary could not be parsed unambiguously for your firm minimum (${reqLabel}).`,
+    };
+  }
+
+  const assumptions = [...(parsed.assumptions ?? [])];
+
+  if (parsed.currency !== minReq.currency) {
+    return {
+      dimension: 'salary',
+      firm: true,
+      status: 'unknown',
+      requested: minReq,
+      observed: parsed,
+      assumptions,
+      reason: `Job lists salary in ${parsed.currency} while your firm minimum is in ${minReq.currency}; cv-apply never converts currencies silently.`,
+    };
+  }
+
+  if (minReq.basis === 'gross' || minReq.basis === 'net') {
+    if (parsed.basis && parsed.basis !== minReq.basis) {
+      return {
+        dimension: 'salary',
+        firm: true,
+        status: 'unknown',
+        requested: minReq,
+        observed: parsed,
+        assumptions,
+        reason: `Job lists ${parsed.basis} salary while your firm minimum is ${minReq.basis}; cv-apply never converts gross and net silently.`,
+      };
+    }
+    if (!parsed.basis) {
+      return {
+        dimension: 'salary',
+        firm: true,
+        status: 'unknown',
+        requested: minReq,
+        observed: parsed,
+        assumptions,
+        reason: `Job salary does not state gross or net while your firm minimum requires ${minReq.basis}.`,
+      };
+    }
+  } else if (parsed.basis) {
+    assumptions.push(`Profile minimum does not specify gross or net; compared directly against stated ${parsed.basis} salary.`);
+  }
+
+  if (!parsed.period) {
+    return {
+      dimension: 'salary',
+      firm: true,
+      status: 'unknown',
+      requested: minReq,
+      observed: parsed,
+      assumptions,
+      reason: 'Job salary does not state whether it is per month, year, or hour.',
+    };
+  }
+
+  let factor = 1;
+  if (parsed.period !== minReq.period) {
+    if (parsed.period === 'year' && minReq.period === 'month') {
+      factor = 1 / 12;
+      assumptions.push('Converted yearly salary to monthly using 12 months/year (no 13th-month bonus assumed).');
+    } else if (parsed.period === 'month' && minReq.period === 'year') {
+      factor = 12;
+      assumptions.push('Converted monthly salary to yearly using 12 months/year (no 13th-month bonus assumed).');
+    } else {
+      return {
+        dimension: 'salary',
+        firm: true,
+        status: 'unknown',
+        requested: minReq,
+        observed: parsed,
+        assumptions,
+        reason: `Cannot compare ${parsed.period}ly pay against a ${minReq.period}ly minimum without assuming working hours.`,
+      };
+    }
+  }
+
+  const low = parsed.min !== null ? parsed.min * factor : null;
+  const high = parsed.max !== null ? parsed.max * factor : null;
+
+  if (low !== null && low >= minReq.amount) {
+    return { dimension: 'salary', firm: true, status: 'pass', requested: minReq, observed: parsed, assumptions, reason: null };
+  }
+  if (high !== null && high < minReq.amount) {
+    return {
+      dimension: 'salary',
+      firm: true,
+      status: 'fail',
+      requested: minReq,
+      observed: parsed,
+      assumptions,
+      reason: `Job pays at most ${formatMoney(high, minReq.currency, minReq.period)}, below your firm minimum of ${reqLabel}.`,
+    };
+  }
+
+  return {
+    dimension: 'salary',
+    firm: true,
+    status: 'unknown',
+    requested: minReq,
+    observed: parsed,
+    assumptions,
+    reason: `Job salary range or cap may fall below your firm minimum (${reqLabel}) and needs review.`,
+  };
+}
+
+const VALID_SENIORITY = new Set(['internship', 'entry', 'associate', 'mid-senior', 'director', 'executive']);
+
+function matchSeniorityTokens(plainText) {
+  const levels = new Set();
+  if (/\b(?:cto|ceo|coo|cfo|cio|ciso|cpo|chief\s+\w+\s+officer|vp|vice\s+president|svp|evp)\b/.test(plainText)) {
+    levels.add('executive');
+  }
+  if (/\b(?:director|head\s+of|giam\s+doc|truong\s+phong)\b/.test(plainText)) {
+    levels.add('director');
+  }
+  if (/\b(?:intern|internship|co-op|thuc\s+tap(?:\s+sinh)?)\b/.test(plainText)) {
+    levels.add('internship');
+  }
+  if (/\b(?:junior|jr\.?|fresher|entry[\s-]level|new\s+grad|graduate|moi\s+ra\s+truong)\b/.test(plainText)) {
+    levels.add('entry');
+  }
+  if (/\bassociate\b/.test(plainText)) {
+    levels.add('associate');
+  }
+  if (/\b(?:senior|sr\.?|mid[\s-]senior|mid[\s-]level|middle|staff|principal|lead|tech\s+lead|team\s+lead|architect|truong\s+nhom)\b/.test(plainText)) {
+    levels.add('mid-senior');
+  }
+  return [...levels];
+}
+
+export function extractJobSeniority({ job, description = null }) {
+  if (typeof job?.seniority === 'string' && VALID_SENIORITY.has(job.seniority)) {
+    return [job.seniority];
+  }
+  const titlePlain = foldPlain(cleanText(job?.title ?? ''));
+  const fromTitle = titlePlain ? matchSeniorityTokens(titlePlain) : [];
+  if (fromTitle.length > 0) return fromTitle;
+
+  if (typeof description === 'string' && description.trim()) {
+    const found = new Set();
+    for (const rawLine of description.split(/\r?\n/)) {
+      const plain = foldPlain(cleanText(rawLine));
+      if (!plain) continue;
+      if (/^(?:seniority(?:\s+level)?|level|cap\s+bac|vi\s+tri|trinh\s+do)\s*[:\-–]/i.test(plain)) {
+        for (const lvl of matchSeniorityTokens(plain)) found.add(lvl);
+      }
+    }
+    if (found.size > 0) return [...found];
+  }
+  return [];
+}
+
+export function evaluateSeniorityLimit({ job, profile, description = null }) {
+  const wanted = Array.isArray(profile?.search?.seniority) ? profile.search.seniority : [];
+  const observed = extractJobSeniority({ job, description });
+  const wantedLabels = wanted.map((s) => SENIORITY_LABELS[s] ?? s).join(' or ');
+
+  if (observed.length === 0) {
+    return {
+      dimension: 'seniority',
+      firm: true,
+      status: 'unknown',
+      requested: wanted,
+      observed: [],
+      assumptions: [],
+      reason: `Could not determine seniority from the job title or description for your firm seniority limit (${wantedLabels}).`,
+    };
+  }
+
+  const inWanted = observed.filter((lvl) => wanted.includes(lvl));
+  if (inWanted.length === observed.length) {
+    return { dimension: 'seniority', firm: true, status: 'pass', requested: wanted, observed, assumptions: [], reason: null };
+  }
+  const obsLabels = observed.map((s) => SENIORITY_LABELS[s] ?? s).join(' / ');
+  if (inWanted.length === 0) {
+    return {
+      dimension: 'seniority',
+      firm: true,
+      status: 'fail',
+      requested: wanted,
+      observed,
+      assumptions: [],
+      reason: `Job seniority is ${obsLabels}, which does not match your firm seniority limit (${wantedLabels}).`,
+    };
+  }
+  return {
+    dimension: 'seniority',
+    firm: true,
+    status: 'unknown',
+    requested: wanted,
+    observed,
+    assumptions: [],
+    reason: `Job lists mixed seniority (${obsLabels}) that only partly overlaps your firm seniority limit (${wantedLabels}).`,
+  };
+}
+
+export function evaluatePostedWithinLimit({ job, profile, now = new Date().toISOString(), timeZone = 'UTC' }) {
+  const postedWithin = profile?.search?.postedWithin ?? 'week';
+  const maxDays = POSTED_WITHIN_DAYS[postedWithin] ?? 7;
+  const rawPosted = typeof job?.postedAt === 'string' ? job.postedAt.trim() : '';
+
+  if (!rawPosted) {
+    return {
+      dimension: 'postedWithin',
+      firm: true,
+      status: 'unknown',
+      requested: postedWithin,
+      observed: null,
+      assumptions: [],
+      reason: `Job has no posting date to check against your firm ${postedWithin} limit (${maxDays} days).`,
+    };
+  }
+
+  if (/^\d{4}-\d{2}-\d{2}$/.test(rawPosted)) {
+    const todayDate = localDateOf(now, timeZone || 'UTC');
+    const diffDays = Math.round((Date.parse(`${todayDate}T00:00:00Z`) - Date.parse(`${rawPosted}T00:00:00Z`)) / DAY_MS);
+    if (diffDays >= -1 && diffDays <= maxDays) {
+      return { dimension: 'postedWithin', firm: true, status: 'pass', requested: postedWithin, observed: rawPosted, assumptions: [], reason: null };
+    }
+    if (diffDays > maxDays) {
+      return {
+        dimension: 'postedWithin',
+        firm: true,
+        status: 'fail',
+        requested: postedWithin,
+        observed: rawPosted,
+        assumptions: [],
+        reason: `Job was posted on ${rawPosted} (${diffDays} days ago), older than your firm ${postedWithin} limit (${maxDays} days).`,
+      };
+    }
+    return {
+      dimension: 'postedWithin',
+      firm: true,
+      status: 'unknown',
+      requested: postedWithin,
+      observed: rawPosted,
+      assumptions: [],
+      reason: `Job posting date (${rawPosted}) could not be verified against your firm ${postedWithin} limit.`,
+    };
+  }
+
+  const nowMs = Date.parse(now);
+  const postedMs = Date.parse(rawPosted);
+  if (Number.isNaN(nowMs) || Number.isNaN(postedMs)) {
+    return {
+      dimension: 'postedWithin',
+      firm: true,
+      status: 'unknown',
+      requested: postedWithin,
+      observed: rawPosted,
+      assumptions: [],
+      reason: `Job posting date ("${rawPosted}") could not be parsed for your firm ${postedWithin} limit.`,
+    };
+  }
+
+  const diffDays = (nowMs - postedMs) / DAY_MS;
+  if (diffDays >= -1 && diffDays <= maxDays) {
+    return { dimension: 'postedWithin', firm: true, status: 'pass', requested: postedWithin, observed: rawPosted, assumptions: [], reason: null };
+  }
+  if (diffDays > maxDays) {
+    return {
+      dimension: 'postedWithin',
+      firm: true,
+      status: 'fail',
+      requested: postedWithin,
+      observed: rawPosted,
+      assumptions: [],
+      reason: `Job was posted ${Math.floor(diffDays)} days ago, older than your firm ${postedWithin} limit (${maxDays} days).`,
+    };
+  }
+  return {
+    dimension: 'postedWithin',
+    firm: true,
+    status: 'unknown',
+    requested: postedWithin,
+    observed: rawPosted,
+    assumptions: [],
+    reason: `Job posting date (${rawPosted}) could not be verified against your firm ${postedWithin} limit.`,
+  };
+}
+
+function evaluateWorkTypeLimit(job, profile, limits) {
+  const wanted = Array.isArray(profile?.search?.workTypes) ? profile.search.workTypes : [];
+  if (job?.workTypeConflict === true) {
+    return {
+      dimension: 'workType',
+      firm: true,
+      conflict: true,
+      status: 'fail',
+      requested: wanted,
+      observed: job.workType ?? null,
+      assumptions: [],
+      reason: `Conflicting work type evidence was seen for ${job.id} (workTypeConflict); review and resolve the job's work type before applying.`,
+    };
+  }
+  if (!limits.workType) {
+    return {
+      dimension: 'workType',
+      firm: false,
+      conflict: false,
+      status: 'not-set',
+      requested: wanted,
+      observed: job?.workType ?? null,
+      assumptions: [],
+      reason: null,
+    };
+  }
+  const list = wanted.map((type) => WORK_TYPE_WORDS[type] ?? type).join(' or ');
+  if (job?.workType === null || job?.workType === undefined) {
+    return {
+      dimension: 'workType',
+      firm: true,
+      conflict: false,
+      status: 'unknown',
+      requested: wanted,
+      observed: null,
+      assumptions: [],
+      reason: `The search profile wants ${list} jobs and cv-apply cannot tell this job's work type; read the job's page or set the work type with the user before applying.`,
+    };
+  }
+  if (!wanted.includes(job.workType)) {
+    return {
+      dimension: 'workType',
+      firm: true,
+      conflict: false,
+      status: 'fail',
+      requested: wanted,
+      observed: job.workType,
+      assumptions: [],
+      reason: `The search profile wants ${list} jobs, but this job is ${WORK_TYPE_WORDS[job.workType] ?? job.workType}.`,
+    };
+  }
+  return {
+    dimension: 'workType',
+    firm: true,
+    conflict: false,
+    status: 'pass',
+    requested: wanted,
+    observed: job.workType,
+    assumptions: [],
+    reason: null,
+  };
+}
+
+export function evaluateFirmLimits({
+  job,
+  profile,
+  description = null,
+  now = new Date().toISOString(),
+  timeZone = 'UTC',
+  allowUnknownWorkType = false,
+  allowFirmLimits = false,
+}) {
+  const limits = normalizeFirmLimits(profile);
+
+  const salaryCheck = limits.salary
+    ? evaluateSalaryLimit({ job, profile, description })
+    : { dimension: 'salary', firm: false, status: 'not-set', requested: profile?.search?.minSalary ?? null, observed: null, assumptions: [], reason: null };
+
+  let countryCheck;
+  if (limits.country) {
+    const res = evaluateCountryEligibility({ location: job?.location, description, allowedCountries: limits.countries });
+    countryCheck = {
+      dimension: 'country',
+      firm: true,
+      status: res.status,
+      requested: limits.countries,
+      observed: res.observedCountries,
+      observedRegions: res.observedRegions,
+      restrictedCountries: res.restrictedCountries,
+      assumptions: res.assumptions,
+      reason: res.reason,
+    };
+  } else {
+    countryCheck = {
+      dimension: 'country',
+      firm: false,
+      status: 'not-set',
+      requested: resolveProfileCountries(profile),
+      observed: null,
+      assumptions: [],
+      reason: null,
+    };
+  }
+
+  const seniorityCheck = limits.seniority
+    ? evaluateSeniorityLimit({ job, profile, description })
+    : { dimension: 'seniority', firm: false, status: 'not-set', requested: profile?.search?.seniority ?? [], observed: null, assumptions: [], reason: null };
+
+  const postedWithinCheck = limits.postedWithin
+    ? evaluatePostedWithinLimit({ job, profile, now, timeZone })
+    : { dimension: 'postedWithin', firm: false, status: 'not-set', requested: profile?.search?.postedWithin ?? null, observed: null, assumptions: [], reason: null };
+
+  const workTypeCheck = evaluateWorkTypeLimit(job, profile, limits);
+
+  const checks = {
+    salary: salaryCheck,
+    country: countryCheck,
+    seniority: seniorityCheck,
+    workType: workTypeCheck,
+    postedWithin: postedWithinCheck,
+  };
+
+  const otherChecks = [salaryCheck, countryCheck, seniorityCheck, postedWithinCheck];
+  const allChecks = [salaryCheck, countryCheck, seniorityCheck, workTypeCheck, postedWithinCheck];
+
+  const failures = allChecks.filter((c) => c.firm && c.status === 'fail');
+  const unknowns = allChecks.filter((c) => c.firm && c.status === 'unknown');
+  const nonWorkTypeBlocking = otherChecks.filter((c) => c.firm && (c.status === 'fail' || c.status === 'unknown'));
+
+  const legacyUnknownWorkType = workTypeCheck.firm
+    && workTypeCheck.status === 'unknown'
+    && allowUnknownWorkType
+    && !limits.workTypeExplicit;
+  const workTypeBlocks = workTypeCheck.firm
+    && (workTypeCheck.status === 'fail' || (workTypeCheck.status === 'unknown' && !legacyUnknownWorkType));
+
+  const assumptions = [...new Set(allChecks.filter((c) => c.firm).flatMap((c) => c.assumptions ?? []))];
+
+  const conflictBlocked = job?.workTypeConflict === true;
+  const overridden = Boolean(allowFirmLimits && !conflictBlocked && (nonWorkTypeBlocking.length > 0 || workTypeBlocks));
+  const ok = !conflictBlocked && (allowFirmLimits ? true : (nonWorkTypeBlocking.length === 0 && !workTypeBlocks));
+
+  const warnings = [];
+  if (overridden) {
+    for (const item of nonWorkTypeBlocking) {
+      warnings.push(`Continuing past firm ${item.dimension} limit: ${item.reason}`);
+    }
+    if (workTypeBlocks) {
+      warnings.push(`Continuing past firm work type limit: ${workTypeCheck.reason}`);
+    }
+  }
+  if (legacyUnknownWorkType) {
+    const wanted = (profile?.search?.workTypes ?? []).map((type) => WORK_TYPE_WORDS[type] ?? type).join(' or ');
+    warnings.push(`The search profile wants ${wanted} jobs, and this job's work type is not saved; check the job page before applying.`);
+  }
+  for (const assumption of assumptions) {
+    warnings.push(`Assumption: ${assumption}`);
+  }
+
+  return {
+    active: allChecks.some((c) => c.firm),
+    limits,
+    checks,
+    failures,
+    unknowns,
+    nonWorkTypeBlocking,
+    hasFailure: failures.length > 0,
+    hasUnknown: unknowns.length > 0,
+    assumptions,
+    overridden,
+    ok,
+    warnings,
+  };
+}
+
+export function cardEligibleForFallback(card, profile, { blocklist = [], now = new Date().toISOString(), timeZone = 'UTC' } = {}) {
+  const companyNorm = foldForMatch(card?.company ?? '');
+  if (companyNorm && Array.isArray(blocklist)) {
+    for (const blocked of blocklist) {
+      const blockedNorm = foldForMatch(blocked);
+      if (blockedNorm && blockedNorm === companyNorm) return false;
+    }
+  }
+  const evaluation = evaluateFirmLimits({ job: card, profile, now, timeZone });
+  return !evaluation.hasFailure;
+}
