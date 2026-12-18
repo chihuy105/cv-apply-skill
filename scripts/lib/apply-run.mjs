@@ -2341,10 +2341,38 @@ function mayHaveGoneOut(home, attempt, inboxClaim, now = new Date().toISOString(
   return false;
 }
 
+function claimBelongsToJob(home, attempt, inboxClaim) {
+  const applicationId = typeof inboxClaim?.applicationId === 'string' ? inboxClaim.applicationId : '';
+  const attemptId = typeof inboxClaim?.attemptId === 'string' ? inboxClaim.attemptId.trim() : '';
+  if (!applicationId || !attemptId) return false;
+  try {
+    const plan = readPlanSafe(home, attempt.id);
+    const planApproval = plan && typeof plan === 'object' ? plan.inboxApproval : null;
+    if (!planApproval || typeof planApproval !== 'object' || planApproval.applicationId !== applicationId) {
+      return false;
+    }
+    const accountEmail = typeof planApproval.accountEmail === 'string' && planApproval.accountEmail
+      ? planApproval.accountEmail
+      : (typeof plan.accountEmail === 'string' && plan.accountEmail
+        ? plan.accountEmail
+        : readAppsSync(readDocument(home, 'applications')).accountEmail);
+    if (accountEmail) {
+      const verified = readVerifiedInboxApproval(home, accountEmail, attempt.id, { allowClaimed: true });
+      if (verified?.claimedAttemptId && verified.claimedAttemptId !== attemptId) {
+        return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function errorInboxAction(home, err, attempt, options) {
   const inboxClaim = options?.inboxClaim ?? null;
   if (!failedInboxAction(inboxClaim, SEND_FAILURE_REASONS.unexpected)) return undefined;
   if (mayHaveGoneOut(home, attempt, inboxClaim, options?.now)) return null;
+  if (!claimBelongsToJob(home, attempt, inboxClaim)) return undefined;
   let reason;
   if (typeof err.failureCode === 'string' && err.failureCode) {
     reason = sendFailureReason({ code: err.failureCode });
@@ -2363,6 +2391,7 @@ function withStopInboxAction(home, output, attempt, inboxClaim, now) {
   if (mayHaveGoneOut(home, attempt, inboxClaim, now)) {
     return { ...output, inboxAction: null };
   }
+  if (!claimBelongsToJob(home, attempt, inboxClaim)) return output;
   const reason = sendFailureReason({ kind: output.kind, issueCase: output.case ?? null, source: attempt.source });
   return {
     ...output,

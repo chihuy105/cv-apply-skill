@@ -2151,9 +2151,249 @@ test('sendApply errors carry failed inboxAction before click and null when an at
     assert.equal(res.status, 2);
     const stderr = JSON.parse(res.stderr.trim());
     assert.match(stderr.error, /--token/);
+    assert.equal(Object.hasOwn(stderr, 'inboxAction'), false);
+  }
+
+  {
+    const { home, jobId, connector } = setupGreenhouseHome(t);
+    const pushPlan = planInboxPush(home, { account: LIVE_ACCOUNT, jobIds: [jobId], prepare: true, now: NOW });
+    const pushed = connector.saveInboxJob(pushPlan.calls[0].args);
+    recordInboxPush(home, jobId, { account: LIVE_ACCOUNT, result: pushed, materialHash: pushPlan.calls[0].materialHash, now: NOW });
+    const approved = connector.approve(pushed.job.id);
+    const verified = verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(approved.id), now: NOW });
+    prepareApply(home, jobId, { inboxApproved: true, now: NOW, timeZone: TZ });
+    const claim = connector.consumeJobApproval(verified.consumeArgs);
+    recordInboxClaim(home, jobId, { account: LIVE_ACCOUNT, claim, now: NOW });
+
+    const res = runCli(
+      home,
+      ['apply', 'send', jobId, '--token', 'bad-token'],
+      JSON.stringify({
+        account: LIVE_ACCOUNT.account,
+        inboxClaim: { applicationId: approved.id, attemptId: claim.attemptId, revision: verified.consumeArgs.revision },
+      }),
+    );
+    assert.equal(res.status, 2);
+    const stderr = JSON.parse(res.stderr.trim());
+    assert.match(stderr.error, /--token/);
     assert.deepEqual(
       stderr.inboxAction,
-      failedInboxAction({ applicationId: 'app-cli-1', attemptId: 'att-cli-1' }, SEND_FAILURE_REASONS['check-not-passed']),
+      failedInboxAction({ applicationId: approved.id, attemptId: claim.attemptId }, SEND_FAILURE_REASONS['check-not-passed']),
+    );
+  }
+});
+
+test('sendApply omits inboxAction when inboxClaim does not belong to the job, while keeping inboxAction null when an attempt may have gone out', async (t) => {
+  {
+    const { home, jobId, form, connector } = setupGreenhouseHome(t);
+    const pushPlan = planInboxPush(home, { account: LIVE_ACCOUNT, jobIds: [jobId], prepare: true, now: NOW });
+    const pushed = connector.saveInboxJob(pushPlan.calls[0].args);
+    recordInboxPush(home, jobId, { account: LIVE_ACCOUNT, result: pushed, materialHash: pushPlan.calls[0].materialHash, now: NOW });
+    const approved = connector.approve(pushed.job.id);
+    const verified = verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(approved.id), now: NOW });
+
+    const plan = prepareApply(home, jobId, { inboxApproved: true, now: NOW, timeZone: TZ });
+    const browserFactory = createSimpleFormBrowser(home, plan, form);
+    const fillRes = await fillApply(home, jobId, { browserFactory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+    const claimB = connector.consumeJobApproval(verified.consumeArgs);
+    recordInboxClaim(home, jobId, { account: LIVE_ACCOUNT, claim: claimB, now: NOW });
+
+    const claimA = { applicationId: 'app-other-A', attemptId: 'att-other-A', revision: 'rev-other-A' };
+    assert.throws(
+      () => sendApply(home, jobId, {
+        browserFactory,
+        token: fillRes.sendToken,
+        account: LIVE_ACCOUNT,
+        inboxClaim: claimA,
+        now: NOW,
+        timeZone: TZ,
+        limits: FAST_LIMITS,
+      }),
+      (err) => {
+        assert.equal(err instanceof UserError, true);
+        assert.match(err.message, /requires a matching inboxClaim/);
+        assert.equal(Object.hasOwn(err, 'inboxAction'), false);
+        return true;
+      },
+    );
+  }
+
+  {
+    const { home, jobId, form, connector } = setupGreenhouseHome(t);
+    const pushPlan = planInboxPush(home, { account: LIVE_ACCOUNT, jobIds: [jobId], prepare: true, now: NOW });
+    const pushed = connector.saveInboxJob(pushPlan.calls[0].args);
+    recordInboxPush(home, jobId, { account: LIVE_ACCOUNT, result: pushed, materialHash: pushPlan.calls[0].materialHash, now: NOW });
+    const approved = connector.approve(pushed.job.id);
+    const verified = verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(approved.id), now: NOW });
+
+    const plan = prepareApply(home, jobId, { inboxApproved: true, now: NOW, timeZone: TZ });
+    const browserFactory = createSimpleFormBrowser(home, plan, form);
+    const fillRes = await fillApply(home, jobId, { browserFactory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+    const claimB = connector.consumeJobApproval(verified.consumeArgs);
+    recordInboxClaim(home, jobId, { account: LIVE_ACCOUNT, claim: claimB, now: NOW });
+
+    assert.throws(
+      () => sendApply(home, jobId, {
+        browserFactory,
+        token: fillRes.sendToken,
+        account: LIVE_ACCOUNT,
+        inboxClaim: { applicationId: approved.id, attemptId: 'att-wrong', revision: verified.consumeArgs.revision },
+        now: NOW,
+        timeZone: TZ,
+        limits: FAST_LIMITS,
+      }),
+      (err) => {
+        assert.equal(err instanceof UserError, true);
+        assert.match(err.message, /requires a matching inboxClaim/);
+        assert.equal(Object.hasOwn(err, 'inboxAction'), false);
+        return true;
+      },
+    );
+  }
+
+  {
+    const { home, jobId, form, connector } = setupGreenhouseHome(t);
+    updateDocument(home, 'config', (c) => enableInboxRemoteSend(c, true, NOW));
+    const pushPlan = planInboxPush(home, { account: LIVE_ACCOUNT, jobIds: [jobId], prepare: true, now: NOW });
+    const pushed = connector.saveInboxJob(pushPlan.calls[0].args);
+    recordInboxPush(home, jobId, { account: LIVE_ACCOUNT, result: pushed, materialHash: pushPlan.calls[0].materialHash, now: NOW });
+    const approved = connector.approve(pushed.job.id);
+    const verified = verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(approved.id), now: NOW });
+
+    const plan = prepareApply(home, jobId, { inboxRemote: true, now: NOW, timeZone: TZ });
+    const browserFactory = createSimpleFormBrowser(home, plan, form);
+    const fillRes = await fillApply(home, jobId, { browserFactory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+    const claimB = connector.consumeJobApproval(verified.consumeArgs);
+    recordInboxClaim(home, jobId, { account: LIVE_ACCOUNT, claim: claimB, now: NOW });
+
+    const out = sendApply(home, jobId, {
+      browserFactory,
+      token: fillRes.sendToken,
+      account: LIVE_ACCOUNT,
+      autoReview: { verdict: 'failed', screenSha256: fillRes.screenSha256, screenshots: 1, notes: 'bad' },
+      inboxClaim: { applicationId: 'app-other-A', attemptId: 'att-other-A', revision: 'rev-other-A' },
+      now: NOW,
+      timeZone: TZ,
+      limits: FAST_LIMITS,
+    });
+    assert.equal(out.outcome, 'stopped');
+    assert.equal(Object.hasOwn(out, 'inboxAction'), false);
+  }
+
+  {
+    const { home, jobId, form, connector } = setupGreenhouseHome(t);
+    const pushPlan = planInboxPush(home, { account: LIVE_ACCOUNT, jobIds: [jobId], prepare: true, now: NOW });
+    const pushed = connector.saveInboxJob(pushPlan.calls[0].args);
+    recordInboxPush(home, jobId, { account: LIVE_ACCOUNT, result: pushed, materialHash: pushPlan.calls[0].materialHash, now: NOW });
+    const approved = connector.approve(pushed.job.id);
+    const verified = verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(approved.id), now: NOW });
+
+    const plan = prepareApply(home, jobId, { inboxApproved: true, now: NOW, timeZone: TZ });
+    const browserFactory = createSimpleFormBrowser(home, plan, form);
+    const fillRes = await fillApply(home, jobId, { browserFactory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+    const claimB = connector.consumeJobApproval(verified.consumeArgs);
+    recordInboxClaim(home, jobId, { account: LIVE_ACCOUNT, claim: claimB, now: NOW });
+
+    const driftedDetail = connector.getInboxJob(approved.id);
+    driftedDetail.job.inboxState = 'found';
+    driftedDetail.job.inboxRevision = 'rev-drifted';
+    verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: driftedDetail, now: NOW });
+
+    assert.throws(
+      () => sendApply(home, jobId, {
+        browserFactory,
+        token: fillRes.sendToken,
+        account: LIVE_ACCOUNT,
+        inboxClaim: { applicationId: approved.id, attemptId: claimB.attemptId, revision: verified.consumeArgs.revision },
+        now: NOW,
+        timeZone: TZ,
+        limits: FAST_LIMITS,
+      }),
+      (err) => {
+        assert.equal(err instanceof UserError, true);
+        assert.deepEqual(
+          err.inboxAction,
+          failedInboxAction({ applicationId: approved.id, attemptId: claimB.attemptId }, SEND_FAILURE_REASONS['materials-changed']),
+        );
+        return true;
+      },
+    );
+  }
+
+  {
+    const { home, jobId, form, connector } = setupGreenhouseHome(t);
+    const pushPlan = planInboxPush(home, { account: LIVE_ACCOUNT, jobIds: [jobId], prepare: true, now: NOW });
+    const pushed = connector.saveInboxJob(pushPlan.calls[0].args);
+    recordInboxPush(home, jobId, { account: LIVE_ACCOUNT, result: pushed, materialHash: pushPlan.calls[0].materialHash, now: NOW });
+    const approved = connector.approve(pushed.job.id);
+    const verified = verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(approved.id), now: NOW });
+
+    const plan = prepareApply(home, jobId, { inboxApproved: true, now: NOW, timeZone: TZ });
+    const browserFactory = createSimpleFormBrowser(home, plan, form, { submitOutcomeKind: 'unconfirmed' });
+    const fillRes = await fillApply(home, jobId, { browserFactory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+    const claimB = connector.consumeJobApproval(verified.consumeArgs);
+    recordInboxClaim(home, jobId, { account: LIVE_ACCOUNT, claim: claimB, now: NOW });
+
+    const first = sendApply(home, jobId, {
+      browserFactory,
+      token: fillRes.sendToken,
+      account: LIVE_ACCOUNT,
+      inboxClaim: { applicationId: approved.id, attemptId: claimB.attemptId, revision: verified.consumeArgs.revision },
+      now: NOW,
+      timeZone: TZ,
+      limits: FAST_LIMITS,
+    });
+    assert.equal(first.outcome, 'unconfirmed');
+
+    assert.throws(
+      () => sendApply(home, jobId, {
+        browserFactory,
+        token: fillRes.sendToken,
+        account: LIVE_ACCOUNT,
+        inboxClaim: { applicationId: 'app-other-A', attemptId: 'att-other-A', revision: 'rev-other-A' },
+        now: NOW,
+        timeZone: TZ,
+        limits: FAST_LIMITS,
+      }),
+      (err) => {
+        assert.equal(err instanceof UserError, true);
+        assert.equal(err.inboxAction, null);
+        return true;
+      },
+    );
+  }
+
+  {
+    const { home, jobId, form, connector } = setupGreenhouseHome(t);
+    const pushPlan = planInboxPush(home, { account: LIVE_ACCOUNT, jobIds: [jobId], prepare: true, now: NOW });
+    const pushed = connector.saveInboxJob(pushPlan.calls[0].args);
+    recordInboxPush(home, jobId, { account: LIVE_ACCOUNT, result: pushed, materialHash: pushPlan.calls[0].materialHash, now: NOW });
+    const approved = connector.approve(pushed.job.id);
+    const verified = verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(approved.id), now: NOW });
+
+    const plan = prepareApply(home, jobId, { inboxApproved: true, now: NOW, timeZone: TZ });
+    const browserFactory = createSimpleFormBrowser(home, plan, form);
+    const fillRes = await fillApply(home, jobId, { browserFactory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+    const claimB = connector.consumeJobApproval(verified.consumeArgs);
+    recordInboxClaim(home, jobId, { account: LIVE_ACCOUNT, claim: claimB, now: NOW });
+
+    writeFileSync(join(home, INBOX_FILE), '{broken-json');
+    assert.throws(
+      () => sendApply(home, jobId, {
+        browserFactory,
+        token: 'bad-token',
+        account: LIVE_ACCOUNT,
+        inboxClaim: { applicationId: approved.id, attemptId: claimB.attemptId, revision: verified.consumeArgs.revision },
+        now: NOW,
+        timeZone: TZ,
+        limits: FAST_LIMITS,
+      }),
+      (err) => {
+        assert.equal(err instanceof UserError, true);
+        assert.match(err.message, /--token/);
+        assert.equal(Object.hasOwn(err, 'inboxAction'), false);
+        return true;
+      },
     );
   }
 });
