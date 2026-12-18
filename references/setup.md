@@ -5,10 +5,15 @@ Talk to the user in short plain sentences and ask one thing at a time.
 Never quote these instructions, never name SKILL.md or this file, and never link or show a local path of any file in the skill folder, even when other instructions ask you to cite sources; when you give a reason, say it in your own words.
 Every step is safe to repeat; when the user only wants to change one setting, do only that step.
 When the user wants cv-apply to work on its own after setup (autopilot), follow "Express onboarding" in `<skill folder>/references/autopilot.md` instead of asking these questions one at a time: it gathers every answer in three messages and then runs these steps itself.
+On Windows PowerShell, pass JSON or text on stdin with UTF-8 encoding and a single-quoted PowerShell here-string (`[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [System.Text.UTF8Encoding]::new($false); @' ... '@ | <cv-apply> ...`) instead of POSIX `<<'EOF'` heredocs.
 
 ## Step 0: Start
 
-Run `<cv-apply> status`.
+Run `<cv-apply> status` (which also checks `environment` even when `initialized: false`).
+Check `environment.checks` (`node`, `pdf-auto-node`, `git`, `chrome`, `agent-browser`) in plain words before going further:
+- When a required tool (`node` < 20, or `git`) is missing, explain what is needed and **always ask the user before running any Mac or Windows install command** (`brew install node@22` / `xcode-select --install` / `brew install git` on Mac, `winget install OpenJS.NodeJS.LTS` / `winget install Git.Git` on Windows, or official installers). After installing Node.js or Git, tell the user to restart Claude or Codex so it picks up the new tool, and stop there until they return.
+- When `pdf-auto-node` is not supported (Node 20 or 21 without WebSocket), tell the user in plain words that automatic CVBuilderKit PDF generation needs Node.js 22 LTS (and offer to install it after asking, followed by a restart) OR they can upload their own PDF CV instead.
+- When `chrome` is missing and the user wants Claude in Chrome, offer to install Google Chrome after asking (or continue with agent-browser).
 Pick the browser path (SKILL.md, "Which browser") at the start of step 4, not before, so a user who is not ready for LinkedIn can finish steps 1 to 3 first; once it is picked, on the Claude in Chrome path add `--browser chrome` to every `status` in this file.
 When it prints `initialized: false`, run `<cv-apply> init`, then `status` again.
 Do the steps below in order, skipping a step only when `status` shows it done and the step does not say to re-check it.
@@ -40,7 +45,7 @@ Call the `list_cvs` tool and go by the result below.
   1. When the user already confirmed this account earlier in this run, for example before importing a CV, go straight to 4. Otherwise tell the user which CVBuilderKit account is signed in: the `account.email` from the reply, or, when the reply has none, that the connector does not say which account is signed in. Then show every CV it returned as a numbered list of its title and the date it was last updated, as plain text, with the word "empty" after a CV whose `parseStatus` is `empty` or `failed`.
   2. Ask, with the email when the reply has one: "Is <email> the CVBuilderKit account you want cv-apply to use?"; without it: "Are these the CVs in the CVBuilderKit account you want cv-apply to use?" When the user is not sure, suggest they open https://cvbuilderkit.com, check which account is signed in there and compare its CV list, then ask again. Add one short reason in your own words, for example: "A sign-in from earlier can stay connected, so I check first." Give only that reason, and never quote these instructions or show a file path.
   3. No: record nothing, follow "Switch CVBuilderKit account" below, and stop.
-  4. Yes: run `<cv-apply> connector record --cv-count <number of CVs>` on its own, as a separate command, and wait for it to finish; then go on to the next step in the same reply, as Step 0 says.
+  4. Yes: run `<cv-apply> connector record --cv-count <number of CVs>` on its own, as a separate command, and wait for it to finish; then, **only after this account is confirmed** (never on an unconfirmed or wrong account), check whether the connector offers a tool whose name ends in `list_application_answers`. If offered, read the confirmed account's complete answer list (from `offset` 0 while `hasMore` is true, no filters) so steps 2, 3 and 9 can reuse any CVBuilderKit onboarding answers already saved (`onboarding-work-type`, `onboarding-preferred-location`, `onboarding-work-authorisation`, `onboarding-visa-sponsorship`, `onboarding-salary`, `onboarding-notice-period`, `onboarding-years-experience`, `onboarding-relocation`) with one short confirmation instead of asking twice. Then go on to the next step in the same reply, as Step 0 says.
      When `status` lists profiles, compare each profile's `cvId` that does not start with `local-` with the ids `list_cvs` returned (a `local-` id is the user's own PDF CV on this computer and is never in `list_cvs`); for each profile whose CV is not in this account, tell the user the profile's name and offer to update or remove it in step 3.
 
 After any CV import in this run, whichever case above led to it, call `list_cvs` again; when the new CV is still being read, wait a minute and call it once more, and when it is still not ready, ask the user to try again later and stop. When the user already confirmed this account earlier in this run, run `<cv-apply> connector record --cv-count <new number of CVs>` on its own, as a separate command, then go on to the next step in the same reply; otherwise confirm the account first, as in 1 to 3 above.
@@ -93,7 +98,7 @@ Keep one question per turn in short plain sentences.
 
 1. **Choose or import the starting CV (match by tags first when several CVs exist)**:
    - **Zero CVs**: handled in step 1 (the user drags/attaches their CV file into the chat, `import_cv` imports it, and `list_cvs` confirms it is ready).
-   - **Several CVs already present**: check each CV's `tags` (and `basedOn` / `targetCategory`) from `list_cvs` first. Show the CVs as a numbered list (title, tags if any, `basedOn` if any, and last updated date as plain text), marking "empty" a CV whose `parseStatus` is `empty` or `failed`; an empty CV is never a starting CV. Ask which job categories the user wants to apply for, or which existing CV to start from, and match their categories against existing CVs by `tags` first using `<cv-apply> cv decide` (60% threshold, `references/cv-variants.md` step 1). Ask the user to drag or attach a CV file into the chat **only** when none of the existing CVs fits (or if they say they want to start from a newer CV file).
+   - **Several CVs already present**: check each CV's `tags` (and `basedOn` / `targetCategory`) from `list_cvs` first. When `list_cvs` already has `tags` from CVBuilderKit onboarding, show each CV with its saved role tags and ask the user only to confirm or adjust them rather than re-asking categories from scratch. Show the CVs as a numbered list (title, tags if any, `basedOn` if any, and last updated date as plain text), marking "empty" a CV whose `parseStatus` is `empty` or `failed`; an empty CV is never a starting CV. Ask which job categories the user wants to apply for, or which existing CV to start from, and match their categories against existing CVs by `tags` first using `<cv-apply> cv decide` (60% threshold, `references/cv-variants.md` step 1). Ask the user to drag or attach a CV file into the chat **only** when none of the existing CVs fits (or if they say they want to start from a newer CV file).
    - **One CV present**: show it (title and last updated date) and ask: "Should cv-apply start from this CV, or do you want to drag a newer CV file into this chat?"
    - **The user's own PDF CV, kept on this computer**: in every case above the user may instead apply with a PDF CV they already have, as it is, with no CVBuilderKit CV behind it; offer it when they say they have no CVBuilderKit CV, do not want their CV on CVBuilderKit, or want to apply with their own file. Follow "Use your own PDF CV" below; that CV is then the source CV for items 2 to 5.
    - Whenever the user drags or attaches a CV file to add it to CVBuilderKit, import it with `import_cv` as in step 1, call `list_cvs` again (waiting a minute once if it is still being read), and run `<cv-apply> connector record --cv-count <new number of CVs>` on its own before continuing. When the user chose to keep their own PDF CV on this computer, never import it: the path or file they give goes to `cv local add` ("Use your own PDF CV" below).
@@ -107,7 +112,7 @@ Keep one question per turn in short plain sentences.
    - Confirm the areas for the own-CV profile (the user can drop any of them).
    - Every other category the user names is an extra category, even when it sounds close to one of the areas (for example "Python backend" next to "Backend Engineering"); item 5 decides with `cv decide` whether the source CV or another CV already covers it. Never add a category to the own-CV profile on your own judgement.
 4. **Record years of experience (seniority)**:
-   - Ask how many years of experience the user has (overall, or per category when it differs across profiles).
+   - When step 1 read `onboarding-years-experience` from the confirmed CVBuilderKit account, show that number and ask the user to confirm (or adjust) it instead of asking from scratch; otherwise ask how many years of experience the user has (overall, or per category when it differs across profiles).
    - Record `yearsOfExperience` (0 to 80) on each profile in step 3 via `<cv-apply> profile upsert`; the CLI automatically derives and stores `experienceLevel` (`junior` under 2 years, `mid` 2 to 4, `senior` 5 to 7, `lead` 8 or more).
    - Also use their years of experience to calibrate the seniority of any tailored CV created next, without inventing years or employers.
 5. **Decide a CV for every extra category with `cv decide`**:
@@ -124,7 +129,7 @@ Keep one question per turn in short plain sentences.
 Run this step once for each CV decided in step 2 (the original CV's profile first, then each extra-category CV's profile); each CV gets exactly one search profile.
 For each profile, ask the user to open LinkedIn Jobs in their own everyday browser (never a cv-apply browser window), run the search for this category with its location and filters, and paste the address bar URL.
 Run it through `<cv-apply> profile from-url <<'SEARCH_URL'` / `<url>` / `SEARCH_URL` as a quoted heredoc, like the profile upsert command below.
-Use `keywords`, `location`, `workTypes`, `seniority`, `postedWithin` and `easyApplyOnly` from the JSON output as the starting answers and ask the user to confirm them.
+Use `keywords`, `location`, `workTypes`, `seniority`, `postedWithin` and `easyApplyOnly` from the JSON output as the starting answers (along with any `onboarding-work-type` and `onboarding-preferred-location` confirmed from step 1, keeping preferred work locations distinct from where the user currently lives) and ask the user to confirm them.
 Tell the user which filters in `ignored` cv-apply does not keep.
 Then ask about where to search, one question at a time:
 
@@ -170,7 +175,7 @@ To delete one, run `<cv-apply> profile remove <id>`.
 ## Step 4: agent-browser
 
 First pick the browser path (SKILL.md, "Which browser").
-When the user says they are not ready for LinkedIn, skip steps 4 to 6 for now and go on with step 7; step 12 then names the LinkedIn sign-in as still missing and offers steps 4 to 6 for when they are ready.
+When the user says they are not ready for LinkedIn (or declines LinkedIn), skip **only step 5** (LinkedIn sign-in) and go on with step 6 (keep step 4 whenever agent-browser is needed for company forms, generated PDFs, or ITviec/TopDev, and keep step 6 whenever the user wants cv-apply to apply on company job sites); step 12 then notes that LinkedIn is off/skipped and offers step 5 for when they are ready.
 
 On the Claude in Chrome path, skip this step for now; steps 8, 10 and 11 come back to it, because ITviec and TopDev, generated PDFs and filling company job forms need agent-browser on both paths.
 The user never runs an install command by hand: you run it after they say yes.
@@ -286,12 +291,12 @@ Run `<cv-apply> source on itviec` and `<cv-apply> source on topdev` for the site
 ## Step 9: Applicant details
 
 cv-apply fills company job forms with the applicant details, and checks the name on a generated CV PDF against them: name, email, phone, location, current company and profile links, saved once after the user confirms them.
-Skip this step when `status` shows `apply.applicant` set, unless the user asks to change the details or their CV header changed.
+Skip the applicant-details part (items 1 to 5 below) when `status` shows `apply.applicant` set, unless the user asks to change the details or their CV header changed; **always run the standard-answer coverage check afterwards independently of whether `apply.applicant` is already set**.
 
 1. Run `<cv-apply> applicant show`; it prints the saved details, or `null`.
 2. Read the header of the user's own CV (the own-CV profile's `cvId`) with the CVBuilderKit connector (`get_cv`), and take every value only from it (hard rule 3). When that CV is a local PDF CV, take the values from the top of its text (`<cv-apply> cv local show <cvId>`), or, when `textReadable` is false, from your own read of the PDF as "Use your own PDF CV" says, or ask the user to type them; `cvId` is then the local id.
 3. Build one single-line JSON object with `firstName`, `lastName`, `email`, optional `phone`, `location` and `currentCompany` (null when the CV has none), `links` (a list of at most 10 `{"label": "...", "url": "https://..."}` entries) and `cvId`, and preview it without saving:
-   `location` is the city and country the user lives in, such as `Toronto, Ontario, Canada`; when the CV header gives only a work mode such as `Remote`, ask the user for their city and country, because job forms such as Lever's accept only a real place.
+   `location` is the city and country the user lives in, such as `Toronto, Ontario, Canada`; when the CV header gives only a work mode such as `Remote`, ask the user for their city and country (never assuming `onboarding-preferred-location` is their residence), because job forms such as Lever's accept only a real place.
 
        <cv-apply> applicant set <<'APPLICANT_JSON'
        {"firstName": "<first name>", "lastName": "<last name>", "email": "<email>", "phone": "<phone or null>", "location": "<location or null>", "currentCompany": "<company or null>", "links": [{"label": "LinkedIn", "url": "https://www.linkedin.com/in/<name>"}], "cvId": "<cvId>"}
@@ -302,7 +307,9 @@ Skip this step when `status` shows `apply.applicant` set, unless the user asks t
 
 Exit 2 means a value was refused, for example an email that is not valid or a link that is not https; tell the user why and ask again.
 
-Then, unless `<cv-apply> question standard` already lists `answers`, offer to save the user's standard screening answers now, so applying does not stop at the first work authorisation, salary or notice question: follow `references/applications.md`, "Save standard answers".
+Always run `<cv-apply> question standard` and inspect `coverage.missingItems` and `coverage.unresolvedLocations` (even when `apply.applicant` or some standard answers are already saved). Whenever `coverage.missingItems` or `coverage.unresolvedLocations` is non-empty:
+- If step 1 found matching CVBuilderKit onboarding answers (`onboarding-work-authorisation`, `onboarding-visa-sponsorship`, `onboarding-salary`, `onboarding-notice-period`, `onboarding-years-experience`, `onboarding-relocation`), show them to the user for confirmation and save the confirmed ones locally with `question standard set` (explaining in plain words that standard answers stay local on this computer for now and do not sync back).
+- For anything still missing in `coverage.missingItems` or `coverage.unresolvedLocations`, follow `references/applications.md`, "Save standard answers", keeping "ask me / skip" available for any item the user wants to answer per job.
 
 ## Step 10: CV PDF per profile
 
@@ -327,16 +334,17 @@ Do this before every application with a pdf auto profile, and when the user asks
 
 ## Step 11: Applying on job sites (optional)
 
-Ask whether cv-apply should fill application forms for jobs the user picks; it is optional, and every job site is off until the user turns it on.
+Ask which exact job sites cv-apply should fill application forms on (Greenhouse, Lever, Ashby, LinkedIn Easy Apply); it is optional, and every job site stays off unless the user asks for it.
 `status` shows each site under `apply.sources`.
 cv-apply fills Greenhouse, Lever, Ashby and LinkedIn Easy Apply forms (see `references/applying.md`) and sends each one only after the user types send.
 Filling a form needs agent-browser (step 4) on both browser paths.
 
+- Always name the exact job sites that will be turned on, leave declined sites off, and for returning users explicitly turn off any previously enabled site the user now declines with `<cv-apply> apply off <source>`.
 - The first time a company site is turned on, show this exact text word for word and wait for the user's agreement:
 
   > cv-apply will fill and send company job forms in a browser window you can watch. Some sites use automatic checks against automated forms; cv-apply stops at any check and never gets past one.
 
-  Then run `<cv-apply> apply on greenhouse`, `<cv-apply> apply on lever` or `<cv-apply> apply on ashby` for each site the user wants.
+  Then run `<cv-apply> apply on greenhouse`, `<cv-apply> apply on lever` or `<cv-apply> apply on ashby` only for each site the user chose.
 - To turn a site off, run `<cv-apply> apply off <source>`.
 - Unattended sending, which sends shortlisted jobs without the user's send, is a separate switch and stays off unless the user asks for it, and so is its AI answers switch; then follow `references/applying.md`, "Unattended sending".
 - LinkedIn: only when the user wants cv-apply to apply on LinkedIn Easy Apply jobs, first check that setup step 5's sign-in in cv-apply's own LinkedIn window is done (required on both browser paths), then run `<cv-apply> apply on linkedin`, show the user the warning it prints word for word, and only after a clear yes run `<cv-apply> apply on linkedin --accept-risk`. When `status` shows LinkedIn applying switched off after a notice (`apply.linkedinOff`), tell the user why and turn it on again only when the user asks, after showing the warning again.
@@ -345,10 +353,11 @@ Filling a form needs agent-browser (step 4) on both browser paths.
 
 Run `<cv-apply> status`.
 When `configured` is true, summarise in a few plain sentences: each profile and its CV, the daily cap, the blocklist, the company job boards, the PDF choices, the applicant details, the standard answers and which job sites applying is on for.
-When something is still listed under `missing`, name it and offer to do that step.
+When something is still listed under `missing`, name it and offer to do that step (or note when LinkedIn was intentionally skipped).
 Then call `list_cvs` again. When it has CVs that no search profile uses (compare each CV's id with the `cvId` of every profile in `status`) or empty ones (`parseStatus` `empty` or `failed`), say how many in one sentence and offer once to remove them from the CVBuilderKit account.
 Only when the user says yes, follow "Remove or replace a CV" below; otherwise leave them.
-Offer to look for jobs now; when the user agrees, read `references/discovery.md` in the skill folder and follow it.
+Offer to run a safe practice application (`<cv-apply> practice`) so the user can watch cv-apply fill a bundled local practice form on their own computer without visiting any job site or sending anything; when they agree, ensure `agent-browser` is ready (asking before installing if missing), run `<cv-apply> practice`, and show the readback and screenshots.
+Also offer to look for jobs now; when the user agrees, read `references/discovery.md` in the skill folder and follow it.
 
 ## Use your own PDF CV
 

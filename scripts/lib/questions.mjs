@@ -5,7 +5,7 @@ import { countryCode, countryName, isRegionName, parseCountryInput, placeParts }
 import { normalizeText } from './dedupe.mjs';
 import { applicantOf } from './settings.mjs';
 import { JOB_SOURCES, findCanonicalJob, jobRoutes, selectApplyRoute, selectFormRoute, verifiedJobIds } from './sources.mjs';
-import { SCHEMA_VERSION, UserError, readDocument, updateDocument, withLock } from './store.mjs';
+import { SCHEMA_VERSION, UserError, readDocument, readOptionalDocument, updateDocument, withLock } from './store.mjs';
 
 export const SCOPES = ['never', 'region', 'currency', 'global'];
 export const MAX_QUESTIONS = 2000;
@@ -957,15 +957,353 @@ export function setStandardAnswer(home, input, { now = new Date().toISOString() 
   });
 }
 
+export const ONBOARDING_QUESTION_IDS = Object.freeze({
+  workType: 'onboarding-work-type',
+  preferredLocation: 'onboarding-preferred-location',
+  workAuthorisation: 'onboarding-work-authorisation',
+  visaSponsorship: 'onboarding-visa-sponsorship',
+  salary: 'onboarding-salary',
+  noticePeriod: 'onboarding-notice-period',
+  yearsExperience: 'onboarding-years-experience',
+  relocation: 'onboarding-relocation',
+});
+
+function readFormSafe(home, jobId) {
+  if (!JOB_ID.test(String(jobId ?? '')) || !formExists(home, jobId)) return null;
+  try {
+    const doc = JSON.parse(readFileSync(formPath(home, jobId), 'utf8'));
+    return doc && typeof doc === 'object' && Array.isArray(doc.fields) ? doc : null;
+  } catch {
+    return null;
+  }
+}
+
+function collectStandardCoverage(home, standard) {
+  const profilesDoc = readOptionalDocument(home, 'profiles');
+  const jobsDoc = readOptionalDocument(home, 'jobs');
+  const countries = [];
+  const seenCountries = new Set();
+  const unresolvedLocations = [];
+  const seenUnresolved = new Set();
+  const currencies = [];
+  const seenCurrencies = new Set();
+  const unsupportedCurrencies = [];
+  const seenUnsupported = new Set();
+
+  const addCountry = (code) => {
+    if (!code || seenCountries.has(code)) return;
+    seenCountries.add(code);
+    countries.push({ code, name: countryName(code) });
+  };
+
+  const addUnresolved = (name) => {
+    const trimmed = String(name ?? '').trim();
+    if (!trimmed) return;
+    const key = trimmed.toLowerCase();
+    if (seenUnresolved.has(key)) return;
+    seenUnresolved.add(key);
+    unresolvedLocations.push(trimmed);
+  };
+
+  const addLocation = (rawName) => {
+    if (typeof rawName !== 'string' || !rawName.trim()) return;
+    const code = placeCountry(rawName);
+    if (code) {
+      addCountry(code);
+    } else if (placeParts(rawName).query !== '') {
+      addUnresolved(rawName);
+    }
+  };
+
+  const addCurrency = (key) => {
+    if (!key || seenCurrencies.has(key)) return;
+    seenCurrencies.add(key);
+    currencies.push(key);
+  };
+
+  const addUnsupportedCurrency = (key) => {
+    if (!key || seenUnsupported.has(key)) return;
+    seenUnsupported.add(key);
+    unsupportedCurrencies.push(key);
+  };
+
+  const profiles = Array.isArray(profilesDoc?.profiles) ? profilesDoc.profiles : [];
+  for (const profile of profiles) {
+    if (!profile || typeof profile !== 'object') continue;
+    const locations = Array.isArray(profile.search?.locations) ? profile.search.locations : [];
+    for (const loc of locations) {
+      if (loc && typeof loc.name === 'string') addLocation(loc.name);
+    }
+    const minSalary = profile.search?.minSalary;
+    if (minSalary && typeof minSalary === 'object') {
+      const code = typeof minSalary.currency === 'string' ? minSalary.currency.trim().toUpperCase() : '';
+      const period = typeof minSalary.period === 'string' ? minSalary.period.trim().toLowerCase() : '';
+      if (code && period) {
+        const key = `${code}/${period}`;
+        if (CURRENCY_CODES.includes(code) && ['year', 'month', 'hour'].includes(period)) addCurrency(key);
+        else addUnsupportedCurrency(key);
+      }
+    }
+  }
+
+  const jobsMap = jobsDoc?.jobs && typeof jobsDoc.jobs === 'object' && !Array.isArray(jobsDoc.jobs) ? jobsDoc.jobs : {};
+  for (const job of Object.values(jobsMap)) {
+    if (!job || typeof job !== 'object' || job.status !== 'potential') continue;
+    if (typeof job.location === 'string') addLocation(job.location);
+    for (const route of jobRoutes(job)) {
+      const form = readFormSafe(home, route?.id);
+      if (!form) continue;
+      for (const field of form.fields) {
+        if (!field || typeof field !== 'object' || typeof field.label !== 'string') continue;
+        const classified = classifyField(field);
+        const words = labelWords(field.label);
+        if (
+          classified.category === 'work-authorisation' &&
+          (classified.kind === 'yes-no' || classified.kind === 'single-choice') &&
+          !field.multiline &&
+          String(field.description ?? '').trim() === '' &&
+          !words.some((word) => NEGATION_WORDS.has(word))
+        ) {
+          const intent = workIntent(field.label);
+          if (intent?.country) addCountry(intent.country);
+        }
+        if (
+          classified.category === 'salary' &&
+          (classified.kind === 'text' || classified.kind === 'yes-no' || classified.kind === 'single-choice') &&
+          !field.multiline &&
+          String(field.description ?? '').trim() === '' &&
+          !words.some((word) => NEGATION_WORDS.has(word)) &&
+          expectedPay(words)
+        ) {
+          const curr = currencyKey(field.label);
+          if (curr !== null) addCurrency(curr);
+        }
+      }
+    }
+  }
+
+  const savedWorkAuthCountries = [...new Set(standard.filter((item) => item.topic === 'work-authorisation' && item.country).map((item) => item.country))];
+  const workAuthorisation = countries.length > 0
+    ? {
+        covered: countries.filter((c) => standardEntry(standard, 'work-authorisation', c.code) !== null),
+        missing: countries.filter((c) => standardEntry(standard, 'work-authorisation', c.code) === null),
+      }
+    : {
+        covered: savedWorkAuthCountries.map((code) => ({ code, name: countryName(code) })),
+        missing: [],
+      };
+
+  const savedSponsorshipCountries = [...new Set(standard.filter((item) => item.topic === 'sponsorship' && item.country).map((item) => item.country))];
+  const sponsorship = countries.length > 0
+    ? {
+        covered: countries.filter((c) => standardEntry(standard, 'sponsorship', c.code) !== null),
+        missing: countries.filter((c) => standardEntry(standard, 'sponsorship', c.code) === null),
+      }
+    : {
+        covered: savedSponsorshipCountries.map((code) => ({ code, name: countryName(code) })),
+        missing: [],
+      };
+
+  const savedSalaryCurrencies = [...new Set(standard.filter((item) => item.topic === 'salary' && item.currency).map((item) => item.currency))];
+  const salary = currencies.length > 0
+    ? {
+        covered: currencies.filter((curr) => standardEntry(standard, 'salary', null, curr) !== null),
+        missing: currencies.filter((curr) => standardEntry(standard, 'salary', null, curr) === null),
+        unsupported: unsupportedCurrencies,
+      }
+    : {
+        covered: savedSalaryCurrencies,
+        missing: [],
+        unsupported: unsupportedCurrencies,
+      };
+
+  const generalTopics = ['notice', 'years', 'relocation'];
+  const general = {
+    covered: generalTopics.filter((topic) => standard.some((item) => item.topic === topic)),
+    missing: generalTopics.filter((topic) => !standard.some((item) => item.topic === topic)),
+  };
+
+  const missingItems = [];
+  if (countries.length > 0) {
+    for (const c of workAuthorisation.missing) {
+      missingItems.push({ topic: 'work-authorisation', country: c.code, countryName: c.name, label: `work authorisation for ${c.name}` });
+    }
+    for (const c of sponsorship.missing) {
+      missingItems.push({ topic: 'sponsorship', country: c.code, countryName: c.name, label: `visa sponsorship for ${c.name}` });
+    }
+  } else {
+    if (!standard.some((item) => item.topic === 'work-authorisation')) {
+      missingItems.push({ topic: 'work-authorisation', label: 'work authorisation' });
+    }
+    if (!standard.some((item) => item.topic === 'sponsorship')) {
+      missingItems.push({ topic: 'sponsorship', label: 'visa sponsorship' });
+    }
+  }
+  if (currencies.length > 0) {
+    for (const curr of salary.missing) {
+      missingItems.push({ topic: 'salary', currency: curr, label: `expected salary in ${curr}` });
+    }
+  } else if (!standard.some((item) => item.topic === 'salary')) {
+    missingItems.push({ topic: 'salary', label: 'expected salary' });
+  }
+  for (const topic of general.missing) {
+    if (topic === 'notice') missingItems.push({ topic: 'notice', label: 'notice period' });
+    else if (topic === 'years') missingItems.push({ topic: 'years', label: 'overall years of experience' });
+    else if (topic === 'relocation') missingItems.push({ topic: 'relocation', label: 'willingness to relocate' });
+  }
+
+  return {
+    countries,
+    unresolvedLocations,
+    currencies,
+    unsupportedCurrencies,
+    workAuthorisation,
+    sponsorship,
+    salary,
+    general,
+    missingItems,
+    complete: missingItems.length === 0 && unresolvedLocations.length === 0,
+  };
+}
+
 export function listStandardAnswers(home) {
-  const standard = standardOf(readDocument(home, 'questions'));
-  const applicant = applicantOf(readDocument(home, 'config'));
+  const standard = standardOf(readOptionalDocument(home, 'questions'));
+  const applicant = applicantOf(readOptionalDocument(home, 'config'));
   const location = applicant && typeof applicant.location === 'string' && applicant.location.trim() ? { value: applicant.location, from: 'applicant', confirmedAt: applicant.confirmedAt } : null;
+  const coverage = collectStandardCoverage(home, standard);
+  const missing = STANDARD_TOPICS.filter((topic) => coverage.missingItems.some((item) => item.topic === topic));
   return {
     answers: standard.map((entry) => ({ ...publicStandard(entry), reuse: standardNote(entry) })),
     location,
-    missing: STANDARD_TOPICS.filter((topic) => !standard.some((entry) => entry.topic === topic)),
+    missing,
+    coverage,
     note: STANDARD_NOTE,
+  };
+}
+
+function normalizeYesNo(raw) {
+  const text = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (text === 'yes') return 'Yes';
+  if (text === 'no') return 'No';
+  return null;
+}
+
+function normalizeOnboardingWorkTypes(raw) {
+  const tokens = Array.isArray(raw)
+    ? raw.map((item) => String(item ?? ''))
+    : typeof raw === 'string'
+      ? raw.split(/[,;|/]+/)
+      : [];
+  const out = [];
+  const seen = new Set();
+  for (const token of tokens) {
+    const clean = token.trim().toLowerCase().replace(/[\s_-]+/g, '');
+    let normalized = null;
+    if (clean === 'onsite') normalized = 'onsite';
+    else if (clean === 'hybrid') normalized = 'hybrid';
+    else if (clean === 'remote') normalized = 'remote';
+    if (normalized && !seen.has(normalized)) {
+      seen.add(normalized);
+      out.push(normalized);
+    }
+  }
+  return out;
+}
+
+export function extractOnboardingAnswers(pages, { accountEmail } = {}) {
+  const expectedEmail = typeof accountEmail === 'string' ? accountEmail.trim().toLowerCase() : '';
+  if (!expectedEmail) {
+    throw new UserError('Confirmed CVBuilderKit accountEmail is required to extract onboarding answers.');
+  }
+  if (!Array.isArray(pages) || pages.length === 0) {
+    throw new UserError('pages must be a non-empty list of list_application_answers results.');
+  }
+
+  let workTypes = [];
+  let preferredLocation = null;
+  const suggestions = new Map();
+  const skipped = [];
+
+  for (let index = 0; index < pages.length; index += 1) {
+    const page = pages[index];
+    if (!page || typeof page !== 'object' || Array.isArray(page)) {
+      throw new UserError(`pages[${index}] must be a list_application_answers result object.`);
+    }
+    const pageEmail = typeof page.account?.email === 'string' ? page.account.email.trim().toLowerCase() : '';
+    if (!pageEmail) {
+      throw new UserError(`pages[${index}] is missing account.email.`);
+    }
+    if (pageEmail !== expectedEmail) {
+      throw new UserError(`Onboarding answers belong to ${page.account.email}, not the confirmed CVBuilderKit account (${accountEmail}).`);
+    }
+    const answers = Array.isArray(page.answers) ? page.answers : [];
+    for (const record of answers) {
+      if (!record || typeof record !== 'object') continue;
+      const qid = record.questionId;
+      if (qid === ONBOARDING_QUESTION_IDS.workType) {
+        const parsed = normalizeOnboardingWorkTypes(record.value);
+        if (parsed.length > 0) workTypes = parsed;
+      } else if (qid === ONBOARDING_QUESTION_IDS.preferredLocation) {
+        const raw = Array.isArray(record.value) ? record.value.filter((item) => typeof item === 'string' && item.trim()).join(', ') : typeof record.value === 'string' ? record.value.trim() : '';
+        if (raw) preferredLocation = raw;
+      } else if (qid === ONBOARDING_QUESTION_IDS.workAuthorisation || qid === ONBOARDING_QUESTION_IDS.visaSponsorship) {
+        const topic = qid === ONBOARDING_QUESTION_IDS.workAuthorisation ? 'work-authorisation' : 'sponsorship';
+        const value = normalizeYesNo(record.value);
+        const rawRegion = record.scope === 'region' && typeof record.scopeKey === 'string' ? record.scopeKey : '';
+        const country = parseCountryInput(rawRegion) ?? placeCountry(rawRegion);
+        if (!value || !country) {
+          skipped.push({ questionId: qid, scopeKey: record.scopeKey ?? null, value: record.value ?? null, reason: 'Missing valid country or Yes/No value.' });
+          continue;
+        }
+        suggestions.set(`${topic}:${country}`, { topic, value, country, countryName: countryName(country) });
+      } else if (qid === ONBOARDING_QUESTION_IDS.salary) {
+        const rawCurr = record.scope === 'currency' && typeof record.scopeKey === 'string' ? record.scopeKey.trim() : '';
+        const match = /^([A-Z]{3})\/(year|month|hour)$/.exec(rawCurr);
+        const rawVal = typeof record.value === 'number' && Number.isFinite(record.value)
+          ? String(record.value)
+          : typeof record.value === 'string'
+            ? record.value.trim()
+            : '';
+        if (!match || !CURRENCY_CODES.includes(match[1]) || !rawVal || rawVal.includes('\n') || rawVal.length > MAX_STANDARD_TEXT) {
+          skipped.push({ questionId: qid, currency: rawCurr || null, value: record.value ?? null, reason: 'Unsupported salary currency or invalid salary value.' });
+          continue;
+        }
+        suggestions.set(`salary:${rawCurr}`, { topic: 'salary', value: rawVal, currency: rawCurr });
+      } else if (qid === ONBOARDING_QUESTION_IDS.noticePeriod) {
+        const rawVal = typeof record.value === 'number' && Number.isFinite(record.value)
+          ? String(record.value)
+          : typeof record.value === 'string'
+            ? record.value.trim()
+            : '';
+        if (!rawVal || rawVal.includes('\n') || rawVal.length > MAX_STANDARD_TEXT) {
+          skipped.push({ questionId: qid, value: record.value ?? null, reason: 'Invalid notice period value.' });
+          continue;
+        }
+        suggestions.set('notice', { topic: 'notice', value: rawVal });
+      } else if (qid === ONBOARDING_QUESTION_IDS.yearsExperience) {
+        const num = typeof record.value === 'number' ? record.value : typeof record.value === 'string' && record.value.trim() !== '' ? Number(record.value) : Number.NaN;
+        if (!Number.isFinite(num) || num < 0 || num > MAX_STANDARD_YEARS) {
+          skipped.push({ questionId: qid, value: record.value ?? null, reason: 'Invalid years of experience value.' });
+          continue;
+        }
+        suggestions.set('years', { topic: 'years', value: num });
+      } else if (qid === ONBOARDING_QUESTION_IDS.relocation) {
+        const value = normalizeYesNo(record.value);
+        if (!value) {
+          skipped.push({ questionId: qid, value: record.value ?? null, reason: 'Invalid relocation Yes/No value.' });
+          continue;
+        }
+        suggestions.set('relocation', { topic: 'relocation', value });
+      }
+    }
+  }
+
+  return {
+    accountEmail: accountEmail.trim(),
+    workTypes,
+    preferredLocation,
+    standardSuggestions: [...suggestions.values()],
+    skipped,
   };
 }
 
