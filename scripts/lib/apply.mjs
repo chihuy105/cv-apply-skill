@@ -864,7 +864,7 @@ function normalizeUrlForMatch(raw) {
   }
 }
 
-export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pendingDoc, job, allowSameCompany = false, mode = 'assisted', now, timeZone, ignorePacing = false, route = null, preferredRouteId = null, inboxApproval = null }) {
+export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pendingDoc, job, allowSameCompany = false, mode = 'assisted', now, timeZone, ignorePacing = false, ignorePageBudget = false, route = null, preferredRouteId = null, inboxApproval = null }) {
   const activeRoute = selectApplyRoute(job, {
     config,
     mode,
@@ -980,6 +980,9 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
     }
   }
 
+  const minLinkedInPages = activeRoute.source === 'linkedin'
+    ? (formBundle.form?.known === true && formBundle.form?.progress === 'complete' ? 1 : 2)
+    : 1;
   const limits = allowance({
     config,
     limits: normalizeLimits(pendingDoc?.limits),
@@ -988,6 +991,8 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
     now,
     timeZone,
     ignorePacing,
+    ignorePageBudget,
+    minLinkedInPages,
   });
 
   const gates = [
@@ -1497,6 +1502,7 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, acco
       now,
       timeZone,
       ignorePacing: false,
+      ignorePageBudget: true,
       preferredRouteId: plan.route?.id ?? null,
       inboxApproval: plan.inboxApproval ?? null,
     });

@@ -3,8 +3,10 @@ import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from '
 import { join } from 'node:path';
 import { canonicalValue, isDirty as isAnswerDirty, isStandardDirty, standardRemoteValue } from './answer-sync.mjs';
 import { normalizeAccountEmail, parseLiveAccount, readAppsSync, readEntryOwner } from './browser-apply.mjs';
+import { normalizeLimits, systemTimeZone } from './apply-limits.mjs';
 import { currentCvDecision, cvDecisionGate, resolveCvDecision } from './cv-match.mjs';
 import { cleanDescription, readDescriptionText } from './descriptions.mjs';
+import { CASE_REFUSED, linkedinRestStatus } from './linkedin-guard.mjs';
 import { readGeneratedPdf } from './pdf.mjs';
 import {
   STANDARD_REMOTE_SPECS,
@@ -985,7 +987,7 @@ export function ingestInboxList(home, input, { now = new Date().toISOString() } 
   });
 }
 
-export function verifyInboxApproval(home, jobId, { listCvs, detail, now = new Date().toISOString() } = {}) {
+export function verifyInboxApproval(home, jobId, { listCvs, detail, now = new Date().toISOString(), timeZone = systemTimeZone() } = {}) {
   const accountEmail = assertConfirmedInboxAccount(home, listCvs, 'inbox verify', { responseAccount: detail });
   if (!detail || typeof detail !== 'object' || !detail.job || typeof detail.job !== 'object') {
     throw new UserError('inbox verify needs get_inbox_job detail JSON with job.');
@@ -1195,6 +1197,26 @@ export function verifyInboxApproval(home, jobId, { listCvs, detail, now = new Da
       };
     }
 
+    if (routeClass.kind !== 'handoff' && routeClass.route?.source === 'linkedin') {
+      const rest = linkedinRestStatus(normalizeLimits(pendingDoc?.limits), now, timeZone);
+      if (rest.active) {
+        const why = rest.kind === CASE_REFUSED
+          ? 'LinkedIn asked cv-apply to stop'
+          : 'the current network could not reach LinkedIn';
+        const reason = `LinkedIn is resting until ${rest.untilLocal.local} (${timeZone}, ${rest.until}) because ${why}, so this LinkedIn Easy Apply inbox approval cannot be claimed yet. ${rest.resumeHint}`;
+        return {
+          valid: false,
+          reprepare: false,
+          jobId: job.id,
+          applicationId: remoteJob.id,
+          expectedRevision: remoteJob.inboxRevision,
+          driftReasons: ['linkedin-rest'],
+          reason,
+          linkedinRest: rest,
+        };
+      }
+    }
+
     const remoteSendEnabled = inboxSettings(config).remoteSend !== null;
     const action = routeClass.kind === 'handoff'
       ? 'handoff'
@@ -1265,7 +1287,7 @@ export function verifyInboxApproval(home, jobId, { listCvs, detail, now = new Da
   });
 }
 
-export function recordInboxClaim(home, jobId, { account, claim, now = new Date().toISOString() } = {}) {
+export function recordInboxClaim(home, jobId, { account, claim, now = new Date().toISOString(), timeZone = systemTimeZone() } = {}) {
   const responseAccount = claim && typeof claim === 'object' && Object.hasOwn(claim, 'account') ? claim.account : null;
   const accountEmail = assertConfirmedInboxAccount(home, account, 'inbox claim', { responseAccount });
   if (!claim || typeof claim !== 'object' || Array.isArray(claim)) {
@@ -1289,10 +1311,35 @@ export function recordInboxClaim(home, jobId, { account, claim, now = new Date()
   }
 
   return withLock(home, () => {
+    const config = readDocument(home, 'config');
+    const pendingDoc = readOptionalDocument(home, 'pending');
+    const appsDoc = readDocument(home, 'applications');
     const jobsDoc = readDocument(home, 'jobs');
     const jobsMap = jobsDoc.jobs && typeof jobsDoc.jobs === 'object' && !Array.isArray(jobsDoc.jobs) ? jobsDoc.jobs : {};
     const resolved = resolveInboxJob(jobsMap, jobId);
     const canonicalJobId = resolved?.id ?? normalizeInboxJobKey(jobId);
+
+    const isPostHandoffSync = Array.isArray(appsDoc.applications) && appsDoc.applications.some(
+      (appEntry) => appEntry
+        && typeof appEntry === 'object'
+        && readEntryOwner(appEntry) === accountEmail
+        && appEntry.inbox
+        && appEntry.inbox.applicationId === jobRecord.id
+        && (appEntry.inbox.attemptId === null || appEntry.inbox.attemptId === undefined),
+    );
+    const routeClass = resolved ? classifyJobRoute(home, resolved, config) : null;
+    if (!isPostHandoffSync && routeClass && routeClass.kind !== 'handoff' && routeClass.route?.source === 'linkedin') {
+      const rest = linkedinRestStatus(normalizeLimits(pendingDoc?.limits), now, timeZone);
+      if (rest.active) {
+        const why = rest.kind === CASE_REFUSED
+          ? 'LinkedIn asked cv-apply to stop'
+          : 'the current network could not reach LinkedIn';
+        throw new UserError(
+          `LinkedIn is resting until ${rest.untilLocal.local} (${timeZone}, ${rest.until}) because ${why}; a LinkedIn Easy Apply inbox approval cannot be claimed while a rest is active. ${rest.resumeHint} If consume_job_approval was already called remotely, release it with report_job_submission (outcome: "failed") and inbox report.`,
+        );
+      }
+    }
+
     const inboxDoc = readInboxDoc(home);
     const key = entryKey(accountEmail, canonicalJobId);
     const existing = inboxDoc.entries[key] ?? null;
@@ -1318,7 +1365,6 @@ export function recordInboxClaim(home, jobId, { account, claim, now = new Date()
     };
     writeInboxDoc(home, inboxDoc);
 
-    const appsDoc = readDocument(home, 'applications');
     if (Array.isArray(appsDoc.applications)) {
       let appsDirty = false;
       for (const appEntry of appsDoc.applications) {

@@ -1,5 +1,5 @@
 import { UserError } from './store.mjs';
-import { CASE_REFUSED, linkedinRestStatus, normalizeLinkedInAccess } from './linkedin-guard.mjs';
+import { checkLinkedInAccessGate, normalizeLinkedInAccess } from './linkedin-guard.mjs';
 
 export const DAILY_CEILING = 10;
 export const APPLY_SOURCES = ['greenhouse', 'lever', 'ashby', 'linkedin'];
@@ -197,7 +197,7 @@ export function paceCheck(limits, source, now) {
   return { ok: !waiting, nextAllowedAt: waiting ? new Date(next).toISOString() : null };
 }
 
-export function allowance({ config, limits, records, source, now, timeZone, ignorePacing = false }) {
+export function allowance({ config, limits, records, source, now, timeZone, ignorePacing = false, ignorePageBudget = false, minLinkedInPages = 1 }) {
   const reasons = [];
   const cap = capToday(config, records, now, timeZone);
   const { usedToday, remainingToday } = cap;
@@ -209,12 +209,14 @@ export function allowance({ config, limits, records, source, now, timeZone, igno
   if (source === 'linkedin') {
     const ceiling = linkedinCeiling(limits, now);
     const used = countLinkedinUtcDay(records, now);
-    const rest = linkedinRestStatus(limits, now, timeZone);
-    linkedin = { ...ceiling, usedToday: used, remaining: Math.max(0, ceiling.ceiling - used), rest };
-    if (rest.active) {
-      const cause = rest.kind === CASE_REFUSED ? 'LinkedIn asked cv-apply to stop' : 'the current network could not reach LinkedIn';
-      reasons.push(`LinkedIn is resting until ${rest.untilLocal.local} (${timeZone}, ${rest.until}) because ${cause}. ${rest.resumeHint}`);
-    }
+    const accessGate = checkLinkedInAccessGate(limits, {
+      now,
+      timeZone,
+      kind: ignorePageBudget ? 'apply-send' : 'apply-fill',
+      minPages: minLinkedInPages,
+    });
+    linkedin = { ...ceiling, usedToday: used, remaining: Math.max(0, ceiling.ceiling - used), rest: accessGate.rest, pageLoads: accessGate.pageLoads };
+    if (!accessGate.ok) reasons.push(accessGate.reason);
     const off = config && config.apply ? config.apply.linkedinOff : null;
     if (off) reasons.push(`LinkedIn applying was switched off after a ${off.reason} notice at ${off.at}; only the user can turn it on again with apply on linkedin --accept-risk.`);
     if (limits.linkedin.pausedUtcDate === utcDateOf(now)) reasons.push('LinkedIn applying is stopped for the rest of this UTC day after a LinkedIn notice or two LinkedIn stops in a row.');

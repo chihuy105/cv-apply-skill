@@ -7,12 +7,15 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { allowance, nextAllowanceAt, normalizeLimits } from '../scripts/lib/apply-limits.mjs';
-import { prepareApply } from '../scripts/lib/apply.mjs';
+import { abortApply, listPending, prepareApply } from '../scripts/lib/apply.mjs';
 import { fillApply, sendApply } from '../scripts/lib/apply-run.mjs';
 import { checkReachable, preflightAutopilot } from '../scripts/lib/autopilot.mjs';
 import { ingestChromeDetails, ingestChromeRun, planChromeDetails, planChromeRun, readChecksum } from '../scripts/lib/chrome.mjs';
+import { writeJobDescription } from '../scripts/lib/descriptions.mjs';
 import { BrowserError, discover } from '../scripts/lib/discover.mjs';
+import { planInboxPush, recordInboxClaim, recordInboxPush, verifyInboxApproval } from '../scripts/lib/inbox.mjs';
 import { readDetailPages } from '../scripts/lib/linkedin-detail.mjs';
+import { loadForm, saveForm } from '../scripts/lib/questions.mjs';
 import {
   CASE_NETWORK,
   CASE_REFUSED,
@@ -37,8 +40,8 @@ import {
 } from '../scripts/lib/linkedin-guard.mjs';
 import { bindApplicationsAccount } from '../scripts/lib/applications.mjs';
 import { buildCvDecisionRecord } from '../scripts/lib/cv-match.mjs';
-import { MIN_AGENT_BROWSER, addBoard, enableApply, setApplicant, upsertProfile } from '../scripts/lib/settings.mjs';
-import { UserError, initHome, readDocument, readOptionalDocument, updateDocument } from '../scripts/lib/store.mjs';
+import { MIN_AGENT_BROWSER, addBoard, enableApply, setApplicant, setInboxUploadConsent, upsertProfile } from '../scripts/lib/settings.mjs';
+import { UserError, initHome, readApplyLock, readDocument, readOptionalDocument, updateDocument } from '../scripts/lib/store.mjs';
 
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
 const searchCardsFixture = readFileSync(new URL('./fixtures/linkedin-search-cards.html', import.meta.url), 'utf8');
@@ -715,63 +718,94 @@ test('autopilot preflight, checkReachable, CLI linkedin status/resume, and skip 
   assert.equal(JSON.parse(resOpened.stdout).rest.active, false);
 });
 
-test('apply-run readLinkedIn and linkedinOutcomeNow stop on rate-limited and network-unreachable before browser.read()', (t) => {
+const APPLY_NOW = '2026-12-10T03:00:00.000Z';
+
+function setupLinkedInApplyHome(t, { jobId = 'linkedin:4000000001', easyApply = true, withCompleteForm = false, withPartialForm = false, withDescription = false, extraJob = null } = {}) {
   const cvId = 'cv-backend-1';
-  const jobId = 'linkedin:4000000001';
-  const setupApplyHome = () => {
-    const home = join(makeTmp(t), 'home');
-    initHome(home);
-    const profileDir = join(home, 'browser-profile');
-    mkdirSync(profileDir, { recursive: true, mode: 0o700 });
-    writeFileSync(join(profileDir, 'Cookies'), 'li-cookie');
-    updateDocument(home, 'profiles', (doc) => {
-      const p = upsertProfile(
-        doc,
-        {
-          id: 'backend',
-          name: 'Backend',
-          description: 'Backend roles',
-          cvId,
-          cvTitle: 'Backend CV',
-          tags: ['Backend', 'Python'],
-          search: { keywords: ['Python'], locations: ['Remote'], workTypes: ['remote'], seniority: ['mid-senior'], postedWithin: 'week' },
-        },
-        FIXED_TIME,
-      );
-      writeFileSync(join(home, 'pdfs/backend.pdf'), '%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n', { mode: 0o600 });
-      p.pdf = { autoGenerate: false, ownPdf: 'pdfs/backend.pdf' };
-    });
-    updateDocument(home, 'config', (config) => {
-      setApplicant(
-        config,
-        { firstName: 'Alex', lastName: 'Example', email: 'alex@example.com', phone: '+84 123 456 789', location: 'Remote', currentCompany: 'Acme', links: [], cvId },
-        { confirmed: true, now: FIXED_TIME },
-      );
-      enableApply(config, 'linkedin', true, FIXED_TIME);
-      config.autoSubmit.dailyCap = 3;
-      config.browser.profileDir = 'browser-profile';
-      config.browser.signedInAt = FIXED_TIME;
-    });
-    updateDocument(home, 'jobs', (doc) => {
-      const entry = {
-        id: jobId,
-        source: 'linkedin',
-        sourceId: '4000000001',
-        url: 'https://www.linkedin.com/jobs/view/4000000001/',
-        title: 'Backend Engineer',
-        company: 'Acme',
-        location: 'Remote',
-        easyApply: true,
-        status: 'potential',
-        selectedProfileId: 'backend',
-        workType: 'remote',
-        descriptionSha256: null,
-        alternates: [],
-      };
-      entry.cvDecision = buildCvDecisionRecord(
+  const home = join(makeTmp(t), 'home');
+  initHome(home);
+  const profileDir = join(home, 'browser-profile');
+  mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(profileDir, 'Cookies'), 'li-cookie');
+  updateDocument(home, 'profiles', (doc) => {
+    const p = upsertProfile(
+      doc,
+      {
+        id: 'backend',
+        name: 'Backend',
+        description: 'Backend roles',
+        cvId,
+        cvTitle: 'Backend CV',
+        tags: ['Backend', 'Python'],
+        search: { keywords: ['Python'], locations: ['Remote'], workTypes: ['remote'], seniority: ['mid-senior'], postedWithin: 'week' },
+      },
+      FIXED_TIME,
+    );
+    writeFileSync(join(home, 'pdfs/backend.pdf'), '%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n', { mode: 0o600 });
+    p.pdf = { autoGenerate: false, ownPdf: 'pdfs/backend.pdf' };
+  });
+  updateDocument(home, 'config', (config) => {
+    setApplicant(
+      config,
+      { firstName: 'Alex', lastName: 'Example', email: 'alex@example.com', phone: '+84 123 456 789', location: 'Remote', currentCompany: 'Acme', links: [], cvId },
+      { confirmed: true, now: FIXED_TIME },
+    );
+    enableApply(config, 'linkedin', true, FIXED_TIME);
+    if (extraJob?.source) enableApply(config, extraJob.source, true, FIXED_TIME);
+    if (withDescription) setInboxUploadConsent(config, 'granted', { acceptUpload: true, now: FIXED_TIME });
+    config.autoSubmit.dailyCap = 3;
+    config.browser.profileDir = 'browser-profile';
+    config.browser.signedInAt = FIXED_TIME;
+  });
+  const profilesDoc = readDocument(home, 'profiles');
+  updateDocument(home, 'jobs', (doc) => {
+    const sourceId = jobId.split(':')[1] || '4000000001';
+    const entry = {
+      id: jobId,
+      source: 'linkedin',
+      sourceId,
+      url: `https://www.linkedin.com/jobs/view/${sourceId}/`,
+      title: 'Backend Engineer',
+      company: 'Acme',
+      location: 'Remote',
+      easyApply,
+      status: 'potential',
+      selectedProfileId: 'backend',
+      workType: 'remote',
+      descriptionSha256: null,
+      alternates: [],
+    };
+    if (withDescription) {
+      writeJobDescription(home, entry, 'Backend Python engineer building distributed services.', { source: 'detail-page', now: FIXED_TIME });
+    }
+    entry.cvDecision = buildCvDecisionRecord(
+      home,
+      profilesDoc,
+      entry,
+      {
+        action: 'use',
+        cvId,
+        profileId: 'backend',
+        overlapPercent: 100,
+        jobTags: ['Backend', 'Python'],
+        jobTagSource: 'input',
+        matchedTags: ['Backend', 'Python'],
+        matchedSkills: ['Python'],
+        matchedRoles: ['Backend'],
+        missingTags: [],
+        missingSkills: [],
+      },
+      FIXED_TIME,
+    );
+    doc.jobs[jobId] = entry;
+    if (extraJob) {
+      if (withDescription) {
+        writeJobDescription(home, extraJob, 'Backend Python engineer building distributed services.', { source: 'board-api', now: FIXED_TIME });
+      }
+      extraJob.cvDecision = buildCvDecisionRecord(
         home,
-        readDocument(home, 'profiles'),
-        entry,
+        profilesDoc,
+        extraJob,
         {
           action: 'use',
           cvId,
@@ -787,49 +821,37 @@ test('apply-run readLinkedIn and linkedinOutcomeNow stop on rate-limited and net
         },
         FIXED_TIME,
       );
-      doc.jobs[jobId] = entry;
+      doc.jobs[extraJob.id] = extraJob;
+    }
+  });
+  bindApplicationsAccount(home, { account: { email: 'alex@example.com' } }, { now: FIXED_TIME });
+  if (withCompleteForm || withPartialForm) {
+    const sourceId = jobId.split(':')[1] || '4000000001';
+    saveForm(home, jobId, {
+      source: 'linkedin',
+      formUrl: `https://www.linkedin.com/jobs/view/${sourceId}/`,
+      readFrom: `https://www.linkedin.com/jobs/view/${sourceId}/`,
+      fetchedAt: APPLY_NOW,
+      fields: [],
+      standard: [],
+      onScreenOnly: [],
+      progress: {
+        state: withCompleteForm ? 'complete' : 'partial',
+        complete: withCompleteForm,
+        needs: withCompleteForm ? null : 'needs-cv',
+        step: { current: withCompleteForm ? 2 : 1, total: 2 },
+        unsavable: false,
+        updatedAt: APPLY_NOW,
+        completedAt: withCompleteForm ? APPLY_NOW : null,
+      },
     });
-    bindApplicationsAccount(home, { account: { email: 'alex@example.com' } }, { now: FIXED_TIME });
-    const plan = prepareApply(home, jobId, { now: '2026-12-10T03:00:00.000Z', timeZone: TZ });
-    assert.equal(plan.ready, true);
-    return home;
-  };
-
-  for (const state of ['rate-limited', 'network-unreachable']) {
-    const home = setupApplyHome();
-    let readCalled = false;
-    const res = fillApply(home, jobId, {
-      now: '2026-12-10T03:00:00.000Z',
-      timeZone: TZ,
-      limits: FAST_LIMITS,
-      random: () => 0,
-      linkedinBrowserFactory: () => ({
-        open() {},
-        close() {},
-        wait() {},
-        resetProfile() {},
-        removeProfile() {},
-        discardAndClose() {},
-        wasClicked: () => false,
-        pageState: () => ({ state, reason: `stopped: ${state}`, url: 'https://www.linkedin.com/jobs/view/4000000001/' }),
-        read() {
-          readCalled = true;
-          throw new Error('read() must not be called on non-ok pageState');
-        },
-        reviewShots: () => ['review-1.png'],
-        stopShot: () => null,
-      }),
-    });
-    assert.equal(readCalled, false);
-    assert.equal(res.outcome, 'stopped');
-    assert.equal(res.kind, state === 'rate-limited' ? 'limit' : 'error');
   }
+  return { home, jobId, cvId };
+}
 
-  const sendHome = setupApplyHome();
-  const prepPlan = prepareApply(sendHome, jobId, { now: '2026-12-10T03:00:00.000Z', timeZone: TZ });
-  const pdfName = prepPlan.pdf.name;
+function makeLinkedInModels(pdfName, url = 'https://www.linkedin.com/jobs/view/4000000001/') {
   const reviewModel = {
-    url: 'https://www.linkedin.com/jobs/view/4000000001/',
+    url,
     sensitiveInputs: 0,
     challenge: false,
     otherDialogs: [],
@@ -849,70 +871,152 @@ test('apply-run readLinkedIn and linkedinOutcomeNow stop on rate-limited and net
       footer: [{ text: 'Submit application', ref: 'e9', disabled: false }],
     },
   };
-  const makeReviewBrowser = () => {
-    let step = 0;
-    let uploaded = false;
-    return {
-      open() {},
-      close() {},
-      wait() {},
-      resetProfile() {},
-      removeProfile() {},
-      discardAndClose() {},
-      wasClicked: () => false,
-      installUploadHook() {},
-      uploadTargets: () => 1,
-      upload() {
-        uploaded = true;
-      },
-      press(ref) {
-        if (ref === 'e8') step = 1;
-      },
-      pageState: () => ({ state: 'ok', reason: 'ok', url: reviewModel.url }),
-      read: () =>
-        step === 0
-          ? {
-              url: reviewModel.url,
-              sensitiveInputs: 0,
-              challenge: false,
-              otherDialogs: [],
-              alerts: [],
-              dialog: {
-                final: false,
-                review: false,
-                pageKey: 'step-0',
-                heading: 'Resume',
-                pages: '50%',
-                contact: { email: { onScreen: 'alex@example.com' }, phoneCountry: { onScreen: 'Vietnam (+84)' }, phone: { onScreen: '123456789' } },
-                resume: { rows: uploaded ? [{ id: 'r1', name: pdfName, checked: true }] : [] },
-                uploadRef: 'e5',
-                questions: [],
-                errors: [],
-                follow: null,
-                text: `alex@example.com ${pdfName}`,
-                footer: [{ text: 'Review', ref: 'e8', disabled: false }],
-              },
-            }
-          : reviewModel,
-      reviewShots: () => ['review-1.png'],
-      stopShot: () => null,
+  const makeBrowserFactory = ({ onOpen, onRead, onPress, onUpload } = {}) => {
+    let opens = 0;
+    let closes = 0;
+    let discards = 0;
+    return () => {
+      let step = 0;
+      let uploaded = false;
+      return {
+        open() {
+          opens += 1;
+          onOpen?.(opens);
+        },
+        close() {
+          closes += 1;
+        },
+        wait() {},
+        resetProfile() {},
+        removeProfile() {},
+        discardAndClose() {
+          discards += 1;
+        },
+        wasClicked: () => false,
+        installUploadHook() {},
+        uploadTargets: () => 1,
+        upload() {
+          onUpload?.();
+          uploaded = true;
+        },
+        press(ref, action) {
+          onPress?.(ref, action);
+          if (ref === 'e8') step = 1;
+        },
+        pageState: () => ({ state: 'ok', reason: 'ok', url }),
+        read: () => {
+          onRead?.(step, opens);
+          return step === 0
+            ? {
+                url,
+                sensitiveInputs: 0,
+                challenge: false,
+                otherDialogs: [],
+                alerts: [],
+                dialog: {
+                  final: false,
+                  review: false,
+                  pageKey: 'step-0',
+                  heading: 'Resume',
+                  pages: '50%',
+                  contact: { email: { onScreen: 'alex@example.com' }, phoneCountry: { onScreen: 'Vietnam (+84)' }, phone: { onScreen: '123456789' } },
+                  resume: { rows: uploaded ? [{ id: 'r1', name: pdfName, checked: true }] : [] },
+                  uploadRef: 'e5',
+                  questions: [],
+                  errors: [],
+                  follow: null,
+                  text: `alex@example.com ${pdfName}`,
+                  footer: [{ text: 'Review', ref: 'e8', disabled: false }],
+                },
+              }
+            : reviewModel;
+        },
+        reviewShots: () => ['review-1.png'],
+        stopShot: () => null,
+      };
     };
   };
+  return { reviewModel, makeBrowserFactory };
+}
+
+test('apply-run readLinkedIn and linkedinOutcomeNow stop on rate-limited and network-unreachable before browser.read()', (t) => {
+  const { home: baseHome, jobId } = setupLinkedInApplyHome(t);
+  const basePlan = prepareApply(baseHome, jobId, { now: APPLY_NOW, timeZone: TZ });
+  assert.equal(basePlan.ready, true);
+
+  for (const state of ['rate-limited', 'network-unreachable']) {
+    const { home } = setupLinkedInApplyHome(t);
+    assert.equal(prepareApply(home, jobId, { now: APPLY_NOW, timeZone: TZ }).ready, true);
+    let readCalled = false;
+    let opens = 0;
+    const sleeps = [];
+    const res = fillApply(home, jobId, {
+      now: APPLY_NOW,
+      timeZone: TZ,
+      limits: FAST_LIMITS,
+      random: () => 0,
+      sleep: (ms) => sleeps.push(ms),
+      linkedinBrowserFactory: () => ({
+        open() {
+          opens += 1;
+        },
+        close() {},
+        wait() {},
+        resetProfile() {},
+        removeProfile() {},
+        discardAndClose() {},
+        wasClicked: () => false,
+        pageState: () => ({ state, reason: `stopped: ${state}`, url: 'https://www.linkedin.com/jobs/view/4000000001/' }),
+        read() {
+          readCalled = true;
+          throw new Error('read() must not be called on non-ok pageState');
+        },
+        reviewShots: () => ['review-1.png'],
+        stopShot: () => null,
+      }),
+    });
+    assert.equal(readCalled, false);
+    assert.equal(res.outcome, 'stopped');
+    assert.equal(res.kind, state === 'rate-limited' ? 'limit' : 'error');
+    const access = readLinkedInAccess(home, { now: APPLY_NOW, timeZone: TZ });
+    if (state === 'network-unreachable') {
+      assert.equal(opens, 3);
+      assert.deepEqual(sleeps, [NETWORK_RETRY_DELAY_MS, NETWORK_RETRY_DELAY_MS]);
+      assert.equal(access.pageLoads.used, 3);
+      assert.equal(access.rest.active, true);
+      assert.equal(access.rest.kind, CASE_NETWORK);
+      assert.equal(FORBIDDEN_ADVICE.test(`${res.reason} ${res.next}`), false);
+    } else {
+      assert.equal(opens, 1);
+      assert.deepEqual(sleeps, []);
+      assert.equal(access.pageLoads.used, 1);
+      assert.equal(access.rest.active, true);
+      assert.equal(access.rest.kind, CASE_REFUSED);
+      assert.equal(FORBIDDEN_ADVICE.test(`${res.reason} ${res.next}`), false);
+    }
+  }
+
+  const { home: sendHome } = setupLinkedInApplyHome(t);
+  const prepPlan = prepareApply(sendHome, jobId, { now: APPLY_NOW, timeZone: TZ });
+  const pdfName = prepPlan.pdf.name;
+  const { reviewModel, makeBrowserFactory } = makeLinkedInModels(pdfName);
   const readRes = fillApply(sendHome, jobId, {
-    now: '2026-12-10T03:00:00.000Z',
+    now: APPLY_NOW,
     timeZone: TZ,
     limits: FAST_LIMITS,
     random: () => 0,
-    linkedinBrowserFactory: makeReviewBrowser,
+    sleep: () => {},
+    linkedinBrowserFactory: makeBrowserFactory(),
   });
   assert.equal(readRes.kind, 'read', JSON.stringify(readRes));
-  prepareApply(sendHome, jobId, { now: '2026-12-10T03:00:00.000Z', timeZone: TZ });
+  prepareApply(sendHome, jobId, { now: APPLY_NOW, timeZone: TZ });
   const fillRes = fillApply(sendHome, jobId, {
-    now: '2026-12-10T03:00:00.000Z',
+    now: APPLY_NOW,
     timeZone: TZ,
     limits: FAST_LIMITS,
     random: () => 0,
-    linkedinBrowserFactory: makeReviewBrowser,
+    sleep: () => {},
+    linkedinBrowserFactory: makeBrowserFactory(),
   });
   assert.equal(fillRes.outcome, 'review', JSON.stringify(fillRes));
   let submitted = false;
@@ -920,7 +1024,7 @@ test('apply-run readLinkedIn and linkedinOutcomeNow stop on rate-limited and net
   const sendRes = sendApply(sendHome, jobId, {
     token: fillRes.sendToken,
     account: { email: 'alex@example.com' },
-    now: '2026-12-10T03:00:00.000Z',
+    now: APPLY_NOW,
     timeZone: TZ,
     limits: FAST_LIMITS,
     random: () => 0,
@@ -954,4 +1058,782 @@ test('apply-run readLinkedIn and linkedinOutcomeNow stop on rate-limited and net
   assert.equal(postSubmitReadCalled, false);
   assert.equal(sendRes.outcome, 'unconfirmed');
   assert.equal(sendRes.kind, 'limit');
+  assert.equal(sendRes.case, CASE_REFUSED);
+  assert.equal(readLinkedInAccess(sendHome, { now: APPLY_NOW, timeZone: TZ }).rest.kind, CASE_REFUSED);
+});
+
+test('LinkedIn Easy Apply pre-start rest and remaining-pages gate (1 for complete, 2 for unread/partial, 0 for send)', (t) => {
+  // Active rest blocks prepareApply and fillApply
+  {
+    const { home, jobId } = setupLinkedInApplyHome(t, { withCompleteForm: true });
+    updateLinkedInAccess(home, (l) => recordLinkedInRest(l, classifyLinkedInIssue({ httpStatus: 429 }), { now: APPLY_NOW, timeZone: TZ }));
+    const blockedPrep = prepareApply(home, jobId, { now: APPLY_NOW, timeZone: TZ });
+    assert.equal(blockedPrep.ready, false);
+    assert.match(blockedPrep.gates.find((g) => g.gate === 'limits').reason, /resting until/);
+
+    resumeLinkedInRest(readDocument(home, 'pending').limits, { mode: 'opened-linkedin', now: APPLY_NOW, timeZone: TZ });
+    updateLinkedInAccess(home, (l) => resumeLinkedInRest(l, { mode: 'opened-linkedin', now: APPLY_NOW, timeZone: TZ }));
+    const okPrep = prepareApply(home, jobId, { now: APPLY_NOW, timeZone: TZ });
+    assert.equal(okPrep.ready, true);
+
+    updateLinkedInAccess(home, (l) => recordLinkedInRest(l, classifyLinkedInIssue({ error: new BrowserError('net::ERR_CONNECTION_RESET') }), { now: APPLY_NOW, timeZone: TZ }));
+    assert.throws(
+      () => fillApply(home, jobId, { now: APPLY_NOW, timeZone: TZ, limits: FAST_LIMITS, sleep: () => {}, linkedinBrowserFactory: () => { throw new Error('must not open'); } }),
+      /resting until/,
+    );
+  }
+
+  // 29/30 used: unread and partial forms block (need 2), complete form passes (needs 1) and send succeeds at 30/30
+  for (const opts of [{}, { withPartialForm: true }]) {
+    const { home, jobId } = setupLinkedInApplyHome(t, opts);
+    assert.equal(prepareApply(home, jobId, { now: APPLY_NOW, timeZone: TZ }).ready, true);
+    updateLinkedInAccess(home, (l) => recordLinkedInPageLoads(l, 29, APPLY_NOW));
+    assert.throws(
+      () => fillApply(home, jobId, { now: APPLY_NOW, timeZone: TZ, limits: FAST_LIMITS, sleep: () => {}, linkedinBrowserFactory: () => { throw new Error('must not open'); } }),
+      /needs at least 2/,
+    );
+    const blockedPrep = prepareApply(home, jobId, { now: APPLY_NOW, timeZone: TZ });
+    assert.equal(blockedPrep.ready, false);
+    assert.match(blockedPrep.gates.find((g) => g.gate === 'limits').reason, /Only 1 of today's cautious limit of 30 LinkedIn page loads remain.*needs at least 2/);
+  }
+
+  {
+    const { home, jobId } = setupLinkedInApplyHome(t, { withCompleteForm: true });
+    updateLinkedInAccess(home, (l) => recordLinkedInPageLoads(l, 29, APPLY_NOW));
+    const prep = prepareApply(home, jobId, { now: APPLY_NOW, timeZone: TZ });
+    assert.equal(prep.ready, true, JSON.stringify(prep.gates));
+    const { reviewModel, makeBrowserFactory } = makeLinkedInModels(prep.pdf.name);
+    const filled = fillApply(home, jobId, {
+      now: APPLY_NOW,
+      timeZone: TZ,
+      limits: FAST_LIMITS,
+      random: () => 0,
+      sleep: () => {},
+      linkedinBrowserFactory: makeBrowserFactory(),
+    });
+    assert.equal(filled.outcome, 'review');
+    assert.equal(readLinkedInAccess(home, { now: APPLY_NOW, timeZone: TZ }).pageLoads.used, 30);
+
+    let sentSubmitted = false;
+    const sent = sendApply(home, jobId, {
+      token: filled.sendToken,
+      account: { email: 'alex@example.com' },
+      now: APPLY_NOW,
+      timeZone: TZ,
+      limits: FAST_LIMITS,
+      random: () => 0,
+      browserFactory: () => { throw new Error('unused'); },
+      linkedinBrowserFactory: () => ({
+        open() {},
+        close() {},
+        wait() {},
+        resetProfile() {},
+        removeProfile() {},
+        discardAndClose() {},
+        wasClicked: () => sentSubmitted,
+        pageState: () => ({ state: 'ok', reason: 'ok', url: reviewModel.url }),
+        read: () => (sentSubmitted
+          ? { url: reviewModel.url, sensitiveInputs: 0, challenge: false, otherDialogs: [], alerts: [], toasts: ['Your application was sent to Acme!'], dialog: null, applied: true }
+          : reviewModel),
+        submit() { sentSubmitted = true; },
+        screenshot() {},
+        reviewShots: () => ['review-1.png'],
+        stopShot: () => null,
+      }),
+    });
+    assert.equal(sent.outcome, 'sent');
+    assert.equal(readLinkedInAccess(home, { now: APPLY_NOW, timeZone: TZ }).pageLoads.used, 30);
+
+    // 30/30 blocks even complete form
+    const { home: fullHome, jobId: fullJob } = setupLinkedInApplyHome(t, { withCompleteForm: true });
+    updateLinkedInAccess(fullHome, (l) => recordLinkedInPageLoads(l, 30, APPLY_NOW));
+    const zeroPrep = prepareApply(fullHome, fullJob, { now: APPLY_NOW, timeZone: TZ });
+    assert.equal(zeroPrep.ready, false);
+    assert.match(zeroPrep.gates.find((g) => g.gate === 'limits').reason, /Today's cautious limit of 30 LinkedIn page loads is used up/);
+  }
+});
+
+test('LinkedIn open-page transient network drop retries once, clears rest streak on success, and never retries past 30/day', (t) => {
+  // Recovery after 1 transient BrowserError clears preserved rest streak
+  {
+    const { home, jobId } = setupLinkedInApplyHome(t, { withCompleteForm: true });
+    const prep = prepareApply(home, jobId, { now: APPLY_NOW, timeZone: TZ });
+    updateLinkedInAccess(home, (l) => {
+      recordLinkedInRest(l, classifyLinkedInIssue({ error: new BrowserError('net::ERR_CONNECTION_RESET') }), { now: APPLY_NOW, timeZone: TZ });
+      resumeLinkedInRest(l, { mode: 'network-changed', now: APPLY_NOW, timeZone: TZ });
+    });
+    assert.equal(readLinkedInAccess(home, { now: APPLY_NOW, timeZone: TZ }).rest.streak, 1);
+
+    const { makeBrowserFactory } = makeLinkedInModels(prep.pdf.name);
+    let opens = 0;
+    const sleeps = [];
+    const res = fillApply(home, jobId, {
+      now: APPLY_NOW,
+      timeZone: TZ,
+      limits: FAST_LIMITS,
+      random: () => 0,
+      sleep: (ms) => sleeps.push(ms),
+      linkedinBrowserFactory: makeBrowserFactory({
+        onOpen(n) {
+          opens = n;
+          if (n === 1) throw new BrowserError('net::ERR_CONNECTION_RESET');
+        },
+      }),
+    });
+    assert.equal(res.outcome, 'review');
+    assert.equal(opens, 2);
+    assert.deepEqual(sleeps, [NETWORK_RETRY_DELAY_MS]);
+    const access = readLinkedInAccess(home, { now: APPLY_NOW, timeZone: TZ });
+    assert.equal(access.pageLoads.used, 2);
+    assert.equal(access.rest.streak, 0);
+    assert.equal(readOptionalDocument(home, 'pending').limits.linkedin.rest.clearedReason, 'successful-read');
+  }
+
+  // Starting at 29/30 with complete form: attempt 1 fails with network drop, stops without retrying past 30
+  {
+    const { home, jobId } = setupLinkedInApplyHome(t, { withCompleteForm: true });
+    updateLinkedInAccess(home, (l) => recordLinkedInPageLoads(l, 29, APPLY_NOW));
+    assert.equal(prepareApply(home, jobId, { now: APPLY_NOW, timeZone: TZ }).ready, true);
+    let opens = 0;
+    const sleeps = [];
+    const res = fillApply(home, jobId, {
+      now: APPLY_NOW,
+      timeZone: TZ,
+      limits: FAST_LIMITS,
+      random: () => 0,
+      sleep: (ms) => sleeps.push(ms),
+      linkedinBrowserFactory: () => ({
+        open() {
+          opens += 1;
+          throw new BrowserError('net::ERR_CONNECTION_RESET');
+        },
+        close() {},
+        wait() {},
+        resetProfile() {},
+        removeProfile() {},
+        discardAndClose() {},
+        wasClicked: () => false,
+        pageState: () => ({ state: 'ok', reason: 'ok', url: 'https://www.linkedin.com/jobs/view/4000000001/' }),
+        read() { throw new Error('unused'); },
+        reviewShots: () => [],
+        stopShot: () => null,
+      }),
+    });
+    assert.equal(res.outcome, 'stopped');
+    assert.equal(res.kind, 'error');
+    assert.equal(res.case, CASE_NETWORK);
+    assert.equal(opens, 1);
+    assert.deepEqual(sleeps, []);
+    const access = readLinkedInAccess(home, { now: APPLY_NOW, timeZone: TZ });
+    assert.equal(access.pageLoads.used, 30);
+    assert.equal(access.rest.active, true);
+    assert.equal(access.rest.kind, CASE_NETWORK);
+  }
+});
+
+test('LinkedIn mid-form network drop never retries and records 30m rest', (t) => {
+  const { home, jobId } = setupLinkedInApplyHome(t, { withCompleteForm: true });
+  const prep = prepareApply(home, jobId, { now: APPLY_NOW, timeZone: TZ });
+  const { makeBrowserFactory } = makeLinkedInModels(prep.pdf.name);
+  let opens = 0;
+  let closed = false;
+  let discarded = false;
+  const sleeps = [];
+  const baseFactory = makeBrowserFactory({
+    onOpen(n) { opens = n; },
+    onUpload() { throw new BrowserError('net::ERR_CONNECTION_CLOSED'); },
+  });
+  const res = fillApply(home, jobId, {
+    now: APPLY_NOW,
+    timeZone: TZ,
+    limits: FAST_LIMITS,
+    random: () => 0,
+    sleep: (ms) => sleeps.push(ms),
+    linkedinBrowserFactory: () => {
+      const b = baseFactory();
+      return {
+        ...b,
+        close() { closed = true; },
+        discardAndClose() { discarded = true; },
+      };
+    },
+  });
+  assert.equal(res.outcome, 'stopped');
+  assert.equal(res.kind, 'error');
+  assert.equal(res.case, CASE_NETWORK);
+  assert.equal(opens, 1);
+  assert.deepEqual(sleeps, []);
+  assert.equal(closed, true);
+  assert.equal(discarded, false);
+  assert.equal(readApplyLock(home, APPLY_NOW), null);
+  const access = readLinkedInAccess(home, { now: APPLY_NOW, timeZone: TZ });
+  assert.equal(access.rest.active, true);
+  assert.equal(access.rest.kind, CASE_NETWORK);
+  assert.equal(access.rest.sourceCommand, 'apply-fill');
+});
+
+test('LinkedIn handles all non-ok pageState values, HTTP 429/999 BrowserErrors, and pageNotice refusals without retrying', (t) => {
+  const cases = [
+    { label: 'rate-limited', pageState: { state: 'rate-limited', reason: 'HTTP 429', url: 'https://www.linkedin.com/jobs/view/4000000001/' }, kind: 'limit', expectedCase: CASE_REFUSED },
+    { label: 'checkpoint', pageState: { state: 'checkpoint', reason: 'Checkpoint', url: 'https://www.linkedin.com/checkpoint/challenge/' }, kind: 'verification', expectedCase: CASE_REFUSED },
+    { label: 'captcha', pageState: { state: 'captcha', reason: 'Captcha', url: 'https://www.linkedin.com/jobs/view/4000000001/' }, kind: 'captcha', expectedCase: CASE_REFUSED },
+    { label: 'signed-out', pageState: { state: 'signed-out', reason: 'Sign in wall', url: 'https://www.linkedin.com/login' }, kind: 'sign-in', expectedCase: CASE_REFUSED },
+    { label: 'off-site', pageState: { state: 'off-site', reason: 'Off site', url: 'https://example.com/' }, kind: 'host', expectedCase: null },
+    { label: 'unknown', pageState: { state: 'unknown', reason: 'No cookie', url: 'https://www.linkedin.com/jobs/view/4000000001/' }, kind: 'sign-in', expectedCase: null },
+    { label: 'http-429-err', openErr: new BrowserError('HTTP status 429 Too Many Requests'), kind: 'limit', expectedCase: CASE_REFUSED },
+    { label: 'http-999-err', readErr: new BrowserError('HTTP status 999 Request Denied'), kind: 'limit', expectedCase: CASE_REFUSED },
+    { label: 'notice-dialog', model: { url: 'https://www.linkedin.com/jobs/view/4000000001/', sensitiveInputs: 0, challenge: false, otherDialogs: [{ heading: 'Limit', text: 'You have reached a limit', isDiscardPrompt: false }], alerts: [], dialog: null }, kind: 'limit', expectedCase: CASE_REFUSED },
+  ];
+
+  for (const tc of cases) {
+    const { home, jobId } = setupLinkedInApplyHome(t, { withCompleteForm: true });
+    assert.equal(prepareApply(home, jobId, { now: APPLY_NOW, timeZone: TZ }).ready, true);
+    let opens = 0;
+    let closed = false;
+    let discarded = false;
+    const sleeps = [];
+    const res = fillApply(home, jobId, {
+      now: APPLY_NOW,
+      timeZone: TZ,
+      limits: FAST_LIMITS,
+      random: () => 0,
+      sleep: (ms) => sleeps.push(ms),
+      linkedinBrowserFactory: () => ({
+        open() {
+          opens += 1;
+          if (tc.openErr) throw tc.openErr;
+        },
+        close() { closed = true; },
+        wait() {},
+        resetProfile() {},
+        removeProfile() {},
+        discardAndClose() { discarded = true; },
+        wasClicked: () => false,
+        pageState: () => tc.pageState ?? { state: 'ok', reason: 'ok', url: 'https://www.linkedin.com/jobs/view/4000000001/' },
+        read() {
+          if (tc.readErr) throw tc.readErr;
+          return tc.model;
+        },
+        reviewShots: () => [],
+        stopShot: () => null,
+      }),
+    });
+    assert.equal(res.outcome, 'stopped', tc.label);
+    assert.equal(res.kind, tc.kind, tc.label);
+    assert.equal(opens, 1, tc.label);
+    assert.deepEqual(sleeps, [], tc.label);
+    if (tc.expectedCase === CASE_REFUSED) {
+      assert.equal(closed, true, tc.label);
+      assert.equal(discarded, false, tc.label);
+      assert.equal(res.case, CASE_REFUSED, tc.label);
+      const access = readLinkedInAccess(home, { now: APPLY_NOW, timeZone: TZ });
+      assert.equal(access.rest.active, true, tc.label);
+      assert.equal(access.rest.kind, CASE_REFUSED, tc.label);
+      assert.equal(Date.parse(access.rest.until) - Date.parse(APPLY_NOW), REFUSED_REST_BASE_MS, tc.label);
+    }
+  }
+});
+
+test('sendLinkedIn post-submit never retries on BrowserError or non-ok pageState, keeps pending, keeps inboxAction null, and records rest', (t) => {
+  const prepReview = (home, jobId) => {
+    const prep = prepareApply(home, jobId, { now: APPLY_NOW, timeZone: TZ });
+    const { reviewModel, makeBrowserFactory } = makeLinkedInModels(prep.pdf.name);
+    const fillRes = fillApply(home, jobId, {
+      now: APPLY_NOW,
+      timeZone: TZ,
+      limits: FAST_LIMITS,
+      random: () => 0,
+      sleep: () => {},
+      linkedinBrowserFactory: makeBrowserFactory(),
+    });
+    assert.equal(fillRes.outcome, 'review');
+    return { prep, fillRes, reviewModel };
+  };
+
+  // Post-click submit throws BrowserError (network drop and HTTP 429) -> skips awaitLinkedInOutcome polling
+  for (const scenario of [
+    { err: new BrowserError('net::ERR_CONNECTION_CLOSED'), expectedCase: CASE_NETWORK, expectedKind: 'error' },
+    { err: new BrowserError('HTTP 429 Too Many Requests'), expectedCase: CASE_REFUSED, expectedKind: 'limit' },
+  ]) {
+    const { home, jobId } = setupLinkedInApplyHome(t, { withCompleteForm: true, withDescription: true });
+    const planPush = planInboxPush(home, { account: { account: { email: 'alex@example.com' } }, jobIds: [jobId], prepare: true, now: APPLY_NOW });
+    const pushed = { job: { id: 'app-li-1', externalJobKey: jobId, inboxState: 'prepared', inboxRevision: 'rev-1' } };
+    recordInboxPush(home, jobId, { account: { account: { email: 'alex@example.com' } }, result: pushed, materialHash: planPush.calls[0].materialHash, now: APPLY_NOW });
+    const detail = {
+      account: { email: 'alex@example.com' },
+      job: {
+        id: 'app-li-1',
+        externalJobKey: jobId,
+        inboxState: 'approved',
+        inboxRevision: 'rev-2',
+        jobTitle: 'Backend Engineer',
+        company: 'Acme',
+        jobUrl: 'https://www.linkedin.com/jobs/view/4000000001/',
+        workType: 'remote',
+        description: 'Backend Python engineer building distributed services.',
+        cvId: 'cv-backend-1',
+        cvVersion: 1,
+        cvCurrentVersion: 1,
+        cvDeleted: false,
+        cvHasData: true,
+        selectedAnswerIds: [],
+        selectedAnswers: [],
+      },
+    };
+    const listCvs = { account: { email: 'alex@example.com' }, cvs: [{ id: 'cv-backend-1', title: 'Backend CV', updatedAt: FIXED_TIME, version: 1 }] };
+    const verified = verifyInboxApproval(home, jobId, { listCvs, detail, now: APPLY_NOW, timeZone: TZ });
+    assert.equal(verified.valid, true, JSON.stringify(verified));
+
+    const prepInbox = prepareApply(home, jobId, { inboxApproved: true, runId: 'run-post-1', now: APPLY_NOW, timeZone: TZ });
+    const { reviewModel, makeBrowserFactory } = makeLinkedInModels(prepInbox.pdf.name);
+    const fillRes = fillApply(home, jobId, {
+      runId: 'run-post-1',
+      now: APPLY_NOW,
+      timeZone: TZ,
+      limits: FAST_LIMITS,
+      random: () => 0,
+      sleep: () => {},
+      linkedinBrowserFactory: makeBrowserFactory(),
+    });
+    assert.equal(fillRes.outcome, 'review');
+
+    recordInboxClaim(home, jobId, {
+      account: { account: { email: 'alex@example.com' } },
+      claim: { attemptId: 'att-1', job: { id: 'app-li-1', externalJobKey: jobId, inboxState: 'sending', inboxRevision: 'rev-3' } },
+      now: APPLY_NOW,
+      timeZone: TZ,
+    });
+
+    let clicked = false;
+    let submitCalls = 0;
+    let postPageStateCalls = 0;
+    const sendRes = sendApply(home, jobId, {
+      token: fillRes.sendToken,
+      runId: 'run-post-1',
+      account: { email: 'alex@example.com' },
+      inboxClaim: { applicationId: 'app-li-1', attemptId: 'att-1', revision: 'rev-2' },
+      now: APPLY_NOW,
+      timeZone: TZ,
+      limits: FAST_LIMITS,
+      random: () => 0,
+      browserFactory: () => { throw new Error('unused'); },
+      linkedinBrowserFactory: () => ({
+        open() {},
+        close() {},
+        wait() {},
+        resetProfile() {},
+        removeProfile() {},
+        discardAndClose() {},
+        wasClicked: () => clicked,
+        pageState: () => {
+          if (clicked) postPageStateCalls += 1;
+          return { state: 'ok', reason: 'ok', url: reviewModel.url };
+        },
+        read: () => reviewModel,
+        submit() {
+          submitCalls += 1;
+          clicked = true;
+          throw scenario.err;
+        },
+        screenshot() {},
+        reviewShots: () => ['review-1.png'],
+        stopShot: () => null,
+      }),
+    });
+    assert.equal(submitCalls, 1);
+    assert.equal(postPageStateCalls, 0);
+    assert.equal(sendRes.outcome, 'unconfirmed');
+    assert.equal(sendRes.kind, scenario.expectedKind);
+    assert.equal(sendRes.case, scenario.expectedCase);
+    assert.equal(sendRes.inboxAction, null);
+    assert.equal(listPending(home).pending.length, 1);
+    const postPendingDoc = readOptionalDocument(home, 'pending');
+    assert.equal(postPendingDoc.claims.length, 1);
+    assert.equal(postPendingDoc.claims[0].status, 'submitted');
+    assert.equal(postPendingDoc.claims[0].runId, 'run-post-1');
+    abortApply(home, jobId, { now: APPLY_NOW, runId: 'run-post-1' });
+    assert.equal(readOptionalDocument(home, 'pending').claims.length, 1);
+    assert.throws(
+      () => prepareApply(home, jobId, { runId: 'run-other-2', now: APPLY_NOW, timeZone: TZ }),
+      /Another run already claimed the send/,
+    );
+    assert.match(sendRes.next, /never retry or resend/i);
+    assert.equal(readLinkedInAccess(home, { now: APPLY_NOW, timeZone: TZ }).rest.kind, scenario.expectedCase);
+    assert.equal(FORBIDDEN_ADVICE.test(`${sendRes.reason} ${sendRes.next}`), false);
+  }
+
+  // Post-submit pageState returns signed-out, checkpoint, captcha, rate-limited, or network-unreachable -> stops in 1 poll
+  for (const postState of [
+    { state: 'signed-out', expectedKind: 'sign-in', expectedCase: CASE_REFUSED },
+    { state: 'checkpoint', expectedKind: 'verification', expectedCase: CASE_REFUSED },
+    { state: 'captcha', expectedKind: 'captcha', expectedCase: CASE_REFUSED },
+    { state: 'rate-limited', expectedKind: 'limit', expectedCase: CASE_REFUSED },
+    { state: 'network-unreachable', expectedKind: 'error', expectedCase: CASE_NETWORK },
+  ]) {
+    const { home, jobId } = setupLinkedInApplyHome(t, { withCompleteForm: true });
+    const { fillRes, reviewModel } = prepReview(home, jobId);
+    let clicked = false;
+    let postPolls = 0;
+    let postReads = 0;
+    const sendRes = sendApply(home, jobId, {
+      token: fillRes.sendToken,
+      account: { email: 'alex@example.com' },
+      now: APPLY_NOW,
+      timeZone: TZ,
+      limits: FAST_LIMITS,
+      random: () => 0,
+      browserFactory: () => { throw new Error('unused'); },
+      linkedinBrowserFactory: () => ({
+        open() {},
+        close() {},
+        wait() {},
+        resetProfile() {},
+        removeProfile() {},
+        discardAndClose() {},
+        wasClicked: () => clicked,
+        pageState: () => {
+          if (!clicked) return { state: 'ok', reason: 'ok', url: reviewModel.url };
+          postPolls += 1;
+          return { state: postState.state, reason: `post ${postState.state}`, url: reviewModel.url };
+        },
+        read: () => {
+          if (clicked) postReads += 1;
+          return reviewModel;
+        },
+        submit() { clicked = true; },
+        screenshot() {},
+        reviewShots: () => ['review-1.png'],
+        stopShot: () => null,
+      }),
+    });
+    assert.equal(postPolls, 1, postState.state);
+    assert.equal(postReads, 0, postState.state);
+    assert.equal(sendRes.outcome, 'unconfirmed', postState.state);
+    assert.equal(sendRes.kind, postState.expectedKind, postState.state);
+    assert.equal(sendRes.case, postState.expectedCase, postState.state);
+    assert.equal(listPending(home).pending.length, 1, postState.state);
+    assert.equal(readLinkedInAccess(home, { now: APPLY_NOW, timeZone: TZ }).rest.kind, postState.expectedCase, postState.state);
+  }
+});
+
+test('sendLinkedIn pre-submit notClicked on CASE_NETWORK or CASE_REFUSED skips failed-submit streak, records rest, and emits inboxAction failed', (t) => {
+  for (const scenario of [
+    { err: new BrowserError('net::ERR_CONNECTION_RESET'), expectedCase: CASE_NETWORK, expectedKind: 'error' },
+    { err: new BrowserError('HTTP 429 Too Many Requests'), expectedCase: CASE_REFUSED, expectedKind: 'limit' },
+  ]) {
+    const { home, jobId } = setupLinkedInApplyHome(t, { withCompleteForm: true, withDescription: true });
+    const planPush = planInboxPush(home, { account: { account: { email: 'alex@example.com' } }, jobIds: [jobId], prepare: true, now: APPLY_NOW });
+    recordInboxPush(home, jobId, {
+      account: { account: { email: 'alex@example.com' } },
+      result: { job: { id: 'app-li-pre-1', externalJobKey: jobId, inboxState: 'prepared', inboxRevision: 'rev-0' } },
+      materialHash: planPush.calls[0].materialHash,
+      now: APPLY_NOW,
+    });
+    verifyInboxApproval(home, jobId, {
+      listCvs: { account: { email: 'alex@example.com' }, cvs: [{ id: 'cv-backend-1', title: 'Backend CV', updatedAt: FIXED_TIME, version: 1 }] },
+      detail: {
+        account: { email: 'alex@example.com' },
+        job: {
+          id: 'app-li-pre-1',
+          externalJobKey: jobId,
+          inboxState: 'approved',
+          inboxRevision: 'rev-1',
+          jobTitle: 'Backend Engineer',
+          company: 'Acme',
+          jobUrl: 'https://www.linkedin.com/jobs/view/4000000001/',
+          workType: 'remote',
+          description: 'Backend Python engineer building distributed services.',
+          cvId: 'cv-backend-1',
+          cvVersion: 1,
+          cvCurrentVersion: 1,
+          cvDeleted: false,
+          cvHasData: true,
+          selectedAnswerIds: [],
+          selectedAnswers: [],
+        },
+      },
+      now: APPLY_NOW,
+      timeZone: TZ,
+    });
+    const prep = prepareApply(home, jobId, { inboxApproved: true, runId: 'run-pre-1', now: APPLY_NOW, timeZone: TZ });
+    const { reviewModel, makeBrowserFactory } = makeLinkedInModels(prep.pdf.name);
+    const fillRes = fillApply(home, jobId, {
+      runId: 'run-pre-1',
+      now: APPLY_NOW,
+      timeZone: TZ,
+      limits: FAST_LIMITS,
+      random: () => 0,
+      sleep: () => {},
+      linkedinBrowserFactory: makeBrowserFactory(),
+    });
+    assert.equal(fillRes.outcome, 'review');
+
+    recordInboxClaim(home, jobId, {
+      account: { account: { email: 'alex@example.com' } },
+      claim: { attemptId: 'att-pre-1', job: { id: 'app-li-pre-1', externalJobKey: jobId, inboxState: 'sending', inboxRevision: 'rev-2' } },
+      now: APPLY_NOW,
+      timeZone: TZ,
+    });
+
+    let closed = false;
+    const sendRes = sendApply(home, jobId, {
+      token: fillRes.sendToken,
+      runId: 'run-pre-1',
+      account: { email: 'alex@example.com' },
+      inboxClaim: { applicationId: 'app-li-pre-1', attemptId: 'att-pre-1', revision: 'rev-1' },
+      now: APPLY_NOW,
+      timeZone: TZ,
+      limits: FAST_LIMITS,
+      random: () => 0,
+      browserFactory: () => { throw new Error('unused'); },
+      linkedinBrowserFactory: () => ({
+        open() {},
+        close() { closed = true; },
+        wait() {},
+        resetProfile() {},
+        removeProfile() {},
+        discardAndClose() {},
+        wasClicked: () => false,
+        pageState: () => ({ state: 'ok', reason: 'ok', url: reviewModel.url }),
+        read: () => reviewModel,
+        submit() { throw scenario.err; },
+        reviewShots: () => ['review-1.png'],
+        stopShot: () => null,
+      }),
+    });
+    assert.equal(closed, true);
+    assert.equal(sendRes.outcome, 'stopped');
+    assert.equal(sendRes.kind, scenario.expectedKind);
+    assert.equal(sendRes.case, scenario.expectedCase);
+    assert.deepEqual(sendRes.inboxAction, {
+      tool: 'report_job_submission',
+      args: { applicationId: 'app-li-pre-1', attemptId: 'att-pre-1', outcome: 'failed' },
+      reason: 'definite-pre-submit-failure',
+    });
+    assert.equal(listPending(home).pending.length, 0);
+    assert.deepEqual(readOptionalDocument(home, 'pending').claims, []);
+    assert.equal(readApplyLock(home, APPLY_NOW), null);
+    assert.equal(readOptionalDocument(home, 'pending').limits.streaks.failedSubmits, 0);
+    assert.equal(readLinkedInAccess(home, { now: APPLY_NOW, timeZone: TZ }).rest.kind, scenario.expectedCase);
+  }
+});
+
+test('CVBuilderKit inbox verify and claim block LinkedIn Easy Apply while resting, allow Greenhouse and handoffs, and unblock after resume', (t) => {
+  const ghJob = {
+    id: 'greenhouse:7001',
+    source: 'greenhouse',
+    sourceId: '7001',
+    board: 'acme',
+    region: 'us',
+    url: 'https://job-boards.greenhouse.io/acme/jobs/7001',
+    title: 'Backend Engineer',
+    company: 'Acme',
+    location: 'Remote',
+    status: 'potential',
+    selectedProfileId: 'backend',
+    workType: 'remote',
+    descriptionSha256: null,
+    alternates: [],
+  };
+  const { home, jobId } = setupLinkedInApplyHome(t, { withCompleteForm: true, withDescription: true, extraJob: ghJob });
+  updateDocument(home, 'jobs', (doc) => {
+    const ext = {
+      id: 'linkedin:4000000002',
+      source: 'linkedin',
+      sourceId: '4000000002',
+      url: 'https://www.linkedin.com/jobs/view/4000000002/',
+      title: 'External LinkedIn Role',
+      company: 'Acme',
+      location: 'Remote',
+      easyApply: false,
+      status: 'potential',
+      selectedProfileId: 'backend',
+      workType: 'remote',
+      descriptionSha256: null,
+      alternates: [],
+    };
+    writeJobDescription(home, ext, 'Backend Python engineer building distributed services.', { source: 'detail-page', now: FIXED_TIME });
+    ext.cvDecision = buildCvDecisionRecord(
+      home,
+      readDocument(home, 'profiles'),
+      ext,
+      {
+        action: 'use',
+        cvId: 'cv-backend-1',
+        profileId: 'backend',
+        overlapPercent: 100,
+        jobTags: ['Backend', 'Python'],
+        jobTagSource: 'input',
+        matchedTags: ['Backend', 'Python'],
+        matchedSkills: ['Python'],
+        matchedRoles: ['Backend'],
+        missingTags: [],
+        missingSkills: [],
+      },
+      FIXED_TIME,
+    );
+    doc.jobs[ext.id] = ext;
+  });
+  saveForm(home, ghJob.id, {
+    source: 'greenhouse',
+    board: 'acme',
+    formUrl: ghJob.url,
+    readFrom: 'https://boards-api.greenhouse.io/v1/boards/acme/jobs/7001?questions=true',
+    page: { url: ghJob.url, region: 'us' },
+    fetchedAt: APPLY_NOW,
+    fields: [],
+    standard: [],
+    onScreenOnly: [],
+  });
+
+  const account = { account: { email: 'alex@example.com' } };
+  const listCvs = { account: { email: 'alex@example.com' }, cvs: [{ id: 'cv-backend-1', title: 'Backend CV', updatedAt: FIXED_TIME, version: 1 }] };
+  const pushAll = planInboxPush(home, { account, jobIds: [jobId, ghJob.id, 'linkedin:4000000002'], prepare: true, now: APPLY_NOW });
+  assert.equal(pushAll.calls.length, 3);
+  const byJob = new Map(pushAll.calls.map((c) => [c.jobId, c]));
+
+  const makeDetail = (jId, appId, url, rev) => ({
+    account: { email: 'alex@example.com' },
+    job: {
+      id: appId,
+      externalJobKey: jId,
+      inboxState: 'approved',
+      inboxRevision: rev,
+      jobTitle: readDocument(home, 'jobs').jobs[jId].title,
+      company: 'Acme',
+      jobUrl: url,
+      workType: 'remote',
+      description: 'Backend Python engineer building distributed services.',
+      cvId: 'cv-backend-1',
+      cvVersion: 1,
+      cvCurrentVersion: 1,
+      cvDeleted: false,
+      cvHasData: true,
+      selectedAnswerIds: [],
+      selectedAnswers: [],
+    },
+  });
+
+  for (const [jId, appId, rev] of [
+    [jobId, 'app-li', 'rev-li-1'],
+    [ghJob.id, 'app-gh', 'rev-gh-1'],
+    ['linkedin:4000000002', 'app-ext', 'rev-ext-1'],
+  ]) {
+    recordInboxPush(
+      home,
+      jId,
+      { account, result: { job: { id: appId, externalJobKey: jId, inboxState: 'prepared', inboxRevision: 'r0' } }, materialHash: byJob.get(jId).materialHash, now: APPLY_NOW },
+    );
+  }
+
+  // Activate LinkedIn rest
+  updateLinkedInAccess(home, (l) => recordLinkedInRest(l, classifyLinkedInIssue({ httpStatus: 429 }), { now: APPLY_NOW, timeZone: TZ }));
+
+  const liBlocked = verifyInboxApproval(home, jobId, {
+    listCvs,
+    detail: makeDetail(jobId, 'app-li', 'https://www.linkedin.com/jobs/view/4000000001/', 'rev-li-1'),
+    now: APPLY_NOW,
+    timeZone: TZ,
+  });
+  assert.equal(liBlocked.valid, false);
+  assert.equal(liBlocked.reprepare, false);
+  assert.deepEqual(liBlocked.driftReasons, ['linkedin-rest']);
+  assert.equal(liBlocked.consumeArgs, undefined);
+  assert.equal(liBlocked.linkedinRest.active, true);
+
+  assert.throws(
+    () => recordInboxClaim(home, jobId, {
+      account,
+      claim: { attemptId: 'att-blocked', job: { id: 'app-li', externalJobKey: jobId, inboxState: 'sending', inboxRevision: 'rev-li-2' } },
+      now: APPLY_NOW,
+      timeZone: TZ,
+    }),
+    UserError,
+  );
+
+  // Greenhouse and external handoff LinkedIn jobs are unaffected
+  const ghOk = verifyInboxApproval(home, ghJob.id, {
+    listCvs,
+    detail: makeDetail(ghJob.id, 'app-gh', ghJob.url, 'rev-gh-1'),
+    now: APPLY_NOW,
+    timeZone: TZ,
+  });
+  assert.equal(ghOk.valid, true);
+  assert.ok(ghOk.consumeArgs);
+
+  const extOk = verifyInboxApproval(home, 'linkedin:4000000002', {
+    listCvs,
+    detail: makeDetail('linkedin:4000000002', 'app-ext', 'https://www.linkedin.com/jobs/view/4000000002/', 'rev-ext-1'),
+    now: APPLY_NOW,
+    timeZone: TZ,
+  });
+  assert.equal(extOk.valid, true);
+  assert.equal(extOk.action, 'handoff');
+  assert.ok(extOk.consumeArgs);
+  const extClaimed = recordInboxClaim(home, 'linkedin:4000000002', {
+    account,
+    claim: { attemptId: 'att-ext', job: { id: 'app-ext', externalJobKey: 'linkedin:4000000002', inboxState: 'sending', inboxRevision: 'rev-ext-2' } },
+    now: APPLY_NOW,
+    timeZone: TZ,
+  });
+  assert.equal(extClaimed.inboxState, 'sending');
+
+  // Post-handoff manual sync claim (attemptId: null in applications.json) is allowed even while resting
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs['linkedin:4000000003'] = {
+      id: 'linkedin:4000000003',
+      source: 'linkedin',
+      sourceId: '4000000003',
+      url: 'https://www.linkedin.com/jobs/view/4000000003/',
+      title: 'Manual LinkedIn Role',
+      company: 'Acme',
+      location: 'Remote',
+      easyApply: true,
+      status: 'applied',
+      selectedProfileId: 'backend',
+      workType: 'remote',
+      alternates: [],
+    };
+  });
+  updateDocument(home, 'applications', (apps) => {
+    apps.applications.push({
+      jobId: 'linkedin:4000000003',
+      accountEmail: 'alex@example.com',
+      source: 'linkedin',
+      inbox: { applicationId: 'app-li-manual', attemptId: null },
+    });
+  });
+  const postHandoffClaim = recordInboxClaim(home, 'linkedin:4000000003', {
+    account,
+    claim: { attemptId: 'att-manual', job: { id: 'app-li-manual', externalJobKey: 'linkedin:4000000003', inboxState: 'sending', inboxRevision: 'rev-m-2' } },
+    now: APPLY_NOW,
+    timeZone: TZ,
+  });
+  assert.equal(postHandoffClaim.attemptId, 'att-manual');
+
+  // Clear rest -> verifyInboxApproval succeeds and returns consumeArgs
+  updateLinkedInAccess(home, (l) => resumeLinkedInRest(l, { mode: 'opened-linkedin', now: APPLY_NOW, timeZone: TZ }));
+  const liUnblocked = verifyInboxApproval(home, jobId, {
+    listCvs,
+    detail: makeDetail(jobId, 'app-li', 'https://www.linkedin.com/jobs/view/4000000001/', 'rev-li-1'),
+    now: APPLY_NOW,
+    timeZone: TZ,
+  });
+  assert.equal(liUnblocked.valid, true, JSON.stringify(liUnblocked));
+  assert.deepEqual(liUnblocked.consumeArgs, { applicationId: 'app-li', revision: 'rev-li-1' });
+});
+
+test('reference docs contain no AGENT_BROWSER_ARGS or browser-flag/proxy/VPN/stealth recommendations and fix stale LinkedIn apply claim', () => {
+  const rootDir = fileURLToPath(new URL('..', import.meta.url));
+  for (const rel of ['references/discovery.md', 'references/autopilot.md', 'references/applying.md', 'references/data-layout.md']) {
+    const content = readFileSync(join(rootDir, rel), 'utf8');
+    assert.equal(/AGENT_BROWSER_ARGS/i.test(content), false, `${rel} must not mention AGENT_BROWSER_ARGS`);
+    for (const line of content.split('\n')) {
+      if (FORBIDDEN_ADVICE.test(line)) {
+        assert.match(line, /\bNever (?:suggest|use)\b/i, `${rel} recommends forbidden workaround: ${line}`);
+      }
+    }
+  }
+  const dataLayout = readFileSync(join(rootDir, 'references/data-layout.md'), 'utf8');
+  assert.equal(/no LinkedIn apply flow/i.test(dataLayout), false);
 });
