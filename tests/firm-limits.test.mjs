@@ -189,6 +189,18 @@ test('1. Shared location helper: VN cities, US/CA/AU disambiguation, multi-locat
     evaluateCountryEligibility({ location: 'Remote', description: 'Làm việc tại Việt Nam.', allowedCountries: ['VN'] }).status,
     'pass',
   );
+  for (const excludedText of [
+    'Remote across APAC, except Vietnam.',
+    'Not hiring in Vietnam at this time.',
+    'We cannot hire in Vietnam right now.',
+    'Open to candidates outside Vietnam.',
+  ]) {
+    assert.equal(
+      evaluateCountryEligibility({ location: 'Remote - APAC', description: excludedText, allowedCountries: ['VN'] }).status,
+      'fail',
+      excludedText,
+    );
+  }
 
   // locationMatchesProfile helper
   const strictProfile = { search: { locations: [{ name: 'Vietnam' }], firmLimits: { country: true } } };

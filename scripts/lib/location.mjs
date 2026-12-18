@@ -276,6 +276,16 @@ function foldPlain(text) {
     .toLowerCase();
 }
 
+function foldWords(text) {
+  return String(text ?? '')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .split(/[^\p{L}\p{N}]+/u)
+    .map(foldForMatch)
+    .filter(Boolean)
+    .join(' ');
+}
+
 function stripWorkModes(text) {
   return cleanText(
     String(text ?? '')
@@ -475,6 +485,15 @@ export function resolveProfileCountries(profile) {
 }
 
 const SKIP_CUE_LINE = /\b(?:equal\s+opportunity|without\s+regard\s+to|relocation\s+assistance|regardless\s+of\s+location|no\s+location\s+restriction)\b/;
+const DESCRIPTION_VN_RE = /\b(?:vietnam|viet nam|ho chi minh(?: city)?|hcmc|tphcm|tp hcm|saigon|sai gon|hanoi|ha noi|da nang|danang)\b/;
+const SEGMENT_VN_RE = /\b(?:vietnam|viet nam|ho chi minh(?: city)?|hcmc|tphcm|tp hcm|saigon|sai gon|hanoi|ha noi|da nang|danang|can tho|hai phong|nha trang|thu duc|binh duong|dong nai|vung tau|quy nhon|hue city)\b/;
+const DESCRIPTION_EXCLUSION_RE = /\b(?:except|exclud(?:e|es|ing|ed)|not\s+(?:open|available|hiring|eligible|supported|permitted|able)|unable\s+to\s+hire|cannot\s+hire|can\s+t\s+hire|no\s+longer\s+hiring|outside(?:\s+of)?|other\s+than|ngoai\s+tru|khong\s+(?:tuyen|ap\s+dung|ho\s+tro)(?:\s+tai|\s+o)?)\b/;
+const DESCRIPTION_ELIGIBLE_RE = /\b(?:hiring|hire|open|eligible|eligibility|available|based|located|residing|reside|living|work(?:ing)?|candidates?|applicants?|employees?|remote|countries|locations?|hubs?|offices?|teams?|authorized|authorised|welcomed?|accept(?:s|ing)?)\b/;
+const OFFICE_ONLY_RE = /\b(?:office[\s-]?based|on[\s-]?site|onsite|in[\s-]?office)\b/i;
+const REMOTE_CUE_RE = /\b(?:remote|home[\s-]?based|work[\s-]?from[\s-]?home|wfh|distributed|anywhere|worldwide|global)\b/i;
+const HYBRID_RE = /\bhybrid\b/i;
+const STRIP_WORK_MODE_RE = /\b(?:fully\s+remote|remote\s+only|remote\s+roles?|home\s+based|work\s+from\s+home|on\s+site|remote|wfh|distributed|flexible|virtual|hybrid|onsite|office|based|roles?|only|in|or|and|the)\b/g;
+const ALLOWED_REGION_RE = /\b(?:asia pacific|southeast asia|south east asia|se asia|any location|global|worldwide|anywhere|international|apac|asean)\b/g;
 
 function resolveCuePlace(placeText) {
   const countries = new Set(locationCountries(placeText));
@@ -485,11 +504,34 @@ function resolveCuePlace(placeText) {
   return { countries: [...countries], regions };
 }
 
+function chunkMentionsTargetCountry(foldedWords, rawChunk, target) {
+  if (target === 'VN') {
+    return DESCRIPTION_VN_RE.test(foldedWords) || locationCountries(rawChunk).includes('VN');
+  }
+  return locationCountries(rawChunk).includes(target);
+}
+
+export function descriptionConfirmsCountry(description, target = 'VN') {
+  if (typeof description !== 'string' || !description.trim()) return false;
+  const code = typeof target === 'string' && /^[A-Za-z]{2}$/.test(target.trim()) ? target.trim().toUpperCase() : null;
+  if (!code) return false;
+  const chunks = description.split(/\n+|(?<=[.!?])\s+/);
+  let confirmed = false;
+  for (const chunk of chunks) {
+    const folded = foldWords(chunk);
+    if (!folded || !chunkMentionsTargetCountry(folded, chunk, code)) continue;
+    if (DESCRIPTION_EXCLUSION_RE.test(folded)) return false;
+    if (DESCRIPTION_ELIGIBLE_RE.test(folded)) confirmed = true;
+  }
+  return confirmed;
+}
+
 export function extractDescriptionCountryCues(description) {
   const raw = String(description ?? '');
-  if (!raw.trim()) return { restrictedCountries: [], eligibleCountries: [], restrictedRegions: [] };
+  if (!raw.trim()) return { restrictedCountries: [], eligibleCountries: [], excludedCountries: [], restrictedRegions: [] };
   const restrictedCountries = new Set();
   const eligibleCountries = new Set();
+  const excludedCountries = new Set();
   const restrictedRegions = new Set();
 
   const enRestrictPatterns = [
@@ -503,13 +545,30 @@ export function extractDescriptionCountryCues(description) {
     /\bchi\s+danh\s+cho\s+(?:ung\s+vien\s+)?tai\s+([a-z0-9\s,&/-]{2,60}?)(?=[.;,\n()]|$)/gi,
   ];
   const positivePatterns = [
-    /\b(?:open\s+to\s+candidates\s+in|hiring\s+in|remote\s+from)\s+(?:the\s+)?([a-z0-9\s,&/-]{2,60}?)(?=[.;,\n()]|$)/gi,
+    /\b(?:open\s+to\s+candidates\s+in|hiring\s+(?:remotely\s+)?in|remote\s+from|eligible\s+countries\s*:)\s+(?:the\s+)?([a-z0-9\s,&/-]{2,80}?)(?=[.;\n()]|$)/gi,
     /\b(?:tuyen\s+dung\s+tai|lam\s+viec\s+tai|ung\s+vien\s+tai)\s+([a-z0-9\s,&/-]{2,60}?)(?=[.;,\n()]|$)/gi,
+  ];
+  const exclusionPlacePatterns = [
+    /\b(?:except|exclud(?:e|es|ing|ed)|not\s+(?:open|available|hiring|eligible|supported|permitted|able)\s+(?:in|to|for)|unable\s+to\s+hire\s+in|cannot\s+hire\s+in|can't\s+hire\s+in|no\s+longer\s+hiring\s+in|outside\s+(?:of\s+)?|other\s+than|ngoai\s+tru|khong\s+(?:tuyen|ap\s+dung|ho\s+tro)(?:\s+tai|\s+o)?)\s+(?:the\s+)?([a-z0-9\s,&/-]{2,60}?)(?=[.;,\n()]|$)/gi,
   ];
 
   for (const line of raw.split(/\r?\n|[.!?]+/)) {
     const plain = foldPlain(cleanText(line));
     if (!plain || SKIP_CUE_LINE.test(plain)) continue;
+    const words = foldWords(line);
+
+    if (DESCRIPTION_EXCLUSION_RE.test(words)) {
+      for (const pat of exclusionPlacePatterns) {
+        pat.lastIndex = 0;
+        for (const m of plain.matchAll(pat)) {
+          const { countries } = resolveCuePlace(m[1]);
+          for (const c of countries) excludedCountries.add(c);
+        }
+      }
+      if (DESCRIPTION_VN_RE.test(words)) excludedCountries.add('VN');
+      continue;
+    }
+
     for (const pat of enRestrictPatterns) {
       pat.lastIndex = 0;
       for (const m of plain.matchAll(pat)) {
@@ -539,6 +598,7 @@ export function extractDescriptionCountryCues(description) {
   return {
     restrictedCountries: [...restrictedCountries].sort(),
     eligibleCountries: [...eligibleCountries].sort(),
+    excludedCountries: [...excludedCountries].sort(),
     restrictedRegions: [...restrictedRegions].sort(),
   };
 }
@@ -583,7 +643,15 @@ export function evaluateCountryEligibility({ location, description = null, allow
     };
   }
 
-  // Description restriction cues override even "Remote" or "Worldwide"
+  // Description exclusion or restriction cues override even "Remote" or "Worldwide"
+  const excludedAllowed = descCues.excludedCountries.filter((c) => allowedSet.has(c));
+  if (excludedAllowed.length > 0) {
+    return {
+      status: 'fail',
+      ...base,
+      reason: `Job description excludes ${formatCountries(excludedAllowed)}.`,
+    };
+  }
   if (descCues.restrictedCountries.length > 0) {
     const anyRestrictedAllowed = descCues.restrictedCountries.some((c) => allowedSet.has(c));
     if (!anyRestrictedAllowed) {
@@ -686,4 +754,54 @@ export function locationMatchesProfile(jobLocation, profile, { description = nul
     status: result.status,
     reason: result.reason,
   };
+}
+
+function isVietnamSegment(rawSegment) {
+  const words = foldWords(rawSegment);
+  if (words && SEGMENT_VN_RE.test(words)) return true;
+  if (locationCountries(rawSegment).includes('VN')) return true;
+  return false;
+}
+
+function isBroadOrApacSegment(rawSegment, { workType, country }) {
+  if (workType === 'onsite') return false;
+  if (country && country !== 'VN') return false;
+  if (OFFICE_ONLY_RE.test(rawSegment)) return false;
+  const hasRemoteCue = REMOTE_CUE_RE.test(rawSegment);
+  if (HYBRID_RE.test(rawSegment) && !hasRemoteCue) return false;
+  const words = foldWords(rawSegment);
+  if (!words) return false;
+  const remainder = words.replace(STRIP_WORK_MODE_RE, ' ').replace(/\s+/g, ' ').trim();
+  if (remainder === '') return hasRemoteCue;
+  const leftover = remainder.replace(ALLOWED_REGION_RE, ' ').replace(/\s+/g, ' ').trim();
+  return leftover === '';
+}
+
+export function matchBoardLocation({ location = null, extraLocations = [], country = null, workType = null, description = null, filter } = {}) {
+  if (!filter) {
+    return { matched: true, countryRule: null, countryRuleTarget: null, countryRuleConfirmedBy: null };
+  }
+  const countryCodeNorm = typeof country === 'string' && /^[A-Za-z]{2}$/.test(country.trim()) ? country.trim().toUpperCase() : null;
+  const rawLocations = [location, ...(Array.isArray(extraLocations) ? extraLocations : [])].filter((s) => typeof s === 'string' && s.trim());
+  const segments = rawLocations.flatMap((raw) => raw.split(/[;|]|\s+\/\s+|\s+\bor\b\s+/i).map((s) => s.trim()).filter(Boolean));
+
+  if (countryCodeNorm === 'VN' || segments.some(isVietnamSegment)) {
+    return { matched: true, countryRule: 'confirmed', countryRuleTarget: 'VN', countryRuleConfirmedBy: 'location' };
+  }
+  if (filter === 'vietnam') {
+    return { matched: false, countryRule: null, countryRuleTarget: null, countryRuleConfirmedBy: null };
+  }
+  if (filter === 'apac-remote') {
+    if (segments.some((segment) => isBroadOrApacSegment(segment, { workType, country: countryCodeNorm }))) {
+      if (descriptionConfirmsCountry(description, 'VN')) {
+        return { matched: true, countryRule: 'confirmed', countryRuleTarget: 'VN', countryRuleConfirmedBy: 'description' };
+      }
+      return { matched: true, countryRule: 'unconfirmed', countryRuleTarget: 'VN', countryRuleConfirmedBy: null };
+    }
+  }
+  return { matched: false, countryRule: null, countryRuleTarget: null, countryRuleConfirmedBy: null };
+}
+
+export function unconfirmedCountryReason(job) {
+  return `Location (${job?.location || 'Remote'}) does not confirm eligibility from Vietnam; verify country rules in the job ad before applying.`;
 }
