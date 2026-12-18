@@ -4,10 +4,10 @@ import { join } from 'node:path';
 import { canonicalValue, isDirty as isAnswerDirty, isStandardDirty, isStandardRemoteUnstoreable, standardRemoteValue } from './answer-sync.mjs';
 import { normalizeAccountEmail, parseLiveAccount, readAppsSync, readEntryOwner } from './browser-apply.mjs';
 import { normalizeLimits, systemTimeZone } from './apply-limits.mjs';
-import { currentCvDecision, cvDecisionGate, resolveCvDecision } from './cv-match.mjs';
+import { currentCvDecision, cvDecisionGate, formatFitSummaryText, resolveCvDecision } from './cv-match.mjs';
 import { cleanDescription, readDescriptionText } from './descriptions.mjs';
 import { CASE_REFUSED, linkedinRestStatus } from './linkedin-guard.mjs';
-import { readGeneratedPdf } from './pdf.mjs';
+import { normalizeCvUpdatedAt, readGeneratedPdf } from './pdf.mjs';
 import {
   STANDARD_REMOTE_SPECS,
   bankOf,
@@ -309,8 +309,14 @@ export function extractFitPayload(cvDecision) {
   if (!cvDecision || typeof cvDecision !== 'object' || Array.isArray(cvDecision)) {
     return { fitSummary: null, metRequirements: [], missingRequirements: [] };
   }
+  const savedReqs = cvDecision.fitSummary && typeof cvDecision.fitSummary === 'object' ? cvDecision.fitSummary.requirements : null;
+  const hasValidReqs = Array.isArray(savedReqs)
+    && savedReqs.length > 0
+    && savedReqs.every((item) => item && typeof item === 'object' && typeof item.label === 'string' && typeof item.status === 'string');
   let rawSummary = null;
-  if (typeof cvDecision.fitSummary === 'string') {
+  if (hasValidReqs) {
+    rawSummary = formatFitSummaryText(savedReqs);
+  } else if (typeof cvDecision.fitSummary === 'string') {
     rawSummary = cvDecision.fitSummary;
   } else if (cvDecision.fitSummary && typeof cvDecision.fitSummary === 'object' && typeof cvDecision.fitSummary.summary === 'string') {
     rawSummary = cvDecision.fitSummary.summary;
@@ -581,6 +587,25 @@ export function computeInboxMaterialHash({
   return createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
 }
 
+function autoPdfIssue(home, profile, cvs) {
+  if (!profile || profile.pdf?.autoGenerate !== true || !profile.cvId || isLocalCvId(profile.cvId) || hasLocalPrefix(profile.cvId)) {
+    return null;
+  }
+  const liveCv = Array.isArray(cvs) ? (cvs.find((cv) => cv && (cv.id === profile.cvId || cv.cvId === profile.cvId)) ?? null) : null;
+  const cvUpdatedAt = normalizeCvUpdatedAt(liveCv?.updatedAt);
+  const genPdf = readGeneratedPdf(home, profile.cvId);
+  if (!genPdf) {
+    return { code: 'cv-pdf-missing', profileId: profile.id, cvId: profile.cvId, cvUpdatedAt };
+  }
+  if (cvUpdatedAt === null) {
+    return { code: 'cv-pdf-unchecked', profileId: profile.id, cvId: profile.cvId, cvUpdatedAt: null };
+  }
+  if (normalizeCvUpdatedAt(genPdf.generated.cvUpdatedAt) !== cvUpdatedAt) {
+    return { code: 'cv-pdf-stale', profileId: profile.id, cvId: profile.cvId, cvUpdatedAt };
+  }
+  return null;
+}
+
 export function planInboxPush(home, { account, jobIds = [], prepare = false, now = new Date().toISOString() } = {}) {
   const accountEmail = assertConfirmedInboxAccount(home, account, 'inbox push plan');
   const config = readDocument(home, 'config');
@@ -682,6 +707,18 @@ export function planInboxPush(home, { account, jobIds = [], prepare = false, now
     const cvIdForPayload = canPrepare ? rawCvId : null;
     const answerIdsForPayload = canPrepare ? answersBundle.answerIds : [];
     const answersForHash = canPrepare ? answersBundle.answers : [];
+    const pdfIssue = prepare === true ? autoPdfIssue(home, profile, account?.cvs) : null;
+    const pdfWarning = pdfIssue && (pdfIssue.code === 'cv-pdf-missing' || pdfIssue.code === 'cv-pdf-stale')
+      ? {
+          code: pdfIssue.code,
+          profileId: pdfIssue.profileId,
+          cvId: pdfIssue.cvId,
+          cvUpdatedAt: pdfIssue.cvUpdatedAt,
+          message: pdfIssue.code === 'cv-pdf-missing'
+            ? 'The PDF of this CV is not on this computer yet. Make it now so an approved job can be sent without waiting.'
+            : 'The PDF of this CV on this computer is older than the CV. Make it again now so an approved job can be sent without waiting.',
+        }
+      : null;
 
     const materialHash = computeInboxMaterialHash({
       externalJobKey: job.id,
@@ -708,6 +745,7 @@ export function planInboxPush(home, { account, jobIds = [], prepare = false, now
         ...(prepare === true && localCvCannotPrepare ? { localCvCannotPrepare: true } : {}),
         ...(prepare === true && needsAnswerSync ? { needsAnswerSync: true, unsyncedQuestions: answersBundle.unsyncedNonSensitive } : {}),
         ...(prepare === true && prepareBlockers.length > 0 ? { prepareBlockers } : {}),
+        ...(pdfWarning ? { pdfWarning } : {}),
       });
       continue;
     }
@@ -741,6 +779,7 @@ export function planInboxPush(home, { account, jobIds = [], prepare = false, now
         needsAnswerSync,
         unsyncedQuestions: answersBundle.unsyncedNonSensitive,
         prepareBlockers,
+        ...(pdfWarning ? { pdfWarning } : {}),
       } : {}),
       args,
     });
@@ -827,6 +866,7 @@ export function recordInboxPush(
       selectedAnswerIds: Array.isArray(jobRecord.selectedAnswerIds) ? [...jobRecord.selectedAnswerIds] : [],
       materialHash: materialHash ?? existing?.materialHash ?? null,
       unstoreableForRemote: Boolean(unstoreableForRemote),
+      pdfRequiredRevision: existing?.pdfRequiredRevision === jobRecord.inboxRevision ? jobRecord.inboxRevision : null,
       rejectionReason: jobRecord.inboxState === 'rejected' ? (jobRecord.rejectionReason ?? existing?.rejectionReason ?? null) : null,
       verifiedApproval: keepVerified,
       activeClaim: jobRecord.inboxState === 'sending' ? (existing?.activeClaim ?? null) : null,
@@ -922,6 +962,7 @@ export function ingestInboxList(home, input, { now = new Date().toISOString() } 
         selectedAnswerIds: Array.isArray(item.selectedAnswerIds) ? [...item.selectedAnswerIds] : (existing?.selectedAnswerIds ?? []),
         materialHash: existing?.materialHash ?? null,
         unstoreableForRemote: Boolean(existing?.unstoreableForRemote),
+        pdfRequiredRevision: existing?.pdfRequiredRevision === item.inboxRevision ? item.inboxRevision : null,
         rejectionReason,
         verifiedApproval: item.inboxState === 'approved' && existing?.verifiedApproval?.revision === item.inboxRevision
           ? existing.verifiedApproval
@@ -1116,15 +1157,6 @@ export function verifyInboxApproval(home, jobId, { listCvs, detail, now = new Da
         if (!cvGate.ok) {
           driftReasons.push('cv-gate-failed');
         }
-        if (profile.pdf?.autoGenerate === true && Array.isArray(listCvs?.cvs)) {
-          const liveCv = listCvs.cvs.find((cv) => cv && (cv.id === profile.cvId || cv.cvId === profile.cvId)) ?? null;
-          if (liveCv) {
-            const genPdf = readGeneratedPdf(home, profile.cvId);
-            if (!genPdf || (typeof liveCv.updatedAt === 'string' && genPdf.generated.cvUpdatedAt !== liveCv.updatedAt)) {
-              driftReasons.push('cv-pdf-stale');
-            }
-          }
-        }
       }
     }
 
@@ -1206,7 +1238,7 @@ export function verifyInboxApproval(home, jobId, { listCvs, detail, now = new Da
 
     const uniqueDrift = [...new Set(driftReasons)];
 
-    if (uniqueDrift.length > 0) {
+    const writeUnverifiedApprovedEntry = (pdfRequiredRevision) => {
       inboxDoc.entries[key] = {
         ...(existing ?? {}),
         accountEmail,
@@ -1220,12 +1252,17 @@ export function verifyInboxApproval(home, jobId, { listCvs, detail, now = new Da
         jobUrl: remoteJob.jobUrl ?? null,
         selectedAnswerIds: [...remoteAnswerIds],
         unstoreableForRemote: localAnswers.unstoreableForRemote,
+        ...(pdfRequiredRevision !== undefined ? { pdfRequiredRevision } : {}),
         verifiedApproval: null,
         activeClaim: null,
         lastSyncedAt: existing?.lastSyncedAt ?? now,
         updatedAt: now,
       };
       writeInboxDoc(home, inboxDoc);
+    };
+
+    if (uniqueDrift.length > 0) {
+      writeUnverifiedApprovedEntry();
       return {
         valid: false,
         reprepare: true,
@@ -1233,6 +1270,52 @@ export function verifyInboxApproval(home, jobId, { listCvs, detail, now = new Da
         applicationId: remoteJob.id,
         expectedRevision: remoteJob.inboxRevision,
         driftReasons: uniqueDrift,
+      };
+    }
+
+    const pdfRequired = existing?.pdfRequiredRevision === remoteJob.inboxRevision;
+    if (pdfRequired && profile.pdf?.autoGenerate !== true) {
+      writeUnverifiedApprovedEntry();
+      return {
+        valid: false,
+        reprepare: false,
+        jobId: canonicalId,
+        applicationId: remoteJob.id,
+        expectedRevision: remoteJob.inboxRevision,
+        driftReasons: ['cv-pdf-replaced'],
+        reason: 'The approval is still good, but it must be sent with the PDF made from the approved CV. Switch this search profile back to the PDF cv-apply makes, then verify again.',
+      };
+    }
+
+    const pdfIssue = autoPdfIssue(home, profile, listCvs?.cvs);
+    if (pdfIssue) {
+      if (pdfIssue.cvUpdatedAt === null) {
+        writeUnverifiedApprovedEntry();
+        return {
+          valid: false,
+          reprepare: false,
+          jobId: canonicalId,
+          applicationId: remoteJob.id,
+          expectedRevision: remoteJob.inboxRevision,
+          driftReasons: ['cv-not-listed'],
+          reason: 'The approval is still good, but the approved CV or its last change time was not in the CV list. Read the CV list again and verify again.',
+        };
+      }
+      const needsPdf = {
+        profileId: pdfIssue.profileId,
+        cvId: pdfIssue.cvId,
+        cvUpdatedAt: pdfIssue.cvUpdatedAt,
+      };
+      writeUnverifiedApprovedEntry(remoteJob.inboxRevision);
+      return {
+        valid: false,
+        reprepare: false,
+        jobId: canonicalId,
+        applicationId: remoteJob.id,
+        expectedRevision: remoteJob.inboxRevision,
+        driftReasons: [pdfIssue.code],
+        needsPdf,
+        reason: 'The approval is still good. Only the CV PDF on this computer is missing or older than the approved CV, so make it from the approved CV and verify again.',
       };
     }
 
@@ -1289,6 +1372,7 @@ export function verifyInboxApproval(home, jobId, { listCvs, detail, now = new Da
       selectedAnswerIds: [...remoteAnswerIds],
       materialHash,
       unstoreableForRemote: localAnswers.unstoreableForRemote,
+      pdfRequiredRevision: pdfRequired ? remoteJob.inboxRevision : null,
       rejectionReason: null,
       verifiedApproval,
       activeClaim: null,

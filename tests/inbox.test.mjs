@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -8,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { bindApplicationsAccount, recordApplication, selectJobs, switchApplicationsAccount, syncApplication } from '../scripts/lib/applications.mjs';
 import { completeSubmit, prepareApply, removePending, submissionDir } from '../scripts/lib/apply.mjs';
 import { fillApply, resultApply, sendApply } from '../scripts/lib/apply-run.mjs';
-import { buildCvDecisionRecord } from '../scripts/lib/cv-match.mjs';
+import { buildCvDecisionRecord, decideCvForJob } from '../scripts/lib/cv-match.mjs';
 import { writeJobDescription } from '../scripts/lib/descriptions.mjs';
 import { FORM_PROFILE_DIR } from '../scripts/lib/form-browser.mjs';
 import { FormStop, validateSnapshot } from '../scripts/lib/form-page.mjs';
@@ -868,11 +869,13 @@ test('7. verify detects drift across metadata, CV version, deleted CV, PDF stale
   assert.ok(delDrift.driftReasons.includes('cv-deleted'));
   connector.putCv({ id: 'cv-backend-1', title: 'Backend CV', version: 1, deleted: false });
 
-  // Stale auto-generated PDF
+  // Missing auto-generated PDF
   updateDocument(home, 'profiles', (doc) => useAutoPdf(doc, 'backend'));
   const pdfDrift = verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(approved.id), now: NOW });
   assert.equal(pdfDrift.valid, false);
-  assert.ok(pdfDrift.driftReasons.includes('cv-pdf-stale'));
+  assert.equal(pdfDrift.reprepare, false);
+  assert.deepEqual(pdfDrift.driftReasons, ['cv-pdf-missing']);
+  assert.deepEqual(pdfDrift.needsPdf, { profileId: 'backend', cvId: 'cv-backend-1', cvUpdatedAt: NOW });
   updateDocument(home, 'profiles', (doc) => {
     doc.profiles[0].pdf = { autoGenerate: false, ownPdf: 'pdfs/backend.pdf' };
   });
@@ -1529,4 +1532,333 @@ test('14. salary range sync compatibility across inbox prepare, verify drift, re
   assert.equal(blockedPlan.calls[0].targetState, 'prepared');
   assert.equal(blockedPlan.calls[0].needsAnswerSync, false);
   assert.equal(blockedPlan.calls[0].unstoreableForRemote, true);
+});
+
+test('an approval survives a missing CV PDF and verifies once the PDF is made', (t) => {
+  const { home, jobId, connector } = setupGreenhouseHome(t);
+  updateDocument(home, 'profiles', (doc) => useAutoPdf(doc, 'backend'));
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[jobId].cvDecision = makeFreshDecision(home, doc.jobs[jobId], { cvId: 'cv-backend-1', profileId: 'backend' });
+  });
+  connector.putCv({ id: 'cv-backend-1', title: 'Backend CV', version: 1, updatedAt: '2026-12-01 10:00:00' });
+
+  const plan = planInboxPush(home, { account: { ...LIVE_ACCOUNT, cvs: connector.listCvs().cvs }, jobIds: [jobId], prepare: true, now: NOW });
+  const push = connector.saveInboxJob(plan.calls[0].args);
+  recordInboxPush(home, jobId, { account: LIVE_ACCOUNT, result: push, materialHash: plan.calls[0].materialHash, now: NOW });
+  const approved = connector.approve(push.job.id);
+
+  const missingVerify = verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(approved.id), now: NOW });
+  assert.equal(missingVerify.valid, false);
+  assert.equal(missingVerify.reprepare, false);
+  assert.equal(missingVerify.consumeArgs, undefined);
+  assert.deepEqual(missingVerify.driftReasons, ['cv-pdf-missing']);
+  assert.deepEqual(missingVerify.needsPdf, { profileId: 'backend', cvId: 'cv-backend-1', cvUpdatedAt: '2026-12-01T10:00:00.000Z' });
+
+  const entry = readInboxDoc(home).entries[entryKey(ACCOUNT_EMAIL, jobId)];
+  assert.equal(entry.inboxState, 'approved');
+  assert.equal(entry.inboxRevision, approved.inboxRevision);
+  assert.equal(entry.verifiedApproval, null);
+
+  assert.throws(() => prepareApply(home, jobId, { inboxApproved: true, now: NOW, timeZone: TZ }), /No verified CVBuilderKit job inbox approval/);
+
+  const repushPlan = planInboxPush(home, { account: { ...LIVE_ACCOUNT, cvs: connector.listCvs().cvs }, jobIds: [jobId], prepare: true, now: NOW });
+  assert.equal(repushPlan.calls.length, 0);
+  assert.equal(repushPlan.skippedJobs.length, 1);
+  assert.equal(repushPlan.skippedJobs[0].reason, 'unchanged');
+
+  const pdfDir = join(home, 'pdfs', 'auto');
+  mkdirSync(pdfDir, { recursive: true });
+  const sha = createHash('sha256').update(CLEAN_PDF).digest('hex');
+  writeFileSync(join(pdfDir, 'cv-backend-1.pdf'), CLEAN_PDF);
+  writeFileSync(join(pdfDir, 'cv-backend-1.json'), JSON.stringify({
+    cvId: 'cv-backend-1',
+    cvUpdatedAt: '2026-12-01T10:00:00.000Z',
+    generatedAt: NOW,
+    sha256: sha,
+    pages: 1,
+  }));
+
+  const okVerify = verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(approved.id), now: NOW });
+  assert.equal(okVerify.valid, true);
+  assert.equal(okVerify.consumeArgs.revision, approved.inboxRevision);
+});
+
+function writeAutoPdfMeta(home, cvId, cvUpdatedAt) {
+  const pdfDir = join(home, 'pdfs', 'auto');
+  mkdirSync(pdfDir, { recursive: true });
+  const sha = createHash('sha256').update(CLEAN_PDF).digest('hex');
+  writeFileSync(join(pdfDir, `${cvId}.pdf`), CLEAN_PDF);
+  writeFileSync(join(pdfDir, `${cvId}.json`), JSON.stringify({
+    cvId,
+    cvUpdatedAt,
+    generatedAt: NOW,
+    sha256: sha,
+    pages: 1,
+  }));
+}
+
+test('verify handles stale auto PDF, drift precedence, cv-not-listed, and cv-pdf-replaced', (t) => {
+  const { home, jobId, form, connector } = setupGreenhouseHome(t);
+  updateDocument(home, 'profiles', (doc) => useAutoPdf(doc, 'backend'));
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[jobId].cvDecision = makeFreshDecision(home, doc.jobs[jobId], { cvId: 'cv-backend-1', profileId: 'backend' });
+  });
+  connector.putCv({ id: 'cv-backend-1', title: 'Backend CV', version: 1, updatedAt: '2026-12-01 10:00:00' });
+
+  const plan = planInboxPush(home, { account: { ...LIVE_ACCOUNT, cvs: connector.listCvs().cvs }, jobIds: [jobId], prepare: true, now: NOW });
+  const push = connector.saveInboxJob(plan.calls[0].args);
+  recordInboxPush(home, jobId, { account: LIVE_ACCOUNT, result: push, materialHash: plan.calls[0].materialHash, now: NOW });
+  const approved = connector.approve(push.job.id);
+
+  // Stale PDF -> cv-pdf-stale with needsPdf
+  writeAutoPdfMeta(home, 'cv-backend-1', '2026-11-30T10:00:00.000Z');
+  const staleRes = verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(approved.id), now: NOW });
+  assert.equal(staleRes.valid, false);
+  assert.equal(staleRes.reprepare, false);
+  assert.deepEqual(staleRes.driftReasons, ['cv-pdf-stale']);
+  assert.deepEqual(staleRes.needsPdf, { profileId: 'backend', cvId: 'cv-backend-1', cvUpdatedAt: '2026-12-01T10:00:00.000Z' });
+  assert.match(staleRes.reason, /approval is still good/);
+
+  // Matching PDF verifies and records verifiedApproval; then cv-not-listed clears it both with and without PDF on disk
+  writeAutoPdfMeta(home, 'cv-backend-1', '2026-12-01T10:00:00.000Z');
+  const okFirst = verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(approved.id), now: NOW });
+  assert.equal(okFirst.valid, true);
+  assert.ok(readInboxDoc(home).entries[entryKey(ACCOUNT_EMAIL, jobId)].verifiedApproval);
+
+  const emptyListCvs = { account: { email: ACCOUNT_EMAIL }, cvs: [] };
+  const absentWithPdf = verifyInboxApproval(home, jobId, { listCvs: emptyListCvs, detail: connector.getInboxJob(approved.id), now: NOW });
+  assert.equal(absentWithPdf.valid, false);
+  assert.equal(absentWithPdf.reprepare, false);
+  assert.equal(absentWithPdf.needsPdf, undefined);
+  assert.deepEqual(absentWithPdf.driftReasons, ['cv-not-listed']);
+  assert.equal(readInboxDoc(home).entries[entryKey(ACCOUNT_EMAIL, jobId)].verifiedApproval, null);
+
+  // Re-verify, then test unreadable updatedAt with PDF on disk
+  verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(approved.id), now: NOW });
+  assert.ok(readInboxDoc(home).entries[entryKey(ACCOUNT_EMAIL, jobId)].verifiedApproval);
+  const badTimeListCvs = { account: { email: ACCOUNT_EMAIL }, cvs: [{ id: 'cv-backend-1', title: 'Backend CV', version: 1, updatedAt: 'not-a-date' }] };
+  const badTimeWithPdf = verifyInboxApproval(home, jobId, { listCvs: badTimeListCvs, detail: connector.getInboxJob(approved.id), now: NOW });
+  assert.equal(badTimeWithPdf.valid, false);
+  assert.equal(badTimeWithPdf.reprepare, false);
+  assert.equal(badTimeWithPdf.needsPdf, undefined);
+  assert.deepEqual(badTimeWithPdf.driftReasons, ['cv-not-listed']);
+  assert.equal(readInboxDoc(home).entries[entryKey(ACCOUNT_EMAIL, jobId)].verifiedApproval, null);
+
+  // Remove PDF from disk -> absent and unreadable time still give cv-not-listed without needsPdf and clear verifiedApproval
+  rmSync(join(home, 'pdfs', 'auto'), { recursive: true, force: true });
+  const absentNoPdf = verifyInboxApproval(home, jobId, { listCvs: emptyListCvs, detail: connector.getInboxJob(approved.id), now: NOW });
+  assert.equal(absentNoPdf.valid, false);
+  assert.equal(absentNoPdf.reprepare, false);
+  assert.equal(absentNoPdf.needsPdf, undefined);
+  assert.deepEqual(absentNoPdf.driftReasons, ['cv-not-listed']);
+
+  const badTimeNoPdf = verifyInboxApproval(home, jobId, { listCvs: badTimeListCvs, detail: connector.getInboxJob(approved.id), now: NOW });
+  assert.equal(badTimeNoPdf.valid, false);
+  assert.equal(badTimeNoPdf.reprepare, false);
+  assert.equal(badTimeNoPdf.needsPdf, undefined);
+  assert.deepEqual(badTimeNoPdf.driftReasons, ['cv-not-listed']);
+
+  // Another account still throws even when PDF is missing
+  assert.throws(
+    () => verifyInboxApproval(home, jobId, {
+      listCvs: { account: { email: 'other@example.com' }, cvs: [] },
+      detail: connector.getInboxJob(approved.id),
+      now: NOW,
+    }),
+    UserError,
+  );
+
+  // With PDF missing, real drift still returns reprepare: true and no needsPdf
+  connector.putCv({ id: 'cv-backend-1', title: 'Backend CV', version: 2, updatedAt: '2026-12-01 10:00:00' });
+  const versionDrift = verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(approved.id), now: NOW });
+  assert.equal(versionDrift.valid, false);
+  assert.equal(versionDrift.reprepare, true);
+  assert.equal(versionDrift.needsPdf, undefined);
+  assert.ok(versionDrift.driftReasons.includes('cv-version-changed'));
+  connector.putCv({ id: 'cv-backend-1', title: 'Backend CV', version: 1, updatedAt: '2026-12-01 10:00:00' });
+
+  const qVisa = form.fields.find((f) => f.label.includes('sponsorship for a visa'));
+  const prevAns = readDocument(home, 'questions');
+  answerQuestion(home, { jobId, questionId: qVisa.questionId, value: 'Yes, but not one of the visas listed here', scope: 'region' }, { now: NOW });
+  const ansDrift = verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(approved.id), now: NOW });
+  assert.equal(ansDrift.valid, false);
+  assert.equal(ansDrift.reprepare, true);
+  assert.equal(ansDrift.needsPdf, undefined);
+  assert.ok(ansDrift.driftReasons.includes('answers-unsynced'));
+  updateDocument(home, 'questions', (doc) => {
+    doc.questions = prevAns.questions;
+    doc.sync = prevAns.sync;
+  });
+
+  updateDocument(home, 'jobs', (doc) => { doc.jobs[jobId].title = 'Changed Title'; });
+  const titleDrift = verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(approved.id), now: NOW });
+  assert.equal(titleDrift.valid, false);
+  assert.equal(titleDrift.reprepare, true);
+  assert.equal(titleDrift.needsPdf, undefined);
+  assert.ok(titleDrift.driftReasons.includes('title-changed'));
+  updateDocument(home, 'jobs', (doc) => { doc.jobs[jobId].title = 'Backend Engineer (Python)'; });
+
+  const preparedDetail = connector.getInboxJob(approved.id);
+  preparedDetail.job.inboxState = 'prepared';
+  const stateDrift = verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: preparedDetail, now: NOW });
+  assert.equal(stateDrift.valid, false);
+  assert.equal(stateDrift.reprepare, true);
+  assert.equal(stateDrift.needsPdf, undefined);
+  assert.deepEqual(stateDrift.driftReasons, ['inbox-state-prepared']);
+
+  // Trigger needsPdf, then switch to own PDF -> cv-pdf-replaced, including after ingestInboxList with same revision
+  const needsPdfRes = verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(approved.id), now: NOW });
+  assert.deepEqual(needsPdfRes.driftReasons, ['cv-pdf-missing']);
+  assert.ok(needsPdfRes.needsPdf);
+
+  updateDocument(home, 'profiles', (doc) => {
+    doc.profiles[0].pdf = { autoGenerate: false, ownPdf: 'pdfs/backend.pdf' };
+  });
+  const replacedRes = verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(approved.id), now: NOW });
+  assert.equal(replacedRes.valid, false);
+  assert.equal(replacedRes.reprepare, false);
+  assert.equal(replacedRes.needsPdf, undefined);
+  assert.deepEqual(replacedRes.driftReasons, ['cv-pdf-replaced']);
+
+  ingestInboxList(home, { account: LIVE_ACCOUNT, pages: [connector.listInboxJobs()] }, { now: NOW });
+  const replacedAfterPull = verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(approved.id), now: NOW });
+  assert.equal(replacedAfterPull.valid, false);
+  assert.equal(replacedAfterPull.reprepare, false);
+  assert.equal(replacedAfterPull.needsPdf, undefined);
+  assert.deepEqual(replacedAfterPull.driftReasons, ['cv-pdf-replaced']);
+});
+
+test('planInboxPush emits pdfWarning for missing or stale auto PDF without blocking or changing materialHash', (t) => {
+  const { home, jobId, connector } = setupGreenhouseHome(t);
+  connector.putCv({ id: 'cv-backend-1', title: 'Backend CV', version: 1, updatedAt: '2026-12-01 10:00:00' });
+
+  // Own-PDF profile -> no pdfWarning
+  const ownPlan = planInboxPush(home, { account: { ...LIVE_ACCOUNT, cvs: connector.listCvs().cvs }, jobIds: [jobId], prepare: true, now: NOW });
+  assert.equal(ownPlan.calls[0].pdfWarning, undefined);
+  assert.equal(ownPlan.calls[0].targetState, 'prepared');
+  const ownHash = ownPlan.calls[0].materialHash;
+
+  // Switch to auto-PDF with missing PDF -> pdfWarning present, targetState and materialHash unchanged
+  updateDocument(home, 'profiles', (doc) => useAutoPdf(doc, 'backend'));
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[jobId].cvDecision = makeFreshDecision(home, doc.jobs[jobId], { cvId: 'cv-backend-1', profileId: 'backend' });
+  });
+  const missingPlan = planInboxPush(home, { account: { ...LIVE_ACCOUNT, cvs: connector.listCvs().cvs }, jobIds: [jobId], prepare: true, now: NOW });
+  assert.equal(missingPlan.calls[0].targetState, 'prepared');
+  assert.deepEqual(missingPlan.calls[0].prepareBlockers, []);
+  assert.equal(missingPlan.calls[0].args.pdfWarning, undefined);
+  assert.equal(missingPlan.calls[0].materialHash, ownHash);
+  assert.equal(missingPlan.calls[0].pdfWarning.code, 'cv-pdf-missing');
+  assert.equal(missingPlan.calls[0].pdfWarning.profileId, 'backend');
+  assert.equal(missingPlan.calls[0].pdfWarning.cvId, 'cv-backend-1');
+  assert.equal(missingPlan.calls[0].pdfWarning.cvUpdatedAt, '2026-12-01T10:00:00.000Z');
+  assert.match(missingPlan.calls[0].pdfWarning.message, /not on this computer yet/);
+
+  // Record push -> unchanged skip carries pdfWarning
+  const push = connector.saveInboxJob(missingPlan.calls[0].args);
+  recordInboxPush(home, jobId, { account: LIVE_ACCOUNT, result: push, materialHash: missingPlan.calls[0].materialHash, now: NOW });
+  const skipMissing = planInboxPush(home, { account: { ...LIVE_ACCOUNT, cvs: connector.listCvs().cvs }, jobIds: [jobId], prepare: true, now: NOW });
+  assert.equal(skipMissing.calls.length, 0);
+  assert.equal(skipMissing.skippedJobs[0].reason, 'unchanged');
+  assert.equal(skipMissing.skippedJobs[0].pdfWarning.code, 'cv-pdf-missing');
+
+  // Stale PDF -> pdfWarning reports cv-pdf-stale on skippedJobs
+  writeAutoPdfMeta(home, 'cv-backend-1', '2026-11-30T10:00:00.000Z');
+  const skipStale = planInboxPush(home, { account: { ...LIVE_ACCOUNT, cvs: connector.listCvs().cvs }, jobIds: [jobId], prepare: true, now: NOW });
+  assert.equal(skipStale.calls.length, 0);
+  assert.equal(skipStale.skippedJobs[0].reason, 'unchanged');
+  assert.equal(skipStale.skippedJobs[0].pdfWarning.code, 'cv-pdf-stale');
+  assert.match(skipStale.skippedJobs[0].pdfWarning.message, /older than the CV/);
+
+  // Up-to-date PDF -> no pdfWarning
+  writeAutoPdfMeta(home, 'cv-backend-1', '2026-12-01T10:00:00.000Z');
+  const skipClean = planInboxPush(home, { account: { ...LIVE_ACCOUNT, cvs: connector.listCvs().cvs }, jobIds: [jobId], prepare: true, now: NOW });
+  assert.equal(skipClean.skippedJobs[0].pdfWarning, undefined);
+});
+
+test('full loop with decideCvForJob from candidates on tagless profile survives generating PDF and passes prepareApply', (t) => {
+  for (const dropMatchFingerprint of [false, true]) {
+    const { home, jobId, connector } = setupGreenhouseHome(t);
+    updateDocument(home, 'profiles', (doc) => {
+      delete doc.profiles[0].tags;
+      doc.profiles[0].search.keywords = ['Java'];
+      useAutoPdf(doc, 'backend');
+    });
+    connector.putCv({ id: 'cv-backend-1', title: 'Backend CV', version: 1, updatedAt: '2026-12-01 09:00:00' });
+    decideCvForJob(home, {
+      candidates: [{
+        cvId: 'cv-backend-1',
+        profileId: 'backend',
+        cvUpdatedAt: '2026-12-01 09:00:00',
+        tags: ['Backend', 'Python', 'PostgreSQL', 'AWS'],
+      }],
+    }, { jobId, now: NOW });
+    if (dropMatchFingerprint) {
+      updateDocument(home, 'jobs', (doc) => {
+        delete doc.jobs[jobId].cvDecision.profilesMatchFingerprint;
+      });
+    }
+
+    const plan = planInboxPush(home, { account: { ...LIVE_ACCOUNT, cvs: connector.listCvs().cvs }, jobIds: [jobId], prepare: true, now: NOW });
+    assert.equal(plan.calls[0].targetState, 'prepared');
+    const push = connector.saveInboxJob(plan.calls[0].args);
+    recordInboxPush(home, jobId, { account: LIVE_ACCOUNT, result: push, materialHash: plan.calls[0].materialHash, now: NOW });
+    const approved = connector.approve(push.job.id);
+
+    const missingVerify = verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(approved.id), now: NOW });
+    assert.equal(missingVerify.valid, false);
+    assert.equal(missingVerify.reprepare, false);
+    assert.deepEqual(missingVerify.needsPdf, { profileId: 'backend', cvId: 'cv-backend-1', cvUpdatedAt: '2026-12-01T09:00:00.000Z' });
+
+    writeAutoPdfMeta(home, 'cv-backend-1', '2026-12-01T09:00:00.000Z');
+    const okVerify = verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(approved.id), now: NOW });
+    assert.equal(okVerify.valid, true);
+    assert.equal(okVerify.consumeArgs.revision, approved.inboxRevision);
+
+    const prep = prepareApply(home, jobId, { inboxApproved: true, now: NOW, timeZone: TZ });
+    assert.equal(prep.ready, true, JSON.stringify(prep.gates));
+    const cvGate = prep.gates.find((g) => g.gate === 'cv');
+    if (cvGate) assert.equal(cvGate.ok, true);
+    assert.equal(typeof readDocument(home, 'jobs').jobs[jobId].cvDecision.profilesMatchFingerprint, 'string');
+  }
+});
+
+test('planInboxPush rewrites legacy (N unclear) fitSummary using saved fitSummary.requirements', (t) => {
+  const { home, jobId } = setupGreenhouseHome(t);
+  updateDocument(home, 'jobs', (doc) => {
+    const base = doc.jobs[jobId].cvDecision;
+    doc.jobs[jobId].cvDecision = {
+      ...base,
+      fitSummary: {
+        ...base.fitSummary,
+        summary: 'fits 2 of 4 (2 unclear)',
+        requirements: [
+          { id: 'skill:python', kind: 'skill', label: 'Python', mandatory: true, status: 'met' },
+          { id: 'skill:postgres', kind: 'skill', label: 'PostgreSQL', mandatory: true, status: 'met' },
+          { id: 'req:clearance', kind: 'other', label: 'Active security clearance', mandatory: true, status: 'unclear' },
+          { id: 'req:exp', kind: 'skill-experience', label: '5+ years of AWS', mandatory: false, status: 'unclear' },
+        ],
+      },
+    };
+  });
+
+  const plan = planInboxPush(home, { account: LIVE_ACCOUNT, jobIds: [jobId], prepare: true, now: NOW });
+  assert.equal(plan.calls.length, 1);
+  assert.equal(
+    plan.calls[0].args.fitSummary,
+    'fits 2 of 4. Please check 2 more yourself, because your CV does not clearly show them: Active security clearance; 5+ years of AWS',
+  );
+});
+
+test('inbox notices avoid technical jargon and match SKILL.md word for word', () => {
+  const forbidden = ['inbox upload', 'remote-send', '--accept', 'EEO', 'pacing', 'handoff', 'blocklist', 'read-only'];
+  for (const notice of [INBOX_UPLOAD_NOTICE, INBOX_REMOTE_SEND_NOTICE]) {
+    for (const term of forbidden) {
+      assert.equal(notice.includes(term), false, `unexpected term ${term}`);
+    }
+    assert.ok(notice.includes('just ask me to turn it off'));
+  }
+  const skillMd = readFileSync(new URL('../SKILL.md', import.meta.url), 'utf8');
+  assert.ok(skillMd.includes(INBOX_UPLOAD_NOTICE));
+  assert.ok(skillMd.includes(INBOX_REMOTE_SEND_NOTICE));
 });

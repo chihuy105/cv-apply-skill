@@ -17,6 +17,7 @@ import {
   foldForMatch,
   generatePdf,
   inspectPdf,
+  normalizeCvUpdatedAt,
   printPage,
   readGeneratedPdf,
 } from '../scripts/lib/pdf.mjs';
@@ -923,4 +924,18 @@ test('generatePdf refuses template example content on fresh print and on cached 
       (err) => err instanceof UserError && /example content/.test(err.message) && /pdf generate backend again/.test(err.message),
     );
   }
+});
+
+test('normalizeCvUpdatedAt normalizes valid forms and returns null for invalid inputs', () => {
+  assert.equal(normalizeCvUpdatedAt('2026-12-01 10:00:00'), '2026-12-01T10:00:00.000Z');
+  assert.equal(normalizeCvUpdatedAt('2026-12-01T10:00:00.000Z'), '2026-12-01T10:00:00.000Z');
+  assert.equal(normalizeCvUpdatedAt('2026-12-01T10:00:00Z'), '2026-12-01T10:00:00.000Z');
+  assert.equal(normalizeCvUpdatedAt('2026-12-01T17:00:00+07:00'), '2026-12-01T10:00:00.000Z');
+  assert.equal(normalizeCvUpdatedAt('not-a-date'), null);
+  assert.equal(normalizeCvUpdatedAt(''), null);
+  assert.equal(normalizeCvUpdatedAt('   '), null);
+  assert.equal(normalizeCvUpdatedAt('2026-12-01T10:00:00.00000000000000000000Z'), null);
+  assert.equal(normalizeCvUpdatedAt(null), null);
+  assert.equal(normalizeCvUpdatedAt(1733047200000), null);
+  assert.equal(normalizeCvUpdatedAt({}), null);
 });
