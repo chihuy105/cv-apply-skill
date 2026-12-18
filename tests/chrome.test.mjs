@@ -24,6 +24,7 @@ import {
   validateReadEntry,
 } from '../scripts/lib/chrome.mjs';
 import { newRunSummary, writeRunSummary } from '../scripts/lib/discover.mjs';
+import { LINKEDIN_DAILY_PAGE_LIMIT } from '../scripts/lib/linkedin-guard.mjs';
 import { parseJobPage } from '../scripts/lib/linkedin-detail.mjs';
 import { parseSearchResults } from '../scripts/lib/jobs.mjs';
 import { addBoard, setLinkedinDetail, upsertProfile } from '../scripts/lib/settings.mjs';
@@ -1131,4 +1132,52 @@ test('ingestChromeRun fallback refuses missing second location when first locati
   assert.ok(jobs['linkedin:4500000302']);
   assert.ok(jobs['linkedin:4500000303']);
   assert.equal(jobs['linkedin:4500000301'], undefined);
+});
+
+test('planChromeRun exposes maxSearchPages and refuses when remaining <= 1, and ingestChromeRun stops fallback at maxSearchPages', async (t) => {
+  const homeExhausted = setupHome(t);
+  updateDocument(homeExhausted, 'pending', (doc) => {
+    doc.limits = { linkedin: { dailyPageLoads: { utcDate: '2026-12-03', count: LINKEDIN_DAILY_PAGE_LIMIT - 1 } } };
+  });
+  assert.throws(
+    () => planChromeRun({ home: homeExhausted, pages: '1', clock: FIXED, timeZone: 'UTC' }),
+    (err) => err instanceof UserError && /Today's cautious limit of 30 LinkedIn page loads/.test(err.message),
+  );
+
+  const home = setupHome(t);
+  updateDocument(home, 'profiles', (doc) => {
+    doc.profiles[0].search.locations = ['Remote', 'Singapore'];
+    doc.profiles[0].search.locationMode = 'fallback';
+    doc.profiles[0].search.workTypes = ['remote'];
+  });
+  updateDocument(home, 'pending', (doc) => {
+    doc.limits = { linkedin: { dailyPageLoads: { utcDate: '2026-12-03', count: LINKEDIN_DAILY_PAGE_LIMIT - 2 } } };
+  });
+
+  const plan = planChromeRun({ home, pages: '1', clock: FIXED, timeZone: 'UTC' });
+  assert.equal(plan.maxSearchPages, 1);
+
+  const unfitFirst = [card('4500000401', 'Flutter Engineer 1', 'Acme', 'Remote (On-site)')];
+  const { summary, exitCode } = await ingestChromeRun({
+    home,
+    pages: '1',
+    clock: FIXED,
+    timeZone: 'UTC',
+    input: {
+      planId: plan.planId,
+      session: entry(feedRead()),
+      pages: [{ n: 0, ...entry(searchRead(plan.targets[0].url, unfitFirst)) }],
+    },
+  });
+
+  assert.equal(exitCode, 0);
+  assert.equal(summary.totals.pages, 1);
+  assert.equal(summary.profiles[0].searches[0].eligibleCards, 0);
+  assert.ok(readDocument(home, 'jobs').jobs['linkedin:4500000401']);
+
+  const linkedin = summary.sources.find((entry) => entry.source === 'linkedin');
+  assert.equal(linkedin.status, 'ok');
+  assert.equal(linkedin.complete, false);
+  assert.match(linkedin.reason, /Today's cautious limit of 30 LinkedIn page loads/);
+  assert.equal(readDocument(home, 'pending').limits.linkedin.dailyPageLoads.count, LINKEDIN_DAILY_PAGE_LIMIT);
 });

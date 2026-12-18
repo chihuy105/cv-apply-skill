@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { BrowserError, LOAD_CARDS_SCRIPT, createAgentBrowser, discover, itviecCandidates, newRunSummary, runDiscovery } from '../scripts/lib/discover.mjs';
-import { classifyLinkedInPage } from '../scripts/lib/linkedin-guard.mjs';
+import { LINKEDIN_DAILY_PAGE_LIMIT, classifyLinkedInPage } from '../scripts/lib/linkedin-guard.mjs';
 import { buildSearchUrl } from '../scripts/lib/search-url.mjs';
 import { MIN_AGENT_BROWSER, addBoard, setApplicant, upsertProfile } from '../scripts/lib/settings.mjs';
 import { identityKeys } from '../scripts/lib/apply.mjs';
@@ -2708,4 +2708,53 @@ test('discover fallback continues past locations where no remaining card passes 
   const markdown = readFileSync(join(home, summary.files.markdown), 'utf8');
   assert.ok(markdown.includes('Locations tried in order: Singapore (5 jobs, none fit), Remote (27 jobs).'));
   assert.ok(markdown.includes('Not searched because an earlier place had jobs: Australia.'));
+});
+
+test('discover fallback stops before opening next location when daily page budget allows only 1 page load', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  updateDocument(home, 'profiles', (doc) => {
+    doc.profiles[0].search.locations = [
+      { name: 'Singapore', geoId: null },
+      { name: 'Remote', geoId: null },
+    ];
+    doc.profiles[0].search.locationMode = 'fallback';
+    doc.profiles[0].search.workTypes = ['remote'];
+  });
+  updateDocument(home, 'pending', (doc) => {
+    doc.limits = { linkedin: { dailyPageLoads: { utcDate: '2026-12-03', count: LINKEDIN_DAILY_PAGE_LIMIT - 1 } } };
+  });
+
+  const sgOnsite = cardHtml('4400000401', {
+    title: 'Senior Flutter Engineer',
+    company: 'Northwind Six',
+    location: 'Singapore (On-site)',
+    postedAt: '2026-12-02',
+  });
+  const { factory, calls } = makeFakeBrowser({
+    pagesByLocation: {
+      Singapore: { cardsHtml: sgOnsite },
+    },
+  });
+
+  const { summary, exitCode } = await discover({
+    home,
+    agentBrowserVersion: MIN_AGENT_BROWSER,
+    browserFactory: factory,
+    sleep: async () => {},
+    random: () => 0.5,
+    clock: () => new Date('2026-12-03T08:00:00.000Z'),
+  });
+
+  assert.equal(exitCode, 0);
+  const opens = calls.filter((call) => call.method === 'open');
+  assert.equal(opens.length, 1);
+  assert.equal(new URL(opens[0].url).searchParams.get('location'), 'Singapore');
+  assert.equal(summary.totals.pages, 1);
+  assert.ok(readDocument(home, 'jobs').jobs['linkedin:4400000401']);
+
+  const linkedin = summary.sources.find((entry) => entry.source === 'linkedin');
+  assert.equal(linkedin.status, 'ok');
+  assert.equal(linkedin.complete, false);
+  assert.match(linkedin.reason, /Today's cautious limit of 30 LinkedIn page loads/);
+  assert.equal(readDocument(home, 'pending').limits.linkedin.dailyPageLoads.count, LINKEDIN_DAILY_PAGE_LIMIT);
 });
