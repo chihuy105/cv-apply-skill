@@ -1,7 +1,81 @@
+import { UserError, readOptionalDocument, withLock, writeDocument } from './store.mjs';
+
+export const CASE_NETWORK = 'network-unreachable';
+export const CASE_REFUSED = 'linkedin-refused';
+export const NETWORK_RETRY_MAX = 2;
+export const NETWORK_RETRY_DELAY_MS = 30 * 1000;
+export const NETWORK_REST_BASE_MS = 30 * 60 * 1000;
+export const NETWORK_REST_MAX_MS = 24 * 60 * 60 * 1000;
+export const REFUSED_REST_BASE_MS = 24 * 60 * 60 * 1000;
+export const REFUSED_REST_MAX_MS = 14 * 24 * 60 * 60 * 1000;
+export const LINKEDIN_DISCOVERY_GAP_MS = 2 * 60 * 60 * 1000;
+export const LINKEDIN_DAILY_PAGE_LIMIT = 30;
+export const CAUTIOUS_LIMIT_NOTE = "This limit is cv-apply's own cautious choice because LinkedIn publishes no official number.";
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const DATE = /^\d{4}-\d{2}-\d{2}$/;
+
 const WALL_PATHS = [/^\/login\b/, /^\/uas\/login\b/, /^\/authwall\b/, /^\/signup\b/, /^\/reg\b/, /^\/start\/join\b/];
 const CHECKPOINT_PATH = /^\/checkpoint(\/|$)/;
 const CAPTCHA_TEXT = /captcha|security verification|security check|verify you(?:'|’)?re (?:a )?human|are you a robot/i;
 const SIGNIN_TITLE = /^(?:linkedin login|sign in|sign up|log in|join linkedin)\b/i;
+const RATE_LIMIT_TEXT = /\b(?:http(?:\s+(?:status|error))?\s*:?\s*)?(?:429|999)\b|\btoo many requests\b|\brequest denied\b/i;
+const HTTP_429_TEXT = /\b(?:http(?:\s+(?:status|error))?\s*:?\s*)?429\b|\btoo many requests\b/i;
+const HTTP_999_TEXT = /\b(?:http(?:\s+(?:status|error))?\s*:?\s*)?999\b|\brequest denied\b/i;
+const PROFILE_IN_USE = /SingletonLock|ProcessSingleton|profile (?:directory )?is (?:already )?in use|is already open in another agent-browser window/i;
+const NETWORK_ERROR_PATTERN = /ERR_CONNECTION_CLOSED|ERR_CONNECTION_RESET|ERR_TIMED_OUT|ERR_CONNECTION_TIMED_OUT|ERR_CONNECTION_REFUSED|ERR_CONNECTION_ABORTED|ERR_EMPTY_RESPONSE|ERR_SSL_|ERR_TUNNEL_CONNECTION_FAILED|ERR_NETWORK_CHANGED|ERR_INTERNET_DISCONNECTED|ERR_NAME_NOT_RESOLVED|ERR_ADDRESS_UNREACHABLE|ERR_SOCKET_NOT_CONNECTED|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ECONNABORTED|EPIPE|EHOSTUNREACH|ENETUNREACH|ENOTFOUND|EAI_AGAIN|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET|socket hang up|tls handshake|client network socket disconnected|connection closed|connection reset|timed out after|navigation timeout|timeout \d+\s*ms exceeded|this site can.?t be reached|unexpectedly closed the connection|took too long to respond/i;
+
+const NETWORK_UNREACHABLE_REASON = 'The current network is not letting LinkedIn through (chrome-error://), rather than LinkedIn blocking your account.';
+const NETWORK_NEXT_TEXT = 'Try switching to mobile data or another Wi-Fi network, and carry on with your other job sources.';
+const REFUSED_NEXT_TEXT = 'Stop all LinkedIn work for now. Open LinkedIn normally in your own browser first before resuming.';
+const REFUSED_PAGE_STATES = new Set(['checkpoint', 'captcha', 'signed-out', 'rate-limited']);
+const REFUSED_NOTICE_KINDS = new Set(['verification', 'captcha', 'restriction', 'automation-warning', 'limit', 'speed', 'unusual-activity', 'notice']);
+
+function objectOf(raw) {
+  return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+}
+
+function isoOrNull(value) {
+  return typeof value === 'string' && !Number.isNaN(Date.parse(value)) ? value : null;
+}
+
+function dateOrNull(value) {
+  return typeof value === 'string' && DATE.test(value) ? value : null;
+}
+
+function stringOrNull(value) {
+  return typeof value === 'string' && value.trim() ? value : null;
+}
+
+function countOf(value) {
+  return Number.isSafeInteger(value) && value > 0 ? value : 0;
+}
+
+function systemTimeZone() {
+  return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+}
+
+export function formatAccessTime(iso, timeZone = systemTimeZone()) {
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) throw new Error(`Invalid timestamp: ${iso}`);
+  const parts = {};
+  const format = new Intl.DateTimeFormat('en-CA', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+  });
+  for (const part of format.formatToParts(new Date(ms))) parts[part.type] = part.value;
+  return {
+    at: new Date(ms).toISOString(),
+    local: `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}`,
+    timeZone,
+  };
+}
 
 function findCookieArray(value, depth) {
   if (depth > 4 || value === null || typeof value !== 'object') return null;
@@ -33,12 +107,15 @@ export function hasSessionCookie(cookiesJson) {
   return cookies.some((cookie) => cookie.name === 'li_at' && typeof cookie.value === 'string' && cookie.value.length > 0 && isLinkedInDomain(cookie.domain));
 }
 
-export function classifyLinkedInPage({ url, title = '', sessionCookie = null }) {
+export function classifyLinkedInPage({ url, title = '', sessionCookie = null, httpStatus = null, text = '' }) {
   let parsed;
   try {
     parsed = new URL(url);
   } catch {
     return { state: 'unknown', reason: 'The page URL could not be read.' };
+  }
+  if (parsed.protocol === 'chrome-error:') {
+    return { state: 'network-unreachable', case: CASE_NETWORK, reason: NETWORK_UNREACHABLE_REASON };
   }
   const host = parsed.hostname.toLowerCase();
   if (parsed.protocol !== 'https:' || !(host === 'linkedin.com' || host.endsWith('.linkedin.com'))) {
@@ -46,6 +123,10 @@ export function classifyLinkedInPage({ url, title = '', sessionCookie = null }) 
   }
   const path = parsed.pathname.toLowerCase();
   const pageTitle = String(title ?? '').trim();
+  const snippet = String(text ?? '').trim();
+  if (httpStatus === 429 || httpStatus === 999 || RATE_LIMIT_TEXT.test(pageTitle) || (snippet && RATE_LIMIT_TEXT.test(snippet))) {
+    return { state: 'rate-limited', case: CASE_REFUSED, reason: 'LinkedIn answered with a rate limit or request denial (HTTP 429/999) and asked cv-apply to stop.' };
+  }
   if (CHECKPOINT_PATH.test(path)) {
     return { state: 'checkpoint', reason: 'LinkedIn is showing a security checkpoint, verification code or 2FA step.' };
   }
@@ -59,4 +140,451 @@ export function classifyLinkedInPage({ url, title = '', sessionCookie = null }) 
     return { state: 'unknown', reason: 'No LinkedIn session cookie was found in the dedicated profile, so the session cannot be confirmed.' };
   }
   return { state: 'ok', reason: 'Signed in to LinkedIn in the dedicated profile.' };
+}
+
+export function classifyLinkedInIssue(input = {}) {
+  const { error = null, url = null, title = '', text = '', httpStatus = null, pageState = null, notice = null, reachable = null, reason = null } = objectOf(input);
+  if (error instanceof UserError || (error && typeof error === 'object' && error.name === 'UserError')) return null;
+  const errMsg = error ? (typeof error === 'string' ? error : error.message ?? String(error)) : '';
+  const errCode = error && typeof error === 'object' && typeof error.code === 'string' ? error.code : '';
+  if (PROFILE_IN_USE.test(errMsg)) return null;
+  if ((errCode === 'ENOENT' || /\bENOENT\b/i.test(errMsg)) && !NETWORK_ERROR_PATTERN.test(errMsg)) return null;
+
+  if (httpStatus === 429) {
+    return {
+      case: CASE_REFUSED,
+      state: 'rate-limited',
+      detail: 'http-429',
+      retryable: false,
+      rawDetail: 'HTTP 429',
+      reason: 'LinkedIn answered with HTTP 429 (too many requests) and asked cv-apply to stop.',
+      next: REFUSED_NEXT_TEXT,
+    };
+  }
+  if (httpStatus === 999) {
+    return {
+      case: CASE_REFUSED,
+      state: 'rate-limited',
+      detail: 'http-999',
+      retryable: false,
+      rawDetail: 'HTTP 999',
+      reason: 'LinkedIn answered with HTTP 999 (request denied) and asked cv-apply to stop.',
+      next: REFUSED_NEXT_TEXT,
+    };
+  }
+
+  const combinedText = [errMsg, title, reason, text].filter((value) => typeof value === 'string' && value.trim()).join(' ');
+  if (combinedText && HTTP_429_TEXT.test(combinedText)) {
+    return {
+      case: CASE_REFUSED,
+      state: 'rate-limited',
+      detail: 'http-429',
+      retryable: false,
+      rawDetail: 'HTTP 429',
+      reason: 'LinkedIn answered with HTTP 429 (too many requests) and asked cv-apply to stop.',
+      next: REFUSED_NEXT_TEXT,
+    };
+  }
+  if (combinedText && HTTP_999_TEXT.test(combinedText)) {
+    return {
+      case: CASE_REFUSED,
+      state: 'rate-limited',
+      detail: 'http-999',
+      retryable: false,
+      rawDetail: 'HTTP 999',
+      reason: 'LinkedIn answered with HTTP 999 (request denied) and asked cv-apply to stop.',
+      next: REFUSED_NEXT_TEXT,
+    };
+  }
+
+  if (pageState && typeof pageState === 'object' && REFUSED_PAGE_STATES.has(pageState.state)) {
+    return {
+      case: CASE_REFUSED,
+      state: pageState.state,
+      detail: pageState.state,
+      retryable: false,
+      rawDetail: pageState.state,
+      reason: pageState.reason || 'LinkedIn asked cv-apply to stop.',
+      next: REFUSED_NEXT_TEXT,
+    };
+  }
+
+  if (notice && typeof notice === 'object') {
+    const noticeKind = stringOrNull(notice.kind);
+    const noticeRecord = stringOrNull(notice.record);
+    if ((noticeKind && REFUSED_NOTICE_KINDS.has(noticeKind)) || (noticeRecord && REFUSED_NOTICE_KINDS.has(noticeRecord))) {
+      const state = noticeKind || noticeRecord;
+      const detail = noticeRecord || noticeKind;
+      return {
+        case: CASE_REFUSED,
+        state,
+        detail,
+        retryable: false,
+        rawDetail: detail,
+        reason: stringOrNull(notice.reason) || 'LinkedIn showed a notice asking cv-apply to stop.',
+        next: REFUSED_NEXT_TEXT,
+      };
+    }
+  }
+
+  if (url && !pageState) {
+    const checked = classifyLinkedInPage({ url, title, httpStatus, text, sessionCookie: true });
+    if (REFUSED_PAGE_STATES.has(checked.state)) {
+      return {
+        case: CASE_REFUSED,
+        state: checked.state,
+        detail: checked.state,
+        retryable: false,
+        rawDetail: checked.state,
+        reason: checked.reason,
+        next: REFUSED_NEXT_TEXT,
+      };
+    }
+    if (checked.state === 'network-unreachable') {
+      return {
+        case: CASE_NETWORK,
+        state: 'network-unreachable',
+        detail: 'chrome-error',
+        retryable: true,
+        rawDetail: 'chrome-error://',
+        reason: checked.reason,
+        next: NETWORK_NEXT_TEXT,
+      };
+    }
+  }
+
+  if (pageState && typeof pageState === 'object' && pageState.state === 'network-unreachable') {
+    return {
+      case: CASE_NETWORK,
+      state: 'network-unreachable',
+      detail: 'chrome-error',
+      retryable: true,
+      rawDetail: 'chrome-error://',
+      reason: pageState.reason || NETWORK_UNREACHABLE_REASON,
+      next: NETWORK_NEXT_TEXT,
+    };
+  }
+
+  if (reachable === false) {
+    const rawDetail = stringOrNull(reason) || 'unreachable';
+    return {
+      case: CASE_NETWORK,
+      state: 'network-unreachable',
+      detail: rawDetail,
+      retryable: true,
+      rawDetail,
+      reason: `The current network is not letting LinkedIn through (${rawDetail}), rather than LinkedIn blocking your account.`,
+      next: NETWORK_NEXT_TEXT,
+    };
+  }
+
+  const netCandidate = [errMsg, errCode, reason].filter((value) => typeof value === 'string' && value.trim()).join(' ');
+  const match = netCandidate ? NETWORK_ERROR_PATTERN.exec(netCandidate) : null;
+  if (match) {
+    const rawDetail = stringOrNull(errMsg) || stringOrNull(reason) || stringOrNull(errCode) || match[0];
+    return {
+      case: CASE_NETWORK,
+      state: 'network-unreachable',
+      detail: match[0],
+      retryable: true,
+      rawDetail,
+      reason: `The current network is not letting LinkedIn through (${rawDetail}), rather than LinkedIn blocking your account.`,
+      next: NETWORK_NEXT_TEXT,
+    };
+  }
+
+  return null;
+}
+
+export function emptyLinkedInAccess() {
+  return {
+    rest: {
+      kind: null,
+      state: null,
+      detail: null,
+      reason: null,
+      startedAt: null,
+      until: null,
+      streak: 0,
+      sourceCommand: null,
+      resumedAt: null,
+      resumedReason: null,
+      clearedAt: null,
+      clearedReason: null,
+    },
+    lastDiscoveryAt: null,
+    dailyPageLoads: {
+      utcDate: null,
+      count: 0,
+    },
+  };
+}
+
+export function normalizeLinkedInAccess(rawLinkedin) {
+  const source = objectOf(rawLinkedin);
+  const restRaw = objectOf(source.rest);
+  const dailyRaw = objectOf(source.dailyPageLoads);
+  return {
+    rest: {
+      kind: restRaw.kind === CASE_NETWORK || restRaw.kind === CASE_REFUSED ? restRaw.kind : null,
+      state: stringOrNull(restRaw.state),
+      detail: stringOrNull(restRaw.detail),
+      reason: stringOrNull(restRaw.reason),
+      startedAt: isoOrNull(restRaw.startedAt),
+      until: isoOrNull(restRaw.until),
+      streak: countOf(restRaw.streak),
+      sourceCommand: stringOrNull(restRaw.sourceCommand),
+      resumedAt: isoOrNull(restRaw.resumedAt),
+      resumedReason: stringOrNull(restRaw.resumedReason),
+      clearedAt: isoOrNull(restRaw.clearedAt),
+      clearedReason: stringOrNull(restRaw.clearedReason),
+    },
+    lastDiscoveryAt: isoOrNull(source.lastDiscoveryAt),
+    dailyPageLoads: {
+      utcDate: dateOrNull(dailyRaw.utcDate),
+      count: countOf(dailyRaw.count),
+    },
+  };
+}
+
+function ensureLinkedinLimits(limits) {
+  const target = objectOf(limits);
+  const existing = objectOf(target.linkedin);
+  const access = normalizeLinkedInAccess(existing);
+  const next = {
+    ...existing,
+    ...access,
+  };
+  if (limits && typeof limits === 'object') limits.linkedin = next;
+  return next;
+}
+
+export function linkedinRestStatus(limits, now = new Date().toISOString(), timeZone = systemTimeZone()) {
+  const access = normalizeLinkedInAccess(objectOf(limits).linkedin);
+  const rest = access.rest;
+  const nowMs = Date.parse(now);
+  const untilMs = rest.until ? Date.parse(rest.until) : Number.NaN;
+  const active = Number.isFinite(untilMs) && nowMs < untilMs;
+  const untilLocal = rest.until ? formatAccessTime(rest.until, timeZone) : null;
+  let resumeHint = null;
+  if (active) {
+    resumeHint = rest.kind === CASE_REFUSED
+      ? 'Open LinkedIn normally in your own browser first and confirm with linkedin resume --opened-linkedin, or wait until the rest ends.'
+      : 'Try mobile data or another Wi-Fi network and confirm with linkedin resume --network-changed, or carry on with your other job sources.';
+  }
+  return {
+    active,
+    kind: rest.kind,
+    state: rest.state,
+    detail: rest.detail,
+    reason: rest.reason,
+    startedAt: rest.startedAt,
+    until: rest.until,
+    untilLocal,
+    streak: rest.streak,
+    sourceCommand: rest.sourceCommand,
+    resumeHint,
+  };
+}
+
+export function recordLinkedInRest(limits, issue, { now = new Date().toISOString(), sourceCommand = null, timeZone = systemTimeZone() } = {}) {
+  const linkedin = ensureLinkedinLimits(limits);
+  if (!issue || (issue.case !== CASE_NETWORK && issue.case !== CASE_REFUSED)) {
+    return linkedinRestStatus({ linkedin }, now, timeZone);
+  }
+  const prev = linkedin.rest;
+  const nowMs = Date.parse(now);
+  const prevUntilMs = prev.until ? Date.parse(prev.until) : Number.NaN;
+  if (issue.case === CASE_NETWORK && prev.kind === CASE_REFUSED && Number.isFinite(prevUntilMs) && nowMs < prevUntilMs) {
+    return linkedinRestStatus({ linkedin }, now, timeZone);
+  }
+  const streak = prev.kind === issue.case && prev.streak > 0 ? prev.streak + 1 : 1;
+  const baseMs = issue.case === CASE_REFUSED ? REFUSED_REST_BASE_MS : NETWORK_REST_BASE_MS;
+  const maxMs = issue.case === CASE_REFUSED ? REFUSED_REST_MAX_MS : NETWORK_REST_MAX_MS;
+  const durationMs = Math.min(maxMs, baseMs * (2 ** (streak - 1)));
+  const candidateUntilMs = nowMs + durationMs;
+  const untilMs = Number.isFinite(prevUntilMs) && prevUntilMs > candidateUntilMs ? prevUntilMs : candidateUntilMs;
+  linkedin.rest = {
+    kind: issue.case,
+    state: issue.state ?? null,
+    detail: issue.detail ?? null,
+    reason: issue.reason ?? null,
+    startedAt: now,
+    until: new Date(untilMs).toISOString(),
+    streak,
+    sourceCommand: sourceCommand ?? prev.sourceCommand ?? null,
+    resumedAt: null,
+    resumedReason: null,
+    clearedAt: null,
+    clearedReason: null,
+  };
+  return linkedinRestStatus({ linkedin }, now, timeZone);
+}
+
+export function clearLinkedInRestOnSuccess(limits, now = new Date().toISOString()) {
+  const linkedin = ensureLinkedinLimits(limits);
+  linkedin.rest = {
+    kind: null,
+    state: null,
+    detail: null,
+    reason: null,
+    startedAt: null,
+    until: null,
+    streak: 0,
+    sourceCommand: null,
+    resumedAt: null,
+    resumedReason: null,
+    clearedAt: now,
+    clearedReason: 'successful-read',
+  };
+  return linkedin.rest;
+}
+
+export function resumeLinkedInRest(limits, { mode, now = new Date().toISOString(), timeZone = systemTimeZone() }) {
+  if (mode !== 'network-changed' && mode !== 'opened-linkedin') {
+    throw new UserError('linkedin resume requires either --network-changed or --opened-linkedin.');
+  }
+  const linkedin = ensureLinkedinLimits(limits);
+  const rest = linkedinRestStatus({ linkedin }, now, timeZone);
+  if (mode === 'network-changed' && rest.active && rest.kind === CASE_REFUSED) {
+    throw new UserError(
+      `LinkedIn itself asked cv-apply to stop until ${rest.untilLocal.local} (${rest.untilLocal.timeZone}, ${rest.until}), so changing network cannot clear this rest. Open LinkedIn normally in your own browser first and then confirm with linkedin resume --opened-linkedin.`,
+    );
+  }
+  linkedin.rest.until = null;
+  linkedin.rest.resumedAt = now;
+  linkedin.rest.resumedReason = mode;
+  return {
+    resumed: true,
+    mode,
+    previousKind: rest.kind,
+    streakPreserved: linkedin.rest.streak,
+    rest: linkedinRestStatus({ linkedin }, now, timeZone),
+  };
+}
+
+export function linkedinDiscoveryGapStatus(limits, now = new Date().toISOString(), timeZone = systemTimeZone()) {
+  const access = normalizeLinkedInAccess(objectOf(limits).linkedin);
+  const lastDiscoveryAt = access.lastDiscoveryAt;
+  const nowMs = Date.parse(now);
+  const lastMs = lastDiscoveryAt ? Date.parse(lastDiscoveryAt) : Number.NaN;
+  const nextMs = Number.isFinite(lastMs) ? lastMs + LINKEDIN_DISCOVERY_GAP_MS : null;
+  const ok = nextMs === null || nowMs >= nextMs;
+  const nextAllowedAt = ok ? null : new Date(nextMs).toISOString();
+  const nextAllowedLocal = nextAllowedAt ? formatAccessTime(nextAllowedAt, timeZone) : null;
+  return {
+    ok,
+    lastDiscoveryAt,
+    minGapMs: LINKEDIN_DISCOVERY_GAP_MS,
+    minGapMinutes: 120,
+    nextAllowedAt,
+    nextAllowedLocal,
+    note: CAUTIOUS_LIMIT_NOTE,
+  };
+}
+
+export function recordLinkedInDiscovery(limits, now = new Date().toISOString()) {
+  const linkedin = ensureLinkedinLimits(limits);
+  linkedin.lastDiscoveryAt = now;
+  return linkedin.lastDiscoveryAt;
+}
+
+export function linkedinPageBudgetStatus(limits, now = new Date().toISOString(), timeZone = systemTimeZone()) {
+  const access = normalizeLinkedInAccess(objectOf(limits).linkedin);
+  const utcDate = new Date(Date.parse(now)).toISOString().slice(0, 10);
+  const used = access.dailyPageLoads.utcDate === utcDate ? access.dailyPageLoads.count : 0;
+  const remaining = Math.max(0, LINKEDIN_DAILY_PAGE_LIMIT - used);
+  const resetsAt = new Date(Date.parse(`${utcDate}T00:00:00.000Z`) + DAY_MS).toISOString();
+  const resetsAtLocal = formatAccessTime(resetsAt, timeZone);
+  return {
+    ok: used < LINKEDIN_DAILY_PAGE_LIMIT,
+    utcDate,
+    used,
+    limit: LINKEDIN_DAILY_PAGE_LIMIT,
+    remaining,
+    resetsAt,
+    resetsAtLocal,
+    note: CAUTIOUS_LIMIT_NOTE,
+  };
+}
+
+export function recordLinkedInPageLoads(limits, count, now = new Date().toISOString()) {
+  const linkedin = ensureLinkedinLimits(limits);
+  const utcDate = new Date(Date.parse(now)).toISOString().slice(0, 10);
+  const added = Number.isSafeInteger(count) && count > 0 ? count : 0;
+  if (linkedin.dailyPageLoads.utcDate !== utcDate) {
+    linkedin.dailyPageLoads = { utcDate, count: added };
+  } else {
+    linkedin.dailyPageLoads.count += added;
+  }
+  return linkedinPageBudgetStatus({ linkedin }, now);
+}
+
+export function checkLinkedInAccessGate(limits, { now = new Date().toISOString(), timeZone = systemTimeZone(), kind = 'discover' } = {}) {
+  const rest = linkedinRestStatus(limits, now, timeZone);
+  const discoveryGap = linkedinDiscoveryGapStatus(limits, now, timeZone);
+  const pageLoads = linkedinPageBudgetStatus(limits, now, timeZone);
+  if (rest.active) {
+    const why = rest.kind === CASE_REFUSED ? 'LinkedIn asked cv-apply to stop' : 'the current network could not reach LinkedIn';
+    return {
+      ok: false,
+      code: 'rest',
+      case: rest.kind,
+      until: rest.until,
+      untilLocal: rest.untilLocal,
+      reason: `LinkedIn is resting until ${rest.untilLocal.local} (${rest.untilLocal.timeZone}, ${rest.until}) because ${why}. ${rest.resumeHint}`,
+      rest,
+      discoveryGap,
+      pageLoads,
+    };
+  }
+  if (kind === 'discover' && !discoveryGap.ok) {
+    return {
+      ok: false,
+      code: 'discovery-gap',
+      case: null,
+      until: discoveryGap.nextAllowedAt,
+      untilLocal: discoveryGap.nextAllowedLocal,
+      reason: `LinkedIn discovery waits at least 2 hours between runs; the next LinkedIn discovery can run at ${discoveryGap.nextAllowedLocal.local} (${discoveryGap.nextAllowedLocal.timeZone}, ${discoveryGap.nextAllowedAt}). ${CAUTIOUS_LIMIT_NOTE}`,
+      rest,
+      discoveryGap,
+      pageLoads,
+    };
+  }
+  if (kind !== 'apply-send' && !pageLoads.ok) {
+    return {
+      ok: false,
+      code: 'daily-page-limit',
+      case: null,
+      until: pageLoads.resetsAt,
+      untilLocal: pageLoads.resetsAtLocal,
+      reason: `Today's cautious limit of ${pageLoads.limit} LinkedIn page loads is used up until ${pageLoads.resetsAtLocal.local} (${pageLoads.resetsAtLocal.timeZone}, ${pageLoads.resetsAt}). ${CAUTIOUS_LIMIT_NOTE}`,
+      rest,
+      discoveryGap,
+      pageLoads,
+    };
+  }
+  return { ok: true, code: null, case: null, until: null, untilLocal: null, reason: null, rest, discoveryGap, pageLoads };
+}
+
+export function readLinkedInAccess(home, { now = new Date().toISOString(), timeZone = systemTimeZone() } = {}) {
+  const pending = readOptionalDocument(home, 'pending');
+  const limits = pending && typeof pending === 'object' ? pending.limits : {};
+  return {
+    rest: linkedinRestStatus(limits, now, timeZone),
+    discoveryGap: linkedinDiscoveryGapStatus(limits, now, timeZone),
+    pageLoads: linkedinPageBudgetStatus(limits, now, timeZone),
+    note: CAUTIOUS_LIMIT_NOTE,
+  };
+}
+
+export function updateLinkedInAccess(home, mutate) {
+  return withLock(home, () => {
+    const doc = readOptionalDocument(home, 'pending');
+    if (!doc.limits || typeof doc.limits !== 'object' || Array.isArray(doc.limits)) doc.limits = {};
+    ensureLinkedinLimits(doc.limits);
+    const result = mutate(doc.limits);
+    writeDocument(home, 'pending', doc);
+    return result;
+  });
 }

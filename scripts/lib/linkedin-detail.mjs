@@ -1,6 +1,7 @@
 import { keywordText, titleMatches } from './ats.mjs';
 import { acceptsBoardDescription, htmlToText } from './descriptions.mjs';
 import { decodeEntities, innerOfElementAt, normalizeWorkType, toText } from './jobs.mjs';
+import { CASE_NETWORK, CASE_REFUSED, NETWORK_RETRY_DELAY_MS, NETWORK_RETRY_MAX, classifyLinkedInIssue } from './linkedin-guard.mjs';
 import { normalizeCompanyName } from './settings.mjs';
 import { identifyJobUrl } from './sources.mjs';
 
@@ -594,7 +595,23 @@ function readPageOutcome(job, check, read) {
   return { failure: null, parsed };
 }
 
-export async function readDetailPages({ picked, limit, openPage, onPage = async () => {}, isBrowserError = () => false, sleep, random = Math.random, now = Date.now }) {
+export async function readDetailPages({
+  picked,
+  limit,
+  openPage,
+  onPage = async () => {},
+  isBrowserError = () => false,
+  sleep,
+  random = Math.random,
+  now = Date.now,
+  networkRetries = { used: 0, max: NETWORK_RETRY_MAX, delayMs: NETWORK_RETRY_DELAY_MS },
+  canOpenPage = () => ({ ok: true }),
+  onOpenPage = () => {},
+  onPageSuccess = () => {},
+  onIssue = () => {},
+  classifyIssue = classifyLinkedInIssue,
+  onRetryClose = () => {},
+}) {
   const result = emptyDetailResult(limit);
   result.deferred = picked.deferred;
   if (picked.jobs.length === 0) return result;
@@ -605,68 +622,168 @@ export async function readDetailPages({ picked, limit, openPage, onPage = async 
     result.deferred += picked.jobs.length - position;
     if (reason) result.reason = reason;
   };
-  try {
-    for (; position < picked.jobs.length; position += 1) {
-      const job = picked.jobs[position];
-      const delay = DETAIL_MIN_DELAY_MS + Math.floor(random() * DETAIL_DELAY_SPREAD_MS);
-      if (now() - started + delay + DETAIL_SETTLE_MS > DETAIL_BUDGET_MS) {
-        leave(DETAIL_BUDGET_REASON);
-        break;
-      }
-      await sleep(delay);
-      const url = detailPageUrl(job.sourceId);
-      result.opened += 1;
-      const { check, read } = await openPage(url);
-      if (check.state !== 'ok') {
-        result.stop = { state: check.state, reason: check.reason, url };
-        leave(null);
-        break;
-      }
-      const outcome = readPageOutcome(job, check, read);
-      const page =
-        outcome.failure === null
-          ? {
-              job,
-              url,
-              text: outcome.parsed.description,
-              detail: {
-                easyApply: outcome.parsed.easyApply,
-                applyUrl: outcome.parsed.applyUrl,
-                workType: outcome.parsed.workType,
-                workTypeConflict: outcome.parsed.workTypeConflict,
-              },
-              failure: null,
-            }
-          : { job, url, text: null, detail: null, failure: outcome.failure };
+  for (; position < picked.jobs.length; position += 1) {
+    const budget = await canOpenPage();
+    if (!budget.ok) {
+      leave(budget.reason);
+      break;
+    }
+    const job = picked.jobs[position];
+    const delay = DETAIL_MIN_DELAY_MS + Math.floor(random() * DETAIL_DELAY_SPREAD_MS);
+    if (now() - started + delay + DETAIL_SETTLE_MS > DETAIL_BUDGET_MS) {
+      leave(DETAIL_BUDGET_REASON);
+      break;
+    }
+    await sleep(delay);
+    const url = detailPageUrl(job.sourceId);
+    result.opened += 1;
+    let openedPage = null;
+    let stopLoop = false;
+    while (true) {
+      await onOpenPage(url);
+      let rawResult;
       try {
-        await onPage(page);
+        rawResult = await openPage(url);
       } catch (err) {
-        leave(`jobs.json was not updated with LinkedIn job page ${url}: ${err instanceof Error ? err.message : String(err)}; the rest are read in a later run.`);
-        break;
-      }
-      if (page.failure !== null) {
-        result.failed.push(job.id);
-        result.failures.push({ jobId: job.id, url, reason: page.failure });
-        unreadable += 1;
-        if (unreadable >= UNREADABLE_IN_A_ROW) {
-          position += 1;
-          leave(`${UNREADABLE_IN_A_ROW} LinkedIn job pages in a row showed no job description cv-apply could read (the last was ${url}), so LinkedIn's job page may have changed; the rest are read in a later run.`);
+        if (!isBrowserError(err)) throw err;
+        const issue = classifyIssue({ error: err, url });
+        if (issue?.case === CASE_REFUSED) {
+          await onIssue(issue, url);
+          result.stop = { state: issue.state, case: CASE_REFUSED, reason: issue.reason, url };
+          leave(null);
+          stopLoop = true;
           break;
         }
-        continue;
+        if (issue?.case === CASE_NETWORK) {
+          if (networkRetries.used < networkRetries.max) {
+            const retryBudget = await canOpenPage();
+            if (!retryBudget.ok) {
+              await onIssue(issue, url);
+              result.issue = issue;
+              leave(retryBudget.reason);
+              stopLoop = true;
+              break;
+            }
+            if (now() - started + networkRetries.delayMs + DETAIL_SETTLE_MS <= DETAIL_BUDGET_MS) {
+              networkRetries.used += 1;
+              try {
+                onRetryClose();
+              } catch {}
+              await sleep(networkRetries.delayMs);
+              continue;
+            }
+          }
+          await onIssue(issue, url);
+          result.issue = issue;
+          leave(`Reading LinkedIn job pages stopped: ${issue.reason}; the rest are read in a later run.`);
+          stopLoop = true;
+          break;
+        }
+        leave(`Reading LinkedIn job pages stopped: ${err.message}; the rest are read in a later run.`);
+        stopLoop = true;
+        break;
       }
-      unreadable = 0;
-      result.texts.set(job.id, page.text);
-      result.details.set(job.id, page.detail);
+      const { check } = rawResult;
+      if (check.state !== 'ok') {
+        const issue = classifyIssue({ pageState: check, url });
+        if (issue?.case === CASE_NETWORK) {
+          if (networkRetries.used < networkRetries.max) {
+            const retryBudget = await canOpenPage();
+            if (!retryBudget.ok) {
+              await onIssue(issue, url);
+              result.issue = issue;
+              leave(retryBudget.reason);
+              stopLoop = true;
+              break;
+            }
+            if (now() - started + networkRetries.delayMs + DETAIL_SETTLE_MS <= DETAIL_BUDGET_MS) {
+              networkRetries.used += 1;
+              try {
+                onRetryClose();
+              } catch {}
+              await sleep(networkRetries.delayMs);
+              continue;
+            }
+          }
+          await onIssue(issue, url);
+          result.issue = issue;
+          leave(`Reading LinkedIn job pages stopped: ${issue.reason}; the rest are read in a later run.`);
+          stopLoop = true;
+          break;
+        }
+        if (issue?.case === CASE_REFUSED) await onIssue(issue, url);
+        if (issue) result.issue = issue;
+        result.stop = { state: check.state, reason: check.reason, url };
+        leave(null);
+        stopLoop = true;
+        break;
+      }
+      await onPageSuccess(url);
+      openedPage = rawResult;
+      break;
     }
-  } catch (err) {
-    if (!isBrowserError(err)) throw err;
-    leave(`Reading LinkedIn job pages stopped: ${err.message}; the rest are read in a later run.`);
+    if (stopLoop) break;
+    const { check, read } = openedPage;
+    const outcome = readPageOutcome(job, check, read);
+    const page =
+      outcome.failure === null
+        ? {
+            job,
+            url,
+            text: outcome.parsed.description,
+            detail: {
+              easyApply: outcome.parsed.easyApply,
+              applyUrl: outcome.parsed.applyUrl,
+              workType: outcome.parsed.workType,
+              workTypeConflict: outcome.parsed.workTypeConflict,
+            },
+            failure: null,
+          }
+        : { job, url, text: null, detail: null, failure: outcome.failure };
+    try {
+      await onPage(page);
+    } catch (err) {
+      leave(`jobs.json was not updated with LinkedIn job page ${url}: ${err instanceof Error ? err.message : String(err)}; the rest are read in a later run.`);
+      break;
+    }
+    if (page.failure !== null) {
+      result.failed.push(job.id);
+      result.failures.push({ jobId: job.id, url, reason: page.failure });
+      unreadable += 1;
+      if (unreadable >= UNREADABLE_IN_A_ROW) {
+        position += 1;
+        leave(`${UNREADABLE_IN_A_ROW} LinkedIn job pages in a row showed no job description cv-apply could read (the last was ${url}), so LinkedIn's job page may have changed; the rest are read in a later run.`);
+        break;
+      }
+      continue;
+    }
+    unreadable = 0;
+    result.texts.set(job.id, page.text);
+    result.details.set(job.id, page.detail);
   }
   return result;
 }
 
-export async function readLinkedInDetails({ browser, guard, isBrowserError = () => false, candidates, profiles, blocklist = [], limit, picked: prePicked = null, onPage = async () => {}, sleep, random = Math.random, now = Date.now }) {
+export async function readLinkedInDetails({
+  browser,
+  guard,
+  isBrowserError = () => false,
+  candidates,
+  profiles,
+  blocklist = [],
+  limit,
+  picked: prePicked = null,
+  onPage = async () => {},
+  sleep,
+  random = Math.random,
+  now = Date.now,
+  networkRetries = { used: 0, max: NETWORK_RETRY_MAX, delayMs: NETWORK_RETRY_DELAY_MS },
+  canOpenPage = () => ({ ok: true }),
+  onOpenPage = () => {},
+  onPageSuccess = () => {},
+  onIssue = () => {},
+  classifyIssue = classifyLinkedInIssue,
+}) {
   const picked = prePicked ?? pickDetailJobs(candidates, { profiles, blocklist, limit });
   let opened = false;
   const openPage = (url) => {
@@ -685,7 +802,27 @@ export async function readLinkedInDetails({ browser, guard, isBrowserError = () 
     return { check, read };
   };
   try {
-    return await readDetailPages({ picked, limit, openPage, onPage, isBrowserError, sleep, random, now });
+    return await readDetailPages({
+      picked,
+      limit,
+      openPage,
+      onPage,
+      isBrowserError,
+      sleep,
+      random,
+      now,
+      networkRetries,
+      canOpenPage,
+      onOpenPage,
+      onPageSuccess,
+      onIssue,
+      classifyIssue,
+      onRetryClose: () => {
+        try {
+          browser.close();
+        } catch {}
+      },
+    });
   } finally {
     if (opened) {
       try {
