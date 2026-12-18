@@ -327,12 +327,16 @@ function attributesOf(raw) {
   return attributes;
 }
 
-function readLeverField(form, field, fieldKey) {
+function readLeverField(form, field, fieldKey, fieldControls = []) {
   const label = textOf(field.text);
   const required = field.required === true;
   const description = clipped(toText(typeof field.description === 'string' ? field.description : ''), MAX_DESCRIPTION);
   const type = typeof field.type === 'string' ? field.type : '';
-  if (type === 'text' || type === 'textarea') return addField(form, { fieldKey, label, description, required, kind: 'text', multiline: type === 'textarea', options: [], block: null });
+  const htmlNumber = fieldControls.some((attrs) => (attrs.get('type') ?? '').toLowerCase() === 'number');
+  if (type === 'text' || type === 'textarea' || type === 'number') {
+    const kind = type === 'number' || (type === 'text' && htmlNumber) ? 'number' : 'text';
+    return addField(form, { fieldKey, label, description, required, kind, multiline: type === 'textarea', options: [], block: null });
+  }
   if (type === 'multiple-choice' || type === 'dropdown' || type === 'multiple-select') {
     const list = optionList((Array.isArray(field.options) ? field.options : []).map((option) => objectOf(option).text), { searchable: type === 'dropdown' });
     if (list.reason) return skip(form, fieldKey, label, required, list.reason);
@@ -376,7 +380,7 @@ export function parseLeverForm(html) {
     (Array.isArray(template.fields) ? template.fields : []).forEach((rawField, index) => {
       const fieldKey = `cards[${cardId}][field${index}]`;
       claimed.add(fieldKey);
-      readLeverField(form, objectOf(rawField), fieldKey);
+      readLeverField(form, objectOf(rawField), fieldKey, named(fieldKey));
     });
   }
   for (const attributes of controls) {
@@ -437,7 +441,8 @@ export function parseAshbyForm(snapshot) {
     const block = entry.survey === true && ASHBY_EEO_SECTION.test(textOf(entry.section)) ? 'eeoc' : null;
     const description = clipped(textOf(entry.description), MAX_DESCRIPTION);
     if (widget === 'text' || widget === 'textarea') {
-      addField(form, { fieldKey: key, label, description, required, kind: 'text', multiline: widget === 'textarea', options: [], block });
+      const kind = widget === 'text' && String(entry.inputType ?? '').toLowerCase() === 'number' ? 'number' : 'text';
+      addField(form, { fieldKey: key, label, description, required, kind, multiline: widget === 'textarea', options: [], block });
       continue;
     }
     if (widget === 'yesno' || widget === 'radio-group' || widget === 'checkbox-group') {

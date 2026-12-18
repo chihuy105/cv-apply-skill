@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join, sep } from 'node:path';
 import { BrowserError, createAgentBrowserCall, readString } from './discover.mjs';
-import { FormStop, guardVerdict, validateSnapshot } from './form-page.mjs';
+import { FormStop, NUMBER_FILL_REFUSAL, guardVerdict, validateSnapshot } from './form-page.mjs';
 import { REVIEW_REGIONS, captureReviewShots, captureStopShot, reviewScrollScript } from './review-shots.mjs';
 import { cleanText } from './jobs.mjs';
 import { isSafePdfName } from './local-cv.mjs';
@@ -109,14 +109,14 @@ export const READ_SCRIPT = String.raw`(() => {
       else if (hasClass(entry, 'ashby-application-form-input-education-entry') || hasClass(entry, 'ashby-application-form-input-education-add')) widget = 'education';
       else if (entry.querySelector('textarea')) widget = 'textarea';
       else if (entry.querySelector('input')) widget = 'text';
-      const input = widget === 'text' ? entry.querySelector('input') : null;
+      const valueNode = widget === 'textarea' ? entry.querySelector('textarea') : widget === 'text' || widget === 'autocomplete' ? entry.querySelector('input:not([type="hidden"]):not([type="radio"]):not([type="checkbox"]):not([type="file"])') : null;
+      const input = widget === 'text' ? (valueNode || entry.querySelector('input')) : null;
       let optionNodes = [];
       if (widget === 'yesno') optionNodes = Array.from(entry.querySelectorAll('.ashby-application-form-input-yesno-option'));
       else if (widget === 'radio-group') optionNodes = Array.from(entry.querySelectorAll('.ashby-application-form-input-radio-group-option-label'));
       else if (widget === 'checkbox-group') optionNodes = Array.from(entry.querySelectorAll('.ashby-application-form-input-checkbox-group-option-label'));
       const survey = node.closest('.ashby-survey-form-container');
       const sectionTitle = survey ? survey.querySelector('.ashby-application-form-section-header-title') : null;
-      const valueNode = widget === 'textarea' ? entry.querySelector('textarea') : widget === 'text' || widget === 'autocomplete' ? entry.querySelector('input:not([type="hidden"]):not([type="radio"]):not([type="checkbox"]):not([type="file"])') : null;
       const fileNode = widget === 'file' ? entry.querySelector('input[type="file"]') : null;
       const choiceGroup = widget === 'radio-group' || widget === 'checkbox-group';
       const chosen = widget === 'yesno' ? optionNodes.filter((option) => option.getAttribute('aria-pressed') === 'true') : choiceGroup ? optionNodes.filter((option) => Boolean(option.control && option.control.checked)) : [];
@@ -430,7 +430,7 @@ export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = nul
     const verdict = guardVerdict(info, action, { text });
     if (verdict !== null) {
       entry.refused = verdict.slice(0, 300);
-      throw new FormStop('refused', verdict, { targetCount: count });
+      throw new FormStop('refused', verdict, { targetCount: count, ...(verdict === NUMBER_FILL_REFUSAL ? { numberInput: true } : {}) });
     }
   }
 
