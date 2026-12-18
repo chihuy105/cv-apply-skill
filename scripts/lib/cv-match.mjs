@@ -6,6 +6,7 @@ import { readLocalCv } from './local-cv.mjs';
 import { readGeneratedPdf, readOwnPdf } from './pdf.mjs';
 import { isLocalCvId } from './settings.mjs';
 import { UserError, readDocument, withLock, writeDocument } from './store.mjs';
+import { unconfirmedCountryReason } from './board-presets.mjs';
 
 export { normalizeTag };
 
@@ -99,6 +100,8 @@ export function matchCvTags(input) {
   const mustHaveGroupEntries = input.mustHaveGroups !== undefined ? parseMustHaveGroups(input.mustHaveGroups) : [];
   const unverifiedRequirements = input.unverifiedRequirements !== undefined ? parseStringList(input.unverifiedRequirements, 'unverifiedRequirements') : [];
   const tagSource = input.tagSource === 'search-keywords' ? 'search-keywords' : 'cv-tags';
+  const countryRuleUnconfirmed = input.countryRuleUnconfirmed === true;
+  const countryRuleReason = typeof input.countryRuleReason === 'string' && input.countryRuleReason.trim() ? input.countryRuleReason.trim() : null;
 
   const cvSet = new Set(cvEntries.map((entry) => entry.key));
   const matchedTags = [];
@@ -167,7 +170,10 @@ export function matchCvTags(input) {
   if (keywordOnlySkills) {
     reviewReasons.push('Matched skills came only from search keywords because the profile has no saved CV tags.');
   }
-  const needsReview = genericOnly || missingMustHaves.length > 0 || unverifiedRequirements.length > 0 || keywordOnlySkills;
+  if (countryRuleUnconfirmed) {
+    reviewReasons.push(countryRuleReason ?? unconfirmedCountryReason(null));
+  }
+  const needsReview = genericOnly || missingMustHaves.length > 0 || unverifiedRequirements.length > 0 || keywordOnlySkills || countryRuleUnconfirmed;
 
   return {
     matches,
@@ -193,6 +199,7 @@ export function matchCvTags(input) {
     keywordOnlySkills,
     needsReview,
     reviewReasons,
+    ...(countryRuleUnconfirmed ? { countryRuleUnconfirmed: true } : {}),
   };
 }
 
@@ -340,6 +347,7 @@ export function cvDecisionFingerprint({
   candidates = [],
   localProfiles = [],
   profileIds = [],
+  countryRule = null,
 } = {}) {
   const isInputJob = jobTagSource === 'input';
   const normalizedCandidates = candidateSource === 'profiles'
@@ -361,6 +369,7 @@ export function cvDecisionFingerprint({
     profileIds: [...new Set((profileIds ?? []).filter((id) => typeof id === 'string' && id.trim()).map((id) => id.trim()))].sort(),
     candidates: normalizedCandidates,
     localProfiles,
+    ...(countryRule !== null ? { countryRule } : {}),
   }));
 }
 
@@ -456,6 +465,10 @@ function evaluateDecision(home, input, job, { profilesDoc = null } = {}) {
     ? parseCandidates(input.candidates)
     : loadProfileCandidates(resolvedProfilesDoc);
 
+  const countryRule = job?.countryRule ?? null;
+  const countryRuleUnconfirmed = countryRule === 'unconfirmed';
+  const countryRuleReason = countryRuleUnconfirmed ? unconfirmedCountryReason(job) : null;
+
   const candidateSignatures = candidates.map((candidate) => candidateSignature(home, candidate, rawProfiles));
   const fingerprint = cvDecisionFingerprint({
     jobTitle: job?.title ?? null,
@@ -468,6 +481,7 @@ function evaluateDecision(home, input, job, { profilesDoc = null } = {}) {
     candidates: candidateSignatures,
     localProfiles,
     profileIds: sortedProfileIds(job),
+    countryRule,
   });
 
   const evaluated = candidates.map((candidate, index) => {
@@ -478,6 +492,8 @@ function evaluateDecision(home, input, job, { profilesDoc = null } = {}) {
       mustHaveGroups,
       unverifiedRequirements,
       tagSource: candidate.tagSource ?? 'cv-tags',
+      countryRuleUnconfirmed,
+      countryRuleReason,
     });
     return {
       cvId: candidate.cvId,
@@ -524,8 +540,9 @@ function evaluateDecision(home, input, job, { profilesDoc = null } = {}) {
     missingMustHaves: best ? best.missingMustHaves : [],
     genericOnly: best ? best.genericOnly : false,
     keywordOnlySkills: best ? best.keywordOnlySkills : false,
-    needsReview: best ? best.needsReview : false,
-    reviewReasons: best ? best.reviewReasons : [],
+    needsReview: best ? (best.needsReview || countryRuleUnconfirmed) : countryRuleUnconfirmed,
+    reviewReasons: best ? best.reviewReasons : (countryRuleUnconfirmed ? [countryRuleReason] : []),
+    ...(countryRuleUnconfirmed ? { countryRuleUnconfirmed: true } : {}),
   };
 
   if (jobEntries.length > 0 && best && best.matches) {
@@ -583,8 +600,9 @@ function cvDecisionRecord(result, job, now) {
     genericOnly: best ? best.genericOnly : false,
     keywordOnlySkills: best ? best.keywordOnlySkills : false,
     unverifiedExternalCandidate: Boolean(result.unverifiedExternalCandidate),
-    needsReview: best ? best.needsReview : false,
-    reviewReasons: best ? best.reviewReasons : [],
+    needsReview: best ? best.needsReview : Boolean(result.needsReview),
+    reviewReasons: best ? best.reviewReasons : (Array.isArray(result.reviewReasons) ? result.reviewReasons : []),
+    ...(result.countryRuleUnconfirmed === true || job?.countryRule === 'unconfirmed' ? { countryRuleUnconfirmed: true } : {}),
     candidateSource: result.candidateSource ?? 'profiles',
     chosenCandidate: result.chosenCandidate ?? null,
     profileIds: sortedProfileIds(job),
@@ -634,6 +652,8 @@ export function buildCvDecisionRecord(home, profilesDoc, job, overrides = {}, no
     : (Array.isArray(overrides.candidates)
       ? overrides.candidates.map((c) => candidateSignature(home, c, rawProfiles))
       : (chosenCandidate ? [chosenCandidate] : []));
+  const countryRule = overrides.countryRule !== undefined ? overrides.countryRule : (job?.countryRule ?? null);
+  const countryRuleUnconfirmed = overrides.countryRuleUnconfirmed !== undefined ? Boolean(overrides.countryRuleUnconfirmed) : countryRule === 'unconfirmed';
   const fingerprint = cvDecisionFingerprint({
     jobTitle: job?.title ?? null,
     descriptionSha256: job?.descriptionSha256 ?? null,
@@ -645,6 +665,7 @@ export function buildCvDecisionRecord(home, profilesDoc, job, overrides = {}, no
     candidates,
     localProfiles,
     profileIds: sortedProfileIds(job),
+    countryRule,
   });
   const matchedTags = overrides.matchedTags ?? jobTags;
   const matchedSkills = overrides.matchedSkills ?? matchedTags.filter((tag) => !isRoleTag(tag));
@@ -654,8 +675,8 @@ export function buildCvDecisionRecord(home, profilesDoc, job, overrides = {}, no
   const missingMustHaves = overrides.missingMustHaves ?? [];
   const genericOnly = overrides.genericOnly ?? (matchedTags.length > 0 && matchedSkills.length === 0);
   const keywordOnlySkills = overrides.keywordOnlySkills ?? false;
-  const needsReview = overrides.needsReview ?? (genericOnly || missingMustHaves.length > 0 || unverifiedRequirements.length > 0 || keywordOnlySkills);
-  const reviewReasons = overrides.reviewReasons ?? [];
+  const needsReview = overrides.needsReview ?? (genericOnly || missingMustHaves.length > 0 || unverifiedRequirements.length > 0 || keywordOnlySkills || countryRuleUnconfirmed);
+  const reviewReasons = overrides.reviewReasons ?? (countryRuleUnconfirmed ? [unconfirmedCountryReason(job)] : []);
   const action = overrides.action ?? 'use';
   return {
     action,
@@ -678,6 +699,7 @@ export function buildCvDecisionRecord(home, profilesDoc, job, overrides = {}, no
     unverifiedExternalCandidate: Boolean(overrides.unverifiedExternalCandidate),
     needsReview,
     reviewReasons,
+    ...(countryRuleUnconfirmed ? { countryRuleUnconfirmed: true } : {}),
     candidateSource,
     chosenCandidate,
     profileIds: sortedProfileIds(job),
@@ -724,6 +746,7 @@ export function currentCvDecision(job, { home = null, profilesDoc = null } = {})
   if (typeof decision.profilesFingerprint !== 'string' || !HEX64_RE.test(decision.profilesFingerprint)) return null;
   if (decision.candidateSource !== 'profiles' && decision.candidateSource !== 'input') return null;
   if (decision.jobTitle !== (job.title ?? null) || decision.descriptionSha256 !== (job.descriptionSha256 ?? null)) return null;
+  if ((job.countryRule === 'unconfirmed') !== (decision.countryRuleUnconfirmed === true)) return null;
 
   const currentProfileIds = sortedProfileIds(job);
   const savedProfileIds = Array.isArray(decision.profileIds)
@@ -753,6 +776,7 @@ export function currentCvDecision(job, { home = null, profilesDoc = null } = {})
         candidates: localProfiles,
         localProfiles,
         profileIds: currentProfileIds,
+        countryRule: job.countryRule ?? null,
       });
       if (decision.fingerprint !== expectedFingerprint) return null;
     }
@@ -896,6 +920,9 @@ export function recheckTailoredCopy(job, profile, optionsOrNow = new Date().toIS
   const mustHaveTags = Array.isArray(decision.mustHaveTags) ? decision.mustHaveTags : [];
   const mustHaveGroups = Array.isArray(decision.mustHaveGroups) ? decision.mustHaveGroups : [];
   const unverifiedRequirements = Array.isArray(decision.unverifiedRequirements) ? decision.unverifiedRequirements : [];
+  const countryRule = job?.countryRule ?? null;
+  const countryRuleUnconfirmed = countryRule === 'unconfirmed';
+  const countryRuleReason = countryRuleUnconfirmed ? unconfirmedCountryReason(job) : null;
   const score = matchCvTags({
     cvTags: profile.tags,
     jobTags: decision.jobTags,
@@ -903,6 +930,8 @@ export function recheckTailoredCopy(job, profile, optionsOrNow = new Date().toIS
     mustHaveGroups,
     unverifiedRequirements,
     tagSource: 'cv-tags',
+    countryRuleUnconfirmed,
+    countryRuleReason,
   });
   if (!score.matches) return false;
 
@@ -921,6 +950,7 @@ export function recheckTailoredCopy(job, profile, optionsOrNow = new Date().toIS
     candidates: localProfiles,
     localProfiles,
     profileIds: sortedProfileIds(job),
+    countryRule,
   });
   const chosenCandidate = candidateSignature(
     home,
@@ -942,6 +972,7 @@ export function recheckTailoredCopy(job, profile, optionsOrNow = new Date().toIS
       unverifiedExternalCandidate: false,
       fingerprint,
       profilesFingerprint: pFingerprint,
+      ...(countryRuleUnconfirmed ? { countryRuleUnconfirmed: true } : {}),
       ...score,
     },
     job,

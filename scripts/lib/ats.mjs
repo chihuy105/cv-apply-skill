@@ -1,6 +1,7 @@
 import { cleanDescription, greenhouseContentText, htmlToText } from './descriptions.mjs';
 import { cleanText } from './jobs.mjs';
 import { BOARD_NAME, GREENHOUSE_PAGE_HOSTS, SOURCES, greenhouseRegionOfUrl } from './sources.mjs';
+import { isValidBoardLocationFilter, matchBoardLocation } from './board-presets.mjs';
 
 export const USER_AGENT = 'cv-apply (+https://github.com/chihuy105/cv-apply-skill)';
 export const ROBOTS_TOKEN = 'cv-apply';
@@ -187,8 +188,20 @@ export function jobsList(doc) {
   return doc.jobs;
 }
 
-function boardCard(source, entry, { id, url, title, location, workType, postedAt }) {
-  return { id, source, url, title, company: entry.company, location, workType, postedAt, easyApply: null, board: entry.board.toLowerCase() };
+function boardCard(source, entry, { id, url, title, location, workType, postedAt, directApply }) {
+  return {
+    id,
+    source,
+    url,
+    title,
+    company: entry.company,
+    location,
+    workType,
+    postedAt,
+    easyApply: null,
+    directApply: typeof directApply === 'boolean' ? directApply : null,
+    board: entry.board.toLowerCase(),
+  };
 }
 
 export function leverDescription(item) {
@@ -213,6 +226,7 @@ export function ashbyDescription(item) {
 function collectCards(items, read) {
   const cards = [];
   const descriptions = new Map();
+  const locationMeta = new Map();
   const seen = new Set();
   let invalid = 0;
   for (const raw of items) {
@@ -221,13 +235,14 @@ function collectCards(items, read) {
       invalid += 1;
       continue;
     }
-    const { card, description } = entry;
+    const { card, description, locationMeta: meta } = entry;
     if (seen.has(card.id)) continue;
     seen.add(card.id);
     cards.push(card);
     if (typeof description === 'string' && description) descriptions.set(card.id, description);
+    if (meta) locationMeta.set(card.id, meta);
   }
-  return { cards, invalid, descriptions };
+  return { cards, invalid, descriptions, locationMeta };
 }
 
 function postingId(value) {
@@ -238,53 +253,88 @@ export function parseGreenhouseJobs(text, entry) {
   const doc = parseJson(text);
   const jobs = jobsList(doc);
   const board = entry.board.toLowerCase();
-  const { cards, invalid, descriptions } = collectCards(jobs, (item) => {
+  const { cards, invalid, descriptions, locationMeta } = collectCards(jobs, (item) => {
     const title = clip(item.title, MAX_TITLE);
     if (!Number.isSafeInteger(item.id) || item.id <= 0 || title === null) return null;
     const id = String(item.id);
     const location = clip(objectOf(item.location).name, MAX_LOCATION);
-    const pageHost = GREENHOUSE_PAGE_HOSTS[greenhouseRegionOfUrl(item.absolute_url) ?? 'us'][0];
+    const ghRegion = greenhouseRegionOfUrl(item.absolute_url);
+    const pageHost = GREENHOUSE_PAGE_HOSTS[ghRegion ?? 'us'][0];
     return {
-      card: boardCard('greenhouse', entry, { id, url: `https://${pageHost}/${board}/jobs/${id}`, title, location, workType: workTypeOf(location), postedAt: isoDate(item.first_published) }),
+      card: boardCard('greenhouse', entry, {
+        id,
+        url: `https://${pageHost}/${board}/jobs/${id}`,
+        title,
+        location,
+        workType: workTypeOf(location),
+        postedAt: isoDate(item.first_published),
+        directApply: ghRegion !== null,
+      }),
       description: null,
     };
   });
   const total = doc.meta && typeof doc.meta === 'object' && Number.isInteger(doc.meta.total) ? doc.meta.total : null;
-  return { cards, invalid, descriptions, total, listed: jobs.length };
+  return { cards, invalid, descriptions, locationMeta, total, listed: jobs.length };
 }
 
 export function parseLeverJobs(text, entry) {
   const doc = parseJson(text);
   if (!Array.isArray(doc)) throw new FetchError('the board response has no jobs list');
   const jobHost = LEVER_JOB_HOSTS[entry.region ?? 'default'] ?? LEVER_JOB_HOSTS.default;
-  const { cards, invalid, descriptions } = collectCards(doc, (item) => {
+  const { cards, invalid, descriptions, locationMeta } = collectCards(doc, (item) => {
     const id = postingId(item.id);
     const title = clip(item.text, MAX_TITLE);
     if (id === null || title === null) return null;
-    const location = clip(objectOf(item.categories).location, MAX_LOCATION);
+    const categories = objectOf(item.categories);
+    const location = clip(categories.location, MAX_LOCATION);
+    const extraLocations = Array.isArray(categories.allLocations)
+      ? categories.allLocations.map((loc) => clip(loc, MAX_LOCATION)).filter(Boolean)
+      : [];
+    const country = typeof item.country === 'string' && item.country.trim() ? item.country.trim() : null;
     return {
-      card: boardCard('lever', entry, { id, url: `https://${jobHost}/${entry.board}/${id}`, title, location, workType: workplaceOf(item.workplaceType) ?? workTypeOf(location), postedAt: epochDate(item.createdAt) }),
+      card: boardCard('lever', entry, {
+        id,
+        url: `https://${jobHost}/${entry.board}/${id}`,
+        title,
+        location,
+        workType: workplaceOf(item.workplaceType) ?? workTypeOf(location),
+        postedAt: epochDate(item.createdAt),
+        directApply: true,
+      }),
       description: leverDescription(item),
+      locationMeta: { extraLocations, country },
     };
   });
-  return { cards, invalid, descriptions, total: doc.length, listed: doc.length };
+  return { cards, invalid, descriptions, locationMeta, total: doc.length, listed: doc.length };
 }
 
 export function parseAshbyJobs(text, entry) {
   const jobs = jobsList(parseJson(text)).filter((raw) => objectOf(raw).isListed !== false);
   const board = entry.board.toLowerCase();
-  const { cards, invalid, descriptions } = collectCards(jobs, (item) => {
+  const { cards, invalid, descriptions, locationMeta } = collectCards(jobs, (item) => {
     const id = postingId(item.id);
     const title = clip(item.title, MAX_TITLE);
     if (id === null || title === null) return null;
     const location = clip(item.location, MAX_LOCATION);
     const workType = workplaceOf(item.workplaceType) ?? (item.isRemote === true ? 'remote' : workTypeOf(location));
+    const extraLocations = Array.isArray(item.secondaryLocations)
+      ? item.secondaryLocations.map((s) => clip(typeof s === 'string' ? s : objectOf(s).location, MAX_LOCATION)).filter(Boolean)
+      : [];
     return {
-      card: boardCard('ashby', entry, { id, url: `https://jobs.ashbyhq.com/${board}/${id}`, title, location, workType, postedAt: isoDate(item.publishedAt) }),
+      card: boardCard('ashby', entry, {
+        id,
+        url: `https://jobs.ashbyhq.com/${board}/${id}`,
+        title,
+        location,
+        workType,
+        postedAt: isoDate(item.publishedAt),
+        directApply: true,
+      }),
       description: ashbyDescription(item),
+      locationMeta: { extraLocations, country: null },
     };
   });
-  return { cards, invalid, descriptions, total: jobs.length, listed: jobs.length };
+  return { cards, invalid, descriptions, locationMeta, total: jobs.length, listed: jobs.length };
 }
 
 export function keywordText(text) {
@@ -330,7 +380,12 @@ const READERS = {
 export const BOARD_READER_SOURCES = Object.keys(READERS);
 
 function newBoardEntry(board) {
-  return { source: board.source, board: board.board, company: board.company, status: 'skipped', complete: false, jobs: 0, matched: 0, reason: null };
+  const entry = { source: board.source, board: board.board, company: board.company, status: 'skipped', complete: false, jobs: 0, matched: 0, reason: null };
+  if (board.locationFilter !== undefined && board.locationFilter !== null) {
+    entry.locationFilter = board.locationFilter;
+    entry.locationFiltered = 0;
+  }
+  return entry;
 }
 
 function hostFor(terms, board) {
@@ -407,6 +462,11 @@ export async function readBoardSource({ source, boards, profiles, summary, found
       entry.reason = 'the region in config.json is not valid; take the board off with board remove and add it again.';
       continue;
     }
+    if (board.locationFilter !== undefined && board.locationFilter !== null && !isValidBoardLocationFilter(board.locationFilter)) {
+      entry.status = 'error';
+      entry.reason = 'the locationFilter in config.json is not valid; take the board off with board remove and add it again.';
+      continue;
+    }
     if (!robotsByHost.has(host)) {
       const limit = limitReason(0);
       if (limit !== null) {
@@ -462,9 +522,32 @@ export async function readBoardSource({ source, boards, profiles, summary, found
       }
       for (const card of parsed.cards) {
         const profileIds = matchingProfiles(card.title, profiles);
-        if (profileIds.length > 0) entry.matched += 1;
+        if (profileIds.length === 0) continue;
         const description = parsed.descriptions.get(card.id) ?? null;
-        for (const profileId of profileIds) found.push({ profileId, card, description });
+        const meta = parsed.locationMeta?.get(card.id) ?? {};
+        let taggedCard = card;
+        if (board.locationFilter) {
+          const locMatch = matchBoardLocation({
+            location: card.location,
+            extraLocations: meta.extraLocations ?? [],
+            country: meta.country ?? null,
+            workType: card.workType,
+            description,
+            filter: board.locationFilter,
+          });
+          if (!locMatch.matched) {
+            entry.locationFiltered += 1;
+            continue;
+          }
+          taggedCard = {
+            ...card,
+            countryRule: locMatch.countryRule,
+            countryRuleTarget: locMatch.countryRuleTarget,
+            ...(locMatch.countryRuleConfirmedBy ? { countryRuleConfirmedBy: locMatch.countryRuleConfirmedBy } : {}),
+          };
+        }
+        entry.matched += 1;
+        for (const profileId of profileIds) found.push({ profileId, card: taggedCard, description });
       }
       entry.status = 'ok';
       entry.complete = parsed.invalid === 0 && parsed.total === parsed.listed;

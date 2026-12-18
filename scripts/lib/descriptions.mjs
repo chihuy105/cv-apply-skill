@@ -5,6 +5,7 @@ import { createDuplicateIndex, lastSeenTime } from './dedupe.mjs';
 import { toText } from './jobs.mjs';
 import { collectAppliedKeys, jobIdentityKeys } from './sources.mjs';
 import { UserError, readDocument, updateDocument } from './store.mjs';
+import { descriptionConfirmsCountry } from './board-presets.mjs';
 
 export const MAX_DESCRIPTION = 50000;
 export const MAX_DESCRIPTION_FILES = 3000;
@@ -89,6 +90,18 @@ export function descriptionPath(job) {
   return `${DESCRIPTIONS_DIR}/${job.id.replace(':', '_')}.txt`;
 }
 
+function reconcileCountryRuleWithDescription(job, cleanedText) {
+  if (!job || job.status === 'applied') return;
+  const target = job.countryRuleTarget ?? 'VN';
+  if (job.countryRule === 'unconfirmed' && descriptionConfirmsCountry(cleanedText, target)) {
+    job.countryRule = 'confirmed';
+    job.countryRuleConfirmedBy = 'description';
+  } else if (job.countryRule === 'confirmed' && job.countryRuleConfirmedBy === 'description' && !descriptionConfirmsCountry(cleanedText, target)) {
+    job.countryRule = 'unconfirmed';
+    delete job.countryRuleConfirmedBy;
+  }
+}
+
 export function writeJobDescription(home, job, text, { source, now }) {
   if (!DESCRIPTION_SOURCES.includes(source)) throw new Error(`Unknown description source "${source}".`);
   const cleaned = cleanDescription(text);
@@ -106,6 +119,7 @@ export function writeJobDescription(home, job, text, { source, now }) {
   job.descriptionFetchedAt = now;
   job.descriptionSha256 = sha256(cleaned);
   job.descriptionTruncated = truncated;
+  reconcileCountryRuleWithDescription(job, cleaned);
   delete job.descriptionFailedAt;
   delete job.descriptionFailedReason;
   delete job.descriptionForgottenAt;
@@ -116,6 +130,10 @@ function removeDescriptionFile(home, job) {
   const had = typeof job.descriptionFile === 'string';
   if (had && SAFE_FILE.test(job.descriptionFile)) rmSync(join(home, job.descriptionFile), { force: true });
   for (const field of STORED_FIELDS) delete job[field];
+  if (job.status !== 'applied' && job.countryRule === 'confirmed' && job.countryRuleConfirmedBy === 'description') {
+    job.countryRule = 'unconfirmed';
+    delete job.countryRuleConfirmedBy;
+  }
   return had;
 }
 
@@ -131,7 +149,9 @@ export function saveBoardDescriptions(home, doc, texts, { now, onlyMissing = fal
     const job = Object.hasOwn(doc.jobs, id) ? doc.jobs[id] : null;
     if (!acceptsBoardDescription(job, source) || (onlyMissing && job.descriptionFile)) continue;
     const cleaned = cleanDescription(text);
-    if (!cleaned || (job.descriptionFile && job.descriptionSha256 === sha256(cleaned))) continue;
+    if (!cleaned) continue;
+    reconcileCountryRuleWithDescription(job, cleaned);
+    if (job.descriptionFile && job.descriptionSha256 === sha256(cleaned)) continue;
     try {
       if (writeJobDescription(home, job, cleaned, { source, now })) result.saved += 1;
     } catch (err) {
