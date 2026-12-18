@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { selectJobs } from '../scripts/lib/applications.mjs';
 import { decideCvForJob } from '../scripts/lib/cv-match.mjs';
+import { createAgentBrowser } from '../scripts/lib/discover.mjs';
 import { extractCvTags } from '../scripts/lib/job-tags.mjs';
 import { addLocalCv, employerFileName, isSafePdfName, listLocalCvs, readLocalCv, removeLocalCv, safeFileName, showLocalCv } from '../scripts/lib/local-cv.mjs';
 import {
@@ -18,6 +19,7 @@ import {
   generatePdf,
   inspectPdf,
   normalizeCvUpdatedAt,
+  printFailureCause,
   printPage,
   readGeneratedPdf,
 } from '../scripts/lib/pdf.mjs';
@@ -938,4 +940,89 @@ test('normalizeCvUpdatedAt normalizes valid forms and returns null for invalid i
   assert.equal(normalizeCvUpdatedAt(null), null);
   assert.equal(normalizeCvUpdatedAt(1733047200000), null);
   assert.equal(normalizeCvUpdatedAt({}), null);
+});
+
+test('printFailureCause maps agent-browser errors and scrubs secrets from unknown errors', async (t) => {
+  assert.equal(
+    printFailureCause('agent-browser open failed (exit 1): Failed to launch Chrome at "/nonexistent/chrome": No such file or directory (os error 2)'),
+    'the browser could not be started; run agent-browser install, then try again',
+  );
+  assert.equal(
+    printFailureCause("Session name 'cv-apply-pdf-1a2b3c4d' is too long. Socket path would be 150 bytes (max 103).\nUse a shorter session name or set AGENT_BROWSER_SOCKET_DIR to a shorter path."),
+    'the folder agent-browser uses for its connection has a path that is too long; set AGENT_BROWSER_SOCKET_DIR to a short folder such as /tmp/ab-sock',
+  );
+  assert.equal(
+    printFailureCause('Use a shorter session name or set AGENT_BROWSER_SOCKET_DIR to a shorter path.'),
+    'the folder agent-browser uses for its connection has a path that is too long; set AGENT_BROWSER_SOCKET_DIR to a short folder such as /tmp/ab-sock',
+  );
+  assert.equal(
+    printFailureCause('Failed to create socket directory: Read-only file system (os error 30)'),
+    'agent-browser is not allowed to write to its own folder',
+  );
+  assert.equal(
+    printFailureCause('Chrome exited early (exit code: 1) without writing DevToolsActivePort'),
+    'the browser closed as soon as it started',
+  );
+
+  const rawToken = 'AbCdEf1234567890+/=token';
+  const encodedToken = encodeURIComponent(rawToken);
+  const link = `https://cvbuilderkit.com/print#t=${rawToken}`;
+  const ws = 'ws://127.0.0.1:9222/devtools/browser/abc123def456';
+  const unknown = `agent-browser open failed (exit 1): unexpected banner at ${link} token=${rawToken} encoded=${encodedToken} via ${ws} on page.`;
+  const cleaned = printFailureCause(unknown, [link, rawToken, encodedToken, ws]);
+  assert.equal(cleaned.includes('unexpected banner at'), true);
+  assert.equal(cleaned.includes('on page'), true);
+  assert.equal(cleaned.endsWith('.'), false);
+  assert.equal(cleaned.includes(rawToken), false);
+  assert.equal(cleaned.includes(encodedToken), false);
+  assert.equal(cleaned.includes('cvbuilderkit.com'), false);
+  assert.equal(cleaned.includes('ws://'), false);
+
+  const home = setupProfileHome(t);
+  const token = `${b64url('{"alg":"HS256"}')}.${b64url(JSON.stringify({ cv: 'cv-backend-1' }))}.sig_part_1234567890`;
+  const printUrl = `https://cvbuilderkit.com/print#t=${token}`;
+
+  {
+    const { factory } = makeFakeBrowserFactory({ openError: `agent-browser open failed (exit 1): Chrome exited early (exit code: 1) without writing DevToolsActivePort #t=${token}` });
+    const { WebSocketImpl } = makeFakeWebSocketClass({ targets: [{ targetId: 'T1', type: 'page', url: printUrl }] });
+    await assert.rejects(
+      () => generatePdf({
+        home,
+        profileId: 'backend',
+        input: { cvUpdatedAt: '2026-12-01T10:00:00.000Z', url: printUrl },
+        agentBrowserVersion: '0.38.1',
+        browserFactory: factory,
+        sleep: () => {},
+        WebSocketImpl,
+      }),
+      (err) => err instanceof UserError
+        && err.message.includes('the browser closed as soon as it started')
+        && !err.message.includes(token),
+    );
+  }
+
+  {
+    const { WebSocketImpl } = makeFakeWebSocketClass({ targets: [{ targetId: 'T1', type: 'page', url: printUrl }] });
+    await assert.rejects(
+      () => generatePdf({
+        home,
+        profileId: 'backend',
+        input: { cvUpdatedAt: '2026-12-01T10:00:00.000Z', url: printUrl },
+        agentBrowserVersion: '0.38.1',
+        browserFactory: ({ session, profileDir }) => createAgentBrowser({
+          session,
+          profileDir,
+          spawn: () => ({
+            status: 1,
+            stdout: JSON.stringify({ success: false, error: 'Failed to launch Chrome at "/nonexistent/chrome": No such file or directory (os error 2)' }),
+            stderr: '',
+          }),
+        }),
+        sleep: () => {},
+        WebSocketImpl,
+      }),
+      (err) => err instanceof UserError
+        && err.message === 'cv-apply could not print the CV page in its own browser window: the browser could not be started; run agent-browser install, then try again. Nothing was saved; a new link uses one more CVBuilderKit download.',
+    );
+  }
 });

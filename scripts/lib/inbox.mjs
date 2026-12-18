@@ -6,7 +6,7 @@ import { normalizeAccountEmail, parseLiveAccount, readAppsSync, readEntryOwner }
 import { normalizeLimits, systemTimeZone } from './apply-limits.mjs';
 import { currentCvDecision, cvDecisionGate, formatFitSummaryText, resolveCvDecision } from './cv-match.mjs';
 import { cleanDescription, readDescriptionText } from './descriptions.mjs';
-import { CASE_REFUSED, linkedinRestStatus } from './linkedin-guard.mjs';
+import { CASE_NETWORK, CASE_REFUSED, linkedinRestStatus } from './linkedin-guard.mjs';
 import { normalizeCvUpdatedAt, readGeneratedPdf } from './pdf.mjs';
 import {
   STANDARD_REMOTE_SPECS,
@@ -1398,6 +1398,101 @@ export function verifyInboxApproval(home, jobId, { listCvs, detail, now = new Da
   });
 }
 
+export const SEND_FAILURE_REASONS = Object.freeze({
+  'linkedin-check': 'LinkedIn asked for a security check.',
+  'linkedin-sign-in': 'LinkedIn asked you to sign in again.',
+  'linkedin-limit': 'LinkedIn said too many requests or applications were made, so sending stopped.',
+  'linkedin-warning': 'LinkedIn showed a warning, so sending stopped to protect your account.',
+  'linkedin-connection': 'The connection to LinkedIn was lost.',
+  'linkedin-rest': 'Applying on LinkedIn is paused for now after a LinkedIn notice or a lost connection.',
+  'site-check': 'The job site asked for a check that only you can do.',
+  'site-sign-in': 'The job site asked for a sign-in or a code.',
+  'already-applied': 'The job page says you already applied for this job.',
+  'job-closed': 'This job is closed or no longer takes applications.',
+  'no-form': 'The application form was no longer on the page.',
+  'left-page': 'The browser window moved away from the application form.',
+  'form-changed': 'The form on the page no longer matched the version that was checked.',
+  'unanswered-question': 'The form asks a question that has no saved answer yet.',
+  'cv-file': 'There was a problem with the CV file on the form.',
+  'submit-blocked': 'The button that sends the application could not be used.',
+  'form-error': 'The application form showed an error or could not be read.',
+  'review-failed': 'The last check of the filled form did not pass.',
+  'review-expired': 'Too much time passed after the filled form was checked.',
+  'materials-changed': 'The job, your CV or your details changed after the form was prepared.',
+  'account-changed': 'The connected CVBuilderKit account changed before sending.',
+  'sending-limit': 'A daily limit, a waiting time or a pause stopped sending for now.',
+  duplicate: 'You already applied for this job, or to this company in the last 30 days.',
+  'site-off': 'Applying on this job site is turned off.',
+  'company-blocked': 'This company is on your blocked list.',
+  'check-not-passed': 'One of the checks before sending did not pass.',
+  unexpected: 'Something went wrong on your computer before the application was sent.',
+});
+
+const SITE_FAILURE_CODES = Object.freeze({
+  verification: 'site-check',
+  captcha: 'site-check',
+  check: 'site-check',
+  'sign-in': 'site-sign-in',
+  applied: 'already-applied',
+  closed: 'job-closed',
+  'no-form': 'no-form',
+  host: 'left-page',
+  mismatch: 'form-changed',
+  missing: 'form-changed',
+  unplanned: 'unanswered-question',
+  upload: 'cv-file',
+  refused: 'submit-blocked',
+  covered: 'submit-blocked',
+  error: 'form-error',
+  review: 'review-failed',
+});
+
+const LINKEDIN_FAILURE_CODES = Object.freeze({
+  verification: 'linkedin-check',
+  captcha: 'linkedin-check',
+  check: 'linkedin-check',
+  'sign-in': 'linkedin-sign-in',
+  limit: 'linkedin-limit',
+  speed: 'linkedin-limit',
+  notice: 'linkedin-warning',
+  'unusual-activity': 'linkedin-warning',
+  restriction: 'linkedin-warning',
+  'automation-warning': 'linkedin-warning',
+});
+
+export function sendFailureReason({ code = null, kind = null, issueCase = null, source = null } = {}) {
+  if (typeof code === 'string' && Object.hasOwn(SEND_FAILURE_REASONS, code)) {
+    return SEND_FAILURE_REASONS[code];
+  }
+  if (issueCase === CASE_NETWORK) {
+    return SEND_FAILURE_REASONS['linkedin-connection'];
+  }
+  if (source === 'linkedin' && typeof kind === 'string' && Object.hasOwn(LINKEDIN_FAILURE_CODES, kind)) {
+    return SEND_FAILURE_REASONS[LINKEDIN_FAILURE_CODES[kind]];
+  }
+  if (typeof kind === 'string' && Object.hasOwn(SITE_FAILURE_CODES, kind)) {
+    return SEND_FAILURE_REASONS[SITE_FAILURE_CODES[kind]];
+  }
+  return SEND_FAILURE_REASONS.unexpected;
+}
+
+export function sendStopError(code, message) {
+  return Object.assign(new UserError(message), { failureCode: code });
+}
+
+export function failedInboxAction(claim, failureReason) {
+  const applicationId = typeof claim?.applicationId === 'string' ? claim.applicationId : '';
+  const attemptId = typeof claim?.attemptId === 'string' ? claim.attemptId.trim() : '';
+  if (!applicationId || !attemptId) return null;
+  return {
+    tool: 'report_job_submission',
+    args: { applicationId, attemptId, outcome: 'failed' },
+    reason: 'definite-pre-submit-failure',
+    failureReason: typeof failureReason === 'string' && failureReason ? failureReason : SEND_FAILURE_REASONS.unexpected,
+    note: 'Call report_job_submission with args. Add failureReason to them only when that tool lists a failureReason input; if the call is refused because of that field, call it again with args alone. Then run inbox report with the response.',
+  };
+}
+
 export function recordInboxClaim(home, jobId, { account, claim, now = new Date().toISOString(), timeZone = systemTimeZone() } = {}) {
   const responseAccount = claim && typeof claim === 'object' && Object.hasOwn(claim, 'account') ? claim.account : null;
   const accountEmail = assertConfirmedInboxAccount(home, account, 'inbox claim', { responseAccount });
@@ -1445,8 +1540,11 @@ export function recordInboxClaim(home, jobId, { account, claim, now = new Date()
         const why = rest.kind === CASE_REFUSED
           ? 'LinkedIn asked cv-apply to stop'
           : 'the current network could not reach LinkedIn';
-        throw new UserError(
-          `LinkedIn is resting until ${rest.untilLocal.local} (${timeZone}, ${rest.until}) because ${why}; a LinkedIn Easy Apply inbox approval cannot be claimed while a rest is active. ${rest.resumeHint} If consume_job_approval was already called remotely, release it with report_job_submission (outcome: "failed") and inbox report.`,
+        throw Object.assign(
+          new UserError(
+            `LinkedIn is resting until ${rest.untilLocal.local} (${timeZone}, ${rest.until}) because ${why}; a LinkedIn Easy Apply inbox approval cannot be claimed while a rest is active. ${rest.resumeHint} If consume_job_approval was already called remotely, release it with report_job_submission (outcome: "failed") and inbox report.`,
+          ),
+          { inboxAction: failedInboxAction({ applicationId: jobRecord.id, attemptId }, SEND_FAILURE_REASONS['linkedin-rest']) },
         );
       }
     }

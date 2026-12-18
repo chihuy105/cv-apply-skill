@@ -13,7 +13,7 @@ import { checkReachable, preflightAutopilot } from '../scripts/lib/autopilot.mjs
 import { ingestChromeDetails, ingestChromeRun, planChromeDetails, planChromeRun, readChecksum } from '../scripts/lib/chrome.mjs';
 import { writeJobDescription } from '../scripts/lib/descriptions.mjs';
 import { BrowserError, discover } from '../scripts/lib/discover.mjs';
-import { planInboxPush, recordInboxClaim, recordInboxPush, verifyInboxApproval } from '../scripts/lib/inbox.mjs';
+import { SEND_FAILURE_REASONS, failedInboxAction, planInboxPush, recordInboxClaim, recordInboxPush, verifyInboxApproval } from '../scripts/lib/inbox.mjs';
 import { readDetailPages } from '../scripts/lib/linkedin-detail.mjs';
 import { loadForm, saveForm } from '../scripts/lib/questions.mjs';
 import {
@@ -1605,11 +1605,15 @@ test('sendLinkedIn pre-submit notClicked on CASE_NETWORK or CASE_REFUSED skips f
     assert.equal(sendRes.outcome, 'stopped');
     assert.equal(sendRes.kind, scenario.expectedKind);
     assert.equal(sendRes.case, scenario.expectedCase);
-    assert.deepEqual(sendRes.inboxAction, {
-      tool: 'report_job_submission',
-      args: { applicationId: 'app-li-pre-1', attemptId: 'att-pre-1', outcome: 'failed' },
-      reason: 'definite-pre-submit-failure',
-    });
+    assert.deepEqual(
+      sendRes.inboxAction,
+      failedInboxAction(
+        { applicationId: 'app-li-pre-1', attemptId: 'att-pre-1' },
+        scenario.expectedCase === CASE_NETWORK
+          ? SEND_FAILURE_REASONS['linkedin-connection']
+          : SEND_FAILURE_REASONS['linkedin-limit'],
+      ),
+    );
     assert.equal(listPending(home).pending.length, 0);
     assert.deepEqual(readOptionalDocument(home, 'pending').claims, []);
     assert.equal(readApplyLock(home, APPLY_NOW), null);
@@ -1748,7 +1752,14 @@ test('CVBuilderKit inbox verify and claim block LinkedIn Easy Apply while restin
       now: APPLY_NOW,
       timeZone: TZ,
     }),
-    UserError,
+    (err) => {
+      assert.equal(err instanceof UserError, true);
+      assert.deepEqual(
+        err.inboxAction,
+        failedInboxAction({ applicationId: 'app-li', attemptId: 'att-blocked' }, SEND_FAILURE_REASONS['linkedin-rest']),
+      );
+      return true;
+    },
   );
 
   // Greenhouse and external handoff LinkedIn jobs are unaffected
@@ -1836,4 +1847,108 @@ test('reference docs contain no AGENT_BROWSER_ARGS or browser-flag/proxy/VPN/ste
   }
   const dataLayout = readFileSync(join(rootDir, 'references/data-layout.md'), 'utf8');
   assert.equal(/no LinkedIn apply flow/i.test(dataLayout), false);
+});
+
+test('sendLinkedIn post-click confirmed recording failure sets err.inboxAction to null', (t) => {
+  const { home, jobId } = setupLinkedInApplyHome(t, { withCompleteForm: true, withDescription: true });
+  const planPush = planInboxPush(home, { account: { account: { email: 'alex@example.com' } }, jobIds: [jobId], prepare: true, now: APPLY_NOW });
+  recordInboxPush(home, jobId, {
+    account: { account: { email: 'alex@example.com' } },
+    result: { job: { id: 'app-li-post-err', externalJobKey: jobId, inboxState: 'prepared', inboxRevision: 'rev-0' } },
+    materialHash: planPush.calls[0].materialHash,
+    now: APPLY_NOW,
+  });
+  verifyInboxApproval(home, jobId, {
+    listCvs: { account: { email: 'alex@example.com' }, cvs: [{ id: 'cv-backend-1', title: 'Backend CV', updatedAt: FIXED_TIME, version: 1 }] },
+    detail: {
+      account: { email: 'alex@example.com' },
+      job: {
+        id: 'app-li-post-err',
+        externalJobKey: jobId,
+        inboxState: 'approved',
+        inboxRevision: 'rev-1',
+        jobTitle: 'Backend Engineer',
+        company: 'Acme',
+        jobUrl: 'https://www.linkedin.com/jobs/view/4000000001/',
+        workType: 'remote',
+        description: 'Backend Python engineer building distributed services.',
+        cvId: 'cv-backend-1',
+        cvVersion: 1,
+        cvCurrentVersion: 1,
+        cvDeleted: false,
+        cvHasData: true,
+        selectedAnswerIds: [],
+        selectedAnswers: [],
+      },
+    },
+    now: APPLY_NOW,
+    timeZone: TZ,
+  });
+  const prep = prepareApply(home, jobId, { inboxApproved: true, runId: 'run-post-err', now: APPLY_NOW, timeZone: TZ });
+  const { reviewModel, makeBrowserFactory } = makeLinkedInModels(prep.pdf.name);
+  const fillRes = fillApply(home, jobId, {
+    runId: 'run-post-err',
+    now: APPLY_NOW,
+    timeZone: TZ,
+    limits: FAST_LIMITS,
+    random: () => 0,
+    sleep: () => {},
+    linkedinBrowserFactory: makeBrowserFactory(),
+  });
+  assert.equal(fillRes.outcome, 'review');
+
+  recordInboxClaim(home, jobId, {
+    account: { account: { email: 'alex@example.com' } },
+    claim: { attemptId: 'att-post-err', job: { id: 'app-li-post-err', externalJobKey: jobId, inboxState: 'sending', inboxRevision: 'rev-2' } },
+    now: APPLY_NOW,
+    timeZone: TZ,
+  });
+
+  let clicked = false;
+  const confirmedModel = {
+    url: reviewModel.url,
+    dialog: null,
+    applied: true,
+    topText: 'Applied',
+    toasts: ['Your application was sent to Acme!'],
+    alerts: [],
+    otherDialogs: [],
+  };
+
+  assert.throws(
+    () => sendApply(home, jobId, {
+      token: fillRes.sendToken,
+      runId: 'run-post-err',
+      account: { email: 'alex@example.com' },
+      inboxClaim: { applicationId: 'app-li-post-err', attemptId: 'att-post-err', revision: 'rev-1' },
+      now: APPLY_NOW,
+      timeZone: TZ,
+      limits: FAST_LIMITS,
+      random: () => 0,
+      browserFactory: () => { throw new Error('unused'); },
+      linkedinBrowserFactory: () => ({
+        open() {},
+        close() {},
+        wait() {},
+        resetProfile() {},
+        removeProfile() {},
+        discardAndClose() {},
+        wasClicked: () => clicked,
+        pageState: () => ({ state: 'ok', reason: 'ok', url: reviewModel.url }),
+        read: () => (clicked ? confirmedModel : reviewModel),
+        submit() {
+          clicked = true;
+          writeFileSync(join(home, 'applications.json'), '{broken-json');
+        },
+        screenshot() {},
+        reviewShots: () => ['review-1.png'],
+        stopShot: () => null,
+      }),
+    }),
+    (err) => {
+      assert.equal(err instanceof UserError, true);
+      assert.equal(err.inboxAction, null);
+      return true;
+    },
+  );
 });

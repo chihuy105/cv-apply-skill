@@ -18,7 +18,7 @@ import { sampleContentReason } from './sample-content.mjs';
 import { applicantOf, applySettings, companyKey, inboxSettings, isLocalCvId, listApplySources } from './settings.mjs';
 import { SOURCES, collectAppliedKeys, findCanonicalJob, greenhouseRegionOfUrl, identifyJobUrl, jobIdentityKeys, publicRoute, selectApplyRoute, selectFormRoute, verifiedJobIds } from './sources.mjs';
 import { assertNoOpenBrowserApply, isApplicationSynced, parseLiveAccount, pruneHandoff, readAppsSync, readEntryOwner } from './browser-apply.mjs';
-import { readVerifiedInboxApproval } from './inbox.mjs';
+import { readVerifiedInboxApproval, sendStopError } from './inbox.mjs';
 import { SCHEMA_VERSION, UserError, assertNoApplyLock, normalizeRunId, readApplyLock, readDocument, readOptionalDocument, releaseApplyLock, withLock, writeDocument } from './store.mjs';
 
 export const SUBMISSIONS_DIR = 'submissions';
@@ -692,16 +692,16 @@ export function workTypeMismatch(job, profile, { allowUnknown = false } = {}) {
 
 export function assertPlanWorkTypeCurrent(plan, job) {
   if (job?.workTypeConflict === true) {
-    throw new UserError(workTypeConflictReason(job.id, `and run apply prepare ${job.id} again`));
+    throw sendStopError('materials-changed', workTypeConflictReason(job.id, `and run apply prepare ${job.id} again`));
   }
   const hasWorkType = plan && typeof plan === 'object' && Object.hasOwn(plan, 'workType');
   const hasRevision = plan && typeof plan === 'object' && Number.isInteger(plan.workTypeRevision) && plan.workTypeRevision >= 0;
   if (!hasWorkType || !hasRevision) {
-    throw new UserError(`The apply plan for ${job.id} has no work type snapshot; run apply prepare ${job.id} again.`);
+    throw sendStopError('materials-changed', `The apply plan for ${job.id} has no work type snapshot; run apply prepare ${job.id} again.`);
   }
   const currentWorkType = job.workType ?? null;
   if (plan.workType !== currentWorkType || plan.workTypeRevision !== workTypeRevisionOf(job)) {
-    throw new UserError(`The job's work type changed since the apply plan was prepared; run apply prepare ${job.id} again.`);
+    throw sendStopError('materials-changed', `The job's work type changed since the apply plan was prepared; run apply prepare ${job.id} again.`);
   }
 }
 
@@ -1043,6 +1043,31 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
   };
 }
 
+const GATE_FAILURE_CODES = Object.freeze({
+  limits: 'sending-limit',
+  duplicate: 'duplicate',
+  company: 'duplicate',
+  source: 'site-off',
+  blocklist: 'company-blocked',
+  job: 'materials-changed',
+  worktype: 'materials-changed',
+  cv: 'materials-changed',
+  pdf: 'materials-changed',
+  applicant: 'materials-changed',
+  form: 'materials-changed',
+  questions: 'materials-changed',
+  inbox: 'materials-changed',
+});
+
+export function gateFailureCode(gates) {
+  if (!Array.isArray(gates)) return 'check-not-passed';
+  for (const gate of gates) {
+    if (!gate || gate.ok) continue;
+    return Object.hasOwn(GATE_FAILURE_CODES, gate.gate) ? GATE_FAILURE_CODES[gate.gate] : 'check-not-passed';
+  }
+  return 'check-not-passed';
+}
+
 function claimList(pendingDoc) {
   return Array.isArray(pendingDoc?.claims) ? pendingDoc.claims.filter((c) => c && typeof c === 'object') : [];
 }
@@ -1274,7 +1299,7 @@ export function readyApply(home, { now = new Date().toISOString(), timeZone = sy
 export function assertLinkedInFormComplete(home, plan, job = null) {
   if (!plan || plan.source !== 'linkedin') return;
   if (!plan.form || plan.form.known !== true || plan.form.progress !== 'complete') {
-    throw new UserError(`The LinkedIn Easy Apply form in this apply plan for ${plan.jobId} is not complete; finish reading it to the Review page and run apply prepare ${plan.jobId} again.`);
+    throw sendStopError('materials-changed', `The LinkedIn Easy Apply form in this apply plan for ${plan.jobId} is not complete; finish reading it to the Review page and run apply prepare ${plan.jobId} again.`);
   }
   const routeId = plan.route?.id ?? job?.id ?? plan.jobId;
   let form;
@@ -1282,12 +1307,12 @@ export function assertLinkedInFormComplete(home, plan, job = null) {
     form = loadForm(home, routeId, { missingJobId: plan.jobId });
   } catch (err) {
     if (err instanceof UserError) {
-      throw new UserError(`The saved LinkedIn Easy Apply form for ${plan.jobId} is missing or incomplete; finish reading it and run apply prepare ${plan.jobId} again.`);
+      throw sendStopError('materials-changed', `The saved LinkedIn Easy Apply form for ${plan.jobId} is missing or incomplete; finish reading it and run apply prepare ${plan.jobId} again.`);
     }
     throw err;
   }
   if (form.source !== 'linkedin' || linkedInFormProgress(form)?.state !== 'complete') {
-    throw new UserError(`The saved LinkedIn Easy Apply form for ${plan.jobId} is partial or unverified; finish reading it with user approval and run apply prepare ${plan.jobId} again.`);
+    throw sendStopError('materials-changed', `The saved LinkedIn Easy Apply form for ${plan.jobId} is partial or unverified; finish reading it with user approval and run apply prepare ${plan.jobId} again.`);
   }
 }
 
@@ -1390,10 +1415,10 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, acco
     const appsDoc = readDocument(home, 'applications');
     const appsSync = readAppsSync(appsDoc);
     if (appsSync.accountEmail === null) {
-      throw new UserError(`Applications are not bound to a CVBuilderKit account yet. Ask the user whether ${liveEmail} is the account to use, then run apply account --bind before sending.`);
+      throw sendStopError('account-changed', `Applications are not bound to a CVBuilderKit account yet. Ask the user whether ${liveEmail} is the account to use, then run apply account --bind before sending.`);
     }
     if (appsSync.accountEmail !== liveEmail) {
-      throw new UserError(`Applications are bound to ${appsSync.accountEmail}, while the connector is signed in to ${liveEmail}; nothing was sent.`);
+      throw sendStopError('account-changed', `Applications are bound to ${appsSync.accountEmail}, while the connector is signed in to ${liveEmail}; nothing was sent.`);
     }
     const pendingDoc = readOptionalDocument(home, 'pending');
     if (!Array.isArray(pendingDoc.tokens)) pendingDoc.tokens = [];
@@ -1441,14 +1466,14 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, acco
         writeDocument(home, 'pending', pendingDoc);
       }
       if (alreadyUsed || voided) throw new UserError('That send token was already used or voided; fill the form again to get a new one.');
-      if (expired) throw new UserError('That send token has expired; fill the form again to get a new one.');
-      throw new UserError('That send token does not match this plan and screen; fill the form again to get a new one.');
+      if (expired) throw sendStopError('review-expired', 'That send token has expired; fill the form again to get a new one.');
+      throw sendStopError('form-changed', 'That send token does not match this plan and screen; fill the form again to get a new one.');
     }
     entry.usedAt = now;
     writeDocument(home, 'pending', pendingDoc);
 
     if (sha256(raw) !== planSha256) {
-      throw new UserError('The apply plan changed since it was prepared; run apply prepare again.');
+      throw sendStopError('materials-changed', 'The apply plan changed since it was prepared; run apply prepare again.');
     }
     const plan = parsedPlan ?? JSON.parse(raw.toString('utf8'));
     if (plan.jobId !== id) {
@@ -1466,7 +1491,7 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, acco
         || verified.revision !== plan.inboxApproval.revision
         || verified.materialHash !== plan.inboxApproval.materialHash
       ) {
-        throw new UserError('The CVBuilderKit job inbox approval changed or expired since the apply plan was prepared; run inbox verify and apply prepare again.');
+        throw sendStopError('materials-changed', 'The CVBuilderKit job inbox approval changed or expired since the apply plan was prepared; run inbox verify and apply prepare again.');
       }
       const attemptId = inboxClaim && typeof inboxClaim === 'object' && typeof inboxClaim.attemptId === 'string'
         ? inboxClaim.attemptId.trim()
@@ -1524,7 +1549,7 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, acco
     }
     const gateFailures = evaluation.gates.filter((gate) => !gate.ok).map((gate) => gate.reason);
     if (gateFailures.length > 0) {
-      throw new UserError(gateFailures.join(' '));
+      throw sendStopError(gateFailureCode(evaluation.gates), gateFailures.join(' '));
     }
     assertPlanWorkTypeCurrent(plan, job);
     const failures = [];
@@ -1557,11 +1582,12 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, acco
     ) {
       failures.push('The confirmed applicant details changed since the apply plan was prepared; run apply prepare again.');
     }
-    if ((plan.accountEmail ?? null) !== appsSync.accountEmail) {
+    const accountChanged = (plan.accountEmail ?? null) !== appsSync.accountEmail;
+    if (accountChanged) {
       failures.push('The confirmed CVBuilderKit account changed since the apply plan was prepared; run apply prepare again.');
     }
     if (failures.length > 0) {
-      throw new UserError(failures.join(' '));
+      throw sendStopError(accountChanged && failures.length === 1 ? 'account-changed' : 'materials-changed', failures.join(' '));
     }
 
     const effectiveRunId = cleanRunId ?? lock.runId ?? plan.runId ?? entry.runId ?? null;
