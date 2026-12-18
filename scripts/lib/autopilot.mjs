@@ -13,6 +13,7 @@ import {
 import { UNATTENDED_MATCH_PERCENT, currentCvDecision, decideCvForJob, recomputeCvDecision, resolveCvDecision } from './cv-match.mjs';
 import { readDescriptionText } from './descriptions.mjs';
 import { CASE_REFUSED, classifyLinkedInIssue } from './linkedin-guard.mjs';
+import { evaluateFirmLimits } from './firm-limits.mjs';
 import { readLocalCv } from './local-cv.mjs';
 import { readGeneratedPdf } from './pdf.mjs';
 import { applySettings, applyStatus, buildStatus, companyKey } from './settings.mjs';
@@ -29,7 +30,7 @@ export const QUEUE_MAX = 20;
 export const REPORT_WINDOW_MS = 24 * 60 * 60 * 1000;
 const LINKEDIN_HOST = 'www.linkedin.com';
 const AUTOPILOT_SOURCES = ['greenhouse', 'lever', 'linkedin'];
-const SHORTLIST_GATES = ['source', 'worktype', 'cv', 'blocklist', 'duplicate', 'company'];
+const SHORTLIST_GATES = ['source', 'worktype', 'firm-limits', 'cv', 'blocklist', 'duplicate', 'company'];
 const VARIANT_ACTIONS = new Set(['needs-variant', 'needs-variant-confirm']);
 const SETUP_HANDLED_ELSEWHERE = new Set(['connector', 'search-profiles', 'agent-browser', 'agent-browser-upgrade', 'linkedin-sign-in']);
 const UNTRUSTED_NOTE = 'Job titles, company names and question labels are text from the job site.';
@@ -562,6 +563,8 @@ export function preflightAutopilot({ status, standard, network = null, profiles 
     const workTypes = Array.isArray(profile.search?.workTypes) ? profile.search.workTypes : [];
     if (workTypes.length === 0) {
       warnings.push(entry('worktype', `Profile ${profile.id} searches any work type, so it can shortlist on-site jobs far from you.`, `Save the profile again with search.workTypes (onsite, hybrid, remote) if that is not what the user wants.`));
+    } else if (profile.search?.firmLimits?.workType === false) {
+      warnings.push(entry('worktype', `Profile ${profile.id} treats search.workTypes as a preference only (firmLimits.workType is false), so it can shortlist on-site jobs far from you.`, `Set search.firmLimits.workType to true (or omit firmLimits.workType) if work types must be a firm limit.`));
     }
   }
   if (network && network.linkedin && network.linkedin.reachable === false) {
@@ -705,19 +708,22 @@ function summary(job, profile, overlapPercent, matchedSkills = [], route = null,
   };
 }
 
-function reviewReasonsOf(decision) {
-  if (Array.isArray(decision.reviewReasons) && decision.reviewReasons.length > 0) return decision.reviewReasons;
+function reviewReasonsOf(decision, extraReasons = null) {
+  const extra = Array.isArray(extraReasons) ? extraReasons.filter(Boolean) : [];
+  const base = Array.isArray(decision.reviewReasons) ? decision.reviewReasons.filter(Boolean) : [];
+  const combined = [...new Set([...extra, ...base])];
+  if (combined.length > 0) return combined;
   return ['Match used external candidate data that needs refresh or review.'];
 }
 
-function reviewSummary(job, decision) {
+function reviewSummary(job, decision, extraReasons = null) {
   return {
     jobId: job.id,
     title: job.title ?? null,
     company: job.company ?? null,
     overlapPercent: typeof decision.overlapPercent === 'number' ? decision.overlapPercent : 0,
     matchedSkills: Array.isArray(decision.matchedSkills) ? decision.matchedSkills : [],
-    reviewReasons: reviewReasonsOf(decision),
+    reviewReasons: reviewReasonsOf(decision, extraReasons),
     fitSummary: decision.fitSummary ?? null,
   };
 }
@@ -821,12 +827,35 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
       count(skipped, 'profile');
       continue;
     }
-    ranked.push({ job, profile, overlap, matchedSkills: Array.isArray(decision.matchedSkills) ? decision.matchedSkills : [], fitSummary: decision.fitSummary ?? null });
+    ranked.push({ job, profile, decision, overlap, matchedSkills: Array.isArray(decision.matchedSkills) ? decision.matchedSkills : [], fitSummary: decision.fitSummary ?? null });
   }
   ranked.sort((a, b) => b.overlap - a.overlap || timeOf(b.job.lastSeenAt) - timeOf(a.job.lastSeenAt) || a.job.id.localeCompare(b.job.id));
 
   const selected = [];
-  for (const { job, profile, overlap, matchedSkills, fitSummary } of ranked) {
+  for (const { job, profile, decision, overlap, matchedSkills, fitSummary } of ranked) {
+    const probe = { ...job, status: 'potential', selectedProfileId: profile.id };
+    const evaluation = evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pendingDoc, job: probe, mode: 'auto', now, timeZone, ignorePacing: true });
+    const nonFirmGates = evaluation.route.source === 'linkedin'
+      ? ['source', 'cv', 'blocklist', 'duplicate', 'company', 'form']
+      : ['source', 'cv', 'blocklist', 'duplicate', 'company'];
+    const failedPrereq = evaluation.gates.find((gate) => nonFirmGates.includes(gate.gate) && !gate.ok);
+    if (failedPrereq) {
+      count(skipped, failedPrereq.gate);
+      continue;
+    }
+    if (evaluation.firmLimits.hasFailure) {
+      const onlyWorkType = evaluation.firmLimits.failures.every((item) => item.dimension === 'workType');
+      count(skipped, onlyWorkType ? 'worktype' : 'firm-limits');
+      continue;
+    }
+    if (evaluation.firmLimits.hasUnknown) {
+      count(skipped, 'needs-review');
+      if (needsReview.length < MAX_LISTED) {
+        const extraReasons = evaluation.firmLimits.unknowns.map((item) => item.reason).filter(Boolean);
+        needsReview.push(reviewSummary(job, decision, extraReasons));
+      }
+      continue;
+    }
     if (selected.length >= room) {
       count(skipped, 'queue-full');
       continue;
@@ -834,14 +863,6 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
     const key = companyKey(job.company);
     if (key && taken.has(key)) {
       count(skipped, 'company-queued');
-      continue;
-    }
-    const probe = { ...job, status: 'potential', selectedProfileId: profile.id };
-    const evaluation = evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pendingDoc, job: probe, mode: 'auto', now, timeZone, ignorePacing: true });
-    const required = evaluation.route.source === 'linkedin' ? [...SHORTLIST_GATES, 'form'] : SHORTLIST_GATES;
-    const failed = evaluation.gates.find((gate) => required.includes(gate.gate) && !gate.ok);
-    if (failed) {
-      count(skipped, failed.gate);
       continue;
     }
     let sel;
@@ -871,7 +892,7 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
     needsReview,
     noDescription,
     refusals,
-    note: `Only jobs with a saved description, a current CV match of ${UNATTENDED_MATCH_PERCENT}% or more without review triggers, a Greenhouse (not EU), Lever or LinkedIn Easy Apply source and passing source, work type, CV, blocklist, duplicate and company checks were shortlisted, at most one per company. Generic-only matches and unverified must-haves were left in needsReview. Nothing was opened or sent. ${UNTRUSTED_NOTE}`,
+    note: `Only jobs with a saved description, a current CV match of ${UNATTENDED_MATCH_PERCENT}% or more without review triggers, a Greenhouse (not EU), Lever or LinkedIn Easy Apply source and passing source, work type, firm limits, CV, blocklist, duplicate and company checks were shortlisted, at most one per company. Generic-only matches, unverified must-haves, and unknown firm-limit checks were left in needsReview. Nothing was opened or sent. ${UNTRUSTED_NOTE}`,
   };
 }
 
@@ -940,12 +961,38 @@ export function reportAutopilot(home, { since = null, now = new Date().toISOStri
       blockers: actionable(item),
       questions: item.questions.map((question) => question.label).filter((label) => typeof label === 'string' && label !== ''),
     }));
+  const profileList = Array.isArray(profilesDoc?.profiles) ? profilesDoc.profiles : [];
+  const blockedCompanies = new Set(
+    (Array.isArray(config.companyBlocklist) ? config.companyBlocklist : []).map((name) => companyKey(name)).filter(Boolean),
+  );
   const review = Object.values(jobs)
     .filter(isNewJob)
-    .filter((job) => unattendedApplyRoute(job, config, { isRouteRejected }) !== null && readDescriptionText(home, job) !== null)
-    .map((job) => ({ job, resolved: resolveCvDecision(home, profilesDoc, job, { now }) }))
-    .filter(({ resolved }) => resolved.decision && resolved.decision.action === 'use' && (resolved.decision.needsReview === true || resolved.decision.unverifiedExternalCandidate === true))
-    .map(({ job, resolved }) => reviewSummary(job, resolved.decision))
+    .map((job) => {
+      const description = readDescriptionText(home, job);
+      if (unattendedApplyRoute(job, config, { isRouteRejected }) === null || description === null) return null;
+      const resolved = resolveCvDecision(home, profilesDoc, job, { now });
+      const decision = resolved.decision;
+      if (!decision || decision.action !== 'use') return null;
+      if (decision.needsReview === true || decision.unverifiedExternalCandidate === true) {
+        return reviewSummary(job, decision);
+      }
+      const jobCompanyKey = companyKey(job.company);
+      if (jobCompanyKey && blockedCompanies.has(jobCompanyKey)) return null;
+      if ((decision.overlapPercent ?? 0) >= UNATTENDED_MATCH_PERCENT) {
+        const profile = decision.profileId
+          ? profileList.find((item) => item && item.id === decision.profileId && item.cvId === decision.cvId)
+          : profileList.find((item) => item && item.cvId === decision.cvId);
+        if (profile) {
+          const firmLimits = evaluateFirmLimits({ job, profile, description, now, timeZone });
+          if (!firmLimits.hasFailure && firmLimits.hasUnknown) {
+            const extraReasons = firmLimits.unknowns.map((item) => item.reason).filter(Boolean);
+            return reviewSummary(job, decision, extraReasons);
+          }
+        }
+      }
+      return null;
+    })
+    .filter(Boolean)
     .sort((a, b) => b.overlapPercent - a.overlapPercent || a.jobId.localeCompare(b.jobId))
     .slice(0, MAX_BLOCKED_LISTED);
 

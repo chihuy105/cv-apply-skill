@@ -43,6 +43,27 @@ const VN_EXAMPLES = {
   itviec: 'https://itviec.com/it-jobs/<job-name>-<number>',
   topdev: 'https://topdev.vn/detail-jobs/<job-name>-<number>',
 };
+export const KNOWN_PORTAL_HOSTS = new Map([
+  ['topcv.vn', { site: 'topcv', siteLabel: 'TopCV' }],
+  ['www.topcv.vn', { site: 'topcv', siteLabel: 'TopCV' }],
+  ['vietnamworks.com', { site: 'vietnamworks', siteLabel: 'VietnamWorks' }],
+  ['www.vietnamworks.com', { site: 'vietnamworks', siteLabel: 'VietnamWorks' }],
+  ['careerviet.vn', { site: 'careerviet', siteLabel: 'CareerViet' }],
+  ['www.careerviet.vn', { site: 'careerviet', siteLabel: 'CareerViet' }],
+  ['vieclamit.careerviet.vn', { site: 'careerviet', siteLabel: 'CareerViet' }],
+  ['glints.com', { site: 'glints', siteLabel: 'Glints' }],
+  ['www.glints.com', { site: 'glints', siteLabel: 'Glints' }],
+  ['cake.me', { site: 'cake', siteLabel: 'Cake' }],
+  ['www.cake.me', { site: 'cake', siteLabel: 'Cake' }],
+  ['cakeresume.com', { site: 'cake', siteLabel: 'Cake' }],
+  ['www.cakeresume.com', { site: 'cake', siteLabel: 'Cake' }],
+  ['vieclam24h.vn', { site: 'vieclam24h', siteLabel: 'ViecLam24h' }],
+  ['www.vieclam24h.vn', { site: 'vieclam24h', siteLabel: 'ViecLam24h' }],
+  ['jobsgo.vn', { site: 'jobsgo', siteLabel: 'JobsGO' }],
+  ['www.jobsgo.vn', { site: 'jobsgo', siteLabel: 'JobsGO' }],
+  ['nodeflair.com', { site: 'nodeflair', siteLabel: 'NodeFlair' }],
+  ['www.nodeflair.com', { site: 'nodeflair', siteLabel: 'NodeFlair' }],
+]);
 export const ITVIEC_JOB_SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*-\d{1,10}$/;
 export const TOPDEV_JOB_SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*-(\d{5,10})$/;
 export const BOARD_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
@@ -210,6 +231,35 @@ export function identifyJobUrl(raw) {
   const ghJid = url.searchParams.get('gh_jid');
   if (ghJid !== null && NUMERIC_ID.test(ghJid)) return { source: 'greenhouse', sourceId: ghJid, board: null, url: canonical };
   return { source: 'manual', sourceId: hashId(canonical), url: canonical };
+}
+
+export function detectManualSite(rawUrl) {
+  if (typeof rawUrl !== 'string') return null;
+  const text = rawUrl.trim();
+  if (!text) return null;
+  let url;
+  try {
+    url = new URL(text);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+  if (url.username || url.password) return null;
+  const found = KNOWN_PORTAL_HOSTS.get(url.hostname.toLowerCase());
+  return found ? { site: found.site, siteLabel: found.siteLabel } : null;
+}
+
+export function jobSiteOf(job, { source = null, url = null } = {}) {
+  const src = source ?? job?.source ?? null;
+  if (src && src !== 'manual' && Object.hasOwn(SOURCES, src)) {
+    return { site: src, siteLabel: SOURCES[src].label };
+  }
+  const detected = detectManualSite(url ?? job?.url);
+  if (detected) return detected;
+  if (typeof job?.site === 'string' && job.site && typeof job?.siteLabel === 'string' && job.siteLabel) {
+    return { site: job.site, siteLabel: job.siteLabel };
+  }
+  return { site: 'manual', siteLabel: SOURCES.manual.label };
 }
 
 export function parseJobId(id) {
@@ -537,5 +587,62 @@ export function publicRoute(route) {
     url: route.url ?? null,
     board: route.board ?? null,
     region: route.region ?? null,
+  };
+}
+
+const INBOX_JOB_KEY = /^[a-z][a-z0-9_-]{0,31}:[A-Za-z0-9_-]{1,64}$/;
+
+export function normalizeInboxJobKey(raw) {
+  if (typeof raw !== 'string') {
+    throw new UserError('externalJobKey must be a non-empty string.');
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 100 || !INBOX_JOB_KEY.test(trimmed)) {
+    throw new UserError(`externalJobKey "${trimmed}" must look like <source>:<id> and be at most 100 characters.`);
+  }
+  return trimmed;
+}
+
+export function resolveInboxJob(jobsMap, externalJobKey) {
+  if (!jobsMap || typeof jobsMap !== 'object' || typeof externalJobKey !== 'string') return null;
+  const key = externalJobKey.trim();
+  if (!key) return null;
+  const direct = findCanonicalJob(jobsMap, key);
+  if (direct) return direct;
+  for (const job of Object.values(jobsMap)) {
+    if (!job || typeof job !== 'object') continue;
+    if (jobIdentityKeys(job).includes(key)) return job;
+  }
+  return null;
+}
+
+export function inboxJobUrlOf(job, route, { formPageUrl = null } = {}) {
+  if (route && route.source === 'greenhouse' && isSafeHttpUrl(formPageUrl, { httpsOnly: true })) {
+    return new URL(formPageUrl.trim()).href;
+  }
+  if (route && (isSupportedEmployerRoute(route) || isSupportedLinkedInRoute(route)) && isSafeHttpUrl(route.url)) {
+    return new URL(route.url.trim()).href;
+  }
+  return handoffUrlOf(job, route, { formPageUrl }).url;
+}
+
+export function classifyInboxRoute(job, { config = null, isRouteRejected = null, formPageUrl = null } = {}) {
+  const route = selectApplyRoute(job, { config, mode: 'assisted', isRouteRejected });
+  const rejected = typeof isRouteRejected === 'function' && route ? isRouteRejected(route) === true : false;
+  const autoFillable = Boolean(route) && ((isSupportedEmployerRoute(route) && !rejected) || isSupportedLinkedInRoute(route));
+  if (autoFillable) {
+    return {
+      kind: 'auto-fill',
+      route,
+      canRemoteSend: isUnattendedEmployerRoute(route) || isUnattendedLinkedInRoute(route),
+      jobUrl: inboxJobUrlOf(job, route, { formPageUrl }),
+    };
+  }
+  const handoffRoute = selectHandoffRoute(job);
+  return {
+    kind: 'handoff',
+    route: handoffRoute,
+    canRemoteSend: false,
+    jobUrl: handoffUrlOf(job, handoffRoute, { formPageUrl }).url,
   };
 }
