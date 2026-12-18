@@ -5,18 +5,25 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { BrowserError, LOAD_CARDS_SCRIPT, createAgentBrowser, discover, newRunSummary, runDiscovery } from '../scripts/lib/discover.mjs';
+import { BrowserError, LOAD_CARDS_SCRIPT, createAgentBrowser, discover, itviecCandidates, newRunSummary, runDiscovery } from '../scripts/lib/discover.mjs';
 import { classifyLinkedInPage } from '../scripts/lib/linkedin-guard.mjs';
 import { buildSearchUrl } from '../scripts/lib/search-url.mjs';
-import { MIN_AGENT_BROWSER, addBoard, upsertProfile } from '../scripts/lib/settings.mjs';
+import { MIN_AGENT_BROWSER, addBoard, setApplicant, upsertProfile } from '../scripts/lib/settings.mjs';
 import { identityKeys } from '../scripts/lib/apply.mjs';
+import { selectJobs } from '../scripts/lib/applications.mjs';
+import { decideCvForJob } from '../scripts/lib/cv-match.mjs';
+import { prepareHandoff } from '../scripts/lib/handoff.mjs';
+import { addLocalCv, readLocalCv } from '../scripts/lib/local-cv.mjs';
+import { hashId } from '../scripts/lib/sources.mjs';
 import { UserError, browserSessions, initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
+import { buildPdf } from './helpers/pdf-fixtures.mjs';
 
 const fixture = readFileSync(new URL('./fixtures/linkedin-search-cards.html', import.meta.url), 'utf8');
 const liveFixture = readFileSync(new URL('./fixtures/linkedin-search-results-live.html', import.meta.url), 'utf8');
 const emptyFixture = readFileSync(new URL('./fixtures/linkedin-search-results-empty.html', import.meta.url), 'utf8');
 const greenhouseFixture = readFileSync(new URL('./fixtures/ats-greenhouse.json', import.meta.url), 'utf8');
 const itviecFixture = readFileSync(new URL('./fixtures/itviec-search.html', import.meta.url), 'utf8');
+const topdevFixture = readFileSync(new URL('./fixtures/topdev-search.html', import.meta.url), 'utf8');
 const jobPageFixture = readFileSync(new URL('./fixtures/linkedin-job-page.html', import.meta.url), 'utf8');
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
 const FIXED_TIME = '2026-11-30T10:20:30.000Z';
@@ -2272,4 +2279,242 @@ test('discover classifies LinkedIn details after saving employer descriptions, s
   assert.equal(onlyFilled.summary.descriptions.jobPages.counts.selected, 0);
   assert.equal(onlyFilled.summary.descriptions.jobPages.counts.deferred, 0);
   assert.match(onlyFilled.summary.descriptions.jobPages.reason, /1 already described/);
+});
+
+const itviecEnDetail = `
+<html><head><title>Senior React Developer | ITviec</title></head><body><main>
+  <div>At office</div>
+  <section class="job-description"><h2>Job description</h2><p>Build web apps with React, TypeScript and Flutter integration across teams.</p></section>
+  <section class="job-experiences"><h2>Your skills and experience</h2><ul><li>3+ years React and TypeScript</li><li>Flutter or Dart experience</li></ul></section>
+</main></body></html>
+`;
+
+const itviecViDetail = `
+<html><head><title>Backend Engineer | ITviec</title></head><body><main class="job-details">
+  <h2>Mô tả công việc</h2><p>Phát triển hệ thống backend với Java, Spring Boot và PostgreSQL cho sản phẩm fintech.</p>
+  <h2>Yêu cầu công việc</h2><ul><li>Thành thạo Java, Spring Boot và Docker</li></ul>
+</main></body></html>
+`;
+
+test('discover --source itviec --headed reads detail pages, updates itviecPages without touching jobPages, and flows into cv decide and handoff', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  const tmpPdf = join(home, 'tmp-mobile-cv.pdf');
+  writeFileSync(tmpPdf, buildPdf(['Nguyen Van A Senior React TypeScript Flutter Dart Engineer']), { mode: 0o600 });
+  const localCv = addLocalCv(home, tmpPdf);
+  rmSync(tmpPdf, { force: true });
+  updateDocument(home, 'config', (config) => {
+    config.browser.signedInAt = null;
+    config.sources.itviec = { enabledAt: FIXED_TIME };
+    config.companyBlocklist = [];
+    setApplicant(config, {
+      firstName: 'Nguyen',
+      lastName: 'Van A',
+      email: 'a@example.com',
+      phone: '+84901234567',
+      location: 'Ho Chi Minh City',
+      cvId: localCv.cvId,
+    }, { confirmed: true, now: FIXED_TIME });
+  });
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'mobile',
+      name: 'Mobile',
+      description: 'React and Flutter roles',
+      cvId: localCv.cvId,
+      cvTitle: 'Mobile Local CV',
+      tags: ['React', 'TypeScript', 'Flutter', 'Dart'],
+      search: { keywords: ['Flutter'], locations: ['Ho Chi Minh'], workTypes: ['onsite', 'hybrid', 'remote'], postedWithin: 'week' },
+    }, FIXED_TIME, { localCv: (id) => readLocalCv(home, id) });
+  });
+
+  const slug1 = 'senior-react-developer-example-tech-1234';
+  const slug2 = 'backend-engineer-acme-software-2345';
+  const slug3 = 'qa-automation-engineer-sample-labs-3456';
+  const detailMap = {
+    [`https://itviec.com/it-jobs/${slug1}`]: { url: `https://itviec.com/it-jobs/${slug1}`, title: 'Senior React Developer | ITviec', bodyHtml: itviecEnDetail },
+    [`https://itviec.com/it-jobs/${slug2}`]: { url: `https://itviec.com/it-jobs/${slug2}`, title: 'Backend Engineer | ITviec', bodyHtml: itviecViDetail },
+    [`https://itviec.com/it-jobs/${slug3}`]: { url: `https://itviec.com/it-jobs/${slug3}`, title: 'QA Automation | ITviec', bodyHtml: itviecEnDetail },
+  };
+  const browser = makeFakeBrowser({
+    pagesByOpenIndex: {
+      0: { url: 'https://itviec.com/it-jobs/flutter', title: 'Flutter Jobs | ITviec', bodyHtml: itviecFixture.replace('>java</span>', '>Flutter</span>') },
+      1: (url) => detailMap[url],
+      2: (url) => detailMap[url],
+      3: (url) => detailMap[url],
+    },
+  });
+  const { summary, exitCode } = await discover({
+    home,
+    sources: ['itviec'],
+    headed: true,
+    agentBrowserVersion: MIN_AGENT_BROWSER,
+    browserFactory: browser.factory,
+    sleep: async () => {},
+    fetchImpl: async () => new Response('User-agent: *\nAllow: /\n'),
+    clock: () => new Date(FIXED_TIME),
+  });
+  assert.equal(exitCode, 0);
+  assert.equal(summary.descriptions.jobPages.opened, 0);
+  assert.equal(summary.descriptions.jobPages.saved, 0);
+  assert.deepEqual(summary.descriptions.itviecPages, {
+    limit: 10,
+    opened: 3,
+    saved: 3,
+    failed: 0,
+    failures: [],
+    deferred: 0,
+    reason: null,
+    stop: null,
+  });
+  assert.equal(summary.descriptions.saved, 3);
+  const md = readFileSync(join(home, summary.files.markdown), 'utf8');
+  assert.match(md, /## ITviec job pages/);
+  assert.match(md, /3 of at most 10 opened, 3 descriptions saved/);
+
+  const openCalls = browser.calls.map((c, idx) => ({ ...c, idx })).filter((c) => c.method === 'open');
+  const closeIndices = browser.calls.map((c, idx) => ({ ...c, idx })).filter((c) => c.method === 'close').map((c) => c.idx);
+  const firstSearchOpenIdx = openCalls[0].idx;
+  const lastDetailOpenIdx = openCalls[3].idx;
+  assert.equal(closeIndices.some((i) => i > firstSearchOpenIdx && i < lastDetailOpenIdx), false);
+  assert.ok(closeIndices.at(-1) > lastDetailOpenIdx);
+
+  const jobId = `itviec:${hashId(slug1)}`;
+  const stored = readDocument(home, 'jobs').jobs[jobId];
+  assert.equal(stored.descriptionSource, 'detail-page');
+  assert.match(readFileSync(join(home, stored.descriptionFile), 'utf8'), /React, TypeScript and Flutter/);
+
+  const decided = decideCvForJob(home, { jobId }, { now: FIXED_TIME });
+  assert.equal(decided.action, 'use');
+  assert.equal(decided.overlapPercent, 100);
+  selectJobs(home, [jobId], 'mobile', { now: FIXED_TIME });
+  const handoff = await prepareHandoff(home, jobId, { now: FIXED_TIME });
+  assert.equal(handoff.ready, true, JSON.stringify(handoff.gates));
+  assert.equal(handoff.job.hasDescription, true);
+  assert.equal(handoff.job.site, 'itviec');
+  assert.equal(handoff.job.siteLabel, 'ITviec');
+});
+
+test('discover --source itviec headless skips ITviec detail pages and records deferred count', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  updateDocument(home, 'config', (config) => {
+    config.browser.signedInAt = null;
+    config.sources.itviec = { enabledAt: FIXED_TIME };
+    config.companyBlocklist = [];
+  });
+  const browser = makeFakeBrowser({
+    pagesByOpenIndex: {
+      0: { url: 'https://itviec.com/it-jobs/flutter', title: 'Flutter Jobs | ITviec', bodyHtml: itviecFixture.replace('>java</span>', '>Flutter</span>') },
+    },
+  });
+  const { summary, exitCode } = await discover({
+    home,
+    sources: ['itviec'],
+    headed: false,
+    agentBrowserVersion: MIN_AGENT_BROWSER,
+    browserFactory: browser.factory,
+    sleep: async () => {},
+    fetchImpl: async () => new Response('User-agent: *\nAllow: /\n'),
+    clock: () => new Date(FIXED_TIME),
+  });
+  assert.equal(exitCode, 0);
+  assert.equal(browser.calls.filter((c) => c.method === 'open').length, 1);
+  assert.equal(summary.descriptions.itviecPages.opened, 0);
+  assert.equal(summary.descriptions.itviecPages.saved, 0);
+  assert.equal(summary.descriptions.itviecPages.deferred, 3);
+  assert.match(summary.descriptions.itviecPages.reason, /--headed session/);
+});
+
+test('discover --headed with topdev and itviec orders topdev before itviec and keeps ITviec window open for details', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  updateDocument(home, 'config', (config) => {
+    config.browser.signedInAt = null;
+    config.sources.itviec = { enabledAt: FIXED_TIME };
+    config.sources.topdev = { enabledAt: FIXED_TIME };
+    config.companyBlocklist = [];
+  });
+  const browser = makeFakeBrowser({
+    pagesByOpenIndex: {
+      0: { url: 'https://topdev.vn/jobs/search?keyword=Flutter', title: 'TopDev', bodyHtml: topdevFixture.replace('keyword=React', 'keyword=Flutter') },
+      1: { url: 'https://itviec.com/it-jobs/flutter', title: 'ITviec', bodyHtml: itviecFixture.replace('>java</span>', '>Flutter</span>') },
+      2: (url) => ({ url, title: 'Detail', bodyHtml: itviecEnDetail }),
+      3: (url) => ({ url, title: 'Detail', bodyHtml: itviecEnDetail }),
+      4: (url) => ({ url, title: 'Detail', bodyHtml: itviecEnDetail }),
+    },
+  });
+  const { summary, exitCode } = await discover({
+    home,
+    sources: ['itviec', 'topdev'],
+    headed: true,
+    agentBrowserVersion: MIN_AGENT_BROWSER,
+    browserFactory: browser.factory,
+    sleep: async () => {},
+    fetchImpl: async () => new Response('User-agent: *\nAllow: /\n'),
+    clock: () => new Date(FIXED_TIME),
+  });
+  assert.equal(exitCode, 0);
+  assert.deepEqual(summary.options.sources, ['topdev', 'itviec']);
+  assert.equal(summary.descriptions.itviecPages.opened, 3);
+  assert.equal(summary.descriptions.itviecPages.saved, 3);
+  const opens = browser.calls.filter((c) => c.method === 'open').map((c) => c.url);
+  assert.ok(opens[0].startsWith('https://topdev.vn/'));
+  assert.ok(opens[1].startsWith('https://itviec.com/it-jobs?'));
+  assert.ok(opens[2].startsWith('https://itviec.com/it-jobs/'));
+});
+
+test('discover --source itviec --headed stops with exit 3 on mid-run sign-in wall and preserves earlier descriptions', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  updateDocument(home, 'config', (config) => {
+    config.browser.signedInAt = null;
+    config.sources.itviec = { enabledAt: FIXED_TIME };
+    config.companyBlocklist = [];
+  });
+  const browser = makeFakeBrowser({
+    pagesByOpenIndex: {
+      0: { url: 'https://itviec.com/it-jobs/flutter', title: 'ITviec', bodyHtml: itviecFixture.replace('>java</span>', '>Flutter</span>') },
+      1: (url) => ({ url, title: 'Detail 1', bodyHtml: itviecEnDetail }),
+      2: { url: 'https://itviec.com/users/sign_in', title: 'Sign in | ITviec', bodyHtml: '<form><input type="password"></form>' },
+    },
+  });
+  const { summary, exitCode } = await discover({
+    home,
+    sources: ['itviec'],
+    headed: true,
+    agentBrowserVersion: MIN_AGENT_BROWSER,
+    browserFactory: browser.factory,
+    sleep: async () => {},
+    fetchImpl: async () => new Response('User-agent: *\nAllow: /\n'),
+    clock: () => new Date(FIXED_TIME),
+  });
+  assert.equal(exitCode, 3);
+  assert.equal(summary.outcome, 'stopped');
+  assert.equal(summary.stop?.state, 'sign-in');
+  assert.equal(summary.descriptions.itviecPages.opened, 2);
+  assert.equal(summary.descriptions.itviecPages.saved, 1);
+  assert.equal(summary.descriptions.itviecPages.deferred, 2);
+  assert.equal(summary.descriptions.itviecPages.stop?.state, 'sign-in');
+  assert.equal(browser.calls.filter((c) => c.method === 'open').length, 3);
+});
+
+test('itviecCandidates skips applied, potential, blocklisted, forgotten, and already-described jobs', () => {
+  const makeCard = (slug, company = 'Example Tech') => ({
+    profileId: 'mobile',
+    card: { id: hashId(slug), source: 'itviec', url: `https://itviec.com/it-jobs/${slug}`, title: 'Engineer', company },
+  });
+  const slugs = ['new-one-1', 'applied-two-2', 'potential-three-3', 'described-four-4', 'forgotten-five-5', 'blocked-six-6'];
+  const found = slugs.map((s, i) => makeCard(s, i === 5 ? 'Contoso Ltd' : 'Example Tech'));
+  const doc = {
+    jobs: {
+      [`itviec:${hashId(slugs[0])}`]: { id: `itviec:${hashId(slugs[0])}`, source: 'itviec', sourceId: hashId(slugs[0]), url: found[0].card.url, title: 'Engineer', normalizedCompany: 'example tech', status: 'new', firstSeenAt: '2026-12-01T00:00:00Z' },
+      [`itviec:${hashId(slugs[1])}`]: { id: `itviec:${hashId(slugs[1])}`, source: 'itviec', sourceId: hashId(slugs[1]), url: found[1].card.url, title: 'Engineer', normalizedCompany: 'example tech', status: 'new', firstSeenAt: '2026-12-01T00:00:00Z' },
+      [`itviec:${hashId(slugs[2])}`]: { id: `itviec:${hashId(slugs[2])}`, source: 'itviec', sourceId: hashId(slugs[2]), url: found[2].card.url, title: 'Engineer', normalizedCompany: 'example tech', status: 'potential', firstSeenAt: '2026-12-01T00:00:00Z' },
+      [`itviec:${hashId(slugs[3])}`]: { id: `itviec:${hashId(slugs[3])}`, source: 'itviec', sourceId: hashId(slugs[3]), url: found[3].card.url, title: 'Engineer', normalizedCompany: 'example tech', status: 'new', descriptionFile: 'descriptions/x.txt', firstSeenAt: '2026-12-01T00:00:00Z' },
+      [`itviec:${hashId(slugs[4])}`]: { id: `itviec:${hashId(slugs[4])}`, source: 'itviec', sourceId: hashId(slugs[4]), url: found[4].card.url, title: 'Engineer', normalizedCompany: 'example tech', status: 'new', descriptionForgottenAt: '2026-12-01T00:00:00Z', firstSeenAt: '2026-12-01T00:00:00Z' },
+      [`itviec:${hashId(slugs[5])}`]: { id: `itviec:${hashId(slugs[5])}`, source: 'itviec', sourceId: hashId(slugs[5]), url: found[5].card.url, title: 'Engineer', normalizedCompany: 'contoso ltd', status: 'new', firstSeenAt: '2026-12-01T00:00:00Z' },
+    },
+  };
+  const candidates = itviecCandidates(doc, found, {
+    appliedIds: [`itviec:${hashId(slugs[1])}`],
+    blocklist: ['Contoso Ltd'],
+  });
+  assert.deepEqual(candidates.map((c) => c.id), [`itviec:${hashId(slugs[0])}`]);
 });

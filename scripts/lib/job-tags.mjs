@@ -174,6 +174,7 @@ export function isRoleTag(tag) {
 }
 
 const PREFERRED_HEADINGS = [/\b(?:preferred|nice[\s-]to[\s-]haves?|bonus|pluses|plus points|extra credit|desired|good to have|great if|would be a plus|not required)\b/];
+const VN_PREFERRED_HEADINGS = /\b(?:uu tien|diem cong|loi the|khong bat buoc|se la mot loi the|la mot loi the|ky nang uu tien)\b/;
 const REQUIREMENT_HEADINGS = [
   /\b(?:requirements?|qualifications?|must[\s-]haves?)\b/,
   /\bwhat (?:you'?ll|you will|you) (?:need|bring|have)\b/,
@@ -186,11 +187,17 @@ const REQUIREMENT_HEADINGS = [
   /\b(?:technologies we use|our tech)\b/,
   /\byour (?:experience|skills|background|profile)\b/,
 ];
+const VN_REQUIREMENT_HEADINGS = [
+  /\b(?:yeu cau cong viec|yeu cau ung vien|yeu cau chuyen mon|yeu cau ky nang|yeu cau bat buoc|yeu cau kinh nghiem|ky nang va kinh nghiem|ky nang & kinh nghiem|trinh do chuyen mon|kinh nghiem va ky nang)\b/,
+  /^yeu cau$/,
+];
 const STRICT_MUST_HAVE_HEADINGS = /\bmust[\s-]haves?\b|\brequired (?:skills?|qualifications?|experience)\b|\bminimum requirements?\b/;
 const MUST_HAVES_HEADING_RE = /\bmust[\s-]haves?\b/;
 const MANDATORY_LINE_CUE_RE = /\b(?:must\s+have|must[\s-]have|mandatory|required)\b/i;
+const VN_MANDATORY_LINE_CUE_RE = /\bbat buoc\b/;
 const OPTIONAL_OR_EXAMPLE_RE = /(?:(?:^|[\s,(])e\.g\.(?=[\s,):]|$)|\b(?:not\s+required|not\s+necessary|no\s+required|optional|preferred|nice\s+to\s+have|is\s+a\s+plus|would\s+be\s+a\s+plus|bonus|helpful|beneficial|or\s+similar|such\s+as|for\s+example)\b)/i;
 const UNVERIFIED_EXCLUSION_RE = /\b(?:not\s+required|not\s+necessary|no\s+required|beneficial|preferred|is\s+a\s+plus|would\s+be\s+a\s+plus|bonus|helpful|optional|used\s+under\s+license|trademark|equal\s+opportunity|privacy\s+policy)\b/i;
+const VN_OPTIONAL_OR_EXCLUSION_RE = /\b(?:uu tien|khong bat buoc|diem cong|loi the|vi du|chang han|hoac tuong duong)\b/;
 const CLEARANCE_REQ_RE = /\b(?:security\s+clearance|ts\/sci|secret\s+clearance|active\s+clearance|export\s+control)\b/i;
 const LANGUAGE_REQ_RE = /\b(?:fluent|native|bilingual|professional\s+(?:working\s+)?proficiency)\s+(?:in\s+)?[a-z]+\b|\b(?:english|german|french|spanish|japanese|korean|mandarin|cantonese|chinese|vietnamese|dutch|italian|portuguese|polish|arabic)\s+(?:is\s+)?(?:required|mandatory)\b/i;
 const LICENSE_REQ_RE = /\b(?:must\s+hold|requires?\s+(?:an?\s+)?(?:active\s+)?(?:valid\s+)?|active\s+).{0,40}\b(?:license|certification|certified|cpa|cfa|bar\s+admission)\b|\b(?:certification|license)\s+(?:is\s+)?(?:required|mandatory)\b/i;
@@ -205,34 +212,55 @@ const SOFT_SKILL_STOPWORDS = new Set([
   'mindset', 'passion', 'enthusiasm', 'work', 'ethic', 'analytical', 'thinking',
   'critical', 'adaptability', 'flexible', 'multitasking', 'time', 'management',
   'must', 'have', 'mandatory', 'required', 'experience', 'working', 'across', 'teams',
+  'ky', 'nang', 'kha', 'giao', 'tiep', 'lam', 'viec', 'nhom', 'doc', 'lap', 'chu',
+  'dong', 'trach', 'nhiem', 'tu', 'duy', 'logic', 'phan', 'tich', 'giai', 'quyet',
+  'van', 'de', 'hoc', 'hoi', 'nhanh', 'can', 'than', 'ti', 'mi', 'nhiet', 'tinh',
+  'dam', 'me', 'linh', 'hoat', 'chiu', 'duoc', 'ap', 'luc', 'cao', 'tot', 'manh',
+  'vung', 'co', 'va', 'hoac', 'trong', 'moi', 'truong', 'bat', 'buoc', 'than', 'thai',
+  'do', 'kinh', 'nghiem', 'phoi', 'hop', 'voi', 'cac', 'bo',
 ]);
 const OTHER_HEADINGS = [/\b(?:benefits?|perks|compensation|salary|pay|about (?:us|the (?:company|team|role))|who we are|our (?:team|mission|culture|values)|what (?:you'?ll|you will) do|responsibilities|the role|the opportunity|equal (?:employment )?opportunity|eeo|how to apply|interview process|location|why join)\b/];
+const VN_OTHER_HEADINGS = /\b(?:mo ta cong viec|quyen loi|phuc loi|che do dai ngo|ve cong ty|ve chung toi|gioi thieu cong ty|tai sao ban se yeu thich lam viec tai day|ly do de gia nhap|dia diem lam viec|thoi gian lam viec|thong tin lien he|cach thuc ung tuyen)\b/;
+
+function foldVietnamese(text) {
+  return String(text ?? '')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'D')
+    .toLowerCase();
+}
 
 function headingOf(line) {
   if (line.startsWith('- ') || line.length > 80) return null;
   const text = line.replace(/[:：]\s*$/, '').replace(/^[#*\s]+|[*\s]+$/g, '').trim();
   if (!text || /[.!?]$/.test(text)) return null;
   const heading = text.toLowerCase().replace(/[‘’`]/g, "'");
-  if (PREFERRED_HEADINGS.some((re) => re.test(heading))) return { section: 'preferred', strictMustHave: false, mustHaves: false };
-  if (REQUIREMENT_HEADINGS.some((re) => re.test(heading))) {
+  const foldedHeading = foldVietnamese(text).replace(/[‘’`]/g, "'");
+  if (PREFERRED_HEADINGS.some((re) => re.test(heading)) || VN_PREFERRED_HEADINGS.test(foldedHeading)) {
+    return { section: 'preferred', strictMustHave: false, mustHaves: false };
+  }
+  if (REQUIREMENT_HEADINGS.some((re) => re.test(heading)) || VN_REQUIREMENT_HEADINGS.some((re) => re.test(foldedHeading))) {
     return {
       section: 'requirements',
-      strictMustHave: STRICT_MUST_HAVE_HEADINGS.test(heading),
-      mustHaves: MUST_HAVES_HEADING_RE.test(heading),
+      strictMustHave: STRICT_MUST_HAVE_HEADINGS.test(heading) || /\byeu cau bat buoc\b/.test(foldedHeading),
+      mustHaves: MUST_HAVES_HEADING_RE.test(heading) || /\byeu cau bat buoc\b/.test(foldedHeading),
     };
   }
-  if (OTHER_HEADINGS.some((re) => re.test(heading))) return { section: 'other', strictMustHave: false, mustHaves: false };
+  if (OTHER_HEADINGS.some((re) => re.test(heading)) || VN_OTHER_HEADINGS.test(foldedHeading)) {
+    return { section: 'other', strictMustHave: false, mustHaves: false };
+  }
   if (/[:：]\s*$/.test(line)) return { section: 'body', strictMustHave: false, mustHaves: false };
   return null;
 }
 
 function isPurelySoftSkillLine(line) {
-  if (/\b\d+\+?\s*years?\b|\b(?:bachelor|master|phd|degree|diploma|license|certification|certified)\b/i.test(line)) {
+  const folded = foldVietnamese(line);
+  if (/\b\d+\+?\s*(?:years?|nam)\b|\b(?:bachelor|master|phd|degree|diploma|license|certification|certified|dai hoc|cu nhan|thac si|chung chi|bang cap)\b/i.test(folded)) {
     return false;
   }
-  const tokens = line
+  const tokens = folded
     .replace(/^[-*•]+\s*/, '')
-    .toLowerCase()
     .replace(/[^a-z0-9\s-]/g, ' ')
     .split(/[\s-]+/)
     .filter(Boolean);
@@ -243,7 +271,7 @@ function hasDisjunctiveSeparator(line) {
   const cleaned = line
     .replace(/https?:\/\/\S+/gi, ' ')
     .replace(/\bci\/cd\b/gi, 'ci-cd');
-  return /\bor\b/i.test(cleaned) || /\//.test(cleaned);
+  return /\bor\b/i.test(cleaned) || /\//.test(cleaned) || /\bhoac\b/.test(foldVietnamese(cleaned));
 }
 
 function cleanExcerpt(line) {
@@ -339,7 +367,8 @@ export function extractJobTags({ title = '', description = null } = {}) {
 
     if (section === 'requirements' || section === 'body') {
       const isBullet = /^[-*•]\s+/.test(line);
-      if ((strictMustHave || MANDATORY_LINE_CUE_RE.test(line)) && !OPTIONAL_OR_EXAMPLE_RE.test(line)) {
+      const foldedLine = foldVietnamese(line);
+      if ((strictMustHave || MANDATORY_LINE_CUE_RE.test(line) || VN_MANDATORY_LINE_CUE_RE.test(foldedLine)) && !OPTIONAL_OR_EXAMPLE_RE.test(line) && !VN_OPTIONAL_OR_EXCLUSION_RE.test(foldedLine)) {
         const lineSkills = foundOnLine.map((item) => item.entry).filter((entry) => entry.kind === 'skill');
         const distinctCount = new Set(lineSkills.map((entry) => entry.canonical)).size;
         if (distinctCount >= 2 && hasDisjunctiveSeparator(line)) {
@@ -349,13 +378,13 @@ export function extractJobTags({ title = '', description = null } = {}) {
         }
       }
 
-      if (!UNVERIFIED_EXCLUSION_RE.test(line)) {
+      if (!UNVERIFIED_EXCLUSION_RE.test(line) && !VN_OPTIONAL_OR_EXCLUSION_RE.test(foldedLine)) {
         const skillCount = foundOnLine.filter((item) => item.entry.kind === 'skill').length;
         const hasClearance = CLEARANCE_REQ_RE.test(line);
-        const hasLanguage = LANGUAGE_REQ_RE.test(line) && (section === 'requirements' || /\b(?:must|required|mandatory)\b/i.test(line));
+        const hasLanguage = LANGUAGE_REQ_RE.test(line) && (section === 'requirements' || /\b(?:must|required|mandatory)\b/i.test(line) || VN_MANDATORY_LINE_CUE_RE.test(foldedLine));
         const hasLicense = LICENSE_REQ_RE.test(line) || (section === 'requirements' && isBullet && /\bcertification\b/i.test(line));
         const hasResidency = RESIDENCY_REQ_RE.test(line);
-        const hasUnknownMustHave = ((mustHavesHeading && isBullet) || (section === 'requirements' && /\bmust\s+have\b|\bmandatory\b|\brequired:\s/i.test(line)))
+        const hasUnknownMustHave = ((mustHavesHeading && isBullet) || (section === 'requirements' && (/\bmust\s+have\b|\bmandatory\b|\brequired:\s/i.test(line) || VN_MANDATORY_LINE_CUE_RE.test(foldedLine))))
           && skillCount === 0
           && !isPurelySoftSkillLine(line);
         if (hasClearance || hasLanguage || hasLicense || hasResidency || hasUnknownMustHave) {
