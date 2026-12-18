@@ -1,11 +1,22 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { UserError, readDocument, readOptionalDocument } from './store.mjs';
-import { classifyLinkedInPage } from './linkedin-guard.mjs';
+import {
+  CASE_NETWORK,
+  CASE_REFUSED,
+  checkLinkedInAccessGate,
+  classifyLinkedInIssue,
+  classifyLinkedInPage,
+  clearLinkedInRestOnSuccess,
+  recordLinkedInDiscovery,
+  recordLinkedInPageLoads,
+  recordLinkedInRest,
+  updateLinkedInAccess,
+} from './linkedin-guard.mjs';
 import { buildSearchUrls } from './search-url.mjs';
 import { buildCard, cleanText } from './jobs.mjs';
 import { linkedinDetailToday, listBoards } from './settings.mjs';
-import { systemTimeZone } from './apply-limits.mjs';
+import { normalizeLimits, systemTimeZone } from './apply-limits.mjs';
 import { boardSources } from './ats.mjs';
 import {
   DETAIL_BUDGET_REASON,
@@ -243,7 +254,8 @@ export function cardsFromRead(read) {
 
 export function checkChromePage(read) {
   const member = read.links.member > 0 && read.links.guest === 0;
-  const check = classifyLinkedInPage({ url: read.url, title: read.title, sessionCookie: member });
+  const headingText = Array.isArray(read.headings) ? read.headings.join(' ') : '';
+  const check = classifyLinkedInPage({ url: read.url, title: read.title, sessionCookie: member, text: headingText });
   if (check.state !== 'unknown' || member) return check;
   if (read.links.guest > 0) return { state: 'signed-out', reason: SIGNED_OUT_REASON };
   return { state: 'unknown', reason: UNCONFIRMED_REASON };
@@ -302,8 +314,15 @@ function buildPlan(home, profileIds, pages) {
   };
 }
 
-export function planChromeRun({ home, profileIds = [], pages = 1 }) {
-  return buildPlan(home, profileIds, pages).plan;
+export function planChromeRun({ home, profileIds = [], pages = 1, clock = () => new Date(), timeZone = systemTimeZone() }) {
+  const built = buildPlan(home, profileIds, pages);
+  const gate = checkLinkedInAccessGate(normalizeLimits(readOptionalDocument(home, 'pending').limits), {
+    now: clock().toISOString(),
+    timeZone,
+    kind: 'discover',
+  });
+  if (!gate.ok) throw new UserError(gate.reason);
+  return built.plan;
 }
 
 function readPages(input, targets) {
@@ -325,6 +344,8 @@ function readTargets({ summary, found, selected, targets, reads, blocklist = [],
   const gates = new Map();
   const finished = new Set();
   const profileById = new Map(selected.map((profile) => [profile.id, profile]));
+  let stoppedCheck = null;
+  let cleanPages = 0;
   for (const target of targets) {
     const key = JSON.stringify([target.profileId, target.location]);
     if (finished.has(key)) continue;
@@ -344,10 +365,14 @@ function readTargets({ summary, found, selected, targets, reads, blocklist = [],
     const search = newSearch(target);
     entries.get(target.profileId).searches.push(search);
     const check = checkChromePage(read);
-    if (check.state !== 'ok') return stopRun(summary, check, target.profileId, target.url);
+    if (check.state !== 'ok') {
+      stoppedCheck = { check, url: read.url || target.url };
+      return { result: stopRun(summary, check, target.profileId, target.url), stoppedCheck, cleanPages };
+    }
     if (!readMatchesTarget(read.url, target.url)) {
       throw new UserError(`Page ${target.n} was read at ${read.url}, which is not the search the plan lists for it (${target.url}); check that each result is pasted with its own n.`);
     }
+    cleanPages += 1;
     const jobsPage = onJobsPage(read.url);
     const parsed = jobsPage ? cardsFromRead(read) : { cards: [], incomplete: [], emptyMarker: false, locationFilter: null };
     const page = jobsPage ? { emptyMarker: parsed.emptyMarker, locationFilter: parsed.locationFilter } : null;
@@ -367,7 +392,7 @@ function readTargets({ summary, found, selected, targets, reads, blocklist = [],
     gate.record(target.location, search);
     if (done) finished.add(key);
   }
-  return linkedInResult(summary);
+  return { result: linkedInResult(summary), stoppedCheck, cleanPages };
 }
 
 export async function ingestChromeRun({ home, profileIds = [], pages = 1, input, clock = () => new Date(), timeZone = systemTimeZone(), fetchImpl = globalThis.fetch, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) }) {
@@ -379,20 +404,51 @@ export async function ingestChromeRun({ home, profileIds = [], pages = 1, input,
   }
   const session = validateReadEntry(input.session, 'The session read');
   const reads = readPages(input, plan.targets);
+  const gateNow = clock().toISOString();
+  const gate = checkLinkedInAccessGate(normalizeLimits(readOptionalDocument(home, 'pending').limits), { now: gateNow, timeZone, kind: 'discover' });
+  if (!gate.ok) throw new UserError(gate.reason);
   return withRunLock(home, async () => {
     const summary = newRunSummary({ startedAt: clock().toISOString(), pages: plan.pages, headed: false, profileIds: plan.profileIds, browser: 'chrome' });
-    const detail = linkedinDetailToday({ config, applications: readDocument(home, 'applications'), pending: readOptionalDocument(home, 'pending'), now: summary.startedAt, timeZone });
+    const computeDetailLimits = () =>
+      linkedinDetailToday({ config, applications: readDocument(home, 'applications'), pending: readOptionalDocument(home, 'pending'), now: summary.startedAt, timeZone });
+    const detail = computeDetailLimits();
     summary.descriptions.jobPages.limit = detail.limit;
     const linkedin = {
       source: 'linkedin',
       read: async (found) => {
         const sessionCheck = checkChromeSession(session);
-        if (sessionCheck.state !== 'ok') return stopRun(summary, sessionCheck, null, FEED_URL);
-        return readTargets({ summary, found, selected, targets: plan.targets, reads, blocklist: config.companyBlocklist, timeZone });
+        const nowIso = clock().toISOString();
+        if (sessionCheck.state !== 'ok') {
+          const issue = classifyLinkedInIssue({ pageState: sessionCheck, url: session.url || FEED_URL });
+          updateLinkedInAccess(home, (limits) => {
+            recordLinkedInPageLoads(limits, 1 + reads.size, nowIso);
+            if (issue && (issue.case === CASE_REFUSED || issue.case === CASE_NETWORK)) {
+              recordLinkedInRest(limits, issue, { now: nowIso, sourceCommand: 'chrome-ingest', timeZone });
+            }
+          });
+          return stopRun(summary, sessionCheck, null, FEED_URL);
+        }
+        const { result, stoppedCheck, cleanPages } = readTargets({ summary, found, selected, targets: plan.targets, reads, blocklist: config.companyBlocklist, timeZone });
+        updateLinkedInAccess(home, (limits) => {
+          recordLinkedInPageLoads(limits, 1 + reads.size, nowIso);
+          if (stoppedCheck) {
+            const issue = classifyLinkedInIssue({ pageState: stoppedCheck.check, url: stoppedCheck.url });
+            if (issue && (issue.case === CASE_REFUSED || issue.case === CASE_NETWORK)) {
+              recordLinkedInRest(limits, issue, { now: nowIso, sourceCommand: 'chrome-ingest', timeZone });
+            }
+            if (issue?.case !== CASE_NETWORK && cleanPages > 0) {
+              recordLinkedInDiscovery(limits, nowIso);
+            }
+          } else {
+            clearLinkedInRestOnSuccess(limits, nowIso);
+            recordLinkedInDiscovery(limits, nowIso);
+          }
+        });
+        return result;
       },
     };
     const sources = [linkedin, ...boardSources({ boards: listBoards(config), profiles: selected, summary, fetchImpl, sleep })];
-    return runDiscovery({ home, summary, sources, blocklist: config.companyBlocklist, clock, profiles: selected, detail });
+    return runDiscovery({ home, summary, sources, blocklist: config.companyBlocklist, clock, profiles: selected, detail: computeDetailLimits });
   });
 }
 
@@ -454,8 +510,11 @@ function detailRunInputs(run, liveJobs) {
 
 function buildDetailPlan(home, runId, { clock = () => new Date(), timeZone = systemTimeZone() } = {}) {
   const run = loadChromeRun(home, runId);
+  const nowIso = clock().toISOString();
+  const gate = checkLinkedInAccessGate(normalizeLimits(readOptionalDocument(home, 'pending').limits), { now: nowIso, timeZone, kind: 'detail' });
+  if (gate.code === 'rest') throw new UserError(gate.reason);
   const config = readDocument(home, 'config');
-  const today = linkedinDetailToday({ config, applications: readDocument(home, 'applications'), pending: readOptionalDocument(home, 'pending'), now: clock().toISOString(), timeZone });
+  const today = linkedinDetailToday({ config, applications: readDocument(home, 'applications'), pending: readOptionalDocument(home, 'pending'), now: nowIso, timeZone });
   const linkedin = Array.isArray(run.sources) ? run.sources.find((entry) => isObject(entry) && entry.source === 'linkedin') : undefined;
   const linkedinOk = Boolean(linkedin) && linkedin.status === 'ok';
   const searchStatus = linkedinOk ? 'ok' : (linkedin?.status ?? 'error');
@@ -551,6 +610,7 @@ export async function ingestChromeDetails({ home, runId, input, clock = () => ne
         onPage,
         sleep: async () => {},
         now: () => 0,
+        networkRetries: { used: 0, max: 0, delayMs: 0 },
       });
     const checked = await walk(undefined);
     const tail = jobs.length - reads.length;
@@ -599,6 +659,20 @@ export async function ingestChromeDetails({ home, runId, input, clock = () => ne
       recordDetailStop(run, result.stop);
       run.outcome = 'stopped';
     }
+    const detailNowIso = clock().toISOString();
+    updateLinkedInAccess(home, (limits) => {
+      recordLinkedInPageLoads(limits, reads.length, detailNowIso);
+      if (result.stop) {
+        const issue = classifyLinkedInIssue({ pageState: result.stop, url: result.stop.url });
+        if (issue && (issue.case === CASE_REFUSED || issue.case === CASE_NETWORK)) {
+          recordLinkedInRest(limits, issue, { now: detailNowIso, sourceCommand: 'chrome-detail-ingest', timeZone });
+        }
+      } else if (result.issue && (result.issue.case === CASE_REFUSED || result.issue.case === CASE_NETWORK)) {
+        recordLinkedInRest(limits, result.issue, { now: detailNowIso, sourceCommand: 'chrome-detail-ingest', timeZone });
+      } else if (result.opened > 0) {
+        clearLinkedInRestOnSuccess(limits, detailNowIso);
+      }
+    });
     rewriteRunSummary(home, run);
     return { summary: run, exitCode: result.stop ? EXIT_CODES.stopped : EXIT_CODES.completed };
   });

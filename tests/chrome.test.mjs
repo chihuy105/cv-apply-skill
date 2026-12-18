@@ -802,7 +802,7 @@ test('Chrome ingest and detail plan account for distinct IDs, zero targets, appr
   const liveIngest = await ingestChromeRun({
     home,
     pages: '1',
-    clock: () => new Date('2026-12-03T08:30:00.000Z'),
+    clock: () => new Date('2026-12-03T10:30:00.000Z'),
     input: {
       planId: planLive.planId,
       session: entry(feedRead()),
@@ -819,7 +819,7 @@ test('Chrome ingest and detail plan account for distinct IDs, zero targets, appr
   assert.equal(liveIngest.summary.descriptions.jobPages.jobs[0].reason, 'exact');
   assert.equal(savedRun(home, liveIngest.summary.id).descriptions.jobPages.jobs[0].outcome, 'selected');
   assert.match(readFileSync(join(home, liveIngest.summary.files.markdown), 'utf8'), /1 selected; 0 of at most/);
-  const detailPlanLive = planChromeDetails({ home, runId: liveIngest.summary.id, clock: FIXED });
+  const detailPlanLive = planChromeDetails({ home, runId: liveIngest.summary.id, clock: () => new Date('2026-12-03T10:30:00.000Z') });
   assert.deepEqual(detailPlanLive.targets.map((target) => target.jobId), ['linkedin:4500000311']);
 
   updateDocument(home, 'config', (config) => {
@@ -829,7 +829,7 @@ test('Chrome ingest and detail plan account for distinct IDs, zero targets, appr
   const ingestTwo = await ingestChromeRun({
     home,
     pages: '1',
-    clock: () => new Date('2026-12-03T09:00:00.000Z'),
+    clock: () => new Date('2026-12-03T13:00:00.000Z'),
     input: {
       planId: planTwo.planId,
       session: entry(feedRead()),

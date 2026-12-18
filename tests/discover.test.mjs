@@ -93,7 +93,7 @@ function setupHome(t, { withLeader = true } = {}) {
   return home;
 }
 
-function makeFakeBrowser({ pagesByLocation = {}, pagesByOpenIndex = {}, throwOnOpenIndex = null, jobPage = null } = {}) {
+function makeFakeBrowser({ pagesByLocation = {}, pagesByOpenIndex = {}, throwOnOpenIndex = null, throwOnOpenFrom = null, jobPage = null } = {}) {
   const calls = [];
   let openIndex = -1;
   let current = null;
@@ -133,7 +133,7 @@ function makeFakeBrowser({ pagesByLocation = {}, pagesByOpenIndex = {}, throwOnO
       open(url) {
         openIndex += 1;
         calls.push({ method: 'open', url, openIndex });
-        if (throwOnOpenIndex === openIndex) {
+        if (throwOnOpenIndex === openIndex || (throwOnOpenFrom !== null && openIndex >= throwOnOpenFrom)) {
           throw new BrowserError('agent-browser open failed: timed out after 60000 ms');
         }
         current = resolvePage(url, openIndex);
@@ -287,7 +287,7 @@ test('discover does not close jobs after a failed run', async (t) => {
   const { summary, exitCode } = await discover({
     home,
     agentBrowserVersion: MIN_AGENT_BROWSER,
-    browserFactory: makeFakeBrowser({ throwOnOpenIndex: 1 }).factory,
+    browserFactory: makeFakeBrowser({ throwOnOpenFrom: 1 }).factory,
     sleep: async () => {},
     random: () => 0.5,
     clock: () => new Date(FIXED_TIME),
@@ -516,7 +516,7 @@ test('discover distinguishes layout-unrecognised zero-card pages from valid empt
     browserFactory: emptyBrowser.factory,
     sleep: async () => {},
     random: () => 0.5,
-    clock: () => new Date('2026-11-30T10:25:00.000Z'),
+    clock: () => new Date('2026-11-30T13:25:00.000Z'),
   });
 
   assert.equal(second.exitCode, 0);
@@ -868,7 +868,7 @@ test('discover treats a page redirected to /feed/ as zero cards and unrecognised
 
 test('discover handles browser failure on second page by saving first page jobs and writing summary', async (t) => {
   const home = setupHome(t, { withLeader: false });
-  const { factory, calls } = makeFakeBrowser({ throwOnOpenIndex: 1 });
+  const { factory, calls } = makeFakeBrowser({ throwOnOpenFrom: 1 });
 
   const { summary, exitCode } = await discover({
     home,
