@@ -65,7 +65,7 @@ function singleLine(text) {
   return stripInvisible(text).replace(/[\r\n]+/g, ' ').trim();
 }
 
-function canonicalValue(kind, value) {
+export function canonicalValue(kind, value) {
   if (kind === 'text') return typeof value === 'string' ? stripInvisible(value).trim() : value;
   if (kind === 'yes-no' || kind === 'single-choice') return typeof value === 'string' ? singleLine(value) : value;
   if (kind === 'multi-choice') return Array.isArray(value) ? value.map((item) => (typeof item === 'string' ? singleLine(item) : item)) : value;
@@ -79,11 +79,11 @@ function localReuse(answer) {
   return { scope: 'never', scopeKey: null };
 }
 
-function fingerprint(kind, value, scope, scopeKey, source) {
+export function fingerprint(kind, value, scope, scopeKey, source) {
   return JSON.stringify([canonicalValue(kind, value), scope, scopeKey ?? null, source === 'ai-draft' ? 'ai-draft' : 'manual']);
 }
 
-function localFingerprint(answer) {
+export function localFingerprint(answer) {
   const { scope, scopeKey } = localReuse(answer);
   return fingerprint(answer.kind, answer.value, scope, scopeKey, answer.source);
 }
@@ -92,11 +92,11 @@ function remoteFingerprint(record) {
   return fingerprint(record.kind, record.value, record.scope, record.scopeKey, record.source);
 }
 
-function isLinked(answer) {
-  return Boolean(answer.remote) && typeof answer.remote.id === 'string';
+export function isLinked(answer) {
+  return Boolean(answer?.remote) && typeof answer.remote.id === 'string' && answer.remote.id.length > 0;
 }
 
-function isDirty(answer) {
+export function isDirty(answer) {
   return !isLinked(answer) || localFingerprint(answer) !== answer.remote.base;
 }
 
@@ -324,7 +324,7 @@ function standardScopeKey(entry) {
   return null;
 }
 
-function standardRemoteValue(entry) {
+export function standardRemoteValue(entry) {
   const spec = STANDARD_REMOTE_SPECS[entry.topic];
   if (!spec) return { ok: false, reason: `unknown standard topic ${entry.topic}` };
   if (entry.topic === 'salary') {
@@ -345,14 +345,14 @@ function standardRemoteValue(entry) {
   return { ok: true, kind: spec.kind, value: canonicalValue(spec.kind, entry.value) };
 }
 
-function standardFingerprint(entry, scopeKey = standardScopeKey(entry)) {
+export function standardFingerprint(entry, scopeKey = standardScopeKey(entry)) {
   const val = standardRemoteValue(entry);
   if (!val.ok) return null;
   const spec = STANDARD_REMOTE_SPECS[entry.topic];
   return fingerprint(val.kind, val.value, spec.scope, scopeKey, 'manual');
 }
 
-function isStandardDirty(entry) {
+export function isStandardDirty(entry) {
   return !isLinked(entry) || standardFingerprint(entry) !== entry.remote.base;
 }
 
