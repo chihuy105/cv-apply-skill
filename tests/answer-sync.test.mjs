@@ -5,7 +5,19 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { recordSync, syncAnswers, unbindSync } from '../scripts/lib/answer-sync.mjs';
+import {
+  canonicalValue,
+  fingerprint,
+  isDirty,
+  isLinked,
+  isStandardDirty,
+  localFingerprint,
+  recordSync,
+  standardFingerprint,
+  standardRemoteValue,
+  syncAnswers,
+  unbindSync,
+} from '../scripts/lib/answer-sync.mjs';
 import { answerQuestion, forgetQuestion, forgetStandardAnswer, listQuestions, listStandardAnswers, questionIdFor, resolveForm, saveForm, setStandardAnswer } from '../scripts/lib/questions.mjs';
 import { UserError, initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
 
@@ -1069,4 +1081,120 @@ test('P: region aliases pick newest on pull, preserve linked alias and localized
   const switched = readDocument(home2, 'questions').standard.find((item) => item.country === 'US');
   assert.equal(switched.remote.id, 'us-new');
   assert.equal(switched.remote.scopeKey, 'united states');
+});
+
+test('Q: shared fingerprint, canonicalValue, standardRemoteValue and dirty-check helpers', () => {
+  assert.equal(canonicalValue('text', ' \u200BHello\uFEFF\nWorld  '), 'Hello\nWorld');
+  assert.equal(canonicalValue('yes-no', ' Yes\r\n '), 'Yes');
+  assert.equal(canonicalValue('single-choice', ' Option\nA\u200D '), 'Option A');
+  assert.deepEqual(canonicalValue('multi-choice', [' One\n1 ', 'Two\u200B', 3]), ['One 1', 'Two', 3]);
+  assert.equal(canonicalValue('number', 42), 42);
+
+  assert.equal(
+    fingerprint('text', ' \u200BHello  ', 'global', undefined, 'manual'),
+    '["Hello","global",null,"manual"]',
+  );
+  assert.equal(
+    fingerprint('yes-no', 'Yes\n', 'region', 'canada', 'ai-draft'),
+    '["Yes","region","canada","ai-draft"]',
+  );
+  assert.equal(
+    fingerprint('single-choice', 'Remote\r\nOnly', 'never', null, 'other'),
+    '["Remote Only","never",null,"manual"]',
+  );
+  assert.equal(
+    fingerprint('multi-choice', ['A\nB', 'C'], 'never', null, 'manual'),
+    '[["A B","C"],"never",null,"manual"]',
+  );
+  assert.equal(
+    fingerprint('number', 120000, 'currency', 'USD/year', 'manual'),
+    '[120000,"currency","USD/year","manual"]',
+  );
+
+  assert.equal(
+    localFingerprint({ kind: 'text', value: ' 2 weeks ', scope: 'global', source: 'manual' }),
+    '["2 weeks","global",null,"manual"]',
+  );
+  assert.equal(
+    localFingerprint({ kind: 'yes-no', value: 'Yes', scope: 'region', region: 'canada', source: 'ai-draft' }),
+    '["Yes","region","canada","ai-draft"]',
+  );
+  assert.equal(
+    localFingerprint({ kind: 'yes-no', value: 'Yes', scope: 'region', region: null, source: 'manual' }),
+    '["Yes","never",null,"manual"]',
+  );
+  assert.equal(
+    localFingerprint({ kind: 'number', value: 120000, scope: 'currency', currency: 'USD/year', source: 'manual' }),
+    '[120000,"currency","USD/year","manual"]',
+  );
+  assert.equal(
+    localFingerprint({ kind: 'number', value: 120000, scope: 'currency', currency: null, source: 'manual' }),
+    '[120000,"never",null,"manual"]',
+  );
+  assert.equal(
+    localFingerprint({ kind: 'text', value: 'note', scope: 'never', source: 'manual' }),
+    '["note","never",null,"manual"]',
+  );
+
+  for (const unlinked of [
+    null,
+    undefined,
+    {},
+    { remote: null },
+    { remote: {} },
+    { remote: { id: 123, base: 'x' } },
+    { remote: { id: '', base: 'x' } },
+  ]) {
+    assert.equal(isLinked(unlinked), false);
+    assert.equal(isDirty(unlinked), true);
+    assert.equal(isStandardDirty(unlinked), true);
+  }
+
+  const cleanAnswer = {
+    kind: 'text',
+    value: '2 weeks',
+    scope: 'global',
+    source: 'manual',
+    remote: { id: 'r1', base: '["2 weeks","global",null,"manual"]' },
+  };
+  assert.equal(isLinked(cleanAnswer), true);
+  assert.equal(isDirty(cleanAnswer), false);
+  assert.equal(isDirty({ ...cleanAnswer, value: '1 month' }), true);
+  assert.equal(isDirty({ ...cleanAnswer, remote: { id: 'r1', base: 'mismatch' } }), true);
+
+  assert.deepEqual(standardRemoteValue({ topic: 'salary', value: ' 125000 ' }), { ok: true, kind: 'number', value: 125000 });
+  assert.deepEqual(standardRemoteValue({ topic: 'salary', value: 125000 }), { ok: true, kind: 'number', value: 125000 });
+  assert.equal(standardRemoteValue({ topic: 'salary', value: '100k - 120k' }).ok, false);
+  assert.equal(standardRemoteValue({ topic: 'unknown-topic', value: 'x' }).ok, false);
+
+  assert.equal(
+    standardFingerprint({ topic: 'salary', value: ' 125000 ', currency: 'USD/year' }),
+    '[125000,"currency","USD/year","manual"]',
+  );
+  assert.equal(standardFingerprint({ topic: 'salary', value: '100k - 120k', currency: 'USD/year' }), null);
+  assert.equal(standardFingerprint({ topic: 'unknown-topic', value: 'x' }), null);
+
+  assert.equal(
+    standardFingerprint({ topic: 'work-authorisation', value: ' Yes\n', country: 'US' }),
+    '["Yes","region","united states","manual"]',
+  );
+  assert.equal(
+    standardFingerprint({ topic: 'work-authorisation', value: 'Yes', country: 'US', remote: { id: 'std-1', scopeKey: 'us' } }),
+    '["Yes","region","us","manual"]',
+  );
+
+  const cleanStandard = {
+    topic: 'work-authorisation',
+    value: 'Yes',
+    country: 'US',
+    remote: {
+      id: 'std-1',
+      scopeKey: 'us',
+      base: '["Yes","region","us","manual"]',
+    },
+  };
+  assert.equal(isLinked(cleanStandard), true);
+  assert.equal(isStandardDirty(cleanStandard), false);
+  assert.equal(isStandardDirty({ ...cleanStandard, value: 'No' }), true);
+  assert.equal(isStandardDirty({ ...cleanStandard, remote: { ...cleanStandard.remote, base: 'mismatch' } }), true);
 });
