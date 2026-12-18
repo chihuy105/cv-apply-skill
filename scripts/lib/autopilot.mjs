@@ -13,6 +13,7 @@ import {
 } from './apply-limits.mjs';
 import { UNATTENDED_MATCH_PERCENT, currentCvDecision, decideCvForJob, recomputeCvDecision, resolveCvDecision } from './cv-match.mjs';
 import { readDescriptionText } from './descriptions.mjs';
+import { CASE_REFUSED, classifyLinkedInIssue } from './linkedin-guard.mjs';
 import { evaluateFirmLimits } from './firm-limits.mjs';
 import { readLocalCv } from './local-cv.mjs';
 import { readGeneratedPdf } from './pdf.mjs';
@@ -572,7 +573,26 @@ export function preflightAutopilot({ status, standard, network = null, profiles 
     }
   }
   if (network && network.linkedin && network.linkedin.reachable === false) {
-    warnings.push(entry('linkedin-network', `This computer's direct connection check to ${LINKEDIN_HOST} failed (${network.linkedin.reason ?? 'no reason given'}).`, "cv-apply's own browser may still open LinkedIn; a discovery run shows whether it does. If it cannot, LinkedIn Easy Apply jobs fail until it can, while Greenhouse and Lever jobs are unaffected."));
+    const issue = network.linkedin.classification ?? classifyLinkedInIssue({ reachable: false, reason: network.linkedin.reason });
+    if (network.linkedin.skippedBecauseRest === true) {
+      warnings.push(
+        entry(
+          'linkedin-network',
+          network.linkedin.reason || `LinkedIn is resting until ${network.linkedin.until ?? 'later'}.`,
+          'Greenhouse and Lever jobs are unaffected and cv-apply can carry on with your other job sources.',
+        ),
+      );
+    } else if (issue?.case === CASE_REFUSED) {
+      warnings.push(entry('linkedin-network', issue.reason, `${issue.next} Greenhouse and Lever jobs are unaffected.`));
+    } else {
+      warnings.push(
+        entry(
+          'linkedin-network',
+          `Your current network is not letting ${LINKEDIN_HOST} through (${network.linkedin.reason ?? 'no reason given'}), rather than LinkedIn blocking your account.`,
+          'Try switching to mobile data or another Wi-Fi network. Meanwhile, Greenhouse and Lever jobs are unaffected and cv-apply can carry on with your other job sources.',
+        ),
+      );
+    }
   }
 
   if (beforeConsent) {
@@ -635,7 +655,13 @@ export function checkReachable(host, { timeoutMs = 8000, port = 443, connect = t
       try {
         if (socket) socket.destroy();
       } catch {}
-      resolve({ host, reachable, ms: Date.now() - started, reason });
+      resolve({
+        host,
+        reachable,
+        ms: Date.now() - started,
+        reason,
+        classification: reachable ? null : classifyLinkedInIssue({ reachable: false, reason }),
+      });
     };
     timer = setTimeout(() => finish(false, `timed out after ${Number((timeoutMs / 1000).toFixed(2))}s`), timeoutMs);
     try {

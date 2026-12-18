@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { DETAIL_BUDGET_MS, DETAIL_FAILURE_REASONS, DETAIL_MIN_DELAY_MS, DETAIL_READ_SCRIPT, DETAIL_SETTLE_MS, detailCandidates, externalApplyUrl, parseJobPage, pickDetailJobs, readLinkedInDetails } from '../scripts/lib/linkedin-detail.mjs';
+import { DETAIL_BUDGET_MS, DETAIL_FAILURE_REASONS, DETAIL_MIN_DELAY_MS, DETAIL_READ_SCRIPT, DETAIL_SETTLE_MS, classifyLinkedInDetailRun, detailCandidates, externalApplyUrl, parseJobPage, pickDetailJobs, readLinkedInDetails } from '../scripts/lib/linkedin-detail.mjs';
 import { finishRun, newRunSummary } from '../scripts/lib/discover.mjs';
 import { LINKEDIN_DETAIL_DEFAULT, LINKEDIN_DETAIL_MAX, LINKEDIN_DETAIL_SPARE, linkedinDetailLimit, linkedinDetailToday, normalizeCompanyName, setLinkedinDetail, upsertProfile } from '../scripts/lib/settings.mjs';
 import { UserError, initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
@@ -212,6 +212,35 @@ test('pickDetailJobs skips a job whose known work type no matching profile accep
   assert.equal(picked.deferred, 0);
   const anyType = pickDetailJobs(candidates, { profiles: [{ id: 'mobile', search: { keywords: ['Flutter'] } }], limit: 10 });
   assert.ok(anyType.jobs.some((job) => job.sourceId === '4200000001'));
+});
+
+test('pickDetailJobs and classifyLinkedInDetailRun respect firmLimits.workType: false vs true vs omitted', () => {
+  const candidates = [
+    candidate('4200000011', { workType: 'onsite' }),
+    candidate('4200000012', { workType: 'hybrid' }),
+    candidate('4200000013', { workType: 'remote' }),
+    candidate('4200000014', { workType: null }),
+  ];
+  const liveJobs = Object.fromEntries(
+    candidates.map((item) => [item.id, { ...item, source: 'linkedin', status: 'new', lastSeenAt: '2026-12-01T00:00:00.000Z' }]),
+  );
+  const distinct = candidates.map((item) => ({ ...item, mergeOutcome: 'new', repostOf: null }));
+
+  const softProfile = [{ id: 'mobile', search: { keywords: ['Flutter'], workTypes: ['remote'], firmLimits: { workType: false } } }];
+  const pickedSoft = pickDetailJobs(candidates, { profiles: softProfile, limit: 10 });
+  assert.deepEqual(pickedSoft.jobs.map((j) => j.sourceId).sort(), ['4200000011', '4200000012', '4200000013', '4200000014']);
+  const classifiedSoft = classifyLinkedInDetailRun({ sightings: 4, distinct, liveJobs, profiles: softProfile, limit: 10, perRun: 10 });
+  assert.equal(classifiedSoft.counts.excludedByReason.workType, 0);
+  assert.equal(classifiedSoft.counts.eligible, 4);
+
+  for (const firmLimits of [{ workType: true }, undefined]) {
+    const strictProfile = [{ id: 'mobile', search: { keywords: ['Flutter'], workTypes: ['remote'], ...(firmLimits ? { firmLimits } : {}) } }];
+    const pickedStrict = pickDetailJobs(candidates, { profiles: strictProfile, limit: 10 });
+    assert.deepEqual(pickedStrict.jobs.map((j) => j.sourceId).sort(), ['4200000013', '4200000014']);
+    const classifiedStrict = classifyLinkedInDetailRun({ sightings: 4, distinct, liveJobs, profiles: strictProfile, limit: 10, perRun: 10 });
+    assert.equal(classifiedStrict.counts.excludedByReason.workType, 2);
+    assert.equal(classifiedStrict.counts.eligible, 2);
+  }
 });
 
 test('detailCandidates carries the job work type, null when unknown', () => {
