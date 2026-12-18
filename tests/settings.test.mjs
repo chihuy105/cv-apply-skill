@@ -570,8 +570,8 @@ test('board settings validate, normalize, and remove listed boards', () => {
   assert.throws(() => addBoard(config, { source: 'greenhouse', board: 'acme', company: 'Acme', region: 'eu' }), /--region applies only to Lever/);
   assert.throws(() => addBoard(config, { source: 'lever', board: 'acme', company: 'Acme', region: 'apac' }), /--region must be one of: us, eu/);
   assert.throws(() => addBoard(config, { source: 'greenhouse', board: 'bad/name', company: 'Acme' }), /board name/);
-  const many = { boards: Array.from({ length: 30 }, (_, index) => ({ source: 'greenhouse', board: `board${index}`, company: 'Company' })) };
-  assert.throws(() => addBoard(many, { source: 'greenhouse', board: 'extra', company: 'Extra' }), /at most 30/);
+  const many = { boards: Array.from({ length: 50 }, (_, index) => ({ source: 'greenhouse', board: `board${index}`, company: 'Company' })) };
+  assert.throws(() => addBoard(many, { source: 'greenhouse', board: 'extra', company: 'Extra' }), /at most 50/);
   assert.deepEqual(removeBoard(config, 'greenhouse', 'EXAMPLECORP').boards, []);
   assert.throws(() => removeBoard(config, 'greenhouse', 'missing'), /No greenhouse job board/);
   const status = buildStatus({ home: '/tmp/cv-apply-home', config, profiles: defaultDocument('profiles'), agentBrowserVersion: null, browserProfileExists: false, fileExists: () => false });

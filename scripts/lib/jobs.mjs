@@ -358,6 +358,30 @@ function aggregateWorkTypes(found, blocked) {
   return resolved;
 }
 
+function reconcileBoardMetadata(existing, card) {
+  if (typeof card.directApply === 'boolean' && existing.source === card.source) {
+    existing.directApply = card.directApply;
+  }
+  if (card.countryRule === 'confirmed') {
+    existing.countryRule = 'confirmed';
+    existing.countryRuleTarget = card.countryRuleTarget ?? existing.countryRuleTarget ?? 'VN';
+    if (card.countryRuleConfirmedBy) existing.countryRuleConfirmedBy = card.countryRuleConfirmedBy;
+    else delete existing.countryRuleConfirmedBy;
+  } else if (card.countryRule === 'unconfirmed') {
+    if (
+      existing.countryRule === 'confirmed'
+      && existing.countryRuleConfirmedBy === 'description'
+      && typeof existing.descriptionFile === 'string'
+      && existing.descriptionFile !== ''
+    ) {
+      return;
+    }
+    existing.countryRule = 'unconfirmed';
+    existing.countryRuleTarget = card.countryRuleTarget ?? existing.countryRuleTarget ?? 'VN';
+    delete existing.countryRuleConfirmedBy;
+  }
+}
+
 export function mergeJobs(doc, found, { now, blocklist = [], appliedIds = [] }) {
   const blocked = new Set(blocklist.map(normalizeCompanyName));
   const index = createDuplicateIndex(doc.jobs, { appliedIds });
@@ -397,6 +421,7 @@ export function mergeJobs(doc, found, { now, blocklist = [], appliedIds = [] }) 
           if ((existing[field] === null || existing[field] === undefined) && card[field] !== null && card[field] !== undefined) existing[field] = card[field];
         }
         upgradeDestination(existing, card, { isPrimary: true });
+        reconcileBoardMetadata(existing, card);
         if (!existing.normalizedTitle && existing.title) existing.normalizedTitle = normalizeTitle(existing.title);
         if (!existing.normalizedCompany && existing.company) existing.normalizedCompany = normalizeCompanyName(existing.company);
       }
@@ -445,6 +470,12 @@ export function mergeJobs(doc, found, { now, blocklist = [], appliedIds = [] }) 
     if (obs.origin === 'manual' && (obs.conflict || obs.workType !== null)) job.workTypeOrigin = 'manual';
     if (card.origin === 'manual') job.origin = 'manual';
     if (card.board !== undefined) job.board = card.board;
+    if (typeof card.directApply === 'boolean') job.directApply = card.directApply;
+    if (card.countryRule === 'confirmed' || card.countryRule === 'unconfirmed') {
+      job.countryRule = card.countryRule;
+      if (card.countryRuleTarget) job.countryRuleTarget = card.countryRuleTarget;
+      if (card.countryRuleConfirmedBy) job.countryRuleConfirmedBy = card.countryRuleConfirmedBy;
+    }
     reconciledKeys.add(key);
     doc.jobs[key] = job;
     index.add(job);
@@ -453,7 +484,16 @@ export function mergeJobs(doc, found, { now, blocklist = [], appliedIds = [] }) 
   }
   const newJobs = newIds.map((id) => {
     const job = doc.jobs[id];
-    return { id, title: job.title, company: job.company, location: job.location, url: job.url, profileIds: [...job.profileIds] };
+    return {
+      id,
+      title: job.title,
+      company: job.company,
+      location: job.location,
+      url: job.url,
+      profileIds: [...job.profileIds],
+      ...(typeof job.directApply === 'boolean' ? { directApply: job.directApply } : {}),
+      ...(job.countryRule ? { countryRule: job.countryRule } : {}),
+    };
   });
   return { outcomes, newJobs };
 }
@@ -497,8 +537,12 @@ function sourceLine(entry) {
 function boardLine(board) {
   const name = `${SOURCES[board.source] ? SOURCES[board.source].label : board.source} ${board.board} (${board.company})`;
   switch (board.status) {
-    case 'ok':
-      return `- ${name}: ${board.jobs} jobs on the board, ${board.matched} matched a search profile keyword${board.complete ? '.' : `; not read completely. Reason: ${board.reason}`}`;
+    case 'ok': {
+      const filterNote = board.locationFilter
+        ? ` (${board.locationFilter} filter${Number.isInteger(board.locationFiltered) && board.locationFiltered > 0 ? `, ${board.locationFiltered} outside location filter` : ''})`
+        : '';
+      return `- ${name}: ${board.jobs} jobs on the board, ${board.matched} matched a search profile keyword${filterNote}${board.complete ? '.' : `; not read completely. Reason: ${board.reason}`}`;
+    }
     case 'skipped':
       return `- ${name}: not read. Reason: ${board.reason}`;
     default:

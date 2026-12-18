@@ -7,6 +7,7 @@ import { FILES, UserError, assertNoApplyLock, browserSessions, initHome, readApp
 import {
   BROWSER_PATHS,
   addBoard,
+  addBoardPreset,
   addToBlocklist,
   applicantOf,
   buildStatus,
@@ -20,6 +21,7 @@ import {
   enableSource,
   enableUnattended,
   enableUnattendedAiAnswers,
+  listBoardPresetsStatus,
   listBoards,
   listSources,
   markSignedIn,
@@ -27,6 +29,7 @@ import {
   recordConnector,
   removeFromBlocklist,
   removeBoard,
+  removeBoardPreset,
   removeProfile,
   setApplicant,
   setDailyCap,
@@ -163,9 +166,12 @@ const USAGE = `Usage: cv-apply <command>
   blocklist add <company>...
   blocklist remove <company>...
   blocklist list
-  board add <source> <board> --company <name> [--region us|eu]
+  board add <source> <board> --company <name> [--region us|eu] [--location-filter vietnam|apac-remote|all]
   board remove <source> <board>
   board list
+  board presets
+  board add-preset <vietnam-it|apac-remote-it>...
+  board remove-preset <vietnam-it|apac-remote-it>...
   source on <itviec|topdev>
   source off <itviec|topdev>
   source check itviec [--done]
@@ -346,6 +352,7 @@ async function run(argv) {
       browser: { type: 'string' },
       company: { type: 'string' },
       region: { type: 'string' },
+      'location-filter': { type: 'string' },
       status: { type: 'string', multiple: true },
       limit: { type: 'string' },
       'remote-id': { type: 'string' },
@@ -905,8 +912,20 @@ async function run(argv) {
         print(listBoards(readDocument(home, 'config')));
         return 0;
       }
+      if (sub === 'presets' && rest.length === 0) {
+        print(listBoardPresetsStatus(readDocument(home, 'config')));
+        return 0;
+      }
       if (sub === 'add' && rest.length === 2) {
-        print(updateDocument(home, 'config', (config) => addBoard(config, { source: rest[0], board: rest[1], company: values.company, region: values.region })));
+        print(updateDocument(home, 'config', (config) => addBoard(config, { source: rest[0], board: rest[1], company: values.company, region: values.region, locationFilter: values['location-filter'] })));
+        return 0;
+      }
+      if (sub === 'add-preset' && rest.length >= 1) {
+        print(updateDocument(home, 'config', (config) => addBoardPreset(config, rest)));
+        return 0;
+      }
+      if (sub === 'remove-preset' && rest.length >= 1) {
+        print(updateDocument(home, 'config', (config) => removeBoardPreset(config, rest)));
         return 0;
       }
       if (sub === 'remove' && rest.length === 2) {
