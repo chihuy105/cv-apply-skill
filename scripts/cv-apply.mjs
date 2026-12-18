@@ -90,7 +90,7 @@ const USAGE = `Usage: cv-apply <command>
   apply prepare <jobId> [--route <id|source>] [--allow-same-company] [--unattended]  (builds and checks the apply plan; sends nothing)
   apply ready  (read-only: every shortlisted job's blockers and open questions, and applications not on CVBuilderKit yet)
   apply browser-start <jobId> [--route chrome|devtools|other] / apply browser-abort <jobId>  (marks an application you submit in another browser; no other application starts until it is recorded or dropped)
-  apply fill <jobId>            (fills the job's Greenhouse, Lever or Ashby form in its own window and stops for review with a send token; sends nothing)
+  apply fill <jobId> [--approve-plan <planSha256>]  (fills the job's Greenhouse, Lever, Ashby or LinkedIn Easy Apply form and stops for review with a send token; sends nothing; continuing a partial LinkedIn read requires --approve-plan)
   apply review <jobId>          (reads the open form window again; sends nothing)
   apply send <jobId> --token <token>  (sends the reviewed Greenhouse, Lever or Ashby form once; only after the user typed send, or for an unattended Greenhouse or Lever plan with the passed auto review as JSON on stdin)
   apply result <jobId>          (reads the form window again after apply send; never clicks)
@@ -305,6 +305,7 @@ async function run(argv) {
       confirmed: { type: 'boolean' },
       'allow-same-company': { type: 'boolean' },
       route: { type: 'string' },
+      'approve-plan': { type: 'string' },
       unattended: { type: 'boolean' },
       token: { type: 'string' },
       bind: { type: 'boolean' },
@@ -320,6 +321,9 @@ async function run(argv) {
   if (!command || values.help) {
     process.stdout.write(`${USAGE}\n`);
     return 0;
+  }
+  if (values['approve-plan'] !== undefined && !(command === 'apply' && sub === 'fill' && rest.length === 1)) {
+    throw new UserError('--approve-plan applies only to apply fill <jobId>.');
   }
   const home = resolveHome();
   const formBrowserFactory = (options) => createFormBrowser({ bin: process.env.CV_APPLY_AGENT_BROWSER || 'agent-browser', ...options });
@@ -505,7 +509,12 @@ async function run(argv) {
         return 0;
       }
       if (sub === 'fill' && rest.length === 1) {
-        const result = await fillApply(home, rest[0], { browserFactory: formBrowserFactory, linkedinBrowserFactory });
+        const approvePlan = values['approve-plan'];
+        const result = await fillApply(home, rest[0], {
+          browserFactory: formBrowserFactory,
+          linkedinBrowserFactory,
+          ...(approvePlan !== undefined ? { approvePlan } : {}),
+        });
         print(result);
         return result.outcome === 'review' ? 0 : 3;
       }

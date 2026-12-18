@@ -206,21 +206,84 @@ function resolveJobAndFormId(home, requestedId, { routeId = null, route = null, 
   return { job, jobs, canonicalId, formId, verifiedIds };
 }
 
-export function saveForm(home, jobId, form) {
+function writeFormUnlocked(home, id, form) {
+  const dir = join(home, FORMS_DIR);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const path = formPath(home, id);
+  const tmp = `${path}.tmp-${process.pid}`;
+  writeFileSync(tmp, `${JSON.stringify({ schemaVersion: SCHEMA_VERSION, jobId: id, ...form }, null, 2)}\n`, { mode: 0o600 });
+  renameSync(tmp, path);
+  const files = readdirSync(dir)
+    .filter((name) => name.endsWith('.json'))
+    .map((name) => ({ path: join(dir, name), mtimeMs: statSync(join(dir, name)).mtimeMs }))
+    .sort((a, b) => a.mtimeMs - b.mtimeMs);
+  for (const file of files.slice(0, Math.max(0, files.length - MAX_FORMS))) rmSync(file.path, { force: true });
+}
+
+export function saveForm(home, jobId, form, { lock = true } = {}) {
   const id = requireJobId(jobId);
-  withLock(home, () => {
-    const dir = join(home, FORMS_DIR);
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const path = formPath(home, id);
-    const tmp = `${path}.tmp-${process.pid}`;
-    writeFileSync(tmp, `${JSON.stringify({ schemaVersion: SCHEMA_VERSION, jobId: id, ...form }, null, 2)}\n`, { mode: 0o600 });
-    renameSync(tmp, path);
-    const files = readdirSync(dir)
-      .filter((name) => name.endsWith('.json'))
-      .map((name) => ({ path: join(dir, name), mtimeMs: statSync(join(dir, name)).mtimeMs }))
-      .sort((a, b) => a.mtimeMs - b.mtimeMs);
-    for (const file of files.slice(0, Math.max(0, files.length - MAX_FORMS))) rmSync(file.path, { force: true });
-  });
+  if (!lock) {
+    writeFormUnlocked(home, id, form);
+    return;
+  }
+  withLock(home, () => writeFormUnlocked(home, id, form));
+}
+
+export function linkedInFormProgress(form) {
+  if (!form || form.source !== 'linkedin') return null;
+  const raw = form.progress;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      state: 'partial',
+      complete: false,
+      legacy: true,
+      needs: 'continue',
+      step: null,
+      unsavable: false,
+      updatedAt: typeof form.fetchedAt === 'string' ? form.fetchedAt : null,
+      completedAt: null,
+    };
+  }
+  const isComplete = raw.state === 'complete' && raw.complete === true && raw.unsavable !== true;
+  const state = isComplete ? 'complete' : 'partial';
+  const needs = state === 'complete'
+    ? null
+    : (['needs-cv', 'needs-answer', 'continue'].includes(raw.needs) ? raw.needs : 'continue');
+  const step = raw.step && typeof raw.step === 'object' && !Array.isArray(raw.step) &&
+    Number.isInteger(raw.step.current) && Number.isInteger(raw.step.total) &&
+    raw.step.current >= 1 && raw.step.total >= 1
+    ? { current: raw.step.current, total: raw.step.total }
+    : null;
+  return {
+    state,
+    complete: state === 'complete',
+    legacy: false,
+    needs,
+    step,
+    unsavable: raw.unsavable === true,
+    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : (typeof form.fetchedAt === 'string' ? form.fetchedAt : null),
+    completedAt: state === 'complete' && typeof raw.completedAt === 'string' ? raw.completedAt : null,
+  };
+}
+
+function linkedInFormNext({ jobId, routeJobId, progress, counts }) {
+  const flag = routeJobId && routeJobId !== jobId ? ` --route ${routeJobId}` : '';
+  if (progress.state === 'complete') {
+    if (counts.requiredToAsk > 0 || counts.toAsk > 0) {
+      return `Answer the open questions (question answer${flag}), then run apply prepare ${jobId}${flag} and apply fill ${jobId}.`;
+    }
+    return `All observed LinkedIn Easy Apply questions are recorded; run apply prepare ${jobId}${flag} before filling.`;
+  }
+  if (counts.requiredToAsk > 0) {
+    return `Answer the open questions (question answer${flag}), then run apply prepare ${jobId}${flag} and only with the user's approval run apply fill ${jobId} --approve-plan <planSha256> to continue reading.`;
+  }
+  if (progress.needs === 'needs-cv') {
+    return `LinkedIn stopped before the end because it needs the CV uploaded or selected; run apply prepare ${jobId}${flag}, show the plan to the user, and only with their approval run apply fill ${jobId} --approve-plan <planSha256> to continue reading.`;
+  }
+  if (progress.legacy) {
+    return `This saved LinkedIn Easy Apply form has no completion record; run apply prepare ${jobId}${flag}, show the plan to the user, and only with their approval run apply fill ${jobId} --approve-plan <planSha256> to verify the whole dialog.`;
+  }
+  return `This LinkedIn Easy Apply form is only partially read; run apply prepare ${jobId}${flag}, show the plan to the user, and only with their approval run apply fill ${jobId} --approve-plan <planSha256> to continue reading.`;
 }
 
 export function loadForm(home, jobId, { missingJobId = null } = {}) {
@@ -616,6 +679,17 @@ export function resolveForm(home, jobId, { routeId = null, route = null, config 
   const applicant = applicantOf(cfg ?? readDocument(home, 'config'));
   const questions = form.fields.map((field) => resolveField({ bank, field, job: { ...(job ?? { location: null }), id: canonicalId }, jobs, standard, applicant, verifiedIds }));
   const toAsk = questions.filter((question) => question.answer.state === 'ask');
+  const counts = {
+    questions: questions.length,
+    required: questions.filter((question) => question.required).length,
+    saved: questions.length - toAsk.length,
+    standard: questions.filter((question) => question.answer.state === 'saved' && question.answer.standard).length,
+    toAsk: toAsk.length,
+    requiredToAsk: toAsk.filter((question) => question.required).length,
+    draftable: toAsk.filter((question) => question.draftable).length,
+    onScreenOnly: form.onScreenOnly.length,
+  };
+  const progress = form.source === 'linkedin' ? linkedInFormProgress(form) : null;
   return {
     jobId: canonicalId,
     ...(formId !== canonicalId ? { routeJobId: formId } : {}),
@@ -626,19 +700,11 @@ export function resolveForm(home, jobId, { routeId = null, route = null, config 
     readFrom: form.readFrom ?? null,
     fetchedAt: form.fetchedAt ?? null,
     page: form.page ?? null,
+    ...(progress ? { progress, next: linkedInFormNext({ jobId: canonicalId, routeJobId: formId, progress, counts }) } : {}),
     questions,
     standard: form.standard,
     onScreenOnly: form.onScreenOnly,
-    counts: {
-      questions: questions.length,
-      required: questions.filter((question) => question.required).length,
-      saved: questions.length - toAsk.length,
-      standard: questions.filter((question) => question.answer.state === 'saved' && question.answer.standard).length,
-      toAsk: toAsk.length,
-      requiredToAsk: toAsk.filter((question) => question.required).length,
-      draftable: toAsk.filter((question) => question.draftable).length,
-      onScreenOnly: form.onScreenOnly.length,
-    },
+    counts,
     note: 'Questions that appear only after an earlier answer, and everything under onScreenOnly, are known only on screen.',
   };
 }

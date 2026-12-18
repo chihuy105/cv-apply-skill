@@ -12,7 +12,7 @@ import { FORM_PROFILE_DIR, FORM_UPLOAD_DIR } from '../scripts/lib/form-browser.m
 import { FormStop, validateSnapshot } from '../scripts/lib/form-page.mjs';
 import { parseAshbyForm, parseGreenhouseForm, parseLeverForm } from '../scripts/lib/forms.mjs';
 import { LINKEDIN_NO_RESULT, LINKEDIN_NO_REVIEW, parseLinkedInRead } from '../scripts/lib/linkedin-apply.mjs';
-import { answerQuestion, forgetQuestion, loadForm, saveForm } from '../scripts/lib/questions.mjs';
+import { answerQuestion, forgetQuestion, loadForm, resolveForm, saveForm } from '../scripts/lib/questions.mjs';
 import { clearReviewShots } from '../scripts/lib/review-shots.mjs';
 import { disableApply, disableUnattended, enableApply, enableUnattended, setApplicant, upsertProfile } from '../scripts/lib/settings.mjs';
 import { UserError, acquireApplyLock, browserSessions, initHome, readApplyLock, readDocument, readOptionalDocument, updateDocument } from '../scripts/lib/store.mjs';
@@ -2910,11 +2910,12 @@ function createFakeLinkedInHarness(hooks = {}) {
     ['_r_11_', [hooks.emailOnScreen ?? 'alex@example.com']],
     ['_r_13_', [hooks.countryOnScreen ?? 'Vietnam (+84)']],
   ]);
-  const order = ['contact', 'resume', 'questions', 'review'];
+  const order = hooks.order ?? ['contact', 'resume', 'questions', 'review'];
 
   function buildDialogHtml(pdfName) {
     if (step === 'job-page' || step === 'discard' || step === 'sent' || step === 'limit') return null;
-    let html = linkedinStates[step];
+    if (hooks.closedAtStep && hooks.closedAtStep === step) return null;
+    let html = (hooks.states && hooks.states[step]) ?? linkedinStates[step];
     if (step === 'resume' && uploaded && pdfName) {
       const slot = '<div id="easyApplyUploadedResumeRef" componentkey="easyApplyUploadedResumeRef"></div>';
       const row = `<div id="easyApplyUploadedResumeRef" componentkey="easyApplyUploadedResumeRef"><div data-display-contents="true"><div><div><div role="button" tabindex="0"><p>PDF</p><p><span>${pdfName}</span></p><p>12/12/2026</p></div></div><div><div aria-label="${pdfName}"><input id="_r_uploaded_" aria-label="${pdfName}" tabindex="0" type="radio" checked="" name="radio-group-_r_16_"><label for="_r_uploaded_"></label></div></div></div></div></div>`;
@@ -2930,6 +2931,9 @@ function createFakeLinkedInHarness(hooks = {}) {
     }
     if (step === 'review' && state.extraReviewText) {
       html = html.replace('<h3>Review your application</h3>', `<h3>Review your application</h3><p>${state.extraReviewText}</p>`);
+    }
+    if (typeof hooks.transformHtml === 'function') {
+      html = hooks.transformHtml({ step, html, uploaded, inputValues, checkedState, selectedState, state });
     }
     return html;
   }
@@ -2958,6 +2962,7 @@ function createFakeLinkedInHarness(hooks = {}) {
       },
       read() {
         log.push({ op: 'read', step });
+        hooks.onRead?.({ step, uploaded, inputValues, checkedState, selectedState, setStep: (next) => { step = next; } });
         const showLoading = step === 'contact' && loadingRemaining > 0;
         if (showLoading) loadingRemaining -= 1;
         const dialogHtml = showLoading ? null : buildDialogHtml(pdf?.name ?? null);
@@ -2968,12 +2973,15 @@ function createFakeLinkedInHarness(hooks = {}) {
         if (step === 'sent') {
           otherHtmls.push('<dialog open><h2>Application sent</h2><p>Your application was sent to Example Labs!</p><button type="button">Done</button></dialog>');
         }
-        if (hooks.otherDialogs) otherHtmls.push(...hooks.otherDialogs);
+        if (hooks.otherDialogs) otherHtmls.push(...(typeof hooks.otherDialogs === 'function' ? hooks.otherDialogs({ step, uploaded }) : hooks.otherDialogs));
         const taggedOthers = otherHtmls.map((h) => tagLinkedInRefs(h));
         const allRefs = [...taggedDialog.refs, ...taggedOthers.flatMap((o) => o.refs)];
         currentRefs = allRefs;
         const readState = allRefs.map((r) => {
           const type = (r.attrs.type ?? (r.tag === 'input' ? 'text' : r.tag)).toLowerCase();
+          const disabled = typeof hooks.isDisabled === 'function'
+            ? Boolean(hooks.isDisabled({ step, ref: r.ref, entry: r, uploaded, inputValues, checkedState, selectedState }))
+            : false;
           return {
             ref: r.ref,
             tag: r.tag,
@@ -2982,13 +2990,13 @@ function createFakeLinkedInHarness(hooks = {}) {
             value: inputValues.has(r.id) ? inputValues.get(r.id) : (r.tag === 'button' || r.tag === 'a' || type === 'file' ? '' : (r.attrs.value ?? '')),
             checked: checkedState.has(r.id) ? checkedState.get(r.id) : 'checked' in r.attrs,
             selected: selectedState.has(r.id) ? selectedState.get(r.id) : [],
-            disabled: false,
+            disabled,
             visible: true,
           };
         });
         const alerts = step === 'limit'
           ? ["You've reached the Easy Apply application limit for today"]
-          : (hooks.alerts ? hooks.alerts({ step }) : []);
+          : (hooks.alerts ? hooks.alerts({ step, uploaded }) : []);
         const raw = {
           url: page.url,
           title: 'Senior Engineer | LinkedIn',
@@ -3007,11 +3015,21 @@ function createFakeLinkedInHarness(hooks = {}) {
       press(ref, action, expected = '') {
         const refEntry = currentRefs.find((r) => r.ref === ref);
         const text = refEntry?.innerText || refEntry?.attrs?.['aria-label'] || expected || action;
-        log.push({ op: 'press', ref, action, expected, text });
+        log.push({ op: 'press', ref, action, expected, text, step });
         if (action === 'open') {
-          step = 'contact';
+          step = order[0] ?? 'contact';
           loadingRemaining = hooks.loadingReads ?? 0;
         } else if (action === 'advance') {
+          if (typeof hooks.canAdvance === 'function' && !hooks.canAdvance({ step, uploaded, inputValues, checkedState, selectedState })) {
+            return;
+          }
+          if (typeof hooks.onAdvance === 'function') {
+            const next = hooks.onAdvance({ step, uploaded, inputValues, checkedState, selectedState });
+            if (next) {
+              step = next;
+              return;
+            }
+          }
           const idx = order.indexOf(step);
           if (idx >= 0 && idx < order.length - 1) step = order[idx + 1];
         } else if (action === 'upload-button') {
@@ -3137,6 +3155,8 @@ test('LinkedIn read walk collects questions without uploading or filling, then s
   const savedForm = loadForm(home, jobId);
   assert.equal(savedForm.source, 'linkedin');
   assert.equal(savedForm.fields.length, 3);
+  assert.equal(savedForm.progress?.state, 'complete');
+  assert.equal(savedForm.progress?.complete, true);
 
   for (const [fieldKey, value] of [
     ['li-32963561428', 'Yes'],
@@ -3434,6 +3454,7 @@ test('LinkedIn walk stops on contact mismatch, upload failure, unplanned questio
     const resExtra = fillApply(home, jobId, { linkedinBrowserFactory: hExtra.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
     assert.equal(resExtra.kind, 'unplanned');
     assert.equal(loadForm(home, jobId).fields.some((f) => f.fieldKey === 'li-999888777'), true);
+    assert.equal(loadForm(home, jobId).progress?.state, 'partial');
     assert.equal(existsSync(cookieFile), true);
   }
 
@@ -3969,4 +3990,314 @@ test('sendApply refuses and persists recomputed cvDecision when profile tags cha
   const updated = readDocument(home, 'jobs').jobs[jobId].cvDecision;
   assert.equal(updated.action, 'needs-variant-confirm');
   assert.equal(updated.overlapPercent, 0);
+});
+
+test('LinkedIn disabled Next and enabled stall on mandatory CV with no questions save partial progress, require approval, and never token until fresh complete plan', (t) => {
+  for (const mode of ['disabled', 'enabled-stall']) {
+    const { home, jobId } = setupLinkedIn(t);
+    const plan1 = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(plan1.ready, true);
+    assert.equal(plan1.form.known, false);
+    assert.equal(plan1.form.progress, 'unread');
+
+    const hookArgs = {
+      order: ['contact', 'resume', 'review'],
+      isDisabled: ({ step, entry, uploaded }) => mode === 'disabled' && step === 'resume' && !uploaded && entry.tag === 'button' && entry.innerText === 'Next',
+      canAdvance: ({ step, uploaded }) => !(step === 'resume' && !uploaded),
+    };
+
+    const hRead = createFakeLinkedInHarness(hookArgs);
+    const res1 = fillApply(home, jobId, { linkedinBrowserFactory: hRead.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res1.outcome, 'stopped');
+    assert.equal(res1.kind, 'read');
+    assert.equal(res1.needs, 'needs-cv');
+    assert.equal(res1.progress, 'partial');
+    assert.deepEqual(res1.questions, []);
+    assert.match(res1.reason, /CV|resume/i);
+    assert.match(res1.next, /--approve-plan/);
+    assert.equal(hRead.log.some((e) => ['upload', 'fill', 'check', 'select', 'uncheck', 'submit'].includes(e.op)), false);
+    if (mode === 'disabled') {
+      assert.equal(hRead.log.some((e) => e.op === 'press' && e.action === 'advance' && e.step === 'resume'), false);
+    }
+    assert.equal(hRead.log.some((e) => e.op === 'discardAndClose'), true);
+    assert.equal(readApplyLock(home, NOW), null);
+
+    const partialForm = loadForm(home, jobId);
+    assert.equal(partialForm.fields.length, 0);
+    assert.equal(partialForm.progress.state, 'partial');
+    assert.equal(partialForm.progress.complete, false);
+    assert.equal(partialForm.progress.needs, 'needs-cv');
+    assert.deepEqual(partialForm.progress.step, { current: 2, total: 4 });
+
+    const resolved = resolveForm(home, jobId);
+    assert.equal(resolved.progress.state, 'partial');
+    assert.equal(resolved.progress.needs, 'needs-cv');
+
+    const partialPlan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(partialPlan.ready, true);
+    assert.equal(partialPlan.form.known, false);
+    assert.equal(partialPlan.form.progress, 'partial');
+
+    let browserCalled = false;
+    const guardFactory = () => {
+      browserCalled = true;
+      throw new Error('browser should not be called');
+    };
+    assert.throws(
+      () => fillApply(home, jobId, { linkedinBrowserFactory: guardFactory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 }),
+      UserError,
+    );
+    assert.throws(
+      () => fillApply(home, jobId, { linkedinBrowserFactory: guardFactory, approvePlan: 'f'.repeat(64), now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 }),
+      UserError,
+    );
+    assert.equal(readApplyLock(home, NOW), null);
+    assert.equal(browserCalled, false);
+
+    const later = '2026-12-01T10:05:00.000Z';
+    saveForm(home, jobId, {
+      ...partialForm,
+      progress: { ...partialForm.progress, updatedAt: later },
+    });
+    assert.throws(
+      () => fillApply(home, jobId, { linkedinBrowserFactory: guardFactory, approvePlan: partialPlan.planSha256, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 }),
+      UserError,
+    );
+    assert.equal(readApplyLock(home, NOW), null);
+    assert.equal(browserCalled, false);
+
+    const freshPartial = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const hCont = createFakeLinkedInHarness(hookArgs);
+    const resCont = fillApply(home, jobId, { linkedinBrowserFactory: hCont.factory, approvePlan: freshPartial.planSha256, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(resCont.outcome, 'stopped');
+    assert.equal(resCont.kind, 'read');
+    assert.equal(resCont.progress, 'complete');
+    assert.equal(resCont.sendToken, undefined);
+    assert.equal(hCont.log.filter((e) => e.op === 'upload').length, 1);
+    assert.equal(hCont.log.some((e) => e.op === 'uncheck'), false);
+    assert.equal(hCont.log.some((e) => e.op === 'submit'), false);
+    assert.equal(hCont.log.some((e) => e.op === 'discardAndClose'), true);
+    assert.equal(readApplyLock(home, NOW), null);
+
+    assert.throws(
+      () => fillApply(home, jobId, { linkedinBrowserFactory: guardFactory, approvePlan: freshPartial.planSha256, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 }),
+      UserError,
+    );
+
+    const completePlan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(completePlan.ready, true);
+    assert.equal(completePlan.form.known, true);
+    assert.equal(completePlan.form.progress, 'complete');
+
+    assert.throws(
+      () => fillApply(home, jobId, { linkedinBrowserFactory: guardFactory, approvePlan: completePlan.planSha256, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 }),
+      UserError,
+    );
+    assert.equal(browserCalled, false);
+
+    const hFull = createFakeLinkedInHarness(hookArgs);
+    const resFull = fillApply(home, jobId, { linkedinBrowserFactory: hFull.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(resFull.outcome, 'review');
+    assert.match(resFull.sendToken, /^[0-9a-f]{64}$/);
+    assert.equal(hFull.log.filter((e) => e.op === 'upload').length, 1);
+    assert.equal(hFull.log.some((e) => e.op === 'uncheck'), true);
+    assert.equal(hFull.log.some((e) => e.op === 'submit'), false);
+  }
+});
+
+test('LinkedIn conditional follow-up on continuation and reread downgrades complete forms, prevents dead ends, and keeps auto holds', (t) => {
+  const { home, jobId } = setupLinkedIn(t);
+  const conditionalQuestionHtml = '<div componentkey="easyApplyFieldFocus_ea_validation_p2_0_999777666"><p>Which degree field?*</p><input required="" id="_r_cond_" aria-label="Which degree field?" type="text" value=""></div>';
+  const baseQuestionsHtml = linkedinStates.questions;
+
+  const discoveryHooks = {
+    isDisabled: ({ step, entry, inputValues }) => {
+      if (step === 'questions' && entry.tag === 'button' && entry.innerText === 'Review') {
+        return !inputValues.get('_r_5c_') || !inputValues.get('_r_5d_');
+      }
+      return false;
+    },
+    canAdvance: ({ step, inputValues }) => !(step === 'questions' && (!inputValues.get('_r_5c_') || !inputValues.get('_r_5d_'))),
+  };
+
+  prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const hDisc = createFakeLinkedInHarness(discoveryHooks);
+  const resDisc = fillApply(home, jobId, { linkedinBrowserFactory: hDisc.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+  assert.equal(resDisc.outcome, 'stopped');
+  assert.equal(resDisc.kind, 'unplanned');
+  assert.equal(resDisc.needs, 'needs-answer');
+  assert.equal(resDisc.progress, 'partial');
+  assert.equal(resDisc.questions.length, 3);
+  assert.equal(hDisc.log.some((e) => ['upload', 'fill', 'check', 'select'].includes(e.op)), false);
+  assert.equal(hDisc.log.some((e) => e.op === 'press' && e.action === 'advance' && e.step === 'questions'), false);
+
+  const saved1 = loadForm(home, jobId);
+  assert.equal(saved1.progress.state, 'partial');
+  for (const [fieldKey, value] of [['li-32963561428', 'Yes'], ['li-32963561420', '6'], ['li-32963561412', '1']]) {
+    answerQuestion(home, { jobId, questionId: saved1.fields.find((f) => f.fieldKey === fieldKey).questionId, value, scope: 'never' }, { now: NOW });
+  }
+
+  turnOnUnattended(home);
+  const blockedAuto = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+  assert.equal(blockedAuto.ready, false);
+  assert.deepEqual(blockedAuto.gates.filter((g) => !g.ok).map((g) => g.gate), ['unattended']);
+  assert.throws(
+    () => fillApply(home, jobId, { linkedinBrowserFactory: () => { throw new Error('unused'); }, approvePlan: blockedAuto.planSha256, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 }),
+    UserError,
+  );
+
+  const contPlan1 = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(contPlan1.ready, true);
+  assert.equal(contPlan1.form.progress, 'partial');
+  const contHooks = {
+    ...discoveryHooks,
+    transformHtml: ({ step, html, checkedState }) => {
+      if (step === 'questions' && checkedState.get('_r_59_') === true) {
+        return html.replace('</div></div></div></div></div><div><div><hr role="presentation"><footer>', `${conditionalQuestionHtml}</div></div></div></div></div><div><div><hr role="presentation"><footer>`);
+      }
+      return html;
+    },
+  };
+  const hCont1 = createFakeLinkedInHarness(contHooks);
+  const resCont1 = fillApply(home, jobId, { linkedinBrowserFactory: hCont1.factory, approvePlan: contPlan1.planSha256, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+  assert.equal(resCont1.outcome, 'stopped');
+  assert.equal(resCont1.kind, 'unplanned');
+  assert.equal(resCont1.needs, 'needs-answer');
+  assert.equal(resCont1.questions.length, 1);
+  assert.equal(resCont1.questions[0].label, 'Which degree field?');
+  assert.equal(hCont1.log.some((e) => e.op === 'fill' && e.text === 'Computer Science'), false);
+  assert.equal(resCont1.sendToken, undefined);
+
+  const saved2 = loadForm(home, jobId);
+  assert.equal(saved2.progress.state, 'partial');
+  assert.equal(saved2.fields.length, 4);
+  answerQuestion(home, { jobId, questionId: saved2.fields.find((f) => f.fieldKey === 'li-999777666').questionId, value: 'Computer Science', scope: 'never' }, { now: NOW });
+
+  const contPlan2 = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const hCont2 = createFakeLinkedInHarness(contHooks);
+  const resCont2 = fillApply(home, jobId, { linkedinBrowserFactory: hCont2.factory, approvePlan: contPlan2.planSha256, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+  assert.equal(resCont2.outcome, 'stopped');
+  assert.equal(resCont2.kind, 'read');
+  assert.equal(resCont2.progress, 'complete');
+  assert.equal(resCont2.sendToken, undefined);
+  assert.equal(loadForm(home, jobId).progress.state, 'complete');
+
+  const autoPlan = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+  assert.equal(autoPlan.ready, true);
+  assert.equal(autoPlan.form.known, true);
+
+  const secondConditional = '<div componentkey="easyApplyFieldFocus_ea_validation_p2_0_999666555"><p>Graduation year?*</p><input required="" id="_r_grad_" aria-label="Graduation year?" type="text" value=""></div>';
+  const hAutoDowngrade = createFakeLinkedInHarness({
+    transformHtml: ({ step, html }) => {
+      if (step === 'questions') {
+        return html.replace('</div></div></div></div></div><div><div><hr role="presentation"><footer>', `${conditionalQuestionHtml}${secondConditional}</div></div></div></div></div><div><div><hr role="presentation"><footer>`);
+      }
+      return html;
+    },
+  });
+  const resAutoStop = fillApply(home, jobId, { linkedinBrowserFactory: hAutoDowngrade.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+  assert.equal(resAutoStop.outcome, 'stopped');
+  assert.equal(resAutoStop.kind, 'unplanned');
+  assert.equal(resAutoStop.held, true);
+  assert.ok(listPending(home).held.some((h) => h.jobId === jobId));
+  assert.equal(loadForm(home, jobId).progress.state, 'partial');
+  assert.equal(prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ }).ready, false);
+
+  releaseHold(home, jobId);
+  const saved3 = loadForm(home, jobId);
+  answerQuestion(home, { jobId, questionId: saved3.fields.find((f) => f.fieldKey === 'li-999666555').questionId, value: '2020', scope: 'never' }, { now: NOW });
+  answerQuestion(home, { jobId, questionId: saved3.fields.find((f) => f.fieldKey === 'li-32963561428').questionId, value: 'No', scope: 'never' }, { now: NOW });
+  const contNoBranch = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(contNoBranch.ready, true, JSON.stringify(contNoBranch.gates));
+  const hNoBranch = createFakeLinkedInHarness({ states: { questions: baseQuestionsHtml } });
+  const resNoBranch = fillApply(home, jobId, { linkedinBrowserFactory: hNoBranch.factory, approvePlan: contNoBranch.planSha256, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+  assert.equal(resNoBranch.outcome, 'stopped');
+  assert.equal(resNoBranch.kind, 'read');
+  assert.equal(resNoBranch.progress, 'complete');
+  const finalSaved = loadForm(home, jobId);
+  assert.equal(finalSaved.progress.state, 'complete');
+  assert.equal(finalSaved.fields.length, 3);
+  assert.equal(finalSaved.fields.some((f) => f.fieldKey === 'li-999777666' || f.fieldKey === 'li-999666555'), false);
+
+  const finalAuto = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+  assert.equal(finalAuto.ready, true);
+  const hFinal = createFakeLinkedInHarness({ states: { questions: baseQuestionsHtml } });
+  const resFinal = fillApply(home, jobId, { linkedinBrowserFactory: hFinal.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+  assert.equal(resFinal.outcome, 'review');
+  assert.match(resFinal.sendToken, /^[0-9a-f]{64}$/);
+  assert.equal(hFinal.log.some((e) => e.op === 'submit'), false);
+});
+
+test('LinkedIn saves durable partial progress on empty-step interruption, preserves saved questions, avoids false missing input, and enforces CLI --approve-plan', (t) => {
+  {
+    const { home, jobId } = setupLinkedIn(t);
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+
+    const hInterrupt = createFakeLinkedInHarness({
+      otherDialogs: ({ step }) => (step === 'resume' ? ['<dialog open><h2>Notice</h2><p>Unexpected popup</p></dialog>'] : []),
+    });
+    const resInterrupt = fillApply(home, jobId, { linkedinBrowserFactory: hInterrupt.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(resInterrupt.outcome, 'stopped');
+    assert.equal(resInterrupt.kind, 'notice');
+    assert.doesNotMatch(resInterrupt.reason, /unanswered|missing input|needs-cv/i);
+    const savedEmpty = loadForm(home, jobId);
+    assert.equal(savedEmpty.progress.state, 'partial');
+    assert.equal(savedEmpty.fields.length, 0);
+  }
+
+  {
+    const { home, jobId } = setupLinkedIn(t);
+    const existingFields = [
+      {
+        fieldKey: 'li-32963561420',
+        label: 'How many years of work experience do you have with React.js?',
+        description: '',
+        required: true,
+        kind: 'text',
+        multiline: false,
+        options: [],
+        block: null,
+        questionId: 'q-react-years',
+        revealed: true,
+      },
+    ];
+    saveForm(home, jobId, {
+      source: 'linkedin',
+      formUrl: 'https://www.linkedin.com/jobs/view/4000000001/',
+      readFrom: 'https://www.linkedin.com/jobs/view/4000000001/',
+      fetchedAt: NOW,
+      fields: existingFields,
+      standard: [],
+      onScreenOnly: [],
+      progress: { state: 'partial', complete: false, needs: 'continue', step: { current: 3, total: 4 }, unsavable: false, updatedAt: NOW, completedAt: null },
+    });
+    answerQuestion(home, { jobId, questionId: 'q-react-years', value: '6', scope: 'never' }, { now: NOW });
+    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(plan.ready, true, JSON.stringify(plan.gates));
+    const hDrop = createFakeLinkedInHarness({ closedAtStep: 'resume' });
+    const resDrop = fillApply(home, jobId, { linkedinBrowserFactory: hDrop.factory, approvePlan: plan.planSha256, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(resDrop.outcome, 'stopped');
+    assert.equal(resDrop.kind, 'error');
+    assert.equal(loadForm(home, jobId).fields.length, 1);
+    assert.equal(loadForm(home, jobId).progress.state, 'partial');
+
+    const prepWithFlag = runCli(home, ['apply', 'prepare', jobId, '--approve-plan', plan.planSha256]);
+    assert.equal(prepWithFlag.status, 2);
+    const fillMissingFlag = runCli(home, ['apply', 'fill', jobId]);
+    assert.equal(fillMissingFlag.status, 2);
+  }
+
+  {
+    const { home, jobId } = setupLinkedIn(t);
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const emptySelectHtml = '<div componentkey="easyApplyFieldFocus_ea_validation_p2_0_999111222"><p>Empty dropdown*</p><select id="_r_unsavable_" aria-label="Empty dropdown" required=""><option value=""></option></select></div>';
+    const hUnsavable = createFakeLinkedInHarness({ extraQuestionHtml: emptySelectHtml });
+    const resUnsavable = fillApply(home, jobId, { linkedinBrowserFactory: hUnsavable.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(resUnsavable.outcome, 'stopped');
+    assert.equal(resUnsavable.kind, 'error');
+    const saved = loadForm(home, jobId);
+    assert.equal(saved.progress.state, 'partial');
+    assert.equal(saved.progress.complete, false);
+    assert.equal(saved.progress.unsavable, true);
+  }
 });

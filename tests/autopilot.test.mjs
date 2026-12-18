@@ -7,11 +7,11 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { selectJobs } from '../scripts/lib/applications.mjs';
-import { UNATTENDED_MATCH_PERCENT, addHold } from '../scripts/lib/apply.mjs';
+import { UNATTENDED_MATCH_PERCENT, addHold, prepareApply, readyApply } from '../scripts/lib/apply.mjs';
 import { autopilotReadiness, checkReachable, preflightAutopilot, reportAutopilot, shortlistAutopilot } from '../scripts/lib/autopilot.mjs';
 import { buildCvDecisionRecord, decideCvForJob } from '../scripts/lib/cv-match.mjs';
 import { writeJobDescription } from '../scripts/lib/descriptions.mjs';
-import { saveForm } from '../scripts/lib/questions.mjs';
+import { answerQuestion, saveForm } from '../scripts/lib/questions.mjs';
 import { AUTOPILOT_NOTICE, buildStatus, enableApply, enableAutopilot, setApplicant, upsertProfile, useOwnPdf } from '../scripts/lib/settings.mjs';
 import { DISCOVER_LOCK_DIR, UserError, acquireApplyLock, defaultDocument, initHome, readDocument, releaseApplyLock, updateDocument } from '../scripts/lib/store.mjs';
 
@@ -683,16 +683,20 @@ function fullReadyHome(t, { sources = ['greenhouse', 'linkedin'], cap = 5, autop
   return home;
 }
 
-function seedKnownForm(home, jobId) {
+function seedKnownForm(home, jobId, { complete = true, fields = [] } = {}) {
+  const source = jobId.split(':')[0];
   saveForm(home, jobId, {
-    source: jobId.split(':')[0],
+    source,
     formUrl: 'https://example.com',
     fetchedAt: NOW,
     readFrom: 'api',
     page: { region: 'us', url: 'https://job-boards.greenhouse.io/acme/jobs/1' },
     standard: [],
-    fields: [],
+    fields,
     onScreenOnly: [],
+    ...(source === 'linkedin' && complete
+      ? { progress: { state: 'complete', complete: true, needs: null, step: { current: 4, total: 4 }, unsavable: false, updatedAt: NOW, completedAt: NOW } }
+      : {}),
   });
 }
 
@@ -1143,4 +1147,101 @@ test('selectJobs with unattended: true enforces lock-time threshold and review r
   );
   assert.equal(jobsOf(home)['greenhouse:1240'].status, 'new');
   assert.equal(jobsOf(home)['greenhouse:1240'].cvDecision.overlapPercent, 66.67);
+});
+
+test('autopilot and unattended never treat partial or legacy LinkedIn forms as eligible even when all partial answers are saved', (t) => {
+  const home = fullReadyHome(t, { sources: ['linkedin'], cap: 5, autopilot: true });
+  const liJobId = 'linkedin:4200000099';
+  addJobs(home, [job(liJobId, { status: 'potential', selectedProfileId: 'backend', easyApply: true })]);
+
+  const checkBlocked = () => {
+    const ready = readyApply(home, { now: NOW, timeZone: TZ });
+    assert.equal(ready.ready, 0);
+    assert.equal(ready.jobs[0].ready, false);
+    assert.ok(ready.jobs[0].blockers.some((b) => b.gate === 'unattended'));
+    const autoPlan = prepareApply(home, liJobId, { unattended: true, now: NOW, timeZone: TZ });
+    assert.equal(autoPlan.ready, false);
+    assert.equal(autoPlan.form.known, false);
+    const readiness = autopilotReadiness(home, { now: NOW, timeZone: TZ });
+    assert.equal(readiness.queue.eligible, 0);
+    assert.equal(readiness.queue.ready, 0);
+    assert.equal(readiness.canSendNow, false);
+    const report = reportAutopilot(home, { now: NOW, timeZone: TZ });
+    assert.equal(report.queue.eligible, 0);
+    assert.equal(report.canSendNow, false);
+    return autoPlan;
+  };
+
+  const fields = [
+    {
+      fieldKey: 'li-9001',
+      label: 'How many years of Go experience do you have?',
+      description: '',
+      required: true,
+      kind: 'text',
+      multiline: false,
+      options: [],
+      block: null,
+      questionId: 'q-go-years',
+      revealed: true,
+    },
+  ];
+
+  const unreadAuto = checkBlocked();
+  assert.equal(unreadAuto.form.progress, 'unread');
+
+  saveForm(home, liJobId, {
+    source: 'linkedin',
+    formUrl: 'https://www.linkedin.com/jobs/view/4200000099/',
+    readFrom: 'https://www.linkedin.com/jobs/view/4200000099/',
+    fetchedAt: NOW,
+    fields: [],
+    standard: [],
+    onScreenOnly: [],
+    progress: { state: 'partial', complete: false, needs: 'needs-cv', step: { current: 2, total: 4 }, unsavable: false, updatedAt: NOW, completedAt: null },
+  });
+  const partialZero = checkBlocked();
+  assert.equal(partialZero.form.progress, 'partial');
+  assert.match(partialZero.gates.find((g) => g.gate === 'unattended').reason, /--approve-plan/);
+
+  saveForm(home, liJobId, {
+    source: 'linkedin',
+    formUrl: 'https://www.linkedin.com/jobs/view/4200000099/',
+    readFrom: 'https://www.linkedin.com/jobs/view/4200000099/',
+    fetchedAt: NOW,
+    fields,
+    standard: [],
+    onScreenOnly: [],
+    progress: { state: 'partial', complete: false, needs: 'continue', step: { current: 3, total: 4 }, unsavable: false, updatedAt: NOW, completedAt: null },
+  });
+  answerQuestion(home, { jobId: liJobId, questionId: 'q-go-years', value: '5', scope: 'never' }, { now: NOW });
+  const partialAnswered = checkBlocked();
+  assert.equal(partialAnswered.form.progress, 'partial');
+
+  seedKnownForm(home, liJobId, { complete: false, fields });
+  const legacyPlan = checkBlocked();
+  assert.equal(legacyPlan.form.progress, 'partial');
+  assert.equal(legacyPlan.form.legacy, true);
+
+  seedKnownForm(home, liJobId, { complete: true, fields });
+  const readyPlan = prepareApply(home, liJobId, { unattended: true, now: NOW, timeZone: TZ });
+  assert.equal(readyPlan.ready, true);
+  assert.equal(readyPlan.form.known, true);
+  assert.equal(readyPlan.form.progress, 'complete');
+  const readiness = autopilotReadiness(home, { now: NOW, timeZone: TZ });
+  assert.equal(readiness.queue.eligible, 1);
+  assert.equal(readiness.queue.ready, 1);
+  assert.equal(readiness.canSendNow, true);
+
+  saveForm(home, liJobId, {
+    source: 'linkedin',
+    formUrl: 'https://www.linkedin.com/jobs/view/4200000099/',
+    readFrom: 'https://www.linkedin.com/jobs/view/4200000099/',
+    fetchedAt: NOW,
+    fields,
+    standard: [],
+    onScreenOnly: [],
+    progress: { state: 'partial', complete: false, needs: 'needs-answer', step: { current: 3, total: 4 }, unsavable: false, updatedAt: NOW, completedAt: null },
+  });
+  checkBlocked();
 });
