@@ -1032,7 +1032,7 @@ async function run(argv) {
           profileId: rest[0],
           input: parseJson(raw.trim() ? raw : '{}', 'The pdf generate input'),
           agentBrowserVersion: agentBrowserVersion(),
-          browserFactory: ({ session, profileDir }) => createAgentBrowser({ bin: process.env.CV_APPLY_AGENT_BROWSER || 'agent-browser', session, profileDir, quiet: true }),
+          browserFactory: ({ session, profileDir }) => createAgentBrowser({ bin: process.env.CV_APPLY_AGENT_BROWSER || 'agent-browser', session, profileDir }),
         }));
         return 0;
       }
@@ -1172,6 +1172,10 @@ try {
   process.exitCode = await run(process.argv.slice(2));
 } catch (err) {
   const known = err instanceof UserError || (typeof err?.code === 'string' && err.code.startsWith('ERR_PARSE_ARGS'));
-  process.stderr.write(`${JSON.stringify({ error: known ? err.message : `Unexpected error: ${err?.message ?? err}` })}\n`);
+  const payload = {
+    error: known ? err.message : `Unexpected error: ${err?.message ?? err}`,
+    ...(err && typeof err === 'object' && Object.hasOwn(err, 'inboxAction') ? { inboxAction: err.inboxAction } : {}),
+  };
+  process.stderr.write(`${JSON.stringify(payload)}\n`);
   process.exitCode = known ? 2 : 1;
 }

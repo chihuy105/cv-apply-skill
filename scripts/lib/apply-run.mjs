@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { FILL_TRACE_FILE, abortApply, addHold, assertLinkedInFormComplete, assertPlanWorkTypeCurrent, beginSubmit, completeSubmit, evaluateGates, issueToken, parseAutoReview, recordApplyStop, removePending, submissionDir, submissionFolder, writePrivateJson } from './apply.mjs';
+import { FILL_TRACE_FILE, abortApply, addHold, assertLinkedInFormComplete, assertPlanWorkTypeCurrent, beginSubmit, completeSubmit, evaluateGates, gateFailureCode, issueToken, parseAutoReview, recordApplyStop, removePending, submissionDir, submissionFolder, writePrivateJson } from './apply.mjs';
 import { parseLiveAccount, readAppsSync } from './browser-apply.mjs';
-import { readVerifiedInboxApproval } from './inbox.mjs';
+import { SEND_FAILURE_REASONS, failedInboxAction, readVerifiedInboxApproval, sendFailureReason, sendStopError } from './inbox.mjs';
 import { STOP_KINDS, normalizeLimits, systemTimeZone } from './apply-limits.mjs';
 import { FetchError } from './ats.mjs';
 import { FORM_PROFILE_DIR, FORM_UPLOAD_DIR } from './form-browser.mjs';
@@ -217,14 +217,14 @@ function loadContext(home, requestedId, { now, timeZone, requireLock, checkPacin
   const appsDoc = readDocument(home, 'applications');
   const appsSync = readAppsSync(appsDoc);
   if ((plan.accountEmail ?? null) !== appsSync.accountEmail) {
-    throw new UserError('The confirmed CVBuilderKit account changed since the apply plan was prepared; run apply prepare again.');
+    throw sendStopError('account-changed', 'The confirmed CVBuilderKit account changed since the apply plan was prepared; run apply prepare again.');
   }
   if (liveAccount) {
     if (appsSync.accountEmail === null) {
-      throw new UserError(`Applications are not bound to a CVBuilderKit account yet. Ask the user whether ${liveAccount.email} is the account to use, then run apply account --bind before sending.`);
+      throw sendStopError('account-changed', `Applications are not bound to a CVBuilderKit account yet. Ask the user whether ${liveAccount.email} is the account to use, then run apply account --bind before sending.`);
     }
     if (appsSync.accountEmail !== liveAccount.email) {
-      throw new UserError(`Applications are bound to ${appsSync.accountEmail}, while the connector is signed in to ${liveAccount.email}; nothing was sent.`);
+      throw sendStopError('account-changed', `Applications are bound to ${appsSync.accountEmail}, while the connector is signed in to ${liveAccount.email}; nothing was sent.`);
     }
   }
   if (plan.inboxApproval) {
@@ -238,7 +238,7 @@ function loadContext(home, requestedId, { now, timeZone, requireLock, checkPacin
       || verified.revision !== plan.inboxApproval.revision
       || verified.materialHash !== plan.inboxApproval.materialHash
     ) {
-      throw new UserError('The CVBuilderKit job inbox approval changed or expired since the apply plan was prepared; run inbox verify and apply prepare again.');
+      throw sendStopError('materials-changed', 'The CVBuilderKit job inbox approval changed or expired since the apply plan was prepared; run inbox verify and apply prepare again.');
     }
   }
   const pendingDoc = readOptionalDocument(home, 'pending');
@@ -265,23 +265,23 @@ function loadContext(home, requestedId, { now, timeZone, requireLock, checkPacin
     writeDocument(home, 'jobs', jobsDoc);
   }
   if (plan.source !== evaluation.route.source || (plan.url ?? null) !== (evaluation.route.url ?? null) || (plan.route?.id ?? plan.jobId) !== evaluation.route.id) {
-    throw new UserError('The application route changed since the apply plan was prepared; run apply prepare again.');
+    throw sendStopError('materials-changed', 'The application route changed since the apply plan was prepared; run apply prepare again.');
   }
   const page = evaluation.route.source === 'linkedin' ? linkedinPage(evaluation.route) : formPage(evaluation.route);
 
   const failures = evaluation.gates.filter((gate) => !gate.ok).map((gate) => gate.reason);
   if (failures.length > 0) {
-    throw new UserError(failures.join(' '));
+    throw sendStopError(gateFailureCode(evaluation.gates), failures.join(' '));
   }
   assertPlanWorkTypeCurrent(plan, job);
   if (!evaluation.pdf || !plan.pdf || evaluation.pdf.sha256 !== plan.pdf.sha256 || evaluation.pdf.name !== plan.pdf.name) {
-    throw new UserError('The CV PDF changed since the apply plan was prepared; run apply prepare again.');
+    throw sendStopError('materials-changed', 'The CV PDF changed since the apply plan was prepared; run apply prepare again.');
   }
   const applicantKeys = ['firstName', 'lastName', 'email', 'phone', 'location', 'currentCompany'];
   const sameApplicant = Boolean(evaluation.applicant && plan.applicant) &&
     applicantKeys.every((key) => (evaluation.applicant[key] ?? null) === (plan.applicant[key] ?? null));
   if (!sameApplicant) {
-    throw new UserError('The confirmed applicant details changed since the apply plan was prepared; run apply prepare again.');
+    throw sendStopError('materials-changed', 'The confirmed applicant details changed since the apply plan was prepared; run apply prepare again.');
   }
   const hasPlanControlKind = (plan.fields ?? []).some((field) => field.section === 'question' && Object.hasOwn(field, 'controlKind'));
   const fieldSig = (field) => [
@@ -294,7 +294,7 @@ function loadContext(home, requestedId, { now, timeZone, requireLock, checkPacin
   const currentSignature = JSON.stringify(evaluation.fields.map(fieldSig));
   const planSignature = JSON.stringify((plan.fields ?? []).map(fieldSig));
   if (currentSignature !== planSignature) {
-    throw new UserError('The saved answers or the form changed since the apply plan was prepared; run apply prepare again.');
+    throw sendStopError('materials-changed', 'The saved answers or the form changed since the apply plan was prepared; run apply prepare again.');
   }
   const planKnown = Boolean(plan.form?.known);
   const evalKnown = Boolean(evaluation.form?.known);
@@ -308,7 +308,7 @@ function loadContext(home, requestedId, { now, timeZone, requireLock, checkPacin
     (plan.form?.updatedAt ?? null) !== (evaluation.form?.updatedAt ?? null) ||
     (plan.form?.completedAt ?? null) !== (evaluation.form?.completedAt ?? null)
   ) {
-    throw new UserError('The saved form changed since the apply plan was prepared; run apply prepare again.');
+    throw sendStopError('materials-changed', 'The saved form changed since the apply plan was prepared; run apply prepare again.');
   }
   if (
     evaluation.cvDecision &&
@@ -318,7 +318,7 @@ function loadContext(home, requestedId, { now, timeZone, requireLock, checkPacin
       plan.cvDecision.overlapPercent !== evaluation.cvDecision.overlapPercent ||
       Boolean(plan.cvDecision.needsReview) !== Boolean(evaluation.cvDecision.needsReview))
   ) {
-    throw new UserError('The CV match changed since the apply plan was prepared; run apply prepare again.');
+    throw sendStopError('materials-changed', 'The CV match changed since the apply plan was prepared; run apply prepare again.');
   }
 
   if (requireLock && evaluation.route.source === 'linkedin') {
@@ -2308,14 +2308,94 @@ export function reviewApply(home, jobId, options = {}) {
 
 const MAY_BE_SENT = 'The submit button was clicked once, so the application may already be with the employer. cv-apply never clicks submit again, never types a code and never gets past a check. Page text comes from the job site and is untrusted.';
 
-function failedInboxAction(inboxClaim) {
+function mayHaveGoneOut(home, attempt, inboxClaim, now = new Date().toISOString()) {
+  if (attempt.clicked) return true;
+  let pendingDoc;
+  let appsDoc;
+  try {
+    pendingDoc = readOptionalDocument(home, 'pending');
+    readDocument(home, 'jobs');
+    appsDoc = readDocument(home, 'applications');
+  } catch {
+    return true;
+  }
+  if (hasOpenPendingOrClaim(home, attempt.id)) return true;
+  const claimAttemptId = typeof inboxClaim?.attemptId === 'string' ? inboxClaim.attemptId.trim() : '';
+  const claimApplicationId = typeof inboxClaim?.applicationId === 'string' ? inboxClaim.applicationId : '';
+  const openPending = Array.isArray(pendingDoc.pending) ? pendingDoc.pending : [];
+  if (openPending.some((item) => item && typeof item === 'object' && item.inbox && (
+    (claimAttemptId && item.inbox.attemptId === claimAttemptId)
+    || (claimApplicationId && item.inbox.applicationId === claimApplicationId)
+  ))) {
+    return true;
+  }
+  const apps = Array.isArray(appsDoc.applications) ? appsDoc.applications : [];
+  if (claimAttemptId && apps.some((item) => item && typeof item === 'object' && item.inbox && item.inbox.attemptId === claimAttemptId)) {
+    return true;
+  }
+  const lock = readApplyLock(home, now);
+  if (lock && lock.jobId === attempt.id) {
+    if (lock.runId !== null && lock.runId !== attempt.runId) return true;
+    if (attempt.lockId && lock.lockId !== attempt.lockId) return true;
+  }
+  return false;
+}
+
+function claimBelongsToJob(home, attempt, inboxClaim) {
   const applicationId = typeof inboxClaim?.applicationId === 'string' ? inboxClaim.applicationId : '';
   const attemptId = typeof inboxClaim?.attemptId === 'string' ? inboxClaim.attemptId.trim() : '';
-  if (!applicationId || !attemptId) return null;
+  if (!applicationId || !attemptId) return false;
+  try {
+    const plan = readPlanSafe(home, attempt.id);
+    const planApproval = plan && typeof plan === 'object' ? plan.inboxApproval : null;
+    if (!planApproval || typeof planApproval !== 'object' || planApproval.applicationId !== applicationId) {
+      return false;
+    }
+    const accountEmail = typeof planApproval.accountEmail === 'string' && planApproval.accountEmail
+      ? planApproval.accountEmail
+      : (typeof plan.accountEmail === 'string' && plan.accountEmail
+        ? plan.accountEmail
+        : readAppsSync(readDocument(home, 'applications')).accountEmail);
+    if (accountEmail) {
+      const verified = readVerifiedInboxApproval(home, accountEmail, attempt.id, { allowClaimed: true });
+      if (verified?.claimedAttemptId && verified.claimedAttemptId !== attemptId) {
+        return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function errorInboxAction(home, err, attempt, options) {
+  const inboxClaim = options?.inboxClaim ?? null;
+  if (!failedInboxAction(inboxClaim, SEND_FAILURE_REASONS.unexpected)) return undefined;
+  if (mayHaveGoneOut(home, attempt, inboxClaim, options?.now)) return null;
+  if (!claimBelongsToJob(home, attempt, inboxClaim)) return undefined;
+  let reason;
+  if (typeof err.failureCode === 'string' && err.failureCode) {
+    reason = sendFailureReason({ code: err.failureCode });
+  } else if (err instanceof FormStop) {
+    reason = sendFailureReason({ kind: err.kind, issueCase: err.details?.issue?.case ?? null, source: attempt.source });
+  } else if (err instanceof UserError) {
+    reason = sendFailureReason({ code: 'check-not-passed' });
+  } else {
+    reason = sendFailureReason({ code: 'unexpected' });
+  }
+  return failedInboxAction(inboxClaim, reason);
+}
+
+function withStopInboxAction(home, output, attempt, inboxClaim, now) {
+  if (!failedInboxAction(inboxClaim, SEND_FAILURE_REASONS.unexpected)) return output;
+  if (mayHaveGoneOut(home, attempt, inboxClaim, now)) {
+    return { ...output, inboxAction: null };
+  }
+  if (!claimBelongsToJob(home, attempt, inboxClaim)) return output;
+  const reason = sendFailureReason({ kind: output.kind, issueCase: output.case ?? null, source: attempt.source });
   return {
-    tool: 'report_job_submission',
-    args: { applicationId, attemptId, outcome: 'failed' },
-    reason: 'definite-pre-submit-failure',
+    ...output,
+    inboxAction: failedInboxAction(inboxClaim, reason),
   };
 }
 
@@ -2596,7 +2676,7 @@ function linkedinUnconfirmed(home, id, browser, outcome, { now, timeZone, mode, 
   };
 }
 
-function sendLinkedIn(home, id, { browserFactory, linkedinBrowserFactory, token, account, autoReview, inboxClaim = null, runId = null, now, timeZone, random, limits }) {
+function sendLinkedIn(home, id, { browserFactory, linkedinBrowserFactory, token, account, autoReview, inboxClaim = null, runId = null, now, timeZone, random, limits }, attempt) {
   const cleanRunId = normalizeRunId(runId);
   let ctx;
   let review = null;
@@ -2615,16 +2695,18 @@ function sendLinkedIn(home, id, { browserFactory, linkedinBrowserFactory, token,
   }
   const mode = ctx.plan.mode;
   const browser = linkedinBrowserFactory({ home, page: ctx.page, pdf: ctx.plan.pdf, session: ctx.linkedin.session, profileDir: ctx.linkedin.profileDir });
-  const preSubmitFail = failedInboxAction(inboxClaim);
 
   if (mode === 'auto' && review.verdict !== 'passed') {
     if (!isLockOwnedByCaller(home, id, { runId: ctx.runId, lockId: ctx.lockId, now }) || hasOpenPendingOrClaim(home, id)) {
       throw new UserError(`Another run already claimed the send for ${id}; leaving the active session untouched.`);
     }
-    return {
-      ...handleLinkedInStop(new FormStop('review', `The auto review did not pass: ${review.notes || 'no reason given'}`), { browser, home, id, now, timeZone, mode, pageUrl: ctx.page.url, sourceCommand: 'apply-send', runId: ctx.runId, lockId: ctx.lockId }),
-      ...(preSubmitFail ? { inboxAction: preSubmitFail } : {}),
-    };
+    return withStopInboxAction(
+      home,
+      handleLinkedInStop(new FormStop('review', `The auto review did not pass: ${review.notes || 'no reason given'}`), { browser, home, id, now, timeZone, mode, pageUrl: ctx.page.url, sourceCommand: 'apply-send', runId: ctx.runId, lockId: ctx.lockId }),
+      attempt,
+      inboxClaim,
+      now,
+    );
   }
 
   let target;
@@ -2639,10 +2721,13 @@ function sendLinkedIn(home, id, { browserFactory, linkedinBrowserFactory, token,
     if (!isLockOwnedByCaller(home, id, { runId: ctx.runId, lockId: ctx.lockId, now }) || hasOpenPendingOrClaim(home, id)) {
       throw new UserError(`Another run already claimed the send for ${id}; leaving the active session untouched.`);
     }
-    return {
-      ...handleLinkedInStop(err, { browser, home, id, now, timeZone, mode, pageUrl: ctx.page.url, sourceCommand: 'apply-send', runId: ctx.runId, lockId: ctx.lockId }),
-      ...(preSubmitFail ? { inboxAction: preSubmitFail } : {}),
-    };
+    return withStopInboxAction(
+      home,
+      handleLinkedInStop(err, { browser, home, id, now, timeZone, mode, pageUrl: ctx.page.url, sourceCommand: 'apply-send', runId: ctx.runId, lockId: ctx.lockId }),
+      attempt,
+      inboxClaim,
+      now,
+    );
   }
 
   try {
@@ -2657,10 +2742,15 @@ function sendLinkedIn(home, id, { browserFactory, linkedinBrowserFactory, token,
   let outcome = null;
   try {
     try {
+      attempt.clicked = true;
       browser.submit(target.submitRef);
     } catch (err) {
-      if (!browser.wasClicked()) notClicked = err;
-      else submitErr = err;
+      if (!browser.wasClicked()) {
+        attempt.clicked = false;
+        notClicked = err;
+      } else {
+        submitErr = err;
+      }
     }
     if (!notClicked) {
       const submitIssue = submitErr ? classifyLinkedInIssue({ error: submitErr, url: ctx.page.url }) : null;
@@ -2695,19 +2785,25 @@ function sendLinkedIn(home, id, { browserFactory, linkedinBrowserFactory, token,
     removePending(home, id, { now });
     const notClickedIssue = issueOfLinkedInError(notClicked, ctx.page.url);
     if (notClickedIssue?.case === CASE_NETWORK || notClickedIssue?.case === CASE_REFUSED) {
-      return {
-        ...handleLinkedInStop(notClicked, { browser, home, id, now, timeZone, mode, pageUrl: ctx.page.url, sourceCommand: 'apply-send', runId: ctx.runId, lockId: ctx.lockId, lockOwned: true }),
-        ...(preSubmitFail ? { inboxAction: preSubmitFail } : {}),
-      };
+      return withStopInboxAction(
+        home,
+        handleLinkedInStop(notClicked, { browser, home, id, now, timeZone, mode, pageUrl: ctx.page.url, sourceCommand: 'apply-send', runId: ctx.runId, lockId: ctx.lockId, lockOwned: true }),
+        attempt,
+        inboxClaim,
+        now,
+      );
     }
     recordApplyStop(home, { jobId: id, kind: 'failed-submit', source: ctx.route.source, now, timeZone });
-    return {
-      ...handleLinkedInStop(
+    return withStopInboxAction(
+      home,
+      handleLinkedInStop(
         notClicked instanceof FormStop ? notClicked : new FormStop('refused', 'cv-apply could not reach the Submit application button.'),
         { browser, home, id, now, timeZone, mode, pageUrl: ctx.page.url, sourceCommand: 'apply-send', runId: ctx.runId, lockId: ctx.lockId, lockOwned: true },
       ),
-      ...(preSubmitFail ? { inboxAction: preSubmitFail } : {}),
-    };
+      attempt,
+      inboxClaim,
+      now,
+    );
   }
   if (outcome.kind === 'confirmed') {
     updateLinkedInAccess(home, (l) => clearLinkedInRestOnSuccess(l, now));
@@ -2717,6 +2813,17 @@ function sendLinkedIn(home, id, { browserFactory, linkedinBrowserFactory, token,
 }
 
 export function sendApply(home, jobId, options = {}) {
+  const attempt = { id: String(jobId ?? ''), source: null, runId: null, lockId: null, clicked: false };
+  try {
+    return runSend(home, jobId, options, attempt);
+  } catch (err) {
+    const action = err && typeof err === 'object' ? errorInboxAction(home, err, attempt, options) : undefined;
+    if (action !== undefined) err.inboxAction = action;
+    throw err;
+  }
+}
+
+function runSend(home, jobId, options = {}, attempt = { id: String(jobId ?? ''), source: null, runId: null, lockId: null, clicked: false }) {
   const {
     browserFactory,
     linkedinBrowserFactory,
@@ -2730,15 +2837,26 @@ export function sendApply(home, jobId, options = {}) {
     random = Math.random,
   } = options;
   const cleanRunId = normalizeRunId(runId);
+  attempt.runId = cleanRunId;
   const limits = resolveLimits(options.limits);
   const requestedId = requireJobId(jobId);
   const { id, job } = resolveCanonical(home, requestedId);
+  attempt.id = id;
   if (typeof token !== 'string' || !/^[0-9a-f]{64}$/.test(token)) {
     throw new UserError('apply send needs --token <sendToken> from the latest apply fill or apply review.');
   }
+  try {
+    const entry = tokenEntry(home, token);
+    if (entry && entry.jobId === id) {
+      attempt.lockId = entry.lockId ?? null;
+      attempt.runId = cleanRunId ?? entry.runId ?? null;
+    }
+  } catch {
+  }
   const activeSource = readPlanSafe(home, id)?.source ?? (job ? selectApplyRoute(job, { config: readDocument(home, 'config') }).source : null);
+  attempt.source = activeSource;
   if (activeSource === 'linkedin') {
-    return sendLinkedIn(home, id, { browserFactory, linkedinBrowserFactory, token, account, autoReview, inboxClaim, runId: cleanRunId, now, timeZone, random, limits });
+    return sendLinkedIn(home, id, { browserFactory, linkedinBrowserFactory, token, account, autoReview, inboxClaim, runId: cleanRunId, now, timeZone, random, limits }, attempt);
   }
 
   let ctx;
@@ -2758,16 +2876,18 @@ export function sendApply(home, jobId, options = {}) {
   }
   const mode = ctx.plan.mode;
   const browser = browserFactory({ home, page: ctx.page, pdf: ctx.plan.pdf });
-  const preSubmitFail = failedInboxAction(inboxClaim);
 
   if (mode === 'auto' && review.verdict !== 'passed') {
     if (!isLockOwnedByCaller(home, id, { runId: ctx.runId, lockId: ctx.lockId, now }) || hasOpenPendingOrClaim(home, id)) {
       throw new UserError(`Another run already claimed the send for ${id}; leaving the active session untouched.`);
     }
-    return {
-      ...handleStop(new FormStop('review', `The auto review did not pass: ${review.notes || 'no reason given'}`), { browser, home, id, now, mode, runId: ctx.runId, lockId: ctx.lockId }),
-      ...(preSubmitFail ? { inboxAction: preSubmitFail } : {}),
-    };
+    return withStopInboxAction(
+      home,
+      handleStop(new FormStop('review', `The auto review did not pass: ${review.notes || 'no reason given'}`), { browser, home, id, now, mode, runId: ctx.runId, lockId: ctx.lockId }),
+      attempt,
+      inboxClaim,
+      now,
+    );
   }
 
   let screenSha256;
@@ -2784,10 +2904,13 @@ export function sendApply(home, jobId, options = {}) {
     if (!isLockOwnedByCaller(home, id, { runId: ctx.runId, lockId: ctx.lockId, now }) || hasOpenPendingOrClaim(home, id)) {
       throw new UserError(`Another run already claimed the send for ${id}; leaving the active session untouched.`);
     }
-    return {
-      ...handleStop(err, { browser, home, id, now, mode, runId: ctx.runId, lockId: ctx.lockId }),
-      ...(preSubmitFail ? { inboxAction: preSubmitFail } : {}),
-    };
+    return withStopInboxAction(
+      home,
+      handleStop(err, { browser, home, id, now, mode, runId: ctx.runId, lockId: ctx.lockId }),
+      attempt,
+      inboxClaim,
+      now,
+    );
   }
 
   try {
@@ -2801,9 +2924,13 @@ export function sendApply(home, jobId, options = {}) {
   let outcome = null;
   try {
     try {
+      attempt.clicked = true;
       browser.submit();
     } catch (err) {
-      if (!browser.wasClicked()) notClicked = err;
+      if (!browser.wasClicked()) {
+        attempt.clicked = false;
+        notClicked = err;
+      }
     }
     if (!notClicked) outcome = awaitOutcome(home, id, browser, ctx.page, { now, budgetMs: limits.confirmMs, limits, step: 'send' });
   } catch {
@@ -2813,10 +2940,13 @@ export function sendApply(home, jobId, options = {}) {
   if (notClicked) {
     removePending(home, id, { now });
     recordApplyStop(home, { jobId: id, kind: 'failed-submit', source: ctx.route.source, now, timeZone });
-    return {
-      ...handleStop(notClicked instanceof FormStop ? notClicked : new FormStop('refused', 'cv-apply could not reach the submit button.'), { browser, home, id, now, mode, runId: ctx.runId, lockId: ctx.lockId }),
-      ...(preSubmitFail ? { inboxAction: preSubmitFail } : {}),
-    };
+    return withStopInboxAction(
+      home,
+      handleStop(notClicked instanceof FormStop ? notClicked : new FormStop('refused', 'cv-apply could not reach the submit button.'), { browser, home, id, now, mode, runId: ctx.runId, lockId: ctx.lockId }),
+      attempt,
+      inboxClaim,
+      now,
+    );
   }
 
   const stopKind = outcome.outcome === 'unconfirmed'

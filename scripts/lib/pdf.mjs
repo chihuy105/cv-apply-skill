@@ -207,12 +207,114 @@ function parseInput(input) {
   return { cvUpdatedAt, url: input.url === undefined ? null : input.url };
 }
 
-function scrub(message, ...secrets) {
-  let text = String(message);
-  for (const secret of secrets) {
-    if (secret) text = text.split(secret).join('<print link>');
+function secretPieces(secrets) {
+  const pieces = [];
+  for (const s of secrets) {
+    if (!/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(s)) {
+      pieces.push(s);
+      continue;
+    }
+    try {
+      const parsed = new URL(s);
+      for (const raw of [parsed.search.slice(1), parsed.hash.slice(1)]) {
+        if (!raw) continue;
+        const params = new URLSearchParams(raw);
+        let hadParams = false;
+        for (const value of params.values()) {
+          if (value) {
+            pieces.push(value);
+            hadParams = true;
+          }
+        }
+        if (!hadParams || !raw.includes('=')) pieces.push(raw);
+      }
+      for (const seg of parsed.pathname.split('/')) {
+        if (seg.length >= 8 && !/^[a-z]+$/.test(seg)) {
+          pieces.push(seg);
+        }
+      }
+    } catch {
+      pieces.push(s);
+    }
   }
-  return text;
+  return pieces;
+}
+
+export function printFailureCause(err, secrets = []) {
+  const raw = typeof err === 'string' ? err : String(err?.message ?? err ?? '');
+  if (err?.code === 'ENOENT' || /\bspawn(?:Sync)?\b.*\bENOENT\b/i.test(raw)) {
+    return 'agent-browser was not found on this computer';
+  }
+  if (/Socket path would be|AGENT_BROWSER_SOCKET_DIR|session name\b.*\btoo long/i.test(raw)) {
+    return 'the folder agent-browser uses for its connection has a path that is too long; set AGENT_BROWSER_SOCKET_DIR to a short folder such as /tmp/ab-sock';
+  }
+  if (/already open in another agent-browser window|SingletonLock|ProcessSingleton/i.test(raw)) {
+    return 'its browser window is already open in another place';
+  }
+  if (err?.code === 'ENOSPC' || /No space left|\bENOSPC\b/i.test(raw)) {
+    return 'the disk is full';
+  }
+  if (err?.code === 'EACCES' || err?.code === 'EPERM' || /Failed to create socket directory|Permission denied|Read-only file system|\bEACCES\b|\bEPERM\b/i.test(raw)) {
+    return 'agent-browser is not allowed to write to its own folder';
+  }
+  if (/Failed to launch Chrome|Chrome\b.*\b(?:not found|not installed)|(?:not found|not installed)\b.*\bChrome/i.test(raw)) {
+    return 'the browser could not be started; run agent-browser install, then try again';
+  }
+  if (/Chrome exited/i.test(raw)) {
+    return 'the browser closed as soon as it started';
+  }
+  if (/ERR_INTERNET_DISCONNECTED|ERR_NAME_NOT_RESOLVED|net::ERR_/i.test(raw)) {
+    return 'the page could not be reached; check the internet connection';
+  }
+  if (/timed out|took longer than/i.test(raw)) {
+    return 'the browser took too long to answer';
+  }
+  if (/browser connection failed|browser connection closed/i.test(raw)) {
+    return 'the connection to the browser window was lost';
+  }
+  let text = raw.replace(/^agent-browser\s+.+?\s+failed(?:\s+\(exit\s+\d+\))?(?::\s*|$)/i, '');
+  const sortedSecrets = (Array.isArray(secrets) ? secrets : [])
+    .filter((s) => typeof s === 'string' && s.length > 0)
+    .sort((a, b) => b.length - a.length);
+  for (const secret of sortedSecrets) {
+    text = text.split(secret).join(' ');
+  }
+  const pieces = secretPieces(sortedSecrets);
+  const pieceGrams = new Set();
+  for (const piece of pieces) {
+    for (let i = 0; i <= piece.length - 8; i += 1) {
+      pieceGrams.add(piece.slice(i, i + 8));
+    }
+  }
+  text = text
+    .replace(/\b[A-Za-z][A-Za-z0-9+.-]*:\/\/\S*/g, ' ')
+    .replace(/\bt=[^\s&#,;'")>]+/g, ' ')
+    .replace(/(?=[A-Za-z0-9._~%+/=-]*\d)[A-Za-z0-9._~%+/=-]{16,}/g, ' ')
+    .replace(/[A-Za-z0-9._~%+/=-]{8,}/g, (run) => {
+      if (pieceGrams.size === 0) return run;
+      if (pieces.some((p) => p.includes(run))) return ' ';
+      const keep = new Array(run.length).fill(true);
+      let matched = false;
+      for (let i = 0; i <= run.length - 8; i += 1) {
+        if (pieceGrams.has(run.slice(i, i + 8))) {
+          matched = true;
+          for (let j = i; j < i + 8; j += 1) keep[j] = false;
+        }
+      }
+      if (!matched) return run;
+      let out = '';
+      for (let i = 0; i < run.length; i += 1) {
+        out += keep[i] ? run[i] : ' ';
+      }
+      return out;
+    })
+    .replace(/[\u0000-\u001f\u007f-\u009f\s]+/g, ' ')
+    .trim();
+  if (text.length > 160) {
+    text = text.slice(0, 160).trimEnd();
+  }
+  text = text.replace(/\.+$/, '').trim();
+  return text || 'the browser tool gave no reason';
 }
 
 function waitForPrintReady(browser, { clock, sleep }) {
@@ -344,6 +446,7 @@ export async function generatePdf({ home, profileId, input, agentBrowserVersion,
     };
   }
   const href = checkPrintLink(url, profile.cvId);
+  const printToken = new URLSearchParams(new URL(href).hash.slice(1)).get('t') ?? '';
   mkdirSync(paths.dir, { recursive: true, mode: 0o700 });
   chmodSync(paths.dir, 0o700);
   const suffix = `${process.pid}-${randomBytes(4).toString('hex')}`;
@@ -366,7 +469,8 @@ export async function generatePdf({ home, profileId, input, agentBrowserVersion,
       writeFileSync(tmpPdf, printed, { mode: 0o600 });
     } catch (err) {
       if (err instanceof UserError) throw err;
-      throw new UserError(`cv-apply could not print the CV page in its own browser window (${scrub(err?.message ?? err, href, cdpUrl)}). Nothing was saved; a new link uses one more CVBuilderKit download.`);
+      const cause = printFailureCause(err, [href, printToken, printToken ? encodeURIComponent(printToken) : '', cdpUrl].filter(Boolean));
+      throw new UserError(`cv-apply could not print the CV page in its own browser window: ${cause}. Nothing was saved; a new link uses one more CVBuilderKit download.`);
     } finally {
       try {
         browser.close();
