@@ -31,7 +31,7 @@ const RULES = [
   { category: 'link', scopes: ['global', 'never'], sensitive: false, phrases: ['linkedin', 'github', 'portfolio', 'website', 'personal site', 'twitter', 'url'], stems: [] },
 ];
 const OTHER = { category: 'other', scopes: ['never'], sensitive: false };
-const CURRENCY_CODES = ['USD', 'EUR', 'GBP', 'CAD', 'AUD', 'NZD', 'SGD', 'VND', 'JPY', 'INR', 'PLN', 'CHF', 'SEK', 'NOK', 'DKK', 'HKD', 'CNY'];
+export const CURRENCY_CODES = ['USD', 'EUR', 'GBP', 'CAD', 'AUD', 'NZD', 'SGD', 'VND', 'JPY', 'INR', 'PLN', 'CHF', 'SEK', 'NOK', 'DKK', 'HKD', 'CNY'];
 const CURRENCY_SYMBOLS = [['us$', 'USD'], ['£', 'GBP'], ['€', 'EUR'], ['₫', 'VND']];
 const PERIODS = [['year', ['per year', 'a year', 'annual', 'annually', 'yearly', 'per annum']], ['month', ['per month', 'a month', 'monthly']], ['hour', ['per hour', 'an hour', 'hourly']]];
 const WORK_PHRASES = ['work from home', 'on site', 'in office', 'fully remote'];
@@ -56,7 +56,13 @@ const STANDARD_KEYS = {
   years: ['topic', 'value'],
   relocation: ['topic', 'value'],
 };
-const STANDARD_NOTE = 'A per-question answer saved with question answer always wins over a standard answer. Standard answers stay on this computer and are not synced with CVBuilderKit.';
+const STANDARD_NOTE = 'A per-question answer saved with question answer always wins over a standard answer. Standard answers sync with your CVBuilderKit Application answers page when you run question sync; diversity (EEO), background-check and legal-consent answers never leave this computer.';
+const INVISIBLE_RANGES = [[0xad, 0xad], [0x61c, 0x61c], [0x180e, 0x180e], [0x200b, 0x200f], [0x202a, 0x202e], [0x2060, 0x2064], [0x2066, 0x206f], [0xfeff, 0xfeff]];
+const INVISIBLE = new RegExp(`[${INVISIBLE_RANGES.map(([from, to]) => `${String.fromCharCode(from)}-${String.fromCharCode(to)}`).join('')}]`, 'g');
+
+export function normalizeRegionKey(raw) {
+  return String(raw ?? '').replace(INVISIBLE, '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+}
 const NEGATION_WORDS = new Set(['not', 'no', 'never', 'neither', 'nor', 'without', 'unable', 'cannot', 'ineligible', 'exempt', 'except', 't', 'dont', 'wont', 'arent', 'cant', 'isnt', 'doesnt', 'didnt', 'havent', 'hasnt', 'wouldnt', 'couldnt']);
 const OVERALL_YEARS_WORDS = new Set(['how', 'many', 'years', 'year', 'of', 'total', 'overall', 'professional', 'work', 'working', 'experience', 'do', 'you', 'have', 'what', 'is', 'your', 'number', 'full', 'time', 'paid']);
 const AUTHORISED_WORDS = new Set(['are', 'you', 'legally', 'lawfully', 'authorized', 'authorised', 'eligible', 'to', 'work', 'in', 'the', 'for', 'which', 'country', 'applying', 'apply', 'this', 'role', 'position', 'job', 'location', 'do', 'have', 'right', 'is', 'currently']);
@@ -312,6 +318,7 @@ export function syncStateOf(doc) {
   if (typeof sync.boundAt !== 'string') sync.boundAt = null;
   if (typeof sync.lastSyncAt !== 'string') sync.lastSyncAt = null;
   if (!Array.isArray(sync.tombstones)) sync.tombstones = [];
+  if (!Array.isArray(sync.preservedLocalStandard)) sync.preservedLocalStandard = [];
   return sync;
 }
 
@@ -950,8 +957,13 @@ export function setStandardAnswer(home, input, { now = new Date().toISOString() 
   return updateDocument(home, 'questions', (doc) => {
     const standard = standardOf(doc);
     const index = standard.findIndex((item) => item.topic === topic && item.country === country && item.currency === currency);
-    if (index >= 0) standard.splice(index, 1);
-    else if (standard.length >= MAX_STANDARD) throw new UserError(`cv-apply already keeps ${MAX_STANDARD} standard answers; remove one with question standard forget first.`);
+    if (index >= 0) {
+      const existing = standard[index];
+      if (existing.remote && typeof existing.remote.id === 'string') entry.remote = { ...existing.remote };
+      standard.splice(index, 1);
+    } else if (standard.length >= MAX_STANDARD) {
+      throw new UserError(`cv-apply already keeps ${MAX_STANDARD} standard answers; remove one with question standard forget first.`);
+    }
     standard.push(entry);
     return { saved: publicStandard(entry), replaced: index >= 0, reuse: standardNote(entry), note: STANDARD_NOTE };
   });
@@ -967,6 +979,224 @@ export const ONBOARDING_QUESTION_IDS = Object.freeze({
   yearsExperience: 'onboarding-years-experience',
   relocation: 'onboarding-relocation',
 });
+
+export const STANDARD_REMOTE_SPECS = Object.freeze({
+  'work-authorisation': Object.freeze({
+    topic: 'work-authorisation',
+    questionId: ONBOARDING_QUESTION_IDS.workAuthorisation,
+    label: 'Work authorisation in this country or region',
+    category: 'work-authorisation',
+    kind: 'yes-no',
+    options: Object.freeze(['Yes', 'No']),
+    scope: 'region',
+  }),
+  sponsorship: Object.freeze({
+    topic: 'sponsorship',
+    questionId: ONBOARDING_QUESTION_IDS.visaSponsorship,
+    label: 'Visa sponsorship requirement in this country or region',
+    category: 'work-authorisation',
+    kind: 'yes-no',
+    options: Object.freeze(['Yes', 'No']),
+    scope: 'region',
+  }),
+  salary: Object.freeze({
+    topic: 'salary',
+    questionId: ONBOARDING_QUESTION_IDS.salary,
+    label: 'Expected salary',
+    category: 'salary',
+    kind: 'number',
+    options: Object.freeze([]),
+    scope: 'currency',
+  }),
+  notice: Object.freeze({
+    topic: 'notice',
+    questionId: ONBOARDING_QUESTION_IDS.noticePeriod,
+    label: 'Notice period',
+    category: 'notice',
+    kind: 'text',
+    options: Object.freeze([]),
+    scope: 'global',
+  }),
+  years: Object.freeze({
+    topic: 'years',
+    questionId: ONBOARDING_QUESTION_IDS.yearsExperience,
+    label: 'Years of experience',
+    category: 'years',
+    kind: 'number',
+    options: Object.freeze([]),
+    scope: 'global',
+  }),
+  relocation: Object.freeze({
+    topic: 'relocation',
+    questionId: ONBOARDING_QUESTION_IDS.relocation,
+    label: 'Openness to relocation',
+    category: 'relocation',
+    kind: 'yes-no',
+    options: Object.freeze(['Yes', 'No']),
+    scope: 'global',
+  }),
+});
+
+export const STANDARD_TOPIC_BY_QUESTION_ID = Object.freeze(
+  Object.fromEntries(Object.values(STANDARD_REMOTE_SPECS).map((spec) => [spec.questionId, spec.topic])),
+);
+
+export const NON_STANDARD_ONBOARDING_IDS = new Set([
+  ONBOARDING_QUESTION_IDS.workType,
+  ONBOARDING_QUESTION_IDS.preferredLocation,
+]);
+
+export const ALL_ONBOARDING_QUESTION_IDS = new Set(Object.values(ONBOARDING_QUESTION_IDS));
+
+export function standardEntryKey({ topic, country = null, currency = null }) {
+  return `${topic}::${country ?? ''}::${currency ?? ''}`;
+}
+
+export function compareRemoteRecordsNewestFirst(a, b) {
+  const aUpdated = typeof a?.updatedAt === 'string' && a.updatedAt ? a.updatedAt : null;
+  const bUpdated = typeof b?.updatedAt === 'string' && b.updatedAt ? b.updatedAt : null;
+  if (aUpdated !== null && bUpdated !== null && aUpdated !== bUpdated) {
+    const aMs = Date.parse(aUpdated.includes('T') ? aUpdated : `${aUpdated.replace(' ', 'T')}Z`);
+    const bMs = Date.parse(bUpdated.includes('T') ? bUpdated : `${bUpdated.replace(' ', 'T')}Z`);
+    if (Number.isFinite(aMs) && Number.isFinite(bMs) && aMs !== bMs) return bMs - aMs;
+    return bUpdated < aUpdated ? -1 : 1;
+  }
+  const aId = typeof a?.id === 'string' ? a.id : null;
+  const bId = typeof b?.id === 'string' ? b.id : null;
+  if (aId !== null && bId !== null && aId !== bId) {
+    return aId < bId ? -1 : 1;
+  }
+  return 0;
+}
+
+export function parseOnboardingStandardRecord(record, { strict = false } = {}) {
+  if (!record || typeof record !== 'object') {
+    return { ok: false, reason: 'not a standard onboarding record', details: {} };
+  }
+  const topic = STANDARD_TOPIC_BY_QUESTION_ID[record.questionId];
+  if (!topic) {
+    return { ok: false, reason: 'not a standard onboarding question', details: { questionId: record.questionId ?? null } };
+  }
+  const spec = STANDARD_REMOTE_SPECS[topic];
+  if (strict) {
+    if (record.category !== spec.category) {
+      return {
+        ok: false,
+        reason: `CVBuilderKit category ${JSON.stringify(record.category ?? null)} does not match ${spec.category}`,
+        details: {},
+      };
+    }
+    if (record.scope !== spec.scope) {
+      return {
+        ok: false,
+        reason: `CVBuilderKit scope ${JSON.stringify(record.scope ?? null)} does not match ${spec.scope}`,
+        details: {},
+      };
+    }
+  }
+
+  if (topic === 'work-authorisation' || topic === 'sponsorship') {
+    if (strict && record.kind !== 'yes-no') {
+      return {
+        ok: false,
+        reason: `CVBuilderKit kind ${JSON.stringify(record.kind ?? null)} must be yes-no for ${topic}`,
+        details: { scopeKey: record.scopeKey ?? null },
+      };
+    }
+    const value = normalizeYesNo(record.value);
+    const rawRegion = record.scope === 'region' && typeof record.scopeKey === 'string' ? record.scopeKey : '';
+    const country = strict
+      ? parseCountryInput(rawRegion)
+      : (parseCountryInput(rawRegion) ?? placeCountry(rawRegion));
+    if (!value) {
+      return {
+        ok: false,
+        reason: strict ? `${topic} answer on CVBuilderKit must be Yes or No` : 'Missing valid country or Yes/No value.',
+        details: { scopeKey: record.scopeKey ?? null },
+      };
+    }
+    if (!country) {
+      return {
+        ok: false,
+        reason: strict
+          ? 'the country or region is not a single country cv-apply recognises, so it is left as it is on CVBuilderKit'
+          : 'Missing valid country or Yes/No value.',
+        details: { scopeKey: record.scopeKey ?? null },
+      };
+    }
+    return { ok: true, entry: { topic, value, country, currency: null, scopeKey: rawRegion } };
+  }
+
+  if (topic === 'salary') {
+    const rawCurr = record.scope === 'currency' && typeof record.scopeKey === 'string' ? record.scopeKey.trim() : '';
+    const match = /^([A-Z]{3})\/(year|month|hour)$/.exec(rawCurr);
+    if (!match || !CURRENCY_CODES.includes(match[1])) {
+      return {
+        ok: false,
+        reason: strict
+          ? `salary currency ${JSON.stringify(rawCurr || null)} is not supported by cv-apply`
+          : 'Unsupported salary currency or invalid salary value.',
+        details: { currency: rawCurr || null },
+      };
+    }
+    if (strict) {
+      if (record.kind !== 'number' || typeof record.value !== 'number' || !Number.isFinite(record.value) || record.value < 0 || record.value > MAX_NUMBER_ANSWER) {
+        return {
+          ok: false,
+          reason: 'CVBuilderKit onboarding salary must be a single non-negative number, so this value is left as it is on CVBuilderKit',
+          details: { currency: rawCurr },
+        };
+      }
+      return { ok: true, entry: { topic, value: String(record.value), country: null, currency: rawCurr, scopeKey: rawCurr } };
+    }
+    const rawVal = typeof record.value === 'number' && Number.isFinite(record.value)
+      ? String(record.value)
+      : typeof record.value === 'string'
+        ? record.value.trim()
+        : '';
+    if (!rawVal || rawVal.includes('\n') || rawVal.length > MAX_STANDARD_TEXT) {
+      return { ok: false, reason: 'Unsupported salary currency or invalid salary value.', details: { currency: rawCurr || null } };
+    }
+    return { ok: true, entry: { topic, value: rawVal, country: null, currency: rawCurr, scopeKey: rawCurr } };
+  }
+
+  if (topic === 'notice') {
+    if (strict && record.kind !== 'text') {
+      return { ok: false, reason: `CVBuilderKit kind ${JSON.stringify(record.kind ?? null)} must be text for notice`, details: {} };
+    }
+    const rawVal = typeof record.value === 'number' && Number.isFinite(record.value)
+      ? String(record.value)
+      : typeof record.value === 'string'
+        ? record.value.trim()
+        : '';
+    if (!rawVal || rawVal.includes('\n') || rawVal.length > MAX_STANDARD_TEXT) {
+      return { ok: false, reason: strict ? `notice period must be one line of at most ${MAX_STANDARD_TEXT} characters` : 'Invalid notice period value.', details: {} };
+    }
+    return { ok: true, entry: { topic, value: rawVal, country: null, currency: null, scopeKey: null } };
+  }
+
+  if (topic === 'years') {
+    if (strict && record.kind !== 'number') {
+      return { ok: false, reason: `CVBuilderKit kind ${JSON.stringify(record.kind ?? null)} must be number for years`, details: {} };
+    }
+    const num = strict
+      ? (typeof record.value === 'number' ? record.value : Number.NaN)
+      : (typeof record.value === 'number' ? record.value : typeof record.value === 'string' && record.value.trim() !== '' ? Number(record.value) : Number.NaN);
+    if (!Number.isFinite(num) || num < 0 || num > MAX_STANDARD_YEARS) {
+      return { ok: false, reason: strict ? `years of experience must be from 0 to ${MAX_STANDARD_YEARS}` : 'Invalid years of experience value.', details: {} };
+    }
+    return { ok: true, entry: { topic, value: num, country: null, currency: null, scopeKey: null } };
+  }
+
+  if (strict && record.kind !== 'yes-no') {
+    return { ok: false, reason: `CVBuilderKit kind ${JSON.stringify(record.kind ?? null)} must be yes-no for relocation`, details: {} };
+  }
+  const value = normalizeYesNo(record.value);
+  if (!value) {
+    return { ok: false, reason: strict ? 'relocation answer on CVBuilderKit must be Yes or No' : 'Invalid relocation Yes/No value.', details: {} };
+  }
+  return { ok: true, entry: { topic, value, country: null, currency: null, scopeKey: null } };
+}
 
 function readFormSafe(home, jobId) {
   if (!JOB_ID.test(String(jobId ?? '')) || !formExists(home, jobId)) return null;
@@ -1223,6 +1453,7 @@ export function extractOnboardingAnswers(pages, { accountEmail } = {}) {
   let preferredLocation = null;
   const suggestions = new Map();
   const skipped = [];
+  const allRecords = [];
 
   for (let index = 0; index < pages.length; index += 1) {
     const page = pages[index];
@@ -1238,62 +1469,40 @@ export function extractOnboardingAnswers(pages, { accountEmail } = {}) {
     }
     const answers = Array.isArray(page.answers) ? page.answers : [];
     for (const record of answers) {
-      if (!record || typeof record !== 'object') continue;
-      const qid = record.questionId;
-      if (qid === ONBOARDING_QUESTION_IDS.workType) {
+      if (record && typeof record === 'object') allRecords.push(record);
+    }
+  }
+
+  allRecords.sort(compareRemoteRecordsNewestFirst);
+
+  for (const record of allRecords) {
+    const qid = record.questionId;
+    if (qid === ONBOARDING_QUESTION_IDS.workType) {
+      if (workTypes.length === 0) {
         const parsed = normalizeOnboardingWorkTypes(record.value);
         if (parsed.length > 0) workTypes = parsed;
-      } else if (qid === ONBOARDING_QUESTION_IDS.preferredLocation) {
+      }
+    } else if (qid === ONBOARDING_QUESTION_IDS.preferredLocation) {
+      if (preferredLocation === null) {
         const raw = Array.isArray(record.value) ? record.value.filter((item) => typeof item === 'string' && item.trim()).join(', ') : typeof record.value === 'string' ? record.value.trim() : '';
         if (raw) preferredLocation = raw;
-      } else if (qid === ONBOARDING_QUESTION_IDS.workAuthorisation || qid === ONBOARDING_QUESTION_IDS.visaSponsorship) {
-        const topic = qid === ONBOARDING_QUESTION_IDS.workAuthorisation ? 'work-authorisation' : 'sponsorship';
-        const value = normalizeYesNo(record.value);
-        const rawRegion = record.scope === 'region' && typeof record.scopeKey === 'string' ? record.scopeKey : '';
-        const country = parseCountryInput(rawRegion) ?? placeCountry(rawRegion);
-        if (!value || !country) {
-          skipped.push({ questionId: qid, scopeKey: record.scopeKey ?? null, value: record.value ?? null, reason: 'Missing valid country or Yes/No value.' });
-          continue;
+      }
+    } else if (STANDARD_TOPIC_BY_QUESTION_ID[qid]) {
+      const parsed = parseOnboardingStandardRecord(record, { strict: false });
+      if (!parsed.ok) {
+        skipped.push({ questionId: qid, ...(parsed.details ?? {}), value: record.value ?? null, reason: parsed.reason });
+        continue;
+      }
+      const key = standardEntryKey(parsed.entry);
+      if (!suggestions.has(key)) {
+        const { topic, value, country, currency } = parsed.entry;
+        if (topic === 'work-authorisation' || topic === 'sponsorship') {
+          suggestions.set(key, { topic, value, country, countryName: countryName(country) });
+        } else if (topic === 'salary') {
+          suggestions.set(key, { topic, value, currency });
+        } else {
+          suggestions.set(key, { topic, value });
         }
-        suggestions.set(`${topic}:${country}`, { topic, value, country, countryName: countryName(country) });
-      } else if (qid === ONBOARDING_QUESTION_IDS.salary) {
-        const rawCurr = record.scope === 'currency' && typeof record.scopeKey === 'string' ? record.scopeKey.trim() : '';
-        const match = /^([A-Z]{3})\/(year|month|hour)$/.exec(rawCurr);
-        const rawVal = typeof record.value === 'number' && Number.isFinite(record.value)
-          ? String(record.value)
-          : typeof record.value === 'string'
-            ? record.value.trim()
-            : '';
-        if (!match || !CURRENCY_CODES.includes(match[1]) || !rawVal || rawVal.includes('\n') || rawVal.length > MAX_STANDARD_TEXT) {
-          skipped.push({ questionId: qid, currency: rawCurr || null, value: record.value ?? null, reason: 'Unsupported salary currency or invalid salary value.' });
-          continue;
-        }
-        suggestions.set(`salary:${rawCurr}`, { topic: 'salary', value: rawVal, currency: rawCurr });
-      } else if (qid === ONBOARDING_QUESTION_IDS.noticePeriod) {
-        const rawVal = typeof record.value === 'number' && Number.isFinite(record.value)
-          ? String(record.value)
-          : typeof record.value === 'string'
-            ? record.value.trim()
-            : '';
-        if (!rawVal || rawVal.includes('\n') || rawVal.length > MAX_STANDARD_TEXT) {
-          skipped.push({ questionId: qid, value: record.value ?? null, reason: 'Invalid notice period value.' });
-          continue;
-        }
-        suggestions.set('notice', { topic: 'notice', value: rawVal });
-      } else if (qid === ONBOARDING_QUESTION_IDS.yearsExperience) {
-        const num = typeof record.value === 'number' ? record.value : typeof record.value === 'string' && record.value.trim() !== '' ? Number(record.value) : Number.NaN;
-        if (!Number.isFinite(num) || num < 0 || num > MAX_STANDARD_YEARS) {
-          skipped.push({ questionId: qid, value: record.value ?? null, reason: 'Invalid years of experience value.' });
-          continue;
-        }
-        suggestions.set('years', { topic: 'years', value: num });
-      } else if (qid === ONBOARDING_QUESTION_IDS.relocation) {
-        const value = normalizeYesNo(record.value);
-        if (!value) {
-          skipped.push({ questionId: qid, value: record.value ?? null, reason: 'Invalid relocation Yes/No value.' });
-          continue;
-        }
-        suggestions.set('relocation', { topic: 'relocation', value });
       }
     }
   }
@@ -1307,7 +1516,7 @@ export function extractOnboardingAnswers(pages, { accountEmail } = {}) {
   };
 }
 
-export function forgetStandardAnswer(home, rawTopic, qualifier = null) {
+export function forgetStandardAnswer(home, rawTopic, qualifier = null, { now = new Date().toISOString() } = {}) {
   const topic = standardTopic(rawTopic);
   const keys = STANDARD_KEYS[topic];
   let country = null;
@@ -1326,6 +1535,9 @@ export function forgetStandardAnswer(home, rawTopic, qualifier = null) {
     const index = standard.findIndex((item) => item.topic === topic && item.country === country && item.currency === currency);
     if (index < 0) throw new UserError(`No standard answer is saved for ${topic}${country ? ` in ${countryName(country)}` : ''}${currency ? ` in ${currency}` : ''}; run question standard to see them.`);
     const [removed] = standard.splice(index, 1);
+    if (removed.remote && typeof removed.remote.id === 'string') {
+      tombstoneLinked(doc, STANDARD_REMOTE_SPECS[topic].questionId, [removed], now);
+    }
     return { removed: publicStandard(removed) };
   });
 }
