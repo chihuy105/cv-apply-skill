@@ -45,6 +45,7 @@ import { parseSearchUrl } from './lib/search-url.mjs';
 import { listApplications, listJobs, markApplicationSynced, recordApplication, selectJobs, unselectJobs, updateApplication } from './lib/applications.mjs';
 import { abortBrowserApply, startBrowserApply } from './lib/browser-apply.mjs';
 import { abortApply, completeSubmit, forgetSubmission, listPending, prepareApply, readyApply, releaseHold, removePending } from './lib/apply.mjs';
+import { prepareHandoff } from './lib/handoff.mjs';
 import { closeApplyWindow, fillApply, questionsApply, resultApply, reviewApply, sendApply } from './lib/apply-run.mjs';
 import { createFormBrowser } from './lib/form-browser.mjs';
 import { createLinkedInBrowser } from './lib/linkedin-browser.mjs';
@@ -91,6 +92,7 @@ const USAGE = `Usage: cv-apply <command>
   apply list [--status <s...>] [--unsynced]
   apply questions <jobId> [--route <id|source>]  (reads a Greenhouse, Lever or Ashby job's application form; an Ashby form in a read-only window; sends nothing)
   apply prepare <jobId> [--route <id|source>] [--allow-same-company] [--unattended]  (builds and checks the apply plan; sends nothing)
+  apply handoff <jobId> [--open] [--reveal] [--allow-same-company] [--route <id|source>] [--profile <id>]  (stages a private CV PDF and prepares an Apply Pack for manual submission; optional --open opens the link in your OS browser and --reveal highlights the PDF in Finder/Explorer)
   apply ready  (read-only: every shortlisted job's blockers and open questions, and applications not on CVBuilderKit yet)
   apply browser-start <jobId> [--route chrome|devtools|other] / apply browser-abort <jobId>  (marks an application you submit in another browser; no other application starts until it is recorded or dropped)
   apply fill <jobId>            (fills the job's Greenhouse, Lever or Ashby form in its own window and stops for review with a send token; sends nothing)
@@ -324,6 +326,8 @@ async function run(argv) {
       confirmed: { type: 'boolean' },
       'allow-same-company': { type: 'boolean' },
       route: { type: 'string' },
+      open: { type: 'boolean' },
+      reveal: { type: 'boolean' },
       unattended: { type: 'boolean' },
       token: { type: 'string' },
       bind: { type: 'boolean' },
@@ -533,6 +537,18 @@ async function run(argv) {
       }
       if (sub === 'prepare' && rest.length === 1) {
         print(prepareApply(home, rest[0], { allowSameCompany: values['allow-same-company'] === true, unattended: values.unattended === true, route: optionalRoute(values.route) }));
+        return 0;
+      }
+      if (sub === 'handoff' && rest.length === 1) {
+        const profiles = values.profile ?? [];
+        if (profiles.length > 1) throw new UserError('apply handoff takes at most one --profile <id>.');
+        print(await prepareHandoff(home, rest[0], {
+          open: values.open === true,
+          reveal: values.reveal === true,
+          allowSameCompany: values['allow-same-company'] === true,
+          route: optionalRoute(values.route),
+          profileId: profiles[0] ?? null,
+        }));
         return 0;
       }
       if (sub === 'fill' && rest.length === 1) {
