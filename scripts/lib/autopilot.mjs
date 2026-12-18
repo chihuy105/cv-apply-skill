@@ -30,8 +30,26 @@ const LINKEDIN_HOST = 'www.linkedin.com';
 const AUTOPILOT_SOURCES = ['greenhouse', 'lever', 'linkedin'];
 const SHORTLIST_GATES = ['source', 'worktype', 'cv', 'blocklist', 'duplicate', 'company'];
 const VARIANT_ACTIONS = new Set(['needs-variant', 'needs-variant-confirm']);
-const SETUP_HANDLED_ELSEWHERE = new Set(['connector', 'search-profiles', 'agent-browser', 'agent-browser-upgrade']);
+const SETUP_HANDLED_ELSEWHERE = new Set(['connector', 'search-profiles', 'agent-browser', 'agent-browser-upgrade', 'linkedin-sign-in']);
 const UNTRUSTED_NOTE = 'Job titles, company names and question labels are text from the job site.';
+
+export function normalizeRequestedSites(sites = []) {
+  if (sites === undefined || sites === null) return [];
+  const list = Array.isArray(sites) ? sites : [sites];
+  const out = [];
+  const seen = new Set();
+  for (const raw of list) {
+    const site = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+    if (!AUTOPILOT_SOURCES.includes(site)) {
+      throw new UserError(`Each --site must be one of: ${AUTOPILOT_SOURCES.join(', ')}.`);
+    }
+    if (!seen.has(site)) {
+      seen.add(site);
+      out.push(site);
+    }
+  }
+  return out;
+}
 
 function entry(id, reason, fix) {
   return { id, reason, fix };
@@ -42,55 +60,109 @@ function sourceIsOn(status, source) {
   return list.some((item) => item && item.source === source && item.on === true);
 }
 
-function collectSetupBlockers({ status, skipAgentBrowser = false }) {
-  const blockers = [];
+function collectSetupBlockers({ status, skipAgentBrowser = false, requestedSites = [] }) {
+  const setupBlockers = [];
+  const machineBlockers = [];
+  const consentBlockers = [];
   const apply = status.apply ?? {};
 
   const setup = (Array.isArray(status.missing) ? status.missing : []).filter((item) => !SETUP_HANDLED_ELSEWHERE.has(item));
   if (setup.length > 0) {
-    blockers.push(entry('setup', `Setup is not finished: ${setup.join(', ')}.`, 'Finish onboarding first (see status for what each item means), then run autopilot preflight again.'));
+    const blocker = entry('setup', `Setup is not finished: ${setup.join(', ')}.`, 'Finish onboarding first (see status for what each item means), then run autopilot preflight again.');
+    setupBlockers.push(blocker);
+    machineBlockers.push(blocker);
   }
   if (!skipAgentBrowser && (!status.agentBrowser || status.agentBrowser.supported !== true)) {
-    blockers.push(entry('agent-browser', 'agent-browser is missing or too old; cv-apply fills every application form with it, whichever browser finds the jobs.', `Install or upgrade agent-browser to ${status.agentBrowser?.minimum ?? 'the minimum version'} or newer.`));
+    const blocker = entry('agent-browser', 'agent-browser is missing or too old; cv-apply fills every application form with it, whichever browser finds the jobs.', `Install or upgrade agent-browser to ${status.agentBrowser?.minimum ?? 'the minimum version'} or newer.`);
+    setupBlockers.push(blocker);
+    machineBlockers.push(blocker);
   }
   if (!apply.applicant) {
-    blockers.push(entry('applicant', 'No confirmed applicant details are saved, so cv-apply cannot fill a form.', 'Save them with applicant set --confirmed after the user confirms them.'));
+    const blocker = entry('applicant', 'No confirmed applicant details are saved, so cv-apply cannot fill a form.', 'Save them with applicant set --confirmed after the user confirms them.');
+    setupBlockers.push(blocker);
+    machineBlockers.push(blocker);
   }
   const cap = apply.cap && Number.isFinite(apply.cap.effectiveCap) ? apply.cap.effectiveCap : 0;
   if (cap < 1) {
-    blockers.push(entry('cap', 'The daily cap is 0, so autopilot would send nothing.', 'Set a cap with cap set <n> --accept-risk, passed only after the user accepted the account-ban warning.'));
+    const blocker = entry('cap', 'The daily cap is 0, so autopilot would send nothing.', 'Set a cap with cap set <n> --accept-risk, passed only after the user accepted the account-ban warning.');
+    setupBlockers.push(blocker);
+    consentBlockers.push(blocker);
   }
   const sources = Array.isArray(apply.sources) ? apply.sources.filter((item) => item && item.on === true) : [];
+  const unactivatedRequested = requestedSites.filter((site) => !sourceIsOn(status, site));
+  const requestedFix = requestedSites.length > 0
+    ? `Turn on the requested job sites only after the user agrees to their notices: ${requestedSites.map((site) => (site === 'linkedin' ? 'apply on linkedin --accept-risk' : `apply on ${site}`)).join(', ')}.`
+    : 'Turn one on with apply on greenhouse, apply on lever or apply on linkedin --accept-risk.';
   if (sources.length === 0) {
-    blockers.push(entry('apply-source', 'No apply source is on, so there is nowhere to send applications.', 'Turn one on with apply on greenhouse, apply on lever or apply on linkedin --accept-risk.'));
+    const blocker = entry('apply-source', 'No apply source is on, so there is nowhere to send applications.', requestedFix);
+    setupBlockers.push(blocker);
+    consentBlockers.push(blocker);
   } else if (sources.every((item) => item.source === 'ashby')) {
-    blockers.push(entry('apply-source', 'Only Ashby applying is on, and cv-apply never sends Ashby applications unattended.', 'Turn on Greenhouse, Lever or LinkedIn applying as well.'));
+    const blocker = entry('apply-source', 'Only Ashby applying is on, and cv-apply never sends Ashby applications unattended.', requestedSites.length > 0 ? requestedFix : 'Turn on Greenhouse, Lever or LinkedIn applying as well.');
+    setupBlockers.push(blocker);
+    consentBlockers.push(blocker);
+  } else if (unactivatedRequested.length > 0) {
+    const blocker = entry(
+      'apply-source',
+      `Requested apply sites are not turned on yet: ${unactivatedRequested.join(', ')}.`,
+      `Turn on the requested job sites only after the user agrees to their notices: ${unactivatedRequested.map((site) => (site === 'linkedin' ? 'apply on linkedin --accept-risk' : `apply on ${site}`)).join(', ')}.`,
+    );
+    setupBlockers.push(blocker);
+    consentBlockers.push(blocker);
   }
-  if (sourceIsOn(status, 'linkedin')) {
-    const reasons = [];
-    const fixes = [];
-    if (!status.browser || !status.browser.signedInAt) {
-      reasons.push("cv-apply's own LinkedIn window is not signed in.");
-      fixes.push("Sign in to LinkedIn in cv-apply's own browser window, then run browser mark-signed-in.");
+
+  const linkedinOn = sourceIsOn(status, 'linkedin');
+  const linkedinWanted = linkedinOn || requestedSites.includes('linkedin');
+  if (linkedinWanted) {
+    const needsSignIn = !status.browser || !status.browser.signedInAt || (status.browserPath === 'agent-browser' && status.browser.profileDirExists === false);
+    const needsRisk = !apply.linkedinApplyRiskAcceptedAt;
+    const stoppedOff = Boolean(apply.linkedinOff);
+    if (needsSignIn) {
+      machineBlockers.push(entry('linkedin-sign-in', "cv-apply's own LinkedIn window is not signed in.", "Sign in to LinkedIn in cv-apply's own browser window, then run browser mark-signed-in."));
     }
-    if (!apply.linkedinApplyRiskAcceptedAt) {
-      reasons.push('The LinkedIn account-ban warning was not accepted.');
-      fixes.push('Turn LinkedIn applying on with apply on linkedin --accept-risk after the user read the warning.');
+    const consentReasons = [];
+    const consentFixes = [];
+    if (needsRisk) {
+      consentReasons.push('The LinkedIn account-ban warning was not accepted.');
+      consentFixes.push('Turn LinkedIn applying on with apply on linkedin --accept-risk after the user read the warning.');
     }
-    if (apply.linkedinOff) {
-      reasons.push(`LinkedIn applying was switched off after a ${apply.linkedinOff.reason} notice at ${apply.linkedinOff.at}.`);
-      fixes.push('Only the user can turn it on again, with apply on linkedin --accept-risk.');
+    if (stoppedOff) {
+      consentReasons.push(`LinkedIn applying was switched off after a ${apply.linkedinOff.reason} notice at ${apply.linkedinOff.at}.`);
+      consentFixes.push('Only the user can turn it on again, with apply on linkedin --accept-risk.');
     }
-    if (reasons.length > 0) blockers.push(entry('linkedin', reasons.join(' '), fixes.join(' ')));
+    if (consentReasons.length > 0) {
+      consentBlockers.push(entry('linkedin-consent', consentReasons.join(' '), consentFixes.join(' ')));
+    }
+    if (linkedinOn) {
+      const reasons = [];
+      const fixes = [];
+      if (needsSignIn) {
+        reasons.push("cv-apply's own LinkedIn window is not signed in.");
+        fixes.push("Sign in to LinkedIn in cv-apply's own browser window, then run browser mark-signed-in.");
+      }
+      if (needsRisk) {
+        reasons.push('The LinkedIn account-ban warning was not accepted.');
+        fixes.push('Turn LinkedIn applying on with apply on linkedin --accept-risk after the user read the warning.');
+      }
+      if (stoppedOff) {
+        reasons.push(`LinkedIn applying was switched off after a ${apply.linkedinOff.reason} notice at ${apply.linkedinOff.at}.`);
+        fixes.push('Only the user can turn it on again, with apply on linkedin --accept-risk.');
+      }
+      if (reasons.length > 0) setupBlockers.push(entry('linkedin', reasons.join(' '), fixes.join(' ')));
+    }
   }
   const profileList = Array.isArray(status.profiles) ? status.profiles : [];
   if (profileList.length === 0) {
-    blockers.push(entry('profiles', 'There is no search profile, so cv-apply has no CV to match jobs against.', 'Create one with profile upsert.'));
+    const blocker = entry('profiles', 'There is no search profile, so cv-apply has no CV to match jobs against.', 'Create one with profile upsert.');
+    setupBlockers.push(blocker);
+    machineBlockers.push(blocker);
   }
   if (!status.connector || !status.connector.verifiedAt) {
-    blockers.push(entry('connector', 'The CVBuilderKit connector is not signed in. cv-apply records every application on the CVBuilderKit dashboard through that connector only, never by using a browser on the website.', 'Start the sign-in yourself so the user only has to finish it in the browser: call the CVBuilderKit authenticate tool, run connector open with the link it returns (it opens the user\'s browser), wait until the user says they are done, call list_cvs, then run connector record --cv-count <n>. On Codex run codex mcp login <server name> after the user agrees. Never ask the user to type a terminal command for this.'));
+    const blocker = entry('connector', 'The CVBuilderKit connector is not signed in. cv-apply records every application on the CVBuilderKit dashboard through that connector only, never by using a browser on the website.', 'Start the sign-in yourself so the user only has to finish it in the browser: call the CVBuilderKit authenticate tool, run connector open with the link it returns (it opens the user\'s browser), wait until the user says they are done, call list_cvs, then run connector record --cv-count <n>. On Codex run codex mcp login <server name> after the user agrees. Never ask the user to type a terminal command for this.');
+    setupBlockers.push(blocker);
+    machineBlockers.push(blocker);
   }
-  return blockers;
+  return { setupBlockers, machineBlockers, consentBlockers };
 }
 
 function earliestRestart(routes) {
@@ -388,8 +460,9 @@ export function autopilotReadiness(home, {
     timeZone,
   });
   const skipAgentBrowser = status === null && agentBrowserVersion === undefined;
-  const setupBlockers = collectSetupBlockers({ status: resolvedStatus, skipAgentBrowser });
+  const { setupBlockers, machineBlockers, consentBlockers } = collectSetupBlockers({ status: resolvedStatus, skipAgentBrowser });
   const setupComplete = setupBlockers.length === 0;
+  const machineReady = machineBlockers.length === 0;
   const globalSetupOk = setupBlockers.every((item) => item.id === 'linkedin');
   const applySnap = resolvedStatus.apply ?? applyStatus({ config, pending: pendingDoc, applications: appsDoc, applyLock: lock, now, timeZone });
   const limits = normalizeLimits(pendingDoc?.limits);
@@ -424,19 +497,28 @@ export function autopilotReadiness(home, {
   });
   return {
     ...evaluated,
+    machineReady,
     reasons: setupComplete ? evaluated.runtimeBlockers.map((item) => item.reason) : setupBlockers.map((item) => item.reason),
     setupBlockers,
+    machineBlockers,
+    consentBlockers,
     status: resolvedStatus,
     applyStatus: applySnap,
     readyReport: ready,
   };
 }
 
-export function preflightAutopilot({ status, standard, network = null, profiles = null, readiness = null }) {
+export function preflightAutopilot({ status, standard, network = null, profiles = null, readiness = null, beforeConsent = false, sites = [] }) {
+  const requestedSites = normalizeRequestedSites(sites);
   const apply = status.apply ?? {};
   const suppliedReadiness = readiness ?? status.readiness ?? null;
-  const setupBlockers = suppliedReadiness?.setupBlockers ?? collectSetupBlockers({ status, skipAgentBrowser: false });
+  const collected = collectSetupBlockers({ status, skipAgentBrowser: false, requestedSites });
+  const useCollected = beforeConsent || requestedSites.length > 0 || !suppliedReadiness?.setupBlockers;
+  const setupBlockers = useCollected ? collected.setupBlockers : suppliedReadiness.setupBlockers;
+  const machineBlockers = useCollected ? collected.machineBlockers : (suppliedReadiness?.machineBlockers ?? collected.machineBlockers);
+  const consentBlockers = useCollected ? collected.consentBlockers : (suppliedReadiness?.consentBlockers ?? collected.consentBlockers);
   const setupComplete = setupBlockers.length === 0;
+  const machineReady = machineBlockers.length === 0;
   const resolved = suppliedReadiness ?? minimalSetupFallback({ status, setupBlockers, setupComplete });
   const runtimeBlockers = resolved.runtimeBlockers ?? buildRuntimeBlockers({
     setupComplete,
@@ -449,13 +531,29 @@ export function preflightAutopilot({ status, standard, network = null, profiles 
     browserApply: resolved.browserApply ?? null,
     nextRestart: resolved.nextRestart ?? null,
   });
-  const blockers = setupComplete ? [...runtimeBlockers] : setupBlockers;
+  const blockers = beforeConsent ? [...machineBlockers] : setupComplete ? [...runtimeBlockers] : setupBlockers;
   const warnings = [];
   const info = [];
 
-  const missingTopics = Array.isArray(standard?.missing) ? standard.missing : [];
-  if (missingTopics.length > 0) {
-    warnings.push(entry('standard-answers', `No standard answer is saved for: ${missingTopics.join(', ')}. Jobs that ask these questions will wait for the user.`, 'Save them with question standard set (work authorisation, sponsorship, salary, notice period, years of experience, relocation).'));
+  const coverageItems = Array.isArray(standard?.coverage?.missingItems) ? standard.coverage.missingItems : null;
+  const unresolvedLocations = Array.isArray(standard?.coverage?.unresolvedLocations) ? standard.coverage.unresolvedLocations : [];
+  if (coverageItems !== null) {
+    if (coverageItems.length > 0 || unresolvedLocations.length > 0) {
+      const parts = [];
+      if (coverageItems.length > 0) {
+        parts.push(`No standard answer is saved for: ${coverageItems.map((item) => item.label).join(', ')}.`);
+      }
+      if (unresolvedLocations.length > 0) {
+        parts.push(`Destination country could not be determined from: ${unresolvedLocations.join(', ')}.`);
+      }
+      parts.push('Jobs that ask these questions will wait for the user.');
+      warnings.push(entry('standard-answers', parts.join(' '), 'Save them with question standard set (work authorisation and sponsorship per destination country, salary per currency and period, notice period, years of experience, relocation).'));
+    }
+  } else {
+    const missingTopics = Array.isArray(standard?.missing) ? standard.missing : [];
+    if (missingTopics.length > 0) {
+      warnings.push(entry('standard-answers', `No standard answer is saved for: ${missingTopics.join(', ')}. Jobs that ask these questions will wait for the user.`, 'Save them with question standard set (work authorisation, sponsorship, salary, notice period, years of experience, relocation).'));
+    }
   }
   const profileDocs = Array.isArray(profiles?.profiles) ? profiles.profiles : [];
   for (const profile of profileDocs) {
@@ -469,6 +567,9 @@ export function preflightAutopilot({ status, standard, network = null, profiles 
     warnings.push(entry('linkedin-network', `This computer's direct connection check to ${LINKEDIN_HOST} failed (${network.linkedin.reason ?? 'no reason given'}).`, "cv-apply's own browser may still open LinkedIn; a discovery run shows whether it does. If it cannot, LinkedIn Easy Apply jobs fail until it can, while Greenhouse and Lever jobs are unaffected."));
   }
 
+  if (beforeConsent) {
+    info.push({ id: 'reviewer-check', reason: 'Before unattended sending begins, verify this agent can run a separate read-only reviewer sub-agent to inspect filled form screenshots.' });
+  }
   const aiAnswers = apply.unattended && apply.unattended.aiAnswers && apply.unattended.aiAnswers.on === true;
   if (!aiAnswers) {
     info.push({ id: 'ai-answers', reason: 'AI answers are off. Required free-text questions will wait for you.' });
@@ -489,9 +590,13 @@ export function preflightAutopilot({ status, standard, network = null, profiles 
 
   return {
     setupComplete,
+    machineReady,
     ready: setupComplete && resolved.ready,
     canSendNow: setupComplete && resolved.canSendNow,
+    ...(beforeConsent ? { phase: 'before-consent', requestedSites } : {}),
     blockers,
+    machineBlockers,
+    consentBlockers,
     warnings,
     info,
     routes: resolved.routes,

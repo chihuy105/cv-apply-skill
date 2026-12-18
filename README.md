@@ -31,7 +31,7 @@ Check "Before you start" first; the three sections after it walk through each ap
 
 ## What it does
 
-- Setup onboards you with your CV (matching existing CVBuilderKit CVs by tags first, or asking you to drag a CV file in when none fits), asks which other job categories you want to apply for and your years of experience, and creates a matched tailored CV copy for each extra category, keeping your personal data, work history, dates and degrees identical to your original CV while rewriting only the skills, summary and headline. No CVBuilderKit CV, or you would rather not put your CV there? Setup can keep your own PDF CV on your computer and apply with it as it is; it is uploaded only to the job forms you apply to, never to CVBuilderKit, and tailored copies are made only from CVBuilderKit CVs.
+- Setup onboards you with your CV (matching existing CVBuilderKit CVs and role tags first, reusing common screening answers and role preferences already saved in CVBuilderKit's onboarding with your confirmation, or asking you to drag a CV file in when none fits), asks which other job categories you want to apply for and your years of experience, and creates a matched tailored CV copy for each extra category, keeping your personal data, work history, dates and degrees identical to your original CV while rewriting only the skills, summary and headline. No CVBuilderKit CV, or you would rather not put your CV there? Setup can keep your own PDF CV on your computer and apply with it as it is; it is uploaded only to the job forms you apply to, never to CVBuilderKit, and tailored copies are made only from CVBuilderKit CVs.
 - Setup creates one search profile per category CV: keywords, locations, work types, seniority (plus years of experience and tags) and an optional minimum salary, plus a company blocklist shared by all profiles.
 - For each profile you choose whether cv-apply generates the CV PDF from CVBuilderKit or uses a PDF you upload. A profile that uses your own PDF CV sends that PDF.
 - Ask cv-apply to remove or replace an old CV: it deletes a PDF CV it keeps on your computer (and, after you confirm, the search profile that uses it), and it deletes CVs from your CVBuilderKit account only after it showed you the exact list (title, id and last edit date) and you said yes. It tells you first when a search profile, a tailored copy or an applied job still uses one, and setup offers to clear out CVs no search profile uses. Deleting a CV cannot be undone.
@@ -49,6 +49,7 @@ Check "Before you start" first; the three sections after it walk through each ap
 - For a multi-line free-text question such as "Why do you want to join us?", the AI in your chat can write a draft from your CV and the job; you read it and accept or change it, it is saved for that job only and marked as AI-written, and a similar question on a later job starts from it and is rewritten for that job. Unattended sending sends an AI-written answer only when you turned AI answers on.
 - Your saved answers sync both ways with the Application answers page on CVBuilderKit (`https://cvbuilderkit.com/application-answers`), where you see them by category, edit them, change how far they are reused and delete them; an edit on the page wins over this computer, and diversity (EEO) and background-check answers never leave your computer.
 - Tell cv-apply when you applied to a job, or ask to see or update your applied jobs (status `applied`, `interviewing`, `offer`, `rejected` or `withdrawn`, plus notes); applied jobs sync to your [CVBuilderKit applied-jobs dashboard](https://cvbuilderkit.com/applications) (permanent deletion is on the website).
+- At the end of setup, you can say "try a practice application" to watch cv-apply fill a safe, local-only practice form on your own computer, attach a CV PDF, and show review screenshots — nothing leaves your computer and no application is sent or recorded.
 - Discovered jobs, search profiles, saved descriptions and browser state stay strictly local in `~/.cv-apply`; only jobs you mark applied and finished tailored CVs sync to CVBuilderKit, with a local mirror in `~/.cv-apply/applications.json` for deduplication and offline fallback.
 
 This release ships setup with CV onboarding and tailored CV copies, status, job discovery (including opt-in ITviec and TopDev searches), tag-based CV matching and job shortlisting, adding jobs by hand, applied-job tracking synced to CVBuilderKit, and filling and sending Greenhouse, Lever, Ashby and LinkedIn Easy Apply applications after you type send, or Greenhouse, Lever and LinkedIn Easy Apply ones unattended once you turn that on.
@@ -63,39 +64,40 @@ You need:
   - **Claude**: a paid Claude plan (Pro, Max, Ultra, Team or Enterprise) and the Claude desktop app ([Mac](https://claude.ai/claude-code/desktop-download?platform=mac), [Windows](https://claude.ai/claude-code/desktop-download?platform=win-x64)), where you use the **Code** tab. Claude Code in a terminal works too. Sign in with your Claude account, not an API key.
   - **Codex**: the Codex app, the Codex IDE extension or the Codex CLI, signed in.
   - **Antigravity**: the Antigravity CLI (`agy`), signed in.
-- Node.js 20 or newer: download the **LTS** installer from [nodejs.org](https://nodejs.org) and run it.
-- Git: on a Mac, accept the offer to install it the first time it is needed; on Windows, install it from [git-scm.com](https://git-scm.com/downloads); on Linux, install the `git` package.
-- [Google Chrome](https://www.google.com/chrome/).
-- A LinkedIn account you are willing to put at risk (see the warning above).
+- Node.js 20 or newer (**Node.js 22 LTS** recommended so cv-apply can also generate CV PDFs from CVBuilderKit automatically; on Node 20 or 21 you can still upload your own PDF CV): download the **LTS** installer from [nodejs.org](https://nodejs.org) or let the agent install it after asking you.
+- Git: on a Mac, Xcode Command Line Tools or Homebrew Git; on Windows, [git-scm.com](https://git-scm.com/downloads) or `winget`; on Linux, the `git` package.
+- [Google Chrome](https://www.google.com/chrome/) (if you want Claude in Chrome, or you can use agent-browser's own built-in browser).
+- A LinkedIn account you are willing to put at risk (see the warning above; optional if you only apply on company job sites).
 
+On both Mac and Windows, the agent checks which tools are missing and **always asks for your permission before installing anything**. If Node.js or Git is installed during setup, restart Claude or Codex afterwards so it picks up the new tool.
 The steps below are written for a Mac or Windows computer.
 
 ## Install with Claude
 
-1. **Paste this sentence** into a new session in the Claude desktop app's **Code** tab, or in Claude Code:
+1. **Paste this sentence** into a new session in the Claude desktop app's **Code** tab, or in Claude Code (on Mac or Windows):
 
    > Install cv-apply for Claude: read https://raw.githubusercontent.com/chihuy105/cv-apply-skill/main/README.md directly and follow its "Agent install steps".
 
-   Claude asks before it runs each command; read what it says and allow it.
+   Claude checks Node.js, Git and Chrome first, asks before installing anything that is missing, and asks before running each install command; read what it says and allow it. If it installs Node.js or Git, close and reopen Claude before continuing.
 2. **Start a new session** when Claude says it is done, so Claude loads cv-apply, and say "set up cv-apply".
-3. **Sign in to CVBuilderKit when the browser opens.**
+3. **Sign in to CVBuilderKit in your browser when asked.**
    Claude asks to run a command that opens the sign-in page; allow it.
    If no browser window opens, Claude gives you the link to open instead and, when it can, puts it on your clipboard.
 4. **Optional: connect Claude in Chrome**, so cv-apply reads LinkedIn in your own Chrome, where you are already signed in.
    Install the [Claude extension](https://chromewebstore.google.com/detail/claude/fcoeoabgfenejglbffodgkkbkcdhcgfn) in Chrome and sign in to it with your Claude account.
    In Claude Code, type `/chrome` and turn it on by default.
-   Without it, cv-apply opens a separate browser window where you sign in to LinkedIn once.
+   Without it, cv-apply opens a separate browser window where you sign in to LinkedIn once (or skips LinkedIn if you only want company job sites).
 
 If Claude still does not know cv-apply in the new session, or the CVBuilderKit sign-in never starts, see "If the one paste does not work" below.
 
 ## Install with Codex
 
-1. **Paste this sentence** into a new session in the Codex app, the Codex IDE extension or the Codex CLI:
+1. **Paste this sentence** into a new session in the Codex app, the Codex IDE extension or the Codex CLI (on Mac or Windows):
 
    > Install cv-apply for Codex: read https://raw.githubusercontent.com/chihuy105/cv-apply-skill/main/README.md directly and follow its "Agent install steps".
 
-   Codex asks you to approve commands that write outside the project folder, download from the internet or open your browser; read what it says and approve. If it says instead that it cannot write to `~/.agents/skills`, see "If something goes wrong" below.
-2. **Sign in to CVBuilderKit when the browser opens.**
+   Codex checks Node.js, Git and Chrome first, asks before installing anything that is missing, and asks you to approve commands that write outside the project folder, download from the internet or open your browser; read what it says and approve. If it installs Node.js or Git, restart Codex before continuing. If it says instead that it cannot write to `~/.agents/skills`, see "If something goes wrong" below.
+2. **Sign in to CVBuilderKit in your browser when the page opens.**
    Codex opens the sign-in page while it installs.
 3. **Restart Codex** when it says it is done, and say "set up cv-apply".
    On Codex, setup also installs [agent-browser](https://github.com/vercel-labs/agent-browser), the browser tool cv-apply uses, after asking you; it downloads its own copy of Chrome.
@@ -137,13 +139,13 @@ Connect CVBuilderKit by hand once, then start a new session (on Codex, restart C
 
 Setup talks you through each step and asks one thing at a time:
 
-1. It checks that the CVBuilderKit connector works, names the CVBuilderKit account it is signed in to, shows the titles of the CVs it can see and asks you to confirm it is the right account; on Claude, this is where you sign in to CVBuilderKit the first time.
-2. It matches your existing CVs by tags (or asks you to drag in a CV file if none fits), asks which other job categories you want to apply for and your years of experience, and creates a tailored CV copy for any extra category not yet covered. None of this needs a LinkedIn sign-in. Instead of a CVBuilderKit CV you can give it your own PDF CV, which stays on your computer; when cv-apply cannot read the text of your PDF (common with some Word and Canva exports), the AI reads the file itself when it can, or asks you for your job titles and skills.
+1. It checks your computer tools (Node.js, Git, Chrome) and offers to install anything missing after asking you, then checks that the CVBuilderKit connector works, names the CVBuilderKit account it is signed in to, shows the titles of the CVs it can see and asks you to confirm it is the right account; on Claude, this is where you sign in to CVBuilderKit the first time.
+2. It reads any roles, CVs and common screening answers already saved in CVBuilderKit's onboarding so you only confirm them instead of answering twice, matches your existing CVs by tags (or asks you to drag in a CV file if none fits), asks which other job categories you want to apply for and your years of experience, and creates a tailored CV copy for any extra category not yet covered. None of this needs a LinkedIn sign-in. Instead of a CVBuilderKit CV you can give it your own PDF CV, which stays on your computer; when cv-apply cannot read the text of your PDF (common with some Word and Canva exports), the AI reads the file itself when it can, or asks you for your job titles and skills.
 3. It turns a LinkedIn search link you paste from your own browser into a confirmed search profile for each CV.
 4. It checks your LinkedIn sign-in. With Claude in Chrome it uses your own Chrome. Otherwise it opens a separate browser window: sign in to LinkedIn there yourself, once, and finish any security check yourself. If you are not ready for LinkedIn yet, say so and setup goes on without it.
 5. It shows the LinkedIn warning and asks for the daily auto-submit cap. Keep it at 0 unless you accept the risk.
 6. It asks for companies to never apply to, optional company job boards and Vietnamese job sites, and whether each profile uses a CV PDF generated from CVBuilderKit or one you upload (a profile with your own PDF CV uses that PDF).
-7. It reads your contact details from your CV for you to confirm, and asks whether cv-apply may fill Greenhouse, Lever and Ashby application forms; each is optional.
+7. It reads your contact details from your CV for you to confirm, asks for any missing standard screening answers for the countries and currencies you target, asks whether cv-apply may fill Greenhouse, Lever and Ashby application forms (each optional), and offers a safe local-only **practice application** so you can watch cv-apply fill a form on your computer without sending anything.
 
 Afterwards, say "find jobs" to look for new jobs, pick jobs to shortlist or match against your CVs, ask to make a tailored CV for another kind of job, paste a job link or a job description to add one job by hand, tell cv-apply when you applied to a job or ask to view or update your applied jobs (also visible at [cvbuilderkit.com/applications](https://cvbuilderkit.com/applications)), and say "cv-apply status" to see what is set up.
 
@@ -199,24 +201,43 @@ Never ask for, accept or use a CVBuilderKit API key; the user signs in to CVBuil
 When the install or update finished, end with only the closing sentence for your agent below, word for word; do not list prerequisites, requirements or other notes, because setup checks them itself and helps a user who has no CV yet.
 When a step stopped early or the user still has to do something by hand, say that instead of the closing sentence.
 
-First check Node.js: `node --version` must print v20 or newer; when it does not, ask the user to install the LTS version from https://nodejs.org and stop.
+First check prerequisites before installing anything, and **always ask the user before running any install command**:
+
+- **Node.js**: run `node --version` (must print `v20` or newer; `v22` LTS or newer is recommended so automatic CV PDF generation from CVBuilderKit works). If Node.js is missing or older than `v20`, ask the user before installing Node.js 22 LTS:
+  - Mac: `brew install node@22` (if Homebrew is installed) or the official LTS installer at https://nodejs.org.
+  - Windows (PowerShell): `winget install OpenJS.NodeJS.LTS` or the official LTS installer at https://nodejs.org.
+  - Tell the user to restart Claude or Codex after installing Node.js, then stop so they can come back in a fresh session.
+- **Git**: run `git --version`. If Git is missing (or macOS prints the Xcode Command Line Tools prompt without a version), ask the user before installing:
+  - Mac: `xcode-select --install` or `brew install git`.
+  - Windows (PowerShell): `winget install Git.Git` or https://git-scm.com/downloads.
+  - Linux: install the `git` package.
+  - If Git was just installed on Windows or Mac, tell the user to restart Claude or Codex if `git` is still not on their PATH.
+- **Google Chrome** (optional if using agent-browser's built-in browser; needed for Claude in Chrome): check `/Applications/Google Chrome.app` on Mac or `$env:ProgramFiles\Google\Chrome\Application\chrome.exe` / `${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe` / `$env:LocalAppData\Google\Chrome\Application\chrome.exe` on Windows. If missing, mention it and ask before installing (`brew install --cask google-chrome` on Mac, `winget install Google.Chrome` on Windows, or https://www.google.com/chrome/).
 
 ### Claude
 
 cv-apply installs on Claude as a Claude Code plugin that brings the skill and the CVBuilderKit connection together.
-Find out which case below applies with this one command; it always succeeds, and a line it does not print only means that check is false, not that anything failed:
+Find out which case below applies with this one command (use the command for your shell); it always succeeds, and a line it does not print only means that check is false, not that anything failed:
 
-```sh
-grep -qs '"cv-apply@cv-apply-skill"' ~/.claude/plugins/installed_plugins.json && echo plugin-installed; test -d ~/.claude/skills/cv-apply && echo skills-folder; test -d ~/.claude/skills/cv-apply/.git && echo git-checkout; command -v claude >/dev/null && echo claude-command; true
-```
+- **Mac / Linux (`sh`)**:
+
+  ```sh
+  grep -qs '"cv-apply@cv-apply-skill"' ~/.claude/plugins/installed_plugins.json && echo plugin-installed; test -d ~/.claude/skills/cv-apply && echo skills-folder; test -d ~/.claude/skills/cv-apply/.git && echo git-checkout; command -v claude >/dev/null && echo claude-command; true
+  ```
+
+- **Windows (PowerShell)**:
+
+  ```powershell
+  $p = Join-Path $env:USERPROFILE ".claude\plugins\installed_plugins.json"; if ((Test-Path $p) -and (Select-String -Path $p -Pattern '"cv-apply@cv-apply-skill"' -SimpleMatch -Quiet)) { "plugin-installed" }; $s = Join-Path $env:USERPROFILE ".claude\skills\cv-apply"; if (Test-Path $s) { "skills-folder" }; if (Test-Path (Join-Path $s ".git")) { "git-checkout" }; if (Get-Command claude -ErrorAction SilentlyContinue) { "claude-command" }
+  ```
 
 `plugin-installed` means case 1, where `claude-command` also tells you whether the `claude` command is available; otherwise `skills-folder` means case 2, where `git-checkout` tells you whether that folder has git; otherwise `claude-command` means case 3, and neither means case 4.
 Do not run separate checks of your own for these cases.
 
 Use the first case that applies, and only that one:
 
-1. **Already installed as a plugin**: the file `~/.claude/plugins/installed_plugins.json` contains `"cv-apply@cv-apply-skill"`.
-   When the `claude` command is available (`command -v claude` prints a path), update it:
+1. **Already installed as a plugin**: the file `~/.claude/plugins/installed_plugins.json` (`$env:USERPROFILE\.claude\plugins\installed_plugins.json` on Windows) contains `"cv-apply@cv-apply-skill"`.
+   When the `claude` command is available, update it:
 
    ```sh
    claude plugin marketplace update cv-apply-skill
@@ -224,19 +245,26 @@ Use the first case that applies, and only that one:
    ```
 
    When the `claude` command is not available, ask the user to type `/plugin`, open the **Installed** tab, choose `cv-apply` and pick **Update now**.
-2. **Installed earlier by download**: the folder `~/.claude/skills/cv-apply` exists.
-   When the command also printed `git-checkout`, update it:
+2. **Installed earlier by download**: the skills folder `~/.claude/skills/cv-apply` (`$env:USERPROFILE\.claude\skills\cv-apply` on Windows) exists.
+   When the check printed `git-checkout`, update it:
 
-   ```sh
-   git -C ~/.claude/skills/cv-apply pull
-   ```
+   - Mac / Linux: `git -C ~/.claude/skills/cv-apply pull`
+   - Windows (PowerShell): `git -C "$env:USERPROFILE\.claude\skills\cv-apply" pull`
 
    When it did not print `git-checkout`, the folder was copied without git and cannot update itself.
-   Tell the user you will replace it with a fresh download, then run this one command; it removes the old copy only after the new download succeeded, and it does not touch cv-apply's data in `~/.cv-apply`:
+   Tell the user you will replace it with a fresh download, then run the command for your shell; it removes the old copy only after the new download succeeded, and it does not touch cv-apply's data in `~/.cv-apply`:
 
-   ```sh
-   rm -rf ~/.claude/cv-apply-update && git clone https://github.com/chihuy105/cv-apply-skill.git ~/.claude/cv-apply-update && rm -rf ~/.claude/skills/cv-apply && mv ~/.claude/cv-apply-update ~/.claude/skills/cv-apply
-   ```
+   - Mac / Linux (`sh`):
+
+     ```sh
+     rm -rf ~/.claude/cv-apply-update && git clone https://github.com/chihuy105/cv-apply-skill.git ~/.claude/cv-apply-update && rm -rf ~/.claude/skills/cv-apply && mv ~/.claude/cv-apply-update ~/.claude/skills/cv-apply
+     ```
+
+   - Windows (PowerShell):
+
+     ```powershell
+     $u = Join-Path $env:USERPROFILE ".claude\cv-apply-update"; $s = Join-Path $env:USERPROFILE ".claude\skills\cv-apply"; if (Test-Path $u) { Remove-Item -Recurse -Force $u }; git clone https://github.com/chihuy105/cv-apply-skill.git $u; if ($LASTEXITCODE -eq 0) { if (Test-Path $s) { Remove-Item -Recurse -Force $s }; Move-Item $u $s }
+     ```
 
    After this update the folder also brings the CVBuilderKit connection; do not install the plugin as well, so cv-apply loads only once.
 3. **New install, and the `claude` command is available**: add this repository as a plugin marketplace and install the plugin for the user, in every project:
@@ -248,26 +276,40 @@ Use the first case that applies, and only that one:
 
 4. **New install, and the `claude` command is not available**: download it into the personal skills folder, where Claude loads it as a plugin with the CVBuilderKit connection:
 
-   ```sh
-   git clone https://github.com/chihuy105/cv-apply-skill.git ~/.claude/skills/cv-apply
-   ```
+   - Mac / Linux: `git clone https://github.com/chihuy105/cv-apply-skill.git ~/.claude/skills/cv-apply`
+   - Windows (PowerShell): `git clone https://github.com/chihuy105/cv-apply-skill.git "$env:USERPROFILE\.claude\skills\cv-apply"`
 
 Do not add the CVBuilderKit connector by hand; the plugin brings it.
 Then tell the user, in these words: "cv-apply is installed. Start a new session so I can load it, say "set up cv-apply", and sign in to CVBuilderKit when the browser opens."
 
 ### Codex
 
-1. Download or update the skill. Find out whether it is already downloaded with this one command; it always succeeds, and a line it does not print only means that check is false, not that anything failed:
+1. Download or update the skill. Find out whether it is already downloaded with this one command (use the command for your shell); it always succeeds, and a line it does not print only means that check is false, not that anything failed:
 
-   ```sh
-   test -d "$HOME/.agents/skills/cv-apply" && echo skills-folder; test -d "$HOME/.agents/skills/cv-apply/.git" && echo git-checkout; true
-   ```
+   - **Mac / Linux (`sh`)**:
 
-   - When it prints `git-checkout`: `git -C "$HOME/.agents/skills/cv-apply" pull`
+     ```sh
+     test -d "$HOME/.agents/skills/cv-apply" && echo skills-folder; test -d "$HOME/.agents/skills/cv-apply/.git" && echo git-checkout; true
+     ```
+
+   - **Windows (PowerShell)**:
+
+     ```powershell
+     $s = Join-Path $env:USERPROFILE ".agents\skills\cv-apply"; if (Test-Path $s) { "skills-folder" }; if (Test-Path (Join-Path $s ".git")) { "git-checkout" }
+     ```
+
+   - When it prints `git-checkout`:
+     - Mac / Linux: `git -C "$HOME/.agents/skills/cv-apply" pull`
+     - Windows (PowerShell): `git -C "$env:USERPROFILE\.agents\skills\cv-apply" pull`
    - When it prints `skills-folder` but not `git-checkout`, the folder was copied without git and cannot update itself.
      Tell the user you will replace it with a fresh download, then run this one command; it removes the old copy only after the new download succeeded, and it does not touch cv-apply's data in `~/.cv-apply`:
-     `rm -rf "$HOME/.agents/cv-apply-update" && git clone https://github.com/chihuy105/cv-apply-skill.git "$HOME/.agents/cv-apply-update" && rm -rf "$HOME/.agents/skills/cv-apply" && mv "$HOME/.agents/cv-apply-update" "$HOME/.agents/skills/cv-apply"`
-   - When it prints nothing: `git clone https://github.com/chihuy105/cv-apply-skill.git "$HOME/.agents/skills/cv-apply"`
+     - Mac / Linux (`sh`):
+       `rm -rf "$HOME/.agents/cv-apply-update" && git clone https://github.com/chihuy105/cv-apply-skill.git "$HOME/.agents/cv-apply-update" && rm -rf "$HOME/.agents/skills/cv-apply" && mv "$HOME/.agents/cv-apply-update" "$HOME/.agents/skills/cv-apply"`
+     - Windows (PowerShell):
+       `$u = Join-Path $env:USERPROFILE ".agents\cv-apply-update"; $s = Join-Path $env:USERPROFILE ".agents\skills\cv-apply"; if (Test-Path $u) { Remove-Item -Recurse -Force $u }; git clone https://github.com/chihuy105/cv-apply-skill.git $u; if ($LASTEXITCODE -eq 0) { if (Test-Path $s) { Remove-Item -Recurse -Force $s }; Move-Item $u $s }`
+   - When it prints nothing:
+     - Mac / Linux: `git clone https://github.com/chihuy105/cv-apply-skill.git "$HOME/.agents/skills/cv-apply"`
+     - Windows (PowerShell): `git clone https://github.com/chihuy105/cv-apply-skill.git "$env:USERPROFILE\.agents\skills\cv-apply"`
    - When a download or update command fails with `Operation not permitted`, stop and run none of the later steps. Tell the user nothing was installed because this Codex session does not ask before writing outside the project folder; in the Codex CLI they start Codex again with `codex -a on-request`, or in any Codex they type `/permissions` and choose **Ask for approval**, then paste the install sentence again.
 2. Pick the CVBuilderKit server name. Run `codex mcp list`.
    - When a server there already uses `https://api.cvbuilderkit.com/mcp`, use its name as `<name>` and skip step 3.
