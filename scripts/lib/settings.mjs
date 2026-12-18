@@ -523,6 +523,72 @@ export function disableUnattendedAiAnswers(config) {
   return { aiAnswers: false, wasOn };
 }
 
+export const INBOX_UPLOAD_NOTICE = 'Turning on the CVBuilderKit job inbox saves found jobs, job descriptions, fit summaries, chosen CVs, and synced screening answers to your confirmed CVBuilderKit account so you can review and approve or reject jobs from your phone or computer. Diversity (EEO), background-check, and legal-consent answers never leave this computer. You can turn it off at any time with inbox upload off.';
+
+export const INBOX_REMOTE_SEND_NOTICE = 'Turning on remote sending lets cv-apply send auto-fillable jobs you explicitly approved in CVBuilderKit without you typing send at the computer. It still checks every site switch, daily cap, pacing, pauses, duplicate, company, blocklist, work-type, CV, and form check, plus a separate read-only reviewer. Unsupported sites (ITviec, TopDev, TopCV, VietnamWorks, and external links) still use guided handoff and are never auto-sent. Each application goes out in your name and cannot be recalled once sent. You can turn it off at any time with inbox remote-send off.';
+
+export function inboxSettings(config) {
+  const raw = config && typeof config === 'object' && !Array.isArray(config) && config.inbox && typeof config.inbox === 'object' && !Array.isArray(config.inbox)
+    ? config.inbox
+    : {};
+  const uploadRaw = raw.upload && typeof raw.upload === 'object' && !Array.isArray(raw.upload) ? raw.upload : null;
+  const upload = uploadRaw && (uploadRaw.decision === 'granted' || uploadRaw.decision === 'declined') && typeof uploadRaw.decidedAt === 'string'
+    ? { decision: uploadRaw.decision, decidedAt: uploadRaw.decidedAt }
+    : null;
+  const remoteRaw = raw.remoteSend && typeof raw.remoteSend === 'object' && !Array.isArray(raw.remoteSend) ? raw.remoteSend : null;
+  const remoteSend = remoteRaw && typeof remoteRaw.enabledAt === 'string'
+    ? { enabledAt: remoteRaw.enabledAt, riskAcceptedAt: typeof remoteRaw.riskAcceptedAt === 'string' ? remoteRaw.riskAcceptedAt : remoteRaw.enabledAt }
+    : null;
+  const toolsMissingNoticedAt = typeof raw.toolsMissingNoticedAt === 'string' && raw.toolsMissingNoticedAt.trim()
+    ? raw.toolsMissingNoticedAt
+    : null;
+  return { upload, remoteSend, toolsMissingNoticedAt };
+}
+
+export function setInboxUploadConsent(config, decision, { acceptUpload = false, now = new Date().toISOString() } = {}) {
+  if (decision !== 'granted' && decision !== 'declined') {
+    throw new UserError('Inbox upload consent decision must be "granted" or "declined".');
+  }
+  const inbox = inboxSettings(config);
+  if (decision === 'granted' && acceptUpload !== true) {
+    throw new UserError(`${INBOX_UPLOAD_NOTICE} Turning on inbox upload needs --accept-upload, passed only after the user has read this notice and answered yes.`);
+  }
+  inbox.upload = { decision, decidedAt: now };
+  config.inbox = inbox;
+  return decision === 'granted'
+    ? { upload: inbox.upload, notice: INBOX_UPLOAD_NOTICE }
+    : { upload: inbox.upload };
+}
+
+export function enableInboxRemoteSend(config, acceptRisk, now = new Date().toISOString()) {
+  const inbox = inboxSettings(config);
+  if (acceptRisk !== true) {
+    throw new UserError(`${INBOX_REMOTE_SEND_NOTICE} Turning on remote sending needs --accept-risk, passed only after the user has read this notice and answered yes.`);
+  }
+  inbox.remoteSend = { enabledAt: now, riskAcceptedAt: now };
+  config.inbox = inbox;
+  return { remoteSend: true, enabledAt: now, riskAcceptedAt: now, notice: INBOX_REMOTE_SEND_NOTICE };
+}
+
+export function disableInboxRemoteSend(config) {
+  const inbox = inboxSettings(config);
+  const wasOn = inbox.remoteSend !== null;
+  inbox.remoteSend = null;
+  config.inbox = inbox;
+  return { remoteSend: false, wasOn };
+}
+
+export function markInboxToolsMissingNoticed(config, now = new Date().toISOString()) {
+  const inbox = inboxSettings(config);
+  if (inbox.toolsMissingNoticedAt !== null) {
+    config.inbox = inbox;
+    return { noticed: false, shouldNotify: false, noticedAt: inbox.toolsMissingNoticedAt };
+  }
+  inbox.toolsMissingNoticedAt = now;
+  config.inbox = inbox;
+  return { noticed: true, shouldNotify: true, noticedAt: now };
+}
+
 const APPLICANT_KEYS = ['firstName', 'lastName', 'email', 'phone', 'location', 'currentCompany', 'links', 'cvId'];
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const PHONE = /^\+?[0-9 ().-]{4,40}$/;
@@ -965,6 +1031,7 @@ export function buildStatus({ home, config, profiles, agentBrowserVersion, brows
       },
     };
   });
+  const inbox = inboxSettings(config);
   return {
     home,
     configured: missing.length === 0,
@@ -982,6 +1049,13 @@ export function buildStatus({ home, config, profiles, agentBrowserVersion, brows
     autoSubmit: config.autoSubmit,
     linkedinDetail: linkedinDetailStatus({ config, applications, pending, now, timeZone }),
     apply: applyStatus({ config, pending, applications, applyLock, now, timeZone }),
+    inbox: {
+      upload: inbox.upload ? { decision: inbox.upload.decision, decidedAt: inbox.upload.decidedAt } : { decision: null, decidedAt: null },
+      remoteSend: inbox.remoteSend
+        ? { on: true, enabledAt: inbox.remoteSend.enabledAt, riskAcceptedAt: inbox.remoteSend.riskAcceptedAt }
+        : { on: false, enabledAt: null, riskAcceptedAt: null },
+      toolsMissingNoticedAt: inbox.toolsMissingNoticedAt,
+    },
     companyBlocklist: config.companyBlocklist,
     boards: listBoards(config),
     sources: listSources(config),

@@ -539,3 +539,60 @@ export function publicRoute(route) {
     region: route.region ?? null,
   };
 }
+
+const INBOX_JOB_KEY = /^[a-z][a-z0-9_-]{0,31}:[A-Za-z0-9_-]{1,64}$/;
+
+export function normalizeInboxJobKey(raw) {
+  if (typeof raw !== 'string') {
+    throw new UserError('externalJobKey must be a non-empty string.');
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 100 || !INBOX_JOB_KEY.test(trimmed)) {
+    throw new UserError(`externalJobKey "${trimmed}" must look like <source>:<id> and be at most 100 characters.`);
+  }
+  return trimmed;
+}
+
+export function resolveInboxJob(jobsMap, externalJobKey) {
+  if (!jobsMap || typeof jobsMap !== 'object' || typeof externalJobKey !== 'string') return null;
+  const key = externalJobKey.trim();
+  if (!key) return null;
+  const direct = findCanonicalJob(jobsMap, key);
+  if (direct) return direct;
+  for (const job of Object.values(jobsMap)) {
+    if (!job || typeof job !== 'object') continue;
+    if (jobIdentityKeys(job).includes(key)) return job;
+  }
+  return null;
+}
+
+export function inboxJobUrlOf(job, route, { formPageUrl = null } = {}) {
+  if (route && route.source === 'greenhouse' && isSafeHttpUrl(formPageUrl, { httpsOnly: true })) {
+    return new URL(formPageUrl.trim()).href;
+  }
+  if (route && (isSupportedEmployerRoute(route) || isSupportedLinkedInRoute(route)) && isSafeHttpUrl(route.url)) {
+    return new URL(route.url.trim()).href;
+  }
+  return handoffUrlOf(job, route, { formPageUrl }).url;
+}
+
+export function classifyInboxRoute(job, { config = null, isRouteRejected = null, formPageUrl = null } = {}) {
+  const route = selectApplyRoute(job, { config, mode: 'assisted', isRouteRejected });
+  const rejected = typeof isRouteRejected === 'function' && route ? isRouteRejected(route) === true : false;
+  const autoFillable = Boolean(route) && ((isSupportedEmployerRoute(route) && !rejected) || isSupportedLinkedInRoute(route));
+  if (autoFillable) {
+    return {
+      kind: 'auto-fill',
+      route,
+      canRemoteSend: isUnattendedEmployerRoute(route) || isUnattendedLinkedInRoute(route),
+      jobUrl: inboxJobUrlOf(job, route, { formPageUrl }),
+    };
+  }
+  const handoffRoute = selectHandoffRoute(job);
+  return {
+    kind: 'handoff',
+    route: handoffRoute,
+    canRemoteSend: false,
+    jobUrl: handoffUrlOf(job, handoffRoute, { formPageUrl }).url,
+  };
+}
