@@ -320,10 +320,21 @@ Run `<cv-apply> blocklist add "<company>" ...`, or `blocklist remove` to take on
 ## Step 8: Company job boards (optional)
 
 Ask whether there are companies whose own job board cv-apply should also check in every discovery run; it is optional.
-cv-apply can read a company's public Greenhouse, Lever or Ashby job board (links on `job-boards.greenhouse.io` or `boards.greenhouse.io`, on `jobs.lever.co` or `jobs.eu.lever.co`, and on `jobs.ashbyhq.com`).
-For each company, ask for its board link and the company name, take the source from the link's host and the board name from the link (the first part after the host, `acme` in `https://jobs.lever.co/acme`), and run `<cv-apply> board add <greenhouse|lever|ashby> <board> --company "<company name>"`; for a link on `jobs.eu.lever.co` add `--region eu`.
+When any search profile's location (or the user's stated location) includes Vietnam (such as Vietnam, Việt Nam, Ho Chi Minh City, Hanoi, or Da Nang), offer the built-in curated company boards in plain English or plain Vietnamese (matching the user's language and avoiding technical terms), on both Claude and Codex:
+
+- English offer example: "Would you also like me to watch 23 built-in tech company job boards — 15 companies hiring in Vietnam and 8 remote companies hiring across APAC/worldwide? This only reads public job listings (filtered to Vietnam and remote roles); it never turns on applying or unattended sending for any site, keeps any companies you add by hand, can be run again safely, and can be switched off anytime. You can pick both, only the 15 Vietnam companies, only the 8 remote companies, or skip."
+- Vietnamese offer example: "Bạn có muốn mình theo dõi thêm danh sách có sẵn gồm 23 trang tuyển dụng công ty công nghệ (15 công ty tuyển tại Việt Nam và 8 công ty làm việc từ xa khu vực APAC/toàn cầu) không? Việc này chỉ đọc tin tuyển dụng công khai (lọc theo Việt Nam và việc làm từ xa), tuyệt đối không tự bật chế độ nộp đơn hay gửi tự động cho trang nào, giữ nguyên các công ty bạn tự thêm tay, chạy lại nhiều lần không bị trùng và có thể tắt bất cứ lúc nào. Bạn có thể chọn cả hai nhóm, chỉ 15 công ty tại Việt Nam, chỉ 8 công ty làm từ xa, hoặc bỏ qua."
+- Map the user's choice to one command:
+  - Both packs (all 23 boards): `<cv-apply> board add-preset vietnam-it apac-remote-it`
+  - Vietnam pack only (15 boards): `<cv-apply> board add-preset vietnam-it`
+  - APAC/global remote pack only (8 boards): `<cv-apply> board add-preset apac-remote-it`
+  - Show available packs and status: `<cv-apply> board presets`
+  - Switch a pack off again (keeping hand-added boards): `<cv-apply> board remove-preset <vietnam-it|apac-remote-it>...`
+
+cv-apply can also read any company's public Greenhouse, Lever or Ashby job board (links on `job-boards.greenhouse.io` or `boards.greenhouse.io`, on `jobs.lever.co` or `jobs.eu.lever.co`, and on `jobs.ashbyhq.com`, up to 50 boards total).
+For each company, ask for its board link and the company name, take the source from the link's host and the board name from the link (the first part after the host, `acme` in `https://jobs.lever.co/acme`), and run `<cv-apply> board add <greenhouse|lever|ashby> <board> --company "<company name>"` (with optional `--location-filter vietnam|apac-remote|all`); for a link on `jobs.eu.lever.co` add `--region eu`.
 Copy a Lever board name exactly as the link writes it, because Lever treats capital letters as part of the name.
-Only jobs whose title contains one of a search profile's keywords are kept, from any location.
+Only jobs whose title contains one of a search profile's keywords are kept: boards without a location filter keep jobs from any location, while preset boards (or boards with `--location-filter`) keep only Vietnam or APAC/global remote roles, and remote/Global/APAC jobs that do not explicitly confirm Vietnam eligibility are kept for review (`needsReview: true`).
 Run `<cv-apply> board list` to show them, or `<cv-apply> board remove <source> <board>` to take one off.
 Ask whether to also search ITviec and TopDev, Vietnamese IT job sites read through agent-browser.
 Run `<cv-apply> source on itviec` and `<cv-apply> source on topdev` for the sites the user wants; `<cv-apply> source list` shows their settings.

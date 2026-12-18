@@ -20,7 +20,7 @@ import { isSafePdfName } from './local-cv.mjs';
 import { listStandardAnswers, loadForm, requireJobId } from './questions.mjs';
 import { isLocalCvId } from './settings.mjs';
 import { openExternalUrl, parseExternalUrl, revealFile } from './sign-in-link.mjs';
-import { findCanonicalJob, handoffUrlOf, identifyJobUrl, publicRoute, selectHandoffRoute } from './sources.mjs';
+import { detectManualSite, findCanonicalJob, handoffUrlOf, identifyJobUrl, jobSiteOf, publicRoute, selectHandoffRoute } from './sources.mjs';
 import { SCHEMA_VERSION, UserError, readApplyLock, readDocument, readOptionalDocument, withLock, writeDocument } from './store.mjs';
 
 export { HANDOFF_DIR, HANDOFF_RETENTION_DAYS, handoffDir, cleanupHandoff, pruneHandoff };
@@ -212,6 +212,7 @@ export async function prepareHandoff(
     ];
     const ready = gates.every((g) => g.ok);
     const hasDescription = readDescriptionText(home, job) !== null;
+    const siteInfo = jobSiteOf(job, { source: activeRoute?.source ?? job.source, url: targetUrl ?? activeRoute?.url ?? job.url });
     const jobSummary = {
       id: job.id,
       title: job.title ?? null,
@@ -221,6 +222,8 @@ export async function prepareHandoff(
       targetUrl,
       targetUrlSource,
       source: activeRoute?.source ?? job.source ?? null,
+      site: siteInfo.site,
+      siteLabel: siteInfo.siteLabel,
       location: job.location ?? null,
       workType: job.workType ?? null,
       hasDescription,
@@ -257,6 +260,8 @@ export async function prepareHandoff(
     if (open === true && targetUrl) {
       try {
         parseExternalUrl(targetUrl);
+        const handoffSource = activeRoute?.source ?? job.source ?? 'manual';
+        const handoffSite = handoffSource === 'manual' ? detectManualSite(targetUrl ?? activeRoute?.url ?? job.url) : null;
         browserApply = startBrowserApplyUnlocked(
           home,
           { jobsDoc, appsDoc, pendingDoc },
@@ -268,7 +273,8 @@ export async function prepareHandoff(
             extraIdentityKeys,
             handoff: {
               routeJobId: activeRoute && activeRoute.id !== job.id ? activeRoute.id : null,
-              source: activeRoute?.source ?? job.source ?? 'manual',
+              source: handoffSource,
+              ...(handoffSite ? { site: handoffSite.site, siteLabel: handoffSite.siteLabel } : {}),
               url: targetUrl,
               profileId: shared.profile.id,
               cvId: shared.profile.cvId,

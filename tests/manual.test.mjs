@@ -1,14 +1,28 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import {
+  bindApplicationsAccount,
+  listApplications,
+  listJobs,
+  recordApplication,
+  selectJobs,
+  syncApplication,
+} from '../scripts/lib/applications.mjs';
+import { decideCvForJob } from '../scripts/lib/cv-match.mjs';
 import { closeUnseenJobs } from '../scripts/lib/dedupe.mjs';
+import { prepareHandoff } from '../scripts/lib/handoff.mjs';
 import { mergeJobs } from '../scripts/lib/jobs.mjs';
-import { MAX_DESCRIPTION, addManualJob, parseManualJob } from '../scripts/lib/manual.mjs';
+import { addLocalCv, readLocalCv } from '../scripts/lib/local-cv.mjs';
+import { MAX_DESCRIPTION, addManualJob, addManualJobFromInput, parseManualJob } from '../scripts/lib/manual.mjs';
+import { setApplicant, upsertProfile } from '../scripts/lib/settings.mjs';
+import { detectManualSite, jobSiteOf } from '../scripts/lib/sources.mjs';
 import { UserError, initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
+import { buildPdf } from './helpers/pdf-fixtures.mjs';
 
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
 const NOW = '2026-12-01T00:00:00.000Z';
@@ -232,4 +246,155 @@ test('cv-apply CLI job add refuses an ATS link that is not one job', (t) => {
   const result = runCli(home, JSON.stringify({ title: 'Engineer', company: 'Acme', url: 'https://jobs.lever.co/acme' }));
   assert.equal(result.status, 2);
   assert.match(JSON.parse(result.stderr).error, /This Lever link is not a job link/);
+});
+
+test('detectManualSite and jobSiteOf recognise VN portals by exact host and reject lookalikes', () => {
+  const cases = [
+    ['https://topcv.vn/viec-lam/backend-123.html', { site: 'topcv', siteLabel: 'TopCV' }],
+    ['https://www.topcv.vn/viec-lam/backend-123.html', { site: 'topcv', siteLabel: 'TopCV' }],
+    ['https://vietnamworks.com/backend-engineer-123-jv', { site: 'vietnamworks', siteLabel: 'VietnamWorks' }],
+    ['https://www.vietnamworks.com/backend-engineer-123-jv', { site: 'vietnamworks', siteLabel: 'VietnamWorks' }],
+    ['https://careerviet.vn/vi/tim-viec-lam/backend.123.html', { site: 'careerviet', siteLabel: 'CareerViet' }],
+    ['https://www.careerviet.vn/vi/tim-viec-lam/backend.123.html', { site: 'careerviet', siteLabel: 'CareerViet' }],
+    ['https://vieclamit.careerviet.vn/vi/tim-viec-lam/backend.123.html', { site: 'careerviet', siteLabel: 'CareerViet' }],
+    ['https://glints.com/vn/opportunities/jobs/backend/123', { site: 'glints', siteLabel: 'Glints' }],
+    ['https://www.glints.com/vn/opportunities/jobs/backend/123', { site: 'glints', siteLabel: 'Glints' }],
+    ['https://cake.me/companies/acme/jobs/backend', { site: 'cake', siteLabel: 'Cake' }],
+    ['https://www.cake.me/companies/acme/jobs/backend', { site: 'cake', siteLabel: 'Cake' }],
+    ['https://cakeresume.com/companies/acme/jobs/backend', { site: 'cake', siteLabel: 'Cake' }],
+    ['https://www.cakeresume.com/companies/acme/jobs/backend', { site: 'cake', siteLabel: 'Cake' }],
+    ['https://vieclam24h.vn/it-phan-mem/backend-c1p1.html', { site: 'vieclam24h', siteLabel: 'ViecLam24h' }],
+    ['https://www.vieclam24h.vn/it-phan-mem/backend-c1p1.html', { site: 'vieclam24h', siteLabel: 'ViecLam24h' }],
+    ['https://jobsgo.vn/viec-lam/backend-123.html', { site: 'jobsgo', siteLabel: 'JobsGO' }],
+    ['https://www.jobsgo.vn/viec-lam/backend-123.html', { site: 'jobsgo', siteLabel: 'JobsGO' }],
+    ['https://nodeflair.com/jobs/123', { site: 'nodeflair', siteLabel: 'NodeFlair' }],
+    ['https://www.nodeflair.com/jobs/123', { site: 'nodeflair', siteLabel: 'NodeFlair' }],
+  ];
+  for (const [url, expected] of cases) {
+    assert.deepEqual(detectManualSite(url), expected, url);
+    assert.deepEqual(jobSiteOf({ source: 'manual', url }), expected, url);
+  }
+  for (const bad of [
+    'https://evil-topcv.vn/viec-lam/123',
+    'https://topcv.vn.evil.example/viec-lam/123',
+    'https://user:pass@topcv.vn/viec-lam/123',
+    'ftp://topcv.vn/viec-lam/123',
+    'https://careers.example.com/jobs/123',
+    'not a url',
+  ]) {
+    assert.equal(detectManualSite(bad), null, bad);
+  }
+  assert.deepEqual(jobSiteOf({ source: 'itviec', url: 'https://itviec.com/it-jobs/a-1' }), { site: 'itviec', siteLabel: 'ITviec' });
+  assert.deepEqual(jobSiteOf({ source: 'manual', url: 'https://careers.example.com/jobs/1' }), { site: 'manual', siteLabel: 'Added by hand' });
+});
+
+test('pasted VN portal links flow smoothly through job add, job list, cv decide, apply handoff, apply record, apply list, and apply sync', async (t) => {
+  const home = makeHome(t);
+  bindApplicationsAccount(home, { account: { email: 'user@example.com' } }, { now: NOW });
+  const tmpPdf = join(home, 'tmp-backend-cv.pdf');
+  writeFileSync(tmpPdf, buildPdf(['Nguyen Van B Senior Backend Engineer Go PostgreSQL Docker Redis']), { mode: 0o600 });
+  const localCv = addLocalCv(home, tmpPdf, { now: NOW });
+  rmSync(tmpPdf, { force: true });
+  updateDocument(home, 'config', (config) => {
+    setApplicant(config, {
+      firstName: 'Nguyen',
+      lastName: 'Van B',
+      email: 'user@example.com',
+      phone: '+84901234567',
+      location: 'Ho Chi Minh City',
+      cvId: localCv.cvId,
+    }, { confirmed: true, now: NOW });
+  });
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'backend',
+      name: 'Backend',
+      description: 'Go and PostgreSQL backend roles',
+      cvId: localCv.cvId,
+      cvTitle: 'Backend Local CV',
+      tags: ['Go', 'PostgreSQL', 'Docker', 'Redis'],
+      search: { keywords: ['Backend'], locations: ['Ho Chi Minh'], workTypes: ['onsite', 'hybrid', 'remote'], postedWithin: 'week' },
+    }, NOW, { localCv: (id) => readLocalCv(home, id) });
+  });
+
+  const portals = [
+    {
+      site: 'topcv',
+      siteLabel: 'TopCV',
+      url: 'https://www.topcv.vn/viec-lam/backend-developer/123456.html',
+      title: 'Backend Engineer',
+      company: 'TopCV Tech',
+      description: 'Yêu cầu công việc\n- Bắt buộc: Go hoặc Rust\n- Thành thạo PostgreSQL, Docker và Redis\nQuyền lợi\n- Thưởng tháng 13',
+    },
+    {
+      site: 'vietnamworks',
+      siteLabel: 'VietnamWorks',
+      url: 'https://www.vietnamworks.com/senior-backend-engineer-789012-jv',
+      title: 'Senior Backend Engineer',
+      company: 'VNW Corp',
+      description: 'Requirements\n- Experience with Go, PostgreSQL and Docker',
+    },
+    {
+      site: 'careerviet',
+      siteLabel: 'CareerViet',
+      url: 'https://vieclamit.careerviet.vn/vi/tim-viec-lam/go-engineer.35ABC.html',
+      title: 'Go Engineer',
+      company: 'CV Labs',
+      description: 'Yêu cầu công việc\n- Kinh nghiệm Go, PostgreSQL, Redis và Docker',
+    },
+  ];
+
+  const addedIds = [];
+  for (const item of portals) {
+    const added = await addManualJobFromInput(
+      home,
+      { url: item.url, title: item.title, company: item.company, location: 'Ho Chi Minh', description: item.description },
+      { now: NOW, fetchImpl: async () => { throw new Error('must not fetch VN portal'); } },
+    );
+    assert.equal(added.outcome, 'new');
+    assert.equal(added.site, item.site);
+    assert.equal(added.siteLabel, item.siteLabel);
+    assert.equal(added.hasDescription, true);
+    assert.equal(added.job.source, 'manual');
+    assert.equal(added.job.site, item.site);
+    assert.equal(added.job.siteLabel, item.siteLabel);
+    addedIds.push({ ...item, id: added.id });
+  }
+
+  const listedJobs = listJobs(home);
+  assert.equal(listedJobs.total, 3);
+  for (const item of addedIds) {
+    const entry = listedJobs.jobs.find((j) => j.id === item.id);
+    assert.equal(entry.site, item.site);
+    assert.equal(entry.siteLabel, item.siteLabel);
+
+    const decided = decideCvForJob(home, { jobId: item.id }, { now: NOW });
+    assert.equal(decided.action, 'use');
+    assert.ok(decided.overlapPercent >= 60);
+
+    selectJobs(home, [item.id], 'backend', { now: NOW });
+    const handoff = await prepareHandoff(home, item.id, { now: NOW });
+    assert.equal(handoff.ready, true);
+    assert.equal(handoff.job.site, item.site);
+    assert.equal(handoff.job.siteLabel, item.siteLabel);
+    assert.equal(handoff.job.hasDescription, true);
+
+    const recorded = recordApplication(home, { jobId: item.id, appliedDate: '2026-12-01' }, { now: NOW });
+    assert.equal(recorded.outcome, 'recorded');
+    assert.equal(recorded.application.source, 'manual');
+    assert.equal(recorded.application.site, item.site);
+    assert.equal(recorded.application.siteLabel, item.siteLabel);
+
+    const synced = syncApplication(home, item.id, { account: { account: { email: 'user@example.com' } } });
+    assert.equal(synced.mcpPayload.source, 'other');
+    assert.equal(synced.mcpPayload.jobUrl, item.url);
+  }
+
+  const apps = listApplications(home).applications;
+  assert.equal(apps.length, 3);
+  for (const item of addedIds) {
+    const app = apps.find((a) => a.jobId === item.id);
+    assert.equal(app.site, item.site);
+    assert.equal(app.siteLabel, item.siteLabel);
+  }
 });

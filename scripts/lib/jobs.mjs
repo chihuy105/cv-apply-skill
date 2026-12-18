@@ -358,6 +358,30 @@ function aggregateWorkTypes(found, blocked) {
   return resolved;
 }
 
+function reconcileBoardMetadata(existing, card) {
+  if (typeof card.directApply === 'boolean' && existing.source === card.source) {
+    existing.directApply = card.directApply;
+  }
+  if (card.countryRule === 'confirmed') {
+    existing.countryRule = 'confirmed';
+    existing.countryRuleTarget = card.countryRuleTarget ?? existing.countryRuleTarget ?? 'VN';
+    if (card.countryRuleConfirmedBy) existing.countryRuleConfirmedBy = card.countryRuleConfirmedBy;
+    else delete existing.countryRuleConfirmedBy;
+  } else if (card.countryRule === 'unconfirmed') {
+    if (
+      existing.countryRule === 'confirmed'
+      && existing.countryRuleConfirmedBy === 'description'
+      && typeof existing.descriptionFile === 'string'
+      && existing.descriptionFile !== ''
+    ) {
+      return;
+    }
+    existing.countryRule = 'unconfirmed';
+    existing.countryRuleTarget = card.countryRuleTarget ?? existing.countryRuleTarget ?? 'VN';
+    delete existing.countryRuleConfirmedBy;
+  }
+}
+
 export function mergeJobs(doc, found, { now, blocklist = [], appliedIds = [] }) {
   const blocked = new Set(blocklist.map(normalizeCompanyName));
   const index = createDuplicateIndex(doc.jobs, { appliedIds });
@@ -396,7 +420,12 @@ export function mergeJobs(doc, found, { now, blocklist = [], appliedIds = [] }) 
         for (const field of OTHER_DESCRIPTIVE_FIELDS) {
           if ((existing[field] === null || existing[field] === undefined) && card[field] !== null && card[field] !== undefined) existing[field] = card[field];
         }
+        if (!existing.site && typeof card.site === 'string' && card.site && typeof card.siteLabel === 'string' && card.siteLabel) {
+          existing.site = card.site;
+          existing.siteLabel = card.siteLabel;
+        }
         upgradeDestination(existing, card, { isPrimary: true });
+        reconcileBoardMetadata(existing, card);
         if (!existing.normalizedTitle && existing.title) existing.normalizedTitle = normalizeTitle(existing.title);
         if (!existing.normalizedCompany && existing.company) existing.normalizedCompany = normalizeCompanyName(existing.company);
       }
@@ -445,6 +474,16 @@ export function mergeJobs(doc, found, { now, blocklist = [], appliedIds = [] }) 
     if (obs.origin === 'manual' && (obs.conflict || obs.workType !== null)) job.workTypeOrigin = 'manual';
     if (card.origin === 'manual') job.origin = 'manual';
     if (card.board !== undefined) job.board = card.board;
+    if (typeof card.site === 'string' && card.site && typeof card.siteLabel === 'string' && card.siteLabel) {
+      job.site = card.site;
+      job.siteLabel = card.siteLabel;
+    }
+    if (typeof card.directApply === 'boolean') job.directApply = card.directApply;
+    if (card.countryRule === 'confirmed' || card.countryRule === 'unconfirmed') {
+      job.countryRule = card.countryRule;
+      if (card.countryRuleTarget) job.countryRuleTarget = card.countryRuleTarget;
+      if (card.countryRuleConfirmedBy) job.countryRuleConfirmedBy = card.countryRuleConfirmedBy;
+    }
     reconciledKeys.add(key);
     doc.jobs[key] = job;
     index.add(job);
@@ -453,7 +492,16 @@ export function mergeJobs(doc, found, { now, blocklist = [], appliedIds = [] }) 
   }
   const newJobs = newIds.map((id) => {
     const job = doc.jobs[id];
-    return { id, title: job.title, company: job.company, location: job.location, url: job.url, profileIds: [...job.profileIds] };
+    return {
+      id,
+      title: job.title,
+      company: job.company,
+      location: job.location,
+      url: job.url,
+      profileIds: [...job.profileIds],
+      ...(typeof job.directApply === 'boolean' ? { directApply: job.directApply } : {}),
+      ...(job.countryRule ? { countryRule: job.countryRule } : {}),
+    };
   });
   return { outcomes, newJobs };
 }
@@ -497,8 +545,12 @@ function sourceLine(entry) {
 function boardLine(board) {
   const name = `${SOURCES[board.source] ? SOURCES[board.source].label : board.source} ${board.board} (${board.company})`;
   switch (board.status) {
-    case 'ok':
-      return `- ${name}: ${board.jobs} jobs on the board, ${board.matched} matched a search profile keyword${board.complete ? '.' : `; not read completely. Reason: ${board.reason}`}`;
+    case 'ok': {
+      const filterNote = board.locationFilter
+        ? ` (${board.locationFilter} filter${Number.isInteger(board.locationFiltered) && board.locationFiltered > 0 ? `, ${board.locationFiltered} outside location filter` : ''})`
+        : '';
+      return `- ${name}: ${board.jobs} jobs on the board, ${board.matched} matched a search profile keyword${filterNote}${board.complete ? '.' : `; not read completely. Reason: ${board.reason}`}`;
+    }
     case 'skipped':
       return `- ${name}: not read. Reason: ${board.reason}`;
     default:
@@ -554,6 +606,14 @@ function jobPagesLine(pages) {
   return `- ${prefix}${counts}${failures}${stop}${reason}`;
 }
 
+function itviecPagesLine(pages) {
+  const counts = `${pages.opened} of at most ${pages.limit} opened, ${pages.saved} descriptions saved, ${pages.failed} could not be read, ${pages.deferred} left for a later run.`;
+  const failures = Array.isArray(pages.failures) && pages.failures.length > 0 ? ` Could not read: ${pages.failures.map((entry) => `${entry.url} (${entry.reason})`).join(', ')}.` : '';
+  const stop = pages.stop ? ` Stopped (${pages.stop.state}) at ${pages.stop.url}: ${pages.stop.reason}` : '';
+  const reason = pages.reason ? ` Reason: ${pages.reason}` : '';
+  return `- ${counts}${failures}${stop}${reason}`;
+}
+
 export function formatRunMarkdown(summary) {
   const lines = [`# cv-apply discovery run ${summary.id}`, '', `Started ${summary.startedAt}, finished ${summary.finishedAt}.`, outcomeSentence(summary), ''];
   if (summary.allSourcesFailed) lines.push(ALL_SOURCES_FAILED, '');
@@ -563,6 +623,8 @@ export function formatRunMarkdown(summary) {
   const hasLinkedIn = Array.isArray(summary.sources) && summary.sources.some((entry) => entry && entry.source === 'linkedin');
   const jobPages = summary.descriptions && summary.descriptions.jobPages;
   if (jobPages && (hasLinkedIn || jobPages.opened > 0 || jobPages.stop || jobPages.reason)) lines.push('## LinkedIn job pages', '', jobPagesLine(jobPages), '');
+  const itviecPages = summary.descriptions && summary.descriptions.itviecPages;
+  if (itviecPages) lines.push('## ITviec job pages', '', itviecPagesLine(itviecPages), '');
   const boards = Array.isArray(summary.boards) ? summary.boards : [];
   if (boards.length > 0) {
     lines.push('## Company job boards', '');
