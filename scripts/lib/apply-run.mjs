@@ -42,7 +42,7 @@ import {
   phoneMatches,
   submitEvidence,
 } from './linkedin-apply.mjs';
-import { loadForm, requireJobId, resolveForm, saveForm } from './questions.mjs';
+import { classifyField, loadForm, requireJobId, resolveForm, saveForm } from './questions.mjs';
 import { listReviewShots } from './review-shots.mjs';
 import { findCanonicalJob, jobRoutes, selectApplyRoute, selectFormRoute } from './sources.mjs';
 import { UserError, acquireApplyLock, browserSessions, readApplyLock, readDocument, readOptionalDocument, releaseApplyLock, withLock, writeDocument } from './store.mjs';
@@ -244,8 +244,7 @@ function loadContext(home, requestedId, { now, timeZone, requireLock, checkPacin
       throw new UserError('The --approve-plan hash does not match the current apply plan; run apply prepare again and get explicit user approval for the updated plan.');
     }
   } else if (isLinkedInPartial) {
-    const flag = routeFlag(evaluation.route.id !== id || plan.routePinned === true ? evaluation.route.id : null);
-    throw new UserError(`This LinkedIn Easy Apply form is only partially read and continuing may upload your CV and fill saved answers; show the plan to the user and pass --approve-plan ${planSha256} on apply fill ${id}${flag} only with their explicit approval.`);
+    throw new UserError(`This LinkedIn Easy Apply form is only partially read and continuing may upload your CV and fill saved answers; show the plan to the user and pass --approve-plan ${planSha256} on apply fill ${id} only with their approval.`);
   }
 
   let lock;
@@ -1025,9 +1024,11 @@ function unansweredLinkedInQuestions(home, id, formId, fields) {
   } catch {
     return summarizeStoredFields(fields);
   }
-  const byKey = new Map(resolved.questions.map((item) => [item.fieldKey, item]));
   return fields
-    .filter((field) => byKey.get(field.fieldKey)?.answer?.state !== 'saved')
+    .filter((field) => {
+      const match = resolved.questions.find((item) => item.questionId === field.questionId && item.fieldKey === field.fieldKey);
+      return match?.answer?.state !== 'saved';
+    })
     .map((field) => ({
       label: String(field.label ?? '').slice(0, 300),
       required: field.required === true,
@@ -1144,6 +1145,23 @@ function linkedInQuestionMatches(question, field) {
   return cleanText(String(question.onScreen ?? '')) === cleanText(String(field.value));
 }
 
+function matchingPlannedField(planMap, question) {
+  const field = planMap.get(question.key);
+  if (!field) return null;
+  const screenField = revealedField({
+    key: question.key,
+    label: question.label,
+    kind: question.kind,
+    options: question.options,
+    required: question.required,
+    multiline: question.multiline,
+  });
+  if (!screenField) return null;
+  if (field.questionId && screenField.questionId !== field.questionId) return null;
+  if (classifyField(screenField).kind !== field.kind) return null;
+  return field;
+}
+
 function readLinkedIn(browser, page, { allowLoadingEasyApply = false } = {}) {
   const where = browser.pageState();
   if (where.state === 'checkpoint') throw new FormStop('verification', where.reason, { record: 'verification' });
@@ -1248,6 +1266,20 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
     let resumeShown = false;
     let uploaded = false;
 
+    const recordLinkedInEntries = (entries, { recordObserved = isDiscovery || isContinuation } = {}) => {
+      const converted = toLinkedInFields(entries);
+      if (converted.unsavable) unsavable = true;
+      if (recordObserved) {
+        const obsMerged = mergeLinkedInFields(observedFields, converted.fields);
+        if (obsMerged.unsavable) unsavable = true;
+        observedFields = obsMerged.fields;
+      }
+      const savedMerged = mergeLinkedInFields(mergedSavedFields, converted.fields);
+      if (savedMerged.unsavable) unsavable = true;
+      mergedSavedFields = savedMerged.fields;
+      return converted;
+    };
+
     const savePartialCheckpoint = (dialog, needs = 'continue') => {
       saveLinkedInState({
         home,
@@ -1269,16 +1301,22 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
     };
 
     const stopUnplanned = (dialog, entries) => {
-      const converted = toLinkedInFields(entries);
-      if (converted.unsavable) unsavable = true;
-      const merged = mergeLinkedInFields(mergedSavedFields, converted.fields);
-      if (merged.unsavable) unsavable = true;
-      mergedSavedFields = merged.fields;
-      savePartialCheckpoint(dialog, 'needs-answer');
-      throw new FormStop('unplanned', `The Easy Apply dialog asks ${entries.length} question(s) the apply plan does not know.`, {
-        questions: converted.summaries,
+      const converted = recordLinkedInEntries(entries, { recordObserved: isContinuation });
+      savePartialCheckpoint(dialog, 'continue');
+      const unanswered = unansweredLinkedInQuestions(home, id, formId, converted.fields);
+      if (unanswered.length > 0 || converted.unsavable) {
+        const listed = unanswered.length > 0 ? unanswered : converted.summaries;
+        savePartialCheckpoint(dialog, 'needs-answer');
+        throw new FormStop('unplanned', `The Easy Apply dialog asks ${listed.length} question(s) the apply plan does not know.`, {
+          questions: listed,
+          progress: 'partial',
+          needs: 'needs-answer',
+        });
+      }
+      throw new FormStop('read', 'The Easy Apply dialog revealed questions with saved answers that need plan approval before filling.', {
+        questions: [],
         progress: 'partial',
-        needs: 'needs-answer',
+        needs: 'continue',
       });
     };
 
@@ -1290,7 +1328,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
         const pageUnansweredRequired = pageUnanswered.filter((q) => q.required);
         if (pageUnansweredRequired.length > 0 || (!dialog.resume && pageUnanswered.length > 0)) {
           savePartialCheckpoint(dialog, 'needs-answer');
-          throw new FormStop('unplanned', `The Easy Apply dialog needs answers for ${pageUnanswered.length} question(s) before moving to the next page; nothing was sent.`, {
+          throw new FormStop('unplanned', `The Easy Apply dialog needs answers for ${pageUnanswered.length} question(s) before moving to the next page.`, {
             questions: pageUnanswered,
             progress: 'partial',
             needs: 'needs-answer',
@@ -1299,7 +1337,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
         }
         if (dialog.resume) {
           savePartialCheckpoint(dialog, 'needs-cv');
-          throw new FormStop('read', 'LinkedIn requires a CV upload or selection on this Easy Apply step before continuing; first discovery did not upload anything and nothing was sent.', {
+          throw new FormStop('read', 'LinkedIn needs a CV upload or selection on this step before advancing.', {
             questions: [],
             progress: 'partial',
             needs: 'needs-cv',
@@ -1308,7 +1346,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
         }
         if (dialog.questions.length > 0) {
           savePartialCheckpoint(dialog, 'continue');
-          throw new FormStop('read', 'LinkedIn requires filling the already-saved answers on this Easy Apply step before continuing; first discovery did not fill anything and nothing was sent.', {
+          throw new FormStop('read', 'LinkedIn needs saved answers filled on this step before advancing.', {
             questions: [],
             progress: 'partial',
             needs: 'continue',
@@ -1323,6 +1361,109 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
         ? 'LinkedIn kept the Next, Review or Continue button disabled on this Easy Apply page.'
         : 'LinkedIn did not move to the next Easy Apply page.';
       throw new FormStop('error', message, { progress: isKnown ? undefined : 'partial', pageText: pageErr });
+    };
+
+    const applyLinkedInQuestion = (question, field) => {
+      if (field.value === null) {
+        if (question.kind === 'text') {
+          if (String(question.onScreen ?? '') !== '') {
+            browser.fill(question.controls[0].ref, '');
+            return true;
+          }
+          return false;
+        }
+        const hasValue = question.kind === 'multi-choice'
+          ? Array.isArray(question.onScreen) && question.onScreen.length > 0
+          : question.kind === 'checkbox'
+            ? question.onScreen === true
+            : cleanText(String(question.onScreen ?? '')) !== '';
+        if (hasValue) {
+          throw new FormStop('mismatch', `LinkedIn filled in "${field.label}", and cv-apply cannot clear it; save an answer for it with question answer, then run apply prepare and apply fill again.`);
+        }
+        return false;
+      }
+      if (question.kind === 'text') {
+        browser.fill(question.controls[0].ref, String(field.value));
+      } else if (question.kind === 'yes-no' || (question.kind === 'single-choice' && question.controls[0]?.type === 'radio')) {
+        const wanted = String(field.value);
+        const ctrl = question.controls.find((item) => item.option === wanted);
+        if (!ctrl) throw new FormStop('mismatch', `"${field.label}" has no option "${wanted}" on LinkedIn.`);
+        browser.check(ctrl.ref);
+      } else if (question.kind === 'single-choice') {
+        const wanted = String(field.value);
+        if (question.options.length > 0 && !question.options.includes(wanted)) {
+          throw new FormStop('mismatch', `"${field.label}" has no option "${wanted}" on LinkedIn.`);
+        }
+        browser.select(question.controls[0].ref, wanted);
+      } else if (question.kind === 'multi-choice') {
+        const wanted = (Array.isArray(field.value) ? field.value : []).map(String);
+        for (const item of wanted) {
+          if (!question.options.includes(item)) throw new FormStop('mismatch', `"${field.label}" has no option "${item}" on LinkedIn.`);
+        }
+        for (const ctrl of question.controls) {
+          if (wanted.includes(ctrl.option)) browser.check(ctrl.ref);
+          else browser.uncheck(ctrl.ref);
+        }
+      } else if (question.kind === 'checkbox') {
+        if (field.value === true) browser.check(question.controls[0].ref);
+        else browser.uncheck(question.controls[0].ref);
+      }
+      return true;
+    };
+
+    const fillLinkedInPageQuestions = (initialDialog) => {
+      let cur = initialDialog;
+      const filledKeys = new Set();
+      const maxPasses = Math.max(limits.passes, 1) + 2;
+      for (let pass = 0; ; pass += 1) {
+        const unplanned = cur.questions.filter((question) => !matchingPlannedField(planMap, question));
+        if (unplanned.length > 0) {
+          stopUnplanned(cur, unplanned);
+        }
+        if (cur.questions.length === 0) return cur;
+
+        let wrote = false;
+        for (const question of cur.questions) {
+          if (filledKeys.has(question.key)) continue;
+          const field = matchingPlannedField(planMap, question);
+          if (applyLinkedInQuestion(question, field)) {
+            browser.wait(300 + Math.floor(random() * 600));
+            wrote = true;
+          }
+          filledKeys.add(question.key);
+        }
+
+        if (wrote) model = readChecked();
+        const after = model.dialog;
+        if (!after) throw new FormStop('error', 'The Easy Apply dialog closed unexpectedly.');
+        const extra = after.questions.filter((item) => !matchingPlannedField(planMap, item));
+        if (extra.length > 0) {
+          stopUnplanned(after, extra);
+        }
+        if (isContinuation) {
+          const beforeCount = observedFields.length;
+          recordLinkedInEntries(after.questions);
+          if (observedFields.length > beforeCount) savePartialCheckpoint(after, 'continue');
+        }
+        let hasPending = false;
+        for (const question of after.questions) {
+          if (!filledKeys.has(question.key)) {
+            hasPending = true;
+            continue;
+          }
+          const field = matchingPlannedField(planMap, question);
+          if (!linkedInQuestionMatches(question, field)) {
+            const shown = Array.isArray(question.onScreen) ? question.onScreen.join(', ') : String(question.onScreen ?? '');
+            throw new FormStop('mismatch', `"${field.label}" shows "${shown}" on LinkedIn, not "${field.value === null ? '' : field.value}".`);
+          }
+          rows.set(field.fieldKey, question.onScreen);
+        }
+        cur = after;
+        if (!hasPending) return cur;
+        if (pass + 1 >= maxPasses) {
+          throw new FormStop('error', 'The Easy Apply page kept revealing new questions without settling.');
+        }
+      }
     };
 
     for (let pageIndex = 0; pageIndex < limits.linkedinPages; pageIndex += 1) {
@@ -1347,20 +1488,13 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
       }
 
       if (isDiscovery || isContinuation) {
-        const stepConverted = toLinkedInFields(dialog.questions);
-        if (stepConverted.unsavable) unsavable = true;
-        const obsMerged = mergeLinkedInFields(observedFields, stepConverted.fields);
-        if (obsMerged.unsavable) unsavable = true;
-        observedFields = obsMerged.fields;
-        const savedMerged = mergeLinkedInFields(mergedSavedFields, stepConverted.fields);
-        if (savedMerged.unsavable) unsavable = true;
-        mergedSavedFields = savedMerged.fields;
-        const hasStepUnplanned = isContinuation && dialog.questions.some((question) => !planMap.has(question.key));
+        recordLinkedInEntries(dialog.questions);
+        const hasStepUnplanned = isContinuation && dialog.questions.some((question) => !matchingPlannedField(planMap, question));
         savePartialCheckpoint(dialog, hasStepUnplanned ? 'needs-answer' : 'continue');
       }
 
       if (!isDiscovery) {
-        const unplanned = dialog.questions.filter((question) => !planMap.has(question.key));
+        const unplanned = dialog.questions.filter((question) => !matchingPlannedField(planMap, question));
         if (unplanned.length > 0) {
           stopUnplanned(dialog, unplanned);
         }
@@ -1404,95 +1538,14 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
           uploaded = true;
           resumeShown = true;
           dialog = model.dialog;
-          const postUploadUnplanned = dialog.questions.filter((question) => !planMap.has(question.key));
-          if (postUploadUnplanned.length > 0) {
-            if (isContinuation) {
-              const postConverted = toLinkedInFields(postUploadUnplanned);
-              if (postConverted.unsavable) unsavable = true;
-              const obsMerged = mergeLinkedInFields(observedFields, postConverted.fields);
-              if (obsMerged.unsavable) unsavable = true;
-              observedFields = obsMerged.fields;
-            }
-            stopUnplanned(dialog, postUploadUnplanned);
+          if (isContinuation && dialog.questions.length > 0) {
+            const beforeCount = observedFields.length;
+            recordLinkedInEntries(dialog.questions);
+            if (observedFields.length > beforeCount) savePartialCheckpoint(dialog, 'continue');
           }
         }
 
-        let wrote = false;
-        for (const question of dialog.questions) {
-          const field = planMap.get(question.key);
-          if (field.value === null) {
-            if (question.kind === 'text') {
-              if (String(question.onScreen ?? '') !== '') {
-                browser.fill(question.controls[0].ref, '');
-                browser.wait(300 + Math.floor(random() * 600));
-                wrote = true;
-              }
-            } else {
-              const hasValue = question.kind === 'multi-choice'
-                ? Array.isArray(question.onScreen) && question.onScreen.length > 0
-                : question.kind === 'checkbox'
-                  ? question.onScreen === true
-                  : cleanText(String(question.onScreen ?? '')) !== '';
-              if (hasValue) {
-                throw new FormStop('mismatch', `LinkedIn filled in "${field.label}", and cv-apply cannot clear it; save an answer for it with question answer, then run apply prepare and apply fill again.`);
-              }
-            }
-            continue;
-          }
-          if (question.kind === 'text') {
-            browser.fill(question.controls[0].ref, String(field.value));
-          } else if (question.kind === 'yes-no' || (question.kind === 'single-choice' && question.controls[0]?.type === 'radio')) {
-            const wanted = String(field.value);
-            const ctrl = question.controls.find((item) => item.option === wanted);
-            if (!ctrl) throw new FormStop('mismatch', `"${field.label}" has no option "${wanted}" on LinkedIn.`);
-            browser.check(ctrl.ref);
-          } else if (question.kind === 'single-choice') {
-            const wanted = String(field.value);
-            if (question.options.length > 0 && !question.options.includes(wanted)) {
-              throw new FormStop('mismatch', `"${field.label}" has no option "${wanted}" on LinkedIn.`);
-            }
-            browser.select(question.controls[0].ref, wanted);
-          } else if (question.kind === 'multi-choice') {
-            const wanted = (Array.isArray(field.value) ? field.value : []).map(String);
-            for (const item of wanted) {
-              if (!question.options.includes(item)) throw new FormStop('mismatch', `"${field.label}" has no option "${item}" on LinkedIn.`);
-            }
-            for (const ctrl of question.controls) {
-              if (wanted.includes(ctrl.option)) browser.check(ctrl.ref);
-              else browser.uncheck(ctrl.ref);
-            }
-          } else if (question.kind === 'checkbox') {
-            if (field.value === true) browser.check(question.controls[0].ref);
-            else browser.uncheck(question.controls[0].ref);
-          }
-          browser.wait(300 + Math.floor(random() * 600));
-          wrote = true;
-        }
-        if (dialog.questions.length > 0) {
-          if (wrote) model = readChecked();
-          const after = model.dialog;
-          if (!after) throw new FormStop('error', 'The Easy Apply dialog closed unexpectedly.');
-          const extra = after.questions.filter((item) => !planMap.has(item.key));
-          if (extra.length > 0) {
-            if (isContinuation) {
-              const extraConverted = toLinkedInFields(extra);
-              if (extraConverted.unsavable) unsavable = true;
-              const obsMerged = mergeLinkedInFields(observedFields, extraConverted.fields);
-              if (obsMerged.unsavable) unsavable = true;
-              observedFields = obsMerged.fields;
-            }
-            stopUnplanned(after, extra);
-          }
-          for (const question of after.questions) {
-            const field = planMap.get(question.key);
-            if (!linkedInQuestionMatches(question, field)) {
-              const shown = Array.isArray(question.onScreen) ? question.onScreen.join(', ') : String(question.onScreen ?? '');
-              throw new FormStop('mismatch', `"${field.label}" shows "${shown}" on LinkedIn, not "${field.value === null ? '' : field.value}".`);
-            }
-            rows.set(field.fieldKey, question.onScreen);
-          }
-          dialog = after;
-        }
+        dialog = fillLinkedInPageQuestions(dialog);
       }
 
       if (dialog.final) {

@@ -412,7 +412,6 @@ function buildFields({ home, job, route, applicant, pdf }) {
       if (!(err instanceof UserError)) throw err;
     }
     if (!resolved) {
-      const flag = route.id && route.id !== job.id ? ` --route ${route.id}` : '';
       return {
         form: {
           known: false,
@@ -420,7 +419,7 @@ function buildFields({ home, job, route, applicant, pdf }) {
           onScreen: true,
           source: 'linkedin',
           reason: 'LinkedIn Easy Apply questions are known only in the dialog; apply fill reads them first, then the plan lists them.',
-          next: `Show this plan to the user, then run apply fill ${job.id}${flag} to read the Easy Apply questions without uploading or filling anything.`,
+          next: `Show this plan to the user, then run apply fill ${job.id} to read the Easy Apply questions without uploading or filling anything.`,
         },
         formGate,
         fields: standard,
@@ -432,12 +431,12 @@ function buildFields({ home, job, route, applicant, pdf }) {
     const progress = resolved.progress ?? { state: 'partial', complete: false, legacy: true, needs: 'continue', step: null, unsavable: false, updatedAt: resolved.fetchedAt ?? null, completedAt: null };
     if (progress.state !== 'complete') {
       const reason = progress.legacy
-        ? 'This saved LinkedIn Easy Apply form has no completion record and may be incomplete; assisted continuation must verify it to LinkedIn\'s Review page before sending.'
+        ? 'This saved LinkedIn Easy Apply form has no completion record; user-approved continuation must verify it to Review.'
         : progress.needs === 'needs-cv'
-          ? 'LinkedIn Easy Apply stopped before completion because it needs the CV uploaded or selected; assisted continuation requires user approval before uploading or filling.'
+          ? 'LinkedIn Easy Apply needs a CV upload or selection to advance; continuing requires user approval.'
           : progress.needs === 'needs-answer'
-            ? 'LinkedIn Easy Apply stopped before completion because questions need answers; answer them and get user approval before continuing.'
-            : 'LinkedIn Easy Apply was only partially read; assisted continuation requires user approval before uploading or filling.';
+            ? 'LinkedIn Easy Apply needs answers for open questions; answer them and get user approval to continue.'
+            : 'LinkedIn Easy Apply is only partially read; continuing requires user approval.';
       return {
         form: {
           known: false,

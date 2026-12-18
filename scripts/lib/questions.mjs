@@ -206,27 +206,21 @@ function resolveJobAndFormId(home, requestedId, { routeId = null, route = null, 
   return { job, jobs, canonicalId, formId, verifiedIds };
 }
 
-function writeFormUnlocked(home, id, form) {
-  const dir = join(home, FORMS_DIR);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const path = formPath(home, id);
-  const tmp = `${path}.tmp-${process.pid}`;
-  writeFileSync(tmp, `${JSON.stringify({ schemaVersion: SCHEMA_VERSION, jobId: id, ...form }, null, 2)}\n`, { mode: 0o600 });
-  renameSync(tmp, path);
-  const files = readdirSync(dir)
-    .filter((name) => name.endsWith('.json'))
-    .map((name) => ({ path: join(dir, name), mtimeMs: statSync(join(dir, name)).mtimeMs }))
-    .sort((a, b) => a.mtimeMs - b.mtimeMs);
-  for (const file of files.slice(0, Math.max(0, files.length - MAX_FORMS))) rmSync(file.path, { force: true });
-}
-
-export function saveForm(home, jobId, form, { lock = true } = {}) {
+export function saveForm(home, jobId, form) {
   const id = requireJobId(jobId);
-  if (!lock) {
-    writeFormUnlocked(home, id, form);
-    return;
-  }
-  withLock(home, () => writeFormUnlocked(home, id, form));
+  withLock(home, () => {
+    const dir = join(home, FORMS_DIR);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const path = formPath(home, id);
+    const tmp = `${path}.tmp-${process.pid}`;
+    writeFileSync(tmp, `${JSON.stringify({ schemaVersion: SCHEMA_VERSION, jobId: id, ...form }, null, 2)}\n`, { mode: 0o600 });
+    renameSync(tmp, path);
+    const files = readdirSync(dir)
+      .filter((name) => name.endsWith('.json'))
+      .map((name) => ({ path: join(dir, name), mtimeMs: statSync(join(dir, name)).mtimeMs }))
+      .sort((a, b) => a.mtimeMs - b.mtimeMs);
+    for (const file of files.slice(0, Math.max(0, files.length - MAX_FORMS))) rmSync(file.path, { force: true });
+  });
 }
 
 export function linkedInFormProgress(form) {
@@ -717,10 +711,11 @@ export function answerQuestion(home, input, { now = new Date().toISOString(), ro
   const requestedId = requireJobId(input.jobId);
   if (typeof input.questionId !== 'string' || !input.questionId) throw new UserError('questionId is required; take it from apply questions or question list --job.');
   if (input.fieldKey !== undefined && typeof input.fieldKey !== 'string') throw new UserError('fieldKey must be text.');
-  const { job, canonicalId, formId, verifiedIds } = resolveJobAndFormId(home, requestedId, { route, config: readConfigSafe(home) });
+  const { job, jobs, canonicalId, formId, verifiedIds } = resolveJobAndFormId(home, requestedId, { route, config: readConfigSafe(home) });
   if (!job) throw new UserError(`${requestedId} is not in jobs.json.`);
   const form = loadForm(home, formId, { missingJobId: canonicalId });
-  const field = form.fields.find((item) => item.questionId === input.questionId && (input.fieldKey === undefined || item.fieldKey === input.fieldKey));
+  const fieldIndex = form.fields.findIndex((item) => item.questionId === input.questionId && (input.fieldKey === undefined || item.fieldKey === input.fieldKey));
+  const field = fieldIndex >= 0 ? form.fields[fieldIndex] : null;
   if (!field) throw new UserError(`${input.questionId} is not a question on the saved form of ${canonicalId}; run question list --job ${canonicalId} to see its questions.`);
   const classified = classifyField(field);
   const scope = input.scope === undefined ? classified.scopes[0] : input.scope;
@@ -732,6 +727,25 @@ export function answerQuestion(home, input, { now = new Date().toISOString(), ro
   }
   const value = checkValue(input.value, classified.kind, field.options, { search: field.search === true });
   if (classified.kind === 'text' && field.multiline !== true && value.includes('\n')) throw new UserError('value must be one line for this single-line question.');
+
+  let invalidateDependent = false;
+  if (form.source === 'linkedin') {
+    const cfg = readConfigSafe(home);
+    const prevQuestionsDoc = readDocument(home, 'questions');
+    const prevResolved = resolveField({
+      bank: bankOf(prevQuestionsDoc),
+      field,
+      job: { ...job, id: canonicalId },
+      jobs,
+      standard: standardOf(prevQuestionsDoc),
+      applicant: applicantOf(cfg ?? readDocument(home, 'config')),
+      verifiedIds,
+    });
+    if (prevResolved.answer.state === 'saved' && JSON.stringify(prevResolved.answer.value) !== JSON.stringify(value)) {
+      invalidateDependent = true;
+    }
+  }
+
   const answer = {
     value,
     kind: classified.kind,
@@ -751,7 +765,7 @@ export function answerQuestion(home, input, { now = new Date().toISOString(), ro
     ? new Set([...verifiedIds].map((id) => `job:${id}`))
     : new Set([key]);
   const matchesReplaced = (item) => jobScopedKeys.has(reuseKey(item));
-  return updateDocument(home, 'questions', (doc) => {
+  const savedResult = updateDocument(home, 'questions', (doc) => {
     const bank = bankOf(doc);
     if (source === 'ai-draft') {
       const normalized = normalizeText(value);
@@ -775,6 +789,25 @@ export function answerQuestion(home, input, { now = new Date().toISOString(), ro
     trimAnswers(entry);
     return { questionId: entry.id, text: entry.text, category: entry.category, sensitive: entry.sensitive, saved: publicAnswer(answer), reuse: reuseNote(answer) };
   });
+  if (invalidateDependent) {
+    const priorProgress = linkedInFormProgress(form);
+    saveForm(home, formId, {
+      ...form,
+      jobId: canonicalId,
+      ...(formId !== canonicalId ? { routeJobId: formId } : {}),
+      fields: form.fields.slice(0, fieldIndex + 1),
+      progress: {
+        state: 'partial',
+        complete: false,
+        needs: 'continue',
+        step: priorProgress?.step ?? null,
+        unsavable: false,
+        updatedAt: now,
+        completedAt: null,
+      },
+    });
+  }
+  return savedResult;
 }
 
 export function listQuestions(home, { jobId = null, route = null } = {}) {

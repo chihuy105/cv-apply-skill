@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { FILL_TRACE_FILE, beginSubmit, issueToken, listPending, prepareApply, releaseHold, submissionDir } from '../scripts/lib/apply.mjs';
+import { FILL_TRACE_FILE, abortApply, beginSubmit, issueToken, listPending, prepareApply, releaseHold, submissionDir } from '../scripts/lib/apply.mjs';
 import { closeApplyWindow, closeFormWindow, fillApply, questionsApply, resultApply, reviewApply, sendApply } from '../scripts/lib/apply-run.mjs';
 import { buildCvDecisionRecord } from '../scripts/lib/cv-match.mjs';
 import { FORM_PROFILE_DIR, FORM_UPLOAD_DIR } from '../scripts/lib/form-browser.mjs';
@@ -4151,8 +4151,8 @@ test('LinkedIn conditional follow-up on continuation and reread downgrades compl
   assert.equal(contPlan1.form.progress, 'partial');
   const contHooks = {
     ...discoveryHooks,
-    transformHtml: ({ step, html, checkedState }) => {
-      if (step === 'questions' && checkedState.get('_r_59_') === true) {
+    transformHtml: ({ step, html, inputValues }) => {
+      if (step === 'questions' && inputValues.get('_r_5c_') === '6') {
         return html.replace('</div></div></div></div></div><div><div><hr role="presentation"><footer>', `${conditionalQuestionHtml}</div></div></div></div></div><div><div><hr role="presentation"><footer>`);
       }
       return html;
@@ -4181,6 +4181,18 @@ test('LinkedIn conditional follow-up on continuation and reread downgrades compl
   assert.equal(resCont2.progress, 'complete');
   assert.equal(resCont2.sendToken, undefined);
   assert.equal(loadForm(home, jobId).progress.state, 'complete');
+  assert.equal(loadForm(home, jobId).fields.length, 4);
+  assert.equal(loadForm(home, jobId).fields.some((f) => f.fieldKey === 'li-999777666'), true);
+
+  const reviewReadyPlan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(reviewReadyPlan.ready, true);
+  assert.equal(reviewReadyPlan.form.known, true);
+  const hDynamicFull = createFakeLinkedInHarness(contHooks);
+  const resDynamicFull = fillApply(home, jobId, { linkedinBrowserFactory: hDynamicFull.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+  assert.equal(resDynamicFull.outcome, 'review');
+  assert.match(resDynamicFull.sendToken, /^[0-9a-f]{64}$/);
+  assert.equal(resDynamicFull.fields.find((f) => f.fieldKey === 'li-999777666')?.onScreen, 'Computer Science');
+  abortApply(home, jobId, { now: NOW });
 
   const autoPlan = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
   assert.equal(autoPlan.ready, true);
@@ -4188,8 +4200,8 @@ test('LinkedIn conditional follow-up on continuation and reread downgrades compl
 
   const secondConditional = '<div componentkey="easyApplyFieldFocus_ea_validation_p2_0_999666555"><p>Graduation year?*</p><input required="" id="_r_grad_" aria-label="Graduation year?" type="text" value=""></div>';
   const hAutoDowngrade = createFakeLinkedInHarness({
-    transformHtml: ({ step, html }) => {
-      if (step === 'questions') {
+    transformHtml: ({ step, html, inputValues }) => {
+      if (step === 'questions' && inputValues.get('_r_5c_') === '6') {
         return html.replace('</div></div></div></div></div><div><div><hr role="presentation"><footer>', `${conditionalQuestionHtml}${secondConditional}</div></div></div></div></div><div><div><hr role="presentation"><footer>`);
       }
       return html;
@@ -4205,15 +4217,24 @@ test('LinkedIn conditional follow-up on continuation and reread downgrades compl
 
   releaseHold(home, jobId);
   const saved3 = loadForm(home, jobId);
-  answerQuestion(home, { jobId, questionId: saved3.fields.find((f) => f.fieldKey === 'li-999666555').questionId, value: '2020', scope: 'never' }, { now: NOW });
   answerQuestion(home, { jobId, questionId: saved3.fields.find((f) => f.fieldKey === 'li-32963561428').questionId, value: 'No', scope: 'never' }, { now: NOW });
-  const contNoBranch = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
-  assert.equal(contNoBranch.ready, true, JSON.stringify(contNoBranch.gates));
-  const hNoBranch = createFakeLinkedInHarness({ states: { questions: baseQuestionsHtml } });
-  const resNoBranch = fillApply(home, jobId, { linkedinBrowserFactory: hNoBranch.factory, approvePlan: contNoBranch.planSha256, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
-  assert.equal(resNoBranch.outcome, 'stopped');
-  assert.equal(resNoBranch.kind, 'read');
-  assert.equal(resNoBranch.progress, 'complete');
+  assert.equal(prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ }).ready, false);
+  const contNoBranch1 = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(contNoBranch1.ready, true, JSON.stringify(contNoBranch1.gates));
+  const hNoBranch1 = createFakeLinkedInHarness({ states: { questions: baseQuestionsHtml } });
+  const resNoBranch1 = fillApply(home, jobId, { linkedinBrowserFactory: hNoBranch1.factory, approvePlan: contNoBranch1.planSha256, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+  assert.equal(resNoBranch1.outcome, 'stopped');
+  assert.equal(resNoBranch1.kind, 'read');
+  assert.equal(resNoBranch1.progress, 'partial');
+  assert.equal(hNoBranch1.log.some((e) => e.op === 'fill' && (e.text === '6' || e.text === '1')), false);
+
+  const contNoBranch2 = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(contNoBranch2.ready, true, JSON.stringify(contNoBranch2.gates));
+  const hNoBranch2 = createFakeLinkedInHarness({ states: { questions: baseQuestionsHtml } });
+  const resNoBranch2 = fillApply(home, jobId, { linkedinBrowserFactory: hNoBranch2.factory, approvePlan: contNoBranch2.planSha256, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+  assert.equal(resNoBranch2.outcome, 'stopped');
+  assert.equal(resNoBranch2.kind, 'read');
+  assert.equal(resNoBranch2.progress, 'complete');
   const finalSaved = loadForm(home, jobId);
   assert.equal(finalSaved.progress.state, 'complete');
   assert.equal(finalSaved.fields.length, 3);
@@ -4226,6 +4247,93 @@ test('LinkedIn conditional follow-up on continuation and reread downgrades compl
   assert.equal(resFinal.outcome, 'review');
   assert.match(resFinal.sendToken, /^[0-9a-f]{64}$/);
   assert.equal(hFinal.log.some((e) => e.op === 'submit'), false);
+});
+
+test('LinkedIn post-upload reveal, same-key label change protection, and still-visible dependent question re-blocking', (t) => {
+  {
+    const { home, jobId } = setupLinkedIn(t);
+    const postUploadHtml = '<div componentkey="easyApplyFieldFocus_ea_validation_p2_0_999555444"><p>Portfolio URL*</p><input required="" id="_r_port_" aria-label="Portfolio URL" type="text" value=""></div>';
+    const postUploadHooks = {
+      order: ['contact', 'resume', 'review'],
+      transformHtml: ({ step, html, uploaded }) => {
+        if (step === 'resume' && uploaded) {
+          return html.replace('</div></div></div></div><div><div><hr role="presentation"><footer>', `${postUploadHtml}</div></div></div></div><div><div><hr role="presentation"><footer>`);
+        }
+        return html;
+      },
+    };
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const hDisc = createFakeLinkedInHarness(postUploadHooks);
+    const resDisc = fillApply(home, jobId, { linkedinBrowserFactory: hDisc.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(resDisc.outcome, 'stopped');
+    assert.equal(resDisc.kind, 'read');
+    assert.equal(resDisc.progress, 'complete');
+    assert.equal(loadForm(home, jobId).fields.length, 0);
+
+    const completePlan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const hFirstFill = createFakeLinkedInHarness(postUploadHooks);
+    const resFirstFill = fillApply(home, jobId, { linkedinBrowserFactory: hFirstFill.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(resFirstFill.outcome, 'stopped');
+    assert.equal(resFirstFill.kind, 'unplanned');
+    assert.equal(resFirstFill.questions[0].label, 'Portfolio URL');
+    assert.equal(loadForm(home, jobId).progress.state, 'partial');
+
+    const saved = loadForm(home, jobId);
+    answerQuestion(home, { jobId, questionId: saved.fields.find((f) => f.fieldKey === 'li-999555444').questionId, value: 'https://alex.example.com', scope: 'never' }, { now: NOW });
+    const contPlan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const hCont = createFakeLinkedInHarness(postUploadHooks);
+    const resCont = fillApply(home, jobId, { linkedinBrowserFactory: hCont.factory, approvePlan: contPlan.planSha256, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(resCont.outcome, 'stopped');
+    assert.equal(resCont.kind, 'read');
+    assert.equal(resCont.progress, 'complete');
+    assert.equal(loadForm(home, jobId).fields.some((f) => f.fieldKey === 'li-999555444'), true);
+
+    const freshPlan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const hFull = createFakeLinkedInHarness(postUploadHooks);
+    const resFull = fillApply(home, jobId, { linkedinBrowserFactory: hFull.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(resFull.outcome, 'review');
+    assert.equal(resFull.fields.find((f) => f.fieldKey === 'li-999555444')?.onScreen, 'https://alex.example.com');
+  }
+
+  {
+    const { home, jobId } = answeredLinkedIn(t);
+    const hChangedLabel = createFakeLinkedInHarness({
+      transformHtml: ({ step, html }) => {
+        if (step === 'questions') {
+          return html.replaceAll('How many years of work experience do you have with React.js?', 'How many years of work experience do you have with Rust?');
+        }
+        return html;
+      },
+    });
+    const resChanged = fillApply(home, jobId, { linkedinBrowserFactory: hChangedLabel.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(resChanged.outcome, 'stopped');
+    assert.equal(resChanged.kind, 'unplanned');
+    assert.equal(hChangedLabel.log.some((e) => e.op === 'fill' && e.text === '6'), false);
+    const saved = loadForm(home, jobId);
+    assert.equal(saved.progress.state, 'partial');
+    assert.equal(saved.fields.some((f) => f.label.includes('Rust')), true);
+    assert.equal(prepareApply(home, jobId, { now: NOW, timeZone: TZ }).ready, false);
+  }
+
+  {
+    const { home, jobId } = answeredLinkedIn(t);
+    const alwaysExtra = '<div componentkey="easyApplyFieldFocus_ea_validation_p2_0_999666555"><p>Graduation year?*</p><input required="" id="_r_grad_" aria-label="Graduation year?" type="text" value=""></div>';
+    const hDowngrade = createFakeLinkedInHarness({ extraQuestionHtml: alwaysExtra });
+    const resStop = fillApply(home, jobId, { linkedinBrowserFactory: hDowngrade.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(resStop.outcome, 'stopped');
+    assert.equal(resStop.kind, 'unplanned');
+
+    const saved = loadForm(home, jobId);
+    answerQuestion(home, { jobId, questionId: saved.fields.find((f) => f.fieldKey === 'li-32963561428').questionId, value: 'No', scope: 'never' }, { now: NOW });
+    const contPlan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(contPlan.ready, true);
+    const hStillVisible = createFakeLinkedInHarness({ extraQuestionHtml: alwaysExtra });
+    const resStillVisible = fillApply(home, jobId, { linkedinBrowserFactory: hStillVisible.factory, approvePlan: contPlan.planSha256, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(resStillVisible.outcome, 'stopped');
+    assert.equal(resStillVisible.kind, 'unplanned');
+    assert.equal(resStillVisible.questions.some((q) => q.label === 'Graduation year?'), true);
+    assert.equal(prepareApply(home, jobId, { now: NOW, timeZone: TZ }).ready, false);
+  }
 });
 
 test('LinkedIn saves durable partial progress on empty-step interruption, preserves saved questions, avoids false missing input, and enforces CLI --approve-plan', (t) => {
