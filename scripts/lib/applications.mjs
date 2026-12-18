@@ -17,6 +17,7 @@ import {
   readAppsSync,
   readEntryOwner,
 } from './browser-apply.mjs';
+import { readApprovedInboxEntry } from './inbox.mjs';
 import { UserError, assertNoApplyLock, readDocument, readOptionalDocument, updateDocument, withLock, writeDocument } from './store.mjs';
 
 export const APPLICATION_STATUSES = ['applied', 'interviewing', 'offer', 'rejected', 'withdrawn'];
@@ -659,6 +660,10 @@ export function recordApplication(home, input, { now = new Date().toISOString(),
       ? readEntryOwner(browserMatch, 'Open browser application')
       : sync.accountEmail;
 
+    const approvedInbox = accountEmail
+      ? (readApprovedInboxEntry(home, accountEmail, resolvedJobId) ?? (rawJobId && rawJobId !== resolvedJobId ? readApprovedInboxEntry(home, accountEmail, rawJobId) : null))
+      : null;
+
     const detectedSite = source === 'manual'
       ? (openHandoff?.site && openHandoff?.siteLabel
         ? { site: openHandoff.site, siteLabel: openHandoff.siteLabel }
@@ -690,6 +695,13 @@ export function recordApplication(home, input, { now = new Date().toISOString(),
       syncedAt: null,
       statusUpdatedAt: now,
       updatedAt: now,
+      ...(approvedInbox ? {
+        inbox: {
+          applicationId: approvedInbox.applicationId,
+          revision: approvedInbox.inboxRevision,
+          attemptId: approvedInbox.activeClaim?.attemptId ?? null,
+        },
+      } : {}),
     };
     if (outOfArea) {
       entry.outOfArea = true;
@@ -707,6 +719,16 @@ export function recordApplication(home, input, { now = new Date().toISOString(),
       outOfArea,
       warning,
       application: { ...entry },
+      ...(approvedInbox ? {
+        inboxHandoff: {
+          applicationId: approvedInbox.applicationId,
+          revision: approvedInbox.inboxRevision,
+          claimArgs: {
+            applicationId: approvedInbox.applicationId,
+            revision: approvedInbox.inboxRevision,
+          },
+        },
+      } : {}),
     };
   });
   const cleanupWarnings = new Set();
@@ -751,6 +773,7 @@ export function addSubmittedApplication(jobsDoc, appsDoc, pending, { notes, now 
     evidence: pending.evidence ?? null,
     status: 'applied',
     notes,
+    ...(pending.inbox && typeof pending.inbox === 'object' ? { inbox: { ...pending.inbox } } : {}),
     remoteId: null,
     syncedAt: null,
     statusUpdatedAt: now,
@@ -1003,6 +1026,33 @@ export function syncApplication(home, jobId, { account } = {}) {
         accountEmail: owner,
         remoteId: entry.remoteId,
         syncedAt: entry.syncedAt,
+      };
+    }
+    if (entry.inbox && typeof entry.inbox.applicationId === 'string' && entry.inbox.applicationId) {
+      if (typeof entry.inbox.attemptId === 'string' && entry.inbox.attemptId) {
+        return {
+          outcome: 'ready',
+          jobId: entry.jobId,
+          accountEmail: owner,
+          tool: 'report_job_submission',
+          mcpPayload: {
+            applicationId: entry.inbox.applicationId,
+            attemptId: entry.inbox.attemptId,
+            outcome: 'sent',
+          },
+          next: `Call report_job_submission with mcpPayload, then run inbox report ${entry.jobId} with the fresh live account and response on stdin.`,
+        };
+      }
+      return {
+        outcome: 'ready',
+        jobId: entry.jobId,
+        accountEmail: owner,
+        tool: 'consume_job_approval_then_report',
+        claimArgs: {
+          applicationId: entry.inbox.applicationId,
+          revision: entry.inbox.revision,
+        },
+        next: `Call consume_job_approval with claimArgs, record it with inbox claim ${entry.jobId}, call report_job_submission with outcome "sent", then run inbox report ${entry.jobId}.`,
       };
     }
     let matchedJob = null;

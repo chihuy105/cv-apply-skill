@@ -13,11 +13,13 @@ import {
   buildStatus,
   disableApply,
   disableAutopilot,
+  disableInboxRemoteSend,
   disableSource,
   disableUnattended,
   disableUnattendedAiAnswers,
   enableApply,
   enableAutopilot,
+  enableInboxRemoteSend,
   enableSource,
   enableUnattended,
   enableUnattendedAiAnswers,
@@ -33,11 +35,22 @@ import {
   removeProfile,
   setApplicant,
   setDailyCap,
+  setInboxUploadConsent,
   setLinkedinDetail,
   upsertProfile,
   useAutoPdf,
   useOwnPdf,
 } from './lib/settings.mjs';
+import {
+  inboxStatus,
+  ingestInboxList,
+  planInboxPush,
+  recordInboxClaim,
+  recordInboxPush,
+  recordInboxReport,
+  recordInboxToolsMissing,
+  verifyInboxApproval,
+} from './lib/inbox.mjs';
 import { classifyLinkedInPage, hasSessionCookie } from './lib/linkedin-guard.mjs';
 import { createAgentBrowser, discover, withRunLock } from './lib/discover.mjs';
 import { VN_SOURCE_TERMS, applyFallback, finishCheckWindow, openCheckWindow, planFallback } from './lib/vn-boards.mjs';
@@ -110,13 +123,13 @@ const USAGE = `Usage: cv-apply <command>
   apply update                (status or notes update as JSON on stdin)
   apply list [--status <s...>] [--unsynced]
   apply questions <jobId> [--route <id|source>]  (reads a Greenhouse, Lever or Ashby job's application form; an Ashby form in a read-only window; sends nothing)
-  apply prepare <jobId> [--route <id|source>] [--allow-same-company] [--unattended]  (builds and checks the apply plan; sends nothing)
+  apply prepare <jobId> [--route <id|source>] [--allow-same-company] [--unattended | --inbox-approved | --inbox-remote]  (builds and checks the apply plan; sends nothing)
   apply handoff <jobId> [--open] [--reveal] [--allow-same-company] [--allow-firm-limits] [--route <id|source>] [--profile <id>]  (stages a private CV PDF and prepares an Apply Pack for manual submission; optional --open opens the link in your OS browser and --reveal highlights the PDF in Finder/Explorer)
   apply ready  (read-only: every shortlisted job's blockers and open questions, and applications not on CVBuilderKit yet)
   apply browser-start <jobId> [--route chrome|devtools|other] / apply browser-abort <jobId>  (marks an application you submit in another browser, reading fresh list_cvs account on stdin for browser-start; no other application starts until it is recorded or dropped)
   apply fill <jobId> [--approve-plan <planSha256>]  (fills the job's Greenhouse, Lever, Ashby or LinkedIn Easy Apply form and stops for review with a send token; sends nothing; continuing a partial LinkedIn read requires --approve-plan)
   apply review <jobId>          (reads the open form window again; sends nothing)
-  apply send <jobId> --token <token>  (sends the reviewed Greenhouse, Lever, Ashby or LinkedIn Easy Apply form once with the fresh list_cvs account on stdin, plus separate autoReview for an unattended plan)
+  apply send <jobId> --token <token>  (sends the reviewed Greenhouse, Lever, Ashby or LinkedIn Easy Apply form once with the fresh list_cvs account on stdin, plus optional autoReview/inboxClaim)
   apply result <jobId>          (reads the form window again after apply send; never clicks)
   apply abort <jobId>
   apply pending [confirm|remove <jobId>]
@@ -175,7 +188,17 @@ const USAGE = `Usage: cv-apply <command>
   source on <itviec|topdev>
   source off <itviec|topdev>
   source check itviec [--done]
-  source list`;
+  source list
+  inbox status
+  inbox upload on [--accept-upload] / inbox upload off
+  inbox remote-send on [--accept-risk] / inbox remote-send off
+  inbox tools-missing
+  inbox push plan [jobId...] [--prepare]  (fresh list_cvs account on stdin)
+  inbox push record <jobId>               ({account, result, materialHash?, unstoreableForRemote?} on stdin)
+  inbox pull                              ({account, pages} or single list_inbox_jobs result on stdin)
+  inbox verify <jobId>                    ({listCvs, detail} on stdin)
+  inbox claim <jobId>                     ({account, claim} on stdin)
+  inbox report <jobId>                    ({account, report} on stdin)`;
 
 function print(value) {
   process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
@@ -342,6 +365,10 @@ async function run(argv) {
       title: { type: 'string' },
       'cookies-stdin': { type: 'boolean' },
       'accept-risk': { type: 'boolean' },
+      'accept-upload': { type: 'boolean' },
+      prepare: { type: 'boolean' },
+      'inbox-approved': { type: 'boolean' },
+      'inbox-remote': { type: 'boolean' },
       profile: { type: 'string', multiple: true },
       pages: { type: 'string' },
       run: { type: 'string' },
@@ -605,7 +632,13 @@ async function run(argv) {
         return 0;
       }
       if (sub === 'prepare' && rest.length === 1) {
-        print(prepareApply(home, rest[0], { allowSameCompany: values['allow-same-company'] === true, unattended: values.unattended === true, route: optionalRoute(values.route) }));
+        print(prepareApply(home, rest[0], {
+          allowSameCompany: values['allow-same-company'] === true,
+          unattended: values.unattended === true,
+          inboxApproved: values['inbox-approved'] === true,
+          inboxRemote: values['inbox-remote'] === true,
+          route: optionalRoute(values.route),
+        }));
         return 0;
       }
       if (sub === 'handoff' && rest.length === 1) {
@@ -639,17 +672,19 @@ async function run(argv) {
       if (sub === 'send' && rest.length === 1) {
         const parsed = readAccountStdin('apply send');
         for (const key of Object.keys(parsed)) {
-          if (!['account', 'autoReview', 'cvs'].includes(key)) {
-            throw new UserError(`apply send stdin has an unknown field "${key}"; pass {"account": ...} and optional "autoReview".`);
+          if (!['account', 'autoReview', 'cvs', 'inboxClaim'].includes(key)) {
+            throw new UserError(`apply send stdin has an unknown field "${key}"; pass {"account": ...} and optional "autoReview" or "inboxClaim".`);
           }
         }
         const autoReview = Object.hasOwn(parsed, 'autoReview') ? parsed.autoReview : null;
+        const inboxClaim = Object.hasOwn(parsed, 'inboxClaim') ? parsed.inboxClaim : null;
         const result = await sendApply(home, rest[0], {
           browserFactory: formBrowserFactory,
           linkedinBrowserFactory,
           token: values.token,
           account: { account: parsed.account },
           autoReview,
+          inboxClaim,
         });
         print(result);
         return result.outcome === 'sent' ? 0 : 3;
@@ -966,6 +1001,57 @@ async function run(argv) {
           return result.cleared ? 0 : 3;
         }
         print(await withRunLock(home, () => openCheckWindow({ source: rest[0], browser })));
+        return 0;
+      }
+      throw usage();
+    case 'inbox':
+      if (sub === 'status' && rest.length === 0) {
+        print(inboxStatus(home));
+        return 0;
+      }
+      if (sub === 'upload' && rest.length === 1 && rest[0] === 'on') {
+        print(updateDocument(home, 'config', (config) => setInboxUploadConsent(config, 'granted', { acceptUpload: values['accept-upload'] === true })));
+        return 0;
+      }
+      if (sub === 'upload' && rest.length === 1 && rest[0] === 'off') {
+        print(updateDocument(home, 'config', (config) => setInboxUploadConsent(config, 'declined')));
+        return 0;
+      }
+      if (sub === 'remote-send' && rest.length === 1 && rest[0] === 'on') {
+        print(updateDocument(home, 'config', (config) => enableInboxRemoteSend(config, values['accept-risk'] === true)));
+        return 0;
+      }
+      if (sub === 'remote-send' && rest.length === 1 && rest[0] === 'off') {
+        print(updateDocument(home, 'config', (config) => disableInboxRemoteSend(config)));
+        return 0;
+      }
+      if (sub === 'tools-missing' && rest.length === 0) {
+        print(recordInboxToolsMissing(home));
+        return 0;
+      }
+      if (sub === 'push' && rest.length >= 1 && rest[0] === 'plan') {
+        const account = readAccountStdin('inbox push plan');
+        print(planInboxPush(home, { account, jobIds: rest.slice(1), prepare: values.prepare === true }));
+        return 0;
+      }
+      if (sub === 'push' && rest.length === 2 && rest[0] === 'record') {
+        print(recordInboxPush(home, rest[1], parseJson(readStdin(), 'inbox push record')));
+        return 0;
+      }
+      if (sub === 'pull' && rest.length === 0) {
+        print(ingestInboxList(home, parseJson(readStdin(), 'inbox pull')));
+        return 0;
+      }
+      if (sub === 'verify' && rest.length === 1) {
+        print(verifyInboxApproval(home, rest[0], parseJson(readStdin(), 'inbox verify')));
+        return 0;
+      }
+      if (sub === 'claim' && rest.length === 1) {
+        print(recordInboxClaim(home, rest[0], parseJson(readStdin(), 'inbox claim')));
+        return 0;
+      }
+      if (sub === 'report' && rest.length === 1) {
+        print(recordInboxReport(home, rest[0], parseJson(readStdin(), 'inbox report')));
         return 0;
       }
       throw usage();

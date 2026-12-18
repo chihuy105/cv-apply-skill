@@ -15,9 +15,10 @@ import { findSampleContentInPdf, readGeneratedPdf, readOwnPdf } from './pdf.mjs'
 import { linkedInFormProgress, loadForm, mentionsSensitive, requireJobId, resolveForm } from './questions.mjs';
 import { MAX_REVIEW_SHOTS, listReviewShots } from './review-shots.mjs';
 import { sampleContentReason } from './sample-content.mjs';
-import { applicantOf, applySettings, companyKey, isLocalCvId, listApplySources } from './settings.mjs';
+import { applicantOf, applySettings, companyKey, inboxSettings, isLocalCvId, listApplySources } from './settings.mjs';
 import { SOURCES, collectAppliedKeys, findCanonicalJob, greenhouseRegionOfUrl, identifyJobUrl, jobIdentityKeys, publicRoute, selectApplyRoute, selectFormRoute, verifiedJobIds } from './sources.mjs';
 import { assertNoOpenBrowserApply, isApplicationSynced, parseLiveAccount, pruneHandoff, readAppsSync, readEntryOwner } from './browser-apply.mjs';
+import { readVerifiedInboxApproval } from './inbox.mjs';
 import { SCHEMA_VERSION, UserError, assertNoApplyLock, readApplyLock, readDocument, readOptionalDocument, releaseApplyLock, withLock, writeDocument } from './store.mjs';
 
 export const SUBMISSIONS_DIR = 'submissions';
@@ -843,7 +844,18 @@ export function evaluateSharedGates({
   };
 }
 
-export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pendingDoc, job, allowSameCompany = false, mode = 'assisted', now, timeZone, ignorePacing = false, route = null, preferredRouteId = null }) {
+function normalizeUrlForMatch(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    return new URL(trimmed).href;
+  } catch {
+    return trimmed;
+  }
+}
+
+export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pendingDoc, job, allowSameCompany = false, mode = 'assisted', now, timeZone, ignorePacing = false, route = null, preferredRouteId = null, inboxApproval = null }) {
   const activeRoute = selectApplyRoute(job, {
     config,
     mode,
@@ -895,18 +907,38 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
     ? null
     : `${requiredMissing.length} required ${requiredMissing.length === 1 ? 'field or question needs' : 'fields or questions need'} an answer or cannot be filled automatically.`;
 
+  const isInboxRemote = Boolean(inboxApproval && inboxApproval.remoteSend === true);
+  let inboxReason = null;
+  if (inboxApproval) {
+    const appsSync = readAppsSync(appsDoc);
+    if (!inboxApproval.applicationId || !inboxApproval.revision) {
+      inboxReason = 'The CVBuilderKit job inbox approval is incomplete; run inbox verify again.';
+    } else if (!appsSync.accountEmail || inboxApproval.accountEmail !== appsSync.accountEmail) {
+      inboxReason = 'The confirmed CVBuilderKit account does not match the verified job inbox approval; run inbox verify again.';
+    } else if (!profile || inboxApproval.cvId !== profile.cvId) {
+      inboxReason = 'The chosen CV changed since the job inbox approval was verified; run inbox verify again.';
+    } else if (normalizeUrlForMatch(inboxApproval.jobUrl) !== normalizeUrlForMatch(activeRoute.url ?? job.url ?? null)) {
+      inboxReason = 'The job URL changed since the job inbox approval was verified; run inbox verify again.';
+    }
+  }
+
   let unattendedReason = null;
   if (mode === 'auto') {
     const hold = heldEntry(pendingDoc, keys);
     const verifiedIds = new Set(verifiedJobIds(job));
     const unknownBlocks = (Array.isArray(formBundle.onScreenOnly) ? formBundle.onScreenOnly : []).filter((entry) => !entry || !entry.fieldKey);
-    const cvAutoIssue = unattendedMatchIssue(shared.cvDecision, UNATTENDED_MATCH_PERCENT);
+    const cvAutoIssue = isInboxRemote ? null : unattendedMatchIssue(shared.cvDecision, UNATTENDED_MATCH_PERCENT);
     const aiDrafts = (Array.isArray(formBundle.fields) ? formBundle.fields : []).filter((field) => field.origin === 'ai-draft');
     const unsafeDrafts = aiDrafts.filter((field) => field.draftable !== true || field.scope !== 'never' || (field.givenFor !== job.id && !verifiedIds.has(field.givenFor)) || mentionsSensitive(field.description ?? ''));
     const draftLabels = (list) => list.map((field) => field.label).join(', ').slice(0, 300);
     const declined = (Array.isArray(formBundle.fields) ? formBundle.fields : []).filter((field) => field.origin === 'eeo-decline');
-    if (!apply.unattended) {
+    const remoteSend = isInboxRemote ? inboxSettings(config).remoteSend : null;
+    if (!isInboxRemote && !apply.unattended) {
       unattendedReason = 'Unattended sending is off; the user turns it on with apply unattended on --accept-risk.';
+    } else if (isInboxRemote && !remoteSend) {
+      unattendedReason = 'Remote sending for approved inbox jobs is off; the user turns it on with inbox remote-send on --accept-risk.';
+    } else if (isInboxRemote && inboxApproval.unstoreableForRemote) {
+      unattendedReason = 'This job uses an answer that CVBuilderKit cannot store, so remote sending refuses it; prepare without --inbox-remote.';
     } else if (activeRoute.source === 'ashby') {
       unattendedReason = 'cv-apply sends Ashby applications only after the user types send.';
     } else if (activeRoute.source === 'greenhouse' && (activeRoute.region ?? greenhouseRegionOfUrl(activeRoute.url)) === 'eu') {
@@ -930,7 +962,7 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
       unattendedReason = cvAutoIssue;
     } else if (unsafeDrafts.length > 0) {
       unattendedReason = `${unsafeDrafts.length === 1 ? 'An AI-written answer on this form is' : `${unsafeDrafts.length} AI-written answers on this form are`} not a free-text answer written for this job on a question that asks nothing sensitive (${draftLabels(unsafeDrafts)}); cv-apply never sends such an answer unattended, so apply to this job with the user.`;
-    } else if (aiDrafts.length > 0 && !apply.unattended.aiAnswers) {
+    } else if (aiDrafts.length > 0 && !apply.unattended?.aiAnswers) {
       unattendedReason = `${aiDrafts.length === 1 ? 'An answer on this form is an AI-written draft' : `${aiDrafts.length} answers on this form are AI-written drafts`} (${draftLabels(aiDrafts)}); cv-apply sends an AI-written answer unattended only while AI answers are on, which only the user turns on with apply unattended ai-answers on --accept-risk, so apply to this job with the user.`;
     } else if (hold) {
       unattendedReason = `cv-apply stopped on this job at ${hold.at} (${hold.kind}: ${hold.reason}) and left it for the user; apply to it with the user, or let unattended sending try it again with apply unattended retry ${job.id}.`;
@@ -964,6 +996,7 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
     { gate: 'questions', ok: questionsReason === null, reason: questionsReason },
     { gate: 'limits', ok: limits.ok, reason: limits.ok ? null : limits.reasons.join(' ') },
   ];
+  if (inboxApproval) gates.push({ gate: 'inbox', ok: inboxReason === null, reason: inboxReason });
   if (mode === 'auto') gates.push({ gate: 'unattended', ok: unattendedReason === null, reason: unattendedReason });
 
   return {
@@ -984,8 +1017,12 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
   };
 }
 
-export function prepareApply(home, jobId, { allowSameCompany = false, unattended = false, route = null, now = new Date().toISOString(), timeZone = systemTimeZone() } = {}) {
-  const mode = unattended === true ? 'auto' : 'assisted';
+export function prepareApply(home, jobId, { allowSameCompany = false, unattended = false, inboxApproved = false, inboxRemote = false, route = null, now = new Date().toISOString(), timeZone = systemTimeZone() } = {}) {
+  if (inboxRemote === true && unattended === true) {
+    throw new UserError('Pass either --unattended or --inbox-remote, not both.');
+  }
+  const useInbox = inboxApproved === true || inboxRemote === true;
+  const mode = unattended === true || inboxRemote === true ? 'auto' : 'assisted';
   const id = requireJobId(jobId);
   return withLock(home, () => {
     assertNoApplyLock(home, now);
@@ -997,6 +1034,18 @@ export function prepareApply(home, jobId, { allowSameCompany = false, unattended
     const appsDoc = readDocument(home, 'applications');
     const pendingDoc = readOptionalDocument(home, 'pending');
     const job = findJob(jobsDoc, id);
+    const appsSync = readAppsSync(appsDoc);
+    let inboxApproval = null;
+    if (useInbox) {
+      if (!appsSync.accountEmail) {
+        throw new UserError(`Applications are not bound to a CVBuilderKit account yet; bind an account first, then run inbox verify ${job.id}.`);
+      }
+      const verified = readVerifiedInboxApproval(home, appsSync.accountEmail, job.id);
+      if (!verified) {
+        throw new UserError(`No verified CVBuilderKit job inbox approval is saved for ${job.id}; run inbox verify ${job.id} first.`);
+      }
+      inboxApproval = { ...verified, remoteSend: inboxRemote === true };
+    }
     const evaluation = evaluateGates({
       home,
       config,
@@ -1011,12 +1060,12 @@ export function prepareApply(home, jobId, { allowSameCompany = false, unattended
       timeZone,
       ignorePacing: true,
       route,
+      inboxApproval,
     });
     if (evaluation.cvDecisionRecomputed && evaluation.cvDecision) {
       job.cvDecision = evaluation.cvDecision;
       writeDocument(home, 'jobs', jobsDoc);
     }
-    const appsSync = readAppsSync(appsDoc);
     const activeCv = evaluation.cvDecision ?? job.cvDecision ?? null;
     const plan = {
       schemaVersion: SCHEMA_VERSION,
@@ -1029,6 +1078,7 @@ export function prepareApply(home, jobId, { allowSameCompany = false, unattended
       url: evaluation.route.url ?? job.url ?? null,
       route: publicRoute(evaluation.route),
       ...(route ? { routePinned: true } : {}),
+      ...(inboxApproval ? { inboxApproval } : {}),
       location: job.location ?? null,
       workType: job.workType ?? null,
       workTypeRevision: workTypeRevisionOf(job),
@@ -1242,7 +1292,7 @@ export function issueToken(home, { jobId, planSha256, screenSha256, screenshots,
   });
 }
 
-export function beginSubmit(home, { jobId, token, planSha256, screenSha256, account, autoReview = null, now = new Date().toISOString(), timeZone = systemTimeZone(), random = Math.random }) {
+export function beginSubmit(home, { jobId, token, planSha256, screenSha256, account, autoReview = null, inboxClaim = null, now = new Date().toISOString(), timeZone = systemTimeZone(), random = Math.random }) {
   const id = canonicalIdOf(home, requireJobId(jobId));
   const liveEmail = parseLiveAccount(account, 'apply send').email;
   return withLock(home, () => {
@@ -1297,6 +1347,34 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, acco
       throw new UserError(`The apply plan mode "${plan.mode}" cannot be submitted.`);
     }
     assertLinkedInFormComplete(home, plan);
+    if (plan.inboxApproval) {
+      const verified = readVerifiedInboxApproval(home, appsSync.accountEmail, id, { allowClaimed: true });
+      if (
+        !verified
+        || verified.applicationId !== plan.inboxApproval.applicationId
+        || verified.revision !== plan.inboxApproval.revision
+        || verified.materialHash !== plan.inboxApproval.materialHash
+      ) {
+        throw new UserError('The CVBuilderKit job inbox approval changed or expired since the apply plan was prepared; run inbox verify and apply prepare again.');
+      }
+      const attemptId = inboxClaim && typeof inboxClaim === 'object' && typeof inboxClaim.attemptId === 'string'
+        ? inboxClaim.attemptId.trim()
+        : '';
+      if (
+        !inboxClaim
+        || typeof inboxClaim !== 'object'
+        || Array.isArray(inboxClaim)
+        || inboxClaim.applicationId !== plan.inboxApproval.applicationId
+        || inboxClaim.revision !== plan.inboxApproval.revision
+        || !attemptId
+        || attemptId.length > 100
+        || (verified.claimedAttemptId && verified.claimedAttemptId !== attemptId)
+      ) {
+        throw new UserError('This inbox-approved apply plan requires a matching inboxClaim from consume_job_approval immediately before sending.');
+      }
+    } else if (inboxClaim !== null && inboxClaim !== undefined) {
+      throw new UserError('inboxClaim applies only to a plan prepared with --inbox-approved or --inbox-remote.');
+    }
     let review = null;
     if (plan.mode === 'auto') {
       review = parseAutoReview(autoReview);
@@ -1326,6 +1404,7 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, acco
       timeZone,
       ignorePacing: false,
       preferredRouteId: plan.route?.id ?? null,
+      inboxApproval: plan.inboxApproval ?? null,
     });
     if (evaluation.cvDecisionRecomputed && evaluation.cvDecision) {
       job.cvDecision = evaluation.cvDecision;
@@ -1398,6 +1477,7 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, acco
       screenSha256,
       aiAnswers: (Array.isArray(plan.fields) ? plan.fields : []).filter((field) => field && field.origin === 'ai-draft').length,
       evidence: { folder: submissionFolder(job.id), files: [] },
+      ...(plan.inboxApproval && inboxClaim ? { inbox: { applicationId: inboxClaim.applicationId, attemptId: inboxClaim.attemptId.trim(), approvedRevision: inboxClaim.revision } } : {}),
       ...(review ? { autoReview: { ...review, reviewedAt: now } } : {}),
     };
     if (review) writePrivateJson(join(submissionDir(home, job.id), AUTO_REVIEW_FILE), record.autoReview);
@@ -1480,7 +1560,11 @@ export function completeSubmit(home, { jobId, confirmationText = null, confirmed
     writeDocument(home, 'jobs', jobsDoc);
     writeDocument(home, 'applications', appsDoc);
     writeDocument(home, 'pending', pendingDoc);
-    return { outcome: 'recorded', application: entry };
+    return {
+      outcome: 'recorded',
+      application: entry,
+      ...(pending.inbox ? { inboxAction: { tool: 'report_job_submission', args: { applicationId: pending.inbox.applicationId, attemptId: pending.inbox.attemptId, outcome: 'sent' } } } : {}),
+    };
   });
 }
 
@@ -1587,10 +1671,22 @@ export function removePending(home, jobId, { now = new Date().toISOString() } = 
     const index = pendingDoc.pending.findIndex((item) => pendingMatchesId(item, id, rawId));
     if (index < 0) throw new UserError(`No pending submit found for ${rawId}.`);
     const removedId = pendingDoc.pending[index].jobId;
+    const removedInbox = pendingDoc.pending[index].inbox ?? null;
     pendingDoc.pending.splice(index, 1);
     if (readApplyLock(home, now)?.jobId === removedId) releaseApplyLock(home, removedId, now);
     writeDocument(home, 'pending', pendingDoc);
-    return { jobId: removedId, removed: true };
+    return {
+      jobId: removedId,
+      removed: true,
+      ...(removedInbox ? {
+        inbox: removedInbox,
+        inboxAction: {
+          tool: 'report_job_submission',
+          args: { applicationId: removedInbox.applicationId, attemptId: removedInbox.attemptId, outcome: 'failed' },
+          reason: 'user-confirmed-not-sent',
+        },
+      } : {}),
+    };
   });
 }
 
