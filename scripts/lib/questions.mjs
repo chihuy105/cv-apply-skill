@@ -38,6 +38,13 @@ const WORK_PHRASES = ['work from home', 'on site', 'in office', 'fully remote'];
 const WORK_WORDS = new Set(['remote', 'hybrid', 'onsite', 'anywhere', 'worldwide', 'global', 'flexible', 'wfh']);
 const UMBRELLA_REGIONS = ['emea', 'europe', 'eu', 'apac', 'asia', 'latam', 'amer', 'americas', 'north america', 'south america', 'latin america', 'africa', 'middle east', 'mena', 'oceania', 'nordics', 'dach', 'benelux', 'international'];
 const DRAFT_STOP_WORDS = new Set(['the', 'and', 'you', 'your', 'are', 'for', 'with', 'this', 'that', 'our', 'from', 'have', 'has', 'was', 'were', 'will', 'would', 'can', 'could', 'any', 'about', 'please', 'tell', 'what', 'why', 'how', 'when', 'where', 'which', 'who', 'did', 'does', 'describe', 'share', 'briefly']);
+const EXTRA_CURRENCY_CODES_RE = /\b(?:THB|MYR|IDR|PHP|KRW|TWD|BRL|MXN|ZAR|AED|SAR|TRY|ILS|CZK|HUF|RON|BGN|CLP|COP|PEN|ARS|PKR|BDT|LKR|NGN|KES|EGP|UAH|RUB|KZT)\b/;
+const EXTRA_CURRENCY_SYMBOLS_RE = /[¥₩₹฿₱₺₴₦₪₽]/;
+const EXTRA_DOLLAR_PREFIX_RE = /(?<![a-z])(?:a|c|s|hk|nz|ca|au|sg)\$/;
+const EXTRA_CURRENCY_WORDS = ['baht', 'ringgit', 'rupiah', 'peso', 'pesos', 'won', 'yen', 'rupee', 'rupees', 'dirham', 'franc', 'francs'];
+const EXTRA_PERIOD_PHRASES = ['per week', 'a week', 'weekly', 'per day', 'a day', 'daily', 'biweekly', 'bi weekly', 'fortnightly', 'per fortnight', 'semi monthly', 'semimonthly'];
+const SINGLE_AMOUNT_SALARY_WORDS = new Set(['number', 'numbers', 'numeric', 'numerical', 'integer', 'integers', 'digit', 'digits', 'whole']);
+const SINGLE_AMOUNT_SALARY_PHRASES = ['single amount', 'single figure', 'single value', 'single number', 'one number', 'one amount', 'exact amount', 'exact number', 'no range', 'not a range'];
 const SEARCH_RESULTS = 20;
 const ANSWER_HINTS = 5;
 const MIN_SEARCH = 2;
@@ -59,6 +66,49 @@ const STANDARD_KEYS = {
 const STANDARD_NOTE = 'A per-question answer saved with question answer always wins over a standard answer. Standard answers sync with your CVBuilderKit Application answers page when you run question sync; diversity (EEO), background-check and legal-consent answers never leave this computer.';
 const INVISIBLE_RANGES = [[0xad, 0xad], [0x61c, 0x61c], [0x180e, 0x180e], [0x200b, 0x200f], [0x202a, 0x202e], [0x2060, 0x2064], [0x2066, 0x206f], [0xfeff, 0xfeff]];
 const INVISIBLE = new RegExp(`[${INVISIBLE_RANGES.map(([from, to]) => `${String.fromCharCode(from)}-${String.fromCharCode(to)}`).join('')}]`, 'g');
+
+export function normalizePlainSalaryDecimal(raw) {
+  let text;
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw < 0 || raw > MAX_NUMBER_ANSWER) return null;
+    text = String(raw);
+  } else if (typeof raw === 'string') {
+    text = raw.replace(INVISIBLE, '').trim();
+  } else {
+    return null;
+  }
+  if (!/^\d+(?:\.\d+)?$/.test(text)) return null;
+  const num = Number(text);
+  if (!Number.isFinite(num) || num < 0 || num > MAX_NUMBER_ANSWER) return null;
+  const [rawInt, rawFrac = ''] = text.split('.');
+  const intPart = rawInt.replace(/^0+/, '') || '0';
+  const fracPart = rawFrac.replace(/0+$/, '');
+  if (intPart === String(MAX_NUMBER_ANSWER) && fracPart.length > 0) return null;
+  return { number: num, canonical: fracPart ? `${intPart}.${fracPart}` : intPart };
+}
+
+export function parseCanonicalSalaryRange(raw) {
+  if (typeof raw !== 'string') return null;
+  const match = /^(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)$/.exec(raw);
+  if (!match) return null;
+  const min = normalizePlainSalaryDecimal(match[1]);
+  const max = normalizePlainSalaryDecimal(match[2]);
+  if (!min || !max || !(min.number < max.number)) return null;
+  const canonical = `${min.canonical}-${max.canonical}`;
+  if (raw !== canonical) return null;
+  return { min: min.number, max: max.number, canonical };
+}
+
+export function parseLocalSalaryRange(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.replace(INVISIBLE, '').trim();
+  const match = /^(\d+(?:\.\d+)?|\d{1,3}(?:,\d{3})+(?:\.\d+)?)(?:\s*[-–—]\s*|\s+to\s+)(\d+(?:\.\d+)?|\d{1,3}(?:,\d{3})+(?:\.\d+)?)$/i.exec(trimmed);
+  if (!match) return null;
+  const min = normalizePlainSalaryDecimal(match[1].replace(/,/g, ''));
+  const max = normalizePlainSalaryDecimal(match[2].replace(/,/g, ''));
+  if (!min || !max || !(min.number < max.number)) return null;
+  return { min: min.number, max: max.number, canonical: `${min.canonical}-${max.canonical}` };
+}
 
 export function normalizeRegionKey(raw) {
   return String(raw ?? '').replace(INVISIBLE, '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
@@ -97,7 +147,7 @@ export function classifyField({ label, kind, multiline = false, block = null }) 
     scopes: multiline ? ['never'] : [...rule.scopes],
     sensitive: rule.sensitive,
     kind: answerKind,
-    unit: answerKind === 'number' ? 'years' : null,
+    unit: rule.category === 'years' && answerKind === 'number' ? 'years' : null,
     draftable: matched === OTHER && kind === 'text' && multiline === true,
   };
 }
@@ -132,8 +182,18 @@ export function regionKey(location) {
 }
 
 export function currencyKey(label) {
-  const raw = String(label ?? '').normalize('NFKC').toLowerCase();
+  const rawText = String(label ?? '').normalize('NFKC');
+  const raw = rawText.toLowerCase();
   const padded = ` ${normalizeText(String(label ?? ''))} `;
+  if (
+    EXTRA_CURRENCY_CODES_RE.test(rawText) ||
+    EXTRA_CURRENCY_SYMBOLS_RE.test(raw) ||
+    EXTRA_DOLLAR_PREFIX_RE.test(raw) ||
+    EXTRA_CURRENCY_WORDS.some((word) => padded.includes(` ${word} `)) ||
+    EXTRA_PERIOD_PHRASES.some((phrase) => padded.includes(` ${phrase} `))
+  ) {
+    return null;
+  }
   const codes = new Set(CURRENCY_CODES.filter((code) => padded.includes(` ${code.toLowerCase()} `)));
   for (const [symbol, code] of CURRENCY_SYMBOLS) if (raw.includes(symbol)) codes.add(code);
   const periods = PERIODS.filter(([, words]) => words.some((word) => padded.includes(` ${word} `))).map(([period]) => period);
@@ -319,6 +379,7 @@ export function syncStateOf(doc) {
   if (typeof sync.lastSyncAt !== 'string') sync.lastSyncAt = null;
   if (!Array.isArray(sync.tombstones)) sync.tombstones = [];
   if (!Array.isArray(sync.preservedLocalStandard)) sync.preservedLocalStandard = [];
+  if (typeof sync.salaryRangeRefusedNoticedAt !== 'string') sync.salaryRangeRefusedNoticedAt = null;
   return sync;
 }
 
@@ -497,7 +558,9 @@ function refusal(answer, { field, classified, jobId, verifiedIds = new Set([jobI
   }
   if (answer.scope === 'currency') {
     if (currency === null || !answer.currency) return 'currency-unknown';
-    return answer.currency === currency ? null : 'currency-differs';
+    if (answer.currency !== currency) return 'currency-differs';
+    if (classified.category === 'salary' && !salaryValueFitsField(answer.value, field, classified)) return 'salary-single-amount-required';
+    return null;
   }
   return 'job-only';
 }
@@ -565,6 +628,18 @@ function expectedPay(words) {
   return words.some((word) => PAY_INTENT_STEMS.some((stem) => word.startsWith(stem))) && !words.some((word) => PAY_HISTORY_WORDS.has(word));
 }
 
+function isSingleAmountSalaryLabel(label) {
+  const words = labelWords(label);
+  if (words.some((word) => SINGLE_AMOUNT_SALARY_WORDS.has(word))) return true;
+  const padded = ` ${normalizeText(String(label ?? ''))} `;
+  return SINGLE_AMOUNT_SALARY_PHRASES.some((phrase) => padded.includes(` ${phrase} `));
+}
+
+function salaryValueFitsField(value, field, classified) {
+  if (normalizePlainSalaryDecimal(typeof value === 'string' ? value.replace(INVISIBLE, '') : value) !== null) return true;
+  return classified.kind !== 'number' && !isSingleAmountSalaryLabel(field.label);
+}
+
 function willingToRelocate(words) {
   return onlyWords(words, RELOCATION_WORDS) && words.some((word) => word.startsWith('relocat')) && words.some((word) => word === 'willing' || word === 'open' || word === 'consider');
 }
@@ -606,7 +681,10 @@ export function matchStandard({ standard = [], applicant = null, field, classifi
     if (kind === 'text' && words.includes('notice') && onlyWords(words, NOTICE_WORDS)) found = fromEntry(standardEntry(standard, 'notice'), 'global');
   } else if (classified.category === 'salary') {
     const currency = currencyKey(field.label);
-    if (currency !== null && (kind === 'text' || choice) && expectedPay(words)) found = fromEntry(standardEntry(standard, 'salary', null, currency), 'currency');
+    if (currency !== null && (kind === 'text' || kind === 'number' || choice) && expectedPay(words)) {
+      const candidate = standardEntry(standard, 'salary', null, currency);
+      if (candidate && salaryValueFitsField(candidate.value, field, classified)) found = fromEntry(candidate, 'currency');
+    }
   } else if (classified.category === 'relocation') {
     if (choice && willingToRelocate(words)) found = fromEntry(standardEntry(standard, 'relocation'), 'global');
   } else if (classified.category === 'work-authorisation') {
@@ -929,6 +1007,9 @@ function standardNote(entry) {
   if (entry.topic === 'sponsorship') return `Used for questions that ask only whether you will need visa sponsorship to work in ${place}: questions that name ${place}, or that name no country on a job in ${place}.`;
   if (entry.topic === 'salary') {
     const [code, period] = entry.currency.split('/');
+    if (parseLocalSalaryRange(entry.value) !== null) {
+      return `Used for expected-salary text questions that ask in ${code} per ${period}; never for current or past pay, and forms that accept only one number still ask you.`;
+    }
     return `Used for expected-salary questions that ask in ${code} per ${period}; never for current or past pay.`;
   }
   if (entry.topic === 'notice') return 'Used for one-line questions that ask only for your notice period.';
@@ -1140,14 +1221,22 @@ export function parseOnboardingStandardRecord(record, { strict = false } = {}) {
       };
     }
     if (strict) {
-      if (record.kind !== 'number' || typeof record.value !== 'number' || !Number.isFinite(record.value) || record.value < 0 || record.value > MAX_NUMBER_ANSWER) {
-        return {
-          ok: false,
-          reason: 'CVBuilderKit onboarding salary must be a single non-negative number, so this value is left as it is on CVBuilderKit',
-          details: { currency: rawCurr },
-        };
+      const strictValue = Object.hasOwn(record, 'rawValue') ? record.rawValue : record.value;
+      const hasOptions = Array.isArray(record.options) && record.options.length > 0;
+      if (!hasOptions && record.kind === 'number' && typeof strictValue === 'number' && Number.isFinite(strictValue) && strictValue >= 0 && strictValue <= MAX_NUMBER_ANSWER) {
+        return { ok: true, entry: { topic, value: String(strictValue), country: null, currency: rawCurr, scopeKey: rawCurr } };
       }
-      return { ok: true, entry: { topic, value: String(record.value), country: null, currency: rawCurr, scopeKey: rawCurr } };
+      if (!hasOptions && record.kind === 'text') {
+        const range = parseCanonicalSalaryRange(strictValue);
+        if (range) {
+          return { ok: true, entry: { topic, value: range.canonical, country: null, currency: rawCurr, scopeKey: rawCurr } };
+        }
+      }
+      return {
+        ok: false,
+        reason: 'CVBuilderKit onboarding salary must be a single non-negative number (0 to 1,000,000,000) or a canonical min-max range (such as 2000-2500), so this value is left as it is on CVBuilderKit',
+        details: { currency: rawCurr },
+      };
     }
     const rawVal = typeof record.value === 'number' && Number.isFinite(record.value)
       ? String(record.value)
@@ -1299,7 +1388,7 @@ function collectStandardCoverage(home, standard) {
         }
         if (
           classified.category === 'salary' &&
-          (classified.kind === 'text' || classified.kind === 'yes-no' || classified.kind === 'single-choice') &&
+          (classified.kind === 'text' || classified.kind === 'number' || classified.kind === 'yes-no' || classified.kind === 'single-choice') &&
           !field.multiline &&
           String(field.description ?? '').trim() === '' &&
           !words.some((word) => NEGATION_WORDS.has(word)) &&

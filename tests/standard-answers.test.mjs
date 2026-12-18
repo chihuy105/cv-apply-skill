@@ -9,7 +9,7 @@ import { syncAnswers } from '../scripts/lib/answer-sync.mjs';
 import { revealedField } from '../scripts/lib/form-page.mjs';
 import { parseGreenhouseForm, parseLeverForm } from '../scripts/lib/forms.mjs';
 import { parseEasyApplyDialog } from '../scripts/lib/linkedin-apply.mjs';
-import { answerQuestion, forgetStandardAnswer, listStandardAnswers, questionIdFor, resolveForm, saveForm, setStandardAnswer } from '../scripts/lib/questions.mjs';
+import { answerQuestion, currencyKey, forgetStandardAnswer, listStandardAnswers, questionIdFor, resolveForm, saveForm, setStandardAnswer } from '../scripts/lib/questions.mjs';
 import { UserError, initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
 
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
@@ -437,4 +437,108 @@ test('CLI question standard set, list and forget', (t) => {
 
   const forgotten = runCli(home, ['question', 'standard', 'forget', 'years']);
   assert.equal(forgotten.status, 0, forgotten.stderr);
+});
+
+test('Salary ranges fill plain text and exact choices, never fill single-amount or number fields, and single numbers fill number fields with unit null', (t) => {
+  const home = makeHome(t);
+  setStandardAnswer(home, { topic: 'salary', value: '2000-2500', currency: 'USD/month' }, { now: NOW });
+  setStandardAnswer(home, { topic: 'salary', value: '90000', currency: 'USD/year' }, { now: NOW });
+
+  addJob(home, LEVER_A, 'lever', 'Remote');
+  const fields = [
+    field('What is your expected salary in USD per month?', 'text', { key: 'sal-text' }),
+    field('What is your expected salary in USD per month?', 'single-choice', { options: ['1500-2000', '2000-2500', '2500-3000'], key: 'sal-choice-match' }),
+    field('What is your expected salary in USD per month?', 'number', { key: 'sal-num' }),
+    field('What is your expected salary in USD per month (numbers only)?', 'text', { key: 'sal-numbers-only' }),
+    field('What is your expected salary in USD per month (numeric)?', 'text', { key: 'sal-numeric' }),
+    field('What is your expected salary in USD per month (whole number)?', 'text', { key: 'sal-whole' }),
+    field('What is your expected salary in USD per month (single amount only)?', 'text', { key: 'sal-single-amount' }),
+    field('What is your expected salary in USD per month?', 'single-choice', { options: ['2000', '2500', '3000'], key: 'sal-choice-points' }),
+    field('What is your expected salary in USD per year?', 'number', { key: 'sal-year-num' }),
+  ];
+  saveFields(home, LEVER_A, 'lever', fields);
+
+  const resolved = resolveForm(home, LEVER_A);
+  const byKey = new Map(resolved.questions.map((q) => [q.fieldKey, q]));
+
+  assert.equal(byKey.get('sal-text').answer.state, 'saved');
+  assert.equal(byKey.get('sal-text').answer.value, '2000-2500');
+
+  assert.equal(byKey.get('sal-choice-match').answer.state, 'saved');
+  assert.equal(byKey.get('sal-choice-match').answer.value, '2000-2500');
+
+  for (const key of ['sal-num', 'sal-numbers-only', 'sal-numeric', 'sal-whole', 'sal-single-amount', 'sal-choice-points']) {
+    assert.equal(byKey.get(key).answer.state, 'ask', `expected ${key} to ask`);
+  }
+
+  const yearNum = byKey.get('sal-year-num');
+  assert.equal(yearNum.unit, null);
+  assert.equal(yearNum.answer.state, 'saved');
+  assert.equal(yearNum.answer.value, 90000);
+
+  // collectStandardCoverage picks up kind: 'number' salary fields on potential jobs
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[LEVER_B] = {
+      id: LEVER_B,
+      source: 'lever',
+      sourceId: LEVER_B.split(':')[1],
+      url: 'https://example.com/potential',
+      title: 'Engineer',
+      company: 'Example Corp',
+      location: 'Remote',
+      status: 'potential',
+    };
+  });
+  saveFields(home, LEVER_B, 'lever', [field('What is your expected salary in CAD per year?', 'number')]);
+  const listed = listStandardAnswers(home);
+  assert.equal(listed.coverage.currencies.includes('CAD/year'), true);
+  assert.equal(listed.coverage.salary.missing.includes('CAD/year'), true);
+});
+
+test('Per-question currency-scoped salary range is not reused on single-amount fields, while job-specific numeric answers apply', (t) => {
+  const home = makeHome(t);
+  addJob(home, LEVER_A, 'lever', 'Remote');
+  addJob(home, LEVER_B, 'lever', 'Remote');
+  const textLabel = 'What is your expected salary in USD per month (single amount only)?';
+  saveFields(home, LEVER_A, 'lever', [field(textLabel, 'text')]);
+  saveFields(home, LEVER_B, 'lever', [field(textLabel, 'text')]);
+  answerQuestion(home, { jobId: LEVER_A, questionId: questionIdFor(textLabel), value: '2000-2500', scope: 'currency' }, { now: NOW });
+
+  // Reusing LEVER_A's currency-scoped range on LEVER_B is refused with salary-single-amount-required -> asks user
+  const resolvedB = resolveForm(home, LEVER_B);
+  assert.equal(answerOf(resolvedB, textLabel).state, 'ask');
+  assert.equal(answerOf(resolvedB, textLabel).reason, 'salary-single-amount-required');
+
+  // Job-specific numeric answer on LEVER_B still applies
+  answerQuestion(home, { jobId: LEVER_B, questionId: questionIdFor(textLabel), value: '2400', scope: 'never' }, { now: NOW });
+  const resolvedBAfter = resolveForm(home, LEVER_B);
+  assert.equal(answerOf(resolvedBAfter, textLabel).state, 'saved');
+  assert.equal(answerOf(resolvedBAfter, textLabel).value, '2400');
+
+  // Same-job answer on LEVER_A itself still applies
+  const resolvedA = resolveForm(home, LEVER_A);
+  assert.equal(answerOf(resolvedA, textLabel).state, 'saved');
+  assert.equal(answerOf(resolvedA, textLabel).value, '2000-2500');
+});
+
+test('currencyKey and resolveForm reject mixed currency and period alternatives', (t) => {
+  const home = makeHome(t);
+  setStandardAnswer(home, { topic: 'salary', value: '90000', currency: 'USD/year' }, { now: NOW });
+  setStandardAnswer(home, { topic: 'salary', value: '3000', currency: 'USD/month' }, { now: NOW });
+
+  const ambiguous = [
+    'What is your expected salary in USD or THB per month?',
+    'What is your expected salary in USD per month or per week?',
+    'What is your expected salary in USD or SGD per month?',
+  ];
+  for (const label of ambiguous) {
+    assert.equal(currencyKey(label), null, `expected currencyKey(${JSON.stringify(label)}) === null`);
+  }
+
+  addJob(home, LEVER_C, 'lever', 'Remote');
+  saveFields(home, LEVER_C, 'lever', ambiguous.map((label, idx) => field(label, 'text', { key: `amb-${idx}` })));
+  const resolved = resolveForm(home, LEVER_C);
+  for (const q of resolved.questions) {
+    assert.equal(q.answer.state, 'ask', `${q.label} must not guess currency/period`);
+  }
 });

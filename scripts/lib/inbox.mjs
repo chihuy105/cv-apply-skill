@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { canonicalValue, isDirty as isAnswerDirty, isStandardDirty, standardRemoteValue } from './answer-sync.mjs';
+import { canonicalValue, isDirty as isAnswerDirty, isStandardDirty, isStandardRemoteUnstoreable, standardRemoteValue } from './answer-sync.mjs';
 import { normalizeAccountEmail, parseLiveAccount, readAppsSync, readEntryOwner } from './browser-apply.mjs';
 import { normalizeLimits, systemTimeZone } from './apply-limits.mjs';
 import { currentCvDecision, cvDecisionGate, resolveCvDecision } from './cv-match.mjs';
@@ -23,6 +23,7 @@ import {
   findCanonicalJob,
   isSafeHttpUrl,
   jobIdentityKeys,
+  normalizeInboxJobKey,
   parseJobId,
   publicRoute,
   resolveInboxJob,
@@ -411,7 +412,7 @@ export function collectJobInboxAnswers(home, job, route, { accountEmail = null }
         );
         if (!stdEntry) continue;
         const val = standardRemoteValue(stdEntry);
-        if (!val.ok) {
+        if (!val.ok || isStandardRemoteUnstoreable(stdEntry)) {
           unstoreableForRemote = true;
           continue;
         }
@@ -476,11 +477,20 @@ export function collectJobInboxAnswers(home, job, route, { accountEmail = null }
       const spec = STANDARD_REMOTE_SPECS[stdEntry.topic];
       if (!spec || LOCAL_ONLY_CATEGORIES.includes(spec.category)) continue;
       const val = standardRemoteValue(stdEntry);
-      if (!val.ok) {
+      if (!val.ok || isStandardRemoteUnstoreable(stdEntry)) {
         unstoreableForRemote = true;
         continue;
       }
-      if (!syncAccountMatches || isStandardDirty(stdEntry)) continue;
+      if (!syncAccountMatches || isStandardDirty(stdEntry)) {
+        unsyncedNonSensitive.push({
+          kind: 'standard',
+          topic: stdEntry.topic,
+          questionId: spec.questionId,
+          label: stdEntry.remote?.label ?? spec.label,
+          reason: !syncAccountMatches ? 'account-mismatch' : stdEntry.remote?.id ? 'dirty' : 'unsynced',
+        });
+        continue;
+      }
       collected.push({
         id: stdEntry.remote.id,
         questionId: spec.questionId,
@@ -1155,6 +1165,10 @@ export function verifyInboxApproval(home, jobId, { listCvs, detail, now = new Da
           driftReasons.push('answers-changed');
           break;
         }
+        if (typeof remoteAns.kind === 'string' && remoteAns.kind !== localAns.kind) {
+          driftReasons.push('answers-changed');
+          break;
+        }
         const remoteVal = canonicalValue(localAns.kind, remoteAns.value);
         if (JSON.stringify(remoteVal) !== JSON.stringify(localAns.value)) {
           driftReasons.push('answers-changed');
@@ -1163,9 +1177,34 @@ export function verifyInboxApproval(home, jobId, { listCvs, detail, now = new Da
       }
     }
 
-    const uniqueDrift = [...new Set(driftReasons)];
     const key = entryKey(accountEmail, canonicalId);
     const existing = inboxDoc.entries[key] ?? null;
+    const materialHash = job
+      ? computeInboxMaterialHash({
+          externalJobKey: job.id,
+          jobTitle: localTitle,
+          company: localCompany,
+          jobUrl: routeClass.jobUrl,
+          workType: job.workType ?? null,
+          description: localDescription,
+          cvId: remoteJob.cvId,
+          answerIds: remoteAnswerIds,
+          answers: localAnswers.answers,
+        })
+      : null;
+    if (
+      job
+      && existing
+      && existing.applicationId === remoteJob.id
+      && existing.cvId !== null
+      && typeof existing.materialHash === 'string'
+      && existing.materialHash !== materialHash
+      && driftReasons.length === 0
+    ) {
+      driftReasons.push('answers-changed');
+    }
+
+    const uniqueDrift = [...new Set(driftReasons)];
 
     if (uniqueDrift.length > 0) {
       inboxDoc.entries[key] = {
@@ -1221,18 +1260,6 @@ export function verifyInboxApproval(home, jobId, { listCvs, detail, now = new Da
     const action = routeClass.kind === 'handoff'
       ? 'handoff'
       : (remoteSendEnabled && routeClass.canRemoteSend && !localAnswers.unstoreableForRemote ? 'remote-send' : 'assisted-send');
-
-    const materialHash = computeInboxMaterialHash({
-      externalJobKey: job.id,
-      jobTitle: localTitle,
-      company: localCompany,
-      jobUrl: routeClass.jobUrl,
-      workType: job.workType ?? null,
-      description: localDescription,
-      cvId: remoteJob.cvId,
-      answerIds: remoteAnswerIds,
-      answers: localAnswers.answers,
-    });
 
     const verifiedApproval = {
       applicationId: remoteJob.id,
