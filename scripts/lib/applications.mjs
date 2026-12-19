@@ -712,7 +712,7 @@ export function recordApplication(home, input, { now = new Date().toISOString(),
     if (!hasExplicitCvId && openHandoff?.cvId && openHandoff.profileId === profileId && jobCopyOf(canonicalJob, openHandoff.cvId)) {
       cvId = openHandoff.cvId;
     } else if (!hasExplicitCvId && !openHandoff?.cvId && canonicalJob && profileId === canonicalJob.selectedProfileId) {
-      const approval = standingApproval ? { cvId: standingApproval.cvId, verified: false } : null;
+      const approval = standingApproval ? { cvId: standingApproval.cvId, cvVersion: standingApproval.cvVersion ?? null, verified: false } : null;
       const effective = jobCopyState({ config: readDocument(home, 'config'), job: canonicalJob, profile: findById(profileId), approval }).profile;
       if (effective?.jobCopy) cvId = effective.cvId;
     }

@@ -689,7 +689,7 @@ function selectInboxJobProfile({
       config,
       job,
       profile,
-      approval: { cvId: existing.cvId },
+      approval: { cvId: existing.cvId, cvVersion: existing.cvVersion ?? null },
     });
     if (!approvedState.reason && approvedState.profile?.cvId === existing.cvId) {
       const approvedHash = computeInboxMaterialHash({
@@ -744,14 +744,15 @@ function buildInboxFitSummary({ config, job, profile, effectiveProfile, existing
     && existing.cvId
     && jobCopyOf(job, existing.cvId)
     && cvIdForPayload
-    && cvIdForPayload !== existing.cvId
   ) {
-    driftCode = approvedCopyDrift({
+    const copyDrift = approvedCopyDrift({
       settings: jobCopySettings(config),
       job,
       profile,
       cvId: existing.cvId,
-    }) ?? 'job-copy-replaced';
+      cvVersion: existing.cvVersion ?? null,
+    });
+    driftCode = cvIdForPayload !== existing.cvId ? (copyDrift ?? 'job-copy-replaced') : copyDrift;
   }
   const driftLine = driftCode ? JOB_COPY_DRIFT_REASONS[driftCode] : null;
   let warningLine = null;
@@ -944,8 +945,20 @@ export function planInboxPush(home, { account, jobIds = [], prepare = false, now
       && existing.approvalDrift.revision === existing.inboxRevision
       && existing.approvalDrift.reason,
     );
+    const currentCopyVersion = effectiveProfile?.jobCopy && Number.isSafeInteger(effectiveProfile.jobCopy.version)
+      ? effectiveProfile.jobCopy.version
+      : null;
+    const cvVersionChanged = Boolean(
+      existing
+      && existing.cvId === cvIdForPayload
+      && currentCopyVersion !== null
+      && Number.isSafeInteger(existing.cvVersion)
+      && existing.cvVersion >= 0
+      && currentCopyVersion > existing.cvVersion,
+    );
     const unchanged = Boolean(
       !hasJobCopyApprovalDrift
+      && !cvVersionChanged
       && existing
       && existing.materialHash === materialHash
       && (existing.inboxState === targetState || (existing.inboxState === 'approved' && targetState === 'prepared')),
@@ -1406,6 +1419,7 @@ export function verifyInboxApproval(home, jobId, { listCvs, detail, now = new Da
         job,
         profile,
         cvId: remoteJob.cvId,
+        cvVersion: remoteJob.cvVersion ?? null,
       });
       if (copyDrift) {
         driftReasons.push(copyDrift);
@@ -1559,7 +1573,7 @@ export function verifyInboxApproval(home, jobId, { listCvs, detail, now = new Da
       config,
       job,
       profile,
-      approval: { cvId: remoteJob.cvId, verified: true },
+      approval: { cvId: remoteJob.cvId, cvVersion: remoteJob.cvVersion ?? null, verified: true },
     }).profile;
 
     const pdfRequired = existing?.pdfRequiredRevision === remoteJob.inboxRevision;

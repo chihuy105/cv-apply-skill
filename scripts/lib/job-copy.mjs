@@ -171,7 +171,11 @@ export function isFresh(entry, job, source) {
   return !job.descriptionSha256 || entry.descriptionSha256 === job.descriptionSha256;
 }
 
-export function approvedCopyDrift({ settings, job, profile, cvId }) {
+export function copyVersionOf(entry) {
+  return isObject(entry) && Number.isSafeInteger(entry.version) && entry.version >= 0 ? entry.version : 0;
+}
+
+export function approvedCopyDrift({ settings, job, profile, cvId, cvVersion = null }) {
   if (!jobCopyOf(job, cvId)) return null;
   if (!settings || settings.enabledAt === null) return 'job-copy-off';
   const saved = job.jobCopy;
@@ -181,6 +185,9 @@ export function approvedCopyDrift({ settings, job, profile, cvId }) {
   }
   if (current.staleReason === 'copy-removed') {
     return 'job-copy-deleted';
+  }
+  if (Number.isSafeInteger(cvVersion) && cvVersion >= 0 && copyVersionOf(current) > cvVersion) {
+    return 'job-copy-changed';
   }
   if (profile && isObject(saved.skip) && saved.skip.cvId === profile.cvId) {
     return 'job-copy-skipped';
@@ -203,6 +210,7 @@ function copyProfileOf(profile, job, entry) {
       jobId: job.id,
       sourceCvId: entry.sourceCvId,
       sourceTitle: entry.sourceTitle,
+      version: copyVersionOf(entry),
       verdict: entry.review?.verdict,
       note: entry.review?.note,
       changes: entry.changes,
@@ -217,7 +225,7 @@ export function jobCopyState({ config, job, profile, approval = null, rulesPass 
   const settings = jobCopySettings(config);
   const approvedCopy = approval && typeof approval.cvId === 'string' ? jobCopyOf(job, approval.cvId) : null;
   if (approvedCopy) {
-    const code = approvedCopyDrift({ settings, job, profile, cvId: approval.cvId });
+    const code = approvedCopyDrift({ settings, job, profile, cvId: approval.cvId, cvVersion: approval.cvVersion ?? null });
     if (code) {
       return { required: true, profile, reason: JOB_COPY_DRIFT_REASONS[code], issue: null };
     }

@@ -106,6 +106,7 @@ import {
   setJobCopySource,
   skipJobCopy,
   syncJobCopySetting,
+  undoJobCopy,
 } from './lib/job-copy-flow.mjs';
 import { systemTimeZone } from './lib/apply-limits.mjs';
 import { autopilotReadiness, checkReachable, normalizeRequestedSites, preflightAutopilot, reportAutopilot, shortlistAutopilot } from './lib/autopilot.mjs';
@@ -189,9 +190,10 @@ const USAGE = `Usage: cv-apply <command>
   cv job-copy off
   cv job-copy sync [--confirm-local-on | --follow-site]  (get_job_copy_setting JSON on stdin)
   cv job-copy sync record   ({account, result} from update_job_copy_setting on stdin)
-  cv job-copy plan <jobId> [--unattended] [--allow-same-company]  (fresh list_cvs JSON on stdin)
+  cv job-copy plan <jobId> [--unattended] [--allow-same-company] [--in-place] [--base-version <n>]  (fresh list_cvs JSON on stdin)
   cv job-copy check <jobId>   (source CV, draft args and review JSON on stdin)
-  cv job-copy record <jobId>  (create_cv_variant result as JSON on stdin)
+  cv job-copy record <jobId>  (create_cv_variant or update_cv_variant result as JSON on stdin)
+  cv job-copy undo <jobId>    (undo_last_ai_change result as JSON on stdin)
   cv job-copy skip <jobId>
   cv job-copy redo <jobId>
   cv job-copy source <profileId> <cvId>  (fresh list_cvs JSON on stdin)
@@ -449,6 +451,8 @@ async function run(argv) {
       'allow-firm-limits': { type: 'boolean' },
       'confirm-local-on': { type: 'boolean' },
       'follow-site': { type: 'boolean' },
+      'in-place': { type: 'boolean' },
+      'base-version': { type: 'string' },
       route: { type: 'string' },
       open: { type: 'boolean' },
       reveal: { type: 'boolean' },
@@ -489,6 +493,9 @@ async function run(argv) {
   }
   if ((values['confirm-local-on'] === true || values['follow-site'] === true) && !(command === 'cv' && sub === 'job-copy' && rest[0] === 'sync' && rest.length === 1)) {
     throw new UserError('--confirm-local-on and --follow-site apply only to cv job-copy sync.');
+  }
+  if ((values['in-place'] === true || values['base-version'] !== undefined) && !(command === 'cv' && sub === 'job-copy' && rest[0] === 'plan' && rest.length === 2)) {
+    throw new UserError('--in-place and --base-version apply only to cv job-copy plan <jobId>.');
   }
   const home = resolveHome();
   const formBrowserFactory = (options) => createFormBrowser({ bin: process.env.CV_APPLY_AGENT_BROWSER || 'agent-browser', ...options });
@@ -1034,7 +1041,22 @@ async function run(argv) {
           return 0;
         }
         if (action === 'plan' && args.length === 1) {
-          print(planJobCopy(home, args[0], parseJson(readStdin(), 'The cv job-copy plan input'), { unattended: values.unattended === true, allowSameCompany: values['allow-same-company'] === true }));
+          let baseVersion = null;
+          if (values['base-version'] !== undefined) {
+            if (!/^\d+$/.test(values['base-version'])) {
+              throw new UserError('--base-version must be a whole number, 0 or higher.');
+            }
+            baseVersion = Number(values['base-version']);
+            if (!Number.isSafeInteger(baseVersion) || baseVersion < 0) {
+              throw new UserError('--base-version must be a whole number, 0 or higher.');
+            }
+          }
+          print(planJobCopy(home, args[0], parseJson(readStdin(), 'The cv job-copy plan input'), {
+            unattended: values.unattended === true,
+            allowSameCompany: values['allow-same-company'] === true,
+            inPlace: values['in-place'] === true,
+            baseVersion,
+          }));
           return 0;
         }
         if (action === 'check' && args.length === 1) {
@@ -1043,6 +1065,10 @@ async function run(argv) {
         }
         if (action === 'record' && args.length === 1) {
           print(recordJobCopy(home, args[0], parseJson(readStdin(), 'The cv job-copy record input')));
+          return 0;
+        }
+        if (action === 'undo' && args.length === 1) {
+          print(undoJobCopy(home, args[0], parseJson(readStdin(), 'The cv job-copy undo input')));
           return 0;
         }
         if (action === 'skip' && args.length === 1) {
@@ -1123,7 +1149,7 @@ async function run(argv) {
       if (sub === 'generate' && rest.length === 1) {
         const raw = stdinIsTerminal() ? '' : readStdin();
         const standing = values.job ? standingInboxApprovalFor(home, values.job) : null;
-        const approval = standing ? { cvId: standing.cvId, verified: false } : null;
+        const approval = standing ? { cvId: standing.cvId, cvVersion: standing.cvVersion ?? null, verified: false } : null;
         print(await generatePdf({
           home,
           profileId: rest[0],
