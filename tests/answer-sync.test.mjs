@@ -22,6 +22,8 @@ import {
   unbindSync,
 } from '../scripts/lib/answer-sync.mjs';
 import { answerQuestion, extractOnboardingAnswers, forgetQuestion, forgetStandardAnswer, listQuestions, listStandardAnswers, questionIdFor, resolveForm, saveForm, setStandardAnswer } from '../scripts/lib/questions.mjs';
+import { collectJobInboxAnswers } from '../scripts/lib/inbox.mjs';
+import { skillYearsQuestionId } from '../scripts/lib/sources.mjs';
 import { UserError, initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
 
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
@@ -1486,4 +1488,228 @@ test('U: blocked-slot tracking marks remoteBlocked on reserved custom text and c
   const clearedEntry = readDocument(home, 'questions').standard.find((i) => i.currency === 'USD/month');
   assert.equal(isStandardRemoteBlocked(clearedEntry), false);
   assert.equal(isStandardRemoteUnstoreable(clearedEntry), false);
+});
+
+test('V: two-way skill-years sync, site edits/deletes, local forgets, and unbind', (t) => {
+  const home = makeHome(t);
+  setStandardAnswer(home, { topic: 'skill-years', skill: 'C++', value: 5 }, { now: NOW });
+  setStandardAnswer(home, { topic: 'skill-years', skill: 'React Native', value: 3.5 }, { now: NOW });
+
+  const cppQid = skillYearsQuestionId('c++');
+  const rnQid = skillYearsQuestionId('react native');
+  assert.match(cppQid, /^skill-years-[a-z0-9-]+-[0-9a-f]{8}$/);
+  assert.match(rnQid, /^skill-years-[a-z0-9-]+-[0-9a-f]{8}$/);
+  assert.notEqual(cppQid, rnQid);
+
+  const p1 = syncAnswers(home, { pages: [page(EMAIL, [])] }, { bind: true, now: NOW });
+  assert.equal(p1.writes.length, 2);
+  for (const w of p1.writes) {
+    assert.equal(w.tool, 'save_application_answer');
+    assert.equal(w.args.category, 'years');
+    assert.equal(w.args.kind, 'number');
+    assert.equal(w.args.scope, 'global');
+    assert.equal(w.args.scopeKey, null);
+    assert.deepEqual(w.args.options, []);
+    assert.equal(w.args.jobId, null);
+    assert.equal(w.args.jobTitle, null);
+  }
+  assert.equal(p1.writes.find((w) => w.args.questionId === cppQid).args.label, 'Years of experience with C++');
+  assert.equal(p1.writes.find((w) => w.args.questionId === cppQid).args.value, 5);
+  assert.equal(p1.writes.find((w) => w.args.questionId === rnQid).args.label, 'Years of experience with React Native');
+  assert.equal(p1.writes.find((w) => w.args.questionId === rnQid).args.value, 3.5);
+
+  const r1 = p1.writes.map((w, idx) => remote(w.args, { id: `sy-${idx + 1}`, updatedAt: '2026-12-10 01:00:00' }));
+  const rec1 = recordSync(home, { saved: r1 }, { now: NOW });
+  assert.equal(rec1.linked, 2);
+  assert.deepEqual(rec1.unmatched, []);
+
+  // Second sync is quiet
+  const p2 = syncAnswers(home, { pages: [page(EMAIL, r1)] }, { now: NOW });
+  assert.deepEqual(p2.writes, []);
+
+  // Fresh home pulls both into doc.standard and resolves EN/VI forms
+  const freshHome = makeHome(t);
+  addLeverJob(freshHome, UUID_A, 'Remote, Canada');
+  const pulled = syncAnswers(freshHome, { pages: [page(EMAIL, r1)] }, { bind: true, now: NOW });
+  assert.equal(pulled.pulled.added, 2);
+  assert.deepEqual(pulled.writes, []);
+  const freshStandard = readDocument(freshHome, 'questions').standard;
+  assert.equal(freshStandard.find((s) => s.skillKey === 'c++').value, 5);
+  assert.equal(freshStandard.find((s) => s.skillKey === 'react native').value, 3.5);
+
+  const cppLabel = 'Bạn có bao nhiêu năm kinh nghiệm với C++?';
+  const rnLabel = 'How many years of experience do you have with React Native?';
+  saveForm(freshHome, JOB_A, {
+    source: 'lever',
+    formUrl: null,
+    readFrom: null,
+    fetchedAt: NOW,
+    fields: [
+      { questionId: questionIdFor(cppLabel), fieldKey: 'k1', label: cppLabel, description: '', required: true, kind: 'text', multiline: false, options: [] },
+      { questionId: questionIdFor(rnLabel), fieldKey: 'k2', label: rnLabel, description: '', required: true, kind: 'number', multiline: false, options: [] },
+    ],
+    standard: [],
+    onScreenOnly: [],
+  });
+  const resolved = resolveForm(freshHome, JOB_A);
+  assert.equal(resolved.questions[0].answer.value, 5);
+  assert.equal(resolved.questions[0].answer.origin, 'standard-answer');
+  assert.equal(resolved.questions[1].answer.value, 3.5);
+
+  // Site edit wins over local edit
+  setStandardAnswer(home, { topic: 'skill-years', skill: 'C++', value: 6 }, { now: NOW });
+  const r1Edited = r1.map((rec) => (rec.questionId === cppQid ? { ...rec, value: 7, updatedAt: '2026-12-10 02:00:00' } : rec));
+  const p3 = syncAnswers(home, { pages: [page(EMAIL, r1Edited)] }, { now: NOW });
+  assert.equal(p3.pulled.updated, 1);
+  assert.equal(p3.pulled.siteVersionKept.length, 1);
+  assert.equal(readDocument(home, 'questions').standard.find((s) => s.skillKey === 'c++').value, 7);
+
+  // Site delete removes clean local entry; local forget tombstones and deletes remote record
+  const rnOnly = r1Edited.filter((rec) => rec.questionId === rnQid);
+  const p4 = syncAnswers(home, { pages: [page(EMAIL, rnOnly)] }, { now: NOW });
+  assert.equal(p4.pulled.removedBySite.length, 1);
+  assert.equal(readDocument(home, 'questions').standard.some((s) => s.skillKey === 'c++'), false);
+
+  forgetStandardAnswer(home, 'skill-years', 'React Native', { now: NOW });
+  const p5 = syncAnswers(home, { pages: [page(EMAIL, rnOnly)] }, { now: NOW });
+  assert.equal(p5.writes.length, 1);
+  assert.equal(p5.writes[0].tool, 'delete_application_answer');
+  assert.equal(p5.writes[0].args.answerId, rnOnly[0].id);
+  recordSync(home, { deleted: [rnOnly[0].id] }, { now: NOW });
+
+  // Re-add and verify unbind clears links
+  setStandardAnswer(home, { topic: 'skill-years', skill: 'Go', value: 4 }, { now: NOW });
+  const p6 = syncAnswers(home, { pages: [page(EMAIL, [])] }, { now: NOW });
+  const goRec = remote(p6.writes[0].args, { id: 'sy-go', updatedAt: '2026-12-10 03:00:00' });
+  recordSync(home, { saved: [goRec] }, { now: NOW });
+  const unbound = unbindSync(home);
+  assert.equal(unbound.linksCleared, 1);
+  assert.equal(readDocument(home, 'questions').standard.find((s) => s.skillKey === 'go').remote, undefined);
+});
+
+test('W: strict rejection of tampered skill-years records and extractOnboardingAnswers', (t) => {
+  const home = makeHome(t);
+  const kotlinQid = skillYearsQuestionId('kotlin');
+  const goQid = skillYearsQuestionId('go');
+  const rustQid = skillYearsQuestionId('rust');
+  const dartQid = skillYearsQuestionId('dart');
+  const swiftQid = skillYearsQuestionId('swift');
+
+  setStandardAnswer(home, { topic: 'skill-years', skill: 'Kotlin', value: 4 }, { now: NOW });
+
+  const goodRemote = remote({
+    questionId: kotlinQid,
+    label: 'Years of experience with Kotlin',
+    category: 'years',
+    kind: 'number',
+    options: [],
+    value: 4,
+    scope: 'global',
+    scopeKey: null,
+    source: 'manual',
+    jobId: null,
+    jobTitle: null,
+  }, { id: 'sy-good', updatedAt: '2026-12-10 01:00:00' });
+
+  const extracted = extractOnboardingAnswers([page(EMAIL, [goodRemote])], { accountEmail: EMAIL });
+  assert.deepEqual(extracted.standardSuggestions, [{ topic: 'skill-years', skill: 'Kotlin', value: 4 }]);
+  assert.deepEqual(extracted.skipped, []);
+
+  const tampered = [
+    // mismatched label skill
+    remote({ questionId: kotlinQid, label: 'Years of experience with Java', category: 'years', kind: 'number', options: [], value: 4, scope: 'global', scopeKey: null, source: 'manual', jobId: null, jobTitle: null }, { id: 'bad-1' }),
+    // wrong category
+    remote({ questionId: goQid, label: 'Years of experience with Go', category: 'other', kind: 'number', options: [], value: 3, scope: 'global', scopeKey: null, source: 'manual', jobId: null, jobTitle: null }, { id: 'bad-2' }),
+    // wrong scope
+    remote({ questionId: rustQid, label: 'Years of experience with Rust', category: 'years', kind: 'number', options: [], value: 2, scope: 'region', scopeKey: 'canada', source: 'manual', jobId: null, jobTitle: null }, { id: 'bad-3' }),
+    // wrong kind
+    remote({ questionId: dartQid, label: 'Years of experience with Dart', category: 'years', kind: 'text', options: [], value: '3', scope: 'global', scopeKey: null, source: 'manual', jobId: null, jobTitle: null }, { id: 'bad-4' }),
+    // out of range value
+    remote({ questionId: swiftQid, label: 'Years of experience with Swift', category: 'years', kind: 'number', options: [], value: 85, scope: 'global', scopeKey: null, source: 'manual', jobId: null, jobTitle: null }, { id: 'bad-5' }),
+  ];
+
+  const plan = syncAnswers(home, { pages: [page(EMAIL, tampered)] }, { bind: true, now: NOW });
+  assert.deepEqual(plan.writes, []);
+  for (const r of tampered) {
+    assert.equal(plan.skipped.some((s) => s.answerId === r.id), true, `expected ${r.id} skipped`);
+  }
+  const kotlinEntry = readDocument(home, 'questions').standard.find((s) => s.skillKey === 'kotlin');
+  assert.equal(kotlinEntry.value, 4);
+  assert.equal(isStandardRemoteBlocked(kotlinEntry), true);
+});
+
+test('X: skill-years refusal fallback notifies once, preserves order, recovers, and integrates with collectJobInboxAnswers', (t) => {
+  const home = makeHome(t);
+  addLeverJob(home, UUID_A, 'Remote, Canada');
+  const goQid = skillYearsQuestionId('go');
+  const ktQid = skillYearsQuestionId('kotlin');
+
+  setStandardAnswer(home, { topic: 'skill-years', skill: 'Go', value: 3 }, { now: NOW });
+  setStandardAnswer(home, { topic: 'skill-years', skill: 'Kotlin', value: 4 }, { now: NOW });
+
+  const p1 = syncAnswers(home, { pages: [page(EMAIL, [])] }, { bind: true, now: NOW });
+  assert.equal(p1.writes.length, 2);
+
+  // Refusing Go notifies once, clears pushBase, sets remoteRefused
+  const ref1 = recordSync(home, { refused: [{ questionId: goQid, value: 3 }] }, { now: NOW });
+  assert.deepEqual(ref1.unmatched, []);
+  assert.equal(ref1.skillYearsFallback.shouldNotify, true);
+  assert.deepEqual(ref1.skillYearsFallback.refused, ['Go']);
+  assert.match(ref1.skillYearsFallback.message, /CVBuilderKit does not accept skill-specific years answers yet/);
+  const goAfterRef = readDocument(home, 'questions').standard.find((s) => s.skillKey === 'go');
+  assert.equal(goAfterRef.pushBase, undefined);
+  assert.equal(isStandardRemoteRefused(goAfterRef), true);
+  assert.equal(isStandardRemoteUnstoreable(goAfterRef), true);
+
+  // Link Kotlin cleanly
+  const ktWrite = p1.writes.find((w) => w.args.questionId === ktQid);
+  const ktRemote = remote(ktWrite.args, { id: 'sy-kt-1', updatedAt: '2026-12-10 01:00:00' });
+  recordSync(home, { saved: [ktRemote] }, { now: NOW });
+
+  // Form with both Go (refused) and Kotlin (synced): collectJobInboxAnswers links Kotlin cleanly and marks Go unstoreableForRemote without blocking
+  const goLabel = 'How many years of experience do you have with Go?';
+  const ktLabel = 'How many years of experience do you have with Kotlin?';
+  saveForm(home, JOB_A, {
+    source: 'lever',
+    formUrl: null,
+    readFrom: null,
+    fetchedAt: NOW,
+    fields: [
+      { questionId: questionIdFor(goLabel), fieldKey: 'k_go', label: goLabel, description: '', required: true, kind: 'number', multiline: false, options: [] },
+      { questionId: questionIdFor(ktLabel), fieldKey: 'k_kt', label: ktLabel, description: '', required: true, kind: 'number', multiline: false, options: [] },
+    ],
+    standard: [],
+    onScreenOnly: [],
+  });
+  const job = readDocument(home, 'jobs').jobs[JOB_A];
+  const inboxCheck = collectJobInboxAnswers(home, job, { id: JOB_A, source: 'lever' }, { accountEmail: EMAIL });
+  assert.deepEqual(inboxCheck.unsyncedNonSensitive, []);
+  assert.equal(inboxCheck.unstoreableForRemote, true);
+  assert.deepEqual(inboxCheck.answerIds, ['sy-kt-1']);
+  assert.equal(inboxCheck.answers.length, 1);
+  assert.equal(inboxCheck.answers[0].id, 'sy-kt-1');
+  assert.equal(inboxCheck.answers[0].questionId, ktQid);
+  assert.equal(inboxCheck.answers[0].value, 4);
+
+  // Add notice and check maxWrites=1 puts normal write before refused Go retry
+  setStandardAnswer(home, { topic: 'notice', value: '2 weeks' }, { now: NOW });
+  const capped = syncAnswers(home, { pages: [page(EMAIL, [ktRemote])] }, { maxWrites: 1, now: NOW });
+  assert.equal(capped.writes.length, 1);
+  assert.equal(capped.writes[0].args.questionId, 'onboarding-notice-period');
+  assert.equal(capped.remaining, 1);
+
+  // Refusing Go again does not re-notify
+  const full = syncAnswers(home, { pages: [page(EMAIL, [ktRemote])] }, { now: NOW });
+  assert.equal(full.writes.length, 2);
+  assert.equal(full.writes[1].args.questionId, goQid);
+  const ref2 = recordSync(home, { refused: [{ questionId: goQid, value: 3 }] }, { now: NOW });
+  assert.equal(ref2.skillYearsFallback.shouldNotify, false);
+  assert.equal(ref2.skillYearsFallback.message, null);
+
+  // Recovering Go clears remoteRefused and skillYearsRefusedNoticedAt
+  const pRecover = syncAnswers(home, { pages: [page(EMAIL, [ktRemote])] }, { now: NOW });
+  const goWrite = pRecover.writes.find((w) => w.args.questionId === goQid);
+  recordSync(home, { saved: [remote(goWrite.args, { id: 'sy-go-ok', updatedAt: '2026-12-10 02:00:00' })] }, { now: NOW });
+  assert.equal(isStandardRemoteRefused(readDocument(home, 'questions').standard.find((s) => s.skillKey === 'go')), false);
+  assert.equal(readDocument(home, 'questions').sync.skillYearsRefusedNoticedAt, null);
 });
