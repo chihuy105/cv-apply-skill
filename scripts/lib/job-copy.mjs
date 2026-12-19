@@ -43,25 +43,51 @@ export function jobCopySettings(config) {
       };
     }
   }
-  return { enabledAt, sources };
+  let sync = null;
+  if (isObject(raw.sync) && typeof raw.sync.accountEmail === 'string') {
+    const accountEmail = raw.sync.accountEmail.trim().toLowerCase();
+    if (accountEmail) {
+      sync = {
+        accountEmail,
+        syncedAt: typeof raw.sync.syncedAt === 'string' && raw.sync.syncedAt.trim() ? raw.sync.syncedAt : null,
+        remoteOn: typeof raw.sync.remoteOn === 'boolean' ? raw.sync.remoteOn : null,
+        reportedOn: typeof raw.sync.reportedOn === 'boolean' ? raw.sync.reportedOn : null,
+        reportedAt: typeof raw.sync.reportedAt === 'string' && raw.sync.reportedAt.trim() ? raw.sync.reportedAt : null,
+      };
+    }
+  }
+  return { enabledAt, sources, sync };
 }
 
 export function enableJobCopy(config, now = new Date().toISOString()) {
   const settings = jobCopySettings(config);
   const enabledAt = settings.enabledAt ?? now;
-  config.jobCopy = { enabledAt, sources: settings.sources };
+  config.jobCopy = {
+    enabledAt,
+    sources: settings.sources,
+    ...(settings.sync ? { sync: settings.sync } : {}),
+  };
   return {
     on: true,
     enabledAt,
     note: 'cv-apply will make a separate copy of the CV for each good job just before applying, reordering and rewording skills, summary and headline from what the CV already says; it adds nothing that is not in the CV; each copy takes one CV place in the CVBuilderKit account and one download for its PDF; it can be turned off at any time.',
+    updateCall: { tool: 'update_job_copy_setting', args: { on: true, cvApplyOn: true } },
   };
 }
 
 export function disableJobCopy(config) {
   const settings = jobCopySettings(config);
   const wasOn = settings.enabledAt !== null;
-  config.jobCopy = { enabledAt: null, sources: settings.sources };
-  return { on: false, wasOn };
+  config.jobCopy = {
+    enabledAt: null,
+    sources: settings.sources,
+    ...(settings.sync ? { sync: settings.sync } : {}),
+  };
+  return {
+    on: false,
+    wasOn,
+    updateCall: { tool: 'update_job_copy_setting', args: { on: false, cvApplyOn: false } },
+  };
 }
 
 export function jobCopyStatus(config) {
@@ -74,6 +100,7 @@ export function jobCopyStatus(config) {
       cvId: entry.cvId,
       title: entry.title ?? null,
     })),
+    siteSync: settings.sync,
   };
 }
 

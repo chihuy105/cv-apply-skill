@@ -101,9 +101,11 @@ import {
   listJobCopies,
   planJobCopy,
   recordJobCopy,
+  recordJobCopySetting,
   redoJobCopy,
   setJobCopySource,
   skipJobCopy,
+  syncJobCopySetting,
 } from './lib/job-copy-flow.mjs';
 import { systemTimeZone } from './lib/apply-limits.mjs';
 import { autopilotReadiness, checkReachable, normalizeRequestedSites, preflightAutopilot, reportAutopilot, shortlistAutopilot } from './lib/autopilot.mjs';
@@ -185,6 +187,8 @@ const USAGE = `Usage: cv-apply <command>
   cv decide [jobId]           (job tags and optional candidates as JSON on stdin)
   cv job-copy on
   cv job-copy off
+  cv job-copy sync [--confirm-local-on | --follow-site]  (get_job_copy_setting JSON on stdin)
+  cv job-copy sync record   ({account, result} from update_job_copy_setting on stdin)
   cv job-copy plan <jobId> [--unattended] [--allow-same-company]  (fresh list_cvs JSON on stdin)
   cv job-copy check <jobId>   (source CV, draft args and review JSON on stdin)
   cv job-copy record <jobId>  (create_cv_variant result as JSON on stdin)
@@ -443,6 +447,8 @@ async function run(argv) {
       confirmed: { type: 'boolean' },
       'allow-same-company': { type: 'boolean' },
       'allow-firm-limits': { type: 'boolean' },
+      'confirm-local-on': { type: 'boolean' },
+      'follow-site': { type: 'boolean' },
       route: { type: 'string' },
       open: { type: 'boolean' },
       reveal: { type: 'boolean' },
@@ -480,6 +486,9 @@ async function run(argv) {
   }
   if (values['run-id'] !== undefined && !(command === 'apply' && ['prepare', 'fill', 'review', 'send', 'abort'].includes(sub) && rest.length === 1)) {
     throw new UserError('--run-id applies only to apply prepare|fill|review|send|abort <jobId>.');
+  }
+  if ((values['confirm-local-on'] === true || values['follow-site'] === true) && !(command === 'cv' && sub === 'job-copy' && rest[0] === 'sync' && rest.length === 1)) {
+    throw new UserError('--confirm-local-on and --follow-site apply only to cv job-copy sync.');
   }
   const home = resolveHome();
   const formBrowserFactory = (options) => createFormBrowser({ bin: process.env.CV_APPLY_AGENT_BROWSER || 'agent-browser', ...options });
@@ -1008,6 +1017,20 @@ async function run(argv) {
         }
         if (action === 'off' && args.length === 0) {
           print(updateDocument(home, 'config', (config) => disableJobCopy(config)));
+          return 0;
+        }
+        if (action === 'sync' && args.length === 0) {
+          print(syncJobCopySetting(home, parseJson(readStdin(), 'The cv job-copy sync input'), {
+            confirmLocalOn: values['confirm-local-on'] === true,
+            followSite: values['follow-site'] === true,
+          }));
+          return 0;
+        }
+        if (action === 'sync' && args.length === 1 && args[0] === 'record') {
+          if (values['confirm-local-on'] === true || values['follow-site'] === true) {
+            throw new UserError('--confirm-local-on and --follow-site apply only to cv job-copy sync.');
+          }
+          print(recordJobCopySetting(home, parseJson(readStdin(), 'The cv job-copy sync record input')));
           return 0;
         }
         if (action === 'plan' && args.length === 1) {

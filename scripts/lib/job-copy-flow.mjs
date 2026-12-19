@@ -92,6 +92,18 @@ function assertMatchingAccount(appsDoc, listCvs, label) {
   return account;
 }
 
+function assertBoundMatchingAccount(appsDoc, accountInput, label) {
+  const account = parseLiveAccount(accountInput, label);
+  const bound = readAppsSync(appsDoc).accountEmail;
+  if (bound === null) {
+    throw new UserError(`Applications are not bound to a CVBuilderKit account yet. Ask the user whether ${account.email} is the account to use, then run apply account --bind before syncing the CV matching switch; nothing was changed.`);
+  }
+  if (bound !== account.email) {
+    throw new UserError(`Applications are bound to ${bound}, while the connector is signed in to ${account.email}; nothing was changed.`);
+  }
+  return account;
+}
+
 function parseListCvsRows(listCvs, label) {
   if (!isObject(listCvs) || !Array.isArray(listCvs.cvs)) {
     throw new UserError(`${label} needs cvs from list_cvs; pass the list_cvs result unchanged.`);
@@ -975,4 +987,179 @@ export function listJobCopies(home, listCvs) {
     }
   }
   return { copies, note: DATA_NOTE };
+}
+
+function isValidJobCopyPayload(jobCopy) {
+  return isObject(jobCopy)
+    && typeof jobCopy.on === 'boolean'
+    && (jobCopy.cvApplyOn === null || typeof jobCopy.cvApplyOn === 'boolean');
+}
+
+export function syncJobCopySetting(home, input, { confirmLocalOn = false, followSite = false, now = new Date().toISOString() } = {}) {
+  if (confirmLocalOn && followSite) {
+    throw new UserError('Pass either --confirm-local-on or --follow-site, not both.');
+  }
+  if (!isObject(input) || !isValidJobCopyPayload(input.jobCopy)) {
+    throw new UserError('cv job-copy sync needs the get_job_copy_setting JSON (containing jobCopy.on and jobCopy.cvApplyOn).');
+  }
+  const settingsUrl = typeof input.settingsUrl === 'string' && input.settingsUrl.trim() ? input.settingsUrl.trim() : null;
+  return withLock(home, () => {
+    assertNoApplyLock(home, now);
+    const appsDoc = readDocument(home, 'applications');
+    const account = assertBoundMatchingAccount(appsDoc, input, 'cv job-copy sync');
+    if (Object.hasOwn(input, 'listCvs')) {
+      const listAccount = parseLiveAccount(input.listCvs, 'cv job-copy sync listCvs');
+      if (listAccount.email !== account.email) {
+        throw new UserError(`get_job_copy_setting is signed in to ${account.email}, while listCvs is signed in to ${listAccount.email}; nothing was changed.`);
+      }
+    }
+    if (Object.hasOwn(input, 'liveAccount')) {
+      const live = parseLiveAccount(input.liveAccount, 'cv job-copy sync liveAccount');
+      if (live.email !== account.email) {
+        throw new UserError(`get_job_copy_setting is signed in to ${account.email}, while liveAccount is signed in to ${live.email}; nothing was changed.`);
+      }
+    }
+    const config = readDocument(home, 'config');
+    const settings = jobCopySettings(config);
+    const localOn = settings.enabledAt !== null;
+    const alreadySynced = settings.sync?.accountEmail === account.email;
+    const remoteOn = input.jobCopy.on;
+    const remoteCvApplyOn = input.jobCopy.cvApplyOn;
+    const isLegacyLocalOn = localOn === true && !alreadySynced && remoteOn === false && remoteCvApplyOn === null;
+
+    if (isLegacyLocalOn) {
+      if (!confirmLocalOn && !followSite) {
+        return {
+          action: 'ask-keep-local-on',
+          changed: false,
+          localOn: true,
+          remoteOn: false,
+          remoteCvApplyOn: null,
+          accountEmail: account.email,
+          settingsUrl,
+          updateCall: null,
+          question: 'Matching your CV to each job is already on on this computer, while the switch on CVBuilderKit is off. Do you want to keep it on and turn the website switch on too, or turn it off here to match the website?',
+          note: 'Do not call update_job_copy_setting yet. Ask the user in plain words. On yes (keep on), run cv job-copy sync --confirm-local-on with the same get_job_copy_setting JSON; on no (turn off), run cv job-copy sync --follow-site with the same JSON. In an unattended run where nobody can answer, leave the local setting as it is and mention this in the report.',
+        };
+      }
+      if (confirmLocalOn) {
+        return {
+          action: 'report',
+          changed: false,
+          localOn: true,
+          remoteOn: false,
+          remoteCvApplyOn: null,
+          accountEmail: account.email,
+          settingsUrl,
+          updateCall: { tool: 'update_job_copy_setting', args: { on: true, cvApplyOn: true } },
+          note: 'Call update_job_copy_setting with updateCall.args, then run cv job-copy sync record with the account and result.',
+        };
+      }
+      config.jobCopy = {
+        enabledAt: null,
+        sources: settings.sources,
+        sync: { accountEmail: account.email, syncedAt: now, remoteOn: false, reportedOn: null, reportedAt: null },
+      };
+      writeDocument(home, 'config', config);
+      return {
+        action: 'report',
+        changed: true,
+        localOn: false,
+        remoteOn: false,
+        remoteCvApplyOn: null,
+        accountEmail: account.email,
+        settingsUrl,
+        updateCall: { tool: 'update_job_copy_setting', args: { cvApplyOn: false } },
+        note: 'Call update_job_copy_setting with updateCall.args, then run cv job-copy sync record with the account and result.',
+      };
+    }
+
+    if (confirmLocalOn) {
+      throw new UserError('--confirm-local-on applies only when local matching is already on before syncing while the website switch is off and unconfirmed.');
+    }
+
+    const changed = remoteOn !== localOn;
+    const nextLocalOn = remoteOn;
+    const nextEnabledAt = nextLocalOn ? (settings.enabledAt ?? now) : null;
+    const prevReportedAt = settings.sync?.accountEmail === account.email ? (settings.sync.reportedAt ?? null) : null;
+    config.jobCopy = {
+      enabledAt: nextEnabledAt,
+      sources: settings.sources,
+      sync: {
+        accountEmail: account.email,
+        syncedAt: now,
+        remoteOn,
+        reportedOn: remoteCvApplyOn,
+        reportedAt: remoteCvApplyOn === nextLocalOn ? (prevReportedAt ?? now) : prevReportedAt,
+      },
+    };
+    writeDocument(home, 'config', config);
+    if (remoteCvApplyOn !== nextLocalOn) {
+      return {
+        action: 'report',
+        changed,
+        localOn: nextLocalOn,
+        remoteOn,
+        remoteCvApplyOn,
+        accountEmail: account.email,
+        settingsUrl,
+        updateCall: { tool: 'update_job_copy_setting', args: { cvApplyOn: nextLocalOn } },
+        note: 'Call update_job_copy_setting with updateCall.args, then run cv job-copy sync record with the account and result.',
+      };
+    }
+    return {
+      action: 'in-sync',
+      changed,
+      localOn: nextLocalOn,
+      remoteOn,
+      remoteCvApplyOn,
+      accountEmail: account.email,
+      settingsUrl,
+      updateCall: null,
+    };
+  });
+}
+
+export function recordJobCopySetting(home, input, { now = new Date().toISOString() } = {}) {
+  if (
+    !isObject(input)
+    || !Object.hasOwn(input, 'account')
+    || !isObject(input.result)
+    || !isValidJobCopyPayload(input.result.jobCopy)
+    || (Object.hasOwn(input.result, 'changed') && input.result.changed !== undefined && typeof input.result.changed !== 'boolean')
+  ) {
+    throw new UserError('cv job-copy sync record needs { account, result } from update_job_copy_setting.');
+  }
+  return withLock(home, () => {
+    assertNoApplyLock(home, now);
+    const appsDoc = readDocument(home, 'applications');
+    const account = assertBoundMatchingAccount(appsDoc, input, 'cv job-copy sync record');
+    const config = readDocument(home, 'config');
+    const settings = jobCopySettings(config);
+    const localOn = settings.enabledAt !== null;
+    const reportedOn = input.result.jobCopy.cvApplyOn;
+    const remoteOn = input.result.jobCopy.on;
+    const prevReportedAt = settings.sync?.accountEmail === account.email ? (settings.sync.reportedAt ?? null) : null;
+    config.jobCopy = {
+      enabledAt: settings.enabledAt,
+      sources: settings.sources,
+      sync: {
+        accountEmail: account.email,
+        syncedAt: now,
+        remoteOn,
+        reportedOn,
+        reportedAt: reportedOn !== null ? now : prevReportedAt,
+      },
+    };
+    writeDocument(home, 'config', config);
+    return {
+      recorded: true,
+      accountEmail: account.email,
+      localOn,
+      remoteOn,
+      reportedOn,
+      changed: input.result.changed === true,
+      ...(reportedOn !== null && reportedOn !== localOn ? { mismatch: true } : {}),
+    };
+  });
 }

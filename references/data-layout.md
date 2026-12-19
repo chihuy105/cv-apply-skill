@@ -66,9 +66,10 @@ A change that breaks a format raises the version and ships a migration.
   - `upload`: `null` (default; jobs stay strictly local) or `{ "decision": "granted" | "declined", "decidedAt": "<time>" }`, written by `inbox upload on --accept-upload` or `inbox upload off`.
   - `remoteSend`: `null` (default; approved auto-fillable jobs wait for `send` at the computer) or `{ "enabledAt": "<time>", "riskAcceptedAt": "<time>" }`, written by `inbox remote-send on --accept-risk` and cleared by `inbox remote-send off`.
   - `toolsMissingNoticedAt`: `null` or the UTC timestamp when `inbox tools-missing` first notified the user that the connector does not yet expose the job inbox tools.
-- `jobCopy`: optional block for per-job CV description matching (`{ "enabledAt": string|null, "sources": { "<profileCvId>": { "cvId", "title", "confirmedAt" } } }`).
-  `enabledAt` is `null` by default and toggled by `cv job-copy on` and `cv job-copy off`.
+- `jobCopy`: optional block for per-job CV description matching (`{ "enabledAt": string|null, "sources": { "<profileCvId>": { "cvId", "title", "confirmedAt" } }, "sync"?: { "accountEmail", "syncedAt", "remoteOn", "reportedOn", "reportedAt" } }`).
+  `enabledAt` is `null` by default and toggled by `cv job-copy on` and `cv job-copy off`, and synced from CVBuilderKit by `cv job-copy sync`.
   `sources` remembers which CVBuilderKit CV a PDF-only search profile copies, set by `cv job-copy source`.
+  `sync` (optional) records the last CVBuilderKit switch sync and reported local state (`accountEmail`, `syncedAt`, `remoteOn`, `reportedOn`, `reportedAt`), written by `cv job-copy sync` and `cv job-copy sync record`.
 - `applicant`: null until `applicant set --confirmed` saves `{ firstName, lastName, email, phone, location, currentCompany, links, cvId, confirmedAt }`; `phone`, `location` and `currentCompany` may be null, and `links` holds at most 10 `{ label, url }` entries with https links. Every apply plan copies its contact fields from it, and `pdf generate` checks its name on the PDF.
 
 ## profiles.json

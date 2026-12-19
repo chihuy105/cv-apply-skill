@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { bindApplicationsAccount, buildMcpPayload, recordApplication } from '../scripts/lib/applications.mjs';
+import { bindApplicationsAccount, buildMcpPayload, recordApplication, switchApplicationsAccount } from '../scripts/lib/applications.mjs';
 import { beginSubmit, completeSubmit, issueToken, prepareApply } from '../scripts/lib/apply.mjs';
 import { shortlistAutopilot } from '../scripts/lib/autopilot.mjs';
 import { buildCvDecisionRecord, decideCvForJob } from '../scripts/lib/cv-match.mjs';
@@ -18,15 +18,18 @@ import {
   JOB_COPY_TAG,
   disableJobCopy,
   enableJobCopy,
+  jobCopyStatus,
 } from '../scripts/lib/job-copy.mjs';
 import {
   checkJobCopy,
   listJobCopies,
   planJobCopy,
   recordJobCopy,
+  recordJobCopySetting,
   redoJobCopy,
   setJobCopySource,
   skipJobCopy,
+  syncJobCopySetting,
 } from '../scripts/lib/job-copy-flow.mjs';
 import { addLocalCv } from '../scripts/lib/local-cv.mjs';
 import { generatePdf } from '../scripts/lib/pdf.mjs';
@@ -1281,4 +1284,303 @@ test('17. hidden characters are stripped from plan, draft/server comparisons, an
   }, { now: NOW });
   assert.equal(recorded.recorded, true);
   assert.equal(recorded.copy.title, plan.title);
+});
+
+test('18. older website compatibility preserves sources, emits updateCall, and keeps prepareApply/planJobCopy identical', (t) => {
+  const { home, jobId } = setupReadyHome(t);
+  updateDocument(home, 'config', (config) => {
+    config.jobCopy = {
+      enabledAt: null,
+      sources: { 'local-1234': { cvId: 'cv-backend-1', title: 'Backend CV', confirmedAt: NOW } },
+    };
+  });
+
+  const enabled = updateDocument(home, 'config', (config) => enableJobCopy(config, NOW));
+  assert.equal(enabled.on, true);
+  assert.deepEqual(enabled.updateCall, { tool: 'update_job_copy_setting', args: { on: true, cvApplyOn: true } });
+
+  const cfgAfterOn = readDocument(home, 'config');
+  assert.equal(cfgAfterOn.jobCopy.sources['local-1234'].cvId, 'cv-backend-1');
+  assert.equal(cfgAfterOn.jobCopy.sync, undefined);
+  assert.equal(jobCopyStatus(cfgAfterOn).siteSync, null);
+
+  const plan = planJobCopy(home, jobId, makeListCvs(), { now: NOW, timeZone: TZ });
+  assert.equal(plan.action, 'create');
+
+  const disabled = updateDocument(home, 'config', (config) => disableJobCopy(config));
+  assert.equal(disabled.on, false);
+  assert.equal(disabled.wasOn, true);
+  assert.deepEqual(disabled.updateCall, { tool: 'update_job_copy_setting', args: { on: false, cvApplyOn: false } });
+
+  const cfgAfterOff = readDocument(home, 'config');
+  assert.equal(cfgAfterOff.jobCopy.enabledAt, null);
+  assert.equal(cfgAfterOff.jobCopy.sources['local-1234'].cvId, 'cv-backend-1');
+  assert.equal(cfgAfterOff.jobCopy.sync, undefined);
+
+  const prep = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(prep.ready, true);
+  assert.equal(prep.profile.jobCopy, undefined);
+});
+
+test('19. newer website switch sync happy paths update local state, preserve existing copies, and leave jobs/apps untouched', (t) => {
+  const { home, jobId } = setupReadyHome(t);
+  const appsBefore = readDocument(home, 'applications');
+  const pendingBefore = readDocument(home, 'pending');
+  const inboxPath = join(home, 'inbox.json');
+  const inboxBefore = existsSync(inboxPath) ? readFileSync(inboxPath, 'utf8') : null;
+
+  const first = syncJobCopySetting(home, {
+    account: { email: ACCOUNT_EMAIL },
+    jobCopy: { on: true, cvApplyOn: null },
+    settingsUrl: 'https://cvbuilderkit.com/settings',
+  }, { now: NOW });
+  assert.equal(first.action, 'report');
+  assert.equal(first.changed, true);
+  assert.equal(first.localOn, true);
+  assert.equal(first.remoteOn, true);
+  assert.equal(first.remoteCvApplyOn, null);
+  assert.equal(first.settingsUrl, 'https://cvbuilderkit.com/settings');
+  assert.deepEqual(first.updateCall, { tool: 'update_job_copy_setting', args: { cvApplyOn: true } });
+  assert.equal(Object.hasOwn(first.updateCall.args, 'on'), false);
+
+  assert.deepEqual(readDocument(home, 'applications'), appsBefore);
+  assert.deepEqual(readDocument(home, 'pending'), pendingBefore);
+  assert.equal(existsSync(inboxPath) ? readFileSync(inboxPath, 'utf8') : null, inboxBefore);
+
+  const recorded = recordJobCopySetting(home, {
+    account: { email: ACCOUNT_EMAIL },
+    result: { jobCopy: { on: true, cvApplyOn: true }, changed: true },
+  }, { now: NOW });
+  assert.equal(recorded.recorded, true);
+  assert.equal(recorded.localOn, true);
+  assert.equal(recorded.reportedOn, true);
+
+  const statusAfter = JSON.parse(runCli(home, ['status']).stdout);
+  assert.equal(statusAfter.jobCopy.on, true);
+  assert.deepEqual(statusAfter.jobCopy.siteSync, {
+    accountEmail: ACCOUNT_EMAIL,
+    syncedAt: NOW,
+    remoteOn: true,
+    reportedOn: true,
+    reportedAt: NOW,
+  });
+
+  const second = syncJobCopySetting(home, {
+    account: { email: ACCOUNT_EMAIL },
+    jobCopy: { on: true, cvApplyOn: true },
+  }, { now: LATER });
+  assert.equal(second.action, 'in-sync');
+  assert.equal(second.changed, false);
+  assert.equal(second.localOn, true);
+  assert.equal(second.updateCall, null);
+
+  createAndRecordCopy(home, jobId, 'cv-copy-keep');
+  const jobCopyBeforeOff = readDocument(home, 'jobs').jobs[jobId].jobCopy;
+
+  const turnedOff = syncJobCopySetting(home, {
+    account: { email: ACCOUNT_EMAIL },
+    jobCopy: { on: false, cvApplyOn: true },
+  }, { now: LATER });
+  assert.equal(turnedOff.action, 'report');
+  assert.equal(turnedOff.changed, true);
+  assert.equal(turnedOff.localOn, false);
+  assert.deepEqual(turnedOff.updateCall, { tool: 'update_job_copy_setting', args: { cvApplyOn: false } });
+  assert.deepEqual(readDocument(home, 'jobs').jobs[jobId].jobCopy, jobCopyBeforeOff);
+  assert.equal(readDocument(home, 'config').jobCopy.enabledAt, null);
+
+  const agrees = syncJobCopySetting(home, {
+    account: { email: ACCOUNT_EMAIL },
+    jobCopy: { on: true, cvApplyOn: null },
+  }, { now: LATER });
+  assert.equal(agrees.action, 'report');
+  assert.equal(agrees.changed, true);
+
+  const localAlreadyOn = syncJobCopySetting(home, {
+    account: { email: ACCOUNT_EMAIL },
+    jobCopy: { on: true, cvApplyOn: null },
+  }, { now: LATER });
+  assert.equal(localAlreadyOn.action, 'report');
+  assert.equal(localAlreadyOn.changed, false);
+  assert.deepEqual(localAlreadyOn.updateCall, { tool: 'update_job_copy_setting', args: { cvApplyOn: true } });
+});
+
+test('20. legacy local-on protection asks before changing and refuses confirmLocalOn after deliberate off', (t) => {
+  const { home } = setupReadyHome(t);
+  updateDocument(home, 'config', (config) => enableJobCopy(config, NOW));
+
+  const prompt = syncJobCopySetting(home, {
+    account: { email: ACCOUNT_EMAIL },
+    jobCopy: { on: false, cvApplyOn: null },
+  }, { now: NOW });
+  assert.equal(prompt.action, 'ask-keep-local-on');
+  assert.equal(prompt.updateCall, null);
+  assert.equal(prompt.localOn, true);
+  assert.equal(readDocument(home, 'config').jobCopy.enabledAt, NOW);
+  assert.equal(readDocument(home, 'config').jobCopy.sync, undefined);
+
+  const confirmed = syncJobCopySetting(home, {
+    account: { email: ACCOUNT_EMAIL },
+    jobCopy: { on: false, cvApplyOn: null },
+  }, { confirmLocalOn: true, now: LATER });
+  assert.equal(confirmed.action, 'report');
+  assert.equal(confirmed.localOn, true);
+  assert.deepEqual(confirmed.updateCall, { tool: 'update_job_copy_setting', args: { on: true, cvApplyOn: true } });
+
+  const rec = recordJobCopySetting(home, {
+    account: { email: ACCOUNT_EMAIL },
+    result: { jobCopy: { on: true, cvApplyOn: true }, changed: true },
+  }, { now: LATER });
+  assert.equal(rec.recorded, true);
+
+  assert.throws(
+    () => syncJobCopySetting(home, {
+      account: { email: ACCOUNT_EMAIL },
+      jobCopy: { on: false, cvApplyOn: true },
+    }, { confirmLocalOn: true, now: LATER }),
+    (err) => err instanceof UserError && err.message.includes('--confirm-local-on'),
+  );
+
+  const followHome = setupReadyHome(t).home;
+  updateDocument(followHome, 'config', (config) => enableJobCopy(config, NOW));
+  const followed = syncJobCopySetting(followHome, {
+    account: { email: ACCOUNT_EMAIL },
+    jobCopy: { on: false, cvApplyOn: null },
+  }, { followSite: true, now: LATER });
+  assert.equal(followed.action, 'report');
+  assert.equal(followed.changed, true);
+  assert.equal(followed.localOn, false);
+  assert.deepEqual(followed.updateCall, { tool: 'update_job_copy_setting', args: { cvApplyOn: false } });
+  assert.equal(readDocument(followHome, 'config').jobCopy.enabledAt, null);
+});
+
+test('21. account email security, account switching, and apply-lock guards block sync and record', (t) => {
+  const unboundHome = makeHome(t);
+  const unboundCfgBefore = readDocument(unboundHome, 'config');
+  assert.throws(
+    () => syncJobCopySetting(unboundHome, { account: { email: ACCOUNT_EMAIL }, jobCopy: { on: true, cvApplyOn: null } }, { now: NOW }),
+    (err) => err instanceof UserError && err.message.includes('not bound'),
+  );
+  assert.throws(
+    () => recordJobCopySetting(unboundHome, { account: { email: ACCOUNT_EMAIL }, result: { jobCopy: { on: true, cvApplyOn: true } } }, { now: NOW }),
+    (err) => err instanceof UserError && err.message.includes('not bound'),
+  );
+  assert.deepEqual(readDocument(unboundHome, 'config'), unboundCfgBefore);
+
+  const { home, jobId } = setupReadyHome(t);
+  const cfgBefore = readDocument(home, 'config');
+  assert.throws(
+    () => syncJobCopySetting(home, { account: { email: 'other@example.com' }, jobCopy: { on: true, cvApplyOn: null } }, { now: NOW }),
+    (err) => err instanceof UserError && err.message.includes('other@example.com'),
+  );
+  assert.throws(
+    () => syncJobCopySetting(home, {
+      account: { email: ACCOUNT_EMAIL },
+      jobCopy: { on: true, cvApplyOn: null },
+      listCvs: { account: { email: 'other@example.com' } },
+    }, { now: NOW }),
+    (err) => err instanceof UserError && err.message.includes('other@example.com'),
+  );
+  assert.throws(
+    () => recordJobCopySetting(home, { account: { email: 'other@example.com' }, result: { jobCopy: { on: true, cvApplyOn: true } } }, { now: NOW }),
+    (err) => err instanceof UserError && err.message.includes('other@example.com'),
+  );
+  assert.deepEqual(readDocument(home, 'config'), cfgBefore);
+
+  updateDocument(home, 'config', (config) => enableJobCopy(config, NOW));
+  syncJobCopySetting(home, { account: { email: ACCOUNT_EMAIL }, jobCopy: { on: true, cvApplyOn: true } }, { now: NOW });
+  switchApplicationsAccount(home, {
+    account: { email: 'second@example.com' },
+    from: ACCOUNT_EMAIL,
+    to: 'second@example.com',
+  }, { confirmed: true, now: LATER });
+
+  const switchedPrompt = syncJobCopySetting(home, {
+    account: { email: 'second@example.com' },
+    jobCopy: { on: false, cvApplyOn: null },
+  }, { now: LATER });
+  assert.equal(switchedPrompt.action, 'ask-keep-local-on');
+  assert.equal(readDocument(home, 'config').jobCopy.enabledAt, NOW);
+
+  withLock(home, () => acquireApplyLock(home, jobId, NOW));
+  assert.throws(
+    () => syncJobCopySetting(home, { account: { email: 'second@example.com' }, jobCopy: { on: true, cvApplyOn: true } }, { now: NOW }),
+    (err) => err instanceof UserError && err.message.includes(jobId),
+  );
+  assert.throws(
+    () => recordJobCopySetting(home, { account: { email: 'second@example.com' }, result: { jobCopy: { on: true, cvApplyOn: true } } }, { now: NOW }),
+    (err) => err instanceof UserError && err.message.includes(jobId),
+  );
+});
+
+test('22. failed remote update_job_copy_setting leaves local state intact and never falsely records reportedOn', (t) => {
+  const { home } = setupReadyHome(t);
+  const onRes = updateDocument(home, 'config', (config) => enableJobCopy(config, NOW));
+  assert.equal(onRes.on, true);
+  assert.deepEqual(onRes.updateCall, { tool: 'update_job_copy_setting', args: { on: true, cvApplyOn: true } });
+
+  const cfg = readDocument(home, 'config');
+  assert.equal(cfg.jobCopy.enabledAt, NOW);
+  assert.equal(jobCopyStatus(cfg).siteSync, null);
+
+  syncJobCopySetting(home, { account: { email: ACCOUNT_EMAIL }, jobCopy: { on: true, cvApplyOn: null } }, { now: LATER });
+  const cfgAfterSync = readDocument(home, 'config');
+  assert.equal(cfgAfterSync.jobCopy.sync.reportedOn, null);
+  assert.equal(cfgAfterSync.jobCopy.sync.reportedAt, null);
+});
+
+test('23. CLI cv job-copy sync subcommands, flag validation, and static invariants work end to end', (t) => {
+  for (const path of ['../scripts/lib/job-copy.mjs', '../scripts/lib/job-copy-flow.mjs']) {
+    const src = readFileSync(new URL(path, import.meta.url), 'utf8');
+    assert.equal(src.includes('child_process'), false);
+    assert.equal(src.includes('fetch('), false);
+  }
+
+  const { home } = setupReadyHome(t);
+  const badFlag = runCli(home, ['cv', 'job-copy', 'on', '--confirm-local-on']);
+  assert.equal(badFlag.status, 2);
+  assert.match(badFlag.stderr, /--confirm-local-on/);
+
+  const bothFlags = runCli(home, ['cv', 'job-copy', 'sync', '--confirm-local-on', '--follow-site'], JSON.stringify({
+    account: { email: ACCOUNT_EMAIL },
+    jobCopy: { on: false, cvApplyOn: null },
+  }));
+  assert.equal(bothFlags.status, 2);
+
+  const onRes = runCli(home, ['cv', 'job-copy', 'on']);
+  assert.equal(onRes.status, 0, onRes.stderr);
+  assert.deepEqual(JSON.parse(onRes.stdout).updateCall, { tool: 'update_job_copy_setting', args: { on: true, cvApplyOn: true } });
+
+  const askRes = runCli(home, ['cv', 'job-copy', 'sync'], JSON.stringify({
+    account: { email: ACCOUNT_EMAIL },
+    jobCopy: { on: false, cvApplyOn: null },
+  }));
+  assert.equal(askRes.status, 0, askRes.stderr);
+  assert.equal(JSON.parse(askRes.stdout).action, 'ask-keep-local-on');
+
+  const confirmRes = runCli(home, ['cv', 'job-copy', 'sync', '--confirm-local-on'], JSON.stringify({
+    account: { email: ACCOUNT_EMAIL },
+    jobCopy: { on: false, cvApplyOn: null },
+  }));
+  assert.equal(confirmRes.status, 0, confirmRes.stderr);
+  const confirmBody = JSON.parse(confirmRes.stdout);
+  assert.equal(confirmBody.action, 'report');
+  assert.deepEqual(confirmBody.updateCall, { tool: 'update_job_copy_setting', args: { on: true, cvApplyOn: true } });
+
+  const recordRes = runCli(home, ['cv', 'job-copy', 'sync', 'record'], JSON.stringify({
+    account: { email: ACCOUNT_EMAIL },
+    result: { jobCopy: { on: true, cvApplyOn: true }, changed: true },
+  }));
+  assert.equal(recordRes.status, 0, recordRes.stderr);
+  assert.equal(JSON.parse(recordRes.stdout).reportedOn, true);
+
+  const followHome = setupReadyHome(t).home;
+  runCli(followHome, ['cv', 'job-copy', 'on']);
+  const followRes = runCli(followHome, ['cv', 'job-copy', 'sync', '--follow-site'], JSON.stringify({
+    account: { email: ACCOUNT_EMAIL },
+    jobCopy: { on: false, cvApplyOn: null },
+  }));
+  assert.equal(followRes.status, 0, followRes.stderr);
+  const followBody = JSON.parse(followRes.stdout);
+  assert.equal(followBody.localOn, false);
+  assert.deepEqual(followBody.updateCall, { tool: 'update_job_copy_setting', args: { cvApplyOn: false } });
 });

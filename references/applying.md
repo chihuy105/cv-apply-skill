@@ -24,6 +24,8 @@ Steps 1–7 below apply to automated form filling (`apply fill` and `apply send`
 
 ## Prepare
 
+Once at the start of a job run (after the live account check confirms `status: "match"`), sync the CV matching switch once per `references/cv-variants.md`, "Sync with the CVBuilderKit switch" (skipping silently if the older website lacks those tools; never polling between jobs).
+
 1. Answer the job's application questions first (`references/applications.md`, section "Answer application questions"); when a job has more than one verified route, pass `--route <id|source>` to `apply questions` if you want a route other than the default.
 2. When `status` shows `jobCopy.on` is `true`, follow `references/cv-variants.md`, section "Copy for one job", for this job first, unless the plan is only to read a LinkedIn Easy Apply form that is still unread (`form.progress` is `"unread"`).
 3. Run `<cv-apply> apply prepare <jobId>` (pass `--route <id|source>` when picking a specific verified route on a mixed-route job, and `--allow-same-company` only if the user confirmed applying to the same company within 30 days).
@@ -188,6 +190,7 @@ Do this with the user before they leave:
 
 1. Call `list_cvs` fresh and verify the bound account with `<cv-apply> apply account` (`references/applications.md`, "Live account check"), so sent applications record and sync to the right account.
    If `status` is `unbound` or `mismatch`, or `unsynced.heldCount > 0` (`unsynced.unowned` or `unsynced.mismatched`), resolve that with one plain grouped question (and re-run `apply account` afterwards, checking `unsynced.heldCount` even when `status` is `match`) before starting an unattended run.
+   Once `status` is `match` (before the loop, never polling inside the loop), sync the CV matching switch once per `references/cv-variants.md`, "Sync with the CVBuilderKit switch" (skipping silently if the older website lacks those tools).
 2. Check `<cv-apply> apply ready` to see each shortlisted job's selected `source` and `route` (`route.id`); pass `--route <route.id>` to `apply questions`, `apply prepare`, `question list --job`, and `question answer` whenever `route.id` differs from `jobId` or another route would be chosen by default (such as an EU Greenhouse job whose unattended route is a LinkedIn Easy Apply alternate, or a Lever alternate behind a Greenhouse primary).
    For every shortlisted job whose selected route is Greenhouse or Lever, run `<cv-apply> apply questions <jobId>` (with `--route <route.id>` when needed) and answer every open question with the user (`references/applications.md`, "Answer application questions").
    For every shortlisted job whose selected route is LinkedIn Easy Apply, run `<cv-apply> apply prepare <jobId>` (with `--route <route.id>` when needed) and `<cv-apply> apply fill <jobId>` with the user so cv-apply reads its Easy Apply form.
@@ -321,9 +324,10 @@ Use this flow for ITviec, TopDev, TopCV, VietnamWorks, Grab/Shopee/company porta
 
 ### Step 2: Prepare & open
 
-1. When `status` shows `jobCopy.on` is `true` and the user did not choose to continue past a firm limit (`--allow-firm-limits`), follow `references/cv-variants.md`, section "Copy for one job", for this job first.
-2. Run `<cv-apply> apply handoff <jobId> --open --reveal` (pass `--allow-same-company` only after the user confirmed applying to the same company again within 30 days, `--allow-firm-limits` only after showing the user each failing or unknown firm limit and the user explicitly choosing to continue as hard rule 12 says, and `--route <id|source>` when picking a specific route).
-3. If `ready` is `false`, explain each failing gate's `reason` in plain words and fix it before continuing (or if only `firm-limits` / `worktype` mismatch blocked without `workTypeConflict`, ask whether the user wants to continue with `--allow-firm-limits`); nothing was staged, opened, or recorded. An unclear place, level or work-right statement stays `ready: true` and puts a warning in `warnings` to check with the user before submitting.
+1. Once at the start of a handoff run (after the live account check confirms `status: "match"`), sync the CV matching switch once per `references/cv-variants.md`, "Sync with the CVBuilderKit switch" (skipping silently if the older website lacks those tools; never polling between jobs).
+2. When `status` shows `jobCopy.on` is `true` and the user did not choose to continue past a firm limit (`--allow-firm-limits`), follow `references/cv-variants.md`, section "Copy for one job", for this job first.
+3. Run `<cv-apply> apply handoff <jobId> --open --reveal` (pass `--allow-same-company` only after the user confirmed applying to the same company again within 30 days, `--allow-firm-limits` only after showing the user each failing or unknown firm limit and the user explicitly choosing to continue as hard rule 12 says, and `--route <id|source>` when picking a specific route).
+4. If `ready` is `false`, explain each failing gate's `reason` in plain words and fix it before continuing (or if only `firm-limits` / `worktype` mismatch blocked without `workTypeConflict`, ask whether the user wants to continue with `--allow-firm-limits`); nothing was staged, opened, or recorded. An unclear place, level or work-right statement stays `ready: true` and puts a warning in `warnings` to check with the user before submitting.
 
 ### Step 3: Ground the cover note & present one Apply Pack
 
