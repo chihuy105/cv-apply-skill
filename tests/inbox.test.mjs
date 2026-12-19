@@ -33,8 +33,24 @@ import {
   verifyInboxApproval,
 } from '../scripts/lib/inbox.mjs';
 import { CASE_NETWORK } from '../scripts/lib/linkedin-guard.mjs';
+import {
+  FLAGGED_COPY_WARNING,
+  JOB_COPY_DRIFT_REASONS,
+  JOB_COPY_TAG,
+  disableJobCopy,
+  enableJobCopy,
+} from '../scripts/lib/job-copy.mjs';
+import {
+  checkJobCopy,
+  planJobCopy,
+  recordJobCopy,
+  redoJobCopy,
+  setJobCopySource,
+  skipJobCopy,
+} from '../scripts/lib/job-copy-flow.mjs';
 import { recordSync, syncAnswers } from '../scripts/lib/answer-sync.mjs';
 import { addLocalCv } from '../scripts/lib/local-cv.mjs';
+import { generatePdf } from '../scripts/lib/pdf.mjs';
 import { answerQuestion, questionIdFor, saveForm, setStandardAnswer } from '../scripts/lib/questions.mjs';
 import {
   INBOX_REMOTE_SEND_NOTICE,
@@ -44,6 +60,7 @@ import {
   disableInboxRemoteSend,
   enableApply,
   enableInboxRemoteSend,
+  enableUnattended,
   inboxSettings,
   setApplicant,
   setInboxUploadConsent,
@@ -88,12 +105,63 @@ class FakeInboxConnector {
         title: c.title,
         version: c.version,
         updatedAt: c.updatedAt,
+        parseStatus: c.parseStatus ?? 'ready',
+        templateId: c.templateId ?? 'tpl-classic',
+        tags: [...(c.tags ?? ['backend', 'python', 'postgresql', 'aws'])],
+        ...(c.basedOn ? { basedOn: c.basedOn } : {}),
       })),
     };
   }
 
-  putCv({ id, title = 'CV', version = 1, updatedAt = NOW, deleted = false, hasData = true }) {
-    this.cvs.set(id, { id, title, version, updatedAt, deleted, hasData });
+  putCv({
+    id,
+    title = 'CV',
+    version = 1,
+    updatedAt = NOW,
+    deleted = false,
+    hasData = true,
+    parseStatus = 'ready',
+    templateId = 'tpl-classic',
+    tags = ['backend', 'python', 'postgresql', 'aws'],
+    basedOn = null,
+  }) {
+    this.cvs.set(id, { id, title, version, updatedAt, deleted, hasData, parseStatus, templateId, tags, basedOn });
+  }
+
+  #invalidateCvEntries(cvId, lostReason) {
+    for (const rec of this.inboxJobs.values()) {
+      if (rec.cvId === cvId && (rec.inboxState === 'prepared' || rec.inboxState === 'approved')) {
+        const wasApproved = rec.inboxState === 'approved';
+        this.seq += 1;
+        rec.inboxState = 'found';
+        rec.inboxRevision = `rev-${this.seq}`;
+        rec.cvId = null;
+        rec.cvVersion = null;
+        rec.selectedAnswerIds = [];
+        rec.cvTitle = null;
+        rec.sourceCvTitle = null;
+        if (wasApproved) rec.approvalLostReason = lostReason;
+      }
+    }
+  }
+
+  editCv(id, { title, version, updatedAt } = {}) {
+    const existing = this.cvs.get(id);
+    if (!existing) throw new Error(`missing cv ${id}`);
+    this.cvs.set(id, {
+      ...existing,
+      ...(title !== undefined ? { title } : {}),
+      version: version ?? existing.version + 1,
+      updatedAt: updatedAt ?? existing.updatedAt,
+    });
+    this.#invalidateCvEntries(id, 'cv_changed');
+  }
+
+  deleteCv(id) {
+    const existing = this.cvs.get(id);
+    if (!existing) throw new Error(`missing cv ${id}`);
+    this.cvs.set(id, { ...existing, deleted: true });
+    this.#invalidateCvEntries(id, 'cv_deleted');
   }
 
   putAnswer(ans) {
@@ -139,6 +207,7 @@ class FakeInboxConnector {
     }
     const cv = args.cvId ? this.cvs.get(args.cvId) : null;
     const isPrepared = Boolean(args.cvId && cv && !cv.deleted && args.jobUrl && args.description && args.fitSummary);
+    const srcCv = isPrepared && cv?.basedOn?.cvId ? this.cvs.get(cv.basedOn.cvId) : null;
     this.seq += 1;
     const id = existing ? existing.id : `app-inbox-${this.seq}`;
     const record = {
@@ -156,10 +225,13 @@ class FakeInboxConnector {
       missingRequirements: args.missingRequirements ?? [],
       cvId: isPrepared ? cv.id : null,
       cvVersion: isPrepared ? cv.version : null,
+      cvTitle: isPrepared ? cv.title : null,
+      sourceCvTitle: isPrepared && srcCv && !srcCv.deleted ? srcCv.title : null,
       selectedAnswerIds: isPrepared && Array.isArray(args.answerIds) ? [...args.answerIds] : [],
       inboxState: isPrepared ? 'prepared' : 'found',
       inboxRevision: `rev-${this.seq}`,
       rejectionReason: null,
+      approvalLostReason: null,
       activeAttemptId: null,
     };
     this.inboxJobs.set(id, record);
@@ -172,6 +244,7 @@ class FakeInboxConnector {
     if (!rec) throw new Error(`missing inbox job ${id}`);
     this.seq += 1;
     rec.inboxState = 'approved';
+    rec.approvalLostReason = null;
     rec.inboxRevision = `rev-${this.seq}`;
     return structuredClone(rec);
   }
@@ -316,7 +389,141 @@ function readyGreenhouseFixture() {
   return JSON.stringify(parsed);
 }
 
-function setupGreenhouseHome(t, { overlapPercent = 75, cvId = 'cv-backend-1', remoteAnswers = true } = {}) {
+function sha256(buf) {
+  return createHash('sha256').update(buf).digest('hex');
+}
+
+function writeAutoPdf(home, cvId, updatedAt = NOW, buf = CLEAN_PDF) {
+  mkdirSync(join(home, 'pdfs/auto'), { recursive: true, mode: 0o700 });
+  writeFileSync(join(home, `pdfs/auto/${cvId}.pdf`), buf, { mode: 0o600 });
+  writeFileSync(
+    join(home, `pdfs/auto/${cvId}.json`),
+    `${JSON.stringify({ cvId, cvUpdatedAt: updatedAt, generatedAt: NOW, sha256: sha256(buf), bytes: buf.length, pages: 1 }, null, 2)}\n`,
+    { mode: 0o600 },
+  );
+}
+
+function makeSourceCv({ id = 'cv-backend-1', title = 'Backend CV', updatedAt = NOW } = {}) {
+  return {
+    id,
+    title,
+    parseStatus: 'ready',
+    templateId: 'tpl-classic',
+    updatedAt,
+    data: {
+      header: {
+        name: 'Jane Doe',
+        headline: 'Backend Engineer',
+        contacts: [{ id: 'c1', icon: 'mail', label: ACCOUNT_EMAIL }],
+      },
+      sections: [
+        {
+          id: 's-sum',
+          type: 'summary',
+          title: 'Summary',
+          items: [{ id: 'sum-1', kind: 'text', text: 'Backend engineer with six years building Python services.' }],
+        },
+        {
+          id: 's-exp',
+          type: 'experience',
+          title: 'Experience',
+          items: [
+            {
+              id: 'exp-1',
+              kind: 'entry',
+              title: 'Senior Backend Engineer',
+              subtitle: 'Acme',
+              bullets: ['Built Python APIs with Redis caching and reduced latency.'],
+            },
+          ],
+        },
+        {
+          id: 's-skills',
+          type: 'skills',
+          title: 'Skills',
+          items: [
+            { id: 'sk-1', label: 'Python' },
+            { id: 'sk-2', label: 'PostgreSQL' },
+          ],
+        },
+        {
+          id: 's-matrix',
+          type: 'skillMatrix',
+          title: 'Platforms',
+          items: [{ id: 'mx-1', label: 'Cloud & CI', value: 'Docker, AWS • CI/CD' }],
+        },
+        {
+          id: 's-groups',
+          type: 'skillGroups',
+          title: 'Tools',
+          items: [
+            {
+              id: 'gr-1',
+              label: 'Data & APIs',
+              entries: [{ id: 'e-1', name: 'REST API / SQL', description: 'Linux' }],
+            },
+          ],
+        },
+      ],
+    },
+  };
+}
+
+function makeAndRecordInboxCopy(
+  home,
+  connector,
+  jobId,
+  copyCvId,
+  { verdict = 'passed', note = 'Looks accurate.', writePdf = true, updatedAt = NOW } = {},
+) {
+  const plan = planJobCopy(home, jobId, connector.listCvs(), { now: NOW, timeZone: TZ });
+  assert.ok(plan.action === 'create' || plan.action === 'reuse', `unexpected plan action: ${plan.action}`);
+  const source = makeSourceCv({ id: plan.source.cvId, title: plan.source.title, updatedAt });
+  const draft = {
+    sourceCvId: plan.source.cvId,
+    templateId: plan.source.templateId,
+    targetCategory: plan.targetCategory,
+    title: plan.title,
+    tags: plan.tags,
+    headline: 'Backend Engineer',
+    summary: 'Backend engineer with six years building Python and Redis services.',
+    skillSections: [
+      {
+        type: 'skills',
+        title: 'Core Skills',
+        items: [{ label: 'Python' }, { label: 'Redis' }, { label: 'PostgreSQL' }],
+      },
+      {
+        type: 'skillMatrix',
+        title: 'Cloud & CI',
+        items: [{ label: 'Platforms', value: 'Docker • CI/CD | AWS' }],
+      },
+    ],
+  };
+  const check = checkJobCopy(home, jobId, { source, draft, review: { verdict, note } }, { now: NOW });
+  assert.equal(check.ok, true);
+  connector.putCv({
+    id: copyCvId,
+    title: plan.title,
+    version: 1,
+    updatedAt,
+    templateId: plan.source.templateId,
+    tags: plan.tags,
+    basedOn: { cvId: plan.source.cvId },
+  });
+  const recorded = recordJobCopy(home, jobId, {
+    cvId: copyCvId,
+    title: plan.title,
+    protectedFieldsMatch: true,
+    basedOn: { cvId: plan.source.cvId },
+    data: { sections: draft.skillSections },
+  }, { now: NOW });
+  assert.equal(recorded.recorded, true);
+  if (writePdf) writeAutoPdf(home, copyCvId, updatedAt);
+  return { plan, draft, check, recorded };
+}
+
+function setupGreenhouseHome(t, { overlapPercent = 75, cvId = 'cv-backend-1', remoteAnswers = true, autoPdf = false } = {}) {
   const home = makeHome(t);
   const jobId = 'greenhouse:4012345';
   const profileId = 'backend';
@@ -343,8 +550,13 @@ function setupGreenhouseHome(t, { overlapPercent = 75, cvId = 'cv-backend-1', re
       },
       NOW,
     );
-    writeFileSync(join(home, `pdfs/${profileId}.pdf`), CLEAN_PDF, { mode: 0o600 });
-    profile.pdf = { autoGenerate: false, ownPdf: `pdfs/${profileId}.pdf` };
+    if (autoPdf) {
+      useAutoPdf(doc, profileId);
+      writeAutoPdf(home, cvId, NOW);
+    } else {
+      writeFileSync(join(home, `pdfs/${profileId}.pdf`), CLEAN_PDF, { mode: 0o600 });
+      profile.pdf = { autoGenerate: false, ownPdf: `pdfs/${profileId}.pdf` };
+    }
   });
 
   updateDocument(home, 'config', (config) => {
@@ -2396,4 +2608,562 @@ test('sendApply omits inboxAction when inboxClaim does not belong to the job, wh
       },
     );
   }
+});
+
+test('per-job copy inbox a: missing-job-copy, prepared copy with titles, needsPdf with jobId, verify, prepareApply and sendApply record copy with basedOn', async (t) => {
+  const { home, jobId, form, connector } = setupGreenhouseHome(t, { autoPdf: true });
+  updateDocument(home, 'config', (c) => enableJobCopy(c, NOW));
+
+  const missingPlan = planInboxPush(home, { account: { ...LIVE_ACCOUNT, cvs: connector.listCvs().cvs }, jobIds: [jobId], prepare: true, now: NOW });
+  assert.equal(missingPlan.calls.length, 1);
+  assert.equal(missingPlan.calls[0].targetState, 'found');
+  assert.deepEqual(missingPlan.calls[0].prepareBlockers, ['missing-job-copy']);
+  assert.equal(missingPlan.calls[0].needsJobCopy.jobId, jobId);
+
+  const copyCvId = 'cv-copy-inbox-a';
+  const { plan: copyPlan } = makeAndRecordInboxCopy(home, connector, jobId, copyCvId, { writePdf: false });
+
+  const preparedPlan = planInboxPush(home, { account: { ...LIVE_ACCOUNT, cvs: connector.listCvs().cvs }, jobIds: [jobId], prepare: true, now: NOW });
+  assert.equal(preparedPlan.calls.length, 1);
+  assert.equal(preparedPlan.calls[0].targetState, 'prepared');
+  assert.equal(preparedPlan.calls[0].args.cvId, copyCvId);
+  assert.equal(preparedPlan.calls[0].pdfWarning.jobId, jobId);
+  assert.equal(preparedPlan.calls[0].pdfWarning.cvId, copyCvId);
+
+  const pushed = connector.saveInboxJob(preparedPlan.calls[0].args);
+  assert.equal(pushed.job.cvTitle, copyPlan.title);
+  assert.equal(pushed.job.sourceCvTitle, 'Backend CV');
+  recordInboxPush(home, jobId, { account: LIVE_ACCOUNT, result: pushed, materialHash: preparedPlan.calls[0].materialHash, now: NOW });
+
+  const approved = connector.approve(pushed.job.id);
+  const pulled = ingestInboxList(home, { account: LIVE_ACCOUNT, pages: [connector.listInboxJobs()] }, { now: NOW });
+  assert.equal(pulled.approvedAssisted.length, 1);
+
+  const needPdf = verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(approved.id), now: NOW });
+  assert.equal(needPdf.valid, false);
+  assert.equal(needPdf.reprepare, false);
+  assert.deepEqual(needPdf.driftReasons, ['cv-pdf-missing']);
+  assert.deepEqual(needPdf.needsPdf, { profileId: 'backend', jobId, cvId: copyCvId, cvUpdatedAt: NOW });
+
+  writeAutoPdf(home, copyCvId, NOW);
+  const verified = verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(approved.id), now: NOW });
+  assert.equal(verified.valid, true);
+  assert.equal(verified.action, 'assisted-send');
+
+  const applyPlan = prepareApply(home, jobId, { inboxApproved: true, now: NOW, timeZone: TZ });
+  assert.equal(applyPlan.ready, true, JSON.stringify(applyPlan.gates));
+  assert.equal(applyPlan.profile.cvId, copyCvId);
+  assert.equal(applyPlan.profile.basedOnCvId, 'cv-backend-1');
+
+  const browserFactory = createSimpleFormBrowser(home, applyPlan, form);
+  const fillRes = await fillApply(home, jobId, { browserFactory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(fillRes.outcome, 'review');
+  const claim = connector.consumeJobApproval(verified.consumeArgs);
+  recordInboxClaim(home, jobId, { account: LIVE_ACCOUNT, claim, now: NOW });
+
+  const sentRes = sendApply(home, jobId, {
+    browserFactory,
+    token: fillRes.sendToken,
+    account: LIVE_ACCOUNT,
+    inboxClaim: { applicationId: claim.job.id, attemptId: claim.attemptId, revision: verified.consumeArgs.revision },
+    now: NOW,
+    timeZone: TZ,
+    limits: FAST_LIMITS,
+  });
+  assert.equal(sentRes.outcome, 'sent');
+  const rep = connector.reportJobSubmission(sentRes.inboxAction.args);
+  recordInboxReport(home, jobId, { account: LIVE_ACCOUNT, report: rep, now: NOW });
+
+  const app = readDocument(home, 'applications').applications[0];
+  assert.equal(app.cvId, copyCvId);
+  assert.equal(app.basedOnCvId, 'cv-backend-1');
+  assert.equal(app.basedOnCvTitle, 'Backend CV');
+});
+
+test('per-job copy inbox b: normal CV approved before switch survives with and without a fresh copy', (t) => {
+  const { home, jobId, connector } = setupGreenhouseHome(t, { autoPdf: true });
+  const pushPlan = planInboxPush(home, { account: { ...LIVE_ACCOUNT, cvs: connector.listCvs().cvs }, jobIds: [jobId], prepare: true, now: NOW });
+  const pushed = connector.saveInboxJob(pushPlan.calls[0].args);
+  recordInboxPush(home, jobId, { account: LIVE_ACCOUNT, result: pushed, materialHash: pushPlan.calls[0].materialHash, now: NOW });
+  const approved = connector.approve(pushed.job.id);
+  ingestInboxList(home, { account: LIVE_ACCOUNT, pages: [connector.listInboxJobs()] }, { now: NOW });
+
+  updateDocument(home, 'config', (c) => enableJobCopy(c, NOW));
+
+  const afterOnPush = planInboxPush(home, { account: { ...LIVE_ACCOUNT, cvs: connector.listCvs().cvs }, jobIds: [jobId], prepare: true, now: NOW });
+  assert.equal(afterOnPush.calls.length, 0);
+  assert.equal(afterOnPush.skippedJobs[0].reason, 'unchanged');
+  assert.equal(planJobCopy(home, jobId, connector.listCvs(), { now: NOW, timeZone: TZ }).action, 'approved');
+  assert.equal(verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(approved.id), now: NOW }).valid, true);
+  const prepBeforeCopy = prepareApply(home, jobId, { inboxApproved: true, now: NOW, timeZone: TZ });
+  assert.equal(prepBeforeCopy.ready, true);
+  assert.equal(prepBeforeCopy.profile.cvId, 'cv-backend-1');
+  assert.equal(prepBeforeCopy.profile.jobCopy, undefined);
+
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[jobId].jobCopy = {
+      current: {
+        cvId: 'cv-copy-fresh-b',
+        title: 'Fresh Copy',
+        profileId: 'backend',
+        sourceCvId: 'cv-backend-1',
+        sourceTitle: 'Backend CV',
+        sourceUpdatedAt: NOW,
+        descriptionSha256: doc.jobs[jobId].descriptionSha256,
+        review: { verdict: 'passed', note: 'ok', protectedFieldsMatch: true, reviewedAt: NOW },
+        changes: {},
+        missing: [],
+        createdAt: NOW,
+        staleReason: null,
+      },
+    };
+  });
+  writeAutoPdf(home, 'cv-copy-fresh-b', NOW);
+
+  const withCopyPush = planInboxPush(home, { account: { ...LIVE_ACCOUNT, cvs: connector.listCvs().cvs }, jobIds: [jobId], prepare: true, now: NOW });
+  assert.equal(withCopyPush.calls.length, 0);
+  assert.equal(withCopyPush.skippedJobs[0].reason, 'unchanged');
+  assert.equal(planJobCopy(home, jobId, connector.listCvs(), { now: NOW, timeZone: TZ }).action, 'approved');
+  assert.equal(verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(approved.id), now: NOW }).valid, true);
+  const prepWithCopy = prepareApply(home, jobId, { inboxApproved: true, now: NOW, timeZone: TZ });
+  assert.equal(prepWithCopy.ready, true);
+  assert.equal(prepWithCopy.profile.cvId, 'cv-backend-1');
+  assert.equal(prepWithCopy.profile.jobCopy, undefined);
+});
+
+test('per-job copy inbox c: copy edited or deleted on website produces approvalLost, verify reason, planJobCopy action, fitSummary prefix and re-approval', (t) => {
+  const LATER = '2026-12-02T10:00:00.000Z';
+  const { home, jobId, connector } = setupGreenhouseHome(t, { autoPdf: true });
+  updateDocument(home, 'config', (c) => enableJobCopy(c, NOW));
+
+  makeAndRecordInboxCopy(home, connector, jobId, 'cv-copy-c1');
+  const plan1 = planInboxPush(home, { account: { ...LIVE_ACCOUNT, cvs: connector.listCvs().cvs }, jobIds: [jobId], prepare: true, now: NOW });
+  const push1 = connector.saveInboxJob(plan1.calls[0].args);
+  recordInboxPush(home, jobId, { account: LIVE_ACCOUNT, result: push1, materialHash: plan1.calls[0].materialHash, now: NOW });
+  const app1 = connector.approve(push1.job.id);
+  ingestInboxList(home, { account: LIVE_ACCOUNT, pages: [connector.listInboxJobs()] }, { now: NOW });
+
+  connector.editCv('cv-copy-c1', { version: 2, updatedAt: LATER });
+  const pullEdited = ingestInboxList(home, { account: LIVE_ACCOUNT, pages: [connector.listInboxJobs()] }, { now: LATER });
+  assert.equal(pullEdited.approvalLost.length, 1);
+  assert.equal(pullEdited.approvalLost[0].code, 'job-copy-changed');
+  assert.equal(pullEdited.approvalLost[0].reason, JOB_COPY_DRIFT_REASONS['job-copy-changed']);
+
+  const verifyEdited = verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(app1.id), now: LATER });
+  assert.equal(verifyEdited.valid, false);
+  assert.equal(verifyEdited.reason, JOB_COPY_DRIFT_REASONS['job-copy-changed']);
+  assert.equal(planJobCopy(home, jobId, connector.listCvs(), { now: LATER, timeZone: TZ }).action, 'reuse');
+
+  writeAutoPdf(home, 'cv-copy-c1', LATER);
+  const repushEdited = planInboxPush(home, { account: { ...LIVE_ACCOUNT, cvs: connector.listCvs().cvs }, jobIds: [jobId], prepare: true, now: LATER });
+  assert.equal(repushEdited.calls.length, 1);
+  assert.equal(repushEdited.calls[0].args.cvId, 'cv-copy-c1');
+  assert.ok(repushEdited.calls[0].args.fitSummary.startsWith(JOB_COPY_DRIFT_REASONS['job-copy-changed']));
+
+  const savedEdited = connector.saveInboxJob(repushEdited.calls[0].args);
+  recordInboxPush(home, jobId, { account: LIVE_ACCOUNT, result: savedEdited, materialHash: repushEdited.calls[0].materialHash, now: LATER });
+  const reapproved1 = connector.approve(savedEdited.job.id);
+  ingestInboxList(home, { account: LIVE_ACCOUNT, pages: [connector.listInboxJobs()] }, { now: LATER });
+  assert.equal(verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(reapproved1.id), now: LATER }).valid, true);
+
+  connector.deleteCv('cv-copy-c1');
+  const pullDeleted = ingestInboxList(home, { account: LIVE_ACCOUNT, pages: [connector.listInboxJobs()] }, { now: LATER });
+  assert.equal(pullDeleted.approvalLost.length, 1);
+  assert.equal(pullDeleted.approvalLost[0].code, 'job-copy-deleted');
+  assert.equal(pullDeleted.approvalLost[0].reason, JOB_COPY_DRIFT_REASONS['job-copy-deleted']);
+
+  const verifyDeleted = verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(reapproved1.id), now: LATER });
+  assert.equal(verifyDeleted.valid, false);
+  assert.equal(verifyDeleted.reason, JOB_COPY_DRIFT_REASONS['job-copy-deleted']);
+  assert.equal(planJobCopy(home, jobId, connector.listCvs(), { now: LATER, timeZone: TZ }).action, 'create');
+
+  makeAndRecordInboxCopy(home, connector, jobId, 'cv-copy-c2', { updatedAt: LATER });
+  const repushDeleted = planInboxPush(home, { account: { ...LIVE_ACCOUNT, cvs: connector.listCvs().cvs }, jobIds: [jobId], prepare: true, now: LATER });
+  assert.equal(repushDeleted.calls.length, 1);
+  assert.equal(repushDeleted.calls[0].args.cvId, 'cv-copy-c2');
+  assert.ok(repushDeleted.calls[0].args.fitSummary.startsWith(JOB_COPY_DRIFT_REASONS['job-copy-deleted']));
+
+  const savedDeleted = connector.saveInboxJob(repushDeleted.calls[0].args);
+  recordInboxPush(home, jobId, { account: LIVE_ACCOUNT, result: savedDeleted, materialHash: repushDeleted.calls[0].materialHash, now: LATER });
+  const reapproved2 = connector.approve(savedDeleted.job.id);
+  assert.equal(verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(reapproved2.id), now: LATER }).valid, true);
+});
+
+test('per-job copy inbox d: redo, skip and switch off invalidate approved copy across verify, prepareApply, prepareHandoff, planJobCopy and push plan', async (t) => {
+  const LATER = '2026-12-02T10:00:00.000Z';
+
+  {
+    const { home, jobId, connector } = setupGreenhouseHome(t, { autoPdf: true });
+    updateDocument(home, 'config', (c) => enableJobCopy(c, NOW));
+    makeAndRecordInboxCopy(home, connector, jobId, 'cv-copy-d1');
+    const plan = planInboxPush(home, { account: { ...LIVE_ACCOUNT, cvs: connector.listCvs().cvs }, jobIds: [jobId], prepare: true, now: NOW });
+    const pushed = connector.saveInboxJob(plan.calls[0].args);
+    recordInboxPush(home, jobId, { account: LIVE_ACCOUNT, result: pushed, materialHash: plan.calls[0].materialHash, now: NOW });
+    const approved = connector.approve(pushed.job.id);
+    ingestInboxList(home, { account: LIVE_ACCOUNT, pages: [connector.listInboxJobs()] }, { now: NOW });
+    assert.equal(verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(approved.id), now: NOW }).valid, true);
+
+    redoJobCopy(home, jobId, { now: LATER });
+    const prepApply = prepareApply(home, jobId, { inboxApproved: true, now: LATER, timeZone: TZ });
+    assert.equal(prepApply.ready, false);
+    assert.equal(prepApply.gates.find((g) => g.gate === 'pdf').reason, JOB_COPY_DRIFT_REASONS['job-copy-replaced']);
+    const prepHandoff = await prepareHandoff(home, jobId, { open: false, now: LATER, timeZone: TZ });
+    assert.equal(prepHandoff.ready, false);
+    assert.equal(prepHandoff.cv, null);
+    assert.equal(prepHandoff.gates.find((g) => g.gate === 'pdf').reason, JOB_COPY_DRIFT_REASONS['job-copy-replaced']);
+
+    const verifyRes = verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(approved.id), now: LATER });
+    assert.equal(verifyRes.valid, false);
+    assert.ok(verifyRes.driftReasons.includes('job-copy-replaced'));
+    assert.equal(verifyRes.reason, JOB_COPY_DRIFT_REASONS['job-copy-replaced']);
+    assert.equal(planJobCopy(home, jobId, connector.listCvs(), { now: LATER, timeZone: TZ }).action, 'create');
+
+    const pushBeforeNew = planInboxPush(home, { account: { ...LIVE_ACCOUNT, cvs: connector.listCvs().cvs }, jobIds: [jobId], prepare: true, now: LATER });
+    assert.equal(pushBeforeNew.calls.length, 0);
+    assert.equal(pushBeforeNew.skippedJobs[0].reason, 'needs-job-copy');
+    assert.deepEqual(pushBeforeNew.skippedJobs[0].prepareBlockers, ['missing-job-copy']);
+  }
+
+  {
+    const { home, jobId, connector } = setupGreenhouseHome(t, { autoPdf: true });
+    updateDocument(home, 'config', (c) => enableJobCopy(c, NOW));
+    makeAndRecordInboxCopy(home, connector, jobId, 'cv-copy-d2');
+    const plan = planInboxPush(home, { account: { ...LIVE_ACCOUNT, cvs: connector.listCvs().cvs }, jobIds: [jobId], prepare: true, now: NOW });
+    const pushed = connector.saveInboxJob(plan.calls[0].args);
+    recordInboxPush(home, jobId, { account: LIVE_ACCOUNT, result: pushed, materialHash: plan.calls[0].materialHash, now: NOW });
+    const approved = connector.approve(pushed.job.id);
+    ingestInboxList(home, { account: LIVE_ACCOUNT, pages: [connector.listInboxJobs()] }, { now: NOW });
+    assert.equal(verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(approved.id), now: NOW }).valid, true);
+
+    skipJobCopy(home, jobId, { now: LATER });
+    const prepApply = prepareApply(home, jobId, { inboxApproved: true, now: LATER, timeZone: TZ });
+    assert.equal(prepApply.ready, false);
+    assert.equal(prepApply.gates.find((g) => g.gate === 'pdf').reason, JOB_COPY_DRIFT_REASONS['job-copy-skipped']);
+    const prepHandoff = await prepareHandoff(home, jobId, { open: false, now: LATER, timeZone: TZ });
+    assert.equal(prepHandoff.ready, false);
+    assert.equal(prepHandoff.cv, null);
+    assert.equal(prepHandoff.gates.find((g) => g.gate === 'pdf').reason, JOB_COPY_DRIFT_REASONS['job-copy-skipped']);
+
+    const verifyRes = verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(approved.id), now: LATER });
+    assert.equal(verifyRes.valid, false);
+    assert.ok(verifyRes.driftReasons.includes('job-copy-skipped'));
+    assert.equal(verifyRes.reason, JOB_COPY_DRIFT_REASONS['job-copy-skipped']);
+
+    const repush = planInboxPush(home, { account: { ...LIVE_ACCOUNT, cvs: connector.listCvs().cvs }, jobIds: [jobId], prepare: true, now: LATER });
+    assert.equal(repush.calls.length, 1);
+    assert.equal(repush.calls[0].args.cvId, 'cv-backend-1');
+    assert.ok(repush.calls[0].args.fitSummary.startsWith(JOB_COPY_DRIFT_REASONS['job-copy-skipped']));
+  }
+
+  {
+    const { home, jobId, connector } = setupGreenhouseHome(t, { autoPdf: true });
+    updateDocument(home, 'config', (c) => enableJobCopy(c, NOW));
+    makeAndRecordInboxCopy(home, connector, jobId, 'cv-copy-d3');
+    const plan = planInboxPush(home, { account: { ...LIVE_ACCOUNT, cvs: connector.listCvs().cvs }, jobIds: [jobId], prepare: true, now: NOW });
+    const pushed = connector.saveInboxJob(plan.calls[0].args);
+    recordInboxPush(home, jobId, { account: LIVE_ACCOUNT, result: pushed, materialHash: plan.calls[0].materialHash, now: NOW });
+    const approved = connector.approve(pushed.job.id);
+    ingestInboxList(home, { account: LIVE_ACCOUNT, pages: [connector.listInboxJobs()] }, { now: NOW });
+    assert.equal(verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(approved.id), now: NOW }).valid, true);
+
+    updateDocument(home, 'config', (c) => disableJobCopy(c));
+    const prepApply = prepareApply(home, jobId, { inboxApproved: true, now: LATER, timeZone: TZ });
+    assert.equal(prepApply.ready, false);
+    assert.equal(prepApply.gates.find((g) => g.gate === 'pdf').reason, JOB_COPY_DRIFT_REASONS['job-copy-off']);
+    const prepHandoff = await prepareHandoff(home, jobId, { open: false, now: LATER, timeZone: TZ });
+    assert.equal(prepHandoff.ready, false);
+    assert.equal(prepHandoff.cv, null);
+    assert.equal(prepHandoff.gates.find((g) => g.gate === 'pdf').reason, JOB_COPY_DRIFT_REASONS['job-copy-off']);
+
+    const verifyRes = verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(approved.id), now: LATER });
+    assert.equal(verifyRes.valid, false);
+    assert.ok(verifyRes.driftReasons.includes('job-copy-off'));
+    assert.equal(verifyRes.reason, JOB_COPY_DRIFT_REASONS['job-copy-off']);
+
+    const repush = planInboxPush(home, { account: { ...LIVE_ACCOUNT, cvs: connector.listCvs().cvs }, jobIds: [jobId], prepare: true, now: LATER });
+    assert.equal(repush.calls.length, 1);
+    assert.equal(repush.calls[0].args.cvId, 'cv-backend-1');
+    assert.ok(repush.calls[0].args.fitSummary.startsWith(JOB_COPY_DRIFT_REASONS['job-copy-off']));
+  }
+});
+
+test('per-job copy inbox e: flagged copy warning clamping, unattended refusal until verified, and job-copy-warning-missing', (t) => {
+  const { home, jobId, connector } = setupGreenhouseHome(t, { autoPdf: true });
+  updateDocument(home, 'config', (c) => {
+    enableJobCopy(c, NOW);
+    enableUnattended(c, true, NOW);
+    enableInboxRemoteSend(c, true, NOW);
+  });
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[jobId].cvDecision = makeFreshDecision(home, doc.jobs[jobId], {
+      fitSummary: { summary: `${'Strong match on Python and PostgreSQL. '.repeat(60)}` },
+    });
+  });
+
+  const longNote = 'N'.repeat(500);
+  makeAndRecordInboxCopy(home, connector, jobId, 'cv-copy-e', { verdict: 'flagged', note: longNote });
+
+  const notApprovedAuto = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+  assert.equal(notApprovedAuto.ready, false);
+  assert.match(notApprovedAuto.gates.find((g) => g.gate === 'unattended').reason, /flagged/);
+
+  const pushPlan = planInboxPush(home, { account: { ...LIVE_ACCOUNT, cvs: connector.listCvs().cvs }, jobIds: [jobId], prepare: true, now: NOW });
+  assert.equal(pushPlan.calls.length, 1);
+  const summary = pushPlan.calls[0].args.fitSummary;
+  assert.ok(summary.startsWith(`${FLAGGED_COPY_WARNING} ${longNote}`));
+  assert.ok(summary.length <= INBOX_LIMITS.fitSummary);
+
+  const pushed = connector.saveInboxJob(pushPlan.calls[0].args);
+  recordInboxPush(home, jobId, { account: LIVE_ACCOUNT, result: pushed, materialHash: pushPlan.calls[0].materialHash, now: NOW });
+  const approved = connector.approve(pushed.job.id);
+  ingestInboxList(home, { account: LIVE_ACCOUNT, pages: [connector.listInboxJobs()] }, { now: NOW });
+
+  const unverifiedAuto = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+  assert.equal(unverifiedAuto.ready, false);
+  assert.match(unverifiedAuto.gates.find((g) => g.gate === 'unattended').reason, /flagged/);
+
+  const verified = verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(approved.id), now: NOW });
+  assert.equal(verified.valid, true);
+  assert.equal(verified.action, 'remote-send');
+
+  const verifiedRemote = prepareApply(home, jobId, { inboxRemote: true, now: NOW, timeZone: TZ });
+  assert.equal(verifiedRemote.ready, true, JSON.stringify(verifiedRemote.gates));
+  assert.equal(verifiedRemote.profile.cvId, 'cv-copy-e');
+
+  connector.inboxJobs.get(approved.id).fitSummary = 'Just fit text without warning.';
+  const missingWarn = verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(approved.id), now: NOW });
+  assert.equal(missingWarn.valid, false);
+  assert.ok(missingWarn.driftReasons.includes('job-copy-warning-missing'));
+  assert.equal(missingWarn.reason, JOB_COPY_DRIFT_REASONS['job-copy-warning-missing']);
+
+  const repushWarn = planInboxPush(home, { account: { ...LIVE_ACCOUNT, cvs: connector.listCvs().cvs }, jobIds: [jobId], prepare: true, now: NOW });
+  assert.equal(repushWarn.calls.length, 1);
+  assert.ok(repushWarn.calls[0].args.fitSummary.startsWith(JOB_COPY_DRIFT_REASONS['job-copy-warning-missing']));
+  assert.ok(repushWarn.calls[0].args.fitSummary.includes(FLAGGED_COPY_WARNING));
+});
+
+test('per-job copy inbox f: approved copy through prepareHandoff, allowFirmLimits, and recordApplication without open marker', async (t) => {
+  const { home, connector } = setupGreenhouseHome(t, { autoPdf: true });
+  const jobId = 'itviec:vn-copy-f';
+  updateDocument(home, 'profiles', (doc) => {
+    doc.profiles[0].search.excludedLevels = ['internship'];
+    doc.profiles[0].search.locations = ['Ho Chi Minh City, Vietnam'];
+    doc.profiles[0].search.workTypes = ['hybrid'];
+  });
+  updateDocument(home, 'jobs', (doc) => {
+    const job = {
+      id: jobId,
+      source: 'itviec',
+      sourceId: 'vn-copy-f',
+      url: 'https://itviec.com/it-jobs/vn-copy-f',
+      title: 'Senior Backend Engineer',
+      company: 'Saigon Co',
+      location: 'Ho Chi Minh City, Vietnam',
+      status: 'potential',
+      selectedProfileId: 'backend',
+      workType: 'hybrid',
+    };
+    writeJobDescription(home, job, 'Build Python and PostgreSQL services on AWS with Docker and Redis.', { source: 'detail-page', now: NOW });
+    job.cvDecision = makeFreshDecision(home, job);
+    doc.jobs[jobId] = job;
+  });
+  updateDocument(home, 'config', (c) => enableJobCopy(c, NOW));
+
+  makeAndRecordInboxCopy(home, connector, jobId, 'cv-copy-f');
+  const pushPlan = planInboxPush(home, { account: { ...LIVE_ACCOUNT, cvs: connector.listCvs().cvs }, jobIds: [jobId], prepare: true, now: NOW });
+  const pushed = connector.saveInboxJob(pushPlan.calls[0].args);
+  recordInboxPush(home, jobId, { account: LIVE_ACCOUNT, result: pushed, materialHash: pushPlan.calls[0].materialHash, now: NOW });
+  const approved = connector.approve(pushed.job.id);
+  ingestInboxList(home, { account: LIVE_ACCOUNT, pages: [connector.listInboxJobs()] }, { now: NOW });
+  const verified = verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(approved.id), now: NOW });
+  assert.equal(verified.valid, true);
+  assert.equal(verified.action, 'handoff');
+
+  const handoff = await prepareHandoff(home, jobId, { open: false, now: NOW, timeZone: TZ });
+  assert.equal(handoff.ready, true, JSON.stringify(handoff.gates));
+  assert.equal(handoff.cv.cvId, 'cv-copy-f');
+  assert.equal(handoff.cv.basedOnCvId, 'cv-backend-1');
+
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[jobId].title = 'Backend Intern';
+    doc.jobs[jobId].cvDecision = makeFreshDecision(home, doc.jobs[jobId]);
+  });
+  const handoffOverride = await prepareHandoff(home, jobId, { open: false, allowFirmLimits: true, now: NOW, timeZone: TZ });
+  assert.equal(handoffOverride.ready, true, JSON.stringify(handoffOverride.gates));
+  assert.equal(handoffOverride.cv.cvId, 'cv-copy-f');
+  assert.equal(handoffOverride.cv.basedOnCvId, 'cv-backend-1');
+
+  const rec = recordApplication(home, { jobId, appliedDate: '2026-12-01' }, { now: NOW, timeZone: TZ });
+  assert.equal(rec.application.cvId, 'cv-copy-f');
+  assert.equal(rec.application.basedOnCvId, 'cv-backend-1');
+  assert.equal(rec.application.basedOnCvTitle, 'Backend CV');
+});
+
+test('per-job copy inbox g: switch off gives deepEqual push plan, verify and prepareApply with and without job.jobCopy.current', (t) => {
+  const runFlow = (withCurrent) => {
+    const { home, jobId, connector } = setupGreenhouseHome(t, { autoPdf: true });
+    if (withCurrent) {
+      updateDocument(home, 'jobs', (doc) => {
+        doc.jobs[jobId].jobCopy = {
+          current: {
+            cvId: 'cv-copy-old',
+            title: 'Old Copy',
+            profileId: 'backend',
+            sourceCvId: 'cv-backend-1',
+            sourceTitle: 'Backend CV',
+            sourceUpdatedAt: NOW,
+            descriptionSha256: doc.jobs[jobId].descriptionSha256,
+            review: { verdict: 'passed', note: 'ok', protectedFieldsMatch: true, reviewedAt: NOW },
+            changes: {},
+            missing: [],
+            createdAt: NOW,
+            staleReason: null,
+          },
+        };
+      });
+    }
+    const pushPlan = planInboxPush(home, { account: { ...LIVE_ACCOUNT, cvs: connector.listCvs().cvs }, jobIds: [jobId], prepare: true, now: NOW });
+    const pushed = connector.saveInboxJob(pushPlan.calls[0].args);
+    recordInboxPush(home, jobId, { account: LIVE_ACCOUNT, result: pushed, materialHash: pushPlan.calls[0].materialHash, now: NOW });
+    const approved = connector.approve(pushed.job.id);
+    ingestInboxList(home, { account: LIVE_ACCOUNT, pages: [connector.listInboxJobs()] }, { now: NOW });
+    const verifyRes = verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(approved.id), now: NOW });
+    const applyRes = prepareApply(home, jobId, { inboxApproved: true, now: NOW, timeZone: TZ });
+    return { pushPlan, verifyRes, applyRes };
+  };
+
+  const withoutCopy = runFlow(false);
+  const withCopy = runFlow(true);
+  assert.deepEqual(withCopy.pushPlan, withoutCopy.pushPlan);
+  assert.deepEqual(withCopy.verifyRes, withoutCopy.verifyRes);
+  assert.deepEqual(withCopy.applyRes, withoutCopy.applyRes);
+});
+
+test('per-job copy inbox h: PDF-only profile with chosen source prepares with copy and gives needs-job-copy after redo', (t) => {
+  const { home, jobId, connector } = setupGreenhouseHome(t);
+  const localPath = join(home, 'local-source.pdf');
+  writeFileSync(localPath, CLEAN_PDF, { mode: 0o600 });
+  const localCv = addLocalCv(home, localPath, { now: NOW });
+  updateDocument(home, 'profiles', (doc) => {
+    doc.profiles[0].cvId = localCv.cvId;
+    doc.profiles[0].cvTitle = localCv.cvTitle;
+    doc.profiles[0].pdf = { autoGenerate: false, ownPdf: localCv.file };
+  });
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[jobId].cvDecision = makeFreshDecision(home, doc.jobs[jobId], { cvId: localCv.cvId });
+  });
+  updateDocument(home, 'config', (c) => enableJobCopy(c, NOW));
+  setJobCopySource(home, 'backend', 'cv-backend-1', connector.listCvs(), { now: NOW });
+
+  makeAndRecordInboxCopy(home, connector, jobId, 'cv-copy-h');
+  const pushPlan = planInboxPush(home, { account: { ...LIVE_ACCOUNT, cvs: connector.listCvs().cvs }, jobIds: [jobId], prepare: true, now: NOW });
+  assert.equal(pushPlan.calls.length, 1);
+  assert.equal(pushPlan.calls[0].targetState, 'prepared');
+  assert.equal(pushPlan.calls[0].args.cvId, 'cv-copy-h');
+  assert.equal(pushPlan.calls[0].localCvCannotPrepare, false);
+
+  const pushed = connector.saveInboxJob(pushPlan.calls[0].args);
+  recordInboxPush(home, jobId, { account: LIVE_ACCOUNT, result: pushed, materialHash: pushPlan.calls[0].materialHash, now: NOW });
+  const approved = connector.approve(pushed.job.id);
+  ingestInboxList(home, { account: LIVE_ACCOUNT, pages: [connector.listInboxJobs()] }, { now: NOW });
+  assert.equal(verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(approved.id), now: NOW }).valid, true);
+
+  redoJobCopy(home, jobId, { now: NOW });
+  const afterRedo = planInboxPush(home, { account: { ...LIVE_ACCOUNT, cvs: connector.listCvs().cvs }, jobIds: [jobId], prepare: true, now: NOW });
+  assert.equal(afterRedo.calls.length, 0);
+  assert.equal(afterRedo.skippedJobs.length, 1);
+  assert.equal(afterRedo.skippedJobs[0].reason, 'needs-job-copy');
+  assert.equal(afterRedo.skippedJobs[0].inboxState, 'approved');
+  assert.deepEqual(afterRedo.skippedJobs[0].prepareBlockers, ['missing-job-copy']);
+});
+
+test('per-job copy inbox i: generatePdf for approved copy marked source-changed returns cached PDF and refuses without approval', async (t) => {
+  const { home, jobId, profileId, connector } = setupGreenhouseHome(t, { autoPdf: true });
+  updateDocument(home, 'config', (c) => enableJobCopy(c, NOW));
+  makeAndRecordInboxCopy(home, connector, jobId, 'cv-copy-i');
+
+  const pushPlan = planInboxPush(home, { account: { ...LIVE_ACCOUNT, cvs: connector.listCvs().cvs }, jobIds: [jobId], prepare: true, now: NOW });
+  const pushed = connector.saveInboxJob(pushPlan.calls[0].args);
+  recordInboxPush(home, jobId, { account: LIVE_ACCOUNT, result: pushed, materialHash: pushPlan.calls[0].materialHash, now: NOW });
+  connector.approve(pushed.job.id);
+
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[jobId].jobCopy.current.staleReason = 'source-changed';
+  });
+
+  await assert.rejects(
+    () => generatePdf({ home, profileId, jobId, input: { cvUpdatedAt: NOW }, agentBrowserVersion: '0.38.1' }),
+    UserError,
+  );
+
+  const withoutPullCli = runCli(home, ['pdf', 'generate', profileId, '--job', jobId], JSON.stringify({ cvUpdatedAt: NOW }));
+  assert.equal(withoutPullCli.status, 2);
+
+  ingestInboxList(home, { account: LIVE_ACCOUNT, pages: [connector.listInboxJobs()] }, { now: NOW });
+  const withApproval = await generatePdf({
+    home,
+    profileId,
+    jobId,
+    approval: { cvId: 'cv-copy-i', verified: false },
+    input: { cvUpdatedAt: NOW },
+    agentBrowserVersion: '0.38.1',
+  });
+  assert.equal(withApproval.cached, true);
+  assert.equal(withApproval.jobId, jobId);
+  assert.equal(withApproval.cvId, 'cv-copy-i');
+
+  const withPullCli = runCli(home, ['pdf', 'generate', profileId, '--job', jobId], JSON.stringify({ cvUpdatedAt: NOW }));
+  assert.equal(withPullCli.status, 0, withPullCli.stderr);
+  const cliOut = JSON.parse(withPullCli.stdout);
+  assert.equal(cliOut.cached, true);
+  assert.equal(cliOut.cvId, 'cv-copy-i');
+});
+
+test('per-job copy inbox: normal CV approved before switch with synced answer change verifies before planJobCopy creates copy', (t) => {
+  const LATER = '2026-12-02T10:00:00.000Z';
+  const { home, jobId, form, connector } = setupGreenhouseHome(t, { autoPdf: true });
+  const pushPlan = planInboxPush(home, { account: { ...LIVE_ACCOUNT, cvs: connector.listCvs().cvs }, jobIds: [jobId], prepare: true, now: NOW });
+  const pushed = connector.saveInboxJob(pushPlan.calls[0].args);
+  recordInboxPush(home, jobId, { account: LIVE_ACCOUNT, result: pushed, materialHash: pushPlan.calls[0].materialHash, now: NOW });
+  const approved = connector.approve(pushed.job.id);
+  ingestInboxList(home, { account: LIVE_ACCOUNT, pages: [connector.listInboxJobs()] }, { now: NOW });
+
+  updateDocument(home, 'config', (c) => enableJobCopy(c, NOW));
+
+  const qYears = form.fields.find((f) => f.label.includes('years of experience'));
+  answerQuestion(home, { jobId, questionId: qYears.questionId, value: 7, scope: 'global' }, { now: LATER });
+  updateDocument(home, 'questions', (doc) => {
+    const entry = doc.questions.find((item) => item.id === qYears.questionId);
+    const ans = entry.answers[0];
+    const remoteId = `ans-${entry.id}`;
+    ans.remote = { id: remoteId, updatedAt: LATER, base: JSON.stringify([7, 'global', null, 'manual']) };
+    connector.putAnswer({
+      id: remoteId,
+      questionId: entry.id,
+      label: entry.text,
+      category: ans.category,
+      kind: ans.kind,
+      value: 7,
+      scope: 'global',
+      scopeKey: null,
+      jobId: null,
+      updatedAt: LATER,
+    });
+  });
+
+  const repush = planInboxPush(home, { account: { ...LIVE_ACCOUNT, cvs: connector.listCvs().cvs }, jobIds: [jobId], prepare: true, now: LATER });
+  assert.equal(repush.calls.length, 0);
+  assert.equal(repush.skippedJobs.length, 1);
+  assert.equal(repush.skippedJobs[0].reason, 'needs-job-copy');
+  assert.equal(repush.skippedJobs[0].inboxState, 'approved');
+  assert.deepEqual(repush.skippedJobs[0].prepareBlockers, ['missing-job-copy']);
+
+  assert.equal(planJobCopy(home, jobId, connector.listCvs(), { now: LATER, timeZone: TZ }).action, 'approved');
+
+  const verified = verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(approved.id), now: LATER });
+  assert.equal(verified.valid, false);
+  assert.equal(verified.reprepare, true);
+  assert.ok(verified.driftReasons.includes('answers-changed'));
+
+  assert.equal(planJobCopy(home, jobId, connector.listCvs(), { now: LATER, timeZone: TZ }).action, 'create');
 });

@@ -2,9 +2,25 @@ import { hasLocalPrefix, isLocalCvId } from './settings.mjs';
 import { UserError, readOptionalDocument } from './store.mjs';
 
 export const JOB_COPY_TAG = 'one job only';
+export const FLAGGED_COPY_WARNING = 'Please check this CV before you approve it: the automatic check was not sure about it.';
+export const JOB_COPY_DRIFT_REASONS = Object.freeze({
+  'job-copy-changed': 'The CV made for this job was changed after you approved it, so please check it and approve the job again.',
+  'job-copy-deleted': 'The CV made for this job was deleted after you approved it, so please check the new one and approve the job again.',
+  'job-copy-replaced': 'The CV you approved for this job was replaced with a new one, so please check it and approve the job again.',
+  'job-copy-skipped': 'You chose your normal CV for this job after you approved it, so please check it and approve the job again.',
+  'job-copy-off': 'You turned off matching your CV to each job after you approved this one, so your normal CV is used now. Please approve the job again.',
+  'job-copy-source-changed': 'The CV you use for this kind of job changed after you approved it, so please check the new one and approve the job again.',
+  'job-copy-warning-missing': 'The automatic check was not sure about the CV made for this job, and you did not see that warning when you approved it. Please check it and approve the job again.',
+});
+
+const HIDDEN_CHARS_RE = /[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
 
 function isObject(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+export function stripHidden(value) {
+  return String(value ?? '').replace(HIDDEN_CHARS_RE, '');
 }
 
 export function hasJobCopyTag(tags) {
@@ -128,10 +144,67 @@ export function isFresh(entry, job, source) {
   return !job.descriptionSha256 || entry.descriptionSha256 === job.descriptionSha256;
 }
 
-export function jobCopyState({ config, job, profile, approved = false, rulesPass = true }) {
+export function approvedCopyDrift({ settings, job, profile, cvId }) {
+  if (!jobCopyOf(job, cvId)) return null;
+  if (!settings || settings.enabledAt === null) return 'job-copy-off';
+  const saved = job.jobCopy;
+  const current = isObject(saved.current) ? saved.current : null;
+  if (!current || current.cvId !== cvId || current.staleReason === 'asked') {
+    return 'job-copy-replaced';
+  }
+  if (current.staleReason === 'copy-removed') {
+    return 'job-copy-deleted';
+  }
+  if (profile && isObject(saved.skip) && saved.skip.cvId === profile.cvId) {
+    return 'job-copy-skipped';
+  }
+  if (jobCopySource(settings, profile)?.cvId !== current.sourceCvId) {
+    return 'job-copy-source-changed';
+  }
+  return null;
+}
+
+function copyProfileOf(profile, job, entry) {
+  return {
+    ...profile,
+    cvId: entry.cvId,
+    cvTitle: entry.title,
+    basedOnCvId: entry.sourceCvId,
+    review: entry.review,
+    pdf: { autoGenerate: true, ownPdf: null },
+    jobCopy: {
+      jobId: job.id,
+      sourceCvId: entry.sourceCvId,
+      sourceTitle: entry.sourceTitle,
+      verdict: entry.review?.verdict,
+      note: entry.review?.note,
+      changes: entry.changes,
+      missing: entry.missing,
+    },
+  };
+}
+
+export function jobCopyState({ config, job, profile, approval = null, rulesPass = true, needed = true }) {
   const unchanged = { required: false, profile, reason: null, issue: null };
+  if (!job || !profile) return unchanged;
   const settings = jobCopySettings(config);
-  if (settings.enabledAt === null || !job || !profile || approved || !rulesPass) return unchanged;
+  const approvedCopy = approval && typeof approval.cvId === 'string' ? jobCopyOf(job, approval.cvId) : null;
+  if (approvedCopy) {
+    const code = approvedCopyDrift({ settings, job, profile, cvId: approval.cvId });
+    if (code) {
+      return { required: true, profile, reason: JOB_COPY_DRIFT_REASONS[code], issue: null };
+    }
+    const passed = approvedCopy.review?.verdict === 'passed' && approvedCopy.review?.protectedFieldsMatch === true;
+    return {
+      required: true,
+      profile: copyProfileOf(profile, job, approvedCopy),
+      reason: null,
+      issue: approval.verified === true || passed
+        ? null
+        : `The automatic check flagged the CV copy made for ${job.id}; cv-apply sends it only after the user looked at it and typed send.`,
+    };
+  }
+  if (settings.enabledAt === null || approval || !needed || !rulesPass) return unchanged;
   const saved = isObject(job.jobCopy) ? job.jobCopy : {};
   if (saved.skip && saved.skip.cvId === profile.cvId) return unchanged;
   const source = jobCopySource(settings, profile);
@@ -140,23 +213,7 @@ export function jobCopyState({ config, job, profile, approved = false, rulesPass
     const passed = current.review?.verdict === 'passed' && current.review?.protectedFieldsMatch === true;
     return {
       required: true,
-      profile: {
-        ...profile,
-        cvId: current.cvId,
-        cvTitle: current.title,
-        basedOnCvId: current.sourceCvId,
-        review: current.review,
-        pdf: { autoGenerate: true, ownPdf: null },
-        jobCopy: {
-          jobId: job.id,
-          sourceCvId: current.sourceCvId,
-          sourceTitle: current.sourceTitle,
-          verdict: current.review.verdict,
-          note: current.review.note,
-          changes: current.changes,
-          missing: current.missing,
-        },
-      },
+      profile: copyProfileOf(profile, job, current),
       reason: null,
       issue: passed ? null : `The automatic check flagged the CV copy made for ${job.id}; cv-apply sends it only after the user looked at it and typed send.`,
     };

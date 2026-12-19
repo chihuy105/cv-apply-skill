@@ -18,7 +18,7 @@ import { sampleContentReason } from './sample-content.mjs';
 import { applicantOf, applySettings, companyKey, inboxSettings, isLocalCvId, listApplySources } from './settings.mjs';
 import { SOURCES, collectAppliedKeys, findCanonicalJob, greenhouseRegionOfUrl, identifyJobUrl, jobIdentityKeys, publicRoute, selectApplyRoute, selectFormRoute, verifiedJobIds } from './sources.mjs';
 import { assertNoOpenBrowserApply, isApplicationSynced, parseLiveAccount, pruneHandoff, readAppsSync, readEntryOwner } from './browser-apply.mjs';
-import { readApprovedInboxEntry, readVerifiedInboxApproval, sendStopError } from './inbox.mjs';
+import { readStandingInboxApproval, readVerifiedInboxApproval, sendStopError } from './inbox.mjs';
 import { jobCopySettings, jobCopyState } from './job-copy.mjs';
 import { SCHEMA_VERSION, UserError, assertNoApplyLock, normalizeRunId, readApplyLock, readDocument, readOptionalDocument, releaseApplyLock, withLock, writeDocument } from './store.mjs';
 
@@ -850,11 +850,18 @@ export function evaluateSharedGates({
   const rulesPass = jobReason === null && workTypeReason === null && firmLimitsReason === null && cv.ok
     && blocklistReason === null && duplicateReason === null && companyReason === null
     && !(allowFirmLimits && firmLimits.overridden);
-  const copyOn = needsJobCopy && jobCopySettings(config).enabledAt !== null;
-  const boundAccount = copyOn && home ? readAppsSync(appsDoc).accountEmail : null;
-  const approved = Boolean(inboxApproval) || Boolean(boundAccount && readApprovedInboxEntry(home, boundAccount, job.id));
-  const copy = copyOn
-    ? jobCopyState({ config, job, profile, approved, rulesPass })
+  const copyOn = jobCopySettings(config).enabledAt !== null;
+  const hasJobCopyObj = Boolean(job?.jobCopy && typeof job.jobCopy === 'object' && !Array.isArray(job.jobCopy));
+  const shouldCheckCopy = copyOn || hasJobCopyObj;
+  const boundAccount = shouldCheckCopy && !inboxApproval && home ? readAppsSync(appsDoc).accountEmail : null;
+  const standing = boundAccount ? readStandingInboxApproval(home, boundAccount, job.id) : null;
+  const approval = inboxApproval
+    ? { cvId: inboxApproval.cvId, verified: true }
+    : standing
+      ? { cvId: standing.cvId, verified: false }
+      : null;
+  const copy = shouldCheckCopy
+    ? jobCopyState({ config, job, profile, approval, rulesPass, needed: needsJobCopy })
     : { required: false, profile, reason: null, issue: null };
   const pdfResult = pdfInfo(home, copy.profile, applicant);
   const pdf = pdfResult.ok ? pdfResult.pdf : null;

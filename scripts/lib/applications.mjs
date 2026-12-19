@@ -17,7 +17,7 @@ import {
   readAppsSync,
   readEntryOwner,
 } from './browser-apply.mjs';
-import { readApprovedInboxEntry } from './inbox.mjs';
+import { readApprovedInboxEntry, readStandingInboxApproval } from './inbox.mjs';
 import { jobCopyOf, jobCopyState } from './job-copy.mjs';
 import { computeTopSuggestion, evaluateJobFeedback, loadEffectiveFeedback } from './rejection-learning.mjs';
 import { UserError, assertNoApplyLock, readDocument, readOptionalDocument, updateDocument, withLock, writeDocument } from './store.mjs';
@@ -671,6 +671,9 @@ export function recordApplication(home, input, { now = new Date().toISOString(),
     const approvedInbox = accountEmail
       ? (readApprovedInboxEntry(home, accountEmail, resolvedJobId) ?? (rawJobId && rawJobId !== resolvedJobId ? readApprovedInboxEntry(home, accountEmail, rawJobId) : null))
       : null;
+    const standingApproval = accountEmail
+      ? (readStandingInboxApproval(home, accountEmail, resolvedJobId) ?? (rawJobId && rawJobId !== resolvedJobId ? readStandingInboxApproval(home, accountEmail, rawJobId) : null))
+      : null;
 
     let profileId = null;
     let cvId = null;
@@ -708,8 +711,9 @@ export function recordApplication(home, input, { now = new Date().toISOString(),
 
     if (!hasExplicitCvId && openHandoff?.cvId && openHandoff.profileId === profileId && jobCopyOf(canonicalJob, openHandoff.cvId)) {
       cvId = openHandoff.cvId;
-    } else if (!hasExplicitCvId && !openHandoff?.cvId && !approvedInbox && canonicalJob && profileId === canonicalJob.selectedProfileId) {
-      const effective = jobCopyState({ config: readDocument(home, 'config'), job: canonicalJob, profile: findById(profileId) }).profile;
+    } else if (!hasExplicitCvId && !openHandoff?.cvId && canonicalJob && profileId === canonicalJob.selectedProfileId) {
+      const approval = standingApproval ? { cvId: standingApproval.cvId, verified: false } : null;
+      const effective = jobCopyState({ config: readDocument(home, 'config'), job: canonicalJob, profile: findById(profileId), approval }).profile;
       if (effective?.jobCopy) cvId = effective.cvId;
     }
     const usedCopy = canonicalJob ? jobCopyOf(canonicalJob, cvId) : null;

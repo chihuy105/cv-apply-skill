@@ -360,6 +360,7 @@ Lazy-created (mode `0600`) by `inbox push record`, `inbox pull`, `inbox verify`,
       "rejectionReason": null,
       "unstoreableForRemote": false,
       "pdfRequiredRevision": null,
+      "approvalDrift": null,
       "verifiedApproval": {
         "applicationId": "00000000-0000-4000-8000-000000000001",
         "revision": "rev-2",
@@ -385,10 +386,11 @@ Lazy-created (mode `0600`) by `inbox push record`, `inbox pull`, `inbox verify`,
 - `entries`: map keyed by `<accountEmail>::<jobId>` so CVBuilderKit job inbox state is strictly isolated per confirmed account.
 - `accountEmail`, `jobId`, `externalJobKey`, `applicationId`: confirmed lowercase account email, canonical `jobs.json` id, the key sent to CVBuilderKit (`externalJobKey`), and CVBuilderKit's job/application id.
 - `inboxState`: one of `found`, `prepared`, `approved`, `sending`, `applied`, or `rejected`; `inboxRevision` tracks the remote revision (`expectedRevision` on re-prepare, and `consumeArgs.revision` on claim).
-- `cvId`, `cvVersion`, `jobUrl`, `selectedAnswerIds`, `materialHash`: the prepared/verified CV, URL, non-sensitive synced answer ids, and canonical SHA-256 material hash checked by `inbox verify` against any drift.
+- `cvId`, `cvVersion`, `jobUrl`, `selectedAnswerIds`, `materialHash`: the prepared/verified CV (either the search profile's CV or the job's own copy from `job.jobCopy`), URL, non-sensitive synced answer ids, and canonical SHA-256 material hash checked by `inbox verify` against any drift.
 - `rejectionReason`: untrusted plain text from CVBuilderKit when `inboxState` is `rejected` (clamped to 1,000 characters, stored as data only), else `null`; `inbox pull` also moves matching local `new`/`potential` jobs to `skipped`.
 - `unstoreableForRemote`: true when the job has a required non-sensitive answer that cannot be stored remotely (such as a non-numeric salary text range or a long `>100`-option dropdown), which keeps `action` at `assisted-send` rather than `remote-send`.
 - `pdfRequiredRevision`: the approved `inboxRevision` that was waiting for a generated PDF (set when `inbox verify` returns `needsPdf`, cleared on a new revision or when verified without needing a generated PDF), so another PDF cannot be used for that approval.
+- `approvalDrift`: `{ revision, reason }` or `null` (where `reason` is one of `job-copy-changed`, `job-copy-deleted`, `job-copy-replaced`, `job-copy-skipped`, `job-copy-off`, `job-copy-source-changed`, `job-copy-warning-missing`, or `null`). Kept while `inboxState` stays `approved` at the same `revision`, or updated to the new revision across `found` transitions until re-prepared or approved at a new revision; cleared by `needsPdf`, `cv-not-listed`, `cv-pdf-replaced`, or a valid `inbox verify`. Approval identity is the approved `cvId`, so an approved normal CV survives turning per-job CV matching on, and editing the source CV does not end an approved copy's approval; a copy's approval ends when the copy is edited or deleted on CVBuilderKit, replaced or redone, skipped, when the profile's source CV changes, when per-job CV matching is turned off, or when a flagged copy lacks its warning on CVBuilderKit.
 - `verifiedApproval`: set by `inbox verify` when the approval passes all exact-material checks, and cleared on drift, rejection, or completion; a missing or old generated PDF also clears it while keeping `inboxState: "approved"` and returning `needsPdf` (`reprepare: false`). `inbox verify` and `inbox claim` refuse to claim a LinkedIn Easy Apply approval while a LinkedIn rest is active (`inbox verify` returns `driftReasons: ["linkedin-rest"]` with no `consumeArgs`, leaving `inboxState: "approved"`, and `inbox claim` throws a `UserError`).
 - `activeClaim`: `null` except while `inboxState` is `sending` after `inbox claim`, holding `{ applicationId, attemptId, approvedRevision, sendingRevision, claimedAt }` so definite pre-submit failures (including `apply send` exit 2) can be reported via `report_job_submission(..., outcome: "failed")` and `inbox report`, and unknown outcomes stay in `sending` without resending.
 - `lastSyncedAt` and `updatedAt`: UTC timestamps.

@@ -183,9 +183,12 @@ After `create_cv_variant` succeeds with `cvId`:
 This flow makes a separate, honest copy of the user's CV on CVBuilderKit for one good job right before applying, without adding a search profile.
 - **Turning it on or off**: when the user asks to match their CV to each good job, run `<cv-apply> cv job-copy on` and tell them the `note` it prints in plain words.
   When they ask to stop matching their CV to jobs, run `<cv-apply> cv job-copy off`.
-- **When to run**: run this only right before `apply prepare` or `apply handoff` for one job the user is applying to, never while searching or shortlisting, and not while a LinkedIn Easy Apply form is still unread (`form.progress` is `"unread"`).
-1. Call `list_cvs` and run `<cv-apply> cv job-copy plan <jobId>` (passing `--unattended` in an unattended run) with the unchanged `list_cvs` JSON as one line inside a quoted heredoc.
-   - `off`, `approved` and `skipped`: go on without a copy.
+- **When to run**: run this only right before `apply prepare`, `apply handoff`, or preparing a job for the job inbox (`inbox push plan --prepare`), never while searching or shortlisting.
+  Before `apply prepare` or `apply handoff`, do not run this while a LinkedIn Easy Apply form is still unread (`form.progress` is `"unread"`).
+  When preparing a job for the job inbox, an unread LinkedIn Easy Apply form does not matter, and `--unattended` is never passed (also in an unattended run, because the person checks the copy when approving).
+1. Call `list_cvs` and run `<cv-apply> cv job-copy plan <jobId>` (passing `--unattended` only in a normal unattended apply run, never before `inbox push plan`) with the unchanged `list_cvs` JSON as one line inside a quoted heredoc.
+   - `off` and `skipped`: go on without a copy.
+   - `approved`: go on without a copy; an approved job sends exactly the CV the user approved.
    - `not-eligible`: make no copy and tell the user the blockers in `blockers`.
    - `no-description`: ask the user to paste the job post, or run `<cv-apply> cv job-copy skip <jobId>` to send their normal CV.
    - `choose-source`: ask which CVBuilderKit CV from `options` to copy, explaining that name, contact details and work history come from that CV and not from their PDF.
@@ -203,13 +206,15 @@ This flow makes a separate, honest copy of the user's CV on CVBuilderKit for one
    Then run `<cv-apply> cv job-copy check <jobId>` with `{"source": <get_cv result>, "draft": <create_cv_variant arguments>, "review": <the review>}` as one line on stdin.
    When it returns `action: "fix-draft"`, fix every problem in `problems` and run the automatic review and `cv job-copy check` again.
 4. When `verdict` is `"passed"`, create the copy with Step 5.
-   When `verdict` is `"flagged"` and the user is there, follow Step 4b and show `changes` and `missing` before creating it; in an unattended run do not create it, and leave the job for the user.
+   When `verdict` is `"flagged"`, if you are preparing the job for the job inbox, create the copy with Step 5 without waiting, because CVBuilderKit shows the warning at the top of the fit summary and nothing is sent before the person approves that exact copy.
+   Otherwise, when `verdict` is `"flagged"` and the user is there, follow Step 4b and show `changes` and `missing` before creating it; in a normal unattended run do not create it, and leave the job for the user.
 5. After Step 5 succeeds, run `<cv-apply> cv job-copy record <jobId>` with the `create_cv_variant` result on stdin.
    Skip Step 6 because this copy never gets a search profile.
 6. Make its PDF with `<cv-apply> pdf generate <profileId> --job <jobId>` as setup step 10 describes, passing the copy's own `updatedAt` from a fresh `list_cvs`.
 7. Tell the user in short plain lines which CV will be sent and which CV it was made from, what changed (headline, summary, and skills moved or left out), and what the job asks for that their CV does not show.
 - If the user does not like the copy, run `<cv-apply> cv job-copy redo <jobId>` and plan again.
 - If the user wants their normal CV for this job instead, run `<cv-apply> cv job-copy skip <jobId>`.
+- After `redo` or `skip` on a job already approved in the job inbox with the job's own copy, that approval no longer counts, so prepare the job for the job inbox again (`inbox push plan <jobId> --prepare`, `save_inbox_job`, `inbox push record <jobId>`) and ask the user for a new approval. When the approved CV is the user's normal CV, it keeps being sent until the user takes that approval back on CVBuilderKit, after which a copy can be made.
 - When `create_cv_variant` returns `cv_limit_reached`, do not stop the job.
   Offer three numbered choices:
   1. Remove copies from finished jobs (`<cv-apply> cv job-copy list` with the `list_cvs` JSON shows them; delete only through `references/setup.md` "Remove or replace a CV", and never delete a copy with `inUse` `true`).
