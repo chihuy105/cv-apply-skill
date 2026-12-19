@@ -3,6 +3,8 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, s
 import { join } from 'node:path';
 import { countryCode, countryName, isRegionName, parseCountryInput, placeParts } from './countries.mjs';
 import { normalizeText } from './dedupe.mjs';
+import { readDescriptionText } from './descriptions.mjs';
+import { resolvePlaceCountries } from './location.mjs';
 import { applicantOf } from './settings.mjs';
 import {
   JOB_SOURCES,
@@ -21,6 +23,7 @@ import {
   verifiedJobIds,
 } from './sources.mjs';
 import { SCHEMA_VERSION, UserError, readDocument, readOptionalDocument, updateDocument, withLock } from './store.mjs';
+import { requiresWorkElsewhere } from './work-rights.mjs';
 
 export const SCOPES = ['never', 'region', 'currency', 'global'];
 export const MAX_QUESTIONS = 2000;
@@ -659,6 +662,26 @@ function placeCountry(location) {
   return isRegionName(place.query.split(', ').at(-1)) ? null : place.country;
 }
 
+function jobOnlyCountry(job) {
+  const country = placeCountry(job?.location);
+  if (!country) return null;
+  const resolved = resolvePlaceCountries(job?.location);
+  if (resolved.length !== 1 || resolved[0] !== country) return null;
+  if (requiresWorkElsewhere(job?.descriptionText, country)) return null;
+  return country;
+}
+
+function fieldRegionKey(job, field, classified) {
+  const base = regionKey(job?.location);
+  if (base === null) return null;
+  if (classified?.category !== 'work-authorisation') return base;
+  if (splitCountries(field?.label).codes.size > 0) return base;
+  const resolved = resolvePlaceCountries(job?.location);
+  if (resolved.length > 1) return null;
+  if (resolved.length === 1 && requiresWorkElsewhere(job?.descriptionText, resolved[0])) return null;
+  return base;
+}
+
 function workIntent(label) {
   const { codes, rest, collision } = splitCountries(label);
   if (collision || codes.size > 1) return null;
@@ -806,7 +829,7 @@ export function matchStandard({ standard = [], applicant = null, field, classifi
     if (choice && willingToRelocate(words)) found = fromEntry(standardEntry(standard, 'relocation'), 'global');
   } else if (classified.category === 'work-authorisation') {
     const intent = choice ? workIntent(field.label) : null;
-    const country = intent ? intent.country ?? placeCountry(job?.location) : null;
+    const country = intent ? intent.country ?? jobOnlyCountry(job) : null;
     if (country) found = fromEntry(standardEntry(standard, intent.topic, country), 'region');
   } else if (classified.category === 'other') {
     found = applicantPlace(field, kind, applicant);
@@ -890,7 +913,7 @@ export function resolveField({ bank, field, job, jobs = {}, standard = [], appli
   };
   const entry = findBankEntryForField(bank, field);
   if (!entry || entry.answers.length === 0) return fallback('no-answer');
-  const context = { field, classified, jobId: job.id, verifiedIds: ids, region: regionKey(job.location), currency: currencyKey(field.label) };
+  const context = { field, classified, jobId: job.id, verifiedIds: ids, region: fieldRegionKey(job, field, classified), currency: currencyKey(field.label) };
   const usable = [];
   let reason = null;
   let hasUsableSameJob = false;
@@ -924,7 +947,8 @@ export function resolveForm(home, jobId, { routeId = null, route = null, config 
   const bank = bankOf(questionsDoc);
   const standard = standardOf(questionsDoc);
   const applicant = applicantOf(cfg ?? readDocument(home, 'config'));
-  const questions = form.fields.map((field) => resolveField({ bank, field, job: { ...(job ?? { location: null }), id: canonicalId }, jobs, standard, applicant, verifiedIds }));
+  const jobContext = { ...(job ?? { location: null }), id: canonicalId, descriptionText: job ? readDescriptionText(home, job) : null };
+  const questions = form.fields.map((field) => resolveField({ bank, field, job: jobContext, jobs, standard, applicant, verifiedIds }));
   const toAsk = questions.filter((question) => question.answer.state === 'ask');
   const counts = {
     questions: questions.length,
@@ -966,6 +990,7 @@ export function answerQuestion(home, input, { now = new Date().toISOString(), ro
   if (input.fieldKey !== undefined && typeof input.fieldKey !== 'string') throw new UserError('fieldKey must be text.');
   const { job, jobs, canonicalId, formId, verifiedIds } = resolveJobAndFormId(home, requestedId, { route, config: readConfigSafe(home) });
   if (!job) throw new UserError(`${requestedId} is not in jobs.json.`);
+  const jobContext = { ...job, id: canonicalId, descriptionText: readDescriptionText(home, job) };
   const form = loadForm(home, formId, { missingJobId: canonicalId });
   const fieldIndex = form.fields.findIndex((item) => item.questionId === input.questionId && (input.fieldKey === undefined || item.fieldKey === input.fieldKey));
   const field = fieldIndex >= 0 ? form.fields[fieldIndex] : null;
@@ -988,7 +1013,7 @@ export function answerQuestion(home, input, { now = new Date().toISOString(), ro
     const prevResolved = resolveField({
       bank: bankOf(prevQuestionsDoc),
       field,
-      job: { ...job, id: canonicalId },
+      job: jobContext,
       jobs,
       standard: standardOf(prevQuestionsDoc),
       applicant: applicantOf(cfg ?? readDocument(home, 'config')),
@@ -1012,7 +1037,7 @@ export function answerQuestion(home, input, { now = new Date().toISOString(), ro
       const defaultKey = reuseKey({
         scope: classified.scopes[0],
         jobId: canonicalId,
-        region: classified.scopes[0] === 'region' ? regionKey(job.location) : null,
+        region: classified.scopes[0] === 'region' ? fieldRegionKey(jobContext, field, classified) : null,
         currency: classified.scopes[0] === 'currency' ? currencyKey(field.label) : null,
       });
       if (!defaultKey.startsWith('job:') && entry.answers.some((item) => reuseKey(item) === defaultKey && item.kind === 'text' && !valueFitsNumberInput(item.value))) {
@@ -1026,7 +1051,7 @@ export function answerQuestion(home, input, { now = new Date().toISOString(), ro
       ...(field.search === true ? { search: true } : {}),
       scope,
       jobId: canonicalId,
-      region: scope === 'region' ? regionKey(job.location) : null,
+      region: scope === 'region' ? fieldRegionKey(jobContext, field, classified) : null,
       currency: scope === 'currency' ? currencyKey(field.label) : null,
       source,
       draftable: classified.draftable,
