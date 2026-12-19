@@ -163,6 +163,14 @@ const MULTI_WORD_FORBIDDEN = new Set([
   'or', 'va', 'hoac', 'in', 'within', 'for', 'from', 'either', 'following',
   'countries', 'our', 'only', 'the', 'a', 'an', 'both', 'near', 'around', 'mainland',
   'greater', 'one', 'any',
+  'are', 'is', 'was', 'were', 'be', 'been', 'being', 'can', 'could', 'may', 'might',
+  'will', 'would', 'should', 'must', 'do', 'does', 'did', 'have', 'has', 'had',
+  'welcome', 'apply', 'encouraged', 'team', 'teams', 'office', 'offices',
+  'based', 'located', 'living', 'residing', 'work', 'working',
+  'citizens', 'citizen', 'residents', 'resident', 'nationals', 'national',
+  'candidates', 'applicants', 'contractors', 'people', 'talent', 'workers',
+  'engineers', 'developers', 'employees', 'staff', 'startups', 'market',
+  'hours', 'client', 'clients', 'partners', 'partner', 'portal',
 ]);
 
 const ONLY_FILLER_WORDS = new Set([
@@ -177,9 +185,12 @@ const ONLY_FILLER_WORDS = new Set([
 
 const SELF_PHRASE_PATTERNS = [
   /^your\s+(?:current\s+)?country\s+of\s+residence\b/i,
-  /^the\s+country\s+(?:where|in\s+which)\s+you\s+(?:live|reside|are\s+based)\b/i,
+  /^the\s+country\s+(?:(?:where|in\s+which)\s+)?you\s+(?:live|reside|are\s+based|are\s+located)\b/i,
+  /^the\s+country\s+(?:that\s+)?you\s+(?:live|reside|are\s+based|are\s+located)\s+in\b/i,
+  /^where\s+you\s+(?:live|reside|are\s+based|are\s+located)\b/i,
   /^your\s+home\s+country\b/i,
   /^your\s+own\s+country\b/i,
+  /^your\s+(?:current\s+)?country\b(?!\s+of\s+(?:origin|birth|citizenship))/i,
 ];
 
 const UNNAMED_PHRASE_PATTERNS = [
@@ -188,7 +199,12 @@ const UNNAMED_PHRASE_PATTERNS = [
   /^this\s+country\b/i,
   /^this\s+location\b/i,
   /^the\s+country\b/i,
+  /^a\s+country\b/i,
+  /^one\s+of\s+the\s+countries\b/i,
+  /^countries\s+where\b/i,
 ];
+
+const REFERENTIAL_COUNTRIES_RE = /^(?:one\s+of\s+)?(?:these|those)\s+countries\b/i;
 
 const VI_SENTENCE_RE = /\b(?:ung\s+vien|phai|bat\s+buoc|yeu\s+cau|can\s+phai|can\s+co|da\s+co|co\s+san|chi\s+tuyen|chi\s+nhan|chi\s+danh\s+cho|chi\s+ap\s+dung\s+cho|sinh\s+song|cu\s+tru|lam\s+viec|quoc\s+tich|giay\s+phep|bao\s+lanh|ho\s+tro|tai\s+tro|thi\s+thuc|tu\s+cach|duoc\s+phep|the\s+xanh|ho\s+chieu|dinh\s+cu|co\s+mat|khong|tai|hoac|nguoi|viet\s+nam|cong\s+ty|vi\s+tri|cong\s+viec|uu\s+tien|hop\s+phap|truc\s+tiep|van\s+phong)\b/;
 
@@ -204,8 +220,11 @@ const RTW_ANCHOR_SPECS = [
   { group: 'permission', re: /\brights?\s+to\s+live\s+and\s+work\b/gi },
   { group: 'permission', re: /\brights?\s+to\s+work\b/gi },
   { group: 'permission', re: /\b(?:(?:legally|lawfully|currently|already|permanently)\s+)?authori[sz]ed\s+to\s+work\b/gi },
+  { group: 'permission', re: /\b(?:(?:legally|lawfully)\s+)?authori[sz]ation\s+to\s+work\b/gi },
+  { group: 'permission', re: /\b(?:(?:legally|lawfully)\s+)?permission\s+to\s+work\b/gi },
   { group: 'permission', re: /\blegally\s+authori[sz]ed\b/gi },
   { group: 'soft-allow', re: /\b(?:(?:legally|lawfully)\s+)?(?:eligible|entitled|permitted|allowed)\s+to\s+work\b/gi },
+  { group: 'soft-allow', re: /\b(?:(?:legally|lawfully)\s+able\s+to\s+work|able\s+to\s+work\s+(?:legally|lawfully)|(?:legally|lawfully)\s+work)\b/gi },
   { group: 'permission', re: /\b(?:(?:legally|lawfully)\s+)?cleared\s+to\s+work\b/gi },
   { group: 'permission', re: /\beligibility\s+to\s+work\b/gi },
   { group: 'permission', re: /\bwork\s+permits?\b/gi },
@@ -226,11 +245,12 @@ const RTW_ANCHOR_SPECS = [
   { group: 'green-card', re: /\bgreen\s+cards?\b/gi },
 ];
 
-const LIVING_STRONG_RE = /\b(?:must|needs?\s+to|have\s+to|has\s+to|required\s+to|should)\s+(?:(?:be|currently|already|also|physically|permanently|legally|all)\s+){0,3}(?:based|located|live|living|reside|residing|resident|present|domiciled)\s+(?:in|within)\b/gi;
-const LIVING_PHRASE_STRONG_RE = /\b(?:fully\s+)?remote(?:\s+(?:role|position|job))?\s+within\b|\bwork\s+from\s+anywhere\s+(?:in|within)\b|\bonly\s+(?:hire|hiring|consider|considering|accept|accepting|open\s+to)\b(?:\s+\w+){0,4}?\s+(?:(?:based|located|living|residing)\s+)?(?:in|within|from)\b|\bopen\s+only\s+to\b(?:\s+\w+){0,4}?\s+(?:(?:based|located|living|residing)\s+)?(?:in|within|from)\b|\b(?:hire|hiring|consider|accept|open)\s+only\s+(?:to\s+)?(?:\w+\s+){0,3}(?:in|within|from)\b|\b(?:candidates|applicants)\s+(?:based|located|living|residing)\s+(?:in|within|from)\b(?=[^.!;?\n]*\bonly\b)/gi;
+const LIVING_STRONG_RE = /\b(?:must|needs?\s+to|have\s+to|has\s+to|required\s+to|should)\s+(?:(?:be|currently|already|also|physically|permanently|legally|all)\s+){0,3}(?:(?:based|located|live|living|reside|residing|resident|present|domiciled)\s+(?:in|within)|(?:in|within))\b/gi;
+const LIVING_PRE_BASED_STRONG_RE = /\b(?:must|needs?\s+to|have\s+to|has\s+to|required\s+to|should)\s+(?:(?:currently|already|also|physically|permanently|legally|all)\s+){0,3}be\s+(?:(?:currently|already|also|physically|permanently|legally)\s+){0,2}(?=[\w-]{2,}[-\s]+based\b)/gi;
+const LIVING_PHRASE_STRONG_RE = /\b(?:fully\s+)?remote(?:\s+(?:role|position|job))?\s+within\b|\bwork\s+from\s+anywhere\s+(?:in|within)\b|\bonly\s+(?:able\s+to\s+)?(?:hire|hiring|employ|employing|consider|considering|accept|accepting|open\s+to|recruit(?:ing)?)\b(?:\s+[\w'-]+){0,5}?\s+(?:based|located|living|residing)\s+(?:in|within|from)\b|\bonly\s+(?:able\s+to\s+)?(?:hire|hiring|employ|employing|consider|considering|accept|accepting|open\s+to|recruit(?:ing)?)\b(?:\s+(?:people|candidates|applicants|talent|engineers|developers|staff|employees|remotely))?\s+(?:in|within|from)\b|\bopen\s+only\s+to\b(?:\s+\w+){0,4}?\s+(?:(?:based|located|living|residing)\s+)?(?:in|within|from)\b|\b(?:hire|hiring|consider|accept|open)\s+only\s+(?:to\s+)?(?:\w+\s+){0,3}(?:in|within|from)\b|\b(?:candidates|applicants)\s+(?:based|located|living|residing)\s+(?:in|within|from)\b(?=[^.!;?\n]*\bonly\b)/gi;
 const LIVING_WEAK_RE = /\bremote\s+in\b/gi;
 
-const VI_LIVING_RE = /\b(?:phai|bat\s+buoc|yeu\s+cau|can\s+phai|chi\s+tuyen|chi\s+nhan|chi\s+danh\s+cho|chi\s+ap\s+dung\s+cho)\b(?:\s+\w+){0,5}?\s+(?:(?:sinh\s+song|song|cu\s+tru|lam\s+viec(?:\s+truc\s+tiep)?|co\s+mat|dinh\s+cu|o)\s+(?:tai|o)|ung\s+vien\s+(?:tai|o|den\s+tu))\b/gi;
+const VI_LIVING_RE = /\b(?:phai|bat\s+buoc|yeu\s+cau|can\s+phai|chi\s+tuyen|chi\s+nhan|chi\s+danh\s+cho|chi\s+ap\s+dung\s+cho)\b(?:\s+\w+){0,5}?\s+(?:(?:sinh\s+song|song|cu\s+tru|lam\s+viec(?:\s+truc\s+tiep)?|co\s+mat|dinh\s+cu)\s+(?:tai|o)|\bo(?:\s+tai)?\b|ung\s+vien\s+(?:tai|o|den\s+tu))\b/gi;
 const VI_NATIONAL_RE = /\b(?:chi\s+tuyen|chi\s+nhan|chi\s+danh\s+cho|phai(?:\s+(?:co|la))?|bat\s+buoc(?:\s+(?:co|la))?|yeu\s+cau(?:\s+(?:co|la))?)\b(?:\s+\w+){0,4}?\s+(?:nguoi|quoc\s+tich)\b/gi;
 const VI_RTW_PLACE_RE = /\b(?:quyen|giay\s+phep|visa|thi\s+thuc|tu\s+cach|duoc\s+phep)\s+(?:lam\s+viec|lao\s+dong|cu\s+tru)(?:\s+hop\s+phap)?\s+(?:tai|o|cho)\b/gi;
 const VI_DIRECT_PERMIT_RE = /\b(?:giay\s+phep\s+lao\s+dong|visa|thi\s+thuc|quoc\s+tich|the\s+xanh|ho\s+chieu)\b(?:\s+(?:tai|o|cua|cho))?/gi;
@@ -407,6 +427,11 @@ function resolveTokenGroup(wordTokens, { isVietnamese }) {
     return { countries: [], regions: [CUSTOM_MULTI_REGIONS[lowerPhrase]] };
   }
 
+  const hasUnallowedLowerWord = wordTokens.some(
+    (t, idx) => idx > 0 && !/^[A-Z]/.test(t.text) && t.lower !== 'of' && t.lower !== 'and',
+  );
+  if (hasUnallowedLowerWord) return null;
+
   const hasDisallowedShortCode = wordTokens.some(
     (t) => /^[A-Z]{2,3}$/.test(t.text) && !Object.hasOwn(UPPER_COUNTRY_CODES, t.text) && !Object.hasOwn(UPPER_REGION_CODES, t.text),
   );
@@ -436,12 +461,44 @@ function isUnreadCandidateToken(tok, allCapsSentence) {
   return true;
 }
 
+function extractSentencePriorPlaces(sentence, beforeOffset, { isVietnamese }) {
+  const prefix = sentence.slice(0, beforeOffset);
+  const tokens = tokenizeSentence(prefix);
+  const countries = new Set();
+  const regions = new Set();
+  for (let i = 0; i < tokens.length; i += 1) {
+    if (tokens[i].isPunct) continue;
+    let matched = false;
+    for (let size = Math.min(4, tokens.length - i); size >= 1; size -= 1) {
+      const slice = tokens.slice(i, i + size);
+      if (slice.some((t) => t.isPunct)) continue;
+      const res = resolveTokenGroup(slice, { isVietnamese });
+      if (res) {
+        for (const c of res.countries) countries.add(c);
+        for (const r of res.regions) regions.add(r);
+        i += size - 1;
+        matched = true;
+        break;
+      }
+    }
+    if (matched) continue;
+  }
+  return { countries: [...countries].sort(), regions: [...regions].sort() };
+}
+
 function readPlaceListForward(tokens, startIdx, sentence, { isVietnamese }) {
   const tailSlice = startIdx < tokens.length ? sentence.slice(tokens[startIdx].start) : '';
   for (const pat of SELF_PHRASE_PATTERNS) {
     if (pat.test(tailSlice)) {
       return { special: 'self', countries: [], regions: [], unreadPlaces: [], consumedTo: startIdx, lastPlaceEnd: null, orRelocate: false, isTimeZone: false };
     }
+  }
+  if (REFERENTIAL_COUNTRIES_RE.test(tailSlice)) {
+    const prior = extractSentencePriorPlaces(sentence, tokens[startIdx].start, { isVietnamese });
+    if (prior.countries.length > 0 || prior.regions.length > 0) {
+      return { special: null, countries: prior.countries, regions: prior.regions, unreadPlaces: [], consumedTo: startIdx, lastPlaceEnd: null, orRelocate: false, isTimeZone: false };
+    }
+    return { special: 'unnamed', countries: [], regions: [], unreadPlaces: [], consumedTo: startIdx, lastPlaceEnd: null, orRelocate: false, isTimeZone: false };
   }
   for (const pat of UNNAMED_PHRASE_PATTERNS) {
     if (pat.test(tailSlice)) {
@@ -651,11 +708,27 @@ function hasGovWordForAnchor(plain, sentence, anchorStart, afterPlaceOffset, tok
   return { gov: false, onlyStart: false };
 }
 
+function isNonEmploymentVisaSentence(plain) {
+  const hasExplicitWorkSponsor = /\b(?:work\s+visa|work\s+permit|immigration|employment|h-?1b|giay\s+phep\s+lao\s+dong|bao\s+lanh)\b/.test(plain);
+  if (hasExplicitWorkSponsor) return false;
+  const hasPaymentVisa = /\bvisa\s+(?:card|cards|debit|credit|payment|payments|fee|fees|billing|checkout|integration|api|gateway)\b|\b(?:mastercard|napas|amex|jcb|paypal|stripe|vnpay|momo|zalopay|credit|debit|payment|thanh\s+toan|the|cong\s+thanh\s+toan)\b[^.!;?\n]{0,30}\bvisa\b|\bvisa\b[^.!;?\n]{0,30}\b(?:mastercard|napas|amex|jcb|paypal|stripe|vnpay|momo|zalopay|credit|debit|card|cards|thanh\s+toan)\b/.test(plain);
+  const hasTravelVisa = /\b(?:travel|tourist|visitor|business\s+trip|company\s+trip|trips?|conference|vacation|holiday|du\s+lich|cong\s+tac)\b[^.!;?\n]{0,30}\b(?:visa|visas|thi\s+thuc)\b|\b(?:visa|visas|thi\s+thuc)\b[^.!;?\n]{0,30}\b(?:trips?|travel|tourist|company\s+trip|business\s+trip|du\s+lich|cong\s+tac)\b/.test(plain);
+  return hasPaymentVisa || hasTravelVisa;
+}
+
 function extractSponsorshipStatements(plain, { isQuestion, hasConditionalWord }) {
+  if (isNonEmploymentVisaSentence(plain)) return [];
   const hasEventSponsorOnly = /\b(?:event|events|brand|brands|project|projects|sports?|community|conference|conferences|charity|podcast)\s+sponsorship\b|\bsponsorship\s+(?:of|for)\s+(?:an?\s+|the\s+)?(?:event|events|brand|brands|project|projects|sports?|community|conference|conferences|charity|podcast)\b/.test(plain);
   const hasTopic = /\b(?:visa|work\s+permit|immigration|employment|h-?1b)\s+sponsor(?:ship|s|ed|ing)?\b|\bvisa\s+(?:support|assistance)\b|\bsponsor(?:s|ed|ing)?\b[^.!;?\n]{0,35}\b(?:visas?|work\s+permits?|h-?1b)\b|\b(?:bao\s+lanh|ho\s+tro|tai\s+tro|xin)\b(?:\s+\w+){0,3}\s+(?:visa|thi\s+thuc|giay\s+phep\s+lao\s+dong)\b/.test(plain)
-    || (!hasEventSponsorOnly && /\bsponsorship\b/.test(plain) && /\b(?:require\w*|need\w*|provide\w*|offer\w*|available|unable|without|now\s+or\s+in\s+the\s+future)\b/.test(plain));
+    || (!hasEventSponsorOnly && /\bsponsorship\b/.test(plain) && /\b(?:requir(?:e\w*|ing)|need\w*|provid(?:e\w*|ing)|offer\w*|available|unable|without|now\s+or\s+in\s+the\s+future)\b/.test(plain));
   if (!hasTopic) return [];
+
+  if (
+    /\b(?:this|the)\s+(?:role|position|job|vacancy)\s+(?:does\s+not|doesn't|will\s+not|won't)\s+(?:require|need)\b/.test(plain)
+    || /\b(?:visa\s+)?sponsorship\s+is\s+not\s+(?:required|needed|necessary)\b/.test(plain)
+  ) {
+    return [];
+  }
 
   if (/\b(?:no|not|cannot|unable|without|never|khong)\b|n't\b/.test(plain)) {
     return [{ kind: 'sponsorship-refused', strong: false, countries: [], regions: [], unreadPlaces: [] }];
@@ -678,17 +751,28 @@ function tryOnlyPlaceStatement(sentence, plain, tokens, { isVietnamese, isQuesti
   if (!/\bonly\b/.test(plain) || /\bnot\s+only\b/.test(plain) || EXCLUSION_RE.test(plain)) return null;
   if (NEGATED_NEED_BEFORE_RE.test(plain)) return null;
 
-  for (let idx = 0; idx < tokens.length; idx += 1) {
-    if (tokens[idx].isPunct || tokens[idx].lower !== 'only') continue;
+  const onlyTokens = tokens.flatMap((t) => {
+    const basedMatch = !t.isPunct ? /^(.+)-based$/i.exec(t.text) : null;
+    if (basedMatch) {
+      return [
+        { text: basedMatch[1], lower: basedMatch[1].toLowerCase(), start: t.start, end: t.start + basedMatch[1].length, isPunct: false },
+        { text: 'based', lower: 'based', start: t.start + basedMatch[1].length + 1, end: t.end, isPunct: false },
+      ];
+    }
+    return [t];
+  });
+
+  for (let idx = 0; idx < onlyTokens.length; idx += 1) {
+    if (onlyTokens[idx].isPunct || onlyTokens[idx].lower !== 'only') continue;
 
     let fwdStart = idx + 1;
-    while (fwdStart < tokens.length && !tokens[fwdStart].isPunct && ONLY_FILLER_WORDS.has(tokens[fwdStart].lower)) {
+    while (fwdStart < onlyTokens.length && !onlyTokens[fwdStart].isPunct && ONLY_FILLER_WORDS.has(onlyTokens[fwdStart].lower)) {
       fwdStart += 1;
     }
-    if (fwdStart < tokens.length) {
-      const fwd = readPlaceListForward(tokens, fwdStart, sentence, { isVietnamese });
+    if (fwdStart < onlyTokens.length) {
+      const fwd = readPlaceListForward(onlyTokens, fwdStart, sentence, { isVietnamese });
       if (!fwd.isTimeZone && (fwd.countries.length > 0 || fwd.regions.length > 0)) {
-        const restOk = tokens.every((t, ti) => t.isPunct || ti === idx || (ti >= fwdStart && ti < fwd.consumedTo) || ONLY_FILLER_WORDS.has(t.lower));
+        const restOk = onlyTokens.every((t, ti) => t.isPunct || ti === idx || (ti >= fwdStart && ti < fwd.consumedTo) || ONLY_FILLER_WORDS.has(t.lower));
         if (restOk) {
           return {
             kind: 'place',
@@ -702,13 +786,13 @@ function tryOnlyPlaceStatement(sentence, plain, tokens, { isVietnamese, isQuesti
     }
 
     let bwdEnd = idx;
-    while (bwdEnd > 0 && !tokens[bwdEnd - 1].isPunct && ONLY_FILLER_WORDS.has(tokens[bwdEnd - 1].lower)) {
+    while (bwdEnd > 0 && !onlyTokens[bwdEnd - 1].isPunct && ONLY_FILLER_WORDS.has(onlyTokens[bwdEnd - 1].lower)) {
       bwdEnd -= 1;
     }
     if (bwdEnd > 0) {
-      const bwd = readPlaceListBackward(tokens, bwdEnd, { isVietnamese });
+      const bwd = readPlaceListBackward(onlyTokens, bwdEnd, { isVietnamese });
       if (bwd.countries.length > 0 || bwd.regions.length > 0) {
-        const restOk = tokens.every((t, ti) => t.isPunct || ti === idx || (ti >= bwd.consumedFrom && ti < bwdEnd) || ONLY_FILLER_WORDS.has(t.lower));
+        const restOk = onlyTokens.every((t, ti) => t.isPunct || ti === idx || (ti >= bwd.consumedFrom && ti < bwdEnd) || ONLY_FILLER_WORDS.has(t.lower));
         if (restOk) {
           return {
             kind: 'place',
@@ -774,6 +858,34 @@ function parseSentence(sentence) {
     }
   }
 
+  LIVING_PRE_BASED_STRONG_RE.lastIndex = 0;
+  for (const m of sentence.matchAll(LIVING_PRE_BASED_STRONG_RE)) {
+    const anchorStart = m.index;
+    const anchorEnd = anchorStart + m[0].length;
+    const fwdIdx = tokenIndexAtOrAfter(tokens, anchorEnd);
+    const expandedTokens = tokens.slice(fwdIdx).flatMap((t) => {
+      const basedMatch = !t.isPunct ? /^(.+)-based$/i.exec(t.text) : null;
+      if (basedMatch) {
+        return [
+          { text: basedMatch[1], lower: basedMatch[1].toLowerCase(), start: t.start, end: t.start + basedMatch[1].length, isPunct: false },
+          { text: 'based', lower: 'based', start: t.start + basedMatch[1].length + 1, end: t.end, isPunct: false },
+        ];
+      }
+      return [t];
+    });
+    const fwd = readPlaceListForward(expandedTokens, 0, sentence, { isVietnamese });
+    if (fwd.isTimeZone) continue;
+    if (hasNegatedNeed(plain, anchorStart, anchorEnd, fwd.lastPlaceEnd ?? anchorEnd)) continue;
+    let strong = true;
+    if (isQuestion || hasConditionalWord || hasSubgroup || hasHelpBefore(plain, anchorStart) || fwd.orRelocate) {
+      strong = false;
+    }
+    if (fwd.countries.length > 0 || fwd.regions.length > 0) {
+      out.push({ kind: 'place', strong, countries: fwd.countries, regions: fwd.regions, unreadPlaces: [] });
+      hasPlaceOrUnnamedInSentence = true;
+    }
+  }
+
   const coveredRanges = [];
   for (const spec of RTW_ANCHOR_SPECS) {
     spec.re.lastIndex = 0;
@@ -797,6 +909,18 @@ function parseSentence(sentence) {
         const fwdIdx = tokenIndexAtOrAfter(tokens, fwdStartChar);
         fwd = readPlaceListForward(tokens, fwdIdx, sentence, { isVietnamese });
         if (fwd.isTimeZone) continue;
+      }
+      if (!fwd.special && fwd.countries.length === 0 && fwd.regions.length === 0 && fwd.unreadPlaces.length === 0) {
+        const delayedPrep = /^\s*[^,;.!?]{1,40}?\b(?:in|within)\s+/i.exec(afterAnchor);
+        if (delayedPrep && !/\b(?:and|or|not)\b/i.test(delayedPrep[0])) {
+          const fwdStartChar = anchorEnd + delayedPrep[0].length;
+          const fwdIdx = tokenIndexAtOrAfter(tokens, fwdStartChar);
+          const delayedFwd = readPlaceListForward(tokens, fwdIdx, sentence, { isVietnamese });
+          if (delayedFwd.isTimeZone) continue;
+          if (delayedFwd.special || delayedFwd.countries.length > 0 || delayedFwd.regions.length > 0 || delayedFwd.unreadPlaces.length > 0) {
+            fwd = delayedFwd;
+          }
+        }
       }
 
       if (hasNegatedNeed(plain, anchorStart, anchorEnd, fwd.lastPlaceEnd ?? anchorEnd)) continue;
@@ -828,7 +952,7 @@ function parseSentence(sentence) {
       } else if (spec.group === 'green-card' && (gov || onlyStart)) {
         out.push({ kind: 'place', strong, countries: ['US'], regions: [], unreadPlaces: [] });
         hasPlaceOrUnnamedInSentence = true;
-      } else if (spec.group !== 'soft-allow' && strong) {
+      } else if (spec.group !== 'soft-allow' && spec.group !== 'status' && strong) {
         out.push({ kind: 'unnamed', strong: true, countries: [], regions: [], unreadPlaces: [] });
         hasPlaceOrUnnamedInSentence = true;
       }
@@ -844,6 +968,7 @@ function parseSentence(sentence) {
     ]) {
       re.lastIndex = 0;
       for (const m of sentence.matchAll(re)) {
+        if (/\b(?:visa|thi\s+thuc)\b/i.test(m[0]) && isNonEmploymentVisaSentence(plain)) continue;
         const anchorStart = m.index;
         const anchorEnd = anchorStart + m[0].length;
         const fwdIdx = tokenIndexAtOrAfter(tokens, anchorEnd);
@@ -950,6 +1075,28 @@ function statementCoversOwn(stmt, own) {
   });
 }
 
+function descriptionNamesOpenPlaces(description, own) {
+  if (typeof description !== 'string' || !description.trim()) return false;
+  for (const sentence of splitSentences(description)) {
+    const plain = sentence.toLowerCase();
+    if (EO_RE.test(plain)) continue;
+    if (/\b(?:not\s+welcome|cannot\s+apply|can't\s+apply|may\s+not\s+apply|unable\s+to\s+apply)\b/.test(plain)) continue;
+    const tokens = tokenizeSentence(sentence);
+    const isVietnamese = VI_SENTENCE_RE.test(plain);
+    const re = /\b(?:candidates|applicants|contractors|people|talent|remote\s+workers?|engineers?|developers?)\s+(?:(?:based|located|living|residing)\s+)?(?:in|from)\b/gi;
+    for (const m of sentence.matchAll(re)) {
+      const fwdIdx = tokenIndexAtOrAfter(tokens, m.index + m[0].length);
+      const fwd = readPlaceListForward(tokens, fwdIdx, sentence, { isVietnamese });
+      if (fwd.countries.length === 0 && fwd.regions.length === 0) continue;
+      const tail = plain.slice(fwd.lastPlaceEnd ?? (m.index + m[0].length));
+      if (/^\s*(?:,\s*)?(?:are\s+)?(?:welcome|can\s+apply|may\s+apply|are\s+encouraged\s+to\s+apply)\b/.test(tail)) {
+        if (statementCoversOwn({ countries: fwd.countries, regions: fwd.regions }, own)) return true;
+      }
+    }
+  }
+  return false;
+}
+
 function descriptionSaysOpenAnywhere(description) {
   if (typeof description !== 'string' || !description.trim()) return false;
   for (const sentence of splitSentences(description)) {
@@ -1023,6 +1170,7 @@ export function evaluateWorkRights({ job = {}, description = null, allowedCountr
     || descCues.eligibleCountries.some((c) => own.has(c))
     || statements.some((s) => s.kind === 'place' && statementCoversOwn(s, own))
     || statements.some((s) => s.kind === 'self')
+    || descriptionNamesOpenPlaces(description, own)
     || descriptionSaysOpenAnywhere(description);
 
   const locParsed = parseLocation(loc);
