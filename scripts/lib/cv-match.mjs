@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { createDuplicateIndex } from './dedupe.mjs';
 import { readDescriptionText } from './descriptions.mjs';
+import { hasSearchRules, searchRuleIssue } from './firm-limits.mjs';
 import { canonicalTagKey, extractJobTags, isRoleTag, normalizeTag } from './job-tags.mjs';
 import { readLocalCv } from './local-cv.mjs';
 import { normalizeCvUpdatedAt, readGeneratedPdf, readOwnPdf } from './pdf.mjs';
@@ -1272,11 +1273,21 @@ export function decideCvForJob(home, input, { jobId: positionalJobId = null, now
   if (!requestedJobId) return { ...evaluateDecision(home, input, null), saved: false };
 
   return withLock(home, () => {
+    const profilesDoc = readDocument(home, 'profiles');
     const jobsDoc = readDocument(home, 'jobs');
     const job = findJob(jobsDoc, requestedJobId);
-    const result = evaluateDecision(home, input, job);
+    const result = evaluateDecision(home, input, job, { profilesDoc });
     job.cvDecision = cvDecisionRecord(result, job, now);
     writeDocument(home, 'jobs', jobsDoc);
+    const profiles = Array.isArray(profilesDoc?.profiles) ? profilesDoc.profiles : [];
+    const chosenProfile = (result.profileId ? profiles.find((p) => p && p.id === result.profileId) : null)
+      ?? (result.cvId ? profiles.find((p) => p && p.cvId === result.cvId) : null)
+      ?? null;
+    if (hasSearchRules(chosenProfile)) {
+      const description = readDescriptionText(home, job);
+      const reason = searchRuleIssue(job, chosenProfile, { description });
+      return { ...result, searchRules: { ok: reason === null, reason }, saved: true };
+    }
     return { ...result, saved: true };
   });
 }
