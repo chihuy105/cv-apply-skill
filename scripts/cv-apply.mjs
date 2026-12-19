@@ -88,6 +88,21 @@ import { openSignInLink, parseSignInLink } from './lib/sign-in-link.mjs';
 import { addLocalCv, listLocalCvs, readLocalCv, removeLocalCv, showLocalCv } from './lib/local-cv.mjs';
 import { planCvDeletion, recordDeletedCvs } from './lib/cv-delete.mjs';
 import { checkCvForSampleContent } from './lib/sample-content.mjs';
+import {
+  assertNotJobCopy,
+  disableJobCopy,
+  enableJobCopy,
+  jobCopyStatus,
+} from './lib/job-copy.mjs';
+import {
+  checkJobCopy,
+  listJobCopies,
+  planJobCopy,
+  recordJobCopy,
+  redoJobCopy,
+  setJobCopySource,
+  skipJobCopy,
+} from './lib/job-copy-flow.mjs';
 import { systemTimeZone } from './lib/apply-limits.mjs';
 import { autopilotReadiness, checkReachable, normalizeRequestedSites, preflightAutopilot, reportAutopilot, shortlistAutopilot } from './lib/autopilot.mjs';
 import { applySuggestion, clearFeedback, dismissSuggestion, listFeedback, rejectJob, undoFeedback } from './lib/rejection-learning.mjs';
@@ -166,6 +181,15 @@ const USAGE = `Usage: cv-apply <command>
   question sync unbind
   cv match                    (CV tags and job tags as JSON on stdin)
   cv decide [jobId]           (job tags and optional candidates as JSON on stdin)
+  cv job-copy on
+  cv job-copy off
+  cv job-copy plan <jobId> [--unattended] [--allow-same-company]  (fresh list_cvs JSON on stdin)
+  cv job-copy check <jobId>   (source CV, draft args and review JSON on stdin)
+  cv job-copy record <jobId>  (create_cv_variant result as JSON on stdin)
+  cv job-copy skip <jobId>
+  cv job-copy redo <jobId>
+  cv job-copy source <profileId> <cvId>  (fresh list_cvs JSON on stdin)
+  cv job-copy list            (fresh list_cvs JSON on stdin)
   cv check                    (the get_cv result as JSON on stdin; reports CVBuilderKit example content per section)
   cv local add <path>         (copies a PDF CV on this computer into the data folder; prints its local cvId, text and suggested tags)
   cv local show <cvId>
@@ -181,7 +205,7 @@ const USAGE = `Usage: cv-apply <command>
   profile list
   pdf auto <profileId>
   pdf own <profileId> <path>
-  pdf generate <profileId>   (cvUpdatedAt and, when asked for, the print link url as JSON on stdin)
+  pdf generate <profileId> [--job <jobId>]   (cvUpdatedAt and, when asked for, the print link url as JSON on stdin)
   blocklist add <company>...
   blocklist remove <company>...
   blocklist list
@@ -300,8 +324,8 @@ function readHomeState(home, browser, { now = new Date().toISOString(), timeZone
 function cliStatus(home, browser) {
   const abVersion = agentBrowserVersion();
   const environment = probeEnvironment({ agentBrowserVersion: abVersion });
-  const { status, readiness } = readHomeState(home, browser, { abVersion });
-  return { ...status, environment, setupComplete: readiness.setupComplete, readiness: publicReadiness(readiness) };
+  const { config, status, readiness } = readHomeState(home, browser, { abVersion });
+  return { ...status, jobCopy: jobCopyStatus(config), environment, setupComplete: readiness.setupComplete, readiness: publicReadiness(readiness) };
 }
 
 async function cliPreflight(home, { browser, network, beforeConsent = false, sites = [] }) {
@@ -969,6 +993,46 @@ async function run(argv) {
         print(recordDeletedCvs(home, parseJson(readStdin(), 'The cv delete record input')));
         return 0;
       }
+      if (sub === 'job-copy') {
+        const [action, ...args] = rest;
+        if (action === 'on' && args.length === 0) {
+          print(updateDocument(home, 'config', (config) => enableJobCopy(config)));
+          return 0;
+        }
+        if (action === 'off' && args.length === 0) {
+          print(updateDocument(home, 'config', (config) => disableJobCopy(config)));
+          return 0;
+        }
+        if (action === 'plan' && args.length === 1) {
+          print(planJobCopy(home, args[0], parseJson(readStdin(), 'The cv job-copy plan input'), { unattended: values.unattended === true, allowSameCompany: values['allow-same-company'] === true }));
+          return 0;
+        }
+        if (action === 'check' && args.length === 1) {
+          print(checkJobCopy(home, args[0], parseJson(readStdin(), 'The cv job-copy check input')));
+          return 0;
+        }
+        if (action === 'record' && args.length === 1) {
+          print(recordJobCopy(home, args[0], parseJson(readStdin(), 'The cv job-copy record input')));
+          return 0;
+        }
+        if (action === 'skip' && args.length === 1) {
+          print(skipJobCopy(home, args[0]));
+          return 0;
+        }
+        if (action === 'redo' && args.length === 1) {
+          print(redoJobCopy(home, args[0]));
+          return 0;
+        }
+        if (action === 'source' && args.length === 2) {
+          print(setJobCopySource(home, args[0], args[1], parseJson(readStdin(), 'The cv job-copy source input')));
+          return 0;
+        }
+        if (action === 'list' && args.length === 0) {
+          print(listJobCopies(home, parseJson(readStdin(), 'The cv job-copy list input')));
+          return 0;
+        }
+        throw usage();
+      }
       if (sub === 'local') {
         const [action, arg, ...extra] = rest;
         if (action === 'add' && arg !== undefined && extra.length === 0) {
@@ -1004,6 +1068,7 @@ async function run(argv) {
       }
       if (sub === 'upsert' && rest.length === 0) {
         const input = parseJson(readStdin(), 'The profile input');
+        assertNotJobCopy(home, input?.cvId);
         print(updateDocument(home, 'profiles', (doc) => upsertProfile(doc, input, undefined, { localCv: (id) => readLocalCv(home, id) })));
         return 0;
       }
@@ -1030,6 +1095,7 @@ async function run(argv) {
         print(await generatePdf({
           home,
           profileId: rest[0],
+          jobId: values.job ?? null,
           input: parseJson(raw.trim() ? raw : '{}', 'The pdf generate input'),
           agentBrowserVersion: agentBrowserVersion(),
           browserFactory: ({ session, profileDir }) => createAgentBrowser({ bin: process.env.CV_APPLY_AGENT_BROWSER || 'agent-browser', session, profileDir }),

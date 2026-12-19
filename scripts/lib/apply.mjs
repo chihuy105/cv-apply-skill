@@ -18,7 +18,8 @@ import { sampleContentReason } from './sample-content.mjs';
 import { applicantOf, applySettings, companyKey, inboxSettings, isLocalCvId, listApplySources } from './settings.mjs';
 import { SOURCES, collectAppliedKeys, findCanonicalJob, greenhouseRegionOfUrl, identifyJobUrl, jobIdentityKeys, publicRoute, selectApplyRoute, selectFormRoute, verifiedJobIds } from './sources.mjs';
 import { assertNoOpenBrowserApply, isApplicationSynced, parseLiveAccount, pruneHandoff, readAppsSync, readEntryOwner } from './browser-apply.mjs';
-import { readVerifiedInboxApproval, sendStopError } from './inbox.mjs';
+import { readApprovedInboxEntry, readVerifiedInboxApproval, sendStopError } from './inbox.mjs';
+import { jobCopySettings, jobCopyState } from './job-copy.mjs';
 import { SCHEMA_VERSION, UserError, assertNoApplyLock, normalizeRunId, readApplyLock, readDocument, readOptionalDocument, releaseApplyLock, withLock, writeDocument } from './store.mjs';
 
 export const SUBMISSIONS_DIR = 'submissions';
@@ -190,8 +191,9 @@ export function pdfInfo(home, profile, applicant) {
   }
   if (profile.pdf?.autoGenerate === true) {
     const generated = readGeneratedPdf(home, profile.cvId);
-    if (!generated) return { ok: false, reason: `This search profile is set to pdf auto and has no generated CV PDF yet; run pdf generate ${profile.id} first.` };
-    const refusal = sampleContentRefusal(readFileSync(join(home, generated.file)), `run pdf generate ${profile.id} again`);
+    const jobFlag = profile.jobCopy ? ` --job ${profile.jobCopy.jobId}` : '';
+    if (!generated) return { ok: false, reason: `This search profile is set to pdf auto and has no generated CV PDF yet; run pdf generate ${profile.id}${jobFlag} first.` };
+    const refusal = sampleContentRefusal(readFileSync(join(home, generated.file)), `run pdf generate ${profile.id}${jobFlag} again`);
     if (refusal) return refusal;
     return { ok: true, pdf: { ...generated, name } };
   }
@@ -407,6 +409,15 @@ function greenhousePageReason(job, route, page) {
   return null;
 }
 
+function resolveLinkedInFormOrNull(home, jobId, routeId) {
+  try {
+    return resolveForm(home, jobId, { routeId }) ?? null;
+  } catch (err) {
+    if (err instanceof UserError) return null;
+    throw err;
+  }
+}
+
 function buildFields({ home, job, route, applicant, pdf }) {
   if (route.source === 'linkedin') {
     const standard = [
@@ -417,12 +428,7 @@ function buildFields({ home, job, route, applicant, pdf }) {
     const formGate = route.easyApply === true || (route.easyApply === null && route.origin === 'manual')
       ? { gate: 'form', ok: true, reason: null }
       : { gate: 'form', ok: false, reason: 'cv-apply applies on LinkedIn only to Easy Apply jobs; this job has no Easy Apply button saved from its job page.' };
-    let resolved = null;
-    try {
-      resolved = resolveForm(home, job.id, { routeId: route.id });
-    } catch (err) {
-      if (!(err instanceof UserError)) throw err;
-    }
+    const resolved = resolveLinkedInFormOrNull(home, job.id, route.id);
     if (!resolved) {
       return {
         form: {
@@ -723,6 +729,8 @@ export function evaluateSharedGates({
   handoffHint = false,
   pdfSizeCheck = null,
   extraIdentityKeys = [],
+  inboxApproval = null,
+  needsJobCopy = true,
 }) {
   const profiles = Array.isArray(profilesDoc?.profiles) ? profilesDoc.profiles : [];
   const profile = job.selectedProfileId ? profiles.find((item) => item && item.id === job.selectedProfileId) ?? null : null;
@@ -778,14 +786,6 @@ export function evaluateSharedGates({
   const resolvedCv = resolveCvDecision(home, profilesDoc, job, { now });
   const cv = cvDecisionGate(job, profile, { home, profilesDoc, decision: resolvedCv.decision });
   const applicant = applicantOf(config);
-  const pdfResult = pdfInfo(home, profile, applicant);
-  const pdf = pdfResult.ok ? pdfResult.pdf : null;
-  const pdfBytes = pdf ? (Number.isSafeInteger(pdf.bytes) ? pdf.bytes : statSync(join(home, pdf.file)).size) : 0;
-  const pdfReason = !pdfResult.ok
-    ? pdfResult.reason
-    : typeof pdfSizeCheck === 'function'
-      ? pdfSizeCheck(pdfBytes)
-      : null;
 
   const jobCompanyKey = companyKey(job.company);
   let blocklistReason = null;
@@ -847,14 +847,35 @@ export function evaluateSharedGates({
     }
   }
 
+  const rulesPass = jobReason === null && workTypeReason === null && firmLimitsReason === null && cv.ok
+    && blocklistReason === null && duplicateReason === null && companyReason === null
+    && !(allowFirmLimits && firmLimits.overridden);
+  const copyOn = needsJobCopy && jobCopySettings(config).enabledAt !== null;
+  const boundAccount = copyOn && home ? readAppsSync(appsDoc).accountEmail : null;
+  const approved = Boolean(inboxApproval) || Boolean(boundAccount && readApprovedInboxEntry(home, boundAccount, job.id));
+  const copy = copyOn
+    ? jobCopyState({ config, job, profile, approved, rulesPass })
+    : { required: false, profile, reason: null, issue: null };
+  const pdfResult = pdfInfo(home, copy.profile, applicant);
+  const pdf = pdfResult.ok ? pdfResult.pdf : null;
+  const pdfBytes = pdf ? (Number.isSafeInteger(pdf.bytes) ? pdf.bytes : statSync(join(home, pdf.file)).size) : 0;
+  const pdfReason = copy.reason ?? (
+    !pdfResult.ok
+      ? pdfResult.reason
+      : typeof pdfSizeCheck === 'function'
+        ? pdfSizeCheck(pdfBytes)
+        : null
+  );
+
   return {
-    profile,
+    profile: copy.profile,
     applicant,
     pdf,
     pdfBytes,
     keys,
     cvDecision: resolvedCv.decision,
     cvDecisionRecomputed: resolvedCv.recomputed,
+    jobCopyIssue: copy.issue,
     workTypeWarning: workType.warning,
     firmLimits,
     firmLimitsGate,
@@ -890,6 +911,7 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
     preferredRouteId,
     isRouteRejected: isGreenhouseFormUnsupported(home),
   });
+  const needsJobCopy = !(jobCopySettings(config).enabledAt !== null && activeRoute.source === 'linkedin' && resolveLinkedInFormOrNull(home, job.id, activeRoute.id) === null);
   const shared = evaluateSharedGates({
     home,
     config,
@@ -908,6 +930,8 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
         ? `LinkedIn takes CV files under 2 MB; this PDF is ${(pdfBytes / 1048576).toFixed(1)} MB.`
         : null
     ),
+    inboxApproval,
+    needsJobCopy,
   });
   const { profile, applicant, pdf, keys } = shared;
   const label = SOURCES[activeRoute.source]?.label ?? activeRoute.source;
@@ -998,6 +1022,8 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
       unattendedReason = `cv-apply stopped on this job at ${hold.at} (${hold.kind}: ${hold.reason}) and left it for the user; apply to it with the user, or let unattended sending try it again with apply unattended retry ${job.id}.`;
     } else if (shared.firmLimits.hasUnknown) {
       unattendedReason = `Unattended sending paused for review: ${shared.firmLimits.unknowns.map((item) => item.reason).filter(Boolean).join(' ')}`;
+    } else if (shared.jobCopyIssue) {
+      unattendedReason = shared.jobCopyIssue;
     }
   }
 
@@ -1049,6 +1075,7 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
     firmLimits: shared.firmLimits,
     cvDecision: shared.cvDecision,
     cvDecisionRecomputed: shared.cvDecisionRecomputed,
+    jobCopyIssue: shared.jobCopyIssue,
   };
 }
 
@@ -1196,6 +1223,7 @@ export function prepareApply(home, jobId, { allowSameCompany = false, unattended
             cvId: evaluation.profile.cvId,
             cvTitle: evaluation.profile.cvTitle,
             basedOnCvId: evaluation.profile.basedOnCvId ?? null,
+            ...(evaluation.profile.jobCopy ? { jobCopy: evaluation.profile.jobCopy } : {}),
           }
         : null,
       cvDecision: activeCv
@@ -1565,6 +1593,9 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, acco
     if (plan.source !== evaluation.route.source || (plan.url ?? null) !== (evaluation.route.url ?? null) || (plan.route?.id ?? plan.jobId) !== evaluation.route.id) {
       failures.push('The application route changed since the apply plan was prepared; run apply prepare again.');
     }
+    if ((plan.profile?.cvId ?? null) !== (evaluation.profile?.cvId ?? null)) {
+      failures.push('The CV chosen for this job changed since the apply plan was prepared; run apply prepare again.');
+    }
     if (
       evaluation.cvDecision &&
       (!plan.cvDecision ||
@@ -1618,6 +1649,7 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, acco
       cvTitle: evaluation.profile.cvTitle ?? null,
       profileId: evaluation.profile.id,
       cvId: evaluation.profile.cvId,
+      ...(evaluation.profile.jobCopy ? { basedOnCvId: evaluation.profile.jobCopy.sourceCvId, basedOnCvTitle: evaluation.profile.jobCopy.sourceTitle } : {}),
       pdfSha256: evaluation.pdf.sha256,
       mode: plan.mode,
       submittedAt: now,

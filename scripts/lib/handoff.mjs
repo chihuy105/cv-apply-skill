@@ -303,6 +303,7 @@ export async function prepareHandoff(
         profileName: shared.profile.name ?? shared.profile.id,
         cvId: shared.profile.cvId,
         cvTitle: shared.profile.cvTitle ?? null,
+        ...(shared.profile.jobCopy ? { basedOnCvId: shared.profile.basedOnCvId, jobCopy: shared.profile.jobCopy } : {}),
         isLocal: isLocalCvId(shared.profile.cvId),
         fileName: staged.fileName,
         stagedPdfPath: staged.stagedPdfPath,

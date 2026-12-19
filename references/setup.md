@@ -123,7 +123,7 @@ Then sign in with the right account:
 
 Skip this step and step 3 when `status` lists at least one profile, except in these cases:
 
-- `list_cvs` has a tailored copy (`basedOn` set) that no profile uses as its `cvId`: go to step 3 and save a profile for that CV only.
+- `list_cvs` has a tailored copy (`basedOn` set) that no profile uses as its `cvId`: go to step 3 and save a profile for that CV only, except that a copy tagged `"one job only"` is never given a profile.
 - Step 1 found a profile whose CV is not in this account: go to step 3 for that profile only.
 - The user asks to add a job category: run only item 5 below for it, with the source CV and years of experience of the existing own-CV profile, then step 3 for its profile and step 10 for its PDF choice.
 - The user wants to add their own PDF CV, or another one, for a job category: follow "Use your own PDF CV" below, then step 3 for its profile.
