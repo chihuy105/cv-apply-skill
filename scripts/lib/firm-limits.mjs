@@ -651,114 +651,47 @@ function levelUnknownReason(observed, excludedHits) {
 export function evaluateExcludedLevels({ job, profile, description = null } = {}) {
   const raw = profile?.search?.excludedLevels;
   const excluded = Array.isArray(raw) ? raw.filter((level) => typeof level === 'string' && EXCLUDABLE_LEVELS.includes(level)) : [];
-  if (excluded.length === 0) {
-    return {
-      dimension: 'level',
-      firm: false,
-      status: 'not-set',
-      requested: [],
-      observed: null,
-      assumptions: [],
-      reason: null,
-    };
-  }
+  const result = (status, observed, reason = null, firm = true) => ({
+    dimension: 'level',
+    firm,
+    status,
+    requested: excluded,
+    observed,
+    assumptions: [],
+    reason,
+  });
+  if (excluded.length === 0) return result('not-set', null, null, false);
   const excludedSet = new Set(excluded);
   const titleLevels = statedLevels(job?.title ?? '');
   if (titleLevels.length > 0) {
     const titleExcluded = titleLevels.filter((level) => excludedSet.has(level));
     if (titleExcluded.length === titleLevels.length) {
-      return {
-        dimension: 'level',
-        firm: true,
-        status: 'fail',
-        requested: excluded,
-        observed: titleLevels,
-        assumptions: [],
-        reason: levelFailReason(titleLevels, excluded),
-      };
+      return result('fail', titleLevels, levelFailReason(titleLevels, excluded));
     }
     if (titleExcluded.length > 0) {
-      return {
-        dimension: 'level',
-        firm: true,
-        status: 'unknown',
-        requested: excluded,
-        observed: titleLevels,
-        assumptions: [],
-        reason: levelUnknownReason(titleLevels, titleExcluded),
-      };
+      return result('unknown', titleLevels, levelUnknownReason(titleLevels, titleExcluded));
     }
   }
 
   const descLevels = extractStatedDescriptionLevels(description);
   const descExcluded = descLevels.filter((level) => excludedSet.has(level));
   if (titleLevels.length === 0) {
-    if (descLevels.length === 0) {
-      return {
-        dimension: 'level',
-        firm: true,
-        status: 'pass',
-        requested: excluded,
-        observed: [],
-        assumptions: [],
-        reason: null,
-      };
-    }
+    if (descLevels.length === 0) return result('pass', []);
     if (descExcluded.length === descLevels.length) {
-      return {
-        dimension: 'level',
-        firm: true,
-        status: 'fail',
-        requested: excluded,
-        observed: descLevels,
-        assumptions: [],
-        reason: levelFailReason(descLevels, excluded),
-      };
+      return result('fail', descLevels, levelFailReason(descLevels, excluded));
     }
     if (descExcluded.length > 0) {
-      return {
-        dimension: 'level',
-        firm: true,
-        status: 'unknown',
-        requested: excluded,
-        observed: descLevels,
-        assumptions: [],
-        reason: levelUnknownReason(descLevels, descExcluded),
-      };
+      return result('unknown', descLevels, levelUnknownReason(descLevels, descExcluded));
     }
-    return {
-      dimension: 'level',
-      firm: true,
-      status: 'pass',
-      requested: excluded,
-      observed: descLevels,
-      assumptions: [],
-      reason: null,
-    };
+    return result('pass', descLevels);
   }
 
   if (descExcluded.length > 0) {
     const combinedSet = new Set([...titleLevels, ...descLevels]);
     const combined = EXCLUDABLE_LEVELS.filter((level) => combinedSet.has(level));
-    return {
-      dimension: 'level',
-      firm: true,
-      status: 'unknown',
-      requested: excluded,
-      observed: combined,
-      assumptions: [],
-      reason: levelUnknownReason(combined, descExcluded),
-    };
+    return result('unknown', combined, levelUnknownReason(combined, descExcluded));
   }
-  return {
-    dimension: 'level',
-    firm: true,
-    status: 'pass',
-    requested: excluded,
-    observed: titleLevels,
-    assumptions: [],
-    reason: null,
-  };
+  return result('pass', titleLevels);
 }
 
 export function extractJobSeniority({ job, description = null }) {

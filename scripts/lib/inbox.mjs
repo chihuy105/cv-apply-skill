@@ -6,6 +6,7 @@ import { normalizeAccountEmail, parseLiveAccount, readAppsSync, readEntryOwner }
 import { normalizeLimits, systemTimeZone } from './apply-limits.mjs';
 import { currentCvDecision, cvDecisionGate, formatFitSummaryText, resolveCvDecision } from './cv-match.mjs';
 import { cleanDescription, readDescriptionText } from './descriptions.mjs';
+import { jobRuleIssue, searchRuleIssue } from './firm-limits.mjs';
 import { CASE_NETWORK, CASE_REFUSED, linkedinRestStatus } from './linkedin-guard.mjs';
 import { normalizeCvUpdatedAt, readGeneratedPdf } from './pdf.mjs';
 import {
@@ -681,12 +682,20 @@ export function planInboxPush(home, { account, jobIds = [], prepare = false, now
     const location = clampSingleLine(job.location, INBOX_LIMITS.location);
     const salaryText = clampSingleLine(job.salaryText ?? job.salary, INBOX_LIMITS.salary);
     const workType = VALID_WORK_TYPES.has(job.workType) ? job.workType : null;
-    const description = clampDescriptionForInbox(readDescriptionText(home, job));
+    const fullDescription = readDescriptionText(home, job);
+    const description = clampDescriptionForInbox(fullDescription);
     const { fitSummary, metRequirements, missingRequirements } = extractFitPayload(decision);
 
     const profile = job.selectedProfileId
       ? profiles.find((item) => item && item.id === job.selectedProfileId) ?? null
       : (decision?.cvId ? profiles.find((item) => item && item.cvId === decision.cvId) ?? null : null);
+    const ruleIssue = profile
+      ? searchRuleIssue(job, profile, { description: fullDescription })
+      : jobRuleIssue(job, profiles, { description: fullDescription });
+    if (ruleIssue) {
+      skippedJobs.push({ jobId: job.id, reason: 'outside-search-rules', detail: ruleIssue });
+      continue;
+    }
     const rawCvId = profile?.cvId ?? (decision?.action === 'use' ? decision.cvId : null) ?? null;
     const localCvCannotPrepare = Boolean(rawCvId) && (isLocalCvId(rawCvId) || hasLocalPrefix(rawCvId));
     const answersBundle = collectJobInboxAnswers(home, job, routeClass.route, { accountEmail });

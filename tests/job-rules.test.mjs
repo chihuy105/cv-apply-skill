@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { bindApplicationsAccount } from '../scripts/lib/applications.mjs';
+import { fileURLToPath } from 'node:url';
+import { bindApplicationsAccount, listJobs, selectJobs } from '../scripts/lib/applications.mjs';
 import { beginSubmit, issueToken, prepareApply } from '../scripts/lib/apply.mjs';
 import { shortlistAutopilot } from '../scripts/lib/autopilot.mjs';
-import { buildCvDecisionRecord } from '../scripts/lib/cv-match.mjs';
+import { buildCvDecisionRecord, currentCvDecision, decideCvForJob } from '../scripts/lib/cv-match.mjs';
 import { writeJobDescription } from '../scripts/lib/descriptions.mjs';
 import {
   EXCLUDABLE_LEVELS,
@@ -17,6 +19,8 @@ import {
   statedLevels,
 } from '../scripts/lib/firm-limits.mjs';
 import { parseGreenhouseForm } from '../scripts/lib/forms.mjs';
+import { prepareHandoff } from '../scripts/lib/handoff.mjs';
+import { planInboxPush } from '../scripts/lib/inbox.mjs';
 import {
   evaluateWorkTypePlace,
   resolvePlaceCountries,
@@ -25,9 +29,11 @@ import {
 } from '../scripts/lib/location.mjs';
 import { saveForm } from '../scripts/lib/questions.mjs';
 import { buildSearchUrl } from '../scripts/lib/search-url.mjs';
-import { enableApply, enableAutopilot, enableUnattended, setApplicant, upsertProfile } from '../scripts/lib/settings.mjs';
+import { enableApply, enableAutopilot, enableUnattended, setApplicant, setInboxUploadConsent, upsertProfile } from '../scripts/lib/settings.mjs';
 import { UserError, acquireApplyLock, initHome, readDocument, updateDocument, withLock } from '../scripts/lib/store.mjs';
 import { buildPdf } from './helpers/pdf-fixtures.mjs';
+
+const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
 
 const NOW = '2026-12-10T10:00:00.000Z';
 const TZ = 'UTC';
@@ -44,6 +50,14 @@ function makeHome(t) {
   const home = join(dir, 'home');
   initHome(home);
   return home;
+}
+
+function runCli(home, args, input = undefined) {
+  return spawnSync(process.execPath, [cliPath, ...args], {
+    env: { ...process.env, CV_APPLY_HOME: home, CV_APPLY_AGENT_BROWSER: '/nonexistent/agent-browser', TZ: 'UTC' },
+    input,
+    encoding: 'utf8',
+  });
 }
 
 function setupProfileWorld(t, { search = {} } = {}) {
@@ -501,4 +515,175 @@ test('searchRuleIssue and jobRuleIssue summarize clear fails and ignore workType
     ]),
     null,
   );
+});
+
+test('manual selectJobs enforces search rules when set and leaves profiles without keys unchanged', (t) => {
+  const home = setupProfileWorld(t);
+  seedJob(home, { id: 'greenhouse:5041', title: 'Flutter Developer', workType: 'hybrid', location: 'Singapore' });
+  seedJob(home, { id: 'greenhouse:5042', title: 'Flutter Developer Intern', workType: 'remote', location: 'Vietnam' });
+  seedJob(home, { id: 'greenhouse:5043', title: 'Flutter Developer', workType: 'hybrid', location: '' });
+  seedJob(home, { id: 'greenhouse:5044', title: 'Fresher/Senior Flutter Developer', workType: 'remote', location: 'Vietnam' });
+  seedJob(home, { id: 'greenhouse:5045', title: 'Flutter Developer', workType: 'hybrid', location: 'Ho Chi Minh City, Vietnam' });
+
+  assert.throws(
+    () => selectJobs(home, ['greenhouse:5041'], 'mobile', { now: NOW }),
+    (err) => err instanceof UserError
+      && err.message.includes('This job is hybrid in Singapore, and the search profile accepts hybrid jobs only in Vietnam.')
+      && err.message.includes('greenhouse:5041')
+      && err.message.includes('apply handoff')
+      && err.message.includes('--allow-firm-limits'),
+  );
+  assert.throws(
+    () => selectJobs(home, ['greenhouse:5042'], 'mobile', { now: NOW }),
+    (err) => err instanceof UserError
+      && err.message.includes('This is an internship job, and the search profile skips internship and fresher jobs.')
+      && err.message.includes('greenhouse:5042')
+      && err.message.includes('apply handoff')
+      && err.message.includes('--allow-firm-limits'),
+  );
+
+  const selectedRuled = selectJobs(home, ['greenhouse:5043', 'greenhouse:5044', 'greenhouse:5045'], 'mobile', { now: NOW });
+  assert.deepEqual(selectedRuled.selected.map((s) => s.id), ['greenhouse:5043', 'greenhouse:5044', 'greenhouse:5045']);
+
+  const plainHome = setupProfileWorld(t, { search: { workTypeCountries: undefined, excludedLevels: undefined } });
+  seedJob(plainHome, { id: 'greenhouse:5041', title: 'Flutter Developer', workType: 'hybrid', location: 'Singapore' });
+  seedJob(plainHome, { id: 'greenhouse:5042', title: 'Flutter Developer Intern', workType: 'remote', location: 'Vietnam' });
+  const selectedPlain = selectJobs(plainHome, ['greenhouse:5041', 'greenhouse:5042'], 'mobile', { now: NOW });
+  assert.deepEqual(selectedPlain.selected.map((s) => s.id), ['greenhouse:5041', 'greenhouse:5042']);
+});
+
+test('listJobs sets skipReason only on new or potential mismatches when rules are active', (t) => {
+  const home = setupProfileWorld(t);
+  seedJob(home, { id: 'greenhouse:5051', title: 'Flutter Developer', workType: 'hybrid', location: 'Singapore' });
+  seedJob(home, { id: 'greenhouse:5052', title: 'Flutter Developer Intern', workType: 'remote', location: 'Vietnam' });
+  seedJob(home, { id: 'greenhouse:5053', title: 'Flutter Developer', workType: 'hybrid', location: 'Ho Chi Minh City, Vietnam' });
+  seedJob(home, { id: 'greenhouse:5054', title: 'Flutter Developer', workType: 'hybrid', location: '' });
+  seedJob(home, { id: 'greenhouse:5055', title: 'Fresher/Senior Flutter Developer', workType: 'remote', location: 'Vietnam' });
+  seedJob(home, { id: 'greenhouse:5056', title: 'Flutter Developer', workType: 'hybrid', location: 'Singapore', status: 'skipped' });
+
+  const listed = listJobs(home);
+  const byId = new Map(listed.jobs.map((j) => [j.id, j]));
+  assert.equal(byId.get('greenhouse:5051').skipReason, 'This job is hybrid in Singapore, and the search profile accepts hybrid jobs only in Vietnam.');
+  assert.equal(byId.get('greenhouse:5052').skipReason, 'This is an internship job, and the search profile skips internship and fresher jobs.');
+  assert.equal(Object.hasOwn(byId.get('greenhouse:5053'), 'skipReason'), false);
+  assert.equal(Object.hasOwn(byId.get('greenhouse:5054'), 'skipReason'), false);
+  assert.equal(Object.hasOwn(byId.get('greenhouse:5055'), 'skipReason'), false);
+  assert.equal(Object.hasOwn(byId.get('greenhouse:5056'), 'skipReason'), false);
+
+  const plainHome = setupProfileWorld(t, { search: { workTypeCountries: undefined, excludedLevels: undefined } });
+  seedJob(plainHome, { id: 'greenhouse:5057', title: 'Flutter Developer Intern', workType: 'hybrid', location: 'Singapore' });
+  const plainListed = listJobs(plainHome);
+  assert.equal(Object.hasOwn(plainListed.jobs[0], 'skipReason'), false);
+});
+
+test('prepareHandoff reports clear mismatches and unknown warnings, and allows --allow-firm-limits via CLI', async (t) => {
+  const home = setupProfileWorld(t);
+  seedJob(home, { id: 'greenhouse:5061', title: 'Flutter Developer Intern', workType: 'remote', location: 'Vietnam' });
+  seedJob(home, { id: 'greenhouse:5062', title: 'Flutter Developer', workType: 'hybrid', location: '' });
+  seedJob(home, { id: 'greenhouse:5063', title: 'Fresher/Senior Flutter Developer', workType: 'remote', location: 'Vietnam' });
+
+  const blocked = await prepareHandoff(home, 'greenhouse:5061', { profileId: 'mobile', now: NOW, timeZone: TZ });
+  assert.equal(blocked.ready, false);
+  assert.equal(gateOf(blocked, 'firm-limits').ok, false);
+  assert.match(gateOf(blocked, 'firm-limits').reason, /This is an internship job, and the search profile skips internship and fresher jobs\./);
+
+  const cliOverride = runCli(home, ['apply', 'handoff', 'greenhouse:5061', '--profile', 'mobile', '--allow-firm-limits']);
+  assert.equal(cliOverride.status, 0, cliOverride.stderr);
+  const overridden = JSON.parse(cliOverride.stdout);
+  assert.equal(overridden.ready, true);
+  assert.ok(overridden.warnings.some((w) => w.startsWith('Continuing past firm level limit: ') && w.includes('This is an internship job')));
+
+  const unknownPlace = await prepareHandoff(home, 'greenhouse:5062', { profileId: 'mobile', now: NOW, timeZone: TZ });
+  assert.equal(unknownPlace.ready, true);
+  assert.equal(unknownPlace.warnings.filter((w) => w.includes('cannot tell which country it is in')).length, 1);
+
+  const unknownLevel = await prepareHandoff(home, 'greenhouse:5063', { profileId: 'mobile', now: NOW, timeZone: TZ });
+  assert.equal(unknownLevel.ready, true);
+  assert.equal(unknownLevel.warnings.filter((w) => w.includes('names several levels (fresher and senior)')).length, 1);
+});
+
+test('planInboxPush skips search rule mismatches including manual jobs matched by CV decision', (t) => {
+  const home = setupProfileWorld(t);
+  updateDocument(home, 'config', (config) => {
+    setInboxUploadConsent(config, 'granted', { acceptUpload: true, now: NOW });
+  });
+
+  seedJob(home, { id: 'greenhouse:5071', title: 'Flutter Developer', workType: 'hybrid', location: 'Singapore' });
+  seedJob(home, { id: 'greenhouse:5072', title: 'Flutter Developer Intern', workType: 'remote', location: 'Vietnam' });
+  seedJob(home, { id: 'manual:5073', board: undefined, url: 'https://example.com/jobs/5073', title: 'Flutter Developer', workType: 'hybrid', location: 'Singapore', profileIds: [], origin: 'manual' });
+  seedJob(home, { id: 'greenhouse:5074', title: 'Flutter Developer', workType: 'hybrid', location: 'Ho Chi Minh City, Vietnam' });
+  seedJob(home, { id: 'greenhouse:5075', title: 'Flutter Developer', workType: 'hybrid', location: '' });
+  seedJob(home, { id: 'greenhouse:5076', title: 'Fresher/Senior Flutter Developer', workType: 'remote', location: 'Vietnam' });
+
+  for (const prepare of [false, true]) {
+    const plan = planInboxPush(home, { account: LIVE_ACCOUNT, prepare, now: NOW });
+    const skippedById = new Map(plan.skippedJobs.map((s) => [s.jobId, s]));
+    assert.equal(skippedById.get('greenhouse:5071')?.reason, 'outside-search-rules');
+    assert.equal(skippedById.get('greenhouse:5071')?.detail, 'This job is hybrid in Singapore, and the search profile accepts hybrid jobs only in Vietnam.');
+    assert.equal(skippedById.get('greenhouse:5072')?.reason, 'outside-search-rules');
+    assert.equal(skippedById.get('greenhouse:5072')?.detail, 'This is an internship job, and the search profile skips internship and fresher jobs.');
+    assert.equal(skippedById.get('manual:5073')?.reason, 'outside-search-rules');
+    assert.equal(skippedById.get('manual:5073')?.detail, 'This job is hybrid in Singapore, and the search profile accepts hybrid jobs only in Vietnam.');
+    assert.deepEqual(plan.calls.map((c) => c.jobId).sort(), ['greenhouse:5074', 'greenhouse:5075', 'greenhouse:5076']);
+  }
+});
+
+test('decideCvForJob returns searchRules without storing it in job.cvDecision', (t) => {
+  const home = setupProfileWorld(t);
+  seedJob(home, { id: 'greenhouse:5081', title: 'Flutter Developer', workType: 'hybrid', location: 'Singapore' });
+  seedJob(home, { id: 'greenhouse:5082', title: 'Flutter Developer', workType: 'remote', location: 'Vietnam' });
+  updateDocument(home, 'jobs', (doc) => {
+    delete doc.jobs['greenhouse:5081'].cvDecision;
+    delete doc.jobs['greenhouse:5082'].cvDecision;
+  });
+
+  const failRes = decideCvForJob(home, { jobTags: TAGS }, { jobId: 'greenhouse:5081', now: NOW });
+  assert.equal(failRes.saved, true);
+  assert.deepEqual(failRes.searchRules, {
+    ok: false,
+    reason: 'This job is hybrid in Singapore, and the search profile accepts hybrid jobs only in Vietnam.',
+  });
+
+  const passRes = decideCvForJob(home, { jobTags: TAGS }, { jobId: 'greenhouse:5082', now: NOW });
+  assert.equal(passRes.saved, true);
+  assert.deepEqual(passRes.searchRules, { ok: true, reason: null });
+
+  const jobsDoc = readDocument(home, 'jobs');
+  const profilesDoc = readDocument(home, 'profiles');
+  assert.equal(Object.hasOwn(jobsDoc.jobs['greenhouse:5081'].cvDecision, 'searchRules'), false);
+  assert.equal(Object.hasOwn(jobsDoc.jobs['greenhouse:5082'].cvDecision, 'searchRules'), false);
+  assert.ok(currentCvDecision(jobsDoc.jobs['greenhouse:5081'], { home, profilesDoc }));
+
+  const plainHome = setupProfileWorld(t, { search: { workTypeCountries: undefined, excludedLevels: undefined } });
+  seedJob(plainHome, { id: 'greenhouse:5083', title: 'Flutter Developer', workType: 'hybrid', location: 'Singapore' });
+  const plainRes = decideCvForJob(plainHome, { jobTags: TAGS }, { jobId: 'greenhouse:5083', now: NOW });
+  assert.equal(Object.hasOwn(plainRes, 'searchRules'), false);
+});
+
+test('runCli round trip saves workTypeCountries as ISO codes and excludedLevels in profile list', (t) => {
+  const home = makeHome(t);
+  const payload = {
+    id: 'mobile',
+    name: 'Mobile',
+    description: 'Flutter roles',
+    cvId: 'cv-mobile',
+    cvTitle: 'Mobile CV',
+    tags: TAGS,
+    search: {
+      keywords: ['Flutter'],
+      locations: ['Vietnam', 'Singapore'],
+      workTypes: ['remote', 'hybrid'],
+      workTypeCountries: { hybrid: ['Vietnam'] },
+      excludedLevels: ['internship', 'fresher'],
+    },
+  };
+  const upsertRes = runCli(home, ['profile', 'upsert'], JSON.stringify(payload));
+  assert.equal(upsertRes.status, 0, upsertRes.stderr);
+
+  const listRes = runCli(home, ['profile', 'list']);
+  assert.equal(listRes.status, 0, listRes.stderr);
+  const listed = JSON.parse(listRes.stdout);
+  const saved = listed.find((p) => p.id === 'mobile');
+  assert.deepEqual(saved.search.workTypeCountries, { hybrid: ['VN'] });
+  assert.deepEqual(saved.search.excludedLevels, ['internship', 'fresher']);
 });

@@ -188,10 +188,6 @@ function checkWorkTypeDetail(profile, job) {
   return { ok: false, detail };
 }
 
-function acceptsWorkType(profile, job) {
-  return checkWorkTypeDetail(profile, job).ok;
-}
-
 function titleMatchTier(title, keyword) {
   if (titleMatches(title, keyword)) return 'exact';
   if (keywordText(keyword) === 'mobile developer' && titleMatches(title, 'Mobile Application Developer')) return 'variant';
