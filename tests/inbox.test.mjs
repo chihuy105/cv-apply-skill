@@ -3118,3 +3118,52 @@ test('per-job copy inbox i: generatePdf for approved copy marked source-changed 
   assert.equal(cliOut.cached, true);
   assert.equal(cliOut.cvId, 'cv-copy-i');
 });
+
+test('per-job copy inbox: normal CV approved before switch with synced answer change verifies before planJobCopy creates copy', (t) => {
+  const LATER = '2026-12-02T10:00:00.000Z';
+  const { home, jobId, form, connector } = setupGreenhouseHome(t, { autoPdf: true });
+  const pushPlan = planInboxPush(home, { account: { ...LIVE_ACCOUNT, cvs: connector.listCvs().cvs }, jobIds: [jobId], prepare: true, now: NOW });
+  const pushed = connector.saveInboxJob(pushPlan.calls[0].args);
+  recordInboxPush(home, jobId, { account: LIVE_ACCOUNT, result: pushed, materialHash: pushPlan.calls[0].materialHash, now: NOW });
+  const approved = connector.approve(pushed.job.id);
+  ingestInboxList(home, { account: LIVE_ACCOUNT, pages: [connector.listInboxJobs()] }, { now: NOW });
+
+  updateDocument(home, 'config', (c) => enableJobCopy(c, NOW));
+
+  const qYears = form.fields.find((f) => f.label.includes('years of experience'));
+  answerQuestion(home, { jobId, questionId: qYears.questionId, value: 7, scope: 'global' }, { now: LATER });
+  updateDocument(home, 'questions', (doc) => {
+    const entry = doc.questions.find((item) => item.id === qYears.questionId);
+    const ans = entry.answers[0];
+    const remoteId = `ans-${entry.id}`;
+    ans.remote = { id: remoteId, updatedAt: LATER, base: JSON.stringify([7, 'global', null, 'manual']) };
+    connector.putAnswer({
+      id: remoteId,
+      questionId: entry.id,
+      label: entry.text,
+      category: ans.category,
+      kind: ans.kind,
+      value: 7,
+      scope: 'global',
+      scopeKey: null,
+      jobId: null,
+      updatedAt: LATER,
+    });
+  });
+
+  const repush = planInboxPush(home, { account: { ...LIVE_ACCOUNT, cvs: connector.listCvs().cvs }, jobIds: [jobId], prepare: true, now: LATER });
+  assert.equal(repush.calls.length, 0);
+  assert.equal(repush.skippedJobs.length, 1);
+  assert.equal(repush.skippedJobs[0].reason, 'needs-job-copy');
+  assert.equal(repush.skippedJobs[0].inboxState, 'approved');
+  assert.deepEqual(repush.skippedJobs[0].prepareBlockers, ['missing-job-copy']);
+
+  assert.equal(planJobCopy(home, jobId, connector.listCvs(), { now: LATER, timeZone: TZ }).action, 'approved');
+
+  const verified = verifyInboxApproval(home, jobId, { listCvs: connector.listCvs(), detail: connector.getInboxJob(approved.id), now: LATER });
+  assert.equal(verified.valid, false);
+  assert.equal(verified.reprepare, true);
+  assert.ok(verified.driftReasons.includes('answers-changed'));
+
+  assert.equal(planJobCopy(home, jobId, connector.listCvs(), { now: LATER, timeZone: TZ }).action, 'create');
+});

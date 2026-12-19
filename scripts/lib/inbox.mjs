@@ -8,7 +8,7 @@ import { currentCvDecision, cvDecisionGate, formatFitSummaryText, resolveCvDecis
 import { cleanDescription, readDescriptionText } from './descriptions.mjs';
 import { jobRuleIssue, searchRuleIssue } from './firm-limits.mjs';
 import { CASE_NETWORK, CASE_REFUSED, linkedinRestStatus } from './linkedin-guard.mjs';
-import { FLAGGED_COPY_WARNING, JOB_COPY_DRIFT_REASONS, approvedCopyDrift, jobCopyOf, jobCopySettings, jobCopyState } from './job-copy.mjs';
+import { FLAGGED_COPY_WARNING, JOB_COPY_DRIFT_REASONS, approvedCopyDrift, jobCopyOf, jobCopySettings, jobCopyState, stripHidden } from './job-copy.mjs';
 import { normalizeCvUpdatedAt, readGeneratedPdf } from './pdf.mjs';
 import {
   bankOf,
@@ -57,10 +57,9 @@ const LOCAL_ONLY_CATEGORIES = ['eeo', 'background', 'legal'];
 const VALID_WORK_TYPES = new Set(['onsite', 'hybrid', 'remote']);
 const INVISIBLE_RANGES = [[0xad, 0xad], [0x61c, 0x61c], [0x180e, 0x180e], [0x200b, 0x200f], [0x202a, 0x202e], [0x2060, 0x2064], [0x2066, 0x206f], [0xfeff, 0xfeff]];
 const INVISIBLE = new RegExp(`[${INVISIBLE_RANGES.map(([from, to]) => `${String.fromCharCode(from)}-${String.fromCharCode(to)}`).join('')}]`, 'g');
-const HIDDEN_CHARS_RE = /[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
 
 function normalizeWarningText(text) {
-  return String(text ?? '').replace(HIDDEN_CHARS_RE, '').replace(/\s+/g, ' ').trim();
+  return stripHidden(text).replace(/\s+/g, ' ').trim();
 }
 
 function stripInvisible(text) {

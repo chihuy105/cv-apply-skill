@@ -214,7 +214,7 @@ This flow makes a separate, honest copy of the user's CV on CVBuilderKit for one
 7. Tell the user in short plain lines which CV will be sent and which CV it was made from, what changed (headline, summary, and skills moved or left out), and what the job asks for that their CV does not show.
 - If the user does not like the copy, run `<cv-apply> cv job-copy redo <jobId>` and plan again.
 - If the user wants their normal CV for this job instead, run `<cv-apply> cv job-copy skip <jobId>`.
-- After `redo` or `skip` on a job already approved in the job inbox, that approval no longer counts, so prepare the job for the job inbox again (`inbox push plan <jobId> --prepare`, `save_inbox_job`, `inbox push record <jobId>`) and ask the user for a new approval.
+- After `redo` or `skip` on a job already approved in the job inbox with the job's own copy, that approval no longer counts, so prepare the job for the job inbox again (`inbox push plan <jobId> --prepare`, `save_inbox_job`, `inbox push record <jobId>`) and ask the user for a new approval. When the approved CV is the user's normal CV, it keeps being sent until the user takes that approval back on CVBuilderKit, after which a copy can be made.
 - When `create_cv_variant` returns `cv_limit_reached`, do not stop the job.
   Offer three numbered choices:
   1. Remove copies from finished jobs (`<cv-apply> cv job-copy list` with the `list_cvs` JSON shows them; delete only through `references/setup.md` "Remove or replace a CV", and never delete a copy with `inUse` `true`).

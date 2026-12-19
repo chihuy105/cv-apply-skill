@@ -13,8 +13,14 @@ export const JOB_COPY_DRIFT_REASONS = Object.freeze({
   'job-copy-warning-missing': 'The automatic check was not sure about the CV made for this job, and you did not see that warning when you approved it. Please check it and approve the job again.',
 });
 
+const HIDDEN_CHARS_RE = /[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
+
 function isObject(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+export function stripHidden(value) {
+  return String(value ?? '').replace(HIDDEN_CHARS_RE, '');
 }
 
 export function hasJobCopyTag(tags) {
