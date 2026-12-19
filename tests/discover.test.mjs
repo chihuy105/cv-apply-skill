@@ -1574,7 +1574,7 @@ test('discover opens new matching LinkedIn job pages after saving jobs and saves
       saved: 2,
       failed: 0,
       deferred: 0,
-      excludedByReason: { blocked: 0, repost: 0, status: 0, forgotten: 0, invalid: 0, profile: 0, title: 1, workType: 0, laterRun: 0 },
+      excludedByReason: { blocked: 0, repost: 0, status: 0, forgotten: 0, invalid: 0, profile: 0, title: 1, workType: 0, level: 0, laterRun: 0 },
     },
     jobs: [
       { jobId: 'linkedin:4300000001', sourceId: '4300000001', title: 'Senior Flutter Engineer 4300000001', mergeOutcome: 'new', outcome: 'saved', reason: 'exact', match: 'exact', detail: 'Saved description from LinkedIn job page.' },
@@ -1716,7 +1716,7 @@ test('runDiscovery saves job page details, keeps Greenhouse counters apart and n
       saved: 1,
       failed: 0,
       deferred: 2,
-      excludedByReason: { blocked: 0, repost: 0, status: 0, forgotten: 0, invalid: 0, profile: 0, title: 0, workType: 0, laterRun: 0 },
+      excludedByReason: { blocked: 0, repost: 0, status: 0, forgotten: 0, invalid: 0, profile: 0, title: 0, workType: 0, level: 0, laterRun: 0 },
     },
     jobs: [
       { jobId: 'linkedin:4300000001', sourceId: '4300000001', title: 'Senior Flutter Engineer', mergeOutcome: 'new', outcome: 'saved', reason: 'exact', match: 'exact', detail: 'Saved description from LinkedIn job page.' },

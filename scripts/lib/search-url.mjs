@@ -1,3 +1,4 @@
+import { searchWorkTypes } from './location.mjs';
 import { UserError } from './store.mjs';
 
 export const SEARCH_BASE = 'https://www.linkedin.com/jobs/search/';
@@ -30,7 +31,9 @@ export function buildSearchUrl(search, location, page = 0) {
   if (where.geoId) params.set('geoId', where.geoId);
   params.set('location', where.name);
   params.set('f_TPR', POSTED_CODES[search.postedWithin] ?? POSTED_CODES.week);
-  const workTypes = (search.workTypes ?? []).map((type) => WORK_TYPE_CODES[type]).filter(Boolean);
+  const filteredWorkTypes = searchWorkTypes(search, where.name);
+  const activeWorkTypes = filteredWorkTypes.length > 0 ? filteredWorkTypes : (search.workTypes ?? []);
+  const workTypes = activeWorkTypes.map((type) => WORK_TYPE_CODES[type]).filter(Boolean);
   if (workTypes.length > 0) params.set('f_WT', workTypes.join(','));
   const seniority = (search.seniority ?? []).map((level) => SENIORITY_CODES[level]).filter(Boolean);
   if (seniority.length > 0) params.set('f_E', seniority.join(','));

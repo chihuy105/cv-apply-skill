@@ -1,6 +1,6 @@
 import { keywordText, titleMatches } from './ats.mjs';
 import { acceptsBoardDescription, htmlToText } from './descriptions.mjs';
-import { normalizeFirmLimits } from './firm-limits.mjs';
+import { evaluateExcludedLevels, evaluateWorkTypeLimit, normalizeFirmLimits } from './firm-limits.mjs';
 import { decodeEntities, innerOfElementAt, normalizeWorkType, toText } from './jobs.mjs';
 import { CASE_NETWORK, CASE_REFUSED, NETWORK_RETRY_DELAY_MS, NETWORK_RETRY_MAX, classifyLinkedInIssue } from './linkedin-guard.mjs';
 import { normalizeCompanyName } from './settings.mjs';
@@ -172,10 +172,24 @@ export function parseJobPage(html, jobId) {
   return { jobShown, description: description.text, easyApply, applyUrl, workType, workTypeConflict };
 }
 
-function acceptsWorkType(profile, workType) {
-  if (!normalizeFirmLimits(profile).workType) return true;
+function checkWorkTypeDetail(profile, job) {
+  const limits = normalizeFirmLimits(profile);
+  if (!limits.workType) return { ok: true, detail: null };
   const wanted = Array.isArray(profile.search?.workTypes) ? profile.search.workTypes : [];
-  return workType === null || wanted.length === 0 || wanted.includes(workType);
+  const workType = job?.workType ?? null;
+  if (wanted.length === 0 || workType === null || job?.workTypeConflict === true) {
+    return { ok: true, detail: null };
+  }
+  const check = evaluateWorkTypeLimit(job, profile, limits);
+  if (check.status !== 'fail') return { ok: true, detail: null };
+  const detail = !wanted.includes(workType)
+    ? `Work type "${workType}" is not accepted by the matching search profile.`
+    : check.reason;
+  return { ok: false, detail };
+}
+
+function acceptsWorkType(profile, job) {
+  return checkWorkTypeDetail(profile, job).ok;
 }
 
 function titleMatchTier(title, keyword) {
@@ -207,9 +221,25 @@ function matchProfileDetail(job, profiles) {
   if (matched.length === 0) {
     return { ok: false, reason: 'title', detail: 'Job title did not match any search profile keyword.' };
   }
-  const accepted = matched.filter(({ profile }) => acceptsWorkType(profile, job.workType ?? null));
+  const acceptedWorkType = [];
+  let workTypeFailDetail = null;
+  for (const entry of matched) {
+    const wtCheck = checkWorkTypeDetail(entry.profile, job);
+    if (wtCheck.ok) acceptedWorkType.push(entry);
+    else if (!workTypeFailDetail) workTypeFailDetail = wtCheck.detail;
+  }
+  if (acceptedWorkType.length === 0) {
+    return { ok: false, reason: 'work-type', detail: workTypeFailDetail };
+  }
+  const accepted = [];
+  let levelFailDetail = null;
+  for (const entry of acceptedWorkType) {
+    const lvlCheck = evaluateExcludedLevels({ job, profile: entry.profile, description: null });
+    if (lvlCheck.status !== 'fail') accepted.push(entry);
+    else if (!levelFailDetail) levelFailDetail = lvlCheck.reason;
+  }
   if (accepted.length === 0) {
-    return { ok: false, reason: 'work-type', detail: `Work type "${job.workType}" is not accepted by the matching search profile.` };
+    return { ok: false, reason: 'level', detail: levelFailDetail };
   }
   return { ok: true, tier: accepted.some(({ tier }) => tier === 'exact') ? 'exact' : 'variant' };
 }
@@ -274,6 +304,7 @@ export function emptyJobPageCounts() {
       profile: 0,
       title: 0,
       workType: 0,
+      level: 0,
       laterRun: 0,
     },
   };
@@ -345,6 +376,7 @@ const EXCLUDED_COUNT_KEY = {
   profile: 'profile',
   title: 'title',
   'work-type': 'workType',
+  level: 'level',
   'later-run': 'laterRun',
 };
 
@@ -357,6 +389,7 @@ const EXCLUDED_LABEL = {
   profile: 'different search profile',
   title: 'title mismatch',
   workType: 'work-type mismatch',
+  level: 'skipped level',
   laterRun: 'updated by a later run',
 };
 
@@ -365,6 +398,7 @@ function candidateFromLive(job) {
     id: job.id,
     sourceId: job.sourceId,
     title: job.title,
+    location: job.location ?? null,
     workType: job.workType ?? null,
     normalizedCompany: job.normalizedCompany ?? null,
     postedAt: job.postedAt ?? null,

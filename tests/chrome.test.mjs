@@ -442,7 +442,7 @@ test('discover detail ingest saves descriptions and apply details into the same 
       saved: 3,
       failed: 0,
       deferred: 0,
-      excludedByReason: { blocked: 0, repost: 0, status: 0, forgotten: 0, invalid: 0, profile: 0, title: 0, workType: 0, laterRun: 0 },
+      excludedByReason: { blocked: 0, repost: 0, status: 0, forgotten: 0, invalid: 0, profile: 0, title: 0, workType: 0, level: 0, laterRun: 0 },
     },
     jobs: [
       { jobId: 'linkedin:4500000000', sourceId: '4500000000', title: 'Flutter Engineer 0', mergeOutcome: 'new', outcome: 'saved', reason: 'exact', match: 'exact', detail: 'Saved description from LinkedIn job page.' },
