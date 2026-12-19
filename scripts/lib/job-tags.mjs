@@ -174,7 +174,7 @@ export function isRoleTag(tag) {
   return tagKind(tag) === 'role';
 }
 
-function foldDiacritics(text) {
+export function foldDiacritics(text) {
   return String(text ?? '')
     .normalize('NFKD')
     .replace(/[\u0300-\u036f]/g, '')
