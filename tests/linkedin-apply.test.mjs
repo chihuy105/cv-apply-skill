@@ -8,6 +8,7 @@ import {
   LINKEDIN_READ_SCRIPT,
   UPLOAD_HOOK_SCRIPT,
   classifyNotice,
+  jobLabel,
   linkedinGuardScript,
   linkedinGuardVerdict,
   linkedinPage,
@@ -700,5 +701,83 @@ test('parseEasyApplyDialog, linkedinGuardVerdict, and createLinkedInBrowser hand
   assert.throws(
     () => browser.fill('1', '2000-2500'),
     (err) => err instanceof FormStop && err.kind === 'refused' && err.details?.numberInput === true && err.message === NUMBER_FILL_REFUSAL,
+  );
+});
+
+test('jobLabel and pageNotice ignore only exact closed and applied labels and still stop on notices', () => {
+  const baseRaw = {
+    url: 'https://www.linkedin.com/jobs/view/4000000001/',
+    title: 'Senior Engineer | LinkedIn',
+    easyApply: null,
+    otherDialogs: [],
+    state: [],
+    applyButton: { count: 1, ref: '1' },
+    topText: '',
+    alerts: [],
+    toasts: [],
+    iframes: [],
+    sensitiveInputs: 0,
+  };
+
+  assert.equal(jobLabel('No longer accepting applications'), 'closed');
+  assert.equal(jobLabel('  No   longer\naccepting applications  '), 'closed');
+  assert.equal(jobLabel('Applied 1 second ago'), 'applied');
+  assert.equal(jobLabel('Applied 2 weeks ago'), 'applied');
+  assert.equal(jobLabel('Applied 3 months ago'), 'applied');
+  assert.equal(jobLabel('  Applied   2   weeks\tago  '), 'applied');
+
+  for (const alerts of [
+    ['No longer accepting applications'],
+    ['Applied 1 second ago'],
+    ['Applied 2 weeks ago'],
+    ['Applied 3 months ago'],
+    ['  No   longer\naccepting applications  '],
+    ['  Applied   2   weeks\tago  '],
+    ['No longer accepting applications', 'Applied 2 weeks ago'],
+  ]) {
+    assert.equal(pageNotice(parseLinkedInRead({ ...baseRaw, alerts })), null);
+  }
+
+  const stoppingCases = [
+    { patch: { alerts: ['Please confirm your details'] }, kind: 'notice', record: 'unusual-activity' },
+    { patch: { alerts: ['Your account has been temporarily restricted'] }, kind: 'restriction', record: 'restriction' },
+    { patch: { alerts: ["You've reached the Easy Apply application limit for today"] }, kind: 'limit', record: 'limit' },
+    { patch: { alerts: ['We noticed unusual activity on your account'] }, kind: 'unusual-activity', record: 'unusual-activity' },
+    { patch: { otherDialogs: ['<dialog open><h2>Something unexpected</h2><p>Please pause</p></dialog>'] }, kind: 'notice', record: 'unusual-activity' },
+    { patch: { iframes: [{ host: 'client-api.arkoselabs.com', path: '/fc/api/', visible: true, width: 300, height: 300 }] }, kind: 'captcha', record: 'captcha' },
+    { patch: { sensitiveInputs: 1 }, kind: 'verification', record: 'verification' },
+    { patch: { toasts: ["You're applying too fast"] }, kind: 'speed', record: 'speed' },
+  ];
+
+  for (const { patch, kind, record } of stoppingCases) {
+    for (const prefix of [[], ['No longer accepting applications']]) {
+      const alerts = [...prefix, ...(patch.alerts ?? [])];
+      const notice = pageNotice(parseLinkedInRead({ ...baseRaw, ...patch, alerts }));
+      assert.ok(notice);
+      assert.equal(notice.kind, kind);
+      assert.equal(notice.record, record);
+    }
+  }
+
+  for (const nearMiss of [
+    'No longer accepting applications. Please try again later',
+    'LinkedIn is no longer accepting applications from you',
+    'Applied filters were reset a moment ago',
+    'Applied 2 weeks ago. Confirm to continue',
+  ]) {
+    assert.equal(jobLabel(nearMiss), null);
+    const notice = pageNotice(parseLinkedInRead({ ...baseRaw, alerts: [nearMiss] }));
+    assert.equal(notice.kind, 'notice');
+    assert.equal(notice.record, 'unusual-activity');
+  }
+
+  const afterRaw = { ...baseRaw, applyButton: { count: 0, ref: '' } };
+  assert.equal(
+    linkedinSubmitOutcome(parseLinkedInRead({ ...afterRaw, topText: 'Applied 1 second ago', alerts: ['Applied 1 second ago'] })).kind,
+    'confirmed',
+  );
+  assert.notEqual(
+    linkedinSubmitOutcome(parseLinkedInRead({ ...afterRaw, topText: '', alerts: ['Applied 1 second ago'] })).kind,
+    'confirmed',
   );
 });

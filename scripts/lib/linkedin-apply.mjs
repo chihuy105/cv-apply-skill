@@ -83,6 +83,16 @@ export function classifyNotice(text) {
   return null;
 }
 
+const JOB_LABELS = [
+  ['closed', /^No longer accepting applications$/i],
+  ['applied', /^Applied \d{1,3} (?:second|minute|hour|day|week|month|year)s? ago$/i],
+];
+
+export function jobLabel(text) {
+  const value = cleanText(String(text ?? ''));
+  return JOB_LABELS.find(([, pattern]) => pattern.test(value))?.[0] ?? null;
+}
+
 const CHALLENGE_HOSTS = ['arkoselabs.com', 'funcaptcha.com', 'hcaptcha.com', 'recaptcha.net', 'challenges.cloudflare.com'];
 
 export function challengeFrame(frames) {
@@ -1020,6 +1030,7 @@ export function pageNotice(model, { allowDiscardPrompt = false, allowLoadingEasy
         pageText: text,
       };
     }
+    if (jobLabel(alert)) continue;
     return {
       kind: 'notice',
       record: 'unusual-activity',

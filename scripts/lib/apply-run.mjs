@@ -37,6 +37,7 @@ import {
   LINKEDIN_NO_RESULT,
   LINKEDIN_NO_REVIEW,
   SUBMIT_TEXT,
+  jobLabel,
   linkedinPage,
   linkedinScreenSha,
   linkedinSubmitOutcome,
@@ -1385,6 +1386,8 @@ function handleLinkedInStop(err, { browser, home, id, now, timeZone, mode = 'ass
     next = auto
       ? `LinkedIn asked cv-apply to stop, so cv-apply closed the window without retrying and sent nothing.${restText}${recordText} Stop all LinkedIn work for now and tell the user to open LinkedIn normally in their own browser first before resuming (unattended sending skips this job until apply unattended retry ${id}).`
       : `LinkedIn asked cv-apply to stop, so cv-apply closed the window without retrying and sent nothing.${restText}${recordText} Stop all LinkedIn work for now and tell the user to open LinkedIn normally in their own browser first before resuming (linkedin resume --opened-linkedin).`;
+  } else if (err.kind === 'closed') {
+    next = 'LinkedIn no longer takes applications for this job, so cv-apply closed the window and sent nothing. LinkedIn is not paused: tell the user this job is closed and go on with the next shortlisted job.';
   } else if (auto) {
     next = `cv-apply closed the Easy Apply dialog and nothing was sent. The job waits for the user: tell them the reason; unattended sending skips it until they apply to it in the normal flow or run apply unattended retry ${id}.${err.details?.record ? ` LinkedIn showed a notice; cv-apply recorded it (${effects.join(', ') || 'no further effect'}) and never tries to get past it.` : ''}`;
   } else if (err.kind === 'read') {
@@ -1490,6 +1493,14 @@ function readLinkedIn(browser, page, { allowLoadingEasyApply = false } = {}) {
   return model;
 }
 
+function stopOnJobLabel(model) {
+  const labels = (model.alerts ?? []).map(jobLabel);
+  const shown = (kind) => labels.includes(kind) || (!model.dialog && model[kind]);
+  if (shown('applied')) throw new FormStop('applied', 'The LinkedIn job page says you have already applied for this job.');
+  if (shown('closed')) throw new FormStop('closed', 'The LinkedIn job page says this job no longer accepts applications.');
+  return model;
+}
+
 function checkLinkedInReview(url, dialog, ctx) {
   if (!dialog || dialog.final !== true || dialog.review !== true) {
     throw new FormStop('mismatch', "LinkedIn's last Easy Apply page is not its Review your application page; nothing was sent.");
@@ -1533,7 +1544,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
   }
 
   function readChecked(opts) {
-    return readLinkedIn(browser, ctx.page, opts);
+    return stopOnJobLabel(readLinkedIn(browser, ctx.page, opts));
   }
 
   try {
@@ -1556,7 +1567,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
         browser.resetProfile();
         browser.open();
         browser.wait(limits.settleMs);
-        model = readChecked();
+        model = readLinkedIn(browser, ctx.page);
         break;
       } catch (err) {
         const issue = issueOfLinkedInError(err, ctx.page.url);
@@ -1582,10 +1593,9 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
     }
 
     updateLinkedInAccess(home, (l) => clearLinkedInRestOnSuccess(l, now));
+    stopOnJobLabel(model);
 
     if (!model.dialog) {
-      if (model.applied) throw new FormStop('applied', 'The LinkedIn job page says you have already applied for this job.');
-      if (model.closed) throw new FormStop('closed', 'The LinkedIn job page says this job no longer accepts applications.');
       if (model.applyButton.count !== 1 || !model.applyButton.ref) {
         throw new FormStop('no-form', 'The LinkedIn job page shows no Easy Apply button.');
       }
@@ -2711,7 +2721,7 @@ function sendLinkedIn(home, id, { browserFactory, linkedinBrowserFactory, token,
 
   let target;
   try {
-    const model = readLinkedIn(browser, ctx.page);
+    const model = stopOnJobLabel(readLinkedIn(browser, ctx.page));
     target = checkLinkedInReview(model.url, model.dialog, ctx);
     const entry = tokenEntry(home, token);
     if (entry && entry.jobId === id && !entry.usedAt && !entry.voidedAt && entry.screenSha256 !== target.screenSha256) {
