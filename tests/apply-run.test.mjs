@@ -4841,3 +4841,124 @@ test('LinkedIn Easy Apply number inputs: discovery, incompatible refusal, kind-c
     assert.equal(saved.fields[0].kind, 'number');
   }
 });
+
+test('LinkedIn job label alerts stop only that job without pausing LinkedIn, while real notices still stop LinkedIn', (t) => {
+  for (const [labelText, expectedKind] of [
+    ['No longer accepting applications', 'closed'],
+    ['Applied 2 weeks ago', 'applied'],
+  ]) {
+    for (const topText of [labelText, '']) {
+      const { home, jobId } = answeredLinkedIn(t);
+      const harness = createFakeLinkedInHarness({ topText, alerts: () => [labelText] });
+      const res = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+      assert.equal(res.outcome, 'stopped');
+      assert.equal(res.kind, expectedKind);
+      assert.equal('case' in res, false);
+      assert.equal('rest' in res, false);
+      assert.deepEqual(res.linkedin, []);
+      const limits = readOptionalDocument(home, 'pending')?.limits;
+      assert.equal(limits?.linkedin?.rest?.until ?? null, null);
+      assert.equal(limits?.linkedin?.rest?.streak ?? 0, 0);
+      assert.equal(limits?.streaks?.linkedinStops ?? 0, 0);
+      assert.equal(limits?.linkedin?.pausedUtcDate ?? null, null);
+      assert.equal(Boolean(readDocument(home, 'config').apply.linkedinOff), false);
+      assert.equal(harness.log.some((e) => ['press', 'fill', 'upload', 'submit'].includes(e.op)), false);
+      assert.equal(readApplyLock(home, NOW), null);
+      if (expectedKind === 'closed') {
+        assert.match(res.next, /go on with the next shortlisted job/);
+      }
+
+      const plan2 = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+      assert.equal(plan2.ready, true, JSON.stringify(plan2.gates));
+      const hOk = createFakeLinkedInHarness();
+      const resOk = fillApply(home, jobId, { linkedinBrowserFactory: hOk.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+      assert.equal(resOk.outcome, 'review');
+    }
+  }
+
+  for (const noticeText of ['Please confirm your details', 'Your account has been temporarily restricted']) {
+    const alone = answeredLinkedIn(t);
+    const hAlone = createFakeLinkedInHarness({ alerts: () => [noticeText] });
+    const resAlone = fillApply(alone.home, alone.jobId, { linkedinBrowserFactory: hAlone.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+
+    const withClosed = answeredLinkedIn(t);
+    const hWithClosed = createFakeLinkedInHarness({ alerts: () => ['No longer accepting applications', noticeText] });
+    const resWithClosed = fillApply(withClosed.home, withClosed.jobId, { linkedinBrowserFactory: hWithClosed.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+
+    assert.equal(resWithClosed.outcome, 'stopped');
+    assert.equal(resWithClosed.kind, resAlone.kind);
+    assert.equal(resWithClosed.case, resAlone.case);
+    assert.deepEqual(resWithClosed.linkedin, resAlone.linkedin);
+    assert.deepEqual(resWithClosed.rest, resAlone.rest);
+    const aloneLimits = readOptionalDocument(alone.home, 'pending')?.limits;
+    const withClosedLimits = readOptionalDocument(withClosed.home, 'pending')?.limits;
+    assert.deepEqual(withClosedLimits?.linkedin?.rest, aloneLimits?.linkedin?.rest);
+    assert.equal(withClosedLimits?.streaks?.linkedinStops, aloneLimits?.streaks?.linkedinStops);
+    assert.equal(withClosedLimits?.linkedin?.pausedUtcDate, aloneLimits?.linkedin?.pausedUtcDate);
+    assert.equal(Boolean(readDocument(withClosed.home, 'config').apply.linkedinOff), Boolean(readDocument(alone.home, 'config').apply.linkedinOff));
+  }
+
+  {
+    const { home, jobId } = answeredLinkedIn(t);
+    const harness = createFakeLinkedInHarness({
+      alerts: ({ step }) => (step === 'questions' ? ['No longer accepting applications'] : []),
+    });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.outcome, 'stopped');
+    assert.equal(res.kind, 'closed');
+    assert.equal('sendToken' in res, false);
+    assert.deepEqual(res.linkedin, []);
+    assert.equal(readOptionalDocument(home, 'pending')?.limits?.linkedin?.pausedUtcDate ?? null, null);
+    assert.equal(readOptionalDocument(home, 'pending')?.limits?.linkedin?.rest?.until ?? null, null);
+  }
+
+  {
+    const { home, jobId } = answeredLinkedIn(t);
+    let closedBeforeSend = false;
+    const harness = createFakeLinkedInHarness({
+      alerts: () => (closedBeforeSend ? ['No longer accepting applications'] : []),
+    });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.outcome, 'review');
+
+    closedBeforeSend = true;
+    const out = sendApply(home, jobId, {
+      linkedinBrowserFactory: harness.factory,
+      browserFactory: () => { throw new Error('unused'); },
+      token: res.sendToken,
+      account: LINKEDIN_ACCOUNT,
+      now: NOW,
+      timeZone: TZ,
+      limits: FAST_LIMITS,
+      random: () => 0,
+    });
+    assert.equal(out.outcome, 'stopped');
+    assert.equal(out.kind, 'closed');
+    assert.equal(harness.log.some((e) => e.op === 'submit'), false);
+    assert.deepEqual(out.linkedin, []);
+    assert.equal(readOptionalDocument(home, 'pending')?.limits?.linkedin?.pausedUtcDate ?? null, null);
+    assert.equal(readOptionalDocument(home, 'pending')?.limits?.linkedin?.rest?.until ?? null, null);
+  }
+
+  {
+    const { home, jobId } = answeredLinkedIn(t);
+    const harness = createFakeLinkedInHarness({
+      alerts: ({ step }) => (step === 'sent' ? ['Applied 1 second ago'] : []),
+    });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.outcome, 'review');
+
+    const sent = sendApply(home, jobId, {
+      linkedinBrowserFactory: harness.factory,
+      browserFactory: () => { throw new Error('unused'); },
+      token: res.sendToken,
+      account: LINKEDIN_ACCOUNT,
+      now: NOW,
+      timeZone: TZ,
+      limits: FAST_LIMITS,
+      random: () => 0,
+    });
+    assert.equal(sent.outcome, 'sent');
+    assert.equal(harness.log.filter((e) => e.op === 'submit').length, 1);
+  }
+});
