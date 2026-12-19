@@ -6,15 +6,17 @@ import { normalizeAccountEmail, parseLiveAccount, readAppsSync, readEntryOwner }
 import { normalizeLimits, systemTimeZone } from './apply-limits.mjs';
 import { currentCvDecision, cvDecisionGate, formatFitSummaryText, resolveCvDecision } from './cv-match.mjs';
 import { cleanDescription, readDescriptionText } from './descriptions.mjs';
+import { jobRuleIssue, searchRuleIssue } from './firm-limits.mjs';
 import { CASE_NETWORK, CASE_REFUSED, linkedinRestStatus } from './linkedin-guard.mjs';
 import { normalizeCvUpdatedAt, readGeneratedPdf } from './pdf.mjs';
 import {
-  STANDARD_REMOTE_SPECS,
   bankOf,
   categoryOfText,
   loadForm,
   resolveForm,
+  standardEntryKey,
   standardOf,
+  standardRemoteSpec,
 } from './questions.mjs';
 import { INBOX_UPLOAD_NOTICE, hasLocalPrefix, inboxSettings, isLocalCvId, markInboxToolsMissingNoticed } from './settings.mjs';
 import {
@@ -413,9 +415,8 @@ export function collectJobInboxAnswers(home, job, route, { accountEmail = null }
       if (question.answer.origin === 'standard-answer') {
         const std = question.answer.standard;
         if (!std || std.topic === 'location') continue;
-        const stdEntry = standard.find(
-          (item) => item.topic === std.topic && (item.country ?? null) === (std.country ?? null) && (item.currency ?? null) === (std.currency ?? null),
-        );
+        const stdKey = standardEntryKey(std);
+        const stdEntry = standard.find((item) => standardEntryKey(item) === stdKey);
         if (!stdEntry) continue;
         const val = standardRemoteValue(stdEntry);
         if (!val.ok || isStandardRemoteUnstoreable(stdEntry)) {
@@ -426,13 +427,14 @@ export function collectJobInboxAnswers(home, job, route, { accountEmail = null }
           unsyncedNonSensitive.push({
             kind: 'standard',
             topic: stdEntry.topic,
+            ...(stdEntry.skill ? { skill: stdEntry.skill } : {}),
             questionId: question.questionId,
             label: question.label,
             reason: !syncAccountMatches ? 'account-mismatch' : stdEntry.remote?.id ? 'dirty' : 'unsynced',
           });
           continue;
         }
-        const spec = STANDARD_REMOTE_SPECS[stdEntry.topic];
+        const spec = standardRemoteSpec(stdEntry);
         collected.push({
           id: stdEntry.remote.id,
           questionId: spec?.questionId ?? question.questionId,
@@ -480,7 +482,7 @@ export function collectJobInboxAnswers(home, job, route, { accountEmail = null }
     }
   } else {
     for (const stdEntry of standard) {
-      const spec = STANDARD_REMOTE_SPECS[stdEntry.topic];
+      const spec = standardRemoteSpec(stdEntry);
       if (!spec || LOCAL_ONLY_CATEGORIES.includes(spec.category)) continue;
       const val = standardRemoteValue(stdEntry);
       if (!val.ok || isStandardRemoteUnstoreable(stdEntry)) {
@@ -491,6 +493,7 @@ export function collectJobInboxAnswers(home, job, route, { accountEmail = null }
         unsyncedNonSensitive.push({
           kind: 'standard',
           topic: stdEntry.topic,
+          ...(stdEntry.skill ? { skill: stdEntry.skill } : {}),
           questionId: spec.questionId,
           label: stdEntry.remote?.label ?? spec.label,
           reason: !syncAccountMatches ? 'account-mismatch' : stdEntry.remote?.id ? 'dirty' : 'unsynced',
@@ -681,12 +684,20 @@ export function planInboxPush(home, { account, jobIds = [], prepare = false, now
     const location = clampSingleLine(job.location, INBOX_LIMITS.location);
     const salaryText = clampSingleLine(job.salaryText ?? job.salary, INBOX_LIMITS.salary);
     const workType = VALID_WORK_TYPES.has(job.workType) ? job.workType : null;
-    const description = clampDescriptionForInbox(readDescriptionText(home, job));
+    const fullDescription = readDescriptionText(home, job);
+    const description = clampDescriptionForInbox(fullDescription);
     const { fitSummary, metRequirements, missingRequirements } = extractFitPayload(decision);
 
     const profile = job.selectedProfileId
       ? profiles.find((item) => item && item.id === job.selectedProfileId) ?? null
       : (decision?.cvId ? profiles.find((item) => item && item.cvId === decision.cvId) ?? null : null);
+    const ruleIssue = profile
+      ? searchRuleIssue(job, profile, { description: fullDescription })
+      : jobRuleIssue(job, profiles, { description: fullDescription });
+    if (ruleIssue) {
+      skippedJobs.push({ jobId: job.id, reason: 'outside-search-rules', detail: ruleIssue });
+      continue;
+    }
     const rawCvId = profile?.cvId ?? (decision?.action === 'use' ? decision.cvId : null) ?? null;
     const localCvCannotPrepare = Boolean(rawCvId) && (isLocalCvId(rawCvId) || hasLocalPrefix(rawCvId));
     const answersBundle = collectJobInboxAnswers(home, job, routeClass.route, { accountEmail });

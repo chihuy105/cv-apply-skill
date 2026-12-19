@@ -3,7 +3,7 @@ import { titleMatches } from './ats.mjs';
 import { UNATTENDED_MATCH_PERCENT, currentCvDecision, cvDecisionGate, recheckTailoredCopy, resolveCvDecision, unattendedMatchIssue } from './cv-match.mjs';
 import { createDuplicateIndex, duplicateKey, normalizeText } from './dedupe.mjs';
 import { readDescriptionText } from './descriptions.mjs';
-import { evaluateFirmLimits } from './firm-limits.mjs';
+import { evaluateFirmLimits, hasSearchRules, jobRuleIssue, searchRuleIssue } from './firm-limits.mjs';
 import { jobKey, normalizeTitle } from './jobs.mjs';
 import { hasLocalPrefix, normalizeCompanyName } from './settings.mjs';
 import { collectAppliedKeys, detectManualSite, findCanonicalJob, hashId, identifyJobUrl, jobIdentityKeys, jobSiteOf, publicRoute, selectFormRoute } from './sources.mjs';
@@ -280,12 +280,20 @@ export function listJobs(home, { statuses = [], company = null, limit = null, ra
   const total = jobs.length;
   const selected = parsedLimit === null ? jobs : jobs.slice(0, parsedLimit);
   const profilesDoc = readOptionalDocument(home, 'profiles') ?? { profiles: [] };
+  const profiles = Array.isArray(profilesDoc.profiles) ? profilesDoc.profiles : [];
+  const rulesActive = profiles.some(hasSearchRules);
   const summarized = selected.map((job) => {
     const summary = summarizeJob(job, { home, profilesDoc });
     const fb = feedbackFor(job);
     if (fb.learnedPenalty > 0) {
       summary.learnedPenalty = fb.learnedPenalty;
       summary.learnedNote = fb.learnedNote;
+    }
+    const status = job.status ?? 'new';
+    if (rulesActive && (status === 'new' || status === 'potential')) {
+      const description = home ? readDescriptionText(home, job) : null;
+      const skipReason = jobRuleIssue(job, profiles, { description });
+      if (skipReason !== null) summary.skipReason = skipReason;
     }
     return summary;
   });
@@ -319,7 +327,7 @@ function cleanJobIdList(jobIds, label) {
   return out;
 }
 
-export function selectJobsInDocs(home, { profilesDoc, jobsDoc }, jobIds, profileId, { now = new Date().toISOString(), unattended = false } = {}) {
+export function selectJobsInDocs(home, { profilesDoc, jobsDoc }, jobIds, profileId, { now = new Date().toISOString(), unattended = false, enforceRules = true } = {}) {
   const ids = cleanJobIdList(jobIds, 'job select');
   const cleanProfileId = cleanOptionalId(profileId, 'profileId', 100);
   if (!cleanProfileId) throw new UserError('job select needs --profile <id>.');
@@ -346,6 +354,14 @@ export function selectJobsInDocs(home, { profilesDoc, jobsDoc }, jobIds, profile
     }
     if (job.status === 'closed') {
       throw new UserError(`Job "${job.id}" is closed and cannot be selected.`);
+    }
+    if (enforceRules === true && unattended !== true) {
+      const description = home ? readDescriptionText(home, job) : null;
+      const ruleIssue = searchRuleIssue(job, profile, { description });
+      if (ruleIssue) {
+        if (cvRecomputed) writeDocument(home, 'jobs', jobsDoc);
+        throw new UserError(`${ruleIssue} You can change the profile's rules, or apply by hand with apply handoff ${job.id} --profile ${profile.id} --allow-firm-limits.`);
+      }
     }
     const resolvedCv = resolveCvDecision(home, profilesDoc, job, { now });
     if (resolvedCv.recomputed && resolvedCv.decision) {

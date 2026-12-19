@@ -141,7 +141,7 @@ export async function prepareHandoff(
       && job.status !== 'closed'
       && (job.status !== 'potential' || job.selectedProfileId !== profileId)
     ) {
-      selectJobsInDocs(home, { profilesDoc, jobsDoc }, [job.id], profileId, { now });
+      selectJobsInDocs(home, { profilesDoc, jobsDoc }, [job.id], profileId, { now, enforceRules: false });
     }
 
     const activeRoute = selectHandoffRoute(job, { route });

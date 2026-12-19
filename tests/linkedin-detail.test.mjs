@@ -575,3 +575,48 @@ test('finishRun protects board-api descriptions of applied jobs from board list 
     assert.equal(saved.descriptionSha256, 'orig-sha');
   }
 });
+
+test('pickDetailJobs and classifyLinkedInDetailRun skip work-type place mismatches and excluded levels while keeping conflicts', () => {
+  const ruledProfiles = [
+    {
+      id: 'mobile',
+      search: {
+        keywords: ['Flutter'],
+        workTypes: ['remote', 'hybrid'],
+        workTypeCountries: { hybrid: ['VN'] },
+        excludedLevels: ['internship', 'fresher'],
+      },
+    },
+  ];
+  const candidates = [
+    candidate('4200000101', { title: 'Flutter Developer', workType: 'hybrid', location: 'Singapore' }),
+    candidate('4200000102', { title: 'Flutter Developer Intern', workType: 'remote', location: 'Vietnam' }),
+    candidate('4200000103', { title: 'Flutter Developer', workType: 'hybrid', location: 'Ho Chi Minh City, Vietnam' }),
+    candidate('4200000104', { title: 'Flutter Developer', workType: null, workTypeConflict: true, location: 'Singapore' }),
+  ];
+  const liveJobs = Object.fromEntries(
+    candidates.map((item) => [item.id, { ...item, source: 'linkedin', status: 'new', lastSeenAt: '2026-12-01T00:00:00.000Z' }]),
+  );
+  const distinct = candidates.map((item) => ({ ...item, mergeOutcome: 'new', repostOf: null }));
+
+  const picked = pickDetailJobs(candidates, { profiles: ruledProfiles, limit: 10 });
+  assert.deepEqual(picked.jobs.map((job) => job.sourceId).sort(), ['4200000103', '4200000104']);
+
+  const classified = classifyLinkedInDetailRun({ sightings: 4, distinct, liveJobs, profiles: ruledProfiles, limit: 10, perRun: 10 });
+  assert.equal(classified.counts.excludedByReason.workType, 1);
+  assert.equal(classified.counts.excludedByReason.level, 1);
+  assert.equal(classified.counts.eligible, 2);
+
+  const sgHybrid = classified.jobs.find((entry) => entry.sourceId === '4200000101');
+  assert.equal(sgHybrid.outcome, 'excluded');
+  assert.equal(sgHybrid.reason, 'work-type');
+  assert.equal(sgHybrid.detail, 'This job is hybrid in Singapore, and the search profile accepts hybrid jobs only in Vietnam.');
+
+  const intern = classified.jobs.find((entry) => entry.sourceId === '4200000102');
+  assert.equal(intern.outcome, 'excluded');
+  assert.equal(intern.reason, 'level');
+  assert.equal(intern.detail, 'This is an internship job, and the search profile skips internship and fresher jobs.');
+
+  const conflicted = classified.jobs.find((entry) => entry.sourceId === '4200000104');
+  assert.equal(conflicted.outcome, 'selected');
+});

@@ -1,16 +1,26 @@
 import { localDateOf } from './apply-limits.mjs';
 import { countryName } from './countries.mjs';
 import { cleanText } from './jobs.mjs';
-import { evaluateCountryEligibility, locationCountries, resolveProfileCountries } from './location.mjs';
+import { evaluateCountryEligibility, evaluateWorkTypePlace, locationCountries, resolveProfileCountries, workTypeCountriesFor } from './location.mjs';
 import { foldForMatch } from './text-fold.mjs';
 
 export const FIRM_LIMIT_KEYS = ['salary', 'country', 'seniority', 'workType', 'postedWithin'];
+export const EXCLUDABLE_LEVELS = ['internship', 'fresher', 'junior', 'associate', 'mid-senior', 'director', 'executive'];
 export const SALARY_BASES = ['gross', 'net'];
 export const POSTED_WITHIN_DAYS = Object.freeze({ day: 1, week: 7, month: 30 });
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const AMBIGUOUS_DOLLAR_COUNTRIES = new Set(['SG', 'AU', 'CA', 'HK', 'NZ']);
 const WORK_TYPE_WORDS = { onsite: 'on-site', hybrid: 'hybrid', remote: 'remote' };
+const LEVEL_WORDS = {
+  internship: 'internship',
+  fresher: 'fresher',
+  junior: 'junior',
+  associate: 'associate',
+  'mid-senior': 'senior',
+  director: 'director',
+  executive: 'executive',
+};
 const SENIORITY_LABELS = {
   internship: 'Internship',
   entry: 'Entry level',
@@ -528,13 +538,35 @@ export function evaluateSalaryLimit({ job, profile, description = null }) {
 }
 
 const VALID_SENIORITY = new Set(['internship', 'entry', 'associate', 'mid-senior', 'director', 'executive']);
+const EXECUTIVE_LEVEL_RE = /\b(?:cto|ceo|coo|cfo|cio|ciso|cpo|chief\s+\w+\s+officer|vp|vice\s+president|svp|evp)\b/;
+const DIRECTOR_LEVEL_RE = /\b(?:director|head\s+of|giam\s+doc|truong\s+phong)\b/;
+const ASSOCIATE_LEVEL_RE = /\bassociate\b/;
+const MID_SENIOR_LEVEL_RE = /\b(?:senior|sr\.?|mid[\s-]senior|mid[\s-]level|middle|staff|principal|lead|tech\s+lead|team\s+lead|architect|truong\s+nhom)\b/;
+const INTERNSHIP_LEVEL_RE = /\binterns?\b|\binternships?\b|\bco-op\b|\btrainees?\b|\bapprentice(?:s|ships?)?\b|\bworking\s+student\b|\bthuc\s+tap(?:\s+sinh\b|(?!\s+(?:trung|hop|the)\b))\b|\btap\s+su\b|\bhoc\s+viec\b|\btts\s+(?:lap\s+trinh|it|ky\s+su|nhan\s+vien|phat\s+trien)\b/;
+const FRESHER_LEVEL_RE = /\bfreshers?\b|\bentry[\s-]+level\b|\b(?:new|fresh|recent)\s+grad(?:s|uates?)?\b|\bgraduates?\b|\bmoi\s+ra\s+truong\b|\bmoi\s+tot\s+nghiep\b|\bsinh\s+vien\s+nam\s+(?:cuoi|\d+)\b/;
+const JUNIOR_LEVEL_RE = /\bjuniors?\b|\bjr\b/;
+
+const STATED_LEVEL_LABEL_SOURCE = '(?:job\\s+level|experience\\s+level|seniority\\s+level|position\\s+level|career\\s+level|employment\\s+type|job\\s+type|level|seniority|cap\\s+bac|cap\\s+do|vi\\s+tri|chuc\\s+vu|chuc\\s+danh|loai\\s+hinh(?:\\s+(?:cong\\s+viec|lam\\s+viec))?|hinh\\s+thuc(?:\\s+lam\\s+viec)?)';
+const STATED_LEVEL_INLINE_RE = new RegExp(`^${STATED_LEVEL_LABEL_SOURCE}\\s*[:\\-\\u2013]\\s*(.+)$`);
+const STATED_LEVEL_BARE_RE = new RegExp(`^${STATED_LEVEL_LABEL_SOURCE}\\s*[:\\-\\u2013]?\\s*$`);
+
+function joinList(items, conjunction) {
+  if (items.length === 0) return '';
+  if (items.length === 1) return items[0];
+  if (items.length === 2) return `${items[0]} ${conjunction} ${items[1]}`;
+  return `${items.slice(0, -1).join(', ')} ${conjunction} ${items.at(-1)}`;
+}
+
+function formatCountryNames(codes, conjunction = 'and') {
+  return joinList(codes.map((code) => countryName(code) || code), conjunction);
+}
 
 function matchSeniorityTokens(plainText) {
   const levels = new Set();
-  if (/\b(?:cto|ceo|coo|cfo|cio|ciso|cpo|chief\s+\w+\s+officer|vp|vice\s+president|svp|evp)\b/.test(plainText)) {
+  if (EXECUTIVE_LEVEL_RE.test(plainText)) {
     levels.add('executive');
   }
-  if (/\b(?:director|head\s+of|giam\s+doc|truong\s+phong)\b/.test(plainText)) {
+  if (DIRECTOR_LEVEL_RE.test(plainText)) {
     levels.add('director');
   }
   if (/\b(?:intern|internship|co-op|thuc\s+tap(?:\s+sinh)?)\b/.test(plainText)) {
@@ -543,13 +575,123 @@ function matchSeniorityTokens(plainText) {
   if (/\b(?:junior|jr\.?|fresher|entry[\s-]level|new\s+grad|graduate|moi\s+ra\s+truong)\b/.test(plainText)) {
     levels.add('entry');
   }
-  if (/\bassociate\b/.test(plainText)) {
+  if (ASSOCIATE_LEVEL_RE.test(plainText)) {
     levels.add('associate');
   }
-  if (/\b(?:senior|sr\.?|mid[\s-]senior|mid[\s-]level|middle|staff|principal|lead|tech\s+lead|team\s+lead|architect|truong\s+nhom)\b/.test(plainText)) {
+  if (MID_SENIOR_LEVEL_RE.test(plainText)) {
     levels.add('mid-senior');
   }
   return [...levels];
+}
+
+export function statedLevels(plainText) {
+  const plain = foldPlain(cleanText(plainText));
+  if (!plain) return [];
+  const levels = new Set();
+  if (INTERNSHIP_LEVEL_RE.test(plain)) levels.add('internship');
+  if (FRESHER_LEVEL_RE.test(plain)) levels.add('fresher');
+  if (JUNIOR_LEVEL_RE.test(plain)) levels.add('junior');
+  if (ASSOCIATE_LEVEL_RE.test(plain)) levels.add('associate');
+  if (MID_SENIOR_LEVEL_RE.test(plain)) levels.add('mid-senior');
+  if (DIRECTOR_LEVEL_RE.test(plain)) levels.add('director');
+  if (EXECUTIVE_LEVEL_RE.test(plain)) levels.add('executive');
+  return EXCLUDABLE_LEVELS.filter((level) => levels.has(level));
+}
+
+function stripLeadingBullet(line) {
+  return cleanText(String(line ?? '').replace(/^\s*(?:[-*•·‣▪▫◦\u2013\u2014]|\d+[.)])\s*/, ''));
+}
+
+function extractStatedDescriptionLevels(description) {
+  if (typeof description !== 'string' || !description.trim()) return [];
+  const lines = description.split(/\r?\n/);
+  const found = new Set();
+  for (let i = 0; i < lines.length; i += 1) {
+    const plain = foldPlain(stripLeadingBullet(lines[i]));
+    if (!plain) continue;
+    let value = null;
+    const inline = STATED_LEVEL_INLINE_RE.exec(plain);
+    if (inline && inline[1].trim()) {
+      value = inline[1].trim();
+    } else if (STATED_LEVEL_BARE_RE.test(plain)) {
+      for (let j = i + 1; j < lines.length; j += 1) {
+        const nextPlain = foldPlain(stripLeadingBullet(lines[j]));
+        if (!nextPlain) continue;
+        if (!STATED_LEVEL_BARE_RE.test(nextPlain) && !STATED_LEVEL_INLINE_RE.test(nextPlain)) {
+          value = nextPlain;
+        }
+        break;
+      }
+    }
+    if (!value) continue;
+    for (const level of statedLevels(value.slice(0, 80))) {
+      found.add(level);
+    }
+  }
+  return EXCLUDABLE_LEVELS.filter((level) => found.has(level));
+}
+
+function levelArticle(word) {
+  return /^[aeiou]/i.test(word) ? 'an' : 'a';
+}
+
+function levelFailReason(observed, excluded) {
+  const observedWords = observed.map((level) => LEVEL_WORDS[level] ?? level);
+  const excludedWords = excluded.map((level) => LEVEL_WORDS[level] ?? level);
+  const firstWord = observedWords[0] ?? 'excluded';
+  return `This is ${levelArticle(firstWord)} ${joinList(observedWords, 'and')} job, and the search profile skips ${joinList(excludedWords, 'and')} jobs.`;
+}
+
+function levelUnknownReason(observed, excludedHits) {
+  const observedWords = observed.map((level) => LEVEL_WORDS[level] ?? level);
+  const hitWords = excludedHits.map((level) => LEVEL_WORDS[level] ?? level);
+  return `This job names several levels (${joinList(observedWords, 'and')}), and the search profile skips ${joinList(hitWords, 'and')} jobs; check the level with the user.`;
+}
+
+export function evaluateExcludedLevels({ job, profile, description = null } = {}) {
+  const raw = profile?.search?.excludedLevels;
+  const excluded = Array.isArray(raw) ? raw.filter((level) => typeof level === 'string' && EXCLUDABLE_LEVELS.includes(level)) : [];
+  const result = (status, observed, reason = null, firm = true) => ({
+    dimension: 'level',
+    firm,
+    status,
+    requested: excluded,
+    observed,
+    assumptions: [],
+    reason,
+  });
+  if (excluded.length === 0) return result('not-set', null, null, false);
+  const excludedSet = new Set(excluded);
+  const titleLevels = statedLevels(job?.title ?? '');
+  if (titleLevels.length > 0) {
+    const titleExcluded = titleLevels.filter((level) => excludedSet.has(level));
+    if (titleExcluded.length === titleLevels.length) {
+      return result('fail', titleLevels, levelFailReason(titleLevels, excluded));
+    }
+    if (titleExcluded.length > 0) {
+      return result('unknown', titleLevels, levelUnknownReason(titleLevels, titleExcluded));
+    }
+  }
+
+  const descLevels = extractStatedDescriptionLevels(description);
+  const descExcluded = descLevels.filter((level) => excludedSet.has(level));
+  if (titleLevels.length === 0) {
+    if (descLevels.length === 0) return result('pass', []);
+    if (descExcluded.length === descLevels.length) {
+      return result('fail', descLevels, levelFailReason(descLevels, excluded));
+    }
+    if (descExcluded.length > 0) {
+      return result('unknown', descLevels, levelUnknownReason(descLevels, descExcluded));
+    }
+    return result('pass', descLevels);
+  }
+
+  if (descExcluded.length > 0) {
+    const combinedSet = new Set([...titleLevels, ...descLevels]);
+    const combined = EXCLUDABLE_LEVELS.filter((level) => combinedSet.has(level));
+    return result('unknown', combined, levelUnknownReason(combined, descExcluded));
+  }
+  return result('pass', titleLevels);
 }
 
 export function extractJobSeniority({ job, description = null }) {
@@ -703,7 +845,7 @@ export function evaluatePostedWithinLimit({ job, profile, now = new Date().toISO
   };
 }
 
-function evaluateWorkTypeLimit(job, profile, limits) {
+export function evaluateWorkTypeLimit(job, profile, limits = normalizeFirmLimits(profile), { description = null } = {}) {
   const wanted = Array.isArray(profile?.search?.workTypes) ? profile.search.workTypes : [];
   if (job?.workTypeConflict === true) {
     return {
@@ -752,6 +894,74 @@ function evaluateWorkTypeLimit(job, profile, limits) {
       observed: job.workType,
       assumptions: [],
       reason: `The search profile wants ${list} jobs, but this job is ${WORK_TYPE_WORDS[job.workType] ?? job.workType}.`,
+    };
+  }
+  const allowedCountries = workTypeCountriesFor(profile?.search, job.workType);
+  if (allowedCountries !== null) {
+    const res = evaluateWorkTypePlace({
+      location: job.location,
+      description,
+      workType: job.workType,
+      allowedCountries,
+    });
+    const typeWord = WORK_TYPE_WORDS[job.workType] ?? job.workType;
+    const allowedText = formatCountryNames(allowedCountries, 'or');
+    if (res.status === 'fail') {
+      const failCountries = res.countries.length > 0 ? res.countries : res.restrictedCountries;
+      const reason = failCountries.length > 0
+        ? `This job is ${typeWord} in ${formatCountryNames(failCountries, 'and')}, and the search profile accepts ${typeWord} jobs only in ${allowedText}.`
+        : `This job is ${typeWord} outside ${allowedText}, and the search profile accepts ${typeWord} jobs only in ${allowedText}.`;
+      return {
+        dimension: 'workType',
+        firm: true,
+        conflict: false,
+        status: 'fail',
+        requested: wanted,
+        observed: job.workType,
+        countries: res.countries,
+        assumptions: [],
+        reason,
+      };
+    }
+    if (res.status === 'unknown') {
+      let reason;
+      if (allowedCountries.length === 0) {
+        reason = `This job is ${typeWord}, and the search profile has no allowed countries listed for ${typeWord} jobs; check the place with the user.`;
+      } else if (res.countries.length === 0) {
+        reason = job.workType === 'remote'
+          ? `This job is ${typeWord}, and cv-apply cannot tell which country it is open to; the search profile accepts ${typeWord} jobs only in ${allowedText}, so check with the user whether people there can apply.`
+          : `This job is ${typeWord}, and cv-apply cannot tell which country it is in; the search profile accepts ${typeWord} jobs only in ${allowedText}, so check the place with the user.`;
+      } else if (
+        res.countries.every((code) => allowedCountries.includes(code))
+        && res.restrictedCountries.length > 0
+        && !res.restrictedCountries.some((code) => allowedCountries.includes(code))
+      ) {
+        reason = `This ${typeWord} job is listed in ${formatCountryNames(res.countries, 'and')}, but its text asks for people in ${formatCountryNames(res.restrictedCountries, 'and')}; check it with the user.`;
+      } else {
+        reason = `This ${typeWord} job names several countries (${formatCountryNames(res.countries, 'and')}), and the search profile accepts ${typeWord} jobs only in ${allowedText}; check with the user which one it is.`;
+      }
+      return {
+        dimension: 'workType',
+        firm: true,
+        conflict: false,
+        status: 'unknown',
+        requested: wanted,
+        observed: job.workType,
+        countries: res.countries,
+        assumptions: [],
+        reason,
+      };
+    }
+    return {
+      dimension: 'workType',
+      firm: true,
+      conflict: false,
+      status: 'pass',
+      requested: wanted,
+      observed: job.workType,
+      countries: res.countries,
+      assumptions: [],
+      reason: null,
     };
   }
   return {
@@ -815,7 +1025,8 @@ export function evaluateFirmLimits({
     ? evaluatePostedWithinLimit({ job, profile, now, timeZone })
     : { dimension: 'postedWithin', firm: false, status: 'not-set', requested: profile?.search?.postedWithin ?? null, observed: null, assumptions: [], reason: null };
 
-  const workTypeCheck = evaluateWorkTypeLimit(job, profile, limits);
+  const workTypeCheck = evaluateWorkTypeLimit(job, profile, limits, { description });
+  const levelCheck = evaluateExcludedLevels({ job, profile, description });
 
   const checks = {
     salary: salaryCheck,
@@ -823,21 +1034,26 @@ export function evaluateFirmLimits({
     seniority: seniorityCheck,
     workType: workTypeCheck,
     postedWithin: postedWithinCheck,
+    level: levelCheck,
   };
 
   const otherChecks = [salaryCheck, countryCheck, seniorityCheck, postedWithinCheck];
-  const allChecks = [salaryCheck, countryCheck, seniorityCheck, workTypeCheck, postedWithinCheck];
+  const allChecks = [salaryCheck, countryCheck, seniorityCheck, workTypeCheck, postedWithinCheck, levelCheck];
 
   const failures = allChecks.filter((c) => c.firm && c.status === 'fail');
   const unknowns = allChecks.filter((c) => c.firm && c.status === 'unknown');
-  const nonWorkTypeBlocking = otherChecks.filter((c) => c.firm && (c.status === 'fail' || c.status === 'unknown'));
+  const nonWorkTypeBlocking = [
+    ...otherChecks.filter((c) => c.firm && (c.status === 'fail' || c.status === 'unknown')),
+    ...(levelCheck.firm && levelCheck.status === 'fail' ? [levelCheck] : []),
+  ];
 
   const legacyUnknownWorkType = workTypeCheck.firm
     && workTypeCheck.status === 'unknown'
+    && workTypeCheck.observed === null
     && allowUnknownWorkType
     && !limits.workTypeExplicit;
   const workTypeBlocks = workTypeCheck.firm
-    && (workTypeCheck.status === 'fail' || (workTypeCheck.status === 'unknown' && !legacyUnknownWorkType));
+    && (workTypeCheck.status === 'fail' || (workTypeCheck.status === 'unknown' && workTypeCheck.observed === null && !legacyUnknownWorkType));
 
   const assumptions = [...new Set(allChecks.filter((c) => c.firm).flatMap((c) => c.assumptions ?? []))];
 
@@ -846,6 +1062,7 @@ export function evaluateFirmLimits({
   const ok = !conflictBlocked && (allowFirmLimits ? true : (nonWorkTypeBlocking.length === 0 && !workTypeBlocks));
 
   const warnings = [];
+  const reviewWarnings = [];
   if (overridden) {
     for (const item of nonWorkTypeBlocking) {
       warnings.push(`Continuing past firm ${item.dimension} limit: ${item.reason}`);
@@ -857,6 +1074,16 @@ export function evaluateFirmLimits({
   if (legacyUnknownWorkType) {
     const wanted = (profile?.search?.workTypes ?? []).map((type) => WORK_TYPE_WORDS[type] ?? type).join(' or ');
     warnings.push(`The search profile wants ${wanted} jobs, and this job's work type is not saved; check the job page before applying.`);
+  }
+  if (workTypeCheck.firm && workTypeCheck.status === 'unknown' && workTypeCheck.observed !== null && workTypeCheck.reason) {
+    const msg = `Check with the user: ${workTypeCheck.reason}`;
+    reviewWarnings.push(msg);
+    warnings.push(msg);
+  }
+  if (levelCheck.firm && levelCheck.status === 'unknown' && levelCheck.reason) {
+    const msg = `Check with the user: ${levelCheck.reason}`;
+    reviewWarnings.push(msg);
+    warnings.push(msg);
   }
   for (const assumption of assumptions) {
     warnings.push(`Assumption: ${assumption}`);
@@ -875,7 +1102,39 @@ export function evaluateFirmLimits({
     overridden,
     ok,
     warnings,
+    reviewWarnings,
   };
+}
+
+export function hasSearchRules(profile) {
+  const wtc = profile?.search?.workTypeCountries;
+  const hasWorkTypeCountries = Boolean(wtc && typeof wtc === 'object' && !Array.isArray(wtc) && Object.keys(wtc).length > 0);
+  const hasExcludedLevels = Array.isArray(profile?.search?.excludedLevels) && profile.search.excludedLevels.length > 0;
+  return hasWorkTypeCountries || hasExcludedLevels;
+}
+
+export function searchRuleIssue(job, profile, { description = null } = {}) {
+  if (!hasSearchRules(profile)) return null;
+  const cleanJob = job?.workTypeConflict ? { ...job, workTypeConflict: false } : job;
+  const workTypeCheck = evaluateWorkTypeLimit(cleanJob, profile, normalizeFirmLimits(profile), { description });
+  const levelCheck = evaluateExcludedLevels({ job: cleanJob, profile, description });
+  const reasons = [workTypeCheck, levelCheck]
+    .filter((check) => check.status === 'fail' && check.reason)
+    .map((check) => check.reason);
+  return reasons.length > 0 ? reasons.join(' ') : null;
+}
+
+export function jobRuleIssue(job, profiles, { description = null } = {}) {
+  const list = Array.isArray(profiles) ? profiles : [];
+  if (job?.selectedProfileId) {
+    const selected = list.find((item) => item && item.id === job.selectedProfileId);
+    if (selected) return searchRuleIssue(job, selected, { description });
+  }
+  const ids = Array.isArray(job?.profileIds) ? job.profileIds : [];
+  const matched = ids.map((id) => list.find((item) => item && item.id === id)).filter(Boolean);
+  if (matched.length === 0) return null;
+  const issues = matched.map((profile) => searchRuleIssue(job, profile, { description }));
+  return issues.every((issue) => issue !== null) ? issues[0] : null;
 }
 
 export function cardEligibleForFallback(card, profile, { blocklist = [], now = new Date().toISOString(), timeZone = 'UTC' } = {}) {

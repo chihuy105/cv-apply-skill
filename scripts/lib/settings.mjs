@@ -3,8 +3,9 @@ import { join, resolve } from 'node:path';
 import { BOARD_LOCATION_FILTERS, BOARD_PRESETS, getBoardPreset } from './board-presets.mjs';
 import { CASE_REFUSED, CAUTIOUS_LIMIT_NOTE, linkedinDiscoveryGapStatus, linkedinPageBudgetStatus, linkedinRestStatus } from './linkedin-guard.mjs';
 import { parseCountryInput } from './countries.mjs';
+import { EXCLUDABLE_LEVELS } from './firm-limits.mjs';
 import { placeMatches } from './jobs.mjs';
-import { locationCountries } from './location.mjs';
+import { locationCountries, searchWorkTypes } from './location.mjs';
 import { parseSearchUrl } from './search-url.mjs';
 import { BOARD_NAME, BOARD_REGIONS, BOARD_SOURCES, SOURCES, VN_SOURCES } from './sources.mjs';
 import { UserError, browserSessions } from './store.mjs';
@@ -27,6 +28,7 @@ import {
   utcDateOf,
 } from './apply-limits.mjs';
 
+export { EXCLUDABLE_LEVELS };
 export const WORK_TYPES = ['onsite', 'hybrid', 'remote'];
 export const SENIORITY = ['internship', 'entry', 'associate', 'mid-senior', 'director', 'executive'];
 export const POSTED_WITHIN = ['day', 'week', 'month'];
@@ -220,6 +222,56 @@ function minSalary(value) {
 
 const FIRM_LIMIT_ALLOWED_KEYS = new Set([...FIRM_LIMIT_KEYS, 'countries']);
 
+function parseCountriesList(raw, label) {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > 10) {
+    throw new UserError(`${label} must be a list of 1 to 10 country names or codes.`);
+  }
+  const resolved = new Set();
+  for (const item of raw) {
+    if (typeof item !== 'string' || !item.trim()) {
+      throw new UserError(`Each ${label} entry must be a country name or ISO code.`);
+    }
+    const direct = parseCountryInput(item);
+    const fromLocation = direct ? null : locationCountries(item);
+    const code = direct ?? (fromLocation && fromLocation.length === 1 ? fromLocation[0] : null);
+    if (!code) {
+      throw new UserError(`Unrecognized country "${item}" in ${label}.`);
+    }
+    resolved.add(code);
+  }
+  return [...resolved].sort();
+}
+
+function parseWorkTypeCountries(raw, { workTypes, firmLimits, locations }) {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new UserError('search.workTypeCountries must be an object.');
+  }
+  const keys = Object.keys(raw);
+  if (keys.length === 0) return undefined;
+  const out = {};
+  for (const type of keys) {
+    if (!WORK_TYPES.includes(type)) {
+      throw new UserError(`search.workTypeCountries has unknown work type "${type}"; expected one of: ${WORK_TYPES.join(', ')}.`);
+    }
+    if (raw[type] === undefined) continue;
+    if (!workTypes.includes(type)) {
+      throw new UserError(`search.workTypeCountries.${type} requires "${type}" to be listed in search.workTypes.`);
+    }
+    out[type] = parseCountriesList(raw[type], `search.workTypeCountries.${type}`);
+  }
+  if (Object.keys(out).length === 0) return undefined;
+  if (firmLimits?.workType === false) {
+    throw new UserError('search.workTypeCountries cannot be used when search.firmLimits.workType is false, because the rule would not be enforced.');
+  }
+  for (const loc of locations) {
+    if (searchWorkTypes({ workTypes, workTypeCountries: out }, loc.name).length === 0) {
+      throw new UserError(`Search location "${loc.name}" has no allowed work type under search.workTypeCountries; remove "${loc.name}" from search.locations or allow a work type there.`);
+    }
+  }
+  return out;
+}
+
 function parseFirmLimits(raw, { locations, workTypes, seniority, minSalary: parsedMinSalary }) {
   if (raw === undefined || raw === null) return undefined;
   if (typeof raw !== 'object' || Array.isArray(raw)) throw new UserError('search.firmLimits must be an object.');
@@ -239,23 +291,7 @@ function parseFirmLimits(raw, { locations, workTypes, seniority, minSalary: pars
   }
 
   if (raw.countries !== undefined && raw.countries !== null) {
-    if (!Array.isArray(raw.countries) || raw.countries.length === 0 || raw.countries.length > 10) {
-      throw new UserError('search.firmLimits.countries must be a list of 1 to 10 country names or codes.');
-    }
-    const resolved = new Set();
-    for (const item of raw.countries) {
-      if (typeof item !== 'string' || !item.trim()) {
-        throw new UserError('Each search.firmLimits.countries entry must be a country name or ISO code.');
-      }
-      const direct = parseCountryInput(item);
-      const fromLocation = direct ? null : locationCountries(item);
-      const code = direct ?? (fromLocation && fromLocation.length === 1 ? fromLocation[0] : null);
-      if (!code) {
-        throw new UserError(`Unrecognized country "${item}" in search.firmLimits.countries.`);
-      }
-      resolved.add(code);
-    }
-    out.countries = [...resolved].sort();
+    out.countries = parseCountriesList(raw.countries, 'search.firmLimits.countries');
   }
 
   if (out.countries !== undefined && out.country !== true) {
@@ -386,12 +422,22 @@ export function upsertProfile(doc, input, now = new Date().toISOString(), { loca
   const parsedLocations = locationList(search.locations, savedLocationIds(doc.profiles));
   const parsedWorkTypes = enumList(search.workTypes, 'search.workTypes', WORK_TYPES);
   const parsedSeniority = enumList(search.seniority, 'search.seniority', SENIORITY);
+  const parsedExcludedLevels = enumList(search.excludedLevels, 'search.excludedLevels', EXCLUDABLE_LEVELS);
+  const levelOverlap = parsedExcludedLevels.filter((level) => parsedSeniority.includes(level));
+  if (levelOverlap.length > 0) {
+    throw new UserError(`search.excludedLevels cannot include ${levelOverlap.join(', ')} because ${levelOverlap.length === 1 ? 'it is' : 'they are'} also listed in search.seniority.`);
+  }
   const parsedMinSalary = minSalary(search.minSalary);
   const firmLimits = parseFirmLimits(search.firmLimits, {
     locations: parsedLocations,
     workTypes: parsedWorkTypes,
     seniority: parsedSeniority,
     minSalary: parsedMinSalary,
+  });
+  const workTypeCountries = parseWorkTypeCountries(search.workTypeCountries, {
+    workTypes: parsedWorkTypes,
+    firmLimits,
+    locations: parsedLocations,
   });
   const profile = {
     id,
@@ -414,6 +460,8 @@ export function upsertProfile(doc, input, now = new Date().toISOString(), { loca
       easyApplyOnly: easyApplyOnly(search.easyApplyOnly),
       minSalary: parsedMinSalary,
       ...(firmLimits !== undefined ? { firmLimits } : {}),
+      ...(workTypeCountries !== undefined ? { workTypeCountries } : {}),
+      ...(parsedExcludedLevels.length > 0 ? { excludedLevels: parsedExcludedLevels } : {}),
     },
     pdf: local ? { autoGenerate: false, ownPdf: local.file } : existing && !isLocalCvId(existing.cvId) ? existing.pdf : { autoGenerate: true, ownPdf: null },
     createdAt: existing ? existing.createdAt : now,

@@ -7,7 +7,7 @@ import { UNATTENDED_MATCH_PERCENT, cvDecisionGate, resolveCvDecision, unattended
 export { UNATTENDED_MATCH_PERCENT };
 import { createDuplicateIndex, normalizeText } from './dedupe.mjs';
 import { readDescriptionText } from './descriptions.mjs';
-import { evaluateFirmLimits, normalizeFirmLimits } from './firm-limits.mjs';
+import { evaluateFirmLimits, evaluateWorkTypeLimit, normalizeFirmLimits } from './firm-limits.mjs';
 import { formTarget, LEGACY_EU_GREENHOUSE } from './forms.mjs';
 import { LINKEDIN_MAX_PDF_BYTES } from './linkedin-apply.mjs';
 import { employerFileName, readLocalCv } from './local-cv.mjs';
@@ -652,14 +652,19 @@ function workTypeRevisionOf(job) {
   return Number.isInteger(job?.workTypeRevision) && job.workTypeRevision >= 0 ? job.workTypeRevision : 0;
 }
 
-export function evaluateWorkType(job, profile, { allowUnknown = false, allowFirmLimits = false } = {}) {
+export function evaluateWorkType(job, profile, { allowUnknown = false, allowFirmLimits = false, description = null } = {}) {
   if (job?.workTypeConflict === true) return { reason: workTypeConflictReason(job.id), warning: null };
   const limits = normalizeFirmLimits(profile);
   if (!limits.workType) return { reason: null, warning: null };
   const wanted = Array.isArray(profile?.search?.workTypes) ? profile.search.workTypes : [];
   if (wanted.length === 0) return { reason: null, warning: null };
+  const check = evaluateWorkTypeLimit(job, profile, limits, { description });
+  if (check.status === 'pass' || check.status === 'not-set') return { reason: null, warning: null };
   const list = wanted.map((type) => WORK_TYPE_WORDS[type] ?? type).join(' or ');
-  if (job.workType === null || job.workType === undefined) {
+  if (check.status === 'unknown') {
+    if (check.observed !== null && check.observed !== undefined) {
+      return { reason: null, warning: check.reason };
+    }
     if (allowFirmLimits) {
       return {
         reason: null,
@@ -672,24 +677,21 @@ export function evaluateWorkType(job, profile, { allowUnknown = false, allowFirm
         warning: `The search profile wants ${list} jobs, and this job's work type is not saved; check the job page before applying.`,
       };
     }
-    return {
-      reason: `The search profile wants ${list} jobs and cv-apply cannot tell this job's work type; read the job's page or set the work type with the user before applying.`,
-      warning: null,
-    };
+    return { reason: check.reason, warning: null };
   }
-  if (!wanted.includes(job.workType)) {
-    if (allowFirmLimits) {
+  if (allowFirmLimits) {
+    if (!wanted.includes(job.workType)) {
       return {
         reason: null,
         warning: `Continuing past firm work type limit: the search profile wants ${list} jobs, but this job is ${WORK_TYPE_WORDS[job.workType] ?? job.workType}.`,
       };
     }
     return {
-      reason: `The search profile wants ${list} jobs, but this job is ${WORK_TYPE_WORDS[job.workType] ?? job.workType}.`,
-      warning: null,
+      reason: null,
+      warning: `Continuing past firm work type limit: ${check.reason}`,
     };
   }
-  return { reason: null, warning: null };
+  return { reason: check.reason, warning: null };
 }
 
 export function workTypeMismatch(job, profile, { allowUnknown = false } = {}) {
@@ -739,8 +741,8 @@ export function evaluateSharedGates({
   else if (job.status !== 'potential' || !job.selectedProfileId) jobReason = `Shortlist the job first with job select ${job.id} --profile <id>.`;
   else if (!profile) jobReason = `The selected search profile "${job.selectedProfileId}" is not in profiles.json.`;
 
-  const workType = evaluateWorkType(job, profile, { allowUnknown: allowUnknownWorkType, allowFirmLimits });
   const description = home ? readDescriptionText(home, job) : null;
+  const workType = evaluateWorkType(job, profile, { allowUnknown: allowUnknownWorkType, allowFirmLimits, description });
   const firmLimits = evaluateFirmLimits({
     job,
     profile,
@@ -771,6 +773,12 @@ export function evaluateSharedGates({
       if (item.reason) firmLimitWarnings.push(`Continuing past firm ${item.dimension} limit: ${item.reason}`);
     }
     if (workType.warning) firmLimitWarnings.push(workType.warning);
+  }
+  const levelReviewWarning = firmLimits.checks?.level?.firm && firmLimits.checks.level.status === 'unknown' && firmLimits.checks.level.reason
+    ? `Check with the user: ${firmLimits.checks.level.reason}`
+    : null;
+  for (const item of firmLimits.reviewWarnings ?? []) {
+    if (item === levelReviewWarning) firmLimitWarnings.push(item);
   }
   const firmLimitAssumptions = firmLimits.assumptions;
 

@@ -1058,6 +1058,18 @@ export function applySuggestion(home, suggestionId, { confirmed = false, profile
       ...(suggestion.previewChange.workTypes ? { workTypes: suggestion.previewChange.workTypes } : {}),
       firmLimits: suggestion.previewChange.firmLimits,
     };
+    if (
+      suggestion.previewChange.workTypes
+      && updatedSearch.workTypeCountries
+      && typeof updatedSearch.workTypeCountries === 'object'
+      && !Array.isArray(updatedSearch.workTypeCountries)
+    ) {
+      const kept = Object.fromEntries(
+        Object.entries(updatedSearch.workTypeCountries).filter(([type]) => suggestion.previewChange.workTypes.includes(type)),
+      );
+      if (Object.keys(kept).length > 0) updatedSearch.workTypeCountries = kept;
+      else delete updatedSearch.workTypeCountries;
+    }
     const updatedInput = {
       id: targetProfile.id,
       name: targetProfile.name,

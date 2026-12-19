@@ -805,3 +805,76 @@ export function matchBoardLocation({ location = null, extraLocations = [], count
 export function unconfirmedCountryReason(job) {
   return `Location (${job?.location || 'Remote'}) does not confirm eligibility from Vietnam; verify country rules in the job ad before applying.`;
 }
+
+const PLACE_QUALIFIER_WORDS = /\b(?:greater|metropolitan|metro|capital|area|region)\b/gi;
+
+export function resolvePlaceCountries(text) {
+  const cleaned = cleanText(text);
+  if (!cleaned) return [];
+  const found = new Set();
+  for (const segment of splitLocationSegments(cleaned)) {
+    let codes = locationCountries(segment);
+    if (codes.length === 0) {
+      const stripped = cleanText(segment.replace(PLACE_QUALIFIER_WORDS, ' '));
+      if (stripped) codes = locationCountries(stripped);
+    }
+    if (codes.length === 0 && isVietnamSegment(segment)) {
+      codes = ['VN'];
+    }
+    for (const code of codes) found.add(code);
+  }
+  return [...found].sort();
+}
+
+export function workTypeCountriesFor(search, type) {
+  const raw = search?.workTypeCountries;
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'object' || Array.isArray(raw)) return [];
+  if (typeof type !== 'string' || !Object.hasOwn(raw, type) || raw[type] === undefined) return null;
+  const entry = raw[type];
+  if (!Array.isArray(entry)) return [];
+  return entry.filter((item) => typeof item === 'string');
+}
+
+export function searchWorkTypes(search, placeName) {
+  const workTypes = Array.isArray(search?.workTypes) ? search.workTypes : [];
+  const placeCountries = resolvePlaceCountries(placeName);
+  if (placeCountries.length === 0) return [...workTypes];
+  const placeSet = new Set(placeCountries);
+  return workTypes.filter((type) => {
+    const allowed = workTypeCountriesFor(search, type);
+    if (allowed === null) return true;
+    return allowed.some((code) => placeSet.has(code));
+  });
+}
+
+export function evaluateWorkTypePlace({ location, description = null, workType, allowedCountries }) {
+  const allowed = Array.isArray(allowedCountries)
+    ? [...new Set(allowedCountries.filter((code) => typeof code === 'string' && code.trim()))].sort()
+    : [];
+  if (workType === 'remote') {
+    const res = evaluateCountryEligibility({ location, description, allowedCountries: allowed });
+    return {
+      status: allowed.length === 0 ? 'unknown' : res.status,
+      countries: res.observedCountries,
+      restrictedCountries: res.restrictedCountries,
+    };
+  }
+  const countries = resolvePlaceCountries(location);
+  const restrictedCountries = extractDescriptionCountryCues(description).restrictedCountries;
+  if (allowed.length === 0 || countries.length === 0) {
+    return { status: 'unknown', countries, restrictedCountries };
+  }
+  const allowedSet = new Set(allowed);
+  const allowedHits = countries.filter((code) => allowedSet.has(code));
+  if (allowedHits.length === 0) {
+    return { status: 'fail', countries, restrictedCountries };
+  }
+  if (allowedHits.length < countries.length) {
+    return { status: 'unknown', countries, restrictedCountries };
+  }
+  if (restrictedCountries.length > 0 && !restrictedCountries.some((code) => allowedSet.has(code))) {
+    return { status: 'unknown', countries, restrictedCountries };
+  }
+  return { status: 'pass', countries, restrictedCountries };
+}

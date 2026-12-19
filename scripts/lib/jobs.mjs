@@ -586,6 +586,7 @@ const EXCLUDED_SUMMARY_LABELS = {
   profile: 'different profile',
   title: 'title mismatch',
   workType: 'work type',
+  level: 'skipped level',
   laterRun: 'later run',
 };
 

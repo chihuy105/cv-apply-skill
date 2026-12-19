@@ -755,3 +755,46 @@ test('7. CLI end-to-end: job reject, job feedback, job list --ranked, and apply 
   assert.equal(goodAbort.status, 0, goodAbort.stderr);
   assert.equal(readApplyLock(home), null);
 });
+
+test('8. applySuggestion prunes or drops workTypeCountries when removing a workType', (t) => {
+  const home = setupWorld(t, {
+    search: {
+      workTypes: ['remote', 'hybrid'],
+      workTypeCountries: { hybrid: ['VN'], remote: ['VN'] },
+    },
+  });
+  seedJobs(home, [
+    makeJob('greenhouse:601', { workType: 'hybrid' }),
+    makeJob('greenhouse:602', { workType: 'hybrid' }),
+    makeJob('greenhouse:603', { workType: 'hybrid' }),
+  ]);
+  rejectJob(home, 'greenhouse:601', { reason: 'work-type', now: NOW });
+  rejectJob(home, 'greenhouse:602', { reason: 'work-type', now: NOW });
+  const res = rejectJob(home, 'greenhouse:603', { reason: 'work-type', now: NOW });
+  assert.equal(res.suggestion.id, 'work-type:backend:hybrid');
+
+  const applied = applySuggestion(home, 'work-type:backend:hybrid', { confirmed: true, now: NOW });
+  assert.equal(applied.applied, true);
+  assert.deepEqual(readDocument(home, 'profiles').profiles[0].search.workTypes, ['remote']);
+  assert.deepEqual(readDocument(home, 'profiles').profiles[0].search.workTypeCountries, { remote: ['VN'] });
+
+  const homeDrop = setupWorld(t, {
+    search: {
+      workTypes: ['remote', 'hybrid'],
+      workTypeCountries: { hybrid: ['VN'] },
+    },
+  });
+  seedJobs(homeDrop, [
+    makeJob('greenhouse:611', { workType: 'hybrid' }),
+    makeJob('greenhouse:612', { workType: 'hybrid' }),
+    makeJob('greenhouse:613', { workType: 'hybrid' }),
+  ]);
+  rejectJob(homeDrop, 'greenhouse:611', { reason: 'work-type', now: NOW });
+  rejectJob(homeDrop, 'greenhouse:612', { reason: 'work-type', now: NOW });
+  rejectJob(homeDrop, 'greenhouse:613', { reason: 'work-type', now: NOW });
+  const dropped = applySuggestion(homeDrop, 'work-type:backend:hybrid', { confirmed: true, now: NOW });
+  assert.equal(dropped.applied, true);
+  const savedSearch = readDocument(homeDrop, 'profiles').profiles[0].search;
+  assert.deepEqual(savedSearch.workTypes, ['remote']);
+  assert.equal(Object.hasOwn(savedSearch, 'workTypeCountries'), false);
+});
