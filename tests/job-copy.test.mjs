@@ -1186,3 +1186,99 @@ test('16. jobs failing workTypeCountries or excludedLevels get not-eligible from
   assert.equal(levelHandoff.cv.cvId, 'cv-backend-1');
   assert.equal(levelHandoff.cv.jobCopy, undefined);
 });
+
+test('17. hidden characters are stripped from plan, draft/server comparisons, and honesty checks', (t) => {
+  const { home, jobId } = setupReadyHome(t);
+  updateDocument(home, 'config', (config) => enableJobCopy(config, NOW));
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[jobId].company = 'Example\u200B Corp';
+    doc.jobs[jobId].title = 'Senior\u00AD Backend Engineer';
+  });
+
+  const plan = planJobCopy(home, jobId, makeListCvs(), { now: NOW, timeZone: TZ });
+  assert.equal(plan.action, 'create');
+  assert.equal(plan.title.includes('\u200B'), false);
+  assert.equal(plan.title.includes('\u00AD'), false);
+  assert.equal(plan.title, 'Backend CV - Example Corp: Senior Backend Engineer');
+  assert.equal(plan.targetCategory.includes('\u00AD'), false);
+  assert.equal(plan.targetCategory, 'Senior Backend Engineer');
+
+  const source = makeSourceCv();
+  source.data.sections.find((s) => s.id === 's-matrix').items[0].value = 'Dock\u200Ber, AWS • CI/CD';
+  source.data.sections.find((s) => s.id === 's-exp').items[0].bullets.push('Maintained Red\u00ADis clusters for 1\u200B0k req/s.');
+  const hiddenEvadeDraft = makeDraftFromPlan(plan, {
+    skillSections: [
+      { type: 'skills', title: 'Core Skills', items: [{ label: 'Python' }, { label: 'Kuber\u200Bnetes' }] },
+    ],
+  });
+  const blocked = checkJobCopy(home, jobId, {
+    source,
+    draft: hiddenEvadeDraft,
+    review: { verdict: 'passed', note: 'Attempted.' },
+  }, { now: NOW });
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.action, 'fix-draft');
+  assert.equal(blocked.problems.some((item) => item.value === 'Kubernetes'), true);
+
+  const hiddenValidDraft = makeDraftFromPlan(plan, {
+    title: 'Backend CV - Example\u200B Corp: Senior\u00AD Backend Engineer',
+    summary: 'Backend engineer with 6 years handling 10k req/s on Redis and Python.',
+    skillSections: [
+      { type: 'skills', title: 'Core Skills', items: [{ label: 'Py\u200Bthon' }, { label: 'PostgreSQL' }] },
+      { type: 'skillMatrix', title: 'Platforms', items: [{ label: 'Cloud', value: 'Docker, AWS\u00AD • CI/CD' }] },
+    ],
+  });
+  const checked = checkJobCopy(home, jobId, {
+    source,
+    draft: hiddenValidDraft,
+    review: { verdict: 'passed', note: 'Valid draft.' },
+  }, { now: NOW });
+  assert.equal(checked.ok, true);
+
+  assert.throws(
+    () => recordJobCopy(home, jobId, {
+      cvId: 'cv-copy-bad-title',
+      title: 'Different Title',
+      protectedFieldsMatch: true,
+      basedOn: { cvId: 'cv-backend-1' },
+      data: {
+        sections: [
+          { type: 'skills', title: 'Core Skills', items: [{ label: 'Python' }, { label: 'PostgreSQL' }] },
+          { type: 'skillMatrix', title: 'Platforms', items: [{ label: 'Cloud', value: 'Docker, AWS • CI/CD' }] },
+        ],
+      },
+    }, { now: NOW }),
+    (err) => err instanceof UserError && err.message.includes('title does not match'),
+  );
+
+  assert.throws(
+    () => recordJobCopy(home, jobId, {
+      cvId: 'cv-copy-bad-skill',
+      title: plan.title,
+      protectedFieldsMatch: true,
+      basedOn: { cvId: 'cv-backend-1' },
+      data: {
+        sections: [
+          { type: 'skills', title: 'Core Skills', items: [{ label: 'Python' }, { label: 'Rust' }] },
+          { type: 'skillMatrix', title: 'Platforms', items: [{ label: 'Cloud', value: 'Docker, AWS • CI/CD' }] },
+        ],
+      },
+    }, { now: NOW }),
+    (err) => err instanceof UserError && err.message.includes('skills on the created CV copy do not match'),
+  );
+
+  const recorded = recordJobCopy(home, jobId, {
+    cvId: 'cv-copy-hidden-clean',
+    title: plan.title,
+    protectedFieldsMatch: true,
+    basedOn: { cvId: 'cv-backend-1' },
+    data: {
+      sections: [
+        { type: 'skills', title: 'Core Skills', items: [{ label: 'Python' }, { label: 'PostgreSQL' }] },
+        { type: 'skillMatrix', title: 'Platforms', items: [{ label: 'Cloud', value: 'Docker, AWS • CI/CD' }] },
+      ],
+    },
+  }, { now: NOW });
+  assert.equal(recorded.recorded, true);
+  assert.equal(recorded.copy.title, plan.title);
+});

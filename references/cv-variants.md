@@ -174,6 +174,7 @@ After `create_cv_variant` succeeds with `cvId`:
 - Every `profile upsert` for the copy carries `"review": {"verdict": "<autoReview verdict from Step 4>", "protectedFieldsMatch": <protectedFieldsMatch exactly as the create_cv_variant response returned it>}`; `apply prepare` refuses a tailored copy whose profile has no review with `protectedFieldsMatch: true`. A later upsert for the same CV without `review` keeps the saved one.
 - **From setup step 2**: go on with the next extra category in setup step 2; setup step 3 then saves the new CV's search profile with `<cv-apply> profile upsert` (including `cvId`, `cvTitle`, `basedOnCvId: "<sourceCvId>"`, `review`, `yearsOfExperience`, and `tags`, serialized as one single physical line inside `<<'PROFILE_JSON'`).
 - **From discovery step 4 (applying to a job)**: ensure a local profile exists for the new `cvId` via `<cv-apply> profile upsert` (with `basedOnCvId: "<sourceCvId>"`, `review`, `yearsOfExperience`, `tags`, and `search.keywords` covering the job's title/category and the user's default locations/filters from existing profiles), then return to discovery step 4 to run `<cv-apply> job select <jobId> --profile <profileId>`. That `job select` re-checks the copy against the job's saved tags and saves `use` for it at 60% or more; when it exits 2 saying the copy does not reach 60%, run `<cv-apply> cv decide <jobId>` again with `list_cvs` candidates plus the local PDF CV profiles (the copy included) and then `job select` again.
+  After `job select` succeeds and `status` shows `jobCopy.on` `true`, run `<cv-apply> cv job-copy skip <jobId>`, because this CV was just made for this job.
 - **If `profile upsert` fails (exit 2) after `create_cv_variant` already succeeded**: never call `create_cv_variant` again; fix the profile JSON and retry `profile upsert` with the same `cvId`.
 - **From a direct ask ("make a CV for backend jobs")**: offer to create a search profile for the new CV (setup step 3) so future discovery runs search for that category too.
 
@@ -209,7 +210,6 @@ This flow makes a separate, honest copy of the user's CV on CVBuilderKit for one
 7. Tell the user in short plain lines which CV will be sent and which CV it was made from, what changed (headline, summary, and skills moved or left out), and what the job asks for that their CV does not show.
 - If the user does not like the copy, run `<cv-apply> cv job-copy redo <jobId>` and plan again.
 - If the user wants their normal CV for this job instead, run `<cv-apply> cv job-copy skip <jobId>`.
-- When a job's CV was just made for it with the normal tailored-copy flow because no CV fitted, run `<cv-apply> cv job-copy skip <jobId>` so it is not copied twice.
 - When `create_cv_variant` returns `cv_limit_reached`, do not stop the job.
   Offer three numbered choices:
   1. Remove copies from finished jobs (`<cv-apply> cv job-copy list` with the `list_cvs` JSON shows them; delete only through `references/setup.md` "Remove or replace a CV", and never delete a copy with `inUse` `true`).
