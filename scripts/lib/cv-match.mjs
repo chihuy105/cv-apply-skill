@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { createDuplicateIndex } from './dedupe.mjs';
 import { readDescriptionText } from './descriptions.mjs';
-import { searchRuleIssue } from './firm-limits.mjs';
+import { hasSearchRules, searchRuleIssue } from './firm-limits.mjs';
 import { canonicalTagKey, extractJobTags, isRoleTag, normalizeTag } from './job-tags.mjs';
 import { readLocalCv } from './local-cv.mjs';
 import { normalizeCvUpdatedAt, readGeneratedPdf, readOwnPdf } from './pdf.mjs';
@@ -1260,14 +1260,6 @@ export function buildCvDecisionRecord(home, profilesDoc, job, overrides = {}, no
   };
 }
 
-function profileUsesSearchRules(profile) {
-  const wtc = profile?.search?.workTypeCountries;
-  return Boolean(
-    (wtc && typeof wtc === 'object' && !Array.isArray(wtc) && Object.keys(wtc).length > 0)
-    || (Array.isArray(profile?.search?.excludedLevels) && profile.search.excludedLevels.length > 0),
-  );
-}
-
 export function decideCvForJob(home, input, { jobId: positionalJobId = null, now = new Date().toISOString() } = {}) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
     throw new UserError('The cv decide input must be a JSON object.');
@@ -1291,7 +1283,7 @@ export function decideCvForJob(home, input, { jobId: positionalJobId = null, now
     const chosenProfile = (result.profileId ? profiles.find((p) => p && p.id === result.profileId) : null)
       ?? (result.cvId ? profiles.find((p) => p && p.cvId === result.cvId) : null)
       ?? null;
-    if (profileUsesSearchRules(chosenProfile)) {
+    if (hasSearchRules(chosenProfile)) {
       const description = readDescriptionText(home, job);
       const reason = searchRuleIssue(job, chosenProfile, { description });
       return { ...result, searchRules: { ok: reason === null, reason }, saved: true };

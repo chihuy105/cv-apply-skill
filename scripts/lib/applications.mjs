@@ -3,7 +3,7 @@ import { titleMatches } from './ats.mjs';
 import { UNATTENDED_MATCH_PERCENT, currentCvDecision, cvDecisionGate, recheckTailoredCopy, resolveCvDecision, unattendedMatchIssue } from './cv-match.mjs';
 import { createDuplicateIndex, duplicateKey, normalizeText } from './dedupe.mjs';
 import { readDescriptionText } from './descriptions.mjs';
-import { evaluateFirmLimits, jobRuleIssue, searchRuleIssue } from './firm-limits.mjs';
+import { evaluateFirmLimits, hasSearchRules, jobRuleIssue, searchRuleIssue } from './firm-limits.mjs';
 import { jobKey, normalizeTitle } from './jobs.mjs';
 import { hasLocalPrefix, normalizeCompanyName } from './settings.mjs';
 import { collectAppliedKeys, detectManualSite, findCanonicalJob, hashId, identifyJobUrl, jobIdentityKeys, jobSiteOf, publicRoute, selectFormRoute } from './sources.mjs';
@@ -275,12 +275,7 @@ export function listJobs(home, { statuses = [], company = null, limit = null, ra
   const selected = parsedLimit === null ? jobs : jobs.slice(0, parsedLimit);
   const profilesDoc = readOptionalDocument(home, 'profiles') ?? { profiles: [] };
   const profiles = Array.isArray(profilesDoc.profiles) ? profilesDoc.profiles : [];
-  const rulesActive = profiles.some((profile) => {
-    const wtc = profile?.search?.workTypeCountries;
-    const hasWtc = Boolean(wtc && typeof wtc === 'object' && !Array.isArray(wtc) && Object.keys(wtc).length > 0);
-    const hasExcl = Array.isArray(profile?.search?.excludedLevels) && profile.search.excludedLevels.length > 0;
-    return hasWtc || hasExcl;
-  });
+  const rulesActive = profiles.some(hasSearchRules);
   const summarized = selected.map((job) => {
     const summary = summarizeJob(job, { home, profilesDoc });
     const fb = feedbackFor(job);
@@ -359,7 +354,7 @@ export function selectJobsInDocs(home, { profilesDoc, jobsDoc }, jobIds, profile
       const ruleIssue = searchRuleIssue(job, profile, { description });
       if (ruleIssue) {
         if (cvRecomputed) writeDocument(home, 'jobs', jobsDoc);
-        throw new UserError(`${ruleIssue} You can change the profile's rules, or apply by hand with apply handoff ${job.id} --allow-firm-limits.`);
+        throw new UserError(`${ruleIssue} You can change the profile's rules, or apply by hand with apply handoff ${job.id} --profile ${profile.id} --allow-firm-limits.`);
       }
     }
     const resolvedCv = resolveCvDecision(home, profilesDoc, job, { now });

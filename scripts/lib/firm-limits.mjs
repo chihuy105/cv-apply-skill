@@ -1106,7 +1106,7 @@ export function evaluateFirmLimits({
   };
 }
 
-function hasSearchRules(profile) {
+export function hasSearchRules(profile) {
   const wtc = profile?.search?.workTypeCountries;
   const hasWorkTypeCountries = Boolean(wtc && typeof wtc === 'object' && !Array.isArray(wtc) && Object.keys(wtc).length > 0);
   const hasExcludedLevels = Array.isArray(profile?.search?.excludedLevels) && profile.search.excludedLevels.length > 0;

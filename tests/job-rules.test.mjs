@@ -529,17 +529,13 @@ test('manual selectJobs enforces search rules when set and leaves profiles witho
     () => selectJobs(home, ['greenhouse:5041'], 'mobile', { now: NOW }),
     (err) => err instanceof UserError
       && err.message.includes('This job is hybrid in Singapore, and the search profile accepts hybrid jobs only in Vietnam.')
-      && err.message.includes('greenhouse:5041')
-      && err.message.includes('apply handoff')
-      && err.message.includes('--allow-firm-limits'),
+      && err.message.includes('apply handoff greenhouse:5041 --profile mobile --allow-firm-limits'),
   );
   assert.throws(
     () => selectJobs(home, ['greenhouse:5042'], 'mobile', { now: NOW }),
     (err) => err instanceof UserError
       && err.message.includes('This is an internship job, and the search profile skips internship and fresher jobs.')
-      && err.message.includes('greenhouse:5042')
-      && err.message.includes('apply handoff')
-      && err.message.includes('--allow-firm-limits'),
+      && err.message.includes('apply handoff greenhouse:5042 --profile mobile --allow-firm-limits'),
   );
 
   const selectedRuled = selectJobs(home, ['greenhouse:5043', 'greenhouse:5044', 'greenhouse:5045'], 'mobile', { now: NOW });
@@ -550,6 +546,27 @@ test('manual selectJobs enforces search rules when set and leaves profiles witho
   seedJob(plainHome, { id: 'greenhouse:5042', title: 'Flutter Developer Intern', workType: 'remote', location: 'Vietnam' });
   const selectedPlain = selectJobs(plainHome, ['greenhouse:5041', 'greenhouse:5042'], 'mobile', { now: NOW });
   assert.deepEqual(selectedPlain.selected.map((s) => s.id), ['greenhouse:5041', 'greenhouse:5042']);
+});
+
+test('runCli job select refusal names the exact apply handoff command that passes job and rule gates', (t) => {
+  const home = setupProfileWorld(t);
+  seedJob(home, { id: 'greenhouse:5046', title: 'Flutter Developer', workType: 'hybrid', location: 'Singapore' });
+
+  const selRes = runCli(home, ['job', 'select', 'greenhouse:5046', '--profile', 'mobile']);
+  assert.equal(selRes.status, 2);
+  const errMsg = JSON.parse(selRes.stderr).error;
+  const cmdMatch = /apply handoff \S+ --profile \S+ --allow-firm-limits/.exec(errMsg);
+  assert.ok(cmdMatch, errMsg);
+  assert.equal(cmdMatch[0], 'apply handoff greenhouse:5046 --profile mobile --allow-firm-limits');
+
+  const handoffRes = runCli(home, cmdMatch[0].split(' '));
+  assert.equal(handoffRes.status, 0, handoffRes.stderr);
+  const handoffOut = JSON.parse(handoffRes.stdout);
+  assert.equal(handoffOut.ready, true);
+  assert.equal(gateOf(handoffOut, 'job').ok, true);
+  assert.equal(gateOf(handoffOut, 'worktype').ok, true);
+  assert.equal(gateOf(handoffOut, 'firm-limits').ok, true);
+  assert.ok(handoffOut.warnings.some((w) => w.startsWith('Continuing past firm work type limit: ') && w.includes('hybrid in Singapore')));
 });
 
 test('listJobs sets skipReason only on new or potential mismatches when rules are active', (t) => {
