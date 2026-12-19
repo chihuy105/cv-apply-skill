@@ -4,7 +4,22 @@ import { join } from 'node:path';
 import { countryCode, countryName, isRegionName, parseCountryInput, placeParts } from './countries.mjs';
 import { normalizeText } from './dedupe.mjs';
 import { applicantOf } from './settings.mjs';
-import { JOB_SOURCES, findCanonicalJob, jobRoutes, selectApplyRoute, selectFormRoute, verifiedJobIds } from './sources.mjs';
+import {
+  JOB_SOURCES,
+  canonicalSkillKey,
+  extractSkillFromRemoteLabel,
+  findCanonicalJob,
+  isSkillYearsQuestionId,
+  jobRoutes,
+  matchSkillYearsOption,
+  normalizeSkillInput,
+  parseSkillYearsQuestion,
+  selectApplyRoute,
+  selectFormRoute,
+  skillYearsIdentitySuffix,
+  skillYearsQuestionId,
+  verifiedJobIds,
+} from './sources.mjs';
 import { SCHEMA_VERSION, UserError, readDocument, readOptionalDocument, updateDocument, withLock } from './store.mjs';
 
 export const SCOPES = ['never', 'region', 'currency', 'global'];
@@ -51,7 +66,7 @@ const MIN_SEARCH = 2;
 const MAX_SEARCH = 100;
 const CHOICE_KINDS = new Set(['yes-no', 'single-choice', 'multi-choice', 'checkbox']);
 export const MAX_TOMBSTONES = 2000;
-export const STANDARD_TOPICS = ['work-authorisation', 'sponsorship', 'salary', 'notice', 'years', 'relocation'];
+export const STANDARD_TOPICS = ['work-authorisation', 'sponsorship', 'salary', 'notice', 'years', 'skill-years', 'relocation'];
 export const MAX_STANDARD = 100;
 export const MAX_STANDARD_TEXT = 200;
 export const MAX_STANDARD_YEARS = 80;
@@ -61,6 +76,7 @@ const STANDARD_KEYS = {
   salary: ['topic', 'value', 'currency'],
   notice: ['topic', 'value'],
   years: ['topic', 'value'],
+  'skill-years': ['topic', 'skill', 'value'],
   relocation: ['topic', 'value'],
 };
 const STANDARD_NOTE = 'A per-question answer saved with question answer always wins over a standard answer. Standard answers sync with your CVBuilderKit Application answers page when you run question sync; diversity (EEO), background-check and legal-consent answers never leave this computer.';
@@ -129,21 +145,38 @@ const COUNTRY_LABELS = new Set(['country', 'country of residence', 'current coun
 const SHORT_COUNTRY_TOKENS = new Set(['us', 'uk', 'usa']);
 const SHORT_COUNTRY_CAPITALS = /\b(?:USA|US|UK)\b|\bU\.S\.|\bU\.K\./;
 
-export function questionIdFor(label) {
+function legacyQuestionIdFor(label) {
   return `q-${createHash('sha256').update(normalizeText(label)).digest('hex').slice(0, 12)}`;
 }
 
-function ruleFor(text, block) {
+export function questionIdFor(label) {
+  const suffix = skillYearsIdentitySuffix(label);
+  if (suffix !== null) {
+    return `q-${createHash('sha256').update(`${normalizeText(label)}\0skill:${suffix}`).digest('hex').slice(0, 12)}`;
+  }
+  return legacyQuestionIdFor(label);
+}
+
+function ruleFor(text, block, rawLabel = null) {
   if (block === 'eeoc') return RULES.find((rule) => rule.category === 'eeo');
   const padded = ` ${text} `;
   const tokens = text.split(' ').filter(Boolean);
-  return RULES.find((rule) => rule.phrases.some((phrase) => padded.includes(` ${phrase} `)) || rule.stems.some((stem) => tokens.some((token) => token.startsWith(stem)))) ?? OTHER;
+  for (const rule of RULES) {
+    if (rule.phrases.some((phrase) => padded.includes(` ${phrase} `)) || rule.stems.some((stem) => tokens.some((token) => token.startsWith(stem)))) {
+      return rule;
+    }
+    if (rule.category === 'years' && rawLabel && parseSkillYearsQuestion(rawLabel) !== null) {
+      return rule;
+    }
+  }
+  return OTHER;
 }
 
 export function classifyField({ label, kind, multiline = false, block = null }) {
-  const matched = ruleFor(normalizeText(label), block);
+  const matched = ruleFor(normalizeText(label), block, label);
   const rule = matched.category === 'link' && (kind !== 'text' || multiline) ? OTHER : matched;
-  const answerKind = rule.category === 'years' && kind === 'text' && !multiline ? 'number' : kind;
+  const parsedSkillYears = rule.category === 'years' ? parseSkillYearsQuestion(label) : null;
+  const answerKind = rule.category === 'years' && kind === 'text' && !multiline && parsedSkillYears?.mode !== 'threshold' ? 'number' : kind;
   return {
     category: rule.category,
     scopes: multiline ? ['never'] : [...rule.scopes],
@@ -155,7 +188,8 @@ export function classifyField({ label, kind, multiline = false, block = null }) 
 }
 
 export function categoryOfText(label) {
-  return ruleFor(normalizeText(String(label ?? '')), null).category;
+  const raw = String(label ?? '');
+  return ruleFor(normalizeText(raw), null, raw).category;
 }
 
 export function isSensitiveCategory(category) {
@@ -382,6 +416,7 @@ export function syncStateOf(doc) {
   if (!Array.isArray(sync.tombstones)) sync.tombstones = [];
   if (!Array.isArray(sync.preservedLocalStandard)) sync.preservedLocalStandard = [];
   if (typeof sync.salaryRangeRefusedNoticedAt !== 'string') sync.salaryRangeRefusedNoticedAt = null;
+  if (typeof sync.skillYearsRefusedNoticedAt !== 'string') sync.skillYearsRefusedNoticedAt = null;
   return sync;
 }
 
@@ -677,12 +712,26 @@ function willingToRelocate(words) {
   return onlyWords(words, RELOCATION_WORDS) && words.some((word) => word.startsWith('relocat')) && words.some((word) => word === 'willing' || word === 'open' || word === 'consider');
 }
 
-function standardEntry(standard, topic, country = null, currency = null) {
-  return standard.find((item) => item.topic === topic && item.country === country && item.currency === currency) ?? null;
+function standardEntry(standard, topic, country = null, currency = null, skillKey = null) {
+  return standard.find((item) => (
+    item.topic === topic &&
+    item.country === country &&
+    item.currency === currency &&
+    (topic !== 'skill-years' || item.skillKey === skillKey)
+  )) ?? null;
 }
 
 function fromEntry(entry, scope) {
-  return entry ? { value: entry.value, scope, topic: entry.topic, country: entry.country, currency: entry.currency, savedAt: entry.savedAt } : null;
+  return entry ? {
+    value: entry.value,
+    scope,
+    topic: entry.topic,
+    country: entry.country,
+    currency: entry.currency,
+    ...(entry.skill ? { skill: entry.skill } : {}),
+    ...(entry.skillKey ? { skillKey: entry.skillKey } : {}),
+    savedAt: entry.savedAt,
+  } : null;
 }
 
 function applicantPlace(field, kind, applicant) {
@@ -709,7 +758,42 @@ export function matchStandard({ standard = [], applicant = null, field, classifi
   if (words.some((word) => NEGATION_WORDS.has(word))) return null;
   let found = null;
   if (classified.category === 'years') {
-    if (kind === 'number' && overallYears(words)) found = fromEntry(standardEntry(standard, 'years'), 'global');
+    if (kind === 'number' && overallYears(words)) {
+      found = fromEntry(standardEntry(standard, 'years'), 'global');
+    } else {
+      const parsed = parseSkillYearsQuestion(field.label);
+      if (parsed) {
+        const entry = standardEntry(standard, 'skill-years', null, null, parsed.skillKey);
+        if (entry) {
+          if (parsed.mode === 'value' && (kind === 'number' || kind === 'text')) {
+            if (!parsed.wholeNumberOnly || Number.isInteger(entry.value)) {
+              found = {
+                value: kind === 'text' ? String(entry.value) : entry.value,
+                scope: 'global',
+                topic: 'skill-years',
+                country: null,
+                currency: null,
+                skill: entry.skill,
+                savedAt: entry.savedAt,
+              };
+            }
+          } else if (kind === 'single-choice' || kind === 'yes-no') {
+            const option = matchSkillYearsOption(Array.isArray(field.options) ? field.options : [], entry.value, parsed, kind);
+            if (option !== null) {
+              found = {
+                value: option,
+                scope: 'global',
+                topic: 'skill-years',
+                country: null,
+                currency: null,
+                skill: entry.skill,
+                savedAt: entry.savedAt,
+              };
+            }
+          }
+        }
+      }
+    }
   } else if (classified.category === 'notice') {
     if (kind === 'text' && words.includes('notice') && onlyWords(words, NOTICE_WORDS)) found = fromEntry(standardEntry(standard, 'notice'), 'global');
   } else if (classified.category === 'salary') {
@@ -735,7 +819,42 @@ export function matchStandard({ standard = [], applicant = null, field, classifi
     return null;
   }
   if (typeof value === 'string' && value.includes('\n')) return null;
-  return { state: 'saved', value, scope: found.scope, givenFor: null, source: 'manual', origin: 'standard-answer', savedAt: found.savedAt, standard: { topic: found.topic, country: found.country, currency: found.currency } };
+  return {
+    state: 'saved',
+    value,
+    scope: found.scope,
+    givenFor: null,
+    source: 'manual',
+    origin: 'standard-answer',
+    savedAt: found.savedAt,
+    standard: {
+      topic: found.topic,
+      country: found.country,
+      currency: found.currency,
+      ...(found.topic === 'skill-years' ? { skill: found.skill } : {}),
+    },
+  };
+}
+
+function findBankEntryForField(bank, field) {
+  const fieldParsed = parseSkillYearsQuestion(field.label);
+  const exact = bank.find((item) => item.id === field.questionId);
+  if (exact) {
+    if (fieldParsed) {
+      const entryParsed = parseSkillYearsQuestion(exact.text);
+      if (entryParsed && entryParsed.skillKey !== fieldParsed.skillKey) return null;
+    }
+    return exact;
+  }
+  if (fieldParsed && skillYearsIdentitySuffix(field.label) !== null) {
+    const legacyId = legacyQuestionIdFor(field.label);
+    const legacy = bank.find((item) => item.id === legacyId);
+    if (legacy) {
+      const entryParsed = parseSkillYearsQuestion(legacy.text);
+      if (entryParsed && entryParsed.skillKey === fieldParsed.skillKey) return legacy;
+    }
+  }
+  return null;
 }
 
 export function resolveField({ bank, field, job, jobs = {}, standard = [], applicant = null, verifiedIds = null }) {
@@ -769,7 +888,7 @@ export function resolveField({ bank, field, job, jobs = {}, standard = [], appli
       : reason;
     return ask(nextReason);
   };
-  const entry = bank.find((item) => item.id === field.questionId);
+  const entry = findBankEntryForField(bank, field);
   if (!entry || entry.answers.length === 0) return fallback('no-answer');
   const context = { field, classified, jobId: job.id, verifiedIds: ids, region: regionKey(job.location), currency: currencyKey(field.label) };
   const usable = [];
@@ -1021,7 +1140,16 @@ export function forgetQuestion(home, questionId, { jobId = null, now = new Date(
 
 export function standardOf(doc) {
   if (!Array.isArray(doc.standard)) doc.standard = [];
-  doc.standard = doc.standard.filter((item) => item && typeof item === 'object' && !Array.isArray(item) && STANDARD_TOPICS.includes(item.topic));
+  doc.standard = doc.standard.filter((item) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item) || !STANDARD_TOPICS.includes(item.topic)) return false;
+    if (item.topic === 'skill-years') {
+      if (typeof item.skill !== 'string' || !item.skill.trim()) return false;
+      const key = canonicalSkillKey(item.skillKey || item.skill);
+      if (!key) return false;
+      item.skillKey = key;
+    }
+    return true;
+  });
   for (const item of doc.standard) {
     if (typeof item.country !== 'string') item.country = null;
     if (typeof item.currency !== 'string') item.currency = null;
@@ -1048,7 +1176,7 @@ function standardValue(topic, raw) {
     if (text === 'no') return 'No';
     throw new UserError(`value must be Yes or No for ${topic}.`);
   }
-  if (topic === 'years') {
+  if (topic === 'years' || topic === 'skill-years') {
     const years = checkValue(raw, 'number', []);
     if (years > MAX_STANDARD_YEARS) throw new UserError(`value must be a number of years from 0 to ${MAX_STANDARD_YEARS}.`);
     return years;
@@ -1059,7 +1187,15 @@ function standardValue(topic, raw) {
 }
 
 function publicStandard(entry) {
-  return { topic: entry.topic, value: entry.value, country: entry.country, countryName: entry.country ? countryName(entry.country) : null, currency: entry.currency, savedAt: entry.savedAt };
+  return {
+    topic: entry.topic,
+    value: entry.value,
+    country: entry.country,
+    countryName: entry.country ? countryName(entry.country) : null,
+    currency: entry.currency,
+    ...(entry.topic === 'skill-years' ? { skill: entry.skill, skillKey: entry.skillKey } : {}),
+    savedAt: entry.savedAt,
+  };
 }
 
 function standardNote(entry) {
@@ -1075,6 +1211,7 @@ function standardNote(entry) {
   }
   if (entry.topic === 'notice') return 'Used for one-line questions that ask only for your notice period.';
   if (entry.topic === 'years') return 'Used only for questions that ask your overall years of work experience, never for years with one skill or tool.';
+  if (entry.topic === 'skill-years') return `Used only for English or Vietnamese questions that clearly ask for your years of experience with ${entry.skill} alone, never for overall years, another skill or several skills together.`;
   return 'Used for questions that ask only whether you are willing to relocate, never for a named place or for relocation help.';
 }
 
@@ -1094,11 +1231,20 @@ export function setStandardAnswer(home, input, { now = new Date().toISOString() 
   }
   const country = STANDARD_KEYS[topic].includes('country') ? standardCountry(input.country) : null;
   const currency = STANDARD_KEYS[topic].includes('currency') ? standardCurrency(input.currency) : null;
+  const normalizedSkill = STANDARD_KEYS[topic].includes('skill') ? normalizeSkillInput(input.skill) : null;
   const value = standardValue(topic, input.value);
-  const entry = { topic, value, country, currency, savedAt: now };
+  const entry = {
+    topic,
+    value,
+    country,
+    currency,
+    ...(normalizedSkill ? { skill: normalizedSkill.skill, skillKey: normalizedSkill.skillKey } : {}),
+    savedAt: now,
+  };
   return updateDocument(home, 'questions', (doc) => {
     const standard = standardOf(doc);
-    const index = standard.findIndex((item) => item.topic === topic && item.country === country && item.currency === currency);
+    const key = standardEntryKey(entry);
+    const index = standard.findIndex((item) => standardEntryKey(item) === key);
     if (index >= 0) {
       const existing = standard[index];
       if (existing.remote && typeof existing.remote.id === 'string') entry.remote = { ...existing.remote };
@@ -1190,7 +1336,33 @@ export const NON_STANDARD_ONBOARDING_IDS = new Set([
 
 export const ALL_ONBOARDING_QUESTION_IDS = new Set(Object.values(ONBOARDING_QUESTION_IDS));
 
-export function standardEntryKey({ topic, country = null, currency = null }) {
+export function standardRemoteSpec(entry) {
+  if (!entry || typeof entry !== 'object') return null;
+  if (entry.topic === 'skill-years') {
+    const skillKey = typeof entry.skillKey === 'string' && entry.skillKey ? entry.skillKey : canonicalSkillKey(entry.skill);
+    const skill = typeof entry.skill === 'string' ? entry.skill.trim() : '';
+    if (!skillKey || !skill) return null;
+    return {
+      topic: 'skill-years',
+      questionId: skillYearsQuestionId(skillKey),
+      label: `Years of experience with ${skill}`,
+      category: 'years',
+      kind: 'number',
+      options: [],
+      scope: 'global',
+    };
+  }
+  return STANDARD_REMOTE_SPECS[entry.topic] ?? null;
+}
+
+export function isStandardRemoteQuestionId(questionId) {
+  return Boolean(STANDARD_TOPIC_BY_QUESTION_ID[questionId] || isSkillYearsQuestionId(questionId));
+}
+
+export function standardEntryKey({ topic, country = null, currency = null, skillKey = null, skill = null }) {
+  if (topic === 'skill-years') {
+    return `skill-years::::${skillKey ?? canonicalSkillKey(skill) ?? ''}`;
+  }
   return `${topic}::${country ?? ''}::${currency ?? ''}`;
 }
 
@@ -1214,6 +1386,71 @@ export function compareRemoteRecordsNewestFirst(a, b) {
 export function parseOnboardingStandardRecord(record, { strict = false } = {}) {
   if (!record || typeof record !== 'object') {
     return { ok: false, reason: 'not a standard onboarding record', details: {} };
+  }
+  if (isSkillYearsQuestionId(record.questionId)) {
+    if (strict) {
+      if (record.category !== 'years') {
+        return {
+          ok: false,
+          reason: `CVBuilderKit category ${JSON.stringify(record.category ?? null)} does not match years`,
+          details: {},
+        };
+      }
+      if (record.scope !== 'global') {
+        return {
+          ok: false,
+          reason: `CVBuilderKit scope ${JSON.stringify(record.scope ?? null)} does not match global`,
+          details: {},
+        };
+      }
+      if (record.kind !== 'number') {
+        return {
+          ok: false,
+          reason: `CVBuilderKit kind ${JSON.stringify(record.kind ?? null)} must be number for skill-years`,
+          details: {},
+        };
+      }
+      if (Array.isArray(record.options) && record.options.length > 0) {
+        return {
+          ok: false,
+          reason: 'CVBuilderKit skill-years answer must not have options',
+          details: {},
+        };
+      }
+    }
+    const rawValue = strict && Object.hasOwn(record, 'rawValue') ? record.rawValue : record.value;
+    const num = strict
+      ? (typeof rawValue === 'number' ? rawValue : Number.NaN)
+      : (typeof rawValue === 'number' ? rawValue : typeof rawValue === 'string' && rawValue.trim() !== '' ? Number(rawValue) : Number.NaN);
+    if (!Number.isFinite(num) || num < 0 || num > MAX_STANDARD_YEARS) {
+      return {
+        ok: false,
+        reason: strict ? `skill-years must be from 0 to ${MAX_STANDARD_YEARS}` : 'Invalid skill-years value.',
+        details: {},
+      };
+    }
+    const extracted = extractSkillFromRemoteLabel(record.label, record.questionId);
+    if (!extracted) {
+      return {
+        ok: false,
+        reason: strict
+          ? 'CVBuilderKit skill-years label does not match its skill-years questionId, so it is left as it is on CVBuilderKit'
+          : 'Unrecognized skill-years label for questionId.',
+        details: { questionId: record.questionId },
+      };
+    }
+    return {
+      ok: true,
+      entry: {
+        topic: 'skill-years',
+        value: num,
+        country: null,
+        currency: null,
+        skill: extracted.skill,
+        skillKey: extracted.skillKey,
+        scopeKey: null,
+      },
+    };
   }
   const topic = STANDARD_TOPIC_BY_QUESTION_ID[record.questionId];
   if (!topic) {
@@ -1637,7 +1874,7 @@ export function extractOnboardingAnswers(pages, { accountEmail } = {}) {
         const raw = Array.isArray(record.value) ? record.value.filter((item) => typeof item === 'string' && item.trim()).join(', ') : typeof record.value === 'string' ? record.value.trim() : '';
         if (raw) preferredLocation = raw;
       }
-    } else if (STANDARD_TOPIC_BY_QUESTION_ID[qid]) {
+    } else if (isStandardRemoteQuestionId(qid)) {
       const parsed = parseOnboardingStandardRecord(record, { strict: false });
       if (!parsed.ok) {
         skipped.push({ questionId: qid, ...(parsed.details ?? {}), value: record.value ?? null, reason: parsed.reason });
@@ -1645,11 +1882,13 @@ export function extractOnboardingAnswers(pages, { accountEmail } = {}) {
       }
       const key = standardEntryKey(parsed.entry);
       if (!suggestions.has(key)) {
-        const { topic, value, country, currency } = parsed.entry;
+        const { topic, value, country, currency, skill } = parsed.entry;
         if (topic === 'work-authorisation' || topic === 'sponsorship') {
           suggestions.set(key, { topic, value, country, countryName: countryName(country) });
         } else if (topic === 'salary') {
           suggestions.set(key, { topic, value, currency });
+        } else if (topic === 'skill-years') {
+          suggestions.set(key, { topic, skill, value });
         } else {
           suggestions.set(key, { topic, value });
         }
@@ -1671,22 +1910,32 @@ export function forgetStandardAnswer(home, rawTopic, qualifier = null, { now = n
   const keys = STANDARD_KEYS[topic];
   let country = null;
   let currency = null;
+  let skillInfo = null;
   if (keys.includes('country')) {
     if (qualifier === null) throw new UserError(`question standard forget ${topic} needs the country, such as Canada.`);
     country = standardCountry(qualifier);
   } else if (keys.includes('currency')) {
     if (qualifier === null) throw new UserError(`question standard forget ${topic} needs the currency, such as USD/year.`);
     currency = standardCurrency(qualifier);
+  } else if (keys.includes('skill')) {
+    if (qualifier === null) throw new UserError(`question standard forget ${topic} needs the skill, such as Flutter or React Native.`);
+    skillInfo = normalizeSkillInput(qualifier);
   } else if (qualifier !== null) {
     throw new UserError(`${topic} has one standard answer; run question standard forget ${topic} with nothing after it.`);
   }
   return updateDocument(home, 'questions', (doc) => {
     const standard = standardOf(doc);
-    const index = standard.findIndex((item) => item.topic === topic && item.country === country && item.currency === currency);
-    if (index < 0) throw new UserError(`No standard answer is saved for ${topic}${country ? ` in ${countryName(country)}` : ''}${currency ? ` in ${currency}` : ''}; run question standard to see them.`);
+    const index = standard.findIndex((item) => (
+      item.topic === topic &&
+      item.country === country &&
+      item.currency === currency &&
+      (topic !== 'skill-years' || item.skillKey === skillInfo.skillKey)
+    ));
+    if (index < 0) throw new UserError(`No standard answer is saved for ${topic}${country ? ` in ${countryName(country)}` : ''}${currency ? ` in ${currency}` : ''}${skillInfo ? ` with ${skillInfo.skill}` : ''}; run question standard to see them.`);
     const [removed] = standard.splice(index, 1);
     if (removed.remote && typeof removed.remote.id === 'string') {
-      tombstoneLinked(doc, STANDARD_REMOTE_SPECS[topic].questionId, [removed], now);
+      const remoteSpec = standardRemoteSpec(removed);
+      if (remoteSpec) tombstoneLinked(doc, remoteSpec.questionId, [removed], now);
     }
     return { removed: publicStandard(removed) };
   });

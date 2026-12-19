@@ -197,7 +197,7 @@ Nothing is filled in or sent: cv-apply only reads the public form and saves the 
    Never answer for the user, never guess, and never take an answer from the CV or from another job: a question marked `sensitive` (work authorisation, visa, citizenship, salary, notice period, legal consents, background checks, demographic and EEO questions) is always answered in the user's own words (hard rule 9).
    A standard answer the user saved ("Save standard answers" below) is their own answer; a question it already answers shows as saved and is not asked again.
    The one exception is a question with `draftable: true` (a multi-line free-text question such as "Why do you want to join us?" or "Tell us about a project you led"): follow "Draft a free-text answer" below.
-   For "how many years of experience with ..." ask the user for the number; never work it out from the CV.
+   For "how many years of experience with ..." ask the user for the number; never work it out from the CV. When the user explicitly gives a number of years with one specific skill, offer to save it as a reusable `skill-years` standard answer with `question standard set` (unless the user prefers to keep the answer for this job only, in which case save it with `question answer` and `"scope": "never"`).
 5. Save each answer with (passing `--route <id|source>` when the job has more than one saved form):
 
        <cv-apply> question answer <<'ANSWER_JSON'
@@ -249,27 +249,28 @@ Location questions (where the user lives, their city or their country of residen
    - Unresolved locations: when `coverage.unresolvedLocations` lists city-only or ambiguous places without a country (such as `Ho Chi Minh City`), clarify the country with the user before relying on standard answers there.
    - Salary: ask for the expected salary for each currency and pay period in `coverage.salary.missing` (or any currency and period they give, such as `USD/year`); save one answer per supported currency and period (`currency` such as `USD/year`, `value` the text they gave such as `90000` or `90,000 - 110,000`). Both single amounts (such as `90000`) and min-max ranges (such as `2000-2500` or `90,000 - 110,000`) sync with CVBuilderKit, while non-range text (such as `negotiable`) stays on this computer; when a form accepts only one number, cv-apply never picks one end of a range silently and asks the user instead. Unsupported salary currencies in `coverage.unsupportedCurrencies` stay "ask me" per job.
    - Notice period: the text they give, such as `2 weeks` or `Immediately`.
-   - Years: their overall years of professional experience as a number; when setup step 2 recorded years of experience, ask whether that number is the one to use. Overall years of experience is never converted into years with a specific skill or tool; skill-specific years are asked for each job and never saved here.
+   - Years: their overall years of professional experience as a number; when setup step 2 recorded years of experience, ask whether that number is the one to use. Overall years of experience is never converted into years with a specific skill or tool.
+   - Per-skill years (`skill-years`, optional): years of experience with one specific skill or tool as a number from 0 to 80, saved per skill (for example `{"topic": "skill-years", "skill": "Kotlin", "value": 4}`). Matches only English or Vietnamese questions that clearly ask for years with that single skill across text, number and unambiguous choice/threshold fields, keeping distinct and versioned skills strictly separate and stopping on multi-skill or qualified questions.
    - Relocation: whether they are willing to relocate, Yes or No.
 3. Save each answer with (on Windows PowerShell, pipe a single-quoted UTF-8 here-string `@' ... '@ | <cv-apply> question standard set` instead of `<<'STANDARD_JSON'`):
 
        <cv-apply> question standard set <<'STANDARD_JSON'
-       {"topic": "<topic>", "value": <the answer>, "country": "<country>", "currency": "<CODE/year|month|hour>"}
+       {"topic": "<topic>", "value": <the answer>, "country": "<country>", "currency": "<CODE/year|month|hour>", "skill": "<skill>"}
        STANDARD_JSON
 
-   Send `country` only for `work-authorisation` and `sponsorship` and `currency` only for `salary`; leave them out otherwise.
-   `value` is `"Yes"` or `"No"` for `work-authorisation`, `sponsorship` and `relocation`, a number for `years`, and text for `salary` and `notice`.
+   Send `country` only for `work-authorisation` and `sponsorship`, `currency` only for `salary`, and `skill` only for `skill-years`; leave the others out.
+   `value` is `"Yes"` or `"No"` for `work-authorisation`, `sponsorship` and `relocation`, a number for `years` and `skill-years`, and text for `salary` and `notice`.
    Tell the user the output's `reuse` line in plain words.
-   Exit 2 means the topic, country, currency or value was refused; tell the user why and ask again.
+   Exit 2 means the topic, country, currency, skill or value was refused; tell the user why and ask again.
    Diversity (EEO), background-check, legal-consent and employer questions never get a standard answer; they are answered for each job and diversity (EEO), background-check and legal-consent answers stay on this computer.
-4. To remove one, run `<cv-apply> question standard forget <topic>`, adding the country for `work-authorisation` and `sponsorship` or the currency for `salary`, such as `<cv-apply> question standard forget salary USD/year`. A standard answer already synced to CVBuilderKit is deleted there too at the next sync.
+4. To remove one, run `<cv-apply> question standard forget <topic>`, adding the country for `work-authorisation` and `sponsorship`, the currency for `salary`, or the skill for `skill-years`, such as `<cv-apply> question standard forget salary USD/year` or `<cv-apply> question standard forget skill-years Kotlin`. A standard answer already synced to CVBuilderKit is deleted there too at the next sync.
 
-Standard answers sync both ways with your CVBuilderKit Application answers page (`https://cvbuilderkit.com/application-answers`) when you run `question sync`: CVBuilderKit onboarding answers are reused here automatically, and new, changed or forgotten standard answers sync back (single-number and clear min-max range salaries sync; non-range text notes such as "negotiable" stay on this computer). Once your question bank is linked to your confirmed account and connected, run "Sync answers with CVBuilderKit" after saving or removing standard answers so CVBuilderKit stays up to date.
+Standard answers sync both ways with your CVBuilderKit Application answers page (`https://cvbuilderkit.com/application-answers`) when you run `question sync`: CVBuilderKit onboarding and per-skill years answers are reused here automatically, and new, changed or forgotten standard answers sync back (single-number and clear min-max range salaries and `skill-years` sync; non-range text notes such as "negotiable" stay on this computer). Once your question bank is linked to your confirmed account and connected, run "Sync answers with CVBuilderKit" after saving or removing standard answers so CVBuilderKit stays up to date.
 An answer saved with `question answer` for a question always wins over a standard answer, so to change what one job's question gets, answer that question.
 
 ## Sync answers with CVBuilderKit
 
-The question bank — both per-question answers and the six standard screening answers (sharing CVBuilderKit's onboarding answers) — syncs both ways with the user's CVBuilderKit Application answers page (`https://cvbuilderkit.com/application-answers`), where the user sees the answers grouped by category, edits them, changes how far they are reused and deletes them.
+The question bank — both per-question answers and the standard screening answers (sharing CVBuilderKit's onboarding answers plus `skill-years-*` per-skill years) — syncs both ways with the user's CVBuilderKit Application answers page (`https://cvbuilderkit.com/application-answers`), where the user sees the answers grouped by category, edits them, changes how far they are reused and deletes them.
 Diversity (EEO), background-check and legal-consent answers never leave this computer: cv-apply never puts them in a write, and CVBuilderKit refuses them anyway.
 
 Sync when the user asks to sync their answers or says they changed or deleted answers on the page.
@@ -300,6 +301,7 @@ If CVBuilderKit cannot be reached, the sign-in expired or the tools below are mi
    or, after `delete_application_answer`, the same command with `{"deleted": ["<answerId>"]}`.
    A delete answered "Application answer not found." is recorded as deleted too.
    If `save_application_answer` refuses an `onboarding-salary` range (`kind: "text"`), do not stop the other writes — keep the range on this computer, continue the remaining writes, pass `{"refused": [{"questionId": "onboarding-salary", "scopeKey": "<CODE>/<period>", "value": "<min>-<max>"}]}` to `question sync record`, tell the user once in plain words only when `salaryRangeFallback.shouldNotify` is `true`, and let a later sync retry it automatically.
+   If `save_application_answer` refuses a `skill-years-*` answer (`kind: "number"`), do not stop the other writes — keep it on this computer, continue the remaining writes, pass `{"refused": [{"questionId": "<skill-years-...>", "value": <years>}]}` under `refused` to `question sync record`, tell the user once in plain words only when `skillYearsFallback.shouldNotify` is `true`, and let a later sync retry it automatically.
    Deletes only ever mirror answers the user deleted here with `question forget` or `question standard forget`.
    Stop the writes at "Daily MCP write limit ... reached." (the limit is shared with recording applications, so the rest syncs on a later day), stop the saves at `application_answer_limit` (tell the user to delete answers they no longer need on the page), and stop at any other error, saying what failed; the next sync tries it again.
 6. `remaining` above 0 means more writes are waiting: sync again from step 2 later, or right away with `--max-writes <n>` (up to 200) when the user wants more sent at once.
