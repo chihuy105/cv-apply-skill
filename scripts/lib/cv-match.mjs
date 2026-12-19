@@ -2,11 +2,12 @@ import { createHash } from 'node:crypto';
 import { createDuplicateIndex } from './dedupe.mjs';
 import { readDescriptionText } from './descriptions.mjs';
 import { hasSearchRules, searchRuleIssue } from './firm-limits.mjs';
+import { withoutJobCopies } from './job-copy.mjs';
 import { canonicalTagKey, extractJobTags, isRoleTag, normalizeTag } from './job-tags.mjs';
 import { readLocalCv } from './local-cv.mjs';
 import { normalizeCvUpdatedAt, readGeneratedPdf, readOwnPdf } from './pdf.mjs';
 import { MAX_EXPERIENCE_YEARS, isLocalCvId, seniorityFromYears } from './settings.mjs';
-import { UserError, readDocument, withLock, writeDocument } from './store.mjs';
+import { UserError, readDocument, readOptionalDocument, withLock, writeDocument } from './store.mjs';
 import { unconfirmedCountryReason } from './board-presets.mjs';
 
 export { normalizeTag };
@@ -1270,13 +1271,21 @@ export function decideCvForJob(home, input, { jobId: positionalJobId = null, now
     throw new UserError('Positional jobId and stdin jobId do not match.');
   }
   const requestedJobId = posId ?? bodyId;
-  if (!requestedJobId) return { ...evaluateDecision(home, input, null), saved: false };
+  const filterCandidates = (jobsDoc) => (
+    Array.isArray(input.candidates)
+      ? { ...input, candidates: withoutJobCopies(jobsDoc, input.candidates) }
+      : input
+  );
+  if (!requestedJobId) {
+    const jobsDoc = home ? readOptionalDocument(home, 'jobs') : null;
+    return { ...evaluateDecision(home, filterCandidates(jobsDoc), null), saved: false };
+  }
 
   return withLock(home, () => {
     const profilesDoc = readDocument(home, 'profiles');
     const jobsDoc = readDocument(home, 'jobs');
     const job = findJob(jobsDoc, requestedJobId);
-    const result = evaluateDecision(home, input, job, { profilesDoc });
+    const result = evaluateDecision(home, filterCandidates(jobsDoc), job, { profilesDoc });
     job.cvDecision = cvDecisionRecord(result, job, now);
     writeDocument(home, 'jobs', jobsDoc);
     const profiles = Array.isArray(profilesDoc?.profiles) ? profilesDoc.profiles : [];
