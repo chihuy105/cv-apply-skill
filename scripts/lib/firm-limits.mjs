@@ -1,8 +1,9 @@
 import { localDateOf } from './apply-limits.mjs';
 import { countryName } from './countries.mjs';
 import { cleanText } from './jobs.mjs';
-import { evaluateCountryEligibility, evaluateWorkTypePlace, locationCountries, resolveProfileCountries, workTypeCountriesFor } from './location.mjs';
+import { evaluateCountryEligibility, evaluateWorkTypePlace, locationCountries, regionLabel, resolveProfileCountries, workTypeCountriesFor } from './location.mjs';
 import { foldForMatch } from './text-fold.mjs';
+import { evaluateWorkRights } from './work-rights.mjs';
 
 export const FIRM_LIMIT_KEYS = ['salary', 'country', 'seniority', 'workType', 'postedWithin'];
 export const EXCLUDABLE_LEVELS = ['internship', 'fresher', 'junior', 'associate', 'mid-senior', 'director', 'executive'];
@@ -694,6 +695,54 @@ export function evaluateExcludedLevels({ job, profile, description = null } = {}
   return result('pass', titleLevels);
 }
 
+export function evaluateWorkRightLimit({ job, profile, description = null } = {}) {
+  const raw = profile?.search?.workRightCountries;
+  const allowed = Array.isArray(raw)
+    ? [...new Set(raw.filter((code) => typeof code === 'string' && /^[A-Za-z]{2}$/.test(code.trim())).map((code) => code.trim().toUpperCase()))]
+    : [];
+  const result = (status, observed, reason = null, firm = true) => ({
+    dimension: 'workRights',
+    firm,
+    status,
+    requested: allowed,
+    observed,
+    assumptions: [],
+    reason,
+  });
+  if (allowed.length === 0) return result('not-set', null, null, false);
+
+  const res = evaluateWorkRights({ job, description, allowedCountries: allowed });
+  if (res.status === 'pass') return result('pass', { cause: null, countries: [], regions: [] });
+
+  const own = formatCountryNames(allowed, 'or');
+  const placeLabels = [
+    ...res.countries.map((code) => countryName(code) || code),
+    ...res.regions.map((id) => regionLabel(id) ?? id),
+  ];
+  const places = joinList(placeLabels, 'and');
+
+  let reason = null;
+  if (res.status === 'fail' && res.cause === 'place') {
+    reason = `This job is only for people who can already work or live in ${places}, and the search profile says you can work in ${own} without visa sponsorship.`;
+  } else if (res.status === 'fail' && res.cause === 'needs-sponsorship') {
+    reason = 'This job says the applicant needs visa sponsorship, and the search profile skips jobs that need it.';
+  } else if (res.status === 'unknown' && res.cause === 'conflict' && (res.countries.length > 0 || res.regions.length > 0)) {
+    reason = `This job asks for the right to work or live in ${places}, but it also looks open to people in ${own}; check it with the user.`;
+  } else if (res.status === 'unknown' && res.cause === 'conflict') {
+    reason = `This job says the applicant needs visa sponsorship, but it also looks open to people in ${own}; check it with the user.`;
+  } else if (res.status === 'unknown' && res.cause === 'weak-place') {
+    reason = `This job mentions the right to work or live in ${places}, and cv-apply cannot tell whether it is required; the search profile says you can work in ${own}, so check it with the user.`;
+  } else if (res.status === 'unknown' && res.cause === 'unnamed') {
+    reason = `This job asks for the right to work or live somewhere, and cv-apply cannot tell in which country; check with the user whether people in ${own} can apply.`;
+  } else if (res.status === 'unknown' && res.cause === 'sponsorship-refused') {
+    reason = `This job says it does not sponsor visas, and cv-apply cannot tell whether people in ${own} can apply; check it with the user.`;
+  } else if (res.status === 'unknown' && res.cause === 'sponsorship-mentioned') {
+    reason = `This job mentions visa sponsorship, and cv-apply cannot tell whether people in ${own} can apply without it; check it with the user.`;
+  }
+
+  return result(res.status, { cause: res.cause, countries: res.countries, regions: res.regions }, reason);
+}
+
 export function extractJobSeniority({ job, description = null }) {
   if (typeof job?.seniority === 'string' && VALID_SENIORITY.has(job.seniority)) {
     return [job.seniority];
@@ -1027,6 +1076,7 @@ export function evaluateFirmLimits({
 
   const workTypeCheck = evaluateWorkTypeLimit(job, profile, limits, { description });
   const levelCheck = evaluateExcludedLevels({ job, profile, description });
+  const workRightsCheck = evaluateWorkRightLimit({ job, profile, description });
 
   const checks = {
     salary: salaryCheck,
@@ -1035,16 +1085,18 @@ export function evaluateFirmLimits({
     workType: workTypeCheck,
     postedWithin: postedWithinCheck,
     level: levelCheck,
+    workRights: workRightsCheck,
   };
 
   const otherChecks = [salaryCheck, countryCheck, seniorityCheck, postedWithinCheck];
-  const allChecks = [salaryCheck, countryCheck, seniorityCheck, workTypeCheck, postedWithinCheck, levelCheck];
+  const allChecks = [salaryCheck, countryCheck, seniorityCheck, workTypeCheck, postedWithinCheck, levelCheck, workRightsCheck];
 
   const failures = allChecks.filter((c) => c.firm && c.status === 'fail');
   const unknowns = allChecks.filter((c) => c.firm && c.status === 'unknown');
   const nonWorkTypeBlocking = [
     ...otherChecks.filter((c) => c.firm && (c.status === 'fail' || c.status === 'unknown')),
     ...(levelCheck.firm && levelCheck.status === 'fail' ? [levelCheck] : []),
+    ...(workRightsCheck.firm && workRightsCheck.status === 'fail' ? [workRightsCheck] : []),
   ];
 
   const legacyUnknownWorkType = workTypeCheck.firm
@@ -1085,6 +1137,11 @@ export function evaluateFirmLimits({
     reviewWarnings.push(msg);
     warnings.push(msg);
   }
+  if (workRightsCheck.firm && workRightsCheck.status === 'unknown' && workRightsCheck.reason) {
+    const msg = `Check with the user: ${workRightsCheck.reason}`;
+    reviewWarnings.push(msg);
+    warnings.push(msg);
+  }
   for (const assumption of assumptions) {
     warnings.push(`Assumption: ${assumption}`);
   }
@@ -1110,7 +1167,8 @@ export function hasSearchRules(profile) {
   const wtc = profile?.search?.workTypeCountries;
   const hasWorkTypeCountries = Boolean(wtc && typeof wtc === 'object' && !Array.isArray(wtc) && Object.keys(wtc).length > 0);
   const hasExcludedLevels = Array.isArray(profile?.search?.excludedLevels) && profile.search.excludedLevels.length > 0;
-  return hasWorkTypeCountries || hasExcludedLevels;
+  const hasWorkRightCountries = Array.isArray(profile?.search?.workRightCountries) && profile.search.workRightCountries.length > 0;
+  return hasWorkTypeCountries || hasExcludedLevels || hasWorkRightCountries;
 }
 
 export function searchRuleIssue(job, profile, { description = null } = {}) {
@@ -1118,7 +1176,8 @@ export function searchRuleIssue(job, profile, { description = null } = {}) {
   const cleanJob = job?.workTypeConflict ? { ...job, workTypeConflict: false } : job;
   const workTypeCheck = evaluateWorkTypeLimit(cleanJob, profile, normalizeFirmLimits(profile), { description });
   const levelCheck = evaluateExcludedLevels({ job: cleanJob, profile, description });
-  const reasons = [workTypeCheck, levelCheck]
+  const workRightsCheck = evaluateWorkRightLimit({ job: cleanJob, profile, description });
+  const reasons = [workTypeCheck, levelCheck, workRightsCheck]
     .filter((check) => check.status === 'fail' && check.reason)
     .map((check) => check.reason);
   return reasons.length > 0 ? reasons.join(' ') : null;
@@ -1135,6 +1194,16 @@ export function jobRuleIssue(job, profiles, { description = null } = {}) {
   if (matched.length === 0) return null;
   const issues = matched.map((profile) => searchRuleIssue(job, profile, { description }));
   return issues.every((issue) => issue !== null) ? issues[0] : null;
+}
+
+export function decidedRuleIssue(job, decision, profiles, { description = null } = {}) {
+  const list = Array.isArray(profiles) ? profiles : [];
+  const profile = decision?.profileId
+    ? list.find((item) => item && item.id === decision.profileId)
+    : decision?.cvId
+      ? list.find((item) => item && item.cvId === decision.cvId)
+      : null;
+  return profile ? searchRuleIssue(job, profile, { description }) : jobRuleIssue(job, list, { description });
 }
 
 export function cardEligibleForFallback(card, profile, { blocklist = [], now = new Date().toISOString(), timeZone = 'UTC' } = {}) {
