@@ -28,6 +28,7 @@ import { addToBlocklist, setApplicant, upsertProfile } from '../scripts/lib/sett
 import { openExternalUrl, parseExternalUrl, revealFile, revealerFor } from '../scripts/lib/sign-in-link.mjs';
 import { handoffUrlOf, selectHandoffRoute, verifiedJobIds } from '../scripts/lib/sources.mjs';
 import { UserError, acquireApplyLock, initHome, readDocument, readOptionalDocument, updateDocument } from '../scripts/lib/store.mjs';
+import { writeRecorder } from './helpers/opener.mjs';
 import { SAMPLE_CV_TEXT, buildPdf } from './helpers/pdf-fixtures.mjs';
 
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
@@ -55,13 +56,6 @@ function runCli(home, args, input = undefined, envExtra = {}) {
     input,
     encoding: 'utf8',
   });
-}
-
-function writeExecutable(dir, name, body) {
-  const path = join(dir, name);
-  writeFileSync(path, `#!/bin/sh\n${body}\n`);
-  chmodSync(path, 0o755);
-  return path;
 }
 
 function fakeSpawn(behaviour) {
@@ -256,18 +250,18 @@ test('1. parseExternalUrl, openExternalUrl, revealerFor, and revealFile', async 
   if (process.platform !== 'win32') {
     const dir = mkdtempSync(join(tmpdir(), 'cv-apply-openers-'));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
-    const openerBin = writeExecutable(dir, 'opener.sh', `printf '%s' "$1" > "${join(dir, 'opened.txt')}"`);
-    const revealerBin = writeExecutable(dir, 'revealer.sh', `printf '%s' "$1" > "${join(dir, 'revealed.txt')}"`);
+    const opener = writeRecorder(dir, 'opened');
+    const revealer = writeRecorder(dir, 'revealed');
     const envOpen = await openExternalUrl('https://itviec.com/it-jobs/backend-1', {
-      env: { CV_APPLY_LINK_OPENER: openerBin, SSH_TTY: '/dev/ttys001' },
+      env: { CV_APPLY_LINK_OPENER: opener.path, SSH_TTY: '/dev/ttys001' },
     });
     const envReveal = await revealFile('/tmp/a/CV.pdf', {
-      env: { CV_APPLY_FILE_REVEALER: revealerBin, SSH_TTY: '/dev/ttys001' },
+      env: { CV_APPLY_FILE_REVEALER: revealer.path, SSH_TTY: '/dev/ttys001' },
     });
     assert.equal(envOpen.opened, true);
     assert.equal(envReveal.revealed, true);
-    assert.equal(readFileSync(join(dir, 'opened.txt'), 'utf8'), 'https://itviec.com/it-jobs/backend-1');
-    assert.equal(readFileSync(join(dir, 'revealed.txt'), 'utf8'), '/tmp/a/CV.pdf');
+    assert.equal(await opener.recorded(), 'https://itviec.com/it-jobs/backend-1');
+    assert.equal(await revealer.recorded(), '/tmp/a/CV.pdf');
   }
 });
 
@@ -795,12 +789,13 @@ test('6. Route & CV preservation across apply record while ordinary manual recor
   assert.equal(ordinarySynced.mcpPayload.jobUrl, 'https://www.linkedin.com/jobs/view/778/');
 });
 
-test('7. End-to-end offline CLI workflow (confirm + skip), hostile title, and missing description', posixOnly, (t) => {
+test('7. End-to-end offline CLI workflow (confirm + skip), hostile title, and missing description', posixOnly, async (t) => {
   const home = makeHome(t);
   const binDir = mkdtempSync(join(tmpdir(), 'cv-apply-cli-stubs-'));
   t.after(() => rmSync(binDir, { recursive: true, force: true }));
-  const opener = writeExecutable(binDir, 'opener.sh', `printf '%s' "$1" > "${join(binDir, 'opened.txt')}"`);
-  const revealer = writeExecutable(binDir, 'revealer.sh', `printf '%s' "$1" > "${join(binDir, 'revealed.txt')}"`);
+  const skipped = writeRecorder(binDir, 'skipped');
+  const opener = writeRecorder(binDir, 'opened');
+  const revealer = writeRecorder(binDir, 'revealed');
 
   setupProfileAndApplicant(home);
   setStandardAnswer(home, { topic: 'salary', value: '3000 USD/month', currency: 'USD/month' });
@@ -849,9 +844,10 @@ test('7. End-to-end offline CLI workflow (confirm + skip), hostile title, and mi
 
   // Skip flow via CLI on manual:topcve2e: --open then apply browser-abort
   const skipOpen = runCli(home, ['apply', 'handoff', 'manual:topcve2e', '--open'], undefined, {
-    CV_APPLY_LINK_OPENER: opener,
+    CV_APPLY_LINK_OPENER: skipped.path,
   });
   assert.equal(skipOpen.status, 0, skipOpen.stderr);
+  assert.equal(await skipped.recorded(), 'https://www.topcv.vn/viec-lam/be/888.html');
   assert.equal(openBrowserApplies(home).length, 1);
   const aborted = runCli(home, ['apply', 'browser-abort', 'manual:topcve2e']);
   assert.equal(aborted.status, 0, aborted.stderr);
@@ -875,8 +871,8 @@ test('7. End-to-end offline CLI workflow (confirm + skip), hostile title, and mi
   assert.equal(JSON.parse(bound.stdout).bound, true);
 
   const handoff = runCli(home, ['apply', 'handoff', 'itviec:e2e1', '--open', '--reveal'], undefined, {
-    CV_APPLY_LINK_OPENER: opener,
-    CV_APPLY_FILE_REVEALER: revealer,
+    CV_APPLY_LINK_OPENER: opener.path,
+    CV_APPLY_FILE_REVEALER: revealer.path,
   });
   assert.equal(handoff.status, 0, handoff.stderr);
   const out = JSON.parse(handoff.stdout);
@@ -888,8 +884,8 @@ test('7. End-to-end offline CLI workflow (confirm + skip), hostile title, and mi
   assert.equal(existsSync(out.cv.stagedPdfPath), true);
   assert.equal(out.browser.opened, true);
   assert.equal(out.browser.revealed, true);
-  assert.equal(readFileSync(join(binDir, 'opened.txt'), 'utf8'), 'https://itviec.com/it-jobs/backend-e2e-1');
-  assert.equal(readFileSync(join(binDir, 'revealed.txt'), 'utf8'), out.cv.stagedPdfPath);
+  assert.equal(await opener.recorded(), 'https://itviec.com/it-jobs/backend-e2e-1');
+  assert.equal(await revealer.recorded(), out.cv.stagedPdfPath);
   assert.equal(openBrowserApplies(home).length, 1);
 
   const recorded = runCli(home, ['apply', 'record'], JSON.stringify({

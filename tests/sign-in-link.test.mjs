@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { clipboardCommands, openSignInLink, openerFor, parseSignInLink } from '../scripts/lib/sign-in-link.mjs';
 import { UserError, initHome } from '../scripts/lib/store.mjs';
+import { writeRecorder } from './helpers/opener.mjs';
 
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
 const LINK = 'https://api.cvbuilderkit.com/authorize?response_type=code&client_id=abc123&code_challenge=Xy_z-09&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A54321%2Fcallback&state=s1&scope=cv%3Aread+cv%3Awrite&resource=https%3A%2F%2Fapi.cvbuilderkit.com%2Fmcp';
@@ -177,13 +178,6 @@ function makeDir(t) {
   return dir;
 }
 
-function writeOpener(dir, body) {
-  const path = join(dir, 'opener.sh');
-  writeFileSync(path, `#!/bin/sh\n${body}\n`);
-  chmodSync(path, 0o755);
-  return path;
-}
-
 function runCli(dir, args, input, extraEnv = {}) {
   return spawnSync(process.execPath, [cliPath, ...args], {
     env: { ...process.env, CV_APPLY_HOME: join(dir, 'home'), SSH_TTY: '/dev/ttys001', ...extraEnv },
@@ -194,19 +188,18 @@ function runCli(dir, args, input, extraEnv = {}) {
 
 const posixOnly = { skip: process.platform === 'win32' };
 
-test('connector open opens the link through the opener and exits 0', posixOnly, (t) => {
+test('connector open opens the link through the opener and exits 0', posixOnly, async (t) => {
   const dir = makeDir(t);
-  const opener = writeOpener(dir, `printf '%s' "$1" > "${join(dir, 'opened.txt')}"`);
-  const result = runCli(dir, ['connector', 'open'], `${LINK}\n`, { CV_APPLY_LINK_OPENER: opener });
+  const opener = writeRecorder(dir, 'opened');
+  const result = runCli(dir, ['connector', 'open'], `${LINK}\n`, { CV_APPLY_LINK_OPENER: opener.path });
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(JSON.parse(result.stdout), { opened: true, copied: false, url: LINK });
-  assert.equal(readFileSync(join(dir, 'opened.txt'), 'utf8'), LINK);
+  assert.equal(await opener.recorded(), LINK);
 });
 
-test('connector open reports a failed opener and still exits 0', posixOnly, (t) => {
+test('connector open reports an opener that cannot start and still exits 0', posixOnly, (t) => {
   const dir = makeDir(t);
-  const opener = writeOpener(dir, 'exit 1');
-  const result = runCli(dir, ['connector', 'open'], LINK, { CV_APPLY_LINK_OPENER: opener });
+  const result = runCli(dir, ['connector', 'open'], LINK, { CV_APPLY_LINK_OPENER: join(dir, 'missing-opener') });
   assert.equal(result.status, 0, result.stderr);
   const output = JSON.parse(result.stdout);
   assert.equal(output.opened, false);
@@ -216,11 +209,11 @@ test('connector open reports a failed opener and still exits 0', posixOnly, (t) 
 
 test('connector open refuses another link without running the opener', posixOnly, (t) => {
   const dir = makeDir(t);
-  const opener = writeOpener(dir, `printf '%s' "$1" > "${join(dir, 'opened.txt')}"`);
-  const result = runCli(dir, ['connector', 'open'], 'https://evil.example/authorize?x=1', { CV_APPLY_LINK_OPENER: opener });
+  const opener = writeRecorder(dir, 'opened');
+  const result = runCli(dir, ['connector', 'open'], 'https://evil.example/authorize?x=1', { CV_APPLY_LINK_OPENER: opener.path });
   assert.equal(result.status, 2);
   assert.match(JSON.parse(result.stderr.trim()).error, /api\.cvbuilderkit\.com\/authorize/);
-  assert.equal(existsSync(join(dir, 'opened.txt')), false);
+  assert.equal(existsSync(opener.file), false);
 });
 
 test('connector open rejects extra arguments and connector record still works', (t) => {
