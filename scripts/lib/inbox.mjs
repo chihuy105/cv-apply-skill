@@ -396,6 +396,12 @@ export function extractFitPayload(cvDecision) {
     }
     if (parts.length > 0) rawSummary = parts.join('; ');
   }
+  const choiceReason = typeof cvDecision.choiceReason === 'string' && cvDecision.choiceReason.trim()
+    ? cvDecision.choiceReason.trim()
+    : null;
+  if (choiceReason) {
+    rawSummary = rawSummary ? `${rawSummary}\n${choiceReason}` : choiceReason;
+  }
   const metRaw = Array.isArray(cvDecision.fitSummary?.met)
     ? cvDecision.fitSummary.met
     : (Array.isArray(cvDecision.matchedSkills) ? cvDecision.matchedSkills : []);

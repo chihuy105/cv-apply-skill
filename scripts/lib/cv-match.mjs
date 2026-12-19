@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
+import { keywordText } from './ats.mjs';
 import { createDuplicateIndex } from './dedupe.mjs';
 import { readDescriptionText } from './descriptions.mjs';
 import { hasSearchRules, searchRuleIssue } from './firm-limits.mjs';
 import { withoutJobCopies } from './job-copy.mjs';
-import { canonicalTagKey, extractJobTags, isRoleTag, normalizeTag } from './job-tags.mjs';
+import { canonicalTagKey, extractJobTags, foldDiacritics, isRoleTag, normalizeTag } from './job-tags.mjs';
 import { readLocalCv } from './local-cv.mjs';
 import { normalizeCvUpdatedAt, readGeneratedPdf, readOwnPdf } from './pdf.mjs';
 import { MAX_EXPERIENCE_YEARS, isLocalCvId, seniorityFromYears } from './settings.mjs';
@@ -12,7 +13,7 @@ import { unconfirmedCountryReason } from './board-presets.mjs';
 
 export { normalizeTag };
 
-export const CV_MATCH_RULES_VERSION = 3;
+export const CV_MATCH_RULES_VERSION = 4;
 export const CV_MATCH_THRESHOLD_PERCENT = 60;
 export const CV_VARIANT_CONFIRM_THRESHOLD_PERCENT = 20;
 export const UNATTENDED_MATCH_PERCENT = 75;
@@ -575,6 +576,11 @@ function parseCandidates(rawCandidates) {
     if (!cvId) throw new UserError(`candidates[${idx}].cvId is required.`);
     const profileId = cleanOptionalId(item.profileId, `candidates[${idx}].profileId`, 100);
     const cvTitle = cleanOptionalId(item.cvTitle, `candidates[${idx}].cvTitle`, 200);
+    const targetCategory = cleanOptionalId(item.targetCategory, `candidates[${idx}].targetCategory`, 200);
+    const category = cleanOptionalId(item.category, `candidates[${idx}].category`, 200);
+    const keywords = item.keywords !== undefined && item.keywords !== null
+      ? parseStringList(item.keywords, `candidates[${idx}].keywords`)
+      : undefined;
     const cvRevision = cleanOptionalId(item.cvRevision, `candidates[${idx}].cvRevision`, 200);
     const cvUpdatedAt = cleanOptionalId(item.cvUpdatedAt, `candidates[${idx}].cvUpdatedAt`, 200);
     const updatedAt = cleanOptionalId(item.updatedAt, `candidates[${idx}].updatedAt`, 200);
@@ -598,6 +604,9 @@ function parseCandidates(rawCandidates) {
       cvId,
       profileId,
       cvTitle,
+      ...(targetCategory ? { targetCategory } : {}),
+      ...(category ? { category } : {}),
+      ...(keywords !== undefined ? { keywords } : {}),
       tags: item.tags,
       tagSource,
       cvRevision,
@@ -670,6 +679,194 @@ export function cvRevisionOf(home, candidate, profile, { includeAutoPdf = true, 
   return 'remote:unversioned';
 }
 
+const GENERIC_TITLE_WORDS = new Set([
+  'cv', 'resume', 'untitled', 'copy', 'draft', 'final', 'updated', 'main', 'default', 'primary', 'general',
+  'personal', 'profile', 'my', 'the', 'a', 'an', 'of', 'for', 'and', 'or', 'with', 'in', 'at', 'to', 'on',
+  'developer', 'dev', 'engineer', 'engineering', 'programmer', 'coder', 'specialist', 'architect',
+  'consultant', 'analyst', 'manager', 'lead', 'leader', 'head', 'director', 'principal', 'staff',
+  'senior', 'sr', 'mid', 'middle', 'junior', 'jr', 'entry', 'associate', 'intern', 'internship',
+  'fresher', 'trainee', 'software', 'application', 'applications', 'app', 'apps', 'system', 'systems',
+  'tech', 'technical', 'technology', 'it', 'product', 'platform', 'solutions', 'solution',
+  'remote', 'hybrid', 'onsite', 'full', 'time', 'part', 'contract', 'freelance',
+  'lap', 'trinh', 'vien', 'ky', 'su', 'chuyen', 'phat', 'trien', 'phan', 'mem', 'ung', 'dung',
+  'he', 'thong', 'cong', 'nghe', 'tin', 'truong', 'nhom', 'quan', 'ly',
+  'thuc', 'tap', 'sinh', 'moi', 'ra', 'cao', 'cap', 'toan', 'thoi', 'gian',
+]);
+
+const GENERIC_TITLE_PHRASES = new Set([
+  'nhan vien',
+  'chuyen vien',
+  'lap trinh vien',
+  'ky su',
+]);
+
+const CV_EDGE_NOISE = new Set([
+  'cv', 'resume', 'profile', 'copy', 'draft', 'final', 'updated',
+  'senior', 'sr', 'junior', 'jr', 'mid', 'middle', 'lead', 'leader',
+  'staff', 'principal', 'head', 'associate', 'entry',
+]);
+
+const ROLE_SUFFIX_WORDS = new Set([
+  'developer', 'engineer', 'programmer', 'coder', 'specialist', 'dev',
+]);
+
+const AMBIGUOUS_ALONE_CORES = new Set([
+  'data', 'system', 'systems', 'software', 'product', 'platform', 'cloud', 'web',
+  'application', 'app', 'network', 'support', 'operations', 'ops', 'business',
+  'project', 'program', 'quality', 'test', 'testing', 'site', 'staff',
+  'full', 'front', 'back', 'end', 'stack', 'tech', 'technical', 'it',
+]);
+
+const VIETNAMESE_TITLE_ROLE_ALIASES = [
+  ['di dong', 'mobile'],
+  ['kiem thu phan mem', 'qa'],
+  ['ky su kiem thu', 'qa'],
+  ['ky su du lieu', 'data engineering'],
+  ['khoa hoc du lieu', 'data science'],
+];
+
+function foldTitleText(text) {
+  const folded = foldDiacritics(text).replace(/([a-z0-9])\+(?=[a-z])/gi, '$1 ');
+  return keywordText(folded);
+}
+
+function cleanTitlePhrase(text) {
+  const tokens = foldTitleText(text).split(' ').filter(Boolean);
+  while (tokens.length > 0 && CV_EDGE_NOISE.has(tokens[0])) tokens.shift();
+  while (tokens.length > 0 && CV_EDGE_NOISE.has(tokens[tokens.length - 1])) tokens.pop();
+  return tokens.join(' ');
+}
+
+function isGenericTitlePhrase(phrase) {
+  if (!phrase) return true;
+  if (GENERIC_TITLE_PHRASES.has(phrase)) return true;
+  const tokens = phrase.split(' ').filter(Boolean);
+  return tokens.length === 0 || tokens.every((token) => GENERIC_TITLE_WORDS.has(token));
+}
+
+function stripRoleFromPhrase(phrase) {
+  const tokens = phrase.split(' ').filter(Boolean);
+  if (tokens.length >= 4 && tokens[0] === 'lap' && tokens[1] === 'trinh' && tokens[2] === 'vien') {
+    tokens.splice(0, 3);
+  } else if (tokens.length >= 3 && tokens[0] === 'ky' && tokens[1] === 'su') {
+    tokens.splice(0, 2);
+  }
+  while (tokens.length > 1 && ROLE_SUFFIX_WORDS.has(tokens[tokens.length - 1])) {
+    tokens.pop();
+  }
+  const core = tokens.join(' ');
+  if (!core || core.length < 2 || core === phrase) return null;
+  if (isGenericTitlePhrase(core) || AMBIGUOUS_ALONE_CORES.has(core)) return null;
+  return core;
+}
+
+function extractTitleTagInfo(text) {
+  const keys = new Set();
+  const displayByKey = new Map();
+  if (!trimmedNonEmpty(text)) return { keys, displayByKey };
+  const fromTitle = extractJobTags({ title: text, description: null }).fromTitle;
+  for (const tag of fromTitle) {
+    const key = canonicalTagKey(tag);
+    if (key && !keys.has(key)) {
+      keys.add(key);
+      displayByKey.set(key, tag);
+    }
+  }
+  const folded = ` ${foldTitleText(text)} `;
+  for (const [phrase, canonical] of VIETNAMESE_TITLE_ROLE_ALIASES) {
+    if (folded.includes(` ${phrase} `)) {
+      const key = canonicalTagKey(canonical);
+      if (key && !keys.has(key)) {
+        keys.add(key);
+        displayByKey.set(key, canonical);
+      }
+    }
+  }
+  return { keys, displayByKey };
+}
+
+function matchCandidateTitle(candidate, localProfile, jobTitle) {
+  const empty = { primaryTerms: [], tagTerms: [] };
+  const cleanJobTitle = trimmedNonEmpty(jobTitle);
+  if (!cleanJobTitle) return empty;
+  const foldedTitle = foldTitleText(cleanJobTitle);
+  const paddedTitle = ` ${foldedTitle} `;
+  const titleTags = extractTitleTagInfo(cleanJobTitle);
+
+  const primaryTerms = [];
+  const seenPrimary = new Set();
+  const addPrimary = (term) => {
+    const clean = trimmedNonEmpty(term);
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    if (seenPrimary.has(key)) return;
+    seenPrimary.add(key);
+    primaryTerms.push(clean);
+  };
+
+  const primarySources = [
+    ...(Array.isArray(localProfile?.search?.keywords) ? localProfile.search.keywords.map((value) => ({ value, allowCoreStrip: true })) : []),
+    ...(Array.isArray(candidate.keywords) ? candidate.keywords.map((value) => ({ value, allowCoreStrip: true })) : []),
+    { value: localProfile?.name, allowCoreStrip: false },
+    { value: candidate.targetCategory, allowCoreStrip: true },
+    { value: candidate.category, allowCoreStrip: true },
+    { value: candidate.cvTitle ?? localProfile?.cvTitle, allowCoreStrip: false },
+  ];
+
+  for (const { value, allowCoreStrip } of primarySources) {
+    const raw = trimmedNonEmpty(value);
+    if (!raw) continue;
+    const rawTags = extractTitleTagInfo(raw);
+    for (const key of rawTags.keys) {
+      if (titleTags.keys.has(key)) {
+        addPrimary(titleTags.displayByKey.get(key) ?? rawTags.displayByKey.get(key) ?? raw);
+      }
+    }
+    const phrase = cleanTitlePhrase(raw);
+    if (phrase && !isGenericTitlePhrase(phrase)) {
+      if (paddedTitle.includes(` ${phrase} `)) {
+        addPrimary(raw);
+      } else if (allowCoreStrip) {
+        const core = stripRoleFromPhrase(phrase);
+        if (core && paddedTitle.includes(` ${core} `)) {
+          addPrimary(raw);
+        }
+      }
+    }
+  }
+
+  const tagTerms = [];
+  const seenTag = new Set();
+  for (const rawTag of Array.isArray(candidate.tags) ? candidate.tags : []) {
+    const key = canonicalTagKey(rawTag);
+    if (!key || !titleTags.keys.has(key) || seenTag.has(key)) continue;
+    seenTag.add(key);
+    tagTerms.push(titleTags.displayByKey.get(key) ?? String(rawTag).trim());
+  }
+
+  return { primaryTerms, tagTerms };
+}
+
+function buildInputTitleSignals(candidates) {
+  if (!Array.isArray(candidates) || candidates.length === 0) return null;
+  const rows = candidates
+    .map((c) => ({
+      cvId: c.cvId,
+      profileId: c.profileId ?? null,
+      cvTitle: trimmedNonEmpty(c.cvTitle),
+      targetCategory: trimmedNonEmpty(c.targetCategory),
+      category: trimmedNonEmpty(c.category),
+      keywords: [...new Set((Array.isArray(c.keywords) ? c.keywords : []).map(foldTitleText).filter(Boolean))].sort(),
+    }))
+    .sort((a, b) => (
+      String(a.cvId).localeCompare(String(b.cvId))
+      || String(a.profileId ?? '').localeCompare(String(b.profileId ?? ''))
+      || String(a.cvTitle ?? '').localeCompare(String(b.cvTitle ?? ''))
+    ));
+  const hasAny = rows.some((row) => row.cvTitle !== null || row.targetCategory !== null || row.category !== null || row.keywords.length > 0);
+  return hasAny ? rows : null;
+}
+
 function profileCandidateSignatures(home, profilesDoc, { includeAutoPdf = true, absentAutoPdf = false } = {}) {
   const profiles = Array.isArray(profilesDoc?.profiles) ? profilesDoc.profiles : [];
   return [...profiles]
@@ -677,11 +874,29 @@ function profileCandidateSignatures(home, profilesDoc, { includeAutoPdf = true, 
     .map((profile) => ({
       id: profile.id,
       cvId: profile.cvId,
+      name: trimmedNonEmpty(profile.name),
+      cvTitle: trimmedNonEmpty(profile.cvTitle),
+      keywords: [...new Set((profile.search?.keywords ?? []).map(foldTitleText).filter(Boolean))].sort(),
       tags: canonicalTagKeys(profileTags(profile)),
       tagSource: profileTagSource(profile),
       cvRevision: cvRevisionOf(home, null, profile, { includeAutoPdf, absentAutoPdf }),
       yearsOfExperience: profile.yearsOfExperience ?? null,
     }));
+}
+
+function legacyV3ProfilesMatchFingerprint(home, profilesDoc, { includeAutoPdf = false } = {}) {
+  const profiles = Array.isArray(profilesDoc?.profiles) ? profilesDoc.profiles : [];
+  const v3Profiles = [...profiles]
+    .sort((a, b) => String(a?.id ?? '').localeCompare(String(b?.id ?? '')) || String(a?.cvId ?? '').localeCompare(String(b?.cvId ?? '')))
+    .map((profile) => ({
+      id: profile.id,
+      cvId: profile.cvId,
+      tags: canonicalTagKeys(profileTags(profile)),
+      tagSource: profileTagSource(profile),
+      cvRevision: cvRevisionOf(home, null, profile, { includeAutoPdf, absentAutoPdf: false }),
+      yearsOfExperience: profile.yearsOfExperience ?? null,
+    }));
+  return sha256Text(JSON.stringify({ rulesVersion: 3, profiles: v3Profiles }));
 }
 
 export function profilesFingerprint(home, profilesDoc, options = {}) {
@@ -740,6 +955,7 @@ export function cvDecisionFingerprint({
   inputUnverifiedRequirements = null,
   candidateSource = 'profiles',
   candidates = [],
+  inputTitleSignals = null,
   localProfiles = [],
   profileIds = [],
   countryRule = null,
@@ -765,6 +981,7 @@ export function cvDecisionFingerprint({
     candidateSource,
     profileIds: [...new Set((profileIds ?? []).filter((id) => typeof id === 'string' && id.trim()).map((id) => id.trim()))].sort(),
     candidates: normalizedCandidates,
+    ...(inputTitleSignals !== null ? { inputTitleSignals } : {}),
     localProfiles,
     ...(countryRule !== null ? { countryRule } : {}),
   }));
@@ -776,6 +993,8 @@ function loadProfileCandidates(profilesDoc) {
     cvId: profile.cvId,
     profileId: profile.id,
     cvTitle: profile.cvTitle ?? null,
+    profileName: profile.name ?? null,
+    keywords: Array.isArray(profile.search?.keywords) ? [...profile.search.keywords] : [],
     tags: profileTags(profile),
     tagSource: profileTagSource(profile),
     cvRevision: null,
@@ -803,6 +1022,8 @@ function jobAffinity(candidate, job) {
 }
 
 function compareEvaluated(a, b, job) {
+  const titleDiff = (b._titlePriority ?? 0) - (a._titlePriority ?? 0);
+  if (titleDiff !== 0) return titleDiff;
   const shareDiff = b.matchedCount * a.jobTagCount - a.matchedCount * b.jobTagCount;
   if (shareDiff !== 0) return shareDiff;
   const reviewDiff = (a.needsReview ? 1 : 0) - (b.needsReview ? 1 : 0);
@@ -979,6 +1200,8 @@ function evaluateDecision(home, input, job, { profilesDoc = null } = {}) {
   const countryRuleReason = countryRuleUnconfirmed ? unconfirmedCountryReason(job) : null;
 
   const candidateSignatures = candidates.map((candidate) => candidateSignature(home, candidate, rawProfiles));
+  const inputTitleSignals = candidateSource === 'input' ? buildInputTitleSignals(candidates) : null;
+  const effectiveJobTitle = job?.title ?? trimmedNonEmpty(input.jobTitle) ?? null;
   const fingerprint = cvDecisionFingerprint({
     jobTitle: job?.title ?? null,
     descriptionSha256: job?.descriptionSha256 ?? null,
@@ -990,12 +1213,18 @@ function evaluateDecision(home, input, job, { profilesDoc = null } = {}) {
     inputUnverifiedRequirements: jobTagSource === 'input' ? unverifiedRequirements : null,
     candidateSource,
     candidates: candidateSignatures,
+    inputTitleSignals,
     localProfiles,
     profileIds: sortedProfileIds(job),
     countryRule,
   });
 
+  const multiCandidate = candidates.length >= 2;
   const evaluated = candidates.map((candidate, index) => {
+    const localProfile = findLocalProfileForCandidate(rawProfiles, candidate);
+    const titleMatch = multiCandidate
+      ? matchCandidateTitle(candidate, localProfile, effectiveJobTitle)
+      : { primaryTerms: [], tagTerms: [] };
     const score = matchCvTags({
       cvTags: candidate.tags,
       jobTags,
@@ -1015,14 +1244,37 @@ function evaluateDecision(home, input, job, { profilesDoc = null } = {}) {
       profileId: candidate.profileId,
       cvTitle: candidate.cvTitle,
       _signature: candidateSignatures[index],
+      _titleMatch: titleMatch,
+      _titlePriority: 0,
+      _profileName: candidate.profileName ?? localProfile?.name ?? null,
       ...score,
     };
   });
 
+  let activeTier = 'none';
+  let activeMatches = [];
+  if (multiCandidate && effectiveJobTitle) {
+    const primaryMatched = evaluated.filter((c) => c._titleMatch.primaryTerms.length > 0);
+    if (primaryMatched.length > 0) {
+      activeTier = 'primary';
+      activeMatches = primaryMatched;
+    } else {
+      const tagMatched = evaluated.filter((c) => c._titleMatch.tagTerms.length > 0);
+      if (tagMatched.length > 0) {
+        activeTier = 'tags';
+        activeMatches = tagMatched;
+      }
+    }
+    const distinctActiveCvs = new Set(activeMatches.map((c) => c.cvId));
+    if (distinctActiveCvs.size === 1) {
+      for (const item of activeMatches) item._titlePriority = 1;
+    }
+  }
+
   const rankedWithSig = [...evaluated].sort((a, b) => compareEvaluated(a, b, job));
   const bestWithSig = rankedWithSig[0] ?? null;
   const chosenCandidate = bestWithSig ? bestWithSig._signature : null;
-  const ranked = rankedWithSig.map(({ _signature, ...rest }) => rest);
+  const ranked = rankedWithSig.map(({ _signature, _titlePriority, _titleMatch, _profileName, ...rest }) => rest);
   const best = ranked[0] ?? null;
 
   let unverifiedExternalCandidate = false;
@@ -1038,6 +1290,114 @@ function evaluateDecision(home, input, job, { profilesDoc = null } = {}) {
       || isBrokenLocalRevision(localMatch.cvRevision)
     ) {
       unverifiedExternalCandidate = true;
+    }
+  }
+
+  let choiceBasis = null;
+  let choiceReason = null;
+  let choiceUnclear = null;
+  let evaluatedCandidates = null;
+  let finalNeedsReview = best ? (best.needsReview || countryRuleUnconfirmed) : countryRuleUnconfirmed;
+  const finalReviewReasons = best
+    ? [...best.reviewReasons]
+    : (countryRuleUnconfirmed ? [countryRuleReason] : []);
+
+  if (multiCandidate && bestWithSig) {
+    const candidateLabel = (item) => item.cvTitle ?? item._profileName ?? item.profileId ?? item.cvId;
+    const uniqueLabels = (items) => {
+      const labels = [];
+      const seen = new Set();
+      for (const item of items) {
+        const label = candidateLabel(item);
+        if (label && !seen.has(label)) {
+          seen.add(label);
+          labels.push(label);
+        }
+      }
+      return labels.join(', ');
+    };
+    const distinctActiveCvCount = new Set(activeMatches.map((c) => c.cvId)).size;
+    const fittingCandidates = rankedWithSig.filter((c) => c.matches);
+    const distinctFittingCvCount = new Set(fittingCandidates.map((c) => c.cvId)).size;
+    const clearTitleWinner = distinctActiveCvCount === 1 && activeMatches.length >= 1;
+    const bestMatches = jobEntries.length > 0 && bestWithSig.matches;
+
+    choiceBasis = clearTitleWinner ? 'title' : 'skills';
+    choiceUnclear = Boolean(
+      bestMatches
+      && (distinctActiveCvCount >= 2 || (activeMatches.length === 0 && distinctFittingCvCount >= 2)),
+    );
+
+    if (choiceUnclear) {
+      finalNeedsReview = true;
+      const unclearMsg = distinctActiveCvCount >= 2
+        ? `Job title matches more than one CV (${uniqueLabels(activeMatches)}); confirm which CV to use.`
+        : `Job title did not point to one CV and more than one CV fits (${uniqueLabels(fittingCandidates)}); confirm which CV to use.`;
+      if (!finalReviewReasons.includes(unclearMsg)) {
+        finalReviewReasons.push(unclearMsg);
+      }
+    }
+
+    const runnerUp = rankedWithSig.find((c) => c.cvId !== bestWithSig.cvId) ?? rankedWithSig[1] ?? null;
+    if (clearTitleWinner) {
+      const terms = activeTier === 'primary' ? bestWithSig._titleMatch.primaryTerms : bestWithSig._titleMatch.tagTerms;
+      const matchedTermsText = [...new Set(terms)].join(', ');
+      if (bestMatches) {
+        choiceReason = `Chose "${candidateLabel(bestWithSig)}" because the job title names ${matchedTermsText}, which matches this CV's focus (${bestWithSig.overlapPercent}% skill match).`;
+      } else {
+        choiceReason = `The job title names ${matchedTermsText}, which matches "${candidateLabel(bestWithSig)}", but it only matched ${bestWithSig.overlapPercent}% of the job's skills (below ${CV_MATCH_THRESHOLD_PERCENT}%), so another CV was not used in its place.`;
+      }
+    } else if (distinctActiveCvCount >= 2) {
+      const activeNames = uniqueLabels(activeMatches);
+      if (bestMatches) {
+        choiceReason = runnerUp && runnerUp.overlapPercent === bestWithSig.overlapPercent
+          ? `The job title fits more than one CV (${activeNames}); picked "${candidateLabel(bestWithSig)}" on a tie at ${bestWithSig.overlapPercent}% skill match. Confirm which CV to use.`
+          : `The job title fits more than one CV (${activeNames}); picked "${candidateLabel(bestWithSig)}" because it matched more skills (${bestWithSig.overlapPercent}% vs ${runnerUp ? runnerUp.overlapPercent : 0}%). Confirm which CV to use.`;
+      } else {
+        choiceReason = `The job title fits more than one CV (${activeNames}), and none reached ${CV_MATCH_THRESHOLD_PERCENT}% skill match (best: "${candidateLabel(bestWithSig)}" at ${bestWithSig.overlapPercent}%).`;
+      }
+    } else if (bestMatches && distinctFittingCvCount === 1) {
+      choiceReason = `Chose "${candidateLabel(bestWithSig)}" because the job title did not name one CV and it was the only CV that reached ${CV_MATCH_THRESHOLD_PERCENT}% skill match (${bestWithSig.overlapPercent}%).`;
+    } else if (bestMatches && distinctFittingCvCount >= 2) {
+      const fittingNames = uniqueLabels(fittingCandidates);
+      choiceReason = runnerUp && runnerUp.overlapPercent === bestWithSig.overlapPercent
+        ? `The job title did not point to one CV and more than one CV fits (${fittingNames}); picked "${candidateLabel(bestWithSig)}" on a tie at ${bestWithSig.overlapPercent}% skill match. Confirm which CV to use.`
+        : `The job title did not point to one CV and more than one CV fits (${fittingNames}); picked "${candidateLabel(bestWithSig)}" because it matched more skills (${bestWithSig.overlapPercent}% vs ${runnerUp ? runnerUp.overlapPercent : 0}%). Confirm which CV to use.`;
+    } else {
+      choiceReason = `No CV reached ${CV_MATCH_THRESHOLD_PERCENT}% skill match (best: "${candidateLabel(bestWithSig)}" at ${bestWithSig.overlapPercent}%).`;
+    }
+
+    if (candidateSource === 'input') {
+      const sigByCvAndProfile = new Map();
+      candidates.forEach((candidate, idx) => {
+        const key = `${candidate.cvId}::${candidate.profileId ?? ''}`;
+        if (!sigByCvAndProfile.has(key)) {
+          sigByCvAndProfile.set(key, { candidate, sig: candidateSignatures[idx] });
+        }
+      });
+      evaluatedCandidates = rankedWithSig.map((item) => {
+        const key = `${item.cvId}::${item.profileId ?? ''}`;
+        const entry = sigByCvAndProfile.get(key);
+        const c = entry?.candidate;
+        const sig = entry?.sig ?? item._signature;
+        return {
+          cvId: item.cvId,
+          profileId: item.profileId ?? null,
+          cvTitle: item.cvTitle ?? null,
+          ...(c?.targetCategory ? { targetCategory: c.targetCategory } : {}),
+          ...(c?.category ? { category: c.category } : {}),
+          ...(Array.isArray(c?.keywords) && c.keywords.length > 0 ? { keywords: [...c.keywords] } : {}),
+          tags: Array.isArray(c?.tags) ? [...c.tags] : [],
+          tagSource: c?.tagSource ?? 'cv-tags',
+          cvRevision: sig.cvRevision,
+          ...(c?.cvRevision ? { inputCvRevision: c.cvRevision } : {}),
+          cvUpdatedAt: c?.cvUpdatedAt ?? null,
+          updatedAt: c?.updatedAt ?? null,
+          yearsOfExperience: c?.hasExplicitYears ? (c.yearsOfExperience ?? null) : null,
+          hasExplicitYears: Boolean(c?.hasExplicitYears),
+          ...(c?.cvExcerpts !== undefined ? { cvExcerpts: c.cvExcerpts } : {}),
+        };
+      });
     }
   }
 
@@ -1057,9 +1417,13 @@ function evaluateDecision(home, input, job, { profilesDoc = null } = {}) {
     missingMustHaves: best ? best.missingMustHaves : [],
     genericOnly: best ? best.genericOnly : false,
     keywordOnlySkills: best ? best.keywordOnlySkills : false,
-    needsReview: best ? (best.needsReview || countryRuleUnconfirmed) : countryRuleUnconfirmed,
-    reviewReasons: best ? best.reviewReasons : (countryRuleUnconfirmed ? [countryRuleReason] : []),
+    needsReview: finalNeedsReview,
+    reviewReasons: finalReviewReasons,
     ...(countryRuleUnconfirmed ? { countryRuleUnconfirmed: true } : {}),
+    ...(choiceBasis !== null ? { choiceBasis } : {}),
+    ...(choiceReason !== null ? { choiceReason } : {}),
+    ...(choiceUnclear !== null ? { choiceUnclear } : {}),
+    ...(evaluatedCandidates !== null ? { evaluatedCandidates } : {}),
     fitSummary: best ? best.fitSummary : null,
   };
 
@@ -1119,9 +1483,13 @@ function cvDecisionRecord(result, job, now) {
     genericOnly: best ? best.genericOnly : false,
     keywordOnlySkills: best ? best.keywordOnlySkills : false,
     unverifiedExternalCandidate: Boolean(result.unverifiedExternalCandidate),
-    needsReview: best ? best.needsReview : Boolean(result.needsReview),
-    reviewReasons: best ? best.reviewReasons : (Array.isArray(result.reviewReasons) ? result.reviewReasons : []),
+    needsReview: Boolean(result.needsReview),
+    reviewReasons: Array.isArray(result.reviewReasons) ? result.reviewReasons : [],
     ...(result.countryRuleUnconfirmed === true || job?.countryRule === 'unconfirmed' ? { countryRuleUnconfirmed: true } : {}),
+    ...(result.choiceBasis ? { choiceBasis: result.choiceBasis } : {}),
+    ...(result.choiceReason ? { choiceReason: result.choiceReason } : {}),
+    ...(typeof result.choiceUnclear === 'boolean' ? { choiceUnclear: result.choiceUnclear } : {}),
+    ...(Array.isArray(result.evaluatedCandidates) ? { evaluatedCandidates: result.evaluatedCandidates } : {}),
     fitSummary: best ? (best.fitSummary ?? null) : null,
     candidateSource: result.candidateSource ?? 'profiles',
     chosenCandidate: result.chosenCandidate ?? null,
@@ -1176,6 +1544,11 @@ export function buildCvDecisionRecord(home, profilesDoc, job, overrides = {}, no
     : (Array.isArray(overrides.candidates)
       ? overrides.candidates.map((c) => candidateSignature(home, c, rawProfiles))
       : (chosenCandidate ? [chosenCandidate] : []));
+  const inputTitleSignals = candidateSource === 'input' && Array.isArray(overrides.candidates)
+    ? buildInputTitleSignals(overrides.candidates)
+    : (candidateSource === 'input' && Array.isArray(overrides.evaluatedCandidates)
+      ? buildInputTitleSignals(overrides.evaluatedCandidates)
+      : null);
   const countryRule = overrides.countryRule !== undefined ? overrides.countryRule : (job?.countryRule ?? null);
   const countryRuleUnconfirmed = overrides.countryRuleUnconfirmed !== undefined ? Boolean(overrides.countryRuleUnconfirmed) : countryRule === 'unconfirmed';
   const fingerprint = cvDecisionFingerprint({
@@ -1189,6 +1562,7 @@ export function buildCvDecisionRecord(home, profilesDoc, job, overrides = {}, no
     inputUnverifiedRequirements: jobTagSource === 'input' ? unverifiedRequirements : null,
     candidateSource,
     candidates,
+    inputTitleSignals,
     localProfiles,
     profileIds: sortedProfileIds(job),
     countryRule,
@@ -1246,6 +1620,10 @@ export function buildCvDecisionRecord(home, profilesDoc, job, overrides = {}, no
     needsReview,
     reviewReasons,
     ...(countryRuleUnconfirmed ? { countryRuleUnconfirmed: true } : {}),
+    ...(overrides.choiceBasis ? { choiceBasis: overrides.choiceBasis } : {}),
+    ...(overrides.choiceReason ? { choiceReason: overrides.choiceReason } : {}),
+    ...(typeof overrides.choiceUnclear === 'boolean' ? { choiceUnclear: overrides.choiceUnclear } : {}),
+    ...(Array.isArray(overrides.evaluatedCandidates) ? { evaluatedCandidates: overrides.evaluatedCandidates } : {}),
     fitSummary,
     candidateSource,
     chosenCandidate,
@@ -1304,28 +1682,34 @@ export function decideCvForJob(home, input, { jobId: positionalJobId = null, now
 const VARIANT_ACTIONS = new Set(['needs-variant', 'needs-variant-confirm']);
 const HEX64_RE = /^[0-9a-f]{64}$/;
 
-export function currentCvDecision(job, { home = null, profilesDoc = null } = {}) {
-  const decision = job?.cvDecision;
-  if (!decision || typeof decision !== 'object' || Array.isArray(decision)) return null;
-  if (decision.rulesVersion !== CV_MATCH_RULES_VERSION) return null;
-  if (typeof decision.fingerprint !== 'string' || !HEX64_RE.test(decision.fingerprint)) return null;
-  if (typeof decision.profilesFingerprint !== 'string' || !HEX64_RE.test(decision.profilesFingerprint)) return null;
-  if (decision.candidateSource !== 'profiles' && decision.candidateSource !== 'input') return null;
-  if (decision.jobTitle !== (job.title ?? null) || decision.descriptionSha256 !== (job.descriptionSha256 ?? null)) return null;
-  if ((job.countryRule === 'unconfirmed') !== (decision.countryRuleUnconfirmed === true)) return null;
+function hasStructuralDecisionFields(job, decision, expectedRulesVersion = CV_MATCH_RULES_VERSION) {
+  if (!decision || typeof decision !== 'object' || Array.isArray(decision)) return false;
+  if (decision.rulesVersion !== expectedRulesVersion) return false;
+  if (typeof decision.fingerprint !== 'string' || !HEX64_RE.test(decision.fingerprint)) return false;
+  if (typeof decision.profilesFingerprint !== 'string' || !HEX64_RE.test(decision.profilesFingerprint)) return false;
+  if (decision.candidateSource !== 'profiles' && decision.candidateSource !== 'input') return false;
+  if (decision.jobTitle !== (job.title ?? null) || decision.descriptionSha256 !== (job.descriptionSha256 ?? null)) return false;
+  if ((job.countryRule === 'unconfirmed') !== (decision.countryRuleUnconfirmed === true)) return false;
 
   const currentProfileIds = sortedProfileIds(job);
   const savedProfileIds = Array.isArray(decision.profileIds)
     ? [...new Set(decision.profileIds.filter((id) => typeof id === 'string' && id.trim()).map((id) => id.trim()))].sort()
     : [];
-  if (JSON.stringify(currentProfileIds) !== JSON.stringify(savedProfileIds)) return null;
+  if (JSON.stringify(currentProfileIds) !== JSON.stringify(savedProfileIds)) return false;
 
   const currentSelected = job.selectedProfileId ?? null;
   const savedSelected = decision.selectedProfileId ?? null;
   if (currentSelected !== savedSelected && !(decision.action === 'use' && currentSelected !== null && currentSelected === decision.profileId)) {
-    return null;
+    return false;
   }
+  return true;
+}
 
+export function currentCvDecision(job, { home = null, profilesDoc = null } = {}) {
+  const decision = job?.cvDecision;
+  if (!hasStructuralDecisionFields(job, decision, CV_MATCH_RULES_VERSION)) return null;
+
+  const currentProfileIds = sortedProfileIds(job);
   if (profilesDoc !== null || home !== null) {
     const doc = profilesDoc ?? readDocument(home, 'profiles');
     if (decision.profilesFingerprint !== profilesFingerprint(home, doc)) return null;
@@ -1372,6 +1756,7 @@ export function resolveCvDecision(home, profilesDoc, job, { now = new Date().toI
   }
 
   const resolvedProfilesDoc = profilesDoc ?? (home ? readDocument(home, 'profiles') : { profiles: [] });
+  const rawProfiles = Array.isArray(resolvedProfilesDoc?.profiles) ? resolvedProfilesDoc.profiles : [];
   let result;
   if (!jobChanged && stale.jobTagSource === 'input' && Array.isArray(stale.jobTags)) {
     result = evaluateDecision(
@@ -1402,6 +1787,75 @@ export function resolveCvDecision(home, profilesDoc, job, { now = new Date().toI
         stale.profilesFingerprint === profilesFingerprint(home, resolvedProfilesDoc, { absentAutoPdf: stale.cvId })
         || stale.profilesFingerprint === profilesFingerprint(home, resolvedProfilesDoc, { absentAutoPdf: true })
       );
+
+  const canKeepManual = !jobChanged
+    && Boolean(currentCvDecision(job))
+    && stale.action === 'use'
+    && stale.choiceBasis === 'manual'
+    && (job.selectedProfileId ?? null) === stale.profileId
+    && matchesProfiles
+    && isGeneratedPdfNotNewer(home, stale.cvId, stale.decidedAt);
+
+  if (canKeepManual) {
+    return {
+      decision: {
+        ...stale,
+        ...(stale.candidateSource === 'profiles' ? { fingerprint: result.fingerprint } : {}),
+        profilesFingerprint: result.profilesFingerprint,
+        profilesMatchFingerprint: result.profilesMatchFingerprint,
+      },
+      fresh: true,
+      recomputed: true,
+      staleReason: 'pdf-changed',
+    };
+  }
+
+  const matchesV3Profiles = stale.rulesVersion === 3 && (
+    typeof stale.profilesMatchFingerprint === 'string'
+      ? stale.profilesMatchFingerprint === legacyV3ProfilesMatchFingerprint(home, resolvedProfilesDoc)
+      : stale.profilesFingerprint === legacyV3ProfilesMatchFingerprint(home, resolvedProfilesDoc, { includeAutoPdf: true })
+  );
+
+  const canKeepV3SingleExternal = !jobChanged
+    && hasStructuralDecisionFields(job, stale, 3)
+    && rawProfiles.length <= 1
+    && stale.candidateSource === 'input'
+    && stale.action === 'use'
+    && matchesV3Profiles
+    && isGeneratedPdfNotNewer(home, stale.cvId, stale.decidedAt);
+
+  if (canKeepV3SingleExternal) {
+    const upgradedFingerprint = stale.chosenCandidate
+      ? cvDecisionFingerprint({
+          jobTitle: job?.title ?? null,
+          descriptionSha256: job?.descriptionSha256 ?? null,
+          jobTagSource: stale.jobTagSource ?? null,
+          inputJobTags: stale.jobTagSource === 'input' ? (stale.jobTags ?? []) : null,
+          inputMustHaveTags: stale.jobTagSource === 'input' ? (stale.mustHaveTags ?? []) : null,
+          inputMustHaveGroups: stale.jobTagSource === 'input' ? (stale.mustHaveGroups ?? []) : null,
+          inputRequirements: stale.jobTagSource === 'input' ? (stale.requirements ?? []) : null,
+          inputUnverifiedRequirements: stale.jobTagSource === 'input' ? (stale.unverifiedRequirements ?? []) : null,
+          candidateSource: 'input',
+          candidates: [stale.chosenCandidate],
+          inputTitleSignals: null,
+          localProfiles: profileCandidateSignatures(home, resolvedProfilesDoc),
+          profileIds: sortedProfileIds(job),
+          countryRule: job?.countryRule ?? null,
+        })
+      : stale.fingerprint;
+    return {
+      decision: {
+        ...stale,
+        rulesVersion: CV_MATCH_RULES_VERSION,
+        fingerprint: upgradedFingerprint,
+        profilesFingerprint: result.profilesFingerprint,
+        profilesMatchFingerprint: result.profilesMatchFingerprint,
+      },
+      fresh: true,
+      recomputed: true,
+      staleReason: 'stale',
+    };
+  }
 
   const canKeepSaved = !jobChanged
     && Boolean(currentCvDecision(job))
@@ -1468,6 +1922,9 @@ function variantReason(job, profile, decision) {
   if (profile.basedOnCvId) {
     return `Tailored CV profile ${profile.id} does not reach ${CV_MATCH_THRESHOLD_PERCENT}% on the saved job tags of ${job.id}; run cv decide ${job.id} again with list_cvs candidates, or save the copy's tags with profile upsert and run job select ${job.id} --profile ${profile.id} again.`;
   }
+  if (decision.choiceBasis === 'title' && typeof decision.choiceReason === 'string' && decision.choiceReason) {
+    return `${decision.choiceReason} Make a tailored copy for it and select the job with the copy's profile, or apply by hand and record it with apply record.`;
+  }
   const best = typeof decision.overlapPercent === 'number' ? `, best ${decision.overlapPercent}%` : '';
   return `No CV matched ${job.id} at ${CV_MATCH_THRESHOLD_PERCENT}% or more (saved decision ${decision.action}${best}); make a tailored copy for it and select the job with the copy's profile, or apply by hand and record it with apply record.`;
 }
@@ -1512,6 +1969,208 @@ export function unattendedMatchIssue(decision, thresholdPercent = UNATTENDED_MAT
   return null;
 }
 
+export function buildManualCvChoice(job, profile, { home = null, profilesDoc = null, decision = null, now = new Date().toISOString() } = {}) {
+  if (!profile || typeof profile.cvId !== 'string' || !profile.cvId) return null;
+  const resolvedProfilesDoc = profilesDoc ?? (home ? readDocument(home, 'profiles') : { profiles: [profile] });
+  const base = decision ?? currentCvDecision(job, { home, profilesDoc: resolvedProfilesDoc });
+  if (!base || base.action !== 'use' || base.cvId === profile.cvId) return null;
+  if (profile.basedOnCvId && !tailoredCopyReviewed(profile)) return null;
+  if (!Array.isArray(base.jobTags) || base.jobTags.length === 0) return null;
+
+  const rawProfiles = Array.isArray(resolvedProfilesDoc?.profiles) ? resolvedProfilesDoc.profiles : [];
+  let cvTags;
+  let tagSource;
+  let yearsOfExperience;
+  let cvExcerpts;
+  let alt = null;
+  if (base.candidateSource === 'input') {
+    if (!Array.isArray(base.evaluatedCandidates)) return null;
+    alt = (profile.id
+      ? base.evaluatedCandidates.find((c) => c && c.profileId === profile.id && c.cvId === profile.cvId)
+      : null)
+      ?? base.evaluatedCandidates.find((c) => c && c.cvId === profile.cvId)
+      ?? null;
+    if (!alt) return null;
+    const altInput = { ...alt, cvRevision: alt.inputCvRevision ?? null };
+    const currentRev = cvRevisionOf(home, altInput, profile);
+    if (alt.cvRevision && alt.cvRevision !== 'remote:unversioned' && currentRev !== alt.cvRevision) {
+      return null;
+    }
+    cvTags = Array.isArray(alt.tags) ? alt.tags : [];
+    tagSource = alt.tagSource === 'search-keywords' ? 'search-keywords' : 'cv-tags';
+    yearsOfExperience = alt.hasExplicitYears ? (alt.yearsOfExperience ?? null) : (profile.yearsOfExperience ?? null);
+    cvExcerpts = alt.cvExcerpts;
+  } else {
+    cvTags = profileTags(profile);
+    tagSource = profileTagSource(profile);
+    yearsOfExperience = profile.yearsOfExperience ?? null;
+    if (!Array.isArray(cvTags) || cvTags.length === 0) return null;
+  }
+
+  const mustHaveTags = Array.isArray(base.mustHaveTags) ? base.mustHaveTags : [];
+  const mustHaveGroups = Array.isArray(base.mustHaveGroups) ? base.mustHaveGroups : [];
+  const unverifiedRequirements = Array.isArray(base.unverifiedRequirements) ? base.unverifiedRequirements : [];
+  const countryRule = job?.countryRule ?? null;
+  const countryRuleUnconfirmed = countryRule === 'unconfirmed';
+  const countryRuleReason = countryRuleUnconfirmed ? unconfirmedCountryReason(job) : null;
+  const jobTagSource = base.jobTagSource ?? 'input';
+  let requirements = Array.isArray(base.requirements) && base.requirements.length > 0
+    ? parseRequirements(base.requirements)
+    : [];
+  let tagEvidence;
+  if (jobTagSource !== 'input' && home) {
+    const extracted = extractJobTags({ title: job?.title ?? '', description: readDescriptionText(home, job) });
+    if (requirements.length === 0 && Array.isArray(extracted.requirements) && extracted.requirements.length > 0) {
+      requirements = extracted.requirements;
+    }
+    tagEvidence = extracted.tagEvidence;
+  }
+
+  const parsedYears = parseOptionalYears(yearsOfExperience, 'yearsOfExperience');
+  const score = matchCvTags({
+    cvTags,
+    jobTags: base.jobTags,
+    mustHaveTags,
+    mustHaveGroups,
+    unverifiedRequirements,
+    ...(requirements.length > 0 ? { requirements } : {}),
+    ...(tagEvidence ? { tagEvidence } : {}),
+    ...(cvExcerpts !== undefined ? { cvExcerpts } : {}),
+    yearsOfExperience: parsedYears,
+    tagSource,
+    countryRuleUnconfirmed,
+    countryRuleReason,
+  });
+  if (!score.matches) return null;
+
+  const localProfiles = profileCandidateSignatures(home, resolvedProfilesDoc);
+  const pFingerprint = profilesFingerprint(home, resolvedProfilesDoc);
+  const pMatchFingerprint = profilesMatchFingerprint(home, resolvedProfilesDoc);
+  const chosenCandidate = candidateSignature(
+    home,
+    alt
+      ? {
+          cvId: profile.cvId,
+          profileId: profile.id,
+          tags: cvTags,
+          tagSource,
+          cvRevision: alt.inputCvRevision ?? null,
+          cvUpdatedAt: alt.cvUpdatedAt ?? profile.cvUpdatedAt ?? null,
+          updatedAt: alt.updatedAt ?? null,
+          yearsOfExperience: parsedYears,
+          hasExplicitYears: true,
+        }
+      : {
+          cvId: profile.cvId,
+          profileId: profile.id,
+          tags: cvTags,
+          tagSource,
+          cvUpdatedAt: profile.cvUpdatedAt ?? null,
+          yearsOfExperience: parsedYears,
+          hasExplicitYears: true,
+        },
+    rawProfiles,
+  );
+
+  let unverifiedExternalCandidate = false;
+  if (base.candidateSource === 'input') {
+    const localMatch = (profile.id ? localProfiles.find((p) => p.id === profile.id && p.cvId === profile.cvId) : null)
+      ?? localProfiles.find((p) => p.cvId === profile.cvId)
+      ?? null;
+    if (
+      !localMatch
+      || JSON.stringify(localMatch.tags) !== JSON.stringify(chosenCandidate.tags)
+      || localMatch.cvRevision !== chosenCandidate.cvRevision
+      || localMatch.yearsOfExperience !== chosenCandidate.yearsOfExperience
+      || isBrokenLocalRevision(localMatch.cvRevision)
+    ) {
+      unverifiedExternalCandidate = true;
+    }
+  }
+
+  const fingerprint = base.candidateSource === 'input'
+    ? cvDecisionFingerprint({
+        jobTitle: job?.title ?? null,
+        descriptionSha256: job?.descriptionSha256 ?? null,
+        jobTagSource,
+        inputJobTags: jobTagSource === 'input' ? base.jobTags : null,
+        inputMustHaveTags: jobTagSource === 'input' ? mustHaveTags : null,
+        inputMustHaveGroups: jobTagSource === 'input' ? mustHaveGroups : null,
+        inputRequirements: jobTagSource === 'input' ? requirements : null,
+        inputUnverifiedRequirements: jobTagSource === 'input' ? unverifiedRequirements : null,
+        candidateSource: 'input',
+        candidates: base.evaluatedCandidates.map((c) => candidateSignature(home, { ...c, cvRevision: c.inputCvRevision ?? null }, rawProfiles)),
+        inputTitleSignals: buildInputTitleSignals(base.evaluatedCandidates),
+        localProfiles,
+        profileIds: sortedProfileIds(job),
+        countryRule,
+      })
+    : cvDecisionFingerprint({
+        jobTitle: job?.title ?? null,
+        descriptionSha256: job?.descriptionSha256 ?? null,
+        jobTagSource,
+        inputJobTags: jobTagSource === 'input' ? base.jobTags : null,
+        inputMustHaveTags: jobTagSource === 'input' ? mustHaveTags : null,
+        inputMustHaveGroups: jobTagSource === 'input' ? mustHaveGroups : null,
+        inputRequirements: jobTagSource === 'input' ? requirements : null,
+        inputUnverifiedRequirements: jobTagSource === 'input' ? unverifiedRequirements : null,
+        candidateSource: 'profiles',
+        candidates: localProfiles,
+        localProfiles,
+        profileIds: sortedProfileIds(job),
+        countryRule,
+      });
+
+  const prevEval = Array.isArray(base.evaluatedCandidates)
+    ? (base.evaluatedCandidates.find((c) => c && c.cvId === base.cvId && (!base.profileId || c.profileId === base.profileId))
+      ?? base.evaluatedCandidates.find((c) => c && c.cvId === base.cvId))
+    : null;
+  const prevProfile = (base.profileId ? rawProfiles.find((p) => p && p.id === base.profileId) : null)
+    ?? (base.cvId ? rawProfiles.find((p) => p && p.cvId === base.cvId) : null)
+    ?? null;
+  const chosenLabel = trimmedNonEmpty(profile.cvTitle) ?? trimmedNonEmpty(profile.name) ?? profile.id ?? profile.cvId;
+  const prevLabel = trimmedNonEmpty(prevEval?.cvTitle)
+    ?? trimmedNonEmpty(prevProfile?.cvTitle)
+    ?? trimmedNonEmpty(prevProfile?.name)
+    ?? base.profileId
+    ?? base.cvId;
+
+  const manualReason = `Selected "${chosenLabel}" by hand instead of the automatic pick "${prevLabel}".`;
+  const reviewReasons = [...score.reviewReasons];
+  if (!reviewReasons.includes(manualReason)) reviewReasons.push(manualReason);
+  const choiceReason = `Chosen by you: using "${chosenLabel}" (${score.overlapPercent}% skill match) instead of the automatic pick "${prevLabel}".`;
+
+  return cvDecisionRecord(
+    {
+      action: 'use',
+      cvId: profile.cvId,
+      profileId: profile.id,
+      jobTags: base.jobTags,
+      jobTagSource,
+      mustHaveTags,
+      mustHaveGroups,
+      unverifiedRequirements,
+      requirements,
+      candidateSource: base.candidateSource,
+      chosenCandidate,
+      unverifiedExternalCandidate,
+      fingerprint,
+      profilesFingerprint: pFingerprint,
+      profilesMatchFingerprint: pMatchFingerprint,
+      ...(countryRuleUnconfirmed ? { countryRuleUnconfirmed: true } : {}),
+      ...(base.candidateSource === 'input' ? { evaluatedCandidates: base.evaluatedCandidates } : {}),
+      ...score,
+      needsReview: true,
+      reviewReasons,
+      choiceBasis: 'manual',
+      choiceReason,
+      choiceUnclear: false,
+    },
+    job,
+    now,
+  );
+}
+
 export function recheckTailoredCopy(job, profile, optionsOrNow = new Date().toISOString()) {
   const options = typeof optionsOrNow === 'string'
     ? { now: optionsOrNow, home: null, profilesDoc: null }
@@ -1522,7 +2181,7 @@ export function recheckTailoredCopy(job, profile, optionsOrNow = new Date().toIS
 
   if (!profile || !profile.basedOnCvId || typeof profile.cvId !== 'string' || !profile.cvId || !tailoredCopyReviewed(profile)) return false;
   const decision = currentCvDecision(job, { home, profilesDoc });
-  if (!decision || (decision.action === 'use' && decision.cvId === profile.cvId)) return false;
+  if (!decision || !VARIANT_ACTIONS.has(decision.action)) return false;
   if (!Array.isArray(decision.jobTags) || decision.jobTags.length === 0) return false;
   if (!Array.isArray(profile.tags) || profile.tags.length === 0) return false;
 

@@ -1,6 +1,6 @@
 import { localDateOf, systemTimeZone } from './apply-limits.mjs';
 import { titleMatches } from './ats.mjs';
-import { UNATTENDED_MATCH_PERCENT, currentCvDecision, cvDecisionGate, recheckTailoredCopy, resolveCvDecision, unattendedMatchIssue } from './cv-match.mjs';
+import { UNATTENDED_MATCH_PERCENT, buildManualCvChoice, currentCvDecision, cvDecisionGate, recheckTailoredCopy, resolveCvDecision, unattendedMatchIssue } from './cv-match.mjs';
 import { createDuplicateIndex, duplicateKey, normalizeText } from './dedupe.mjs';
 import { readDescriptionText } from './descriptions.mjs';
 import { evaluateFirmLimits, hasSearchRules, jobRuleIssue, searchRuleIssue } from './firm-limits.mjs';
@@ -225,6 +225,7 @@ function summarizeJob(job, options = null) {
   if (options && typeof options === 'object') {
     const freshDecision = currentCvDecision(job, options);
     if (freshDecision?.fitSummary) summary.fitSummary = freshDecision.fitSummary;
+    if (freshDecision?.choiceReason) summary.choiceReason = freshDecision.choiceReason;
   }
   return summary;
 }
@@ -346,6 +347,7 @@ export function selectJobsInDocs(home, { profilesDoc, jobsDoc }, jobIds, profile
   const seenCanonical = new Set();
 
   let cvRecomputed = false;
+  const manualDecisions = new Map();
   for (const rawId of ids) {
     const job = jobsDoc.jobs[rawId] ?? index.alternateOf(rawId);
     if (!job) throw new UserError(`Job "${rawId}" was not found in jobs.json.`);
@@ -368,10 +370,23 @@ export function selectJobsInDocs(home, { profilesDoc, jobsDoc }, jobIds, profile
       job.cvDecision = resolvedCv.decision;
       cvRecomputed = true;
     }
-    if (recheckTailoredCopy(job, profile, { home, profilesDoc, now })) {
+    const beforeTailored = currentCvDecision(job, { home, profilesDoc });
+    if (beforeTailored && beforeTailored.action === 'use' && beforeTailored.cvId !== profile.cvId) {
+      if (unattended !== true) {
+        const adopted = buildManualCvChoice(job, profile, { home, profilesDoc, decision: beforeTailored, now });
+        if (adopted !== null) {
+          const adoptedGate = cvDecisionGate(job, profile, { home, profilesDoc, decision: adopted });
+          if (!adoptedGate.ok) {
+            if (cvRecomputed) writeDocument(home, 'jobs', jobsDoc);
+            throw new UserError(adoptedGate.reason);
+          }
+          manualDecisions.set(job.id, adopted);
+        }
+      }
+    } else if (recheckTailoredCopy(job, profile, { home, profilesDoc, now })) {
       cvRecomputed = true;
     }
-    const current = currentCvDecision(job, { home, profilesDoc });
+    const current = manualDecisions.get(job.id) ?? currentCvDecision(job, { home, profilesDoc });
     if (current) {
       const gate = cvDecisionGate(job, profile, { home, profilesDoc, decision: current });
       if (!gate.ok) {
@@ -413,6 +428,9 @@ export function selectJobsInDocs(home, { profilesDoc, jobsDoc }, jobIds, profile
     job.status = 'potential';
     job.selectedProfileId = profile.id;
     job.selectedBy = unattended === true ? 'autopilot' : 'manual';
+    if (manualDecisions.has(job.id)) {
+      job.cvDecision = { ...manualDecisions.get(job.id), selectedProfileId: profile.id };
+    }
   }
 
   writeDocument(home, 'jobs', jobsDoc);
@@ -432,6 +450,7 @@ export function selectJobsInDocs(home, { profilesDoc, jobsDoc }, jobIds, profile
           genericOnly: Boolean(current.genericOnly),
           needsReview: Boolean(current.needsReview),
           reviewReasons: Array.isArray(current.reviewReasons) ? current.reviewReasons : [],
+          ...(current.choiceReason ? { choiceReason: current.choiceReason } : {}),
           fitSummary: current.fitSummary ?? null,
         };
       }

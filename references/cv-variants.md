@@ -40,7 +40,7 @@ Before drafting or creating a tailored copy, check whether the CVBuilderKit MCP 
 Before creating a new copy, check whether an existing CV in the account already fits the job or target category at or above 60%:
 
 1. For a saved job with a saved `descriptionFile`, leave `jobTags` out of `cv decide` so cv-apply ranks the job's core tags from its title and description itself (`<cv-apply> job tags <jobId>` shows them). Otherwise collect short lowercase `jobTags` from the job title and any pasted job post, or from the target category name and core role skills.
-2. Build `candidates` from `list_cvs` (`cvId`, `cvTitle`, `tags`, `cvUpdatedAt` from `list_cvs`'s `updatedAt` or the profile's `cvUpdatedAt` when present) merged with `<cv-apply> profile list` (`profileId`, falling back to `profile.tags` or `profile.search.keywords` when a CV's remote `tags` list is empty), and set `tagSource` to `"cv-tags"` when using CV or `profile.tags`, or `"search-keywords"` when falling back to `profile.search.keywords`.
+2. Build `candidates` from `list_cvs` (`cvId`, `cvTitle`, `targetCategory` when present, `tags`, `cvUpdatedAt` from `list_cvs`'s `updatedAt` or the profile's `cvUpdatedAt` when present) merged with `<cv-apply> profile list` (`profileId`, falling back to `profile.tags` or `profile.search.keywords` when a CV's remote `tags` list is empty), and set `tagSource` to `"cv-tags"` when using CV or `profile.tags`, or `"search-keywords"` when falling back to `profile.search.keywords`.
    Add every profile whose `cvId` starts with `local-` from `profile list` (`cvId`, `profileId`, `cvTitle`, `tags`, `tagSource` and `cvUpdatedAt` when present); a local PDF CV is never in `list_cvs`.
    When you are here because a CV was refused for an out-of-area job, leave that refused CV out of `candidates`.
 3. Run `<cv-apply> cv decide` (adding `<jobId>` when deciding for a saved job), serializing the JSON as **one single physical line** inside a quoted heredoc so no raw newline or delimiter line can terminate the shell input early:
@@ -57,9 +57,9 @@ Before creating a new copy, check whether an existing CV in the account already 
        CV_MATCH_JSON
 
 4. Read `action`:
-   - `action: "use"` (`overlapPercent >= 60`): reuse `cvId` instead of creating a duplicate copy. Tell the user which existing CV matched, its match percentage, its `matchedSkills`, and if `needsReview` is `true`, its `needsReview` state and `reviewReasons`, and stop this variant flow.
-   - `action: "needs-variant"` (the best CV is at 20% or more but below 60%): continue to Step 2. The copy is created without asking unless the review in Step 4 flags it.
-   - `action: "needs-variant-confirm"` (every CV is below 20%, `jobTags` is empty, or there is no CV to compare): continue to Step 2. Step 4b must show the draft to the user and get a yes before the copy is created.
+   - `action: "use"` (`overlapPercent >= 60`): reuse `cvId` instead of creating a duplicate copy. Tell the user which existing CV matched, its match percentage, its `matchedSkills`, `choiceReason` when present, and if `needsReview` is `true`, its `needsReview` state and `reviewReasons`, and stop this variant flow.
+   - `action: "needs-variant"` (the chosen CV is at 20% or more but below 60%): when `choiceBasis` is `"title"`, `choiceReason` explains why the title-matched CV scored below 60% and why another CV was not used in its place; continue to Step 2. The copy is created without asking unless the review in Step 4 flags it.
+   - `action: "needs-variant-confirm"` (below 20%, `jobTags` is empty, or there is no CV to compare): when `choiceBasis` is `"title"`, `choiceReason` explains why the title-matched CV scored below 60% and why another CV was not used in its place; continue to Step 2. Step 4b must show the draft to the user and get a yes before the copy is created.
    Keep the `cv decide` output: Step 4b reads the source CV's entry in `candidates`.
 
 ## Step 2: Gather source CV, category, design and job context

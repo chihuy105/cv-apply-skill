@@ -700,6 +700,7 @@ function timeOf(value) {
 }
 
 function summary(job, profile, overlapPercent, matchedSkills = [], route = null, fitSummary = null, feedback = null) {
+  const choiceReason = feedback?.choiceReason ?? null;
   return {
     jobId: job.id,
     title: job.title ?? null,
@@ -710,6 +711,7 @@ function summary(job, profile, overlapPercent, matchedSkills = [], route = null,
     overlapPercent,
     matchedSkills,
     fitSummary: fitSummary ?? null,
+    ...(choiceReason ? { choiceReason } : {}),
     ...(feedback && feedback.learnedPenalty > 0 ? { learnedPenalty: feedback.learnedPenalty, learnedNote: feedback.learnedNote } : {}),
   };
 }
@@ -846,6 +848,7 @@ function reviewSummary(job, decision, extraReasons = null) {
     overlapPercent: typeof decision.overlapPercent === 'number' ? decision.overlapPercent : 0,
     matchedSkills: Array.isArray(decision.matchedSkills) ? decision.matchedSkills : [],
     reviewReasons: reviewReasonsOf(decision, extraReasons),
+    ...(decision.choiceReason ? { choiceReason: decision.choiceReason } : {}),
     fitSummary: decision.fitSummary ?? null,
   };
 }
@@ -1048,7 +1051,7 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
   ));
 
   const selected = [];
-  for (const { job, profile, overlap, matchedSkills, fitSummary, evaluation, learnedPenalty, learnedNote } of ranked) {
+  for (const { job, profile, decision, overlap, matchedSkills, fitSummary, evaluation, learnedPenalty, learnedNote } of ranked) {
     if (selected.length >= room) {
       count(skipped, 'queue-full');
       addExcluded(job, 'queue-full', `Ready shortlist target (${target}) is full.`);
@@ -1074,8 +1077,9 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
     const committedOverlap = typeof committed?.overlapPercent === 'number' ? committed.overlapPercent : overlap;
     const committedSkills = Array.isArray(committed?.matchedSkills) ? committed.matchedSkills : matchedSkills;
     const committedFitSummary = committed?.fitSummary ?? fitSummary ?? null;
+    const committedChoiceReason = committed?.choiceReason ?? decision?.choiceReason ?? null;
     if (key) taken.add(key);
-    selected.push(summary(job, profile, committedOverlap, committedSkills, evaluation.route, committedFitSummary, { learnedPenalty, learnedNote }));
+    selected.push(summary(job, profile, committedOverlap, committedSkills, evaluation.route, committedFitSummary, { learnedPenalty, learnedNote, choiceReason: committedChoiceReason }));
   }
 
   const runId = `sl-${now.replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z')}-${randomBytes(3).toString('hex')}`;
