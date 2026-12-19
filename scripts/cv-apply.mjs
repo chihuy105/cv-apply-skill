@@ -50,6 +50,7 @@ import {
   recordInboxPush,
   recordInboxReport,
   recordInboxToolsMissing,
+  standingInboxApprovalFor,
   verifyInboxApproval,
 } from './lib/inbox.mjs';
 import { classifyLinkedInPage, hasSessionCookie, readLinkedInAccess, resumeLinkedInRest, updateLinkedInAccess } from './lib/linkedin-guard.mjs';
@@ -1092,10 +1093,13 @@ async function run(argv) {
       }
       if (sub === 'generate' && rest.length === 1) {
         const raw = process.stdin.isTTY ? '' : readStdin();
+        const standing = values.job ? standingInboxApprovalFor(home, values.job) : null;
+        const approval = standing ? { cvId: standing.cvId, verified: false } : null;
         print(await generatePdf({
           home,
           profileId: rest[0],
           jobId: values.job ?? null,
+          approval,
           input: parseJson(raw.trim() ? raw : '{}', 'The pdf generate input'),
           agentBrowserVersion: agentBrowserVersion(),
           browserFactory: ({ session, profileDir }) => createAgentBrowser({ bin: process.env.CV_APPLY_AGENT_BROWSER || 'agent-browser', session, profileDir }),

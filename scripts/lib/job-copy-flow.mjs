@@ -3,13 +3,15 @@ import { systemTimeZone } from './apply-limits.mjs';
 import { parseLiveAccount, readAppsSync } from './browser-apply.mjs';
 import { currentCvDecision } from './cv-match.mjs';
 import { findJob, readDescriptionText } from './descriptions.mjs';
-import { readApprovedInboxEntry } from './inbox.mjs';
+import { readStandingInboxApproval } from './inbox.mjs';
 import {
   JOB_COPY_TAG,
+  approvedCopyDrift,
   hasJobCopyTag,
   isFresh,
   isPdfOnly,
   jobCopyCvIds,
+  jobCopyOf,
   jobCopySettings,
   jobCopySource,
 } from './job-copy.mjs';
@@ -157,11 +159,6 @@ export function planJobCopy(home, jobId, listCvs, { unattended = false, allowSam
     const profiles = Array.isArray(profilesDoc.profiles) ? profilesDoc.profiles : [];
     const profile = job.selectedProfileId ? profiles.find((item) => item && item.id === job.selectedProfileId) ?? null : null;
 
-    const boundAccount = readAppsSync(appsDoc).accountEmail;
-    if (boundAccount && readApprovedInboxEntry(home, boundAccount, job.id)) {
-      return { on: true, jobId: job.id, action: 'approved', note: DATA_NOTE };
-    }
-
     let jobsChanged = false;
     const saved = isObject(job.jobCopy) ? job.jobCopy : null;
     if (saved) {
@@ -195,6 +192,12 @@ export function planJobCopy(home, jobId, listCvs, { unattended = false, allowSam
         }
       }
       if (jobsChanged) writeDocument(home, 'jobs', jobsDoc);
+    }
+
+    const boundAccount = readAppsSync(appsDoc).accountEmail;
+    const standing = boundAccount ? readStandingInboxApproval(home, boundAccount, job.id) : null;
+    if (standing && (!jobCopyOf(job, standing.cvId) || approvedCopyDrift({ settings, job, profile, cvId: standing.cvId }) === null)) {
+      return { on: true, jobId: job.id, action: 'approved', note: DATA_NOTE };
     }
 
     const pendingDoc = readOptionalDocument(home, 'pending');

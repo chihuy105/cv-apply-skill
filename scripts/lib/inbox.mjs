@@ -8,6 +8,7 @@ import { currentCvDecision, cvDecisionGate, formatFitSummaryText, resolveCvDecis
 import { cleanDescription, readDescriptionText } from './descriptions.mjs';
 import { jobRuleIssue, searchRuleIssue } from './firm-limits.mjs';
 import { CASE_NETWORK, CASE_REFUSED, linkedinRestStatus } from './linkedin-guard.mjs';
+import { FLAGGED_COPY_WARNING, JOB_COPY_DRIFT_REASONS, approvedCopyDrift, jobCopyOf, jobCopySettings, jobCopyState } from './job-copy.mjs';
 import { normalizeCvUpdatedAt, readGeneratedPdf } from './pdf.mjs';
 import {
   bankOf,
@@ -56,6 +57,11 @@ const LOCAL_ONLY_CATEGORIES = ['eeo', 'background', 'legal'];
 const VALID_WORK_TYPES = new Set(['onsite', 'hybrid', 'remote']);
 const INVISIBLE_RANGES = [[0xad, 0xad], [0x61c, 0x61c], [0x180e, 0x180e], [0x200b, 0x200f], [0x202a, 0x202e], [0x2060, 0x2064], [0x2066, 0x206f], [0xfeff, 0xfeff]];
 const INVISIBLE = new RegExp(`[${INVISIBLE_RANGES.map(([from, to]) => `${String.fromCharCode(from)}-${String.fromCharCode(to)}`).join('')}]`, 'g');
+const HIDDEN_CHARS_RE = /[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
+
+function normalizeWarningText(text) {
+  return String(text ?? '').replace(HIDDEN_CHARS_RE, '').replace(/\s+/g, ' ').trim();
+}
 
 function stripInvisible(text) {
   return String(text ?? '').replace(INVISIBLE, '');
@@ -237,6 +243,54 @@ export function readApprovedInboxEntry(home, accountEmail, jobId) {
   const entry = getInboxEntry(doc, normalizeAccountEmail(accountEmail, 'accountEmail'), jobId);
   if (!entry || entry.inboxState !== 'approved') return null;
   return { ...entry };
+}
+
+export function readStandingInboxApproval(home, accountEmail, jobId) {
+  const entry = readApprovedInboxEntry(home, accountEmail, jobId);
+  if (!entry) return null;
+  if (entry.approvalDrift && entry.approvalDrift.revision === entry.inboxRevision) {
+    return null;
+  }
+  return entry;
+}
+
+export function standingInboxApprovalFor(home, rawJobId) {
+  if (!home || !rawJobId) return null;
+  const appsDoc = readOptionalDocument(home, 'applications');
+  const accountEmail = readAppsSync(appsDoc).accountEmail;
+  if (!accountEmail) return null;
+  const jobsDoc = readOptionalDocument(home, 'jobs');
+  const jobsMap = jobsDoc?.jobs && typeof jobsDoc.jobs === 'object' && !Array.isArray(jobsDoc.jobs) ? jobsDoc.jobs : {};
+  const job = resolveInboxJob(jobsMap, rawJobId);
+  if (!job) return null;
+  return readStandingInboxApproval(home, accountEmail, job.id);
+}
+
+function nextApprovalDrift(existing, state, revision) {
+  if (state === 'found' && existing?.approvalDrift) {
+    return { revision, reason: existing.approvalDrift.reason ?? null };
+  }
+  if (state === 'approved') {
+    return existing?.approvalDrift?.revision === revision ? existing.approvalDrift : null;
+  }
+  return null;
+}
+
+function detectLostCopyApproval({ config, job, existing, remoteState, approvalLostReason }) {
+  if (remoteState !== 'found') return null;
+  if (approvalLostReason !== 'cv_changed' && approvalLostReason !== 'cv_deleted') return null;
+  if (jobCopySettings(config).enabledAt === null) return null;
+  if (!job || !existing?.cvId || !jobCopyOf(job, existing.cvId)) return null;
+  return approvalLostReason === 'cv_changed' ? 'job-copy-changed' : 'job-copy-deleted';
+}
+
+function firstJobCopyDriftCode(driftReasons, isApprovedCopy) {
+  for (const code of driftReasons) {
+    if (Object.hasOwn(JOB_COPY_DRIFT_REASONS, code)) return code;
+    if (isApprovedCopy && code === 'cv-version-changed') return 'job-copy-changed';
+    if (isApprovedCopy && code === 'cv-deleted') return 'job-copy-deleted';
+  }
+  return null;
 }
 
 export function assertConfirmedInboxAccount(home, accountInput, label = 'inbox', { responseAccount = null } = {}) {
@@ -594,19 +648,127 @@ function autoPdfIssue(home, profile, cvs) {
   if (!profile || profile.pdf?.autoGenerate !== true || !profile.cvId || isLocalCvId(profile.cvId) || hasLocalPrefix(profile.cvId)) {
     return null;
   }
+  const jobIdProp = profile.jobCopy?.jobId ? { jobId: profile.jobCopy.jobId } : {};
   const liveCv = Array.isArray(cvs) ? (cvs.find((cv) => cv && (cv.id === profile.cvId || cv.cvId === profile.cvId)) ?? null) : null;
   const cvUpdatedAt = normalizeCvUpdatedAt(liveCv?.updatedAt);
   const genPdf = readGeneratedPdf(home, profile.cvId);
   if (!genPdf) {
-    return { code: 'cv-pdf-missing', profileId: profile.id, cvId: profile.cvId, cvUpdatedAt };
+    return { code: 'cv-pdf-missing', profileId: profile.id, ...jobIdProp, cvId: profile.cvId, cvUpdatedAt };
   }
   if (cvUpdatedAt === null) {
-    return { code: 'cv-pdf-unchecked', profileId: profile.id, cvId: profile.cvId, cvUpdatedAt: null };
+    return { code: 'cv-pdf-unchecked', profileId: profile.id, ...jobIdProp, cvId: profile.cvId, cvUpdatedAt: null };
   }
   if (normalizeCvUpdatedAt(genPdf.generated.cvUpdatedAt) !== cvUpdatedAt) {
-    return { code: 'cv-pdf-stale', profileId: profile.id, cvId: profile.cvId, cvUpdatedAt };
+    return { code: 'cv-pdf-stale', profileId: profile.id, ...jobIdProp, cvId: profile.cvId, cvUpdatedAt };
   }
   return null;
+}
+
+function selectInboxJobProfile({
+  config,
+  job,
+  profile,
+  existing,
+  account,
+  prepare,
+  jobTitle,
+  company,
+  jobUrl,
+  workType,
+  description,
+  fitText,
+  answersBundle,
+}) {
+  if (prepare !== true || jobCopySettings(config).enabledAt === null || !profile) {
+    return { profile, needsJobCopy: null };
+  }
+  const hasDriftAtRevision = Boolean(
+    existing?.approvalDrift && existing.approvalDrift.revision === existing.inboxRevision,
+  );
+  if (existing && existing.inboxState === 'approved' && existing.cvId && !hasDriftAtRevision) {
+    const approvedState = jobCopyState({
+      config,
+      job,
+      profile,
+      approval: { cvId: existing.cvId },
+    });
+    if (!approvedState.reason && approvedState.profile?.cvId === existing.cvId) {
+      const approvedHash = computeInboxMaterialHash({
+        externalJobKey: job.id,
+        jobTitle,
+        company,
+        jobUrl,
+        workType,
+        description,
+        cvId: existing.cvId,
+        answerIds: answersBundle.answerIds,
+        answers: answersBundle.answers,
+      });
+      if (
+        jobUrl
+        && description
+        && fitText
+        && answersBundle.unsyncedNonSensitive.length === 0
+        && !isLocalCvId(existing.cvId)
+        && !hasLocalPrefix(existing.cvId)
+        && approvedHash === existing.materialHash
+      ) {
+        return { profile: approvedState.profile, needsJobCopy: null };
+      }
+    }
+  }
+  const state = jobCopyState({ config, job, profile });
+  let needsJobCopy = null;
+  if (state.reason) {
+    needsJobCopy = { jobId: job.id, profileId: profile.id, reason: state.reason };
+  } else if (
+    state.profile?.jobCopy
+    && Array.isArray(account?.cvs)
+    && !account.cvs.some((cv) => cv && (cv.id === state.profile.cvId || cv.cvId === state.profile.cvId))
+  ) {
+    needsJobCopy = {
+      jobId: job.id,
+      profileId: profile.id,
+      reason: `The CV copy made for ${job.id} is no longer in CVBuilderKit; run cv job-copy plan ${job.id} first.`,
+    };
+  }
+  return { profile: state.profile, needsJobCopy };
+}
+
+function buildInboxFitSummary({ config, job, profile, effectiveProfile, existing, cvIdForPayload, fitText }) {
+  let driftCode = existing?.approvalDrift?.reason && Object.hasOwn(JOB_COPY_DRIFT_REASONS, existing.approvalDrift.reason)
+    ? existing.approvalDrift.reason
+    : null;
+  if (
+    !driftCode
+    && existing?.inboxState === 'approved'
+    && existing.cvId
+    && jobCopyOf(job, existing.cvId)
+    && cvIdForPayload
+    && cvIdForPayload !== existing.cvId
+  ) {
+    driftCode = approvedCopyDrift({
+      settings: jobCopySettings(config),
+      job,
+      profile,
+      cvId: existing.cvId,
+    }) ?? 'job-copy-replaced';
+  }
+  const driftLine = driftCode ? JOB_COPY_DRIFT_REASONS[driftCode] : null;
+  let warningLine = null;
+  if (effectiveProfile?.jobCopy && effectiveProfile.jobCopy.verdict !== 'passed') {
+    const note = typeof effectiveProfile.jobCopy.note === 'string' ? effectiveProfile.jobCopy.note.trim() : '';
+    warningLine = note ? `${FLAGGED_COPY_WARNING} ${note}` : FLAGGED_COPY_WARNING;
+  }
+  const prefixParts = [driftLine, warningLine].filter(Boolean);
+  if (prefixParts.length === 0) return fitText;
+  const prefix = prefixParts.join('\n\n');
+  const remaining = INBOX_LIMITS.fitSummary - prefix.length - 2;
+  if (fitText && remaining > 0) {
+    const shortened = clampMultiline(fitText, remaining);
+    if (shortened) return `${prefix}\n\n${shortened}`;
+  }
+  return clampMultiline(prefix, INBOX_LIMITS.fitSummary);
 }
 
 export function planInboxPush(home, { account, jobIds = [], prepare = false, now = new Date().toISOString() } = {}) {
@@ -686,7 +848,7 @@ export function planInboxPush(home, { account, jobIds = [], prepare = false, now
     const workType = VALID_WORK_TYPES.has(job.workType) ? job.workType : null;
     const fullDescription = readDescriptionText(home, job);
     const description = clampDescriptionForInbox(fullDescription);
-    const { fitSummary, metRequirements, missingRequirements } = extractFitPayload(decision);
+    const { fitSummary: fitText, metRequirements, missingRequirements } = extractFitPayload(decision);
 
     const profile = job.selectedProfileId
       ? profiles.find((item) => item && item.id === job.selectedProfileId) ?? null
@@ -698,19 +860,51 @@ export function planInboxPush(home, { account, jobIds = [], prepare = false, now
       skippedJobs.push({ jobId: job.id, reason: 'outside-search-rules', detail: ruleIssue });
       continue;
     }
-    const rawCvId = profile?.cvId ?? (decision?.action === 'use' ? decision.cvId : null) ?? null;
-    const localCvCannotPrepare = Boolean(rawCvId) && (isLocalCvId(rawCvId) || hasLocalPrefix(rawCvId));
     const answersBundle = collectJobInboxAnswers(home, job, routeClass.route, { accountEmail });
+    const { profile: effectiveProfile, needsJobCopy } = selectInboxJobProfile({
+      config,
+      job,
+      profile,
+      existing,
+      account,
+      prepare,
+      jobTitle,
+      company,
+      jobUrl,
+      workType,
+      description,
+      fitText,
+      answersBundle,
+    });
+    const rawCvId = effectiveProfile?.cvId ?? (decision?.action === 'use' ? decision.cvId : null) ?? null;
+    const localCvCannotPrepare = needsJobCopy ? false : (Boolean(rawCvId) && (isLocalCvId(rawCvId) || hasLocalPrefix(rawCvId)));
     const needsAnswerSync = answersBundle.unsyncedNonSensitive.length > 0;
 
     const prepareBlockers = [];
     if (prepare === true) {
       if (!jobUrl) prepareBlockers.push('missing-url');
       if (!description) prepareBlockers.push('missing-description');
-      if (!fitSummary) prepareBlockers.push('missing-fit-summary');
-      if (!rawCvId) prepareBlockers.push('missing-cv');
+      if (!fitText) prepareBlockers.push('missing-fit-summary');
+      if (needsJobCopy) prepareBlockers.push('missing-job-copy');
+      else if (!rawCvId) prepareBlockers.push('missing-cv');
       else if (localCvCannotPrepare) prepareBlockers.push('local-cv');
       if (needsAnswerSync) prepareBlockers.push('unsynced-answers');
+    }
+
+    if (
+      needsJobCopy
+      && prepareBlockers.length === 1
+      && prepareBlockers[0] === 'missing-job-copy'
+      && (existing?.inboxState === 'prepared' || existing?.inboxState === 'approved')
+    ) {
+      skippedJobs.push({
+        jobId: job.id,
+        reason: 'needs-job-copy',
+        inboxState: existing.inboxState,
+        prepareBlockers,
+        needsJobCopy,
+      });
+      continue;
     }
 
     const canPrepare = prepare === true && prepareBlockers.length === 0;
@@ -718,11 +912,12 @@ export function planInboxPush(home, { account, jobIds = [], prepare = false, now
     const cvIdForPayload = canPrepare ? rawCvId : null;
     const answerIdsForPayload = canPrepare ? answersBundle.answerIds : [];
     const answersForHash = canPrepare ? answersBundle.answers : [];
-    const pdfIssue = prepare === true ? autoPdfIssue(home, profile, account?.cvs) : null;
+    const pdfIssue = prepare === true && !needsJobCopy ? autoPdfIssue(home, effectiveProfile, account?.cvs) : null;
     const pdfWarning = pdfIssue && (pdfIssue.code === 'cv-pdf-missing' || pdfIssue.code === 'cv-pdf-stale')
       ? {
           code: pdfIssue.code,
           profileId: pdfIssue.profileId,
+          ...(pdfIssue.jobId ? { jobId: pdfIssue.jobId } : {}),
           cvId: pdfIssue.cvId,
           cvUpdatedAt: pdfIssue.cvUpdatedAt,
           message: pdfIssue.code === 'cv-pdf-missing'
@@ -743,8 +938,16 @@ export function planInboxPush(home, { account, jobIds = [], prepare = false, now
       answers: answersForHash,
     });
 
-    const unchanged = Boolean(
+    const hasJobCopyApprovalDrift = Boolean(
       existing
+      && existing.inboxState === 'approved'
+      && existing.approvalDrift
+      && existing.approvalDrift.revision === existing.inboxRevision
+      && existing.approvalDrift.reason,
+    );
+    const unchanged = Boolean(
+      !hasJobCopyApprovalDrift
+      && existing
       && existing.materialHash === materialHash
       && (existing.inboxState === targetState || (existing.inboxState === 'approved' && targetState === 'prepared')),
     );
@@ -756,10 +959,15 @@ export function planInboxPush(home, { account, jobIds = [], prepare = false, now
         ...(prepare === true && localCvCannotPrepare ? { localCvCannotPrepare: true } : {}),
         ...(prepare === true && needsAnswerSync ? { needsAnswerSync: true, unsyncedQuestions: answersBundle.unsyncedNonSensitive } : {}),
         ...(prepare === true && prepareBlockers.length > 0 ? { prepareBlockers } : {}),
+        ...(needsJobCopy ? { needsJobCopy } : {}),
         ...(pdfWarning ? { pdfWarning } : {}),
       });
       continue;
     }
+
+    const fitSummary = canPrepare
+      ? buildInboxFitSummary({ config, job, profile, effectiveProfile, existing, cvIdForPayload, fitText })
+      : fitText;
 
     const args = {
       externalJobKey: job.id,
@@ -790,6 +998,7 @@ export function planInboxPush(home, { account, jobIds = [], prepare = false, now
         needsAnswerSync,
         unsyncedQuestions: answersBundle.unsyncedNonSensitive,
         prepareBlockers,
+        ...(needsJobCopy ? { needsJobCopy } : {}),
         ...(pdfWarning ? { pdfWarning } : {}),
       } : {}),
       args,
@@ -833,6 +1042,7 @@ export function recordInboxPush(
         applicationId: typeof result.applicationId === 'string' ? result.applicationId : existing?.applicationId ?? null,
         inboxState: 'applied',
         inboxRevision: existing?.inboxRevision ?? null,
+        approvalDrift: null,
         verifiedApproval: null,
         activeClaim: null,
         lastSyncedAt: now,
@@ -878,6 +1088,7 @@ export function recordInboxPush(
       materialHash: materialHash ?? existing?.materialHash ?? null,
       unstoreableForRemote: Boolean(unstoreableForRemote),
       pdfRequiredRevision: existing?.pdfRequiredRevision === jobRecord.inboxRevision ? jobRecord.inboxRevision : null,
+      approvalDrift: nextApprovalDrift(existing, jobRecord.inboxState, jobRecord.inboxRevision),
       rejectionReason: jobRecord.inboxState === 'rejected' ? (jobRecord.rejectionReason ?? existing?.rejectionReason ?? null) : null,
       verifiedApproval: keepVerified,
       activeClaim: jobRecord.inboxState === 'sending' ? (existing?.activeClaim ?? null) : null,
@@ -932,6 +1143,7 @@ export function ingestInboxList(home, input, { now = new Date().toISOString() } 
     const approvedHandoff = [];
     const approvedAssisted = [];
     const approvedRemote = [];
+    const approvalLost = [];
     const rejected = [];
     const inFlightSending = [];
     const applied = [];
@@ -959,6 +1171,16 @@ export function ingestInboxList(home, input, { now = new Date().toISOString() } 
       const rejectionReason = item.inboxState === 'rejected' && typeof item.rejectionReason === 'string'
         ? item.rejectionReason.slice(0, INBOX_LIMITS.rejectionReason)
         : null;
+      const lostCode = detectLostCopyApproval({
+        config,
+        job: localJob,
+        existing,
+        remoteState: item.inboxState,
+        approvalLostReason: item.approvalLostReason,
+      });
+      const approvalDrift = lostCode
+        ? { revision: item.inboxRevision, reason: lostCode }
+        : nextApprovalDrift(existing, item.inboxState, item.inboxRevision);
 
       const entry = {
         accountEmail,
@@ -974,6 +1196,7 @@ export function ingestInboxList(home, input, { now = new Date().toISOString() } 
         materialHash: existing?.materialHash ?? null,
         unstoreableForRemote: Boolean(existing?.unstoreableForRemote),
         pdfRequiredRevision: existing?.pdfRequiredRevision === item.inboxRevision ? item.inboxRevision : null,
+        approvalDrift,
         rejectionReason,
         verifiedApproval: item.inboxState === 'approved' && existing?.verifiedApproval?.revision === item.inboxRevision
           ? existing.verifiedApproval
@@ -993,6 +1216,16 @@ export function ingestInboxList(home, input, { now = new Date().toISOString() } 
           applied.push({ jobId: entryJobId, applicationId: item.id });
         }
         continue;
+      }
+
+      if (lostCode) {
+        approvalLost.push({
+          jobId: localJob.id,
+          applicationId: item.id,
+          inboxRevision: item.inboxRevision,
+          code: lostCode,
+          reason: JOB_COPY_DRIFT_REASONS[lostCode],
+        });
       }
 
       if (item.inboxState === 'rejected') {
@@ -1041,6 +1274,7 @@ export function ingestInboxList(home, input, { now = new Date().toISOString() } 
       approvedHandoff,
       approvedAssisted,
       approvedRemote,
+      ...(approvalLost.length > 0 ? { approvalLost } : {}),
       rejected,
       inFlightSending,
       applied,
@@ -1075,13 +1309,27 @@ export function verifyInboxApproval(home, jobId, { listCvs, detail, now = new Da
     if (remoteJob.inboxState !== 'approved') {
       const key = entryKey(accountEmail, canonicalId);
       const existing = inboxDoc.entries[key] ?? null;
+      const lostCode = detectLostCopyApproval({
+        config,
+        job,
+        existing,
+        remoteState: remoteJob.inboxState,
+        approvalLostReason: remoteJob.approvalLostReason,
+      });
+      const nextDrift = lostCode
+        ? { revision: remoteJob.inboxRevision, reason: lostCode }
+        : nextApprovalDrift(existing, remoteJob.inboxState, remoteJob.inboxRevision);
       if (existing) {
         existing.inboxState = remoteJob.inboxState;
         existing.inboxRevision = remoteJob.inboxRevision;
         existing.verifiedApproval = null;
+        existing.approvalDrift = nextDrift;
         existing.updatedAt = now;
         writeInboxDoc(home, inboxDoc);
       }
+      const reasonCode = nextDrift?.reason && Object.hasOwn(JOB_COPY_DRIFT_REASONS, nextDrift.reason)
+        ? nextDrift.reason
+        : null;
       return {
         valid: false,
         reprepare: remoteJob.inboxState === 'found' || remoteJob.inboxState === 'prepared',
@@ -1089,6 +1337,7 @@ export function verifyInboxApproval(home, jobId, { listCvs, detail, now = new Da
         applicationId: remoteJob.id,
         expectedRevision: remoteJob.inboxRevision,
         driftReasons: [`inbox-state-${remoteJob.inboxState ?? 'unknown'}`],
+        ...(reasonCode ? { reason: JOB_COPY_DRIFT_REASONS[reasonCode] } : {}),
       };
     }
 
@@ -1147,9 +1396,29 @@ export function verifyInboxApproval(home, jobId, { listCvs, detail, now = new Da
       driftReasons.push('cv-version-changed');
     }
 
-    const profile = remoteJob.cvId
-      ? profiles.find((item) => item && item.cvId === remoteJob.cvId) ?? null
-      : null;
+    const approvedCopy = job && remoteJob.cvId ? jobCopyOf(job, remoteJob.cvId) : null;
+    const profile = approvedCopy
+      ? (profiles.find((item) => item && item.id === approvedCopy.profileId) ?? null)
+      : (remoteJob.cvId ? (profiles.find((item) => item && item.cvId === remoteJob.cvId) ?? null) : null);
+
+    if (approvedCopy) {
+      const copyDrift = approvedCopyDrift({
+        settings: jobCopySettings(config),
+        job,
+        profile,
+        cvId: remoteJob.cvId,
+      });
+      if (copyDrift) {
+        driftReasons.push(copyDrift);
+      }
+      if (approvedCopy.review && approvedCopy.review.verdict !== 'passed') {
+        const summaryNorm = normalizeWarningText(remoteJob.fitSummary);
+        const warningNorm = normalizeWarningText(FLAGGED_COPY_WARNING);
+        if (!summaryNorm.includes(warningNorm)) {
+          driftReasons.push('job-copy-warning-missing');
+        }
+      }
+    }
 
     if (job) {
       if (!profile) {
@@ -1249,7 +1518,7 @@ export function verifyInboxApproval(home, jobId, { listCvs, detail, now = new Da
 
     const uniqueDrift = [...new Set(driftReasons)];
 
-    const writeUnverifiedApprovedEntry = (pdfRequiredRevision) => {
+    const writeUnverifiedApprovedEntry = (pdfRequiredRevision, approvalDriftValue = null) => {
       inboxDoc.entries[key] = {
         ...(existing ?? {}),
         accountEmail,
@@ -1264,6 +1533,7 @@ export function verifyInboxApproval(home, jobId, { listCvs, detail, now = new Da
         selectedAnswerIds: [...remoteAnswerIds],
         unstoreableForRemote: localAnswers.unstoreableForRemote,
         ...(pdfRequiredRevision !== undefined ? { pdfRequiredRevision } : {}),
+        approvalDrift: approvalDriftValue,
         verifiedApproval: null,
         activeClaim: null,
         lastSyncedAt: existing?.lastSyncedAt ?? now,
@@ -1273,7 +1543,8 @@ export function verifyInboxApproval(home, jobId, { listCvs, detail, now = new Da
     };
 
     if (uniqueDrift.length > 0) {
-      writeUnverifiedApprovedEntry();
+      const copyDriftCode = firstJobCopyDriftCode(uniqueDrift, Boolean(approvedCopy));
+      writeUnverifiedApprovedEntry(undefined, { revision: remoteJob.inboxRevision, reason: copyDriftCode });
       return {
         valid: false,
         reprepare: true,
@@ -1281,12 +1552,20 @@ export function verifyInboxApproval(home, jobId, { listCvs, detail, now = new Da
         applicationId: remoteJob.id,
         expectedRevision: remoteJob.inboxRevision,
         driftReasons: uniqueDrift,
+        ...(copyDriftCode ? { reason: JOB_COPY_DRIFT_REASONS[copyDriftCode] } : {}),
       };
     }
 
+    const effectiveProfile = jobCopyState({
+      config,
+      job,
+      profile,
+      approval: { cvId: remoteJob.cvId, verified: true },
+    }).profile;
+
     const pdfRequired = existing?.pdfRequiredRevision === remoteJob.inboxRevision;
-    if (pdfRequired && profile.pdf?.autoGenerate !== true) {
-      writeUnverifiedApprovedEntry();
+    if (pdfRequired && effectiveProfile.pdf?.autoGenerate !== true) {
+      writeUnverifiedApprovedEntry(undefined, null);
       return {
         valid: false,
         reprepare: false,
@@ -1298,10 +1577,10 @@ export function verifyInboxApproval(home, jobId, { listCvs, detail, now = new Da
       };
     }
 
-    const pdfIssue = autoPdfIssue(home, profile, listCvs?.cvs);
+    const pdfIssue = autoPdfIssue(home, effectiveProfile, listCvs?.cvs);
     if (pdfIssue) {
       if (pdfIssue.cvUpdatedAt === null) {
-        writeUnverifiedApprovedEntry();
+        writeUnverifiedApprovedEntry(undefined, null);
         return {
           valid: false,
           reprepare: false,
@@ -1314,10 +1593,11 @@ export function verifyInboxApproval(home, jobId, { listCvs, detail, now = new Da
       }
       const needsPdf = {
         profileId: pdfIssue.profileId,
+        ...(pdfIssue.jobId ? { jobId: pdfIssue.jobId } : {}),
         cvId: pdfIssue.cvId,
         cvUpdatedAt: pdfIssue.cvUpdatedAt,
       };
-      writeUnverifiedApprovedEntry(remoteJob.inboxRevision);
+      writeUnverifiedApprovedEntry(remoteJob.inboxRevision, null);
       return {
         valid: false,
         reprepare: false,
@@ -1384,6 +1664,7 @@ export function verifyInboxApproval(home, jobId, { listCvs, detail, now = new Da
       materialHash,
       unstoreableForRemote: localAnswers.unstoreableForRemote,
       pdfRequiredRevision: pdfRequired ? remoteJob.inboxRevision : null,
+      approvalDrift: null,
       rejectionReason: null,
       verifiedApproval,
       activeClaim: null,
