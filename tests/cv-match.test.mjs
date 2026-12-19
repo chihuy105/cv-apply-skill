@@ -7,13 +7,16 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { prepareApply } from '../scripts/lib/apply.mjs';
-import { selectJobs, unselectJobs } from '../scripts/lib/applications.mjs';
+import { bindApplicationsAccount, listJobs, selectJobs, unselectJobs } from '../scripts/lib/applications.mjs';
+import { shortlistAutopilot } from '../scripts/lib/autopilot.mjs';
 import {
   CV_MATCH_RULES_VERSION,
   CV_MATCH_THRESHOLD_PERCENT,
   CV_VARIANT_CONFIRM_THRESHOLD_PERCENT,
   buildCvDecisionRecord,
+  buildManualCvChoice,
   currentCvDecision,
+  cvDecisionGate,
   decideCvForJob,
   formatFitSummaryText,
   matchCvTags,
@@ -24,11 +27,13 @@ import {
   unattendedMatchIssue,
 } from '../scripts/lib/cv-match.mjs';
 import { forgetDescription, pruneDescriptions, showJob, writeJobDescription } from '../scripts/lib/descriptions.mjs';
+import { prepareHandoff } from '../scripts/lib/handoff.mjs';
+import { extractFitPayload, planInboxPush } from '../scripts/lib/inbox.mjs';
 import { readJobTags } from '../scripts/lib/job-tags.mjs';
 import { addLocalCv, readLocalCv } from '../scripts/lib/local-cv.mjs';
 import { mergeJobs } from '../scripts/lib/jobs.mjs';
 import { readOwnPdf } from '../scripts/lib/pdf.mjs';
-import { enableApply, setApplicant, upsertProfile, useAutoPdf, useOwnPdf } from '../scripts/lib/settings.mjs';
+import { enableApply, enableAutopilot, enableUnattended, setApplicant, setInboxUploadConsent, upsertProfile, useAutoPdf, useOwnPdf } from '../scripts/lib/settings.mjs';
 import { UserError, initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
 
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
@@ -318,11 +323,11 @@ test('decideCvForJob and CLI cv match / cv decide rank candidates deterministica
   const cliDecide = runCli(
     home,
     ['cv', 'decide', 'linkedin:500001'],
-    JSON.stringify({ jobTags: ['Flutter', 'Dart', 'iOS', 'CI/CD', 'GraphQL'] }),
+    JSON.stringify({ jobTags: ['Node.js', 'PostgreSQL', 'Redis', 'Docker'] }),
   );
   assert.equal(cliDecide.status, 0, cliDecide.stderr);
   const parsedDecide = JSON.parse(cliDecide.stdout);
-  assert.equal(parsedDecide.decision, 'use cv-mobile');
+  assert.equal(parsedDecide.decision, 'use cv-backend');
   assert.equal(parsedDecide.jobId, 'linkedin:500001');
 
   const mismatchId = runCli(
@@ -1679,4 +1684,659 @@ test('legacy decision without profilesMatchFingerprint survives PDF generation u
   const olderPdfExisted = resolveCvDecision(home, readDocument(home, 'profiles'), readDocument(home, 'jobs').jobs['greenhouse:7020'], { now: '2026-12-08T10:05:00.000Z' });
   assert.notEqual(olderPdfExisted.staleReason, 'pdf-changed');
   assert.notEqual(olderPdfExisted.decision?.action, 'use');
+});
+
+test('title-first multi-CV choice handles F9 Flutter vs Full Stack, below-60% refusal, Full Stack mentioning Flutter, and Mobile Developer', (t) => {
+  const home = makeHome(t);
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'mobile',
+      name: 'Mobile',
+      description: 'Mobile apps',
+      cvId: 'cv-flutter',
+      cvTitle: 'Flutter Mobile CV',
+      tags: ['Flutter', 'Dart', 'Mobile', 'AWS', 'PostgreSQL'],
+      search: { keywords: ['Flutter', 'Mobile Developer'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+    upsertProfile(doc, {
+      id: 'fullstack',
+      name: 'Full Stack',
+      description: 'Full Stack web',
+      cvId: 'cv-fullstack',
+      cvTitle: 'Full Stack CV',
+      tags: ['Full Stack', 'TypeScript', 'Node.js', 'PostgreSQL', 'AWS'],
+      search: { keywords: ['Full Stack', 'Node.js'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+  });
+
+  // 1a. Flutter Developer job mostly TypeScript, Node.js, PostgreSQL, AWS: Flutter reaches 60% while Full Stack reaches 80% -> Flutter wins
+  setupJob(home, 'greenhouse:8101', {
+    title: 'Flutter Developer',
+    profileId: 'mobile',
+    description: 'Requirements\n- Flutter\n- TypeScript\n- Node.js\n- PostgreSQL\n- AWS',
+  });
+  const flutter60 = decideCvForJob(home, {
+    jobTags: ['Flutter', 'TypeScript', 'Node.js', 'PostgreSQL', 'AWS'],
+  }, { jobId: 'greenhouse:8101', now: NOW });
+  assert.equal(flutter60.action, 'use');
+  assert.equal(flutter60.cvId, 'cv-flutter');
+  assert.equal(flutter60.overlapPercent, 60);
+  assert.equal(flutter60.choiceBasis, 'title');
+  assert.equal(flutter60.choiceUnclear, false);
+  assert.match(flutter60.choiceReason, /Flutter Mobile CV.*60% skill match/);
+  const selectedFlutter = selectJobs(home, ['greenhouse:8101'], 'mobile', { now: NOW });
+  assert.equal(selectedFlutter.selected[0].cvCheck.ok, true);
+  assert.equal(selectedFlutter.selected[0].cvMatch.choiceReason, flutter60.choiceReason);
+
+  // 1b. Flutter Developer job where Flutter CV reaches only 20% while Full Stack reaches 80% -> Flutter ranks first, action needs-variant
+  updateDocument(home, 'profiles', (doc) => {
+    doc.profiles.find((p) => p.id === 'mobile').tags = ['Flutter', 'Dart'];
+  });
+  setupJob(home, 'greenhouse:8102', {
+    title: 'Flutter Developer',
+    profileId: 'mobile',
+    description: 'Requirements\n- Flutter\n- TypeScript\n- Node.js\n- PostgreSQL\n- AWS',
+  });
+  const flutter20 = decideCvForJob(home, {
+    jobTags: ['Flutter', 'TypeScript', 'Node.js', 'PostgreSQL', 'AWS'],
+  }, { jobId: 'greenhouse:8102', now: NOW });
+  assert.equal(flutter20.action, 'needs-variant');
+  assert.equal(flutter20.cvId, null);
+  assert.equal(flutter20.bestCandidate.cvId, 'cv-flutter');
+  assert.equal(flutter20.bestCandidate.overlapPercent, 20);
+  assert.equal(flutter20.choiceBasis, 'title');
+  assert.match(flutter20.choiceReason, /another CV was not used in its place/i);
+  assert.throws(
+    () => selectJobs(home, ['greenhouse:8102'], 'mobile', { now: NOW }),
+    (err) => err instanceof UserError && /another CV was not used in its place/i.test(err.message),
+  );
+  assert.throws(
+    () => selectJobs(home, ['greenhouse:8102'], 'fullstack', { now: NOW }),
+    (err) => err instanceof UserError && /another CV was not used in its place/i.test(err.message),
+  );
+
+  // 2. Full Stack Developer job that mentions Flutter once in description -> Full Stack wins even if Flutter CV has higher overlap
+  updateDocument(home, 'profiles', (doc) => {
+    doc.profiles.find((p) => p.id === 'mobile').tags = ['Flutter', 'TypeScript', 'Node.js', 'PostgreSQL', 'AWS'];
+    doc.profiles.find((p) => p.id === 'fullstack').tags = ['Full Stack', 'TypeScript', 'Node.js', 'PostgreSQL'];
+  });
+  setupJob(home, 'greenhouse:8103', {
+    title: 'Full Stack Developer',
+    profileId: 'fullstack',
+    description: 'Requirements\n- TypeScript\n- Node.js\n- PostgreSQL\n- AWS\nNice to have: Flutter awareness',
+  });
+  const fullstackJob = decideCvForJob(home, {}, { jobId: 'greenhouse:8103', now: NOW });
+  assert.equal(fullstackJob.action, 'use');
+  assert.equal(fullstackJob.cvId, 'cv-fullstack');
+  assert.equal(fullstackJob.choiceBasis, 'title');
+  assert.equal(fullstackJob.choiceUnclear, false);
+
+  // 3. Mobile Developer -> picks Mobile CV via stored keywords/category/tags
+  setupJob(home, 'greenhouse:8104', {
+    title: 'Mobile Developer',
+    profileId: 'mobile',
+    description: 'Requirements\n- Mobile\n- TypeScript\n- PostgreSQL',
+  });
+  const mobileJob = decideCvForJob(home, {}, { jobId: 'greenhouse:8104', now: NOW });
+  assert.equal(mobileJob.action, 'use');
+  assert.equal(mobileJob.cvId, 'cv-flutter');
+  assert.equal(mobileJob.choiceBasis, 'title');
+});
+
+test('multi-CV unclear title (Flutter + Node.js), manual override lifecycle, PDF preservation, and 3-CV rule', (t) => {
+  const home = makeHome(t);
+  updateDocument(home, 'config', (config) => {
+    enableApply(config, 'greenhouse', true, NOW);
+    enableUnattended(config, true, NOW);
+    enableAutopilot(config, true, NOW);
+    config.browser.signedInAt = NOW;
+    config.autoSubmit = { dailyCap: 5, riskAcceptedAt: NOW };
+    setApplicant(config, {
+      firstName: 'Ada',
+      lastName: 'Lovelace',
+      email: 'ada@example.com',
+      phone: '+15550100',
+      location: 'Remote, United States',
+      cvId: 'cv-mobile',
+    }, { confirmed: true, now: NOW });
+  });
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'mobile',
+      name: 'Mobile',
+      description: 'Mobile apps',
+      cvId: 'cv-flutter',
+      cvTitle: 'Flutter Mobile CV',
+      tags: ['Flutter', 'Dart', 'AWS'],
+      search: { keywords: ['Flutter'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+    useAutoPdf(doc, 'mobile');
+    upsertProfile(doc, {
+      id: 'fullstack',
+      name: 'Full Stack',
+      description: 'Full Stack web',
+      cvId: 'cv-fullstack',
+      cvTitle: 'Full Stack CV',
+      tags: ['Full Stack', 'Node.js', 'TypeScript', 'AWS'],
+      search: { keywords: ['Full Stack', 'Node.js'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+    useAutoPdf(doc, 'fullstack');
+    upsertProfile(doc, {
+      id: 'unfit',
+      name: 'Unfit',
+      description: 'Python only',
+      cvId: 'cv-python',
+      cvTitle: 'Python CV',
+      tags: ['Python'],
+      search: { keywords: ['Python'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+    useAutoPdf(doc, 'unfit');
+  });
+  writeGeneratedPdfFixture(home, 'cv-flutter', { cvUpdatedAt: '2026-12-08T09:00:00.000Z', marker: 'Flutter' });
+  writeGeneratedPdfFixture(home, 'cv-fullstack', { cvUpdatedAt: '2026-12-08T09:00:00.000Z', marker: 'FullStack' });
+  writeGeneratedPdfFixture(home, 'cv-python', { cvUpdatedAt: '2026-12-08T09:00:00.000Z', marker: 'Python' });
+
+  setupJob(home, 'greenhouse:8201', {
+    title: 'Full Stack (Flutter + Node.js)',
+    profileId: 'fullstack',
+    description: 'Requirements\n- Flutter\n- Node.js\n- AWS\n- Dart',
+  });
+
+  const decided = decideCvForJob(home, {
+    jobTags: ['Flutter', 'Node.js', 'AWS', 'Dart'],
+    candidates: [
+      { cvId: 'cv-flutter', profileId: 'mobile', cvTitle: 'Flutter Mobile CV', tags: ['Flutter', 'Dart', 'AWS'], cvUpdatedAt: '2026-12-08T09:00:00.000Z' },
+      { cvId: 'cv-fullstack', profileId: 'fullstack', cvTitle: 'Full Stack CV', tags: ['Full Stack', 'Node.js', 'AWS', 'Dart'], cvUpdatedAt: '2026-12-08T09:00:00.000Z' },
+      { cvId: 'cv-python', profileId: 'unfit', cvTitle: 'Python CV', tags: ['Python'], cvUpdatedAt: '2026-12-08T09:00:00.000Z' },
+    ],
+  }, { jobId: 'greenhouse:8201', now: NOW });
+
+  assert.equal(decided.action, 'use');
+  assert.equal(decided.cvId, 'cv-fullstack');
+  assert.equal(decided.overlapPercent, 75);
+  assert.equal(decided.choiceUnclear, true);
+  assert.equal(decided.needsReview, true);
+  assert.ok(decided.reviewReasons.some((r) => r.includes('Flutter Mobile CV') && r.includes('Full Stack CV')));
+  assert.match(unattendedMatchIssue(decided) ?? '', /paused for review/);
+
+  // Unattended selectJobs and autopilot shortlist must refuse/hold unclear multi-CV choice
+  assert.throws(
+    () => selectJobs(home, ['greenhouse:8201'], 'fullstack', { now: NOW, unattended: true }),
+    (err) => err instanceof UserError && /paused for review/i.test(err.message),
+  );
+  const autoRun = shortlistAutopilot(home, { now: NOW });
+  assert.equal(autoRun.selected.length, 0);
+  assert.equal(autoRun.needsReview.length, 1);
+  assert.equal(autoRun.needsReview[0].choiceReason, decided.choiceReason);
+
+  // Manual selectJobs refuses unfit CV (< 60%)
+  assert.throws(
+    () => selectJobs(home, ['greenhouse:8201'], 'unfit', { now: NOW }),
+    (err) => err instanceof UserError && /chose cv-fullstack/i.test(err.message),
+  );
+
+  // Manual selectJobs accepts EITHER fitting CV ('mobile') and updates cvDecision honestly
+  const manualSel = selectJobs(home, ['greenhouse:8201'], 'mobile', { now: NOW });
+  assert.equal(manualSel.selected[0].cvCheck.ok, true);
+  assert.equal(manualSel.selected[0].cvMatch.needsReview, true);
+  assert.equal(manualSel.selected[0].cvMatch.overlapPercent, 75);
+  assert.match(manualSel.selected[0].cvMatch.choiceReason, /Chosen by you.*Flutter Mobile CV/);
+
+  const savedAfterManual = readDocument(home, 'jobs').jobs['greenhouse:8201'].cvDecision;
+  assert.equal(savedAfterManual.choiceBasis, 'manual');
+  assert.equal(savedAfterManual.cvId, 'cv-flutter');
+  assert.equal(savedAfterManual.profileId, 'mobile');
+  assert.equal(savedAfterManual.selectedProfileId, 'mobile');
+  assert.equal(savedAfterManual.needsReview, true);
+
+  // Survives PDF-only refresh (writeGeneratedPdfFixture with same cvUpdatedAt <= decidedAt)
+  writeGeneratedPdfFixture(home, 'cv-flutter', { cvUpdatedAt: '2026-12-08T09:00:00.000Z', marker: 'Flutter PDF refreshed' });
+  const preparedAssisted = prepareApply(home, 'greenhouse:8201', { unattended: false, now: '2026-12-08T10:05:00.000Z' });
+  assert.equal(preparedAssisted.gates.find((g) => g.gate === 'cv').ok, true);
+  assert.equal(preparedAssisted.cvDecision.cvId, 'cv-flutter');
+  assert.equal(preparedAssisted.cvDecision.choiceReason, savedAfterManual.choiceReason);
+
+  // Stays blocked for unattended prepareApply
+  const preparedAuto = prepareApply(home, 'greenhouse:8201', { unattended: true, now: '2026-12-08T10:05:00.000Z' });
+  assert.equal(preparedAuto.gates.find((g) => g.gate === 'unattended').ok, false);
+
+  // Invalidates on job unselect
+  unselectJobs(home, ['greenhouse:8201']);
+  assert.equal(currentCvDecision(readDocument(home, 'jobs').jobs['greenhouse:8201'], { home }), null);
+  const resolvedAfterUnselect = resolveCvDecision(home, readDocument(home, 'profiles'), readDocument(home, 'jobs').jobs['greenhouse:8201'], { now: '2026-12-08T10:10:00.000Z' });
+  assert.notEqual(resolvedAfterUnselect.decision.choiceBasis, 'manual');
+  assert.equal(resolvedAfterUnselect.decision.choiceUnclear, true);
+
+  // Re-select mobile then test invalidation on profile keyword/name edit
+  decideCvForJob(home, {}, { jobId: 'greenhouse:8201', now: NOW });
+  selectJobs(home, ['greenhouse:8201'], 'mobile', { now: NOW });
+  updateDocument(home, 'profiles', (doc) => {
+    doc.profiles.find((p) => p.id === 'mobile').search.keywords = ['Swift'];
+  });
+  const afterKeywordEdit = resolveCvDecision(home, readDocument(home, 'profiles'), readDocument(home, 'jobs').jobs['greenhouse:8201'], { now: '2026-12-08T10:10:00.000Z' });
+  assert.notEqual(afterKeywordEdit.staleReason, 'pdf-changed');
+  assert.notEqual(afterKeywordEdit.decision.choiceBasis, 'manual');
+
+  // 3-CV rule: two match title ('Flutter' + 'Node.js'), third CV ('Cloud') scores higher -> skill counting across all 3 wins
+  const threeCv = decideCvForJob(home, {
+    jobTitle: 'Full Stack (Flutter + Node.js)',
+    jobTags: ['Flutter', 'Node.js', 'AWS', 'Kubernetes', 'Terraform'],
+    candidates: [
+      { cvId: 'cv-flutter', cvTitle: 'Flutter CV', tags: ['Flutter'] },
+      { cvId: 'cv-node', cvTitle: 'Node.js CV', tags: ['Node.js'] },
+      { cvId: 'cv-cloud', cvTitle: 'Cloud CV', tags: ['AWS', 'Kubernetes', 'Terraform', 'Node.js'] },
+    ],
+  });
+  assert.equal(threeCv.action, 'use');
+  assert.equal(threeCv.cvId, 'cv-cloud');
+  assert.equal(threeCv.choiceUnclear, true);
+  assert.equal(threeCv.needsReview, true);
+});
+
+test('generic Software Engineer title, Vietnamese IT & non-IT titles, and single-CV invariance', (t) => {
+  const home = makeHome(t);
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'mobile',
+      name: 'Mobile',
+      description: 'Mobile apps',
+      cvId: 'cv-mobile',
+      cvTitle: 'Mobile CV',
+      tags: ['Flutter', 'Dart', 'Mobile', 'AWS'],
+      search: { keywords: ['Flutter', 'Mobile'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+    upsertProfile(doc, {
+      id: 'fullstack',
+      name: 'Full Stack',
+      description: 'Full Stack web',
+      cvId: 'cv-fullstack',
+      cvTitle: 'Full Stack CV',
+      tags: ['Full Stack', 'Node.js', 'TypeScript', 'AWS'],
+      search: { keywords: ['Full Stack', 'Node.js'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+  });
+
+  // Generic title with 1 fitting CV -> clean pick (needsReview: false)
+  const genericOneFit = decideCvForJob(home, {
+    jobTitle: 'Software Engineer',
+    jobTags: ['Node.js', 'TypeScript', 'AWS'],
+  });
+  assert.equal(genericOneFit.action, 'use');
+  assert.equal(genericOneFit.cvId, 'cv-fullstack');
+  assert.equal(genericOneFit.choiceUnclear, false);
+  assert.equal(genericOneFit.needsReview, false);
+
+  // Generic title with 2 fitting CVs -> choiceUnclear: true, needsReview: true
+  const genericTwoFit = decideCvForJob(home, {
+    jobTitle: 'Software Engineer',
+    jobTags: ['Flutter', 'Node.js', 'AWS'],
+    candidates: [
+      { cvId: 'cv-mobile', profileId: 'mobile', cvTitle: 'Mobile CV', tags: ['Flutter', 'AWS'] },
+      { cvId: 'cv-fullstack', profileId: 'fullstack', cvTitle: 'Full Stack CV', tags: ['Node.js', 'AWS'] },
+    ],
+  });
+  assert.equal(genericTwoFit.action, 'use');
+  assert.equal(genericTwoFit.choiceUnclear, true);
+  assert.equal(genericTwoFit.needsReview, true);
+
+  // Vietnamese titles
+  const vnFlutter = decideCvForJob(home, {
+    jobTitle: 'Lập trình viên Flutter',
+    jobTags: ['Flutter', 'Node.js', 'TypeScript', 'AWS'],
+    candidates: [
+      { cvId: 'cv-mobile', profileId: 'mobile', cvTitle: 'Mobile CV', tags: ['Flutter', 'Node.js', 'AWS'] },
+      { cvId: 'cv-fullstack', profileId: 'fullstack', cvTitle: 'Full Stack CV', tags: ['Flutter', 'Node.js', 'TypeScript', 'AWS'] },
+    ],
+  });
+  assert.equal(vnFlutter.cvId, 'cv-mobile');
+  assert.equal(vnFlutter.choiceBasis, 'title');
+
+  const vnMobileDiacritic = decideCvForJob(home, {
+    jobTitle: 'Lập trình viên Di động',
+    jobTags: ['Mobile', 'Node.js', 'TypeScript', 'AWS'],
+    candidates: [
+      { cvId: 'cv-mobile', profileId: 'mobile', cvTitle: 'Mobile CV', tags: ['Mobile', 'Node.js', 'AWS'] },
+      { cvId: 'cv-fullstack', profileId: 'fullstack', cvTitle: 'Full Stack CV', tags: ['Mobile', 'Node.js', 'TypeScript', 'AWS'] },
+    ],
+  });
+  assert.equal(vnMobileDiacritic.cvId, 'cv-mobile');
+  assert.equal(vnMobileDiacritic.choiceBasis, 'title');
+
+  const vnMobilePlain = decideCvForJob(home, {
+    jobTitle: 'Lap trinh vien di dong',
+    jobTags: ['Mobile', 'Node.js', 'TypeScript', 'AWS'],
+    candidates: [
+      { cvId: 'cv-mobile', profileId: 'mobile', cvTitle: 'Mobile CV', tags: ['Mobile', 'Node.js', 'AWS'] },
+      { cvId: 'cv-fullstack', profileId: 'fullstack', cvTitle: 'Full Stack CV', tags: ['Mobile', 'Node.js', 'TypeScript', 'AWS'] },
+    ],
+  });
+  assert.equal(vnMobilePlain.cvId, 'cv-mobile');
+
+  const vnFullstack = decideCvForJob(home, {
+    jobTitle: 'Lập trình viên Fullstack',
+    jobTags: ['Flutter', 'Node.js', 'TypeScript', 'AWS'],
+    candidates: [
+      { cvId: 'cv-mobile', profileId: 'mobile', cvTitle: 'Mobile CV', tags: ['Flutter', 'Node.js', 'TypeScript', 'AWS'] },
+      { cvId: 'cv-fullstack', profileId: 'fullstack', cvTitle: 'Full Stack CV', tags: ['Node.js', 'TypeScript', 'AWS'] },
+    ],
+  });
+  assert.equal(vnFullstack.cvId, 'cv-fullstack');
+  assert.equal(vnFullstack.choiceBasis, 'title');
+
+  const vnBoth = decideCvForJob(home, {
+    jobTitle: 'Lập trình viên Fullstack (Flutter + Node.js)',
+    jobTags: ['Flutter', 'Node.js', 'TypeScript', 'AWS'],
+    candidates: [
+      { cvId: 'cv-mobile', profileId: 'mobile', cvTitle: 'Mobile CV', tags: ['Flutter', 'AWS'] },
+      { cvId: 'cv-fullstack', profileId: 'fullstack', cvTitle: 'Full Stack CV', tags: ['Node.js', 'TypeScript', 'AWS'] },
+    ],
+  });
+  assert.equal(vnBoth.cvId, 'cv-fullstack');
+  assert.equal(vnBoth.choiceUnclear, true);
+  assert.equal(vnBoth.needsReview, true);
+
+  // Non-IT Vietnamese role pair (zero hard-coding)
+  const vnAccounting = decideCvForJob(home, {
+    jobTitle: 'Kế toán trưởng',
+    jobTags: ['Accounting', 'Tax', 'Excel'],
+    candidates: [
+      { cvId: 'cv-ketoan', cvTitle: 'CV Kế toán', keywords: ['Kế toán'], tags: ['Accounting', 'Tax'] },
+      { cvId: 'cv-nhansu', cvTitle: 'CV Nhân sự', keywords: ['Nhân sự'], tags: ['Accounting', 'Tax', 'Excel'] },
+    ],
+  });
+  assert.equal(vnAccounting.cvId, 'cv-ketoan');
+  assert.equal(vnAccounting.choiceBasis, 'title');
+
+  const vnHr = decideCvForJob(home, {
+    jobTitle: 'Chuyên viên Nhân sự',
+    jobTags: ['Recruiting', 'Payroll', 'HRIS'],
+    candidates: [
+      { cvId: 'cv-ketoan', cvTitle: 'CV Kế toán', keywords: ['Kế toán'], tags: ['Recruiting', 'Payroll', 'HRIS'] },
+      { cvId: 'cv-nhansu', cvTitle: 'CV Nhân sự', keywords: ['Nhân sự'], tags: ['Recruiting', 'Payroll'] },
+    ],
+  });
+  assert.equal(vnHr.cvId, 'cv-nhansu');
+  assert.equal(vnHr.choiceBasis, 'title');
+
+  // Single-CV invariance on Vietnamese mobile title and v3->v4 tagless external match upgrade
+  const singleHome = makeHome(t);
+  updateDocument(singleHome, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'mobile',
+      name: 'Mobile',
+      description: 'Mobile',
+      cvId: 'cv-mobile',
+      cvTitle: 'Mobile CV',
+      search: { keywords: ['Mobile'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+    useAutoPdf(doc, 'mobile');
+  });
+  setupJob(singleHome, 'greenhouse:8301', {
+    title: 'Lập trình viên Di động',
+    profileId: 'mobile',
+    description: 'Requirements\n- Flutter\n- Dart',
+  });
+  const singleRes = decideCvForJob(singleHome, {
+    candidates: [{ cvId: 'cv-mobile', profileId: 'mobile', cvUpdatedAt: '2026-12-08T09:00:00.000Z', tags: ['Flutter', 'Dart'] }],
+  }, { jobId: 'greenhouse:8301', now: NOW });
+  assert.equal(singleRes.action, 'use');
+  assert.equal(singleRes.overlapPercent, 100);
+  assert.equal(Object.hasOwn(singleRes, 'choiceReason'), false);
+  assert.equal(Object.hasOwn(singleRes, 'choiceUnclear'), false);
+  const singleSaved = readDocument(singleHome, 'jobs').jobs['greenhouse:8301'].cvDecision;
+  assert.equal(Object.hasOwn(singleSaved, 'choiceReason'), false);
+  assert.equal(Object.hasOwn(singleSaved, 'choiceUnclear'), false);
+  assert.equal(Object.hasOwn(singleSaved, 'evaluatedCandidates'), false);
+
+  // Simulate v3 external match on tagless profile before v4 upgrade
+  const v3Fingerprint = createHash('sha256').update(JSON.stringify({
+    rulesVersion: 3,
+    profiles: [{
+      id: 'mobile',
+      cvId: 'cv-mobile',
+      tags: ['mobile'],
+      tagSource: 'search-keywords',
+      cvRevision: 'remote:unversioned',
+      yearsOfExperience: null,
+    }],
+  })).digest('hex');
+  updateDocument(singleHome, 'jobs', (doc) => {
+    doc.jobs['greenhouse:8301'].cvDecision = {
+      ...singleSaved,
+      rulesVersion: 3,
+      profilesMatchFingerprint: v3Fingerprint,
+      profilesFingerprint: v3Fingerprint,
+    };
+  });
+  const upgraded = resolveCvDecision(singleHome, readDocument(singleHome, 'profiles'), readDocument(singleHome, 'jobs').jobs['greenhouse:8301'], { now: NOW });
+  assert.equal(upgraded.fresh, true);
+  assert.equal(upgraded.decision.action, 'use');
+  assert.equal(upgraded.decision.cvId, 'cv-mobile');
+  assert.equal(upgraded.decision.rulesVersion, CV_MATCH_RULES_VERSION);
+  assert.equal(Object.hasOwn(upgraded.decision, 'choiceReason'), false);
+});
+
+test('targetCategory, evaluatedCandidates conflict isolation, tailored-copy override, rules safety, and full choiceReason propagation', async (t) => {
+  const home = makeHome(t);
+  updateDocument(home, 'config', (config) => {
+    enableApply(config, 'greenhouse', true, NOW);
+    enableUnattended(config, true, NOW);
+    enableAutopilot(config, true, NOW);
+    config.browser.signedInAt = NOW;
+    config.autoSubmit = { dailyCap: 5, riskAcceptedAt: NOW };
+    setInboxUploadConsent(config, 'granted', { acceptUpload: true, now: NOW });
+    setApplicant(config, {
+      firstName: 'Ada',
+      lastName: 'Lovelace',
+      email: 'ada@example.com',
+      phone: '+15550100',
+      location: 'Remote, United States',
+      cvId: 'cv-mobile',
+    }, { confirmed: true, now: NOW });
+  });
+  bindApplicationsAccount(home, { account: { email: 'ada@example.com' } }, { now: NOW });
+
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'backend',
+      name: 'Backend',
+      description: 'Backend',
+      cvId: 'cv-backend',
+      cvTitle: 'Untitled CV',
+      // Local tags intentionally pass Flutter, while external candidate tags will fail
+      tags: ['Flutter', 'Dart', 'AWS'],
+      search: {
+        keywords: ['Backend'],
+        locations: ['Remote'],
+        workTypes: ['remote'],
+        excludedLevels: ['director'],
+      },
+    }, NOW);
+    useAutoPdf(doc, 'backend');
+    upsertProfile(doc, {
+      id: 'mobile',
+      name: 'Mobile',
+      description: 'Mobile',
+      cvId: 'cv-mobile',
+      cvTitle: 'Untitled CV',
+      // Local profile is tagless, while external candidate tags pass
+      search: {
+        keywords: ['Mobile'],
+        locations: ['Remote'],
+        workTypes: ['remote'],
+      },
+    }, NOW);
+    useAutoPdf(doc, 'mobile');
+    upsertProfile(doc, {
+      id: 'mobile-copy',
+      name: 'Mobile Copy',
+      description: 'Tailored mobile copy',
+      cvId: 'cv-mobile-copy',
+      cvTitle: 'Mobile Copy CV',
+      basedOnCvId: 'cv-mobile',
+      review: { verdict: 'passed', protectedFieldsMatch: true },
+      tags: ['Flutter', 'Dart', 'AWS', 'Node.js'],
+      search: { keywords: ['Mobile'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+    useAutoPdf(doc, 'mobile-copy');
+  });
+  writeGeneratedPdfFixture(home, 'cv-backend', { cvUpdatedAt: '2026-12-08T09:00:00.000Z', marker: 'Backend' });
+  writeGeneratedPdfFixture(home, 'cv-mobile', { cvUpdatedAt: '2026-12-08T09:00:00.000Z', marker: 'Mobile' });
+  writeGeneratedPdfFixture(home, 'cv-mobile-copy', { cvUpdatedAt: '2026-12-08T09:00:00.000Z', marker: 'MobileCopy' });
+
+  setupJob(home, 'greenhouse:8401', {
+    title: 'Mobile Developer',
+    profileId: 'mobile',
+    description: 'Requirements\n- Flutter\n- Dart\n- AWS\nMust have:\n- 5+ years of Flutter',
+  });
+
+  // External candidates use targetCategory with generic cvTitle 'Untitled CV'
+  const decided = decideCvForJob(home, {
+    jobTags: ['Flutter', 'Dart', 'AWS'],
+    candidates: [
+      { cvId: 'cv-mobile', profileId: 'mobile', cvTitle: 'Untitled CV', targetCategory: 'Mobile', tags: ['Flutter', 'Dart', 'AWS'], cvUpdatedAt: '2026-12-08T09:00:00.000Z' },
+      { cvId: 'cv-backend', profileId: 'backend', cvTitle: 'Untitled CV', targetCategory: 'Backend', tags: ['Go'], cvUpdatedAt: '2026-12-08T09:00:00.000Z' },
+    ],
+  }, { jobId: 'greenhouse:8401', now: NOW });
+  assert.equal(decided.action, 'use');
+  assert.equal(decided.cvId, 'cv-mobile');
+  assert.equal(decided.choiceBasis, 'title');
+  assert.equal(decided.needsReview, true);
+
+  // Conflicting remote vs local tags: failing remote tag ('cv-backend' has ['Go']) cannot be promoted by passing local tags
+  assert.throws(
+    () => selectJobs(home, ['greenhouse:8401'], 'backend', { now: NOW }),
+    (err) => err instanceof UserError && /chose cv-mobile/i.test(err.message),
+  );
+
+  // Reverse conflict: passing remote tag on tagless local profile ('cv-mobile') CAN be manually chosen when another CV won
+  setupJob(home, 'greenhouse:8402', {
+    title: 'Software Engineer',
+    profileId: 'backend',
+    description: 'Requirements\n- Flutter\n- Dart\n- AWS',
+  });
+  decideCvForJob(home, {
+    jobTags: ['Flutter', 'Dart', 'AWS'],
+    candidates: [
+      { cvId: 'cv-backend', profileId: 'backend', cvTitle: 'Backend CV', tags: ['Flutter', 'Dart', 'AWS'], cvUpdatedAt: '2026-12-08T09:00:00.000Z' },
+      { cvId: 'cv-mobile', profileId: 'mobile', cvTitle: 'Mobile CV', tags: ['Flutter', 'Dart'], cvUpdatedAt: '2026-12-08T09:00:00.000Z' },
+    ],
+  }, { jobId: 'greenhouse:8402', now: NOW });
+  const manualTagless = selectJobs(home, ['greenhouse:8402'], 'mobile', { now: NOW });
+  assert.equal(manualTagless.selected[0].cvCheck.ok, true);
+  assert.equal(manualTagless.selected[0].cvMatch.needsReview, true);
+  assert.match(manualTagless.selected[0].cvMatch.choiceReason, /Chosen by you/);
+
+  // Tailored copy on existing action: 'use' decision goes through manual override (needsReview: true, blocked unattended)
+  setupJob(home, 'greenhouse:8403', {
+    title: 'Software Engineer',
+    profileId: 'mobile',
+    description: 'Requirements\n- Flutter\n- Dart\n- AWS',
+  });
+  decideCvForJob(home, {}, { jobId: 'greenhouse:8403', now: NOW });
+  const copyManual = selectJobs(home, ['greenhouse:8403'], 'mobile-copy', { now: NOW });
+  assert.equal(copyManual.selected[0].cvCheck.ok, true);
+  assert.equal(copyManual.selected[0].cvMatch.needsReview, true);
+  assert.equal(readDocument(home, 'jobs').jobs['greenhouse:8403'].cvDecision.choiceBasis, 'manual');
+  assert.match(unattendedMatchIssue(readDocument(home, 'jobs').jobs['greenhouse:8403'].cvDecision) ?? '', /paused for review/);
+
+  // Search rules still block manual select even for a fitting CV
+  setupJob(home, 'greenhouse:8404', {
+    title: 'Director Backend Engineer',
+    profileId: 'backend',
+    description: 'Requirements\n- Flutter\n- Dart\n- AWS',
+  });
+  decideCvForJob(home, {}, { jobId: 'greenhouse:8404', now: NOW });
+  assert.throws(
+    () => selectJobs(home, ['greenhouse:8404'], 'backend', { now: NOW }),
+    (err) => err instanceof UserError && /excludedLevels|director/i.test(err.message),
+  );
+
+  // Full choiceReason propagation: job show, job list, job select, apply prepare, apply handoff, autopilot shortlist, inbox push plan
+  setupJob(home, 'itviec:8405', {
+    title: 'Flutter Developer',
+    profileId: 'mobile',
+    description: 'Requirements\n- Flutter\n- Dart\n- AWS',
+  });
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs['itviec:8405'].url = 'https://itviec.com/it-jobs/flutter-developer-8405';
+  });
+  const decidedItviec = decideCvForJob(home, {
+    jobTags: ['Flutter', 'Dart', 'AWS'],
+    candidates: [
+      { cvId: 'cv-mobile', profileId: 'mobile', cvTitle: 'Mobile CV', tags: ['Flutter', 'Dart', 'AWS'], cvUpdatedAt: '2026-12-08T09:00:00.000Z' },
+      { cvId: 'cv-backend', profileId: 'backend', cvTitle: 'Backend CV', tags: ['AWS'], cvUpdatedAt: '2026-12-08T09:00:00.000Z' },
+    ],
+  }, { jobId: 'itviec:8405', now: NOW });
+  assert.ok(decidedItviec.choiceReason);
+  assert.equal(showJob(home, 'itviec:8405').job.cvDecision.choiceReason, decidedItviec.choiceReason);
+  assert.equal(listJobs(home).jobs.find((j) => j.id === 'itviec:8405').choiceReason, decidedItviec.choiceReason);
+  const selItviec = selectJobs(home, ['itviec:8405'], 'mobile', { now: NOW });
+  assert.equal(selItviec.selected[0].cvMatch.choiceReason, decidedItviec.choiceReason);
+
+  const handoff = await prepareHandoff(home, 'itviec:8405', { now: NOW });
+  assert.equal(handoff.ready, true);
+  assert.equal(handoff.cv.match.choiceReason, decidedItviec.choiceReason);
+
+  const preparedGh = prepareApply(home, 'greenhouse:8402', { now: NOW });
+  assert.equal(preparedGh.cvDecision.choiceReason, manualTagless.selected[0].cvMatch.choiceReason);
+
+  const fitPayload = extractFitPayload(readDocument(home, 'jobs').jobs['itviec:8405'].cvDecision);
+  assert.ok(fitPayload.fitSummary.includes(decidedItviec.choiceReason));
+  const pushPlan = planInboxPush(home, { account: { email: 'ada@example.com' }, jobIds: ['itviec:8405'], now: NOW });
+  assert.ok(pushPlan.calls[0].args.fitSummary.includes(decidedItviec.choiceReason));
+
+  // Autopilot shortlist selected summary includes choiceReason when clear multi-CV winner passes all gates
+  updateDocument(home, 'profiles', (doc) => {
+    const mob = doc.profiles.find((p) => p.id === 'mobile');
+    mob.tags = ['Flutter', 'Dart', 'AWS'];
+    mob.search.keywords = ['Mobile', 'Flutter'];
+  });
+  setupJob(home, 'greenhouse:8406', {
+    title: 'Flutter Developer',
+    profileId: 'mobile',
+    description: 'Requirements\n- Flutter\n- Dart\n- AWS',
+  });
+  const autoClean = shortlistAutopilot(home, { now: NOW });
+  const autoSelected = autoClean.selected.find((item) => item.jobId === 'greenhouse:8406');
+  assert.ok(autoSelected);
+  assert.match(autoSelected.choiceReason, /flutter/i);
+
+  // Rules safety: workTypes, workTypeCountries, firmLimits.country, and workRightCountries still block job select & autopilot
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'vn-hybrid',
+      name: 'VN Hybrid',
+      description: 'VN Hybrid',
+      cvId: 'cv-vn-hybrid',
+      cvTitle: 'VN Hybrid CV',
+      tags: ['Flutter', 'Dart', 'AWS'],
+      search: {
+        keywords: ['VN Hybrid'],
+        locations: ['Ho Chi Minh City'],
+        workTypes: ['hybrid'],
+        workTypeCountries: { hybrid: ['Vietnam'] },
+        workRightCountries: ['Vietnam'],
+        firmLimits: { country: true },
+      },
+    }, NOW);
+    useAutoPdf(doc, 'vn-hybrid');
+  });
+  writeGeneratedPdfFixture(home, 'cv-vn-hybrid', { cvUpdatedAt: '2026-12-08T09:00:00.000Z', marker: 'VNHybrid' });
+  setupJob(home, 'greenhouse:8407', {
+    title: 'VN Hybrid Developer',
+    profileId: 'vn-hybrid',
+    description: 'Requirements\n- Flutter\n- Dart\n- AWS\nMust have:\n- Sponsorship is required / no visa sponsorship',
+  });
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs['greenhouse:8407'].location = 'London, United Kingdom';
+    doc.jobs['greenhouse:8407'].workType = 'remote';
+  });
+  decideCvForJob(home, {}, { jobId: 'greenhouse:8407', now: NOW });
+  assert.throws(
+    () => selectJobs(home, ['greenhouse:8407'], 'vn-hybrid', { now: NOW }),
+    (err) => err instanceof UserError && /workType|country|remote|United Kingdom/i.test(err.message),
+  );
+  const autoRuleBlocked = shortlistAutopilot(home, { profileIds: ['vn-hybrid'], now: NOW });
+  assert.equal(autoRuleBlocked.selected.some((item) => item.jobId === 'greenhouse:8407'), false);
 });

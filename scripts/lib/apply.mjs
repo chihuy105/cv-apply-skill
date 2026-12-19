@@ -1247,6 +1247,7 @@ export function prepareApply(home, jobId, { allowSameCompany = false, unattended
             genericOnly: Boolean(activeCv.genericOnly),
             needsReview: Boolean(activeCv.needsReview),
             reviewReasons: activeCv.reviewReasons ?? [],
+            ...(activeCv.choiceReason ? { choiceReason: activeCv.choiceReason } : {}),
             fitSummary: activeCv.fitSummary ?? null,
             rulesVersion: activeCv.rulesVersion ?? null,
             fingerprint: activeCv.fingerprint ?? null,

@@ -316,6 +316,7 @@ export async function prepareHandoff(
               overlapPercent: shared.cvDecision.overlapPercent ?? 0,
               matchedSkills: shared.cvDecision.matchedSkills ?? [],
               missingSkills: shared.cvDecision.missingSkills ?? [],
+              ...(shared.cvDecision.choiceReason ? { choiceReason: shared.cvDecision.choiceReason } : {}),
             }
           : null,
       },
