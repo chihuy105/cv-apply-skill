@@ -205,6 +205,8 @@ test('A. evaluateWorkRights handles fail, pass, unknown, regions, CRLF, all-caps
     ['Remote', 'Please only apply if you have the right to work in the UK.'],
     ['Remote', 'Location: Remote, US only'],
     ['Remote', 'Chỉ tuyển người Nhật'],
+    ['Remote', 'We are looking for someone based in Germany only.'],
+    ['Remote', 'You live in the EU (must have)'],
   ];
 
   for (const [location, description] of failRows) {
@@ -282,6 +284,11 @@ test('A. evaluateWorkRights handles fail, pass, unknown, regions, CRLF, all-caps
     ['Remote', 'Phải ở lại văn phòng khi cần.'],
     ['Remote', 'You must be able to work legally and ethically.'],
     ['Remote', 'We are only able to hire senior engineers; our main client is in Japan.'],
+    ['Remote', 'We are open to remote candidates from Vietnam. We cannot sponsor visas.'],
+    ['Remote', 'We are hiring talented engineers from Vietnam and the Philippines. No visa sponsorship.'],
+    ['Remote', 'We are looking for experienced developers based in Singapore.'],
+    ['Ho Chi Minh City, Vietnam', 'Company will sponsor Employment Pass for the right candidate.'],
+    ['Remote', 'Our team is based in Singapore (Flutter experience is required).'],
   ];
 
   for (const [location, description] of passRows) {
@@ -314,6 +321,9 @@ test('A. evaluateWorkRights handles fail, pass, unknown, regions, CRLF, all-caps
     ['Remote', 'We will help you get the right to work in Japan.'],
     ['Remote', 'Visa sponsorship: No'],
     ['Germany', 'We offer visa support and relocation.'],
+    ['Remote', 'We are open to remote candidates from Indonesia. We cannot sponsor visas.'],
+    ['Singapore', 'Company will sponsor Employment Pass for the right candidate.'],
+    ['Germany', 'We can sponsor an EU Blue Card.'],
   ];
 
   for (const [location, description] of unknownRows) {

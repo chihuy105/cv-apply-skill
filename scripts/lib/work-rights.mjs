@@ -691,7 +691,11 @@ function hasGovWordForAnchor(plain, sentence, anchorStart, afterPlaceOffset, tok
   }
   if (afterPlaceOffset !== null) {
     const after = plain.slice(afterPlaceOffset);
-    if (/^[^,;.!?]{0,40}\b(?:required|essential|mandatory|necessary|a\s+must|bat\s+buoc|can\s+thiet)\b/.test(after) && !NEGATED_NEED_AFTER_RE.test(after)) {
+    if (/^\s*\(\s*(?:must\s+have|required|mandatory|essential|necessary|a\s+must)\s*\)/.test(after)) {
+      return { gov: true, onlyStart: false };
+    }
+    const outsideParens = after.replace(/\([^)]*\)/g, ' ');
+    if (/^[^,;.!?]{0,40}\b(?:required|essential|mandatory|necessary|a\s+must|bat\s+buoc|can\s+thiet)\b/.test(outsideParens) && !NEGATED_NEED_AFTER_RE.test(outsideParens)) {
       return { gov: true, onlyStart: false };
     }
   }
@@ -709,17 +713,21 @@ function hasGovWordForAnchor(plain, sentence, anchorStart, afterPlaceOffset, tok
 }
 
 function isNonEmploymentVisaSentence(plain) {
-  const hasExplicitWorkSponsor = /\b(?:work\s+visa|work\s+permit|immigration|employment|h-?1b|giay\s+phep\s+lao\s+dong|bao\s+lanh)\b/.test(plain);
+  const hasExplicitWorkSponsor = /\b(?:work\s+visa|work\s+permit|work\s+pass(?:es)?|employment\s+pass(?:es)?|s\s+pass(?:es)?|tech\s+pass(?:es)?|blue\s+cards?|skilled\s+worker\s+visas?|(?:tss|482)\s+visas?|immigration|employment|h-?1b|giay\s+phep\s+lao\s+dong|bao\s+lanh)\b/.test(plain);
   if (hasExplicitWorkSponsor) return false;
   const hasPaymentVisa = /\bvisa\s+(?:card|cards|debit|credit|payment|payments|fee|fees|billing|checkout|integration|api|gateway)\b|\b(?:mastercard|napas|amex|jcb|paypal|stripe|vnpay|momo|zalopay|credit|debit|payment|thanh\s+toan|the|cong\s+thanh\s+toan)\b[^.!;?\n]{0,30}\bvisa\b|\bvisa\b[^.!;?\n]{0,30}\b(?:mastercard|napas|amex|jcb|paypal|stripe|vnpay|momo|zalopay|credit|debit|card|cards|thanh\s+toan)\b/.test(plain);
   const hasTravelVisa = /\b(?:travel|tourist|visitor|business\s+trip|company\s+trip|trips?|conference|vacation|holiday|du\s+lich|cong\s+tac)\b[^.!;?\n]{0,30}\b(?:visa|visas|thi\s+thuc)\b|\b(?:visa|visas|thi\s+thuc)\b[^.!;?\n]{0,30}\b(?:trips?|travel|tourist|company\s+trip|business\s+trip|du\s+lich|cong\s+tac)\b/.test(plain);
   return hasPaymentVisa || hasTravelVisa;
 }
 
-function extractSponsorshipStatements(plain, { isQuestion, hasConditionalWord }) {
+const SPONSOR_PERMIT_SOURCE = '(?:visas?|work\\s+permits?|work\\s+pass(?:es)?|employment\\s+pass(?:es)?|s\\s+pass(?:es)?|tech\\s+pass(?:es)?|blue\\s+cards?|skilled\\s+worker\\s+visas?|(?:tss|482)\\s+visas?|h-?1b)';
+
+function extractSponsorshipStatements(sentence, plain, { isQuestion, hasConditionalWord }) {
   if (isNonEmploymentVisaSentence(plain)) return [];
   const hasEventSponsorOnly = /\b(?:event|events|brand|brands|project|projects|sports?|community|conference|conferences|charity|podcast)\s+sponsorship\b|\bsponsorship\s+(?:of|for)\s+(?:an?\s+|the\s+)?(?:event|events|brand|brands|project|projects|sports?|community|conference|conferences|charity|podcast)\b/.test(plain);
-  const hasTopic = /\b(?:visa|work\s+permit|immigration|employment|h-?1b)\s+sponsor(?:ship|s|ed|ing)?\b|\bvisa\s+(?:support|assistance)\b|\bsponsor(?:s|ed|ing)?\b[^.!;?\n]{0,35}\b(?:visas?|work\s+permits?|h-?1b)\b|\b(?:bao\s+lanh|ho\s+tro|tai\s+tro|xin)\b(?:\s+\w+){0,3}\s+(?:visa|thi\s+thuc|giay\s+phep\s+lao\s+dong)\b/.test(plain)
+  const hasEpSponsor = /\b(?:[Ss]ponsor|SPONSOR)(?:s|ed|ing|ship)?\b[^.!;?\n]{0,25}\bEP\b|\bEP\b[^.!;?\n]{0,25}\b(?:[Ss]ponsor|SPONSOR)(?:s|ed|ing|ship)?\b/.test(sentence);
+  const hasTopic = new RegExp(`\\b(?:visa|work\\s+permit|work\\s+pass|employment\\s+pass|s\\s+pass|tech\\s+pass|blue\\s+card|skilled\\s+worker\\s+visa|(?:tss|482)\\s+visa|immigration|employment|h-?1b)\\s+sponsor(?:ship|s|ed|ing)?\\b|\\b${SPONSOR_PERMIT_SOURCE}\\s+(?:support|assistance)\\b|\\bsponsor(?:s|ed|ing)?\\b[^.!;?\\n]{0,40}\\b${SPONSOR_PERMIT_SOURCE}\\b|\\b(?:bao\\s+lanh|ho\\s+tro|tai\\s+tro|xin)\\b(?:\\s+\\w+){0,3}\\s+(?:visa|thi\\s+thuc|giay\\s+phep\\s+lao\\s+dong)\\b`).test(plain)
+    || hasEpSponsor
     || (!hasEventSponsorOnly && /\bsponsorship\b/.test(plain) && /\b(?:requir(?:e\w*|ing)|need\w*|provid(?:e\w*|ing)|offer\w*|available|unable|without|now\s+or\s+in\s+the\s+future)\b/.test(plain));
   if (!hasTopic) return [];
 
@@ -820,7 +828,7 @@ function parseSentence(sentence) {
   const hasOptionalWord = OPTIONAL_WORD_RE.test(plain);
 
   const out = [];
-  out.push(...extractSponsorshipStatements(plain, { isQuestion, hasConditionalWord }));
+  out.push(...extractSponsorshipStatements(sentence, plain, { isQuestion, hasConditionalWord }));
 
   const tokens = tokenizeSentence(sentence);
   let hasPlaceOrUnnamedInSentence = false;
@@ -855,6 +863,29 @@ function parseSentence(sentence) {
         out.push({ kind: 'place', strong, countries: fwd.countries, regions: fwd.regions, unreadPlaces: [] });
         hasPlaceOrUnnamedInSentence = true;
       }
+    }
+  }
+
+  const BARE_LIVING_PLACE_RE = /\b(?:based|located|live|living|reside|residing)\s+(?:in|within|from)\b/gi;
+  BARE_LIVING_PLACE_RE.lastIndex = 0;
+  for (const m of sentence.matchAll(BARE_LIVING_PLACE_RE)) {
+    const anchorStart = m.index;
+    const anchorEnd = anchorStart + m[0].length;
+    const fwdIdx = tokenIndexAtOrAfter(tokens, anchorEnd);
+    const fwd = readPlaceListForward(tokens, fwdIdx, sentence, { isVietnamese });
+    if (fwd.isTimeZone || fwd.lastPlaceEnd === null) continue;
+    if (hasNegatedNeed(plain, anchorStart, anchorEnd, fwd.lastPlaceEnd)) continue;
+    const afterPlace = plain.slice(fwd.lastPlaceEnd);
+    const hasTrailingOnly = /^\s*(?:,\s*)?only\b/.test(afterPlace);
+    const hasTrailingBracketReq = /^\s*\(\s*(?:must\s+have|required|mandatory|essential|a\s+must)\s*\)/.test(afterPlace);
+    if (!hasTrailingOnly && !hasTrailingBracketReq) continue;
+    let strong = true;
+    if (isQuestion || hasConditionalWord || hasSubgroup || hasHelpBefore(plain, anchorStart) || fwd.orRelocate) {
+      strong = false;
+    }
+    if (fwd.countries.length > 0 || fwd.regions.length > 0) {
+      out.push({ kind: 'place', strong, countries: fwd.countries, regions: fwd.regions, unreadPlaces: [] });
+      hasPlaceOrUnnamedInSentence = true;
     }
   }
 
@@ -1075,16 +1106,28 @@ function statementCoversOwn(stmt, own) {
   });
 }
 
+const OPEN_LEAD_IN_RE = /\b(?:open\s+to|hiring|we\s+hire|looking\s+for|accepting\s+applications\s+from)\b(?:\s+(?:remote|qualified|talented|experienced|full-time|part-time|senior|junior|passionate|great|top|local|skilled)){0,4}\s+(?:candidates|applicants|people|developers?|engineers?|talent|contractors?|remote\s+workers?)\s+(?:(?:based|located|living|residing)\s+)?(?:in|from)\b/gi;
+const OPEN_SUBJ_RE = /\b(?:candidates|applicants|contractors|people|talent|remote\s+workers?|engineers?|developers?)\s+(?:(?:based|located|living|residing)\s+)?(?:in|from)\b/gi;
+
 function descriptionNamesOpenPlaces(description, own) {
   if (typeof description !== 'string' || !description.trim()) return false;
   for (const sentence of splitSentences(description)) {
     const plain = sentence.toLowerCase();
     if (EO_RE.test(plain)) continue;
-    if (/\b(?:not\s+welcome|cannot\s+apply|can't\s+apply|may\s+not\s+apply|unable\s+to\s+apply)\b/.test(plain)) continue;
+    if (/\b(?:not\s+welcome|cannot\s+apply|can't\s+apply|may\s+not\s+apply|unable\s+to\s+apply|not\s+open\s+to|not\s+hiring|not\s+accepting|no\s+longer\s+hiring|unable\s+to\s+hire|cannot\s+hire|can't\s+hire)\b/.test(plain)) continue;
     const tokens = tokenizeSentence(sentence);
     const isVietnamese = VI_SENTENCE_RE.test(plain);
-    const re = /\b(?:candidates|applicants|contractors|people|talent|remote\s+workers?|engineers?|developers?)\s+(?:(?:based|located|living|residing)\s+)?(?:in|from)\b/gi;
-    for (const m of sentence.matchAll(re)) {
+
+    OPEN_LEAD_IN_RE.lastIndex = 0;
+    for (const m of sentence.matchAll(OPEN_LEAD_IN_RE)) {
+      const fwdIdx = tokenIndexAtOrAfter(tokens, m.index + m[0].length);
+      const fwd = readPlaceListForward(tokens, fwdIdx, sentence, { isVietnamese });
+      if (fwd.countries.length === 0 && fwd.regions.length === 0) continue;
+      if (statementCoversOwn({ countries: fwd.countries, regions: fwd.regions }, own)) return true;
+    }
+
+    OPEN_SUBJ_RE.lastIndex = 0;
+    for (const m of sentence.matchAll(OPEN_SUBJ_RE)) {
       const fwdIdx = tokenIndexAtOrAfter(tokens, m.index + m[0].length);
       const fwd = readPlaceListForward(tokens, fwdIdx, sentence, { isVietnamese });
       if (fwd.countries.length === 0 && fwd.regions.length === 0) continue;
