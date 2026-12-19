@@ -222,9 +222,9 @@ function minSalary(value) {
 
 const FIRM_LIMIT_ALLOWED_KEYS = new Set([...FIRM_LIMIT_KEYS, 'countries']);
 
-function parseCountriesList(raw, label) {
-  if (!Array.isArray(raw) || raw.length === 0 || raw.length > 10) {
-    throw new UserError(`${label} must be a list of 1 to 10 country names or codes.`);
+function parseCountriesList(raw, label, max = 10) {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > max) {
+    throw new UserError(`${label} must be a list of 1 to ${max} country names or codes.`);
   }
   const resolved = new Set();
   for (const item of raw) {
@@ -423,6 +423,10 @@ export function upsertProfile(doc, input, now = new Date().toISOString(), { loca
   const parsedWorkTypes = enumList(search.workTypes, 'search.workTypes', WORK_TYPES);
   const parsedSeniority = enumList(search.seniority, 'search.seniority', SENIORITY);
   const parsedExcludedLevels = enumList(search.excludedLevels, 'search.excludedLevels', EXCLUDABLE_LEVELS);
+  const parsedWorkRightCountries = search.workRightCountries === undefined || search.workRightCountries === null
+    || (Array.isArray(search.workRightCountries) && search.workRightCountries.length === 0)
+    ? undefined
+    : parseCountriesList(search.workRightCountries, 'search.workRightCountries', 60);
   const levelOverlap = parsedExcludedLevels.filter((level) => parsedSeniority.includes(level));
   if (levelOverlap.length > 0) {
     throw new UserError(`search.excludedLevels cannot include ${levelOverlap.join(', ')} because ${levelOverlap.length === 1 ? 'it is' : 'they are'} also listed in search.seniority.`);
@@ -462,6 +466,7 @@ export function upsertProfile(doc, input, now = new Date().toISOString(), { loca
       ...(firmLimits !== undefined ? { firmLimits } : {}),
       ...(workTypeCountries !== undefined ? { workTypeCountries } : {}),
       ...(parsedExcludedLevels.length > 0 ? { excludedLevels: parsedExcludedLevels } : {}),
+      ...(parsedWorkRightCountries !== undefined ? { workRightCountries: parsedWorkRightCountries } : {}),
     },
     pdf: local ? { autoGenerate: false, ownPdf: local.file } : existing && !isLocalCvId(existing.cvId) ? existing.pdf : { autoGenerate: true, ownPdf: null },
     createdAt: existing ? existing.createdAt : now,

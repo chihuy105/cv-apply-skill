@@ -14,7 +14,7 @@ import {
 import { UNATTENDED_MATCH_PERCENT, currentCvDecision, decideCvForJob, recomputeCvDecision, resolveCvDecision } from './cv-match.mjs';
 import { readDescriptionText } from './descriptions.mjs';
 import { CASE_REFUSED, classifyLinkedInIssue } from './linkedin-guard.mjs';
-import { evaluateFirmLimits } from './firm-limits.mjs';
+import { decidedRuleIssue, evaluateFirmLimits } from './firm-limits.mjs';
 import { readLocalCv } from './local-cv.mjs';
 import { readGeneratedPdf } from './pdf.mjs';
 import { computeTopSuggestion, evaluateJobFeedback, loadEffectiveFeedback } from './rejection-learning.mjs';
@@ -951,10 +951,17 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
   const taken = new Set(queued.map((job) => companyKey(job.company)).filter(Boolean));
   const preGateCandidates = [];
   for (const job of allJobs.filter(isNewJob)) {
-    if (!unattendedRoute(job) || readDescriptionText(home, job) === null) continue;
+    const description = readDescriptionText(home, job);
+    if (!unattendedRoute(job) || description === null) continue;
     const decision = currentCvDecision(job, { home, profilesDoc });
     if (!decision) continue;
     if (VARIANT_ACTIONS.has(decision.action)) {
+      const ruleIssue = decidedRuleIssue(job, decision, profiles, { description });
+      if (ruleIssue) {
+        count(skipped, 'firm-limits');
+        addExcluded(job, 'firm-limits', ruleIssue);
+        continue;
+      }
       count(skipped, 'needs-variant');
       if (needsVariant.length < MAX_LISTED) needsVariant.push(job.id);
       addExcluded(job, 'needs-variant', 'Job needs a tailored CV variant.');
@@ -966,6 +973,12 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
       continue;
     }
     if (decision.needsReview === true || decision.unverifiedExternalCandidate === true) {
+      const ruleIssue = decidedRuleIssue(job, decision, profiles, { description });
+      if (ruleIssue) {
+        count(skipped, 'firm-limits');
+        addExcluded(job, 'firm-limits', ruleIssue);
+        continue;
+      }
       count(skipped, 'needs-review');
       if (needsReview.length < MAX_LISTED) needsReview.push(reviewSummary(job, decision));
       addExcluded(job, 'needs-review', reviewReasonsOf(decision).join(' '));
@@ -1198,6 +1211,7 @@ export function reportAutopilot(home, { since = null, now = new Date().toISOStri
       const decision = resolved.decision;
       if (!decision || decision.action !== 'use') return null;
       if (decision.needsReview === true || decision.unverifiedExternalCandidate === true) {
+        if (decidedRuleIssue(job, decision, profileList, { description })) return null;
         return reviewSummary(job, decision);
       }
       const jobCompanyKey = companyKey(job.company);

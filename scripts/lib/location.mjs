@@ -267,6 +267,21 @@ function getStateNameCountries() {
   return map;
 }
 
+export function regionContainsCountry(regionId, country) {
+  const members = REGION_MEMBERS[regionId];
+  return Boolean(members && typeof country === 'string' && members.has(country.trim().toUpperCase()));
+}
+
+export function regionLabel(regionId) {
+  return REGION_LABELS[regionId] ?? null;
+}
+
+export function stateNameCountries(name) {
+  const key = foldForMatch(name);
+  if (!key) return [];
+  return [...(getStateNameCountries().get(key) ?? [])];
+}
+
 function foldPlain(text) {
   return String(text ?? '')
     .normalize('NFKD')

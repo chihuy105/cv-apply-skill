@@ -774,11 +774,12 @@ export function evaluateSharedGates({
     }
     if (workType.warning) firmLimitWarnings.push(workType.warning);
   }
-  const levelReviewWarning = firmLimits.checks?.level?.firm && firmLimits.checks.level.status === 'unknown' && firmLimits.checks.level.reason
-    ? `Check with the user: ${firmLimits.checks.level.reason}`
-    : null;
+  const reviewWarningChecks = new Set(['level', 'workRights'].flatMap((name) => {
+    const check = firmLimits.checks?.[name];
+    return check?.firm && check.status === 'unknown' && check.reason ? [`Check with the user: ${check.reason}`] : [];
+  }));
   for (const item of firmLimits.reviewWarnings ?? []) {
-    if (item === levelReviewWarning) firmLimitWarnings.push(item);
+    if (reviewWarningChecks.has(item)) firmLimitWarnings.push(item);
   }
   const firmLimitAssumptions = firmLimits.assumptions;
 

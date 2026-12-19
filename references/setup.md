@@ -172,8 +172,9 @@ Then ask about where to search, one question at a time:
 2. Whether they want remote jobs only; when yes, set `workTypes` to `["remote"]`.
 3. Where hybrid or on-site work is fine when those work types are kept, saved as `workTypeCountries` with country names (for example `{"hybrid": ["Vietnam"]}`).
 4. Which job levels to skip, if any (such as internship or fresher).
-5. Which other countries to try, in order, for example Australia, Singapore, United Arab Emirates and United Kingdom; none is fine.
-6. When they named other countries: try them only while the countries before them found no job (`"locationMode": "fallback"`, recommended), or search every country every run (`"locationMode": "all"`).
+5. Which countries they can already work in without visa sponsorship, if they want cv-apply to skip jobs that need a visa or right to work elsewhere (`workRightCountries`); never take this from their address, CV or saved answers.
+6. Which other countries to try, in order, for example Australia, Singapore, United Arab Emirates and United Kingdom; none is fine.
+7. When they named other countries: try them only while the countries before them found no job (`"locationMode": "fallback"`, recommended), or search every country every run (`"locationMode": "all"`).
 
 For every location after the first, ask the user to run the same search on LinkedIn with only the location changed, picking the place from LinkedIn's location suggestions, and paste that URL too.
 Send each location to `profile upsert` as `{"searchUrl": "<the URL the user pasted for that place>"}`, adding `"name"` only when `location.name` is null: then ask for the place name as LinkedIn shows it in the search's Location filter, because the run checks it against that filter.
@@ -192,6 +193,7 @@ For each profile confirm, one at a time:
 - work type countries (`workTypeCountries`): optional object mapping a listed work type (`onsite`, `hybrid`, `remote`) to country names or ISO codes where that work type is allowed; a place in `locations` needs at least one allowed work type, and `firmLimits.workType` cannot be `false`
 - seniority: any of internship, entry, associate, mid-senior, director, executive (none means any)
 - excluded levels (`excludedLevels`): optional list of `internship`, `fresher`, `junior`, `associate`, `mid-senior`, `director`, `executive` (`fresher` covers fresher, new graduate and entry level; `junior` is separate; a level cannot be in both `seniority` and `excludedLevels`). Unlike the `seniority` filter sent to LinkedIn, `excludedLevels` is checked by cv-apply itself from the job's title and stated level lines, and a job with no stated level still passes.
+- work right countries (`workRightCountries`): optional list of up to 60 country names or ISO codes (saved as sorted 2-letter ISO codes) where the user can already work without visa sponsorship; when set, cv-apply skips jobs that clearly need visa sponsorship or a right to work or live in another country, and asks the user about unclear cases such as jobs that only say they do not sponsor visas or name no country.
 - posted within: day, week (default) or month
 - minimum salary: optional; amount, 3-letter currency code, period (year, month or hour), and optional `basis` (`gross` or `net`; omit when the user does not distinguish)
 - firm limits (`firmLimits`): optional object marking which fields stop `cv-apply` on its own if a job fails or does not say (`salary`, `country`, optional `countries` ISO codes/names when `country` is true, `seniority`, `workType`, `postedWithin`). Existing profiles keep behaving as before (`workTypes` enforced, other fields preference-only) until the user chooses firm limits.
