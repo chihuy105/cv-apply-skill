@@ -410,9 +410,33 @@ export async function printPage({ cdpUrl, host, WebSocketImpl, timeoutMs = PRINT
   }
 }
 
-export async function generatePdf({ home, profileId, input, agentBrowserVersion, browserFactory, now = () => new Date().toISOString(), clock = Date.now, sleep = sleepSync, WebSocketImpl = globalThis.WebSocket }) {
+function pdfTarget(home, profileId, jobId, { jobCopyState, findJob }) {
+  const profile = readDocument(home, 'profiles').profiles.find((item) => item.id === profileId) ?? null;
+  if (!jobId) return profile;
+  if (!profile) return null;
+  const job = findJob(readDocument(home, 'jobs'), jobId);
+  if (job.selectedProfileId !== profileId) {
+    throw new UserError(`Job ${job.id} is not shortlisted for search profile ${profileId}; run cv job-copy plan ${job.id} first.`);
+  }
+  const config = readDocument(home, 'config');
+  const state = jobCopyState({ config, job, profile });
+  if (!state.profile?.jobCopy) {
+    throw new UserError(`Job ${job.id} has no CV copy of its own ready; run cv job-copy plan ${job.id} first.`);
+  }
+  return state.profile;
+}
+
+export async function generatePdf({ home, profileId, jobId = null, input, agentBrowserVersion, browserFactory, now = () => new Date().toISOString(), clock = Date.now, sleep = sleepSync, WebSocketImpl = globalThis.WebSocket }) {
   assertNoApplyLock(home);
-  const profile = readDocument(home, 'profiles').profiles.find((item) => item.id === profileId);
+  const cleanJobId = typeof jobId === 'string' && jobId.trim() ? jobId.trim() : null;
+  const jobSuffix = cleanJobId ? ` --job ${cleanJobId}` : '';
+  const targetDeps = cleanJobId
+    ? {
+        jobCopyState: (await import('./job-copy.mjs')).jobCopyState,
+        findJob: (await import('./descriptions.mjs')).findJob,
+      }
+    : { jobCopyState: null, findJob: null };
+  const profile = pdfTarget(home, profileId, cleanJobId, targetDeps);
   if (profile && isLocalCvId(profile.cvId)) {
     throw new UserError(`Search profile ${profileId} uses a local PDF CV, which is already its CV file; cv-apply generates PDFs only from CVBuilderKit CVs.`);
   }
@@ -425,9 +449,9 @@ export async function generatePdf({ home, profileId, input, agentBrowserVersion,
   if (cached && normalizeCvUpdatedAt(cached.generated.cvUpdatedAt) === cvUpdatedAt) {
     const sample = findSampleContentInPdf(readFileSync(paths.pdf));
     if (sample.length > 0) {
-      throw new UserError(sampleContentReason(sample, `run pdf generate ${profileId} again with the CV's new updatedAt from list_cvs`));
+      throw new UserError(sampleContentReason(sample, `run pdf generate ${profileId}${jobSuffix} again with the CV's new updatedAt from list_cvs`));
     }
-    return { profileId, cvId: profile.cvId, cached: true, needsPrintLink: false, printLinkUnused: url !== null, pdf: cached };
+    return { profileId, ...(cleanJobId ? { jobId: cleanJobId } : {}), cvId: profile.cvId, cached: true, needsPrintLink: false, printLinkUnused: url !== null, pdf: cached };
   }
   const applicant = applicantOf(readDocument(home, 'config'));
   if (!applicant) throw new UserError('Save the applicant details first with applicant set --confirmed; cv-apply checks that name on the generated PDF.');
@@ -438,11 +462,12 @@ export async function generatePdf({ home, profileId, input, agentBrowserVersion,
   if (url === null) {
     return {
       profileId,
+      ...(cleanJobId ? { jobId: cleanJobId } : {}),
       cvId: profile.cvId,
       cached: false,
       needsPrintLink: true,
       stale: cached ? { cvUpdatedAt: cached.generated.cvUpdatedAt } : null,
-      note: `Call get_cv_print_link with cvId ${profile.cvId}, then run pdf generate ${profileId} again within 5 minutes with cvUpdatedAt and its url on stdin. Each print link uses one CVBuilderKit download.`,
+      note: `Call get_cv_print_link with cvId ${profile.cvId}, then run pdf generate ${profileId}${jobSuffix} again within 5 minutes with cvUpdatedAt and its url on stdin. Each print link uses one CVBuilderKit download.`,
     };
   }
   const href = checkPrintLink(url, profile.cvId);
@@ -483,7 +508,7 @@ export async function generatePdf({ home, profileId, input, agentBrowserVersion,
     const result = checkGeneratedPdf(buffer, applicant);
     withLock(home, () => {
       assertNoApplyLock(home);
-      const fresh = readDocument(home, 'profiles').profiles.find((item) => item.id === profileId);
+      const fresh = pdfTarget(home, profileId, cleanJobId, targetDeps);
       if (!fresh || fresh.pdf?.autoGenerate !== true || fresh.cvId !== profile.cvId) throw new UserError('The search profile changed while its PDF was being generated; nothing was saved.');
       const meta = { cvId: profile.cvId, cvUpdatedAt, generatedAt: now(), sha256: sha256(buffer), bytes: buffer.length, pages: result.pages };
       writeFileSync(tmpMeta, `${JSON.stringify(meta, null, 2)}\n`, { mode: 0o600 });
@@ -499,7 +524,7 @@ export async function generatePdf({ home, profileId, input, agentBrowserVersion,
   }
   const saved = readGeneratedPdf(home, profile.cvId);
   if (!saved) throw new UserError('The generated PDF could not be read back; nothing usable was saved.');
-  return { profileId, cvId: profile.cvId, cached: false, needsPrintLink: false, pdf: saved };
+  return { profileId, ...(cleanJobId ? { jobId: cleanJobId } : {}), cvId: profile.cvId, cached: false, needsPrintLink: false, pdf: saved };
 }
 
 class PdfName {

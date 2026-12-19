@@ -18,6 +18,7 @@ import {
   readEntryOwner,
 } from './browser-apply.mjs';
 import { readApprovedInboxEntry } from './inbox.mjs';
+import { jobCopyOf, jobCopyState } from './job-copy.mjs';
 import { computeTopSuggestion, evaluateJobFeedback, loadEffectiveFeedback } from './rejection-learning.mjs';
 import { UserError, assertNoApplyLock, readDocument, readOptionalDocument, updateDocument, withLock, writeDocument } from './store.mjs';
 
@@ -182,12 +183,17 @@ export function buildMcpPayload(entry, job = null) {
   if (location) payload.location = location;
   const workType = entry.workType ?? job?.workType ?? null;
   if (MCP_WORK_TYPES.has(workType)) payload.workType = workType;
+  const appendNote = (note) => {
+    if (note && !payload.notes.includes(note)) payload.notes = payload.notes ? `${payload.notes} ${note}` : note;
+  };
   if (entry.cvId && !hasLocalPrefix(entry.cvId)) {
     payload.cvId = entry.cvId;
+    if (typeof entry.cvTitle === 'string' && entry.cvTitle.trim() && typeof entry.basedOnCvTitle === 'string' && entry.basedOnCvTitle.trim()) {
+      appendNote(`CV used: ${entry.cvTitle.trim()}, made for this job from ${entry.basedOnCvTitle.trim()}.`);
+    }
   } else if (entry.cvId && typeof entry.cvTitle === 'string' && entry.cvTitle.trim()) {
     // CVBuilderKit does not know the user's own PDF CVs, so the dashboard shows which one was used in the notes.
-    const used = `CV used: ${entry.cvTitle.trim()} (the user's own PDF CV, kept on their computer).`;
-    if (!payload.notes.includes(used)) payload.notes = payload.notes ? `${payload.notes} ${used}` : used;
+    appendNote(`CV used: ${entry.cvTitle.trim()} (the user's own PDF CV, kept on their computer).`);
   }
   return payload;
 }
@@ -642,6 +648,14 @@ export function recordApplication(home, input, { now = new Date().toISOString(),
     const findById = (id) => (id ? profiles.find((item) => item && item.id === id) ?? null : null);
     const findByCv = (id) => (id ? profiles.find((item) => item && item.cvId === id) ?? null : null);
 
+    const accountEmail = browserMatch
+      ? readEntryOwner(browserMatch, 'Open browser application')
+      : sync.accountEmail;
+
+    const approvedInbox = accountEmail
+      ? (readApprovedInboxEntry(home, accountEmail, resolvedJobId) ?? (rawJobId && rawJobId !== resolvedJobId ? readApprovedInboxEntry(home, accountEmail, rawJobId) : null))
+      : null;
+
     let profileId = null;
     let cvId = null;
     let areaProfile = null;
@@ -676,6 +690,18 @@ export function recordApplication(home, input, { now = new Date().toISOString(),
       areaProfile = profileById;
     }
 
+    if (!hasExplicitCvId && openHandoff?.cvId && openHandoff.profileId === profileId && jobCopyOf(canonicalJob, openHandoff.cvId)) {
+      cvId = openHandoff.cvId;
+    } else if (!hasExplicitCvId && !openHandoff?.cvId && !approvedInbox && canonicalJob && profileId === canonicalJob.selectedProfileId) {
+      const effective = jobCopyState({ config: readDocument(home, 'config'), job: canonicalJob, profile: findById(profileId) }).profile;
+      if (effective?.jobCopy) cvId = effective.cvId;
+    }
+    const usedCopy = canonicalJob ? jobCopyOf(canonicalJob, cvId) : null;
+    if (usedCopy) {
+      profileId = profileId ?? usedCopy.profileId;
+      areaProfile = findById(usedCopy.profileId) ?? areaProfile;
+    }
+
     if (canonicalJob) {
       canonicalJob.status = 'applied';
       canonicalJob.closedAt = null;
@@ -698,14 +724,6 @@ export function recordApplication(home, input, { now = new Date().toISOString(),
     const outOfArea = areaProfile !== null && !jobFitsProfile(canonicalJob, areaProfile, { home, profilesDoc: { profiles } });
     const warning = outOfArea ? `This job is outside ${areaProfile.cvTitle}'s areas.` : null;
 
-    const accountEmail = browserMatch
-      ? readEntryOwner(browserMatch, 'Open browser application')
-      : sync.accountEmail;
-
-    const approvedInbox = accountEmail
-      ? (readApprovedInboxEntry(home, accountEmail, resolvedJobId) ?? (rawJobId && rawJobId !== resolvedJobId ? readApprovedInboxEntry(home, accountEmail, rawJobId) : null))
-      : null;
-
     const detectedSite = source === 'manual'
       ? (openHandoff?.site && openHandoff?.siteLabel
         ? { site: openHandoff.site, siteLabel: openHandoff.siteLabel }
@@ -718,6 +736,7 @@ export function recordApplication(home, input, { now = new Date().toISOString(),
       accountEmail,
       profileId,
       cvId,
+      ...(usedCopy ? { basedOnCvId: usedCopy.sourceCvId, basedOnCvTitle: usedCopy.sourceTitle } : {}),
       title,
       company,
       url,
@@ -725,7 +744,7 @@ export function recordApplication(home, input, { now = new Date().toISOString(),
       ...(detectedSite ? { site: detectedSite.site, siteLabel: detectedSite.siteLabel } : {}),
       location,
       workType: MCP_WORK_TYPES.has(canonicalJob.workType) ? canonicalJob.workType : null,
-      cvTitle: areaProfile && typeof areaProfile.cvTitle === 'string' ? areaProfile.cvTitle : null,
+      cvTitle: usedCopy ? (usedCopy.title ?? null) : (areaProfile && typeof areaProfile.cvTitle === 'string' ? areaProfile.cvTitle : null),
       appliedDate,
       localDate: localDateOf(now, timeZone),
       submittedAt: now,
@@ -798,6 +817,10 @@ export function addSubmittedApplication(jobsDoc, appsDoc, pending, { notes, now 
     accountEmail,
     profileId: pending.profileId ?? null,
     cvId: pending.cvId ?? null,
+    ...(typeof pending.basedOnCvId === 'string' ? {
+      basedOnCvId: pending.basedOnCvId,
+      basedOnCvTitle: typeof pending.basedOnCvTitle === 'string' ? pending.basedOnCvTitle : null,
+    } : {}),
     title: pending.title,
     company: pending.company,
     url: pending.url ?? null,

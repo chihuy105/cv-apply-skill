@@ -1,0 +1,1106 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { bindApplicationsAccount, buildMcpPayload, recordApplication } from '../scripts/lib/applications.mjs';
+import { beginSubmit, completeSubmit, issueToken, prepareApply } from '../scripts/lib/apply.mjs';
+import { shortlistAutopilot } from '../scripts/lib/autopilot.mjs';
+import { buildCvDecisionRecord, decideCvForJob } from '../scripts/lib/cv-match.mjs';
+import { writeJobDescription } from '../scripts/lib/descriptions.mjs';
+import { parseGreenhouseForm } from '../scripts/lib/forms.mjs';
+import { prepareHandoff } from '../scripts/lib/handoff.mjs';
+import { ingestInboxList, verifyInboxApproval } from '../scripts/lib/inbox.mjs';
+import {
+  JOB_COPY_TAG,
+  checkJobCopy,
+  disableJobCopy,
+  enableJobCopy,
+  listJobCopies,
+  planJobCopy,
+  recordJobCopy,
+  redoJobCopy,
+  setJobCopySource,
+  skipJobCopy,
+} from '../scripts/lib/job-copy.mjs';
+import { addLocalCv } from '../scripts/lib/local-cv.mjs';
+import { generatePdf } from '../scripts/lib/pdf.mjs';
+import { answerQuestion, saveForm } from '../scripts/lib/questions.mjs';
+import {
+  enableApply,
+  enableAutopilot,
+  enableUnattended,
+  setApplicant,
+  upsertProfile,
+  useAutoPdf,
+  useOwnPdf,
+} from '../scripts/lib/settings.mjs';
+import { UserError, acquireApplyLock, initHome, readDocument, updateDocument, withLock } from '../scripts/lib/store.mjs';
+import { buildPdf } from './helpers/pdf-fixtures.mjs';
+
+const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
+const greenhouseRaw = readFileSync(new URL('./fixtures/greenhouse-questions.json', import.meta.url), 'utf8');
+const NOW = '2026-12-01T10:00:00.000Z';
+const LATER = '2026-12-02T10:00:00.000Z';
+const TZ = 'Asia/Ho_Chi_Minh';
+const SCREEN_SHA = 'a'.repeat(64);
+const ACCOUNT_EMAIL = 'jane@example.com';
+const LIVE_ACCOUNT = { account: { email: ACCOUNT_EMAIL } };
+const CLEAN_PDF = buildPdf(['Jane Doe Backend Engineer Python PostgreSQL Docker AWS CI/CD Redis 6 years']);
+
+function sha256(buf) {
+  return createHash('sha256').update(buf).digest('hex');
+}
+
+function makeHome(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'cv-apply-job-copy-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const home = join(dir, 'home');
+  initHome(home);
+  return home;
+}
+
+function runCli(home, args, input = undefined) {
+  return spawnSync(process.execPath, [cliPath, ...args], {
+    env: { ...process.env, CV_APPLY_HOME: home, TZ: 'UTC' },
+    input,
+    encoding: 'utf8',
+  });
+}
+
+function writeAutoPdf(home, cvId, updatedAt = NOW, buf = CLEAN_PDF) {
+  mkdirSync(join(home, 'pdfs/auto'), { recursive: true, mode: 0o700 });
+  writeFileSync(join(home, `pdfs/auto/${cvId}.pdf`), buf, { mode: 0o600 });
+  writeFileSync(
+    join(home, `pdfs/auto/${cvId}.json`),
+    `${JSON.stringify({ cvId, cvUpdatedAt: updatedAt, generatedAt: NOW, sha256: sha256(buf), bytes: buf.length, pages: 1 }, null, 2)}\n`,
+    { mode: 0o600 },
+  );
+}
+
+function readyGreenhouseFixture() {
+  const parsed = JSON.parse(greenhouseRaw);
+  parsed.compliance = parsed.compliance.filter((block) => block.type === 'eeoc');
+  return JSON.stringify(parsed);
+}
+
+function makeFreshDecision(home, job, overrides = {}) {
+  const profilesDoc = readDocument(home, 'profiles');
+  return buildCvDecisionRecord(
+    home,
+    profilesDoc,
+    job,
+    {
+      action: 'use',
+      cvId: 'cv-backend-1',
+      profileId: 'backend',
+      overlapPercent: 80,
+      jobTags: ['Backend', 'Python', 'PostgreSQL', 'AWS', 'Kubernetes', 'Redis'],
+      jobTagSource: 'input',
+      matchedTags: ['Backend', 'Python', 'PostgreSQL', 'AWS'],
+      matchedSkills: ['Python', 'PostgreSQL', 'AWS'],
+      matchedRoles: ['Backend'],
+      missingTags: ['Kubernetes', 'Redis'],
+      missingSkills: ['Kubernetes', 'Redis'],
+      missingMustHaves: ['Kubernetes'],
+      ...overrides,
+    },
+    NOW,
+  );
+}
+
+function makeSourceCv({ summaryText = 'Backend engineer with six years building Python services.', id = 'cv-backend-1' } = {}) {
+  return {
+    id,
+    title: 'Backend CV',
+    parseStatus: 'ready',
+    templateId: 'tpl-classic',
+    updatedAt: NOW,
+    data: {
+      header: {
+        name: 'Jane Doe',
+        headline: 'Backend Engineer',
+        contacts: [{ id: 'c1', icon: 'mail', label: 'jane@example.com' }],
+      },
+      sections: [
+        {
+          id: 's-sum',
+          type: 'summary',
+          title: 'Summary',
+          items: [{ id: 'sum-1', kind: 'text', text: summaryText }],
+        },
+        {
+          id: 's-exp',
+          type: 'experience',
+          title: 'Experience',
+          items: [
+            {
+              id: 'exp-1',
+              kind: 'entry',
+              title: 'Senior Backend Engineer',
+              subtitle: 'Acme',
+              bullets: ['Built Python APIs with Redis caching and reduced latency.'],
+            },
+          ],
+        },
+        {
+          id: 's-skills',
+          type: 'skills',
+          title: 'Skills',
+          items: [
+            { id: 'sk-1', label: 'Python' },
+            { id: 'sk-2', label: 'PostgreSQL' },
+          ],
+        },
+        {
+          id: 's-matrix',
+          type: 'skillMatrix',
+          title: 'Platforms',
+          items: [{ id: 'mx-1', label: 'Cloud & CI', value: 'Docker, AWS • CI/CD' }],
+        },
+        {
+          id: 's-groups',
+          type: 'skillGroups',
+          title: 'Tools',
+          items: [
+            {
+              id: 'gr-1',
+              label: 'Data & APIs',
+              entries: [{ id: 'e-1', name: 'REST API / SQL', description: 'Linux' }],
+            },
+          ],
+        },
+        {
+          id: 's-rated',
+          type: 'ratedItems',
+          title: 'Languages',
+          items: [{ id: 'rt-1', label: 'English' }],
+        },
+      ],
+    },
+  };
+}
+
+function makeListCvs(extra = [], sourceUpdatedAt = NOW) {
+  return {
+    account: { email: ACCOUNT_EMAIL },
+    cvs: [
+      {
+        id: 'cv-backend-1',
+        title: 'Backend CV',
+        updatedAt: sourceUpdatedAt,
+        parseStatus: 'ready',
+        templateId: 'tpl-classic',
+        tags: ['backend', 'python', 'postgresql', 'aws'],
+      },
+      ...extra,
+    ],
+  };
+}
+
+function seedFormAndAnswers(home, jobId) {
+  const form = parseGreenhouseForm(readyGreenhouseFixture());
+  saveForm(home, jobId, {
+    source: 'greenhouse',
+    formUrl: `https://job-boards.greenhouse.io/examplecorp/jobs/${jobId.split(':')[1]}`,
+    readFrom: `https://boards-api.greenhouse.io/v1/boards/examplecorp/jobs/${jobId.split(':')[1]}?questions=true`,
+    fetchedAt: NOW,
+    ...form,
+  });
+  const answers = [
+    { questionId: form.fields.find((f) => f.fieldKey === 'question_1002').questionId, value: 'No', scope: 'never' },
+    { questionId: form.fields.find((f) => f.fieldKey === 'question_1003').questionId, value: 'No', scope: 'region' },
+    { questionId: form.fields.find((f) => f.fieldKey === 'question_1004').questionId, value: 'No', scope: 'never' },
+    { questionId: form.fields.find((f) => f.fieldKey === 'question_1005').questionId, value: 'Canada', scope: 'never' },
+    { questionId: form.fields.find((f) => f.fieldKey === 'question_1007').questionId, value: 5, scope: 'global' },
+    { questionId: form.fields.find((f) => f.fieldKey === 'question_1011').questionId, value: true, scope: 'never' },
+  ];
+  for (const item of answers) {
+    answerQuestion(home, { jobId, ...item }, { now: NOW });
+  }
+}
+
+function setupReadyHome(t, { withPdf = true, withDescription = true, withForm = true } = {}) {
+  const home = makeHome(t);
+  const jobId = 'greenhouse:4012345';
+  const profileId = 'backend';
+  const cvId = 'cv-backend-1';
+
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(
+      doc,
+      {
+        id: profileId,
+        name: 'Backend',
+        description: 'Backend Python roles',
+        cvId,
+        cvTitle: 'Backend CV',
+        yearsOfExperience: 6,
+        tags: ['Backend', 'Python', 'PostgreSQL', 'AWS'],
+        search: {
+          keywords: ['Python'],
+          locations: ['Remote, Canada'],
+          workTypes: ['remote'],
+          seniority: ['mid-senior'],
+          postedWithin: 'week',
+        },
+      },
+      NOW,
+    );
+    useAutoPdf(doc, profileId);
+  });
+  if (withPdf) writeAutoPdf(home, cvId);
+
+  updateDocument(home, 'config', (config) => {
+    setApplicant(
+      config,
+      {
+        firstName: 'Jane',
+        lastName: 'Doe',
+        email: ACCOUNT_EMAIL,
+        phone: '+1 555 0100',
+        location: 'Remote, Canada',
+        currentCompany: 'Current Co',
+        links: [{ label: 'LinkedIn', url: 'https://www.linkedin.com/in/janedoe' }],
+        cvId,
+      },
+      { confirmed: true, now: NOW },
+    );
+    enableApply(config, 'greenhouse', false, NOW);
+    config.autoSubmit.dailyCap = 3;
+    config.autoSubmit.riskAcceptedAt = NOW;
+    config.connector = { verifiedAt: NOW, cvCount: 1 };
+    config.browser = { profileDir: 'browser-profile', signedInAt: NOW, agentBrowserVersion: '0.38.1' };
+  });
+
+  updateDocument(home, 'jobs', (doc) => {
+    const entry = {
+      id: jobId,
+      source: 'greenhouse',
+      sourceId: '4012345',
+      board: 'examplecorp',
+      url: 'https://job-boards.greenhouse.io/examplecorp/jobs/4012345',
+      title: 'Backend Engineer (Python)',
+      company: 'Example Corp',
+      location: 'Remote, Canada',
+      status: 'potential',
+      selectedProfileId: profileId,
+      workType: 'remote',
+      descriptionSha256: null,
+      alternates: [],
+    };
+    if (withDescription) {
+      writeJobDescription(
+        home,
+        entry,
+        'Looking for Backend Engineer with Python, PostgreSQL, AWS, Docker, Redis, CI/CD, and Kubernetes.',
+        { source: 'board-api', now: NOW },
+      );
+    }
+    entry.cvDecision = makeFreshDecision(home, entry);
+    doc.jobs[jobId] = entry;
+  });
+
+  if (withForm) seedFormAndAnswers(home, jobId);
+  bindApplicationsAccount(home, LIVE_ACCOUNT, { now: NOW });
+
+  return { home, jobId, profileId, cvId };
+}
+
+function makeDraftFromPlan(plan, overrides = {}) {
+  return {
+    sourceCvId: plan.source.cvId,
+    templateId: plan.source.templateId,
+    targetCategory: plan.targetCategory,
+    title: plan.title,
+    tags: plan.tags,
+    headline: 'Backend Engineer',
+    summary: 'Backend engineer with 6 years building Python and Redis services.',
+    skillSections: [
+      {
+        type: 'skills',
+        title: 'Core Skills',
+        items: [{ label: 'Python' }, { label: 'Redis' }, { label: 'PostgreSQL' }],
+      },
+      {
+        type: 'skillMatrix',
+        title: 'Cloud & CI',
+        items: [{ label: 'Platforms', value: 'Docker • CI/CD | AWS' }],
+      },
+      {
+        type: 'skillGroups',
+        title: 'Backend Tools',
+        items: [{ label: 'APIs', entries: [{ name: 'REST API / SQL', description: 'Linux' }] }],
+      },
+    ],
+    ...overrides,
+  };
+}
+
+function createAndRecordCopy(home, jobId, copyCvId, { verdict = 'passed', note = 'Looks accurate.', listCvs = makeListCvs(), draftOverrides = {} } = {}) {
+  const plan = planJobCopy(home, jobId, listCvs, { now: NOW, timeZone: TZ });
+  assert.equal(plan.action, 'create');
+  const source = makeSourceCv({ id: plan.source.cvId });
+  const draft = makeDraftFromPlan(plan, draftOverrides);
+  const check = checkJobCopy(home, jobId, { source, draft, review: { verdict, note } }, { now: NOW });
+  assert.equal(check.ok, true);
+  const recorded = recordJobCopy(home, jobId, {
+    cvId: copyCvId,
+    title: plan.title,
+    protectedFieldsMatch: true,
+    basedOn: { cvId: plan.source.cvId },
+    data: { sections: draft.skillSections },
+  }, { now: NOW });
+  assert.equal(recorded.recorded, true);
+  writeAutoPdf(home, copyCvId);
+  return { plan, draft, check, recorded };
+}
+
+test('1. switch off leaves prepareApply output unchanged even with job.jobCopy present and status shows on false', (t) => {
+  const { home, jobId } = setupReadyHome(t);
+  const statusRes = runCli(home, ['status']);
+  assert.equal(statusRes.status, 0, statusRes.stderr);
+  assert.equal(JSON.parse(statusRes.stdout).jobCopy.on, false);
+
+  const baseline = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[jobId].jobCopy = {
+      planned: { profileId: 'backend', sourceCvId: 'cv-backend-1', title: 'Old' },
+      current: {
+        cvId: 'cv-copy-old',
+        title: 'Old Copy',
+        profileId: 'backend',
+        sourceCvId: 'cv-backend-1',
+        sourceTitle: 'Backend CV',
+        sourceUpdatedAt: NOW,
+        descriptionSha256: doc.jobs[jobId].descriptionSha256,
+        review: { verdict: 'passed', note: 'ok', protectedFieldsMatch: true, reviewedAt: NOW },
+        changes: {},
+        missing: [],
+        createdAt: NOW,
+        staleReason: null,
+      },
+    };
+  });
+  const withJobCopy = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.deepEqual(withJobCopy, baseline);
+});
+
+test('2. switch on without copy fails only pdf gate naming cv job-copy plan and keeps shortlistAutopilot identical', (t) => {
+  const offSetup = setupReadyHome(t, { withForm: false });
+  const onSetup = setupReadyHome(t, { withForm: false });
+
+  for (const { home, jobId } of [offSetup, onSetup]) {
+    updateDocument(home, 'config', (config) => {
+      enableUnattended(config, true, NOW);
+      enableAutopilot(config, true, NOW);
+    });
+    updateDocument(home, 'jobs', (doc) => {
+      const base = doc.jobs[jobId];
+      doc.jobs['greenhouse:4012399'] = {
+        ...base,
+        id: 'greenhouse:4012399',
+        sourceId: '4012399',
+        url: 'https://job-boards.greenhouse.io/examplecorp/jobs/4012399',
+        company: 'Second Corp',
+        status: 'new',
+        selectedProfileId: null,
+      };
+      delete doc.jobs[jobId];
+    });
+  }
+  updateDocument(onSetup.home, 'config', (config) => enableJobCopy(config, NOW));
+
+  const offShortlist = shortlistAutopilot(offSetup.home, { now: NOW, timeZone: TZ });
+  const onShortlist = shortlistAutopilot(onSetup.home, { now: NOW, timeZone: TZ });
+  assert.deepEqual(onShortlist.selected, offShortlist.selected);
+  assert.deepEqual(onShortlist.skipped, offShortlist.skipped);
+
+  const { home, jobId } = setupReadyHome(t);
+  updateDocument(home, 'config', (config) => enableJobCopy(config, NOW));
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(plan.ready, false);
+  const failing = plan.gates.filter((g) => !g.ok);
+  assert.deepEqual(failing.map((g) => g.gate), ['pdf']);
+  assert.match(failing[0].reason, /cv job-copy plan/);
+});
+
+test('3. plan covers every action, refuses wrong account, and works unattended while pacing blocks send', (t) => {
+  const { home, jobId } = setupReadyHome(t);
+  const listCvs = makeListCvs();
+
+  assert.equal(planJobCopy(home, jobId, listCvs, { now: NOW, timeZone: TZ }).action, 'off');
+
+  updateDocument(home, 'config', (config) => enableJobCopy(config, NOW));
+  assert.throws(
+    () => planJobCopy(home, jobId, { account: { email: 'other@example.com' }, cvs: listCvs.cvs }, { now: NOW, timeZone: TZ }),
+    /bound to jane@example\.com/,
+  );
+
+  // approved
+  ingestInboxList(home, {
+    account: { email: ACCOUNT_EMAIL },
+    pages: [{
+      account: { email: ACCOUNT_EMAIL },
+      hasMore: false,
+      jobs: [{
+        id: 'app-1',
+        externalJobKey: jobId,
+        inboxState: 'approved',
+        inboxRevision: 'rev-1',
+        cvId: 'cv-backend-1',
+        cvVersion: 1,
+        jobUrl: 'https://job-boards.greenhouse.io/examplecorp/jobs/4012345',
+        selectedAnswerIds: [],
+        materialHash: 'h1',
+      }],
+    }],
+  }, { now: NOW });
+  assert.equal(planJobCopy(home, jobId, listCvs, { now: NOW, timeZone: TZ }).action, 'approved');
+  ingestInboxList(home, {
+    account: { email: ACCOUNT_EMAIL },
+    pages: [{
+      account: { email: ACCOUNT_EMAIL },
+      hasMore: false,
+      jobs: [{
+        id: 'app-1',
+        externalJobKey: jobId,
+        inboxState: 'rejected',
+        inboxRevision: 'rev-2',
+        cvId: 'cv-backend-1',
+        cvVersion: 1,
+        jobUrl: 'https://job-boards.greenhouse.io/examplecorp/jobs/4012345',
+        selectedAnswerIds: [],
+        materialHash: 'h1',
+      }],
+    }],
+  }, { now: NOW });
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[jobId].status = 'potential';
+    doc.jobs[jobId].selectedProfileId = 'backend';
+  });
+
+  // skipped
+  skipJobCopy(home, jobId, { now: NOW });
+  assert.equal(planJobCopy(home, jobId, listCvs, { now: NOW, timeZone: TZ }).action, 'skipped');
+  redoJobCopy(home, jobId);
+
+  // not-eligible for failed firm limit
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[jobId].workType = 'onsite';
+  });
+  const notEligible = planJobCopy(home, jobId, listCvs, { now: NOW, timeZone: TZ });
+  assert.equal(notEligible.action, 'not-eligible');
+  assert.equal(notEligible.blockers[0].gate, 'worktype');
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[jobId].workType = 'remote';
+  });
+
+  // no-description
+  const noDescJobId = 'greenhouse:4012346';
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[noDescJobId] = {
+      ...doc.jobs[jobId],
+      id: noDescJobId,
+      sourceId: '4012346',
+      url: 'https://job-boards.greenhouse.io/examplecorp/jobs/4012346',
+      descriptionFile: null,
+      descriptionSha256: null,
+      jobCopy: undefined,
+    };
+    doc.jobs[noDescJobId].cvDecision = makeFreshDecision(home, doc.jobs[noDescJobId]);
+  });
+  assert.equal(planJobCopy(home, noDescJobId, listCvs, { now: NOW, timeZone: TZ }).action, 'no-description');
+
+  // choose-source when source is missing or not ready
+  const choose = planJobCopy(home, jobId, { account: { email: ACCOUNT_EMAIL }, cvs: [{ id: 'cv-other', title: 'Other Ready', updatedAt: NOW, parseStatus: 'ready' }] }, { now: NOW, timeZone: TZ });
+  assert.equal(choose.action, 'choose-source');
+  assert.equal(choose.options.length, 1);
+
+  // unattended plan works while pacing would block a send
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[jobId].cvDecision = makeFreshDecision(home, doc.jobs[jobId], {
+      missingMustHaves: [],
+      missingSkills: ['Kubernetes'],
+      missingTags: ['Kubernetes'],
+      needsReview: false,
+    });
+  });
+  updateDocument(home, 'config', (config) => enableUnattended(config, true, NOW));
+  updateDocument(home, 'pending', (doc) => {
+    doc.limits = { pacing: { lastSubmitAt: NOW, nextAt: { any: LATER, greenhouse: LATER } } };
+  });
+  const created = planJobCopy(home, jobId, listCvs, { unattended: true, now: NOW, timeZone: TZ });
+  assert.equal(created.action, 'create');
+  assert.equal(created.tags[0], JOB_COPY_TAG);
+
+  // waiting when fresh flagged draft exists in unattended mode
+  const flaggedCheck = checkJobCopy(home, jobId, {
+    source: makeSourceCv(),
+    draft: makeDraftFromPlan(created),
+    review: { verdict: 'flagged', note: 'Needs human eye.' },
+  }, { now: NOW });
+  assert.equal(flaggedCheck.ok, true);
+  assert.equal(planJobCopy(home, jobId, listCvs, { unattended: true, now: NOW, timeZone: TZ }).action, 'waiting');
+
+  // reuse when recorded, waiting in unattended when flagged
+  recordJobCopy(home, jobId, {
+    cvId: 'cv-copy-1',
+    title: created.title,
+    protectedFieldsMatch: true,
+    basedOn: { cvId: 'cv-backend-1' },
+  }, { now: NOW });
+  const listWithCopy = makeListCvs([{ id: 'cv-copy-1', title: created.title, updatedAt: NOW, parseStatus: 'ready', tags: [JOB_COPY_TAG] }]);
+  assert.equal(planJobCopy(home, jobId, listWithCopy, { now: NOW, timeZone: TZ }).action, 'reuse');
+  assert.equal(planJobCopy(home, jobId, listWithCopy, { unattended: true, now: NOW, timeZone: TZ }).action, 'waiting');
+});
+
+test('4. check enforces honesty rules and accepts supported reorder, aliases, CI/CD, experience skills and yearsOfExperience', (t) => {
+  const { home, jobId } = setupReadyHome(t);
+  updateDocument(home, 'config', (config) => enableJobCopy(config, NOW));
+  const plan = planJobCopy(home, jobId, makeListCvs(), { now: NOW, timeZone: TZ });
+  assert.equal(plan.action, 'create');
+  const source = makeSourceCv();
+
+  // refuses added skill, summary tech, group label tech, new number, ratedItems, replaceRatedSectionIds
+  const bad = checkJobCopy(home, jobId, {
+    source,
+    draft: makeDraftFromPlan(plan, {
+      headline: 'Backend Engineer 99',
+      summary: 'Built GraphQL services for 12 years.',
+      replaceRatedSectionIds: ['s-rated'],
+      skillSections: [
+        { type: 'skills', title: 'Skills', items: [{ label: 'Kubernetes' }] },
+        { type: 'skillGroups', title: 'Systems', items: [{ label: 'Rust Systems', entries: [{ name: 'Python', description: '' }] }] },
+        { type: 'ratedItems', title: 'Languages', items: [{ label: 'English' }] },
+      ],
+    }),
+    review: { verdict: 'passed', note: 'bad' },
+  }, { now: NOW });
+  assert.equal(bad.ok, false);
+  assert.equal(bad.action, 'fix-draft');
+  const badFields = bad.problems.map((p) => `${p.field}:${p.value}`);
+  assert.ok(badFields.some((entry) => entry.includes('Kubernetes')));
+  assert.ok(badFields.some((entry) => entry.includes('summary:graphql')));
+  assert.ok(badFields.some((entry) => entry.includes('summary:12')));
+  assert.ok(badFields.some((entry) => entry.includes('headline:99')));
+  assert.ok(badFields.some((entry) => entry.includes('label:rust')));
+  assert.ok(bad.problems.some((p) => p.field === 'replaceRatedSectionIds'));
+  assert.ok(bad.problems.some((p) => p.value === 'ratedItems'));
+
+  // accepts reorder, alias (Postgres), CI/CD, Redis from experience bullet, and yearsOfExperience (6)
+  const goodDraft = makeDraftFromPlan(plan, {
+    headline: 'Senior Backend Engineer (6 years)',
+    summary: 'Backend engineer with 6 years building Python and Redis services.',
+    skillSections: [
+      {
+        type: 'skills',
+        title: 'Skills',
+        items: [{ label: 'Redis' }, { label: 'Postgres' }, { label: 'Python' }],
+      },
+      {
+        type: 'skillMatrix',
+        title: 'Delivery',
+        items: [{ label: 'Cloud', value: 'CI/CD, Docker, AWS' }],
+      },
+    ],
+  });
+  const good = checkJobCopy(home, jobId, {
+    source,
+    draft: goodDraft,
+    review: { verdict: 'passed', note: 'All facts match.' },
+  }, { now: NOW });
+  assert.equal(good.ok, true);
+  assert.equal(good.verdict, 'passed');
+  assert.equal(good.changes.headline.from, 'Backend Engineer');
+  assert.equal(good.changes.headline.to, 'Senior Backend Engineer (6 years)');
+  assert.equal(good.changes.summary.from, 'Backend engineer with six years building Python services.');
+  assert.deepEqual(good.changes.skills.to, ['Redis', 'Postgres', 'Python', 'CI/CD', 'Docker', 'AWS']);
+  assert.ok(good.changes.skills.removed.includes('Linux'));
+  assert.deepEqual(good.missing, ['Kubernetes']);
+});
+
+test('5. record validates protectedFieldsMatch, basedOn, title, skills, uniqueness, and is idempotent for same cvId', (t) => {
+  const { home, jobId } = setupReadyHome(t);
+  updateDocument(home, 'config', (config) => enableJobCopy(config, NOW));
+
+  const otherJobId = 'greenhouse:4012350';
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[otherJobId] = {
+      ...doc.jobs[jobId],
+      id: otherJobId,
+      sourceId: '4012350',
+      jobCopy: { current: { cvId: 'cv-other-job', title: 'Other', profileId: 'backend', sourceCvId: 'cv-backend-1', sourceTitle: 'Backend CV' } },
+    };
+  });
+
+  const plan = planJobCopy(home, jobId, makeListCvs(), { now: NOW, timeZone: TZ });
+  const draft = makeDraftFromPlan(plan);
+  checkJobCopy(home, jobId, { source: makeSourceCv(), draft, review: { verdict: 'passed', note: 'ok' } }, { now: NOW });
+
+  const baseResult = {
+    cvId: 'cv-copy-valid',
+    title: plan.title,
+    protectedFieldsMatch: true,
+    basedOn: { cvId: 'cv-backend-1' },
+    data: { sections: draft.skillSections },
+  };
+
+  assert.throws(() => recordJobCopy(home, jobId, { ...baseResult, protectedFieldsMatch: false }), /not used for this job/);
+  assert.throws(() => recordJobCopy(home, jobId, { ...baseResult, basedOn: { cvId: 'cv-wrong' } }), /not used for this job/);
+  assert.throws(() => recordJobCopy(home, jobId, { ...baseResult, title: 'Wrong Title' }), /not used for this job/);
+  assert.throws(
+    () => recordJobCopy(home, jobId, { ...baseResult, data: { sections: [{ type: 'skills', items: [{ label: 'Python' }] }] } }),
+    /not used for this job/,
+  );
+  assert.throws(() => recordJobCopy(home, jobId, { ...baseResult, cvId: 'cv-backend-1' }), /not used for this job/);
+  assert.throws(() => recordJobCopy(home, jobId, { ...baseResult, cvId: 'cv-other-job' }), /not used for this job/);
+
+  const first = recordJobCopy(home, jobId, baseResult, { now: NOW });
+  assert.equal(first.recorded, true);
+  const second = recordJobCopy(home, jobId, baseResult, { now: NOW });
+  assert.equal(second.recorded, false);
+  assert.equal(second.alreadyRecorded, true);
+});
+
+test('6. recorded copy flows through prepareApply, beginSubmit, completeSubmit, buildMcpPayload, handoff and recordApplication', async (t) => {
+  const { home, jobId } = setupReadyHome(t);
+  updateDocument(home, 'config', (config) => enableJobCopy(config, NOW));
+  const copyCvId = 'cv-copy-6';
+  const { plan: copyPlan } = createAndRecordCopy(home, jobId, copyCvId);
+
+  const handoff = await prepareHandoff(home, jobId, { open: false, now: NOW, timeZone: TZ });
+  assert.equal(handoff.ready, true);
+  assert.equal(handoff.cv.cvId, copyCvId);
+  assert.equal(handoff.cv.basedOnCvId, 'cv-backend-1');
+  assert.equal(handoff.cv.jobCopy.sourceTitle, 'Backend CV');
+
+  const prepared = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(prepared.ready, true);
+  assert.equal(prepared.profile.cvId, copyCvId);
+  assert.equal(prepared.profile.basedOnCvId, 'cv-backend-1');
+  assert.equal(prepared.profile.jobCopy.sourceTitle, 'Backend CV');
+
+  withLock(home, () => acquireApplyLock(home, jobId, NOW));
+  const { token } = issueToken(home, { jobId, planSha256: prepared.planSha256, screenSha256: SCREEN_SHA, screenshots: 1, now: NOW });
+  const pendingRec = beginSubmit(home, {
+    jobId,
+    token,
+    planSha256: prepared.planSha256,
+    screenSha256: SCREEN_SHA,
+    account: LIVE_ACCOUNT,
+    now: NOW,
+    timeZone: TZ,
+    random: () => 0,
+  });
+  assert.equal(pendingRec.cvId, copyCvId);
+  assert.equal(pendingRec.basedOnCvId, 'cv-backend-1');
+  assert.equal(pendingRec.basedOnCvTitle, 'Backend CV');
+
+  const completed = completeSubmit(home, { jobId, confirmationText: 'Submitted', now: NOW, timeZone: TZ });
+  assert.equal(completed.application.cvId, copyCvId);
+  assert.equal(completed.application.basedOnCvId, 'cv-backend-1');
+  assert.equal(completed.application.basedOnCvTitle, 'Backend CV');
+
+  const payload = buildMcpPayload(completed.application);
+  assert.equal(payload.cvId, copyCvId);
+  const expectedNote = `CV used: ${copyPlan.title}, made for this job from Backend CV.`;
+  assert.ok(payload.notes.includes(expectedNote));
+  const payloadTwice = buildMcpPayload({ ...completed.application, notes: payload.notes });
+  assert.equal(payloadTwice.notes.split(expectedNote).length - 1, 1);
+
+  // Manual recordApplication with handoff staging copy vs source CV
+  const manualHomeA = setupReadyHome(t);
+  updateDocument(manualHomeA.home, 'config', (config) => enableJobCopy(config, NOW));
+  createAndRecordCopy(manualHomeA.home, manualHomeA.jobId, 'cv-copy-handoff-a');
+  await prepareHandoff(manualHomeA.home, manualHomeA.jobId, { open: true, opener: async () => ({ opened: true }), now: NOW, timeZone: TZ });
+  const recCopy = recordApplication(manualHomeA.home, { jobId: manualHomeA.jobId }, { now: NOW, timeZone: TZ });
+  assert.equal(recCopy.application.cvId, 'cv-copy-handoff-a');
+  assert.equal(recCopy.application.basedOnCvId, 'cv-backend-1');
+
+  const manualHomeB = setupReadyHome(t);
+  await prepareHandoff(manualHomeB.home, manualHomeB.jobId, { open: true, opener: async () => ({ opened: true }), now: NOW, timeZone: TZ });
+  updateDocument(manualHomeB.home, 'config', (config) => enableJobCopy(config, NOW));
+  createAndRecordCopy(manualHomeB.home, manualHomeB.jobId, 'cv-copy-later-b');
+  const recSource = recordApplication(manualHomeB.home, { jobId: manualHomeB.jobId }, { now: NOW, timeZone: TZ });
+  assert.equal(recSource.application.cvId, 'cv-backend-1');
+  assert.equal(recSource.application.basedOnCvId, undefined);
+});
+
+test('7. flagged copy is ready assisted and fails unattended gate', (t) => {
+  const { home, jobId } = setupReadyHome(t);
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[jobId].cvDecision = makeFreshDecision(home, doc.jobs[jobId], {
+      missingMustHaves: [],
+      missingSkills: [],
+      missingTags: [],
+      needsReview: false,
+    });
+  });
+  updateDocument(home, 'config', (config) => {
+    enableJobCopy(config, NOW);
+    enableUnattended(config, true, NOW);
+  });
+  createAndRecordCopy(home, jobId, 'cv-copy-flagged', { verdict: 'flagged', note: 'Check headline.' });
+
+  const assisted = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(assisted.ready, true);
+
+  const auto = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+  assert.equal(auto.ready, false);
+  const unattendedGate = auto.gates.find((g) => g.gate === 'unattended');
+  assert.equal(unattendedGate.ok, false);
+  assert.match(unattendedGate.reason, /flagged/);
+});
+
+test('8. job approved in the job inbox keeps the approved CV', (t) => {
+  const { home, jobId } = setupReadyHome(t, { withForm: false });
+  saveForm(home, jobId, {
+    source: 'greenhouse',
+    formUrl: 'https://job-boards.greenhouse.io/examplecorp/jobs/4012345',
+    readFrom: 'https://boards-api.greenhouse.io/v1/boards/examplecorp/jobs/4012345?questions=true',
+    fetchedAt: NOW,
+    page: { url: 'https://job-boards.greenhouse.io/examplecorp/jobs/4012345', region: 'us' },
+    standard: [
+      { fieldKey: 'resume', label: 'Resume', kind: 'file', required: true },
+      { fieldKey: 'first_name', label: 'First Name', kind: 'text', required: true },
+      { fieldKey: 'last_name', label: 'Last Name', kind: 'text', required: true },
+      { fieldKey: 'email', label: 'Email', kind: 'text', required: true },
+    ],
+    fields: [],
+    onScreenOnly: [],
+  });
+  updateDocument(home, 'config', (config) => enableJobCopy(config, NOW));
+
+  ingestInboxList(home, {
+    account: { email: ACCOUNT_EMAIL },
+    pages: [{
+      account: { email: ACCOUNT_EMAIL },
+      hasMore: false,
+      jobs: [{
+        id: 'app-approved',
+        externalJobKey: jobId,
+        inboxState: 'approved',
+        inboxRevision: 'rev-1',
+        cvId: 'cv-backend-1',
+        cvVersion: 1,
+        jobUrl: 'https://job-boards.greenhouse.io/examplecorp/jobs/4012345',
+        selectedAnswerIds: [],
+        materialHash: 'h1',
+      }],
+    }],
+  }, { now: NOW });
+  const verified = verifyInboxApproval(home, jobId, {
+    listCvs: {
+      account: { email: ACCOUNT_EMAIL },
+      cvs: [{ id: 'cv-backend-1', title: 'Backend CV', version: 1, updatedAt: NOW }],
+    },
+    detail: {
+      account: { email: ACCOUNT_EMAIL },
+      job: {
+        id: 'app-approved',
+        externalJobKey: jobId,
+        inboxState: 'approved',
+        inboxRevision: 'rev-1',
+        jobTitle: 'Backend Engineer (Python)',
+        company: 'Example Corp',
+        jobUrl: 'https://job-boards.greenhouse.io/examplecorp/jobs/4012345',
+        workType: 'remote',
+        description: 'Looking for Backend Engineer with Python, PostgreSQL, AWS, Docker, Redis, CI/CD, and Kubernetes.',
+        cvId: 'cv-backend-1',
+        cvVersion: 1,
+        cvCurrentVersion: 1,
+        cvHasData: true,
+        selectedAnswerIds: [],
+      },
+    },
+  }, { now: NOW });
+  assert.equal(verified.valid, true, JSON.stringify(verified));
+
+  const plan = prepareApply(home, jobId, { inboxApproved: true, now: NOW, timeZone: TZ });
+  assert.equal(plan.ready, true, JSON.stringify(plan.gates));
+  assert.equal(plan.profile.cvId, 'cv-backend-1');
+  assert.equal(plan.profile.jobCopy, undefined);
+});
+
+test('9. refresh detects description-changed and source-changed and moves old copy to older', (t) => {
+  const { home, jobId } = setupReadyHome(t);
+  updateDocument(home, 'config', (config) => enableJobCopy(config, NOW));
+  const { plan: v1Plan } = createAndRecordCopy(home, jobId, 'cv-copy-v1');
+
+  updateDocument(home, 'jobs', (doc) => {
+    writeJobDescription(home, doc.jobs[jobId], 'Updated Python PostgreSQL AWS Docker role.', { source: 'board-api', now: LATER });
+  });
+  const listWithV1 = makeListCvs([{ id: 'cv-copy-v1', title: v1Plan.title, updatedAt: NOW, parseStatus: 'ready', tags: [JOB_COPY_TAG] }]);
+  const planDesc = planJobCopy(home, jobId, listWithV1, { now: LATER, timeZone: TZ });
+  assert.equal(planDesc.action, 'create');
+  assert.equal(planDesc.refreshReason, 'description-changed');
+  assert.equal(planDesc.replaces.cvId, 'cv-copy-v1');
+
+  const draftDesc = makeDraftFromPlan(planDesc);
+  checkJobCopy(home, jobId, { source: makeSourceCv(), draft: draftDesc, review: { verdict: 'passed', note: 'ok' } }, { now: LATER });
+  recordJobCopy(home, jobId, {
+    cvId: 'cv-copy-v2',
+    title: planDesc.title,
+    protectedFieldsMatch: true,
+    basedOn: { cvId: 'cv-backend-1' },
+  }, { now: LATER });
+
+  const jobAfterV2 = readDocument(home, 'jobs').jobs[jobId];
+  assert.equal(jobAfterV2.jobCopy.current.cvId, 'cv-copy-v2');
+  assert.deepEqual(jobAfterV2.jobCopy.older.map((item) => item.cvId), ['cv-copy-v1']);
+
+  const listUpdated = makeListCvs([{ id: 'cv-copy-v2', title: planDesc.title, updatedAt: LATER, parseStatus: 'ready', tags: [JOB_COPY_TAG] }], LATER);
+  const planSrc = planJobCopy(home, jobId, listUpdated, { now: LATER, timeZone: TZ });
+  assert.equal(planSrc.action, 'create');
+  assert.equal(planSrc.refreshReason, 'source-changed');
+  assert.equal(planSrc.replaces.cvId, 'cv-copy-v2');
+
+  const listed = listJobCopies(home, makeListCvs([
+    { id: 'cv-copy-v1', title: 'Old', updatedAt: NOW, parseStatus: 'ready', tags: [JOB_COPY_TAG] },
+    { id: 'cv-copy-v2', title: planDesc.title, updatedAt: LATER, parseStatus: 'ready', tags: [JOB_COPY_TAG] },
+  ], LATER));
+  assert.equal(listed.copies.find((c) => c.cvId === 'cv-copy-v2').inUse, true);
+  assert.equal(listed.copies.find((c) => c.cvId === 'cv-copy-v1').inUse, false);
+});
+
+test('10. other job still uses source CV, decideCvForJob excludes copies, and profile upsert CLI refuses copy', (t) => {
+  const { home, jobId } = setupReadyHome(t);
+  updateDocument(home, 'config', (config) => enableJobCopy(config, NOW));
+  createAndRecordCopy(home, jobId, 'cv-copy-10');
+
+  const secondJobId = 'greenhouse:4012355';
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[secondJobId] = {
+      ...doc.jobs[jobId],
+      id: secondJobId,
+      sourceId: '4012355',
+      url: 'https://job-boards.greenhouse.io/examplecorp/jobs/4012355',
+      company: 'Beta Corp',
+      jobCopy: undefined,
+    };
+  });
+  seedFormAndAnswers(home, secondJobId);
+  skipJobCopy(home, secondJobId, { now: NOW });
+  const planSecond = prepareApply(home, secondJobId, { now: NOW, timeZone: TZ });
+  assert.equal(planSecond.ready, true);
+  assert.equal(planSecond.profile.cvId, 'cv-backend-1');
+
+  const candidates = [
+    { cvId: 'cv-copy-10', cvTitle: 'Recorded Copy', tags: ['python', 'postgresql', 'aws', 'docker', 'redis'], tagSource: 'cv-tags' },
+    { cvId: 'cv-tagged-only', cvTitle: 'Tagged Copy', tags: ['python', 'postgresql', 'aws', JOB_COPY_TAG], tagSource: 'cv-tags' },
+    { cvId: 'cv-backend-1', cvTitle: 'Backend CV', tags: ['python'], tagSource: 'cv-tags' },
+  ];
+  const withoutJob = decideCvForJob(home, { jobTags: ['python', 'postgresql', 'aws'], candidates }, { now: NOW });
+  assert.equal(withoutJob.candidates.some((c) => c.cvId === 'cv-copy-10' || c.cvId === 'cv-tagged-only'), false);
+  const withJob = decideCvForJob(home, { candidates }, { jobId: secondJobId, now: NOW });
+  assert.equal(withJob.candidates.some((c) => c.cvId === 'cv-copy-10' || c.cvId === 'cv-tagged-only'), false);
+
+  const upsertRes = runCli(home, ['profile', 'upsert'], JSON.stringify({
+    id: 'copy-prof',
+    name: 'Copy Prof',
+    description: 'Should fail',
+    cvId: 'cv-copy-10',
+    cvTitle: 'Copy',
+    search: { keywords: ['Python'], locations: ['Remote, Canada'] },
+  }));
+  assert.equal(upsertRes.status, 2);
+  assert.match(JSON.parse(upsertRes.stderr).error, /copy made for one job/);
+});
+
+test('11. PDF-only profile prompts choose-source once and remembers source for the next job', (t) => {
+  const { home, jobId } = setupReadyHome(t, { withPdf: false });
+  const localPath = join(home, 'local-source.pdf');
+  writeFileSync(localPath, CLEAN_PDF, { mode: 0o600 });
+  const addedLocal = addLocalCv(home, localPath, { now: NOW });
+  updateDocument(home, 'profiles', (doc) => {
+    const p = doc.profiles.find((item) => item.id === 'backend');
+    p.cvId = addedLocal.cvId;
+    p.cvTitle = addedLocal.cvTitle;
+    p.pdf = { autoGenerate: false, ownPdf: addedLocal.file };
+  });
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[jobId].cvDecision = makeFreshDecision(home, doc.jobs[jobId], { cvId: addedLocal.cvId });
+  });
+  updateDocument(home, 'config', (config) => enableJobCopy(config, NOW));
+
+  const listCvs = makeListCvs();
+  const firstPlan = planJobCopy(home, jobId, listCvs, { now: NOW, timeZone: TZ });
+  assert.equal(firstPlan.action, 'choose-source');
+  assert.equal(firstPlan.isPdfOnly, true);
+
+  setJobCopySource(home, 'backend', 'cv-backend-1', listCvs, { now: NOW });
+  const retryFirst = planJobCopy(home, jobId, listCvs, { now: NOW, timeZone: TZ });
+  assert.equal(retryFirst.action, 'create');
+
+  const secondJobId = 'greenhouse:4012356';
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[secondJobId] = {
+      ...doc.jobs[jobId],
+      id: secondJobId,
+      sourceId: '4012356',
+      company: 'Gamma Corp',
+      jobCopy: undefined,
+    };
+  });
+  const secondPlan = planJobCopy(home, secondJobId, listCvs, { now: NOW, timeZone: TZ });
+  assert.equal(secondPlan.action, 'create');
+
+  // ownPdf profile also counts as PDF-only
+  const ownHome = setupReadyHome(t, { withPdf: false });
+  writeFileSync(join(ownHome.home, 'pdfs/backend.pdf'), CLEAN_PDF, { mode: 0o600 });
+  updateDocument(ownHome.home, 'profiles', (doc) => useOwnPdf(ownHome.home, doc, 'backend', join(ownHome.home, 'pdfs/backend.pdf')));
+  updateDocument(ownHome.home, 'config', (config) => enableJobCopy(config, NOW));
+  assert.equal(planJobCopy(ownHome.home, ownHome.jobId, listCvs, { now: NOW, timeZone: TZ }).action, 'choose-source');
+});
+
+test('12. generatePdf with jobId refuses without a copy and returns cached PDF for recorded copy', async (t) => {
+  const { home, jobId, profileId } = setupReadyHome(t);
+  updateDocument(home, 'config', (config) => enableJobCopy(config, NOW));
+
+  await assert.rejects(
+    () => generatePdf({ home, profileId, jobId, input: { cvUpdatedAt: NOW }, agentBrowserVersion: '0.38.1' }),
+    UserError,
+  );
+
+  const copyCvId = 'cv-copy-12';
+  createAndRecordCopy(home, jobId, copyCvId);
+  const res = await generatePdf({ home, profileId, jobId, input: { cvUpdatedAt: NOW }, agentBrowserVersion: '0.38.1' });
+  assert.equal(res.cached, true);
+  assert.equal(res.jobId, jobId);
+  assert.equal(res.cvId, copyCvId);
+});
+
+test('13. unread LinkedIn Easy Apply job does not need a copy before its form is read', (t) => {
+  const { home } = setupReadyHome(t);
+  const liJobId = 'linkedin:9001001';
+  updateDocument(home, 'config', (config) => {
+    enableJobCopy(config, NOW);
+    enableApply(config, 'linkedin', true, NOW);
+  });
+  updateDocument(home, 'jobs', (doc) => {
+    const entry = {
+      id: liJobId,
+      source: 'linkedin',
+      sourceId: '9001001',
+      url: 'https://www.linkedin.com/jobs/view/9001001/',
+      title: 'Backend Engineer',
+      company: 'LinkedIn Corp',
+      location: 'Remote, Canada',
+      easyApply: true,
+      status: 'potential',
+      selectedProfileId: 'backend',
+      workType: 'remote',
+      descriptionSha256: null,
+      alternates: [],
+    };
+    writeJobDescription(home, entry, 'Python PostgreSQL AWS backend engineer.', { source: 'detail-page', now: NOW });
+    entry.cvDecision = makeFreshDecision(home, entry);
+    doc.jobs[liJobId] = entry;
+  });
+
+  const unreadPlan = prepareApply(home, liJobId, { now: NOW, timeZone: TZ });
+  assert.equal(unreadPlan.ready, true);
+  assert.equal(unreadPlan.form.unread, true);
+  assert.equal(unreadPlan.profile.cvId, 'cv-backend-1');
+
+  saveForm(home, liJobId, {
+    source: 'linkedin',
+    formUrl: 'https://www.linkedin.com/jobs/view/9001001/',
+    readFrom: 'https://www.linkedin.com/jobs/view/9001001/',
+    fetchedAt: NOW,
+    progress: { state: 'complete', complete: true },
+    fields: [],
+    standard: [],
+    onScreenOnly: [],
+  });
+  const readPlan = prepareApply(home, liJobId, { now: NOW, timeZone: TZ });
+  assert.equal(readPlan.ready, false);
+  assert.deepEqual(readPlan.gates.filter((g) => !g.ok).map((g) => g.gate), ['pdf']);
+});
+
+test('14. send is refused when switch is turned off between prepare and send', (t) => {
+  const { home, jobId } = setupReadyHome(t);
+  updateDocument(home, 'config', (config) => enableJobCopy(config, NOW));
+  createAndRecordCopy(home, jobId, 'cv-copy-14');
+
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(plan.ready, true);
+
+  withLock(home, () => acquireApplyLock(home, jobId, NOW));
+  const { token } = issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, screenshots: 1, now: NOW });
+
+  updateDocument(home, 'config', (config) => disableJobCopy(config));
+  assert.throws(
+    () => beginSubmit(home, {
+      jobId,
+      token,
+      planSha256: plan.planSha256,
+      screenSha256: SCREEN_SHA,
+      account: LIVE_ACCOUNT,
+      now: NOW,
+      timeZone: TZ,
+      random: () => 0,
+    }),
+    /CV chosen for this job changed/,
+  );
+});
+
+test('15. CLI cv job-copy subcommands and static invariants work end to end', (t) => {
+  const src = readFileSync(new URL('../scripts/lib/job-copy.mjs', import.meta.url), 'utf8');
+  assert.equal(src.includes('child_process'), false);
+  assert.equal(src.includes('fetch('), false);
+
+  const { home, jobId } = setupReadyHome(t);
+  const listCvs = makeListCvs();
+
+  const onRes = runCli(home, ['cv', 'job-copy', 'on']);
+  assert.equal(onRes.status, 0, onRes.stderr);
+  assert.equal(JSON.parse(onRes.stdout).on, true);
+
+  const planRes = runCli(home, ['cv', 'job-copy', 'plan', jobId], JSON.stringify(listCvs));
+  assert.equal(planRes.status, 0, planRes.stderr);
+  const plan = JSON.parse(planRes.stdout);
+  assert.equal(plan.action, 'create');
+
+  const source = makeSourceCv();
+  const draft = makeDraftFromPlan(plan);
+  const checkRes = runCli(home, ['cv', 'job-copy', 'check', jobId], JSON.stringify({
+    source,
+    draft,
+    review: { verdict: 'passed', note: 'CLI check ok.' },
+  }));
+  assert.equal(checkRes.status, 0, checkRes.stderr);
+  assert.equal(JSON.parse(checkRes.stdout).ok, true);
+
+  const recordRes = runCli(home, ['cv', 'job-copy', 'record', jobId], JSON.stringify({
+    cvId: 'cv-copy-cli',
+    title: plan.title,
+    protectedFieldsMatch: true,
+    basedOn: { cvId: 'cv-backend-1' },
+    data: { sections: draft.skillSections },
+  }));
+  assert.equal(recordRes.status, 0, recordRes.stderr);
+  assert.equal(JSON.parse(recordRes.stdout).recorded, true);
+
+  const listRes = runCli(home, ['cv', 'job-copy', 'list'], JSON.stringify(makeListCvs([
+    { id: 'cv-copy-cli', title: plan.title, updatedAt: NOW, parseStatus: 'ready', tags: [JOB_COPY_TAG] },
+  ])));
+  assert.equal(listRes.status, 0, listRes.stderr);
+  assert.equal(JSON.parse(listRes.stdout).copies.length, 1);
+
+  const skipRes = runCli(home, ['cv', 'job-copy', 'skip', jobId]);
+  assert.equal(skipRes.status, 0, skipRes.stderr);
+  assert.equal(JSON.parse(skipRes.stdout).skipped, true);
+
+  const redoRes = runCli(home, ['cv', 'job-copy', 'redo', jobId]);
+  assert.equal(redoRes.status, 0, redoRes.stderr);
+  assert.equal(JSON.parse(redoRes.stdout).redo, true);
+
+  const offRes = runCli(home, ['cv', 'job-copy', 'off']);
+  assert.equal(offRes.status, 0, offRes.stderr);
+  assert.equal(JSON.parse(offRes.stdout).on, false);
+});
