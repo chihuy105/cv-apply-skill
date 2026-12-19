@@ -43,25 +43,51 @@ export function jobCopySettings(config) {
       };
     }
   }
-  return { enabledAt, sources };
+  let sync = null;
+  if (isObject(raw.sync) && typeof raw.sync.accountEmail === 'string') {
+    const accountEmail = raw.sync.accountEmail.trim().toLowerCase();
+    if (accountEmail) {
+      sync = {
+        accountEmail,
+        syncedAt: typeof raw.sync.syncedAt === 'string' && raw.sync.syncedAt.trim() ? raw.sync.syncedAt : null,
+        remoteOn: typeof raw.sync.remoteOn === 'boolean' ? raw.sync.remoteOn : null,
+        reportedOn: typeof raw.sync.reportedOn === 'boolean' ? raw.sync.reportedOn : null,
+        reportedAt: typeof raw.sync.reportedAt === 'string' && raw.sync.reportedAt.trim() ? raw.sync.reportedAt : null,
+      };
+    }
+  }
+  return { enabledAt, sources, sync };
 }
 
 export function enableJobCopy(config, now = new Date().toISOString()) {
   const settings = jobCopySettings(config);
   const enabledAt = settings.enabledAt ?? now;
-  config.jobCopy = { enabledAt, sources: settings.sources };
+  config.jobCopy = {
+    enabledAt,
+    sources: settings.sources,
+    ...(settings.sync ? { sync: settings.sync } : {}),
+  };
   return {
     on: true,
     enabledAt,
     note: 'cv-apply will make a separate copy of the CV for each good job just before applying, reordering and rewording skills, summary and headline from what the CV already says; it adds nothing that is not in the CV; each copy takes one CV place in the CVBuilderKit account and one download for its PDF; it can be turned off at any time.',
+    updateCall: { tool: 'update_job_copy_setting', args: { on: true, cvApplyOn: true } },
   };
 }
 
 export function disableJobCopy(config) {
   const settings = jobCopySettings(config);
   const wasOn = settings.enabledAt !== null;
-  config.jobCopy = { enabledAt: null, sources: settings.sources };
-  return { on: false, wasOn };
+  config.jobCopy = {
+    enabledAt: null,
+    sources: settings.sources,
+    ...(settings.sync ? { sync: settings.sync } : {}),
+  };
+  return {
+    on: false,
+    wasOn,
+    updateCall: { tool: 'update_job_copy_setting', args: { on: false, cvApplyOn: false } },
+  };
 }
 
 export function jobCopyStatus(config) {
@@ -74,6 +100,7 @@ export function jobCopyStatus(config) {
       cvId: entry.cvId,
       title: entry.title ?? null,
     })),
+    siteSync: settings.sync,
   };
 }
 
@@ -144,7 +171,11 @@ export function isFresh(entry, job, source) {
   return !job.descriptionSha256 || entry.descriptionSha256 === job.descriptionSha256;
 }
 
-export function approvedCopyDrift({ settings, job, profile, cvId }) {
+export function copyVersionOf(entry) {
+  return isObject(entry) && Number.isSafeInteger(entry.version) && entry.version >= 0 ? entry.version : 0;
+}
+
+export function approvedCopyDrift({ settings, job, profile, cvId, cvVersion = null }) {
   if (!jobCopyOf(job, cvId)) return null;
   if (!settings || settings.enabledAt === null) return 'job-copy-off';
   const saved = job.jobCopy;
@@ -154,6 +185,9 @@ export function approvedCopyDrift({ settings, job, profile, cvId }) {
   }
   if (current.staleReason === 'copy-removed') {
     return 'job-copy-deleted';
+  }
+  if (Number.isSafeInteger(cvVersion) && cvVersion >= 0 && copyVersionOf(current) > cvVersion) {
+    return 'job-copy-changed';
   }
   if (profile && isObject(saved.skip) && saved.skip.cvId === profile.cvId) {
     return 'job-copy-skipped';
@@ -176,6 +210,7 @@ function copyProfileOf(profile, job, entry) {
       jobId: job.id,
       sourceCvId: entry.sourceCvId,
       sourceTitle: entry.sourceTitle,
+      version: copyVersionOf(entry),
       verdict: entry.review?.verdict,
       note: entry.review?.note,
       changes: entry.changes,
@@ -190,7 +225,7 @@ export function jobCopyState({ config, job, profile, approval = null, rulesPass 
   const settings = jobCopySettings(config);
   const approvedCopy = approval && typeof approval.cvId === 'string' ? jobCopyOf(job, approval.cvId) : null;
   if (approvedCopy) {
-    const code = approvedCopyDrift({ settings, job, profile, cvId: approval.cvId });
+    const code = approvedCopyDrift({ settings, job, profile, cvId: approval.cvId, cvVersion: approval.cvVersion ?? null });
     if (code) {
       return { required: true, profile, reason: JOB_COPY_DRIFT_REASONS[code], issue: null };
     }

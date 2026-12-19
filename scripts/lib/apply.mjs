@@ -856,9 +856,9 @@ export function evaluateSharedGates({
   const boundAccount = shouldCheckCopy && !inboxApproval && home ? readAppsSync(appsDoc).accountEmail : null;
   const standing = boundAccount ? readStandingInboxApproval(home, boundAccount, job.id) : null;
   const approval = inboxApproval
-    ? { cvId: inboxApproval.cvId, verified: true }
+    ? { cvId: inboxApproval.cvId, cvVersion: inboxApproval.cvVersion ?? null, verified: true }
     : standing
-      ? { cvId: standing.cvId, verified: false }
+      ? { cvId: standing.cvId, cvVersion: standing.cvVersion ?? null, verified: false }
       : null;
   const copy = shouldCheckCopy
     ? jobCopyState({ config, job, profile, approval, rulesPass, needed: needsJobCopy })
