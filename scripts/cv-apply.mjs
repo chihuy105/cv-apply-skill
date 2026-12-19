@@ -2,6 +2,7 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { isatty } from 'node:tty';
 import { parseArgs } from 'node:util';
 import { FILES, UserError, assertNoApplyLock, browserSessions, initHome, normalizeRunId, readApplyLock, readDocument, readOptionalDocument, resolveHome, updateDocument } from './lib/store.mjs';
 import { findCanonicalJob } from './lib/sources.mjs';
@@ -235,6 +236,11 @@ function print(value) {
   process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
 }
 
+// Touching process.stdin makes the pipe non-blocking, so readStdin would fail with EAGAIN when input arrives late.
+function stdinIsTerminal() {
+  return isatty(0);
+}
+
 function readStdin() {
   return readFileSync(0, 'utf8');
 }
@@ -393,7 +399,7 @@ function optionalRoute(raw) {
 }
 
 function readAccountStdin(label) {
-  const rawText = process.stdin.isTTY ? '' : readStdin();
+  const rawText = stdinIsTerminal() ? '' : readStdin();
   if (!rawText.trim()) {
     throw new UserError(`${label} needs the fresh list_cvs account as JSON on stdin (for example {"account": {"email": "..."}}).`);
   }
@@ -611,7 +617,7 @@ async function run(argv) {
       if (sub === 'reject' && rest.length === 1) {
         let reason = values.reason ?? null;
         let note = values.note ?? null;
-        if (reason === null && note === null && !process.stdin.isTTY) {
+        if (reason === null && note === null && !stdinIsTerminal()) {
           const raw = readStdin().trim();
           if (raw) {
             const parsed = parseJson(raw, 'The job reject input');
@@ -977,7 +983,7 @@ async function run(argv) {
       }
       if (sub === 'decide' && rest.length <= 1) {
         const jobId = rest[0] ?? null;
-        const raw = jobId && process.stdin.isTTY ? '' : readStdin();
+        const raw = jobId && stdinIsTerminal() ? '' : readStdin();
         const input = jobId && !raw.trim() ? {} : parseJson(raw, 'The cv decide input');
         print(decideCvForJob(home, input, { jobId }));
         return 0;
@@ -1092,7 +1098,7 @@ async function run(argv) {
         return 0;
       }
       if (sub === 'generate' && rest.length === 1) {
-        const raw = process.stdin.isTTY ? '' : readStdin();
+        const raw = stdinIsTerminal() ? '' : readStdin();
         const standing = values.job ? standingInboxApprovalFor(home, values.job) : null;
         const approval = standing ? { cvId: standing.cvId, verified: false } : null;
         print(await generatePdf({
