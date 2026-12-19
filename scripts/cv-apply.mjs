@@ -90,17 +90,19 @@ import { planCvDeletion, recordDeletedCvs } from './lib/cv-delete.mjs';
 import { checkCvForSampleContent } from './lib/sample-content.mjs';
 import {
   assertNotJobCopy,
-  checkJobCopy,
   disableJobCopy,
   enableJobCopy,
   jobCopyStatus,
+} from './lib/job-copy.mjs';
+import {
+  checkJobCopy,
   listJobCopies,
   planJobCopy,
   recordJobCopy,
   redoJobCopy,
   setJobCopySource,
   skipJobCopy,
-} from './lib/job-copy.mjs';
+} from './lib/job-copy-flow.mjs';
 import { systemTimeZone } from './lib/apply-limits.mjs';
 import { autopilotReadiness, checkReachable, normalizeRequestedSites, preflightAutopilot, reportAutopilot, shortlistAutopilot } from './lib/autopilot.mjs';
 import { applySuggestion, clearFeedback, dismissSuggestion, listFeedback, rejectJob, undoFeedback } from './lib/rejection-learning.mjs';

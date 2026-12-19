@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { createDuplicateIndex } from './dedupe.mjs';
 import { readDescriptionText } from './descriptions.mjs';
 import { hasSearchRules, searchRuleIssue } from './firm-limits.mjs';
+import { withoutJobCopies } from './job-copy.mjs';
 import { canonicalTagKey, extractJobTags, isRoleTag, normalizeTag } from './job-tags.mjs';
 import { readLocalCv } from './local-cv.mjs';
 import { normalizeCvUpdatedAt, readGeneratedPdf, readOwnPdf } from './pdf.mjs';
@@ -1260,30 +1261,6 @@ export function buildCvDecisionRecord(home, profilesDoc, job, overrides = {}, no
   };
 }
 
-function withoutJobCopies(jobsDoc, candidates) {
-  if (!Array.isArray(candidates)) return candidates;
-  const copyIds = new Set();
-  const jobs = jobsDoc && typeof jobsDoc === 'object' && jobsDoc.jobs && typeof jobsDoc.jobs === 'object'
-    ? Object.values(jobsDoc.jobs)
-    : [];
-  for (const job of jobs) {
-    const copy = job?.jobCopy;
-    if (!copy || typeof copy !== 'object') continue;
-    if (typeof copy.current?.cvId === 'string' && copy.current.cvId) copyIds.add(copy.current.cvId);
-    if (Array.isArray(copy.older)) {
-      for (const entry of copy.older) {
-        if (typeof entry?.cvId === 'string' && entry.cvId) copyIds.add(entry.cvId);
-      }
-    }
-  }
-  return candidates.filter((candidate) => {
-    if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) return true;
-    if (typeof candidate.cvId === 'string' && copyIds.has(candidate.cvId)) return false;
-    if (Array.isArray(candidate.tags) && candidate.tags.some((tag) => typeof tag === 'string' && tag.trim().toLowerCase() === 'one job only')) return false;
-    return true;
-  });
-}
-
 export function decideCvForJob(home, input, { jobId: positionalJobId = null, now = new Date().toISOString() } = {}) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
     throw new UserError('The cv decide input must be a JSON object.');
@@ -1294,22 +1271,21 @@ export function decideCvForJob(home, input, { jobId: positionalJobId = null, now
     throw new UserError('Positional jobId and stdin jobId do not match.');
   }
   const requestedJobId = posId ?? bodyId;
+  const filterCandidates = (jobsDoc) => (
+    Array.isArray(input.candidates)
+      ? { ...input, candidates: withoutJobCopies(jobsDoc, input.candidates) }
+      : input
+  );
   if (!requestedJobId) {
     const jobsDoc = home ? readOptionalDocument(home, 'jobs') : null;
-    const filteredInput = Array.isArray(input.candidates)
-      ? { ...input, candidates: withoutJobCopies(jobsDoc, input.candidates) }
-      : input;
-    return { ...evaluateDecision(home, filteredInput, null), saved: false };
+    return { ...evaluateDecision(home, filterCandidates(jobsDoc), null), saved: false };
   }
 
   return withLock(home, () => {
     const profilesDoc = readDocument(home, 'profiles');
     const jobsDoc = readDocument(home, 'jobs');
     const job = findJob(jobsDoc, requestedJobId);
-    const filteredInput = Array.isArray(input.candidates)
-      ? { ...input, candidates: withoutJobCopies(jobsDoc, input.candidates) }
-      : input;
-    const result = evaluateDecision(home, filteredInput, job, { profilesDoc });
+    const result = evaluateDecision(home, filterCandidates(jobsDoc), job, { profilesDoc });
     job.cvDecision = cvDecisionRecord(result, job, now);
     writeDocument(home, 'jobs', jobsDoc);
     const profiles = Array.isArray(profilesDoc?.profiles) ? profilesDoc.profiles : [];

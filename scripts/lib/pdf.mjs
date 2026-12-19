@@ -3,7 +3,9 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
 import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { inflateSync } from 'node:zlib';
+import { jobCopyState } from './job-copy.mjs';
 import { MIN_AGENT_BROWSER, applicantOf, compareVersions, isLocalCvId } from './settings.mjs';
+import { findCanonicalJob } from './sources.mjs';
 import { UserError, assertNoApplyLock, readDocument, withLock } from './store.mjs';
 import { foldForMatch } from './text-fold.mjs';
 export { foldForMatch };
@@ -410,11 +412,15 @@ export async function printPage({ cdpUrl, host, WebSocketImpl, timeoutMs = PRINT
   }
 }
 
-function pdfTarget(home, profileId, jobId, { jobCopyState, findJob }) {
+function pdfTarget(home, profileId, jobId) {
   const profile = readDocument(home, 'profiles').profiles.find((item) => item.id === profileId) ?? null;
   if (!jobId) return profile;
   if (!profile) return null;
-  const job = findJob(readDocument(home, 'jobs'), jobId);
+  const jobsDoc = readDocument(home, 'jobs');
+  const jobs = jobsDoc.jobs && typeof jobsDoc.jobs === 'object' && !Array.isArray(jobsDoc.jobs) ? jobsDoc.jobs : null;
+  if (!jobs) throw new UserError('jobs.json has an invalid jobs map; fix or restore it by hand.');
+  const job = findCanonicalJob(jobs, jobId);
+  if (!job) throw new UserError(`Job "${jobId}" was not found in jobs.json.`);
   if (job.selectedProfileId !== profileId) {
     throw new UserError(`Job ${job.id} is not shortlisted for search profile ${profileId}; run cv job-copy plan ${job.id} first.`);
   }
@@ -430,13 +436,7 @@ export async function generatePdf({ home, profileId, jobId = null, input, agentB
   assertNoApplyLock(home);
   const cleanJobId = typeof jobId === 'string' && jobId.trim() ? jobId.trim() : null;
   const jobSuffix = cleanJobId ? ` --job ${cleanJobId}` : '';
-  const targetDeps = cleanJobId
-    ? {
-        jobCopyState: (await import('./job-copy.mjs')).jobCopyState,
-        findJob: (await import('./descriptions.mjs')).findJob,
-      }
-    : { jobCopyState: null, findJob: null };
-  const profile = pdfTarget(home, profileId, cleanJobId, targetDeps);
+  const profile = pdfTarget(home, profileId, cleanJobId);
   if (profile && isLocalCvId(profile.cvId)) {
     throw new UserError(`Search profile ${profileId} uses a local PDF CV, which is already its CV file; cv-apply generates PDFs only from CVBuilderKit CVs.`);
   }
@@ -508,7 +508,7 @@ export async function generatePdf({ home, profileId, jobId = null, input, agentB
     const result = checkGeneratedPdf(buffer, applicant);
     withLock(home, () => {
       assertNoApplyLock(home);
-      const fresh = pdfTarget(home, profileId, cleanJobId, targetDeps);
+      const fresh = pdfTarget(home, profileId, cleanJobId);
       if (!fresh || fresh.pdf?.autoGenerate !== true || fresh.cvId !== profile.cvId) throw new UserError('The search profile changed while its PDF was being generated; nothing was saved.');
       const meta = { cvId: profile.cvId, cvUpdatedAt, generatedAt: now(), sha256: sha256(buffer), bytes: buffer.length, pages: result.pages };
       writeFileSync(tmpMeta, `${JSON.stringify(meta, null, 2)}\n`, { mode: 0o600 });

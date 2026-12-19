@@ -16,16 +16,18 @@ import { prepareHandoff } from '../scripts/lib/handoff.mjs';
 import { ingestInboxList, verifyInboxApproval } from '../scripts/lib/inbox.mjs';
 import {
   JOB_COPY_TAG,
-  checkJobCopy,
   disableJobCopy,
   enableJobCopy,
+} from '../scripts/lib/job-copy.mjs';
+import {
+  checkJobCopy,
   listJobCopies,
   planJobCopy,
   recordJobCopy,
   redoJobCopy,
   setJobCopySource,
   skipJobCopy,
-} from '../scripts/lib/job-copy.mjs';
+} from '../scripts/lib/job-copy-flow.mjs';
 import { addLocalCv } from '../scripts/lib/local-cv.mjs';
 import { generatePdf } from '../scripts/lib/pdf.mjs';
 import { answerQuestion, saveForm } from '../scripts/lib/questions.mjs';
@@ -515,8 +517,25 @@ test('3. plan covers every action, refuses wrong account, and works unattended w
   });
   assert.equal(planJobCopy(home, noDescJobId, listCvs, { now: NOW, timeZone: TZ }).action, 'no-description');
 
-  // choose-source when source is missing or not ready
-  const choose = planJobCopy(home, jobId, { account: { email: ACCOUNT_EMAIL }, cvs: [{ id: 'cv-other', title: 'Other Ready', updatedAt: NOW, parseStatus: 'ready' }] }, { now: NOW, timeZone: TZ });
+  // non-PDF-only profile whose CV is missing or not ready in list_cvs returns not-eligible with cv blocker
+  const missingCv = planJobCopy(home, jobId, { account: { email: ACCOUNT_EMAIL }, cvs: [{ id: 'cv-other', title: 'Other Ready', updatedAt: NOW, parseStatus: 'ready' }] }, { now: NOW, timeZone: TZ });
+  assert.equal(missingCv.action, 'not-eligible');
+  assert.equal(missingCv.blockers.length, 1);
+  assert.equal(missingCv.blockers[0].gate, 'cv');
+  assert.match(missingCv.blockers[0].reason, /not in the signed-in CVBuilderKit account/);
+
+  const parsingCv = planJobCopy(home, jobId, { account: { email: ACCOUNT_EMAIL }, cvs: [{ id: 'cv-backend-1', title: 'Backend CV', updatedAt: NOW, parseStatus: 'parsing' }] }, { now: NOW, timeZone: TZ });
+  assert.equal(parsingCv.action, 'not-eligible');
+  assert.equal(parsingCv.blockers.length, 1);
+  assert.equal(parsingCv.blockers[0].gate, 'cv');
+  assert.match(parsingCv.blockers[0].reason, /still being read/);
+
+  // PDF-only profile whose source is missing or not set returns choose-source
+  const pdfOnlyHome = setupReadyHome(t, { withPdf: false });
+  writeFileSync(join(pdfOnlyHome.home, 'pdfs/backend.pdf'), CLEAN_PDF, { mode: 0o600 });
+  updateDocument(pdfOnlyHome.home, 'profiles', (doc) => useOwnPdf(pdfOnlyHome.home, doc, 'backend', join(pdfOnlyHome.home, 'pdfs/backend.pdf')));
+  updateDocument(pdfOnlyHome.home, 'config', (config) => enableJobCopy(config, NOW));
+  const choose = planJobCopy(pdfOnlyHome.home, pdfOnlyHome.jobId, { account: { email: ACCOUNT_EMAIL }, cvs: [{ id: 'cv-other', title: 'Other Ready', updatedAt: NOW, parseStatus: 'ready' }] }, { now: NOW, timeZone: TZ });
   assert.equal(choose.action, 'choose-source');
   assert.equal(choose.options.length, 1);
 
@@ -1050,9 +1069,11 @@ test('14. send is refused when switch is turned off between prepare and send', (
 });
 
 test('15. CLI cv job-copy subcommands and static invariants work end to end', (t) => {
-  const src = readFileSync(new URL('../scripts/lib/job-copy.mjs', import.meta.url), 'utf8');
-  assert.equal(src.includes('child_process'), false);
-  assert.equal(src.includes('fetch('), false);
+  for (const path of ['../scripts/lib/job-copy.mjs', '../scripts/lib/job-copy-flow.mjs']) {
+    const src = readFileSync(new URL(path, import.meta.url), 'utf8');
+    assert.equal(src.includes('child_process'), false);
+    assert.equal(src.includes('fetch('), false);
+  }
 
   const { home, jobId } = setupReadyHome(t);
   const listCvs = makeListCvs();
@@ -1103,4 +1124,65 @@ test('15. CLI cv job-copy subcommands and static invariants work end to end', (t
   const offRes = runCli(home, ['cv', 'job-copy', 'off']);
   assert.equal(offRes.status, 0, offRes.stderr);
   assert.equal(JSON.parse(offRes.stdout).on, false);
+});
+
+test('16. jobs failing workTypeCountries or excludedLevels get not-eligible from planJobCopy and use source CV on allowFirmLimits handoff', async (t) => {
+  const { home, jobId } = setupReadyHome(t);
+  updateDocument(home, 'config', (config) => enableJobCopy(config, NOW));
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(
+      doc,
+      {
+        id: 'backend',
+        name: 'Backend',
+        description: 'Backend Python roles',
+        cvId: 'cv-backend-1',
+        cvTitle: 'Backend CV',
+        yearsOfExperience: 6,
+        tags: ['Backend', 'Python', 'PostgreSQL', 'AWS'],
+        search: {
+          keywords: ['Python'],
+          locations: ['Vietnam', 'Singapore'],
+          workTypes: ['remote', 'hybrid'],
+          workTypeCountries: { hybrid: ['Vietnam'] },
+          excludedLevels: ['internship', 'fresher'],
+          seniority: ['mid-senior'],
+          postedWithin: 'week',
+        },
+      },
+      NOW,
+    );
+    useAutoPdf(doc, 'backend');
+  });
+
+  // Record a fresh copy first while the job passes, then make it fail workTypeCountries and excludedLevels
+  createAndRecordCopy(home, jobId, 'cv-copy-rules');
+
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[jobId].workType = 'hybrid';
+    doc.jobs[jobId].location = 'Singapore';
+  });
+  const countryBlocked = planJobCopy(home, jobId, makeListCvs([{ id: 'cv-copy-rules', title: 'Copy', updatedAt: NOW, parseStatus: 'ready', tags: [JOB_COPY_TAG] }]), { now: NOW, timeZone: TZ });
+  assert.equal(countryBlocked.action, 'not-eligible');
+  assert.equal(countryBlocked.blockers.some((b) => b.gate === 'worktype'), true);
+
+  const countryHandoff = await prepareHandoff(home, jobId, { allowFirmLimits: true, now: NOW, timeZone: TZ });
+  assert.equal(countryHandoff.ready, true, JSON.stringify(countryHandoff.gates));
+  assert.equal(countryHandoff.cv.cvId, 'cv-backend-1');
+  assert.equal(countryHandoff.cv.jobCopy, undefined);
+
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[jobId].workType = 'remote';
+    doc.jobs[jobId].location = 'Vietnam';
+    doc.jobs[jobId].title = 'Fresher Backend Engineer (Python)';
+    doc.jobs[jobId].cvDecision = makeFreshDecision(home, doc.jobs[jobId]);
+  });
+  const levelBlocked = planJobCopy(home, jobId, makeListCvs([{ id: 'cv-copy-rules', title: 'Copy', updatedAt: NOW, parseStatus: 'ready', tags: [JOB_COPY_TAG] }]), { now: NOW, timeZone: TZ });
+  assert.equal(levelBlocked.action, 'not-eligible');
+  assert.equal(levelBlocked.blockers.some((b) => b.gate === 'firm-limits'), true);
+
+  const levelHandoff = await prepareHandoff(home, jobId, { allowFirmLimits: true, now: NOW, timeZone: TZ });
+  assert.equal(levelHandoff.ready, true, JSON.stringify(levelHandoff.gates));
+  assert.equal(levelHandoff.cv.cvId, 'cv-backend-1');
+  assert.equal(levelHandoff.cv.jobCopy, undefined);
 });
