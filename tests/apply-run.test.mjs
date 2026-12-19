@@ -4962,3 +4962,53 @@ test('LinkedIn job label alerts stop only that job without pausing LinkedIn, whi
     assert.equal(harness.log.filter((e) => e.op === 'submit').length, 1);
   }
 });
+
+test('fillApply in unattended mode fills skill-years standard answers and asks reviewer to check exact single-skill matching', (t) => {
+  const { home, jobId } = setupGreenhouse(t);
+  turnOnUnattended(home);
+  setStandardAnswer(home, { topic: 'skill-years', skill: 'Kotlin', value: 4 }, { now: NOW });
+
+  const parsedDoc = JSON.parse(readyGreenhouseFixture());
+  parsedDoc.questions.push(
+    {
+      label: 'How many years of experience do you have with Kotlin?',
+      required: true,
+      description: null,
+      fields: [{ name: 'question_1012', type: 'input_text', values: [] }],
+    },
+    {
+      label: 'Do you have at least 3 years of experience with Kotlin?',
+      required: true,
+      description: null,
+      fields: [{ name: 'question_1013', type: 'multi_value_single_select', values: [{ label: 'Yes', value: 1 }, { label: 'No', value: 0 }] }],
+    },
+  );
+  const form = parseGreenhouseForm(JSON.stringify(parsedDoc));
+  saveForm(home, jobId, {
+    source: 'greenhouse',
+    formUrl: 'https://job-boards.greenhouse.io/examplecorp/jobs/4012345',
+    readFrom: 'https://boards-api.greenhouse.io/v1/boards/examplecorp/jobs/4012345?questions=true',
+    fetchedAt: NOW,
+    ...form,
+  });
+
+  const plan = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+  assert.equal(plan.ready, true, JSON.stringify(plan.gates));
+  const harness = createFakeBrowserHarness(home, plan, form);
+
+  const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(result.outcome, 'review');
+  assert.equal(harness.log.some((e) => e.op === 'submit' || /submit/i.test(e.selector || '')), false);
+  assert.match(result.sendToken, /^[0-9a-f]{64}$/);
+  assert.equal(readApplyLock(home, NOW)?.jobId, jobId);
+
+  const kotlinTextRow = result.fields.find((r) => r.fieldKey === 'question_1012');
+  assert.equal(kotlinTextRow.origin, 'standard-answer');
+  assert.equal(kotlinTextRow.onScreen, '4');
+
+  const kotlinChoiceRow = result.fields.find((r) => r.fieldKey === 'question_1013');
+  assert.equal(kotlinChoiceRow.origin, 'standard-answer');
+  assert.equal(kotlinChoiceRow.onScreen, 'Yes');
+
+  assert.match(result.note, /overall years used for one skill, or skill-years used for a different skill or several skills/);
+});

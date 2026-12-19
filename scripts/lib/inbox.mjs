@@ -9,12 +9,13 @@ import { cleanDescription, readDescriptionText } from './descriptions.mjs';
 import { CASE_NETWORK, CASE_REFUSED, linkedinRestStatus } from './linkedin-guard.mjs';
 import { normalizeCvUpdatedAt, readGeneratedPdf } from './pdf.mjs';
 import {
-  STANDARD_REMOTE_SPECS,
   bankOf,
   categoryOfText,
   loadForm,
   resolveForm,
+  standardEntryKey,
   standardOf,
+  standardRemoteSpec,
 } from './questions.mjs';
 import { INBOX_UPLOAD_NOTICE, hasLocalPrefix, inboxSettings, isLocalCvId, markInboxToolsMissingNoticed } from './settings.mjs';
 import {
@@ -413,9 +414,8 @@ export function collectJobInboxAnswers(home, job, route, { accountEmail = null }
       if (question.answer.origin === 'standard-answer') {
         const std = question.answer.standard;
         if (!std || std.topic === 'location') continue;
-        const stdEntry = standard.find(
-          (item) => item.topic === std.topic && (item.country ?? null) === (std.country ?? null) && (item.currency ?? null) === (std.currency ?? null),
-        );
+        const stdKey = standardEntryKey(std);
+        const stdEntry = standard.find((item) => standardEntryKey(item) === stdKey);
         if (!stdEntry) continue;
         const val = standardRemoteValue(stdEntry);
         if (!val.ok || isStandardRemoteUnstoreable(stdEntry)) {
@@ -426,13 +426,14 @@ export function collectJobInboxAnswers(home, job, route, { accountEmail = null }
           unsyncedNonSensitive.push({
             kind: 'standard',
             topic: stdEntry.topic,
+            ...(stdEntry.skill ? { skill: stdEntry.skill } : {}),
             questionId: question.questionId,
             label: question.label,
             reason: !syncAccountMatches ? 'account-mismatch' : stdEntry.remote?.id ? 'dirty' : 'unsynced',
           });
           continue;
         }
-        const spec = STANDARD_REMOTE_SPECS[stdEntry.topic];
+        const spec = standardRemoteSpec(stdEntry);
         collected.push({
           id: stdEntry.remote.id,
           questionId: spec?.questionId ?? question.questionId,
@@ -480,7 +481,7 @@ export function collectJobInboxAnswers(home, job, route, { accountEmail = null }
     }
   } else {
     for (const stdEntry of standard) {
-      const spec = STANDARD_REMOTE_SPECS[stdEntry.topic];
+      const spec = standardRemoteSpec(stdEntry);
       if (!spec || LOCAL_ONLY_CATEGORIES.includes(spec.category)) continue;
       const val = standardRemoteValue(stdEntry);
       if (!val.ok || isStandardRemoteUnstoreable(stdEntry)) {
@@ -491,6 +492,7 @@ export function collectJobInboxAnswers(home, job, route, { accountEmail = null }
         unsyncedNonSensitive.push({
           kind: 'standard',
           topic: stdEntry.topic,
+          ...(stdEntry.skill ? { skill: stdEntry.skill } : {}),
           questionId: spec.questionId,
           label: stdEntry.remote?.label ?? spec.label,
           reason: !syncAccountMatches ? 'account-mismatch' : stdEntry.remote?.id ? 'dirty' : 'unsynced',

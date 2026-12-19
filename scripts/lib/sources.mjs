@@ -646,3 +646,516 @@ export function classifyInboxRoute(job, { config = null, isRouteRejected = null,
     jobUrl: handoffUrlOf(job, handoffRoute, { formPageUrl }).url,
   };
 }
+
+export const MAX_STANDARD_SKILL = 80;
+export const SKILL_YEARS_QUESTION_ID_PREFIX = 'skill-years-';
+const MAX_STANDARD_SKILL_YEARS = 80;
+
+const SKILL_INVISIBLE_RANGES = [[0xad, 0xad], [0x61c, 0x61c], [0x180e, 0x180e], [0x200b, 0x200f], [0x202a, 0x202e], [0x2060, 0x2064], [0x2066, 0x206f], [0xfeff, 0xfeff]];
+const SKILL_INVISIBLE_RE = new RegExp(`[${SKILL_INVISIBLE_RANGES.map(([from, to]) => `${String.fromCharCode(from)}-${String.fromCharCode(to)}`).join('')}]`, 'g');
+const SKILL_CONTROL_RE = /[\r\n\u0000-\u001f\u007f-\u009f]/;
+
+const SINGLE_SLASH_SKILLS = new Set(['ci/cd', 'ui/ux', 'ux/ui', 'pl/sql', 't/sql', 'tcp/ip', 'os/2', 'a/b testing']);
+
+const SKILL_ALIASES = new Map([
+  ['react.js', 'react'],
+  ['reactjs', 'react'],
+  ['react js', 'react'],
+  ['node.js', 'node.js'],
+  ['nodejs', 'node.js'],
+  ['node', 'node.js'],
+  ['next.js', 'next.js'],
+  ['nextjs', 'next.js'],
+  ['nest.js', 'nest.js'],
+  ['nestjs', 'nest.js'],
+  ['vue.js', 'vue'],
+  ['vuejs', 'vue'],
+  ['vue', 'vue'],
+  ['nuxt.js', 'nuxt'],
+  ['nuxtjs', 'nuxt'],
+  ['nuxt', 'nuxt'],
+  ['express.js', 'express'],
+  ['expressjs', 'express'],
+  ['express', 'express'],
+  ['cpp', 'c++'],
+  ['c++', 'c++'],
+  ['csharp', 'c#'],
+  ['c sharp', 'c#'],
+  ['c#', 'c#'],
+  ['dotnet', '.net'],
+  ['.net', '.net'],
+  ['golang', 'go'],
+  ['go', 'go'],
+  ['postgres', 'postgresql'],
+  ['postgresql', 'postgresql'],
+  ['k8s', 'kubernetes'],
+  ['kubernetes', 'kubernetes'],
+  ['js', 'javascript'],
+  ['javascript', 'javascript'],
+  ['ts', 'typescript'],
+  ['typescript', 'typescript'],
+  ['tailwindcss', 'tailwind'],
+  ['tailwind css', 'tailwind'],
+  ['tailwind', 'tailwind'],
+  ['cicd', 'ci/cd'],
+  ['ci/cd', 'ci/cd'],
+  ['amazon web services', 'aws'],
+  ['aws', 'aws'],
+  ['google cloud', 'gcp'],
+  ['google cloud platform', 'gcp'],
+  ['gcp', 'gcp'],
+  ['ruby on rails', 'ruby on rails'],
+  ['rails', 'ruby on rails'],
+  ['ror', 'ruby on rails'],
+  ['sklearn', 'scikit learn'],
+  ['scikit learn', 'scikit learn'],
+  ['restful', 'rest api'],
+  ['restful api', 'rest api'],
+  ['rest api', 'rest api'],
+]);
+
+const GENERIC_NON_SKILL_KEYS = new Set([
+  'overall', 'total', 'all', 'general', 'work', 'working', 'professional', 'relevant', 'related',
+  'similar', 'applicable', 'hands on', 'practical', 'commercial', 'production', 'enterprise',
+  'management', 'leadership', 'lead', 'experience', 'year', 'years', 'month', 'months',
+  'full time', 'part time', 'paid', 'career', 'industry', 'job', 'role', 'position', 'field',
+  'this role', 'this position', 'this job',
+  'nam', 'thang', 'kinh nghiem', 'lam viec', 'thuc te', 'chuyen mon', 'lien quan',
+  'tong', 'tong cong', 'cong viec', 'nghe nghiep', 'quan ly', 'vi tri nay', 'cong viec nay',
+]);
+
+const TAXONOMY_PARENTHETICAL_RE = /\s*\((?:programming language|language|framework|library|sdk|software|database|platform|tool|cloud platform|web framework|mobile framework|javascript library|javascript framework)\)\s*$/i;
+const FORBIDDEN_SKILL_PUNCT_RE = /[()[\]{},;&]/;
+const MULTI_SKILL_CONJUNCTION_RE = /\b(?:and|or|vs|versus|plus|va|hoac|hay)\b/i;
+const INVALID_SKILL_CHAR_RE = /[^\p{L}\p{N}+#./\s_-]/u;
+
+function foldDiacritics(text) {
+  return String(text)
+    .normalize('NFD')
+    .replace(/\p{M}+/gu, '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'D');
+}
+
+function cleanSkillCandidate(raw) {
+  if (typeof raw !== 'string') return null;
+  const noInvisible = raw.replace(SKILL_INVISIBLE_RE, '');
+  if (SKILL_CONTROL_RE.test(noInvisible)) return null;
+  const collapsed = noInvisible.normalize('NFKC').replace(/\s+/g, ' ').trim();
+  if (!collapsed) return null;
+  return collapsed.replace(TAXONOMY_PARENTHETICAL_RE, '').trim();
+}
+
+export function canonicalSkillKey(raw) {
+  const candidate = cleanSkillCandidate(raw);
+  if (!candidate) return null;
+  if (FORBIDDEN_SKILL_PUNCT_RE.test(candidate)) return null;
+  if (INVALID_SKILL_CHAR_RE.test(candidate)) return null;
+  const foldedForCheck = foldDiacritics(candidate);
+  if (MULTI_SKILL_CONJUNCTION_RE.test(foldedForCheck)) return null;
+  if (candidate.includes('/') && !SINGLE_SLASH_SKILLS.has(foldedForCheck.toLowerCase())) return null;
+  if (/(?<![+])\+(?![+])\s*[\p{L}\p{N}]/u.test(candidate) || /[\p{L}\p{N}]\s+\+/u.test(candidate)) return null;
+  const normalized = foldedForCheck
+    .toLowerCase()
+    .replace(/[-_]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/\.+$/g, '')
+    .trim();
+  if (!normalized || !/[\p{L}\p{N}]/u.test(normalized)) return null;
+  if (GENERIC_NON_SKILL_KEYS.has(normalized)) return null;
+  const aliased = SKILL_ALIASES.get(normalized) ?? normalized;
+  if (GENERIC_NON_SKILL_KEYS.has(aliased)) return null;
+  return aliased;
+}
+
+export function normalizeSkillInput(raw) {
+  if (typeof raw !== 'string') {
+    throw new UserError('skill must name one specific skill or tool (such as Flutter, Kotlin, React Native or C++), not overall experience or several skills together.');
+  }
+  const noInvisible = raw.replace(SKILL_INVISIBLE_RE, '');
+  if (SKILL_CONTROL_RE.test(noInvisible)) {
+    throw new UserError('skill must be one line with no control characters.');
+  }
+  const display = noInvisible.normalize('NFKC').replace(/\s+/g, ' ').trim().replace(TAXONOMY_PARENTHETICAL_RE, '').trim();
+  if (!display || display.length > MAX_STANDARD_SKILL) {
+    throw new UserError(`skill must be 1 to ${MAX_STANDARD_SKILL} characters naming one specific skill or tool (such as Flutter, Kotlin, React Native or C++).`);
+  }
+  const skillKey = canonicalSkillKey(display);
+  if (!skillKey) {
+    throw new UserError('skill must name one specific skill or tool (such as Flutter, Kotlin, React Native or C++), not overall experience or several skills together.');
+  }
+  return { skill: display, skillKey };
+}
+
+export function skillYearsQuestionId(skillKey) {
+  const digest = createHash('sha256').update(String(skillKey)).digest('hex');
+  const hash8 = digest.slice(0, 8);
+  const hash12 = digest.slice(0, 12);
+  const slug = String(skillKey)
+    .replace(/c\+\+/g, 'cpp')
+    .replace(/c#/g, 'csharp')
+    .replace(/\.net/g, 'dotnet')
+    .replace(/\//g, '-')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 35)
+    .replace(/-+$/g, '');
+  return slug ? `${SKILL_YEARS_QUESTION_ID_PREFIX}${slug}-${hash8}` : `${SKILL_YEARS_QUESTION_ID_PREFIX}${hash12}`;
+}
+
+export function isSkillYearsQuestionId(questionId) {
+  return (
+    typeof questionId === 'string' &&
+    questionId.startsWith(SKILL_YEARS_QUESTION_ID_PREFIX) &&
+    /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(questionId)
+  );
+}
+
+const EN_NEGATION_RE = /\b(?:not|no|never|neither|nor|without|unable|cannot|ineligible|exempt|except|don'?t|won'?t|aren'?t|can'?t|isn'?t|doesn'?t|didn'?t|haven'?t|hasn'?t|wouldn'?t|couldn'?t)\b/i;
+const VI_NEGATION_RE = /\b(?:khong co|khong phai|chua|ngoai tru|tru|khong bao gio|khong tung)\b/i;
+const MONTHS_QUESTION_RE = /\b(?:how many months|months of experience|bao nhieu thang|may thang|so thang)\b/i;
+
+const TRAILING_FORMAT_PARENS = [
+  { re: /\s*\(\s*(?:in years|years|yr|yrs|nam|so nam|tinh bang nam)\s*\)\s*$/i, yearsUnit: true, wholeNumber: false },
+  { re: /\s*\(\s*(?:numeric|number|number only|numbers only)\s*\)\s*$/i, yearsUnit: false, wholeNumber: false },
+  { re: /\s*\(\s*(?:whole number|integer)\s*\)\s*$/i, yearsUnit: false, wholeNumber: true },
+];
+const TRAILING_UNIT_SUFFIX_RE = /(?:\s*,\s*(?:in\s+years?|years?|yrs?|nam|so nam|tinh bang nam)|\s*[-–—]\s*(?:in\s+)?(?:years?|yrs?|nam|so nam))\s*$/i;
+
+const EN_NEUTRAL_MOD = '(?:(?:work|working|professional|hands[- ]on|practical|total|overall)\\s+)*';
+const VI_NEUTRAL_MOD = '(?:(?:lam viec|thuc te|chuyen mon)\\s+)*';
+
+const EN_VALUE_PATTERNS = [
+  { re: new RegExp(`^how many years of ${EN_NEUTRAL_MOD}experience(?: do you have)? (?:with|in|using|working with|working in|developing with|developing in|building with) (.+)$`, 'd'), requiresUnit: false },
+  { re: new RegExp(`^how many years of (.+?) ${EN_NEUTRAL_MOD}experience(?: do you have)?$`, 'd'), requiresUnit: false },
+  { re: /^how many years have you (?:worked|been working) (?:with|in|using) (.+)$/d, requiresUnit: false },
+  { re: /^how many years have you (?:used|had)(?: (?:with|in|using))? (.+)$/d, requiresUnit: false },
+  { re: /^how many years (?:with|in|using) (.+?)(?: do you have)?$/d, requiresUnit: false },
+  { re: new RegExp(`^(?:what is your )?(?:(?:total|overall|number of) )?years of ${EN_NEUTRAL_MOD}experience (?:with|in|using|working with|working in) (.+)$`, 'd'), requiresUnit: false },
+  { re: new RegExp(`^(?:what is your )?(?:(?:total|overall|number of) )?years of (.+?) ${EN_NEUTRAL_MOD}experience$`, 'd'), requiresUnit: false },
+  { re: new RegExp(`^please enter (?:your )?(?:number of )?years of ${EN_NEUTRAL_MOD}experience (?:with|in|using) (.+)$`, 'd'), requiresUnit: false },
+  { re: /^(?:total |overall )?years (?:with|in|using) (.+)$/d, requiresUnit: false },
+  { re: new RegExp(`^(.+?)(?:\\s*[-–—:]\\s*|\\s+)(?:total |overall )?years (?:of )?${EN_NEUTRAL_MOD}experience$`, 'd'), requiresUnit: false },
+  { re: new RegExp(`^(.+?) ${EN_NEUTRAL_MOD}experience$`, 'd'), requiresUnit: true },
+  { re: /^experience (?:with|in|using) (.+)$/d, requiresUnit: true },
+];
+
+const VI_VALUE_PATTERNS = [
+  { re: new RegExp(`^(?:(?:ban|anh\\/chi|anh chi|ung vien)\\s+)?(?:co\\s+)?(?:tong\\s+|tong cong\\s+)?(?:bao nhieu|may)\\s+nam\\s+kinh nghiem\\s+${VI_NEUTRAL_MOD}(?:(?:voi|ve|trong|su dung|dung|lap trinh|phat trien)\\s+)?(.+?)(?:\\s+khong)?$`, 'd'), requiresUnit: false },
+  { re: /^(?:(?:ban|anh\/chi|anh chi)\s+)?da\s+(?:lam viec|su dung|dung)\s+(?:(?:voi|bang|tren)\s+)?(.+?)\s+(?:duoc\s+)?(?:bao nhieu|may)\s+nam(?:\s+roi)?$/d, requiresUnit: false },
+  { re: new RegExp(`^(?:tong\\s+)?so nam\\s+kinh nghiem\\s+${VI_NEUTRAL_MOD}(?:(?:voi|ve|trong|su dung|dung|lap trinh|phat trien)\\s+)?(.+)$`, 'd'), requiresUnit: false },
+  { re: new RegExp(`^(.+?)(?:\\s*[-–—:]\\s*|\\s+)(?:tong\\s+)?so nam\\s+kinh nghiem(?:\\s+(?:lam viec|thuc te|chuyen mon))*$`, 'd'), requiresUnit: false },
+  { re: new RegExp(`^kinh nghiem\\s+${VI_NEUTRAL_MOD}(?:(?:voi|ve|trong|su dung)\\s+)?(.+)$`, 'd'), requiresUnit: true },
+  { re: new RegExp(`^(.+?)(?:\\s*[-–—:]\\s*|\\s+)kinh nghiem(?:\\s+(?:lam viec|thuc te|chuyen mon))*$`, 'd'), requiresUnit: true },
+];
+
+const EN_THRESHOLD_PATTERNS = [
+  { re: new RegExp(`^do you have (at least|a minimum of|minimum|more than|over) (\\d+(?:\\.\\d+)?)\\+? years? of ${EN_NEUTRAL_MOD}experience (?:with|in|using|working with) (.+)$`, 'd'), compGroup: 1, numGroup: 2, skillGroup: 3 },
+  { re: new RegExp(`^do you have (\\d+(?:\\.\\d+)?)\\+ years? of ${EN_NEUTRAL_MOD}experience (?:with|in|using|working with) (.+)$`, 'd'), compGroup: null, numGroup: 1, skillGroup: 2, defaultOp: '>=' },
+  { re: new RegExp(`^do you have (\\d+(?:\\.\\d+)?) or more years? of ${EN_NEUTRAL_MOD}experience (?:with|in|using|working with) (.+)$`, 'd'), compGroup: null, numGroup: 1, skillGroup: 2, defaultOp: '>=' },
+  { re: new RegExp(`^do you have (at least|a minimum of|minimum|more than|over) (\\d+(?:\\.\\d+)?)\\+? years? of (.+?) ${EN_NEUTRAL_MOD}experience$`, 'd'), compGroup: 1, numGroup: 2, skillGroup: 3 },
+  { re: new RegExp(`^do you have (\\d+(?:\\.\\d+)?)\\+ years? of (.+?) ${EN_NEUTRAL_MOD}experience$`, 'd'), compGroup: null, numGroup: 1, skillGroup: 2, defaultOp: '>=' },
+  { re: new RegExp(`^do you have (\\d+(?:\\.\\d+)?) or more years? of (.+?) ${EN_NEUTRAL_MOD}experience$`, 'd'), compGroup: null, numGroup: 1, skillGroup: 2, defaultOp: '>=' },
+];
+
+const VI_THRESHOLD_PATTERNS = [
+  { re: new RegExp(`^(?:(?:ban|anh\\/chi|anh chi)\\s+)?co (it nhat|toi thieu|tren|hon) (\\d+(?:\\.\\d+)?)\\+? nam kinh nghiem ${VI_NEUTRAL_MOD}(?:(?:voi|ve|trong|su dung|dung)\\s+)?(.+?)(?: tro len)? khong$`, 'd'), compGroup: 1, numGroup: 2, skillGroup: 3 },
+  { re: new RegExp(`^(?:(?:ban|anh\\/chi|anh chi)\\s+)?co tu (\\d+(?:\\.\\d+)?)\\+? nam (tro len )?kinh nghiem ${VI_NEUTRAL_MOD}(?:(?:voi|ve|trong|su dung|dung)\\s+)?(.+?)( tro len)? khong$`, 'd'), compGroup: null, numGroup: 1, skillGroup: 3, requireTroLen: [2, 4], defaultOp: '>=' },
+  { re: new RegExp(`^(?:(?:ban|anh\\/chi|anh chi)\\s+)?co (\\d+(?:\\.\\d+)?)\\+ nam kinh nghiem ${VI_NEUTRAL_MOD}(?:(?:voi|ve|trong|su dung|dung)\\s+)?(.+?) khong$`, 'd'), compGroup: null, numGroup: 1, skillGroup: 2, defaultOp: '>=' },
+];
+
+const QUESTION_SCAFFOLD_WORDS = new Set([
+  'how', 'many', 'what', 'which', 'when', 'where', 'who', 'why', 'do', 'does', 'did',
+  'are', 'is', 'were', 'was', 'have', 'has', 'had', 'can', 'could', 'will', 'would', 'should',
+  'please', 'enter', 'provide', 'specify', 'state', 'indicate', 'your', 'you', 'my', 'our', 'their',
+  'his', 'her', 'this', 'that', 'these', 'those', 'if', 'any', 'much', 'number', 'amount', 'count',
+  'ban', 'anh', 'chi', 'ung', 'vien', 'co', 'bao', 'nhieu', 'may', 'da', 'lam', 'vui', 'long', 'nhap', 'cho', 'biet',
+  'as', 'at', 'for', 'to', 'from', 'since', 'before', 'after', 'a', 'an', 'the',
+]);
+
+const EXTRA_QUALIFIER_WORDS = new Set([
+  'commercial', 'production', 'relevant', 'related', 'similar', 'applicable', 'leadership', 'management',
+  'managing', 'leading', 'lead', 'architecting', 'enterprise', 'paid', 'recent', 'current', 'previous', 'past',
+  'minimum', 'preferred', 'required', 'mandatory', 'industry', 'academic', 'internship', 'internships',
+  'exclude', 'excluding', 'only', 'scale',
+  'thuong mai', 'san pham', 'lien quan', 'tuong tu', 'quan ly', 'lanh dao', 'toi thieu', 'bat buoc', 'gan day', 'chi tinh',
+]);
+
+function foldWithMap(cleaned) {
+  let folded = '';
+  const startMap = [];
+  const endMap = [];
+  for (let i = 0; i < cleaned.length;) {
+    const cp = cleaned.codePointAt(i);
+    const charLen = cp > 0xffff ? 2 : 1;
+    const ch = cleaned.slice(i, i + charLen);
+    const f = foldDiacritics(ch).toLowerCase();
+    for (let j = 0; j < f.length; j += 1) {
+      folded += f[j];
+      startMap.push(i);
+      endMap.push(i + charLen);
+    }
+    i += charLen;
+  }
+  return { folded, startMap, endMap };
+}
+
+function stripFormatSuffixes(cleaned) {
+  let text = cleaned;
+  let hadExplicitYearsUnit = false;
+  let wholeNumberOnly = false;
+  let changed = true;
+  while (changed) {
+    changed = false;
+    const hasQ = text.endsWith('?');
+    const withoutQ = hasQ ? text.slice(0, -1).trim() : text;
+    for (const target of [text, withoutQ]) {
+      const folded = foldDiacritics(target).toLowerCase();
+      for (const spec of TRAILING_FORMAT_PARENS) {
+        const match = spec.re.exec(folded);
+        if (match) {
+          const map = foldWithMap(target);
+          const cutAt = map.startMap[match.index];
+          text = target.slice(0, cutAt).trim() + (target === withoutQ && hasQ ? '?' : '');
+          if (spec.yearsUnit) hadExplicitYearsUnit = true;
+          if (spec.wholeNumber) wholeNumberOnly = true;
+          changed = true;
+          break;
+        }
+      }
+      if (changed) break;
+    }
+    if (changed) continue;
+    const foldedWithoutQ = foldDiacritics(withoutQ).toLowerCase();
+    const unitMatch = TRAILING_UNIT_SUFFIX_RE.exec(foldedWithoutQ);
+    if (unitMatch) {
+      const map = foldWithMap(withoutQ);
+      const cutAt = map.startMap[unitMatch.index];
+      text = withoutQ.slice(0, cutAt).trim() + (hasQ ? '?' : '');
+      hadExplicitYearsUnit = true;
+      changed = true;
+    }
+  }
+  return { text: text.replace(/\?+$/, '').trim(), hadExplicitYearsUnit, wholeNumberOnly };
+}
+
+function validateExtractedSkill(rawSkill) {
+  const display = cleanSkillCandidate(rawSkill)?.replace(/\.+$/g, '').trim() ?? '';
+  if (!display || display.length > MAX_STANDARD_SKILL) return null;
+  const skillKey = canonicalSkillKey(display);
+  if (!skillKey) return null;
+  const foldedWords = foldDiacritics(display).toLowerCase().replace(/[-_]+/g, ' ').split(/\s+/).filter(Boolean);
+  if (foldedWords.length === 0) return null;
+  if (foldedWords.some((w) => QUESTION_SCAFFOLD_WORDS.has(w) || EXTRA_QUALIFIER_WORDS.has(w))) return null;
+  const foldedJoined = foldedWords.join(' ');
+  for (const phrase of EXTRA_QUALIFIER_WORDS) {
+    if (phrase.includes(' ') && ` ${foldedJoined} `.includes(` ${phrase} `)) return null;
+  }
+  const rawKeyBeforeAlias = foldedJoined.replace(/\.+$/g, '').trim();
+  if (display.split(/\s+/).length > 4 && !SKILL_ALIASES.has(rawKeyBeforeAlias)) return null;
+  return { skill: display, skillKey };
+}
+
+export function parseSkillYearsQuestion(rawLabel) {
+  if (typeof rawLabel !== 'string') return null;
+  const noInvisible = rawLabel.replace(SKILL_INVISIBLE_RE, '');
+  if (SKILL_CONTROL_RE.test(noInvisible)) return null;
+  const collapsed = noInvisible.normalize('NFKC').replace(/\s+/g, ' ').trim();
+  if (!collapsed) return null;
+
+  const foldedRaw = foldDiacritics(collapsed).toLowerCase();
+  if (EN_NEGATION_RE.test(foldedRaw) || VI_NEGATION_RE.test(foldedRaw)) return null;
+  if (MONTHS_QUESTION_RE.test(foldedRaw)) return null;
+
+  const { text, hadExplicitYearsUnit, wholeNumberOnly } = stripFormatSuffixes(collapsed);
+  if (!text) return null;
+
+  const { folded, startMap, endMap } = foldWithMap(text);
+
+  for (const pat of EN_THRESHOLD_PATTERNS) {
+    const match = pat.re.exec(folded);
+    if (!match) continue;
+    const rawNum = Number(match[pat.numGroup]);
+    if (!Number.isFinite(rawNum) || rawNum < 0 || rawNum > MAX_STANDARD_SKILL_YEARS) continue;
+    const [fStart, fEnd] = match.indices[pat.skillGroup];
+    const rawSkill = text.slice(startMap[fStart], endMap[fEnd - 1]);
+    const valid = validateExtractedSkill(rawSkill);
+    if (!valid) continue;
+    const comp = pat.compGroup ? match[pat.compGroup] : null;
+    const op = comp === 'more than' || comp === 'over' ? '>' : (pat.defaultOp ?? '>=');
+    return { skill: valid.skill, skillKey: valid.skillKey, mode: 'threshold', op, threshold: rawNum, wholeNumberOnly: false };
+  }
+
+  for (const pat of VI_THRESHOLD_PATTERNS) {
+    const match = pat.re.exec(folded);
+    if (!match) continue;
+    if (pat.requireTroLen && !pat.requireTroLen.some((grp) => Boolean(match[grp]))) continue;
+    const rawNum = Number(match[pat.numGroup]);
+    if (!Number.isFinite(rawNum) || rawNum < 0 || rawNum > MAX_STANDARD_SKILL_YEARS) continue;
+    const [fStart, fEnd] = match.indices[pat.skillGroup];
+    const rawSkill = text.slice(startMap[fStart], endMap[fEnd - 1]);
+    const valid = validateExtractedSkill(rawSkill);
+    if (!valid) continue;
+    const comp = pat.compGroup ? match[pat.compGroup] : null;
+    const op = comp === 'tren' || comp === 'hon' ? '>' : (pat.defaultOp ?? '>=');
+    return { skill: valid.skill, skillKey: valid.skillKey, mode: 'threshold', op, threshold: rawNum, wholeNumberOnly: false };
+  }
+
+  for (const pat of [...EN_VALUE_PATTERNS, ...VI_VALUE_PATTERNS]) {
+    if (pat.requiresUnit && !hadExplicitYearsUnit) continue;
+    const match = pat.re.exec(folded);
+    if (!match) continue;
+    const [fStart, fEnd] = match.indices[1];
+    const rawSkill = text.slice(startMap[fStart], endMap[fEnd - 1]);
+    const valid = validateExtractedSkill(rawSkill);
+    if (!valid) continue;
+    return { skill: valid.skill, skillKey: valid.skillKey, mode: 'value', wholeNumberOnly };
+  }
+
+  return null;
+}
+
+export function extractSkillFromRemoteLabel(label, questionId) {
+  if (typeof label !== 'string' || !isSkillYearsQuestionId(questionId)) return null;
+  const noInvisible = label.replace(SKILL_INVISIBLE_RE, '');
+  if (SKILL_CONTROL_RE.test(noInvisible)) return null;
+  const cleaned = noInvisible.normalize('NFKC').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return null;
+  const canonicalMatch = /^Years of experience with (.+)$/i.exec(cleaned);
+  if (canonicalMatch) {
+    const rawSkill = cleanSkillCandidate(canonicalMatch[1]);
+    if (!rawSkill || rawSkill.length > MAX_STANDARD_SKILL) return null;
+    const skillKey = canonicalSkillKey(rawSkill);
+    if (!skillKey || skillYearsQuestionId(skillKey) !== questionId) return null;
+    return { skill: rawSkill, skillKey };
+  }
+  const parsed = parseSkillYearsQuestion(cleaned);
+  if (!parsed || parsed.mode !== 'value') return null;
+  if (skillYearsQuestionId(parsed.skillKey) !== questionId) return null;
+  return { skill: parsed.skill, skillKey: parsed.skillKey };
+}
+
+export function skillYearsIdentitySuffix(label) {
+  const parsed = parseSkillYearsQuestion(label);
+  if (parsed && /[+#./]/.test(parsed.skillKey)) return parsed.skillKey;
+  return null;
+}
+
+const OPTION_PLACEHOLDERS = new Set([
+  '', '-', '--', '—', 'select', 'please select', 'choose', 'select an option', 'choose an option', 'chon', 'vui long chon',
+]);
+const UNIT_PART = '(?:years?|yrs?|nam|months?|mos?|thang)';
+
+function unitMultiplier(unit) {
+  return unit && /^(?:months?|mos?|thang)$/i.test(unit) ? 1 / 12 : 1;
+}
+
+export function parseYearsOption(rawOption) {
+  if (typeof rawOption !== 'string') return null;
+  const folded = foldDiacritics(rawOption.replace(SKILL_INVISIBLE_RE, '').normalize('NFKC'))
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!folded) return null;
+
+  if (new RegExp(`^(?:0(?:\\s*${UNIT_PART})?|none|no experience|khong co|chua co|chua co kinh nghiem|khong co kinh nghiem)$`).test(folded)) {
+    return { min: 0, minInc: true, max: 0, maxInc: true, isZero: true };
+  }
+
+  let m = new RegExp(`^(\\d+(?:\\.\\d+)?)(?:\\s*(${UNIT_PART}))?$`).exec(folded);
+  if (m) {
+    const v = Number(m[1]) * unitMultiplier(m[2]);
+    return Number.isFinite(v) ? { min: v, minInc: true, max: v, maxInc: true } : null;
+  }
+
+  m = new RegExp(`^(?:tu\\s+)?(\\d+(?:\\.\\d+)?)(?:\\s*(${UNIT_PART}))?\\s*(?:-|–|—|to|den)\\s*(\\d+(?:\\.\\d+)?)(?:\\s*(${UNIT_PART}))?$`).exec(folded);
+  if (m) {
+    const u2 = m[4];
+    const u1 = m[2] ?? u2;
+    const a = Number(m[1]) * unitMultiplier(u1);
+    const b = Number(m[3]) * unitMultiplier(u2);
+    if (Number.isFinite(a) && Number.isFinite(b) && a < b) {
+      return { min: a, minInc: true, max: b, maxInc: true };
+    }
+    return null;
+  }
+
+  m = new RegExp(`^(?:<|less than|under|fewer than|below|duoi|it hon)\\s*(\\d+(?:\\.\\d+)?)(?:\\s*(${UNIT_PART}))?$`).exec(folded);
+  if (m) {
+    const v = Number(m[1]) * unitMultiplier(m[2]);
+    return Number.isFinite(v) && v > 0 ? { min: 0, minInc: true, max: v, maxInc: false, isLessThan: true } : null;
+  }
+
+  m = new RegExp(`^(?:<=|up to|at most|toi da)\\s*(\\d+(?:\\.\\d+)?)(?:\\s*(${UNIT_PART}))?$`).exec(folded);
+  if (m) {
+    const v = Number(m[1]) * unitMultiplier(m[2]);
+    return Number.isFinite(v) ? { min: 0, minInc: true, max: v, maxInc: true } : null;
+  }
+
+  m = new RegExp(`^(\\d+(?:\\.\\d+)?)\\+(?:\\s*(${UNIT_PART}))?$`).exec(folded)
+    ?? new RegExp(`^(\\d+(?:\\.\\d+)?)(?:\\s*(${UNIT_PART}))?\\s+or\\s+more$`).exec(folded)
+    ?? new RegExp(`^(?:>=|at least|minimum|it nhat|toi thieu)\\s*(\\d+(?:\\.\\d+)?)(?:\\s*(${UNIT_PART}))?$`).exec(folded)
+    ?? new RegExp(`^(?:tu\\s+)?(\\d+(?:\\.\\d+)?)\\s*(${UNIT_PART})\\s+tro\\s+len$`).exec(folded)
+    ?? new RegExp(`^tu\\s+(\\d+(?:\\.\\d+)?)(?:\\s*(${UNIT_PART}))?\\s+tro\\s+len$`).exec(folded);
+  if (m) {
+    const v = Number(m[1]) * unitMultiplier(m[2]);
+    return Number.isFinite(v) ? { min: v, minInc: true, max: Infinity, maxInc: false } : null;
+  }
+
+  m = new RegExp(`^(?:>|more than|over|greater than|above|tren|hon|nhieu hon)\\s*(\\d+(?:\\.\\d+)?)(?:\\s*(${UNIT_PART}))?$`).exec(folded);
+  if (m) {
+    const v = Number(m[1]) * unitMultiplier(m[2]);
+    return Number.isFinite(v) ? { min: v, minInc: false, max: Infinity, maxInc: false } : null;
+  }
+
+  return null;
+}
+
+export function matchSkillYearsOption(options, years, parsed, kind) {
+  if (!Array.isArray(options) || options.length === 0 || !parsed || !Number.isFinite(years)) return null;
+
+  if (parsed.mode === 'threshold') {
+    if (kind !== 'yes-no' && !(kind === 'single-choice' && options.length === 2)) return null;
+    let yesOption = null;
+    let noOption = null;
+    for (const opt of options) {
+      if (typeof opt !== 'string') return null;
+      const folded = foldDiacritics(opt.replace(SKILL_INVISIBLE_RE, '').normalize('NFKC')).toLowerCase().trim();
+      if ((folded === 'yes' || folded === 'co') && yesOption === null) yesOption = opt;
+      else if ((folded === 'no' || folded === 'khong') && noOption === null) noOption = opt;
+      else return null;
+    }
+    if (yesOption === null || noOption === null) return null;
+    const matched = parsed.op === '>=' ? years >= parsed.threshold : years > parsed.threshold;
+    return matched ? yesOption : noOption;
+  }
+
+  if (parsed.mode === 'value') {
+    if (kind !== 'single-choice') return null;
+    const parsedOptions = [];
+    for (const opt of options) {
+      if (typeof opt !== 'string') return null;
+      const folded = foldDiacritics(opt.replace(SKILL_INVISIBLE_RE, '').normalize('NFKC'))
+        .toLowerCase()
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (OPTION_PLACEHOLDERS.has(folded)) continue;
+      const range = parseYearsOption(opt);
+      if (!range) return null;
+      parsedOptions.push({ option: opt, ...range });
+    }
+    if (parsedOptions.length === 0) return null;
+    if (parsedOptions.some((o) => o.isZero)) {
+      for (const o of parsedOptions) {
+        if (o.isLessThan) o.minInc = false;
+      }
+    }
+    const matches = parsedOptions.filter(
+      (o) => (o.minInc ? years >= o.min : years > o.min) && (o.maxInc ? years <= o.max : years < o.max),
+    );
+    return matches.length === 1 ? matches[0].option : null;
+  }
+
+  return null;
+}

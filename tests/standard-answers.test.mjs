@@ -772,3 +772,392 @@ test('years and notice on number fields and unattended optional incompatible num
   assert.equal(readyPlan.ready, true, JSON.stringify(readyPlan.gates));
   assert.equal(readyPlan.fields.find((f) => f.label === 'Portfolio bonus target')?.origin, 'left-empty');
 });
+
+test('skill-years validation, CLI set/list/forget, and coverage optionality', (t) => {
+  const home = makeHome(t);
+  // Multi-word skill, bounds 0..80, taxonomy parenthetical stripping
+  const savedRn = setStandardAnswer(home, { topic: 'skill-years', skill: 'React Native', value: 3.5 }, { now: NOW });
+  assert.equal(savedRn.saved.topic, 'skill-years');
+  assert.equal(savedRn.saved.skill, 'React Native');
+  assert.equal(savedRn.saved.skillKey, 'react native');
+  assert.equal(savedRn.saved.value, 3.5);
+  assert.equal(savedRn.saved.country, null);
+  assert.equal(savedRn.saved.currency, null);
+  assert.match(savedRn.reuse, /React Native alone/);
+
+  const savedZero = setStandardAnswer(home, { topic: 'skill-years', skill: 'Kotlin (Programming Language)', value: 0 }, { now: NOW });
+  assert.equal(savedZero.saved.skill, 'Kotlin');
+  assert.equal(savedZero.saved.value, 0);
+
+  const savedMax = setStandardAnswer(home, { topic: 'skill-years', skill: 'Go', value: 80 }, { now: NOW });
+  assert.equal(savedMax.saved.value, 80);
+
+  // Reject out-of-bounds, missing skill, multi-skill strings, generic words, extra keys
+  assert.throws(() => setStandardAnswer(home, { topic: 'skill-years', skill: 'Kotlin', value: -1 }), UserError);
+  assert.throws(() => setStandardAnswer(home, { topic: 'skill-years', skill: 'Kotlin', value: 81 }), UserError);
+  assert.throws(() => setStandardAnswer(home, { topic: 'skill-years', value: 4 }), UserError);
+  assert.throws(() => setStandardAnswer(home, { topic: 'skill-years', skill: 'Kotlin', value: 4, country: 'CA' }), UserError);
+  for (const badSkill of ['Flutter and Dart', 'Java / Kotlin', 'React, Vue', 'Flutter + Dart', 'Flutter & Firebase', 'overall', 'work', 'experience', 'kinh nghiệm']) {
+    assert.throws(() => setStandardAnswer(home, { topic: 'skill-years', skill: badSkill, value: 4 }), UserError, `expected ${badSkill} rejected`);
+  }
+
+  // Missing coverage does not require skill-years
+  const listedBefore = listStandardAnswers(home);
+  assert.equal(listedBefore.missing.includes('skill-years'), false);
+  assert.equal(listedBefore.coverage.missingItems.some((item) => item.topic === 'skill-years'), false);
+
+  // CLI set, list, forget (multi-word skill)
+  const cliSet = runCli(home, ['question', 'standard', 'set'], JSON.stringify({ topic: 'skill-years', skill: 'React Native', value: 4 }));
+  assert.equal(cliSet.status, 0, cliSet.stderr);
+  assert.equal(JSON.parse(cliSet.stdout).replaced, true);
+
+  const cliList = runCli(home, ['question', 'standard']);
+  assert.equal(cliList.status, 0, cliList.stderr);
+  const parsedList = JSON.parse(cliList.stdout);
+  assert.equal(parsedList.missing.includes('skill-years'), false);
+  assert.equal(parsedList.answers.find((a) => a.topic === 'skill-years' && a.skill === 'React Native')?.value, 4);
+
+  const cliForgetMissing = runCli(home, ['question', 'standard', 'forget', 'skill-years']);
+  assert.equal(cliForgetMissing.status, 2);
+
+  const cliForget = runCli(home, ['question', 'standard', 'forget', 'skill-years', 'React', 'Native']);
+  assert.equal(cliForget.status, 0, cliForget.stderr);
+  assert.equal(JSON.parse(cliForget.stdout).removed.skillKey, 'react native');
+});
+
+test('skill-years matches English and Vietnamese text, number, choice, and threshold fields', (t) => {
+  const home = makeHome(t);
+  addJob(home, LEVER_A, 'lever', 'Ho Chi Minh City, Vietnam');
+  setStandardAnswer(home, { topic: 'skill-years', skill: 'Flutter', value: 4 }, { now: NOW });
+  setStandardAnswer(home, { topic: 'skill-years', skill: 'Go', value: 3 }, { now: NOW });
+  setStandardAnswer(home, { topic: 'skill-years', skill: 'Kotlin', value: 0 }, { now: NOW });
+  setStandardAnswer(home, { topic: 'skill-years', skill: 'Rust', value: 0.5 }, { now: NOW });
+
+  const labels = [
+    field('How many years of experience do you have with Flutter?', 'text'),
+    field('Years of Flutter experience', 'number'),
+    field('Flutter experience (years)', 'text'),
+    field('How many years have you worked with Go?', 'text'),
+    field('Bạn có bao nhiêu năm kinh nghiệm với Flutter?', 'text'),
+    field('Số năm kinh nghiệm làm việc với Flutter', 'number'),
+    field('Kinh nghiệm làm việc với Flutter (năm)', 'text'),
+    field('Ban co bao nhieu nam kinh nghiem voi Flutter?', 'text'),
+    field('Bạn đã làm việc với Flutter bao nhiêu năm?', 'number'),
+    field('How many years of experience do you have with Flutter? (exact)', 'single-choice', { options: ['0', '1', '2', '3', '4', '5+'] }),
+    field('Bạn có bao nhiêu năm kinh nghiệm với Flutter? (exact vi)', 'single-choice', { options: ['0 năm', '1 năm', '2 năm', '3 năm', '4 năm', '5+ năm'] }),
+    field('How many years of experience do you have with Flutter? (range)', 'single-choice', { options: ['Less than 1 year', '1-2 years', '3-5 years', '6+ years'] }),
+    field('How many years of experience do you have with Kotlin? (zero)', 'single-choice', { options: ['None', 'Less than 1 year', '1-3 years', '4-6 years'] }),
+    field('How many years of experience do you have with Rust? (half)', 'single-choice', { options: ['None', 'Less than 1 year', '1-3 years', '4-6 years'] }),
+    field('Bạn có bao nhiêu năm kinh nghiệm với Flutter? (range vi)', 'single-choice', { options: ['Chưa có kinh nghiệm', 'Dưới 1 năm', '1 - 2 năm', '3 - 5 năm', 'Trên 5 năm'] }),
+    field('Số năm kinh nghiệm với Flutter (từ 3)', 'single-choice', { options: ['Dưới 1 năm', '1 - 2 năm', 'Từ 3 năm trở lên'] }),
+    field('How many years of experience do you have with Rust? (months)', 'single-choice', { options: ['6 months', '1 year', '2 years'] }),
+    field('How many years of experience do you have with Flutter? (months)', 'single-choice', { options: ['6 months', '1 year', '2 years'] }),
+    field('Do you have at least 3 years of experience with Flutter?', 'yes-no', { options: ['Yes', 'No'] }),
+    field('Do you have 5+ years of experience with Flutter?', 'yes-no', { options: ['Yes', 'No'] }),
+    field('Do you have more than 4 years of experience with Flutter?', 'yes-no', { options: ['Yes', 'No'] }),
+    field('Bạn có ít nhất 3 năm kinh nghiệm với Flutter không?', 'single-choice', { options: ['Có', 'Không'] }),
+    field('Bạn có trên 4 năm kinh nghiệm với Flutter không?', 'single-choice', { options: ['Có', 'Không'] }),
+    field('Bạn có từ 3 năm kinh nghiệm với Flutter trở lên không?', 'single-choice', { options: ['Có', 'Không'] }),
+  ];
+
+  // Give unique labels for fields sharing questionId by appending benign format parentheticals where needed
+  const formFields = [
+    field('How many years of experience do you have with Flutter?', 'text', { key: 'f1' }),
+    field('Years of Flutter experience', 'number', { key: 'f2' }),
+    field('Flutter experience (years)', 'text', { key: 'f3' }),
+    field('How many years have you worked with Go?', 'text', { key: 'f4' }),
+    field('Bạn có bao nhiêu năm kinh nghiệm với Flutter?', 'text', { key: 'f5' }),
+    field('Số năm kinh nghiệm làm việc với Flutter', 'number', { key: 'f6' }),
+    field('Kinh nghiệm làm việc với Flutter (năm)', 'text', { key: 'f7' }),
+    field('Ban co bao nhieu nam kinh nghiem voi Flutter?', 'text', { key: 'f8' }),
+    field('Bạn đã làm việc với Flutter bao nhiêu năm?', 'number', { key: 'f9' }),
+    field('Years of experience with Flutter (in years)', 'single-choice', { key: 'f10', options: ['0', '1', '2', '3', '4', '5+'] }),
+    field('Số năm kinh nghiệm với Flutter (năm)', 'single-choice', { key: 'f11', options: ['0 năm', '1 năm', '2 năm', '3 năm', '4 năm', '5+ năm'] }),
+    field('Flutter work experience (years)', 'single-choice', { key: 'f12', options: ['Less than 1 year', '1-2 years', '3-5 years', '6+ years'] }),
+    field('How many years of experience do you have with Kotlin?', 'single-choice', { key: 'f13', options: ['None', 'Less than 1 year', '1-3 years', '4-6 years'] }),
+    field('How many years of experience do you have with Rust?', 'single-choice', { key: 'f14', options: ['None', 'Less than 1 year', '1-3 years', '4-6 years'] }),
+    field('Kinh nghiệm với Flutter (số năm)', 'single-choice', { key: 'f15', options: ['Chưa có kinh nghiệm', 'Dưới 1 năm', '1 - 2 năm', '3 - 5 năm', 'Trên 5 năm'] }),
+    field('Tổng số năm kinh nghiệm với Flutter (tính bằng năm)', 'single-choice', { key: 'f16', options: ['Dưới 1 năm', '1 - 2 năm', 'Từ 3 năm trở lên'] }),
+    field('Years of experience with Rust (yrs)', 'single-choice', { key: 'f17', options: ['6 months', '1 year', '2 years'] }),
+    field('Years of experience with Flutter (yrs)', 'single-choice', { key: 'f18', options: ['6 months', '1 year', '2 years'] }),
+    field('Do you have at least 3 years of experience with Flutter?', 'yes-no', { key: 'f19', options: ['Yes', 'No'] }),
+    field('Do you have 5+ years of experience with Flutter?', 'yes-no', { key: 'f20', options: ['Yes', 'No'] }),
+    field('Do you have more than 4 years of experience with Flutter?', 'yes-no', { key: 'f21', options: ['Yes', 'No'] }),
+    field('Bạn có ít nhất 3 năm kinh nghiệm với Flutter không?', 'single-choice', { key: 'f22', options: ['Có', 'Không'] }),
+    field('Bạn có trên 4 năm kinh nghiệm với Flutter không?', 'single-choice', { key: 'f23', options: ['Có', 'Không'] }),
+    field('Bạn có từ 3 năm kinh nghiệm với Flutter trở lên không?', 'single-choice', { key: 'f24', options: ['Có', 'Không'] }),
+  ];
+  assert.ok(labels.length === formFields.length);
+
+  saveFields(home, LEVER_A, 'lever', formFields);
+  const resolved = resolveForm(home, LEVER_A);
+
+  assert.equal(answerOf(resolved, 'How many years of experience do you have with Flutter?').value, 4);
+  assert.equal(answerOf(resolved, 'Years of Flutter experience').value, 4);
+  assert.equal(answerOf(resolved, 'Flutter experience (years)').value, 4);
+  assert.equal(answerOf(resolved, 'How many years have you worked with Go?').value, 3);
+  assert.equal(answerOf(resolved, 'Bạn có bao nhiêu năm kinh nghiệm với Flutter?').value, 4);
+  assert.equal(answerOf(resolved, 'Số năm kinh nghiệm làm việc với Flutter').value, 4);
+  assert.equal(answerOf(resolved, 'Kinh nghiệm làm việc với Flutter (năm)').value, 4);
+  assert.equal(answerOf(resolved, 'Ban co bao nhieu nam kinh nghiem voi Flutter?').value, 4);
+  assert.equal(answerOf(resolved, 'Bạn đã làm việc với Flutter bao nhiêu năm?').value, 4);
+  assert.equal(answerOf(resolved, 'Years of experience with Flutter (in years)').value, '4');
+  assert.equal(answerOf(resolved, 'Số năm kinh nghiệm với Flutter (năm)').value, '4 năm');
+  assert.equal(answerOf(resolved, 'Flutter work experience (years)').value, '3-5 years');
+  assert.equal(answerOf(resolved, 'How many years of experience do you have with Kotlin?').value, 'None');
+  assert.equal(answerOf(resolved, 'How many years of experience do you have with Rust?').value, 'Less than 1 year');
+  assert.equal(answerOf(resolved, 'Kinh nghiệm với Flutter (số năm)').value, '3 - 5 năm');
+  assert.equal(answerOf(resolved, 'Tổng số năm kinh nghiệm với Flutter (tính bằng năm)').value, 'Từ 3 năm trở lên');
+  assert.equal(answerOf(resolved, 'Years of experience with Rust (yrs)').value, '6 months');
+  assert.equal(answerOf(resolved, 'Years of experience with Flutter (yrs)').state, 'ask');
+  assert.equal(answerOf(resolved, 'Do you have at least 3 years of experience with Flutter?').value, 'Yes');
+  assert.equal(answerOf(resolved, 'Do you have 5+ years of experience with Flutter?').value, 'No');
+  assert.equal(answerOf(resolved, 'Do you have more than 4 years of experience with Flutter?').value, 'No');
+  assert.equal(answerOf(resolved, 'Bạn có ít nhất 3 năm kinh nghiệm với Flutter không?').value, 'Có');
+  assert.equal(answerOf(resolved, 'Bạn có trên 4 năm kinh nghiệm với Flutter không?').value, 'Không');
+  assert.equal(answerOf(resolved, 'Bạn có từ 3 năm kinh nghiệm với Flutter trở lên không?').value, 'Có');
+});
+
+test('skill-years enforces strict isolation, valid aliases, and fail-closed rejections', (t) => {
+  const home = makeHome(t);
+  addJob(home, LEVER_A, 'lever', 'Remote, Canada');
+  setStandardAnswer(home, { topic: 'years', value: 9 }, { now: NOW });
+  for (const [skill, value] of [
+    ['Java', 5],
+    ['React', 4],
+    ['C', 1],
+    ['Swift', 3],
+    ['Spring', 2],
+    ['Ruby', 2],
+    ['Angular', 3],
+    ['.NET', 4],
+    ['Flutter', 4],
+    ['HTML', 6],
+    ['CSS', 6],
+    ['Python', 5],
+    ['Go', 3],
+    ['Node.js', 4],
+    ['PostgreSQL', 5],
+    ['Kubernetes', 2],
+    ['C++', 7],
+    ['CI/CD', 4],
+  ]) {
+    setStandardAnswer(home, { topic: 'skill-years', skill, value }, { now: NOW });
+  }
+  setStandardAnswer(home, { topic: 'skill-years', skill: 'Rust', value: 2.5 }, { now: NOW });
+
+  const mustAskLabels = [
+    // Total vs skill separation
+    ['How many years of experience do you have with Dart?', 'number'],
+    ['How many years of experience do you have with JavaScript?', 'number'],
+    ['How many years of experience do you have with React Native?', 'number'],
+    ['How many years of experience do you have with C#?', 'number'],
+    ['How many years of experience do you have with SwiftUI?', 'number'],
+    ['How many years of experience do you have with Spring Boot?', 'number'],
+    ['How many years of experience do you have with Ruby on Rails?', 'number'],
+    ['How many years of experience do you have with AngularJS?', 'number'],
+    ['How many years of experience do you have with ASP.NET?', 'number'],
+    ['How many years of experience do you have with HTML5?', 'number'],
+    ['How many years of experience do you have with CSS3?', 'number'],
+    ['How many years of experience do you have with Python 3?', 'number'],
+    // Multi-skill, qualifiers, months, no-years, negation
+    ['How many years of experience do you have with Flutter and Dart?', 'number'],
+    ['How many years of experience do you have with Flutter or React Native?', 'number'],
+    ['How many years of experience do you have with Flutter/Dart?', 'number'],
+    ['How many years of experience do you have with Flutter & Firebase?', 'number'],
+    ['How many years of experience do you have with Flutter + Dart?', 'number'],
+    ['Bạn có bao nhiêu năm kinh nghiệm với Flutter và Dart?', 'number'],
+    ['Bạn có bao nhiêu năm kinh nghiệm với Flutter hoặc React Native?', 'number'],
+    ['How many years of experience do you have with React, Vue?', 'number'],
+    ['How many years of experience do you have with Elixir?', 'number'],
+    ['How many years of commercial experience do you have with Flutter?', 'number'],
+    ['How many years of experience do you have with Flutter in production?', 'number'],
+    ['How many years of leadership experience do you have with Flutter?', 'number'],
+    ['How many years of relevant experience do you have with Flutter?', 'number'],
+    ['How many months of experience do you have with Flutter?', 'number'],
+    ['Bạn có bao nhiêu tháng kinh nghiệm với Flutter?', 'number'],
+    ['Kinh nghiệm với Flutter', 'text'],
+    ['Do you have experience with Flutter?', 'yes-no'],
+    ['Do you not have 3 years of experience with Flutter?', 'yes-no'],
+    ['Bạn chưa có kinh nghiệm với Flutter phải không?', 'yes-no'],
+    ['Bạn không có kinh nghiệm với Flutter phải không?', 'yes-no'],
+    // Non-integer on whole number
+    ['How many years of experience do you have with Rust? (whole number)', 'number'],
+  ];
+
+  const fields = [
+    ...mustAskLabels.map(([label, kind], idx) => field(label, kind, { key: `ask_${idx}`, options: kind === 'yes-no' ? ['Yes', 'No'] : [] })),
+    field('How many years of experience do you have with Flutter? (ambig)', 'single-choice', { key: 'ambig', options: ['1-2 years', '3-5 years', '5-8 years'] }),
+    field('Years of experience with Flutter (extra text)', 'single-choice', { key: 'extra', options: ['1-2 years', '3-5 years', '5+ years (Lead only)'] }),
+    field('How many years of experience do you have with Flutter? (desc)', 'number', { key: 'desc', description: 'Explain your projects.' }),
+    field('How many years of experience do you have with Flutter? (multi)', 'text', { key: 'multi', multiline: true }),
+    // Valid aliases and taxonomy parentheticals
+    field('How many years of experience do you have with React.js?', 'number', { key: 'a1' }),
+    field('How many years of experience do you have with ReactJS?', 'number', { key: 'a2' }),
+    field('How many years of experience do you have with Swift (Programming Language)?', 'number', { key: 'a3' }),
+    field('How many years of experience do you have with Golang?', 'number', { key: 'a4' }),
+    field('How many years of experience do you have with NodeJS?', 'number', { key: 'a5' }),
+    field('How many years of experience do you have with Postgres?', 'number', { key: 'a6' }),
+    field('How many years of experience do you have with K8s?', 'number', { key: 'a7' }),
+    field('How many years of experience do you have with CPP?', 'number', { key: 'a8' }),
+    field('How many years of experience do you have with CICD?', 'number', { key: 'a9' }),
+    // Overall years stays overall
+    field('How many years of work experience do you have?', 'number', { key: 'ov1' }),
+    field('Bạn có bao nhiêu năm kinh nghiệm?', 'number', { key: 'ov2' }),
+  ];
+
+  // Adjust ambiguous test: 5 years in overlapping 3-5 and 5-8 fails closed
+  setStandardAnswer(home, { topic: 'skill-years', skill: 'Java', value: 5 }, { now: NOW });
+  fields.push(field('How many years of experience do you have with Java? (overlap)', 'single-choice', { key: 'overlap', options: ['1-2 years', '3-5 years', '5-8 years'] }));
+
+  saveFields(home, LEVER_A, 'lever', fields);
+  const resolved = resolveForm(home, LEVER_A);
+
+  for (const [label] of mustAskLabels) {
+    assert.equal(answerOf(resolved, label).state, 'ask', `expected ${label} to ask`);
+  }
+  assert.equal(answerOf(resolved, 'Years of experience with Flutter (extra text)').state, 'ask');
+  assert.equal(answerOf(resolved, 'How many years of experience do you have with Flutter? (desc)').state, 'ask');
+  assert.equal(answerOf(resolved, 'How many years of experience do you have with Flutter? (multi)').state, 'ask');
+  assert.equal(answerOf(resolved, 'How many years of experience do you have with Java? (overlap)').state, 'ask');
+
+  assert.equal(answerOf(resolved, 'How many years of experience do you have with React.js?').value, 4);
+  assert.equal(answerOf(resolved, 'How many years of experience do you have with ReactJS?').value, 4);
+  assert.equal(answerOf(resolved, 'How many years of experience do you have with Swift (Programming Language)?').value, 3);
+  assert.equal(answerOf(resolved, 'How many years of experience do you have with Golang?').value, 3);
+  assert.equal(answerOf(resolved, 'How many years of experience do you have with NodeJS?').value, 4);
+  assert.equal(answerOf(resolved, 'How many years of experience do you have with Postgres?').value, 5);
+  assert.equal(answerOf(resolved, 'How many years of experience do you have with K8s?').value, 2);
+  assert.equal(answerOf(resolved, 'How many years of experience do you have with CPP?').value, 7);
+  assert.equal(answerOf(resolved, 'How many years of experience do you have with CICD?').value, 4);
+
+  assert.equal(answerOf(resolved, 'How many years of work experience do you have?').value, 9);
+  assert.equal(answerOf(resolved, 'How many years of work experience do you have?').standard.topic, 'years');
+  assert.equal(answerOf(resolved, 'Bạn có bao nhiêu năm kinh nghiệm?').state, 'ask');
+});
+
+test('questionIdFor keeps C, C++, and C# distinct across forms, per-question overrides, and legacy bank entries', (t) => {
+  const home = makeHome(t);
+  addJob(home, LEVER_A, 'lever', 'Remote, Canada');
+  addJob(home, LEVER_B, 'lever', 'Remote, Canada');
+
+  const rawGh = JSON.stringify({
+    id: 4012999,
+    title: 'Systems Engineer',
+    questions: [
+      { label: 'How many years of experience with C?', required: true, description: null, fields: [{ name: 'q_c', type: 'input_text', values: [] }] },
+      { label: 'How many years of experience with C++?', required: true, description: null, fields: [{ name: 'q_cpp', type: 'input_text', values: [] }] },
+      { label: 'How many years of experience with C#?', required: true, description: null, fields: [{ name: 'q_cs', type: 'input_text', values: [] }] },
+    ],
+    location_questions: [],
+    compliance: [],
+  });
+  const parsed = parseGreenhouseForm(rawGh);
+  assert.equal(parsed.fields.length, 3);
+  assert.equal(parsed.onScreenOnly.length, 0);
+  assert.equal(new Set(parsed.fields.map((f) => f.questionId)).size, 3);
+
+  saveForm(home, LEVER_A, { source: 'lever', formUrl: null, readFrom: null, fetchedAt: NOW, ...parsed });
+  saveForm(home, LEVER_B, { source: 'lever', formUrl: null, readFrom: null, fetchedAt: NOW, ...parsed });
+
+  const cppField = parsed.fields.find((f) => f.label.includes('C++'));
+  answerQuestion(home, { jobId: LEVER_A, questionId: cppField.questionId, value: 7 }, { now: NOW });
+
+  const resolvedB = resolveForm(home, LEVER_B);
+  assert.equal(answerOf(resolvedB, 'How many years of experience with C++?').value, 7);
+  assert.equal(answerOf(resolvedB, 'How many years of experience with C?').state, 'ask');
+  assert.equal(answerOf(resolvedB, 'How many years of experience with C#?').state, 'ask');
+
+  // Legacy colliding bank entry stored under legacy questionId for C++ does not answer C or C#
+  const cLabel = 'How many years of experience with C?';
+  const legacyCId = questionIdFor(cLabel);
+  updateDocument(home, 'questions', (doc) => {
+    doc.questions.push({
+      id: legacyCId,
+      text: 'How many years of experience with C++?',
+      category: 'years',
+      sensitive: false,
+      answers: [{ value: 11, kind: 'number', options: [], scope: 'global', jobId: LEVER_A, region: null, currency: null, source: 'manual', draftable: false, category: 'years', savedAt: NOW }],
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+  });
+  const resolvedGuarded = resolveForm(home, LEVER_B);
+  assert.equal(answerOf(resolvedGuarded, cLabel).state, 'ask');
+  assert.equal(answerOf(resolvedGuarded, 'How many years of experience with C#?').state, 'ask');
+});
+
+test('prepareApply includes standard.skill for skill-years and lets per-question answers win', (t) => {
+  const home = makeHome(t);
+  addJob(home, LEVER_A, 'lever', 'Remote, Canada');
+  setApplicant(home, 'Remote, Canada');
+  updateDocument(home, 'config', (cfg) => {
+    cfg.applicant.confirmedAt = NOW;
+    enableApply(cfg, 'lever', false, NOW);
+    enableUnattended(cfg, true, NOW);
+    cfg.autoSubmit.dailyCap = 3;
+    cfg.autoSubmit.riskAcceptedAt = NOW;
+  });
+  updateDocument(home, 'profiles', (doc) => {
+    const profile = upsertProfile(doc, {
+      id: 'mobile',
+      name: 'Mobile',
+      description: 'Mobile roles',
+      cvId: 'cv-1',
+      cvTitle: 'Mobile CV',
+      tags: ['Mobile', 'Flutter', 'Kotlin'],
+      search: { keywords: ['Flutter'], locations: ['Remote, Canada'], workTypes: ['remote'], seniority: ['mid-senior'], postedWithin: 'week' },
+    }, NOW);
+    writeFileSync(join(home, 'pdfs/mobile.pdf'), '%PDF-1.4\n1 0 obj << /Type /Pages /Count 1 /Kids [2 0 R] >> endobj\n2 0 obj << /Type /Page >> endobj\n%%EOF\n', { mode: 0o600 });
+    profile.pdf = { autoGenerate: false, ownPdf: 'pdfs/mobile.pdf' };
+  });
+  bindApplicationsAccount(home, { account: { email: 'jane@example.com' } }, { now: NOW });
+  updateDocument(home, 'jobs', (doc) => {
+    const profilesDoc = readDocument(home, 'profiles');
+    const job = doc.jobs[LEVER_A];
+    job.board = 'example';
+    job.url = 'https://jobs.lever.co/example/6ed76ce8-4156-4b60-b120-403538bd66cd';
+    job.workType = 'remote';
+    job.status = 'potential';
+    job.selectedProfileId = 'mobile';
+    job.cvDecision = buildCvDecisionRecord(home, profilesDoc, job, {
+      action: 'use',
+      cvId: 'cv-1',
+      profileId: 'mobile',
+      overlapPercent: 90,
+      jobTags: ['Mobile', 'Flutter', 'Kotlin'],
+      jobTagSource: 'input',
+      matchedTags: ['Mobile', 'Flutter', 'Kotlin'],
+      matchedSkills: ['Flutter', 'Kotlin'],
+      matchedRoles: ['Mobile'],
+      missingTags: [],
+      missingSkills: [],
+    }, NOW);
+  });
+
+  setStandardAnswer(home, { topic: 'skill-years', skill: 'Flutter', value: 4 }, { now: NOW });
+  setStandardAnswer(home, { topic: 'skill-years', skill: 'Kotlin', value: 3 }, { now: NOW });
+
+  const flutterField = field('How many years of experience do you have with Flutter?', 'number', { key: 'f_fl' });
+  const kotlinField = field('How many years of experience do you have with Kotlin?', 'number', { key: 'f_kt' });
+  saveForm(home, LEVER_A, {
+    source: 'lever',
+    formUrl: 'https://jobs.lever.co/example/6ed76ce8-4156-4b60-b120-403538bd66cd',
+    readFrom: 'https://jobs.lever.co/example/6ed76ce8-4156-4b60-b120-403538bd66cd/apply',
+    fetchedAt: NOW,
+    fields: [flutterField, kotlinField],
+    standard: [],
+    onScreenOnly: [],
+  });
+  answerQuestion(home, { jobId: LEVER_A, questionId: kotlinField.questionId, value: 5, scope: 'never' }, { now: NOW });
+
+  const plan = prepareApply(home, LEVER_A, { unattended: true, now: NOW, timeZone: 'UTC' });
+  assert.equal(plan.ready, true, JSON.stringify(plan.gates));
+  const flPlan = plan.fields.find((f) => f.questionId === flutterField.questionId);
+  assert.equal(flPlan.origin, 'standard-answer');
+  assert.equal(flPlan.value, 4);
+  assert.deepEqual(flPlan.standard, { topic: 'skill-years', country: null, currency: null, skill: 'Flutter' });
+  const ktPlan = plan.fields.find((f) => f.questionId === kotlinField.questionId);
+  assert.equal(ktPlan.origin, 'question-bank');
+  assert.equal(ktPlan.value, 5);
+});
