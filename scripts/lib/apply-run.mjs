@@ -53,12 +53,11 @@ import {
   NETWORK_RETRY_MAX,
   classifyLinkedInIssue,
   clearLinkedInRestOnSuccess,
+  createLinkedInAttempt,
   createLinkedInNetworkPolicy,
   linkedinPageBudgetStatus,
-  probeRefusalOnError,
   recordLinkedInPageLoads,
   recordLinkedInRest,
-  shouldChargeLinkedInAttempt,
   updateLinkedInAccess,
 } from './linkedin-guard.mjs';
 import { classifyField, loadForm, requireJobId, resolveForm, saveForm, salaryValueFitsField } from './questions.mjs';
@@ -1471,9 +1470,9 @@ function matchingPlannedField(planMap, question) {
   return field;
 }
 
-function readLinkedIn(browser, page, { allowLoadingEasyApply = false, onDocumentLoaded = null } = {}) {
+function readLinkedIn(browser, page, { allowLoadingEasyApply = false, onPageStateChecked = null } = {}) {
   const where = browser.pageState();
-  if (where.state !== 'network-unreachable') onDocumentLoaded?.();
+  onPageStateChecked?.(where);
   if (where.state !== 'ok') {
     const issue = classifyLinkedInIssue({ pageState: where, url: where.url ?? page.url });
     if (where.state === 'checkpoint') throw new FormStop('verification', where.reason, { record: 'verification', issue });
@@ -1566,45 +1565,55 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
 
     browser.resetProfile();
     let model;
+    let priorUrl = null;
     while (true) {
       const budget = linkedinPageBudgetStatus(normalizeLimits(readOptionalDocument(home, 'pending').limits), now, timeZone);
       if (!budget.ok) {
         throw new FormStop('limit', `Today's cautious limit of ${budget.limit} LinkedIn page loads is used up until ${budget.resetsAtLocal.local} (${timeZone}, ${budget.resetsAt}). ${budget.note}`);
       }
-      let navigated = false;
-      let charged = false;
-      const chargeOnce = () => {
-        if (!charged) {
-          charged = true;
-          updateLinkedInAccess(home, (l) => recordLinkedInPageLoads(l, 1, now));
-        }
+      const attempt = createLinkedInAttempt({
+        targetUrl: ctx.page.url,
+        priorUrl,
+        probePage: () => browser.pageState(),
+        classifyIssue: (input) => (
+          input.error instanceof FormStop && input.error.details?.issue
+            ? input.error.details.issue
+            : classifyLinkedInIssue(input)
+        ),
+      });
+      const flushCharge = () => {
+        if (attempt.consumeCharge()) updateLinkedInAccess(home, (l) => recordLinkedInPageLoads(l, 1, now));
       };
       try {
         browser.open();
+        attempt.markOpenCompleted();
         browser.wait(limits.settleMs);
         model = readLinkedIn(browser, ctx.page, {
-          onDocumentLoaded: () => {
-            navigated = true;
-            chargeOnce();
+          onPageStateChecked: (where) => {
+            attempt.observePageState(where);
+            flushCharge();
           },
         });
         networkPolicy.markConnected();
+        priorUrl = attempt.observedUrl ?? priorUrl;
         break;
       } catch (err) {
-        if (!navigated) {
-          const probe = probeRefusalOnError(() => browser.pageState());
-          if (probe) {
-            navigated = true;
-            chargeOnce();
-            const refusalIssue = classifyLinkedInIssue({ error: err, pageState: probe, url: probe.url ?? ctx.page.url });
-            throw formStopForLinkedInIssue(refusalIssue) ?? err;
-          }
+        if (err instanceof FormStop && err.details?.issue?.case !== CASE_NETWORK) {
+          flushCharge();
+          throw err;
         }
-        const issue = issueOfLinkedInError(err, ctx.page.url);
-        if (shouldChargeLinkedInAttempt({ navigated, issue })) chargeOnce();
-        if (issue?.case === CASE_NETWORK) {
+        const inspected = attempt.inspectError(err);
+        flushCharge();
+        priorUrl = attempt.observedUrl ?? priorUrl;
+        if (inspected.issue?.case === CASE_REFUSED) {
+          throw formStopForLinkedInIssue(inspected.issue) ?? err;
+        }
+        if (inspected.pageState && (inspected.pageState.state === 'unknown' || inspected.pageState.state === 'off-site')) {
+          throw new FormStop(inspected.pageState.state === 'off-site' ? 'host' : 'sign-in', inspected.pageState.reason);
+        }
+        if (inspected.issue?.case === CASE_NETWORK) {
           const retryBudget = linkedinPageBudgetStatus(normalizeLimits(readOptionalDocument(home, 'pending').limits), now, timeZone);
-          const decision = networkPolicy.nextRetry({ issue, navigated, canRetry: () => retryBudget.ok });
+          const decision = networkPolicy.nextRetry({ issue: inspected.issue, navigated: inspected.navigated, canRetry: () => retryBudget.ok });
           if (decision.retry) {
             sleep(decision.delayMs);
             continue;
@@ -1612,8 +1621,8 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
           if (!retryBudget.ok && decision.reason === 'budget') {
             throw new FormStop(
               'error',
-              `${issue.reason} Today's cautious limit of ${retryBudget.limit} LinkedIn page loads is used up until ${retryBudget.resetsAtLocal.local} (${timeZone}, ${retryBudget.resetsAt}). ${retryBudget.note}`,
-              { issue },
+              `${inspected.issue.reason} Today's cautious limit of ${retryBudget.limit} LinkedIn page loads is used up until ${retryBudget.resetsAtLocal.local} (${timeZone}, ${retryBudget.resetsAt}). ${retryBudget.note}`,
+              { issue: inspected.issue },
             );
           }
         }
@@ -2763,7 +2772,10 @@ function sendLinkedIn(home, id, { browserFactory, linkedinBrowserFactory, token,
     if (typeof browser.checkConnection !== 'function') {
       throw new FormStop('error', 'LinkedIn browser adapter lacks a live connection check.');
     }
-    browser.checkConnection();
+    const connection = browser.checkConnection();
+    if (!connection || typeof connection !== 'object' || connection.ok !== true) {
+      throw new FormStop('error', 'LinkedIn live connection check did not succeed.');
+    }
     target = validateReview();
     if (target.screenSha256 !== initialTarget.screenSha256) {
       throw new FormStop('mismatch', 'The LinkedIn review page changed since the review the user saw; run apply abort, then apply fill again.');

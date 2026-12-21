@@ -32,19 +32,77 @@ const NETWORK_NEXT_TEXT = 'Try switching to mobile data or another Wi-Fi network
 export const REFUSED_NEXT_TEXT = 'Stop all LinkedIn work for now. Open LinkedIn normally in your own browser first before resuming.';
 const REFUSED_PAGE_STATES = new Set(['checkpoint', 'captcha', 'signed-out', 'rate-limited']);
 const REFUSED_NOTICE_KINDS = new Set(['verification', 'captcha', 'restriction', 'automation-warning', 'limit', 'speed', 'unusual-activity', 'notice']);
+const AMBIGUOUS_OPEN_TIMEOUT = /timed out after|navigation timeout|timeout \d+\s*ms exceeded|took too long to respond/i;
+const JOB_VIEW_PATH = /^\/jobs\/view\/(?:[^/]*-)?(\d{6,20})$/;
 
 export function isRefusedPageState(pageState) {
   return Boolean(pageState && typeof pageState === 'object' && REFUSED_PAGE_STATES.has(pageState.state));
 }
 
 export function probeRefusalOnError(probePage) {
+  const candidate = safeProbePage(probePage);
+  return isRefusedPageState(candidate) ? candidate : null;
+}
+
+function safeProbePage(probePage) {
   if (typeof probePage !== 'function') return null;
   try {
     const candidate = probePage();
-    return isRefusedPageState(candidate) ? candidate : null;
+    return candidate && typeof candidate === 'object' ? candidate : null;
   } catch {
     return null;
   }
+}
+
+function normalizeTargetPath(pathname) {
+  return String(pathname || '/').replace(/\/+$/, '') || '/';
+}
+
+function urlsEquivalent(a, b) {
+  if (!a || !b) return false;
+  try {
+    const ua = new URL(a);
+    const ub = new URL(b);
+    return ua.protocol === ub.protocol
+      && ua.hostname.toLowerCase() === ub.hostname.toLowerCase()
+      && normalizeTargetPath(ua.pathname) === normalizeTargetPath(ub.pathname)
+      && ua.search === ub.search;
+  } catch {
+    return String(a) === String(b);
+  }
+}
+
+function matchesRequestedTarget(observedUrl, targetUrl) {
+  let observed;
+  let target;
+  try {
+    observed = new URL(observedUrl);
+    target = new URL(targetUrl);
+  } catch {
+    return false;
+  }
+  if (observed.protocol !== target.protocol || observed.hostname.toLowerCase() !== target.hostname.toLowerCase()) {
+    return false;
+  }
+  const obsPath = normalizeTargetPath(observed.pathname);
+  const tgtPath = normalizeTargetPath(target.pathname);
+  const tgtJob = JOB_VIEW_PATH.exec(tgtPath);
+  if (tgtJob) {
+    const obsJob = JOB_VIEW_PATH.exec(obsPath);
+    return Boolean(obsJob && obsJob[1] === tgtJob[1]);
+  }
+  if (obsPath !== tgtPath) return false;
+  for (const [key, value] of target.searchParams.entries()) {
+    if (!observed.searchParams.getAll(key).includes(value)) return false;
+  }
+  return true;
+}
+
+function isPositiveTargetLoad(probe, { targetUrl, priorUrl }) {
+  if (!probe || typeof probe !== 'object' || !probe.state || probe.state === 'network-unreachable') return false;
+  if (typeof probe.url !== 'string' || !probe.url) return false;
+  if (priorUrl && urlsEquivalent(probe.url, priorUrl)) return false;
+  return matchesRequestedTarget(probe.url, targetUrl);
 }
 
 function objectOf(raw) {
@@ -551,6 +609,120 @@ export function shouldChargeLinkedInAttempt({ navigated = false, issue = null, p
   if (issue?.case === CASE_REFUSED) return true;
   if (pageState && typeof pageState === 'object' && pageState.state && pageState.state !== 'network-unreachable') return true;
   return false;
+}
+
+export function createLinkedInAttempt({
+  targetUrl,
+  priorUrl = null,
+  probePage = null,
+  classifyIssue = classifyLinkedInIssue,
+} = {}) {
+  let openCompleted = false;
+  let navigated = false;
+  let charged = false;
+  let chargePending = false;
+  let observedUrl = priorUrl;
+
+  const markChargeNeeded = () => {
+    if (!charged) chargePending = true;
+  };
+
+  return {
+    get navigated() {
+      return navigated;
+    },
+    get openCompleted() {
+      return openCompleted;
+    },
+    get observedUrl() {
+      return observedUrl;
+    },
+    markOpenCompleted() {
+      openCompleted = true;
+    },
+    markNavigated() {
+      navigated = true;
+      markChargeNeeded();
+    },
+    observePageState(pageState) {
+      if (pageState && typeof pageState === 'object' && typeof pageState.url === 'string') {
+        observedUrl = pageState.url;
+      }
+      if (shouldChargeLinkedInAttempt({ navigated, pageState })) {
+        navigated = true;
+        markChargeNeeded();
+      }
+      return chargePending && !charged;
+    },
+    consumeCharge() {
+      if (!chargePending || charged) return false;
+      charged = true;
+      chargePending = false;
+      return true;
+    },
+    inspectError(err) {
+      if (navigated) {
+        const probe = safeProbePage(probePage);
+        if (isRefusedPageState(probe)) {
+          observedUrl = probe.url ?? observedUrl;
+          markChargeNeeded();
+          const issue = classifyIssue({ error: err, pageState: probe, url: probe.url ?? targetUrl });
+          return { issue, pageState: probe, navigated: true };
+        }
+        markChargeNeeded();
+        const issue = classifyIssue({ error: err, url: observedUrl ?? targetUrl });
+        return { issue, pageState: null, navigated: true };
+      }
+
+      const probe = safeProbePage(probePage);
+      if (isRefusedPageState(probe)) {
+        navigated = true;
+        observedUrl = probe.url ?? observedUrl;
+        markChargeNeeded();
+        const issue = classifyIssue({ error: err, pageState: probe, url: probe.url ?? targetUrl });
+        return { issue, pageState: probe, navigated: true };
+      }
+
+      if (probe?.state === 'network-unreachable') {
+        observedUrl = probe.url ?? observedUrl;
+        const issue = classifyIssue({ error: err, pageState: probe, url: probe.url ?? targetUrl });
+        return { issue, pageState: probe, navigated: false };
+      }
+
+      const errorIssue = classifyIssue({ error: err, url: targetUrl });
+      if (errorIssue?.case === CASE_REFUSED) {
+        navigated = true;
+        markChargeNeeded();
+        return { issue: errorIssue, pageState: null, navigated: true };
+      }
+
+      if (openCompleted) {
+        navigated = true;
+        markChargeNeeded();
+        if (probe && typeof probe === 'object' && probe.state) {
+          if (typeof probe.url === 'string') observedUrl = probe.url;
+          if (probe.state === 'unknown' || probe.state === 'off-site') {
+            return { issue: null, pageState: probe, navigated: true };
+          }
+        }
+        return { issue: errorIssue, pageState: probe, navigated: true };
+      }
+
+      const errMsg = err ? (typeof err === 'string' ? err : err.message ?? String(err)) : '';
+      if (AMBIGUOUS_OPEN_TIMEOUT.test(errMsg) && isPositiveTargetLoad(probe, { targetUrl, priorUrl })) {
+        navigated = true;
+        observedUrl = probe.url;
+        markChargeNeeded();
+        if (probe.state === 'unknown' || probe.state === 'off-site') {
+          return { issue: null, pageState: probe, navigated: true };
+        }
+        const issue = classifyIssue({ error: err, url: probe.url });
+        return { issue, pageState: probe, navigated: true };
+      }
+
+      return { issue: errorIssue, pageState: null, navigated: false };
+    },
+  };
 }
 
 export function createLinkedInNetworkPolicy({

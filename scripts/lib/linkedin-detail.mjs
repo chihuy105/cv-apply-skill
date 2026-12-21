@@ -6,10 +6,9 @@ import {
   CASE_NETWORK,
   CASE_REFUSED,
   classifyLinkedInIssue,
+  createLinkedInAttempt,
   createLinkedInNetworkPolicy,
-  probeRefusalOnError,
   resolveLinkedInNetworkPolicy,
-  shouldChargeLinkedInAttempt,
 } from './linkedin-guard.mjs';
 import { normalizeCompanyName } from './settings.mjs';
 import { identifyJobUrl } from './sources.mjs';
@@ -659,6 +658,7 @@ export async function readDetailPages({
   const started = now();
   let position = 0;
   let unreadable = 0;
+  let priorUrl = null;
   const leave = (reason) => {
     result.deferred += picked.jobs.length - position;
     if (reason) result.reason = reason;
@@ -687,49 +687,42 @@ export async function readDetailPages({
         stopLoop = true;
         break;
       }
-      let navigated = false;
-      let charged = false;
-      const markNavigated = () => {
-        navigated = true;
-      };
-      const chargeOnce = async () => {
-        if (!charged) {
-          charged = true;
-          await onOpenPage(url);
-        }
+      const attempt = createLinkedInAttempt({
+        targetUrl: url,
+        priorUrl,
+        probePage,
+        classifyIssue,
+      });
+      const flushCharge = async () => {
+        if (attempt.consumeCharge()) await onOpenPage(url);
       };
       let failure = null;
       try {
-        const rawResult = await openPage(url, { markNavigated });
-        if (shouldChargeLinkedInAttempt({ navigated, pageState: rawResult.check })) {
-          markNavigated();
-          await chargeOnce();
-        }
+        const rawResult = await openPage(url, attempt);
+        attempt.observePageState(rawResult.check);
+        await flushCharge();
+        priorUrl = attempt.observedUrl ?? priorUrl;
         if (rawResult.check.state === 'ok') {
           networkPolicy.markConnected();
           await onPageSuccess(url);
           openedPage = rawResult;
           break;
         }
-        failure = { issue: classifyIssue({ pageState: rawResult.check, url }), check: rawResult.check, threw: false };
+        failure = { issue: classifyIssue({ pageState: rawResult.check, url }), check: rawResult.check, navigated: attempt.navigated, threw: false };
       } catch (err) {
         if (!isBrowserError(err)) throw err;
-        if (navigated) await chargeOnce();
-        const probe = !navigated ? probeRefusalOnError(probePage) : null;
-        if (probe) {
-          markNavigated();
-          await chargeOnce();
-        }
-        const issue = classifyIssue({ error: err, ...(probe ? { pageState: probe } : {}), url: probe?.url ?? url });
-        if (shouldChargeLinkedInAttempt({ navigated, issue })) await chargeOnce();
+        const inspected = attempt.inspectError(err);
+        await flushCharge();
+        priorUrl = attempt.observedUrl ?? priorUrl;
         failure = {
-          issue,
-          check: probe ?? (issue ? { state: issue.state, reason: issue.reason, url } : null),
+          issue: inspected.issue,
+          check: inspected.pageState ?? (inspected.issue ? { state: inspected.issue.state, reason: inspected.issue.reason, url } : null),
+          navigated: inspected.navigated,
           err,
           threw: true,
         };
       }
-      const { issue, check: failCheck, err, threw } = failure;
+      const { issue, check: failCheck, navigated, err, threw } = failure;
       if (issue?.case === CASE_REFUSED) {
         await onIssue(issue, url);
         result.issue = issue;
@@ -762,7 +755,7 @@ export async function readDetailPages({
         stopLoop = true;
         break;
       }
-      if (threw) {
+      if (threw && !failCheck) {
         leave(`Reading LinkedIn job pages stopped: ${err.message}; the rest are read in a later run.`);
         stopLoop = true;
         break;
@@ -838,19 +831,22 @@ export async function readLinkedInDetails({
 }) {
   const picked = prePicked ?? pickDetailJobs(candidates, { profiles, blocklist, limit });
   let opened = false;
-  const openPage = (url, { markNavigated } = {}) => {
+  const openPage = (url, attempt) => {
     opened = true;
     browser.open(url);
+    attempt?.markOpenCompleted?.();
     let check = guard(browser);
-    if (check.state !== 'network-unreachable') markNavigated?.();
+    attempt?.observePageState?.(check);
     if (check.state === 'ok') {
       browser.wait(DETAIL_SETTLE_MS);
       check = guard(browser);
+      attempt?.observePageState?.(check);
     }
     let read = null;
     if (check.state === 'ok') {
       read = parseDetailRead(browser.evaluate(DETAIL_READ_SCRIPT));
       check = guard(browser);
+      attempt?.observePageState?.(check);
     }
     return { check, read };
   };

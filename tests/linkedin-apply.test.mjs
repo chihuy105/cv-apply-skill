@@ -825,15 +825,19 @@ test('createLinkedInBrowser checkConnection enforces static HEAD probe, accepts 
     assert.match(probeCall.opts.input, /cache:\s*'no-store'/);
     assert.match(probeCall.opts.input, /redirect:\s*'manual'/);
     assert.match(probeCall.opts.input, /mode:\s*'same-origin'/);
-    assert.match(probeCall.opts.input, /credentials:\s*'omit'/);
+    assert.match(probeCall.opts.input, /credentials:\s*'same-origin'/);
     assert.match(probeCall.opts.input, /referrerPolicy:\s*'no-referrer'/);
     assert.match(probeCall.opts.input, /AbortController/);
 
-    // Reject opaque redirects, redirects, mismatched URL, off-site, malformed, timeouts
     for (const bad of [
       { ok: true, status: 0, type: 'opaqueredirect', redirected: false, url: '' },
       { ok: true, status: 302, type: 'basic', redirected: false, url: 'https://www.linkedin.com/robots.txt' },
       { ok: true, status: 200, type: 'basic', redirected: true, url: 'https://www.linkedin.com/robots.txt' },
+      { ok: true, status: 200, type: 'basic', url: 'https://www.linkedin.com/robots.txt' },
+      { ok: true, status: 200, type: 'basic', redirected: 'false', url: 'https://www.linkedin.com/robots.txt' },
+      { ok: true, status: 200, type: 'cors', redirected: false, url: 'https://www.linkedin.com/robots.txt' },
+      { ok: true, status: 200, type: 'default', redirected: false, url: 'https://www.linkedin.com/robots.txt' },
+      { ok: true, status: 200, type: 'weird', url: 'https://www.linkedin.com/robots.txt' },
       { ok: true, status: 200, type: 'basic', redirected: false, url: 'https://www.linkedin.com/login' },
       { ok: true, status: 0, type: 'basic', redirected: false, url: 'https://www.linkedin.com/robots.txt' },
       { ok: true, status: '200', type: 'basic', redirected: false, url: 'https://www.linkedin.com/robots.txt' },
@@ -863,7 +867,6 @@ test('createLinkedInBrowser checkConnection enforces static HEAD probe, accepts 
     nextReply = () => ({ status: null, error: Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT' }), stdout: '', stderr: '' });
     assert.throws(() => browser.checkConnection(), (err) => err instanceof BrowserError && /timed out/.test(err.message));
 
-    // Refusals map conservatively
     nextReply = { ok: true, status: 401, type: 'basic', redirected: false, url: 'https://www.linkedin.com/robots.txt' };
     assert.throws(
       () => browser.checkConnection(),
@@ -1081,7 +1084,6 @@ test('createLinkedInBrowser with fillApply and sendApply handles dropped opens, 
     };
   }
 
-  // 1. Dropped initial opens (ALPN + reset) then recovery, followed by failed send probe (no pending, no click) and post-click uncertainty
   {
     const { home, jobId } = setupHome();
     const prep = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
@@ -1114,7 +1116,6 @@ test('createLinkedInBrowser with fillApply and sendApply handles dropped opens, 
     assert.deepEqual(sleeps, [1000, 2000]);
     assert.equal(readLinkedInAccess(home, { now: NOW, timeZone: TZ }).pageLoads.used, 1);
 
-    // Failed probe on sendApply -> no pending, no click
     let sendClicks = 0;
     const failedProbeFactory = makeAdapterFactory(home, prep.pdf.name, (args, spawnOpts) => {
       if (args.includes('click')) {
@@ -1148,7 +1149,6 @@ test('createLinkedInBrowser with fillApply and sendApply handles dropped opens, 
     assert.equal(sendClicks, 0);
     assert.deepEqual(listPending(home).pending, []);
 
-    // Fresh home for post-click network drop -> once-only unconfirmed
     const { home: postHome, jobId: postJobId } = setupHome();
     const prep2 = prepareApply(postHome, postJobId, { now: NOW, timeZone: TZ });
     assert.equal(prep2.ready, true, JSON.stringify(prep2.gates));
@@ -1191,7 +1191,6 @@ test('createLinkedInBrowser with fillApply and sendApply handles dropped opens, 
     assert.equal(listPending(postHome).pending.length, 1);
   }
 
-  // 2. Exhaustion without page-load charges
   {
     const { home, jobId } = setupHome();
     prepareApply(home, jobId, { now: NOW, timeZone: TZ });
@@ -1219,7 +1218,6 @@ test('createLinkedInBrowser with fillApply and sendApply handles dropped opens, 
     assert.equal(readLinkedInAccess(home, { now: NOW, timeZone: TZ }).pageLoads.used, 0);
   }
 
-  // 3. Mid-form drop via real adapter (open succeeds, click Easy Apply drops) -> never retries, records 30m rest
   {
     const { home, jobId } = setupHome();
     prepareApply(home, jobId, { now: NOW, timeZone: TZ });

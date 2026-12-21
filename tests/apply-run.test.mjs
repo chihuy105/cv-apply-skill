@@ -4974,7 +4974,6 @@ test('LinkedIn job label alerts stop only that job without pausing LinkedIn, whi
 });
 
 test('sendApply LinkedIn connectivity check is mandatory, blocks send on failed probe, and rechecks review before beginSubmit', (t) => {
-  // 1. Missing checkConnection rejects before beginSubmit and submit
   {
     const { home, jobId } = answeredLinkedIn(t);
     const harness = createFakeLinkedInHarness({ omitCheckConnection: true });
@@ -4998,7 +4997,6 @@ test('sendApply LinkedIn connectivity check is mandatory, blocks send on failed 
     assert.equal(readApplyLock(home, NOW), null);
   }
 
-  // 2. Failed probe (network drop) stops without pending or submit click and records network rest
   {
     const { home, jobId } = answeredLinkedIn(t);
     const harness = createFakeLinkedInHarness({
@@ -5027,7 +5025,6 @@ test('sendApply LinkedIn connectivity check is mandatory, blocks send on failed 
     assert.equal(readApplyLock(home, NOW), null);
   }
 
-  // 3. Review change detected AFTER checkConnection succeeds and BEFORE beginSubmit
   {
     const { home, jobId } = answeredLinkedIn(t);
     const harness = createFakeLinkedInHarness({
@@ -5052,6 +5049,31 @@ test('sendApply LinkedIn connectivity check is mandatory, blocks send on failed 
     assert.equal(out.outcome, 'stopped');
     assert.equal(out.kind, 'mismatch');
     assert.equal(harness.log.some((e) => e.op === 'checkConnection'), true);
+    assert.equal(harness.log.some((e) => e.op === 'submit'), false);
+    assert.deepEqual(listPending(home).pending, []);
+    assert.equal(readApplyLock(home, NOW), null);
+  }
+
+  for (const invalidResult of [{ ok: false }, undefined, null, {}]) {
+    const { home, jobId } = answeredLinkedIn(t);
+    const harness = createFakeLinkedInHarness({
+      checkConnection: () => invalidResult,
+    });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.outcome, 'review');
+
+    const out = sendApply(home, jobId, {
+      linkedinBrowserFactory: harness.factory,
+      browserFactory: () => { throw new Error('unused'); },
+      token: res.sendToken,
+      account: LINKEDIN_ACCOUNT,
+      now: NOW,
+      timeZone: TZ,
+      limits: FAST_LIMITS,
+      random: () => 0,
+    });
+    assert.equal(out.outcome, 'stopped');
+    assert.equal(out.kind, 'error');
     assert.equal(harness.log.some((e) => e.op === 'submit'), false);
     assert.deepEqual(listPending(home).pending, []);
     assert.equal(readApplyLock(home, NOW), null);

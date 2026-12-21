@@ -23,7 +23,7 @@ const LINKEDIN_CONNECTION_SCRIPT = String.raw`(async () => {
       cache: 'no-store',
       redirect: 'manual',
       mode: 'same-origin',
-      credentials: 'omit',
+      credentials: 'same-origin',
       referrerPolicy: 'no-referrer',
       signal: controller.signal,
     });
@@ -120,18 +120,18 @@ export function createLinkedInBrowser({ bin = 'agent-browser', home, page, pdf =
         const issue = classifyLinkedInIssue({ reachable: false, reason });
         throw new FormStop('error', issue.reason, { issue });
       }
-      if (!Number.isInteger(parsed.status) || typeof parsed.type !== 'string' || typeof parsed.url !== 'string') {
+      if (!Number.isInteger(parsed.status) || typeof parsed.type !== 'string' || typeof parsed.redirected !== 'boolean' || typeof parsed.url !== 'string') {
         throw new FormStop('error', 'cv-apply received a malformed LinkedIn connection check response.');
       }
       if (
         parsed.type === 'opaqueredirect'
-        || parsed.type === 'opaque'
-        || parsed.type === 'error'
         || parsed.redirected === true
         || (parsed.status >= 300 && parsed.status < 400)
-        || parsed.url !== 'https://www.linkedin.com/robots.txt'
       ) {
         throw new FormStop('error', 'The LinkedIn connection check received an unexpected redirect.');
+      }
+      if (parsed.type !== 'basic' || parsed.url !== 'https://www.linkedin.com/robots.txt') {
+        throw new FormStop('error', 'cv-apply received a malformed LinkedIn connection check response.');
       }
       if ((parsed.status >= 200 && parsed.status < 300) || parsed.status === 404 || parsed.status === 405) {
         return { ok: true, status: parsed.status };

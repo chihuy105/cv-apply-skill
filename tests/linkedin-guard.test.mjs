@@ -14,7 +14,7 @@ import { ingestChromeDetails, ingestChromeRun, planChromeDetails, planChromeRun,
 import { writeJobDescription } from '../scripts/lib/descriptions.mjs';
 import { BrowserError, discover } from '../scripts/lib/discover.mjs';
 import { SEND_FAILURE_REASONS, failedInboxAction, planInboxPush, recordInboxClaim, recordInboxPush, verifyInboxApproval } from '../scripts/lib/inbox.mjs';
-import { readDetailPages } from '../scripts/lib/linkedin-detail.mjs';
+import { readDetailPages, readLinkedInDetails } from '../scripts/lib/linkedin-detail.mjs';
 import { loadForm, saveForm } from '../scripts/lib/questions.mjs';
 import {
   CASE_NETWORK,
@@ -230,7 +230,6 @@ test('createLinkedInNetworkPolicy models 5 initial attempts (1,2,4,8s), switches
   const netIssue = classifyLinkedInIssue({ error: new BrowserError('net::ERR_DNS_NO_MATCHING_SUPPORTED_ALPN') });
   const refusedIssue = classifyLinkedInIssue({ httpStatus: 429 });
 
-  // 4 quick retries (5 total initial attempts) then exhaustion
   const exhausted = createLinkedInNetworkPolicy();
   const delays = [];
   for (let i = 0; i < 4; i += 1) {
@@ -245,7 +244,6 @@ test('createLinkedInNetworkPolicy models 5 initial attempts (1,2,4,8s), switches
   assert.equal(finalStop.retry, false);
   assert.equal(finalStop.reason, 'exhausted');
 
-  // First success ends quick connection mode and switches to slow bounded retries
   const recovered = createLinkedInNetworkPolicy();
   assert.deepEqual(recovered.nextRetry({ issue: netIssue, navigated: false }), { retry: true, reason: null, delayMs: 1000, mode: 'initial' });
   recovered.markConnected();
@@ -253,7 +251,6 @@ test('createLinkedInNetworkPolicy models 5 initial attempts (1,2,4,8s), switches
   assert.deepEqual(recovered.nextRetry({ issue: netIssue, navigated: false }), { retry: true, reason: null, delayMs: NETWORK_RETRY_DELAY_MS, mode: 'slow' });
   assert.equal(recovered.nextRetry({ issue: netIssue, navigated: false }).retry, false);
 
-  // Real navigation with later read failure ends quick mode immediately (no blanket free retries)
   const postNav = createLinkedInNetworkPolicy();
   const afterNav = postNav.nextRetry({ issue: netIssue, navigated: true });
   assert.deepEqual(afterNav, { retry: true, reason: null, delayMs: NETWORK_RETRY_DELAY_MS, mode: 'slow' });
@@ -261,7 +258,6 @@ test('createLinkedInNetworkPolicy models 5 initial attempts (1,2,4,8s), switches
   assert.equal(postNav.initialUsed, 0);
   assert.equal(postNav.slowUsed, 1);
 
-  // Refusals, zero-retry overrides, time-budget and page-budget gates stop retries
   assert.equal(recovered.nextRetry({ issue: refusedIssue, navigated: false }).retry, false);
   const zero = createLinkedInNetworkPolicy({ initialMax: 0, slowMax: 0 });
   assert.equal(zero.nextRetry({ issue: netIssue, navigated: false }).retry, false);
@@ -271,7 +267,6 @@ test('createLinkedInNetworkPolicy models 5 initial attempts (1,2,4,8s), switches
   assert.equal(timedOutBudget.nextRetry({ issue: netIssue, navigated: false, canRetry: () => false }).reason, 'budget');
   assert.equal(timedOutBudget.initialUsed, 0);
 
-  // Accounting helper
   assert.equal(shouldChargeLinkedInAttempt({ navigated: false, issue: netIssue }), false);
   assert.equal(shouldChargeLinkedInAttempt({ navigated: false, pageState: { state: 'network-unreachable' } }), false);
   assert.equal(shouldChargeLinkedInAttempt({ navigated: true, issue: netIssue }), true);
@@ -669,7 +664,6 @@ test('30/UTC-day LinkedIn page-load limit recomputes detail budget, stops retrie
 });
 
 test('discover keeps one browser connection across search, mixed sources, and details, shares slow retries, and refuses on ambiguous timeout', async (t) => {
-  // 1. Multiple initial drops then recovery through search and details with 1 browser connection and shared slow retry allowance
   {
     const home = setupDiscoverHome(t, { detailPerRun: 5, dailyCap: 5 });
     const events = [];
@@ -727,7 +721,6 @@ test('discover keeps one browser connection across search, mixed sources, and de
     assert.ok(sleeps.includes(NETWORK_RETRY_DELAY_MS));
   }
 
-  // 2. Mixed source (LinkedIn + ITviec + Greenhouse): ITviec close is suppressed while LinkedIn owns browser; VN-only still closes
   {
     const home = setupDiscoverHome(t, { withBoard: true, detailPerRun: 1, dailyCap: 5 });
     updateDocument(home, 'config', (config) => {
@@ -796,7 +789,6 @@ test('discover keeps one browser connection across search, mixed sources, and de
     assert.ok(vnOnlyEvents.filter((e) => e === 'close').length >= 2);
   }
 
-  // 3. Ambiguous navigation timeout when guarded page already shows a refusal stops immediately without retrying and charges 1
   {
     const home = setupDiscoverHome(t);
     let opens = 0;
@@ -828,6 +820,187 @@ test('discover keeps one browser connection across search, mixed sources, and de
     const access = readLinkedInAccess(home, { now: FIXED_TIME, timeZone: TZ });
     assert.equal(access.pageLoads.used, 1);
     assert.equal(access.rest.kind, CASE_REFUSED);
+  }
+});
+
+test('successful open followed by first guard/settle timeout at 29/30 charges 1 and stops at budget, and ambiguous open timeout protects loaded target without charging stale prior page', async (t) => {
+  {
+    const home = setupDiscoverHome(t);
+    updateLinkedInAccess(home, (l) => recordLinkedInPageLoads(l, 29, FIXED_TIME));
+    let opens = 0;
+    let cookieCalls = 0;
+    const sleeps = [];
+    const res = await discover({
+      home,
+      agentBrowserVersion: MIN_AGENT_BROWSER,
+      browserFactory: () => ({
+        close() {},
+        open() {
+          opens += 1;
+        },
+        url: () => 'https://www.linkedin.com/jobs/search/?keywords=Flutter&location=Remote',
+        title: () => 'Jobs | LinkedIn',
+        cookies() {
+          cookieCalls += 1;
+          if (cookieCalls === 1) throw new BrowserError('agent-browser cookies failed: timed out after 30000 ms');
+          return VALID_COOKIES;
+        },
+        wait() {},
+        loadCards: () => searchCardsFixture,
+        bodyHtml: () => '<div>results</div>',
+      }),
+      sleep: async (ms) => sleeps.push(ms),
+      random: () => 0.5,
+      clock: () => new Date(FIXED_TIME),
+      timeZone: TZ,
+    });
+    assert.equal(opens, 1);
+    assert.deepEqual(sleeps, []);
+    assert.equal(res.summary.sources[0].status, 'error');
+    assert.equal(readLinkedInAccess(home, { now: FIXED_TIME, timeZone: TZ }).pageLoads.used, 30);
+  }
+
+  {
+    let opens = 0;
+    let guardCalls = 0;
+    let used = 29;
+    const sleeps = [];
+    const detailBrowser = {
+      open() {
+        opens += 1;
+      },
+      wait() {},
+      evaluate: () => JSON.stringify({ url: 'https://www.linkedin.com/jobs/view/4200000001/', html: jobPageFixture }),
+      close() {},
+    };
+    const res = await readLinkedInDetails({
+      browser: detailBrowser,
+      guard: () => {
+        guardCalls += 1;
+        if (guardCalls === 1) throw new BrowserError('agent-browser get url failed: timed out after 30000 ms');
+        return { state: 'ok', reason: 'ok', url: 'https://www.linkedin.com/jobs/view/4200000001/' };
+      },
+      isBrowserError: (err) => err instanceof BrowserError,
+      candidates: [{ id: 'linkedin:4200000001', sourceId: '4200000001', title: 'Flutter Engineer', company: 'Acme', status: 'new', profileIds: ['mobile'], postedAt: '2026-12-02' }],
+      profiles: [{ id: 'mobile', search: { keywords: ['Flutter'] } }],
+      limit: 1,
+      canOpenPage: () => ({ ok: used < 30, reason: 'daily limit reached' }),
+      onOpenPage: () => {
+        used += 1;
+      },
+      sleep: async (ms) => sleeps.push(ms),
+      random: () => 0,
+      now: () => 0,
+    });
+    assert.equal(opens, 1);
+    assert.deepEqual(sleeps, [8000]);
+    assert.equal(used, 30);
+    assert.equal(res.reason, 'daily limit reached');
+  }
+
+  {
+    const { home, jobId } = setupLinkedInApplyHome(t, { withCompleteForm: true });
+    updateLinkedInAccess(home, (l) => recordLinkedInPageLoads(l, 29, APPLY_NOW));
+    assert.equal(prepareApply(home, jobId, { now: APPLY_NOW, timeZone: TZ }).ready, true);
+    let opens = 0;
+    const sleeps = [];
+    const res = fillApply(home, jobId, {
+      now: APPLY_NOW,
+      timeZone: TZ,
+      limits: FAST_LIMITS,
+      random: () => 0,
+      sleep: (ms) => sleeps.push(ms),
+      linkedinBrowserFactory: () => ({
+        open() {
+          opens += 1;
+        },
+        close() {},
+        wait() {
+          throw new BrowserError('agent-browser wait failed: timed out after 30000 ms');
+        },
+        resetProfile() {},
+        removeProfile() {},
+        discardAndClose() {},
+        wasClicked: () => false,
+        pageState: () => ({ state: 'ok', reason: 'ok', url: 'https://www.linkedin.com/jobs/view/4000000001/' }),
+        read() { throw new Error('unused'); },
+        reviewShots: () => [],
+        stopShot: () => null,
+      }),
+    });
+    assert.equal(res.outcome, 'stopped');
+    assert.equal(res.case, CASE_NETWORK);
+    assert.equal(opens, 1);
+    assert.deepEqual(sleeps, []);
+    assert.equal(readLinkedInAccess(home, { now: APPLY_NOW, timeZone: TZ }).pageLoads.used, 30);
+  }
+
+  {
+    const { home, jobId } = setupLinkedInApplyHome(t, { withCompleteForm: true });
+    updateLinkedInAccess(home, (l) => recordLinkedInPageLoads(l, 29, APPLY_NOW));
+    assert.equal(prepareApply(home, jobId, { now: APPLY_NOW, timeZone: TZ }).ready, true);
+    let opens = 0;
+    const sleeps = [];
+    const res = fillApply(home, jobId, {
+      now: APPLY_NOW,
+      timeZone: TZ,
+      limits: FAST_LIMITS,
+      random: () => 0,
+      sleep: (ms) => sleeps.push(ms),
+      linkedinBrowserFactory: () => ({
+        open() {
+          opens += 1;
+          throw new BrowserError('agent-browser open failed: timed out after 60000 ms');
+        },
+        close() {},
+        wait() {},
+        resetProfile() {},
+        removeProfile() {},
+        discardAndClose() {},
+        wasClicked: () => false,
+        pageState: () => ({ state: 'ok', reason: 'ok', url: 'https://www.linkedin.com/jobs/view/4000000001/' }),
+        read() { throw new Error('unused'); },
+        reviewShots: () => [],
+        stopShot: () => null,
+      }),
+    });
+    assert.equal(res.outcome, 'stopped');
+    assert.equal(opens, 1);
+    assert.deepEqual(sleeps, []);
+    assert.equal(readLinkedInAccess(home, { now: APPLY_NOW, timeZone: TZ }).pageLoads.used, 30);
+  }
+
+  {
+    const home = setupDiscoverHome(t);
+    let opens = 0;
+    let firstUrl = '';
+    const sleeps = [];
+    const res = await discover({
+      home,
+      agentBrowserVersion: MIN_AGENT_BROWSER,
+      browserFactory: () => ({
+        close() {},
+        open(url) {
+          opens += 1;
+          if (opens === 1) firstUrl = url;
+          if (opens >= 2) throw new BrowserError('agent-browser open failed: timed out after 60000 ms');
+        },
+        url: () => firstUrl,
+        title: () => 'Jobs | LinkedIn',
+        cookies: () => VALID_COOKIES,
+        wait() {},
+        loadCards: () => searchCardsFixture,
+        bodyHtml: () => '<div>results</div>',
+      }),
+      sleep: async (ms) => sleeps.push(ms),
+      random: () => 0.5,
+      clock: () => new Date(FIXED_TIME),
+      timeZone: TZ,
+    });
+    assert.equal(res.summary.sources[0].status, 'error');
+    assert.equal(opens, 4);
+    assert.equal(sleeps.filter((ms) => ms === NETWORK_RETRY_DELAY_MS).length, 2);
+    assert.equal(readLinkedInAccess(home, { now: FIXED_TIME, timeZone: TZ }).pageLoads.used, 1);
   }
 });
 

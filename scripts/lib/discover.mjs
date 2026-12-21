@@ -12,15 +12,14 @@ import {
   classifyLinkedInIssue,
   classifyLinkedInPage,
   clearLinkedInRestOnSuccess,
+  createLinkedInAttempt,
   createLinkedInNetworkPolicy,
   hasSessionCookie,
   linkedinPageBudgetStatus,
-  probeRefusalOnError,
   recordLinkedInDiscovery,
   recordLinkedInPageLoads,
   recordLinkedInRest,
   resolveLinkedInNetworkPolicy,
-  shouldChargeLinkedInAttempt,
   updateLinkedInAccess,
 } from './linkedin-guard.mjs';
 import { cardEligibleForFallback } from './firm-limits.mjs';
@@ -451,6 +450,7 @@ async function readAll({
 }) {
   const networkPolicy = resolveLinkedInNetworkPolicy(networkRetries);
   browser.close();
+  let priorUrl = null;
   for (const profile of profiles) {
     const entry = newProfileEntry(profile);
     summary.profiles.push(entry);
@@ -484,49 +484,51 @@ async function readAll({
             reason: [base.reason, openBudget.reason].filter(Boolean).join(' '),
           };
         }
-        let check;
-        let navigated = false;
-        let charged = false;
-        const chargeOnce = () => {
-          if (!charged) {
-            charged = true;
-            onOpenPage();
-          }
+        const attempt = createLinkedInAttempt({
+          targetUrl: target.url,
+          priorUrl,
+          probePage: () => guardPage(browser),
+        });
+        const flushCharge = () => {
+          if (attempt.consumeCharge()) onOpenPage();
         };
+        let check;
         let failure = null;
         try {
           browser.open(target.url);
+          attempt.markOpenCompleted();
           check = guardPage(browser);
-          if (shouldChargeLinkedInAttempt({ navigated, pageState: check })) {
-            navigated = true;
-            chargeOnce();
-          }
+          attempt.observePageState(check);
+          flushCharge();
           if (check.state === 'ok') {
             browser.wait(SETTLE_MS);
             check = guardPage(browser);
+            attempt.observePageState(check);
           }
           if (check.state === 'ok') {
             const cardsHtml = browser.loadCards();
             check = guardPage(browser);
+            attempt.observePageState(check);
             if (check.state === 'ok') {
               pageData = { check, cardsHtml, bodyHtml: onJobsPage(check.url) ? browser.bodyHtml() : '' };
+              priorUrl = attempt.observedUrl ?? priorUrl;
               break;
             }
           }
-          failure = { issue: classifyLinkedInIssue({ pageState: check, url: target.url }), check };
+          failure = { issue: classifyLinkedInIssue({ pageState: check, url: target.url }), check, navigated: attempt.navigated };
         } catch (err) {
           if (!(err instanceof BrowserError)) throw err;
-          const probe = !navigated ? probeRefusalOnError(() => guardPage(browser)) : null;
-          if (probe) {
-            navigated = true;
-            chargeOnce();
-          }
-          const issue = classifyLinkedInIssue({ error: err, ...(probe ? { pageState: probe } : {}), url: probe?.url ?? target.url });
-          if (!issue) throw err;
-          if (shouldChargeLinkedInAttempt({ navigated, issue })) chargeOnce();
-          failure = { issue, check: probe ?? { state: issue.state, reason: issue.reason, url: target.url } };
+          const inspected = attempt.inspectError(err);
+          flushCharge();
+          if (!inspected.issue && !inspected.pageState) throw err;
+          failure = {
+            issue: inspected.issue,
+            check: inspected.pageState ?? { state: inspected.issue.state, reason: inspected.issue.reason, url: target.url },
+            navigated: inspected.navigated,
+          };
         }
-        const { issue, check: failCheck } = failure;
+        priorUrl = attempt.observedUrl ?? priorUrl;
+        const { issue, check: failCheck, navigated } = failure;
         if (issue?.case === CASE_REFUSED) {
           onIssue(issue, 'discover');
           return stopRun(summary, { state: issue.state, reason: issue.reason }, profile.id, target.url);
