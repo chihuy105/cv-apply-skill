@@ -2,7 +2,14 @@ import { keywordText, titleMatches } from './ats.mjs';
 import { acceptsBoardDescription, htmlToText } from './descriptions.mjs';
 import { evaluateExcludedLevels, evaluateWorkTypeLimit, normalizeFirmLimits } from './firm-limits.mjs';
 import { decodeEntities, innerOfElementAt, normalizeWorkType, toText } from './jobs.mjs';
-import { CASE_NETWORK, CASE_REFUSED, NETWORK_RETRY_DELAY_MS, NETWORK_RETRY_MAX, classifyLinkedInIssue } from './linkedin-guard.mjs';
+import {
+  CASE_NETWORK,
+  CASE_REFUSED,
+  classifyLinkedInIssue,
+  createLinkedInAttempt,
+  createLinkedInNetworkPolicy,
+  resolveLinkedInNetworkPolicy,
+} from './linkedin-guard.mjs';
 import { normalizeCompanyName } from './settings.mjs';
 import { identifyJobUrl } from './sources.mjs';
 
@@ -636,20 +643,22 @@ export async function readDetailPages({
   sleep,
   random = Math.random,
   now = Date.now,
-  networkRetries = { used: 0, max: NETWORK_RETRY_MAX, delayMs: NETWORK_RETRY_DELAY_MS },
+  networkRetries = createLinkedInNetworkPolicy(),
   canOpenPage = () => ({ ok: true }),
   onOpenPage = () => {},
   onPageSuccess = () => {},
   onIssue = () => {},
   classifyIssue = classifyLinkedInIssue,
-  onRetryClose = () => {},
+  probePage = null,
 }) {
+  const networkPolicy = resolveLinkedInNetworkPolicy(networkRetries);
   const result = emptyDetailResult(limit);
   result.deferred = picked.deferred;
   if (picked.jobs.length === 0) return result;
   const started = now();
   let position = 0;
   let unreadable = 0;
+  let priorUrl = null;
   const leave = (reason) => {
     result.deferred += picked.jobs.length - position;
     if (reason) result.reason = reason;
@@ -672,86 +681,89 @@ export async function readDetailPages({
     let openedPage = null;
     let stopLoop = false;
     while (true) {
-      await onOpenPage(url);
-      let rawResult;
-      try {
-        rawResult = await openPage(url);
-      } catch (err) {
-        if (!isBrowserError(err)) throw err;
-        const issue = classifyIssue({ error: err, url });
-        if (issue?.case === CASE_REFUSED) {
-          await onIssue(issue, url);
-          result.stop = { state: issue.state, case: CASE_REFUSED, reason: issue.reason, url };
-          leave(null);
-          stopLoop = true;
-          break;
-        }
-        if (issue?.case === CASE_NETWORK) {
-          if (networkRetries.used < networkRetries.max) {
-            const retryBudget = await canOpenPage();
-            if (!retryBudget.ok) {
-              await onIssue(issue, url);
-              result.issue = issue;
-              leave(retryBudget.reason);
-              stopLoop = true;
-              break;
-            }
-            if (now() - started + networkRetries.delayMs + DETAIL_SETTLE_MS <= DETAIL_BUDGET_MS) {
-              networkRetries.used += 1;
-              try {
-                onRetryClose();
-              } catch {}
-              await sleep(networkRetries.delayMs);
-              continue;
-            }
-          }
-          await onIssue(issue, url);
-          result.issue = issue;
-          leave(`Reading LinkedIn job pages stopped: ${issue.reason}; the rest are read in a later run.`);
-          stopLoop = true;
-          break;
-        }
-        leave(`Reading LinkedIn job pages stopped: ${err.message}; the rest are read in a later run.`);
+      const openBudget = await canOpenPage();
+      if (!openBudget.ok) {
+        leave(openBudget.reason);
         stopLoop = true;
         break;
       }
-      const { check } = rawResult;
-      if (check.state !== 'ok') {
-        const issue = classifyIssue({ pageState: check, url });
-        if (issue?.case === CASE_NETWORK) {
-          if (networkRetries.used < networkRetries.max) {
-            const retryBudget = await canOpenPage();
-            if (!retryBudget.ok) {
-              await onIssue(issue, url);
-              result.issue = issue;
-              leave(retryBudget.reason);
-              stopLoop = true;
-              break;
-            }
-            if (now() - started + networkRetries.delayMs + DETAIL_SETTLE_MS <= DETAIL_BUDGET_MS) {
-              networkRetries.used += 1;
-              try {
-                onRetryClose();
-              } catch {}
-              await sleep(networkRetries.delayMs);
-              continue;
-            }
-          }
-          await onIssue(issue, url);
-          result.issue = issue;
-          leave(`Reading LinkedIn job pages stopped: ${issue.reason}; the rest are read in a later run.`);
-          stopLoop = true;
+      const attempt = createLinkedInAttempt({
+        targetUrl: url,
+        priorUrl,
+        probePage,
+        classifyIssue,
+      });
+      const flushCharge = async () => {
+        if (attempt.consumeCharge()) await onOpenPage(url);
+      };
+      let failure = null;
+      try {
+        const rawResult = await openPage(url, attempt);
+        attempt.observePageState(rawResult.check);
+        await flushCharge();
+        priorUrl = attempt.observedUrl ?? priorUrl;
+        if (rawResult.check.state === 'ok') {
+          networkPolicy.markConnected();
+          await onPageSuccess(url);
+          openedPage = rawResult;
           break;
         }
-        if (issue?.case === CASE_REFUSED) await onIssue(issue, url);
-        if (issue) result.issue = issue;
-        result.stop = { state: check.state, reason: check.reason, url };
+        failure = { issue: classifyIssue({ pageState: rawResult.check, url }), check: rawResult.check, navigated: attempt.navigated, threw: false };
+      } catch (err) {
+        if (!isBrowserError(err)) throw err;
+        const inspected = attempt.inspectError(err);
+        await flushCharge();
+        priorUrl = attempt.observedUrl ?? priorUrl;
+        failure = {
+          issue: inspected.issue,
+          check: inspected.pageState ?? (inspected.issue ? { state: inspected.issue.state, reason: inspected.issue.reason, url } : null),
+          navigated: inspected.navigated,
+          err,
+          threw: true,
+        };
+      }
+      const { issue, check: failCheck, navigated, err, threw } = failure;
+      if (issue?.case === CASE_REFUSED) {
+        await onIssue(issue, url);
+        result.issue = issue;
+        result.stop = threw
+          ? { state: issue.state, case: CASE_REFUSED, reason: issue.reason, url }
+          : { state: failCheck.state, reason: failCheck.reason, url };
         leave(null);
         stopLoop = true;
         break;
       }
-      await onPageSuccess(url);
-      openedPage = rawResult;
+      if (issue?.case === CASE_NETWORK) {
+        const retryBudget = await canOpenPage();
+        const decision = networkPolicy.nextRetry({
+          issue,
+          navigated,
+          canRetry: () => retryBudget.ok,
+          canFitDelay: (retryDelayMs) => now() - started + retryDelayMs + DETAIL_SETTLE_MS <= DETAIL_BUDGET_MS,
+        });
+        if (decision.retry) {
+          await sleep(decision.delayMs);
+          continue;
+        }
+        await onIssue(issue, url);
+        result.issue = issue;
+        leave(
+          !retryBudget.ok && decision.reason === 'budget'
+            ? retryBudget.reason
+            : `Reading LinkedIn job pages stopped: ${issue.reason}; the rest are read in a later run.`,
+        );
+        stopLoop = true;
+        break;
+      }
+      if (threw && !failCheck) {
+        leave(`Reading LinkedIn job pages stopped: ${err.message}; the rest are read in a later run.`);
+        stopLoop = true;
+        break;
+      }
+      if (issue) result.issue = issue;
+      result.stop = { state: failCheck.state, reason: failCheck.reason, url };
+      leave(null);
+      stopLoop = true;
       break;
     }
     if (stopLoop) break;
@@ -809,27 +821,32 @@ export async function readLinkedInDetails({
   sleep,
   random = Math.random,
   now = Date.now,
-  networkRetries = { used: 0, max: NETWORK_RETRY_MAX, delayMs: NETWORK_RETRY_DELAY_MS },
+  networkRetries = createLinkedInNetworkPolicy(),
   canOpenPage = () => ({ ok: true }),
   onOpenPage = () => {},
   onPageSuccess = () => {},
   onIssue = () => {},
   classifyIssue = classifyLinkedInIssue,
+  closeOnExit = true,
 }) {
   const picked = prePicked ?? pickDetailJobs(candidates, { profiles, blocklist, limit });
   let opened = false;
-  const openPage = (url) => {
+  const openPage = (url, attempt) => {
     opened = true;
     browser.open(url);
+    attempt?.markOpenCompleted?.();
     let check = guard(browser);
+    attempt?.observePageState?.(check);
     if (check.state === 'ok') {
       browser.wait(DETAIL_SETTLE_MS);
       check = guard(browser);
+      attempt?.observePageState?.(check);
     }
     let read = null;
     if (check.state === 'ok') {
       read = parseDetailRead(browser.evaluate(DETAIL_READ_SCRIPT));
       check = guard(browser);
+      attempt?.observePageState?.(check);
     }
     return { check, read };
   };
@@ -849,14 +866,10 @@ export async function readLinkedInDetails({
       onPageSuccess,
       onIssue,
       classifyIssue,
-      onRetryClose: () => {
-        try {
-          browser.close();
-        } catch {}
-      },
+      probePage: () => guard(browser),
     });
   } finally {
-    if (opened) {
+    if (opened && closeOnExit) {
       try {
         browser.close();
       } catch {}
