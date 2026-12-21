@@ -5,9 +5,45 @@ import { checkedPdfBytes, stagePdf } from './form-browser.mjs';
 import { FormStop, NUMBER_FILL_REFUSAL } from './form-page.mjs';
 import { LINKEDIN_HOST, LINKEDIN_READ_SCRIPT, SUBMIT_TEXT, UPLOAD_HOOK_SCRIPT, UPLOAD_SELECTOR, linkedinGuardScript, linkedinGuardVerdict, parseLinkedInRead, refSelector } from './linkedin-apply.mjs';
 import { REVIEW_REGIONS, captureReviewShots, captureStopShot, reviewScrollScript } from './review-shots.mjs';
-import { classifyLinkedInPage, hasSessionCookie } from './linkedin-guard.mjs';
+import { CASE_REFUSED, REFUSED_NEXT_TEXT, classifyLinkedInIssue, classifyLinkedInPage, hasSessionCookie } from './linkedin-guard.mjs';
 
 export const LINKEDIN_UPLOAD_DIR = 'linkedin-upload';
+const CONNECTION_PROBE_TIMEOUT_MS = 10000;
+const CONNECTION_PROBE_SUBPROCESS_TIMEOUT_MS = 15000;
+const LINKEDIN_CONNECTION_SCRIPT = String.raw`(async () => {
+  if (location.origin !== 'https://www.linkedin.com') {
+    return JSON.stringify({ ok: false, kind: 'off-site', origin: String(location.origin || '') });
+  }
+  const target = 'https://www.linkedin.com/robots.txt';
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ${CONNECTION_PROBE_TIMEOUT_MS});
+  try {
+    const res = await fetch(target, {
+      method: 'HEAD',
+      cache: 'no-store',
+      redirect: 'manual',
+      mode: 'same-origin',
+      credentials: 'omit',
+      referrerPolicy: 'no-referrer',
+      signal: controller.signal,
+    });
+    return JSON.stringify({
+      ok: true,
+      status: res.status,
+      type: res.type,
+      redirected: Boolean(res.redirected),
+      url: res.url,
+    });
+  } catch (err) {
+    return JSON.stringify({
+      ok: false,
+      kind: err && err.name === 'AbortError' ? 'timeout' : 'network',
+      error: String(err && err.message ? err.message : err),
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+})()`;
 
 export function createLinkedInBrowser({ bin = 'agent-browser', home, page, pdf = null, session, profileDir, timeouts = {}, spawn }) {
   if (typeof session !== 'string' || !session || typeof profileDir !== 'string' || !profileDir) {
@@ -21,8 +57,8 @@ export function createLinkedInBrowser({ bin = 'agent-browser', home, page, pdf =
     if (clicked) throw new FormStop('refused', `cv-apply refused to ${action}: Submit application was already clicked.`);
   }
 
-  function evaluate(script) {
-    return readString(call('eval', ['eval', '--stdin'], { input: script, timeout: limits.eval }), 'result');
+  function evaluate(script, timeout = limits.eval) {
+    return readString(call('eval', ['eval', '--stdin'], { input: script, timeout }), 'result');
   }
 
   function guard(selector, action, expected = '') {
@@ -59,6 +95,75 @@ export function createLinkedInBrowser({ bin = 'agent-browser', home, page, pdf =
       const title = readString(call('get title', ['get', 'title']), 'title');
       const sessionCookie = hasSessionCookie(call('cookies', ['cookies'], { quiet: true }));
       return { ...classifyLinkedInPage({ url, title, sessionCookie }), url };
+    },
+    checkConnection() {
+      const subprocessTimeout = Number.isFinite(timeouts.probe) && timeouts.probe > 0
+        ? Math.min(limits.eval, Math.trunc(timeouts.probe))
+        : Math.min(limits.eval, CONNECTION_PROBE_SUBPROCESS_TIMEOUT_MS);
+      const raw = evaluate(LINKEDIN_CONNECTION_SCRIPT, subprocessTimeout);
+      let parsed;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        throw new FormStop('error', 'cv-apply received a malformed LinkedIn connection check response.');
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || typeof parsed.ok !== 'boolean') {
+        throw new FormStop('error', 'cv-apply received a malformed LinkedIn connection check response.');
+      }
+      if (!parsed.ok) {
+        if (parsed.kind === 'off-site') {
+          throw new FormStop('host', 'The LinkedIn window left https://www.linkedin.com.');
+        }
+        const reason = parsed.kind === 'timeout'
+          ? 'connection check timed out'
+          : (typeof parsed.error === 'string' && parsed.error.trim() ? parsed.error.trim() : 'connection failed');
+        const issue = classifyLinkedInIssue({ reachable: false, reason });
+        throw new FormStop('error', issue.reason, { issue });
+      }
+      if (!Number.isInteger(parsed.status) || typeof parsed.type !== 'string' || typeof parsed.url !== 'string') {
+        throw new FormStop('error', 'cv-apply received a malformed LinkedIn connection check response.');
+      }
+      if (
+        parsed.type === 'opaqueredirect'
+        || parsed.type === 'opaque'
+        || parsed.type === 'error'
+        || parsed.redirected === true
+        || (parsed.status >= 300 && parsed.status < 400)
+        || parsed.url !== 'https://www.linkedin.com/robots.txt'
+      ) {
+        throw new FormStop('error', 'The LinkedIn connection check received an unexpected redirect.');
+      }
+      if ((parsed.status >= 200 && parsed.status < 300) || parsed.status === 404 || parsed.status === 405) {
+        return { ok: true, status: parsed.status };
+      }
+      if (parsed.status === 429 || parsed.status === 999) {
+        const issue = classifyLinkedInIssue({ httpStatus: parsed.status, url: 'https://www.linkedin.com/robots.txt' });
+        throw new FormStop('limit', issue.reason, { record: 'limit', issue });
+      }
+      if (parsed.status === 401) {
+        const issue = classifyLinkedInIssue({ httpStatus: 401, url: 'https://www.linkedin.com/robots.txt' });
+        throw new FormStop('sign-in', issue.reason, { issue });
+      }
+      if (parsed.status === 403) {
+        const issue = classifyLinkedInIssue({ httpStatus: 403, url: 'https://www.linkedin.com/robots.txt' });
+        throw new FormStop('refused', issue.reason, { issue });
+      }
+      if (parsed.status >= 400 && parsed.status < 500) {
+        const issue = {
+          case: CASE_REFUSED,
+          state: 'refused',
+          detail: `http-${parsed.status}`,
+          retryable: false,
+          rawDetail: `HTTP ${parsed.status}`,
+          reason: `LinkedIn answered with HTTP ${parsed.status} and asked cv-apply to stop.`,
+          next: REFUSED_NEXT_TEXT,
+        };
+        throw new FormStop('refused', issue.reason, { issue });
+      }
+      if (parsed.status >= 500) {
+        throw new FormStop('error', `LinkedIn connection check failed with HTTP ${parsed.status}.`);
+      }
+      throw new FormStop('error', 'cv-apply received a malformed LinkedIn connection check response.');
     },
     read() {
       let raw;

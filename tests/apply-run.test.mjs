@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { bindApplicationsAccount, switchApplicationsAccount, syncApplication } from '../scripts/lib/applications.mjs';
 import { FILL_TRACE_FILE, abortApply, beginSubmit, issueToken, listPending, prepareApply, releaseHold, submissionDir } from '../scripts/lib/apply.mjs';
 import { closeApplyWindow, closeFormWindow, fillApply, questionsApply, resultApply, reviewApply, sendApply } from '../scripts/lib/apply-run.mjs';
+import { BrowserError } from '../scripts/lib/discover.mjs';
 import { buildCvDecisionRecord } from '../scripts/lib/cv-match.mjs';
 import { FORM_PROFILE_DIR, FORM_UPLOAD_DIR } from '../scripts/lib/form-browser.mjs';
 import { FormStop, NUMBER_FILL_REFUSAL, validateSnapshot } from '../scripts/lib/form-page.mjs';
@@ -2975,6 +2976,15 @@ function createFakeLinkedInHarness(hooks = {}) {
         if (hooks.pageState) return hooks.pageState({ step, url: page.url });
         return { state: 'ok', reason: 'Signed in to LinkedIn in the dedicated profile.', url: page.url };
       },
+      ...(hooks.omitCheckConnection
+        ? {}
+        : {
+            checkConnection() {
+              log.push({ op: 'checkConnection' });
+              if (hooks.checkConnection) return hooks.checkConnection({ step, url: page.url, state });
+              return { ok: true, status: 200 };
+            },
+          }),
       read() {
         log.push({ op: 'read', step });
         hooks.onRead?.({ step, uploaded, inputValues, checkedState, selectedState, setStep: (next) => { step = next; } });
@@ -4960,6 +4970,91 @@ test('LinkedIn job label alerts stop only that job without pausing LinkedIn, whi
     });
     assert.equal(sent.outcome, 'sent');
     assert.equal(harness.log.filter((e) => e.op === 'submit').length, 1);
+  }
+});
+
+test('sendApply LinkedIn connectivity check is mandatory, blocks send on failed probe, and rechecks review before beginSubmit', (t) => {
+  // 1. Missing checkConnection rejects before beginSubmit and submit
+  {
+    const { home, jobId } = answeredLinkedIn(t);
+    const harness = createFakeLinkedInHarness({ omitCheckConnection: true });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.outcome, 'review');
+
+    const out = sendApply(home, jobId, {
+      linkedinBrowserFactory: harness.factory,
+      browserFactory: () => { throw new Error('unused'); },
+      token: res.sendToken,
+      account: LINKEDIN_ACCOUNT,
+      now: NOW,
+      timeZone: TZ,
+      limits: FAST_LIMITS,
+      random: () => 0,
+    });
+    assert.equal(out.outcome, 'stopped');
+    assert.equal(out.kind, 'error');
+    assert.equal(harness.log.some((e) => e.op === 'submit'), false);
+    assert.deepEqual(listPending(home).pending, []);
+    assert.equal(readApplyLock(home, NOW), null);
+  }
+
+  // 2. Failed probe (network drop) stops without pending or submit click and records network rest
+  {
+    const { home, jobId } = answeredLinkedIn(t);
+    const harness = createFakeLinkedInHarness({
+      checkConnection() {
+        throw new BrowserError('agent-browser eval failed: net::ERR_CONNECTION_CLOSED');
+      },
+    });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.outcome, 'review');
+
+    const out = sendApply(home, jobId, {
+      linkedinBrowserFactory: harness.factory,
+      browserFactory: () => { throw new Error('unused'); },
+      token: res.sendToken,
+      account: LINKEDIN_ACCOUNT,
+      now: NOW,
+      timeZone: TZ,
+      limits: FAST_LIMITS,
+      random: () => 0,
+    });
+    assert.equal(out.outcome, 'stopped');
+    assert.equal(out.kind, 'error');
+    assert.equal(out.case, 'network-unreachable');
+    assert.equal(harness.log.some((e) => e.op === 'submit'), false);
+    assert.deepEqual(listPending(home).pending, []);
+    assert.equal(readApplyLock(home, NOW), null);
+  }
+
+  // 3. Review change detected AFTER checkConnection succeeds and BEFORE beginSubmit
+  {
+    const { home, jobId } = answeredLinkedIn(t);
+    const harness = createFakeLinkedInHarness({
+      checkConnection({ state }) {
+        state.extraReviewText = 'Changed during probe';
+        return { ok: true, status: 200 };
+      },
+    });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.outcome, 'review');
+
+    const out = sendApply(home, jobId, {
+      linkedinBrowserFactory: harness.factory,
+      browserFactory: () => { throw new Error('unused'); },
+      token: res.sendToken,
+      account: LINKEDIN_ACCOUNT,
+      now: NOW,
+      timeZone: TZ,
+      limits: FAST_LIMITS,
+      random: () => 0,
+    });
+    assert.equal(out.outcome, 'stopped');
+    assert.equal(out.kind, 'mismatch');
+    assert.equal(harness.log.some((e) => e.op === 'checkConnection'), true);
+    assert.equal(harness.log.some((e) => e.op === 'submit'), false);
+    assert.deepEqual(listPending(home).pending, []);
+    assert.equal(readApplyLock(home, NOW), null);
   }
 });
 

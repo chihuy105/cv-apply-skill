@@ -23,7 +23,16 @@ import {
   submitEvidence,
 } from '../scripts/lib/linkedin-apply.mjs';
 import { LINKEDIN_UPLOAD_DIR, createLinkedInBrowser } from '../scripts/lib/linkedin-browser.mjs';
-import { initHome } from '../scripts/lib/store.mjs';
+import { bindApplicationsAccount } from '../scripts/lib/applications.mjs';
+import { listPending, prepareApply } from '../scripts/lib/apply.mjs';
+import { fillApply, sendApply } from '../scripts/lib/apply-run.mjs';
+import { buildCvDecisionRecord } from '../scripts/lib/cv-match.mjs';
+import { writeJobDescription } from '../scripts/lib/descriptions.mjs';
+import { BrowserError } from '../scripts/lib/discover.mjs';
+import { CASE_NETWORK, CASE_REFUSED, INITIAL_NETWORK_RETRY_DELAYS_MS, readLinkedInAccess } from '../scripts/lib/linkedin-guard.mjs';
+import { saveForm } from '../scripts/lib/questions.mjs';
+import { enableApply, setApplicant, upsertProfile } from '../scripts/lib/settings.mjs';
+import { initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
 
 const fixtureRaw = readFileSync(new URL('./fixtures/linkedin-easy-apply.html', import.meta.url), 'utf8');
 
@@ -780,4 +789,486 @@ test('jobLabel and pageNotice ignore only exact closed and applied labels and st
     linkedinSubmitOutcome(parseLinkedInRead({ ...afterRaw, topText: '', alerts: ['Applied 1 second ago'] })).kind,
     'confirmed',
   );
+});
+
+test('createLinkedInBrowser checkConnection enforces static HEAD probe, accepts 2xx/404/405, rejects redirects/malformed/timeouts, and maps refusals', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cv-apply-li-conn-'));
+  try {
+    const home = join(dir, 'home');
+    initHome(home);
+    const profileDir = join(home, 'browser-profile');
+    mkdirSync(profileDir, { recursive: true });
+    const page = linkedinPage({ source: 'linkedin', sourceId: '4000000001' });
+
+    const seenOpts = [];
+    let nextReply = null;
+    const spawn = (_bin, args, opts) => {
+      seenOpts.push({ args, opts });
+      if (typeof nextReply === 'function') return nextReply(args, opts);
+      return { status: 0, stdout: JSON.stringify({ success: true, data: { result: JSON.stringify(nextReply) } }), stderr: '' };
+    };
+    const browser = createLinkedInBrowser({ home, page, session: 'cv-apply-li', profileDir, spawn });
+
+    for (const status of [200, 204, 404, 405]) {
+      nextReply = { ok: true, status, type: 'basic', redirected: false, url: 'https://www.linkedin.com/robots.txt' };
+      const res = browser.checkConnection();
+      assert.deepEqual(res, { ok: true, status });
+    }
+
+    const probeCall = seenOpts[0];
+    assert.ok(probeCall.args.includes('eval'));
+    assert.ok(probeCall.args.includes('--stdin'));
+    assert.ok(Number.isFinite(probeCall.opts.timeout) && probeCall.opts.timeout > 0 && probeCall.opts.timeout <= 15000);
+    assert.match(probeCall.opts.input, /location\.origin !== 'https:\/\/www\.linkedin\.com'/);
+    assert.match(probeCall.opts.input, /https:\/\/www\.linkedin\.com\/robots\.txt/);
+    assert.match(probeCall.opts.input, /method:\s*'HEAD'/);
+    assert.match(probeCall.opts.input, /cache:\s*'no-store'/);
+    assert.match(probeCall.opts.input, /redirect:\s*'manual'/);
+    assert.match(probeCall.opts.input, /mode:\s*'same-origin'/);
+    assert.match(probeCall.opts.input, /credentials:\s*'omit'/);
+    assert.match(probeCall.opts.input, /referrerPolicy:\s*'no-referrer'/);
+    assert.match(probeCall.opts.input, /AbortController/);
+
+    // Reject opaque redirects, redirects, mismatched URL, off-site, malformed, timeouts
+    for (const bad of [
+      { ok: true, status: 0, type: 'opaqueredirect', redirected: false, url: '' },
+      { ok: true, status: 302, type: 'basic', redirected: false, url: 'https://www.linkedin.com/robots.txt' },
+      { ok: true, status: 200, type: 'basic', redirected: true, url: 'https://www.linkedin.com/robots.txt' },
+      { ok: true, status: 200, type: 'basic', redirected: false, url: 'https://www.linkedin.com/login' },
+      { ok: true, status: 0, type: 'basic', redirected: false, url: 'https://www.linkedin.com/robots.txt' },
+      { ok: true, status: '200', type: 'basic', redirected: false, url: 'https://www.linkedin.com/robots.txt' },
+      'not-json-object',
+    ]) {
+      nextReply = bad;
+      assert.throws(() => browser.checkConnection(), (err) => err instanceof FormStop && err.kind === 'error', JSON.stringify(bad));
+    }
+
+    nextReply = () => ({ status: 0, stdout: JSON.stringify({ success: true, data: { result: 'not json' } }), stderr: '' });
+    assert.throws(() => browser.checkConnection(), (err) => err instanceof FormStop && err.kind === 'error');
+
+    nextReply = { ok: false, kind: 'off-site', origin: 'https://example.com' };
+    assert.throws(() => browser.checkConnection(), (err) => err instanceof FormStop && err.kind === 'host');
+
+    for (const net of [
+      { ok: false, kind: 'timeout', error: 'AbortError' },
+      { ok: false, kind: 'network', error: 'TypeError: Failed to fetch' },
+    ]) {
+      nextReply = net;
+      assert.throws(
+        () => browser.checkConnection(),
+        (err) => err instanceof FormStop && err.kind === 'error' && err.details?.issue?.case === CASE_NETWORK,
+      );
+    }
+
+    nextReply = () => ({ status: null, error: Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT' }), stdout: '', stderr: '' });
+    assert.throws(() => browser.checkConnection(), (err) => err instanceof BrowserError && /timed out/.test(err.message));
+
+    // Refusals map conservatively
+    nextReply = { ok: true, status: 401, type: 'basic', redirected: false, url: 'https://www.linkedin.com/robots.txt' };
+    assert.throws(
+      () => browser.checkConnection(),
+      (err) => err instanceof FormStop && err.kind === 'sign-in' && err.details?.issue?.case === CASE_REFUSED,
+    );
+
+    nextReply = { ok: true, status: 403, type: 'basic', redirected: false, url: 'https://www.linkedin.com/robots.txt' };
+    assert.throws(
+      () => browser.checkConnection(),
+      (err) => err instanceof FormStop && err.kind === 'refused' && err.details?.issue?.case === CASE_REFUSED,
+    );
+
+    for (const code of [429, 999]) {
+      nextReply = { ok: true, status: code, type: 'basic', redirected: false, url: 'https://www.linkedin.com/robots.txt' };
+      assert.throws(
+        () => browser.checkConnection(),
+        (err) => err instanceof FormStop && err.kind === 'limit' && err.details?.record === 'limit' && err.details?.issue?.case === CASE_REFUSED,
+      );
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('createLinkedInBrowser with fillApply and sendApply handles dropped opens, exhaustion, mid-form drop, failed probe, and once-only submit', (t) => {
+  const NOW = '2026-12-10T03:00:00.000Z';
+  const TZ = 'Asia/Ho_Chi_Minh';
+  const FAST_LIMITS = { formReadyMs: 50, resumeMs: { greenhouse: 50, lever: 50, ashby: 50, linkedin: 50 }, pollMs: 1, settleMs: 1, suggestMs: 5, passes: 3, confirmMs: 5, resultMs: 5, strikes: 3, linkedinPages: 10 };
+
+  function setupHome(pdfName = 'backend.pdf') {
+    const dir = mkdtempSync(join(tmpdir(), 'cv-apply-li-adapter-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const home = join(dir, 'home');
+    initHome(home);
+    const profileDir = join(home, 'browser-profile');
+    mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(profileDir, 'Cookies'), 'cookie');
+    updateDocument(home, 'profiles', (doc) => {
+      const p = upsertProfile(doc, {
+        id: 'backend',
+        name: 'Backend',
+        description: 'Backend roles',
+        cvId: 'cv-backend-1',
+        cvTitle: 'Backend CV',
+        tags: ['Backend', 'Python'],
+        search: { keywords: ['Python'], locations: ['Remote'], workTypes: ['remote'], seniority: ['mid-senior'], postedWithin: 'week' },
+      }, NOW);
+      writeFileSync(join(home, 'pdfs', pdfName), '%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n', { mode: 0o600 });
+      p.pdf = { autoGenerate: false, ownPdf: `pdfs/${pdfName}` };
+    });
+    updateDocument(home, 'config', (config) => {
+      setApplicant(config, { firstName: 'Alex', lastName: 'Example', email: 'alex@example.com', phone: '+84 123 456 789', location: 'Remote', currentCompany: 'Acme', links: [], cvId: 'cv-backend-1' }, { confirmed: true, now: NOW });
+      enableApply(config, 'linkedin', true, NOW);
+      config.autoSubmit.dailyCap = 5;
+      config.browser.profileDir = 'browser-profile';
+      config.browser.signedInAt = NOW;
+    });
+    const profilesDoc = readDocument(home, 'profiles');
+    const jobId = 'linkedin:4000000001';
+    updateDocument(home, 'jobs', (doc) => {
+      const entry = {
+        id: jobId,
+        source: 'linkedin',
+        sourceId: '4000000001',
+        url: 'https://www.linkedin.com/jobs/view/4000000001/',
+        title: 'Backend Engineer',
+        company: 'Acme',
+        location: 'Remote',
+        easyApply: true,
+        status: 'potential',
+        selectedProfileId: 'backend',
+        workType: 'remote',
+        descriptionSha256: null,
+        alternates: [],
+      };
+      writeJobDescription(home, entry, 'Backend Python engineer.', { source: 'detail-page', now: NOW });
+      entry.cvDecision = buildCvDecisionRecord(home, profilesDoc, entry, {
+        action: 'use', cvId: 'cv-backend-1', profileId: 'backend', overlapPercent: 100,
+        jobTags: ['Backend', 'Python'], jobTagSource: 'input', matchedTags: ['Backend', 'Python'],
+        matchedSkills: ['Python'], matchedRoles: ['Backend'], missingTags: [], missingSkills: [],
+      }, NOW);
+      doc.jobs[jobId] = entry;
+    });
+    bindApplicationsAccount(home, { account: { email: 'alex@example.com' } }, { now: NOW });
+    saveForm(home, jobId, {
+      source: 'linkedin',
+      formUrl: 'https://www.linkedin.com/jobs/view/4000000001/',
+      readFrom: 'https://www.linkedin.com/jobs/view/4000000001/',
+      fetchedAt: NOW,
+      fields: [],
+      standard: [],
+      onScreenOnly: [],
+      progress: { state: 'complete', complete: true, needs: null, step: { current: 2, total: 2 }, unsavable: false, updatedAt: NOW, completedAt: NOW },
+    });
+    return { home, jobId, profileDir };
+  }
+
+  function makeAdapterFactory(home, reviewPdfName, handlers) {
+    return (opts) => createLinkedInBrowser({
+      ...opts,
+      spawn: (_bin, args, spawnOpts) => handlers(args, spawnOpts),
+    });
+  }
+
+  function makePayload(step, pdfName, uploaded) {
+    if (step === 'contact') {
+      const tagged = withRefs(states.contact);
+      const state = [...stateFor(tagged.refs, {
+        _r_11_: { selected: ['alex@example.com'] },
+        _r_13_: { selected: ['Vietnam (+84)'] },
+      }).values()];
+      return {
+        url: 'https://www.linkedin.com/jobs/view/4000000001/',
+        title: 'Backend Engineer | LinkedIn',
+        easyApply: tagged.html,
+        otherDialogs: [],
+        state,
+        applyButton: { count: 0, ref: '' },
+        topText: '',
+        alerts: [],
+        toasts: [],
+        iframes: [],
+        sensitiveInputs: 0,
+      };
+    }
+    if (step === 'resume') {
+      let html = states.resume.replace('>Next<', '>Review<');
+      const overrides = {};
+      if (uploaded) {
+        const slot = '<div id="easyApplyUploadedResumeRef" componentkey="easyApplyUploadedResumeRef"></div>';
+        const row = `<div id="easyApplyUploadedResumeRef" componentkey="easyApplyUploadedResumeRef"><div data-display-contents="true"><div><div><div role="button" tabindex="0"><p>PDF</p><p><span>${pdfName}</span></p><p>12/12/2026</p></div></div><div><div aria-label="${pdfName}"><input id="_r_uploaded_" aria-label="${pdfName}" tabindex="0" type="radio" checked="" name="radio-group-_r_16_"><label for="_r_uploaded_"></label></div></div></div></div></div>`;
+        html = html.replace(slot, row);
+        overrides._r_1a_ = { checked: false };
+        overrides._r_uploaded_ = { checked: true };
+      }
+      const tagged = withRefs(html);
+      const state = [...stateFor(tagged.refs, overrides).values()];
+      return {
+        url: 'https://www.linkedin.com/jobs/view/4000000001/',
+        title: 'Backend Engineer | LinkedIn',
+        easyApply: tagged.html,
+        otherDialogs: [],
+        state,
+        applyButton: { count: 0, ref: '' },
+        topText: '',
+        alerts: [],
+        toasts: [],
+        iframes: [],
+        sensitiveInputs: 0,
+      };
+    }
+    const html = states.review.replace('Alex_Example_Resume.pdf', pdfName);
+    const tagged = withRefs(html);
+    const state = [...stateFor(tagged.refs, { _r_5g_: { checked: false } }).values()];
+    return {
+      url: 'https://www.linkedin.com/jobs/view/4000000001/',
+      title: 'Backend Engineer | LinkedIn',
+      easyApply: tagged.html,
+      otherDialogs: [],
+      state,
+      applyButton: { count: 0, ref: '' },
+      topText: '',
+      alerts: [],
+      toasts: [],
+      iframes: [],
+      sensitiveInputs: 0,
+    };
+  }
+
+  function makeFillHandlers(pdfName, { onOpen, onClose } = {}) {
+    let step = 'contact';
+    let uploaded = false;
+    return (args, spawnOpts) => {
+      if (args.includes('close')) {
+        onClose?.();
+        return { status: 0, stdout: JSON.stringify({ success: true, data: {} }), stderr: '' };
+      }
+      if (args.includes('open')) {
+        const override = onOpen?.();
+        if (override) return override;
+        return { status: 0, stdout: JSON.stringify({ success: true, data: {} }), stderr: '' };
+      }
+      if (args.includes('wait')) return { status: 0, stdout: JSON.stringify({ success: true, data: {} }), stderr: '' };
+      if (args.includes('upload')) {
+        uploaded = true;
+        return { status: 0, stdout: JSON.stringify({ success: true, data: {} }), stderr: '' };
+      }
+      if (args.includes('click')) {
+        if (step === 'contact') step = 'resume';
+        else if (step === 'resume' && uploaded) step = 'review';
+        return { status: 0, stdout: JSON.stringify({ success: true, data: {} }), stderr: '' };
+      }
+      if (args.includes('screenshot')) {
+        writeFileSync(args[args.indexOf('screenshot') + 1], 'png');
+        return { status: 0, stdout: JSON.stringify({ success: true, data: {} }), stderr: '' };
+      }
+      if (args.includes('get') && args.includes('url')) return { status: 0, stdout: JSON.stringify({ success: true, data: { url: 'https://www.linkedin.com/jobs/view/4000000001/' } }), stderr: '' };
+      if (args.includes('get') && args.includes('title')) return { status: 0, stdout: JSON.stringify({ success: true, data: { title: 'Backend Engineer | LinkedIn' } }), stderr: '' };
+      if (args.includes('cookies')) return { status: 0, stdout: JSON.stringify({ success: true, data: { cookies: [{ name: 'li_at', value: 'v', domain: '.linkedin.com' }] } }), stderr: '' };
+      if (args.includes('eval')) {
+        if (spawnOpts.input.includes('scrollTop')) return { status: 0, stdout: JSON.stringify({ success: true, data: { result: JSON.stringify({ found: true, fixed: true, url: 'https://www.linkedin.com/jobs/view/4000000001/', scrollTop: 0, view: 0, regionTop: 0, regionBottom: 0, maxScroll: 0 }) } }), stderr: '' };
+        if (spawnOpts.input.includes('inEasyApply')) {
+          if (spawnOpts.input.includes('const selector = "[data-cv-apply-upload]"')) {
+            return { status: 0, stdout: JSON.stringify({ success: true, data: { result: JSON.stringify({ count: 1, tag: 'input', type: 'file', text: '', ariaLabel: '', label: '', autocomplete: '', inDialog: true, inEasyApply: true, dialogHeading: 'Apply', inFooter: false, dismiss: false, uploadMarked: true, formSubmit: false, visible: true, disabled: false }) } }), stderr: '' };
+          }
+          const btnText = step === 'contact'
+            ? 'Next'
+            : (step === 'resume' ? (uploaded ? 'Review' : 'Upload resume') : 'Submit application');
+          const inFooter = step === 'contact' || step === 'review' || (step === 'resume' && uploaded);
+          return { status: 0, stdout: JSON.stringify({ success: true, data: { result: JSON.stringify({ count: 1, tag: 'button', type: 'button', text: btnText, ariaLabel: '', label: '', autocomplete: '', inDialog: true, inEasyApply: true, dialogHeading: 'Apply', inFooter, dismiss: false, uploadMarked: false, formSubmit: false, visible: true, disabled: false }) } }), stderr: '' };
+        }
+        return { status: 0, stdout: JSON.stringify({ success: true, data: { result: JSON.stringify(makePayload(step, pdfName, uploaded)) } }), stderr: '' };
+      }
+      return { status: 0, stdout: JSON.stringify({ success: true, data: {} }), stderr: '' };
+    };
+  }
+
+  // 1. Dropped initial opens (ALPN + reset) then recovery, followed by failed send probe (no pending, no click) and post-click uncertainty
+  {
+    const { home, jobId } = setupHome();
+    const prep = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    let openCount = 0;
+    let closeCount = 0;
+    const sleeps = [];
+    const fillFactory = makeAdapterFactory(home, prep.pdf.name, makeFillHandlers(prep.pdf.name, {
+      onOpen() {
+        openCount += 1;
+        if (openCount === 1) return { status: 1, stdout: JSON.stringify({ success: false, error: 'net::ERR_DNS_NO_MATCHING_SUPPORTED_ALPN' }), stderr: '' };
+        if (openCount === 2) return { status: 1, stdout: JSON.stringify({ success: false, error: 'net::ERR_CONNECTION_RESET' }), stderr: '' };
+        return null;
+      },
+      onClose() {
+        closeCount += 1;
+      },
+    }));
+
+    const fillRes = fillApply(home, jobId, {
+      now: NOW,
+      timeZone: TZ,
+      limits: FAST_LIMITS,
+      random: () => 0,
+      sleep: (ms) => sleeps.push(ms),
+      linkedinBrowserFactory: fillFactory,
+    });
+    assert.equal(fillRes.outcome, 'review', JSON.stringify(fillRes));
+    assert.equal(openCount, 3);
+    assert.equal(closeCount, 1);
+    assert.deepEqual(sleeps, [1000, 2000]);
+    assert.equal(readLinkedInAccess(home, { now: NOW, timeZone: TZ }).pageLoads.used, 1);
+
+    // Failed probe on sendApply -> no pending, no click
+    let sendClicks = 0;
+    const failedProbeFactory = makeAdapterFactory(home, prep.pdf.name, (args, spawnOpts) => {
+      if (args.includes('click')) {
+        sendClicks += 1;
+        return { status: 0, stdout: JSON.stringify({ success: true, data: {} }), stderr: '' };
+      }
+      if (args.includes('get') && args.includes('url')) return { status: 0, stdout: JSON.stringify({ success: true, data: { url: 'https://www.linkedin.com/jobs/view/4000000001/' } }), stderr: '' };
+      if (args.includes('get') && args.includes('title')) return { status: 0, stdout: JSON.stringify({ success: true, data: { title: 'Backend Engineer | LinkedIn' } }), stderr: '' };
+      if (args.includes('cookies')) return { status: 0, stdout: JSON.stringify({ success: true, data: { cookies: [{ name: 'li_at', value: 'v', domain: '.linkedin.com' }] } }), stderr: '' };
+      if (args.includes('eval')) {
+        if (spawnOpts.input.includes('robots.txt')) {
+          return { status: 0, stdout: JSON.stringify({ success: true, data: { result: JSON.stringify({ ok: false, kind: 'network', error: 'TypeError: Failed to fetch' }) } }), stderr: '' };
+        }
+        return { status: 0, stdout: JSON.stringify({ success: true, data: { result: JSON.stringify(makePayload('review', prep.pdf.name, true)) } }), stderr: '' };
+      }
+      return { status: 0, stdout: JSON.stringify({ success: true, data: {} }), stderr: '' };
+    });
+
+    const stoppedSend = sendApply(home, jobId, {
+      token: fillRes.sendToken,
+      account: { email: 'alex@example.com' },
+      now: NOW,
+      timeZone: TZ,
+      limits: FAST_LIMITS,
+      random: () => 0,
+      browserFactory: () => { throw new Error('unused'); },
+      linkedinBrowserFactory: failedProbeFactory,
+    });
+    assert.equal(stoppedSend.outcome, 'stopped');
+    assert.equal(stoppedSend.case, CASE_NETWORK);
+    assert.equal(sendClicks, 0);
+    assert.deepEqual(listPending(home).pending, []);
+
+    // Fresh home for post-click network drop -> once-only unconfirmed
+    const { home: postHome, jobId: postJobId } = setupHome();
+    const prep2 = prepareApply(postHome, postJobId, { now: NOW, timeZone: TZ });
+    assert.equal(prep2.ready, true, JSON.stringify(prep2.gates));
+    const fill2 = fillApply(postHome, postJobId, { now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0, sleep: () => {}, linkedinBrowserFactory: makeAdapterFactory(postHome, prep2.pdf.name, makeFillHandlers(prep2.pdf.name)) });
+    assert.equal(fill2.outcome, 'review');
+
+    let postClicks = 0;
+    const postDropFactory = makeAdapterFactory(postHome, prep2.pdf.name, (args, spawnOpts) => {
+      if (args.includes('click')) {
+        postClicks += 1;
+        return { status: 1, stdout: JSON.stringify({ success: false, error: 'net::ERR_CONNECTION_CLOSED' }), stderr: '' };
+      }
+      if (args.includes('get') && args.includes('url')) return { status: 0, stdout: JSON.stringify({ success: true, data: { url: 'https://www.linkedin.com/jobs/view/4000000001/' } }), stderr: '' };
+      if (args.includes('get') && args.includes('title')) return { status: 0, stdout: JSON.stringify({ success: true, data: { title: 'Backend Engineer | LinkedIn' } }), stderr: '' };
+      if (args.includes('cookies')) return { status: 0, stdout: JSON.stringify({ success: true, data: { cookies: [{ name: 'li_at', value: 'v', domain: '.linkedin.com' }] } }), stderr: '' };
+      if (args.includes('eval')) {
+        if (spawnOpts.input.includes('robots.txt')) {
+          return { status: 0, stdout: JSON.stringify({ success: true, data: { result: JSON.stringify({ ok: true, status: 200, type: 'basic', redirected: false, url: 'https://www.linkedin.com/robots.txt' }) } }), stderr: '' };
+        }
+        if (spawnOpts.input.includes('inEasyApply')) {
+          return { status: 0, stdout: JSON.stringify({ success: true, data: { result: JSON.stringify({ count: 1, tag: 'button', type: 'button', text: 'Submit application', ariaLabel: '', label: '', autocomplete: '', inDialog: true, inEasyApply: true, dialogHeading: 'Apply', inFooter: true, dismiss: false, uploadMarked: false, formSubmit: false, visible: true, disabled: false }) } }), stderr: '' };
+        }
+        return { status: 0, stdout: JSON.stringify({ success: true, data: { result: JSON.stringify(makePayload('review', prep2.pdf.name, true)) } }), stderr: '' };
+      }
+      return { status: 0, stdout: JSON.stringify({ success: true, data: {} }), stderr: '' };
+    });
+    const unconfirmed = sendApply(postHome, postJobId, {
+      token: fill2.sendToken,
+      account: { email: 'alex@example.com' },
+      now: NOW,
+      timeZone: TZ,
+      limits: FAST_LIMITS,
+      random: () => 0,
+      browserFactory: () => { throw new Error('unused'); },
+      linkedinBrowserFactory: postDropFactory,
+    });
+    assert.equal(unconfirmed.outcome, 'unconfirmed');
+    assert.equal(unconfirmed.case, CASE_NETWORK);
+    assert.equal(postClicks, 1);
+    assert.equal(listPending(postHome).pending.length, 1);
+  }
+
+  // 2. Exhaustion without page-load charges
+  {
+    const { home, jobId } = setupHome();
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    let opens = 0;
+    const sleeps = [];
+    const exhaustedFactory = makeAdapterFactory(home, 'backend.pdf', (args) => {
+      if (args.includes('open')) {
+        opens += 1;
+        return { status: 1, stdout: JSON.stringify({ success: false, error: 'net::ERR_CONNECTION_CLOSED' }), stderr: '' };
+      }
+      return { status: 0, stdout: JSON.stringify({ success: true, data: {} }), stderr: '' };
+    });
+    const res = fillApply(home, jobId, {
+      now: NOW,
+      timeZone: TZ,
+      limits: FAST_LIMITS,
+      random: () => 0,
+      sleep: (ms) => sleeps.push(ms),
+      linkedinBrowserFactory: exhaustedFactory,
+    });
+    assert.equal(res.outcome, 'stopped');
+    assert.equal(res.case, CASE_NETWORK);
+    assert.equal(opens, 5);
+    assert.deepEqual(sleeps, INITIAL_NETWORK_RETRY_DELAYS_MS);
+    assert.equal(readLinkedInAccess(home, { now: NOW, timeZone: TZ }).pageLoads.used, 0);
+  }
+
+  // 3. Mid-form drop via real adapter (open succeeds, click Easy Apply drops) -> never retries, records 30m rest
+  {
+    const { home, jobId } = setupHome();
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    let opens = 0;
+    const sleeps = [];
+    const jobPagePayload = {
+      url: 'https://www.linkedin.com/jobs/view/4000000001/',
+      title: 'Backend Engineer | LinkedIn',
+      easyApply: null,
+      otherDialogs: [],
+      state: [],
+      applyButton: { count: 1, ref: '100' },
+      topText: '',
+      alerts: [],
+      toasts: [],
+      iframes: [],
+      sensitiveInputs: 0,
+    };
+    const midDropFactory = makeAdapterFactory(home, 'backend.pdf', (args, spawnOpts) => {
+      if (args.includes('open')) {
+        opens += 1;
+        return { status: 0, stdout: JSON.stringify({ success: true, data: {} }), stderr: '' };
+      }
+      if (args.includes('click')) {
+        return { status: 1, stdout: JSON.stringify({ success: false, error: 'net::ERR_CONNECTION_CLOSED' }), stderr: '' };
+      }
+      if (args.includes('get') && args.includes('url')) return { status: 0, stdout: JSON.stringify({ success: true, data: { url: 'https://www.linkedin.com/jobs/view/4000000001/' } }), stderr: '' };
+      if (args.includes('get') && args.includes('title')) return { status: 0, stdout: JSON.stringify({ success: true, data: { title: 'Backend Engineer | LinkedIn' } }), stderr: '' };
+      if (args.includes('cookies')) return { status: 0, stdout: JSON.stringify({ success: true, data: { cookies: [{ name: 'li_at', value: 'v', domain: '.linkedin.com' }] } }), stderr: '' };
+      if (args.includes('eval')) {
+        if (spawnOpts.input.includes('inEasyApply')) {
+          return { status: 0, stdout: JSON.stringify({ success: true, data: { result: JSON.stringify({ count: 1, tag: 'button', type: 'button', text: 'Easy Apply', ariaLabel: 'Easy Apply to this job', label: '', autocomplete: '', inDialog: false, inEasyApply: false, dialogHeading: '', inFooter: false, dismiss: false, uploadMarked: false, formSubmit: false, visible: true, disabled: false }) } }), stderr: '' };
+        }
+        return { status: 0, stdout: JSON.stringify({ success: true, data: { result: JSON.stringify(jobPagePayload) } }), stderr: '' };
+      }
+      return { status: 0, stdout: JSON.stringify({ success: true, data: {} }), stderr: '' };
+    });
+    const res = fillApply(home, jobId, {
+      now: NOW,
+      timeZone: TZ,
+      limits: FAST_LIMITS,
+      random: () => 0,
+      sleep: (ms) => sleeps.push(ms),
+      linkedinBrowserFactory: midDropFactory,
+    });
+    assert.equal(res.outcome, 'stopped');
+    assert.equal(res.case, CASE_NETWORK);
+    assert.equal(opens, 1);
+    assert.deepEqual(sleeps, []);
+    assert.equal(readLinkedInAccess(home, { now: NOW, timeZone: TZ }).pageLoads.used, 1);
+  }
 });

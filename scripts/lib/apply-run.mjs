@@ -48,13 +48,17 @@ import {
 import {
   CASE_NETWORK,
   CASE_REFUSED,
+  INITIAL_NETWORK_RETRY_MAX,
   NETWORK_RETRY_DELAY_MS,
   NETWORK_RETRY_MAX,
   classifyLinkedInIssue,
   clearLinkedInRestOnSuccess,
+  createLinkedInNetworkPolicy,
   linkedinPageBudgetStatus,
+  probeRefusalOnError,
   recordLinkedInPageLoads,
   recordLinkedInRest,
+  shouldChargeLinkedInAttempt,
   updateLinkedInAccess,
 } from './linkedin-guard.mjs';
 import { classifyField, loadForm, requireJobId, resolveForm, saveForm, salaryValueFitsField } from './questions.mjs';
@@ -79,7 +83,7 @@ const DEFAULT_LIMITS = {
   resultMs: 15000,
   strikes: 3,
   linkedinPages: 10,
-  networkRetryMax: NETWORK_RETRY_MAX,
+  networkRetryMax: null,
   networkRetryDelayMs: NETWORK_RETRY_DELAY_MS,
 };
 
@@ -1467,8 +1471,9 @@ function matchingPlannedField(planMap, question) {
   return field;
 }
 
-function readLinkedIn(browser, page, { allowLoadingEasyApply = false } = {}) {
+function readLinkedIn(browser, page, { allowLoadingEasyApply = false, onDocumentLoaded = null } = {}) {
   const where = browser.pageState();
+  if (where.state !== 'network-unreachable') onDocumentLoaded?.();
   if (where.state !== 'ok') {
     const issue = classifyLinkedInIssue({ pageState: where, url: where.url ?? page.url });
     if (where.state === 'checkpoint') throw new FormStop('verification', where.reason, { record: 'verification', issue });
@@ -1548,45 +1553,69 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
   }
 
   try {
-    const retryMax = Number.isInteger(limits.networkRetryMax)
-      ? Math.min(Math.max(0, limits.networkRetryMax), NETWORK_RETRY_MAX)
-      : NETWORK_RETRY_MAX;
+    const hasMaxOverride = Number.isInteger(limits.networkRetryMax);
+    const maxOverride = hasMaxOverride ? Math.max(0, limits.networkRetryMax) : null;
     const retryDelayMs = Number.isFinite(limits.networkRetryDelayMs) && limits.networkRetryDelayMs >= 0
       ? limits.networkRetryDelayMs
       : NETWORK_RETRY_DELAY_MS;
+    const networkPolicy = createLinkedInNetworkPolicy({
+      initialMax: maxOverride === null ? INITIAL_NETWORK_RETRY_MAX : Math.min(maxOverride, INITIAL_NETWORK_RETRY_MAX),
+      slowMax: maxOverride === null ? NETWORK_RETRY_MAX : Math.min(maxOverride, NETWORK_RETRY_MAX),
+      slowDelayMs: retryDelayMs,
+    });
 
-    let retriesUsed = 0;
+    browser.resetProfile();
     let model;
     while (true) {
       const budget = linkedinPageBudgetStatus(normalizeLimits(readOptionalDocument(home, 'pending').limits), now, timeZone);
       if (!budget.ok) {
         throw new FormStop('limit', `Today's cautious limit of ${budget.limit} LinkedIn page loads is used up until ${budget.resetsAtLocal.local} (${timeZone}, ${budget.resetsAt}). ${budget.note}`);
       }
-      updateLinkedInAccess(home, (l) => recordLinkedInPageLoads(l, 1, now));
+      let navigated = false;
+      let charged = false;
+      const chargeOnce = () => {
+        if (!charged) {
+          charged = true;
+          updateLinkedInAccess(home, (l) => recordLinkedInPageLoads(l, 1, now));
+        }
+      };
       try {
-        browser.resetProfile();
         browser.open();
         browser.wait(limits.settleMs);
-        model = readLinkedIn(browser, ctx.page);
+        model = readLinkedIn(browser, ctx.page, {
+          onDocumentLoaded: () => {
+            navigated = true;
+            chargeOnce();
+          },
+        });
+        networkPolicy.markConnected();
         break;
       } catch (err) {
+        if (!navigated) {
+          const probe = probeRefusalOnError(() => browser.pageState());
+          if (probe) {
+            navigated = true;
+            chargeOnce();
+            const refusalIssue = classifyLinkedInIssue({ error: err, pageState: probe, url: probe.url ?? ctx.page.url });
+            throw formStopForLinkedInIssue(refusalIssue) ?? err;
+          }
+        }
         const issue = issueOfLinkedInError(err, ctx.page.url);
-        if (issue?.case === CASE_NETWORK && retriesUsed < retryMax) {
+        if (shouldChargeLinkedInAttempt({ navigated, issue })) chargeOnce();
+        if (issue?.case === CASE_NETWORK) {
           const retryBudget = linkedinPageBudgetStatus(normalizeLimits(readOptionalDocument(home, 'pending').limits), now, timeZone);
-          if (!retryBudget.ok) {
+          const decision = networkPolicy.nextRetry({ issue, navigated, canRetry: () => retryBudget.ok });
+          if (decision.retry) {
+            sleep(decision.delayMs);
+            continue;
+          }
+          if (!retryBudget.ok && decision.reason === 'budget') {
             throw new FormStop(
               'error',
               `${issue.reason} Today's cautious limit of ${retryBudget.limit} LinkedIn page loads is used up until ${retryBudget.resetsAtLocal.local} (${timeZone}, ${retryBudget.resetsAt}). ${retryBudget.note}`,
               { issue },
             );
           }
-          retriesUsed += 1;
-          try {
-            browser.close();
-          } catch {
-          }
-          sleep(retryDelayMs);
-          continue;
         }
         throw err;
       }
@@ -2721,10 +2750,22 @@ function sendLinkedIn(home, id, { browserFactory, linkedinBrowserFactory, token,
 
   let target;
   try {
-    const model = stopOnJobLabel(readLinkedIn(browser, ctx.page));
-    target = checkLinkedInReview(model.url, model.dialog, ctx);
-    const entry = tokenEntry(home, token);
-    if (entry && entry.jobId === id && !entry.usedAt && !entry.voidedAt && entry.screenSha256 !== target.screenSha256) {
+    const validateReview = () => {
+      const model = stopOnJobLabel(readLinkedIn(browser, ctx.page));
+      const checked = checkLinkedInReview(model.url, model.dialog, ctx);
+      const entry = tokenEntry(home, token);
+      if (entry && entry.jobId === id && !entry.usedAt && !entry.voidedAt && entry.screenSha256 !== checked.screenSha256) {
+        throw new FormStop('mismatch', 'The LinkedIn review page changed since the review the user saw; run apply abort, then apply fill again.');
+      }
+      return checked;
+    };
+    const initialTarget = validateReview();
+    if (typeof browser.checkConnection !== 'function') {
+      throw new FormStop('error', 'LinkedIn browser adapter lacks a live connection check.');
+    }
+    browser.checkConnection();
+    target = validateReview();
+    if (target.screenSha256 !== initialTarget.screenSha256) {
       throw new FormStop('mismatch', 'The LinkedIn review page changed since the review the user saw; run apply abort, then apply fill again.');
     }
   } catch (err) {

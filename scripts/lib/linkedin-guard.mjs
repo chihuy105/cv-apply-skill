@@ -2,6 +2,8 @@ import { UserError, readOptionalDocument, withLock, writeDocument } from './stor
 
 export const CASE_NETWORK = 'network-unreachable';
 export const CASE_REFUSED = 'linkedin-refused';
+export const INITIAL_NETWORK_RETRY_MAX = 4;
+export const INITIAL_NETWORK_RETRY_DELAYS_MS = [1000, 2000, 4000, 8000];
 export const NETWORK_RETRY_MAX = 2;
 export const NETWORK_RETRY_DELAY_MS = 30 * 1000;
 export const NETWORK_REST_BASE_MS = 30 * 60 * 1000;
@@ -23,13 +25,27 @@ const RATE_LIMIT_TEXT = /\b(?:http(?:\s+(?:status|error))?\s*:?\s*)?(?:429|999)\
 const HTTP_429_TEXT = /\b(?:http(?:\s+(?:status|error))?\s*:?\s*)?429\b|\btoo many requests\b/i;
 const HTTP_999_TEXT = /\b(?:http(?:\s+(?:status|error))?\s*:?\s*)?999\b|\brequest denied\b/i;
 const PROFILE_IN_USE = /SingletonLock|ProcessSingleton|profile (?:directory )?is (?:already )?in use|is already open in another agent-browser window/i;
-const NETWORK_ERROR_PATTERN = /ERR_CONNECTION_CLOSED|ERR_CONNECTION_RESET|ERR_TIMED_OUT|ERR_CONNECTION_TIMED_OUT|ERR_CONNECTION_REFUSED|ERR_CONNECTION_ABORTED|ERR_EMPTY_RESPONSE|ERR_SSL_|ERR_TUNNEL_CONNECTION_FAILED|ERR_NETWORK_CHANGED|ERR_INTERNET_DISCONNECTED|ERR_NAME_NOT_RESOLVED|ERR_ADDRESS_UNREACHABLE|ERR_SOCKET_NOT_CONNECTED|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ECONNABORTED|EPIPE|EHOSTUNREACH|ENETUNREACH|ENOTFOUND|EAI_AGAIN|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET|socket hang up|tls handshake|client network socket disconnected|connection closed|connection reset|timed out after|navigation timeout|timeout \d+\s*ms exceeded|this site can.?t be reached|unexpectedly closed the connection|took too long to respond/i;
+const NETWORK_ERROR_PATTERN = /ERR_CONNECTION_CLOSED|ERR_CONNECTION_RESET|ERR_TIMED_OUT|ERR_CONNECTION_TIMED_OUT|ERR_CONNECTION_REFUSED|ERR_CONNECTION_ABORTED|ERR_EMPTY_RESPONSE|ERR_SSL_|ERR_TUNNEL_CONNECTION_FAILED|ERR_NETWORK_CHANGED|ERR_INTERNET_DISCONNECTED|ERR_NAME_NOT_RESOLVED|ERR_ADDRESS_UNREACHABLE|ERR_SOCKET_NOT_CONNECTED|ERR_DNS_NO_MATCHING_SUPPORTED_ALPN|chrome-error:\/\/|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ECONNABORTED|EPIPE|EHOSTUNREACH|ENETUNREACH|ENOTFOUND|EAI_AGAIN|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET|socket hang up|tls handshake|client network socket disconnected|connection closed|connection reset|timed out after|navigation timeout|timeout \d+\s*ms exceeded|this site can.?t be reached|unexpectedly closed the connection|took too long to respond/i;
 
 const NETWORK_UNREACHABLE_REASON = 'The current network is not letting LinkedIn through (chrome-error://), rather than LinkedIn blocking your account.';
 const NETWORK_NEXT_TEXT = 'Try switching to mobile data or another Wi-Fi network, and carry on with your other job sources.';
-const REFUSED_NEXT_TEXT = 'Stop all LinkedIn work for now. Open LinkedIn normally in your own browser first before resuming.';
+export const REFUSED_NEXT_TEXT = 'Stop all LinkedIn work for now. Open LinkedIn normally in your own browser first before resuming.';
 const REFUSED_PAGE_STATES = new Set(['checkpoint', 'captcha', 'signed-out', 'rate-limited']);
 const REFUSED_NOTICE_KINDS = new Set(['verification', 'captcha', 'restriction', 'automation-warning', 'limit', 'speed', 'unusual-activity', 'notice']);
+
+export function isRefusedPageState(pageState) {
+  return Boolean(pageState && typeof pageState === 'object' && REFUSED_PAGE_STATES.has(pageState.state));
+}
+
+export function probeRefusalOnError(probePage) {
+  if (typeof probePage !== 'function') return null;
+  try {
+    const candidate = probePage();
+    return isRefusedPageState(candidate) ? candidate : null;
+  } catch {
+    return null;
+  }
+}
 
 function objectOf(raw) {
   return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
@@ -169,6 +185,28 @@ export function classifyLinkedInIssue(input = {}) {
       retryable: false,
       rawDetail: 'HTTP 999',
       reason: 'LinkedIn answered with HTTP 999 (request denied) and asked cv-apply to stop.',
+      next: REFUSED_NEXT_TEXT,
+    };
+  }
+  if (httpStatus === 401) {
+    return {
+      case: CASE_REFUSED,
+      state: 'signed-out',
+      detail: 'http-401',
+      retryable: false,
+      rawDetail: 'HTTP 401',
+      reason: 'LinkedIn answered with HTTP 401 (unauthorized) and asked cv-apply to stop.',
+      next: REFUSED_NEXT_TEXT,
+    };
+  }
+  if (httpStatus === 403) {
+    return {
+      case: CASE_REFUSED,
+      state: 'refused',
+      detail: 'http-403',
+      retryable: false,
+      rawDetail: 'HTTP 403',
+      reason: 'LinkedIn answered with HTTP 403 (forbidden) and asked cv-apply to stop.',
       next: REFUSED_NEXT_TEXT,
     };
   }
@@ -506,6 +544,96 @@ export function linkedinPageBudgetStatus(limits, now = new Date().toISOString(),
     resetsAtLocal,
     note: CAUTIOUS_LIMIT_NOTE,
   };
+}
+
+export function shouldChargeLinkedInAttempt({ navigated = false, issue = null, pageState = null } = {}) {
+  if (navigated === true) return true;
+  if (issue?.case === CASE_REFUSED) return true;
+  if (pageState && typeof pageState === 'object' && pageState.state && pageState.state !== 'network-unreachable') return true;
+  return false;
+}
+
+export function createLinkedInNetworkPolicy({
+  initialMax = INITIAL_NETWORK_RETRY_MAX,
+  initialDelaysMs = INITIAL_NETWORK_RETRY_DELAYS_MS,
+  slowMax = NETWORK_RETRY_MAX,
+  slowDelayMs = NETWORK_RETRY_DELAY_MS,
+} = {}) {
+  const cleanInitialMax = Number.isInteger(initialMax) && initialMax >= 0 ? initialMax : INITIAL_NETWORK_RETRY_MAX;
+  const cleanSlowMax = Number.isInteger(slowMax) && slowMax >= 0 ? Math.min(slowMax, NETWORK_RETRY_MAX) : NETWORK_RETRY_MAX;
+  const cleanInitialDelays = Array.isArray(initialDelaysMs) && initialDelaysMs.length > 0
+    ? initialDelaysMs.map((ms) => (Number.isFinite(ms) && ms >= 0 ? ms : 0))
+    : INITIAL_NETWORK_RETRY_DELAYS_MS;
+  const cleanSlowDelay = Number.isFinite(slowDelayMs) && slowDelayMs >= 0 ? slowDelayMs : NETWORK_RETRY_DELAY_MS;
+  let connected = false;
+  let initialUsed = 0;
+  let slowUsed = 0;
+
+  return {
+    get connected() {
+      return connected;
+    },
+    get initialUsed() {
+      return initialUsed;
+    },
+    get slowUsed() {
+      return slowUsed;
+    },
+    markConnected() {
+      connected = true;
+    },
+    nextRetry({ issue, navigated = false, canRetry = () => true, canFitDelay = () => true } = {}) {
+      if (issue?.case !== CASE_NETWORK) {
+        return { retry: false, reason: 'not-network', delayMs: 0, mode: null };
+      }
+      if (navigated) {
+        connected = true;
+      }
+      const mode = connected ? 'slow' : 'initial';
+      const used = mode === 'initial' ? initialUsed : slowUsed;
+      const max = mode === 'initial' ? cleanInitialMax : cleanSlowMax;
+      if (used >= max) {
+        return { retry: false, reason: 'exhausted', delayMs: 0, mode };
+      }
+      const delayMs = mode === 'initial'
+        ? (cleanInitialDelays[initialUsed] ?? cleanInitialDelays.at(-1) ?? 0)
+        : cleanSlowDelay;
+      if (!canFitDelay(delayMs)) {
+        return { retry: false, reason: 'time-budget', delayMs: 0, mode };
+      }
+      if (!canRetry()) {
+        return { retry: false, reason: 'budget', delayMs: 0, mode };
+      }
+      if (mode === 'initial') initialUsed += 1;
+      else slowUsed += 1;
+      return { retry: true, reason: null, delayMs, mode };
+    },
+  };
+}
+
+export function resolveLinkedInNetworkPolicy(networkRetries) {
+  if (networkRetries && typeof networkRetries.nextRetry === 'function') {
+    return networkRetries;
+  }
+  if (networkRetries && typeof networkRetries === 'object') {
+    const hasMax = Number.isInteger(networkRetries.max);
+    const max = hasMax ? Math.max(0, networkRetries.max) : null;
+    const delayMs = Number.isFinite(networkRetries.delayMs) && networkRetries.delayMs >= 0
+      ? networkRetries.delayMs
+      : NETWORK_RETRY_DELAY_MS;
+    if (max === 0) {
+      return createLinkedInNetworkPolicy({ initialMax: 0, slowMax: 0, slowDelayMs: delayMs });
+    }
+    if (hasMax) {
+      return createLinkedInNetworkPolicy({
+        initialMax: Math.min(max, INITIAL_NETWORK_RETRY_MAX),
+        slowMax: Math.min(max, NETWORK_RETRY_MAX),
+        slowDelayMs: delayMs,
+      });
+    }
+    return createLinkedInNetworkPolicy({ slowDelayMs: delayMs });
+  }
+  return createLinkedInNetworkPolicy();
 }
 
 export function recordLinkedInPageLoads(limits, count, now = new Date().toISOString()) {
