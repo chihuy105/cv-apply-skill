@@ -759,8 +759,31 @@ function isNonEmploymentVisaSentence(plain) {
 }
 
 const SPONSOR_PERMIT_SOURCE = '(?:visas?|work\\s+permits?|work\\s+pass(?:es)?|employment\\s+pass(?:es)?|s\\s+pass(?:es)?|tech\\s+pass(?:es)?|blue\\s+cards?|skilled\\s+worker\\s+visas?|(?:tss|482)\\s+visas?|h-?1b)';
+const SPONSOR_CLAUSE_VERB_RE = /\b(?:requires?|needs?|must|will|can|cannot|can't|unable|do|does|did|don't|doesn't|didn't|is|are|was|were|be|have|has|had|offer(?:s|ed|ing)?|provid(?:e[sd]?|ing)|sponsor(?:s|ed|ing)?|consider(?:s|ed|ing)?|accept(?:s|ed|ing)?|apply|available)\b/;
+const SPONSOR_COMMA_RIGHT_START_RE = /^(?:but|however|yet|though|although|while|whereas|instead|unless|except|no|not|never|without|neither)\b/;
+const SPONSOR_AND_RIGHT_RE = /^(?:(?:not|no|never|without)\b|(?:this|the|it|they|we|you|applicants|candidates|role|position|job|vacancy)\b[^,]{0,30}\b(?:requires?|needs?|must|will|can|cannot|can't|do|does|don't|doesn't|is|are|offer(?:s|ed|ing)?|provid(?:e[sd]?|ing)|sponsor(?:s|ed|ing)?)\b|(?:requires?|needs?|must|will|can|cannot|can't|do|does|don't|doesn't|is|are|offer(?:s|ed|ing)?|provid(?:e[sd]?|ing)|sponsor(?:s|ed|ing)?)\b)/;
 
-function extractSponsorshipStatements(sentence, plain, { isQuestion, hasConditionalWord }) {
+function splitSponsorshipClauses(sentence, plain) {
+  const sepRe = /\s[-\u2013\u2014]\s|,\s*|\b(?:but|however|yet|though|although|while|whereas|instead|unless|except|and)\b/g;
+  const clauses = [];
+  let start = 0;
+  for (const m of plain.matchAll(sepRe)) {
+    const sep = m[0].trim();
+    const right = plain.slice(m.index + m[0].length).trimStart();
+    if (sep === ',' && !SPONSOR_COMMA_RIGHT_START_RE.test(right) && !SPONSOR_CLAUSE_VERB_RE.test(right)) continue;
+    if (sep === 'and' && !SPONSOR_AND_RIGHT_RE.test(right)) continue;
+    const rawPart = sentence.slice(start, m.index).trim();
+    const plainPart = plain.slice(start, m.index).trim();
+    if (plainPart) clauses.push({ raw: rawPart, plain: plainPart });
+    start = m.index + m[0].length;
+  }
+  const rawTail = sentence.slice(start).trim();
+  const plainTail = plain.slice(start).trim();
+  if (plainTail) clauses.push({ raw: rawTail, plain: plainTail });
+  return clauses.length > 0 ? clauses : [{ raw: sentence, plain }];
+}
+
+function extractClauseSponsorshipStatements(sentence, plain, { isQuestion, hasConditionalWord }) {
   if (isNonEmploymentVisaSentence(plain)) return [];
   const hasEventSponsorOnly = /\b(?:event|events|brand|brands|project|projects|sports?|community|conference|conferences|charity|podcast)\s+sponsorship\b|\bsponsorship\s+(?:of|for)\s+(?:an?\s+|the\s+)?(?:event|events|brand|brands|project|projects|sports?|community|conference|conferences|charity|podcast)\b/.test(plain);
   const hasEpSponsor = /\b(?:[Ss]ponsor|SPONSOR)(?:s|ed|ing|ship)?\b[^.!;?\n]{0,25}\bEP\b|\bEP\b[^.!;?\n]{0,25}\b(?:[Ss]ponsor|SPONSOR)(?:s|ed|ing|ship)?\b/.test(sentence);
@@ -799,6 +822,14 @@ function extractSponsorshipStatements(sentence, plain, { isQuestion, hasConditio
   }
 
   return [{ kind: 'sponsorship-mentioned', strong: false, countries: [], regions: [], unreadPlaces: [] }];
+}
+
+function extractSponsorshipStatements(sentence, plain, opts) {
+  const out = [];
+  for (const clause of splitSponsorshipClauses(sentence, plain)) {
+    out.push(...extractClauseSponsorshipStatements(clause.raw, clause.plain, opts));
+  }
+  return out;
 }
 
 function tryOnlyPlaceStatement(sentence, plain, tokens, { isVietnamese, isQuestion, hasConditionalWord, hasSubgroup, hasOptionalWord }) {

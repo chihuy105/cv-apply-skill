@@ -457,6 +457,67 @@ test('A. evaluateWorkRights handles fail, pass, unknown, regions, CRLF, all-caps
     }).cause,
     'sponsorship-mentioned',
   );
+
+  const worldwideWaiverSponsorConflict = evaluateWorkRights({
+    job: { title: 'Flutter Developer', location: 'United Kingdom' },
+    description: 'Applications welcome worldwide. No UK residency required, but this role requires visa sponsorship.',
+    allowedCountries: ['VN'],
+  });
+  assert.equal(worldwideWaiverSponsorConflict.status, 'unknown');
+  assert.equal(worldwideWaiverSponsorConflict.cause, 'conflict');
+
+  for (const desc of [
+    'No UK residency required, but this role requires visa sponsorship.',
+    'This role requires visa sponsorship but no UK residency required.',
+    'No UK residency required but requires visa sponsorship.',
+  ]) {
+    const res = evaluateWorkRights({
+      job: { title: 'Flutter Developer', location: 'United Kingdom' },
+      description: desc,
+      allowedCountries: ['VN'],
+    });
+    assert.equal(res.status, 'fail', `expected fail for ${desc}, got ${JSON.stringify(res)}`);
+    assert.equal(res.cause, 'needs-sponsorship', `expected needs-sponsorship for ${desc}, got ${JSON.stringify(res)}`);
+  }
+
+  for (const desc of [
+    'No UK residency required, but we do not sponsor visas.',
+    'We do not provide work permit and visa sponsorship.',
+    'We do not offer visa, work permit, or H-1B sponsorship.',
+  ]) {
+    const res = evaluateWorkRights({
+      job: { title: 'Flutter Developer', location: 'United Kingdom' },
+      description: desc,
+      allowedCountries: ['VN'],
+    });
+    assert.equal(res.status, 'unknown', `expected unknown for ${desc}, got ${JSON.stringify(res)}`);
+    assert.equal(res.cause, 'sponsorship-refused', `expected sponsorship-refused for ${desc}, got ${JSON.stringify(res)}`);
+  }
+
+  assert.equal(
+    evaluateWorkRights({
+      job: { title: 'Flutter Developer', location: 'United Kingdom' },
+      description: 'No UK residency required, and no visa sponsorship needed.',
+      allowedCountries: ['VN'],
+    }).status,
+    'pass',
+  );
+  assert.equal(
+    evaluateWorkRights({
+      job: { title: 'Flutter Developer', location: 'United Kingdom' },
+      description: 'If you require visa sponsorship, no UK residency is required.',
+      allowedCountries: ['VN'],
+    }).cause,
+    'sponsorship-mentioned',
+  );
+  assert.equal(
+    evaluateWorkRights({
+      job: { title: 'Flutter Developer', location: 'United Kingdom' },
+      description: 'Does this role require visa sponsorship, or is no UK residency required?',
+      allowedCountries: ['VN'],
+    }).cause,
+    'sponsorship-mentioned',
+  );
 });
 
 test('B. evaluateWorkRightLimit produces exact fail and unknown reasons', () => {
