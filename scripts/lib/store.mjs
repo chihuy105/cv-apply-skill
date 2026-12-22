@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join, parse, resolve, sep } from 'node:path';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 
 export const SCHEMA_VERSION = 1;
 
@@ -34,10 +34,7 @@ function canonicalPath(path) {
   for (;;) {
     try {
       return join(realpathSync(current), ...missing);
-    } catch (err) {
-      if (err.code !== 'ENOENT') {
-        throw new UserError(`Could not inspect path ${path}: ${err.message}`);
-      }
+    } catch {
       const parent = dirname(current);
       if (parent === current) return absolute;
       missing.unshift(basename(current));
@@ -51,116 +48,57 @@ const BOARD_PROFILE_DIRS = {
   topdev: 'topdev-profile',
 };
 
-function splitRawPath(rawPath) {
-  const parsed = parse(rawPath);
-  const parts = rawPath.slice(parsed.root.length).split(/[/\\]+/).filter((part) => part !== '' && part !== '.');
-  return { root: parsed.root, parts };
-}
-
-function nearestExistingPath(targetPath) {
+function resolveProfilePath(targetPath) {
   const absolute = resolve(targetPath);
   const missing = [];
   let current = absolute;
+  let existingLstat = null;
   for (;;) {
     try {
-      lstatSync(current);
-      return { existing: current, missing };
+      existingLstat = lstatSync(current, { bigint: true });
+      break;
     } catch (err) {
       if (err.code !== 'ENOENT') {
         throw new UserError(`Could not inspect browser profile path ${targetPath}: ${err.message}`);
       }
       const parent = dirname(current);
-      if (parent === current) return { existing: null, missing };
+      if (parent === current) {
+        throw new UserError(`Could not resolve browser profile path ${targetPath}.`);
+      }
       missing.unshift(basename(current));
       current = parent;
     }
   }
-}
-
-function resolvePathThroughLinks(targetPath, maxHops = 40) {
+  let canonical;
   try {
-    return realpathSync(targetPath);
+    canonical = realpathSync.native(current);
   } catch (err) {
-    if (err.code !== 'ENOENT') {
-      throw new UserError(`Could not inspect browser profile path ${targetPath}: ${err.message}`);
-    }
+    throw new UserError(`Could not resolve browser profile path ${targetPath} (${err.code ?? 'error'}): refusing unresolved or dangling link.`);
   }
-
-  const { existing, missing } = nearestExistingPath(targetPath);
-  if (existing && !missing.includes('..')) {
-    try {
-      return join(realpathSync(existing), ...missing);
-    } catch (err) {
-      if (err.code !== 'ENOENT') {
+  const exact = missing.length === 0;
+  let stat = null;
+  if (exact) {
+    if (!existingLstat.isSymbolicLink()) {
+      stat = existingLstat;
+    } else {
+      try {
+        stat = statSync(canonical, { bigint: true });
+      } catch (err) {
         throw new UserError(`Could not inspect browser profile path ${targetPath}: ${err.message}`);
       }
     }
   }
-
-  const { root, parts } = splitRawPath(resolve(targetPath));
-  let resolved = root;
-  const remaining = [...parts];
-  let hops = 0;
-  let missingPrefix = false;
-  let lastIsDir = true;
-  while (remaining.length > 0) {
-    const segment = remaining.shift();
-    if (segment === '..') {
-      if (!missingPrefix && !lastIsDir) {
-        throw new UserError(`Browser profile path ${targetPath} crosses a non-directory at ${resolved}.`);
-      }
-      resolved = dirname(resolved);
-      lastIsDir = true;
-      continue;
-    }
-    if (missingPrefix) {
-      resolved = join(resolved, segment);
-      continue;
-    }
-    const candidate = join(resolved, segment);
-    let stat;
-    try {
-      stat = lstatSync(candidate);
-    } catch (err) {
-      if (err.code === 'ENOENT') {
-        missingPrefix = true;
-        resolved = candidate;
-        continue;
-      }
-      if (err.code === 'ENOTDIR') {
-        throw new UserError(`Browser profile path ${targetPath} crosses a non-directory at ${resolved}.`);
-      }
-      throw new UserError(`Could not inspect browser profile path ${targetPath}: ${err.message}`);
-    }
-    if (stat.isSymbolicLink()) {
-      hops += 1;
-      if (hops > maxHops) throw new UserError(`Browser profile path ${targetPath} contains a symlink loop.`);
-      let linkTarget;
-      try {
-        linkTarget = readlinkSync(candidate);
-      } catch (err) {
-        throw new UserError(`Could not read symlink at ${candidate}: ${err.message}`);
-      }
-      if (isAbsolute(linkTarget)) {
-        const parsedLink = splitRawPath(linkTarget);
-        resolved = parsedLink.root;
-        lastIsDir = true;
-        remaining.unshift(...parsedLink.parts);
-      } else {
-        const relParts = linkTarget.split(/[/\\]+/).filter((part) => part !== '' && part !== '.');
-        remaining.unshift(...relParts);
-      }
-      continue;
-    }
-    lastIsDir = stat.isDirectory();
-    resolved = candidate;
-  }
-  return resolved;
+  return {
+    lexical: absolute,
+    resolved: join(canonical, ...missing),
+    canonical,
+    lstat: exact ? existingLstat : null,
+    stat,
+  };
 }
 
-function isCaseInsensitiveFs(startPath) {
-  const { existing } = nearestExistingPath(startPath);
-  let cur = existing ?? resolve(startPath);
+function isCaseInsensitiveFs(existingDir) {
+  let cur = existingDir;
   for (;;) {
     const base = basename(cur);
     const parent = dirname(cur);
@@ -188,10 +126,9 @@ function pathsOverlap(a, b, caseInsensitive = false) {
   return normB.startsWith(prefixA) || normA.startsWith(prefixB);
 }
 
-function collectAncestorInodes(resolvedPath) {
+function collectAncestorInodes(existingPath) {
   const inodes = [];
-  const { existing } = nearestExistingPath(resolvedPath);
-  let cur = existing ?? resolvedPath;
+  let cur = existingPath;
   for (;;) {
     try {
       const st = statSync(cur, { bigint: true });
@@ -220,31 +157,10 @@ function assertPrivateBoardDir(dirPath, site, stat) {
 }
 
 function describeProfilePath(targetPath) {
-  const lexical = resolve(targetPath);
-  const resolved = resolvePathThroughLinks(targetPath);
-  let lstat = null;
-  try {
-    lstat = lstatSync(targetPath, { bigint: true });
-  } catch (err) {
-    if (err.code !== 'ENOENT' && err.code !== 'ENOTDIR') {
-      throw new UserError(`Could not inspect browser profile path ${targetPath}: ${err.message}`);
-    }
-  }
-  let stat = null;
-  try {
-    stat = statSync(targetPath, { bigint: true });
-  } catch (err) {
-    if (err.code !== 'ENOENT' && err.code !== 'ENOTDIR') {
-      throw new UserError(`Could not inspect browser profile path ${targetPath}: ${err.message}`);
-    }
-  }
+  const info = resolveProfilePath(targetPath);
   return {
-    path: targetPath,
-    lexical,
-    resolved,
-    lstat,
-    stat,
-    ancestorInodes: collectAncestorInodes(resolved),
+    ...info,
+    ancestorInodes: collectAncestorInodes(info.canonical),
   };
 }
 
@@ -273,25 +189,9 @@ export function siteBrowserProfile(home, site, config = null, { create = true } 
   if (typeof home !== 'string' || !home.trim()) {
     throw new UserError('cv-apply home directory is required.');
   }
-  const resolvedHome = resolvePathThroughLinks(home);
-  let homeLstat = null;
-  try {
-    homeLstat = lstatSync(home);
-  } catch (err) {
-    if (err.code !== 'ENOENT') {
-      throw new UserError(`Could not inspect cv-apply home directory ${home}: ${err.message}`);
-    }
-  }
-  if (homeLstat) {
-    let homeStat;
-    try {
-      homeStat = statSync(home);
-    } catch {
-      throw new UserError(`cv-apply home directory ${home} is a broken symlink.`);
-    }
-    if (!homeStat.isDirectory()) {
-      throw new UserError(`cv-apply home path ${home} is not a directory.`);
-    }
+  const homeInfo = resolveProfilePath(home);
+  if (homeInfo.lstat && !homeInfo.stat.isDirectory()) {
+    throw new UserError(`cv-apply home path ${home} is not a directory.`);
   }
 
   const resolvedConfig = config ?? readOptionalDocument(home, 'config');
@@ -311,10 +211,9 @@ export function siteBrowserProfile(home, site, config = null, { create = true } 
   const topdevPath = join(home, BOARD_PROFILE_DIRS.topdev);
 
   const configuredLinkedinInfo = describeProfilePath(configuredLinkedinPath);
-  const defaultLinkedinInfo = describeProfilePath(defaultLinkedinPath);
   const itviecInfo = describeProfilePath(itviecPath);
   const topdevInfo = describeProfilePath(topdevPath);
-  const caseInsensitive = isCaseInsensitiveFs(resolvedHome);
+  const caseInsensitive = isCaseInsensitiveFs(homeInfo.canonical);
 
   if (site === 'linkedin') {
     if (
@@ -329,6 +228,9 @@ export function siteBrowserProfile(home, site, config = null, { create = true } 
     };
   }
 
+  const defaultLinkedinInfo = defaultLinkedinPath === configuredLinkedinPath
+    ? configuredLinkedinInfo
+    : describeProfilePath(defaultLinkedinPath);
   const targetPath = site === 'itviec' ? itviecPath : topdevPath;
   const targetInfo = site === 'itviec' ? itviecInfo : topdevInfo;
   const siblingInfo = site === 'itviec' ? topdevInfo : itviecInfo;
@@ -348,7 +250,7 @@ export function siteBrowserProfile(home, site, config = null, { create = true } 
   }
 
   if (create && !targetInfo.lstat) {
-    if (!homeLstat) mkdirSync(home, { recursive: true, mode: 0o700 });
+    if (!homeInfo.lstat) mkdirSync(home, { recursive: true, mode: 0o700 });
     mkdirSync(targetPath, { mode: 0o700 });
     assertPrivateBoardDir(targetPath, site, lstatSync(targetPath));
   }

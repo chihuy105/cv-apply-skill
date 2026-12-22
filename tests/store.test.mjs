@@ -300,4 +300,14 @@ test('siteBrowserProfile isolates site directories, enforces 0700 privacy, avoid
   const nestedDotDotConfig = { ...defaultDocument('config'), browser: { profileDir: 'custom-nested-li', signedInAt: null, agentBrowserVersion: null } };
   assert.throws(() => siteBrowserProfile(nestedDotDotHome, 'itviec', nestedDotDotConfig), UserError);
   assert.throws(() => siteBrowserProfile(nestedDotDotHome, 'linkedin', nestedDotDotConfig), UserError);
+
+  if (process.platform !== 'win32') {
+    const backslashHome = join(tmp, 'backslash-home');
+    initHome(backslashHome);
+    symlinkSync('.', join(backslashHome, 'other\\link'));
+    symlinkSync('other\\link/itviec-profile', join(backslashHome, 'custom-li'));
+    const backslashConfig = { ...defaultDocument('config'), browser: { profileDir: 'custom-li', signedInAt: null, agentBrowserVersion: null } };
+    assert.throws(() => siteBrowserProfile(backslashHome, 'itviec', backslashConfig), UserError);
+    assert.equal(existsSync(join(backslashHome, 'itviec-profile')), false);
+  }
 });
