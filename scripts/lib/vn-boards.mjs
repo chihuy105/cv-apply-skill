@@ -5,7 +5,7 @@ import { SOURCES, VN_SOURCES, identifyJobUrl } from './sources.mjs';
 import { cleanText, decodeEntities, toText, innerOfElementAt, findByClass, mergeJobs, appliedJobIds } from './jobs.mjs';
 import { cleanDescription, greenhouseContentText, htmlToText } from './descriptions.mjs';
 import { readRobots, robotsAllows, robotsUrlFor, keywordText, MAX_CRAWL_DELAY_MS } from './ats.mjs';
-import { slugify, listSources } from './settings.mjs';
+import { slugify } from './settings.mjs';
 
 export const ITVIEC_MAX_SEARCH_PAGES_PER_KEYWORD = 2;
 export const ITVIEC_MAX_DETAIL_PAGES = 10;
@@ -982,66 +982,43 @@ export async function readVnSource({ source, profiles, summary, found, browser =
   }
 }
 
-export function vnSources({ config, selected, activeSources = null, profiles, summary, browser = null, createBrowser = null, browserReady, browserReason, fetchImpl, sleep, now, random, home, runBase, pages = 1, headed = false }) {
-  const active = Array.isArray(activeSources)
-    ? [...activeSources]
-    : listSources(config).filter(({ source, on }) => on && (!(selected instanceof Set) || selected.has(source)));
+export function vnSources({ activeSources, profiles, summary, createBrowser, browserReady, browserReason, fetchImpl, sleep, now, random, home, runBase, pages = 1, headed = false }) {
+  if (!Array.isArray(activeSources)) throw new Error('activeSources array is required for vnSources.');
+  if (activeSources.length > 0 && typeof createBrowser !== 'function') throw new Error('createBrowser function is required for vnSources.');
+  const active = [...activeSources];
   if (headed === true) {
     active.sort((a, b) => (a.source === 'itviec' ? 1 : 0) - (b.source === 'itviec' ? 1 : 0));
   }
-  const hasFactory = typeof createBrowser === 'function';
-  const factoryFor = (source) => (hasFactory ? () => createBrowser(source) : null);
   return active.map(({ source }) => {
-    if (source !== 'itviec') {
-      return {
-        source,
-        read: (found) => readVnSource({
-          source,
-          profiles,
-          summary,
-          found,
-          browser: hasFactory ? null : browser,
-          createBrowser: factoryFor(source),
-          browserReady,
-          browserReason,
-          fetchImpl,
-          sleep,
-          now,
-          random,
-          home,
-          runBase,
-          pages: 1,
-          keepOpen: false,
-        }),
-      };
-    }
-    const itviecState = { robots: null, searchStatus: 'skipped', hadLoad: false, retainedBrowser: null };
+    const isItviec = source === 'itviec';
+    const itviecState = isItviec ? { robots: null, searchStatus: 'skipped', hadLoad: false, retainedBrowser: null } : null;
+    const read = (found) => readVnSource({
+      source,
+      profiles,
+      summary,
+      found,
+      createBrowser: () => createBrowser(source),
+      browserReady,
+      browserReason,
+      fetchImpl,
+      sleep,
+      now,
+      random,
+      home,
+      runBase,
+      pages: isItviec ? pages : 1,
+      keepOpen: isItviec && headed === true,
+      onState: isItviec ? (state) => Object.assign(itviecState, state) : null,
+    });
+    if (!isItviec) return { source, read };
     return {
       source,
-      read: (found) => readVnSource({
-        source,
-        profiles,
-        summary,
-        found,
-        browser: hasFactory ? null : browser,
-        createBrowser: factoryFor(source),
-        browserReady,
-        browserReason,
-        fetchImpl,
-        sleep,
-        now,
-        random,
-        home,
-        runBase,
-        pages,
-        keepOpen: headed === true,
-        onState: (state) => Object.assign(itviecState, state),
-      }),
+      read,
       describe: (candidates, { onPage } = {}) => {
         const retained = itviecState.retainedBrowser;
         itviecState.retainedBrowser = null;
         return readItviecDetails({
-          browser: retained ?? (hasFactory ? null : browser),
+          browser: retained,
           robots: itviecState.robots,
           fetchImpl,
           candidates,

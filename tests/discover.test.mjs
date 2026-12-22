@@ -3127,3 +3127,66 @@ test('discover rejects profile aliases before any browserFactory call in mixed d
   assert.equal(mixedFactoryCalls, 0);
   assert.equal(existsSync(join(mixedSymHome, 'itviec-profile')), false);
 });
+
+test('discover revalidates board profile after robots wait and avoids creating profiles for robots failures or skipped sources', async (t) => {
+  const swapHome = setupHome(t, { withLeader: false });
+  updateDocument(swapHome, 'config', (config) => {
+    config.browser.signedInAt = null;
+    config.sources.itviec = { enabledAt: FIXED_TIME };
+  });
+  let factoryCalls = 0;
+  await assert.rejects(() => discover({
+    home: swapHome,
+    sources: ['itviec'],
+    agentBrowserVersion: MIN_AGENT_BROWSER,
+    browserFactory: () => {
+      factoryCalls += 1;
+      throw new Error('browserFactory must not run after symlink swap');
+    },
+    fetchImpl: async () => {
+      rmSync(join(swapHome, 'itviec-profile'), { recursive: true, force: true });
+      symlinkSync(join(swapHome, 'browser-profile'), join(swapHome, 'itviec-profile'));
+      return new Response('User-agent: *\nAllow: /\n');
+    },
+    sleep: async () => {},
+    clock: () => new Date(FIXED_TIME),
+  }), UserError);
+  assert.equal(factoryCalls, 0);
+
+  const robotsFailHome = setupHome(t, { withLeader: false });
+  updateDocument(robotsFailHome, 'config', (config) => {
+    config.browser.signedInAt = null;
+    config.sources.itviec = { enabledAt: FIXED_TIME };
+    config.sources.topdev = { enabledAt: FIXED_TIME };
+  });
+  const robotsFailRes = await discover({
+    home: robotsFailHome,
+    sources: ['itviec', 'topdev'],
+    agentBrowserVersion: MIN_AGENT_BROWSER,
+    browserFactory: () => { throw new Error('browserFactory must not run on robots failure'); },
+    fetchImpl: async () => new Response('Server Error', { status: 500 }),
+    sleep: async () => {},
+    clock: () => new Date(FIXED_TIME),
+  });
+  assert.equal(robotsFailRes.exitCode, 1);
+  assert.equal(existsSync(join(robotsFailHome, 'itviec-profile')), false);
+  assert.equal(existsSync(join(robotsFailHome, 'topdev-profile')), false);
+
+  const crawlSkipHome = setupHome(t, { withLeader: false });
+  updateDocument(crawlSkipHome, 'config', (config) => {
+    config.browser.signedInAt = null;
+    config.sources.itviec = { enabledAt: FIXED_TIME };
+  });
+  const crawlSkipRes = await discover({
+    home: crawlSkipHome,
+    sources: ['itviec'],
+    agentBrowserVersion: MIN_AGENT_BROWSER,
+    browserFactory: () => { throw new Error('browserFactory must not run when crawl-delay skips source'); },
+    fetchImpl: async () => new Response('User-agent: *\nCrawl-delay: 60\nAllow: /\n'),
+    sleep: async () => {},
+    clock: () => new Date(FIXED_TIME),
+  });
+  assert.equal(crawlSkipRes.exitCode, 0);
+  assert.equal(crawlSkipRes.summary.sources[0].status, 'skipped');
+  assert.equal(existsSync(join(crawlSkipHome, 'itviec-profile')), false);
+});

@@ -1121,9 +1121,8 @@ export async function discover({
     const linkedinOwnsBrowser = wantLinkedIn && !linkedinBlockedGate;
     const readyVnSources = browserReady ? activeVnSources.map(({ source }) => source) : [];
     const browserSites = [...(linkedinOwnsBrowser ? ['linkedin'] : []), ...readyVnSources];
-    for (const site of browserSites) siteBrowserProfile(home, site, config, { create: false });
-    const siteProfiles = new Map(browserSites.map((site) => [site, siteBrowserProfile(home, site, config)]));
-    const browser = linkedinOwnsBrowser ? browserFactory({ ...siteProfiles.get('linkedin'), headed }) : null;
+    const preflightProfiles = new Map(browserSites.map((site) => [site, siteBrowserProfile(home, site, config, { create: false })]));
+    const browser = linkedinOwnsBrowser ? browserFactory({ ...preflightProfiles.get('linkedin'), headed }) : null;
     const computeDetailLimits = () =>
       linkedinOwnsBrowser
         ? linkedinDetailToday({ config, applications: readDocument(home, 'applications'), pending: readOptionalDocument(home, 'pending'), now: clock().toISOString(), timeZone })
@@ -1216,14 +1215,12 @@ export async function discover({
       ...(wantLinkedIn ? [linkedin] : []),
       ...boardSources({ boards, profiles: selected, summary, fetchImpl, sleep }),
       ...vnSources({
-        config,
-        selected: wanted,
         activeSources: activeVnSources,
         profiles: selected,
         summary,
         createBrowser: (source) => {
-          const profile = siteProfiles.get(source);
-          return profile ? browserFactory({ ...profile, headed }) : null;
+          const profile = siteBrowserProfile(home, source, config);
+          return browserFactory({ ...profile, headed });
         },
         browserReady,
         browserReason,

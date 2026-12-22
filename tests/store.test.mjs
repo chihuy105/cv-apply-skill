@@ -278,4 +278,26 @@ test('siteBrowserProfile isolates site directories, enforces 0700 privacy, avoid
     assert.throws(() => siteBrowserProfile(caseHome, 'itviec', upperConfig), UserError);
     assert.equal(existsSync(join(caseHome, 'itviec-profile')), false);
   }
+
+  const symlinkDotDotHome = join(tmp, 'symlink-dotdot');
+  initHome(symlinkDotDotHome);
+  mkdirSync(join(symlinkDotDotHome, 'sub'), { mode: 0o700 });
+  mkdirSync(join(symlinkDotDotHome, 'other'), { mode: 0o700 });
+  symlinkSync(join(symlinkDotDotHome, 'sub'), join(symlinkDotDotHome, 'other', 'link'));
+  symlinkSync('other/link/../itviec-profile', join(symlinkDotDotHome, 'custom-li'));
+  const dotDotConfig = { ...defaultDocument('config'), browser: { profileDir: 'custom-li', signedInAt: null, agentBrowserVersion: null } };
+  assert.throws(() => siteBrowserProfile(symlinkDotDotHome, 'itviec', dotDotConfig), UserError);
+  assert.throws(() => siteBrowserProfile(symlinkDotDotHome, 'linkedin', dotDotConfig), UserError);
+  assert.equal(existsSync(join(symlinkDotDotHome, 'itviec-profile')), false);
+
+  const nestedDotDotHome = join(tmp, 'nested-dotdot');
+  initHome(nestedDotDotHome);
+  mkdirSync(join(nestedDotDotHome, 'sub'), { mode: 0o700 });
+  mkdirSync(join(nestedDotDotHome, 'other'), { mode: 0o700 });
+  mkdirSync(join(nestedDotDotHome, 'itviec-profile'), { mode: 0o700 });
+  symlinkSync(join(nestedDotDotHome, 'sub'), join(nestedDotDotHome, 'other', 'link'));
+  symlinkSync('other/link/../itviec-profile/nested', join(nestedDotDotHome, 'custom-nested-li'));
+  const nestedDotDotConfig = { ...defaultDocument('config'), browser: { profileDir: 'custom-nested-li', signedInAt: null, agentBrowserVersion: null } };
+  assert.throws(() => siteBrowserProfile(nestedDotDotHome, 'itviec', nestedDotDotConfig), UserError);
+  assert.throws(() => siteBrowserProfile(nestedDotDotHome, 'linkedin', nestedDotDotConfig), UserError);
 });
