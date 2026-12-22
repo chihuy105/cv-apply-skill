@@ -46,7 +46,7 @@ import {
 import { bindApplicationsAccount } from '../scripts/lib/applications.mjs';
 import { buildCvDecisionRecord } from '../scripts/lib/cv-match.mjs';
 import { MIN_AGENT_BROWSER, addBoard, enableApply, setApplicant, setInboxUploadConsent, upsertProfile } from '../scripts/lib/settings.mjs';
-import { UserError, initHome, readApplyLock, readDocument, readOptionalDocument, updateDocument } from '../scripts/lib/store.mjs';
+import { UserError, browserSessions, initHome, readApplyLock, readDocument, readOptionalDocument, updateDocument } from '../scripts/lib/store.mjs';
 
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
 const searchCardsFixture = readFileSync(new URL('./fixtures/linkedin-search-cards.html', import.meta.url), 'utf8');
@@ -726,29 +726,40 @@ test('discover keeps one browser connection across search, mixed sources, and de
     updateDocument(home, 'config', (config) => {
       config.sources = { itviec: { enabledAt: FIXED_TIME }, topdev: { enabledAt: null } };
     });
-    const events = [];
-    let currentUrl = '';
-    const browserFactory = () => ({
-      close() {
-        events.push('close');
-      },
-      open(url) {
-        events.push(`open:${new URL(url).hostname}`);
-        currentUrl = url;
-      },
-      url: () => currentUrl,
-      title: () => (currentUrl.includes('itviec') ? 'Flutter Jobs | ITviec' : 'Jobs | LinkedIn'),
-      cookies: () => VALID_COOKIES,
-      wait() {},
-      loadCards: () => searchCardsFixture,
-      bodyHtml: () => (currentUrl.includes('itviec') ? '<div>No jobs</div>' : '<div>results</div>'),
-      evaluate: () => JSON.stringify({ html: jobPageFixture }),
-    });
+    const makeIsolatedFactory = () => {
+      const controllers = [];
+      const browserFactory = (options) => {
+        const events = [];
+        let currentUrl = '';
+        controllers.push({ options, events });
+        return {
+          close() {
+            events.push('close');
+          },
+          open(url) {
+            events.push(`open:${new URL(url).hostname}`);
+            currentUrl = url;
+          },
+          url: () => currentUrl,
+          title: () => (currentUrl.includes('itviec') ? 'Flutter Jobs | ITviec' : 'Jobs | LinkedIn'),
+          cookies: () => {
+            events.push('cookies');
+            return VALID_COOKIES;
+          },
+          wait() {},
+          loadCards: () => searchCardsFixture,
+          bodyHtml: () => (currentUrl.includes('itviec') ? '<div>No jobs</div>' : '<div>results</div>'),
+          evaluate: () => JSON.stringify({ html: jobPageFixture }),
+        };
+      };
+      return { controllers, browserFactory };
+    };
     const fetchImpl = async (url) => (String(url).endsWith('/robots.txt') ? new Response('User-agent: *\nAllow: /\n') : new Response(greenhouseFixture));
+    const mixedTracker = makeIsolatedFactory();
     const mixed = await discover({
       home,
       agentBrowserVersion: MIN_AGENT_BROWSER,
-      browserFactory,
+      browserFactory: mixedTracker.browserFactory,
       fetchImpl,
       sleep: async () => {},
       random: () => 0.5,
@@ -756,29 +767,31 @@ test('discover keeps one browser connection across search, mixed sources, and de
       timeZone: TZ,
     });
     assert.equal(mixed.sources?.length ?? mixed.summary.sources.length, 3);
-    assert.equal(events[0], 'close');
-    assert.equal(events.at(-1), 'close');
-    assert.equal(events.filter((e) => e === 'close').length, 2);
+    assert.equal(mixedTracker.controllers.length, 2);
+    const sessions = browserSessions(home);
+    const liCtrl = mixedTracker.controllers.find((c) => c.options?.session === sessions.linkedin);
+    const itvCtrl = mixedTracker.controllers.find((c) => c.options?.session === sessions.itviec);
+    assert.ok(liCtrl);
+    assert.ok(itvCtrl);
+    assert.equal(liCtrl.options.profileDir, join(home, 'browser-profile'));
+    assert.equal(itvCtrl.options.profileDir, join(home, 'itviec-profile'));
+    assert.equal(liCtrl.events[0], 'close');
+    assert.equal(liCtrl.events.at(-1), 'close');
+    assert.equal(liCtrl.events.filter((e) => e === 'close').length, 2);
+    assert.ok(liCtrl.events.includes('cookies'));
+    assert.equal(liCtrl.events.some((e) => e.startsWith('open:') && e !== 'open:www.linkedin.com'), false);
+    assert.equal(itvCtrl.events[0], 'close');
+    assert.equal(itvCtrl.events.at(-1), 'close');
+    assert.equal(itvCtrl.events.filter((e) => e === 'close').length, 2);
+    assert.equal(itvCtrl.events.includes('cookies'), false);
+    assert.equal(itvCtrl.events.some((e) => e.startsWith('open:') && e !== 'open:itviec.com'), false);
 
-    const vnOnlyEvents = [];
+    const vnTracker = makeIsolatedFactory();
     const vnRes = await discover({
       home,
       sources: ['itviec'],
       agentBrowserVersion: MIN_AGENT_BROWSER,
-      browserFactory: () => ({
-        close() {
-          vnOnlyEvents.push('close');
-        },
-        open(url) {
-          vnOnlyEvents.push('open');
-          currentUrl = url;
-        },
-        url: () => currentUrl,
-        title: () => 'Flutter Jobs | ITviec',
-        cookies: () => VALID_COOKIES,
-        wait() {},
-        bodyHtml: () => '<div>No jobs</div>',
-      }),
+      browserFactory: vnTracker.browserFactory,
       fetchImpl,
       sleep: async () => {},
       random: () => 0.5,
@@ -786,7 +799,11 @@ test('discover keeps one browser connection across search, mixed sources, and de
       timeZone: TZ,
     });
     assert.equal(vnRes.summary.sources[0].source, 'itviec');
-    assert.ok(vnOnlyEvents.filter((e) => e === 'close').length >= 2);
+    assert.equal(vnTracker.controllers.length, 1);
+    assert.equal(vnTracker.controllers[0].options.session, sessions.itviec);
+    assert.equal(vnTracker.controllers[0].options.profileDir, join(home, 'itviec-profile'));
+    assert.equal(vnTracker.controllers[0].events.filter((e) => e === 'close').length, 2);
+    assert.equal(vnTracker.controllers[0].events.includes('cookies'), false);
   }
 
   {

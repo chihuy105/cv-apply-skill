@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -47,7 +47,7 @@ import {
   useAutoPdf,
   useOwnPdf,
 } from '../scripts/lib/settings.mjs';
-import { UserError, browserSessions, defaultDocument, initHome, readDocument } from '../scripts/lib/store.mjs';
+import { UserError, browserSessions, defaultDocument, initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
 
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
 
@@ -655,6 +655,112 @@ test('CLI source commands show terms and reject source selection on Chrome plann
   const unavailableBrowser = runCli(home, ['source', 'check', 'itviec'], undefined, { CV_APPLY_AGENT_BROWSER: '/definitely/missing/agent-browser' });
   assert.equal(unavailableBrowser.status, 2);
   assert.match(JSON.parse(unavailableBrowser.stderr).error, /could not open the ITviec window/);
+});
+
+test('CLI source check itviec and --done use isolated ITviec session and profile and block aliases without spawning', (t) => {
+  const tmp = makeTmp(t);
+  const home = join(tmp, 'home');
+  runCli(home, ['init']);
+
+  const binPath = join(tmp, 'fake-agent-browser');
+  const logPath = join(tmp, 'ab-check.log');
+  const statePath = join(tmp, 'ab-state.json');
+  const script = `#!/usr/bin/env node
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
+const argv = process.argv.slice(2);
+if (process.env.FAKE_CHECK_LOG) {
+  appendFileSync(process.env.FAKE_CHECK_LOG, JSON.stringify({ argv }) + '\\n');
+}
+const state = existsSync(${JSON.stringify(statePath)}) ? JSON.parse(readFileSync(${JSON.stringify(statePath)}, 'utf8')) : {};
+if (argv.includes('close')) {
+  process.stdout.write(JSON.stringify({ success: true, data: { closed: true } }) + '\\n');
+  process.exit(0);
+}
+if (argv.includes('open')) {
+  process.stdout.write(JSON.stringify({ success: true, data: { url: argv[argv.length - 1] } }) + '\\n');
+  process.exit(0);
+}
+if (argv.includes('url')) {
+  process.stdout.write(JSON.stringify({ success: true, data: { url: state.url || 'https://itviec.com/it-jobs' } }) + '\\n');
+  process.exit(0);
+}
+if (argv.includes('title')) {
+  process.stdout.write(JSON.stringify({ success: true, data: { title: state.title ?? 'ITviec' } }) + '\\n');
+  process.exit(0);
+}
+if (argv.includes('html')) {
+  process.stdout.write(JSON.stringify({ success: true, data: { html: state.html ?? '<div class="headline-total-jobs">1</div>' } }) + '\\n');
+  process.exit(0);
+}
+process.stdout.write(JSON.stringify({ success: true, data: {} }) + '\\n');
+`;
+  writeFileSync(binPath, script, { mode: 0o755 });
+  const env = { CV_APPLY_AGENT_BROWSER: binPath, FAKE_CHECK_LOG: logPath };
+  const readLog = () => (existsSync(logPath) ? readFileSync(logPath, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line).argv) : []);
+
+  const expectedSession = browserSessions(home).itviec;
+  const expectedProfile = join(home, 'itviec-profile');
+  assert.notEqual(expectedSession, browserSessions(home).linkedin);
+
+  const unsupportedTopdev = runCli(home, ['source', 'check', 'topdev'], undefined, env);
+  assert.equal(unsupportedTopdev.status, 2);
+  assert.match(JSON.parse(unsupportedTopdev.stderr).error, /Only ITviec/);
+  const unsupportedLinkedin = runCli(home, ['source', 'check', 'linkedin', '--done'], undefined, env);
+  assert.equal(unsupportedLinkedin.status, 2);
+  assert.match(JSON.parse(unsupportedLinkedin.stderr).error, /Only ITviec/);
+  assert.deepEqual(readLog(), []);
+  assert.equal(existsSync(expectedProfile), false);
+
+  const opened = runCli(home, ['source', 'check', 'itviec'], undefined, env);
+  assert.equal(opened.status, 0);
+  const openedJson = JSON.parse(opened.stdout);
+  assert.equal(openedJson.source, 'itviec');
+  assert.equal(openedJson.opened, 'https://itviec.com/it-jobs');
+  assert.equal(statSync(expectedProfile).mode & 0o777, 0o700);
+
+  writeFileSync(statePath, JSON.stringify({ url: 'https://itviec.com/it-jobs', title: 'Just a moment...', html: '<div id="challenge-form"></div>' }));
+  const stillBlocked = runCli(home, ['source', 'check', 'itviec', '--done'], undefined, env);
+  assert.equal(stillBlocked.status, 3);
+  assert.equal(JSON.parse(stillBlocked.stdout).cleared, false);
+
+  writeFileSync(statePath, JSON.stringify({ url: 'https://itviec.com/it-jobs', title: 'Jobs | ITviec', html: '<div class="job-card"></div>' }));
+  const cleared = runCli(home, ['source', 'check', 'itviec', '--done'], undefined, env);
+  assert.equal(cleared.status, 0);
+  assert.equal(JSON.parse(cleared.stdout).cleared, true);
+
+  const logged = readLog();
+  assert.ok(logged.length >= 9);
+  for (const argv of logged) {
+    assert.equal(argv[argv.indexOf('--session') + 1], expectedSession);
+    assert.equal(argv[argv.indexOf('--profile') + 1], expectedProfile);
+    assert.equal(argv.includes('--headed'), true);
+  }
+  const cmds = logged.map((argv) => argv.slice(argv.indexOf('--no-webmcp') + 1));
+  assert.deepEqual(cmds.slice(0, 2), [['close'], ['open', 'https://itviec.com/it-jobs']]);
+  assert.deepEqual(cmds.slice(2, 6), [['get', 'url'], ['get', 'title'], ['get', 'html', 'body'], ['close']]);
+  assert.deepEqual(cmds.slice(6, 10), [['get', 'url'], ['get', 'title'], ['get', 'html', 'body'], ['close']]);
+
+  const aliasHome = join(tmp, 'alias-home');
+  runCli(aliasHome, ['init']);
+  const aliasLog = join(tmp, 'ab-alias.log');
+  updateDocument(aliasHome, 'config', (config) => {
+    config.browser.profileDir = 'itviec-profile';
+  });
+  for (const args of [['source', 'check', 'itviec'], ['source', 'check', 'itviec', '--done']]) {
+    const res = runCli(aliasHome, args, undefined, { CV_APPLY_AGENT_BROWSER: binPath, FAKE_CHECK_LOG: aliasLog });
+    assert.equal(res.status, 2);
+    assert.ok(JSON.parse(res.stderr).error);
+  }
+  assert.equal(existsSync(aliasLog), false);
+
+  const symHome = join(tmp, 'sym-home');
+  runCli(symHome, ['init']);
+  symlinkSync(join(symHome, 'browser-profile'), join(symHome, 'itviec-profile'));
+  for (const args of [['source', 'check', 'itviec'], ['source', 'check', 'itviec', '--done']]) {
+    const res = runCli(symHome, args, undefined, { CV_APPLY_AGENT_BROWSER: binPath, FAKE_CHECK_LOG: aliasLog });
+    assert.equal(res.status, 2);
+  }
+  assert.equal(existsSync(aliasLog), false);
 });
 
 test('CLI unknown command exits 2 with usage error', (t) => {

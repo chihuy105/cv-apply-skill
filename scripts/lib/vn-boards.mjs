@@ -5,7 +5,7 @@ import { SOURCES, VN_SOURCES, identifyJobUrl } from './sources.mjs';
 import { cleanText, decodeEntities, toText, innerOfElementAt, findByClass, mergeJobs, appliedJobIds } from './jobs.mjs';
 import { cleanDescription, greenhouseContentText, htmlToText } from './descriptions.mjs';
 import { readRobots, robotsAllows, robotsUrlFor, keywordText, MAX_CRAWL_DELAY_MS } from './ats.mjs';
-import { slugify, listSources } from './settings.mjs';
+import { slugify } from './settings.mjs';
 
 export const ITVIEC_MAX_SEARCH_PAGES_PER_KEYWORD = 2;
 export const ITVIEC_MAX_DETAIL_PAGES = 10;
@@ -135,7 +135,7 @@ export function detectWall({ source, url, title, html, kind = 'search' }) {
 
 export const ITVIEC_CHECK_URL = 'https://itviec.com/it-jobs';
 
-function requireCheckSource(source) {
+export function requireCheckSource(source) {
   if (source !== 'itviec') throw new UserError('Only ITviec has a check the user can pass by hand; use source check itviec.');
 }
 
@@ -751,18 +751,18 @@ export async function readItviecDetails({
   return result;
 }
 
-export async function readVnSource({ source, profiles, summary, found, browser, browserReady, browserReason, fetchImpl, sleep, now = Date.now, random = Math.random, home, runBase, terms = VN_SOURCE_TERMS[source], pages = 1, keepOpen = false, onState = null }) {
+export async function readVnSource({ source, profiles, summary, found, browser = null, createBrowser = null, browserReady, browserReason, fetchImpl, sleep, now = Date.now, random = Math.random, home, runBase, terms = VN_SOURCE_TERMS[source], pages = 1, keepOpen = false, onState = null }) {
   const label = SOURCES[source].label;
   const maxSearchPages = source === 'itviec' ? Math.min(Math.max(1, Number(pages) || 1), ITVIEC_MAX_SEARCH_PAGES_PER_KEYWORD) : 1;
   const reportState = (state) => {
     if (typeof onState === 'function') onState(state);
   };
   if (terms.readAllowed !== true) {
-    reportState({ robots: null, searchStatus: 'skipped', hadLoad: false });
+    reportState({ robots: null, searchStatus: 'skipped', hadLoad: false, retainedBrowser: null });
     return { status: 'skipped', reason: `${label}'s terms (${terms.termsUrl}, checked ${terms.checkedAt}) do not allow automated reading, so cv-apply does not read it.` };
   }
   if (browserReady !== true) {
-    reportState({ robots: null, searchStatus: 'skipped', hadLoad: false });
+    reportState({ robots: null, searchStatus: 'skipped', hadLoad: false, retainedBrowser: null });
     return { status: 'skipped', reason: browserReason };
   }
   const groups = new Map();
@@ -778,7 +778,7 @@ export async function readVnSource({ source, profiles, summary, found, browser, 
   const entries = [...groups.values()].map(({ keyword, profileIds }) => newSearchEntry(source, keyword, profileIds, searchUrlFor(source, keyword)));
   summary.searches.push(...entries);
   if (entries.length === 0) {
-    reportState({ robots: null, searchStatus: 'skipped', hadLoad: false });
+    reportState({ robots: null, searchStatus: 'skipped', hadLoad: false, retainedBrowser: null });
     return { status: 'skipped', reason: `No non-empty search keywords were available for ${label}.` };
   }
   const robotsResult = await readRobotsWithRetry(terms.host, fetchImpl, sleep);
@@ -787,17 +787,19 @@ export async function readVnSource({ source, profiles, summary, found, browser, 
       ? 'TopDev could not be reached from this network after 3 tries, so TopDev was skipped for this run. Try again later or paste a TopDev job link and description to add it by hand.'
       : `robots.txt could not be checked, so ${label} was not read: ${robotsResult.error}.`;
     for (const entry of entries) { entry.status = 'error'; entry.reason = reason; }
-    reportState({ robots: null, searchStatus: 'error', hadLoad: false });
+    reportState({ robots: null, searchStatus: 'error', hadLoad: false, retainedBrowser: null });
     return { status: 'error', reason };
   }
   const robots = robotsResult.robots;
   if (robots.crawlDelayMs > MAX_CRAWL_DELAY_MS) {
     const reason = `${robotsUrlFor(terms.host)} asks for ${robots.crawlDelayMs / 1000} seconds between requests, more than the ${MAX_CRAWL_DELAY_MS / 1000} seconds cv-apply waits, so ${label} was not read.`;
     for (const entry of entries) { entry.status = 'skipped'; entry.reason = reason; }
-    reportState({ robots, searchStatus: 'skipped', hadLoad: false });
+    reportState({ robots, searchStatus: 'skipped', hadLoad: false, retainedBrowser: null });
     return { status: 'skipped', reason };
   }
-  try { browser.close(); } catch {}
+  const activeBrowser = browser ?? (typeof createBrowser === 'function' ? createBrowser() : null);
+  if (!activeBrowser) throw new Error(`No browser controller was provided for ${source}.`);
+  try { activeBrowser.close(); } catch {}
   const started = now();
   let loads = 0;
   let stopReason = null;
@@ -822,17 +824,17 @@ export async function readVnSource({ source, profiles, summary, found, browser, 
       }
       try {
         if (delay) await sleep(delay);
-        await browser.open(entry.url);
+        await activeBrowser.open(entry.url);
         loads += 1;
-        await browser.wait(terms.settleMs);
-        let title = browser.title();
-        let html = browser.bodyHtml();
+        await activeBrowser.wait(terms.settleMs);
+        let title = activeBrowser.title();
+        let html = activeBrowser.bodyHtml();
         for (let check = 1; check < WALL_CHECKS && looksLikeAutoCheck({ title, html }); check += 1) {
-          await browser.wait(WALL_WAIT_MS);
-          title = browser.title();
-          html = browser.bodyHtml();
+          await activeBrowser.wait(WALL_WAIT_MS);
+          title = activeBrowser.title();
+          html = activeBrowser.bodyHtml();
         }
-        const finalUrl = browser.url();
+        const finalUrl = activeBrowser.url();
         entry.finalUrl = finalUrl;
         const wall = classifyVnWall({ source, url: finalUrl, title, html, kind: 'search' });
         if (wall) {
@@ -840,7 +842,7 @@ export async function readVnSource({ source, profiles, summary, found, browser, 
           entry.reason = wall.reason;
           entry.userCheck = wall.userCheck;
           for (const pending of entries.slice(index + 1)) { pending.status = 'skipped'; pending.reason = `cv-apply stopped reading ${label} after it showed a check or block page.`; }
-          reportState({ robots, searchStatus: 'blocked', hadLoad: loads > 0 });
+          reportState({ robots, searchStatus: 'blocked', hadLoad: loads > 0, retainedBrowser: null });
           return { status: 'blocked', state: wall.state, reason: wall.reason };
         }
         const finalPath = pathAndQuery(finalUrl);
@@ -870,17 +872,17 @@ export async function readVnSource({ source, profiles, summary, found, browser, 
               page2Note = `${robotsUrlFor(terms.host)} does not allow reading ${page2Path}.`;
             } else {
               await sleep(delay2);
-              await browser.open(page2Url);
+              await activeBrowser.open(page2Url);
               loads += 1;
-              await browser.wait(terms.settleMs);
-              let title2 = browser.title();
-              let html2 = browser.bodyHtml();
+              await activeBrowser.wait(terms.settleMs);
+              let title2 = activeBrowser.title();
+              let html2 = activeBrowser.bodyHtml();
               for (let check = 1; check < WALL_CHECKS && looksLikeAutoCheck({ title: title2, html: html2 }); check += 1) {
-                await browser.wait(WALL_WAIT_MS);
-                title2 = browser.title();
-                html2 = browser.bodyHtml();
+                await activeBrowser.wait(WALL_WAIT_MS);
+                title2 = activeBrowser.title();
+                html2 = activeBrowser.bodyHtml();
               }
-              const finalUrl2 = browser.url();
+              const finalUrl2 = activeBrowser.url();
               const wall2 = classifyVnWall({ source, url: finalUrl2, title: title2, html: html2, kind: 'search' });
               if (wall2) {
                 entry.status = 'blocked';
@@ -891,7 +893,7 @@ export async function readVnSource({ source, profiles, summary, found, browser, 
                   pending.status = 'skipped';
                   pending.reason = `cv-apply stopped reading ${label} after it showed a check or block page.`;
                 }
-                reportState({ robots, searchStatus: 'blocked', hadLoad: loads > 0 });
+                reportState({ robots, searchStatus: 'blocked', hadLoad: loads > 0, retainedBrowser: null });
                 return { status: 'blocked', state: wall2.state, reason: wall2.reason };
               }
               const finalPath2 = pathAndQuery(finalUrl2);
@@ -930,7 +932,7 @@ export async function readVnSource({ source, profiles, summary, found, browser, 
         let evidenceSaved = false;
         if (parsed.searchKept) {
           try {
-            const evidence = parseEvidence(await browser.evaluate(evidenceScript(source)));
+            const evidence = parseEvidence(await activeBrowser.evaluate(evidenceScript(source)));
             if (evidence && evidence.links.length > 0) {
               const relative = `runs/fallback/${runBase}-${source}-${index + 1}.json`;
               const destination = join(home, relative);
@@ -958,74 +960,84 @@ export async function readVnSource({ source, profiles, summary, found, browser, 
     }
     const used = entries.filter((entry) => entry.status === 'ok' || entry.status === 'empty');
     if (entries.some((entry) => entry.status === 'error') && used.length === 0) {
-      reportState({ robots, searchStatus: 'error', hadLoad: loads > 0 });
+      reportState({ robots, searchStatus: 'error', hadLoad: loads > 0, retainedBrowser: null });
       return { status: 'error', reason: sourceReason(entries) };
     }
     if (used.length === 0 && entries.some((entry) => entry.status === 'unrecognised')) {
-      reportState({ robots, searchStatus: 'error', hadLoad: loads > 0 });
+      reportState({ robots, searchStatus: 'error', hadLoad: loads > 0, retainedBrowser: null });
       return { status: 'error', layout: true, reason: `none of the ${label} result pages could be used.` };
     }
     if (used.length === 0) {
-      reportState({ robots, searchStatus: 'skipped', hadLoad: loads > 0 });
+      reportState({ robots, searchStatus: 'skipped', hadLoad: loads > 0, retainedBrowser: null });
       return { status: 'skipped', reason: sourceReason(entries) || null };
     }
     const complete = used.length === entries.length && entries.every((entry) => entry.complete);
     keepBrowserOpen = keepOpen === true && source === 'itviec';
-    reportState({ robots, searchStatus: 'ok', hadLoad: loads > 0 });
+    reportState({ robots, searchStatus: 'ok', hadLoad: loads > 0, retainedBrowser: keepBrowserOpen ? activeBrowser : null });
     return { status: 'ok', complete, reason: complete ? null : 'not every search was read completely, so none of its jobs were closed as unseen.', closeScope: complete ? { profileIds: profiles.map((profile) => profile.id) } : undefined };
   } finally {
     if (!keepBrowserOpen) {
-      try { browser.close(); } catch {}
+      try { activeBrowser.close(); } catch {}
     }
   }
 }
 
-export function vnSources({ config, selected, profiles, summary, browser, browserReady, browserReason, fetchImpl, sleep, now, random, home, runBase, pages = 1, headed = false }) {
-  const active = listSources(config).filter(({ source, on }) => on && (!(selected instanceof Set) || selected.has(source)));
+export function vnSources({ activeSources, profiles, summary, createBrowser, browserReady, browserReason, fetchImpl, sleep, now, random, home, runBase, pages = 1, headed = false }) {
+  if (!Array.isArray(activeSources)) throw new Error('activeSources array is required for vnSources.');
+  if (activeSources.length > 0 && typeof createBrowser !== 'function') throw new Error('createBrowser function is required for vnSources.');
+  const active = [...activeSources];
   if (headed === true) {
     active.sort((a, b) => (a.source === 'itviec' ? 1 : 0) - (b.source === 'itviec' ? 1 : 0));
   }
   return active.map(({ source }) => {
-    if (source !== 'itviec') {
-      return {
-        source,
-        read: (found) => readVnSource({ source, profiles, summary, found, browser, browserReady, browserReason, fetchImpl, sleep, now, random, home, runBase, pages: 1, keepOpen: false }),
-      };
-    }
-    const itviecState = { robots: null, searchStatus: 'skipped', hadLoad: false };
+    const isItviec = source === 'itviec';
+    const itviecState = isItviec ? { robots: null, searchStatus: 'skipped', hadLoad: false, retainedBrowser: null } : null;
+    const read = (found) => readVnSource({
+      source,
+      profiles,
+      summary,
+      found,
+      createBrowser: () => createBrowser(source),
+      browserReady,
+      browserReason,
+      fetchImpl,
+      sleep,
+      now,
+      random,
+      home,
+      runBase,
+      pages: isItviec ? pages : 1,
+      keepOpen: isItviec && headed === true,
+      onState: isItviec ? (state) => Object.assign(itviecState, state) : null,
+    });
+    if (!isItviec) return { source, read };
     return {
       source,
-      read: (found) => readVnSource({
-        source,
-        profiles,
-        summary,
-        found,
-        browser,
-        browserReady,
-        browserReason,
-        fetchImpl,
-        sleep,
-        now,
-        random,
-        home,
-        runBase,
-        pages,
-        keepOpen: headed === true,
-        onState: (state) => Object.assign(itviecState, state),
-      }),
-      describe: (candidates, { onPage } = {}) => readItviecDetails({
-        browser,
-        robots: itviecState.robots,
-        fetchImpl,
-        candidates,
-        onPage,
-        sleep,
-        random,
-        now,
-        headed: headed === true,
-        searchStatus: itviecState.searchStatus,
-        hasPriorLoad: itviecState.hadLoad,
-      }),
+      read,
+      describe: (candidates, { onPage } = {}) => {
+        const retained = itviecState.retainedBrowser;
+        itviecState.retainedBrowser = null;
+        return readItviecDetails({
+          browser: retained,
+          robots: itviecState.robots,
+          fetchImpl,
+          candidates,
+          onPage,
+          sleep,
+          random,
+          now,
+          headed: headed === true,
+          searchStatus: itviecState.searchStatus,
+          hasPriorLoad: itviecState.hadLoad,
+        });
+      },
+      cleanup: () => {
+        const retained = itviecState.retainedBrowser;
+        itviecState.retainedBrowser = null;
+        if (retained) {
+          try { retained.close(); } catch {}
+        }
+      },
     };
   });
 }

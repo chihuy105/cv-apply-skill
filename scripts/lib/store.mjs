@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 
 export const SCHEMA_VERSION = 1;
 
@@ -43,9 +43,222 @@ function canonicalPath(path) {
   }
 }
 
+const BOARD_PROFILE_DIRS = {
+  itviec: 'itviec-profile',
+  topdev: 'topdev-profile',
+};
+
+function resolveProfilePath(targetPath) {
+  const absolute = resolve(targetPath);
+  const missing = [];
+  let current = absolute;
+  let existingLstat = null;
+  for (;;) {
+    try {
+      existingLstat = lstatSync(current, { bigint: true });
+      break;
+    } catch (err) {
+      if (err.code !== 'ENOENT') {
+        throw new UserError(`Could not inspect browser profile path ${targetPath}: ${err.message}`);
+      }
+      const parent = dirname(current);
+      if (parent === current) {
+        throw new UserError(`Could not resolve browser profile path ${targetPath}.`);
+      }
+      missing.unshift(basename(current));
+      current = parent;
+    }
+  }
+  let canonical;
+  try {
+    canonical = realpathSync.native(current);
+  } catch (err) {
+    throw new UserError(`Could not resolve browser profile path ${targetPath} (${err.code ?? 'error'}): refusing unresolved or dangling link.`);
+  }
+  const exact = missing.length === 0;
+  let stat = null;
+  if (exact) {
+    if (!existingLstat.isSymbolicLink()) {
+      stat = existingLstat;
+    } else {
+      try {
+        stat = statSync(canonical, { bigint: true });
+      } catch (err) {
+        throw new UserError(`Could not inspect browser profile path ${targetPath}: ${err.message}`);
+      }
+    }
+  }
+  return {
+    lexical: absolute,
+    resolved: join(canonical, ...missing),
+    canonical,
+    lstat: exact ? existingLstat : null,
+    stat,
+  };
+}
+
+function isCaseInsensitiveFs(existingDir) {
+  let cur = existingDir;
+  for (;;) {
+    const base = basename(cur);
+    const parent = dirname(cur);
+    if (parent === cur) return false;
+    const flipped = base.replace(/[a-zA-Z]/, (ch) => (ch === ch.toLowerCase() ? ch.toUpperCase() : ch.toLowerCase()));
+    if (flipped !== base) {
+      try {
+        const s1 = lstatSync(cur, { bigint: true });
+        const s2 = lstatSync(join(parent, flipped), { bigint: true });
+        return s1.dev === s2.dev && s1.ino === s2.ino;
+      } catch {
+        return false;
+      }
+    }
+    cur = parent;
+  }
+}
+
+function pathsOverlap(a, b, caseInsensitive = false) {
+  const normA = caseInsensitive ? a.normalize('NFC').toLowerCase() : a;
+  const normB = caseInsensitive ? b.normalize('NFC').toLowerCase() : b;
+  if (normA === normB) return true;
+  const prefixA = normA.endsWith(sep) ? normA : `${normA}${sep}`;
+  const prefixB = normB.endsWith(sep) ? normB : `${normB}${sep}`;
+  return normB.startsWith(prefixA) || normA.startsWith(prefixB);
+}
+
+function collectAncestorInodes(existingPath) {
+  const inodes = [];
+  let cur = existingPath;
+  for (;;) {
+    try {
+      const st = statSync(cur, { bigint: true });
+      inodes.push({ dev: st.dev, ino: st.ino });
+    } catch {}
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return inodes;
+}
+
+function assertPrivateBoardDir(dirPath, site, stat) {
+  if (stat.isSymbolicLink()) {
+    throw new UserError(`Refusing symlinked ${site} browser profile directory: ${dirPath}`);
+  }
+  if (!stat.isDirectory()) {
+    throw new UserError(`${site} browser profile path is not a directory: ${dirPath}`);
+  }
+  if (process.platform !== 'win32') {
+    const mode = Number(stat.mode) & 0o777;
+    if ((mode & 0o077) !== 0 || (mode & 0o700) !== 0o700) {
+      throw new UserError(`Unsafe permissions (${mode.toString(8).padStart(3, '0')}) on ${site} browser profile directory ${dirPath}; expected 0700.`);
+    }
+  }
+}
+
+function describeProfilePath(targetPath) {
+  const info = resolveProfilePath(targetPath);
+  return {
+    ...info,
+    ancestorInodes: collectAncestorInodes(info.canonical),
+  };
+}
+
+function profilePathsOverlap(a, b, caseInsensitive) {
+  if (pathsOverlap(a.lexical, b.lexical, caseInsensitive)) return true;
+  if (pathsOverlap(a.resolved, b.resolved, caseInsensitive)) return true;
+  if (a.stat && b.ancestorInodes.some((anc) => anc.dev === a.stat.dev && anc.ino === a.stat.ino)) return true;
+  if (b.stat && a.ancestorInodes.some((anc) => anc.dev === b.stat.dev && anc.ino === b.stat.ino)) return true;
+  return false;
+}
+
 export function browserSessions(home) {
   const id = createHash('sha256').update(canonicalPath(home)).digest('hex').slice(0, 12);
-  return { linkedin: `cv-apply-${id}`, form: `cv-apply-form-${id}` };
+  return {
+    linkedin: `cv-apply-${id}`,
+    form: `cv-apply-form-${id}`,
+    itviec: `cv-apply-itviec-${id}`,
+    topdev: `cv-apply-topdev-${id}`,
+  };
+}
+
+export function siteBrowserProfile(home, site, config = null, { create = true } = {}) {
+  if (site !== 'linkedin' && !Object.hasOwn(BOARD_PROFILE_DIRS, site)) {
+    throw new UserError(`Unknown browser site: ${String(site)}`);
+  }
+  if (typeof home !== 'string' || !home.trim()) {
+    throw new UserError('cv-apply home directory is required.');
+  }
+  const homeInfo = resolveProfilePath(home);
+  if (homeInfo.lstat && !homeInfo.stat.isDirectory()) {
+    throw new UserError(`cv-apply home path ${home} is not a directory.`);
+  }
+
+  const resolvedConfig = config ?? readOptionalDocument(home, 'config');
+  const rawProfileDir = resolvedConfig?.browser?.profileDir;
+  if (site === 'linkedin') {
+    if (typeof rawProfileDir !== 'string' || !rawProfileDir.trim()) {
+      throw new UserError('config.browser.profileDir must be a non-empty string.');
+    }
+  } else if (rawProfileDir !== undefined && rawProfileDir !== null && typeof rawProfileDir !== 'string') {
+    throw new UserError('config.browser.profileDir must be a string.');
+  }
+
+  const configuredLinkedinDir = typeof rawProfileDir === 'string' && rawProfileDir.trim() ? rawProfileDir : 'browser-profile';
+  const configuredLinkedinPath = join(home, configuredLinkedinDir);
+  const defaultLinkedinPath = join(home, 'browser-profile');
+  const itviecPath = join(home, BOARD_PROFILE_DIRS.itviec);
+  const topdevPath = join(home, BOARD_PROFILE_DIRS.topdev);
+
+  const configuredLinkedinInfo = describeProfilePath(configuredLinkedinPath);
+  const itviecInfo = describeProfilePath(itviecPath);
+  const topdevInfo = describeProfilePath(topdevPath);
+  const caseInsensitive = isCaseInsensitiveFs(homeInfo.canonical);
+
+  if (site === 'linkedin') {
+    if (
+      profilePathsOverlap(configuredLinkedinInfo, itviecInfo, caseInsensitive)
+      || profilePathsOverlap(configuredLinkedinInfo, topdevInfo, caseInsensitive)
+    ) {
+      throw new UserError(`LinkedIn browser profileDir (${configuredLinkedinPath}) cannot overlap ITviec or TopDev profile directories.`);
+    }
+    return {
+      session: browserSessions(home).linkedin,
+      profileDir: configuredLinkedinPath,
+    };
+  }
+
+  const defaultLinkedinInfo = defaultLinkedinPath === configuredLinkedinPath
+    ? configuredLinkedinInfo
+    : describeProfilePath(defaultLinkedinPath);
+  const targetPath = site === 'itviec' ? itviecPath : topdevPath;
+  const targetInfo = site === 'itviec' ? itviecInfo : topdevInfo;
+  const siblingInfo = site === 'itviec' ? topdevInfo : itviecInfo;
+
+  if (targetInfo.lstat) {
+    assertPrivateBoardDir(targetPath, site, targetInfo.lstat);
+  }
+
+  if (
+    profilePathsOverlap(targetInfo, configuredLinkedinInfo, caseInsensitive)
+    || profilePathsOverlap(targetInfo, defaultLinkedinInfo, caseInsensitive)
+  ) {
+    throw new UserError(`${site} browser profile directory ${targetPath} overlaps the LinkedIn browser profile.`);
+  }
+  if (profilePathsOverlap(targetInfo, siblingInfo, caseInsensitive)) {
+    throw new UserError(`${site} browser profile directory ${targetPath} overlaps the sibling board profile.`);
+  }
+
+  if (create && !targetInfo.lstat) {
+    if (!homeInfo.lstat) mkdirSync(home, { recursive: true, mode: 0o700 });
+    mkdirSync(targetPath, { mode: 0o700 });
+    assertPrivateBoardDir(targetPath, site, lstatSync(targetPath));
+  }
+
+  return {
+    session: browserSessions(home)[site],
+    profileDir: targetPath,
+  };
 }
 
 export function defaultDocument(kind) {
