@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, parse, resolve, sep } from 'node:path';
 
 export const SCHEMA_VERSION = 1;
 
@@ -43,9 +43,254 @@ function canonicalPath(path) {
   }
 }
 
+const BOARD_PROFILE_DIRS = {
+  itviec: 'itviec-profile',
+  topdev: 'topdev-profile',
+};
+
+function resolvePathThroughLinks(targetPath, maxHops = 40) {
+  const absolute = resolve(targetPath);
+  const parsed = parse(absolute);
+  let resolved = parsed.root;
+  let remaining = absolute.slice(resolved.length).split(sep).filter(Boolean);
+  let hops = 0;
+  while (remaining.length > 0) {
+    const segment = remaining.shift();
+    const candidate = join(resolved, segment);
+    let stat;
+    try {
+      stat = lstatSync(candidate);
+    } catch (err) {
+      if (err.code === 'ENOENT') return join(resolved, segment, ...remaining);
+      if (err.code === 'ENOTDIR') {
+        throw new UserError(`Browser profile path ${targetPath} crosses a non-directory at ${resolved}.`);
+      }
+      throw new UserError(`Could not inspect browser profile path ${targetPath}: ${err.message}`);
+    }
+    if (stat.isSymbolicLink()) {
+      hops += 1;
+      if (hops > maxHops) throw new UserError(`Browser profile path ${targetPath} contains a symlink loop.`);
+      let linkTarget;
+      try {
+        linkTarget = readlinkSync(candidate);
+      } catch (err) {
+        throw new UserError(`Could not read symlink at ${candidate}: ${err.message}`);
+      }
+      const nextAbs = resolve(resolved, linkTarget);
+      const nextParsed = parse(nextAbs);
+      resolved = nextParsed.root;
+      remaining = [...nextAbs.slice(resolved.length).split(sep).filter(Boolean), ...remaining];
+      continue;
+    }
+    resolved = candidate;
+  }
+  return resolved;
+}
+
+function isCaseInsensitiveFs(startPath) {
+  let cur = resolve(startPath);
+  for (;;) {
+    let exists = false;
+    try {
+      lstatSync(cur);
+      exists = true;
+    } catch {
+      exists = false;
+    }
+    if (exists) {
+      const base = basename(cur);
+      const parent = dirname(cur);
+      if (parent === cur) return false;
+      const flipped = base.replace(/[a-zA-Z]/, (ch) => (ch === ch.toLowerCase() ? ch.toUpperCase() : ch.toLowerCase()));
+      if (flipped !== base) {
+        try {
+          const s1 = lstatSync(cur, { bigint: true });
+          const s2 = lstatSync(join(parent, flipped), { bigint: true });
+          return s1.dev === s2.dev && s1.ino === s2.ino;
+        } catch {
+          return false;
+        }
+      }
+    }
+    const parent = dirname(cur);
+    if (parent === cur) return false;
+    cur = parent;
+  }
+}
+
+function pathsOverlap(a, b, caseInsensitive = false) {
+  const normA = caseInsensitive ? a.normalize('NFC').toLowerCase() : a;
+  const normB = caseInsensitive ? b.normalize('NFC').toLowerCase() : b;
+  if (normA === normB) return true;
+  const prefixA = normA.endsWith(sep) ? normA : `${normA}${sep}`;
+  const prefixB = normB.endsWith(sep) ? normB : `${normB}${sep}`;
+  return normB.startsWith(prefixA) || normA.startsWith(prefixB);
+}
+
+function collectAncestorInodes(resolvedPath) {
+  const inodes = [];
+  let cur = resolvedPath;
+  for (;;) {
+    try {
+      const st = statSync(cur, { bigint: true });
+      inodes.push({ dev: st.dev, ino: st.ino });
+    } catch {}
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return inodes;
+}
+
+function describeProfilePath(targetPath) {
+  const lexical = resolve(targetPath);
+  const resolved = resolvePathThroughLinks(targetPath);
+  let lstat = null;
+  try {
+    lstat = lstatSync(targetPath, { bigint: true });
+  } catch (err) {
+    if (err.code !== 'ENOENT' && err.code !== 'ENOTDIR') {
+      throw new UserError(`Could not inspect browser profile path ${targetPath}: ${err.message}`);
+    }
+  }
+  let stat = null;
+  try {
+    stat = statSync(targetPath, { bigint: true });
+  } catch (err) {
+    if (err.code !== 'ENOENT' && err.code !== 'ENOTDIR') {
+      throw new UserError(`Could not inspect browser profile path ${targetPath}: ${err.message}`);
+    }
+  }
+  return {
+    path: targetPath,
+    lexical,
+    resolved,
+    lstat,
+    stat,
+    ancestorInodes: collectAncestorInodes(resolved),
+  };
+}
+
+function profilePathsOverlap(a, b, caseInsensitive) {
+  if (pathsOverlap(a.lexical, b.lexical, caseInsensitive)) return true;
+  if (pathsOverlap(a.resolved, b.resolved, caseInsensitive)) return true;
+  if (a.stat && b.ancestorInodes.some((anc) => anc.dev === a.stat.dev && anc.ino === a.stat.ino)) return true;
+  if (b.stat && a.ancestorInodes.some((anc) => anc.dev === b.stat.dev && anc.ino === b.stat.ino)) return true;
+  return false;
+}
+
 export function browserSessions(home) {
   const id = createHash('sha256').update(canonicalPath(home)).digest('hex').slice(0, 12);
-  return { linkedin: `cv-apply-${id}`, form: `cv-apply-form-${id}` };
+  return {
+    linkedin: `cv-apply-${id}`,
+    form: `cv-apply-form-${id}`,
+    itviec: `cv-apply-itviec-${id}`,
+    topdev: `cv-apply-topdev-${id}`,
+  };
+}
+
+export function siteBrowserProfile(home, site, config = null, { create = true } = {}) {
+  if (site !== 'linkedin' && !Object.hasOwn(BOARD_PROFILE_DIRS, site)) {
+    throw new UserError(`Unknown browser site: ${String(site)}`);
+  }
+  if (typeof home !== 'string' || !home.trim()) {
+    throw new UserError('cv-apply home directory is required.');
+  }
+  const resolvedHome = resolvePathThroughLinks(home);
+  let homeLstat = null;
+  try {
+    homeLstat = lstatSync(home);
+  } catch (err) {
+    if (err.code !== 'ENOENT') {
+      throw new UserError(`Could not inspect cv-apply home directory ${home}: ${err.message}`);
+    }
+  }
+  if (homeLstat) {
+    let homeStat;
+    try {
+      homeStat = statSync(home);
+    } catch {
+      throw new UserError(`cv-apply home directory ${home} is a broken symlink.`);
+    }
+    if (!homeStat.isDirectory()) {
+      throw new UserError(`cv-apply home path ${home} is not a directory.`);
+    }
+  }
+
+  const resolvedConfig = config ?? readOptionalDocument(home, 'config');
+  const rawProfileDir = resolvedConfig?.browser?.profileDir;
+  if (site === 'linkedin') {
+    if (typeof rawProfileDir !== 'string' || !rawProfileDir.trim()) {
+      throw new UserError('config.browser.profileDir must be a non-empty string.');
+    }
+  } else if (rawProfileDir !== undefined && rawProfileDir !== null && typeof rawProfileDir !== 'string') {
+    throw new UserError('config.browser.profileDir must be a string.');
+  }
+
+  const configuredLinkedinDir = typeof rawProfileDir === 'string' && rawProfileDir.trim() ? rawProfileDir : 'browser-profile';
+  const configuredLinkedinPath = join(home, configuredLinkedinDir);
+  const defaultLinkedinPath = join(home, 'browser-profile');
+  const itviecPath = join(home, BOARD_PROFILE_DIRS.itviec);
+  const topdevPath = join(home, BOARD_PROFILE_DIRS.topdev);
+
+  const configuredLinkedinInfo = describeProfilePath(configuredLinkedinPath);
+  const defaultLinkedinInfo = describeProfilePath(defaultLinkedinPath);
+  const itviecInfo = describeProfilePath(itviecPath);
+  const topdevInfo = describeProfilePath(topdevPath);
+  const caseInsensitive = isCaseInsensitiveFs(resolvedHome);
+
+  if (site === 'linkedin') {
+    if (
+      profilePathsOverlap(configuredLinkedinInfo, itviecInfo, caseInsensitive)
+      || profilePathsOverlap(configuredLinkedinInfo, topdevInfo, caseInsensitive)
+    ) {
+      throw new UserError(`LinkedIn browser profileDir (${configuredLinkedinPath}) cannot overlap ITviec or TopDev profile directories.`);
+    }
+    return {
+      session: browserSessions(home).linkedin,
+      profileDir: configuredLinkedinPath,
+    };
+  }
+
+  const targetPath = site === 'itviec' ? itviecPath : topdevPath;
+  const targetInfo = site === 'itviec' ? itviecInfo : topdevInfo;
+  const siblingInfo = site === 'itviec' ? topdevInfo : itviecInfo;
+
+  if (targetInfo.lstat) {
+    if (targetInfo.lstat.isSymbolicLink()) {
+      throw new UserError(`Refusing symlinked ${site} browser profile directory: ${targetPath}`);
+    }
+    if (!targetInfo.lstat.isDirectory()) {
+      throw new UserError(`${site} browser profile path is not a directory: ${targetPath}`);
+    }
+    if (process.platform !== 'win32') {
+      const mode = Number(targetInfo.lstat.mode) & 0o777;
+      if ((mode & 0o077) !== 0 || (mode & 0o700) !== 0o700) {
+        throw new UserError(`Unsafe permissions (${mode.toString(8).padStart(3, '0')}) on ${site} browser profile directory ${targetPath}; expected 0700.`);
+      }
+    }
+  }
+
+  if (
+    profilePathsOverlap(targetInfo, configuredLinkedinInfo, caseInsensitive)
+    || profilePathsOverlap(targetInfo, defaultLinkedinInfo, caseInsensitive)
+  ) {
+    throw new UserError(`${site} browser profile directory ${targetPath} overlaps the LinkedIn browser profile.`);
+  }
+  if (profilePathsOverlap(targetInfo, siblingInfo, caseInsensitive)) {
+    throw new UserError(`${site} browser profile directory ${targetPath} overlaps the sibling board profile.`);
+  }
+
+  if (create && !targetInfo.lstat) {
+    if (!homeLstat) mkdirSync(home, { recursive: true, mode: 0o700 });
+    mkdirSync(targetPath, { mode: 0o700 });
+    chmodSync(targetPath, 0o700);
+  }
+
+  return {
+    session: browserSessions(home)[site],
+    profileDir: targetPath,
+  };
 }
 
 export function defaultDocument(kind) {

@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { DISCOVER_LOCK_DIR, UserError, assertNoApplyLock, browserSessions, discoverLockLive, readDocument, readOptionalDocument, updateDocument, withLock } from './store.mjs';
+import { DISCOVER_LOCK_DIR, UserError, assertNoApplyLock, discoverLockLive, readDocument, readOptionalDocument, siteBrowserProfile, updateDocument, withLock } from './store.mjs';
 import { MIN_AGENT_BROWSER, compareVersions, linkedinDetailToday, listBoards, listSources, normalizeCompanyName } from './settings.mjs';
 import { normalizeLimits, systemTimeZone } from './apply-limits.mjs';
 import {
@@ -1119,9 +1119,11 @@ export async function discover({
   return withRunLock(home, async () => {
     const summary = newRunSummary({ startedAt: clock().toISOString(), pages: pageCount, headed, profileIds: selected.map((profile) => profile.id), browser: 'agent-browser' });
     const linkedinOwnsBrowser = wantLinkedIn && !linkedinBlockedGate;
-    const runBrowser = linkedinOwnsBrowser || (activeVnSources.length > 0 && browserReady);
-    const browser = runBrowser ? browserFactory({ session: browserSessions(home).linkedin, profileDir: join(home, config.browser.profileDir), headed }) : null;
-    const vnBrowser = browser && linkedinOwnsBrowser ? Object.assign(Object.create(browser), { close() {} }) : browser;
+    const readyVnSources = browserReady ? activeVnSources.map(({ source }) => source) : [];
+    const browserSites = [...(linkedinOwnsBrowser ? ['linkedin'] : []), ...readyVnSources];
+    for (const site of browserSites) siteBrowserProfile(home, site, config, { create: false });
+    const siteProfiles = new Map(browserSites.map((site) => [site, siteBrowserProfile(home, site, config)]));
+    const browser = linkedinOwnsBrowser ? browserFactory({ ...siteProfiles.get('linkedin'), headed }) : null;
     const computeDetailLimits = () =>
       linkedinOwnsBrowser
         ? linkedinDetailToday({ config, applications: readDocument(home, 'applications'), pending: readOptionalDocument(home, 'pending'), now: clock().toISOString(), timeZone })
@@ -1213,7 +1215,27 @@ export async function discover({
     const sources = [
       ...(wantLinkedIn ? [linkedin] : []),
       ...boardSources({ boards, profiles: selected, summary, fetchImpl, sleep }),
-      ...vnSources({ config, selected: wanted, profiles: selected, summary, browser: vnBrowser, browserReady, browserReason, fetchImpl, sleep, now: () => clock().getTime(), random, home, runBase: runBaseOf(summary.startedAt), pages: pageCount, headed }),
+      ...vnSources({
+        config,
+        selected: wanted,
+        activeSources: activeVnSources,
+        profiles: selected,
+        summary,
+        createBrowser: (source) => {
+          const profile = siteProfiles.get(source);
+          return profile ? browserFactory({ ...profile, headed }) : null;
+        },
+        browserReady,
+        browserReason,
+        fetchImpl,
+        sleep,
+        now: () => clock().getTime(),
+        random,
+        home,
+        runBase: runBaseOf(summary.startedAt),
+        pages: pageCount,
+        headed,
+      }),
     ];
     try {
       const runResult = await runDiscovery({ home, summary, sources, blocklist: config.companyBlocklist, clock, profiles: selected, detail: computeDetailLimits });
@@ -1226,6 +1248,13 @@ export async function discover({
         try {
           browser.close();
         } catch {}
+      }
+      for (const entry of sources) {
+        if (typeof entry.cleanup === 'function') {
+          try {
+            entry.cleanup();
+          } catch {}
+        }
       }
     }
   });

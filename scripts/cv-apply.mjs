@@ -4,7 +4,7 @@ import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { isatty } from 'node:tty';
 import { parseArgs } from 'node:util';
-import { FILES, UserError, assertNoApplyLock, browserSessions, initHome, normalizeRunId, readApplyLock, readDocument, readOptionalDocument, resolveHome, updateDocument } from './lib/store.mjs';
+import { FILES, UserError, assertNoApplyLock, initHome, normalizeRunId, readApplyLock, readDocument, readOptionalDocument, resolveHome, siteBrowserProfile, updateDocument } from './lib/store.mjs';
 import { findCanonicalJob } from './lib/sources.mjs';
 import {
   BROWSER_PATHS,
@@ -56,7 +56,7 @@ import {
 } from './lib/inbox.mjs';
 import { classifyLinkedInPage, hasSessionCookie, readLinkedInAccess, resumeLinkedInRest, updateLinkedInAccess } from './lib/linkedin-guard.mjs';
 import { createAgentBrowser, discover, withRunLock } from './lib/discover.mjs';
-import { VN_SOURCE_TERMS, applyFallback, finishCheckWindow, openCheckWindow, planFallback } from './lib/vn-boards.mjs';
+import { VN_SOURCE_TERMS, applyFallback, finishCheckWindow, openCheckWindow, planFallback, requireCheckSource } from './lib/vn-boards.mjs';
 import { checkChromeSession, chromeScript, ingestChromeDetails, ingestChromeRun, planChromeDetails, planChromeRun, validateReadEntry } from './lib/chrome.mjs';
 import { addManualJobFromInput } from './lib/manual.mjs';
 import { forgetDescription, showJob } from './lib/descriptions.mjs';
@@ -1226,15 +1226,25 @@ async function run(argv) {
         return 0;
       }
       if (sub === 'check' && rest.length === 1) {
-        const config = readDocument(home, 'config');
-        const browser = createAgentBrowser({ bin: process.env.CV_APPLY_AGENT_BROWSER || 'agent-browser', session: browserSessions(home).linkedin, profileDir: join(home, config.browser.profileDir), headed: true });
-        if (values.done) {
-          const result = await withRunLock(home, () => finishCheckWindow({ source: rest[0], browser }));
-          print(result);
-          return result.cleared ? 0 : 3;
-        }
-        print(await withRunLock(home, () => openCheckWindow({ source: rest[0], browser })));
-        return 0;
+        const source = rest[0];
+        requireCheckSource(source);
+        const outcome = await withRunLock(home, async () => {
+          const config = readDocument(home, 'config');
+          const { session, profileDir } = siteBrowserProfile(home, source, config);
+          const browser = createAgentBrowser({
+            bin: process.env.CV_APPLY_AGENT_BROWSER || 'agent-browser',
+            session,
+            profileDir,
+            headed: true,
+          });
+          if (values.done) {
+            const result = await finishCheckWindow({ source, browser });
+            return { result, exitCode: result.cleared ? 0 : 3 };
+          }
+          return { result: await openCheckWindow({ source, browser }), exitCode: 0 };
+        });
+        print(outcome.result);
+        return outcome.exitCode;
       }
       throw usage();
     case 'inbox':
