@@ -207,6 +207,14 @@ test('A. evaluateWorkRights handles fail, pass, unknown, regions, CRLF, all-caps
     ['Remote', 'Chỉ tuyển người Nhật'],
     ['Remote', 'We are looking for someone based in Germany only.'],
     ['Remote', 'You live in the EU (must have)'],
+    ['Remote', 'UK residents only.'],
+    ['Remote', 'Must be based in the UK.'],
+    ['Remote', 'Must have the right to work in the UK.'],
+    ['Remote', 'Requires visa sponsorship.'],
+    ['Remote', 'No UK residency required, but must have the right to work in Singapore.'],
+    ['Remote', 'You do not need UK residency but must have the right to work in Singapore.'],
+    ['Remote', 'Must be based in the UK, no US residency required.'],
+    ['Remote', 'Candidates with no UK residency will not be considered.'],
   ];
 
   for (const [location, description] of failRows) {
@@ -289,6 +297,16 @@ test('A. evaluateWorkRights handles fail, pass, unknown, regions, CRLF, all-caps
     ['Remote', 'We are looking for experienced developers based in Singapore.'],
     ['Ho Chi Minh City, Vietnam', 'Company will sponsor Employment Pass for the right candidate.'],
     ['Remote', 'Our team is based in Singapore (Flutter experience is required).'],
+    ['United Kingdom', 'Location: Fully remote - applications welcome worldwide. No UK residency required.'],
+    ['Remote', 'No UK residency required.'],
+    ['Remote', 'UK right to work not required.'],
+    ['Remote', 'No visa needed.'],
+    ['Remote', 'No UK work visa required.'],
+    ['Remote', 'No US residency required.'],
+    ['Remote', 'US right to work not required.'],
+    ['Remote', 'No visa sponsorship needed.'],
+    ['United Kingdom', 'Applications welcome worldwide. No visa sponsorship.'],
+    ['United Kingdom', 'Open to candidates anywhere. No visa sponsorship.'],
   ];
 
   for (const [location, description] of passRows) {
@@ -324,6 +342,14 @@ test('A. evaluateWorkRights handles fail, pass, unknown, regions, CRLF, all-caps
     ['Remote', 'We are open to remote candidates from Indonesia. We cannot sponsor visas.'],
     ['Singapore', 'Company will sponsor Employment Pass for the right candidate.'],
     ['Germany', 'We can sponsor an EU Blue Card.'],
+    ['United Kingdom', 'No visa sponsorship.'],
+    ['United Kingdom', 'Applications are not welcome worldwide. No visa sponsorship.'],
+    ['United Kingdom', 'Not open to candidates anywhere. No visa sponsorship.'],
+    ['United Kingdom', 'Open to candidates anywhere in the UK. No visa sponsorship.'],
+    ['United Kingdom', 'Applications welcome anywhere in Europe. No visa sponsorship.'],
+    ['United Kingdom', 'Applications welcome worldwide. Must be based in the UK.'],
+    ['United Kingdom', 'Open to candidates anywhere. You must have the right to work in the UK.'],
+    ['Remote', 'Applications welcome worldwide. Requires visa sponsorship.'],
   ];
 
   for (const [location, description] of unknownRows) {
@@ -361,6 +387,76 @@ test('A. evaluateWorkRights handles fail, pass, unknown, regions, CRLF, all-caps
   assert.equal(requiresWorkElsewhere('', 'VN'), false);
   assert.equal(requiresWorkElsewhere('Must be based in Singapore.', ''), false);
   assert.ok(findWorkRightStatements('You must have the right to work in the UK.').some((s) => s.kind === 'place' && s.strong && s.countries.includes('GB')));
+
+  const ehgDesc = 'Location: Fully remote - applications welcome worldwide. No UK residency required.';
+  const ehgRes = evaluateWorkRights({
+    job: { title: 'Part-Time Mobile App Developer (Flutter)', location: 'United Kingdom' },
+    description: ehgDesc,
+    allowedCountries: ['VN'],
+  });
+  assert.equal(ehgRes.status, 'pass');
+  assert.equal(findWorkRightStatements(ehgDesc).some((s) => s.kind === 'place'), false);
+  assert.equal(requiresWorkElsewhere(ehgDesc, 'VN'), false);
+
+  const foreignRefused = evaluateWorkRights({
+    job: { title: 'Flutter Developer', location: 'United Kingdom' },
+    description: 'No visa sponsorship.',
+    allowedCountries: ['VN'],
+  });
+  assert.equal(foreignRefused.status, 'unknown');
+  assert.equal(foreignRefused.cause, 'sponsorship-refused');
+
+  const bareNeedsSponsor = evaluateWorkRights({
+    job: { title: 'Flutter Developer', location: 'Remote' },
+    description: 'Requires visa sponsorship.',
+    allowedCountries: ['VN'],
+  });
+  assert.equal(bareNeedsSponsor.status, 'fail');
+  assert.equal(bareNeedsSponsor.cause, 'needs-sponsorship');
+
+  const adjacentWaiverAndReq = evaluateWorkRights({
+    job: { title: 'Flutter Developer', location: 'Remote' },
+    description: 'No UK residency required, but must have the right to work in Singapore.',
+    allowedCountries: ['VN'],
+  });
+  assert.equal(adjacentWaiverAndReq.status, 'fail');
+  assert.equal(adjacentWaiverAndReq.cause, 'place');
+  assert.deepEqual(adjacentWaiverAndReq.countries, ['SG']);
+
+  const ukConflict1 = evaluateWorkRights({
+    job: { title: 'Flutter Developer', location: 'United Kingdom' },
+    description: 'Applications welcome worldwide. Must be based in the UK.',
+    allowedCountries: ['VN'],
+  });
+  assert.equal(ukConflict1.status, 'unknown');
+  assert.equal(ukConflict1.cause, 'conflict');
+  assert.deepEqual(ukConflict1.countries, ['GB']);
+
+  const ukConflict2 = evaluateWorkRights({
+    job: { title: 'Flutter Developer', location: 'United Kingdom' },
+    description: 'Open to candidates anywhere. You must have the right to work in the UK.',
+    allowedCountries: ['VN'],
+  });
+  assert.equal(ukConflict2.status, 'unknown');
+  assert.equal(ukConflict2.cause, 'conflict');
+  assert.deepEqual(ukConflict2.countries, ['GB']);
+
+  assert.equal(
+    evaluateWorkRights({
+      job: { title: 'Flutter Developer', location: 'Remote' },
+      description: 'Does this role require visa sponsorship?',
+      allowedCountries: ['VN'],
+    }).cause,
+    'sponsorship-mentioned',
+  );
+  assert.equal(
+    evaluateWorkRights({
+      job: { title: 'Flutter Developer', location: 'Remote' },
+      description: 'If this role requires visa sponsorship, let us know.',
+      allowedCountries: ['VN'],
+    }).cause,
+    'sponsorship-mentioned',
+  );
 });
 
 test('B. evaluateWorkRightLimit produces exact fail and unknown reasons', () => {
@@ -398,6 +494,14 @@ test('B. evaluateWorkRightLimit produces exact fail and unknown reasons', () => 
     unknownRefused.reason,
     'This job says it does not sponsor visas, and cv-apply cannot tell whether people in Vietnam can apply; check it with the user.',
   );
+
+  const ehgPass = evaluateWorkRightLimit({
+    job: { title: 'Part-Time Mobile App Developer (Flutter)', location: 'United Kingdom' },
+    profile,
+    description: 'Location: Fully remote - applications welcome worldwide. No UK residency required.',
+  });
+  assert.equal(ehgPass.status, 'pass');
+  assert.equal(ehgPass.reason, null);
 });
 
 test('C. setting normalization, evaluateFirmLimits without setting, and CLI round trip', (t) => {
