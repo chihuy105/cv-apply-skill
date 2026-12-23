@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { bindApplicationsAccount, listJobs, selectJobs } from '../scripts/lib/applications.mjs';
-import { abortApply, listPending, prepareApply, removePending } from '../scripts/lib/apply.mjs';
+import { abortApply, listPending, prepareApply, readyApply, removePending } from '../scripts/lib/apply.mjs';
 import { fillApply, reviewApply, sendApply } from '../scripts/lib/apply-run.mjs';
 import { FORM_PROFILE_DIR } from '../scripts/lib/form-browser.mjs';
 import { validateSnapshot } from '../scripts/lib/form-page.mjs';
@@ -16,6 +16,7 @@ import { buildCvDecisionRecord } from '../scripts/lib/cv-match.mjs';
 import { writeJobDescription } from '../scripts/lib/descriptions.mjs';
 import { parseGreenhouseForm } from '../scripts/lib/forms.mjs';
 import { ingestInboxList } from '../scripts/lib/inbox.mjs';
+import { mergeJobs } from '../scripts/lib/jobs.mjs';
 import { saveForm } from '../scripts/lib/questions.mjs';
 import {
   FEEDBACK_FILE,
@@ -797,4 +798,89 @@ test('8. applySuggestion prunes or drops workTypeCountries when removing a workT
   const savedSearch = readDocument(homeDrop, 'profiles').profiles[0].search;
   assert.deepEqual(savedSearch.workTypes, ['remote']);
   assert.equal(Object.hasOwn(savedSearch, 'workTypeCountries'), false);
+});
+
+test('9. Rejected jobs stay skipped across seen-again/repost merges, shortlist, readyApply, and unattended selectJobs', (t) => {
+  const home = setupWorld(t, { withPdf: true });
+  bindApplicationsAccount(home, LIVE_ACCOUNT, { now: NOW });
+
+  const jobA = makeJob('greenhouse:701', {
+    company: 'AlphaCo',
+    title: 'Senior Backend Engineer',
+    workType: 'remote',
+    seniority: 'mid-senior',
+    salary: '3000 USD/month gross',
+  });
+  const jobB = makeJob('greenhouse:702', {
+    company: 'BetaCo',
+    title: 'Senior Backend Engineer',
+    workType: 'remote',
+    seniority: 'mid-senior',
+    salary: '3000 USD/month gross',
+    status: 'potential',
+    selectedProfileId: 'backend',
+  });
+  seedJobs(home, [jobA, jobB]);
+
+  rejectJob(home, jobA.id, { reason: 'location', now: NOW });
+  rejectJob(home, jobB.id, { reason: 'other', now: NOW });
+
+  const later = '2026-12-10T11:00:00.000Z';
+  updateDocument(home, 'jobs', (doc) => {
+    mergeJobs(
+      doc,
+      [
+        {
+          profileId: 'backend',
+          card: {
+            id: '701',
+            source: 'greenhouse',
+            board: 'acme701',
+            url: jobA.url,
+            title: jobA.title,
+            company: jobA.company,
+            location: jobA.location,
+            workType: 'remote',
+            postedAt: jobA.postedAt,
+            easyApply: null,
+          },
+        },
+        {
+          profileId: 'backend',
+          card: {
+            id: '703',
+            source: 'greenhouse',
+            board: 'acme703',
+            url: 'https://job-boards.greenhouse.io/acme703/jobs/703',
+            title: jobA.title,
+            company: jobA.company,
+            location: jobA.location,
+            workType: 'remote',
+            postedAt: later,
+            easyApply: null,
+          },
+        },
+      ],
+      { now: later },
+    );
+  });
+
+  const jobsAfterMerge = readDocument(home, 'jobs').jobs;
+  assert.equal(Object.hasOwn(jobsAfterMerge, 'greenhouse:703'), false);
+  assert.equal(jobsAfterMerge[jobA.id].alternates.some((alt) => alt.id === 'greenhouse:703'), true);
+  assert.equal(jobsAfterMerge[jobA.id].status, 'skipped');
+  assert.equal(jobsAfterMerge[jobB.id].status, 'skipped');
+
+  const shortlist = shortlistAutopilot(home, { max: 10, now: later, timeZone: TZ });
+  assert.deepEqual(shortlist.selected, []);
+
+  const ready = readyApply(home, { now: later, timeZone: TZ });
+  assert.equal(ready.jobs.some((j) => j.jobId === jobA.id || j.jobId === jobB.id), false);
+
+  assert.throws(
+    () => selectJobs(home, [jobA.id], 'backend', { unattended: true, now: later }),
+    (err) => err instanceof UserError && /job reject/.test(err.message),
+  );
+
+  assert.deepEqual(readDocument(home, 'config').companyBlocklist, []);
 });

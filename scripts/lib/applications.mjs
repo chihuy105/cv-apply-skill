@@ -6,7 +6,7 @@ import { createDuplicateIndex, duplicateKey, normalizeText } from './dedupe.mjs'
 import { readDescriptionText } from './descriptions.mjs';
 import { evaluateFirmLimits, hasSearchRules, jobRuleIssue, searchRuleIssue } from './firm-limits.mjs';
 import { jobKey, normalizeTitle } from './jobs.mjs';
-import { hasLocalPrefix, normalizeCompanyName } from './settings.mjs';
+import { applicantOf, hasLocalPrefix, normalizeCompanyName } from './settings.mjs';
 import { collectAppliedKeys, detectManualSite, findCanonicalJob, hashId, identifyJobUrl, jobIdentityKeys, jobSiteOf, publicRoute, selectFormRoute } from './sources.mjs';
 import {
   assertNoOpenBrowserApply,
@@ -383,6 +383,9 @@ export function selectJobsInDocs(home, { profilesDoc, jobsDoc }, jobIds, profile
     if (job.status === 'closed') {
       throw new UserError(`Job "${job.id}" is closed and cannot be selected.`);
     }
+    if (unattended === true && job.status === 'skipped') {
+      throw new UserError(`Job "${job.id}" was skipped with job reject, so cv-apply never shortlists it on its own.`);
+    }
     if (enforceRules === true && unattended !== true) {
       const description = home ? readDescriptionText(home, job) : null;
       const ruleIssue = searchRuleIssue(job, profile, { description });
@@ -425,10 +428,12 @@ export function selectJobsInDocs(home, { profilesDoc, jobsDoc }, jobIds, profile
           if (cvRecomputed) writeDocument(home, 'jobs', jobsDoc);
           throw new UserError(autoIssue);
         }
+        const applicantLocation = home ? applicantOf(readOptionalDocument(home, 'config'))?.location ?? null : null;
         const firmLimits = evaluateFirmLimits({
           job,
           profile,
           description: home ? readDescriptionText(home, job) : null,
+          applicantLocation,
           now,
         });
         if (firmLimits.hasFailure || firmLimits.hasUnknown) {
