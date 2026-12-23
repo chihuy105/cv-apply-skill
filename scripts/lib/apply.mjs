@@ -20,6 +20,7 @@ import { SOURCES, collectAppliedKeys, findCanonicalJob, greenhouseRegionOfUrl, i
 import { assertNoOpenBrowserApply, isApplicationSynced, parseLiveAccount, pruneHandoff, readAppsSync, readEntryOwner } from './browser-apply.mjs';
 import { readStandingInboxApproval, readVerifiedInboxApproval, sendStopError } from './inbox.mjs';
 import { jobCopySettings, jobCopyState } from './job-copy.mjs';
+import { allocateByPriority, countPriorityUsedToday, matchPriorityCategory, readPriorities } from './priorities.mjs';
 import { SCHEMA_VERSION, UserError, assertNoApplyLock, normalizeRunId, readApplyLock, readDocument, readOptionalDocument, releaseApplyLock, withLock, writeDocument } from './store.mjs';
 
 export const SUBMISSIONS_DIR = 'submissions';
@@ -1279,6 +1280,7 @@ export function prepareApply(home, jobId, { allowSameCompany = false, unattended
 }
 
 export function readyApply(home, { now = new Date().toISOString(), timeZone = systemTimeZone() } = {}) {
+  const priorities = readPriorities(home);
   const config = readDocument(home, 'config');
   const profilesDoc = readDocument(home, 'profiles');
   const jobsDoc = readDocument(home, 'jobs');
@@ -1286,20 +1288,68 @@ export function readyApply(home, { now = new Date().toISOString(), timeZone = sy
   const pendingDoc = readOptionalDocument(home, 'pending');
   const mode = applySettings(config).unattended ? 'auto' : 'assisted';
   const jobs = Object.values(jobsDoc.jobs ?? {}).filter((job) => job && job.status === 'potential' && job.selectedProfileId);
-  const report = jobs.map((job) => {
+  const evaluated = jobs.map((job) => {
     const evaluation = evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pendingDoc, job, mode, now, timeZone, ignorePacing: true });
     return {
-      jobId: job.id,
-      source: evaluation.route.source,
-      route: publicRoute(evaluation.route),
-      title: job.title ?? null,
-      company: job.company ?? null,
-      workType: job.workType ?? null,
-      ready: evaluation.ready,
-      blockers: evaluation.gates.filter((gate) => !gate.ok).map((gate) => ({ gate: gate.gate, reason: gate.reason })),
-      questions: (Array.isArray(evaluation.missing) ? evaluation.missing : []).map((item) => ({ label: item.label ?? item.fieldKey ?? null, required: item.required === true, fieldKey: item.fieldKey ?? null })),
+      job,
+      row: {
+        jobId: job.id,
+        source: evaluation.route.source,
+        route: publicRoute(evaluation.route),
+        title: job.title ?? null,
+        company: job.company ?? null,
+        workType: job.workType ?? null,
+        ready: evaluation.ready,
+        blockers: evaluation.gates.filter((gate) => !gate.ok).map((gate) => ({ gate: gate.gate, reason: gate.reason })),
+        questions: (Array.isArray(evaluation.missing) ? evaluation.missing : []).map((item) => ({ label: item.label ?? item.fieldKey ?? null, required: item.required === true, fieldKey: item.fieldKey ?? null })),
+      },
     };
   });
+  let report = evaluated.map((entry) => entry.row);
+  if (priorities) {
+    const usedCounts = countPriorityUsedToday({
+      priorities,
+      applicationsDoc: appsDoc,
+      pendingDoc,
+      jobsDoc,
+      now,
+      timeZone,
+    });
+    const readyEntries = evaluated.filter((entry) => entry.row.ready);
+    const notReadyEntries = evaluated.filter((entry) => !entry.row.ready);
+    const alloc = allocateByPriority(readyEntries, {
+      priorities,
+      usedCounts,
+      getJob: (entry) => entry.job,
+      getSite: (entry) => entry.row.source,
+    });
+    const tryRows = [];
+    const skippedReadyRows = [];
+    for (const item of alloc.allocations) {
+      item.item.row.priority = {
+        category: item.category ? item.category.id : null,
+        try: item.allocated,
+        status: item.status,
+        reason: item.reason,
+      };
+      if (item.allocated) tryRows.push(item.item.row);
+      else skippedReadyRows.push(item.item.row);
+    }
+    const orderedNotReady = notReadyEntries
+      .map((entry, index) => {
+        const match = matchPriorityCategory(priorities, entry.job, { site: entry.row.source });
+        entry.row.priority = {
+          category: match ? match.category.id : null,
+          try: false,
+          status: 'not-ready',
+          reason: null,
+        };
+        return { row: entry.row, matchIndex: match ? match.index : Infinity, index };
+      })
+      .sort((a, b) => (a.matchIndex - b.matchIndex) || (a.index - b.index))
+      .map((entry) => entry.row);
+    report = [...tryRows, ...skippedReadyRows, ...orderedNotReady];
+  }
   const appsSync = readAppsSync(appsDoc);
   const unsyncedEntries = (Array.isArray(appsDoc.applications) ? appsDoc.applications : [])
     .filter((item) => item && typeof item.jobId === 'string' && !(typeof item.remoteId === 'string' && item.remoteId.trim()));
@@ -1322,6 +1372,7 @@ export function readyApply(home, { now = new Date().toISOString(), timeZone = sy
   for (const entry of report) for (const blocker of entry.blockers) byGate[blocker.gate] = (byGate[blocker.gate] ?? 0) + 1;
   return {
     mode,
+    ...(priorities ? { priorities: { enabled: true, fallback: priorities.fallback } } : {}),
     shortlisted: report.length,
     ready: report.filter((entry) => entry.ready).length,
     blockedByGate: byGate,

@@ -16,6 +16,7 @@ import {
 import { buildSearchUrls } from './search-url.mjs';
 import { buildCard, cleanText } from './jobs.mjs';
 import { linkedinDetailToday, listBoards } from './settings.mjs';
+import { countPriorityUsedToday, orderLinkedInProfiles, readPriorities } from './priorities.mjs';
 import { normalizeLimits, systemTimeZone } from './apply-limits.mjs';
 import { boardSources } from './ats.mjs';
 import {
@@ -298,11 +299,12 @@ export function chromeScript() {
   return { sessionUrl: FEED_URL, readScript: CHROME_READ_SCRIPT };
 }
 
-function buildPlan(home, profileIds, pages) {
+function buildPlan(home, profileIds, pages, priorities = readPriorities(home)) {
   const pageCount = parsePages(pages);
   const selected = selectProfiles(readDocument(home, 'profiles').profiles, profileIds);
+  const linkedinProfiles = orderLinkedInProfiles(selected, priorities);
   const targets = [];
-  for (const profile of selected) {
+  for (const profile of linkedinProfiles) {
     for (const target of buildSearchUrls(profile, { pages: pageCount })) {
       targets.push({ n: targets.length, profileId: profile.id, profileName: profile.name, location: target.location, locationMode: profile.search.locationMode ?? 'all', page: target.page, url: target.url });
     }
@@ -310,6 +312,7 @@ function buildPlan(home, profileIds, pages) {
   const planId = readChecksum(JSON.stringify(targets.map((target) => [target.profileId, target.location, target.locationMode, target.page, target.url])));
   return {
     selected,
+    priorities,
     plan: { browser: 'chrome', planId, pages: pageCount, profileIds: selected.map((profile) => profile.id), sessionUrl: FEED_URL, targets, readScript: CHROME_READ_SCRIPT },
   };
 }
@@ -415,7 +418,7 @@ function readTargets({ summary, found, selected, targets, reads, blocklist = [],
 }
 
 export async function ingestChromeRun({ home, profileIds = [], pages = 1, input, clock = () => new Date(), timeZone = systemTimeZone(), fetchImpl = globalThis.fetch, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) }) {
-  const { selected, plan } = buildPlan(home, profileIds, pages);
+  const { selected, priorities, plan } = buildPlan(home, profileIds, pages);
   const config = readDocument(home, 'config');
   if (!isObject(input)) throw new UserError('The ingest input must be one JSON object with planId, session and pages.');
   if (input.planId !== plan.planId) {
@@ -470,7 +473,7 @@ export async function ingestChromeRun({ home, profileIds = [], pages = 1, input,
       },
     };
     const sources = [linkedin, ...boardSources({ boards: listBoards(config), profiles: selected, summary, fetchImpl, sleep })];
-    return runDiscovery({ home, summary, sources, blocklist: config.companyBlocklist, clock, profiles: selected, detail: computeDetailLimits });
+    return runDiscovery({ home, summary, sources, blocklist: config.companyBlocklist, clock, timeZone, profiles: selected, priorities, detail: computeDetailLimits });
   });
 }
 
@@ -531,12 +534,15 @@ function detailRunInputs(run, liveJobs) {
 }
 
 function buildDetailPlan(home, runId, { clock = () => new Date(), timeZone = systemTimeZone() } = {}) {
+  const priorities = readPriorities(home);
   const run = loadChromeRun(home, runId);
   const nowIso = clock().toISOString();
-  const gate = checkLinkedInAccessGate(normalizeLimits(readOptionalDocument(home, 'pending').limits), { now: nowIso, timeZone, kind: 'detail' });
+  const pendingDoc = readOptionalDocument(home, 'pending');
+  const gate = checkLinkedInAccessGate(normalizeLimits(pendingDoc.limits), { now: nowIso, timeZone, kind: 'detail' });
   if (gate.code === 'rest') throw new UserError(gate.reason);
   const config = readDocument(home, 'config');
-  const today = linkedinDetailToday({ config, applications: readDocument(home, 'applications'), pending: readOptionalDocument(home, 'pending'), now: nowIso, timeZone });
+  const applicationsDoc = readDocument(home, 'applications');
+  const today = linkedinDetailToday({ config, applications: applicationsDoc, pending: pendingDoc, now: nowIso, timeZone });
   const linkedin = Array.isArray(run.sources) ? run.sources.find((entry) => isObject(entry) && entry.source === 'linkedin') : undefined;
   const linkedinOk = Boolean(linkedin) && linkedin.status === 'ok';
   const searchStatus = linkedinOk ? 'ok' : (linkedin?.status ?? 'error');
@@ -545,6 +551,9 @@ function buildDetailPlan(home, runId, { clock = () => new Date(), timeZone = sys
   const profiles = readDocument(home, 'profiles').profiles.filter((profile) => profileIds.includes(profile.id));
   const liveJobs = readDocument(home, 'jobs').jobs;
   const inputs = detailRunInputs(run, liveJobs);
+  const usedCounts = priorities
+    ? countPriorityUsedToday({ priorities, applicationsDoc, pendingDoc, jobsDoc: { jobs: liveJobs }, now: nowIso, timeZone })
+    : null;
   const classify = (limit) =>
     classifyLinkedInDetailRun({
       sightings: inputs.sightings,
@@ -559,6 +568,8 @@ function buildDetailPlan(home, runId, { clock = () => new Date(), timeZone = sys
       searchReason,
       runStartedAt: run.startedAt,
       checkLastSeen: inputs.checkLastSeen,
+      priorities,
+      usedCounts,
     });
   const rankedClass = classify(today.perRun);
   const planClass = today.limit === today.perRun ? rankedClass : classify(today.limit);
