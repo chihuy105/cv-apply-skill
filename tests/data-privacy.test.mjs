@@ -403,7 +403,7 @@ test('Pillar 2: sanitizeOutboundUrl and scrubSecretsFromText strip secrets while
     now: NOW,
   });
   assert.equal(plan.calls.length, 1);
-  assert.equal(plan.calls[0].args.jobUrl, 'https://itviec.com/it-jobs/senior-backend-4012345?ref=123');
+  assert.equal(plan.calls[0].args.jobUrl, 'https://itviec.com/it-jobs/senior-backend-4012345');
   assert.equal(plan.calls[0].args.fitSummary.includes('fitSecret999999'), false);
 
   const pushedRemoteJob = {

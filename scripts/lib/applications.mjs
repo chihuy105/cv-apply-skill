@@ -21,7 +21,9 @@ import {
 import { readApprovedInboxEntry, readStandingInboxApproval } from './inbox.mjs';
 import { jobCopyOf, jobCopyState } from './job-copy.mjs';
 import { computeTopSuggestion, evaluateJobFeedback, loadEffectiveFeedback } from './rejection-learning.mjs';
+import { allocateByPriority, countPriorityUsedToday, readPriorities } from './priorities.mjs';
 import { UserError, assertNoApplyLock, readDocument, readOptionalDocument, updateDocument, withLock, writeDocument } from './store.mjs';
+import { safeJobId, safeJobUrl } from './safe-report.mjs';
 
 export const APPLICATION_STATUSES = ['applied', 'interviewing', 'offer', 'rejected', 'withdrawn'];
 export const JOB_STATUSES = ['new', 'potential', 'eligible', 'applied', 'skipped', 'closed'];
@@ -164,12 +166,15 @@ function readProfilesSafe(home) {
 }
 
 export function buildMcpPayload(entry, job = null) {
-  if (!entry || typeof entry.jobId !== 'string' || !entry.jobId.trim()) {
+  const jobId = safeJobId(entry?.jobId);
+  if (!jobId) {
     throw new UserError('Application has no valid canonical jobId.');
   }
   const title = entry.title ?? job?.title ?? null;
   const company = entry.company ?? job?.company ?? null;
-  const url = sanitizeOutboundUrl(entry.url ?? job?.url ?? null);
+  const rawUrl = entry.url ?? job?.url ?? null;
+  const safeUrl = rawUrl ? safeJobUrl(rawUrl, { allowManual: true }) : null;
+  const url = safeUrl ? sanitizeOutboundUrl(safeUrl) : null;
   const source = entry.source ?? job?.source ?? entry.ats ?? 'other';
   const location = entry.location ?? job?.location ?? null;
   const appliedDate = entry.appliedDate ?? (typeof entry.submittedAt === 'string' ? entry.submittedAt.slice(0, 10) : null);
@@ -180,9 +185,9 @@ export function buildMcpPayload(entry, job = null) {
     appliedDate,
     status: normalizeStatus(entry.status),
     notes: typeof entry.notes === 'string' ? scrubSecretsFromText(entry.notes) : '',
-    externalJobKey: entry.jobId,
+    externalJobKey: jobId,
   };
-  if (url) payload.jobUrl = url;
+  if (url !== null) payload.jobUrl = url;
   if (location) payload.location = location;
   const workType = entry.workType ?? job?.workType ?? null;
   if (MCP_WORK_TYPES.has(workType)) payload.workType = workType;
@@ -242,7 +247,8 @@ function companyMatches(company, query) {
   return normalizeText(company).includes(normalizedQuery);
 }
 
-export function listJobs(home, { statuses = [], company = null, limit = null, ranked = false } = {}) {
+export function listJobs(home, { statuses = [], company = null, limit = null, ranked = false, now = new Date().toISOString(), timeZone = systemTimeZone() } = {}) {
+  const priorities = ranked === true ? readPriorities(home) : null;
   const statusSet = parseStatusFilters(statuses, JOB_STATUSES, 'status');
   const companyQuery = cleanLine(company, 'company', MAX_COMPANY, false);
   const parsedLimit = parseLimit(limit);
@@ -272,17 +278,34 @@ export function listJobs(home, { statuses = [], company = null, limit = null, ra
     if (firstCmp !== 0) return firstCmp;
     return String(a.id ?? '').localeCompare(String(b.id ?? ''));
   };
+  let orderedJobs = jobs;
   if (ranked === true) {
     jobs.sort((a, b) => {
       const penCmp = feedbackFor(a).learnedPenalty - feedbackFor(b).learnedPenalty;
       if (penCmp !== 0) return penCmp;
       return baseCompare(a, b);
     });
+    if (priorities) {
+      const usedCounts = countPriorityUsedToday({
+        priorities,
+        applicationsDoc: readOptionalDocument(home, 'applications'),
+        pendingDoc: readOptionalDocument(home, 'pending'),
+        jobsDoc: doc,
+        now,
+        timeZone,
+      });
+      orderedJobs = allocateByPriority(jobs, {
+        priorities,
+        usedCounts,
+        getJob: (job) => job,
+        getSite: (job) => selectFormRoute(job)?.source ?? job.source ?? null,
+      }).ordered;
+    }
   } else {
     jobs.sort(baseCompare);
   }
-  const total = jobs.length;
-  const selected = parsedLimit === null ? jobs : jobs.slice(0, parsedLimit);
+  const total = orderedJobs.length;
+  const selected = parsedLimit === null ? orderedJobs : orderedJobs.slice(0, parsedLimit);
   const profilesDoc = readOptionalDocument(home, 'profiles') ?? { profiles: [] };
   const profiles = Array.isArray(profilesDoc.profiles) ? profilesDoc.profiles : [];
   const rulesActive = profiles.some(hasSearchRules);

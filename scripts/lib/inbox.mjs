@@ -35,7 +35,6 @@ import {
   classifyInboxRoute,
   collectAppliedKeys,
   findCanonicalJob,
-  isSafeHttpUrl,
   jobIdentityKeys,
   normalizeInboxJobKey,
   parseJobId,
@@ -46,6 +45,7 @@ import {
   verifiedJobIds,
 } from './sources.mjs';
 import { SCHEMA_VERSION, UserError, readDocument, readOptionalDocument, updateDocument, withLock, writeDocument } from './store.mjs';
+import { safeJobId, safeJobUrl } from './safe-report.mjs';
 
 export const INBOX_FILE = 'inbox.json';
 export const INBOX_STATES = ['found', 'prepared', 'approved', 'sending', 'applied', 'rejected'];
@@ -858,31 +858,37 @@ export function planInboxPush(home, { account, jobIds = [], prepare = false, now
   const skippedJobs = [];
 
   for (const job of targets) {
+    const jobId = safeJobId(job?.id);
+    if (!jobId) {
+      skippedJobs.push({ jobId: null, reason: 'invalid-job-id' });
+      continue;
+    }
     if (job.status === 'applied' || jobIdentityKeys(job).some((key) => appliedKeys.has(key))) {
-      skippedJobs.push({ jobId: job.id, reason: 'already-applied' });
+      skippedJobs.push({ jobId, reason: 'already-applied' });
       continue;
     }
     if (job.status === 'closed' || job.status === 'skipped') {
-      skippedJobs.push({ jobId: job.id, reason: `job-${job.status}` });
+      skippedJobs.push({ jobId, reason: `job-${job.status}` });
       continue;
     }
-    const existing = getInboxEntry(inboxDoc, accountEmail, job.id);
+    const existing = getInboxEntry(inboxDoc, accountEmail, jobId);
     if (existing && ['rejected', 'sending', 'applied'].includes(existing.inboxState)) {
-      skippedJobs.push({ jobId: job.id, reason: `inbox-${existing.inboxState}`, inboxState: existing.inboxState });
+      skippedJobs.push({ jobId, reason: `inbox-${existing.inboxState}`, inboxState: existing.inboxState });
       continue;
     }
 
     const jobTitle = clampSingleLine(job.title, INBOX_LIMITS.title);
     const company = clampSingleLine(job.company, INBOX_LIMITS.company);
     if (!jobTitle || !company) {
-      skippedJobs.push({ jobId: job.id, reason: 'missing-title-or-company' });
+      skippedJobs.push({ jobId, reason: 'missing-title-or-company' });
       continue;
     }
 
     const resolvedCv = resolveCvDecision(home, profilesDoc, job, { now });
     const decision = resolvedCv.decision ?? job.cvDecision ?? null;
     const routeClass = classifyJobRoute(home, job, config);
-    const jobUrl = routeClass.jobUrl && isSafeHttpUrl(routeClass.jobUrl) ? sanitizeOutboundUrl(routeClass.jobUrl) : null;
+    const rawSafeJobUrl = routeClass.jobUrl ? safeJobUrl(routeClass.jobUrl, { allowManual: true }) : null;
+    const jobUrl = rawSafeJobUrl ? sanitizeOutboundUrl(rawSafeJobUrl) : null;
     const location = clampSingleLine(job.location, INBOX_LIMITS.location);
     const salaryText = clampSingleLine(job.salaryText ?? job.salary, INBOX_LIMITS.salary);
     const workType = VALID_WORK_TYPES.has(job.workType) ? job.workType : null;
@@ -897,7 +903,7 @@ export function planInboxPush(home, { account, jobIds = [], prepare = false, now
       ? searchRuleIssue(job, profile, { description: fullDescription })
       : jobRuleIssue(job, profiles, { description: fullDescription });
     if (ruleIssue) {
-      skippedJobs.push({ jobId: job.id, reason: 'outside-search-rules', detail: ruleIssue });
+      skippedJobs.push({ jobId, reason: 'outside-search-rules', detail: ruleIssue });
       continue;
     }
     const answersBundle = collectJobInboxAnswers(home, job, routeClass.route, { accountEmail });
@@ -938,7 +944,7 @@ export function planInboxPush(home, { account, jobIds = [], prepare = false, now
       && (existing?.inboxState === 'prepared' || existing?.inboxState === 'approved')
     ) {
       skippedJobs.push({
-        jobId: job.id,
+        jobId,
         reason: 'needs-job-copy',
         inboxState: existing.inboxState,
         prepareBlockers,
@@ -967,7 +973,7 @@ export function planInboxPush(home, { account, jobIds = [], prepare = false, now
       : null;
 
     const materialHash = computeInboxMaterialHash({
-      externalJobKey: job.id,
+      externalJobKey: jobId,
       jobTitle,
       company,
       jobUrl,
@@ -1005,7 +1011,7 @@ export function planInboxPush(home, { account, jobIds = [], prepare = false, now
     );
     if (unchanged) {
       skippedJobs.push({
-        jobId: job.id,
+        jobId,
         reason: 'unchanged',
         inboxState: existing.inboxState,
         ...(prepare === true && localCvCannotPrepare ? { localCvCannotPrepare: true } : {}),
@@ -1023,7 +1029,7 @@ export function planInboxPush(home, { account, jobIds = [], prepare = false, now
     const fitSummary = rawFitSummary ? scrubSecretsFromText(rawFitSummary) : rawFitSummary;
 
     const args = {
-      externalJobKey: job.id,
+      externalJobKey: jobId,
       jobTitle,
       company,
       ...(jobUrl ? { jobUrl } : {}),
@@ -1039,7 +1045,7 @@ export function planInboxPush(home, { account, jobIds = [], prepare = false, now
     };
 
     calls.push({
-      jobId: job.id,
+      jobId,
       tool: 'save_inbox_job',
       targetState,
       routeKind: routeClass.kind,
@@ -1410,7 +1416,8 @@ export function verifyInboxApproval(home, jobId, { listCvs, detail, now = new Da
     }
 
     const routeClass = job ? classifyJobRoute(home, job, config) : { kind: 'handoff', route: null, canRemoteSend: false, jobUrl: null };
-    const localJobUrl = routeClass.jobUrl && isSafeHttpUrl(routeClass.jobUrl) ? sanitizeOutboundUrl(routeClass.jobUrl) : null;
+    const rawSafeJobUrl = routeClass.jobUrl ? safeJobUrl(routeClass.jobUrl, { allowManual: true }) : null;
+    const localJobUrl = rawSafeJobUrl ? sanitizeOutboundUrl(rawSafeJobUrl) : null;
     const localTitle = job ? clampSingleLine(job.title, INBOX_LIMITS.title) : null;
     const localCompany = job ? clampSingleLine(job.company, INBOX_LIMITS.company) : null;
     const localDescription = job ? clampDescriptionForInbox(readDescriptionText(home, job)) : null;

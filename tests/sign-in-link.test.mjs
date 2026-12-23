@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { clipboardCommands, openSignInLink, openerFor, parseSignInLink } from '../scripts/lib/sign-in-link.mjs';
+import { clipboardCommands, openExternalUrl, openSignInLink, openerFor, parseSignInLink } from '../scripts/lib/sign-in-link.mjs';
 import { UserError, initHome } from '../scripts/lib/store.mjs';
 import { writeRecorder } from './helpers/opener.mjs';
 
@@ -105,7 +105,8 @@ test('openSignInLink opens the link detached and leaves the clipboard alone', as
     const child = fakeSpawn(0);
     const clip = fakeRunSync();
     const result = await openSignInLink(LINK, { platform, env, spawn: child.spawn, runSync: clip.runSync });
-    assert.deepEqual(result, { opened: true, copied: false, url: LINK }, platform);
+    assert.deepEqual(result, { opened: true, copied: false }, platform);
+    assert.equal('url' in result, false, platform);
     assert.equal(child.calls.length, 1);
     assert.equal(child.calls[0].command, command);
     assert.deepEqual(child.calls[0].args, args);
@@ -119,43 +120,54 @@ test('openSignInLink counts an opener still running after the grace time as open
   const child = fakeSpawn('hang');
   const clip = fakeRunSync();
   const result = await openSignInLink(LINK, { platform: 'linux', env: { DISPLAY: ':0' }, spawn: child.spawn, runSync: clip.runSync, graceMs: 20 });
-  assert.equal(result.opened, true);
+  assert.deepEqual(result, { opened: true, copied: false });
+  assert.equal('url' in result, false);
   assert.equal(clip.calls.length, 0);
 });
 
-test('openSignInLink copies the link to the clipboard when the browser does not open', async () => {
+test('openSignInLink never copies the sign-in link to the clipboard when the browser does not open', async () => {
   const failed = fakeSpawn(1);
   const clip = fakeRunSync([{ status: 0 }]);
   const result = await openSignInLink(LINK, { platform: 'darwin', env: {}, spawn: failed.spawn, runSync: clip.runSync });
   assert.equal(result.opened, false);
-  assert.equal(result.copied, true);
-  assert.equal(result.url, LINK);
+  assert.equal(result.copied, false);
+  assert.equal('url' in result, false);
   assert.equal(typeof result.reason, 'string');
-  assert.equal(clip.calls[0].command, 'pbcopy');
-  assert.equal(clip.calls[0].options.input, LINK);
-  assert.deepEqual(clip.calls[0].options.stdio, ['pipe', 'ignore', 'ignore']);
+  assert.equal(clip.calls.length, 0);
 
   const missing = fakeSpawn('error');
   const winClip = fakeRunSync([{ status: 0 }]);
   const winResult = await openSignInLink(LINK, { platform: 'win32', env: {}, spawn: missing.spawn, runSync: winClip.runSync });
   assert.equal(winResult.opened, false);
-  assert.equal(winClip.calls[0].command, 'clip');
+  assert.equal(winResult.copied, false);
+  assert.equal('url' in winResult, false);
+  assert.equal(winClip.calls.length, 0);
 
   const thrown = fakeSpawn('throw');
-  const thrownClip = fakeRunSync([{ status: 1 }]);
+  const thrownClip = fakeRunSync([{ status: 0 }]);
   const thrownResult = await openSignInLink(LINK, { platform: 'darwin', env: {}, spawn: thrown.spawn, runSync: thrownClip.runSync });
   assert.deepEqual([thrownResult.opened, thrownResult.copied], [false, false]);
+  assert.equal('url' in thrownResult, false);
+  assert.equal(thrownClip.calls.length, 0);
 });
 
-test('openSignInLink tries the next Linux clipboard tool only when one is missing', async () => {
-  const failed = fakeSpawn(4);
-  const clip = fakeRunSync([ENOENT, { status: 0 }]);
-  const result = await openSignInLink(LINK, { platform: 'linux', env: { WAYLAND_DISPLAY: 'wayland-0', DISPLAY: ':0' }, spawn: failed.spawn, runSync: clip.runSync });
-  assert.equal(result.copied, true);
-  assert.deepEqual(clip.calls.map((call) => [call.command, ...call.args]), [['wl-copy'], ['xclip', '-selection', 'clipboard']]);
+test('openExternalUrl keeps clipboard fallback on Linux and macOS opener failure', async () => {
+  const jobUrl = 'https://www.linkedin.com/jobs/view/4012345678/';
+  const macClip = fakeRunSync([{ status: 0 }]);
+  const macResult = await openExternalUrl(jobUrl, { platform: 'darwin', env: {}, spawn: fakeSpawn(1).spawn, runSync: macClip.runSync });
+  assert.deepEqual(macResult, { opened: false, copied: true, url: jobUrl, reason: 'The browser could not be opened.' });
+  assert.equal(macClip.calls[0].command, 'pbcopy');
+  assert.equal(macClip.calls[0].options.input, jobUrl);
+  assert.deepEqual(macClip.calls[0].options.stdio, ['pipe', 'ignore', 'ignore']);
+
+  const linuxClip = fakeRunSync([ENOENT, { status: 0 }]);
+  const linuxResult = await openExternalUrl(jobUrl, { platform: 'linux', env: { WAYLAND_DISPLAY: 'wayland-0', DISPLAY: ':0' }, spawn: fakeSpawn(4).spawn, runSync: linuxClip.runSync });
+  assert.equal(linuxResult.copied, true);
+  assert.equal(linuxResult.url, jobUrl);
+  assert.deepEqual(linuxClip.calls.map((call) => [call.command, ...call.args]), [['wl-copy'], ['xclip', '-selection', 'clipboard']]);
 
   const broken = fakeRunSync([{ status: 1 }, { status: 0 }]);
-  const brokenResult = await openSignInLink(LINK, { platform: 'linux', env: { WAYLAND_DISPLAY: 'wayland-0', DISPLAY: ':0' }, spawn: fakeSpawn(4).spawn, runSync: broken.runSync });
+  const brokenResult = await openExternalUrl(jobUrl, { platform: 'linux', env: { WAYLAND_DISPLAY: 'wayland-0', DISPLAY: ':0' }, spawn: fakeSpawn(4).spawn, runSync: broken.runSync });
   assert.equal(brokenResult.copied, false);
   assert.equal(broken.calls.length, 1);
 });
@@ -166,6 +178,7 @@ test('openSignInLink neither opens nor copies over SSH or without a display', as
     const clip = fakeRunSync();
     const result = await openSignInLink(LINK, { platform, env, spawn: child.spawn, runSync: clip.runSync });
     assert.deepEqual([result.opened, result.copied], [false, false], platform);
+    assert.equal('url' in result, false, platform);
     assert.equal(typeof result.reason, 'string');
     assert.equal(child.calls.length, 0);
     assert.equal(clip.calls.length, 0);
@@ -193,7 +206,11 @@ test('connector open opens the link through the opener and exits 0', posixOnly, 
   const opener = writeRecorder(dir, 'opened');
   const result = runCli(dir, ['connector', 'open'], `${LINK}\n`, { CV_APPLY_LINK_OPENER: opener.path });
   assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(JSON.parse(result.stdout), { opened: true, copied: false, url: LINK });
+  const output = JSON.parse(result.stdout);
+  assert.deepEqual(output, { opened: true, copied: false });
+  assert.equal('url' in output, false);
+  assert.equal(result.stdout.includes('api.cvbuilderkit.com'), false);
+  assert.equal(result.stdout.includes('state=s1'), false);
   assert.equal(await opener.recorded(), LINK);
 });
 
@@ -204,7 +221,10 @@ test('connector open reports an opener that cannot start and still exits 0', pos
   const output = JSON.parse(result.stdout);
   assert.equal(output.opened, false);
   assert.equal(output.copied, false);
-  assert.equal(output.url, LINK);
+  assert.equal(typeof output.reason, 'string');
+  assert.equal('url' in output, false);
+  assert.equal(result.stdout.includes('api.cvbuilderkit.com'), false);
+  assert.equal(result.stdout.includes('state=s1'), false);
 });
 
 test('connector open refuses another link without running the opener', posixOnly, (t) => {
