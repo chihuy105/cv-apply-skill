@@ -1,7 +1,7 @@
 import { chmodSync, existsSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { BrowserError, createAgentBrowserCall, readString } from './discover.mjs';
-import { checkedPdfBytes, stagePdf } from './form-browser.mjs';
+import { checkedPdfBytes, fillScript, scrubBrowserText, selectScript, stagePdf } from './form-browser.mjs';
 import { FormStop, NUMBER_FILL_REFUSAL } from './form-page.mjs';
 import { LINKEDIN_HOST, LINKEDIN_READ_SCRIPT, SUBMIT_TEXT, UPLOAD_HOOK_SCRIPT, UPLOAD_SELECTOR, linkedinGuardScript, linkedinGuardVerdict, parseLinkedInRead, refSelector } from './linkedin-apply.mjs';
 import { REVIEW_REGIONS, captureReviewShots, captureStopShot, reviewScrollScript } from './review-shots.mjs';
@@ -50,8 +50,34 @@ export function createLinkedInBrowser({ bin = 'agent-browser', home, page, pdf =
     throw new FormStop('sign-in', "cv-apply's LinkedIn browser profile is not set up; do setup step 5 first.");
   }
   const uploadDir = join(home, LINKEDIN_UPLOAD_DIR);
-  const { call, limits } = createAgentBrowserCall({ bin, session, profileDir, headed: true, timeouts, ...(spawn ? { spawn } : {}) });
+  const { call: rawCall, limits } = createAgentBrowserCall({ bin, session, profileDir, headed: true, timeouts, ...(spawn ? { spawn } : {}) });
   let clicked = false;
+
+  function call(name, args, options) {
+    try {
+      return rawCall(name, args, options);
+    } catch (err) {
+      if (err instanceof BrowserError) {
+        const secrets = [...(options?.secrets ?? []), ...(name === 'screenshot' ? [args[1]] : []), home];
+        throw new BrowserError(scrubBrowserText(err.message, secrets), { cause: err });
+      }
+      throw err;
+    }
+  }
+
+  function runEvalAction(action, script, secrets) {
+    const raw = readString(call('eval', ['eval', '--stdin'], { input: script, timeout: limits.eval, secrets }), 'result');
+    let parsed = null;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw new BrowserError(scrubBrowserText(`agent-browser ${action} returned invalid result`, [...secrets, home]));
+    }
+    if (!parsed || parsed.ok !== true) {
+      const reason = typeof parsed?.reason === 'string' ? parsed.reason : 'failed';
+      throw new BrowserError(scrubBrowserText(`agent-browser ${action} failed: ${reason}`, [...secrets, home]));
+    }
+  }
 
   function assertWritable(action) {
     if (clicked) throw new FormStop('refused', `cv-apply refused to ${action}: Submit application was already clicked.`);
@@ -185,13 +211,13 @@ export function createLinkedInBrowser({ bin = 'agent-browser', home, page, pdf =
       assertWritable('fill');
       const selector = refSelector(ref);
       guard(selector, 'fill', text);
-      call('fill', ['fill', selector, text]);
+      runEvalAction('fill', fillScript(selector, text), [String(text ?? '')]);
     },
     select(ref, label) {
       assertWritable('select');
       const selector = refSelector(ref);
       guard(selector, 'select');
-      call('select', ['select', selector, label]);
+      runEvalAction('select', selectScript(selector, label), [String(label ?? '')]);
     },
     check(ref) {
       assertWritable('check');

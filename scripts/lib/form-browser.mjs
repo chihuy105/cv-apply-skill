@@ -333,12 +333,108 @@ function pageOf(value) {
   }
 }
 
-function scrub(message, secrets) {
+export function scrubBrowserText(message, secrets = [], { maxLen = 600 } = {}) {
   let text = String(message ?? '');
-  for (const secret of secrets) {
-    if (typeof secret === 'string' && secret.length > 0) text = text.split(secret).join('<redacted>');
+  const ordered = [...new Set(secrets.filter((secret) => typeof secret === 'string' && secret.length > 0))].sort((a, b) => b.length - a.length);
+  for (const secret of ordered) {
+    text = text.split(secret).join('<redacted>');
   }
-  return text.replace(/(https?:\/\/[^\s?#"'<>]*)[?#][^\s"'<>]*/g, '$1').slice(0, 300);
+  return text.replace(/(https?:\/\/[^\s?#"'<>]*)[?#][^\s"'<>]*/g, '$1').slice(0, maxLen);
+}
+
+export function fillScript(selector, value) {
+  return String.raw`(() => {
+  const selector = ${JSON.stringify(selector)};
+  const value = ${JSON.stringify(String(value ?? ''))};
+  let els;
+  try {
+    els = Array.from(document.querySelectorAll(selector));
+  } catch {
+    return JSON.stringify({ ok: false, reason: 'missing', count: -1 });
+  }
+  if (els.length !== 1) return JSON.stringify({ ok: false, reason: 'missing', count: els.length });
+  const el = els[0];
+  const tag = (el.tagName || '').toLowerCase();
+  const editable = el.isContentEditable === true;
+  if (tag !== 'input' && tag !== 'textarea' && !editable) {
+    return JSON.stringify({ ok: false, reason: 'not-fillable' });
+  }
+  if (el.disabled === true || el.readOnly === true || el.getAttribute('aria-disabled') === 'true') {
+    return JSON.stringify({ ok: false, reason: 'disabled' });
+  }
+  el.focus();
+  if (editable && tag !== 'input' && tag !== 'textarea') {
+    el.textContent = value;
+  } else {
+    const prev = el.value;
+    if (el._valueTracker && typeof el._valueTracker.setValue === 'function') {
+      el._valueTracker.setValue(prev);
+    }
+    const proto = tag === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+    if (setter) setter.call(el, value);
+    else el.value = value;
+  }
+  let inputEvent;
+  try {
+    inputEvent = new InputEvent('input', { bubbles: true, cancelable: true, data: value, inputType: 'insertText' });
+  } catch {
+    inputEvent = new Event('input', { bubbles: true });
+  }
+  el.dispatchEvent(inputEvent);
+  el.dispatchEvent(new Event('change', { bubbles: true }));
+  return JSON.stringify({ ok: true });
+})()`;
+}
+
+export function selectScript(selector, label) {
+  return String.raw`(() => {
+  const selector = ${JSON.stringify(selector)};
+  const label = ${JSON.stringify(String(label ?? ''))};
+  let els;
+  try {
+    els = Array.from(document.querySelectorAll(selector));
+  } catch {
+    return JSON.stringify({ ok: false, reason: 'missing', count: -1 });
+  }
+  if (els.length !== 1) return JSON.stringify({ ok: false, reason: 'missing', count: els.length });
+  const el = els[0];
+  if ((el.tagName || '').toLowerCase() !== 'select') {
+    return JSON.stringify({ ok: false, reason: 'not-select' });
+  }
+  if (el.disabled === true || el.getAttribute('aria-disabled') === 'true') {
+    return JSON.stringify({ ok: false, reason: 'disabled' });
+  }
+  const opts = Array.from(el.options);
+  const trimmed = label.trim();
+  const norm = (s) => String(s ?? '').trim();
+  let matched = opts.find((o) => norm(o.textContent) === trimmed || norm(o.label) === trimmed);
+  if (!matched) {
+    const lower = trimmed.toLowerCase();
+    matched = opts.find((o) => norm(o.textContent).toLowerCase() === lower || norm(o.label).toLowerCase() === lower);
+  }
+  if (!matched) {
+    matched = opts.find((o) => o.value === label);
+  }
+  if (!matched || matched.disabled === true) {
+    return JSON.stringify({ ok: false, reason: 'no-option' });
+  }
+  el.focus();
+  const prev = el.value;
+  if (el._valueTracker && typeof el._valueTracker.setValue === 'function') {
+    el._valueTracker.setValue(prev);
+  }
+  const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
+  if (setter) setter.call(el, matched.value);
+  else el.value = matched.value;
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+  el.dispatchEvent(new Event('change', { bubbles: true }));
+  return JSON.stringify({ ok: true });
+})()`;
+}
+
+function scrub(message, secrets) {
+  return scrubBrowserText(message, secrets, { maxLen: 300 });
 }
 
 function traceEntryOf(name, args) {
@@ -374,7 +470,9 @@ export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = nul
 
   function call(name, args, options) {
     const at = clock();
-    const entry = { at: at - started, ...traceEntryOf(name, args) };
+    const traceName = options?.traceCall ?? name;
+    const traceArgs = options?.traceTarget !== undefined ? [args[0], options.traceTarget] : args;
+    const entry = { at: at - started, ...traceEntryOf(traceName, traceArgs) };
     calls.push(entry);
     if (calls.length > MAX_TRACE_CALLS) {
       calls.shift();
@@ -387,7 +485,11 @@ export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = nul
       return data;
     } catch (err) {
       entry.ms = clock() - at;
-      entry.error = scrub(err?.message ?? err, [...args.slice(2), ...(name === 'screenshot' ? [args[1]] : []), home]);
+      const secrets = [...(options?.secrets ?? []), ...args.slice(2), ...(name === 'screenshot' ? [args[1]] : []), home];
+      entry.error = scrub(err?.message ?? err, secrets);
+      if (err instanceof BrowserError) {
+        throw new BrowserError(scrubBrowserText(err.message, secrets), { cause: err });
+      }
       throw err;
     }
   }
@@ -442,6 +544,36 @@ export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = nul
     }
   }
 
+  function runEvalAction(traceCall, selector, script, secrets, { checkCovered = true } = {}) {
+    let raw;
+    try {
+      raw = call('eval', ['eval', '--stdin'], {
+        input: script,
+        timeout: limits.eval,
+        traceCall,
+        traceTarget: selector,
+        secrets,
+      });
+    } catch (err) {
+      if (checkCovered) throw coveredStop(err) ?? err;
+      throw err;
+    }
+    let parsed = null;
+    try {
+      parsed = JSON.parse(readString(raw, 'result'));
+    } catch {
+      const msg = scrubBrowserText(`agent-browser ${traceCall} returned invalid result`, [...secrets, home]);
+      if (last) last.error = scrub(msg, [...secrets, home]);
+      throw new BrowserError(msg);
+    }
+    if (!parsed || parsed.ok !== true) {
+      const reason = typeof parsed?.reason === 'string' ? parsed.reason : 'failed';
+      const msg = scrubBrowserText(`agent-browser ${traceCall} failed: ${reason}`, [...secrets, home]);
+      if (last) last.error = scrub(msg, [...secrets, home]);
+      throw new BrowserError(msg);
+    }
+  }
+
   const api = {
     resetProfile() {
       api.close();
@@ -493,12 +625,12 @@ export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = nul
     fill(selector, text) {
       assertWritable('fill');
       guard(selector, 'fill', { text, reveal: true });
-      act('fill', ['fill', selector, text]);
+      runEvalAction('fill', selector, fillScript(selector, text), [String(text ?? '')]);
     },
     search(selector, text) {
       assertWritable('fill');
       guard(selector, 'fill', { text, reveal: true });
-      act('fill', ['fill', selector, text]);
+      runEvalAction('fill', selector, fillScript(selector, text), [String(text ?? '')]);
       act('focus', ['focus', selector]);
       act('press', ['press', 'End']);
     },
@@ -515,7 +647,7 @@ export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = nul
     select(selector, label) {
       assertWritable('select');
       guard(selector, 'select');
-      call('select', ['select', selector, label]);
+      runEvalAction('select', selector, selectScript(selector, label), [String(label ?? '')], { checkCovered: false });
     },
     click(selector) {
       assertWritable('click');
