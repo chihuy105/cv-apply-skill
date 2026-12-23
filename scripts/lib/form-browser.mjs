@@ -480,9 +480,12 @@ function traceEntryOf(name, args) {
 }
 
 function coveredStop(err) {
-  const match = err instanceof BrowserError ? COVERED.exec(err.message) : null;
-  if (!match) return null;
-  return new FormStop('covered', "Something on the job's page covers a part of the form cv-apply needs to use, even after cv-apply moved it to the middle of the window.", { pageText: cleanText(match[1]).slice(0, 120) });
+  if (!(err instanceof BrowserError)) return null;
+  const coveredBy = typeof err.coveredBy === 'string' && err.coveredBy
+    ? err.coveredBy
+    : COVERED.exec(err.message)?.[1] ?? null;
+  if (!coveredBy) return null;
+  return new FormStop('covered', "Something on the job's page covers a part of the form cv-apply needs to use, even after cv-apply moved it to the middle of the window.", { pageText: cleanText(coveredBy).slice(0, 120) });
 }
 
 export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = null, timeouts = {}, spawn, afterSubmit = false, session = browserSessions(home).form, headed = true, clock = Date.now, expectedUid }) {
@@ -527,7 +530,11 @@ export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = nul
       const secrets = [...(options?.secrets ?? []), ...args.slice(2), ...(name === 'screenshot' ? [args[1]] : []), home];
       entry.error = scrub(err?.message ?? err, secrets);
       if (err instanceof BrowserError) {
-        throw new BrowserError(scrubBrowserText(err.message, secrets), { cause: err });
+        const wrapped = new BrowserError(scrubBrowserText(err.message, secrets), { cause: err });
+        if (typeof err.coveredBy === 'string' && err.coveredBy) {
+          Object.defineProperty(wrapped, 'coveredBy', { value: scrubBrowserText(err.coveredBy, secrets), enumerable: false });
+        }
+        throw wrapped;
       }
       throw err;
     }

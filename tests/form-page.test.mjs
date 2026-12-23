@@ -1108,7 +1108,7 @@ process.stdout.write(JSON.stringify({ success: true, data: { ok: true } }) + '\\
   writeFileSync(statePath, JSON.stringify({ guard: submitGuard, fail: 'timed out waiting for the page' }));
   assert.throws(
     () => browser.submit(),
-    (err) => !(err instanceof FormStop) && /timed out waiting for the page/.test(err.message),
+    (err) => !(err instanceof FormStop) && /\btimed out\b/.test(err.message),
   );
   assert.equal(browser.wasClicked(), true);
 });
@@ -1831,6 +1831,10 @@ if (argv.includes('eval') && (stdin.includes('HTMLInputElement.prototype') || st
     process.stdout.write(JSON.stringify({ success: false, error: 'fill failed typing Ada Secret Answer at https://job-boards.greenhouse.io/gitlab/jobs/1?token=abc123' }) + '\\n');
     process.exit(1);
   }
+  if (state.failEvalReason) {
+    process.stdout.write(JSON.stringify({ success: true, data: { result: JSON.stringify({ ok: false, reason: 'fill failed typing Ada Secret Answer at https://job-boards.greenhouse.io/gitlab/jobs/1?token=abc123' }) } }) + '\\n');
+    process.exit(0);
+  }
   process.stdout.write(JSON.stringify({ success: true, data: { result: JSON.stringify({ ok: true }) } }) + '\\n');
   process.exit(0);
 }
@@ -1890,6 +1894,11 @@ process.stdout.write(JSON.stringify({ success: true, data: { ok: true } }) + '\\
     () => browser.fill('[id="first_name"]', 'Ada Secret Answer'),
   );
 
+  writeFileSync(statePath, JSON.stringify({ failEvalReason: true, guard: { count: 1, tag: 'input', type: 'text' } }));
+  assert.throws(
+    () => browser.fill('[id="first_name"]', 'Ada Secret Answer'),
+  );
+
   const trace = browser.trace();
   const serialized = JSON.stringify(trace);
   assert.equal(serialized.includes('Ada Secret Answer'), false);
@@ -1910,11 +1919,13 @@ process.stdout.write(JSON.stringify({ success: true, data: { ok: true } }) + '\\
   assert.deepEqual(fillEntry?.target, '[id="first_name"]');
   assert.equal('text' in fillEntry, false);
 
-  const errorEntry = trace.calls.find((entry) => typeof entry.error === 'string');
-  assert.ok(errorEntry);
-  assert.ok(errorEntry.error.includes('<redacted>'));
-  assert.ok(errorEntry.error.includes('https://job-boards.greenhouse.io/gitlab/jobs/1'));
-  assert.equal(errorEntry.error.includes('?token'), false);
+  const errorEntries = trace.calls.filter((entry) => typeof entry.error === 'string');
+  assert.equal(errorEntries.length, 2);
+  assert.equal(errorEntries[0].error, 'agent-browser eval failed (exit 1)');
+  assert.ok(errorEntries[1].error.includes('<redacted>'));
+  assert.ok(errorEntries[1].error.includes('https://job-boards.greenhouse.io/gitlab/jobs/1'));
+  assert.equal(errorEntries[1].error.includes('Ada Secret Answer'), false);
+  assert.equal(errorEntries[1].error.includes('?token'), false);
 
   for (const entry of trace.calls) {
     assert.equal(typeof entry.at, 'number');
@@ -2272,6 +2283,21 @@ test('createFormBrowser fill, search, and select deliver values via eval --stdin
               stderr: '',
             };
           }
+          if (isAction && failMode === 'eval-reason') {
+            return {
+              status: 0,
+              stdout: JSON.stringify({
+                success: true,
+                data: {
+                  result: JSON.stringify({
+                    ok: false,
+                    reason: `action failed with ${home} value=TopSecretAnswer42 option=ChoiceSecret99 at https://job-boards.greenhouse.io/gitlab/jobs/8955474002?token=leak123#frag`,
+                  }),
+                },
+              }) + '\n',
+              stderr: '',
+            };
+          }
           if (isAction && failMode === 'covered') {
             return {
               status: 1,
@@ -2310,6 +2336,34 @@ test('createFormBrowser fill, search, and select deliver values via eval --stdin
       () => browser.fill('[id="q_text"]', 'TopSecretAnswer42'),
       (err) => {
         assert.equal(err instanceof BrowserError, true);
+        assert.equal(err.message, 'agent-browser eval failed (exit 1)');
+        assert.equal(err.message.includes('TopSecretAnswer42'), false);
+        assert.equal(err.message.includes('ChoiceSecret99'), false);
+        assert.equal(err.message.includes(home), false);
+        assert.equal(err.message.includes('token=leak123'), false);
+        assert.equal(err.message.includes('#frag'), false);
+        return true;
+      },
+    );
+    assert.throws(
+      () => browser.select('[id="q_sel"]', 'ChoiceSecret99'),
+      (err) => {
+        assert.equal(err instanceof BrowserError, true);
+        assert.equal(err.message, 'agent-browser eval failed (exit 1)');
+        assert.equal(err.message.includes('TopSecretAnswer42'), false);
+        assert.equal(err.message.includes('ChoiceSecret99'), false);
+        assert.equal(err.message.includes(home), false);
+        assert.equal(err.message.includes('token=leak123'), false);
+        assert.equal(err.message.includes('#frag'), false);
+        return true;
+      },
+    );
+
+    failMode = 'eval-reason';
+    assert.throws(
+      () => browser.fill('[id="q_text"]', 'TopSecretAnswer42'),
+      (err) => {
+        assert.equal(err instanceof BrowserError, true);
         assert.equal(err.message.includes('TopSecretAnswer42'), false);
         assert.equal(err.message.includes(home), false);
         assert.equal(err.message.includes('token=leak123'), false);
@@ -2326,7 +2380,9 @@ test('createFormBrowser fill, search, and select deliver values via eval --stdin
         assert.equal(err.message.includes('ChoiceSecret99'), false);
         assert.equal(err.message.includes(home), false);
         assert.equal(err.message.includes('token=leak123'), false);
+        assert.equal(err.message.includes('#frag'), false);
         assert.ok(err.message.includes('<redacted>'));
+        assert.ok(err.message.includes('https://job-boards.greenhouse.io/gitlab/jobs/8955474002'));
         return true;
       },
     );
