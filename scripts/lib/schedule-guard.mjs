@@ -55,6 +55,7 @@ export const CLI_OPTIONS = {
   reason: { type: 'string' },
   note: { type: 'string' },
   ranked: { type: 'boolean' },
+  plain: { type: 'boolean' },
   'run-id': { type: 'string' },
   time: { type: 'string' },
   'any-network': { type: 'boolean' },

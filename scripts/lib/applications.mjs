@@ -354,7 +354,7 @@ function cleanJobIdList(jobIds, label) {
   return out;
 }
 
-export function selectJobsInDocs(home, { profilesDoc, jobsDoc }, jobIds, profileId, { now = new Date().toISOString(), unattended = false, enforceRules = true } = {}) {
+export function selectJobsInDocs(home, { profilesDoc, jobsDoc }, jobIds, profileId, { now = new Date().toISOString(), unattended = false, enforceRules = true, dryRun = false } = {}) {
   const ids = cleanJobIdList(jobIds, 'job select');
   const cleanProfileId = cleanOptionalId(profileId, 'profileId', 100);
   if (!cleanProfileId) throw new UserError('job select needs --profile <id>.');
@@ -390,7 +390,7 @@ export function selectJobsInDocs(home, { profilesDoc, jobsDoc }, jobIds, profile
       const description = home ? readDescriptionText(home, job) : null;
       const ruleIssue = searchRuleIssue(job, profile, { description });
       if (ruleIssue) {
-        if (cvRecomputed) writeDocument(home, 'jobs', jobsDoc);
+        if (cvRecomputed && !dryRun) writeDocument(home, 'jobs', jobsDoc);
         throw new UserError(`${ruleIssue} You can change the profile's rules, or apply by hand with apply handoff ${job.id} --profile ${profile.id} --allow-firm-limits.`);
       }
     }
@@ -406,7 +406,7 @@ export function selectJobsInDocs(home, { profilesDoc, jobsDoc }, jobIds, profile
         if (adopted !== null) {
           const adoptedGate = cvDecisionGate(job, profile, { home, profilesDoc, decision: adopted });
           if (!adoptedGate.ok) {
-            if (cvRecomputed) writeDocument(home, 'jobs', jobsDoc);
+            if (cvRecomputed && !dryRun) writeDocument(home, 'jobs', jobsDoc);
             throw new UserError(adoptedGate.reason);
           }
           manualDecisions.set(job.id, adopted);
@@ -419,13 +419,13 @@ export function selectJobsInDocs(home, { profilesDoc, jobsDoc }, jobIds, profile
     if (current) {
       const gate = cvDecisionGate(job, profile, { home, profilesDoc, decision: current });
       if (!gate.ok) {
-        if (cvRecomputed) writeDocument(home, 'jobs', jobsDoc);
+        if (cvRecomputed && !dryRun) writeDocument(home, 'jobs', jobsDoc);
         throw new UserError(gate.reason);
       }
       if (unattended === true) {
         const autoIssue = unattendedMatchIssue(current, UNATTENDED_MATCH_PERCENT);
         if (autoIssue) {
-          if (cvRecomputed) writeDocument(home, 'jobs', jobsDoc);
+          if (cvRecomputed && !dryRun) writeDocument(home, 'jobs', jobsDoc);
           throw new UserError(autoIssue);
         }
         const applicantLocation = home ? applicantOf(readOptionalDocument(home, 'config'))?.location ?? null : null;
@@ -437,16 +437,16 @@ export function selectJobsInDocs(home, { profilesDoc, jobsDoc }, jobIds, profile
           now,
         });
         if (firmLimits.hasFailure || firmLimits.hasUnknown) {
-          if (cvRecomputed) writeDocument(home, 'jobs', jobsDoc);
+          if (cvRecomputed && !dryRun) writeDocument(home, 'jobs', jobsDoc);
           const reasons = [...firmLimits.failures, ...firmLimits.unknowns].map((item) => item.reason).filter(Boolean).join(' ');
           throw new UserError(reasons || `Job "${job.id}" does not pass firm limits for unattended selection.`);
         }
       }
     } else if (unattended === true) {
-      if (cvRecomputed) writeDocument(home, 'jobs', jobsDoc);
+      if (cvRecomputed && !dryRun) writeDocument(home, 'jobs', jobsDoc);
       throw new UserError(`Run cv decide ${job.id} again; its saved result is missing or stale.`);
     } else if (!jobFitsProfile(job, profile, { home, profilesDoc })) {
-      if (cvRecomputed) writeDocument(home, 'jobs', jobsDoc);
+      if (cvRecomputed && !dryRun) writeDocument(home, 'jobs', jobsDoc);
       throw new UserError(`This job is outside the job areas of profile ${profile.name}.`);
     }
     if (!seenCanonical.has(job.id)) {
@@ -464,7 +464,7 @@ export function selectJobsInDocs(home, { profilesDoc, jobsDoc }, jobIds, profile
     }
   }
 
-  writeDocument(home, 'jobs', jobsDoc);
+  if (!dryRun) writeDocument(home, 'jobs', jobsDoc);
   return {
     profileId: profile.id,
     cvId: profile.cvId,
