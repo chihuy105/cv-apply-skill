@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, unl
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { MAX_ROBOTS_BYTES, ROBOTS_TIMEOUT_MS } from '../scripts/lib/ats.mjs';
 import { hashId } from '../scripts/lib/sources.mjs';
 import { extractJobTags } from '../scripts/lib/job-tags.mjs';
 import { UserError, initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
@@ -112,6 +113,10 @@ test('detectWall catches challenge pages and redirects outside the source host',
   assert.equal(detectWall({ ...args, html: `var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=abc'; cf-chl- ${itviec}` }), null);
   assert.equal(detectWall({ source: 'itviec', url: 'https://itviec.com/it-jobs/java', title: 'java Jobs in Viet Nam | ITviec', html: itviec }), null);
   assert.match(detectWall({ ...args, url: 'https://example.com/' }), /sent cv-apply to example.com/);
+  assert.match(detectWall({ ...args, url: 'about:blank' }), /sent cv-apply to about:blank/);
+  assert.match(detectWall({ ...args, url: 'http://itviec.com/it-jobs/java' }), /sent cv-apply to http:\/\/itviec\.com/);
+  assert.match(detectWall({ ...args, url: 'https://user:pass@itviec.com/it-jobs/java' }), /sent cv-apply to/);
+  assert.match(detectWall({ ...args, url: 'https://itviec.com:8443/it-jobs/java' }), /sent cv-apply to itviec\.com:8443/);
   assert.equal(detectWall({ ...args, html: itviec }), null);
   assert.equal(detectWall({ ...args, source: 'topdev', url: 'https://topdev.vn/jobs/search', html: topdev }), null);
   assert.equal(looksLikeCheck({ title: 'Just a moment...', html: '' }), true);
@@ -164,7 +169,8 @@ test('readVnSource obeys robots, terms, browser readiness, crawl delay and caps'
   assert.equal((await read({ browserReady: false, browserReason: 'not installed.' })).result.reason, 'not installed.');
   assert.equal((await read({ robots: 'User-agent: *\nCrawl-delay: 20\n' })).result.status, 'skipped');
   const unavailable = await read({ fetch: fetchFor('', 404) });
-  assert.equal(unavailable.result.status, 'ok');
+  assert.equal(unavailable.result.status, 'error');
+  assert.equal(unavailable.browser.calls.filter(([name]) => name === 'open').length, 0);
   const profiles11 = [{ id: 'p', search: { keywords: Array.from({ length: 11 }, (_, index) => `keyword${index}`) } }];
   const browser = fakeBrowser((url) => {
     const query = new URL(url).searchParams.get('query') ?? '';
@@ -267,6 +273,62 @@ test('manual ITviec check windows open, recheck and close without browser intera
   assert.equal(clearResult.cleared, true);
   assert.equal(clearResult.reason, null);
   assert.deepEqual(clearCalls.at(-1), ['close']);
+
+  const positiveCases = [
+    ['base search', 'https://itviec.com/it-jobs', 'IT Jobs | ITviec', itviec],
+    ['keyword slug', 'https://itviec.com/it-jobs/java', 'java Jobs in Viet Nam | ITviec', itviec],
+    ['keyword query', 'https://itviec.com/it-jobs?query=Java', 'java Jobs in Viet Nam | ITviec', itviec],
+    ['split-pane base', 'https://itviec.com/it-jobs?job_selected=senior-react-developer-example-tech-1234', 'IT Jobs | ITviec', itviec],
+    ['split-pane keyword', 'https://itviec.com/it-jobs/java?job_selected=senior-react-developer-example-tech-1234', 'java Jobs in Viet Nam | ITviec', itviec],
+  ];
+  for (const [name, url, title, html] of positiveCases) {
+    const posCalls = [];
+    const posResult = await finishCheckWindow({ source: 'itviec', browser: {
+      url() { posCalls.push(['url']); return url; },
+      title() { posCalls.push(['title']); return title; },
+      bodyHtml() { posCalls.push(['bodyHtml']); return html; },
+      close() { posCalls.push(['close']); },
+    } });
+    assert.equal(posResult.cleared, true, name);
+    assert.equal(posResult.reason, null, name);
+    assert.deepEqual(posCalls.at(-1), ['close'], name);
+    assert.ok(posCalls.every(([cmd]) => ['open', 'wait', 'close', 'url', 'title', 'bodyHtml'].includes(cmd)), name);
+  }
+
+  const rejectCases = [
+    ['blank', ITVIEC_CHECK_URL, '', ''],
+    ['empty body', ITVIEC_CHECK_URL, 'ITviec', '<html><body></body></html>'],
+    ['placeholder job-card', ITVIEC_CHECK_URL, 'Jobs | ITviec', '<div class="job-card"></div>'],
+    ['placeholder headline only', ITVIEC_CHECK_URL, 'Jobs | ITviec', '<div class="headline-total-jobs">1</div>'],
+    ['generic heading', ITVIEC_CHECK_URL, 'Jobs | ITviec', '<h1>IT Jobs in Vietnam</h1>'],
+    ['unrelated same-origin with cards', 'https://itviec.com/companies', 'Companies | ITviec', itviec],
+    ['http scheme', 'http://itviec.com/it-jobs', 'Jobs | ITviec', itviec],
+    ['credentials in URL', 'https://user:pass@itviec.com/it-jobs', 'Jobs | ITviec', itviec],
+    ['wrong port', 'https://itviec.com:8443/it-jobs', 'Jobs | ITviec', itviec],
+    ['off-origin www', 'https://www.itviec.com/it-jobs', 'Jobs | ITviec', itviec],
+    ['off-origin external', 'https://example.com/it-jobs', 'Jobs | ITviec', itviec],
+    ['about:blank', 'about:blank', '', itviec],
+    ['malformed URL', 'not-a-url', '', itviec],
+    ['detail path with cards', 'https://itviec.com/it-jobs/senior-react-developer-example-tech-1234', 'Senior React Developer | ITviec', itviec],
+    ['detail HTML at search URL', ITVIEC_CHECK_URL, 'Senior React Developer | ITviec', itviecDetailEnglish],
+    ['sign-in wall', 'https://itviec.com/users/sign_in', 'Sign in | ITviec', '<form><input type="password"></form>', /never signs in/],
+    ['hard block', ITVIEC_CHECK_URL, '403 Forbidden', '<h1>403 Forbidden</h1>', /check or block page/],
+  ];
+  for (const [name, url, title, html, expectedPattern] of rejectCases) {
+    const rejCalls = [];
+    const rejResult = await finishCheckWindow({ source: 'itviec', browser: {
+      url() { rejCalls.push(['url']); return url; },
+      title() { rejCalls.push(['title']); return title; },
+      bodyHtml() { rejCalls.push(['bodyHtml']); return html; },
+      close() { rejCalls.push(['close']); },
+    } });
+    assert.equal(rejResult.cleared, false, name);
+    assert.ok(typeof rejResult.reason === 'string' && rejResult.reason.trim().length > 0, name);
+    assert.doesNotMatch(rejResult.reason, /sent cv-apply to\s+instead/, name);
+    if (expectedPattern) assert.match(rejResult.reason, expectedPattern, name);
+    assert.deepEqual(rejCalls.at(-1), ['close'], name);
+    assert.ok(rejCalls.every(([cmd]) => ['open', 'wait', 'close', 'url', 'title', 'bodyHtml'].includes(cmd)), name);
+  }
   const unreadableCalls = [];
   const unreadable = await finishCheckWindow({ source: 'itviec', browser: {
     url() { unreadableCalls.push(['url']); throw new Error('session missing'); },
@@ -330,6 +392,126 @@ test('readVnSource retries transient robots errors and leaves HTTP failures sett
   assert.equal(serverError.result.status, 'error');
   assert.equal(serverError.fetches, 1);
   assert.equal(serverError.browser.calls.filter(([name]) => name === 'open').length, 0);
+});
+
+test('readVnSource rejects strict robots failures without redirect, retries, browser creation or TopDev network wording', async (t) => {
+  const home = makeTmp(t);
+  const invalidCases = [
+    { name: 'HTTP 401', build: () => new Response('Unauthorized', { status: 401 }) },
+    { name: 'HTTP 403', build: () => new Response('Forbidden', { status: 403 }) },
+    { name: 'HTTP 429', build: () => new Response('Too Many Requests', { status: 429 }) },
+    { name: '302 redirect', build: () => new Response('', { status: 302, headers: { location: 'https://example.com/challenge' } }) },
+    {
+      name: '200 with redirected flag',
+      build: () => {
+        const res = new Response('User-agent: *\nAllow: /\n', { status: 200 });
+        Object.defineProperty(res, 'redirected', { value: true });
+        return res;
+      },
+    },
+    {
+      name: '200 with mismatched response.url',
+      build: () => {
+        const res = new Response('User-agent: *\nAllow: /\n', { status: 200 });
+        Object.defineProperty(res, 'url', { value: 'https://example.com/robots.txt' });
+        return res;
+      },
+    },
+    { name: '200 HTML challenge', build: () => new Response(itviecChallenge, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } }) },
+    { name: '200 HTML with User-agent line', build: () => new Response('<html><body>User-agent: *\nAllow: /\n<!-- SECRET_RAW_MARKER --></body></html>', { status: 200, headers: { 'content-type': 'text/html' } }) },
+    { name: '200 disguised plain-text challenge', build: () => new Response('Just a moment...\nVerify you are human\nUser-agent: *\nAllow: /\nSECRET_RAW_MARKER', { status: 200, headers: { 'content-type': 'text/plain' } }) },
+    { name: '200 cf-mitigated challenge header', build: () => new Response('User-agent: *\nAllow: /\n', { status: 200, headers: { 'content-type': 'text/plain', 'cf-mitigated': 'challenge' } }) },
+    { name: '200 empty body', build: () => new Response('', { status: 200, headers: { 'content-type': 'text/plain' } }) },
+    { name: '200 blank body', build: () => new Response('   \n# only comment\n', { status: 200, headers: { 'content-type': 'text/plain' } }) },
+    { name: '200 malformed body', build: () => new Response('User-agent:\nAllow: /\n', { status: 200, headers: { 'content-type': 'text/plain' } }) },
+    { name: '200 no User-agent group', build: () => new Response('Allow: /\n', { status: 200, headers: { 'content-type': 'text/plain' } }) },
+    {
+      name: '200 oversized body',
+      build: () => new Response(`User-agent: *\nAllow: /\n#${'a'.repeat(MAX_ROBOTS_BYTES + 64)}`, { status: 200, headers: { 'content-type': 'text/plain' } }),
+    },
+  ];
+  for (const source of ['itviec', 'topdev']) {
+    for (const tc of invalidCases) {
+      const fetchCalls = [];
+      const sleeps = [];
+      let browserCreated = 0;
+      const found = [];
+      const summary = { searches: [] };
+      const result = await readVnSource({
+        source,
+        profiles: [{ id: 'p', search: { keywords: ['Java'] } }],
+        summary,
+        found,
+        createBrowser: () => {
+          browserCreated += 1;
+          return fakeBrowser(() => ({ url: 'https://itviec.com/it-jobs/java', html: itviec }));
+        },
+        browserReady: true,
+        fetchImpl: async (url, init) => {
+          fetchCalls.push({ url, init });
+          return tc.build();
+        },
+        sleep: async (ms) => { sleeps.push(ms); },
+        home,
+        runBase: '20261204T120000Z',
+      });
+      assert.equal(result.status, 'error', `${source} ${tc.name}`);
+      assert.equal(fetchCalls.length, 1, `${source} ${tc.name} fetch count`);
+      assert.equal(fetchCalls[0].init.redirect, 'manual', `${source} ${tc.name} redirect manual`);
+      assert.deepEqual(sleeps, [], `${source} ${tc.name} no retries`);
+      assert.equal(browserCreated, 0, `${source} ${tc.name} no browser created`);
+      assert.deepEqual(found, [], `${source} ${tc.name} no found jobs`);
+      assert.equal(summary.searches[0].evidenceFile, null, `${source} ${tc.name} no evidence`);
+      assert.doesNotMatch(result.reason, /SECRET_RAW_MARKER/, `${source} ${tc.name} no raw content`);
+      assert.doesNotMatch(result.reason, /could not be reached from this network after 3 tries/, `${source} ${tc.name} no TopDev network wording`);
+    }
+
+    for (const [label, body] of [
+      ['empty Disallow', 'User-agent: *\nDisallow:\n'],
+      ['crawl-delay only', 'User-agent: *\nCrawl-delay: 1\n'],
+      ['genuine allow', 'User-agent: *\nAllow: /\n'],
+    ]) {
+      const fetchCalls = [];
+      let browserCreated = 0;
+      let browserOpened = 0;
+      const found = [];
+      const result = await readVnSource({
+        source,
+        profiles: [{ id: 'p', search: { keywords: ['Java'] } }],
+        summary: { searches: [] },
+        found,
+        createBrowser: () => {
+          browserCreated += 1;
+          return {
+            ...fakeBrowser(() => (
+              source === 'itviec'
+                ? { url: 'https://itviec.com/it-jobs/java', html: itviec }
+                : { url: 'https://topdev.vn/jobs/search?keyword=Java', html: topdev.replace('keyword=React', 'keyword=Java') }
+            )),
+            async open(url) { browserOpened += 1; },
+            close() {},
+            async wait() {},
+            url() { return source === 'itviec' ? 'https://itviec.com/it-jobs/java' : 'https://topdev.vn/jobs/search?keyword=Java'; },
+            title() { return 'Jobs'; },
+            bodyHtml() { return source === 'itviec' ? itviec : topdev.replace('keyword=React', 'keyword=Java'); },
+          };
+        },
+        browserReady: true,
+        fetchImpl: async (url, init) => {
+          fetchCalls.push({ url, init });
+          return new Response(body, { status: 200, headers: { 'content-type': 'text/plain; charset=utf-8' } });
+        },
+        sleep: async () => {},
+        home,
+        runBase: '20261204T120000Z',
+      });
+      assert.equal(result.status, 'ok', `${source} ${label}`);
+      assert.equal(fetchCalls.length, 1, `${source} ${label}`);
+      assert.equal(browserCreated, 1, `${source} ${label}`);
+      assert.equal(browserOpened, 1, `${source} ${label}`);
+      assert.ok(found.length > 0, `${source} ${label}`);
+    }
+  }
 });
 
 test('planFallback grounds jobs in evidence and applyFallback never closes unseen jobs', (t) => {
@@ -695,6 +877,34 @@ test('readItviecDetails caps at 10, paces 5-8s, checks robots on target/final UR
   assert.equal(unreadableRes.failed.length, 2);
   assert.equal(unreadableRes.deferred, 1);
   assert.match(unreadableRes.reason, /2 ITviec job pages in a row/);
+
+  for (const denyResponse of [
+    () => new Response('Forbidden', { status: 403 }),
+    () => new Response('', { status: 302, headers: { location: 'https://example.com/challenge' } }),
+    () => new Response(itviecChallenge, { status: 200, headers: { 'content-type': 'text/html' } }),
+    () => new Response('', { status: 200, headers: { 'content-type': 'text/plain' } }),
+  ]) {
+    let fetches = 0;
+    const deniedBrowser = fakeBrowser((url) => ({ url, html: itviecDetailEnglish }));
+    const deniedDetails = await readItviecDetails({
+      browser: deniedBrowser,
+      robots: null,
+      fetchImpl: async () => {
+        fetches += 1;
+        return denyResponse();
+      },
+      candidates: [makeJob(1)],
+      sleep: async () => {},
+      headed: true,
+      searchStatus: 'ok',
+    });
+    assert.equal(fetches, 1);
+    assert.equal(deniedDetails.opened, 0);
+    assert.equal(deniedDetails.saved, 0);
+    assert.equal(deniedDetails.deferred, 1);
+    assert.match(deniedDetails.reason ?? '', /robots\.txt could not be checked/);
+    assert.deepEqual(deniedBrowser.calls, [['close']]);
+  }
 });
 
 test('readVnSource supports optional ITviec page 2 (deduped & capped) while keeping TopDev page 1 only', async (t) => {

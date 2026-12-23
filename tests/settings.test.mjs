@@ -723,10 +723,17 @@ process.stdout.write(JSON.stringify({ success: true, data: {} }) + '\\n');
   assert.equal(stillBlocked.status, 3);
   assert.equal(JSON.parse(stillBlocked.stdout).cleared, false);
 
-  writeFileSync(statePath, JSON.stringify({ url: 'https://itviec.com/it-jobs', title: 'Jobs | ITviec', html: '<div class="job-card"></div>' }));
+  const itviecSearchHtml = readFileSync(new URL('./fixtures/itviec-search.html', import.meta.url), 'utf8');
+
+  writeFileSync(statePath, JSON.stringify({ url: 'https://itviec.com/it-jobs', title: 'Jobs | ITviec', html: itviecSearchHtml }));
   const cleared = runCli(home, ['source', 'check', 'itviec', '--done'], undefined, env);
   assert.equal(cleared.status, 0);
   assert.equal(JSON.parse(cleared.stdout).cleared, true);
+
+  writeFileSync(statePath, JSON.stringify({ url: 'https://itviec.com/it-jobs', title: 'ITviec', html: '' }));
+  const blankDone = runCli(home, ['source', 'check', 'itviec', '--done'], undefined, env);
+  assert.equal(blankDone.status, 3);
+  assert.equal(JSON.parse(blankDone.stdout).cleared, false);
 
   const logged = readLog();
   assert.ok(logged.length >= 9);
@@ -739,6 +746,7 @@ process.stdout.write(JSON.stringify({ success: true, data: {} }) + '\\n');
   assert.deepEqual(cmds.slice(0, 2), [['close'], ['open', 'https://itviec.com/it-jobs']]);
   assert.deepEqual(cmds.slice(2, 6), [['get', 'url'], ['get', 'title'], ['get', 'html', 'body'], ['close']]);
   assert.deepEqual(cmds.slice(6, 10), [['get', 'url'], ['get', 'title'], ['get', 'html', 'body'], ['close']]);
+  assert.deepEqual(cmds.slice(10, 14), [['get', 'url'], ['get', 'title'], ['get', 'html', 'body'], ['close']]);
 
   const aliasHome = join(tmp, 'alias-home');
   runCli(aliasHome, ['init']);

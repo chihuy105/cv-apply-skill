@@ -61,27 +61,46 @@ export function robotsUnavailable(status) {
 export class FetchError extends Error {}
 export class ResponseTooLargeError extends FetchError {}
 
-export function parseRobots(text, token = ROBOTS_TOKEN) {
+const ROBOTS_DIRECTIVE_NAME = /^[a-z][a-z0-9-]*$/i;
+const ROBOTS_HTML_MIME = /^(?:text\/html|application\/xhtml\+xml)$/i;
+const ROBOTS_HTML_CONTENT = /<!doctype\s+html\b|<\/?(?:html|head|body|title|meta|script|style|div|span|form|iframe|noscript|h[1-6]|p|a)\b/i;
+const ROBOTS_CHALLENGE_CONTENT = /(?:just a moment|verify you are human|verifying you are human|security check|attention required|access denied|403 forbidden|sorry,\s*you have been blocked|429 too many requests|enable javascript and cookies|checking your browser|_cf_chl_opt|cf-browser-verification|cf-turnstile|challenge-(?:form|running|stage|error-text)|cf-wrapper|cf-error-details|\/cdn-cgi\/challenge-platform)/i;
+
+function parseRobotsDocument(text, token = ROBOTS_TOKEN) {
+  const raw = String(text ?? '').replace(/^\uFEFF/, '');
   const groups = [];
   let current = null;
   let lastWasAgent = false;
-  for (const rawLine of String(text ?? '').split(/\r\n|\r|\n/)) {
+  let invalidLines = 0;
+  for (const rawLine of raw.split(/\r\n|\r|\n/)) {
     const line = rawLine.replace(/#.*$/, '').trim();
+    if (!line) continue;
     const colon = line.indexOf(':');
-    if (colon < 0) continue;
+    if (colon < 0) {
+      invalidLines += 1;
+      continue;
+    }
     const field = line.slice(0, colon).trim().toLowerCase();
     const value = line.slice(colon + 1).trim();
+    if (!ROBOTS_DIRECTIVE_NAME.test(field)) {
+      invalidLines += 1;
+      continue;
+    }
     if (field === 'user-agent') {
       if (!lastWasAgent || current === null) {
         current = { agents: [], rules: [], crawlDelay: null };
         groups.push(current);
       }
+      if (!value) invalidLines += 1;
       current.agents.push(value.toLowerCase());
       lastWasAgent = true;
       continue;
     }
     lastWasAgent = false;
-    if (current === null) continue;
+    if (current === null) {
+      if (field !== 'sitemap' && field !== 'host') invalidLines += 1;
+      continue;
+    }
     if (field === 'allow' || field === 'disallow') {
       if (value) current.rules.push({ allow: field === 'allow', path: value });
     } else if (field === 'crawl-delay') {
@@ -92,7 +111,16 @@ export function parseRobots(text, token = ROBOTS_TOKEN) {
   const own = groups.filter((group) => group.agents.includes(token.toLowerCase()));
   const chosen = own.length > 0 ? own : groups.filter((group) => group.agents.includes('*'));
   const delays = chosen.map((group) => group.crawlDelay).filter((delay) => delay !== null);
-  return { rules: chosen.flatMap((group) => group.rules), crawlDelayMs: delays.length > 0 ? Math.max(...delays) * 1000 : 0 };
+  const hasValidGroup = groups.some((group) => group.agents.some((agent) => agent.length > 0));
+  return {
+    robots: { rules: chosen.flatMap((group) => group.rules), crawlDelayMs: delays.length > 0 ? Math.max(...delays) * 1000 : 0 },
+    hasValidGroup,
+    invalidLines,
+  };
+}
+
+export function parseRobots(text, token = ROBOTS_TOKEN) {
+  return parseRobotsDocument(text, token).robots;
 }
 
 function rulePattern(path) {
@@ -122,12 +150,18 @@ function failureText(err, timeoutMs) {
 export async function fetchCapped(fetchImpl, url, { maxBytes, timeoutMs, redirect = 'manual', accept = 'application/json, text/plain;q=0.9' }) {
   try {
     const response = await fetchImpl(url, { headers: { 'user-agent': USER_AGENT, accept }, redirect, signal: AbortSignal.timeout(timeoutMs) });
+    const meta = {
+      url: typeof response.url === 'string' && response.url ? response.url : null,
+      redirected: response.redirected === true,
+      contentType: response.headers?.get?.('content-type') ?? null,
+      cfMitigated: response.headers?.get?.('cf-mitigated') ?? null,
+    };
     if (!response.ok) {
       const location = response.headers?.get?.('location') ?? null;
       try {
         await response.body?.cancel();
       } catch {}
-      return { status: response.status, text: null, location };
+      return { status: response.status, text: null, location, ...meta };
     }
     const chunks = [];
     let size = 0;
@@ -138,7 +172,7 @@ export async function fetchCapped(fetchImpl, url, { maxBytes, timeoutMs, redirec
         chunks.push(chunk);
       }
     }
-    return { status: response.status, text: Buffer.concat(chunks.map((chunk) => Buffer.from(chunk))).toString('utf8') };
+    return { status: response.status, text: Buffer.concat(chunks.map((chunk) => Buffer.from(chunk))).toString('utf8'), ...meta };
   } catch (err) {
     if (err instanceof FetchError) throw err;
     throw new FetchError(failureText(err, timeoutMs));
@@ -392,17 +426,41 @@ function hostFor(terms, board) {
   return terms.hosts[board.region ?? 'default'] ?? null;
 }
 
-export async function readRobots(host, fetchImpl) {
+export async function readRobots(host, fetchImpl, { strict = false } = {}) {
   const url = robotsUrlFor(host);
   let result;
   try {
-    result = await fetchCapped(fetchImpl, url, { maxBytes: MAX_ROBOTS_BYTES, timeoutMs: ROBOTS_TIMEOUT_MS, redirect: 'follow' });
+    result = await fetchCapped(fetchImpl, url, {
+      maxBytes: MAX_ROBOTS_BYTES,
+      timeoutMs: ROBOTS_TIMEOUT_MS,
+      redirect: strict ? 'manual' : 'follow',
+      ...(strict ? { accept: 'text/plain' } : {}),
+    });
   } catch (err) {
-    return { error: `${url} could not be read (${err.message})` };
+    if (!strict) return { error: `${url} could not be read (${err.message})` };
+    const transient = !(err instanceof ResponseTooLargeError);
+    const reason = transient ? err.message : `the response is larger than ${MAX_ROBOTS_BYTES} bytes`;
+    return { error: `${url} could not be read (${reason})`, transient };
   }
-  if (result.text !== null) return { robots: parseRobots(result.text) };
-  if (robotsUnavailable(result.status)) return { robots: { rules: [], crawlDelayMs: 0 } };
-  return { error: `${url} could not be read (HTTP ${result.status})` };
+  if (!strict) {
+    if (result.text !== null) return { robots: parseRobots(result.text) };
+    if (robotsUnavailable(result.status)) return { robots: { rules: [], crawlDelayMs: 0 } };
+    return { error: `${url} could not be read (HTTP ${result.status})` };
+  }
+  const fail = (reason) => ({ error: `${url} could not be read (${reason})`, transient: false });
+  if (result.cfMitigated && result.cfMitigated.trim()) return fail('challenge response');
+  if (result.redirected || (result.url !== null && result.url !== url)) return fail('redirected response');
+  if (result.status !== 200 || result.text === null) return fail(`HTTP ${result.status}`);
+  const mime = (result.contentType ?? '').split(';')[0].trim().toLowerCase();
+  if (ROBOTS_HTML_MIME.test(mime)) return fail('unexpected HTML content-type');
+  if (mime && mime !== 'text/plain') return fail('unexpected content-type');
+  const body = result.text.replace(/^\uFEFF/, '');
+  if (!body.trim()) return fail('empty robots.txt');
+  if (/[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(body)) return fail('invalid robots.txt');
+  if (ROBOTS_HTML_CONTENT.test(body) || ROBOTS_CHALLENGE_CONTENT.test(body)) return fail('challenge or HTML content');
+  const parsed = parseRobotsDocument(body);
+  if (parsed.invalidLines > 0 || !parsed.hasValidGroup) return fail('invalid robots.txt');
+  return { robots: parsed.robots };
 }
 
 function rollUp(entries, profiles, label) {
