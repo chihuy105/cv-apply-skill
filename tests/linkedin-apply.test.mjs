@@ -1270,3 +1270,110 @@ test('createLinkedInBrowser with fillApply and sendApply handles dropped opens, 
     assert.equal(readLinkedInAccess(home, { now: NOW, timeZone: TZ }).pageLoads.used, 1);
   }
 });
+
+test('createLinkedInBrowser fill and select deliver values via eval --stdin without argv exposure and scrub BrowserError', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cv-apply-li-stdin-'));
+  try {
+    const home = join(dir, 'secret-li-home');
+    initHome(home);
+    const profileDir = join(home, 'browser-profile');
+    mkdirSync(profileDir, { recursive: true });
+    const page = linkedinPage({ source: 'linkedin', sourceId: '4000000001' });
+
+    const calls = [];
+    let failAction = false;
+    const browser = createLinkedInBrowser({
+      home,
+      page,
+      session: 'cv-apply-li',
+      profileDir,
+      spawn: (_bin, args, opts) => {
+        calls.push({ args, input: opts?.input ?? '' });
+        const input = String(opts?.input ?? '');
+        if (args.includes('eval')) {
+          const isAction = input.includes('HTMLInputElement.prototype') || input.includes('HTMLSelectElement.prototype');
+          if (isAction && failAction) {
+            return {
+              status: 1,
+              stdout: JSON.stringify({
+                success: false,
+                error: `eval failed at ${home} with LiSecretFill99 and LiSecretOption77 on https://www.linkedin.com/jobs/view/4000000001/?trk=leak#hash`,
+              }),
+              stderr: '',
+            };
+          }
+          if (isAction) {
+            return { status: 0, stdout: JSON.stringify({ success: true, data: { result: JSON.stringify({ ok: true }) } }), stderr: '' };
+          }
+          return {
+            status: 0,
+            stdout: JSON.stringify({
+              success: true,
+              data: {
+                result: JSON.stringify({
+                  count: 1,
+                  tag: input.includes('data-cv-apply-ref=\\"13\\"') || input.includes('data-cv-apply-ref="13"') ? 'select' : 'input',
+                  type: 'text',
+                  text: '',
+                  ariaLabel: 'Question',
+                  label: 'Question',
+                  autocomplete: '',
+                  inDialog: true,
+                  inEasyApply: true,
+                  dialogHeading: 'Apply',
+                  inFooter: false,
+                  dismiss: false,
+                  uploadMarked: false,
+                  formSubmit: false,
+                  visible: true,
+                  disabled: false,
+                }),
+              },
+            }),
+            stderr: '',
+          };
+        }
+        return { status: 0, stdout: JSON.stringify({ success: true, data: {} }), stderr: '' };
+      },
+    });
+
+    browser.fill('12', 'LiSecretFill99');
+    browser.select('13', 'LiSecretOption77');
+
+    for (const c of calls) {
+      const joined = c.args.join(' ');
+      assert.equal(joined.includes('LiSecretFill99'), false);
+      assert.equal(joined.includes('LiSecretOption77'), false);
+    }
+    assert.ok(calls.some((c) => c.args.includes('eval') && c.args.includes('--stdin') && c.input.includes('LiSecretFill99')));
+    assert.ok(calls.some((c) => c.args.includes('eval') && c.args.includes('--stdin') && c.input.includes('LiSecretOption77')));
+
+    failAction = true;
+    assert.throws(
+      () => browser.fill('12', 'LiSecretFill99'),
+      (err) => {
+        assert.equal(err instanceof BrowserError, true);
+        assert.equal(err.message.includes('LiSecretFill99'), false);
+        assert.equal(err.message.includes(home), false);
+        assert.equal(err.message.includes('trk=leak'), false);
+        assert.equal(err.message.includes('#hash'), false);
+        assert.ok(err.message.includes('<redacted>'));
+        assert.ok(err.message.includes('https://www.linkedin.com/jobs/view/4000000001/'));
+        return true;
+      },
+    );
+    assert.throws(
+      () => browser.select('13', 'LiSecretOption77'),
+      (err) => {
+        assert.equal(err instanceof BrowserError, true);
+        assert.equal(err.message.includes('LiSecretOption77'), false);
+        assert.equal(err.message.includes(home), false);
+        assert.equal(err.message.includes('trk=leak'), false);
+        assert.ok(err.message.includes('<redacted>'));
+        return true;
+      },
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
