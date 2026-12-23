@@ -37,6 +37,7 @@ import { readLocalCv } from './local-cv.mjs';
 import { readGeneratedPdf } from './pdf.mjs';
 import { computeTopSuggestion, evaluateJobFeedback, loadEffectiveFeedback } from './rejection-learning.mjs';
 import { allocateByPriority, allocateDynamicByPriority, countPriorityUsedToday, matchPriorityCategory, readPriorities } from './priorities.mjs';
+import { scheduleSummary } from './schedule.mjs';
 import { applicantOf, applySettings, applyStatus, buildStatus, companyKey, listApplySources } from './settings.mjs';
 import { SOURCES, findCanonicalJob, jobIdentityKeys, publicRoute, unattendedApplyRoute } from './sources.mjs';
 import { FILES, SCHEMA_VERSION, UserError, assertNoApplyLock, discoverLockLive, readApplyLock, readDocument, readOptionalDocument, withLock } from './store.mjs';
@@ -2069,6 +2070,7 @@ export function reportAutopilot(home, { since = null, now = new Date().toISOStri
     },
     routes: readiness.routes,
     nextRestart: readiness.nextRestart,
+    schedule: scheduleSummary(home, { now, timeZone }),
     note: `Nothing was opened, filled, saved or sent. ${UNTRUSTED_NOTE}`,
   };
 }
