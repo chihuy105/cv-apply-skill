@@ -5,8 +5,28 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { DETAIL_BUDGET_MS, DETAIL_FAILURE_REASONS, DETAIL_MIN_DELAY_MS, DETAIL_READ_SCRIPT, DETAIL_SETTLE_MS, classifyLinkedInDetailRun, detailCandidates, externalApplyUrl, parseJobPage, pickDetailJobs, readLinkedInDetails } from '../scripts/lib/linkedin-detail.mjs';
-import { finishRun, newRunSummary } from '../scripts/lib/discover.mjs';
+import {
+  DETAIL_BUDGET_MS,
+  DETAIL_FAILURE_REASONS,
+  DETAIL_MIN_DELAY_MS,
+  DETAIL_READ_SCRIPT,
+  DETAIL_SETTLE_MS,
+  MAX_REQUESTED_DETAIL_JOBS,
+  classifyLinkedInDetailRun,
+  clearRequestedDetailJobs,
+  detailCandidates,
+  externalApplyUrl,
+  listRequestedDetailJobs,
+  parseJobPage,
+  pickDetailJobs,
+  readLinkedInDetails,
+  requestDetailJobs,
+} from '../scripts/lib/linkedin-detail.mjs';
+import { discover, finishRun, newRunSummary } from '../scripts/lib/discover.mjs';
+import { ingestChromeDetails, ingestChromeRun, planChromeDetails, planChromeRun, readChecksum } from '../scripts/lib/chrome.mjs';
+import { forgetDescription, writeJobDescription } from '../scripts/lib/descriptions.mjs';
+import { parsePriorities } from '../scripts/lib/priorities.mjs';
+import { LINKEDIN_DAILY_PAGE_LIMIT, LINKEDIN_DISCOVERY_GAP_MS } from '../scripts/lib/linkedin-guard.mjs';
 import { LINKEDIN_DETAIL_DEFAULT, LINKEDIN_DETAIL_MAX, LINKEDIN_DETAIL_SPARE, linkedinDetailLimit, linkedinDetailToday, normalizeCompanyName, setLinkedinDetail, upsertProfile } from '../scripts/lib/settings.mjs';
 import { UserError, initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
 
@@ -619,4 +639,699 @@ test('pickDetailJobs and classifyLinkedInDetailRun skip work-type place mismatch
 
   const conflicted = classified.jobs.find((entry) => entry.sourceId === '4200000104');
   assert.equal(conflicted.outcome, 'selected');
+});
+
+function makeSavedLinkedInJob(id, overrides = {}) {
+  const sourceId = id.startsWith('linkedin:') ? id.slice('linkedin:'.length) : id;
+  const fullId = `linkedin:${sourceId}`;
+  return {
+    id: fullId,
+    source: 'linkedin',
+    sourceId,
+    url: jobUrl(sourceId),
+    title: 'Flutter Engineer',
+    normalizedTitle: 'flutter engineer',
+    company: 'Acme',
+    normalizedCompany: 'acme',
+    location: 'Remote',
+    workType: 'remote',
+    postedAt: '2026-12-01',
+    firstSeenAt: '2026-12-01T00:00:00.000Z',
+    lastSeenAt: '2026-12-01T00:00:00.000Z',
+    profileIds: ['mobile'],
+    alternates: [],
+    easyApply: null,
+    applyUrl: null,
+    status: 'new',
+    closedAt: null,
+    closedReason: null,
+    score: null,
+    bestProfileId: null,
+    gaps: [],
+    hidden: false,
+    ...overrides,
+  };
+}
+
+function makeCliEnv(home) {
+  return {
+    ...process.env,
+    HOME: home,
+    CV_APPLY_HOME: home,
+    CV_APPLY_AGENT_BROWSER: join(home, 'no-agent-browser'),
+  };
+}
+
+function runCli(home, args) {
+  return spawnSync(process.execPath, [cliPath, ...args], { env: makeCliEnv(home), encoding: 'utf8' });
+}
+
+function setupDetailHome(t, { dailyCap = 10, perRun = 10, customProfiles = null } = {}) {
+  const home = mkdtempSync(join(tmpdir(), 'cv-apply-detail-rank-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  initHome(home);
+  updateDocument(home, 'config', (config) => {
+    config.browser.signedInAt = '2026-12-01T00:00:00.000Z';
+    config.companyBlocklist = ['Contoso Ltd'];
+    config.autoSubmit.dailyCap = dailyCap;
+    config.linkedinDetail = { perRun };
+  });
+  updateDocument(home, 'profiles', (doc) => {
+    const list = customProfiles ?? [
+      {
+        id: 'mobile',
+        name: 'Mobile',
+        description: 'Mobile roles',
+        cvId: 'cv-1',
+        cvTitle: 'Mobile CV',
+        search: { keywords: ['Flutter'], locations: ['Remote'], workTypes: ['remote', 'hybrid', 'onsite'] },
+      },
+    ];
+    for (const profile of list) upsertProfile(doc, profile);
+  });
+  return home;
+}
+
+function searchCardsHtml(cards) {
+  return cards
+    .map((card) => {
+      const wt = card.workType === 'onsite' ? 'On-site' : card.workType === 'hybrid' ? 'Hybrid' : card.workType === 'remote' ? 'Remote' : '';
+      const loc = wt ? `${card.location ?? 'Vietnam'} (${wt})` : (card.location ?? 'Vietnam');
+      const time = card.postedAt ? `<time datetime="${card.postedAt}">${card.postedAt}</time>` : '';
+      return `<li data-occludable-job-id="${card.id}"><a href="https://www.linkedin.com/jobs/view/${card.id}/"><strong>${card.title}</strong></a><div class="job-card-container__company-name">${card.company ?? 'Acme'}</div><div class="job-card-container__metadata-item">${loc}</div>${time}</li>`;
+    })
+    .join('\n');
+}
+
+function makeDiscoverBrowser({ cardsByUrl = {}, defaultCards = [], jobPages = {} } = {}) {
+  let currentUrl = 'https://www.linkedin.com/feed/';
+  const openedJobUrls = [];
+  return {
+    openedJobUrls,
+    open(url) {
+      currentUrl = url;
+      if (url.includes('/jobs/view/')) openedJobUrls.push(url);
+    },
+    wait() {},
+    close() {},
+    url() {
+      return currentUrl;
+    },
+    title() {
+      return 'LinkedIn Jobs';
+    },
+    cookies() {
+      return [{ name: 'li_at', value: 'x', domain: '.linkedin.com' }];
+    },
+    loadCards() {
+      const cards = cardsByUrl[currentUrl] ?? defaultCards;
+      return searchCardsHtml(cards);
+    },
+    bodyHtml() {
+      const cards = cardsByUrl[currentUrl] ?? defaultCards;
+      return cards.length > 0 ? searchCardsHtml(cards) : '<h2>No results found</h2>';
+    },
+    evaluate(script) {
+      if (script === DETAIL_READ_SCRIPT) {
+        const match = /\/jobs\/view\/(\d+)/.exec(currentUrl);
+        const id = match?.[1];
+        const page = jobPages[id] ?? { html: fixture.replaceAll(JOB_ID, id) };
+        return JSON.stringify({ url: currentUrl, html: page.html });
+      }
+      return '';
+    },
+  };
+}
+
+function chromeEntry(read) {
+  return { read, sum: readChecksum(JSON.stringify(read)) };
+}
+
+function chromeJobRead(id, overrides = {}) {
+  const html = fixture.replaceAll(JOB_ID, id);
+  const top = html.slice(html.indexOf('<section'), html.indexOf('</section>') + '</section>'.length);
+  const boxStart = html.indexOf('<span tabindex="-1" data-testid="expandable-text-box">');
+  const box = html.slice(boxStart, html.indexOf('</button></span>', boxStart) + '</button></span>'.length);
+  return {
+    url: jobUrl(id),
+    title: 'Flutter Engineer | LinkedIn',
+    links: { member: 3, guest: 0 },
+    html: [top, '<h2>About the job</h2>', box].join('\n'),
+    ...overrides,
+  };
+}
+
+test('work-type ranking orders profile workTypes, custom order, neutral unknown/conflict, unlisted soft-limit, and empty workTypes', () => {
+  const standardProfile = [{ id: 'mobile', search: { keywords: ['Flutter'], workTypes: ['remote', 'hybrid', 'onsite'] } }];
+  const mixed = [
+    candidate('4200000201', { workType: 'onsite', postedAt: '2026-12-10' }),
+    candidate('4200000202', { workType: 'hybrid', postedAt: '2026-12-09' }),
+    candidate('4200000203', { workType: 'remote', postedAt: '2026-12-01' }),
+    candidate('4200000204', { workType: 'remote', postedAt: '2026-12-05' }),
+  ];
+  const pickedStandard = pickDetailJobs(mixed, { profiles: standardProfile, limit: 10 });
+  assert.deepEqual(pickedStandard.jobs.map((j) => j.sourceId), ['4200000204', '4200000203', '4200000202', '4200000201']);
+
+  const customProfile = [{ id: 'mobile', search: { keywords: ['Flutter'], workTypes: ['hybrid', 'remote'] } }];
+  const pickedCustom = pickDetailJobs(mixed.slice(1), { profiles: customProfile, limit: 10 });
+  assert.deepEqual(pickedCustom.jobs.map((j) => j.sourceId), ['4200000202', '4200000204', '4200000203']);
+
+  const softProfile = [{ id: 'mobile', search: { keywords: ['Flutter'], workTypes: ['remote', 'hybrid'], firmLimits: { workType: false } } }];
+  const withNeutralAndUnlisted = [
+    candidate('4200000211', { workType: 'onsite', postedAt: '2026-12-12' }),
+    candidate('4200000212', { workType: null, postedAt: '2026-12-08' }),
+    candidate('4200000213', { workType: null, workTypeConflict: true, postedAt: '2026-12-11' }),
+    candidate('4200000214', { workType: 'hybrid', postedAt: '2026-12-02' }),
+    candidate('4200000215', { workType: 'remote', postedAt: '2026-12-01' }),
+  ];
+  const pickedSoft = pickDetailJobs(withNeutralAndUnlisted, { profiles: softProfile, limit: 10 });
+  assert.deepEqual(pickedSoft.jobs.map((j) => j.sourceId), ['4200000215', '4200000214', '4200000213', '4200000212', '4200000211']);
+
+  const liveJobs = Object.fromEntries(
+    withNeutralAndUnlisted.map((item) => [item.id, makeSavedLinkedInJob(item.id, item)]),
+  );
+  const distinct = withNeutralAndUnlisted.map((item) => ({ ...item, mergeOutcome: 'new', repostOf: null }));
+  const classifiedSoft = classifyLinkedInDetailRun({ sightings: 5, distinct, liveJobs, profiles: softProfile, limit: 10, perRun: 10 });
+  assert.deepEqual(classifiedSoft.picked.jobs.map((j) => j.sourceId), ['4200000215', '4200000214', '4200000213', '4200000212', '4200000211']);
+
+  const emptyWtProfile = [{ id: 'mobile', search: { keywords: ['Flutter'], workTypes: [] } }];
+  const pickedEmpty = pickDetailJobs(mixed, { profiles: emptyWtProfile, limit: 10 });
+  assert.deepEqual(pickedEmpty.jobs.map((j) => j.sourceId), ['4200000201', '4200000202', '4200000204', '4200000203']);
+});
+
+test('priority category order and category workTypes order rank ahead of unmatched jobs and respect target and usedCounts', () => {
+  const priorities = parsePriorities([
+    '# Job priorities v1',
+    '- fallback: next',
+    '',
+    '## ai',
+    '- site: linkedin',
+    '- titles: AI Engineer',
+    '- work: remote, hybrid',
+    '- target: 2',
+    '',
+    '## flutter',
+    '- site: linkedin',
+    '- titles: Flutter Engineer',
+    '- work: remote, hybrid',
+  ].join('\n'));
+
+  const runProfiles = [
+    { id: 'ai', search: { keywords: ['AI Engineer'], workTypes: ['hybrid', 'remote'] } },
+    { id: 'flutter', search: { keywords: ['Flutter Engineer'], workTypes: ['hybrid', 'remote'] } },
+    { id: 'backend', search: { keywords: ['Backend Engineer'], workTypes: ['remote', 'hybrid'] } },
+  ];
+
+  const items = [
+    candidate('4200000301', { title: 'Backend Engineer', workType: 'remote', postedAt: '2026-12-12', profileIds: ['backend'] }),
+    candidate('4200000302', { title: 'Flutter Engineer', workType: 'remote', postedAt: '2026-12-11', profileIds: ['flutter'] }),
+    candidate('4200000303', { title: 'AI Engineer', workType: 'hybrid', postedAt: '2026-12-10', profileIds: ['ai'] }),
+    candidate('4200000304', { title: 'AI Engineer', workType: 'remote', postedAt: '2026-12-01', profileIds: ['ai'] }),
+    candidate('4200000305', { title: 'AI Engineer', workType: 'hybrid', postedAt: '2026-12-02', profileIds: ['ai'] }),
+  ];
+
+  // target: 2 with 0 used -> ai takes 4200000304 (remote) and 4200000303 (newer hybrid);
+  // 4200000305 overflows behind flutter (4200000302), and backend (4200000301) is unmatched last.
+  const pickedZeroUsed = pickDetailJobs(items, { profiles: runProfiles, limit: 10, priorities, usedCounts: new Map() });
+  assert.deepEqual(
+    pickedZeroUsed.jobs.map((j) => j.sourceId),
+    ['4200000304', '4200000303', '4200000302', '4200000305', '4200000301'],
+  );
+
+  // target: 2 with 1 already used -> ai primary takes 1 (4200000304), remaining 2 overflow behind flutter.
+  const pickedOneUsed = pickDetailJobs(items, { profiles: runProfiles, limit: 10, priorities, usedCounts: new Map([['ai', 1]]) });
+  assert.deepEqual(
+    pickedOneUsed.jobs.map((j) => j.sourceId),
+    ['4200000304', '4200000302', '4200000303', '4200000305', '4200000301'],
+  );
+});
+
+test('multi-run anti-starvation increments detailDeferredCount on limit deferral, beats same-rank newer jobs, clears on save/forget, and skips 0-open runs', async (t) => {
+  const home = setupDetailHome(t, { dailyCap: 10, perRun: 2 });
+
+  const makeDetailSource = () => ({
+    source: 'linkedin',
+    describe: async (candidates, { onPage }) => {
+      for (const job of candidates) {
+        const parsed = parseJobPage(fixture.replaceAll(JOB_ID, job.sourceId), job.sourceId);
+        await onPage({
+          job,
+          url: jobUrl(job.sourceId),
+          text: parsed.description,
+          detail: { easyApply: parsed.easyApply, applyUrl: parsed.applyUrl, workType: parsed.workType, workTypeConflict: parsed.workTypeConflict },
+          failure: null,
+        });
+      }
+      return {
+        descriptionSource: 'detail-page',
+        limit: 2,
+        texts: new Map(candidates.map((j) => [j.id, 'desc'])),
+        details: new Map(),
+        failed: [],
+        failures: [],
+        deferred: 0,
+        opened: candidates.length,
+        reason: null,
+        stop: null,
+      };
+    },
+  });
+
+  // Run 1: 3 remote jobs and 1 hybrid job with perRun=2.
+  // Selected: 4200000403 (newest remote), 4200000402 (next remote).
+  // Deferred with reason 'limit': 4200000401 (older remote) and 4200000404 (hybrid).
+  const run1Summary = newRunSummary({ startedAt: '2026-12-01T10:00:00.000Z', pages: 1, headed: false, profileIds: ['mobile'], browser: 'agent-browser' });
+  run1Summary.sources.push({ source: 'linkedin', label: 'LinkedIn', status: 'ok', complete: true, reason: null, found: 0, new: 0, seenAgain: 0, reposts: 0, blocked: 0, closed: 0 });
+  const cardsRun1 = [
+    { id: '4200000401', source: 'linkedin', url: jobUrl('4200000401'), title: 'Flutter Engineer', company: 'Acme 1', location: 'Remote (Remote)', workType: 'remote', postedAt: '2026-11-28', easyApply: null },
+    { id: '4200000402', source: 'linkedin', url: jobUrl('4200000402'), title: 'Flutter Engineer', company: 'Acme 2', location: 'Remote (Remote)', workType: 'remote', postedAt: '2026-11-29', easyApply: null },
+    { id: '4200000403', source: 'linkedin', url: jobUrl('4200000403'), title: 'Flutter Engineer', company: 'Acme 3', location: 'Remote (Remote)', workType: 'remote', postedAt: '2026-11-30', easyApply: null },
+    { id: '4200000404', source: 'linkedin', url: jobUrl('4200000404'), title: 'Flutter Engineer', company: 'Acme 4', location: 'HCMC (Hybrid)', workType: 'hybrid', postedAt: '2026-12-01', easyApply: null },
+  ].map((card) => ({ profileId: 'mobile', card }));
+
+  await finishRun({
+    home,
+    summary: run1Summary,
+    found: cardsRun1,
+    scopes: [],
+    blocklist: [],
+    clock: () => new Date('2026-12-01T10:05:00.000Z'),
+    sources: [makeDetailSource()],
+    detail: () => ({ limit: 2, perRun: 2, reason: null }),
+  });
+
+  const jobsAfterRun1 = readDocument(home, 'jobs').jobs;
+  assert.equal(jobsAfterRun1['linkedin:4200000401'].detailDeferredCount, 1);
+  assert.equal(jobsAfterRun1['linkedin:4200000404'].detailDeferredCount, 1);
+  assert.equal(jobsAfterRun1['linkedin:4200000402'].detailDeferredCount, undefined);
+
+  // Zero-open run (cap-zero / detail set 0) must NOT increment detailDeferredCount
+  const zeroOpenSummary = newRunSummary({ startedAt: '2026-12-01T14:00:00.000Z', pages: 1, headed: false, profileIds: ['mobile'], browser: 'agent-browser' });
+  zeroOpenSummary.sources.push({ source: 'linkedin', label: 'LinkedIn', status: 'ok', complete: true, reason: null, found: 0, new: 0, seenAgain: 0, reposts: 0, blocked: 0, closed: 0 });
+  await finishRun({
+    home,
+    summary: zeroOpenSummary,
+    found: cardsRun1,
+    scopes: [],
+    blocklist: [],
+    clock: () => new Date('2026-12-01T14:05:00.000Z'),
+    sources: [],
+    detail: () => ({ limit: 0, perRun: 0, reason: null }),
+  });
+  assert.equal(readDocument(home, 'jobs').jobs['linkedin:4200000401'].detailDeferredCount, 1);
+  assert.equal(readDocument(home, 'jobs').jobs['linkedin:4200000404'].detailDeferredCount, 1);
+
+  // Run 2: brand-new remote job 4200000405 (newer postedAt) and brand-new remote 4200000406.
+  // Deferred remote 4200000401 (detailDeferredCount=1) beats brand-new remote 4200000405 & 4200000406;
+  // Deferred hybrid 4200000404 (detailDeferredCount=1) does NOT jump ahead of remote 4200000405/4200000406.
+  const run2Summary = newRunSummary({ startedAt: '2026-12-02T10:00:00.000Z', pages: 1, headed: false, profileIds: ['mobile'], browser: 'agent-browser' });
+  run2Summary.sources.push({ source: 'linkedin', label: 'LinkedIn', status: 'ok', complete: true, reason: null, found: 0, new: 0, seenAgain: 0, reposts: 0, blocked: 0, closed: 0 });
+  const cardsRun2 = [
+    ...cardsRun1.map((c) => c.card),
+    { id: '4200000405', source: 'linkedin', url: jobUrl('4200000405'), title: 'Flutter Engineer', company: 'Acme 5', location: 'Remote (Remote)', workType: 'remote', postedAt: '2026-12-02', easyApply: null },
+    { id: '4200000406', source: 'linkedin', url: jobUrl('4200000406'), title: 'Flutter Engineer', company: 'Acme 6', location: 'Remote (Remote)', workType: 'remote', postedAt: '2026-12-02', easyApply: null },
+  ].map((card) => ({ profileId: 'mobile', card }));
+
+  const res2 = await finishRun({
+    home,
+    summary: run2Summary,
+    found: cardsRun2,
+    scopes: [],
+    blocklist: [],
+    clock: () => new Date('2026-12-02T10:05:00.000Z'),
+    sources: [makeDetailSource()],
+    detail: () => ({ limit: 2, perRun: 2, reason: null }),
+  });
+
+  const savedInRun2 = res2.summary.descriptions.jobPages.jobs.filter((e) => e.outcome === 'saved').map((e) => e.sourceId);
+  assert.deepEqual(savedInRun2, ['4200000401', '4200000405']);
+  const jobsAfterRun2 = readDocument(home, 'jobs').jobs;
+  // Saved job has detailDeferredCount cleared; deferred jobs incremented
+  assert.equal(jobsAfterRun2['linkedin:4200000401'].detailDeferredCount, undefined);
+  assert.ok(jobsAfterRun2['linkedin:4200000401'].descriptionFile);
+  assert.equal(jobsAfterRun2['linkedin:4200000406'].detailDeferredCount, 1);
+  assert.equal(jobsAfterRun2['linkedin:4200000404'].detailDeferredCount, 2);
+
+  // Forgetting a deferred job also clears detailDeferredCount
+  forgetDescription(home, 'linkedin:4200000404', { now: '2026-12-02T11:00:00.000Z' });
+  assert.equal(readDocument(home, 'jobs').jobs['linkedin:4200000404'].detailDeferredCount, undefined);
+
+  // Direct writeJobDescription clears detailDeferredCount and detailRequestedAt
+  updateDocument(home, 'jobs', (doc) => {
+    const job = makeSavedLinkedInJob('4200000407', { detailDeferredCount: 3, detailRequestedAt: '2026-12-02T09:00:00.000Z' });
+    doc.jobs[job.id] = job;
+    assert.equal(writeJobDescription(home, job, 'Saved description', { source: 'pasted', now: '2026-12-02T12:00:00.000Z' }), true);
+    assert.equal(job.detailDeferredCount, undefined);
+    assert.equal(job.detailRequestedAt, undefined);
+  });
+});
+
+test('detail request/requests/clear and --job CLI validation enforce bounds and eligibility rules', (t) => {
+  const home = setupDetailHome(t);
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs['linkedin:4200000501'] = makeSavedLinkedInJob('4200000501', { title: 'Saved 1' });
+    doc.jobs['linkedin:4200000502'] = makeSavedLinkedInJob('4200000502', { title: 'Saved 2' });
+    doc.jobs['linkedin:4200000503'] = makeSavedLinkedInJob('4200000503', { title: 'Saved 3' });
+    doc.jobs['linkedin:4200000504'] = makeSavedLinkedInJob('4200000504', { title: 'Saved 4' });
+    doc.jobs['linkedin:4200000505'] = makeSavedLinkedInJob('4200000505', { title: 'Saved 5' });
+    doc.jobs['greenhouse:gh-1'] = { id: 'greenhouse:gh-1', source: 'greenhouse', sourceId: 'gh-1', status: 'new', title: 'GH' };
+    doc.jobs['linkedin:bad'] = makeSavedLinkedInJob('bad', { sourceId: 'bad' });
+    doc.jobs['linkedin:4200000506'] = makeSavedLinkedInJob('4200000506', { descriptionFile: 'descriptions/linkedin_4200000506.txt' });
+    doc.jobs['linkedin:4200000507'] = makeSavedLinkedInJob('4200000507', { descriptionForgottenAt: '2026-12-01T00:00:00.000Z' });
+    doc.jobs['linkedin:4200000508'] = makeSavedLinkedInJob('4200000508', { status: 'skipped' });
+    doc.jobs['linkedin:4200000509'] = makeSavedLinkedInJob('4200000509', { status: 'new' });
+    doc.jobs['linkedin:4200000510'] = makeSavedLinkedInJob('4200000510', { company: 'Contoso Ltd', normalizedCompany: normalizeCompanyName('Contoso Ltd') });
+  });
+  updateDocument(home, 'applications', (doc) => {
+    doc.applications.push({ jobId: 'linkedin:4200000509', appliedDate: '2026-12-01', status: 'applied' });
+  });
+
+  // Invalid single requests
+  assert.equal(MAX_REQUESTED_DETAIL_JOBS, 4);
+  for (const [id, pattern] of [
+    ['linkedin:4200009999', /not found/],
+    ['greenhouse:gh-1', /not a LinkedIn job/],
+    ['linkedin:bad', /valid LinkedIn job id/],
+    ['linkedin:4200000506', /already has a saved description/],
+    ['linkedin:4200000507', /forgotten/],
+    ['linkedin:4200000508', /status "skipped"/],
+    ['linkedin:4200000509', /already applied/],
+    ['linkedin:4200000510', /blocklisted company/],
+  ]) {
+    const res = runCli(home, ['detail', 'request', id]);
+    assert.equal(res.status, 2, `${id}: ${res.stdout} ${res.stderr}`);
+    assert.match(JSON.parse(res.stderr).error, pattern);
+  }
+
+  // > 4 in one CLI call rejected without mutating
+  const five = runCli(home, ['detail', 'request', 'linkedin:4200000501', 'linkedin:4200000502', 'linkedin:4200000503', 'linkedin:4200000504', 'linkedin:4200000505']);
+  assert.equal(five.status, 2);
+  assert.match(five.stderr, /At most 4/);
+  assert.equal(listRequestedDetailJobs(home).count, 0);
+
+  // Queue 2, then 2 more (total 4), then try 5th -> rejected cleanly
+  const q1 = runCli(home, ['detail', 'request', 'linkedin:4200000501', 'linkedin:4200000502']);
+  assert.equal(q1.status, 0, q1.stderr);
+  assert.equal(JSON.parse(q1.stdout).count, 2);
+
+  const q2 = runCli(home, ['detail', 'request', 'linkedin:4200000503', 'linkedin:4200000504']);
+  assert.equal(q2.status, 0, q2.stderr);
+  assert.equal(JSON.parse(q2.stdout).count, 4);
+
+  const q5 = runCli(home, ['detail', 'request', 'linkedin:4200000505']);
+  assert.equal(q5.status, 2);
+  assert.match(q5.stderr, /currently 4 queued/);
+
+  const listed = runCli(home, ['detail', 'requests']);
+  assert.equal(listed.status, 0, listed.stderr);
+  assert.deepEqual(
+    JSON.parse(listed.stdout).requested.map((r) => r.jobId),
+    ['linkedin:4200000501', 'linkedin:4200000502', 'linkedin:4200000503', 'linkedin:4200000504'],
+  );
+
+  // Clear one, then clear all
+  const clearOne = runCli(home, ['detail', 'clear', 'linkedin:4200000502']);
+  assert.equal(clearOne.status, 0, clearOne.stderr);
+  assert.deepEqual(JSON.parse(clearOne.stdout).cleared, ['linkedin:4200000502']);
+  assert.equal(JSON.parse(clearOne.stdout).remaining.length, 3);
+
+  const clearAll = runCli(home, ['detail', 'clear']);
+  assert.equal(clearAll.status, 0, clearAll.stderr);
+  assert.deepEqual(JSON.parse(clearAll.stdout).remaining, []);
+  assert.equal(listRequestedDetailJobs(home).count, 0);
+  assert.deepEqual(clearRequestedDetailJobs(home, []).cleared, []);
+
+  // CLI --job rejections on disallowed commands / multiple --job on single-job commands
+  const badPlan = runCli(home, ['discover', 'plan', '--job', 'linkedin:4200000501']);
+  assert.equal(badPlan.status, 2);
+  assert.match(badPlan.stderr, /not discover plan\/ingest/);
+
+  const badIngest = runCli(home, ['discover', 'ingest', '--job', 'linkedin:4200000501']);
+  assert.equal(badIngest.status, 2);
+  assert.match(badIngest.stderr, /not discover plan\/ingest/);
+
+  const badQList = runCli(home, ['question', 'list', '--job', 'linkedin:4200000501', '--job', 'linkedin:4200000502']);
+  assert.equal(badQList.status, 2);
+  assert.match(badQList.stderr, /only once/);
+
+  const badQForget = runCli(home, ['question', 'forget', 'q-123456789012', '--job', 'linkedin:4200000501', '--job', 'linkedin:4200000502']);
+  assert.equal(badQForget.status, 2);
+  assert.match(badQForget.stderr, /only once/);
+
+  const badPdfGen = runCli(home, ['pdf', 'generate', 'mobile', '--job', 'linkedin:4200000501', '--job', 'linkedin:4200000502']);
+  assert.equal(badPdfGen.status, 2);
+  assert.match(badPdfGen.stderr, /only once/);
+
+  const badStatus = runCli(home, ['status', '--job', 'linkedin:4200000501']);
+  assert.equal(badStatus.status, 2);
+});
+
+test('discover --job and detail request read saved off-card LinkedIn jobs first while enforcing all limits, caps, and gates', async (t) => {
+  // 1. --job rejected before browser opens when LinkedIn is excluded
+  const homeNoLi = setupDetailHome(t);
+  updateDocument(homeNoLi, 'jobs', (doc) => {
+    doc.jobs['linkedin:4200000601'] = makeSavedLinkedInJob('4200000601');
+  });
+  let openedNoLi = false;
+  await assert.rejects(
+    () =>
+      discover({
+        home: homeNoLi,
+        sources: ['greenhouse'],
+        readJobIds: ['linkedin:4200000601'],
+        agentBrowserVersion: '0.38.1',
+        browserFactory: () => ({ open() { openedNoLi = true; } }),
+        clock: () => new Date('2026-12-02T10:00:00.000Z'),
+      }),
+    (err) => err instanceof UserError && /only when LinkedIn is included/.test(err.message),
+  );
+  assert.equal(openedNoLi, false);
+
+  // 2. Request 4 saved off-card jobs (including cross-profile / non-matching title) when limit=2:
+  //    only 2 pages open, remaining 2 keep detailRequestedAt; opened 2 clear detailRequestedAt.
+  const home = setupDetailHome(t, { dailyCap: 10, perRun: 2 });
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs['linkedin:4200000601'] = makeSavedLinkedInJob('4200000601', { title: 'Unrelated Staff Role', profileIds: ['other'], workType: 'onsite' });
+    doc.jobs['linkedin:4200000602'] = makeSavedLinkedInJob('4200000602', { title: 'Saved Older 2', profileIds: [] });
+    doc.jobs['linkedin:4200000603'] = makeSavedLinkedInJob('4200000603', { title: 'Saved Older 3' });
+    doc.jobs['linkedin:4200000604'] = makeSavedLinkedInJob('4200000604', { title: 'Saved Older 4' });
+    // Stale queued job (already described) should be cleared cleanly on run
+    doc.jobs['linkedin:4200000605'] = makeSavedLinkedInJob('4200000605', {
+      descriptionFile: 'descriptions/linkedin_4200000605.txt',
+      detailRequestedAt: '2026-12-01T00:00:00.000Z',
+    });
+  });
+  requestDetailJobs(home, ['linkedin:4200000602', '4200000603'.replace(/^/, 'linkedin:'), 'linkedin:4200000604'], { now: '2026-12-01T09:00:00.000Z' });
+
+  const browser = makeDiscoverBrowser({
+    defaultCards: [{ id: '4200000699', title: 'Flutter Engineer', company: 'Acme', workType: 'remote', postedAt: '2026-12-02' }],
+  });
+  const run1 = await discover({
+    home,
+    readJobIds: ['linkedin:4200000601'],
+    agentBrowserVersion: '0.38.1',
+    browserFactory: () => browser,
+    sleep: async () => {},
+    random: () => 0,
+    clock: () => new Date('2026-12-02T10:00:00.000Z'),
+    timeZone: 'UTC',
+  });
+  assert.equal(run1.exitCode, 0);
+  assert.equal(run1.summary.descriptions.jobPages.opened, 2);
+  assert.equal(run1.summary.descriptions.jobPages.saved, 2);
+  assert.deepEqual(browser.openedJobUrls, [jobUrl('4200000601'), jobUrl('4200000602')]);
+
+  const jobsAfter1 = readDocument(home, 'jobs').jobs;
+  assert.ok(jobsAfter1['linkedin:4200000601'].descriptionFile);
+  assert.equal(jobsAfter1['linkedin:4200000601'].detailRequestedAt, undefined);
+  assert.ok(jobsAfter1['linkedin:4200000602'].descriptionFile);
+  assert.equal(jobsAfter1['linkedin:4200000602'].detailRequestedAt, undefined);
+  assert.equal(jobsAfter1['linkedin:4200000603'].detailRequestedAt, '2026-12-01T09:00:00.001Z');
+  assert.equal(jobsAfter1['linkedin:4200000604'].detailRequestedAt, '2026-12-01T09:00:00.002Z');
+  assert.equal(jobsAfter1['linkedin:4200000605'].detailRequestedAt, undefined);
+  assert.equal(jobsAfter1['linkedin:4200000603'].detailDeferredCount, 1);
+
+  // 3. 2-hour discovery gap is still enforced even with --job
+  await assert.rejects(
+    () =>
+      discover({
+        home,
+        readJobIds: ['linkedin:4200000603'],
+        agentBrowserVersion: '0.38.1',
+        browserFactory: () => makeDiscoverBrowser(),
+        clock: () => new Date(Date.parse('2026-12-02T10:00:00.000Z') + LINKEDIN_DISCOVERY_GAP_MS - 60_000),
+        timeZone: 'UTC',
+      }),
+    UserError,
+  );
+
+  // 4. Cap === 0, detail set 0, and daily page budget exhausted open 0 pages even when queued/inline requested
+  const zeroCapHome = setupDetailHome(t, { dailyCap: 0, perRun: 10 });
+  updateDocument(zeroCapHome, 'jobs', (doc) => {
+    doc.jobs['linkedin:4200000701'] = makeSavedLinkedInJob('4200000701');
+  });
+  const zeroCapBrowser = makeDiscoverBrowser({ defaultCards: [] });
+  const zeroCapRun = await discover({
+    home: zeroCapHome,
+    readJobIds: ['linkedin:4200000701'],
+    agentBrowserVersion: '0.38.1',
+    browserFactory: () => zeroCapBrowser,
+    sleep: async () => {},
+    random: () => 0,
+    clock: () => new Date('2026-12-02T10:00:00.000Z'),
+    timeZone: 'UTC',
+  });
+  assert.equal(zeroCapRun.summary.descriptions.jobPages.opened, 0);
+  assert.deepEqual(zeroCapBrowser.openedJobUrls, []);
+
+  // Daily page budget exhausted after search page
+  const budgetHome = setupDetailHome(t, { dailyCap: 10, perRun: 10 });
+  updateDocument(budgetHome, 'jobs', (doc) => {
+    doc.jobs['linkedin:4200000702'] = makeSavedLinkedInJob('4200000702');
+  });
+  updateDocument(budgetHome, 'pending', (doc) => {
+    doc.limits = { linkedin: { dailyPageLoads: { utcDate: '2026-12-02', count: LINKEDIN_DAILY_PAGE_LIMIT - 1 } } };
+  });
+  const budgetBrowser = makeDiscoverBrowser({ defaultCards: [] });
+  const budgetRun = await discover({
+    home: budgetHome,
+    readJobIds: ['linkedin:4200000702'],
+    agentBrowserVersion: '0.38.1',
+    browserFactory: () => budgetBrowser,
+    sleep: async () => {},
+    random: () => 0,
+    clock: () => new Date('2026-12-02T10:00:00.000Z'),
+    timeZone: 'UTC',
+  });
+  assert.equal(budgetRun.summary.descriptions.jobPages.opened, 0);
+  assert.deepEqual(budgetBrowser.openedJobUrls, []);
+
+  // detail set 0 and active rest open 0 pages
+  const offHome = setupDetailHome(t, { dailyCap: 10, perRun: 0 });
+  updateDocument(offHome, 'jobs', (doc) => {
+    doc.jobs['linkedin:4200000704'] = makeSavedLinkedInJob('4200000704');
+  });
+  const offBrowser = makeDiscoverBrowser({ defaultCards: [] });
+  const offRun = await discover({
+    home: offHome,
+    readJobIds: ['linkedin:4200000704'],
+    agentBrowserVersion: '0.38.1',
+    browserFactory: () => offBrowser,
+    sleep: async () => {},
+    random: () => 0,
+    clock: () => new Date('2026-12-02T10:00:00.000Z'),
+    timeZone: 'UTC',
+  });
+  assert.equal(offRun.summary.descriptions.jobPages.opened, 0);
+  assert.deepEqual(offBrowser.openedJobUrls, []);
+
+  const restHome = setupDetailHome(t, { dailyCap: 10, perRun: 10 });
+  updateDocument(restHome, 'jobs', (doc) => {
+    doc.jobs['linkedin:4200000705'] = makeSavedLinkedInJob('4200000705');
+  });
+  updateDocument(restHome, 'pending', (doc) => {
+    doc.limits = { linkedin: { rest: { kind: 'linkedin-refused', until: '2026-12-03T10:00:00.000Z', streak: 1 } } };
+  });
+  await assert.rejects(
+    () =>
+      discover({
+        home: restHome,
+        readJobIds: ['linkedin:4200000705'],
+        agentBrowserVersion: '0.38.1',
+        browserFactory: () => makeDiscoverBrowser(),
+        clock: () => new Date('2026-12-02T10:00:00.000Z'),
+        timeZone: 'UTC',
+      }),
+    UserError,
+  );
+
+  // 5. Failed requested job clears detailRequestedAt
+  const failHome = setupDetailHome(t, { dailyCap: 10, perRun: 10 });
+  updateDocument(failHome, 'jobs', (doc) => {
+    doc.jobs['linkedin:4200000703'] = makeSavedLinkedInJob('4200000703');
+  });
+  requestDetailJobs(failHome, ['linkedin:4200000703'], { now: '2026-12-01T00:00:00.000Z' });
+  const failBrowser = makeDiscoverBrowser({
+    defaultCards: [],
+    jobPages: { '4200000703': { html: '<div>no description</div>' } },
+  });
+  const failRun = await discover({
+    home: failHome,
+    agentBrowserVersion: '0.38.1',
+    browserFactory: () => failBrowser,
+    sleep: async () => {},
+    random: () => 0,
+    clock: () => new Date('2026-12-02T10:00:00.000Z'),
+    timeZone: 'UTC',
+  });
+  assert.equal(failRun.summary.descriptions.jobPages.failed, 1);
+  assert.equal(readDocument(failHome, 'jobs').jobs['linkedin:4200000703'].detailRequestedAt, undefined);
+});
+
+test('Chrome discover detail plan and ingest honor persisted requests, inline --job, and deferral counts without mutating on plan', async (t) => {
+  const home = setupDetailHome(t, { dailyCap: 10, perRun: 2 });
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs['linkedin:4200000801'] = makeSavedLinkedInJob('4200000801', { title: 'Saved Off-Card 1', profileIds: ['other'] });
+    doc.jobs['linkedin:4200000802'] = makeSavedLinkedInJob('4200000802', { title: 'Saved Persisted 2' });
+    doc.jobs['linkedin:4200000803'] = makeSavedLinkedInJob('4200000803', { title: 'Saved Persisted 3' });
+  });
+  requestDetailJobs(home, ['linkedin:4200000802', 'linkedin:4200000803'], { now: '2026-12-02T00:00:00.000Z' });
+
+  const searchPlan = planChromeRun({ home, pages: '1', clock: () => new Date('2026-12-03T08:00:00.000Z'), timeZone: 'UTC' });
+  const searchCard = {
+    id: '4200000804',
+    hidden: 'Flutter Engineer',
+    lines: ['Flutter Engineer (Verified job)', 'Acme', 'Remote (Remote)', 'Easy Apply'],
+    link: null,
+    time: null,
+  };
+  const ingestSearch = await ingestChromeRun({
+    home,
+    pages: '1',
+    clock: () => new Date('2026-12-03T08:00:00.000Z'),
+    timeZone: 'UTC',
+    input: {
+      planId: searchPlan.planId,
+      session: chromeEntry({ url: 'https://www.linkedin.com/feed/', title: 'Feed | LinkedIn', links: { member: 3, guest: 0 }, locationLabel: null, headings: [], cards: [] }),
+      pages: searchPlan.targets.map((target) => ({
+        n: target.n,
+        ...chromeEntry({ url: target.url, title: 'Flutter jobs | LinkedIn', links: { member: 3, guest: 0 }, locationLabel: null, headings: [], cards: [searchCard] }),
+      })),
+    },
+  });
+  const runId = ingestSearch.summary.id;
+
+  // Read-only plan with inline --job 4200000801 + persisted 4200000802, 4200000803 + search card 4200000804
+  const detailPlan = planChromeDetails({ home, runId, readJobIds: ['linkedin:4200000801'], clock: () => new Date('2026-12-03T08:05:00.000Z'), timeZone: 'UTC' });
+  assert.deepEqual(detailPlan.targets.map((tgt) => tgt.jobId), ['linkedin:4200000801', 'linkedin:4200000802']);
+  assert.equal(detailPlan.deferred, 2);
+  // Plan must remain read-only
+  assert.equal(readDocument(home, 'jobs').jobs['linkedin:4200000802'].detailRequestedAt, '2026-12-02T00:00:00.000Z');
+  assert.equal(readDocument(home, 'jobs').jobs['linkedin:4200000803'].detailDeferredCount, undefined);
+
+  const detailIngest = await ingestChromeDetails({
+    home,
+    runId,
+    readJobIds: ['linkedin:4200000801'],
+    clock: () => new Date('2026-12-03T08:10:00.000Z'),
+    timeZone: 'UTC',
+    input: {
+      planId: detailPlan.planId,
+      pages: [
+        { n: 0, ...chromeEntry(chromeJobRead('4200000801')) },
+        { n: 1, ...chromeEntry(chromeJobRead('4200000802')) },
+      ],
+    },
+  });
+  assert.equal(detailIngest.exitCode, 0);
+  assert.equal(detailIngest.summary.descriptions.jobPages.saved, 2);
+  assert.equal(detailIngest.summary.descriptions.jobPages.deferred, 2);
+
+  const finalJobs = readDocument(home, 'jobs').jobs;
+  assert.ok(finalJobs['linkedin:4200000801'].descriptionFile);
+  assert.ok(finalJobs['linkedin:4200000802'].descriptionFile);
+  assert.equal(finalJobs['linkedin:4200000802'].detailRequestedAt, undefined);
+  assert.equal(finalJobs['linkedin:4200000803'].detailRequestedAt, '2026-12-02T00:00:00.001Z');
+  assert.equal(finalJobs['linkedin:4200000803'].detailDeferredCount, 1);
+  assert.equal(finalJobs['linkedin:4200000804'].detailDeferredCount, 1);
 });

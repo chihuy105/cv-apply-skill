@@ -14,7 +14,7 @@ import {
   updateLinkedInAccess,
 } from './linkedin-guard.mjs';
 import { buildSearchUrls } from './search-url.mjs';
-import { buildCard, cleanText } from './jobs.mjs';
+import { buildCard, cleanText, appliedJobIds } from './jobs.mjs';
 import { linkedinDetailToday, listBoards } from './settings.mjs';
 import { countPriorityUsedToday, orderLinkedInProfiles, readPriorities } from './priorities.mjs';
 import { normalizeLimits, systemTimeZone } from './apply-limits.mjs';
@@ -22,6 +22,7 @@ import { boardSources } from './ats.mjs';
 import {
   DETAIL_BUDGET_REASON,
   DETAIL_FINDER_SOURCE,
+  MAX_REQUESTED_DETAIL_JOBS,
   TOP_CARD_BADGE_SOURCE,
   classifyLinkedInDetailRun,
   detailPageUrl,
@@ -29,6 +30,8 @@ import {
   jobIdOfUrl,
   readDetailPages,
   reconcileDetailOutcome,
+  resolveRequestedDetailIds,
+  validateRequestedDetailJobs,
 } from './linkedin-detail.mjs';
 import {
   CARD_FINDER_SOURCE,
@@ -533,7 +536,7 @@ function detailRunInputs(run, liveJobs) {
   };
 }
 
-function buildDetailPlan(home, runId, { clock = () => new Date(), timeZone = systemTimeZone() } = {}) {
+function buildDetailPlan(home, runId, { readJobIds = [], clock = () => new Date(), timeZone = systemTimeZone() } = {}) {
   const priorities = readPriorities(home);
   const run = loadChromeRun(home, runId);
   const nowIso = clock().toISOString();
@@ -550,6 +553,18 @@ function buildDetailPlan(home, runId, { clock = () => new Date(), timeZone = sys
   const profileIds = Array.isArray(run.options.profileIds) ? run.options.profileIds : [];
   const profiles = readDocument(home, 'profiles').profiles.filter((profile) => profileIds.includes(profile.id));
   const liveJobs = readDocument(home, 'jobs').jobs;
+  const appliedIds = appliedJobIds(applicationsDoc, { jobs: liveJobs });
+  const validatedReadJobIds =
+    Array.isArray(readJobIds) && readJobIds.length > 0
+      ? validateRequestedDetailJobs(readJobIds, { liveJobs, blocklist: config.companyBlocklist, appliedIds, max: MAX_REQUESTED_DETAIL_JOBS })
+      : [];
+  const { requestedIds, staleIds } = resolveRequestedDetailIds({
+    inlineIds: validatedReadJobIds,
+    liveJobs,
+    blocklist: config.companyBlocklist,
+    appliedIds,
+    max: MAX_REQUESTED_DETAIL_JOBS,
+  });
   const inputs = detailRunInputs(run, liveJobs);
   const usedCounts = priorities
     ? countPriorityUsedToday({ priorities, applicationsDoc, pendingDoc, jobsDoc: { jobs: liveJobs }, now: nowIso, timeZone })
@@ -570,6 +585,8 @@ function buildDetailPlan(home, runId, { clock = () => new Date(), timeZone = sys
       checkLastSeen: inputs.checkLastSeen,
       priorities,
       usedCounts,
+      requestedJobIds: requestedIds,
+      appliedIds,
     });
   const rankedClass = classify(today.perRun);
   const planClass = today.limit === today.perRun ? rankedClass : classify(today.limit);
@@ -588,11 +605,11 @@ function buildDetailPlan(home, runId, { clock = () => new Date(), timeZone = sys
     targets: detailTargets(picked.jobs),
     readScript: CHROME_DETAIL_READ_SCRIPT,
   };
-  return { picked, ranked, eligible, plan, classify };
+  return { picked, ranked, eligible, plan, classify, staleRequestedIds: staleIds };
 }
 
-export function planChromeDetails({ home, runId, clock = () => new Date(), timeZone = systemTimeZone() }) {
-  return buildDetailPlan(home, runId, { clock, timeZone }).plan;
+export function planChromeDetails({ home, runId, readJobIds = [], clock = () => new Date(), timeZone = systemTimeZone() }) {
+  return buildDetailPlan(home, runId, { readJobIds, clock, timeZone }).plan;
 }
 
 function detailReads(input, plan, picked) {
@@ -612,8 +629,8 @@ function detailReads(input, plan, picked) {
   });
 }
 
-export async function ingestChromeDetails({ home, runId, input, clock = () => new Date(), timeZone = systemTimeZone() }) {
-  const { picked, ranked, eligible, plan, classify } = buildDetailPlan(home, runId, { clock, timeZone });
+export async function ingestChromeDetails({ home, runId, readJobIds = [], input, clock = () => new Date(), timeZone = systemTimeZone() }) {
+  const { picked, ranked, eligible, plan, classify, staleRequestedIds } = buildDetailPlan(home, runId, { readJobIds, clock, timeZone });
   if (!isObject(input)) throw new UserError('The detail ingest input must be one JSON object with planId and pages.');
   let jobs = input.planId === plan.planId ? picked.jobs : null;
   let limit = plan.limit;
@@ -658,21 +675,50 @@ export async function ingestChromeDetails({ home, runId, input, clock = () => ne
     const notes = result.reason ? [result.reason] : [];
     if (short) notes.push(DETAIL_BUDGET_REASON);
     notes.push(...saver.counts.errors);
+    const prelimReason = notes.length > 0 ? notes.join(' ') : null;
+    const prelimReconciled = reconcileDetailOutcome({
+      counts: effectiveClass.counts,
+      jobs: effectiveClass.jobs,
+      tierById: effectiveClass.tierById,
+      result: { ...result, reason: prelimReason },
+      savedIds: saver.savedIds,
+    });
+    const deferredIds =
+      result.opened > 0
+        ? [...new Set(prelimReconciled.jobs.filter((entry) => entry.outcome === 'deferred' && (entry.reason === 'limit' || entry.reason === 'budget')).map((entry) => entry.jobId))]
+        : [];
+    const clearRequestedIds = [
+      ...new Set([
+        ...staleRequestedIds,
+        ...prelimReconciled.jobs.filter((entry) => ['saved', 'failed', 'already-described', 'excluded'].includes(entry.outcome)).map((entry) => entry.jobId),
+      ]),
+    ];
     let removed = 0;
     try {
-      removed = saveDescriptionReads(home, { textsBySource: new Map(), details: new Map(), failed: [], now: clock().toISOString(), observedAt: run.startedAt }).removed;
+      removed = saveDescriptionReads(home, {
+        textsBySource: new Map(),
+        details: new Map(),
+        failed: [],
+        deferredIds,
+        clearRequestedIds,
+        now: clock().toISOString(),
+        observedAt: run.startedAt,
+      }).removed;
     } catch (err) {
       notes.push(`jobs.json was not updated with job descriptions: ${err instanceof Error ? err.message : String(err)}`);
     }
     const saved = saver.counts.saved;
     const finalReason = notes.length > 0 ? notes.join(' ') : null;
-    const reconciled = reconcileDetailOutcome({
-      counts: effectiveClass.counts,
-      jobs: effectiveClass.jobs,
-      tierById: effectiveClass.tierById,
-      result: { ...result, reason: finalReason },
-      savedIds: saver.savedIds,
-    });
+    const reconciled =
+      finalReason === prelimReason
+        ? prelimReconciled
+        : reconcileDetailOutcome({
+            counts: effectiveClass.counts,
+            jobs: effectiveClass.jobs,
+            tierById: effectiveClass.tierById,
+            result: { ...result, reason: finalReason },
+            savedIds: saver.savedIds,
+          });
     Object.assign(run.descriptions.jobPages, {
       limit,
       opened: result.opened,

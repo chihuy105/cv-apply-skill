@@ -124,6 +124,8 @@ export function writeJobDescription(home, job, text, { source, now }) {
   delete job.descriptionFailedAt;
   delete job.descriptionFailedReason;
   delete job.descriptionForgottenAt;
+  delete job.detailDeferredCount;
+  delete job.detailRequestedAt;
   return true;
 }
 
@@ -275,6 +277,8 @@ export function forgetDescription(home, jobId, { now = new Date().toISOString() 
     const forgotten = removeDescriptionFile(home, job);
     delete job.descriptionFailedAt;
     delete job.descriptionFailedReason;
+    delete job.detailDeferredCount;
+    delete job.detailRequestedAt;
     job.descriptionForgottenAt = now;
     return { id: job.id, forgotten };
   });
