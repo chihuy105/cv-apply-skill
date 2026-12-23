@@ -31,6 +31,7 @@ import { acceptsBoardDescription, pruneDescriptions, saveBoardDescriptions } fro
 import { boardSources } from './ats.mjs';
 import { emptyItviecPagesResult, vnSources } from './vn-boards.mjs';
 import { classifyLinkedInDetailRun, collectLinkedInSightings, emptyDetailResult, emptyJobPageCounts, readLinkedInDetails, reconcileDetailOutcome } from './linkedin-detail.mjs';
+import { countPriorityUsedToday, orderLinkedInProfiles, readPriorities } from './priorities.mjs';
 
 export const EXIT_CODES = { completed: 0, failed: 1, stopped: 3, 'layout-unrecognised': 4, 'location-ignored': 4 };
 export const DEFAULT_TIMEOUTS = { open: 60000, eval: 120000, close: 15000, other: 30000 };
@@ -849,6 +850,17 @@ async function readDescriptionsOneByOne({ home, summary, sources, candidates, it
   let linkedinCandidates = [];
   if (linkedinContext) {
     const liveJobs = readOptionalDocument(home, 'jobs').jobs ?? {};
+    const priorities = linkedinContext.priorities ?? null;
+    const usedCounts = priorities
+      ? countPriorityUsedToday({
+          priorities,
+          applicationsDoc: readOptionalDocument(home, 'applications'),
+          pendingDoc: readOptionalDocument(home, 'pending'),
+          jobsDoc: { jobs: liveJobs },
+          now: clock().toISOString(),
+          timeZone: linkedinContext.timeZone ?? systemTimeZone(),
+        })
+      : null;
     linkedinClassification = classifyLinkedInDetailRun({
       sightings: linkedinContext.sightings.sightings,
       distinct: linkedinContext.sightings.distinct,
@@ -860,6 +872,8 @@ async function readDescriptionsOneByOne({ home, summary, sources, candidates, it
       detailReason: linkedinContext.detailLimits.reason,
       searchStatus: linkedinContext.searchStatus,
       searchReason: linkedinContext.searchReason,
+      priorities,
+      usedCounts,
     });
     linkedinCandidates = linkedinClassification.picked.jobs;
     Object.assign(pages, {
@@ -952,11 +966,12 @@ function refreshNewJobsCountryRule(home, summary) {
   }
 }
 
-export async function finishRun({ home, summary, found, scopes, blocklist, clock, sources = [], profiles = null, detail = null }) {
+export async function finishRun({ home, summary, found, scopes, blocklist, clock, timeZone = systemTimeZone(), sources = [], profiles = null, priorities = undefined, detail = null }) {
   let writeError = null;
   let candidates = null;
   let itviecPending = [];
   let linkedinContext = null;
+  const resolvedPriorities = priorities !== undefined ? priorities : readPriorities(home);
   const hasLinkedIn = sources.some((entry) => entry.source === 'linkedin') || summary.sources.some((entry) => entry.source === 'linkedin');
   const selectedProfiles = profiles ?? readOptionalDocument(home, 'profiles').profiles.filter((profile) => summary.options.profileIds.includes(profile.id));
   const linkedinEntry = summary.sources.find((entry) => entry.source === 'linkedin');
@@ -1005,6 +1020,8 @@ export async function finishRun({ home, summary, found, scopes, blocklist, clock
         detailLimits,
         searchStatus: linkedinEntry?.status ?? 'ok',
         searchReason: linkedinEntry?.reason ?? null,
+        priorities: resolvedPriorities,
+        timeZone,
       };
     }
     candidates = pending;
@@ -1039,7 +1056,7 @@ export async function finishRun({ home, summary, found, scopes, blocklist, clock
   return { summary, exitCode: EXIT_CODES[summary.outcome] };
 }
 
-export async function runDiscovery({ home, summary, sources, blocklist, clock, profiles = null, detail = null }) {
+export async function runDiscovery({ home, summary, sources, blocklist, clock, timeZone = systemTimeZone(), profiles = null, priorities = undefined, detail = null }) {
   const found = [];
   const scopes = [];
   summary.options.sources = sources.map(({ source }) => source);
@@ -1061,7 +1078,7 @@ export async function runDiscovery({ home, summary, sources, blocklist, clock, p
     const boardScope = Boolean(result.closeScope) && Array.isArray(result.closeScope.boards) && result.status !== 'blocked';
     if (result.closeScope && (entry.complete || boardScope)) scopes.push({ ...result.closeScope, source });
   }
-  return finishRun({ home, summary, found, scopes, blocklist, clock, sources, profiles, detail });
+  return finishRun({ home, summary, found, scopes, blocklist, clock, timeZone, sources, profiles, priorities, detail });
 }
 
 export async function discover({
@@ -1082,6 +1099,8 @@ export async function discover({
   const pageCount = parsePages(pages);
   const config = readDocument(home, 'config');
   const selected = selectProfiles(readDocument(home, 'profiles').profiles, profileIds);
+  const priorities = readPriorities(home);
+  const linkedinProfiles = orderLinkedInProfiles(selected, priorities);
   const wanted = parseSourceKeys(sourceKeys);
   const wantLinkedIn = wanted === null || wanted.has('linkedin');
   if (wantLinkedIn && !config.browser.signedInAt) throw new UserError('The dedicated LinkedIn browser profile is not signed in yet; do setup step 5 first.');
@@ -1161,7 +1180,7 @@ export async function discover({
         }
         const result = await readAll({
           browser,
-          profiles: selected,
+          profiles: linkedinProfiles,
           pages: pageCount,
           summary,
           found,
@@ -1235,7 +1254,7 @@ export async function discover({
       }),
     ];
     try {
-      const runResult = await runDiscovery({ home, summary, sources, blocklist: config.companyBlocklist, clock, profiles: selected, detail: computeDetailLimits });
+      const runResult = await runDiscovery({ home, summary, sources, blocklist: config.companyBlocklist, clock, timeZone, profiles: selected, priorities, detail: computeDetailLimits });
       if (wantLinkedIn && !linkedinBlockedGate && cleanLinkedInReads > 0 && !endedWithNetworkFailure) {
         updateLinkedInAccess(home, (limits) => recordLinkedInDiscovery(limits, clock().toISOString()));
       }
