@@ -619,6 +619,33 @@ test('a skipped start does not block a later one the same day', async (t) => {
   assert.equal((await again.run()).reason, 'already-ran');
 });
 
+test('a failing preflight check records check-error, logs to job.log and does not block the day', async (t) => {
+  const world = makeWorld(t);
+  scheduled(world);
+  const errorText = 'CHECK_FAILED_SECRET_REASON';
+  const failed = wrapper(world, {
+    readState: () => { throw new Error(errorText); },
+  });
+  assert.deepEqual(await failed.run(), { exitCode: 1, outcome: 'failed', reason: 'check-error' });
+  assert.equal(failed.spawns.length, 0);
+  const doc = readSchedule(world.home);
+  assert.equal(doc.runs.length, 1);
+  assert.equal(doc.runs[0].outcome, 'failed');
+  assert.equal(doc.runs[0].reason, 'check-error');
+  assert.equal(doc.runs[0].startedAt, NOW);
+  assert.equal(doc.runs[0].endedAt, NOW);
+  assert.equal(doc.runs[0].detail, 'A check before the round failed, so it did not start; schedule status and schedule/job.log in the data folder show more.');
+  assert.equal(readFileSync(join(world.home, 'schedule.json'), 'utf8').includes(errorText), false);
+  assert.match(readFileSync(join(world.home, 'schedule', 'job.log'), 'utf8'), new RegExp(errorText));
+  const report = summary(world);
+  assert.match(report.line, /did not run|failed/);
+  assert.doesNotMatch(report.line, /ran .*sent/);
+
+  const later = wrapper(world, { now: '2026-12-10T17:30:00.000Z' });
+  assert.equal((await later.run()).outcome, 'finished');
+  assert.equal(later.agents().length, 1);
+});
+
 test('a second start during a round is skipped', async (t) => {
   const world = makeWorld(t);
   scheduled(world);

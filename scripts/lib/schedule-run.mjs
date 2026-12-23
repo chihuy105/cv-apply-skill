@@ -55,6 +55,7 @@ const FINISH_DETAILS = {
 };
 
 const AGENT_ERROR = 'Claude Code did not finish the round; it may need a sign-in, which running claude once in a terminal shows.';
+const CHECK_ERROR_DETAIL = 'A check before the round failed, so it did not start; schedule status and schedule/job.log in the data folder show more.';
 
 function systemPrompt(scriptPath) {
   return [
@@ -157,6 +158,7 @@ function appendJobLog(home, text) {
   const clean = Buffer.from(scrubSecretsFromText(text)).subarray(0, MAX_AGENT_ERROR_BYTES);
   if (clean.length === 0) return;
   try {
+    ensurePrivateDirectory(home, SCHEDULE_DIR);
     appendFileSync(jobLog(home).targetPath, `${clean.toString('utf8')}\n`, { mode: 0o600 });
   } catch (err) {
     process.stderr.write(`cv-apply could not write job.log: ${err.code ?? 'unsafe file'}\n`);
@@ -373,7 +375,7 @@ function runningBlock(doc, system) {
 
 function dayBlock(doc, system, now) {
   const today = localDateOf(now, system.timeZone);
-  if (doc.runs.some((run) => run.localDate === today && run.outcome !== 'skipped')) return ['already-ran', 'A round already ran today.'];
+  if (doc.runs.some((run) => run.localDate === today && run.outcome !== 'skipped' && run.reason !== 'check-error')) return ['already-ran', 'A round already ran today.'];
   return null;
 }
 
@@ -409,12 +411,12 @@ async function preflightBlock(home, job, system) {
   return null;
 }
 
-function recordSkip(home, system, [reason, detail]) {
+function recordEarly(home, system, outcome, [reason, detail]) {
   const now = system.now();
   updateSchedule(home, (doc) => {
-    doc.runs.unshift(entry(now, system.timeZone, { endedAt: now, outcome: 'skipped', reason, detail }));
+    doc.runs.unshift(entry(now, system.timeZone, { endedAt: now, outcome, reason, detail }));
   });
-  return { exitCode: 0, outcome: 'skipped', reason };
+  return { exitCode: outcome === 'failed' ? 1 : 0, outcome, reason };
 }
 
 async function playRound(home, job, run, system, control) {
@@ -442,8 +444,15 @@ async function playRound(home, job, run, system, control) {
 }
 
 async function startRound(home, job, system) {
-  const block = await preflightBlock(home, job, system);
-  if (block) return recordSkip(home, system, block);
+  let block;
+  try {
+    block = await preflightBlock(home, job, system);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    appendJobLog(home, `cv-apply could not check whether to start the round: ${message}`);
+    return recordEarly(home, system, 'failed', ['check-error', CHECK_ERROR_DETAIL]);
+  }
+  if (block) return recordEarly(home, system, 'skipped', block);
 
   const control = { signalled: false, stop: null };
   const onSignal = () => {
@@ -462,7 +471,7 @@ async function startRound(home, job, system) {
       return { block: found };
     });
     if (late.off) return { exitCode: 0, outcome: null, reason: null };
-    if (late.block) return recordSkip(home, system, late.block);
+    if (late.block) return recordEarly(home, system, 'skipped', late.block);
 
     const result = await playRound(home, job, run, system, control);
     updateSchedule(home, (doc) => {
