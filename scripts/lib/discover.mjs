@@ -30,7 +30,17 @@ import { BOARD_NAME, identifyJobUrl, jobRoutes, SOURCES } from './sources.mjs';
 import { acceptsBoardDescription, pruneDescriptions, saveBoardDescriptions } from './descriptions.mjs';
 import { boardSources } from './ats.mjs';
 import { emptyItviecPagesResult, pruneFallbackEvidence, vnSources } from './vn-boards.mjs';
-import { classifyLinkedInDetailRun, collectLinkedInSightings, emptyDetailResult, emptyJobPageCounts, readLinkedInDetails, reconcileDetailOutcome } from './linkedin-detail.mjs';
+import {
+  MAX_REQUESTED_DETAIL_JOBS,
+  classifyLinkedInDetailRun,
+  collectLinkedInSightings,
+  emptyDetailResult,
+  emptyJobPageCounts,
+  readLinkedInDetails,
+  reconcileDetailOutcome,
+  resolveRequestedDetailIds,
+  validateRequestedDetailJobs,
+} from './linkedin-detail.mjs';
 import { safeBrowserErrorDetail, safeErrorText, safeReportText, safeSearchUrl, sanitizeRunSummaryInPlace } from './safe-report.mjs';
 import { countPriorityUsedToday, orderLinkedInProfiles, readPriorities } from './priorities.mjs';
 
@@ -727,7 +737,7 @@ function isProtectedJob(job, applied) {
   return !job || job.status === 'applied' || applied.has(job.id) || job.status === 'skipped' || job.status === 'closed';
 }
 
-function applyDescriptionReads(home, doc, { textsBySource, details, failed, reasons = new Map(), now, observedAt = now, appliedIds = [] }) {
+function applyDescriptionReads(home, doc, { textsBySource, details, failed, reasons = new Map(), deferredIds = [], clearRequestedIds = [], now, observedAt = now, appliedIds = [] }) {
   const index = createDuplicateIndex(doc.jobs);
   const canonicalIdOf = (id) => (Object.hasOwn(doc.jobs, id) ? doc.jobs[id] : index.alternateOf(id))?.id ?? id;
   const applied = new Set(appliedIds);
@@ -740,6 +750,20 @@ function applyDescriptionReads(home, doc, { textsBySource, details, failed, reas
     const reason = reasons.get(rawId) ?? reasons.get(id);
     if (reason !== undefined) job.descriptionFailedReason = reason;
     else delete job.descriptionFailedReason;
+  }
+  const seenDeferred = new Set();
+  for (const rawId of deferredIds) {
+    const id = canonicalIdOf(rawId);
+    if (seenDeferred.has(id) || !Object.hasOwn(doc.jobs, id)) continue;
+    seenDeferred.add(id);
+    const job = doc.jobs[id];
+    if (isProtectedJob(job, applied) || job.descriptionFile) continue;
+    job.detailDeferredCount = (Number.isSafeInteger(job.detailDeferredCount) && job.detailDeferredCount > 0 ? job.detailDeferredCount : 0) + 1;
+  }
+  for (const rawId of clearRequestedIds) {
+    const id = canonicalIdOf(rawId);
+    if (!Object.hasOwn(doc.jobs, id)) continue;
+    delete doc.jobs[id].detailRequestedAt;
   }
   const saved = {};
   const errors = [];
@@ -773,10 +797,10 @@ function applyDescriptionReads(home, doc, { textsBySource, details, failed, reas
   return { saved, errors };
 }
 
-export function saveDescriptionReads(home, { textsBySource, details, failed, now, observedAt = now }) {
+export function saveDescriptionReads(home, { textsBySource, details, failed, deferredIds = [], clearRequestedIds = [], now, observedAt = now }) {
   return updateDocument(home, 'jobs', (doc) => {
     const appliedIds = appliedJobIds(readDocument(home, 'applications'), doc);
-    const { saved, errors } = applyDescriptionReads(home, doc, { textsBySource, details, failed, now, observedAt, appliedIds });
+    const { saved, errors } = applyDescriptionReads(home, doc, { textsBySource, details, failed, deferredIds, clearRequestedIds, now, observedAt, appliedIds });
     return { saved, errors, removed: pruneDescriptions(home, doc, { now, appliedIds }) };
   });
 }
@@ -861,13 +885,24 @@ async function readDescriptionsOneByOne({ home, summary, sources, candidates, it
 
   let linkedinClassification = null;
   let linkedinCandidates = [];
+  let staleRequestedIds = [];
   if (linkedinContext) {
     const liveJobs = readOptionalDocument(home, 'jobs').jobs ?? {};
+    const applicationsDoc = readOptionalDocument(home, 'applications');
+    const appliedIds = appliedJobIds(applicationsDoc, { jobs: liveJobs });
+    const { requestedIds, staleIds } = resolveRequestedDetailIds({
+      inlineIds: linkedinContext.requestedJobIds ?? [],
+      liveJobs,
+      blocklist: linkedinContext.blocklist,
+      appliedIds,
+      max: MAX_REQUESTED_DETAIL_JOBS,
+    });
+    staleRequestedIds = staleIds;
     const priorities = linkedinContext.priorities ?? null;
     const usedCounts = priorities
       ? countPriorityUsedToday({
           priorities,
-          applicationsDoc: readOptionalDocument(home, 'applications'),
+          applicationsDoc,
           pendingDoc: readOptionalDocument(home, 'pending'),
           jobsDoc: { jobs: liveJobs },
           now: clock().toISOString(),
@@ -887,6 +922,8 @@ async function readDescriptionsOneByOne({ home, summary, sources, candidates, it
       searchReason: linkedinContext.searchReason,
       priorities,
       usedCounts,
+      requestedJobIds: requestedIds,
+      appliedIds,
     });
     linkedinCandidates = linkedinClassification.picked.jobs;
     Object.assign(pages, {
@@ -952,9 +989,28 @@ async function readDescriptionsOneByOne({ home, summary, sources, candidates, it
     }
   }
 
-  if (ranDetailPhase || pages.saved > 0 || (report.itviecPages?.saved ?? 0) > 0) {
+  const deferredIds =
+    pages.opened > 0
+      ? [...new Set(pages.jobs.filter((entry) => entry.outcome === 'deferred' && (entry.reason === 'limit' || entry.reason === 'budget')).map((entry) => entry.jobId))]
+      : [];
+  const clearRequestedIds = [
+    ...new Set([
+      ...staleRequestedIds,
+      ...pages.jobs.filter((entry) => ['saved', 'failed', 'already-described', 'excluded'].includes(entry.outcome)).map((entry) => entry.jobId),
+    ]),
+  ];
+
+  if (ranDetailPhase || pages.saved > 0 || deferredIds.length > 0 || clearRequestedIds.length > 0 || (report.itviecPages?.saved ?? 0) > 0) {
     try {
-      const { saved, errors, removed } = saveDescriptionReads(home, { textsBySource: afterTexts, details: afterDetails, failed: afterFailed, now: clock().toISOString(), observedAt: summary.startedAt });
+      const { saved, errors, removed } = saveDescriptionReads(home, {
+        textsBySource: afterTexts,
+        details: afterDetails,
+        failed: afterFailed,
+        deferredIds,
+        clearRequestedIds,
+        now: clock().toISOString(),
+        observedAt: summary.startedAt,
+      });
       for (const note of errors) noteDescriptions(summary, note);
       report.readOneByOne += saved['board-api'] ?? 0;
       removedTotal += removed;
@@ -979,7 +1035,7 @@ function refreshNewJobsCountryRule(home, summary) {
   }
 }
 
-export async function finishRun({ home, summary, found, scopes, blocklist, clock, timeZone = systemTimeZone(), sources = [], profiles = null, priorities = undefined, detail = null }) {
+export async function finishRun({ home, summary, found, scopes, blocklist, clock, timeZone = systemTimeZone(), sources = [], profiles = null, priorities = undefined, detail = null, readJobIds = [] }) {
   let writeError = null;
   let candidates = null;
   let itviecPending = [];
@@ -1035,6 +1091,7 @@ export async function finishRun({ home, summary, found, scopes, blocklist, clock
         searchReason: linkedinEntry?.reason ?? null,
         priorities: resolvedPriorities,
         timeZone,
+        requestedJobIds: readJobIds,
       };
     }
     candidates = pending;
@@ -1070,7 +1127,7 @@ export async function finishRun({ home, summary, found, scopes, blocklist, clock
   return { summary, exitCode: EXIT_CODES[summary.outcome] };
 }
 
-export async function runDiscovery({ home, summary, sources, blocklist, clock, timeZone = systemTimeZone(), profiles = null, priorities = undefined, detail = null }) {
+export async function runDiscovery({ home, summary, sources, blocklist, clock, timeZone = systemTimeZone(), profiles = null, priorities = undefined, detail = null, readJobIds = [] }) {
   const found = [];
   const scopes = [];
   summary.options.sources = sources.map(({ source }) => source);
@@ -1092,7 +1149,7 @@ export async function runDiscovery({ home, summary, sources, blocklist, clock, t
     const boardScope = Boolean(result.closeScope) && Array.isArray(result.closeScope.boards) && result.status !== 'blocked';
     if (result.closeScope && (entry.complete || boardScope)) scopes.push({ ...result.closeScope, source });
   }
-  return finishRun({ home, summary, found, scopes, blocklist, clock, timeZone, sources, profiles, priorities, detail });
+  return finishRun({ home, summary, found, scopes, blocklist, clock, timeZone, sources, profiles, priorities, detail, readJobIds });
 }
 
 export async function discover({
@@ -1108,6 +1165,7 @@ export async function discover({
   clock = () => new Date(),
   timeZone = systemTimeZone(),
   sources: sourceKeys = [],
+  readJobIds = [],
   networkRetryDelayMs = NETWORK_RETRY_DELAY_MS,
 }) {
   const pageCount = parsePages(pages);
@@ -1117,6 +1175,18 @@ export async function discover({
   const linkedinProfiles = orderLinkedInProfiles(selected, priorities);
   const wanted = parseSourceKeys(sourceKeys);
   const wantLinkedIn = wanted === null || wanted.has('linkedin');
+  let validatedReadJobIds = [];
+  if (Array.isArray(readJobIds) && readJobIds.length > 0) {
+    if (!wantLinkedIn) throw new UserError('--job applies only when LinkedIn is included in discovery.');
+    const jobsDoc = readOptionalDocument(home, 'jobs');
+    const applicationsDoc = readOptionalDocument(home, 'applications');
+    validatedReadJobIds = validateRequestedDetailJobs(readJobIds, {
+      liveJobs: jobsDoc.jobs ?? {},
+      blocklist: config.companyBlocklist,
+      appliedIds: appliedJobIds(applicationsDoc, jobsDoc),
+      max: MAX_REQUESTED_DETAIL_JOBS,
+    });
+  }
   if (wantLinkedIn && !config.browser.signedInAt) throw new UserError('The dedicated LinkedIn browser profile is not signed in yet; do setup step 5 first.');
   if (wantLinkedIn && !agentBrowserVersion) throw new UserError('agent-browser is not installed; do setup step 4 first.');
   if (wantLinkedIn && compareVersions(agentBrowserVersion, MIN_AGENT_BROWSER) < 0) {
@@ -1219,15 +1289,17 @@ export async function discover({
         const liveDetail = computeDetailLimits();
         const liveLimit = liveDetail ? liveDetail.limit : 0;
         if (!liveDetail || liveDetail.perRun === 0 || liveLimit === 0 || candidates.length === 0) return emptyDetailResult(liveLimit);
+        const bounded = candidates.slice(0, liveLimit);
+        const extraDeferred = candidates.length - bounded.length;
         return readLinkedInDetails({
           browser,
           guard: guardPage,
           isBrowserError: (err) => err instanceof BrowserError,
-          candidates,
+          candidates: bounded,
           profiles: selected,
           blocklist: config.companyBlocklist,
           limit: liveLimit,
-          picked: { jobs: candidates, deferred: summary.descriptions.jobPages.deferred },
+          picked: { jobs: bounded, deferred: summary.descriptions.jobPages.deferred + extraDeferred },
           onPage,
           sleep,
           random,
@@ -1268,7 +1340,7 @@ export async function discover({
       }),
     ];
     try {
-      const runResult = await runDiscovery({ home, summary, sources, blocklist: config.companyBlocklist, clock, timeZone, profiles: selected, priorities, detail: computeDetailLimits });
+      const runResult = await runDiscovery({ home, summary, sources, blocklist: config.companyBlocklist, clock, timeZone, profiles: selected, priorities, detail: computeDetailLimits, readJobIds: validatedReadJobIds });
       if (wantLinkedIn && !linkedinBlockedGate && cleanLinkedInReads > 0 && !endedWithNetworkFailure) {
         updateLinkedInAccess(home, (limits) => recordLinkedInDiscovery(limits, clock().toISOString()));
       }

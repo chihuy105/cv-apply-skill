@@ -55,6 +55,7 @@ import {
   verifyInboxApproval,
 } from './lib/inbox.mjs';
 import { classifyLinkedInPage, hasSessionCookie, readLinkedInAccess, resumeLinkedInRest, updateLinkedInAccess } from './lib/linkedin-guard.mjs';
+import { clearRequestedDetailJobs, listRequestedDetailJobs, requestDetailJobs } from './lib/linkedin-detail.mjs';
 import { BrowserError, createAgentBrowser, discover, withRunLock } from './lib/discover.mjs';
 import { VN_SOURCE_TERMS, applyFallback, finishCheckWindow, openCheckWindow, planFallback, requireCheckSource } from './lib/vn-boards.mjs';
 import { checkChromeSession, chromeScript, ingestChromeDetails, ingestChromeRun, planChromeDetails, planChromeRun, validateReadEntry } from './lib/chrome.mjs';
@@ -135,11 +136,11 @@ const USAGE = `Usage: cv-apply <command>
   linkedin resume --network-changed | --opened-linkedin  (clears an active LinkedIn rest time after the user switched network for a network drop, or opened LinkedIn normally themselves after LinkedIn asked to stop)
   chrome script
   chrome check                (one Claude in Chrome read result on stdin)
-  discover [--profile <id>]... [--pages <1-5>] [--headed] [--source <key>]...
+  discover [--profile <id>]... [--pages <1-5>] [--headed] [--source <key>]... [--job <jobId>]...
   discover plan [--profile <id>]... [--pages <1-5>]
   discover ingest [--profile <id>]... [--pages <1-5>]   (Claude in Chrome reads as JSON on stdin)
-  discover detail plan --run <id>     (Claude in Chrome: the LinkedIn job pages to read after discover ingest)
-  discover detail ingest --run <id>   (Claude in Chrome job page reads as JSON on stdin)
+  discover detail plan --run <id> [--job <jobId>]...     (Claude in Chrome: the LinkedIn job pages to read after discover ingest)
+  discover detail ingest --run <id> [--job <jobId>]...   (Claude in Chrome job page reads as JSON on stdin)
   discover fallback           (the skill's reading of a saved page as JSON on stdin)
   job add                     (one job as JSON on stdin)
   job list [--status <s...>] [--company <q>] [--limit <n>] [--ranked]
@@ -217,6 +218,9 @@ const USAGE = `Usage: cv-apply <command>
   cv delete record            (the cvIds delete_cv deleted as JSON on stdin; deletes their generated PDFs)
   cap set <n> [--accept-risk]
   detail set <n>              (most LinkedIn job pages one discovery run may open, 0 to 10, default 10; a run opens at most today's remaining applies plus 3)
+  detail request <jobId>...   (queues up to 4 saved LinkedIn jobs to be read first on the next search run, within the same per-run limit and daily page budget)
+  detail requests             (read-only: lists queued LinkedIn job-page read requests)
+  detail clear [jobId...]     (clears queued LinkedIn job-page read requests)
   profile upsert              (one profile as JSON on stdin)
   profile from-url            (one LinkedIn job search URL on stdin)
   profile remove <id>
@@ -450,6 +454,12 @@ function optionalRoute(raw) {
   return trimmed;
 }
 
+function singleJobOption(raw) {
+  if (!Array.isArray(raw) || raw.length === 0) return null;
+  if (raw.length > 1) throw new UserError('--job may be passed only once for this command.');
+  return raw[0];
+}
+
 function readAccountStdin(label) {
   const rawText = stdinIsTerminal() ? '' : readStdin();
   if (!rawText.trim()) {
@@ -491,7 +501,7 @@ async function run(argv) {
       limit: { type: 'string' },
       'remote-id': { type: 'string' },
       unsynced: { type: 'boolean' },
-      job: { type: 'string' },
+      job: { type: 'string', multiple: true },
       confirmed: { type: 'boolean' },
       'allow-same-company': { type: 'boolean' },
       'allow-firm-limits': { type: 'boolean' },
@@ -549,6 +559,9 @@ async function run(argv) {
   }
   if ((values['in-place'] === true || values['base-version'] !== undefined) && !(command === 'cv' && sub === 'job-copy' && rest[0] === 'plan' && rest.length === 2)) {
     throw new UserError('--in-place and --base-version apply only to cv job-copy plan <jobId>.');
+  }
+  if (values.job !== undefined && !(command === 'discover' || (command === 'question' && (sub === 'list' || sub === 'forget')) || (command === 'pdf' && sub === 'generate'))) {
+    throw new UserError('--job applies only to discover, discover detail plan/ingest, question list/forget, and pdf generate.');
   }
   const home = resolveHome();
   const formBrowserFactory = (options) => createFormBrowser({ bin: process.env.CV_APPLY_AGENT_BROWSER || 'agent-browser', ...options });
@@ -630,16 +643,17 @@ async function run(argv) {
     }
     case 'discover': {
       if (sub === 'detail' && rest.length === 1 && (rest[0] === 'plan' || rest[0] === 'ingest')) {
-        if (values.source || values.headed || values.profile || values.pages) throw new UserError('discover detail takes only --run <id>.');
+        if (values.source || values.headed || values.profile || values.pages) throw new UserError('discover detail takes only --run <id> and optional --job <jobId>.');
         if (rest[0] === 'plan') {
-          print(planChromeDetails({ home, runId: values.run }));
+          print(planChromeDetails({ home, runId: values.run, readJobIds: values.job ?? [] }));
           return 0;
         }
-        const { summary, exitCode } = await ingestChromeDetails({ home, runId: values.run, input: parseJson(readStdin(), 'The detail ingest input') });
+        const { summary, exitCode } = await ingestChromeDetails({ home, runId: values.run, readJobIds: values.job ?? [], input: parseJson(readStdin(), 'The detail ingest input') });
         print(summary);
         return exitCode;
       }
       if ((sub === 'plan' || sub === 'ingest') && rest.length === 0) {
+        if (values.job) throw new UserError('--job applies to discover and discover detail plan/ingest, not discover plan/ingest.');
         if (values.source) throw new UserError('--source applies only to the agent-browser discover command.');
         if (values.headed) throw new UserError('--headed applies only to the agent-browser discover command.');
         const options = { home, profileIds: values.profile ?? [], pages: values.pages ?? '1' };
@@ -652,6 +666,7 @@ async function run(argv) {
         return exitCode;
       }
       if (sub === 'fallback' && rest.length === 0) {
+        if (values.job) throw new UserError('--job applies to discover and discover detail plan/ingest, not discover fallback.');
         const input = parseJson(readStdin(), 'The fallback input');
         const result = await withRunLock(home, () => {
           const config = readDocument(home, 'config');
@@ -668,6 +683,7 @@ async function run(argv) {
         pages: values.pages ?? '1',
         headed: values.headed === true,
         sources: values.source ?? [],
+        readJobIds: values.job ?? [],
         agentBrowserVersion: agentBrowserVersion(),
         browserFactory: (options) => createAgentBrowser({ bin: process.env.CV_APPLY_AGENT_BROWSER || 'agent-browser', ...options }),
       });
@@ -1031,8 +1047,9 @@ async function run(argv) {
     }
     case 'question':
       if (sub === 'list' && rest.length === 0) {
-        if (values.route !== undefined && !values.job) throw new UserError('--route applies only with --job.');
-        print(listQuestions(home, { jobId: values.job ?? null, route: optionalRoute(values.route) }));
+        const jobId = singleJobOption(values.job);
+        if (values.route !== undefined && !jobId) throw new UserError('--route applies only with --job.');
+        print(listQuestions(home, { jobId, route: optionalRoute(values.route) }));
         return 0;
       }
       if (sub === 'answer' && rest.length === 0) {
@@ -1044,7 +1061,7 @@ async function run(argv) {
         return 0;
       }
       if (sub === 'forget' && rest.length === 1) {
-        print(forgetQuestion(home, rest[0], { jobId: values.job ?? null }));
+        print(forgetQuestion(home, rest[0], { jobId: singleJobOption(values.job) }));
         return 0;
       }
       if (sub === 'standard' && rest.length === 0) {
@@ -1196,9 +1213,23 @@ async function run(argv) {
       print(updateDocument(home, 'config', (config) => setDailyCap(config, rest[0], values['accept-risk'] === true)));
       return 0;
     case 'detail':
-      if (sub !== 'set' || rest.length !== 1) throw usage();
-      print(updateDocument(home, 'config', (config) => setLinkedinDetail(config, rest[0])));
-      return 0;
+      if (sub === 'set' && rest.length === 1) {
+        print(updateDocument(home, 'config', (config) => setLinkedinDetail(config, rest[0])));
+        return 0;
+      }
+      if (sub === 'request' && rest.length > 0) {
+        print(requestDetailJobs(home, rest));
+        return 0;
+      }
+      if (sub === 'requests' && rest.length === 0) {
+        print(listRequestedDetailJobs(home));
+        return 0;
+      }
+      if (sub === 'clear') {
+        print(clearRequestedDetailJobs(home, rest));
+        return 0;
+      }
+      throw usage();
     case 'profile': {
       if (sub === 'list' && rest.length === 0) {
         print(readDocument(home, 'profiles').profiles);
@@ -1263,13 +1294,14 @@ async function run(argv) {
         return 0;
       }
       if (sub === 'generate' && rest.length === 1) {
+        const jobId = singleJobOption(values.job);
         const raw = stdinIsTerminal() ? '' : readStdin();
-        const standing = values.job ? standingInboxApprovalFor(home, values.job) : null;
+        const standing = jobId ? standingInboxApprovalFor(home, jobId) : null;
         const approval = standing ? { cvId: standing.cvId, cvVersion: standing.cvVersion ?? null, verified: false } : null;
         print(await generatePdf({
           home,
           profileId: rest[0],
-          jobId: values.job ?? null,
+          jobId,
           approval,
           input: parseJson(raw.trim() ? raw : '{}', 'The pdf generate input'),
           agentBrowserVersion: agentBrowserVersion(),

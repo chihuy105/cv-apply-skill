@@ -1,7 +1,7 @@
 import { keywordText, titleMatches } from './ats.mjs';
 import { acceptsBoardDescription, htmlToText } from './descriptions.mjs';
 import { evaluateExcludedLevels, evaluateWorkTypeLimit, normalizeFirmLimits } from './firm-limits.mjs';
-import { decodeEntities, innerOfElementAt, normalizeWorkType, toText } from './jobs.mjs';
+import { appliedJobIds, decodeEntities, innerOfElementAt, normalizeWorkType, toText } from './jobs.mjs';
 import {
   CASE_NETWORK,
   CASE_REFUSED,
@@ -12,7 +12,8 @@ import {
 } from './linkedin-guard.mjs';
 import { normalizeCompanyName } from './settings.mjs';
 import { identifyJobUrl } from './sources.mjs';
-import { allocateByPriority } from './priorities.mjs';
+import { allocateByPriority, matchPriorityCategory } from './priorities.mjs';
+import { UserError, readOptionalDocument, updateDocument } from './store.mjs';
 
 export const DETAIL_SETTLE_MS = 2500;
 export const DETAIL_MIN_DELAY_MS = 8000;
@@ -21,7 +22,10 @@ export const DETAIL_BUDGET_MS = 300000;
 export const UNREADABLE_IN_A_ROW = 2;
 export const MAX_APPLY_URL = 2000;
 export const MAX_DETAIL_HTML = 400000;
+export const MAX_REQUESTED_DETAIL_JOBS = 4;
 export const DETAIL_FAILURE_REASONS = ['no-read', 'wrong-page', 'wrong-job', 'no-description'];
+const WORK_TYPE_UNKNOWN_RANK = 100;
+const WORK_TYPE_UNLISTED_RANK = 200;
 const JOB_ID = /^\d{6,20}$/;
 const ABOUT_HEADING = /<h2\b[^>]*>\s*About the job\s*<\/h2>/i;
 const TEXT_BOX = /<[a-zA-Z][a-zA-Z0-9-]*\b[^>]*\bdata-testid="expandable-text-box"[^>]*>/gi;
@@ -245,11 +249,50 @@ function matchProfileDetail(job, profiles) {
   if (accepted.length === 0) {
     return { ok: false, reason: 'level', detail: levelFailDetail };
   }
-  return { ok: true, tier: accepted.some(({ tier }) => tier === 'exact') ? 'exact' : 'variant' };
+  const tier = accepted.some((entry) => entry.tier === 'exact') ? 'exact' : 'variant';
+  return {
+    ok: true,
+    tier,
+    profiles: accepted.filter((entry) => entry.tier === tier).map((entry) => entry.profile),
+  };
 }
 
-function compareDetailCandidates(a, b, tierA = 'exact', tierB = 'exact') {
+function profileWorkTypeRank(job, profiles) {
+  if (!Array.isArray(profiles) || profiles.length === 0) return WORK_TYPE_UNKNOWN_RANK;
+  const lists = profiles
+    .map((profile) => (Array.isArray(profile?.search?.workTypes) ? profile.search.workTypes : []))
+    .filter((list) => list.length > 0);
+  if (lists.length === 0) return WORK_TYPE_UNKNOWN_RANK;
+  if (job?.workTypeConflict === true || typeof job?.workType !== 'string' || !job.workType) {
+    return WORK_TYPE_UNKNOWN_RANK;
+  }
+  let best = WORK_TYPE_UNLISTED_RANK;
+  for (const list of lists) {
+    const idx = list.indexOf(job.workType);
+    const rank = idx >= 0 ? idx : WORK_TYPE_UNLISTED_RANK;
+    if (rank < best) best = rank;
+  }
+  return best;
+}
+
+function effectiveWorkTypeRank(job, acceptedProfiles, priorityMatch) {
+  if (priorityMatch?.category && Array.isArray(priorityMatch.category.workTypes)) {
+    const idx = priorityMatch.category.workTypes.indexOf(job?.workType);
+    if (idx >= 0) return idx;
+  }
+  return profileWorkTypeRank(job, acceptedProfiles);
+}
+
+function deferredCountOf(job) {
+  return Number.isSafeInteger(job?.detailDeferredCount) && job.detailDeferredCount > 0 ? job.detailDeferredCount : 0;
+}
+
+function compareDetailCandidates(a, b, optsA = {}, optsB = {}) {
   const text = (value) => (typeof value === 'string' ? value : '');
+  const tierA = typeof optsA === 'string' ? optsA : (optsA?.tier ?? 'exact');
+  const tierB = typeof optsB === 'string' ? optsB : (optsB?.tier ?? 'exact');
+  const workTypeRankA = typeof optsA === 'object' && optsA !== null && Number.isInteger(optsA.workTypeRank) ? optsA.workTypeRank : WORK_TYPE_UNKNOWN_RANK;
+  const workTypeRankB = typeof optsB === 'object' && optsB !== null && Number.isInteger(optsB.workTypeRank) ? optsB.workTypeRank : WORK_TYPE_UNKNOWN_RANK;
   const ta = tierA === 'variant' ? 1 : 0;
   const tb = tierB === 'variant' ? 1 : 0;
   if (ta !== tb) return ta - tb;
@@ -257,6 +300,10 @@ function compareDetailCandidates(a, b, tierA = 'exact', tierB = 'exact') {
   const fb = text(b.descriptionFailedAt);
   if ((fa === '') !== (fb === '')) return fa === '' ? -1 : 1;
   if (fa !== fb) return fa.localeCompare(fb);
+  if (workTypeRankA !== workTypeRankB) return workTypeRankA - workTypeRankB;
+  const da = deferredCountOf(a);
+  const db = deferredCountOf(b);
+  if (da !== db) return db - da;
   const pa = text(a.postedAt);
   const pb = text(b.postedAt);
   if ((pa === '') !== (pb === '')) return pa === '' ? 1 : -1;
@@ -273,19 +320,272 @@ function prioritizeDetailItems(items, { priorities = null, usedCounts = null, ge
   }).ordered;
 }
 
-export function pickDetailJobs(candidates, { profiles, blocklist = [], limit, priorities = null, usedCounts = null }) {
+function orderDetailItems(items, { priorities = null, usedCounts = null, getJob }) {
+  const requested = items
+    .filter((entry) => Number.isInteger(entry.requestedRank))
+    .sort((a, b) => a.requestedRank - b.requestedRank);
+  const regular = items
+    .filter((entry) => !Number.isInteger(entry.requestedRank))
+    .map((entry) => {
+      const job = getJob(entry);
+      const priorityMatch = priorities ? matchPriorityCategory(priorities, job, { site: 'linkedin' }) : null;
+      return {
+        entry,
+        workTypeRank: effectiveWorkTypeRank(job, entry.acceptedProfiles, priorityMatch),
+      };
+    });
+  regular.sort((a, b) =>
+    compareDetailCandidates(
+      getJob(a.entry),
+      getJob(b.entry),
+      { tier: a.entry.tier, workTypeRank: a.workTypeRank },
+      { tier: b.entry.tier, workTypeRank: b.workTypeRank },
+    ),
+  );
+  const orderedRegular = prioritizeDetailItems(
+    regular.map((item) => item.entry),
+    { priorities, usedCounts, getJob },
+  );
+  return [...requested, ...orderedRegular];
+}
+
+function buildRequestedOrder(requestedJobIds) {
+  const order = new Map();
+  for (const raw of Array.isArray(requestedJobIds) ? requestedJobIds : []) {
+    const id = typeof raw === 'string' ? raw.trim() : '';
+    if (!id || order.has(id)) continue;
+    order.set(id, order.size);
+    if (order.size >= MAX_REQUESTED_DETAIL_JOBS) break;
+  }
+  return order;
+}
+
+export function normalizeRequestedJobIds(rawIds, { max = MAX_REQUESTED_DETAIL_JOBS } = {}) {
+  if (!Array.isArray(rawIds)) throw new UserError('Job ids must be a list.');
+  const unique = [];
+  const seen = new Set();
+  for (const raw of rawIds) {
+    const id = typeof raw === 'string' ? raw.trim() : '';
+    if (!id) throw new UserError('Give a non-empty LinkedIn job id.');
+    if (!seen.has(id)) {
+      seen.add(id);
+      unique.push(id);
+    }
+  }
+  if (unique.length > max) {
+    throw new UserError(`At most ${max} LinkedIn jobs can be requested at once.`);
+  }
+  return unique;
+}
+
+export function checkRequestedDetailJob(jobId, { liveJobs, blocklist = [], appliedIds = [] }) {
+  const jobsMap = liveJobs && typeof liveJobs === 'object' && !Array.isArray(liveJobs) ? liveJobs : {};
+  const live = Object.hasOwn(jobsMap, jobId) ? jobsMap[jobId] : null;
+  if (!live || typeof live !== 'object') {
+    return { ok: false, reason: 'missing', message: `Job "${jobId}" was not found in jobs.json.` };
+  }
+  if (live.source !== 'linkedin') {
+    return { ok: false, reason: 'source', message: `Job "${jobId}" is not a LinkedIn job; only saved LinkedIn jobs can be requested for job-page reading.` };
+  }
+  if (!JOB_ID.test(String(live.sourceId ?? ''))) {
+    return { ok: false, reason: 'invalid', message: `Job "${jobId}" does not have a valid LinkedIn job id.` };
+  }
+  const blocked = new Set((Array.isArray(blocklist) ? blocklist : []).map(normalizeCompanyName));
+  const companyKey = live.normalizedCompany ?? (live.company ? normalizeCompanyName(live.company) : null);
+  if (companyKey && blocked.has(companyKey)) {
+    return { ok: false, reason: 'blocked', message: `Job "${jobId}" is from a blocklisted company.` };
+  }
+  const appliedSet = new Set(Array.isArray(appliedIds) ? appliedIds : []);
+  if (live.status !== 'new' || appliedSet.has(live.id ?? jobId)) {
+    return { ok: false, reason: 'status', message: `Job "${jobId}" has status "${live.status}" (or is already applied); only new unread LinkedIn jobs can be requested.` };
+  }
+  if (live.descriptionFile) {
+    return { ok: false, reason: 'already-described', message: `Job "${jobId}" already has a saved description.` };
+  }
+  if (live.descriptionForgottenAt || !acceptsBoardDescription(live, 'detail-page')) {
+    return { ok: false, reason: 'forgotten', message: `Job "${jobId}" had its description forgotten with job forget; paste it with job add if needed.` };
+  }
+  return { ok: true, job: live };
+}
+
+export function validateRequestedDetailJobs(rawIds, { liveJobs = {}, blocklist = [], appliedIds = [], max = MAX_REQUESTED_DETAIL_JOBS } = {}) {
+  const ids = normalizeRequestedJobIds(rawIds, { max });
+  for (const id of ids) {
+    const check = checkRequestedDetailJob(id, { liveJobs, blocklist, appliedIds });
+    if (!check.ok) throw new UserError(check.message);
+  }
+  return ids;
+}
+
+export function resolveRequestedDetailIds({ inlineIds = [], liveJobs = {}, blocklist = [], appliedIds = [], max = MAX_REQUESTED_DETAIL_JOBS } = {}) {
+  const normalizedInline = normalizeRequestedJobIds(inlineIds, { max });
+  const jobsMap = liveJobs && typeof liveJobs === 'object' && !Array.isArray(liveJobs) ? liveJobs : {};
+  const persisted = Object.entries(jobsMap)
+    .map(([key, job]) => ({ id: job?.id ?? key, job }))
+    .filter(({ job }) => job && typeof job === 'object' && typeof job.detailRequestedAt === 'string' && job.detailRequestedAt.trim() !== '')
+    .sort((a, b) => a.job.detailRequestedAt.localeCompare(b.job.detailRequestedAt) || a.id.localeCompare(b.id));
+  const eligiblePersistedIds = [];
+  const staleIds = [];
+  for (const { id } of persisted) {
+    const check = checkRequestedDetailJob(id, { liveJobs: jobsMap, blocklist, appliedIds });
+    if (check.ok) eligiblePersistedIds.push(id);
+    else staleIds.push(id);
+  }
+  const requestedIds = [...normalizedInline];
+  const seen = new Set(requestedIds);
+  for (const id of eligiblePersistedIds) {
+    if (requestedIds.length >= max) break;
+    if (!seen.has(id)) {
+      seen.add(id);
+      requestedIds.push(id);
+    }
+  }
+  return { requestedIds, staleIds };
+}
+
+function formatRequestedEntry(job) {
+  return {
+    jobId: job.id,
+    title: job.title ?? null,
+    company: job.company ?? null,
+    workType: job.workType ?? null,
+    requestedAt: job.detailRequestedAt,
+  };
+}
+
+export function requestDetailJobs(home, rawIds, { now = new Date().toISOString() } = {}) {
+  if (!Array.isArray(rawIds) || rawIds.length === 0) {
+    throw new UserError('Give at least one LinkedIn job id to request.');
+  }
+  const ids = normalizeRequestedJobIds(rawIds, { max: MAX_REQUESTED_DETAIL_JOBS });
+  return updateDocument(home, 'jobs', (doc) => {
+    const jobsMap = doc.jobs && typeof doc.jobs === 'object' && !Array.isArray(doc.jobs) ? doc.jobs : {};
+    const config = readOptionalDocument(home, 'config');
+    const blocklist = config.companyBlocklist ?? [];
+    const appliedIds = appliedJobIds(readOptionalDocument(home, 'applications'), doc);
+    for (const id of ids) {
+      const check = checkRequestedDetailJob(id, { liveJobs: jobsMap, blocklist, appliedIds });
+      if (!check.ok) throw new UserError(check.message);
+    }
+    const { requestedIds: activeIds, staleIds } = resolveRequestedDetailIds({
+      inlineIds: [],
+      liveJobs: jobsMap,
+      blocklist,
+      appliedIds,
+      max: Number.MAX_SAFE_INTEGER,
+    });
+    const activeSet = new Set(activeIds);
+    const combinedCount = activeIds.length + ids.filter((id) => !activeSet.has(id)).length;
+    if (combinedCount > MAX_REQUESTED_DETAIL_JOBS) {
+      throw new UserError(
+        `At most ${MAX_REQUESTED_DETAIL_JOBS} saved LinkedIn jobs can be queued for the next search run (currently ${activeIds.length} queued); run detail clear first.`,
+      );
+    }
+    for (const id of staleIds) {
+      if (Object.hasOwn(jobsMap, id)) delete jobsMap[id].detailRequestedAt;
+    }
+    const parsedMs = Date.parse(now);
+    const baseMs = Number.isNaN(parsedMs) ? Date.now() : parsedMs;
+    let offset = 0;
+    const added = [];
+    for (const id of ids) {
+      const job = jobsMap[id];
+      if (!(typeof job.detailRequestedAt === 'string' && job.detailRequestedAt.trim() !== '')) {
+        job.detailRequestedAt = new Date(baseMs + offset).toISOString();
+        offset += 1;
+        added.push(id);
+      }
+    }
+    const { requestedIds } = resolveRequestedDetailIds({
+      inlineIds: [],
+      liveJobs: jobsMap,
+      blocklist,
+      appliedIds,
+      max: Number.MAX_SAFE_INTEGER,
+    });
+    const requested = requestedIds.map((id) => formatRequestedEntry(jobsMap[id]));
+    return { requested, added, count: requested.length, max: MAX_REQUESTED_DETAIL_JOBS };
+  });
+}
+
+export function listRequestedDetailJobs(home) {
+  const doc = readOptionalDocument(home, 'jobs');
+  const jobsMap = doc.jobs && typeof doc.jobs === 'object' && !Array.isArray(doc.jobs) ? doc.jobs : {};
+  const config = readOptionalDocument(home, 'config');
+  const blocklist = config.companyBlocklist ?? [];
+  const appliedIds = appliedJobIds(readOptionalDocument(home, 'applications'), doc);
+  const { requestedIds } = resolveRequestedDetailIds({
+    inlineIds: [],
+    liveJobs: jobsMap,
+    blocklist,
+    appliedIds,
+    max: Number.MAX_SAFE_INTEGER,
+  });
+  const requested = requestedIds.map((id) => formatRequestedEntry(jobsMap[id]));
+  return { requested, count: requested.length, max: MAX_REQUESTED_DETAIL_JOBS };
+}
+
+export function clearRequestedDetailJobs(home, rawIds = []) {
+  const ids = normalizeRequestedJobIds(rawIds, { max: Number.MAX_SAFE_INTEGER });
+  return updateDocument(home, 'jobs', (doc) => {
+    const jobsMap = doc.jobs && typeof doc.jobs === 'object' && !Array.isArray(doc.jobs) ? doc.jobs : {};
+    if (ids.length === 0) {
+      const cleared = [];
+      for (const [key, job] of Object.entries(jobsMap)) {
+        if (job && typeof job === 'object' && Object.hasOwn(job, 'detailRequestedAt')) {
+          delete job.detailRequestedAt;
+          cleared.push(job.id ?? key);
+        }
+      }
+      cleared.sort((a, b) => a.localeCompare(b));
+      return { cleared, remaining: [], max: MAX_REQUESTED_DETAIL_JOBS };
+    }
+    for (const id of ids) {
+      if (!Object.hasOwn(jobsMap, id) || !jobsMap[id] || typeof jobsMap[id] !== 'object') {
+        throw new UserError(`Job "${id}" was not found in jobs.json.`);
+      }
+    }
+    const cleared = [];
+    for (const id of ids) {
+      if (Object.hasOwn(jobsMap[id], 'detailRequestedAt')) {
+        delete jobsMap[id].detailRequestedAt;
+        cleared.push(id);
+      }
+    }
+    const config = readOptionalDocument(home, 'config');
+    const blocklist = config.companyBlocklist ?? [];
+    const appliedIds = appliedJobIds(readOptionalDocument(home, 'applications'), doc);
+    const { requestedIds } = resolveRequestedDetailIds({
+      inlineIds: [],
+      liveJobs: jobsMap,
+      blocklist,
+      appliedIds,
+      max: Number.MAX_SAFE_INTEGER,
+    });
+    const remaining = requestedIds.map((id) => formatRequestedEntry(jobsMap[id]));
+    return { cleared, remaining, max: MAX_REQUESTED_DETAIL_JOBS };
+  });
+}
+
+export function pickDetailJobs(candidates, { profiles, blocklist = [], limit, priorities = null, usedCounts = null, requestedJobIds = [] }) {
   if (!Number.isInteger(limit) || limit < 0) return { jobs: [], deferred: 0 };
   const blocked = new Set(blocklist.map(normalizeCompanyName));
+  const requestedOrder = buildRequestedOrder(requestedJobIds);
   const matched = [];
   for (const job of candidates) {
     if (!JOB_ID.test(String(job.sourceId ?? ''))) continue;
     if (job.normalizedCompany && blocked.has(job.normalizedCompany)) continue;
+    const isRequested = requestedOrder.has(job.id);
     const match = matchProfileDetail(job, profiles);
-    if (!match.ok) continue;
-    matched.push({ job, tier: match.tier });
+    if (!match.ok && !isRequested) continue;
+    matched.push({
+      job,
+      tier: match.ok ? match.tier : 'requested',
+      acceptedProfiles: match.ok ? match.profiles : [],
+      requestedRank: isRequested ? requestedOrder.get(job.id) : null,
+    });
   }
-  matched.sort((a, b) => compareDetailCandidates(a.job, b.job, a.tier, b.tier));
-  const ordered = prioritizeDetailItems(matched, { priorities, usedCounts, getJob: (entry) => entry.job });
+  const ordered = orderDetailItems(matched, { priorities, usedCounts, getJob: (entry) => entry.job });
   const jobs = ordered.slice(0, limit).map((entry) => entry.job);
   return { jobs, deferred: Math.max(0, ordered.length - limit) };
 }
@@ -415,10 +715,12 @@ function candidateFromLive(job) {
     title: job.title,
     location: job.location ?? null,
     workType: job.workType ?? null,
+    workTypeConflict: job.workTypeConflict === true,
     normalizedCompany: job.normalizedCompany ?? null,
     postedAt: job.postedAt ?? null,
     firstSeenAt: job.firstSeenAt ?? null,
     descriptionFailedAt: job.descriptionFailedAt ?? null,
+    detailDeferredCount: deferredCountOf(job),
     profileIds: Array.isArray(job.profileIds) ? [...job.profileIds] : [],
   };
 }
@@ -463,18 +765,44 @@ export function classifyLinkedInDetailRun({
   checkLastSeen = false,
   priorities = null,
   usedCounts = null,
+  requestedJobIds = [],
+  appliedIds = [],
 }) {
   const blocked = new Set(blocklist.map(normalizeCompanyName));
+  const requestedOrder = buildRequestedOrder(requestedJobIds);
+  const appliedSet = new Set(Array.isArray(appliedIds) ? appliedIds : []);
+  const seenIds = new Set(distinct.map((item) => item.id));
+  const allItems = [...distinct];
+  for (const jobId of requestedOrder.keys()) {
+    if (seenIds.has(jobId)) continue;
+    const live = Object.hasOwn(liveJobs, jobId) ? liveJobs[jobId] : null;
+    if (!live || live.source !== 'linkedin') continue;
+    seenIds.add(jobId);
+    allItems.push({
+      id: live.id,
+      sourceId: live.sourceId,
+      title: live.title ?? null,
+      company: live.company ?? null,
+      normalizedCompany: live.normalizedCompany ?? null,
+      workType: live.workType ?? null,
+      postedAt: live.postedAt ?? null,
+      profileIds: Array.isArray(live.profileIds) ? [...live.profileIds] : [],
+      mergeOutcome: 'requested',
+      repostOf: null,
+      requestedOnly: true,
+    });
+  }
   const counts = emptyJobPageCounts();
   counts.sightings = sightings;
-  counts.distinct = distinct.length;
+  counts.distinct = allItems.length;
   const eligibleItems = [];
   const entriesById = new Map();
 
-  for (const item of distinct) {
+  for (const item of allItems) {
     const live = Object.hasOwn(liveJobs, item.id) ? liveJobs[item.id] : null;
     const companyKey = live?.normalizedCompany ?? item.normalizedCompany ?? null;
     const title = live?.title ?? item.title ?? null;
+    const isRequested = requestedOrder.has(item.id);
     const base = {
       jobId: item.id,
       sourceId: item.sourceId,
@@ -500,10 +828,14 @@ export function classifyLinkedInDetailRun({
       exclude('invalid', 'Invalid LinkedIn job id.');
     } else if (!live) {
       exclude('status', 'Job is no longer in jobs.json.');
-    } else if (checkLastSeen && runStartedAt && live.lastSeenAt !== runStartedAt) {
+    } else if (
+      checkLastSeen &&
+      runStartedAt &&
+      (item.requestedOnly ? typeof live.lastSeenAt === 'string' && live.lastSeenAt > runStartedAt : live.lastSeenAt !== runStartedAt)
+    ) {
       exclude('later-run', 'Job was updated by a later run.');
-    } else if (live.status !== 'new') {
-      exclude('status', `Job status is ${live.status}, not new.`);
+    } else if (live.status !== 'new' || (isRequested && appliedSet.has(item.id))) {
+      exclude('status', isRequested && appliedSet.has(item.id) && live.status === 'new' ? 'Job is already applied.' : `Job status is ${live.status}, not new.`);
     } else if (live.descriptionFile) {
       counts.alreadyDescribed += 1;
       entriesById.set(item.id, {
@@ -517,19 +849,33 @@ export function classifyLinkedInDetailRun({
     } else {
       const profileIds = Array.isArray(item.profileIds) ? item.profileIds : [];
       const match = matchProfileDetail({ ...live, profileIds }, profiles);
-      if (!match.ok) {
-        exclude(match.reason, match.detail);
-      } else {
+      if (match.ok) {
         counts.eligible += 1;
         if (match.tier === 'variant') counts.variant += 1;
         else counts.exact += 1;
-        eligibleItems.push({ base, candidate: candidateFromLive({ ...live, profileIds }), tier: match.tier });
+        eligibleItems.push({
+          base,
+          candidate: candidateFromLive({ ...live, profileIds }),
+          tier: match.tier,
+          acceptedProfiles: match.profiles,
+          requestedRank: isRequested ? requestedOrder.get(item.id) : null,
+        });
+      } else if (isRequested) {
+        counts.eligible += 1;
+        eligibleItems.push({
+          base,
+          candidate: candidateFromLive({ ...live, profileIds }),
+          tier: 'requested',
+          acceptedProfiles: [],
+          requestedRank: requestedOrder.get(item.id),
+        });
+      } else {
+        exclude(match.reason, match.detail);
       }
     }
   }
 
-  eligibleItems.sort((a, b) => compareDetailCandidates(a.candidate, b.candidate, a.tier, b.tier));
-  const orderedItems = prioritizeDetailItems(eligibleItems, { priorities, usedCounts, getJob: (entry) => entry.candidate });
+  const orderedItems = orderDetailItems(eligibleItems, { priorities, usedCounts, getJob: (entry) => entry.candidate });
   const canSelect = searchStatus === 'ok' && Number.isInteger(perRun) && perRun > 0 && Number.isInteger(limit) && limit > 0;
   const selectedItems = canSelect ? orderedItems.slice(0, limit) : [];
   const deferredItems = canSelect ? orderedItems.slice(limit) : orderedItems;
@@ -537,14 +883,18 @@ export function classifyLinkedInDetailRun({
   counts.deferred = deferredItems.length;
 
   const tierById = new Map();
-  for (const { base, tier } of selectedItems) {
+  for (const { base, tier, requestedRank } of selectedItems) {
     tierById.set(base.jobId, tier);
     entriesById.set(base.jobId, {
       ...base,
       outcome: 'selected',
       reason: tier,
       match: tier,
-      detail: tier === 'variant' ? 'Matched Mobile Developer via approved Mobile Application Developer variant.' : 'Matched search profile keyword.',
+      detail: Number.isInteger(requestedRank)
+        ? 'Requested by job id.'
+        : tier === 'variant'
+          ? 'Matched Mobile Developer via approved Mobile Application Developer variant.'
+          : 'Matched search profile keyword.',
     });
   }
   const deferReason =
@@ -578,7 +928,7 @@ export function classifyLinkedInDetailRun({
     });
   }
 
-  const jobs = distinct.map((item) => entriesById.get(item.id));
+  const jobs = allItems.map((item) => entriesById.get(item.id));
   const reason = selectedItems.length === 0 ? zeroSelectionReason({ counts, searchStatus, searchReason, perRun, limit, detailReason }) : null;
   return {
     picked: { jobs: selectedItems.map((item) => item.candidate), deferred: deferredItems.length },
@@ -845,8 +1195,9 @@ export async function readLinkedInDetails({
   closeOnExit = true,
   priorities = null,
   usedCounts = null,
+  requestedJobIds = [],
 }) {
-  const picked = prePicked ?? pickDetailJobs(candidates, { profiles, blocklist, limit, priorities, usedCounts });
+  const picked = prePicked ?? pickDetailJobs(candidates, { profiles, blocklist, limit, priorities, usedCounts, requestedJobIds });
   let opened = false;
   const openPage = (url, attempt) => {
     opened = true;
