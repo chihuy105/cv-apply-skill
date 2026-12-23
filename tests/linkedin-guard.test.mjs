@@ -724,7 +724,7 @@ test('discover keeps one browser connection across search, mixed sources, and de
   {
     const home = setupDiscoverHome(t, { withBoard: true, detailPerRun: 1, dailyCap: 5 });
     updateDocument(home, 'config', (config) => {
-      config.sources = { itviec: { enabledAt: FIXED_TIME }, topdev: { enabledAt: null } };
+      config.sources = { itviec: { enabledAt: null }, topdev: { enabledAt: FIXED_TIME } };
     });
     const makeIsolatedFactory = () => {
       const controllers = [];
@@ -741,14 +741,14 @@ test('discover keeps one browser connection across search, mixed sources, and de
             currentUrl = url;
           },
           url: () => currentUrl,
-          title: () => (currentUrl.includes('itviec') ? 'Flutter Jobs | ITviec' : 'Jobs | LinkedIn'),
+          title: () => (currentUrl.includes('topdev') ? 'Flutter Jobs | TopDev' : 'Jobs | LinkedIn'),
           cookies: () => {
             events.push('cookies');
             return VALID_COOKIES;
           },
           wait() {},
           loadCards: () => searchCardsFixture,
-          bodyHtml: () => (currentUrl.includes('itviec') ? '<div>No jobs</div>' : '<div>results</div>'),
+          bodyHtml: () => (currentUrl.includes('topdev') ? '<div>No matching jobs found</div>' : '<div>results</div>'),
           evaluate: () => JSON.stringify({ html: jobPageFixture }),
         };
       };
@@ -770,26 +770,26 @@ test('discover keeps one browser connection across search, mixed sources, and de
     assert.equal(mixedTracker.controllers.length, 2);
     const sessions = browserSessions(home);
     const liCtrl = mixedTracker.controllers.find((c) => c.options?.session === sessions.linkedin);
-    const itvCtrl = mixedTracker.controllers.find((c) => c.options?.session === sessions.itviec);
+    const tdCtrl = mixedTracker.controllers.find((c) => c.options?.session === sessions.topdev);
     assert.ok(liCtrl);
-    assert.ok(itvCtrl);
+    assert.ok(tdCtrl);
     assert.equal(liCtrl.options.profileDir, join(home, 'browser-profile'));
-    assert.equal(itvCtrl.options.profileDir, join(home, 'itviec-profile'));
+    assert.equal(tdCtrl.options.profileDir, join(home, 'topdev-profile'));
     assert.equal(liCtrl.events[0], 'close');
     assert.equal(liCtrl.events.at(-1), 'close');
     assert.equal(liCtrl.events.filter((e) => e === 'close').length, 2);
     assert.ok(liCtrl.events.includes('cookies'));
     assert.equal(liCtrl.events.some((e) => e.startsWith('open:') && e !== 'open:www.linkedin.com'), false);
-    assert.equal(itvCtrl.events[0], 'close');
-    assert.equal(itvCtrl.events.at(-1), 'close');
-    assert.equal(itvCtrl.events.filter((e) => e === 'close').length, 2);
-    assert.equal(itvCtrl.events.includes('cookies'), false);
-    assert.equal(itvCtrl.events.some((e) => e.startsWith('open:') && e !== 'open:itviec.com'), false);
+    assert.equal(tdCtrl.events[0], 'close');
+    assert.equal(tdCtrl.events.at(-1), 'close');
+    assert.equal(tdCtrl.events.filter((e) => e === 'close').length, 2);
+    assert.equal(tdCtrl.events.includes('cookies'), false);
+    assert.equal(tdCtrl.events.some((e) => e.startsWith('open:') && e !== 'open:topdev.vn'), false);
 
     const vnTracker = makeIsolatedFactory();
     const vnRes = await discover({
       home,
-      sources: ['itviec'],
+      sources: ['topdev'],
       agentBrowserVersion: MIN_AGENT_BROWSER,
       browserFactory: vnTracker.browserFactory,
       fetchImpl,
@@ -798,10 +798,10 @@ test('discover keeps one browser connection across search, mixed sources, and de
       clock: () => new Date('2026-12-10T10:05:00.000Z'),
       timeZone: TZ,
     });
-    assert.equal(vnRes.summary.sources[0].source, 'itviec');
+    assert.equal(vnRes.summary.sources[0].source, 'topdev');
     assert.equal(vnTracker.controllers.length, 1);
-    assert.equal(vnTracker.controllers[0].options.session, sessions.itviec);
-    assert.equal(vnTracker.controllers[0].options.profileDir, join(home, 'itviec-profile'));
+    assert.equal(vnTracker.controllers[0].options.session, sessions.topdev);
+    assert.equal(vnTracker.controllers[0].options.profileDir, join(home, 'topdev-profile'));
     assert.equal(vnTracker.controllers[0].events.filter((e) => e === 'close').length, 2);
     assert.equal(vnTracker.controllers[0].events.includes('cookies'), false);
   }

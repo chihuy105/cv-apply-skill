@@ -221,9 +221,10 @@ To delete one, run `<cv-apply> profile remove <id>`.
 ## Step 4: agent-browser
 
 First pick the browser path (SKILL.md, "Which browser").
-When the user says they are not ready for LinkedIn (or declines LinkedIn), skip **only step 5** (LinkedIn sign-in) and go on with step 6 (keep step 4 whenever agent-browser is needed for company forms, generated PDFs, or ITviec/TopDev, and keep step 6 whenever the user wants cv-apply to apply on company job sites); step 12 then notes that LinkedIn is off/skipped and offers step 5 for when they are ready.
+When the user says they are not ready for LinkedIn (or declines LinkedIn), skip **only step 5** (LinkedIn sign-in) and go on with step 6 (keep step 4 whenever agent-browser is needed for company forms, generated PDFs, or TopDev, and keep step 6 whenever the user wants cv-apply to apply on company job sites); step 12 then notes that LinkedIn is off/skipped and offers step 5 for when they are ready.
 
-On the Claude in Chrome path, skip this step for now; steps 8, 10 and 11 come back to it, because ITviec and TopDev, generated PDFs and filling company job forms need agent-browser on both paths.
+On the Claude in Chrome path, skip this step for now; steps 8, 10 and 11 come back to it, because TopDev, generated PDFs and filling company job forms need agent-browser on both paths.
+ITviec uses Claude in Chrome only when the user asks in a live Claude Code chat (`source read itviec --live`), or pasting with `job add`.
 The user never runs an install command by hand: you run it after they say yes.
 On Codex, the install writes outside the project folder and downloads from the internet, so Codex may ask the user to approve the command; on Antigravity (`agy`) in Ask mode, `agy` also asks before running each command; say so before running it.
 
@@ -342,8 +343,9 @@ For each company, ask for its board link and the company name, take the source f
 Copy a Lever board name exactly as the link writes it, because Lever treats capital letters as part of the name.
 Only jobs whose title contains one of a search profile's keywords are kept: boards without a location filter keep jobs from any location, while preset boards (or boards with `--location-filter`) keep only Vietnam or APAC/global remote roles, and remote/Global/APAC jobs that do not explicitly confirm Vietnam eligibility are kept for review (`needsReview: true`).
 Run `<cv-apply> board list` to show them, or `<cv-apply> board remove <source> <board>` to take one off.
-Ask whether to also search ITviec and TopDev, Vietnamese IT job sites read through agent-browser.
+Ask whether to also search TopDev (read through agent-browser) or turn on optional ITviec (read only when the user asks in a live Claude Code chat through Claude in Chrome, or pasted with `job add`).
 Run `<cv-apply> source on itviec` and `<cv-apply> source on topdev` for the sites the user wants; `<cv-apply> source list` shows their settings.
+The first live ITviec read also shows a plain-language notice and asks for `--accept-risk` after the user explicitly says yes.
 
 ## Step 9: Applicant details
 

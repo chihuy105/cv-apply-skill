@@ -701,63 +701,7 @@ test('discover reads listed Greenhouse boards after LinkedIn and keeps profile c
   assert.equal(summary.descriptions.failed, 1);
 });
 
-test('discover reads an enabled ITviec source without requiring LinkedIn sign-in', async (t) => {
-  const home = setupHome(t, { withLeader: false });
-  updateDocument(home, 'config', (config) => {
-    config.browser.signedInAt = null;
-    config.sources.itviec = { enabledAt: FIXED_TIME };
-  });
-  const browser = makeFakeBrowser({ pagesByOpenIndex: { 0: { url: 'https://itviec.com/it-jobs/flutter', title: '', bodyHtml: itviecFixture.replace('>java</span>', '>Flutter</span>') } } });
-  const fetchImpl = async (url) => {
-    assert.equal(url, 'https://itviec.com/robots.txt');
-    return new Response('User-agent: *\nAllow: /\n');
-  };
-  const { summary, exitCode } = await discover({ home, sources: ['itviec'], agentBrowserVersion: MIN_AGENT_BROWSER, browserFactory: browser.factory, sleep: async () => {}, fetchImpl, clock: () => new Date(FIXED_TIME) });
-  assert.equal(exitCode, 0);
-  assert.deepEqual(summary.options.sources, ['itviec']);
-  assert.equal(browser.instances.length, 1);
-  assert.deepEqual(browser.instances[0].options, { session: browserSessions(home).itviec, profileDir: join(home, 'itviec-profile'), headed: false });
-  assert.equal(existsSync(join(home, 'topdev-profile')), false);
-  assert.equal(browser.calls.some((call) => call.method === 'open' && call.url.includes('linkedin.com')), false);
-  assert.equal(summary.searches[0].status, 'ok');
-  assert.ok(readDocument(home, 'jobs').jobs['itviec:184e3bf38144e39b651c']);
-  assert.deepEqual(readDocument(home, 'jobs').jobs['itviec:184e3bf38144e39b651c'].profileIds, ['mobile']);
-  assert.ok(readFileSync(join(home, summary.files.markdown), 'utf8').includes('ITviec "Flutter"'));
-});
-
-test('default discovery reads enabled Vietnamese sources after LinkedIn and omits disabled sources', async (t) => {
-  const home = setupHome(t, { withLeader: false });
-  updateDocument(home, 'config', (config) => { config.sources.itviec = { enabledAt: FIXED_TIME }; });
-  const browser = makeFakeBrowser({ pagesByOpenIndex: { 2: (url) => ({ url: 'https://itviec.com/it-jobs/flutter', title: '', bodyHtml: itviecFixture.replace('>java</span>', '>Flutter</span>') }) } });
-  const fetchImpl = async (url) => url.endsWith('/robots.txt') ? new Response('User-agent: *\nAllow: /\n') : new Response('');
-  const { summary, exitCode } = await discover({ home, agentBrowserVersion: MIN_AGENT_BROWSER, browserFactory: browser.factory, sleep: async () => {}, fetchImpl, clock: () => new Date(FIXED_TIME) });
-  assert.equal(exitCode, 0);
-  assert.deepEqual(summary.options.sources, ['linkedin', 'itviec']);
-  assert.equal(browser.instances.length, 2);
-  assert.deepEqual(browser.instances[0].options, { session: browserSessions(home).linkedin, profileDir: join(home, 'browser-profile'), headed: false });
-  assert.deepEqual(browser.instances[1].options, { session: browserSessions(home).itviec, profileDir: join(home, 'itviec-profile'), headed: false });
-  const opens = browser.calls.filter((call) => call.method === 'open').map((call) => call.url);
-  assert.ok(opens.at(-1).startsWith('https://itviec.com/'));
-  const offHome = setupHome(t, { withLeader: false });
-  const offBrowser = makeFakeBrowser();
-  await discover({ home: offHome, agentBrowserVersion: MIN_AGENT_BROWSER, browserFactory: offBrowser.factory, sleep: async () => {}, clock: () => new Date(FIXED_TIME) });
-  assert.equal(offBrowser.calls.some((call) => call.method === 'open' && call.url.includes('itviec.com')), false);
-});
-
-test('discover validates source selection and records unrecognised Vietnamese pages', async (t) => {
-  const home = setupHome(t, { withLeader: false });
-  await assert.rejects(() => discover({ home, sources: ['topdev'], agentBrowserVersion: MIN_AGENT_BROWSER, browserFactory: makeFakeBrowser().factory }), UserError);
-  await assert.rejects(() => discover({ home, sources: ['greenhouse'], agentBrowserVersion: MIN_AGENT_BROWSER, browserFactory: makeFakeBrowser().factory }), UserError);
-  await assert.rejects(() => discover({ home, sources: ['bogus'], agentBrowserVersion: MIN_AGENT_BROWSER, browserFactory: makeFakeBrowser().factory }), UserError);
-  updateDocument(home, 'config', (config) => { config.sources.itviec = { enabledAt: FIXED_TIME }; });
-  const browser = makeFakeBrowser({ pagesByOpenIndex: { 0: { url: 'https://itviec.com/it-jobs/flutter', title: '', bodyHtml: '<main>changed</main>' } } });
-  const { summary, exitCode } = await discover({ home, sources: ['itviec'], agentBrowserVersion: MIN_AGENT_BROWSER, browserFactory: browser.factory, sleep: async () => {}, fetchImpl: async () => new Response('User-agent: *\nAllow: /\n'), clock: () => new Date(FIXED_TIME) });
-  assert.equal(exitCode, 4);
-  assert.equal(summary.outcome, 'layout-unrecognised');
-  assert.equal(summary.totals.unrecognisedPages, 1);
-});
-
-test('an enabled Vietnamese source is skipped and summarized when agent-browser is unavailable', async (t) => {
+test('discover skips enabled ITviec without browser or network access and explains attended or paste alternatives', async (t) => {
   const home = setupHome(t, { withLeader: false });
   updateDocument(home, 'config', (config) => {
     config.browser.signedInAt = null;
@@ -766,36 +710,103 @@ test('an enabled Vietnamese source is skipped and summarized when agent-browser 
   const { summary, exitCode } = await discover({
     home,
     sources: ['itviec'],
+    agentBrowserVersion: MIN_AGENT_BROWSER,
+    browserFactory: () => { throw new Error('browserFactory must not run for ITviec'); },
+    fetchImpl: () => { throw new Error('fetchImpl must not run for ITviec'); },
+    sleep: async () => {},
+    clock: () => new Date(FIXED_TIME),
+  });
+  assert.equal(exitCode, 0);
+  assert.deepEqual(summary.options.sources, ['itviec']);
+  assert.equal(summary.sources[0].source, 'itviec');
+  assert.equal(summary.sources[0].status, 'skipped');
+  assert.match(summary.sources[0].reason, /source read itviec --live/);
+  assert.match(summary.sources[0].reason, /job add/);
+  assert.equal(summary.descriptions.itviecPages, undefined);
+  assert.equal(existsSync(join(home, 'itviec-profile')), false);
+  assert.equal(existsSync(join(home, 'topdev-profile')), false);
+});
+
+test('default discovery skips enabled ITviec cleanly after LinkedIn and omits disabled sources', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  updateDocument(home, 'config', (config) => { config.sources.itviec = { enabledAt: FIXED_TIME }; });
+  const browser = makeFakeBrowser();
+  const { summary, exitCode } = await discover({ home, agentBrowserVersion: MIN_AGENT_BROWSER, browserFactory: browser.factory, sleep: async () => {}, clock: () => new Date(FIXED_TIME) });
+  assert.equal(exitCode, 0);
+  assert.deepEqual(summary.options.sources, ['linkedin', 'itviec']);
+  assert.equal(browser.instances.length, 1);
+  assert.deepEqual(browser.instances[0].options, { session: browserSessions(home).linkedin, profileDir: join(home, 'browser-profile'), headed: false });
+  assert.equal(summary.sources.find((s) => s.source === 'itviec').status, 'skipped');
+  assert.equal(existsSync(join(home, 'itviec-profile')), false);
+  const opens = browser.calls.filter((call) => call.method === 'open').map((call) => call.url);
+  assert.equal(opens.some((u) => u.includes('itviec.com')), false);
+  const offHome = setupHome(t, { withLeader: false });
+  const offBrowser = makeFakeBrowser();
+  const offRes = await discover({ home: offHome, agentBrowserVersion: MIN_AGENT_BROWSER, browserFactory: offBrowser.factory, sleep: async () => {}, clock: () => new Date(FIXED_TIME) });
+  assert.equal(offRes.summary.options.sources.includes('itviec'), false);
+});
+
+test('discover validates source selection and records unrecognised Vietnamese pages', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  await assert.rejects(() => discover({ home, sources: ['itviec'], agentBrowserVersion: MIN_AGENT_BROWSER, browserFactory: makeFakeBrowser().factory }), UserError);
+  await assert.rejects(() => discover({ home, sources: ['topdev'], agentBrowserVersion: MIN_AGENT_BROWSER, browserFactory: makeFakeBrowser().factory }), UserError);
+  await assert.rejects(() => discover({ home, sources: ['greenhouse'], agentBrowserVersion: MIN_AGENT_BROWSER, browserFactory: makeFakeBrowser().factory }), UserError);
+  await assert.rejects(() => discover({ home, sources: ['bogus'], agentBrowserVersion: MIN_AGENT_BROWSER, browserFactory: makeFakeBrowser().factory }), UserError);
+  updateDocument(home, 'config', (config) => { config.sources.topdev = { enabledAt: FIXED_TIME }; });
+  const browser = makeFakeBrowser({ pagesByOpenIndex: { 0: { url: 'https://topdev.vn/jobs/search?keyword=Flutter', title: '', bodyHtml: '<main>changed</main>' } } });
+  const { summary, exitCode } = await discover({ home, sources: ['topdev'], agentBrowserVersion: MIN_AGENT_BROWSER, browserFactory: browser.factory, sleep: async () => {}, fetchImpl: async () => new Response('User-agent: *\nAllow: /\n'), clock: () => new Date(FIXED_TIME) });
+  assert.equal(exitCode, 4);
+  assert.equal(summary.outcome, 'layout-unrecognised');
+  assert.equal(summary.totals.unrecognisedPages, 1);
+});
+
+test('enabled TopDev is skipped when agent-browser is unavailable while ITviec explains attended/paste mode without requiring agent-browser', async (t) => {
+  const home = setupHome(t, { withLeader: false });
+  updateDocument(home, 'config', (config) => {
+    config.browser.signedInAt = null;
+    config.sources.topdev = { enabledAt: FIXED_TIME };
+    config.sources.itviec = { enabledAt: FIXED_TIME };
+  });
+  const { summary, exitCode } = await discover({
+    home,
+    sources: ['topdev', 'itviec'],
     agentBrowserVersion: null,
     browserFactory: () => { throw new Error('browser factory must not run'); },
     clock: () => new Date(FIXED_TIME),
   });
   assert.equal(exitCode, 0);
-  assert.equal(summary.sources[0].status, 'skipped');
-  assert.match(summary.sources[0].reason, /agent-browser is not installed/);
-  assert.deepEqual(summary.options.sources, ['itviec']);
+  const topdevEntry = summary.sources.find((s) => s.source === 'topdev');
+  const itviecEntry = summary.sources.find((s) => s.source === 'itviec');
+  assert.equal(topdevEntry.status, 'skipped');
+  assert.match(topdevEntry.reason, /agent-browser is not installed/);
+  assert.equal(itviecEntry.status, 'skipped');
+  assert.equal(/agent-browser/.test(itviecEntry.reason), false);
+  assert.match(itviecEntry.reason, /source read itviec --live/);
+  assert.deepEqual(summary.options.sources, ['topdev', 'itviec']);
 });
 
-test('complete ITviec reads close unseen jobs while incomplete reads keep them open', async (t) => {
+test('complete TopDev reads close unseen jobs while incomplete reads keep them open', async (t) => {
   const makeVnHome = (testContext, count) => {
     const home = setupHome(testContext, { withLeader: false });
     updateDocument(home, 'config', (config) => {
-      config.sources.itviec = { enabledAt: FIXED_TIME };
+      config.sources.topdev = { enabledAt: FIXED_TIME };
       config.companyBlocklist = [];
     });
     updateDocument(home, 'jobs', (doc) => {
-      doc.jobs['itviec:aaaaaaaaaaaaaaaaaaaa'] = {
-        id: 'itviec:aaaaaaaaaaaaaaaaaaaa', source: 'itviec', sourceId: 'aaaaaaaaaaaaaaaaaaaa', url: 'https://itviec.com/it-jobs/old-role-example-tech-1234', title: 'Old Role', normalizedTitle: 'old role', company: 'Example Tech', normalizedCompany: 'example tech', location: 'Remote', workType: null, postedAt: null, firstSeenAt: '2026-01-01T00:00:00.000Z', lastSeenAt: '2026-10-20T00:00:00.000Z', profileIds: ['mobile'], alternates: [], easyApply: null, applyUrl: null, status: 'new', closedAt: null, closedReason: null, score: null, bestProfileId: null, gaps: [], hidden: false,
+      doc.jobs['topdev:1111111'] = {
+        id: 'topdev:1111111', source: 'topdev', sourceId: '1111111', url: 'https://topdev.vn/detail-jobs/old-role-example-tech-1111111', title: 'Old Role', normalizedTitle: 'old role', company: 'Example Tech', normalizedCompany: 'example tech', location: 'Remote', workType: null, postedAt: null, firstSeenAt: '2026-01-01T00:00:00.000Z', lastSeenAt: '2026-10-20T00:00:00.000Z', profileIds: ['mobile'], alternates: [], easyApply: null, applyUrl: null, status: 'new', closedAt: null, closedReason: null, score: null, bestProfileId: null, gaps: [], hidden: false,
       };
     });
-    const html = count === 3 ? itviecFixture.replace('>java</span>', '>Flutter</span>') : itviecFixture.replace('>3 <span', '>84 <span').replace('>java</span>', '>Flutter</span>');
-    const browser = makeFakeBrowser({ pagesByOpenIndex: { 0: { url: 'https://itviec.com/it-jobs/flutter', title: '', bodyHtml: html } } });
+    const html = count === 2
+      ? topdevFixture
+      : topdevFixture.replace('2 results', '84 results');
+    const browser = makeFakeBrowser({ pagesByOpenIndex: { 0: { url: 'https://topdev.vn/jobs/search?keyword=Flutter', title: 'TopDev', bodyHtml: html } } });
     return { home, browser };
   };
-  for (const [total, status] of [[3, 'closed'], [84, 'new']]) {
+  for (const [total, status] of [[2, 'closed'], [84, 'new']]) {
     const { home, browser } = makeVnHome(t, total);
-    await discover({ home, sources: ['itviec'], agentBrowserVersion: MIN_AGENT_BROWSER, browserFactory: browser.factory, sleep: async () => {}, fetchImpl: async () => new Response('User-agent: *\nAllow: /\n'), clock: () => new Date(FIXED_TIME) });
-    assert.equal(readDocument(home, 'jobs').jobs['itviec:aaaaaaaaaaaaaaaaaaaa'].status, status);
+    await discover({ home, sources: ['topdev'], agentBrowserVersion: MIN_AGENT_BROWSER, browserFactory: browser.factory, sleep: async () => {}, fetchImpl: async () => new Response('User-agent: *\nAllow: /\n'), clock: () => new Date(FIXED_TIME) });
+    assert.equal(readDocument(home, 'jobs').jobs['topdev:1111111'].status, status);
   }
 });
 
@@ -2313,140 +2324,35 @@ const itviecViDetail = `
 </main></body></html>
 `;
 
-test('discover --source itviec --headed reads detail pages, updates itviecPages without touching jobPages, and flows into cv decide and handoff', async (t) => {
-  const home = setupHome(t, { withLeader: false });
-  const tmpPdf = join(home, 'tmp-mobile-cv.pdf');
-  writeFileSync(tmpPdf, buildPdf(['Nguyen Van A Senior React TypeScript Flutter Dart Engineer']), { mode: 0o600 });
-  const localCv = addLocalCv(home, tmpPdf);
-  rmSync(tmpPdf, { force: true });
-  updateDocument(home, 'config', (config) => {
-    config.browser.signedInAt = null;
-    config.sources.itviec = { enabledAt: FIXED_TIME };
-    config.companyBlocklist = [];
-    setApplicant(config, {
-      firstName: 'Nguyen',
-      lastName: 'Van A',
-      email: 'a@example.com',
-      phone: '+84901234567',
-      location: 'Ho Chi Minh City',
-      cvId: localCv.cvId,
-    }, { confirmed: true, now: FIXED_TIME });
-  });
-  updateDocument(home, 'profiles', (doc) => {
-    upsertProfile(doc, {
-      id: 'mobile',
-      name: 'Mobile',
-      description: 'React and Flutter roles',
-      cvId: localCv.cvId,
-      cvTitle: 'Mobile Local CV',
-      tags: ['React', 'TypeScript', 'Flutter', 'Dart'],
-      search: { keywords: ['Flutter'], locations: ['Ho Chi Minh'], workTypes: ['onsite', 'hybrid', 'remote'], postedWithin: 'week' },
-    }, FIXED_TIME, { localCv: (id) => readLocalCv(home, id) });
-  });
-
-  const slug1 = 'senior-react-developer-example-tech-1234';
-  const slug2 = 'backend-engineer-acme-software-2345';
-  const slug3 = 'qa-automation-engineer-sample-labs-3456';
-  const detailMap = {
-    [`https://itviec.com/it-jobs/${slug1}`]: { url: `https://itviec.com/it-jobs/${slug1}`, title: 'Senior React Developer | ITviec', bodyHtml: itviecEnDetail },
-    [`https://itviec.com/it-jobs/${slug2}`]: { url: `https://itviec.com/it-jobs/${slug2}`, title: 'Backend Engineer | ITviec', bodyHtml: itviecViDetail },
-    [`https://itviec.com/it-jobs/${slug3}`]: { url: `https://itviec.com/it-jobs/${slug3}`, title: 'QA Automation | ITviec', bodyHtml: itviecEnDetail },
-  };
-  const browser = makeFakeBrowser({
-    pagesByOpenIndex: {
-      0: { url: 'https://itviec.com/it-jobs/flutter', title: 'Flutter Jobs | ITviec', bodyHtml: itviecFixture.replace('>java</span>', '>Flutter</span>') },
-      1: (url) => detailMap[url],
-      2: (url) => detailMap[url],
-      3: (url) => detailMap[url],
-    },
-  });
-  const { summary, exitCode } = await discover({
-    home,
-    sources: ['itviec'],
-    headed: true,
-    agentBrowserVersion: MIN_AGENT_BROWSER,
-    browserFactory: browser.factory,
-    sleep: async () => {},
-    fetchImpl: async () => new Response('User-agent: *\nAllow: /\n'),
-    clock: () => new Date(FIXED_TIME),
-  });
-  assert.equal(exitCode, 0);
-  assert.equal(summary.descriptions.jobPages.opened, 0);
-  assert.equal(summary.descriptions.jobPages.saved, 0);
-  assert.deepEqual(summary.descriptions.itviecPages, {
-    limit: 10,
-    opened: 3,
-    saved: 3,
-    failed: 0,
-    failures: [],
-    deferred: 0,
-    reason: null,
-    stop: null,
-  });
-  assert.equal(summary.descriptions.saved, 3);
-  const md = readFileSync(join(home, summary.files.markdown), 'utf8');
-  assert.match(md, /## ITviec job pages/);
-  assert.match(md, /3 of at most 10 opened, 3 descriptions saved/);
-
-  assert.equal(browser.instances.length, 1);
-  assert.deepEqual(browser.instances[0].options, { session: browserSessions(home).itviec, profileDir: join(home, 'itviec-profile'), headed: true });
-  const openCalls = browser.calls.map((c, idx) => ({ ...c, idx })).filter((c) => c.method === 'open');
-  const closeIndices = browser.calls.map((c, idx) => ({ ...c, idx })).filter((c) => c.method === 'close').map((c) => c.idx);
-  const firstSearchOpenIdx = openCalls[0].idx;
-  const lastDetailOpenIdx = openCalls[3].idx;
-  assert.equal(closeIndices.some((i) => i > firstSearchOpenIdx && i < lastDetailOpenIdx), false);
-  assert.ok(closeIndices.at(-1) > lastDetailOpenIdx);
-
-  const jobId = `itviec:${hashId(slug1)}`;
-  const stored = readDocument(home, 'jobs').jobs[jobId];
-  assert.equal(stored.descriptionSource, 'detail-page');
-  assert.match(readFileSync(join(home, stored.descriptionFile), 'utf8'), /React, TypeScript and Flutter/);
-
-  const decided = decideCvForJob(home, { jobId }, { now: FIXED_TIME });
-  assert.equal(decided.action, 'use');
-  assert.equal(decided.overlapPercent, 100);
-  selectJobs(home, [jobId], 'mobile', { now: FIXED_TIME });
-  const handoff = await prepareHandoff(home, jobId, { now: FIXED_TIME });
-  assert.equal(handoff.ready, true, JSON.stringify(handoff.gates));
-  assert.equal(handoff.job.hasDescription, true);
-  assert.equal(handoff.job.site, 'itviec');
-  assert.equal(handoff.job.siteLabel, 'ITviec');
-});
-
-test('discover --source itviec headless skips ITviec detail pages and records deferred count', async (t) => {
+test('discover --source itviec (headed and headless) skips ITviec without touching browser, network, or itviecPages', async (t) => {
   const home = setupHome(t, { withLeader: false });
   updateDocument(home, 'config', (config) => {
     config.browser.signedInAt = null;
     config.sources.itviec = { enabledAt: FIXED_TIME };
     config.companyBlocklist = [];
   });
-  const browser = makeFakeBrowser({
-    pagesByOpenIndex: {
-      0: { url: 'https://itviec.com/it-jobs/flutter', title: 'Flutter Jobs | ITviec', bodyHtml: itviecFixture.replace('>java</span>', '>Flutter</span>') },
-    },
-  });
-  const { summary, exitCode } = await discover({
-    home,
-    sources: ['itviec'],
-    headed: false,
-    agentBrowserVersion: MIN_AGENT_BROWSER,
-    browserFactory: browser.factory,
-    sleep: async () => {},
-    fetchImpl: async () => new Response('User-agent: *\nAllow: /\n'),
-    clock: () => new Date(FIXED_TIME),
-  });
-  assert.equal(exitCode, 0);
-  assert.equal(browser.instances.length, 1);
-  assert.deepEqual(browser.instances[0].options, { session: browserSessions(home).itviec, profileDir: join(home, 'itviec-profile'), headed: false });
-  assert.equal(browser.calls.filter((c) => c.method === 'close').length, 2);
-  assert.equal(browser.calls.filter((c) => c.method === 'open').length, 1);
-  assert.equal(summary.descriptions.itviecPages.opened, 0);
-  assert.equal(summary.descriptions.itviecPages.saved, 0);
-  assert.equal(summary.descriptions.itviecPages.deferred, 3);
-  assert.match(summary.descriptions.itviecPages.reason, /--headed session/);
+  for (const headed of [true, false]) {
+    const { summary, exitCode } = await discover({
+      home,
+      sources: ['itviec'],
+      headed,
+      agentBrowserVersion: MIN_AGENT_BROWSER,
+      browserFactory: () => { throw new Error('browserFactory must not run for ITviec'); },
+      fetchImpl: () => { throw new Error('fetchImpl must not run for ITviec'); },
+      sleep: async () => {},
+      clock: () => new Date(FIXED_TIME),
+    });
+    assert.equal(exitCode, 0);
+    assert.equal(summary.sources[0].source, 'itviec');
+    assert.equal(summary.sources[0].status, 'skipped');
+    assert.equal(summary.descriptions.itviecPages, undefined);
+    const md = readFileSync(join(home, summary.files.markdown), 'utf8');
+    assert.equal(md.includes('## ITviec job pages'), false);
+    assert.equal(existsSync(join(home, 'itviec-profile')), false);
+  }
 });
 
-test('discover --headed with topdev and itviec orders topdev before itviec and keeps ITviec window open for details', async (t) => {
+test('discover --headed with topdev and itviec runs topdev and reports itviec skipped without creating itviec-profile', async (t) => {
   const home = setupHome(t, { withLeader: false });
   updateDocument(home, 'config', (config) => {
     config.browser.signedInAt = null;
@@ -2457,10 +2363,6 @@ test('discover --headed with topdev and itviec orders topdev before itviec and k
   const browser = makeFakeBrowser({
     pagesByOpenIndex: {
       0: { url: 'https://topdev.vn/jobs/search?keyword=Flutter', title: 'TopDev', bodyHtml: topdevFixture.replace('keyword=React', 'keyword=Flutter') },
-      1: { url: 'https://itviec.com/it-jobs/flutter', title: 'ITviec', bodyHtml: itviecFixture.replace('>java</span>', '>Flutter</span>') },
-      2: (url) => ({ url, title: 'Detail', bodyHtml: itviecEnDetail }),
-      3: (url) => ({ url, title: 'Detail', bodyHtml: itviecEnDetail }),
-      4: (url) => ({ url, title: 'Detail', bodyHtml: itviecEnDetail }),
     },
   });
   const { summary, exitCode } = await discover({
@@ -2470,56 +2372,21 @@ test('discover --headed with topdev and itviec orders topdev before itviec and k
     agentBrowserVersion: MIN_AGENT_BROWSER,
     browserFactory: browser.factory,
     sleep: async () => {},
-    fetchImpl: async () => new Response('User-agent: *\nAllow: /\n'),
+    fetchImpl: async (url) => {
+      assert.equal(url, 'https://topdev.vn/robots.txt');
+      return new Response('User-agent: *\nAllow: /\n');
+    },
     clock: () => new Date(FIXED_TIME),
   });
   assert.equal(exitCode, 0);
   assert.deepEqual(summary.options.sources, ['topdev', 'itviec']);
-  assert.equal(browser.instances.length, 2);
+  assert.equal(browser.instances.length, 1);
   assert.deepEqual(browser.instances[0].options, { session: browserSessions(home).topdev, profileDir: join(home, 'topdev-profile'), headed: true });
-  assert.deepEqual(browser.instances[1].options, { session: browserSessions(home).itviec, profileDir: join(home, 'itviec-profile'), headed: true });
   assert.equal(browser.instances[0].calls.filter((c) => c.method === 'close').length, 2);
-  assert.equal(browser.instances[1].calls.filter((c) => c.method === 'close').length, 2);
-  assert.equal(summary.descriptions.itviecPages.opened, 3);
-  assert.equal(summary.descriptions.itviecPages.saved, 3);
-  const opens = browser.calls.filter((c) => c.method === 'open').map((c) => c.url);
-  assert.ok(opens[0].startsWith('https://topdev.vn/'));
-  assert.ok(opens[1].startsWith('https://itviec.com/it-jobs?'));
-  assert.ok(opens[2].startsWith('https://itviec.com/it-jobs/'));
-});
-
-test('discover --source itviec --headed stops with exit 3 on mid-run sign-in wall and preserves earlier descriptions', async (t) => {
-  const home = setupHome(t, { withLeader: false });
-  updateDocument(home, 'config', (config) => {
-    config.browser.signedInAt = null;
-    config.sources.itviec = { enabledAt: FIXED_TIME };
-    config.companyBlocklist = [];
-  });
-  const browser = makeFakeBrowser({
-    pagesByOpenIndex: {
-      0: { url: 'https://itviec.com/it-jobs/flutter', title: 'ITviec', bodyHtml: itviecFixture.replace('>java</span>', '>Flutter</span>') },
-      1: (url) => ({ url, title: 'Detail 1', bodyHtml: itviecEnDetail }),
-      2: { url: 'https://itviec.com/users/sign_in', title: 'Sign in | ITviec', bodyHtml: '<form><input type="password"></form>' },
-    },
-  });
-  const { summary, exitCode } = await discover({
-    home,
-    sources: ['itviec'],
-    headed: true,
-    agentBrowserVersion: MIN_AGENT_BROWSER,
-    browserFactory: browser.factory,
-    sleep: async () => {},
-    fetchImpl: async () => new Response('User-agent: *\nAllow: /\n'),
-    clock: () => new Date(FIXED_TIME),
-  });
-  assert.equal(exitCode, 3);
-  assert.equal(summary.outcome, 'stopped');
-  assert.equal(summary.stop?.state, 'sign-in');
-  assert.equal(summary.descriptions.itviecPages.opened, 2);
-  assert.equal(summary.descriptions.itviecPages.saved, 1);
-  assert.equal(summary.descriptions.itviecPages.deferred, 2);
-  assert.equal(summary.descriptions.itviecPages.stop?.state, 'sign-in');
-  assert.equal(browser.calls.filter((c) => c.method === 'open').length, 3);
+  assert.equal(summary.sources.find((s) => s.source === 'topdev').status, 'ok');
+  assert.equal(summary.sources.find((s) => s.source === 'itviec').status, 'skipped');
+  assert.equal(summary.descriptions.itviecPages, undefined);
+  assert.equal(existsSync(join(home, 'itviec-profile')), false);
 });
 
 test('itviecCandidates skips applied, potential, blocklisted, forgotten, and already-described jobs', () => {
@@ -2851,7 +2718,7 @@ function makeIsolatedSiteBrowserFactory(home, { onOpen, onClose, onEvaluate } = 
   return { factory, instances, sessions };
 }
 
-test('discover isolates LinkedIn, TopDev, and ITviec controllers in mixed headed discovery without cross-routing', async (t) => {
+test('discover isolates LinkedIn and TopDev controllers in mixed headed discovery while reporting ITviec skipped', async (t) => {
   const home = setupHome(t, { withLeader: false });
   updateDocument(home, 'config', (config) => {
     addBoard(config, { source: 'greenhouse', board: 'examplecorp', company: 'Example Corp', now: FIXED_TIME });
@@ -2862,14 +2729,6 @@ test('discover isolates LinkedIn, TopDev, and ITviec controllers in mixed headed
     config.linkedinDetail = { perRun: 1 };
   });
 
-  const slug1 = 'senior-react-developer-example-tech-1234';
-  const slug2 = 'backend-engineer-acme-software-2345';
-  const slug3 = 'qa-automation-engineer-sample-labs-3456';
-  const detailPages = {
-    [`https://itviec.com/it-jobs/${slug1}`]: { url: `https://itviec.com/it-jobs/${slug1}`, title: 'Detail 1 | ITviec', bodyHtml: itviecEnDetail },
-    [`https://itviec.com/it-jobs/${slug2}`]: { url: `https://itviec.com/it-jobs/${slug2}`, title: 'Detail 2 | ITviec', bodyHtml: itviecViDetail },
-    [`https://itviec.com/it-jobs/${slug3}`]: { url: `https://itviec.com/it-jobs/${slug3}`, title: 'Detail 3 | ITviec', bodyHtml: itviecEnDetail },
-  };
   const tracker = makeIsolatedSiteBrowserFactory(home, {
     onOpen(site, url) {
       if (site === 'linkedin') {
@@ -2885,15 +2744,12 @@ test('discover isolates LinkedIn, TopDev, and ITviec controllers in mixed headed
         }
         return { url, title: 'Jobs | LinkedIn', bodyHtml: '<div>results</div>', cardsHtml: flutterCards(), cookies: VALID_COOKIES };
       }
-      if (site === 'topdev') {
-        return { url: 'https://topdev.vn/jobs/search?keyword=Flutter', title: 'TopDev', bodyHtml: topdevFixture.replace('keyword=React', 'keyword=Flutter') };
-      }
-      if (detailPages[url]) return detailPages[url];
-      return { url: 'https://itviec.com/it-jobs/flutter', title: 'Flutter Jobs | ITviec', bodyHtml: itviecFixture.replace('>java</span>', '>Flutter</span>') };
+      return { url: 'https://topdev.vn/jobs/search?keyword=Flutter', title: 'TopDev', bodyHtml: topdevFixture.replace('keyword=React', 'keyword=Flutter') };
     },
   });
 
   const fetchImpl = async (url) => {
+    if (String(url).includes('itviec.com')) throw new Error('must not fetch ITviec');
     if (String(url).endsWith('/robots.txt')) return new Response('User-agent: *\nAllow: /\n');
     return new Response(greenhouseFixture);
   };
@@ -2911,26 +2767,36 @@ test('discover isolates LinkedIn, TopDev, and ITviec controllers in mixed headed
 
   assert.equal(exitCode, 0);
   assert.deepEqual(summary.options.sources, ['linkedin', 'greenhouse', 'topdev', 'itviec']);
-  assert.equal(tracker.instances.length, 3);
-  assert.deepEqual(tracker.instances.map((i) => i.site), ['linkedin', 'topdev', 'itviec']);
+  assert.equal(tracker.instances.length, 2);
+  assert.deepEqual(tracker.instances.map((i) => i.site), ['linkedin', 'topdev']);
   assert.equal(summary.descriptions.jobPages.saved, 1);
-  assert.equal(summary.descriptions.itviecPages.opened, 3);
-  assert.equal(summary.descriptions.itviecPages.saved, 3);
-  assert.equal(statSync(join(home, 'itviec-profile')).mode & 0o777, 0o700);
+  assert.equal(summary.descriptions.itviecPages, undefined);
+  assert.equal(summary.sources.find((s) => s.source === 'itviec').status, 'skipped');
+  assert.equal(existsSync(join(home, 'itviec-profile')), false);
   assert.equal(statSync(join(home, 'topdev-profile')).mode & 0o777, 0o700);
 
-  const [liInst, tdInst, itvInst] = tracker.instances;
+  const [liInst, tdInst] = tracker.instances;
   assert.equal(liInst.calls.filter((c) => c.method === 'close').length, 2);
   assert.equal(liInst.calls.some((c) => c.method === 'cookies'), true);
   assert.equal(tdInst.calls.filter((c) => c.method === 'close').length, 2);
-  assert.equal(itvInst.calls.filter((c) => c.method === 'close').length, 2);
-  const itvOpens = itvInst.calls.map((c, idx) => ({ ...c, idx })).filter((c) => c.method === 'open');
-  const itvCloses = itvInst.calls.map((c, idx) => ({ ...c, idx })).filter((c) => c.method === 'close').map((c) => c.idx);
-  assert.equal(itvOpens.length, 4);
-  assert.equal(itvCloses.some((idx) => idx > itvOpens[0].idx && idx < itvOpens[3].idx), false);
 });
 
-test('discover skips LinkedIn controller when gated or board-only and runs isolated ITviec and TopDev cleanly', async (t) => {
+test('discover keeps LinkedIn rest gate intact when only ITviec is enabled and runs TopDev cleanly when runnable', async (t) => {
+  const itviecOnlyGated = setupHome(t, { withLeader: false });
+  updateDocument(itviecOnlyGated, 'config', (config) => {
+    config.sources.itviec = { enabledAt: FIXED_TIME };
+  });
+  updateDocument(itviecOnlyGated, 'pending', (doc) => {
+    doc.limits = { linkedin: { rest: { until: '2026-12-01T10:20:30.000Z', streak: 1, reason: 'Rest active', sourceCommand: 'discover', setAt: FIXED_TIME } } };
+  });
+  await assert.rejects(() => discover({
+    home: itviecOnlyGated,
+    agentBrowserVersion: MIN_AGENT_BROWSER,
+    browserFactory: () => { throw new Error('browserFactory must not run when LinkedIn rest blocks'); },
+    clock: () => new Date(FIXED_TIME),
+  }), UserError);
+  assert.equal(existsSync(join(itviecOnlyGated, 'itviec-profile')), false);
+
   const gatedHome = setupHome(t, { withLeader: false });
   updateDocument(gatedHome, 'config', (config) => {
     config.sources.itviec = { enabledAt: FIXED_TIME };
@@ -2942,12 +2808,8 @@ test('discover skips LinkedIn controller when gated or board-only and runs isola
   });
 
   const gatedTracker = makeIsolatedSiteBrowserFactory(gatedHome, {
-    onOpen(site, url) {
-      if (site === 'topdev') return { url: 'https://topdev.vn/jobs/search?keyword=Flutter', title: 'TopDev', bodyHtml: topdevFixture.replace('keyword=React', 'keyword=Flutter') };
-      if (url.includes('senior-react-developer') || url.includes('backend-engineer') || url.includes('qa-automation')) {
-        return { url, title: 'Detail | ITviec', bodyHtml: itviecEnDetail };
-      }
-      return { url: 'https://itviec.com/it-jobs/flutter', title: 'ITviec', bodyHtml: itviecFixture.replace('>java</span>', '>Flutter</span>') };
+    onOpen() {
+      return { url: 'https://topdev.vn/jobs/search?keyword=Flutter', title: 'TopDev', bodyHtml: topdevFixture.replace('keyword=React', 'keyword=Flutter') };
     },
   });
 
@@ -2962,8 +2824,9 @@ test('discover skips LinkedIn controller when gated or board-only and runs isola
   });
   assert.equal(gatedRes.exitCode, 0);
   assert.equal(gatedRes.summary.sources.find((s) => s.source === 'linkedin').status, 'skipped');
-  assert.deepEqual(gatedTracker.instances.map((i) => i.site), ['topdev', 'itviec']);
-  assert.equal(gatedRes.summary.descriptions.itviecPages.opened, 3);
+  assert.equal(gatedRes.summary.sources.find((s) => s.source === 'itviec').status, 'skipped');
+  assert.deepEqual(gatedTracker.instances.map((i) => i.site), ['topdev']);
+  assert.equal(existsSync(join(gatedHome, 'itviec-profile')), false);
 
   const boardOnlyHome = setupHome(t, { withLeader: false });
   updateDocument(boardOnlyHome, 'config', (config) => addBoard(config, { source: 'greenhouse', board: 'examplecorp', company: 'Example Corp', now: FIXED_TIME }));
@@ -2998,20 +2861,21 @@ test('discover skips LinkedIn controller when gated or board-only and runs isola
   assert.equal(existsSync(join(suppressedHome, 'topdev-profile')), false);
 });
 
-test('discover cleans up retained ITviec browser when finishRun skips describe or LinkedIn cleanup throws', async (t) => {
+test('discover cleans up TopDev and LinkedIn browsers when finishRun fails or LinkedIn cleanup throws', async (t) => {
   const skipHome = setupHome(t, { withLeader: false });
   updateDocument(skipHome, 'config', (config) => {
     config.browser.signedInAt = null;
+    config.sources.topdev = { enabledAt: FIXED_TIME };
     config.sources.itviec = { enabledAt: FIXED_TIME };
     config.companyBlocklist = [];
   });
   const skipTracker = makeIsolatedSiteBrowserFactory(skipHome, {
-    onOpen: () => ({ url: 'https://itviec.com/it-jobs/flutter', title: 'ITviec', bodyHtml: itviecFixture.replace('>java</span>', '>Flutter</span>') }),
+    onOpen: () => ({ url: 'https://topdev.vn/jobs/search?keyword=Flutter', title: 'TopDev', bodyHtml: topdevFixture.replace('keyword=React', 'keyword=Flutter') }),
   });
   writeFileSync(join(skipHome, 'jobs.json'), '{not-json');
   const skipRes = await discover({
     home: skipHome,
-    sources: ['itviec'],
+    sources: ['topdev', 'itviec'],
     headed: true,
     agentBrowserVersion: MIN_AGENT_BROWSER,
     browserFactory: skipTracker.factory,
@@ -3022,9 +2886,11 @@ test('discover cleans up retained ITviec browser when finishRun skips describe o
   assert.equal(skipRes.exitCode, 1);
   assert.equal(skipTracker.instances.length, 1);
   assert.equal(skipTracker.instances[0].calls.filter((c) => c.method === 'close').length, 2);
+  assert.equal(existsSync(join(skipHome, 'itviec-profile')), false);
 
   const errHome = setupHome(t, { withLeader: false });
   updateDocument(errHome, 'config', (config) => {
+    config.sources.topdev = { enabledAt: FIXED_TIME };
     config.sources.itviec = { enabledAt: FIXED_TIME };
     config.companyBlocklist = [];
     config.autoSubmit.dailyCap = 5;
@@ -3037,7 +2903,7 @@ test('discover cleans up retained ITviec browser when finishRun skips describe o
         if (url.includes('/jobs/view/')) return { url, title: 'Job | LinkedIn', bodyHtml: '<div>detail</div>', cookies: VALID_COOKIES };
         return { url, title: 'Jobs | LinkedIn', bodyHtml: '<div>results</div>', cardsHtml: fixture, cookies: VALID_COOKIES };
       }
-      return { url: 'https://itviec.com/it-jobs/flutter', title: 'ITviec', bodyHtml: itviecFixture.replace('>java</span>', '>Flutter</span>') };
+      return { url: 'https://topdev.vn/jobs/search?keyword=Flutter', title: 'TopDev', bodyHtml: topdevFixture.replace('keyword=React', 'keyword=Flutter') };
     },
     onClose(site) {
       if (site === 'linkedin') {
@@ -3060,9 +2926,10 @@ test('discover cleans up retained ITviec browser when finishRun skips describe o
     clock: () => new Date(FIXED_TIME),
   });
   assert.equal(errRes.exitCode, 0);
-  const itvInst = errTracker.instances.find((i) => i.site === 'itviec');
-  assert.ok(itvInst);
-  assert.equal(itvInst.calls.filter((c) => c.method === 'close').length, 2);
+  const tdInst = errTracker.instances.find((i) => i.site === 'topdev');
+  assert.ok(tdInst);
+  assert.equal(tdInst.calls.filter((c) => c.method === 'close').length, 2);
+  assert.equal(existsSync(join(errHome, 'itviec-profile')), false);
 });
 
 test('discover rejects profile aliases before any browserFactory call in mixed discovery', async (t) => {
@@ -3075,9 +2942,9 @@ test('discover rejects profile aliases before any browserFactory call in mixed d
     onOpen: (site) => (site === 'linkedin'
       ? { url: 'https://www.linkedin.com/jobs/search/', title: 'Jobs | LinkedIn', bodyHtml: emptyFixture, cardsHtml: '', cookies: VALID_COOKIES }
       : {
-        url: site === 'topdev' ? 'https://topdev.vn/jobs/search?keyword=Flutter' : 'https://itviec.com/it-jobs/flutter',
+        url: 'https://topdev.vn/jobs/search?keyword=Flutter',
         title: site,
-        bodyHtml: site === 'topdev' ? topdevFixture.replace('keyword=React', 'keyword=Flutter') : itviecFixture.replace('>java</span>', '>Flutter</span>'),
+        bodyHtml: topdevFixture.replace('keyword=React', 'keyword=Flutter'),
       }),
   });
   const cleanRes = await discover({
@@ -3089,11 +2956,12 @@ test('discover rejects profile aliases before any browserFactory call in mixed d
     clock: () => new Date(FIXED_TIME),
   });
   assert.equal(cleanRes.exitCode, 0);
-  assert.equal(cleanTracker.instances.length, 3);
+  assert.equal(cleanTracker.instances.length, 2);
+  assert.equal(existsSync(join(cleanHome, 'itviec-profile')), false);
 
   const directAliasHome = setupHome(t, { withLeader: false });
   updateDocument(directAliasHome, 'config', (config) => {
-    config.browser.profileDir = 'sub/../itviec-profile';
+    config.browser.profileDir = 'sub/../topdev-profile';
     config.sources.itviec = { enabledAt: FIXED_TIME };
     config.sources.topdev = { enabledAt: FIXED_TIME };
   });
@@ -3115,7 +2983,7 @@ test('discover rejects profile aliases before any browserFactory call in mixed d
     config.sources.itviec = { enabledAt: FIXED_TIME };
     config.sources.topdev = { enabledAt: FIXED_TIME };
   });
-  symlinkSync(join(mixedSymHome, 'itviec-profile'), join(mixedSymHome, 'topdev-profile'));
+  symlinkSync(join(mixedSymHome, 'browser-profile'), join(mixedSymHome, 'topdev-profile'));
   let mixedFactoryCalls = 0;
   await assert.rejects(() => discover({
     home: mixedSymHome,
@@ -3133,20 +3001,20 @@ test('discover revalidates board profile after robots wait and avoids creating p
   const swapHome = setupHome(t, { withLeader: false });
   updateDocument(swapHome, 'config', (config) => {
     config.browser.signedInAt = null;
-    config.sources.itviec = { enabledAt: FIXED_TIME };
+    config.sources.topdev = { enabledAt: FIXED_TIME };
   });
   let factoryCalls = 0;
   await assert.rejects(() => discover({
     home: swapHome,
-    sources: ['itviec'],
+    sources: ['topdev'],
     agentBrowserVersion: MIN_AGENT_BROWSER,
     browserFactory: () => {
       factoryCalls += 1;
       throw new Error('browserFactory must not run after symlink swap');
     },
     fetchImpl: async () => {
-      rmSync(join(swapHome, 'itviec-profile'), { recursive: true, force: true });
-      symlinkSync(join(swapHome, 'browser-profile'), join(swapHome, 'itviec-profile'));
+      rmSync(join(swapHome, 'topdev-profile'), { recursive: true, force: true });
+      symlinkSync(join(swapHome, 'browser-profile'), join(swapHome, 'topdev-profile'));
       return new Response('User-agent: *\nAllow: /\n');
     },
     sleep: async () => {},
@@ -3165,7 +3033,10 @@ test('discover revalidates board profile after robots wait and avoids creating p
     sources: ['itviec', 'topdev'],
     agentBrowserVersion: MIN_AGENT_BROWSER,
     browserFactory: () => { throw new Error('browserFactory must not run on robots failure'); },
-    fetchImpl: async () => new Response('Server Error', { status: 500 }),
+    fetchImpl: async (url) => {
+      assert.equal(String(url).includes('itviec.com'), false);
+      return new Response('Server Error', { status: 500 });
+    },
     sleep: async () => {},
     clock: () => new Date(FIXED_TIME),
   });
@@ -3176,11 +3047,11 @@ test('discover revalidates board profile after robots wait and avoids creating p
   const crawlSkipHome = setupHome(t, { withLeader: false });
   updateDocument(crawlSkipHome, 'config', (config) => {
     config.browser.signedInAt = null;
-    config.sources.itviec = { enabledAt: FIXED_TIME };
+    config.sources.topdev = { enabledAt: FIXED_TIME };
   });
   const crawlSkipRes = await discover({
     home: crawlSkipHome,
-    sources: ['itviec'],
+    sources: ['topdev'],
     agentBrowserVersion: MIN_AGENT_BROWSER,
     browserFactory: () => { throw new Error('browserFactory must not run when crawl-delay skips source'); },
     fetchImpl: async () => new Response('User-agent: *\nCrawl-delay: 60\nAllow: /\n'),
@@ -3189,5 +3060,5 @@ test('discover revalidates board profile after robots wait and avoids creating p
   });
   assert.equal(crawlSkipRes.exitCode, 0);
   assert.equal(crawlSkipRes.summary.sources[0].status, 'skipped');
-  assert.equal(existsSync(join(crawlSkipHome, 'itviec-profile')), false);
+  assert.equal(existsSync(join(crawlSkipHome, 'topdev-profile')), false);
 });
