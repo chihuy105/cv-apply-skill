@@ -1281,7 +1281,7 @@ test('createLinkedInBrowser fill and select deliver values via eval --stdin with
     const page = linkedinPage({ source: 'linkedin', sourceId: '4000000001' });
 
     const calls = [];
-    let failAction = false;
+    let failMode = null;
     const browser = createLinkedInBrowser({
       home,
       page,
@@ -1292,12 +1292,27 @@ test('createLinkedInBrowser fill and select deliver values via eval --stdin with
         const input = String(opts?.input ?? '');
         if (args.includes('eval')) {
           const isAction = input.includes('HTMLInputElement.prototype') || input.includes('HTMLSelectElement.prototype');
-          if (isAction && failAction) {
+          if (isAction && failMode === 'secret') {
             return {
               status: 1,
               stdout: JSON.stringify({
                 success: false,
                 error: `eval failed at ${home} with LiSecretFill99 and LiSecretOption77 on https://www.linkedin.com/jobs/view/4000000001/?trk=leak#hash`,
+              }),
+              stderr: '',
+            };
+          }
+          if (isAction && failMode === 'eval-reason') {
+            return {
+              status: 0,
+              stdout: JSON.stringify({
+                success: true,
+                data: {
+                  result: JSON.stringify({
+                    ok: false,
+                    reason: `eval failed at ${home} with LiSecretFill99 and LiSecretOption77 on https://www.linkedin.com/jobs/view/4000000001/?trk=leak#hash`,
+                  }),
+                },
               }),
               stderr: '',
             };
@@ -1348,7 +1363,35 @@ test('createLinkedInBrowser fill and select deliver values via eval --stdin with
     assert.ok(calls.some((c) => c.args.includes('eval') && c.args.includes('--stdin') && c.input.includes('LiSecretFill99')));
     assert.ok(calls.some((c) => c.args.includes('eval') && c.args.includes('--stdin') && c.input.includes('LiSecretOption77')));
 
-    failAction = true;
+    failMode = 'secret';
+    assert.throws(
+      () => browser.fill('12', 'LiSecretFill99'),
+      (err) => {
+        assert.equal(err instanceof BrowserError, true);
+        assert.equal(err.message, 'agent-browser eval failed (exit 1)');
+        assert.equal(err.message.includes('LiSecretFill99'), false);
+        assert.equal(err.message.includes('LiSecretOption77'), false);
+        assert.equal(err.message.includes(home), false);
+        assert.equal(err.message.includes('trk=leak'), false);
+        assert.equal(err.message.includes('#hash'), false);
+        return true;
+      },
+    );
+    assert.throws(
+      () => browser.select('13', 'LiSecretOption77'),
+      (err) => {
+        assert.equal(err instanceof BrowserError, true);
+        assert.equal(err.message, 'agent-browser eval failed (exit 1)');
+        assert.equal(err.message.includes('LiSecretFill99'), false);
+        assert.equal(err.message.includes('LiSecretOption77'), false);
+        assert.equal(err.message.includes(home), false);
+        assert.equal(err.message.includes('trk=leak'), false);
+        assert.equal(err.message.includes('#hash'), false);
+        return true;
+      },
+    );
+
+    failMode = 'eval-reason';
     assert.throws(
       () => browser.fill('12', 'LiSecretFill99'),
       (err) => {
@@ -1369,7 +1412,9 @@ test('createLinkedInBrowser fill and select deliver values via eval --stdin with
         assert.equal(err.message.includes('LiSecretOption77'), false);
         assert.equal(err.message.includes(home), false);
         assert.equal(err.message.includes('trk=leak'), false);
+        assert.equal(err.message.includes('#hash'), false);
         assert.ok(err.message.includes('<redacted>'));
+        assert.ok(err.message.includes('https://www.linkedin.com/jobs/view/4000000001/'));
         return true;
       },
     );

@@ -43,6 +43,7 @@ export const DISCOVER_SOURCES = ['linkedin', 'greenhouse', 'lever', 'ashby', 'it
 export const RUN_ID = /^\d{8}T\d{6}Z(?:-\d{1,2})?$/;
 const NO_SESSION = /no (?:active |running )?(?:browser|session)|not running|not open|no such session|session not found/i;
 const PROFILE_IN_USE = /SingletonLock|ProcessSingleton|profile (?:directory )?is (?:already )?in use/i;
+const COVERED_ELEMENT = /\bis covered by (<[^>\r\n]+>)/;
 
 export const CARD_FINDER_SOURCE = String.raw`const jobLink = /\/jobs\/view\/(?:[^\/?"]*-)?(\d{6,})/;
   const idOf = (element) => {
@@ -131,7 +132,12 @@ export function createAgentBrowserCall({ bin = 'agent-browser', session, profile
       const rawDetail = quiet ? '' : parsed && typeof parsed.error === 'string' ? parsed.error : lastLine(result.stderr) || lastLine(result.stdout);
       const detail = safeBrowserErrorDetail(rawDetail);
       const code = result.status !== 0 ? ` (exit ${result.status})` : '';
-      throw new BrowserError(`agent-browser ${name} failed${code}${detail ? `: ${detail}` : ''}`);
+      const err = new BrowserError(`agent-browser ${name} failed${code}${detail ? `: ${detail}` : ''}`);
+      const coveredMatch = COVERED_ELEMENT.exec(rawDetail);
+      if (coveredMatch) {
+        Object.defineProperty(err, 'coveredBy', { value: coveredMatch[1], enumerable: false });
+      }
+      throw err;
     }
     return parsed.data;
   }

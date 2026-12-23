@@ -191,6 +191,28 @@ test('1. unit allowlist helpers validate IDs, canonicalize URLs, scrub secrets, 
   assert.equal(safeBrowserErrorDetail(`HTTP status 429 too many requests ${SECRET_ERR}`), 'HTTP 429 (too many requests)');
   assert.equal(safeBrowserErrorDetail(`raw stack ${SECRET_ERR} https://evil.example/${SECRET_QUERY}`), '');
 
+  const diagnosticCases = [
+    [`Failed to launch Chrome at "/secret/path/${SECRET_ERR}"`, 'Failed to launch Chrome'],
+    [`Chrome exited early #t=${SECRET_TOKEN}`, 'Chrome exited'],
+    [`Session name '${SECRET_ERR}' is too long. Socket path would be 150 bytes`, 'session name too long (AGENT_BROWSER_SOCKET_DIR)'],
+    [`Failed to create socket directory: Read-only file system ${SECRET_ERR}`, 'Failed to create socket directory; Read-only file system'],
+    [`Permission denied ${SECRET_ERR}`, 'Permission denied'],
+    [`No space left ${SECRET_ERR}`, 'No space left'],
+    [`spawnSync agent-browser ENOENT ${SECRET_ERR}`, 'spawn ENOENT'],
+    [`browser connection failed ${SECRET_ERR}`, 'browser connection failed'],
+    [`browser connection closed ${SECRET_ERR}`, 'browser connection closed; connection closed'],
+    [`Element '[id="q"]' is covered by <div data-x="${SECRET_ERR}"> when filling ${SECRET_TOKEN}`, 'element is covered'],
+    [`Browser is not running ${SECRET_ERR}`, 'No active session'],
+  ];
+  for (const [raw, expected] of diagnosticCases) {
+    const detail = safeBrowserErrorDetail(raw);
+    assert.equal(detail, expected);
+    assertNoSecrets(detail, `safeBrowserErrorDetail(${expected})`);
+    assert.equal(detail.includes('/secret/path'), false);
+    assert.equal(detail.includes('<div'), false);
+    assert.equal(detail.includes('data-x'), false);
+  }
+
   assert.equal(
     safeErrorText(new Error(`agent-browser open failed (exit 2): Daemon crashed ${SECRET_ERR}`)),
     'agent-browser open failed (exit 2): Daemon crashed',
@@ -609,6 +631,32 @@ test('4. discover.mjs filters browser errors and sanitizes run summaries in JSON
       && err.message === 'agent-browser eval failed (exit 2)'
       && !err.message.includes(SECRET_TOKEN)
       && !err.message.includes(SECRET_QUERY),
+  );
+
+  const { call: coveredCall } = createAgentBrowserCall({
+    session: 'cv-apply-test',
+    profileDir: '/tmp/profile',
+    spawn: () => ({
+      error: null,
+      status: 1,
+      stdout: JSON.stringify({
+        success: false,
+        error: `Element '[id="q"]' is covered by <div class="modal" data-secret="${SECRET_ERR}"> ${SECRET_TOKEN}`,
+      }),
+      stderr: '',
+    }),
+  });
+  assert.throws(
+    () => coveredCall('click', ['click', '[id="q"]']),
+    (err) => {
+      assert.equal(err instanceof BrowserError, true);
+      assert.equal(err.message, 'agent-browser click failed (exit 1): element is covered');
+      assertNoSecrets(err.message, 'coveredCall err.message');
+      assertNoSecrets(JSON.stringify(err), 'coveredCall JSON.stringify(err)');
+      assert.equal(Object.keys(err).includes('coveredBy'), false);
+      assert.equal(err.coveredBy, `<div class="modal" data-secret="${SECRET_ERR}">`);
+      return true;
+    },
   );
 
   const home = makeTmp(t, 'cv-apply-safe-discover-');

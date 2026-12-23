@@ -284,11 +284,41 @@ export function safeBrowserErrorDetail(raw) {
     add('timed out');
   }
 
-  if (/no (?:active |running )?(?:browser|session)|session not found|no such session|no browser running/i.test(text)) {
+  if (/no (?:active |running )?(?:browser|session)|session not found|no such session|no browser running|(?:browser|session|daemon)\s+(?:is\s+)?not\s+(?:running|open)/i.test(text)) {
     add('No active session');
   }
   if (/Daemon crashed/i.test(text)) {
     add('Daemon crashed');
+  }
+  if (/Socket path would be|AGENT_BROWSER_SOCKET_DIR|session name\b.*\btoo long/i.test(text)) {
+    add('session name too long (AGENT_BROWSER_SOCKET_DIR)');
+  }
+  if (/Failed to launch Chrome|Chrome\b.*\b(?:not found|not installed)|(?:not found|not installed)\b.*\bChrome/i.test(text)) {
+    add('Failed to launch Chrome');
+  }
+  if (/Chrome exited/i.test(text)) {
+    add('Chrome exited');
+  }
+  if (/Failed to create socket directory/i.test(text)) {
+    add('Failed to create socket directory');
+  }
+  if (/Read-only file system/i.test(text)) {
+    add('Read-only file system');
+  }
+  if (/Permission denied/i.test(text)) {
+    add('Permission denied');
+  }
+  if (/No space left/i.test(text)) {
+    add('No space left');
+  }
+  if (/browser connection failed/i.test(text)) {
+    add('browser connection failed');
+  }
+  if (/browser connection closed/i.test(text)) {
+    add('browser connection closed');
+  }
+  if (/\bis covered by <[^>\r\n]+>/.test(text)) {
+    add('element is covered');
   }
 
   for (const code of NETWORK_CODES) {
@@ -318,7 +348,12 @@ export function safeBrowserErrorDetail(raw) {
     add('HTTP 401');
   }
 
+  const matchedSpawnEnoent = /\bspawn(?:Sync)?\b.*\bENOENT\b/i.test(text);
+  if (matchedSpawnEnoent) {
+    add('spawn ENOENT');
+  }
   for (const code of OS_SPAWN_CODES) {
+    if (matchedSpawnEnoent && code === 'ENOENT') continue;
     if (new RegExp(`\\b${code}\\b`).test(text)) add(code);
   }
 
