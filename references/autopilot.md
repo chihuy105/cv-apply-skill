@@ -77,8 +77,16 @@ Only after a clear yes:
 `autopilot on` checks `setupComplete` again (independent of schedule, pauses or queue) and refuses while a setup blocker is left; tell the user which, fix it and run it again.
 A no turns nothing on: tell the user setup is saved, declined sites remain off, and they can say "turn on autopilot" later.
 
-Finish with: how to turn it off, where results appear (`https://cvbuilderkit.com/applications` and "show my autopilot report"), and when the next run happens (see "Make it recurring").
+Finish with: how to turn it off, where results appear (`https://cvbuilderkit.com/applications` and "show my autopilot report"), and when the next run happens (see "Make it recurring"). The user can also ask "what would cv-apply send today?" at any time to preview picks without changing or sending anything.
 Then offer to do the first run now. Suggest the user watches that first run, because the windows are visible.
+
+## Preview what would be sent today
+
+When the user asks what cv-apply would send today (or wants to test cv-apply's judgement before turning autopilot on), run `<cv-apply> autopilot preview [--max <n>] [--profile <id>]... [--plain]`.
+
+- **Read-only**: runs the same picker as `autopilot shortlist` with all disk writes turned off, works even before turning autopilot on (and while an apply lock is active), changes nothing, queues nothing, opens nothing, and sends nothing.
+- **Real send limits**: applies today's actual daily cap, LinkedIn ramp, already sent today, pauses/rest/page-load budget, and active pacing (noting outside-09:00-19:00 LinkedIn hours and same-day pacing delays honestly).
+- **Plain-words reply**: present the preview in plain words for non-technical users: word picks as "would be attempted" (never "will be sent", because an unread application form can still stop a job), show each job's score and reason, list jobs held for review with each reason (including presence/region checks), name skipped jobs as skipped, and reassure the user that nothing was changed or sent.
 
 ## One run
 

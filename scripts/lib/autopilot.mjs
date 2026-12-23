@@ -2,24 +2,42 @@ import { randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import tls from 'node:tls';
-import { selectJobs } from './applications.mjs';
+import { selectJobs, selectJobsInDocs } from './applications.mjs';
 import { evaluateGates, isGreenhouseFormUnsupported, listPending, readyApply } from './apply.mjs';
 import {
+  capToday,
+  countLinkedinUtcDay,
   effectiveCap,
+  formatLocalTime,
+  linkedinCeiling,
+  LINKEDIN_END_HOUR,
+  LINKEDIN_START_HOUR,
+  localDateOf,
+  localHourOf,
   nextAllowanceAt,
   normalizeLimits,
+  paceCheck,
   submittedRecords,
   systemTimeZone,
+  utcDateOf,
 } from './apply-limits.mjs';
-import { UNATTENDED_MATCH_PERCENT, currentCvDecision, decideCvForJob, recomputeCvDecision, resolveCvDecision } from './cv-match.mjs';
+import {
+  UNATTENDED_MATCH_PERCENT,
+  currentCvDecision,
+  decideCvForJob,
+  decideCvForJobInDocs,
+  recomputeCvDecision,
+  recomputeCvDecisionInDocs,
+  resolveCvDecision,
+} from './cv-match.mjs';
 import { readDescriptionText } from './descriptions.mjs';
-import { CASE_REFUSED, classifyLinkedInIssue } from './linkedin-guard.mjs';
+import { CASE_REFUSED, checkLinkedInAccessGate, classifyLinkedInIssue } from './linkedin-guard.mjs';
 import { decidedRuleIssue, evaluateFirmLimits } from './firm-limits.mjs';
 import { readLocalCv } from './local-cv.mjs';
 import { readGeneratedPdf } from './pdf.mjs';
 import { computeTopSuggestion, evaluateJobFeedback, loadEffectiveFeedback } from './rejection-learning.mjs';
 import { allocateByPriority, allocateDynamicByPriority, countPriorityUsedToday, matchPriorityCategory, readPriorities } from './priorities.mjs';
-import { applicantOf, applySettings, applyStatus, buildStatus, companyKey } from './settings.mjs';
+import { applicantOf, applySettings, applyStatus, buildStatus, companyKey, listApplySources } from './settings.mjs';
 import { SOURCES, findCanonicalJob, jobIdentityKeys, publicRoute, unattendedApplyRoute } from './sources.mjs';
 import { FILES, SCHEMA_VERSION, UserError, assertNoApplyLock, discoverLockLive, readApplyLock, readDocument, readOptionalDocument, withLock } from './store.mjs';
 
@@ -734,38 +752,40 @@ function buildHeldKeySet(pendingDoc) {
 const BLOCKED_CHECK_GATES = ['job', 'source', 'worktype', 'firm-limits', 'cv', 'blocklist', 'duplicate', 'company', 'questions'];
 
 function classifyQueuedJob(home, job, { config, profilesDoc, jobsDoc, appsDoc, pendingDoc, heldKeySet, isRouteRejected, now, timeZone }) {
-  if (jobIdentityKeys(job).some((k) => heldKeySet.has(k))) return { bucket: 'held', routeSource: null };
-  if (job.selectedBy === 'manual' || unattendedApplyRoute(job, config, { isRouteRejected }) === null) return { bucket: 'manual', routeSource: null };
+  if (jobIdentityKeys(job).some((k) => heldKeySet.has(k))) return { bucket: 'held', routeSource: null, evaluation: null };
+  if (job.selectedBy === 'manual' || unattendedApplyRoute(job, config, { isRouteRejected }) === null) return { bucket: 'manual', routeSource: null, evaluation: null };
   const evaluation = evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pendingDoc, job, mode: 'auto', now, timeZone, ignorePacing: true });
   const gateMap = new Map(evaluation.gates.map((g) => [g.gate, g]));
-  if (BLOCKED_CHECK_GATES.some((name) => gateMap.get(name)?.ok === false)) return { bucket: 'blocked', routeSource: evaluation.route.source };
-  if (evaluation.firmLimits.hasFailure || evaluation.firmLimits.hasUnknown) return { bucket: 'blocked', routeSource: evaluation.route.source };
+  if (BLOCKED_CHECK_GATES.some((name) => gateMap.get(name)?.ok === false)) return { bucket: 'blocked', routeSource: evaluation.route.source, evaluation };
+  if (evaluation.firmLimits.hasFailure || evaluation.firmLimits.hasUnknown) return { bucket: 'blocked', routeSource: evaluation.route.source, evaluation };
   if (evaluation.route.source === 'linkedin' && (gateMap.get('form')?.ok === false || evaluation.form?.progress === 'partial')) {
-    return { bucket: 'blocked', routeSource: evaluation.route.source };
+    return { bucket: 'blocked', routeSource: evaluation.route.source, evaluation };
   }
   const isUnread = evaluation.form?.unread === true;
   if (evaluation.route.source !== 'linkedin' && !isUnread && gateMap.get('form')?.ok === false) {
-    return { bucket: 'blocked', routeSource: evaluation.route.source };
+    return { bucket: 'blocked', routeSource: evaluation.route.source, evaluation };
   }
   if (!isUnread && gateMap.get('unattended')?.ok === false) {
-    return { bucket: 'blocked', routeSource: evaluation.route.source };
+    return { bucket: 'blocked', routeSource: evaluation.route.source, evaluation };
   }
   if (isUnread) {
     const cv = evaluation.cvDecision;
     if (!cv || cv.action !== 'use' || (cv.overlapPercent ?? 0) < UNATTENDED_MATCH_PERCENT || cv.needsReview === true || cv.unverifiedExternalCandidate === true) {
-      return { bucket: 'blocked', routeSource: evaluation.route.source };
+      return { bucket: 'blocked', routeSource: evaluation.route.source, evaluation };
     }
   }
-  return { bucket: 'ready', routeSource: evaluation.route.source };
+  return { bucket: 'ready', routeSource: evaluation.route.source, evaluation };
 }
 
-function classifyQueuedJobs(home, queued, context, { readyItems = null } = {}) {
+function classifyQueuedJobs(home, queued, context, { readyItems = null, blockedItems = null } = {}) {
   const counts = { total: queued.length, ready: 0, manual: 0, held: 0, blocked: 0 };
   for (const job of queued) {
-    const { bucket, routeSource } = classifyQueuedJob(home, job, context);
+    const { bucket, routeSource, evaluation } = classifyQueuedJob(home, job, context);
     counts[bucket] += 1;
     if (bucket === 'ready' && Array.isArray(readyItems)) {
-      readyItems.push({ job, routeSource });
+      readyItems.push({ job, routeSource, evaluation });
+    } else if (bucket === 'blocked' && Array.isArray(blockedItems)) {
+      blockedItems.push({ job, routeSource, evaluation });
     }
   }
   return counts;
@@ -857,13 +877,22 @@ function reviewSummary(job, decision, extraReasons = null) {
   };
 }
 
-export function shortlistAutopilot(home, { max = null, profileIds = [], now = new Date().toISOString(), timeZone = systemTimeZone() } = {}) {
-  assertNoApplyLock(home, now);
+function runShortlistPicker(home, { max = null, profileIds = [], now = new Date().toISOString(), timeZone = systemTimeZone(), dryRun = false } = {}) {
+  if (!dryRun) assertNoApplyLock(home, now);
   const priorities = readPriorities(home);
   const config = readDocument(home, 'config');
   const apply = applySettings(config);
-  if (!apply.unattended || !apply.autopilot) {
+  if (!dryRun && (!apply.unattended || !apply.autopilot)) {
     throw new UserError('Autopilot is off; cv-apply shortlists on its own only while autopilot is on. The user turns it on with autopilot on --accept-risk after reading the notice.');
+  }
+  let pickerConfig = config;
+  if (dryRun && !apply.unattended) {
+    const cloned = structuredClone(config);
+    cloned.apply = {
+      ...cloned.apply,
+      unattended: { enabledAt: now, riskAcceptedAt: now, aiAnswers: null },
+    };
+    pickerConfig = cloned;
   }
   const wantedMax = parseMax(max);
   let profilesDoc = readDocument(home, 'profiles');
@@ -892,14 +921,17 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
   let decided = 0;
 
   const isRouteRejected = isGreenhouseFormUnsupported(home);
-  const unattendedRoute = (job) => unattendedApplyRoute(job, config, { isRouteRejected });
+  const unattendedRoute = (job) => unattendedApplyRoute(job, pickerConfig, { isRouteRejected });
 
-  const rawCandidates = Object.values(jobsOf(readDocument(home, 'jobs'))).filter(isNewJob);
+  let jobsDoc = readDocument(home, 'jobs');
+  let appsDoc = dryRun ? readDocument(home, 'applications') : null;
+  let pendingDoc = dryRun ? readOptionalDocument(home, 'pending') : null;
+  const rawCandidates = Object.values(jobsOf(jobsDoc)).filter(isNewJob);
   let candidates = rawCandidates;
   if (priorities) {
-    const initJobsDoc = readDocument(home, 'jobs');
-    const initAppsDoc = readDocument(home, 'applications');
-    const initPendingDoc = readOptionalDocument(home, 'pending');
+    const initJobsDoc = jobsDoc;
+    const initAppsDoc = appsDoc ?? readDocument(home, 'applications');
+    const initPendingDoc = pendingDoc ?? readOptionalDocument(home, 'pending');
     const decisionUsedCounts = countPriorityUsedToday({
       priorities,
       applicationsDoc: initAppsDoc,
@@ -935,14 +967,20 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
     }
     try {
       if (job.cvDecision && typeof job.cvDecision === 'object' && !Array.isArray(job.cvDecision)) {
-        const res = recomputeCvDecision(home, job.id, { now });
+        const res = dryRun
+          ? recomputeCvDecisionInDocs(home, { profilesDoc, jobsDoc }, job.id, { now, dryRun: true })
+          : recomputeCvDecision(home, job.id, { now });
         if (res.recomputed) decided += 1;
         if (!res.fresh) {
           count(skipped, 'stale-decision');
           addExcluded(job, 'stale-decision', 'Saved CV decision is stale.');
         }
       } else {
-        decideCvForJob(home, {}, { jobId: job.id, now });
+        if (dryRun) {
+          decideCvForJobInDocs(home, { profilesDoc, jobsDoc }, {}, { jobId: job.id, now, dryRun: true });
+        } else {
+          decideCvForJob(home, {}, { jobId: job.id, now });
+        }
         decided += 1;
       }
     } catch (err) {
@@ -952,18 +990,21 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
     }
   }
 
-  profilesDoc = readDocument(home, 'profiles');
-  profiles = Array.isArray(profilesDoc.profiles) ? profilesDoc.profiles : [];
-  const jobsDoc = readDocument(home, 'jobs');
-  const appsDoc = readDocument(home, 'applications');
-  const pendingDoc = readOptionalDocument(home, 'pending');
+  if (!dryRun) {
+    profilesDoc = readDocument(home, 'profiles');
+    profiles = Array.isArray(profilesDoc.profiles) ? profilesDoc.profiles : [];
+    jobsDoc = readDocument(home, 'jobs');
+    appsDoc = readDocument(home, 'applications');
+    pendingDoc = readOptionalDocument(home, 'pending');
+  }
   const allJobs = Object.values(jobsOf(jobsDoc)).filter((job) => job && typeof job === 'object');
   const queued = allJobs.filter((job) => job.status === 'potential');
   const queueBefore = queued.length;
   const heldKeySet = buildHeldKeySet(pendingDoc);
   const readyReserved = [];
+  const blockedItems = dryRun ? [] : null;
   const queueBreakdown = classifyQueuedJobs(home, queued, {
-    config,
+    config: pickerConfig,
     profilesDoc,
     jobsDoc,
     appsDoc,
@@ -972,7 +1013,7 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
     isRouteRejected,
     now,
     timeZone,
-  }, { readyItems: readyReserved });
+  }, { readyItems: readyReserved, blockedItems });
   const readyBefore = queueBreakdown.ready;
   const target = wantedMax ?? Math.min(QUEUE_MAX, Math.max(QUEUE_MIN, 2 * effectiveCap(config).effectiveCap));
   const room = Math.max(0, target - readyBefore);
@@ -1035,7 +1076,7 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
   for (const cand of preGateCandidates) {
     const { job, profile, decision } = cand;
     const probe = { ...job, status: 'potential', selectedProfileId: profile.id };
-    const evaluation = evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pendingDoc, job: probe, mode: 'auto', now, timeZone, ignorePacing: true });
+    const evaluation = evaluateGates({ home, config: pickerConfig, profilesDoc, jobsDoc, appsDoc, pendingDoc, job: probe, mode: 'auto', now, timeZone, ignorePacing: true });
     const nonFirmGates = evaluation.route.source === 'linkedin'
       ? ['source', 'cv', 'blocklist', 'duplicate', 'company', 'form']
       : ['source', 'cv', 'blocklist', 'duplicate', 'company'];
@@ -1061,7 +1102,8 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
       addExcluded(job, 'needs-review', extraReasons.join(' '));
       continue;
     }
-    gatePassing.push({ ...cand, evaluation });
+    const formState = evaluation.form?.known === true && evaluation.form?.progress !== 'partial' ? 'complete' : 'unread';
+    gatePassing.push({ ...cand, evaluation, formState });
   }
 
   const { feedbackDoc, rejections } = loadEffectiveFeedback(home, { jobsDoc, appsDoc, pendingDoc });
@@ -1077,8 +1119,9 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
   ));
 
   const selected = [];
+  const selectedFormState = new Map();
   const attemptSelect = (cand, category = null) => {
-    const { job, profile, decision, overlap, matchedSkills, fitSummary, evaluation, learnedPenalty, learnedNote } = cand;
+    const { job, profile, decision, overlap, matchedSkills, fitSummary, evaluation, learnedPenalty, learnedNote, formState } = cand;
     if (selected.length >= room) {
       count(skipped, 'queue-full');
       addExcluded(job, 'queue-full', `Ready shortlist target (${target}) is full.`);
@@ -1092,7 +1135,9 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
     }
     let sel;
     try {
-      sel = selectJobs(home, [job.id], profile.id, { now, unattended: true });
+      sel = dryRun
+        ? selectJobsInDocs(home, { profilesDoc, jobsDoc }, [job.id], profile.id, { now, unattended: true, dryRun: true })
+        : selectJobs(home, [job.id], profile.id, { now, unattended: true });
     } catch (err) {
       if (!(err instanceof UserError)) throw err;
       count(skipped, 'refused');
@@ -1106,6 +1151,7 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
     const committedFitSummary = committed?.fitSummary ?? fitSummary ?? null;
     const committedChoiceReason = committed?.choiceReason ?? decision?.choiceReason ?? null;
     if (key) taken.add(key);
+    selectedFormState.set(job.id, formState);
     selected.push({
       ...summary(job, profile, committedOverlap, committedSkills, evaluation.route, committedFitSummary, { learnedPenalty, learnedNote, choiceReason: committedChoiceReason }),
       ...(category ? { priorityCategory: category.id } : {}),
@@ -1145,31 +1191,35 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
     }
   }
 
-  const runId = `sl-${now.replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z')}-${randomBytes(3).toString('hex')}`;
-  const runFile = `${SHORTLIST_RUNS_DIR}/${runId}.json`;
-  const runRecord = {
-    schemaVersion: SCHEMA_VERSION,
-    kind: 'shortlist-run',
-    runId,
-    runFile,
-    at: now,
-    target,
-    room,
-    queueBefore,
-    readyBefore,
-    queueBreakdown,
-    decided,
-    selectedCount: selected.length,
-    selected,
-    excludedCount: excluded.length,
-    excluded,
-    skipped,
-    needsVariant,
-    needsReview,
-    noDescription,
-    refusals,
-  };
-  persistShortlistRun(home, runRecord);
+  let runId = null;
+  let runFile = null;
+  if (!dryRun) {
+    runId = `sl-${now.replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z')}-${randomBytes(3).toString('hex')}`;
+    runFile = `${SHORTLIST_RUNS_DIR}/${runId}.json`;
+    const runRecord = {
+      schemaVersion: SCHEMA_VERSION,
+      kind: 'shortlist-run',
+      runId,
+      runFile,
+      at: now,
+      target,
+      room,
+      queueBefore,
+      readyBefore,
+      queueBreakdown,
+      decided,
+      selectedCount: selected.length,
+      selected,
+      excludedCount: excluded.length,
+      excluded,
+      skipped,
+      needsVariant,
+      needsReview,
+      noDescription,
+      refusals,
+    };
+    persistShortlistRun(home, runRecord);
+  }
 
   const suggestion = computeTopSuggestion({
     rejections,
@@ -1178,7 +1228,7 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
     dismissedSuggestions: feedbackDoc.dismissedSuggestions,
   });
 
-  return {
+  const result = {
     runId,
     runFile,
     at: now,
@@ -1198,6 +1248,647 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
     suggestion,
     note: `Only jobs with a saved description, a current CV match of ${UNATTENDED_MATCH_PERCENT}% or more without review triggers, a Greenhouse (not EU), Lever or LinkedIn Easy Apply source and passing source, work type, firm limits (including where the job says the person must be based, visit an office or keep working hours), CV, blocklist, duplicate and company checks were shortlisted, at most one per company. Generic-only matches, unverified must-haves, and unknown firm-limit checks were left in needsReview. Nothing was opened or sent. ${UNTRUSTED_NOTE}`,
   };
+
+  return {
+    result,
+    context: {
+      config,
+      apply,
+      priorities,
+      profilesDoc,
+      jobsDoc,
+      appsDoc,
+      pendingDoc,
+      readyReserved,
+      blockedItems: blockedItems ?? [],
+      selectedFormState,
+      rejections,
+    },
+  };
+}
+
+export function shortlistAutopilot(home, options = {}) {
+  return runShortlistPicker(home, { ...options, dryRun: false }).result;
+}
+
+function sanitizeLineText(value, fallback = '') {
+  if (typeof value !== 'string') return fallback;
+  const cleaned = value.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  return cleaned || fallback;
+}
+
+function buildAttemptReason({ overlapPercent, matchedSkills, choiceReason, learnedNote, queueState, formState }) {
+  const parts = [];
+  const skillsText = matchedSkills.length > 0 ? ` (${matchedSkills.slice(0, 5).join(', ')})` : '';
+  parts.push(`${overlapPercent}% CV match${skillsText}.`);
+  if (choiceReason) parts.push(choiceReason);
+  if (learnedNote) parts.push(learnedNote);
+  parts.push(queueState === 'already-shortlisted' ? 'Already shortlisted.' : 'Would be shortlisted.');
+  if (formState === 'unread') {
+    parts.push('Application form has not been read yet, so a later question or check could still stop it.');
+  }
+  return parts.join(' ');
+}
+
+export function formatAutopilotPreview(preview) {
+  const lines = [];
+  const switches = preview?.switches ?? {};
+  const limits = preview?.limits ?? {};
+  const cap = limits.cap ?? {};
+  const li = limits.linkedin ?? {};
+  const sites = limits.sites ?? {};
+  const wouldAttempt = Array.isArray(preview?.wouldAttempt) ? preview.wouldAttempt : [];
+  const deferredByLimit = Array.isArray(preview?.deferredByLimit) ? preview.deferredByLimit : [];
+  const heldForReview = Array.isArray(preview?.heldForReview) ? preview.heldForReview : [];
+  const skippedJobs = Array.isArray(preview?.skippedJobs) ? preview.skippedJobs : [];
+  const skippedJobsCount = Number.isInteger(preview?.skippedJobsCount) ? preview.skippedJobsCount : skippedJobs.length;
+
+  lines.push('Read-only preview: nothing was changed, queued, opened, or sent.');
+  if (!switches.autopilotOn || !switches.unattendedOn) {
+    lines.push('Note: Autopilot is currently OFF (preview simulates unattended eligibility without changing any saved setting).');
+  }
+  if (preview?.lock) {
+    lines.push(`Note: An application is currently in progress (${sanitizeLineText(preview.lock.jobId ?? 'unknown job')}, lock expires ${preview.lock.expiresAt}).`);
+  }
+  if (preview?.discoverLock) {
+    lines.push('Note: A discovery run is currently in progress.');
+  }
+  if (preview?.browserApply) {
+    lines.push(`Note: An external browser application for ${sanitizeLineText(preview.browserApply.jobId ?? 'a job')} is open and not recorded yet.`);
+  }
+
+  lines.push('');
+  if (cap.effectiveCap === 0) {
+    lines.push("Today's limits: daily cap is 0 (0 remaining today).");
+  } else {
+    lines.push(`Today's limits: daily cap ${cap.usedToday ?? 0} of ${cap.effectiveCap ?? 0} used today (${cap.remainingToday ?? 0} remaining).`);
+  }
+  if (limits.pausedToday) {
+    lines.push('Applying is paused for the rest of today after repeated submit stops.');
+  }
+
+  const hasLinkedInItems = wouldAttempt.some((item) => item.source === 'linkedin')
+    || deferredByLimit.some((item) => item.source === 'linkedin')
+    || Boolean(sites.linkedin?.switchOn);
+  if (hasLinkedInItems && li) {
+    const halvedNote = li.halved ? ', halved after limit notice' : '';
+    lines.push(
+      `LinkedIn: ${li.stage ?? 'week-1'} ramp (${li.usedToday ?? 0}/${li.ceiling ?? 0}/UTC day used, ${li.remainingToday ?? 0} remaining${halvedNote}); page-load budget ${li.pageLoads?.used ?? 0}/${li.pageLoads?.limit ?? 0} used (${li.pageLoads?.remaining ?? 0} left).`,
+    );
+    if (li.off) {
+      lines.push(`LinkedIn applying is turned off (${sanitizeLineText(li.off.reason)}).`);
+    } else if (!li.signedIn) {
+      lines.push("LinkedIn window is not signed in.");
+    } else if (!li.riskAccepted) {
+      lines.push('LinkedIn applying risk warning has not been accepted.');
+    }
+    if (li.pausedToday) {
+      lines.push('LinkedIn applying is paused for the rest of this UTC day.');
+    }
+    if (li.rest?.active) {
+      lines.push(`LinkedIn is resting until ${li.rest.untilLocal?.local ?? li.rest.until}.`);
+    }
+    if (li.outsideSendHours) {
+      const hourText = li.sendHours?.currentLocalHour !== undefined ? `${String(li.sendHours.currentLocalHour).padStart(2, '0')}:00` : 'now';
+      const nextText = li.nextWindowLocal
+        ? `; next send window at ${li.nextWindowLocal.local} (${li.nextWindowLocal.timeZone})`
+        : (li.nextWindowAt ? `; next send window at ${li.nextWindowAt}` : '');
+      lines.push(`LinkedIn send window (09:00-19:00 local): currently outside send hours (local hour ${hourText}${nextText}).`);
+    }
+  }
+
+  for (const source of AUTOPILOT_SOURCES) {
+    const site = sites[source];
+    if (!site?.pacing?.waiting) continue;
+    const nextText = site.pacing.nextAllowedLocal?.local ?? site.pacing.nextAllowedAt;
+    if (site.pacing.blocksToday) {
+      lines.push(`${site.label} pacing: waiting until ${nextText} (after today, so 0 slots remain today).`);
+    } else {
+      lines.push(`${site.label} pacing: next send allowed at ${nextText} (later today; daily slots remain available).`);
+    }
+  }
+
+  lines.push('');
+  lines.push(`Would be attempted today (${wouldAttempt.length}):`);
+  lines.push('These jobs would be attempted under today\'s real limits (an unread application form can still stop a job when opened).');
+  if (wouldAttempt.length === 0) {
+    if (limits.pausedToday) {
+      lines.push('- None: applying is paused for the rest of today.');
+    } else if (cap.effectiveCap === 0) {
+      lines.push('- None: daily cap is 0.');
+    } else if ((cap.remainingToday ?? 0) === 0) {
+      lines.push(`- None: today's daily cap of ${cap.effectiveCap} is already used up.`);
+    } else if (deferredByLimit.length > 0) {
+      lines.push('- None: all matching jobs are waiting beyond today\'s limits (listed below).');
+    } else {
+      lines.push('- None: no eligible jobs matched today\'s requirements.');
+    }
+  } else {
+    wouldAttempt.forEach((item, index) => {
+      const title = sanitizeLineText(item.title, 'Untitled role');
+      const company = sanitizeLineText(item.company, 'Unknown company');
+      const cvLabel = sanitizeLineText(item.cvTitle || item.profileName || item.profileId || '');
+      const priorityText = item.priorityCategory ? `, priority: ${sanitizeLineText(item.priorityCategory)}` : '';
+      lines.push(`${index + 1}. ${title} — ${company} (${item.source}, ${item.overlapPercent}% match, CV: ${cvLabel}${priorityText}) [${item.jobId}]`);
+      lines.push(`   Reason: ${sanitizeLineText(item.reason)}`);
+    });
+  }
+
+  if (deferredByLimit.length > 0) {
+    lines.push('');
+    lines.push(`Waiting beyond today's limit (${deferredByLimit.length}):`);
+    deferredByLimit.forEach((item, index) => {
+      const title = sanitizeLineText(item.title, 'Untitled role');
+      const company = sanitizeLineText(item.company, 'Unknown company');
+      lines.push(`${index + 1}. ${title} — ${company} (${item.source}, ${item.overlapPercent}% match) [${item.jobId}]`);
+      lines.push(`   Reason: ${sanitizeLineText(item.deferReason)}`);
+    });
+  }
+
+  if (heldForReview.length > 0) {
+    lines.push('');
+    lines.push(`Held for review (${heldForReview.length}):`);
+    heldForReview.forEach((item, index) => {
+      const title = sanitizeLineText(item.title, 'Untitled role');
+      const company = sanitizeLineText(item.company, 'Unknown company');
+      const scoreText = typeof item.overlapPercent === 'number' ? `${item.overlapPercent}% match` : 'score n/a';
+      const sourceText = item.source ?? 'unknown';
+      lines.push(`${index + 1}. ${title} — ${company} (${sourceText}, ${scoreText}) [${item.jobId}]`);
+      const reasons = Array.isArray(item.reasons) ? item.reasons : [];
+      for (const reason of reasons) {
+        lines.push(`   Reason: ${sanitizeLineText(reason)}`);
+      }
+      if (Array.isArray(item.questions) && item.questions.length > 0) {
+        lines.push(`   Questions needing answers: ${item.questions.map((q) => sanitizeLineText(q)).join('; ')}`);
+      }
+    });
+  }
+
+  if (skippedJobsCount > 0) {
+    lines.push('');
+    lines.push(`Skipped jobs (${skippedJobsCount}):`);
+    for (const item of skippedJobs) {
+      const title = sanitizeLineText(item.title, 'Untitled role');
+      const company = sanitizeLineText(item.company, 'Unknown company');
+      const detail = sanitizeLineText(item.detail, 'Marked skipped.');
+      lines.push(`- [skipped] ${title} — ${company} (${item.source ?? 'unknown'}) [${item.jobId}]: ${detail}`);
+    }
+    if (skippedJobsCount > skippedJobs.length) {
+      lines.push(`...and ${skippedJobsCount - skippedJobs.length} more skipped jobs.`);
+    }
+  }
+
+  const filterEntries = Object.entries(preview?.skipped ?? {}).filter(([key, countVal]) => key !== 'needs-review' && countVal > 0);
+  if (filterEntries.length > 0) {
+    const totalFiltered = filterEntries.reduce((sum, [, countVal]) => sum + countVal, 0);
+    lines.push('');
+    lines.push(`Not picked by filters (${totalFiltered}): ${filterEntries.map(([key, countVal]) => `${key}: ${countVal}`).join(', ')}.`);
+  }
+
+  lines.push('');
+  lines.push('Read-only preview: nothing was changed, queued, opened, or sent.');
+  lines.push(UNTRUSTED_NOTE);
+  return lines.join('\n');
+}
+
+export function previewAutopilot(home, { max = null, profileIds = [], now = new Date().toISOString(), timeZone = systemTimeZone() } = {}) {
+  const { result: pickerResult, context } = runShortlistPicker(home, { max, profileIds, now, timeZone, dryRun: true });
+  const {
+    config,
+    apply,
+    priorities,
+    profilesDoc,
+    jobsDoc,
+    appsDoc,
+    pendingDoc,
+    readyReserved,
+    blockedItems,
+    selectedFormState,
+    rejections,
+  } = context;
+
+  const applyLock = readApplyLock(home, now);
+  const discoverLock = discoverLockLive(home, Date.parse(now));
+  const browserApplies = Array.isArray(pendingDoc?.browserApplies) ? pendingDoc.browserApplies : [];
+  const browserApply = browserApplies.find((item) => item && typeof item.jobId === 'string') ?? null;
+  const records = submittedRecords(appsDoc?.applications, pendingDoc?.pending);
+  const limitsDoc = normalizeLimits(pendingDoc?.limits);
+
+  const cap = capToday(config, records, now, timeZone);
+  const localToday = localDateOf(now, timeZone);
+  const utcToday = utcDateOf(now);
+  const pausedToday = limitsDoc.pausedLocalDate === localToday;
+
+  const liCeil = linkedinCeiling(limitsDoc, now);
+  const liUsed = countLinkedinUtcDay(records, now);
+  const liRemaining = Math.max(0, liCeil.ceiling - liUsed);
+  const liPausedToday = limitsDoc.linkedin.pausedUtcDate === utcToday;
+  const liAccess = checkLinkedInAccessGate(limitsDoc, { now, timeZone, kind: 'apply-fill', minPages: 1 });
+  const liHour = localHourOf(now, timeZone);
+  const outsideSendHours = liHour < LINKEDIN_START_HOUR || liHour >= LINKEDIN_END_HOUR;
+  const liNextWindow = (outsideSendHours || liAccess.rest.active || liPausedToday || liRemaining === 0)
+    ? nextAllowanceAt({ config, limits: limitsDoc, records, source: 'linkedin', now, timeZone, applyLock, discoverLock, browserApply })
+    : null;
+
+  const applySources = listApplySources(config);
+  const sites = {};
+  for (const source of AUTOPILOT_SOURCES) {
+    const info = applySources.find((item) => item.source === source) ?? { source, label: SOURCES[source].label, on: false, enabledAt: null };
+    const pace = paceCheck(limitsDoc, source, now);
+    const blocksToday = !pace.ok && pace.nextAllowedAt
+      ? (source === 'linkedin'
+        ? utcDateOf(pace.nextAllowedAt) > utcToday
+        : localDateOf(pace.nextAllowedAt, timeZone) > localToday)
+      : false;
+    let unavailableReason = null;
+    if (!info.on) {
+      unavailableReason = `Applying on ${info.label} is off.`;
+    } else if (source === 'linkedin') {
+      if (apply.linkedinOff) {
+        unavailableReason = `LinkedIn applying was switched off after a ${apply.linkedinOff.reason} notice.`;
+      } else if (!apply.linkedinApplyRiskAcceptedAt) {
+        unavailableReason = 'LinkedIn applying risk warning has not been accepted.';
+      } else if (!config.browser?.signedInAt) {
+        unavailableReason = "cv-apply's own LinkedIn window is not signed in.";
+      }
+    }
+    sites[source] = {
+      source,
+      label: info.label,
+      switchOn: info.on,
+      available: unavailableReason === null,
+      unavailableReason,
+      pacing: {
+        waiting: !pace.ok,
+        nextAllowedAt: pace.nextAllowedAt,
+        nextAllowedLocal: pace.nextAllowedAt ? formatLocalTime(pace.nextAllowedAt, timeZone) : null,
+        blocksToday,
+      },
+    };
+  }
+
+  const limits = {
+    cap: {
+      ...cap,
+      localDate: localToday,
+    },
+    pausedToday,
+    applyLock,
+    discoverLock,
+    browserApply,
+    linkedin: {
+      ceiling: liCeil.ceiling,
+      stage: liCeil.stage,
+      halved: liCeil.halved,
+      halvedUntil: liCeil.halvedUntil,
+      usedToday: liUsed,
+      remainingToday: liRemaining,
+      utcDate: utcToday,
+      pausedToday: liPausedToday,
+      off: apply.linkedinOff ?? null,
+      signedIn: Boolean(config.browser?.signedInAt),
+      riskAccepted: Boolean(apply.linkedinApplyRiskAcceptedAt),
+      rest: liAccess.rest,
+      pageLoads: liAccess.pageLoads,
+      outsideSendHours,
+      sendHours: {
+        startHour: LINKEDIN_START_HOUR,
+        endHour: LINKEDIN_END_HOUR,
+        currentLocalHour: liHour,
+      },
+      nextWindowAt: liNextWindow?.nextRestart?.at ?? null,
+      nextWindowLocal: liNextWindow?.nextRestart ?? null,
+    },
+    sites,
+  };
+
+  const profilesList = Array.isArray(profilesDoc?.profiles) ? profilesDoc.profiles : [];
+  const profilesById = new Map(profilesList.filter((p) => p && typeof p.id === 'string').map((p) => [p.id, p]));
+  const jobsMap = jobsOf(jobsDoc);
+
+  const readyReservedEntries = readyReserved.map(({ job, routeSource, evaluation }) => {
+    const cv = evaluation?.cvDecision ?? null;
+    const profile = evaluation?.profile ?? profilesById.get(job.selectedProfileId) ?? null;
+    const overlapPercent = typeof cv?.overlapPercent === 'number' ? cv.overlapPercent : 0;
+    const matchedSkills = Array.isArray(cv?.matchedSkills) ? cv.matchedSkills : [];
+    const choiceReason = cv?.choiceReason ?? null;
+    const fb = evaluateJobFeedback(home, job, { rejections, description: readDescriptionText(home, job) });
+    const formState = evaluation?.form?.known === true && evaluation?.form?.progress !== 'partial' ? 'complete' : 'unread';
+    const priorityCategory = priorities
+      ? (matchPriorityCategory(priorities, job, { site: routeSource })?.category?.id ?? null)
+      : null;
+    return {
+      jobId: job.id,
+      title: job.title ?? null,
+      company: job.company ?? null,
+      source: routeSource,
+      route: evaluation?.route ? publicRoute(evaluation.route) : null,
+      profileId: profile?.id ?? job.selectedProfileId ?? null,
+      profileName: profile?.name ?? null,
+      cvTitle: profile?.cvTitle ?? null,
+      overlapPercent,
+      matchedSkills,
+      fitSummary: cv?.fitSummary ?? null,
+      choiceReason,
+      learnedPenalty: fb.learnedPenalty ?? 0,
+      learnedNote: fb.learnedNote ?? null,
+      priorityCategory,
+      queueState: 'already-shortlisted',
+      formState,
+      reason: buildAttemptReason({
+        overlapPercent,
+        matchedSkills,
+        choiceReason,
+        learnedNote: fb.learnedNote ?? null,
+        queueState: 'already-shortlisted',
+        formState,
+      }),
+      _job: job,
+    };
+  });
+  readyReservedEntries.sort((a, b) => (
+    b.overlapPercent - a.overlapPercent
+    || timeOf(b._job.lastSeenAt) - timeOf(a._job.lastSeenAt)
+    || a.jobId.localeCompare(b.jobId)
+  ));
+
+  const selectedEntries = pickerResult.selected.map((item) => {
+    const job = findCanonicalJob(jobsMap, item.jobId);
+    const profile = profilesById.get(item.profileId) ?? null;
+    const formState = selectedFormState.get(item.jobId) ?? 'unread';
+    const priorityCategory = item.priorityCategory
+      ?? (priorities && job ? (matchPriorityCategory(priorities, job, { site: item.source })?.category?.id ?? null) : null);
+    return {
+      jobId: item.jobId,
+      title: item.title ?? null,
+      company: item.company ?? null,
+      source: item.source,
+      route: item.route ?? null,
+      profileId: item.profileId ?? null,
+      profileName: profile?.name ?? null,
+      cvTitle: profile?.cvTitle ?? null,
+      overlapPercent: item.overlapPercent ?? 0,
+      matchedSkills: Array.isArray(item.matchedSkills) ? item.matchedSkills : [],
+      fitSummary: item.fitSummary ?? null,
+      choiceReason: item.choiceReason ?? null,
+      learnedPenalty: item.learnedPenalty ?? 0,
+      learnedNote: item.learnedNote ?? null,
+      priorityCategory,
+      queueState: 'would-shortlist',
+      formState,
+      reason: buildAttemptReason({
+        overlapPercent: item.overlapPercent ?? 0,
+        matchedSkills: Array.isArray(item.matchedSkills) ? item.matchedSkills : [],
+        choiceReason: item.choiceReason ?? null,
+        learnedNote: item.learnedNote ?? null,
+        queueState: 'would-shortlist',
+        formState,
+      }),
+      _job: job,
+    };
+  });
+
+  const combinedPool = [...readyReservedEntries, ...selectedEntries];
+  const stripInternal = ({ _job, ...rest }) => rest;
+  const deferredByLimit = [];
+  let limitQueue = combinedPool;
+
+  if (priorities) {
+    const usedCounts = countPriorityUsedToday({
+      priorities,
+      applicationsDoc: appsDoc,
+      pendingDoc,
+      jobsDoc,
+      now,
+      timeZone,
+    });
+    const alloc = allocateByPriority(combinedPool, {
+      priorities,
+      usedCounts,
+      getJob: (entry) => entry._job,
+      getSite: (entry) => entry.source,
+    });
+    limitQueue = [];
+    for (const item of alloc.allocations) {
+      const entry = item.item;
+      if (item.category) entry.priorityCategory = item.category.id;
+      if (item.allocated) {
+        limitQueue.push(entry);
+      } else {
+        deferredByLimit.push({
+          ...stripInternal(entry),
+          deferReason: item.reason,
+        });
+      }
+    }
+  }
+
+  let overallRemaining = pausedToday ? 0 : cap.remainingToday;
+  const linkedinAllowedNow = sites.linkedin.available
+    && !liPausedToday
+    && !liAccess.rest.active
+    && liAccess.pageLoads.remaining > 0
+    && !sites.linkedin.pacing.blocksToday;
+  let linkedinRemaining = linkedinAllowedNow ? liRemaining : 0;
+  let linkedinPagesRemaining = liAccess.pageLoads.remaining;
+  let linkedinPlannedCount = 0;
+  const attemptedCompanies = new Set();
+  const wouldAttempt = [];
+
+  for (const entry of limitQueue) {
+    const cleanEntry = stripInternal(entry);
+    const siteState = sites[entry.source];
+    let deferReason = null;
+
+    if (!siteState) {
+      deferReason = `Applying on ${entry.source} is not supported for unattended sends.`;
+    } else if (!siteState.switchOn) {
+      deferReason = `Applying on ${siteState.label} is off.`;
+    } else if (entry.source === 'linkedin' && apply.linkedinOff) {
+      deferReason = `LinkedIn applying is off after a ${apply.linkedinOff.reason} notice.`;
+    } else if (entry.source === 'linkedin' && !apply.linkedinApplyRiskAcceptedAt) {
+      deferReason = 'LinkedIn applying risk warning has not been accepted.';
+    } else if (entry.source === 'linkedin' && !config.browser?.signedInAt) {
+      deferReason = "cv-apply's own LinkedIn window is not signed in.";
+    } else if (entry.source === 'linkedin' && liPausedToday) {
+      deferReason = 'LinkedIn applying is paused for the rest of this UTC day.';
+    } else if (entry.source === 'linkedin' && liAccess.rest.active) {
+      deferReason = `LinkedIn is resting until ${liAccess.rest.untilLocal?.local ?? liAccess.rest.until}.`;
+    } else if (siteState.pacing.blocksToday) {
+      deferReason = `Pacing for ${siteState.label} waits until ${siteState.pacing.nextAllowedLocal?.local ?? siteState.pacing.nextAllowedAt} (after today).`;
+    } else if (pausedToday) {
+      deferReason = 'Applying is paused for the rest of today after repeated submit stops.';
+    } else if (cap.effectiveCap === 0) {
+      deferReason = 'The daily cap is 0, so nothing would be sent today.';
+    } else if (overallRemaining <= 0) {
+      deferReason = cap.usedToday >= cap.effectiveCap
+        ? `Today's daily cap of ${cap.effectiveCap} is already reached (${cap.usedToday} sent or pending today).`
+        : `Today's daily cap of ${cap.effectiveCap} would be reached (${cap.usedToday} already sent today + ${wouldAttempt.length} earlier in today's list).`;
+    } else if (entry.source === 'linkedin') {
+      const neededPages = entry.formState === 'complete' ? 1 : 2;
+      const halvedText = liCeil.halved ? ', halved after a limit notice' : '';
+      if (linkedinRemaining <= 0) {
+        deferReason = liUsed >= liCeil.ceiling
+          ? `Today's LinkedIn ${liCeil.stage} ramp limit of ${liCeil.ceiling}/day${halvedText} is already reached (${liUsed} sent today).`
+          : `Today's LinkedIn ${liCeil.stage} ramp limit of ${liCeil.ceiling}/day${halvedText} would be reached (${liUsed} already sent today + ${linkedinPlannedCount} earlier in today's list).`;
+      } else if (linkedinPagesRemaining < neededPages) {
+        deferReason = `Today's cautious LinkedIn page-load budget (${liAccess.pageLoads.limit}/UTC day, ${linkedinPagesRemaining} left) does not have ${neededPages} page loads remaining.`;
+      }
+    }
+
+    const key = companyKey(entry.company);
+    if (!deferReason && key && attemptedCompanies.has(key)) {
+      deferReason = `Another job from ${entry.company ?? key} is already earlier in today's list (at most one per company).`;
+    }
+
+    if (deferReason) {
+      deferredByLimit.push({ ...cleanEntry, deferReason });
+      continue;
+    }
+
+    wouldAttempt.push(cleanEntry);
+    overallRemaining -= 1;
+    if (entry.source === 'linkedin') {
+      const neededPages = entry.formState === 'complete' ? 1 : 2;
+      linkedinRemaining -= 1;
+      linkedinPlannedCount += 1;
+      linkedinPagesRemaining -= neededPages;
+    }
+    if (key) attemptedCompanies.add(key);
+  }
+
+  const heldForReview = [];
+  const seenHeldIds = new Set();
+
+  for (const item of pickerResult.needsReview) {
+    if (!item || typeof item.jobId !== 'string' || seenHeldIds.has(item.jobId)) continue;
+    seenHeldIds.add(item.jobId);
+    const job = findCanonicalJob(jobsMap, item.jobId);
+    heldForReview.push({
+      jobId: item.jobId,
+      title: item.title ?? job?.title ?? null,
+      company: item.company ?? job?.company ?? null,
+      source: job?.source ?? null,
+      kind: 'needs-review',
+      overlapPercent: item.overlapPercent,
+      matchedSkills: Array.isArray(item.matchedSkills) ? item.matchedSkills : [],
+      reasons: Array.isArray(item.reviewReasons) ? item.reviewReasons : [],
+      fitSummary: item.fitSummary ?? null,
+      ...(item.choiceReason ? { choiceReason: item.choiceReason } : {}),
+    });
+  }
+
+  for (const hold of Array.isArray(pendingDoc?.holds) ? pendingDoc.holds : []) {
+    if (!hold || typeof hold !== 'object' || typeof hold.jobId !== 'string') continue;
+    if (seenHeldIds.has(hold.jobId)) continue;
+    seenHeldIds.add(hold.jobId);
+    const job = findCanonicalJob(jobsMap, hold.jobId);
+    const overlapPercent = typeof job?.cvDecision?.overlapPercent === 'number' ? job.cvDecision.overlapPercent : null;
+    heldForReview.push({
+      jobId: hold.jobId,
+      title: job?.title ?? null,
+      company: job?.company ?? null,
+      source: job?.source ?? null,
+      kind: 'stopped-hold',
+      overlapPercent,
+      reasons: hold.reason ? [hold.reason] : [`Stopped on hold (${hold.kind ?? 'stop'}).`],
+      holdKind: hold.kind ?? null,
+      heldAt: hold.at ?? null,
+    });
+  }
+
+  for (const blocked of blockedItems) {
+    const { job, routeSource, evaluation } = blocked;
+    if (!job || typeof job.id !== 'string' || seenHeldIds.has(job.id)) continue;
+    seenHeldIds.add(job.id);
+    const failedGates = (evaluation?.gates ?? []).filter((g) => !g.ok && g.gate !== 'limits');
+    const reasons = failedGates.map((g) => g.reason).filter(Boolean);
+    if (reasons.length === 0 && evaluation?.firmLimits?.hasFailure) {
+      reasons.push(...evaluation.firmLimits.failures.map((item) => item.reason).filter(Boolean));
+    }
+    if (reasons.length === 0 && evaluation?.firmLimits?.hasUnknown) {
+      reasons.push(...evaluation.firmLimits.unknowns.map((item) => item.reason).filter(Boolean));
+    }
+    if (reasons.length === 0) reasons.push('Blocked by an unattended apply gate.');
+    const questions = (Array.isArray(evaluation?.missing) ? evaluation.missing : [])
+      .map((item) => item.label ?? item.fieldKey ?? null)
+      .filter((label) => typeof label === 'string' && label !== '');
+    const overlapPercent = typeof evaluation?.cvDecision?.overlapPercent === 'number'
+      ? evaluation.cvDecision.overlapPercent
+      : (typeof job.cvDecision?.overlapPercent === 'number' ? job.cvDecision.overlapPercent : null);
+    heldForReview.push({
+      jobId: job.id,
+      title: job.title ?? null,
+      company: job.company ?? null,
+      source: routeSource ?? job.source ?? null,
+      kind: 'queued-blocked',
+      overlapPercent,
+      reasons: [...new Set(reasons)],
+      questions,
+    });
+  }
+
+  const allSkippedJobs = Object.values(jobsMap)
+    .filter((job) => job && typeof job === 'object' && job.status === 'skipped' && typeof job.id === 'string')
+    .sort((a, b) => (
+      timeOf(b.skippedAt ?? b.rejection?.at ?? b.lastSeenAt) - timeOf(a.skippedAt ?? a.rejection?.at ?? a.lastSeenAt)
+      || a.id.localeCompare(b.id)
+    ));
+  const skippedJobs = allSkippedJobs.slice(0, MAX_EXCLUSIONS_LISTED).map((job) => {
+    const reason = job.rejection?.reason ?? null;
+    const note = job.rejection?.note ?? null;
+    const detail = reason && note && reason !== note
+      ? `${reason} — ${note}`
+      : (note ?? reason ?? 'Marked skipped.');
+    return {
+      jobId: job.id,
+      title: job.title ?? null,
+      company: job.company ?? null,
+      source: job.source ?? null,
+      status: 'skipped',
+      reason,
+      note,
+      skippedAt: job.skippedAt ?? job.rejection?.at ?? null,
+      detail,
+    };
+  });
+
+  const previewData = {
+    preview: true,
+    generatedAt: now,
+    timeZone,
+    switches: {
+      autopilotOn: Boolean(apply.autopilot),
+      unattendedOn: Boolean(apply.unattended),
+      aiAnswersOn: Boolean(apply.unattended?.aiAnswers),
+    },
+    lock: applyLock,
+    discoverLock,
+    browserApply,
+    limits,
+    wouldAttempt,
+    wouldAttemptCount: wouldAttempt.length,
+    deferredByLimit,
+    heldForReview,
+    heldForReviewCount: heldForReview.length,
+    skippedJobs,
+    skippedJobsCount: allSkippedJobs.length,
+    excluded: pickerResult.excluded,
+    skipped: pickerResult.skipped,
+    needsVariant: pickerResult.needsVariant,
+    noDescription: pickerResult.noDescription,
+    refusals: pickerResult.refusals,
+    queueBefore: pickerResult.queueBefore,
+    readyBefore: pickerResult.readyBefore,
+    queueBreakdown: pickerResult.queueBreakdown,
+    target: pickerResult.target,
+    room: pickerResult.room,
+    decided: pickerResult.decided,
+    suggestion: pickerResult.suggestion,
+    note: `Read-only preview: nothing was changed, queued, opened, or sent. Only jobs passing all unattended checks (at least ${UNATTENDED_MATCH_PERCENT}% CV match and firm limits) and today's real send limits appear in wouldAttempt; an unread application form can still stop a job when opened. ${UNTRUSTED_NOTE}`,
+  };
+  previewData.plainText = formatAutopilotPreview(previewData);
+  return previewData;
 }
 
 function parseSince(raw, now) {

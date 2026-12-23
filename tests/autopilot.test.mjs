@@ -1,17 +1,19 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { selectJobs } from '../scripts/lib/applications.mjs';
 import { UNATTENDED_MATCH_PERCENT, addHold, prepareApply, readyApply } from '../scripts/lib/apply.mjs';
-import { autopilotReadiness, checkReachable, preflightAutopilot, reportAutopilot, shortlistAutopilot } from '../scripts/lib/autopilot.mjs';
+import { autopilotReadiness, checkReachable, formatAutopilotPreview, preflightAutopilot, previewAutopilot, reportAutopilot, shortlistAutopilot } from '../scripts/lib/autopilot.mjs';
 import { buildCvDecisionRecord, decideCvForJob } from '../scripts/lib/cv-match.mjs';
 import { writeJobDescription } from '../scripts/lib/descriptions.mjs';
+import { installPriorities } from '../scripts/lib/priorities.mjs';
 import { answerQuestion, saveForm } from '../scripts/lib/questions.mjs';
+import { rejectJob } from '../scripts/lib/rejection-learning.mjs';
 import { AUTOPILOT_NOTICE, buildStatus, enableApply, enableAutopilot, setApplicant, upsertProfile, useOwnPdf } from '../scripts/lib/settings.mjs';
 import { DISCOVER_LOCK_DIR, UserError, acquireApplyLock, defaultDocument, initHome, readDocument, releaseApplyLock, updateDocument } from '../scripts/lib/store.mjs';
 
@@ -1270,4 +1272,386 @@ test('autopilot and unattended never treat partial or legacy LinkedIn forms as e
     progress: { state: 'partial', complete: false, needs: 'needs-answer', step: { current: 3, total: 4 }, unsavable: false, updatedAt: NOW, completedAt: null },
   });
   checkBlocked();
+});
+
+function snapshotHomeTree(rootDir) {
+  const entries = [];
+  const walk = (dir, relBase) => {
+    const names = readdirSync(dir).sort();
+    for (const name of names) {
+      const full = join(dir, name);
+      const rel = relBase ? `${relBase}/${name}` : name;
+      const st = lstatSync(full);
+      if (st.isDirectory()) {
+        entries.push({ path: rel, type: 'dir' });
+        walk(full, rel);
+      } else {
+        entries.push({ path: rel, type: 'file', bytes: readFileSync(full) });
+      }
+    }
+  };
+  walk(rootDir, '');
+  return entries;
+}
+
+function setupRichPreviewHome(t, { autopilot = true, cap = 5 } = {}) {
+  const home = fullReadyHome(t, { sources: ['greenhouse', 'lever', 'linkedin'], cap, autopilot });
+  updateDocument(home, 'config', (config) => {
+    setApplicant(
+      config,
+      { firstName: 'Jane', lastName: 'Doe', email: 'jane@example.com', location: 'Ho Chi Minh City, Vietnam', cvId: 'cv-backend' },
+      { confirmed: true, now: NOW },
+    );
+  });
+  installPriorities(home, [
+    '# Job priorities v1',
+    '',
+    '- fallback: next',
+    '',
+    '## gh-first',
+    '- site: greenhouse',
+    '- titles: Backend',
+    '- work: remote',
+    '- target: 2',
+    '',
+    '## li-next',
+    '- site: linkedin',
+    '- titles: Backend',
+    '- work: remote',
+  ].join('\n'));
+
+  addJobs(home, [
+    job('greenhouse:5001', { company: 'AlphaCorp', title: 'Backend Engineer', noDecision: true }),
+    job('greenhouse:5002', {
+      company: 'BetaCorp',
+      title: 'Backend Engineer',
+      cvDecision: {
+        rulesVersion: 1,
+        action: 'use',
+        cvId: 'cv-backend',
+        profileId: 'backend',
+        overlapPercent: 100,
+        fingerprint: '0'.repeat(64),
+        profilesFingerprint: '0'.repeat(64),
+        candidateSource: 'profiles',
+        jobTitle: 'Backend Engineer',
+        descriptionSha256: null,
+        profileIds: [],
+        selectedProfileId: null,
+        decidedAt: NOW,
+      },
+      noDecision: true,
+    }),
+    job('linkedin:5003', { company: 'GammaCorp', title: 'Backend Engineer', easyApply: true }),
+    job('greenhouse:5004', { company: 'DeltaUK', title: 'Backend Engineer', noDecision: true }),
+    job('greenhouse:5005', { company: 'EpsilonQueued', title: 'Backend Engineer', status: 'potential', selectedProfileId: 'backend', selectedBy: 'autopilot' }),
+    job('greenhouse:5006', { company: 'ZetaHeld', title: 'Backend Engineer', status: 'potential', selectedProfileId: 'backend', selectedBy: 'autopilot' }),
+    job('greenhouse:5007', { company: 'EtaSkipped', title: 'Backend Engineer' }),
+  ]);
+
+  writeJobDescription(
+    home,
+    jobsOf(home)['greenhouse:5004'],
+    'Requirements\n- Go and PostgreSQL\n- Kubernetes\nCandidates must be based in the United Kingdom.',
+    { source: 'board-api', now: NOW },
+  );
+  addHold(home, { jobId: 'greenhouse:5006', kind: 'captcha', reason: 'Stopped on security check.', now: NOW });
+  rejectJob(home, 'greenhouse:5007', { reason: 'location', note: 'Wrong time zone', now: NOW });
+  return home;
+}
+
+test('autopilot preview makes zero byte-for-byte disk writes across JSON files and directories', (t) => {
+  const home = setupRichPreviewHome(t, { autopilot: true, cap: 5 });
+  const before = snapshotHomeTree(home);
+
+  const preview = previewAutopilot(home, { now: NOW, timeZone: TZ });
+  assert.equal(preview.preview, true);
+  assert.ok(preview.decided >= 2);
+  assert.ok(preview.wouldAttemptCount >= 2);
+  assert.ok(preview.heldForReview.some((item) => item.jobId === 'greenhouse:5004'));
+  assert.ok(preview.heldForReview.some((item) => item.jobId === 'greenhouse:5006'));
+  assert.ok(preview.skippedJobs.some((item) => item.jobId === 'greenhouse:5007'));
+
+  assert.deepEqual(snapshotHomeTree(home), before);
+
+  const cliJson = runCli(home, ['autopilot', 'preview']);
+  assert.equal(cliJson.status, 0, cliJson.stderr);
+  assert.deepEqual(snapshotHomeTree(home), before);
+
+  const cliPlain = runCli(home, ['autopilot', 'preview', '--plain']);
+  assert.equal(cliPlain.status, 0, cliPlain.stderr);
+  assert.deepEqual(snapshotHomeTree(home), before);
+});
+
+test('autopilot preview matches shortlistAutopilot picker decisions, scores, needsReview, and exclusions', (t) => {
+  const setupParityHome = () => {
+    const home = fullReadyHome(t, { sources: ['greenhouse', 'lever', 'linkedin'], cap: 5, autopilot: true });
+    updateDocument(home, 'config', (config) => {
+      setApplicant(
+        config,
+        { firstName: 'Jane', lastName: 'Doe', email: 'jane@example.com', location: 'Ho Chi Minh City, Vietnam', cvId: 'cv-backend' },
+        { confirmed: true, now: NOW },
+      );
+    });
+    installPriorities(home, [
+      '# Job priorities v1',
+      '',
+      '- fallback: next',
+      '',
+      '## gh',
+      '- site: greenhouse',
+      '- titles: Backend',
+      '- work: remote',
+      '- target: 2',
+      '',
+      '## li',
+      '- site: linkedin',
+      '- titles: Backend',
+      '- work: remote',
+    ].join('\n'));
+    addJobs(home, [
+      job('greenhouse:6001', { company: 'ParityGood1', noDecision: true }),
+      job('linkedin:6002', { company: 'ParityGood2', easyApply: true }),
+      job('greenhouse:6003', { company: 'ParityPresence', noDecision: true }),
+      job('greenhouse:6004', { company: 'ParityLow', noDecision: true }),
+      job('greenhouse:6005', { company: 'ParityOnsite', workType: 'onsite' }),
+      job('greenhouse:6006', {
+        company: 'ParityStale',
+        cvDecision: {
+          rulesVersion: 1,
+          action: 'use',
+          cvId: 'cv-backend',
+          profileId: 'backend',
+          overlapPercent: 100,
+          fingerprint: '1'.repeat(64),
+          profilesFingerprint: '1'.repeat(64),
+          candidateSource: 'profiles',
+          jobTitle: 'Backend Engineer',
+          descriptionSha256: null,
+          profileIds: [],
+          selectedProfileId: null,
+          decidedAt: NOW,
+        },
+        noDecision: true,
+      }),
+    ]);
+    writeJobDescription(
+      home,
+      jobsOf(home)['greenhouse:6003'],
+      'Requirements\n- Go and PostgreSQL\n- Kubernetes\nCandidates must be based in the United Kingdom.',
+      { source: 'board-api', now: NOW },
+    );
+    writeJobDescription(
+      home,
+      jobsOf(home)['greenhouse:6004'],
+      'Requirements\n- Rust and Elixir and Haskell and Erlang',
+      { source: 'board-api', now: NOW },
+    );
+    return home;
+  };
+
+  const homePreview = setupParityHome();
+  const homeReal = setupParityHome();
+
+  const preview = previewAutopilot(homePreview, { now: NOW, timeZone: TZ });
+  const real = shortlistAutopilot(homeReal, { now: NOW, timeZone: TZ });
+
+  const previewPicked = [...preview.wouldAttempt, ...preview.deferredByLimit]
+    .filter((item) => item.queueState === 'would-shortlist')
+    .map((item) => ({ jobId: item.jobId, overlapPercent: item.overlapPercent, profileId: item.profileId }));
+  const realPicked = real.selected
+    .map((item) => ({ jobId: item.jobId, overlapPercent: item.overlapPercent, profileId: item.profileId }));
+
+  assert.deepEqual(
+    previewPicked.sort((a, b) => a.jobId.localeCompare(b.jobId)),
+    realPicked.sort((a, b) => a.jobId.localeCompare(b.jobId)),
+  );
+  assert.deepEqual(
+    preview.heldForReview.filter((item) => item.kind === 'needs-review').map((item) => ({ jobId: item.jobId, reasons: item.reasons })),
+    real.needsReview.map((item) => ({ jobId: item.jobId, reasons: item.reviewReasons })),
+  );
+  assert.deepEqual(preview.excluded, real.excluded);
+  assert.deepEqual(preview.skipped, real.skipped);
+  assert.equal(preview.decided, real.decided);
+});
+
+test('autopilot preview enforces daily cap, LinkedIn week-1 ramp, already sent today, pauses, cap 0, outside hours, and pacing', (t) => {
+  const buildQuotaHome = ({ cap = 4, sentTodayLinkedin = 0, pausedLocalDate = null, nextAtLinkedin = null } = {}) => {
+    const home = fullReadyHome(t, { sources: ['greenhouse', 'linkedin'], cap, autopilot: true });
+    addJobs(home, [
+      job('linkedin:7001', { company: 'LiCo1', easyApply: true, lastSeenAt: '2026-12-09T12:00:00.000Z' }),
+      job('linkedin:7002', { company: 'LiCo2', easyApply: true, lastSeenAt: '2026-12-09T11:00:00.000Z' }),
+      job('linkedin:7003', { company: 'LiCo3', easyApply: true, lastSeenAt: '2026-12-09T10:00:00.000Z' }),
+      job('greenhouse:7004', { company: 'GhCo1', lastSeenAt: '2026-12-09T09:00:00.000Z' }),
+      job('greenhouse:7005', { company: 'GhCo2', lastSeenAt: '2026-12-09T08:00:00.000Z' }),
+    ]);
+    if (sentTodayLinkedin > 0) {
+      updateDocument(home, 'applications', (doc) => {
+        for (let i = 0; i < sentTodayLinkedin; i += 1) {
+          doc.applications.push({
+            jobId: `linkedin:790${i}`,
+            source: 'linkedin',
+            mode: 'auto',
+            submittedAt: '2026-12-10T09:15:00.000Z',
+            localDate: '2026-12-10',
+          });
+        }
+      });
+    }
+    if (pausedLocalDate || nextAtLinkedin) {
+      updateDocument(home, 'pending', (doc) => {
+        doc.limits = {
+          ...(pausedLocalDate ? { pausedLocalDate } : {}),
+          ...(nextAtLinkedin ? { pacing: { lastSubmitAt: NOW, nextAt: { linkedin: nextAtLinkedin } } } : {}),
+        };
+      });
+    }
+    return home;
+  };
+
+  // Daily cap 4 + week-1 LinkedIn ceiling 2 + 0 sent today -> 2 LinkedIn + 2 Greenhouse in wouldAttempt, 3rd LinkedIn deferred
+  const home0 = buildQuotaHome({ cap: 4, sentTodayLinkedin: 0 });
+  const p0 = previewAutopilot(home0, { now: NOW, timeZone: TZ });
+  assert.equal(p0.wouldAttempt.length, 4);
+  assert.equal(p0.wouldAttempt.filter((x) => x.source === 'linkedin').length, 2);
+  assert.equal(p0.wouldAttempt.filter((x) => x.source === 'greenhouse').length, 2);
+  const liDeferred0 = p0.deferredByLimit.find((x) => x.jobId === 'linkedin:7003');
+  assert.ok(liDeferred0);
+  assert.match(liDeferred0.deferReason, /week-1 ramp limit of 2\/day/);
+
+  // 1 LinkedIn already sent today -> 1 LinkedIn + 2 Greenhouse (total 3 = 4 - 1)
+  const home1 = buildQuotaHome({ cap: 4, sentTodayLinkedin: 1 });
+  const p1 = previewAutopilot(home1, { now: NOW, timeZone: TZ });
+  assert.equal(p1.wouldAttempt.length, 3);
+  assert.equal(p1.wouldAttempt.filter((x) => x.source === 'linkedin').length, 1);
+  assert.equal(p1.wouldAttempt.filter((x) => x.source === 'greenhouse').length, 2);
+
+  // 2 LinkedIn already sent today -> 0 LinkedIn + 2 Greenhouse
+  const home2 = buildQuotaHome({ cap: 4, sentTodayLinkedin: 2 });
+  const p2 = previewAutopilot(home2, { now: NOW, timeZone: TZ });
+  assert.equal(p2.wouldAttempt.length, 2);
+  assert.equal(p2.wouldAttempt.filter((x) => x.source === 'linkedin').length, 0);
+  assert.equal(p2.wouldAttempt.filter((x) => x.source === 'greenhouse').length, 2);
+
+  // Daily cap = 0 -> empty wouldAttempt, passing jobs in deferredByLimit
+  const homeCap0 = buildQuotaHome({ cap: 0 });
+  const pCap0 = previewAutopilot(homeCap0, { now: NOW, timeZone: TZ });
+  assert.equal(pCap0.wouldAttempt.length, 0);
+  assert.ok(pCap0.deferredByLimit.length >= 3);
+  assert.match(pCap0.deferredByLimit[0].deferReason, /daily cap is 0/i);
+
+  // pausedLocalDate = today -> empty wouldAttempt, passing jobs in deferredByLimit
+  const homePaused = buildQuotaHome({ cap: 4, pausedLocalDate: '2026-12-10' });
+  const pPaused = previewAutopilot(homePaused, { now: NOW, timeZone: TZ });
+  assert.equal(pPaused.wouldAttempt.length, 0);
+  assert.equal(pPaused.limits.pausedToday, true);
+  assert.match(pPaused.deferredByLimit[0].deferReason, /paused for the rest of today/i);
+
+  // Outside LinkedIn 09:00-19:00 local hours -> still computes daily quota + reports outsideSendHours & nextWindowAt
+  const outsideNow = '2026-12-10T21:00:00.000Z';
+  const pOutside = previewAutopilot(home0, { now: outsideNow, timeZone: TZ });
+  assert.equal(pOutside.wouldAttempt.filter((x) => x.source === 'linkedin').length, 2);
+  assert.equal(pOutside.limits.linkedin.outsideSendHours, true);
+  assert.equal(pOutside.limits.linkedin.nextWindowAt, '2026-12-11T09:00:00.000Z');
+  assert.match(pOutside.plainText, /outside send hours/i);
+
+  // Same-day pacing delay -> stays in wouldAttempt with waiting=true, blocksToday=false, and plain-words note
+  const sameDayPace = buildQuotaHome({ cap: 4, nextAtLinkedin: '2026-12-10T10:05:00.000Z' });
+  const pSamePace = previewAutopilot(sameDayPace, { now: NOW, timeZone: TZ });
+  assert.equal(pSamePace.wouldAttempt.filter((x) => x.source === 'linkedin').length, 2);
+  assert.equal(pSamePace.limits.sites.linkedin.pacing.waiting, true);
+  assert.equal(pSamePace.limits.sites.linkedin.pacing.blocksToday, false);
+  assert.match(pSamePace.plainText, /LinkedIn pacing: next send allowed at 2026-12-10 10:05/);
+
+  // Next-day pacing delay -> LinkedIn jobs move to deferredByLimit with blocksToday=true
+  const nextDayPace = buildQuotaHome({ cap: 4, nextAtLinkedin: '2026-12-11T09:05:00.000Z' });
+  const pNextPace = previewAutopilot(nextDayPace, { now: NOW, timeZone: TZ });
+  assert.equal(pNextPace.wouldAttempt.filter((x) => x.source === 'linkedin').length, 0);
+  assert.equal(pNextPace.wouldAttempt.filter((x) => x.source === 'greenhouse').length, 2);
+  assert.equal(pNextPace.limits.sites.linkedin.pacing.waiting, true);
+  assert.equal(pNextPace.limits.sites.linkedin.pacing.blocksToday, true);
+  const liPaceDef = pNextPace.deferredByLimit.find((x) => x.source === 'linkedin');
+  assert.ok(liPaceDef);
+  assert.match(liPaceDef.deferReason, /after today/i);
+});
+
+test('autopilot preview uses honest wording, surfaces PR 129 presence & holds in heldForReview, and names skipped jobs as skipped', (t) => {
+  const home = setupRichPreviewHome(t, { autopilot: true, cap: 5 });
+  const preview = previewAutopilot(home, { now: NOW, timeZone: TZ });
+
+  assert.match(preview.plainText, /would be attempted/i);
+  assert.doesNotMatch(preview.plainText, /will be sent/i);
+  assert.match(preview.plainText, /unread/i);
+  assert.match(preview.plainText, /nothing was changed, queued, opened, or sent/i);
+
+  for (const item of preview.wouldAttempt) {
+    assert.ok(typeof item.overlapPercent === 'number');
+    assert.ok(typeof item.reason === 'string' && item.reason.length > 0);
+    assert.ok(preview.plainText.includes(`${item.overlapPercent}% match`));
+  }
+
+  const presenceHeld = preview.heldForReview.find((item) => item.jobId === 'greenhouse:5004');
+  assert.ok(presenceHeld);
+  assert.equal(presenceHeld.kind, 'needs-review');
+  assert.match(presenceHeld.reasons.join(' '), /United Kingdom/i);
+  assert.match(preview.plainText, /Held for review/i);
+
+  const stoppedHeld = preview.heldForReview.find((item) => item.jobId === 'greenhouse:5006');
+  assert.ok(stoppedHeld);
+  assert.equal(stoppedHeld.kind, 'stopped-hold');
+  assert.match(stoppedHeld.reasons[0], /security check/);
+
+  const skippedItem = preview.skippedJobs.find((item) => item.jobId === 'greenhouse:5007');
+  assert.ok(skippedItem);
+  assert.equal(skippedItem.status, 'skipped');
+  assert.match(preview.plainText, /\[skipped\].*greenhouse:5007/);
+
+  const customText = formatAutopilotPreview(preview);
+  assert.equal(customText, preview.plainText);
+});
+
+test('autopilot preview works when autopilot is off and while an apply lock is active', (t) => {
+  const home = setupRichPreviewHome(t, { autopilot: false, cap: 4 });
+  acquireApplyLock(home, 'greenhouse:5005', NOW);
+
+  const preview = previewAutopilot(home, { now: NOW, timeZone: TZ });
+  assert.equal(preview.switches.autopilotOn, false);
+  assert.equal(preview.switches.unattendedOn, false);
+  assert.equal(preview.lock?.jobId, 'greenhouse:5005');
+  assert.ok(preview.wouldAttempt.some((x) => x.queueState === 'already-shortlisted'));
+  assert.ok(preview.wouldAttempt.some((x) => x.queueState === 'would-shortlist'));
+  assert.match(preview.plainText, /Autopilot is currently OFF/i);
+  assert.match(preview.plainText, /application is currently in progress \(greenhouse:5005/i);
+  releaseApplyLock(home);
+});
+
+test('CLI autopilot preview supports JSON, --plain, --max, --profile, and rejects --plain on other subcommands', (t) => {
+  const home = setupRichPreviewHome(t, { autopilot: false, cap: 5 });
+
+  const jsonRes = runCli(home, ['autopilot', 'preview']);
+  assert.equal(jsonRes.status, 0, jsonRes.stderr);
+  const parsed = JSON.parse(jsonRes.stdout);
+  assert.equal(parsed.preview, true);
+  assert.ok(Array.isArray(parsed.wouldAttempt));
+  assert.ok(Array.isArray(parsed.heldForReview));
+  assert.ok(Array.isArray(parsed.skippedJobs));
+  assert.equal(typeof parsed.plainText, 'string');
+
+  const plainRes = runCli(home, ['autopilot', 'preview', '--plain']);
+  assert.equal(plainRes.status, 0, plainRes.stderr);
+  assert.throws(() => JSON.parse(plainRes.stdout));
+  assert.match(plainRes.stdout, /would be attempted/i);
+  assert.match(plainRes.stdout, /100% match/);
+  assert.match(plainRes.stdout, /United Kingdom/i);
+  assert.match(plainRes.stdout, /\[skipped\]/);
+  assert.match(plainRes.stdout, /nothing was changed, queued, opened, or sent/i);
+
+  const limitedRes = runCli(home, ['autopilot', 'preview', '--max', '1', '--profile', 'backend']);
+  assert.equal(limitedRes.status, 0, limitedRes.stderr);
+  const limited = JSON.parse(limitedRes.stdout);
+  assert.equal(limited.target, 1);
+
+  const badPlain = runCli(home, ['autopilot', 'report', '--plain']);
+  assert.equal(badPlain.status, 2);
+  assert.match(badPlain.stderr, /--plain/);
 });
