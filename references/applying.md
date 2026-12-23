@@ -190,6 +190,7 @@ Even with AI answers on, `apply prepare --unattended` refuses an AI-written answ
 
 Do this with the user before they leave:
 
+0. Run `<cv-apply> priorities check` early to confirm whether optional job priorities are active (`enabled: true`) or missing (`enabled: false`), and stop and tell the user in plain words if it fails validation.
 1. Call `list_cvs` fresh and verify the bound account with `<cv-apply> apply account` (`references/applications.md`, "Live account check"), so sent applications record and sync to the right account.
    If `status` is `unbound` or `mismatch`, or `unsynced.heldCount > 0` (`unsynced.unowned` or `unsynced.mismatched`), resolve that with one plain grouped question (and re-run `apply account` afterwards, checking `unsynced.heldCount` even when `status` is `match`) before starting an unattended run.
    Once `status` is `match` (before the loop, never polling inside the loop), sync the CV matching switch once per `references/cv-variants.md`, "Sync with the CVBuilderKit switch" (skipping silently if the older website lacks those tools).
@@ -202,9 +203,12 @@ Do this with the user before they leave:
    With AI answers off, an AI-written answer keeps its job from unattended sending, so for a job meant for unattended sending ask the user to write or change those answers themselves.
    With AI answers on, you may leave required questions with `draftable: true` for the loop to answer ("Write AI answers" below); answer every other question with the user.
 3. Every job needs a current (non-stale) `cv decide` result of 75% or more with `needsReview: false` (no generic-only matches, missing or unverified must-have requirements, keyword-only skill matches, or unverified external candidates).
-4. Run `<cv-apply> apply ready` and read its `jobs`. Ask the user every open question and fix every blocker for all shortlisted jobs together, before the first send, instead of one job at a time during the run: a `worktype` or `firm-limits` blocker means the job fails or is unknown on a firm limit (`workTypes`, `salary`, `country`, `seniority`, `postedWithin`) and the user either updates the profile's limits or drops the job; a LinkedIn job whose Easy Apply form is still `"unread"` or `"partial"` cannot go unattended until it completes to `"complete"` with the user. When `jobCopy.on` is `true`, make each job's copy inside the loop right before `apply prepare --unattended`, one job at a time, rather than ahead of time, and skip any job whose copy was flagged or has no source CV yet and leave it for the user. Run `apply ready` again until the jobs the user wants are ready, and tell the user which ones are not and why.
+4. Run `<cv-apply> apply ready` and read its `jobs`. Ask the user every open question and fix every blocker for all shortlisted jobs together, before the first send, instead of one job at a time during the run: a `worktype` or `firm-limits` blocker means the job fails or is unknown on a firm limit (`workTypes`, `salary`, `country`, `seniority`, `postedWithin`) and the user either updates the profile's limits or drops the job; a LinkedIn job whose Easy Apply form is still `"unread"` or `"partial"` cannot go unattended until it completes to `"complete"` with the user. When `jobCopy.on` is `true`, make each job's copy inside the loop right before `apply prepare --unattended`, one job at a time, rather than ahead of time, and skip any job whose copy was flagged or has no source CV yet and leave it for the user. Preserve every preparation and manual approval step (unread or partial LinkedIn reads and missing CV copies can become ready after preparation). When `apply ready` includes `priority` metadata (`priorities.enabled` is true), follow the returned order and only treat ready rows with `priority.try` equal to `true` as allocated for unattended sending, while keeping non-allocated and blocked jobs untouched for inspection or manual action. Run `apply ready` again until the jobs the user wants are ready, and tell the user which ones are not and why.
 
 ### The loop
+
+When optional job priorities are active, re-run `<cv-apply> apply ready` before picking the first job and again after each send or stop before picking the next job.
+Only send ready rows with `priority.try` equal to `true` in the exact order `apply ready` returns, never retrying a held, stopped, refused, or non-allocated job in a loop, and preserving every ordinary gate check, manual approval, and stop rule.
 
 For one shortlisted job at a time (during automated/autopilot runs, pass `--run-id <runId>` consistently on `apply prepare`, `apply fill`, `apply review`, `apply send`, and `apply abort` so the run owns its plan, lock, token, and send claim end-to-end):
 
@@ -233,7 +237,7 @@ For one shortlisted job at a time (during automated/autopilot runs, pass `--run-
    The verdict is kept as `auto-review.json` in the job's submissions folder.
 6. On `sent`, call `list_cvs` fresh before running guarded `<cv-apply> apply sync <jobId>` (including on retries), and only call `record_job_application` when `apply sync` returns `outcome: "ready"` with `mcpPayload` (never on `alreadySynced: true` or missing payload), following `references/applications.md`, "Applications cv-apply submits"; the dashboard note says it was sent in unattended mode.
    Never ask a prompt in an unattended run if `apply sync` says the entry is unowned or belongs to another account; stop and report it instead.
-7. Go on with the next job.
+7. When `priorities check` reports `enabled: true`, run `<cv-apply> apply ready` again after each send or stop and pick the next ready row with `priority.try` equal to `true` in returned order (stopping if none remain, without retrying stopped or held jobs). Otherwise go on with the next job.
 
 Stop the loop when `apply send` returns `waiting-for-user` or `unconfirmed`, because the form window and the application in progress stay open for the user; when they are back, follow "After send".
 Stop it too when a gate says applying is paused for today or the daily cap is used.

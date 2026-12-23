@@ -18,6 +18,7 @@ import { decidedRuleIssue, evaluateFirmLimits } from './firm-limits.mjs';
 import { readLocalCv } from './local-cv.mjs';
 import { readGeneratedPdf } from './pdf.mjs';
 import { computeTopSuggestion, evaluateJobFeedback, loadEffectiveFeedback } from './rejection-learning.mjs';
+import { allocateByPriority, allocateDynamicByPriority, countPriorityUsedToday, matchPriorityCategory, readPriorities } from './priorities.mjs';
 import { applySettings, applyStatus, buildStatus, companyKey } from './settings.mjs';
 import { SOURCES, findCanonicalJob, jobIdentityKeys, publicRoute, unattendedApplyRoute } from './sources.mjs';
 import { FILES, SCHEMA_VERSION, UserError, assertNoApplyLock, discoverLockLive, readApplyLock, readDocument, readOptionalDocument, withLock } from './store.mjs';
@@ -733,36 +734,39 @@ function buildHeldKeySet(pendingDoc) {
 const BLOCKED_CHECK_GATES = ['job', 'source', 'worktype', 'firm-limits', 'cv', 'blocklist', 'duplicate', 'company', 'questions'];
 
 function classifyQueuedJob(home, job, { config, profilesDoc, jobsDoc, appsDoc, pendingDoc, heldKeySet, isRouteRejected, now, timeZone }) {
-  if (jobIdentityKeys(job).some((k) => heldKeySet.has(k))) return 'held';
-  if (job.selectedBy === 'manual' || unattendedApplyRoute(job, config, { isRouteRejected }) === null) return 'manual';
+  if (jobIdentityKeys(job).some((k) => heldKeySet.has(k))) return { bucket: 'held', routeSource: null };
+  if (job.selectedBy === 'manual' || unattendedApplyRoute(job, config, { isRouteRejected }) === null) return { bucket: 'manual', routeSource: null };
   const evaluation = evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pendingDoc, job, mode: 'auto', now, timeZone, ignorePacing: true });
   const gateMap = new Map(evaluation.gates.map((g) => [g.gate, g]));
-  if (BLOCKED_CHECK_GATES.some((name) => gateMap.get(name)?.ok === false)) return 'blocked';
-  if (evaluation.firmLimits.hasFailure || evaluation.firmLimits.hasUnknown) return 'blocked';
+  if (BLOCKED_CHECK_GATES.some((name) => gateMap.get(name)?.ok === false)) return { bucket: 'blocked', routeSource: evaluation.route.source };
+  if (evaluation.firmLimits.hasFailure || evaluation.firmLimits.hasUnknown) return { bucket: 'blocked', routeSource: evaluation.route.source };
   if (evaluation.route.source === 'linkedin' && (gateMap.get('form')?.ok === false || evaluation.form?.progress === 'partial')) {
-    return 'blocked';
+    return { bucket: 'blocked', routeSource: evaluation.route.source };
   }
   const isUnread = evaluation.form?.unread === true;
   if (evaluation.route.source !== 'linkedin' && !isUnread && gateMap.get('form')?.ok === false) {
-    return 'blocked';
+    return { bucket: 'blocked', routeSource: evaluation.route.source };
   }
   if (!isUnread && gateMap.get('unattended')?.ok === false) {
-    return 'blocked';
+    return { bucket: 'blocked', routeSource: evaluation.route.source };
   }
   if (isUnread) {
     const cv = evaluation.cvDecision;
     if (!cv || cv.action !== 'use' || (cv.overlapPercent ?? 0) < UNATTENDED_MATCH_PERCENT || cv.needsReview === true || cv.unverifiedExternalCandidate === true) {
-      return 'blocked';
+      return { bucket: 'blocked', routeSource: evaluation.route.source };
     }
   }
-  return 'ready';
+  return { bucket: 'ready', routeSource: evaluation.route.source };
 }
 
-function classifyQueuedJobs(home, queued, context) {
+function classifyQueuedJobs(home, queued, context, { readyItems = null } = {}) {
   const counts = { total: queued.length, ready: 0, manual: 0, held: 0, blocked: 0 };
   for (const job of queued) {
-    const bucket = classifyQueuedJob(home, job, context);
+    const { bucket, routeSource } = classifyQueuedJob(home, job, context);
     counts[bucket] += 1;
+    if (bucket === 'ready' && Array.isArray(readyItems)) {
+      readyItems.push({ job, routeSource });
+    }
   }
   return counts;
 }
@@ -855,6 +859,7 @@ function reviewSummary(job, decision, extraReasons = null) {
 
 export function shortlistAutopilot(home, { max = null, profileIds = [], now = new Date().toISOString(), timeZone = systemTimeZone() } = {}) {
   assertNoApplyLock(home, now);
+  const priorities = readPriorities(home);
   const config = readDocument(home, 'config');
   const apply = applySettings(config);
   if (!apply.unattended || !apply.autopilot) {
@@ -889,7 +894,27 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
   const isRouteRejected = isGreenhouseFormUnsupported(home);
   const unattendedRoute = (job) => unattendedApplyRoute(job, config, { isRouteRejected });
 
-  const candidates = Object.values(jobsOf(readDocument(home, 'jobs'))).filter(isNewJob);
+  const rawCandidates = Object.values(jobsOf(readDocument(home, 'jobs'))).filter(isNewJob);
+  let candidates = rawCandidates;
+  if (priorities) {
+    const initJobsDoc = readDocument(home, 'jobs');
+    const initAppsDoc = readDocument(home, 'applications');
+    const initPendingDoc = readOptionalDocument(home, 'pending');
+    const decisionUsedCounts = countPriorityUsedToday({
+      priorities,
+      applicationsDoc: initAppsDoc,
+      pendingDoc: initPendingDoc,
+      jobsDoc: initJobsDoc,
+      now,
+      timeZone,
+    });
+    candidates = allocateByPriority(rawCandidates, {
+      priorities,
+      usedCounts: decisionUsedCounts,
+      getJob: (job) => job,
+      getSite: (job) => unattendedRoute(job)?.source ?? job.source ?? null,
+    }).ordered;
+  }
   for (const job of candidates) {
     if (!unattendedRoute(job)) {
       count(skipped, 'not-unattended-source');
@@ -936,6 +961,7 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
   const queued = allJobs.filter((job) => job.status === 'potential');
   const queueBefore = queued.length;
   const heldKeySet = buildHeldKeySet(pendingDoc);
+  const readyReserved = [];
   const queueBreakdown = classifyQueuedJobs(home, queued, {
     config,
     profilesDoc,
@@ -946,7 +972,7 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
     isRouteRejected,
     now,
     timeZone,
-  });
+  }, { readyItems: readyReserved });
   const readyBefore = queueBreakdown.ready;
   const target = wantedMax ?? Math.min(QUEUE_MAX, Math.max(QUEUE_MIN, 2 * effectiveCap(config).effectiveCap));
   const room = Math.max(0, target - readyBefore);
@@ -1051,17 +1077,18 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
   ));
 
   const selected = [];
-  for (const { job, profile, decision, overlap, matchedSkills, fitSummary, evaluation, learnedPenalty, learnedNote } of ranked) {
+  const attemptSelect = (cand, category = null) => {
+    const { job, profile, decision, overlap, matchedSkills, fitSummary, evaluation, learnedPenalty, learnedNote } = cand;
     if (selected.length >= room) {
       count(skipped, 'queue-full');
       addExcluded(job, 'queue-full', `Ready shortlist target (${target}) is full.`);
-      continue;
+      return 'full';
     }
     const key = companyKey(job.company);
     if (key && taken.has(key)) {
       count(skipped, 'company-queued');
       addExcluded(job, 'company-queued', `Another job from ${job.company ?? key} is already queued.`);
-      continue;
+      return 'skip';
     }
     let sel;
     try {
@@ -1071,7 +1098,7 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
       count(skipped, 'refused');
       if (refusals.length < MAX_LISTED) refusals.push({ jobId: job.id, reason: err.message });
       addExcluded(job, 'refused', err.message);
-      continue;
+      return 'skip';
     }
     const committed = sel?.selected?.[0]?.cvMatch;
     const committedOverlap = typeof committed?.overlapPercent === 'number' ? committed.overlapPercent : overlap;
@@ -1079,7 +1106,43 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
     const committedFitSummary = committed?.fitSummary ?? fitSummary ?? null;
     const committedChoiceReason = committed?.choiceReason ?? decision?.choiceReason ?? null;
     if (key) taken.add(key);
-    selected.push(summary(job, profile, committedOverlap, committedSkills, evaluation.route, committedFitSummary, { learnedPenalty, learnedNote, choiceReason: committedChoiceReason }));
+    selected.push({
+      ...summary(job, profile, committedOverlap, committedSkills, evaluation.route, committedFitSummary, { learnedPenalty, learnedNote, choiceReason: committedChoiceReason }),
+      ...(category ? { priorityCategory: category.id } : {}),
+    });
+    return 'selected';
+  };
+
+  if (priorities) {
+    const usedCounts = countPriorityUsedToday({
+      priorities,
+      applicationsDoc: appsDoc,
+      pendingDoc,
+      jobsDoc,
+      now,
+      timeZone,
+    });
+    for (const { job, routeSource } of readyReserved) {
+      const match = matchPriorityCategory(priorities, job, { site: routeSource });
+      if (match) {
+        usedCounts.set(match.category.id, (usedCounts.get(match.category.id) ?? 0) + 1);
+      }
+    }
+    allocateDynamicByPriority(ranked, {
+      priorities,
+      usedCounts,
+      getJob: (cand) => cand.job,
+      getSite: (cand) => cand.evaluation.route.source,
+      onAttempt: attemptSelect,
+      onSkip: (cand, _category, reason, detail) => {
+        count(skipped, reason);
+        addExcluded(cand.job, reason, detail ?? `Ready shortlist target (${target}) is full.`);
+      },
+    });
+  } else {
+    for (const cand of ranked) {
+      attemptSelect(cand);
+    }
   }
 
   const runId = `sl-${now.replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z')}-${randomBytes(3).toString('hex')}`;
@@ -1240,6 +1303,7 @@ export function reportAutopilot(home, { since = null, now = new Date().toISOStri
 
   const queued = Object.values(jobs).filter((job) => job && typeof job === 'object' && job.status === 'potential');
   const heldKeySet = buildHeldKeySet(pendingDoc);
+  const readyReserved = [];
   const queueBreakdown = classifyQueuedJobs(home, queued, {
     config,
     profilesDoc,
@@ -1250,7 +1314,7 @@ export function reportAutopilot(home, { since = null, now = new Date().toISOStri
     isRouteRejected,
     now,
     timeZone,
-  });
+  }, { readyItems: readyReserved });
 
   const allRuns = readShortlistRuns(home);
   const lastShortlist = allRuns[0] ?? null;

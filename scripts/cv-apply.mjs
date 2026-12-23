@@ -61,6 +61,7 @@ import { checkChromeSession, chromeScript, ingestChromeDetails, ingestChromeRun,
 import { addManualJobFromInput } from './lib/manual.mjs';
 import { forgetDescription, showJob } from './lib/descriptions.mjs';
 import { parseSearchUrl } from './lib/search-url.mjs';
+import { checkPriorities } from './lib/priorities.mjs';
 import {
   bindApplicationsAccount,
   checkApplicationsAccount,
@@ -212,6 +213,7 @@ const USAGE = `Usage: cv-apply <command>
   profile from-url            (one LinkedIn job search URL on stdin)
   profile remove <id>
   profile list
+  priorities check            (reads optional priorities.md in the data folder and prints parsed rules or disabled)
   pdf auto <profileId>
   pdf own <profileId> <path>
   pdf generate <profileId> [--job <jobId>]   (cvUpdatedAt and, when asked for, the print link url as JSON on stdin)
@@ -1177,6 +1179,12 @@ async function run(argv) {
       }
       throw usage();
     }
+    case 'priorities':
+      if (sub === 'check' && rest.length === 0) {
+        print(checkPriorities(home));
+        return 0;
+      }
+      throw usage();
     case 'pdf':
       if (sub === 'auto' && rest.length === 1) {
         const profile = updateDocument(home, 'profiles', (doc) => useAutoPdf(doc, rest[0]));

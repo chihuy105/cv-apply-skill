@@ -12,6 +12,7 @@ import {
 } from './linkedin-guard.mjs';
 import { normalizeCompanyName } from './settings.mjs';
 import { identifyJobUrl } from './sources.mjs';
+import { allocateByPriority } from './priorities.mjs';
 
 export const DETAIL_SETTLE_MS = 2500;
 export const DETAIL_MIN_DELAY_MS = 8000;
@@ -262,7 +263,17 @@ function compareDetailCandidates(a, b, tierA = 'exact', tierB = 'exact') {
   return pb.localeCompare(pa) || text(b.firstSeenAt).localeCompare(text(a.firstSeenAt)) || a.id.localeCompare(b.id);
 }
 
-export function pickDetailJobs(candidates, { profiles, blocklist = [], limit }) {
+function prioritizeDetailItems(items, { priorities = null, usedCounts = null, getJob }) {
+  if (!priorities) return items;
+  return allocateByPriority(items, {
+    priorities,
+    usedCounts: usedCounts ?? new Map(),
+    getJob,
+    getSite: () => 'linkedin',
+  }).ordered;
+}
+
+export function pickDetailJobs(candidates, { profiles, blocklist = [], limit, priorities = null, usedCounts = null }) {
   if (!Number.isInteger(limit) || limit < 0) return { jobs: [], deferred: 0 };
   const blocked = new Set(blocklist.map(normalizeCompanyName));
   const matched = [];
@@ -274,8 +285,9 @@ export function pickDetailJobs(candidates, { profiles, blocklist = [], limit }) 
     matched.push({ job, tier: match.tier });
   }
   matched.sort((a, b) => compareDetailCandidates(a.job, b.job, a.tier, b.tier));
-  const jobs = matched.slice(0, limit).map((entry) => entry.job);
-  return { jobs, deferred: Math.max(0, matched.length - limit) };
+  const ordered = prioritizeDetailItems(matched, { priorities, usedCounts, getJob: (entry) => entry.job });
+  const jobs = ordered.slice(0, limit).map((entry) => entry.job);
+  return { jobs, deferred: Math.max(0, ordered.length - limit) };
 }
 
 export function detailCandidates(jobs) {
@@ -449,6 +461,8 @@ export function classifyLinkedInDetailRun({
   searchReason = null,
   runStartedAt = null,
   checkLastSeen = false,
+  priorities = null,
+  usedCounts = null,
 }) {
   const blocked = new Set(blocklist.map(normalizeCompanyName));
   const counts = emptyJobPageCounts();
@@ -515,9 +529,10 @@ export function classifyLinkedInDetailRun({
   }
 
   eligibleItems.sort((a, b) => compareDetailCandidates(a.candidate, b.candidate, a.tier, b.tier));
+  const orderedItems = prioritizeDetailItems(eligibleItems, { priorities, usedCounts, getJob: (entry) => entry.candidate });
   const canSelect = searchStatus === 'ok' && Number.isInteger(perRun) && perRun > 0 && Number.isInteger(limit) && limit > 0;
-  const selectedItems = canSelect ? eligibleItems.slice(0, limit) : [];
-  const deferredItems = canSelect ? eligibleItems.slice(limit) : eligibleItems;
+  const selectedItems = canSelect ? orderedItems.slice(0, limit) : [];
+  const deferredItems = canSelect ? orderedItems.slice(limit) : orderedItems;
   counts.selected = selectedItems.length;
   counts.deferred = deferredItems.length;
 
@@ -828,8 +843,10 @@ export async function readLinkedInDetails({
   onIssue = () => {},
   classifyIssue = classifyLinkedInIssue,
   closeOnExit = true,
+  priorities = null,
+  usedCounts = null,
 }) {
-  const picked = prePicked ?? pickDetailJobs(candidates, { profiles, blocklist, limit });
+  const picked = prePicked ?? pickDetailJobs(candidates, { profiles, blocklist, limit, priorities, usedCounts });
   let opened = false;
   const openPage = (url, attempt) => {
     opened = true;
