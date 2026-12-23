@@ -575,3 +575,123 @@ test('extractJobTags distinguishes general vs skill-specific experience years wi
   assert.equal(res.tagEvidence.kotlin, '5+ years of Kotlin');
   assert.equal(res.tagEvidence.flutter, '3 năm kinh nghiệm Flutter');
 });
+
+test('extractJobTags detects unambiguous either/or skill lists while keeping flat TAG_DISPLAY_FORMS tags', () => {
+  const allowedTags = new Set(TAG_DISPLAY_FORMS);
+
+  const fram = extractJobTags({
+    title: 'Forward Deployed Engineer (FDE)',
+    description: [
+      'Requirements',
+      '- Strong proficiency in at least one backend language, such as Python, Java, C#, or JavaScript/TypeScript',
+    ].join('\n'),
+  });
+  assert.deepEqual(fram.alternativeGroups, [['python', 'java', 'c#', 'javascript', 'typescript']]);
+  assert.deepEqual(fram.mustHaveGroups, []);
+  for (const tag of fram.tags) {
+    assert.equal(allowedTags.has(tag), true);
+  }
+  for (const opt of ['python', 'java', 'c#', 'javascript', 'typescript']) {
+    assert.equal(fram.tags.includes(opt), true);
+  }
+  const framGroupReq = fram.requirements.find((r) => r.kind === 'skill-group');
+  assert.ok(framGroupReq);
+  assert.equal(framGroupReq.mandatory, false);
+  assert.deepEqual(framGroupReq.tags, ['python', 'java', 'c#', 'javascript', 'typescript']);
+  assert.equal(fram.requirements.some((r) => r.kind === 'skill' && ['python', 'java', 'c#', 'javascript', 'typescript'].includes(r.tags[0])), false);
+
+  const cases = [
+    {
+      name: 'X, Y or Z',
+      line: '- Experience with AWS, GCP, or Azure',
+      expected: [['aws', 'gcp', 'azure']],
+    },
+    {
+      name: 'such as X, Y, or Z',
+      line: '- Familiarity with frameworks such as React, Vue, or Angular',
+      expected: [['react', 'vue', 'angular']],
+    },
+    {
+      name: 'at least one of with or',
+      line: '- Proficiency in at least one of Python, Java, or Go',
+      expected: [['python', 'java', 'go']],
+    },
+    {
+      name: 'at least one of with and',
+      line: '- Proficiency in at least one of Python, Java, and TypeScript',
+      expected: [['python', 'java', 'typescript']],
+    },
+    {
+      name: 'colon-prefixed at least one of',
+      line: '- At least one of: Python, Java, C#',
+      expected: [['python', 'java', 'c#']],
+    },
+    {
+      name: 'one of the following',
+      line: '- One of the following: React, Vue, Angular',
+      expected: [['react', 'vue', 'angular']],
+    },
+    {
+      name: 'Vietnamese hoac',
+      line: '- Kinh nghiệm làm việc với Flutter hoặc React Native',
+      expected: [['flutter', 'react native']],
+    },
+    {
+      name: 'Vietnamese it nhat mot trong cac ngon ngu',
+      line: '- Ít nhất một trong các ngôn ngữ: Python, Java, Go',
+      expected: [['python', 'java', 'go']],
+    },
+    {
+      name: 'parenthesized either/or',
+      line: '- Experience designing APIs (GraphQL or gRPC)',
+      expected: [['graphql', 'grpc']],
+    },
+    {
+      name: 'and plus parenthesized either/or',
+      line: '- PostgreSQL and (AWS, GCP, or Azure)',
+      expected: [['aws', 'gcp', 'azure']],
+    },
+  ];
+  for (const tc of cases) {
+    const res = extractJobTags({ title: 'Software Engineer', description: `Requirements\n${tc.line}` });
+    assert.deepEqual(res.alternativeGroups, tc.expected, `${tc.name}: got ${JSON.stringify(res.alternativeGroups)}`);
+  }
+
+  const prep = extractJobTags({
+    title: 'Mobile Engineer',
+    description: 'Requirements\n- Swift or Objective-C for iOS',
+  });
+  assert.deepEqual(prep.alternativeGroups, [['swift', 'objective-c']]);
+  assert.equal(prep.requirements.some((r) => r.kind === 'skill' && r.tags[0] === 'ios'), true);
+});
+
+test('extractJobTags leaves and-lists, bare slash/comma stacks, mixed and+or, paired compounds, and preferred sections as all-required', () => {
+  const negativeCases = [
+    { name: 'and list', line: '- Python, Java, and TypeScript' },
+    { name: 'such as and list', line: '- Distributed systems technologies such as Kafka, Cassandra, Elasticsearch and Spark' },
+    { name: 'comma-only list', line: '- Python, Java, C#' },
+    { name: 'slash-only stack', line: '- HTML/CSS/TypeScript/React' },
+    { name: 'comma list with etc', line: '- PostgreSQL, Redis, etc.' },
+    { name: 'prose or with skill and', line: '- Experience building or maintaining Python and PostgreSQL services' },
+    { name: 'mixed or+and', line: '- Must have Python or Go and Kubernetes' },
+    { name: 'mixed and/or + and', line: '- Familiarity with Ruby on Rails and/or JavaScript and Vue is a plus' },
+    { name: 'paired compounds', line: '- Experience with either iOS with Swift or Android with Kotlin' },
+  ];
+  for (const tc of negativeCases) {
+    const res = extractJobTags({ title: 'Software Engineer', description: `Requirements\n${tc.line}` });
+    assert.deepEqual(res.alternativeGroups, [], `${tc.name}: expected [], got ${JSON.stringify(res.alternativeGroups)}`);
+  }
+
+  const preferred = extractJobTags({
+    title: 'Backend Engineer',
+    description: [
+      'Requirements',
+      '- PostgreSQL',
+      'Preferred',
+      '- Go or Rust',
+      'About us',
+      '- We run Go or Rust internally',
+    ].join('\n'),
+  });
+  assert.deepEqual(preferred.alternativeGroups, []);
+});
