@@ -22,6 +22,7 @@ import { jobCopyOf, jobCopyState } from './job-copy.mjs';
 import { computeTopSuggestion, evaluateJobFeedback, loadEffectiveFeedback } from './rejection-learning.mjs';
 import { allocateByPriority, countPriorityUsedToday, readPriorities } from './priorities.mjs';
 import { UserError, assertNoApplyLock, readDocument, readOptionalDocument, updateDocument, withLock, writeDocument } from './store.mjs';
+import { safeJobId, safeJobUrl } from './safe-report.mjs';
 
 export const APPLICATION_STATUSES = ['applied', 'interviewing', 'offer', 'rejected', 'withdrawn'];
 export const JOB_STATUSES = ['new', 'potential', 'eligible', 'applied', 'skipped', 'closed'];
@@ -162,12 +163,14 @@ function readProfilesSafe(home) {
 }
 
 export function buildMcpPayload(entry, job = null) {
-  if (!entry || typeof entry.jobId !== 'string' || !entry.jobId.trim()) {
+  const jobId = safeJobId(entry?.jobId);
+  if (!jobId) {
     throw new UserError('Application has no valid canonical jobId.');
   }
   const title = entry.title ?? job?.title ?? null;
   const company = entry.company ?? job?.company ?? null;
-  const url = entry.url ?? job?.url ?? null;
+  const rawUrl = entry.url ?? job?.url ?? null;
+  const url = rawUrl ? safeJobUrl(rawUrl, { allowManual: true }) : null;
   const source = entry.source ?? job?.source ?? entry.ats ?? 'other';
   const location = entry.location ?? job?.location ?? null;
   const appliedDate = entry.appliedDate ?? (typeof entry.submittedAt === 'string' ? entry.submittedAt.slice(0, 10) : null);
@@ -178,9 +181,9 @@ export function buildMcpPayload(entry, job = null) {
     appliedDate,
     status: normalizeStatus(entry.status),
     notes: typeof entry.notes === 'string' ? entry.notes : '',
-    externalJobKey: entry.jobId,
+    externalJobKey: jobId,
   };
-  if (url) payload.jobUrl = url;
+  if (url !== null) payload.jobUrl = url;
   if (location) payload.location = location;
   const workType = entry.workType ?? job?.workType ?? null;
   if (MCP_WORK_TYPES.has(workType)) payload.workType = workType;

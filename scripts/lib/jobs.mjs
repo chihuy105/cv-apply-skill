@@ -2,6 +2,7 @@ import { CLOSE_UNSEEN_DAYS, createDuplicateIndex, normalizeText, placeMatches, r
 import { normalizeCompanyName } from './settings.mjs';
 import { collectAppliedKeys, hasVerifiedEmployerUrl, JOB_SOURCES, routeRegionOfUrl, SOURCES } from './sources.mjs';
 import { FILTER_KEYS, FILTER_WORDS, formatFilterCheck } from './search-url.mjs';
+import { sanitizeRunSummary } from './safe-report.mjs';
 
 export { placeMatches } from './dedupe.mjs';
 
@@ -601,16 +602,20 @@ function jobPagesLine(pages) {
     const excludedDetail = excludedParts.length > 0 ? ` (${excludedParts.join(', ')})` : '';
     prefix = `${summaryCounts.distinct} distinct LinkedIn ${summaryCounts.distinct === 1 ? 'job' : 'jobs'} (${summaryCounts.sightings} ${summaryCounts.sightings === 1 ? 'sighting' : 'sightings'}): ${summaryCounts.alreadyDescribed} already described, ${summaryCounts.excluded} excluded${excludedDetail}, ${summaryCounts.eligible} eligible (${summaryCounts.exact} exact, ${summaryCounts.variant} variant), ${summaryCounts.selected} selected; `;
   }
-  const failures = Array.isArray(pages.failures) && pages.failures.length > 0 ? ` Could not read: ${pages.failures.map((entry) => `${entry.url} (${entry.reason})`).join(', ')}.` : '';
-  const stop = pages.stop ? ` Stopped (${pages.stop.state}) at ${pages.stop.url}: ${pages.stop.reason}` : '';
+  const failures = Array.isArray(pages.failures) && pages.failures.length > 0 ? ` Could not read: ${pages.failures.map((entry) => `${entry.url ?? entry.jobId ?? 'unknown job'} (${entry.reason})`).join(', ')}.` : '';
+  const stop = pages.stop
+    ? (pages.stop.url ? ` Stopped (${pages.stop.state}) at ${pages.stop.url}: ${pages.stop.reason}` : ` Stopped (${pages.stop.state}): ${pages.stop.reason}`)
+    : '';
   const reason = pages.reason ? ` Reason: ${pages.reason}` : '';
   return `- ${prefix}${counts}${failures}${stop}${reason}`;
 }
 
 function itviecPagesLine(pages) {
   const counts = `${pages.opened} of at most ${pages.limit} opened, ${pages.saved} descriptions saved, ${pages.failed} could not be read, ${pages.deferred} left for a later run.`;
-  const failures = Array.isArray(pages.failures) && pages.failures.length > 0 ? ` Could not read: ${pages.failures.map((entry) => `${entry.url} (${entry.reason})`).join(', ')}.` : '';
-  const stop = pages.stop ? ` Stopped (${pages.stop.state}) at ${pages.stop.url}: ${pages.stop.reason}` : '';
+  const failures = Array.isArray(pages.failures) && pages.failures.length > 0 ? ` Could not read: ${pages.failures.map((entry) => `${entry.url ?? entry.jobId ?? 'unknown job'} (${entry.reason})`).join(', ')}.` : '';
+  const stop = pages.stop
+    ? (pages.stop.url ? ` Stopped (${pages.stop.state}) at ${pages.stop.url}: ${pages.stop.reason}` : ` Stopped (${pages.stop.state}): ${pages.stop.reason}`)
+    : '';
   const reason = pages.reason ? ` Reason: ${pages.reason}` : '';
   return `- ${counts}${failures}${stop}${reason}`;
 }
@@ -622,7 +627,8 @@ function joinList(items, conjunction) {
   return `${items.slice(0, -1).join(', ')} ${conjunction} ${items.at(-1)}`;
 }
 
-export function formatRunMarkdown(summary) {
+export function formatRunMarkdown(rawSummary) {
+  const summary = sanitizeRunSummary(rawSummary);
   const lines = [`# cv-apply discovery run ${summary.id}`, '', `Started ${summary.startedAt}, finished ${summary.finishedAt}.`, outcomeSentence(summary), ''];
   if (summary.allSourcesFailed) lines.push(ALL_SOURCES_FAILED, '');
   lines.push('## Sources', '');
@@ -694,6 +700,6 @@ export function formatRunMarkdown(summary) {
   if (closed > 0) lines.push(`Marked ${closed} ${closed === 1 ? 'job' : 'jobs'} closed because no run has seen ${closed === 1 ? 'it' : 'them'} for ${CLOSE_UNSEEN_DAYS} days.`, '');
   lines.push('## New jobs', '');
   if (summary.newJobs.length === 0) lines.push('No new jobs.');
-  for (const job of summary.newJobs) lines.push(`- ${job.title} - ${job.company ?? 'unknown company'} - ${job.location ?? 'unknown location'}: ${job.url}`);
+  for (const job of summary.newJobs) lines.push(`- ${job.title} - ${job.company ?? 'unknown company'} - ${job.location ?? 'unknown location'}: ${job.url ?? 'no link'}`);
   return `${lines.join('\n')}\n`;
 }

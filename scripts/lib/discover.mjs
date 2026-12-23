@@ -31,6 +31,7 @@ import { acceptsBoardDescription, pruneDescriptions, saveBoardDescriptions } fro
 import { boardSources } from './ats.mjs';
 import { emptyItviecPagesResult, vnSources } from './vn-boards.mjs';
 import { classifyLinkedInDetailRun, collectLinkedInSightings, emptyDetailResult, emptyJobPageCounts, readLinkedInDetails, reconcileDetailOutcome } from './linkedin-detail.mjs';
+import { safeBrowserErrorDetail, safeErrorText, safeReportText, safeSearchUrl, sanitizeRunSummaryInPlace } from './safe-report.mjs';
 import { countPriorityUsedToday, orderLinkedInProfiles, readPriorities } from './priorities.mjs';
 
 export const EXIT_CODES = { completed: 0, failed: 1, stopped: 3, 'layout-unrecognised': 4, 'location-ignored': 4 };
@@ -112,7 +113,9 @@ export function createAgentBrowserCall({ bin = 'agent-browser', session, profile
   function call(name, args, { input, timeout = limits.other, quiet = false } = {}) {
     const result = spawn(bin, ['--session', session, '--json', ...launch, ...args], { encoding: 'utf8', timeout, killSignal: 'SIGKILL', input, maxBuffer: 64 * 1024 * 1024 });
     if (result.error) {
-      const reason = result.error.code === 'ETIMEDOUT' ? `timed out after ${timeout} ms` : result.error.message;
+      const reason = result.error.code === 'ETIMEDOUT'
+        ? `timed out after ${timeout} ms`
+        : (safeBrowserErrorDetail(result.error.message) || safeErrorText(result.error, 'spawn failed'));
       throw new BrowserError(`agent-browser ${name} failed: ${reason}`);
     }
     let parsed = null;
@@ -125,7 +128,8 @@ export function createAgentBrowserCall({ bin = 'agent-browser', session, profile
       if (PROFILE_IN_USE.test(`${result.stdout ?? ''}\n${result.stderr ?? ''}`)) {
         throw new BrowserError(`agent-browser ${name} failed: the browser profile folder ${profileDir} is already open in another agent-browser window, for example one an older cv-apply version left open under the session name cv-apply. Close that window (agent-browser --session cv-apply --profile "${profileDir}" close) and try again.`);
       }
-      const detail = quiet ? '' : parsed && typeof parsed.error === 'string' ? parsed.error : lastLine(result.stderr) || lastLine(result.stdout);
+      const rawDetail = quiet ? '' : parsed && typeof parsed.error === 'string' ? parsed.error : lastLine(result.stderr) || lastLine(result.stdout);
+      const detail = safeBrowserErrorDetail(rawDetail);
       const code = result.status !== 0 ? ` (exit ${result.status})` : '';
       throw new BrowserError(`agent-browser ${name} failed${code}${detail ? `: ${detail}` : ''}`);
     }
@@ -279,7 +283,7 @@ export function newSearch(target) {
 }
 
 export function recordPage({ search, location, profileId, profile = null, parsed, page, found, finalUrl = null, blocklist = [], now = null, timeZone = 'UTC' }) {
-  search.finalUrl = finalUrl;
+  search.finalUrl = finalUrl ? safeSearchUrl(finalUrl, { source: 'linkedin' }) : null;
   if (page !== null && !locationHonoured(location, { locationFilter: page.locationFilter, cards: parsed.cards })) {
     search.locationShown = page.locationFilter;
     search.recognised = false;
@@ -564,6 +568,7 @@ async function readAll({
 }
 
 export function writeRunSummary(home, summary) {
+  sanitizeRunSummaryInPlace(summary);
   const dir = join(home, 'runs');
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const base = runBaseOf(summary.startedAt);
@@ -587,6 +592,7 @@ export function writeRunSummary(home, summary) {
 }
 
 export function rewriteRunSummary(home, summary) {
+  sanitizeRunSummaryInPlace(summary);
   if (typeof summary.id !== 'string' || !RUN_ID.test(summary.id)) throw new Error('The run summary has no valid id.');
   const dir = join(home, 'runs');
   const write = (name, text) => {
@@ -603,7 +609,8 @@ const OUTCOME_COUNTS = { new: 'new', 'seen-again': 'seenAgain', repost: 'reposts
 const SOURCE_COUNTS = ['found', 'new', 'seenAgain', 'reposts', 'blocked', 'closed'];
 
 function messageOf(err) {
-  return err instanceof Error ? err.message : String(err);
+  if (err instanceof UserError) return safeReportText(err.message, { maxLength: 1000 }) || 'an unexpected error occurred';
+  return safeErrorText(err, 'an unexpected error occurred');
 }
 
 function runOutcome(summary) {
