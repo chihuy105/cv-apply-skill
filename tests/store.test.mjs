@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { DIRS, FILES, UserError, browserSessions, defaultDocument, initHome, readDocument, resolveHome, siteBrowserProfile, updateDocument, writeDocument } from '../scripts/lib/store.mjs';
+import { DIRS, FILES, UserError, browserSessions, defaultDocument, discardItviecProfile, initHome, readDocument, readOptionalDocument, resolveHome, siteBrowserProfile, updateDocument, withLock, writeDocument } from '../scripts/lib/store.mjs';
 
 function makeTmp(t) {
   const dir = mkdtempSync(join(tmpdir(), 'cv-apply-'));
@@ -104,7 +104,7 @@ test('updateDocument recovers from a stale lock', (t) => {
   const home = join(tmp, 'home');
   initHome(home);
   const lock = join(home, '.lock');
-  mkdirSync(lock);
+  mkdirSync(lock, { mode: 0o700 });
   const past = new Date(Date.now() - 60000);
   utimesSync(lock, past, past);
   const result = updateDocument(home, 'config', (doc) => {
@@ -310,4 +310,285 @@ test('siteBrowserProfile isolates site directories, enforces 0700 privacy, avoid
     assert.throws(() => siteBrowserProfile(backslashHome, 'itviec', backslashConfig), UserError);
     assert.equal(existsSync(join(backslashHome, 'itviec-profile')), false);
   }
+});
+
+test('initHome refuses unsafe existing home, subdirectories, and files without modifying them', (t) => {
+  if (process.platform === 'win32') return;
+  const tmp = makeTmp(t);
+  const wrongUid = (typeof process.getuid === 'function' ? process.getuid() : 1000) + 1;
+
+  const permHome = join(tmp, 'perm-home');
+  mkdirSync(permHome, { mode: 0o755 });
+  chmodSync(permHome, 0o755);
+  assert.throws(() => initHome(permHome), UserError);
+  assert.equal(statSync(permHome).mode & 0o777, 0o755);
+  assert.equal(existsSync(join(permHome, 'config.json')), false);
+
+  const realTarget = join(tmp, 'real-target');
+  mkdirSync(realTarget, { mode: 0o700 });
+  const symHome = join(tmp, 'sym-home');
+  symlinkSync(realTarget, symHome);
+  assert.throws(() => initHome(symHome), UserError);
+  assert.throws(() => initHome(`${symHome}/`), UserError);
+  assert.equal(lstatSync(symHome).isSymbolicLink(), true);
+  assert.equal(existsSync(join(realTarget, 'config.json')), false);
+
+  const danglingHome = join(tmp, 'dangling-home');
+  symlinkSync(join(tmp, 'missing-target'), danglingHome);
+  assert.throws(() => initHome(danglingHome), UserError);
+  assert.equal(lstatSync(danglingHome).isSymbolicLink(), true);
+
+  const fileAsHome = join(tmp, 'file-home');
+  writeFileSync(fileAsHome, 'not-a-dir', { mode: 0o600 });
+  assert.throws(() => initHome(fileAsHome), UserError);
+
+  const uidHome = join(tmp, 'uid-home');
+  initHome(uidHome);
+  assert.throws(() => initHome(uidHome, { expectedUid: wrongUid }), UserError);
+
+  const permDirHome = join(tmp, 'perm-dir-home');
+  mkdirSync(permDirHome, { mode: 0o700 });
+  mkdirSync(join(permDirHome, 'runs'), { mode: 0o755 });
+  chmodSync(join(permDirHome, 'runs'), 0o755);
+  assert.throws(() => initHome(permDirHome), UserError);
+  assert.equal(statSync(join(permDirHome, 'runs')).mode & 0o777, 0o755);
+
+  const symDirHome = join(tmp, 'sym-dir-home');
+  mkdirSync(symDirHome, { mode: 0o700 });
+  symlinkSync(realTarget, join(symDirHome, 'browser-profile'));
+  assert.throws(() => initHome(symDirHome), UserError);
+
+  const fileSubdirHome = join(tmp, 'file-subdir-home');
+  mkdirSync(fileSubdirHome, { mode: 0o700 });
+  writeFileSync(join(fileSubdirHome, 'runs'), 'not-a-dir', { mode: 0o600 });
+  assert.throws(() => initHome(fileSubdirHome), UserError);
+
+  const permFileHome = join(tmp, 'perm-file-home');
+  mkdirSync(permFileHome, { mode: 0o700 });
+  for (const dir of DIRS) mkdirSync(join(permFileHome, dir), { mode: 0o700 });
+  writeFileSync(join(permFileHome, 'config.json'), JSON.stringify(defaultDocument('config')), { mode: 0o644 });
+  chmodSync(join(permFileHome, 'config.json'), 0o644);
+  assert.throws(() => initHome(permFileHome), UserError);
+  assert.equal(statSync(join(permFileHome, 'config.json')).mode & 0o777, 0o644);
+
+  const symFileHome = join(tmp, 'sym-file-home');
+  mkdirSync(symFileHome, { mode: 0o700 });
+  for (const dir of DIRS) mkdirSync(join(symFileHome, dir), { mode: 0o700 });
+  const secretFile = join(tmp, 'secret.json');
+  writeFileSync(secretFile, JSON.stringify(defaultDocument('config')), { mode: 0o600 });
+  symlinkSync(secretFile, join(symFileHome, 'config.json'));
+  assert.throws(() => initHome(symFileHome), UserError);
+
+  const danglingFileHome = join(tmp, 'dangling-file-home');
+  mkdirSync(danglingFileHome, { mode: 0o700 });
+  for (const dir of DIRS) mkdirSync(join(danglingFileHome, dir), { mode: 0o700 });
+  symlinkSync(join(tmp, 'missing-config.json'), join(danglingFileHome, 'config.json'));
+  assert.throws(() => initHome(danglingFileHome), UserError);
+
+  const dirAsFileHome = join(tmp, 'dir-as-file-home');
+  mkdirSync(dirAsFileHome, { mode: 0o700 });
+  for (const dir of DIRS) mkdirSync(join(dirAsFileHome, dir), { mode: 0o700 });
+  mkdirSync(join(dirAsFileHome, 'jobs.json'), { mode: 0o700 });
+  assert.throws(() => initHome(dirAsFileHome), UserError);
+});
+
+test('readDocument, readOptionalDocument, writeDocument, and withLock enforce safety checks', (t) => {
+  if (process.platform === 'win32') return;
+  const tmp = makeTmp(t);
+  const wrongUid = (typeof process.getuid === 'function' ? process.getuid() : 1000) + 1;
+
+  const home = join(tmp, 'home');
+  initHome(home);
+  const configPath = join(home, 'config.json');
+
+  assert.throws(() => readDocument(home, 'config', { expectedUid: wrongUid }), UserError);
+  assert.throws(() => readOptionalDocument(home, 'config', { expectedUid: wrongUid }), UserError);
+  assert.throws(() => writeDocument(home, 'config', defaultDocument('config'), { expectedUid: wrongUid }), UserError);
+
+  chmodSync(configPath, 0o644);
+  assert.throws(() => readDocument(home, 'config'), UserError);
+  assert.throws(() => readOptionalDocument(home, 'config'), UserError);
+  assert.throws(() => writeDocument(home, 'config', defaultDocument('config')), UserError);
+  chmodSync(configPath, 0o600);
+
+  const outsideTarget = join(tmp, 'outside.json');
+  writeFileSync(outsideTarget, JSON.stringify(defaultDocument('profiles')), { mode: 0o600 });
+  rmSync(join(home, 'profiles.json'));
+  symlinkSync(outsideTarget, join(home, 'profiles.json'));
+  assert.throws(() => readDocument(home, 'profiles'), UserError);
+  assert.throws(() => readOptionalDocument(home, 'profiles'), UserError);
+  assert.throws(() => writeDocument(home, 'profiles', defaultDocument('profiles')), UserError);
+  assert.equal(lstatSync(join(home, 'profiles.json')).isSymbolicLink(), true);
+
+  rmSync(join(home, 'jobs.json'));
+  symlinkSync(join(tmp, 'missing-jobs.json'), join(home, 'jobs.json'));
+  assert.throws(() => readDocument(home, 'jobs'), UserError);
+  assert.throws(() => readOptionalDocument(home, 'jobs'), UserError);
+
+  const badHome = join(tmp, 'bad-home');
+  mkdirSync(badHome, { mode: 0o755 });
+  chmodSync(badHome, 0o755);
+  assert.throws(() => readOptionalDocument(badHome, 'config'), UserError);
+  assert.throws(() => writeDocument(badHome, 'config', defaultDocument('config')), UserError);
+
+  const missingHome = join(tmp, 'never-created');
+  assert.deepEqual(readOptionalDocument(missingHome, 'config'), defaultDocument('config'));
+
+  let lockModeInside = null;
+  withLock(home, () => {
+    lockModeInside = statSync(join(home, '.lock')).mode & 0o777;
+  });
+  assert.equal(lockModeInside, 0o700);
+
+  const lock = join(home, '.lock');
+  mkdirSync(lock, { mode: 0o755 });
+  chmodSync(lock, 0o755);
+  assert.throws(
+    () => updateDocument(home, 'config', (doc) => {
+      doc.companyBlocklist.push('ShouldNotRun');
+    }),
+    UserError,
+  );
+  assert.equal(existsSync(lock), true);
+  assert.deepEqual(readDocument(home, 'config').companyBlocklist, []);
+  rmSync(lock, { recursive: true, force: true });
+
+  const lockTarget = join(tmp, 'lock-target');
+  mkdirSync(lockTarget, { mode: 0o700 });
+  symlinkSync(lockTarget, lock);
+  assert.throws(() => withLock(home, () => {}), UserError);
+  assert.equal(lstatSync(lock).isSymbolicLink(), true);
+  assert.equal(existsSync(lockTarget), true);
+  unlinkSync(lock);
+
+  mkdirSync(lock, { mode: 0o700 });
+  assert.throws(() => withLock(home, () => {}, { expectedUid: wrongUid }), UserError);
+  assert.equal(existsSync(lock), true);
+  rmSync(lock, { recursive: true, force: true });
+});
+
+test('siteBrowserProfile checks home, LinkedIn profile safety, ownership, and form-profile overlap', (t) => {
+  if (process.platform === 'win32') return;
+  const tmp = makeTmp(t);
+  const wrongUid = (typeof process.getuid === 'function' ? process.getuid() : 1000) + 1;
+
+  const home = join(tmp, 'home');
+  initHome(home);
+  assert.throws(() => siteBrowserProfile(home, 'linkedin', null, { expectedUid: wrongUid }), UserError);
+  assert.throws(() => siteBrowserProfile(home, 'itviec', null, { create: false, expectedUid: wrongUid }), UserError);
+
+  const permHome = join(tmp, 'perm-home');
+  initHome(permHome);
+  chmodSync(permHome, 0o755);
+  assert.throws(() => siteBrowserProfile(permHome, 'linkedin'), UserError);
+  assert.throws(() => siteBrowserProfile(permHome, 'itviec'), UserError);
+
+  for (const badLinkedin of ['../outside', '/abs/path']) {
+    const cfg = { ...defaultDocument('config'), browser: { profileDir: badLinkedin, signedInAt: null, agentBrowserVersion: null } };
+    assert.throws(() => siteBrowserProfile(home, 'linkedin', cfg), UserError);
+    assert.throws(() => siteBrowserProfile(home, 'itviec', cfg, { create: false }), UserError);
+  }
+  for (const formAlias of ['form-profile', 'form-upload']) {
+    const cfg = { ...defaultDocument('config'), browser: { profileDir: formAlias, signedInAt: null, agentBrowserVersion: null } };
+    assert.throws(() => siteBrowserProfile(home, 'linkedin', cfg), UserError);
+  }
+
+  chmodSync(join(home, 'browser-profile'), 0o755);
+  assert.throws(() => siteBrowserProfile(home, 'linkedin'), UserError);
+  chmodSync(join(home, 'browser-profile'), 0o700);
+
+  const symLiHome = join(tmp, 'sym-li-home');
+  initHome(symLiHome);
+  rmSync(join(symLiHome, 'browser-profile'), { recursive: true, force: true });
+  const outsideDir = join(tmp, 'outside-dir');
+  mkdirSync(outsideDir, { mode: 0o700 });
+  symlinkSync(outsideDir, join(symLiHome, 'browser-profile'));
+  assert.throws(() => siteBrowserProfile(symLiHome, 'linkedin'), UserError);
+
+  const overlapHome = join(tmp, 'overlap-home');
+  initHome(overlapHome);
+  symlinkSync(join(overlapHome, 'itviec-profile'), join(overlapHome, 'form-profile'));
+  assert.throws(() => siteBrowserProfile(overlapHome, 'itviec', null, { create: false }), UserError);
+  assert.throws(() => siteBrowserProfile(overlapHome, 'topdev', null, { create: false }), UserError);
+});
+
+test('discardItviecProfile deletes only itviec-profile after verifying storage and refuses unsafe targets', (t) => {
+  if (process.platform === 'win32') return;
+  const tmp = makeTmp(t);
+  const wrongUid = (typeof process.getuid === 'function' ? process.getuid() : 1000) + 1;
+  const home = join(tmp, 'home');
+  initHome(home);
+  writeFileSync(join(home, 'browser-profile', 'Cookies'), 'linkedin-cookies', { mode: 0o600 });
+  const topdev = siteBrowserProfile(home, 'topdev');
+  writeFileSync(join(topdev.profileDir, 'state'), 'topdev-state', { mode: 0o600 });
+
+  let closedCalls = [];
+  const absent = discardItviecProfile(home, {
+    closeBrowser: (arg) => closedCalls.push(arg),
+  });
+  assert.deepEqual(absent, {
+    site: 'itviec',
+    session: browserSessions(home).itviec,
+    profileDir: join(home, 'itviec-profile'),
+    existed: false,
+    discarded: false,
+  });
+  assert.deepEqual(closedCalls, []);
+
+  const itviec = siteBrowserProfile(home, 'itviec');
+  writeFileSync(join(itviec.profileDir, 'session'), 'itviec-data', { mode: 0o600 });
+  const removed = discardItviecProfile(home, {
+    closeBrowser: (arg) => closedCalls.push(arg),
+  });
+  assert.deepEqual(removed, {
+    site: 'itviec',
+    session: browserSessions(home).itviec,
+    profileDir: join(home, 'itviec-profile'),
+    existed: true,
+    discarded: true,
+  });
+  assert.deepEqual(closedCalls, [{ session: browserSessions(home).itviec, profileDir: join(home, 'itviec-profile') }]);
+  assert.equal(existsSync(itviec.profileDir), false);
+  assert.equal(existsSync(join(home, 'browser-profile', 'Cookies')), true);
+  assert.equal(existsSync(join(topdev.profileDir, 'state')), true);
+  assert.equal(existsSync(join(home, 'config.json')), true);
+
+  closedCalls = [];
+  mkdirSync(itviec.profileDir, { mode: 0o755 });
+  chmodSync(itviec.profileDir, 0o755);
+  assert.throws(() => discardItviecProfile(home, { closeBrowser: (arg) => closedCalls.push(arg) }), UserError);
+  assert.deepEqual(closedCalls, []);
+  assert.equal(existsSync(itviec.profileDir), true);
+  rmSync(itviec.profileDir, { recursive: true, force: true });
+
+  mkdirSync(itviec.profileDir, { mode: 0o700 });
+  assert.throws(() => discardItviecProfile(home, { expectedUid: wrongUid, closeBrowser: (arg) => closedCalls.push(arg) }), UserError);
+  assert.deepEqual(closedCalls, []);
+  assert.equal(existsSync(itviec.profileDir), true);
+  rmSync(itviec.profileDir, { recursive: true, force: true });
+
+  writeFileSync(itviec.profileDir, 'not-a-dir', { mode: 0o600 });
+  assert.throws(() => discardItviecProfile(home, { closeBrowser: (arg) => closedCalls.push(arg) }), UserError);
+  assert.deepEqual(closedCalls, []);
+  assert.equal(existsSync(itviec.profileDir), true);
+  rmSync(itviec.profileDir, { force: true });
+
+  symlinkSync(join(home, 'browser-profile'), itviec.profileDir);
+  assert.throws(() => discardItviecProfile(home, { closeBrowser: (arg) => closedCalls.push(arg) }), UserError);
+  assert.deepEqual(closedCalls, []);
+  assert.equal(lstatSync(itviec.profileDir).isSymbolicLink(), true);
+  assert.equal(existsSync(join(home, 'browser-profile', 'Cookies')), true);
+  unlinkSync(itviec.profileDir);
+
+  symlinkSync(join(home, 'missing-target'), itviec.profileDir);
+  assert.throws(() => discardItviecProfile(home, { closeBrowser: (arg) => closedCalls.push(arg) }), UserError);
+  assert.deepEqual(closedCalls, []);
+  assert.equal(lstatSync(itviec.profileDir).isSymbolicLink(), true);
+  unlinkSync(itviec.profileDir);
+
+  mkdirSync(itviec.profileDir, { mode: 0o700 });
+  const aliasCfg = { ...defaultDocument('config'), browser: { profileDir: 'itviec-profile', signedInAt: null, agentBrowserVersion: null } };
+  assert.throws(() => discardItviecProfile(home, { config: aliasCfg, closeBrowser: (arg) => closedCalls.push(arg) }), UserError);
+  assert.deepEqual(closedCalls, []);
+  assert.equal(existsSync(itviec.profileDir), true);
 });

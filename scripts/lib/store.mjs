@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 export const SCHEMA_VERSION = 1;
 
@@ -47,6 +47,163 @@ const BOARD_PROFILE_DIRS = {
   itviec: 'itviec-profile',
   topdev: 'topdev-profile',
 };
+
+export const FORM_STORAGE_DIRS = ['form-profile', 'form-upload'];
+
+function resolveExpectedUid(options) {
+  if (process.platform === 'win32') return null;
+  if (options && options.expectedUid !== undefined) return options.expectedUid;
+  return typeof process.getuid === 'function' ? process.getuid() : null;
+}
+
+function formatMode(mode) {
+  return mode > 0o777 ? mode.toString(8).padStart(4, '0') : mode.toString(8).padStart(3, '0');
+}
+
+function pathWithinParent(realPath, parentRealPath) {
+  const parentNorm = parentRealPath.length > 1 && parentRealPath.endsWith(sep) ? parentRealPath.slice(0, -1) : parentRealPath;
+  const prefix = parentNorm === sep ? sep : `${parentNorm}${sep}`;
+  return realPath !== parentNorm && realPath.startsWith(prefix);
+}
+
+export function assertSafeDirectory(dirPath, { label = 'directory', parentRealPath = null, expectedUid } = {}) {
+  if (typeof dirPath !== 'string' || !dirPath.trim()) {
+    throw new UserError(`${label} path is required.`);
+  }
+  const normalized = resolve(dirPath);
+  let st;
+  try {
+    st = lstatSync(normalized, { bigint: true });
+  } catch (err) {
+    throw Object.assign(new UserError(`Could not inspect ${label} ${normalized}: ${err.message}`), { cause: err });
+  }
+  if (st.isSymbolicLink()) {
+    throw new UserError(`Refusing symlinked ${label}: ${normalized}`);
+  }
+  if (!st.isDirectory()) {
+    throw new UserError(`${label} is not a directory: ${normalized}`);
+  }
+  if (process.platform !== 'win32') {
+    const wantUid = resolveExpectedUid({ expectedUid });
+    if (wantUid !== null && Number(st.uid) !== wantUid) {
+      throw new UserError(`Unsafe ownership (uid ${Number(st.uid)}, expected ${wantUid}) on ${label} ${normalized}.`);
+    }
+    const mode = Number(st.mode) & 0o7777;
+    if (mode !== 0o700) {
+      throw new UserError(`Unsafe permissions (${formatMode(mode)}) on ${label} ${normalized}; expected 0700.`);
+    }
+  }
+  let realPath;
+  try {
+    realPath = realpathSync.native(normalized);
+  } catch (err) {
+    throw Object.assign(new UserError(`Could not resolve ${label} ${normalized}: ${err.message}`), { cause: err });
+  }
+  if (parentRealPath !== null && !pathWithinParent(realPath, parentRealPath)) {
+    throw new UserError(`Refusing ${label} outside parent directory: ${normalized}`);
+  }
+  return { stat: st, realPath };
+}
+
+export function assertSafeFile(filePath, { label = 'file', parentRealPath = null, expectedUid } = {}) {
+  if (typeof filePath !== 'string' || !filePath.trim()) {
+    throw new UserError(`${label} path is required.`);
+  }
+  const normalized = resolve(filePath);
+  let st;
+  try {
+    st = lstatSync(normalized, { bigint: true });
+  } catch (err) {
+    throw Object.assign(new UserError(`Could not inspect ${label} ${normalized}: ${err.message}`), { cause: err });
+  }
+  if (st.isSymbolicLink()) {
+    throw new UserError(`Refusing symlinked ${label}: ${normalized}`);
+  }
+  if (!st.isFile()) {
+    throw new UserError(`${label} is not a regular file: ${normalized}`);
+  }
+  if (process.platform !== 'win32') {
+    const wantUid = resolveExpectedUid({ expectedUid });
+    if (wantUid !== null && Number(st.uid) !== wantUid) {
+      throw new UserError(`Unsafe ownership (uid ${Number(st.uid)}, expected ${wantUid}) on ${label} ${normalized}.`);
+    }
+    const mode = Number(st.mode) & 0o7777;
+    if (mode !== 0o600) {
+      throw new UserError(`Unsafe permissions (${formatMode(mode)}) on ${label} ${normalized}; expected 0600.`);
+    }
+  }
+  let realPath;
+  try {
+    realPath = realpathSync.native(normalized);
+  } catch (err) {
+    throw Object.assign(new UserError(`Could not resolve ${label} ${normalized}: ${err.message}`), { cause: err });
+  }
+  if (parentRealPath !== null && !pathWithinParent(realPath, parentRealPath)) {
+    throw new UserError(`Refusing ${label} outside parent directory: ${normalized}`);
+  }
+  return { stat: st, realPath };
+}
+
+export function assertSafeHome(home, options = {}) {
+  if (typeof home !== 'string' || !home.trim()) {
+    throw new UserError('cv-apply home directory is required.');
+  }
+  return assertSafeDirectory(home, {
+    label: 'cv-apply home directory',
+    expectedUid: options.expectedUid,
+  });
+}
+
+export function assertSafeSubpath(home, relativePath, { label = 'storage entry', expectedType = 'dir', allowMissing = false, expectedUid } = {}) {
+  const { realPath: homeReal } = assertSafeHome(home, { expectedUid });
+  if (typeof relativePath !== 'string' || !relativePath.trim() || relativePath.includes('\0')) {
+    throw new UserError(`${label} path is invalid.`);
+  }
+  if (isAbsolute(relativePath)) {
+    throw new UserError(`${label} must be relative to cv-apply home: ${relativePath}`);
+  }
+  const homeResolved = resolve(home);
+  const targetResolved = resolve(homeResolved, relativePath);
+  const rel = relative(homeResolved, targetResolved);
+  if (!rel || rel === '.' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw new UserError(`${label} escapes or aliases cv-apply home: ${relativePath}`);
+  }
+  const segments = rel.split(sep).filter(Boolean);
+  let current = homeResolved;
+  for (let i = 0; i < segments.length; i += 1) {
+    current = join(current, segments[i]);
+    try {
+      lstatSync(current, { bigint: true });
+    } catch (err) {
+      if (err.code === 'ENOENT') {
+        if (!allowMissing) {
+          throw new UserError(`${label} is missing: ${targetResolved}`);
+        }
+        return { exists: false, homeReal, targetPath: targetResolved, realPath: null, stat: null };
+      }
+      throw new UserError(`Could not inspect ${label} ${current}: ${err.message}`);
+    }
+    if (i < segments.length - 1) {
+      assertSafeDirectory(current, {
+        label: `${label} parent directory`,
+        parentRealPath: homeReal,
+        expectedUid,
+      });
+    } else {
+      const checked = expectedType === 'file'
+        ? assertSafeFile(current, { label, parentRealPath: homeReal, expectedUid })
+        : assertSafeDirectory(current, { label, parentRealPath: homeReal, expectedUid });
+      return {
+        exists: true,
+        homeReal,
+        targetPath: targetResolved,
+        realPath: checked.realPath,
+        stat: checked.stat,
+      };
+    }
+  }
+  throw new UserError(`${label} path is invalid: ${relativePath}`);
+}
 
 function resolveProfilePath(targetPath) {
   const absolute = resolve(targetPath);
@@ -141,21 +298,6 @@ function collectAncestorInodes(existingPath) {
   return inodes;
 }
 
-function assertPrivateBoardDir(dirPath, site, stat) {
-  if (stat.isSymbolicLink()) {
-    throw new UserError(`Refusing symlinked ${site} browser profile directory: ${dirPath}`);
-  }
-  if (!stat.isDirectory()) {
-    throw new UserError(`${site} browser profile path is not a directory: ${dirPath}`);
-  }
-  if (process.platform !== 'win32') {
-    const mode = Number(stat.mode) & 0o777;
-    if ((mode & 0o077) !== 0 || (mode & 0o700) !== 0o700) {
-      throw new UserError(`Unsafe permissions (${mode.toString(8).padStart(3, '0')}) on ${site} browser profile directory ${dirPath}; expected 0700.`);
-    }
-  }
-}
-
 function describeProfilePath(targetPath) {
   const info = resolveProfilePath(targetPath);
   return {
@@ -182,19 +324,30 @@ export function browserSessions(home) {
   };
 }
 
-export function siteBrowserProfile(home, site, config = null, { create = true } = {}) {
+export function siteBrowserProfile(home, site, config = null, { create = true, expectedUid } = {}) {
   if (site !== 'linkedin' && !Object.hasOwn(BOARD_PROFILE_DIRS, site)) {
     throw new UserError(`Unknown browser site: ${String(site)}`);
   }
   if (typeof home !== 'string' || !home.trim()) {
     throw new UserError('cv-apply home directory is required.');
   }
-  const homeInfo = resolveProfilePath(home);
-  if (homeInfo.lstat && !homeInfo.stat.isDirectory()) {
-    throw new UserError(`cv-apply home path ${home} is not a directory.`);
+  const homeResolved = resolve(home);
+  let homeExists = false;
+  let homeReal = null;
+  try {
+    lstatSync(homeResolved, { bigint: true });
+    homeExists = true;
+  } catch (err) {
+    if (err.code !== 'ENOENT') {
+      throw new UserError(`Could not inspect cv-apply home directory ${homeResolved}: ${err.message}`);
+    }
   }
+  if (homeExists) {
+    homeReal = assertSafeHome(home, { expectedUid }).realPath;
+  }
+  const homeInfo = resolveProfilePath(home);
 
-  const resolvedConfig = config ?? readOptionalDocument(home, 'config');
+  const resolvedConfig = config ?? readOptionalDocument(home, 'config', { expectedUid });
   const rawProfileDir = resolvedConfig?.browser?.profileDir;
   if (site === 'linkedin') {
     if (typeof rawProfileDir !== 'string' || !rawProfileDir.trim()) {
@@ -205,22 +358,44 @@ export function siteBrowserProfile(home, site, config = null, { create = true } 
   }
 
   const configuredLinkedinDir = typeof rawProfileDir === 'string' && rawProfileDir.trim() ? rawProfileDir : 'browser-profile';
-  const configuredLinkedinPath = join(home, configuredLinkedinDir);
+  if (configuredLinkedinDir.includes('\0') || isAbsolute(configuredLinkedinDir)) {
+    throw new UserError(`LinkedIn browser profileDir (${configuredLinkedinDir}) must be a relative path inside cv-apply home.`);
+  }
+  const configuredLinkedinPath = resolve(homeResolved, configuredLinkedinDir);
+  const linkedinRel = relative(homeResolved, configuredLinkedinPath);
+  if (!linkedinRel || linkedinRel === '.' || linkedinRel === '..' || linkedinRel.startsWith(`..${sep}`) || isAbsolute(linkedinRel)) {
+    throw new UserError(`LinkedIn browser profileDir (${configuredLinkedinDir}) cannot escape or alias cv-apply home.`);
+  }
+
   const defaultLinkedinPath = join(home, 'browser-profile');
   const itviecPath = join(home, BOARD_PROFILE_DIRS.itviec);
   const topdevPath = join(home, BOARD_PROFILE_DIRS.topdev);
+  const formProfilePath = join(home, FORM_STORAGE_DIRS[0]);
+  const formUploadPath = join(home, FORM_STORAGE_DIRS[1]);
 
   const configuredLinkedinInfo = describeProfilePath(configuredLinkedinPath);
   const itviecInfo = describeProfilePath(itviecPath);
   const topdevInfo = describeProfilePath(topdevPath);
+  const formProfileInfo = describeProfilePath(formProfilePath);
+  const formUploadInfo = describeProfilePath(formUploadPath);
   const caseInsensitive = isCaseInsensitiveFs(homeInfo.canonical);
 
   if (site === 'linkedin') {
     if (
       profilePathsOverlap(configuredLinkedinInfo, itviecInfo, caseInsensitive)
       || profilePathsOverlap(configuredLinkedinInfo, topdevInfo, caseInsensitive)
+      || profilePathsOverlap(configuredLinkedinInfo, formProfileInfo, caseInsensitive)
+      || profilePathsOverlap(configuredLinkedinInfo, formUploadInfo, caseInsensitive)
     ) {
-      throw new UserError(`LinkedIn browser profileDir (${configuredLinkedinPath}) cannot overlap ITviec or TopDev profile directories.`);
+      throw new UserError(`LinkedIn browser profileDir (${configuredLinkedinPath}) cannot overlap ITviec, TopDev, or form storage directories.`);
+    }
+    if (homeExists) {
+      assertSafeSubpath(home, configuredLinkedinDir, {
+        label: 'LinkedIn browser profile directory',
+        expectedType: 'dir',
+        allowMissing: true,
+        expectedUid,
+      });
     }
     return {
       session: browserSessions(home).linkedin,
@@ -228,7 +403,7 @@ export function siteBrowserProfile(home, site, config = null, { create = true } 
     };
   }
 
-  const defaultLinkedinInfo = defaultLinkedinPath === configuredLinkedinPath
+  const defaultLinkedinInfo = resolve(defaultLinkedinPath) === configuredLinkedinPath
     ? configuredLinkedinInfo
     : describeProfilePath(defaultLinkedinPath);
   const targetPath = site === 'itviec' ? itviecPath : topdevPath;
@@ -236,7 +411,11 @@ export function siteBrowserProfile(home, site, config = null, { create = true } 
   const siblingInfo = site === 'itviec' ? topdevInfo : itviecInfo;
 
   if (targetInfo.lstat) {
-    assertPrivateBoardDir(targetPath, site, targetInfo.lstat);
+    assertSafeDirectory(targetPath, {
+      label: `${site} browser profile directory`,
+      parentRealPath: homeReal,
+      expectedUid,
+    });
   }
 
   if (
@@ -248,17 +427,150 @@ export function siteBrowserProfile(home, site, config = null, { create = true } 
   if (profilePathsOverlap(targetInfo, siblingInfo, caseInsensitive)) {
     throw new UserError(`${site} browser profile directory ${targetPath} overlaps the sibling board profile.`);
   }
+  if (
+    profilePathsOverlap(targetInfo, formProfileInfo, caseInsensitive)
+    || profilePathsOverlap(targetInfo, formUploadInfo, caseInsensitive)
+  ) {
+    throw new UserError(`${site} browser profile directory ${targetPath} overlaps form storage.`);
+  }
 
   if (create && !targetInfo.lstat) {
-    if (!homeInfo.lstat) mkdirSync(home, { recursive: true, mode: 0o700 });
+    if (!homeExists) {
+      mkdirSync(homeResolved, { recursive: true, mode: 0o700 });
+      chmodSync(homeResolved, 0o700);
+      homeReal = assertSafeHome(home, { expectedUid }).realPath;
+    }
     mkdirSync(targetPath, { mode: 0o700 });
-    assertPrivateBoardDir(targetPath, site, lstatSync(targetPath));
+    chmodSync(targetPath, 0o700);
+    assertSafeDirectory(targetPath, {
+      label: `${site} browser profile directory`,
+      parentRealPath: homeReal,
+      expectedUid,
+    });
   }
 
   return {
     session: browserSessions(home)[site],
     profileDir: targetPath,
   };
+}
+
+export function assertSafeFormStorage(home, { config = null, expectedUid } = {}) {
+  const { realPath: homeReal } = assertSafeHome(home, { expectedUid });
+  const resolvedConfig = config ?? readOptionalDocument(home, 'config', { expectedUid });
+  const rawProfileDir = resolvedConfig?.browser?.profileDir;
+  if (rawProfileDir !== undefined && rawProfileDir !== null && typeof rawProfileDir !== 'string') {
+    throw new UserError('config.browser.profileDir must be a string.');
+  }
+
+  const profileCheck = assertSafeSubpath(home, FORM_STORAGE_DIRS[0], {
+    label: 'form browser profile directory',
+    expectedType: 'dir',
+    allowMissing: true,
+    expectedUid,
+  });
+  const uploadCheck = assertSafeSubpath(home, FORM_STORAGE_DIRS[1], {
+    label: 'form upload staging directory',
+    expectedType: 'dir',
+    allowMissing: true,
+    expectedUid,
+  });
+
+  const configuredLinkedinDir = typeof rawProfileDir === 'string' && rawProfileDir.trim() ? rawProfileDir : 'browser-profile';
+  const configuredLinkedinPath = configuredLinkedinDir.includes('\0')
+    ? join(home, 'browser-profile')
+    : resolve(resolve(home), configuredLinkedinDir);
+  const defaultLinkedinPath = join(home, 'browser-profile');
+  const itviecPath = join(home, BOARD_PROFILE_DIRS.itviec);
+  const topdevPath = join(home, BOARD_PROFILE_DIRS.topdev);
+  const formProfilePath = join(home, FORM_STORAGE_DIRS[0]);
+  const formUploadPath = join(home, FORM_STORAGE_DIRS[1]);
+
+  const formProfileInfo = describeProfilePath(formProfilePath);
+  const formUploadInfo = describeProfilePath(formUploadPath);
+  const configuredLinkedinInfo = describeProfilePath(configuredLinkedinPath);
+  const defaultLinkedinInfo = resolve(defaultLinkedinPath) === configuredLinkedinPath
+    ? configuredLinkedinInfo
+    : describeProfilePath(defaultLinkedinPath);
+  const itviecInfo = describeProfilePath(itviecPath);
+  const topdevInfo = describeProfilePath(topdevPath);
+  const caseInsensitive = isCaseInsensitiveFs(homeReal);
+
+  if (profilePathsOverlap(formProfileInfo, formUploadInfo, caseInsensitive)) {
+    throw new UserError('Form browser profile and upload staging directories cannot overlap.');
+  }
+  for (const [label, formInfo] of [['form-profile', formProfileInfo], ['form-upload', formUploadInfo]]) {
+    if (
+      profilePathsOverlap(formInfo, configuredLinkedinInfo, caseInsensitive)
+      || profilePathsOverlap(formInfo, defaultLinkedinInfo, caseInsensitive)
+      || profilePathsOverlap(formInfo, itviecInfo, caseInsensitive)
+      || profilePathsOverlap(formInfo, topdevInfo, caseInsensitive)
+    ) {
+      throw new UserError(`Form storage directory (${label}) cannot overlap LinkedIn, ITviec, or TopDev browser profiles.`);
+    }
+  }
+
+  return {
+    homeReal,
+    profileDir: formProfilePath,
+    uploadDir: formUploadPath,
+    profileExists: profileCheck.exists,
+    uploadExists: uploadCheck.exists,
+  };
+}
+
+export function discardItviecProfile(home, { config = null, closeBrowser = null, expectedUid } = {}) {
+  const { realPath: homeReal } = assertSafeHome(home, { expectedUid });
+  const { session, profileDir } = siteBrowserProfile(home, 'itviec', config, { create: false, expectedUid });
+  const expectedTargetReal = join(homeReal, BOARD_PROFILE_DIRS.itviec);
+  const resolvedProfile = resolve(profileDir);
+
+  let existed = false;
+  try {
+    lstatSync(resolvedProfile, { bigint: true });
+    existed = true;
+  } catch (err) {
+    if (err.code === 'ENOENT') {
+      return { site: 'itviec', session, profileDir, existed: false, discarded: false };
+    }
+    throw new UserError(`Could not inspect itviec browser profile directory ${resolvedProfile}: ${err.message}`);
+  }
+
+  const { realPath: targetReal } = assertSafeDirectory(profileDir, {
+    label: 'itviec browser profile directory',
+    parentRealPath: homeReal,
+    expectedUid,
+  });
+  if (targetReal !== expectedTargetReal) {
+    throw new UserError(`Refusing aliased ITviec browser profile directory: ${profileDir}`);
+  }
+
+  if (typeof closeBrowser === 'function') {
+    closeBrowser({ session, profileDir });
+  }
+
+  let stillExists = false;
+  try {
+    lstatSync(targetReal, { bigint: true });
+    stillExists = true;
+  } catch (err) {
+    if (err.code !== 'ENOENT') {
+      throw new UserError(`Could not re-verify itviec browser profile directory ${targetReal}: ${err.message}`);
+    }
+  }
+  if (stillExists) {
+    const { realPath: recheckedReal } = assertSafeDirectory(targetReal, {
+      label: 'itviec browser profile directory',
+      parentRealPath: homeReal,
+      expectedUid,
+    });
+    if (recheckedReal !== expectedTargetReal) {
+      throw new UserError(`Refusing aliased ITviec browser profile directory: ${profileDir}`);
+    }
+    rmSync(targetReal, { recursive: true, force: true });
+  }
+
+  return { site: 'itviec', session, profileDir, existed, discarded: true };
 }
 
 export function defaultDocument(kind) {
@@ -294,38 +606,87 @@ function serialize(doc) {
   return `${JSON.stringify(doc, null, 2)}\n`;
 }
 
-export function initHome(home) {
+export function initHome(home, options = {}) {
+  if (typeof home !== 'string' || !home.trim()) {
+    throw new UserError('cv-apply home directory is required.');
+  }
+  const resolvedHome = resolve(home);
   const created = [];
-  if (!existsSync(home)) {
-    mkdirSync(home, { recursive: true, mode: 0o700 });
+  try {
+    lstatSync(resolvedHome, { bigint: true });
+  } catch (err) {
+    if (err.code !== 'ENOENT') {
+      throw err;
+    }
+    mkdirSync(resolvedHome, { recursive: true, mode: 0o700 });
+    chmodSync(resolvedHome, 0o700);
     created.push('./');
   }
-  chmodSync(home, 0o700);
+  const { realPath: homeReal } = assertSafeHome(home, options);
   for (const dir of DIRS) {
-    const path = join(home, dir);
-    if (!existsSync(path)) {
-      mkdirSync(path, { mode: 0o700 });
+    const dirPath = join(home, dir);
+    const resolvedDir = resolve(dirPath);
+    try {
+      lstatSync(resolvedDir, { bigint: true });
+    } catch (err) {
+      if (err.code !== 'ENOENT') {
+        throw new UserError(`Could not inspect ${dir} directory ${resolvedDir}: ${err.message}`);
+      }
+      mkdirSync(dirPath, { mode: 0o700 });
+      chmodSync(dirPath, 0o700);
       created.push(`${dir}/`);
     }
+    assertSafeDirectory(dirPath, {
+      label: `${dir} directory`,
+      parentRealPath: homeReal,
+      expectedUid: options.expectedUid,
+    });
   }
   for (const [kind, name] of Object.entries(FILES)) {
+    const filePath = join(home, name);
     try {
-      writeFileSync(join(home, name), serialize(defaultDocument(kind)), { flag: 'wx', mode: 0o600 });
+      writeFileSync(filePath, serialize(defaultDocument(kind)), { flag: 'wx', mode: 0o600 });
       created.push(name);
     } catch (err) {
       if (err.code !== 'EEXIST') throw err;
     }
+    assertSafeFile(filePath, {
+      label: name,
+      parentRealPath: homeReal,
+      expectedUid: options.expectedUid,
+    });
   }
   return created;
 }
 
-export function readDocument(home, kind) {
+export function readDocument(home, kind, options = {}) {
   const name = FILES[kind];
   const path = join(home, name);
-  if (!existsSync(path)) throw new UserError(`${name} is missing in ${home}; run init first.`);
+  try {
+    lstatSync(resolve(home), { bigint: true });
+  } catch (err) {
+    if (err.code === 'ENOENT') {
+      throw new UserError(`${name} is missing in ${home}; run init first.`);
+    }
+    throw new UserError(`Could not inspect cv-apply home directory ${resolve(home)}: ${err.message}`);
+  }
+  const { realPath: homeReal } = assertSafeHome(home, options);
+  try {
+    lstatSync(resolve(path), { bigint: true });
+  } catch (err) {
+    if (err.code === 'ENOENT') {
+      throw new UserError(`${name} is missing in ${home}; run init first.`);
+    }
+    throw new UserError(`Could not inspect ${name} in ${home}: ${err.message}`);
+  }
+  const { realPath } = assertSafeFile(path, {
+    label: name,
+    parentRealPath: homeReal,
+    expectedUid: options.expectedUid,
+  });
   let doc;
   try {
-    doc = JSON.parse(readFileSync(path, 'utf8'));
+    doc = JSON.parse(readFileSync(realPath, 'utf8'));
   } catch {
     throw new UserError(`${name} in ${home} is not valid JSON; fix or restore it by hand. cv-apply never resets user data.`);
   }
@@ -338,34 +699,99 @@ export function readDocument(home, kind) {
   return doc;
 }
 
-export function writeDocument(home, kind, doc) {
-  const path = join(home, FILES[kind]);
-  const tmp = `${path}.tmp-${process.pid}`;
-  writeFileSync(tmp, serialize(doc), { mode: 0o600 });
-  renameSync(tmp, path);
+export function writeDocument(home, kind, doc, options = {}) {
+  const name = FILES[kind];
+  const { realPath: homeReal } = assertSafeHome(home, options);
+  const targetPath = join(homeReal, name);
+  let targetExists = false;
+  try {
+    lstatSync(targetPath, { bigint: true });
+    targetExists = true;
+  } catch (err) {
+    if (err.code !== 'ENOENT') {
+      throw new UserError(`Could not inspect ${name} in ${home}: ${err.message}`);
+    }
+  }
+  if (targetExists) {
+    assertSafeFile(targetPath, {
+      label: name,
+      parentRealPath: homeReal,
+      expectedUid: options.expectedUid,
+    });
+  }
+  const tmp = join(homeReal, `${name}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`);
+  try {
+    writeFileSync(tmp, serialize(doc), { flag: 'wx', mode: 0o600 });
+    assertSafeFile(tmp, {
+      label: `${name} temporary file`,
+      parentRealPath: homeReal,
+      expectedUid: options.expectedUid,
+    });
+    renameSync(tmp, targetPath);
+    assertSafeFile(targetPath, {
+      label: name,
+      parentRealPath: homeReal,
+      expectedUid: options.expectedUid,
+    });
+  } catch (err) {
+    try {
+      rmSync(tmp, { force: true });
+    } catch {}
+    throw err;
+  }
 }
 
 function sleepSync(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-export function withLock(home, fn) {
-  if (!existsSync(home)) throw new UserError(`${home} does not exist; run init first.`);
-  const lock = join(home, '.lock');
+export function withLock(home, fn, options = {}) {
+  try {
+    lstatSync(resolve(home), { bigint: true });
+  } catch (err) {
+    if (err.code === 'ENOENT') {
+      throw new UserError(`${home} does not exist; run init first.`);
+    }
+    throw new UserError(`Could not inspect cv-apply home directory ${resolve(home)}: ${err.message}`);
+  }
+  const { realPath: homeReal } = assertSafeHome(home, options);
+  const lock = join(homeReal, '.lock');
   const start = Date.now();
   for (;;) {
     try {
-      mkdirSync(lock);
+      mkdirSync(lock, { mode: 0o700 });
+      chmodSync(lock, 0o700);
+      assertSafeDirectory(lock, {
+        label: 'store lock directory',
+        parentRealPath: homeReal,
+        expectedUid: options.expectedUid,
+      });
       break;
     } catch (err) {
       if (err.code !== 'EEXIST') throw err;
-      let age;
+      let stat;
       try {
-        age = Date.now() - statSync(lock).mtimeMs;
-      } catch {
-        continue;
+        stat = assertSafeDirectory(lock, {
+          label: 'store lock directory',
+          parentRealPath: homeReal,
+          expectedUid: options.expectedUid,
+        }).stat;
+      } catch (verifyErr) {
+        if (verifyErr?.cause?.code === 'ENOENT') continue;
+        throw verifyErr;
       }
+      const age = Date.now() - Number(stat.mtimeMs);
       if (age > LOCK_STALE_MS) {
+        try {
+          assertSafeDirectory(lock, {
+            label: 'store lock directory',
+            parentRealPath: homeReal,
+            expectedUid: options.expectedUid,
+          });
+        } catch (verifyErr) {
+          if (verifyErr?.cause?.code === 'ENOENT') continue;
+          throw verifyErr;
+        }
         rmSync(lock, { recursive: true, force: true });
         continue;
       }
@@ -378,17 +804,26 @@ export function withLock(home, fn) {
   try {
     return fn();
   } finally {
-    rmSync(lock, { recursive: true, force: true });
+    try {
+      assertSafeDirectory(lock, {
+        label: 'store lock directory',
+        parentRealPath: homeReal,
+        expectedUid: options.expectedUid,
+      });
+      rmSync(lock, { recursive: true, force: true });
+    } catch (verifyErr) {
+      if (verifyErr?.cause?.code !== 'ENOENT') throw verifyErr;
+    }
   }
 }
 
-export function updateDocument(home, kind, mutate) {
+export function updateDocument(home, kind, mutate, options = {}) {
   return withLock(home, () => {
-    const doc = readDocument(home, kind);
+    const doc = readDocument(home, kind, options);
     const result = mutate(doc);
-    writeDocument(home, kind, doc);
+    writeDocument(home, kind, doc, options);
     return result;
-  });
+  }, options);
 }
 
 export const APPLY_LOCK_DIR = '.apply-lock';
@@ -396,9 +831,23 @@ export const APPLY_LOCK_MS = 2 * 60 * 60 * 1000;
 export const DISCOVER_LOCK_DIR = '.discover-lock';
 export const DISCOVER_LOCK_FRESH_MS = 60000;
 
-export function readOptionalDocument(home, kind) {
-  if (!existsSync(join(home, FILES[kind]))) return defaultDocument(kind);
-  return readDocument(home, kind);
+export function readOptionalDocument(home, kind, options = {}) {
+  const path = join(home, FILES[kind]);
+  try {
+    lstatSync(resolve(path), { bigint: true });
+  } catch (err) {
+    if (err.code === 'ENOENT') {
+      try {
+        lstatSync(resolve(home), { bigint: true });
+      } catch (homeErr) {
+        if (homeErr.code === 'ENOENT') return defaultDocument(kind);
+        throw new UserError(`Could not inspect cv-apply home directory ${resolve(home)}: ${homeErr.message}`);
+      }
+      assertSafeHome(home, options);
+      return defaultDocument(kind);
+    }
+  }
+  return readDocument(home, kind, options);
 }
 
 export function processAlive(pid) {

@@ -3,7 +3,7 @@
 Local cv-apply data (settings, search profiles, discovered jobs, pasted descriptions, run summaries, CV PDFs, the dedicated browser profile and the local applications mirror) lives on the user's machine in one folder, by default `~/.cv-apply`; the `CV_APPLY_HOME` environment variable moves it.
 Jobs the user marks applied sync to their CVBuilderKit account (`https://cvbuilderkit.com/applications`) through the CVBuilderKit connector, and tailored CV copies created through `create_cv_variant` live in the user's CVBuilderKit account; discovered/unapplied jobs and saved or pasted job descriptions stay local on the user's machine by default, and sync to the user's confirmed CVBuilderKit account only if the user opted in once to the CVBuilderKit job inbox (`inbox upload on --accept-upload`). Diversity (EEO), background-check, and legal-consent answers, plus local PDF CVs added with `cv local add`, never leave this computer (except that a local PDF CV is uploaded to the employer's job form when the user applies).
 It sits outside the skill folder, so updating or reinstalling the skill keeps the data.
-The folder is created with mode 0700 and every file with mode 0600, because it holds LinkedIn session cookies and personal job data.
+The folder is created with mode 0700 and every file with mode 0600, because it holds LinkedIn session cookies and personal job data. Before reusing existing storage or opening a browser, cv-apply verifies ownership, real paths (refusing symlinks and aliases), and private modes (0700 for directories, 0600 for files).
 Only the CLI writes the JSON files: it takes the `.lock` folder for each change and replaces a file atomically.
 
 ## Layout
@@ -61,7 +61,7 @@ A change that breaks a format raises the version and ships a migration.
 - `browser`: the LinkedIn profile folder relative to the data folder, and when the LinkedIn session last passed the guard twice.
   The agent-browser session names are not stored: cv-apply derives them from the data folder's path (`cv-apply-<id>` for LinkedIn, `cv-apply-itviec-<id>` for ITviec, `cv-apply-topdev-<id>` for TopDev, and `cv-apply-form-<id>` for application forms), so each data folder has its own isolated windows.
   `status` reports only the LinkedIn identity under `browser.profileDir` and `browser.session`.
-  The ITviec (`itviec-profile`) and TopDev (`topdev-profile`) profiles are created on demand with private permissions and are never seeded by copying another profile.
+  The ITviec (`itviec-profile`) and TopDev (`topdev-profile`) profiles are created on demand with private permissions and are never seeded by copying another profile; `source discard-profile itviec` safely discards only `itviec-profile` after verifying storage safety.
   A `session` left in a file written by an older version is ignored.
 - `linkedinDetail`: `{ "perRun": <n> }`, written by `detail set`: how many new LinkedIn jobs' own pages one discovery run may open to save their descriptions (`discover` on the agent-browser path, `discover detail plan` on the Claude in Chrome path), 0 to 10; missing means 10, and a hand-edited number outside 0 to 10 is read as the nearer of the two. A run opens no more than the jobs cv-apply can still apply to today under `autoSubmit.dailyCap` plus 3, so none while the cap is 0 or used up.
 - `apply.sources`: job sites applying is on for, such as `{ "greenhouse": { "enabledAt": "<time>" } }`, set by `apply on` and removed by `apply off`; keys are `greenhouse`, `lever`, `ashby` and `linkedin`, a missing key means off, and every site is off by default.
