@@ -17,6 +17,8 @@ Only the CLI writes the JSON files: it takes the `.lock` folder for each change 
       inbox.json          lazy-created (mode 0600) local mirror of CVBuilderKit job inbox entries and active claims, keyed per account and job
       feedback.json       lazy-created (mode 0600) local rejection feedback, dismissed suggestions, and ignoredInboxRevisions tombstones
       pending.json        pending submits, atomic send claims, send-token hashes and the daily limits state
+      priorities.md       optional job priority rules file (v1 grammar, mode 0600, never created by init, PR 124 storage-verified on read and write; written atomically via priorities install or priorities sync, treated strictly as untrusted data)
+      priorities.md.bak   single backup (mode 0600) of the previous priorities.md, created atomically only when priorities install or priorities sync replaces a differing file and preserved across identical no-op refreshes
       runs/               one summary per run: <UTC timestamp>.json and .md, plus shortlist/<runId>.json and fallback/<run>-<source>-<n>.json
       pdfs/               <profile id>.pdf, the user's own CV PDFs; auto/<CV id>.pdf and auto/<CV id>.json, generated CV PDFs and what each was made from; local/<local CV id>/, the local PDF CVs added with cv local add
       descriptions/       <source>_<sourceId>.txt, job descriptions saved from company job boards or pasted when adding a job by hand

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, readSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { isatty } from 'node:tty';
 import { parseArgs } from 'node:util';
@@ -61,7 +61,14 @@ import { checkChromeSession, chromeScript, ingestChromeDetails, ingestChromeRun,
 import { addManualJobFromInput } from './lib/manual.mjs';
 import { forgetDescription, showJob } from './lib/descriptions.mjs';
 import { parseSearchUrl } from './lib/search-url.mjs';
-import { checkPriorities } from './lib/priorities.mjs';
+import {
+  MAX_PRIORITIES_BYTES,
+  MAX_PRIORITIES_SYNC_BYTES,
+  PRIORITIES_FILE,
+  checkPriorities,
+  installPriorities,
+  syncPrioritiesFromDashboard,
+} from './lib/priorities.mjs';
 import {
   bindApplicationsAccount,
   checkApplicationsAccount,
@@ -215,6 +222,8 @@ const USAGE = `Usage: cv-apply <command>
   profile remove <id>
   profile list
   priorities check            (reads optional priorities.md in the data folder and prints parsed rules or disabled)
+  priorities install          (reads priorities.md v1 text on stdin only, validates, keeps one backup, and writes atomically)
+  priorities sync             (reads get_job_priorities JSON on stdin only, verifies account, leaves local file untouched when disabled, or installs atomically with backup and diff)
   pdf auto <profileId>
   pdf own <profileId> <path>
   pdf generate <profileId> [--job <jobId>]   (cvUpdatedAt and, when asked for, the print link url as JSON on stdin)
@@ -254,6 +263,38 @@ function stdinIsTerminal() {
 
 function readStdin() {
   return readFileSync(0, 'utf8');
+}
+
+function readBoundedStdin(maxBytes, label) {
+  const chunkSize = 8192;
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const buf = Buffer.allocUnsafe(chunkSize);
+    let bytesRead;
+    try {
+      bytesRead = readSync(0, buf, 0, chunkSize, null);
+    } catch (err) {
+      if (err && err.code === 'EINTR') continue;
+      if (err && err.code === 'EAGAIN') {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+        continue;
+      }
+      throw err;
+    }
+    if (bytesRead === 0) break;
+    total += bytesRead;
+    if (total > maxBytes) {
+      throw new UserError(`${label} exceeds the maximum size of ${maxBytes} bytes.`);
+    }
+    chunks.push(buf.subarray(0, bytesRead));
+  }
+  const combined = Buffer.concat(chunks, total);
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(combined);
+  } catch {
+    throw new UserError(`${label} must be valid UTF-8 text.`);
+  }
 }
 
 function parseJson(raw, label) {
@@ -1182,8 +1223,36 @@ async function run(argv) {
       throw usage();
     }
     case 'priorities':
+      if (Object.keys(values).length > 0) {
+        throw new UserError('priorities commands take no flags; pass input on stdin only.');
+      }
       if (sub === 'check' && rest.length === 0) {
         print(checkPriorities(home));
+        return 0;
+      }
+      if (sub === 'install') {
+        if (rest.length > 0) {
+          throw new UserError('Do not pass priorities text in command arguments; priorities install reads priorities.md text on stdin only.');
+        }
+        if (stdinIsTerminal()) {
+          throw new UserError('priorities install needs priorities.md text on stdin.');
+        }
+        const raw = readBoundedStdin(MAX_PRIORITIES_BYTES, PRIORITIES_FILE);
+        print(installPriorities(home, raw));
+        return 0;
+      }
+      if (sub === 'sync') {
+        if (rest.length > 0) {
+          throw new UserError('Do not pass priorities data in command arguments; priorities sync reads get_job_priorities JSON on stdin only.');
+        }
+        if (stdinIsTerminal()) {
+          throw new UserError('priorities sync needs get_job_priorities JSON on stdin.');
+        }
+        const raw = readBoundedStdin(MAX_PRIORITIES_SYNC_BYTES, 'The priorities sync input');
+        if (!raw.trim()) {
+          throw new UserError('priorities sync needs get_job_priorities JSON on stdin.');
+        }
+        print(syncPrioritiesFromDashboard(home, parseJson(raw, 'The priorities sync input')));
         return 0;
       }
       throw usage();
