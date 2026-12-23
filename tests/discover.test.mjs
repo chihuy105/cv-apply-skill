@@ -562,7 +562,7 @@ test('runDiscovery closes unseen jobs for a complete source even when another so
   const { summary, exitCode } = await runDiscovery({ home, summary: runnerSummary(), sources: [okLinkedIn(), { source: 'greenhouse', read: async () => { throw new Error('board down'); } }], blocklist: [], clock: () => new Date(FIXED_TIME) });
   assert.equal(exitCode, 1);
   assert.equal(summary.outcome, 'failed');
-  assert.equal(summary.error, 'board down');
+  assert.equal(summary.error, 'an unexpected error occurred');
   assert.deepEqual(summary.sources.map((entry) => entry.status), ['ok', 'error']);
   assert.equal(summary.sources[0].closed, 1);
   assert.equal(summary.sources[1].closed, 0);
@@ -1525,7 +1525,8 @@ test('runDiscovery leaves run outcome and closes untouched when describe exhaust
   const thrown = await runWith(async () => { throw new Error('describe exploded'); });
   assert.equal(thrown.exitCode, baseline.exitCode);
   assert.equal(thrown.summary.outcome, baseline.summary.outcome);
-  assert.match(thrown.summary.descriptions.reason, /describe exploded/);
+  assert.match(thrown.summary.descriptions.reason, /an unexpected error occurred/);
+  assert.doesNotMatch(thrown.summary.descriptions.reason, /describe exploded/);
 });
 
 test('runDiscovery prunes closed descriptions older than 60 days', async (t) => {

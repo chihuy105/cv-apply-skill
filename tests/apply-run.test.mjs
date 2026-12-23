@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { bindApplicationsAccount, switchApplicationsAccount, syncApplication } from '../scripts/lib/applications.mjs';
-import { FILL_TRACE_FILE, abortApply, beginSubmit, issueToken, listPending, prepareApply, releaseHold, submissionDir } from '../scripts/lib/apply.mjs';
-import { closeApplyWindow, closeFormWindow, fillApply, questionsApply, resultApply, reviewApply, sendApply } from '../scripts/lib/apply-run.mjs';
+import { FILL_TRACE_FILE, REVIEW_CONTENT_FILE, SEND_APPROVAL_FILE, abortApply, beginSubmit, issueToken, listPending, prepareApply, readSendApproval, releaseHold, submissionDir } from '../scripts/lib/apply.mjs';
+import { closeApplyWindow, closeFormWindow, fillApply, questionsApply, readReviewContent, resultApply, reviewApply, sendApply } from '../scripts/lib/apply-run.mjs';
 import { BrowserError } from '../scripts/lib/discover.mjs';
 import { buildCvDecisionRecord } from '../scripts/lib/cv-match.mjs';
 import { FORM_PROFILE_DIR, FORM_UPLOAD_DIR } from '../scripts/lib/form-browser.mjs';
@@ -626,14 +626,27 @@ test('fillApply fills a Greenhouse form to review with one send token and no sub
   const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(result.outcome, 'review');
   assert.equal(result.step, 'fill');
+  assert.equal(result.redacted, true);
+  assert.equal('sendToken' in result, false);
+  assert.equal('applicant' in result, false);
   assert.match(result.screenSha256, /^[0-9a-f]{64}$/);
-  assert.match(result.sendToken, /^[0-9a-f]{64}$/);
+  assert.equal(result.approvalExpiresAt, '2026-12-01T10:15:00.000Z');
   assert.equal(result.sendTokenExpiresAt, '2026-12-01T10:15:00.000Z');
+  assert.equal(result.reviewFile, 'submissions/greenhouse_4012345/review.json');
+  assert.equal(result.approvalFile, 'submissions/greenhouse_4012345/send-approval.json');
   assert.equal(result.window, 'open');
   assert.match(result.note, /Nothing has been sent/);
-  assert.equal(result.fields.find((r) => r.fieldKey === 'first_name').onScreen, 'Jane');
-  assert.equal(result.fields.find((r) => r.fieldKey === 'question_1005').onScreen, 'Canada');
-  assert.deepEqual(result.fields.find((r) => r.fieldKey === 'question_1011').onScreen, ['I certify']);
+  assert.ok(result.fields.length > 0);
+  assert.ok(result.fields.every((r) => r.redacted === true && !('value' in r) && !('onScreen' in r)));
+  assert.equal(result.fieldSummary.total, result.fields.length);
+
+  const review = readReviewContent(home, jobId, { now: NOW });
+  assert.equal('sendToken' in review, false);
+  assert.equal(review.applicant.email, 'jane@example.com');
+  assert.equal(review.fields.find((r) => r.fieldKey === 'first_name').onScreen, 'Jane');
+  assert.equal(review.fields.find((r) => r.fieldKey === 'question_1005').onScreen, 'Canada');
+  assert.deepEqual(review.fields.find((r) => r.fieldKey === 'question_1011').onScreen, ['I certify']);
+  assert.match(readSendApproval(home, jobId).token, /^[0-9a-f]{64}$/);
 
   const ops = harness.log.map((e) => e.op);
   assert.equal(ops[0], 'resetProfile');
@@ -668,7 +681,7 @@ test('fillApply picks the Greenhouse location from the place suggestions and rea
 
   const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(result.outcome, 'review', JSON.stringify(result));
-  assert.equal(result.fields.find((r) => r.fieldKey === 'location').onScreen, 'Remote, Canada');
+  assert.equal(readReviewContent(home, jobId, { now: NOW }).fields.find((r) => r.fieldKey === 'location').onScreen, 'Remote, Canada');
   const openAt = harness.log.findIndex((e) => e.op === 'click' && e.selector === '[id="candidate-location"]');
   const typeAt = harness.log.findIndex((e) => e.op === 'fill' && e.selector === '[id="candidate-location"]');
   const pickAt = harness.log.findIndex((e) => e.op === 'click' && e.selector === '[id="react-select-candidate-location-option-0"]');
@@ -692,8 +705,9 @@ test('fillApply checks Greenhouse checkbox-list options by their own ids and lab
 
   const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(result.outcome, 'review', JSON.stringify(result));
-  assert.deepEqual(result.fields.find((r) => r.fieldKey === 'question_1008').onScreen, ['English', 'French']);
-  assert.deepEqual(result.fields.find((r) => r.fieldKey === 'question_1011').onScreen, ['I certify']);
+  const review = readReviewContent(home, jobId, { now: NOW });
+  assert.deepEqual(review.fields.find((r) => r.fieldKey === 'question_1008').onScreen, ['English', 'French']);
+  assert.deepEqual(review.fields.find((r) => r.fieldKey === 'question_1011').onScreen, ['I certify']);
   const toggled = harness.log.filter((e) => e.op === 'check' || e.op === 'uncheck').map((e) => `${e.op} ${e.selector}`).sort();
   assert.deepEqual(toggled, ['check [id="question_1008_4001"]', 'check [id="question_1008_4003"]', 'check [id="question_1011_5001"]', 'uncheck [id="question_1008_4002"]']);
 });
@@ -924,8 +938,9 @@ test('fillApply handles Lever CV parse wait, settle re-check and clearing prefil
 
   const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(result.outcome, 'review');
-  assert.equal(result.fields.find((r) => r.fieldKey === 'email').onScreen, 'jane@example.com');
-  assert.equal(result.fields.find((r) => r.fieldKey === 'org').onScreen, '');
+  const review = readReviewContent(home, jobId, { now: NOW });
+  assert.equal(review.fields.find((r) => r.fieldKey === 'email').onScreen, 'jane@example.com');
+  assert.equal(review.fields.find((r) => r.fieldKey === 'org').onScreen, '');
   assert.equal(harness.log.filter((e) => e.op === 'fill' && e.selector === '[name="email"]').length, 2);
 });
 
@@ -949,7 +964,7 @@ test('fillApply selects a long Lever dropdown answer saved by search and reads i
 
   const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(result.outcome, 'review');
-  assert.equal(result.fields.find((r) => r.fieldKey === heard.fieldKey).onScreen, 'Stanford University');
+  assert.equal(readReviewContent(home, jobId, { now: NOW }).fields.find((r) => r.fieldKey === heard.fieldKey).onScreen, 'Stanford University');
   assert.ok(harness.log.some((e) => e.op === 'select' && e.selector === `[name="${heard.fieldKey}"]` && e.label === 'Stanford University'));
 });
 
@@ -971,7 +986,7 @@ test('fillApply leaves an optional unanswered Lever dropdown empty and reaches r
 
   const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(result.outcome, 'review');
-  assert.equal(result.fields.find((r) => r.fieldKey === heard.fieldKey).onScreen, '');
+  assert.equal(readReviewContent(home, jobId, { now: NOW }).fields.find((r) => r.fieldKey === heard.fieldKey).onScreen, '');
   assert.equal(harness.log.some((e) => e.op === 'select' && e.selector === `[name="${heard.fieldKey}"]`), false);
 });
 
@@ -988,7 +1003,7 @@ test('fillApply picks the Lever country place for a remote applicant location an
 
   const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(result.outcome, 'review', JSON.stringify(result));
-  assert.equal(result.fields.find((r) => r.fieldKey === 'location').onScreen, 'Canada');
+  assert.equal(readReviewContent(home, jobId, { now: NOW }).fields.find((r) => r.fieldKey === 'location').onScreen, 'Canada');
   assert.ok(harness.log.some((e) => e.op === 'search' && e.selector === '[name="location"]' && e.text === 'Canada'));
   assert.ok(harness.log.some((e) => e.op === 'click' && e.selector === '[id="location-1"]'));
   assert.equal(harness.log.some((e) => e.op === 'fill' && e.selector === '[name="location"]'), false);
@@ -1043,7 +1058,7 @@ test('fillApply finds the Lever place in the applicant country through the city 
 
   const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(result.outcome, 'review', JSON.stringify(result));
-  assert.equal(result.fields.find((r) => r.fieldKey === 'location').onScreen, 'London, Greater London, England, GBR');
+  assert.equal(readReviewContent(home, jobId, { now: NOW }).fields.find((r) => r.fieldKey === 'location').onScreen, 'London, Greater London, England, GBR');
   assert.ok(harness.log.some((e) => e.op === 'click' && e.selector === '[id="location-1"]'));
 });
 
@@ -1094,7 +1109,7 @@ test('fillApply picks the Lever location again when the CV parse already put ano
 
   const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(result.outcome, 'review', JSON.stringify(result));
-  assert.equal(result.fields.find((r) => r.fieldKey === 'location').onScreen, 'Canada');
+  assert.equal(readReviewContent(home, jobId, { now: NOW }).fields.find((r) => r.fieldKey === 'location').onScreen, 'Canada');
   assert.ok(harness.log.some((e) => e.op === 'search' && e.selector === '[name="location"]'));
 });
 
@@ -1153,7 +1168,7 @@ test('fillApply saves revealed unplanned question so user can answer, prepare an
   const harness2 = createFakeBrowserHarness(home, secondPlan, loadForm(home, jobId));
   const second = fillApply(home, jobId, { browserFactory: harness2.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(second.outcome, 'review');
-  assert.equal(second.fields.find((r) => r.fieldKey === 'question_999').onScreen, 'Citizen');
+  assert.equal(readReviewContent(home, jobId, { now: NOW }).fields.find((r) => r.fieldKey === 'question_999').onScreen, 'Citizen');
 });
 
 test('revealed optional absent field passes while plain missing required field stops', (t) => {
@@ -1371,7 +1386,7 @@ test('combobox waits for filtered menu option to appear before picking', (t) => 
 
   const res = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(res.outcome, 'review');
-  assert.equal(res.fields.find((r) => r.fieldKey === 'question_1005').onScreen, 'Canada');
+  assert.equal(readReviewContent(home, jobId, { now: NOW }).fields.find((r) => r.fieldKey === 'question_1005').onScreen, 'Canada');
   const fillIdx = harness.log.findIndex((e) => e.op === 'fill' && e.selector === '[id="question_1005"]');
   const clickIdx = harness.log.findIndex((e, i) => i > fillIdx && e.op === 'click' && e.selector.includes('react-select-question_1005-option-'));
   assert.ok(fillIdx >= 0 && clickIdx > fillIdx);
@@ -2559,10 +2574,16 @@ test('fillApply fills an Ashby form, uploads the CV last and returns one send to
 
   const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(result.outcome, 'review');
-  assert.equal(typeof result.sendToken, 'string');
+  assert.equal(result.redacted, true);
+  assert.equal('sendToken' in result, false);
+  assert.equal('applicant' in result, false);
+  assert.ok(result.approvalExpiresAt);
   assert.ok(result.sendTokenExpiresAt);
+  assert.match(readSendApproval(home, jobId).token, /^[0-9a-f]{64}$/);
 
-  const row = (key) => result.fields.find((r) => r.fieldKey === key);
+  const review = readReviewContent(home, jobId, { now: NOW });
+  assert.equal('sendToken' in review, false);
+  const row = (key) => review.fields.find((r) => r.fieldKey === key);
   assert.equal(row('_systemfield_name').onScreen, 'Jane Doe');
   assert.equal(row('_systemfield_location').onScreen, 'London, Greater London, England, United Kingdom');
   assert.equal(row('q_sponsor').onScreen, 'No');
@@ -2657,7 +2678,7 @@ test('the Ashby settle re-check refills a field the page changed after the first
 
   const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(result.outcome, 'review');
-  assert.equal(result.fields.find((r) => r.fieldKey === '_systemfield_name').onScreen, 'Jane Doe');
+  assert.equal(readReviewContent(home, jobId, { now: NOW }).fields.find((r) => r.fieldKey === '_systemfield_name').onScreen, 'Jane Doe');
   assert.equal(harness.log.filter((e) => e.op === 'fill' && e.selector === '[id="_systemfield_name"]').length, 2);
 });
 
@@ -2717,7 +2738,7 @@ test('the Ashby refill after the CV upload restores a field the upload changed',
 
   const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(result.outcome, 'review');
-  assert.equal(result.fields.find((r) => r.fieldKey === '_systemfield_name').onScreen, 'Jane Doe');
+  assert.equal(readReviewContent(home, jobId, { now: NOW }).fields.find((r) => r.fieldKey === '_systemfield_name').onScreen, 'Jane Doe');
   const uploadIdx = harness.log.findIndex((e) => e.op === 'upload');
   assert.ok(harness.log.slice(uploadIdx + 1).some((e) => e.op === 'fill' && e.selector === '[id="_systemfield_name"]'));
 });
@@ -2733,7 +2754,10 @@ test('reviewApply on an open Ashby form returns a review with a new send token',
   const reviewed = reviewApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ });
   assert.equal(reviewed.outcome, 'review');
   assert.equal(reviewed.step, 'review');
-  assert.equal(typeof reviewed.sendToken, 'string');
+  assert.equal(reviewed.redacted, true);
+  assert.equal('sendToken' in reviewed, false);
+  assert.match(readSendApproval(home, jobId).token, /^[0-9a-f]{64}$/);
+  assert.equal(readReviewContent(home, jobId, { now: NOW }).step, 'review');
   assert.equal(harness.log.slice(logLenBefore).some((e) => e.op === 'checkSubmit'), true);
 });
 
@@ -3209,8 +3233,12 @@ test('LinkedIn full walk uploads CV, fills answers, unticks Follow, stops at rev
   const harness = createFakeLinkedInHarness();
   const res = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
   assert.equal(res.outcome, 'review');
-  assert.match(res.sendToken, /^[0-9a-f]{64}$/);
+  assert.equal(res.redacted, true);
+  assert.equal('sendToken' in res, false);
+  assert.equal('applicant' in res, false);
+  assert.match(readSendApproval(home, jobId).token, /^[0-9a-f]{64}$/);
   assert.match(res.screenSha256, /^[0-9a-f]{64}$/);
+  assert.ok(res.approvalExpiresAt);
   assert.ok(res.sendTokenExpiresAt);
   assert.equal(res.window, 'open');
   assert.deepEqual(res.screenshots, [
@@ -3524,7 +3552,9 @@ test('LinkedIn fill polls past loading Easy Apply shell, expires as no-form with
     const harness = createFakeLinkedInHarness({ loadingReads: 3, loadingHtml: loadingShell });
     const res = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
     assert.equal(res.outcome, 'review');
-    assert.match(res.sendToken, /^[0-9a-f]{64}$/);
+    assert.equal(res.redacted, true);
+    assert.equal('sendToken' in res, false);
+    assert.match(readSendApproval(home, jobId).token, /^[0-9a-f]{64}$/);
     const openIdx = harness.log.findIndex((e) => e.op === 'press' && e.action === 'open');
     assert.equal(harness.log.filter((e) => e.op === 'press' && e.action === 'open').length, 1);
     assert.equal(harness.log.slice(openIdx).filter((e) => e.op === 'wait' && e.ms === FAST_LIMITS.pollMs).length, 3);
@@ -3586,6 +3616,8 @@ test('reviewApply and resultApply refuse LinkedIn jobs without opening a browser
   writeFileSync(stub, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
   const cliRes = runCli(home, ['apply', 'send', jobId, '--token', 'a'.repeat(64)], { CV_APPLY_AGENT_BROWSER: stub, input: JSON.stringify(LINKEDIN_ACCOUNT) });
   assert.equal(cliRes.status, 2);
+  assert.equal(cliRes.stdout.includes('a'.repeat(64)), false);
+  assert.equal(cliRes.stderr.includes('a'.repeat(64)), false);
 });
 
 test('closeApplyWindow discards LinkedIn application only when lockHeld is true and keeps profile dir', (t) => {
@@ -3728,7 +3760,7 @@ test('a Greenhouse dropdown option that re-rendered before the click is re-read 
 
   const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(result.outcome, 'review');
-  assert.equal(result.fields.find((r) => r.fieldKey === 'question_1005').onScreen, 'Canada');
+  assert.equal(readReviewContent(home, jobId, { now: NOW }).fields.find((r) => r.fieldKey === 'question_1005').onScreen, 'Canada');
   assert.ok(harness.log.some((e) => e.op === 'click' && e.selector === '[id="react-select-question_1005-option-9"]'));
   assert.equal(harness.log.some((e) => e.op === 'submit'), false);
 });
@@ -3783,7 +3815,7 @@ test('a Greenhouse dropdown whose menu closed before the click is reopened and p
 
   const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(result.outcome, 'review');
-  assert.equal(result.fields.find((r) => r.fieldKey === 'question_1005').onScreen, 'Canada');
+  assert.equal(readReviewContent(home, jobId, { now: NOW }).fields.find((r) => r.fieldKey === 'question_1005').onScreen, 'Canada');
   const refusedIdx = harness.log.findIndex((e) => e.op === 'click' && e.selector.startsWith('[id="react-select-question_1005-option-'));
   const reopenClickIdx = harness.log.findIndex((e, i) => i > refusedIdx && e.op === 'click' && e.selector === '[id="question_1005"]');
   const reopenFillIdx = harness.log.findIndex((e, i) => i > reopenClickIdx && e.op === 'fill' && e.selector === '[id="question_1005"]');
@@ -3810,7 +3842,7 @@ test('a Greenhouse location suggestion whose menu closed before the click is reo
 
   const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(result.outcome, 'review');
-  assert.equal(result.fields.find((r) => r.fieldKey === 'location').onScreen, 'Remote, Canada');
+  assert.equal(readReviewContent(home, jobId, { now: NOW }).fields.find((r) => r.fieldKey === 'location').onScreen, 'Remote, Canada');
   const refusedIdx = harness.log.findIndex((e) => e.op === 'click' && e.selector === '[id="react-select-candidate-location-option-0"]');
   assert.ok(refusedIdx >= 0);
   assert.ok(harness.log.slice(refusedIdx + 1).some((e) => e.op === 'click' && e.selector === '[id="candidate-location"]'));
@@ -3838,7 +3870,7 @@ test('a Lever place suggestion that vanished before the click is searched again 
 
   const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(result.outcome, 'review');
-  assert.equal(result.fields.find((r) => r.fieldKey === 'location').onScreen, 'Canada');
+  assert.equal(readReviewContent(home, jobId, { now: NOW }).fields.find((r) => r.fieldKey === 'location').onScreen, 'Canada');
   const refusedIdx = harness.log.findIndex((e) => e.op === 'click' && e.selector.startsWith('[id="location-'));
   assert.ok(refusedIdx >= 0);
   assert.ok(harness.log.slice(refusedIdx + 1).some((e) => e.op === 'search'));
@@ -3936,7 +3968,7 @@ test('an Ashby autocomplete suggestion that vanished before the click is refille
 
   const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(result.outcome, 'review');
-  assert.equal(result.fields.find((r) => r.fieldKey === '_systemfield_location').onScreen, 'London, Greater London, England, United Kingdom');
+  assert.equal(readReviewContent(home, jobId, { now: NOW }).fields.find((r) => r.fieldKey === '_systemfield_location').onScreen, 'London, Greater London, England, United Kingdom');
   const refusedIdx = harness.log.findIndex((e) => e.op === 'click' && e.selector === '[id=":r3:"]');
   assert.ok(refusedIdx >= 0);
   assert.ok(harness.log.slice(refusedIdx + 1).some((e) => e.op === 'fill' && e.selector === '[data-field-path="_systemfield_location"] input[role="combobox"]'));
@@ -4084,12 +4116,22 @@ test('fillApply and sendApply fail closed before uploads, clicks, or pending cre
   assert.equal(unboundHarness.log.some((e) => e.op === 'submit'), false);
   assert.equal(readOptionalDocument(unbound.home, 'pending').pending.length, 0);
 
-  const cliSendEmpty = spawnSync(process.execPath, [cliPath, 'apply', 'send', gh2.jobId, '--token', gh2Filled.sendToken], {
+  const cliSendEmpty = spawnSync(process.execPath, [cliPath, 'apply', 'send', gh2.jobId], {
     env: { ...process.env, CV_APPLY_HOME: gh2.home, TZ: 'UTC' },
     encoding: 'utf8',
   });
   assert.equal(cliSendEmpty.status, 2);
   assert.match(JSON.parse(cliSendEmpty.stderr).error, /account/);
+
+  const cliRejectToken = spawnSync(process.execPath, [cliPath, 'apply', 'send', gh2.jobId, '--token', 'SecretArgToken999'], {
+    env: { ...process.env, CV_APPLY_HOME: gh2.home, TZ: 'UTC' },
+    input: JSON.stringify(LIVE_ACCOUNT),
+    encoding: 'utf8',
+  });
+  assert.equal(cliRejectToken.status, 2);
+  assert.match(JSON.parse(cliRejectToken.stderr).error, /--token/);
+  assert.equal(cliRejectToken.stdout.includes('SecretArgToken999'), false);
+  assert.equal(cliRejectToken.stderr.includes('SecretArgToken999'), false);
 });
 
 test('LinkedIn disabled Next and enabled stall on mandatory CV with no questions save partial progress, require approval, and never token until fresh complete plan', (t) => {
@@ -4198,7 +4240,9 @@ test('LinkedIn disabled Next and enabled stall on mandatory CV with no questions
     const hFull = createFakeLinkedInHarness(hookArgs);
     const resFull = fillApply(home, jobId, { linkedinBrowserFactory: hFull.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
     assert.equal(resFull.outcome, 'review');
-    assert.match(resFull.sendToken, /^[0-9a-f]{64}$/);
+    assert.equal(resFull.redacted, true);
+    assert.equal('sendToken' in resFull, false);
+    assert.match(readSendApproval(home, jobId).token, /^[0-9a-f]{64}$/);
     assert.equal(hFull.log.filter((e) => e.op === 'upload').length, 1);
     assert.equal(hFull.log.some((e) => e.op === 'uncheck'), true);
     assert.equal(hFull.log.some((e) => e.op === 'submit'), false);
@@ -4290,8 +4334,10 @@ test('LinkedIn conditional follow-up on continuation and reread downgrades compl
   const hDynamicFull = createFakeLinkedInHarness(contHooks);
   const resDynamicFull = fillApply(home, jobId, { linkedinBrowserFactory: hDynamicFull.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
   assert.equal(resDynamicFull.outcome, 'review');
-  assert.match(resDynamicFull.sendToken, /^[0-9a-f]{64}$/);
-  assert.equal(resDynamicFull.fields.find((f) => f.fieldKey === 'li-999777666')?.onScreen, 'Computer Science');
+  assert.equal(resDynamicFull.redacted, true);
+  assert.equal('sendToken' in resDynamicFull, false);
+  assert.match(readSendApproval(home, jobId).token, /^[0-9a-f]{64}$/);
+  assert.equal(readReviewContent(home, jobId, { now: NOW }).fields.find((f) => f.fieldKey === 'li-999777666')?.onScreen, 'Computer Science');
   abortApply(home, jobId, { now: NOW });
 
   const autoPlan = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
@@ -4345,7 +4391,9 @@ test('LinkedIn conditional follow-up on continuation and reread downgrades compl
   const hFinal = createFakeLinkedInHarness({ states: { questions: baseQuestionsHtml } });
   const resFinal = fillApply(home, jobId, { linkedinBrowserFactory: hFinal.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
   assert.equal(resFinal.outcome, 'review');
-  assert.match(resFinal.sendToken, /^[0-9a-f]{64}$/);
+  assert.equal(resFinal.redacted, true);
+  assert.equal('sendToken' in resFinal, false);
+  assert.match(readSendApproval(home, jobId).token, /^[0-9a-f]{64}$/);
   assert.equal(hFinal.log.some((e) => e.op === 'submit'), false);
 });
 
@@ -4392,7 +4440,7 @@ test('LinkedIn post-upload reveal, same-key label change protection, and still-v
     const hFull = createFakeLinkedInHarness(postUploadHooks);
     const resFull = fillApply(home, jobId, { linkedinBrowserFactory: hFull.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
     assert.equal(resFull.outcome, 'review');
-    assert.equal(resFull.fields.find((f) => f.fieldKey === 'li-999555444')?.onScreen, 'https://alex.example.com');
+    assert.equal(readReviewContent(home, jobId, { now: NOW }).fields.find((f) => f.fieldKey === 'li-999555444')?.onScreen, 'https://alex.example.com');
   }
 
   {
@@ -4568,7 +4616,7 @@ test('fill-time number-input guards across Ashby, Greenhouse/Lever, late guard r
     const harness = createAshbyFillHarness(home, liveEntries);
     const res = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
     assert.equal(res.outcome, 'review');
-    assert.equal(res.fields.find((r) => r.fieldKey === 'q_sal')?.onScreen, '2500');
+    assert.equal(readReviewContent(home, jobId, { now: NOW }).fields.find((r) => r.fieldKey === 'q_sal')?.onScreen, '2500');
   }
 
   // 2. Greenhouse/Lever: assisted stops unplanned + upgrades to number; unattended closes window and holds in pending.json
@@ -5116,16 +5164,252 @@ test('fillApply in unattended mode fills skill-years standard answers and asks r
   const result = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
   assert.equal(result.outcome, 'review');
   assert.equal(harness.log.some((e) => e.op === 'submit' || /submit/i.test(e.selector || '')), false);
-  assert.match(result.sendToken, /^[0-9a-f]{64}$/);
+  assert.equal(result.redacted, true);
+  assert.equal('sendToken' in result, false);
+  assert.match(readSendApproval(home, jobId).token, /^[0-9a-f]{64}$/);
   assert.equal(readApplyLock(home, NOW)?.jobId, jobId);
 
-  const kotlinTextRow = result.fields.find((r) => r.fieldKey === 'question_1012');
+  const review = readReviewContent(home, jobId, { now: NOW });
+  const kotlinTextRow = review.fields.find((r) => r.fieldKey === 'question_1012');
   assert.equal(kotlinTextRow.origin, 'standard-answer');
   assert.equal(kotlinTextRow.onScreen, '4');
 
-  const kotlinChoiceRow = result.fields.find((r) => r.fieldKey === 'question_1013');
+  const kotlinChoiceRow = review.fields.find((r) => r.fieldKey === 'question_1013');
   assert.equal(kotlinChoiceRow.origin, 'standard-answer');
   assert.equal(kotlinChoiceRow.onScreen, 'Yes');
 
   assert.match(result.note, /overall years used for one skill, or skill-years used for a different skill or several skills/);
+});
+
+test('CLI apply refuses --token without echoing the secret across apply send and other commands', (t) => {
+  const { home, jobId } = setupGreenhouse(t);
+  prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const secret = 'SecretTokenValueShouldNeverEcho12345';
+
+  for (const [args, input] of [
+    [['apply', 'send', jobId, '--token', secret], JSON.stringify(LIVE_ACCOUNT)],
+    [['apply', 'send', jobId, '--token', secret], ''],
+    [['apply', 'fill', jobId, '--token', secret], ''],
+  ]) {
+    const res = runCli(home, args, input ? { input } : {});
+    assert.equal(res.status, 2);
+    assert.match(JSON.parse(res.stderr).error, /--token/);
+    assert.equal(res.stdout.includes(secret), false);
+    assert.equal(res.stderr.includes(secret), false);
+  }
+});
+
+test('CLI apply fill stdout is redacted and apply review show enforces lock, runId, expiry, and 0600 non-symlink checks', (t) => {
+  const { home, jobId, form } = setupGreenhouse(t);
+  const liveNow = new Date().toISOString();
+  const plan = prepareApply(home, jobId, { now: liveNow, timeZone: TZ, runId: 'run-show-1' });
+  const harness = createFakeBrowserHarness(home, plan, form);
+
+  const fillOut = fillApply(home, jobId, { browserFactory: harness.factory, runId: 'run-show-1', now: liveNow, timeZone: TZ, limits: FAST_LIMITS });
+  assert.equal(fillOut.outcome, 'review');
+  assert.equal(fillOut.redacted, true);
+  assert.equal('sendToken' in fillOut, false);
+  assert.equal('applicant' in fillOut, false);
+
+  const approval = readSendApproval(home, jobId, { runId: 'run-show-1' });
+  const fillText = JSON.stringify(fillOut);
+  assert.equal(fillText.includes(approval.token), false);
+  assert.equal(fillText.includes('jane@example.com'), false);
+  assert.equal(fillText.includes('+1 555 0100'), false);
+
+  const cliShow = runCli(home, ['apply', 'review', 'show', jobId, '--run-id', 'run-show-1']);
+  assert.equal(cliShow.status, 0, cliShow.stderr);
+  assert.equal(cliShow.stdout.includes(approval.token), false);
+  const shown = JSON.parse(cliShow.stdout);
+  assert.equal('sendToken' in shown, false);
+  assert.equal(shown.applicant.email, 'jane@example.com');
+  assert.equal(shown.fields.find((r) => r.fieldKey === 'first_name').onScreen, 'Jane');
+
+  // Wrong runId rejected via CLI and JS without touching approval/review
+  const cliWrongRun = runCli(home, ['apply', 'review', 'show', jobId, '--run-id', 'run-other']);
+  assert.equal(cliWrongRun.status, 2);
+  assert.equal(cliShow.status, 0);
+  const subDir = submissionDir(home, jobId);
+  const reviewPath = join(subDir, REVIEW_CONTENT_FILE);
+  assert.equal(existsSync(reviewPath), true);
+  assert.equal(statSync(reviewPath).mode & 0o777, 0o600);
+
+  // Expired token rejected by readReviewContent
+  const expiredNow = new Date(Date.parse(liveNow) + 16 * 60 * 1000).toISOString();
+  assert.throws(
+    () => readReviewContent(home, jobId, { runId: 'run-show-1', now: expiredNow }),
+    (err) => err instanceof UserError && /expired|no longer active/i.test(err.message),
+  );
+
+  // Permissive mode and symlink rejected
+  chmodSync(reviewPath, 0o644);
+  assert.throws(() => readReviewContent(home, jobId, { runId: 'run-show-1', now: liveNow }), /permissive/);
+  chmodSync(reviewPath, 0o600);
+
+  const decoy = join(home, 'review-decoy.json');
+  writeFileSync(decoy, readFileSync(reviewPath), { mode: 0o600 });
+  rmSync(reviewPath);
+  symlinkSync(decoy, reviewPath);
+  assert.equal(lstatSync(reviewPath).isSymbolicLink(), true);
+  assert.throws(() => readReviewContent(home, jobId, { runId: 'run-show-1', now: liveNow }), /regular file/);
+  rmSync(reviewPath);
+
+  // Missing lock rejected
+  abortApply(home, jobId, { now: liveNow, runId: 'run-show-1' });
+  assert.equal(runCli(home, ['apply', 'review', 'show', jobId]).status, 2);
+});
+
+test('early screen mismatch, LinkedIn between-check mismatch, and stdin screenSha256 mismatch invalidate send-approval.json', (t) => {
+  // 1. Company form screen mismatch before beginSubmit
+  {
+    const { home, jobId, form } = setupGreenhouse(t);
+    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const harness = createFakeBrowserHarness(home, plan, form);
+    fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+    const approvalPath = join(submissionDir(home, jobId), SEND_APPROVAL_FILE);
+    assert.equal(existsSync(approvalPath), true);
+
+    harness.state.controls.find((c) => c.id === 'first_name').value = 'Tampered';
+    const res = sendApply(home, jobId, { browserFactory: harness.factory, account: LIVE_ACCOUNT, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+    assert.equal(res.outcome, 'stopped');
+    assert.equal(res.kind, 'mismatch');
+    assert.equal(existsSync(approvalPath), false);
+    assert.ok(readOptionalDocument(home, 'pending').tokens[0]?.voidedAt);
+    assert.equal(harness.log.some((e) => e.op === 'submit'), false);
+  }
+
+  // 2. LinkedIn initial screen mismatch before beginSubmit
+  {
+    const { home, jobId } = answeredLinkedIn(t);
+    const harness = createFakeLinkedInHarness();
+    fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    const approvalPath = join(submissionDir(home, jobId), SEND_APPROVAL_FILE);
+    assert.equal(existsSync(approvalPath), true);
+
+    harness.state.extraReviewText = 'Tampered before probe';
+    const res = sendApply(home, jobId, {
+      linkedinBrowserFactory: harness.factory,
+      browserFactory: () => { throw new Error('unused'); },
+      account: LINKEDIN_ACCOUNT,
+      now: NOW,
+      timeZone: TZ,
+      limits: FAST_LIMITS,
+      random: () => 0,
+    });
+    assert.equal(res.outcome, 'stopped');
+    assert.equal(res.kind, 'mismatch');
+    assert.equal(existsSync(approvalPath), false);
+    assert.ok(readOptionalDocument(home, 'pending').tokens[0]?.voidedAt);
+    assert.equal(harness.log.some((e) => e.op === 'submit'), false);
+  }
+
+  // 3. LinkedIn between-check mismatch (during checkConnection)
+  {
+    const { home, jobId } = answeredLinkedIn(t);
+    const harness = createFakeLinkedInHarness({
+      checkConnection({ state }) {
+        state.extraReviewText = 'Tampered during probe';
+        return { ok: true, status: 200 };
+      },
+    });
+    fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    const approvalPath = join(submissionDir(home, jobId), SEND_APPROVAL_FILE);
+    assert.equal(existsSync(approvalPath), true);
+
+    const res = sendApply(home, jobId, {
+      linkedinBrowserFactory: harness.factory,
+      browserFactory: () => { throw new Error('unused'); },
+      account: LINKEDIN_ACCOUNT,
+      now: NOW,
+      timeZone: TZ,
+      limits: FAST_LIMITS,
+      random: () => 0,
+    });
+    assert.equal(res.outcome, 'stopped');
+    assert.equal(res.kind, 'mismatch');
+    assert.equal(existsSync(approvalPath), false);
+    assert.ok(readOptionalDocument(home, 'pending').tokens[0]?.voidedAt);
+    assert.equal(harness.log.some((e) => e.op === 'submit'), false);
+  }
+
+  // 4. Optional expectedScreenSha256 mismatch
+  {
+    const { home, jobId, form } = setupGreenhouse(t);
+    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const harness = createFakeBrowserHarness(home, plan, form);
+    fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+    const approvalPath = join(submissionDir(home, jobId), SEND_APPROVAL_FILE);
+
+    const res = sendApply(home, jobId, {
+      browserFactory: harness.factory,
+      expectedScreenSha256: 'c'.repeat(64),
+      account: LIVE_ACCOUNT,
+      now: NOW,
+      timeZone: TZ,
+      limits: FAST_LIMITS,
+    });
+    assert.equal(res.outcome, 'stopped');
+    assert.equal(res.kind, 'mismatch');
+    assert.equal(existsSync(approvalPath), false);
+    assert.ok(readOptionalDocument(home, 'pending').tokens[0]?.voidedAt);
+  }
+});
+
+test('attended LinkedIn flow via private local approval channel preserves expiry, one-time consumption, screen binding, and review show', (t) => {
+  const { home, jobId } = answeredLinkedIn(t);
+  const liveNow = new Date().toISOString();
+  const harness = createFakeLinkedInHarness();
+  const filled = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: liveNow, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+  assert.equal(filled.outcome, 'review');
+  assert.equal(filled.redacted, true);
+  assert.equal('sendToken' in filled, false);
+  assert.equal('applicant' in filled, false);
+
+  const cliShow = runCli(home, ['apply', 'review', 'show', jobId]);
+  assert.equal(cliShow.status, 0, cliShow.stderr);
+  const shown = JSON.parse(cliShow.stdout);
+  assert.equal('sendToken' in shown, false);
+  assert.equal(shown.applicant.email, LINKEDIN_EMAIL);
+  assert.equal(shown.screenSha256, filled.screenSha256);
+
+  const approvalPath = join(submissionDir(home, jobId), SEND_APPROVAL_FILE);
+  assert.equal(existsSync(approvalPath), true);
+  assert.equal(statSync(approvalPath).mode & 0o777, 0o600);
+
+  // Expiry check at +16 minutes fails and unlinks approval
+  const expiredNow = new Date(Date.parse(liveNow) + 16 * 60 * 1000).toISOString();
+  assert.throws(
+    () => sendApply(home, jobId, {
+      linkedinBrowserFactory: harness.factory,
+      browserFactory: () => { throw new Error('unused'); },
+      account: LINKEDIN_ACCOUNT,
+      now: expiredNow,
+      timeZone: TZ,
+      limits: FAST_LIMITS,
+      random: () => 0,
+    }),
+    (err) => err instanceof UserError && /expired/.test(err.message),
+  );
+  assert.equal(existsSync(approvalPath), false);
+  abortApply(home, jobId, { now: liveNow });
+
+  // Re-fill and send via private local channel without passing token
+  const harness2 = createFakeLinkedInHarness();
+  const filled2 = fillApply(home, jobId, { linkedinBrowserFactory: harness2.factory, now: liveNow, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+  assert.equal(filled2.outcome, 'review');
+  assert.equal(existsSync(approvalPath), true);
+
+  const sent = sendApply(home, jobId, {
+    linkedinBrowserFactory: harness2.factory,
+    browserFactory: () => { throw new Error('unused'); },
+    account: LINKEDIN_ACCOUNT,
+    now: liveNow,
+    timeZone: TZ,
+    limits: FAST_LIMITS,
+    random: () => 0,
+  });
+  assert.equal(sent.outcome, 'sent');
+  assert.equal(existsSync(approvalPath), false);
+  assert.equal(harness2.log.filter((e) => e.op === 'submit').length, 1);
+  assert.ok(readDocument(home, 'applications').applications.some((item) => item.jobId === jobId));
 });

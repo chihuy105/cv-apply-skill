@@ -61,6 +61,7 @@ import { checkChromeSession, chromeScript, ingestChromeDetails, ingestChromeRun,
 import { addManualJobFromInput } from './lib/manual.mjs';
 import { forgetDescription, showJob } from './lib/descriptions.mjs';
 import { parseSearchUrl } from './lib/search-url.mjs';
+import { checkPriorities } from './lib/priorities.mjs';
 import {
   bindApplicationsAccount,
   checkApplicationsAccount,
@@ -78,7 +79,7 @@ import {
 import { abortBrowserApply, startBrowserApply } from './lib/browser-apply.mjs';
 import { abortApply, completeSubmit, forgetSubmission, listPending, prepareApply, readyApply, releaseHold, removePending } from './lib/apply.mjs';
 import { prepareHandoff } from './lib/handoff.mjs';
-import { closeApplyWindow, fillApply, questionsApply, resultApply, reviewApply, sendApply } from './lib/apply-run.mjs';
+import { closeApplyWindow, fillApply, questionsApply, readReviewContent, resultApply, reviewApply, sendApply } from './lib/apply-run.mjs';
 import { createFormBrowser } from './lib/form-browser.mjs';
 import { createLinkedInBrowser } from './lib/linkedin-browser.mjs';
 import { decideCvForJob, matchCvTags } from './lib/cv-match.mjs';
@@ -87,6 +88,7 @@ import { answerQuestion, forgetQuestion, forgetStandardAnswer, listQuestions, li
 import { DEFAULT_MAX_WRITES, recordSync, syncAnswers, unbindSync } from './lib/answer-sync.mjs';
 import { generatePdf, readGeneratedPdf } from './lib/pdf.mjs';
 import { openSignInLink, parseSignInLink } from './lib/sign-in-link.mjs';
+import { safeCliError } from './lib/safe-report.mjs';
 import { addLocalCv, listLocalCvs, readLocalCv, removeLocalCv, showLocalCv } from './lib/local-cv.mjs';
 import { planCvDeletion, recordDeletedCvs } from './lib/cv-delete.mjs';
 import { checkCvForSampleContent } from './lib/sample-content.mjs';
@@ -153,9 +155,10 @@ const USAGE = `Usage: cv-apply <command>
   apply handoff <jobId> [--open] [--reveal] [--allow-same-company] [--allow-firm-limits] [--route <id|source>] [--profile <id>]  (stages a private CV PDF and prepares an Apply Pack for manual submission; optional --open opens the link in your OS browser and --reveal highlights the PDF in Finder/Explorer)
   apply ready  (read-only: every shortlisted job's blockers and open questions, and applications not on CVBuilderKit yet)
   apply browser-start <jobId> [--route chrome|devtools|other] / apply browser-abort <jobId>  (marks an application you submit in another browser, reading fresh list_cvs account on stdin for browser-start; no other application starts until it is recorded or dropped)
-  apply fill <jobId> [--approve-plan <planSha256>] [--run-id <id>]  (fills the job's Greenhouse, Lever, Ashby or LinkedIn Easy Apply form and stops for review with a send token; sends nothing; continuing a partial LinkedIn read requires --approve-plan)
+  apply fill <jobId> [--approve-plan <planSha256>] [--run-id <id>]  (fills the job's Greenhouse, Lever, Ashby or LinkedIn Easy Apply form and stops for review with a private one-time approval; sends nothing; continuing a partial LinkedIn read requires --approve-plan)
   apply review <jobId> [--run-id <id>]  (reads the open form window again; sends nothing)
-  apply send <jobId> --token <token> [--run-id <id>]  (sends the reviewed Greenhouse, Lever, Ashby or LinkedIn Easy Apply form once with the fresh list_cvs account on stdin, plus optional autoReview/inboxClaim)
+  apply review show <jobId> [--run-id <id>]  (prints the authorized review content for an active review; never prints sendToken)
+  apply send <jobId> [--run-id <id>]  # stdin JSON: {"account": ...}[, "autoReview", "inboxClaim", "sendToken", "screenSha256"] (never pass --token in argv)
   apply result <jobId>          (reads the form window again after apply send; never clicks)
   apply abort <jobId> [--run-id <id>]
   apply pending [confirm|remove <jobId>]
@@ -211,6 +214,7 @@ const USAGE = `Usage: cv-apply <command>
   profile from-url            (one LinkedIn job search URL on stdin)
   profile remove <id>
   profile list
+  priorities check            (reads optional priorities.md in the data folder and prints parsed rules or disabled)
   pdf auto <profileId>
   pdf own <profileId> <path>
   pdf generate <profileId> [--job <jobId>]   (cvUpdatedAt and, when asked for, the print link url as JSON on stdin)
@@ -489,8 +493,15 @@ async function run(argv) {
   if (values['allow-firm-limits'] === true && !(command === 'apply' && sub === 'handoff' && rest.length === 1)) {
     throw new UserError('--allow-firm-limits applies only to apply handoff <jobId>.');
   }
-  if (values['run-id'] !== undefined && !(command === 'apply' && ['prepare', 'fill', 'review', 'send', 'abort'].includes(sub) && rest.length === 1)) {
-    throw new UserError('--run-id applies only to apply prepare|fill|review|send|abort <jobId>.');
+  const validRunId = command === 'apply' && (
+    (['prepare', 'fill', 'review', 'send', 'abort'].includes(sub) && rest.length === 1)
+    || (sub === 'review' && rest[0] === 'show' && rest.length === 2)
+  );
+  if (values['run-id'] !== undefined && !validRunId) {
+    throw new UserError('--run-id applies only to apply prepare|fill|review|review show|send|abort <jobId>.');
+  }
+  if (values.token !== undefined && !(command === 'apply' && sub === 'send' && rest.length === 1)) {
+    throw new UserError('Do not pass --token in command arguments; apply send uses the private local approval channel (or stdin JSON).');
   }
   if ((values['confirm-local-on'] === true || values['follow-site'] === true) && !(command === 'cv' && sub === 'job-copy' && rest[0] === 'sync' && rest.length === 1)) {
     throw new UserError('--confirm-local-on and --follow-site apply only to cv job-copy sync.');
@@ -810,11 +821,39 @@ async function run(argv) {
         print(result);
         return result.outcome === 'review' ? 0 : 3;
       }
+      if (sub === 'review' && rest[0] === 'show' && rest.length === 2) {
+        print(readReviewContent(home, rest[1], { runId: values['run-id'] ?? null }));
+        return 0;
+      }
       if (sub === 'send' && rest.length === 1) {
+        if (values.token !== undefined) {
+          const rawText = stdinIsTerminal() ? '' : readStdin();
+          let parsed = null;
+          if (rawText.trim()) {
+            try {
+              const candidate = JSON.parse(rawText);
+              if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) parsed = candidate;
+            } catch {
+              parsed = null;
+            }
+          }
+          if (parsed) {
+            await sendApply(home, rest[0], {
+              browserFactory: formBrowserFactory,
+              linkedinBrowserFactory,
+              cliTokenProvided: true,
+              account: { account: parsed.account },
+              autoReview: Object.hasOwn(parsed, 'autoReview') ? parsed.autoReview : null,
+              inboxClaim: Object.hasOwn(parsed, 'inboxClaim') ? parsed.inboxClaim : null,
+              runId: values['run-id'] ?? null,
+            });
+          }
+          throw new UserError('Do not pass --token in command arguments; apply send reads the one-time send approval from the private local approval file (or stdin JSON).');
+        }
         const parsed = readAccountStdin('apply send');
         for (const key of Object.keys(parsed)) {
-          if (!['account', 'autoReview', 'cvs', 'inboxClaim'].includes(key)) {
-            throw new UserError(`apply send stdin has an unknown field "${key}"; pass {"account": ...} and optional "autoReview" or "inboxClaim".`);
+          if (!['account', 'autoReview', 'cvs', 'inboxClaim', 'sendToken', 'screenSha256'].includes(key)) {
+            throw new UserError(`apply send stdin has an unknown field "${key}"; pass {"account": ...} and optional "autoReview", "inboxClaim", "sendToken", or "screenSha256".`);
           }
         }
         const autoReview = Object.hasOwn(parsed, 'autoReview') ? parsed.autoReview : null;
@@ -822,7 +861,8 @@ async function run(argv) {
         const result = await sendApply(home, rest[0], {
           browserFactory: formBrowserFactory,
           linkedinBrowserFactory,
-          token: values.token,
+          ...(Object.hasOwn(parsed, 'sendToken') ? { token: parsed.sendToken } : {}),
+          ...(Object.hasOwn(parsed, 'screenSha256') ? { expectedScreenSha256: parsed.screenSha256 } : {}),
           account: { account: parsed.account },
           autoReview,
           inboxClaim,
@@ -1141,6 +1181,12 @@ async function run(argv) {
       }
       throw usage();
     }
+    case 'priorities':
+      if (sub === 'check' && rest.length === 0) {
+        print(checkPriorities(home));
+        return 0;
+      }
+      throw usage();
     case 'pdf':
       if (sub === 'auto' && rest.length === 1) {
         const profile = updateDocument(home, 'profiles', (doc) => useAutoPdf(doc, rest[0]));
@@ -1338,7 +1384,7 @@ try {
 } catch (err) {
   const known = err instanceof UserError || (typeof err?.code === 'string' && err.code.startsWith('ERR_PARSE_ARGS'));
   const payload = {
-    error: known ? err.message : `Unexpected error: ${err?.message ?? err}`,
+    error: safeCliError(err, { known }),
     ...(err && typeof err === 'object' && Object.hasOwn(err, 'inboxAction') ? { inboxAction: err.inboxAction } : {}),
   };
   process.stderr.write(`${JSON.stringify(payload)}\n`);

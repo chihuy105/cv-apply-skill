@@ -6,6 +6,7 @@ import { cleanText, decodeEntities, toText, innerOfElementAt, findByClass, merge
 import { cleanDescription, greenhouseContentText, htmlToText } from './descriptions.mjs';
 import { readRobots, robotsAllows, robotsUrlFor, keywordText, MAX_CRAWL_DELAY_MS } from './ats.mjs';
 import { slugify } from './settings.mjs';
+import { safeBrowserErrorDetail, safeErrorText, safeJobId, safeJobUrl, safeSearchUrl, safeWallLabel, sanitizeFallbackEvidence } from './safe-report.mjs';
 
 export const ITVIEC_MAX_SEARCH_PAGES_PER_KEYWORD = 2;
 export const ITVIEC_MAX_DETAIL_PAGES = 10;
@@ -125,7 +126,6 @@ export function classifyVnWall({ source, url, title, html, kind = 'search' }) {
     };
   }
   const pathname = parsedUrl.pathname;
-  const cleanTitle = cleanText(title).slice(0, 120);
   if (
     SIGN_IN_PATH.test(pathname)
     || SIGN_IN_TITLE.test(title ?? '')
@@ -133,21 +133,21 @@ export function classifyVnWall({ source, url, title, html, kind = 'search' }) {
   ) {
     return {
       state: 'sign-in',
-      reason: `${label} showed a sign-in page (${cleanTitle || pathname || 'sign-in'}); cv-apply never signs in.`,
+      reason: `${label} showed a sign-in page (${safeWallLabel('sign-in', title)}); cv-apply never signs in.`,
       userCheck: false,
     };
   }
   if (looksLikeAutoCheck({ title, html })) {
     return {
       state: 'blocked',
-      reason: `${label} showed a check or block page (${cleanTitle || 'no title'}); cv-apply never tries to get past it.`,
+      reason: `${label} showed a check or block page (${safeWallLabel('block', title)}); cv-apply never tries to get past it.`,
       userCheck: source === 'itviec',
     };
   }
   if (looksLikeHardBlock({ title, html })) {
     return {
       state: 'blocked',
-      reason: `${label} showed a check or block page (${cleanTitle || 'no title'}); cv-apply never tries to get past it.`,
+      reason: `${label} showed a check or block page (${safeWallLabel('block', title)}); cv-apply never tries to get past it.`,
       userCheck: false,
     };
   }
@@ -198,7 +198,7 @@ export async function openCheckWindow({ source, browser }) {
     await browser.open(ITVIEC_CHECK_URL);
   } catch (error) {
     try { browser.close(); } catch {}
-    throw new UserError(`cv-apply could not open the ITviec window: ${error instanceof Error ? error.message : String(error)}`);
+    throw new UserError(`cv-apply could not open the ITviec window: ${safeErrorText(error, 'the browser command failed')}`);
   }
   return { source, opened: ITVIEC_CHECK_URL, next: 'Ask the user to confirm they are human in the open ITviec window and say continue, then run source check itviec --done.' };
 }
@@ -229,7 +229,7 @@ export async function finishCheckWindow({ source, browser }) {
       }
     }
   } catch (error) {
-    reason = `cv-apply could not read the ITviec window: ${error instanceof Error ? error.message : String(error)}`;
+    reason = `cv-apply could not read the ITviec window: ${safeErrorText(error, 'the browser command failed')}`;
   } finally {
     try { browser.close(); } catch {}
   }
@@ -611,31 +611,26 @@ export function evidenceScript(source) {
       const links = [];
       const seen = new Set();
       for (const anchor of document.querySelectorAll('a[href]')) {
-        const href = anchor.href;
-        if (!pattern.test(href) || seen.has(href)) continue;
-        seen.add(href);
+        const cleanHref = String(anchor.href ?? '').split(/[?#]/, 1)[0];
+        if (!pattern.test(cleanHref) || seen.has(cleanHref)) continue;
+        seen.add(cleanHref);
         let box = anchor;
         for (let step = 0; step < 6 && box.parentElement && (box.parentElement.innerText || '').length <= 1500; step += 1) box = box.parentElement;
-        links.push({ href: clip(href, 2048), text: clip(anchor.innerText, 300), context: clip(box.innerText, 1500) });
+        links.push({ href: clip(cleanHref, 2048), text: clip(anchor.innerText, 300), context: clip(box.innerText, 1500) });
         if (links.length >= ${MAX_EVIDENCE_LINKS}) break;
       }
       return JSON.stringify({ url: clip(location.href, 2048), title: clip(document.title, 500), links });
     })()`;
 }
 
-export function parseEvidence(text) {
+export function parseEvidence(text, { source = null } = {}) {
   let doc;
   try {
     doc = JSON.parse(text);
   } catch {
     return null;
   }
-  if (!doc || typeof doc !== 'object' || !Array.isArray(doc.links)) return null;
-  const links = doc.links
-    .filter((link) => link && typeof link.href === 'string' && typeof link.text === 'string' && typeof link.context === 'string')
-    .slice(0, MAX_EVIDENCE_LINKS)
-    .map((link) => ({ href: link.href.slice(0, 2048), text: link.text.slice(0, 300), context: link.context.slice(0, 1500) }));
-  return { url: typeof doc.url === 'string' ? doc.url.slice(0, 2048) : null, title: typeof doc.title === 'string' ? doc.title.slice(0, 500) : null, links };
+  return sanitizeFallbackEvidence(doc, { source });
 }
 
 export function newSearchEntry(source, keyword, profileIds, url) {
@@ -774,38 +769,40 @@ export async function readItviecDetails({
         html = browser.bodyHtml();
       }
       const finalUrl = browser.url();
+      const safeUrl = safeJobUrl(job.url, { expectedSource: 'itviec' });
+      const safeId = safeJobId(job.id);
       const wall = classifyVnWall({ source: 'itviec', url: finalUrl, title, html, kind: 'detail' });
       if (wall) {
-        result.stop = { state: wall.state, reason: wall.reason, url: finalUrl, userCheck: wall.userCheck };
+        result.stop = { state: wall.state, reason: wall.reason, url: safeUrl, userCheck: wall.userCheck };
         leave(null);
         break;
       }
       const finalPath = pathAndQuery(finalUrl);
       if (!robotsAllows(activeRobots, finalPath)) {
-        result.failed.push(job.id);
-        result.failures.push({ jobId: job.id, url: finalUrl, reason: 'robots-disallowed' });
+        result.failed.push(safeId);
+        result.failures.push({ jobId: safeId, url: safeUrl, reason: 'robots-disallowed' });
         try {
-          await onPage({ job, url: finalUrl, text: null, detail: null, failure: 'robots-disallowed' });
+          await onPage({ job, url: safeUrl, text: null, detail: null, failure: 'robots-disallowed' });
         } catch {}
         continue;
       }
       const parsed = parseItviecJobPage(html, { finalUrl, expectedSourceId: job.sourceId });
       const page = parsed.ok
-        ? { job, url: finalUrl, text: parsed.description, detail: parsed.workType ? { workType: parsed.workType } : null, failure: null }
-        : { job, url: finalUrl, text: null, detail: null, failure: parsed.reason };
+        ? { job, url: safeUrl, text: parsed.description, detail: parsed.workType ? { workType: parsed.workType } : null, failure: null }
+        : { job, url: safeUrl, text: null, detail: null, failure: parsed.reason };
       try {
         await onPage(page);
       } catch (err) {
-        leave(`jobs.json was not updated with ITviec job page ${finalUrl}: ${err instanceof Error ? err.message : String(err)}; the rest are read in a later run.`);
+        leave(`jobs.json was not updated with ITviec job page ${safeUrl ?? 'the job'}: ${safeErrorText(err)}; the rest are read in a later run.`);
         break;
       }
       if (!parsed.ok) {
-        result.failed.push(job.id);
-        result.failures.push({ jobId: job.id, url: finalUrl, reason: parsed.reason });
+        result.failed.push(safeId);
+        result.failures.push({ jobId: safeId, url: safeUrl, reason: parsed.reason });
         unreadable += 1;
         if (unreadable >= ITVIEC_UNREADABLE_IN_A_ROW) {
           position += 1;
-          leave(`${ITVIEC_UNREADABLE_IN_A_ROW} ITviec job pages in a row showed no job description cv-apply could read (the last was ${finalUrl}), so ITviec's job page may have changed; the rest are read in a later run.`);
+          leave(`${ITVIEC_UNREADABLE_IN_A_ROW} ITviec job pages in a row showed no job description cv-apply could read (the last was ${safeUrl ?? 'the last job'}), so ITviec's job page may have changed; the rest are read in a later run.`);
           break;
         }
         continue;
@@ -816,7 +813,7 @@ export async function readItviecDetails({
       result.saved += 1;
     }
   } catch (err) {
-    leave(`Reading ITviec job pages stopped: ${err instanceof Error ? err.message : String(err)}; the rest are read in a later run.`);
+    leave(`Reading ITviec job pages stopped: ${safeErrorText(err)}; the rest are read in a later run.`);
   } finally {
     closeBrowser();
   }
@@ -907,10 +904,10 @@ export async function readVnSource({ source, profiles, summary, found, browser =
           html = activeBrowser.bodyHtml();
         }
         const finalUrl = activeBrowser.url();
-        entry.finalUrl = finalUrl;
         const wall = classifyVnWall({ source, url: finalUrl, title, html, kind: 'search' });
         if (wall) {
           entry.status = 'blocked';
+          entry.finalUrl = null;
           entry.reason = wall.reason;
           entry.userCheck = wall.userCheck;
           for (const pending of entries.slice(index + 1)) { pending.status = 'skipped'; pending.reason = `cv-apply stopped reading ${label} after it showed a check or block page.`; }
@@ -920,9 +917,11 @@ export async function readVnSource({ source, profiles, summary, found, browser =
         const finalPath = pathAndQuery(finalUrl);
         if (!robotsAllows(robots, finalPath)) {
           entry.status = 'error';
-          entry.reason = `${label} moved the search to ${finalPath}, which ${robotsUrlFor(terms.host)} does not allow, so the page was not used.`;
+          entry.finalUrl = null;
+          entry.reason = `${label} moved the search to a page that ${robotsUrlFor(terms.host)} does not allow, so the page was not used.`;
           continue;
         }
+        entry.finalUrl = safeSearchUrl(finalUrl, { source });
         const parsed = source === 'itviec' ? parseItviecSearch(html, { keyword: entry.keyword, finalUrl }) : parseTopdevSearch(html, { keyword: entry.keyword, finalUrl });
         entry.total = parsed.total;
         entry.cards = parsed.cards.length;
@@ -958,7 +957,7 @@ export async function readVnSource({ source, profiles, summary, found, browser =
               const wall2 = classifyVnWall({ source, url: finalUrl2, title: title2, html: html2, kind: 'search' });
               if (wall2) {
                 entry.status = 'blocked';
-                entry.finalUrl = finalUrl2;
+                entry.finalUrl = null;
                 entry.reason = wall2.reason;
                 entry.userCheck = wall2.userCheck;
                 for (const pending of entries.slice(index + 1)) {
@@ -970,7 +969,7 @@ export async function readVnSource({ source, profiles, summary, found, browser =
               }
               const finalPath2 = pathAndQuery(finalUrl2);
               if (!robotsAllows(robots, finalPath2)) {
-                page2Note = `${label} moved page 2 to ${finalPath2}, which ${robotsUrlFor(terms.host)} does not allow, so page 2 was not used.`;
+                page2Note = `${label} moved page 2 to a page that ${robotsUrlFor(terms.host)} does not allow, so page 2 was not used.`;
               } else {
                 const parsed2 = parseItviecSearch(html2, { keyword: entry.keyword, finalUrl: finalUrl2 });
                 if (parsed2.state === 'ok') {
@@ -1004,7 +1003,7 @@ export async function readVnSource({ source, profiles, summary, found, browser =
         let evidenceSaved = false;
         if (parsed.searchKept) {
           try {
-            const evidence = parseEvidence(await activeBrowser.evaluate(evidenceScript(source)));
+            const evidence = parseEvidence(await activeBrowser.evaluate(evidenceScript(source)), { source });
             if (evidence && evidence.links.length > 0) {
               const relative = `runs/fallback/${runBase}-${source}-${index + 1}.json`;
               const destination = join(home, relative);
@@ -1024,7 +1023,8 @@ export async function readVnSource({ source, profiles, summary, found, browser =
           entry.reason = 'TopDev closed the connection or could not be reached from this network, so TopDev was skipped for this run. Try again later or paste a TopDev job link and description to add it by hand.';
           stopReason = entry.reason;
         } else {
-          entry.reason = rawMessage;
+          const detail = safeBrowserErrorDetail(rawMessage);
+          entry.reason = detail ? `${label} could not be read (${detail}).` : `${label} could not be read because of a browser error.`;
           stopReason = `cv-apply stopped reading ${label} after a browser error.`;
         }
         for (const pending of entries.slice(index + 1)) { pending.status = 'skipped'; pending.reason = stopReason; }

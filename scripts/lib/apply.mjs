@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
 import { addSubmittedApplication } from './applications.mjs';
 import { APPLY_SOURCES, SUBMITTED_MODES, allowance, localDateOf, noteSubmit, noteSuccess, normalizeLimits, recordStop, submittedRecords, systemTimeZone, utcDateOf } from './apply-limits.mjs';
@@ -20,6 +20,7 @@ import { SOURCES, collectAppliedKeys, findCanonicalJob, greenhouseRegionOfUrl, i
 import { assertNoOpenBrowserApply, isApplicationSynced, parseLiveAccount, pruneHandoff, readAppsSync, readEntryOwner } from './browser-apply.mjs';
 import { readStandingInboxApproval, readVerifiedInboxApproval, sendStopError } from './inbox.mjs';
 import { jobCopySettings, jobCopyState } from './job-copy.mjs';
+import { allocateByPriority, countPriorityUsedToday, matchPriorityCategory, readPriorities } from './priorities.mjs';
 import { SCHEMA_VERSION, UserError, assertNoApplyLock, normalizeRunId, readApplyLock, readDocument, readOptionalDocument, releaseApplyLock, withLock, writeDocument } from './store.mjs';
 
 export const SUBMISSIONS_DIR = 'submissions';
@@ -29,6 +30,8 @@ export const SAME_COMPANY_DAYS = 30;
 export const MAX_REVIEW_NOTES = 500;
 export const AUTO_REVIEW_FILE = 'auto-review.json';
 export const FILL_TRACE_FILE = 'fill-trace.json';
+export const SEND_APPROVAL_FILE = 'send-approval.json';
+export const REVIEW_CONTENT_FILE = 'review.json';
 export const MAX_PDF_BYTES = 10 * 1024 * 1024;
 export const ATS_SOURCES = ['greenhouse', 'lever', 'ashby'];
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -70,12 +73,165 @@ export function submissionFolder(jobId) {
 export function writePrivateJson(path, value) {
   const dir = dirname(path);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (lstatSync(dir).isSymbolicLink()) {
+    throw new UserError(`Refusing to write private file ${path}: parent directory is a symbolic link.`);
+  }
   chmodSync(dir, 0o700);
+  try {
+    if (lstatSync(path).isSymbolicLink()) {
+      throw new UserError(`Refusing to write private file ${path}: target is a symbolic link.`);
+    }
+  } catch (err) {
+    if (err?.code !== 'ENOENT') throw err;
+  }
   const buffer = Buffer.from(`${JSON.stringify(value, null, 2)}\n`, 'utf8');
   const tmp = `${path}.tmp-${process.pid}`;
   writeFileSync(tmp, buffer, { mode: 0o600 });
+  chmodSync(tmp, 0o600);
   renameSync(tmp, path);
   return buffer;
+}
+
+export function readPrivateSubmissionJson(home, jobId, fileName) {
+  const id = canonicalIdOf(home, requireJobId(jobId));
+  const dir = submissionDir(home, id);
+  const filePath = join(dir, fileName);
+  let dirStat;
+  try {
+    dirStat = lstatSync(dir);
+  } catch (err) {
+    if (err?.code === 'ENOENT') return null;
+    throw err;
+  }
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    throw new UserError(`Refusing to read ${fileName}: submission directory is not a private directory.`);
+  }
+  if (process.platform !== 'win32' && (dirStat.mode & 0o077) !== 0) {
+    throw new UserError(`Refusing to read ${fileName}: submission directory permissions are too permissive.`);
+  }
+  let fileStat;
+  try {
+    fileStat = lstatSync(filePath);
+  } catch (err) {
+    if (err?.code === 'ENOENT') return null;
+    throw err;
+  }
+  if (fileStat.isSymbolicLink() || !fileStat.isFile()) {
+    throw new UserError(`Refusing to read ${fileName}: target is not a private regular file.`);
+  }
+  if (process.platform !== 'win32' && (fileStat.mode & 0o077) !== 0) {
+    throw new UserError(`Refusing to read ${fileName}: file permissions are too permissive.`);
+  }
+  const realDir = realpathSync(dir);
+  const realFile = realpathSync(filePath);
+  if (!realFile.startsWith(realDir + sep)) {
+    throw new UserError(`Refusing to read ${fileName}: path escapes the submission directory.`);
+  }
+  try {
+    return JSON.parse(readFileSync(realFile, 'utf8'));
+  } catch {
+    throw new UserError(`Private file ${fileName} for ${id} is malformed.`);
+  }
+}
+
+function clearPrivateSubmissionFile(home, jobId, fileName) {
+  const id = canonicalIdOf(home, requireJobId(jobId));
+  const dir = submissionDir(home, id);
+  let dirStat;
+  try {
+    dirStat = lstatSync(dir);
+  } catch (err) {
+    if (err?.code === 'ENOENT') return false;
+    throw err;
+  }
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    throw new UserError(`Refusing to modify ${fileName}: submission directory is a symbolic link.`);
+  }
+  const filePath = join(dir, fileName);
+  try {
+    lstatSync(filePath);
+  } catch (err) {
+    if (err?.code === 'ENOENT') return false;
+    throw err;
+  }
+  rmSync(filePath, { force: true });
+  return true;
+}
+
+export function clearSendApproval(home, jobId) {
+  return clearPrivateSubmissionFile(home, jobId, SEND_APPROVAL_FILE);
+}
+
+export function clearReviewContent(home, jobId) {
+  return clearPrivateSubmissionFile(home, jobId, REVIEW_CONTENT_FILE);
+}
+
+export function readSendApproval(home, jobId, { runId = null } = {}) {
+  const id = canonicalIdOf(home, requireJobId(jobId));
+  const cleanRunId = normalizeRunId(runId);
+  const approval = readPrivateSubmissionJson(home, id, SEND_APPROVAL_FILE);
+  if (approval === null) return null;
+  if (
+    !approval
+    || typeof approval !== 'object'
+    || Array.isArray(approval)
+    || approval.jobId !== id
+    || typeof approval.token !== 'string'
+    || !SHA256.test(approval.token)
+    || typeof approval.planSha256 !== 'string'
+    || !SHA256.test(approval.planSha256)
+    || typeof approval.screenSha256 !== 'string'
+    || !SHA256.test(approval.screenSha256)
+    || typeof approval.expiresAt !== 'string'
+  ) {
+    throw new UserError(`The private send approval for ${id} is invalid or malformed; fill or review the form again.`);
+  }
+  if (approval.runId != null && cleanRunId !== approval.runId) {
+    throw new UserError(`That send approval belongs to run ${approval.runId}; leaving the active session untouched.`);
+  }
+  if (cleanRunId !== null && (approval.runId ?? null) !== cleanRunId) {
+    throw new UserError(`That send approval does not belong to run ${cleanRunId}; leaving the active session untouched.`);
+  }
+  return approval;
+}
+
+export function invalidateSendApproval(home, jobId, { token = null, runId = null, lockId = null, now = new Date().toISOString() } = {}) {
+  const id = canonicalIdOf(home, requireJobId(jobId));
+  const cleanRunId = normalizeRunId(runId);
+  return withLock(home, () => {
+    const lock = readApplyLock(home, now);
+    if (lock && lock.jobId === id) {
+      if ((lockId && lock.lockId && lock.lockId !== lockId) || (lock.runId ?? null) !== cleanRunId) {
+        return { invalidated: false };
+      }
+    }
+    let current = null;
+    try {
+      current = readPrivateSubmissionJson(home, id, SEND_APPROVAL_FILE);
+    } catch {
+      current = null;
+    }
+    if (current && typeof current === 'object' && !Array.isArray(current)) {
+      if ((current.runId ?? null) !== cleanRunId) return { invalidated: false };
+      if (lockId && current.lockId && current.lockId !== lockId) return { invalidated: false };
+    }
+    const pendingDoc = readOptionalDocument(home, 'pending');
+    let changed = false;
+    const targetHash = typeof token === 'string' && token.length > 0 ? sha256(token) : null;
+    if (Array.isArray(pendingDoc.tokens)) {
+      for (const entry of pendingDoc.tokens) {
+        if (!entry || entry.jobId !== id || entry.usedAt || entry.voidedAt) continue;
+        if (targetHash && entry.tokenSha256 !== targetHash) continue;
+        if ((entry.runId ?? null) !== cleanRunId) continue;
+        if (lockId && entry.lockId && entry.lockId !== lockId) continue;
+        entry.voidedAt = now;
+        changed = true;
+      }
+    }
+    if (changed) writeDocument(home, 'pending', pendingDoc);
+    clearSendApproval(home, id);
+    return { invalidated: true };
+  });
 }
 
 function findJob(jobsDoc, jobId) {
@@ -1279,6 +1435,7 @@ export function prepareApply(home, jobId, { allowSameCompany = false, unattended
 }
 
 export function readyApply(home, { now = new Date().toISOString(), timeZone = systemTimeZone() } = {}) {
+  const priorities = readPriorities(home);
   const config = readDocument(home, 'config');
   const profilesDoc = readDocument(home, 'profiles');
   const jobsDoc = readDocument(home, 'jobs');
@@ -1286,20 +1443,68 @@ export function readyApply(home, { now = new Date().toISOString(), timeZone = sy
   const pendingDoc = readOptionalDocument(home, 'pending');
   const mode = applySettings(config).unattended ? 'auto' : 'assisted';
   const jobs = Object.values(jobsDoc.jobs ?? {}).filter((job) => job && job.status === 'potential' && job.selectedProfileId);
-  const report = jobs.map((job) => {
+  const evaluated = jobs.map((job) => {
     const evaluation = evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pendingDoc, job, mode, now, timeZone, ignorePacing: true });
     return {
-      jobId: job.id,
-      source: evaluation.route.source,
-      route: publicRoute(evaluation.route),
-      title: job.title ?? null,
-      company: job.company ?? null,
-      workType: job.workType ?? null,
-      ready: evaluation.ready,
-      blockers: evaluation.gates.filter((gate) => !gate.ok).map((gate) => ({ gate: gate.gate, reason: gate.reason })),
-      questions: (Array.isArray(evaluation.missing) ? evaluation.missing : []).map((item) => ({ label: item.label ?? item.fieldKey ?? null, required: item.required === true, fieldKey: item.fieldKey ?? null })),
+      job,
+      row: {
+        jobId: job.id,
+        source: evaluation.route.source,
+        route: publicRoute(evaluation.route),
+        title: job.title ?? null,
+        company: job.company ?? null,
+        workType: job.workType ?? null,
+        ready: evaluation.ready,
+        blockers: evaluation.gates.filter((gate) => !gate.ok).map((gate) => ({ gate: gate.gate, reason: gate.reason })),
+        questions: (Array.isArray(evaluation.missing) ? evaluation.missing : []).map((item) => ({ label: item.label ?? item.fieldKey ?? null, required: item.required === true, fieldKey: item.fieldKey ?? null })),
+      },
     };
   });
+  let report = evaluated.map((entry) => entry.row);
+  if (priorities) {
+    const usedCounts = countPriorityUsedToday({
+      priorities,
+      applicationsDoc: appsDoc,
+      pendingDoc,
+      jobsDoc,
+      now,
+      timeZone,
+    });
+    const readyEntries = evaluated.filter((entry) => entry.row.ready);
+    const notReadyEntries = evaluated.filter((entry) => !entry.row.ready);
+    const alloc = allocateByPriority(readyEntries, {
+      priorities,
+      usedCounts,
+      getJob: (entry) => entry.job,
+      getSite: (entry) => entry.row.source,
+    });
+    const tryRows = [];
+    const skippedReadyRows = [];
+    for (const item of alloc.allocations) {
+      item.item.row.priority = {
+        category: item.category ? item.category.id : null,
+        try: item.allocated,
+        status: item.status,
+        reason: item.reason,
+      };
+      if (item.allocated) tryRows.push(item.item.row);
+      else skippedReadyRows.push(item.item.row);
+    }
+    const orderedNotReady = notReadyEntries
+      .map((entry, index) => {
+        const match = matchPriorityCategory(priorities, entry.job, { site: entry.row.source });
+        entry.row.priority = {
+          category: match ? match.category.id : null,
+          try: false,
+          status: 'not-ready',
+          reason: null,
+        };
+        return { row: entry.row, matchIndex: match ? match.index : Infinity, index };
+      })
+      .sort((a, b) => (a.matchIndex - b.matchIndex) || (a.index - b.index))
+      .map((entry) => entry.row);
+    report = [...tryRows, ...skippedReadyRows, ...orderedNotReady];
+  }
   const appsSync = readAppsSync(appsDoc);
   const unsyncedEntries = (Array.isArray(appsDoc.applications) ? appsDoc.applications : [])
     .filter((item) => item && typeof item.jobId === 'string' && !(typeof item.remoteId === 'string' && item.remoteId.trim()));
@@ -1322,6 +1527,7 @@ export function readyApply(home, { now = new Date().toISOString(), timeZone = sy
   for (const entry of report) for (const blocker of entry.blockers) byGate[blocker.gate] = (byGate[blocker.gate] ?? 0) + 1;
   return {
     mode,
+    ...(priorities ? { priorities: { enabled: true, fallback: priorities.fallback } } : {}),
     shortlisted: report.length,
     ready: report.filter((entry) => entry.ready).length,
     blockedByGate: byGate,
@@ -1424,6 +1630,7 @@ export function issueToken(home, { jobId, planSha256, screenSha256, screenshots,
     });
     const token = randomBytes(32).toString('hex');
     const expiresAt = new Date(nowMs + TOKEN_MS).toISOString();
+    const tokenRunId = lock.runId ?? plan.runId ?? cleanRunId ?? null;
     pendingDoc.tokens.push({
       tokenSha256: sha256(token),
       jobId: id,
@@ -1431,13 +1638,25 @@ export function issueToken(home, { jobId, planSha256, screenSha256, screenshots,
       screenSha256,
       screenshots,
       lockId: lock.lockId ?? null,
-      runId: lock.runId ?? plan.runId ?? cleanRunId ?? null,
+      runId: tokenRunId,
       issuedAt: now,
       expiresAt,
       usedAt: null,
       voidedAt: null,
     });
     writeDocument(home, 'pending', pendingDoc);
+    writePrivateJson(join(submissionDir(home, id), SEND_APPROVAL_FILE), {
+      schemaVersion: SCHEMA_VERSION,
+      jobId: id,
+      token,
+      planSha256,
+      screenSha256,
+      screenshots,
+      lockId: lock.lockId ?? null,
+      runId: tokenRunId,
+      issuedAt: now,
+      expiresAt,
+    });
     return { token, expiresAt };
   });
 }
@@ -1468,7 +1687,13 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, acco
     const pendingDoc = readOptionalDocument(home, 'pending');
     if (!Array.isArray(pendingDoc.tokens)) pendingDoc.tokens = [];
     if (!Array.isArray(pendingDoc.pending)) pendingDoc.pending = [];
-    const entry = pendingDoc.tokens.find((item) => item && item.tokenSha256 === sha256(String(token ?? ''))) ?? null;
+    const resolvedToken = token === undefined
+      ? readSendApproval(home, id, { runId: cleanRunId })?.token
+      : token;
+    if (token === undefined && !resolvedToken) {
+      throw new UserError('No active one-time send approval found; fill or review the form again (never pass --token in command arguments).');
+    }
+    const entry = pendingDoc.tokens.find((item) => item && item.tokenSha256 === sha256(String(resolvedToken ?? ''))) ?? null;
     if (!entry) {
       throw new UserError('That send token is not valid; fill the form again to get a new one.');
     }
@@ -1510,12 +1735,14 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, acco
         entry.usedAt = now;
         writeDocument(home, 'pending', pendingDoc);
       }
+      clearSendApproval(home, id);
       if (alreadyUsed || voided) throw new UserError('That send token was already used or voided; fill the form again to get a new one.');
       if (expired) throw sendStopError('review-expired', 'That send token has expired; fill the form again to get a new one.');
       throw sendStopError('form-changed', 'That send token does not match this plan and screen; fill the form again to get a new one.');
     }
     entry.usedAt = now;
     writeDocument(home, 'pending', pendingDoc);
+    clearSendApproval(home, id);
 
     if (sha256(raw) !== planSha256) {
       throw sendStopError('materials-changed', 'The apply plan changed since it was prepared; run apply prepare again.');
@@ -1721,6 +1948,7 @@ export function completeSubmit(home, { jobId, confirmationText = null, confirmed
       }
       if (readApplyLock(home, now)?.jobId === canonicalId) releaseApplyLock(home, canonicalId, now);
       writeDocument(home, 'pending', pendingDoc);
+      clearSendApproval(home, canonicalId);
       return { outcome: 'already-recorded', application: existing };
     }
 
@@ -1769,6 +1997,7 @@ export function completeSubmit(home, { jobId, confirmationText = null, confirmed
     writeDocument(home, 'jobs', jobsDoc);
     writeDocument(home, 'applications', appsDoc);
     writeDocument(home, 'pending', pendingDoc);
+    clearSendApproval(home, canonicalId);
     return {
       outcome: 'recorded',
       application: entry,
@@ -1875,6 +2104,18 @@ export function abortApply(home, jobId, { now = new Date().toISOString(), runId 
       claimsUpdated = pendingDoc.claims.length !== beforeLen;
     }
     if (tokensVoided > 0 || claimsUpdated) writeDocument(home, 'pending', pendingDoc);
+    let clearOwned = true;
+    if (cleanRunId !== null) {
+      try {
+        const approval = readPrivateSubmissionJson(home, id, SEND_APPROVAL_FILE);
+        if (approval && (approval.runId ?? null) !== cleanRunId) clearOwned = false;
+      } catch {
+      }
+    }
+    if (clearOwned) {
+      clearSendApproval(home, id);
+      clearReviewContent(home, id);
+    }
     return { jobId: id, released, tokensVoided };
   });
 }
@@ -1917,6 +2158,7 @@ export function removePending(home, jobId, { now = new Date().toISOString() } = 
     }
     if (readApplyLock(home, now)?.jobId === removedId) releaseApplyLock(home, removedId, now);
     writeDocument(home, 'pending', pendingDoc);
+    clearSendApproval(home, removedId);
     return {
       jobId: removedId,
       removed: true,

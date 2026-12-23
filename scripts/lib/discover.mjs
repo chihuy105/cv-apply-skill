@@ -31,6 +31,8 @@ import { acceptsBoardDescription, pruneDescriptions, saveBoardDescriptions } fro
 import { boardSources } from './ats.mjs';
 import { emptyItviecPagesResult, vnSources } from './vn-boards.mjs';
 import { classifyLinkedInDetailRun, collectLinkedInSightings, emptyDetailResult, emptyJobPageCounts, readLinkedInDetails, reconcileDetailOutcome } from './linkedin-detail.mjs';
+import { safeBrowserErrorDetail, safeErrorText, safeReportText, safeSearchUrl, sanitizeRunSummaryInPlace } from './safe-report.mjs';
+import { countPriorityUsedToday, orderLinkedInProfiles, readPriorities } from './priorities.mjs';
 
 export const EXIT_CODES = { completed: 0, failed: 1, stopped: 3, 'layout-unrecognised': 4, 'location-ignored': 4 };
 export const DEFAULT_TIMEOUTS = { open: 60000, eval: 120000, close: 15000, other: 30000 };
@@ -111,7 +113,9 @@ export function createAgentBrowserCall({ bin = 'agent-browser', session, profile
   function call(name, args, { input, timeout = limits.other, quiet = false } = {}) {
     const result = spawn(bin, ['--session', session, '--json', ...launch, ...args], { encoding: 'utf8', timeout, killSignal: 'SIGKILL', input, maxBuffer: 64 * 1024 * 1024 });
     if (result.error) {
-      const reason = result.error.code === 'ETIMEDOUT' ? `timed out after ${timeout} ms` : result.error.message;
+      const reason = result.error.code === 'ETIMEDOUT'
+        ? `timed out after ${timeout} ms`
+        : (safeBrowserErrorDetail(result.error.message) || safeErrorText(result.error, 'spawn failed'));
       throw new BrowserError(`agent-browser ${name} failed: ${reason}`);
     }
     let parsed = null;
@@ -124,7 +128,8 @@ export function createAgentBrowserCall({ bin = 'agent-browser', session, profile
       if (PROFILE_IN_USE.test(`${result.stdout ?? ''}\n${result.stderr ?? ''}`)) {
         throw new BrowserError(`agent-browser ${name} failed: the browser profile folder ${profileDir} is already open in another agent-browser window, for example one an older cv-apply version left open under the session name cv-apply. Close that window (agent-browser --session cv-apply --profile "${profileDir}" close) and try again.`);
       }
-      const detail = quiet ? '' : parsed && typeof parsed.error === 'string' ? parsed.error : lastLine(result.stderr) || lastLine(result.stdout);
+      const rawDetail = quiet ? '' : parsed && typeof parsed.error === 'string' ? parsed.error : lastLine(result.stderr) || lastLine(result.stdout);
+      const detail = safeBrowserErrorDetail(rawDetail);
       const code = result.status !== 0 ? ` (exit ${result.status})` : '';
       throw new BrowserError(`agent-browser ${name} failed${code}${detail ? `: ${detail}` : ''}`);
     }
@@ -278,7 +283,7 @@ export function newSearch(target) {
 }
 
 export function recordPage({ search, location, profileId, profile = null, parsed, page, found, finalUrl = null, blocklist = [], now = null, timeZone = 'UTC' }) {
-  search.finalUrl = finalUrl;
+  search.finalUrl = finalUrl ? safeSearchUrl(finalUrl, { source: 'linkedin' }) : null;
   if (page !== null && !locationHonoured(location, { locationFilter: page.locationFilter, cards: parsed.cards })) {
     search.locationShown = page.locationFilter;
     search.recognised = false;
@@ -563,6 +568,7 @@ async function readAll({
 }
 
 export function writeRunSummary(home, summary) {
+  sanitizeRunSummaryInPlace(summary);
   const dir = join(home, 'runs');
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const base = runBaseOf(summary.startedAt);
@@ -586,6 +592,7 @@ export function writeRunSummary(home, summary) {
 }
 
 export function rewriteRunSummary(home, summary) {
+  sanitizeRunSummaryInPlace(summary);
   if (typeof summary.id !== 'string' || !RUN_ID.test(summary.id)) throw new Error('The run summary has no valid id.');
   const dir = join(home, 'runs');
   const write = (name, text) => {
@@ -602,7 +609,8 @@ const OUTCOME_COUNTS = { new: 'new', 'seen-again': 'seenAgain', repost: 'reposts
 const SOURCE_COUNTS = ['found', 'new', 'seenAgain', 'reposts', 'blocked', 'closed'];
 
 function messageOf(err) {
-  return err instanceof Error ? err.message : String(err);
+  if (err instanceof UserError) return safeReportText(err.message, { maxLength: 1000 }) || 'an unexpected error occurred';
+  return safeErrorText(err, 'an unexpected error occurred');
 }
 
 function runOutcome(summary) {
@@ -849,6 +857,17 @@ async function readDescriptionsOneByOne({ home, summary, sources, candidates, it
   let linkedinCandidates = [];
   if (linkedinContext) {
     const liveJobs = readOptionalDocument(home, 'jobs').jobs ?? {};
+    const priorities = linkedinContext.priorities ?? null;
+    const usedCounts = priorities
+      ? countPriorityUsedToday({
+          priorities,
+          applicationsDoc: readOptionalDocument(home, 'applications'),
+          pendingDoc: readOptionalDocument(home, 'pending'),
+          jobsDoc: { jobs: liveJobs },
+          now: clock().toISOString(),
+          timeZone: linkedinContext.timeZone ?? systemTimeZone(),
+        })
+      : null;
     linkedinClassification = classifyLinkedInDetailRun({
       sightings: linkedinContext.sightings.sightings,
       distinct: linkedinContext.sightings.distinct,
@@ -860,6 +879,8 @@ async function readDescriptionsOneByOne({ home, summary, sources, candidates, it
       detailReason: linkedinContext.detailLimits.reason,
       searchStatus: linkedinContext.searchStatus,
       searchReason: linkedinContext.searchReason,
+      priorities,
+      usedCounts,
     });
     linkedinCandidates = linkedinClassification.picked.jobs;
     Object.assign(pages, {
@@ -952,11 +973,12 @@ function refreshNewJobsCountryRule(home, summary) {
   }
 }
 
-export async function finishRun({ home, summary, found, scopes, blocklist, clock, sources = [], profiles = null, detail = null }) {
+export async function finishRun({ home, summary, found, scopes, blocklist, clock, timeZone = systemTimeZone(), sources = [], profiles = null, priorities = undefined, detail = null }) {
   let writeError = null;
   let candidates = null;
   let itviecPending = [];
   let linkedinContext = null;
+  const resolvedPriorities = priorities !== undefined ? priorities : readPriorities(home);
   const hasLinkedIn = sources.some((entry) => entry.source === 'linkedin') || summary.sources.some((entry) => entry.source === 'linkedin');
   const selectedProfiles = profiles ?? readOptionalDocument(home, 'profiles').profiles.filter((profile) => summary.options.profileIds.includes(profile.id));
   const linkedinEntry = summary.sources.find((entry) => entry.source === 'linkedin');
@@ -1005,6 +1027,8 @@ export async function finishRun({ home, summary, found, scopes, blocklist, clock
         detailLimits,
         searchStatus: linkedinEntry?.status ?? 'ok',
         searchReason: linkedinEntry?.reason ?? null,
+        priorities: resolvedPriorities,
+        timeZone,
       };
     }
     candidates = pending;
@@ -1039,7 +1063,7 @@ export async function finishRun({ home, summary, found, scopes, blocklist, clock
   return { summary, exitCode: EXIT_CODES[summary.outcome] };
 }
 
-export async function runDiscovery({ home, summary, sources, blocklist, clock, profiles = null, detail = null }) {
+export async function runDiscovery({ home, summary, sources, blocklist, clock, timeZone = systemTimeZone(), profiles = null, priorities = undefined, detail = null }) {
   const found = [];
   const scopes = [];
   summary.options.sources = sources.map(({ source }) => source);
@@ -1061,7 +1085,7 @@ export async function runDiscovery({ home, summary, sources, blocklist, clock, p
     const boardScope = Boolean(result.closeScope) && Array.isArray(result.closeScope.boards) && result.status !== 'blocked';
     if (result.closeScope && (entry.complete || boardScope)) scopes.push({ ...result.closeScope, source });
   }
-  return finishRun({ home, summary, found, scopes, blocklist, clock, sources, profiles, detail });
+  return finishRun({ home, summary, found, scopes, blocklist, clock, timeZone, sources, profiles, priorities, detail });
 }
 
 export async function discover({
@@ -1082,6 +1106,8 @@ export async function discover({
   const pageCount = parsePages(pages);
   const config = readDocument(home, 'config');
   const selected = selectProfiles(readDocument(home, 'profiles').profiles, profileIds);
+  const priorities = readPriorities(home);
+  const linkedinProfiles = orderLinkedInProfiles(selected, priorities);
   const wanted = parseSourceKeys(sourceKeys);
   const wantLinkedIn = wanted === null || wanted.has('linkedin');
   if (wantLinkedIn && !config.browser.signedInAt) throw new UserError('The dedicated LinkedIn browser profile is not signed in yet; do setup step 5 first.');
@@ -1161,7 +1187,7 @@ export async function discover({
         }
         const result = await readAll({
           browser,
-          profiles: selected,
+          profiles: linkedinProfiles,
           pages: pageCount,
           summary,
           found,
@@ -1235,7 +1261,7 @@ export async function discover({
       }),
     ];
     try {
-      const runResult = await runDiscovery({ home, summary, sources, blocklist: config.companyBlocklist, clock, profiles: selected, detail: computeDetailLimits });
+      const runResult = await runDiscovery({ home, summary, sources, blocklist: config.companyBlocklist, clock, timeZone, profiles: selected, priorities, detail: computeDetailLimits });
       if (wantLinkedIn && !linkedinBlockedGate && cleanLinkedInReads > 0 && !endedWithNetworkFailure) {
         updateLinkedInAccess(home, (limits) => recordLinkedInDiscovery(limits, clock().toISOString()));
       }

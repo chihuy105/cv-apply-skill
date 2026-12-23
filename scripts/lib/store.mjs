@@ -616,7 +616,7 @@ export function initHome(home, options = {}) {
     lstatSync(resolvedHome, { bigint: true });
   } catch (err) {
     if (err.code !== 'ENOENT') {
-      throw new UserError(`Could not inspect cv-apply home directory ${resolvedHome}: ${err.message}`);
+      throw err;
     }
     mkdirSync(resolvedHome, { recursive: true, mode: 0o700 });
     chmodSync(resolvedHome, 0o700);
