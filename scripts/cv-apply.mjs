@@ -58,7 +58,7 @@ import { classifyLinkedInPage, hasSessionCookie, readLinkedInAccess, resumeLinke
 import { clearRequestedDetailJobs, listRequestedDetailJobs, requestDetailJobs } from './lib/linkedin-detail.mjs';
 import { BrowserError, createAgentBrowser, discover, withRunLock } from './lib/discover.mjs';
 import { VN_SOURCE_TERMS, applyFallback, planFallback } from './lib/vn-boards.mjs';
-import { readItviecAttended } from './lib/itviec-reader.mjs';
+import { assertAttendedReaderPreflight, readItviecAttended } from './lib/itviec-reader.mjs';
 import { checkChromeSession, chromeScript, ingestChromeDetails, ingestChromeRun, planChromeDetails, planChromeRun, validateReadEntry } from './lib/chrome.mjs';
 import { addManualJobFromInput } from './lib/manual.mjs';
 import { forgetDescription, showJob } from './lib/descriptions.mjs';
@@ -1406,12 +1406,7 @@ async function run(argv) {
         if (source !== 'itviec') {
           throw new UserError('Only ITviec supports source read itviec; TopDev stays on discover or job add.');
         }
-        if (values.unattended === true) {
-          throw new UserError('Attended ITviec reading cannot run with --unattended. You can paste the ITviec job link and description by hand with job add instead.');
-        }
-        if (values.live !== true) {
-          throw new UserError('source read itviec requires --live when you ask in a live Claude Code chat. You can paste the ITviec job link and description by hand with job add instead.');
-        }
+        assertAttendedReaderPreflight({ live: values.live === true, unattended: values.unattended === true });
         const outcome = await withRunLock(home, () => readItviecAttended(home, {
           live: values.live === true,
           unattended: values.unattended === true,

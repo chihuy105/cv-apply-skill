@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -51,9 +52,11 @@ import { MAX_DESCRIPTION } from '../scripts/lib/descriptions.mjs';
 import {
   ITVIEC_CHROME_ALLOWED_TOOLS,
   ITVIEC_READER_NOTICE,
+  buildItviecReaderPrompt,
   checkAttendedHost,
   createClaudeItviecReader,
   readItviecAttended,
+  runClaudeProcess,
   runNavHook,
   validateAndNormalizeReaderPayload,
   validateCanonicalItviecJobUrl,
@@ -1293,7 +1296,6 @@ test('readItviecAttended handles first-use consent, revocation, unattended-setti
     };
   };
 
-  // Refuses when itviec is turned off, even with --accept-risk, and never creates config.sources.itviec.
   await assert.rejects(
     () => readItviecAttended(home, {
       live: true,
@@ -1313,7 +1315,6 @@ test('readItviecAttended handles first-use consent, revocation, unattended-setti
     enableUnattended(config, true, READER_NOW);
   });
 
-  // First call without --accept-risk prints notice and does not spawn or persist consent.
   await assert.rejects(
     () => readItviecAttended(home, {
       live: true,
@@ -1332,7 +1333,6 @@ test('readItviecAttended handles first-use consent, revocation, unattended-setti
   assert.equal(readDocument(home, 'config').sources.itviec.readerRiskAcceptedAt, undefined);
   assert.equal(readerCalls, 0);
 
-  // Refuses --unattended and unsupported host before consent or spawn even when --accept-risk is true.
   await assert.rejects(
     () => readItviecAttended(home, {
       live: true,
@@ -1359,7 +1359,6 @@ test('readItviecAttended handles first-use consent, revocation, unattended-setti
   assert.equal(readDocument(home, 'config').sources.itviec.readerRiskAcceptedAt, undefined);
   assert.equal(readerCalls, 0);
 
-  // Existing unattended setting alone does NOT block explicit live user request; --accept-risk persists timestamp.
   const first = await readItviecAttended(home, {
     live: true,
     url: 'https://itviec.com/it-jobs/senior-flutter-dev-1234',
@@ -1373,7 +1372,6 @@ test('readItviecAttended handles first-use consent, revocation, unattended-setti
   assert.equal(readerCalls, 1);
   assert.equal(readDocument(home, 'config').sources.itviec.readerRiskAcceptedAt, READER_NOW);
 
-  // Subsequent run works without --accept-risk, and enableSource preserves timestamp.
   updateDocument(home, 'config', (config) => {
     enableSource(config, 'itviec', '2026-12-16T00:00:00.000Z');
   });
@@ -1389,7 +1387,6 @@ test('readItviecAttended handles first-use consent, revocation, unattended-setti
   assert.equal(second.result.counts.seenAgain, 1);
   assert.equal(readerCalls, 2);
 
-  // Flags and host are still enforced AFTER consent.
   await assert.rejects(
     () => readItviecAttended(home, {
       live: false,
@@ -1421,7 +1418,6 @@ test('readItviecAttended handles first-use consent, revocation, unattended-setti
   );
   assert.equal(readerCalls, 2);
 
-  // disableSource removes timestamp so re-enabling requires --accept-risk again.
   updateDocument(home, 'config', (config) => {
     disableSource(config, 'itviec');
   });
@@ -1455,7 +1451,6 @@ test('readItviecAttended imports search list and details, preserves skipped/bloc
     config.companyBlocklist = ['Contoso Ltd'];
   });
 
-  // Pre-seed a skipped job (id2) and an existing different-source job to test repost dedupe (id4).
   updateDocument(home, 'jobs', (doc) => {
     doc.jobs[id2] = {
       id: id2,
@@ -1559,6 +1554,10 @@ test('readItviecAttended imports search list and details, preserves skipped/bloc
   assert.equal(jobsDoc.jobs[id4], undefined);
   assert.equal(jobsDoc.jobs['linkedin:9900112233'].alternates.some((alt) => alt.id === id4), true);
   assert.equal(Boolean(jobsDoc.jobs['linkedin:9900112233'].descriptionFile), true);
+  assert.equal(res.result.jobIds.includes('linkedin:9900112233'), true);
+  assert.equal(res.result.jobIds.includes(id4), false);
+  assert.equal(res.result.describedJobIds.includes('linkedin:9900112233'), true);
+  assert.equal(res.result.describedJobIds.includes(id4), false);
 });
 
 test('readItviecAttended and validator reject wrong sites, malicious URLs, oversize/undersize, malformed later records without partial imports, and handle walls/unavailable extension', async (t) => {
@@ -1568,7 +1567,6 @@ test('readItviecAttended and validator reject wrong sites, malicious URLs, overs
     config.sources.itviec.readerRiskAcceptedAt = READER_NOW;
   });
 
-  // Canonical URL validation rejects non-canonical/malicious inputs before identifyJobUrl.
   for (const badUrl of [
     'http://itviec.com/it-jobs/senior-dev-1234',
     'https://www.itviec.com/it-jobs/senior-dev-1234',
@@ -1590,7 +1588,6 @@ test('readItviecAttended and validator reject wrong sites, malicious URLs, overs
   const slugB = 'valid-second-job-2222';
   const slugC = 'valid-third-job-3333';
 
-  // Malformed later record in batch writes zero jobs to jobs.json.
   const malformedPayloads = [
     {
       status: 'ok',
@@ -1714,7 +1711,6 @@ test('readItviecAttended and validator reject wrong sites, malicious URLs, overs
   }
   assert.deepEqual(readDocument(home, 'jobs').jobs, {});
 
-  // Check, sign-in, offsite, prompt-injection, and wall title inside ok status return exit 3 and write nothing.
   for (const wallPayload of [
     { status: 'check', closedTab: true },
     { status: 'sign-in', closedTab: true },
@@ -1736,7 +1732,6 @@ test('readItviecAttended and validator reject wrong sites, malicious URLs, overs
   }
   assert.deepEqual(readDocument(home, 'jobs').jobs, {});
 
-  // Missing extension throws UserError with paste fallback and never retries.
   let extCalls = 0;
   await assert.rejects(
     () => readItviecAttended(home, {
@@ -1800,7 +1795,6 @@ test('createClaudeItviecReader uses Report 067 flags, clean temp cwd, scrubbed e
   assert.equal(existsSync(captured.cwd), false);
   assert.equal(existsSync(captured.env.CV_APPLY_ITVIEC_HOOK_POLICY), false);
 
-  // Scrubbed env keeps PATH/HOME/policy and omits credentials/session markers.
   assert.equal(captured.env.PATH, '/usr/bin:/bin');
   assert.equal(captured.env.HOME, '/tmp/user-home');
   assert.equal(captured.env.CLAUDECODE, undefined);
@@ -1808,7 +1802,6 @@ test('createClaudeItviecReader uses Report 067 flags, clean temp cwd, scrubbed e
   assert.equal(captured.env.ANTHROPIC_API_KEY, undefined);
   assert.equal(captured.env.GITHUB_TOKEN, undefined);
 
-  // Verify Report 067 lean flags and narrowed chrome tools.
   for (const flag of [
     '-p',
     '--chrome',
@@ -1834,13 +1827,31 @@ test('createClaudeItviecReader uses Report 067 flags, clean temp cwd, scrubbed e
   assert.deepEqual(allowed, ITVIEC_CHROME_ALLOWED_TOOLS);
   assert.equal(allowed.some((tool) => /computer|browser_repl|browser_batch|form_input|file_upload|cookies|request_user_tab/.test(tool)), false);
 
-  // Prompt includes only generated search URL and fixed rules.
   assert.ok(captured.input.includes('https://itviec.com/it-jobs?query=Flutter'));
   assert.equal(policySnapshot.mode, 'search');
   assert.equal(policySnapshot.maxNavigations, 3);
   assert.equal(policySnapshot.minDelayMs, 5000);
 
-  // Safe error handling never leaks stderr, prompt, or raw stdout, and never retries.
+  const extReader = createClaudeItviecReader({
+    runClaude: async () => ({
+      status: 0,
+      signal: null,
+      timedOut: false,
+      outputOverflow: false,
+      stdout: JSON.stringify({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        result: JSON.stringify({ status: 'extension-unavailable', closedTab: true }),
+      }),
+      stderr: '',
+    }),
+  });
+  assert.deepEqual(await extReader({ mode: 'url', url: 'https://itviec.com/it-jobs/senior-dev-1234' }), {
+    status: 'extension-unavailable',
+    closedTab: true,
+  });
+
   let failCount = 0;
   const failingReader = createClaudeItviecReader({
     runClaude: async (opts) => {
@@ -1865,11 +1876,12 @@ test('createClaudeItviecReader uses Report 067 flags, clean temp cwd, scrubbed e
   assert.equal(failCount, 1);
 });
 
-test('runNavHook enforces single tab, URL allowlist, page budget, and 5-second delay', (t) => {
+test('runNavHook enforces single tab, pinned tabId, URL allowlist, page budget, 5-second delay, and concurrent hook locking', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'cv-apply-nav-hook-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const policyPath = join(dir, 'policy.json');
   const stateFile = join(dir, 'nav-state.json');
+  const lockDir = join(dir, 'hook.lock');
   writeFileSync(policyPath, JSON.stringify({
     mode: 'search',
     expectedSearchUrl: 'https://itviec.com/it-jobs?query=Flutter',
@@ -1878,12 +1890,14 @@ test('runNavHook enforces single tab, URL allowlist, page budget, and 5-second d
     maxTabs: 1,
     minDelayMs: 5000,
     stateFile,
+    lockDir,
   }), { mode: 0o600 });
   const env = { CV_APPLY_ITVIEC_HOOK_POLICY: policyPath };
   let clockMs = 10000;
   const sleeps = [];
-  const callHook = (tool_name, tool_input) => runNavHook({
-    stdinText: JSON.stringify({ tool_name, tool_input }),
+  const callPre = (tool_name, tool_input) => runNavHook({
+    phase: 'pre',
+    stdinText: JSON.stringify({ hook_event_name: 'PreToolUse', tool_name, tool_input }),
     env,
     now: () => clockMs,
     sleepSync: (ms) => {
@@ -1891,23 +1905,80 @@ test('runNavHook enforces single tab, URL allowlist, page budget, and 5-second d
       clockMs += ms;
     },
   }).hookSpecificOutput.permissionDecision;
+  const callPost = (tool_name, tool_input, tool_response) => runNavHook({
+    phase: 'post',
+    stdinText: JSON.stringify({ hook_event_name: 'PostToolUse', tool_name, tool_input, tool_response }),
+    env,
+    now: () => clockMs,
+  });
 
-  assert.equal(callHook('mcp__claude-in-chrome__tabs_create_mcp', {}), 'allow');
-  assert.equal(callHook('mcp__claude-in-chrome__tabs_create_mcp', {}), 'deny');
-  assert.equal(callHook('mcp__claude-in-chrome__computer', {}), 'deny');
-  assert.equal(callHook('mcp__claude-in-chrome__navigate', { url: 'back' }), 'deny');
-  assert.equal(callHook('mcp__claude-in-chrome__navigate', { url: 'https://evil.com/' }), 'deny');
-  assert.equal(callHook('mcp__claude-in-chrome__navigate', { url: 'https://itviec.com/it-jobs/other-123' }), 'deny');
-  assert.equal(callHook('mcp__claude-in-chrome__navigate', { url: 'https://itviec.com/it-jobs?query=Flutter' }), 'allow');
+  assert.equal(callPre('mcp__claude-in-chrome__navigate', { tabId: 42, url: 'https://itviec.com/it-jobs?query=Flutter' }), 'deny');
+  assert.equal(callPre('mcp__claude-in-chrome__tabs_create_mcp', {}), 'allow');
+  assert.equal(callPre('mcp__claude-in-chrome__tabs_create_mcp', {}), 'deny');
+  callPost('mcp__claude-in-chrome__tabs_create_mcp', {}, { tabId: 42 });
+  assert.equal(callPre('mcp__claude-in-chrome__computer', { tabId: 42 }), 'deny');
+  assert.equal(callPre('mcp__claude-in-chrome__get_page_text', { tabId: 42 }), 'deny');
+  assert.equal(callPre('mcp__claude-in-chrome__navigate', { tabId: 99, url: 'https://itviec.com/it-jobs?query=Flutter' }), 'deny');
+  assert.equal(callPre('mcp__claude-in-chrome__navigate', { tabId: 42, url: 'back' }), 'deny');
+  assert.equal(callPre('mcp__claude-in-chrome__navigate', { tabId: 42, url: 'https://evil.com/' }), 'deny');
+  assert.equal(callPre('mcp__claude-in-chrome__navigate', { tabId: 42, url: 'https://itviec.com/it-jobs/other-123' }), 'deny');
+  assert.equal(callPre('mcp__claude-in-chrome__navigate', { tabId: 42, url: 'https://itviec.com/it-jobs?query=Flutter' }), 'allow');
+  callPost('mcp__claude-in-chrome__navigate', { tabId: 42, url: 'https://itviec.com/it-jobs?query=Flutter' }, 'Loaded');
+  assert.equal(callPre('mcp__claude-in-chrome__get_page_text', { tabId: 42 }), 'allow');
+  callPost('mcp__claude-in-chrome__get_page_text', { tabId: 42 }, 'RAW_PAGE_TEXT_MUST_NOT_PERSIST');
 
   clockMs += 1500;
-  assert.equal(callHook('mcp__claude-in-chrome__navigate', { url: 'https://itviec.com/it-jobs/flutter-dev-1001' }), 'allow');
+  assert.equal(callPre('mcp__claude-in-chrome__navigate', { tabId: 42, url: 'https://itviec.com/it-jobs/flutter-dev-1001' }), 'allow');
   assert.deepEqual(sleeps, [3500]);
-  assert.equal(callHook('mcp__claude-in-chrome__navigate', { url: 'https://itviec.com/it-jobs/flutter-dev-1001' }), 'deny');
+  callPost('mcp__claude-in-chrome__navigate', { tabId: 42, url: 'https://itviec.com/it-jobs/flutter-dev-1001' }, 'Loaded');
+  assert.equal(callPre('mcp__claude-in-chrome__navigate', { tabId: 42, url: 'https://itviec.com/it-jobs/flutter-dev-1001' }), 'deny');
 
   clockMs += 5000;
-  assert.equal(callHook('mcp__claude-in-chrome__navigate', { url: 'https://itviec.com/it-jobs/flutter-dev-1002' }), 'allow');
-  assert.equal(callHook('mcp__claude-in-chrome__navigate', { url: 'https://itviec.com/it-jobs/flutter-dev-1003' }), 'deny');
+  assert.equal(callPre('mcp__claude-in-chrome__navigate', { tabId: 42, url: 'https://itviec.com/it-jobs/flutter-dev-1002' }), 'allow');
+  assert.equal(callPre('mcp__claude-in-chrome__navigate', { tabId: 42, url: 'https://itviec.com/it-jobs/flutter-dev-1003' }), 'deny');
+  const savedStateText = readFileSync(stateFile, 'utf8');
+  assert.equal(savedStateText.includes('RAW_PAGE_TEXT_MUST_NOT_PERSIST'), false);
+
+  const concDir = mkdtempSync(join(tmpdir(), 'cv-apply-nav-conc-'));
+  t.after(() => rmSync(concDir, { recursive: true, force: true }));
+  const concPolicy = join(concDir, 'policy.json');
+  const concState = join(concDir, 'nav-state.json');
+  const concLock = join(concDir, 'hook.lock');
+  writeFileSync(concPolicy, JSON.stringify({
+    mode: 'url',
+    expectedSearchUrl: null,
+    allowedUrl: 'https://itviec.com/it-jobs/flutter-dev-1001',
+    maxNavigations: 1,
+    maxTabs: 1,
+    minDelayMs: 5000,
+    stateFile: concState,
+    lockDir: concLock,
+  }), { mode: 0o600 });
+  const readerScriptPath = fileURLToPath(new URL('../scripts/lib/itviec-reader.mjs', import.meta.url));
+  const runHookProc = (phase, payload) => new Promise((resolveProc, rejectProc) => {
+    const child = spawn(process.execPath, [readerScriptPath, '--nav-hook', '--hook-phase', phase], {
+      env: { PATH: process.env.PATH, CV_APPLY_ITVIEC_HOOK_POLICY: concPolicy },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let out = '';
+    child.stdout.on('data', (d) => { out += d.toString('utf8'); });
+    child.on('error', rejectProc);
+    child.on('close', (code) => resolveProc({ code, json: JSON.parse(out) }));
+    child.stdin.end(JSON.stringify(payload));
+  });
+  const [c1, c2] = await Promise.all([
+    runHookProc('pre', { hook_event_name: 'PreToolUse', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {} }),
+    runHookProc('pre', { hook_event_name: 'PreToolUse', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {} }),
+  ]);
+  const tabDecisions = [c1.json.hookSpecificOutput.permissionDecision, c2.json.hookSpecificOutput.permissionDecision].sort();
+  assert.deepEqual(tabDecisions, ['allow', 'deny']);
+  await runHookProc('post', { hook_event_name: 'PostToolUse', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {}, tool_response: 'Created new tab. Tab ID: 77' });
+  const [n1, n2] = await Promise.all([
+    runHookProc('pre', { hook_event_name: 'PreToolUse', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 77, url: 'https://itviec.com/it-jobs/flutter-dev-1001' } }),
+    runHookProc('pre', { hook_event_name: 'PreToolUse', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 77, url: 'https://itviec.com/it-jobs/flutter-dev-1001' } }),
+  ]);
+  const navDecisions = [n1.json.hookSpecificOutput.permissionDecision, n2.json.hookSpecificOutput.permissionDecision].sort();
+  assert.deepEqual(navDecisions, ['allow', 'deny']);
 });
 
 test('checkAttendedHost requires live interactive Claude Code terminal evidence and refuses unattended, CI, scheduled, and other agents', () => {
@@ -1958,4 +2029,189 @@ test('CLI source read itviec rejects unattended, missing --live, unsupported fla
     const res = runCli(home, args);
     assert.equal(res.status, 2, args.join(' '));
   }
+});
+
+test('CV_APPLY_SCHEDULED_RUN=1 refuses before host acceptance, consent, or reader even with --live and saved consent', async (t) => {
+  const home = makeItviecHome(t);
+  updateDocument(home, 'config', (config) => {
+    enableSource(config, 'itviec', READER_NOW);
+    config.sources.itviec.readerRiskAcceptedAt = READER_NOW;
+  });
+  const validEnv = { CLAUDECODE: '1', CLAUDE_CODE_CHILD_SESSION: '1', CV_APPLY_SCHEDULED_RUN: '1' };
+  const interactiveChain = (pid) => (pid === 200 ? { ppid: 1, tty: 'ttys012', args: 'claude --chrome' } : null);
+  assert.equal(checkAttendedHost({ env: validEnv, platform: 'darwin', ppid: 200, inspectProcess: interactiveChain }).ok, false);
+
+  let hostCalls = 0;
+  let readerCalls = 0;
+  await assert.rejects(
+    () => readItviecAttended(home, {
+      live: true,
+      url: 'https://itviec.com/it-jobs/senior-flutter-dev-1234',
+      acceptRisk: true,
+      now: READER_NOW,
+      env: validEnv,
+      hostCheck: () => {
+        hostCalls += 1;
+        return { ok: true };
+      },
+      read: async () => {
+        readerCalls += 1;
+        return { status: 'ok', closedTab: true, job: { url: 'https://itviec.com/it-jobs/senior-flutter-dev-1234', title: 'T', company: 'C', description: LONG_ITVIEC_DESC } };
+      },
+    }),
+    UserError,
+  );
+  assert.equal(hostCalls, 0);
+  assert.equal(readerCalls, 0);
+});
+
+test('createClaudeItviecReader enforces PreToolUse/PostToolUse tabId, reads, navigations, and close evidence', async () => {
+  const promptSearch = buildItviecReaderPrompt({ mode: 'search', keyword: 'Flutter', searchUrl: 'https://itviec.com/it-jobs?query=Flutter' });
+  assert.equal(promptSearch.includes('Use only https://itviec.com/it-jobs.'), false);
+  assert.equal(promptSearch.includes('"null"'), false);
+
+  const okEnvelope = (inner) => ({
+    status: 0,
+    signal: null,
+    timedOut: false,
+    outputOverflow: false,
+    stdout: JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: JSON.stringify(inner) }),
+    stderr: '',
+  });
+  const slug1 = 'flutter-engineer-northwind-1001';
+  const slug2 = 'dart-engineer-acme-1002';
+
+  const inactiveHookReader = createClaudeItviecReader({
+    runClaude: async () => okEnvelope({
+      status: 'ok',
+      closedTab: true,
+      listUrl: 'https://itviec.com/it-jobs?query=Flutter',
+      listTitle: 'Flutter Jobs',
+      jobs: [{ url: `https://itviec.com/it-jobs/${slug1}`, title: 'Flutter', company: 'Northwind', location: null, workType: null }],
+      details: [],
+    }),
+  });
+  await assert.rejects(
+    () => inactiveHookReader({ mode: 'search', keyword: 'Flutter', searchUrl: 'https://itviec.com/it-jobs?query=Flutter' }),
+    (err) => err instanceof UserError && /job add/.test(err.message),
+  );
+
+  const simulateRun = (steps) => createClaudeItviecReader({
+    runClaude: async (opts) => {
+      const settings = JSON.parse(readFileSync(opts.args[opts.args.indexOf('--settings') + 1], 'utf8'));
+      assert.ok(Array.isArray(settings.hooks?.PreToolUse));
+      assert.ok(Array.isArray(settings.hooks?.PostToolUse));
+      let clockMs = 10000;
+      const hookEnv = { CV_APPLY_ITVIEC_HOOK_POLICY: opts.env.CV_APPLY_ITVIEC_HOOK_POLICY };
+      for (const step of steps) {
+        if (step.advanceMs) clockMs += step.advanceMs;
+        const pre = runNavHook({
+          phase: 'pre',
+          stdinText: JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: step.tool, tool_input: step.input }),
+          env: hookEnv,
+          now: () => clockMs,
+          sleepSync: (ms) => { clockMs += ms; },
+        });
+        assert.equal(pre.hookSpecificOutput.permissionDecision, step.expectPre ?? 'allow', `${step.tool}`);
+        if (pre.hookSpecificOutput.permissionDecision === 'allow' && step.response !== undefined) {
+          runNavHook({
+            phase: 'post',
+            stdinText: JSON.stringify({ hook_event_name: 'PostToolUse', tool_name: step.tool, tool_input: step.input, tool_response: step.response }),
+            env: hookEnv,
+            now: () => clockMs,
+            sleepSync: (ms) => { clockMs += ms; },
+          });
+        }
+      }
+      return okEnvelope(steps.finalInner);
+    },
+  });
+
+  const noTabBeforeNav = simulateRun(Object.assign([
+    { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: 'https://itviec.com/it-jobs?query=Flutter' }, expectPre: 'deny' },
+  ], { finalInner: { status: 'ok', closedTab: true, listUrl: 'https://itviec.com/it-jobs?query=Flutter', listTitle: 'Jobs', jobs: [], details: [] } }));
+  await assert.rejects(() => noTabBeforeNav({ mode: 'search', keyword: 'Flutter', searchUrl: 'https://itviec.com/it-jobs?query=Flutter' }), UserError);
+
+  const badCreateFormat = simulateRun(Object.assign([
+    { tool: 'mcp__claude-in-chrome__tabs_create_mcp', input: {}, response: 'Unexpected plain text' },
+    { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: 'https://itviec.com/it-jobs?query=Flutter' }, expectPre: 'deny' },
+  ], { finalInner: { status: 'ok', closedTab: true, listUrl: 'https://itviec.com/it-jobs?query=Flutter', listTitle: 'Jobs', jobs: [], details: [] } }));
+  await assert.rejects(
+    () => badCreateFormat({ mode: 'search', keyword: 'Flutter', searchUrl: 'https://itviec.com/it-jobs?query=Flutter' }),
+    (err) => err instanceof UserError && /job add/.test(err.message),
+  );
+
+  const mismatchedTab = simulateRun(Object.assign([
+    { tool: 'mcp__claude-in-chrome__tabs_create_mcp', input: {}, response: 'Created new tab. Tab ID: 42' },
+    { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 99, url: 'https://itviec.com/it-jobs?query=Flutter' }, expectPre: 'deny' },
+    { tool: 'mcp__claude-in-chrome__navigate', input: { url: 'https://itviec.com/it-jobs?query=Flutter' }, expectPre: 'deny' },
+    { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: 'https://itviec.com/it-jobs?query=Flutter' }, response: 'Loaded' },
+    { tool: 'mcp__claude-in-chrome__get_page_text', input: { tabId: 99 }, expectPre: 'deny' },
+    { tool: 'mcp__claude-in-chrome__get_page_text', input: { tabId: 42 }, response: 'list text' },
+    { tool: 'mcp__claude-in-chrome__tabs_close_mcp', input: { tabId: 99 }, expectPre: 'deny' },
+  ], { finalInner: { status: 'ok', closedTab: true, listUrl: 'https://itviec.com/it-jobs?query=Flutter', listTitle: 'Jobs', jobs: [], details: [] } }));
+  await assert.rejects(() => mismatchedTab({ mode: 'search', keyword: 'Flutter', searchUrl: 'https://itviec.com/it-jobs?query=Flutter' }), UserError);
+
+  const fabricatedDetail = simulateRun(Object.assign([
+    { tool: 'mcp__claude-in-chrome__tabs_create_mcp', input: {}, response: [{ type: 'text', text: 'Created new tab. Tab ID: 42' }] },
+    { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: 'https://itviec.com/it-jobs?query=Flutter' }, response: 'Loaded' },
+    { tool: 'mcp__claude-in-chrome__get_page_text', input: { tabId: 42 }, response: 'list text' },
+    { tool: 'mcp__claude-in-chrome__tabs_close_mcp', input: { tabId: 42 }, response: 'Closed' },
+  ], {
+    finalInner: {
+      status: 'ok',
+      closedTab: true,
+      listUrl: 'https://itviec.com/it-jobs?query=Flutter',
+      listTitle: 'Jobs',
+      jobs: [{ url: `https://itviec.com/it-jobs/${slug1}`, title: 'Flutter', company: 'Northwind', location: null, workType: null }],
+      details: [{ url: `https://itviec.com/it-jobs/${slug1}`, description: LONG_ITVIEC_DESC }],
+    },
+  }));
+  await assert.rejects(() => fabricatedDetail({ mode: 'search', keyword: 'Flutter', searchUrl: 'https://itviec.com/it-jobs?query=Flutter' }), UserError);
+
+  const validSequence = simulateRun(Object.assign([
+    { tool: 'mcp__claude-in-chrome__tabs_create_mcp', input: {}, response: [{ type: 'text', text: 'Created new tab. Tab ID: 42' }] },
+    { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: 'https://itviec.com/it-jobs?query=Flutter' }, response: 'Loaded' },
+    { tool: 'mcp__claude-in-chrome__get_page_text', input: { tabId: 42 }, response: 'list text' },
+    { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: `https://itviec.com/it-jobs/${slug1}` }, advanceMs: 5000, response: 'Loaded' },
+    { tool: 'mcp__claude-in-chrome__read_page', input: { tabId: 42 }, response: 'detail tree' },
+    { tool: 'mcp__claude-in-chrome__tabs_close_mcp', input: { tabId: 42 }, response: 'Closed' },
+  ], {
+    finalInner: {
+      status: 'ok',
+      closedTab: true,
+      listUrl: 'https://itviec.com/it-jobs?query=Flutter',
+      listTitle: 'Jobs',
+      jobs: [
+        { url: `https://itviec.com/it-jobs/${slug1}`, title: 'Flutter', company: 'Northwind', location: null, workType: null },
+        { url: `https://itviec.com/it-jobs/${slug2}`, title: 'Dart', company: 'Acme', location: null, workType: null },
+      ],
+      details: [{ url: `https://itviec.com/it-jobs/${slug1}`, description: LONG_ITVIEC_DESC }],
+    },
+  }));
+  const validRes = await validSequence({ mode: 'search', keyword: 'Flutter', searchUrl: 'https://itviec.com/it-jobs?query=Flutter' });
+  assert.equal(validRes.status, 'ok');
+  assert.equal(validRes.details.length, 1);
+});
+
+test('runClaudeProcess handles early exit without uncaught EPIPE and bounds overflow allocation', async () => {
+  const earlyExit = await runClaudeProcess({
+    bin: process.execPath,
+    args: ['-e', 'process.exit(0)'],
+    cwd: tmpdir(),
+    env: { PATH: process.env.PATH },
+    input: 'x'.repeat(256 * 1024),
+  });
+  assert.equal(earlyExit.status, 0);
+
+  const overflow = await runClaudeProcess({
+    bin: process.execPath,
+    args: ['-e', 'process.stdout.write("a".repeat(8192))'],
+    cwd: tmpdir(),
+    env: { PATH: process.env.PATH },
+    input: '',
+    maxBytes: 1024,
+  });
+  assert.equal(overflow.outputOverflow, true);
+  assert.equal(overflow.stdout.length <= 1024, true);
 });
