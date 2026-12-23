@@ -123,6 +123,28 @@ for (const [name, command] of Object.entries(REFUSED_SHAPES)) {
   });
 }
 
+for (const text of [';', '&&', '||', '|', '&', '<', '>', '*', '~', '(', '#', '$()', '`']) {
+  for (const quote of ['"', "'"]) {
+    test(`the checker refuses ${text} inside ${quote} quotes`, () => {
+      assert.equal(decide(bash(run(`job show ${quote}a${text}b${quote}`))), 'deny');
+      assert.equal(decide(bash(run(`question list --job=${quote}a${text}b${quote}`))), 'deny');
+    });
+  }
+}
+
+test('a quoted word takes plain characters and spaces, and only the script path may hold others', () => {
+  const scriptPath = '/opt/cv (beta) & co/cv-apply.mjs';
+  const decision = (command) => decideToolUse(bash(command), { scriptPath, nodePath: NODE }).decision;
+  for (const quote of ['"', "'"]) {
+    const script = `node ${quote}${scriptPath}${quote}`;
+    assert.equal(decision(`${script} status`), 'allow');
+    assert.equal(decision(`${script} job show ${quote}a b${quote}`), 'allow');
+    assert.equal(decision(`${script} job show ${quote}${quote}`), 'deny');
+    assert.equal(decision(`${script} question list --job=${quote}${quote}`), 'deny');
+    assert.equal(decision(`${script} job show ${quote}${scriptPath}${quote}`), 'deny');
+  }
+});
+
 const REFUSED_COMMANDS = [
   'question answer', 'question forget q1', 'question sync', 'question sync record', 'question options greenhouse:1 q1 --search x',
   'question standard set', 'question standard forget salary', 'priorities sync', 'priorities install',

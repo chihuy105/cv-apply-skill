@@ -233,7 +233,7 @@ test('schedule on writes private files and loads the job with launchctl', async 
   const notice = result.notice.join(' ');
   assert.match(notice, /Every day at 09:10/);
   assert.match(notice, /Example Net \(AS64500\)/);
-  assert.match(notice, /ipinfo\.io/);
+  assert.match(notice, /ipinfo\.io which operator the Mac is on \(up to 5 times when a lookup fails\)/);
   assert.match(notice, /schedule off/);
   assert.deepEqual(world.launchctlCalls(), [
     ['bootout', `gui/501/${world.label}`],
@@ -282,8 +282,8 @@ test('schedule on with --any-network looks nothing up', async (t) => {
 });
 
 const UNSUPPORTED = {
-  'another system': (world) => ({ platform: 'linux' }),
-  'no claude command': (world) => ({ env: { PATH: '/nonexistent' } }),
+  'another system': () => ({ platform: 'linux' }),
+  'no claude command': () => ({ env: { PATH: '/nonexistent' } }),
   'no plugin install': (world) => { world.plugins = []; return {}; },
   'a disabled plugin': (world) => { world.plugins[0].enabled = false; return {}; },
   'a plugin in another folder': (world) => { world.plugins[0].installPath = world.dir; return {}; },
@@ -899,7 +899,7 @@ test('the agent command is narrow and carries the checker only in its own settin
   assert.equal(valueOf('--output-format'), 'stream-json');
   assert.equal(valueOf('--plugin-dir'), '/s k');
   assert.equal(valueOf('--tools'), 'Bash,Read,Agent,Skill,ToolSearch');
-  assert.deepEqual(args.filter((arg, index) => args[index - 1] === '--add-dir'), ['/s k', '/data/submissions']);
+  assert.deepEqual(args.filter((_, index) => args[index - 1] === '--add-dir'), ['/s k', '/data/submissions']);
   assert.doesNotMatch(args.join('\n'), /bypass|dangerously|acceptEdits/i);
   const allowed = args.slice(args.indexOf('--allowedTools') + 1, args.indexOf('--disallowedTools'));
   assert.equal(allowed.some((rule) => /^Bash/.test(rule) || rule === '*'), false);
@@ -981,7 +981,7 @@ test('the report line covers skipped, missed, not yet due, running and interrupt
   scheduled(world, { enabledAt: '2026-12-08T08:00:00.000Z' });
   assert.equal(summary(world, '2026-12-10T09:20:00.000Z').state, 'waiting');
   const missed = summary(world);
-  assert.equal(missed.line, 'The daily round set for 09:10 did not start today; the Mac was off, asleep or signed out.');
+  assert.equal(missed.line, 'The daily round set for 09:10 did not start today; the Mac may have been off, asleep or signed out, and schedule status shows whether something is wrong with the job.');
   assert.deepEqual(missed.missedDates, ['2026-12-10', '2026-12-09', '2026-12-08']);
   addRun(world, { outcome: 'skipped', reason: 'other-network', detail: 'This Mac was on another network (Other Net, AS64501).' });
   const skipped = summary(world);

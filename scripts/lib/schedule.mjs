@@ -395,7 +395,7 @@ function scheduleNotice({ time, timeZone, network }) {
       ? 'The round stops outside 09:00-19:00, on a LinkedIn warning, and when this Mac is not on the recorded network.'
       : 'The round stops outside 09:00-19:00 and on a LinkedIn warning.',
     network
-      ? `The recorded network is ${network.name} (AS${network.asn}). Before each round cv-apply asks ipinfo.io once which operator the Mac is on, which shows that service the Mac's public IP address and nothing else.`
+      ? `The recorded network is ${network.name} (AS${network.asn}). Before each round cv-apply asks ipinfo.io which operator the Mac is on (up to 5 times when a lookup fails), which shows that service the Mac's public IP address and nothing else.`
       : 'With --any-network the network is not checked, so a round starts on any network.',
     'A round changes no settings and writes no answers, so jobs with open questions wait for you.',
     'Turn it off with schedule off; autopilot off also stops rounds.',
@@ -605,7 +605,7 @@ function summarize(doc, { now, timeZone, alive }) {
   const run = shownRun(runs, today);
   let described;
   if (run) described = describeRun(run, { timeZone, alive });
-  else if (missedDates.includes(today)) described = { state: 'missed', line: `The daily round set for ${job.time} did not start today; the Mac was off, asleep or signed out.` };
+  else if (missedDates.includes(today)) described = { state: 'missed', line: `The daily round set for ${job.time} did not start today; the Mac may have been off, asleep or signed out, and schedule status shows whether something is wrong with the job.` };
   else described = { state: 'waiting', line: `The daily round set for ${job.time} has not run yet today.` };
   return { on: true, time: job.time, state: described.state, line: described.line, lastRun, missedDates };
 }

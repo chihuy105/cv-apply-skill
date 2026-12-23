@@ -136,15 +136,18 @@ const UNSAFE_QUOTED = /["'\\$`!\n]/;
 const OPTION_PREFIX = /^--[A-Za-z][A-Za-z0-9-]*=$/;
 const HEREDOC_MARKER = /^ <<'([A-Za-z_][A-Za-z0-9_]*)'$/;
 
-function readQuoted(line, start) {
+const isPlainText = (text) => text !== '' && [...text].every((char) => char === ' ' || BARE_CHARACTER.test(char));
+
+function readQuoted(line, start, exact = null) {
   const close = line.indexOf(line[start], start + 1);
   if (close < 0) return null;
   const inner = line.slice(start + 1, close);
-  return UNSAFE_QUOTED.test(inner) ? null : { value: inner, end: close + 1 };
+  if (UNSAFE_QUOTED.test(inner) || !(inner === exact || isPlainText(inner))) return null;
+  return { value: inner, end: close + 1 };
 }
 
-function readWord(line, start) {
-  if (line[start] === '"' || line[start] === "'") return readQuoted(line, start);
+function readWord(line, start, exact) {
+  if (line[start] === '"' || line[start] === "'") return readQuoted(line, start, exact);
   let end = start;
   while (end < line.length && BARE_CHARACTER.test(line[end])) end += 1;
   const bare = line.slice(start, end);
@@ -164,7 +167,7 @@ export function parseScheduledCommand(text, { scriptPath, nodePath }) {
   let position = 0;
   let tag = null;
   for (;;) {
-    const word = readWord(line, position);
+    const word = readWord(line, position, words.length === 1 ? scriptPath : null);
     if (!word) return null;
     words.push(word.value);
     position = word.end;

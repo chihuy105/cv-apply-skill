@@ -191,7 +191,8 @@ The unattended agent may run only single cv-apply commands from a fixed list, us
 Everything else is refused, including changing settings, the cap, search profiles, saved answers, AI-written answers or the schedule itself, and a call is also refused when the checker cannot run.
 
 The Mac must be on and signed in.
-When it sleeps at the set time, the round starts on wake, and a day it was off or signed out is shown as missed.
+When it sleeps at the set time, the round starts on wake.
+A day without a record of a start is shown as missed: the round did not start, the Mac may have been off, asleep or signed out, and `<cv-apply> schedule status` shows whether something is wrong with the job.
 A round is stopped at 19:00 or after 3 hours.
 It uses the user's own Claude Code plan.
 
