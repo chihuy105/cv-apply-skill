@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { UserError, readDocument, updateDocument } from './store.mjs';
-import { SOURCES, VN_SOURCES, identifyJobUrl } from './sources.mjs';
+import { ITVIEC_JOB_SLUG, SOURCES, VN_SOURCES, identifyJobUrl } from './sources.mjs';
 import { cleanText, decodeEntities, toText, innerOfElementAt, findByClass, mergeJobs, appliedJobIds } from './jobs.mjs';
 import { cleanDescription, greenhouseContentText, htmlToText } from './descriptions.mjs';
 import { readRobots, robotsAllows, robotsUrlFor, keywordText, MAX_CRAWL_DELAY_MS } from './ats.mjs';
@@ -81,25 +81,50 @@ function hasJobContent(source, html) {
   return source === 'itviec' ? ITVIEC_CONTENT.test(html ?? '') : TOPDEV_CONTENT.test(html ?? '');
 }
 
+const ALLOWED_BOARD_ORIGINS = {
+  itviec: new Set(['https://itviec.com', 'https://www.itviec.com']),
+  topdev: new Set(['https://topdev.vn', 'https://www.topdev.vn']),
+};
+const ITVIEC_KEYWORD_SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/i;
+
+function parseAllowedBoardUrl(source, rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port) return null;
+    if (!ALLOWED_BOARD_ORIGINS[source]?.has(parsed.origin)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function unexpectedAddressLabel(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return 'a page that is not a web address';
+  }
+  if (parsed.protocol !== 'https:') {
+    if (parsed.hostname) return `${parsed.protocol}//${parsed.hostname}`;
+    return parsed.protocol === 'about:' ? 'about:blank' : `a ${parsed.protocol} page`;
+  }
+  if (parsed.username || parsed.password) return 'an address with login credentials';
+  if (parsed.port) return `${parsed.hostname}:${parsed.port}`;
+  return parsed.hostname || 'a page that is not a web address';
+}
+
 export function classifyVnWall({ source, url, title, html, kind = 'search' }) {
   const label = SOURCES[source].label;
-  let host = null;
-  let pathname = '';
-  try {
-    const parsedUrl = new URL(url);
-    host = parsedUrl.hostname;
-    pathname = parsedUrl.pathname;
-  } catch {
-    host = null;
-  }
-  const own = VN_SOURCE_TERMS[source].host;
-  if (host !== own && host !== `www.${own}`) {
+  const parsedUrl = parseAllowedBoardUrl(source, url);
+  if (!parsedUrl) {
     return {
       state: 'blocked',
-      reason: `${label} sent cv-apply to ${host ?? 'a page that is not a web address'} instead of ${kind === 'detail' ? 'its own page' : 'its search page'}.`,
+      reason: `${label} sent cv-apply to ${unexpectedAddressLabel(url)} instead of ${kind === 'detail' ? 'its own page' : 'its search page'}.`,
       userCheck: false,
     };
   }
+  const pathname = parsedUrl.pathname;
   const cleanTitle = cleanText(title).slice(0, 120);
   if (
     SIGN_IN_PATH.test(pathname)
@@ -134,6 +159,33 @@ export function detectWall({ source, url, title, html, kind = 'search' }) {
 }
 
 export const ITVIEC_CHECK_URL = 'https://itviec.com/it-jobs';
+const ITVIEC_CHECK_ORIGIN = new URL(ITVIEC_CHECK_URL).origin;
+
+function isItviecSearchRoute(parsedUrl) {
+  if (!parsedUrl || parsedUrl.origin !== ITVIEC_CHECK_ORIGIN) return false;
+  if (parsedUrl.protocol !== 'https:' || parsedUrl.username || parsedUrl.password || parsedUrl.port) return false;
+  const parts = parsedUrl.pathname.split('/').filter(Boolean);
+  if (parts.length === 1) return parts[0] === 'it-jobs';
+  if (parts.length === 2 && parts[0] === 'it-jobs') {
+    return ITVIEC_KEYWORD_SLUG.test(parts[1]) && !ITVIEC_JOB_SLUG.test(parts[1].toLowerCase());
+  }
+  return false;
+}
+
+function canonicalLinks(html, baseUrl) {
+  const urls = [];
+  for (const linkMatch of String(html ?? '').matchAll(/<link\b[^>]*>/gi)) {
+    const tag = linkMatch[0];
+    const rel = attrAny(tag, 'rel');
+    if (!rel || !rel.toLowerCase().split(/\s+/).includes('canonical')) continue;
+    const href = attrAny(tag, 'href');
+    if (!href) continue;
+    try {
+      urls.push(new URL(decodeEntities(href), baseUrl));
+    } catch {}
+  }
+  return urls;
+}
 
 export function requireCheckSource(source) {
   if (source !== 'itviec') throw new UserError('Only ITviec has a check the user can pass by hand; use source check itviec.');
@@ -156,11 +208,31 @@ export async function finishCheckWindow({ source, browser }) {
   let reason = null;
   try {
     const url = browser.url();
-    reason = detectWall({ source, url, title: browser.title(), html: browser.bodyHtml() });
+    const title = browser.title();
+    const html = browser.bodyHtml();
+    if (typeof url !== 'string' || typeof title !== 'string' || typeof html !== 'string') {
+      reason = 'cv-apply could not read the ITviec window.';
+    } else {
+      reason = detectWall({ source, url, title, html });
+      if (reason === null) {
+        const parsedUrl = parseAllowedBoardUrl(source, url);
+        if (!isItviecSearchRoute(parsedUrl)) {
+          reason = 'ITviec is not showing an ITviec job search results page yet; stay on https://itviec.com/it-jobs and make sure job listings are visible before running --done.';
+        } else if (canonicalLinks(html, url).some((canon) => !isItviecSearchRoute(canon))) {
+          reason = 'ITviec did not show a consistent job search results page yet; stay on https://itviec.com/it-jobs and make sure job listings are visible before running --done.';
+        } else {
+          const recognized = recognizeItviecSearch(html);
+          if (recognized.header === null || recognized.total === null || recognized.total <= 0 || recognized.parsedCards.cards.length === 0) {
+            reason = 'ITviec has not shown job search listings yet; wait for the job listings on https://itviec.com/it-jobs to load before running --done.';
+          }
+        }
+      }
+    }
   } catch (error) {
     reason = `cv-apply could not read the ITviec window: ${error instanceof Error ? error.message : String(error)}`;
+  } finally {
+    try { browser.close(); } catch {}
   }
-  try { browser.close(); } catch {}
   return { source, cleared: reason === null, reason };
 }
 
@@ -323,15 +395,9 @@ export function parseItviecJobPage(html, { finalUrl, expectedSourceId } = {}) {
   if (!urlIdentity || urlIdentity.source !== 'itviec' || (expectedSourceId && urlIdentity.sourceId !== expectedSourceId)) {
     return { ok: false, reason: 'wrong-page', description: null, workType: null };
   }
-  for (const linkMatch of sourceHtml.matchAll(/<link\b[^>]*>/gi)) {
-    const tag = linkMatch[0];
-    const rel = attrAny(tag, 'rel');
-    if (!rel || !rel.toLowerCase().split(/\s+/).includes('canonical')) continue;
-    const href = attrAny(tag, 'href');
-    if (!href) continue;
+  for (const canonUrl of canonicalLinks(sourceHtml, finalUrl)) {
     try {
-      const canonUrl = new URL(decodeEntities(href), finalUrl).toString();
-      const canonId = identifyJobUrl(canonUrl);
+      const canonId = identifyJobUrl(canonUrl.toString());
       if (canonId.source === 'itviec' && expectedSourceId && canonId.sourceId !== expectedSourceId) {
         return { ok: false, reason: 'wrong-job', description: null, workType: null };
       }
@@ -450,13 +516,19 @@ function itviecCards(html) {
   return { cards: dedupe(cards), invalid };
 }
 
-export function parseItviecSearch(html, { keyword, finalUrl }) {
-  const header = findByClass(html, 'headline-total-jobs');
+function recognizeItviecSearch(html) {
+  const sourceHtml = String(html ?? '');
+  const header = findByClass(sourceHtml, 'headline-total-jobs');
   const shown = header === null ? '' : toText(findByClass(header, 'text-it-red'));
   const totalText = header === null ? null : /^\s*([\d,.]+)/.exec(toText(header))?.[1] ?? null;
   const total = totalText === null ? null : Number(totalText.replace(/[,.]/g, ''));
-  const noResultText = /The job you(?:'|&#39;|&apos;|’|&#x27;)re looking for doesn(?:'|&#39;|&apos;|’|&#x27;)t exist/i.test(html);
-  const parsedCards = itviecCards(html);
+  const noResultText = /The job you(?:'|&#39;|&apos;|’|&#x27;)re looking for doesn(?:'|&#39;|&apos;|’|&#x27;)t exist/i.test(sourceHtml);
+  const parsedCards = itviecCards(sourceHtml);
+  return { header, shown, total, noResultText, parsedCards };
+}
+
+export function parseItviecSearch(html, { keyword, finalUrl }) {
+  const { header, shown, total, noResultText, parsedCards } = recognizeItviecSearch(html);
   let urlSearchKept = false;
   try {
     const url = new URL(finalUrl);
@@ -574,10 +646,10 @@ export const ROBOTS_ATTEMPTS = 3;
 export const ROBOTS_RETRY_MS = 2000;
 
 async function readRobotsWithRetry(host, fetchImpl, sleep) {
-  let result = await readRobots(host, fetchImpl);
-  for (let attempt = 1; attempt < ROBOTS_ATTEMPTS && result.error && !/\(HTTP \d+\)$/.test(result.error); attempt += 1) {
+  let result = await readRobots(host, fetchImpl, { strict: true });
+  for (let attempt = 1; attempt < ROBOTS_ATTEMPTS && result.error && result.transient === true; attempt += 1) {
     await sleep(ROBOTS_RETRY_MS);
-    result = await readRobots(host, fetchImpl);
+    result = await readRobots(host, fetchImpl, { strict: true });
   }
   return result;
 }
@@ -783,7 +855,7 @@ export async function readVnSource({ source, profiles, summary, found, browser =
   }
   const robotsResult = await readRobotsWithRetry(terms.host, fetchImpl, sleep);
   if (robotsResult.error) {
-    const reason = source === 'topdev' && !/\(HTTP \d+\)$/.test(robotsResult.error)
+    const reason = source === 'topdev' && robotsResult.transient === true
       ? 'TopDev could not be reached from this network after 3 tries, so TopDev was skipped for this run. Try again later or paste a TopDev job link and description to add it by hand.'
       : `robots.txt could not be checked, so ${label} was not read: ${robotsResult.error}.`;
     for (const entry of entries) { entry.status = 'error'; entry.reason = reason; }
