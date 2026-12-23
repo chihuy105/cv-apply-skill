@@ -58,7 +58,8 @@ import {
 import { classifyLinkedInPage, hasSessionCookie, readLinkedInAccess, resumeLinkedInRest, updateLinkedInAccess } from './lib/linkedin-guard.mjs';
 import { clearRequestedDetailJobs, listRequestedDetailJobs, requestDetailJobs } from './lib/linkedin-detail.mjs';
 import { BrowserError, createAgentBrowser, discover, withRunLock } from './lib/discover.mjs';
-import { VN_SOURCE_TERMS, applyFallback, finishCheckWindow, openCheckWindow, planFallback, requireCheckSource } from './lib/vn-boards.mjs';
+import { VN_SOURCE_TERMS, applyFallback, planFallback } from './lib/vn-boards.mjs';
+import { assertAttendedReaderPreflight, readItviecAttended } from './lib/itviec-reader.mjs';
 import { checkChromeSession, chromeScript, ingestChromeDetails, ingestChromeRun, planChromeDetails, planChromeRun, validateReadEntry } from './lib/chrome.mjs';
 import { addManualJobFromInput } from './lib/manual.mjs';
 import { forgetDescription, showJob } from './lib/descriptions.mjs';
@@ -254,7 +255,7 @@ const USAGE = `Usage: cv-apply <command>
   board remove-preset <vietnam-it|apac-remote-it>...
   source on <itviec|topdev>
   source off <itviec|topdev>
-  source check itviec [--done]
+  source read itviec --live (--search <keyword> | --url <jobUrl>) [--accept-risk]
   source discard-profile itviec
   source list
   inbox status
@@ -543,6 +544,9 @@ async function run(argv) {
   }
   if (values.until !== undefined && !(command === 'schedule' && sub === 'wait')) {
     throw new UserError('--until applies only to schedule wait.');
+  }
+  if (values.live === true && !(command === 'source' && sub === 'read')) {
+    throw new UserError('--live applies only to source read itviec.');
   }
   if (values.plain === true && !(command === 'autopilot' && sub === 'preview' && rest.length === 0)) {
     throw new UserError('--plain applies only to autopilot preview.');
@@ -1398,24 +1402,28 @@ async function run(argv) {
         })));
         return 0;
       }
-      if (sub === 'check' && rest.length === 1) {
-        const source = rest[0];
-        requireCheckSource(source);
-        const outcome = await withRunLock(home, async () => {
-          const config = readDocument(home, 'config');
-          const { session, profileDir } = siteBrowserProfile(home, source, config);
-          const browser = createAgentBrowser({
-            bin: process.env.CV_APPLY_AGENT_BROWSER || 'agent-browser',
-            session,
-            profileDir,
-            headed: true,
-          });
-          if (values.done) {
-            const result = await finishCheckWindow({ source, browser });
-            return { result, exitCode: result.cleared ? 0 : 3 };
+      if (sub === 'check') {
+        throw new UserError('source check is retired; ITviec no longer opens an agent-browser check window. Use source read itviec --live (--search <keyword> | --url <jobUrl>) in a live Claude Code chat with Claude in Chrome, or paste the job link and description with job add.');
+      }
+      if (sub === 'read' && rest.length === 1) {
+        const allowedSourceReadOptions = new Set(['live', 'search', 'url', 'accept-risk', 'unattended']);
+        for (const [key, value] of Object.entries(values)) {
+          if (value !== undefined && !allowedSourceReadOptions.has(key)) {
+            throw new UserError(`--${key} is not accepted by source read itviec.`);
           }
-          return { result: await openCheckWindow({ source, browser }), exitCode: 0 };
-        });
+        }
+        const source = rest[0];
+        if (source !== 'itviec') {
+          throw new UserError('Only ITviec supports source read itviec; TopDev stays on discover or job add.');
+        }
+        assertAttendedReaderPreflight({ live: values.live === true, unattended: values.unattended === true });
+        const outcome = await withRunLock(home, () => readItviecAttended(home, {
+          live: values.live === true,
+          unattended: values.unattended === true,
+          search: values.search,
+          url: values.url,
+          acceptRisk: values['accept-risk'] === true,
+        }));
         print(outcome.result);
         return outcome.exitCode;
       }

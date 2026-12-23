@@ -8,6 +8,7 @@ export const CLI_OPTIONS = {
   title: { type: 'string' },
   'cookies-stdin': { type: 'boolean' },
   'accept-risk': { type: 'boolean' },
+  live: { type: 'boolean' },
   'accept-upload': { type: 'boolean' },
   prepare: { type: 'boolean' },
   'inbox-approved': { type: 'boolean' },

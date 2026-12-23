@@ -958,7 +958,7 @@ async function readDescriptionsOneByOne({ home, summary, sources, candidates, it
   }
   for (const note of saver.counts.errors) noteDescriptions(summary, note);
 
-  const itviecSource = sources.find((entry) => entry.source === 'itviec');
+  const itviecSource = sources.find((entry) => entry.source === 'itviec' && typeof entry.describe === 'function');
   if (itviecSource) {
     let itviecResult = emptyItviecPagesResult();
     if (typeof itviecSource.describe === 'function') {
@@ -1202,12 +1202,14 @@ export async function discover({
       if (wanted.has(key) && !onSources.has(key)) throw new UserError(`${SOURCES[key].label} is turned off; turn it on with source on ${key}, or leave out --source ${key}.`);
     }
   }
-  const activeVnSources = listSources(config).filter(({ source, on }) => on && (wanted === null || wanted.has(source)));
+  const enabledVnSources = listSources(config).filter(({ source, on }) => on && (wanted === null || wanted.has(source)));
+  const itviecSkipped = enabledVnSources.some(({ source }) => source === 'itviec');
+  const activeVnSources = enabledVnSources.filter(({ source }) => source !== 'itviec');
   const browserReady = Boolean(agentBrowserVersion) && compareVersions(agentBrowserVersion, MIN_AGENT_BROWSER) >= 0;
   const browserReason = !agentBrowserVersion
-    ? 'agent-browser is not installed, and ITviec and TopDev are read through it; do setup step 4 first.'
-    : `agent-browser ${agentBrowserVersion} is older than ${MIN_AGENT_BROWSER}, and ITviec and TopDev are read through it; run agent-browser upgrade (setup step 4).`;
-  if (!wantLinkedIn && boards.length === 0 && activeVnSources.length === 0) throw new UserError('There is nothing to read: no source was chosen that has something to read.');
+    ? 'agent-browser is not installed, and TopDev is read through it; do setup step 4 first.'
+    : `agent-browser ${agentBrowserVersion} is older than ${MIN_AGENT_BROWSER}, and TopDev is read through it; run agent-browser upgrade (setup step 4).`;
+  if (!wantLinkedIn && boards.length === 0 && activeVnSources.length === 0 && !itviecSkipped) throw new UserError('There is nothing to read: no source was chosen that has something to read.');
   let linkedinBlockedGate = null;
   if (wantLinkedIn) {
     const pendingDoc = readOptionalDocument(home, 'pending');
@@ -1316,6 +1318,13 @@ export async function discover({
         });
       },
     };
+    const itviecSkipSource = {
+      source: 'itviec',
+      read: async () => ({
+        status: 'skipped',
+        reason: 'ITviec is skipped during ordinary discovery and scheduled runs; use source read itviec --live in a live Claude Code chat with Claude in Chrome, or paste the job link and description with job add.',
+      }),
+    };
     const sources = [
       ...(wantLinkedIn ? [linkedin] : []),
       ...boardSources({ boards, profiles: selected, summary, fetchImpl, sleep }),
@@ -1338,6 +1347,7 @@ export async function discover({
         pages: pageCount,
         headed,
       }),
+      ...(itviecSkipped ? [itviecSkipSource] : []),
     ];
     try {
       const runResult = await runDiscovery({ home, summary, sources, blocklist: config.companyBlocklist, clock, timeZone, profiles: selected, priorities, detail: computeDetailLimits, readJobIds: validatedReadJobIds });
