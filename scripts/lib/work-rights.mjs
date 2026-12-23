@@ -133,9 +133,9 @@ const VI_MULTI_PLACES = Object.freeze({
   'chau a': { countries: [], regions: ['APAC'] },
 });
 
-const CONNECTOR_PUNCT = new Set([',', '/', '&', '(', ')', '[', ']', ':', '-']);
+export const CONNECTOR_PUNCT = new Set([',', '/', '&', '(', ')', '[', ']', ':', '-']);
 
-const CONNECTOR_FILLERS = new Set([
+export const CONNECTOR_FILLERS = new Set([
   'and', 'or', 'va', 'hoac',
   'the', 'a', 'an', 'either', 'following', 'countries',
   'our', 'greater', 'mainland', 'near', 'around', 'in', 'within', 'both',
@@ -145,7 +145,7 @@ const WORK_MODE_WORDS = new Set([
   'remote', 'hybrid', 'onsite', 'on-site', 'wfh', 'anywhere', 'worldwide', 'global',
 ]);
 
-const NON_PLACE_SINGLE_WORDS = new Set([
+export const NON_PLACE_SINGLE_WORDS = new Set([
   ...CONNECTOR_FILLERS,
   ...WORK_MODE_WORDS,
   'of', 'for', 'from', 'to', 'is', 'are', 'be', 'was', 'were', 'will', 'can', 'could',
@@ -208,11 +208,11 @@ const REFERENTIAL_COUNTRIES_RE = /^(?:one\s+of\s+)?(?:these|those)\s+countries\b
 
 const VI_SENTENCE_RE = /\b(?:ung\s+vien|phai|bat\s+buoc|yeu\s+cau|can\s+phai|can\s+co|da\s+co|co\s+san|chi\s+tuyen|chi\s+nhan|chi\s+danh\s+cho|chi\s+ap\s+dung\s+cho|sinh\s+song|cu\s+tru|lam\s+viec|quoc\s+tich|giay\s+phep|bao\s+lanh|ho\s+tro|tai\s+tro|thi\s+thuc|tu\s+cach|duoc\s+phep|the\s+xanh|ho\s+chieu|dinh\s+cu|co\s+mat|khong|tai|hoac|nguoi|viet\s+nam|cong\s+ty|vi\s+tri|cong\s+viec|uu\s+tien|hop\s+phap|truc\s+tiep|van\s+phong)\b/;
 
-const EO_RE = /\b(?:regardless\s+of|without\s+regard\s+to|equal\s+opportunity|discriminat\w*)\b/;
+export const EO_RE = /\b(?:regardless\s+of|without\s+regard\s+to|equal\s+opportunity|discriminat\w*)\b/;
 const EXCLUSION_RE = /\b(?:unable\s+to|cannot|can't|will\s+not|won't)\s+(?:be\s+)?(?:consider(?:ed)?|accept(?:ed)?|hir(?:e|ed)|employ(?:ed)?|proceed)\b|\b(?:only\s+apply\s+if|do\s+not\s+apply\s+if|don't\s+apply\s+if)\b/;
 const ONLY_APPLY_IF_RE = /\b(?:only\s+apply\s+if|do\s+not\s+apply\s+if|don't\s+apply\s+if)\b/;
-const OPTIONAL_WORD_RE = /\b(?:preferred|preferably|a\s+plus|nice\s+to\s+have|ideally|bonus|desirable|advantage|uu\s+tien|diem\s+cong|loi\s+the)\b/;
-const GOVERNING_REQ_RE = /\b(?:must|required|needs?\s+to|have\s+to|has\s+to|should|essential|mandatory|necessary|a\s+must|only|phai|bat\s+buoc|yeu\s+cau|can\s+phai|can\s+co|da\s+co|co\s+san|chi\s+tuyen|chi\s+nhan|chi\s+danh\s+cho|chi\s+ap\s+dung\s+cho)\b/;
+export const OPTIONAL_WORD_RE = /\b(?:preferred|preferably|a\s+plus|nice\s+to\s+have|ideally|bonus|desirable|advantage|uu\s+tien|diem\s+cong|loi\s+the)\b/;
+export const GOVERNING_REQ_RE = /\b(?:must|required|needs?\s+to|have\s+to|has\s+to|should|essential|mandatory|necessary|a\s+must|only|phai|bat\s+buoc|yeu\s+cau|can\s+phai|can\s+co|da\s+co|co\s+san|chi\s+tuyen|chi\s+nhan|chi\s+danh\s+cho|chi\s+ap\s+dung\s+cho)\b/;
 const NEGATED_NEED_BEFORE_RE = /\b(?:do\s+not\s+need|don't\s+need|does\s+not\s+need|doesn't\s+need|need\s+not|no\s+need(?:\s+to)?|not\s+required\s+to|do\s+not\s+have\s+to|don't\s+have\s+to|not\s+necessary\s+to|without\s+(?:needing|the\s+need\s+for)|khong\s+can(?:\s+phai)?|khong\s+yeu\s+cau|khong\s+bat\s+buoc)\b/;
 const NEGATED_NEED_ADJACENT_AFTER_RE = /^\s*(?:\([^)]*\)\s*)?(?:(?:(?:is|are|will\s+be)\s+)?not|no\s+longer)\s+(?:required|needed|necessary|mandatory|essential)\b/;
 const NEGATED_NEED_AFTER_RE = /^(?:\s+in\s+(?:(?!\b(?:case|fact|addition|which|that|if|unless|although|though|while|whereas|because|since|as|and|but)\b)[^,;.!?]){1,60})?\s+(?:\([^)]*\)\s*)?(?:(?:(?:is|are|will\s+be)\s+)?not|no\s+longer)\s+(?:required|needed|necessary|mandatory|essential)\b/;
@@ -250,9 +250,9 @@ const RTW_ANCHOR_SPECS = [
   { group: 'green-card', re: /\bgreen\s+cards?\b/gi },
 ];
 
-const LIVING_STRONG_RE = /\b(?:must|needs?\s+to|have\s+to|has\s+to|required\s+to|should)\s+(?:(?:be|currently|already|also|physically|permanently|legally|all)\s+){0,3}(?:(?:based|located|live|living|reside|residing|resident|present|domiciled)\s+(?:in|within)|(?:in|within))\b/gi;
-const LIVING_PRE_BASED_STRONG_RE = /\b(?:must|needs?\s+to|have\s+to|has\s+to|required\s+to|should)\s+(?:(?:currently|already|also|physically|permanently|legally|all)\s+){0,3}be\s+(?:(?:currently|already|also|physically|permanently|legally)\s+){0,2}(?=[\w-]{2,}[-\s]+based\b)/gi;
-const LIVING_PHRASE_STRONG_RE = /\b(?:fully\s+)?remote(?:\s+(?:role|position|job))?\s+within\b|\bwork\s+from\s+anywhere\s+(?:in|within)\b|\bonly\s+(?:able\s+to\s+)?(?:hire|hiring|employ|employing|consider|considering|accept|accepting|open\s+to|recruit(?:ing)?)\b(?:\s+[\w'-]+){0,5}?\s+(?:based|located|living|residing)\s+(?:in|within|from)\b|\bonly\s+(?:able\s+to\s+)?(?:hire|hiring|employ|employing|consider|considering|accept|accepting|open\s+to|recruit(?:ing)?)\b(?:\s+(?:people|candidates|applicants|talent|engineers|developers|staff|employees|remotely))?\s+(?:in|within|from)\b|\bopen\s+only\s+to\b(?:\s+\w+){0,4}?\s+(?:(?:based|located|living|residing)\s+)?(?:in|within|from)\b|\b(?:hire|hiring|consider|accept|open)\s+only\s+(?:to\s+)?(?:\w+\s+){0,3}(?:in|within|from)\b|\b(?:candidates|applicants)\s+(?:based|located|living|residing)\s+(?:in|within|from)\b(?=[^.!;?\n]*\bonly\b)/gi;
+export const LIVING_STRONG_RE = /\b(?:must|needs?\s+to|have\s+to|has\s+to|required\s+to|should)\s+(?:(?:be|currently|already|also|physically|permanently|legally|all)\s+){0,3}(?:(?:based|located|live|living|reside|residing|resident|present|domiciled)\s+(?:in|within)|(?:in|within))\b/gi;
+export const LIVING_PRE_BASED_STRONG_RE = /\b(?:must|needs?\s+to|have\s+to|has\s+to|required\s+to|should)\s+(?:(?:currently|already|also|physically|permanently|legally|all)\s+){0,3}be\s+(?:(?:currently|already|also|physically|permanently|legally)\s+){0,2}(?=[\w-]{2,}[-\s]+based\b)/gi;
+export const LIVING_PHRASE_STRONG_RE = /\b(?:fully\s+)?remote(?:\s+(?:role|position|job))?\s+within\b|\bwork\s+from\s+anywhere\s+(?:in|within)\b|\bonly\s+(?:able\s+to\s+)?(?:hire|hiring|employ|employing|consider|considering|accept|accepting|open\s+to|recruit(?:ing)?)\b(?:\s+[\w'-]+){0,5}?\s+(?:based|located|living|residing)\s+(?:in|within|from)\b|\bonly\s+(?:able\s+to\s+)?(?:hire|hiring|employ|employing|consider|considering|accept|accepting|open\s+to|recruit(?:ing)?)\b(?:\s+(?:people|candidates|applicants|talent|engineers|developers|staff|employees|remotely))?\s+(?:in|within|from)\b|\bopen\s+only\s+to\b(?:\s+\w+){0,4}?\s+(?:(?:based|located|living|residing)\s+)?(?:in|within|from)\b|\b(?:hire|hiring|consider|accept|open)\s+only\s+(?:to\s+)?(?:\w+\s+){0,3}(?:in|within|from)\b|\b(?:candidates|applicants)\s+(?:based|located|living|residing)\s+(?:in|within|from)\b(?=[^.!;?\n]*\bonly\b)/gi;
 const LIVING_WEAK_RE = /\bremote\s+in\b/gi;
 
 const VI_LIVING_RE = /\b(?:phai|bat\s+buoc|yeu\s+cau|can\s+phai|chi\s+tuyen|chi\s+nhan|chi\s+danh\s+cho|chi\s+ap\s+dung\s+cho)\b(?:\s+\w+){0,5}?\s+(?:(?:sinh\s+song|song|cu\s+tru|lam\s+viec(?:\s+truc\s+tiep)?|co\s+mat|dinh\s+cu)\s+(?:tai|o)|\bo(?:\s+tai)?\b|ung\s+vien\s+(?:tai|o|den\s+tu))\b/gi;
@@ -281,7 +281,7 @@ function stripAccentsKeepCase(text) {
     .replace(/\bTP\.\s*/g, 'TP ');
 }
 
-function splitSentences(raw) {
+export function splitSentences(raw) {
   const normalized = stripAccentsKeepCase(raw).replace(/\r\n?/g, '\n');
   const out = [];
   for (const rawLine of normalized.split(/\n+/)) {
@@ -301,7 +301,7 @@ function isWordChar(ch) {
   return /[A-Za-z0-9']/.test(ch);
 }
 
-function tokenizeSentence(sentence) {
+export function tokenizeSentence(sentence) {
   const tokens = [];
   const len = sentence.length;
   let i = 0;
@@ -345,7 +345,7 @@ function tokenizeSentence(sentence) {
   return tokens;
 }
 
-function resolveTokenGroup(wordTokens, { isVietnamese }) {
+export function resolveTokenGroup(wordTokens, { isVietnamese }) {
   if (wordTokens.length === 0) return null;
   if (wordTokens.length === 1) {
     const w = wordTokens[0].text;
@@ -491,7 +491,7 @@ function extractSentencePriorPlaces(sentence, beforeOffset, { isVietnamese }) {
   return { countries: [...countries].sort(), regions: [...regions].sort() };
 }
 
-function readPlaceListForward(tokens, startIdx, sentence, { isVietnamese }) {
+export function readPlaceListForward(tokens, startIdx, sentence, { isVietnamese }) {
   const tailSlice = startIdx < tokens.length ? sentence.slice(tokens[startIdx].start) : '';
   for (const pat of SELF_PHRASE_PATTERNS) {
     if (pat.test(tailSlice)) {
@@ -635,14 +635,14 @@ function readPlaceListBackward(tokens, endIdxExclusive, { isVietnamese }) {
   };
 }
 
-function tokenIndexAtOrAfter(tokens, charOffset) {
+export function tokenIndexAtOrAfter(tokens, charOffset) {
   for (let i = 0; i < tokens.length; i += 1) {
     if (tokens[i].start >= charOffset) return i;
   }
   return tokens.length;
 }
 
-function tokenIndexEndingAtOrBefore(tokens, charOffset) {
+export function tokenIndexEndingAtOrBefore(tokens, charOffset) {
   let count = 0;
   for (let i = 0; i < tokens.length; i += 1) {
     if (tokens[i].end <= charOffset) count = i + 1;
@@ -651,7 +651,7 @@ function tokenIndexEndingAtOrBefore(tokens, charOffset) {
   return count;
 }
 
-function hasSubgroupCondition(plain, sentence) {
+export function hasSubgroupCondition(plain, sentence) {
   if (/\b[a-z-]+-based\s+(?:candidates|applicants|employees|staff)\b/.test(plain)) {
     return !/\bonly\b/.test(plain);
   }
@@ -667,7 +667,7 @@ function hasSubgroupCondition(plain, sentence) {
   return false;
 }
 
-function hasNegatedNeed(plain, anchorStart, anchorEnd, afterPlaceOffset, tokens = null, phraseStartIdx = null, hasParsedPlaceAfter = false) {
+export function hasNegatedNeed(plain, anchorStart, anchorEnd, afterPlaceOffset, tokens = null, phraseStartIdx = null, hasParsedPlaceAfter = false) {
   const phraseStart = tokens && phraseStartIdx !== null && phraseStartIdx < tokens.length
     ? Math.min(anchorStart, tokens[phraseStartIdx].start)
     : anchorStart;
@@ -714,7 +714,7 @@ function hasNegatedNeed(plain, anchorStart, anchorEnd, afterPlaceOffset, tokens 
   return false;
 }
 
-function hasHelpBefore(plain, anchorStart) {
+export function hasHelpBefore(plain, anchorStart) {
   const before = plain.slice(0, anchorStart);
   if (/\b(?:unable|cannot|can't)\s+to\s+(?:help|assist|support)\b/.test(before)) return false;
   return /\b(?:help|assist|support)\b(?:\s+\w+){0,3}\s+(?:you|candidates|applicants|employees|to)?\b|\b(?:obtain|arrange|secure|ho\s+tro|giup|tai\s+tro)\b|\bverify\s+identity\b/.test(before);
@@ -1174,7 +1174,7 @@ function parseMetadataOnlySegments(line) {
   return out;
 }
 
-function statementCoversOwn(stmt, own) {
+export function statementCoversOwn(stmt, own) {
   if (stmt.countries.some((c) => own.has(c))) return true;
   return stmt.regions.some((r) => {
     for (const c of own) {

@@ -3,6 +3,7 @@ import { countryName } from './countries.mjs';
 import { cleanText } from './jobs.mjs';
 import { evaluateCountryEligibility, evaluateWorkTypePlace, locationCountries, regionLabel, resolveProfileCountries, workTypeCountriesFor } from './location.mjs';
 import { foldForMatch } from './text-fold.mjs';
+import { evaluatePresence } from './presence.mjs';
 import { evaluateWorkRights } from './work-rights.mjs';
 
 export const FIRM_LIMIT_KEYS = ['salary', 'country', 'seniority', 'workType', 'postedWithin'];
@@ -743,6 +744,61 @@ export function evaluateWorkRightLimit({ job, profile, description = null } = {}
   return result(res.status, { cause: res.cause, countries: res.countries, regions: res.regions }, reason);
 }
 
+export function evaluatePresenceLimit({ job, profile, description = null, applicantLocation = null, workRightsCheck = null } = {}) {
+  const raw = profile?.search?.workRightCountries;
+  const fromWorkRights = Array.isArray(raw)
+    ? raw.filter((code) => typeof code === 'string' && /^[A-Za-z]{2}$/.test(code.trim())).map((code) => code.trim().toUpperCase())
+    : [];
+  const fromApplicant = locationCountries(applicantLocation)
+    .filter((code) => typeof code === 'string' && /^[A-Za-z]{2}$/.test(code.trim()))
+    .map((code) => code.trim().toUpperCase());
+  const own = [...new Set([...fromWorkRights, ...fromApplicant])];
+  const result = (status, observed, reason = null, firm = true) => ({
+    dimension: 'presence',
+    firm,
+    status,
+    requested: own,
+    observed,
+    assumptions: [],
+    reason,
+  });
+  if (own.length === 0) return result('not-set', null, null, false);
+
+  const res = evaluatePresence({ job, description, ownCountries: own, applicantLocation });
+  if (res.status === 'pass') return result('pass', { cause: null, countries: [], regions: [] });
+
+  const wrObserved = workRightsCheck?.observed;
+  const wrCountries = Array.isArray(wrObserved?.countries) ? wrObserved.countries : [];
+  const wrRegions = Array.isArray(wrObserved?.regions) ? wrObserved.regions : [];
+  const intersects = wrCountries.some((c) => res.countries.includes(c))
+    || wrRegions.some((r) => res.regions.includes(r));
+  if (workRightsCheck?.status === 'fail' || (workRightsCheck?.status === 'unknown' && intersects)) {
+    return result('pass', { cause: null, countries: [], regions: [], suppressedBy: 'workRights' });
+  }
+
+  const ownText = formatCountryNames(own, 'or');
+  const placeLabels = [
+    ...res.countries.map((code) => countryName(code) || code),
+    ...res.regions.map((id) => regionLabel(id) ?? id),
+  ];
+  const places = joinList(placeLabels, 'and');
+
+  let reason = null;
+  if (res.cause === 'based') {
+    reason = `This job says the person must be based in ${places}, and your saved location and work countries are ${ownText}; check it with the user.`;
+  } else if (res.cause === 'unnamed-based') {
+    reason = `This job says where the person must be based, and cv-apply cannot tell which place; check with the user whether someone in ${ownText} can take it.`;
+  } else if (res.cause === 'visit' && (res.countries.length > 0 || res.regions.length > 0)) {
+    reason = `This job asks for office visits or travel to ${places}, and your saved location and work countries are ${ownText}; check it with the user.`;
+  } else if (res.cause === 'visit') {
+    reason = `This job asks for office visits, and cv-apply cannot tell where the office is; check with the user whether someone in ${ownText} can take it.`;
+  } else if (res.cause === 'timezone') {
+    reason = `This job asks for work in a time zone outside ${ownText}; check with the user.`;
+  }
+
+  return result('unknown', { cause: res.cause, countries: res.countries, regions: res.regions }, reason);
+}
+
 export function extractJobSeniority({ job, description = null }) {
   if (typeof job?.seniority === 'string' && VALID_SENIORITY.has(job.seniority)) {
     return [job.seniority];
@@ -1029,6 +1085,7 @@ export function evaluateFirmLimits({
   job,
   profile,
   description = null,
+  applicantLocation = null,
   now = new Date().toISOString(),
   timeZone = 'UTC',
   allowUnknownWorkType = false,
@@ -1077,6 +1134,7 @@ export function evaluateFirmLimits({
   const workTypeCheck = evaluateWorkTypeLimit(job, profile, limits, { description });
   const levelCheck = evaluateExcludedLevels({ job, profile, description });
   const workRightsCheck = evaluateWorkRightLimit({ job, profile, description });
+  const presenceCheck = evaluatePresenceLimit({ job, profile, description, applicantLocation, workRightsCheck });
 
   const checks = {
     salary: salaryCheck,
@@ -1086,10 +1144,11 @@ export function evaluateFirmLimits({
     postedWithin: postedWithinCheck,
     level: levelCheck,
     workRights: workRightsCheck,
+    presence: presenceCheck,
   };
 
   const otherChecks = [salaryCheck, countryCheck, seniorityCheck, postedWithinCheck];
-  const allChecks = [salaryCheck, countryCheck, seniorityCheck, workTypeCheck, postedWithinCheck, levelCheck, workRightsCheck];
+  const allChecks = [salaryCheck, countryCheck, seniorityCheck, workTypeCheck, postedWithinCheck, levelCheck, workRightsCheck, presenceCheck];
 
   const failures = allChecks.filter((c) => c.firm && c.status === 'fail');
   const unknowns = allChecks.filter((c) => c.firm && c.status === 'unknown');
@@ -1139,6 +1198,11 @@ export function evaluateFirmLimits({
   }
   if (workRightsCheck.firm && workRightsCheck.status === 'unknown' && workRightsCheck.reason) {
     const msg = `Check with the user: ${workRightsCheck.reason}`;
+    reviewWarnings.push(msg);
+    warnings.push(msg);
+  }
+  if (presenceCheck.firm && presenceCheck.status === 'unknown' && presenceCheck.reason) {
+    const msg = `Check with the user: ${presenceCheck.reason}`;
     reviewWarnings.push(msg);
     warnings.push(msg);
   }

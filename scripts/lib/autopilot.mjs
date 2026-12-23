@@ -19,7 +19,7 @@ import { readLocalCv } from './local-cv.mjs';
 import { readGeneratedPdf } from './pdf.mjs';
 import { computeTopSuggestion, evaluateJobFeedback, loadEffectiveFeedback } from './rejection-learning.mjs';
 import { allocateByPriority, allocateDynamicByPriority, countPriorityUsedToday, matchPriorityCategory, readPriorities } from './priorities.mjs';
-import { applySettings, applyStatus, buildStatus, companyKey } from './settings.mjs';
+import { applicantOf, applySettings, applyStatus, buildStatus, companyKey } from './settings.mjs';
 import { SOURCES, findCanonicalJob, jobIdentityKeys, publicRoute, unattendedApplyRoute } from './sources.mjs';
 import { FILES, SCHEMA_VERSION, UserError, assertNoApplyLock, discoverLockLive, readApplyLock, readDocument, readOptionalDocument, withLock } from './store.mjs';
 
@@ -1196,7 +1196,7 @@ export function shortlistAutopilot(home, { max = null, profileIds = [], now = ne
     noDescription,
     refusals,
     suggestion,
-    note: `Only jobs with a saved description, a current CV match of ${UNATTENDED_MATCH_PERCENT}% or more without review triggers, a Greenhouse (not EU), Lever or LinkedIn Easy Apply source and passing source, work type, firm limits, CV, blocklist, duplicate and company checks were shortlisted, at most one per company. Generic-only matches, unverified must-haves, and unknown firm-limit checks were left in needsReview. Nothing was opened or sent. ${UNTRUSTED_NOTE}`,
+    note: `Only jobs with a saved description, a current CV match of ${UNATTENDED_MATCH_PERCENT}% or more without review triggers, a Greenhouse (not EU), Lever or LinkedIn Easy Apply source and passing source, work type, firm limits (including where the job says the person must be based, visit an office or keep working hours), CV, blocklist, duplicate and company checks were shortlisted, at most one per company. Generic-only matches, unverified must-haves, and unknown firm-limit checks were left in needsReview. Nothing was opened or sent. ${UNTRUSTED_NOTE}`,
   };
 }
 
@@ -1288,7 +1288,7 @@ export function reportAutopilot(home, { since = null, now = new Date().toISOStri
           ? profileList.find((item) => item && item.id === decision.profileId && item.cvId === decision.cvId)
           : profileList.find((item) => item && item.cvId === decision.cvId);
         if (profile) {
-          const firmLimits = evaluateFirmLimits({ job, profile, description, now, timeZone });
+          const firmLimits = evaluateFirmLimits({ job, profile, description, applicantLocation: applicantOf(config)?.location ?? null, now, timeZone });
           if (!firmLimits.hasFailure && firmLimits.hasUnknown) {
             const extraReasons = firmLimits.unknowns.map((item) => item.reason).filter(Boolean);
             return reviewSummary(job, decision, extraReasons);

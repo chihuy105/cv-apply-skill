@@ -18,6 +18,7 @@ import { answerQuestion, questionIdFor, resolveForm, saveForm, setStandardAnswer
 import { enableApply, enableAutopilot, enableUnattended, setApplicant, setInboxUploadConsent, upsertProfile } from '../scripts/lib/settings.mjs';
 import { UserError, acquireApplyLock, initHome, readDocument, releaseApplyLock, updateDocument, withLock } from '../scripts/lib/store.mjs';
 import { evaluateWorkRights, findWorkRightStatements, requiresWorkElsewhere } from '../scripts/lib/work-rights.mjs';
+import { evaluatePresence, findPresenceRequirements } from '../scripts/lib/presence.mjs';
 import { buildPdf } from './helpers/pdf-fixtures.mjs';
 
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
@@ -850,4 +851,171 @@ test('E. saved work-authorisation and sponsorship answers never cross countries'
   }
   answerQuestion(home, { jobId: 'greenhouse:7013', questionId: qId2, value: 'Yes', scope: 'region' }, { now: NOW });
   assert.equal(resolveForm(home, 'greenhouse:7014').questions[0].answer.state, 'ask');
+});
+
+test('F. evaluatePresence and evaluateFirmLimits handle based, visit, timezone, city, and duplicate suppression', (t) => {
+  const ownCountries = ['VN'];
+  const applicantLocation = 'Ho Chi Minh City, Vietnam';
+
+  const intermediaDesc = 'While primarily remote, this role requires occasional visits to the Bristol office or London.';
+  const jobgetherDesc = 'Our partner is looking for a Full Stack Engineer based in United Kingdom';
+
+  const intermediaRes = evaluatePresence({
+    job: { location: 'United Kingdom', workType: 'remote' },
+    description: intermediaDesc,
+    ownCountries,
+    applicantLocation,
+  });
+  assert.equal(intermediaRes.status, 'unknown');
+  assert.equal(intermediaRes.cause, 'visit');
+  assert.deepEqual(intermediaRes.countries, ['GB']);
+
+  const jobgetherRes = evaluatePresence({
+    job: { location: 'United Kingdom', workType: 'remote' },
+    description: jobgetherDesc,
+    ownCountries,
+    applicantLocation,
+  });
+  assert.equal(jobgetherRes.status, 'unknown');
+  assert.equal(jobgetherRes.cause, 'based');
+  assert.deepEqual(jobgetherRes.countries, ['GB']);
+
+  const unknownCases = [
+    ['Must be based in Hanoi.', 'Vietnam', 'based'],
+    ['You will be required to visit our Hanoi office monthly.', 'Vietnam', 'visit'],
+    ['Must overlap 4 hours with EST.', 'Remote', 'timezone'],
+    ['We are hiring a UK-based engineer.', 'United Kingdom', 'based'],
+    ['Occasional visits to the office are required.', 'United Kingdom', 'visit'],
+  ];
+  for (const [description, location, expectedCause] of unknownCases) {
+    const res = evaluatePresence({
+      job: { location, workType: 'remote' },
+      description,
+      ownCountries,
+      applicantLocation,
+    });
+    assert.equal(res.status, 'unknown', description);
+    assert.equal(res.cause, expectedCause, description);
+  }
+
+  const passCases = [
+    ['Location: Fully remote - applications welcome worldwide. No UK residency required.', 'United Kingdom'],
+    ['This role is remote, based in Vietnam.', 'Vietnam'],
+    ['You will visit our Ho Chi Minh City office monthly.', 'Vietnam'],
+    ['Must work in APAC time zones.', 'Remote'],
+    ['We are a fintech based in London, hiring remote engineers worldwide.', 'Remote'],
+    ['We have offices in London, Berlin and Singapore.', 'Remote'],
+    ['London-based team members visit the office monthly; everyone else is fully remote.', 'Remote'],
+    ['Our office is based in Singapore.', 'Remote'],
+    ['Occasional travel for our annual team retreat.', 'Remote'],
+    ['No office visits required.', 'Remote'],
+    ['Occasional visits to the office are required.', 'Ho Chi Minh City, Vietnam'],
+  ];
+  for (const [description, location] of passCases) {
+    const res = evaluatePresence({
+      job: { location, workType: 'remote' },
+      description,
+      ownCountries,
+      applicantLocation,
+    });
+    assert.equal(res.status, 'pass', description);
+  }
+
+  assert.equal(
+    evaluatePresence({
+      job: { location: 'United Kingdom', workType: 'remote' },
+      description: jobgetherDesc,
+      ownCountries: [],
+      applicantLocation: null,
+    }).status,
+    'pass',
+  );
+  assert.ok(findPresenceRequirements(jobgetherDesc).length > 0);
+
+  const home = setupProfileWorld(t);
+  const profile = readDocument(home, 'profiles').profiles[0];
+
+  const jobgetherLimits = evaluateFirmLimits({
+    job: { location: 'United Kingdom', workType: 'remote', postedAt: '2026-12-09' },
+    profile,
+    description: jobgetherDesc,
+    applicantLocation,
+    now: NOW,
+    timeZone: TZ,
+  });
+  assert.equal(jobgetherLimits.checks.presence.status, 'unknown');
+  assert.ok(
+    jobgetherLimits.reviewWarnings.some((w) => w.startsWith('Check with the user: ') && w.includes('United Kingdom')),
+  );
+
+  const suppressedLimits = evaluateFirmLimits({
+    job: { location: 'Remote', workType: 'remote', postedAt: '2026-12-09' },
+    profile,
+    description: 'Must be based in Singapore.',
+    applicantLocation,
+    now: NOW,
+    timeZone: TZ,
+  });
+  assert.equal(suppressedLimits.checks.workRights.status, 'fail');
+  assert.equal(suppressedLimits.checks.presence.observed.suppressedBy, 'workRights');
+});
+
+test('G. stages keep region-bound jobs out of autopilot shortlist and unattended sends into needsReview', (t) => {
+  const home = setupProfileWorld(t);
+
+  const intermediaDesc = 'While primarily remote, this role requires occasional visits to the Bristol office or London.';
+  const jobgetherDesc = 'Our partner is looking for a Full Stack Engineer based in United Kingdom';
+  const vietnamDesc = 'This role is remote, based in Vietnam. Flutter Dart mobile engineer building iOS and Android apps.';
+
+  seedJob(home, { id: 'greenhouse:6041', location: 'United Kingdom', company: 'Intermedia' }, {
+    description: intermediaDesc,
+    withDecision: true,
+  });
+  seedJob(home, { id: 'greenhouse:6042', location: 'United Kingdom', company: 'Jobgether' }, {
+    description: jobgetherDesc,
+    withDecision: true,
+  });
+  seedJob(home, { id: 'greenhouse:6043', location: 'Vietnam', company: 'VietApp' }, {
+    description: vietnamDesc,
+    withDecision: true,
+  });
+
+  const shortlist = shortlistAutopilot(home, { max: 10, now: NOW, timeZone: TZ });
+  assert.deepEqual(shortlist.selected.map((s) => s.jobId), ['greenhouse:6043']);
+  assert.equal(shortlist.needsReview.some((r) => r.jobId === 'greenhouse:6041'), true);
+  assert.equal(shortlist.needsReview.some((r) => r.jobId === 'greenhouse:6042'), true);
+
+  const ex6041 = shortlist.excluded.find((e) => e.jobId === 'greenhouse:6041');
+  const ex6042 = shortlist.excluded.find((e) => e.jobId === 'greenhouse:6042');
+  assert.equal(ex6041.reason, 'needs-review');
+  assert.match(ex6041.detail, /United Kingdom/);
+  assert.equal(ex6042.reason, 'needs-review');
+  assert.match(ex6042.detail, /United Kingdom/);
+
+  seedJob(home, { id: 'greenhouse:6044', location: 'United Kingdom', company: 'Intermedia', status: 'potential', selectedProfileId: 'mobile' }, {
+    description: intermediaDesc,
+    withDecision: true,
+  });
+  seedJob(home, { id: 'greenhouse:6045', location: 'United Kingdom', company: 'Jobgether', status: 'potential', selectedProfileId: 'mobile' }, {
+    description: jobgetherDesc,
+    withDecision: true,
+  });
+  seedCleanGreenhouseForm(home, 'greenhouse:6044');
+  seedCleanGreenhouseForm(home, 'greenhouse:6045');
+
+  const secondShortlist = shortlistAutopilot(home, { max: 10, now: NOW, timeZone: TZ });
+  assert.equal(secondShortlist.queueBreakdown.blocked, 2);
+
+  for (const id of ['greenhouse:6044', 'greenhouse:6045']) {
+    const autoPlan = prepareApply(home, id, { unattended: true, now: NOW, timeZone: TZ });
+    assert.equal(autoPlan.ready, false);
+    assert.equal(gateOf(autoPlan, 'unattended').ok, false);
+    assert.ok(gateOf(autoPlan, 'unattended').reason.startsWith('Unattended sending paused for review'));
+
+    const assistedPlan = prepareApply(home, id, { unattended: false, now: NOW, timeZone: TZ });
+    assert.equal(assistedPlan.ready, true);
+    assert.ok(
+      assistedPlan.firmLimits.warnings.some((w) => w.startsWith('Check with the user: ') && w.includes('United Kingdom')),
+    );
+  }
 });

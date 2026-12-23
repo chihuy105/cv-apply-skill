@@ -900,11 +900,13 @@ export function evaluateSharedGates({
   else if (!profile) jobReason = `The selected search profile "${job.selectedProfileId}" is not in profiles.json.`;
 
   const description = home ? readDescriptionText(home, job) : null;
+  const applicant = applicantOf(config);
   const workType = evaluateWorkType(job, profile, { allowUnknown: allowUnknownWorkType, allowFirmLimits, description });
   const firmLimits = evaluateFirmLimits({
     job,
     profile,
     description,
+    applicantLocation: applicant?.location ?? null,
     now,
     timeZone,
     allowUnknownWorkType,
@@ -932,7 +934,7 @@ export function evaluateSharedGates({
     }
     if (workType.warning) firmLimitWarnings.push(workType.warning);
   }
-  const reviewWarningChecks = new Set(['level', 'workRights'].flatMap((name) => {
+  const reviewWarningChecks = new Set(['level', 'workRights', 'presence'].flatMap((name) => {
     const check = firmLimits.checks?.[name];
     return check?.firm && check.status === 'unknown' && check.reason ? [`Check with the user: ${check.reason}`] : [];
   }));
@@ -943,7 +945,6 @@ export function evaluateSharedGates({
 
   const resolvedCv = resolveCvDecision(home, profilesDoc, job, { now });
   const cv = cvDecisionGate(job, profile, { home, profilesDoc, decision: resolvedCv.decision });
-  const applicant = applicantOf(config);
 
   const jobCompanyKey = companyKey(job.company);
   let blocklistReason = null;
