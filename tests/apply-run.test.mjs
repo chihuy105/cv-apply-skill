@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { bindApplicationsAccount, switchApplicationsAccount, syncApplication } from '../scripts/lib/applications.mjs';
 import { FILL_TRACE_FILE, REVIEW_CONTENT_FILE, SEND_APPROVAL_FILE, abortApply, beginSubmit, issueToken, listPending, prepareApply, readSendApproval, releaseHold, submissionDir } from '../scripts/lib/apply.mjs';
+import { localHourOf } from '../scripts/lib/apply-limits.mjs';
 import { closeApplyWindow, closeFormWindow, fillApply, questionsApply, readReviewContent, resultApply, reviewApply, sendApply } from '../scripts/lib/apply-run.mjs';
 import { BrowserError } from '../scripts/lib/discover.mjs';
 import { buildCvDecisionRecord } from '../scripts/lib/cv-match.mjs';
@@ -5358,8 +5359,12 @@ test('early screen mismatch, LinkedIn between-check mismatch, and stdin screenSh
 test('attended LinkedIn flow via private local approval channel preserves expiry, one-time consumption, screen binding, and review show', (t) => {
   const { home, jobId } = answeredLinkedIn(t);
   const liveNow = new Date().toISOString();
+  const liveTz = ['UTC', 'Etc/GMT-6', 'Etc/GMT+6', 'Etc/GMT-12'].find((tz) => {
+    const hour = localHourOf(liveNow, tz);
+    return hour >= 10 && hour <= 15;
+  });
   const harness = createFakeLinkedInHarness();
-  const filled = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: liveNow, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+  const filled = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: liveNow, timeZone: liveTz, limits: FAST_LIMITS, random: () => 0 });
   assert.equal(filled.outcome, 'review');
   assert.equal(filled.redacted, true);
   assert.equal('sendToken' in filled, false);
@@ -5384,7 +5389,7 @@ test('attended LinkedIn flow via private local approval channel preserves expiry
       browserFactory: () => { throw new Error('unused'); },
       account: LINKEDIN_ACCOUNT,
       now: expiredNow,
-      timeZone: TZ,
+      timeZone: liveTz,
       limits: FAST_LIMITS,
       random: () => 0,
     }),
@@ -5395,7 +5400,7 @@ test('attended LinkedIn flow via private local approval channel preserves expiry
 
   // Re-fill and send via private local channel without passing token
   const harness2 = createFakeLinkedInHarness();
-  const filled2 = fillApply(home, jobId, { linkedinBrowserFactory: harness2.factory, now: liveNow, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+  const filled2 = fillApply(home, jobId, { linkedinBrowserFactory: harness2.factory, now: liveNow, timeZone: liveTz, limits: FAST_LIMITS, random: () => 0 });
   assert.equal(filled2.outcome, 'review');
   assert.equal(existsSync(approvalPath), true);
 
@@ -5404,7 +5409,7 @@ test('attended LinkedIn flow via private local approval channel preserves expiry
     browserFactory: () => { throw new Error('unused'); },
     account: LINKEDIN_ACCOUNT,
     now: liveNow,
-    timeZone: TZ,
+    timeZone: liveTz,
     limits: FAST_LIMITS,
     random: () => 0,
   });
