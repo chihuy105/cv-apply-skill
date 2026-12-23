@@ -1,12 +1,12 @@
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { join, sep } from 'node:path';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve, sep } from 'node:path';
 import { BrowserError, createAgentBrowserCall, readString } from './discover.mjs';
 import { FormStop, NUMBER_FILL_REFUSAL, guardVerdict, validateSnapshot } from './form-page.mjs';
 import { REVIEW_REGIONS, captureReviewShots, captureStopShot, reviewScrollScript } from './review-shots.mjs';
 import { cleanText } from './jobs.mjs';
 import { isSafePdfName } from './local-cv.mjs';
-import { browserSessions } from './store.mjs';
+import { UserError, assertSafeDirectory, assertSafeFile, assertSafeFormStorage, browserSessions } from './store.mjs';
 
 export const FORM_PROFILE_DIR = 'form-profile';
 export const FORM_UPLOAD_DIR = 'form-upload';
@@ -310,12 +310,46 @@ export function checkedPdfBytes(home, pdf) {
   return bytes;
 }
 
-export function stagePdf(dir, name, bytes) {
-  rmSync(dir, { recursive: true, force: true });
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  chmodSync(dir, 0o700);
+export function stagePdf(dir, name, bytes, options = {}) {
+  if (!isSafePdfName(name)) {
+    throw new UserError('Refusing unsafe staged CV PDF filename.');
+  }
+  const resolvedDir = resolve(dir);
+  const { realPath: parentReal } = assertSafeDirectory(dirname(resolvedDir), {
+    label: 'upload staging parent directory',
+    expectedUid: options.expectedUid,
+  });
+  let dirExists = false;
+  try {
+    lstatSync(resolvedDir, { bigint: true });
+    dirExists = true;
+  } catch (err) {
+    if (err.code !== 'ENOENT') {
+      throw new UserError(`Could not inspect upload staging directory ${resolvedDir}: ${err.message}`);
+    }
+  }
+  if (dirExists) {
+    assertSafeDirectory(resolvedDir, {
+      label: 'upload staging directory',
+      parentRealPath: parentReal,
+      expectedUid: options.expectedUid,
+    });
+  }
+  rmSync(resolvedDir, { recursive: true, force: true });
+  mkdirSync(resolvedDir, { mode: 0o700 });
+  chmodSync(resolvedDir, 0o700);
+  const { realPath: dirReal } = assertSafeDirectory(resolvedDir, {
+    label: 'upload staging directory',
+    parentRealPath: parentReal,
+    expectedUid: options.expectedUid,
+  });
   const staged = join(dir, name);
-  writeFileSync(staged, bytes, { mode: 0o600 });
+  writeFileSync(staged, bytes, { flag: 'wx', mode: 0o600 });
+  assertSafeFile(staged, {
+    label: 'staged PDF file',
+    parentRealPath: dirReal,
+    expectedUid: options.expectedUid,
+  });
   return staged;
 }
 
@@ -355,9 +389,13 @@ function coveredStop(err) {
   return new FormStop('covered', "Something on the job's page covers a part of the form cv-apply needs to use, even after cv-apply moved it to the middle of the window.", { pageText: cleanText(match[1]).slice(0, 120) });
 }
 
-export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = null, timeouts = {}, spawn, afterSubmit = false, session = browserSessions(home).form, headed = true, clock = Date.now }) {
+export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = null, timeouts = {}, spawn, afterSubmit = false, session = browserSessions(home).form, headed = true, clock = Date.now, expectedUid }) {
   const profileDir = join(home, FORM_PROFILE_DIR);
   const uploadDir = join(home, FORM_UPLOAD_DIR);
+  function verifyStorage() {
+    return assertSafeFormStorage(home, { expectedUid });
+  }
+  verifyStorage();
   const { call: rawCall, limits } = createAgentBrowserCall({
     bin,
     session,
@@ -373,6 +411,7 @@ export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = nul
   let last = null;
 
   function call(name, args, options) {
+    verifyStorage();
     const at = clock();
     const entry = { at: at - started, ...traceEntryOf(name, args) };
     calls.push(entry);
@@ -444,19 +483,28 @@ export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = nul
 
   const api = {
     resetProfile() {
+      const { homeReal } = verifyStorage();
       api.close();
+      verifyStorage();
       rmSync(profileDir, { recursive: true, force: true });
       rmSync(uploadDir, { recursive: true, force: true });
-      mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+      mkdirSync(profileDir, { mode: 0o700 });
       chmodSync(profileDir, 0o700);
+      assertSafeDirectory(profileDir, {
+        label: 'form browser profile directory',
+        parentRealPath: homeReal,
+        expectedUid,
+      });
     },
     close() {
       try {
         call('close', ['close'], { timeout: limits.close });
-      } catch {
+      } catch (err) {
+        if (err instanceof UserError) throw err;
       }
     },
     removeProfile() {
+      verifyStorage();
       rmSync(profileDir, { recursive: true, force: true });
       rmSync(uploadDir, { recursive: true, force: true });
     },
@@ -539,7 +587,7 @@ export function createFormBrowser({ bin = 'agent-browser', home, page, pdf = nul
       }
       const bytes = checkedPdfBytes(home, pdf);
       guard(selector, 'upload');
-      call('upload', ['upload', selector, stagePdf(uploadDir, pdf.name, bytes)]);
+      call('upload', ['upload', selector, stagePdf(uploadDir, pdf.name, bytes, { expectedUid })]);
     },
     checkSubmit() {
       assertWritable('submit');

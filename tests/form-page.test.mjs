@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict';
 import { execFile, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
-import { FORM_PROFILE_DIR, FORM_UPLOAD_DIR, MAX_TRACE_CALLS, READ_SCRIPT, createFormBrowser, guardScript } from '../scripts/lib/form-browser.mjs';
+import { FORM_PROFILE_DIR, FORM_UPLOAD_DIR, MAX_TRACE_CALLS, READ_SCRIPT, createFormBrowser, guardScript, stagePdf } from '../scripts/lib/form-browser.mjs';
 import {
   FormStop,
   NUMBER_FILL_REFUSAL,
@@ -34,7 +34,7 @@ import {
 } from '../scripts/lib/form-page.mjs';
 import { parseAshbyForm, parseGreenhouseForm, parseLeverForm } from '../scripts/lib/forms.mjs';
 import { questionIdFor } from '../scripts/lib/questions.mjs';
-import { UserError, browserSessions } from '../scripts/lib/store.mjs';
+import { UserError, browserSessions, initHome, updateDocument } from '../scripts/lib/store.mjs';
 
 const greenhouseFixture = readFileSync(new URL('./fixtures/greenhouse-form.html', import.meta.url), 'utf8');
 const leverFixture = readFileSync(new URL('./fixtures/lever-form.html', import.meta.url), 'utf8');
@@ -578,7 +578,9 @@ test('validateSnapshot clips oversized labels and caps controls at 400', () => {
 test('createFormBrowser enforces session flags, host checks, guard scripts, pdf sha256 and profile reset', (t) => {
   const tmp = makeTmp(t);
   const home = join(tmp, 'home');
-  mkdirSync(join(home, 'pdfs'), { recursive: true });
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  chmodSync(home, 0o700);
+  mkdirSync(join(home, 'pdfs'), { recursive: true, mode: 0o700 });
   const pdfPath = join(home, 'pdfs', 'ada.pdf');
   const pdfBytes = Buffer.from('%PDF-1.4\nfake-cv\n');
   writeFileSync(pdfPath, pdfBytes);
@@ -964,7 +966,8 @@ test('submitOutcome reads Ashby success, failure, blocked, badge and challenge s
 test('createFormBrowser submit flips to post-submit read-only state and supports afterSubmit mode', (t) => {
   const tmp = makeTmp(t);
   const home = join(tmp, 'home');
-  mkdirSync(home, { recursive: true });
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  chmodSync(home, 0o700);
   const binPath = join(tmp, 'fake-agent-browser');
   const logPath = join(tmp, 'ab.log');
   const statePath = join(tmp, 'state.json');
@@ -1035,7 +1038,8 @@ process.stdout.write(JSON.stringify({ success: true, data: { ok: true } }) + '\\
 test('createFormBrowser turns a covered click into a covered stop and leaves a covered submit unclicked', (t) => {
   const tmp = makeTmp(t);
   const home = join(tmp, 'home');
-  mkdirSync(home, { recursive: true });
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  chmodSync(home, 0o700);
   const binPath = join(tmp, 'fake-agent-browser');
   const logPath = join(tmp, 'ab.log');
   const statePath = join(tmp, 'state.json');
@@ -1754,7 +1758,8 @@ test('validateSnapshot keeps Ashby options and optionFor aligned, and readAshbyF
 test('createFormBrowser guards and clicks the Ashby submit button once', (t) => {
   const tmp = makeTmp(t);
   const home = join(tmp, 'home');
-  mkdirSync(home, { recursive: true });
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  chmodSync(home, 0o700);
   const binPath = join(tmp, 'fake-agent-browser');
   const logPath = join(tmp, 'ab.log');
 
@@ -1798,7 +1803,9 @@ process.stdout.write(JSON.stringify({ success: true, data: { ok: true } }) + '\\
 test('createFormBrowser keeps a redacted trace of its browser calls and marks a vanished target with targetCount 0', (t) => {
   const tmp = makeTmp(t);
   const home = join(tmp, 'home');
-  mkdirSync(join(home, 'pdfs'), { recursive: true });
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  chmodSync(home, 0o700);
+  mkdirSync(join(home, 'pdfs'), { recursive: true, mode: 0o700 });
   const pdfPath = join(home, 'pdfs', 'ada.pdf');
   const pdfBytes = Buffer.from('%PDF-1.4\nfake-cv\n');
   writeFileSync(pdfPath, pdfBytes);
@@ -1903,7 +1910,8 @@ process.stdout.write(JSON.stringify({ success: true, data: { ok: true } }) + '\\
 test('createFormBrowser keeps only the newest MAX_TRACE_CALLS calls', (t) => {
   const tmp = makeTmp(t);
   const home = join(tmp, 'home');
-  mkdirSync(home, { recursive: true });
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  chmodSync(home, 0o700);
   let tick = 1000;
   const clock = () => {
     const current = tick;
@@ -2068,7 +2076,8 @@ test('unplannedControls, unplannedAshbyEntries, revealedField, guardVerdict, cre
   const tmp = mkdtempSync(join(tmpdir(), 'cv-apply-guard-num-'));
   try {
     const home = join(tmp, 'home');
-    mkdirSync(home, { recursive: true });
+    mkdirSync(home, { recursive: true, mode: 0o700 });
+    chmodSync(home, 0o700);
     const page = formPage({ source: 'greenhouse', sourceId: '8955474002', board: 'gitlab' });
     const browser = createFormBrowser({
       home,
@@ -2100,4 +2109,121 @@ test('unplannedControls, unplannedAshbyEntries, revealedField, guardVerdict, cre
     unplannedKeys: [],
   });
   assert.notEqual(textHash, numberHash);
+});
+
+test('createFormBrowser and stagePdf verify storage safety before spawning agent-browser or staging files', (t) => {
+  if (process.platform === 'win32') return;
+  const tmp = makeTmp(t);
+  const wrongUid = (typeof process.getuid === 'function' ? process.getuid() : 1000) + 1;
+  const page = formPage({ source: 'greenhouse', sourceId: '8955474002', board: 'gitlab' });
+
+  let spawns = 0;
+  const countingSpawn = () => {
+    spawns += 1;
+    return { status: 0, stdout: JSON.stringify({ success: true, data: { ok: true } }) + '\n', stderr: '' };
+  };
+
+  const permHome = join(tmp, 'perm-home');
+  mkdirSync(permHome, { mode: 0o755 });
+  chmodSync(permHome, 0o755);
+  assert.throws(() => createFormBrowser({ home: permHome, page, spawn: countingSpawn }), UserError);
+  assert.equal(spawns, 0);
+
+  const realHome = join(tmp, 'real-home');
+  mkdirSync(realHome, { mode: 0o700 });
+  const symHome = join(tmp, 'sym-home');
+  symlinkSync(realHome, symHome);
+  assert.throws(() => createFormBrowser({ home: symHome, page, spawn: countingSpawn }), UserError);
+  assert.equal(spawns, 0);
+
+  const uidHome = join(tmp, 'uid-home');
+  initHome(uidHome);
+  assert.throws(() => createFormBrowser({ home: uidHome, page, spawn: countingSpawn, expectedUid: wrongUid }), UserError);
+  assert.equal(spawns, 0);
+
+  const badProfileHome = join(tmp, 'bad-profile-home');
+  initHome(badProfileHome);
+  writeFileSync(join(badProfileHome, 'browser-profile', 'Cookies'), 'keep-me', { mode: 0o600 });
+
+  mkdirSync(join(badProfileHome, FORM_PROFILE_DIR), { mode: 0o755 });
+  chmodSync(join(badProfileHome, FORM_PROFILE_DIR), 0o755);
+  assert.throws(() => createFormBrowser({ home: badProfileHome, page, spawn: countingSpawn }), UserError);
+  assert.equal(spawns, 0);
+  rmSync(join(badProfileHome, FORM_PROFILE_DIR), { recursive: true, force: true });
+
+  writeFileSync(join(badProfileHome, FORM_PROFILE_DIR), 'not-a-dir', { mode: 0o600 });
+  assert.throws(() => createFormBrowser({ home: badProfileHome, page, spawn: countingSpawn }), UserError);
+  assert.equal(spawns, 0);
+  rmSync(join(badProfileHome, FORM_PROFILE_DIR), { force: true });
+
+  mkdirSync(join(badProfileHome, FORM_PROFILE_DIR), { mode: 0o700 });
+  assert.throws(() => createFormBrowser({ home: badProfileHome, page, spawn: countingSpawn, expectedUid: wrongUid }), UserError);
+  assert.equal(spawns, 0);
+  rmSync(join(badProfileHome, FORM_PROFILE_DIR), { recursive: true, force: true });
+
+  symlinkSync(join(badProfileHome, 'browser-profile'), join(badProfileHome, FORM_PROFILE_DIR));
+  assert.throws(() => createFormBrowser({ home: badProfileHome, page, spawn: countingSpawn }), UserError);
+  assert.equal(spawns, 0);
+  assert.equal(lstatSync(join(badProfileHome, FORM_PROFILE_DIR)).isSymbolicLink(), true);
+  assert.equal(readFileSync(join(badProfileHome, 'browser-profile', 'Cookies'), 'utf8'), 'keep-me');
+  unlinkSync(join(badProfileHome, FORM_PROFILE_DIR));
+
+  symlinkSync(join(badProfileHome, 'browser-profile'), join(badProfileHome, FORM_UPLOAD_DIR));
+  assert.throws(() => createFormBrowser({ home: badProfileHome, page, spawn: countingSpawn }), UserError);
+  assert.equal(spawns, 0);
+  assert.equal(lstatSync(join(badProfileHome, FORM_UPLOAD_DIR)).isSymbolicLink(), true);
+  assert.equal(readFileSync(join(badProfileHome, 'browser-profile', 'Cookies'), 'utf8'), 'keep-me');
+  unlinkSync(join(badProfileHome, FORM_UPLOAD_DIR));
+
+  const aliasHome = join(tmp, 'alias-home');
+  initHome(aliasHome);
+  updateDocument(aliasHome, 'config', (cfg) => {
+    cfg.browser.profileDir = FORM_PROFILE_DIR;
+  });
+  assert.throws(() => createFormBrowser({ home: aliasHome, page, spawn: countingSpawn }), UserError);
+  assert.equal(spawns, 0);
+
+  const liveHome = join(tmp, 'live-home');
+  initHome(liveHome);
+  writeFileSync(join(liveHome, 'browser-profile', 'Cookies'), 'untouched', { mode: 0o600 });
+  const browser = createFormBrowser({ home: liveHome, page, spawn: countingSpawn });
+  mkdirSync(join(liveHome, FORM_PROFILE_DIR), { mode: 0o700 });
+  chmodSync(join(liveHome, FORM_PROFILE_DIR), 0o755);
+  assert.throws(() => browser.open(), UserError);
+  assert.throws(() => browser.resetProfile(), UserError);
+  assert.throws(() => browser.removeProfile(), UserError);
+  assert.throws(() => browser.close(), UserError);
+  assert.equal(spawns, 0);
+  assert.equal(statSync(join(liveHome, FORM_PROFILE_DIR)).mode & 0o777, 0o755);
+
+  rmSync(join(liveHome, FORM_PROFILE_DIR), { recursive: true, force: true });
+  symlinkSync(join(liveHome, 'browser-profile'), join(liveHome, FORM_PROFILE_DIR));
+  assert.throws(() => browser.open(), UserError);
+  assert.throws(() => browser.resetProfile(), UserError);
+  assert.throws(() => browser.removeProfile(), UserError);
+  assert.throws(() => browser.close(), UserError);
+  assert.equal(spawns, 0);
+  assert.equal(readFileSync(join(liveHome, 'browser-profile', 'Cookies'), 'utf8'), 'untouched');
+
+  const stageRoot = join(tmp, 'stage-root');
+  mkdirSync(stageRoot, { mode: 0o700 });
+  const uploadDir = join(stageRoot, FORM_UPLOAD_DIR);
+  const staged = stagePdf(uploadDir, 'Ada_CV.pdf', Buffer.from('%PDF-1.4\n'));
+  assert.equal(statSync(uploadDir).mode & 0o777, 0o700);
+  assert.equal(statSync(staged).mode & 0o777, 0o600);
+
+  assert.throws(() => stagePdf(uploadDir, '../evil.pdf', Buffer.from('x')), UserError);
+
+  chmodSync(uploadDir, 0o755);
+  assert.throws(() => stagePdf(uploadDir, 'Ada_CV.pdf', Buffer.from('%PDF-1.4\n')), UserError);
+  rmSync(uploadDir, { recursive: true, force: true });
+
+  const symTarget = join(tmp, 'sym-stage-target');
+  mkdirSync(symTarget, { mode: 0o700 });
+  symlinkSync(symTarget, uploadDir);
+  assert.throws(() => stagePdf(uploadDir, 'Ada_CV.pdf', Buffer.from('%PDF-1.4\n')), UserError);
+  unlinkSync(uploadDir);
+
+  chmodSync(stageRoot, 0o755);
+  assert.throws(() => stagePdf(uploadDir, 'Ada_CV.pdf', Buffer.from('%PDF-1.4\n')), UserError);
 });

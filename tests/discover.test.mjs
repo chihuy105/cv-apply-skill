@@ -3007,7 +3007,7 @@ test('discover cleans up retained ITviec browser when finishRun skips describe o
   const skipTracker = makeIsolatedSiteBrowserFactory(skipHome, {
     onOpen: () => ({ url: 'https://itviec.com/it-jobs/flutter', title: 'ITviec', bodyHtml: itviecFixture.replace('>java</span>', '>Flutter</span>') }),
   });
-  mkdirSync(join(skipHome, `jobs.json.tmp-${process.pid}`));
+  writeFileSync(join(skipHome, 'jobs.json'), '{not-json');
   const skipRes = await discover({
     home: skipHome,
     sources: ['itviec'],

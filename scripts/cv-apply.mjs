@@ -4,7 +4,7 @@ import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { isatty } from 'node:tty';
 import { parseArgs } from 'node:util';
-import { FILES, UserError, assertNoApplyLock, initHome, normalizeRunId, readApplyLock, readDocument, readOptionalDocument, resolveHome, siteBrowserProfile, updateDocument } from './lib/store.mjs';
+import { FILES, UserError, assertNoApplyLock, discardItviecProfile, initHome, normalizeRunId, readApplyLock, readDocument, readOptionalDocument, resolveHome, siteBrowserProfile, updateDocument } from './lib/store.mjs';
 import { findCanonicalJob } from './lib/sources.mjs';
 import {
   BROWSER_PATHS,
@@ -55,7 +55,7 @@ import {
   verifyInboxApproval,
 } from './lib/inbox.mjs';
 import { classifyLinkedInPage, hasSessionCookie, readLinkedInAccess, resumeLinkedInRest, updateLinkedInAccess } from './lib/linkedin-guard.mjs';
-import { createAgentBrowser, discover, withRunLock } from './lib/discover.mjs';
+import { BrowserError, createAgentBrowser, discover, withRunLock } from './lib/discover.mjs';
 import { VN_SOURCE_TERMS, applyFallback, finishCheckWindow, openCheckWindow, planFallback, requireCheckSource } from './lib/vn-boards.mjs';
 import { checkChromeSession, chromeScript, ingestChromeDetails, ingestChromeRun, planChromeDetails, planChromeRun, validateReadEntry } from './lib/chrome.mjs';
 import { addManualJobFromInput } from './lib/manual.mjs';
@@ -226,6 +226,7 @@ const USAGE = `Usage: cv-apply <command>
   source on <itviec|topdev>
   source off <itviec|topdev>
   source check itviec [--done]
+  source discard-profile itviec
   source list
   inbox status
   inbox upload on [--accept-upload] / inbox upload off
@@ -1245,6 +1246,35 @@ async function run(argv) {
         });
         print(outcome.result);
         return outcome.exitCode;
+      }
+      if (sub === 'discard-profile' && rest.length === 1) {
+        const source = rest[0];
+        if (source !== 'itviec') {
+          throw new UserError('Only the ITviec browser profile can be discarded with source discard-profile itviec.');
+        }
+        const result = await withRunLock(home, async () => {
+          const config = readDocument(home, 'config');
+          return discardItviecProfile(home, {
+            config,
+            closeBrowser: ({ session, profileDir }) => {
+              const browser = createAgentBrowser({
+                bin: process.env.CV_APPLY_AGENT_BROWSER || 'agent-browser',
+                session,
+                profileDir,
+                headed: true,
+              });
+              try {
+                browser.close();
+              } catch (err) {
+                if (!(err instanceof BrowserError) || !/\bENOENT\b/i.test(err.message)) {
+                  throw new UserError(`Could not close the ITviec browser window: ${err.message}`);
+                }
+              }
+            },
+          });
+        });
+        print(result);
+        return 0;
       }
       throw usage();
     case 'inbox':

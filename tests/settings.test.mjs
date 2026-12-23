@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -47,7 +47,7 @@ import {
   useAutoPdf,
   useOwnPdf,
 } from '../scripts/lib/settings.mjs';
-import { UserError, browserSessions, defaultDocument, initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
+import { UserError, browserSessions, defaultDocument, initHome, readDocument, siteBrowserProfile, updateDocument } from '../scripts/lib/store.mjs';
 
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
 
@@ -769,6 +769,109 @@ process.stdout.write(JSON.stringify({ success: true, data: {} }) + '\\n');
     assert.equal(res.status, 2);
   }
   assert.equal(existsSync(aliasLog), false);
+});
+
+test('CLI source discard-profile itviec safely removes only itviec-profile and blocks unsafe or non-ITviec targets', (t) => {
+  if (process.platform === 'win32') return;
+  const tmp = makeTmp(t);
+  const home = join(tmp, 'home');
+  runCli(home, ['init']);
+  writeFileSync(join(home, 'browser-profile', 'Cookies'), 'linkedin-cookies', { mode: 0o600 });
+  const topdev = siteBrowserProfile(home, 'topdev');
+  writeFileSync(join(topdev.profileDir, 'state'), 'topdev-state', { mode: 0o600 });
+
+  const binPath = join(tmp, 'fake-agent-browser');
+  const logPath = join(tmp, 'ab-discard.log');
+  const script = `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs';
+const argv = process.argv.slice(2);
+if (process.env.FAKE_DISCARD_LOG) {
+  appendFileSync(process.env.FAKE_DISCARD_LOG, JSON.stringify({ argv }) + '\\n');
+}
+process.stdout.write(JSON.stringify({ success: true, data: { closed: true } }) + '\\n');
+`;
+  writeFileSync(binPath, script, { mode: 0o755 });
+  const env = { CV_APPLY_AGENT_BROWSER: binPath, FAKE_DISCARD_LOG: logPath };
+  const readLog = () => (existsSync(logPath) ? readFileSync(logPath, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line).argv) : []);
+
+  const absent = runCli(home, ['source', 'discard-profile', 'itviec'], undefined, env);
+  assert.equal(absent.status, 0);
+  assert.deepEqual(JSON.parse(absent.stdout), {
+    site: 'itviec',
+    session: browserSessions(home).itviec,
+    profileDir: join(home, 'itviec-profile'),
+    existed: false,
+    discarded: false,
+  });
+  assert.deepEqual(readLog(), []);
+
+  const itviec = siteBrowserProfile(home, 'itviec');
+  writeFileSync(join(itviec.profileDir, 'cookies'), 'itviec-cookies', { mode: 0o600 });
+  const discarded = runCli(home, ['source', 'discard-profile', 'itviec'], undefined, env);
+  assert.equal(discarded.status, 0);
+  assert.deepEqual(JSON.parse(discarded.stdout), {
+    site: 'itviec',
+    session: browserSessions(home).itviec,
+    profileDir: join(home, 'itviec-profile'),
+    existed: true,
+    discarded: true,
+  });
+  assert.equal(existsSync(itviec.profileDir), false);
+  assert.equal(readFileSync(join(home, 'browser-profile', 'Cookies'), 'utf8'), 'linkedin-cookies');
+  assert.equal(readFileSync(join(topdev.profileDir, 'state'), 'utf8'), 'topdev-state');
+  assert.equal(existsSync(join(home, 'config.json')), true);
+  const logged = readLog();
+  assert.equal(logged.length, 1);
+  assert.equal(logged[0][logged[0].indexOf('--session') + 1], browserSessions(home).itviec);
+  assert.equal(logged[0][logged[0].indexOf('--profile') + 1], itviec.profileDir);
+  assert.deepEqual(logged[0].slice(logged[0].indexOf('--no-webmcp') + 1), ['close']);
+
+  const itviecMissingBin = siteBrowserProfile(home, 'itviec');
+  writeFileSync(join(itviecMissingBin.profileDir, 'cookies'), 'itviec-cookies-2', { mode: 0o600 });
+  const offlineDiscard = runCli(home, ['source', 'discard-profile', 'itviec'], undefined, {
+    CV_APPLY_AGENT_BROWSER: join(tmp, 'definitely-missing-agent-browser'),
+  });
+  assert.equal(offlineDiscard.status, 0);
+  assert.equal(JSON.parse(offlineDiscard.stdout).discarded, true);
+  assert.equal(existsSync(itviecMissingBin.profileDir), false);
+
+  const countBeforeBad = readLog().length;
+  for (const other of ['topdev', 'linkedin', 'form']) {
+    const res = runCli(home, ['source', 'discard-profile', other], undefined, env);
+    assert.equal(res.status, 2);
+    assert.match(JSON.parse(res.stderr).error, /Only the ITviec browser profile/);
+  }
+  assert.equal(readLog().length, countBeforeBad);
+
+  const permHome = join(tmp, 'perm-discard-home');
+  runCli(permHome, ['init']);
+  mkdirSync(join(permHome, 'itviec-profile'), { mode: 0o755 });
+  chmodSync(join(permHome, 'itviec-profile'), 0o755);
+  const permRes = runCli(permHome, ['source', 'discard-profile', 'itviec'], undefined, env);
+  assert.equal(permRes.status, 2);
+  assert.equal(existsSync(join(permHome, 'itviec-profile')), true);
+  assert.equal(readLog().length, countBeforeBad);
+
+  const symHome = join(tmp, 'sym-discard-home');
+  runCli(symHome, ['init']);
+  writeFileSync(join(symHome, 'browser-profile', 'Cookies'), 'keep-li', { mode: 0o600 });
+  symlinkSync(join(symHome, 'browser-profile'), join(symHome, 'itviec-profile'));
+  const symRes = runCli(symHome, ['source', 'discard-profile', 'itviec'], undefined, env);
+  assert.equal(symRes.status, 2);
+  assert.equal(lstatSync(join(symHome, 'itviec-profile')).isSymbolicLink(), true);
+  assert.equal(readFileSync(join(symHome, 'browser-profile', 'Cookies'), 'utf8'), 'keep-li');
+  assert.equal(readLog().length, countBeforeBad);
+
+  const aliasHome = join(tmp, 'alias-discard-home');
+  runCli(aliasHome, ['init']);
+  mkdirSync(join(aliasHome, 'itviec-profile'), { mode: 0o700 });
+  updateDocument(aliasHome, 'config', (config) => {
+    config.browser.profileDir = 'itviec-profile';
+  });
+  const aliasRes = runCli(aliasHome, ['source', 'discard-profile', 'itviec'], undefined, env);
+  assert.equal(aliasRes.status, 2);
+  assert.equal(existsSync(join(aliasHome, 'itviec-profile')), true);
+  assert.equal(readLog().length, countBeforeBad);
 });
 
 test('CLI unknown command exits 2 with usage error', (t) => {

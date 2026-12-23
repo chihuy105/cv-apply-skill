@@ -529,7 +529,7 @@ test('createFormBrowser reviewShots measures, scrolls, shoots parts in order wit
   const tmp = makeTmp(t);
   const home = join(tmp, 'home');
   const shotDir = join(tmp, 'shots');
-  mkdirSync(home, { recursive: true });
+  mkdirSync(home, { recursive: true, mode: 0o700 });
   mkdirSync(shotDir, { recursive: true });
   const binPath = join(tmp, 'fake-agent-browser');
   const logPath = join(tmp, 'ab.log');
