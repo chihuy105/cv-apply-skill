@@ -7,7 +7,6 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { bindApplicationsAccount, switchApplicationsAccount, syncApplication } from '../scripts/lib/applications.mjs';
 import { FILL_TRACE_FILE, REVIEW_CONTENT_FILE, SEND_APPROVAL_FILE, abortApply, beginSubmit, issueToken, listPending, prepareApply, readSendApproval, releaseHold, submissionDir } from '../scripts/lib/apply.mjs';
-import { localHourOf } from '../scripts/lib/apply-limits.mjs';
 import { closeApplyWindow, closeFormWindow, fillApply, questionsApply, readReviewContent, resultApply, reviewApply, sendApply } from '../scripts/lib/apply-run.mjs';
 import { BrowserError } from '../scripts/lib/discover.mjs';
 import { buildCvDecisionRecord } from '../scripts/lib/cv-match.mjs';
@@ -5359,10 +5358,11 @@ test('early screen mismatch, LinkedIn between-check mismatch, and stdin screenSh
 test('attended LinkedIn flow via private local approval channel preserves expiry, one-time consumption, screen binding, and review show', (t) => {
   const { home, jobId } = answeredLinkedIn(t);
   const liveNow = new Date().toISOString();
-  const liveTz = ['UTC', 'Etc/GMT-6', 'Etc/GMT+6', 'Etc/GMT-12'].find((tz) => {
-    const hour = localHourOf(liveNow, tz);
-    return hour >= 10 && hour <= 15;
-  });
+  const utcHour = new Date(liveNow).getUTCHours();
+  let offset = 12 - utcHour;
+  if (offset > 12) offset -= 24;
+  if (offset < -11) offset += 24;
+  const liveTz = offset === 0 ? 'UTC' : `Etc/GMT${offset > 0 ? '-' : '+'}${Math.abs(offset)}`;
   const harness = createFakeLinkedInHarness();
   const filled = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: liveNow, timeZone: liveTz, limits: FAST_LIMITS, random: () => 0 });
   assert.equal(filled.outcome, 'review');

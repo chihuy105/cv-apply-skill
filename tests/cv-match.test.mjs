@@ -23,6 +23,7 @@ import {
   normalizeTag,
   profileTags,
   profilesMatchFingerprint,
+  recheckTailoredCopy,
   resolveCvDecision,
   unattendedMatchIssue,
 } from '../scripts/lib/cv-match.mjs';
@@ -2339,4 +2340,354 @@ test('targetCategory, evaluatedCandidates conflict isolation, tailored-copy over
   );
   const autoRuleBlocked = shortlistAutopilot(home, { profileIds: ['vn-hybrid'], now: NOW });
   assert.equal(autoRuleBlocked.selected.some((item) => item.jobId === 'greenhouse:8407'), false);
+});
+
+test('either/or skill groups score as one requirement unit across matchCvTags, decideCvForJob, and lifecycle flows', (t) => {
+  // 1. Direct matchCvTags with alternativeGroups: multiple matched options count as 1 unit; invalid input throws UserError
+  const multiMatch = matchCvTags({
+    cvTags: ['java', 'javascript', 'typescript', 'aws'],
+    jobTags: ['python', 'java', 'c#', 'javascript', 'typescript', 'aws', 'docker'],
+    alternativeGroups: [['python', 'java', 'c#', 'javascript', 'typescript']],
+  });
+  assert.equal(multiMatch.matchedCount, 2);
+  assert.equal(multiMatch.jobTagCount, 3);
+  assert.equal(multiMatch.overlapPercent, 66.67);
+  assert.equal(multiMatch.matches, true);
+  assert.deepEqual(multiMatch.missingTags, ['docker']);
+  assert.deepEqual(multiMatch.missingSkills, ['docker']);
+  assert.equal(multiMatch.missingTags.includes('python'), false);
+  assert.equal(multiMatch.missingTags.includes('c#'), false);
+
+  assert.throws(
+    () => matchCvTags({ cvTags: ['java'], jobTags: ['java'], alternativeGroups: 'java' }),
+    (err) => err instanceof UserError && /alternativeGroups must be a list of tag lists/.test(err.message),
+  );
+
+  // 2. fram^ fixture end-to-end with decideCvForJob
+  const home = makeHome(t);
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'fde-fit',
+      name: 'FDE Fit',
+      description: 'FDE Fit',
+      cvId: 'cv-fde-fit',
+      cvTitle: 'FDE Fit CV',
+      tags: ['llm', 'java', 'javascript', 'typescript', 'node.js', 'rest api', 'aws'],
+      search: { keywords: ['Forward Deployed'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+  });
+  const framDesc = [
+    'Requirements',
+    '- Experience building with LLMs, Node.js, REST APIs, CI/CD, and AWS',
+    '- Strong proficiency in at least one backend language, such as Python, Java, C#, or JavaScript/TypeScript',
+  ].join('\n');
+  setupJob(home, 'greenhouse:8501', {
+    title: 'Forward Deployed Engineer (FDE)',
+    profileId: 'fde-fit',
+    description: framDesc,
+  });
+
+  const framFit = decideCvForJob(home, {}, { jobId: 'greenhouse:8501', now: NOW });
+  assert.equal(framFit.action, 'use');
+  assert.equal(framFit.overlapPercent, 83.33);
+  assert.deepEqual(framFit.alternativeGroups, [['python', 'java', 'c#', 'javascript', 'typescript']]);
+  assert.deepEqual(framFit.missingTags, ['ci/cd']);
+  assert.deepEqual(framFit.missingSkills, ['ci/cd']);
+  assert.equal(framFit.fitSummary.metCount, 5);
+  assert.equal(framFit.fitSummary.totalCount, 6);
+  assert.equal(framFit.fitSummary.met.includes('python or java or c# or javascript or typescript'), true);
+  assert.deepEqual(framFit.fitSummary.missing, ['ci/cd']);
+
+  const savedFram = readDocument(home, 'jobs').jobs['greenhouse:8501'];
+  assert.deepEqual(savedFram.cvDecision.alternativeGroups, [['python', 'java', 'c#', 'javascript', 'typescript']]);
+  assert.ok(currentCvDecision(savedFram, { home, profilesDoc: readDocument(home, 'profiles') }));
+
+  // Same fram^ fixture with NONE of the language options -> 1 missing requirement naming options
+  const framNoneFull = matchCvTags({
+    cvTags: ['llm', 'node.js', 'rest api', 'ci/cd', 'aws'],
+    jobTags: framFit.jobTags,
+    alternativeGroups: framFit.alternativeGroups,
+  });
+  assert.equal(framNoneFull.matchedCount, 5);
+  assert.equal(framNoneFull.jobTagCount, 6);
+  assert.equal(framNoneFull.overlapPercent, 83.33);
+  assert.deepEqual(framNoneFull.missingTags, ['python or java or c# or javascript or typescript']);
+  assert.deepEqual(framNoneFull.missingSkills, ['python or java or c# or javascript or typescript']);
+  assert.deepEqual(framNoneFull.fitSummary.missing, ['python or java or c# or javascript or typescript']);
+
+  const framNoneLow = matchCvTags({
+    cvTags: ['llm', 'node.js', 'rest api'],
+    jobTags: framFit.jobTags,
+    alternativeGroups: framFit.alternativeGroups,
+  });
+  assert.equal(framNoneLow.matchedCount, 3);
+  assert.equal(framNoneLow.jobTagCount, 6);
+  assert.equal(framNoneLow.overlapPercent, 50);
+  assert.equal(framNoneLow.matches, false);
+  assert.deepEqual(framNoneLow.missingTags, ['ci/cd', 'aws', 'python or java or c# or javascript or typescript']);
+
+  // 3. "and" list and unclear wording stay all-required
+  setupJob(home, 'greenhouse:8502', {
+    title: 'Software Engineer',
+    profileId: 'fde-fit',
+    description: 'Requirements\n- Strong proficiency in Python, Java, C#, and TypeScript',
+  });
+  const andList = decideCvForJob(home, {}, { jobId: 'greenhouse:8502', now: NOW });
+  assert.equal(andList.bestCandidate.overlapPercent, 50);
+  assert.equal(andList.action, 'needs-variant');
+  assert.deepEqual(andList.missingTags, ['python', 'c#']);
+  assert.equal(Object.hasOwn(readDocument(home, 'jobs').jobs['greenhouse:8502'].cvDecision, 'alternativeGroups'), false);
+
+  for (const [jid, line] of [
+    ['greenhouse:8503', '- Must have Python or Go and Kubernetes'],
+    ['greenhouse:8504', '- HTML/CSS/TypeScript/React'],
+    ['greenhouse:8505', '- Python, Java, C#'],
+  ]) {
+    setupJob(home, jid, {
+      title: 'Software Engineer',
+      profileId: 'fde-fit',
+      description: `Requirements\n${line}`,
+    });
+    const res = decideCvForJob(home, {}, { jobId: jid, now: NOW });
+    assert.equal(Object.hasOwn(res, 'alternativeGroups'), false, `${jid} should have no alternativeGroups`);
+  }
+  // HTML/CSS/TypeScript/React: CV only has TypeScript -> 1/4 = 25%, never collapsed
+  assert.equal(readDocument(home, 'jobs').jobs['greenhouse:8504'].cvDecision.overlapPercent, 25);
+
+  // 4. jobTagSource: 'input' with alternativeGroups stays fresh in currentCvDecision
+  setupJob(home, 'greenhouse:8506', {
+    title: 'Platform Engineer',
+    profileId: 'fde-fit',
+    description: null,
+  });
+  const inputDecided = decideCvForJob(home, {
+    jobTags: ['aws', 'python', 'java', 'c#', 'javascript', 'typescript'],
+    alternativeGroups: [['python', 'java', 'c#', 'javascript', 'typescript']],
+  }, { jobId: 'greenhouse:8506', now: NOW });
+  assert.equal(inputDecided.action, 'use');
+  assert.equal(inputDecided.overlapPercent, 100);
+  const inputJob = readDocument(home, 'jobs').jobs['greenhouse:8506'];
+  assert.ok(currentCvDecision(inputJob, { home, profilesDoc: readDocument(home, 'profiles') }));
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs['greenhouse:8506'].cvDecision.alternativeGroups = [['python', 'java']];
+  });
+  assert.equal(currentCvDecision(readDocument(home, 'jobs').jobs['greenhouse:8506'], { home, profilesDoc: readDocument(home, 'profiles') }), null);
+
+  // 5. buildManualCvChoice and recheckTailoredCopy preserve either/or scoring and never collapse slash-only mustHaveGroups
+  const manualHome = makeHome(t);
+  updateDocument(manualHome, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'primary',
+      name: 'Primary',
+      description: 'Primary',
+      cvId: 'cv-primary',
+      cvTitle: 'Primary CV',
+      tags: ['llm', 'node.js', 'rest api', 'ci/cd', 'aws', 'python'],
+      search: { keywords: ['Engineer'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+    upsertProfile(doc, {
+      id: 'alt-lang',
+      name: 'Alt Lang',
+      description: 'Alt Lang',
+      cvId: 'cv-alt-lang',
+      cvTitle: 'Alt Lang CV',
+      tags: ['llm', 'java', 'javascript', 'typescript', 'node.js', 'rest api', 'aws'],
+      search: { keywords: ['Engineer'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+  });
+  setupJob(manualHome, 'greenhouse:8507', {
+    title: 'Forward Deployed Engineer (FDE)',
+    profileId: 'primary',
+    description: framDesc,
+  });
+  const baseFram = decideCvForJob(manualHome, {}, { jobId: 'greenhouse:8507', now: NOW });
+  assert.equal(baseFram.cvId, 'cv-primary');
+  const profilesForManual = readDocument(manualHome, 'profiles');
+  const manualAlt = buildManualCvChoice(
+    readDocument(manualHome, 'jobs').jobs['greenhouse:8507'],
+    profilesForManual.profiles.find((p) => p.id === 'alt-lang'),
+    { home: manualHome, profilesDoc: profilesForManual, now: NOW },
+  );
+  assert.ok(manualAlt);
+  assert.equal(manualAlt.overlapPercent, 83.33);
+  assert.deepEqual(manualAlt.alternativeGroups, [['python', 'java', 'c#', 'javascript', 'typescript']]);
+
+  // Slash-only mustHaveGroups (HTML/CSS/TypeScript/React) must NOT be collapsed by buildManualCvChoice or recheckTailoredCopy
+  setupJob(manualHome, 'greenhouse:8508', {
+    title: 'Frontend Engineer',
+    profileId: 'primary',
+    description: 'Must-haves\n- Must have HTML/CSS/TypeScript/React',
+  });
+  updateDocument(manualHome, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'full-fe',
+      name: 'Full FE',
+      description: 'Full FE',
+      cvId: 'cv-full-fe',
+      cvTitle: 'Full FE CV',
+      tags: ['html', 'css', 'typescript', 'react'],
+      search: { keywords: ['Frontend'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+    upsertProfile(doc, {
+      id: 'ts-only',
+      name: 'TS Only',
+      description: 'TS Only',
+      cvId: 'cv-ts-only',
+      cvTitle: 'TS Only CV',
+      tags: ['typescript'],
+      search: { keywords: ['Frontend'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+    upsertProfile(doc, {
+      id: 'ts-copy',
+      name: 'TS Copy',
+      description: 'TS Copy',
+      cvId: 'cv-ts-copy',
+      cvTitle: 'TS Copy CV',
+      basedOnCvId: 'cv-ts-only',
+      review: { verdict: 'passed', protectedFieldsMatch: true },
+      tags: ['typescript'],
+      search: { keywords: ['Frontend'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+  });
+  const slashUse = decideCvForJob(manualHome, {}, { jobId: 'greenhouse:8508', now: NOW });
+  assert.equal(slashUse.cvId, 'cv-full-fe');
+  assert.deepEqual(slashUse.mustHaveGroups, [['html', 'css', 'typescript', 'react']]);
+  const slashProfiles = readDocument(manualHome, 'profiles');
+  assert.equal(
+    buildManualCvChoice(
+      readDocument(manualHome, 'jobs').jobs['greenhouse:8508'],
+      slashProfiles.profiles.find((p) => p.id === 'ts-only'),
+      { home: manualHome, profilesDoc: slashProfiles, now: NOW },
+    ),
+    null,
+  );
+
+  setupJob(manualHome, 'greenhouse:8509', {
+    title: 'Frontend Engineer',
+    profileId: 'ts-only',
+    description: 'Must-haves\n- Must have HTML/CSS/TypeScript/React',
+  });
+  updateDocument(manualHome, 'jobs', (doc) => {
+    doc.jobs['greenhouse:8509'].cvDecision = buildCvDecisionRecord(
+      manualHome,
+      slashProfiles,
+      doc.jobs['greenhouse:8509'],
+      {
+        action: 'needs-variant',
+        cvId: null,
+        profileId: null,
+        overlapPercent: 25,
+        jobTags: ['html', 'css', 'typescript', 'react'],
+        jobTagSource: 'job-description',
+        mustHaveTags: ['html', 'css', 'typescript', 'react'],
+        mustHaveGroups: [['html', 'css', 'typescript', 'react']],
+        matchedTags: ['typescript'],
+        missingTags: ['html', 'css', 'react'],
+        cvTags: ['typescript'],
+      },
+      NOW,
+    );
+  });
+  assert.equal(
+    recheckTailoredCopy(
+      readDocument(manualHome, 'jobs').jobs['greenhouse:8509'],
+      slashProfiles.profiles.find((p) => p.id === 'ts-copy'),
+      { home: manualHome, profilesDoc: slashProfiles, now: NOW },
+    ),
+    false,
+  );
+
+  // recheckTailoredCopy succeeds when a tailored copy satisfies the fram^ either/or group and clears 60%
+  const recheckHome = makeHome(t);
+  updateDocument(recheckHome, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'ts-base',
+      name: 'TS Base',
+      description: 'TS Base',
+      cvId: 'cv-ts-base',
+      cvTitle: 'TS Base CV',
+      tags: ['typescript'],
+      search: { keywords: ['Forward Deployed'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+    upsertProfile(doc, {
+      id: 'fram-copy',
+      name: 'Fram Copy',
+      description: 'Fram Copy',
+      cvId: 'cv-fram-copy',
+      cvTitle: 'Fram Copy CV',
+      basedOnCvId: 'cv-ts-base',
+      review: { verdict: 'passed', protectedFieldsMatch: true },
+      tags: ['llm', 'node.js', 'rest api', 'aws', 'typescript'],
+      search: { keywords: ['Forward Deployed'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+  });
+  setupJob(recheckHome, 'greenhouse:8510', {
+    title: 'Forward Deployed Engineer (FDE)',
+    profileId: 'ts-base',
+    description: framDesc,
+  });
+  const baseVariant = decideCvForJob(
+    recheckHome,
+    { candidates: [{ cvId: 'cv-ts-base', profileId: 'ts-base', tags: ['typescript'] }] },
+    { jobId: 'greenhouse:8510', now: NOW },
+  );
+  assert.equal(baseVariant.action, 'needs-variant-confirm');
+  const framProfiles = readDocument(recheckHome, 'profiles');
+  const framJob = readDocument(recheckHome, 'jobs').jobs['greenhouse:8510'];
+  assert.equal(
+    recheckTailoredCopy(framJob, framProfiles.profiles.find((p) => p.id === 'fram-copy'), { home: recheckHome, profilesDoc: framProfiles, now: NOW }),
+    true,
+  );
+  assert.equal(framJob.cvDecision.action, 'use');
+  assert.equal(framJob.cvDecision.overlapPercent, 83.33);
+  assert.deepEqual(framJob.cvDecision.alternativeGroups, [['python', 'java', 'c#', 'javascript', 'typescript']]);
+
+  // 6. v4 -> v5 automatic recomputation via resolveCvDecision lifts a stale v4 58.33% fram^ decision over 60%
+  const v4Home = makeHome(t);
+  updateDocument(v4Home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'fde-v4',
+      name: 'FDE v4',
+      description: 'FDE v4',
+      cvId: 'cv-fde-v4',
+      cvTitle: 'FDE v4 CV',
+      tags: ['llm', 'java', 'javascript', 'typescript', 'node.js', 'rest api', 'aws'],
+      search: { keywords: ['Forward Deployed'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+  });
+  setupJob(v4Home, 'greenhouse:8511', {
+    title: 'Forward Deployed Engineer (FDE)',
+    profileId: 'fde-v4',
+    description: [
+      'Requirements',
+      '- Experience building with LLMs, Node.js, REST APIs, CI/CD, AWS, Docker, and PostgreSQL',
+      '- Strong proficiency in at least one backend language, such as Python, Java, C#, or JavaScript/TypeScript',
+    ].join('\n'),
+  });
+  const v5Fresh = decideCvForJob(v4Home, {}, { jobId: 'greenhouse:8511', now: NOW });
+  assert.equal(v5Fresh.overlapPercent, 62.5);
+  assert.equal(v5Fresh.action, 'use');
+  updateDocument(v4Home, 'jobs', (doc) => {
+    const saved = doc.jobs['greenhouse:8511'].cvDecision;
+    doc.jobs['greenhouse:8511'].cvDecision = {
+      ...saved,
+      action: 'needs-variant',
+      cvId: null,
+      profileId: null,
+      overlapPercent: 58.33,
+      rulesVersion: 4,
+    };
+    delete doc.jobs['greenhouse:8511'].cvDecision.alternativeGroups;
+  });
+  const upgradedV5 = resolveCvDecision(
+    v4Home,
+    readDocument(v4Home, 'profiles'),
+    readDocument(v4Home, 'jobs').jobs['greenhouse:8511'],
+    { now: NOW },
+  );
+  assert.equal(upgradedV5.recomputed, true);
+  assert.equal(upgradedV5.decision.rulesVersion, CV_MATCH_RULES_VERSION);
+  assert.equal(upgradedV5.decision.action, 'use');
+  assert.equal(upgradedV5.decision.overlapPercent, 62.5);
+  assert.deepEqual(upgradedV5.decision.alternativeGroups, [['python', 'java', 'c#', 'javascript', 'typescript']]);
 });

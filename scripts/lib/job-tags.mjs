@@ -155,7 +155,8 @@ const ENTRIES = TAG_VOCABULARY.map((entry) => {
     ALIAS_KEYS.set(key, canonical);
   }
   const phrases = [...(entry.bare === false ? [] : [entry.tag]), ...(entry.aliases ?? [])].map(normalizeTag).filter(Boolean);
-  return { tag: entry.tag, kind: entry.kind, canonical, phrases, raw: entry.raw ?? [] };
+  const phraseWords = phrases.map((p) => p.split(' '));
+  return { tag: entry.tag, kind: entry.kind, canonical, phrases, phraseWords, raw: entry.raw ?? [] };
 });
 
 export const TAG_DISPLAY_FORMS = Object.freeze(ENTRIES.map((entry) => entry.tag));
@@ -463,6 +464,209 @@ function findTags(line, allowRoles) {
   return found;
 }
 
+const SPAN_TOKEN_RE = /[\p{L}\p{N}+#]+/gu;
+const CHOICE_CUE_RE = /\b(?:at\s+least\s+one(?:\s+of)?|one\s+of(?:\s+the\s+following)?|any(?:\s+one)?\s+of|either|it\s+nhat\s+mot(?:\s+trong(?:\s+cac)?)?|mot\s+trong(?:\s+cac)?)\b|\b(?:at\s+least\s+one|one)(?:\s+[a-z0-9-]+){1,4}\s*(?:,?\s*(?:such\s+as|like|eg)\b|:)/i;
+const SINGULAR_OF_CUE_RE = /\b(?:(?:at\s+least\s+one|one|any(?:\s+one)?)\s+of(?:\s+the\s+following)?|(?:it\s+nhat\s+mot|mot)\s+trong(?:\s+cac)?)\b/i;
+const TRAILING_OR_RE = /^\s*(?:(?:,\s*[a-z0-9+#./-]+(?:\s+[a-z0-9+#./-]+){0,2})*\s*)?,\s*(?:or|hoac)\s+\S|^\s*(?:or|hoac)\s+(?:similar|equivalent|equivalents|comparable|other|another|tuong\s+duong)\b/i;
+const PAIRED_PREP_RE = /^\s+(?:with|in|on|using)\s+$/i;
+
+function findSkillSpans(text) {
+  const str = String(text ?? '');
+  if (!str) return [];
+  const tokens = [];
+  for (const m of str.matchAll(SPAN_TOKEN_RE)) {
+    const norm = singularizeToken(m[0].normalize('NFKC').toLowerCase());
+    if (!norm) continue;
+    tokens.push({ norm, start: m.index, end: m.index + m[0].length });
+  }
+  const rawSpans = [];
+  for (const entry of ENTRIES) {
+    if (entry.kind !== 'skill') continue;
+    for (const words of entry.phraseWords) {
+      const len = words.length;
+      if (len === 0 || tokens.length < len) continue;
+      for (let i = 0; i <= tokens.length - len; i += 1) {
+        let ok = true;
+        for (let j = 0; j < len; j += 1) {
+          if (tokens[i + j].norm !== words[j]) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) {
+          rawSpans.push({ entry, start: tokens[i].start, end: tokens[i + len - 1].end });
+        }
+      }
+    }
+    for (const re of entry.raw) {
+      const globalRe = new RegExp(re.source, re.flags.includes('g') ? re.flags : `${re.flags}g`);
+      for (const m of str.matchAll(globalRe)) {
+        const lead = m[0].match(/^[\s,(/]+/);
+        const start = m.index + (lead ? lead[0].length : 0);
+        const end = m.index + m[0].length;
+        if (end > start) rawSpans.push({ entry, start, end });
+      }
+    }
+  }
+  rawSpans.sort((a, b) => a.start - b.start || (b.end - b.start) - (a.end - a.start));
+  const out = [];
+  for (const sp of rawSpans) {
+    const prev = out[out.length - 1];
+    if (!prev || sp.start >= prev.end) {
+      out.push(sp);
+    }
+  }
+  return out;
+}
+
+function classifyGap(gapText) {
+  const folded = foldDiacritics(gapText).replace(/\band\s*\/\s*or\b/gi, '__AND_OR__');
+  if (/^\s*,\s*$/.test(folded) || /^\s*,\s*[a-z0-9+#./-]+(?:\s+[a-z0-9+#./-]+){0,2}\s*,\s*$/i.test(folded)) {
+    return 'comma';
+  }
+  if (/^\s*\/\s*$/.test(folded)) {
+    return 'slash';
+  }
+  if (
+    /^\s*,?\s*(?:or|hoac|__AND_OR__)\s*$/i.test(folded)
+    || /^\s*,\s*[a-z0-9+#./-]+(?:\s+[a-z0-9+#./-]+){0,2}\s*,\s*(?:or|hoac)\s*$/i.test(folded)
+    || /^\s*,?\s*(?:or|hoac|__AND_OR__)\s+(?:strong|solid|deep|modern|good|basic|familiarity\s+with|experience\s+with)\s*$/i.test(folded)
+  ) {
+    return 'or';
+  }
+  if (/^\s*,?\s*(?:and|va|&|\+)\s*$/i.test(folded)) {
+    return 'and';
+  }
+  return null;
+}
+
+function extractGroupsFromSpan(span, inheritedCue = false, inheritedSingularOf = false) {
+  const spans = findSkillSpans(span);
+  if (spans.length < 2) return [];
+
+  const chains = [];
+  let current = { items: [spans[0]], gaps: [] };
+  for (let i = 1; i < spans.length; i += 1) {
+    const prev = spans[i - 1];
+    const curr = spans[i];
+    const gapText = span.slice(prev.end, curr.start);
+    const gapKind = classifyGap(gapText);
+    if (gapKind !== null) {
+      current.items.push(curr);
+      current.gaps.push(gapKind);
+    } else {
+      chains.push(current);
+      current = { items: [curr], gaps: [] };
+    }
+  }
+  chains.push(current);
+
+  const groups = [];
+  for (let ci = 0; ci < chains.length; ci += 1) {
+    const chain = chains[ci];
+    if (chain.items.length < 2) continue;
+
+    if (ci > 0) {
+      const prevChain = chains[ci - 1];
+      const prevGap = foldDiacritics(span.slice(prevChain.items[prevChain.items.length - 1].end, chain.items[0].start));
+      if (PAIRED_PREP_RE.test(prevGap)) continue;
+    }
+    if (ci + 1 < chains.length) {
+      const nextChain = chains[ci + 1];
+      const nextGap = foldDiacritics(span.slice(chain.items[chain.items.length - 1].end, nextChain.items[0].start));
+      if (PAIRED_PREP_RE.test(nextGap)) continue;
+    }
+
+    const firstStart = chain.items[0].start;
+    const lastEnd = chain.items[chain.items.length - 1].end;
+    const prefix = foldDiacritics(span.slice(Math.max(0, firstStart - 80), firstStart));
+    const localPrefix = prefix.replace(/^.*(?:[.;]|\b(?:and|va)\b)/, '');
+    const suffix = foldDiacritics(span.slice(lastEnd, lastEnd + 60));
+
+    const hasOr = chain.gaps.includes('or');
+    const hasAnd = chain.gaps.includes('and');
+    const hasTrailingOr = TRAILING_OR_RE.test(suffix);
+    const hasChoiceCue = inheritedCue || CHOICE_CUE_RE.test(localPrefix);
+    const hasSingularOf = inheritedSingularOf || SINGULAR_OF_CUE_RE.test(localPrefix);
+
+    const accepted = (!hasAnd && (hasOr || hasTrailingOr || hasChoiceCue))
+      || (hasAnd && !hasOr && !hasTrailingOr && hasSingularOf && chain.gaps.filter((g) => g === 'and').length === 1 && chain.gaps[chain.gaps.length - 1] === 'and');
+
+    if (!accepted) continue;
+
+    const unique = [];
+    const seenMember = new Set();
+    for (const item of chain.items) {
+      if (seenMember.has(item.entry.canonical)) continue;
+      seenMember.add(item.entry.canonical);
+      unique.push(item.entry);
+    }
+    if (unique.length >= 2) {
+      groups.push(unique);
+    }
+  }
+  return groups;
+}
+
+function extractAlternativeGroupsFromLine(rawLine) {
+  const masked = String(rawLine ?? '')
+    .normalize('NFC')
+    .replace(/https?:\/\/\S+/gi, (match) => ' '.repeat(match.length))
+    .replace(/\bci\/cd\b/gi, 'ci-cd')
+    .replace(/\be\.g\./gi, 'eg  ')
+    .replace(/\bi\.e\./gi, 'ie  ');
+
+  const sentences = masked.split(/(?:\.\s+(?=[A-Z0-9])|;\s*)/);
+  const results = [];
+  for (const sentence of sentences) {
+    if (!sentence.trim()) continue;
+    const parenSpans = [];
+    let depth = 0;
+    let openIdx = -1;
+    for (let i = 0; i < sentence.length; i += 1) {
+      const ch = sentence[i];
+      if (ch === '(') {
+        if (depth === 0) openIdx = i;
+        depth += 1;
+      } else if (ch === ')') {
+        if (depth > 0) {
+          depth -= 1;
+          if (depth === 0 && openIdx >= 0) {
+            parenSpans.push({ openIdx, closeIdx: i, inner: sentence.slice(openIdx + 1, i) });
+            openIdx = -1;
+          }
+        }
+      }
+    }
+
+    const replacedRanges = [];
+    for (const ps of parenSpans) {
+      const innerSkillKeys = new Set(findSkillSpans(ps.inner).map((sp) => sp.entry.canonical));
+      if (innerSkillKeys.size < 2) continue;
+      const before = foldDiacritics(sentence.slice(Math.max(0, ps.openIdx - 80), ps.openIdx));
+      const localBefore = before.replace(/^.*(?:[.;]|\b(?:and|va)\b)/, '');
+      const inheritedCue = CHOICE_CUE_RE.test(localBefore);
+      const inheritedSingularOf = SINGULAR_OF_CUE_RE.test(localBefore);
+      results.push(...extractGroupsFromSpan(ps.inner, inheritedCue, inheritedSingularOf));
+      replacedRanges.push({ start: ps.openIdx, end: ps.closeIdx + 1 });
+    }
+
+    let outer = sentence;
+    if (replacedRanges.length > 0) {
+      let rebuilt = '';
+      let cursor = 0;
+      for (const range of replacedRanges) {
+        rebuilt += sentence.slice(cursor, range.start) + ' ';
+        cursor = range.end;
+      }
+      rebuilt += sentence.slice(cursor);
+      outer = rebuilt;
+    }
+    results.push(...extractGroupsFromSpan(outer, false, false));
+  }
+  return results;
+}
+
 export function extractJobTags({ title = '', description = null } = {}) {
   const titleText = typeof title === 'string' ? title : '';
   const titleExcerpt = cleanExcerpt(titleText) || null;
@@ -535,6 +739,33 @@ export function extractJobTags({ title = '', description = null } = {}) {
     unverifiedRequirements.push(excerpt);
   };
 
+  const candidateAltGroups = [];
+  const candidateAltByKey = new Map();
+  const addCandidateAltGroup = (entries, sec, excerpt) => {
+    const keys = entries.map((e) => e.canonical);
+    const sortedKey = [...keys].sort().join('|');
+    const existing = candidateAltByKey.get(sortedKey);
+    const priority = SECTION_EVIDENCE_PRIORITY[sec] ?? 0;
+    if (existing) {
+      const prevPriority = SECTION_EVIDENCE_PRIORITY[existing.section] ?? 0;
+      if (priority > prevPriority) {
+        existing.section = sec;
+        if (excerpt) existing.excerpt = excerpt;
+      } else if (!existing.excerpt && excerpt) {
+        existing.excerpt = excerpt;
+      }
+      return;
+    }
+    const item = {
+      tags: entries.map((e) => e.tag),
+      keys,
+      section: sec,
+      excerpt: excerpt ?? null,
+    };
+    candidateAltByKey.set(sortedKey, item);
+    candidateAltGroups.push(item);
+  };
+
   let generalExperience = null;
   const skillExperienceReqs = [];
   const seenSkillExp = new Set();
@@ -587,6 +818,10 @@ export function extractJobTags({ title = '', description = null } = {}) {
             addMustHaveGroup(groupEntries, lineSection, lineExcerpt);
           }
         }
+      }
+
+      for (const altEntries of extractAlternativeGroupsFromLine(targetLine)) {
+        addCandidateAltGroup(altEntries, lineSection, lineExcerpt);
       }
 
       const lineSkills = foundOnLine.map((item) => item.entry).filter((entry) => entry.kind === 'skill');
@@ -676,6 +911,15 @@ export function extractJobTags({ title = '', description = null } = {}) {
     }
   }
 
+  const pickedKeys = new Set(picked.map((entry) => entry.canonical));
+  const keptAltGroups = candidateAltGroups.filter((group) => {
+    const matchedInPicked = group.keys.filter((k) => pickedKeys.has(k)).length;
+    if (group.section === 'requirements') return matchedInPicked >= 1;
+    if (group.section === 'body') return matchedInPicked >= 2;
+    return false;
+  });
+  const alternativeGroups = keptAltGroups.map((g) => [...g.tags]);
+
   const tagEvidence = {};
   for (const entry of picked) {
     const ev = bestEvidence.get(entry.canonical);
@@ -698,8 +942,26 @@ export function extractJobTags({ title = '', description = null } = {}) {
       excerpt: ev?.excerpt ?? null,
     });
   }
+  const seenReqSkillKeys = new Set(seenMustHave);
+  for (const g of keptAltGroups) {
+    const key = [...g.keys].sort().join('|');
+    if (!seenGroupKeys.has(key)) {
+      seenGroupKeys.add(key);
+      requirements.push({
+        id: `group:${key}`,
+        kind: 'skill-group',
+        label: g.tags.join(' or '),
+        tags: [...g.tags],
+        mandatory: false,
+        section: g.section ?? null,
+        minYears: null,
+        excerpt: g.excerpt ?? null,
+      });
+    }
+    for (const k of g.keys) seenReqSkillKeys.add(k);
+  }
   for (const entry of picked) {
-    if (seenMustHave.has(entry.canonical)) continue;
+    if (seenReqSkillKeys.has(entry.canonical)) continue;
     const ev = bestEvidence.get(entry.canonical);
     requirements.push({
       id: `skill:${entry.canonical}`,
@@ -735,6 +997,7 @@ export function extractJobTags({ title = '', description = null } = {}) {
     fromDescription,
     mustHaveTags,
     mustHaveGroups,
+    alternativeGroups,
     unverifiedRequirements,
     descriptionUsed: lines.length > 0,
     tagEvidence,
