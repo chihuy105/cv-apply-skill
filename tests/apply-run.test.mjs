@@ -5358,8 +5358,13 @@ test('early screen mismatch, LinkedIn between-check mismatch, and stdin screenSh
 test('attended LinkedIn flow via private local approval channel preserves expiry, one-time consumption, screen binding, and review show', (t) => {
   const { home, jobId } = answeredLinkedIn(t);
   const liveNow = new Date().toISOString();
+  const utcHour = new Date(liveNow).getUTCHours();
+  let offset = 12 - utcHour;
+  if (offset > 12) offset -= 24;
+  if (offset < -11) offset += 24;
+  const liveTz = offset === 0 ? 'UTC' : `Etc/GMT${offset > 0 ? '-' : '+'}${Math.abs(offset)}`;
   const harness = createFakeLinkedInHarness();
-  const filled = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: liveNow, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+  const filled = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: liveNow, timeZone: liveTz, limits: FAST_LIMITS, random: () => 0 });
   assert.equal(filled.outcome, 'review');
   assert.equal(filled.redacted, true);
   assert.equal('sendToken' in filled, false);
@@ -5384,7 +5389,7 @@ test('attended LinkedIn flow via private local approval channel preserves expiry
       browserFactory: () => { throw new Error('unused'); },
       account: LINKEDIN_ACCOUNT,
       now: expiredNow,
-      timeZone: TZ,
+      timeZone: liveTz,
       limits: FAST_LIMITS,
       random: () => 0,
     }),
@@ -5395,7 +5400,7 @@ test('attended LinkedIn flow via private local approval channel preserves expiry
 
   // Re-fill and send via private local channel without passing token
   const harness2 = createFakeLinkedInHarness();
-  const filled2 = fillApply(home, jobId, { linkedinBrowserFactory: harness2.factory, now: liveNow, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+  const filled2 = fillApply(home, jobId, { linkedinBrowserFactory: harness2.factory, now: liveNow, timeZone: liveTz, limits: FAST_LIMITS, random: () => 0 });
   assert.equal(filled2.outcome, 'review');
   assert.equal(existsSync(approvalPath), true);
 
@@ -5404,7 +5409,7 @@ test('attended LinkedIn flow via private local approval channel preserves expiry
     browserFactory: () => { throw new Error('unused'); },
     account: LINKEDIN_ACCOUNT,
     now: liveNow,
-    timeZone: TZ,
+    timeZone: liveTz,
     limits: FAST_LIMITS,
     random: () => 0,
   });
