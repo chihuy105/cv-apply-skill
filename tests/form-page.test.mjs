@@ -8,7 +8,8 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
-import { FORM_PROFILE_DIR, FORM_UPLOAD_DIR, MAX_TRACE_CALLS, READ_SCRIPT, createFormBrowser, guardScript } from '../scripts/lib/form-browser.mjs';
+import { FORM_PROFILE_DIR, FORM_UPLOAD_DIR, MAX_TRACE_CALLS, READ_SCRIPT, createFormBrowser, fillScript, guardScript, scrubBrowserText, selectScript } from '../scripts/lib/form-browser.mjs';
+import { BrowserError } from '../scripts/lib/discover.mjs';
 import {
   FormStop,
   NUMBER_FILL_REFUSAL,
@@ -603,7 +604,10 @@ if (argv.includes('url')) {
   process.exit(0);
 }
 if (argv.includes('eval')) {
-  process.stdout.write(JSON.stringify({ success: true, data: { result: JSON.stringify(state.guard || { count: 1, tag: 'input', type: 'text' }) } }) + '\\n');
+  const result = stdin.includes('HTMLInputElement.prototype') || stdin.includes('HTMLSelectElement.prototype')
+    ? { ok: true }
+    : (state.guard || { count: 1, tag: 'input', type: 'text' });
+  process.stdout.write(JSON.stringify({ success: true, data: { result: JSON.stringify(result) } }) + '\\n');
   process.exit(0);
 }
 process.stdout.write(JSON.stringify({ success: true, data: { ok: true } }) + '\\n');
@@ -1051,7 +1055,10 @@ if (argv.includes('url')) {
   process.exit(0);
 }
 if (argv.includes('eval')) {
-  process.stdout.write(JSON.stringify({ success: true, data: { result: JSON.stringify(state.guard) } }) + '\\n');
+  const result = stdin.includes('HTMLInputElement.prototype') || stdin.includes('HTMLSelectElement.prototype')
+    ? { ok: true }
+    : state.guard;
+  process.stdout.write(JSON.stringify({ success: true, data: { result: JSON.stringify(result) } }) + '\\n');
   process.exit(0);
 }
 if (state.fail && (argv.includes('click') || argv.includes('check'))) {
@@ -1810,17 +1817,25 @@ test('createFormBrowser keeps a redacted trace of its browser calls and marks a 
   const fakeScript = `#!/usr/bin/env node
 import { existsSync, readFileSync } from 'node:fs';
 const argv = process.argv.slice(2);
+const stdin = readFileSync(0, 'utf8');
 const state = existsSync(${JSON.stringify(statePath)}) ? JSON.parse(readFileSync(${JSON.stringify(statePath)}, 'utf8')) : {};
-if (argv.includes('fill') && state.failFill) {
-  process.stdout.write(JSON.stringify({ success: false, error: 'fill failed typing Ada Secret Answer at https://job-boards.greenhouse.io/gitlab/jobs/1?token=abc123' }) + '\\n');
-  process.exit(1);
+if (argv.includes('eval') && (stdin.includes('HTMLInputElement.prototype') || stdin.includes('HTMLSelectElement.prototype'))) {
+  if (state.failFill) {
+    process.stdout.write(JSON.stringify({ success: false, error: 'fill failed typing Ada Secret Answer at https://job-boards.greenhouse.io/gitlab/jobs/1?token=abc123' }) + '\\n');
+    process.exit(1);
+  }
+  process.stdout.write(JSON.stringify({ success: true, data: { result: JSON.stringify({ ok: true }) } }) + '\\n');
+  process.exit(0);
 }
 if (argv.includes('url')) {
   process.stdout.write(JSON.stringify({ success: true, data: { url: state.url || 'https://job-boards.greenhouse.io/gitlab/jobs/8955474002' } }) + '\\n');
   process.exit(0);
 }
 if (argv.includes('eval')) {
-  process.stdout.write(JSON.stringify({ success: true, data: { result: JSON.stringify(state.guard || { count: 1, tag: 'input', type: 'text' }) } }) + '\\n');
+  const result = stdin.includes('HTMLInputElement.prototype') || stdin.includes('HTMLSelectElement.prototype')
+    ? { ok: true }
+    : (state.guard || { count: 1, tag: 'input', type: 'text' });
+  process.stdout.write(JSON.stringify({ success: true, data: { result: JSON.stringify(result) } }) + '\\n');
   process.exit(0);
 }
 process.stdout.write(JSON.stringify({ success: true, data: { ok: true } }) + '\\n');
@@ -2100,4 +2115,108 @@ test('unplannedControls, unplannedAshbyEntries, revealedField, guardVerdict, cre
     unplannedKeys: [],
   });
   assert.notEqual(textHash, numberHash);
+});
+
+test('createFormBrowser fill, search, and select deliver values via eval --stdin without argv exposure and scrub BrowserError', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'cv-apply-stdin-fill-'));
+  try {
+    const home = join(tmp, 'secret-home-dir');
+    mkdirSync(home, { recursive: true });
+    const page = formPage({ source: 'greenhouse', sourceId: '8955474002', board: 'gitlab' });
+    const calls = [];
+    let failMode = null;
+    const browser = createFormBrowser({
+      home,
+      page,
+      spawn: (_bin, args, opts) => {
+        calls.push({ args, input: opts?.input ?? '' });
+        if (args.includes('url')) {
+          return { status: 0, stdout: JSON.stringify({ success: true, data: { url: page.url } }) + '\n', stderr: '' };
+        }
+        if (args.includes('eval')) {
+          const input = String(opts?.input ?? '');
+          const isAction = input.includes('HTMLInputElement.prototype') || input.includes('HTMLSelectElement.prototype');
+          if (isAction && failMode === 'secret') {
+            return {
+              status: 1,
+              stdout: JSON.stringify({
+                success: false,
+                error: `action failed with ${home} value=TopSecretAnswer42 option=ChoiceSecret99 at https://job-boards.greenhouse.io/gitlab/jobs/8955474002?token=leak123#frag`,
+              }) + '\n',
+              stderr: '',
+            };
+          }
+          if (isAction && failMode === 'covered') {
+            return {
+              status: 1,
+              stdout: JSON.stringify({
+                success: false,
+                error: `Element '[id="q_1"]' is covered by <div class="modal-backdrop"> when filling TopSecretAnswer42`,
+              }) + '\n',
+              stderr: '',
+            };
+          }
+          const result = isAction
+            ? { ok: true }
+            : { count: 1, tag: input.includes('q_sel') ? 'select' : 'input', type: 'text', visible: true, disabled: false };
+          return { status: 0, stdout: JSON.stringify({ success: true, data: { result: JSON.stringify(result) } }) + '\n', stderr: '' };
+        }
+        return { status: 0, stdout: JSON.stringify({ success: true, data: { ok: true } }) + '\n', stderr: '' };
+      },
+    });
+
+    browser.fill('[id="q_text"]', 'TopSecretAnswer42');
+    browser.search('[id="q_loc"]', 'SecretLocation88');
+    browser.select('[id="q_sel"]', 'ChoiceSecret99');
+
+    for (const c of calls) {
+      const joinedArgs = c.args.join(' ');
+      assert.equal(joinedArgs.includes('TopSecretAnswer42'), false);
+      assert.equal(joinedArgs.includes('SecretLocation88'), false);
+      assert.equal(joinedArgs.includes('ChoiceSecret99'), false);
+    }
+    assert.ok(calls.some((c) => c.args.includes('eval') && c.args.includes('--stdin') && c.input.includes('TopSecretAnswer42')));
+    assert.ok(calls.some((c) => c.args.includes('eval') && c.args.includes('--stdin') && c.input.includes('SecretLocation88')));
+    assert.ok(calls.some((c) => c.args.includes('eval') && c.args.includes('--stdin') && c.input.includes('ChoiceSecret99')));
+
+    failMode = 'secret';
+    assert.throws(
+      () => browser.fill('[id="q_text"]', 'TopSecretAnswer42'),
+      (err) => {
+        assert.equal(err instanceof BrowserError, true);
+        assert.equal(err.message.includes('TopSecretAnswer42'), false);
+        assert.equal(err.message.includes(home), false);
+        assert.equal(err.message.includes('token=leak123'), false);
+        assert.equal(err.message.includes('#frag'), false);
+        assert.ok(err.message.includes('<redacted>'));
+        assert.ok(err.message.includes('https://job-boards.greenhouse.io/gitlab/jobs/8955474002'));
+        return true;
+      },
+    );
+    assert.throws(
+      () => browser.select('[id="q_sel"]', 'ChoiceSecret99'),
+      (err) => {
+        assert.equal(err instanceof BrowserError, true);
+        assert.equal(err.message.includes('ChoiceSecret99'), false);
+        assert.equal(err.message.includes(home), false);
+        assert.equal(err.message.includes('token=leak123'), false);
+        assert.ok(err.message.includes('<redacted>'));
+        return true;
+      },
+    );
+
+    failMode = 'covered';
+    assert.throws(
+      () => browser.fill('[id="q_text"]', 'TopSecretAnswer42'),
+      (err) => err instanceof FormStop && err.kind === 'covered' && err.details?.pageText === '<div class="modal-backdrop">',
+    );
+
+    const fScript = fillScript('[id="q"]', 'val');
+    const sScript = selectScript('[id="s"]', 'Opt');
+    assert.ok(fScript.includes('HTMLInputElement.prototype') && fScript.includes('_valueTracker'));
+    assert.ok(sScript.includes('HTMLSelectElement.prototype'));
+    assert.equal(scrubBrowserText('covered by <div class="a"> at https://x.com/p?k=1#h with sec', ['sec']).includes('covered by <div class="a">'), true);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });

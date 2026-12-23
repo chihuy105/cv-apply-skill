@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -13,20 +13,24 @@ import { writeJobDescription } from '../scripts/lib/descriptions.mjs';
 import { mergeJobs } from '../scripts/lib/jobs.mjs';
 import { addLocalCv, readLocalCv } from '../scripts/lib/local-cv.mjs';
 import {
+  SEND_APPROVAL_FILE,
   abortApply,
   addHold,
   beginSubmit,
   completeSubmit,
   forgetSubmission,
+  invalidateSendApproval,
   issueToken,
   listPending,
   parseAutoReview,
   prepareApply,
+  readSendApproval,
   readyApply,
   pruneSubmissions,
   recordApplyStop,
   releaseHold,
   removePending,
+  submissionDir,
 } from '../scripts/lib/apply.mjs';
 import { abortBrowserApply, startBrowserApply } from '../scripts/lib/browser-apply.mjs';
 import { allowance, normalizeLimits, submittedRecords } from '../scripts/lib/apply-limits.mjs';
@@ -1591,12 +1595,20 @@ test('CLI apply unattended on, off and retry, prepare --unattended, and apply se
   const assistedPlan = prepareApply(home, jobId, { now: liveNow, timeZone: TZ });
   withLock(home, () => acquireApplyLock(home, jobId, liveNow));
   const { token } = issueToken(home, { jobId, planSha256: assistedPlan.planSha256, screenSha256: SCREEN_SHA, screenshots: 2, now: liveNow });
-  const bareVerdict = runCli(home, ['apply', 'send', jobId, '--token', token], JSON.stringify({ verdict: 'passed', screenSha256: SCREEN_SHA, screenshots: 2 }));
+  const cliWithToken = runCli(home, ['apply', 'send', jobId, '--token', token], JSON.stringify({ account: LIVE_ACCOUNT.account }));
+  assert.equal(cliWithToken.status, 2);
+  assert.match(JSON.parse(cliWithToken.stderr).error, /--token/);
+  assert.equal(cliWithToken.stdout.includes(token), false);
+  assert.equal(cliWithToken.stderr.includes(token), false);
+  const bareVerdict = runCli(home, ['apply', 'send', jobId], JSON.stringify({ verdict: 'passed', screenSha256: SCREEN_SHA, screenshots: 2 }));
   assert.equal(bareVerdict.status, 2);
   assert.match(JSON.parse(bareVerdict.stderr).error, /account\.email/);
-  const send = runCli(home, ['apply', 'send', jobId, '--token', token], JSON.stringify({ account: LIVE_ACCOUNT.account, autoReview: { verdict: 'passed', screenSha256: SCREEN_SHA, screenshots: 2 } }));
+  const send = runCli(home, ['apply', 'send', jobId], JSON.stringify({ account: LIVE_ACCOUNT.account, autoReview: { verdict: 'passed', screenSha256: SCREEN_SHA, screenshots: 2 } }));
   assert.equal(send.status, 2);
   assert.match(JSON.parse(send.stderr).error, /unattended plan/);
+  const sendStdinToken = runCli(home, ['apply', 'send', jobId], JSON.stringify({ account: LIVE_ACCOUNT.account, sendToken: token, autoReview: { verdict: 'passed', screenSha256: SCREEN_SHA, screenshots: 2 } }));
+  assert.equal(sendStdinToken.status, 2);
+  assert.match(JSON.parse(sendStdinToken.stderr).error, /unattended plan/);
   assert.equal(readOptionalDocument(home, 'pending').pending.length, 0);
 });
 
@@ -2381,4 +2393,91 @@ test('prepareApply includes fitSummary and blocks unattended when mandatory skil
   assert.equal(auto.ready, false);
   assert.equal(gateOf(auto, 'unattended').ok, false);
   assert.match(gateOf(auto, 'unattended').reason, /skill-specific duration/i);
+});
+
+test('send-approval.json enforces 0600/0700 non-symlink permissions and unlinks on consume, expiry, mismatch, invalidate, and abort', (t) => {
+  const { home, jobId } = setupReadyHome(t);
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ, runId: 'run-alpha' });
+  const lock = withLock(home, () => acquireApplyLock(home, jobId, NOW, { runId: 'run-alpha' }));
+  const { token } = issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, screenshots: 2, runId: 'run-alpha', now: NOW });
+
+  const subDir = submissionDir(home, jobId);
+  const approvalPath = join(subDir, SEND_APPROVAL_FILE);
+  assert.equal(existsSync(approvalPath), true);
+  assert.equal(statSync(subDir).mode & 0o777, 0o700);
+  assert.equal(statSync(approvalPath).mode & 0o777, 0o600);
+
+  const approval = readSendApproval(home, jobId, { runId: 'run-alpha' });
+  assert.equal(approval.token, token);
+  assert.equal(approval.screenSha256, SCREEN_SHA);
+
+  // Wrong runId does not read or unlink
+  assert.throws(() => readSendApproval(home, jobId, { runId: 'run-other' }), UserError);
+  assert.equal(invalidateSendApproval(home, jobId, { runId: 'run-other', now: NOW }).invalidated, false);
+  assert.equal(invalidateSendApproval(home, jobId, { runId: 'run-alpha', lockId: 'wrong-lock', now: NOW }).invalidated, false);
+  assert.equal(existsSync(approvalPath), true);
+
+  // Permissive file mode refused
+  chmodSync(approvalPath, 0o644);
+  assert.throws(() => readSendApproval(home, jobId, { runId: 'run-alpha' }), /permissive/);
+  chmodSync(approvalPath, 0o600);
+
+  // Permissive dir mode refused
+  chmodSync(subDir, 0o755);
+  assert.throws(() => readSendApproval(home, jobId, { runId: 'run-alpha' }), /permissive/);
+  chmodSync(subDir, 0o700);
+
+  // Symlinked file refused
+  const decoy = join(home, 'decoy.json');
+  writeFileSync(decoy, readFileSync(approvalPath), { mode: 0o600 });
+  rmSync(approvalPath);
+  symlinkSync(decoy, approvalPath);
+  assert.equal(lstatSync(approvalPath).isSymbolicLink(), true);
+  assert.throws(() => readSendApproval(home, jobId, { runId: 'run-alpha' }), /regular file/);
+  rmSync(approvalPath);
+
+  // Re-issue and consume via omitted token in beginSubmit
+  const issued2 = issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, screenshots: 2, runId: 'run-alpha', now: NOW });
+  assert.equal(existsSync(approvalPath), true);
+  beginSubmit(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, account: LIVE_ACCOUNT, runId: 'run-alpha', now: NOW, timeZone: TZ, random: () => 0 });
+  assert.equal(existsSync(approvalPath), false);
+  abortApply(home, jobId, { now: NOW, runId: 'run-alpha' });
+  removePending(home, jobId, { now: NOW });
+
+  // Expiry in beginSubmit unlinks send-approval.json
+  withLock(home, () => acquireApplyLock(home, jobId, NOW, { runId: 'run-alpha' }));
+  issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, screenshots: 2, runId: 'run-alpha', now: NOW });
+  assert.equal(existsSync(approvalPath), true);
+  const expiredNow = new Date(Date.parse(NOW) + 16 * 60 * 1000).toISOString();
+  assert.throws(
+    () => beginSubmit(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, account: LIVE_ACCOUNT, runId: 'run-alpha', now: expiredNow, timeZone: TZ }),
+    (err) => err instanceof UserError && /expired/.test(err.message),
+  );
+  assert.equal(existsSync(approvalPath), false);
+  abortApply(home, jobId, { now: NOW, runId: 'run-alpha' });
+
+  // Mismatch in beginSubmit unlinks send-approval.json
+  withLock(home, () => acquireApplyLock(home, jobId, NOW, { runId: 'run-alpha' }));
+  issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, screenshots: 2, runId: 'run-alpha', now: NOW });
+  assert.throws(
+    () => beginSubmit(home, { jobId, planSha256: plan.planSha256, screenSha256: OTHER_SCREEN_SHA, account: LIVE_ACCOUNT, runId: 'run-alpha', now: NOW, timeZone: TZ }),
+    (err) => err instanceof UserError && /match/.test(err.message),
+  );
+  assert.equal(existsSync(approvalPath), false);
+  abortApply(home, jobId, { now: NOW, runId: 'run-alpha' });
+
+  // invalidateSendApproval with matching runId/lockId voids and unlinks
+  const lock2 = withLock(home, () => acquireApplyLock(home, jobId, NOW, { runId: 'run-alpha' }));
+  const issued3 = issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, screenshots: 2, runId: 'run-alpha', now: NOW });
+  assert.equal(invalidateSendApproval(home, jobId, { token: issued3.token, runId: 'run-alpha', lockId: lock2.lockId, now: NOW }).invalidated, true);
+  assert.equal(existsSync(approvalPath), false);
+  const voidedEntry = readOptionalDocument(home, 'pending').tokens.find((item) => item.tokenSha256 === sha256(issued3.token));
+  assert.ok(voidedEntry?.voidedAt);
+
+  // abortApply unlinks send-approval.json and review.json
+  issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, screenshots: 2, runId: 'run-alpha', now: NOW });
+  assert.equal(existsSync(approvalPath), true);
+  abortApply(home, jobId, { now: NOW, runId: 'run-alpha' });
+  assert.equal(existsSync(approvalPath), false);
+  assert.equal(lock.runId, 'run-alpha');
 });
