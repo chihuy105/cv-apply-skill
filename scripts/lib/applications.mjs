@@ -20,6 +20,7 @@ import {
 import { readApprovedInboxEntry, readStandingInboxApproval } from './inbox.mjs';
 import { jobCopyOf, jobCopyState } from './job-copy.mjs';
 import { computeTopSuggestion, evaluateJobFeedback, loadEffectiveFeedback } from './rejection-learning.mjs';
+import { allocateByPriority, countPriorityUsedToday, readPriorities } from './priorities.mjs';
 import { UserError, assertNoApplyLock, readDocument, readOptionalDocument, updateDocument, withLock, writeDocument } from './store.mjs';
 
 export const APPLICATION_STATUSES = ['applied', 'interviewing', 'offer', 'rejected', 'withdrawn'];
@@ -239,7 +240,8 @@ function companyMatches(company, query) {
   return normalizeText(company).includes(normalizedQuery);
 }
 
-export function listJobs(home, { statuses = [], company = null, limit = null, ranked = false } = {}) {
+export function listJobs(home, { statuses = [], company = null, limit = null, ranked = false, now = new Date().toISOString(), timeZone = systemTimeZone() } = {}) {
+  const priorities = ranked === true ? readPriorities(home) : null;
   const statusSet = parseStatusFilters(statuses, JOB_STATUSES, 'status');
   const companyQuery = cleanLine(company, 'company', MAX_COMPANY, false);
   const parsedLimit = parseLimit(limit);
@@ -269,17 +271,34 @@ export function listJobs(home, { statuses = [], company = null, limit = null, ra
     if (firstCmp !== 0) return firstCmp;
     return String(a.id ?? '').localeCompare(String(b.id ?? ''));
   };
+  let orderedJobs = jobs;
   if (ranked === true) {
     jobs.sort((a, b) => {
       const penCmp = feedbackFor(a).learnedPenalty - feedbackFor(b).learnedPenalty;
       if (penCmp !== 0) return penCmp;
       return baseCompare(a, b);
     });
+    if (priorities) {
+      const usedCounts = countPriorityUsedToday({
+        priorities,
+        applicationsDoc: readOptionalDocument(home, 'applications'),
+        pendingDoc: readOptionalDocument(home, 'pending'),
+        jobsDoc: doc,
+        now,
+        timeZone,
+      });
+      orderedJobs = allocateByPriority(jobs, {
+        priorities,
+        usedCounts,
+        getJob: (job) => job,
+        getSite: (job) => selectFormRoute(job)?.source ?? job.source ?? null,
+      }).ordered;
+    }
   } else {
     jobs.sort(baseCompare);
   }
-  const total = jobs.length;
-  const selected = parsedLimit === null ? jobs : jobs.slice(0, parsedLimit);
+  const total = orderedJobs.length;
+  const selected = parsedLimit === null ? orderedJobs : orderedJobs.slice(0, parsedLimit);
   const profilesDoc = readOptionalDocument(home, 'profiles') ?? { profiles: [] };
   const profiles = Array.isArray(profilesDoc.profiles) ? profilesDoc.profiles : [];
   const rulesActive = profiles.some(hasSearchRules);
