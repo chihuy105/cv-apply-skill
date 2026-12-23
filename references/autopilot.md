@@ -176,7 +176,7 @@ Each start checks, in this order: the schedule is on, no other scheduled round i
 A start that fails a check is recorded as skipped and does not count as the day's round.
 
 `schedule on` records which network operator the Mac is on (its AS number and name), and a round starts only on the same AS number.
-For that, cv-apply asks the lookup service IPinfo (`https://ipinfo.io/org`) once at `schedule on` and once before each round, with no account, token, cookie or user data; the service sees the Mac's public IP address and nothing else.
+For that, cv-apply asks the lookup service IPinfo (`https://ipinfo.io/org`) once at `schedule on` and before each round (up to 5 times when a lookup fails), with no account, token, cookie or user data; the service sees the Mac's public IP address and nothing else.
 `--any-network` records no network and makes no lookup.
 
 The unattended agent may run only single cv-apply commands from a fixed list, use a few CVBuilderKit connector tools (reading CVs, making one job's CV copy, the print link and recording a sent application), and start the separate reviewer.

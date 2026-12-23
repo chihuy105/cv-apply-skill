@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { writePrivateJson } from '../scripts/lib/apply.mjs';
+import { addHold, writePrivateJson } from '../scripts/lib/apply.mjs';
 import { autopilotReadiness, reportAutopilot } from '../scripts/lib/autopilot.mjs';
 import {
   MAX_JOB_LOG_BYTES,
@@ -738,6 +738,20 @@ for (const [reason, arrange] of Object.entries(ENDINGS)) {
     assert.deepEqual(await round.run(), { exitCode: 0, outcome: 'finished', reason });
   });
 }
+
+test('a job held for the user during the round counts as waiting, an earlier hold does not', async (t) => {
+  for (const [at, reason] of [['2026-12-10T09:12:00.000Z', 'waiting-for-user'], ['2026-12-09T09:12:00.000Z', 'done']]) {
+    const world = makeWorld(t);
+    scheduled(world);
+    const round = wrapper(world, {
+      play: (child) => {
+        addHold(world.home, { jobId: 'greenhouse:1', kind: 'captcha', reason: 'A human check.', now: at });
+        succeed(child);
+      },
+    });
+    assert.equal((await round.run()).reason, reason);
+  }
+});
 
 for (const [reason, readiness] of [
   ['paused', { effectivePaused: true }],

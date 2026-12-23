@@ -358,7 +358,7 @@ The form window uses its own empty browser profile, deleted after each applicati
 On the agent-browser path, `~/.cv-apply/browser-profile` is the dedicated browser profile that holds your LinkedIn session cookies: never share, sync or commit it.
 With Claude in Chrome, cv-apply reads LinkedIn search pages and new jobs' own pages in a new tab of your own Chrome, closes it when done, and never touches your other tabs, cookies or passwords.
 On the agent-browser path your personal Chrome and its profiles are never used.
-With the daily schedule on, cv-apply asks the lookup service `ipinfo.io` once at `schedule on` and once before each round which network operator your Mac is on; that service sees your public IP address and nothing else, and `schedule on --any-network` turns the check off.
+With the daily schedule on, cv-apply asks the lookup service `ipinfo.io` once at `schedule on` and before each round (up to 5 times when a lookup fails) which network operator your Mac is on; that service sees your public IP address and nothing else, and `schedule on --any-network` turns the check off.
 The file formats are documented in [references/data-layout.md](references/data-layout.md).
 
 ## Safety rules the skill follows

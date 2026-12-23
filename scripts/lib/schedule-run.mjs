@@ -328,8 +328,9 @@ function finishedReason(home, startedAt, system) {
   const since = Date.parse(startedAt);
   const off = applySettings(readDocument(home, 'config')).linkedinOff;
   if (off && Date.parse(off.at) >= since) return 'linkedin-warning';
-  const pending = readOptionalDocument(home, 'pending').pending ?? [];
-  if (pending.some((item) => Date.parse(item?.submittedAt) >= since)) return 'waiting-for-user';
+  const { pending = [], holds = [] } = readOptionalDocument(home, 'pending');
+  const waiting = [...pending.map((item) => item?.submittedAt), ...holds.map((hold) => hold?.at)];
+  if (waiting.some((at) => Date.parse(at) >= since)) return 'waiting-for-user';
   if (readApplyLock(home, system.now())) return 'application-left-open';
   const { readiness } = system.readState(home);
   if (readiness.effectivePaused) return 'paused';
