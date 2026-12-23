@@ -119,7 +119,7 @@ import {
   undoJobCopy,
 } from './lib/job-copy-flow.mjs';
 import { systemTimeZone } from './lib/apply-limits.mjs';
-import { autopilotReadiness, checkReachable, normalizeRequestedSites, preflightAutopilot, reportAutopilot, shortlistAutopilot } from './lib/autopilot.mjs';
+import { autopilotReadiness, checkReachable, normalizeRequestedSites, preflightAutopilot, previewAutopilot, reportAutopilot, shortlistAutopilot } from './lib/autopilot.mjs';
 import { applySuggestion, clearFeedback, dismissSuggestion, listFeedback, rejectJob, undoFeedback } from './lib/rejection-learning.mjs';
 import { probeEnvironment } from './lib/environment.mjs';
 import { runPractice } from './lib/practice.mjs';
@@ -182,6 +182,7 @@ const USAGE = `Usage: cv-apply <command>
   autopilot on --accept-risk  (runs the preflight, then turns on autopilot and unattended sending; only after the user read the notice and said yes)
   autopilot off               (turns off autopilot and unattended sending)
   autopilot shortlist [--max <n>] [--profile <id>]...  (autopilot only: decides CVs for new jobs and shortlists the matching ones; sends nothing)
+  autopilot preview [--max <n>] [--profile <id>]... [--plain]  (read-only: shows what would be attempted today under today's real limits, what is held for review and why, and skipped jobs; changes nothing and sends nothing)
   autopilot report [--since <ISO timestamp>]  (read-only: what was sent, what waits for the user, today's cap; default last 24 hours)
   applicant show
   applicant set [--confirmed]  (applicant details as JSON on stdin; saved only with --confirmed)
@@ -529,6 +530,7 @@ async function run(argv) {
       reason: { type: 'string' },
       note: { type: 'string' },
       ranked: { type: 'boolean' },
+      plain: { type: 'boolean' },
       'run-id': { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     },
@@ -562,6 +564,9 @@ async function run(argv) {
   }
   if (values.job !== undefined && !(command === 'discover' || (command === 'question' && (sub === 'list' || sub === 'forget')) || (command === 'pdf' && sub === 'generate'))) {
     throw new UserError('--job applies only to discover, discover detail plan/ingest, question list/forget, and pdf generate.');
+  }
+  if (values.plain === true && !(command === 'autopilot' && sub === 'preview' && rest.length === 0)) {
+    throw new UserError('--plain applies only to autopilot preview.');
   }
   const home = resolveHome();
   const formBrowserFactory = (options) => createFormBrowser({ bin: process.env.CV_APPLY_AGENT_BROWSER || 'agent-browser', ...options });
@@ -1034,6 +1039,15 @@ async function run(argv) {
       }
       if (sub === 'shortlist' && rest.length === 0) {
         print(shortlistAutopilot(home, { max: values.max ?? null, profileIds: values.profile ?? [] }));
+        return 0;
+      }
+      if (sub === 'preview' && rest.length === 0) {
+        const result = previewAutopilot(home, { max: values.max ?? null, profileIds: values.profile ?? [] });
+        if (values.plain === true) {
+          process.stdout.write(`${result.plainText}\n`);
+        } else {
+          print(result);
+        }
         return 0;
       }
       if (sub === 'report' && rest.length === 0) {

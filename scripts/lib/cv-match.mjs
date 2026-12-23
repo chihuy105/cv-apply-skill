@@ -1639,6 +1639,40 @@ export function buildCvDecisionRecord(home, profilesDoc, job, overrides = {}, no
   };
 }
 
+export function decideCvForJobInDocs(home, { profilesDoc, jobsDoc }, input, { jobId: positionalJobId = null, now = new Date().toISOString(), dryRun = false } = {}) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new UserError('The cv decide input must be a JSON object.');
+  }
+  const posId = cleanOptionalId(positionalJobId, 'jobId', 100);
+  const bodyId = cleanOptionalId(input.jobId, 'jobId', 100);
+  if (posId && bodyId && posId !== bodyId) {
+    throw new UserError('Positional jobId and stdin jobId do not match.');
+  }
+  const requestedJobId = posId ?? bodyId;
+  const filterCandidates = (doc) => (
+    Array.isArray(input.candidates)
+      ? { ...input, candidates: withoutJobCopies(doc, input.candidates) }
+      : input
+  );
+  if (!requestedJobId) {
+    return { ...evaluateDecision(home, filterCandidates(jobsDoc), null), saved: false };
+  }
+  const job = findJob(jobsDoc, requestedJobId);
+  const result = evaluateDecision(home, filterCandidates(jobsDoc), job, { profilesDoc });
+  job.cvDecision = cvDecisionRecord(result, job, now);
+  if (!dryRun) writeDocument(home, 'jobs', jobsDoc);
+  const profiles = Array.isArray(profilesDoc?.profiles) ? profilesDoc.profiles : [];
+  const chosenProfile = (result.profileId ? profiles.find((p) => p && p.id === result.profileId) : null)
+    ?? (result.cvId ? profiles.find((p) => p && p.cvId === result.cvId) : null)
+    ?? null;
+  if (hasSearchRules(chosenProfile)) {
+    const description = readDescriptionText(home, job);
+    const reason = searchRuleIssue(job, chosenProfile, { description });
+    return { ...result, searchRules: { ok: reason === null, reason }, saved: !dryRun };
+  }
+  return { ...result, saved: !dryRun };
+}
+
 export function decideCvForJob(home, input, { jobId: positionalJobId = null, now = new Date().toISOString() } = {}) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
     throw new UserError('The cv decide input must be a JSON object.');
@@ -1659,24 +1693,12 @@ export function decideCvForJob(home, input, { jobId: positionalJobId = null, now
     return { ...evaluateDecision(home, filterCandidates(jobsDoc), null), saved: false };
   }
 
-  return withLock(home, () => {
-    const profilesDoc = readDocument(home, 'profiles');
-    const jobsDoc = readDocument(home, 'jobs');
-    const job = findJob(jobsDoc, requestedJobId);
-    const result = evaluateDecision(home, filterCandidates(jobsDoc), job, { profilesDoc });
-    job.cvDecision = cvDecisionRecord(result, job, now);
-    writeDocument(home, 'jobs', jobsDoc);
-    const profiles = Array.isArray(profilesDoc?.profiles) ? profilesDoc.profiles : [];
-    const chosenProfile = (result.profileId ? profiles.find((p) => p && p.id === result.profileId) : null)
-      ?? (result.cvId ? profiles.find((p) => p && p.cvId === result.cvId) : null)
-      ?? null;
-    if (hasSearchRules(chosenProfile)) {
-      const description = readDescriptionText(home, job);
-      const reason = searchRuleIssue(job, chosenProfile, { description });
-      return { ...result, searchRules: { ok: reason === null, reason }, saved: true };
-    }
-    return { ...result, saved: true };
-  });
+  return withLock(home, () => decideCvForJobInDocs(
+    home,
+    { profilesDoc: readDocument(home, 'profiles'), jobsDoc: readDocument(home, 'jobs') },
+    input,
+    { jobId: requestedJobId, now, dryRun: false },
+  ));
 }
 
 const VARIANT_ACTIONS = new Set(['needs-variant', 'needs-variant-confirm']);
@@ -1895,18 +1917,23 @@ function isGeneratedPdfNotNewer(home, cvId, decidedAt) {
   return Date.parse(pdfTime) <= Date.parse(decidedTime);
 }
 
+export function recomputeCvDecisionInDocs(home, { profilesDoc, jobsDoc }, jobId, { now = new Date().toISOString(), dryRun = false } = {}) {
+  const job = findJob(jobsDoc, jobId);
+  const resolved = resolveCvDecision(home, profilesDoc, job, { now });
+  if (resolved.recomputed && resolved.decision) {
+    job.cvDecision = resolved.decision;
+    if (!dryRun) writeDocument(home, 'jobs', jobsDoc);
+  }
+  return { ...resolved, jobId: job.id };
+}
+
 export function recomputeCvDecision(home, jobId, { now = new Date().toISOString() } = {}) {
-  return withLock(home, () => {
-    const profilesDoc = readDocument(home, 'profiles');
-    const jobsDoc = readDocument(home, 'jobs');
-    const job = findJob(jobsDoc, jobId);
-    const resolved = resolveCvDecision(home, profilesDoc, job, { now });
-    if (resolved.recomputed && resolved.decision) {
-      job.cvDecision = resolved.decision;
-      writeDocument(home, 'jobs', jobsDoc);
-    }
-    return { ...resolved, jobId: job.id };
-  });
+  return withLock(home, () => recomputeCvDecisionInDocs(
+    home,
+    { profilesDoc: readDocument(home, 'profiles'), jobsDoc: readDocument(home, 'jobs') },
+    jobId,
+    { now, dryRun: false },
+  ));
 }
 
 export function tailoredCopyReviewed(profile) {
