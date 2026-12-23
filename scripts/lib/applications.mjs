@@ -1,6 +1,7 @@
 import { localDateOf, systemTimeZone } from './apply-limits.mjs';
 import { titleMatches } from './ats.mjs';
 import { UNATTENDED_MATCH_PERCENT, buildManualCvChoice, currentCvDecision, cvDecisionGate, recheckTailoredCopy, resolveCvDecision, unattendedMatchIssue } from './cv-match.mjs';
+import { sanitizeOutboundUrl, scrubSecretsFromText } from './data-privacy.mjs';
 import { createDuplicateIndex, duplicateKey, normalizeText } from './dedupe.mjs';
 import { readDescriptionText } from './descriptions.mjs';
 import { evaluateFirmLimits, hasSearchRules, jobRuleIssue, searchRuleIssue } from './firm-limits.mjs';
@@ -91,7 +92,9 @@ function cleanLine(value, label, max, required) {
 function cleanNotes(value) {
   if (value === undefined || value === null) return '';
   if (typeof value !== 'string') throw new UserError('notes must be text.');
-  const text = value.replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, ' ').trim();
+  const text = scrubSecretsFromText(
+    value.replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, ' ').trim(),
+  ).trim();
   if (text.length > MAX_NOTES) throw new UserError(`notes must be at most ${MAX_NOTES} characters.`);
   return text;
 }
@@ -170,7 +173,8 @@ export function buildMcpPayload(entry, job = null) {
   const title = entry.title ?? job?.title ?? null;
   const company = entry.company ?? job?.company ?? null;
   const rawUrl = entry.url ?? job?.url ?? null;
-  const url = rawUrl ? safeJobUrl(rawUrl, { allowManual: true }) : null;
+  const safeUrl = rawUrl ? safeJobUrl(rawUrl, { allowManual: true }) : null;
+  const url = safeUrl ? sanitizeOutboundUrl(safeUrl) : null;
   const source = entry.source ?? job?.source ?? entry.ats ?? 'other';
   const location = entry.location ?? job?.location ?? null;
   const appliedDate = entry.appliedDate ?? (typeof entry.submittedAt === 'string' ? entry.submittedAt.slice(0, 10) : null);
@@ -180,7 +184,7 @@ export function buildMcpPayload(entry, job = null) {
     source: mapSourceForMcp(source),
     appliedDate,
     status: normalizeStatus(entry.status),
-    notes: typeof entry.notes === 'string' ? entry.notes : '',
+    notes: typeof entry.notes === 'string' ? scrubSecretsFromText(entry.notes) : '',
     externalJobKey: jobId,
   };
   if (url !== null) payload.jobUrl = url;
@@ -697,7 +701,7 @@ export function recordApplication(home, input, { now = new Date().toISOString(),
     const company = canonicalJob ? (canonicalJob.company ?? inputCompany) : inputCompany;
     if (!title) throw new UserError(`Job "${resolvedJobId}" has no title; pass title in the input.`);
     if (!company) throw new UserError(`Job "${resolvedJobId}" has no company; pass company in the input.`);
-    const url = openHandoff?.url ?? (canonicalJob ? (canonicalJob.url ?? null) : adHocIdentity.url);
+    const url = sanitizeOutboundUrl(openHandoff?.url ?? (canonicalJob ? (canonicalJob.url ?? null) : adHocIdentity.url));
     const source = openHandoff?.source ?? (canonicalJob ? (canonicalJob.source ?? 'manual') : adHocIdentity.source);
     const location = canonicalJob ? (canonicalJob.location ?? inputLocation) : inputLocation;
 
@@ -812,7 +816,7 @@ export function recordApplication(home, input, { now = new Date().toISOString(),
       mode: 'manual',
       ats: mapSourceForMcp(source),
       status,
-      notes,
+      notes: typeof notes === 'string' ? scrubSecretsFromText(notes) : notes,
       remoteId: null,
       syncedAt: null,
       statusUpdatedAt: now,
@@ -884,7 +888,7 @@ export function addSubmittedApplication(jobsDoc, appsDoc, pending, { notes, now 
     } : {}),
     title: pending.title,
     company: pending.company,
-    url: pending.url ?? null,
+    url: sanitizeOutboundUrl(pending.url ?? null),
     source: pending.source,
     location: pending.location ?? null,
     workType: MCP_WORK_TYPES.has(pending.workType) ? pending.workType : null,
@@ -898,7 +902,7 @@ export function addSubmittedApplication(jobsDoc, appsDoc, pending, { notes, now 
     identityKeys: Array.isArray(pending.identityKeys) ? [...pending.identityKeys] : [pending.jobId],
     evidence: pending.evidence ?? null,
     status: 'applied',
-    notes,
+    notes: typeof notes === 'string' ? scrubSecretsFromText(notes) : notes,
     ...(pending.inbox && typeof pending.inbox === 'object' ? { inbox: { ...pending.inbox } } : {}),
     remoteId: null,
     syncedAt: null,

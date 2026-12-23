@@ -13,7 +13,7 @@ import { LINKEDIN_MAX_PDF_BYTES } from './linkedin-apply.mjs';
 import { employerFileName, readLocalCv } from './local-cv.mjs';
 import { findSampleContentInPdf, readGeneratedPdf, readOwnPdf } from './pdf.mjs';
 import { linkedInFormProgress, loadForm, mentionsSensitive, requireJobId, resolveForm } from './questions.mjs';
-import { MAX_REVIEW_SHOTS, listReviewShots } from './review-shots.mjs';
+import { MAX_REVIEW_SHOTS, clearReviewShots, listReviewShots } from './review-shots.mjs';
 import { sampleContentReason } from './sample-content.mjs';
 import { applicantOf, applySettings, companyKey, inboxSettings, isLocalCvId, listApplySources } from './settings.mjs';
 import { SOURCES, collectAppliedKeys, findCanonicalJob, greenhouseRegionOfUrl, identifyJobUrl, jobIdentityKeys, publicRoute, selectApplyRoute, selectFormRoute, verifiedJobIds } from './sources.mjs';
@@ -22,10 +22,12 @@ import { readStandingInboxApproval, readVerifiedInboxApproval, sendStopError } f
 import { jobCopySettings, jobCopyState } from './job-copy.mjs';
 import { allocateByPriority, countPriorityUsedToday, matchPriorityCategory, readPriorities } from './priorities.mjs';
 import { SCHEMA_VERSION, UserError, assertNoApplyLock, normalizeRunId, readApplyLock, readDocument, readOptionalDocument, releaseApplyLock, withLock, writeDocument } from './store.mjs';
+import { pruneFallbackEvidence } from './vn-boards.mjs';
 
 export const SUBMISSIONS_DIR = 'submissions';
 export const TOKEN_MS = 15 * 60 * 1000;
 export const SUBMISSION_RETENTION_DAYS = 180;
+export const REVIEW_SHOT_RETENTION_DAYS = 1;
 export const SAME_COMPANY_DAYS = 30;
 export const MAX_REVIEW_NOTES = 500;
 export const AUTO_REVIEW_FILE = 'auto-review.json';
@@ -37,7 +39,7 @@ export const ATS_SOURCES = ['greenhouse', 'lever', 'ashby'];
 const DAY_MS = 24 * 60 * 60 * 1000;
 const SHA256 = /^[0-9a-f]{64}$/;
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
-const EVIDENCE_FILES = ['plan.json', 'review.png', 'confirmation.png', 'confirmation.txt', AUTO_REVIEW_FILE];
+const EVIDENCE_FILES = ['plan.json', 'confirmation.png', 'confirmation.txt', AUTO_REVIEW_FILE];
 const MAX_CONFIRMATION = 4000;
 const OLD_DEMOGRAPHIC_REASON = 'demographic questions are known only on screen';
 const DECLINE_KINDS = new Set(['yes-no', 'single-choice', 'multi-choice']);
@@ -1947,6 +1949,7 @@ export function completeSubmit(home, { jobId, confirmationText = null, confirmed
         pendingDoc.claims = claimList(pendingDoc).filter((c) => !claimKeys(c).some((k) => pendingKeys.has(k)));
       }
       if (readApplyLock(home, now)?.jobId === canonicalId) releaseApplyLock(home, canonicalId, now);
+      clearReviewShots(submissionDir(home, canonicalId));
       writeDocument(home, 'pending', pendingDoc);
       clearSendApproval(home, canonicalId);
       return { outcome: 'already-recorded', application: existing };
@@ -1967,8 +1970,9 @@ export function completeSubmit(home, { jobId, confirmationText = null, confirmed
       }
     }
     if (pending.mode !== 'auto') rmSync(join(dir, AUTO_REVIEW_FILE), { force: true });
+    clearReviewShots(dir);
     const files = [];
-    for (const name of [...EVIDENCE_FILES, ...listReviewShots(dir)]) {
+    for (const name of EVIDENCE_FILES) {
       const filePath = join(dir, name);
       if (existsSync(filePath)) {
         chmodSync(filePath, 0o600);
@@ -2066,7 +2070,7 @@ export function releaseHold(home, jobId) {
   });
 }
 
-export function abortApply(home, jobId, { now = new Date().toISOString(), runId = null } = {}) {
+export function abortApply(home, jobId, { now = new Date().toISOString(), runId = null, clearShots = false } = {}) {
   const rawId = requireJobId(jobId);
   const id = canonicalIdOf(home, rawId);
   const cleanRunId = normalizeRunId(runId);
@@ -2104,6 +2108,10 @@ export function abortApply(home, jobId, { now = new Date().toISOString(), runId 
       claimsUpdated = pendingDoc.claims.length !== beforeLen;
     }
     if (tokensVoided > 0 || claimsUpdated) writeDocument(home, 'pending', pendingDoc);
+    if (clearShots === true) {
+      const hasOpenPending = Array.isArray(pendingDoc.pending) && pendingDoc.pending.some((item) => pendingMatchesId(item, id, rawId));
+      if (!hasOpenPending) clearReviewShots(submissionDir(home, id));
+    }
     let clearOwned = true;
     if (cleanRunId !== null) {
       try {
@@ -2157,6 +2165,7 @@ export function removePending(home, jobId, { now = new Date().toISOString() } = 
       pendingDoc.claims = claimList(pendingDoc).filter((c) => !claimKeys(c).some((k) => removedKeys.has(k)));
     }
     if (readApplyLock(home, now)?.jobId === removedId) releaseApplyLock(home, removedId, now);
+    clearReviewShots(submissionDir(home, removedId));
     writeDocument(home, 'pending', pendingDoc);
     clearSendApproval(home, removedId);
     return {
@@ -2203,15 +2212,27 @@ export function forgetSubmission(home, jobId, { now = new Date().toISOString() }
   });
 }
 
+const REVIEW_SHOT_FILE = /^review(?:-\d+)?\.png$/;
+
+function reviewShotFilesIn(dir) {
+  const files = listReviewShots(dir);
+  if (existsSync(join(dir, 'review.png'))) files.push('review.png');
+  return files;
+}
+
 export function pruneSubmissions({ home, appsDoc, pendingDoc, now }) {
   const handoffPrune = pruneHandoff({ home, now });
+  const fallbackPrune = pruneFallbackEvidence(home, { now });
   const baseDir = join(home, SUBMISSIONS_DIR);
   if (!existsSync(baseDir)) {
     return {
       removed: [],
+      reviewShotsRemoved: [],
       appsChanged: false,
       handoffRemoved: handoffPrune.removed,
       ...(handoffPrune.warnings.length > 0 ? { handoffWarnings: handoffPrune.warnings } : {}),
+      fallbackRemoved: fallbackPrune.removed,
+      ...(fallbackPrune.warnings.length > 0 ? { fallbackWarnings: fallbackPrune.warnings } : {}),
     };
   }
   const lockJobId = readApplyLock(home, now)?.jobId ?? null;
@@ -2223,6 +2244,7 @@ export function pruneSubmissions({ home, appsDoc, pendingDoc, now }) {
   );
   const nowMs = Date.parse(now);
   const removed = [];
+  const reviewShotsRemoved = [];
   let appsChanged = false;
   for (const dirent of readdirSync(baseDir, { withFileTypes: true })) {
     if (!dirent.isDirectory()) continue;
@@ -2246,12 +2268,46 @@ export function pruneSubmissions({ home, appsDoc, pendingDoc, now }) {
         app.evidenceForgottenAt = now;
         appsChanged = true;
       }
+      continue;
+    }
+
+    const shotFiles = reviewShotFilesIn(dir);
+    if (app) {
+      if (shotFiles.length > 0) {
+        clearReviewShots(dir);
+        reviewShotsRemoved.push(jobId);
+        if (Array.isArray(app.evidence?.files)) {
+          const filtered = app.evidence.files.filter((name) => !REVIEW_SHOT_FILE.test(name));
+          if (filtered.length !== app.evidence.files.length) {
+            app.evidence.files = filtered;
+            appsChanged = true;
+          }
+        }
+      }
+    } else if (shotFiles.length > 0) {
+      const mtimes = shotFiles
+        .map((name) => {
+          try {
+            return statSync(join(dir, name)).mtimeMs;
+          } catch {
+            return Number.NaN;
+          }
+        })
+        .filter((ms) => !Number.isNaN(ms));
+      const shotMs = mtimes.length > 0 ? Math.max(...mtimes) : baseMs;
+      if (!Number.isNaN(nowMs) && !Number.isNaN(shotMs) && nowMs - shotMs > REVIEW_SHOT_RETENTION_DAYS * DAY_MS) {
+        clearReviewShots(dir);
+        reviewShotsRemoved.push(jobId);
+      }
     }
   }
   return {
     removed,
+    reviewShotsRemoved,
     appsChanged,
     handoffRemoved: handoffPrune.removed,
     ...(handoffPrune.warnings.length > 0 ? { handoffWarnings: handoffPrune.warnings } : {}),
+    fallbackRemoved: fallbackPrune.removed,
+    ...(fallbackPrune.warnings.length > 0 ? { fallbackWarnings: fallbackPrune.warnings } : {}),
   };
 }

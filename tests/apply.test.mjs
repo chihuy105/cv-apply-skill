@@ -1527,7 +1527,10 @@ test('beginSubmit needs a passed auto review bound to the token screen for an un
   assert.match(done.application.notes, /in unattended mode, confirmed on screen/);
   assert.match(syncApplication(home, jobId, { account: LIVE_ACCOUNT }).mcpPayload.notes, /unattended mode/);
   assert.equal(done.application.evidence.files.includes('auto-review.json'), true);
-  assert.deepEqual(done.application.evidence.files, ['plan.json', 'review.png', 'confirmation.txt', 'auto-review.json', 'review-1.png', 'review-2.png']);
+  assert.deepEqual(done.application.evidence.files, ['plan.json', 'confirmation.txt', 'auto-review.json']);
+  assert.equal(existsSync(join(subDir, 'review-1.png')), false);
+  assert.equal(existsSync(join(subDir, 'review-2.png')), false);
+  assert.equal(existsSync(join(subDir, 'review.png')), false);
   assert.deepEqual(listPending(home).held, []);
 
   const assisted = setupReadyHome(t);

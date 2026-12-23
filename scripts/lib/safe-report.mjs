@@ -388,7 +388,7 @@ export function safeReportText(raw, { maxLength = 2000 } = {}) {
 export function safeCliError(err, { known = false } = {}) {
   if (known) {
     const raw = err instanceof Error ? err.message : String(err ?? 'Invalid command.');
-    return safeReportText(raw, { maxLength: 1000 }) || 'Invalid command.';
+    return safeReportText(raw, { maxLength: 2000 }) || 'Invalid command.';
   }
   const detail = safeErrorText(err, '');
   return detail ? `Unexpected error: ${detail}` : 'Unexpected error: the command failed.';
