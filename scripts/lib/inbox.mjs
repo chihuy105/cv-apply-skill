@@ -1,10 +1,20 @@
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { canonicalValue, isDirty as isAnswerDirty, isStandardDirty, isStandardRemoteUnstoreable, standardRemoteValue } from './answer-sync.mjs';
+import {
+  LOCAL_ONLY_CATEGORIES,
+  REMOTE_CATEGORIES,
+  canonicalValue,
+  isDirty as isAnswerDirty,
+  isLocalOnlyAnswer,
+  isStandardDirty,
+  isStandardRemoteUnstoreable,
+  standardRemoteValue,
+} from './answer-sync.mjs';
 import { normalizeAccountEmail, parseLiveAccount, readAppsSync, readEntryOwner } from './browser-apply.mjs';
 import { normalizeLimits, systemTimeZone } from './apply-limits.mjs';
 import { currentCvDecision, cvDecisionGate, formatFitSummaryText, resolveCvDecision } from './cv-match.mjs';
+import { sanitizeOutboundUrl, scrubSecretsFromText } from './data-privacy.mjs';
 import { cleanDescription, readDescriptionText } from './descriptions.mjs';
 import { jobRuleIssue, searchRuleIssue } from './firm-limits.mjs';
 import { CASE_NETWORK, CASE_REFUSED, linkedinRestStatus } from './linkedin-guard.mjs';
@@ -13,6 +23,7 @@ import { normalizeCvUpdatedAt, readGeneratedPdf } from './pdf.mjs';
 import {
   bankOf,
   categoryOfText,
+  classifyField,
   loadForm,
   resolveForm,
   standardEntryKey,
@@ -53,7 +64,6 @@ export const INBOX_LIMITS = Object.freeze({
   rejectionReason: 1000,
 });
 
-const LOCAL_ONLY_CATEGORIES = ['eeo', 'background', 'legal'];
 const VALID_WORK_TYPES = new Set(['onsite', 'hybrid', 'remote']);
 const INVISIBLE_RANGES = [[0xad, 0xad], [0x61c, 0x61c], [0x180e, 0x180e], [0x200b, 0x200f], [0x202a, 0x202e], [0x2060, 0x2064], [0x2066, 0x206f], [0xfeff, 0xfeff]];
 const INVISIBLE = new RegExp(`[${INVISIBLE_RANGES.map(([from, to]) => `${String.fromCharCode(from)}-${String.fromCharCode(to)}`).join('')}]`, 'g');
@@ -465,10 +475,7 @@ export function collectJobInboxAnswers(home, job, route, { accountEmail = null }
   if (resolved) {
     for (const question of resolved.questions) {
       if (question.answer?.state !== 'saved') continue;
-      if (
-        LOCAL_ONLY_CATEGORIES.includes(question.category)
-        || LOCAL_ONLY_CATEGORIES.includes(categoryOfText(question.label ?? ''))
-      ) {
+      if (isLocalOnlyAnswer({ label: question.label, category: question.category })) {
         continue;
       }
       if (question.answer.origin === 'standard-answer') {
@@ -512,7 +519,12 @@ export function collectJobInboxAnswers(home, job, route, { accountEmail = null }
       const answer = findMatchingBankAnswer(bankEntry, question, verifiedIds);
       if (!answer) continue;
       const answerCategory = answer.category ?? question.category;
-      if (LOCAL_ONLY_CATEGORIES.includes(answerCategory)) continue;
+      if (
+        isLocalOnlyAnswer({ entry: bankEntry, answer, label: question.label, category: question.category })
+        || !REMOTE_CATEGORIES.includes(answerCategory)
+      ) {
+        continue;
+      }
       if (answer.scope === 'never' && !verifiedIds.has(answer.jobId)) continue;
       if (answer.search === true || question.search === true || (Array.isArray(answer.options) && answer.options.length > 100)) {
         unstoreableForRemote = true;
@@ -571,13 +583,35 @@ export function collectJobInboxAnswers(home, job, route, { accountEmail = null }
         updatedAt: stdEntry.remote.updatedAt ?? null,
       });
     }
+    const forms = new Map();
+    const formFieldOf = (answer, questionId) => {
+      if (typeof answer?.jobId !== 'string') return null;
+      if (!forms.has(answer.jobId)) {
+        let form = null;
+        try {
+          form = loadForm(home, answer.jobId);
+        } catch {
+          form = null;
+        }
+        forms.set(answer.jobId, form);
+      }
+      return forms.get(answer.jobId)?.fields?.find((item) => item.questionId === questionId) ?? null;
+    };
     for (const bankEntry of bank) {
-      if (LOCAL_ONLY_CATEGORIES.includes(bankEntry.category) || LOCAL_ONLY_CATEGORIES.includes(categoryOfText(bankEntry.text ?? ''))) {
+      if (isLocalOnlyAnswer({ entry: bankEntry })) {
         continue;
       }
       for (const answer of bankEntry.answers) {
         const answerCategory = answer.category ?? bankEntry.category;
-        if (LOCAL_ONLY_CATEGORIES.includes(answerCategory)) continue;
+        const formField = formFieldOf(answer, bankEntry.id);
+        const formCat = formField ? classifyField(formField).category : null;
+        if (
+          isLocalOnlyAnswer({ entry: bankEntry, answer, category: answerCategory, formField })
+          || LOCAL_ONLY_CATEGORIES.includes(formCat)
+          || !REMOTE_CATEGORIES.includes(answerCategory)
+        ) {
+          continue;
+        }
         if (!verifiedIds.has(answer.jobId)) continue;
         if (answer.search === true || (Array.isArray(answer.options) && answer.options.length > 100)) {
           unstoreableForRemote = true;
@@ -848,7 +882,7 @@ export function planInboxPush(home, { account, jobIds = [], prepare = false, now
     const resolvedCv = resolveCvDecision(home, profilesDoc, job, { now });
     const decision = resolvedCv.decision ?? job.cvDecision ?? null;
     const routeClass = classifyJobRoute(home, job, config);
-    const jobUrl = routeClass.jobUrl && isSafeHttpUrl(routeClass.jobUrl) ? routeClass.jobUrl : null;
+    const jobUrl = routeClass.jobUrl && isSafeHttpUrl(routeClass.jobUrl) ? sanitizeOutboundUrl(routeClass.jobUrl) : null;
     const location = clampSingleLine(job.location, INBOX_LIMITS.location);
     const salaryText = clampSingleLine(job.salaryText ?? job.salary, INBOX_LIMITS.salary);
     const workType = VALID_WORK_TYPES.has(job.workType) ? job.workType : null;
@@ -983,9 +1017,10 @@ export function planInboxPush(home, { account, jobIds = [], prepare = false, now
       continue;
     }
 
-    const fitSummary = canPrepare
+    const rawFitSummary = canPrepare
       ? buildInboxFitSummary({ config, job, profile, effectiveProfile, existing, cvIdForPayload, fitText })
       : fitText;
+    const fitSummary = rawFitSummary ? scrubSecretsFromText(rawFitSummary) : rawFitSummary;
 
     const args = {
       externalJobKey: job.id,
@@ -1375,6 +1410,7 @@ export function verifyInboxApproval(home, jobId, { listCvs, detail, now = new Da
     }
 
     const routeClass = job ? classifyJobRoute(home, job, config) : { kind: 'handoff', route: null, canRemoteSend: false, jobUrl: null };
+    const localJobUrl = routeClass.jobUrl && isSafeHttpUrl(routeClass.jobUrl) ? sanitizeOutboundUrl(routeClass.jobUrl) : null;
     const localTitle = job ? clampSingleLine(job.title, INBOX_LIMITS.title) : null;
     const localCompany = job ? clampSingleLine(job.company, INBOX_LIMITS.company) : null;
     const localDescription = job ? clampDescriptionForInbox(readDescriptionText(home, job)) : null;
@@ -1386,7 +1422,7 @@ export function verifyInboxApproval(home, jobId, { listCvs, detail, now = new Da
       if (singleLine(remoteJob.company ?? '') !== (localCompany ?? '')) {
         driftReasons.push('company-changed');
       }
-      if (normalizeUrlForCompare(remoteJob.jobUrl) !== normalizeUrlForCompare(routeClass.jobUrl)) {
+      if (normalizeUrlForCompare(remoteJob.jobUrl) !== normalizeUrlForCompare(localJobUrl)) {
         driftReasons.push('url-changed');
       }
       if ((remoteJob.workType ?? null) !== (job.workType ?? null)) {
@@ -1473,7 +1509,7 @@ export function verifyInboxApproval(home, jobId, { listCvs, detail, now = new Da
         driftReasons.push('answers-missing-detail');
         continue;
       }
-      if (LOCAL_ONLY_CATEGORIES.includes(remoteAns.category)) {
+      if (!REMOTE_CATEGORIES.includes(remoteAns.category) || LOCAL_ONLY_CATEGORIES.includes(remoteAns.category) || LOCAL_ONLY_CATEGORIES.includes(categoryOfText(remoteAns.label ?? ''))) {
         driftReasons.push('answers-sensitive-category');
       }
       if (remoteAns.scope === 'never' && remoteAns.jobId !== remoteJob.externalJobKey) {
@@ -1515,7 +1551,7 @@ export function verifyInboxApproval(home, jobId, { listCvs, detail, now = new Da
           externalJobKey: job.id,
           jobTitle: localTitle,
           company: localCompany,
-          jobUrl: routeClass.jobUrl,
+          jobUrl: localJobUrl,
           workType: job.workType ?? null,
           description: localDescription,
           cvId: remoteJob.cvId,
@@ -1795,11 +1831,12 @@ export function failedInboxAction(claim, failureReason) {
   const applicationId = typeof claim?.applicationId === 'string' ? claim.applicationId : '';
   const attemptId = typeof claim?.attemptId === 'string' ? claim.attemptId.trim() : '';
   if (!applicationId || !attemptId) return null;
+  const scrubbedReason = typeof failureReason === 'string' ? scrubSecretsFromText(failureReason).trim() : '';
   return {
     tool: 'report_job_submission',
     args: { applicationId, attemptId, outcome: 'failed' },
     reason: 'definite-pre-submit-failure',
-    failureReason: typeof failureReason === 'string' && failureReason ? failureReason : SEND_FAILURE_REASONS.unexpected,
+    failureReason: scrubbedReason || SEND_FAILURE_REASONS.unexpected,
     note: 'Call report_job_submission with args. Add failureReason to them only when that tool lists a failureReason input; if the call is refused because of that field, call it again with args alone. Then run inbox report with the response.',
   };
 }

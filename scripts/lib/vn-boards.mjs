@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { UserError, readDocument, updateDocument } from './store.mjs';
 import { ITVIEC_JOB_SLUG, SOURCES, VN_SOURCES, identifyJobUrl } from './sources.mjs';
@@ -1198,8 +1198,17 @@ export function applyFallback({ home, runId, index, entry, cards, profileIds, bl
   const merge = updateDocument(home, 'jobs', (doc) => mergeJobs(doc, found, { now, blocklist, appliedIds: appliedJobIds(readDocument(home, 'applications')) }));
   const runPath = join(home, 'runs', `${runId}.json`);
   const run = JSON.parse(readFileSync(runPath, 'utf8'));
+  const evidenceRel = typeof entry?.evidenceFile === 'string' ? entry.evidenceFile : run.searches[index]?.evidenceFile;
+  if (typeof evidenceRel === 'string' && evidenceRel.startsWith('runs/fallback/')) {
+    const base = evidenceRel.slice('runs/fallback/'.length);
+    if (base && !base.includes('/') && !base.includes('\\') && base !== '.' && base !== '..') {
+      rmSync(join(home, 'runs', 'fallback', base), { force: true });
+    }
+  }
   run.searches[index].fallback = { addedAt: now, jobs: cards.length };
+  run.searches[index].evidenceFile = null;
   writeFileSync(runPath, `${JSON.stringify(run, null, 2)}\n`, { mode: 0o600 });
+  pruneFallbackEvidence(home, { keepRunId: runId, now });
   const outcomes = merge.outcomes;
   return {
     run: runId,
@@ -1213,4 +1222,89 @@ export function applyFallback({ home, runId, index, entry, cards, profileIds, bl
     blocked: outcomes.filter((item) => item.outcome === 'blocked').length,
     newJobs: merge.newJobs,
   };
+}
+
+export const FALLBACK_EVIDENCE_RETENTION_DAYS = 1;
+
+export function pruneFallbackEvidence(home, { keepRunId = null, now = new Date().toISOString(), maxAgeMs = FALLBACK_EVIDENCE_RETENTION_DAYS * 24 * 60 * 60 * 1000 } = {}) {
+  const fallbackDir = join(home, 'runs', 'fallback');
+  if (!existsSync(fallbackDir)) return { removed: [], warnings: [] };
+
+  const runsDir = join(home, 'runs');
+  let targetRunId = typeof keepRunId === 'string' && keepRunId ? keepRunId : null;
+  if (!targetRunId && existsSync(runsDir)) {
+    const ids = readdirSync(runsDir)
+      .map((name) => /^((\d{8}T\d{6}Z)(?:-(\d{1,2}))?)\.json$/.exec(name))
+      .filter(Boolean);
+    ids.sort((a, b) => a[2].localeCompare(b[2]) || Number(a[3] ?? 1) - Number(b[3] ?? 1));
+    targetRunId = ids.at(-1)?.[1] ?? null;
+  }
+
+  let run = null;
+  if (targetRunId) {
+    const runPath = join(runsDir, `${targetRunId}.json`);
+    if (existsSync(runPath)) {
+      try {
+        run = JSON.parse(readFileSync(runPath, 'utf8'));
+      } catch {
+        run = null;
+      }
+    }
+  }
+
+  const keepFiles = new Set();
+  if (run && Array.isArray(run.searches)) {
+    for (const item of run.searches) {
+      if (
+        item
+        && item.status === 'unrecognised'
+        && item.fallback === null
+        && typeof item.evidenceFile === 'string'
+        && item.evidenceFile.startsWith('runs/fallback/')
+      ) {
+        const base = item.evidenceFile.slice('runs/fallback/'.length);
+        if (base && !base.includes('/') && !base.includes('\\') && base !== '.' && base !== '..') {
+          keepFiles.add(base);
+        }
+      }
+    }
+  }
+
+  const runTsMs = Date.parse(run?.finishedAt ?? run?.startedAt ?? '');
+  const nowMs = Date.parse(now);
+  const removed = [];
+  const warnings = [];
+
+  for (const dirent of readdirSync(fallbackDir, { withFileTypes: true })) {
+    if (!dirent.isFile()) continue;
+    const filePath = join(fallbackDir, dirent.name);
+    if (!keepFiles.has(dirent.name)) {
+      try {
+        rmSync(filePath, { force: true });
+        removed.push(dirent.name);
+      } catch (err) {
+        warnings.push(`Could not remove runs/fallback/${dirent.name}: ${err.message}`);
+      }
+      continue;
+    }
+
+    let baseMs = runTsMs;
+    if (Number.isNaN(baseMs)) {
+      try {
+        baseMs = statSync(filePath).mtimeMs;
+      } catch {
+        baseMs = Number.NaN;
+      }
+    }
+    if (!Number.isNaN(nowMs) && !Number.isNaN(baseMs) && nowMs - baseMs > maxAgeMs) {
+      try {
+        rmSync(filePath, { force: true });
+        removed.push(dirent.name);
+      } catch (err) {
+        warnings.push(`Could not remove runs/fallback/${dirent.name}: ${err.message}`);
+      }
+    }
+  }
+
+  return { removed, warnings };
 }

@@ -29,7 +29,7 @@ import { closeUnseenJobs, createDuplicateIndex } from './dedupe.mjs';
 import { BOARD_NAME, identifyJobUrl, jobRoutes, SOURCES } from './sources.mjs';
 import { acceptsBoardDescription, pruneDescriptions, saveBoardDescriptions } from './descriptions.mjs';
 import { boardSources } from './ats.mjs';
-import { emptyItviecPagesResult, vnSources } from './vn-boards.mjs';
+import { emptyItviecPagesResult, pruneFallbackEvidence, vnSources } from './vn-boards.mjs';
 import { classifyLinkedInDetailRun, collectLinkedInSightings, emptyDetailResult, emptyJobPageCounts, readLinkedInDetails, reconcileDetailOutcome } from './linkedin-detail.mjs';
 
 export const EXIT_CODES = { completed: 0, failed: 1, stopped: 3, 'layout-unrecognised': 4, 'location-ignored': 4 };
@@ -1036,6 +1036,7 @@ export async function finishRun({ home, summary, found, scopes, blocklist, clock
   summary.allSourcesFailed = summary.sources.some((entry) => entry.status === 'blocked' || entry.status === 'error') && summary.sources.every((entry) => entry.status !== 'ok');
   summary.finishedAt = clock().toISOString();
   writeRunSummary(home, summary);
+  pruneFallbackEvidence(home, { keepRunId: summary.id, now: summary.finishedAt ?? summary.startedAt });
   return { summary, exitCode: EXIT_CODES[summary.outcome] };
 }
 
