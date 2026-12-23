@@ -152,7 +152,7 @@ const REFUSED_COMMANDS = [
   'apply review greenhouse:1', 'apply on linkedin', 'apply off greenhouse', 'apply unattended on', 'apply forget greenhouse:1', 'apply pending',
   'apply pending confirm greenhouse:1', 'apply record', 'apply update', 'apply reconcile', 'apply handoff greenhouse:1', 'apply browser-start greenhouse:1',
   'autopilot on', 'autopilot off', 'autopilot preview', 'autopilot preview --plain', 'cap set 1', 'detail set 1', 'profile list', 'profile remove p', 'applicant show', 'applicant set',
-  'inbox status', 'inbox claim greenhouse:1', 'source on itviec', 'board add lever x', 'blocklist add x', 'cv local add /tmp/x.pdf',
+  'inbox status', 'inbox claim greenhouse:1', 'source on itviec', 'source read itviec --live --search react', 'source read itviec --live --accept-risk --url https://itviec.com/x', 'board add lever x', 'blocklist add x', 'cv local add /tmp/x.pdf',
   'connector open', 'linkedin resume --network-changed', 'schedule on --time 09:00', 'schedule off', 'schedule run', 'schedule approve',
   'schedule status', 'discover plan', 'init',
 ];
