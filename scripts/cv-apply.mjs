@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, readSync, rmSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, readSync, realpathSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { isatty } from 'node:tty';
+import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { FILES, UserError, assertNoApplyLock, discardItviecProfile, initHome, normalizeRunId, readApplyLock, readDocument, readOptionalDocument, resolveHome, siteBrowserProfile, updateDocument } from './lib/store.mjs';
 import { findCanonicalJob } from './lib/sources.mjs';
@@ -123,6 +124,11 @@ import { autopilotReadiness, checkReachable, normalizeRequestedSites, preflightA
 import { applySuggestion, clearFeedback, dismissSuggestion, listFeedback, rejectJob, undoFeedback } from './lib/rejection-learning.mjs';
 import { probeEnvironment } from './lib/environment.mjs';
 import { runPractice } from './lib/practice.mjs';
+import { scheduleOff, scheduleOn, scheduleStatus, scheduleSummary, scheduleWait } from './lib/schedule.mjs';
+import { CLI_OPTIONS, assertScheduledFill, assertScheduledSend, checkScheduledCommand, decideToolUse } from './lib/schedule-guard.mjs';
+import { runSchedule } from './lib/schedule-run.mjs';
+
+const MAX_HOOK_INPUT_BYTES = 2 * 1024 * 1024;
 
 const USAGE = `Usage: cv-apply <command>
   init
@@ -183,6 +189,11 @@ const USAGE = `Usage: cv-apply <command>
   autopilot off               (turns off autopilot and unattended sending)
   autopilot shortlist [--max <n>] [--profile <id>]...  (autopilot only: decides CVs for new jobs and shortlists the matching ones; sends nothing)
   autopilot report [--since <ISO timestamp>]  (read-only: what was sent, what waits for the user, today's cap; default last 24 hours)
+  schedule on --time <HH:MM> [--any-network]  (macOS with Claude Code: starts one autopilot round every day; only after the user asked for it)
+  schedule off                (removes the daily job and stops a running scheduled round)
+  schedule status             (read-only: whether the daily job is set and loaded, and what the last rounds did)
+  schedule wait --until <ISO time>  (waits at most 30 minutes, for a scheduled round)
+  schedule run / schedule approve  (started by the daily job, not by hand)
   applicant show
   applicant set [--confirmed]  (applicant details as JSON on stdin; saved only with --confirmed)
   question list [--job <jobId>] [--route <id|source>]
@@ -472,68 +483,31 @@ function readAccountStdin(label) {
   return parsed;
 }
 
+function approveToolUse() {
+  try {
+    const input = parseJson(readBoundedStdin(MAX_HOOK_INPUT_BYTES, 'The hook input'), 'The hook input');
+    const { decision, reason } = decideToolUse(input, { scriptPath: realpathSync(fileURLToPath(import.meta.url)), nodePath: process.execPath });
+    if (decision) {
+      const hookSpecificOutput = {
+        hookEventName: 'PreToolUse',
+        permissionDecision: decision,
+        ...(decision === 'deny' ? { permissionDecisionReason: reason } : {}),
+      };
+      process.stdout.write(`${JSON.stringify({ hookSpecificOutput })}\n`);
+    }
+    return 0;
+  } catch (err) {
+    process.stderr.write(`cv-apply could not check this tool call: ${err.message}\n`);
+    return 2;
+  }
+}
+
 async function run(argv) {
-  const { values, positionals } = parseArgs({
-    args: argv,
-    allowPositionals: true,
-    options: {
-      'cv-count': { type: 'string' },
-      url: { type: 'string' },
-      title: { type: 'string' },
-      'cookies-stdin': { type: 'boolean' },
-      'accept-risk': { type: 'boolean' },
-      'accept-upload': { type: 'boolean' },
-      prepare: { type: 'boolean' },
-      'inbox-approved': { type: 'boolean' },
-      'inbox-remote': { type: 'boolean' },
-      profile: { type: 'string', multiple: true },
-      pages: { type: 'string' },
-      run: { type: 'string' },
-      source: { type: 'string', multiple: true },
-      done: { type: 'boolean' },
-      headed: { type: 'boolean' },
-      headless: { type: 'boolean' },
-      browser: { type: 'string' },
-      company: { type: 'string' },
-      region: { type: 'string' },
-      'location-filter': { type: 'string' },
-      status: { type: 'string', multiple: true },
-      limit: { type: 'string' },
-      'remote-id': { type: 'string' },
-      unsynced: { type: 'boolean' },
-      job: { type: 'string', multiple: true },
-      confirmed: { type: 'boolean' },
-      'allow-same-company': { type: 'boolean' },
-      'allow-firm-limits': { type: 'boolean' },
-      'confirm-local-on': { type: 'boolean' },
-      'follow-site': { type: 'boolean' },
-      'in-place': { type: 'boolean' },
-      'base-version': { type: 'string' },
-      route: { type: 'string' },
-      open: { type: 'boolean' },
-      reveal: { type: 'boolean' },
-      'approve-plan': { type: 'string' },
-      unattended: { type: 'boolean' },
-      token: { type: 'string' },
-      bind: { type: 'boolean' },
-      switch: { type: 'boolean' },
-      'max-writes': { type: 'string' },
-      search: { type: 'string' },
-      since: { type: 'string' },
-      max: { type: 'string' },
-      network: { type: 'boolean' },
-      'network-changed': { type: 'boolean' },
-      'opened-linkedin': { type: 'boolean' },
-      'before-consent': { type: 'boolean' },
-      site: { type: 'string', multiple: true },
-      reason: { type: 'string' },
-      note: { type: 'string' },
-      ranked: { type: 'boolean' },
-      'run-id': { type: 'string' },
-      help: { type: 'boolean', short: 'h' },
-    },
-  });
+  const { values, positionals } = parseArgs({ args: argv, allowPositionals: true, options: CLI_OPTIONS });
   const [command, sub, ...rest] = positionals;
+  if (command === 'schedule' && sub === 'approve' && rest.length === 0) return approveToolUse();
+  const scheduledRun = process.env.CV_APPLY_SCHEDULED_RUN === '1';
+  if (scheduledRun) checkScheduledCommand(positionals, values);
   if (!command || values.help) {
     process.stdout.write(`${USAGE}\n`);
     return 0;
@@ -562,6 +536,12 @@ async function run(argv) {
   }
   if (values.job !== undefined && !(command === 'discover' || (command === 'question' && (sub === 'list' || sub === 'forget')) || (command === 'pdf' && sub === 'generate'))) {
     throw new UserError('--job applies only to discover, discover detail plan/ingest, question list/forget, and pdf generate.');
+  }
+  if ((values.time !== undefined || values['any-network'] === true) && !(command === 'schedule' && sub === 'on')) {
+    throw new UserError('--time and --any-network apply only to schedule on.');
+  }
+  if (values.until !== undefined && !(command === 'schedule' && sub === 'wait')) {
+    throw new UserError('--until applies only to schedule wait.');
   }
   const home = resolveHome();
   const formBrowserFactory = (options) => createFormBrowser({ bin: process.env.CV_APPLY_AGENT_BROWSER || 'agent-browser', ...options });
@@ -863,6 +843,7 @@ async function run(argv) {
         return 0;
       }
       if (sub === 'fill' && rest.length === 1) {
+        if (scheduledRun) assertScheduledFill(home, rest[0]);
         const approvePlan = values['approve-plan'];
         const result = await fillApply(home, rest[0], {
           browserFactory: formBrowserFactory,
@@ -915,6 +896,7 @@ async function run(argv) {
         }
         const autoReview = Object.hasOwn(parsed, 'autoReview') ? parsed.autoReview : null;
         const inboxClaim = Object.hasOwn(parsed, 'inboxClaim') ? parsed.inboxClaim : null;
+        if (scheduledRun) assertScheduledSend(home, rest[0], parsed);
         const result = await sendApply(home, rest[0], {
           browserFactory: formBrowserFactory,
           linkedinBrowserFactory,
@@ -1029,7 +1011,11 @@ async function run(argv) {
         return 0;
       }
       if (sub === 'off' && rest.length === 0) {
-        print(updateDocument(home, 'config', (config) => disableAutopilot(config)));
+        const result = updateDocument(home, 'config', (config) => disableAutopilot(config));
+        const schedule = scheduleSummary(home).on
+          ? 'The daily schedule is still on, but no round runs while autopilot is off; schedule off removes the job.'
+          : null;
+        print({ ...result, ...(schedule ? { schedule } : {}) });
         return 0;
       }
       if (sub === 'shortlist' && rest.length === 0) {
@@ -1042,6 +1028,32 @@ async function run(argv) {
         const { status, readiness, now, timeZone } = readHomeState(home, browser);
         print(reportAutopilot(home, { since: values.since ?? null, now, timeZone, status, readiness }));
         return 0;
+      }
+      throw usage();
+    }
+    case 'schedule': {
+      if (rest.length > 0) throw usage();
+      const readState = (root) => readHomeState(root, 'agent-browser');
+      if (sub === 'on') {
+        print(await scheduleOn(home, { time: values.time, anyNetwork: values['any-network'] === true, readState }));
+        return 0;
+      }
+      if (sub === 'off') {
+        print(scheduleOff(home));
+        return 0;
+      }
+      if (sub === 'status') {
+        print(scheduleStatus(home));
+        return 0;
+      }
+      if (sub === 'wait') {
+        print(await scheduleWait({ until: values.until }));
+        return 0;
+      }
+      if (sub === 'run') {
+        const result = await runSchedule(home, { readState });
+        print(result);
+        return result.exitCode;
       }
       throw usage();
     }

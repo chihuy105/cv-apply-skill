@@ -122,7 +122,7 @@ The user does not need to be at the computer, but the computer must be on, cv-ap
    Respect pacing: when `nextAllowedAt` is less than 30 minutes ahead, wait; otherwise end the run and leave the rest to the next one.
 7. After each `sent`, sync it through the connector as `references/applications.md`, "Applications cv-apply submits", says. When that call fails with a sign-in error, send nothing more in this run (the sent application stays saved on this computer), and ask the user to sign in as step 2 says, or report it in step 9 when nobody can answer.
 8. Stop the run on `waiting-for-user`, `unconfirmed`, a LinkedIn refusal (HTTP 429, HTTP 999, sign-in wall, checkpoint, captcha, or notice — which stops all LinkedIn work at once without retrying and starts a 24-hour rest), a paused day or a used cap, exactly as "The loop" says (while non-LinkedIn sources may continue after a LinkedIn network drop). Never retry a stopped job, never get past a check, and never turn a switch back on.
-9. `<cv-apply> autopilot report`, and tell the user in a few plain sentences:
+9. `<cv-apply> autopilot report`, and tell the user in a few plain sentences, starting with `schedule.line`:
    - How many applications were sent in this run and today, with title and company of each, and that they are on `https://cvbuilderkit.com/applications`, or, when a sync failed, that the user must sign in to CVBuilderKit again, which you start for them as setup step 1 says, and that the next run syncs them first.
    - Effective vs raw availability: `today.capRemaining` of `capRawRemaining`, `today.linkedinRemaining` of `linkedinRawRemaining` (and `linkedinRawCeiling`), whether `pausedToday` (local day), `linkedinPausedToday` (UTC day) or `effectivePaused` is active, per-site `routes` availability and `queue` breakdown (`queue.shortlisted`, `queue.ready`, `queue.eligible`, `queue.manual`, `queue.held`, `queue.blocked`, and `canSendNow`).
    - Shortlist run summary (`lastShortlist` and `shortlistRuns`): explain why candidate jobs were left out in the latest shortlist run (even across the rolling 24-hour window) and include any one-line `learnedNote` on lower-ranked or selected jobs without hiding any job.
@@ -130,6 +130,19 @@ The user does not need to be at the computer, but the computer must be on, cv-ap
    - Learned feedback (`feedback`): if `feedback.suggestion` is present, show that single suggested rule in plain words and ask one plain yes/no question in English or Vietnamese (running `<cv-apply> job feedback apply-suggestion <id> --confirmed` ONLY after an explicit yes, or `<cv-apply> job feedback dismiss-suggestion <id>` on no); never apply a rule unattended or without confirmation.
    - AI-written answers that were sent (`question list --job <jobId>`).
    - What the next run will do, including the earliest `nextRestart` local time and time zone (subject to recheck) when routes are waiting.
+
+## A round started by the daily schedule
+
+The daily job of "Make it recurring" runs "One run" with nobody there, under a checker that refuses every command and tool it does not list.
+These steps of "One run" change:
+
+- Skip the CV matching switch sync, the job priority refresh, the answer sync (also the one after the loop) and writing AI answers: they change saved data and are refused. Run them in a normal session.
+- A job with an open question stays for the user.
+- To wait for the next allowed send, run `<cv-apply> schedule wait --until <ISO time>` (at most 30 minutes), not `sleep`.
+- Do not use the CVBuilderKit job inbox.
+- Pass `--browser agent-browser` to `status`, `autopilot preflight` and `autopilot report`, because a scheduled round has no Claude in Chrome.
+- `apply fill` runs only on a plan made with `apply prepare <jobId> --unattended`, or for the first read of a LinkedIn Easy Apply form, and `apply send` only on an `--unattended` plan.
+- Write each command as one Bash call that starts with `node "<skill folder>/scripts/cv-apply.mjs"`, with no `cd`, variable, pipe or second command, and pass JSON only on a heredoc with a single-quoted tag.
 
 ## When the user comes back to a waiting report
 
@@ -140,14 +153,43 @@ For an unconfirmed submit follow `references/applying.md`, "After send". Never g
 
 `<cv-apply> autopilot off` turns autopilot and unattended sending off at once; shortlisted jobs stay shortlisted.
 `apply unattended off` does the same.
+`<cv-apply> schedule off` also removes the daily job; with autopilot off and the job still set, no round runs.
 Changing the cap, the profiles, the blocklist or an apply source never needs autopilot to be turned off first.
 
 ## Make it recurring
 
-cv-apply cannot start itself; a run is this agent following "One run". To run it every day, the user schedules a task in their agent that says "run a cv-apply autopilot run":
+A run is this agent following "One run".
+Suggest once a day, in the morning, because the LinkedIn window is 09:00 to 19:00 and the daily cap is small.
+Do not set up a schedule yourself unless the user asks; a schedule runs commands on their computer.
+
+### macOS with Claude Code
+
+Offer `<cv-apply> schedule on --time HH:MM` (09:00 to 18:59), which makes macOS start one autopilot round through Claude Code every day with nobody watching.
+Run it only after the user asked for it and named or accepted a time, and show every sentence of the `notice` it prints word for word.
+`<cv-apply> schedule off` removes the job and stops a running scheduled round.
+`<cv-apply> schedule status` says whether the job is set and loaded, what is wrong with it and what the last rounds did; the autopilot report says in `schedule.line` whether today's round ran.
+
+`schedule on` needs cv-apply installed as an enabled Claude Code plugin, Claude Code 2.1.295 or newer, autopilot and unattended sending on, and setup complete on the agent-browser path.
+When it answers `scheduled: false` with `manualSteps`, it changed nothing; give the user those steps.
+
+Each start checks, in this order: the schedule is on, no other scheduled round is running, autopilot and unattended sending are on, no round ran today, the time is between 09:00 and 19:00, setup is complete, no application or search is in progress, the Mac is on the recorded network, and Claude Code is new enough.
+A start that fails a check is recorded as skipped and does not count as the day's round.
+
+`schedule on` records which network operator the Mac is on (its AS number and name), and a round starts only on the same AS number.
+For that, cv-apply asks the lookup service IPinfo (`https://ipinfo.io/org`) once at `schedule on` and once before each round, with no account, token, cookie or user data; the service sees the Mac's public IP address and nothing else.
+`--any-network` records no network and makes no lookup.
+
+The unattended agent may run only single cv-apply commands from a fixed list, use a few CVBuilderKit connector tools (reading CVs, making one job's CV copy, the print link and recording a sent application), and start the separate reviewer.
+Everything else is refused, including changing settings, the cap, search profiles, saved answers, AI-written answers or the schedule itself, and a call is also refused when the checker cannot run.
+
+The Mac must be on and signed in.
+When it sleeps at the set time, the round starts on wake, and a day it was off or signed out is shown as missed.
+A round is stopped at 19:00 or after 3 hours.
+It uses the user's own Claude Code plan.
+
+### Codex, Antigravity and other systems
+
+The user schedules a task in their agent that says "run a cv-apply autopilot run":
 
 - Claude Code: `/schedule` or `/loop` with that prompt, on the computer where cv-apply and agent-browser are installed.
 - Codex or Antigravity: an automation or a cron entry that starts the agent with that prompt in a non-interactive mode.
-
-Suggest once a day, in the morning, because the LinkedIn window is 09:00 to 19:00 and the daily cap is small.
-Do not set up the schedule yourself unless the user asks; a schedule runs commands on their computer.

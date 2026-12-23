@@ -314,8 +314,12 @@ function profilePathsOverlap(a, b, caseInsensitive) {
   return false;
 }
 
+export function homeId(home) {
+  return createHash('sha256').update(canonicalPath(home)).digest('hex').slice(0, 12);
+}
+
 export function browserSessions(home) {
-  const id = createHash('sha256').update(canonicalPath(home)).digest('hex').slice(0, 12);
+  const id = homeId(home);
   return {
     linkedin: `cv-apply-${id}`,
     form: `cv-apply-form-${id}`,
