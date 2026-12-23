@@ -87,6 +87,7 @@ import { answerQuestion, forgetQuestion, forgetStandardAnswer, listQuestions, li
 import { DEFAULT_MAX_WRITES, recordSync, syncAnswers, unbindSync } from './lib/answer-sync.mjs';
 import { generatePdf, readGeneratedPdf } from './lib/pdf.mjs';
 import { openSignInLink, parseSignInLink } from './lib/sign-in-link.mjs';
+import { safeCliError } from './lib/safe-report.mjs';
 import { addLocalCv, listLocalCvs, readLocalCv, removeLocalCv, showLocalCv } from './lib/local-cv.mjs';
 import { planCvDeletion, recordDeletedCvs } from './lib/cv-delete.mjs';
 import { checkCvForSampleContent } from './lib/sample-content.mjs';
@@ -1308,7 +1309,7 @@ try {
 } catch (err) {
   const known = err instanceof UserError || (typeof err?.code === 'string' && err.code.startsWith('ERR_PARSE_ARGS'));
   const payload = {
-    error: known ? err.message : `Unexpected error: ${err?.message ?? err}`,
+    error: safeCliError(err, { known }),
     ...(err && typeof err === 'object' && Object.hasOwn(err, 'inboxAction') ? { inboxAction: err.inboxAction } : {}),
   };
   process.stderr.write(`${JSON.stringify(payload)}\n`);

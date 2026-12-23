@@ -109,21 +109,22 @@ function copyToClipboard(url, { platform, env, runSync }) {
   return false;
 }
 
-async function openUrl(url, { platform = process.platform, env = process.env, spawn = spawnChild, runSync = spawnSync, graceMs = OPEN_GRACE_MS } = {}) {
+async function openUrl(url, { platform = process.platform, env = process.env, spawn = spawnChild, runSync = spawnSync, graceMs = OPEN_GRACE_MS, allowClipboard = true, includeUrl = true } = {}) {
   const opener = openerFor({ platform, env });
   const opened = opener.command ? await launch(opener.command, [...opener.args, url], spawn, graceMs) : false;
-  if (opened) return { opened: true, copied: false, url };
-  const copied = copyToClipboard(url, { platform, env, runSync });
-  return { opened: false, copied, url, reason: opener.reason ?? 'The browser could not be opened.' };
+  if (opened) return includeUrl ? { opened: true, copied: false, url } : { opened: true, copied: false };
+  const copied = allowClipboard ? copyToClipboard(url, { platform, env, runSync }) : false;
+  const result = { opened: false, copied, reason: opener.reason ?? 'The browser could not be opened.' };
+  return includeUrl ? { ...result, url } : result;
 }
 
 export async function openSignInLink(url, options = {}) {
-  return openUrl(url, options);
+  return openUrl(url, { ...options, allowClipboard: false, includeUrl: false });
 }
 
 export async function openExternalUrl(rawUrl, options = {}) {
   const url = parseExternalUrl(rawUrl);
-  return openUrl(url, options);
+  return openUrl(url, { ...options, allowClipboard: true, includeUrl: true });
 }
 
 export function revealerFor({ filePath, platform = process.platform, env = process.env } = {}) {

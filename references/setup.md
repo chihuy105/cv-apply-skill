@@ -97,7 +97,7 @@ Claude Code's `authenticate` tool starts the CVBuilderKit sign-in and returns it
 2. Run `<cv-apply> connector open <<'SIGN_IN_URL'` / `<the link, exactly as the tool returned it, on one line>` / `SIGN_IN_URL` as a quoted heredoc, on its own.
 3. Tell the user, in one short message, then show the link alone in a ```` ```text ```` code block, on one line with nothing else in the block, so it can be copied whole:
    - When it printed `"opened": true`: "The CVBuilderKit sign-in page is open in your browser. Sign in there, then tell me when you are done. If you do not see it, open this link:"
-   - Otherwise, or when the command failed or the user declined it: "Your browser did not open on its own. Open this link in your browser, sign in, then tell me when you are done:"; when it printed `"copied": true`, add "It is also on your clipboard, so you can paste it into the address bar."
+   - Otherwise, or when the command failed or the user declined it: "Your browser did not open on its own. Open this link in your browser, sign in, then tell me when you are done:"
 4. Wait for the user to say they are done.
 
 ### Switch CVBuilderKit account
