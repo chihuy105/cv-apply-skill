@@ -117,6 +117,24 @@ function sha256(buf) {
   return createHash('sha256').update(buf).digest('hex');
 }
 
+function fakeSupervisedChild({ pid, onKill }) {
+  const handlers = new Map();
+  const keepAlive = setInterval(() => {}, 1000);
+  return {
+    pid,
+    kill() {
+      onKill();
+      queueMicrotask(() => {
+        clearInterval(keepAlive);
+        handlers.get('close')?.(0, 'SIGTERM');
+      });
+    },
+    on(ev, fn) {
+      handlers.set(ev, fn);
+    },
+  };
+}
+
 function createItviecHome({
   dailyCap = 4,
   enableAi = false,
@@ -2225,22 +2243,11 @@ test('repair proofs: strict URLs, VM mutations block write/click, injection/reda
       let killedChild = false;
       const idleOutcome = await runSupervisorProcess(ctxSupFast.policyPath, {
         requireTty: false,
-        timeoutMs: 60000,
+        timeoutMs: 5000,
         closeGraceMs: 40,
         pollMs: 15,
         execVersion: () => ({ status: 0, stdout: '2.1.358' }),
         spawnChild: () => {
-          const handlers = new Map();
-          const fakeChild = {
-            pid: 99997,
-            kill() {
-              killedChild = true;
-              queueMicrotask(() => handlers.get('close')?.(0, 'SIGTERM'));
-            },
-            on(ev, fn) {
-              handlers.set(ev, fn);
-            },
-          };
           setTimeout(() => {
             const st = JSON.parse(readFileSync(ctxSupFast.stateFile, 'utf8'));
             st.phase = 'confirmed';
@@ -2249,7 +2256,12 @@ test('repair proofs: strict URLs, VM mutations block write/click, injection/reda
             st.submitOutcome = { outcome: 'sent', confirmation: 'Thank you for applying!' };
             writePrivateJson(ctxSupFast.stateFile, st);
           }, 30);
-          return fakeChild;
+          return fakeSupervisedChild({
+            pid: 99997,
+            onKill: () => {
+              killedChild = true;
+            },
+          });
         },
       });
       assert.ok(Date.now() - startMs < 2000);
@@ -2267,23 +2279,16 @@ test('repair proofs: strict URLs, VM mutations block write/click, injection/reda
       const graceStart = Date.now();
       const graceOutcome = await runSupervisorProcess(ctxSupFast.policyPath, {
         requireTty: false,
-        timeoutMs: 60000,
+        timeoutMs: 5000,
         closeGraceMs: 40,
         pollMs: 15,
         execVersion: () => ({ status: 0, stdout: '2.1.358' }),
-        spawnChild: () => {
-          const handlers = new Map();
-          return {
-            pid: 99996,
-            kill() {
-              killedGraceChild = true;
-              queueMicrotask(() => handlers.get('close')?.(0, 'SIGTERM'));
-            },
-            on(ev, fn) {
-              handlers.set(ev, fn);
-            },
-          };
-        },
+        spawnChild: () => fakeSupervisedChild({
+          pid: 99996,
+          onKill: () => {
+            killedGraceChild = true;
+          },
+        }),
       });
       assert.ok(Date.now() - graceStart < 2000);
       assert.equal(killedGraceChild, true);
