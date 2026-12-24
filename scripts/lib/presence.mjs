@@ -355,7 +355,9 @@ function extractZoneAfterConnector(tokens, startIdx, sentence) {
   if (idx >= tokens.length || tokens[idx].isPunct) return null;
   const fwd = readPresencePlaces(tokens, idx, sentence, { dropOfficeAndMode: false });
   const tzCountries = new Set();
+  const tzRegions = new Set();
   let hasUnresolvedZone = false;
+  const isAllCaps = /[A-Z]/.test(sentence) && !/[a-z]/.test(sentence);
 
   for (const phrase of fwd.unreadPlaces) {
     if (AU_TZ_ABBREV_RE.test(phrase)) tzCountries.add('AU');
@@ -363,9 +365,11 @@ function extractZoneAfterConnector(tokens, startIdx, sentence) {
   }
 
   let pos = idx + fwd.consumedTo;
+  let sawTrailingZone = false;
   while (pos < tokens.length) {
     const tok = tokens[pos];
     if (!tok.isPunct && (TZ_ABBREV_RE.test(tok.text) || TZ_NAMED_ZONE_RE.test(tok.text))) {
+      sawTrailingZone = true;
       if (AU_TZ_ABBREV_RE.test(tok.text)) tzCountries.add('AU');
       else hasUnresolvedZone = true;
       pos += 1;
@@ -382,10 +386,43 @@ function extractZoneAfterConnector(tokens, startIdx, sentence) {
       ) {
         next += 1;
       }
-      if (next < tokens.length && !tokens[next].isPunct && (TZ_ABBREV_RE.test(tokens[next].text) || TZ_NAMED_ZONE_RE.test(tokens[next].text))) {
-        pos = next;
-        continue;
+      if (next < tokens.length && !tokens[next].isPunct) {
+        if (TZ_ABBREV_RE.test(tokens[next].text) || TZ_NAMED_ZONE_RE.test(tokens[next].text)) {
+          pos = next;
+          continue;
+        }
+        if (sawTrailingZone) {
+          const rem = readPresencePlaces(tokens, next, sentence, { dropOfficeAndMode: false });
+          if (rem.countries.length > 0 || rem.regions.length > 0 || rem.unreadPlaces.length > 0) {
+            for (const c of rem.countries) tzCountries.add(c);
+            for (const r of rem.regions) tzRegions.add(r);
+            for (const phrase of rem.unreadPlaces) {
+              if (AU_TZ_ABBREV_RE.test(phrase)) tzCountries.add('AU');
+              else if (TZ_ABBREV_RE.test(phrase) || TZ_NAMED_ZONE_RE.test(phrase)) hasUnresolvedZone = true;
+            }
+            sawTrailingZone = false;
+            pos = next + rem.consumedTo;
+            continue;
+          }
+          sawTrailingZone = false;
+          pos = next;
+          continue;
+        }
       }
+      break;
+    }
+    if (
+      pos > idx
+      && !tok.isPunct
+      && /^[A-Z][A-Za-z]{1,}$/.test(tok.text)
+      && !NON_PLACE_SINGLE_WORDS.has(tok.lower)
+      && (!isAllCaps || tok.text.length <= 5)
+      && (
+        (tokens[pos - 1].isPunct && CONNECTOR_PUNCT.has(tokens[pos - 1].text))
+        || (!tokens[pos - 1].isPunct && ['and', 'or'].includes(tokens[pos - 1].lower))
+      )
+    ) {
+      hasUnresolvedZone = true;
     }
     break;
   }
@@ -395,6 +432,7 @@ function extractZoneAfterConnector(tokens, startIdx, sentence) {
       countries: fwd.countries,
       tzCountries: [...tzCountries].sort(),
       regions: fwd.regions,
+      tzRegions: [...tzRegions].sort(),
       places: fwd.places,
       hasUnresolvedZone,
     };
@@ -405,6 +443,7 @@ function extractZoneAfterConnector(tokens, startIdx, sentence) {
       countries: [],
       tzCountries: [...tzCountries].sort(),
       regions: [],
+      tzRegions: [...tzRegions].sort(),
       places: [],
       hasUnresolvedZone,
     };
@@ -740,6 +779,7 @@ function parsePresenceSentence(sentence) {
         countries: zone.countries,
         tzCountries: zone.tzCountries ?? [],
         regions: zone.regions,
+        tzRegions: zone.tzRegions ?? [],
         places: zone.places,
         unnamed: false,
         hasUnresolvedZone: Boolean(zone.hasUnresolvedZone),
@@ -799,7 +839,7 @@ function dedupeStatements(statements, { includeTimezoneMeta = false } = {}) {
       stmt.countries,
       stmt.regions,
       stmt.places.map((p) => `${p.level}:${p.text}`),
-      ...(includeTimezoneMeta ? [stmt.tzCountries ?? [], Boolean(stmt.hasUnresolvedZone)] : []),
+      ...(includeTimezoneMeta ? [stmt.tzCountries ?? [], stmt.tzRegions ?? [], Boolean(stmt.hasUnresolvedZone)] : []),
     ]);
     if (seen.has(key)) continue;
     seen.add(key);
@@ -1089,10 +1129,11 @@ export function evaluatePresence({
       let met;
       if (hasAcceptedTimezones) {
         const tzCountries = [...new Set([...stmt.countries, ...(stmt.tzCountries ?? [])])];
+        const tzRegions = [...new Set([...stmt.regions, ...(stmt.tzRegions ?? [])])];
         met = !stmt.hasUnresolvedZone
-          && (tzCountries.length > 0 || stmt.regions.length > 0)
+          && (tzCountries.length > 0 || tzRegions.length > 0)
           && tzCountries.every(isAcceptedCountry)
-          && stmt.regions.every(isAcceptedRegion);
+          && tzRegions.every(isAcceptedRegion);
       } else {
         met = (stmt.countries.length > 0 || stmt.regions.length > 0) && statementCoversOwn(stmt, own);
       }
