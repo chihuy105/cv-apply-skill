@@ -4640,21 +4640,16 @@ test('LinkedIn upload confirmation blocks ambiguous same-name selections and pre
     assertTimeoutStop(harness, home, jobId, 'timeout with no selection');
   }
 
-  {
+  const runSameNameTimeoutCase = ({ name, mutateUploaded, verify }) => {
     const { home, jobId } = answeredLinkedIn(t);
     let preResume = null;
     let postResume = null;
     let plannedName = null;
     const harness = createFakeLinkedInHarness({
-      transformHtml: ({ step, html, uploaded, pdfName, checkedState }) => {
-        if (step !== 'resume') return html;
-        let out = html.replaceAll('Alex_Example_Resume.pdf', pdfName);
-        if (uploaded) {
-          checkedState.set('_r_uploaded_', false);
-          checkedState.set('_r_1a_', true);
-          out = injectLinkedInAlerts(out, '<div role="alert">Resume uploaded successfully</div>');
-        }
-        return out;
+      transformHtml: (ctx) => {
+        if (ctx.step !== 'resume') return ctx.html;
+        const out = ctx.html.replaceAll('Alex_Example_Resume.pdf', ctx.pdfName);
+        return ctx.uploaded ? mutateUploaded({ ...ctx, html: out }) : out;
       },
       onModel: ({ step, uploaded, pdfName, model }) => {
         if (step !== 'resume') return;
@@ -4663,42 +4658,39 @@ test('LinkedIn upload confirmation blocks ambiguous same-name selections and pre
         else if (!postResume) postResume = model.dialog.resume;
       },
     });
-    assertTimeoutStop(harness, home, jobId, 'same-name older row ticked and new slot row unticked');
-    assert.ok(plannedName && !plannedName.includes('backend.pdf'));
-    assert.equal(preResume.rows.filter((r) => r.name === plannedName && r.checked).length, 1);
-    assert.equal(postResume.rows.filter((r) => r.name === plannedName).length, 2);
-    assert.equal(postResume.rows.find((r) => r.id === '_r_1a_')?.checked, true);
-    assert.equal(postResume.rows.find((r) => r.inUploadSlot)?.checked, false);
-  }
+    assertTimeoutStop(harness, home, jobId, name);
+    verify({ preResume, postResume, plannedName });
+  };
 
-  {
-    const { home, jobId } = answeredLinkedIn(t);
-    let preResume = null;
-    let postResume = null;
-    let plannedName = null;
-    const harness = createFakeLinkedInHarness({
-      transformHtml: ({ step, html, uploaded, pdfName, checkedState }) => {
-        if (step !== 'resume') return html;
-        let out = html.replaceAll('Alex_Example_Resume.pdf', pdfName);
-        if (uploaded) {
-          out = out.replace(uploadedSlotRe, emptySlotHtml).replaceAll('_r_1a_', '_r_1a_rerender_');
-          checkedState.set('_r_1a_rerender_', true);
-          checkedState.set('_r_uploaded_', false);
-        }
-        return out;
-      },
-      onModel: ({ step, uploaded, pdfName, model }) => {
-        if (step !== 'resume') return;
-        plannedName = pdfName;
-        if (!uploaded) preResume = model.dialog.resume;
-        else if (!postResume) postResume = model.dialog.resume;
-      },
-    });
-    assertTimeoutStop(harness, home, jobId, 'same-name saved row changes DOM id before upload slot populates');
-    assert.equal(preResume.rows.some((r) => r.id === '_r_1a_' && r.name === plannedName && r.checked), true);
-    assert.equal(postResume.uploadSlotEmpty, true);
-    assert.equal(postResume.rows.some((r) => r.id === '_r_1a_rerender_' && r.name === plannedName && r.checked && !r.inUploadSlot), true);
-  }
+  runSameNameTimeoutCase({
+    name: 'same-name older row ticked and new slot row unticked',
+    mutateUploaded: ({ html, checkedState }) => {
+      checkedState.set('_r_uploaded_', false);
+      checkedState.set('_r_1a_', true);
+      return injectLinkedInAlerts(html, '<div role="alert">Resume uploaded successfully</div>');
+    },
+    verify: ({ preResume, postResume, plannedName }) => {
+      assert.ok(plannedName && !plannedName.includes('backend.pdf'));
+      assert.equal(preResume.rows.filter((r) => r.name === plannedName && r.checked).length, 1);
+      assert.equal(postResume.rows.filter((r) => r.name === plannedName).length, 2);
+      assert.equal(postResume.rows.find((r) => r.id === '_r_1a_')?.checked, true);
+      assert.equal(postResume.rows.find((r) => r.inUploadSlot)?.checked, false);
+    },
+  });
+
+  runSameNameTimeoutCase({
+    name: 'same-name saved row changes DOM id before upload slot populates',
+    mutateUploaded: ({ html, checkedState }) => {
+      checkedState.set('_r_1a_rerender_', true);
+      checkedState.set('_r_uploaded_', false);
+      return html.replace(uploadedSlotRe, emptySlotHtml).replaceAll('_r_1a_', '_r_1a_rerender_');
+    },
+    verify: ({ preResume, postResume, plannedName }) => {
+      assert.equal(preResume.rows.some((r) => r.id === '_r_1a_' && r.name === plannedName && r.checked), true);
+      assert.equal(postResume.uploadSlotEmpty, true);
+      assert.equal(postResume.rows.some((r) => r.id === '_r_1a_rerender_' && r.name === plannedName && r.checked && !r.inUploadSlot), true);
+    },
+  });
 
   {
     const { home, jobId } = answeredLinkedIn(t);
@@ -4724,6 +4716,29 @@ test('LinkedIn upload confirmation blocks ambiguous same-name selections and pre
     const res = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
     assert.equal(res.outcome, 'review');
   }
+});
+
+test('LinkedIn upload confirmation stops when a planned question reread reveals a late resume section', (t) => {
+  const { home, jobId } = answeredLinkedIn(t);
+  const resumeSectionMatch = /<fieldset aria-describedby="error-message-_r_16_"[\s\S]*?<\/fieldset>/.exec(linkedinStates.resume);
+  assert.ok(resumeSectionMatch);
+  const harness = createFakeLinkedInHarness({
+    order: ['contact', 'questions', 'review'],
+    transformHtml: ({ step, html, inputValues }) => {
+      if (step === 'questions' && inputValues.get('_r_5c_') === '6') {
+        return html.replace('</div></div></div></div></div><div><div><hr role="presentation"><footer>', `${resumeSectionMatch[0]}</div></div></div></div></div><div><div><hr role="presentation"><footer>`);
+      }
+      return html;
+    },
+  });
+  const res = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+  assert.equal(res.outcome, 'stopped');
+  assert.equal(res.kind, 'upload');
+  assert.match(res.reason, /did not show the uploaded CV as the chosen resume/i);
+  assert.equal(harness.log.some((e) => e.op === 'upload'), false);
+  assert.equal(harness.log.some((e) => e.op === 'press' && e.action === 'advance' && e.step === 'questions'), false);
+  assert.equal(harness.log.some((e) => e.op === 'submit'), false);
+  assert.equal(readSendApproval(home, jobId), null);
 });
 
 test('LinkedIn saves durable partial progress on empty-step interruption, preserves saved questions, avoids false missing input, and enforces CLI --approve-plan', (t) => {

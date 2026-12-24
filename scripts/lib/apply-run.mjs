@@ -2061,7 +2061,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
         }
 
         dialog = fillLinkedInPageQuestions(dialog);
-        if ((onResume || dialog.resume) && confirmUploaded && !confirmUploaded(model)) {
+        if ((onResume || dialog.resume) && (!confirmUploaded || !confirmUploaded(model))) {
           throw new FormStop('upload', 'LinkedIn did not show the uploaded CV as the chosen resume.');
         }
       }
