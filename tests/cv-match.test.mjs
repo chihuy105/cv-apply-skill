@@ -30,7 +30,7 @@ import {
 import { forgetDescription, pruneDescriptions, showJob, writeJobDescription } from '../scripts/lib/descriptions.mjs';
 import { prepareHandoff } from '../scripts/lib/handoff.mjs';
 import { extractFitPayload, planInboxPush } from '../scripts/lib/inbox.mjs';
-import { readJobTags } from '../scripts/lib/job-tags.mjs';
+import { extractJobTags, readJobTags } from '../scripts/lib/job-tags.mjs';
 import { addLocalCv, readLocalCv } from '../scripts/lib/local-cv.mjs';
 import { mergeJobs } from '../scripts/lib/jobs.mjs';
 import { readOwnPdf } from '../scripts/lib/pdf.mjs';
@@ -2296,7 +2296,7 @@ test('targetCategory, evaluatedCandidates conflict isolation, tailored-copy over
   setupJob(home, 'greenhouse:8406', {
     title: 'Flutter Developer',
     profileId: 'mobile',
-    description: 'Requirements\n- Flutter\n- Dart\n- AWS',
+    description: 'Build and ship mobile apps.\nRequirements\n- Flutter\n- Dart\n- AWS',
   });
   const autoClean = shortlistAutopilot(home, { now: NOW });
   const autoSelected = autoClean.selected.find((item) => item.jobId === 'greenhouse:8406');
@@ -2690,4 +2690,186 @@ test('either/or skill groups score as one requirement unit across matchCvTags, d
   assert.equal(upgradedV5.decision.action, 'use');
   assert.equal(upgradedV5.decision.overlapPercent, 62.5);
   assert.deepEqual(upgradedV5.decision.alternativeGroups, [['python', 'java', 'c#', 'javascript', 'typescript']]);
+});
+
+test('may also have headings, optional lines, scope reset, and stale v5->v6 upgrade preserve manual requirements', (t) => {
+  assert.equal(CV_MATCH_RULES_VERSION, 6);
+
+  // 1. All four heading variants ending in "may also have" + optional native iOS or Android after strict Must-haves + mandatory control following it
+  const headingVariants = [
+    'Strong candidates may also have:',
+    'STRONG CANDIDATES MAY ALSO HAVE',
+    'Candidates may also have:',
+    'May also have:',
+  ];
+  for (const heading of headingVariants) {
+    const parsed = extractJobTags({
+      title: 'Senior Flutter Engineer',
+      description: [
+        'Must-haves:',
+        '- Flutter',
+        '- Dart',
+        '- REST APIs',
+        heading,
+        '- Native iOS or Android experience',
+        '- 3+ years of Swift or Kotlin',
+        '- Security clearance required',
+        'Required:',
+        '- PostgreSQL',
+      ].join('\n'),
+    });
+    assert.equal(parsed.mustHaveTags.includes('ios'), false, `${heading}: ios should not be must-have`);
+    assert.equal(parsed.mustHaveTags.includes('android'), false, `${heading}: android should not be must-have`);
+    assert.equal(parsed.mustHaveTags.includes('swift'), false, `${heading}: swift should not be must-have`);
+    assert.equal(parsed.mustHaveTags.includes('kotlin'), false, `${heading}: kotlin should not be must-have`);
+    assert.equal(parsed.mustHaveTags.includes('postgresql'), true, `${heading}: later Required section must reset`);
+    assert.deepEqual(parsed.alternativeGroups, [], `${heading}: optional alternatives must not become alternativeGroups`);
+    assert.equal(parsed.requirements.some((r) => r.kind === 'skill-experience' || r.kind === 'experience'), false, `${heading}: optional experience excluded`);
+    assert.deepEqual(parsed.unverifiedRequirements, [], `${heading}: optional unverified requirement excluded`);
+  }
+
+  // 2. Inline scope ("Strong candidates may also have: Native iOS or Android") must only scope that single line inside Must-haves
+  const inlineScoped = extractJobTags({
+    title: 'Senior Flutter Engineer',
+    description: [
+      'Must-haves:',
+      '- Flutter',
+      'Strong candidates may also have: Native iOS or Android experience',
+      '- PostgreSQL',
+    ].join('\n'),
+  });
+  assert.deepEqual(inlineScoped.mustHaveTags, ['flutter', 'postgresql']);
+  assert.deepEqual(inlineScoped.alternativeGroups, []);
+
+  // 3. Ordinary prose containing "may also have" must not be treated as a preferred heading
+  const prose = extractJobTags({
+    title: 'Backend Engineer',
+    description: [
+      'Must-haves:',
+      'You may also have to maintain Go services.',
+      '- Go',
+      'Strong candidates may also have experience in Rust.',
+      '- PostgreSQL',
+    ].join('\n'),
+  });
+  assert.equal(prose.mustHaveTags.includes('go'), true);
+  assert.equal(prose.mustHaveTags.includes('postgresql'), true);
+
+  // 4. Nice-to-have, bonus, and preferred lines inside Requirements stay out of must-haves, alternatives, experience, unverified
+  const inlineBullets = extractJobTags({
+    title: 'Flutter Developer',
+    description: [
+      'Requirements',
+      '- Flutter',
+      '- Dart',
+      '- Nice to have: Native iOS or Android',
+      '- Bonus: 2+ years of Swift or Kotlin',
+      '- Preferred: Active security clearance required',
+      '- Must have: REST APIs',
+    ].join('\n'),
+  });
+  assert.deepEqual(inlineBullets.mustHaveTags, ['flutter', 'rest api']);
+  assert.deepEqual(inlineBullets.alternativeGroups, []);
+  assert.equal(inlineBullets.requirements.some((r) => r.kind === 'skill-experience' || r.kind === 'experience'), false);
+  assert.deepEqual(inlineBullets.unverifiedRequirements, []);
+
+  // Normal optional tag semantics preserved when an optional tag is explicitly included in jobTags
+  const optMatch = matchCvTags({
+    cvTags: ['mobile', 'flutter', 'dart', 'rest api'],
+    jobTags: ['mobile', 'flutter', 'dart', 'rest api', 'ios'],
+    mustHaveTags: ['flutter', 'dart', 'rest api'],
+  });
+  assert.equal(optMatch.overlapPercent, 80);
+  assert.equal(optMatch.needsReview, false);
+  assert.equal(optMatch.fitSummary.requirements.find((r) => r.label === 'ios')?.mandatory, false);
+
+  // 5. End-to-end Flutter job (missing only optional iOS/Android) passes decideCvForJob & upgrades stale v5 decision while preserving manual input requirements
+  const home = makeHome(t);
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'mobile',
+      name: 'Mobile',
+      description: 'Mobile apps',
+      cvId: 'cv-mobile',
+      cvTitle: 'Mobile CV',
+      tags: ['mobile', 'flutter', 'dart', 'rest api', 'firebase'],
+      search: { keywords: ['Flutter'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+  });
+  setupJob(home, 'greenhouse:8601', {
+    title: 'Senior Flutter Engineer',
+    profileId: 'mobile',
+    description: [
+      'About the role',
+      'Build and ship cross-platform mobile applications with Flutter and Dart.',
+      'Must-haves:',
+      '- Flutter',
+      '- Dart',
+      '- REST APIs',
+      'Strong candidates may also have:',
+      '- Native iOS or Android experience',
+    ].join('\n'),
+  });
+  const freshMobile = decideCvForJob(home, {}, { jobId: 'greenhouse:8601', now: NOW });
+  assert.equal(freshMobile.action, 'use');
+  assert.equal(freshMobile.needsReview, false);
+  assert.equal(freshMobile.overlapPercent, 100);
+  assert.equal(freshMobile.rulesVersion, 6);
+
+  // Simulate stale v5 decision that falsely flagged optional iOS/Android
+  updateDocument(home, 'jobs', (doc) => {
+    const saved = doc.jobs['greenhouse:8601'].cvDecision;
+    doc.jobs['greenhouse:8601'].cvDecision = {
+      ...saved,
+      action: 'needs-variant',
+      cvId: null,
+      profileId: null,
+      overlapPercent: 60,
+      needsReview: true,
+      reviewReasons: ['Missing must-have skills: ios or android.'],
+      rulesVersion: 5,
+    };
+  });
+  const upgradedV6 = resolveCvDecision(
+    home,
+    readDocument(home, 'profiles'),
+    readDocument(home, 'jobs').jobs['greenhouse:8601'],
+    { now: NOW },
+  );
+  assert.equal(upgradedV6.recomputed, true);
+  assert.equal(upgradedV6.decision.rulesVersion, 6);
+  assert.equal(upgradedV6.decision.action, 'use');
+  assert.equal(upgradedV6.decision.needsReview, false);
+  assert.equal(upgradedV6.decision.overlapPercent, 100);
+
+  // Explicit manual input requirements (jobTagSource: 'input') are preserved across v5 -> v6 refresh
+  setupJob(home, 'greenhouse:8602', {
+    title: 'Flutter Engineer',
+    profileId: 'mobile',
+    description: 'Build Flutter apps.',
+  });
+  const manualInputReqs = [
+    { id: 'skill:flutter', kind: 'skill', label: 'flutter', tags: ['flutter'], mandatory: true, section: 'requirements', minYears: null, excerpt: 'Manual Flutter requirement' },
+    { id: 'other:manual', kind: 'other', label: 'Manual security check', tags: [], mandatory: true, section: 'requirements', minYears: null, excerpt: 'Manual security check' },
+  ];
+  const manualDecided = decideCvForJob(home, {
+    jobTags: ['flutter'],
+    mustHaveTags: ['flutter'],
+    unverifiedRequirements: ['Manual security check'],
+    requirements: manualInputReqs,
+  }, { jobId: 'greenhouse:8602', now: NOW });
+  assert.equal(manualDecided.needsReview, true);
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs['greenhouse:8602'].cvDecision.rulesVersion = 5;
+  });
+  const upgradedManual = resolveCvDecision(
+    home,
+    readDocument(home, 'profiles'),
+    readDocument(home, 'jobs').jobs['greenhouse:8602'],
+    { now: NOW },
+  );
+  assert.equal(upgradedManual.recomputed, true);
+  assert.equal(upgradedManual.decision.rulesVersion, 6);
+  assert.equal(upgradedManual.decision.needsReview, true);
+  assert.equal(upgradedManual.decision.unverifiedRequirements.includes('Manual security check'), true);
 });

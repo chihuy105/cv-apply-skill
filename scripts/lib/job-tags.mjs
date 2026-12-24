@@ -186,6 +186,7 @@ export function foldDiacritics(text) {
 
 const PREFERRED_HEADINGS = [
   /\b(?:preferred|nice[\s-]to[\s-]haves?|bonus|pluses|plus points|extra credit|desired|good to have|great if|would be a plus|not required)\b/,
+  /\bmay\s+also\s+have$/,
   /\b(?:uu tien|diem cong|loi the|ky nang uu tien|yeu cau uu tien|khong bat buoc|(?:se )?la mot loi the|la diem cong)\b/,
 ];
 const REQUIREMENT_HEADINGS = [
@@ -206,8 +207,9 @@ const REQUIREMENT_HEADINGS = [
 const STRICT_MUST_HAVE_HEADINGS = /\bmust[\s-]haves?\b|\brequired (?:skills?|qualifications?|experience)\b|\bminimum requirements?\b|\b(?:bat buoc|yeu cau bat buoc|ky nang bat buoc|yeu cau toi thieu|dieu kien bat buoc)\b/;
 const MUST_HAVES_HEADING_RE = /\bmust[\s-]haves?\b|\b(?:bat buoc|yeu cau bat buoc|ky nang bat buoc)\b/;
 const MANDATORY_LINE_CUE_RE = /\b(?:must\s+have|must[\s-]have|mandatory|required|bat\s+buoc|phai\s+co|toi\s+thieu|it\s+nhat|yeu\s+cau\s+bat\s+buoc)\b/i;
-const OPTIONAL_OR_EXAMPLE_RE = /(?:(?:^|[\s,(])e\.g\.(?=[\s,):]|$)|\b(?:not\s+required|not\s+necessary|no\s+required|optional|preferred|nice\s+to\s+have|is\s+a\s+plus|would\s+be\s+a\s+plus|bonus|helpful|beneficial|or\s+similar|such\s+as|for\s+example|khong\s+bat\s+buoc|uu\s+tien|diem\s+cong|loi\s+the|vi\s+du|chang\s+han|hoac\s+tuong\s+duong|neu\s+co)\b)/i;
-const UNVERIFIED_EXCLUSION_RE = /\b(?:not\s+required|not\s+necessary|no\s+required|beneficial|preferred|is\s+a\s+plus|would\s+be\s+a\s+plus|bonus|helpful|optional|used\s+under\s+license|trademark|equal\s+opportunity|privacy\s+policy|khong\s+bat\s+buoc|uu\s+tien|diem\s+cong|loi\s+the|neu\s+co)\b/i;
+const OPTIONAL_OR_EXAMPLE_RE = /(?:(?:^|[\s,(])e\.g\.(?=[\s,):]|$)|\b(?:not\s+required|not\s+necessary|no\s+required|optional|preferred|nice[\s-]to[\s-]haves?|good\s+to\s+have|great\s+if|is\s+a\s+plus|would\s+be\s+a\s+plus|bonus|extra\s+credit|helpful|beneficial|may\s+also\s+have|or\s+similar|such\s+as|for\s+example|khong\s+bat\s+buoc|uu\s+tien|diem\s+cong|loi\s+the|vi\s+du|chang\s+han|hoac\s+tuong\s+duong|neu\s+co)\b)/i;
+const OPTIONAL_LINE_CUE_RE = /\b(?:not\s+required|not\s+necessary|no\s+required|optional|preferred|nice[\s-]to[\s-]haves?|good\s+to\s+have|great\s+if|is\s+a\s+plus|would\s+be\s+a\s+plus|bonus|extra\s+credit|helpful|beneficial|may\s+also\s+have|khong\s+bat\s+buoc|uu\s+tien|diem\s+cong|loi\s+the|neu\s+co)\b/i;
+const UNVERIFIED_EXCLUSION_RE = /\b(?:not\s+required|not\s+necessary|no\s+required|beneficial|preferred|nice[\s-]to[\s-]haves?|good\s+to\s+have|great\s+if|is\s+a\s+plus|would\s+be\s+a\s+plus|bonus|extra\s+credit|helpful|optional|may\s+also\s+have|used\s+under\s+license|trademark|equal\s+opportunity|privacy\s+policy|khong\s+bat\s+buoc|uu\s+tien|diem\s+cong|loi\s+the|neu\s+co)\b/i;
 const CLEARANCE_REQ_RE = /\b(?:security\s+clearance|ts\/sci|secret\s+clearance|active\s+clearance|export\s+control)\b/i;
 const LANGUAGE_REQ_RE = /\b(?:fluent|native|bilingual|professional\s+(?:working\s+)?proficiency)\s+(?:in\s+)?[a-z]+\b|\b(?:english|german|french|spanish|japanese|korean|mandarin|cantonese|chinese|vietnamese|dutch|italian|portuguese|polish|arabic)\s+(?:is\s+)?(?:required|mandatory)\b|(?:thanh\s+thao|giao\s+tiep\s+tot|trinh\s+do|su\s+dung\s+tot|luu\s+loat|doc\s+hieu\s+tot)\s+(?:tieng\s+(?:anh|nhat|han|trung|duc|phap)|english|japanese|korean|chinese)\b|\b(?:ielts|toeic|jlpt|topik|hsk)\s*(?:>=?|tu|toi\s+thieu|tren)?\s*[a-z0-9.+]+\b/i;
 const LICENSE_REQ_RE = /\b(?:must\s+hold|requires?\s+(?:an?\s+)?(?:active\s+)?(?:valid\s+)?|active\s+).{0,40}\b(?:license|certification|certified|cpa|cfa|bar\s+admission)\b|\b(?:certification|license)\s+(?:is\s+)?(?:required|mandatory)\b|(?:bat\s+buoc|yeu\s+cau|phai)\s+co\s+chung\s+chi\b/i;
@@ -269,8 +271,9 @@ function headingOf(line) {
     }
   }
   if (line.length > 80) return null;
-  const hasTrailingColon = /[:：]\s*$/.test(line);
-  const text = line.replace(/[:：]\s*$/, '').replace(/^[#*\s]+|[*\s]+$/g, '').trim();
+  const unwrapped = line.replace(/^[#*\s]+|[*\s]+$/g, '');
+  const hasTrailingColon = /[:：]\s*$/.test(unwrapped);
+  const text = unwrapped.replace(/[:：]\s*$/, '').trim();
   if (!text || /[.!?]$/.test(text)) return null;
   const heading = foldDiacritics(text).replace(/[‘’`]/g, "'");
   if (!hasTrailingColon) {
@@ -795,16 +798,20 @@ export function extractJobTags({ title = '', description = null } = {}) {
     const lineExcerpt = cleanExcerpt(rawLine);
     const foldedTarget = foldDiacritics(targetLine);
     const foldedRaw = foldDiacritics(rawLine);
+    const isOptionalLine = OPTIONAL_LINE_CUE_RE.test(foldedTarget) || OPTIONAL_LINE_CUE_RE.test(foldedRaw);
+    const effectiveSection = (lineSection === 'requirements' || lineSection === 'body') && isOptionalLine
+      ? 'preferred'
+      : lineSection;
     const foundOnLine = findTags(targetLine, false).sort((a, b) => a.index - b.index);
     for (const { entry, index } of foundOnLine) {
       const stat = stats.get(entry.canonical) ?? { entry, required: 0, total: 0, first: lineIndex * 100000 + index };
-      if (lineSection === 'requirements') stat.required += 1;
+      if (effectiveSection === 'requirements') stat.required += 1;
       stat.total += 1;
       stats.set(entry.canonical, stat);
-      recordTagEvidence(entry.canonical, lineSection, lineExcerpt);
+      recordTagEvidence(entry.canonical, effectiveSection, lineExcerpt);
     }
 
-    if (lineSection === 'requirements' || lineSection === 'body') {
+    if (effectiveSection === 'requirements' || effectiveSection === 'body') {
       const isBullet = /^[-*•]\s+/.test(rawLine);
       const isMandatoryLine = lineStrict || MANDATORY_LINE_CUE_RE.test(foldedTarget) || MANDATORY_LINE_CUE_RE.test(foldedRaw);
       const isOptional = OPTIONAL_OR_EXAMPLE_RE.test(foldedTarget) || OPTIONAL_OR_EXAMPLE_RE.test(foldedRaw);

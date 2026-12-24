@@ -13,7 +13,7 @@ import { validateSnapshot } from '../scripts/lib/form-page.mjs';
 import { reportAutopilot, shortlistAutopilot } from '../scripts/lib/autopilot.mjs';
 import { abortBrowserApply, startBrowserApply } from '../scripts/lib/browser-apply.mjs';
 import { buildCvDecisionRecord } from '../scripts/lib/cv-match.mjs';
-import { writeJobDescription } from '../scripts/lib/descriptions.mjs';
+import { readDescriptionText, writeJobDescription } from '../scripts/lib/descriptions.mjs';
 import { parseGreenhouseForm } from '../scripts/lib/forms.mjs';
 import { ingestInboxList } from '../scripts/lib/inbox.mjs';
 import { mergeJobs } from '../scripts/lib/jobs.mjs';
@@ -24,6 +24,7 @@ import {
   REJECTION_REASONS,
   applySuggestion,
   clearFeedback,
+  createRejectedContractLookup,
   dismissSuggestion,
   evaluateJobFeedback,
   listFeedback,
@@ -42,7 +43,7 @@ const TZ = 'UTC';
 const ACCOUNT_EMAIL = 'jane@example.com';
 const LIVE_ACCOUNT = { account: { email: ACCOUNT_EMAIL } };
 const CLEAN_PDF = buildPdf(['Jane Doe Senior Backend Engineer Go PostgreSQL Kubernetes 6 years experience']);
-const DESCRIPTION = 'Requirements\n- Go and PostgreSQL\n- Kubernetes\nSenior Backend Engineer role';
+const DESCRIPTION = 'Requirements\n- Build and maintain Go and PostgreSQL services\n- Kubernetes\nSenior Backend Engineer role';
 const BACKEND_TAGS = ['backend', 'go', 'postgresql', 'kubernetes'];
 
 function makeHome(t) {
@@ -386,7 +387,7 @@ test('3. Explainable ranking runs AFTER firm limits & required checks, never hid
     makeJob('greenhouse:1', { company: 'BadCo', workType: 'remote', salary: '3000 USD/month gross' }),
     makeJob('greenhouse:2', { company: 'BadCo', workType: 'remote', salary: '3000 USD/month gross' }),
     makeJob('greenhouse:3', { company: 'LowPayCo', workType: 'remote', salary: '2000 USD/month gross' }),
-    makeJob('greenhouse:4', { company: 'BadCo', workType: 'remote', salary: '3200 USD/month gross', customOverlap: 95, lastSeenAt: '2026-12-09T09:00:00.000Z' }),
+    makeJob('greenhouse:4', { company: 'BadCo', title: 'Principal Backend Engineer', workType: 'remote', salary: '3200 USD/month gross', customOverlap: 95, lastSeenAt: '2026-12-09T09:00:00.000Z', customDescription: 'Requirements\n- Build and maintain distributed Go and PostgreSQL platforms\n- Kubernetes\nPrincipal Backend Engineer role' }),
     makeJob('greenhouse:5', { company: 'CleanCo', workType: 'remote', salary: '3200 USD/month gross', customOverlap: 90, lastSeenAt: '2026-12-09T08:00:00.000Z' }),
     makeJob('greenhouse:6', { company: 'OnsiteCo', workType: 'onsite', salary: '3500 USD/month gross', customOverlap: 100 }),
     makeJob('greenhouse:7', { company: 'UnderPayCo', workType: 'remote', salary: '1500 USD/month gross', customOverlap: 100 }),
@@ -883,4 +884,113 @@ test('9. Rejected jobs stay skipped across seen-again/repost merges, shortlist, 
   );
 
   assert.deepEqual(readDocument(home, 'config').companyBlocklist, []);
+});
+
+test('8. Location feedback requires same employer + matched countries, and rejected-contract lookup detects reposts without broad company holds', (t) => {
+  const home = setupWorld(t, { cap: 5 });
+
+  const sharedBoilerplate = [
+    'About Acme Corp',
+    'Acme Corp builds global enterprise developer platforms used across 40 countries.',
+    'Benefits',
+    'Full remote flexibility, health coverage, and annual learning stipend.',
+  ].join('\n');
+
+  seedJobs(home, [
+    makeJob('greenhouse:901', {
+      company: 'Acme Corp',
+      title: 'Senior Flutter Engineer',
+      location: 'Ho Chi Minh City, Vietnam',
+      customDescription: `${sharedBoilerplate}\nResponsibilities\n- Build and maintain Flutter mobile apps for iOS and Android.`,
+    }),
+    makeJob('greenhouse:902', {
+      company: 'OtherCo',
+      title: 'Backend Engineer',
+      location: 'Ho Chi Minh City, Vietnam',
+      customDescription: 'Responsibilities\n- Build and maintain Go backend services.',
+    }),
+    makeJob('greenhouse:903', {
+      company: '',
+      title: 'Backend Engineer',
+      location: 'Ho Chi Minh City, Vietnam',
+      customDescription: 'Responsibilities\n- Build and maintain Go backend services.',
+    }),
+    makeJob('greenhouse:904', {
+      company: 'Acme Corp',
+      title: 'Backend Engineer',
+      location: 'Singapore / Vietnam',
+      customDescription: `${sharedBoilerplate}\nResponsibilities\n- Build and maintain Go and Kubernetes backend services.`,
+    }),
+    makeJob('greenhouse:905', {
+      company: 'Acme Corp',
+      title: 'Backend Engineer',
+      location: 'Tokyo, Japan',
+      customDescription: `${sharedBoilerplate}\nResponsibilities\n- Build and maintain Go backend services.`,
+    }),
+    makeJob('lever:906', {
+      company: 'Acme Corp, Inc.',
+      title: 'Senior  Flutter  Engineer!',
+      location: 'Remote',
+      customDescription: [
+        '### About Acme Corp',
+        '• Acme Corp builds global enterprise developer platforms used across 40 countries.',
+        '### Benefits',
+        '• Full remote flexibility, health coverage, and annual learning stipend.',
+        '### Responsibilities:',
+        '• Build and maintain Flutter mobile apps for iOS and Android!',
+      ].join('\n'),
+    }),
+    makeJob('greenhouse:907', {
+      company: 'Acme Corp',
+      title: 'Senior Flutter Engineer',
+      location: 'Remote',
+      customDescription: `${sharedBoilerplate}\nResponsibilities\n- Build and ship backend Rust payment APIs and Kubernetes infrastructure.`,
+    }),
+  ]);
+
+  rejectJob(home, 'greenhouse:901', { reason: 'location', note: 'Prefer remote over onsite HCMC', now: NOW });
+
+  const jobsDoc = readDocument(home, 'jobs');
+  const rejections = listFeedback(home).rejections;
+
+  // Unrelated employer or empty employer gets no location penalty
+  const fbOther = evaluateJobFeedback(home, jobsDoc.jobs['greenhouse:902'], { rejections });
+  assert.equal(fbOther.learnedPenalty, 0);
+  assert.equal(fbOther.learnedNote, null);
+
+  const fbEmpty = evaluateJobFeedback(home, jobsDoc.jobs['greenhouse:903'], { rejections });
+  assert.equal(fbEmpty.learnedPenalty, 0);
+  assert.equal(fbEmpty.learnedNote, null);
+
+  // Same employer with multi-country location penalizes and cites ONLY matching country (Vietnam, not Singapore/Vietnam)
+  const fbSameMulti = evaluateJobFeedback(home, jobsDoc.jobs['greenhouse:904'], { rejections });
+  assert.equal(fbSameMulti.learnedPenalty, 10);
+  assert.match(fbSameMulti.learnedNote, /Vietnam \(location\)/);
+  assert.equal(/Singapore/.test(fbSameMulti.learnedNote), false);
+
+  // Same employer with non-overlapping country gets no location penalty
+  const fbSameOtherCountry = evaluateJobFeedback(home, jobsDoc.jobs['greenhouse:905'], { rejections });
+  assert.equal(fbSameOtherCountry.learnedPenalty, 0);
+  assert.equal(fbSameOtherCountry.learnedNote, null);
+
+  // Undo clears both location penalty and contract lookup
+  const firstRejectionId = rejections[0].id;
+  undoFeedback(home, firstRejectionId, { now: NOW });
+  assert.equal(evaluateJobFeedback(home, jobsDoc.jobs['greenhouse:904'], { rejections: listFeedback(home).rejections }).learnedPenalty, 0);
+
+  const emptyLookup = createRejectedContractLookup(home, { rejections: listFeedback(home).rejections, jobsDoc });
+  assert.equal(emptyLookup.match(jobsDoc.jobs['lever:906'], { description: readDescriptionText(home, jobsDoc.jobs['lever:906']) }), null);
+
+  // Re-reject with reason: 'other' (must still participate in rejected-contract lookup!)
+  rejectJob(home, 'greenhouse:901', { reason: 'other', note: 'Not interested in this posting', now: NOW });
+  const lookup = createRejectedContractLookup(home, { rejections: listFeedback(home).rejections, jobsDoc: readDocument(home, 'jobs') });
+
+  // Different ID and superficial formatting differences -> matches rejected contract
+  const repostMatch = lookup.match(jobsDoc.jobs['lever:906'], { description: readDescriptionText(home, jobsDoc.jobs['lever:906']) });
+  assert.ok(repostMatch);
+  assert.equal(repostMatch.rejectedJobId, 'greenhouse:901');
+
+  // Same employer + shared corporate boilerplate + different duties -> NOT matched
+  assert.equal(lookup.match(jobsDoc.jobs['greenhouse:904'], { description: readDescriptionText(home, jobsDoc.jobs['greenhouse:904']) }), null);
+  assert.equal(lookup.match(jobsDoc.jobs['greenhouse:907'], { description: readDescriptionText(home, jobsDoc.jobs['greenhouse:907']) }), null);
 });
