@@ -61,7 +61,9 @@ import {
   runNavHook,
   validateAndNormalizeReaderPayload,
   validateCanonicalItviecJobUrl,
+  validateItviecListUrl,
 } from '../scripts/lib/itviec-reader.mjs';
+import { safeCliError } from '../scripts/lib/safe-report.mjs';
 import { hashId } from '../scripts/lib/sources.mjs';
 import { UserError, browserSessions, defaultDocument, initHome, readDocument, siteBrowserProfile, updateDocument } from '../scripts/lib/store.mjs';
 
@@ -2669,4 +2671,232 @@ test('ITviec reader distinguishes tab-creation-failed from extension-unavailable
       label,
     );
   }
+});
+
+test('validateItviecListUrl accepts ITviec list shapes, refuses non-list URLs with CLI-safe landed addresses, and formats offsite wall stops and prompt wording', async (t) => {
+  const acceptedUrls = [
+    'https://itviec.com/it-jobs?query=AI%20Engineer',
+    'https://itviec.com/it-jobs/?query=AI%20Engineer',
+    'https://itviec.com/it-jobs?query=ai+engineer',
+    'https://itviec.com/it-jobs?query=AI%20Engineer&job_selected=senior-ai-engineer-acme-1234',
+    'https://itviec.com/it-jobs?query=AI%20Engineer&page=1',
+    'https://itviec.com/it-jobs/ai-engineer',
+    'https://itviec.com/it-jobs/ai-engineer/',
+    'https://itviec.com/it-jobs/ai',
+    'https://itviec.com/it-jobs/ai-engineer?job_selected=senior-ai-engineer-acme-1234',
+    'https://itviec.com/it-jobs/ai-engineer?query=AI%20Engineer&page=2',
+    'https://itviec.com/it-jobs/ai-engineer/ho-chi-minh-hcm',
+    'https://itviec.com/it-jobs/ai-engineer/ha-noi?job_selected=senior-ai-engineer-acme-1234',
+    'https://itviec.com/it-jobs/ai-engineer/da-nang',
+    'https://itviec.com/it-jobs/ai-engineer/others',
+    'https://itviec.com/viec-lam-it?query=AI%20Engineer',
+    'https://itviec.com/viec-lam-it/ai-engineer',
+    'https://itviec.com/viec-lam-it/ai-engineer/ho-chi-minh-hcm',
+    'https://itviec.com/it-jobs/web3',
+  ];
+  for (const url of acceptedUrls) {
+    assert.equal(validateItviecListUrl(url, 'AI Engineer'), new URL(url).toString(), url);
+  }
+  assert.equal(
+    validateItviecListUrl('https://itviec.com/it-jobs/ho-chi-minh-hcm', 'Ho Chi Minh HCM'),
+    'https://itviec.com/it-jobs/ho-chi-minh-hcm',
+  );
+
+  const refusedCases = [
+    {
+      url: 'https://evil.com/it-jobs?query=AI%20Engineer&token=SECRET_Q',
+      expectedAddress: 'evil.com/it-jobs',
+      forbidden: ['SECRET_Q', 'https://evil.com'],
+    },
+    {
+      url: 'https://www.itviec.com/it-jobs/ai-engineer',
+      expectedAddress: 'www.itviec.com/it-jobs/ai-engineer',
+      forbidden: ['https://itviec.com'],
+    },
+    {
+      url: 'https://www.itviec.com/it-jobs?query=AI%20Engineer',
+      expectedAddress: 'www.itviec.com/it-jobs',
+      forbidden: ['https://itviec.com'],
+    },
+    {
+      url: 'http://itviec.com/it-jobs/ai-engineer',
+      expectedAddress: 'http: itviec.com/it-jobs/ai-engineer',
+      forbidden: ['http://'],
+    },
+    {
+      url: 'https://user:SECRET_PASS@itviec.com/it-jobs/ai-engineer',
+      expectedAddress: 'https://itviec.com/it-jobs/ai-engineer',
+      forbidden: ['user', 'SECRET_PASS'],
+    },
+    {
+      url: 'https://itviec.com:8443/it-jobs/ai-engineer',
+      expectedAddress: 'itviec.com:8443/it-jobs/ai-engineer',
+      forbidden: ['https://itviec.com:8443'],
+    },
+    {
+      url: 'https://itviec.com/it-jobs/ai-engineer#SECRET_FRAG',
+      expectedAddress: 'https://itviec.com/it-jobs/ai-engineer',
+      forbidden: ['SECRET_FRAG'],
+    },
+    { url: 'https://itviec.com/sign_in', expectedAddress: 'https://itviec.com/sign_in' },
+    {
+      url: 'https://itviec.com/users/sign_in?token=SECRET_Q',
+      expectedAddress: 'https://itviec.com/users/sign_in',
+      forbidden: ['SECRET_Q'],
+    },
+    { url: 'https://itviec.com/customer/login', expectedAddress: 'https://itviec.com/customer/login' },
+    { url: 'https://itviec.com/dang-nhap', expectedAddress: 'https://itviec.com/dang-nhap' },
+    { url: 'https://itviec.com/it-jobs/sign-in', expectedAddress: 'https://itviec.com/it-jobs/sign-in' },
+    { url: 'https://itviec.com/it-jobs/Sign-In', expectedAddress: 'https://itviec.com/it-jobs/Sign-In' },
+    { url: 'https://itviec.com/companies/acme-tech', expectedAddress: 'https://itviec.com/companies/acme-tech' },
+    { url: 'https://itviec.com/it-companies', expectedAddress: 'https://itviec.com/it-companies' },
+    { url: 'https://itviec.com/employers', expectedAddress: 'https://itviec.com/employers' },
+    { url: 'https://itviec.com/profile', expectedAddress: 'https://itviec.com/profile' },
+    { url: 'https://itviec.com/my-jobs', expectedAddress: 'https://itviec.com/my-jobs' },
+    { url: 'https://itviec.com/it-jobs/profile', expectedAddress: 'https://itviec.com/it-jobs/profile' },
+    { url: 'https://itviec.com/it-jobs/Profile', expectedAddress: 'https://itviec.com/it-jobs/Profile' },
+    { url: 'https://itviec.com/it-jobs/companies', expectedAddress: 'https://itviec.com/it-jobs/companies' },
+    { url: 'https://itviec.com/cdn-cgi/challenge-platform/h/b/orchestrate', expectedAddress: 'https://itviec.com/cdn-cgi/challenge-platform/h/b/orchestrate' },
+    { url: 'https://itviec.com/', expectedAddress: 'https://itviec.com/' },
+    { url: 'https://itviec.com/blog/ai-jobs', expectedAddress: 'https://itviec.com/blog/ai-jobs' },
+    { url: 'https://itviec.com/it-jobs/ai-engineer/apply', expectedAddress: 'https://itviec.com/it-jobs/ai-engineer/apply' },
+    { url: 'https://itviec.com/it-jobs/ai-engineer/ho-chi-minh-hcm/extra', expectedAddress: 'https://itviec.com/it-jobs/ai-engineer/ho-chi-minh-hcm/extra' },
+    { url: 'https://itviec.com/it-jobs//ai-engineer', expectedAddress: 'https://itviec.com/it-jobs//ai-engineer' },
+    { url: 'https://itviec.com/it-jobs/senior-ai-engineer-1234', expectedAddress: 'https://itviec.com/it-jobs/senior-ai-engineer-1234' },
+    {
+      url: 'https://itviec.com/it-jobs/Senior-Dev-1234',
+      expectedAddress: 'https://itviec.com/it-jobs/Senior-Dev-1234',
+      expectedCliAddress: 'https://itviec.com/it-jobs/senior-dev-1234',
+    },
+    { url: 'https://itviec.com/viec-lam-it/senior-ai-engineer-1234', expectedAddress: 'https://itviec.com/viec-lam-it/senior-ai-engineer-1234' },
+    { url: 'https://itviec.com/it-jobs/ho-chi-minh-hcm', expectedAddress: 'https://itviec.com/it-jobs/ho-chi-minh-hcm' },
+    { url: 'https://itviec.com/it-jobs/Ho-Chi-Minh-HCM', expectedAddress: 'https://itviec.com/it-jobs/Ho-Chi-Minh-HCM' },
+    { url: 'https://itviec.com/it-jobs', expectedAddress: 'https://itviec.com/it-jobs' },
+    { url: 'https://itviec.com/viec-lam-it', expectedAddress: 'https://itviec.com/viec-lam-it' },
+    { url: 'https://itviec.com/it-jobs?query=Java', expectedAddress: 'https://itviec.com/it-jobs' },
+    { url: 'https://itviec.com/it-jobs/ai-engineer?query=Java', expectedAddress: 'https://itviec.com/it-jobs/ai-engineer' },
+    { url: 'https://itviec.com/it-jobs/ai-engineer?extra=1', expectedAddress: 'https://itviec.com/it-jobs/ai-engineer' },
+    { url: 'https://itviec.com/it-jobs/ai-engineer?page=0', expectedAddress: 'https://itviec.com/it-jobs/ai-engineer' },
+    { url: 'https://itviec.com/it-jobs/ai-engineer?page=abc', expectedAddress: 'https://itviec.com/it-jobs/ai-engineer' },
+    { url: 'https://itviec.com/it-jobs/ai-engineer?job_selected=bad', expectedAddress: 'https://itviec.com/it-jobs/ai-engineer' },
+    { url: 'about:blank', expectedAddress: 'about:blank' },
+    { url: 'javascript:alert(1)', expectedAddress: 'javascript://', forbidden: ['alert(1)'] },
+    { url: 'data:text/html,SECRET_DATA', expectedAddress: 'data://', forbidden: ['SECRET_DATA'] },
+  ];
+
+  for (const testCase of refusedCases) {
+    let caught = null;
+    assert.throws(
+      () => validateItviecListUrl(testCase.url, 'AI Engineer'),
+      (err) => {
+        caught = err;
+        return err instanceof UserError;
+      },
+      testCase.url,
+    );
+    const cliText = safeCliError(caught, { known: true });
+    assert.equal(caught.message.includes(`(landed on ${testCase.expectedAddress})`), true, `${testCase.url} -> ${caught.message}`);
+    assert.equal(cliText.includes(`(landed on ${testCase.expectedCliAddress ?? testCase.expectedAddress})`), true, `${testCase.url} -> ${cliText}`);
+    assert.equal(cliText.includes('[redacted-url]'), false, `${testCase.url} -> ${cliText}`);
+    for (const secret of testCase.forbidden ?? []) {
+      assert.equal(caught.message.includes(secret), false, `${testCase.url} leaked ${secret}`);
+      assert.equal(cliText.includes(secret), false, `${testCase.url} CLI leaked ${secret}`);
+    }
+  }
+
+  const home = makeItviecHome(t);
+  updateDocument(home, 'config', (config) => {
+    enableSource(config, 'itviec', READER_NOW);
+    config.sources.itviec.readerRiskAcceptedAt = READER_NOW;
+  });
+
+  const slug1 = 'senior-ai-engineer-northwind-5001';
+  const okRes = await readItviecAttended(home, {
+    live: true,
+    search: 'AI Engineer',
+    now: READER_NOW,
+    hostCheck: makeLiveHostCheck(),
+    read: async () => ({
+      status: 'ok',
+      closedTab: true,
+      listUrl: 'https://itviec.com/it-jobs/ai-engineer',
+      listTitle: 'AI Engineer Jobs | ITviec',
+      jobs: [
+        { url: `https://itviec.com/it-jobs/${slug1}`, title: 'Senior AI Engineer', company: 'Northwind', location: 'Ho Chi Minh', workType: 'hybrid' },
+      ],
+      details: [
+        { url: `https://itviec.com/it-jobs/${slug1}`, description: LONG_ITVIEC_DESC },
+      ],
+    }),
+  });
+  assert.equal(okRes.exitCode, 0);
+  assert.equal(okRes.result.counts.new, 1);
+
+  let refusedErr = null;
+  await assert.rejects(
+    () => readItviecAttended(home, {
+      live: true,
+      search: 'AI Engineer',
+      now: READER_NOW,
+      hostCheck: makeLiveHostCheck(),
+      read: async () => ({
+        status: 'ok',
+        closedTab: true,
+        listUrl: 'https://itviec.com/companies/acme-tech?secret=SECRET_Q',
+        listTitle: 'SECRET_PAGE_TEXT',
+        jobs: [
+          { url: 'https://itviec.com/it-jobs/ignored-job-5002', title: 'Ignored', company: 'Acme', location: null, workType: null },
+        ],
+        details: [],
+      }),
+    }),
+    (err) => {
+      refusedErr = err;
+      return err instanceof UserError;
+    },
+  );
+  const refusedCli = safeCliError(refusedErr, { known: true });
+  assert.equal(refusedCli.includes('https://itviec.com/companies/acme-tech'), true);
+  assert.equal(refusedCli.includes('SECRET_PAGE_TEXT'), false);
+  assert.equal(refusedCli.includes('SECRET_Q'), false);
+  assert.equal(refusedCli.includes('[redacted-url]'), false);
+  assert.equal(Object.keys(readDocument(home, 'jobs').jobs).length, 1);
+
+  const offsiteStop = await readItviecAttended(home, {
+    live: true,
+    search: 'AI Engineer',
+    now: READER_NOW,
+    hostCheck: makeLiveHostCheck(),
+    read: async () => ({
+      status: 'offsite',
+      closedTab: true,
+      observedUrl: 'https://itviec.com/companies/acme-tech?token=SECRET_Q',
+      wallTitle: 'SECRET_WALL_TEXT',
+    }),
+  });
+  assert.equal(offsiteStop.exitCode, 3);
+  assert.equal(offsiteStop.result.reason.includes('(landed on https://itviec.com/companies/acme-tech)'), true);
+  assert.equal(offsiteStop.result.reason.includes('SECRET_Q'), false);
+  assert.equal(offsiteStop.result.reason.includes('SECRET_WALL_TEXT'), false);
+
+  for (const badObserved of ['https://evil.com/has space', `https://evil.com/${'a'.repeat(2005)}`]) {
+    const malformedOffsiteStop = await readItviecAttended(home, {
+      live: true,
+      search: 'AI Engineer',
+      now: READER_NOW,
+      hostCheck: makeLiveHostCheck(),
+      read: async () => ({
+        status: 'offsite',
+        closedTab: true,
+        observedUrl: badObserved,
+      }),
+    });
+    assert.equal(malformedOffsiteStop.exitCode, 3);
+    assert.equal(malformedOffsiteStop.result.reason.includes('landed on'), false);
+  }
+
+  const promptSearch = buildItviecReaderPrompt({ mode: 'search', keyword: 'AI Engineer', searchUrl: 'https://itviec.com/it-jobs?query=AI%20Engineer' });
+  assert.equal(promptSearch.includes('https://itviec.com/it-jobs/...'), true);
+  assert.equal(promptSearch.includes('https://itviec.com/viec-lam-it/...'), true);
+  assert.equal(promptSearch.includes('"observedUrl":"<observed URL>"'), true);
 });
