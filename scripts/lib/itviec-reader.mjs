@@ -705,8 +705,8 @@ export function buildItviecReaderPrompt(request, guidance = {}) {
     ? '1. Navigate first to the target search URL on https://itviec.com/it-jobs (ITviec may answer with one of its own job-list pages under https://itviec.com/it-jobs/... or https://itviec.com/viec-lam-it/...), then visit at most 2 canonical job links under https://itviec.com/it-jobs/<slug>-<digits>. Never navigate to any other host or path.'
     : '1. Use only the target job URL on https://itviec.com/it-jobs/<slug>-<digits>. Never visit any other host or path.';
   const schemaLine = request.mode === 'search'
-    ? 'If ok, return ONLY JSON (for location, workType, and salary use the text shown on the card or page, "not-shown" when you looked and the field is not shown including a pay sign-in prompt such as "Sign in to view salary" or "Đăng nhập để xem mức lương", or JSON null only when you could not read that part; workType must be "onsite", "hybrid", "remote", "not-shown", or JSON null): {"status":"ok","closedTab":true,"listUrl":"<observed URL>","listTitle":"<page title>","jobs":[{"url":"https://itviec.com/it-jobs/<slug>-<digits>","title":"<title>","company":"<company>","location":"<city or not-shown or null>","workType":"<onsite|hybrid|remote|not-shown|null>","salary":"<pay text or not-shown or null>"}],"details":[{"url":"https://itviec.com/it-jobs/<slug>-<digits>","title":"<title>","company":"<company>","location":"<city or not-shown or null>","workType":"<onsite|hybrid|remote|not-shown|null>","salary":"<pay text or not-shown or null>","pageTitle":"<page title>","description":"<plain job description text>"}]}.'
-    : 'If ok, return ONLY JSON (workType labels: "At office" or "Tại văn phòng" is "onsite", "Hybrid" or "Linh hoạt" is "hybrid", "Remote" or "Từ xa" is "remote"; for location, workType, and salary use the text shown on the page, "not-shown" when you looked and the field is not shown including a pay sign-in prompt such as "Sign in to view salary" or "Đăng nhập để xem mức lương", or JSON null only when you could not read that part; workType must be "onsite", "hybrid", "remote", "not-shown", or JSON null): {"status":"ok","closedTab":true,"job":{"url":"<exact job url>","title":"<title>","company":"<company>","location":"<city or not-shown or null>","workType":"<onsite|hybrid|remote|not-shown|null>","salary":"<pay text or not-shown or null>","pageTitle":"<page title>","description":"<plain job description text>"}}.';
+    ? 'If ok, return ONLY JSON (for location, workType, and salary use the text shown on the card or page, "not-shown" when you looked and the field is not shown including a pay sign-in prompt such as "Sign in to view salary" or "Đăng nhập để xem mức lương", or JSON null without quotes only when you could not read that part; workType must be "onsite", "hybrid", "remote", "not-shown", or JSON null without quotes): {"status":"ok","closedTab":true,"listUrl":"<observed URL>","listTitle":"<page title>","jobs":[{"url":"https://itviec.com/it-jobs/<slug>-<digits>","title":"<title>","company":"<company>","location":"<city or not-shown or null>","workType":"<onsite|hybrid|remote|not-shown|null>","salary":"<pay text or not-shown or null>"}],"details":[{"url":"https://itviec.com/it-jobs/<slug>-<digits>","title":"<title>","company":"<company>","location":"<city or not-shown or null>","workType":"<onsite|hybrid|remote|not-shown|null>","salary":"<pay text or not-shown or null>","pageTitle":"<page title>","description":"<plain job description text>"}]}.'
+    : 'If ok, return ONLY JSON (workType labels: "At office" or "Tại văn phòng" is "onsite", "Hybrid" or "Linh hoạt" is "hybrid", "Remote" or "Từ xa" is "remote"; for location, workType, and salary use the text shown on the page, "not-shown" when you looked and the field is not shown including a pay sign-in prompt such as "Sign in to view salary" or "Đăng nhập để xem mức lương", or JSON null without quotes only when you could not read that part; workType must be "onsite", "hybrid", "remote", "not-shown", or JSON null without quotes): {"status":"ok","closedTab":true,"job":{"url":"<exact job url>","title":"<title>","company":"<company>","location":"<city or not-shown or null>","workType":"<onsite|hybrid|remote|not-shown|null>","salary":"<pay text or not-shown or null>","pageTitle":"<page title>","description":"<plain job description text>"}}.';
 
   const extraRules = [];
   if (request.mode === 'search') {
@@ -726,7 +726,7 @@ export function buildItviecReaderPrompt(request, guidance = {}) {
       choiceParts.push(`Never open a card stated as ${wt}.`);
     }
     choiceParts.push('Leave a page slot unused rather than open an already-read or excluded card.');
-    extraRules.push(`10. Choosing which job pages to open (at most ${MAX_ITVIEC_SEARCH_DETAILS}): ${choiceParts.join(' ')}`);
+    extraRules.push(`10. Choosing which job pages to open (at most ${MAX_ITVIEC_SEARCH_DETAILS}):\n${choiceParts.join('\n')}`);
   }
 
   return [
@@ -1637,7 +1637,7 @@ function isSignInSalaryText(text) {
 
 function cleanOptionalLocation(value, label) {
   const text = cleanBoundedText(value, label, 200, { required: false });
-  if (text === null || NOT_SHOWN_RE.test(text)) return null;
+  if (text === null || NOT_SHOWN_RE.test(text) || /^null$/i.test(text)) return null;
   return text;
 }
 
@@ -1650,7 +1650,7 @@ function validateOptionalWorkType(value, label) {
     throw new UserError(`${label} contains unsafe control characters.`);
   }
   const trimmed = value.trim();
-  if (NOT_SHOWN_RE.test(trimmed)) return null;
+  if (NOT_SHOWN_RE.test(trimmed) || /^null$/i.test(trimmed)) return null;
   if (WORK_TYPES.includes(trimmed)) return trimmed;
   const mapped = workTypeOf(trimmed);
   if (mapped !== null) return mapped;
@@ -1659,7 +1659,7 @@ function validateOptionalWorkType(value, label) {
 
 function cleanOptionalSalary(value, label) {
   const text = cleanBoundedText(value, label, MAX_ITVIEC_SALARY, { required: false });
-  if (text === null || NOT_SHOWN_RE.test(text)) return null;
+  if (text === null || NOT_SHOWN_RE.test(text) || /^null$/i.test(text)) return null;
   if (isSignInSalaryText(text)) {
     return null;
   }

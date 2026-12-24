@@ -4380,3 +4380,97 @@ test('ITviec reader --pick refusals fire before consent/reader and CLI rejects -
   assert.match(misuse.stderr, /--pick applies only to source read itviec\./);
 });
 
+test('ITviec reader treats quoted null strings as not read and ends rule 10 address lists with newlines', async (t) => {
+  const home = makeItviecHome(t);
+  updateDocument(home, 'config', (config) => {
+    enableSource(config, 'itviec', READER_NOW);
+    config.sources.itviec.readerRiskAcceptedAt = READER_NOW;
+  });
+
+  const slug1 = 'quoted-null-card-9101';
+  const slug2 = 'quoted-null-detail-9102';
+  const url1 = `https://itviec.com/it-jobs/${slug1}`;
+  const url2 = `https://itviec.com/it-jobs/${slug2}`;
+
+  const res = await readItviecAttended(home, {
+    live: true,
+    search: 'Flutter',
+    now: READER_NOW,
+    hostCheck: makeLiveHostCheck(),
+    read: async () => ({
+      status: 'ok',
+      closedTab: true,
+      listUrl: 'https://itviec.com/it-jobs?query=Flutter',
+      listTitle: 'Flutter Jobs',
+      jobs: [
+        { url: url1, title: 'Role Null Card', company: 'Co One', location: 'null', workType: 'NULL', salary: ' Null ' },
+        { url: url2, title: 'Role Null Detail', company: 'Co Two', location: 'Ho Chi Minh', workType: 'hybrid', salary: '$2,000' },
+      ],
+      details: [
+        { url: url1, location: 'NULL', workType: 'null', salary: 'null', description: LONG_ITVIEC_DESC },
+        { url: url2, location: 'null', workType: 'Null', salary: 'NULL', description: LONG_ITVIEC_DESC },
+      ],
+    }),
+  });
+
+  assert.equal(res.exitCode, 0);
+  assert.deepEqual(res.result.cards, [
+    { jobId: `itviec:${hashId(slug1)}`, address: url1, place: 'not read', workType: 'not read', pay: 'not read', description: 'read now' },
+    { jobId: `itviec:${hashId(slug2)}`, address: url2, place: 'shown on the card', workType: 'hybrid', pay: 'shown on the card', description: 'read now' },
+  ]);
+  const jobsDocText = JSON.stringify(readDocument(home, 'jobs'));
+  assert.equal(jobsDocText.includes('"null"'), false);
+  assert.equal(showJob(home, `itviec:${hashId(slug1)}`).job.location, null);
+  assert.equal(showJob(home, `itviec:${hashId(slug1)}`).job.workType, null);
+  assert.equal(Object.hasOwn(showJob(home, `itviec:${hashId(slug1)}`).job, 'salary'), false);
+  assert.equal(showJob(home, `itviec:${hashId(slug2)}`).job.location, 'Ho Chi Minh');
+  assert.equal(showJob(home, `itviec:${hashId(slug2)}`).job.workType, 'hybrid');
+  assert.equal(showJob(home, `itviec:${hashId(slug2)}`).job.salary, '$2,000');
+
+  const urlModeRes = await readItviecAttended(home, {
+    live: true,
+    url: url1,
+    now: READER_NOW,
+    hostCheck: makeLiveHostCheck(),
+    read: async () => ({
+      status: 'ok',
+      closedTab: true,
+      job: {
+        url: url1,
+        title: 'Role Null Url',
+        company: 'Co One',
+        location: 'null',
+        workType: 'NULL',
+        salary: 'null',
+        pageTitle: 'Role Null Url | ITviec',
+        description: LONG_ITVIEC_DESC,
+      },
+    }),
+  });
+  assert.equal(urlModeRes.exitCode, 0);
+  assert.equal(JSON.stringify(readDocument(home, 'jobs')).includes('"null"'), false);
+
+  const pickAddr1 = 'https://itviec.com/it-jobs/pick-line-one-9201';
+  const pickAddr2 = 'https://itviec.com/it-jobs/pick-line-two-9202';
+  const seenAddr1 = 'https://itviec.com/it-jobs/seen-line-one-9203';
+  const seenAddr2 = 'https://itviec.com/it-jobs/seen-line-two-9204';
+  const promptSearch = buildItviecReaderPrompt(
+    { mode: 'search', keyword: 'Flutter', searchUrl: 'https://itviec.com/it-jobs?query=Flutter' },
+    {
+      alreadyRead: [seenAddr1, seenAddr2],
+      pageOrder: ['remote', 'unknown', 'hybrid', 'onsite'],
+      excludedWorkTypes: [],
+      picks: [pickAddr1, pickAddr2],
+    },
+  );
+  assert.equal(promptSearch.includes(`${pickAddr2}\n`), true);
+  assert.equal(promptSearch.includes(`${seenAddr2}\n`), true);
+  assert.equal(promptSearch.includes('JSON null without quotes'), true);
+  assert.equal(promptSearch.includes('"null"'), false);
+
+  const promptUrl = buildItviecReaderPrompt({ mode: 'url', url: url1 });
+  assert.equal(promptUrl.includes('JSON null without quotes'), true);
+  assert.equal(promptUrl.includes('"null"'), false);
+});
+
+
