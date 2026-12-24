@@ -2,6 +2,7 @@ import { UserError } from './store.mjs';
 import { checkLinkedInAccessGate, normalizeLinkedInAccess } from './linkedin-guard.mjs';
 
 export const DAILY_CEILING = 10;
+export const ITVIEC_ATTENDED_DAILY_CEILING = 4;
 export const APPLY_SOURCES = ['greenhouse', 'lever', 'ashby', 'linkedin'];
 export const SUBMITTED_MODES = ['assisted', 'auto'];
 export const LINKEDIN_WEEK1_PER_DAY = 2;
@@ -197,11 +198,81 @@ export function paceCheck(limits, source, now) {
   return { ok: !waiting, nextAllowedAt: waiting ? new Date(next).toISOString() : null };
 }
 
-export function allowance({ config, limits, records, source, now, timeZone, ignorePacing = false, ignorePageBudget = false, minLinkedInPages = 1 }) {
+const ITVIEC_ATTENDED_CONTEXTS = new WeakSet();
+
+function requireNonEmptyContextText(value, label) {
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new UserError(`ITviec attended context requires ${label}.`);
+  }
+  return value.trim();
+}
+
+export function createItviecAttendedContext({ jobId, runId, lockId, routeId = null, sourceId, url }) {
+  const cleanJobId = requireNonEmptyContextText(jobId, 'jobId');
+  const cleanRunId = requireNonEmptyContextText(runId, 'runId');
+  const cleanLockId = requireNonEmptyContextText(lockId, 'lockId');
+  const cleanRouteId = routeId === null || routeId === undefined ? cleanJobId : requireNonEmptyContextText(routeId, 'routeId');
+  const cleanSourceId = requireNonEmptyContextText(sourceId, 'sourceId');
+  const cleanUrl = requireNonEmptyContextText(url, 'url');
+  if (!cleanUrl.startsWith('https://itviec.com/it-jobs/')) {
+    throw new UserError('ITviec attended context requires a canonical ITviec job URL.');
+  }
+  const ctx = Object.freeze({
+    source: 'itviec',
+    jobId: cleanJobId,
+    runId: cleanRunId,
+    lockId: cleanLockId,
+    routeId: cleanRouteId,
+    sourceId: cleanSourceId,
+    url: cleanUrl,
+  });
+  ITVIEC_ATTENDED_CONTEXTS.add(ctx);
+  return ctx;
+}
+
+export function isItviecAttendedContext(ctx) {
+  return Boolean(ctx && typeof ctx === 'object' && ITVIEC_ATTENDED_CONTEXTS.has(ctx));
+}
+
+export function assertItviecAttendedContext(ctx, { jobId = null, runId = null, lockId = null, url = null } = {}) {
+  if (!isItviecAttendedContext(ctx)) {
+    throw new UserError('ITviec applying requires an active attended ITviec session context.');
+  }
+  if (jobId !== null && jobId !== undefined && ctx.jobId !== jobId) {
+    throw new UserError(`ITviec attended context belongs to ${ctx.jobId}, not ${jobId}.`);
+  }
+  if (runId !== null && runId !== undefined && ctx.runId !== runId) {
+    throw new UserError(`ITviec attended context belongs to run ${ctx.runId}, not ${runId}.`);
+  }
+  if (lockId !== null && lockId !== undefined && ctx.lockId !== lockId) {
+    throw new UserError('ITviec attended context does not match the active apply lock.');
+  }
+  if (url !== null && url !== undefined && ctx.url !== url) {
+    throw new UserError('ITviec attended context does not match the selected job URL.');
+  }
+  return ctx;
+}
+
+export function allowance({ config, limits, records, source, now, timeZone, ignorePacing = false, ignorePageBudget = false, minLinkedInPages = 1, itviecContext = null }) {
   const reasons = [];
-  const cap = capToday(config, records, now, timeZone);
+  const rawCap = capToday(config, records, now, timeZone);
+  const itviecAllowed = source === 'itviec' && isItviecAttendedContext(itviecContext);
+  const cap = itviecAllowed
+    ? (() => {
+        const ceiling = Math.min(rawCap.ceiling, ITVIEC_ATTENDED_DAILY_CEILING);
+        const eff = Math.min(rawCap.effectiveCap, ITVIEC_ATTENDED_DAILY_CEILING);
+        return {
+          dailyCap: rawCap.dailyCap,
+          effectiveCap: eff,
+          ceiling,
+          ceilingApplied: rawCap.dailyCap > ceiling,
+          usedToday: rawCap.usedToday,
+          remainingToday: Math.max(0, eff - rawCap.usedToday),
+        };
+      })()
+    : rawCap;
   const { usedToday, remainingToday } = cap;
-  if (!APPLY_SOURCES.includes(source)) reasons.push(`cv-apply cannot send applications on ${source} jobs.`);
+  if (!APPLY_SOURCES.includes(source) && !itviecAllowed) reasons.push(`cv-apply cannot send applications on ${source} jobs.`);
   if (cap.effectiveCap === 0) reasons.push('The daily cap is 0; it must be raised with cap set <n> --accept-risk first.');
   else if (remainingToday === 0) reasons.push(`Today's cap of ${cap.effectiveCap} is used up (${usedToday} sent or pending today).`);
   if (limits.pausedLocalDate === localDateOf(now, timeZone)) reasons.push('Applying is stopped for the rest of today after two failed or unconfirmed submits in a row.');

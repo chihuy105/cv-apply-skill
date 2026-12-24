@@ -2,12 +2,30 @@ import { createHash, randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
 import { addSubmittedApplication } from './applications.mjs';
-import { APPLY_SOURCES, SUBMITTED_MODES, allowance, localDateOf, noteSubmit, noteSuccess, normalizeLimits, recordStop, submittedRecords, systemTimeZone, utcDateOf } from './apply-limits.mjs';
+import {
+  APPLY_SOURCES,
+  ITVIEC_ATTENDED_DAILY_CEILING,
+  SUBMITTED_MODES,
+  allowance,
+  assertItviecAttendedContext,
+  createItviecAttendedContext,
+  isItviecAttendedContext,
+  localDateOf,
+  noteSubmit,
+  noteSuccess,
+  normalizeLimits,
+  recordStop,
+  submittedRecords,
+  systemTimeZone,
+  utcDateOf,
+} from './apply-limits.mjs';
+export { ITVIEC_ATTENDED_DAILY_CEILING, assertItviecAttendedContext, createItviecAttendedContext, isItviecAttendedContext };
 import { UNATTENDED_MATCH_PERCENT, cvDecisionGate, resolveCvDecision, unattendedMatchIssue } from './cv-match.mjs';
 export { UNATTENDED_MATCH_PERCENT };
 import { createDuplicateIndex, normalizeText } from './dedupe.mjs';
 import { readDescriptionText } from './descriptions.mjs';
 import { evaluateFirmLimits, evaluateWorkTypeLimit, normalizeFirmLimits } from './firm-limits.mjs';
+import { parseItviecCanonicalJobUrl, validateItviecSameJobUrl } from './form-page.mjs';
 import { formTarget, LEGACY_EU_GREENHOUSE } from './forms.mjs';
 import { LINKEDIN_MAX_PDF_BYTES } from './linkedin-apply.mjs';
 import { employerFileName, readLocalCv } from './local-cv.mjs';
@@ -16,7 +34,7 @@ import { linkedInFormProgress, loadForm, mentionsSensitive, requireJobId, resolv
 import { MAX_REVIEW_SHOTS, clearReviewShots, listReviewShots } from './review-shots.mjs';
 import { sampleContentReason } from './sample-content.mjs';
 import { applicantOf, applySettings, companyKey, inboxSettings, isLocalCvId, listApplySources } from './settings.mjs';
-import { SOURCES, collectAppliedKeys, findCanonicalJob, greenhouseRegionOfUrl, identifyJobUrl, jobIdentityKeys, publicRoute, selectApplyRoute, selectFormRoute, verifiedJobIds } from './sources.mjs';
+import { SOURCES, collectAppliedKeys, findCanonicalJob, greenhouseRegionOfUrl, identifyJobUrl, jobIdentityKeys, jobRoutes, publicRoute, selectApplyRoute, selectFormRoute, verifiedJobIds } from './sources.mjs';
 import { assertNoOpenBrowserApply, isApplicationSynced, parseLiveAccount, pruneHandoff, readAppsSync, readEntryOwner } from './browser-apply.mjs';
 import { readStandingInboxApproval, readVerifiedInboxApproval, sendStopError } from './inbox.mjs';
 import { jobCopySettings, jobCopyState } from './job-copy.mjs';
@@ -452,12 +470,34 @@ function fillStandardField(entry, { applicant, pdf, missing }) {
   };
 }
 
-function questionFields(resolved, applicant) {
+function questionFields(resolved, applicant, { allowAiDraft = true, allowDecline = true } = {}) {
   const fields = [];
   const missing = [];
   for (const question of resolved.questions) {
     if (question.answer.state === 'saved') {
       const aiDraft = question.answer.source === 'ai-draft';
+      if (aiDraft && !allowAiDraft) {
+        fields.push({
+          section: 'question',
+          fieldKey: question.fieldKey,
+          questionId: question.questionId,
+          label: question.label,
+          kind: question.kind,
+          required: question.required,
+          value: null,
+          origin: 'left-empty',
+        });
+        if (question.required) {
+          missing.push({
+            fieldKey: question.fieldKey,
+            questionId: question.questionId,
+            label: question.label,
+            required: true,
+            reason: 'ai-draft-forbidden',
+          });
+        }
+        continue;
+      }
       fields.push({
         section: 'question',
         fieldKey: question.fieldKey,
@@ -501,7 +541,7 @@ function questionFields(resolved, applicant) {
         continue;
       }
     }
-    const decline = question.required && question.block === 'eeoc' ? declineOption(question) : null;
+    const decline = allowDecline && question.required && question.block === 'eeoc' ? declineOption(question) : null;
     if (decline !== null) {
       fields.push({
         section: 'question',
@@ -576,7 +616,84 @@ function resolveLinkedInFormOrNull(home, jobId, routeId) {
   }
 }
 
-function buildFields({ home, job, route, applicant, pdf }) {
+const ITVIEC_SENSITIVE_CATEGORIES = new Set(['eeo', 'background', 'legal']);
+
+function buildFields({ home, job, route, applicant, pdf, itviecContext = null }) {
+  if (route.source === 'itviec' && isItviecAttendedContext(itviecContext)) {
+    let resolved;
+    try {
+      resolved = resolveForm(home, job.id, { routeId: route.id });
+    } catch (err) {
+      if (!(err instanceof UserError)) throw err;
+      return {
+        form: { known: false, unread: true, onScreen: true, source: 'itviec', reason: err.message },
+        formGate: { gate: 'form', ok: false, reason: err.message },
+        fields: [],
+        missing: [],
+        onScreenOnly: [],
+      };
+    }
+    const readFromValid = typeof resolved.readFrom === 'string'
+      ? validateItviecSameJobUrl(resolved.readFrom, itviecContext.url, { allowConfirmation: false })
+      : null;
+    if (resolved.source !== 'itviec' || resolved.formUrl !== itviecContext.url || !readFromValid) {
+      const reason = `The saved ITviec form of ${job.id} does not match the selected ITviec job URL.`;
+      return {
+        form: { known: false, onScreen: true, source: 'itviec', reason },
+        formGate: { gate: 'form', ok: false, reason },
+        fields: [],
+        missing: [],
+        onScreenOnly: [],
+      };
+    }
+    const hasRestrictedSensitive = resolved.questions.some(
+      (q) => ITVIEC_SENSITIVE_CATEGORIES.has(q.category) || q.block === 'eeoc',
+    );
+    if (hasRestrictedSensitive) {
+      const reason = `The ITviec form of ${job.id} includes diversity, background-check, or legal-consent questions that cv-apply refuses to read, save, or fill.`;
+      return {
+        form: { known: false, onScreen: true, source: 'itviec', reason },
+        formGate: { gate: 'form', ok: false, reason },
+        fields: [],
+        missing: [],
+        onScreenOnly: [],
+      };
+    }
+    const fields = [];
+    const missing = [];
+    for (const entry of resolved.standard) {
+      fields.push(fillStandardField(entry, { applicant, pdf, missing }));
+    }
+    const questions = questionFields(resolved, applicant, { allowAiDraft: false, allowDecline: false });
+    fields.push(...questions.fields);
+    missing.push(...questions.missing);
+    for (const entry of resolved.onScreenOnly) {
+      if (entry.required === true) {
+        missing.push({
+          fieldKey: entry.fieldKey ?? null,
+          questionId: null,
+          label: entry.label,
+          required: true,
+          reason: `on-screen-only: ${entry.reason}`,
+        });
+      }
+    }
+    return {
+      form: {
+        known: true,
+        onScreen: true,
+        source: 'itviec',
+        formUrl: resolved.formUrl,
+        readFrom: readFromValid,
+        fetchedAt: resolved.fetchedAt,
+        counts: resolved.counts,
+      },
+      formGate: { gate: 'form', ok: true, reason: null },
+      fields,
+      missing,
+      onScreenOnly: resolved.onScreenOnly,
+    };
+  }
   if (route.source === 'linkedin') {
     const standard = [
       { section: 'standard', fieldKey: 'resume', label: 'Resume', kind: 'file', required: true, value: pdf ? pdf.name : null, origin: 'cv-pdf' },
@@ -1076,14 +1193,32 @@ function normalizeUrlForMatch(raw) {
   }
 }
 
-export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pendingDoc, job, allowSameCompany = false, mode = 'assisted', now, timeZone, ignorePacing = false, ignorePageBudget = false, route = null, preferredRouteId = null, inboxApproval = null, priorities = undefined }) {
-  const activeRoute = selectApplyRoute(job, {
-    config,
-    mode,
-    route,
-    preferredRouteId,
-    isRouteRejected: isGreenhouseFormUnsupported(home),
-  });
+export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pendingDoc, job, allowSameCompany = false, mode = 'assisted', now, timeZone, ignorePacing = false, ignorePageBudget = false, route = null, preferredRouteId = null, inboxApproval = null, priorities = undefined, itviecContext = null }) {
+  const hasItviecContext = itviecContext !== null && itviecContext !== undefined;
+  let activeRoute;
+  if (hasItviecContext) {
+    assertItviecAttendedContext(itviecContext, { jobId: job.id });
+    if (mode !== 'assisted' || inboxApproval) {
+      throw new UserError('Attended ITviec applying only supports assisted mode without job inbox approval.');
+    }
+    const matched = jobRoutes(job).find((entry) => (
+      entry.id === itviecContext.routeId
+      && entry.source === 'itviec'
+      && parseItviecCanonicalJobUrl(entry.url)?.url === itviecContext.url
+    )) ?? null;
+    if (!matched) {
+      throw new UserError(`Job ${job.id} has no canonical ITviec route matching the attended ITviec session.`);
+    }
+    activeRoute = matched;
+  } else {
+    activeRoute = selectApplyRoute(job, {
+      config,
+      mode,
+      route,
+      preferredRouteId,
+      isRouteRejected: isGreenhouseFormUnsupported(home),
+    });
+  }
   const needsJobCopy = !(jobCopySettings(config).enabledAt !== null && activeRoute.source === 'linkedin' && resolveLinkedInFormOrNull(home, job.id, activeRoute.id) === null);
   const shared = evaluateSharedGates({
     home,
@@ -1098,11 +1233,15 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
     timeZone,
     allowUnknownWorkType: false,
     allowFirmLimits: false,
-    pdfSizeCheck: (pdfBytes) => (
-      activeRoute.source === 'linkedin' && pdfBytes >= LINKEDIN_MAX_PDF_BYTES
-        ? `LinkedIn takes CV files under 2 MB; this PDF is ${(pdfBytes / 1048576).toFixed(1)} MB.`
-        : null
-    ),
+    pdfSizeCheck: (pdfBytes) => {
+      if (activeRoute.source === 'linkedin' && pdfBytes >= LINKEDIN_MAX_PDF_BYTES) {
+        return `LinkedIn takes CV files under 2 MB; this PDF is ${(pdfBytes / 1048576).toFixed(1)} MB.`;
+      }
+      if (activeRoute.source === 'itviec' && pdfBytes > MAX_PDF_BYTES) {
+        return `ITviec takes CV files up to 10 MB; this PDF is ${(pdfBytes / 1048576).toFixed(1)} MB.`;
+      }
+      return null;
+    },
     inboxApproval,
     needsJobCopy,
     priorities,
@@ -1112,7 +1251,14 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
   const apply = applySettings(config);
   const sourceSwitch = listApplySources(config).find((item) => item.source === activeRoute.source);
   let sourceReason = null;
-  if (!APPLY_SOURCES.includes(activeRoute.source)) {
+  if (activeRoute.source === 'itviec' && hasItviecContext) {
+    const itviecEntry = config?.sources?.itviec;
+    if (!itviecEntry || typeof itviecEntry !== 'object' || typeof itviecEntry.enabledAt !== 'string' || Number.isNaN(Date.parse(itviecEntry.enabledAt))) {
+      sourceReason = 'ITviec is turned off; turn it on with source on itviec before applying on ITviec.';
+    } else if (typeof itviecEntry.applyRiskAcceptedAt !== 'string' || Number.isNaN(Date.parse(itviecEntry.applyRiskAcceptedAt))) {
+      sourceReason = 'Attended ITviec applying needs --accept-risk first.';
+    }
+  } else if (!APPLY_SOURCES.includes(activeRoute.source)) {
     sourceReason = `cv-apply cannot send applications for ${label} jobs.`;
   } else if (!sourceSwitch || !sourceSwitch.on) {
     sourceReason = `Applying on ${label} is off; the user turns it on with apply on ${activeRoute.source}.`;
@@ -1126,7 +1272,7 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
     }
   }
 
-  const formBundle = buildFields({ home, job, route: activeRoute, applicant, pdf });
+  const formBundle = buildFields({ home, job, route: activeRoute, applicant, pdf, itviecContext });
   const requiredMissing = formBundle.missing.filter((item) => item.required);
   const questionsReason = requiredMissing.length === 0
     ? null
@@ -1214,6 +1360,7 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
     ignorePacing,
     ignorePageBudget,
     minLinkedInPages,
+    itviecContext,
   });
 
   const gates = [
@@ -1320,16 +1467,30 @@ function assertNoConflictingClaim(pendingDoc, keys, { runId = null, lockId = nul
   }
 }
 
-export function prepareApply(home, jobId, { allowSameCompany = false, unattended = false, inboxApproved = false, inboxRemote = false, route = null, runId = null, now = new Date().toISOString(), timeZone = systemTimeZone() } = {}) {
+export function prepareApply(home, jobId, { allowSameCompany = false, unattended = false, inboxApproved = false, inboxRemote = false, route = null, runId = null, now = new Date().toISOString(), timeZone = systemTimeZone(), itviecContext = null } = {}) {
   if (inboxRemote === true && unattended === true) {
     throw new UserError('Pass either --unattended or --inbox-remote, not both.');
   }
+  const hasItviecContext = itviecContext !== null && itviecContext !== undefined;
   const cleanRunId = normalizeRunId(runId);
   const useInbox = inboxApproved === true || inboxRemote === true;
+  if (hasItviecContext && (unattended === true || useInbox)) {
+    throw new UserError('Attended ITviec applying does not support --unattended or job inbox.');
+  }
   const mode = unattended === true || inboxRemote === true ? 'auto' : 'assisted';
   const id = requireJobId(jobId);
+  if (hasItviecContext) {
+    assertItviecAttendedContext(itviecContext, { jobId: id, runId: cleanRunId });
+  }
   return withLock(home, () => {
-    assertNoApplyLock(home, now);
+    if (hasItviecContext) {
+      const held = readApplyLock(home, now);
+      if (!held || held.jobId !== id || held.runId !== itviecContext.runId || held.lockId !== itviecContext.lockId) {
+        throw new UserError(`ITviec apply prepare requires the active owned apply lock for ${id}.`);
+      }
+    } else {
+      assertNoApplyLock(home, now);
+    }
     pruneHandoff({ home, now });
     assertNoOpenBrowserApply(home);
     const config = readDocument(home, 'config');
@@ -1338,7 +1499,7 @@ export function prepareApply(home, jobId, { allowSameCompany = false, unattended
     const appsDoc = readDocument(home, 'applications');
     const pendingDoc = readOptionalDocument(home, 'pending');
     const job = findJob(jobsDoc, id);
-    assertNoConflictingClaim(pendingDoc, identityKeys(job), { runId: cleanRunId }, job.id);
+    assertNoConflictingClaim(pendingDoc, identityKeys(job), { runId: cleanRunId, lockId: hasItviecContext ? itviecContext.lockId : null }, job.id);
     const appsSync = readAppsSync(appsDoc);
     let inboxApproval = null;
     if (useInbox) {
@@ -1364,8 +1525,9 @@ export function prepareApply(home, jobId, { allowSameCompany = false, unattended
       now,
       timeZone,
       ignorePacing: true,
-      route,
+      route: hasItviecContext ? itviecContext.routeId : route,
       inboxApproval,
+      itviecContext,
     });
     if (evaluation.cvDecisionRecomputed && evaluation.cvDecision) {
       job.cvDecision = evaluation.cvDecision;
@@ -1578,9 +1740,10 @@ export function assertLinkedInFormComplete(home, plan, job = null) {
   }
 }
 
-export function issueToken(home, { jobId, planSha256, screenSha256, screenshots, runId = null, now = new Date().toISOString() }) {
+export function issueToken(home, { jobId, planSha256, screenSha256, screenshots, runId = null, now = new Date().toISOString(), itviecContext = null }) {
   const id = canonicalIdOf(home, requireJobId(jobId));
   const cleanRunId = normalizeRunId(runId);
+  const hasItviecContext = itviecContext !== null && itviecContext !== undefined;
   return withLock(home, () => {
     const lock = readApplyLock(home, now);
     if (!lock || lock.jobId !== id) {
@@ -1589,13 +1752,24 @@ export function issueToken(home, { jobId, planSha256, screenSha256, screenshots,
     if (lock.runId !== null && cleanRunId !== null && cleanRunId !== lock.runId) {
       throw new UserError(`Another run (${lock.runId}) owns the active application for ${id}.`);
     }
+    if (hasItviecContext) {
+      assertItviecAttendedContext(itviecContext, {
+        jobId: id,
+        runId: cleanRunId ?? lock.runId,
+        lockId: lock.lockId,
+      });
+    }
     if (typeof planSha256 !== 'string' || !SHA256.test(planSha256)) {
       throw new UserError('planSha256 must be a 64-character hex SHA-256.');
     }
     if (typeof screenSha256 !== 'string' || !SHA256.test(screenSha256)) {
       throw new UserError('screenSha256 must be a 64-character hex SHA-256.');
     }
-    if (!Number.isInteger(screenshots) || screenshots < 1 || screenshots > MAX_REVIEW_SHOTS) {
+    if (hasItviecContext) {
+      if (!Number.isInteger(screenshots) || screenshots !== 0) {
+        throw new UserError('Attended ITviec DOM review requires screenshots to be 0.');
+      }
+    } else if (!Number.isInteger(screenshots) || screenshots < 1 || screenshots > MAX_REVIEW_SHOTS) {
       throw new UserError(`screenshots must be the number of review screenshots, from 1 to ${MAX_REVIEW_SHOTS}.`);
     }
     const planPath = join(submissionDir(home, id), 'plan.json');
@@ -1615,6 +1789,17 @@ export function issueToken(home, { jobId, planSha256, screenSha256, screenshots,
     }
     if (plan.ready !== true) {
       throw new UserError(`The apply plan for ${id} is not ready; resolve all failing gates first.`);
+    }
+    if (plan.source === 'itviec' || hasItviecContext) {
+      if (!hasItviecContext || plan.source !== 'itviec' || plan.mode !== 'assisted') {
+        throw new UserError('ITviec send approvals can only be issued inside an active attended ITviec session.');
+      }
+      assertItviecAttendedContext(itviecContext, { jobId: id, runId: plan.runId ?? lock.runId, lockId: lock.lockId, url: plan.url });
+      const config = readDocument(home, 'config');
+      const itviecEntry = config?.sources?.itviec;
+      if (!itviecEntry || typeof itviecEntry.enabledAt !== 'string' || typeof itviecEntry.applyRiskAcceptedAt !== 'string') {
+        throw new UserError('ITviec source or attended applying consent is no longer enabled.');
+      }
     }
     const jobsDoc = readDocument(home, 'jobs');
     const job = findJob(jobsDoc, id);
@@ -1672,9 +1857,10 @@ export function issueToken(home, { jobId, planSha256, screenSha256, screenshots,
   });
 }
 
-export function beginSubmit(home, { jobId, token, planSha256, screenSha256, account, autoReview = null, inboxClaim = null, runId = null, now = new Date().toISOString(), timeZone = systemTimeZone(), random = Math.random }) {
+export function beginSubmit(home, { jobId, token, planSha256, screenSha256, account, autoReview = null, inboxClaim = null, runId = null, now = new Date().toISOString(), timeZone = systemTimeZone(), random = Math.random, itviecContext = null }) {
   const id = canonicalIdOf(home, requireJobId(jobId));
   const cleanRunId = normalizeRunId(runId);
+  const hasItviecContext = itviecContext !== null && itviecContext !== undefined;
   const liveEmail = parseLiveAccount(account, 'apply send').email;
   return withLock(home, () => {
     const lock = readApplyLock(home, now);
@@ -1686,6 +1872,13 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, acco
     }
     if (lock.runId === null && cleanRunId !== null) {
       throw new UserError(`The active application for ${id} does not belong to run ${cleanRunId}.`);
+    }
+    if (hasItviecContext) {
+      assertItviecAttendedContext(itviecContext, {
+        jobId: id,
+        runId: cleanRunId ?? lock.runId,
+        lockId: lock.lockId,
+      });
     }
     const appsDoc = readDocument(home, 'applications');
     const appsSync = readAppsSync(appsDoc);
@@ -1731,6 +1924,20 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, acco
     }
     if (parsedPlan?.runId && (cleanRunId ?? lock.runId ?? null) !== parsedPlan.runId) {
       throw new UserError(`The apply plan for ${id} belongs to run ${parsedPlan.runId}.`);
+    }
+    if (parsedPlan?.source === 'itviec' || hasItviecContext) {
+      if (!hasItviecContext || parsedPlan?.source !== 'itviec' || parsedPlan?.mode !== 'assisted') {
+        throw new UserError('ITviec applications can only be submitted inside an active attended ITviec session.');
+      }
+      assertItviecAttendedContext(itviecContext, {
+        jobId: id,
+        runId: parsedPlan.runId ?? lock.runId,
+        lockId: lock.lockId,
+        url: parsedPlan.url,
+      });
+      if ((entry.runId ?? null) !== itviecContext.runId || (entry.lockId ?? null) !== itviecContext.lockId) {
+        throw new UserError('That ITviec send token does not belong to the active attended ITviec session.');
+      }
     }
     const preJobs = readDocument(home, 'jobs').jobs ?? {};
     const preJob = findCanonicalJob(preJobs, id);
@@ -1825,6 +2032,7 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, acco
       ignorePageBudget: true,
       preferredRouteId: plan.route?.id ?? null,
       inboxApproval: plan.inboxApproval ?? null,
+      itviecContext,
     });
     if (evaluation.cvDecisionRecomputed && evaluation.cvDecision) {
       job.cvDecision = evaluation.cvDecision;
@@ -1852,7 +2060,7 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, acco
     ) {
       failures.push('The CV match changed since the apply plan was prepared; run apply prepare again.');
     }
-    if (evaluation.pdf && (!plan.pdf || evaluation.pdf.sha256 !== plan.pdf.sha256 || evaluation.pdf.name !== plan.pdf.name)) {
+    if (evaluation.pdf && (!plan.pdf || evaluation.pdf.sha256 !== plan.pdf.sha256 || evaluation.pdf.name !== plan.pdf.name || (hasItviecContext && (evaluation.pdf.bytes !== plan.pdf.bytes || (evaluation.pdf.pages ?? null) !== (plan.pdf.pages ?? null))))) {
       failures.push('The CV PDF changed since the apply plan was prepared; run apply prepare again.');
     }
     const currentApplicant = evaluation.applicant;
@@ -1864,9 +2072,46 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, acco
         currentApplicant.lastName !== planApplicant.lastName ||
         currentApplicant.email !== planApplicant.email ||
         (currentApplicant.phone ?? null) !== (planApplicant.phone ?? null) ||
-        (currentApplicant.location ?? null) !== (planApplicant.location ?? null))
+        (currentApplicant.location ?? null) !== (planApplicant.location ?? null) ||
+        (currentApplicant.currentCompany ?? null) !== (planApplicant.currentCompany ?? null) ||
+        (hasItviecContext && JSON.stringify(currentApplicant.links ?? []) !== JSON.stringify(planApplicant.links ?? [])))
     ) {
       failures.push('The confirmed applicant details changed since the apply plan was prepared; run apply prepare again.');
+    }
+    if (hasItviecContext) {
+      if (
+        (plan.title ?? null) !== (job.title ?? null)
+        || (plan.company ?? null) !== (job.company ?? null)
+        || (plan.location ?? null) !== (job.location ?? null)
+      ) {
+        failures.push('The job details changed since the apply plan was prepared; start the ITviec application again.');
+      }
+      if (
+        !plan.form?.known
+        || !evaluation.form?.known
+        || plan.form.source !== 'itviec'
+        || evaluation.form.source !== 'itviec'
+        || (plan.form.formUrl ?? null) !== (evaluation.form.formUrl ?? null)
+        || (plan.form.readFrom ?? null) !== (evaluation.form.readFrom ?? null)
+        || (plan.form.fetchedAt ?? null) !== (evaluation.form.fetchedAt ?? null)
+      ) {
+        failures.push('The ITviec form changed since the apply plan was prepared; start the ITviec application again.');
+      }
+      const fieldSig = (field) => [
+        field.section ?? null,
+        field.fieldKey,
+        field.questionId ?? null,
+        field.label,
+        field.kind ?? null,
+        field.required === true,
+        field.value,
+        field.origin,
+        field.scope ?? null,
+        field.savedAt ?? null,
+      ];
+      if (JSON.stringify((evaluation.fields ?? []).map(fieldSig)) !== JSON.stringify((plan.fields ?? []).map(fieldSig))) {
+        failures.push('The saved answers or form fields changed since the apply plan was prepared; start the ITviec application again.');
+      }
     }
     const accountChanged = (plan.accountEmail ?? null) !== appsSync.accountEmail;
     if (accountChanged) {
