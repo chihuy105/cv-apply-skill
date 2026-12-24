@@ -60,6 +60,7 @@ import { clearRequestedDetailJobs, listRequestedDetailJobs, requestDetailJobs } 
 import { BrowserError, createAgentBrowser, discover, withRunLock } from './lib/discover.mjs';
 import { VN_SOURCE_TERMS, applyFallback, planFallback } from './lib/vn-boards.mjs';
 import { assertAttendedReaderPreflight, readItviecAttended } from './lib/itviec-reader.mjs';
+import { applyItviecAttended, assertAttendedApplyPreflight } from './lib/itviec-apply.mjs';
 import { checkChromeSession, chromeScript, ingestChromeDetails, ingestChromeRun, planChromeDetails, planChromeRun, validateReadEntry } from './lib/chrome.mjs';
 import { addManualJobFromInput } from './lib/manual.mjs';
 import { forgetDescription, showJob } from './lib/descriptions.mjs';
@@ -170,6 +171,7 @@ const USAGE = `Usage: cv-apply <command>
   apply handoff <jobId> [--open] [--reveal] [--allow-same-company] [--allow-firm-limits] [--route <id|source>] [--profile <id>]  (stages a private CV PDF and prepares an Apply Pack for manual submission; optional --open opens the link in your OS browser and --reveal highlights the PDF in Finder/Explorer)
   apply ready  (read-only: every shortlisted job's blockers and open questions, and applications not on CVBuilderKit yet)
   apply browser-start <jobId> [--route chrome|devtools|other] / apply browser-abort <jobId>  (marks an application you submit in another browser, reading fresh list_cvs account on stdin for browser-start; no other application starts until it is recorded or dropped)
+  apply itviec <jobId> --live [--accept-risk]  (attended ITviec application in your own Chrome via a separate interactive terminal, reading fresh list_cvs account on stdin; sends only after you type send)
   apply fill <jobId> [--approve-plan <planSha256>] [--run-id <id>]  (fills the job's Greenhouse, Lever, Ashby or LinkedIn Easy Apply form and stops for review with a private one-time approval; sends nothing; continuing a partial LinkedIn read requires --approve-plan)
   apply review <jobId> [--run-id <id>]  (reads the open form window again; sends nothing)
   apply review show <jobId> [--run-id <id>]  (prints the authorized review content for an active review; never prints sendToken)
@@ -545,8 +547,8 @@ async function run(argv) {
   if (values.until !== undefined && !(command === 'schedule' && sub === 'wait')) {
     throw new UserError('--until applies only to schedule wait.');
   }
-  if (values.live === true && !(command === 'source' && sub === 'read')) {
-    throw new UserError('--live applies only to source read itviec.');
+  if (values.live === true && !(command === 'source' && sub === 'read') && !(command === 'apply' && sub === 'itviec' && rest.length === 1)) {
+    throw new UserError('--live applies only to source read itviec and apply itviec <jobId>.');
   }
   if (values.plain === true && !(command === 'autopilot' && sub === 'preview' && rest.length === 0)) {
     throw new UserError('--plain applies only to autopilot preview.');
@@ -821,6 +823,24 @@ async function run(argv) {
       if (sub === 'browser-abort' && rest.length === 1) {
         print(abortBrowserApply(home, rest[0]));
         return 0;
+      }
+      if (sub === 'itviec' && rest.length === 1) {
+        const allowedApplyItviecOptions = new Set(['live', 'accept-risk', 'unattended']);
+        for (const [key, value] of Object.entries(values)) {
+          if (value !== undefined && !allowedApplyItviecOptions.has(key)) {
+            throw new UserError(`--${key} is not accepted by apply itviec.`);
+          }
+        }
+        assertAttendedApplyPreflight({ live: values.live === true, unattended: values.unattended === true });
+        const accountInput = readAccountStdin('apply itviec');
+        const outcome = await applyItviecAttended(home, rest[0], {
+          live: values.live === true,
+          unattended: values.unattended === true,
+          acceptRisk: values['accept-risk'] === true,
+          account: accountInput,
+        });
+        print(outcome.result);
+        return outcome.exitCode;
       }
       if (sub === 'ready' && rest.length === 0) {
         print(readyApply(home));

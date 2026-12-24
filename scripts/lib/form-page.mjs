@@ -4,7 +4,7 @@ import { foldForMatch } from './text-fold.mjs';
 import { countryName, placeParts, sameRegion } from './countries.mjs';
 import { MAX_LABEL, MAX_OPTION_LABEL, MAX_OPTIONS, ASHBY_HOSTS, LEGACY_EU_GREENHOUSE, formTarget } from './forms.mjs';
 import { questionIdFor, salaryValueFitsField } from './questions.mjs';
-import { BOARD_NAME, GREENHOUSE_PAGE_HOSTS, greenhouseRegionOfUrl } from './sources.mjs';
+import { BOARD_NAME, GREENHOUSE_PAGE_HOSTS, ITVIEC_JOB_SLUG, greenhouseRegionOfUrl } from './sources.mjs';
 import { UserError } from './store.mjs';
 
 export const NUMBER_FILL_REFUSAL = 'cv-apply refused to fill a non-numeric value into a number-only input.';
@@ -32,9 +32,14 @@ export const IGNORED_KEYS = {
 const NUMERIC_ID = /^\d{1,20}$/;
 const FILL_TYPES = new Set(['', 'text', 'email', 'tel', 'url', 'number', 'search']);
 const SKIP_UNPLANNED_TYPES = new Set(['hidden', 'submit', 'button', 'image', 'file', 'reset']);
-const AUTH_PATH = /\/(?:login|signin|sign_in|sign-in|auth|sso)(?:\/|$)/i;
-const APPLIED_TEXT = /you(?:'|’)?ve already applied|you have already applied|already submitted an application/i;
-const CLOSED_TEXT = /no longer accepting applications|job (?:posting )?(?:is )?(?:no longer available|closed)|position has been filled|this job is closed/i;
+const AUTH_PATH = /\/(?:login|signin|sign_in|sign-in|auth|sso|dang-nhap)(?:\/|$)/i;
+const ITVIEC_FORBIDDEN_PATH = /\/(?:users|customer|account|profile|settings|admin|billing|payment|checkout|logout|sign_out|sign-out|dang-xuat|auth|oauth|password|login|signin|sign_in|sign-in|dang-nhap)(?:\/|$)/i;
+const ITVIEC_DISALLOWED_QUERY = /^(?:redirect|return|return_to|next|url|goto|callback|token|code|auth)$/i;
+const ITVIEC_ENCODED_ESCAPE = /%(?:2f|5c|2e|0[0-9a-f]|7f)/i;
+const ITVIEC_WHITESPACE_CTRL = /[\s\u0000-\u001f\u007f-\u009f]/;
+const ITVIEC_ORIGIN = 'https://itviec.com';
+const APPLIED_TEXT = /you(?:'|’)?ve already applied|you have already applied|already submitted an application|bạn đã ứng tuyển/i;
+const CLOSED_TEXT = /no longer accepting applications|job (?:posting )?(?:is )?(?:no longer available|closed)|position has been filled|this job is closed|hết hạn nộp|ngừng nhận hồ sơ/i;
 
 function hostMatches(host, domain) {
   return host === domain || host.endsWith(`.${domain}`);
@@ -61,6 +66,169 @@ export function urlVerdict(rawUrl, hosts, allowedPaths, leftText) {
     return `${leftText} (now on ${hostLabel(rawUrl)}).`;
   }
   return null;
+}
+
+export function parseItviecCanonicalJobUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') return null;
+  const text = rawUrl.trim();
+  if (!text || text.length > 2000 || ITVIEC_WHITESPACE_CTRL.test(text) || ITVIEC_ENCODED_ESCAPE.test(text)) {
+    return null;
+  }
+  let parsed;
+  try {
+    parsed = new URL(text);
+  } catch {
+    return null;
+  }
+  if (
+    parsed.protocol !== 'https:'
+    || parsed.username !== ''
+    || parsed.password !== ''
+    || parsed.port !== ''
+    || parsed.origin !== ITVIEC_ORIGIN
+    || parsed.search !== ''
+    || parsed.hash !== ''
+  ) {
+    return null;
+  }
+  const parts = parsed.pathname.split('/').filter((part) => part !== '');
+  if (
+    parts.length !== 2
+    || parts[0] !== 'it-jobs'
+    || parsed.pathname !== `/it-jobs/${parts[1]}`
+    || !ITVIEC_JOB_SLUG.test(parts[1])
+  ) {
+    return null;
+  }
+  const slug = parts[1];
+  const numericMatch = /-(\d{1,10})$/.exec(slug);
+  if (!numericMatch) return null;
+  return {
+    url: `${ITVIEC_ORIGIN}/it-jobs/${slug}`,
+    slug,
+    numericId: numericMatch[1],
+  };
+}
+
+export function validateItviecSameJobUrl(rawUrl, canonicalUrl, { allowConfirmation = false } = {}) {
+  const canonical = parseItviecCanonicalJobUrl(canonicalUrl);
+  if (!canonical) return null;
+  if (typeof rawUrl !== 'string') return null;
+  const text = rawUrl.trim();
+  if (!text || text.length > 2000 || ITVIEC_WHITESPACE_CTRL.test(text) || ITVIEC_ENCODED_ESCAPE.test(text)) {
+    return null;
+  }
+  let parsed;
+  try {
+    parsed = new URL(text);
+  } catch {
+    return null;
+  }
+  if (
+    parsed.protocol !== 'https:'
+    || parsed.username !== ''
+    || parsed.password !== ''
+    || parsed.port !== ''
+    || parsed.origin !== ITVIEC_ORIGIN
+    || parsed.hash !== ''
+  ) {
+    return null;
+  }
+  const rawPathname = parsed.pathname.toLowerCase();
+  const pathname = rawPathname.replace(/\/+$/, '') || '/';
+  if (ITVIEC_FORBIDDEN_PATH.test(pathname) || AUTH_PATH.test(pathname)) {
+    return null;
+  }
+  for (const [key, val] of parsed.searchParams.entries()) {
+    if (ITVIEC_DISALLOWED_QUERY.test(key) || /https?:/i.test(val) || val.length > 200) {
+      return null;
+    }
+  }
+  const jobBase = `/it-jobs/${canonical.slug}`;
+  const applyAllowed = new Set([
+    jobBase,
+    `${jobBase}/apply`,
+    `${jobBase}/job_applications`,
+    `${jobBase}/job_applications/new`,
+    `${jobBase}/job-applications`,
+    `${jobBase}/job-applications/new`,
+    `/apply/${canonical.slug}`,
+    `/apply/${canonical.numericId}`,
+    `/job_applications/${canonical.slug}`,
+    `/job_applications/${canonical.numericId}`,
+  ]);
+  const confirmAllowed = new Set([
+    ...applyAllowed,
+    `${jobBase}/applied`,
+    `${jobBase}/confirmation`,
+    `${jobBase}/success`,
+    `${jobBase}/apply/confirmation`,
+    `${jobBase}/apply/success`,
+    `${jobBase}/job_applications/confirmation`,
+    `${jobBase}/job_applications/success`,
+    `/job_applications/${canonical.slug}/confirmation`,
+    `/job_applications/${canonical.slug}/success`,
+    `/job_applications/${canonical.numericId}/confirmation`,
+    `/job_applications/${canonical.numericId}/success`,
+  ]);
+  const paramKeys = [...parsed.searchParams.keys()];
+  const safeQueryOnJobApply = (allowedSet) => {
+    if (allowedSet.has(pathname)) {
+      if (paramKeys.length === 0) return true;
+      if (!allowConfirmation) return false;
+      return paramKeys.every((k) => k === 'applied' || k === 'submitted' || k === 'status');
+    }
+    if (pathname === '/job_applications/new' || pathname === '/job-applications/new' || (allowConfirmation && (pathname === '/job_applications' || pathname === '/job-applications'))) {
+      const jobIdParam = parsed.searchParams.get('job_id');
+      const slugParam = parsed.searchParams.get('job_slug') ?? parsed.searchParams.get('slug');
+      const matchesJob = jobIdParam === canonical.numericId || slugParam === canonical.slug;
+      if (!matchesJob) return false;
+      return paramKeys.every((k) => k === 'job_id' || k === 'job_slug' || k === 'slug' || (allowConfirmation && (k === 'applied' || k === 'submitted' || k === 'status')));
+    }
+    return false;
+  };
+  if (!safeQueryOnJobApply(allowConfirmation ? confirmAllowed : applyAllowed)) {
+    return null;
+  }
+  return `${parsed.origin}${pathname}${parsed.search}`;
+}
+
+export function itviecFormPage({ canonicalUrl, applyUrl = null } = {}) {
+  const canonical = parseItviecCanonicalJobUrl(canonicalUrl);
+  if (!canonical) {
+    throw new UserError('ITviec form page requires a canonical https://itviec.com/it-jobs/<slug>-<number> URL.');
+  }
+  let normalizedApplyUrl = null;
+  if (applyUrl !== null && applyUrl !== undefined) {
+    normalizedApplyUrl = validateItviecSameJobUrl(applyUrl, canonical.url, { allowConfirmation: false });
+    if (!normalizedApplyUrl) {
+      throw new UserError('ITviec apply link did not match a safe same-job ITviec application URL.');
+    }
+  }
+  const allowedFormUrls = new Set([canonical.url, ...(normalizedApplyUrl ? [normalizedApplyUrl] : [])]);
+  return {
+    source: 'itviec',
+    url: canonical.url,
+    applyUrl: normalizedApplyUrl,
+    slug: canonical.slug,
+    numericId: canonical.numericId,
+    formPath: `/it-jobs/${canonical.slug}`,
+    confirmationPath: `/it-jobs/${canonical.slug}`,
+    check(rawUrl) {
+      const checked = validateItviecSameJobUrl(rawUrl, canonical.url, { allowConfirmation: false });
+      if (!checked || !allowedFormUrls.has(checked)) {
+        return `The tab left the selected ITviec job page (${hostLabel(rawUrl)}).`;
+      }
+      return null;
+    },
+    checkSubmitted(rawUrl) {
+      const checked = validateItviecSameJobUrl(rawUrl, canonical.url, { allowConfirmation: true });
+      if (!checked) {
+        return `After the submit the tab left the selected ITviec job's pages (${hostLabel(rawUrl)}).`;
+      }
+      return null;
+    },
+  };
 }
 
 export function formPage(job) {
@@ -401,11 +569,13 @@ export function pageStop(snapshot, page) {
   return null;
 }
 
-export const CODE_TEXT = /\bsecurity code\b|\bverification code\b|\bone[\s-]?time (?:code|password|passcode)\b|\bcode (?:has been |was )?sent to\b|\benter the (?:\d+[\s-]character )?code\b/i;
+export const CODE_TEXT = /\bsecurity code\b|\bverification code\b|\bone[\s-]?time (?:code|password|passcode)\b|\bcode (?:has been |was )?sent to\b|\benter the (?:\d+[\s-]character )?code\b|mã xác (?:minh|thực)|mã otp/i;
 export const CONFIRMED_TEXT = {
   greenhouse: /\bthank you for applying\b|\bapplication (?:has been |was )?(?:received|submitted)\b/i,
   lever: /\bapplication submitted\b/i,
 };
+export const ITVIEC_CONFIRMED_TEXT = /\b(?:thank you for applying|thanks for applying|your application (?:has been |was )?(?:submitted|sent|received)|application (?:has been |was )?(?:submitted|sent|received)(?: successfully)?|successfully applied|we(?:'ve| have) received your (?:cv|application)|(?:your )?cv (?:has been |was )?sent(?: successfully)?)\b|cảm ơn bạn đã ứng tuyển|ứng tuyển thành công|đã gửi (?:hồ sơ|cv|đơn ứng tuyển)(?: của bạn)? thành công|gửi (?:cv|hồ sơ)(?: của bạn)? thành công|hồ sơ(?: ứng tuyển)?(?: của bạn)? đã được gửi|chúng tôi đã nhận được (?:hồ sơ|cv|đơn ứng tuyển)(?: của bạn)?/iu;
+export const ITVIEC_DISALLOWED_CONFIRM_TEXT = /\b(?:already applied|you(?:'ve| have) already applied|already submitted|uploaded successfully|file uploaded|cv uploaded|saved successfully|profile updated)\b|đã ứng tuyển trước đó|(?<!cảm ơn\s)bạn đã ứng tuyển|tải (?:lên|cv) thành công|lưu thành công/iu;
 
 export function submitOutcome(snapshot, page) {
   const left = page.checkSubmitted(snapshot.url);
@@ -417,6 +587,50 @@ export function submitOutcome(snapshot, page) {
     pathname = new URL(snapshot.url).pathname.toLowerCase().replace(/\/+$/, '');
   } catch {
     pathname = '';
+  }
+  if (page.source === 'itviec') {
+    if (visibleChallenge(snapshot, { anchor: true }) || snapshot.challenge === true) {
+      return {
+        kind: 'check',
+        reason: 'After the submit ITviec shows a human check; the user must handle it in Chrome. cv-apply never tries to get past it.',
+        text: '',
+      };
+    }
+    if (snapshot.signIn === true || AUTH_PATH.test(pathname)) {
+      return {
+        kind: 'sign-in',
+        reason: 'ITviec showed a sign-in page; cv-apply never signs in.',
+        text: '',
+      };
+    }
+    const codeField = snapshot.codeInputs > 0 || snapshot.sensitiveInputs > 0;
+    const codeText = [...snapshot.headings, ...snapshot.alerts, ...snapshot.dialogs].some((text) => CODE_TEXT.test(text));
+    if (codeField || codeText) {
+      return {
+        kind: 'code',
+        reason: 'After the submit ITviec asks for a verification code; the user must enter it themselves. cv-apply never types it.',
+        text: '',
+      };
+    }
+    if (snapshot.confirmation?.failure === true || snapshot.alerts.length > 0) {
+      const errText = snapshot.confirmation?.failureText || snapshot.alerts.join(' | ');
+      return { kind: 'error', reason: 'ITviec shows an error message after the submit.', text: cleanText(errText).slice(0, 300) };
+    }
+    if (snapshot.confirmation?.formShown === true || snapshot.form?.found === true || snapshot.submit?.visible === true) {
+      return { kind: 'waiting', reason: 'The application form is still visible; ITviec has not confirmed submission yet.', text: '' };
+    }
+    const marker = cleanText(snapshot.confirmation?.text ?? '');
+    if (
+      snapshot.confirmation?.success === true
+      && snapshot.confirmation?.inDescription !== true
+      && snapshot.confirmation?.preExisting !== true
+      && marker !== ''
+      && !ITVIEC_DISALLOWED_CONFIRM_TEXT.test(marker)
+      && ITVIEC_CONFIRMED_TEXT.test(marker)
+    ) {
+      return { kind: 'confirmed', reason: 'ITviec shows its application confirmation.', text: marker.slice(0, 300) };
+    }
+    return { kind: 'waiting', reason: 'ITviec has not confirmed the application yet.', text: '' };
   }
   if (pathname === page.confirmationPath) {
     const { confirmation } = snapshot;

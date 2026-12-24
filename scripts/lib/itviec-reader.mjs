@@ -39,18 +39,18 @@ export const ITVIEC_READER_NOTICE = 'When you ask to read ITviec live, cv-apply 
 
 const PASTE_FALLBACK_HINT = 'You can paste the ITviec job link and description by hand with job add instead.';
 const UNSUPPORTED_HOST_MESSAGE = `Attended ITviec reading runs only when you ask in a live Claude Code chat with the Claude in Chrome extension. ${PASTE_FALLBACK_HINT}`;
-const EXTENSION_UNAVAILABLE_MESSAGE = `Claude in Chrome is not connected, so cv-apply could not read ITviec in your Chrome. Connect the Claude in Chrome extension in Claude Code (/chrome) and try again, or paste the ITviec job link and description with job add.`;
-const TAB_CREATION_FAILED_MESSAGE = `cv-apply could not create a new Chrome tab for ITviec. Try again. ${PASTE_FALLBACK_HINT}`;
-const UNKNOWN_TAB_FORMAT_MESSAGE = `Could not confirm the new Chrome tab ID from Claude in Chrome. ${PASTE_FALLBACK_HINT}`;
+export const EXTENSION_UNAVAILABLE_MESSAGE = `Claude in Chrome is not connected, so cv-apply could not read ITviec in your Chrome. Connect the Claude in Chrome extension in Claude Code (/chrome) and try again, or paste the ITviec job link and description with job add.`;
+export const TAB_CREATION_FAILED_MESSAGE = `cv-apply could not create a new Chrome tab for ITviec. Try again. ${PASTE_FALLBACK_HINT}`;
+export const UNKNOWN_TAB_FORMAT_MESSAGE = `Could not confirm the new Chrome tab ID from Claude in Chrome. ${PASTE_FALLBACK_HINT}`;
 
-const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f]/;
-const WHITESPACE_OR_CONTROL_RE = /[\s\u0000-\u001f\u007f-\u009f]/;
+export const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f]/;
+export const WHITESPACE_OR_CONTROL_RE = /[\s\u0000-\u001f\u007f-\u009f]/;
 const EMBEDDED_URL_RE = /(?:https?|ftp):\/\//i;
 const ISO_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/;
-const SIGN_IN_TEXT_RE = /^\s*(?:sign in|log in|đăng nhập)\b/i;
-const SIGN_IN_URL_RE = /\/(?:users\/|customer\/|account\/)?(?:sign[_-]?in|log[_-]?in|dang-nhap)(?:\/|$)/i;
+export const SIGN_IN_TEXT_RE = /^\s*(?:sign in|log in|đăng nhập)\b/i;
+export const SIGN_IN_URL_RE = /\/(?:users\/|customer\/|account\/)?(?:sign[_-]?in|log[_-]?in|dang-nhap)(?:\/|$)/i;
 const WALL_STATUSES = new Set(['check', 'sign-in', 'blocked', 'offsite', 'prompt-injection']);
-const STARTUP_FAILURE_MESSAGES = new Map([
+export const STARTUP_FAILURE_MESSAGES = new Map([
   ['extension-unavailable', EXTENSION_UNAVAILABLE_MESSAGE],
   ['tab-creation-failed', TAB_CREATION_FAILED_MESSAGE],
 ]);
@@ -147,7 +147,7 @@ const SAFE_CHILD_ENV_KEYS = [
   'PROGRAMFILES',
 ];
 
-function isPlainObject(value) {
+export function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
@@ -161,7 +161,7 @@ function isTruthyEnv(value) {
   return trimmed !== '' && trimmed !== '0' && trimmed !== 'false' && trimmed !== 'no';
 }
 
-function isValidIsoTimestamp(value) {
+export function isValidIsoTimestamp(value) {
   return typeof value === 'string' && ISO_UTC_RE.test(value) && !Number.isNaN(Date.parse(value));
 }
 
@@ -421,7 +421,7 @@ function hasControllingTty(tty) {
   return trimmed !== '' && !/^(?:\?+|-|none)$/i.test(trimmed);
 }
 
-function checkForbiddenEnvironment(env) {
+export function checkForbiddenEnvironment(env) {
   const sourceEnv = env && typeof env === 'object' ? env : {};
   for (const key of CI_ENV_KEYS) {
     if (isTruthyEnv(sourceEnv[key])) {
@@ -534,7 +534,7 @@ export function buildItviecReaderPrompt(request) {
   ].join('\n');
 }
 
-function shellQuote(value) {
+export function shellQuote(value) {
   return `'${String(value).replace(/'/g, `'\\''`)}'`;
 }
 
@@ -559,7 +559,7 @@ export function buildClaudeReaderInvocation({ request, settingsPath }) {
   return { args, prompt: buildItviecReaderPrompt(request) };
 }
 
-function hookDecision(decision, reason) {
+export function hookDecision(decision, reason) {
   return {
     hookSpecificOutput: {
       hookEventName: 'PreToolUse',
@@ -575,7 +575,7 @@ function sleepSyncMs(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay);
 }
 
-function withHookLock(lockDir, fn, sleepSync = sleepSyncMs) {
+export function withHookLock(lockDir, fn, sleepSync = sleepSyncMs) {
   if (!lockDir) return fn();
   const start = Date.now();
   for (;;) {
@@ -634,7 +634,7 @@ function collectResponseTexts(value, depth = 0, out = []) {
   return out;
 }
 
-function isToolResponseError(resp, depth = 0) {
+export function isToolResponseError(resp, depth = 0) {
   if (resp === null || resp === undefined || depth > 6) return false;
   if (typeof resp === 'string') {
     const trimmed = resp.trim();
@@ -662,7 +662,7 @@ function isToolResponseError(resp, depth = 0) {
   return false;
 }
 
-function classifySetupFailureFromPayload(resp, { treatAsError = false } = {}) {
+export function classifySetupFailureFromPayload(resp, { treatAsError = false } = {}) {
   const combined = collectResponseTexts(resp).join('\n');
   const isDisconnect = EXPLICIT_EXTENSION_DISCONNECT_RE.test(combined);
   const isTabFailure = TAB_CREATION_FAILURE_RE.test(combined);
@@ -675,7 +675,7 @@ function classifySetupFailureFromPayload(resp, { treatAsError = false } = {}) {
   return 'tab-creation-failed';
 }
 
-function extractCreatedTabId(resp) {
+export function extractCreatedTabId(resp) {
   if (resp === null || resp === undefined || isToolResponseError(resp)) return null;
   const parsePositiveInt = (val) => (typeof val === 'number' && Number.isSafeInteger(val) && val > 0 ? val : null);
   const parseText = (text) => {
@@ -962,7 +962,7 @@ export function runNavHook({
   }
 }
 
-function buildScrubbedChildEnv(sourceEnv, policyPath) {
+export function buildScrubbedChildEnv(sourceEnv, policyPath) {
   const childEnv = {};
   const env = sourceEnv && typeof sourceEnv === 'object' ? sourceEnv : {};
   for (const key of SAFE_CHILD_ENV_KEYS) {
@@ -1056,7 +1056,7 @@ export async function runClaudeProcess({
   });
 }
 
-function readHookStateSnapshot(stateFile) {
+export function readHookStateSnapshot(stateFile) {
   if (!stateFile || !existsSync(stateFile)) return { status: 'missing', state: null };
   let parsed;
   try {
@@ -1293,7 +1293,7 @@ export function createClaudeItviecReader({
   };
 }
 
-function detectWallPayload({ url = '', title = '', text = '' }) {
+export function detectWallPayload({ url = '', title = '', text = '' }) {
   if (typeof url === 'string' && SIGN_IN_URL_RE.test(url)) return 'sign-in';
   if (typeof title === 'string' && SIGN_IN_TEXT_RE.test(title.trim())) return 'sign-in';
   if (looksLikeCheck({ title, html: text })) return 'check';
@@ -1639,7 +1639,7 @@ export async function readItviecAttended(home, {
   };
 }
 
-function readBoundedHookStdin(maxBytes) {
+export function readBoundedHookStdin(maxBytes) {
   const chunks = [];
   let total = 0;
   const buf = Buffer.allocUnsafe(8192);
