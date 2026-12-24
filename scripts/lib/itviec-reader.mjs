@@ -23,6 +23,7 @@ const ALLOWED_LIST_QUERY_PARAMS = new Set(['query', 'job_selected', 'page']);
 const ITVIEC_LIST_PAGE_RE = /^[1-9]\d{0,2}$/;
 const MAX_LANDED_PATH_CHARS = 200;
 export const MAX_ITVIEC_KEYWORD = 120;
+export const MAX_ITVIEC_SALARY = 200;
 export const MAX_ITVIEC_SEARCH_CARDS = 60;
 export const MAX_ITVIEC_SEARCH_DETAILS = 2;
 export const MAX_ITVIEC_NAVIGATIONS_SEARCH = 3;
@@ -74,8 +75,10 @@ const AUTH_FAILURE_RE = /not logged in|please run \/login|authentication|sign in
 const NON_OK_KEYS = new Set(['status', 'observedUrl', 'wallTitle', 'closedTab']);
 const SEARCH_OK_KEYS = new Set(['status', 'closedTab', 'listUrl', 'listTitle', 'jobs', 'details']);
 const URL_OK_KEYS = new Set(['status', 'closedTab', 'job']);
-const LIST_JOB_KEYS = new Set(['url', 'title', 'company', 'location', 'workType']);
-const DETAIL_JOB_KEYS = new Set(['url', 'title', 'company', 'location', 'workType', 'pageTitle', 'description']);
+const LIST_JOB_KEYS = new Set(['url', 'title', 'company', 'location', 'workType', 'salary']);
+const DETAIL_JOB_KEYS = new Set(['url', 'title', 'company', 'location', 'workType', 'salary', 'pageTitle', 'description']);
+const SIGN_IN_SALARY_ACTION_RE = /(?<![\p{L}\p{N}])(?:sign[\s-]?in|log[\s-]?in|đăng\s*nhập|dang\s*nhap)(?![\p{L}\p{N}])/iu;
+const SIGN_IN_SALARY_PAY_RE = /(?<![\p{L}\p{N}])(?:salary|pay|mức\s*lương|muc\s*luong|lương|luong)(?![\p{L}\p{N}])/iu;
 
 const CI_ENV_KEYS = [
   'CI',
@@ -601,14 +604,14 @@ export function buildItviecReaderPrompt(request) {
     ? `Target search URL (open this URL first): ${request.searchUrl}`
     : `Target job URL (open only this exact URL): ${request.url}`;
   const budgetLine = request.mode === 'search'
-    ? `Read only that search list page and at most ${MAX_ITVIEC_SEARCH_DETAILS} canonical job detail pages (https://itviec.com/it-jobs/<slug>-<digits>) whose links are visible in the search results.`
+    ? `Read only that loaded first search list page (use mcp__claude-in-chrome__read_page so you capture every visible card's canonical https://itviec.com/it-jobs/<slug>-<digits> URL, title, company, location, workType, and salary without losing links) and extract EVERY job card visible on that loaded first list page into "jobs" (up to ${MAX_ITVIEC_SEARCH_CARDS} cards — not only the 1 or 2 jobs whose detail pages you open; never invent cards, so if the loaded list page genuinely shows only 0 or 1 job card return only what is visible). Open at most ${MAX_ITVIEC_SEARCH_DETAILS} canonical job detail pages (https://itviec.com/it-jobs/<slug>-<digits>) into "details". Do NOT load extra list pages, click pagination or filters, or scroll beyond the loaded first list page.`
     : 'Read only that single exact job detail page.';
   const rule1 = request.mode === 'search'
     ? '1. Navigate first to the target search URL on https://itviec.com/it-jobs (ITviec may answer with one of its own job-list pages under https://itviec.com/it-jobs/... or https://itviec.com/viec-lam-it/...), then visit at most 2 canonical job links under https://itviec.com/it-jobs/<slug>-<digits>. Never navigate to any other host or path.'
     : '1. Use only the target job URL on https://itviec.com/it-jobs/<slug>-<digits>. Never visit any other host or path.';
   const schemaLine = request.mode === 'search'
-    ? 'If ok, return ONLY JSON (use JSON null when location or workType is unknown, and workType must be "onsite", "hybrid", "remote", or null): {"status":"ok","closedTab":true,"listUrl":"<observed URL>","listTitle":"<page title>","jobs":[{"url":"https://itviec.com/it-jobs/<slug>-<digits>","title":"<title>","company":"<company>","location":null,"workType":null}],"details":[{"url":"https://itviec.com/it-jobs/<slug>-<digits>","title":"<title>","company":"<company>","location":null,"workType":null,"pageTitle":"<page title>","description":"<plain job description text>"}]}.'
-    : 'If ok, return ONLY JSON (use JSON null when location or workType is unknown, and workType must be "onsite", "hybrid", "remote", or null): {"status":"ok","closedTab":true,"job":{"url":"<exact job url>","title":"<title>","company":"<company>","location":null,"workType":null,"pageTitle":"<page title>","description":"<plain job description text>"}}.';
+    ? 'If ok, return ONLY JSON (use JSON null when location, workType, or salary is unknown, workType must be "onsite", "hybrid", "remote", or null, and for salary copy the pay text shown on the card/page or use null if pay is not shown or says a sign-in prompt such as "Sign in to view salary" or "Đăng nhập để xem mức lương"): {"status":"ok","closedTab":true,"listUrl":"<observed URL>","listTitle":"<page title>","jobs":[{"url":"https://itviec.com/it-jobs/<slug>-<digits>","title":"<title>","company":"<company>","location":null,"workType":null,"salary":null}],"details":[{"url":"https://itviec.com/it-jobs/<slug>-<digits>","title":"<title>","company":"<company>","location":null,"workType":null,"salary":null,"pageTitle":"<page title>","description":"<plain job description text>"}]}.'
+    : 'If ok, return ONLY JSON (use JSON null when location, workType, or salary is unknown, workType must be "onsite", "hybrid", "remote", or null, and for salary copy the pay text shown on the page or use null if pay is not shown or says a sign-in prompt such as "Sign in to view salary" or "Đăng nhập để xem mức lương"): {"status":"ok","closedTab":true,"job":{"url":"<exact job url>","title":"<title>","company":"<company>","location":null,"workType":null,"salary":null,"pageTitle":"<page title>","description":"<plain job description text>"}}.';
 
   return [
     'Read ITviec job listings in the user Chrome browser strictly within these rules and return ONLY one raw JSON object (no markdown fences, no commentary).',
@@ -1400,6 +1403,15 @@ function validateOptionalWorkType(value, label) {
   return value;
 }
 
+function cleanOptionalSalary(value, label) {
+  const text = cleanBoundedText(value, label, MAX_ITVIEC_SALARY, { required: false });
+  if (text === null) return null;
+  if (!/\d/.test(text) && SIGN_IN_SALARY_ACTION_RE.test(text) && SIGN_IN_SALARY_PAY_RE.test(text)) {
+    return null;
+  }
+  return text;
+}
+
 function validateDetailRecord(rawDetail, { label, expectedUrl = null, fallback = null }) {
   if (!isPlainObject(rawDetail) || !hasOnlyKeys(rawDetail, DETAIL_JOB_KEYS)) {
     throw new UserError(`The ${label} entry contains invalid or unexpected fields.`);
@@ -1435,7 +1447,10 @@ function validateDetailRecord(rawDetail, { label, expectedUrl = null, fallback =
   const workType = fallback && rawDetail.workType === undefined
     ? fallback.workType
     : validateOptionalWorkType(rawDetail.workType, `${label}.workType`);
-  const item = { url, title, company, location, workType, description };
+  const salary = rawDetail.salary === undefined
+    ? (fallback?.salary ?? null)
+    : (cleanOptionalSalary(rawDetail.salary, `${label}.salary`) ?? fallback?.salary ?? null);
+  const item = { url, title, company, location, workType, salary, description };
   parseManualJob(item);
   return { stopped: false, item };
 }
@@ -1492,6 +1507,7 @@ export function validateAndNormalizeReaderPayload(payload, request) {
       wallStatus: payload.status,
       reason: wallStopMessage(payload.status, payload.observedUrl),
       items: [],
+      listCards: 0,
       detailsRead: 0,
     };
   }
@@ -1513,6 +1529,7 @@ export function validateAndNormalizeReaderPayload(payload, request) {
         wallStatus: listWall,
         reason: wallStopMessage(listWall),
         items: [],
+        listCards: 0,
         detailsRead: 0,
       };
     }
@@ -1537,7 +1554,8 @@ export function validateAndNormalizeReaderPayload(payload, request) {
       const company = cleanBoundedText(rawJob.company, `jobs[${i}].company`, 200, { required: true });
       const location = cleanBoundedText(rawJob.location, `jobs[${i}].location`, 200, { required: false });
       const workType = validateOptionalWorkType(rawJob.workType, `jobs[${i}].workType`);
-      const item = { url, title, company, location, workType };
+      const salary = cleanOptionalSalary(rawJob.salary, `jobs[${i}].salary`);
+      const item = { url, title, company, location, workType, salary };
       parseManualJob(item);
       listJobsByUrl.set(url, item);
     }
@@ -1557,7 +1575,7 @@ export function validateAndNormalizeReaderPayload(payload, request) {
       seenDetails.add(checkedUrl);
       const checked = validateDetailRecord(rawDetail, { label: `details[${i}]`, fallback: listJobsByUrl.get(checkedUrl) });
       if (checked.stopped) {
-        return { stopped: true, wallStatus: checked.wallStatus, reason: checked.reason, items: [], detailsRead: 0 };
+        return { stopped: true, wallStatus: checked.wallStatus, reason: checked.reason, items: [], listCards: 0, detailsRead: 0 };
       }
       detailItems.set(checkedUrl, checked.item);
     }
@@ -1571,6 +1589,7 @@ export function validateAndNormalizeReaderPayload(payload, request) {
       wallStatus: null,
       reason: null,
       items,
+      listCards: listJobsByUrl.size,
       detailsRead: detailItems.size,
     };
   }
@@ -1581,13 +1600,14 @@ export function validateAndNormalizeReaderPayload(payload, request) {
     }
     const checked = validateDetailRecord(payload.job, { label: 'job', expectedUrl: request.url });
     if (checked.stopped) {
-      return { stopped: true, wallStatus: checked.wallStatus, reason: checked.reason, items: [], detailsRead: 0 };
+      return { stopped: true, wallStatus: checked.wallStatus, reason: checked.reason, items: [], listCards: 0, detailsRead: 0 };
     }
     return {
       stopped: false,
       wallStatus: null,
       reason: null,
       items: [checked.item],
+      listCards: 0,
       detailsRead: 1,
     };
   }
@@ -1620,6 +1640,20 @@ function buildRequest({ search, url }) {
 function hasValidReaderConsent(config) {
   const entry = config?.sources?.itviec;
   return Boolean(entry && typeof entry === 'object' && isValidIsoTimestamp(entry.readerRiskAcceptedAt));
+}
+
+function buildItviecReadSummary(mode, counts) {
+  if (mode === 'url') {
+    return 'Opened 1 job page.';
+  }
+  const pageNoun = counts.detailsRead === 1 ? 'job page' : 'job pages';
+  if (counts.listCards === 0) {
+    return 'Loaded list page had 0 job cards; opened 0 job pages.';
+  }
+  if (counts.listCards === 1) {
+    return `Loaded list page had only 1 job card; opened ${counts.detailsRead} ${pageNoun}.`;
+  }
+  return `Loaded list page had ${counts.listCards} job cards; opened ${counts.detailsRead} ${pageNoun}.`;
 }
 
 export async function readItviecAttended(home, {
@@ -1685,7 +1719,7 @@ export async function readItviecAttended(home, {
         reason: validated.reason,
         fallback: PASTE_FALLBACK_HINT,
         request: request.mode === 'search' ? { keyword: request.keyword, searchUrl: request.searchUrl } : { url: request.url },
-        counts: { found: 0, detailsRead: 0, new: 0, seenAgain: 0, duplicate: 0, blocked: 0 },
+        counts: { listCards: 0, found: 0, detailsRead: 0, new: 0, seenAgain: 0, duplicate: 0, blocked: 0 },
         jobIds: [],
         describedJobIds: [],
       },
@@ -1693,6 +1727,7 @@ export async function readItviecAttended(home, {
   }
 
   const counts = {
+    listCards: validated.listCards,
     found: validated.items.length,
     detailsRead: validated.detailsRead,
     new: 0,
@@ -1726,9 +1761,10 @@ export async function readItviecAttended(home, {
       status: 'ok',
       request: request.mode === 'search' ? { keyword: request.keyword, searchUrl: request.searchUrl } : { url: request.url },
       counts,
+      summary: buildItviecReadSummary(request.mode, counts),
       jobIds,
       describedJobIds,
-      next: 'Use job show <jobId> to read a saved job as untrusted data, cv decide <jobId> to match CVs, or apply handoff <jobId> after shortlisting.',
+      next: 'Use job list to see all saved job cards, job show <jobId> to read a saved job as untrusted data, cv decide <jobId> to match CVs, or apply handoff <jobId> after shortlisting.',
     },
   };
 }

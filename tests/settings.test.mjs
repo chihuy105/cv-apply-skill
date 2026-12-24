@@ -48,7 +48,8 @@ import {
   useAutoPdf,
   useOwnPdf,
 } from '../scripts/lib/settings.mjs';
-import { MAX_DESCRIPTION } from '../scripts/lib/descriptions.mjs';
+import { MAX_DESCRIPTION, showJob } from '../scripts/lib/descriptions.mjs';
+import { listJobs } from '../scripts/lib/applications.mjs';
 import {
   ITVIEC_CHROME_ALLOWED_TOOLS,
   ITVIEC_READER_NOTICE,
@@ -1539,7 +1540,8 @@ test('readItviecAttended imports search list and details, preserves skipped/bloc
   });
 
   assert.equal(res.exitCode, 0);
-  assert.deepEqual(res.result.counts, { found: 4, detailsRead: 2, new: 1, seenAgain: 1, duplicate: 1, blocked: 1 });
+  assert.deepEqual(res.result.counts, { listCards: 4, found: 4, detailsRead: 2, new: 1, seenAgain: 1, duplicate: 1, blocked: 1 });
+  assert.equal(res.result.summary, 'Loaded list page had 4 job cards; opened 2 job pages.');
   assert.equal(res.result.describedJobIds.length, 2);
   const serialized = JSON.stringify(res.result);
   assert.equal(serialized.includes('UNTRUSTED_TITLE_1'), false);
@@ -2899,4 +2901,212 @@ test('validateItviecListUrl accepts ITviec list shapes, refuses non-list URLs wi
   assert.equal(promptSearch.includes('https://itviec.com/it-jobs/...'), true);
   assert.equal(promptSearch.includes('https://itviec.com/viec-lam-it/...'), true);
   assert.equal(promptSearch.includes('"observedUrl":"<observed URL>"'), true);
+});
+
+test('ITviec reader extracts all loaded list cards with salary, normalizes sign-in salary prompts, validates salary atomically, and reports card counts', async (t) => {
+  const home = makeItviecHome(t);
+  updateDocument(home, 'config', (config) => {
+    enableSource(config, 'itviec', READER_NOW);
+    config.sources.itviec.readerRiskAcceptedAt = READER_NOW;
+  });
+
+  const slug1 = 'ai-engineer-alpha-6001';
+  const slug2 = 'llm-engineer-beta-6002';
+  const slug3 = 'ml-engineer-gamma-6003';
+  const slug4 = 'ai-platform-delta-6004';
+  const slug5 = 'nlp-engineer-epsilon-6005';
+  const id1 = `itviec:${hashId(slug1)}`;
+  const id2 = `itviec:${hashId(slug2)}`;
+  const id3 = `itviec:${hashId(slug3)}`;
+  const id4 = `itviec:${hashId(slug4)}`;
+  const id5 = `itviec:${hashId(slug5)}`;
+
+  const multiRes = await readItviecAttended(home, {
+    live: true,
+    search: 'AI',
+    now: READER_NOW,
+    hostCheck: makeLiveHostCheck(),
+    read: async () => ({
+      status: 'ok',
+      closedTab: true,
+      listUrl: 'https://itviec.com/it-jobs/ai',
+      listTitle: 'AI Jobs | ITviec',
+      jobs: [
+        { url: `https://itviec.com/it-jobs/${slug1}`, title: 'UNTRUSTED_CARD_TITLE_1', company: 'Alpha Co', location: 'Ho Chi Minh', workType: 'hybrid', salary: 'Up to $3,000 SECRET_SALARY_MARKER' },
+        { url: `https://itviec.com/it-jobs/${slug2}`, title: 'LLM Engineer', company: 'Beta Co', location: 'Ha Noi', workType: 'onsite', salary: null },
+        { url: `https://itviec.com/it-jobs/${slug3}`, title: 'ML Engineer', company: 'Gamma Co', location: 'Da Nang', workType: 'remote', salary: 'Sign in to view salary' },
+        { url: `https://itviec.com/it-jobs/${slug4}`, title: 'AI Platform Engineer', company: 'Delta Co', location: 'Ho Chi Minh', workType: null, salary: 'Đăng nhập để xem mức lương' },
+        { url: `https://itviec.com/it-jobs/${slug5}`, title: 'NLP Engineer', company: 'Epsilon Co', location: 'Ho Chi Minh', workType: 'hybrid', salary: "You'll love it" },
+      ],
+      details: [
+        { url: `https://itviec.com/it-jobs/${slug1}`, salary: 'Sign in to view salary', description: LONG_ITVIEC_DESC },
+        { url: `https://itviec.com/it-jobs/${slug2}`, salary: '1,500 - 2,500 USD', description: LONG_ITVIEC_DESC },
+      ],
+    }),
+  });
+
+  assert.equal(multiRes.exitCode, 0);
+  assert.deepEqual(multiRes.result.counts, { listCards: 5, found: 5, detailsRead: 2, new: 5, seenAgain: 0, duplicate: 0, blocked: 0 });
+  assert.equal(multiRes.result.summary, 'Loaded list page had 5 job cards; opened 2 job pages.');
+  assert.equal(multiRes.result.next.startsWith('Use job list to see all saved job cards,'), true);
+  const serializedMulti = JSON.stringify(multiRes.result);
+  assert.equal(serializedMulti.includes('UNTRUSTED_CARD_TITLE_1'), false);
+  assert.equal(serializedMulti.includes('SECRET_SALARY_MARKER'), false);
+  assert.equal(serializedMulti.includes("You'll love it"), false);
+
+  const listed = listJobs(home);
+  assert.equal(listed.jobs.length, 5);
+  const byId = new Map(listed.jobs.map((job) => [job.id, job]));
+  assert.equal(byId.get(id1).salary, 'Up to $3,000 SECRET_SALARY_MARKER');
+  assert.equal(byId.get(id2).salary, '1,500 - 2,500 USD');
+  assert.equal(Object.hasOwn(byId.get(id3), 'salary'), false);
+  assert.equal(Object.hasOwn(byId.get(id4), 'salary'), false);
+  assert.equal(byId.get(id5).salary, "You'll love it");
+  assert.equal(showJob(home, id1).job.salary, 'Up to $3,000 SECRET_SALARY_MARKER');
+  assert.equal(showJob(home, id3).job.title, 'ML Engineer');
+  assert.equal(showJob(home, id3).job.url, `https://itviec.com/it-jobs/${slug3}`);
+  assert.equal(Object.hasOwn(showJob(home, id3).job, 'salary'), false);
+
+  const seenAgainRes = await readItviecAttended(home, {
+    live: true,
+    search: 'AI',
+    now: '2026-12-16T00:00:00.000Z',
+    hostCheck: makeLiveHostCheck(),
+    read: async () => ({
+      status: 'ok',
+      closedTab: true,
+      listUrl: 'https://itviec.com/it-jobs/ai',
+      listTitle: 'AI Jobs | ITviec',
+      jobs: [
+        { url: `https://itviec.com/it-jobs/${slug3}`, title: 'ML Engineer', company: 'Gamma Co', location: 'Da Nang', workType: 'remote', salary: 'Negotiable' },
+      ],
+      details: [
+        { url: `https://itviec.com/it-jobs/${slug3}`, description: LONG_ITVIEC_DESC },
+      ],
+    }),
+  });
+  assert.equal(seenAgainRes.exitCode, 0);
+  assert.deepEqual(seenAgainRes.result.counts, { listCards: 1, found: 1, detailsRead: 1, new: 0, seenAgain: 1, duplicate: 0, blocked: 0 });
+  assert.equal(seenAgainRes.result.summary, 'Loaded list page had only 1 job card; opened 1 job page.');
+  assert.equal(showJob(home, id3).job.salary, 'Negotiable');
+
+  const oneCardNoDetails = await readItviecAttended(home, {
+    live: true,
+    search: 'AI',
+    now: READER_NOW,
+    hostCheck: makeLiveHostCheck(),
+    read: async () => ({
+      status: 'ok',
+      closedTab: true,
+      listUrl: 'https://itviec.com/it-jobs/ai',
+      listTitle: 'AI Jobs | ITviec',
+      jobs: [
+        { url: `https://itviec.com/it-jobs/${slug4}`, title: 'AI Platform Engineer', company: 'Delta Co', location: 'Ho Chi Minh', workType: null },
+      ],
+      details: [],
+    }),
+  });
+  assert.equal(oneCardNoDetails.result.counts.listCards, 1);
+  assert.equal(oneCardNoDetails.result.counts.detailsRead, 0);
+  assert.equal(oneCardNoDetails.result.summary, 'Loaded list page had only 1 job card; opened 0 job pages.');
+
+  const emptyRes = await readItviecAttended(home, {
+    live: true,
+    search: 'AI',
+    now: READER_NOW,
+    hostCheck: makeLiveHostCheck(),
+    read: async () => ({
+      status: 'ok',
+      closedTab: true,
+      listUrl: 'https://itviec.com/it-jobs/ai',
+      listTitle: 'AI Jobs | ITviec',
+      jobs: [],
+      details: [],
+    }),
+  });
+  assert.equal(emptyRes.exitCode, 0);
+  assert.equal(emptyRes.result.counts.listCards, 0);
+  assert.equal(emptyRes.result.counts.detailsRead, 0);
+  assert.equal(emptyRes.result.summary, 'Loaded list page had 0 job cards; opened 0 job pages.');
+
+  const urlSlug = 'ai-single-url-6006';
+  const urlModeRes = await readItviecAttended(home, {
+    live: true,
+    url: `https://itviec.com/it-jobs/${urlSlug}`,
+    now: READER_NOW,
+    hostCheck: makeLiveHostCheck(),
+    read: async () => ({
+      status: 'ok',
+      closedTab: true,
+      job: {
+        url: `https://itviec.com/it-jobs/${urlSlug}`,
+        title: 'Single AI Engineer',
+        company: 'Zeta Co',
+        location: 'Ho Chi Minh',
+        workType: 'remote',
+        salary: 'Up to $4,000',
+        pageTitle: 'Single AI Engineer | ITviec',
+        description: LONG_ITVIEC_DESC,
+      },
+    }),
+  });
+  assert.equal(urlModeRes.exitCode, 0);
+  assert.equal(urlModeRes.result.counts.listCards, 0);
+  assert.equal(urlModeRes.result.counts.detailsRead, 1);
+  assert.equal(urlModeRes.result.summary, 'Opened 1 job page.');
+  assert.equal(showJob(home, `itviec:${hashId(urlSlug)}`).job.salary, 'Up to $4,000');
+
+  const atomicBeforeCount = Object.keys(readDocument(home, 'jobs').jobs).length;
+  const atomicUnimportedSlug = 'atomic-unimported-6007';
+  for (const badSalary of [123, 'Bad\u0007Salary', 'x'.repeat(201)]) {
+    await assert.rejects(
+      () => readItviecAttended(home, {
+        live: true,
+        search: 'AI',
+        now: READER_NOW,
+        hostCheck: makeLiveHostCheck(),
+        read: async () => ({
+          status: 'ok',
+          closedTab: true,
+          listUrl: 'https://itviec.com/it-jobs/ai',
+          listTitle: 'AI Jobs | ITviec',
+          jobs: [
+            { url: `https://itviec.com/it-jobs/${atomicUnimportedSlug}`, title: 'Atomic Job', company: 'Atomic Co', location: null, workType: null, salary: badSalary },
+          ],
+          details: [],
+        }),
+      }),
+      UserError,
+    );
+    await assert.rejects(
+      () => readItviecAttended(home, {
+        live: true,
+        search: 'AI',
+        now: READER_NOW,
+        hostCheck: makeLiveHostCheck(),
+        read: async () => ({
+          status: 'ok',
+          closedTab: true,
+          listUrl: 'https://itviec.com/it-jobs/ai',
+          listTitle: 'AI Jobs | ITviec',
+          jobs: [
+            { url: `https://itviec.com/it-jobs/${atomicUnimportedSlug}`, title: 'Atomic Job', company: 'Atomic Co', location: null, workType: null, salary: '$2,000' },
+          ],
+          details: [
+            { url: `https://itviec.com/it-jobs/${atomicUnimportedSlug}`, salary: badSalary, description: LONG_ITVIEC_DESC },
+          ],
+        }),
+      }),
+      UserError,
+    );
+  }
+  assert.equal(Object.keys(readDocument(home, 'jobs').jobs).length, atomicBeforeCount);
+
+  const promptSearch = buildItviecReaderPrompt({ mode: 'search', keyword: 'LLM', searchUrl: 'https://itviec.com/it-jobs?query=LLM' });
+  assert.match(promptSearch, /extract EVERY job card visible/i);
+  assert.match(promptSearch, /mcp__claude-in-chrome__read_page/);
+  assert.match(promptSearch, /"salary"/);
+  assert.match(promptSearch, /Do NOT load extra list pages, click pagination or filters, or scroll beyond the loaded first list page/i);
+  assert.match(promptSearch, /at most 2 canonical job detail pages/i);
+  assert.match(promptSearch, /never invent cards/i);
 });
