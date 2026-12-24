@@ -1303,9 +1303,14 @@ function selectVerifiedDetails(details, { navigated, readUrls, landedUrls }) {
   const openedJobs = navigated.slice(1);
   const verified = new Map();
   const landedElsewhere = new Set();
+  const landedUnconfirmed = new Set();
   for (const opened of openedJobs) {
     if (!readUrls.includes(opened)) continue;
     const landed = landedUrls[opened];
+    if (landed === UNCONFIRMED_ADDRESS) {
+      landedUnconfirmed.add(opened);
+      continue;
+    }
     if (landed !== undefined && !isSameItviecJob(opened, landed)) {
       landedElsewhere.add(opened);
       continue;
@@ -1328,6 +1333,7 @@ function selectVerifiedDetails(details, { navigated, readUrls, landedUrls }) {
     }
     let reason = 'its page was not opened in Chrome';
     if (address === null) reason = 'its address is not an ITviec job page';
+    else if (landedUnconfirmed.has(address)) reason = 'the address of its page in Chrome could not be confirmed';
     else if (landedElsewhere.has(address)) reason = 'its page opened on a different address';
     else if (openedJobs.includes(address)) reason = 'its page was opened but not read';
     dropped.push({ address: address ?? formatSafeObservedUrl(raw), reason });
@@ -1827,11 +1833,14 @@ function saveReaderRecord(home, { request, evidence, failedCheck = null, now }) 
   const deniedNavigations = Array.isArray(evidence.deniedNavigations) ? evidence.deniedNavigations : [];
   const reportedDetails = Array.isArray(evidence.reported) ? evidence.reported.slice(0, 60) : [];
   const droppedDetails = Array.isArray(evidence.dropped) ? evidence.dropped.slice(0, 60) : [];
-  const opened = navigated.map((url) => ({
-    address: formatSafeObservedUrl(url),
-    read: readUrls.includes(url),
-    landedOn: formatSafeObservedUrl(landedUrls[url]) ?? null,
-  }));
+  const opened = navigated.map((url) => {
+    const rawLanded = landedUrls[url];
+    return {
+      address: formatSafeObservedUrl(url),
+      read: readUrls.includes(url),
+      landedOn: rawLanded === UNCONFIRMED_ADDRESS ? UNCONFIRMED_ADDRESS : (formatSafeObservedUrl(rawLanded) ?? null),
+    };
+  });
   const runRecord = {
     schemaVersion: SCHEMA_VERSION,
     kind: 'itviec-reader-run',
@@ -1973,14 +1982,15 @@ export async function readItviecAttended(home, {
     }
   }
 
-  const droppedDetails = Array.isArray(evidence.dropped) ? evidence.dropped.slice(0, 60) : [];
+  const allDropped = Array.isArray(evidence.dropped) ? evidence.dropped : [];
+  const droppedDetails = allDropped.slice(0, 60);
   let summary = buildItviecReadSummary(request.mode, counts);
   const extras = {};
   if (request.mode === 'search') {
     extras.droppedDetails = droppedDetails;
-    if (droppedDetails.length > 0) {
+    if (allDropped.length > 0) {
       extras.recordFile = saveReaderRecord(home, { request, evidence, failedCheck: null, now });
-      const n = droppedDetails.length;
+      const n = allDropped.length;
       summary += ` Left out ${n} job ${n === 1 ? 'description' : 'descriptions'} not read from an opened job page; the job cards are kept and droppedDetails says why.`;
     }
   }
