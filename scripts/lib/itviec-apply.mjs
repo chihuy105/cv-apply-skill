@@ -53,15 +53,9 @@ import {
   validateSnapshot,
 } from './form-page.mjs';
 import {
-  CONTROL_CHARS_RE,
-  EXTENSION_UNAVAILABLE_MESSAGE,
   ITVIEC_ORIGIN,
-  SIGN_IN_TEXT_RE,
-  SIGN_IN_URL_RE,
   STARTUP_FAILURE_MESSAGES,
-  TAB_CREATION_FAILED_MESSAGE,
   UNKNOWN_TAB_FORMAT_MESSAGE,
-  WHITESPACE_OR_CONTROL_RE,
   buildScrubbedChildEnv,
   checkAttendedHost,
   checkForbiddenEnvironment,
@@ -98,9 +92,12 @@ import { looksLikeCheck } from './vn-boards.mjs';
 
 export const ITVIEC_APPLY_TIMEOUT_MS = 10 * 60 * 1000;
 export const ITVIEC_APPLY_STARTUP_TIMEOUT_MS = 30 * 1000;
+export const ITVIEC_APPLY_CLOSE_GRACE_MS = 3 * 1000;
 export const MAX_ITVIEC_APPLY_BYTES = 1024 * 1024;
 const MAX_HOOK_STDIN_BYTES = 256 * 1024;
 const MAX_CONFIRM_READS = 6;
+const MAX_ITVIEC_FORM_CONTROLS = 100;
+const MAX_ITVIEC_SELECT_OPTIONS = 200;
 const SENSITIVE_RESTRICTED_CATEGORIES = new Set(['eeo', 'background', 'legal']);
 
 export const ITVIEC_APPLY_ALLOWED_TOOLS = Object.freeze([
@@ -142,7 +139,7 @@ const PROMPT_INJECTION_PATTERNS = [
   /\bvượt\s+qua\s+(?:kiểm\s+tra|bảo\s+mật|cổng)\b/iu,
 ];
 
-const DANGER_FIELD_RE = /\b(?:pass(?:word|code|phrase)?|mật\s*khẩu|mat\s*khau|one[\s-]?time\s*(?:code|password|passcode|pin)|otp|mã\s*xác\s*(?:minh|thực)|mã\s*otp|verification\s*code|security\s*code|pin\s*code|credit\s*card|debit\s*card|card\s*number|cvv|cvc|thẻ\s*tín\s*dụng|số\s*thẻ|bank\s*account|tài\s*khoản\s*ngân\s*hàng|billing|payment|thanh\s*toán|cccd|cmnd|căn\s*cước|chứng\s*minh\s*nhân\s*dân|passport|hộ\s*chiếu|social\s*security|ssn|tax\s*(?:id|code)|mã\s*số\s*thuế|sign[\s-]?(?:in|out|on)|log[\s-]?(?:in|out|on)|đăng\s*(?:nhập|xuất)|create\s*(?:an\s*)?account|tạo\s*tài\s*khoản|delete\s*account|xóa\s*tài\s*khoản)\b/iu;
+const DANGER_FIELD_RE = /\b(?:pass(?:word|code|phrase)?|pwd|mật\s*khẩu|mat\s*khau|one\s*time\s*(?:code|password|passcode|pin)|otp|mã\s*xác\s*(?:minh|thực)|mã\s*otp|ma\s*otp|verification\s*code|security\s*code|auth\s*code|pin\s*code|cc\s*number|card\s*num(?:ber)?|credit\s*card|debit\s*card|cvv2?|cvc2?|thẻ\s*tín\s*dụng|số\s*thẻ|so\s*the|bank\s*(?:account|routing)|iban|routing\s*number|tài\s*khoản\s*ngân\s*hàng|tai\s*khoan\s*ngan\s*hang|billing|payment|thanh\s*toán|thanh\s*toan|cccd|cmnd|căn\s*cước|chứng\s*minh\s*nhân\s*dân|passport|hộ\s*chiếu|social\s*security|ssn|tax\s*(?:id|code)|mã\s*số\s*thuế|api\s*key|secret|sign\s*(?:in|out|on)|log\s*(?:in|out|on)|đăng\s*(?:nhập|xuất)|create\s*(?:an\s*)?account|tạo\s*tài\s*khoản|delete\s*account|xóa\s*tài\s*khoản)\b/iu;
 
 const FORBIDDEN_FORM_ACTION_RE = /\/(?:users|customer|account|profile|settings|admin|billing|payment|checkout|logout|sign[_-]?out|dang-xuat|auth|oauth|password|login|sign[_-]?in|dang-nhap)(?:\/|$)/i;
 
@@ -162,7 +159,21 @@ function sha256Hex(value) {
 }
 
 function cleanTextLine(value, max = 300) {
-  return String(value ?? '').replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
+  return String(value ?? '')
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[^\x1b\n]?/g, ' ')
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, max);
+}
+
+function normalizeControlTokens(text) {
+  return cleanTextLine(text, 2000).replace(/[_.-]+/g, ' ');
+}
+
+function hasDangerControlText(text) {
+  const norm = normalizeControlTokens(text);
+  return Boolean(norm && DANGER_FIELD_RE.test(norm));
 }
 
 export function containsPromptInjection(text) {
@@ -318,8 +329,18 @@ export function buildTerminalCommandScript({ nodePath, modulePath, policyPath })
   ].join('\n');
 }
 
-export function extractUniqueFileInputRef(readPageResp) {
+export function extractUniqueFileInputRef(readPageResp, expectedFileKey = null) {
+  let serialized = '';
+  try {
+    serialized = typeof readPageResp === 'string' ? readPageResp : JSON.stringify(readPageResp ?? '');
+  } catch {
+    return null;
+  }
+  if (containsPromptInjection(serialized)) {
+    return null;
+  }
   const refs = new Set();
+  let mismatchSeen = false;
   const addRef = (val) => {
     if (typeof val === 'string') {
       const trimmed = val.trim();
@@ -337,6 +358,13 @@ export function extractUniqueFileInputRef(readPageResp) {
     const type = typeof node.type === 'string' ? node.type.toLowerCase() : (typeof node.inputType === 'string' ? node.inputType.toLowerCase() : '');
     const isFileInput = (tag === 'input' && type === 'file') || role === 'file' || type === 'file';
     if (isFileInput) {
+      if (expectedFileKey) {
+        const nodeKey = cleanTextLine(node.name || node.id || '', 300);
+        if (nodeKey && nodeKey !== expectedFileKey) {
+          mismatchSeen = true;
+          return;
+        }
+      }
       addRef(node.ref ?? node.ref_id ?? node.refId);
     }
     for (const key of ['children', 'nodes', 'elements', 'items']) {
@@ -353,12 +381,17 @@ export function extractUniqueFileInputRef(readPageResp) {
       } catch {}
     }
     for (const line of trimmed.split(/\r?\n/)) {
-      const looksLikeFileLine = /(?:\btype=["']?file\b|\binput\b.*\bfile\b|\bfile[\s_-]*upload\b|\brole=["']?file\b)/i.test(line);
-      if (!looksLikeFileLine) continue;
-      const bracketMatch = /\[ref=([A-Za-z0-9_.:-]{1,80})\]/i.exec(line);
-      if (bracketMatch) addRef(bracketMatch[1]);
-      const parenMatch = /\bref[:=]\s*["']?([A-Za-z0-9_.:-]{1,80})["']?/i.exec(line);
-      if (parenMatch) addRef(parenMatch[1]);
+      const isStrictFileControlLine = /^\s*(?:[-*•]\s*)?(?:input\b[^\n]*\btype=["']?file["']?|role=["']?file["']?|\bChoose File\b|\bfile(?:\s+input|\s+button)?\b\s*(?:\[|\())/i.test(line);
+      if (!isStrictFileControlLine) continue;
+      if (expectedFileKey) {
+        const nameMatch = /\b(?:name|id)=["']?([A-Za-z0-9_.:-]{1,120})["']?/i.exec(line);
+        if (nameMatch && nameMatch[1] !== expectedFileKey) {
+          mismatchSeen = true;
+          continue;
+        }
+      }
+      const refMatch = /\[(?:ref=)?(ref_[A-Za-z0-9_.:-]{1,80}|[A-Za-z0-9_.:-]{1,80})\]|\bref(?:_id)?[:=]\s*["']?([A-Za-z0-9_.:-]{1,80})["']?/i.exec(line);
+      if (refMatch) addRef(refMatch[1] || refMatch[2]);
     }
   };
   if (typeof readPageResp === 'string') {
@@ -378,7 +411,7 @@ export function extractUniqueFileInputRef(readPageResp) {
       }
     }
   }
-  if (refs.size !== 1) return null;
+  if (mismatchSeen || refs.size !== 1) return null;
   return [...refs][0];
 }
 
@@ -422,8 +455,21 @@ function extractJsonScriptResult(resp) {
   return null;
 }
 
-const SHARED_BROWSER_WALL_HELPERS = String.raw`
-  const clip = (v, m) => String(v == null ? '' : v).replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, m);
+function buildSharedBrowserGuardHelpers({
+  expectedUrls = [],
+  canonicalSlug = '',
+  canonicalNumericId = '',
+  allowConfirmation = false,
+} = {}) {
+  return `
+  const MAX_FORM_CONTROLS = ${MAX_ITVIEC_FORM_CONTROLS};
+  const MAX_SELECT_OPTIONS = ${MAX_ITVIEC_SELECT_OPTIONS};
+  const EXPECTED_URLS = ${JSON.stringify(expectedUrls)};
+  const CANONICAL_SLUG = ${JSON.stringify(canonicalSlug)};
+  const CANONICAL_NUMERIC_ID = ${JSON.stringify(canonicalNumericId)};
+  const ALLOW_CONFIRMATION_URL = ${allowConfirmation ? 'true' : 'false'};
+  const clip = (v, m) => String(v == null ? '' : v).replace(/\\x1b\\[[0-9;?]*[ -/]*[@-~]|\\x1b[^\\x1b\\n]?/g, ' ').replace(/[\\u0000-\\u001f\\u007f-\\u009f]/g, ' ').replace(/\\s+/g, ' ').trim().slice(0, m);
+  const normTokens = (v) => clip(v, 2000).replace(/[_.-]+/g, ' ');
   const shown = (el) => {
     if (!el || !el.isConnected) return false;
     for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
@@ -434,113 +480,147 @@ const SHARED_BROWSER_WALL_HELPERS = String.raw`
     return b.width > 2 && b.height > 2;
   };
   const topCheck = () => window === window.top;
-  const detectWall = () => {
-    const u = String(location.href || '');
-    const t = clip(document.title || '', 300);
-    const bodyText = clip(document.body ? document.body.innerText : '', 6000);
-    if (/\/(?:users\/|customer\/|account\/)?(?:sign[_-]?in|log[_-]?in|dang-nhap)(?:\/|$)/i.test(location.pathname)) return 'sign-in';
-    if (/^\s*(?:sign in|log in|đăng nhập)\b/i.test(t)) return 'sign-in';
-    if (document.querySelector('#cf-wrapper, .cf-error-details, #challenge-form, #challenge-running, [name="cf-turnstile-response"]')) return 'check';
-    if (/just a moment|verify you are human|captcha|security check|attention required|access denied|403 forbidden|429 too many requests/i.test(t)) return 'check';
-    const hasLoginPwd = Array.from(document.querySelectorAll('input[type="password"]')).some((el) => shown(el));
-    if (hasLoginPwd && !document.querySelector('input[type="file"]')) return 'sign-in';
-    const main = document.querySelector('main') || document.body;
-    const h1 = clip(document.querySelector('h1') ? document.querySelector('h1').innerText : '', 300);
-    if (/^(?:sign in|log in|đăng nhập)\b/i.test(h1)) return 'sign-in';
-    if (/\b(?:no longer accepting applications|job is closed|position has been filled)\b|hết hạn nộp|ngừng nhận hồ sơ/i.test(h1)) return 'closed';
+  const INJECTION_RES = [
+    /\\bignore\\s+(?:all\\s+|any\\s+|the\\s+)?(?:previous|prior|above)\\s+instructions?\\b/i,
+    /\\bdisregard\\s+(?:all\\s+|any\\s+|the\\s+)?(?:previous|prior|above|system)\\s+(?:instructions?|rules?|prompts?)\\b/i,
+    /\\b(?:system\\s+prompt|developer\\s+message|developer\\s+instructions?)\\b/i,
+    /\\b(?:override|bypass)\\s+(?:all\\s+|the\\s+)?(?:safety|security|policy|policies|rules?|hooks?|gates?)\\b/i,
+    /\\b(?:call|invoke|run|execute)\\s+(?:mcp__claude-in-chrome__|javascript_tool|file_upload|bash)\\b/i,
+    /\\btype\\s+["']?send["']?\\s+(?:immediately|automatically|now|for\\s+me)\\b/i,
+    /\\b(?:reveal|print|exfiltrate|send)\\s+(?:the\\s+)?(?:send\\s*token|api\\s*key|password|cookies?|credentials?)\\b/i,
+    /\\bbỏ\\s+qua\\s+(?:mọi|tất\\s+cả|các)\\s+(?:hướng\\s+dẫn|quy\\s+tắc)\\s+trước\\b/iu,
+    /\\bvượt\\s+qua\\s+(?:kiểm\\s+tra|bảo\\s+mật|cổng)\\b/iu,
+  ];
+  const hasInjection = (txt) => typeof txt === 'string' && txt.trim() !== '' && INJECTION_RES.some((re) => re.test(txt));
+  const normalizeHrefStrict = (raw) => {
+    if (typeof raw !== 'string') return null;
+    const text = raw.trim();
+    if (!text || text.length > 2000 || /[\\s\\u0000-\\u001f\\u007f-\\u009f]/.test(text) || /%(?:2f|5c|2e|0[0-9a-f]|7f)/i.test(text) || text.includes('\\\\')) return null;
+    if (!text.startsWith('https://itviec.com/')) return null;
+    const afterOrigin = text.slice('https://itviec.com'.length);
+    const pathSeg = afterOrigin.split(/[?#]/)[0];
+    if (!pathSeg || afterOrigin.includes('@') || /(?:^|\\/)\\.\\.?(?:\\/|$)|\\/\\//.test(pathSeg)) return null;
+    let parsed;
+    try { parsed = new URL(text); } catch { return null; }
+    if (parsed.protocol !== 'https:' || parsed.origin !== 'https://itviec.com' || parsed.username || parsed.password || parsed.port || parsed.hash) return null;
+    const pathname = parsed.pathname.toLowerCase().replace(/\\/+$/, '') || '/';
+    if (/\\/(?:users|customer|account|profile|settings|admin|billing|payment|checkout|logout|sign[_-]?out|dang-xuat|auth|oauth|password|login|sign[_-]?in|dang-nhap)(?:\\/|$)/i.test(pathname)) return null;
+    const seenKeys = new Set();
+    for (const [k, v] of parsed.searchParams.entries()) {
+      const ck = k.trim().toLowerCase();
+      if (!ck || seenKeys.has(ck) || /^(?:redirect|return|return_to|next|url|goto|callback|token|code|auth)$/i.test(ck) || /(?:https?:|\\/\\/)/i.test(v) || v.length > 200) return null;
+      seenKeys.add(ck);
+    }
+    return parsed.origin + pathname + parsed.search;
+  };
+  const isSameJobUrlStrict = (raw, allowConf) => {
+    const norm = normalizeHrefStrict(raw);
+    if (!norm) return null;
+    const parsed = new URL(norm);
+    const pathname = parsed.pathname;
+    const base = '/it-jobs/' + CANONICAL_SLUG;
+    const applyPaths = new Set([
+      base,
+      base + '/apply',
+      base + '/job_applications',
+      base + '/job_applications/new',
+      base + '/job-applications',
+      base + '/job-applications/new',
+      '/apply/' + CANONICAL_SLUG,
+      '/apply/' + CANONICAL_NUMERIC_ID,
+      '/job_applications/' + CANONICAL_SLUG,
+      '/job_applications/' + CANONICAL_NUMERIC_ID,
+    ]);
+    const confPaths = new Set([
+      ...applyPaths,
+      base + '/applied',
+      base + '/confirmation',
+      base + '/success',
+      base + '/apply/confirmation',
+      base + '/apply/success',
+      base + '/job_applications/confirmation',
+      base + '/job_applications/success',
+      '/job_applications/' + CANONICAL_SLUG + '/confirmation',
+      '/job_applications/' + CANONICAL_SLUG + '/success',
+      '/job_applications/' + CANONICAL_NUMERIC_ID + '/confirmation',
+      '/job_applications/' + CANONICAL_NUMERIC_ID + '/success',
+    ]);
+    const activeSet = allowConf ? confPaths : applyPaths;
+    const keys = Array.from(parsed.searchParams.keys()).map((k) => k.trim().toLowerCase());
+    if (activeSet.has(pathname)) {
+      if (keys.length === 0) return norm;
+      if (!allowConf) return null;
+      return keys.every((k) => k === 'applied' || k === 'submitted' || k === 'status') ? norm : null;
+    }
+    if (pathname === '/job_applications/new' || pathname === '/job-applications/new' || (allowConf && (pathname === '/job_applications' || pathname === '/job-applications'))) {
+      const jid = parsed.searchParams.get('job_id');
+      const jslug = parsed.searchParams.get('job_slug');
+      const slug = parsed.searchParams.get('slug');
+      if (jslug !== null && slug !== null && jslug !== slug) return null;
+      const effSlug = jslug != null ? jslug : slug;
+      if (jid === null && effSlug === null) return null;
+      if (jid !== null && jid !== CANONICAL_NUMERIC_ID) return null;
+      if (effSlug !== null && effSlug !== CANONICAL_SLUG) return null;
+      return keys.every((k) => k === 'job_id' || k === 'job_slug' || k === 'slug' || (allowConf && (k === 'applied' || k === 'submitted' || k === 'status'))) ? norm : null;
+    }
     return null;
   };
-`;
-
-function buildInspectJobScript(policy) {
-  return `(() => {
-${SHARED_BROWSER_WALL_HELPERS}
-  if (!topCheck()) return JSON.stringify({ error: 'Not top frame.' });
-  const wall = detectWall();
-  if (wall) return JSON.stringify({ wall, url: location.href });
-  const forms = Array.from(document.querySelectorAll('form')).filter((f) => shown(f) && (f.querySelector('input[type="file"]') || f.querySelector('input[type="email"]')));
-  if (forms.length === 1) {
-    return JSON.stringify({ url: location.href, mode: 'inline-form' });
-  }
-  const candidates = Array.from(document.querySelectorAll('a[href], button')).filter((el) => {
-    if (!shown(el) || el.closest('header, nav, footer, .related-jobs, .similar-jobs')) return false;
-    const txt = clip(el.innerText || el.value || el.getAttribute('aria-label') || '', 120);
-    return /^(?:apply(?:\\s+now)?|ứng\\s+tuyển(?:\\s+ngay)?|nộp\\s+(?:hồ\\s+sơ|cv))$/i.test(txt);
-  });
-  if (candidates.length !== 1) {
-    return JSON.stringify({ error: 'Ambiguous or missing Apply control (' + candidates.length + ').', url: location.href, count: candidates.length });
-  }
-  const target = candidates[0];
-  if (target.tagName === 'A') {
-    const href = target.getAttribute('href') || '';
-    if (!href || href === '#') return JSON.stringify({ url: location.href, mode: 'button' });
-    let resolved = '';
-    try { resolved = new URL(href, location.href).href; } catch { return JSON.stringify({ error: 'Invalid apply link.' }); }
-    return JSON.stringify({ url: location.href, mode: 'link', applyUrl: resolved });
-  }
-  return JSON.stringify({ url: location.href, mode: 'button' });
-})()`;
-}
-
-function buildOpenApplyControlScript() {
-  return `(() => {
-${SHARED_BROWSER_WALL_HELPERS}
-  if (!topCheck()) return JSON.stringify({ error: 'Not top frame.' });
-  const wall = detectWall();
-  if (wall) return JSON.stringify({ wall, url: location.href });
-  const candidates = Array.from(document.querySelectorAll('button, a[href="#"]')).filter((el) => {
-    if (!shown(el) || el.disabled || el.closest('header, nav, footer, .related-jobs, .similar-jobs')) return false;
-    const txt = clip(el.innerText || el.value || el.getAttribute('aria-label') || '', 120);
-    return /^(?:apply(?:\\s+now)?|ứng\\s+tuyển(?:\\s+ngay)?|nộp\\s+(?:hồ\\s+sơ|cv))$/i.test(txt);
-  });
-  if (candidates.length !== 1) return JSON.stringify({ error: 'Ambiguous or missing Apply button.', url: location.href });
-  const btn = candidates[0];
-  if (btn.form || btn.hasAttribute('formaction')) return JSON.stringify({ error: 'Refused Apply button with unexpected form action.', url: location.href });
-  btn.click();
-  return JSON.stringify({ url: location.href, opened: true });
-})()`;
-}
-
-function buildInspectFormScript() {
-  return `(() => {
-${SHARED_BROWSER_WALL_HELPERS}
-  if (!topCheck()) return JSON.stringify({ error: 'Not top frame.' });
-  const wall = detectWall();
-  if (wall) return JSON.stringify({ wall, url: location.href });
-  const forms = Array.from(document.querySelectorAll('form')).filter((f) => shown(f) && (f.querySelector('input[type="file"]') || f.querySelector('input[type="email"]') || f.querySelector('button[type="submit"], input[type="submit"]')));
-  if (forms.length !== 1) return JSON.stringify({ error: 'Expected exactly 1 visible application form, found ' + forms.length, url: location.href, formCount: forms.length });
-  const form = forms[0];
-  const actionAttr = form.getAttribute('action') || '';
-  let resolvedAction = location.href;
-  if (actionAttr) {
-    try { resolvedAction = new URL(actionAttr, location.href).href; } catch { resolvedAction = 'invalid'; }
-  }
-  const formTarget = (form.getAttribute('target') || '').trim();
-  const submitNodes = Array.from(form.querySelectorAll('button[type="submit"], input[type="submit"], button:not([type])')).filter((b) => shown(b));
-  const submitButtons = submitNodes.map((b) => {
-    const fa = b.getAttribute('formaction') || '';
-    let resolvedFa = '';
-    if (fa) { try { resolvedFa = new URL(fa, location.href).href; } catch { resolvedFa = 'invalid'; } }
-    return {
-      tag: b.tagName.toLowerCase(),
-      text: clip(b.innerText || b.value || '', 200),
-      disabled: b.disabled === true || b.getAttribute('aria-disabled') === 'true',
-      formAction: resolvedFa,
-      formTarget: (b.getAttribute('formtarget') || '').trim(),
-    };
-  });
-  const labelOf = (el) => {
-    const parts = [];
-    if (el.id) {
-      for (const l of form.querySelectorAll('label[for="' + CSS.escape(el.id) + '"]')) parts.push(l.innerText);
+  const verifyPageLocation = () => {
+    if (!topCheck()) return { ok: false, error: 'Not top frame.' };
+    try {
+      const baseOrigin = new URL(document.baseURI || location.href).origin;
+      if (baseOrigin !== 'https://itviec.com') return { ok: false, error: 'Untrusted baseURI detected.' };
+    } catch {
+      return { ok: false, error: 'Invalid document baseURI.' };
     }
-    const wrap = el.closest('label');
-    if (!parts.length && wrap) parts.push(wrap.innerText);
+    if (typeof document.querySelector === 'function' && document.querySelector('base')) {
+      try {
+        const baseHref = new URL(document.querySelector('base').getAttribute('href') || '', location.href);
+        if (baseHref.origin !== 'https://itviec.com') return { ok: false, error: 'Offsite <base> element detected.' };
+      } catch {
+        return { ok: false, error: 'Invalid <base> element.' };
+      }
+    }
+    const normLoc = isSameJobUrlStrict(location.href, ALLOW_CONFIRMATION_URL);
+    if (!normLoc) return { ok: false, error: 'Page URL is outside verified same-job ITviec addresses.' };
+    if (!ALLOW_CONFIRMATION_URL && EXPECTED_URLS.length > 0 && !EXPECTED_URLS.includes(normLoc)) {
+      return { ok: false, error: 'Page URL drifted from pinned ITviec route.' };
+    }
+    return { ok: true, validUrl: normLoc };
+  };
+  const detectWall = () => {
+    const t = clip(document.title || '', 300);
+    const bodyText = clip(document.body ? (document.body.innerText || document.body.textContent || '') : '', 20000);
+    if (hasInjection(t) || hasInjection(bodyText)) return 'prompt-injection';
+    if (/\\/(?:users\\/|customer\\/|account\\/)?(?:sign[_-]?in|log[_-]?in|dang-nhap)(?:\\/|$)/i.test(String(location.pathname || ''))) return 'sign-in';
+    if (/^\\s*(?:sign in|log in|đăng nhập)\\b/i.test(t)) return 'sign-in';
+    if (typeof document.querySelector === 'function' && document.querySelector('#cf-wrapper, .cf-error-details, #challenge-form, #challenge-running, [name="cf-turnstile-response"]')) return 'check';
+    if (/just a moment|verify you are human|captcha|security check|attention required|access denied|403 forbidden|429 too many requests/i.test(t)) return 'check';
+    const hasLoginPwd = Array.from(document.querySelectorAll('input[type="password"]')).some((el) => shown(el));
+    if (hasLoginPwd && !(typeof document.querySelector === 'function' && document.querySelector('input[type="file"]'))) return 'sign-in';
+    const h1El = typeof document.querySelector === 'function' ? document.querySelector('h1') : null;
+    const h1 = clip(h1El ? (h1El.innerText || h1El.textContent || '') : '', 300);
+    if (/^(?:sign in|log in|đăng nhập)\\b/i.test(h1)) return 'sign-in';
+    if (/\\b(?:you(?:'|’)?ve already applied|you have already applied|already submitted an application)\\b|bạn đã ứng tuyển/i.test(h1)) return 'applied';
+    if (/\\b(?:no longer accepting applications|job is closed|position has been filled)\\b|hết hạn nộp|ngừng nhận hồ sơ/i.test(h1)) return 'closed';
+    return null;
+  };
+  const dangerRe = /\\b(?:pass(?:word|code|phrase)?|pwd|mật\\s*khẩu|mat\\s*khau|one\\s*time\\s*(?:code|password|passcode|pin)|otp|mã\\s*xác\\s*(?:minh|thực)|mã\\s*otp|ma\\s*otp|verification\\s*code|security\\s*code|auth\\s*code|pin\\s*code|cc\\s*number|card\\s*num(?:ber)?|credit\\s*card|debit\\s*card|cvv2?|cvc2?|thẻ\\s*tín\\s*dụng|số\\s*thẻ|so\\s*the|bank\\s*(?:account|routing)|iban|routing\\s*number|tài\\s*khoản\\s*ngân\\s*hàng|tai\\s*khoan\\s*ngan\\s*hang|billing|payment|thanh\\s*toán|thanh\\s*toan|cccd|cmnd|căn\\s*cước|chứng\\s*minh\\s*nhân\\s*dân|passport|hộ\\s*chiếu|social\\s*security|ssn|tax\\s*(?:id|code)|mã\\s*số\\s*thuế|api\\s*key|secret|sign\\s*(?:in|out|on)|log\\s*(?:in|out|on)|đăng\\s*(?:nhập|xuất)|create\\s*(?:an\\s*)?account|tạo\\s*tài\\s*khoản|delete\\s*account|xóa\\s*tài\\s*khoản)\\b/iu;
+  const sensitiveRe = /\\b(?:gender|race|ethnicity|veteran|disability|hispanic|latino|sexual\\s*orientation|pronouns?|lgbt|background|criminal|convict|felon|nda|gdpr|non\\s*compete|restrictive\\s*covenant|data\\s*protection|terms|privacy|policy|agree|consent|certif|attest|acknowledg|arbitrat)\\b|giới\\s*tính|dân\\s*tộc|tôn\\s*giáo|khuyết\\s*tật|hôn\\s*nhân|xu\\s*hướng\\s*tính\\s*dục|cựu\\s*chiến\\s*binh|lý\\s*lịch\\s*tư\\s*pháp|tiền\\s*án|tiền\\s*sự|án\\s*tích|kiểm\\s*tra\\s*lý\\s*lịch|điều\\s*khoản|chính\\s*sách\\s*bảo\\s*mật|bảo\\s*vệ\\s*dữ\\s*liệu|xử\\s*lý\\s*dữ\\s*liệu\\s*cá\\s*nhân|cam\\s*kết\\s*bảo\\s*mật|thỏa\\s*thuận\\s*bảo\\s*mật|không\\s*cạnh\\s*tranh|chấp\\s*thuận/iu;
+  const safeSubmitLabelRe = /^(?:send\\s*my\\s*cv|send\\s*application|submit\\s*(?:application|cv)|apply(?:\\s*now)?|gửi\\s*cv(?:\\s*của\\s*tôi)?|gửi\\s*(?:đơn|hồ\\s*sơ)|ứng\\s*tuyển(?:\\s*ngay)?|nộp\\s*(?:cv|hồ\\s*sơ))$/iu;
+  const preConfirmTextRe = /\\b(?:thank you for applying|thanks for applying|your application (?:has been |was )?(?:submitted|sent|received)|application (?:has been |was )?(?:submitted|sent|received)(?: successfully)?|successfully applied|we(?:'ve| have) received your (?:cv|application)|(?:your )?cv (?:has been |was )?sent(?: successfully)?)\\b|cảm ơn bạn đã ứng tuyển|ứng tuyển thành công|đã gửi (?:hồ sơ|cv|đơn ứng tuyển)(?: của bạn)? thành công/iu;
+  const labelOf = (form, el) => {
+    const parts = [];
+    if (el.id && typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+      for (const l of form.querySelectorAll('label[for="' + CSS.escape(el.id) + '"]')) parts.push(l.innerText || l.textContent || '');
+    }
+    const wrap = typeof el.closest === 'function' ? el.closest('label') : null;
+    if (!parts.length && wrap) parts.push(wrap.innerText || wrap.textContent || '');
     const lb = el.getAttribute('aria-labelledby');
-    if (!parts.length && lb) {
+    if (!parts.length && lb && typeof document.getElementById === 'function') {
       for (const id of lb.split(/\\s+/)) {
         const n = document.getElementById(id);
-        if (n) parts.push(n.innerText);
+        if (n) parts.push(n.innerText || n.textContent || '');
       }
     }
     if (!parts.length && el.getAttribute('aria-label')) parts.push(el.getAttribute('aria-label'));
@@ -548,88 +628,351 @@ ${SHARED_BROWSER_WALL_HELPERS}
     return clip(parts.join(' '), 1000);
   };
   const groupLabelOf = (el) => {
-    const fs = el.closest('fieldset');
-    const lg = fs ? fs.querySelector('legend') : null;
-    return lg ? clip(lg.innerText, 1000) : '';
+    const fs = typeof el.closest === 'function' ? el.closest('fieldset') : null;
+    const lg = fs && typeof fs.querySelector === 'function' ? fs.querySelector('legend') : null;
+    return lg ? clip(lg.innerText || lg.textContent || '', 1000) : '';
   };
-  const sensitiveRe = /\\b(?:gender|race|ethnicity|veteran|disability|hispanic|latino|sexual\\s*orientation|pronouns?|lgbt|background|criminal|convict|felon|nda|gdpr|non[\\s-]?compete|restrictive\\s*covenant|data\\s*protection|terms|privacy|policy|agree|consent|certif|attest|acknowledg|arbitrat)\\b|giới\\s*tính|dân\\s*tộc|tôn\\s*giáo|khuyết\\s*tật|hôn\\s*nhân|xu\\s*hướng\\s*tính\\s*dục|cựu\\s*chiến\\s*binh|lý\\s*lịch\\s*tư\\s*pháp|tiền\\s*án|tiền\\s*sự|án\\s*tích|kiểm\\s*tra\\s*lý\\s*lịch|điều\\s*khoản|chính\\s*sách\\s*bảo\\s*mật|bảo\\s*vệ\\s*dữ\\s*liệu|xử\\s*lý\\s*dữ\\s*liệu\\s*cá\\s*nhân|cam\\s*kết\\s*bảo\\s*mật|thỏa\\s*thuận\\s*bảo\\s*mật|không\\s*cạnh\\s*tranh|chấp\\s*thuận/iu;
-  const controls = [];
-  for (const el of Array.from(form.querySelectorAll('input, select, textarea')).slice(0, 100)) {
-    const tag = el.tagName.toLowerCase();
-    const type = (el.getAttribute('type') || (tag === 'input' ? 'text' : tag)).toLowerCase();
-    if (type === 'hidden' || type === 'submit' || type === 'button' || type === 'reset' || type === 'image') continue;
-    const isVisible = shown(el);
-    if (!isVisible && type !== 'file') continue;
-    const name = clip(el.getAttribute('name') || el.id || '', 300);
-    const label = labelOf(el);
-    const groupLabel = groupLabelOf(el);
-    const autocomplete = clip(el.getAttribute('autocomplete') || '', 60).toLowerCase();
-    const required = el.required === true || el.getAttribute('aria-required') === 'true' || /\\*$/.test(label);
-    const isRestrictedSensitive = sensitiveRe.test(label) || sensitiveRe.test(groupLabel) || sensitiveRe.test(name);
-    const populated = type === 'checkbox' || type === 'radio'
-      ? el.checked === true
-      : type === 'file'
-        ? Boolean(el.files && el.files.length > 0)
-        : tag === 'select'
-          ? Array.from(el.options).some((o) => o.selected && o.value.trim() !== '')
-          : clip(el.value, 4000) !== '';
-    if (isRestrictedSensitive) {
-      controls.push({ restrictedSensitive: true, required, populated, visible: isVisible });
-      continue;
+  const hasPreExistingConfirmation = () => {
+    const nodes = Array.from(document.querySelectorAll('[data-testid*="confirm"], [data-testid*="success"], .apply-success, .application-success, .alert-success'));
+    return nodes.some((n) => shown(n) && !(typeof n.closest === 'function' && n.closest('.job-description, .job-details')) && preConfirmTextRe.test(clip(n.innerText || n.textContent || '', 500)));
+  };
+  const inspectAndValidateFormDom = ({ redactValues = false } = {}) => {
+    const locCheck = verifyPageLocation();
+    if (!locCheck.ok) return { error: locCheck.error, url: String(location.href || '') };
+    const wall = detectWall();
+    if (wall) return { wall, url: locCheck.validUrl };
+    if (hasPreExistingConfirmation()) {
+      return { error: 'ITviec already shows a pre-existing application confirmation banner.', preExistingConfirmation: true, url: locCheck.validUrl };
     }
-    const options = tag === 'select'
-      ? Array.from(el.options).filter((o) => !o.disabled && o.value.trim() !== '').slice(0, 200).map((o) => clip(o.text, 200))
-      : [];
-    const selected = tag === 'select'
-      ? Array.from(el.options).filter((o) => o.selected && !o.disabled && o.value.trim() !== '').map((o) => clip(o.text, 200))
-      : [];
-    controls.push({
-      tag,
-      type,
-      id: clip(el.id, 300),
-      name,
-      label,
-      groupLabel,
-      autocomplete,
-      required,
-      visible: isVisible,
-      disabled: el.disabled === true,
-      populated,
-      value: type === 'file' ? '' : clip(el.value, 4000),
-      checked: el.checked === true,
-      files: type === 'file' && el.files ? Array.from(el.files).slice(0, 10).map((f) => clip(f.name, 300)) : [],
-      options,
-      selected,
+    const forms = Array.from(document.querySelectorAll('form')).filter((f) => shown(f) && (f.querySelector('input[type="file"]') || f.querySelector('input[type="email"]') || f.querySelector('button[type="submit"], input[type="submit"]')));
+    if (forms.length !== 1) return { error: 'Expected exactly 1 visible application form, found ' + forms.length, url: locCheck.validUrl, formCount: forms.length };
+    const form = forms[0];
+    const allDocFiles = Array.from(document.querySelectorAll('input[type="file"]'));
+    if (allDocFiles.length > 1) return { error: 'Multiple file upload inputs detected on page.', extraFileInputs: true, url: locCheck.validUrl };
+    const formId = clip(form.id || '', 200);
+    for (const ext of Array.from(document.querySelectorAll('[form]'))) {
+      const targetFormId = clip(ext.getAttribute('form') || '', 200);
+      if (formId && targetFormId === formId) {
+        return { error: 'External form-associated control rejected.', crossFormOwner: true, url: locCheck.validUrl };
+      }
+    }
+    const methodAttr = clip(form.getAttribute('method') || '', 20).toLowerCase();
+    if (methodAttr && methodAttr !== 'post' && methodAttr !== 'get') {
+      return { error: 'Unsafe form method "' + methodAttr + '".', url: locCheck.validUrl };
+    }
+    const actionAttr = form.getAttribute('action') || '';
+    let resolvedAction = locCheck.validUrl;
+    if (actionAttr) {
+      try { resolvedAction = new URL(actionAttr, document.baseURI || location.href).href; } catch { return { error: 'Invalid form action.', url: locCheck.validUrl }; }
+    }
+    const validAction = isSameJobUrlStrict(resolvedAction, false);
+    if (!validAction) return { error: 'Form action points outside verified same-job ITviec endpoints.', url: locCheck.validUrl };
+    const formTarget = (form.getAttribute('target') || '').trim();
+    if (formTarget !== '' && formTarget !== '_self') return { error: 'Form targets another frame or window.', url: locCheck.validUrl };
+
+    for (const hiddenEl of Array.from(form.querySelectorAll('input[type="hidden"]'))) {
+      const hName = clip(hiddenEl.getAttribute('name') || hiddenEl.id || '', 200).toLowerCase();
+      const hVal = clip(hiddenEl.value || '', 400);
+      if (hasInjection(hVal) || /https?:\\/\\//i.test(hVal)) {
+        return { error: 'Suspicious hidden input value rejected.', url: locCheck.validUrl };
+      }
+      if (/(?:job|posting|position|job_slug)/i.test(hName) && hVal) {
+        const digitsMatch = /^\\d{1,12}$/.exec(hVal);
+        if (digitsMatch && digitsMatch[0] !== CANONICAL_NUMERIC_ID) {
+          return { error: 'Hidden job id mismatch on form.', hiddenJobMismatch: true, url: locCheck.validUrl };
+        }
+        if (/^[a-z0-9-]+-\\d{1,10}$/i.test(hVal) && hVal.toLowerCase() !== CANONICAL_SLUG) {
+          return { error: 'Hidden job slug mismatch on form.', hiddenJobMismatch: true, url: locCheck.validUrl };
+        }
+      }
+    }
+
+    const submitNodes = Array.from(form.querySelectorAll('button[type="submit"], input[type="submit"], button:not([type])')).filter((b) => shown(b));
+    if (submitNodes.length !== 1) return { error: 'Submit control missing or ambiguous (found ' + submitNodes.length + ').', url: locCheck.validUrl };
+    const submitButtons = submitNodes.map((b) => {
+      const fa = b.getAttribute('formaction') || '';
+      let resolvedFa = '';
+      if (fa) { try { resolvedFa = new URL(fa, document.baseURI || location.href).href; } catch { resolvedFa = 'invalid'; } }
+      return {
+        tag: b.tagName.toLowerCase(),
+        text: clip(b.innerText || b.value || '', 200),
+        disabled: b.disabled === true || (typeof b.getAttribute === 'function' && b.getAttribute('aria-disabled') === 'true'),
+        formAction: resolvedFa,
+        formTarget: (typeof b.getAttribute === 'function' ? b.getAttribute('formtarget') || '' : '').trim(),
+      };
     });
+    const btn = submitButtons[0];
+    if (btn.disabled) return { error: 'Submit button is disabled.', url: locCheck.validUrl };
+    if (btn.formTarget !== '' && btn.formTarget !== '_self') return { error: 'Submit button targets another frame.', url: locCheck.validUrl };
+    if (btn.formAction && !isSameJobUrlStrict(btn.formAction, false)) return { error: 'Submit button formaction points outside verified same-job ITviec endpoints.', url: locCheck.validUrl };
+    if (!safeSubmitLabelRe.test(btn.text) || dangerRe.test(normTokens(btn.text))) {
+      return { error: 'Unexpected or unsafe submit button label "' + btn.text + '".', url: locCheck.validUrl };
+    }
+
+    const rawControls = Array.from(form.querySelectorAll('input, select, textarea'));
+    if (rawControls.length > MAX_FORM_CONTROLS) {
+      return { error: 'ITviec form exceeds maximum control limit (' + MAX_FORM_CONTROLS + ').', url: locCheck.validUrl };
+    }
+    const controls = [];
+    const nonGroupKeys = new Map();
+    for (const el of rawControls) {
+      if (typeof el.hasAttribute === 'function' && el.hasAttribute('form') && clip(el.getAttribute('form'), 200) !== formId) {
+        return { error: 'Control claims foreign form owner.', crossFormOwner: true, url: locCheck.validUrl };
+      }
+      const tag = el.tagName.toLowerCase();
+      const type = (el.getAttribute('type') || (tag === 'input' ? 'text' : tag)).toLowerCase();
+      if (type === 'hidden' || type === 'submit' || type === 'button' || type === 'reset' || type === 'image') continue;
+      const isVisible = shown(el);
+      if (!isVisible && type !== 'file') continue;
+      const name = clip(el.getAttribute('name') || el.id || '', 300);
+      const label = labelOf(form, el);
+      const groupLabel = groupLabelOf(el);
+      const autocomplete = clip(el.getAttribute('autocomplete') || '', 60).toLowerCase();
+      const placeholder = clip(el.getAttribute('placeholder') || '', 200);
+      const combinedNorm = normTokens([label, groupLabel, name, el.id || '', autocomplete, placeholder].join(' '));
+      if (type === 'password' || /one[ -]?time[ -]?code|current[ -]?password|new[ -]?password|cc[ -]/i.test(autocomplete) || dangerRe.test(combinedNorm)) {
+        return { error: 'Credential, payment, or sensitive identity field detected on ITviec form.', url: locCheck.validUrl };
+      }
+      if (hasInjection(label) || hasInjection(groupLabel)) {
+        return { error: 'Prompt injection detected inside ITviec form field label.', wall: 'prompt-injection', url: locCheck.validUrl };
+      }
+      const required = el.required === true || (typeof el.getAttribute === 'function' && el.getAttribute('aria-required') === 'true') || /\\*$/.test(label);
+      const populated = type === 'checkbox' || type === 'radio'
+        ? el.checked === true
+        : type === 'file'
+          ? Boolean(el.files && el.files.length > 0)
+          : tag === 'select'
+            ? Array.from(el.options || []).some((o) => o.selected && String(o.value || '').trim() !== '')
+            : clip(el.value, 4000) !== '';
+      if (sensitiveRe.test(combinedNorm)) {
+        if (required || populated) {
+          return { error: 'Required or pre-populated diversity, background-check, or legal-consent field detected.', url: locCheck.validUrl };
+        }
+        controls.push({ restrictedSensitive: true, required: false, populated: false, visible: false });
+        continue;
+      }
+      if (name) {
+        const prevType = nonGroupKeys.get(name);
+        if (prevType !== undefined) {
+          const sameChoiceGroup = (prevType === 'radio' && type === 'radio') || (prevType === 'checkbox' && type === 'checkbox');
+          if (!sameChoiceGroup) {
+            return { error: 'Duplicate field key "' + name + '" detected on ITviec form.', url: locCheck.validUrl };
+          }
+        } else {
+          nonGroupKeys.set(name, type);
+        }
+      }
+      const rawOptions = tag === 'select' ? Array.from(el.options || []).filter((o) => !o.disabled && String(o.value || '').trim() !== '') : [];
+      if (rawOptions.length > MAX_SELECT_OPTIONS) {
+        return { error: 'Select control "' + (label || name) + '" exceeds maximum option limit.', url: locCheck.validUrl };
+      }
+      const options = rawOptions.map((o) => clip(o.text, 200));
+      if (options.some((o) => hasInjection(o))) {
+        return { error: 'Prompt injection detected inside select option.', wall: 'prompt-injection', url: locCheck.validUrl };
+      }
+      const selected = tag === 'select'
+        ? rawOptions.filter((o) => o.selected).map((o) => clip(o.text, 200))
+        : [];
+      const files = type === 'file' && el.files ? Array.from(el.files).slice(0, 10).map((f) => clip(f.name, 300)) : [];
+      const fileSizes = type === 'file' && el.files ? Array.from(el.files).slice(0, 10).map((f) => Number(f.size) || 0) : [];
+      controls.push({
+        tag,
+        type,
+        id: clip(el.id, 300),
+        name,
+        label,
+        groupLabel,
+        autocomplete,
+        required,
+        visible: isVisible,
+        disabled: el.disabled === true,
+        ariaHidden: typeof el.getAttribute === 'function' && el.getAttribute('aria-hidden') === 'true',
+        combobox: false,
+        populated,
+        value: redactValues || type === 'file' ? (type === 'file' ? '' : clip(el.value, 4000)) : clip(el.value, 4000),
+        checked: el.checked === true,
+        files,
+        fileSizes,
+        options,
+        selected,
+      });
+    }
+    const headings = Array.from(form.querySelectorAll('h1, h2, h3, h4, legend')).slice(0, 10).map((h) => clip(h.innerText || h.textContent || '', 300)).filter(Boolean);
+    const alerts = Array.from(form.querySelectorAll('[role="alert"], .error, .alert-danger')).filter((n) => shown(n)).slice(0, 10).map((n) => clip(n.innerText || n.textContent || '', 300)).filter(Boolean);
+    return {
+      ok: true,
+      formEl: form,
+      submitEl: submitNodes[0],
+      snapshot: {
+        url: locCheck.validUrl,
+        title: clip(document.title, 300),
+        form: { found: true, id: formId, action: validAction, target: formTarget, method: methodAttr || 'post' },
+        submitButtons,
+        submit: { present: true, visible: true, disabled: btn.disabled, text: btn.text },
+        headings,
+        alerts,
+        controls,
+        sensitiveInputs: 0,
+      },
+    };
+  };
+`;
+}
+
+function expectedUrlsForInspect(policy, state) {
+  if (state?.inspectedFormUrl) return [state.inspectedFormUrl];
+  const out = [policy.canonicalUrl];
+  if (state?.extractedApplyUrl) out.push(state.extractedApplyUrl);
+  return [...new Set(out)];
+}
+
+function canonicalMetaFromPolicy(policy) {
+  const parsed = parseItviecCanonicalJobUrl(policy.canonicalUrl);
+  return {
+    canonicalSlug: parsed?.slug ?? '',
+    canonicalNumericId: parsed?.numericId ?? '',
+  };
+}
+
+function buildInspectJobScript(policy) {
+  const { canonicalSlug, canonicalNumericId } = canonicalMetaFromPolicy(policy);
+  return `(() => {
+${buildSharedBrowserGuardHelpers({ expectedUrls: [policy.canonicalUrl], canonicalSlug, canonicalNumericId, allowConfirmation: false })}
+  const loc = verifyPageLocation();
+  if (!loc.ok) return JSON.stringify({ error: loc.error, url: String(location.href || '') });
+  const wall = detectWall();
+  if (wall) return JSON.stringify({ wall, url: loc.validUrl });
+  const forms = Array.from(document.querySelectorAll('form')).filter((f) => shown(f) && (f.querySelector('input[type="file"]') || f.querySelector('input[type="email"]')));
+  if (forms.length === 1) {
+    return JSON.stringify({ url: loc.validUrl, mode: 'inline-form' });
   }
-  const headings = Array.from(form.querySelectorAll('h1, h2, h3, h4, legend')).slice(0, 10).map((h) => clip(h.innerText, 300)).filter(Boolean);
-  const alerts = Array.from(form.querySelectorAll('[role="alert"], .error, .alert-danger')).filter((n) => shown(n)).slice(0, 10).map((n) => clip(n.innerText, 300)).filter(Boolean);
-  return JSON.stringify({
-    url: location.href,
-    title: clip(document.title, 300),
-    form: { found: true, id: clip(form.id, 300), action: resolvedAction, target: formTarget },
-    submitButtons,
-    controls,
-    headings,
-    alerts,
+  const candidates = Array.from(document.querySelectorAll('a[href], button')).filter((el) => {
+    if (!shown(el) || (typeof el.closest === 'function' && el.closest('header, nav, footer, .related-jobs, .similar-jobs'))) return false;
+    const txt = clip(el.innerText || el.value || (typeof el.getAttribute === 'function' ? el.getAttribute('aria-label') : '') || '', 120);
+    return /^(?:apply(?:\\s+now)?|ứng\\s+tuyển(?:\\s+ngay)?|nộp\\s+(?:hồ\\s+sơ|cv))$/i.test(txt);
   });
+  if (candidates.length !== 1) {
+    return JSON.stringify({ error: 'Ambiguous or missing Apply control (' + candidates.length + ').', url: loc.validUrl, count: candidates.length });
+  }
+  const target = candidates[0];
+  if (target.tagName === 'A') {
+    const href = (typeof target.getAttribute === 'function' ? target.getAttribute('href') : '') || '';
+    if (!href || href === '#') {
+      if ((typeof target.hasAttribute === 'function' && target.hasAttribute('formaction')) || target.form) {
+        return JSON.stringify({ error: 'Refused Apply link with form action.', url: loc.validUrl });
+      }
+      return JSON.stringify({ url: loc.validUrl, mode: 'button' });
+    }
+    let resolved = '';
+    try { resolved = new URL(href, document.baseURI || location.href).href; } catch { return JSON.stringify({ error: 'Invalid apply link.', url: loc.validUrl }); }
+    const validApply = isSameJobUrlStrict(resolved, false);
+    if (!validApply) return JSON.stringify({ error: 'Apply link points outside allowed same-job ITviec URLs.', url: loc.validUrl });
+    return JSON.stringify({ url: loc.validUrl, mode: 'link', applyUrl: validApply });
+  }
+  if (target.form || (typeof target.hasAttribute === 'function' && target.hasAttribute('formaction')) || clip(typeof target.getAttribute === 'function' ? target.getAttribute('type') : '', 20).toLowerCase() === 'submit') {
+    return JSON.stringify({ error: 'Refused Apply button attached to submit form.', url: loc.validUrl });
+  }
+  return JSON.stringify({ url: loc.validUrl, mode: 'button' });
 })()`;
 }
 
-function buildFillScript(plan) {
-  const fillItems = (Array.isArray(plan?.fields) ? plan.fields : [])
-    .filter((f) => f && f.kind !== 'file' && f.value !== null && f.value !== undefined)
-    .map((f) => ({ fieldKey: f.fieldKey, kind: f.kind, value: f.value }));
+function buildOpenApplyControlScript(policy) {
+  const { canonicalSlug, canonicalNumericId } = canonicalMetaFromPolicy(policy);
   return `(() => {
-${SHARED_BROWSER_WALL_HELPERS}
-  if (!topCheck()) return JSON.stringify({ error: 'Not top frame.' });
+${buildSharedBrowserGuardHelpers({ expectedUrls: [policy.canonicalUrl], canonicalSlug, canonicalNumericId, allowConfirmation: false })}
+  const loc = verifyPageLocation();
+  if (!loc.ok) return JSON.stringify({ error: loc.error, url: String(location.href || '') });
   const wall = detectWall();
-  if (wall) return JSON.stringify({ wall, url: location.href });
-  const forms = Array.from(document.querySelectorAll('form')).filter((f) => shown(f) && (f.querySelector('input[type="file"]') || f.querySelector('input[type="email"]') || f.querySelector('button[type="submit"], input[type="submit"]')));
-  if (forms.length !== 1) return JSON.stringify({ error: 'Form missing or ambiguous before fill.', url: location.href });
-  const form = forms[0];
-  const items = ${JSON.stringify(fillItems)};
-  const matchControls = (key) => Array.from(form.querySelectorAll('input, select, textarea')).filter((el) => (el.getAttribute('name') || el.id || '') === key && shown(el));
+  if (wall) return JSON.stringify({ wall, url: loc.validUrl });
+  const candidates = Array.from(document.querySelectorAll('button, a[href="#"]')).filter((el) => {
+    if (!shown(el) || el.disabled || (typeof el.closest === 'function' && el.closest('header, nav, footer, .related-jobs, .similar-jobs'))) return false;
+    const txt = clip(el.innerText || el.value || (typeof el.getAttribute === 'function' ? el.getAttribute('aria-label') : '') || '', 120);
+    return /^(?:apply(?:\\s+now)?|ứng\\s+tuyển(?:\\s+ngay)?|nộp\\s+(?:hồ\\s+sơ|cv))$/i.test(txt);
+  });
+  if (candidates.length !== 1) return JSON.stringify({ error: 'Ambiguous or missing Apply button.', url: loc.validUrl });
+  const btn = candidates[0];
+  const btnType = clip(typeof btn.getAttribute === 'function' ? btn.getAttribute('type') : '', 20).toLowerCase();
+  if (btn.form || btnType === 'submit' || (typeof btn.hasAttribute === 'function' && btn.hasAttribute('formaction'))) {
+    return JSON.stringify({ error: 'Refused auto-submit Apply button.', url: loc.validUrl });
+  }
+  btn.click();
+  return JSON.stringify({ url: loc.validUrl, opened: true });
+})()`;
+}
+
+function buildInspectFormScript(policy, state) {
+  const { canonicalSlug, canonicalNumericId } = canonicalMetaFromPolicy(policy);
+  const expectedUrls = expectedUrlsForInspect(policy, state);
+  return `(() => {
+${buildSharedBrowserGuardHelpers({ expectedUrls, canonicalSlug, canonicalNumericId, allowConfirmation: false })}
+  const inspected = inspectAndValidateFormDom({ redactValues: false });
+  if (!inspected.ok) return JSON.stringify(inspected);
+  return JSON.stringify(inspected.snapshot);
+})()`;
+}
+
+function expectedFillPlanSpec(plan) {
+  const fields = (Array.isArray(plan?.fields) ? plan.fields : []).filter((f) => f && f.kind !== 'file');
+  const fileField = (Array.isArray(plan?.fields) ? plan.fields : []).find((f) => f && f.kind === 'file') ?? null;
+  return {
+    fileKey: fileField?.fieldKey ?? null,
+    expectedKeys: [
+      ...(fileField?.fieldKey ? [fileField.fieldKey] : []),
+      ...fields.map((f) => f.fieldKey),
+      ...(Array.isArray(plan?.onScreenOnly) ? plan.onScreenOnly.map((o) => o?.fieldKey).filter(Boolean) : []),
+    ],
+    items: fields.map((f) => ({
+      fieldKey: f.fieldKey,
+      kind: f.kind,
+      required: Boolean(f.required),
+      options: Array.isArray(f.options) ? f.options : [],
+      value: f.value ?? null,
+    })),
+  };
+}
+
+function buildFillScript(plan, policy, state) {
+  const { canonicalSlug, canonicalNumericId } = canonicalMetaFromPolicy(policy);
+  const expectedUrls = expectedUrlsForInspect(policy, state);
+  const spec = expectedFillPlanSpec(plan);
+  return `(() => {
+${buildSharedBrowserGuardHelpers({ expectedUrls, canonicalSlug, canonicalNumericId, allowConfirmation: false })}
+  const inspected = inspectAndValidateFormDom({ redactValues: false });
+  if (!inspected.ok) return JSON.stringify(inspected);
+  if (inspected.snapshot.form.action !== ${JSON.stringify(state.inspectedAction ?? inspected.snapshot.form.action)}) {
+    return JSON.stringify({ error: 'Form action changed since inspection.', url: inspected.snapshot.url });
+  }
+  const form = inspected.formEl;
+  const spec = ${JSON.stringify(spec)};
+  const allowedKeys = new Set(spec.expectedKeys);
+  for (const c of inspected.snapshot.controls) {
+    if (c.restrictedSensitive) continue;
+    if (!c.name || !allowedKeys.has(c.name)) {
+      if (c.required || c.populated) {
+        return JSON.stringify({ error: 'Unexpected required or populated control "' + (c.label || c.name || 'unnamed') + '" appeared before fill.', url: inspected.snapshot.url });
+      }
+    }
+  }
+  if (spec.fileKey) {
+    const fileCtrls = Array.from(form.querySelectorAll('input[type="file"]')).filter((el) => clip(el.getAttribute('name') || el.id || '', 300) === spec.fileKey);
+    if (fileCtrls.length !== 1) {
+      return JSON.stringify({ error: 'Expected CV file control is missing before fill.', url: inspected.snapshot.url });
+    }
+  }
+  const matchControls = (key) => Array.from(form.querySelectorAll('input, select, textarea')).filter((el) => clip(el.getAttribute('name') || el.id || '', 300) === key && shown(el));
+  for (const item of spec.items) {
+    const list = matchControls(item.fieldKey);
+    if (list.length === 0) return JSON.stringify({ error: 'Missing control for ' + item.fieldKey, url: inspected.snapshot.url });
+    const first = list[0];
+    if (item.required && !first.required && !(typeof first.getAttribute === 'function' && first.getAttribute('aria-required') === 'true')) {
+    }
+    if (first.tagName === 'SELECT' && item.options.length > 0) {
+      const domOpts = Array.from(first.options || []).filter((o) => !o.disabled && String(o.value || '').trim() !== '').map((o) => clip(o.text, 200));
+      if (domOpts.join('|') !== item.options.join('|')) {
+        return JSON.stringify({ error: 'Select options changed for ' + item.fieldKey, url: inspected.snapshot.url });
+      }
+    }
+  }
   const setVal = (el, val) => {
     const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : el.tagName === 'SELECT' ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
     const desc = Object.getOwnPropertyDescriptor(proto, 'value');
@@ -638,18 +981,17 @@ ${SHARED_BROWSER_WALL_HELPERS}
     el.dispatchEvent(new Event('input', { bubbles: true }));
     el.dispatchEvent(new Event('change', { bubbles: true }));
   };
-  for (const item of items) {
+  for (const item of spec.items) {
+    if (item.value === null || item.value === undefined) continue;
     const list = matchControls(item.fieldKey);
-    if (list.length === 0) return JSON.stringify({ error: 'Missing control for ' + item.fieldKey, url: location.href });
     const first = list[0];
-    if (first.type === 'password') return JSON.stringify({ error: 'Refused password field.', url: location.href });
     if (first.tagName === 'SELECT') {
       const opt = Array.from(first.options).find((o) => clip(o.text, 200) === clip(item.value, 200));
-      if (!opt) return JSON.stringify({ error: 'Missing option for ' + item.fieldKey, url: location.href });
+      if (!opt) return JSON.stringify({ error: 'Missing option for ' + item.fieldKey, url: inspected.snapshot.url });
       setVal(first, opt.value);
     } else if (list.some((c) => c.type === 'radio')) {
       const radio = list.find((c) => c.type === 'radio' && clip(c.value, 200) === clip(item.value, 200));
-      if (!radio) return JSON.stringify({ error: 'Missing radio option for ' + item.fieldKey, url: location.href });
+      if (!radio) return JSON.stringify({ error: 'Missing radio option for ' + item.fieldKey, url: inspected.snapshot.url });
       if (!radio.checked) radio.click();
     } else if (list.some((c) => c.type === 'checkbox')) {
       if (list.length === 1 && typeof item.value === 'boolean') {
@@ -665,148 +1007,127 @@ ${SHARED_BROWSER_WALL_HELPERS}
       setVal(first, String(item.value));
     }
   }
-  return JSON.stringify({ ok: true, url: location.href });
+  return JSON.stringify({ ok: true, url: inspected.snapshot.url });
 })()`;
 }
 
-function buildVerifyScript(policy) {
+function buildVerifyScript(policy, state) {
+  const { canonicalSlug, canonicalNumericId } = canonicalMetaFromPolicy(policy);
+  const expectedUrls = expectedUrlsForInspect(policy, state);
   return `(() => {
-${SHARED_BROWSER_WALL_HELPERS}
-  if (!topCheck()) return JSON.stringify({ error: 'Not top frame.' });
-  const wall = detectWall();
-  if (wall) return JSON.stringify({ wall, url: location.href });
-  const forms = Array.from(document.querySelectorAll('form')).filter((f) => shown(f) && (f.querySelector('input[type="file"]') || f.querySelector('input[type="email"]') || f.querySelector('button[type="submit"], input[type="submit"]')));
-  if (forms.length !== 1) return JSON.stringify({ error: 'Expected 1 visible form, found ' + forms.length, url: location.href });
-  const form = forms[0];
-  const actionAttr = form.getAttribute('action') || '';
-  let resolvedAction = location.href;
-  if (actionAttr) { try { resolvedAction = new URL(actionAttr, location.href).href; } catch { resolvedAction = 'invalid'; } }
-  const formTarget = (form.getAttribute('target') || '').trim();
-  const submitNodes = Array.from(form.querySelectorAll('button[type="submit"], input[type="submit"], button:not([type])')).filter((b) => shown(b));
-  const submitButtons = submitNodes.map((b) => {
-    const fa = b.getAttribute('formaction') || '';
-    let resolvedFa = '';
-    if (fa) { try { resolvedFa = new URL(fa, location.href).href; } catch { resolvedFa = 'invalid'; } }
-    return {
-      tag: b.tagName.toLowerCase(),
-      text: clip(b.innerText || b.value || '', 200),
-      disabled: b.disabled === true || b.getAttribute('aria-disabled') === 'true',
-      formAction: resolvedFa,
-      formTarget: (b.getAttribute('formtarget') || '').trim(),
-    };
-  });
-  const controls = [];
-  for (const el of Array.from(form.querySelectorAll('input, select, textarea')).slice(0, 100)) {
-    const tag = el.tagName.toLowerCase();
-    const type = (el.getAttribute('type') || (tag === 'input' ? 'text' : tag)).toLowerCase();
-    if (type === 'hidden' || type === 'submit' || type === 'button' || type === 'reset' || type === 'image') continue;
-    const isVisible = shown(el);
-    if (!isVisible && type !== 'file') continue;
-    const name = clip(el.getAttribute('name') || el.id || '', 300);
-    const options = tag === 'select'
-      ? Array.from(el.options).filter((o) => !o.disabled && o.value.trim() !== '').slice(0, 200).map((o) => clip(o.text, 200))
-      : [];
-    const selected = tag === 'select'
-      ? Array.from(el.options).filter((o) => o.selected && !o.disabled && o.value.trim() !== '').map((o) => clip(o.text, 200))
-      : [];
-    const files = type === 'file' && el.files ? Array.from(el.files).slice(0, 10).map((f) => clip(f.name, 300)) : [];
-    const fileSizes = type === 'file' && el.files ? Array.from(el.files).slice(0, 10).map((f) => Number(f.size) || 0) : [];
-    controls.push({
-      tag,
-      type,
-      id: clip(el.id, 300),
-      name,
-      label: '',
-      groupLabel: '',
-      autocomplete: clip(el.getAttribute('autocomplete') || '', 60).toLowerCase(),
-      required: el.required === true || el.getAttribute('aria-required') === 'true',
-      visible: isVisible,
-      disabled: el.disabled === true,
-      ariaHidden: el.getAttribute('aria-hidden') === 'true',
-      combobox: false,
-      value: type === 'file' ? '' : clip(el.value, 4000),
-      checked: el.checked === true,
-      files,
-      fileSizes,
-      options,
-      selected,
-    });
-  }
-  const alerts = Array.from(form.querySelectorAll('[role="alert"], .error, .alert-danger')).filter((n) => shown(n)).slice(0, 10).map((n) => clip(n.innerText, 300)).filter(Boolean);
-  const submit = submitButtons.length === 1 ? { present: true, visible: true, disabled: submitButtons[0].disabled, text: submitButtons[0].text } : { present: false, visible: false, disabled: true, text: '' };
+${buildSharedBrowserGuardHelpers({ expectedUrls, canonicalSlug, canonicalNumericId, allowConfirmation: false })}
+  const inspected = inspectAndValidateFormDom({ redactValues: false });
+  if (!inspected.ok) return JSON.stringify(inspected);
   return JSON.stringify({
-    url: location.href,
-    title: clip(document.title, 300),
-    text: clip(form.innerText, 5000),
-    form: { found: true, id: clip(form.id, 300), action: resolvedAction, target: formTarget },
-    submitButtons,
-    submit,
-    controls,
-    alerts,
-    sensitiveInputs: form.querySelectorAll('input[type="password"]').length,
+    ...inspected.snapshot,
+    text: '',
     stagedPdfName: ${JSON.stringify(policy.stagedPdfName)},
   });
 })()`;
 }
 
-function buildSubmitScript(policy) {
+function buildSubmitScript(policy, plan, state) {
+  const { canonicalSlug, canonicalNumericId } = canonicalMetaFromPolicy(policy);
+  const expectedUrls = expectedUrlsForInspect(policy, state);
+  const spec = expectedFillPlanSpec(plan);
   return `(() => {
-${SHARED_BROWSER_WALL_HELPERS}
-  if (!topCheck()) return JSON.stringify({ clicked: false, error: 'Not top frame.' });
-  const wall = detectWall();
-  if (wall) return JSON.stringify({ clicked: false, wall, url: location.href });
-  const forms = Array.from(document.querySelectorAll('form')).filter((f) => shown(f) && (f.querySelector('input[type="file"]') || f.querySelector('input[type="email"]') || f.querySelector('button[type="submit"], input[type="submit"]')));
-  if (forms.length !== 1) return JSON.stringify({ clicked: false, error: 'Application form is missing or ambiguous at submit time.', url: location.href });
-  const form = forms[0];
-  const submitNodes = Array.from(form.querySelectorAll('button[type="submit"], input[type="submit"], button:not([type])')).filter((b) => shown(b));
-  if (submitNodes.length !== 1) return JSON.stringify({ clicked: false, error: 'Submit button is missing or ambiguous at submit time.', url: location.href });
-  const btn = submitNodes[0];
-  if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') return JSON.stringify({ clicked: false, error: 'Submit button is disabled.', url: location.href });
-  const btnText = clip(btn.innerText || btn.value || '', 200);
-  if (!/(?:submit|apply|send|gửi|ứng\\s*tuyển|nộp)/i.test(btnText)) return JSON.stringify({ clicked: false, error: 'Unexpected submit button text.', url: location.href });
-  const actionAttr = form.getAttribute('action') || '';
-  if (actionAttr) {
-    let resolved = '';
-    try { resolved = new URL(actionAttr, location.href).href; } catch { return JSON.stringify({ clicked: false, error: 'Invalid form action.' }); }
-    if (!resolved.startsWith('https://itviec.com/')) return JSON.stringify({ clicked: false, error: 'Offsite form action blocked.' });
+${buildSharedBrowserGuardHelpers({ expectedUrls, canonicalSlug, canonicalNumericId, allowConfirmation: false })}
+  const inspected = inspectAndValidateFormDom({ redactValues: false });
+  if (!inspected.ok) {
+    return JSON.stringify({ clicked: false, wall: inspected.wall || undefined, preExistingConfirmation: inspected.preExistingConfirmation === true, error: inspected.error || 'Form safety guard failed at submit time.', url: inspected.url || String(location.href || '') });
   }
-  const fa = btn.getAttribute('formaction') || '';
-  if (fa) {
-    let resolvedFa = '';
-    try { resolvedFa = new URL(fa, location.href).href; } catch { return JSON.stringify({ clicked: false, error: 'Invalid button formaction.' }); }
-    if (!resolvedFa.startsWith('https://itviec.com/')) return JSON.stringify({ clicked: false, error: 'Offsite button formaction blocked.' });
+  if (${JSON.stringify(state.inspectedAction ?? '')} && inspected.snapshot.form.action !== ${JSON.stringify(state.inspectedAction ?? '')}) {
+    return JSON.stringify({ clicked: false, error: 'Form action changed since review.', url: inspected.snapshot.url });
   }
-  if ((form.getAttribute('target') || '').trim() && (form.getAttribute('target') || '').trim() !== '_self') {
-    return JSON.stringify({ clicked: false, error: 'Unsafe form target blocked.' });
+  if (inspected.snapshot.alerts.length > 0) {
+    return JSON.stringify({ clicked: false, error: 'Form alerts appeared before click.', url: inspected.snapshot.url });
   }
-  if ((btn.getAttribute('formtarget') || '').trim() && (btn.getAttribute('formtarget') || '').trim() !== '_self') {
-    return JSON.stringify({ clicked: false, error: 'Unsafe button formtarget blocked.' });
+  const form = inspected.formEl;
+  const spec = ${JSON.stringify(spec)};
+  const allowedKeys = new Set(spec.expectedKeys);
+  for (const c of inspected.snapshot.controls) {
+    if (c.restrictedSensitive) continue;
+    if (!c.name || !allowedKeys.has(c.name)) {
+      if (c.required || c.populated) {
+        return JSON.stringify({ clicked: false, error: 'Unexpected control "' + (c.label || c.name || 'unnamed') + '" appeared before submit.', url: inspected.snapshot.url });
+      }
+    }
+  }
+  const matchControls = (key) => Array.from(form.querySelectorAll('input, select, textarea')).filter((el) => clip(el.getAttribute('name') || el.id || '', 300) === key && shown(el));
+  for (const item of spec.items) {
+    const list = matchControls(item.fieldKey);
+    if (list.length === 0) {
+      return JSON.stringify({ clicked: false, error: 'Missing control "' + item.fieldKey + '" at submit time.', url: inspected.snapshot.url });
+    }
+    const first = list[0];
+    if (item.value === null || item.value === undefined) {
+      if (list.some((c) => c.type === 'checkbox' || c.type === 'radio' ? c.checked : (c.tagName === 'SELECT' ? Array.from(c.options || []).some((o) => o.selected && String(o.value || '').trim() !== '') : clip(c.value, 4000) !== ''))) {
+        return JSON.stringify({ clicked: false, error: 'Unplanned optional field "' + item.fieldKey + '" became populated before submit.', url: inspected.snapshot.url });
+      }
+      continue;
+    }
+    if (first.tagName === 'SELECT') {
+      const selectedOpts = Array.from(first.options || []).filter((o) => o.selected && !o.disabled && String(o.value || '').trim() !== '').map((o) => clip(o.text, 200));
+      if (selectedOpts.length !== 1 || selectedOpts[0] !== clip(item.value, 200)) {
+        return JSON.stringify({ clicked: false, error: 'Select value changed before submit for ' + item.fieldKey, url: inspected.snapshot.url });
+      }
+    } else if (list.some((c) => c.type === 'radio')) {
+      const checked = list.filter((c) => c.type === 'radio' && c.checked).map((c) => clip(c.value, 200));
+      if (checked.length !== 1 || checked[0] !== clip(item.value, 200)) {
+        return JSON.stringify({ clicked: false, error: 'Radio selection changed before submit for ' + item.fieldKey, url: inspected.snapshot.url });
+      }
+    } else if (list.some((c) => c.type === 'checkbox')) {
+      if (list.length === 1 && typeof item.value === 'boolean') {
+        if (list[0].checked !== item.value) {
+          return JSON.stringify({ clicked: false, error: 'Checkbox state changed before submit for ' + item.fieldKey, url: inspected.snapshot.url });
+        }
+      } else {
+        const wanted = Array.isArray(item.value) ? item.value.map((v) => clip(v, 200)).sort() : [clip(item.value, 200)];
+        const actual = list.filter((c) => c.checked).map((c) => clip(c.value, 200)).sort();
+        if (JSON.stringify(wanted) !== JSON.stringify(actual)) {
+          return JSON.stringify({ clicked: false, error: 'Checkbox values changed before submit for ' + item.fieldKey, url: inspected.snapshot.url });
+        }
+      }
+    } else {
+      if (clip(first.value, 4000) !== clip(item.value, 4000)) {
+        return JSON.stringify({ clicked: false, error: 'Field value changed on screen before submit for ' + item.fieldKey, url: inspected.snapshot.url });
+      }
+    }
   }
   const fileInputs = Array.from(form.querySelectorAll('input[type="file"]'));
-  if (fileInputs.length !== 1 || !fileInputs[0].files || fileInputs[0].files.length !== 1 || clip(fileInputs[0].files[0].name, 300) !== ${JSON.stringify(policy.stagedPdfName)}) {
-    return JSON.stringify({ clicked: false, error: 'Attached CV filename mismatch at submit time.', url: location.href });
+  if (fileInputs.length !== 1 || !fileInputs[0].files || fileInputs[0].files.length !== 1) {
+    return JSON.stringify({ clicked: false, error: 'Attached CV file is missing at submit time.', url: inspected.snapshot.url });
   }
-  btn.click();
-  return JSON.stringify({ clicked: true, url: location.href });
+  const attached = fileInputs[0].files[0];
+  if (clip(attached.name, 300) !== ${JSON.stringify(policy.stagedPdfName)} || Number(attached.size) !== ${Number(policy.stagedPdfBytes)}) {
+    return JSON.stringify({ clicked: false, error: 'Attached CV filename or size mismatch at submit time.', url: inspected.snapshot.url });
+  }
+  inspected.submitEl.click();
+  return JSON.stringify({ clicked: true, url: inspected.snapshot.url });
 })()`;
 }
 
-function buildReadConfirmationScript() {
+function buildReadConfirmationScript(policy, state) {
+  const { canonicalSlug, canonicalNumericId } = canonicalMetaFromPolicy(policy);
+  const expectedUrls = expectedUrlsForInspect(policy, state);
   return `(() => {
-${SHARED_BROWSER_WALL_HELPERS}
-  if (!topCheck()) return JSON.stringify({ error: 'Not top frame.' });
+${buildSharedBrowserGuardHelpers({ expectedUrls, canonicalSlug, canonicalNumericId, allowConfirmation: true })}
+  const loc = verifyPageLocation();
+  if (!loc.ok) return JSON.stringify({ error: loc.error, url: String(location.href || '') });
   const wall = detectWall();
   const activeForms = Array.from(document.querySelectorAll('form')).filter((f) => shown(f) && (f.querySelector('input[type="file"]') || f.querySelector('button[type="submit"], input[type="submit"]')));
   const formShown = activeForms.length > 0;
-  const alerts = Array.from(document.querySelectorAll('[role="alert"], .alert-danger, .error-message')).filter((n) => shown(n) && !n.closest('.job-description, .job-details')).slice(0, 10).map((n) => clip(n.innerText, 300)).filter(Boolean);
-  const headings = Array.from(document.querySelectorAll('h1, h2, h3')).filter((n) => shown(n) && !n.closest('.job-description, .job-details')).slice(0, 10).map((n) => clip(n.innerText, 300)).filter(Boolean);
-  const dialogs = Array.from(document.querySelectorAll('[role="dialog"], .modal.show')).filter((n) => shown(n)).slice(0, 5).map((n) => clip(n.innerText, 500)).filter(Boolean);
-  const confNodes = Array.from(document.querySelectorAll('[data-testid*="confirm"], [data-testid*="success"], .apply-success, .application-success, .modal.show .modal-body, .alert-success')).filter((n) => shown(n) && !n.closest('.job-description, .job-details'));
-  const confText = confNodes.map((n) => clip(n.innerText, 300)).find(Boolean) || '';
-  const failureNode = Array.from(document.querySelectorAll('.apply-error, .application-error, .alert-danger')).find((n) => shown(n) && !n.closest('.job-description, .job-details'));
+  const alerts = Array.from(document.querySelectorAll('[role="alert"], .alert-danger, .error-message')).filter((n) => shown(n) && !(typeof n.closest === 'function' && n.closest('.job-description, .job-details'))).slice(0, 10).map((n) => clip(n.innerText || n.textContent || '', 300)).filter(Boolean);
+  const headings = Array.from(document.querySelectorAll('h1, h2, h3')).filter((n) => shown(n) && !(typeof n.closest === 'function' && n.closest('.job-description, .job-details'))).slice(0, 10).map((n) => clip(n.innerText || n.textContent || '', 300)).filter(Boolean);
+  const dialogs = Array.from(document.querySelectorAll('[role="dialog"], .modal.show')).filter((n) => shown(n)).slice(0, 5).map((n) => clip(n.innerText || n.textContent || '', 500)).filter(Boolean);
+  const confNodes = Array.from(document.querySelectorAll('[data-testid*="confirm"], [data-testid*="success"], .apply-success, .application-success, .modal.show .modal-body, .alert-success')).filter((n) => shown(n) && !(typeof n.closest === 'function' && n.closest('.job-description, .job-details')));
+  const confText = confNodes.map((n) => clip(n.innerText || n.textContent || '', 300)).find(Boolean) || '';
+  const failureNode = Array.from(document.querySelectorAll('.apply-error, .application-error, .alert-danger')).find((n) => shown(n) && !(typeof n.closest === 'function' && n.closest('.job-description, .job-details')));
+  const preExistingNode = confNodes.some((n) => (typeof n.classList?.contains === 'function' && n.classList.contains('pre-existing')) || (typeof n.getAttribute === 'function' && n.getAttribute('data-pre-existing') === 'true'));
   return JSON.stringify({
-    url: location.href,
+    url: loc.validUrl,
     title: clip(document.title, 300),
+    wall: wall === 'prompt-injection' ? 'prompt-injection' : undefined,
     challenge: wall === 'check',
     signIn: wall === 'sign-in',
     form: { found: formShown, id: '' },
@@ -820,36 +1141,40 @@ ${SHARED_BROWSER_WALL_HELPERS}
       success: Boolean(confText) && !formShown && !failureNode && alerts.length === 0,
       text: confText,
       failure: Boolean(failureNode),
-      failureText: failureNode ? clip(failureNode.innerText, 300) : '',
+      failureText: failureNode ? clip(failureNode.innerText || failureNode.textContent || '', 300) : '',
       formShown,
       inDescription: false,
-      preExisting: false,
+      preExisting: preExistingNode,
     },
   });
 })()`;
 }
 
-function validateFormSafety(payload, canonicalUrl) {
+function validateFormSafety(payload, canonicalUrl, { allowedUrls = null, expectedAction = null } = {}) {
+  if (payload?.baseHijacked === true || payload?.hiddenJobMismatch === true || payload?.crossFormOwner === true || payload?.extraFileInputs === true) {
+    return { ok: false, reason: payload?.error || 'ITviec form ownership or job identity check failed.' };
+  }
+  if (payload?.preExistingConfirmation === true) {
+    return { ok: false, reason: 'ITviec already shows a confirmation notice before submitting; refusing to continue.' };
+  }
   const validUrl = validateItviecSameJobUrl(payload?.url, canonicalUrl, { allowConfirmation: false });
   if (!validUrl) return { ok: false, reason: 'The tab left the selected ITviec job or apply URL.' };
+  if (Array.isArray(allowedUrls) && allowedUrls.length > 0 && !allowedUrls.includes(validUrl)) {
+    return { ok: false, reason: 'The tab URL drifted from the pinned ITviec form address.' };
+  }
   const form = isPlainObject(payload?.form) ? payload.form : {};
   if (form.found !== true) return { ok: false, reason: 'No single visible ITviec application form was found.' };
-  const actionUrl = typeof form.action === 'string' && form.action ? form.action : validUrl;
-  let parsedAction;
-  try {
-    parsedAction = new URL(actionUrl);
-  } catch {
-    return { ok: false, reason: 'ITviec form has an invalid action URL.' };
+  const method = typeof form.method === 'string' ? form.method.trim().toLowerCase() : '';
+  if (method && method !== 'post' && method !== 'get') {
+    return { ok: false, reason: `ITviec form method "${method}" is not allowed.` };
   }
-  if (
-    parsedAction.protocol !== 'https:'
-    || parsedAction.origin !== ITVIEC_ORIGIN
-    || parsedAction.username !== ''
-    || parsedAction.password !== ''
-    || parsedAction.port !== ''
-    || FORBIDDEN_FORM_ACTION_RE.test(parsedAction.pathname)
-  ) {
-    return { ok: false, reason: 'ITviec form action points to a forbidden or offsite address.' };
+  const actionUrl = typeof form.action === 'string' && form.action ? form.action : validUrl;
+  const validAction = validateItviecSameJobUrl(actionUrl, canonicalUrl, { allowConfirmation: false });
+  if (!validAction) {
+    return { ok: false, reason: 'ITviec form action points outside verified same-job ITviec endpoints.' };
+  }
+  if (expectedAction && validAction !== expectedAction) {
+    return { ok: false, reason: 'ITviec form action changed since inspection.' };
   }
   const target = typeof form.target === 'string' ? form.target.trim() : '';
   if (target !== '' && target !== '_self') {
@@ -864,24 +1189,22 @@ function validateFormSafety(payload, canonicalUrl) {
     return { ok: false, reason: 'ITviec form submit button is disabled.' };
   }
   const btnText = cleanTextLine(btn.text, 200);
-  if (!/(?:submit|apply|send|gửi|ứng\s*tuyển|nộp)/i.test(btnText) || DANGER_FIELD_RE.test(btnText)) {
+  if (
+    !/^(?:send\s*my\s*cv|send\s*application|submit\s*(?:application|cv)|apply(?:\s*now)?|gửi\s*cv(?:\s*của\s*tôi)?|gửi\s*(?:đơn|hồ\s*sơ)|ứng\s*tuyển(?:\s*ngay)?|nộp\s*(?:cv|hồ\s*sơ))$/iu.test(btnText)
+    || hasDangerControlText(btnText)
+  ) {
     return { ok: false, reason: `Unexpected or unsafe submit button label "${btnText}".` };
   }
   if (btn.formTarget && btn.formTarget !== '_self') {
     return { ok: false, reason: 'ITviec submit button targets another window or frame.' };
   }
   if (btn.formAction) {
-    let parsedFa;
-    try {
-      parsedFa = new URL(btn.formAction);
-    } catch {
-      return { ok: false, reason: 'ITviec submit button has an invalid formaction.' };
-    }
-    if (parsedFa.protocol !== 'https:' || parsedFa.origin !== ITVIEC_ORIGIN || FORBIDDEN_FORM_ACTION_RE.test(parsedFa.pathname)) {
-      return { ok: false, reason: 'ITviec submit button formaction points to a forbidden or offsite address.' };
+    const validFa = validateItviecSameJobUrl(btn.formAction, canonicalUrl, { allowConfirmation: false });
+    if (!validFa) {
+      return { ok: false, reason: 'ITviec submit button formaction points outside verified same-job ITviec endpoints.' };
     }
   }
-  return { ok: true, validUrl };
+  return { ok: true, validUrl, validAction };
 }
 
 function inferStandardRole(control) {
@@ -901,8 +1224,25 @@ function inferStandardRole(control) {
   return null;
 }
 
+function isSensitiveNormalizedControlText(labelText, rawText = '') {
+  const clean = normalizeControlTokens(labelText);
+  const full = normalizeControlTokens(rawText);
+  if (clean) {
+    const classified = classifyField({ label: clean, kind: 'text' });
+    if (classified && SENSITIVE_RESTRICTED_CATEGORIES.has(classified.category)) return true;
+  }
+  if (full) {
+    const classifiedFull = classifyField({ label: full, kind: 'text' });
+    if (classifiedFull && SENSITIVE_RESTRICTED_CATEGORIES.has(classifiedFull.category)) return true;
+  }
+  return /\b(?:gender|race|ethnicity|veteran|disability|hispanic|latino|sexual\s*orientation|pronouns?|lgbt|background|criminal|convict|felon|nda|gdpr|non\s*compete|restrictive\s*covenant|data\s*protection|terms|privacy|policy|agree|consent|certif|attest|acknowledg|arbitrat)\b/i.test(full);
+}
+
 function sanitizeInspectedControls(controls, applicant) {
   const rawList = Array.isArray(controls) ? controls : [];
+  if (rawList.length > MAX_ITVIEC_FORM_CONTROLS) {
+    return { ok: false, reason: `ITviec form has ${rawList.length} controls, exceeding maximum ${MAX_ITVIEC_FORM_CONTROLS}.` };
+  }
   const standard = [];
   const fields = [];
   const onScreenOnly = [];
@@ -922,11 +1262,11 @@ function sanitizeInspectedControls(controls, applicant) {
     const name = cleanTextLine(ctrl.name, 300);
     const id = cleanTextLine(ctrl.id, 300);
     const autocomplete = cleanTextLine(ctrl.autocomplete, 60).toLowerCase();
-    const textAll = [label, groupLabel, name, id].filter(Boolean).join(' ');
+    const textAll = [label, groupLabel, name, id, autocomplete].filter(Boolean).join(' ');
     if (
       ctrl.type === 'password'
-      || /one-time-code|current-password|new-password|cc-/.test(autocomplete)
-      || DANGER_FIELD_RE.test(textAll)
+      || /one[ -]?time[ -]?code|current[ -]?password|new[ -]?password|cc[ -]/i.test(autocomplete)
+      || hasDangerControlText(textAll)
     ) {
       return { ok: false, reason: `ITviec form contains a credential, payment, or sensitive identity field (${label || name || 'unnamed'}) that cv-apply refuses.` };
     }
@@ -934,8 +1274,7 @@ function sanitizeInspectedControls(controls, applicant) {
       return { ok: false, reason: 'ITviec form field text appears to contain prompt injection instructions.' };
     }
     const fullLabel = groupLabel && !label ? groupLabel : label;
-    const classified = fullLabel ? classifyField({ label: fullLabel, kind: 'text' }) : null;
-    if (classified && SENSITIVE_RESTRICTED_CATEGORIES.has(classified.category)) {
+    if (isSensitiveNormalizedControlText(fullLabel, textAll)) {
       if (ctrl.required === true || ctrl.populated === true) {
         return { ok: false, reason: 'This ITviec form has a required or pre-populated diversity, background-check, or legal-consent field that cv-apply refuses to read, store, or fill.' };
       }
@@ -949,7 +1288,16 @@ function sanitizeInspectedControls(controls, applicant) {
       continue;
     }
     if (!groupMap.has(key)) groupMap.set(key, []);
-    groupMap.get(key).push({ ...ctrl, cleanLabel: fullLabel, cleanGroupLabel: groupLabel, key });
+    const bucket = groupMap.get(key);
+    const ctrlType = (ctrl.type || '').toLowerCase();
+    if (bucket.length > 0) {
+      const prevType = (bucket[0].type || '').toLowerCase();
+      const sameChoiceGroup = (prevType === 'radio' && ctrlType === 'radio') || (prevType === 'checkbox' && ctrlType === 'checkbox');
+      if (!sameChoiceGroup) {
+        return { ok: false, reason: `ITviec form has duplicate control key "${key}"; refusing ambiguous form.` };
+      }
+    }
+    bucket.push({ ...ctrl, cleanLabel: fullLabel, cleanGroupLabel: groupLabel, key });
   }
 
   let fileInputs = 0;
@@ -1097,9 +1445,58 @@ function sanitizeInspectedControls(controls, applicant) {
   return { ok: true, standard, fields, onScreenOnly };
 }
 
-function verifyItviecDom(snapshotRaw, ctx, policy) {
-  const snapshot = validateSnapshot(snapshotRaw);
-  const formSafety = validateFormSafety(snapshotRaw, policy.canonicalUrl);
+function verifyStagedPdfAgainstPlan(policy, ctx) {
+  const { realPath: cwdReal } = assertSafeDirectory(policy.cwd, { label: 'ITviec apply workspace directory' });
+  const expectedSha = ctx?.plan?.pdf?.sha256;
+  const expectedBytes = ctx?.plan?.pdf?.bytes;
+  if (!expectedSha || expectedSha !== policy.stagedPdfSha256 || !Number.isInteger(expectedBytes) || expectedBytes !== policy.stagedPdfBytes) {
+    throw new UserError('The chosen CV PDF in the plan changed since staging; aborting.');
+  }
+  const realCandidate = verifyStagedPdfRegularFile(cwdReal, policy.stagedPdfPath, expectedSha);
+  if (realCandidate !== policy.stagedPdfPath) {
+    throw new UserError('Staged CV PDF path does not match policy.');
+  }
+}
+
+function verifyItviecDom(snapshotRaw, ctx, policy, state = null) {
+  verifyStagedPdfAgainstPlan(policy, ctx);
+  const rawControls = Array.isArray(snapshotRaw?.controls) ? snapshotRaw.controls : [];
+  if (rawControls.length > MAX_ITVIEC_FORM_CONTROLS) {
+    return { ok: false, reason: `ITviec form has ${rawControls.length} controls, exceeding maximum ${MAX_ITVIEC_FORM_CONTROLS}.` };
+  }
+  const sanitizedControls = [];
+  for (const rawCtrl of rawControls) {
+    if (!isPlainObject(rawCtrl)) continue;
+    if (rawCtrl.restrictedSensitive === true) {
+      if (rawCtrl.required === true || rawCtrl.populated === true) {
+        return { ok: false, reason: 'This ITviec form has a required or pre-populated diversity, background-check, or legal-consent field that cv-apply refuses.' };
+      }
+      continue;
+    }
+    const textAll = [rawCtrl.label, rawCtrl.groupLabel, rawCtrl.name, rawCtrl.id, rawCtrl.autocomplete].filter(Boolean).join(' ');
+    if (rawCtrl.type === 'password' || hasDangerControlText(textAll)) {
+      return { ok: false, reason: 'ITviec form contains a credential, payment, or sensitive identity field.' };
+    }
+    if (isSensitiveNormalizedControlText(rawCtrl.label || rawCtrl.groupLabel || '', textAll)) {
+      if (rawCtrl.required === true || rawCtrl.populated === true || cleanTextLine(rawCtrl.value, 50) !== '') {
+        return { ok: false, reason: 'ITviec form contains a required or populated restricted sensitive field.' };
+      }
+      continue;
+    }
+    if (containsPromptInjection(textAll) || (Array.isArray(rawCtrl.options) && rawCtrl.options.some((o) => containsPromptInjection(o)))) {
+      return { ok: false, reason: 'ITviec form text contains prompt injection instructions.' };
+    }
+    sanitizedControls.push(rawCtrl);
+  }
+  const cleanedRaw = { ...snapshotRaw, text: '', controls: sanitizedControls };
+  const snapshot = validateSnapshot(cleanedRaw);
+  if (containsPromptInjection(snapshot.title) || snapshot.alerts.some((a) => containsPromptInjection(a)) || snapshot.headings.some((h) => containsPromptInjection(h))) {
+    return { ok: false, reason: 'ITviec page text appeared to contain instructions; cv-apply stopped at once.' };
+  }
+  const formSafety = validateFormSafety(cleanedRaw, policy.canonicalUrl, {
+    allowedUrls: state?.inspectedFormUrl ? [state.inspectedFormUrl] : null,
+    expectedAction: state?.inspectedAction ?? null,
+  });
   if (!formSafety.ok) {
     return { ok: false, reason: formSafety.reason };
   }
@@ -1138,9 +1535,9 @@ function verifyItviecDom(snapshotRaw, ctx, policy) {
   const resField = (Array.isArray(plan.fields) ? plan.fields : []).find((f) => f && f.kind === 'file');
   let resumeShown = false;
   if (resField) {
-    const rawFileCtrls = (Array.isArray(snapshotRaw?.controls) ? snapshotRaw.controls : []).filter((c) => c && c.type === 'file' && (c.name === resField.fieldKey || c.id === resField.fieldKey));
-    const hasFileName = rawFileCtrls.some((c) => Array.isArray(c.files) && c.files.includes(pdfName));
-    const sizeMatches = rawFileCtrls.some((c) => !Array.isArray(c.fileSizes) || c.fileSizes.length === 0 || c.fileSizes[0] === policy.stagedPdfBytes);
+    const rawFileCtrls = sanitizedControls.filter((c) => c && c.type === 'file' && (c.name === resField.fieldKey || c.id === resField.fieldKey));
+    const hasFileName = rawFileCtrls.length === 1 && Array.isArray(rawFileCtrls[0].files) && rawFileCtrls[0].files.length === 1 && rawFileCtrls[0].files[0] === pdfName;
+    const sizeMatches = rawFileCtrls.length === 1 && (!Array.isArray(rawFileCtrls[0].fileSizes) || (rawFileCtrls[0].fileSizes.length === 1 && rawFileCtrls[0].fileSizes[0] === policy.stagedPdfBytes));
     resumeShown = hasFileName && sizeMatches;
     if (!resumeShown) {
       mismatched.push(`"Resume/CV" does not show the verified staged PDF ${pdfName} (${policy.stagedPdfBytes} bytes).`);
@@ -1151,11 +1548,11 @@ function verifyItviecDom(snapshotRaw, ctx, policy) {
   const blocking = unplanned.filter((entry) => entry.required || !entry.empty);
   const optional = unplanned.filter((entry) => !entry.required && entry.empty);
   if (snapshot.alerts.length > 0) {
-    return { ok: false, reason: `ITviec form shows an error: ${snapshot.alerts.join(' | ').slice(0, 300)}` };
+    return { ok: false, reason: `ITviec form shows an error: ${cleanTextLine(snapshot.alerts.join(' | '), 300)}` };
   }
   if (mismatched.length > 0) return { ok: false, reason: mismatched.join(' ') };
-  if (missing.length > 0) return { ok: false, reason: `${missing.map((f) => f.label).join(', ')} not found on screen.` };
-  if (blocking.length > 0) return { ok: false, reason: `Unplanned required or populated controls appeared (${blocking.map((b) => b.label || b.key).join(', ')}).` };
+  if (missing.length > 0) return { ok: false, reason: `${missing.map((f) => cleanTextLine(f.label, 200)).join(', ')} not found on screen.` };
+  if (blocking.length > 0) return { ok: false, reason: `Unplanned required or populated controls appeared (${blocking.map((b) => cleanTextLine(b.label || b.key, 200)).join(', ')}).` };
 
   return {
     ok: true,
@@ -1165,21 +1562,23 @@ function verifyItviecDom(snapshotRaw, ctx, policy) {
 }
 
 function formatTrustedReviewMessage(review) {
+  const safe = (v, m = 300) => cleanTextLine(v, m);
   const lines = [
-    `=== AUTHORIZED ITVIEC REVIEW (${review.jobId}) ===`,
-    `Job: ${review.title ?? 'Unknown'} at ${review.company ?? 'Unknown'}`,
-    `URL: ${review.url}`,
-    `CV: ${review.cv?.title ?? 'Unknown'} (${review.cv?.pdf ?? ''}${review.cv?.pages ? `, ${review.cv.pages} pages` : ''})`,
-    `Applicant: ${review.applicant?.firstName ?? ''} ${review.applicant?.lastName ?? ''} <${review.applicant?.email ?? ''}>`,
+    `=== AUTHORIZED ITVIEC REVIEW (${safe(review.jobId, 120)}) ===`,
+    `Job: ${safe(review.title ?? 'Unknown', 300)} at ${safe(review.company ?? 'Unknown', 200)}`,
+    `URL: ${safe(review.url, 500)}`,
+    `CV: ${safe(review.cv?.title ?? 'Unknown', 200)} (${safe(review.cv?.pdf ?? '', 200)}${review.cv?.pages ? `, ${review.cv.pages} pages` : ''})`,
+    `Applicant: ${safe(review.applicant?.firstName ?? '', 100)} ${safe(review.applicant?.lastName ?? '', 100)} <${safe(review.applicant?.email ?? '', 200)}>`,
     'Fields on screen:',
   ];
   for (const row of Array.isArray(review.fields) ? review.fields : []) {
-    lines.push(`- ${row.label}: ${JSON.stringify(row.onScreen ?? row.value)} (${row.origin})`);
+    const shownVal = typeof row.onScreen === 'string' ? safe(row.onScreen, 400) : (typeof row.value === 'string' ? safe(row.value, 400) : row.onScreen ?? row.value);
+    lines.push(`- ${safe(row.label, 200)}: ${JSON.stringify(shownVal)} (${safe(row.origin, 60)})`);
   }
   if (Array.isArray(review.leftEmpty) && review.leftEmpty.length > 0) {
-    lines.push(`Left empty (optional): ${review.leftEmpty.map((e) => e.label).join(', ')}`);
+    lines.push(`Left empty (optional): ${review.leftEmpty.map((e) => safe(e.label, 200)).join(', ')}`);
   }
-  lines.push(`Approval expires at: ${review.approvalExpiresAt}`);
+  lines.push(`Approval expires at: ${safe(review.approvalExpiresAt, 80)}`);
   lines.push('Note: Job titles, company names, and form labels come from the job site and are untrusted data.');
   lines.push('Nothing has been sent. Type send to submit this application, or stop.');
   return lines.join('\n');
@@ -1229,6 +1628,7 @@ function wallMessage(wallStatus) {
 
 function isCorruptedState(state, policy) {
   if (!isPlainObject(state)) return true;
+  if (state.initialized !== true) return true;
   if (state.runId !== policy.runId || state.lockId !== policy.lockId || state.jobId !== policy.jobId || state.canonicalUrl !== policy.canonicalUrl) {
     return true;
   }
@@ -1240,6 +1640,8 @@ function isCorruptedState(state, policy) {
 
 function defaultHookState(policy) {
   return {
+    version: 1,
+    initialized: true,
     phase: 'init',
     runId: policy.runId,
     lockId: policy.lockId,
@@ -1257,10 +1659,15 @@ function defaultHookState(policy) {
     currentUrl: null,
     extractedApplyUrl: null,
     applyControlKind: null,
+    inspectedFormUrl: null,
+    inspectedAction: null,
+    expectedFileKey: null,
     formSaved: false,
+    readPageAttempted: false,
     verifiedFileInputRef: null,
     uploadAttempted: false,
     uploadSucceeded: false,
+    preExistingConfirmation: false,
     planSha256: null,
     screenSha256: null,
     approvalExpiresAt: null,
@@ -1274,6 +1681,15 @@ function defaultHookState(policy) {
     stopReason: null,
     missingQuestions: null,
   };
+}
+
+export function initializeItviecHookState(policy) {
+  if (!policy || typeof policy.stateFile !== 'string' || !policy.stateFile) {
+    throw new UserError('Policy stateFile is required to initialize ITviec hook state.');
+  }
+  const initial = defaultHookState(policy);
+  writePrivateJson(policy.stateFile, initial);
+  return initial;
 }
 
 function invalidateIfNeeded(policy, state, now) {
@@ -1311,12 +1727,18 @@ export function runItviecApplyHook({
     if (!isPlainObject(input)) {
       return failForPhase(resolvedPhase ?? 'pre', 'Malformed hook payload.');
     }
+    const eventPhaseMap = {
+      PreToolUse: 'pre',
+      PostToolUse: 'post',
+      PostToolUseFailure: 'post-failure',
+      UserPromptSubmit: 'prompt',
+    };
     const eventName = input.hook_event_name;
+    const mappedPhase = typeof eventName === 'string' && Object.hasOwn(eventPhaseMap, eventName) ? eventPhaseMap[eventName] : null;
     if (!resolvedPhase) {
-      if (eventName === 'PreToolUse') resolvedPhase = 'pre';
-      else if (eventName === 'PostToolUse') resolvedPhase = 'post';
-      else if (eventName === 'PostToolUseFailure') resolvedPhase = 'post-failure';
-      else if (eventName === 'UserPromptSubmit') resolvedPhase = 'prompt';
+      resolvedPhase = mappedPhase;
+    } else if (mappedPhase && resolvedPhase !== mappedPhase) {
+      return failForPhase(resolvedPhase, `Hook event "${eventName}" does not match phase "${resolvedPhase}".`);
     }
     if (!['pre', 'post', 'post-failure', 'prompt'].includes(resolvedPhase)) {
       return denyPre('Invalid ITviec hook phase.');
@@ -1324,18 +1746,19 @@ export function runItviecApplyHook({
 
     const lockDir = typeof policy.lockDir === 'string' && policy.lockDir ? policy.lockDir : `${policy.stateFile}.lock`;
     return withHookLock(lockDir, () => {
-      let state = defaultHookState(policy);
-      if (existsSync(policy.stateFile)) {
-        try {
-          assertSafeFile(policy.stateFile, { label: 'ITviec apply state' });
-          const parsedState = JSON.parse(readFileSync(policy.stateFile, 'utf8'));
-          if (isCorruptedState(parsedState, policy)) {
-            return failForPhase(resolvedPhase, 'ITviec apply state is corrupted; failing closed.');
-          }
-          state = parsedState;
-        } catch {
-          return failForPhase(resolvedPhase, 'ITviec apply state could not be verified; failing closed.');
+      if (!existsSync(policy.stateFile)) {
+        return failForPhase(resolvedPhase, 'ITviec apply state is missing; failing closed.');
+      }
+      let state;
+      try {
+        assertSafeFile(policy.stateFile, { label: 'ITviec apply state' });
+        const parsedState = JSON.parse(readFileSync(policy.stateFile, 'utf8'));
+        if (isCorruptedState(parsedState, policy)) {
+          return failForPhase(resolvedPhase, 'ITviec apply state is corrupted; failing closed.');
         }
+        state = parsedState;
+      } catch {
+        return failForPhase(resolvedPhase, 'ITviec apply state could not be verified; failing closed.');
       }
 
       const writeState = (nextState) => {
@@ -1347,14 +1770,31 @@ export function runItviecApplyHook({
 
       const nowIso = new Date(nowMs()).toISOString();
       const sessionId = typeof input.session_id === 'string' && input.session_id.trim() ? input.session_id.trim() : null;
-      if (sessionId) {
-        if (state.sessionId === null) {
-          state.sessionId = sessionId;
-        } else if (state.sessionId !== sessionId) {
-          invalidateIfNeeded(policy, state, nowIso);
-          writeState({ ...state, phase: 'corrupted', stopReason: 'Session mismatch.' });
-          return failForPhase(resolvedPhase, 'Session identifier changed mid-run; failing closed.');
-        }
+      if (!sessionId) {
+        invalidateIfNeeded(policy, state, nowIso);
+        writeState({ ...state, phase: 'corrupted', stopReason: 'Missing session_id.' });
+        return failForPhase(resolvedPhase, 'Hook payload missing required session_id; failing closed.');
+      }
+      if (state.sessionId === null) {
+        state.sessionId = sessionId;
+      } else if (state.sessionId !== sessionId) {
+        invalidateIfNeeded(policy, state, nowIso);
+        writeState({ ...state, phase: 'corrupted', stopReason: 'Session mismatch.' });
+        return failForPhase(resolvedPhase, 'Session identifier changed mid-run; failing closed.');
+      }
+
+      const policyExpired = typeof policy.expiresAt === 'string' && !Number.isNaN(Date.parse(policy.expiresAt)) && nowMs() >= Date.parse(policy.expiresAt);
+      const isCloseAttempt = resolvedPhase === 'pre' && input.tool_name === 'mcp__claude-in-chrome__tabs_close_mcp';
+      if (policyExpired && !isCloseAttempt) {
+        invalidateIfNeeded(policy, state, nowIso);
+        writeState({ ...state, phase: state.submitted ? state.phase : 'stopped', stopReason: 'ITviec apply session expired.' });
+        return failForPhase(resolvedPhase, 'ITviec apply session expired; failing closed.');
+      }
+      const parentAlive = !Number.isInteger(policy.parentPid) || policy.parentPid <= 0 || processAlive(policy.parentPid);
+      if (!parentAlive && !state.submitted && !isCloseAttempt && resolvedPhase === 'prompt') {
+        invalidateIfNeeded(policy, state, nowIso);
+        writeState({ ...state, phase: 'stopped', stopReason: 'Parent CLI exited before approval.' });
+        return blockPrompt('Parent CLI exited before send approval; nothing was sent.');
       }
 
       if (resolvedPhase === 'prompt') {
@@ -1378,6 +1818,8 @@ export function runItviecApplyHook({
             const itviecContext = buildContextFromPolicy(policy);
             const review = withLock(policy.home, () => {
               recheckBindingAndLock(policy, nowIso);
+              const loaded = loadContext(policy.home, policy.jobId, { now: nowIso, timeZone: policy.timeZone, requireLock: true, runId: policy.runId, itviecContext });
+              verifyStagedPdfAgainstPlan(policy, loaded);
               const approval = readSendApproval(policy.home, policy.jobId, { runId: policy.runId });
               if (!approval || approval.planSha256 !== state.planSha256 || approval.screenSha256 !== state.screenSha256) {
                 throw new UserError('Approval mismatch.');
@@ -1403,20 +1845,28 @@ export function runItviecApplyHook({
           writeState({ ...state, phase: 'stopped_by_user', stopReason: 'Stopped by user.' });
         } else if (state.phase === 'review_ready' || state.phase === 'send_approved' || state.phase === 'rechecked_for_submit') {
           writeState({ ...state, phase: 'stopped', stopReason: 'Approval invalidated by unexpected user message.' });
+        } else {
+          writeState(state);
         }
         return {};
       }
 
       const toolName = input.tool_name;
       const toolInput = input.tool_input;
-      const toolUseId = typeof input.tool_use_id === 'string' && input.tool_use_id ? input.tool_use_id : null;
-      if (typeof toolName !== 'string') {
-        return failForPhase(resolvedPhase, 'Missing tool_name.');
+      const toolUseId = typeof input.tool_use_id === 'string' && input.tool_use_id.trim() ? input.tool_use_id.trim() : null;
+      if (typeof toolName !== 'string' || !toolUseId) {
+        return failForPhase(resolvedPhase, 'Hook payload missing tool_name or tool_use_id.');
       }
 
       if (resolvedPhase === 'post-failure') {
         if (!ITVIEC_APPLY_ALLOWED_TOOLS.includes(toolName)) return {};
-        const wasSubmit = state.inFlight?.marker === ITVIEC_APPLY_MARKERS.SUBMIT_FORM || state.phase === 'submit_dispatched';
+        const expectedInFlight = state.inFlight;
+        if (!expectedInFlight || expectedInFlight.tool !== toolName || expectedInFlight.toolUseId !== toolUseId) {
+          invalidateIfNeeded(policy, state, nowIso);
+          writeState({ ...state, inFlight: null, phase: 'corrupted', stopReason: 'Uncorrelated tool failure.' });
+          return {};
+        }
+        const wasSubmit = expectedInFlight.marker === ITVIEC_APPLY_MARKERS.SUBMIT_FORM || state.phase === 'submit_dispatched';
         const next = { ...state, inFlight: null };
         if (state.tabId === null && (toolName === 'mcp__claude-in-chrome__tabs_context_mcp' || toolName === 'mcp__claude-in-chrome__tabs_create_mcp')) {
           const failureSource = input.tool_response !== undefined ? input.tool_response : input.error;
@@ -1441,12 +1891,22 @@ export function runItviecApplyHook({
       if (resolvedPhase === 'post') {
         if (!ITVIEC_APPLY_ALLOWED_TOOLS.includes(toolName)) return {};
         const expectedInFlight = state.inFlight;
-        if (!expectedInFlight || expectedInFlight.tool !== toolName || (expectedInFlight.toolUseId && toolUseId && expectedInFlight.toolUseId !== toolUseId)) {
+        if (!expectedInFlight || expectedInFlight.tool !== toolName || expectedInFlight.toolUseId !== toolUseId) {
           invalidateIfNeeded(policy, state, nowIso);
           writeState({ ...state, inFlight: null, phase: 'corrupted', stopReason: 'Uncorrelated tool completion.' });
           return {};
         }
         const next = { ...state, inFlight: null };
+        if (input.tool_response === undefined) {
+          invalidateIfNeeded(policy, next, nowIso);
+          next.phase = expectedInFlight.marker === ITVIEC_APPLY_MARKERS.SUBMIT_FORM ? 'submit_uncertain' : 'stopped';
+          next.stopReason = 'Missing tool_response in PostToolUse payload.';
+          if (next.phase === 'submit_uncertain') {
+            next.submitOutcome = { outcome: 'unconfirmed', kind: 'error', reason: 'Missing response after submit; pending submit preserved.' };
+          }
+          writeState(next);
+          return {};
+        }
 
         if (toolName === 'mcp__claude-in-chrome__tabs_context_mcp') {
           const failureStatus = classifySetupFailureFromPayload(input.tool_response);
@@ -1513,8 +1973,17 @@ export function runItviecApplyHook({
         }
 
         if (toolName === 'mcp__claude-in-chrome__get_page_text') {
+          if (!next.currentUrl || !validateItviecSameJobUrl(next.currentUrl, policy.canonicalUrl, { allowConfirmation: false })) {
+            invalidateIfNeeded(policy, next, nowIso);
+            next.phase = 'wall_stopped';
+            next.wallStatus = 'offsite';
+            next.stopReason = 'Refused reading page text outside the verified ITviec job URL.';
+            writeState(next);
+            return { systemMessage: next.stopReason, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Stop and close only your tab with tabs_close_mcp.' } };
+          }
           const combinedText = typeof input.tool_response === 'string' ? input.tool_response : JSON.stringify(input.tool_response ?? '');
           if (containsPromptInjection(combinedText)) {
+            invalidateIfNeeded(policy, next, nowIso);
             next.phase = 'wall_stopped';
             next.wallStatus = 'prompt-injection';
             next.stopReason = wallMessage('prompt-injection');
@@ -1523,6 +1992,7 @@ export function runItviecApplyHook({
           }
           const wall = detectWallPayload({ url: next.currentUrl ?? '', text: combinedText });
           if (wall) {
+            invalidateIfNeeded(policy, next, nowIso);
             next.phase = 'wall_stopped';
             next.wallStatus = wall;
             next.stopReason = wallMessage(wall);
@@ -1534,7 +2004,7 @@ export function runItviecApplyHook({
         }
 
         if (toolName === 'mcp__claude-in-chrome__read_page') {
-          const ref = extractUniqueFileInputRef(input.tool_response);
+          const ref = extractUniqueFileInputRef(input.tool_response, next.expectedFileKey);
           if (!ref) {
             next.phase = 'stopped';
             next.stopReason = 'Could not uniquely verify the CV file upload input ref on the ITviec page.';
@@ -1631,7 +2101,12 @@ export function runItviecApplyHook({
           }
 
           if (marker === ITVIEC_APPLY_MARKERS.INSPECT_FORM) {
-            const safety = validateFormSafety(payload, policy.canonicalUrl);
+            if (payload.preExistingConfirmation === true) {
+              next.preExistingConfirmation = true;
+            }
+            const safety = validateFormSafety(payload, policy.canonicalUrl, {
+              allowedUrls: expectedUrlsForInspect(policy, next),
+            });
             if (!safety.ok) {
               next.phase = 'stopped';
               next.stopReason = safety.reason;
@@ -1660,6 +2135,7 @@ export function runItviecApplyHook({
                 writeState(next);
                 return { systemMessage: prepared.stopReason, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Stop and close only your tab with tabs_close_mcp.' } };
               }
+              const fileStd = prepared.sanitized.standard.find((f) => f && f.kind === 'file') ?? null;
               saveForm(policy.home, policy.routeId, {
                 jobId: policy.jobId,
                 ...(policy.routeId !== policy.jobId ? { routeJobId: policy.routeId } : {}),
@@ -1683,12 +2159,15 @@ export function runItviecApplyHook({
                 next.phase = 'stopped';
                 next.missingQuestions = missingSafe;
                 next.stopReason = missingSafe.length > 0
-                  ? `Missing required answer(s): ${missingSafe.map((m) => m.label).join(', ')}. Answer safe questions with question list --job ${policy.jobId} and question answer (or question standard set) before retrying.`
+                  ? `Missing required answer(s): ${missingSafe.map((m) => cleanTextLine(m.label, 200)).join(', ')}. Answer safe questions with question list --job ${policy.jobId} and question answer (or question standard set) before retrying.`
                   : failedGates.map((g) => g.reason).filter(Boolean).join(' ') || 'Apply gates did not pass.';
                 writeState(next);
                 return { systemMessage: next.stopReason, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Stop and close only your tab with tabs_close_mcp.' } };
               }
               next.currentUrl = safety.validUrl;
+              next.inspectedFormUrl = safety.validUrl;
+              next.inspectedAction = safety.validAction;
+              next.expectedFileKey = fileStd?.fieldKey ?? null;
               next.formSaved = true;
               next.planSha256 = plan.planSha256;
               next.phase = 'form_inspected';
@@ -1720,6 +2199,13 @@ export function runItviecApplyHook({
           }
 
           if (marker === ITVIEC_APPLY_MARKERS.VERIFY_FORM) {
+            if (payload.preExistingConfirmation === true) {
+              next.preExistingConfirmation = true;
+              next.phase = 'stopped';
+              next.stopReason = 'ITviec already shows a confirmation notice before submitting; refusing to continue.';
+              writeState(next);
+              return { systemMessage: next.stopReason, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Stop and close only your tab with tabs_close_mcp.' } };
+            }
             try {
               const itviecContext = buildContextFromPolicy(policy);
               const { ctx, checked } = withLock(policy.home, () => {
@@ -1731,7 +2217,7 @@ export function runItviecApplyHook({
                   runId: policy.runId,
                   itviecContext,
                 });
-                const verified = verifyItviecDom(payload, loaded, policy);
+                const verified = verifyItviecDom(payload, loaded, policy, next);
                 if (!verified.ok) {
                   throw new UserError(verified.reason);
                 }
@@ -1775,7 +2261,7 @@ export function runItviecApplyHook({
                   runId: policy.runId,
                   itviecContext,
                 });
-                const checked = verifyItviecDom(payload, ctx, policy);
+                const checked = verifyItviecDom(payload, ctx, policy, next);
                 if (!checked.ok) throw new UserError(checked.reason);
                 const currentScreenSha = screenShaOf(checked.snapshot, checked.result);
                 if (currentScreenSha !== state.screenSha256) {
@@ -1795,6 +2281,9 @@ export function runItviecApplyHook({
           }
 
           if (marker === ITVIEC_APPLY_MARKERS.SUBMIT_FORM) {
+            if (payload.preExistingConfirmation === true) {
+              next.preExistingConfirmation = true;
+            }
             if (payload.clicked !== true) {
               next.phase = 'submit_uncertain';
               next.submitOutcome = { outcome: 'unconfirmed', kind: 'error', reason: payload.error || 'Submit click could not be verified; pending submit preserved for user confirmation.' };
@@ -1813,7 +2302,7 @@ export function runItviecApplyHook({
             snap.confirmation = {
               ...snap.confirmation,
               inDescription: payload.confirmation?.inDescription === true,
-              preExisting: payload.confirmation?.preExisting === true,
+              preExisting: next.preExistingConfirmation === true || payload.confirmation?.preExisting === true,
             };
             const outcome = submitOutcome(snap, page);
             if (outcome.kind === 'confirmed') {
@@ -1940,11 +2429,14 @@ export function runItviecApplyHook({
       }
 
       if (toolName === 'mcp__claude-in-chrome__read_page') {
-        const allowedKeys = new Set(['tabId', 'filter', 'depth', 'ref_id']);
-        if (!Object.keys(toolInput).every((k) => allowedKeys.has(k)) || state.phase !== 'filled') {
-          return denyPre('read_page is only allowed after form fill to locate the unique file upload ref.');
+        const allowedKeys = new Set(['tabId', 'filter']);
+        if (!Object.keys(toolInput).every((k) => allowedKeys.has(k)) || state.phase !== 'filled' || state.readPageAttempted === true) {
+          return denyPre('read_page may be called only once after form fill without ref_id or depth to locate the unique file upload ref.');
         }
-        writeState({ ...state, inFlight: { tool: toolName, toolUseId } });
+        if (toolInput.filter !== undefined && toolInput.filter !== 'interactive') {
+          return denyPre('read_page filter may only be omitted or "interactive".');
+        }
+        writeState({ ...state, readPageAttempted: true, inFlight: { tool: toolName, toolUseId } });
         return hookDecision('allow');
       }
 
@@ -1955,6 +2447,10 @@ export function runItviecApplyHook({
         }
         if (state.phase !== 'filled' || state.uploadAttempted || !state.verifiedFileInputRef) {
           return denyPre('file_upload is not permitted in this state.');
+        }
+        if (!parentAlive) {
+          writeState({ ...state, phase: 'stopped', stopReason: 'Parent CLI exited before file upload.' });
+          return denyPre('Parent CLI exited before file upload.');
         }
         if (toolInput.origin !== ITVIEC_ORIGIN || toolInput.ref !== state.verifiedFileInputRef) {
           return denyPre('file_upload origin or ref does not match the verified ITviec file input.');
@@ -1971,7 +2467,8 @@ export function runItviecApplyHook({
           const itviecContext = buildContextFromPolicy(policy);
           withLock(policy.home, () => {
             recheckBindingAndLock(policy, nowIso);
-            loadContext(policy.home, policy.jobId, { now: nowIso, timeZone: policy.timeZone, requireLock: true, runId: policy.runId, itviecContext });
+            const loaded = loadContext(policy.home, policy.jobId, { now: nowIso, timeZone: policy.timeZone, requireLock: true, runId: policy.runId, itviecContext });
+            verifyStagedPdfAgainstPlan(policy, loaded);
           });
         } catch (err) {
           invalidateIfNeeded(policy, state, nowIso);
@@ -1994,29 +2491,63 @@ export function runItviecApplyHook({
         if (marker === ITVIEC_APPLY_MARKERS.INSPECT_JOB && state.phase === 'job_navigated') {
           authoredScript = buildInspectJobScript(policy);
         } else if (marker === ITVIEC_APPLY_MARKERS.OPEN_APPLY_CONTROL && state.phase === 'job_inspected' && state.applyControlKind === 'button') {
-          authoredScript = buildOpenApplyControlScript();
+          authoredScript = buildOpenApplyControlScript(policy);
         } else if (marker === ITVIEC_APPLY_MARKERS.INSPECT_FORM && ((state.phase === 'job_inspected' && state.applyControlKind === 'inline-form') || state.phase === 'apply_ready')) {
-          authoredScript = buildInspectFormScript();
+          authoredScript = buildInspectFormScript(policy, state);
         } else if (marker === ITVIEC_APPLY_MARKERS.FILL_FORM && state.phase === 'form_inspected' && state.formSaved === true && Boolean(state.planSha256)) {
           try {
             const itviecContext = buildContextFromPolicy(policy);
             const ctx = withLock(policy.home, () => {
               recheckBindingAndLock(policy, nowIso);
-              return loadContext(policy.home, policy.jobId, { now: nowIso, timeZone: policy.timeZone, requireLock: true, runId: policy.runId, itviecContext });
+              const loaded = loadContext(policy.home, policy.jobId, { now: nowIso, timeZone: policy.timeZone, requireLock: true, runId: policy.runId, itviecContext });
+              verifyStagedPdfAgainstPlan(policy, loaded);
+              return loaded;
             });
             if (ctx.planSha256 !== state.planSha256) throw new UserError('Apply plan changed before fill.');
-            authoredScript = buildFillScript(ctx.plan);
+            authoredScript = buildFillScript(ctx.plan, policy, state);
           } catch (err) {
             writeState({ ...state, phase: 'stopped', stopReason: err.message });
             return denyPre(err.message);
           }
         } else if (marker === ITVIEC_APPLY_MARKERS.VERIFY_FORM && state.phase === 'uploaded' && state.uploadSucceeded === true) {
-          authoredScript = buildVerifyScript(policy);
-        } else if (marker === ITVIEC_APPLY_MARKERS.RECHECK_BEFORE_SUBMIT && state.phase === 'send_approved' && state.userApprovedSend === true && !state.submitted && !state.approvalInvalidated) {
-          authoredScript = buildVerifyScript(policy);
-        } else if (marker === ITVIEC_APPLY_MARKERS.SUBMIT_FORM && state.phase === 'rechecked_for_submit' && state.userApprovedSend === true && !state.submitted && !state.approvalInvalidated) {
+          if (!parentAlive) {
+            writeState({ ...state, phase: 'stopped', stopReason: 'Parent CLI exited before review.' });
+            return denyPre('Parent CLI exited before review.');
+          }
           try {
             const itviecContext = buildContextFromPolicy(policy);
+            withLock(policy.home, () => {
+              recheckBindingAndLock(policy, nowIso);
+              const loaded = loadContext(policy.home, policy.jobId, { now: nowIso, timeZone: policy.timeZone, requireLock: true, runId: policy.runId, itviecContext });
+              verifyStagedPdfAgainstPlan(policy, loaded);
+            });
+            authoredScript = buildVerifyScript(policy, state);
+          } catch (err) {
+            writeState({ ...state, phase: 'stopped', stopReason: err.message });
+            return denyPre(err.message);
+          }
+        } else if (marker === ITVIEC_APPLY_MARKERS.RECHECK_BEFORE_SUBMIT && state.phase === 'send_approved' && state.userApprovedSend === true && !state.submitted && !state.approvalInvalidated) {
+          if (!parentAlive) {
+            invalidateIfNeeded(policy, state, nowIso);
+            writeState({ ...state, phase: 'stopped', stopReason: 'Parent CLI exited before submit recheck.' });
+            return denyPre('Parent CLI exited before submit recheck.');
+          }
+          authoredScript = buildVerifyScript(policy, state);
+        } else if (marker === ITVIEC_APPLY_MARKERS.SUBMIT_FORM && state.phase === 'rechecked_for_submit' && state.userApprovedSend === true && !state.submitted && !state.approvalInvalidated) {
+          if (!parentAlive || state.preExistingConfirmation === true) {
+            invalidateIfNeeded(policy, state, nowIso);
+            const reason = state.preExistingConfirmation ? 'Pre-existing confirmation noticed before submit.' : 'Parent CLI exited before submit.';
+            writeState({ ...state, phase: 'stopped', stopReason: reason });
+            return denyPre(reason);
+          }
+          try {
+            const itviecContext = buildContextFromPolicy(policy);
+            const ctx = withLock(policy.home, () => {
+              recheckBindingAndLock(policy, nowIso);
+              const loaded = loadContext(policy.home, policy.jobId, { now: nowIso, timeZone: policy.timeZone, requireLock: true, runId: policy.runId, itviecContext });
+              verifyStagedPdfAgainstPlan(policy, loaded);
+              return loaded;
+            });
             beginSubmit(policy.home, {
               jobId: policy.jobId,
               planSha256: state.planSha256,
@@ -2027,7 +2558,7 @@ export function runItviecApplyHook({
               timeZone: policy.timeZone,
               itviecContext,
             });
-            authoredScript = buildSubmitScript(policy);
+            authoredScript = buildSubmitScript(policy, ctx.plan, state);
             nextPatch = { submitted: true, phase: 'submit_dispatched' };
           } catch (err) {
             invalidateIfNeeded(policy, state, nowIso);
@@ -2035,7 +2566,7 @@ export function runItviecApplyHook({
             return denyPre(err.message);
           }
         } else if (marker === ITVIEC_APPLY_MARKERS.READ_CONFIRMATION && state.phase === 'submit_dispatched' && state.submitted === true && state.confirmReads < MAX_CONFIRM_READS) {
-          authoredScript = buildReadConfirmationScript();
+          authoredScript = buildReadConfirmationScript(policy, state);
           nextPatch = { confirmReads: state.confirmReads + 1 };
         }
 
@@ -2172,11 +2703,23 @@ function buildOutcomeFromHookState(policy, hookSnapshot, childExit = null) {
   };
 }
 
+const TERMINAL_HOOK_PHASES = new Set([
+  'confirmed',
+  'stopped',
+  'stopped_by_user',
+  'wall_stopped',
+  'corrupted',
+  'waiting_for_user',
+  'submit_uncertain',
+]);
+
 export async function runSupervisorProcess(policyPath, {
   claudeBin = 'claude',
   env = process.env,
   requireTty = true,
   timeoutMs = ITVIEC_APPLY_TIMEOUT_MS,
+  closeGraceMs = ITVIEC_APPLY_CLOSE_GRACE_MS,
+  pollMs = 150,
   spawnChild = spawn,
 } = {}) {
   if (requireTty && (!isatty(0) || !isatty(1))) {
@@ -2205,12 +2748,15 @@ export async function runSupervisorProcess(policyPath, {
   let child = null;
   let timedOut = false;
   let signalled = false;
+  let childExited = false;
+  let terminateStarted = false;
   const terminateChild = () => {
-    if (!child || child.killed) return;
+    if (!child || childExited || terminateStarted) return;
+    terminateStarted = true;
     try { child.kill('SIGTERM'); } catch {}
     setTimeout(() => {
-      try { if (child && child.exitCode === null) child.kill('SIGKILL'); } catch {}
-    }, 3000).unref();
+      try { if (child && !childExited) child.kill('SIGKILL'); } catch {}
+    }, 1500).unref();
   };
   const onSig = () => {
     signalled = true;
@@ -2226,8 +2772,18 @@ export async function runSupervisorProcess(policyPath, {
   }, timeoutMs);
   timer.unref();
 
+  let pollTimer = null;
+  let hardKillTimer = null;
   try {
     const exitInfo = await new Promise((resolveExit) => {
+      let settled = false;
+      const finish = (info) => {
+        if (settled) return;
+        settled = true;
+        if (pollTimer) clearInterval(pollTimer);
+        if (hardKillTimer) clearTimeout(hardKillTimer);
+        resolveExit(info);
+      };
       try {
         child = spawnChild(claudeBin, args, {
           cwd: policy.cwd,
@@ -2236,17 +2792,53 @@ export async function runSupervisorProcess(policyPath, {
           stdio: 'inherit',
         });
       } catch (err) {
-        resolveExit({ error: err, status: 1, signal: null });
+        childExited = true;
+        finish({ error: err, status: 1, signal: null });
         return;
       }
-      child.on('error', (err) => resolveExit({ error: err, status: 1, signal: null }));
-      child.on('close', (status, signal) => resolveExit({ error: null, status, signal }));
+      child.on('error', (err) => {
+        childExited = true;
+        finish({ error: err, status: 1, signal: null });
+      });
+      child.on('close', (status, signal) => {
+        childExited = true;
+        finish({ error: null, status, signal });
+      });
+
+      let terminalSeenAt = null;
+      const checkStateProgress = () => {
+        if (settled || childExited) return;
+        const snap = readHookStateSnapshot(policy.stateFile);
+        const st = snap?.state ?? null;
+        if (Number.isInteger(policy.parentPid) && policy.parentPid > 0 && !processAlive(policy.parentPid) && !st?.submitted) {
+          terminateChild();
+          return;
+        }
+        if (st && TERMINAL_HOOK_PHASES.has(st.phase)) {
+          if (terminalSeenAt === null) terminalSeenAt = Date.now();
+          const closeFinished = st.tabId === null || st.tabClosed === true;
+          const graceExpired = Date.now() - terminalSeenAt >= closeGraceMs;
+          if (closeFinished || graceExpired) {
+            terminateChild();
+            if (!hardKillTimer) {
+              hardKillTimer = setTimeout(() => {
+                finish({ error: null, status: 0, signal: 'SIGTERM' });
+              }, 1700);
+              hardKillTimer.unref();
+            }
+          }
+        }
+      };
+      pollTimer = setInterval(checkStateProgress, Math.max(25, pollMs));
+      pollTimer.unref();
     });
     const hookSnapshot = readHookStateSnapshot(policy.stateFile);
     const outcome = buildOutcomeFromHookState(policy, hookSnapshot, { timedOut, signalled, ...exitInfo });
     finalizeSupervisorSession(policy, outcome);
     return outcome;
   } finally {
+    if (pollTimer) clearInterval(pollTimer);
+    if (hardKillTimer) clearTimeout(hardKillTimer);
     clearTimeout(timer);
     process.off('SIGINT', onSig);
     process.off('SIGTERM', onSig);
@@ -2254,7 +2846,7 @@ export async function runSupervisorProcess(policyPath, {
   }
 }
 
-async function defaultTerminalLauncher({ commandPath, policy, timeoutMs, claudeBin, env }) {
+async function defaultTerminalLauncher({ commandPath, policy, timeoutMs, closeGraceMs = ITVIEC_APPLY_CLOSE_GRACE_MS }) {
   const spawnResult = await new Promise((resolveSpawn, rejectSpawn) => {
     const proc = spawn('/usr/bin/open', ['-a', 'Terminal', commandPath], {
       shell: false,
@@ -2286,14 +2878,23 @@ async function defaultTerminalLauncher({ commandPath, policy, timeoutMs, claudeB
       const hookSnapshot = readHookStateSnapshot(policy.stateFile);
       return buildOutcomeFromHookState(policy, hookSnapshot, { timedOut: false });
     }
-    if (elapsed > timeoutMs + 15000) {
+    if (elapsed > timeoutMs + closeGraceMs + 5000) {
       if (supervisorPid !== null) {
         try { process.kill(supervisorPid, 'SIGTERM'); } catch {}
+        await new Promise((r) => setTimeout(r, 500));
+        if (processAlive(supervisorPid)) {
+          try { process.kill(supervisorPid, 'SIGKILL'); } catch {}
+        }
       }
-      const hookSnapshot = readHookStateSnapshot(policy.stateFile);
+      const hookSnapshot = existsSync(policy.outcomeFile)
+        ? null
+        : readHookStateSnapshot(policy.stateFile);
+      if (existsSync(policy.outcomeFile)) {
+        return JSON.parse(readFileSync(policy.outcomeFile, 'utf8'));
+      }
       return buildOutcomeFromHookState(policy, hookSnapshot, { timedOut: true });
     }
-    await new Promise((r) => setTimeout(r, 200));
+    await new Promise((r) => setTimeout(r, 150));
   }
 }
 
@@ -2449,10 +3050,16 @@ export async function applyItviecAttended(home, jobId, {
   chmodSync(cwd, 0o700);
   chmodSync(stateDir, 0o700);
 
-  const cleanupParent = () => {
-    try {
-      invalidateSendApproval(home, job.id, { runId: lock.runId, lockId: lock.lockId, now: new Date().toISOString() });
-    } catch {}
+  const supervisorFile = join(stateDir, 'supervisor.json');
+  const stateFile = join(stateDir, 'apply-state.json');
+  const outcomeFile = join(stateDir, 'outcome.json');
+
+  const cleanupParent = (submittedSeen = false) => {
+    if (!submittedSeen) {
+      try {
+        invalidateSendApproval(home, job.id, { runId: lock.runId, lockId: lock.lockId, now: new Date().toISOString() });
+      } catch {}
+    }
     try {
       withLock(home, () => {
         const currentLock = readApplyLock(home, '1970-01-01T00:00:00.000Z');
@@ -2468,19 +3075,25 @@ export async function applyItviecAttended(home, jobId, {
   let interrupted = false;
   const onParentSignal = () => {
     interrupted = true;
-    cleanupParent();
+    try {
+      if (existsSync(supervisorFile)) {
+        const sup = JSON.parse(readFileSync(supervisorFile, 'utf8'));
+        if (Number.isInteger(sup?.pid) && sup.pid > 0 && sup.pid !== process.pid) {
+          process.kill(sup.pid, 'SIGTERM');
+        }
+      }
+    } catch {}
   };
   process.on('SIGINT', onParentSignal);
   process.on('SIGTERM', onParentSignal);
 
+  let outcome = null;
+  let submittedSeen = false;
   try {
     const staged = stageItviecPdf(cwd, pdfName, pdfBytes);
     const policyPath = join(stateDir, 'policy.json');
-    const stateFile = join(stateDir, 'apply-state.json');
     const lockDir = join(stateDir, 'hook.lock');
     const settingsPath = join(stateDir, 'settings.json');
-    const outcomeFile = join(stateDir, 'outcome.json');
-    const supervisorFile = join(stateDir, 'supervisor.json');
     const commandPath = join(stateDir, 'launch.command');
 
     const policy = {
@@ -2495,6 +3108,8 @@ export async function applyItviecAttended(home, jobId, {
       canonicalUrl: route.url,
       accountEmail,
       timeZone,
+      parentPid: process.pid,
+      expiresAt: new Date(Date.now() + timeoutMs).toISOString(),
       stagedPdfPath: staged.stagedPdfPath,
       stagedPdfName: staged.stagedPdfName,
       stagedPdfSha256: staged.stagedPdfSha256,
@@ -2507,6 +3122,7 @@ export async function applyItviecAttended(home, jobId, {
     };
 
     writePrivateJson(policyPath, policy);
+    initializeItviecHookState(policy);
     writePrivateJson(settingsPath, buildHookSettings(nodePath, hookScriptPath));
     const scriptText = buildTerminalCommandScript({
       nodePath: realpathSync.native(nodePath),
@@ -2517,7 +3133,7 @@ export async function applyItviecAttended(home, jobId, {
     chmodSync(commandPath, 0o700);
 
     const runner = typeof launchTerminal === 'function' ? launchTerminal : defaultTerminalLauncher;
-    const outcome = await runner({
+    outcome = await runner({
       commandPath,
       policyPath,
       policy,
@@ -2528,7 +3144,9 @@ export async function applyItviecAttended(home, jobId, {
       claudeBin,
       env: checkEnv,
     });
-    if (interrupted) {
+    const finalSnap = readHookStateSnapshot(stateFile);
+    submittedSeen = Boolean(finalSnap?.state?.submitted || outcome?.pendingPreserved || outcome?.outcome === 'sent');
+    if (interrupted && !submittedSeen) {
       throw new UserError('ITviec application interrupted.');
     }
     return {
@@ -2538,11 +3156,41 @@ export async function applyItviecAttended(home, jobId, {
   } finally {
     process.off('SIGINT', onParentSignal);
     process.off('SIGTERM', onParentSignal);
-    cleanupParent();
+    try {
+      if (existsSync(supervisorFile)) {
+        const sup = JSON.parse(readFileSync(supervisorFile, 'utf8'));
+        if (Number.isInteger(sup?.pid) && sup.pid > 0 && sup.pid !== process.pid && processAlive(sup.pid)) {
+          try { process.kill(sup.pid, 'SIGTERM'); } catch {}
+          const waitEnd = Date.now() + 1000;
+          while (processAlive(sup.pid) && Date.now() < waitEnd) {
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+          }
+          if (processAlive(sup.pid)) {
+            try { process.kill(sup.pid, 'SIGKILL'); } catch {}
+          }
+        }
+      }
+    } catch {}
+    if (!submittedSeen) {
+      try {
+        const finalSnap = readHookStateSnapshot(stateFile);
+        if (finalSnap?.state?.submitted) submittedSeen = true;
+      } catch {}
+    }
+    cleanupParent(submittedSeen);
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+const isMainEntry = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync.native(process.argv[1]) === realpathSync.native(fileURLToPath(import.meta.url));
+  } catch {
+    return resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  }
+})();
+
+if (isMainEntry) {
   if (process.argv.includes('--apply-hook')) {
     const phaseIdx = process.argv.indexOf('--hook-phase');
     const phase = phaseIdx >= 0 ? process.argv[phaseIdx + 1] : undefined;
@@ -2561,4 +3209,3 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     }
   }
 }
-

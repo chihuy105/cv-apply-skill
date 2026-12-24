@@ -49,16 +49,16 @@ export const ITVIEC_READER_NOTICE = 'When you ask to read ITviec live, cv-apply 
 
 const PASTE_FALLBACK_HINT = 'You can paste the ITviec job link and description by hand with job add instead.';
 const UNSUPPORTED_HOST_MESSAGE = `Attended ITviec reading runs only when you ask in a live Claude Code chat with the Claude in Chrome extension. ${PASTE_FALLBACK_HINT}`;
-export const EXTENSION_UNAVAILABLE_MESSAGE = `Claude in Chrome is not connected, so cv-apply could not read ITviec in your Chrome. Connect the Claude in Chrome extension in Claude Code (/chrome) and try again, or paste the ITviec job link and description with job add.`;
-export const TAB_CREATION_FAILED_MESSAGE = `cv-apply could not create a new Chrome tab for ITviec. Try again. ${PASTE_FALLBACK_HINT}`;
+const EXTENSION_UNAVAILABLE_MESSAGE = `Claude in Chrome is not connected, so cv-apply could not read ITviec in your Chrome. Connect the Claude in Chrome extension in Claude Code (/chrome) and try again, or paste the ITviec job link and description with job add.`;
+const TAB_CREATION_FAILED_MESSAGE = `cv-apply could not create a new Chrome tab for ITviec. Try again. ${PASTE_FALLBACK_HINT}`;
 export const UNKNOWN_TAB_FORMAT_MESSAGE = `Could not confirm the new Chrome tab ID from Claude in Chrome. ${PASTE_FALLBACK_HINT}`;
 
-export const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f]/;
-export const WHITESPACE_OR_CONTROL_RE = /[\s\u0000-\u001f\u007f-\u009f]/;
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f]/;
+const WHITESPACE_OR_CONTROL_RE = /[\s\u0000-\u001f\u007f-\u009f]/;
 const EMBEDDED_URL_RE = /(?:https?|ftp):\/\//i;
 const ISO_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/;
-export const SIGN_IN_TEXT_RE = /^\s*(?:sign in|log in|đăng nhập)\b/i;
-export const SIGN_IN_URL_RE = /\/(?:users\/|customer\/|account\/)?(?:sign[_-]?in|log[_-]?in|dang-nhap)(?:\/|$)/i;
+const SIGN_IN_TEXT_RE = /^\s*(?:sign in|log in|đăng nhập)\b/i;
+const SIGN_IN_URL_RE = /\/(?:users\/|customer\/|account\/)?(?:sign[_-]?in|log[_-]?in|dang-nhap)(?:\/|$)/i;
 const WALL_STATUSES = new Set(['check', 'sign-in', 'blocked', 'offsite', 'prompt-injection']);
 export const STARTUP_FAILURE_MESSAGES = new Map([
   ['extension-unavailable', EXTENSION_UNAVAILABLE_MESSAGE],
