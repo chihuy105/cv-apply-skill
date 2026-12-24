@@ -59,8 +59,8 @@ const SETUP_TOOLS = new Set([
   'mcp__claude-in-chrome__tabs_context_mcp',
   'mcp__claude-in-chrome__tabs_create_mcp',
 ]);
-const EXPLICIT_EXTENSION_DISCONNECT_RE = /(?:(?:chrome|browser)\s+)?extension\s+(?:is\s+)?(?:not\s+connected|disconnected)|(?:chrome|extension)\b[^\n]{0,80}not connected|not connected to (?:the )?(?:chrome|browser) extension|no browser extension/i;
-const TAB_CREATION_FAILURE_RE = /(?:tab[\s_-]?group|createIfEmpty|tabs_context_mcp|tabs_create_mcp|(?:could not|cannot|can't|unable to|failed to)\s+create\s+(?:a\s+|new\s+)?tab|tab\s+creation\s+failed)/i;
+const EXPLICIT_EXTENSION_DISCONNECT_RE = /(?:(?:claude\s+in\s+chrome|chrome|browser)\s+)?extension\s+(?:is\s+)?(?:not\s+connected|disconnected)|(?:claude\s+in\s+)?chrome\s+(?:is\s+)?(?:not\s+connected|disconnected)|not\s+connected\s+to\s+(?:the\s+)?(?:(?:claude\s+in\s+)?chrome(?:\s+extension)?|browser\s+extension)|no\s+browser\s+extension/i;
+const TAB_CREATION_FAILURE_RE = /(?:(?:could not|cannot|can't|unable to|failed to)\s+(?:create|open|initialize|init)\s+(?:a\s+|new\s+|chrome\s+|browser\s+)*(?:tab|tab[\s_-]?group)|(?:has\s+no|no(?:\s+active)?|missing|without(?:\s+an?)?)\s+(?:active\s+)?tab[\s_-]?group|tab[\s_-]?group\s+(?:not\s+(?:found|connected|available|initialized)|missing|error|failed|failure)|(?:tabs_context_mcp|tabs_create_mcp)\s*(?:failed|error|:?\s*(?:failed|error))|(?:error|failed)[^\n]{0,40}(?:tabs_context_mcp|tabs_create_mcp)|tab[\s_-]+creation[\s_-]+failed)/i;
 const AUTH_FAILURE_RE = /not logged in|please run \/login|authentication|sign in to claude/i;
 const NON_OK_KEYS = new Set(['status', 'observedUrl', 'wallTitle', 'closedTab']);
 const SEARCH_OK_KEYS = new Set(['status', 'closedTab', 'listUrl', 'listTitle', 'jobs', 'details']);
@@ -608,7 +608,14 @@ function withHookLock(lockDir, fn, sleepSync = sleepSyncMs) {
 function collectResponseTexts(value, depth = 0, out = []) {
   if (value === null || value === undefined || depth > 6 || out.length >= 32) return out;
   if (typeof value === 'string') {
-    if (value.trim() !== '') out.push(value);
+    const trimmed = value.trim();
+    if (!trimmed) return out;
+    if (depth < 6 && (trimmed.startsWith('{') || trimmed.startsWith('['))) {
+      try {
+        return collectResponseTexts(JSON.parse(trimmed), depth + 1, out);
+      } catch {}
+    }
+    out.push(value);
     return out;
   }
   if (Array.isArray(value)) {
@@ -656,9 +663,13 @@ function isToolResponseError(resp, depth = 0) {
 }
 
 function classifySetupFailureFromPayload(resp, { treatAsError = false } = {}) {
-  if (!treatAsError && !isToolResponseError(resp)) return null;
   const combined = collectResponseTexts(resp).join('\n');
-  if (EXPLICIT_EXTENSION_DISCONNECT_RE.test(combined)) {
+  const isDisconnect = EXPLICIT_EXTENSION_DISCONNECT_RE.test(combined);
+  const isTabFailure = TAB_CREATION_FAILURE_RE.test(combined);
+  if (!treatAsError && !isToolResponseError(resp) && !isDisconnect && !isTabFailure) {
+    return null;
+  }
+  if (isDisconnect) {
     return 'extension-unavailable';
   }
   return 'tab-creation-failed';
@@ -1045,17 +1056,39 @@ export async function runClaudeProcess({
   });
 }
 
-function readHookStateSafe(stateFile) {
-  if (!stateFile || !existsSync(stateFile)) return null;
+function readHookStateSnapshot(stateFile) {
+  if (!stateFile || !existsSync(stateFile)) return { status: 'missing', state: null };
+  let parsed;
   try {
-    const parsed = JSON.parse(readFileSync(stateFile, 'utf8'));
-    return isPlainObject(parsed) ? parsed : null;
+    parsed = JSON.parse(readFileSync(stateFile, 'utf8'));
   } catch {
-    return null;
+    return { status: 'unreadable', state: null };
   }
+  if (!isPlainObject(parsed)) {
+    return { status: 'invalid', state: null };
+  }
+  return { status: 'ok', state: parsed };
 }
 
-function classifyClaudeFailure(procResult, hookState = null) {
+function extractProcFailureText(procResult) {
+  const texts = [];
+  const stdout = typeof procResult?.stdout === 'string' ? procResult.stdout : '';
+  const stderr = typeof procResult?.stderr === 'string' ? procResult.stderr : '';
+  if (stdout.trim().startsWith('{')) {
+    try {
+      collectResponseTexts(JSON.parse(stdout), 0, texts);
+    } catch {
+      if (stdout) texts.push(stdout);
+    }
+  } else if (stdout) {
+    texts.push(stdout);
+  }
+  if (stderr) texts.push(stderr);
+  return texts.join('\n');
+}
+
+function classifyClaudeFailure(procResult, hookSnapshot = null) {
+  const hookState = hookSnapshot?.state ?? null;
   if (hookState?.unknownTabFormat === true) {
     return UNKNOWN_TAB_FORMAT_MESSAGE;
   }
@@ -1065,17 +1098,7 @@ function classifyClaudeFailure(procResult, hookState = null) {
   if (recordedStartupMessage) {
     return recordedStartupMessage;
   }
-  const texts = [
-    typeof procResult?.stdout === 'string' ? procResult.stdout : '',
-    typeof procResult?.stderr === 'string' ? procResult.stderr : '',
-  ];
-  if (typeof procResult?.stdout === 'string' && procResult.stdout.trim().startsWith('{')) {
-    try {
-      const parsed = JSON.parse(procResult.stdout);
-      collectResponseTexts(parsed, 0, texts);
-    } catch {}
-  }
-  const combined = texts.join('\n');
+  const combined = extractProcFailureText(procResult);
   if (EXPLICIT_EXTENSION_DISCONNECT_RE.test(combined)) {
     return EXTENSION_UNAVAILABLE_MESSAGE;
   }
@@ -1088,44 +1111,31 @@ function classifyClaudeFailure(procResult, hookState = null) {
   return `Claude Code could not read ITviec right now. ${PASTE_FALLBACK_HINT}`;
 }
 
-function resolveObservedStartupInner(stateFile, inner) {
+function verifyHookEvidence(hookSnapshot, request, inner) {
   if (!isPlainObject(inner)) return inner;
-  const hookState = readHookStateSafe(stateFile);
-  if (hookState?.unknownTabFormat === true) {
+  const navState = hookSnapshot?.state ?? null;
+  if (navState?.unknownTabFormat === true) {
     throw new UserError(UNKNOWN_TAB_FORMAT_MESSAGE);
   }
-  if (
-    STARTUP_FAILURE_MESSAGES.has(inner.status)
-    && typeof hookState?.setupFailure === 'string'
-    && STARTUP_FAILURE_MESSAGES.has(hookState.setupFailure)
-    && hookState.setupFailure !== inner.status
-  ) {
-    return { ...inner, status: hookState.setupFailure };
+  if (STARTUP_FAILURE_MESSAGES.has(inner.status)) {
+    if (
+      typeof navState?.setupFailure === 'string'
+      && STARTUP_FAILURE_MESSAGES.has(navState.setupFailure)
+      && navState.setupFailure !== inner.status
+    ) {
+      return { ...inner, status: navState.setupFailure };
+    }
+    return inner;
   }
-  return inner;
-}
-
-function verifyHookEvidence(stateFile, request, inner) {
-  if (!isPlainObject(inner)) return;
-  const hookState = readHookStateSafe(stateFile);
-  if (hookState?.unknownTabFormat === true) {
-    throw new UserError(UNKNOWN_TAB_FORMAT_MESSAGE);
-  }
-  if (WALL_STATUSES.has(inner.status) || STARTUP_FAILURE_MESSAGES.has(inner.status)) return;
-  if (!existsSync(stateFile)) {
+  if (WALL_STATUSES.has(inner.status)) return inner;
+  if (!hookSnapshot || hookSnapshot.status === 'missing') {
     throw new UserError(`The ITviec reader did not record required Chrome hook activity. ${PASTE_FALLBACK_HINT}`);
   }
-  let navState;
-  try {
-    navState = JSON.parse(readFileSync(stateFile, 'utf8'));
-  } catch {
+  if (hookSnapshot.status === 'unreadable') {
     throw new UserError(`The ITviec reader hook state could not be read. ${PASTE_FALLBACK_HINT}`);
   }
-  if (!isPlainObject(navState)) {
+  if (hookSnapshot.status !== 'ok' || !navState) {
     throw new UserError(`The ITviec reader hook state was invalid. ${PASTE_FALLBACK_HINT}`);
-  }
-  if (navState.unknownTabFormat === true) {
-    throw new UserError(UNKNOWN_TAB_FORMAT_MESSAGE);
   }
   if (typeof navState.setupFailure === 'string' && STARTUP_FAILURE_MESSAGES.has(navState.setupFailure) && navState.tabId === null) {
     throw new UserError(STARTUP_FAILURE_MESSAGES.get(navState.setupFailure));
@@ -1146,7 +1156,7 @@ function verifyHookEvidence(stateFile, request, inner) {
     if (navigated.length !== 1 || navigated[0] !== request.url || !readUrls.includes(request.url)) {
       throw new UserError(`The ITviec reader did not verify reading the requested job link in Chrome. ${PASTE_FALLBACK_HINT}`);
     }
-    return;
+    return inner;
   }
   if (navigated.length < 1 || navigated[0] !== request.searchUrl || !readUrls.includes(request.searchUrl)) {
     throw new UserError(`The ITviec reader did not verify reading the ITviec search page in Chrome. ${PASTE_FALLBACK_HINT}`);
@@ -1160,6 +1170,7 @@ function verifyHookEvidence(stateFile, request, inner) {
       }
     }
   }
+  return inner;
 }
 
 export function createClaudeItviecReader({
@@ -1243,16 +1254,16 @@ export function createClaudeItviecReader({
       if (procResult.outputOverflow) {
         throw new UserError(`The ITviec reader output exceeded the maximum allowed size. ${PASTE_FALLBACK_HINT}`);
       }
+      const hookSnapshot = readHookStateSnapshot(stateFile);
       if (procResult.status !== 0 || procResult.signal) {
-        throw new UserError(classifyClaudeFailure(procResult, readHookStateSafe(stateFile)));
+        throw new UserError(classifyClaudeFailure(procResult, hookSnapshot));
       }
 
       let envelope;
       try {
         envelope = JSON.parse(String(procResult.stdout ?? ''));
       } catch {
-        const hookState = readHookStateSafe(stateFile);
-        if (hookState?.unknownTabFormat === true) {
+        if (hookSnapshot.state?.unknownTabFormat === true) {
           throw new UserError(UNKNOWN_TAB_FORMAT_MESSAGE);
         }
         throw new UserError(`Claude Code returned an invalid reader response. ${PASTE_FALLBACK_HINT}`);
@@ -1265,7 +1276,7 @@ export function createClaudeItviecReader({
         || typeof envelope.result !== 'string'
         || !envelope.result.trim()
       ) {
-        throw new UserError(classifyClaudeFailure(procResult, readHookStateSafe(stateFile)));
+        throw new UserError(classifyClaudeFailure(procResult, hookSnapshot));
       }
 
       let inner;
@@ -1274,9 +1285,7 @@ export function createClaudeItviecReader({
       } catch {
         throw new UserError(`The ITviec reader did not return strict JSON data. ${PASTE_FALLBACK_HINT}`);
       }
-      const resolvedInner = resolveObservedStartupInner(stateFile, inner);
-      verifyHookEvidence(stateFile, request, resolvedInner);
-      return resolvedInner;
+      return verifyHookEvidence(hookSnapshot, request, inner);
     } finally {
       rmSync(cwd, { recursive: true, force: true });
       rmSync(stateDir, { recursive: true, force: true });

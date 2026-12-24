@@ -2190,24 +2190,90 @@ test('CV_APPLY_SCHEDULED_RUN=1 refuses before host acceptance, consent, or reade
   assert.equal(readerCalls, 0);
 });
 
-test('createClaudeItviecReader enforces PreToolUse/PostToolUse tabId, reads, navigations, and close evidence', async () => {
-  const promptSearch = buildItviecReaderPrompt({ mode: 'search', keyword: 'Flutter', searchUrl: 'https://itviec.com/it-jobs?query=Flutter' });
-  assert.equal(promptSearch.includes('Use only https://itviec.com/it-jobs.'), false);
-  assert.equal(promptSearch.includes('"null"'), false);
-
-  const okEnvelope = (inner) => ({
+function makeClaudeOkEnvelope(inner) {
+  return {
     status: 0,
     signal: null,
     timedOut: false,
     outputOverflow: false,
     stdout: JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: JSON.stringify(inner) }),
     stderr: '',
+  };
+}
+
+function createHookedClaudeReader(steps, procFactory = null) {
+  return createClaudeItviecReader({
+    runClaude: async (opts) => {
+      const settings = JSON.parse(readFileSync(opts.args[opts.args.indexOf('--settings') + 1], 'utf8'));
+      assert.ok(Array.isArray(settings.hooks?.PreToolUse));
+      assert.ok(Array.isArray(settings.hooks?.PostToolUse));
+      assert.ok(Array.isArray(settings.hooks?.PostToolUseFailure));
+      let clockMs = 10000;
+      const hookEnv = { CV_APPLY_ITVIEC_HOOK_POLICY: opts.env.CV_APPLY_ITVIEC_HOOK_POLICY };
+      const policy = JSON.parse(readFileSync(opts.env.CV_APPLY_ITVIEC_HOOK_POLICY, 'utf8'));
+      for (const step of steps) {
+        if (step.advanceMs) clockMs += step.advanceMs;
+        let preDecision = 'allow';
+        if (step.pre !== false) {
+          const pre = runNavHook({
+            phase: 'pre',
+            stdinText: JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: step.tool, tool_input: step.input }),
+            env: hookEnv,
+            now: () => clockMs,
+            sleepSync: (ms) => { clockMs += ms; },
+          });
+          preDecision = pre.hookSpecificOutput.permissionDecision;
+          assert.equal(preDecision, step.expectPre ?? 'allow', `${step.tool}`);
+        }
+        if (preDecision !== 'allow') continue;
+        if (step.event === 'PostToolUseFailure') {
+          runNavHook({
+            phase: 'post',
+            stdinText: JSON.stringify({
+              hook_event_name: 'PostToolUseFailure',
+              tool_name: step.tool,
+              tool_input: step.input,
+              error: step.error,
+              ...(step.response !== undefined ? { tool_response: step.response } : {}),
+            }),
+            env: hookEnv,
+            now: () => clockMs,
+            sleepSync: (ms) => { clockMs += ms; },
+          });
+        } else if (step.response !== undefined) {
+          runNavHook({
+            phase: 'post',
+            stdinText: JSON.stringify({
+              hook_event_name: 'PostToolUse',
+              tool_name: step.tool,
+              tool_input: step.input,
+              tool_response: step.response,
+            }),
+            env: hookEnv,
+            now: () => clockMs,
+            sleepSync: (ms) => { clockMs += ms; },
+          });
+        }
+      }
+      if (existsSync(policy.stateFile) && steps.some((s) => JSON.stringify(s).includes('RAW_HOOK_SECRET'))) {
+        const savedState = readFileSync(policy.stateFile, 'utf8');
+        assert.equal(savedState.includes('RAW_HOOK_SECRET'), false);
+      }
+      return procFactory ? procFactory(opts) : makeClaudeOkEnvelope(steps.finalInner);
+    },
   });
+}
+
+test('createClaudeItviecReader enforces PreToolUse/PostToolUse tabId, reads, navigations, and close evidence', async () => {
+  const promptSearch = buildItviecReaderPrompt({ mode: 'search', keyword: 'Flutter', searchUrl: 'https://itviec.com/it-jobs?query=Flutter' });
+  assert.equal(promptSearch.includes('Use only https://itviec.com/it-jobs.'), false);
+  assert.equal(promptSearch.includes('"null"'), false);
+
   const slug1 = 'flutter-engineer-northwind-1001';
   const slug2 = 'dart-engineer-acme-1002';
 
   const inactiveHookReader = createClaudeItviecReader({
-    runClaude: async () => okEnvelope({
+    runClaude: async () => makeClaudeOkEnvelope({
       status: 'ok',
       closedTab: true,
       listUrl: 'https://itviec.com/it-jobs?query=Flutter',
@@ -2221,36 +2287,7 @@ test('createClaudeItviecReader enforces PreToolUse/PostToolUse tabId, reads, nav
     (err) => err instanceof UserError && /job add/.test(err.message),
   );
 
-  const simulateRun = (steps) => createClaudeItviecReader({
-    runClaude: async (opts) => {
-      const settings = JSON.parse(readFileSync(opts.args[opts.args.indexOf('--settings') + 1], 'utf8'));
-      assert.ok(Array.isArray(settings.hooks?.PreToolUse));
-      assert.ok(Array.isArray(settings.hooks?.PostToolUse));
-      let clockMs = 10000;
-      const hookEnv = { CV_APPLY_ITVIEC_HOOK_POLICY: opts.env.CV_APPLY_ITVIEC_HOOK_POLICY };
-      for (const step of steps) {
-        if (step.advanceMs) clockMs += step.advanceMs;
-        const pre = runNavHook({
-          phase: 'pre',
-          stdinText: JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: step.tool, tool_input: step.input }),
-          env: hookEnv,
-          now: () => clockMs,
-          sleepSync: (ms) => { clockMs += ms; },
-        });
-        assert.equal(pre.hookSpecificOutput.permissionDecision, step.expectPre ?? 'allow', `${step.tool}`);
-        if (pre.hookSpecificOutput.permissionDecision === 'allow' && step.response !== undefined) {
-          runNavHook({
-            phase: 'post',
-            stdinText: JSON.stringify({ hook_event_name: 'PostToolUse', tool_name: step.tool, tool_input: step.input, tool_response: step.response }),
-            env: hookEnv,
-            now: () => clockMs,
-            sleepSync: (ms) => { clockMs += ms; },
-          });
-        }
-      }
-      return okEnvelope(steps.finalInner);
-    },
-  });
+  const simulateRun = (steps) => createHookedClaudeReader(steps);
 
   const noTabBeforeNav = simulateRun(Object.assign([
     { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: 'https://itviec.com/it-jobs?query=Flutter' }, expectPre: 'deny' },
@@ -2339,6 +2376,25 @@ test('createClaudeItviecReader enforces PreToolUse/PostToolUse tabId, reads, nav
   const validContextRes = await validContextSequence({ mode: 'search', keyword: 'Flutter', searchUrl: 'https://itviec.com/it-jobs?query=Flutter' });
   assert.equal(validContextRes.status, 'ok');
   assert.equal(validContextRes.details.length, 1);
+
+  const validGroupTextSequence = simulateRun(Object.assign([
+    { tool: 'mcp__claude-in-chrome__tabs_context_mcp', input: { createIfEmpty: true }, response: [{ type: 'text', text: 'Initialized this session tab group using tabs_context_mcp.' }] },
+    { tool: 'mcp__claude-in-chrome__tabs_create_mcp', input: {}, response: [{ type: 'text', text: 'Created new tab. Tab ID: 42' }] },
+    { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: 'https://itviec.com/it-jobs?query=Flutter' }, response: 'Loaded' },
+    { tool: 'mcp__claude-in-chrome__get_page_text', input: { tabId: 42 }, response: 'list text' },
+    { tool: 'mcp__claude-in-chrome__tabs_close_mcp', input: { tabId: 42 }, response: 'Closed' },
+  ], {
+    finalInner: {
+      status: 'ok',
+      closedTab: true,
+      listUrl: 'https://itviec.com/it-jobs?query=Flutter',
+      listTitle: 'Jobs',
+      jobs: [{ url: `https://itviec.com/it-jobs/${slug1}`, title: 'Flutter', company: 'Northwind', location: null, workType: null }],
+      details: [],
+    },
+  }));
+  const validGroupTextRes = await validGroupTextSequence({ mode: 'search', keyword: 'Flutter', searchUrl: 'https://itviec.com/it-jobs?query=Flutter' });
+  assert.equal(validGroupTextRes.status, 'ok');
 });
 
 test('runClaudeProcess handles early exit without uncaught EPIPE and bounds overflow allocation', async () => {
@@ -2435,58 +2491,15 @@ test('ITviec reader distinguishes tab-creation-failed from extension-unavailable
     stderr: '',
   });
 
-  const makeHookedReader = (steps, procFactory) => createClaudeItviecReader({
-    runClaude: async (opts) => {
-      const settings = JSON.parse(readFileSync(opts.args[opts.args.indexOf('--settings') + 1], 'utf8'));
-      assert.ok(Array.isArray(settings.hooks?.PostToolUseFailure));
-      const hookEnv = { CV_APPLY_ITVIEC_HOOK_POLICY: opts.env.CV_APPLY_ITVIEC_HOOK_POLICY };
-      const policy = JSON.parse(readFileSync(opts.env.CV_APPLY_ITVIEC_HOOK_POLICY, 'utf8'));
-      for (const step of steps) {
-        if (step.pre !== false) {
-          const pre = runNavHook({
-            phase: 'pre',
-            stdinText: JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: step.tool, tool_input: step.input }),
-            env: hookEnv,
-          });
-          assert.equal(pre.hookSpecificOutput.permissionDecision, step.expectPre ?? 'allow', step.tool);
-        }
-        if (step.event === 'PostToolUseFailure') {
-          runNavHook({
-            phase: 'post',
-            stdinText: JSON.stringify({
-              hook_event_name: 'PostToolUseFailure',
-              tool_name: step.tool,
-              tool_input: step.input,
-              error: step.error,
-              ...(step.response !== undefined ? { tool_response: step.response } : {}),
-            }),
-            env: hookEnv,
-          });
-        } else if (step.response !== undefined) {
-          runNavHook({
-            phase: 'post',
-            stdinText: JSON.stringify({
-              hook_event_name: 'PostToolUse',
-              tool_name: step.tool,
-              tool_input: step.input,
-              tool_response: step.response,
-            }),
-            env: hookEnv,
-          });
-        }
-      }
-      if (existsSync(policy.stateFile) && stepHasRawSecret(steps)) {
-        const savedState = readFileSync(policy.stateFile, 'utf8');
-        assert.equal(savedState.includes('RAW_HOOK_SECRET'), false);
-      }
-      return procFactory(opts);
-    },
-  });
-  const stepHasRawSecret = (steps) => steps.some((s) => JSON.stringify(s).includes('RAW_HOOK_SECRET'));
-
   for (const [label, steps] of [
     ['tabs_context_mcp string error', [
       { tool: 'mcp__claude-in-chrome__tabs_context_mcp', input: { createIfEmpty: true }, response: 'Error: No active tab group RAW_HOOK_SECRET' },
+    ]],
+    ['tabs_context_mcp Chrome tab group not connected', [
+      { tool: 'mcp__claude-in-chrome__tabs_context_mcp', input: { createIfEmpty: true }, response: 'Error: Chrome tab group not connected RAW_HOOK_SECRET' },
+    ]],
+    ['tabs_context_mcp plain no tab group', [
+      { tool: 'mcp__claude-in-chrome__tabs_context_mcp', input: { createIfEmpty: true }, response: "This session has no tab group of its own. Use createIfEmpty: true to create this session's group. RAW_HOOK_SECRET" },
     ]],
     ['tabs_context_mcp array error', [
       { tool: 'mcp__claude-in-chrome__tabs_context_mcp', input: { createIfEmpty: true }, response: [{ type: 'text', text: 'Failed to initialize tab group RAW_HOOK_SECRET' }] },
@@ -2498,12 +2511,23 @@ test('ITviec reader distinguishes tab-creation-failed from extension-unavailable
       { tool: 'mcp__claude-in-chrome__tabs_context_mcp', input: { createIfEmpty: true }, response: { availableTabs: [] } },
       { tool: 'mcp__claude-in-chrome__tabs_create_mcp', input: {}, response: { error: 'Cannot create tab without group RAW_HOOK_SECRET' } },
     ]],
+    ['tabs_create_mcp plain no tab group', [
+      { tool: 'mcp__claude-in-chrome__tabs_create_mcp', input: {}, response: "This session has no tab group of its own. Use createIfEmpty: true to create this session's group. RAW_HOOK_SECRET" },
+    ]],
+    ['tabs_create_mcp plain could not create a new tab', [
+      { tool: 'mcp__claude-in-chrome__tabs_context_mcp', input: { createIfEmpty: true }, response: { availableTabs: [] } },
+      { tool: 'mcp__claude-in-chrome__tabs_create_mcp', input: {}, response: [{ type: 'text', text: 'Could not create a new tab RAW_HOOK_SECRET' }] },
+    ]],
+    ['tabs_create_mcp Chrome could not create a tab group not connected', [
+      { tool: 'mcp__claude-in-chrome__tabs_context_mcp', input: { createIfEmpty: true }, response: { availableTabs: [] } },
+      { tool: 'mcp__claude-in-chrome__tabs_create_mcp', input: {}, response: 'Chrome could not create a tab: tab group not connected RAW_HOOK_SECRET' },
+    ]],
     ['PostToolUseFailure on tabs_create_mcp', [
       { tool: 'mcp__claude-in-chrome__tabs_context_mcp', input: { createIfEmpty: true }, response: { availableTabs: [] } },
       { tool: 'mcp__claude-in-chrome__tabs_create_mcp', input: {}, event: 'PostToolUseFailure', error: 'Tab creation rejected RAW_HOOK_SECRET' },
     ]],
   ]) {
-    const mislabeledReader = makeHookedReader(steps, () => okEnvelope({ status: 'extension-unavailable', closedTab: true }));
+    const mislabeledReader = createHookedClaudeReader(steps, () => makeClaudeOkEnvelope({ status: 'extension-unavailable', closedTab: true }));
     const readerOut = await mislabeledReader(searchReq);
     assert.equal(readerOut.status, 'tab-creation-failed', label);
     await assert.rejects(
@@ -2521,7 +2545,7 @@ test('ITviec reader distinguishes tab-creation-failed from extension-unavailable
       label,
     );
 
-    const fakeOkReader = makeHookedReader(steps, () => okEnvelope({
+    const fakeOkReader = createHookedClaudeReader(steps, () => makeClaudeOkEnvelope({
       status: 'ok',
       closedTab: true,
       listUrl: 'https://itviec.com/it-jobs?query=Flutter',
@@ -2537,11 +2561,17 @@ test('ITviec reader distinguishes tab-creation-failed from extension-unavailable
     ['PostToolUse explicit disconnect', [
       { tool: 'mcp__claude-in-chrome__tabs_context_mcp', input: { createIfEmpty: true }, response: [{ type: 'text', text: 'Extension is not connected RAW_HOOK_SECRET' }] },
     ]],
+    ['PostToolUse Chrome is not connected', [
+      { tool: 'mcp__claude-in-chrome__tabs_create_mcp', input: {}, response: 'Chrome is not connected RAW_HOOK_SECRET' },
+    ]],
+    ['PostToolUse not connected to the Chrome extension', [
+      { tool: 'mcp__claude-in-chrome__tabs_context_mcp', input: { createIfEmpty: true }, response: 'Not connected to the Chrome extension RAW_HOOK_SECRET' },
+    ]],
     ['PostToolUseFailure explicit disconnect', [
       { tool: 'mcp__claude-in-chrome__tabs_create_mcp', input: {}, event: 'PostToolUseFailure', error: 'Claude in Chrome extension is not connected RAW_HOOK_SECRET' },
     ]],
   ]) {
-    const genuineDisconnect = makeHookedReader(steps, () => okEnvelope({ status: 'extension-unavailable', closedTab: true }));
+    const genuineDisconnect = createHookedClaudeReader(steps, () => makeClaudeOkEnvelope({ status: 'extension-unavailable', closedTab: true }));
     const out = await genuineDisconnect(searchReq);
     assert.equal(out.status, 'extension-unavailable', label);
     await assert.rejects(
@@ -2560,21 +2590,40 @@ test('ITviec reader distinguishes tab-creation-failed from extension-unavailable
     );
   }
 
-  const preOnlyDisconnect = makeHookedReader([
+  const preOnlyDisconnect = createHookedClaudeReader([
     { tool: 'mcp__claude-in-chrome__tabs_context_mcp', input: { createIfEmpty: true } },
-  ], () => okEnvelope({ status: 'extension-unavailable', closedTab: true }));
+  ], () => makeClaudeOkEnvelope({ status: 'extension-unavailable', closedTab: true }));
   assert.deepEqual(await preOnlyDisconnect(searchReq), { status: 'extension-unavailable', closedTab: true });
 
-  const nonSetupFailureSteps = makeHookedReader([
-    { tool: 'mcp__claude-in-chrome__tabs_context_mcp', input: { createIfEmpty: true }, response: { availableTabs: [] } },
+  const nonSetupFailureSteps = createHookedClaudeReader([
+    { tool: 'mcp__claude-in-chrome__tabs_context_mcp', input: { createIfEmpty: true }, response: [{ type: 'text', text: '{"availableTabs":[{"tabId":5,"title":"Could not create a tab in tab group"}]}' }] },
     { tool: 'mcp__claude-in-chrome__tabs_create_mcp', input: {}, response: 'Created new tab. Tab ID: 42' },
     { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: 'https://itviec.com/it-jobs?query=Flutter' }, event: 'PostToolUseFailure', error: 'Navigation failed' },
-  ], () => okEnvelope({ status: 'extension-unavailable', closedTab: true }));
+  ], () => makeClaudeOkEnvelope({ status: 'extension-unavailable', closedTab: true }));
   assert.deepEqual(await nonSetupFailureSteps(searchReq), { status: 'extension-unavailable', closedTab: true });
+
+  const nonSetupNotConnected = createHookedClaudeReader([
+    { tool: 'mcp__claude-in-chrome__tabs_create_mcp', input: {}, response: 'Created new tab. Tab ID: 42' },
+    { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: 'https://itviec.com/it-jobs?query=Flutter' }, response: 'Tab group not connected' },
+    { tool: 'mcp__claude-in-chrome__get_page_text', input: { tabId: 42 }, expectPre: 'deny' },
+  ], () => makeClaudeOkEnvelope({
+    status: 'ok',
+    closedTab: true,
+    listUrl: 'https://itviec.com/it-jobs?query=Flutter',
+    listTitle: 'Jobs',
+    jobs: [],
+    details: [],
+  }));
+  await assert.rejects(() => nonSetupNotConnected(searchReq), UserError);
 
   for (const [label, procResult, pattern] of [
     ['nonzero exit tab creation', { status: 1, signal: null, timedOut: false, outputOverflow: false, stdout: '', stderr: 'Failed to create tab: no active tab group RAW_SECRET' }, /create a new Chrome tab/i],
+    ['nonzero exit could not create a new Chrome tab', { status: 1, signal: null, timedOut: false, outputOverflow: false, stdout: '', stderr: 'Could not create a new Chrome tab RAW_SECRET' }, /create a new Chrome tab/i],
+    ['nonzero exit Chrome tab group not connected', { status: 1, signal: null, timedOut: false, outputOverflow: false, stdout: '', stderr: 'Error: Chrome tab group not connected RAW_SECRET' }, /create a new Chrome tab/i],
+    ['error envelope Chrome could not create a tab group not connected', { status: 0, signal: null, timedOut: false, outputOverflow: false, stdout: JSON.stringify({ type: 'result', subtype: 'error', is_error: true, result: 'Chrome could not create a tab: tab group not connected RAW_SECRET' }), stderr: '' }, /create a new Chrome tab/i],
+    ['error envelope plain no tab group', { status: 0, signal: null, timedOut: false, outputOverflow: false, stdout: JSON.stringify({ type: 'result', subtype: 'error', is_error: true, result: "This session has no tab group of its own. Use createIfEmpty: true to create this session's group. RAW_SECRET" }), stderr: '' }, /create a new Chrome tab/i],
     ['error envelope tab creation', { status: 0, signal: null, timedOut: false, outputOverflow: false, stdout: JSON.stringify({ type: 'result', subtype: 'error', is_error: true, result: 'tabs_context_mcp failed RAW_SECRET' }), stderr: '' }, /create a new Chrome tab/i],
+    ['nonzero exit incidental tool names fallback', { status: 1, signal: null, timedOut: false, outputOverflow: false, stdout: '', stderr: 'Spawned with mcp__claude-in-chrome__tabs_context_mcp and createIfEmpty and exited unexpectedly RAW_SECRET' }, /could not read ITviec right now/i],
     ['nonzero exit disconnect', { status: 1, signal: null, timedOut: false, outputOverflow: false, stdout: '', stderr: 'Chrome extension is not connected RAW_SECRET' }, /Claude in Chrome is not connected/],
     ['error envelope auth', { status: 0, signal: null, timedOut: false, outputOverflow: false, stdout: JSON.stringify({ type: 'result', subtype: 'error', is_error: true, result: 'Please run /login authentication required RAW_SECRET' }), stderr: '' }, /not signed in/],
   ]) {
@@ -2593,7 +2642,7 @@ test('ITviec reader distinguishes tab-creation-failed from extension-unavailable
     ['recorded tab failure beats nonzero exit disconnect label', { status: 1, signal: null, timedOut: false, outputOverflow: false, stdout: '', stderr: 'Extension is not connected RAW_HOOK_SECRET' }],
     ['recorded tab failure beats error envelope disconnect label', { status: 0, signal: null, timedOut: false, outputOverflow: false, stdout: JSON.stringify({ type: 'result', subtype: 'error', is_error: true, result: 'Extension is not connected RAW_HOOK_SECRET' }), stderr: '' }],
   ]) {
-    const overriddenProcReader = makeHookedReader([
+    const overriddenProcReader = createHookedClaudeReader([
       { tool: 'mcp__claude-in-chrome__tabs_create_mcp', input: {}, response: { isError: true, content: [{ type: 'text', text: 'Failed to create tab RAW_HOOK_SECRET' }] } },
     ], () => procResult);
     await assert.rejects(
@@ -2609,7 +2658,7 @@ test('ITviec reader distinguishes tab-creation-failed from extension-unavailable
     ['unknownTabFormat preserved on nonzero exit', { status: 1, signal: null, timedOut: false, outputOverflow: false, stdout: '', stderr: 'RAW_HOOK_SECRET' }],
     ['unknownTabFormat preserved on error envelope', { status: 0, signal: null, timedOut: false, outputOverflow: false, stdout: JSON.stringify({ type: 'result', subtype: 'error', is_error: true, result: 'RAW_HOOK_SECRET' }), stderr: '' }],
   ]) {
-    const unknownFormatProcReader = makeHookedReader([
+    const unknownFormatProcReader = createHookedClaudeReader([
       { tool: 'mcp__claude-in-chrome__tabs_create_mcp', input: {}, response: 'Unexpected plain text RAW_HOOK_SECRET' },
     ], () => procResult);
     await assert.rejects(
