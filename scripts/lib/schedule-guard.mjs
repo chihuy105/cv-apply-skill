@@ -31,6 +31,7 @@ export const CLI_OPTIONS = {
   unsynced: { type: 'boolean' },
   job: { type: 'string', multiple: true },
   confirmed: { type: 'boolean' },
+  'override-page': { type: 'boolean' },
   'allow-same-company': { type: 'boolean' },
   'allow-firm-limits': { type: 'boolean' },
   'confirm-local-on': { type: 'boolean' },

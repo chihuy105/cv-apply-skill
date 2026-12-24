@@ -798,7 +798,7 @@ export function evaluatePresenceLimit({ job, profile, description = null, applic
   } else if (res.cause === 'unnamed-based') {
     reason = `This job says where the person must be based, and cv-apply cannot tell which place; check with the user whether someone in ${ownText} can take it.`;
   } else if (res.cause === 'visit' && (res.countries.length > 0 || res.regions.length > 0)) {
-    reason = `This job asks for office visits or travel to ${places}, and your saved location and work countries are ${ownText}; check it with the user.`;
+    reason = `This job asks for onsite work, office visits, travel or relocation to ${places}, and your saved location and work countries are ${ownText}; check it with the user.`;
   } else if (res.cause === 'visit') {
     reason = `This job asks for office visits, and cv-apply cannot tell where the office is; check with the user whether someone in ${ownText} can take it.`;
   } else if (res.cause === 'timezone') {
@@ -963,6 +963,28 @@ export function evaluatePostedWithinLimit({ job, profile, now = new Date().toISO
   };
 }
 
+export function workTypeOverrideWarning(job) {
+  if (job?.workTypeOverridesPage !== true || !job?.workType || !job?.workTypePageValue || job.workType === job.workTypePageValue) {
+    return null;
+  }
+  const confirmedWord = WORK_TYPE_WORDS[job.workType] ?? job.workType;
+  const pageWord = WORK_TYPE_WORDS[job.workTypePageValue] ?? job.workTypePageValue;
+  return `Using hand-confirmed ${confirmedWord} (set by user${job.workTypeConfirmedAt ? ` at ${job.workTypeConfirmedAt}` : ''}), which overrides the job page's stated ${pageWord}.`;
+}
+
+export function workTypeConflictMessage(jobOrId, next = 'before applying') {
+  const job = jobOrId && typeof jobOrId === 'object' ? jobOrId : null;
+  const jobId = job ? (job.id || '<jobId>') : (typeof jobOrId === 'string' && jobOrId ? jobOrId : '<jobId>');
+  const pageVal = job?.workTypePageValue;
+  const confirmedVal = job?.workTypeConfirmedValue;
+  if (pageVal && confirmedVal && pageVal !== confirmedVal) {
+    const pageWord = WORK_TYPE_WORDS[pageVal] ?? pageVal;
+    const confirmedWord = WORK_TYPE_WORDS[confirmedVal] ?? confirmedVal;
+    return `Conflicting work type for ${jobId} (workTypeConflict): the job page states ${pageWord} (${pageVal}), which contradicts the hand-confirmed ${confirmedWord} (${confirmedVal}); inspect the page and run job work-type ${jobId} <onsite|hybrid|remote> --confirmed ${next}.`;
+  }
+  return `Conflicting work type evidence was seen for ${jobId} (workTypeConflict); review and resolve with job work-type ${jobId} <onsite|hybrid|remote> --confirmed ${next}.`;
+}
+
 export function evaluateWorkTypeLimit(job, profile, limits = normalizeFirmLimits(profile), { description = null } = {}) {
   const wanted = Array.isArray(profile?.search?.workTypes) ? profile.search.workTypes : [];
   if (job?.workTypeConflict === true) {
@@ -974,7 +996,7 @@ export function evaluateWorkTypeLimit(job, profile, limits = normalizeFirmLimits
       requested: wanted,
       observed: job.workType ?? null,
       assumptions: [],
-      reason: `Conflicting work type evidence was seen for ${job.id} (workTypeConflict); review and resolve the job's work type before applying.`,
+      reason: workTypeConflictMessage(job),
     };
   }
   if (!limits.workType) {
@@ -991,6 +1013,7 @@ export function evaluateWorkTypeLimit(job, profile, limits = normalizeFirmLimits
   }
   const list = wanted.map((type) => WORK_TYPE_WORDS[type] ?? type).join(' or ');
   if (job?.workType === null || job?.workType === undefined) {
+    const jobIdRef = job?.id || '<jobId>';
     return {
       dimension: 'workType',
       firm: true,
@@ -999,7 +1022,7 @@ export function evaluateWorkTypeLimit(job, profile, limits = normalizeFirmLimits
       requested: wanted,
       observed: null,
       assumptions: [],
-      reason: `The search profile wants ${list} jobs and cv-apply cannot tell this job's work type; read the job's page or set the work type with the user before applying.`,
+      reason: `The search profile wants ${list} jobs and cv-apply cannot tell this job's work type; read the job page and confirm its work type for this job by hand with job work-type ${jobIdRef} <onsite|hybrid|remote> --confirmed before applying.`,
     };
   }
   if (!wanted.includes(job.workType)) {
@@ -1235,6 +1258,8 @@ export function evaluateFirmLimits({
 
   const warnings = [];
   const reviewWarnings = [];
+  const overrideWarn = workTypeOverrideWarning(job);
+  if (overrideWarn) warnings.push(overrideWarn);
   if (overridden) {
     for (const item of nonWorkTypeBlocking) {
       warnings.push(`Continuing past firm ${item.dimension} limit: ${item.reason}`);

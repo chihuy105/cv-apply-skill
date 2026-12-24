@@ -100,9 +100,12 @@ const TITLE_ONLY_FORWARD_FILLERS = new Set([
   'residents', 'citizens', 'candidates', 'applicants',
 ]);
 
-const VISIT_ANCHOR_RE = /\b(?:visits?|visiting|trips?|travel(?:l?ing)?|commut(?:e|ing)|in[\s-]person|on[\s-]?site|onsite|office\s+days?)\b/gi;
-const VISIT_REQ_SIGNAL_RE = /\b(?:requires?|required|must|needs?\s+to|expected\s+to|will\s+need\s+to|occasional(?:ly)?|regular(?:ly)?|periodic(?:ally)?|monthly|quarterly|weekly|\d+\s+days?\s+(?:a|per)\s+(?:week|month)|(?:once|twice|\d+\s+times?)\s+(?:a|per)\s+(?:week|month|quarter|year))\b/;
+const VISIT_ANCHOR_RE = /\b(?:visits?|visiting|trips?|travel(?:l?ing)?|commut(?:e|ing)|in[\s-]person|on[\s-]?site|onsite|office\s+days?|client[\s-]sites?|customer[\s-]sites?|work(?:ing)?\s+(?:at|from)\s+(?:the\s+|our\s+|a\s+)?(?:(?:client|customer|company|partner|project)(?:'s)?\s+)?(?:office|offices|site|sites|location|locations|hq|headquarters|hub|hubs|campus|premises|studio)|relocat(?:e|ing|ion))\b/gi;
+const VISIT_REQ_SIGNAL_RE = /\b(?:requires?|required|must|needs?\s+to|expected\s+to|will\s+need\s+to|willing(?:ness)?(?:\s+to)?|able\s+to|ability\s+to|available\s+to|ready\s+to|open\s+to|occasional(?:ly)?|regular(?:ly)?|periodic(?:ally)?|monthly|quarterly|weekly|\d+\s+days?\s+(?:a|per)\s+(?:week|month)|(?:once|twice|\d+\s+times?)\s+(?:a|per)\s+(?:week|month|quarter|year))\b/;
 const OFFICE_WORD_IN_SENTENCE_RE = /\b(?:office|offices|hq|headquarters|hub|hubs|campus|site|sites|premises|studio|in[\s-]person|on[\s-]?site|onsite|office\s+days?)\b/;
+const STANDALONE_ONSITE_VISIT_RE = /^\s*(?:work(?:ing)?\s+)?(?:on[\s-]?site|onsite)\s+(?:in|at)\b/i;
+const RELOCATE_TO_RE = /\brelocat(?:e|ing|ion)\s+to\b/i;
+const RELOCATE_BENEFIT_RE = /\b(?:offer(?:s|ing)?|provide(?:s|ing)?|available|package|assistance|support|allowance|bonus|stipend|reimbursement|sponsored|sponsorship)\b/;
 
 const TZ_ANCHOR_RE = /\b(?:time\s*zones?|timezones?|business\s+hours|working\s+hours|hours)\b/gi;
 const TZ_TIME_WORD_RE = /\btime\b/gi;
@@ -600,17 +603,37 @@ function parsePresenceSentence(sentence) {
     }
   }
 
-  if (VISIT_REQ_SIGNAL_RE.test(plain)) {
+  const hasVisitSignal = VISIT_REQ_SIGNAL_RE.test(plain);
+  const hasStandaloneOnsite = STANDALONE_ONSITE_VISIT_RE.test(plain);
+  const hasRelocateTo = RELOCATE_TO_RE.test(plain);
+  if (hasVisitSignal || hasStandaloneOnsite || hasRelocateTo) {
     const hasOfficeWord = OFFICE_WORD_IN_SENTENCE_RE.test(plain);
     const visitStmts = [];
     VISIT_ANCHOR_RE.lastIndex = 0;
     for (const m of sentence.matchAll(VISIT_ANCHOR_RE)) {
       const anchorStart = m.index;
       const anchorEnd = anchorStart + m[0].length;
+      const isRelocation = /^relocat/i.test(m[0]);
+      if (!hasVisitSignal) {
+        if (isRelocation) {
+          if (!/^relocat(?:e|ing|ion)\s+to\b/i.test(sentence.slice(anchorStart))) continue;
+        } else if (hasStandaloneOnsite) {
+          const isLeadOnsite = /^(?:on[\s-]?site|onsite)$/i.test(m[0])
+            && /^\s*(?:work(?:ing)?\s+)?$/i.test(sentence.slice(0, anchorStart))
+            && /^\s+(?:in|at)\b/i.test(sentence.slice(anchorEnd));
+          if (!isLeadOnsite) continue;
+        } else {
+          continue;
+        }
+      }
       const tail = sentence.slice(anchorEnd);
       const clauseLimit = tail.search(/[,;:.!?]|\s-\s/);
       const clause = clauseLimit >= 0 ? tail.slice(0, clauseLimit) : tail;
-      const prepMatch = /\b(?:to|at|in|from)\b\s*(?:(?:one\s+of\s+our|the|our|either)\s+)?/i.exec(clause);
+      if (isRelocation) {
+        if (hasHelpBefore(plain, anchorStart)) continue;
+        if (RELOCATE_BENEFIT_RE.test(clauseBeforeAnchor(plain, anchorStart)) || RELOCATE_BENEFIT_RE.test(clause.toLowerCase())) continue;
+      }
+      const prepMatch = /\b(?:to|at|in|from)\b\s*(?:(?:one\s+of\s+our|the|our|either)\s+)?(?:(?:client|customer|company|partner|project)(?:'s)?\s+(?:office|offices|site|sites|location|locations|hq|headquarters|hub|hubs|campus|premises|studio)\s+(?:in|at)\s+(?:the\s+)?)?/i.exec(clause);
       let readStartChar = null;
       if (prepMatch) {
         readStartChar = anchorEnd + prepMatch.index + prepMatch[0].length;
@@ -634,7 +657,7 @@ function parsePresenceSentence(sentence) {
       }
       if (fwd.countries.length > 0 || fwd.regions.length > 0) {
         visitStmts.push({ kind: 'visit', countries: fwd.countries, regions: fwd.regions, places: fwd.places, unnamed: false });
-      } else if (fwd.special === 'unnamed' || fwd.unreadPlaces.length > 0 || hasOfficeWord) {
+      } else if (!isRelocation && (fwd.special === 'unnamed' || fwd.unreadPlaces.length > 0 || hasOfficeWord)) {
         visitStmts.push({ kind: 'visit', countries: [], regions: [], places: [], unnamed: true });
       }
     }

@@ -82,6 +82,7 @@ import {
   reconcileApplications,
   recordApplication,
   selectJobs,
+  setJobWorkType,
   switchApplicationsAccount,
   syncApplication,
   unselectJobs,
@@ -154,6 +155,7 @@ const USAGE = `Usage: cv-apply <command>
   job list [--status <s...>] [--company <q>] [--limit <n>] [--ranked]
   job select <jobId>... --profile <id>
   job unselect <jobId>...
+  job work-type <jobId> <onsite|hybrid|remote> --confirmed [--override-page]  (confirm one job's work type by hand after checking its page)
   job reject <jobId> [--reason <reason>] [--note <text>]  (marks a job skipped and learns optional feedback; never hides future jobs)
   job feedback [list | undo <id> | clear | apply-suggestion <id> [--profile <id>] [--confirmed] | dismiss-suggestion <id>]
   job show <jobId>            (the job and its saved description)
@@ -556,6 +558,9 @@ async function run(argv) {
   if (values.plain === true && !(command === 'autopilot' && sub === 'preview' && rest.length === 0)) {
     throw new UserError('--plain applies only to autopilot preview.');
   }
+  if (values['override-page'] === true && !(command === 'job' && sub === 'work-type' && rest.length === 2)) {
+    throw new UserError('--override-page applies only to job work-type <jobId> <onsite|hybrid|remote>.');
+  }
   const home = resolveHome();
   const formBrowserFactory = (options) => createFormBrowser({ bin: process.env.CV_APPLY_AGENT_BROWSER || 'agent-browser', ...options });
   const linkedinBrowserFactory = (options) => createLinkedInBrowser({ bin: process.env.CV_APPLY_AGENT_BROWSER || 'agent-browser', ...options });
@@ -741,6 +746,13 @@ async function run(argv) {
       }
       if (sub === 'unselect' && rest.length > 0) {
         print(unselectJobs(home, rest));
+        return 0;
+      }
+      if (sub === 'work-type' && rest.length === 2) {
+        print(setJobWorkType(home, rest[0], rest[1], {
+          confirmed: values.confirmed === true,
+          overridePage: values['override-page'] === true,
+        }));
         return 0;
       }
       if (sub === 'show' && rest.length === 1) {

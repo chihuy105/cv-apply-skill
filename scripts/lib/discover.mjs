@@ -789,7 +789,12 @@ function applyDescriptionReads(home, doc, { textsBySource, details, failed, reas
     if (Object.hasOwn(detail, 'workType') || detail.workTypeConflict === true) {
       reconcileJobWorkType(
         job,
-        { workType: detail.workType ?? null, conflict: detail.workTypeConflict === true, origin: 'board' },
+        {
+          workType: detail.workType ?? null,
+          conflict: detail.workTypeConflict === true,
+          origin: detail.workTypeOrigin ?? 'board',
+          fromPage: true,
+        },
         { now: observedAt ?? now, isApplied: false },
       );
     }
