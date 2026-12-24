@@ -933,8 +933,9 @@ function readShortlistRuns(home) {
 
 function reviewReasonsOf(decision, extraReasons = null) {
   const extra = Array.isArray(extraReasons) ? extraReasons.filter(Boolean) : [];
+  const hold = typeof decision.holdReason === 'string' && decision.holdReason.trim() ? [decision.holdReason.trim()] : [];
   const base = Array.isArray(decision.reviewReasons) ? decision.reviewReasons.filter(Boolean) : [];
-  const combined = [...new Set([...extra, ...base])];
+  const combined = [...new Set([...extra, ...hold, ...base])];
   if (combined.length > 0) return combined;
   return ['Match used external candidate data that needs refresh or review.'];
 }
@@ -944,7 +945,8 @@ function reviewSummary(job, decision, extraReasons = null) {
     jobId: job.id,
     title: job.title ?? null,
     company: job.company ?? null,
-    overlapPercent: typeof decision.overlapPercent === 'number' ? decision.overlapPercent : 0,
+    overlapPercent: typeof decision.overlapPercent === 'number' ? decision.overlapPercent : null,
+    ...(decision.holdKind ? { holdKind: decision.holdKind } : {}),
     matchedSkills: Array.isArray(decision.matchedSkills) ? decision.matchedSkills : [],
     reviewReasons: reviewReasonsOf(decision, extraReasons),
     ...(decision.choiceReason ? { choiceReason: decision.choiceReason } : {}),
@@ -1116,12 +1118,24 @@ function runShortlistPicker(home, { max = null, profileIds = [], now = new Date(
       addExcluded(job, 'needs-variant', 'Job needs a tailored CV variant.');
       continue;
     }
+    if (decision.action === 'hold') {
+      const ruleIssue = decidedRuleIssue(job, decision, profiles, { description, priorities });
+      if (ruleIssue) {
+        count(skipped, 'firm-limits');
+        addExcluded(job, 'firm-limits', ruleIssue);
+        continue;
+      }
+      count(skipped, 'needs-review');
+      if (needsReview.length < MAX_LISTED) needsReview.push(reviewSummary(job, decision));
+      addExcluded(job, 'needs-review', reviewReasonsOf(decision).join(' '));
+      continue;
+    }
     if (decision.action !== 'use') {
       count(skipped, 'cv');
       addExcluded(job, 'cv', 'CV decision action is not use.');
       continue;
     }
-    if (decision.needsReview === true || decision.unverifiedExternalCandidate === true) {
+    if (decision.needsReview === true || decision.unverifiedExternalCandidate === true || (Array.isArray(decision.missingMustHaves) && decision.missingMustHaves.length > 0)) {
       const ruleIssue = decidedRuleIssue(job, decision, profiles, { description, priorities });
       if (ruleIssue) {
         count(skipped, 'firm-limits');
@@ -2062,8 +2076,8 @@ export function reportAutopilot(home, { since = null, now = new Date().toISOStri
       if (unattendedApplyRoute(job, config, { isRouteRejected }) === null || description === null) return null;
       const resolved = resolveCvDecision(home, profilesDoc, job, { now });
       const decision = resolved.decision;
-      if (!decision || decision.action !== 'use') return null;
-      if (decision.needsReview === true || decision.unverifiedExternalCandidate === true) {
+      if (!decision || (decision.action !== 'use' && decision.action !== 'hold')) return null;
+      if (decision.action === 'hold' || decision.needsReview === true || decision.unverifiedExternalCandidate === true || (Array.isArray(decision.missingMustHaves) && decision.missingMustHaves.length > 0)) {
         if (decidedRuleIssue(job, decision, profileList, { description, priorities })) return null;
         return reviewSummary(job, decision);
       }
@@ -2089,7 +2103,7 @@ export function reportAutopilot(home, { since = null, now = new Date().toISOStri
       return null;
     })
     .filter(Boolean)
-    .sort((a, b) => b.overlapPercent - a.overlapPercent || a.jobId.localeCompare(b.jobId))
+    .sort((a, b) => (b.overlapPercent ?? -1) - (a.overlapPercent ?? -1) || a.jobId.localeCompare(b.jobId))
     .slice(0, MAX_BLOCKED_LISTED);
 
   const queued = Object.values(jobs).filter((job) => job && typeof job === 'object' && job.status === 'potential');

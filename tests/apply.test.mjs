@@ -2252,7 +2252,7 @@ test('unattended prepareApply blocks generic-only, missing must-have, unverified
     assert.match(gateOf(auto, 'unattended').reason, /paused for review.*generic role tags/i);
   }
 
-  // 80% match missing a must-have skill and having an unverified requirement
+  // 80% match missing a must-have skill holds in both assisted and unattended prepareApply
   {
     const { home, jobId } = setupReadyHome(t);
     updateDocument(home, 'config', (config) => enableUnattended(config, true, NOW));
@@ -2263,16 +2263,41 @@ test('unattended prepareApply blocks generic-only, missing must-have, unverified
       doc.jobs[jobId].title = 'Backend Engineer (Go)';
       writeJobDescription(home, doc.jobs[jobId], 'Requirements\n- Python\n- PostgreSQL\n- AWS\n- Active US security clearance required', { source: 'board-api', now: NOW });
     });
-    decideCvForJob(home, {}, { jobId, now: NOW });
+    const decided = decideCvForJob(home, {}, { jobId, now: NOW });
+    assert.equal(decided.action, 'hold');
+    assert.equal(decided.holdKind, 'missing-must-have');
+    assert.deepEqual(decided.missingMustHaves, ['go']);
+
     const assisted = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
-    assert.equal(assisted.ready, true);
+    assert.equal(assisted.ready, false);
+    assert.equal(gateOf(assisted, 'cv').ok, false);
+    assert.match(gateOf(assisted, 'cv').reason, /Missing must-have skills: go/i);
     assert.deepEqual(assisted.cvDecision.missingMustHaves, ['go']);
     assert.equal(assisted.cvDecision.unverifiedRequirements.length, 1);
 
     const auto = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
     assert.equal(auto.ready, false);
-    assert.match(gateOf(auto, 'unattended').reason, /Missing must-have skills: go/i);
-    assert.match(gateOf(auto, 'unattended').reason, /security clearance/i);
+    assert.equal(gateOf(auto, 'cv').ok, false);
+    assert.match(gateOf(auto, 'cv').reason, /Missing must-have skills: go/i);
+  }
+
+  // Neighbour with must-have Go present and no unverified requirement passes both assisted and unattended prepareApply
+  {
+    const { home, jobId } = setupReadyHome(t);
+    updateDocument(home, 'config', (config) => enableUnattended(config, true, NOW));
+    updateDocument(home, 'profiles', (doc) => {
+      doc.profiles[0].tags = ['backend', 'go', 'python', 'postgresql', 'aws'];
+    });
+    updateDocument(home, 'jobs', (doc) => {
+      doc.jobs[jobId].title = 'Backend Engineer (Go)';
+      writeJobDescription(home, doc.jobs[jobId], 'Requirements\n- Python\n- PostgreSQL\n- AWS', { source: 'board-api', now: NOW });
+    });
+    const decided = decideCvForJob(home, {}, { jobId, now: NOW });
+    assert.equal(decided.action, 'use');
+    const assisted = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(assisted.ready, true);
+    const auto = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+    assert.equal(auto.ready, true);
   }
 
   // Keyword-only skills

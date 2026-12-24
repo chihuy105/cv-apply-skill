@@ -1013,16 +1013,95 @@ function isPureStateToken(part, hasPriorCity) {
   return false;
 }
 
+const ADDRESS_COMPONENT_RE = /\b(?:floor|tang|tower|toa(?:\s+nha)?|building|plaza|center|centre|street|road|avenue|boulevard|lane|alley|suite|ste|unit|room|lot|block|duong|pho|ngo|hem|so\s+\d+|ward|phuong|commune|xa|district|quan|huyen|thi\s+xa|khu\s+(?:do\s+thi|cong\s+nghiep|pho)|times\s+city|etown|viettel)\b|\S\s+\b(?:st|rd|ave|blvd)\.?(?:\s|$)/i;
+
+function isKnownCityToken(part) {
+  const cleaned = cleanText(part);
+  if (!cleaned) return false;
+  if (CITY_ALIASES.has(canonicalCityKey(cleaned))) return true;
+  const stripped = foldForMatch(stripCityDecorations(cleaned));
+  return Boolean(stripped && CITY_COUNTRIES.has(stripped));
+}
+
+function isAddressComponentToken(part) {
+  const cleaned = cleanText(part);
+  if (!cleaned) return false;
+  if (isDistrictToken(cleaned)) return true;
+  const plain = foldPlain(cleaned);
+  if (/^\d+(?:\/\d+[a-z]?)*(?:st|nd|rd|th)?\b/i.test(plain)) return true;
+  return ADDRESS_COMPONENT_RE.test(plain);
+}
+
+function isParenPlaceContainer(inner) {
+  const trimmed = cleanText(inner);
+  if (!trimmed) return false;
+  const parts = trimmed.split(/[,;/|]/).map((p) => cleanText(p)).filter(Boolean);
+  if (parts.length === 0) return false;
+  return parts.some((part) => (
+    isKnownCityToken(part)
+    || isDistrictToken(part)
+    || isPureCountryOrRegionToken(part)
+    || isPureStateToken(part, true)
+  ));
+}
+
+function splitPlaceDashSegment(chunk) {
+  const dashRe = /\s+[-–—]\s+/g;
+  const out = [];
+  let segStart = 0;
+  for (const m of chunk.matchAll(dashRe)) {
+    const left = chunk.slice(segStart, m.index).trim();
+    const right = chunk.slice(m.index + m[0].length).trim();
+    const combined = `${left} - ${right}`;
+    const hasCommaAddress = combined.includes(',');
+    let endsWithKnownCity = false;
+    if (hasCommaAddress) {
+      const commaParts = combined
+        .split(',')
+        .map((p) => stripWorkModes(p).replace(/^(?:in|at|tai|tại|o|ở)\s+/i, '').replace(/[.,;:!?]+$/g, '').trim())
+        .filter(Boolean);
+      while (commaParts.length > 0) {
+        const tail = commaParts[commaParts.length - 1];
+        if (isPureCountryOrRegionToken(tail) || (commaParts.length >= 2 && isPureStateToken(tail, true))) {
+          commaParts.pop();
+        } else {
+          break;
+        }
+      }
+      endsWithKnownCity = commaParts.length > 0 && isKnownCityToken(commaParts[commaParts.length - 1]);
+    }
+    const leftParts = left.split(',').map((p) => cleanText(p)).filter(Boolean);
+    const leftIsCityOrRegionOrMode = leftParts.some((p) => (
+      isKnownCityToken(p) || isPureCountryOrRegionToken(p) || stripWorkModes(p) === ''
+    ));
+    if (!endsWithKnownCity || leftIsCityOrRegionOrMode) {
+      if (left) out.push(left);
+      segStart = m.index + m[0].length;
+    }
+  }
+  const rest = chunk.slice(segStart).trim();
+  if (rest) out.push(rest);
+  return out;
+}
+
 function extractCitiesFromPlaceText(rawText) {
   const cleaned = cleanText(rawText);
   if (!cleaned) return [];
-  const normalized = cleaned
-    .replace(/\(([^)]*)\)/g, ' | $1 | ')
-    .replace(/\s+(?:or|and|&|hoac|hoặc)\s+/gi, ' | ');
-  const segments = normalized
-    .split(/\s*(?:;|\||\n|\/)\s*|\s+[-–—]\s+/)
-    .map((s) => s.trim())
+  const houseNumbers = [];
+  const withHouseMasked = cleaned.replace(/\b\d+(?:\/\d+[a-z]?)+\b/gi, (match) => {
+    const placeholder = `\u0000HN${houseNumbers.length}\u0000`;
+    houseNumbers.push(match);
+    return placeholder;
+  });
+  const restoreHouseNumbers = (text) => text.replace(/\u0000HN(\d+)\u0000/g, (_, idx) => houseNumbers[Number(idx)]);
+  const normalized = withHouseMasked
+    .replace(/\(([^)]*)\)/g, (full, inner) => (isParenPlaceContainer(restoreHouseNumbers(inner)) ? ` | ${inner} | ` : full))
+    .replace(/(?<!\d)\s+(?:or|and|&|hoac|hoặc)\s+(?!\d)/gi, ' | ');
+  const primaryChunks = normalized
+    .split(/\s*(?:;|\||\n|\/)\s*/)
+    .map((s) => restoreHouseNumbers(s).trim())
     .filter(Boolean);
+  const segments = primaryChunks.flatMap((chunk) => splitPlaceDashSegment(chunk));
 
   const found = new Map();
   for (const seg of segments) {
@@ -1030,9 +1109,34 @@ function extractCitiesFromPlaceText(rawText) {
       .split(',')
       .map((p) => stripWorkModes(p).replace(/^(?:in|at|tai|tại|o|ở)\s+/i, '').replace(/[.,;:!?]+$/g, '').trim())
       .filter(Boolean);
+    const coreParts = [...parts];
+    while (coreParts.length > 0) {
+      const tail = coreParts[coreParts.length - 1];
+      if (isPureCountryOrRegionToken(tail) || (coreParts.length >= 2 && isPureStateToken(tail, true))) {
+        coreParts.pop();
+      } else {
+        break;
+      }
+    }
+    if (coreParts.length >= 2) {
+      const last = coreParts[coreParts.length - 1];
+      const lastKey = canonicalCityKey(last);
+      const earlier = coreParts.slice(0, -1);
+      if (
+        isKnownCityToken(last)
+        && earlier.every((p) => !isKnownCityToken(p) || (lastKey === 'hochiminh' && canonicalCityKey(p) === 'thuduc'))
+        && earlier.some((p) => isAddressComponentToken(p) || (lastKey === 'hochiminh' && canonicalCityKey(p) === 'thuduc'))
+      ) {
+        if (lastKey && !found.has(lastKey)) {
+          found.set(lastKey, { key: lastKey, label: canonicalCityLabel(last) });
+        }
+        continue;
+      }
+    }
     let segHasCity = false;
     for (const part of parts) {
       if (isDistrictToken(part)) continue;
+      if (isAddressComponentToken(part)) continue;
       if (isPureCountryOrRegionToken(part)) continue;
       if (isPureStateToken(part, segHasCity)) continue;
       const key = canonicalCityKey(part);

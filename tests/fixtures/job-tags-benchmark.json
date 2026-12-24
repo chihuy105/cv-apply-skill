@@ -15,6 +15,7 @@
         "backend",
         "python",
         "llm",
+        "langgraph",
         "graphql",
         "rest api",
         "grpc",
