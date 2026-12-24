@@ -436,7 +436,7 @@ test('shortlist decides jobs that have a description but no current decision', (
 
 test('shortlist saves a needs-variant decision for a poor match and does not select it', (t) => {
   const home = world(t);
-  addJobs(home, [job('greenhouse:511', { title: 'Pastry Chef', noDecision: true })], { description: 'Requirements\n- Baking and laminating dough' });
+  addJobs(home, [job('greenhouse:511', { title: 'Frontend Engineer', noDecision: true })], { description: 'Requirements\n- React and TypeScript' });
   const result = shortlist(home);
   assert.equal(result.decided, 1);
   assert.deepEqual(result.selected, []);
@@ -1959,4 +1959,53 @@ test('autopilot shortlist, preview, and report hold training/rating/task-writing
   for (const revId of ['lever:00000000-0000-4000-8000-000000009102', 'greenhouse:9103', 'greenhouse:9104', 'greenhouse:9105', 'greenhouse:9106', 'lever:00000000-0000-4000-8000-000000009113']) {
     assert.ok(reportC.needsYou.review.some((x) => x.jobId === revId), `${revId} should be in report needsYou.review`);
   }
+});
+
+test('F38 and F39: autopilot shortlist, preview, and report hold missing-must-have (>=60%) and tagless jobs in needsReview', (t) => {
+  const home = world(t);
+  addJobs(home, [
+    job('greenhouse:9201', { title: 'Backend Engineer', company: 'Python Co', noDecision: true }),
+  ], {
+    description: 'Requirements\n- Thành thạo Python\n- Go\n- PostgreSQL\n- Kubernetes',
+  });
+  addJobs(home, [
+    job('greenhouse:9202', { title: 'Office Coordinator', company: 'Admin Co', noDecision: true }),
+  ], {
+    description: 'Manage office supplies, welcome guests, and coordinate travel schedules.',
+  });
+
+  const preview = previewAutopilot(home, { now: NOW, timeZone: TZ });
+  assert.deepEqual(preview.wouldAttempt, []);
+  assert.deepEqual(preview.needsVariant, []);
+  assert.equal(preview.heldForReview.length, 2);
+
+  const heldMustHave = preview.heldForReview.find((item) => item.jobId === 'greenhouse:9201');
+  assert.ok(heldMustHave);
+  assert.match(heldMustHave.reasons.join(' '), /python/i);
+
+  const heldTagless = preview.heldForReview.find((item) => item.jobId === 'greenhouse:9202');
+  assert.ok(heldTagless);
+  assert.equal(heldTagless.overlapPercent, null);
+  assert.match(heldTagless.reasons.join(' '), /no recognizable job tags/i);
+  assert.match(preview.plainText, /Office Coordinator.*score n\/a/);
+  assert.equal(/\b0% match/.test(preview.plainText), false);
+
+  const res = shortlist(home);
+  assert.deepEqual(res.selected, []);
+  assert.deepEqual(res.needsVariant, []);
+  assert.equal(res.skipped['needs-review'], 2);
+  assert.equal(res.needsReview.length, 2);
+  const revMustHave = res.needsReview.find((item) => item.jobId === 'greenhouse:9201');
+  assert.ok(revMustHave);
+  assert.match(revMustHave.reviewReasons.join(' '), /python/i);
+  const revTagless = res.needsReview.find((item) => item.jobId === 'greenhouse:9202');
+  assert.ok(revTagless);
+  assert.equal(revTagless.overlapPercent, null);
+  assert.match(revTagless.reviewReasons.join(' '), /no recognizable job tags/i);
+
+  const report = reportAutopilot(home, { now: NOW, timeZone: TZ });
+  assert.equal(report.needsYou.review.length, 2);
+  assert.deepEqual(report.needsYou.review.map((item) => item.jobId), ['greenhouse:9201', 'greenhouse:9202']);
+  assert.match(report.needsYou.review[0].reviewReasons.join(' '), /python/i);
+  assert.equal(report.needsYou.review[1].overlapPercent, null);
 });

@@ -1131,3 +1131,47 @@ test('6. F34 dual freelance+fixed-term extraction and F35 full-time match-contra
   assert.deepEqual(preview.heldForReview.map((j) => j.jobId), ['greenhouse:6102']);
   assert.deepEqual(shortlist.needsReview.map((j) => j.jobId), ['greenhouse:6102']);
 });
+
+test('7. F40 ITviec street/ward/district/city addresses resolve to one city while multi-city and cityless neighbours stay strict', () => {
+  const hcmcAddresses = [
+    '9th Floor, Viettel Tower, 285 Cach Mang Thang 8, Hoa Hung, Ho Chi Minh',
+    '1/12 Hoàng Việt, Tan Son Nhat, Ho Chi Minh',
+    'Viettel Tower (Tower B), 285 Cach Mang Thang 8, District 10, Ho Chi Minh',
+    'eTown 2 - 364 Cong Hoa, Tan Binh, Ho Chi Minh',
+    '12/3A/5 Nguyen Van Linh, Thu Duc, Ho Chi Minh City, Vietnam',
+    '285 Cach Mang Thang 8, Ward 12, District 10, TP.HCM',
+  ];
+  for (const loc of hcmcAddresses) {
+    const extracted = extractJobCities({ location: loc });
+    assert.deepEqual(extracted.cities.map((c) => c.label), ['Ho Chi Minh City'], loc);
+    const check = evaluateWorkTypeCities({ location: loc, workType: 'hybrid', allowedCities: ['Ho Chi Minh City'] });
+    assert.equal(check.status, 'pass', loc);
+  }
+
+  const hanoiAddresses = [
+    'Tầng 2, Tòa B&T, số 3 ngõ 120 Trường Chinh, Dong Da, Ha Noi',
+    'Tầng 14 & 15, Tòa Nhà Century Tower, 458 phố Minh Khai, Times City, Vinh Tuy, Ha Noi',
+  ];
+  for (const loc of hanoiAddresses) {
+    const extracted = extractJobCities({ location: loc });
+    assert.deepEqual(extracted.cities.map((c) => c.label), ['Hanoi'], loc);
+    assert.equal(evaluateWorkTypeCities({ location: loc, workType: 'hybrid', allowedCities: ['Ho Chi Minh City'] }).status, 'fail', loc);
+    assert.equal(evaluateWorkTypeCities({ location: loc, workType: 'hybrid', allowedCities: ['Hanoi'] }).status, 'pass', loc);
+  }
+
+  for (const multiLoc of ['Ho Chi Minh, Ha Noi', 'Ho Chi Minh City / Da Nang', 'Nha Trang, Ho Chi Minh', 'Viettel Tower, Ho Chi Minh, Ha Noi']) {
+    const extracted = extractJobCities({ location: multiLoc });
+    assert.equal(extracted.cities.length, 2, `${multiLoc}: got ${JSON.stringify(extracted.cities)}`);
+    const check = evaluateWorkTypeCities({ location: multiLoc, workType: 'hybrid', allowedCities: ['Ho Chi Minh City'] });
+    assert.equal(check.status, 'unknown', multiLoc);
+  }
+
+  assert.notEqual(
+    evaluateWorkTypeCities({ location: '285 Cach Mang Thang 8, Hoa Hung, District 10', workType: 'hybrid', allowedCities: ['Ho Chi Minh City'] }).status,
+    'pass',
+  );
+  assert.notEqual(
+    evaluateWorkTypeCities({ location: 'Thu Duc', workType: 'hybrid', allowedCities: ['Ho Chi Minh City'] }).status,
+    'pass',
+  );
+});

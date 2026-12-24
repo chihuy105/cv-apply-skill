@@ -15,10 +15,16 @@ import { unconfirmedCountryReason } from './board-presets.mjs';
 
 export { normalizeTag };
 
-export const CV_MATCH_RULES_VERSION = 6;
+export const CV_MATCH_RULES_VERSION = 7;
 export const CV_MATCH_THRESHOLD_PERCENT = 60;
 export const CV_VARIANT_CONFIRM_THRESHOLD_PERCENT = 20;
 export const UNATTENDED_MATCH_PERCENT = 75;
+
+const NO_JOB_TAGS_REASON = 'No recognizable job tags were extracted from this job; review the job description before choosing a CV.';
+
+function missingMustHaveReason(missingMustHaves) {
+  return `Missing must-have skills: ${missingMustHaves.join(', ')}.`;
+}
 
 const VALID_REQ_KINDS = new Set(['skill', 'skill-group', 'experience', 'skill-experience', 'other']);
 const VALID_SECTIONS = new Set(['requirements', 'title', 'body', 'preferred', 'other']);
@@ -445,8 +451,8 @@ export function matchCvTags(input) {
   const cvTagCount = cvEntries.length;
   const overlapShare = jobTagCount === 0 ? 0 : matchedCount / jobTagCount;
   const overlapPercent = roundPercent(matchedCount, jobTagCount);
-  const matches = jobTagCount > 0 && matchedCount * 100 >= jobTagCount * CV_MATCH_THRESHOLD_PERCENT;
-  const needsVariantConfirm = jobTagCount === 0 || matchedCount * 100 < jobTagCount * CV_VARIANT_CONFIRM_THRESHOLD_PERCENT;
+  const matches = jobTagCount > 0 && missingMustHaves.length === 0 && matchedCount * 100 >= jobTagCount * CV_MATCH_THRESHOLD_PERCENT;
+  const needsVariantConfirm = jobTagCount > 0 && matchedCount * 100 < jobTagCount * CV_VARIANT_CONFIRM_THRESHOLD_PERCENT;
   const genericOnly = matchedCount > 0 && matchedSkills.length === 0;
   const keywordOnlySkills = tagSource === 'search-keywords' && matchedSkills.length > 0;
 
@@ -595,7 +601,7 @@ export function matchCvTags(input) {
     reviewReasons.push(`Only generic role tags matched (${matchedRoles.join(', ')}) with no specific supporting skills.`);
   }
   if (missingMustHaves.length > 0) {
-    reviewReasons.push(`Missing must-have skills: ${missingMustHaves.join(', ')}.`);
+    reviewReasons.push(missingMustHaveReason(missingMustHaves));
   }
   if (unverifiedRequirements.length > 0) {
     reviewReasons.push(`Unverified must-have requirements: ${unverifiedRequirements.join('; ')}.`);
@@ -1129,6 +1135,8 @@ function jobAffinity(candidate, job) {
 function compareEvaluated(a, b, job) {
   const titleDiff = (b._titlePriority ?? 0) - (a._titlePriority ?? 0);
   if (titleDiff !== 0) return titleDiff;
+  const matchDiff = (b.matches ? 1 : 0) - (a.matches ? 1 : 0);
+  if (matchDiff !== 0) return matchDiff;
   const shareDiff = b.matchedCount * a.jobTagCount - a.matchedCount * b.jobTagCount;
   if (shareDiff !== 0) return shareDiff;
   const reviewDiff = (a.needsReview ? 1 : 0) - (b.needsReview ? 1 : 0);
@@ -1418,6 +1426,18 @@ function evaluateDecision(home, input, job, { profilesDoc = null } = {}) {
   const finalReviewReasons = best
     ? [...best.reviewReasons]
     : (countryRuleUnconfirmed ? [countryRuleReason] : []);
+  if (jobEntries.length === 0) {
+    finalNeedsReview = true;
+    if (!finalReviewReasons.includes(NO_JOB_TAGS_REASON)) {
+      finalReviewReasons.push(NO_JOB_TAGS_REASON);
+    }
+  } else if (best && best.missingMustHaves.length > 0) {
+    finalNeedsReview = true;
+    const mustHaveMsg = missingMustHaveReason(best.missingMustHaves);
+    if (!finalReviewReasons.includes(mustHaveMsg)) {
+      finalReviewReasons.push(mustHaveMsg);
+    }
+  }
 
   if (multiCandidate && bestWithSig) {
     const candidateLabel = (item) => item.cvTitle ?? item._profileName ?? item.profileId ?? item.cvId;
@@ -1456,11 +1476,15 @@ function evaluateDecision(home, input, job, { profilesDoc = null } = {}) {
     }
 
     const runnerUp = rankedWithSig.find((c) => c.cvId !== bestWithSig.cvId) ?? rankedWithSig[1] ?? null;
-    if (clearTitleWinner) {
+    if (jobEntries.length === 0) {
+      choiceReason = NO_JOB_TAGS_REASON;
+    } else if (clearTitleWinner) {
       const terms = activeTier === 'primary' ? bestWithSig._titleMatch.primaryTerms : bestWithSig._titleMatch.tagTerms;
       const matchedTermsText = [...new Set(terms)].join(', ');
       if (bestMatches) {
         choiceReason = `Chose "${candidateLabel(bestWithSig)}" because the job title names ${matchedTermsText}, which matches this CV's focus (${bestWithSig.overlapPercent}% skill match).`;
+      } else if (bestWithSig.missingMustHaves.length > 0) {
+        choiceReason = `Held "${candidateLabel(bestWithSig)}" (${bestWithSig.overlapPercent}% skill match) because it is missing must-have skills: ${bestWithSig.missingMustHaves.join(', ')}.`;
       } else {
         choiceReason = `The job title names ${matchedTermsText}, which matches "${candidateLabel(bestWithSig)}", but it only matched ${bestWithSig.overlapPercent}% of the job's skills (below ${CV_MATCH_THRESHOLD_PERCENT}%), so another CV was not used in its place.`;
       }
@@ -1470,6 +1494,8 @@ function evaluateDecision(home, input, job, { profilesDoc = null } = {}) {
         choiceReason = runnerUp && runnerUp.overlapPercent === bestWithSig.overlapPercent
           ? `The job title fits more than one CV (${activeNames}); picked "${candidateLabel(bestWithSig)}" on a tie at ${bestWithSig.overlapPercent}% skill match. Confirm which CV to use.`
           : `The job title fits more than one CV (${activeNames}); picked "${candidateLabel(bestWithSig)}" because it matched more skills (${bestWithSig.overlapPercent}% vs ${runnerUp ? runnerUp.overlapPercent : 0}%). Confirm which CV to use.`;
+      } else if (bestWithSig.missingMustHaves.length > 0) {
+        choiceReason = `The job title fits more than one CV (${activeNames}), and the top candidate "${candidateLabel(bestWithSig)}" (${bestWithSig.overlapPercent}% skill match) is missing must-have skills: ${bestWithSig.missingMustHaves.join(', ')}.`;
       } else {
         choiceReason = `The job title fits more than one CV (${activeNames}), and none reached ${CV_MATCH_THRESHOLD_PERCENT}% skill match (best: "${candidateLabel(bestWithSig)}" at ${bestWithSig.overlapPercent}%).`;
       }
@@ -1480,6 +1506,8 @@ function evaluateDecision(home, input, job, { profilesDoc = null } = {}) {
       choiceReason = runnerUp && runnerUp.overlapPercent === bestWithSig.overlapPercent
         ? `The job title did not point to one CV and more than one CV fits (${fittingNames}); picked "${candidateLabel(bestWithSig)}" on a tie at ${bestWithSig.overlapPercent}% skill match. Confirm which CV to use.`
         : `The job title did not point to one CV and more than one CV fits (${fittingNames}); picked "${candidateLabel(bestWithSig)}" because it matched more skills (${bestWithSig.overlapPercent}% vs ${runnerUp ? runnerUp.overlapPercent : 0}%). Confirm which CV to use.`;
+    } else if (bestWithSig.missingMustHaves.length > 0) {
+      choiceReason = `Held "${candidateLabel(bestWithSig)}" (${bestWithSig.overlapPercent}% skill match) because it is missing must-have skills: ${bestWithSig.missingMustHaves.join(', ')}.`;
     } else {
       choiceReason = `No CV reached ${CV_MATCH_THRESHOLD_PERCENT}% skill match (best: "${candidateLabel(bestWithSig)}" at ${bestWithSig.overlapPercent}%).`;
     }
@@ -1544,6 +1572,26 @@ function evaluateDecision(home, input, job, { profilesDoc = null } = {}) {
     fitSummary: best ? best.fitSummary : null,
   };
 
+  if (jobEntries.length === 0) {
+    return {
+      decision: 'hold',
+      action: 'hold',
+      holdKind: 'no-job-tags',
+      holdReason: NO_JOB_TAGS_REASON,
+      reason: NO_JOB_TAGS_REASON,
+      cvId: null,
+      profileId: null,
+      jobId: resolvedJobId,
+      ...tagInfo,
+      ...sharedMeta,
+      bestCandidate: best,
+      threshold: CV_MATCH_THRESHOLD_PERCENT / 100,
+      thresholdPercent: CV_MATCH_THRESHOLD_PERCENT,
+      variantConfirmThresholdPercent: CV_VARIANT_CONFIRM_THRESHOLD_PERCENT,
+      candidates: ranked,
+    };
+  }
+
   if (jobEntries.length > 0 && best && best.matches) {
     return {
       decision: `use ${best.cvId}`,
@@ -1557,6 +1605,27 @@ function evaluateDecision(home, input, job, { profilesDoc = null } = {}) {
       overlapPercent: best.overlapPercent,
       threshold: CV_MATCH_THRESHOLD_PERCENT / 100,
       thresholdPercent: CV_MATCH_THRESHOLD_PERCENT,
+      candidates: ranked,
+    };
+  }
+
+  if (best && best.missingMustHaves.length > 0) {
+    const holdReason = missingMustHaveReason(best.missingMustHaves);
+    return {
+      decision: 'hold',
+      action: 'hold',
+      holdKind: 'missing-must-have',
+      holdReason,
+      reason: holdReason,
+      cvId: null,
+      profileId: null,
+      jobId: resolvedJobId,
+      ...tagInfo,
+      ...sharedMeta,
+      bestCandidate: best,
+      threshold: CV_MATCH_THRESHOLD_PERCENT / 100,
+      thresholdPercent: CV_MATCH_THRESHOLD_PERCENT,
+      variantConfirmThresholdPercent: CV_VARIANT_CONFIRM_THRESHOLD_PERCENT,
       candidates: ranked,
     };
   }
@@ -1582,9 +1651,13 @@ function cvDecisionRecord(result, job, now) {
   const best = result.action === 'use' ? result : result.bestCandidate;
   return {
     action: result.action,
+    ...(result.holdKind ? { holdKind: result.holdKind } : {}),
+    ...(result.holdReason ? { holdReason: result.holdReason } : {}),
     cvId: result.cvId,
     profileId: result.profileId,
-    overlapPercent: best ? best.overlapPercent : null,
+    overlapPercent: result.action === 'hold' && result.holdKind === 'no-job-tags'
+      ? null
+      : (best ? best.overlapPercent : null),
     jobTags: result.jobTags,
     jobTagSource: result.jobTagSource,
     matchedTags: best ? best.matchedTags : [],
@@ -1720,6 +1793,8 @@ export function buildCvDecisionRecord(home, profilesDoc, job, overrides = {}, no
   }
   return {
     action,
+    ...(overrides.holdKind ? { holdKind: overrides.holdKind } : {}),
+    ...(overrides.holdReason ? { holdReason: overrides.holdReason } : {}),
     cvId: overrides.cvId !== undefined ? overrides.cvId : (action === 'use' ? (rawProfile?.cvId ?? null) : null),
     profileId: overrides.profileId !== undefined ? overrides.profileId : (action === 'use' ? (rawProfile?.id ?? null) : null),
     overlapPercent,
@@ -1968,6 +2043,7 @@ export function resolveCvDecision(home, profilesDoc, job, { now = new Date().toI
     && rawProfiles.length <= 1
     && stale.candidateSource === 'input'
     && stale.action === 'use'
+    && !(Array.isArray(stale.missingMustHaves) && stale.missingMustHaves.length > 0)
     && matchesV3Profiles
     && isGeneratedPdfNotNewer(home, stale.cvId, stale.decidedAt);
 
@@ -2009,6 +2085,7 @@ export function resolveCvDecision(home, profilesDoc, job, { now = new Date().toI
     && Boolean(currentCvDecision(job))
     && stale.candidateSource === 'input'
     && stale.action === 'use'
+    && !(Array.isArray(stale.missingMustHaves) && stale.missingMustHaves.length > 0)
     && matchesProfiles
     && !(result.action === 'use' && result.cvId === stale.cvId)
     && isGeneratedPdfNotNewer(home, stale.cvId, stale.decidedAt);
@@ -2088,12 +2165,26 @@ export function cvDecisionGate(job, profile, options = {}) {
   if (!decision) {
     return { ok: false, reason: `Run cv decide ${job.id} again; its saved result is missing or older than the job's title or description.` };
   }
+  if (decision.action === 'hold') {
+    const missing = Array.isArray(decision.missingMustHaves) ? decision.missingMustHaves : [];
+    const reason = (typeof decision.holdReason === 'string' && decision.holdReason.trim())
+      ? decision.holdReason.trim()
+      : (missing.length > 0
+        ? missingMustHaveReason(missing)
+        : (Array.isArray(decision.reviewReasons) && decision.reviewReasons[0]
+          ? decision.reviewReasons[0]
+          : (decision.holdKind === 'no-job-tags' ? NO_JOB_TAGS_REASON : `The saved CV decision for ${job.id} is on hold.`)));
+    return { ok: false, reason };
+  }
   if (VARIANT_ACTIONS.has(decision.action)) {
     if (profile.basedOnCvId && !tailoredCopyReviewed(profile)) return { ok: false, reason: reviewReason(profile) };
     return { ok: false, reason: variantReason(job, profile, decision) };
   }
   if (decision.action !== 'use') {
     return { ok: false, reason: `The saved CV decision for ${job.id} is ${decision.action ?? 'not use'}, not use.` };
+  }
+  if (Array.isArray(decision.missingMustHaves) && decision.missingMustHaves.length > 0) {
+    return { ok: false, reason: missingMustHaveReason(decision.missingMustHaves) };
   }
   if (decision.cvId !== profile.cvId) {
     return { ok: false, reason: `The saved CV decision chose ${decision.cvId}, not ${profile.cvId} of profile ${profile.id}.` };

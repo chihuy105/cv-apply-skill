@@ -118,6 +118,9 @@ export const TAG_VOCABULARY = Object.freeze([
   { tag: 'tensorflow', kind: 'skill' },
   { tag: 'scikit-learn', kind: 'skill', aliases: ['sklearn'] },
   { tag: 'llm', kind: 'skill', aliases: ['large language model'] },
+  { tag: 'rag', kind: 'skill', bare: false, aliases: ['retrieval augmented generation', 'retrieval-augmented generation'], raw: [/\bRAG\b/] },
+  { tag: 'mcp', kind: 'skill', bare: false, aliases: ['model context protocol'], raw: [/\bMCP\b/] },
+  { tag: 'langgraph', kind: 'skill' },
   { tag: 'nlp', kind: 'skill', aliases: ['natural language processing'] },
   { tag: 'computer vision', kind: 'skill' },
   { tag: 'aws', kind: 'skill', aliases: ['amazon web services'] },
@@ -207,6 +210,7 @@ const REQUIREMENT_HEADINGS = [
 const STRICT_MUST_HAVE_HEADINGS = /\bmust[\s-]haves?\b|\brequired (?:skills?|qualifications?|experience)\b|\bminimum requirements?\b|\b(?:bat buoc|yeu cau bat buoc|ky nang bat buoc|yeu cau toi thieu|dieu kien bat buoc)\b/;
 const MUST_HAVES_HEADING_RE = /\bmust[\s-]haves?\b|\b(?:bat buoc|yeu cau bat buoc|ky nang bat buoc)\b/;
 const MANDATORY_LINE_CUE_RE = /\b(?:must\s+have|must[\s-]have|mandatory|required|bat\s+buoc|phai\s+co|toi\s+thieu|it\s+nhat|yeu\s+cau\s+bat\s+buoc)\b/i;
+const PROFICIENCY_MUST_HAVE_RE = /\bthanh\s+thao\b|\bproficien(?:t|cy)\s+(?:in|with)\b|\bstrong\b[^.;,]{0,40}\b(?:proficien(?:t|cy)|skills?)\b/i;
 const OPTIONAL_CUE_PART = 'not\\s+required|not\\s+necessary|no\\s+required|optional|preferred|nice[\\s-]+to[\\s-]+haves?|is\\s+a\\s+plus|would\\s+be\\s+a\\s+plus|bonus|helpful|beneficial|khong\\s+bat\\s+buoc|uu\\s+tien|diem\\s+cong|loi\\s+the|neu\\s+co';
 const OPTIONAL_CUE_RE = new RegExp(`\\b(?:${OPTIONAL_CUE_PART})\\b`, 'i');
 const EXAMPLE_CUE_RE = /(?:^|[\s,(])e\.g\.(?=[\s,):]|$)|\b(?:or\s+similar|such\s+as|for\s+example|vi\s+du|chang\s+han|hoac\s+tuong\s+duong)\b/i;
@@ -233,7 +237,7 @@ const SOFT_SKILL_STOPWORDS = new Set([
   'hop', 'voi', 'cac', 'bo', 'co', 'va', 'hoac', 'trong', 'moi', 'truong', 'bat', 'buoc',
 ]);
 const OTHER_HEADINGS = [
-  /\b(?:benefits?|perks|compensation|salary|pay|about (?:us|the (?:company|team|role))|who we are|our (?:team|mission|culture|values)|what (?:you'?ll|you will) do|responsibilities|the role|the opportunity|equal (?:employment )?opportunity|eeo|how to apply|interview process|location|why join)\b/,
+  /\b(?:benefits?|perks|compensation|salary|pay|about (?:us|the (?:company|team|role))|who we are|our (?:team|mission|culture|values)|what (?:you'?ll|you will) do|responsibilities|the role|the opportunity|equal (?:employment )?opportunity|eeo|how to apply|interview process|location|why join|why (?:you'?ll|you will) love working here)\b/,
   /\b(?:quyen loi|phuc loi|che do dai ngo|mo ta cong viec|trach nhiem cong viec|ve cong ty|ve chung toi|gioi thieu cong ty|muc luong|thu nhap|luong thuong|dia diem lam viec|thoi gian lam viec|quy trinh phong van|cach thuc ung tuyen|thong tin lien he|ly do de gia nhap|tai sao ban se (?:yeu )?thich(?: lam viec tai day)?)\b/,
 ];
 
@@ -720,13 +724,93 @@ function extractAlternativeGroupsFromLine(rawLine) {
   return results;
 }
 
+const EMBEDDED_HEADING_SRC = [
+  "What\\s+(?:you['’]ll|you\\s+will)\\s+do",
+  'Your\\s+skills\\s+and\\s+experience',
+  'Job\\s+description',
+  'Responsibilities',
+  'Requirements',
+  'Qualifications',
+  'Must[\\s-]haves?',
+  'Required\\s+(?:skills|qualifications)',
+  'Nice[\\s-]to[\\s-]haves?',
+  'Preferred(?:\\s+(?:skills|qualifications))?',
+  'Bonus',
+  "Why\\s+(?:you['’]ll|you\\s+will)\\s+love\\s+working\\s+here",
+  'Benefits',
+  'Perks',
+  'About\\s+(?:us|the\\s+role)',
+  'M[oô]\\s+t[aả]\\s+c[oô]ng\\s+vi[eệ]c',
+  'Y[eê]u\\s+c[aầ]u\\s+(?:c[oô]ng\\s+vi[eệ]c|[uứ]ng\\s+vi[eê]n)',
+  'K[yỹ]\\s+n[aă]ng\\s+v[aà]\\s+kinh\\s+nghi[eệ]m',
+  '[ĐD]i[eể]m\\s+c[oộ]ng',
+  '[ƯU]u\\s+ti[eê]n',
+  'Quy[eề]n\\s+l[oợ]i',
+  'Ph[uú]c\\s+l[oợ]i',
+  'T[aạ]i\\s+sao\\s+b[aạ]n\\s+s[eẽ]\\s+y[eê]u\\s+th[ií]ch\\s+l[aà]m\\s+vi[eệ]c\\s+t[aạ]i\\s+[đd][aâ]y',
+].join('|');
+const EMBEDDED_HEADING_RE = new RegExp(`(?:^|(?<=[.!?;])\\s+)(${EMBEDDED_HEADING_SRC})(\\s*[:：]|\\.(?=\\s|$))`, 'giu');
+const SENTENCE_PROTECT_RE = /https?:\/\/\S+|\b(?:e\.g\.|i\.e\.|etc\.|vs\.)|(?:^|(?<=[^\w.]))\.NET\b|\b(?:Node|Next|Vue|React|Express|Nuxt|Nest|Three|D3|Chart)\.js\b|\d+\.\d+/gi;
+
+function splitSentences(text) {
+  const trimmed = String(text ?? '').trim();
+  if (!trimmed) return [];
+  const tokens = [];
+  const masked = trimmed.replace(SENTENCE_PROTECT_RE, (match) => {
+    const placeholder = `\u0000${tokens.length}\u0000`;
+    tokens.push(match);
+    return placeholder;
+  });
+  const restore = (chunk) => chunk.replace(/\u0000(\d+)\u0000/g, (_, idx) => tokens[Number(idx)]).trim();
+  return masked
+    .split(/(?<=[.!?])\s+(?=[\p{Lu}\p{N}])/u)
+    .map(restore)
+    .filter(Boolean);
+}
+
+function expandDescriptionLine(rawLine) {
+  const matches = [...rawLine.matchAll(EMBEDDED_HEADING_RE)];
+  if (matches.length === 0) return [rawLine];
+  const hasLateHeading = matches.some((m) => m.index > 0);
+  if (!hasLateHeading) {
+    if (/^[-*•]\s+/.test(rawLine)) return [rawLine];
+    const first = matches[0];
+    const bodyAfter = rawLine.slice(first.index + first[0].length).trim();
+    const sentences = splitSentences(bodyAfter);
+    if (sentences.length < 2) return [rawLine];
+  }
+  const out = [];
+  let cursor = 0;
+  for (let i = 0; i < matches.length; i += 1) {
+    const m = matches[i];
+    const before = rawLine.slice(cursor, m.index).trim();
+    if (before) out.push(...splitSentences(before));
+    const headingText = m[1].trim();
+    const delim = m[2].trim();
+    out.push(delim === '.' ? headingText : `${headingText}:`);
+    cursor = m.index + m[0].length;
+  }
+  const tail = rawLine.slice(cursor).trim();
+  if (tail) out.push(...splitSentences(tail));
+  return out.length > 0 ? out : [rawLine];
+}
+
+function expandDescriptionLines(rawLines) {
+  const out = [];
+  for (const line of rawLines) {
+    out.push(...expandDescriptionLine(line));
+  }
+  return out;
+}
+
 export function extractJobTags({ title = '', description = null } = {}) {
   const titleText = typeof title === 'string' ? title : '';
   const titleExcerpt = cleanExcerpt(titleText) || null;
-  const lines = (typeof description === 'string' ? description : '')
+  const rawLines = (typeof description === 'string' ? description : '')
     .split('\n')
     .map((line) => line.trim())
     .filter((line) => line && line !== CLIP_NOTE);
+  const lines = expandDescriptionLines(rawLines);
   const picked = [];
   const seen = new Set();
   const add = (entry) => {
@@ -882,6 +966,35 @@ export function extractJobTags({ title = '', description = null } = {}) {
           } else {
             for (const groupEntries of parsed.groups) {
               addMustHaveGroup(groupEntries, lineSection, lineExcerpt);
+            }
+          }
+        }
+      }
+
+      if (lineSection === 'requirements' && !OPTIONAL_CUE_RE.test(foldedTarget) && !OPTIONAL_CUE_RE.test(foldedRaw)) {
+        const semiClauses = splitTopLevel(maskUrlsAndCicd(targetLine), /^\s*;\s*/);
+        for (const clause of semiClauses) {
+          const foldedClause = foldDiacritics(clause);
+          if (!PROFICIENCY_MUST_HAVE_RE.test(foldedClause) || CHOICE_CUE_RE.test(foldedClause) || OPTIONAL_CUE_RE.test(foldedClause)) {
+            continue;
+          }
+          const subClauses = OPTIONAL_OR_EXAMPLE_RE.test(foldedClause)
+            ? splitTopLevel(maskUrlsAndCicd(clause), /^\s+(?:and|v[aà])\s+/i)
+            : [clause];
+          for (const sub of subClauses) {
+            const foldedSub = foldDiacritics(sub);
+            if (!PROFICIENCY_MUST_HAVE_RE.test(foldedSub) || OPTIONAL_OR_EXAMPLE_RE.test(foldedSub) || CHOICE_CUE_RE.test(foldedSub)) {
+              continue;
+            }
+            const subHasSkill = findTags(sub, false).some((item) => item.entry.kind === 'skill');
+            if (LANGUAGE_REQ_RE.test(foldedSub) && !subHasSkill) continue;
+            const parsed = parseMandatorySkillClauses(sub);
+            if (parsed.ambiguous) {
+              addUnverified(rawLine);
+            } else {
+              for (const groupEntries of parsed.groups) {
+                addMustHaveGroup(groupEntries, lineSection, lineExcerpt);
+              }
             }
           }
         }

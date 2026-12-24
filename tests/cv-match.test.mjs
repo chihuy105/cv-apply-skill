@@ -168,7 +168,7 @@ test('normalizeTag and matchCvTags handle case, plurals, protected tech names, a
   assert.deepEqual(deduped.missingTags, ['GraphQL', 'Docker']);
 });
 
-test('empty or punctuation-only jobTags yield zero overlap and needs-variant-confirm', (t) => {
+test('empty or punctuation-only jobTags yield zero overlap and hold with no-job-tags', (t) => {
   const home = makeHome(t);
   for (const jobTags of [[], ['---', '   ', '///']]) {
     const score = matchCvTags({ cvTags: ['Flutter', 'Dart'], jobTags });
@@ -176,15 +176,19 @@ test('empty or punctuation-only jobTags yield zero overlap and needs-variant-con
     assert.equal(score.overlapShare, 0);
     assert.equal(score.overlapPercent, 0);
     assert.equal(score.jobTagCount, 0);
-    assert.equal(score.needsVariantConfirm, true);
+    assert.equal(score.needsVariantConfirm, false);
 
     const decision = decideCvForJob(home, {
       jobTags,
       candidates: [{ cvId: 'cv-1', tags: ['Flutter', 'Dart'] }],
     });
-    assert.equal(decision.decision, 'needs-variant-confirm');
-    assert.equal(decision.action, 'needs-variant-confirm');
+    assert.equal(decision.decision, 'hold');
+    assert.equal(decision.action, 'hold');
+    assert.equal(decision.holdKind, 'no-job-tags');
+    assert.equal(decision.needsReview, true);
     assert.equal(decision.cvId, null);
+    assert.match(decision.holdReason, /no recognizable job tags/i);
+    assert.equal(decision.reviewReasons.some((r) => /no recognizable job tags/i.test(r)), true);
   }
 });
 
@@ -448,7 +452,8 @@ test('decideCvForJob and CLI cv decide rank saved jobs when jobTags is omitted',
 
   const noVocabTitle = decideCvForJob(home, { candidates }, { jobId: 'greenhouse:7003' });
   assert.equal(noVocabTitle.jobTagSource, 'job-title');
-  assert.equal(noVocabTitle.action, 'needs-variant-confirm');
+  assert.equal(noVocabTitle.action, 'hold');
+  assert.equal(noVocabTitle.holdKind, 'no-job-tags');
 
   assert.throws(() => decideCvForJob(home, {}), UserError);
   assert.throws(() => decideCvForJob(home, { jobTags: 'Flutter' }), UserError);
@@ -1297,9 +1302,13 @@ test('explicit jobTags on a saved job with description cannot suppress mandatory
     description: 'Requirements\n- 5+ years of software engineering experience\n- Must have Rust\n- Go\n- PostgreSQL',
   });
   const res = decideCvForJob(home, { jobTags: ['Go', 'PostgreSQL'] }, { jobId: 'greenhouse:6820', now: NOW });
-  assert.equal(res.overlapPercent, 100);
+  assert.equal(res.action, 'hold');
+  assert.equal(res.holdKind, 'missing-must-have');
+  assert.equal(res.cvId, null);
+  assert.equal(res.bestCandidate.overlapPercent, 100);
   assert.equal(res.needsReview, true);
   assert.deepEqual(res.missingMustHaves, ['rust']);
+  assert.match(res.holdReason, /rust/i);
   assert.equal(res.fitSummary.missing.includes('5+ years experience'), true);
 });
 
@@ -1808,7 +1817,7 @@ test('multi-CV unclear title (Flutter + Node.js), manual override lifecycle, PDF
       description: 'Mobile apps',
       cvId: 'cv-flutter',
       cvTitle: 'Flutter Mobile CV',
-      tags: ['Flutter', 'Dart', 'AWS'],
+      tags: ['Mobile', 'Flutter', 'Dart', 'AWS'],
       search: { keywords: ['Flutter'], locations: ['Remote'], workTypes: ['remote'] },
     }, NOW);
     useAutoPdf(doc, 'mobile');
@@ -1838,7 +1847,7 @@ test('multi-CV unclear title (Flutter + Node.js), manual override lifecycle, PDF
   writeGeneratedPdfFixture(home, 'cv-python', { cvUpdatedAt: '2026-12-08T09:00:00.000Z', marker: 'Python' });
 
   setupJob(home, 'greenhouse:8201', {
-    title: 'Full Stack (Flutter + Node.js)',
+    title: 'Full Stack Mobile Engineer',
     profileId: 'fullstack',
     description: 'Requirements\n- Flutter\n- Node.js\n- AWS\n- Dart',
   });
@@ -1846,7 +1855,7 @@ test('multi-CV unclear title (Flutter + Node.js), manual override lifecycle, PDF
   const decided = decideCvForJob(home, {
     jobTags: ['Flutter', 'Node.js', 'AWS', 'Dart'],
     candidates: [
-      { cvId: 'cv-flutter', profileId: 'mobile', cvTitle: 'Flutter Mobile CV', tags: ['Flutter', 'Dart', 'AWS'], cvUpdatedAt: '2026-12-08T09:00:00.000Z' },
+      { cvId: 'cv-flutter', profileId: 'mobile', cvTitle: 'Flutter Mobile CV', tags: ['Mobile', 'Flutter', 'Dart', 'AWS'], cvUpdatedAt: '2026-12-08T09:00:00.000Z' },
       { cvId: 'cv-fullstack', profileId: 'fullstack', cvTitle: 'Full Stack CV', tags: ['Full Stack', 'Node.js', 'AWS', 'Dart'], cvUpdatedAt: '2026-12-08T09:00:00.000Z' },
       { cvId: 'cv-python', profileId: 'unfit', cvTitle: 'Python CV', tags: ['Python'], cvUpdatedAt: '2026-12-08T09:00:00.000Z' },
     ],
@@ -2434,7 +2443,9 @@ test('either/or skill groups score as one requirement unit across matchCvTags, d
   });
   const andList = decideCvForJob(home, {}, { jobId: 'greenhouse:8502', now: NOW });
   assert.equal(andList.bestCandidate.overlapPercent, 50);
-  assert.equal(andList.action, 'needs-variant');
+  assert.equal(andList.action, 'hold');
+  assert.equal(andList.holdKind, 'missing-must-have');
+  assert.deepEqual(andList.missingMustHaves, ['python', 'c#']);
   assert.deepEqual(andList.missingTags, ['python', 'c#']);
   assert.equal(Object.hasOwn(readDocument(home, 'jobs').jobs['greenhouse:8502'].cvDecision, 'alternativeGroups'), false);
 
@@ -2693,7 +2704,7 @@ test('either/or skill groups score as one requirement unit across matchCvTags, d
 });
 
 test('may also have headings, optional lines, scope reset, and stale v5->v6 upgrade preserve manual requirements', (t) => {
-  assert.equal(CV_MATCH_RULES_VERSION, 6);
+  assert.equal(CV_MATCH_RULES_VERSION, 7);
 
   const headingVariants = [
     'Strong candidates may also have:',
@@ -2824,7 +2835,7 @@ test('may also have headings, optional lines, scope reset, and stale v5->v6 upgr
   assert.equal(freshMobile.action, 'use');
   assert.equal(freshMobile.needsReview, false);
   assert.equal(freshMobile.overlapPercent, 100);
-  assert.equal(freshMobile.rulesVersion, 6);
+  assert.equal(freshMobile.rulesVersion, CV_MATCH_RULES_VERSION);
 
   updateDocument(home, 'jobs', (doc) => {
     const saved = doc.jobs['greenhouse:8601'].cvDecision;
@@ -2846,7 +2857,7 @@ test('may also have headings, optional lines, scope reset, and stale v5->v6 upgr
     { now: NOW },
   );
   assert.equal(upgradedV6.recomputed, true);
-  assert.equal(upgradedV6.decision.rulesVersion, 6);
+  assert.equal(upgradedV6.decision.rulesVersion, CV_MATCH_RULES_VERSION);
   assert.equal(upgradedV6.decision.action, 'use');
   assert.equal(upgradedV6.decision.needsReview, false);
   assert.equal(upgradedV6.decision.overlapPercent, 100);
@@ -2877,7 +2888,130 @@ test('may also have headings, optional lines, scope reset, and stale v5->v6 upgr
     { now: NOW },
   );
   assert.equal(upgradedManual.recomputed, true);
-  assert.equal(upgradedManual.decision.rulesVersion, 6);
+  assert.equal(upgradedManual.decision.rulesVersion, CV_MATCH_RULES_VERSION);
   assert.equal(upgradedManual.decision.needsReview, true);
   assert.equal(upgradedManual.decision.unverifiedRequirements.includes('Manual security check'), true);
+});
+
+test('F38 and F39: missing must-haves hold with plain reasons, ranking prefers all-must-haves-met, v6->v7 recomputes, and tagless jobs hold without variant prompt', (t) => {
+  const home = makeHome(t);
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'node-only',
+      name: 'Node Backend',
+      description: 'Node backend',
+      cvId: 'cv-node',
+      cvTitle: 'Node CV',
+      tags: ['Node.js', 'PostgreSQL', 'REST API', 'SQL', 'Docker'],
+      search: { keywords: ['Node.js'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+  });
+
+  // 1. GeoIntegrate-style 66.67% match missing mandatory Python holds, while neighbour with Python passes
+  setupJob(home, 'greenhouse:9001', {
+    title: 'Backend Engineer',
+    description: 'Requirements\n- Proficiency in Python and experience with Django or similar backend frameworks.\n- PostgreSQL\n- Docker',
+  });
+  const missingPy = decideCvForJob(home, {}, { jobId: 'greenhouse:9001', now: NOW });
+  assert.equal(missingPy.action, 'hold');
+  assert.equal(missingPy.decision, 'hold');
+  assert.equal(missingPy.holdKind, 'missing-must-have');
+  assert.equal(missingPy.cvId, null);
+  assert.deepEqual(missingPy.missingMustHaves, ['python']);
+  assert.match(missingPy.holdReason, /python/i);
+
+  const withPy = decideCvForJob(home, {
+    candidates: [{ cvId: 'cv-py', cvTitle: 'Python CV', tags: ['Python', 'PostgreSQL', 'Docker'] }],
+  }, { jobId: 'greenhouse:9001', now: NOW });
+  assert.equal(withPy.action, 'use');
+  assert.equal(withPy.cvId, 'cv-py');
+
+  // 2. Multi-CV ranking: CV satisfying must-haves at lower overlap beats higher-overlap CV missing must-have;
+  //    when no CV satisfies must-haves, hold choiceReason explains missing must-have (never "below 60%")
+  const ranked = decideCvForJob(home, {
+    jobTitle: 'Backend Engineer',
+    jobTags: ['Python', 'PostgreSQL', 'Docker', 'AWS', 'Redis'],
+    mustHaveTags: ['Python'],
+    candidates: [
+      { cvId: 'cv-80-no-py', cvTitle: 'Infra CV', tags: ['PostgreSQL', 'Docker', 'AWS', 'Redis'] },
+      { cvId: 'cv-60-with-py', cvTitle: 'Python CV', tags: ['Python', 'PostgreSQL', 'Docker'] },
+    ],
+  });
+  assert.equal(ranked.action, 'use');
+  assert.equal(ranked.cvId, 'cv-60-with-py');
+
+  const multiHold = decideCvForJob(home, {
+    jobTitle: 'Backend Engineer',
+    jobTags: ['Python', 'PostgreSQL', 'Docker', 'AWS', 'Redis'],
+    mustHaveTags: ['Python'],
+    candidates: [
+      { cvId: 'cv-80-no-py', cvTitle: 'Infra CV', tags: ['PostgreSQL', 'Docker', 'AWS', 'Redis'] },
+      { cvId: 'cv-60-no-py', cvTitle: 'Data CV', tags: ['PostgreSQL', 'Docker', 'AWS'] },
+    ],
+  });
+  assert.equal(multiHold.action, 'hold');
+  assert.equal(multiHold.holdKind, 'missing-must-have');
+  assert.match(multiHold.choiceReason, /missing must-have/i);
+  assert.equal(/below 60%/i.test(multiHold.choiceReason), false);
+
+  // 3. Saved v6 'use' decision with missingMustHaves recomputes to 'hold' at v7
+  setupJob(home, 'greenhouse:9002', {
+    title: 'Backend Engineer',
+    description: 'Requirements\n- Must have Python\n- Node.js\n- PostgreSQL\n- Docker',
+  });
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs['greenhouse:9002'].cvDecision = {
+      ...buildCvDecisionRecord(home, readDocument(home, 'profiles'), doc.jobs['greenhouse:9002'], {
+        action: 'use',
+        cvId: 'cv-node',
+        profileId: 'node-only',
+        overlapPercent: 75,
+        jobTags: ['python', 'node.js', 'postgresql', 'docker'],
+        mustHaveTags: ['python'],
+        missingMustHaves: ['python'],
+      }, NOW),
+      rulesVersion: 6,
+    };
+  });
+  const recomputedV7 = resolveCvDecision(
+    home,
+    readDocument(home, 'profiles'),
+    readDocument(home, 'jobs').jobs['greenhouse:9002'],
+    { now: NOW },
+  );
+  assert.equal(recomputedV7.recomputed, true);
+  assert.equal(recomputedV7.decision.rulesVersion, 7);
+  assert.equal(recomputedV7.decision.action, 'hold');
+  assert.equal(recomputedV7.decision.holdKind, 'missing-must-have');
+
+  // 4. Compoundian Vietnamese + Accenture single-line both hold naming python when CV lacks python
+  setupJob(home, 'greenhouse:9003', {
+    title: 'Backend Engineer',
+    description: 'Your skills and experience\n- Thành thạo Python, Node.js (async, typing, testing); có kinh nghiệm xây dựng REST API và làm việc với SQL/PostgreSQL.',
+  });
+  const compoundianRes = decideCvForJob(home, {}, { jobId: 'greenhouse:9003', now: NOW });
+  assert.equal(compoundianRes.action, 'hold');
+  assert.equal(compoundianRes.holdKind, 'missing-must-have');
+  assert.match(compoundianRes.holdReason, /python/i);
+
+  setupJob(home, 'greenhouse:9004', {
+    title: 'AI Software Engineer',
+    description: "What you'll do: Design agentic AI systems. Your skills and experience. Must have: 2+ years of software engineering experience, with strong Python skills. Experience building LLM applications using RAG (e.g. LangGraph) and MCP. Nice to have: Production MCP. Why you'll love working here: Hybrid.",
+  });
+  const accentureRes = decideCvForJob(home, {}, { jobId: 'greenhouse:9004', now: NOW });
+  assert.equal(accentureRes.jobTags.length > 0, true);
+  assert.equal(accentureRes.action, 'hold');
+  assert.equal(accentureRes.holdKind, 'missing-must-have');
+  assert.match(accentureRes.holdReason, /python/i);
+
+  // 5. Genuinely tagless job holds with no-job-tags and null saved overlapPercent
+  setupJob(home, 'greenhouse:9005', {
+    title: 'Office Coordinator',
+    description: 'Manage office supplies, welcome guests, and coordinate travel schedules.',
+  });
+  const tagless = decideCvForJob(home, {}, { jobId: 'greenhouse:9005', now: NOW });
+  assert.equal(tagless.action, 'hold');
+  assert.equal(tagless.holdKind, 'no-job-tags');
+  assert.match(tagless.holdReason, /no recognizable job tags/i);
+  assert.equal(readDocument(home, 'jobs').jobs['greenhouse:9005'].cvDecision.overlapPercent, null);
 });

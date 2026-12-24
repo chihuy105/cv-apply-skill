@@ -115,7 +115,7 @@ function makeFreshDecision(home, job, overrides = {}) {
       matchedRoles: ['Backend'],
       missingTags: ['Kubernetes', 'Redis'],
       missingSkills: ['Kubernetes', 'Redis'],
-      missingMustHaves: ['Kubernetes'],
+      missingMustHaves: [],
       ...overrides,
     },
     NOW,

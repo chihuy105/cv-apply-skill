@@ -695,3 +695,64 @@ test('extractJobTags leaves and-lists, bare slash/comma stacks, mixed and+or, pa
   });
   assert.deepEqual(preferred.alternativeGroups, []);
 });
+
+test('F38 proficiency cues flag mandatory skills in requirements only while keeping trailing clauses and optional lines non-mandatory', () => {
+  const vnCompoundian = extractJobTags({
+    title: 'Backend Engineer',
+    description: [
+      'Your skills and experience',
+      '- Thành thạo Python, Node.js (async, typing, testing); có kinh nghiệm xây dựng REST API và làm việc với SQL/PostgreSQL.',
+      'Điểm cộng',
+      '- Sử dụng thành thạo AI coding agents, AWS/Terraform.',
+    ].join('\n'),
+  });
+  assert.deepEqual(vnCompoundian.mustHaveGroups, [['python'], ['node.js']]);
+  assert.deepEqual(vnCompoundian.mustHaveTags, ['python', 'node.js']);
+  assert.equal(vnCompoundian.mustHaveTags.includes('rest api'), false);
+  assert.equal(vnCompoundian.mustHaveTags.includes('sql'), false);
+  assert.equal(vnCompoundian.mustHaveTags.includes('postgresql'), false);
+  assert.equal(vnCompoundian.mustHaveTags.includes('aws'), false);
+  assert.equal(vnCompoundian.mustHaveTags.includes('terraform'), false);
+
+  const enProficiency = extractJobTags({
+    title: 'Backend Engineer',
+    description: [
+      'Requirements',
+      '- Proficiency in Python and experience with Django or similar backend frameworks.',
+      '- Strong Python proficiency, with good knowledge of ML frameworks',
+      '- Strong proficiency in at least one backend language, such as Python, Java, C#, or JavaScript/TypeScript',
+      'Nice to have: Strong proficiency in Go',
+    ].join('\n'),
+  });
+  assert.deepEqual(enProficiency.mustHaveGroups, [['python']]);
+  assert.deepEqual(enProficiency.mustHaveTags, ['python']);
+  assert.equal(enProficiency.mustHaveTags.includes('django'), false);
+  assert.equal(enProficiency.mustHaveTags.includes('go'), false);
+});
+
+test('F39 single-line collapsed descriptions expand embedded headings and split sentences while keeping multi-line scoped headings intact', () => {
+  const accentureSingleLine = extractJobTags({
+    title: 'AI Software Engineer',
+    description: "What you'll do: Design agentic AI systems. Collaborate across engineering teams. Your skills and experience. Must have: 2+ years of software engineering experience, with strong Python skills. Experience building LLM applications using RAG (e.g. LangGraph, LlamaIndex) and Model Context Protocol (MCP). Nice to have: Experience with production MCP servers. Why you'll love working here: Hybrid working, 13th month salary.",
+  });
+  for (const expectedTag of ['python', 'llm', 'rag', 'mcp', 'langgraph']) {
+    assert.equal(accentureSingleLine.tags.includes(expectedTag), true, `expected ${expectedTag} in ${JSON.stringify(accentureSingleLine.tags)}`);
+  }
+  assert.deepEqual(accentureSingleLine.mustHaveGroups, [['python']]);
+  assert.deepEqual(accentureSingleLine.mustHaveTags, ['python']);
+  assert.equal(accentureSingleLine.mustHaveTags.includes('langgraph'), false);
+  assert.equal(accentureSingleLine.mustHaveTags.includes('mcp'), false);
+
+  const multiLineScoped = extractJobTags({
+    title: 'Senior Mobile Engineer',
+    description: [
+      'Must-haves:',
+      '- Flutter',
+      'Strong candidates may also have: Native iOS or Android experience',
+      '- PostgreSQL',
+    ].join('\n'),
+  });
+  assert.deepEqual(multiLineScoped.mustHaveTags, ['flutter', 'postgresql']);
+  assert.equal(multiLineScoped.mustHaveTags.includes('ios'), false);
+  assert.equal(multiLineScoped.mustHaveTags.includes('android'), false);
+});
