@@ -889,6 +889,7 @@ export function evaluateSharedGates({
   extraIdentityKeys = [],
   inboxApproval = null,
   needsJobCopy = true,
+  priorities = undefined,
 }) {
   const profiles = Array.isArray(profilesDoc?.profiles) ? profilesDoc.profiles : [];
   const profile = job.selectedProfileId ? profiles.find((item) => item && item.id === job.selectedProfileId) ?? null : null;
@@ -900,12 +901,14 @@ export function evaluateSharedGates({
   else if (!profile) jobReason = `The selected search profile "${job.selectedProfileId}" is not in profiles.json.`;
 
   const description = home ? readDescriptionText(home, job) : null;
+  const resolvedPriorities = priorities !== undefined ? priorities : (home ? readPriorities(home) : null);
   const applicant = applicantOf(config);
   const workType = evaluateWorkType(job, profile, { allowUnknown: allowUnknownWorkType, allowFirmLimits, description });
   const firmLimits = evaluateFirmLimits({
     job,
     profile,
     description,
+    priorities: resolvedPriorities,
     applicantLocation: applicant?.location ?? null,
     now,
     timeZone,
@@ -934,9 +937,13 @@ export function evaluateSharedGates({
     }
     if (workType.warning) firmLimitWarnings.push(workType.warning);
   }
-  const reviewWarningChecks = new Set(['level', 'workRights', 'presence'].flatMap((name) => {
+  const reviewWarningChecks = new Set(['level', 'workRights', 'presence', 'jobRules'].flatMap((name) => {
     const check = firmLimits.checks?.[name];
-    return check?.firm && check.status === 'unknown' && check.reason ? [`Check with the user: ${check.reason}`] : [];
+    if (!check?.firm || check.status !== 'unknown') return [];
+    if (name === 'jobRules' && Array.isArray(check.unknowns) && check.unknowns.length > 0) {
+      return check.unknowns.map((item) => item.reason).filter(Boolean).map((reason) => `Check with the user: ${reason}`);
+    }
+    return check.reason ? [`Check with the user: ${check.reason}`] : [];
   }));
   for (const item of firmLimits.reviewWarnings ?? []) {
     if (reviewWarningChecks.has(item)) firmLimitWarnings.push(item);
@@ -1069,7 +1076,7 @@ function normalizeUrlForMatch(raw) {
   }
 }
 
-export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pendingDoc, job, allowSameCompany = false, mode = 'assisted', now, timeZone, ignorePacing = false, ignorePageBudget = false, route = null, preferredRouteId = null, inboxApproval = null }) {
+export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pendingDoc, job, allowSameCompany = false, mode = 'assisted', now, timeZone, ignorePacing = false, ignorePageBudget = false, route = null, preferredRouteId = null, inboxApproval = null, priorities = undefined }) {
   const activeRoute = selectApplyRoute(job, {
     config,
     mode,
@@ -1098,6 +1105,7 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
     ),
     inboxApproval,
     needsJobCopy,
+    priorities,
   });
   const { profile, applicant, pdf, keys } = shared;
   const label = SOURCES[activeRoute.source]?.label ?? activeRoute.source;
@@ -1447,7 +1455,7 @@ export function readyApply(home, { now = new Date().toISOString(), timeZone = sy
   const mode = applySettings(config).unattended ? 'auto' : 'assisted';
   const jobs = Object.values(jobsDoc.jobs ?? {}).filter((job) => job && job.status === 'potential' && job.selectedProfileId);
   const evaluated = jobs.map((job) => {
-    const evaluation = evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pendingDoc, job, mode, now, timeZone, ignorePacing: true });
+    const evaluation = evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pendingDoc, job, mode, now, timeZone, ignorePacing: true, priorities });
     return {
       job,
       row: {
@@ -1464,7 +1472,7 @@ export function readyApply(home, { now = new Date().toISOString(), timeZone = sy
     };
   });
   let report = evaluated.map((entry) => entry.row);
-  if (priorities) {
+  if (priorities && Array.isArray(priorities.categories) && priorities.categories.length > 0) {
     const usedCounts = countPriorityUsedToday({
       priorities,
       applicationsDoc: appsDoc,

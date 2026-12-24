@@ -10,16 +10,24 @@ import { UserError, assertSafeFile, assertSafeHome, readOptionalDocument, withLo
 
 export const PRIORITIES_FILE = 'priorities.md';
 export const PRIORITIES_BACKUP_FILE = 'priorities.md.bak';
-export const PRIORITIES_VERSION = 1;
-export const PRIORITIES_HEADER = '# Job priorities v1';
+export const PRIORITIES_VERSION = 2;
+export const PRIORITIES_SUPPORTED_VERSIONS = Object.freeze([1, 2]);
+export const PRIORITIES_HEADER_V1 = '# Job priorities v1';
+export const PRIORITIES_HEADER_V2 = '# Job priorities v2';
+export const PRIORITIES_HEADER = PRIORITIES_HEADER_V2;
 export const FALLBACK_MODES = Object.freeze(['next', 'stop']);
 export const VALID_SITES = Object.freeze([...JOB_SOURCES]);
 export const VALID_WORK_TYPES = Object.freeze([...WORK_TYPES]);
+export const EMPLOYMENT_TYPES = Object.freeze(['full-time', 'freelance', 'fixed-term-contract', 'part-time']);
+export const RANGE_ENDS = Object.freeze(['top', 'bottom']);
+export const NO_PAY_ACTIONS = Object.freeze(['hold', 'pick']);
 export const MAX_PRIORITIES_BYTES = 32768;
 export const MAX_PRIORITIES_SYNC_BYTES = 131072;
 export const MAX_BACKUP_BYTES = 1048576;
 export const MAX_PRIORITIES_LINES = 500;
 export const MAX_CATEGORIES = 20;
+export const MAX_RULES = 30;
+export const MAX_EXCHANGE_RATES = 30;
 export const MAX_CATEGORY_ID_LENGTH = 64;
 export const MAX_TITLES_PER_CATEGORY = 20;
 export const MAX_TITLE_LENGTH = 80;
@@ -31,6 +39,39 @@ const POSITIVE_INT_RE = /^[1-9]\d*$/;
 const UNSAFE_CHAR_RE = /[\u0000-\u001f\u007f\p{Cf}]/u;
 const UNSAFE_TITLE_CHARS_RE = /[<>`\\]/;
 const BLANK_LINE_RE = /^ *$/;
+const RESERVED_V2_SECTIONS = new Set(['rules', 'exchange-rates']);
+const CONTRACT_UNIT_MONTHS = Object.freeze({
+  day: 1 / 30,
+  week: 7 / 30,
+  month: 1,
+  year: 12,
+});
+const PAY_PERIODS = new Set(['month', 'year', 'hour']);
+const PAY_BASES = new Set(['gross', 'net']);
+const PAY_SUFFIX_MULT = Object.freeze({ k: 1_000, m: 1_000_000, b: 1_000_000_000 });
+const EMPLOYMENT_ALIASES = new Map([
+  ['full-time', 'full-time'],
+  ['fulltime', 'full-time'],
+  ['full time', 'full-time'],
+  ['freelance', 'freelance'],
+  ['fixed-term-contract', 'fixed-term-contract'],
+  ['contract', 'fixed-term-contract'],
+  ['part-time', 'part-time'],
+  ['parttime', 'part-time'],
+  ['part time', 'part-time'],
+]);
+const RULE_KEYS = new Set([
+  'match-work',
+  'match-employment',
+  'match-contract',
+  'require-work',
+  'require-employment',
+  'min-pay',
+  'range-end',
+  'no-pay',
+  'min-contract',
+  'max-contract',
+]);
 
 function syntaxError(lineNumber, message) {
   return new UserError(`${PRIORITIES_FILE} line ${lineNumber}: ${message}`);
@@ -124,6 +165,248 @@ function parseKeyLine(line, expectedKey, lineNumber, missingMessage) {
   return rest;
 }
 
+function parseRuleWorkTypes(rawValue, lineNumber, fieldName) {
+  const items = parseList(rawValue, lineNumber, fieldName, VALID_WORK_TYPES.length);
+  const seen = new Set();
+  for (const item of items) {
+    if (!VALID_WORK_TYPES.includes(item)) {
+      throw syntaxError(lineNumber, `unknown work type in ${fieldName}; expected ${VALID_WORK_TYPES.join(', ')}.`);
+    }
+    if (seen.has(item)) {
+      throw syntaxError(lineNumber, `duplicate work type in ${fieldName}.`);
+    }
+    seen.add(item);
+  }
+  return items;
+}
+
+function parseEmploymentTypes(rawValue, lineNumber, fieldName) {
+  const items = parseList(rawValue, lineNumber, fieldName, 10);
+  const normalized = [];
+  const seen = new Set();
+  for (const item of items) {
+    const key = item.toLowerCase().replace(/\s+/g, ' ');
+    const mapped = EMPLOYMENT_ALIASES.get(key);
+    if (!mapped) {
+      throw syntaxError(lineNumber, `unknown employment type in ${fieldName}; expected ${EMPLOYMENT_TYPES.join(', ')}.`);
+    }
+    if (seen.has(mapped)) {
+      throw syntaxError(lineNumber, `duplicate employment type in ${fieldName}.`);
+    }
+    seen.add(mapped);
+    normalized.push(mapped);
+  }
+  return normalized;
+}
+
+function normalizeContractUnit(rawUnit) {
+  const lower = rawUnit.toLowerCase();
+  return lower.endsWith('s') ? lower.slice(0, -1) : lower;
+}
+
+function parsePositiveNumberToken(token) {
+  if (!/^(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?$/.test(token)) return null;
+  const num = Number(token.replace(/,/g, ''));
+  return Number.isFinite(num) && num > 0 ? num : null;
+}
+
+function parseContractBound(rawValue, lineNumber, fieldName, allowedOps, defaultOp) {
+  const match = rawValue.trim().match(/^(<=|>=|<|>|=)?\s*(\d+(?:\.\d+)?)\s+(days?|weeks?|months?|years?)$/i);
+  if (!match) {
+    throw syntaxError(lineNumber, `invalid ${fieldName} expression.`);
+  }
+  const op = match[1] ?? defaultOp;
+  if (!allowedOps.includes(op)) {
+    throw syntaxError(lineNumber, `invalid comparator in ${fieldName}; expected ${allowedOps.join(' or ')}.`);
+  }
+  const value = Number(match[2]);
+  if (!Number.isFinite(value) || value <= 0) {
+    throw syntaxError(lineNumber, `${fieldName} duration must be a positive number.`);
+  }
+  const unit = normalizeContractUnit(match[3]);
+  const months = value * CONTRACT_UNIT_MONTHS[unit];
+  const raw = `${op} ${value} ${unit}${value === 1 ? '' : 's'}`;
+  if (defaultOp === null) {
+    return { op, value, unit, months, raw };
+  }
+  return { comparator: op, value, unit, months, raw };
+}
+
+function parseMinPay(rawValue, lineNumber) {
+  const match = rawValue.trim().match(/^(>=|>)?\s*([0-9][0-9,]*(?:\.[0-9]+)?)\s*([kKmMbB])?\s+([A-Z]{3})\/([a-zA-Z]+)(?:\s+([a-zA-Z]+))?$/);
+  if (!match) {
+    throw syntaxError(lineNumber, 'invalid "- min-pay:" expression; expected "[>=|>] <amount> <CURRENCY>/<period> [gross|net]".');
+  }
+  const comparator = match[1] ?? '>=';
+  const baseNum = parsePositiveNumberToken(match[2]);
+  if (baseNum === null) {
+    throw syntaxError(lineNumber, '"- min-pay:" amount must be a positive number.');
+  }
+  const suffix = match[3] ? match[3].toLowerCase() : '';
+  const amount = baseNum * (suffix ? PAY_SUFFIX_MULT[suffix] : 1);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    throw syntaxError(lineNumber, '"- min-pay:" amount must be a positive finite number.');
+  }
+  const currency = match[4];
+  const period = match[5].toLowerCase();
+  if (!PAY_PERIODS.has(period)) {
+    throw syntaxError(lineNumber, 'invalid "- min-pay:" period; expected month, year, or hour.');
+  }
+  let basis = null;
+  if (match[6]) {
+    const lowerBasis = match[6].toLowerCase();
+    if (!PAY_BASES.has(lowerBasis)) {
+      throw syntaxError(lineNumber, 'invalid "- min-pay:" basis; expected gross or net.');
+    }
+    basis = lowerBasis;
+  }
+  return {
+    comparator,
+    amount,
+    currency,
+    period,
+    basis,
+    rangeEnd: 'top',
+    noPay: 'hold',
+  };
+}
+
+function isValidIsoDate(dateStr) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return false;
+  const [year, month, day] = dateStr.split('-').map(Number);
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  return dt.getUTCFullYear() === year && dt.getUTCMonth() === month - 1 && dt.getUTCDate() === day;
+}
+
+function parseExchangeRateLine(line, lineNumber) {
+  const match = line.match(/^- ([A-Z]{3}) to ([A-Z]{3}):\s*([0-9][0-9,]*(?:\.[0-9]+)?)\s+\(as of (\d{4}-\d{2}-\d{2})\)$/);
+  if (!match) {
+    throw syntaxError(lineNumber, 'invalid exchange-rate entry; expected "- <FROM> to <TO>: <rate> (as of YYYY-MM-DD)".');
+  }
+  const from = match[1];
+  const to = match[2];
+  if (from === to) {
+    throw syntaxError(lineNumber, 'exchange-rate currencies must be distinct.');
+  }
+  const rate = parsePositiveNumberToken(match[3]);
+  if (rate === null) {
+    throw syntaxError(lineNumber, 'exchange-rate value must be a positive finite number.');
+  }
+  const asOf = match[4];
+  if (!isValidIsoDate(asOf)) {
+    throw syntaxError(lineNumber, 'exchange-rate date must be a valid YYYY-MM-DD calendar date.');
+  }
+  return { from, to, rate, asOf };
+}
+
+function createEmptyRule(id, lineNumber) {
+  return {
+    id,
+    _line: lineNumber,
+    _seenKeys: new Set(),
+    _rangeEndLine: null,
+    _noPayLine: null,
+    _maxContractLine: null,
+    matchWork: null,
+    matchEmployment: null,
+    matchContract: null,
+    requireWork: null,
+    requireEmployment: null,
+    minPay: null,
+    rangeEnd: null,
+    noPay: null,
+    minContract: null,
+    maxContract: null,
+  };
+}
+
+function finalizeRule(rule, endLine) {
+  if (rule.rangeEnd !== null && !rule.minPay) {
+    throw syntaxError(rule._rangeEndLine, '"- range-end:" requires "- min-pay:" on the same rule.');
+  }
+  if (rule.noPay !== null && !rule.minPay) {
+    throw syntaxError(rule._noPayLine, '"- no-pay:" requires "- min-pay:" on the same rule.');
+  }
+  if (!rule.requireWork && !rule.requireEmployment && !rule.minPay && !rule.minContract && !rule.maxContract) {
+    throw syntaxError(endLine, 'rule must include at least one requirement.');
+  }
+  if (rule.minContract && rule.maxContract) {
+    const minM = rule.minContract.months;
+    const maxM = rule.maxContract.months;
+    const valid = minM < maxM || (minM === maxM && rule.minContract.comparator === '>=' && rule.maxContract.comparator === '<=');
+    if (!valid) {
+      throw syntaxError(rule._maxContractLine, 'min-contract cannot exceed max-contract.');
+    }
+  }
+  const minPay = rule.minPay
+    ? {
+        ...rule.minPay,
+        rangeEnd: rule.rangeEnd ?? 'top',
+        noPay: rule.noPay ?? 'hold',
+      }
+    : null;
+  return {
+    id: rule.id,
+    matchWork: rule.matchWork,
+    matchEmployment: rule.matchEmployment,
+    matchContract: rule.matchContract,
+    requireWork: rule.requireWork,
+    requireEmployment: rule.requireEmployment,
+    minPay,
+    minContract: rule.minContract,
+    maxContract: rule.maxContract,
+  };
+}
+
+function parseRuleBullet(line, lineNumber, rule) {
+  const match = line.match(/^- ([a-z-]+):(.*)$/);
+  if (!match) {
+    throw syntaxError(lineNumber, 'invalid rule line; expected "- <key>: <value>" or "### <rule-id>".');
+  }
+  const key = match[1];
+  if (!RULE_KEYS.has(key)) {
+    throw syntaxError(lineNumber, 'unknown rule key.');
+  }
+  if (rule._seenKeys.has(key)) {
+    throw syntaxError(lineNumber, `duplicate "- ${key}:" in rule.`);
+  }
+  const rest = parseKeyLine(line, key, lineNumber, `expected "- ${key}: <value>".`);
+  rule._seenKeys.add(key);
+
+  if (key === 'match-work') {
+    rule.matchWork = parseRuleWorkTypes(rest, lineNumber, '- match-work:');
+  } else if (key === 'match-employment') {
+    rule.matchEmployment = parseEmploymentTypes(rest, lineNumber, '- match-employment:');
+  } else if (key === 'match-contract') {
+    rule.matchContract = parseContractBound(rest, lineNumber, '- match-contract:', ['<=', '<', '>=', '>', '='], null);
+  } else if (key === 'require-work') {
+    rule.requireWork = parseRuleWorkTypes(rest, lineNumber, '- require-work:');
+  } else if (key === 'require-employment') {
+    rule.requireEmployment = parseEmploymentTypes(rest, lineNumber, '- require-employment:');
+  } else if (key === 'min-pay') {
+    rule.minPay = parseMinPay(rest, lineNumber);
+  } else if (key === 'range-end') {
+    const val = rest.trim().toLowerCase();
+    if (!RANGE_ENDS.includes(val)) {
+      throw syntaxError(lineNumber, 'range-end must be "top" or "bottom".');
+    }
+    rule.rangeEnd = val;
+    rule._rangeEndLine = lineNumber;
+  } else if (key === 'no-pay') {
+    const val = rest.trim().toLowerCase();
+    if (!NO_PAY_ACTIONS.includes(val)) {
+      throw syntaxError(lineNumber, 'no-pay must be "hold" or "pick".');
+    }
+    rule.noPay = val;
+    rule._noPayLine = lineNumber;
+  } else if (key === 'min-contract') {
+    rule.minContract = parseContractBound(rest, lineNumber, '- min-contract:', ['>=', '>'], '>=');
+  } else if (key === 'max-contract') {
+    rule.maxContract = parseContractBound(rest, lineNumber, '- max-contract:', ['<=', '<'], '<=');
+    rule._maxContractLine = lineNumber;
+  }
+}
+
 export function parsePriorities(text) {
   if (typeof text !== 'string') {
     throw new UserError(`${PRIORITIES_FILE} must be UTF-8 text.`);
@@ -136,11 +419,21 @@ export function parsePriorities(text) {
     throw new UserError(`${PRIORITIES_FILE} exceeds the maximum of ${MAX_PRIORITIES_LINES} lines.`);
   }
 
+  let version = null;
   let stage = 'header';
   let fallback = null;
   const categories = [];
   const seenIds = new Set();
   let current = null;
+  const rules = [];
+  const seenRuleIds = new Set();
+  let currentRule = null;
+  let hasRulesSection = false;
+  let rulesSectionLine = null;
+  const exchangeRates = [];
+  const seenPairs = new Set();
+  let hasExchangeRatesSection = false;
+  let exchangeRatesSectionLine = null;
   let lastLine = 1;
 
   for (let i = 0; i < rawLines.length; i += 1) {
@@ -159,20 +452,214 @@ export function parsePriorities(text) {
     const line = raw.replace(/ +$/, '');
 
     if (stage === 'header') {
-      if (line !== PRIORITIES_HEADER) {
-        throw syntaxError(lineNumber, `expected "${PRIORITIES_HEADER}" header.`);
+      if (line === PRIORITIES_HEADER_V1) {
+        version = 1;
+        stage = 'fallback';
+      } else if (line === PRIORITIES_HEADER_V2) {
+        version = 2;
+        stage = 'v2-top';
+      } else {
+        throw syntaxError(lineNumber, `expected "${PRIORITIES_HEADER_V1}" or "${PRIORITIES_HEADER_V2}" header.`);
       }
-      stage = 'fallback';
       continue;
     }
 
-    if (stage === 'fallback') {
-      const value = parseKeyLine(line, 'fallback', lineNumber, 'expected "- fallback: next" or "- fallback: stop".');
-      if (!FALLBACK_MODES.includes(value)) {
-        throw syntaxError(lineNumber, 'fallback must be "next" or "stop".');
+    if (version === 1) {
+      if (stage === 'fallback') {
+        const value = parseKeyLine(line, 'fallback', lineNumber, 'expected "- fallback: next" or "- fallback: stop".');
+        if (!FALLBACK_MODES.includes(value)) {
+          throw syntaxError(lineNumber, 'fallback must be "next" or "stop".');
+        }
+        fallback = value;
+        stage = 'category';
+        continue;
       }
-      fallback = value;
-      stage = 'category';
+
+      if (stage === 'category' || stage === 'target-or-category' || stage === 'after-target') {
+        if (line.startsWith('##')) {
+          if (current) {
+            categories.push(current);
+            current = null;
+          }
+          if (!line.startsWith('## ')) {
+            throw syntaxError(lineNumber, 'invalid category heading; expected "## <lowercase-ascii-slug>".');
+          }
+          const id = line.slice(3);
+          if (!id || id.length > MAX_CATEGORY_ID_LENGTH || !CATEGORY_SLUG_RE.test(id)) {
+            throw syntaxError(lineNumber, 'invalid category id; expected lowercase ASCII slug.');
+          }
+          if (seenIds.has(id)) {
+            throw syntaxError(lineNumber, 'duplicate category id.');
+          }
+          if (categories.length >= MAX_CATEGORIES) {
+            throw syntaxError(lineNumber, `exceeds maximum of ${MAX_CATEGORIES} categories.`);
+          }
+          seenIds.add(id);
+          current = { id, site: null, titles: null, workTypes: null, target: null };
+          stage = 'site';
+          continue;
+        }
+        if (stage === 'target-or-category' && line.startsWith('- target:')) {
+          const value = parseKeyLine(line, 'target', lineNumber, 'expected "- target: <positive-integer>".');
+          current.target = parseTarget(value, lineNumber);
+          categories.push(current);
+          current = null;
+          stage = 'after-target';
+          continue;
+        }
+        if (stage === 'category') {
+          throw syntaxError(lineNumber, 'expected "## <category-id>" section heading.');
+        }
+        if (stage === 'after-target') {
+          throw syntaxError(lineNumber, 'expected "## <category-id>" section heading after target.');
+        }
+        throw syntaxError(lineNumber, 'expected "- target: <positive-integer>" or "## <category-id>".');
+      }
+
+      if (stage === 'site') {
+        const value = parseKeyLine(line, 'site', lineNumber, 'expected "- site: <site>".');
+        current.site = parseSite(value, lineNumber);
+        stage = 'titles';
+        continue;
+      }
+
+      if (stage === 'titles') {
+        const value = parseKeyLine(line, 'titles', lineNumber, 'expected "- titles: <comma-separated titles>".');
+        current.titles = parseTitles(value, lineNumber);
+        stage = 'work';
+        continue;
+      }
+
+      if (stage === 'work') {
+        const value = parseKeyLine(line, 'work', lineNumber, 'expected "- work: <comma-separated work types>".');
+        current.workTypes = parseWorkTypes(value, lineNumber);
+        stage = 'target-or-category';
+      }
+      continue;
+    }
+
+    // Version 2 parsing
+    if (stage === 'v2-top') {
+      if (line.startsWith('- fallback:')) {
+        const value = parseKeyLine(line, 'fallback', lineNumber, 'expected "- fallback: next" or "- fallback: stop".');
+        if (!FALLBACK_MODES.includes(value)) {
+          throw syntaxError(lineNumber, 'fallback must be "next" or "stop".');
+        }
+        fallback = value;
+        stage = 'category';
+        continue;
+      }
+      if (line.startsWith('##')) {
+        if (!line.startsWith('## ')) {
+          throw syntaxError(lineNumber, 'invalid section heading; expected "## <lowercase-ascii-slug>".');
+        }
+        const id = line.slice(3);
+        if (id === 'rules') {
+          hasRulesSection = true;
+          rulesSectionLine = lineNumber;
+          stage = 'rules';
+          continue;
+        }
+        if (id === 'exchange-rates') {
+          hasExchangeRatesSection = true;
+          exchangeRatesSectionLine = lineNumber;
+          stage = 'exchange-rates';
+          continue;
+        }
+        throw syntaxError(lineNumber, 'expected "- fallback: next" or "- fallback: stop" before category sections.');
+      }
+      throw syntaxError(lineNumber, 'expected "- fallback: next", "- fallback: stop", or "## <section>" heading.');
+    }
+
+    if (stage === 'rules') {
+      if (line.startsWith('###')) {
+        if (currentRule) {
+          rules.push(finalizeRule(currentRule, lineNumber - 1));
+          currentRule = null;
+        }
+        if (!line.startsWith('### ')) {
+          throw syntaxError(lineNumber, 'invalid rule heading; expected "### <lowercase-ascii-slug>".');
+        }
+        const ruleId = line.slice(4);
+        if (!ruleId || ruleId.length > MAX_CATEGORY_ID_LENGTH || !CATEGORY_SLUG_RE.test(ruleId)) {
+          throw syntaxError(lineNumber, 'invalid rule id; expected lowercase ASCII slug.');
+        }
+        if (seenRuleIds.has(ruleId)) {
+          throw syntaxError(lineNumber, 'duplicate rule id.');
+        }
+        if (rules.length >= MAX_RULES) {
+          throw syntaxError(lineNumber, `exceeds maximum of ${MAX_RULES} rules.`);
+        }
+        seenRuleIds.add(ruleId);
+        currentRule = createEmptyRule(ruleId, lineNumber);
+        continue;
+      }
+      if (line.startsWith('##')) {
+        if (currentRule) {
+          rules.push(finalizeRule(currentRule, lineNumber - 1));
+          currentRule = null;
+        }
+        if (rules.length === 0) {
+          throw syntaxError(rulesSectionLine, '"## rules" must contain at least one "### <rule-id>" subsection.');
+        }
+        if (!line.startsWith('## ')) {
+          throw syntaxError(lineNumber, 'invalid section heading; expected "## <lowercase-ascii-slug>".');
+        }
+        const id = line.slice(3);
+        if (id === 'rules') {
+          throw syntaxError(lineNumber, 'duplicate "## rules" section.');
+        }
+        if (id === 'exchange-rates') {
+          if (hasExchangeRatesSection) {
+            throw syntaxError(lineNumber, 'duplicate "## exchange-rates" section.');
+          }
+          hasExchangeRatesSection = true;
+          exchangeRatesSectionLine = lineNumber;
+          stage = 'exchange-rates';
+          continue;
+        }
+        throw syntaxError(lineNumber, 'category sections must appear before "## rules" and "## exchange-rates".');
+      }
+      if (!currentRule) {
+        throw syntaxError(lineNumber, 'expected "### <rule-id>" subsection heading under "## rules".');
+      }
+      parseRuleBullet(line, lineNumber, currentRule);
+      continue;
+    }
+
+    if (stage === 'exchange-rates') {
+      if (line.startsWith('##')) {
+        if (exchangeRates.length === 0) {
+          throw syntaxError(exchangeRatesSectionLine, '"## exchange-rates" must contain at least one exchange rate entry.');
+        }
+        if (!line.startsWith('## ')) {
+          throw syntaxError(lineNumber, 'invalid section heading; expected "## <lowercase-ascii-slug>".');
+        }
+        const id = line.slice(3);
+        if (id === 'exchange-rates') {
+          throw syntaxError(lineNumber, 'duplicate "## exchange-rates" section.');
+        }
+        if (id === 'rules') {
+          if (hasRulesSection) {
+            throw syntaxError(lineNumber, 'duplicate "## rules" section.');
+          }
+          hasRulesSection = true;
+          rulesSectionLine = lineNumber;
+          stage = 'rules';
+          continue;
+        }
+        throw syntaxError(lineNumber, 'category sections must appear before "## rules" and "## exchange-rates".');
+      }
+      if (exchangeRates.length >= MAX_EXCHANGE_RATES) {
+        throw syntaxError(lineNumber, `exceeds maximum of ${MAX_EXCHANGE_RATES} exchange rates.`);
+      }
+      const entry = parseExchangeRateLine(line, lineNumber);
+      const pairKey = [entry.from, entry.to].sort().join(':');
+      if (seenPairs.has(pairKey)) {
+        throw syntaxError(lineNumber, 'duplicate currency pair in exchange-rates.');
+      }
+      seenPairs.add(pairKey);
+      exchangeRates.push(entry);
       continue;
     }
 
@@ -186,6 +673,24 @@ export function parsePriorities(text) {
           throw syntaxError(lineNumber, 'invalid category heading; expected "## <lowercase-ascii-slug>".');
         }
         const id = line.slice(3);
+        if (id === 'rules') {
+          if (hasRulesSection) {
+            throw syntaxError(lineNumber, 'duplicate "## rules" section.');
+          }
+          hasRulesSection = true;
+          rulesSectionLine = lineNumber;
+          stage = 'rules';
+          continue;
+        }
+        if (id === 'exchange-rates') {
+          if (hasExchangeRatesSection) {
+            throw syntaxError(lineNumber, 'duplicate "## exchange-rates" section.');
+          }
+          hasExchangeRatesSection = true;
+          exchangeRatesSectionLine = lineNumber;
+          stage = 'exchange-rates';
+          continue;
+        }
         if (!id || id.length > MAX_CATEGORY_ID_LENGTH || !CATEGORY_SLUG_RE.test(id)) {
           throw syntaxError(lineNumber, 'invalid category id; expected lowercase ASCII slug.');
         }
@@ -239,10 +744,13 @@ export function parsePriorities(text) {
   }
 
   if (stage === 'header') {
-    throw syntaxError(1, `missing "${PRIORITIES_HEADER}" header.`);
+    throw syntaxError(1, `missing "${PRIORITIES_HEADER_V1}" or "${PRIORITIES_HEADER_V2}" header.`);
   }
   if (stage === 'fallback') {
     throw syntaxError(lastLine, 'missing "- fallback: next" or "- fallback: stop".');
+  }
+  if (stage === 'v2-top') {
+    throw syntaxError(lastLine, 'at least one category section or rule is required.');
   }
   if (stage === 'site') {
     throw syntaxError(lastLine, 'incomplete category section; missing "- site:".');
@@ -256,14 +764,36 @@ export function parsePriorities(text) {
   if (current) {
     categories.push(current);
   }
-  if (categories.length === 0) {
-    throw syntaxError(lastLine, 'at least one category section is required.');
+  if (currentRule) {
+    rules.push(finalizeRule(currentRule, lastLine));
+  }
+  if (hasRulesSection && rules.length === 0) {
+    throw syntaxError(rulesSectionLine, '"## rules" must contain at least one "### <rule-id>" subsection.');
+  }
+  if (hasExchangeRatesSection && exchangeRates.length === 0) {
+    throw syntaxError(exchangeRatesSectionLine, '"## exchange-rates" must contain at least one exchange rate entry.');
+  }
+  if (version === 1) {
+    if (categories.length === 0) {
+      throw syntaxError(lastLine, 'at least one category section is required.');
+    }
+    return {
+      version: 1,
+      fallback,
+      categories,
+    };
+  }
+
+  if (categories.length === 0 && rules.length === 0) {
+    throw syntaxError(lastLine, 'at least one category section or rule is required.');
   }
 
   return {
-    version: PRIORITIES_VERSION,
+    version: 2,
     fallback,
     categories,
+    rules,
+    exchangeRates,
   };
 }
 
@@ -364,7 +894,22 @@ export function diffPriorities(previous, next) {
   const survivingPrev = previousOrder.filter((id) => nextById.has(id));
   const survivingNext = nextOrder.filter((id) => prevById.has(id));
   const orderChanged = !arraysEqual(survivingPrev, survivingNext);
-  const rulesChanged = Boolean(fallback || orderChanged || added.length > 0 || removed.length > 0 || changed.length > 0);
+  const v1Only = previous.version === 1 && next.version === 1;
+  const jobRulesChanged = v1Only
+    ? false
+    : JSON.stringify(previous.rules ?? []) !== JSON.stringify(next.rules ?? []);
+  const exchangeRatesChanged = v1Only
+    ? false
+    : JSON.stringify(previous.exchangeRates ?? []) !== JSON.stringify(next.exchangeRates ?? []);
+  const rulesChanged = Boolean(
+    fallback
+    || orderChanged
+    || added.length > 0
+    || removed.length > 0
+    || changed.length > 0
+    || jobRulesChanged
+    || exchangeRatesChanged,
+  );
 
   return {
     rulesChanged,
@@ -377,6 +922,7 @@ export function diffPriorities(previous, next) {
     added,
     removed,
     changed,
+    ...(v1Only ? {} : { jobRulesChanged, exchangeRatesChanged }),
   };
 }
 
@@ -579,6 +1125,81 @@ function normalizeOptionalMetaString(value, fieldName) {
   return trimmed;
 }
 
+function extractVerbatimV2RuleSections(localText) {
+  const lines = localText.split(/\r?\n/);
+  const blocks = [];
+  let active = null;
+  for (const raw of lines) {
+    const trimmed = raw.replace(/ +$/, '');
+    if (trimmed.startsWith('## ')) {
+      if (active) {
+        while (active.length > 0 && BLANK_LINE_RE.test(active[active.length - 1])) active.pop();
+        blocks.push(active.join('\n'));
+        active = null;
+      }
+      const id = trimmed.slice(3);
+      if (RESERVED_V2_SECTIONS.has(id)) {
+        active = [trimmed];
+      }
+    } else if (active) {
+      active.push(raw);
+    }
+  }
+  if (active) {
+    while (active.length > 0 && BLANK_LINE_RE.test(active[active.length - 1])) active.pop();
+    blocks.push(active.join('\n'));
+  }
+  return blocks;
+}
+
+function mergeDashboardWithLocalV2Rules(dashboardMarkdown, localText) {
+  const blocks = extractVerbatimV2RuleSections(localText);
+  const dashLines = dashboardMarkdown.split(/\r?\n/);
+  let replacedHeader = false;
+  const upgradedLines = dashLines.map((line) => {
+    if (!replacedHeader && !BLANK_LINE_RE.test(line)) {
+      replacedHeader = true;
+      if (line.replace(/ +$/, '') === PRIORITIES_HEADER_V1) {
+        return PRIORITIES_HEADER_V2;
+      }
+    }
+    return line;
+  });
+  while (upgradedLines.length > 0 && BLANK_LINE_RE.test(upgradedLines[upgradedLines.length - 1])) {
+    upgradedLines.pop();
+  }
+  return `${upgradedLines.join('\n')}\n\n${blocks.join('\n\n')}\n`;
+}
+
+function readLocalV2RulesTextIfPresent(homeReal, options) {
+  const targetPath = join(homeReal, PRIORITIES_FILE);
+  let stat;
+  try {
+    stat = lstatSync(targetPath, { bigint: true });
+  } catch (err) {
+    if (err.code === 'ENOENT') return null;
+    throw new UserError(`Could not inspect ${PRIORITIES_FILE}: ${err.message}`);
+  }
+  if (stat.isSymbolicLink() || !stat.isFile()) return null;
+  if (Number(stat.size) > MAX_PRIORITIES_BYTES) return null;
+  try {
+    const existing = assertSafeFile(targetPath, {
+      label: PRIORITIES_FILE,
+      parentRealPath: homeReal,
+      expectedUid: options.expectedUid,
+    });
+    const raw = readFileSync(existing.realPath);
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(raw);
+    const parsed = parsePriorities(text);
+    if (parsed.version === 2 && ((parsed.rules?.length ?? 0) > 0 || (parsed.exchangeRates?.length ?? 0) > 0)) {
+      return text;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 export function syncPrioritiesFromDashboard(home, input, options = {}) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
     throw new UserError('priorities sync needs get_job_priorities JSON on stdin.');
@@ -667,13 +1288,28 @@ export function syncPrioritiesFromDashboard(home, input, options = {}) {
       };
     }
 
-    const result = installPrioritiesLocked(home, homeReal, input.markdown, { ...options, parsed: parsedDashboard });
+    let markdownToInstall = input.markdown;
+    let parsedToInstall = parsedDashboard;
+    let preservedLocalRules = false;
+    const dashboardHasRules = (parsedDashboard.rules?.length ?? 0) > 0 || (parsedDashboard.exchangeRates?.length ?? 0) > 0;
+    if (!dashboardHasRules) {
+      const localV2Text = readLocalV2RulesTextIfPresent(homeReal, options);
+      if (localV2Text !== null) {
+        const mergedText = mergeDashboardWithLocalV2Rules(input.markdown, localV2Text);
+        parsedToInstall = parsePriorities(mergedText);
+        markdownToInstall = mergedText;
+        preservedLocalRules = true;
+      }
+    }
+
+    const result = installPrioritiesLocked(home, homeReal, markdownToInstall, { ...options, parsed: parsedToInstall });
     return {
       synced: true,
       source: 'dashboard',
       accountEmail: account.email,
       accountBound: bound !== null,
       dashboardEnabled: true,
+      ...(preservedLocalRules ? { preservedLocalRules: true } : {}),
       updatedAt,
       settingsUrl,
       ...result,
@@ -757,7 +1393,7 @@ export function allocateByPriority(items, {
   getJob = (item) => item,
   getSite = (item) => getJob(item)?.source ?? null,
 }) {
-  if (!priorities) {
+  if (!priorities || !Array.isArray(priorities.categories) || priorities.categories.length === 0) {
     return {
       ordered: items,
       primary: items.map((item) => ({ item, category: null, allocated: true, status: 'unrestricted', reason: null })),
@@ -844,7 +1480,7 @@ export function allocateDynamicByPriority(items, {
   onAttempt,
   onSkip,
 }) {
-  if (!priorities) {
+  if (!priorities || !Array.isArray(priorities.categories) || priorities.categories.length === 0) {
     for (const item of items) {
       onAttempt(item, null);
     }

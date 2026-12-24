@@ -1,7 +1,8 @@
 import { localDateOf } from './apply-limits.mjs';
 import { countryName } from './countries.mjs';
 import { cleanText } from './jobs.mjs';
-import { evaluateCountryEligibility, evaluateWorkTypePlace, locationCountries, regionLabel, resolveProfileCountries, workTypeCountriesFor } from './location.mjs';
+import { convertCurrencyAmount, evaluatePayAndContractRules, hasPriorityRules } from './job-rules.mjs';
+import { canonicalCityLabel, evaluateCountryEligibility, evaluateWorkTypeCities, evaluateWorkTypePlace, locationCountries, regionLabel, resolveProfileCountries, workTypeCitiesFor, workTypeCountriesFor } from './location.mjs';
 import { foldForMatch } from './text-fold.mjs';
 import { evaluatePresence } from './presence.mjs';
 import { evaluateWorkRights } from './work-rights.mjs';
@@ -82,8 +83,8 @@ function parseNumericToken(numStr, multStr) {
   const mult = multStr ? foldPlain(multStr).trim() : '';
   let factor = 1;
   if (mult === 'k') factor = 1000;
-  else if (mult === 'm' || mult === 'trieu' || mult === 'tr') factor = 1_000_000;
-  else if (mult === 'ty') factor = 1_000_000_000;
+  else if (mult === 'm' || mult === 'million' || mult === 'mil' || mult === 'trieu' || mult === 'tr') factor = 1_000_000;
+  else if (mult === 'b' || mult === 'billion' || mult === 'bil' || mult === 'ty') factor = 1_000_000_000;
   return { rawVal: num, value: num * factor, factor, mult };
 }
 
@@ -97,13 +98,13 @@ function detectBasis(plainLine) {
 }
 
 function detectPeriod(plainLine) {
-  if (/(?:\/|\bper\s+|\ba\s+|\bmoi\s+|\bhang\s+|\b1\s+)(?:mo|month|mth|thang)\b|\bmonthly\b/.test(plainLine)) {
+  if (/(?:\/\s*|\bper\s+|\ba\s+|\bmoi\s+|\bhang\s+|\b1\s+)(?:mo|month|mth|thang)\b|\bmonthly\b/.test(plainLine)) {
     return 'month';
   }
-  if (/(?:\/|\bper\s+|\ba\s+|\bmoi\s+|\bhang\s+)(?:yr|year|y|nam)\b|\b(?:yearly|annual|annually|per\s+annum)\b|\bp\.?a\.?\b/.test(plainLine)) {
+  if (/(?:\/\s*|\bper\s+|\ba\s+|\bmoi\s+|\bhang\s+)(?:yr|year|y|nam)\b|\b(?:yearly|annual|annually|per\s+annum)\b|\bp\.?a\.?\b/.test(plainLine)) {
     return 'year';
   }
-  if (/(?:\/|\bper\s+|\ba\s+)(?:hr|hour|h|gio)\b|\bhourly\b/.test(plainLine)) {
+  if (/(?:\/\s*|\bper\s+|\ba\s+)(?:hr|hour|h|gio)\b|\bhourly\b/.test(plainLine)) {
     return 'hour';
   }
   return null;
@@ -124,7 +125,7 @@ function detectCurrency(rawLine, plainLine, locationCountry) {
   const hasUsdExplicit = /us\$|\busd\b/i.test(rawLine);
   const hasVndCue = /\b(?:vnd|dong|trieu)\b|₫|\d\s*tr\b|\d\s*ty\b|\d\s*d(?:\s|\/|$)/i.test(plainLine)
     || /vnđ|đồng|\d\s*đ(?:\s|\/|$)/i.test(rawLine)
-    || (/\d\s*m\b/i.test(plainLine) && (/\b(?:luong|thu\s+nhap|thang|trieu)\b/.test(plainLine) || locationCountry === 'VN'));
+    || (/\d\s*(?:m|million|mil)\b/i.test(plainLine) && (/\b(?:luong|thu\s+nhap|thang|trieu)\b/.test(plainLine) || locationCountry === 'VN'));
 
   // Strip prefixed '$' so we can detect bare '$' accurately
   const strippedPrefixedDollars = rawLine.replace(/(?:us|sg|au|ca|hk|nz|[sachn])\$/gi, ' ');
@@ -169,11 +170,12 @@ function parseSalaryLine(rawLine, { locationCountry = null, isSalaryField = fals
     .replace(/\b(?:12|13|14)\s*months?\b/g, ' ')
     .replace(/\b\d+\s*\+?\s*(?:years?|yrs?|nam)\s*(?:of\s+)?(?:experience|exp|kinh\s+nghiem)\b/g, ' ');
 
-  const NUM_RE = /(\d{1,3}(?:[.,]\d{3})+|\d+(?:[.,]\d{1,2})?)\s*(trieu|tr|ty|k|m)?\b/g;
+  const NUM_RE = /(\d{1,3}(?:[.,]\d{3})+|\d+(?:[.,]\d{1,2})?)\s*(million|mil|billion|bil|trieu|tr|ty|k|m)?\b/g;
+  const CURR_PREFIX = '(?:(?:us|sg|au|ca|hk|nz|[sachn])?\\$|€|£|¥|₩|(?:usd|vnd|eur|gbp|sgd|aud|cad|hkd|nzd|jpy|krw)(?=\\s))';
 
   // Try range first: [from/tu] NUM1 [-|to|den|toi|~] NUM2
   const RANGE_RE = new RegExp(
-    `(?:\\b(?:from|tu)\\s+)?(?:[a-z]{0,2}\\$|€|£|¥|₩)?\\s*(${NUM_RE.source})\\s*(?:-|–|—|~|\\bto\\b|\\bden\\b|\\btoi\\b)\\s*(?:[a-z]{0,2}\\$|€|£|¥|₩)?\\s*(${NUM_RE.source})`,
+    `(?:\\b(?:from|tu)\\s+)?(?:${CURR_PREFIX}\\s*)?(${NUM_RE.source})\\s*(?:-|–|—|~|\\bto\\b|\\bden\\b|\\btoi\\b)\\s*(?:${CURR_PREFIX}\\s*)?(${NUM_RE.source})`,
     'i',
   );
   const rangeMatch = RANGE_RE.exec(numSource);
@@ -211,7 +213,7 @@ function parseSalaryLine(rawLine, { locationCountry = null, isSalaryField = fals
 
   // Try up-to: (up to | upto | len den | len toi | toi da | max | den | toi) NUM
   const UP_TO_RE = new RegExp(
-    `\\b(?:up\\s+to|upto|len\\s+den|len\\s+toi|toi\\s+da|max|den|toi)\\s+(?:[a-z]{0,2}\\$|€|£|¥|₩)?\\s*(${NUM_RE.source})`,
+    `\\b(?:up\\s+to|upto|len\\s+den|len\\s+toi|toi\\s+da|max|den|toi)\\s+(?:${CURR_PREFIX}\\s*)?(${NUM_RE.source})`,
     'i',
   );
   const upToMatch = UP_TO_RE.exec(numSource);
@@ -240,13 +242,13 @@ function parseSalaryLine(rawLine, { locationCountry = null, isSalaryField = fals
     };
   }
 
-  // Try from / minimum: (from | minimum | min | at least | tu | tren | toi thieu) NUM OR NUM (+ | tro len | or more | and up)
+  // Try from / minimum: (from | minimum | min | at least | above | over | tu | tren | toi thieu) NUM OR NUM (+ | tro len | or more | and up)
   const FROM_PREFIX_RE = new RegExp(
-    `\\b(?:from|minimum|min|at\\s+least|tu|tren|toi\\s+thieu)\\s+(?:[a-z]{0,2}\\$|€|£|¥|₩)?\\s*(${NUM_RE.source})`,
+    `\\b(?:from|minimum|min|at\\s+least|above|over|tu|tren|toi\\s+thieu)\\s+(?:${CURR_PREFIX}\\s*)?(${NUM_RE.source})`,
     'i',
   );
   const FROM_SUFFIX_RE = new RegExp(
-    `(?:[a-z]{0,2}\\$|€|£|¥|₩)?\\s*(${NUM_RE.source})\\s*(?:\\+|\\b(?:tro\\s+len|or\\s+more|and\\s+up)\\b)`,
+    `(?:${CURR_PREFIX}\\s*)?(${NUM_RE.source})\\s*(?:\\+|\\b(?:tro\\s+len|or\\s+more|and\\s+up)\\b)`,
     'i',
   );
   const fromMatch = FROM_PREFIX_RE.exec(numSource) ?? FROM_SUFFIX_RE.exec(numSource);
@@ -277,7 +279,7 @@ function parseSalaryLine(rawLine, { locationCountry = null, isSalaryField = fals
 
   // Single exact numeric figure tied to currency/multiplier
   const SINGLE_RE = new RegExp(
-    `(?:(?:us|sg|au|ca|hk|nz|[sachn])?\\$|€|£|¥|₩)\\s*(${NUM_RE.source})|(${NUM_RE.source})(?=\\s*(?:trieu|tr|ty|vnd|dong|usd|sgd|aud|cad|hkd|nzd|eur|gbp|jpy|krw|d\\b|\\/|gross|net|\\b(?:tro\\s+len)?\\b))`,
+    `(?:${CURR_PREFIX}\\s*)(${NUM_RE.source})|(${NUM_RE.source})(?=\\s*(?:million|mil|billion|bil|trieu|tr|ty|vnd|dong|usd|sgd|aud|cad|hkd|nzd|eur|gbp|jpy|krw|d\\b|\\/|gross|net|per\\b|a\\b|monthly|yearly|annually|hourly|\\b(?:tro\\s+len)?\\b))`,
     'gi',
   );
   const matches = [];
@@ -385,14 +387,14 @@ function formatMoney(amount, currency, period) {
   return `${num} ${currency}/${period}`;
 }
 
-export function evaluateSalaryLimit({ job, profile, description = null }) {
+export function evaluateSalaryLimit({ job, profile, description = null, exchangeRates = [] }) {
   const minReq = profile?.search?.minSalary;
   if (!minReq) {
     return { dimension: 'salary', firm: false, status: 'not-set', requested: null, observed: null, assumptions: [], reason: null };
   }
 
   const locationCountry = locationCountries(job?.location)[0] ?? null;
-  let parsed = parseSalaryText(job?.salary, { locationCountry, isSalaryField: true });
+  let parsed = parseSalaryText(job?.salary ?? job?.salaryText, { locationCountry, isSalaryField: true });
   if (parsed.status === 'none' || parsed.status === 'negotiable') {
     const fromDesc = parseSalaryText(description, { locationCountry, isSalaryField: false });
     if (fromDesc.status === 'parsed' || fromDesc.status === 'ambiguous' || (parsed.status === 'none' && fromDesc.status === 'negotiable')) {
@@ -438,16 +440,22 @@ export function evaluateSalaryLimit({ job, profile, description = null }) {
 
   const assumptions = [...(parsed.assumptions ?? [])];
 
+  let currencyFactor = 1;
   if (parsed.currency !== minReq.currency) {
-    return {
-      dimension: 'salary',
-      firm: true,
-      status: 'unknown',
-      requested: minReq,
-      observed: parsed,
-      assumptions,
-      reason: `Job lists salary in ${parsed.currency} while your firm minimum is in ${minReq.currency}; cv-apply never converts currencies silently.`,
-    };
+    const conv = convertCurrencyAmount(1, parsed.currency, minReq.currency, exchangeRates);
+    if (!conv.ok) {
+      return {
+        dimension: 'salary',
+        firm: true,
+        status: 'unknown',
+        requested: minReq,
+        observed: parsed,
+        assumptions,
+        reason: `Job lists salary in ${parsed.currency} while your firm minimum is in ${minReq.currency}; cv-apply never converts currencies silently.`,
+      };
+    }
+    currencyFactor = conv.factor;
+    if (conv.assumption) assumptions.push(conv.assumption);
   }
 
   if (minReq.basis === 'gross' || minReq.basis === 'net') {
@@ -510,8 +518,9 @@ export function evaluateSalaryLimit({ job, profile, description = null }) {
     }
   }
 
-  const low = parsed.min !== null ? parsed.min * factor : null;
-  const high = parsed.max !== null ? parsed.max * factor : null;
+  const totalFactor = factor * currencyFactor;
+  const low = parsed.min !== null ? parsed.min * totalFactor : null;
+  const high = parsed.max !== null ? parsed.max * totalFactor : null;
 
   if (low !== null && low >= minReq.amount) {
     return { dimension: 'salary', firm: true, status: 'pass', requested: minReq, observed: parsed, assumptions, reason: null };
@@ -1002,6 +1011,9 @@ export function evaluateWorkTypeLimit(job, profile, limits = normalizeFirmLimits
     };
   }
   const allowedCountries = workTypeCountriesFor(profile?.search, job.workType);
+  const typeWord = WORK_TYPE_WORDS[job.workType] ?? job.workType;
+  let countryUnknownCheck = null;
+  let countryList = undefined;
   if (allowedCountries !== null) {
     const res = evaluateWorkTypePlace({
       location: job.location,
@@ -1009,7 +1021,7 @@ export function evaluateWorkTypeLimit(job, profile, limits = normalizeFirmLimits
       workType: job.workType,
       allowedCountries,
     });
-    const typeWord = WORK_TYPE_WORDS[job.workType] ?? job.workType;
+    countryList = res.countries;
     const allowedText = formatCountryNames(allowedCountries, 'or');
     if (res.status === 'fail') {
       const failCountries = res.countries.length > 0 ? res.countries : res.restrictedCountries;
@@ -1045,7 +1057,7 @@ export function evaluateWorkTypeLimit(job, profile, limits = normalizeFirmLimits
       } else {
         reason = `This ${typeWord} job names several countries (${formatCountryNames(res.countries, 'and')}), and the search profile accepts ${typeWord} jobs only in ${allowedText}; check with the user which one it is.`;
       }
-      return {
+      countryUnknownCheck = {
         dimension: 'workType',
         firm: true,
         conflict: false,
@@ -1057,18 +1069,57 @@ export function evaluateWorkTypeLimit(job, profile, limits = normalizeFirmLimits
         reason,
       };
     }
-    return {
-      dimension: 'workType',
-      firm: true,
-      conflict: false,
-      status: 'pass',
-      requested: wanted,
-      observed: job.workType,
-      countries: res.countries,
-      assumptions: [],
-      reason: null,
-    };
   }
+  const allowedCities = workTypeCitiesFor(profile?.search, job.workType);
+  if (allowedCities !== null) {
+    const cityRes = evaluateWorkTypeCities({
+      location: job.location,
+      description,
+      workType: job.workType,
+      allowedCities,
+    });
+    const allowedCityText = joinList(allowedCities.map((c) => canonicalCityLabel(c) || c), 'or');
+    if (cityRes.status === 'fail') {
+      const cityList = joinList(cityRes.cities.map((c) => c.label), 'and');
+      return {
+        dimension: 'workType',
+        firm: true,
+        conflict: false,
+        status: 'fail',
+        requested: wanted,
+        observed: job.workType,
+        ...(countryList !== undefined ? { countries: countryList } : {}),
+        cities: cityRes.cities.map((c) => c.label),
+        assumptions: [],
+        reason: `This job is ${typeWord} in ${cityList}, and the search profile accepts ${typeWord} jobs only in ${allowedCityText}.`,
+      };
+    }
+    if (cityRes.status === 'unknown') {
+      let reason;
+      if (allowedCities.length === 0) {
+        reason = `This job is ${typeWord}, and the search profile has no allowed cities listed for ${typeWord} jobs; check the city with the user.`;
+      } else if (cityRes.cities.length === 0) {
+        reason = `This job is ${typeWord}, and cv-apply cannot tell which city it is in; the search profile accepts ${typeWord} jobs only in ${allowedCityText}, so check the city with the user.`;
+      } else if (cityRes.conflictCities.length > 0) {
+        reason = `This ${typeWord} job is listed in ${joinList(cityRes.cities.map((c) => c.label), 'and')}, but its description mentions ${joinList(cityRes.conflictCities.map((c) => c.label), 'and')}; check with the user which city applies.`;
+      } else {
+        reason = `This ${typeWord} job names several cities (${joinList(cityRes.cities.map((c) => c.label), 'and')}), and the search profile accepts ${typeWord} jobs only in ${allowedCityText}; check with the user which one it is.`;
+      }
+      return {
+        dimension: 'workType',
+        firm: true,
+        conflict: false,
+        status: 'unknown',
+        requested: wanted,
+        observed: job.workType,
+        ...(countryList !== undefined ? { countries: countryList } : {}),
+        cities: cityRes.cities.map((c) => c.label),
+        assumptions: [],
+        reason,
+      };
+    }
+  }
+  if (countryUnknownCheck) return countryUnknownCheck;
   return {
     dimension: 'workType',
     firm: true,
@@ -1076,6 +1127,7 @@ export function evaluateWorkTypeLimit(job, profile, limits = normalizeFirmLimits
     status: 'pass',
     requested: wanted,
     observed: job.workType,
+    ...(countryList !== undefined ? { countries: countryList } : {}),
     assumptions: [],
     reason: null,
   };
@@ -1085,6 +1137,7 @@ export function evaluateFirmLimits({
   job,
   profile,
   description = null,
+  priorities = null,
   applicantLocation = null,
   now = new Date().toISOString(),
   timeZone = 'UTC',
@@ -1092,9 +1145,10 @@ export function evaluateFirmLimits({
   allowFirmLimits = false,
 }) {
   const limits = normalizeFirmLimits(profile);
+  const exchangeRates = Array.isArray(priorities?.exchangeRates) ? priorities.exchangeRates : [];
 
   const salaryCheck = limits.salary
-    ? evaluateSalaryLimit({ job, profile, description })
+    ? evaluateSalaryLimit({ job, profile, description, exchangeRates })
     : { dimension: 'salary', firm: false, status: 'not-set', requested: profile?.search?.minSalary ?? null, observed: null, assumptions: [], reason: null };
 
   let countryCheck;
@@ -1135,6 +1189,7 @@ export function evaluateFirmLimits({
   const levelCheck = evaluateExcludedLevels({ job, profile, description });
   const workRightsCheck = evaluateWorkRightLimit({ job, profile, description });
   const presenceCheck = evaluatePresenceLimit({ job, profile, description, applicantLocation, workRightsCheck });
+  const jobRulesCheck = evaluatePayAndContractRules({ job, description, priorities, parseSalary: parseSalaryText });
 
   const checks = {
     salary: salaryCheck,
@@ -1145,10 +1200,11 @@ export function evaluateFirmLimits({
     level: levelCheck,
     workRights: workRightsCheck,
     presence: presenceCheck,
+    jobRules: jobRulesCheck,
   };
 
   const otherChecks = [salaryCheck, countryCheck, seniorityCheck, postedWithinCheck];
-  const allChecks = [salaryCheck, countryCheck, seniorityCheck, workTypeCheck, postedWithinCheck, levelCheck, workRightsCheck, presenceCheck];
+  const allChecks = [salaryCheck, countryCheck, seniorityCheck, workTypeCheck, postedWithinCheck, levelCheck, workRightsCheck, presenceCheck, jobRulesCheck];
 
   const failures = allChecks.filter((c) => c.firm && c.status === 'fail');
   const unknowns = allChecks.filter((c) => c.firm && c.status === 'unknown');
@@ -1156,6 +1212,7 @@ export function evaluateFirmLimits({
     ...otherChecks.filter((c) => c.firm && (c.status === 'fail' || c.status === 'unknown')),
     ...(levelCheck.firm && levelCheck.status === 'fail' ? [levelCheck] : []),
     ...(workRightsCheck.firm && workRightsCheck.status === 'fail' ? [workRightsCheck] : []),
+    ...(jobRulesCheck.firm && jobRulesCheck.status === 'fail' ? [jobRulesCheck] : []),
   ];
 
   const legacyUnknownWorkType = workTypeCheck.firm
@@ -1206,6 +1263,16 @@ export function evaluateFirmLimits({
     reviewWarnings.push(msg);
     warnings.push(msg);
   }
+  if (jobRulesCheck.firm && jobRulesCheck.status === 'unknown') {
+    const ruleReasons = Array.isArray(jobRulesCheck.unknowns) && jobRulesCheck.unknowns.length > 0
+      ? jobRulesCheck.unknowns.map((item) => item.reason).filter(Boolean)
+      : (jobRulesCheck.reason ? [jobRulesCheck.reason] : []);
+    for (const r of ruleReasons) {
+      const msg = `Check with the user: ${r}`;
+      reviewWarnings.push(msg);
+      warnings.push(msg);
+    }
+  }
   for (const assumption of assumptions) {
     warnings.push(`Assumption: ${assumption}`);
   }
@@ -1230,44 +1297,60 @@ export function evaluateFirmLimits({
 export function hasSearchRules(profile) {
   const wtc = profile?.search?.workTypeCountries;
   const hasWorkTypeCountries = Boolean(wtc && typeof wtc === 'object' && !Array.isArray(wtc) && Object.keys(wtc).length > 0);
+  const wtCities = profile?.search?.workTypeCities;
+  const hasWorkTypeCities = Boolean(wtCities && typeof wtCities === 'object' && !Array.isArray(wtCities) && Object.keys(wtCities).length > 0);
   const hasExcludedLevels = Array.isArray(profile?.search?.excludedLevels) && profile.search.excludedLevels.length > 0;
   const hasWorkRightCountries = Array.isArray(profile?.search?.workRightCountries) && profile.search.workRightCountries.length > 0;
-  return hasWorkTypeCountries || hasExcludedLevels || hasWorkRightCountries;
+  return hasWorkTypeCountries || hasWorkTypeCities || hasExcludedLevels || hasWorkRightCountries;
 }
 
-export function searchRuleIssue(job, profile, { description = null } = {}) {
-  if (!hasSearchRules(profile)) return null;
+export function searchRuleIssue(job, profile, { description = null, priorities = null } = {}) {
+  const profileRulesActive = hasSearchRules(profile);
+  const priorityRulesActive = hasPriorityRules(priorities);
+  if (!profileRulesActive && !priorityRulesActive) return null;
   const cleanJob = job?.workTypeConflict ? { ...job, workTypeConflict: false } : job;
-  const workTypeCheck = evaluateWorkTypeLimit(cleanJob, profile, normalizeFirmLimits(profile), { description });
-  const levelCheck = evaluateExcludedLevels({ job: cleanJob, profile, description });
-  const workRightsCheck = evaluateWorkRightLimit({ job: cleanJob, profile, description });
-  const reasons = [workTypeCheck, levelCheck, workRightsCheck]
-    .filter((check) => check.status === 'fail' && check.reason)
-    .map((check) => check.reason);
+  const reasons = [];
+  if (profileRulesActive) {
+    const workTypeCheck = evaluateWorkTypeLimit(cleanJob, profile, normalizeFirmLimits(profile), { description });
+    const levelCheck = evaluateExcludedLevels({ job: cleanJob, profile, description });
+    const workRightsCheck = evaluateWorkRightLimit({ job: cleanJob, profile, description });
+    for (const check of [workTypeCheck, levelCheck, workRightsCheck]) {
+      if (check.status === 'fail' && check.reason) reasons.push(check.reason);
+    }
+  }
+  if (priorityRulesActive) {
+    const jobRulesCheck = evaluatePayAndContractRules({ job: cleanJob, description, priorities, parseSalary: parseSalaryText });
+    if (jobRulesCheck.status === 'fail' && jobRulesCheck.reason) reasons.push(jobRulesCheck.reason);
+  }
   return reasons.length > 0 ? reasons.join(' ') : null;
 }
 
-export function jobRuleIssue(job, profiles, { description = null } = {}) {
+export function jobRuleIssue(job, profiles, { description = null, priorities = null } = {}) {
   const list = Array.isArray(profiles) ? profiles : [];
   if (job?.selectedProfileId) {
     const selected = list.find((item) => item && item.id === job.selectedProfileId);
-    if (selected) return searchRuleIssue(job, selected, { description });
+    if (selected) return searchRuleIssue(job, selected, { description, priorities });
   }
   const ids = Array.isArray(job?.profileIds) ? job.profileIds : [];
   const matched = ids.map((id) => list.find((item) => item && item.id === id)).filter(Boolean);
-  if (matched.length === 0) return null;
-  const issues = matched.map((profile) => searchRuleIssue(job, profile, { description }));
+  if (matched.length === 0) {
+    if (!hasPriorityRules(priorities)) return null;
+    const cleanJob = job?.workTypeConflict ? { ...job, workTypeConflict: false } : job;
+    const jobRulesCheck = evaluatePayAndContractRules({ job: cleanJob, description, priorities, parseSalary: parseSalaryText });
+    return jobRulesCheck.status === 'fail' && jobRulesCheck.reason ? jobRulesCheck.reason : null;
+  }
+  const issues = matched.map((profile) => searchRuleIssue(job, profile, { description, priorities }));
   return issues.every((issue) => issue !== null) ? issues[0] : null;
 }
 
-export function decidedRuleIssue(job, decision, profiles, { description = null } = {}) {
+export function decidedRuleIssue(job, decision, profiles, { description = null, priorities = null } = {}) {
   const list = Array.isArray(profiles) ? profiles : [];
   const profile = decision?.profileId
     ? list.find((item) => item && item.id === decision.profileId)
     : decision?.cvId
       ? list.find((item) => item && item.cvId === decision.cvId)
       : null;
-  return profile ? searchRuleIssue(job, profile, { description }) : jobRuleIssue(job, list, { description });
+  return profile ? searchRuleIssue(job, profile, { description, priorities }) : jobRuleIssue(job, list, { description, priorities });
 }
 
 export function cardEligibleForFallback(card, profile, { blocklist = [], now = new Date().toISOString(), timeZone = 'UTC' } = {}) {
