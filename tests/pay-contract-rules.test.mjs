@@ -913,3 +913,221 @@ test('5. Captain intent end-to-end across autopilot shortlist, preview, apply, s
   assert.deepEqual(inboxPlan.calls.map((c) => c.jobId), ['greenhouse:101']);
   assert.equal(inboxPlan.skippedJobs.filter((s) => s.reason === 'outside-search-rules').length, 2);
 });
+
+test('6. F34 dual freelance+fixed-term extraction and F35 full-time match-contract short-circuiting', (t) => {
+  // F34 extraction: title and description variants
+  for (const [label, input] of [
+    ['title', { job: { title: 'Freelancer (8-Month Contract)' }, description: 'Build backend services.' }],
+    ['description', { job: { title: 'Backend Engineer' }, description: 'Engagement: Freelancer (8-Month Contract).' }],
+  ]) {
+    const emp = extractJobEmploymentType(input);
+    assert.equal(emp.status, 'known', `${label} status`);
+    assert.equal(emp.primary, 'freelance', `${label} primary`);
+    assert.ok(emp.types.includes('freelance'), `${label} includes freelance`);
+    assert.ok(emp.types.includes('fixed-term-contract'), `${label} includes fixed-term-contract`);
+    const len = extractContractLength(input);
+    assert.equal(len.status, 'known', `${label} contract status`);
+    assert.equal(len.minMonths, 8, `${label} minMonths`);
+    assert.equal(len.maxMonths, 8, `${label} maxMonths`);
+  }
+
+  // Permanent/indefinite phrasing sets full-time without misreading as fixed-term-contract
+  for (const desc of [
+    'Permanent full-time role.',
+    'Full-time, permanent opportunity.',
+    'Employment type: Permanent contract',
+    'Employment type: Indefinite contract',
+    'Hop dong khong xac dinh thoi han.',
+  ]) {
+    const emp = extractJobEmploymentType({ job: { title: 'Backend Engineer' }, description: desc });
+    assert.deepEqual(emp, { status: 'known', types: ['full-time'], primary: 'full-time' }, desc);
+  }
+
+  // F34 rule evaluation
+  const f34Priorities = parsePriorities([
+    '# Job priorities v2',
+    '## rules',
+    '### freelance-remote',
+    '- match-employment: freelance',
+    '- require-work: remote',
+    '- min-pay: >= 35M VND/month',
+    '- range-end: top',
+    '- no-pay: pick',
+    '### short-contract-remote',
+    '- match-contract: <= 6 months',
+    '- require-work: remote',
+  ].join('\n'));
+
+  const remote8mPass = evaluatePayAndContractRules({
+    job: { workType: 'remote', title: 'Freelancer (8-Month Contract)', salary: '20-35M VND/month' },
+    description: 'TypeScript engineer.',
+    priorities: f34Priorities,
+    parseSalary: parseSalaryText,
+  });
+  assert.equal(remote8mPass.status, 'pass');
+  assert.deepEqual(
+    remote8mPass.ruleResults.find((r) => r.ruleId === 'freelance-remote'),
+    { ruleId: 'freelance-remote', matched: true, status: 'pass', failures: [], unknowns: [] },
+  );
+
+  const remote8mLowPay = evaluatePayAndContractRules({
+    job: { workType: 'remote', title: 'Freelancer (8-Month Contract)', salary: '20-30M VND/month' },
+    description: 'TypeScript engineer.',
+    priorities: f34Priorities,
+    parseSalary: parseSalaryText,
+  });
+  assert.equal(remote8mLowPay.status, 'fail');
+  assert.match(remote8mLowPay.reason, /freelance-remote/);
+
+  const hybrid8m = evaluatePayAndContractRules({
+    job: { workType: 'hybrid', title: 'Freelancer (8-Month Contract)', salary: '60M VND/month' },
+    description: 'TypeScript engineer.',
+    priorities: f34Priorities,
+    parseSalary: parseSalaryText,
+  });
+  assert.equal(hybrid8m.status, 'fail');
+  assert.match(hybrid8m.reason, /freelance-remote/);
+
+  const remote6m = evaluatePayAndContractRules({
+    job: { workType: 'remote', title: 'Freelancer (6-Month Contract)', salary: '40M VND/month' },
+    description: 'TypeScript engineer.',
+    priorities: f34Priorities,
+    parseSalary: parseSalaryText,
+  });
+  assert.equal(remote6m.status, 'pass');
+  assert.equal(remote6m.ruleResults.find((r) => r.ruleId === 'freelance-remote').matched, true);
+  assert.equal(remote6m.ruleResults.find((r) => r.ruleId === 'freelance-remote').status, 'pass');
+  assert.equal(remote6m.ruleResults.find((r) => r.ruleId === 'short-contract-remote').matched, true);
+  assert.equal(remote6m.ruleResults.find((r) => r.ruleId === 'short-contract-remote').status, 'pass');
+
+  const hybrid6m = evaluatePayAndContractRules({
+    job: { workType: 'hybrid', title: 'Freelancer (6-Month Contract)', salary: '40M VND/month' },
+    description: 'TypeScript engineer.',
+    priorities: f34Priorities,
+    parseSalary: parseSalaryText,
+  });
+  assert.equal(hybrid6m.status, 'fail');
+  assert.equal(hybrid6m.ruleResults.find((r) => r.ruleId === 'freelance-remote').status, 'fail');
+  assert.equal(hybrid6m.ruleResults.find((r) => r.ruleId === 'short-contract-remote').status, 'fail');
+
+  assert.equal(
+    evaluatePayAndContractRules({
+      job: { workType: 'remote', title: 'Freelance Developer', salary: '40M VND/month' },
+      description: 'TypeScript engineer.',
+      priorities: f34Priorities,
+      parseSalary: parseSalaryText,
+    }).status,
+    'pass',
+  );
+  const freelanceNoContractLow = evaluatePayAndContractRules({
+    job: { workType: 'remote', title: 'Freelance Developer', salary: '30M VND/month' },
+    description: 'TypeScript engineer.',
+    priorities: f34Priorities,
+    parseSalary: parseSalaryText,
+  });
+  assert.equal(freelanceNoContractLow.status, 'fail');
+  assert.match(freelanceNoContractLow.reason, /freelance-remote/);
+
+  const sixMonthRemote = evaluatePayAndContractRules({
+    job: { workType: 'remote', title: 'Backend Developer' },
+    description: '6-month contract.',
+    priorities: f34Priorities,
+    parseSalary: parseSalaryText,
+  });
+  assert.equal(sixMonthRemote.status, 'pass');
+  assert.equal(sixMonthRemote.ruleResults.find((r) => r.ruleId === 'short-contract-remote').matched, true);
+
+  // F35 full captain rule set evaluation and autopilot integration
+  const captainPrioritiesText = [
+    '# Job priorities v2',
+    '## rules',
+    '### freelance-remote',
+    '- match-employment: freelance',
+    '- require-work: remote',
+    '- min-pay: >= 35M VND/month',
+    '- range-end: top',
+    '- no-pay: pick',
+    '### short-contract-remote',
+    '- match-contract: <= 6 months',
+    '- require-work: remote',
+    '### hybrid-full-time',
+    '- match-work: hybrid',
+    '- require-employment: full-time',
+    '- min-pay: > 50M VND/month',
+    '- range-end: top',
+    '- no-pay: hold',
+  ].join('\n');
+  const captainPriorities = parsePriorities(captainPrioritiesText);
+
+  const hybridFullTime = evaluatePayAndContractRules({
+    job: { workType: 'hybrid', location: 'Ho Chi Minh City, Vietnam', title: 'Senior Fullstack Engineer', salary: '60M VND/month' },
+    description: 'Full-time role.',
+    priorities: captainPriorities,
+    parseSalary: parseSalaryText,
+  });
+  assert.equal(hybridFullTime.status, 'pass');
+  assert.equal(hybridFullTime.ruleResults.find((r) => r.ruleId === 'short-contract-remote').matched, false);
+
+  for (const desc of ['Permanent full-time.', 'Employment type: Permanent contract']) {
+    const res = evaluatePayAndContractRules({
+      job: { workType: 'hybrid', location: 'Ho Chi Minh City, Vietnam', title: 'Senior Fullstack Engineer', salary: '60M VND/month' },
+      description: desc,
+      priorities: captainPriorities,
+      parseSalary: parseSalaryText,
+    });
+    assert.equal(res.status, 'pass', desc);
+    assert.equal(res.ruleResults.find((r) => r.ruleId === 'short-contract-remote').matched, false, desc);
+  }
+
+  const hybridUnstated = evaluatePayAndContractRules({
+    job: { workType: 'hybrid', location: 'Ho Chi Minh City, Vietnam', title: 'Senior Fullstack Engineer', salary: '60M VND/month' },
+    description: 'Build web applications.',
+    priorities: captainPriorities,
+    parseSalary: parseSalaryText,
+  });
+  assert.equal(hybridUnstated.status, 'unknown');
+  assert.match(hybridUnstated.reason, /short-contract-remote/);
+
+  const hybridAmbiguousContract = evaluatePayAndContractRules({
+    job: { workType: 'hybrid', location: 'Ho Chi Minh City, Vietnam', title: 'Senior Fullstack Engineer', salary: '60M VND/month' },
+    description: 'Full-time role.\nContract length: 6 months\nDuration: 12 months',
+    priorities: captainPriorities,
+    parseSalary: parseSalaryText,
+  });
+  assert.equal(hybridAmbiguousContract.status, 'unknown');
+  assert.match(hybridAmbiguousContract.reason, /short-contract-remote/);
+
+  const hybridFixedTerm6m = evaluatePayAndContractRules({
+    job: { workType: 'hybrid', location: 'Ho Chi Minh City, Vietnam', title: 'Senior Fullstack Engineer', salary: '60M VND/month' },
+    description: 'Full-time, 6-month fixed-term contract.',
+    priorities: captainPriorities,
+    parseSalary: parseSalaryText,
+  });
+  assert.equal(hybridFixedTerm6m.status, 'fail');
+  assert.equal(hybridFixedTerm6m.ruleResults.find((r) => r.ruleId === 'short-contract-remote').status, 'fail');
+  assert.equal(hybridFixedTerm6m.ruleResults.find((r) => r.ruleId === 'hybrid-full-time').status, 'fail');
+
+  const home = setupWorld(t, { prioritiesText: captainPrioritiesText, dailyCap: 10 });
+  const baseDesc = 'Build and ship production web applications with TypeScript, Node, React, and PostgreSQL.';
+  seedJob(home, {
+    id: 'greenhouse:6101',
+    workType: 'hybrid',
+    location: 'Ho Chi Minh City, Vietnam',
+    title: 'Senior Fullstack Engineer',
+    salary: '60M VND/month',
+  }, { description: `${baseDesc} Full-time role.` });
+  seedJob(home, {
+    id: 'greenhouse:6102',
+    workType: 'hybrid',
+    location: 'Ho Chi Minh City, Vietnam',
+    title: 'Senior Fullstack Engineer',
+    salary: '60M VND/month',
+  }, { description: baseDesc });
+
+  const preview = previewAutopilot(home, { now: NOW, timeZone: TZ });
+  const shortlist = shortlistAutopilot(home, { now: NOW, timeZone: TZ });
+  assert.deepEqual(preview.wouldAttempt.map((j) => j.jobId), ['greenhouse:6101']);
+  assert.deepEqual(shortlist.selected.map((j) => j.jobId), ['greenhouse:6101']);
+  assert.deepEqual(preview.heldForReview.map((j) => j.jobId), ['greenhouse:6102']);
+  assert.deepEqual(shortlist.needsReview.map((j) => j.jobId), ['greenhouse:6102']);
+});
