@@ -135,6 +135,8 @@ A change that breaks a format raises the version and ships a migration.
 - `search.seniority`: any of `internship`, `entry`, `associate`, `mid-senior`, `director`, `executive` (LinkedIn experience levels); empty means any.
 - `search.excludedLevels`: optional list of levels (`internship`, `fresher`, `junior`, `associate`, `mid-senior`, `director`, `executive`) skipped by cv-apply when stated in the job's title or description level lines; cannot overlap `search.seniority`, and a missing key means no excluded levels.
 - `search.workRightCountries`: optional sorted list of up to 60 2-letter ISO country codes where the user can already work without visa sponsorship; a missing key means no work-right or visa-sponsorship check.
+- `search.acceptedTimezones`: optional sorted unique list of up to 60 canonical 2-letter ISO country codes or known region IDs (such as `AU` or `NORTH_AMERICA`) whose working hours the user explicitly accepted.
+  Saving `[]` or `null` omits it, and when omitted default time-zone matching is unchanged.
 - `search.postedWithin`: `day`, `week` or `month`.
 - `search.easyApplyOnly`: true sends LinkedIn's Easy Apply filter (`f_AL=true`) so the search lists only Easy Apply jobs; false (the default) lists every job.
 - `search.minSalary`: null, or a positive `amount`, a 3-letter ISO `currency` and a `period` of `year`, `month` or `hour`.

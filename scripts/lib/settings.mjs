@@ -5,7 +5,7 @@ import { CASE_REFUSED, CAUTIOUS_LIMIT_NOTE, linkedinDiscoveryGapStatus, linkedin
 import { countryCode, isRegionName, parseCountryInput } from './countries.mjs';
 import { EXCLUDABLE_LEVELS } from './firm-limits.mjs';
 import { placeMatches } from './jobs.mjs';
-import { canonicalCityKey, detectRegions, locationCountries, searchWorkTypes } from './location.mjs';
+import { canonicalCityKey, detectRegions, locationCountries, parseRegionInput, searchWorkTypes } from './location.mjs';
 import { parseSearchUrl } from './search-url.mjs';
 import { BOARD_NAME, BOARD_REGIONS, BOARD_SOURCES, SOURCES, VN_SOURCES } from './sources.mjs';
 import { UserError, browserSessions } from './store.mjs';
@@ -236,6 +236,24 @@ function parseCountriesList(raw, label, max = 10) {
     const code = direct ?? (fromLocation && fromLocation.length === 1 ? fromLocation[0] : null);
     if (!code) {
       throw new UserError(`Unrecognized country "${item}" in ${label}.`);
+    }
+    resolved.add(code);
+  }
+  return [...resolved].sort();
+}
+
+function parseAcceptedTimezones(raw, label, max = 60) {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > max) {
+    throw new UserError(`${label} must be a list of 1 to ${max} country names, ISO codes, or known region names or IDs.`);
+  }
+  const resolved = new Set();
+  for (const item of raw) {
+    if (typeof item !== 'string' || !item.trim()) {
+      throw new UserError(`Each ${label} entry must be a country name, ISO code, or known region name or ID.`);
+    }
+    const code = parseCountryInput(item) ?? parseRegionInput(item);
+    if (!code) {
+      throw new UserError(`Unrecognized country or region "${item}" in ${label}.`);
     }
     resolved.add(code);
   }
@@ -501,6 +519,10 @@ export function upsertProfile(doc, input, now = new Date().toISOString(), { loca
     || (Array.isArray(search.workRightCountries) && search.workRightCountries.length === 0)
     ? undefined
     : parseCountriesList(search.workRightCountries, 'search.workRightCountries', 60);
+  const parsedAcceptedTimezones = search.acceptedTimezones === undefined || search.acceptedTimezones === null
+    || (Array.isArray(search.acceptedTimezones) && search.acceptedTimezones.length === 0)
+    ? undefined
+    : parseAcceptedTimezones(search.acceptedTimezones, 'search.acceptedTimezones', 60);
   const levelOverlap = parsedExcludedLevels.filter((level) => parsedSeniority.includes(level));
   if (levelOverlap.length > 0) {
     throw new UserError(`search.excludedLevels cannot include ${levelOverlap.join(', ')} because ${levelOverlap.length === 1 ? 'it is' : 'they are'} also listed in search.seniority.`);
@@ -547,6 +569,7 @@ export function upsertProfile(doc, input, now = new Date().toISOString(), { loca
       ...(workTypeCities !== undefined ? { workTypeCities } : {}),
       ...(parsedExcludedLevels.length > 0 ? { excludedLevels: parsedExcludedLevels } : {}),
       ...(parsedWorkRightCountries !== undefined ? { workRightCountries: parsedWorkRightCountries } : {}),
+      ...(parsedAcceptedTimezones !== undefined ? { acceptedTimezones: parsedAcceptedTimezones } : {}),
     },
     pdf: local ? { autoGenerate: false, ownPdf: local.file } : existing && !isLocalCvId(existing.cvId) ? existing.pdf : { autoGenerate: true, ownPdf: null },
     createdAt: existing ? existing.createdAt : now,
