@@ -711,7 +711,7 @@ export function buildItviecReaderPrompt(request, guidance = {}) {
   const extraRules = [];
   if (request.mode === 'search') {
     extraRules.push('8. List cards carry no job description; the panel beside the list that shows the selected job is part of the list page and is not a job page. Put an entry in "details" only for a job page you navigated to by its own URL and then read in your tab, and never fill it from a card, that panel, or memory. Card links may end in a query such as "?lab_feature=...", so remove everything from "?" on before you navigate to or report a job address. If you opened no job page, return "details":[].');
-    extraRules.push('9. Work type labels: "At office" or "Tại văn phòng" is "onsite"; "Hybrid" or "Linh hoạt" is "hybrid"; "Remote" or "Từ xa" is "remote". The place is the city text on the card. For location, workType, and salary: copy the text shown; use "not-shown" when you looked at the card or page and it does not show the field, including a pay sign-in prompt; use JSON null only when you could not read that part. Never guess a value, and never take workType from the title.');
+    extraRules.push('9. Work type labels: "At office" or "Tại văn phòng" is "onsite"; "Hybrid" or "Linh hoạt" is "hybrid"; "Remote" or "Từ xa" is "remote". The place is the city text on the card. For location, workType, and salary: copy the text shown; use "not-shown" when you looked at the card or page and it does not show the field, including a pay sign-in prompt; use JSON null only when you could not read that part. Never guess a value, and never take workType from the title. For every opened job page in "details", always read workType from the job page\'s own statement ("At office"/"Tại văn phòng", "Hybrid"/"Linh hoạt", "Remote"/"Từ xa"), even when the card did not show one or showed another.');
     const choiceParts = [];
     if (normalizedGuidance.picks.length > 0) {
       choiceParts.push(`Open these exact picked addresses first, right after the list page, even when their card is not on the list or the order below would skip them; one unused slot, if any, follows the normal order:\n${normalizedGuidance.picks.join('\n')}`);
@@ -1913,6 +1913,7 @@ export function validateAndNormalizeReaderPayload(payload, request, { pickFallba
       items: [checked.item],
       listCards: 0,
       detailsRead: 1,
+      detailSuppliedFields: new Map([[checked.item.url, checked.suppliedFields]]),
     };
   }
 
@@ -2191,7 +2192,7 @@ export async function readItviecAttended(home, {
       title: savedJob.title ?? null,
       company: savedJob.company ?? null,
       location: savedJob.location ?? null,
-      workType: savedJob.workType ?? null,
+      workType: null,
       salary: savedJob.salary ?? null,
     });
   }
@@ -2293,8 +2294,12 @@ export async function readItviecAttended(home, {
   const describedThisRunAddresses = new Set();
   const fullListRead = evidence.fullListRead !== false;
 
+  const contradictionNotes = [];
   for (const item of validated.items) {
-    const imported = addManualJob(home, item, { now });
+    const address = itviecJobAddress(item.url);
+    const supplied = address ? validated.detailSuppliedFields?.get(address) : null;
+    const workTypeOrigin = supplied?.workType ? 'page' : 'board';
+    const imported = addManualJob(home, item, { now, workTypeOrigin });
     if (imported.outcome === 'new') counts.new += 1;
     else if (imported.outcome === 'seen-again') counts.seenAgain += 1;
     else if (imported.outcome === 'duplicate') counts.duplicate += 1;
@@ -2305,27 +2310,35 @@ export async function readItviecAttended(home, {
       if (typeof item.description === 'string' && imported.hasDescription && !describedJobIds.includes(storedId)) {
         describedJobIds.push(storedId);
       }
-      if (request.mode === 'search') {
-        const address = itviecJobAddress(item.url);
-        if (address) {
-          itemByAddress.set(address, item);
-          if (typeof item.description === 'string' && imported.hasDescription) {
-            describedThisRunAddresses.add(address);
-          }
-          const cardState = validated.cardFields.get(address);
-          const supplied = validated.detailSuppliedFields.get(address);
-          const description = preExistingDescribedJobIds.has(storedId)
-            ? 'saved before'
-            : (typeof item.description === 'string' && imported.hasDescription ? 'read now' : 'not read yet');
-          cards.push({
-            jobId: storedId,
-            address,
-            place: resolveCardFieldState(cardState, supplied, fullListRead, 'place'),
-            workType: resolveCardWorkTypeState(item, cardState, supplied, fullListRead),
-            pay: resolveCardFieldState(cardState, supplied, fullListRead, 'pay'),
-            description,
-          });
+      if (
+        supplied?.workType
+        && imported.job?.workTypeConflict === true
+        && imported.job?.workTypePageValue
+        && imported.job?.workTypeConfirmedValue
+        && imported.job.workTypePageValue !== imported.job.workTypeConfirmedValue
+      ) {
+        contradictionNotes.push({
+          address: address ?? item.url,
+          reason: `the job page states ${imported.job.workTypePageValue}, which contradicts the hand-confirmed ${imported.job.workTypeConfirmedValue}; review the page and run job work-type ${storedId} <onsite|hybrid|remote> --confirmed`,
+        });
+      }
+      if (request.mode === 'search' && address) {
+        itemByAddress.set(address, item);
+        if (typeof item.description === 'string' && imported.hasDescription) {
+          describedThisRunAddresses.add(address);
         }
+        const cardState = validated.cardFields.get(address);
+        const description = preExistingDescribedJobIds.has(storedId)
+          ? 'saved before'
+          : (typeof item.description === 'string' && imported.hasDescription ? 'read now' : 'not read yet');
+        cards.push({
+          jobId: storedId,
+          address,
+          place: resolveCardFieldState(cardState, supplied, fullListRead, 'place'),
+          workType: resolveCardWorkTypeState(item, cardState, supplied, fullListRead),
+          pay: resolveCardFieldState(cardState, supplied, fullListRead, 'pay'),
+          description,
+        });
       }
     }
   }
@@ -2336,7 +2349,7 @@ export async function readItviecAttended(home, {
   const extras = {};
   if (request.mode === 'search') {
     const excludedSet = new Set(guidance?.excludedWorkTypes ?? []);
-    const pageNotes = [];
+    const pageNotes = [...contradictionNotes];
     if (evidence.collected === true && Array.isArray(evidence.navigated)) {
       for (const opened of evidence.navigated.slice(1)) {
         const address = itviecJobAddress(opened);
@@ -2366,6 +2379,8 @@ export async function readItviecAttended(home, {
       const n = allDropped.length;
       summary += ` Left out ${n} job ${n === 1 ? 'description' : 'descriptions'} not read from an opened job page; the job cards are kept and droppedDetails says why.`;
     }
+  } else if (contradictionNotes.length > 0) {
+    extras.pageNotes = contradictionNotes;
   }
 
   const next = request.mode === 'search'

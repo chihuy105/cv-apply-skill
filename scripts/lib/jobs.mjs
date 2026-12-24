@@ -282,7 +282,7 @@ function timeOf(value) {
   return Number.isNaN(ms) ? null : ms;
 }
 
-function invalidateWorkTypeState(job) {
+export function invalidateWorkTypeState(job) {
   if (job.status === 'potential') job.status = 'new';
   job.selectedProfileId = null;
   delete job.cvDecision;
@@ -292,26 +292,108 @@ function invalidateWorkTypeState(job) {
   job.workTypeRevision = (Number.isInteger(job.workTypeRevision) && job.workTypeRevision >= 0 ? job.workTypeRevision : 0) + 1;
 }
 
+export function appendJobHistory(job, entry, { maxEntries = 50 } = {}) {
+  if (!job || !entry || typeof entry !== 'object' || Array.isArray(entry)) return;
+  if (!Array.isArray(job.history)) job.history = [];
+  job.history.push({ ...entry });
+  if (job.history.length > maxEntries) job.history = job.history.slice(-maxEntries);
+}
+
 export function reconcileJobWorkType(job, observation, { now, isApplied = false } = {}) {
   if (!job || isApplied || job.status === 'applied' || job.status === 'skipped' || job.status === 'closed') return;
   const incomingConflict = observation?.conflict === true;
   const normalized = incomingConflict ? null : normalizeWorkType(observation?.workType);
   if (!incomingConflict && normalized === null) return;
 
-  const origin = observation?.origin === 'manual' ? 'manual' : 'board';
-  const jobIsManual = job.origin === 'manual' || job.workTypeOrigin === 'manual';
+  const origin = ['page', 'board', 'manual', 'user'].includes(observation?.origin) ? observation.origin : 'board';
+  const fromPage = origin === 'page' || observation?.fromPage === true;
+  const jobOrigin = job.workTypeOrigin ?? (job.origin === 'manual' ? 'manual' : 'board');
   const prevWorkType = normalizeWorkType(job.workType);
   const prevConflict = job.workTypeConflict === true;
-  if (origin === 'manual' && !jobIsManual && (prevWorkType !== null || prevConflict)) return;
-
   const prevTime = timeOf(job.workTypeObservedAt);
   const obsTime = timeOf(now);
+
+  const recordPageObservation = () => {
+    if (!fromPage || incomingConflict || normalized === null) return;
+    const prevPageTime = timeOf(job.workTypePageObservedAt);
+    if (prevPageTime === null || obsTime === null || obsTime >= prevPageTime) {
+      job.workTypePageValue = normalized;
+      job.workTypePageObservedAt = now;
+    }
+  };
+
+  if (jobOrigin === 'user') {
+    if (!fromPage) return;
+    recordPageObservation();
+    const confirmedVal = normalizeWorkType(job.workTypeConfirmedValue) ?? prevWorkType;
+    if (incomingConflict || (normalized !== null && confirmedVal !== null && normalized !== confirmedVal)) {
+      job.workType = null;
+      job.workTypeConflict = true;
+      delete job.workTypeOverridesPage;
+      job.workTypeObservedAt = now;
+      if (prevWorkType !== null || !prevConflict) invalidateWorkTypeState(job);
+      return;
+    }
+    if (normalized !== null && normalized === confirmedVal) {
+      job.workType = normalized;
+      delete job.workTypeConflict;
+      delete job.workTypeOverridesPage;
+      job.workTypeObservedAt = now;
+      if (prevWorkType !== normalized || prevConflict) invalidateWorkTypeState(job);
+      return;
+    }
+    return;
+  }
+
+  if (jobOrigin === 'page') {
+    if (origin !== 'page') return;
+    if (prevTime !== null && obsTime !== null && obsTime < prevTime) return;
+    let sameRunConflict = false;
+    if (prevTime !== null && obsTime !== null && obsTime === prevTime) {
+      if (!prevConflict && !incomingConflict && (prevWorkType === null || normalized === prevWorkType)) {
+        if (prevWorkType === normalized) return;
+      } else {
+        sameRunConflict = true;
+      }
+    }
+    const nextConflict = incomingConflict || sameRunConflict;
+    const nextWorkType = nextConflict ? null : normalized;
+    job.workType = nextWorkType;
+    if (nextConflict) job.workTypeConflict = true;
+    else delete job.workTypeConflict;
+    job.workTypeOrigin = 'page';
+    job.workTypeObservedAt = now;
+    if (!nextConflict) recordPageObservation();
+    if (prevWorkType !== nextWorkType || prevConflict !== nextConflict) invalidateWorkTypeState(job);
+    return;
+  }
+
+  if (origin === 'page') {
+    if (jobOrigin !== 'manual' && prevTime !== null && obsTime !== null && obsTime < prevTime) return;
+    const nextConflict = incomingConflict;
+    const nextWorkType = nextConflict ? null : normalized;
+    job.workType = nextWorkType;
+    if (nextConflict) job.workTypeConflict = true;
+    else delete job.workTypeConflict;
+    job.workTypeOrigin = 'page';
+    job.workTypeObservedAt = now;
+    if (!nextConflict) recordPageObservation();
+    if (prevWorkType !== nextWorkType || prevConflict !== nextConflict) invalidateWorkTypeState(job);
+    return;
+  }
+
+  const jobIsManual = job.origin === 'manual' || job.workTypeOrigin === 'manual';
+  if (origin === 'manual' && !jobIsManual && (prevWorkType !== null || prevConflict)) return;
+
   let sameRunConflict = false;
   if (!jobIsManual && prevTime !== null && obsTime !== null) {
     if (obsTime < prevTime) return;
     if (obsTime === prevTime) {
       if (!prevConflict && !incomingConflict && (prevWorkType === null || normalized === prevWorkType)) {
-        if (prevWorkType === normalized) return;
+        if (prevWorkType === normalized) {
+          recordPageObservation();
+          return;
+        }
       } else {
         sameRunConflict = true;
       }
@@ -325,7 +407,9 @@ export function reconcileJobWorkType(job, observation, { now, isApplied = false 
   else delete job.workTypeConflict;
   job.workTypeObservedAt = now;
   if (!sameRunConflict && origin === 'manual') job.workTypeOrigin = 'manual';
+  else if (!sameRunConflict && origin === 'board' && job.origin === 'manual') job.workTypeOrigin = 'board';
   else delete job.workTypeOrigin;
+  if (fromPage && !nextConflict && nextWorkType !== null) recordPageObservation();
 
   if (prevWorkType !== nextWorkType || prevConflict !== nextConflict) invalidateWorkTypeState(job);
 }
@@ -344,17 +428,28 @@ function aggregateWorkTypes(found, blocked) {
     if (normalizedCompany && blocked.has(normalizedCompany)) continue;
     let entry = map.get(key);
     if (!entry) {
-      entry = { board: { values: new Set(), conflict: false }, manual: { values: new Set(), conflict: false } };
+      entry = {
+        page: { values: new Set(), conflict: false },
+        board: { values: new Set(), conflict: false },
+        manual: { values: new Set(), conflict: false },
+      };
       map.set(key, entry);
     }
-    const bucket = card.origin === 'manual' ? entry.manual : entry.board;
+    const bucketName = card.workTypeOrigin === 'page' ? 'page' : (card.workTypeOrigin === 'board' || card.origin !== 'manual') ? 'board' : 'manual';
+    const bucket = entry[bucketName];
     if (card.workTypeConflict === true) bucket.conflict = true;
     const wt = normalizeWorkType(card.workType);
     if (wt !== null) bucket.values.add(wt);
   }
   const resolved = new Map();
   for (const [key, entry] of map) {
-    resolved.set(key, resolveBucket(entry.board, 'board') ?? resolveBucket(entry.manual, 'manual') ?? { workType: null, conflict: false, origin: 'board' });
+    resolved.set(
+      key,
+      resolveBucket(entry.page, 'page')
+        ?? resolveBucket(entry.board, 'board')
+        ?? resolveBucket(entry.manual, 'manual')
+        ?? { workType: null, conflict: false, origin: 'board' },
+    );
   }
   return resolved;
 }
@@ -415,7 +510,7 @@ export function mergeJobs(doc, found, { now, blocklist = [], appliedIds = [] }) 
           }
           existing.normalizedTitle = existing.title ? normalizeTitle(existing.title) : null;
           existing.normalizedCompany = existing.company ? normalizeCompanyName(existing.company) : null;
-          if (existing.workType !== null && !existing.workTypeObservedAt) existing.workTypeOrigin = 'manual';
+          if (existing.workType !== null && !existing.workTypeObservedAt && !existing.workTypeOrigin) existing.workTypeOrigin = 'manual';
           delete existing.origin;
         }
         for (const field of OTHER_DESCRIPTIVE_FIELDS) {
@@ -472,7 +567,15 @@ export function mergeJobs(doc, found, { now, blocklist = [], appliedIds = [] }) 
     };
     if (obs.conflict) job.workTypeConflict = true;
     if (obs.conflict || obs.workType !== null) job.workTypeObservedAt = now;
-    if (obs.origin === 'manual' && (obs.conflict || obs.workType !== null)) job.workTypeOrigin = 'manual';
+    if (obs.origin === 'page' && !obs.conflict && obs.workType !== null) {
+      job.workTypeOrigin = 'page';
+      job.workTypePageValue = obs.workType;
+      job.workTypePageObservedAt = now;
+    } else if (obs.origin === 'board' && card.origin === 'manual' && (obs.conflict || obs.workType !== null)) {
+      job.workTypeOrigin = 'board';
+    } else if (obs.origin === 'manual' && (obs.conflict || obs.workType !== null)) {
+      job.workTypeOrigin = 'manual';
+    }
     if (card.origin === 'manual') job.origin = 'manual';
     if (typeof card.salary === 'string' && card.salary) job.salary = card.salary;
     if (card.board !== undefined) job.board = card.board;

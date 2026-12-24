@@ -6,7 +6,7 @@ import { createDuplicateIndex, duplicateKey, normalizeText } from './dedupe.mjs'
 import { readDescriptionText } from './descriptions.mjs';
 import { evaluateFirmLimits, hasSearchRules, jobRuleIssue, searchRuleIssue } from './firm-limits.mjs';
 import { hasPriorityRules } from './job-rules.mjs';
-import { jobKey, normalizeTitle } from './jobs.mjs';
+import { appendJobHistory, invalidateWorkTypeState, jobKey, normalizeTitle, normalizeWorkType } from './jobs.mjs';
 import { applicantOf, hasLocalPrefix, normalizeCompanyName } from './settings.mjs';
 import { collectAppliedKeys, detectManualSite, findCanonicalJob, hashId, identifyJobUrl, jobIdentityKeys, jobSiteOf, publicRoute, selectFormRoute } from './sources.mjs';
 import {
@@ -232,6 +232,10 @@ function summarizeJob(job, options = null) {
     selectedProfileId: job.selectedProfileId ?? null,
   };
   if (job.workTypeConflict === true) summary.workTypeConflict = true;
+  if (job.status === 'closed') {
+    if (job.closedAt !== undefined) summary.closedAt = job.closedAt ?? null;
+    if (job.closedReason !== undefined) summary.closedReason = job.closedReason ?? null;
+  }
   if (options && typeof options === 'object') {
     const freshDecision = currentCvDecision(job, options);
     if (freshDecision?.fitSummary) summary.fitSummary = freshDecision.fitSummary;
@@ -542,6 +546,158 @@ export function unselectJobs(home, jobIds) {
     writeDocument(home, 'jobs', jobsDoc);
     return {
       unselected: resolved.map((job) => summarizeJob(job)),
+    };
+  });
+}
+
+export function setJobWorkType(home, jobId, rawWorkType, { confirmed = false, overridePage = false, now = new Date().toISOString() } = {}) {
+  const cleanId = cleanOptionalId(jobId, 'jobId', 100);
+  if (!cleanId) throw new UserError('jobId is required.');
+  const workType = normalizeWorkType(rawWorkType);
+  if (!workType) throw new UserError('workType must be one of: onsite, hybrid, remote.');
+  if (confirmed !== true) {
+    throw new UserError(`Confirm the work type with the user after checking the job page, then run job work-type ${cleanId} ${workType} --confirmed.`);
+  }
+
+  return withLock(home, () => {
+    const jobsDoc = readDocument(home, 'jobs');
+    if (!jobsDoc.jobs || typeof jobsDoc.jobs !== 'object' || Array.isArray(jobsDoc.jobs)) {
+      throw new UserError('jobs.json has an invalid jobs map; fix or restore it by hand.');
+    }
+    const appsDoc = readOptionalDocument(home, 'applications');
+    const appliedSet = collectAppliedKeys(jobsDoc.jobs, Array.isArray(appsDoc?.applications) ? appsDoc.applications : []);
+    const index = createDuplicateIndex(jobsDoc.jobs, { appliedIds: [...appliedSet] });
+    const job = jobsDoc.jobs[cleanId] ?? index.alternateOf(cleanId);
+    if (!job) throw new UserError(`Job "${cleanId}" was not found in jobs.json.`);
+    if (job.status === 'applied' || appliedSet.has(job.id)) {
+      throw new UserError(`Job "${job.id}" is already marked applied and its work type cannot be changed.`);
+    }
+    if (job.status === 'closed') {
+      throw new UserError(`Job "${job.id}" is closed and its work type cannot be changed.`);
+    }
+    if (job.status === 'skipped') {
+      throw new UserError(`Job "${job.id}" is skipped and its work type cannot be changed.`);
+    }
+
+    const pageWorkType = normalizeWorkType(job.workTypePageValue) ?? (job.workTypeOrigin === 'page' ? normalizeWorkType(job.workType) : null);
+    if (pageWorkType !== null && pageWorkType !== workType && overridePage !== true) {
+      throw new UserError(`Job "${job.id}" has a job page stating work type "${pageWorkType}", which differs from "${workType}". Check the job page again; pass --override-page only if you knowingly want to override the page's stated work type.`);
+    }
+
+    const prevWorkType = normalizeWorkType(job.workType);
+    const prevConflict = job.workTypeConflict === true;
+    const wasPotential = job.status === 'potential';
+
+    job.workType = workType;
+    delete job.workTypeConflict;
+    job.workTypeOrigin = 'user';
+    job.workTypeConfirmedBy = 'user';
+    job.workTypeConfirmedAt = now;
+    job.workTypeConfirmedValue = workType;
+    job.workTypeObservedAt = now;
+
+    const overridesPage = Boolean(pageWorkType !== null && pageWorkType !== workType && overridePage === true);
+    if (overridesPage) {
+      job.workTypeOverridesPage = true;
+      if (!job.workTypePageValue) job.workTypePageValue = pageWorkType;
+    } else {
+      delete job.workTypeOverridesPage;
+    }
+
+    if (prevWorkType !== workType || prevConflict) {
+      invalidateWorkTypeState(job);
+      if (wasPotential && job.status !== 'potential') delete job.selectedBy;
+    }
+
+    appendJobHistory(job, {
+      at: now,
+      event: 'work-type-confirmed',
+      workType,
+      by: 'user',
+      ...(overridesPage ? { overridesPage: true, pageWorkType } : {}),
+    });
+
+    writeDocument(home, 'jobs', jobsDoc);
+    const unselected = wasPotential && job.status !== 'potential';
+    return {
+      id: job.id,
+      workType,
+      previousWorkType: prevWorkType,
+      workTypeOrigin: 'user',
+      workTypeConfirmedBy: 'user',
+      workTypeConfirmedAt: now,
+      pageWorkType,
+      overridesPage,
+      unselected,
+      warning: overridesPage ? `Hand-confirmed work type "${workType}" overrides the job page's stated "${pageWorkType}".` : null,
+      next: unselected
+        ? `Work type changed, so ${job.id} was removed from the shortlist. Run cv decide ${job.id} and job select ${job.id} --profile <id> if you want to shortlist it again.`
+        : `Run cv decide ${job.id}, job select ${job.id} --profile <id> (if not yet shortlisted), or apply handoff ${job.id}.`,
+    };
+  });
+}
+
+export function markJobClosed(home, jobId, { reason = null, closedReason = 'no-longer-accepting-applications', source = null, now = new Date().toISOString() } = {}) {
+  const cleanId = cleanOptionalId(jobId, 'jobId', 100);
+  if (!cleanId) return { closed: false, jobId, reason: 'invalid-id' };
+
+  return withLock(home, () => {
+    const jobsDoc = readDocument(home, 'jobs');
+    if (!jobsDoc.jobs || typeof jobsDoc.jobs !== 'object' || Array.isArray(jobsDoc.jobs)) {
+      throw new UserError('jobs.json has an invalid jobs map; fix or restore it by hand.');
+    }
+    const appsDoc = readOptionalDocument(home, 'applications');
+    const appliedSet = collectAppliedKeys(jobsDoc.jobs, Array.isArray(appsDoc?.applications) ? appsDoc.applications : []);
+    const index = createDuplicateIndex(jobsDoc.jobs, { appliedIds: [...appliedSet] });
+    const job = jobsDoc.jobs[cleanId] ?? index.alternateOf(cleanId);
+    if (!job) return { closed: false, jobId: cleanId, reason: 'not-found' };
+    if (job.status === 'applied' || appliedSet.has(job.id)) {
+      return { closed: false, jobId: job.id, alreadyApplied: true };
+    }
+
+    const wasShortlisted = job.status === 'potential' || Boolean(job.selectedProfileId);
+    job.status = 'closed';
+    job.closedAt = now;
+    job.closedReason = closedReason;
+    job.selectedProfileId = null;
+    delete job.selectedBy;
+
+    const cleanReason = typeof reason === 'string' && reason.trim()
+      ? reason.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 300)
+      : 'This job no longer accepts applications.';
+    appendJobHistory(job, {
+      at: now,
+      event: 'closed',
+      closedReason,
+      reason: cleanReason,
+      ...(source ? { source } : {}),
+    });
+
+    writeDocument(home, 'jobs', jobsDoc);
+
+    const pendingDoc = readOptionalDocument(home, 'pending');
+    if (Array.isArray(pendingDoc?.holds) && pendingDoc.holds.length > 0) {
+      const keys = new Set([job.id, cleanId, ...jobIdentityKeys(job)]);
+      const nextHolds = pendingDoc.holds.filter((hold) => {
+        if (!hold || typeof hold !== 'object') return false;
+        const holdKeys = [
+          typeof hold.jobId === 'string' ? hold.jobId : null,
+          ...(Array.isArray(hold.identityKeys) ? hold.identityKeys.filter((k) => typeof k === 'string') : []),
+        ].filter(Boolean);
+        return !holdKeys.some((k) => keys.has(k));
+      });
+      if (nextHolds.length !== pendingDoc.holds.length) {
+        pendingDoc.holds = nextHolds;
+        writeDocument(home, 'pending', pendingDoc);
+      }
+    }
+
+    return {
+      closed: true,
+      jobId: job.id,
+      closedAt: now,
+      closedReason,
+      wasShortlisted,
     };
   });
 }

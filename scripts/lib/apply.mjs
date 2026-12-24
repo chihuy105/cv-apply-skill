@@ -24,7 +24,7 @@ import { UNATTENDED_MATCH_PERCENT, cvDecisionGate, resolveCvDecision, unattended
 export { UNATTENDED_MATCH_PERCENT };
 import { createDuplicateIndex, normalizeText } from './dedupe.mjs';
 import { readDescriptionText } from './descriptions.mjs';
-import { evaluateFirmLimits, evaluateWorkTypeLimit, normalizeFirmLimits } from './firm-limits.mjs';
+import { evaluateFirmLimits, evaluateWorkTypeLimit, normalizeFirmLimits, workTypeConflictMessage, workTypeOverrideWarning } from './firm-limits.mjs';
 import { parseItviecCanonicalJobUrl, validateItviecSameJobUrl } from './form-page.mjs';
 import { formTarget, LEGACY_EU_GREENHOUSE } from './forms.mjs';
 import { LINKEDIN_MAX_PDF_BYTES } from './linkedin-apply.mjs';
@@ -919,8 +919,8 @@ function buildFields({ home, job, route, applicant, pdf, itviecContext = null })
 
 const WORK_TYPE_WORDS = { onsite: 'on-site', hybrid: 'hybrid', remote: 'remote' };
 
-function workTypeConflictReason(jobId, next = 'before applying') {
-  return `Conflicting work type evidence was seen for ${jobId} (workTypeConflict); review and resolve the job's work type ${next}.`;
+function workTypeConflictReason(job, next = 'before applying') {
+  return workTypeConflictMessage(job, next);
 }
 
 function workTypeRevisionOf(job) {
@@ -928,45 +928,47 @@ function workTypeRevisionOf(job) {
 }
 
 export function evaluateWorkType(job, profile, { allowUnknown = false, allowFirmLimits = false, description = null } = {}) {
-  if (job?.workTypeConflict === true) return { reason: workTypeConflictReason(job.id), warning: null };
+  const overrideWarn = workTypeOverrideWarning(job);
+  const joinWarn = (msg) => [overrideWarn, msg].filter(Boolean).join(' ') || null;
+  if (job?.workTypeConflict === true) return { reason: workTypeConflictReason(job), warning: null };
   const limits = normalizeFirmLimits(profile);
-  if (!limits.workType) return { reason: null, warning: null };
+  if (!limits.workType) return { reason: null, warning: overrideWarn };
   const wanted = Array.isArray(profile?.search?.workTypes) ? profile.search.workTypes : [];
-  if (wanted.length === 0) return { reason: null, warning: null };
+  if (wanted.length === 0) return { reason: null, warning: overrideWarn };
   const check = evaluateWorkTypeLimit(job, profile, limits, { description });
-  if (check.status === 'pass' || check.status === 'not-set') return { reason: null, warning: null };
+  if (check.status === 'pass' || check.status === 'not-set') return { reason: null, warning: overrideWarn };
   const list = wanted.map((type) => WORK_TYPE_WORDS[type] ?? type).join(' or ');
   if (check.status === 'unknown') {
     if (check.observed !== null && check.observed !== undefined) {
-      return { reason: null, warning: check.reason };
+      return { reason: null, warning: joinWarn(check.reason) };
     }
     if (allowFirmLimits) {
       return {
         reason: null,
-        warning: `Continuing past firm work type limit: this job's work type is unknown; check the job page before applying.`,
+        warning: joinWarn('Continuing past firm work type limit: this job\'s work type is unknown; check the job page before applying.'),
       };
     }
     if (allowUnknown && !limits.workTypeExplicit) {
       return {
         reason: null,
-        warning: `The search profile wants ${list} jobs, and this job's work type is not saved; check the job page before applying.`,
+        warning: joinWarn(`The search profile wants ${list} jobs, and this job's work type is not saved; check the job page before applying.`),
       };
     }
-    return { reason: check.reason, warning: null };
+    return { reason: check.reason, warning: overrideWarn };
   }
   if (allowFirmLimits) {
     if (!wanted.includes(job.workType)) {
       return {
         reason: null,
-        warning: `Continuing past firm work type limit: the search profile wants ${list} jobs, but this job is ${WORK_TYPE_WORDS[job.workType] ?? job.workType}.`,
+        warning: joinWarn(`Continuing past firm work type limit: the search profile wants ${list} jobs, but this job is ${WORK_TYPE_WORDS[job.workType] ?? job.workType}.`),
       };
     }
     return {
       reason: null,
-      warning: `Continuing past firm work type limit: ${check.reason}`,
+      warning: joinWarn(`Continuing past firm work type limit: ${check.reason}`),
     };
   }
-  return { reason: check.reason, warning: null };
+  return { reason: check.reason, warning: overrideWarn };
 }
 
 export function workTypeMismatch(job, profile, { allowUnknown = false } = {}) {
@@ -975,7 +977,7 @@ export function workTypeMismatch(job, profile, { allowUnknown = false } = {}) {
 
 export function assertPlanWorkTypeCurrent(plan, job) {
   if (job?.workTypeConflict === true) {
-    throw sendStopError('materials-changed', workTypeConflictReason(job.id, `and run apply prepare ${job.id} again`));
+    throw sendStopError('materials-changed', workTypeConflictReason(job, `and run apply prepare ${job.id} again`));
   }
   const hasWorkType = plan && typeof plan === 'object' && Object.hasOwn(plan, 'workType');
   const hasRevision = plan && typeof plan === 'object' && Number.isInteger(plan.workTypeRevision) && plan.workTypeRevision >= 0;
@@ -1053,6 +1055,9 @@ export function evaluateSharedGates({
       if (item.reason) firmLimitWarnings.push(`Continuing past firm ${item.dimension} limit: ${item.reason}`);
     }
     if (workType.warning) firmLimitWarnings.push(workType.warning);
+  }
+  if (workType.warning && !firmLimitWarnings.includes(workType.warning)) {
+    firmLimitWarnings.push(workType.warning);
   }
   const reviewWarningChecks = new Set(['level', 'workRights', 'presence', 'jobRules'].flatMap((name) => {
     const check = firmLimits.checks?.[name];
@@ -1394,6 +1399,8 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
     onScreenOnly: formBundle.onScreenOnly,
     limits,
     firmLimits: shared.firmLimits,
+    workTypeWarning: shared.workTypeWarning,
+    firmLimitWarnings: shared.firmLimitWarnings,
     cvDecision: shared.cvDecision,
     cvDecisionRecomputed: shared.cvDecisionRecomputed,
     jobCopyIssue: shared.jobCopyIssue,

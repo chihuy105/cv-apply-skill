@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { bindApplicationsAccount, switchApplicationsAccount, syncApplication } from '../scripts/lib/applications.mjs';
-import { FILL_TRACE_FILE, REVIEW_CONTENT_FILE, SEND_APPROVAL_FILE, abortApply, beginSubmit, issueToken, listPending, prepareApply, readSendApproval, releaseHold, submissionDir } from '../scripts/lib/apply.mjs';
+import { FILL_TRACE_FILE, REVIEW_CONTENT_FILE, SEND_APPROVAL_FILE, abortApply, beginSubmit, issueToken, listPending, prepareApply, readSendApproval, readyApply, releaseHold, submissionDir } from '../scripts/lib/apply.mjs';
 import { closeApplyWindow, closeFormWindow, fillApply, questionsApply, readReviewContent, resultApply, reviewApply, sendApply } from '../scripts/lib/apply-run.mjs';
 import { BrowserError } from '../scripts/lib/discover.mjs';
 import { buildCvDecisionRecord } from '../scripts/lib/cv-match.mjs';
@@ -5181,13 +5181,57 @@ test('LinkedIn job label alerts stop only that job without pausing LinkedIn, whi
       assert.equal(readApplyLock(home, NOW), null);
       if (expectedKind === 'closed') {
         assert.match(res.next, /go on with the next shortlisted job/);
-      }
+        const closedJob = readDocument(home, 'jobs').jobs[jobId];
+        assert.equal(closedJob.status, 'closed');
+        assert.equal(closedJob.closedReason, 'no-longer-accepting-applications');
+        assert.equal(closedJob.selectedProfileId, null);
+        assert.ok(Array.isArray(closedJob.history) && closedJob.history.some((h) => h.event === 'closed' && /no longer accepts applications/i.test(h.reason)));
+        assert.equal(readyApply(home, { now: NOW, timeZone: TZ }).jobs.some((j) => j.id === jobId), false);
+        const closedPlan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+        assert.equal(closedPlan.ready, false);
 
-      const plan2 = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
-      assert.equal(plan2.ready, true, JSON.stringify(plan2.gates));
-      const hOk = createFakeLinkedInHarness();
-      const resOk = fillApply(home, jobId, { linkedinBrowserFactory: hOk.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
-      assert.equal(resOk.outcome, 'review');
+        const job2Id = 'linkedin:4000000002';
+        updateDocument(home, 'jobs', (doc) => {
+          const entry = {
+            id: job2Id,
+            source: 'linkedin',
+            sourceId: '4000000002',
+            url: 'https://www.linkedin.com/jobs/view/4000000002/',
+            title: 'Staff Engineer',
+            company: 'Other Labs',
+            location: 'Testland',
+            easyApply: true,
+            status: 'potential',
+            selectedProfileId: 'backend',
+            workType: 'remote',
+            descriptionSha256: null,
+            alternates: [],
+          };
+          entry.cvDecision = makeFreshDecision(home, entry, { cvId: 'cv-backend-1', profileId: 'backend', overlapPercent: 85 });
+          doc.jobs[job2Id] = entry;
+        });
+        const form1 = loadForm(home, jobId);
+        saveForm(home, job2Id, { ...form1, jobId: job2Id });
+        for (const [fieldKey, value] of [
+          ['li-32963561428', 'Yes'],
+          ['li-32963561420', '6'],
+          ['li-32963561412', '1'],
+        ]) {
+          const qid = form1.fields.find((f) => f.fieldKey === fieldKey).questionId;
+          answerQuestion(home, { jobId: job2Id, questionId: qid, value, scope: 'never' }, { now: NOW });
+        }
+        const plan2 = prepareApply(home, job2Id, { now: NOW, timeZone: TZ });
+        assert.equal(plan2.ready, true, JSON.stringify(plan2.gates));
+        const hOk = createFakeLinkedInHarness();
+        const resOk = fillApply(home, job2Id, { linkedinBrowserFactory: hOk.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+        assert.equal(resOk.outcome, 'review');
+      } else {
+        const plan2 = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+        assert.equal(plan2.ready, true, JSON.stringify(plan2.gates));
+        const hOk = createFakeLinkedInHarness();
+        const resOk = fillApply(home, jobId, { linkedinBrowserFactory: hOk.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+        assert.equal(resOk.outcome, 'review');
+      }
     }
   }
 

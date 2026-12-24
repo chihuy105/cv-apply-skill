@@ -339,7 +339,7 @@ function collectJobPostings(node, out) {
 }
 
 function extractItviecWorkType(cleanedHtml, fallbackWorkType = null) {
-  const withoutBody = stripMatchingElements(cleanedHtml, ITVIEC_DETAIL_CONTAINERS);
+  const withoutBody = stripMatchingElements(cleanedHtml, ITVIEC_DETAIL_CONTAINERS).replace(/<svg\b[\s\S]*?<\/svg>/gi, '');
   const found = new Set();
   for (const match of withoutBody.matchAll(/<(div|span|li|p)\b[^>]*>([^<]{1,40})<\/\1>/gi)) {
     const wt = workTypeOf(toText(match[2]));
@@ -788,7 +788,7 @@ export async function readItviecDetails({
       }
       const parsed = parseItviecJobPage(html, { finalUrl, expectedSourceId: job.sourceId });
       const page = parsed.ok
-        ? { job, url: safeUrl, text: parsed.description, detail: parsed.workType ? { workType: parsed.workType } : null, failure: null }
+        ? { job, url: safeUrl, text: parsed.description, detail: parsed.workType ? { workType: parsed.workType, workTypeOrigin: 'page' } : null, failure: null }
         : { job, url: safeUrl, text: null, detail: null, failure: parsed.reason };
       try {
         await onPage(page);
@@ -809,7 +809,7 @@ export async function readItviecDetails({
       }
       unreadable = 0;
       result.texts.set(job.id, parsed.description);
-      if (parsed.workType) result.details.set(job.id, { workType: parsed.workType });
+      if (parsed.workType) result.details.set(job.id, { workType: parsed.workType, workTypeOrigin: 'page' });
       result.saved += 1;
     }
   } catch (err) {

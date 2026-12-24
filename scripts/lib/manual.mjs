@@ -29,7 +29,7 @@ function pastedDescription(value) {
   return text;
 }
 
-export function parseManualJob(input) {
+export function parseManualJob(input, { workTypeOrigin = 'manual' } = {}) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new UserError('The job must be a JSON object.');
   const title = cleanLine(input.title, 'title', 300, true);
   const company = cleanLine(input.company, 'company', 200, true);
@@ -46,6 +46,7 @@ export function parseManualJob(input) {
     url: null,
   };
   const card = { id: identity.sourceId, source: identity.source, url: identity.url, title, company, location, workType, postedAt: null, easyApply: null, origin: 'manual' };
+  if (workTypeOrigin === 'board' || workTypeOrigin === 'page') card.workTypeOrigin = workTypeOrigin;
   if (salary !== null) card.salary = salary;
   if (identity.board !== undefined) card.board = identity.board;
   if (identity.source === 'manual' && identity.url) {
@@ -58,8 +59,8 @@ export function parseManualJob(input) {
   return { card, description };
 }
 
-export function addManualJob(home, input, { now = new Date().toISOString(), fetched = null } = {}) {
-  const { card, description } = parseManualJob(input);
+export function addManualJob(home, input, { now = new Date().toISOString(), fetched = null, workTypeOrigin = 'manual' } = {}) {
+  const { card, description } = parseManualJob(input, { workTypeOrigin });
   const config = readDocument(home, 'config');
   const appsDoc = readDocument(home, 'applications');
   return updateDocument(home, 'jobs', (doc) => {
