@@ -1349,6 +1349,9 @@ test('I. acceptedTimezones validation, CLI round trip, presence matching, and un
   const applicantLocation = 'Ho Chi Minh City, Vietnam';
 
   assert.deepEqual(findPresenceRequirements('Must overlap 4 hours with AEST.')[0].countries, []);
+  assert.equal(findPresenceRequirements('Must work AEST hours. Must work EST hours.').length, 1);
+  assert.deepEqual(findPresenceRequirements('Must overlap 4 hours with EST and Australia.')[0].countries, []);
+  assert.equal(evaluatePresence({ job: { location: 'Remote', workType: 'remote' }, description: 'Must overlap 4 hours with Australia, Vietnam and EST.', ownCountries, applicantLocation }).status, 'pass');
   assert.equal(evaluatePresence({ job: { location: 'Remote', workType: 'remote' }, description: 'Must overlap 4 hours with AEST.', ownCountries, applicantLocation }).status, 'unknown');
   assert.equal(evaluatePresence({ job: { location: 'Remote', workType: 'remote' }, description: 'Must overlap 4 hours with EST.', ownCountries: [], applicantLocation: null, acceptedTimezones: ['AU'] }).status, 'pass');
   assert.equal(evaluatePresence({ job: { location: 'Remote', workType: 'remote' }, description: 'Must overlap 4 hours with Vietnam or US hours.', ownCountries, applicantLocation }).status, 'pass');
@@ -1358,6 +1361,8 @@ test('I. acceptedTimezones validation, CLI round trip, presence matching, and un
     'Must overlap 4 hours with AEST.',
     'Must overlap 4 hours with AEDT.',
     'Must overlap 4 hours with AEST/AEDT.',
+    'Must overlap 4 hours with AEST and Australia.',
+    'Must overlap 4 hours with Australia and AEST.',
     'Must work Australian business hours.',
     'Must overlap 4 hours with Sydney.',
     'Must overlap 4 hours with Melbourne.',
@@ -1386,6 +1391,10 @@ test('I. acceptedTimezones validation, CLI round trip, presence matching, and un
     ['Must overlap 4 hours with APAC hours.', ['US'], 'pass'],
     ['Must overlap 4 hours with Australia and US hours.', ['AU'], 'unknown'],
     ['Must overlap 4 hours with Australia and US hours.', ['AU', 'US'], 'pass'],
+    ['Must overlap 4 hours with AEST and US.', ['AU'], 'unknown'],
+    ['Must overlap 4 hours with AEST and US.', ['AU', 'US'], 'pass'],
+    ['Must overlap 4 hours with US and AEST.', ['AU'], 'unknown'],
+    ['Must overlap 4 hours with US and AEST.', ['AU', 'US'], 'pass'],
   ]) {
     assert.equal(
       evaluatePresence({ job: { location: 'Remote', workType: 'remote' }, description: desc, ownCountries, applicantLocation, acceptedTimezones: accepted }).status,
@@ -1399,6 +1408,7 @@ test('I. acceptedTimezones validation, CLI round trip, presence matching, and un
     'Must overlap 4 hours with EST and AEST.',
     'Must overlap 4 hours with Australia and EST.',
     'Must overlap 4 hours with EST and Australia.',
+    'Must overlap 4 hours with Australia, Vietnam and EST.',
     'Must overlap 4 hours with Australia and UTC+2.',
     'Must overlap 4 hours with UTC+2 and Australia.',
     'Must work AEST and EST hours.',
@@ -1406,6 +1416,7 @@ test('I. acceptedTimezones validation, CLI round trip, presence matching, and un
     'Must align with AEST and EST time.',
     'Must align with EST and AEST time.',
     'Must overlap 4 hours with UTC+10.',
+    'Must work AEST hours. Must work EST hours.',
     'Must overlap 4 hours with AEST. Must also overlap 2 hours with EST.',
     'Must overlap 4 hours with Australia. Must overlap 4 hours with Australia and EST.',
   ]) {

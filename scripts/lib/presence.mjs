@@ -116,7 +116,6 @@ const TZ_REQ_SIGNAL_RE = /\b(?:must|required|requires?|needs?\s+to|have\s+to|sho
 const TZ_OPEN_PHRASE_RE = /\b(?:any\s+time\s*zones?|across\s+(?:all\s+)?time\s*zones?|all\s+time\s*zones?|regardless\s+of\s+time\s*zones?|flexible\s+(?:working\s+)?hours)\b/;
 const TZ_ABBREV_RE = /^(?:EST|EDT|ET|CST|CDT|CT|MST|MDT|MT|PST|PDT|PT|CET|CEST|EET|EEST|WET|WEST|BST|GMT|UTC|IST|JST|KST|SGT|ICT|HKT|AEST|AEDT|ACST|AWST|NZST|NZDT|EAT|WAT|CAT|SAST|BRT|ART)$/i;
 const AU_TZ_ABBREV_RE = /^(?:AEST|AEDT)$/i;
-const TZ_OFFSET_TOKEN_RE = /^(?:UTC|GMT)[+\-\u2212]\d{1,2}(?::\d{2})?$/i;
 const TZ_NAMED_ZONE_RE = /^(?:eastern|pacific|central|mountain|atlantic)$/i;
 
 const LOCATION_LINE_RE = /^\s*(?:locations?|residen(?:ce|cy)|based(?:\s+in)?|located(?:\s+in)?|country|region)\s*:\s*(.+)$/i;
@@ -286,30 +285,12 @@ function extractLocationLines(text) {
   return out;
 }
 
-function isZoneAbbrevOrNamed(tok) {
-  return !tok.isPunct && (TZ_ABBREV_RE.test(tok.text) || TZ_NAMED_ZONE_RE.test(tok.text) || TZ_OFFSET_TOKEN_RE.test(tok.text));
-}
-
-function isOffsetNumberPair(tokens, pos) {
-  return pos >= 0
-    && pos + 1 < tokens.length
-    && !tokens[pos].isPunct
-    && !tokens[pos + 1].isPunct
-    && /^(?:UTC|GMT)$/i.test(tokens[pos].text)
-    && /^\d{1,2}(?::\d{2})?$/.test(tokens[pos + 1].text);
-}
-
-function hasZoneItemEndingAt(tokens, endIdxExclusive) {
-  if (hasPlaceEndingAt(tokens, endIdxExclusive)) return true;
-  if (endIdxExclusive > 0 && isZoneAbbrevOrNamed(tokens[endIdxExclusive - 1])) return true;
-  return endIdxExclusive >= 2 && isOffsetNumberPair(tokens, endIdxExclusive - 2);
-}
-
 function extractZoneFromTokensBackward(tokens, endIdxExclusive) {
   const countries = new Set();
   const tzCountries = new Set();
   const regions = new Set();
   const places = [];
+  let hasExternalZone = false;
   let hasUnresolvedZone = false;
   let i = endIdxExclusive;
 
@@ -336,34 +317,17 @@ function extractZoneFromTokensBackward(tokens, endIdxExclusive) {
       }
     }
     if (matched) continue;
-    if (AU_TZ_ABBREV_RE.test(prev.text)) {
-      tzCountries.add('AU');
+    if (TZ_ABBREV_RE.test(prev.text) || TZ_NAMED_ZONE_RE.test(prev.text)) {
+      hasExternalZone = true;
+      if (AU_TZ_ABBREV_RE.test(prev.text)) tzCountries.add('AU');
+      else hasUnresolvedZone = true;
       i -= 1;
       continue;
     }
-    if (i >= 2 && isOffsetNumberPair(tokens, i - 2)) {
-      hasUnresolvedZone = true;
-      i -= 2;
-      continue;
-    }
-    if (isZoneAbbrevOrNamed(prev)) {
-      hasUnresolvedZone = true;
-      i -= 1;
-      continue;
-    }
-    if (CONNECTOR_FILLERS.has(prev.lower)) {
-      let k = i - 1;
-      while (
-        k > 0
-        && (
-          (tokens[k - 1].isPunct && CONNECTOR_PUNCT.has(tokens[k - 1].text))
-          || (!tokens[k - 1].isPunct && CONNECTOR_FILLERS.has(tokens[k - 1].lower))
-        )
-      ) {
-        k -= 1;
-      }
-      if (k > 0 && hasZoneItemEndingAt(tokens, k)) {
-        i = k;
+    if (CONNECTOR_FILLERS.has(prev.lower) && i - 1 > 0) {
+      const beforeFiller = tokens[i - 2];
+      if (!beforeFiller.isPunct && (TZ_ABBREV_RE.test(beforeFiller.text) || TZ_NAMED_ZONE_RE.test(beforeFiller.text) || resolveTokenGroup([beforeFiller], { isVietnamese: false }))) {
+        i -= 1;
         continue;
       }
     }
@@ -371,30 +335,13 @@ function extractZoneFromTokensBackward(tokens, endIdxExclusive) {
   }
 
   return {
-    found: countries.size > 0 || tzCountries.size > 0 || regions.size > 0 || hasUnresolvedZone,
+    found: countries.size > 0 || regions.size > 0 || hasExternalZone,
     countries: [...countries].sort(),
     tzCountries: [...tzCountries].sort(),
     regions: [...regions].sort(),
     places,
     hasUnresolvedZone,
   };
-}
-
-function readZoneTokenForward(tokens, pos) {
-  if (pos >= tokens.length || tokens[pos].isPunct) return null;
-  for (let size = Math.min(4, tokens.length - pos); size >= 1; size -= 1) {
-    const slice = tokens.slice(pos, pos + size);
-    if (slice.some((t) => t.isPunct)) continue;
-    const res = resolveTokenGroup(slice, { isVietnamese: false });
-    if (res) {
-      return { type: 'place', size, res, phrase: slice.map((t) => t.text).join(' ') };
-    }
-  }
-  const tok = tokens[pos];
-  if (AU_TZ_ABBREV_RE.test(tok.text)) return { type: 'au_tz', size: 1 };
-  if (isOffsetNumberPair(tokens, pos)) return { type: 'unresolved', size: 2 };
-  if (isZoneAbbrevOrNamed(tok)) return { type: 'unresolved', size: 1 };
-  return null;
 }
 
 function extractZoneAfterConnector(tokens, startIdx, sentence) {
@@ -405,62 +352,27 @@ function extractZoneAfterConnector(tokens, startIdx, sentence) {
   while (idx < tokens.length && !tokens[idx].isPunct && CONNECTOR_FILLERS.has(tokens[idx].lower)) {
     idx += 1;
   }
-  if (
-    idx + 1 < tokens.length
-    && !tokens[idx].isPunct
-    && !tokens[idx + 1].isPunct
-    && (tokens[idx].lower === 'one' || tokens[idx].lower === 'any')
-    && tokens[idx + 1].lower === 'of'
-  ) {
-    idx += 2;
-    while (idx < tokens.length && !tokens[idx].isPunct && CONNECTOR_FILLERS.has(tokens[idx].lower)) {
-      idx += 1;
-    }
-  }
   if (idx >= tokens.length || tokens[idx].isPunct) return null;
-
   const fwd = readPresencePlaces(tokens, idx, sentence, { dropOfficeAndMode: false });
-  if (fwd.special === 'self') return null;
-  if ((fwd.countries.length > 0 || fwd.regions.length > 0) && fwd.consumedTo === idx) {
-    return {
-      countries: fwd.countries,
-      tzCountries: [],
-      regions: fwd.regions,
-      places: fwd.places,
-      hasUnresolvedZone: false,
-    };
+  const tzCountries = new Set();
+  let hasUnresolvedZone = false;
+
+  for (const phrase of fwd.unreadPlaces) {
+    if (AU_TZ_ABBREV_RE.test(phrase)) tzCountries.add('AU');
+    else if (TZ_ABBREV_RE.test(phrase) || TZ_NAMED_ZONE_RE.test(phrase)) hasUnresolvedZone = true;
   }
 
-  const countries = new Set();
-  const tzCountries = new Set();
-  const regions = new Set();
-  const places = [];
-  let hasUnresolvedZone = false;
-  let found = false;
-  let i = idx;
-
-  while (i < tokens.length) {
-    const item = readZoneTokenForward(tokens, i);
-    if (item) {
-      found = true;
-      if (item.type === 'place') {
-        for (const c of item.res.countries) countries.add(c);
-        for (const r of item.res.regions) regions.add(r);
-        places.push({ text: item.phrase, level: classifyPlace(item.phrase, item.res) });
-      } else if (item.type === 'au_tz') {
-        tzCountries.add('AU');
-      } else {
-        hasUnresolvedZone = true;
-      }
-      i += item.size;
+  let pos = idx + fwd.consumedTo;
+  while (pos < tokens.length) {
+    const tok = tokens[pos];
+    if (!tok.isPunct && (TZ_ABBREV_RE.test(tok.text) || TZ_NAMED_ZONE_RE.test(tok.text))) {
+      if (AU_TZ_ABBREV_RE.test(tok.text)) tzCountries.add('AU');
+      else hasUnresolvedZone = true;
+      pos += 1;
       continue;
     }
-    const tok = tokens[i];
-    if (
-      (tok.isPunct && CONNECTOR_PUNCT.has(tok.text))
-      || (!tok.isPunct && CONNECTOR_FILLERS.has(tok.lower))
-    ) {
-      let next = i + 1;
+    if ((tok.isPunct && CONNECTOR_PUNCT.has(tok.text)) || (!tok.isPunct && CONNECTOR_FILLERS.has(tok.lower))) {
+      let next = pos + 1;
       while (
         next < tokens.length
         && (
@@ -470,22 +382,34 @@ function extractZoneAfterConnector(tokens, startIdx, sentence) {
       ) {
         next += 1;
       }
-      if (next < tokens.length && readZoneTokenForward(tokens, next)) {
-        i = next;
+      if (next < tokens.length && !tokens[next].isPunct && (TZ_ABBREV_RE.test(tokens[next].text) || TZ_NAMED_ZONE_RE.test(tokens[next].text))) {
+        pos = next;
         continue;
       }
     }
     break;
   }
 
-  if (!found) return null;
-  return {
-    countries: [...countries].sort(),
-    tzCountries: [...tzCountries].sort(),
-    regions: [...regions].sort(),
-    places,
-    hasUnresolvedZone,
-  };
+  if (fwd.countries.length > 0 || fwd.regions.length > 0) {
+    return {
+      countries: fwd.countries,
+      tzCountries: [...tzCountries].sort(),
+      regions: fwd.regions,
+      places: fwd.places,
+      hasUnresolvedZone,
+    };
+  }
+  const tok = tokens[idx];
+  if (TZ_ABBREV_RE.test(tok.text) || TZ_NAMED_ZONE_RE.test(tok.text)) {
+    return {
+      countries: [],
+      tzCountries: [...tzCountries].sort(),
+      regions: [],
+      places: [],
+      hasUnresolvedZone,
+    };
+  }
+  return null;
 }
 
 function hasPlaceEndingAt(tokens, endIdxExclusive) {
@@ -865,7 +789,7 @@ function parsePresenceSentence(sentence) {
   return results;
 }
 
-function dedupeStatements(statements) {
+function dedupeStatements(statements, { includeTimezoneMeta = false } = {}) {
   const seen = new Set();
   const out = [];
   for (const stmt of statements) {
@@ -873,10 +797,9 @@ function dedupeStatements(statements) {
       stmt.kind,
       stmt.unnamed,
       stmt.countries,
-      stmt.tzCountries ?? [],
       stmt.regions,
       stmt.places.map((p) => `${p.level}:${p.text}`),
-      Boolean(stmt.hasUnresolvedZone),
+      ...(includeTimezoneMeta ? [stmt.tzCountries ?? [], Boolean(stmt.hasUnresolvedZone)] : []),
     ]);
     if (seen.has(key)) continue;
     seen.add(key);
@@ -1078,14 +1001,14 @@ function extractTitlePresenceStatements(title) {
   return dedupeStatements(out);
 }
 
-function findPresenceStatements(text) {
+function findPresenceStatements(text, options = {}) {
   if (typeof text !== 'string' || !text.trim()) return [];
   const out = [...extractLocationLines(text)];
   for (const sentence of splitSentences(text)) {
     if (LOCATION_LINE_RE.test(sentence)) continue;
     out.push(...parsePresenceSentence(sentence));
   }
-  return dedupeStatements(out);
+  return dedupeStatements(out, options);
 }
 
 export function findPresenceRequirements(text) {
@@ -1145,9 +1068,9 @@ export function evaluatePresence({
   const jobLocCountries = resolvePlaceCountries(typeof job?.location === 'string' ? job.location : '');
 
   const statements = dedupeStatements([
-    ...findPresenceStatements(description),
+    ...findPresenceStatements(description, { includeTimezoneMeta: hasAcceptedTimezones }),
     ...extractTitlePresenceStatements(job?.title),
-  ]);
+  ], { includeTimezoneMeta: hasAcceptedTimezones });
   const unmet = [];
 
   for (const stmt of statements) {
