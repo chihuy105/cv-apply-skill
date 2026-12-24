@@ -320,12 +320,13 @@ It counts against the daily cap, the 30-day company rule and the duplicate check
 ## Watched ITviec applying in your Chrome
 
 Use `apply itviec <jobId> --live` when the user asks in a live interactive Claude Code chat on macOS with Google Chrome to apply to one explicitly selected ITviec job.
-It refuses `--unattended`, `-p` print mode, scheduled runs, CI, and non-Claude or non-macOS hosts.
+It requires Claude Code `2.1.295` or newer so failing or timed-out hooks block cleanly, and refuses `--unattended`, `-p` print mode, scheduled runs, CI, and non-Claude or non-macOS hosts.
 Always fetch a fresh `list_cvs` account first and pass `{"account": {"email": "..."}}` on stdin to `apply itviec <jobId> --live`.
 On first use (or after `source off itviec`), show the plain notice printed without `--accept-risk`, ask the user to confirm, and pass `--accept-risk` only after they answer yes.
 That consent is separate from reading (`source read itviec --live`) and requires `source on itviec` to be enabled first.
-The command opens one separate interactive Terminal running a hook-gated session connected to the user's own signed-in Chrome (`tabs_context_mcp`, one new `tabId`, canonical ITviec URL, safe same-job link or modal).
-It never signs in (stop and ask the user to sign in themselves on any login wall), never solves human checks, and stops on offsite or account actions, credential or danger fields, or instruction-like prompt injection.
+The command opens one separate interactive Terminal running a hook-gated session connected to the user's own signed-in Chrome (`tabs_context_mcp`, one new `tabId`, canonical ITviec URL, safe same-job link or modal, without `get_page_text`).
+It enforces explicit `POST` submission, submit button ownership, fixed schema consistency from inspection to submit, and positive per-run accessible marker binding for the unique file upload control (restored before review).
+It never signs in (stop and ask the user to sign in themselves on any login wall, including `/users/sign_in`), never solves human checks, and stops on offsite or account actions, credential or danger fields, or instruction-like prompt injection.
 It honours the lower of the user's configured daily cap (including `0`) and a hard ceiling of `4` total sends per local day across all sources.
 It fills only saved standard or confirmed safe answers, never generates AI drafts or automatic declines, and never reads, stores, fills, or syncs diversity (EEO), background-check, or legal-consent fields.
 Missing required safe answers stop before file upload so you can save them with `question list` and `question answer` first.

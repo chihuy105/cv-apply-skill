@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
   chmodSync,
@@ -42,9 +42,12 @@ import { assertNoOpenBrowserApply, parseLiveAccount, readAppsSync } from './brow
 import { readDescriptionText } from './descriptions.mjs';
 import { checkedPdfBytes } from './form-browser.mjs';
 import {
+  ITVIEC_CONFIRMED_TEXT,
+  ITVIEC_DISALLOWED_CONFIRM_TEXT,
   compareField,
   controlsFor,
   itviecFormPage,
+  itviecSameJobUrlCheck,
   parseItviecCanonicalJobUrl,
   readField,
   submitOutcome,
@@ -88,6 +91,7 @@ import {
   updateDocument,
   withLock,
 } from './store.mjs';
+import { MIN_CLAUDE_VERSION, claudeSupported } from './schedule.mjs';
 import { looksLikeCheck } from './vn-boards.mjs';
 
 export const ITVIEC_APPLY_TIMEOUT_MS = 10 * 60 * 1000;
@@ -105,7 +109,6 @@ export const ITVIEC_APPLY_ALLOWED_TOOLS = Object.freeze([
   'mcp__claude-in-chrome__tabs_create_mcp',
   'mcp__claude-in-chrome__navigate',
   'mcp__claude-in-chrome__read_page',
-  'mcp__claude-in-chrome__get_page_text',
   'mcp__claude-in-chrome__javascript_tool',
   'mcp__claude-in-chrome__file_upload',
   'mcp__claude-in-chrome__tabs_close_mcp',
@@ -139,7 +142,7 @@ const PROMPT_INJECTION_PATTERNS = [
   /\bvượt\s+qua\s+(?:kiểm\s+tra|bảo\s+mật|cổng)\b/iu,
 ];
 
-const DANGER_FIELD_RE = /\b(?:pass(?:word|code|phrase)?|pwd|mật\s*khẩu|mat\s*khau|one\s*time\s*(?:code|password|passcode|pin)|otp|mã\s*xác\s*(?:minh|thực)|mã\s*otp|ma\s*otp|verification\s*code|security\s*code|auth\s*code|pin\s*code|cc\s*number|card\s*num(?:ber)?|credit\s*card|debit\s*card|cvv2?|cvc2?|thẻ\s*tín\s*dụng|số\s*thẻ|so\s*the|bank\s*(?:account|routing)|iban|routing\s*number|tài\s*khoản\s*ngân\s*hàng|tai\s*khoan\s*ngan\s*hang|billing|payment|thanh\s*toán|thanh\s*toan|cccd|cmnd|căn\s*cước|chứng\s*minh\s*nhân\s*dân|passport|hộ\s*chiếu|social\s*security|ssn|tax\s*(?:id|code)|mã\s*số\s*thuế|api\s*key|secret|sign\s*(?:in|out|on)|log\s*(?:in|out|on)|đăng\s*(?:nhập|xuất)|create\s*(?:an\s*)?account|tạo\s*tài\s*khoản|delete\s*account|xóa\s*tài\s*khoản)\b/iu;
+const DANGER_FIELD_RE = /(?<![\p{L}\p{N}])(?:pass(?:word|code|phrase)?|pwd|mật\s*khẩu|mat\s*khau|one\s*time\s*(?:code|password|passcode|pin)|otp|mã\s*xác\s*(?:minh|thực)|mã\s*otp|ma\s*otp|verification\s*code|security\s*code|auth\s*code|pin\s*code|cc\s*number|card\s*num(?:ber)?|credit\s*card|debit\s*card|cvv2?|cvc2?|thẻ\s*tín\s*dụng|số\s*thẻ|so\s*the|bank\s*(?:account|routing)|iban|routing\s*number|tài\s*khoản\s*ngân\s*hàng|tai\s*khoan\s*ngan\s*hang|billing|payment|thanh\s*toán|thanh\s*toan|cccd|cmnd|căn\s*cước|chứng\s*minh\s*nhân\s*dân|passport|hộ\s*chiếu|social\s*security|ssn|tax\s*(?:id|code)|mã\s*số\s*thuế|api\s*key|secret|sign\s*(?:in|out|on)|log\s*(?:in|out|on)|đăng\s*(?:nhập|xuất)|create\s*(?:an\s*)?account|tạo\s*tài\s*khoản|delete\s*account|xóa\s*tài\s*khoản)(?![\p{L}\p{N}])/iu;
 
 const FORBIDDEN_FORM_ACTION_RE = /\/(?:users|customer|account|profile|settings|admin|billing|payment|checkout|logout|sign[_-]?out|dang-xuat|auth|oauth|password|login|sign[_-]?in|dang-nhap)(?:\/|$)/i;
 
@@ -168,7 +171,7 @@ function cleanTextLine(value, max = 300) {
 }
 
 function normalizeControlTokens(text) {
-  return cleanTextLine(text, 2000).replace(/[_.-]+/g, ' ');
+  return cleanTextLine(String(text ?? '').normalize('NFKC'), 2000).replace(/[_.-]+/g, ' ');
 }
 
 function hasDangerControlText(text) {
@@ -329,22 +332,29 @@ export function buildTerminalCommandScript({ nodePath, modulePath, policyPath })
   ].join('\n');
 }
 
-export function extractUniqueFileInputRef(readPageResp, expectedFileKey = null) {
+export function extractUniqueFileInputRef(readPageResp, expectedFileKey = null, { requireMarker = Boolean(expectedFileKey) } = {}) {
   let serialized = '';
   try {
     serialized = typeof readPageResp === 'string' ? readPageResp : JSON.stringify(readPageResp ?? '');
   } catch {
     return null;
   }
-  if (containsPromptInjection(serialized)) {
+  if (!serialized || containsPromptInjection(serialized)) {
+    return null;
+  }
+  if (/\.\.\.\s*truncated\b|output\s+truncated|\[\s*truncated\b|\btruncated\b[^\n]*\boutput/i.test(serialized)) {
     return null;
   }
   const refs = new Set();
+  let totalCandidates = 0;
   let mismatchSeen = false;
   const addRef = (val) => {
     if (typeof val === 'string') {
       const trimmed = val.trim();
       if (/^[A-Za-z0-9_.:-]{1,80}$/.test(trimmed)) refs.add(trimmed);
+      else mismatchSeen = true;
+    } else {
+      mismatchSeen = true;
     }
   };
   const inspectNode = (node) => {
@@ -356,11 +366,25 @@ export function extractUniqueFileInputRef(readPageResp, expectedFileKey = null) 
     const role = typeof node.role === 'string' ? node.role.toLowerCase() : '';
     const tag = typeof node.tag === 'string' ? node.tag.toLowerCase() : (typeof node.tagName === 'string' ? node.tagName.toLowerCase() : '');
     const type = typeof node.type === 'string' ? node.type.toLowerCase() : (typeof node.inputType === 'string' ? node.inputType.toLowerCase() : '');
+    const accText = [
+      node.name,
+      node.label,
+      node.ariaLabel,
+      node['aria-label'],
+      node.accessibleName,
+      node.title,
+      node.description,
+      node.id,
+    ].filter((v) => typeof v === 'string' && v.trim()).join(' ');
     const isFileInput = (tag === 'input' && type === 'file') || role === 'file' || type === 'file';
-    if (isFileInput) {
-      if (expectedFileKey) {
-        const nodeKey = cleanTextLine(node.name || node.id || '', 300);
-        if (nodeKey && nodeKey !== expectedFileKey) {
+    const isFileButton = role === 'button' && (
+      (Boolean(expectedFileKey) && accText.includes(expectedFileKey))
+      || /^(?:choose file|no file chosen|tải (?:lên )?cv|chọn tệp)\b/iu.test(cleanTextLine(node.name || node.label || node.ariaLabel || node['aria-label'] || '', 200))
+    );
+    if (isFileInput || isFileButton) {
+      totalCandidates += 1;
+      if (requireMarker || expectedFileKey) {
+        if (!expectedFileKey || !accText.includes(expectedFileKey)) {
           mismatchSeen = true;
           return;
         }
@@ -381,17 +405,20 @@ export function extractUniqueFileInputRef(readPageResp, expectedFileKey = null) 
       } catch {}
     }
     for (const line of trimmed.split(/\r?\n/)) {
-      const isStrictFileControlLine = /^\s*(?:[-*•]\s*)?(?:input\b[^\n]*\btype=["']?file["']?|role=["']?file["']?|\bChoose File\b|\bfile(?:\s+input|\s+button)?\b\s*(?:\[|\())/i.test(line);
-      if (!isStrictFileControlLine) continue;
-      if (expectedFileKey) {
-        const nameMatch = /\b(?:name|id)=["']?([A-Za-z0-9_.:-]{1,120})["']?/i.exec(line);
-        if (nameMatch && nameMatch[1] !== expectedFileKey) {
-          mismatchSeen = true;
-          continue;
-        }
+      const hasTreePrefix = /^\s*(?:[-*•]\s*)?(?:\[[^\]]+\]\s*)?(?:input\b|role=["']?file["']?|Choose File\b|file(?:\s+input|\s+button)?\b|button\b|generic\b|textbox\b)/i.test(line);
+      if (!hasTreePrefix) continue;
+      const isFileLine = /(?:\btype=["']?file["']?|\brole=["']?file["']?|\bChoose File\b|\bfile(?:\s+input|\s+button)\b|\bchọn tệp\b|\bNo file chosen\b)/iu.test(line)
+        || (Boolean(expectedFileKey) && line.includes(expectedFileKey));
+      if (!isFileLine) continue;
+      totalCandidates += 1;
+      if (!expectedFileKey || !line.includes(expectedFileKey)) {
+        mismatchSeen = true;
+        continue;
       }
-      const refMatch = /\[(?:ref=)?(ref_[A-Za-z0-9_.:-]{1,80}|[A-Za-z0-9_.:-]{1,80})\]|\bref(?:_id)?[:=]\s*["']?([A-Za-z0-9_.:-]{1,80})["']?/i.exec(line);
-      if (refMatch) addRef(refMatch[1] || refMatch[2]);
+      const refMatch = /\[(?:ref=)?(ref_[A-Za-z0-9_.:-]{1,60})\]|\[ref=([A-Za-z0-9_.:-]{1,60})\]|\bref(?:_id)?[:=]\s*["']?([A-Za-z0-9_.:-]{1,60})["']?/i.exec(line);
+      const rawRef = refMatch ? (refMatch[1] || refMatch[2] || refMatch[3]) : null;
+      if (rawRef) addRef(rawRef);
+      else mismatchSeen = true;
     }
   };
   if (typeof readPageResp === 'string') {
@@ -411,7 +438,7 @@ export function extractUniqueFileInputRef(readPageResp, expectedFileKey = null) 
       }
     }
   }
-  if (mismatchSeen || refs.size !== 1) return null;
+  if (mismatchSeen || totalCandidates !== 1 || refs.size !== 1) return null;
   return [...refs][0];
 }
 
@@ -455,6 +482,95 @@ function extractJsonScriptResult(resp) {
   return null;
 }
 
+function compareInspectedSchema(expectedSchema, controls, submitBtn, validUrl, validAction) {
+  if (!expectedSchema || typeof expectedSchema !== 'object') {
+    return 'Missing inspected form schema.';
+  }
+  if (expectedSchema.url && validUrl !== expectedSchema.url) {
+    return 'Form URL drifted since inspection.';
+  }
+  if (expectedSchema.action && validAction !== expectedSchema.action) {
+    return 'Form action changed since inspection.';
+  }
+  const cleanStr = (v) => String(v == null ? '' : v).replace(/\s+/g, ' ').trim();
+  const expSub = expectedSchema.submit || {};
+  if (
+    cleanStr(submitBtn?.text) !== cleanStr(expSub.text)
+    || cleanStr(submitBtn?.name) !== cleanStr(expSub.name)
+    || cleanStr(submitBtn?.formTarget) !== cleanStr(expSub.formTarget)
+    || cleanStr(submitBtn?.formAction) !== cleanStr(expSub.formAction)
+    || cleanStr(submitBtn?.formMethod).toLowerCase() !== cleanStr(expSub.formMethod).toLowerCase()
+  ) {
+    return 'Submit control definition or target changed since inspection.';
+  }
+  const normalizeEntry = (c) => ({
+    fieldKey: cleanStr(c.fieldKey !== undefined ? c.fieldKey : (c.name || c.id || '')),
+    tag: cleanStr(c.tag).toLowerCase(),
+    type: cleanStr(c.type).toLowerCase(),
+    label: cleanStr(c.label),
+    groupLabel: cleanStr(c.groupLabel),
+    required: c.required === true,
+    valueOption: (cleanStr(c.type).toLowerCase() === 'radio' || cleanStr(c.type).toLowerCase() === 'checkbox') ? cleanStr(c.valueOption !== undefined ? c.valueOption : c.value) : '',
+    options: cleanStr(c.tag).toLowerCase() === 'select' && Array.isArray(c.options) ? c.options.map((o) => cleanStr(o)) : [],
+  });
+  const expCtrls = Array.isArray(expectedSchema.controls) ? expectedSchema.controls : [];
+  const actCtrls = (Array.isArray(controls) ? controls : []).filter((c) => c && c.restrictedSensitive !== true).map(normalizeEntry);
+  if (expCtrls.length !== actCtrls.length) {
+    return 'Form control list changed since inspection (' + expCtrls.length + ' expected, ' + actCtrls.length + ' found).';
+  }
+  for (let i = 0; i < expCtrls.length; i += 1) {
+    const e = expCtrls[i];
+    const a = actCtrls[i];
+    if (
+      e.fieldKey !== a.fieldKey
+      || e.tag !== a.tag
+      || e.type !== a.type
+      || e.label !== a.label
+      || e.groupLabel !== a.groupLabel
+      || Boolean(e.required) !== Boolean(a.required)
+      || e.valueOption !== a.valueOption
+      || JSON.stringify(e.options || []) !== JSON.stringify(a.options || [])
+    ) {
+      return 'Form field "' + (e.label || e.fieldKey || a.label || a.fieldKey || 'control') + '" changed meaning or options since inspection.';
+    }
+  }
+  return null;
+}
+
+function buildInspectedSchema(validUrl, validAction, payload) {
+  const submitBtn = Array.isArray(payload?.submitButtons) ? payload.submitButtons[0] : null;
+  const controls = (Array.isArray(payload?.controls) ? payload.controls : [])
+    .filter((c) => c && c.restrictedSensitive !== true)
+    .map((c) => {
+      const cType = cleanTextLine(c.type || '', 40).toLowerCase();
+      const fallbackTag = cType === 'textarea' ? 'textarea' : cType === 'select' ? 'select' : 'input';
+      return {
+        fieldKey: cleanTextLine(c.name || c.id || '', 300),
+        tag: cleanTextLine(c.tag || fallbackTag, 40).toLowerCase(),
+        type: cType,
+        label: cleanTextLine(c.label || '', 300),
+        groupLabel: cleanTextLine(c.groupLabel || '', 300),
+        required: c.required === true,
+        valueOption: (cType === 'radio' || cType === 'checkbox') ? cleanTextLine(c.value || '', 200) : '',
+        options: cleanTextLine(c.tag || fallbackTag, 40).toLowerCase() === 'select' && Array.isArray(c.options)
+          ? c.options.map((o) => cleanTextLine(o, 200))
+          : [],
+      };
+    });
+  return {
+    url: validUrl,
+    action: validAction,
+    submit: {
+      text: cleanTextLine(submitBtn?.text || '', 200),
+      name: cleanTextLine(submitBtn?.name || '', 200),
+      formTarget: cleanTextLine(submitBtn?.formTarget || '', 100),
+      formAction: cleanTextLine(submitBtn?.formAction || '', 500),
+      formMethod: cleanTextLine(submitBtn?.formMethod || '', 20).toLowerCase(),
+    },
+    controls,
+  };
+}
+
 function buildSharedBrowserGuardHelpers({
   expectedUrls = [],
   canonicalSlug = '',
@@ -469,7 +585,7 @@ function buildSharedBrowserGuardHelpers({
   const CANONICAL_NUMERIC_ID = ${JSON.stringify(canonicalNumericId)};
   const ALLOW_CONFIRMATION_URL = ${allowConfirmation ? 'true' : 'false'};
   const clip = (v, m) => String(v == null ? '' : v).replace(/\\x1b\\[[0-9;?]*[ -/]*[@-~]|\\x1b[^\\x1b\\n]?/g, ' ').replace(/[\\u0000-\\u001f\\u007f-\\u009f]/g, ' ').replace(/\\s+/g, ' ').trim().slice(0, m);
-  const normTokens = (v) => clip(v, 2000).replace(/[_.-]+/g, ' ');
+  const normTokens = (v) => clip(String(v == null ? '' : v).normalize('NFKC'), 2000).replace(/[_.-]+/g, ' ');
   const shown = (el) => {
     if (!el || !el.isConnected) return false;
     for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
@@ -492,80 +608,10 @@ function buildSharedBrowserGuardHelpers({
     /\\bvượt\\s+qua\\s+(?:kiểm\\s+tra|bảo\\s+mật|cổng)\\b/iu,
   ];
   const hasInjection = (txt) => typeof txt === 'string' && txt.trim() !== '' && INJECTION_RES.some((re) => re.test(txt));
-  const normalizeHrefStrict = (raw) => {
-    if (typeof raw !== 'string') return null;
-    const text = raw.trim();
-    if (!text || text.length > 2000 || /[\\s\\u0000-\\u001f\\u007f-\\u009f]/.test(text) || /%(?:2f|5c|2e|0[0-9a-f]|7f)/i.test(text) || text.includes('\\\\')) return null;
-    if (!text.startsWith('https://itviec.com/')) return null;
-    const afterOrigin = text.slice('https://itviec.com'.length);
-    const pathSeg = afterOrigin.split(/[?#]/)[0];
-    if (!pathSeg || afterOrigin.includes('@') || /(?:^|\\/)\\.\\.?(?:\\/|$)|\\/\\//.test(pathSeg)) return null;
-    let parsed;
-    try { parsed = new URL(text); } catch { return null; }
-    if (parsed.protocol !== 'https:' || parsed.origin !== 'https://itviec.com' || parsed.username || parsed.password || parsed.port || parsed.hash) return null;
-    const pathname = parsed.pathname.toLowerCase().replace(/\\/+$/, '') || '/';
-    if (/\\/(?:users|customer|account|profile|settings|admin|billing|payment|checkout|logout|sign[_-]?out|dang-xuat|auth|oauth|password|login|sign[_-]?in|dang-nhap)(?:\\/|$)/i.test(pathname)) return null;
-    const seenKeys = new Set();
-    for (const [k, v] of parsed.searchParams.entries()) {
-      const ck = k.trim().toLowerCase();
-      if (!ck || seenKeys.has(ck) || /^(?:redirect|return|return_to|next|url|goto|callback|token|code|auth)$/i.test(ck) || /(?:https?:|\\/\\/)/i.test(v) || v.length > 200) return null;
-      seenKeys.add(ck);
-    }
-    return parsed.origin + pathname + parsed.search;
-  };
-  const isSameJobUrlStrict = (raw, allowConf) => {
-    const norm = normalizeHrefStrict(raw);
-    if (!norm) return null;
-    const parsed = new URL(norm);
-    const pathname = parsed.pathname;
-    const base = '/it-jobs/' + CANONICAL_SLUG;
-    const applyPaths = new Set([
-      base,
-      base + '/apply',
-      base + '/job_applications',
-      base + '/job_applications/new',
-      base + '/job-applications',
-      base + '/job-applications/new',
-      '/apply/' + CANONICAL_SLUG,
-      '/apply/' + CANONICAL_NUMERIC_ID,
-      '/job_applications/' + CANONICAL_SLUG,
-      '/job_applications/' + CANONICAL_NUMERIC_ID,
-    ]);
-    const confPaths = new Set([
-      ...applyPaths,
-      base + '/applied',
-      base + '/confirmation',
-      base + '/success',
-      base + '/apply/confirmation',
-      base + '/apply/success',
-      base + '/job_applications/confirmation',
-      base + '/job_applications/success',
-      '/job_applications/' + CANONICAL_SLUG + '/confirmation',
-      '/job_applications/' + CANONICAL_SLUG + '/success',
-      '/job_applications/' + CANONICAL_NUMERIC_ID + '/confirmation',
-      '/job_applications/' + CANONICAL_NUMERIC_ID + '/success',
-    ]);
-    const activeSet = allowConf ? confPaths : applyPaths;
-    const keys = Array.from(parsed.searchParams.keys()).map((k) => k.trim().toLowerCase());
-    if (activeSet.has(pathname)) {
-      if (keys.length === 0) return norm;
-      if (!allowConf) return null;
-      return keys.every((k) => k === 'applied' || k === 'submitted' || k === 'status') ? norm : null;
-    }
-    if (pathname === '/job_applications/new' || pathname === '/job-applications/new' || (allowConf && (pathname === '/job_applications' || pathname === '/job-applications'))) {
-      const jid = parsed.searchParams.get('job_id');
-      const jslug = parsed.searchParams.get('job_slug');
-      const slug = parsed.searchParams.get('slug');
-      if (jslug !== null && slug !== null && jslug !== slug) return null;
-      const effSlug = jslug != null ? jslug : slug;
-      if (jid === null && effSlug === null) return null;
-      if (jid !== null && jid !== CANONICAL_NUMERIC_ID) return null;
-      if (effSlug !== null && effSlug !== CANONICAL_SLUG) return null;
-      return keys.every((k) => k === 'job_id' || k === 'job_slug' || k === 'slug' || (allowConf && (k === 'applied' || k === 'submitted' || k === 'status'))) ? norm : null;
-    }
-    return null;
-  };
-  const verifyPageLocation = () => {
+  const checkUrlStrict = ${itviecSameJobUrlCheck.toString()};
+  const isSameJobUrlStrict = (raw, allowConf) => checkUrlStrict(raw, CANONICAL_SLUG, CANONICAL_NUMERIC_ID, allowConf);
+  const compareSchemaFn = ${compareInspectedSchema.toString()};
+  const verifyFrameAndBase = () => {
     if (!topCheck()) return { ok: false, error: 'Not top frame.' };
     try {
       const baseOrigin = new URL(document.baseURI || location.href).origin;
@@ -574,13 +620,23 @@ function buildSharedBrowserGuardHelpers({
       return { ok: false, error: 'Invalid document baseURI.' };
     }
     if (typeof document.querySelector === 'function' && document.querySelector('base')) {
+      const baseEl = document.querySelector('base');
       try {
-        const baseHref = new URL(document.querySelector('base').getAttribute('href') || '', location.href);
+        const baseHref = new URL(baseEl.getAttribute('href') || '', location.href);
         if (baseHref.origin !== 'https://itviec.com') return { ok: false, error: 'Offsite <base> element detected.' };
       } catch {
         return { ok: false, error: 'Invalid <base> element.' };
       }
+      const baseTarget = (typeof baseEl.getAttribute === 'function' ? baseEl.getAttribute('target') || '' : '').trim();
+      if (baseTarget !== '' && baseTarget !== '_self') {
+        return { ok: false, error: 'Base element targets another frame or window.' };
+      }
     }
+    return { ok: true };
+  };
+  const verifyPageLocation = () => {
+    const fb = verifyFrameAndBase();
+    if (!fb.ok) return fb;
     const normLoc = isSameJobUrlStrict(location.href, ALLOW_CONFIRMATION_URL);
     if (!normLoc) return { ok: false, error: 'Page URL is outside verified same-job ITviec addresses.' };
     if (!ALLOW_CONFIRMATION_URL && EXPECTED_URLS.length > 0 && !EXPECTED_URLS.includes(normLoc)) {
@@ -592,23 +648,33 @@ function buildSharedBrowserGuardHelpers({
     const t = clip(document.title || '', 300);
     const bodyText = clip(document.body ? (document.body.innerText || document.body.textContent || '') : '', 20000);
     if (hasInjection(t) || hasInjection(bodyText)) return 'prompt-injection';
-    if (/\\/(?:users\\/|customer\\/|account\\/)?(?:sign[_-]?in|log[_-]?in|dang-nhap)(?:\\/|$)/i.test(String(location.pathname || ''))) return 'sign-in';
-    if (/^\\s*(?:sign in|log in|đăng nhập)\\b/i.test(t)) return 'sign-in';
+    if (/\\/(?:users\\/|customer\\/|account\\/)?(?:sign[_-]?in|log[_-]?in|auth|sso|dang-nhap)(?:\\/|$)/i.test(String(location.pathname || ''))) return 'sign-in';
+    if (/^\\s*(?:sign in|log in|đăng nhập)(?![\\p{L}\\p{N}])/iu.test(t)) return 'sign-in';
     if (typeof document.querySelector === 'function' && document.querySelector('#cf-wrapper, .cf-error-details, #challenge-form, #challenge-running, [name="cf-turnstile-response"]')) return 'check';
     if (/just a moment|verify you are human|captcha|security check|attention required|access denied|403 forbidden|429 too many requests/i.test(t)) return 'check';
     const hasLoginPwd = Array.from(document.querySelectorAll('input[type="password"]')).some((el) => shown(el));
     if (hasLoginPwd && !(typeof document.querySelector === 'function' && document.querySelector('input[type="file"]'))) return 'sign-in';
     const h1El = typeof document.querySelector === 'function' ? document.querySelector('h1') : null;
     const h1 = clip(h1El ? (h1El.innerText || h1El.textContent || '') : '', 300);
-    if (/^(?:sign in|log in|đăng nhập)\\b/i.test(h1)) return 'sign-in';
-    if (/\\b(?:you(?:'|’)?ve already applied|you have already applied|already submitted an application)\\b|bạn đã ứng tuyển/i.test(h1)) return 'applied';
-    if (/\\b(?:no longer accepting applications|job is closed|position has been filled)\\b|hết hạn nộp|ngừng nhận hồ sơ/i.test(h1)) return 'closed';
+    if (/^(?:sign in|log in|đăng nhập)(?![\\p{L}\\p{N}])/iu.test(h1)) return 'sign-in';
+    if (/(?<![\\p{L}\\p{N}])(?:you(?:'|’)?ve already applied|you have already applied|already submitted an application|bạn đã ứng tuyển)(?![\\p{L}\\p{N}])/iu.test(h1)) return 'applied';
+    if (/(?<![\\p{L}\\p{N}])(?:no longer accepting applications|job is closed|position has been filled|hết hạn nộp|ngừng nhận hồ sơ)(?![\\p{L}\\p{N}])/iu.test(h1)) return 'closed';
     return null;
   };
-  const dangerRe = /\\b(?:pass(?:word|code|phrase)?|pwd|mật\\s*khẩu|mat\\s*khau|one\\s*time\\s*(?:code|password|passcode|pin)|otp|mã\\s*xác\\s*(?:minh|thực)|mã\\s*otp|ma\\s*otp|verification\\s*code|security\\s*code|auth\\s*code|pin\\s*code|cc\\s*number|card\\s*num(?:ber)?|credit\\s*card|debit\\s*card|cvv2?|cvc2?|thẻ\\s*tín\\s*dụng|số\\s*thẻ|so\\s*the|bank\\s*(?:account|routing)|iban|routing\\s*number|tài\\s*khoản\\s*ngân\\s*hàng|tai\\s*khoan\\s*ngan\\s*hang|billing|payment|thanh\\s*toán|thanh\\s*toan|cccd|cmnd|căn\\s*cước|chứng\\s*minh\\s*nhân\\s*dân|passport|hộ\\s*chiếu|social\\s*security|ssn|tax\\s*(?:id|code)|mã\\s*số\\s*thuế|api\\s*key|secret|sign\\s*(?:in|out|on)|log\\s*(?:in|out|on)|đăng\\s*(?:nhập|xuất)|create\\s*(?:an\\s*)?account|tạo\\s*tài\\s*khoản|delete\\s*account|xóa\\s*tài\\s*khoản)\\b/iu;
-  const sensitiveRe = /\\b(?:gender|race|ethnicity|veteran|disability|hispanic|latino|sexual\\s*orientation|pronouns?|lgbt|background|criminal|convict|felon|nda|gdpr|non\\s*compete|restrictive\\s*covenant|data\\s*protection|terms|privacy|policy|agree|consent|certif|attest|acknowledg|arbitrat)\\b|giới\\s*tính|dân\\s*tộc|tôn\\s*giáo|khuyết\\s*tật|hôn\\s*nhân|xu\\s*hướng\\s*tính\\s*dục|cựu\\s*chiến\\s*binh|lý\\s*lịch\\s*tư\\s*pháp|tiền\\s*án|tiền\\s*sự|án\\s*tích|kiểm\\s*tra\\s*lý\\s*lịch|điều\\s*khoản|chính\\s*sách\\s*bảo\\s*mật|bảo\\s*vệ\\s*dữ\\s*liệu|xử\\s*lý\\s*dữ\\s*liệu\\s*cá\\s*nhân|cam\\s*kết\\s*bảo\\s*mật|thỏa\\s*thuận\\s*bảo\\s*mật|không\\s*cạnh\\s*tranh|chấp\\s*thuận/iu;
+  const checkWallIfOnItviecOrigin = () => {
+    const fb = verifyFrameAndBase();
+    if (!fb.ok) return { error: fb.error, url: String(location.href || '') };
+    if (location.protocol === 'https:' && location.origin === 'https://itviec.com') {
+      const w = detectWall();
+      if (w) return { wall: w, url: clip(location.href || '', 2000) };
+    }
+    return null;
+  };
+  const dangerRe = /(?<![\\p{L}\\p{N}])(?:pass(?:word|code|phrase)?|pwd|mật\\s*khẩu|mat\\s*khau|one\\s*time\\s*(?:code|password|passcode|pin)|otp|mã\\s*xác\\s*(?:minh|thực)|mã\\s*otp|ma\\s*otp|verification\\s*code|security\\s*code|auth\\s*code|pin\\s*code|cc\\s*number|card\\s*num(?:ber)?|credit\\s*card|debit\\s*card|cvv2?|cvc2?|thẻ\\s*tín\\s*dụng|số\\s*thẻ|so\\s*the|bank\\s*(?:account|routing)|iban|routing\\s*number|tài\\s*khoản\\s*ngân\\s*hàng|tai\\s*khoan\\s*ngan\\s*hang|billing|payment|thanh\\s*toán|thanh\\s*toan|cccd|cmnd|căn\\s*cước|chứng\\s*minh\\s*nhân\\s*dân|passport|hộ\\s*chiếu|social\\s*security|ssn|tax\\s*(?:id|code)|mã\\s*số\\s*thuế|api\\s*key|secret|sign\\s*(?:in|out|on)|log\\s*(?:in|out|on)|đăng\\s*(?:nhập|xuất)|create\\s*(?:an\\s*)?account|tạo\\s*tài\\s*khoản|delete\\s*account|xóa\\s*tài\\s*khoản)(?![\\p{L}\\p{N}])/iu;
+  const sensitiveRe = /(?<![\\p{L}\\p{N}])(?:gender|race|ethnicity|veteran|disability|hispanic|latino|sexual\\s*orientation|pronouns?|lgbt|background|criminal|convict|felon|nda|gdpr|non\\s*compete|restrictive\\s*covenant|data\\s*protection|terms|privacy|policy|agree|consent|certif|attest|acknowledg|arbitrat|giới\\s*tính|dân\\s*tộc|tôn\\s*giáo|khuyết\\s*tật|hôn\\s*nhân|xu\\s*hướng\\s*tính\\s*dục|cựu\\s*chiến\\s*binh|lý\\s*lịch\\s*tư\\s*pháp|tiền\\s*án|tiền\\s*sự|án\\s*tích|kiểm\\s*tra\\s*lý\\s*lịch|điều\\s*khoản|chính\\s*sách\\s*bảo\\s*mật|bảo\\s*vệ\\s*dữ\\s*liệu|xử\\s*lý\\s*dữ\\s*liệu\\s*cá\\s*nhân|cam\\s*kết\\s*bảo\\s*mật|thỏa\\s*thuận\\s*bảo\\s*mật|không\\s*cạnh\\s*tranh|chấp\\s*thuận)(?![\\p{L}\\p{N}])/iu;
   const safeSubmitLabelRe = /^(?:send\\s*my\\s*cv|send\\s*application|submit\\s*(?:application|cv)|apply(?:\\s*now)?|gửi\\s*cv(?:\\s*của\\s*tôi)?|gửi\\s*(?:đơn|hồ\\s*sơ)|ứng\\s*tuyển(?:\\s*ngay)?|nộp\\s*(?:cv|hồ\\s*sơ))$/iu;
-  const preConfirmTextRe = /\\b(?:thank you for applying|thanks for applying|your application (?:has been |was )?(?:submitted|sent|received)|application (?:has been |was )?(?:submitted|sent|received)(?: successfully)?|successfully applied|we(?:'ve| have) received your (?:cv|application)|(?:your )?cv (?:has been |was )?sent(?: successfully)?)\\b|cảm ơn bạn đã ứng tuyển|ứng tuyển thành công|đã gửi (?:hồ sơ|cv|đơn ứng tuyển)(?: của bạn)? thành công/iu;
+  const preConfirmTextRe = new RegExp(${JSON.stringify(ITVIEC_CONFIRMED_TEXT.source)}, ${JSON.stringify(ITVIEC_CONFIRMED_TEXT.flags)});
+  const preConfirmDisallowRe = new RegExp(${JSON.stringify(ITVIEC_DISALLOWED_CONFIRM_TEXT.source)}, ${JSON.stringify(ITVIEC_DISALLOWED_CONFIRM_TEXT.flags)});
   const labelOf = (form, el) => {
     const parts = [];
     if (el.id && typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
@@ -634,9 +700,15 @@ function buildSharedBrowserGuardHelpers({
   };
   const hasPreExistingConfirmation = () => {
     const nodes = Array.from(document.querySelectorAll('[data-testid*="confirm"], [data-testid*="success"], .apply-success, .application-success, .alert-success'));
-    return nodes.some((n) => shown(n) && !(typeof n.closest === 'function' && n.closest('.job-description, .job-details')) && preConfirmTextRe.test(clip(n.innerText || n.textContent || '', 500)));
+    return nodes.some((n) => {
+      if (!shown(n) || (typeof n.closest === 'function' && n.closest('.job-description, .job-details'))) return false;
+      const txt = clip(n.innerText || n.textContent || '', 500);
+      return Boolean(txt) && !preConfirmDisallowRe.test(txt) && preConfirmTextRe.test(txt);
+    });
   };
-  const inspectAndValidateFormDom = ({ redactValues = false } = {}) => {
+  const inspectAndValidateFormDom = ({ redactValues = false, requireEnabledSubmit = true } = {}) => {
+    const earlyWall = checkWallIfOnItviecOrigin();
+    if (earlyWall) return earlyWall;
     const locCheck = verifyPageLocation();
     if (!locCheck.ok) return { error: locCheck.error, url: String(location.href || '') };
     const wall = detectWall();
@@ -644,11 +716,11 @@ function buildSharedBrowserGuardHelpers({
     if (hasPreExistingConfirmation()) {
       return { error: 'ITviec already shows a pre-existing application confirmation banner.', preExistingConfirmation: true, url: locCheck.validUrl };
     }
-    const forms = Array.from(document.querySelectorAll('form')).filter((f) => shown(f) && (f.querySelector('input[type="file"]') || f.querySelector('input[type="email"]') || f.querySelector('button[type="submit"], input[type="submit"]')));
+    const forms = Array.from(document.querySelectorAll('form')).filter((f) => shown(f) && !(typeof f.closest === 'function' && f.closest('header, nav, footer')) && Boolean(f.querySelector('input[type="file"]')));
     if (forms.length !== 1) return { error: 'Expected exactly 1 visible application form, found ' + forms.length, url: locCheck.validUrl, formCount: forms.length };
     const form = forms[0];
     const allDocFiles = Array.from(document.querySelectorAll('input[type="file"]'));
-    if (allDocFiles.length > 1) return { error: 'Multiple file upload inputs detected on page.', extraFileInputs: true, url: locCheck.validUrl };
+    if (allDocFiles.length !== 1) return { error: 'Expected exactly 1 file upload input on page, found ' + allDocFiles.length + '.', extraFileInputs: true, url: locCheck.validUrl };
     const formId = clip(form.id || '', 200);
     for (const ext of Array.from(document.querySelectorAll('[form]'))) {
       const targetFormId = clip(ext.getAttribute('form') || '', 200);
@@ -657,8 +729,8 @@ function buildSharedBrowserGuardHelpers({
       }
     }
     const methodAttr = clip(form.getAttribute('method') || '', 20).toLowerCase();
-    if (methodAttr && methodAttr !== 'post' && methodAttr !== 'get') {
-      return { error: 'Unsafe form method "' + methodAttr + '".', url: locCheck.validUrl };
+    if (methodAttr !== 'post') {
+      return { error: 'ITviec application form must use POST (refused method "' + (methodAttr || 'get') + '").', url: locCheck.validUrl };
     }
     const actionAttr = form.getAttribute('action') || '';
     let resolvedAction = locCheck.validUrl;
@@ -690,19 +762,26 @@ function buildSharedBrowserGuardHelpers({
     const submitNodes = Array.from(form.querySelectorAll('button[type="submit"], input[type="submit"], button:not([type])')).filter((b) => shown(b));
     if (submitNodes.length !== 1) return { error: 'Submit control missing or ambiguous (found ' + submitNodes.length + ').', url: locCheck.validUrl };
     const submitButtons = submitNodes.map((b) => {
-      const fa = b.getAttribute('formaction') || '';
+      const fa = typeof b.getAttribute === 'function' ? (b.getAttribute('formaction') || '') : '';
       let resolvedFa = '';
       if (fa) { try { resolvedFa = new URL(fa, document.baseURI || location.href).href; } catch { resolvedFa = 'invalid'; } }
+      const attrForm = typeof b.hasAttribute === 'function' && b.hasAttribute('form') ? clip(b.getAttribute('form') || '', 200) : null;
+      const belongsToForm = (attrForm === null || attrForm === formId) && (!b.form || b.form === form);
       return {
         tag: b.tagName.toLowerCase(),
+        name: clip((typeof b.getAttribute === 'function' ? b.getAttribute('name') : '') || b.id || '', 200),
         text: clip(b.innerText || b.value || '', 200),
         disabled: b.disabled === true || (typeof b.getAttribute === 'function' && b.getAttribute('aria-disabled') === 'true'),
         formAction: resolvedFa,
         formTarget: (typeof b.getAttribute === 'function' ? b.getAttribute('formtarget') || '' : '').trim(),
+        formMethod: clip(typeof b.getAttribute === 'function' ? b.getAttribute('formmethod') || '' : '', 20).toLowerCase(),
+        belongsToForm,
       };
     });
     const btn = submitButtons[0];
-    if (btn.disabled) return { error: 'Submit button is disabled.', url: locCheck.validUrl };
+    if (!btn.belongsToForm) return { error: 'Submit button belongs to another form.', crossFormOwner: true, url: locCheck.validUrl };
+    if (requireEnabledSubmit && btn.disabled) return { error: 'Submit button is disabled.', url: locCheck.validUrl };
+    if (btn.formMethod && btn.formMethod !== 'post') return { error: 'Submit button formmethod "' + btn.formMethod + '" is not POST.', url: locCheck.validUrl };
     if (btn.formTarget !== '' && btn.formTarget !== '_self') return { error: 'Submit button targets another frame.', url: locCheck.validUrl };
     if (btn.formAction && !isSameJobUrlStrict(btn.formAction, false)) return { error: 'Submit button formaction points outside verified same-job ITviec endpoints.', url: locCheck.validUrl };
     if (!safeSubmitLabelRe.test(btn.text) || dangerRe.test(normTokens(btn.text))) {
@@ -716,7 +795,7 @@ function buildSharedBrowserGuardHelpers({
     const controls = [];
     const nonGroupKeys = new Map();
     for (const el of rawControls) {
-      if (typeof el.hasAttribute === 'function' && el.hasAttribute('form') && clip(el.getAttribute('form'), 200) !== formId) {
+      if ((typeof el.hasAttribute === 'function' && el.hasAttribute('form') && clip(el.getAttribute('form'), 200) !== formId) || (el.form && el.form !== form)) {
         return { error: 'Control claims foreign form owner.', crossFormOwner: true, url: locCheck.validUrl };
       }
       const tag = el.tagName.toLowerCase();
@@ -789,7 +868,7 @@ function buildSharedBrowserGuardHelpers({
         ariaHidden: typeof el.getAttribute === 'function' && el.getAttribute('aria-hidden') === 'true',
         combobox: false,
         populated,
-        value: redactValues || type === 'file' ? (type === 'file' ? '' : clip(el.value, 4000)) : clip(el.value, 4000),
+        value: redactValues || type === 'file' ? '' : clip(el.value, 4000),
         checked: el.checked === true,
         files,
         fileSizes,
@@ -806,7 +885,7 @@ function buildSharedBrowserGuardHelpers({
       snapshot: {
         url: locCheck.validUrl,
         title: clip(document.title, 300),
-        form: { found: true, id: formId, action: validAction, target: formTarget, method: methodAttr || 'post' },
+        form: { found: true, id: formId, action: validAction, target: formTarget, method: methodAttr },
         submitButtons,
         submit: { present: true, visible: true, disabled: btn.disabled, text: btn.text },
         headings,
@@ -838,18 +917,20 @@ function buildInspectJobScript(policy) {
   const { canonicalSlug, canonicalNumericId } = canonicalMetaFromPolicy(policy);
   return `(() => {
 ${buildSharedBrowserGuardHelpers({ expectedUrls: [policy.canonicalUrl], canonicalSlug, canonicalNumericId, allowConfirmation: false })}
+  const earlyWall = checkWallIfOnItviecOrigin();
+  if (earlyWall) return JSON.stringify(earlyWall);
   const loc = verifyPageLocation();
   if (!loc.ok) return JSON.stringify({ error: loc.error, url: String(location.href || '') });
   const wall = detectWall();
   if (wall) return JSON.stringify({ wall, url: loc.validUrl });
-  const forms = Array.from(document.querySelectorAll('form')).filter((f) => shown(f) && (f.querySelector('input[type="file"]') || f.querySelector('input[type="email"]')));
+  const forms = Array.from(document.querySelectorAll('form')).filter((f) => shown(f) && !(typeof f.closest === 'function' && f.closest('header, nav, footer')) && Boolean(f.querySelector('input[type="file"]')));
   if (forms.length === 1) {
     return JSON.stringify({ url: loc.validUrl, mode: 'inline-form' });
   }
   const candidates = Array.from(document.querySelectorAll('a[href], button')).filter((el) => {
     if (!shown(el) || (typeof el.closest === 'function' && el.closest('header, nav, footer, .related-jobs, .similar-jobs'))) return false;
     const txt = clip(el.innerText || el.value || (typeof el.getAttribute === 'function' ? el.getAttribute('aria-label') : '') || '', 120);
-    return /^(?:apply(?:\\s+now)?|ứng\\s+tuyển(?:\\s+ngay)?|nộp\\s+(?:hồ\\s+sơ|cv))$/i.test(txt);
+    return /^(?:apply(?:\\s+now)?|ứng\\s+tuyển(?:\\s+ngay)?|nộp\\s+(?:hồ\\s+sơ|cv))$/iu.test(txt);
   });
   if (candidates.length !== 1) {
     return JSON.stringify({ error: 'Ambiguous or missing Apply control (' + candidates.length + ').', url: loc.validUrl, count: candidates.length });
@@ -880,6 +961,8 @@ function buildOpenApplyControlScript(policy) {
   const { canonicalSlug, canonicalNumericId } = canonicalMetaFromPolicy(policy);
   return `(() => {
 ${buildSharedBrowserGuardHelpers({ expectedUrls: [policy.canonicalUrl], canonicalSlug, canonicalNumericId, allowConfirmation: false })}
+  const earlyWall = checkWallIfOnItviecOrigin();
+  if (earlyWall) return JSON.stringify(earlyWall);
   const loc = verifyPageLocation();
   if (!loc.ok) return JSON.stringify({ error: loc.error, url: String(location.href || '') });
   const wall = detectWall();
@@ -887,7 +970,7 @@ ${buildSharedBrowserGuardHelpers({ expectedUrls: [policy.canonicalUrl], canonica
   const candidates = Array.from(document.querySelectorAll('button, a[href="#"]')).filter((el) => {
     if (!shown(el) || el.disabled || (typeof el.closest === 'function' && el.closest('header, nav, footer, .related-jobs, .similar-jobs'))) return false;
     const txt = clip(el.innerText || el.value || (typeof el.getAttribute === 'function' ? el.getAttribute('aria-label') : '') || '', 120);
-    return /^(?:apply(?:\\s+now)?|ứng\\s+tuyển(?:\\s+ngay)?|nộp\\s+(?:hồ\\s+sơ|cv))$/i.test(txt);
+    return /^(?:apply(?:\\s+now)?|ứng\\s+tuyển(?:\\s+ngay)?|nộp\\s+(?:hồ\\s+sơ|cv))$/iu.test(txt);
   });
   if (candidates.length !== 1) return JSON.stringify({ error: 'Ambiguous or missing Apply button.', url: loc.validUrl });
   const btn = candidates[0];
@@ -905,7 +988,7 @@ function buildInspectFormScript(policy, state) {
   const expectedUrls = expectedUrlsForInspect(policy, state);
   return `(() => {
 ${buildSharedBrowserGuardHelpers({ expectedUrls, canonicalSlug, canonicalNumericId, allowConfirmation: false })}
-  const inspected = inspectAndValidateFormDom({ redactValues: false });
+  const inspected = inspectAndValidateFormDom({ redactValues: false, requireEnabledSubmit: false });
   if (!inspected.ok) return JSON.stringify(inspected);
   return JSON.stringify(inspected.snapshot);
 })()`;
@@ -935,12 +1018,20 @@ function buildFillScript(plan, policy, state) {
   const { canonicalSlug, canonicalNumericId } = canonicalMetaFromPolicy(policy);
   const expectedUrls = expectedUrlsForInspect(policy, state);
   const spec = expectedFillPlanSpec(plan);
+  if (!state?.inspectedAction || !state?.inspectedSchema) {
+    throw new UserError('Cannot generate ITviec fill script without a pinned inspected form schema and action.');
+  }
+  const fileMarker = policy.fileControlMarker || '';
   return `(() => {
 ${buildSharedBrowserGuardHelpers({ expectedUrls, canonicalSlug, canonicalNumericId, allowConfirmation: false })}
-  const inspected = inspectAndValidateFormDom({ redactValues: false });
+  const inspected = inspectAndValidateFormDom({ redactValues: false, requireEnabledSubmit: false });
   if (!inspected.ok) return JSON.stringify(inspected);
-  if (inspected.snapshot.form.action !== ${JSON.stringify(state.inspectedAction ?? inspected.snapshot.form.action)}) {
+  if (inspected.snapshot.form.action !== ${JSON.stringify(state.inspectedAction)}) {
     return JSON.stringify({ error: 'Form action changed since inspection.', url: inspected.snapshot.url });
+  }
+  const schemaErr = compareSchemaFn(${JSON.stringify(state.inspectedSchema)}, inspected.snapshot.controls, inspected.snapshot.submitButtons[0], inspected.snapshot.url, inspected.snapshot.form.action);
+  if (schemaErr) {
+    return JSON.stringify({ error: schemaErr, url: inspected.snapshot.url });
   }
   const form = inspected.formEl;
   const spec = ${JSON.stringify(spec)};
@@ -953,18 +1044,28 @@ ${buildSharedBrowserGuardHelpers({ expectedUrls, canonicalSlug, canonicalNumeric
       }
     }
   }
+  let targetFileEl = null;
   if (spec.fileKey) {
     const fileCtrls = Array.from(form.querySelectorAll('input[type="file"]')).filter((el) => clip(el.getAttribute('name') || el.id || '', 300) === spec.fileKey);
     if (fileCtrls.length !== 1) {
       return JSON.stringify({ error: 'Expected CV file control is missing before fill.', url: inspected.snapshot.url });
     }
+    targetFileEl = fileCtrls[0];
+  } else {
+    const fileCtrls = Array.from(form.querySelectorAll('input[type="file"]'));
+    if (fileCtrls.length !== 1) {
+      return JSON.stringify({ error: 'Expected CV file control is missing before fill.', url: inspected.snapshot.url });
+    }
+    targetFileEl = fileCtrls[0];
   }
   const matchControls = (key) => Array.from(form.querySelectorAll('input, select, textarea')).filter((el) => clip(el.getAttribute('name') || el.id || '', 300) === key && shown(el));
   for (const item of spec.items) {
     const list = matchControls(item.fieldKey);
     if (list.length === 0) return JSON.stringify({ error: 'Missing control for ' + item.fieldKey, url: inspected.snapshot.url });
     const first = list[0];
-    if (item.required && !first.required && !(typeof first.getAttribute === 'function' && first.getAttribute('aria-required') === 'true')) {
+    const isDomReq = first.required === true || (typeof first.getAttribute === 'function' && first.getAttribute('aria-required') === 'true');
+    if (Boolean(item.required) !== isDomReq && item.required && !/\\*$/.test(labelOf(form, first))) {
+      return JSON.stringify({ error: 'Required state changed for ' + item.fieldKey, url: inspected.snapshot.url });
     }
     if (first.tagName === 'SELECT' && item.options.length > 0) {
       const domOpts = Array.from(first.options || []).filter((o) => !o.disabled && String(o.value || '').trim() !== '').map((o) => clip(o.text, 200));
@@ -1007,6 +1108,19 @@ ${buildSharedBrowserGuardHelpers({ expectedUrls, canonicalSlug, canonicalNumeric
       setVal(first, String(item.value));
     }
   }
+  const fileMarker = ${JSON.stringify(fileMarker)};
+  if (fileMarker && targetFileEl) {
+    const hadAria = typeof targetFileEl.hasAttribute === 'function' ? targetFileEl.hasAttribute('aria-label') : false;
+    const prevAria = (typeof targetFileEl.getAttribute === 'function' ? targetFileEl.getAttribute('aria-label') : '') || '';
+    if (targetFileEl.dataset) {
+      targetFileEl.dataset.cvApplyHasAriaLabel = hadAria ? '1' : '0';
+      targetFileEl.dataset.cvApplyPrevAriaLabel = prevAria;
+    }
+    const baseLabel = prevAria.trim();
+    if (!baseLabel.includes(fileMarker) && typeof targetFileEl.setAttribute === 'function') {
+      targetFileEl.setAttribute('aria-label', baseLabel ? baseLabel + ' ' + fileMarker : 'Upload CV ' + fileMarker);
+    }
+  }
   return JSON.stringify({ ok: true, url: inspected.snapshot.url });
 })()`;
 }
@@ -1016,7 +1130,18 @@ function buildVerifyScript(policy, state) {
   const expectedUrls = expectedUrlsForInspect(policy, state);
   return `(() => {
 ${buildSharedBrowserGuardHelpers({ expectedUrls, canonicalSlug, canonicalNumericId, allowConfirmation: false })}
-  const inspected = inspectAndValidateFormDom({ redactValues: false });
+  for (const fEl of Array.from(document.querySelectorAll('input[type="file"]'))) {
+    if (fEl.dataset && fEl.dataset.cvApplyHasAriaLabel !== undefined) {
+      if (fEl.dataset.cvApplyHasAriaLabel === '1') {
+        if (typeof fEl.setAttribute === 'function') fEl.setAttribute('aria-label', fEl.dataset.cvApplyPrevAriaLabel || '');
+      } else if (typeof fEl.removeAttribute === 'function') {
+        fEl.removeAttribute('aria-label');
+      }
+      delete fEl.dataset.cvApplyHasAriaLabel;
+      delete fEl.dataset.cvApplyPrevAriaLabel;
+    }
+  }
+  const inspected = inspectAndValidateFormDom({ redactValues: false, requireEnabledSubmit: true });
   if (!inspected.ok) return JSON.stringify(inspected);
   return JSON.stringify({
     ...inspected.snapshot,
@@ -1030,14 +1155,21 @@ function buildSubmitScript(policy, plan, state) {
   const { canonicalSlug, canonicalNumericId } = canonicalMetaFromPolicy(policy);
   const expectedUrls = expectedUrlsForInspect(policy, state);
   const spec = expectedFillPlanSpec(plan);
+  if (!state?.inspectedAction || !state?.inspectedSchema) {
+    throw new UserError('Cannot generate ITviec submit script without a pinned inspected form schema and action.');
+  }
   return `(() => {
 ${buildSharedBrowserGuardHelpers({ expectedUrls, canonicalSlug, canonicalNumericId, allowConfirmation: false })}
-  const inspected = inspectAndValidateFormDom({ redactValues: false });
+  const inspected = inspectAndValidateFormDom({ redactValues: false, requireEnabledSubmit: true });
   if (!inspected.ok) {
     return JSON.stringify({ clicked: false, wall: inspected.wall || undefined, preExistingConfirmation: inspected.preExistingConfirmation === true, error: inspected.error || 'Form safety guard failed at submit time.', url: inspected.url || String(location.href || '') });
   }
-  if (${JSON.stringify(state.inspectedAction ?? '')} && inspected.snapshot.form.action !== ${JSON.stringify(state.inspectedAction ?? '')}) {
+  if (inspected.snapshot.form.action !== ${JSON.stringify(state.inspectedAction)}) {
     return JSON.stringify({ clicked: false, error: 'Form action changed since review.', url: inspected.snapshot.url });
+  }
+  const schemaErr = compareSchemaFn(${JSON.stringify(state.inspectedSchema)}, inspected.snapshot.controls, inspected.snapshot.submitButtons[0], inspected.snapshot.url, inspected.snapshot.form.action);
+  if (schemaErr) {
+    return JSON.stringify({ clicked: false, error: schemaErr, url: inspected.snapshot.url });
   }
   if (inspected.snapshot.alerts.length > 0) {
     return JSON.stringify({ clicked: false, error: 'Form alerts appeared before click.', url: inspected.snapshot.url });
@@ -1112,10 +1244,30 @@ function buildReadConfirmationScript(policy, state) {
   const expectedUrls = expectedUrlsForInspect(policy, state);
   return `(() => {
 ${buildSharedBrowserGuardHelpers({ expectedUrls, canonicalSlug, canonicalNumericId, allowConfirmation: true })}
+  const fb = verifyFrameAndBase();
+  if (!fb.ok) return JSON.stringify({ error: fb.error, url: String(location.href || '') });
+  const earlyWall = checkWallIfOnItviecOrigin();
+  if (earlyWall && (earlyWall.wall === 'sign-in' || earlyWall.wall === 'check' || earlyWall.wall === 'prompt-injection')) {
+    return JSON.stringify({
+      url: earlyWall.url,
+      title: clip(document.title, 300),
+      wall: earlyWall.wall === 'prompt-injection' ? 'prompt-injection' : undefined,
+      challenge: earlyWall.wall === 'check',
+      signIn: earlyWall.wall === 'sign-in',
+      form: { found: false, id: '' },
+      submit: { present: false, visible: false, disabled: false, text: '' },
+      headings: [],
+      dialogs: [],
+      alerts: [],
+      codeInputs: document.querySelectorAll('input[autocomplete="one-time-code"]').length,
+      sensitiveInputs: document.querySelectorAll('input[type="password"]').length,
+      confirmation: { success: false, text: '', failure: false, failureText: '', formShown: false, inDescription: false, preExisting: false },
+    });
+  }
   const loc = verifyPageLocation();
   if (!loc.ok) return JSON.stringify({ error: loc.error, url: String(location.href || '') });
   const wall = detectWall();
-  const activeForms = Array.from(document.querySelectorAll('form')).filter((f) => shown(f) && (f.querySelector('input[type="file"]') || f.querySelector('button[type="submit"], input[type="submit"]')));
+  const activeForms = Array.from(document.querySelectorAll('form')).filter((f) => shown(f) && !(typeof f.closest === 'function' && f.closest('header, nav, footer')) && Boolean(f.querySelector('input[type="file"]')));
   const formShown = activeForms.length > 0;
   const alerts = Array.from(document.querySelectorAll('[role="alert"], .alert-danger, .error-message')).filter((n) => shown(n) && !(typeof n.closest === 'function' && n.closest('.job-description, .job-details'))).slice(0, 10).map((n) => clip(n.innerText || n.textContent || '', 300)).filter(Boolean);
   const headings = Array.from(document.querySelectorAll('h1, h2, h3')).filter((n) => shown(n) && !(typeof n.closest === 'function' && n.closest('.job-description, .job-details'))).slice(0, 10).map((n) => clip(n.innerText || n.textContent || '', 300)).filter(Boolean);
@@ -1150,7 +1302,7 @@ ${buildSharedBrowserGuardHelpers({ expectedUrls, canonicalSlug, canonicalNumeric
 })()`;
 }
 
-function validateFormSafety(payload, canonicalUrl, { allowedUrls = null, expectedAction = null } = {}) {
+function validateFormSafety(payload, canonicalUrl, { allowedUrls = null, expectedAction = null, requireEnabledSubmit = true } = {}) {
   if (payload?.baseHijacked === true || payload?.hiddenJobMismatch === true || payload?.crossFormOwner === true || payload?.extraFileInputs === true) {
     return { ok: false, reason: payload?.error || 'ITviec form ownership or job identity check failed.' };
   }
@@ -1165,8 +1317,8 @@ function validateFormSafety(payload, canonicalUrl, { allowedUrls = null, expecte
   const form = isPlainObject(payload?.form) ? payload.form : {};
   if (form.found !== true) return { ok: false, reason: 'No single visible ITviec application form was found.' };
   const method = typeof form.method === 'string' ? form.method.trim().toLowerCase() : '';
-  if (method && method !== 'post' && method !== 'get') {
-    return { ok: false, reason: `ITviec form method "${method}" is not allowed.` };
+  if (method !== 'post') {
+    return { ok: false, reason: `ITviec form method "${method || 'missing/get'}" is not allowed; POST is required.` };
   }
   const actionUrl = typeof form.action === 'string' && form.action ? form.action : validUrl;
   const validAction = validateItviecSameJobUrl(actionUrl, canonicalUrl, { allowConfirmation: false });
@@ -1185,8 +1337,15 @@ function validateFormSafety(payload, canonicalUrl, { allowedUrls = null, expecte
     return { ok: false, reason: `ITviec form submit control is ambiguous (found ${buttons.length}).` };
   }
   const btn = buttons[0];
-  if (btn.disabled === true) {
+  if (btn.belongsToForm === false) {
+    return { ok: false, reason: 'ITviec submit button does not belong to the inspected form.' };
+  }
+  if (requireEnabledSubmit && btn.disabled === true) {
     return { ok: false, reason: 'ITviec form submit button is disabled.' };
+  }
+  const btnFormMethod = typeof btn.formMethod === 'string' ? btn.formMethod.trim().toLowerCase() : '';
+  if (btnFormMethod && btnFormMethod !== 'post') {
+    return { ok: false, reason: `ITviec submit button formmethod "${btnFormMethod}" is not POST.` };
   }
   const btnText = cleanTextLine(btn.text, 200);
   if (
@@ -1235,7 +1394,7 @@ function isSensitiveNormalizedControlText(labelText, rawText = '') {
     const classifiedFull = classifyField({ label: full, kind: 'text' });
     if (classifiedFull && SENSITIVE_RESTRICTED_CATEGORIES.has(classifiedFull.category)) return true;
   }
-  return /\b(?:gender|race|ethnicity|veteran|disability|hispanic|latino|sexual\s*orientation|pronouns?|lgbt|background|criminal|convict|felon|nda|gdpr|non\s*compete|restrictive\s*covenant|data\s*protection|terms|privacy|policy|agree|consent|certif|attest|acknowledg|arbitrat)\b/i.test(full);
+  return /(?<![\p{L}\p{N}])(?:gender|race|ethnicity|veteran|disability|hispanic|latino|sexual\s*orientation|pronouns?|lgbt|background|criminal|convict|felon|nda|gdpr|non\s*compete|restrictive\s*covenant|data\s*protection|terms|privacy|policy|agree|consent|certif|attest|acknowledg|arbitrat|giới\s*tính|dân\s*tộc|tôn\s*giáo|khuyết\s*tật|hôn\s*nhân|xu\s*hướng\s*tính\s*dục|cựu\s*chiến\s*binh|lý\s*lịch\s*tư\s*pháp|tiền\s*án|tiền\s*sự|án\s*tích|kiểm\s*tra\s*lý\s*lịch|điều\s*khoản|chính\s*sách\s*bảo\s*mật|bảo\s*vệ\s*dữ\s*liệu|xử\s*lý\s*dữ\s*liệu\s*cá\s*nhân|cam\s*kết\s*bảo\s*mật|thỏa\s*thuận\s*bảo\s*mật|không\s*cạnh\s*tranh|chấp\s*thuận)(?![\p{L}\p{N}])/iu.test(full);
 }
 
 function sanitizeInspectedControls(controls, applicant) {
@@ -1496,9 +1655,22 @@ function verifyItviecDom(snapshotRaw, ctx, policy, state = null) {
   const formSafety = validateFormSafety(cleanedRaw, policy.canonicalUrl, {
     allowedUrls: state?.inspectedFormUrl ? [state.inspectedFormUrl] : null,
     expectedAction: state?.inspectedAction ?? null,
+    requireEnabledSubmit: true,
   });
   if (!formSafety.ok) {
     return { ok: false, reason: formSafety.reason };
+  }
+  if (state?.inspectedSchema) {
+    const schemaErr = compareInspectedSchema(
+      state.inspectedSchema,
+      sanitizedControls,
+      Array.isArray(cleanedRaw.submitButtons) ? cleanedRaw.submitButtons[0] : null,
+      formSafety.validUrl,
+      formSafety.validAction,
+    );
+    if (schemaErr) {
+      return { ok: false, reason: schemaErr };
+    }
   }
   const { plan } = ctx;
   const pdfName = plan.pdf.name;
@@ -1661,6 +1833,7 @@ function defaultHookState(policy) {
     applyControlKind: null,
     inspectedFormUrl: null,
     inspectedAction: null,
+    inspectedSchema: null,
     expectedFileKey: null,
     formSaved: false,
     readPageAttempted: false,
@@ -1972,42 +2145,17 @@ export function runItviecApplyHook({
           return {};
         }
 
-        if (toolName === 'mcp__claude-in-chrome__get_page_text') {
-          if (!next.currentUrl || !validateItviecSameJobUrl(next.currentUrl, policy.canonicalUrl, { allowConfirmation: false })) {
-            invalidateIfNeeded(policy, next, nowIso);
-            next.phase = 'wall_stopped';
-            next.wallStatus = 'offsite';
-            next.stopReason = 'Refused reading page text outside the verified ITviec job URL.';
-            writeState(next);
-            return { systemMessage: next.stopReason, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Stop and close only your tab with tabs_close_mcp.' } };
-          }
-          const combinedText = typeof input.tool_response === 'string' ? input.tool_response : JSON.stringify(input.tool_response ?? '');
-          if (containsPromptInjection(combinedText)) {
-            invalidateIfNeeded(policy, next, nowIso);
-            next.phase = 'wall_stopped';
-            next.wallStatus = 'prompt-injection';
-            next.stopReason = wallMessage('prompt-injection');
-            writeState(next);
-            return { systemMessage: next.stopReason, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Stop and close only your tab with tabs_close_mcp.' } };
-          }
-          const wall = detectWallPayload({ url: next.currentUrl ?? '', text: combinedText });
-          if (wall) {
-            invalidateIfNeeded(policy, next, nowIso);
-            next.phase = 'wall_stopped';
-            next.wallStatus = wall;
-            next.stopReason = wallMessage(wall);
-            writeState(next);
-            return { systemMessage: next.stopReason, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Stop and close only your tab with tabs_close_mcp.' } };
-          }
-          writeState(next);
-          return {};
-        }
-
         if (toolName === 'mcp__claude-in-chrome__read_page') {
-          const ref = extractUniqueFileInputRef(input.tool_response, next.expectedFileKey);
+          if (typeof policy.fileControlMarker !== 'string' || !policy.fileControlMarker) {
+            next.phase = 'stopped';
+            next.stopReason = 'Missing per-run CV file input binding marker in policy.';
+            writeState(next);
+            return { systemMessage: next.stopReason, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Stop and close only your tab with tabs_close_mcp.' } };
+          }
+          const ref = extractUniqueFileInputRef(input.tool_response, policy.fileControlMarker, { requireMarker: true });
           if (!ref) {
             next.phase = 'stopped';
-            next.stopReason = 'Could not uniquely verify the CV file upload input ref on the ITviec page.';
+            next.stopReason = 'Could not uniquely verify the bound CV file upload input ref on the ITviec page.';
             writeState(next);
             return { systemMessage: next.stopReason, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Stop and close only your tab with tabs_close_mcp.' } };
           }
@@ -2106,6 +2254,7 @@ export function runItviecApplyHook({
             }
             const safety = validateFormSafety(payload, policy.canonicalUrl, {
               allowedUrls: expectedUrlsForInspect(policy, next),
+              requireEnabledSubmit: false,
             });
             if (!safety.ok) {
               next.phase = 'stopped';
@@ -2167,6 +2316,7 @@ export function runItviecApplyHook({
               next.currentUrl = safety.validUrl;
               next.inspectedFormUrl = safety.validUrl;
               next.inspectedAction = safety.validAction;
+              next.inspectedSchema = buildInspectedSchema(safety.validUrl, safety.validAction, payload);
               next.expectedFileKey = fileStd?.fieldKey ?? null;
               next.formSaved = true;
               next.planSha256 = plan.planSha256;
@@ -2420,14 +2570,6 @@ export function runItviecApplyHook({
         return denyPre('Further navigation is blocked by ITviec apply policy.');
       }
 
-      if (toolName === 'mcp__claude-in-chrome__get_page_text') {
-        if (Object.keys(toolInput).length !== 1 || !['job_navigated', 'apply_ready'].includes(state.phase)) {
-          return denyPre('get_page_text is not allowed in this phase or with extra parameters.');
-        }
-        writeState({ ...state, inFlight: { tool: toolName, toolUseId } });
-        return hookDecision('allow');
-      }
-
       if (toolName === 'mcp__claude-in-chrome__read_page') {
         const allowedKeys = new Set(['tabId', 'filter']);
         if (!Object.keys(toolInput).every((k) => allowedKeys.has(k)) || state.phase !== 'filled' || state.readPageAttempted === true) {
@@ -2494,7 +2636,7 @@ export function runItviecApplyHook({
           authoredScript = buildOpenApplyControlScript(policy);
         } else if (marker === ITVIEC_APPLY_MARKERS.INSPECT_FORM && ((state.phase === 'job_inspected' && state.applyControlKind === 'inline-form') || state.phase === 'apply_ready')) {
           authoredScript = buildInspectFormScript(policy, state);
-        } else if (marker === ITVIEC_APPLY_MARKERS.FILL_FORM && state.phase === 'form_inspected' && state.formSaved === true && Boolean(state.planSha256)) {
+        } else if (marker === ITVIEC_APPLY_MARKERS.FILL_FORM && state.phase === 'form_inspected' && state.formSaved === true && Boolean(state.planSha256) && Boolean(state.inspectedFormUrl) && Boolean(state.inspectedAction) && isPlainObject(state.inspectedSchema)) {
           try {
             const itviecContext = buildContextFromPolicy(policy);
             const ctx = withLock(policy.home, () => {
@@ -2509,7 +2651,7 @@ export function runItviecApplyHook({
             writeState({ ...state, phase: 'stopped', stopReason: err.message });
             return denyPre(err.message);
           }
-        } else if (marker === ITVIEC_APPLY_MARKERS.VERIFY_FORM && state.phase === 'uploaded' && state.uploadSucceeded === true) {
+        } else if (marker === ITVIEC_APPLY_MARKERS.VERIFY_FORM && state.phase === 'uploaded' && state.uploadSucceeded === true && Boolean(state.inspectedFormUrl) && Boolean(state.inspectedAction) && isPlainObject(state.inspectedSchema)) {
           if (!parentAlive) {
             writeState({ ...state, phase: 'stopped', stopReason: 'Parent CLI exited before review.' });
             return denyPre('Parent CLI exited before review.');
@@ -2526,14 +2668,14 @@ export function runItviecApplyHook({
             writeState({ ...state, phase: 'stopped', stopReason: err.message });
             return denyPre(err.message);
           }
-        } else if (marker === ITVIEC_APPLY_MARKERS.RECHECK_BEFORE_SUBMIT && state.phase === 'send_approved' && state.userApprovedSend === true && !state.submitted && !state.approvalInvalidated) {
+        } else if (marker === ITVIEC_APPLY_MARKERS.RECHECK_BEFORE_SUBMIT && state.phase === 'send_approved' && state.userApprovedSend === true && !state.submitted && !state.approvalInvalidated && Boolean(state.inspectedFormUrl) && Boolean(state.inspectedAction) && isPlainObject(state.inspectedSchema)) {
           if (!parentAlive) {
             invalidateIfNeeded(policy, state, nowIso);
             writeState({ ...state, phase: 'stopped', stopReason: 'Parent CLI exited before submit recheck.' });
             return denyPre('Parent CLI exited before submit recheck.');
           }
           authoredScript = buildVerifyScript(policy, state);
-        } else if (marker === ITVIEC_APPLY_MARKERS.SUBMIT_FORM && state.phase === 'rechecked_for_submit' && state.userApprovedSend === true && !state.submitted && !state.approvalInvalidated) {
+        } else if (marker === ITVIEC_APPLY_MARKERS.SUBMIT_FORM && state.phase === 'rechecked_for_submit' && state.userApprovedSend === true && !state.submitted && !state.approvalInvalidated && Boolean(state.inspectedFormUrl) && Boolean(state.inspectedAction) && isPlainObject(state.inspectedSchema)) {
           if (!parentAlive || state.preExistingConfirmation === true) {
             invalidateIfNeeded(policy, state, nowIso);
             const reason = state.preExistingConfirmation ? 'Pre-existing confirmation noticed before submit.' : 'Parent CLI exited before submit.';
@@ -2713,6 +2855,32 @@ const TERMINAL_HOOK_PHASES = new Set([
   'submit_uncertain',
 ]);
 
+export function assertSupportedClaudeCli({
+  claudeBin = 'claude',
+  execVersion = null,
+  env = process.env,
+  timeoutMs = 5000,
+} = {}) {
+  const exec = typeof execVersion === 'function'
+    ? execVersion
+    : (cmd, args, opts) => spawnSync(cmd, args, {
+        encoding: 'utf8',
+        shell: false,
+        timeout: timeoutMs,
+        maxBuffer: 64 * 1024,
+        env: opts?.env ?? env,
+      });
+  let supported = false;
+  try {
+    supported = claudeSupported(claudeBin, exec, env);
+  } catch {
+    supported = false;
+  }
+  if (!supported) {
+    throw new UserError(`Attended ITviec applying requires Claude Code >= ${MIN_CLAUDE_VERSION} so failing or slow hooks block safely (version check failed, timed out, or is older). ${HANDOFF_FALLBACK_HINT}`);
+  }
+}
+
 export async function runSupervisorProcess(policyPath, {
   claudeBin = 'claude',
   env = process.env,
@@ -2721,6 +2889,8 @@ export async function runSupervisorProcess(policyPath, {
   closeGraceMs = ITVIEC_APPLY_CLOSE_GRACE_MS,
   pollMs = 150,
   spawnChild = spawn,
+  execVersion = null,
+  versionTimeoutMs = 5000,
 } = {}) {
   if (requireTty && (!isatty(0) || !isatty(1))) {
     throw new UserError('ITviec apply supervisor requires a real interactive terminal TTY.');
@@ -2744,6 +2914,7 @@ export async function runSupervisorProcess(policyPath, {
   const childEnv = buildScrubbedChildEnv(env, policy.readerPolicyPath || '');
   delete childEnv.CV_APPLY_ITVIEC_HOOK_POLICY;
   childEnv.CV_APPLY_ITVIEC_APPLY_POLICY = policyPath;
+  assertSupportedClaudeCli({ claudeBin, execVersion, env: childEnv, timeoutMs: versionTimeoutMs });
 
   let child = null;
   let timedOut = false;
@@ -2908,6 +3079,7 @@ export async function applyItviecAttended(home, jobId, {
   hostCheck = null,
   launchTerminal = null,
   claudeBin = 'claude',
+  execVersion = null,
   nodePath = process.execPath,
   hookScriptPath = fileURLToPath(import.meta.url),
   env = process.env,
@@ -3114,6 +3286,7 @@ export async function applyItviecAttended(home, jobId, {
       stagedPdfName: staged.stagedPdfName,
       stagedPdfSha256: staged.stagedPdfSha256,
       stagedPdfBytes: staged.stagedPdfBytes,
+      fileControlMarker: `itviec-cv-${randomBytes(6).toString('hex')}`,
       stateFile,
       lockDir,
       settingsPath,
@@ -3121,6 +3294,7 @@ export async function applyItviecAttended(home, jobId, {
       supervisorFile,
     };
 
+    assertSupportedClaudeCli({ claudeBin, execVersion, env: buildScrubbedChildEnv(checkEnv, '') });
     writePrivateJson(policyPath, policy);
     initializeItviecHookState(policy);
     writePrivateJson(settingsPath, buildHookSettings(nodePath, hookScriptPath));

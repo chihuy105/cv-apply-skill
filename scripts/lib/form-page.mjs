@@ -33,7 +33,7 @@ export const IGNORED_KEYS = {
 const NUMERIC_ID = /^\d{1,20}$/;
 const FILL_TYPES = new Set(['', 'text', 'email', 'tel', 'url', 'number', 'search']);
 const SKIP_UNPLANNED_TYPES = new Set(['hidden', 'submit', 'button', 'image', 'file', 'reset']);
-const AUTH_PATH = /\/(?:login|signin|sign_in|sign-in|auth|sso|dang-nhap)(?:\/|$)/i;
+export const AUTH_PATH = /\/(?:login|signin|sign_in|sign-in|auth|sso|dang-nhap)(?:\/|$)/i;
 const ITVIEC_FORBIDDEN_PATH = /\/(?:users|customer|account|profile|settings|admin|billing|payment|checkout|logout|sign_out|sign-out|dang-xuat|auth|oauth|password|login|signin|sign_in|sign-in|dang-nhap)(?:\/|$)/i;
 const ITVIEC_DISALLOWED_QUERY = /^(?:redirect|return|return_to|next|url|goto|callback|token|code|auth)$/i;
 const ITVIEC_ENCODED_ESCAPE = /%(?:2f|5c|2e|0[0-9a-f]|7f)/i;
@@ -91,18 +91,28 @@ export function parseItviecCanonicalJobUrl(rawUrl) {
   };
 }
 
-export function validateItviecSameJobUrl(rawUrl, canonicalUrl, { allowConfirmation = false } = {}) {
-  const canonical = parseItviecCanonicalJobUrl(canonicalUrl);
-  if (!canonical) return null;
-  if (typeof rawUrl !== 'string') return null;
+export function itviecSameJobUrlCheck(rawUrl, canonicalSlug, canonicalNumericId, allowConfirmation = false) {
+  if (typeof rawUrl !== 'string' || typeof canonicalSlug !== 'string' || typeof canonicalNumericId !== 'string') {
+    return null;
+  }
+  const slug = canonicalSlug.trim().toLowerCase();
+  const numericId = canonicalNumericId.trim();
+  if (!slug || !numericId) return null;
   const text = rawUrl.trim();
-  if (!text || text.length > 2000 || ITVIEC_WHITESPACE_CTRL.test(text) || ITVIEC_ENCODED_ESCAPE.test(text) || text.includes('\\')) {
+  if (
+    !text
+    || text.length > 2000
+    || /[\s\u0000-\u001f\u007f-\u009f]/.test(text)
+    || /%(?:2f|5c|2e|0[0-9a-f]|7f)/i.test(text)
+    || text.includes('\\')
+  ) {
     return null;
   }
-  if (!text.startsWith(`${ITVIEC_ORIGIN}/`) && text !== ITVIEC_ORIGIN) {
+  const origin = 'https://itviec.com';
+  if (!text.startsWith(`${origin}/`) && text !== origin) {
     return null;
   }
-  const rawAfterOrigin = text.slice(ITVIEC_ORIGIN.length);
+  const rawAfterOrigin = text.slice(origin.length);
   const rawPathSegment = rawAfterOrigin.split(/[?#]/)[0];
   if (!rawPathSegment || rawAfterOrigin.includes('@') || /(?:^|\/)\.\.?(?:\/|$)|\/\//.test(rawPathSegment)) {
     return null;
@@ -118,14 +128,14 @@ export function validateItviecSameJobUrl(rawUrl, canonicalUrl, { allowConfirmati
     || parsed.username !== ''
     || parsed.password !== ''
     || parsed.port !== ''
-    || parsed.origin !== ITVIEC_ORIGIN
+    || parsed.origin !== origin
     || parsed.hash !== ''
   ) {
     return null;
   }
   const rawPathname = parsed.pathname.toLowerCase();
   const pathname = rawPathname.replace(/\/+$/, '') || '/';
-  if (ITVIEC_FORBIDDEN_PATH.test(pathname) || AUTH_PATH.test(pathname)) {
+  if (/\/(?:users|customer|account|profile|settings|admin|billing|payment|checkout|logout|sign_out|sign-out|dang-xuat|auth|sso|oauth|password|login|signin|sign_in|sign-in|dang-nhap)(?:\/|$)/i.test(pathname)) {
     return null;
   }
   const seenParams = new Set();
@@ -135,11 +145,15 @@ export function validateItviecSameJobUrl(rawUrl, canonicalUrl, { allowConfirmati
       return null;
     }
     seenParams.add(cleanKey);
-    if (ITVIEC_DISALLOWED_QUERY.test(cleanKey) || /(?:https?:|\/\/)/i.test(val) || val.length > 200) {
+    if (
+      /^(?:redirect|return|return_to|next|url|goto|callback|token|code|auth)$/i.test(cleanKey)
+      || /(?:https?:|\/\/)/i.test(val)
+      || val.length > 200
+    ) {
       return null;
     }
   }
-  const jobBase = `/it-jobs/${canonical.slug}`;
+  const jobBase = `/it-jobs/${slug}`;
   const applyAllowed = new Set([
     jobBase,
     `${jobBase}/apply`,
@@ -147,10 +161,10 @@ export function validateItviecSameJobUrl(rawUrl, canonicalUrl, { allowConfirmati
     `${jobBase}/job_applications/new`,
     `${jobBase}/job-applications`,
     `${jobBase}/job-applications/new`,
-    `/apply/${canonical.slug}`,
-    `/apply/${canonical.numericId}`,
-    `/job_applications/${canonical.slug}`,
-    `/job_applications/${canonical.numericId}`,
+    `/apply/${slug}`,
+    `/apply/${numericId}`,
+    `/job_applications/${slug}`,
+    `/job_applications/${numericId}`,
   ]);
   const confirmAllowed = new Set([
     ...applyAllowed,
@@ -161,43 +175,46 @@ export function validateItviecSameJobUrl(rawUrl, canonicalUrl, { allowConfirmati
     `${jobBase}/apply/success`,
     `${jobBase}/job_applications/confirmation`,
     `${jobBase}/job_applications/success`,
-    `/job_applications/${canonical.slug}/confirmation`,
-    `/job_applications/${canonical.slug}/success`,
-    `/job_applications/${canonical.numericId}/confirmation`,
-    `/job_applications/${canonical.numericId}/success`,
+    `/job_applications/${slug}/confirmation`,
+    `/job_applications/${slug}/success`,
+    `/job_applications/${numericId}/confirmation`,
+    `/job_applications/${numericId}/success`,
   ]);
   const paramKeys = [...parsed.searchParams.keys()].map((k) => k.trim().toLowerCase());
-  const safeQueryOnJobApply = (allowedSet) => {
-    if (allowedSet.has(pathname)) {
-      if (paramKeys.length === 0) return true;
-      if (!allowConfirmation) return false;
-      return paramKeys.every((k) => (k === 'applied' || k === 'submitted' || k === 'status'));
+  const activeAllowed = allowConfirmation ? confirmAllowed : applyAllowed;
+  let queryOk = false;
+  if (activeAllowed.has(pathname)) {
+    if (paramKeys.length === 0) {
+      queryOk = true;
+    } else if (allowConfirmation) {
+      queryOk = paramKeys.every((k) => (k === 'applied' || k === 'submitted' || k === 'status'));
     }
-    if (pathname === '/job_applications/new' || pathname === '/job-applications/new' || (allowConfirmation && (pathname === '/job_applications' || pathname === '/job-applications'))) {
-      const jobIdParam = parsed.searchParams.get('job_id');
-      const jobSlugParam = parsed.searchParams.get('job_slug');
-      const slugParam = parsed.searchParams.get('slug');
-      if (jobSlugParam !== null && slugParam !== null && jobSlugParam !== slugParam) {
-        return false;
-      }
-      const effectiveSlug = jobSlugParam ?? slugParam;
-      if (jobIdParam === null && effectiveSlug === null) {
-        return false;
-      }
-      if (jobIdParam !== null && jobIdParam !== canonical.numericId) {
-        return false;
-      }
-      if (effectiveSlug !== null && effectiveSlug !== canonical.slug) {
-        return false;
-      }
-      return paramKeys.every((k) => k === 'job_id' || k === 'job_slug' || k === 'slug' || (allowConfirmation && (k === 'applied' || k === 'submitted' || k === 'status')));
+  } else if (pathname === '/job_applications/new' || pathname === '/job-applications/new' || (allowConfirmation && (pathname === '/job_applications' || pathname === '/job-applications'))) {
+    const jobIdParam = parsed.searchParams.get('job_id');
+    const jobSlugParam = parsed.searchParams.get('job_slug');
+    const slugParam = parsed.searchParams.get('slug');
+    const mismatchSlug = jobSlugParam !== null && slugParam !== null && jobSlugParam !== slugParam;
+    const effectiveSlug = jobSlugParam ?? slugParam;
+    if (
+      !mismatchSlug
+      && (jobIdParam !== null || effectiveSlug !== null)
+      && (jobIdParam === null || jobIdParam === numericId)
+      && (effectiveSlug === null || effectiveSlug === slug)
+      && paramKeys.every((k) => k === 'job_id' || k === 'job_slug' || k === 'slug' || (allowConfirmation && (k === 'applied' || k === 'submitted' || k === 'status')))
+    ) {
+      queryOk = true;
     }
-    return false;
-  };
-  if (!safeQueryOnJobApply(allowConfirmation ? confirmAllowed : applyAllowed)) {
+  }
+  if (!queryOk) {
     return null;
   }
   return `${parsed.origin}${pathname}${parsed.search}`;
+}
+
+export function validateItviecSameJobUrl(rawUrl, canonicalUrl, { allowConfirmation = false } = {}) {
+  const canonical = parseItviecCanonicalJobUrl(canonicalUrl);
+  if (!canonical) return null;
+  return itviecSameJobUrlCheck(rawUrl, canonical.slug, canonical.numericId, Boolean(allowConfirmation));
 }
 
 export function itviecFormPage({ canonicalUrl, applyUrl = null } = {}) {
@@ -581,8 +598,8 @@ export const CONFIRMED_TEXT = {
   greenhouse: /\bthank you for applying\b|\bapplication (?:has been |was )?(?:received|submitted)\b/i,
   lever: /\bapplication submitted\b/i,
 };
-export const ITVIEC_CONFIRMED_TEXT = /\b(?:thank you for applying|thanks for applying|your application (?:has been |was )?(?:submitted|sent|received)|application (?:has been |was )?(?:submitted|sent|received)(?: successfully)?|successfully applied|we(?:'ve| have) received your (?:cv|application)|(?:your )?cv (?:has been |was )?sent(?: successfully)?)\b|cảm ơn bạn đã ứng tuyển|ứng tuyển thành công|đã gửi (?:hồ sơ|cv|đơn ứng tuyển)(?: của bạn)? thành công|gửi (?:cv|hồ sơ)(?: của bạn)? thành công|hồ sơ(?: ứng tuyển)?(?: của bạn)? đã được gửi|chúng tôi đã nhận được (?:hồ sơ|cv|đơn ứng tuyển)(?: của bạn)?/iu;
-export const ITVIEC_DISALLOWED_CONFIRM_TEXT = /\b(?:already applied|you(?:'ve| have) already applied|already submitted|uploaded successfully|file uploaded|cv uploaded|saved successfully|profile updated|not (?:yet )?(?:submitted|sent|applied|received)|not successfully applied|unsuccessful|could not (?:submit|send)|failed to (?:submit|send)|unable to (?:submit|send)|submission failed|application failed|error submitting)\b|đã ứng tuyển trước đó|(?<!cảm ơn\s)bạn đã ứng tuyển|tải (?:lên|cv) thành công|lưu thành công|chưa (?:được )?(?:gửi|nộp|ứng tuyển)|không thành công|không thể (?:gửi|nộp)|thất bại/iu;
+export const ITVIEC_CONFIRMED_TEXT = /(?<![\p{L}\p{N}])(?:thank you for applying|thanks for applying|your application (?:has been |was )?(?:submitted|sent|received)|application (?:has been |was )?(?:submitted|sent|received)(?: successfully)?|successfully applied|we(?:'ve| have) received your (?:cv|application)|(?:your )?cv (?:has been |was )?sent(?: successfully)?|cảm ơn bạn đã ứng tuyển|ứng tuyển thành công|đã gửi (?:hồ sơ|cv|đơn ứng tuyển)(?: của bạn)? thành công|gửi (?:cv|hồ sơ)(?: của bạn)? thành công|hồ sơ(?: ứng tuyển)?(?: của bạn)? đã được gửi|chúng tôi đã nhận được (?:hồ sơ|cv|đơn ứng tuyển)(?: của bạn)?)(?![\p{L}\p{N}])/iu;
+export const ITVIEC_DISALLOWED_CONFIRM_TEXT = /(?<![\p{L}\p{N}])(?:already applied|you(?:'ve| have) already applied|already submitted|uploaded successfully|file uploaded|cv uploaded|saved successfully|profile updated|not (?:yet )?(?:submitted|sent|applied|received)|not successfully applied|unsuccessful|could not (?:submit|send)|failed to (?:submit|send)|unable to (?:submit|send)|submission failed|application failed|error submitting|đã ứng tuyển trước đó|(?<!cảm ơn\s)bạn đã ứng tuyển|tải (?:lên|cv) thành công|lưu thành công|chưa (?:được )?(?:gửi|nộp|ứng tuyển)|không thành công|không thể (?:gửi|nộp)|thất bại)(?![\p{L}\p{N}])/iu;
 
 export function submitOutcome(snapshot, page) {
   const left = page.checkSubmitted(snapshot.url);
