@@ -324,7 +324,7 @@ A fallback reading never closes jobs.
 
 When the user gives a job link or pastes a job description, add it with `job add` instead of a discovery run.
 `job add` is also the fallback for ITviec whenever the user is not in a live Claude Code chat with Claude in Chrome, or when ITviec shows a human check or sign-in page.
-The CLI still never opens a page in a browser, and neither do you: LinkedIn is opened only by a discovery run, ITviec is opened only by an explicit attended `source read itviec --live` run, and LinkedIn, ITviec and TopDev links are never fetched by `job add`.
+The CLI still never opens a page in a browser on its own, and neither do you: LinkedIn is opened only by a discovery run, ITviec is opened only by an explicit attended `source read itviec --live` or `apply itviec <jobId> --live` run, and LinkedIn, ITviec and TopDev links are never fetched by `job add`.
 When the link is a Greenhouse, Lever or Ashby job link whose company board is listed (`board add`) and no description was pasted, `job add` reads that one job's description through the company's public API (one request after a robots.txt check, under the same rules as discovery) and saves it with `descriptionSource: "board-api"`.
 A pasted description wins and prevents any network read.
 If the read fails (`descriptionNote` in the result), tell the user the note in plain words and offer to paste the description.
