@@ -597,6 +597,7 @@ function parseResumeSection(root, stateByRef, claimedRefs) {
       name: cleanText(radio.attrs['aria-label'] ?? ''),
       date,
       checked: st?.checked === true,
+      inUploadSlot: Boolean(closest(radio, (n) => n === slot)),
     });
   }
   return { rows, uploadSlotEmpty };
@@ -856,7 +857,9 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
   const errors = [];
   for (const el of findAll(root, (n) => (n.attrs.id ?? '').startsWith('error-message-') || n.attrs.role === 'alert')) {
     const t = textOf(el);
-    if (t) errors.push(t);
+    if (!t) continue;
+    if (!(el.attrs.id ?? '').startsWith('error-message-') && t === 'Resume uploaded successfully') continue;
+    errors.push(t);
   }
 
   const alertsInside = [];

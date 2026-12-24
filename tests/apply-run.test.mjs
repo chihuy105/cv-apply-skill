@@ -4484,6 +4484,166 @@ test('LinkedIn post-upload reveal, same-key label change protection, and still-v
   }
 });
 
+test('LinkedIn upload confirmation waits past success alert, rejects real or mixed errors, blocks same-name bypass, and revalidates after question reread', (t) => {
+  const injectDialogAlerts = (html, alertHtml) => (
+    alertHtml ? html.replace('<div><hr role="presentation"><footer>', `${alertHtml}<div><hr role="presentation"><footer>`) : html
+  );
+
+  {
+    const { home, jobId } = answeredLinkedIn(t);
+    let postUploadPolls = 0;
+    let sawReviewAlert = false;
+    const harness = createFakeLinkedInHarness({
+      transformHtml: ({ step, html, uploaded, checkedState }) => {
+        if (!uploaded) return html;
+        if (step === 'resume') {
+          postUploadPolls += 1;
+          if (postUploadPolls === 1) {
+            checkedState.set('_r_1a_', false);
+            checkedState.set('_r_1e_', false);
+            checkedState.set('_r_uploaded_', false);
+          }
+          return injectDialogAlerts(html, '<div role="alert">Resume uploaded successfully</div>');
+        }
+        if (step === 'review') {
+          sawReviewAlert = true;
+          return injectDialogAlerts(html, '<div role="alert">Resume uploaded successfully</div>');
+        }
+        return html;
+      },
+    });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.outcome, 'review');
+    assert.equal(sawReviewAlert, true);
+    const uploadIdx = harness.log.findIndex((e) => e.op === 'upload');
+    const advanceIdx = harness.log.findIndex((e) => e.op === 'press' && e.action === 'advance' && e.step === 'resume');
+    assert.ok(uploadIdx >= 0 && advanceIdx > uploadIdx);
+    const between = harness.log.slice(uploadIdx + 1, advanceIdx);
+    assert.ok(between.filter((e) => e.op === 'read' && e.step === 'resume').length >= 2);
+    assert.ok(between.some((e) => e.op === 'wait'));
+    assert.equal(harness.log.filter((e) => e.op === 'upload').length, 1);
+    assert.equal(harness.log.some((e) => e.op === 'submit'), false);
+    assert.ok(readSendApproval(home, jobId)?.token);
+  }
+
+  const stopCases = [
+    {
+      name: 'standalone real upload error before tick',
+      alertHtml: '<div role="alert">Unable to upload resume. Please try again.</div>',
+      untickNew: true,
+      tickSameNameOld: false,
+      expectedReason: /did not accept/i,
+      expectedPageText: 'Unable to upload resume. Please try again.',
+      forbidPageText: null,
+      minWaits: 0,
+      maxWaits: 0,
+    },
+    {
+      name: 'mixed success alert and real error with simultaneous tick',
+      alertHtml: '<div role="alert">Resume uploaded successfully</div><div role="alert">File could not be parsed.</div>',
+      untickNew: false,
+      tickSameNameOld: false,
+      expectedReason: /did not accept/i,
+      expectedPageText: 'File could not be parsed.',
+      forbidPageText: 'Resume uploaded successfully',
+      minWaits: 0,
+      maxWaits: 0,
+    },
+    {
+      name: 'timeout with no selection',
+      alertHtml: '<div role="alert">Resume uploaded successfully</div>',
+      untickNew: true,
+      tickSameNameOld: false,
+      expectedReason: /did not show the uploaded CV as the chosen resume/i,
+      expectedPageText: null,
+      forbidPageText: null,
+      minWaits: 1,
+      maxWaits: Infinity,
+    },
+    {
+      name: 'timeout with same-name older row ticked and new one unticked',
+      alertHtml: '<div role="alert">Resume uploaded successfully</div>',
+      untickNew: true,
+      tickSameNameOld: true,
+      expectedReason: /did not show the uploaded CV as the chosen resume/i,
+      expectedPageText: null,
+      forbidPageText: null,
+      minWaits: 1,
+      maxWaits: Infinity,
+    },
+  ];
+
+  for (const tc of stopCases) {
+    const { home, jobId } = answeredLinkedIn(t);
+    const harness = createFakeLinkedInHarness({
+      transformHtml: ({ step, html, uploaded, checkedState }) => {
+        if (step !== 'resume') return html;
+        let out = tc.tickSameNameOld ? html.replaceAll('Alex_Example_Resume.pdf', 'backend.pdf') : html;
+        if (uploaded) {
+          if (tc.untickNew) checkedState.set('_r_uploaded_', false);
+          if (tc.tickSameNameOld) checkedState.set('_r_1a_', true);
+          else if (tc.untickNew) checkedState.set('_r_1a_', false);
+          out = injectDialogAlerts(out, tc.alertHtml);
+        }
+        return out;
+      },
+    });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.outcome, 'stopped', tc.name);
+    assert.equal(res.kind, 'upload', tc.name);
+    assert.match(res.reason, tc.expectedReason, tc.name);
+    if (tc.expectedPageText) assert.ok(String(res.pageText ?? '').includes(tc.expectedPageText), tc.name);
+    if (tc.forbidPageText) assert.equal(String(res.pageText ?? '').includes(tc.forbidPageText), false, tc.name);
+    const uploadIdx = harness.log.findIndex((e) => e.op === 'upload');
+    const waitCount = harness.log.slice(uploadIdx + 1).filter((e) => e.op === 'wait').length;
+    assert.ok(waitCount >= tc.minWaits && waitCount <= tc.maxWaits, `${tc.name}: waits=${waitCount}`);
+    assert.equal(harness.log.some((e) => e.op === 'press' && e.action === 'advance' && e.step === 'resume'), false, tc.name);
+    assert.equal(harness.log.some((e) => e.op === 'submit'), false, tc.name);
+    assert.equal(readSendApproval(home, jobId), null, tc.name);
+  }
+
+  {
+    const { home, jobId } = setupLinkedIn(t);
+    const postUploadHtml = '<div componentkey="easyApplyFieldFocus_ea_validation_p2_0_999555444"><p>Portfolio URL*</p><input required="" id="_r_port_" aria-label="Portfolio URL" type="text" value=""></div>';
+    const postUploadHooks = {
+      order: ['contact', 'resume', 'review'],
+      transformHtml: ({ step, html, uploaded }) => (
+        step === 'resume' && uploaded
+          ? html.replace('</div></div></div></div><div><div><hr role="presentation"><footer>', `${postUploadHtml}</div></div></div></div><div><div><hr role="presentation"><footer>`)
+          : html
+      ),
+    };
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    fillApply(home, jobId, { linkedinBrowserFactory: createFakeLinkedInHarness(postUploadHooks).factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    fillApply(home, jobId, { linkedinBrowserFactory: createFakeLinkedInHarness(postUploadHooks).factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    const saved = loadForm(home, jobId);
+    answerQuestion(home, { jobId, questionId: saved.fields.find((f) => f.fieldKey === 'li-999555444').questionId, value: 'https://alex.example.com', scope: 'never' }, { now: NOW });
+    const contPlan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    fillApply(home, jobId, { linkedinBrowserFactory: createFakeLinkedInHarness(postUploadHooks).factory, approvePlan: contPlan.planSha256, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+
+    const hLostOnReread = createFakeLinkedInHarness({
+      order: ['contact', 'resume', 'review'],
+      transformHtml: ({ step, html, uploaded, inputValues, checkedState }) => {
+        if (step !== 'resume' || !uploaded) return html;
+        if (inputValues.get('_r_port_') === 'https://alex.example.com') {
+          checkedState.set('_r_uploaded_', false);
+          checkedState.set('_r_1a_', true);
+        }
+        return html.replace('</div></div></div></div><div><div><hr role="presentation"><footer>', `${postUploadHtml}</div></div></div></div><div><div><hr role="presentation"><footer>`);
+      },
+    });
+    const resLost = fillApply(home, jobId, { linkedinBrowserFactory: hLostOnReread.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(resLost.outcome, 'stopped');
+    assert.equal(resLost.kind, 'upload');
+    assert.match(resLost.reason, /did not show the uploaded CV as the chosen resume/i);
+    assert.equal(hLostOnReread.log.some((e) => e.op === 'press' && e.action === 'advance' && e.step === 'resume'), false);
+    assert.equal(hLostOnReread.log.some((e) => e.op === 'submit'), false);
+    assert.equal(readSendApproval(home, jobId), null);
+  }
+});
+
 test('LinkedIn saves durable partial progress on empty-step interruption, preserves saved questions, avoids false missing input, and enforces CLI --approve-plan', (t) => {
   {
     const { home, jobId } = setupLinkedIn(t);
