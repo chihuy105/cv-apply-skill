@@ -4,9 +4,11 @@ import { createDuplicateIndex } from './dedupe.mjs';
 import { readDescriptionText } from './descriptions.mjs';
 import { hasSearchRules, searchRuleIssue } from './firm-limits.mjs';
 import { withoutJobCopies } from './job-copy.mjs';
+import { hasPriorityRules } from './job-rules.mjs';
 import { canonicalTagKey, extractJobTags, foldDiacritics, isRoleTag, normalizeTag } from './job-tags.mjs';
 import { readLocalCv } from './local-cv.mjs';
 import { normalizeCvUpdatedAt, readGeneratedPdf, readOwnPdf } from './pdf.mjs';
+import { readPriorities } from './priorities.mjs';
 import { MAX_EXPERIENCE_YEARS, isLocalCvId, seniorityFromYears } from './settings.mjs';
 import { UserError, readDocument, readOptionalDocument, withLock, writeDocument } from './store.mjs';
 import { unconfirmedCountryReason } from './board-presets.mjs';
@@ -1785,9 +1787,10 @@ export function decideCvForJobInDocs(home, { profilesDoc, jobsDoc }, input, { jo
   const chosenProfile = (result.profileId ? profiles.find((p) => p && p.id === result.profileId) : null)
     ?? (result.cvId ? profiles.find((p) => p && p.cvId === result.cvId) : null)
     ?? null;
-  if (hasSearchRules(chosenProfile)) {
+  const priorities = home ? readPriorities(home) : null;
+  if (hasSearchRules(chosenProfile) || hasPriorityRules(priorities)) {
     const description = readDescriptionText(home, job);
-    const reason = searchRuleIssue(job, chosenProfile, { description });
+    const reason = searchRuleIssue(job, chosenProfile, { description, priorities });
     return { ...result, searchRules: { ok: reason === null, reason }, saved: !dryRun };
   }
   return { ...result, saved: !dryRun };
