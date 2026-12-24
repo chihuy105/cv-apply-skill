@@ -838,10 +838,24 @@ function reviewAutomaticCandidate(home, job, { description = undefined, rejected
   return [...new Set(reasons)];
 }
 
-function classifyQueuedJob(home, job, { config, profilesDoc, jobsDoc, appsDoc, pendingDoc, heldKeySet, isRouteRejected, rejectedContractLookup = null, now, timeZone }) {
+function firmLimitUnknownReasons(firmLimits) {
+  const reasons = [];
+  for (const item of firmLimits?.unknowns ?? []) {
+    if (item?.dimension === 'jobRules' && Array.isArray(item.unknowns) && item.unknowns.length > 0) {
+      for (const sub of item.unknowns) {
+        if (sub?.reason) reasons.push(sub.reason);
+      }
+    } else if (item?.reason) {
+      reasons.push(item.reason);
+    }
+  }
+  return reasons;
+}
+
+function classifyQueuedJob(home, job, { config, profilesDoc, jobsDoc, appsDoc, pendingDoc, priorities = null, heldKeySet, isRouteRejected, rejectedContractLookup = null, now, timeZone }) {
   if (jobIdentityKeys(job).some((k) => heldKeySet.has(k))) return { bucket: 'held', routeSource: null, evaluation: null };
   if (job.selectedBy === 'manual' || unattendedApplyRoute(job, config, { isRouteRejected }) === null) return { bucket: 'manual', routeSource: null, evaluation: null };
-  const evaluation = evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pendingDoc, job, mode: 'auto', now, timeZone, ignorePacing: true });
+  const evaluation = evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pendingDoc, job, mode: 'auto', now, timeZone, ignorePacing: true, priorities });
   const gateMap = new Map(evaluation.gates.map((g) => [g.gate, g]));
   if (BLOCKED_CHECK_GATES.some((name) => gateMap.get(name)?.ok === false)) return { bucket: 'blocked', routeSource: evaluation.route.source, evaluation };
   if (evaluation.firmLimits.hasFailure || evaluation.firmLimits.hasUnknown) return { bucket: 'blocked', routeSource: evaluation.route.source, evaluation };
@@ -989,7 +1003,7 @@ function runShortlistPicker(home, { max = null, profileIds = [], now = new Date(
   let pendingDoc = dryRun ? readOptionalDocument(home, 'pending') : null;
   const rawCandidates = Object.values(jobsOf(jobsDoc)).filter(isNewJob);
   let candidates = rawCandidates;
-  if (priorities) {
+  if (priorities && Array.isArray(priorities.categories) && priorities.categories.length > 0) {
     const initJobsDoc = jobsDoc;
     const initAppsDoc = appsDoc ?? readDocument(home, 'applications');
     const initPendingDoc = pendingDoc ?? readOptionalDocument(home, 'pending');
@@ -1072,6 +1086,7 @@ function runShortlistPicker(home, { max = null, profileIds = [], now = new Date(
     jobsDoc,
     appsDoc,
     pendingDoc,
+    priorities,
     heldKeySet,
     isRouteRejected,
     rejectedContractLookup,
@@ -1090,7 +1105,7 @@ function runShortlistPicker(home, { max = null, profileIds = [], now = new Date(
     const decision = currentCvDecision(job, { home, profilesDoc });
     if (!decision) continue;
     if (VARIANT_ACTIONS.has(decision.action)) {
-      const ruleIssue = decidedRuleIssue(job, decision, profiles, { description });
+      const ruleIssue = decidedRuleIssue(job, decision, profiles, { description, priorities });
       if (ruleIssue) {
         count(skipped, 'firm-limits');
         addExcluded(job, 'firm-limits', ruleIssue);
@@ -1107,7 +1122,7 @@ function runShortlistPicker(home, { max = null, profileIds = [], now = new Date(
       continue;
     }
     if (decision.needsReview === true || decision.unverifiedExternalCandidate === true) {
-      const ruleIssue = decidedRuleIssue(job, decision, profiles, { description });
+      const ruleIssue = decidedRuleIssue(job, decision, profiles, { description, priorities });
       if (ruleIssue) {
         count(skipped, 'firm-limits');
         addExcluded(job, 'firm-limits', ruleIssue);
@@ -1140,7 +1155,7 @@ function runShortlistPicker(home, { max = null, profileIds = [], now = new Date(
   for (const cand of preGateCandidates) {
     const { job, profile, decision } = cand;
     const probe = { ...job, status: 'potential', selectedProfileId: profile.id };
-    const evaluation = evaluateGates({ home, config: pickerConfig, profilesDoc, jobsDoc, appsDoc, pendingDoc, job: probe, mode: 'auto', now, timeZone, ignorePacing: true });
+    const evaluation = evaluateGates({ home, config: pickerConfig, profilesDoc, jobsDoc, appsDoc, pendingDoc, job: probe, mode: 'auto', now, timeZone, ignorePacing: true, priorities });
     const nonFirmGates = evaluation.route.source === 'linkedin'
       ? ['source', 'cv', 'blocklist', 'duplicate', 'company', 'form']
       : ['source', 'cv', 'blocklist', 'duplicate', 'company'];
@@ -1159,7 +1174,7 @@ function runShortlistPicker(home, { max = null, profileIds = [], now = new Date(
     }
     if (evaluation.firmLimits.hasUnknown) {
       count(skipped, 'needs-review');
-      const extraReasons = evaluation.firmLimits.unknowns.map((item) => item.reason).filter(Boolean);
+      const extraReasons = firmLimitUnknownReasons(evaluation.firmLimits);
       if (needsReview.length < MAX_LISTED) {
         needsReview.push(reviewSummary(job, decision, extraReasons));
       }
@@ -1232,7 +1247,7 @@ function runShortlistPicker(home, { max = null, profileIds = [], now = new Date(
     return 'selected';
   };
 
-  if (priorities) {
+  if (priorities && Array.isArray(priorities.categories) && priorities.categories.length > 0) {
     const usedCounts = countPriorityUsedToday({
       priorities,
       applicationsDoc: appsDoc,
@@ -1726,7 +1741,7 @@ export function previewAutopilot(home, { max = null, profileIds = [], now = new 
   const deferredByLimit = [];
   let limitQueue = combinedPool;
 
-  if (priorities) {
+  if (priorities && Array.isArray(priorities.categories) && priorities.categories.length > 0) {
     const usedCounts = countPriorityUsedToday({
       priorities,
       applicationsDoc: appsDoc,
@@ -1880,7 +1895,7 @@ export function previewAutopilot(home, { max = null, profileIds = [], now = new 
       reasons.push(...evaluation.firmLimits.failures.map((item) => item.reason).filter(Boolean));
     }
     if (reasons.length === 0 && evaluation?.firmLimits?.hasUnknown) {
-      reasons.push(...evaluation.firmLimits.unknowns.map((item) => item.reason).filter(Boolean));
+      reasons.push(...firmLimitUnknownReasons(evaluation.firmLimits));
     }
     if (Array.isArray(reviewReasons) && reviewReasons.length > 0) {
       reasons.push(...reviewReasons);
@@ -1976,6 +1991,7 @@ function parseSince(raw, now) {
 
 export function reportAutopilot(home, { since = null, now = new Date().toISOString(), timeZone = systemTimeZone(), readiness: givenReadiness = null, status: givenStatus = null, agentBrowserVersion = undefined } = {}) {
   const from = parseSince(since, now);
+  const priorities = readPriorities(home);
   const config = readDocument(home, 'config');
   const profilesDoc = readOptionalDocument(home, 'profiles');
   const jobsDoc = readDocument(home, 'jobs');
@@ -2048,7 +2064,7 @@ export function reportAutopilot(home, { since = null, now = new Date().toISOStri
       const decision = resolved.decision;
       if (!decision || decision.action !== 'use') return null;
       if (decision.needsReview === true || decision.unverifiedExternalCandidate === true) {
-        if (decidedRuleIssue(job, decision, profileList, { description })) return null;
+        if (decidedRuleIssue(job, decision, profileList, { description, priorities })) return null;
         return reviewSummary(job, decision);
       }
       const jobCompanyKey = companyKey(job.company);
@@ -2058,10 +2074,10 @@ export function reportAutopilot(home, { since = null, now = new Date().toISOStri
           ? profileList.find((item) => item && item.id === decision.profileId && item.cvId === decision.cvId)
           : profileList.find((item) => item && item.cvId === decision.cvId);
         if (profile) {
-          const firmLimits = evaluateFirmLimits({ job, profile, description, applicantLocation: applicantOf(config)?.location ?? null, now, timeZone });
+          const firmLimits = evaluateFirmLimits({ job, profile, description, priorities, applicantLocation: applicantOf(config)?.location ?? null, now, timeZone });
           if (firmLimits.hasFailure) return null;
           if (firmLimits.hasUnknown) {
-            const extraReasons = firmLimits.unknowns.map((item) => item.reason).filter(Boolean);
+            const extraReasons = firmLimitUnknownReasons(firmLimits);
             return reviewSummary(job, decision, extraReasons);
           }
           const roleRepostReasons = reviewAutomaticCandidate(home, job, { description, rejectedContractLookup });
@@ -2086,6 +2102,7 @@ export function reportAutopilot(home, { since = null, now = new Date().toISOStri
     jobsDoc,
     appsDoc,
     pendingDoc,
+    priorities,
     heldKeySet,
     isRouteRejected,
     rejectedContractLookup,

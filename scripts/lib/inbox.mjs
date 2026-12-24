@@ -20,6 +20,7 @@ import { jobRuleIssue, searchRuleIssue } from './firm-limits.mjs';
 import { CASE_NETWORK, CASE_REFUSED, linkedinRestStatus } from './linkedin-guard.mjs';
 import { FLAGGED_COPY_WARNING, JOB_COPY_DRIFT_REASONS, approvedCopyDrift, jobCopyOf, jobCopySettings, jobCopyState, stripHidden } from './job-copy.mjs';
 import { normalizeCvUpdatedAt, readGeneratedPdf } from './pdf.mjs';
+import { readPriorities } from './priorities.mjs';
 import {
   bankOf,
   categoryOfText,
@@ -854,6 +855,7 @@ export function planInboxPush(home, { account, jobIds = [], prepare = false, now
       .sort((a, b) => String(a.id).localeCompare(String(b.id)));
   }
 
+  const priorities = readPriorities(home);
   const calls = [];
   const skippedJobs = [];
 
@@ -900,8 +902,8 @@ export function planInboxPush(home, { account, jobIds = [], prepare = false, now
       ? profiles.find((item) => item && item.id === job.selectedProfileId) ?? null
       : (decision?.cvId ? profiles.find((item) => item && item.cvId === decision.cvId) ?? null : null);
     const ruleIssue = profile
-      ? searchRuleIssue(job, profile, { description: fullDescription })
-      : jobRuleIssue(job, profiles, { description: fullDescription });
+      ? searchRuleIssue(job, profile, { description: fullDescription, priorities })
+      : jobRuleIssue(job, profiles, { description: fullDescription, priorities });
     if (ruleIssue) {
       skippedJobs.push({ jobId, reason: 'outside-search-rules', detail: ruleIssue });
       continue;

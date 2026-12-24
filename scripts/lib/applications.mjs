@@ -5,6 +5,7 @@ import { sanitizeOutboundUrl, scrubSecretsFromText } from './data-privacy.mjs';
 import { createDuplicateIndex, duplicateKey, normalizeText } from './dedupe.mjs';
 import { readDescriptionText } from './descriptions.mjs';
 import { evaluateFirmLimits, hasSearchRules, jobRuleIssue, searchRuleIssue } from './firm-limits.mjs';
+import { hasPriorityRules } from './job-rules.mjs';
 import { jobKey, normalizeTitle } from './jobs.mjs';
 import { applicantOf, hasLocalPrefix, normalizeCompanyName } from './settings.mjs';
 import { collectAppliedKeys, detectManualSite, findCanonicalJob, hashId, identifyJobUrl, jobIdentityKeys, jobSiteOf, publicRoute, selectFormRoute } from './sources.mjs';
@@ -249,7 +250,7 @@ function companyMatches(company, query) {
 }
 
 export function listJobs(home, { statuses = [], company = null, limit = null, ranked = false, now = new Date().toISOString(), timeZone = systemTimeZone() } = {}) {
-  const priorities = ranked === true ? readPriorities(home) : null;
+  const priorities = readPriorities(home);
   const statusSet = parseStatusFilters(statuses, JOB_STATUSES, 'status');
   const companyQuery = cleanLine(company, 'company', MAX_COMPANY, false);
   const parsedLimit = parseLimit(limit);
@@ -286,7 +287,7 @@ export function listJobs(home, { statuses = [], company = null, limit = null, ra
       if (penCmp !== 0) return penCmp;
       return baseCompare(a, b);
     });
-    if (priorities) {
+    if (priorities && Array.isArray(priorities.categories) && priorities.categories.length > 0) {
       const usedCounts = countPriorityUsedToday({
         priorities,
         applicationsDoc: readOptionalDocument(home, 'applications'),
@@ -309,7 +310,7 @@ export function listJobs(home, { statuses = [], company = null, limit = null, ra
   const selected = parsedLimit === null ? orderedJobs : orderedJobs.slice(0, parsedLimit);
   const profilesDoc = readOptionalDocument(home, 'profiles') ?? { profiles: [] };
   const profiles = Array.isArray(profilesDoc.profiles) ? profilesDoc.profiles : [];
-  const rulesActive = profiles.some(hasSearchRules);
+  const rulesActive = profiles.some(hasSearchRules) || hasPriorityRules(priorities);
   const summarized = selected.map((job) => {
     const summary = summarizeJob(job, { home, profilesDoc });
     const fb = feedbackFor(job);
@@ -320,7 +321,7 @@ export function listJobs(home, { statuses = [], company = null, limit = null, ra
     const status = job.status ?? 'new';
     if (rulesActive && (status === 'new' || status === 'potential')) {
       const description = home ? readDescriptionText(home, job) : null;
-      const skipReason = jobRuleIssue(job, profiles, { description });
+      const skipReason = jobRuleIssue(job, profiles, { description, priorities });
       if (skipReason !== null) summary.skipReason = skipReason;
     }
     return summary;
@@ -355,10 +356,11 @@ function cleanJobIdList(jobIds, label) {
   return out;
 }
 
-export function selectJobsInDocs(home, { profilesDoc, jobsDoc }, jobIds, profileId, { now = new Date().toISOString(), unattended = false, enforceRules = true, dryRun = false } = {}) {
+export function selectJobsInDocs(home, { profilesDoc, jobsDoc }, jobIds, profileId, { now = new Date().toISOString(), unattended = false, enforceRules = true, dryRun = false, priorities = undefined } = {}) {
   const ids = cleanJobIdList(jobIds, 'job select');
   const cleanProfileId = cleanOptionalId(profileId, 'profileId', 100);
   if (!cleanProfileId) throw new UserError('job select needs --profile <id>.');
+  const resolvedPriorities = priorities !== undefined ? priorities : (home ? readPriorities(home) : null);
 
   const profiles = Array.isArray(profilesDoc?.profiles) ? profilesDoc.profiles : [];
   const profile = profiles.find((item) => item && item.id === cleanProfileId);
@@ -389,7 +391,7 @@ export function selectJobsInDocs(home, { profilesDoc, jobsDoc }, jobIds, profile
     }
     if (enforceRules === true && unattended !== true) {
       const description = home ? readDescriptionText(home, job) : null;
-      const ruleIssue = searchRuleIssue(job, profile, { description });
+      const ruleIssue = searchRuleIssue(job, profile, { description, priorities: resolvedPriorities });
       if (ruleIssue) {
         if (cvRecomputed && !dryRun) writeDocument(home, 'jobs', jobsDoc);
         throw new UserError(`${ruleIssue} You can change the profile's rules, or apply by hand with apply handoff ${job.id} --profile ${profile.id} --allow-firm-limits.`);
@@ -434,6 +436,7 @@ export function selectJobsInDocs(home, { profilesDoc, jobsDoc }, jobIds, profile
           job,
           profile,
           description: home ? readDescriptionText(home, job) : null,
+          priorities: resolvedPriorities,
           applicantLocation,
           now,
         });
