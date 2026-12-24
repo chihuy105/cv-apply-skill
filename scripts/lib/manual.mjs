@@ -34,6 +34,7 @@ export function parseManualJob(input) {
   const title = cleanLine(input.title, 'title', 300, true);
   const company = cleanLine(input.company, 'company', 200, true);
   const location = cleanLine(input.location, 'location', 200, false);
+  const salary = cleanLine(input.salary, 'salary', 200, false);
   const workType = input.workType === undefined || input.workType === null ? null : input.workType;
   if (workType !== null && !WORK_TYPES.includes(workType)) throw new UserError(`workType must be one of: ${WORK_TYPES.join(', ')}.`);
   const description = pastedDescription(input.description);
@@ -45,6 +46,7 @@ export function parseManualJob(input) {
     url: null,
   };
   const card = { id: identity.sourceId, source: identity.source, url: identity.url, title, company, location, workType, postedAt: null, easyApply: null, origin: 'manual' };
+  if (salary !== null) card.salary = salary;
   if (identity.board !== undefined) card.board = identity.board;
   if (identity.source === 'manual' && identity.url) {
     const detected = detectManualSite(identity.url);

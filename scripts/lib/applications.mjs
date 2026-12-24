@@ -218,6 +218,7 @@ function summarizeJob(job, options = null) {
     title: job.title ?? null,
     company: job.company ?? null,
     location: job.location ?? null,
+    ...(typeof job.salary === 'string' && job.salary ? { salary: job.salary } : {}),
     url: job.url ?? null,
     ...(hasAltEmployer ? { applyRoute: publicRoute(employer) } : {}),
     status: job.status ?? 'new',
