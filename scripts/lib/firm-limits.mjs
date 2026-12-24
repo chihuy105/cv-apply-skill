@@ -803,6 +803,10 @@ export function evaluatePresenceLimit({ job, profile, description = null, applic
     reason = `This job asks for office visits, and cv-apply cannot tell where the office is; check with the user whether someone in ${ownText} can take it.`;
   } else if (res.cause === 'timezone') {
     reason = `This job asks for work in a time zone outside ${ownText}; check with the user.`;
+  } else if (res.cause === 'title') {
+    reason = `This job title names ${places}, and your saved location and work countries are ${ownText}; check with the user whether someone in ${ownText} can take it.`;
+  } else if (res.cause === 'client') {
+    reason = `This job mentions clients or partners in ${places}, and your saved location and work countries are ${ownText}; check with the user whether someone in ${ownText} can take it.`;
   }
 
   return result('unknown', { cause: res.cause, countries: res.countries, regions: res.regions }, reason);

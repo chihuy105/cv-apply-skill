@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { bindApplicationsAccount, listJobs, selectJobs } from '../scripts/lib/applications.mjs';
 import { beginSubmit, issueToken, prepareApply } from '../scripts/lib/apply.mjs';
-import { reportAutopilot, shortlistAutopilot } from '../scripts/lib/autopilot.mjs';
+import { previewAutopilot, reportAutopilot, shortlistAutopilot } from '../scripts/lib/autopilot.mjs';
 import { buildCvDecisionRecord, decideCvForJob } from '../scripts/lib/cv-match.mjs';
 import { writeJobDescription } from '../scripts/lib/descriptions.mjs';
 import { evaluateFirmLimits, evaluateWorkRightLimit } from '../scripts/lib/firm-limits.mjs';
@@ -1018,4 +1018,268 @@ test('G. stages keep region-bound jobs out of autopilot shortlist and unattended
       assistedPlan.firmLimits.warnings.some((w) => w.startsWith('Check with the user: ') && w.includes('United Kingdom')),
     );
   }
+});
+
+test('H. title markers, residence/based-in wording, client-country wording, alias-aware city matching, and autopilot integration', (t) => {
+  const ownCountries = ['VN'];
+  const applicantLocation = 'Ho Chi Minh, Vietnam';
+
+  // 1. Title country / region / "X only" markers
+  const mynTitleRes = evaluatePresence({
+    job: { title: 'Senior AI Engineer - UK', location: 'Remote', workType: 'remote' },
+    description: 'Working with consultancies across the United Kingdom on production AI systems.',
+    ownCountries,
+    applicantLocation,
+  });
+  assert.equal(mynTitleRes.status, 'unknown');
+  assert.equal(mynTitleRes.cause, 'title');
+  assert.deepEqual(mynTitleRes.countries, ['GB']);
+
+  const ukDottedRes = evaluatePresence({
+    job: { title: 'Senior AI Engineer - U.K.', location: 'Remote', workType: 'remote' },
+    description: 'Remote engineering role.',
+    ownCountries,
+    applicantLocation,
+  });
+  assert.equal(ukDottedRes.status, 'unknown');
+  assert.equal(ukDottedRes.cause, 'title');
+  assert.deepEqual(ukDottedRes.countries, ['GB']);
+
+  const munichRes = evaluatePresence({
+    job: { title: 'Senior Engineer - München', location: 'Remote', workType: 'remote' },
+    description: 'Remote engineering role.',
+    ownCountries,
+    applicantLocation,
+  });
+  assert.equal(munichRes.status, 'unknown');
+  assert.equal(munichRes.cause, 'title');
+  assert.deepEqual(munichRes.countries, ['DE']);
+
+  const ukOnlyRes = evaluatePresence({
+    job: { title: 'Senior AI Engineer - UK only', location: 'Remote', workType: 'remote' },
+    description: 'Remote engineering role.',
+    ownCountries,
+    applicantLocation,
+  });
+  assert.equal(ukOnlyRes.status, 'unknown');
+  assert.equal(ukOnlyRes.cause, 'title');
+  assert.deepEqual(ukOnlyRes.countries, ['GB']);
+
+  const emeaRes = evaluatePresence({
+    job: { title: 'Senior AI Engineer (EMEA)', location: 'Remote', workType: 'remote' },
+    description: 'Remote engineering role.',
+    ownCountries,
+    applicantLocation,
+  });
+  assert.equal(emeaRes.status, 'unknown');
+  assert.equal(emeaRes.cause, 'title');
+  assert.deepEqual(emeaRes.regions, ['EMEA']);
+
+  const apacPass = evaluatePresence({
+    job: { title: 'Senior Forward Deployed Engineer, APAC', location: 'Remote', workType: 'remote' },
+    description: 'Remote engineering role.',
+    ownCountries,
+    applicantLocation,
+  });
+  assert.equal(apacPass.status, 'pass');
+
+  const neutralPass = evaluatePresence({
+    job: { title: 'Senior AI Engineer', location: 'Remote', workType: 'remote' },
+    description: 'Build production AI services.',
+    ownCountries,
+    applicantLocation,
+  });
+  assert.equal(neutralPass.status, 'pass');
+
+  for (const title of ['EU Mixed Engineer', 'APAC Sales Operations Lead', 'Vietnam Market Analyst']) {
+    const res = evaluatePresence({
+      job: { title, location: 'Remote', workType: 'remote' },
+      description: 'Build production services.',
+      ownCountries,
+      applicantLocation,
+    });
+    assert.equal(res.status, 'pass', title);
+  }
+
+  const nycTitle = evaluatePresence({
+    job: { title: 'Senior Engineer (New York City)', location: 'Remote', workType: 'remote' },
+    description: 'Remote engineering role.',
+    ownCountries,
+    applicantLocation,
+  });
+  assert.equal(nycTitle.status, 'unknown');
+  assert.equal(nycTitle.cause, 'title');
+  assert.deepEqual(nycTitle.countries, ['US']);
+
+  const hcmcCityTitle = evaluatePresence({
+    job: { title: 'Senior Engineer (Ho Chi Minh City)', location: 'Vietnam', workType: 'remote' },
+    description: 'Remote engineering role.',
+    ownCountries,
+    applicantLocation: 'Ho Chi Minh City, Vietnam',
+  });
+  assert.equal(hcmcCityTitle.status, 'pass');
+
+  // 2. Description residence / based-in wording
+  for (const desc of [
+    'UK residence is required.',
+    'Candidates must hold residence in the UK.',
+    'We are hiring a UK-based Senior AI Engineer.',
+  ]) {
+    const res = evaluatePresence({
+      job: { title: 'Senior AI Engineer', location: 'Remote', workType: 'remote' },
+      description: desc,
+      ownCountries,
+      applicantLocation,
+    });
+    assert.equal(res.status, 'unknown', desc);
+    assert.equal(res.cause, 'based', desc);
+    assert.deepEqual(res.countries, ['GB'], desc);
+  }
+
+  for (const desc of [
+    'No UK residence required.',
+    'Based in London, we build fintech tools.',
+  ]) {
+    const res = evaluatePresence({
+      job: { title: 'Senior AI Engineer', location: 'Remote', workType: 'remote' },
+      description: desc,
+      ownCountries,
+      applicantLocation,
+    });
+    assert.equal(res.status, 'pass', desc);
+  }
+
+  // 3. Client-country wording
+  for (const desc of [
+    'Remote role working with consultancies across the United Kingdom.',
+    'Remote role supporting our UK client.',
+  ]) {
+    const res = evaluatePresence({
+      job: { title: 'Senior AI Engineer', location: 'Remote', workType: 'remote' },
+      description: desc,
+      ownCountries,
+      applicantLocation,
+    });
+    assert.equal(res.status, 'unknown', desc);
+    assert.equal(res.cause, 'client', desc);
+    assert.deepEqual(res.countries, ['GB'], desc);
+  }
+
+  const globalClientPass = evaluatePresence({
+    job: { title: 'Senior AI Engineer', location: 'Remote', workType: 'remote' },
+    description: 'Serving global clients in London and New York.',
+    ownCountries,
+    applicantLocation,
+  });
+  assert.equal(globalClientPass.status, 'pass');
+
+  // 4. Alias-aware city matching
+  assert.equal(
+    evaluatePresence({
+      job: { title: 'Senior Flutter Engineer - HCMC', location: 'Vietnam', workType: 'remote' },
+      description: 'Remote role.',
+      ownCountries,
+      applicantLocation,
+    }).status,
+    'pass',
+  );
+  assert.equal(
+    evaluatePresence({
+      job: { title: 'Senior Flutter Engineer', location: 'Vietnam', workType: 'remote' },
+      description: 'Must be based in HCMC.',
+      ownCountries,
+      applicantLocation,
+    }).status,
+    'pass',
+  );
+  assert.equal(
+    evaluatePresence({
+      job: { title: 'Senior Flutter Engineer [HCM/Hanoi]', location: 'Vietnam', workType: 'remote' },
+      description: 'Remote role.',
+      ownCountries,
+      applicantLocation,
+    }).status,
+    'pass',
+  );
+  const hanoiHeld = evaluatePresence({
+    job: { title: 'Senior Flutter Engineer - Hanoi', location: 'Vietnam', workType: 'remote' },
+    description: 'Remote role.',
+    ownCountries,
+    applicantLocation,
+  });
+  assert.equal(hanoiHeld.status, 'unknown');
+  assert.equal(hanoiHeld.cause, 'title');
+  assert.deepEqual(hanoiHeld.countries, ['VN']);
+
+  // 5. Firm limits & autopilot integration (shortlistAutopilot + previewAutopilot)
+  const home = setupProfileWorld(t);
+  const profile = readDocument(home, 'profiles').profiles[0];
+
+  const mynLimits = evaluateFirmLimits({
+    job: { title: 'Senior AI Engineer - UK', location: 'Remote', workType: 'remote', postedAt: '2026-12-09' },
+    profile,
+    description: 'Flutter Dart mobile engineer working with consultancies across the United Kingdom.',
+    applicantLocation,
+    now: NOW,
+    timeZone: TZ,
+  });
+  assert.equal(mynLimits.hasFailure, false);
+  assert.equal(mynLimits.checks.presence.status, 'unknown');
+  assert.equal(mynLimits.checks.presence.observed.cause, 'title');
+  assert.ok(mynLimits.reviewWarnings.some((w) => w.includes('This job title names United Kingdom')));
+
+  const clientLimits = evaluateFirmLimits({
+    job: { title: 'Senior AI Engineer', location: 'Remote', workType: 'remote', postedAt: '2026-12-09' },
+    profile,
+    description: 'Flutter Dart mobile engineer supporting our UK client.',
+    applicantLocation,
+    now: NOW,
+    timeZone: TZ,
+  });
+  assert.equal(clientLimits.hasFailure, false);
+  assert.equal(clientLimits.checks.presence.status, 'unknown');
+  assert.equal(clientLimits.checks.presence.observed.cause, 'client');
+  assert.ok(clientLimits.reviewWarnings.some((w) => w.includes('This job mentions clients or partners in United Kingdom')));
+
+  seedJob(home, {
+    id: 'greenhouse:6201',
+    title: 'Senior AI Engineer - UK',
+    location: 'Remote',
+    workType: 'remote',
+    company: 'Myn',
+  }, {
+    description: 'Flutter Dart mobile engineer working with consultancies across the United Kingdom.',
+    withDecision: true,
+  });
+  seedJob(home, {
+    id: 'greenhouse:6202',
+    title: 'Senior AI Engineer',
+    location: 'Remote',
+    workType: 'remote',
+    company: 'ClientCo',
+  }, {
+    description: 'Flutter Dart mobile engineer supporting our UK client.',
+    withDecision: true,
+  });
+  seedJob(home, {
+    id: 'greenhouse:6203',
+    title: 'Senior Flutter Engineer [HCM/Hanoi]',
+    location: 'Vietnam',
+    workType: 'remote',
+    company: 'VietCo',
+  }, {
+    description: 'Flutter Dart mobile engineer building iOS and Android apps.',
+    withDecision: true,
+  });
+
+  const preview = previewAutopilot(home, { max: 10, now: NOW, timeZone: TZ });
+  const shortlist = shortlistAutopilot(home, { max: 10, now: NOW, timeZone: TZ });
+
+  assert.deepEqual(preview.wouldAttempt.map((j) => j.jobId), ['greenhouse:6203']);
+  assert.deepEqual(shortlist.selected.map((j) => j.jobId), ['greenhouse:6203']);
+  assert.deepEqual(preview.heldForReview.map((j) => j.jobId).sort(), ['greenhouse:6201', 'greenhouse:6202']);
+  assert.deepEqual(shortlist.needsReview.map((j) => j.jobId).sort(), ['greenhouse:6201', 'greenhouse:6202']);
+  assert.equal(preview.excluded.some((e) => e.jobId === 'greenhouse:6201' && e.reason !== 'needs-review'), false);
+  assert.equal(shortlist.excluded.find((e) => e.jobId === 'greenhouse:6201').reason, 'needs-review');
+  assert.equal(shortlist.excluded.find((e) => e.jobId === 'greenhouse:6202').reason, 'needs-review');
 });
