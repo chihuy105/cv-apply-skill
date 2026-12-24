@@ -257,7 +257,7 @@ const USAGE = `Usage: cv-apply <command>
   board remove-preset <vietnam-it|apac-remote-it>...
   source on <itviec|topdev>
   source off <itviec|topdev>
-  source read itviec --live (--search <keyword> | --url <jobUrl>) [--accept-risk]
+  source read itviec --live (--search <keyword> [--pick <jobUrl>]... | --url <jobUrl>) [--accept-risk]
   source discard-profile itviec
   source list
   inbox status
@@ -549,6 +549,9 @@ async function run(argv) {
   }
   if (values.live === true && !(command === 'source' && sub === 'read') && !(command === 'apply' && sub === 'itviec' && rest.length === 1)) {
     throw new UserError('--live applies only to source read itviec and apply itviec <jobId>.');
+  }
+  if (values.pick !== undefined && !(command === 'source' && sub === 'read')) {
+    throw new UserError('--pick applies only to source read itviec.');
   }
   if (values.plain === true && !(command === 'autopilot' && sub === 'preview' && rest.length === 0)) {
     throw new UserError('--plain applies only to autopilot preview.');
@@ -1426,7 +1429,7 @@ async function run(argv) {
         throw new UserError('source check is retired; ITviec no longer opens an agent-browser check window. Use source read itviec --live (--search <keyword> | --url <jobUrl>) in a live Claude Code chat with Claude in Chrome, or paste the job link and description with job add.');
       }
       if (sub === 'read' && rest.length === 1) {
-        const allowedSourceReadOptions = new Set(['live', 'search', 'url', 'accept-risk', 'unattended']);
+        const allowedSourceReadOptions = new Set(['live', 'search', 'url', 'pick', 'accept-risk', 'unattended']);
         for (const [key, value] of Object.entries(values)) {
           if (value !== undefined && !allowedSourceReadOptions.has(key)) {
             throw new UserError(`--${key} is not accepted by source read itviec.`);
@@ -1442,6 +1445,7 @@ async function run(argv) {
           unattended: values.unattended === true,
           search: values.search,
           url: values.url,
+          pick: values.pick,
           acceptRisk: values['accept-risk'] === true,
         }));
         print(outcome.result);

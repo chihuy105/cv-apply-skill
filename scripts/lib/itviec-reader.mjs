@@ -4,14 +4,16 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readSync, renameSync,
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { keywordText } from './ats.mjs';
+import { keywordText, titleMatches } from './ats.mjs';
 import { MAX_DESCRIPTION, cleanDescription } from './descriptions.mjs';
+import { normalizeFirmLimits } from './firm-limits.mjs';
+import { searchWorkTypes } from './location.mjs';
 import { addManualJob, parseManualJob } from './manual.mjs';
 import { safeJobId, safeReportText } from './safe-report.mjs';
 import { WORK_TYPES, listSources, slugify } from './settings.mjs';
 import { ITVIEC_JOB_SLUG, identifyJobUrl } from './sources.mjs';
-import { SCHEMA_VERSION, UserError, persistRunRecord, readDocument, updateDocument } from './store.mjs';
-import { MIN_ITVIEC_DESCRIPTION_CHARS, looksLikeCheck, searchUrlFor } from './vn-boards.mjs';
+import { SCHEMA_VERSION, UserError, persistRunRecord, readDocument, readOptionalDocument, updateDocument } from './store.mjs';
+import { MIN_ITVIEC_DESCRIPTION_CHARS, looksLikeCheck, searchUrlFor, workTypeOf } from './vn-boards.mjs';
 
 export const ITVIEC_ORIGIN = 'https://itviec.com';
 export const ITVIEC_LIST_PATH = '/it-jobs';
@@ -27,6 +29,8 @@ export const MAX_ITVIEC_KEYWORD = 120;
 export const MAX_ITVIEC_SALARY = 200;
 export const MAX_ITVIEC_SEARCH_CARDS = 60;
 export const MAX_ITVIEC_SEARCH_DETAILS = 2;
+export const MAX_ITVIEC_PICKS = MAX_ITVIEC_SEARCH_DETAILS;
+export const MAX_ITVIEC_ALREADY_READ_LISTED = 60;
 export const MAX_ITVIEC_NAVIGATIONS_SEARCH = 3;
 export const MAX_ITVIEC_NAVIGATIONS_URL = 1;
 export const MIN_ITVIEC_NAV_DELAY_MS = 5000;
@@ -82,6 +86,14 @@ const LIST_JOB_KEYS = new Set(['url', 'title', 'company', 'location', 'workType'
 const DETAIL_JOB_KEYS = new Set(['url', 'title', 'company', 'location', 'workType', 'salary', 'pageTitle', 'description']);
 const SIGN_IN_SALARY_ACTION_RE = /(?<![\p{L}\p{N}])(?:sign[\s-]?in|log[\s-]?in|đăng\s*nhập|dang\s*nhap)(?![\p{L}\p{N}])/iu;
 const SIGN_IN_SALARY_PAY_RE = /(?<![\p{L}\p{N}])(?:salary|pay|mức\s*lương|muc\s*luong|lương|luong)(?![\p{L}\p{N}])/iu;
+const NOT_SHOWN_RE = /^not[\s-]+shown(?:\s+on\s+the\s+card)?$/i;
+const DEFAULT_PAGE_ORDER = Object.freeze(['remote', 'unknown', 'hybrid', 'onsite']);
+const PAGE_ORDER_LABELS = Object.freeze({
+  remote: 'cards stated remote',
+  unknown: 'cards whose work type is not shown or not read',
+  hybrid: 'hybrid',
+  onsite: 'onsite',
+});
 
 const CI_ENV_KEYS = [
   'CI',
@@ -641,23 +653,81 @@ export function checkAttendedHost({
   return { ok: false, code: 'no-live-terminal', reason: UNSUPPORTED_HOST_MESSAGE };
 }
 
-export function buildItviecReaderPrompt(request) {
+function normalizeReaderGuidance(guidance) {
+  const alreadyRead = [];
+  const seenAlreadyRead = new Set();
+  if (Array.isArray(guidance?.alreadyRead)) {
+    for (const raw of guidance.alreadyRead) {
+      const addr = itviecJobAddress(raw);
+      if (addr && !seenAlreadyRead.has(addr)) {
+        seenAlreadyRead.add(addr);
+        alreadyRead.push(addr);
+        if (alreadyRead.length >= MAX_ITVIEC_ALREADY_READ_LISTED) break;
+      }
+    }
+  }
+  const picks = [];
+  const seenPicks = new Set();
+  if (Array.isArray(guidance?.picks)) {
+    for (const raw of guidance.picks) {
+      const addr = itviecJobAddress(raw);
+      if (addr && !seenPicks.has(addr)) {
+        seenPicks.add(addr);
+        picks.push(addr);
+        if (picks.length >= MAX_ITVIEC_PICKS) break;
+      }
+    }
+  }
+  const excludedSet = new Set(
+    Array.isArray(guidance?.excludedWorkTypes)
+      ? guidance.excludedWorkTypes.filter((wt) => WORK_TYPES.includes(wt))
+      : [],
+  );
+  const excludedWorkTypes = WORK_TYPES.filter((wt) => excludedSet.has(wt));
+  const rawOrder = Array.isArray(guidance?.pageOrder)
+    ? guidance.pageOrder.filter((entry) => DEFAULT_PAGE_ORDER.includes(entry) && !excludedSet.has(entry))
+    : [];
+  const pageOrder = rawOrder.length > 0
+    ? [...new Set(rawOrder)]
+    : DEFAULT_PAGE_ORDER.filter((entry) => !excludedSet.has(entry));
+  return { alreadyRead, pageOrder, excludedWorkTypes, picks };
+}
+
+export function buildItviecReaderPrompt(request, guidance = {}) {
+  const normalizedGuidance = normalizeReaderGuidance(guidance);
   const targetLine = request.mode === 'search'
     ? `Target search URL (open this URL first): ${request.searchUrl}`
     : `Target job URL (open only this exact URL): ${request.url}`;
   const budgetLine = request.mode === 'search'
-    ? `Read only that loaded first search list page (use mcp__claude-in-chrome__read_page so you capture every visible card's canonical https://itviec.com/it-jobs/<slug>-<digits> URL, title, company, location, workType, and salary without losing links) and extract EVERY job card visible on that loaded first list page into "jobs" (up to ${MAX_ITVIEC_SEARCH_CARDS} cards — not only the 1 or 2 jobs whose detail pages you open; never invent cards, so if the loaded list page genuinely shows only 0 or 1 job card return only what is visible). Open at most ${MAX_ITVIEC_SEARCH_DETAILS} canonical job detail pages (https://itviec.com/it-jobs/<slug>-<digits>) into "details". Do NOT load extra list pages, click pagination or filters, or scroll beyond the loaded first list page.`
+    ? `Read only that loaded first search list page (use mcp__claude-in-chrome__read_page with "filter":"all", never "interactive", because on a card the title and company are links while the place and the work type are plain text; when the output says it was cut, read the rest of the list with ref_id, and when a card's place or work type is still missing, call mcp__claude-in-chrome__get_page_text once on the same list page and match by title and company without leaving the list page or taking a card's field from the panel beside the list) and extract EVERY job card visible on that loaded first list page into "jobs" (up to ${MAX_ITVIEC_SEARCH_CARDS} cards - not only the 1 or 2 jobs whose detail pages you open; never invent cards, so if the loaded list page genuinely shows only 0 or 1 job card return only what is visible). Open at most ${MAX_ITVIEC_SEARCH_DETAILS} canonical job detail pages (https://itviec.com/it-jobs/<slug>-<digits>) into "details". Do NOT load extra list pages, click pagination or filters, or scroll beyond the loaded first list page.`
     : 'Read only that single exact job detail page.';
   const rule1 = request.mode === 'search'
     ? '1. Navigate first to the target search URL on https://itviec.com/it-jobs (ITviec may answer with one of its own job-list pages under https://itviec.com/it-jobs/... or https://itviec.com/viec-lam-it/...), then visit at most 2 canonical job links under https://itviec.com/it-jobs/<slug>-<digits>. Never navigate to any other host or path.'
     : '1. Use only the target job URL on https://itviec.com/it-jobs/<slug>-<digits>. Never visit any other host or path.';
   const schemaLine = request.mode === 'search'
-    ? 'If ok, return ONLY JSON (use JSON null when location, workType, or salary is unknown, workType must be "onsite", "hybrid", "remote", or null, and for salary copy the pay text shown on the card/page or use null if pay is not shown or says a sign-in prompt such as "Sign in to view salary" or "Đăng nhập để xem mức lương"): {"status":"ok","closedTab":true,"listUrl":"<observed URL>","listTitle":"<page title>","jobs":[{"url":"https://itviec.com/it-jobs/<slug>-<digits>","title":"<title>","company":"<company>","location":null,"workType":null,"salary":null}],"details":[{"url":"https://itviec.com/it-jobs/<slug>-<digits>","title":"<title>","company":"<company>","location":null,"workType":null,"salary":null,"pageTitle":"<page title>","description":"<plain job description text>"}]}.'
-    : 'If ok, return ONLY JSON (use JSON null when location, workType, or salary is unknown, workType must be "onsite", "hybrid", "remote", or null, and for salary copy the pay text shown on the page or use null if pay is not shown or says a sign-in prompt such as "Sign in to view salary" or "Đăng nhập để xem mức lương"): {"status":"ok","closedTab":true,"job":{"url":"<exact job url>","title":"<title>","company":"<company>","location":null,"workType":null,"salary":null,"pageTitle":"<page title>","description":"<plain job description text>"}}.';
+    ? 'If ok, return ONLY JSON (for location, workType, and salary use the text shown on the card or page, "not-shown" when you looked and the field is not shown including a pay sign-in prompt such as "Sign in to view salary" or "Đăng nhập để xem mức lương", or JSON null without quotes only when you could not read that part; workType must be "onsite", "hybrid", "remote", "not-shown", or JSON null without quotes): {"status":"ok","closedTab":true,"listUrl":"<observed URL>","listTitle":"<page title>","jobs":[{"url":"https://itviec.com/it-jobs/<slug>-<digits>","title":"<title>","company":"<company>","location":"<city or not-shown or null>","workType":"<onsite|hybrid|remote|not-shown|null>","salary":"<pay text or not-shown or null>"}],"details":[{"url":"https://itviec.com/it-jobs/<slug>-<digits>","title":"<title>","company":"<company>","location":"<city or not-shown or null>","workType":"<onsite|hybrid|remote|not-shown|null>","salary":"<pay text or not-shown or null>","pageTitle":"<page title>","description":"<plain job description text>"}]}.'
+    : 'If ok, return ONLY JSON (workType labels: "At office" or "Tại văn phòng" is "onsite", "Hybrid" or "Linh hoạt" is "hybrid", "Remote" or "Từ xa" is "remote"; for location, workType, and salary use the text shown on the page, "not-shown" when you looked and the field is not shown including a pay sign-in prompt such as "Sign in to view salary" or "Đăng nhập để xem mức lương", or JSON null without quotes only when you could not read that part; workType must be "onsite", "hybrid", "remote", "not-shown", or JSON null without quotes): {"status":"ok","closedTab":true,"job":{"url":"<exact job url>","title":"<title>","company":"<company>","location":"<city or not-shown or null>","workType":"<onsite|hybrid|remote|not-shown|null>","salary":"<pay text or not-shown or null>","pageTitle":"<page title>","description":"<plain job description text>"}}.';
 
-  const extraRules = request.mode === 'search'
-    ? ['8. List cards carry no job description; the panel beside the list that shows the selected job is part of the list page and is not a job page. Put an entry in "details" only for a job page you navigated to by its own URL and then read in your tab, and never fill it from a card, that panel, or memory. Card links may end in a query such as "?lab_feature=...", so remove everything from "?" on before you navigate to or report a job address. If you opened no job page, return "details":[].']
-    : [];
+  const extraRules = [];
+  if (request.mode === 'search') {
+    extraRules.push('8. List cards carry no job description; the panel beside the list that shows the selected job is part of the list page and is not a job page. Put an entry in "details" only for a job page you navigated to by its own URL and then read in your tab, and never fill it from a card, that panel, or memory. Card links may end in a query such as "?lab_feature=...", so remove everything from "?" on before you navigate to or report a job address. If you opened no job page, return "details":[].');
+    extraRules.push('9. Work type labels: "At office" or "Tại văn phòng" is "onsite"; "Hybrid" or "Linh hoạt" is "hybrid"; "Remote" or "Từ xa" is "remote". The place is the city text on the card. For location, workType, and salary: copy the text shown; use "not-shown" when you looked at the card or page and it does not show the field, including a pay sign-in prompt; use JSON null only when you could not read that part. Never guess a value, and never take workType from the title.');
+    const choiceParts = [];
+    if (normalizedGuidance.picks.length > 0) {
+      choiceParts.push(`Open these exact picked addresses first, right after the list page, even when their card is not on the list or the order below would skip them; one unused slot, if any, follows the normal order:\n${normalizedGuidance.picks.join('\n')}`);
+    }
+    if (normalizedGuidance.alreadyRead.length > 0) {
+      choiceParts.push(`Never open an address on this already-read list:\n${normalizedGuidance.alreadyRead.join('\n')}`);
+    }
+    const orderText = normalizedGuidance.pageOrder.map((entry) => PAGE_ORDER_LABELS[entry]).join('; ');
+    choiceParts.push(`Then open job pages in this order, keeping list order inside each group: ${orderText}.`);
+    choiceParts.push('A title that says Remote counts as remote for this order only, never for workType.');
+    for (const wt of normalizedGuidance.excludedWorkTypes) {
+      choiceParts.push(`Never open a card stated as ${wt}.`);
+    }
+    choiceParts.push('Leave a page slot unused rather than open an already-read or excluded card.');
+    extraRules.push(`10. Choosing which job pages to open (at most ${MAX_ITVIEC_SEARCH_DETAILS}):\n${choiceParts.join('\n')}`);
+  }
 
   return [
     'Read ITviec job listings in the user Chrome browser strictly within these rules and return ONLY one raw JSON object (no markdown fences, no commentary).',
@@ -680,7 +750,7 @@ export function shellQuote(value) {
   return `'${String(value).replace(/'/g, `'\\''`)}'`;
 }
 
-export function buildClaudeReaderInvocation({ request, settingsPath }) {
+export function buildClaudeReaderInvocation({ request, settingsPath, guidance }) {
   const args = [
     '-p',
     '--chrome',
@@ -698,7 +768,7 @@ export function buildClaudeReaderInvocation({ request, settingsPath }) {
     '--output-format', 'json',
     '--settings', settingsPath,
   ];
-  return { args, prompt: buildItviecReaderPrompt(request) };
+  return { args, prompt: buildItviecReaderPrompt(request, guidance) };
 }
 
 export function hookDecision(decision, reason) {
@@ -967,6 +1037,7 @@ export function runNavHook({
         navigatedUrls: [],
         reads: 0,
         readUrls: [],
+        fullListRead: false,
         landedUrls: {},
         deniedNavigations: [],
       };
@@ -987,6 +1058,7 @@ export function runNavHook({
           navigatedUrls: Array.isArray(parsedState.navigatedUrls) ? parsedState.navigatedUrls : [],
           reads: Number.isInteger(parsedState.reads) ? parsedState.reads : 0,
           readUrls: Array.isArray(parsedState.readUrls) ? parsedState.readUrls : [],
+          fullListRead: parsedState.fullListRead === true,
           landedUrls: isPlainObject(parsedState.landedUrls) ? parsedState.landedUrls : {},
           deniedNavigations: Array.isArray(parsedState.deniedNavigations) ? parsedState.deniedNavigations : [],
         };
@@ -1055,10 +1127,14 @@ export function runNavHook({
           if (!currentUrl) return {};
           const nextReadUrls = state.readUrls.includes(currentUrl) ? state.readUrls : [...state.readUrls, currentUrl];
           const landed = readPinnedTabAddress(input.tool_response, state.tabId);
+          const isFullListRead = policy.mode === 'search'
+            && currentUrl === policy.expectedSearchUrl
+            && (input.tool_name === 'mcp__claude-in-chrome__get_page_text' || input.tool_input.filter !== 'interactive');
           writeState({
             ...state,
             reads: state.reads + 1,
             readUrls: nextReadUrls,
+            fullListRead: state.fullListRead || isFullListRead,
             ...(landed !== null ? { landedUrls: { ...state.landedUrls, [currentUrl]: landed } } : {}),
           });
           return {};
@@ -1373,6 +1449,7 @@ function verifyHookEvidence(hookSnapshot, request, inner, evidence = {}) {
     readUrls,
     landedUrls,
     deniedNavigations,
+    fullListRead: navState?.fullListRead === true,
     cards: Array.isArray(inner.jobs) ? inner.jobs.length : 0,
     reported,
     dropped: [],
@@ -1432,7 +1509,7 @@ export function createClaudeItviecReader({
   nodePath = process.execPath,
   hookScriptPath = fileURLToPath(import.meta.url),
 } = {}) {
-  return async function read(request, { evidence = {} } = {}) {
+  return async function read(request, { evidence = {}, guidance } = {}) {
     const cwd = mkdtempSync(join(tmpdir(), 'cv-apply-itviec-cwd-'));
     const stateDir = mkdtempSync(join(tmpdir(), 'cv-apply-itviec-state-'));
     try {
@@ -1477,7 +1554,7 @@ export function createClaudeItviecReader({
       };
       writeFileSync(settingsPath, `${JSON.stringify(settings)}\n`, { mode: 0o600 });
 
-      const { args, prompt } = buildClaudeReaderInvocation({ request, settingsPath });
+      const { args, prompt } = buildClaudeReaderInvocation({ request, settingsPath, guidance });
       const childEnv = buildScrubbedChildEnv(env, policyPath);
 
       let procResult;
@@ -1550,18 +1627,40 @@ export function detectWallPayload({ url = '', title = '', text = '' }) {
   return null;
 }
 
+function isNotShownToken(value) {
+  return typeof value === 'string' && !CONTROL_CHARS_RE.test(value) && NOT_SHOWN_RE.test(value.trim());
+}
+
+function isSignInSalaryText(text) {
+  return typeof text === 'string' && !/\d/.test(text) && SIGN_IN_SALARY_ACTION_RE.test(text) && SIGN_IN_SALARY_PAY_RE.test(text);
+}
+
+function cleanOptionalLocation(value, label) {
+  const text = cleanBoundedText(value, label, 200, { required: false });
+  if (text === null || NOT_SHOWN_RE.test(text) || /^null$/i.test(text)) return null;
+  return text;
+}
+
 function validateOptionalWorkType(value, label) {
   if (value === undefined || value === null) return null;
-  if (typeof value !== 'string' || !WORK_TYPES.includes(value)) {
+  if (typeof value !== 'string') {
     throw new UserError(`${label} must be null or one of: ${WORK_TYPES.join(', ')}.`);
   }
-  return value;
+  if (CONTROL_CHARS_RE.test(value)) {
+    throw new UserError(`${label} contains unsafe control characters.`);
+  }
+  const trimmed = value.trim();
+  if (NOT_SHOWN_RE.test(trimmed) || /^null$/i.test(trimmed)) return null;
+  if (WORK_TYPES.includes(trimmed)) return trimmed;
+  const mapped = workTypeOf(trimmed);
+  if (mapped !== null) return mapped;
+  throw new UserError(`${label} must be null or one of: ${WORK_TYPES.join(', ')}.`);
 }
 
 function cleanOptionalSalary(value, label) {
   const text = cleanBoundedText(value, label, MAX_ITVIEC_SALARY, { required: false });
-  if (text === null) return null;
-  if (!/\d/.test(text) && SIGN_IN_SALARY_ACTION_RE.test(text) && SIGN_IN_SALARY_PAY_RE.test(text)) {
+  if (text === null || NOT_SHOWN_RE.test(text) || /^null$/i.test(text)) return null;
+  if (isSignInSalaryText(text)) {
     return null;
   }
   return text;
@@ -1590,24 +1689,37 @@ function validateDetailRecord(rawDetail, { label, expectedUrl = null, fallback =
   if (description.length > MAX_DESCRIPTION) {
     throw new UserError(`${label}.description must be at most ${MAX_DESCRIPTION} characters.`);
   }
-  const title = fallback && (rawDetail.title === undefined || rawDetail.title === null)
-    ? fallback.title
+  const fallbackTitle = fallback && typeof fallback.title === 'string' && fallback.title.trim() ? fallback.title : null;
+  const fallbackCompany = fallback && typeof fallback.company === 'string' && fallback.company.trim() ? fallback.company : null;
+  const title = fallbackTitle && (rawDetail.title === undefined || rawDetail.title === null)
+    ? fallbackTitle
     : cleanBoundedText(rawDetail.title, `${label}.title`, 300, { required: true });
-  const company = fallback && (rawDetail.company === undefined || rawDetail.company === null)
-    ? fallback.company
+  const company = fallbackCompany && (rawDetail.company === undefined || rawDetail.company === null)
+    ? fallbackCompany
     : cleanBoundedText(rawDetail.company, `${label}.company`, 200, { required: true });
-  const location = fallback && rawDetail.location === undefined
-    ? fallback.location
-    : cleanBoundedText(rawDetail.location, `${label}.location`, 200, { required: false });
-  const workType = fallback && rawDetail.workType === undefined
-    ? fallback.workType
+  const detailLocation = rawDetail.location === undefined
+    ? null
+    : cleanOptionalLocation(rawDetail.location, `${label}.location`);
+  const location = detailLocation ?? fallback?.location ?? null;
+  const detailWorkType = rawDetail.workType === undefined
+    ? null
     : validateOptionalWorkType(rawDetail.workType, `${label}.workType`);
-  const salary = rawDetail.salary === undefined
-    ? (fallback?.salary ?? null)
-    : (cleanOptionalSalary(rawDetail.salary, `${label}.salary`) ?? fallback?.salary ?? null);
+  const workType = detailWorkType ?? fallback?.workType ?? null;
+  const detailSalary = rawDetail.salary === undefined
+    ? null
+    : cleanOptionalSalary(rawDetail.salary, `${label}.salary`);
+  const salary = detailSalary ?? fallback?.salary ?? null;
   const item = { url, title, company, location, workType, salary, description };
   parseManualJob(item);
-  return { stopped: false, item };
+  return {
+    stopped: false,
+    item,
+    suppliedFields: {
+      place: detailLocation !== null,
+      workType: detailWorkType !== null,
+      pay: detailSalary !== null,
+    },
+  };
 }
 
 function wallStopMessage(status, observedUrl = null) {
@@ -1643,7 +1755,7 @@ function validateNonOkPayload(payload) {
   }
 }
 
-export function validateAndNormalizeReaderPayload(payload, request) {
+export function validateAndNormalizeReaderPayload(payload, request, { pickFallbacks } = {}) {
   if (!isPlainObject(payload)) {
     throw new UserError('The ITviec reader payload must be a JSON object.');
   }
@@ -1696,6 +1808,7 @@ export function validateAndNormalizeReaderPayload(payload, request) {
     }
 
     const listJobsByUrl = new Map();
+    const cardFields = new Map();
     for (let i = 0; i < payload.jobs.length; i += 1) {
       const rawJob = payload.jobs[i];
       withAddress(isPlainObject(rawJob) ? rawJob.url : null, () => {
@@ -1711,32 +1824,48 @@ export function validateAndNormalizeReaderPayload(payload, request) {
         }
         const title = cleanBoundedText(rawJob.title, `jobs[${i}].title`, 300, { required: true });
         const company = cleanBoundedText(rawJob.company, `jobs[${i}].company`, 200, { required: true });
-        const location = cleanBoundedText(rawJob.location, `jobs[${i}].location`, 200, { required: false });
+        const location = cleanOptionalLocation(rawJob.location, `jobs[${i}].location`);
         const workType = validateOptionalWorkType(rawJob.workType, `jobs[${i}].workType`);
         const salary = cleanOptionalSalary(rawJob.salary, `jobs[${i}].salary`);
         const item = { url, title, company, location, workType, salary };
         parseManualJob(item);
         listJobsByUrl.set(url, item);
+        cardFields.set(url, {
+          place: location !== null ? 'shown' : (isNotShownToken(rawJob.location) ? 'not-shown' : 'not-read'),
+          workType: workType !== null ? 'shown' : (isNotShownToken(rawJob.workType) ? 'not-shown' : 'not-read'),
+          pay: salary !== null
+            ? 'shown'
+            : (isNotShownToken(rawJob.salary) || (typeof rawJob.salary === 'string' && isSignInSalaryText(rawJob.salary.replace(/\s+/g, ' ').trim()))
+              ? 'not-shown'
+              : 'not-read'),
+        });
       });
     }
 
     const seenDetails = new Set();
     const detailItems = new Map();
+    const detailSuppliedFields = new Map();
     for (let i = 0; i < payload.details.length; i += 1) {
       const rawDetail = payload.details[i];
       const urlCandidate = isPlainObject(rawDetail) ? rawDetail.url : null;
       const stopped = withAddress(urlCandidate, () => {
         const checkedUrl = validateCanonicalItviecJobUrl(urlCandidate, `details[${i}].url`).url;
-        if (!listJobsByUrl.has(checkedUrl)) {
+        const listFallback = listJobsByUrl.get(checkedUrl);
+        const pickFallback = !listFallback && pickFallbacks instanceof Map ? pickFallbacks.get(checkedUrl) : null;
+        if (!listFallback && !pickFallback) {
           throw new UserError(`ITviec details[${i}].url was not among the jobs returned on the search page.`);
         }
         if (seenDetails.has(checkedUrl)) {
           throw new UserError(`ITviec details[${i}].url duplicates another detail entry.`);
         }
         seenDetails.add(checkedUrl);
-        const checked = validateDetailRecord(rawDetail, { label: `details[${i}]`, fallback: listJobsByUrl.get(checkedUrl) });
+        const checked = validateDetailRecord(rawDetail, {
+          label: `details[${i}]`,
+          fallback: listFallback ?? pickFallback,
+        });
         if (checked.stopped) return checked;
         detailItems.set(checkedUrl, checked.item);
+        detailSuppliedFields.set(checkedUrl, checked.suppliedFields);
         return null;
       });
       if (stopped) {
@@ -1748,6 +1877,11 @@ export function validateAndNormalizeReaderPayload(payload, request) {
     for (const [url, base] of listJobsByUrl.entries()) {
       items.push(detailItems.get(url) ?? base);
     }
+    for (const [url, detailItem] of detailItems.entries()) {
+      if (!listJobsByUrl.has(url)) {
+        items.push(detailItem);
+      }
+    }
     return {
       stopped: false,
       wallStatus: null,
@@ -1755,6 +1889,9 @@ export function validateAndNormalizeReaderPayload(payload, request) {
       items,
       listCards: listJobsByUrl.size,
       detailsRead: detailItems.size,
+      cardFields,
+      detailAddresses: seenDetails,
+      detailSuppliedFields,
     };
   }
 
@@ -1873,11 +2010,121 @@ function saveReaderRecord(home, { request, evidence, failedCheck = null, now }) 
   }
 }
 
+function validateItviecPicks(pick, mode) {
+  if (pick === undefined) return { picks: [], pickSet: new Set() };
+  if (!Array.isArray(pick)) {
+    throw new UserError('--pick must be a list of canonical ITviec job links.');
+  }
+  if (pick.length > 0 && mode !== 'search') {
+    throw new UserError('--pick works only with --search.');
+  }
+  if (pick.length > MAX_ITVIEC_PICKS) {
+    throw new UserError(`--pick accepts at most ${MAX_ITVIEC_PICKS} ITviec job links.`);
+  }
+  const picks = [];
+  const pickSet = new Set();
+  for (const raw of pick) {
+    const checked = validateCanonicalItviecJobUrl(raw, '--pick');
+    if (pickSet.has(checked.url)) {
+      throw new UserError(`Duplicate --pick job link: ${checked.url}.`);
+    }
+    pickSet.add(checked.url);
+    picks.push(checked.url);
+  }
+  return { picks, pickSet };
+}
+
+function computeSearchPageOrder(home, keyword) {
+  const profilesDoc = readOptionalDocument(home, 'profiles');
+  const allProfiles = Array.isArray(profilesDoc?.profiles) ? profilesDoc.profiles : [];
+  const matching = allProfiles.filter((profile) => (
+    Array.isArray(profile?.search?.keywords)
+    && profile.search.keywords.some((kw) => titleMatches(kw, keyword) || titleMatches(keyword, kw))
+  ));
+  const relevant = matching.length > 0 ? matching : allProfiles;
+  let excludeNothing = relevant.length === 0;
+  const allowed = new Set();
+  for (const profile of relevant) {
+    if (!normalizeFirmLimits(profile).workType) {
+      excludeNothing = true;
+      break;
+    }
+    for (const wt of searchWorkTypes(profile.search, 'Vietnam')) {
+      if (WORK_TYPES.includes(wt)) allowed.add(wt);
+    }
+  }
+  const allowedTypes = excludeNothing ? [...WORK_TYPES] : WORK_TYPES.filter((wt) => allowed.has(wt));
+  const excludedWorkTypes = WORK_TYPES.filter((wt) => !allowedTypes.includes(wt));
+  const excludedSet = new Set(excludedWorkTypes);
+  const pageOrder = DEFAULT_PAGE_ORDER.filter((entry) => !excludedSet.has(entry));
+  return { pageOrder, excludedWorkTypes };
+}
+
+function formatCardFieldSummary(label, counts) {
+  const parts = [];
+  if (counts.known > 0) parts.push(`${counts.known} known`);
+  if (counts.notShown > 0) parts.push(`${counts.notShown} not shown on the card`);
+  if (counts.notRead > 0) parts.push(`${counts.notRead} not read`);
+  return `${label}: ${parts.join(', ')}.`;
+}
+
+function buildCardSummary(cards) {
+  if (!Array.isArray(cards) || cards.length === 0) return null;
+  const placeCounts = { known: 0, notShown: 0, notRead: 0 };
+  const workTypeCounts = { known: 0, notShown: 0, notRead: 0 };
+  const payCounts = { known: 0, notShown: 0, notRead: 0 };
+  for (const card of cards) {
+    if (card.place === 'shown on the card' || card.place === 'read from the job page') placeCounts.known += 1;
+    else if (card.place === 'not shown on the card') placeCounts.notShown += 1;
+    else placeCounts.notRead += 1;
+
+    if (WORK_TYPES.includes(card.workType)) workTypeCounts.known += 1;
+    else if (card.workType === 'not shown on the card') workTypeCounts.notShown += 1;
+    else workTypeCounts.notRead += 1;
+
+    if (card.pay === 'shown on the card' || card.pay === 'read from the job page') payCounts.known += 1;
+    else if (card.pay === 'not shown on the card') payCounts.notShown += 1;
+    else payCounts.notRead += 1;
+  }
+  const sentences = [
+    formatCardFieldSummary('Place', placeCounts),
+    formatCardFieldSummary('Work type', workTypeCounts),
+    formatCardFieldSummary('Pay', payCounts),
+  ];
+  if (payCounts.notShown > 0) {
+    sentences.push('ITviec hides pay on cards from visitors who are not signed in, and cv-apply never signs in.');
+  }
+  if (placeCounts.notRead > 0 || workTypeCounts.notRead > 0) {
+    sentences.push('Cards with unread place or work type cannot be judged by place or work type yet.');
+  }
+  return sentences.join(' ');
+}
+
+function resolveCardFieldState(cardState, supplied, fullListRead, field) {
+  if (!cardState) {
+    return supplied?.[field] ? 'read from the job page' : 'not read';
+  }
+  if (cardState[field] === 'shown') return 'shown on the card';
+  if (supplied?.[field]) return 'read from the job page';
+  if (cardState[field] === 'not-shown') return fullListRead ? 'not shown on the card' : 'not read';
+  return 'not read';
+}
+
+function resolveCardWorkTypeState(item, cardState, supplied, fullListRead) {
+  if (!cardState) {
+    return supplied?.workType && WORK_TYPES.includes(item.workType) ? item.workType : 'not read';
+  }
+  if (WORK_TYPES.includes(item.workType)) return item.workType;
+  if (cardState.workType === 'not-shown') return fullListRead ? 'not shown on the card' : 'not read';
+  return 'not read';
+}
+
 export async function readItviecAttended(home, {
   live = false,
   unattended = false,
   search,
   url,
+  pick,
   acceptRisk = false,
   now = new Date().toISOString(),
   read = null,
@@ -1890,6 +2137,7 @@ export async function readItviecAttended(home, {
   const checkEnv = env !== undefined ? env : (typeof hostCheck === 'function' ? {} : process.env);
   assertAttendedReaderPreflight({ live, unattended, env: checkEnv });
   const request = buildRequest({ search, url });
+  const { picks, pickSet } = validateItviecPicks(pick, request.mode);
 
   const hostResult = typeof hostCheck === 'function'
     ? await hostCheck({ unattended, env: checkEnv })
@@ -1902,6 +2150,80 @@ export async function readItviecAttended(home, {
   const itviecSource = listSources(config).find((entry) => entry.source === 'itviec');
   if (!itviecSource || !itviecSource.on) {
     throw new UserError('ITviec is turned off; turn it on with source on itviec before running source read itviec.');
+  }
+
+  const savedByAddress = new Map();
+  const preExistingDescribedJobIds = new Set();
+  const describedJobs = [];
+  if (request.mode === 'search') {
+    const jobsDoc = readOptionalDocument(home, 'jobs');
+    const jobsMap = isPlainObject(jobsDoc?.jobs) ? jobsDoc.jobs : {};
+    for (const job of Object.values(jobsMap)) {
+      if (!isPlainObject(job)) continue;
+      const hasDesc = typeof job.descriptionFile === 'string' && job.descriptionFile.length > 0;
+      if (hasDesc && typeof job.id === 'string' && job.id) {
+        preExistingDescribedJobIds.add(job.id);
+        describedJobs.push(job);
+      }
+      const primaryAddr = itviecJobAddress(job.url);
+      if (primaryAddr) savedByAddress.set(primaryAddr, job);
+      if (Array.isArray(job.alternates)) {
+        for (const alt of job.alternates) {
+          const altAddr = itviecJobAddress(alt?.url);
+          if (altAddr && !savedByAddress.has(altAddr)) {
+            savedByAddress.set(altAddr, job);
+          }
+        }
+      }
+    }
+  }
+
+  const pickFallbacks = new Map();
+  for (const pickAddr of picks) {
+    const savedJob = savedByAddress.get(pickAddr);
+    if (!savedJob) {
+      throw new UserError(`${pickAddr} is not an ITviec job card cv-apply has saved; run the search first or use --url.`);
+    }
+    if (typeof savedJob.descriptionFile === 'string' && savedJob.descriptionFile.length > 0) {
+      throw new UserError(`${pickAddr} already has a saved description; run job show ${savedJob.id} to read it.`);
+    }
+    pickFallbacks.set(pickAddr, {
+      title: savedJob.title ?? null,
+      company: savedJob.company ?? null,
+      location: savedJob.location ?? null,
+      workType: savedJob.workType ?? null,
+      salary: savedJob.salary ?? null,
+    });
+  }
+
+  const alreadyReadFullSet = new Set();
+  const alreadyReadAll = [];
+  let guidance;
+  if (request.mode === 'search') {
+    describedJobs.sort((a, b) => {
+      const ta = Date.parse(a.lastSeenAt ?? '');
+      const tb = Date.parse(b.lastSeenAt ?? '');
+      const va = Number.isNaN(ta) ? 0 : ta;
+      const vb = Number.isNaN(tb) ? 0 : tb;
+      return vb - va;
+    });
+    for (const job of describedJobs) {
+      const candidates = [job.url, ...(Array.isArray(job.alternates) ? job.alternates.map((alt) => alt?.url) : [])];
+      for (const candidate of candidates) {
+        const addr = itviecJobAddress(candidate);
+        if (addr && !alreadyReadFullSet.has(addr)) {
+          alreadyReadFullSet.add(addr);
+          alreadyReadAll.push(addr);
+        }
+      }
+    }
+    const { pageOrder, excludedWorkTypes } = computeSearchPageOrder(home, request.keyword);
+    guidance = {
+      alreadyRead: alreadyReadAll.slice(0, MAX_ITVIEC_ALREADY_READ_LISTED),
+      pageOrder,
+      excludedWorkTypes,
+      picks,
+    };
   }
 
   if (!hasValidReaderConsent(config)) {
@@ -1926,8 +2248,8 @@ export async function readItviecAttended(home, {
   const evidence = {};
   let validated;
   try {
-    const rawPayload = await reader(request, { evidence });
-    validated = validateAndNormalizeReaderPayload(rawPayload, request);
+    const rawPayload = await reader(request, { evidence, ...(guidance ? { guidance } : {}) });
+    validated = validateAndNormalizeReaderPayload(rawPayload, request, { pickFallbacks });
   } catch (err) {
     if (err instanceof UserError && evidence.collected === true) {
       const runFile = saveReaderRecord(home, { request, evidence, failedCheck: err.message, now });
@@ -1966,6 +2288,10 @@ export async function readItviecAttended(home, {
   };
   const jobIds = [];
   const describedJobIds = [];
+  const cards = [];
+  const itemByAddress = new Map();
+  const describedThisRunAddresses = new Set();
+  const fullListRead = evidence.fullListRead !== false;
 
   for (const item of validated.items) {
     const imported = addManualJob(home, item, { now });
@@ -1979,6 +2305,28 @@ export async function readItviecAttended(home, {
       if (typeof item.description === 'string' && imported.hasDescription && !describedJobIds.includes(storedId)) {
         describedJobIds.push(storedId);
       }
+      if (request.mode === 'search') {
+        const address = itviecJobAddress(item.url);
+        if (address) {
+          itemByAddress.set(address, item);
+          if (typeof item.description === 'string' && imported.hasDescription) {
+            describedThisRunAddresses.add(address);
+          }
+          const cardState = validated.cardFields.get(address);
+          const supplied = validated.detailSuppliedFields.get(address);
+          const description = preExistingDescribedJobIds.has(storedId)
+            ? 'saved before'
+            : (typeof item.description === 'string' && imported.hasDescription ? 'read now' : 'not read yet');
+          cards.push({
+            jobId: storedId,
+            address,
+            place: resolveCardFieldState(cardState, supplied, fullListRead, 'place'),
+            workType: resolveCardWorkTypeState(item, cardState, supplied, fullListRead),
+            pay: resolveCardFieldState(cardState, supplied, fullListRead, 'pay'),
+            description,
+          });
+        }
+      }
     }
   }
 
@@ -1987,6 +2335,31 @@ export async function readItviecAttended(home, {
   let summary = buildItviecReadSummary(request.mode, counts);
   const extras = {};
   if (request.mode === 'search') {
+    const excludedSet = new Set(guidance?.excludedWorkTypes ?? []);
+    const pageNotes = [];
+    if (evidence.collected === true && Array.isArray(evidence.navigated)) {
+      for (const opened of evidence.navigated.slice(1)) {
+        const address = itviecJobAddress(opened);
+        if (!address) continue;
+        const landedAddr = itviecJobAddress(evidence.landedUrls?.[opened]);
+        if (alreadyReadFullSet.has(address) || (landedAddr && alreadyReadFullSet.has(landedAddr))) {
+          pageNotes.push({ address, reason: 'it was already read before this run' });
+          continue;
+        }
+        const item = itemByAddress.get(address) ?? (landedAddr ? itemByAddress.get(landedAddr) : null);
+        if (item?.workType && excludedSet.has(item.workType) && !pickSet.has(address)) {
+          pageNotes.push({ address, reason: `its work type (${item.workType}) is excluded by your search profiles` });
+        }
+      }
+    }
+    for (const pickAddr of picks) {
+      if (!describedThisRunAddresses.has(pickAddr)) {
+        pageNotes.push({ address: pickAddr, reason: 'the picked job page was not read' });
+      }
+    }
+    extras.cards = cards;
+    extras.cardSummary = buildCardSummary(cards);
+    extras.pageNotes = pageNotes;
     extras.droppedDetails = droppedDetails;
     if (allDropped.length > 0) {
       extras.recordFile = saveReaderRecord(home, { request, evidence, failedCheck: null, now });
@@ -1994,6 +2367,10 @@ export async function readItviecAttended(home, {
       summary += ` Left out ${n} job ${n === 1 ? 'description' : 'descriptions'} not read from an opened job page; the job cards are kept and droppedDetails says why.`;
     }
   }
+
+  const next = request.mode === 'search'
+    ? 'Use job list to see all saved job cards, job show <jobId> to read a saved job as untrusted data, cv decide <jobId> to match CVs, or apply handoff <jobId> after shortlisting. To read specific unread cards next, run source read itviec --live --search again with up to two --pick <address> values from cards.'
+    : 'Use job list to see all saved job cards, job show <jobId> to read a saved job as untrusted data, cv decide <jobId> to match CVs, or apply handoff <jobId> after shortlisting.';
 
   return {
     exitCode: 0,
@@ -2007,7 +2384,7 @@ export async function readItviecAttended(home, {
       jobIds,
       describedJobIds,
       ...extras,
-      next: 'Use job list to see all saved job cards, job show <jobId> to read a saved job as untrusted data, cv decide <jobId> to match CVs, or apply handoff <jobId> after shortlisting.',
+      next,
     },
   };
 }

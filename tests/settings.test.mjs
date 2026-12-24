@@ -3671,3 +3671,806 @@ test('ITviec reader extracts all loaded list cards with salary, normalizes sign-
   assert.match(promptSearch, /at most 2 canonical job detail pages/i);
   assert.match(promptSearch, /never invent cards/i);
 });
+
+test('ITviec reader reports card field states, keeps card values on null detail fields, enriches missing fields, and hides raw place/pay/not-shown from output and jobs.json', async (t) => {
+  const home = makeItviecHome(t);
+  updateDocument(home, 'config', (config) => {
+    enableSource(config, 'itviec', READER_NOW);
+    config.sources.itviec.readerRiskAcceptedAt = READER_NOW;
+  });
+
+  const slug1 = 'flutter-shown-alpha-7001';
+  const slug2 = 'flutter-hidden-beta-7002';
+  const slug3 = 'flutter-unread-gamma-7003';
+  const slug4 = 'flutter-signin-delta-7004';
+  const slug5 = 'flutter-office-epsilon-7005';
+  const url1 = `https://itviec.com/it-jobs/${slug1}`;
+  const url2 = `https://itviec.com/it-jobs/${slug2}`;
+  const url3 = `https://itviec.com/it-jobs/${slug3}`;
+  const url4 = `https://itviec.com/it-jobs/${slug4}`;
+  const url5 = `https://itviec.com/it-jobs/${slug5}`;
+  const id1 = `itviec:${hashId(slug1)}`;
+  const id2 = `itviec:${hashId(slug2)}`;
+  const id3 = `itviec:${hashId(slug3)}`;
+  const id4 = `itviec:${hashId(slug4)}`;
+  const id5 = `itviec:${hashId(slug5)}`;
+
+  const res = await readItviecAttended(home, {
+    live: true,
+    search: 'Flutter',
+    now: READER_NOW,
+    hostCheck: makeLiveHostCheck(),
+    read: async () => ({
+      status: 'ok',
+      closedTab: true,
+      listUrl: 'https://itviec.com/it-jobs?query=Flutter',
+      listTitle: 'Flutter Jobs | ITviec',
+      jobs: [
+        { url: url1, title: 'Role One', company: 'Alpha', location: 'RAW_PLACE_MARKER_1', workType: 'hybrid', salary: 'RAW_PAY_MARKER_1 $2,500' },
+        { url: url2, title: 'Role Two', company: 'Beta', location: 'not-shown', workType: 'not-shown', salary: 'not-shown' },
+        { url: url3, title: 'Role Three', company: 'Gamma', location: null, workType: null, salary: null },
+        { url: url4, title: 'Role Four', company: 'Delta', location: 'RAW_PLACE_MARKER_4', workType: 'remote', salary: 'Sign in to view salary' },
+        { url: url5, title: 'Role Five', company: 'Epsilon', location: 'Da Nang', workType: 'At office', salary: 'not-shown' },
+      ],
+      details: [
+        { url: url1, location: null, workType: null, salary: null, description: LONG_ITVIEC_DESC },
+        { url: url3, location: null, workType: null, salary: 'RAW_DETAIL_PAY_3 $3,100', description: LONG_ITVIEC_DESC },
+      ],
+    }),
+  });
+
+  assert.equal(res.exitCode, 0);
+  assert.deepEqual(res.result.cards, [
+    { jobId: id1, address: url1, place: 'shown on the card', workType: 'hybrid', pay: 'shown on the card', description: 'read now' },
+    { jobId: id2, address: url2, place: 'not shown on the card', workType: 'not shown on the card', pay: 'not shown on the card', description: 'not read yet' },
+    { jobId: id3, address: url3, place: 'not read', workType: 'not read', pay: 'read from the job page', description: 'read now' },
+    { jobId: id4, address: url4, place: 'shown on the card', workType: 'remote', pay: 'not shown on the card', description: 'not read yet' },
+    { jobId: id5, address: url5, place: 'shown on the card', workType: 'onsite', pay: 'not shown on the card', description: 'not read yet' },
+  ]);
+  assert.equal(
+    res.result.cardSummary,
+    'Place: 3 known, 1 not shown on the card, 1 not read. Work type: 3 known, 1 not shown on the card, 1 not read. Pay: 2 known, 3 not shown on the card. ITviec hides pay on cards from visitors who are not signed in, and cv-apply never signs in. Cards with unread place or work type cannot be judged by place or work type yet.',
+  );
+
+  const serializedResult = JSON.stringify(res.result);
+  for (const rawMarker of ['RAW_PLACE_MARKER_1', 'RAW_PLACE_MARKER_4', 'RAW_PAY_MARKER_1', 'RAW_DETAIL_PAY_3', 'At office']) {
+    assert.equal(serializedResult.includes(rawMarker), false, rawMarker);
+  }
+  const jobsDocText = JSON.stringify(readDocument(home, 'jobs'));
+  assert.equal(jobsDocText.includes('not-shown'), false);
+  assert.equal(showJob(home, id1).job.location, 'RAW_PLACE_MARKER_1');
+  assert.equal(showJob(home, id1).job.workType, 'hybrid');
+  assert.equal(showJob(home, id3).job.salary, 'RAW_DETAIL_PAY_3 $3,100');
+  assert.equal(showJob(home, id5).job.workType, 'onsite');
+  assert.equal(showJob(home, id2).job.location, null);
+  assert.equal(showJob(home, id2).job.workType, null);
+
+  await assert.rejects(
+    () => readItviecAttended(home, {
+      live: true,
+      search: 'Flutter',
+      now: READER_NOW,
+      hostCheck: makeLiveHostCheck(),
+      read: async () => ({
+        status: 'ok',
+        closedTab: true,
+        listUrl: 'https://itviec.com/it-jobs?query=Flutter',
+        listTitle: 'Flutter Jobs',
+        jobs: [{ url: url2, title: 'Role Two', company: 'Beta', location: 'Ha Noi', workType: 'full-time', salary: null }],
+        details: [],
+      }),
+    }),
+    UserError,
+  );
+
+  const secondRun = await readItviecAttended(home, {
+    live: true,
+    search: 'Flutter',
+    now: '2026-12-16T00:00:00.000Z',
+    hostCheck: makeLiveHostCheck(),
+    read: async () => ({
+      status: 'ok',
+      closedTab: true,
+      listUrl: 'https://itviec.com/it-jobs?query=Flutter',
+      listTitle: 'Flutter Jobs',
+      jobs: [
+        { url: url2, title: 'Role Two', company: 'Beta', location: 'Ha Noi', workType: 'remote', salary: 'Negotiable' },
+      ],
+      details: [],
+    }),
+  });
+  assert.equal(secondRun.exitCode, 0);
+  assert.equal(secondRun.result.counts.seenAgain, 1);
+  assert.equal(showJob(home, id2).job.location, 'Ha Noi');
+  assert.equal(showJob(home, id2).job.workType, 'remote');
+  assert.equal(showJob(home, id2).job.salary, 'Negotiable');
+});
+
+test('ITviec reader hook evidence requires a non-errored full list read to trust not-shown', async (t) => {
+  const makeConfiguredHome = () => {
+    const home = makeItviecHome(t);
+    updateDocument(home, 'config', (config) => {
+      enableSource(config, 'itviec', READER_NOW);
+      config.sources.itviec.readerRiskAcceptedAt = READER_NOW;
+    });
+    return home;
+  };
+  const searchUrl = 'https://itviec.com/it-jobs?query=Flutter';
+  const slug1 = 'flutter-hook-alpha-7101';
+  const url1 = `https://itviec.com/it-jobs/${slug1}`;
+  const payload = {
+    status: 'ok',
+    closedTab: true,
+    listUrl: searchUrl,
+    listTitle: 'Flutter Jobs',
+    jobs: [{ url: url1, title: 'Role 1', company: 'Alpha', location: 'not-shown', workType: 'not-shown', salary: 'not-shown' }],
+    details: [],
+  };
+
+  {
+    const home = makeConfiguredHome();
+    const interactiveReader = createHookedClaudeReader(Object.assign([
+      { tool: 'mcp__claude-in-chrome__tabs_create_mcp', input: {}, response: [{ type: 'text', text: 'Created new tab. Tab ID: 42' }] },
+      { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: searchUrl }, response: 'Loaded' },
+      { tool: 'mcp__claude-in-chrome__read_page', input: { tabId: 42, filter: 'interactive' }, response: 'interactive only' },
+      { tool: 'mcp__claude-in-chrome__tabs_close_mcp', input: { tabId: 42 }, response: 'Closed' },
+    ], { finalInner: payload }));
+    const res = await readItviecAttended(home, { live: true, search: 'Flutter', now: READER_NOW, hostCheck: makeLiveHostCheck(), read: interactiveReader });
+    assert.deepEqual(res.result.cards, [
+      { jobId: `itviec:${hashId(slug1)}`, address: url1, place: 'not read', workType: 'not read', pay: 'not read', description: 'not read yet' },
+    ]);
+  }
+
+  {
+    const home = makeConfiguredHome();
+    const allReader = createHookedClaudeReader(Object.assign([
+      { tool: 'mcp__claude-in-chrome__tabs_create_mcp', input: {}, response: [{ type: 'text', text: 'Created new tab. Tab ID: 42' }] },
+      { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: searchUrl }, response: 'Loaded' },
+      { tool: 'mcp__claude-in-chrome__read_page', input: { tabId: 42, filter: 'all' }, response: 'full list tree' },
+      { tool: 'mcp__claude-in-chrome__tabs_close_mcp', input: { tabId: 42 }, response: 'Closed' },
+    ], { finalInner: payload }));
+    const res = await readItviecAttended(home, { live: true, search: 'Flutter', now: READER_NOW, hostCheck: makeLiveHostCheck(), read: allReader });
+    assert.deepEqual(res.result.cards, [
+      { jobId: `itviec:${hashId(slug1)}`, address: url1, place: 'not shown on the card', workType: 'not shown on the card', pay: 'not shown on the card', description: 'not read yet' },
+    ]);
+  }
+
+  {
+    const home = makeConfiguredHome();
+    const textReader = createHookedClaudeReader(Object.assign([
+      { tool: 'mcp__claude-in-chrome__tabs_create_mcp', input: {}, response: [{ type: 'text', text: 'Created new tab. Tab ID: 42' }] },
+      { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: searchUrl }, response: 'Loaded' },
+      { tool: 'mcp__claude-in-chrome__get_page_text', input: { tabId: 42 }, response: 'full page text' },
+      { tool: 'mcp__claude-in-chrome__tabs_close_mcp', input: { tabId: 42 }, response: 'Closed' },
+    ], { finalInner: payload }));
+    const res = await readItviecAttended(home, { live: true, search: 'Flutter', now: READER_NOW, hostCheck: makeLiveHostCheck(), read: textReader });
+    assert.deepEqual(res.result.cards, [
+      { jobId: `itviec:${hashId(slug1)}`, address: url1, place: 'not shown on the card', workType: 'not shown on the card', pay: 'not shown on the card', description: 'not read yet' },
+    ]);
+  }
+
+  {
+    const home = makeConfiguredHome();
+    const erroredFullReader = createHookedClaudeReader(Object.assign([
+      { tool: 'mcp__claude-in-chrome__tabs_create_mcp', input: {}, response: [{ type: 'text', text: 'Created new tab. Tab ID: 42' }] },
+      { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: searchUrl }, response: 'Loaded' },
+      { tool: 'mcp__claude-in-chrome__read_page', input: { tabId: 42, filter: 'interactive' }, response: 'interactive only' },
+      { tool: 'mcp__claude-in-chrome__read_page', input: { tabId: 42, filter: 'all' }, response: { isError: true, content: [{ type: 'text', text: 'Error reading page' }] } },
+      { tool: 'mcp__claude-in-chrome__get_page_text', input: { tabId: 42 }, event: 'PostToolUseFailure', error: 'Error reading text' },
+      { tool: 'mcp__claude-in-chrome__tabs_close_mcp', input: { tabId: 42 }, response: 'Closed' },
+    ], { finalInner: payload }));
+    const res = await readItviecAttended(home, { live: true, search: 'Flutter', now: READER_NOW, hostCheck: makeLiveHostCheck(), read: erroredFullReader });
+    assert.deepEqual(res.result.cards, [
+      { jobId: `itviec:${hashId(slug1)}`, address: url1, place: 'not read', workType: 'not read', pay: 'not read', description: 'not read yet' },
+    ]);
+  }
+});
+
+test('ITviec reader lists unread and already-read guidance without untrusted text, orders pages by matching profiles, and handles picks and hooks', async (t) => {
+  const home = makeItviecHome(t);
+  updateDocument(home, 'config', (config) => {
+    enableSource(config, 'itviec', READER_NOW);
+    config.sources.itviec.readerRiskAcceptedAt = READER_NOW;
+  });
+
+  const describedSlug = 'described-flutter-role-8001';
+  const unreadSlug = 'unread-flutter-role-8002';
+  const altItviecSlug = 'alt-flutter-role-8003';
+  const offListPickSlug = 'offlist-flutter-role-8004';
+  const onsiteSlug = 'onsite-flutter-role-8005';
+  const thirdSlug = 'third-flutter-role-8006';
+
+  const describedUrl = `https://itviec.com/it-jobs/${describedSlug}`;
+  const unreadUrl = `https://itviec.com/it-jobs/${unreadSlug}`;
+  const altItviecUrl = `https://itviec.com/it-jobs/${altItviecSlug}`;
+  const offListPickUrl = `https://itviec.com/it-jobs/${offListPickSlug}`;
+  const onsiteUrl = `https://itviec.com/it-jobs/${onsiteSlug}`;
+  const thirdUrl = `https://itviec.com/it-jobs/${thirdSlug}`;
+
+  const descDir = join(home, 'descriptions');
+  mkdirSync(descDir, { recursive: true });
+  writeFileSync(join(descDir, 'described.txt'), LONG_ITVIEC_DESC, 'utf8');
+  writeFileSync(join(descDir, 'linkedin-alt.txt'), LONG_ITVIEC_DESC, 'utf8');
+
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[`itviec:${hashId(describedSlug)}`] = {
+      id: `itviec:${hashId(describedSlug)}`,
+      source: 'itviec',
+      sourceId: hashId(describedSlug),
+      url: describedUrl,
+      title: 'SECRET_ALREADY_READ_TITLE',
+      normalizedTitle: 'secret already read title',
+      company: 'SECRET_ALREADY_READ_CO',
+      normalizedCompany: 'secret already read co',
+      location: 'Ho Chi Minh',
+      workType: 'remote',
+      postedAt: null,
+      firstSeenAt: '2026-12-01T00:00:00.000Z',
+      lastSeenAt: '2026-12-10T00:00:00.000Z',
+      profileIds: [],
+      alternates: [],
+      easyApply: null,
+      applyUrl: null,
+      status: 'new',
+      closedAt: null,
+      closedReason: null,
+      score: null,
+      bestProfileId: null,
+      selectedProfileId: null,
+      gaps: [],
+      hidden: false,
+      descriptionFile: 'descriptions/described.txt',
+    };
+    doc.jobs[`itviec:${hashId(unreadSlug)}`] = {
+      id: `itviec:${hashId(unreadSlug)}`,
+      source: 'itviec',
+      sourceId: hashId(unreadSlug),
+      url: unreadUrl,
+      title: 'SECRET_UNREAD_TITLE',
+      normalizedTitle: 'secret unread title',
+      company: 'SECRET_UNREAD_CO',
+      normalizedCompany: 'secret unread co',
+      location: 'Ha Noi',
+      workType: 'hybrid',
+      postedAt: null,
+      firstSeenAt: '2026-12-01T00:00:00.000Z',
+      lastSeenAt: '2026-12-11T00:00:00.000Z',
+      profileIds: [],
+      alternates: [],
+      easyApply: null,
+      applyUrl: null,
+      status: 'new',
+      closedAt: null,
+      closedReason: null,
+      score: null,
+      bestProfileId: null,
+      selectedProfileId: null,
+      gaps: [],
+      hidden: false,
+    };
+    doc.jobs[`itviec:${hashId(offListPickSlug)}`] = {
+      id: `itviec:${hashId(offListPickSlug)}`,
+      source: 'itviec',
+      sourceId: hashId(offListPickSlug),
+      url: offListPickUrl,
+      title: 'Saved Offlist Title',
+      normalizedTitle: 'saved offlist title',
+      company: 'Saved Offlist Co',
+      normalizedCompany: 'saved offlist co',
+      location: 'Da Nang',
+      workType: 'hybrid',
+      postedAt: null,
+      firstSeenAt: '2026-12-01T00:00:00.000Z',
+      lastSeenAt: '2026-12-09T00:00:00.000Z',
+      profileIds: [],
+      alternates: [],
+      easyApply: null,
+      applyUrl: null,
+      status: 'new',
+      closedAt: null,
+      closedReason: null,
+      score: null,
+      bestProfileId: null,
+      selectedProfileId: null,
+      gaps: [],
+      hidden: false,
+    };
+    doc.jobs['linkedin:8800112233'] = {
+      id: 'linkedin:8800112233',
+      source: 'linkedin',
+      sourceId: '8800112233',
+      url: 'https://www.linkedin.com/jobs/view/8800112233/',
+      title: 'SECRET_LINKEDIN_ALT_TITLE',
+      normalizedTitle: 'secret linkedin alt title',
+      company: 'SECRET_LINKEDIN_ALT_CO',
+      normalizedCompany: 'secret linkedin alt co',
+      location: 'Remote',
+      workType: 'remote',
+      postedAt: null,
+      firstSeenAt: '2026-12-01T00:00:00.000Z',
+      lastSeenAt: '2026-12-12T00:00:00.000Z',
+      profileIds: [],
+      alternates: [{ id: `itviec:${hashId(altItviecSlug)}`, source: 'itviec', url: altItviecUrl, firstSeenAt: '2026-12-12T00:00:00.000Z', lastSeenAt: '2026-12-12T00:00:00.000Z' }],
+      easyApply: null,
+      applyUrl: null,
+      status: 'new',
+      closedAt: null,
+      closedReason: null,
+      score: null,
+      bestProfileId: null,
+      selectedProfileId: null,
+      gaps: [],
+      hidden: false,
+      descriptionFile: 'descriptions/linkedin-alt.txt',
+    };
+  });
+
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, validProfile({
+      name: 'Mobile',
+      search: { keywords: ['Flutter'], locations: ['Vietnam'], workTypes: ['remote', 'hybrid'], seniority: ['mid-senior'], firmLimits: { workType: true } },
+    }), READER_NOW);
+    upsertProfile(doc, validProfile({
+      name: 'Backend',
+      cvId: 'cv_2',
+      cvTitle: 'Backend CV',
+      search: { keywords: ['Golang'], locations: ['Vietnam'], workTypes: ['onsite'], seniority: ['mid-senior'], firmLimits: { workType: true } },
+    }), READER_NOW);
+  });
+
+  let capturedPrompt = '';
+  const searchUrl = 'https://itviec.com/it-jobs?query=Flutter';
+  const hookedOrderReader = createHookedClaudeReader(
+    Object.assign([
+      { tool: 'mcp__claude-in-chrome__tabs_create_mcp', input: {}, response: [{ type: 'text', text: 'Created new tab. Tab ID: 42' }] },
+      { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: searchUrl }, response: 'Loaded' },
+      { tool: 'mcp__claude-in-chrome__read_page', input: { tabId: 42, filter: 'all' }, response: 'list tree' },
+      { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: describedUrl }, advanceMs: 5000, response: 'Loaded' },
+      { tool: 'mcp__claude-in-chrome__get_page_text', input: { tabId: 42 }, response: 'detail 1' },
+      { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: onsiteUrl }, advanceMs: 5000, response: 'Loaded' },
+      { tool: 'mcp__claude-in-chrome__get_page_text', input: { tabId: 42 }, response: 'detail 2' },
+      { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: thirdUrl }, advanceMs: 5000, expectPre: 'deny' },
+      { tool: 'mcp__claude-in-chrome__tabs_close_mcp', input: { tabId: 42 }, response: 'Closed' },
+    ], {
+      finalInner: {
+        status: 'ok',
+        closedTab: true,
+        listUrl: searchUrl,
+        listTitle: 'Flutter Jobs',
+        jobs: [
+          { url: describedUrl, title: 'SECRET_ALREADY_READ_TITLE', company: 'SECRET_ALREADY_READ_CO', location: 'Ho Chi Minh', workType: 'remote', salary: 'not-shown' },
+          { url: onsiteUrl, title: 'Onsite Role', company: 'Onsite Co', location: 'Ho Chi Minh', workType: 'onsite', salary: 'not-shown' },
+        ],
+        details: [
+          { url: describedUrl, description: LONG_ITVIEC_DESC },
+          { url: onsiteUrl, description: LONG_ITVIEC_DESC },
+        ],
+      },
+    }),
+    (opts) => {
+      capturedPrompt = opts.input;
+      return makeClaudeOkEnvelope({
+        status: 'ok',
+        closedTab: true,
+        listUrl: searchUrl,
+        listTitle: 'Flutter Jobs',
+        jobs: [
+          { url: describedUrl, title: 'SECRET_ALREADY_READ_TITLE', company: 'SECRET_ALREADY_READ_CO', location: 'Ho Chi Minh', workType: 'remote', salary: 'not-shown' },
+          { url: onsiteUrl, title: 'Onsite Role', company: 'Onsite Co', location: 'Ho Chi Minh', workType: 'onsite', salary: 'not-shown' },
+        ],
+        details: [
+          { url: describedUrl, description: LONG_ITVIEC_DESC },
+          { url: onsiteUrl, description: LONG_ITVIEC_DESC },
+        ],
+      });
+    },
+  );
+
+  const hookedRes = await readItviecAttended(home, {
+    live: true,
+    search: 'Flutter',
+    now: READER_NOW,
+    hostCheck: makeLiveHostCheck(),
+    read: hookedOrderReader,
+  });
+
+  assert.equal(hookedRes.exitCode, 0);
+  assert.equal(capturedPrompt.includes(describedUrl), true);
+  assert.equal(capturedPrompt.includes(altItviecUrl), true);
+  assert.equal(capturedPrompt.includes(unreadUrl), false);
+  for (const secret of ['SECRET_ALREADY_READ_TITLE', 'SECRET_ALREADY_READ_CO', 'SECRET_LINKEDIN_ALT_TITLE', 'SECRET_LINKEDIN_ALT_CO']) {
+    assert.equal(capturedPrompt.includes(secret), false, secret);
+  }
+  assert.match(capturedPrompt, /cards stated remote; cards whose work type is not shown or not read; hybrid\./);
+  assert.match(capturedPrompt, /Never open a card stated as onsite\./);
+  assert.deepEqual(hookedRes.result.pageNotes, [
+    { address: describedUrl, reason: 'it was already read before this run' },
+    { address: onsiteUrl, reason: 'its work type (onsite) is excluded by your search profiles' },
+  ]);
+  assert.equal(hookedRes.result.cards.find((c) => c.address === describedUrl).description, 'saved before');
+
+  let capturedPickPrompt = '';
+  const pickReader = createClaudeItviecReader({
+    runClaude: async (opts) => {
+      capturedPickPrompt = opts.input;
+      const settings = JSON.parse(readFileSync(opts.args[opts.args.indexOf('--settings') + 1], 'utf8'));
+      assert.ok(Array.isArray(settings.hooks?.PreToolUse));
+      return makeClaudeOkEnvelope({ status: 'check', closedTab: true });
+    },
+  });
+  await readItviecAttended(home, {
+    live: true,
+    search: 'Flutter',
+    pick: [unreadUrl, offListPickUrl],
+    now: READER_NOW,
+    hostCheck: makeLiveHostCheck(),
+    read: pickReader,
+  });
+  assert.equal(capturedPickPrompt.includes(unreadUrl), true);
+  assert.equal(capturedPickPrompt.includes(offListPickUrl), true);
+  assert.match(capturedPickPrompt, /Open these exact picked addresses first/);
+
+  const onsitePickReader = createHookedClaudeReader(Object.assign([
+    { tool: 'mcp__claude-in-chrome__tabs_create_mcp', input: {}, response: [{ type: 'text', text: 'Created new tab. Tab ID: 42' }] },
+    { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: searchUrl }, response: 'Loaded' },
+    { tool: 'mcp__claude-in-chrome__read_page', input: { tabId: 42, filter: 'all' }, response: 'list tree' },
+    { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: offListPickUrl }, advanceMs: 5000, response: 'Loaded' },
+    { tool: 'mcp__claude-in-chrome__get_page_text', input: { tabId: 42 }, response: 'detail 1' },
+    { tool: 'mcp__claude-in-chrome__tabs_close_mcp', input: { tabId: 42 }, response: 'Closed' },
+  ], {
+    finalInner: {
+      status: 'ok',
+      closedTab: true,
+      listUrl: searchUrl,
+      listTitle: 'Flutter Jobs',
+      jobs: [
+        { url: unreadUrl, title: 'Unread Role', company: 'Unread Co', location: 'Ha Noi', workType: 'hybrid', salary: 'not-shown' },
+      ],
+      details: [
+        { url: offListPickUrl, location: null, workType: null, salary: null, description: LONG_ITVIEC_DESC },
+      ],
+    },
+  }));
+  const pickImportRes = await readItviecAttended(home, {
+    live: true,
+    search: 'Flutter',
+    pick: [offListPickUrl, unreadUrl],
+    now: READER_NOW,
+    hostCheck: makeLiveHostCheck(),
+    read: onsitePickReader,
+  });
+  assert.equal(pickImportRes.result.counts.listCards, 1);
+  assert.equal(pickImportRes.result.counts.found, 2);
+  assert.equal(pickImportRes.result.counts.detailsRead, 1);
+  assert.equal(pickImportRes.result.cards.length, 2);
+  assert.equal(pickImportRes.result.cards[0].address, unreadUrl);
+  assert.equal(pickImportRes.result.cards[1].address, offListPickUrl);
+  assert.deepEqual(pickImportRes.result.cards[1], {
+    jobId: `itviec:${hashId(offListPickSlug)}`,
+    address: offListPickUrl,
+    place: 'not read',
+    workType: 'not read',
+    pay: 'not read',
+    description: 'read now',
+  });
+  assert.deepEqual(pickImportRes.result.pageNotes, [
+    { address: unreadUrl, reason: 'the picked job page was not read' },
+  ]);
+  const offListSaved = showJob(home, `itviec:${hashId(offListPickSlug)}`).job;
+  assert.equal(offListSaved.title, 'Saved Offlist Title');
+  assert.equal(offListSaved.company, 'Saved Offlist Co');
+  assert.match(pickImportRes.result.next, /--pick/);
+
+  const pickedOnsiteSlug = 'picked-onsite-role-8007';
+  const pickedOnsiteUrl = `https://itviec.com/it-jobs/${pickedOnsiteSlug}`;
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[`itviec:${hashId(pickedOnsiteSlug)}`] = {
+      id: `itviec:${hashId(pickedOnsiteSlug)}`,
+      source: 'itviec',
+      sourceId: hashId(pickedOnsiteSlug),
+      url: pickedOnsiteUrl,
+      title: 'Picked Onsite Role',
+      normalizedTitle: 'picked onsite role',
+      company: 'Onsite Co',
+      normalizedCompany: 'onsite co',
+      location: 'Ho Chi Minh',
+      workType: 'onsite',
+      postedAt: null,
+      firstSeenAt: '2026-12-01T00:00:00.000Z',
+      lastSeenAt: '2026-12-08T00:00:00.000Z',
+      profileIds: [],
+      alternates: [],
+      easyApply: null,
+      applyUrl: null,
+      status: 'new',
+      closedAt: null,
+      closedReason: null,
+      score: null,
+      bestProfileId: null,
+      selectedProfileId: null,
+      gaps: [],
+      hidden: false,
+    };
+  });
+  const pickedOnsiteReader = createHookedClaudeReader(Object.assign([
+    { tool: 'mcp__claude-in-chrome__tabs_create_mcp', input: {}, response: [{ type: 'text', text: 'Created new tab. Tab ID: 42' }] },
+    { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: searchUrl }, response: 'Loaded' },
+    { tool: 'mcp__claude-in-chrome__read_page', input: { tabId: 42, filter: 'all' }, response: 'list tree' },
+    { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: pickedOnsiteUrl }, advanceMs: 5000, response: 'Loaded' },
+    { tool: 'mcp__claude-in-chrome__get_page_text', input: { tabId: 42 }, response: 'detail 1' },
+    { tool: 'mcp__claude-in-chrome__tabs_close_mcp', input: { tabId: 42 }, response: 'Closed' },
+  ], {
+    finalInner: {
+      status: 'ok',
+      closedTab: true,
+      listUrl: searchUrl,
+      listTitle: 'Flutter Jobs',
+      jobs: [{ url: pickedOnsiteUrl, title: 'Picked Onsite Role', company: 'Onsite Co', location: 'Ho Chi Minh', workType: 'onsite', salary: 'not-shown' }],
+      details: [{ url: pickedOnsiteUrl, description: LONG_ITVIEC_DESC }],
+    },
+  }));
+  const pickedOnsiteRes = await readItviecAttended(home, {
+    live: true,
+    search: 'Flutter',
+    pick: [pickedOnsiteUrl],
+    now: READER_NOW,
+    hostCheck: makeLiveHostCheck(),
+    read: pickedOnsiteReader,
+  });
+  assert.deepEqual(pickedOnsiteRes.result.pageNotes, []);
+
+  const checkOrderPrompt = async (setupProfiles, keyword) => {
+    const orderHome = makeItviecHome(t);
+    updateDocument(orderHome, 'config', (config) => {
+      enableSource(config, 'itviec', READER_NOW);
+      config.sources.itviec.readerRiskAcceptedAt = READER_NOW;
+    });
+    if (setupProfiles) {
+      updateDocument(orderHome, 'profiles', setupProfiles);
+    }
+    let promptOut = '';
+    await readItviecAttended(orderHome, {
+      live: true,
+      search: keyword,
+      now: READER_NOW,
+      hostCheck: makeLiveHostCheck(),
+      read: async (req, opts) => {
+        promptOut = buildItviecReaderPrompt(req, opts.guidance);
+        return { status: 'check', closedTab: true };
+      },
+    });
+    return promptOut;
+  };
+
+  const noProfilesPrompt = await checkOrderPrompt(null, 'Flutter');
+  assert.match(noProfilesPrompt, /cards stated remote; cards whose work type is not shown or not read; hybrid; onsite\./);
+  assert.equal(noProfilesPrompt.includes('Never open a card stated as'), false);
+
+  const firmLimitsFalsePrompt = await checkOrderPrompt((doc) => {
+    upsertProfile(doc, validProfile({
+      name: 'Mobile',
+      search: { keywords: ['Flutter'], locations: ['Vietnam'], workTypes: ['remote'], seniority: ['mid-senior'], firmLimits: { workType: false } },
+    }), READER_NOW);
+  }, 'Flutter');
+  assert.match(firmLimitsFalsePrompt, /cards stated remote; cards whose work type is not shown or not read; hybrid; onsite\./);
+  assert.equal(firmLimitsFalsePrompt.includes('Never open a card stated as'), false);
+
+  const emptyWorkTypesPrompt = await checkOrderPrompt((doc) => {
+    upsertProfile(doc, validProfile({
+      name: 'Mobile',
+      search: { keywords: ['Flutter'], locations: ['Vietnam'], workTypes: [], seniority: ['mid-senior'] },
+    }), READER_NOW);
+  }, 'Flutter');
+  assert.match(emptyWorkTypesPrompt, /cards stated remote; cards whose work type is not shown or not read; hybrid; onsite\./);
+  assert.equal(emptyWorkTypesPrompt.includes('Never open a card stated as'), false);
+});
+
+test('ITviec reader --pick refusals fire before consent/reader and CLI rejects --pick outside source read', async (t) => {
+  const home = makeItviecHome(t);
+  updateDocument(home, 'config', (config) => {
+    enableSource(config, 'itviec', READER_NOW);
+  });
+
+  const savedNoDescSlug = 'pick-saved-no-desc-9001';
+  const savedWithDescSlug = 'pick-saved-with-desc-9002';
+  const unsavedSlug = 'pick-unsaved-9003';
+  const savedNoDescUrl = `https://itviec.com/it-jobs/${savedNoDescSlug}`;
+  const savedWithDescUrl = `https://itviec.com/it-jobs/${savedWithDescSlug}`;
+  const unsavedUrl = `https://itviec.com/it-jobs/${unsavedSlug}`;
+
+  const descDir = join(home, 'descriptions');
+  mkdirSync(descDir, { recursive: true });
+  writeFileSync(join(descDir, 'saved-pick.txt'), LONG_ITVIEC_DESC, 'utf8');
+
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[`itviec:${hashId(savedNoDescSlug)}`] = {
+      id: `itviec:${hashId(savedNoDescSlug)}`,
+      source: 'itviec',
+      sourceId: hashId(savedNoDescSlug),
+      url: savedNoDescUrl,
+      title: 'Saved No Desc',
+      normalizedTitle: 'saved no desc',
+      company: 'Co A',
+      normalizedCompany: 'co a',
+      location: 'Ho Chi Minh',
+      workType: 'remote',
+      postedAt: null,
+      firstSeenAt: READER_NOW,
+      lastSeenAt: READER_NOW,
+      profileIds: [],
+      alternates: [],
+      easyApply: null,
+      applyUrl: null,
+      status: 'new',
+      closedAt: null,
+      closedReason: null,
+      score: null,
+      bestProfileId: null,
+      selectedProfileId: null,
+      gaps: [],
+      hidden: false,
+    };
+    doc.jobs[`itviec:${hashId(savedWithDescSlug)}`] = {
+      id: `itviec:${hashId(savedWithDescSlug)}`,
+      source: 'itviec',
+      sourceId: hashId(savedWithDescSlug),
+      url: savedWithDescUrl,
+      title: 'Saved With Desc',
+      normalizedTitle: 'saved with desc',
+      company: 'Co B',
+      normalizedCompany: 'co b',
+      location: 'Ho Chi Minh',
+      workType: 'hybrid',
+      postedAt: null,
+      firstSeenAt: READER_NOW,
+      lastSeenAt: READER_NOW,
+      profileIds: [],
+      alternates: [],
+      easyApply: null,
+      applyUrl: null,
+      status: 'new',
+      closedAt: null,
+      closedReason: null,
+      score: null,
+      bestProfileId: null,
+      selectedProfileId: null,
+      gaps: [],
+      hidden: false,
+      descriptionFile: 'descriptions/saved-pick.txt',
+    };
+  });
+
+  let readerCalls = 0;
+  const stubReader = async () => {
+    readerCalls += 1;
+    return { status: 'check', closedTab: true };
+  };
+
+  await assert.rejects(
+    () => readItviecAttended(home, { live: true, url: savedNoDescUrl, pick: [savedNoDescUrl], acceptRisk: true, now: READER_NOW, hostCheck: makeLiveHostCheck(), read: stubReader }),
+    (err) => err instanceof UserError && err.message === '--pick works only with --search.',
+  );
+
+  const invalidPickCases = [
+    [savedNoDescUrl, unsavedUrl, 'https://itviec.com/it-jobs/extra-9004'],
+    [savedNoDescUrl, savedNoDescUrl],
+    [`${savedNoDescUrl}?query=1`],
+    ['https://topdev.vn/it-jobs/pick-saved-no-desc-9001'],
+    [`http://itviec.com/it-jobs/${savedNoDescSlug}`],
+    ['https://itviec.com/it-jobs?query=Flutter'],
+    [unsavedUrl],
+  ];
+  for (const pickList of invalidPickCases) {
+    await assert.rejects(
+      () => readItviecAttended(home, { live: true, search: 'Flutter', pick: pickList, acceptRisk: true, now: READER_NOW, hostCheck: makeLiveHostCheck(), read: stubReader }),
+      UserError,
+    );
+  }
+
+  await assert.rejects(
+    () => readItviecAttended(home, { live: true, search: 'Flutter', pick: [savedWithDescUrl], acceptRisk: true, now: READER_NOW, hostCheck: makeLiveHostCheck(), read: stubReader }),
+    (err) => err instanceof UserError && err.message.includes(`job show itviec:${hashId(savedWithDescSlug)}`),
+  );
+
+  assert.equal(readerCalls, 0);
+  assert.equal(readDocument(home, 'config').sources.itviec.readerRiskAcceptedAt, undefined);
+
+  const misuse = runCli(home, ['status', '--pick', savedNoDescUrl]);
+  assert.equal(misuse.status, 2);
+  assert.match(misuse.stderr, /--pick applies only to source read itviec\./);
+});
+
+test('ITviec reader treats quoted null strings as not read and ends rule 10 address lists with newlines', async (t) => {
+  const home = makeItviecHome(t);
+  updateDocument(home, 'config', (config) => {
+    enableSource(config, 'itviec', READER_NOW);
+    config.sources.itviec.readerRiskAcceptedAt = READER_NOW;
+  });
+
+  const slug1 = 'quoted-null-card-9101';
+  const slug2 = 'quoted-null-detail-9102';
+  const url1 = `https://itviec.com/it-jobs/${slug1}`;
+  const url2 = `https://itviec.com/it-jobs/${slug2}`;
+
+  const res = await readItviecAttended(home, {
+    live: true,
+    search: 'Flutter',
+    now: READER_NOW,
+    hostCheck: makeLiveHostCheck(),
+    read: async () => ({
+      status: 'ok',
+      closedTab: true,
+      listUrl: 'https://itviec.com/it-jobs?query=Flutter',
+      listTitle: 'Flutter Jobs',
+      jobs: [
+        { url: url1, title: 'Role Null Card', company: 'Co One', location: 'null', workType: 'NULL', salary: ' Null ' },
+        { url: url2, title: 'Role Null Detail', company: 'Co Two', location: 'Ho Chi Minh', workType: 'hybrid', salary: '$2,000' },
+      ],
+      details: [
+        { url: url1, location: 'NULL', workType: 'null', salary: 'null', description: LONG_ITVIEC_DESC },
+        { url: url2, location: 'null', workType: 'Null', salary: 'NULL', description: LONG_ITVIEC_DESC },
+      ],
+    }),
+  });
+
+  assert.equal(res.exitCode, 0);
+  assert.deepEqual(res.result.cards, [
+    { jobId: `itviec:${hashId(slug1)}`, address: url1, place: 'not read', workType: 'not read', pay: 'not read', description: 'read now' },
+    { jobId: `itviec:${hashId(slug2)}`, address: url2, place: 'shown on the card', workType: 'hybrid', pay: 'shown on the card', description: 'read now' },
+  ]);
+  const jobsDocText = JSON.stringify(readDocument(home, 'jobs'));
+  assert.equal(jobsDocText.includes('"null"'), false);
+  assert.equal(showJob(home, `itviec:${hashId(slug1)}`).job.location, null);
+  assert.equal(showJob(home, `itviec:${hashId(slug1)}`).job.workType, null);
+  assert.equal(Object.hasOwn(showJob(home, `itviec:${hashId(slug1)}`).job, 'salary'), false);
+  assert.equal(showJob(home, `itviec:${hashId(slug2)}`).job.location, 'Ho Chi Minh');
+  assert.equal(showJob(home, `itviec:${hashId(slug2)}`).job.workType, 'hybrid');
+  assert.equal(showJob(home, `itviec:${hashId(slug2)}`).job.salary, '$2,000');
+
+  const urlModeRes = await readItviecAttended(home, {
+    live: true,
+    url: url1,
+    now: READER_NOW,
+    hostCheck: makeLiveHostCheck(),
+    read: async () => ({
+      status: 'ok',
+      closedTab: true,
+      job: {
+        url: url1,
+        title: 'Role Null Url',
+        company: 'Co One',
+        location: 'null',
+        workType: 'NULL',
+        salary: 'null',
+        pageTitle: 'Role Null Url | ITviec',
+        description: LONG_ITVIEC_DESC,
+      },
+    }),
+  });
+  assert.equal(urlModeRes.exitCode, 0);
+  assert.equal(JSON.stringify(readDocument(home, 'jobs')).includes('"null"'), false);
+
+  const pickAddr1 = 'https://itviec.com/it-jobs/pick-line-one-9201';
+  const pickAddr2 = 'https://itviec.com/it-jobs/pick-line-two-9202';
+  const seenAddr1 = 'https://itviec.com/it-jobs/seen-line-one-9203';
+  const seenAddr2 = 'https://itviec.com/it-jobs/seen-line-two-9204';
+  const promptSearch = buildItviecReaderPrompt(
+    { mode: 'search', keyword: 'Flutter', searchUrl: 'https://itviec.com/it-jobs?query=Flutter' },
+    {
+      alreadyRead: [seenAddr1, seenAddr2],
+      pageOrder: ['remote', 'unknown', 'hybrid', 'onsite'],
+      excludedWorkTypes: [],
+      picks: [pickAddr1, pickAddr2],
+    },
+  );
+  assert.equal(promptSearch.includes(`${pickAddr2}\n`), true);
+  assert.equal(promptSearch.includes(`${seenAddr2}\n`), true);
+  assert.equal(promptSearch.includes('JSON null without quotes'), true);
+  assert.equal(promptSearch.includes('"null"'), false);
+
+  const promptUrl = buildItviecReaderPrompt({ mode: 'url', url: url1 });
+  assert.equal(promptUrl.includes('JSON null without quotes'), true);
+  assert.equal(promptUrl.includes('"null"'), false);
+});
+
+
