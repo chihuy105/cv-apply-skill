@@ -1091,6 +1091,34 @@ test('H. title markers, residence/based-in wording, client-country wording, alia
   });
   assert.equal(neutralPass.status, 'pass');
 
+  for (const title of ['EU Mixed Engineer', 'APAC Sales Operations Lead', 'Vietnam Market Analyst']) {
+    const res = evaluatePresence({
+      job: { title, location: 'Remote', workType: 'remote' },
+      description: 'Build production services.',
+      ownCountries,
+      applicantLocation,
+    });
+    assert.equal(res.status, 'pass', title);
+  }
+
+  const nycTitle = evaluatePresence({
+    job: { title: 'Senior Engineer (New York City)', location: 'Remote', workType: 'remote' },
+    description: 'Remote engineering role.',
+    ownCountries,
+    applicantLocation,
+  });
+  assert.equal(nycTitle.status, 'unknown');
+  assert.equal(nycTitle.cause, 'title');
+  assert.deepEqual(nycTitle.countries, ['US']);
+
+  const hcmcCityTitle = evaluatePresence({
+    job: { title: 'Senior Engineer (Ho Chi Minh City)', location: 'Vietnam', workType: 'remote' },
+    description: 'Remote engineering role.',
+    ownCountries,
+    applicantLocation: 'Ho Chi Minh City, Vietnam',
+  });
+  assert.equal(hcmcCityTitle.status, 'pass');
+
   // 2. Description residence / based-in wording
   for (const desc of [
     'UK residence is required.',

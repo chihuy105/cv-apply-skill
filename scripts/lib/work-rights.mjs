@@ -2,6 +2,7 @@ import { countryCode } from './countries.mjs';
 import {
   detectRegions,
   extractDescriptionCountryCues,
+  locationCountries,
   parseLocation,
   regionContainsCountry,
   resolvePlaceCountries,
@@ -442,11 +443,13 @@ export function resolveTokenGroup(wordTokens, { isVietnamese }) {
   );
   if (hasDisallowedShortCode) return null;
 
-  const countries = new Set(resolvePlaceCountries(phrase));
+  const countries = new Set(locationCountries(phrase));
   const cc = countryCode(phrase);
   if (cc) countries.add(cc);
   for (const sc of stateNameCountries(phrase)) countries.add(sc);
-  const regions = detectRegions(phrase);
+  const leftRegions = new Set(detectRegions(wordTokens.slice(0, -1).map((t) => t.text).join(' ')));
+  const rightRegions = new Set(detectRegions(wordTokens.slice(1).map((t) => t.text).join(' ')));
+  const regions = detectRegions(phrase).filter((r) => !leftRegions.has(r) && !rightRegions.has(r));
   if (countries.size > 0 || regions.length > 0) {
     return { countries: [...countries], regions };
   }

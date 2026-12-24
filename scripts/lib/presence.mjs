@@ -82,7 +82,6 @@ const CLIENT_NEUTRAL_ADJ = new Set([
 ]);
 
 const TITLE_MARKER_FILLERS = new Set([
-  ...CONNECTOR_FILLERS,
   'remote', 'fully', 'hybrid', 'onsite', 'on-site', 'wfh', 'work', 'from', 'home',
   'only', 'based', 'located', 'living', 'residing', 'in', 'within',
   'location', 'locations', 'region', 'country',
@@ -771,6 +770,10 @@ function resolveTitleTokenGroup(slice) {
       if (cc.length > 0) return { countries: cc, regions: [] };
     }
   }
+  if (slice.length >= 2 && slice.at(-1).lower === 'city' && slice.every((t) => !t.isPunct && /^[A-Z]/.test(t.text))) {
+    const cc = locationCountries(slice.map((t) => t.text).join(' '));
+    if (cc.length > 0) return { countries: cc, regions: [] };
+  }
   return null;
 }
 
@@ -828,7 +831,7 @@ function extractTitlePresenceStatements(title) {
         }
       }
       if (matched) continue;
-      if (TITLE_MARKER_FILLERS.has(tok.lower)) {
+      if (TITLE_MARKER_FILLERS.has(tok.lower) || CONNECTOR_FILLERS.has(tok.lower)) {
         i += 1;
         continue;
       }
