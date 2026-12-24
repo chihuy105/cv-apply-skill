@@ -265,7 +265,7 @@ const START_FILLERS = new Set([
   'active', 'proof', 'of', 'have', 'hold', 'you', 'the', 'a', 'an',
 ]);
 
-function stripAccentsKeepCase(text) {
+export function stripAccentsKeepCase(text) {
   return String(text ?? '')
     .normalize('NFKD')
     .replace(/[\u0300-\u036f]/g, '')

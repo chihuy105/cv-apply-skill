@@ -178,7 +178,7 @@ function scanEmploymentText(rawText, { isLoose = false } = {}) {
       hits.alternative = true;
     }
 
-    const standalone = /^(?:[-*•]\s*)?(full[\s-]*time|part[\s-]*time|freelance(?:r)?|fixed[\s-]*term(?:\s+contract)?|contract(?:or)?|permanent|toan\s+thoi\s+gian|ban\s+thoi\s+gian|cong\s+tac\s+vien|hop\s+dong\s+co\s+thoi\s+han)$/.test(target.trim());
+    const standalone = /^(?:[-*•]\s*)?(full[\s-]*time|part[\s-]*time|freelance(?:r)?(?:\s*\([^)]*\)|\s*[-–—]\s*.*)?|fixed[\s-]*term(?:\s+contract)?|contract(?:or)?|permanent|toan\s+thoi\s+gian|ban\s+thoi\s+gian|cong\s+tac\s+vien|hop\s+dong\s+co\s+thoi\s+han)$/.test(target.trim());
     const allowBare = lineLoose || standalone || hasAlternative;
 
     if (/\bfreelance\s+contract\b|\b\d+[-\s]+(?:day|week|month|year)s?[-\s]+freelance(?:\s+contract)?\b/.test(target)) {
@@ -187,24 +187,26 @@ function scanEmploymentText(rawText, { isLoose = false } = {}) {
 
     if (
       (allowBare && /\b(?:full[\s-]*time|permanent|toan\s+thoi\s+gian)\b/.test(target))
-      || /\b(?:full[\s-]*time\s+(?:role|position|job|employment|opportunity|employee|staff|developer|engineer|basis|work|contract|hire)|work(?:ing)?\s+full[\s-]*time|permanent\s+(?:role|position|job|employment|employee|staff)|toan\s+thoi\s+gian|nhan\s+vien\s+chinh\s+thuc)\b/.test(target)
+      || /\b(?:full[\s-]*time\s+(?:role|position|job|employment|opportunity|employee|staff|developer|engineer|basis|work|contract|hire)|full[\s-]*time[\s,/-]+permanent|work(?:ing)?\s+full[\s-]*time|permanent[\s,/-]+full[\s-]*time|permanent\s+(?:role|position|job|employment|employee|staff|contract|developer|engineer|opportunity|hire|basis)|indefinite(?:\s+term)?\s+contract|toan\s+thoi\s+gian|nhan\s+vien\s+chinh\s+thuc|hop\s+dong\s+khong\s+xac\s+dinh(?:\s+thoi\s+han)?)\b/.test(target)
     ) {
       hits['full-time'] = true;
     }
 
     if (
       (allowBare && /\b(?:freelance(?:r)?|independent\s+contractor|cong\s+tac\s+vien)\b/.test(target))
-      || /\b(?:freelance\s+(?:role|position|job|contract|engagement|project|basis|work|developer|engineer|specialist|consultant)|hiring\s+a\s+freelancer|as\s+a\s+freelancer|independent\s+contractor|cong\s+tac\s+vien|lam\s+viec\s+freelance)\b/.test(target)
+      || /\b(?:freelance(?:r)?\s+(?:role|position|job|contract|engagement|project|assignment|arrangement|basis|work|developer|engineer|specialist|consultant)|(?:looking\s+for|seeking|hiring)\s+(?:a\s+)?freelancers?|as\s+a\s+freelancer|\d+(?:\.\d+)?[-\s]+(?:day|week|month|year)s?[-\s]+freelance(?:r)?|independent\s+contractor|cong\s+tac\s+vien|lam\s+viec\s+freelance)\b/.test(target)
+      || /\bfreelance(?:r)?\s*(?:\([^)]*(?:\b\d|\b(?:day|week|month|year)s?\b|\bcontract\b|\bfixed[\s-]*term\b|\bpart[\s-]*time\b)[^)]*\)|[-–—]\s*(?:\d+(?:\.\d+)?[-\s]+(?:day|week|month|year)s?|\bfixed[\s-]*term\b|\bcontract\b))/.test(target)
     ) {
       hits.freelance = true;
     }
 
+    const targetForContract = target.replace(/\b(?:permanent|indefinite(?:\s+term)?)\s+contracts?\b/g, ' ');
     if (
-      (allowBare && /\b(?:fixed[\s-]*term(?:\s+contract)?|contract(?:or)?|hop\s+dong\s+co\s+thoi\s+han)\b/.test(target))
-      || /\b(?:fixed[\s-]*term(?:\s+contract)?|short[\s-]*term\s+contract|contract[\s-]*to[\s-]*hire|contract\s+(?:role|position|engagement|basis|assignment|job|developer|engineer|employment)|hop\s+dong\s+co\s+thoi\s+han)\b/.test(target)
-      || /\b\d+(?:\.\d+)?[-\s]+(?:day|week|month|year)s?[-\s]+(?:(?:initial|fixed[-\s]*term|renewable|short[-\s]*term|remote|hybrid|onsite|on[-\s]?site)\s+)*contract\b/.test(target)
-      || /\bcontract\s+(?:of|for)\s+\d+(?:\.\d+)?\s+(?:days?|weeks?|months?|years?)\b/.test(target)
-      || /\bhop\s+dong(?:\s+keo\s+dai)?\s+\d+(?:\.\d+)?\s+(?:ngay|tuan|thang|nam)\b/.test(target)
+      (allowBare && /\b(?:fixed[\s-]*term(?:\s+contract)?|contract(?:or)?|hop\s+dong\s+co\s+thoi\s+han)\b/.test(targetForContract))
+      || /\b(?:fixed[\s-]*term(?:\s+contract)?|short[\s-]*term\s+contract|contract[\s-]*to[\s-]*hire|contract\s+(?:role|position|engagement|basis|assignment|job|developer|engineer|employment)|hop\s+dong\s+co\s+thoi\s+han)\b/.test(targetForContract)
+      || /\b\d+(?:\.\d+)?[-\s]+(?:day|week|month|year)s?[-\s]+(?:(?:initial|fixed[-\s]*term|renewable|short[-\s]*term|remote|hybrid|onsite|on[-\s]?site)\s+)*contract\b/.test(targetForContract)
+      || /\bcontract\s+(?:of|for)\s+\d+(?:\.\d+)?\s+(?:days?|weeks?|months?|years?)\b/.test(targetForContract)
+      || /\bhop\s+dong(?:\s+keo\s+dai)?\s+\d+(?:\.\d+)?\s+(?:ngay|tuan|thang|nam)\b/.test(targetForContract)
     ) {
       hits['fixed-term-contract'] = true;
     }
@@ -255,6 +257,12 @@ export function extractJobEmploymentType({ job, description = null } = {}) {
   }
 
   if (matched.length === 1) {
+    if (matched[0] === 'freelance') {
+      const contract = extractContractLength({ job, description });
+      if (contract.status === 'known') {
+        return { status: 'known', types: ['freelance', 'fixed-term-contract'], primary: 'freelance' };
+      }
+    }
     return { status: 'known', types: matched, primary: matched[0] };
   }
 
@@ -263,10 +271,12 @@ export function extractJobEmploymentType({ job, description = null } = {}) {
     && combinedHits.freelance
     && combinedHits['fixed-term-contract']
     && !combinedHits['full-time']
-    && !combinedHits['part-time']
-    && combinedHits.freelanceContractPhrase
   ) {
-    return { status: 'known', types: ['freelance'], primary: 'freelance' };
+    return {
+      status: 'known',
+      types: combinedHits['part-time'] ? ['freelance', 'fixed-term-contract', 'part-time'] : ['freelance', 'fixed-term-contract'],
+      primary: 'freelance',
+    };
   }
 
   if (
@@ -286,7 +296,12 @@ export function extractJobEmploymentType({ job, description = null } = {}) {
     && !combinedHits['full-time']
     && !combinedHits['fixed-term-contract']
   ) {
-    return { status: 'known', types: ['freelance', 'part-time'], primary: 'freelance' };
+    const contract = extractContractLength({ job, description });
+    return {
+      status: 'known',
+      types: contract.status === 'known' ? ['freelance', 'fixed-term-contract', 'part-time'] : ['freelance', 'part-time'],
+      primary: 'freelance',
+    };
   }
 
   return { status: 'ambiguous', types: matched, primary: null };
@@ -361,7 +376,16 @@ function evaluateMatchers(rule, { workType, employment, contractLength }) {
   }
 
   if (rule.matchContract) {
-    if (contractLength.status !== 'known') {
+    if (contractLength.status === 'unknown') {
+      if (
+        employment.status === 'known'
+        && employment.types.includes('full-time')
+        && !employment.types.includes('fixed-term-contract')
+      ) {
+        return { state: 'no-match', unknownFacts: [] };
+      }
+      unknownFacts.push('contract length');
+    } else if (contractLength.status !== 'known') {
       unknownFacts.push('contract length');
     } else {
       const minOk = compareOp(contractLength.minMonths, rule.matchContract.op, rule.matchContract.months);

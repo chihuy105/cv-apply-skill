@@ -1,5 +1,7 @@
 import { parseCountryInput } from './countries.mjs';
 import {
+  canonicalCityKey,
+  extractJobCities,
   locationCountries,
   parseLocation,
   resolvePlaceCountries,
@@ -23,6 +25,7 @@ import {
   resolveTokenGroup,
   splitSentences,
   statementCoversOwn,
+  stripAccentsKeepCase,
   tokenIndexAtOrAfter,
   tokenIndexEndingAtOrBefore,
   tokenizeSentence,
@@ -42,11 +45,60 @@ const OPTIONAL_EXTRA_RE = /\b(?:optional(?:ly)?|welcome\s+to|free\s+to|if\s+you\
 const CLAUSE_NEGATION_RE = /\b(?:no|not|never|without)\b/;
 const CONDITIONAL_RE = /\b(?:if|where\s+applicable)\b/;
 
-const BASED_SUBJECT_RE = /\b(?:you(?:'ll\s+be|'re|\s+will(?:\s+be)?|\s+are)?|candidates?|applicants?|engineers?|developers?|designers?|someone|somebody|person|individuals?|professionals?|specialists?|contractors?|hire|team\s+members?|(?:(?:the|this)\s+)?(?:role|position|job|opening|vacancy)\s+(?:is|will\s+be))\s+(?:currently\s+)?(?:based|located|living|residing|resident)\s+(?:in|within|out\s+of)\b/gi;
+const BASED_SUBJECT_RE = /\b(?:you(?:'ll\s+be|'re|\s+will(?:\s+be)?|\s+are)?|candidates?|applicants?|engineers?|developers?|designers?|architects?|leads?|managers?|consultants?|scientists?|analysts?|researchers?|someone|somebody|person|individuals?|professionals?|specialists?|contractors?|hire|team\s+members?|openings?|opportunities|(?:(?:the|this)\s+)?(?:role|position|job|opening|vacancy)(?:\s+(?:is|will\s+be))?)\s+(?:currently\s+)?(?:based|located|living|residing|resident)\s+(?:in|within|out\s+of)\b/gi;
 const REMOTE_BASED_RE = /\bremote\b\s*(?:[,/(\u2013\u2014-]\s*)?(?:but\s+)?(?:must\s+be\s+)?(?:based|located)\s+(?:in|within)\b/gi;
 const SINGULAR_ROLE_NOUNS = new Set([
   'engineer', 'developer', 'designer', 'candidate', 'contractor',
   'hire', 'professional', 'specialist', 'lead', 'architect', 'manager',
+  'consultant', 'analyst', 'scientist', 'researcher',
+  'role', 'position', 'job', 'opening', 'opportunity', 'applicant', 'member',
+]);
+const BASED_MODIFIER_STOP_WORDS = new Set([
+  'company', 'startup', 'fintech', 'agency', 'firm', 'business',
+  'organisation', 'organization', 'consultancy', 'studio', 'platform',
+  'team', 'teams', 'office', 'offices', 'hq', 'headquarters',
+  'brand', 'brands', 'client', 'clients', 'partner', 'partners',
+  'customer', 'customers',
+  'is', 'are', 'was', 'were', 'be', 'hiring', 'looking', 'seeking',
+  'for', 'with', 'and', 'or', 'that', 'who', 'which',
+]);
+const STANDALONE_BASED_RE = /^(?:currently\s+)?(?:based|located|living|residing)\s+(?:in|within|out\s+of)\b/i;
+const RESIDENCE_IN_RE = /\bresiden(?:ce|cy)\s+(?:in|within)\b/gi;
+const RESIDENCE_WORD_RE = /\bresiden(?:ce|cy)\b/gi;
+const RESIDENCE_REQ_SIGNAL_RE = /\b(?:required|mandatory|essential|needed|necessary|must|only)\b/;
+
+const CLIENT_GLOBAL_SKIP_RE = /\b(?:worldwide|globally|global|around\s+the\s+world|international(?:ly)?|across\s+the\s+globe)\b/;
+const CLIENT_FWD_RE = /\b(?:clients?|customers?|consultanc(?:y|ies)|partners?|accounts?|organi[sz]ations?|businesses|enterprises|brands|agencies)\s+(?:(?:currently\s+)?(?:based|located|operating|headquartered)\s+)?(?:in|across|throughout|within|from|around)\b/gi;
+const CLIENT_NOUNS = new Set([
+  'client', 'clients', 'customer', 'customers',
+  'consultancy', 'consultancies', 'partner', 'partners',
+  'account', 'accounts', 'brand', 'brands',
+  'agency', 'agencies', 'enterprise', 'enterprises',
+]);
+const CLIENT_NEUTRAL_ADJ = new Set([
+  'leading', 'major', 'enterprise', 'top', 'key', 'local', 'national',
+  'public', 'private', 'tech', 'technology', 'digital', 'financial',
+  'banking', 'retail', 'healthcare',
+]);
+
+const TITLE_MARKER_FILLERS = new Set([
+  ...CONNECTOR_FILLERS,
+  'remote', 'fully', 'hybrid', 'onsite', 'on-site', 'wfh', 'work', 'from', 'home',
+  'only', 'based', 'located', 'living', 'residing', 'in', 'within',
+  'location', 'locations', 'region', 'country',
+  'timezone', 'timezones', 'time', 'zone', 'zones', 'hours',
+  'role', 'position', 'job', 'open', 'to', 'for',
+  'candidates', 'applicants', 'residents', 'citizens',
+]);
+const TITLE_ONLY_BACKWARD_FILLERS = new Set([
+  'remote', 'fully', 'hybrid', 'onsite', 'on-site',
+  'based', 'located', 'living', 'residing',
+  'residents', 'citizens', 'candidates', 'applicants', 'in', 'within',
+]);
+const TITLE_ONLY_FORWARD_FILLERS = new Set([
+  'in', 'within', 'for', 'to',
+  'based', 'located', 'living', 'residing',
+  'residents', 'citizens', 'candidates', 'applicants',
 ]);
 
 const VISIT_ANCHOR_RE = /\b(?:visits?|visiting|trips?|travel(?:l?ing)?|commut(?:e|ing)|in[\s-]person|on[\s-]?site|onsite|office\s+days?)\b/gi;
@@ -61,7 +113,7 @@ const TZ_OPEN_PHRASE_RE = /\b(?:any\s+time\s*zones?|across\s+(?:all\s+)?time\s*z
 const TZ_ABBREV_RE = /^(?:EST|EDT|ET|CST|CDT|CT|MST|MDT|MT|PST|PDT|PT|CET|CEST|EET|EEST|WET|WEST|BST|GMT|UTC|IST|JST|KST|SGT|ICT|HKT|AEST|AEDT|ACST|AWST|NZST|NZDT|EAT|WAT|CAT|SAST|BRT|ART)$/i;
 const TZ_NAMED_ZONE_RE = /^(?:eastern|pacific|central|mountain|atlantic)$/i;
 
-const LOCATION_LINE_RE = /^\s*locations?\s*:\s*(.+)$/i;
+const LOCATION_LINE_RE = /^\s*(?:locations?|residen(?:ce|cy)|based(?:\s+in)?|located(?:\s+in)?|country|region)\s*:\s*(.+)$/i;
 
 function classifyPlace(phrase, res) {
   if (res.countries.length === 0 && res.regions.length > 0) return 'region';
@@ -213,7 +265,7 @@ function extractLocationLines(text) {
     const rest = match[1].trim();
     if (!rest) continue;
     const plain = rest.toLowerCase();
-    if (EO_RE.test(plain) || /\banywhere\b/.test(plain)) continue;
+    if (EO_RE.test(plain) || /\banywhere\b/.test(plain) || CLAUSE_NEGATION_RE.test(plain) || /\b(?:worldwide|global)\b/.test(plain)) continue;
     const parsed = parseLocation(rest);
     if (parsed.isWorldwide) continue;
     if (parsed.countries.length === 0 && parsed.regions.length === 0) continue;
@@ -305,6 +357,59 @@ function extractZoneAfterConnector(tokens, startIdx, sentence) {
   return null;
 }
 
+function hasPlaceEndingAt(tokens, endIdxExclusive) {
+  for (let size = Math.min(4, endIdxExclusive); size >= 1; size -= 1) {
+    const slice = tokens.slice(endIdxExclusive - size, endIdxExclusive);
+    if (slice.some((t) => t.isPunct)) continue;
+    if (resolveTokenGroup(slice, { isVietnamese: false })) return true;
+  }
+  return false;
+}
+
+function readPlacesBackward(tokens, endIdxExclusive) {
+  const countries = new Set();
+  const regions = new Set();
+  const places = [];
+  let i = endIdxExclusive;
+
+  while (i > 0) {
+    const prev = tokens[i - 1];
+    if (prev.isPunct) {
+      if (!CONNECTOR_PUNCT.has(prev.text)) break;
+      i -= 1;
+      continue;
+    }
+    let matched = false;
+    for (let size = Math.min(4, i); size >= 1; size -= 1) {
+      const slice = tokens.slice(i - size, i);
+      if (slice.some((t) => t.isPunct)) continue;
+      const res = resolveTokenGroup(slice, { isVietnamese: false });
+      if (res) {
+        const phrase = slice.map((t) => t.text).join(' ');
+        for (const c of res.countries) countries.add(c);
+        for (const r of res.regions) regions.add(r);
+        places.unshift({ text: phrase, level: classifyPlace(phrase, res) });
+        i -= size;
+        matched = true;
+        break;
+      }
+    }
+    if (matched) continue;
+    if (CONNECTOR_FILLERS.has(prev.lower) && i - 1 > 0 && hasPlaceEndingAt(tokens, i - 1)) {
+      i -= 1;
+      continue;
+    }
+    break;
+  }
+
+  return {
+    countries: [...countries].sort(),
+    regions: [...regions].sort(),
+    places,
+    consumedFrom: i,
+  };
+}
+
 function parsePresenceSentence(sentence) {
   const plain = sentence.toLowerCase();
   if (shouldSkipSentence(sentence, plain)) return [];
@@ -334,12 +439,63 @@ function parsePresenceSentence(sentence) {
     if (stmt) results.push(stmt);
   };
 
-  for (const re of [BASED_SUBJECT_RE, REMOTE_BASED_RE, LIVING_STRONG_RE, LIVING_PHRASE_STRONG_RE]) {
+  for (const re of [BASED_SUBJECT_RE, REMOTE_BASED_RE, LIVING_STRONG_RE, LIVING_PHRASE_STRONG_RE, RESIDENCE_IN_RE]) {
     re.lastIndex = 0;
     for (const m of sentence.matchAll(re)) {
       const anchorStart = m.index;
       const anchorEnd = anchorStart + m[0].length;
       pushBased(anchorStart, anchorEnd, tokenIndexAtOrAfter(tokens, anchorEnd));
+    }
+  }
+
+  const standaloneMatch = STANDALONE_BASED_RE.exec(sentence);
+  if (standaloneMatch) {
+    const anchorStart = standaloneMatch.index;
+    const anchorEnd = anchorStart + standaloneMatch[0].length;
+    const fwdIdx = tokenIndexAtOrAfter(tokens, anchorEnd);
+    const fwd = readPresencePlaces(tokens, fwdIdx, sentence, { dropOfficeAndMode: true });
+    if (
+      fwd.lastPlaceEnd !== null
+      && !fwd.isTimeZone
+      && !fwd.orRelocate
+      && (fwd.countries.length > 0 || fwd.regions.length > 0)
+      && !shouldSkipAnchor(plain, anchorStart, anchorEnd, fwd.afterOffset ?? anchorEnd, tokens, tokenIndexEndingAtOrBefore(tokens, anchorStart), true, isOptionalSentence)
+      && !hasHelpBefore(plain, anchorStart)
+    ) {
+      const consumedOffset = fwd.afterOffset ?? fwd.lastPlaceEnd;
+      const tailTokens = tokens.filter((t) => t.start >= consumedOffset);
+      const restOk = tailTokens.every(
+        (t) => t.isPunct || CONNECTOR_FILLERS.has(t.lower) || DROP_WORK_MODE_WORDS.has(t.lower) || OFFICE_NOUNS.has(t.lower) || t.lower === 'fully' || t.lower === 'wfh' || t.lower === 'only',
+      );
+      if (restOk) {
+        results.push({
+          kind: 'based',
+          countries: fwd.countries,
+          regions: fwd.regions,
+          places: fwd.places,
+          unnamed: false,
+        });
+      }
+    }
+  }
+
+  if (GOVERNING_REQ_RE.test(plain) || RESIDENCE_REQ_SIGNAL_RE.test(plain)) {
+    RESIDENCE_WORD_RE.lastIndex = 0;
+    for (const m of sentence.matchAll(RESIDENCE_WORD_RE)) {
+      const anchorStart = m.index;
+      const anchorEnd = anchorStart + m[0].length;
+      const bwdEnd = tokenIndexEndingAtOrBefore(tokens, anchorStart);
+      const bwd = readPlacesBackward(tokens, bwdEnd);
+      if (bwd.countries.length === 0 && bwd.regions.length === 0) continue;
+      if (shouldSkipAnchor(plain, anchorStart, anchorEnd, anchorEnd, tokens, bwd.consumedFrom, false, isOptionalSentence)) continue;
+      if (hasHelpBefore(plain, anchorStart)) continue;
+      results.push({
+        kind: 'based',
+        countries: bwd.countries,
+        regions: bwd.regions,
+        places: bwd.places,
+        unnamed: false,
+      });
     }
   }
 
@@ -352,13 +508,23 @@ function parsePresenceSentence(sentence) {
 
   for (let i = 0; i + 1 < tokens.length; i += 1) {
     const tok = tokens[i];
-    const next = tokens[i + 1];
-    if (tok.isPunct || next.isPunct) continue;
+    if (tok.isPunct) continue;
     const basedMatch = /^(.+)-based$/i.exec(tok.text);
-    if (!basedMatch || !SINGULAR_ROLE_NOUNS.has(next.lower)) continue;
+    if (!basedMatch) continue;
+    let roleTok = null;
+    for (let step = 1; step <= 4 && i + step < tokens.length; step += 1) {
+      const cand = tokens[i + step];
+      if (cand.isPunct) break;
+      if (SINGULAR_ROLE_NOUNS.has(cand.lower)) {
+        roleTok = cand;
+        break;
+      }
+      if (BASED_MODIFIER_STOP_WORDS.has(cand.lower)) break;
+    }
+    if (!roleTok) continue;
     const prefix = basedMatch[1].replace(/[-\u2013\u2014]+/g, ' ').trim();
     if (!prefix) continue;
-    if (shouldSkipAnchor(plain, tok.start, next.end, next.end, tokens, i, true, isOptionalSentence)) continue;
+    if (shouldSkipAnchor(plain, tok.start, roleTok.end, roleTok.end, tokens, i, true, isOptionalSentence)) continue;
     if (hasHelpBefore(plain, tok.start)) continue;
     const prefixTokens = tokenizeSentence(prefix);
     const fwd = readPresencePlaces(prefixTokens, 0, prefix, { dropOfficeAndMode: false });
@@ -368,6 +534,68 @@ function parsePresenceSentence(sentence) {
         countries: fwd.countries,
         regions: fwd.regions,
         places: fwd.places,
+        unnamed: false,
+      });
+    }
+  }
+
+  if (!CLIENT_GLOBAL_SKIP_RE.test(plain)) {
+    CLIENT_FWD_RE.lastIndex = 0;
+    for (const m of sentence.matchAll(CLIENT_FWD_RE)) {
+      const anchorStart = m.index;
+      const anchorEnd = anchorStart + m[0].length;
+      const fwdIdx = tokenIndexAtOrAfter(tokens, anchorEnd);
+      const fwd = readPresencePlaces(tokens, fwdIdx, sentence);
+      if (fwd.isTimeZone || fwd.orRelocate) continue;
+      if (fwd.countries.length === 0 && fwd.regions.length === 0) continue;
+      if (shouldSkipAnchor(plain, anchorStart, anchorEnd, fwd.afterOffset ?? anchorEnd, tokens, tokenIndexEndingAtOrBefore(tokens, anchorStart), fwd.lastPlaceEnd !== null, isOptionalSentence)) {
+        continue;
+      }
+      results.push({
+        kind: 'client',
+        countries: fwd.countries,
+        regions: fwd.regions,
+        places: fwd.places,
+        unnamed: false,
+      });
+    }
+
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i];
+      if (tok.isPunct || !CLIENT_NOUNS.has(tok.lower)) continue;
+      let j = i;
+      while (j > 0 && !tokens[j - 1].isPunct && CLIENT_NEUTRAL_ADJ.has(tokens[j - 1].lower)) {
+        j -= 1;
+      }
+      if (j === 0) continue;
+      const prev = tokens[j - 1];
+      const basedMatch = !prev.isPunct ? /^(.+)-based$/i.exec(prev.text) : null;
+      if (basedMatch) {
+        if (shouldSkipAnchor(plain, prev.start, tok.end, tok.end, tokens, j - 1, false, isOptionalSentence)) continue;
+        const prefix = basedMatch[1].replace(/[-\u2013\u2014]+/g, ' ').trim();
+        if (!prefix) continue;
+        const prefixTokens = tokenizeSentence(prefix);
+        const fwd = readPresencePlaces(prefixTokens, 0, prefix, { dropOfficeAndMode: false });
+        if (fwd.countries.length > 0 || fwd.regions.length > 0) {
+          results.push({
+            kind: 'client',
+            countries: fwd.countries,
+            regions: fwd.regions,
+            places: fwd.places,
+            unnamed: false,
+          });
+        }
+        continue;
+      }
+
+      const bwd = readPlacesBackward(tokens, j);
+      if (bwd.countries.length === 0 && bwd.regions.length === 0) continue;
+      if (shouldSkipAnchor(plain, tok.start, tok.end, tok.end, tokens, bwd.consumedFrom, false, isOptionalSentence)) continue;
+      results.push({
+        kind: 'client',
+        countries: bwd.countries,
+        regions: bwd.regions,
+        places: bwd.places,
         unnamed: false,
       });
     }
@@ -498,6 +726,195 @@ function dedupeStatements(statements) {
   return out;
 }
 
+function expandTitleTokens(tokens) {
+  return tokens.flatMap((t) => {
+    if (t.isPunct) return [t];
+    const basedMatch = /^(.+)-based$/i.exec(t.text);
+    if (basedMatch) {
+      return [
+        { text: basedMatch[1], lower: basedMatch[1].toLowerCase(), start: t.start, end: t.start + basedMatch[1].length, isPunct: false },
+        { text: 'based', lower: 'based', start: t.start + basedMatch[1].length + 1, end: t.end, isPunct: false },
+      ];
+    }
+    const onlyMatch = /^(.+)-only$/i.exec(t.text);
+    if (onlyMatch) {
+      return [
+        { text: onlyMatch[1], lower: onlyMatch[1].toLowerCase(), start: t.start, end: t.start + onlyMatch[1].length, isPunct: false },
+        { text: 'only', lower: 'only', start: t.start + onlyMatch[1].length + 1, end: t.end, isPunct: false },
+      ];
+    }
+    const placeModeMatch = /^(.+)-(remote|hybrid|onsite)$/i.exec(t.text);
+    if (placeModeMatch) {
+      return [
+        { text: placeModeMatch[1], lower: placeModeMatch[1].toLowerCase(), start: t.start, end: t.start + placeModeMatch[1].length, isPunct: false },
+        { text: placeModeMatch[2], lower: placeModeMatch[2].toLowerCase(), start: t.start + placeModeMatch[1].length + 1, end: t.end, isPunct: false },
+      ];
+    }
+    const modePlaceMatch = /^(remote|hybrid|onsite)-(.+)$/i.exec(t.text);
+    if (modePlaceMatch) {
+      return [
+        { text: modePlaceMatch[1], lower: modePlaceMatch[1].toLowerCase(), start: t.start, end: t.start + modePlaceMatch[1].length, isPunct: false },
+        { text: modePlaceMatch[2], lower: modePlaceMatch[2].toLowerCase(), start: t.start + modePlaceMatch[1].length + 1, end: t.end, isPunct: false },
+      ];
+    }
+    return [t];
+  });
+}
+
+function resolveTitleTokenGroup(slice) {
+  const res = resolveTokenGroup(slice, { isVietnamese: false });
+  if (res) return res;
+  if (slice.length === 1 && !slice[0].isPunct && /^[A-Z]{2,3}$/.test(slice[0].text)) {
+    const key = canonicalCityKey(slice[0].text);
+    if (key && key !== slice[0].lower) {
+      const cc = resolvePlaceCountries(slice[0].text);
+      if (cc.length > 0) return { countries: cc, regions: [] };
+    }
+  }
+  return null;
+}
+
+function extractTitlePresenceStatements(title) {
+  if (typeof title !== 'string' || !title.trim()) return [];
+  const normalized = stripAccentsKeepCase(title).trim();
+  if (!normalized) return [];
+
+  const segments = [];
+  for (const m of normalized.matchAll(/\(([^)]+)\)|\[([^\]]+)\]/g)) {
+    const inner = (m[1] ?? m[2] ?? '').trim();
+    if (inner) segments.push(inner);
+  }
+  const outer = normalized.replace(/\([^)]*\)|\[[^\]]*\]/g, ' | ');
+  for (const part of outer.split(/\s+(?:[-–—|•·])\s+|\s*[|•·]\s*|\s*,\s+|\s*:\s+/)) {
+    const trimmed = part.trim();
+    if (trimmed) segments.push(trimmed);
+  }
+
+  const out = [];
+  for (const seg of segments) {
+    if (/\b(?:worldwide|global|anywhere)\b/i.test(seg) && !/\bonly\b/i.test(seg)) continue;
+    const rawTokens = tokenizeSentence(seg);
+    if (rawTokens.length === 0) continue;
+    const tokens = expandTitleTokens(rawTokens);
+
+    const countries = new Set();
+    const regions = new Set();
+    const places = [];
+    let allConsumed = true;
+    let i = 0;
+    while (i < tokens.length) {
+      const tok = tokens[i];
+      if (tok.isPunct) {
+        if (!CONNECTOR_PUNCT.has(tok.text)) {
+          allConsumed = false;
+          break;
+        }
+        i += 1;
+        continue;
+      }
+      let matched = false;
+      for (let size = Math.min(4, tokens.length - i); size >= 1; size -= 1) {
+        const slice = tokens.slice(i, i + size);
+        if (slice.some((t) => t.isPunct)) continue;
+        const res = resolveTitleTokenGroup(slice);
+        if (res) {
+          const phrase = slice.map((t) => t.text).join(' ');
+          for (const c of res.countries) countries.add(c);
+          for (const r of res.regions) regions.add(r);
+          places.push({ text: phrase, level: classifyPlace(phrase, res) });
+          i += size;
+          matched = true;
+          break;
+        }
+      }
+      if (matched) continue;
+      if (TITLE_MARKER_FILLERS.has(tok.lower)) {
+        i += 1;
+        continue;
+      }
+      allConsumed = false;
+      break;
+    }
+
+    if (allConsumed && (countries.size > 0 || regions.size > 0)) {
+      out.push({
+        kind: /\b(?:time\s*zones?|timezones?|hours)\b/i.test(seg) ? 'timezone' : 'title',
+        countries: [...countries].sort(),
+        regions: [...regions].sort(),
+        places,
+        unnamed: false,
+      });
+      continue;
+    }
+
+    for (const tok of rawTokens) {
+      if (tok.isPunct) continue;
+      const basedMatch = /^(.+)-based$/i.exec(tok.text);
+      if (!basedMatch) continue;
+      const prefix = basedMatch[1].replace(/[-\u2013\u2014]+/g, ' ').trim();
+      if (!prefix) continue;
+      const fwd = readPresencePlaces(tokenizeSentence(prefix), 0, prefix, { dropOfficeAndMode: false });
+      if (fwd.countries.length > 0 || fwd.regions.length > 0) {
+        out.push({
+          kind: 'title',
+          countries: fwd.countries,
+          regions: fwd.regions,
+          places: fwd.places,
+          unnamed: false,
+        });
+      }
+    }
+
+    if (/\bonly\b/i.test(seg) && !/\bnot\s+only\b/i.test(seg)) {
+      for (let idx = 0; idx < tokens.length; idx += 1) {
+        if (tokens[idx].isPunct || tokens[idx].lower !== 'only') continue;
+
+        let bwdEnd = idx;
+        while (bwdEnd > 0 && !tokens[bwdEnd - 1].isPunct && TITLE_ONLY_BACKWARD_FILLERS.has(tokens[bwdEnd - 1].lower)) {
+          bwdEnd -= 1;
+        }
+        if (bwdEnd > 0) {
+          const bwd = readPlacesBackward(tokens, bwdEnd);
+          if (bwd.countries.length > 0 || bwd.regions.length > 0) {
+            out.push({
+              kind: 'title',
+              countries: bwd.countries,
+              regions: bwd.regions,
+              places: bwd.places,
+              unnamed: false,
+            });
+          }
+        }
+
+        let fwdStart = idx + 1;
+        while (fwdStart < tokens.length && !tokens[fwdStart].isPunct && TITLE_ONLY_FORWARD_FILLERS.has(tokens[fwdStart].lower)) {
+          fwdStart += 1;
+        }
+        if (fwdStart < tokens.length) {
+          const fwd = readPresencePlaces(tokens, fwdStart, seg, { dropOfficeAndMode: true });
+          if (!fwd.isTimeZone && (fwd.countries.length > 0 || fwd.regions.length > 0)) {
+            out.push({
+              kind: 'title',
+              countries: fwd.countries,
+              regions: fwd.regions,
+              places: fwd.places,
+              unnamed: false,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  for (const stmt of parsePresenceSentence(normalized)) {
+    if (stmt.kind === 'based') {
+      out.push({ ...stmt, kind: 'title' });
+    }
+  }
+
+  return dedupeStatements(out);
+}
+
 export function findPresenceRequirements(text) {
   if (typeof text !== 'string' || !text.trim()) return [];
   const out = [...extractLocationLines(text)];
@@ -508,7 +925,7 @@ export function findPresenceRequirements(text) {
   return dedupeStatements(out);
 }
 
-const CAUSE_PRIORITY = ['based', 'unnamed-based', 'visit', 'timezone'];
+const CAUSE_PRIORITY = ['based', 'unnamed-based', 'visit', 'timezone', 'title', 'client'];
 
 export function evaluatePresence({ job = {}, description = null, ownCountries = [], applicantLocation = null } = {}) {
   const own = new Set(
@@ -522,9 +939,13 @@ export function evaluatePresence({ job = {}, description = null, ownCountries = 
 
   const applicantCountries = new Set(locationCountries(applicantLocation));
   const applicantFold = foldForMatch(applicantLocation);
+  const applicantCityKeys = new Set(extractJobCities({ location: applicantLocation }).cities.map((c) => c.key));
   const jobLocCountries = resolvePlaceCountries(typeof job?.location === 'string' ? job.location : '');
 
-  const statements = findPresenceRequirements(description);
+  const statements = dedupeStatements([
+    ...findPresenceRequirements(description),
+    ...extractTitlePresenceStatements(job?.title),
+  ]);
   const unmet = [];
 
   for (const stmt of statements) {
@@ -548,17 +969,17 @@ export function evaluatePresence({ job = {}, description = null, ownCountries = 
     }
     const covers = statementCoversOwn(stmt, own);
     let cityOk = true;
-    if (covers && (stmt.kind === 'based' || stmt.kind === 'visit')) {
-      for (const place of stmt.places) {
-        if (place.level !== 'city') continue;
-        const placeCountries = resolvePlaceCountries(place.text);
-        if (placeCountries.some((c) => applicantCountries.has(c))) {
+    if (covers && (stmt.kind === 'based' || stmt.kind === 'visit' || stmt.kind === 'title')) {
+      const sameCountryCities = stmt.places.filter(
+        (place) => place.level === 'city' && resolvePlaceCountries(place.text).some((c) => applicantCountries.has(c)),
+      );
+      if (sameCountryCities.length > 0) {
+        cityOk = sameCountryCities.some((place) => {
+          const placeKey = canonicalCityKey(place.text);
+          if (placeKey && applicantCityKeys.has(placeKey)) return true;
           const placeFold = foldForMatch(place.text);
-          if (!applicantFold || !placeFold || !applicantFold.includes(placeFold)) {
-            cityOk = false;
-            break;
-          }
-        }
+          return Boolean(applicantFold && placeFold && applicantFold.includes(placeFold));
+        });
       }
     }
     if (!covers || !cityOk) {
