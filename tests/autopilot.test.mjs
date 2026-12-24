@@ -1681,7 +1681,6 @@ test('autopilot shortlist, preview, and report hold training/rating/task-writing
     fs.pdf = { autoGenerate: false, ownPdf: 'pdfs/backend.pdf' };
   });
 
-  // 1. Two mobile task-writing contracts from one fictional employer (TaskForge Labs), plus a distinct real-software builder at TaskForge Labs
   const taskForgeBoilerplate = [
     'About TaskForge Labs',
     'TaskForge Labs builds developer platforms and ships enterprise cloud software globally.',
@@ -1710,7 +1709,6 @@ test('autopilot shortlist, preview, and report hold training/rating/task-writing
     '• REST APIs and Firebase.',
   ].join('\n');
 
-  // 2. Full-stack paid-tool rating/labeling gig (EvalGrid)
   const ratingGigDesc = [
     'What you will do',
     '- Rate, rank, and label AI model answers and full-stack TypeScript/React tool outputs in our paid evaluation tool.',
@@ -1726,7 +1724,6 @@ test('autopilot shortlist, preview, and report hold training/rating/task-writing
     '- Go, PostgreSQL, Kubernetes.',
   ].join('\n');
 
-  // 3. Model-training instead of building gig (ModelTutor)
   const trainingGigDesc = [
     'What you will do',
     '- Train AI models to improve their coding accuracy instead of building production software.',
@@ -1735,10 +1732,8 @@ test('autopilot shortlist, preview, and report hold training/rating/task-writing
     '- Go, PostgreSQL, Kubernetes.',
   ].join('\n');
 
-  // 4. Tag-only / unclear description
   const tagOnlyDesc = 'Requirements\n- Flutter\n- Dart\n- REST APIs\n- Firebase';
 
-  // 5. Mixed unclear duties (software duty + gig duty)
   const mixedDutiesDesc = [
     'What you will do',
     '- Build internal React dashboards.',
@@ -1747,7 +1742,6 @@ test('autopilot shortlist, preview, and report hold training/rating/task-writing
     '- TypeScript, React, Node.js, PostgreSQL.',
   ].join('\n');
 
-  // 6. Real Flutter software builder missing only optional native iOS or Android (under "Strong candidates may also have:")
   const realFlutterDesc = [
     'What you will do',
     '- Build, ship, and maintain cross-platform mobile applications with Flutter and Dart.',
@@ -1759,7 +1753,6 @@ test('autopilot shortlist, preview, and report hold training/rating/task-writing
     '- Native iOS or Android experience',
   ].join('\n');
 
-  // 7. Genuine AI-native builder (Factory AI / AI-native product)
   const realAiNativeDesc = [
     'What you will do',
     '- Build and ship AI-native developer workflows, coding agents, and full-stack web apps with TypeScript, React, Node.js, PostgreSQL, and LLMs.',
@@ -1767,7 +1760,6 @@ test('autopilot shortlist, preview, and report hold training/rating/task-writing
     '- TypeScript, React, Node.js, PostgreSQL, LLM.',
   ].join('\n');
 
-  // 8. Independent real-software contract + its twin repost + distinct same-employer builder
   const realTwinDesc1 = [
     taskForgeBoilerplate,
     'What you will do',
@@ -1802,7 +1794,6 @@ test('autopilot shortlist, preview, and report hold training/rating/task-writing
     job('greenhouse:9106', { title: 'Full Stack Engineer', company: 'MixedDutyCo', noDecision: true }),
     job('greenhouse:9107', { title: 'Senior Flutter Engineer', company: 'ElitezApp', noDecision: true }),
     job('greenhouse:9108', { title: 'AI-Native Full Stack Builder', company: 'FactoryBuilderCo', noDecision: true }),
-    // Prior automatic queued gig (should become queued-blocked, NOT ready/wouldAttempt!)
     job('greenhouse:9109', {
       title: 'Backend Trainer',
       company: 'QueuedGigCo',
@@ -1810,7 +1801,6 @@ test('autopilot shortlist, preview, and report hold training/rating/task-writing
       selectedProfileId: 'backend',
       selectedBy: 'autopilot',
     }),
-    // Prior manual and held queued jobs (buckets must remain manual and held)
     job('ashby:9110', {
       title: 'Flutter Manual',
       company: 'ManualQueuedCo',
@@ -1869,7 +1859,6 @@ test('autopilot shortlist, preview, and report hold training/rating/task-writing
   seedKnownForm(home, 'greenhouse:9109');
   addHold(home, { jobId: 'greenhouse:9111', kind: 'check', reason: 'Captcha hold.', now: NOW });
 
-  // Phase A: previewAutopilot is read-only, picks ONLY 9107 and 9108, holds all gigs/unclear/queued-gig with distinct plain reasons
   const treeBefore = snapshotHomeTree(home);
   const previewA = previewAutopilot(home, { now: NOW, timeZone: TZ });
   assert.deepEqual(snapshotHomeTree(home), treeBefore);
@@ -1882,29 +1871,31 @@ test('autopilot shortlist, preview, and report hold training/rating/task-writing
     assert.ok(previewA.heldForReview.some((x) => x.jobId === heldId), `${heldId} should be in preview heldForReview`);
   }
   assert.match(previewA.heldForReview.find((x) => x.jobId === 'greenhouse:9101').reasons.join(' '), /coding tasks|prompts/i);
-  assert.match(previewA.heldForReview.find((x) => x.jobId === 'greenhouse:9103').reasons.join(' '), /rating|labeling/i);
-  assert.match(previewA.heldForReview.find((x) => x.jobId === 'greenhouse:9104').reasons.join(' '), /training.*models/i);
-  assert.match(previewA.heldForReview.find((x) => x.jobId === 'greenhouse:9105').reasons.join(' '), /unclear|tag/i);
-  assert.match(previewA.heldForReview.find((x) => x.jobId === 'greenhouse:9106').reasons.join(' '), /mix|unclear|coding tasks|prompts|rating/i);
+  assert.match(previewA.heldForReview.find((x) => x.jobId === 'greenhouse:9103').reasons.join(' '), /rate|rating|label|labeling/i);
+  assert.match(previewA.heldForReview.find((x) => x.jobId === 'greenhouse:9104').reasons.join(' '), /train(?:ing)?.*models/i);
+  const unclear9105Text = previewA.heldForReview.find((x) => x.jobId === 'greenhouse:9105').reasons.join(' ');
+  assert.match(unclear9105Text, /software-building|unclear|does not clearly/i);
+  assert.equal(/tag-only/i.test(unclear9105Text), false);
+  const mixed9106Text = previewA.heldForReview.find((x) => x.jobId === 'greenhouse:9106').reasons.join(' ');
+  assert.match(mixed9106Text, /mix|coding tasks|prompts|rating/i);
+  assert.equal(/focuses on/i.test(mixed9106Text), false);
   const queuedBlocked = previewA.heldForReview.find((x) => x.jobId === 'greenhouse:9109');
   assert.equal(queuedBlocked.kind, 'queued-blocked');
-  assert.match(queuedBlocked.reasons.join(' '), /rating|labeling/i);
+  assert.match(queuedBlocked.reasons.join(' '), /rate|rating|label|labeling/i);
   assert.equal(previewA.queueBreakdown.manual, 1);
   assert.equal(previewA.queueBreakdown.held, 1);
   assert.equal(previewA.queueBreakdown.blocked, 1);
   assert.equal(previewA.queueBreakdown.ready, 0);
 
-  // Report surfaces queued blocked job's actual reason in needsYou.blocked without duplicates
   const reportA = reportAutopilot(home, { now: NOW, timeZone: TZ });
   const repBlocked9109 = reportA.needsYou.blocked.find((x) => x.jobId === 'greenhouse:9109');
   assert.ok(repBlocked9109);
-  assert.match(repBlocked9109.blockers.map((b) => b.reason).join(' '), /rating|labeling/i);
+  assert.match(repBlocked9109.blockers.map((b) => b.reason).join(' '), /rate|rating|label|labeling/i);
   assert.equal(reportA.needsYou.blocked.filter((x) => x.jobId === 'greenhouse:9109').length, 1);
   assert.equal(reportA.queue.manual, 1);
   assert.equal(reportA.queue.held, 1);
   assert.equal(reportA.queue.blocked, 1);
 
-  // Phase B: Reject first TaskForge task-writing contract -> second TaskForge contract flags BOTH role AND repost!
   rejectJob(home, 'greenhouse:9101', { reason: 'other', note: 'Task writing gig', now: NOW });
   const previewB = previewAutopilot(home, { now: NOW, timeZone: TZ });
   const held9102 = previewB.heldForReview.find((x) => x.jobId === 'lever:00000000-0000-4000-8000-000000009102');
@@ -1912,22 +1903,32 @@ test('autopilot shortlist, preview, and report hold training/rating/task-writing
   assert.match(held9102.reasons.join(' '), /coding tasks|prompts/i);
   assert.match(held9102.reasons.join(' '), /repost|rejected/i);
 
-  // Also test real-software twin rejection + distinct same-employer builder remaining eligible + Vietnamese builder
   addJobs(home, [
     job('greenhouse:9112', { title: 'Customer Flutter Engineer', company: 'TaskForge Labs', noDecision: true }),
     job('lever:00000000-0000-4000-8000-000000009113', { title: 'Customer Flutter Engineer', company: 'TaskForge Labs, Inc.', noDecision: true }),
     job('greenhouse:9114', { title: 'Full Stack Product Builder', company: 'TaskForge Labs', noDecision: true }),
     job('greenhouse:9115', { title: 'Flutter Mobile Engineer', company: 'SaigonBuilderCo', noDecision: true }),
+    job('greenhouse:9116', { title: 'Software Engineer', company: 'NounOnlyCo', noDecision: true }),
+    job('greenhouse:9117', { title: 'Software Engineer', company: 'DegreeOnlyCo', noDecision: true }),
+    job('greenhouse:9118', { title: 'Tool User Specialist', company: 'WriteTasksToolCo', noDecision: true }),
+    job('greenhouse:9119', { title: 'Data Rater', company: 'RateDataToolCo', noDecision: true }),
+    job('greenhouse:9120', { title: 'Mobile App Engineer', company: 'AboutRoleCo', noDecision: true }),
+    job('greenhouse:9121', { title: 'API Engineer', company: 'InlineDutyCo', noDecision: true }),
   ], { description: null, decision: null });
   updateDocument(home, 'jobs', (doc) => {
     writeJobDescription(home, doc.jobs['greenhouse:9112'], realTwinDesc1, { source: 'board-api', now: NOW });
     writeJobDescription(home, doc.jobs['lever:00000000-0000-4000-8000-000000009113'], realTwinDesc2, { source: 'board-api', now: NOW });
     writeJobDescription(home, doc.jobs['greenhouse:9114'], distinctEmployerBuilderDesc, { source: 'board-api', now: NOW });
     writeJobDescription(home, doc.jobs['greenhouse:9115'], 'Mô tả công việc\n- Phát triển và bảo trì ứng dụng di động Flutter và Dart.\nYêu cầu\n- Flutter, Dart, REST APIs, Firebase.', { source: 'board-api', now: NOW });
+    writeJobDescription(home, doc.jobs['greenhouse:9116'], 'Requirements\n- Software engineering\n- Go, PostgreSQL, Kubernetes', { source: 'board-api', now: NOW });
+    writeJobDescription(home, doc.jobs['greenhouse:9117'], 'Degree in software engineering\nRequirements\n- Go, PostgreSQL, Kubernetes', { source: 'board-api', now: NOW });
+    writeJobDescription(home, doc.jobs['greenhouse:9118'], 'Write tasks and label data using software tools\nRequirements\n- Go, PostgreSQL, Kubernetes', { source: 'board-api', now: NOW });
+    writeJobDescription(home, doc.jobs['greenhouse:9119'], 'Rate data using our developer tools\nRequirements\n- Go, PostgreSQL, Kubernetes', { source: 'board-api', now: NOW });
+    writeJobDescription(home, doc.jobs['greenhouse:9120'], 'About the role\nBuild and ship mobile apps.\nRequirements\n- Flutter, Dart, REST APIs', { source: 'board-api', now: NOW });
+    writeJobDescription(home, doc.jobs['greenhouse:9121'], 'About us\nWe build software.\nResponsibilities: Maintain production APIs.\nRequirements\n- Go, PostgreSQL, Kubernetes', { source: 'board-api', now: NOW });
   });
   rejectJob(home, 'greenhouse:9112', { reason: 'other', note: 'Already applied elsewhere', now: NOW });
 
-  // Preview and Shortlist both agree on all holds, reposts, and picks
   const previewC = previewAutopilot(home, { now: NOW, timeZone: TZ });
   const realC = shortlistAutopilot(home, { now: NOW, timeZone: TZ });
 
@@ -1938,16 +1939,22 @@ test('autopilot shortlist, preview, and report hold training/rating/task-writing
   assert.match(held9113Preview.reasons.join(' '), /repost|rejected/i);
   assert.deepEqual(held9113Preview.reasons, held9113Shortlist.reviewReasons);
 
+  for (const heldNonBuilder of ['greenhouse:9116', 'greenhouse:9117', 'greenhouse:9118', 'greenhouse:9119']) {
+    assert.ok(previewC.heldForReview.some((x) => x.jobId === heldNonBuilder), `${heldNonBuilder} must be held in preview`);
+    assert.ok(realC.needsReview.some((x) => x.jobId === heldNonBuilder), `${heldNonBuilder} must be held in shortlist`);
+  }
+  assert.match(previewC.heldForReview.find((x) => x.jobId === 'greenhouse:9118').reasons.join(' '), /tasks|rating|labeling/i);
+  assert.match(previewC.heldForReview.find((x) => x.jobId === 'greenhouse:9119').reasons.join(' '), /rate|rating|labeling/i);
+
   assert.deepEqual(
     previewC.wouldAttempt.map((x) => x.jobId).sort(),
-    ['greenhouse:9107', 'greenhouse:9108', 'greenhouse:9114', 'greenhouse:9115'],
+    ['greenhouse:9107', 'greenhouse:9108', 'greenhouse:9114', 'greenhouse:9115', 'greenhouse:9120', 'greenhouse:9121'],
   );
   assert.deepEqual(
     realC.selected.map((x) => x.jobId).sort(),
-    ['greenhouse:9107', 'greenhouse:9108', 'greenhouse:9114', 'greenhouse:9115'],
+    ['greenhouse:9107', 'greenhouse:9108', 'greenhouse:9114', 'greenhouse:9115', 'greenhouse:9120', 'greenhouse:9121'],
   );
 
-  // Report after shortlist surfaces all held new jobs (including task-writing, rating, training, unclear, mixed, and reposts) in needsYou.review
   const reportC = reportAutopilot(home, { now: NOW, timeZone: TZ });
   for (const revId of ['lever:00000000-0000-4000-8000-000000009102', 'greenhouse:9103', 'greenhouse:9104', 'greenhouse:9105', 'greenhouse:9106', 'lever:00000000-0000-4000-8000-000000009113']) {
     assert.ok(reportC.needsYou.review.some((x) => x.jobId === revId), `${revId} should be in report needsYou.review`);

@@ -2695,7 +2695,6 @@ test('either/or skill groups score as one requirement unit across matchCvTags, d
 test('may also have headings, optional lines, scope reset, and stale v5->v6 upgrade preserve manual requirements', (t) => {
   assert.equal(CV_MATCH_RULES_VERSION, 6);
 
-  // 1. All four heading variants ending in "may also have" + optional native iOS or Android after strict Must-haves + mandatory control following it
   const headingVariants = [
     'Strong candidates may also have:',
     'STRONG CANDIDATES MAY ALSO HAVE',
@@ -2728,7 +2727,6 @@ test('may also have headings, optional lines, scope reset, and stale v5->v6 upgr
     assert.deepEqual(parsed.unverifiedRequirements, [], `${heading}: optional unverified requirement excluded`);
   }
 
-  // 2. Inline scope ("Strong candidates may also have: Native iOS or Android") must only scope that single line inside Must-haves
   const inlineScoped = extractJobTags({
     title: 'Senior Flutter Engineer',
     description: [
@@ -2741,7 +2739,6 @@ test('may also have headings, optional lines, scope reset, and stale v5->v6 upgr
   assert.deepEqual(inlineScoped.mustHaveTags, ['flutter', 'postgresql']);
   assert.deepEqual(inlineScoped.alternativeGroups, []);
 
-  // 3. Ordinary prose containing "may also have" must not be treated as a preferred heading
   const prose = extractJobTags({
     title: 'Backend Engineer',
     description: [
@@ -2755,7 +2752,6 @@ test('may also have headings, optional lines, scope reset, and stale v5->v6 upgr
   assert.equal(prose.mustHaveTags.includes('go'), true);
   assert.equal(prose.mustHaveTags.includes('postgresql'), true);
 
-  // 4. Nice-to-have, bonus, and preferred lines inside Requirements stay out of must-haves, alternatives, experience, unverified
   const inlineBullets = extractJobTags({
     title: 'Flutter Developer',
     description: [
@@ -2773,7 +2769,22 @@ test('may also have headings, optional lines, scope reset, and stale v5->v6 upgr
   assert.equal(inlineBullets.requirements.some((r) => r.kind === 'skill-experience' || r.kind === 'experience'), false);
   assert.deepEqual(inlineBullets.unverifiedRequirements, []);
 
-  // Normal optional tag semantics preserved when an optional tag is explicitly included in jobTags
+  const mixedGo = extractJobTags({
+    title: 'Backend Engineer',
+    description: 'Must-haves:\n- Must have Go, you may also have Rust',
+  });
+  assert.equal(mixedGo.mustHaveTags.includes('go'), true);
+  assert.equal(mixedGo.fromRequirements.includes('go'), true);
+
+  const mixedFlutter = extractJobTags({
+    title: 'Mobile Engineer',
+    description: 'Requirements\n- Flutter required, Kotlin is a bonus',
+  });
+  assert.equal(mixedFlutter.fromRequirements.includes('flutter'), true);
+  assert.equal(mixedFlutter.tags.includes('flutter'), true);
+  assert.equal(mixedFlutter.mustHaveTags.includes('flutter'), true);
+  assert.equal(mixedFlutter.mustHaveTags.includes('kotlin'), false);
+
   const optMatch = matchCvTags({
     cvTags: ['mobile', 'flutter', 'dart', 'rest api'],
     jobTags: ['mobile', 'flutter', 'dart', 'rest api', 'ios'],
@@ -2783,7 +2794,6 @@ test('may also have headings, optional lines, scope reset, and stale v5->v6 upgr
   assert.equal(optMatch.needsReview, false);
   assert.equal(optMatch.fitSummary.requirements.find((r) => r.label === 'ios')?.mandatory, false);
 
-  // 5. End-to-end Flutter job (missing only optional iOS/Android) passes decideCvForJob & upgrades stale v5 decision while preserving manual input requirements
   const home = makeHome(t);
   updateDocument(home, 'profiles', (doc) => {
     upsertProfile(doc, {
@@ -2816,7 +2826,6 @@ test('may also have headings, optional lines, scope reset, and stale v5->v6 upgr
   assert.equal(freshMobile.overlapPercent, 100);
   assert.equal(freshMobile.rulesVersion, 6);
 
-  // Simulate stale v5 decision that falsely flagged optional iOS/Android
   updateDocument(home, 'jobs', (doc) => {
     const saved = doc.jobs['greenhouse:8601'].cvDecision;
     doc.jobs['greenhouse:8601'].cvDecision = {
@@ -2842,7 +2851,6 @@ test('may also have headings, optional lines, scope reset, and stale v5->v6 upgr
   assert.equal(upgradedV6.decision.needsReview, false);
   assert.equal(upgradedV6.decision.overlapPercent, 100);
 
-  // Explicit manual input requirements (jobTagSource: 'input') are preserved across v5 -> v6 refresh
   setupJob(home, 'greenhouse:8602', {
     title: 'Flutter Engineer',
     profileId: 'mobile',

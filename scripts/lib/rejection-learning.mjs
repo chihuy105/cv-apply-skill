@@ -3,10 +3,10 @@ import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from '
 import { join } from 'node:path';
 import { findOpenBrowserApply } from './browser-apply.mjs';
 import { countryName } from './countries.mjs';
-import { CLIP_NOTE, readDescriptionText } from './descriptions.mjs';
+import { readDescriptionText } from './descriptions.mjs';
 import { extractJobSeniority, parseSalaryText } from './firm-limits.mjs';
 import { INBOX_FILE, readInboxDoc } from './inbox.mjs';
-import { canonicalTagKey, extractJobTags, isRoleTag } from './job-tags.mjs';
+import { canonicalTagKey, extractJobTags, extractRoleDutyLines, isRoleTag } from './job-tags.mjs';
 import { cleanText } from './jobs.mjs';
 import { readLocalCv } from './local-cv.mjs';
 import { locationCountries, resolveProfileCountries } from './location.mjs';
@@ -749,9 +749,6 @@ export function rankJobsWithFeedback(home, items, { rejections = [], getJob = (i
   return annotated;
 }
 
-const CONTRACT_BOILERPLATE_HEADING_RE = /^(?:about(?:\s+(?:us|the\s+company|company|[a-z0-9][a-z0-9\s.&,-]{0,40}))?|who\s+we\s+are|our\s+(?:company|team|mission|culture|values)|benefits?|perks|compensation|salary|pay|why\s+join|equal\s+(?:employment\s+)?opportunity|eeo|how\s+to\s+apply|interview\s+process|ve\s+cong\s+ty|ve\s+chung\s+toi|gioi\s+thieu\s+cong\s+ty|quyen\s+loi|phuc\s+loi|che\s+do\s+dai\s+ngo|muc\s+luong|cach\s+thuc\s+ung\s+tuyen|quy\s+trinh\s+phong\s+van)$/;
-const CONTRACT_DUTY_HEADING_RE = /^(?:responsibilities|what\s+(?:you(?:'ll|\s+will)?\s+do|you(?:'ll|\s+will|\s+need)?\s+(?:need|bring|have)|we(?:'re|\s+are)\s+looking\s+for)|the\s+role|about\s+the\s+role|role\s+overview|overview|job\s+description|requirements?|qualifications?|must[\s-]haves?|required(?:\s+(?:skills?|qualifications?|experience))?|preferred(?:\s+(?:skills?|qualifications?))?|nice[\s-]to[\s-]haves?|bonus|strong\s+candidates\s+may\s+also\s+have|mo\s+ta\s+cong\s+viec|trach\s+nhiem\s+cong\s+viec|yeu\s+cau(?:\s+(?:cong\s+viec|ung\s+vien|chuyen\s+mon|ky\s+nang))?)$/;
-
 function normalizeContractTitle(title) {
   return foldPlain(String(title ?? '').slice(0, 500))
     .replace(/&/g, ' and ')
@@ -761,31 +758,9 @@ function normalizeContractTitle(title) {
 }
 
 function extractSubstantiveContractText(description) {
-  const raw = String(description ?? '').slice(0, 50000);
-  const lines = raw.split(/\r?\n/);
-  const kept = [];
-  let inBoilerplate = false;
-  for (const rawLine of lines) {
-    const trimmed = rawLine.trim();
-    if (!trimmed || trimmed === CLIP_NOTE) continue;
-    const isBullet = /^[-*•]\s+/.test(trimmed);
-    if (!isBullet && trimmed.length <= 80) {
-      const heading = foldPlain(trimmed.replace(/^[#*\s]+|[#*\s]+$/g, '').replace(/[:：]\s*$/, '').trim());
-      if (heading && !/[.!?]$/.test(heading)) {
-        if (CONTRACT_BOILERPLATE_HEADING_RE.test(heading)) {
-          inBoilerplate = true;
-          continue;
-        }
-        if (CONTRACT_DUTY_HEADING_RE.test(heading)) {
-          inBoilerplate = false;
-          continue;
-        }
-      }
-    }
-    if (!inBoilerplate) kept.push(trimmed);
-  }
-  const source = kept.length > 0 ? kept.join(' ') : raw.replaceAll(CLIP_NOTE, ' ');
-  return foldPlain(source)
+  const kept = extractRoleDutyLines(description);
+  if (kept.length === 0) return '';
+  return foldPlain(kept.join(' '))
     .replace(/&/g, ' and ')
     .replace(/[^\p{L}\p{N}]+/gu, ' ')
     .replace(/\s+/g, ' ')

@@ -946,6 +946,42 @@ test('8. Location feedback requires same employer + matched countries, and rejec
       location: 'Remote',
       customDescription: `${sharedBoilerplate}\nResponsibilities\n- Build and ship backend Rust payment APIs and Kubernetes infrastructure.`,
     }),
+    makeJob('greenhouse:908', {
+      company: 'BoilerCo',
+      title: 'Engineer',
+      location: 'Remote',
+      customDescription: 'About BoilerCo\nBoilerCo builds global cloud tools used everywhere.',
+    }),
+    makeJob('lever:909', {
+      company: 'BoilerCo',
+      title: 'Engineer',
+      location: 'Remote',
+      customDescription: 'About BoilerCo\nBoilerCo builds global cloud tools used everywhere.',
+    }),
+    makeJob('greenhouse:910', {
+      company: 'RoleCo',
+      title: 'Engineer',
+      location: 'Remote',
+      customDescription: 'About RoleCo\nRoleCo ships enterprise platforms.\nAbout the role\nBuild and ship mobile apps.',
+    }),
+    makeJob('lever:911', {
+      company: 'RoleCo',
+      title: 'Engineer',
+      location: 'Remote',
+      customDescription: 'About RoleCo\nRoleCo ships enterprise platforms.\nAbout the role\nBuild and ship Go backend services.',
+    }),
+    makeJob('greenhouse:912', {
+      company: 'InlineCo',
+      title: 'API Engineer',
+      location: 'Remote',
+      customDescription: 'About us\nWe build software.\nResponsibilities: Maintain production APIs.',
+    }),
+    makeJob('lever:913', {
+      company: 'InlineCo',
+      title: 'API Engineer',
+      location: 'Remote',
+      customDescription: 'About us\nWe build software.\nResponsibilities: Maintain production APIs!',
+    }),
   ]);
 
   rejectJob(home, 'greenhouse:901', { reason: 'location', note: 'Prefer remote over onsite HCMC', now: NOW });
@@ -953,7 +989,6 @@ test('8. Location feedback requires same employer + matched countries, and rejec
   const jobsDoc = readDocument(home, 'jobs');
   const rejections = listFeedback(home).rejections;
 
-  // Unrelated employer or empty employer gets no location penalty
   const fbOther = evaluateJobFeedback(home, jobsDoc.jobs['greenhouse:902'], { rejections });
   assert.equal(fbOther.learnedPenalty, 0);
   assert.equal(fbOther.learnedNote, null);
@@ -962,18 +997,15 @@ test('8. Location feedback requires same employer + matched countries, and rejec
   assert.equal(fbEmpty.learnedPenalty, 0);
   assert.equal(fbEmpty.learnedNote, null);
 
-  // Same employer with multi-country location penalizes and cites ONLY matching country (Vietnam, not Singapore/Vietnam)
   const fbSameMulti = evaluateJobFeedback(home, jobsDoc.jobs['greenhouse:904'], { rejections });
   assert.equal(fbSameMulti.learnedPenalty, 10);
   assert.match(fbSameMulti.learnedNote, /Vietnam \(location\)/);
   assert.equal(/Singapore/.test(fbSameMulti.learnedNote), false);
 
-  // Same employer with non-overlapping country gets no location penalty
   const fbSameOtherCountry = evaluateJobFeedback(home, jobsDoc.jobs['greenhouse:905'], { rejections });
   assert.equal(fbSameOtherCountry.learnedPenalty, 0);
   assert.equal(fbSameOtherCountry.learnedNote, null);
 
-  // Undo clears both location penalty and contract lookup
   const firstRejectionId = rejections[0].id;
   undoFeedback(home, firstRejectionId, { now: NOW });
   assert.equal(evaluateJobFeedback(home, jobsDoc.jobs['greenhouse:904'], { rejections: listFeedback(home).rejections }).learnedPenalty, 0);
@@ -981,16 +1013,21 @@ test('8. Location feedback requires same employer + matched countries, and rejec
   const emptyLookup = createRejectedContractLookup(home, { rejections: listFeedback(home).rejections, jobsDoc });
   assert.equal(emptyLookup.match(jobsDoc.jobs['lever:906'], { description: readDescriptionText(home, jobsDoc.jobs['lever:906']) }), null);
 
-  // Re-reject with reason: 'other' (must still participate in rejected-contract lookup!)
   rejectJob(home, 'greenhouse:901', { reason: 'other', note: 'Not interested in this posting', now: NOW });
+  rejectJob(home, 'greenhouse:908', { reason: 'other', note: 'Boilerplate only', now: NOW });
+  rejectJob(home, 'greenhouse:910', { reason: 'other', note: 'Mobile role', now: NOW });
+  rejectJob(home, 'greenhouse:912', { reason: 'other', note: 'API role', now: NOW });
   const lookup = createRejectedContractLookup(home, { rejections: listFeedback(home).rejections, jobsDoc: readDocument(home, 'jobs') });
 
-  // Different ID and superficial formatting differences -> matches rejected contract
   const repostMatch = lookup.match(jobsDoc.jobs['lever:906'], { description: readDescriptionText(home, jobsDoc.jobs['lever:906']) });
   assert.ok(repostMatch);
   assert.equal(repostMatch.rejectedJobId, 'greenhouse:901');
 
-  // Same employer + shared corporate boilerplate + different duties -> NOT matched
   assert.equal(lookup.match(jobsDoc.jobs['greenhouse:904'], { description: readDescriptionText(home, jobsDoc.jobs['greenhouse:904']) }), null);
   assert.equal(lookup.match(jobsDoc.jobs['greenhouse:907'], { description: readDescriptionText(home, jobsDoc.jobs['greenhouse:907']) }), null);
+  assert.equal(lookup.match(jobsDoc.jobs['lever:909'], { description: readDescriptionText(home, jobsDoc.jobs['lever:909']) }), null);
+  assert.equal(lookup.match(jobsDoc.jobs['lever:911'], { description: readDescriptionText(home, jobsDoc.jobs['lever:911']) }), null);
+  const inlineRepost = lookup.match(jobsDoc.jobs['lever:913'], { description: readDescriptionText(home, jobsDoc.jobs['lever:913']) });
+  assert.ok(inlineRepost);
+  assert.equal(inlineRepost.rejectedJobId, 'greenhouse:912');
 });
