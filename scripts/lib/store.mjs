@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
@@ -969,6 +969,36 @@ export function acquireApplyLock(home, jobId, nowOrOptions = new Date().toISOStr
   writeFileSync(tmpOwnerPath, `${JSON.stringify(owner)}\n`, { mode: 0o600 });
   renameSync(tmpOwnerPath, ownerPath);
   return readApplyLock(home, now);
+}
+
+export function persistRunRecord(home, dirRelative, runRecord, maxRuns) {
+  return withLock(home, () => {
+    const dir = join(home, dirRelative);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    chmodSync(dir, 0o700);
+    const filePath = join(home, runRecord.runFile);
+    const tmpPath = `${filePath}.tmp-${process.pid}`;
+    writeFileSync(tmpPath, `${JSON.stringify(runRecord, null, 2)}\n`, { mode: 0o600 });
+    renameSync(tmpPath, filePath);
+    chmodSync(filePath, 0o600);
+
+    const files = readdirSync(dir).filter((name) => name.endsWith('.json'));
+    if (files.length > maxRuns) {
+      const entries = files.map((name) => {
+        const full = join(dir, name);
+        let at = '';
+        try {
+          const parsed = JSON.parse(readFileSync(full, 'utf8'));
+          if (parsed && typeof parsed.at === 'string') at = parsed.at;
+        } catch {}
+        return { name, full, at };
+      });
+      entries.sort((a, b) => b.at.localeCompare(a.at) || b.name.localeCompare(a.name));
+      for (const stale of entries.slice(maxRuns)) {
+        rmSync(stale.full, { force: true });
+      }
+    }
+  });
 }
 
 export function releaseApplyLock(home, jobId, nowOrOptions = new Date().toISOString(), maybeOptions = {}) {
