@@ -259,7 +259,7 @@ function cardFor(source, rawUrl, title, company, location, workType) {
   }
 }
 
-function workTypeOf(value) {
+export function workTypeOf(value) {
   const text = cleanText(value).toLowerCase();
   if (text === 'at office' || text === 'tại văn phòng') return 'onsite';
   if (text === 'hybrid' || text === 'linh hoạt') return 'hybrid';

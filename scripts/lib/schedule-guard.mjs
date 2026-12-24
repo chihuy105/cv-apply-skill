@@ -5,6 +5,7 @@ import { UserError } from './store.mjs';
 export const CLI_OPTIONS = {
   'cv-count': { type: 'string' },
   url: { type: 'string' },
+  pick: { type: 'string', multiple: true },
   title: { type: 'string' },
   'cookies-stdin': { type: 'boolean' },
   'accept-risk': { type: 'boolean' },
