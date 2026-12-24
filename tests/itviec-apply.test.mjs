@@ -35,6 +35,7 @@ import {
   buildTerminalCommandScript,
   containsPromptInjection,
   extractUniqueFileInputRef,
+  formatTrustedReviewMessage,
   initializeItviecHookState,
   runItviecApplyHook,
   runSupervisorProcess,
@@ -72,7 +73,7 @@ import { formPage, itviecFormPage, submitOutcome, validateItviecSameJobUrl, vali
 import { buildCvDecisionRecord } from '../scripts/lib/cv-match.mjs';
 import { employerFileName } from '../scripts/lib/local-cv.mjs';
 import { addManualJob } from '../scripts/lib/manual.mjs';
-import { answerQuestion, saveForm, setStandardAnswer } from '../scripts/lib/questions.mjs';
+import { answerQuestion, questionIdFor, saveForm, setStandardAnswer } from '../scripts/lib/questions.mjs';
 import {
   bindApplicationsAccount,
   selectJobs,
@@ -3574,5 +3575,367 @@ test('starred labels like "Họ và tên *" and "Full Name *" match saved applic
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  }
+});
+
+test('ITviec review shows full answers >400 chars up to 4000, accounts for clipped screen prefix, avoids splitting surrogates, sanitizes invisible chars, and marks untrusted data', () => {
+  const { dir, home, job, pdfBytes } = createItviecHome();
+  try {
+    const questionLabel = 'Why do you want to join Acme?';
+    const longAnswer = `${'A'.repeat(420)}__DISTINCT_TAIL_AFTER_400__${'B'.repeat(700)}__END_1150__`;
+    const inspectPayload = makeInspectFormPayload({
+      url: APPLY_LINK_URL,
+      controls: [
+        ...makeInspectFormPayload().controls,
+        { tag: 'textarea', key: 'custom_why', name: 'custom_why', id: 'custom_why', type: 'textarea', label: questionLabel, required: true, populated: false, value: '' },
+      ],
+    });
+
+    const ctxSeed = buildPolicyFixture({ home, job, runId: 'run-long-answer-seed' });
+    try {
+      let s0 = 0;
+      const nt0 = () => Date.parse(NOW) + ++s0 * 1000;
+      const rh0 = (ph, pay) => runItviecApplyHook({ phase: ph, stdinText: JSON.stringify(pay), env: { CV_APPLY_ITVIEC_APPLY_POLICY: ctxSeed.policyPath }, nowMs: nt0 });
+      rh0('pre', { session_id: 's-seed', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true } });
+      rh0('post', { session_id: 's-seed', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true }, tool_response: {} });
+      rh0('pre', { session_id: 's-seed', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {} });
+      rh0('post', { session_id: 's-seed', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {}, tool_response: { tabId: 42 } });
+      rh0('pre', { session_id: 's-seed', tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: JOB_URL } });
+      rh0('post', { session_id: 's-seed', tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: JOB_URL }, tool_response: {} });
+      const ij0 = rh0('pre', { session_id: 's-seed', tool_use_id: '4', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.INSPECT_JOB } });
+      rh0('post', { session_id: 's-seed', tool_use_id: '4', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: ij0.hookSpecificOutput.updatedInput, tool_response: scriptResponse({ url: JOB_URL, mode: 'link', applyUrl: APPLY_LINK_URL }) });
+      rh0('pre', { session_id: 's-seed', tool_use_id: '5', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: APPLY_LINK_URL } });
+      rh0('post', { session_id: 's-seed', tool_use_id: '5', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: APPLY_LINK_URL }, tool_response: { ok: true } });
+      const fi0 = rh0('pre', { session_id: 's-seed', tool_use_id: '6', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.INSPECT_FORM } });
+      const seedStop = rh0('post', { session_id: 's-seed', tool_use_id: '6', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: fi0.hookSpecificOutput.updatedInput, tool_response: scriptResponse(inspectPayload) });
+      assert.ok(seedStop.systemMessage.includes('Missing required answer'));
+    } finally {
+      releaseApplyLock(home, job.id, NOW, { runId: ctxSeed.lock.runId, lockId: ctxSeed.lock.lockId });
+      rmSync(ctxSeed.dir, { recursive: true, force: true });
+    }
+
+    answerQuestion(home, {
+      questionId: questionIdFor(questionLabel),
+      jobId: job.id,
+      fieldKey: 'custom_why',
+      value: longAnswer,
+      scope: 'never',
+    }, { now: NOW });
+
+    const ctx = buildPolicyFixture({ home, job, runId: 'run-long-answer-fixture' });
+    try {
+      let s = 0;
+      const nt = () => Date.parse(NOW) + ++s * 1000;
+      const rh = (ph, pay) => runItviecApplyHook({ phase: ph, stdinText: JSON.stringify(pay), env: { CV_APPLY_ITVIEC_APPLY_POLICY: ctx.policyPath }, nowMs: nt });
+
+      rh('pre', { session_id: 's-long', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true } });
+      rh('post', { session_id: 's-long', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true }, tool_response: {} });
+      rh('pre', { session_id: 's-long', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {} });
+      rh('post', { session_id: 's-long', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {}, tool_response: { tabId: 42 } });
+      rh('pre', { session_id: 's-long', tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: JOB_URL } });
+      rh('post', { session_id: 's-long', tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: JOB_URL }, tool_response: {} });
+      const ij = rh('pre', { session_id: 's-long', tool_use_id: '4', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.INSPECT_JOB } });
+      rh('post', { session_id: 's-long', tool_use_id: '4', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: ij.hookSpecificOutput.updatedInput, tool_response: scriptResponse({ url: JOB_URL, mode: 'link', applyUrl: APPLY_LINK_URL }) });
+      rh('pre', { session_id: 's-long', tool_use_id: '5', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: APPLY_LINK_URL } });
+      rh('post', { session_id: 's-long', tool_use_id: '5', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: APPLY_LINK_URL }, tool_response: { ok: true } });
+      const fi = rh('pre', { session_id: 's-long', tool_use_id: '6', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.INSPECT_FORM } });
+      rh('post', { session_id: 's-long', tool_use_id: '6', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: fi.hookSpecificOutput.updatedInput, tool_response: scriptResponse(inspectPayload) });
+
+      const fl = rh('pre', { session_id: 's-long', tool_use_id: '7', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.FILL_FORM } });
+      const vmDom = buildVmDom({
+        url: APPLY_LINK_URL,
+        action: 'https://itviec.com/it-jobs/senior-nodejs-engineer-1234/job_applications',
+        controls: inspectPayload.controls,
+      });
+      const { envelope: fillRaw, parsed: fillParsed } = runWrappedVmScript(fl.hookSpecificOutput.updatedInput.text, vmDom.sandbox);
+      assert.equal(fillParsed.ok, true);
+      assert.equal(vmDom.elements.find((e) => e.name === 'custom_why').value, longAnswer);
+      const cvEl = vmDom.elements.find((e) => e.type === 'file');
+      rh('post', { session_id: 's-long', tool_use_id: '7', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: fl.hookSpecificOutput.updatedInput, tool_response: chromeToolResponse(fillRaw) });
+
+      rh('pre', { session_id: 's-long', tool_use_id: '8', tool_name: 'mcp__claude-in-chrome__read_page', tool_input: { tabId: 42, filter: 'interactive' } });
+      rh('post', { session_id: 's-long', tool_use_id: '8', tool_name: 'mcp__claude-in-chrome__read_page', tool_input: { tabId: 42, filter: 'interactive' }, tool_response: `- button "${cvEl.getAttribute('aria-label')}" [ref_cv_long]` });
+
+      rh('pre', { session_id: 's-long', tool_use_id: '9', tool_name: 'mcp__claude-in-chrome__file_upload', tool_input: { origin: 'https://itviec.com', tabId: 42, ref: 'ref_cv_long', paths: [ctx.staged.stagedPdfPath] } });
+      rh('post', { session_id: 's-long', tool_use_id: '9', tool_name: 'mcp__claude-in-chrome__file_upload', tool_input: { origin: 'https://itviec.com', tabId: 42, ref: 'ref_cv_long', paths: [ctx.staged.stagedPdfPath] }, tool_response: { ok: true } });
+
+      const vf = rh('pre', { session_id: 's-long', tool_use_id: '10', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.VERIFY_FORM } });
+      const postVerify = rh('post', {
+        session_id: 's-long',
+        tool_use_id: '10',
+        tool_name: 'mcp__claude-in-chrome__javascript_tool',
+        tool_input: vf.hookSpecificOutput.updatedInput,
+        tool_response: scriptResponse(makeVerifiedSnapshot({
+          pdfBytes,
+          extraControls: [
+            { tag: 'textarea', key: 'custom_why', name: 'custom_why', id: 'custom_why', type: 'textarea', label: questionLabel, required: true, visible: true, value: longAnswer },
+          ],
+        })),
+      });
+
+      assert.ok(postVerify.systemMessage.includes('__DISTINCT_TAIL_AFTER_400__'));
+      assert.ok(postVerify.systemMessage.includes('__END_1150__'));
+      assert.ok(postVerify.systemMessage.includes('Nothing has been sent. Type send to submit this application, or stop.'));
+    } finally {
+      try {
+        releaseApplyLock(home, job.id, NOW, { runId: ctx.lock.runId, lockId: ctx.lock.lockId });
+      } catch {}
+      rmSync(ctx.dir, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('formatTrustedReviewMessage handles 4000 exact, >4000 truncation with both lengths, clipped screen prefix, fallback, surrogate pairs, sanitization, nonstrings, metadata caps, untrusted warning, and final prompt', () => {
+  const baseReview = {
+    jobId: 'itviec:1234',
+    title: 'Senior Engineer',
+    company: 'Acme Tech',
+    url: JOB_URL,
+    cv: { title: 'Backend CV', pdf: 'Jane-Doe-CV.pdf', pages: 2 },
+    applicant: { firstName: 'Jane', lastName: 'Doe', email: 'candidate@example.com' },
+    leftEmpty: [{ label: 'Optional note' }],
+    approvalExpiresAt: NOW,
+  };
+
+  const exact4000 = `${'X'.repeat(3988)}__TAIL4000__`;
+  assert.equal(exact4000.length, 4000);
+  const msg4000 = formatTrustedReviewMessage({
+    ...baseReview,
+    fields: [{ label: 'Essay', onScreen: exact4000, value: exact4000, origin: 'manual' }],
+  });
+  assert.ok(msg4000.includes('__TAIL4000__'));
+  assert.equal(/4000 of 4000|truncated/i.test(msg4000), false);
+  assert.ok(msg4000.includes('(manual)'));
+
+  const over4000 = `${'Y'.repeat(4000)}__OVER_4000_TAIL__`;
+  const msgOverOnScreen = formatTrustedReviewMessage({
+    ...baseReview,
+    fields: [{ label: 'Essay', onScreen: over4000, value: over4000, origin: 'manual' }],
+  });
+  const essayLine = msgOverOnScreen.split('\n').find((l) => l.startsWith('- Essay:'));
+  assert.ok(essayLine);
+  assert.equal(essayLine.includes('__OVER_4000_TAIL__'), false);
+  assert.ok(essayLine.includes('4000'));
+  assert.ok(essayLine.includes(String(over4000.length)));
+  assert.ok(essayLine.includes('(manual'));
+
+  const clippedScreen = over4000.slice(0, 4000);
+  const msgClippedPrefix = formatTrustedReviewMessage({
+    ...baseReview,
+    fields: [{ label: 'Clipped', onScreen: clippedScreen, value: over4000, origin: 'manual' }],
+  });
+  const clippedLine = msgClippedPrefix.split('\n').find((l) => l.startsWith('- Clipped:'));
+  assert.ok(clippedLine);
+  assert.ok(clippedLine.includes('4000'));
+  assert.ok(clippedLine.includes(String(over4000.length)));
+
+  const fallbackVal = `${'F'.repeat(500)}__FALLBACK_TAIL__`;
+  const msgFallback = formatTrustedReviewMessage({
+    ...baseReview,
+    fields: [
+      { label: 'Fallback', onScreen: null, value: fallbackVal, origin: 'applicant' },
+      { label: 'FallbackLong', onScreen: undefined, value: over4000, origin: 'applicant' },
+      { label: 'BoolField', onScreen: true, value: true, origin: 'manual' },
+      { label: 'NullField', onScreen: null, value: null, origin: 'manual' },
+      { label: 'MultiField', onScreen: ['Node.js', 'PostgreSQL'], value: ['Node.js', 'PostgreSQL'], origin: 'manual' },
+    ],
+  });
+  assert.ok(msgFallback.includes('__FALLBACK_TAIL__'));
+  const fbLongLine = msgFallback.split('\n').find((l) => l.startsWith('- FallbackLong:'));
+  assert.ok(fbLongLine.includes('4000'));
+  assert.ok(fbLongLine.includes(String(over4000.length)));
+  assert.ok(msgFallback.includes('- BoolField: true (manual)'));
+  assert.ok(msgFallback.includes('- NullField: null (manual)'));
+  assert.ok(msgFallback.includes('- MultiField: ["Node.js","PostgreSQL"] (manual)'));
+
+  const surrogateBoundary = `${'S'.repeat(3999)}😀TAIL`;
+  const msgSurrogate = formatTrustedReviewMessage({
+    ...baseReview,
+    fields: [{ label: 'Emoji', onScreen: surrogateBoundary, value: surrogateBoundary, origin: 'manual' }],
+  });
+  const emojiLine = msgSurrogate.split('\n').find((l) => l.startsWith('- Emoji:'));
+  assert.ok(emojiLine);
+  assert.equal(/[\uD800-\uDFFF]/.test(emojiLine), false);
+  assert.ok(emojiLine.includes('3999'));
+  assert.ok(emojiLine.includes(String(surrogateBoundary.length)));
+
+  const dirty = `Head\x1b[31mRed\x1b[0m\u0007\n\u00ad\u200b\u202e\u2066\ufeff${'D'.repeat(420)}__CLEAN_TAIL__`;
+  const msgSanitized = formatTrustedReviewMessage({
+    ...baseReview,
+    title: `Title\x1b[31m\u202e ${'T'.repeat(350)}`,
+    fields: [{ label: `Label\u200b${'L'.repeat(250)}`, onScreen: dirty, value: dirty, origin: 'manual' }],
+  });
+  assert.equal(/[\x00-\x09\x0b-\x1f\x7f-\x9f\u00ad\u200b\u202e\u2066\ufeff]/.test(msgSanitized), false);
+  assert.ok(msgSanitized.includes('__CLEAN_TAIL__'));
+  const titleLine = msgSanitized.split('\n').find((l) => l.startsWith('Job:'));
+  assert.ok(titleLine.length < 360);
+  const labelLine = msgSanitized.split('\n').find((l) => l.startsWith('- Label'));
+  const colonIdx = labelLine.indexOf(':');
+  assert.ok(colonIdx <= 203);
+  assert.match(msgSanitized, /on-screen/i);
+  assert.match(msgSanitized, /untrusted/i);
+  assert.ok(msgSanitized.includes('Nothing has been sent. Type send to submit this application, or stop.'));
+});
+
+test('reviews exceeding 10000 chars emit a <=10000-char systemMessage notice and print complete cleaned text via supervisor supplement', async () => {
+  const { dir, home, job, pdfBytes } = createItviecHome();
+  try {
+    const questions = Array.from({ length: 6 }, (_, i) => ({
+      key: `long_q_${i + 1}`,
+      label: `Long Question ${i + 1}`,
+      answer: `${`Q${i + 1}_`.padEnd(1950, String.fromCharCode(97 + i))}__TAIL_Q${i + 1}__`,
+    }));
+    const inspectPayload = makeInspectFormPayload({
+      url: APPLY_LINK_URL,
+      controls: [
+        ...makeInspectFormPayload().controls,
+        ...questions.map((q) => ({
+          tag: 'textarea',
+          key: q.key,
+          name: q.key,
+          id: q.key,
+          type: 'textarea',
+          label: q.label,
+          required: true,
+          populated: false,
+          value: '',
+        })),
+      ],
+    });
+
+    const ctxSeed = buildPolicyFixture({ home, job, runId: 'run-10k-seed' });
+    try {
+      let s0 = 0;
+      const nt0 = () => Date.parse(NOW) + ++s0 * 1000;
+      const rh0 = (ph, pay) => runItviecApplyHook({ phase: ph, stdinText: JSON.stringify(pay), env: { CV_APPLY_ITVIEC_APPLY_POLICY: ctxSeed.policyPath }, nowMs: nt0 });
+      rh0('pre', { session_id: 's-10k-0', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true } });
+      rh0('post', { session_id: 's-10k-0', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true }, tool_response: {} });
+      rh0('pre', { session_id: 's-10k-0', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {} });
+      rh0('post', { session_id: 's-10k-0', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {}, tool_response: { tabId: 42 } });
+      rh0('pre', { session_id: 's-10k-0', tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: JOB_URL } });
+      rh0('post', { session_id: 's-10k-0', tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: JOB_URL }, tool_response: {} });
+      const ij0 = rh0('pre', { session_id: 's-10k-0', tool_use_id: '4', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.INSPECT_JOB } });
+      rh0('post', { session_id: 's-10k-0', tool_use_id: '4', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: ij0.hookSpecificOutput.updatedInput, tool_response: scriptResponse({ url: JOB_URL, mode: 'link', applyUrl: APPLY_LINK_URL }) });
+      rh0('pre', { session_id: 's-10k-0', tool_use_id: '5', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: APPLY_LINK_URL } });
+      rh0('post', { session_id: 's-10k-0', tool_use_id: '5', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: APPLY_LINK_URL }, tool_response: { ok: true } });
+      const fi0 = rh0('pre', { session_id: 's-10k-0', tool_use_id: '6', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.INSPECT_FORM } });
+      rh0('post', { session_id: 's-10k-0', tool_use_id: '6', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: fi0.hookSpecificOutput.updatedInput, tool_response: scriptResponse(inspectPayload) });
+    } finally {
+      releaseApplyLock(home, job.id, NOW, { runId: ctxSeed.lock.runId, lockId: ctxSeed.lock.lockId });
+      rmSync(ctxSeed.dir, { recursive: true, force: true });
+    }
+
+    for (const q of questions) {
+      answerQuestion(home, {
+        questionId: questionIdFor(q.label),
+        jobId: job.id,
+        fieldKey: q.key,
+        value: q.answer,
+        scope: 'never',
+      }, { now: NOW });
+    }
+
+    const ctx = buildPolicyFixture({ home, job, runId: 'run-10k-supp' });
+    try {
+      let s = 0;
+      const nt = () => Date.parse(NOW) + ++s * 1000;
+      const rh = (ph, pay) => runItviecApplyHook({ phase: ph, stdinText: JSON.stringify(pay), env: { CV_APPLY_ITVIEC_APPLY_POLICY: ctx.policyPath }, nowMs: nt });
+      rh('pre', { session_id: 's-10k', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true } });
+      rh('post', { session_id: 's-10k', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true }, tool_response: {} });
+      rh('pre', { session_id: 's-10k', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {} });
+      rh('post', { session_id: 's-10k', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {}, tool_response: { tabId: 42 } });
+      rh('pre', { session_id: 's-10k', tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: JOB_URL } });
+      rh('post', { session_id: 's-10k', tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: JOB_URL }, tool_response: {} });
+      const ij = rh('pre', { session_id: 's-10k', tool_use_id: '4', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.INSPECT_JOB } });
+      rh('post', { session_id: 's-10k', tool_use_id: '4', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: ij.hookSpecificOutput.updatedInput, tool_response: scriptResponse({ url: JOB_URL, mode: 'link', applyUrl: APPLY_LINK_URL }) });
+      rh('pre', { session_id: 's-10k', tool_use_id: '5', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: APPLY_LINK_URL } });
+      rh('post', { session_id: 's-10k', tool_use_id: '5', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: APPLY_LINK_URL }, tool_response: { ok: true } });
+      const fi = rh('pre', { session_id: 's-10k', tool_use_id: '6', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.INSPECT_FORM } });
+      rh('post', { session_id: 's-10k', tool_use_id: '6', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: fi.hookSpecificOutput.updatedInput, tool_response: scriptResponse(inspectPayload) });
+      const fl = rh('pre', { session_id: 's-10k', tool_use_id: '7', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.FILL_FORM } });
+      rh('post', { session_id: 's-10k', tool_use_id: '7', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: fl.hookSpecificOutput.updatedInput, tool_response: scriptResponse({ ok: true }) });
+      rh('pre', { session_id: 's-10k', tool_use_id: '8', tool_name: 'mcp__claude-in-chrome__read_page', tool_input: { tabId: 42, filter: 'interactive' } });
+      rh('post', { session_id: 's-10k', tool_use_id: '8', tool_name: 'mcp__claude-in-chrome__read_page', tool_input: { tabId: 42, filter: 'interactive' }, tool_response: `- button "Upload CV ${ctx.policy.fileControlMarker}" [ref_cv_10k]` });
+      rh('pre', { session_id: 's-10k', tool_use_id: '9', tool_name: 'mcp__claude-in-chrome__file_upload', tool_input: { origin: 'https://itviec.com', tabId: 42, ref: 'ref_cv_10k', paths: [ctx.staged.stagedPdfPath] } });
+      rh('post', { session_id: 's-10k', tool_use_id: '9', tool_name: 'mcp__claude-in-chrome__file_upload', tool_input: { origin: 'https://itviec.com', tabId: 42, ref: 'ref_cv_10k', paths: [ctx.staged.stagedPdfPath] }, tool_response: { ok: true } });
+
+      const vf = rh('pre', { session_id: 's-10k', tool_use_id: '10', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.VERIFY_FORM } });
+      const postVerify = rh('post', {
+        session_id: 's-10k',
+        tool_use_id: '10',
+        tool_name: 'mcp__claude-in-chrome__javascript_tool',
+        tool_input: vf.hookSpecificOutput.updatedInput,
+        tool_response: scriptResponse(makeVerifiedSnapshot({
+          pdfBytes,
+          extraControls: questions.map((q) => ({
+            tag: 'textarea',
+            key: q.key,
+            name: q.key,
+            id: q.key,
+            type: 'textarea',
+            label: q.label,
+            required: true,
+            visible: true,
+            value: q.answer,
+          })),
+        })),
+      });
+
+      assert.ok(postVerify.systemMessage.length <= 10000);
+      assert.ok(postVerify.systemMessage.includes('Nothing has been sent. Type send to submit this application, or stop.'));
+      assert.match(postVerify.systemMessage, /untrusted/i);
+
+      const stateAfterVerify = JSON.parse(readFileSync(ctx.stateFile, 'utf8'));
+      assert.equal(stateAfterVerify.phase, 'review_ready');
+      assert.ok(stateAfterVerify.reviewDisplayFile);
+      const supplementText = readFileSync(stateAfterVerify.reviewDisplayFile, 'utf8');
+      assert.ok(supplementText.length > 10000);
+      for (const q of questions) {
+        assert.ok(supplementText.includes(`__TAIL_Q${questions.indexOf(q) + 1}__`));
+      }
+
+      const printedChunks = [];
+      let childTimer = null;
+      await runSupervisorProcess(ctx.policyPath, {
+        requireTty: false,
+        timeoutMs: 1200,
+        closeGraceMs: 20,
+        pollMs: 15,
+        execVersion: () => ({ status: 0, stdout: '2.1.358' }),
+        listTools: () => ITVIEC_APPLY_REQUIRED_TOOLS,
+        writeStdout: (chunk) => printedChunks.push(chunk),
+        spawnChild: () => {
+          const handlers = new Map();
+          const child = {
+            pid: 99992,
+            on(ev, fn) { handlers.set(ev, fn); },
+            kill() {
+              clearTimeout(childTimer);
+              const closeFn = handlers.get('close');
+              if (closeFn) closeFn(0, 'SIGTERM');
+            },
+          };
+          childTimer = setTimeout(() => {
+            const closeFn = handlers.get('close');
+            if (closeFn) closeFn(0, null);
+          }, 120);
+          return child;
+        },
+      });
+      assert.equal(printedChunks.length, 1);
+      for (const q of questions) {
+        assert.ok(printedChunks[0].includes(`__TAIL_Q${questions.indexOf(q) + 1}__`));
+      }
+      assert.ok(printedChunks[0].includes('Nothing has been sent. Type send to submit this application, or stop.'));
+    } finally {
+      try {
+        releaseApplyLock(home, job.id, NOW, { runId: ctx.lock.runId, lockId: ctx.lock.lockId });
+      } catch {}
+      rmSync(ctx.dir, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
