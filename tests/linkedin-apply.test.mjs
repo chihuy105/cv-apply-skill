@@ -131,6 +131,46 @@ test('parses LinkedIn Easy Apply resume state from fixture', () => {
   assert.equal(dialog.final, false);
 });
 
+test('parseEasyApplyDialog filters standalone resume success alert, retains real/validation errors and alertsInside, and marks inUploadSlot', () => {
+  const slot = '<div id="easyApplyUploadedResumeRef" componentkey="easyApplyUploadedResumeRef"></div>';
+  const uploadedRow = '<div id="easyApplyUploadedResumeRef" componentkey="easyApplyUploadedResumeRef"><div data-display-contents="true"><div><div><div role="button" tabindex="0"><p>PDF</p><p><span>Uploaded_CV.pdf</span></p><p>12/12/2026</p></div></div><div><div aria-label="Uploaded_CV.pdf"><input id="_r_uploaded_" aria-label="Uploaded_CV.pdf" tabindex="0" type="radio" checked="" name="radio-group-_r_16_"><label for="_r_uploaded_"></label></div></div></div></div></div>';
+  const alertsHtml = [
+    '<div role="alert">  Resume   uploaded\n  successfully  </div>',
+    '<div id="error-message-upload" role="alert">Resume uploaded successfully</div>',
+    '<p id="error-message-_r_16_">Please select a valid file</p>',
+    '<div role="alert">File size exceeds 2MB</div>',
+    '<div role="alert">Resume uploaded successfully File corrupted</div>',
+  ].join('');
+  const rawHtml = states.resume
+    .replace(slot, uploadedRow)
+    .replace('<footer>', `${alertsHtml}<footer>`);
+  const { html, refs } = withRefs(rawHtml);
+  const state = stateFor(refs, { _r_1a_: { checked: false }, _r_uploaded_: { checked: true } });
+  const dialog = parseEasyApplyDialog(html, state);
+
+  assert.equal(dialog.resume.uploadSlotEmpty, false);
+  assert.deepEqual(
+    dialog.resume.rows.map((r) => ({ id: r.id, name: r.name, checked: r.checked, inUploadSlot: r.inUploadSlot })),
+    [
+      { id: '_r_uploaded_', name: 'Uploaded_CV.pdf', checked: true, inUploadSlot: true },
+      { id: '_r_1a_', name: 'Alex_Example_Resume.pdf', checked: false, inUploadSlot: false },
+      { id: '_r_1e_', name: 'Alex_Example_Old.pdf', checked: false, inUploadSlot: false },
+    ],
+  );
+  assert.deepEqual(dialog.errors, [
+    'Resume uploaded successfully',
+    'Please select a valid file',
+    'File size exceeds 2MB',
+    'Resume uploaded successfully File corrupted',
+  ]);
+  assert.deepEqual(dialog.alertsInside, [
+    'Resume uploaded successfully',
+    'Resume uploaded successfully',
+    'File size exceeds 2MB',
+    'Resume uploaded successfully File corrupted',
+  ]);
+});
+
 test('parses LinkedIn Easy Apply questions state from fixture', () => {
   const { html, refs } = withRefs(states.questions);
   const state = stateFor(refs);

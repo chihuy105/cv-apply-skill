@@ -1758,7 +1758,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
     let unsavable = false;
     const rows = new Map();
     let resumeShown = false;
-    let uploaded = false;
+    let confirmUploaded = null;
 
     const recordLinkedInEntries = (entries, { recordObserved = isDiscovery || isContinuation } = {}) => {
       const converted = toLinkedInFields(entries);
@@ -2003,10 +2003,12 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
           stopUnplanned(dialog, unplanned);
         }
 
-        if (dialog.resume && !uploaded) {
+        const onResume = Boolean(dialog.resume);
+        if (dialog.resume && !confirmUploaded) {
           if (!dialog.uploadRef) throw new FormStop('upload', 'LinkedIn shows no Upload resume button.');
-          const before = new Set(dialog.resume.rows.map((row) => row.id));
-          const named = dialog.resume.rows.filter((row) => row.name === pdf.name).length;
+          const slotWasEmpty = dialog.resume.uploadSlotEmpty === true;
+          const hadNamedBefore = dialog.resume.rows.some((row) => row.name === pdf.name);
+          const before = new Set(dialog.resume.rows.map((row) => row.id).filter(Boolean));
           browser.installUploadHook();
           browser.press(dialog.uploadRef, 'upload-button');
           let targetWaited = 0;
@@ -2021,17 +2023,27 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
           }
           browser.upload();
           const hasUploaded = (cur) => {
+            if (cur.dialog?.errors?.length > 0) {
+              throw new FormStop('upload', 'LinkedIn did not accept the CV file.', { pageText: cur.dialog.errors.join(' | ').slice(0, 300) });
+            }
             const res = cur.dialog?.resume;
             if (!res) return false;
-            const namedNow = res.rows.filter((row) => row.name === pdf.name).length;
-            return res.rows.some((row) => row.checked && row.name === pdf.name && (!before.has(row.id) || namedNow > named));
+            if (slotWasEmpty && !res.uploadSlotEmpty) {
+              return res.rows.some((row) => row.checked && row.name === pdf.name && row.inUploadSlot);
+            }
+            if (hadNamedBefore) return false;
+            const idCounts = new Map();
+            for (const row of res.rows) {
+              if (row.id) idCounts.set(row.id, (idCounts.get(row.id) ?? 0) + 1);
+            }
+            return res.rows.some(
+              (row) => row.checked && row.name === pdf.name && Boolean(row.id) && !before.has(row.id) && idCounts.get(row.id) === 1,
+            );
           };
+          confirmUploaded = hasUploaded;
           let resumeWaited = 0;
           model = readChecked();
           while (!hasUploaded(model)) {
-            if (model.dialog?.errors?.length > 0) {
-              throw new FormStop('upload', 'LinkedIn did not accept the CV file.', { pageText: model.dialog.errors.join(' | ').slice(0, 300) });
-            }
             if (resumeWaited >= limits.resumeMs.linkedin) {
               throw new FormStop('upload', 'LinkedIn did not show the uploaded CV as the chosen resume.');
             }
@@ -2039,7 +2051,6 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
             resumeWaited += limits.pollMs;
             model = readChecked();
           }
-          uploaded = true;
           resumeShown = true;
           dialog = model.dialog;
           if (isContinuation && dialog.questions.length > 0) {
@@ -2050,6 +2061,9 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
         }
 
         dialog = fillLinkedInPageQuestions(dialog);
+        if ((onResume || dialog.resume) && (!confirmUploaded || !confirmUploaded(model))) {
+          throw new FormStop('upload', 'LinkedIn did not show the uploaded CV as the chosen resume.');
+        }
       }
 
       if (dialog.final) {
