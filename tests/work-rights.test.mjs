@@ -1283,3 +1283,226 @@ test('H. title markers, residence/based-in wording, client-country wording, alia
   assert.equal(shortlist.excluded.find((e) => e.jobId === 'greenhouse:6201').reason, 'needs-review');
   assert.equal(shortlist.excluded.find((e) => e.jobId === 'greenhouse:6202').reason, 'needs-review');
 });
+
+test('I. acceptedTimezones validation, CLI round trip, presence matching, and unattended gating', (t) => {
+  const home = setupProfileWorld(t);
+  const doc = { schemaVersion: 1, profiles: [] };
+  const baseInput = {
+    id: 'mobile',
+    name: 'Mobile',
+    description: 'Flutter roles',
+    cvId: 'cv-mobile',
+    cvTitle: 'Mobile CV',
+    search: { keywords: ['Flutter'], locations: ['Vietnam'], workTypes: ['remote'], workRightCountries: ['VN'] },
+  };
+
+  const normalized = upsertProfile(doc, {
+    ...baseInput,
+    search: {
+      ...baseInput.search,
+      acceptedTimezones: ['Australia', 'au', 'North America', 'north_america', 'Southeast Asia', 'apac', ' APAC '],
+    },
+  }, NOW);
+  assert.deepEqual(normalized.search.acceptedTimezones, ['APAC', 'AU', 'NORTH_AMERICA', 'SEA']);
+
+  const resaved = upsertProfile(doc, {
+    ...baseInput,
+    search: { ...baseInput.search, acceptedTimezones: normalized.search.acceptedTimezones },
+  }, NOW);
+  assert.deepEqual(resaved.search.acceptedTimezones, ['APAC', 'AU', 'NORTH_AMERICA', 'SEA']);
+
+  for (const offVal of [undefined, null, []]) {
+    const cleared = upsertProfile(doc, { ...baseInput, search: { ...baseInput.search, acceptedTimezones: offVal } }, NOW);
+    assert.equal(Object.hasOwn(cleared.search, 'acceptedTimezones'), false);
+  }
+
+  for (const badVal of [
+    ['APAC only'],
+    ['Asia-Pacific'],
+    ['Atlantis'],
+    ['Sydney'],
+    [''],
+    ['   '],
+    [null],
+    'AU',
+    123,
+    {},
+    Array.from({ length: 61 }, (_, i) => (i % 2 === 0 ? 'AU' : 'VN')),
+  ]) {
+    assert.throws(() => upsertProfile(doc, { ...baseInput, search: { ...baseInput.search, acceptedTimezones: badVal } }, NOW), UserError);
+  }
+
+  const listedBefore = JSON.parse(runCli(home, ['profile', 'list']).stdout);
+  const upPayload = { ...listedBefore[0], search: { ...listedBefore[0].search, acceptedTimezones: ['Australia', 'North America'] } };
+  const upRes = runCli(home, ['profile', 'upsert'], JSON.stringify(upPayload));
+  assert.equal(upRes.status, 0, upRes.stderr);
+  const listedAfter = JSON.parse(runCli(home, ['profile', 'list']).stdout).find((p) => p.id === 'mobile');
+  assert.deepEqual(listedAfter.search.acceptedTimezones, ['AU', 'NORTH_AMERICA']);
+  assert.deepEqual(listedAfter.search.workRightCountries, ['VN']);
+
+  const clearPayload = { ...listedAfter, search: { ...listedAfter.search, acceptedTimezones: [] } };
+  assert.equal(runCli(home, ['profile', 'upsert'], JSON.stringify(clearPayload)).status, 0);
+  const listedCleared = JSON.parse(runCli(home, ['profile', 'list']).stdout).find((p) => p.id === 'mobile');
+  assert.equal(Object.hasOwn(listedCleared.search, 'acceptedTimezones'), false);
+
+  const ownCountries = ['VN'];
+  const applicantLocation = 'Ho Chi Minh City, Vietnam';
+
+  assert.deepEqual(findPresenceRequirements('Must overlap 4 hours with AEST.')[0].countries, []);
+  assert.equal(findPresenceRequirements('Must work AEST hours. Must work EST hours.').length, 1);
+  assert.deepEqual(findPresenceRequirements('Must overlap 4 hours with EST and Australia.')[0].countries, []);
+  assert.equal(evaluatePresence({ job: { location: 'Remote', workType: 'remote' }, description: 'Must overlap 4 hours with Australia, Vietnam and EST.', ownCountries, applicantLocation }).status, 'pass');
+  assert.equal(evaluatePresence({ job: { location: 'Remote', workType: 'remote' }, description: 'Must overlap 4 hours with Vietnam, AEST and US.', ownCountries, applicantLocation }).status, 'pass');
+  assert.equal(evaluatePresence({ job: { location: 'Remote', workType: 'remote' }, description: 'Must overlap 4 hours with AEST.', ownCountries, applicantLocation }).status, 'unknown');
+  assert.equal(evaluatePresence({ job: { location: 'Remote', workType: 'remote' }, description: 'Must overlap 4 hours with EST.', ownCountries: [], applicantLocation: null, acceptedTimezones: ['AU'] }).status, 'pass');
+  assert.equal(evaluatePresence({ job: { location: 'Remote', workType: 'remote' }, description: 'Must overlap 4 hours with Vietnam or US hours.', ownCountries, applicantLocation }).status, 'pass');
+  assert.equal(evaluatePresence({ job: { location: 'Remote', workType: 'remote' }, description: 'Must overlap 4 hours with Vietnam or US hours.', ownCountries, applicantLocation, acceptedTimezones: ['AU'] }).status, 'unknown');
+
+  for (const desc of [
+    'Must overlap 4 hours with AEST.',
+    'Must overlap 4 hours with AEDT.',
+    'Must overlap 4 hours with AEST/AEDT.',
+    'Must overlap 4 hours with AEST and Australia.',
+    'Must overlap 4 hours with Australia and AEST.',
+    'Must work Australian business hours.',
+    'Must overlap with Australian working hours.',
+    'Must overlap 4 hours with Sydney.',
+    'Must overlap 4 hours with Melbourne.',
+    'Must work Sydney time.',
+    'Must work Melbourne time.',
+    'Must align with AEST time.',
+    'Must overlap 4 hours with Vietnam or Australia hours.',
+  ]) {
+    assert.equal(
+      evaluatePresence({ job: { location: 'Remote', workType: 'remote' }, description: desc, ownCountries, applicantLocation, acceptedTimezones: ['AU'] }).status,
+      'pass',
+      desc,
+    );
+  }
+
+  for (const [desc, accepted, expectedStatus] of [
+    ['Must overlap 4 hours with EU hours.', ['EU'], 'pass'],
+    ['Must work in Germany business hours.', ['EU'], 'pass'],
+    ['Must work in Europe time zones.', ['EU'], 'unknown'],
+    ['Must work in UK business hours.', ['EU'], 'unknown'],
+    ['Must overlap 4 hours with EU hours.', ['DE'], 'unknown'],
+    ['Must overlap 4 hours with Australia and New Zealand hours.', ['AU'], 'unknown'],
+    ['Must overlap 4 hours with Australia and New Zealand hours.', ['ANZ'], 'pass'],
+    ['Must overlap 4 hours with AEST.', ['ANZ'], 'pass'],
+    ['Must overlap 4 hours with US.', ['NORTH_AMERICA'], 'pass'],
+    ['Must overlap 4 hours with North America hours.', ['NORTH_AMERICA'], 'pass'],
+    ['Must overlap 4 hours with Americas hours.', ['NORTH_AMERICA'], 'unknown'],
+    ['Must overlap 4 hours with APAC hours.', ['US'], 'pass'],
+    ['Must overlap 4 hours with Australia and US hours.', ['AU'], 'unknown'],
+    ['Must overlap 4 hours with Australia and US hours.', ['AU', 'US'], 'pass'],
+    ['Must overlap 4 hours with AEST and US.', ['AU'], 'unknown'],
+    ['Must overlap 4 hours with AEST and US.', ['AU', 'US'], 'pass'],
+    ['Must overlap 4 hours with US and AEST.', ['AU'], 'unknown'],
+    ['Must overlap 4 hours with US and AEST.', ['AU', 'US'], 'pass'],
+    ['Must overlap 4 hours with Vietnam, AEST and US.', ['AU'], 'unknown'],
+    ['Must overlap 4 hours with Vietnam, AEST and US.', ['AU', 'US'], 'pass'],
+    ['Must overlap 4 hours with AEST/AEDT and US.', ['AU'], 'unknown'],
+    ['Must overlap 4 hours with AEST/AEDT and US.', ['AU', 'US'], 'pass'],
+  ]) {
+    assert.equal(
+      evaluatePresence({ job: { location: 'Remote', workType: 'remote' }, description: desc, ownCountries, applicantLocation, acceptedTimezones: accepted }).status,
+      expectedStatus,
+      `${desc} (${accepted.join(',')})`,
+    );
+  }
+
+  for (const mixedDesc of [
+    'Must overlap 4 hours with AEST and EST.',
+    'Must overlap 4 hours with EST and AEST.',
+    'Must overlap 4 hours with Australia and EST.',
+    'Must overlap 4 hours with EST and Australia.',
+    'Must overlap 4 hours with Australia, Vietnam and EST.',
+    'Must overlap 4 hours with Australia and XYZ.',
+    'Must overlap 4 hours with Australia and UTC+2.',
+    'Must overlap 4 hours with UTC+2 and Australia.',
+    'Must work AEST and EST hours.',
+    'Must work EST and AEST hours.',
+    'Must align with AEST and EST time.',
+    'Must align with EST and AEST time.',
+    'Must overlap 4 hours with UTC+10.',
+    'Must work AEST hours. Must work EST hours.',
+    'Must overlap 4 hours with AEST. Must also overlap 2 hours with EST.',
+    'Must overlap 4 hours with Australia. Must overlap 4 hours with Australia and EST.',
+  ]) {
+    const res = evaluatePresence({ job: { location: 'Remote', workType: 'remote' }, description: mixedDesc, ownCountries, applicantLocation, acceptedTimezones: ['AU'] });
+    assert.equal(res.status, 'unknown', mixedDesc);
+    assert.equal(res.cause, 'timezone', mixedDesc);
+  }
+
+  const auProfile = { ...listedAfter, search: { ...listedAfter.search, acceptedTimezones: ['AU'] } };
+  const nonTzCases = [
+    [{ title: 'Senior Flutter Engineer', location: 'Remote', workType: 'remote', postedAt: '2026-12-09' }, 'Must be based in Australia.', { workRights: 'fail' }],
+    [{ title: 'Senior Flutter Engineer', location: 'Remote', workType: 'remote', postedAt: '2026-12-09' }, 'Requires occasional visits to our Sydney office.', { cause: 'visit' }],
+    [{ title: 'Senior Flutter Engineer', location: 'Remote', workType: 'remote', postedAt: '2026-12-09' }, 'Applicants must relocate to Melbourne.', { cause: 'visit' }],
+    [{ title: 'Senior Flutter Engineer', location: 'Remote', workType: 'remote', postedAt: '2026-12-09' }, 'Supporting our clients in Australia.', { cause: 'client' }],
+    [{ title: 'Senior Flutter Engineer - Australia', location: 'Remote', workType: 'remote', postedAt: '2026-12-09' }, 'Remote engineering role.', { cause: 'title' }],
+    [{ title: 'Senior Flutter Engineer', location: 'Remote', workType: 'remote', postedAt: '2026-12-09' }, 'You must have the right to work in Australia.', { workRights: 'fail' }],
+  ];
+  for (const [job, desc, expected] of nonTzCases) {
+    const limits = evaluateFirmLimits({ job, profile: auProfile, description: desc, applicantLocation, now: NOW, timeZone: TZ });
+    if (expected.workRights) {
+      assert.equal(limits.checks.workRights.status, expected.workRights, desc);
+      assert.equal(limits.hasFailure, true, desc);
+    } else {
+      assert.equal(limits.checks.presence.status, 'unknown', desc);
+      assert.equal(limits.checks.presence.observed.cause, expected.cause, desc);
+      assert.equal(limits.hasUnknown, true, desc);
+    }
+  }
+
+  assert.equal(runCli(home, ['profile', 'upsert'], JSON.stringify({ ...listedAfter, search: { ...listedAfter.search, acceptedTimezones: ['AU'] } })).status, 0);
+
+  const aestLimits = evaluateFirmLimits({
+    job: { title: 'Senior Flutter Engineer', location: 'Remote', workType: 'remote', postedAt: '2026-12-09' },
+    profile: auProfile,
+    description: 'Flutter Dart mobile engineer. Must overlap 4 hours with AEST.',
+    applicantLocation,
+    now: NOW,
+    timeZone: TZ,
+  });
+  assert.equal(aestLimits.hasFailure, false);
+  assert.equal(aestLimits.hasUnknown, false);
+  assert.deepEqual(aestLimits.reviewWarnings, []);
+
+  seedJob(home, { id: 'greenhouse:6301', location: 'Remote', company: 'AuHoursCo' }, {
+    description: 'Flutter Dart mobile engineer building iOS and Android apps. Must overlap 4 hours with AEST.',
+    withDecision: true,
+  });
+  seedJob(home, { id: 'greenhouse:6302', location: 'Remote', company: 'EstHoursCo' }, {
+    description: 'Flutter Dart mobile engineer building iOS and Android apps. Must overlap 4 hours with EST.',
+    withDecision: true,
+  });
+  seedJob(home, { id: 'greenhouse:6303', location: 'Remote', company: 'MixedHoursCo' }, {
+    description: 'Flutter Dart mobile engineer building iOS and Android apps. Must overlap 4 hours with AEST and EST.',
+    withDecision: true,
+  });
+
+  const shortlist = shortlistAutopilot(home, { max: 10, now: NOW, timeZone: TZ });
+  assert.deepEqual(shortlist.selected.map((s) => s.jobId), ['greenhouse:6301']);
+  assert.deepEqual(shortlist.needsReview.map((r) => r.jobId).sort(), ['greenhouse:6302', 'greenhouse:6303']);
+
+  updateDocument(home, 'jobs', (jobsDoc) => {
+    for (const id of ['greenhouse:6301', 'greenhouse:6302', 'greenhouse:6303']) {
+      jobsDoc.jobs[id].status = 'potential';
+      jobsDoc.jobs[id].selectedProfileId = 'mobile';
+    }
+  });
+  seedCleanGreenhouseForm(home, 'greenhouse:6301');
+  seedCleanGreenhouseForm(home, 'greenhouse:6302');
+  seedCleanGreenhouseForm(home, 'greenhouse:6303');
+
+  const readyPlan = prepareApply(home, 'greenhouse:6301', { unattended: true, now: NOW, timeZone: TZ });
+  assert.equal(readyPlan.ready, true);
+  assert.equal(gateOf(readyPlan, 'unattended').ok, true);
+
+  for (const heldId of ['greenhouse:6302', 'greenhouse:6303']) {
+    const heldPlan = prepareApply(home, heldId, { unattended: true, now: NOW, timeZone: TZ });
+    assert.equal(heldPlan.ready, false);
+    assert.equal(gateOf(heldPlan, 'unattended').ok, false);
+  }
+});

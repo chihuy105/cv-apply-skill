@@ -762,6 +762,7 @@ export function evaluatePresenceLimit({ job, profile, description = null, applic
     .filter((code) => typeof code === 'string' && /^[A-Za-z]{2}$/.test(code.trim()))
     .map((code) => code.trim().toUpperCase());
   const own = [...new Set([...fromWorkRights, ...fromApplicant])];
+  const acceptedTimezones = Array.isArray(profile?.search?.acceptedTimezones) ? profile.search.acceptedTimezones : [];
   const result = (status, observed, reason = null, firm = true) => ({
     dimension: 'presence',
     firm,
@@ -773,7 +774,7 @@ export function evaluatePresenceLimit({ job, profile, description = null, applic
   });
   if (own.length === 0) return result('not-set', null, null, false);
 
-  const res = evaluatePresence({ job, description, ownCountries: own, applicantLocation });
+  const res = evaluatePresence({ job, description, ownCountries: own, applicantLocation, acceptedTimezones });
   if (res.status === 'pass') return result('pass', { cause: null, countries: [], regions: [] });
 
   const wrObserved = workRightsCheck?.observed;

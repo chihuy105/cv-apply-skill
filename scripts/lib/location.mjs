@@ -250,6 +250,13 @@ const REGION_LABELS = Object.freeze({
   AMERICAS: 'Americas',
 });
 
+const REGION_INPUT_MAP = new Map();
+for (const id of Object.keys(REGION_MEMBERS)) {
+  REGION_INPUT_MAP.set(id.toLowerCase(), id);
+  const label = REGION_LABELS[id];
+  if (label) REGION_INPUT_MAP.set(label.toLowerCase(), id);
+}
+
 let stateNameCountriesCache = null;
 function getStateNameCountries() {
   if (stateNameCountriesCache) return stateNameCountriesCache;
@@ -274,6 +281,12 @@ export function regionContainsCountry(regionId, country) {
 
 export function regionLabel(regionId) {
   return REGION_LABELS[regionId] ?? null;
+}
+
+export function parseRegionInput(text) {
+  if (typeof text !== 'string') return null;
+  const key = text.trim().toLowerCase();
+  return key ? (REGION_INPUT_MAP.get(key) ?? null) : null;
 }
 
 export function stateNameCountries(name) {

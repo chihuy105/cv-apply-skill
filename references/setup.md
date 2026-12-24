@@ -194,6 +194,7 @@ For each profile confirm, one at a time:
 - seniority: any of internship, entry, associate, mid-senior, director, executive (none means any)
 - excluded levels (`excludedLevels`): optional list of `internship`, `fresher`, `junior`, `associate`, `mid-senior`, `director`, `executive` (`fresher` covers fresher, new graduate and entry level; `junior` is separate; a level cannot be in both `seniority` and `excludedLevels`). Unlike the `seniority` filter sent to LinkedIn, `excludedLevels` is checked by cv-apply itself from the job's title and stated level lines, and a job with no stated level still passes.
 - work right countries (`workRightCountries`): optional list of up to 60 country names or ISO codes (saved as sorted 2-letter ISO codes) where the user can already work without visa sponsorship; when set, cv-apply skips jobs that clearly need visa sponsorship or a right to work or live in another country, and asks the user about unclear cases such as jobs that only say they do not sponsor visas or name no country.
+- accepted time zones (`acceptedTimezones`): optional list of up to 60 country names, ISO codes or known region names or IDs (for example `["Australia"]` saved as `["AU"]`, or `"North America"` saved as `"NORTH_AMERICA"`) whose working hours the user explicitly accepted.
 - posted within: day, week (default) or month
 - minimum salary: optional; amount, 3-letter currency code, period (year, month or hour), and optional `basis` (`gross` or `net`; omit when the user does not distinguish)
 - firm limits (`firmLimits`): optional object marking which fields stop `cv-apply` on its own if a job fails or does not say (`salary`, `country`, optional `countries` ISO codes/names when `country` is true, `seniority`, `workType`, `postedWithin`). Existing profiles keep behaving as before (`workTypes` enforced, other fields preference-only) until the user chooses firm limits.
@@ -216,6 +217,10 @@ Always serialize the JSON as **one single physical line** (escaping any line bre
 For a local PDF CV use the `cvId` and `cvTitle` that `cv local add` printed, leave `basedOnCvId` and `review` out, and always send `tags`; cv-apply then uses that PDF as the profile's CV file, so step 10 needs no choice for it.
 
 To change a profile, send the same JSON with its `id` from `profile list`.
+Do not add a mandatory onboarding question for `acceptedTimezones`.
+When the user explicitly accepts working hours for a place such as Australia, read the saved profiles with `profile list`, set `search.acceptedTimezones` (for example `["AU"]`) on each applicable complete profile while keeping all other fields unchanged, and save with `profile upsert`.
+Clear `search.acceptedTimezones` by saving `[]`.
+Default behavior is unchanged when omitted, and `acceptedTimezones` only covers matching working hours without relaxing residence, office-visit, relocation, client-location, title or work-right checks.
 To delete one, run `<cv-apply> profile remove <id>`.
 
 ## Step 4: agent-browser
