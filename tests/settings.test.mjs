@@ -52,6 +52,7 @@ import { MAX_DESCRIPTION } from '../scripts/lib/descriptions.mjs';
 import {
   ITVIEC_CHROME_ALLOWED_TOOLS,
   ITVIEC_READER_NOTICE,
+  assertAttendedReaderPreflight,
   buildItviecReaderPrompt,
   checkAttendedHost,
   createClaudeItviecReader,
@@ -1990,6 +1991,42 @@ test('checkAttendedHost requires live interactive Claude Code terminal evidence 
   };
   assert.equal(checkAttendedHost({ env: validEnv, platform: 'darwin', ppid: 300, inspectProcess: interactiveChain }).ok, true);
 
+  for (const [label, extraEnv] of [
+    ['OPENCODE_CUSTOM_GPT_API_KEY', { OPENCODE_CUSTOM_GPT_API_KEY: 'synthetic-key-placeholder' }],
+    ['CODEX_COMPANION_SESSION_ID', { CODEX_COMPANION_SESSION_ID: 'synthetic-session-placeholder' }],
+    ['CODEX_COMPANION_TRANSCRIPT_PATH', { CODEX_COMPANION_TRANSCRIPT_PATH: '/tmp/synthetic-transcript.jsonl' }],
+    ['all three plugin/shell vars', {
+      OPENCODE_CUSTOM_GPT_API_KEY: 'synthetic-key-placeholder',
+      CODEX_COMPANION_SESSION_ID: 'synthetic-session-placeholder',
+      CODEX_COMPANION_TRANSCRIPT_PATH: '/tmp/synthetic-transcript.jsonl',
+    }],
+    ['static tool config vars', {
+      CODEX_HOME: '/tmp/synthetic-codex-home',
+      OPENCODE_CONFIG: '/tmp/synthetic-opencode.json',
+      OPENCODE_CONFIG_CONTENT: '{"provider":"synthetic"}',
+      AIDER_MODEL: 'synthetic-model',
+    }],
+  ]) {
+    const envWithToolConfig = { ...validEnv, ...extraEnv };
+    assert.doesNotThrow(() => assertAttendedReaderPreflight({ live: true, env: envWithToolConfig }), label);
+    assert.equal(checkAttendedHost({ env: envWithToolConfig, platform: 'darwin', ppid: 300, inspectProcess: interactiveChain }).ok, true, label);
+  }
+
+  const searchArgMentioningCodexChain = (pid) => {
+    if (pid === 300) return { ppid: 200, tty: '?', args: '/bin/zsh -c "node /path/to/cv-apply.mjs source read itviec --live --search codex"' };
+    if (pid === 200) return { ppid: 100, tty: 'ttys012', args: '/Users/u/.local/bin/claude --chrome' };
+    return null;
+  };
+  assert.equal(checkAttendedHost({ env: validEnv, platform: 'darwin', ppid: 300, inspectProcess: searchArgMentioningCodexChain }).ok, true);
+
+  const claudeInsideEditorChain = (pid) => {
+    if (pid === 300) return { ppid: 200, tty: '?', args: '/bin/zsh -c node' };
+    if (pid === 200) return { ppid: 100, tty: 'ttys012', args: '/Users/u/.local/bin/claude --chrome' };
+    if (pid === 100) return { ppid: 1, tty: '?', args: '/opt/homebrew/bin/agy' };
+    return null;
+  };
+  assert.equal(checkAttendedHost({ env: validEnv, platform: 'darwin', ppid: 300, inspectProcess: claudeInsideEditorChain }).ok, true);
+
   for (const [label, opts] of [
     ['unattended flag', { unattended: true, env: validEnv, platform: 'darwin', ppid: 300, inspectProcess: interactiveChain }],
     ['CI=true', { env: { ...validEnv, CI: 'true' }, platform: 'darwin', ppid: 300, inspectProcess: interactiveChain }],
@@ -2011,6 +2048,38 @@ test('checkAttendedHost requires live interactive Claude Code terminal evidence 
     assert.equal(res.reason.includes('SECRET_PROCESS_ARG'), false, label);
     assert.equal(res.reason.includes('SECRET_ARG'), false, label);
   }
+
+  for (const [label, extraEnv] of [
+    ['CODEX_SANDBOX', { CODEX_SANDBOX: 'seatbelt' }],
+    ['CODEX_THREAD_ID', { CODEX_THREAD_ID: 'synthetic-thread-1' }],
+    ['ANTIGRAVITY_CONVERSATION_ID', { ANTIGRAVITY_CONVERSATION_ID: 'synthetic-conv-1' }],
+    ['GEMINI_CLI', { GEMINI_CLI: '1' }],
+    ['CURSOR_AGENT', { CURSOR_AGENT: '1' }],
+    ['WINDSURF_AGENT', { WINDSURF_AGENT: '1' }],
+  ]) {
+    const res = checkAttendedHost({ env: { ...validEnv, ...extraEnv }, platform: 'darwin', ppid: 300, inspectProcess: interactiveChain });
+    assert.equal(res.ok, false, label);
+    assert.equal(res.code, 'other-agent', label);
+  }
+
+  for (const [label, agentArgs] of [
+    ['nested codex exec', 'codex exec --sandbox workspace-write'],
+    ['nested agy', '/opt/homebrew/bin/agy'],
+    ['nested opencode', '/opt/homebrew/bin/opencode'],
+    ['nested node codex.js', 'node /usr/local/lib/node_modules/@openai/codex/bin/codex.js'],
+    ['nested python3 -m aider', 'python3 -m aider'],
+  ]) {
+    const nestedChain = (pid) => {
+      if (pid === 400) return { ppid: 350, tty: '?', args: '/bin/zsh -c node' };
+      if (pid === 350) return { ppid: 300, tty: '?', args: agentArgs };
+      if (pid === 300) return { ppid: 200, tty: '?', args: '/bin/zsh -l' };
+      if (pid === 200) return { ppid: 100, tty: 'ttys012', args: '/Users/u/.local/bin/claude --chrome' };
+      return null;
+    };
+    const res = checkAttendedHost({ env: validEnv, platform: 'darwin', ppid: 400, inspectProcess: nestedChain });
+    assert.equal(res.ok, false, label);
+    assert.equal(res.code, 'other-agent', label);
+  }
 });
 
 test('CLI source read itviec rejects unattended, missing --live, unsupported flags, and non-Claude hosts without spawning', (t) => {
@@ -2023,12 +2092,26 @@ test('CLI source read itviec rejects unattended, missing --live, unsupported fla
     ['source', 'read', 'itviec', '--search', 'Flutter'],
     ['source', 'read', 'itviec', '--live', '--done', '--search', 'Flutter'],
     ['source', 'read', 'topdev', '--live', '--search', 'Flutter'],
-    ['source', 'read', 'itviec', '--live', '--search', 'Flutter', '--accept-risk'],
     ['discover', '--live'],
   ]) {
     const res = runCli(home, args);
     assert.equal(res.status, 2, args.join(' '));
   }
+
+  const cleanHostEnv = {
+    PATH: process.env.PATH ?? '',
+    HOME: home,
+    TMPDIR: process.env.TMPDIR ?? tmpdir(),
+    CV_APPLY_HOME: home,
+    CV_APPLY_AGENT_BROWSER: '/nonexistent/agent-browser',
+  };
+  const nonClaudeRes = spawnSync(
+    process.execPath,
+    [cliPath, 'source', 'read', 'itviec', '--live', '--search', 'Flutter', '--accept-risk'],
+    { encoding: 'utf8', env: cleanHostEnv },
+  );
+  assert.equal(nonClaudeRes.status, 2);
+  assert.match(nonClaudeRes.stderr, /live Claude Code chat/i);
 });
 
 test('CV_APPLY_SCHEDULED_RUN=1 refuses before host acceptance, consent, or reader even with --live and saved consent', async (t) => {

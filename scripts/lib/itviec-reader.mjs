@@ -90,23 +90,24 @@ const SCHEDULED_OR_HEADLESS_ENV_KEYS = [
 
 const DISALLOWED_ENTRYPOINTS = new Set(['sdk-cli', 'sdk-ts', 'sdk-py', 'remote', 'cowork', 'scheduled', 'headless']);
 
-const OTHER_AGENT_ENV_KEYS = [
+const OTHER_AGENT_HOST_ENV_KEYS = [
   'CODEX_CI',
   'CODEX_SANDBOX',
+  'CODEX_SANDBOX_NETWORK_DISABLED',
   'CODEX_THREAD_ID',
   'CODEX_MANAGED_BY_NPM',
-  'CODEX_HOME',
+  'CODEX_MANAGED_BY_BUN',
   'OPENCODE',
-  'OPENCODE_CONFIG',
-  'OPENCODE_CONFIG_CONTENT',
   'ANTIGRAVITY_AGENT',
+  'ANTIGRAVITY_CONVERSATION_ID',
+  'ANTIGRAVITY_ROOT_CONVERSATION_ID',
+  'ANTIGRAVITY_TRAJECTORY_ID',
+  'ANTIGRAVITY_LS_ADDRESS',
+  'ANTIGRAVITY_AGENTAPI_EXE',
   'GEMINI_CLI',
-  'AIDER_MODEL',
   'CURSOR_AGENT',
   'WINDSURF_AGENT',
 ];
-
-const OTHER_AGENT_ENV_PREFIXES = ['CODEX_', 'OPENCODE_', 'ANTIGRAVITY_'];
 
 const SAFE_CHILD_ENV_KEYS = [
   'PATH',
@@ -341,6 +342,65 @@ function inspectClaudeArgs(argsText) {
   return { isClaude: true, nonInteractive: false };
 }
 
+const OTHER_AGENT_EXECUTABLES = new Set([
+  'codex',
+  'codex-cli',
+  'opencode',
+  'agy',
+  'antigravity',
+  'gemini',
+  'aider',
+  'cursor-agent',
+  'windsurf-agent',
+]);
+
+function isOtherAgentExecutableToken(token) {
+  const base = basename(String(token ?? '')).toLowerCase().replace(/\.(?:exe|cmd|bat|js|mjs|cjs|ts|py)$/, '');
+  return OTHER_AGENT_EXECUTABLES.has(base)
+    || /^(?:codex|opencode|antigravity)-(?:aarch64|arm64|x86_64|x64|darwin|linux|win32)/.test(base);
+}
+
+function isPythonExecutableToken(token) {
+  const base = basename(String(token ?? '')).toLowerCase().replace(/\.exe$/, '');
+  return base === 'python' || base === 'python3' || /^python3\.\d+$/.test(base);
+}
+
+function inspectOtherAgentArgs(argsText) {
+  const tokens = tokenizeArgs(String(argsText ?? ''));
+  if (tokens.length === 0) return false;
+  if (isOtherAgentExecutableToken(tokens[0])) return true;
+  if (isRuntimeExecutableToken(tokens[0])) {
+    for (let i = 1; i < Math.min(tokens.length, 4); i += 1) {
+      if (
+        tokens[i] === '-e'
+        || tokens[i] === '--eval'
+        || tokens[i] === '-p'
+        || tokens[i] === '--print'
+        || tokens[i] === '--'
+      ) {
+        return false;
+      }
+      if (tokens[i].startsWith('-')) continue;
+      return isOtherAgentExecutableToken(tokens[i]);
+    }
+    return false;
+  }
+  if (isPythonExecutableToken(tokens[0])) {
+    for (let i = 1; i < Math.min(tokens.length, 5); i += 1) {
+      if (tokens[i] === '-m' && i + 1 < tokens.length) {
+        return isOtherAgentExecutableToken(tokens[i + 1]);
+      }
+      if (tokens[i] === '-c' || tokens[i] === '--') {
+        return false;
+      }
+      if (tokens[i].startsWith('-')) continue;
+      return isOtherAgentExecutableToken(tokens[i]);
+    }
+    return false;
+  }
+  return false;
+}
+
 function hasControllingTty(tty) {
   if (typeof tty !== 'string') return false;
   const trimmed = tty.trim();
@@ -363,13 +423,8 @@ function checkForbiddenEnvironment(env) {
   if (entrypoint && DISALLOWED_ENTRYPOINTS.has(entrypoint)) {
     return { ok: false, code: 'headless-entrypoint', reason: UNSUPPORTED_HOST_MESSAGE };
   }
-  for (const key of OTHER_AGENT_ENV_KEYS) {
+  for (const key of OTHER_AGENT_HOST_ENV_KEYS) {
     if (isTruthyEnv(sourceEnv[key])) {
-      return { ok: false, code: 'other-agent', reason: UNSUPPORTED_HOST_MESSAGE };
-    }
-  }
-  for (const [key, value] of Object.entries(sourceEnv)) {
-    if (OTHER_AGENT_ENV_PREFIXES.some((prefix) => key.startsWith(prefix)) && typeof value === 'string' && value.trim() !== '') {
       return { ok: false, code: 'other-agent', reason: UNSUPPORTED_HOST_MESSAGE };
     }
   }
@@ -426,6 +481,9 @@ export function checkAttendedHost({
         return { ok: false, code: 'non-interactive-claude', reason: UNSUPPORTED_HOST_MESSAGE };
       }
       return { ok: true };
+    }
+    if (inspectOtherAgentArgs(info.args)) {
+      return { ok: false, code: 'other-agent', reason: UNSUPPORTED_HOST_MESSAGE };
     }
     currentPid = Number(info.ppid);
   }
