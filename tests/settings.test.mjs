@@ -53,6 +53,8 @@ import { listJobs } from '../scripts/lib/applications.mjs';
 import {
   ITVIEC_CHROME_ALLOWED_TOOLS,
   ITVIEC_READER_NOTICE,
+  ITVIEC_READER_RUNS_DIR,
+  MAX_ITVIEC_READER_RUNS,
   assertAttendedReaderPreflight,
   buildItviecReaderPrompt,
   checkAttendedHost,
@@ -2333,7 +2335,10 @@ test('createClaudeItviecReader enforces PreToolUse/PostToolUse tabId, reads, nav
       details: [{ url: `https://itviec.com/it-jobs/${slug1}`, description: LONG_ITVIEC_DESC }],
     },
   }));
-  await assert.rejects(() => fabricatedDetail({ mode: 'search', keyword: 'Flutter', searchUrl: 'https://itviec.com/it-jobs?query=Flutter' }), UserError);
+  const fabricatedRes = await fabricatedDetail({ mode: 'search', keyword: 'Flutter', searchUrl: 'https://itviec.com/it-jobs?query=Flutter' });
+  assert.equal(fabricatedRes.status, 'ok');
+  assert.equal(fabricatedRes.jobs.length, 1);
+  assert.deepEqual(fabricatedRes.details, []);
 
   const validSequence = simulateRun(Object.assign([
     { tool: 'mcp__claude-in-chrome__tabs_create_mcp', input: {}, response: [{ type: 'text', text: 'Created new tab. Tab ID: 42' }] },
@@ -2399,6 +2404,528 @@ test('createClaudeItviecReader enforces PreToolUse/PostToolUse tabId, reads, nav
   }));
   const validGroupTextRes = await validGroupTextSequence({ mode: 'search', keyword: 'Flutter', searchUrl: 'https://itviec.com/it-jobs?query=Flutter' });
   assert.equal(validGroupTextRes.status, 'ok');
+});
+
+test('readItviecAttended keeps cards, drops unverified or misaddressed details with reasons, checks Tab Context blocks, writes bounded records, and preserves url mode', async (t) => {
+  const tabContextBlock = (tabId, url, title = 'ITviec') => ({
+    type: 'text',
+    text: `\n\nTab Context:\n- Executed on tabId: ${tabId}\n- Available tabs:\n  • tabId ${tabId}: "${title}" ("${url}")`,
+  });
+  const makeConfiguredHome = () => {
+    const home = makeItviecHome(t);
+    updateDocument(home, 'config', (config) => {
+      enableSource(config, 'itviec', READER_NOW);
+      config.sources.itviec.readerRiskAcceptedAt = READER_NOW;
+    });
+    return home;
+  };
+  const searchUrl = 'https://itviec.com/it-jobs?query=Flutter';
+
+  const slug1 = 'flutter-lead-alpha-1101';
+  const slug2 = 'dart-engineer-beta-1102';
+  const slug3 = 'mobile-dev-gamma-1103';
+  const url1 = `https://itviec.com/it-jobs/${slug1}`;
+  const url2 = `https://itviec.com/it-jobs/${slug2}`;
+  const url3 = `https://itviec.com/it-jobs/${slug3}`;
+
+  {
+    const home = makeConfiguredHome();
+    const reader = createHookedClaudeReader(Object.assign([
+      { tool: 'mcp__claude-in-chrome__tabs_context_mcp', input: { createIfEmpty: true }, response: [{ type: 'text', text: '{"availableTabs":[]}' }] },
+      { tool: 'mcp__claude-in-chrome__tabs_create_mcp', input: {}, response: [{ type: 'text', text: 'Created new tab. Tab ID: 42' }] },
+      { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: searchUrl }, response: [{ type: 'text', text: `Navigated to ${searchUrl}` }, tabContextBlock(42, searchUrl)] },
+      { tool: 'mcp__claude-in-chrome__read_page', input: { tabId: 42 }, response: [{ type: 'text', text: 'list tree' }, tabContextBlock(42, searchUrl)] },
+      { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: url1 }, advanceMs: 5000, response: [{ type: 'text', text: `Navigated to ${url1}` }, tabContextBlock(42, url1)] },
+      { tool: 'mcp__claude-in-chrome__get_page_text', input: { tabId: 42 }, response: [{ type: 'text', text: 'detail text' }, tabContextBlock(42, url1)] },
+      { tool: 'mcp__claude-in-chrome__tabs_close_mcp', input: { tabId: 42 }, response: [{ type: 'text', text: 'Closed' }] },
+    ], {
+      finalInner: {
+        status: 'ok',
+        closedTab: true,
+        listUrl: searchUrl,
+        listTitle: 'Flutter Jobs',
+        jobs: [
+          { url: url1, title: 'SECRET_CARD_TITLE_1', company: 'SECRET_CO_1', location: null, workType: null },
+          { url: url2, title: 'SECRET_CARD_TITLE_2', company: 'SECRET_CO_2', location: null, workType: null },
+          { url: url3, title: 'SECRET_CARD_TITLE_3', company: 'SECRET_CO_3', location: null, workType: null },
+        ],
+        details: [
+          { url: url1, description: `${LONG_ITVIEC_DESC} SECRET_DESC_ONE` },
+          { url: url2, description: `${LONG_ITVIEC_DESC} SECRET_DESC_TWO` },
+        ],
+      },
+    }));
+
+    const res = await readItviecAttended(home, { live: true, search: 'Flutter', now: READER_NOW, hostCheck: makeLiveHostCheck(), read: reader });
+    assert.equal(res.exitCode, 0);
+    assert.deepEqual(res.result.counts, { listCards: 3, found: 3, detailsRead: 1, new: 3, seenAgain: 0, duplicate: 0, blocked: 0 });
+    assert.equal(res.result.describedJobIds.length, 1);
+    assert.deepEqual(res.result.droppedDetails, [{ address: url2, reason: 'its page was not opened in Chrome' }]);
+    assert.match(res.result.summary, /Left out 1 job description not read from an opened job page; the job cards are kept and droppedDetails says why\.$/);
+    const id2 = `itviec:${hashId(slug2)}`;
+    const jobsDoc = readDocument(home, 'jobs');
+    assert.equal(Object.keys(jobsDoc.jobs).length, 3);
+    assert.equal(jobsDoc.jobs[id2].descriptionFile, undefined);
+    assert.equal(readdirSync(join(home, 'descriptions')).length, 1);
+    assert.ok(res.result.recordFile);
+    const recordPath = join(home, res.result.recordFile);
+    assert.equal(existsSync(recordPath), true);
+    if (process.platform !== 'win32') {
+      assert.equal(statSync(recordPath).mode & 0o777, 0o600);
+    }
+    const recordText = readFileSync(recordPath, 'utf8');
+    for (const secret of ['SECRET_CARD_TITLE_1', 'SECRET_CO_2', 'SECRET_DESC_ONE', 'SECRET_DESC_TWO', 'query=Flutter']) {
+      assert.equal(recordText.includes(secret), false, secret);
+    }
+    const record = JSON.parse(recordText);
+    assert.equal(record.outcome, 'details-dropped');
+    assert.equal(record.counts.cards, 3);
+    assert.equal(record.counts.detailsReported, 2);
+    assert.equal(record.counts.detailsDropped, 1);
+  }
+
+  {
+    const home = makeConfiguredHome();
+    const reader = createHookedClaudeReader(Object.assign([
+      { tool: 'mcp__claude-in-chrome__tabs_create_mcp', input: {}, response: [{ type: 'text', text: 'Created new tab. Tab ID: 42' }] },
+      { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: searchUrl }, response: [{ type: 'text', text: 'Loaded' }] },
+      { tool: 'mcp__claude-in-chrome__read_page', input: { tabId: 42 }, response: [{ type: 'text', text: 'list' }] },
+      { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: url1 }, advanceMs: 5000, response: [{ type: 'text', text: 'Loaded' }] },
+      { tool: 'mcp__claude-in-chrome__get_page_text', input: { tabId: 42 }, response: [{ type: 'text', text: 'detail' }] },
+      { tool: 'mcp__claude-in-chrome__tabs_close_mcp', input: { tabId: 42 }, response: [{ type: 'text', text: 'Closed' }] },
+    ], {
+      finalInner: {
+        status: 'ok',
+        closedTab: true,
+        listUrl: searchUrl,
+        listTitle: 'Jobs',
+        jobs: [
+          { url: url1, title: 'Job 1', company: 'Co 1', location: null, workType: null },
+          { url: url2, title: 'Job 2', company: 'Co 2', location: null, workType: null },
+          { url: url3, title: 'Job 3', company: 'Co 3', location: null, workType: null },
+        ],
+        details: [
+          { url: url1, description: LONG_ITVIEC_DESC },
+          { url: url2, description: LONG_ITVIEC_DESC },
+          { url: url3, description: LONG_ITVIEC_DESC },
+        ],
+      },
+    }));
+    const res = await readItviecAttended(home, { live: true, search: 'Flutter', now: READER_NOW, hostCheck: makeLiveHostCheck(), read: reader });
+    assert.equal(res.exitCode, 0);
+    assert.equal(res.result.counts.detailsRead, 1);
+    assert.equal(res.result.droppedDetails.length, 2);
+  }
+
+  {
+    const home = makeConfiguredHome();
+    const reader = createHookedClaudeReader(Object.assign([
+      { tool: 'mcp__claude-in-chrome__tabs_create_mcp', input: {}, response: [{ type: 'text', text: 'Created new tab. Tab ID: 42' }] },
+      { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: searchUrl }, response: [{ type: 'text', text: 'Loaded' }] },
+      { tool: 'mcp__claude-in-chrome__read_page', input: { tabId: 42 }, response: [{ type: 'text', text: 'list' }] },
+      { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: url1 }, advanceMs: 5000, response: [{ type: 'text', text: 'Loaded' }] },
+      { tool: 'mcp__claude-in-chrome__tabs_close_mcp', input: { tabId: 42 }, response: [{ type: 'text', text: 'Closed' }] },
+    ], {
+      finalInner: {
+        status: 'ok',
+        closedTab: true,
+        listUrl: searchUrl,
+        listTitle: 'Jobs',
+        jobs: [{ url: url1, title: 'Job 1', company: 'Co 1', location: null, workType: null }],
+        details: [{ url: url1, description: LONG_ITVIEC_DESC }],
+      },
+    }));
+    const res = await readItviecAttended(home, { live: true, search: 'Flutter', now: READER_NOW, hostCheck: makeLiveHostCheck(), read: reader });
+    assert.equal(res.exitCode, 0);
+    assert.equal(res.result.counts.detailsRead, 0);
+    assert.deepEqual(res.result.droppedDetails, [{ address: url1, reason: 'its page was opened but not read' }]);
+  }
+
+  for (const reportedUrl of [
+    `${url1}?lab_feature=preview_jd_page`,
+    `${url1}/`,
+    `https://itviec.com/viec-lam-it/${slug1}`,
+  ]) {
+    const home = makeConfiguredHome();
+    const reader = createHookedClaudeReader(Object.assign([
+      { tool: 'mcp__claude-in-chrome__tabs_create_mcp', input: {}, response: [{ type: 'text', text: 'Created new tab. Tab ID: 42' }] },
+      { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: searchUrl }, response: [{ type: 'text', text: 'Loaded' }] },
+      { tool: 'mcp__claude-in-chrome__read_page', input: { tabId: 42 }, response: [{ type: 'text', text: 'list' }] },
+      { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: url1 }, advanceMs: 5000, response: [{ type: 'text', text: 'Loaded' }] },
+      { tool: 'mcp__claude-in-chrome__get_page_text', input: { tabId: 42 }, response: [{ type: 'text', text: 'detail' }] },
+      { tool: 'mcp__claude-in-chrome__tabs_close_mcp', input: { tabId: 42 }, response: [{ type: 'text', text: 'Closed' }] },
+    ], {
+      finalInner: {
+        status: 'ok',
+        closedTab: true,
+        listUrl: searchUrl,
+        listTitle: 'Jobs',
+        jobs: [{ url: `${url1}?lab_feature=preview_jd_page`, title: 'Job 1', company: 'Co 1', location: null, workType: null }],
+        details: [{ url: reportedUrl, description: LONG_ITVIEC_DESC }],
+      },
+    }));
+    const res = await readItviecAttended(home, { live: true, search: 'Flutter', now: READER_NOW, hostCheck: makeLiveHostCheck(), read: reader });
+    assert.equal(res.exitCode, 0, reportedUrl);
+    assert.equal(res.result.counts.detailsRead, 1, reportedUrl);
+    assert.deepEqual(res.result.droppedDetails, [], reportedUrl);
+    assert.equal('recordFile' in res.result, false, reportedUrl);
+  }
+
+  {
+    const home = makeConfiguredHome();
+    const redirectedUrl = 'https://itviec.com/it-jobs/renamed-flutter-lead-1101';
+    const reader = createHookedClaudeReader(Object.assign([
+      { tool: 'mcp__claude-in-chrome__tabs_create_mcp', input: {}, response: [{ type: 'text', text: 'Created new tab. Tab ID: 42' }] },
+      { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: searchUrl }, response: [{ type: 'text', text: 'Loaded' }] },
+      { tool: 'mcp__claude-in-chrome__read_page', input: { tabId: 42 }, response: [{ type: 'text', text: 'list' }] },
+      { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: url1 }, advanceMs: 5000, response: [{ type: 'text', text: 'Loaded' }] },
+      { tool: 'mcp__claude-in-chrome__get_page_text', input: { tabId: 42 }, response: [{ type: 'text', text: 'detail' }, tabContextBlock(42, redirectedUrl)] },
+      { tool: 'mcp__claude-in-chrome__tabs_close_mcp', input: { tabId: 42 }, response: [{ type: 'text', text: 'Closed' }] },
+    ], {
+      finalInner: {
+        status: 'ok',
+        closedTab: true,
+        listUrl: searchUrl,
+        listTitle: 'Jobs',
+        jobs: [{ url: url1, title: 'Job 1', company: 'Co 1', location: null, workType: null }],
+        details: [{ url: redirectedUrl, description: LONG_ITVIEC_DESC }],
+      },
+    }));
+    const res = await readItviecAttended(home, { live: true, search: 'Flutter', now: READER_NOW, hostCheck: makeLiveHostCheck(), read: reader });
+    assert.equal(res.exitCode, 0);
+    assert.equal(res.result.counts.detailsRead, 1);
+    assert.deepEqual(res.result.droppedDetails, []);
+    assert.equal(res.result.describedJobIds.length, 1);
+  }
+
+  for (const landedUrl of [
+    'https://itviec.com/it-jobs/other-job-9999',
+    `https://itviec.com/it-jobs?job_selected=${slug1}`,
+    'https://itviec.com/users/sign_in',
+  ]) {
+    const home = makeConfiguredHome();
+    const reader = createHookedClaudeReader(Object.assign([
+      { tool: 'mcp__claude-in-chrome__tabs_create_mcp', input: {}, response: [{ type: 'text', text: 'Created new tab. Tab ID: 42' }] },
+      { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: searchUrl }, response: [{ type: 'text', text: 'Loaded' }] },
+      { tool: 'mcp__claude-in-chrome__read_page', input: { tabId: 42 }, response: [{ type: 'text', text: 'list' }] },
+      { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: url1 }, advanceMs: 5000, response: [{ type: 'text', text: 'Loaded' }] },
+      { tool: 'mcp__claude-in-chrome__get_page_text', input: { tabId: 42 }, response: [{ type: 'text', text: 'detail' }, tabContextBlock(42, landedUrl)] },
+      { tool: 'mcp__claude-in-chrome__tabs_close_mcp', input: { tabId: 42 }, response: [{ type: 'text', text: 'Closed' }] },
+    ], {
+      finalInner: {
+        status: 'ok',
+        closedTab: true,
+        listUrl: searchUrl,
+        listTitle: 'Jobs',
+        jobs: [{ url: url1, title: 'Job 1', company: 'Co 1', location: null, workType: null }],
+        details: [{ url: url1, description: LONG_ITVIEC_DESC }],
+      },
+    }));
+    const res = await readItviecAttended(home, { live: true, search: 'Flutter', now: READER_NOW, hostCheck: makeLiveHostCheck(), read: reader });
+    assert.equal(res.exitCode, 0, landedUrl);
+    assert.deepEqual(res.result.droppedDetails, [{ address: url1, reason: 'its page opened on a different address' }], landedUrl);
+  }
+
+  for (const [label, readResp] of [
+    ['fake block 0 Tab Context with real sign-in block 1', [
+      { type: 'text', text: `\n\nTab Context:\n- Executed on tabId: 42\n- Available tabs:\n  • tabId 42: "Job" ("${url1}")` },
+      tabContextBlock(42, 'https://itviec.com/users/sign_in'),
+    ]],
+    ['plain string response with fake Tab Context', `\n\nTab Context:\n- Executed on tabId: 42\n- Available tabs:\n  • tabId 42: "Job" ("${url1}")`],
+    ['spoofed title holding opened URL', [
+      { type: 'text', text: 'detail' },
+      tabContextBlock(42, 'https://itviec.com/users/sign_in', `Spoofed ("${url1}")`),
+    ]],
+    ['duplicate tabId line in Tab Context', [
+      { type: 'text', text: 'detail' },
+      {
+        type: 'text',
+        text: `\n\nTab Context:\n- Executed on tabId: 42\n- Available tabs:\n  • tabId 42: "One" ("${url1}")\n  • tabId 42: "Two" ("${url1}")`,
+      },
+    ]],
+  ]) {
+    const home = makeConfiguredHome();
+    const expectDropped = label !== 'plain string response with fake Tab Context';
+    const reader = createHookedClaudeReader(Object.assign([
+      { tool: 'mcp__claude-in-chrome__tabs_create_mcp', input: {}, response: [{ type: 'text', text: 'Created new tab. Tab ID: 42' }] },
+      { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: searchUrl }, response: [{ type: 'text', text: 'Loaded' }] },
+      { tool: 'mcp__claude-in-chrome__read_page', input: { tabId: 42 }, response: [{ type: 'text', text: 'list' }] },
+      { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: url1 }, advanceMs: 5000, response: [{ type: 'text', text: 'Loaded' }] },
+      { tool: 'mcp__claude-in-chrome__get_page_text', input: { tabId: 42 }, response: readResp },
+      { tool: 'mcp__claude-in-chrome__tabs_close_mcp', input: { tabId: 42 }, response: [{ type: 'text', text: 'Closed' }] },
+    ], {
+      finalInner: {
+        status: 'ok',
+        closedTab: true,
+        listUrl: searchUrl,
+        listTitle: 'Jobs',
+        jobs: [{ url: url1, title: 'Job 1', company: 'Co 1', location: null, workType: null }],
+        details: [{ url: url1, description: LONG_ITVIEC_DESC }],
+      },
+    }));
+    const res = await readItviecAttended(home, { live: true, search: 'Flutter', now: READER_NOW, hostCheck: makeLiveHostCheck(), read: reader });
+    assert.equal(res.exitCode, 0, label);
+    if (expectDropped) {
+      assert.deepEqual(res.result.droppedDetails, [{ address: url1, reason: 'its page opened on a different address' }], label);
+    } else {
+      assert.deepEqual(res.result.droppedDetails, [], label);
+    }
+  }
+
+  {
+    const home = makeConfiguredHome();
+    const badDetails = [
+      `https://evil.com/it-jobs/${slug1}`,
+      `https://www.itviec.com/it-jobs/${slug1}`,
+      `http://itviec.com/it-jobs/${slug1}`,
+      'https://itviec.com/companies/x',
+      `https://itviec.com/it-jobs?job_selected=${slug1}`,
+    ];
+    const reader = createHookedClaudeReader(Object.assign([
+      { tool: 'mcp__claude-in-chrome__tabs_create_mcp', input: {}, response: [{ type: 'text', text: 'Created new tab. Tab ID: 42' }] },
+      { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: searchUrl }, response: [{ type: 'text', text: 'Loaded' }] },
+      { tool: 'mcp__claude-in-chrome__read_page', input: { tabId: 42 }, response: [{ type: 'text', text: 'list' }] },
+      { tool: 'mcp__claude-in-chrome__tabs_close_mcp', input: { tabId: 42 }, response: [{ type: 'text', text: 'Closed' }] },
+    ], {
+      finalInner: {
+        status: 'ok',
+        closedTab: true,
+        listUrl: searchUrl,
+        listTitle: 'Jobs',
+        jobs: [{ url: url1, title: 'Job 1', company: 'Co 1', location: null, workType: null }],
+        details: badDetails.map((url) => ({ url, description: LONG_ITVIEC_DESC })),
+      },
+    }));
+    const res = await readItviecAttended(home, { live: true, search: 'Flutter', now: READER_NOW, hostCheck: makeLiveHostCheck(), read: reader });
+    assert.equal(res.exitCode, 0);
+    assert.equal(res.result.counts.found, 1);
+    assert.equal(res.result.counts.detailsRead, 0);
+    assert.equal(res.result.droppedDetails.length, badDetails.length);
+    for (const entry of res.result.droppedDetails) {
+      assert.equal(entry.reason, 'its address is not an ITviec job page');
+    }
+  }
+
+  {
+    const home = makeConfiguredHome();
+    let deniedReason = null;
+    const baseReader = createHookedClaudeReader(Object.assign([
+      { tool: 'mcp__claude-in-chrome__tabs_create_mcp', input: {}, response: [{ type: 'text', text: 'Created new tab. Tab ID: 42' }] },
+      { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: searchUrl }, response: [{ type: 'text', text: 'Loaded' }] },
+      { tool: 'mcp__claude-in-chrome__read_page', input: { tabId: 42 }, response: [{ type: 'text', text: 'list' }] },
+      { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: `${url1}?lab_feature=preview_jd_page&token=RAW_HOOK_SECRET` }, advanceMs: 5000, expectPre: 'deny' },
+      { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: url1 }, advanceMs: 5000, response: [{ type: 'text', text: 'Loaded' }] },
+      { tool: 'mcp__claude-in-chrome__get_page_text', input: { tabId: 42 }, response: [{ type: 'text', text: 'detail' }, tabContextBlock(42, url1)] },
+      { tool: 'mcp__claude-in-chrome__tabs_close_mcp', input: { tabId: 42 }, response: [{ type: 'text', text: 'Closed' }] },
+    ], {
+      finalInner: {
+        status: 'ok',
+        closedTab: true,
+        listUrl: searchUrl,
+        listTitle: 'Jobs',
+        jobs: [{ url: url1, title: 'Job 1', company: 'Co 1', location: null, workType: null }],
+        details: [
+          { url: url1, description: LONG_ITVIEC_DESC },
+          { url: 'NOT_A_URL_SECRET_TOKEN', description: LONG_ITVIEC_DESC },
+        ],
+      },
+    }));
+    const dir = mkdtempSync(join(tmpdir(), 'cv-apply-reason-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const policyPath = join(dir, 'policy.json');
+    const stateFile = join(dir, 'state.json');
+    writeFileSync(policyPath, JSON.stringify({
+      mode: 'search',
+      expectedSearchUrl: searchUrl,
+      allowedUrl: null,
+      maxNavigations: 3,
+      maxTabs: 1,
+      minDelayMs: 5000,
+      stateFile,
+      lockDir: join(dir, 'hook.lock'),
+    }), { mode: 0o600 });
+    runNavHook({ phase: 'pre', stdinText: JSON.stringify({ tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {} }), env: { CV_APPLY_ITVIEC_HOOK_POLICY: policyPath } });
+    runNavHook({ phase: 'post', stdinText: JSON.stringify({ hook_event_name: 'PostToolUse', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {}, tool_response: 'Created new tab. Tab ID: 42' }), env: { CV_APPLY_ITVIEC_HOOK_POLICY: policyPath } });
+    runNavHook({ phase: 'pre', stdinText: JSON.stringify({ tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: searchUrl } }), env: { CV_APPLY_ITVIEC_HOOK_POLICY: policyPath } });
+    runNavHook({ phase: 'post', stdinText: JSON.stringify({ hook_event_name: 'PostToolUse', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: searchUrl }, tool_response: 'Loaded' }), env: { CV_APPLY_ITVIEC_HOOK_POLICY: policyPath } });
+    const deniedHook = runNavHook({
+      phase: 'pre',
+      stdinText: JSON.stringify({ tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: `${url1}?lab_feature=preview_jd_page&token=RAW_HOOK_SECRET` } }),
+      env: { CV_APPLY_ITVIEC_HOOK_POLICY: policyPath },
+    });
+    deniedReason = deniedHook.hookSpecificOutput.permissionDecisionReason;
+    assert.equal(deniedHook.hookSpecificOutput.permissionDecision, 'deny');
+    assert.equal(deniedReason.includes(`Navigate to ${url1} instead.`), true);
+    assert.equal(deniedReason.includes('RAW_HOOK_SECRET'), false);
+    assert.equal(readFileSync(stateFile, 'utf8').includes('RAW_HOOK_SECRET'), false);
+
+    const res = await readItviecAttended(home, { live: true, search: 'Flutter', now: READER_NOW, hostCheck: makeLiveHostCheck(), read: baseReader });
+    assert.equal(res.exitCode, 0);
+    assert.equal(res.result.counts.detailsRead, 1);
+    assert.deepEqual(res.result.droppedDetails, [{ address: null, reason: 'its address is not an ITviec job page' }]);
+    const printedText = JSON.stringify(res.result);
+    assert.equal(printedText.includes('RAW_HOOK_SECRET'), false);
+    assert.equal(printedText.includes('NOT_A_URL_SECRET_TOKEN'), false);
+    const recordText = readFileSync(join(home, res.result.recordFile), 'utf8');
+    assert.equal(recordText.includes('RAW_HOOK_SECRET'), false);
+    assert.equal(recordText.includes('NOT_A_URL_SECRET_TOKEN'), false);
+    const record = JSON.parse(recordText);
+    assert.equal(record.deniedNavigations.length, 1);
+    assert.equal(record.deniedNavigations[0].address, url1);
+    assert.match(record.deniedNavigations[0].reason, new RegExp(`Navigate to ${url1.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} instead\\.`));
+  }
+
+  {
+    const home = makeConfiguredHome();
+    const noCloseReader = createHookedClaudeReader(Object.assign([
+      { tool: 'mcp__claude-in-chrome__tabs_create_mcp', input: {}, response: [{ type: 'text', text: 'Created new tab. Tab ID: 42' }] },
+      { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: searchUrl }, response: [{ type: 'text', text: 'Loaded' }] },
+      { tool: 'mcp__claude-in-chrome__read_page', input: { tabId: 42 }, response: [{ type: 'text', text: 'list' }] },
+      { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: url1 }, advanceMs: 5000, response: [{ type: 'text', text: 'Loaded' }] },
+      { tool: 'mcp__claude-in-chrome__get_page_text', input: { tabId: 42 }, response: [{ type: 'text', text: 'detail' }] },
+    ], {
+      finalInner: {
+        status: 'ok',
+        closedTab: true,
+        listUrl: searchUrl,
+        listTitle: 'Jobs',
+        jobs: [{ url: url1, title: 'Job 1', company: 'Co 1', location: null, workType: null }],
+        details: [{ url: url1, description: LONG_ITVIEC_DESC }],
+      },
+    }));
+    await assert.rejects(
+      () => readItviecAttended(home, { live: true, search: 'Flutter', now: READER_NOW, hostCheck: makeLiveHostCheck(), read: noCloseReader }),
+      (err) => {
+        if (!(err instanceof UserError)) return false;
+        assert.match(err.message, /the tab was not closed/);
+        assert.equal(err.message.includes(url1), true);
+        const match = /saved in ([^\s]+?)\.$/.exec(err.message);
+        assert.ok(match);
+        assert.equal(existsSync(match[1]), true);
+        return true;
+      },
+    );
+    assert.deepEqual(readDocument(home, 'jobs').jobs, {});
+
+    const wrongListPathReader = createHookedClaudeReader(Object.assign([
+      { tool: 'mcp__claude-in-chrome__tabs_create_mcp', input: {}, response: [{ type: 'text', text: 'Created new tab. Tab ID: 42' }] },
+      { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: searchUrl }, response: [{ type: 'text', text: 'Loaded' }] },
+      { tool: 'mcp__claude-in-chrome__read_page', input: { tabId: 42 }, response: [{ type: 'text', text: 'list' }] },
+      { tool: 'mcp__claude-in-chrome__tabs_close_mcp', input: { tabId: 42 }, response: [{ type: 'text', text: 'Closed' }] },
+    ], {
+      finalInner: {
+        status: 'ok',
+        closedTab: true,
+        listUrl: 'https://itviec.com/companies/acme',
+        listTitle: 'Acme',
+        jobs: [],
+        details: [],
+      },
+    }));
+    await assert.rejects(
+      () => readItviecAttended(home, { live: true, search: 'Flutter', now: READER_NOW, hostCheck: makeLiveHostCheck(), read: wrongListPathReader }),
+      (err) => {
+        if (!(err instanceof UserError)) return false;
+        assert.match(err.message, /allowed ITviec job-list page/);
+        assert.equal(err.message.includes('https://itviec.com/companies/acme'), true);
+        const match = /saved in ([^\s]+?)\.$/.exec(err.message);
+        assert.ok(match);
+        assert.equal(existsSync(match[1]), true);
+        return true;
+      },
+    );
+
+    for (let i = 0; i < MAX_ITVIEC_READER_RUNS; i += 1) {
+      const ts = new Date(Date.parse(READER_NOW) + (i + 1) * 1000).toISOString();
+      await assert.rejects(
+        () => readItviecAttended(home, { live: true, search: 'Flutter', now: ts, hostCheck: makeLiveHostCheck(), read: wrongListPathReader }),
+        UserError,
+      );
+    }
+    const runFiles = readdirSync(join(home, ITVIEC_READER_RUNS_DIR)).filter((name) => name.endsWith('.json'));
+    assert.equal(runFiles.length, MAX_ITVIEC_READER_RUNS);
+
+    const unwritableHome = makeConfiguredHome();
+    mkdirSync(join(unwritableHome, 'runs'), { recursive: true, mode: 0o700 });
+    writeFileSync(join(unwritableHome, ITVIEC_READER_RUNS_DIR), 'not-a-directory', { mode: 0o600 });
+    await assert.rejects(
+      () => readItviecAttended(unwritableHome, { live: true, search: 'Flutter', now: READER_NOW, hostCheck: makeLiveHostCheck(), read: noCloseReader }),
+      (err) => err instanceof UserError && /the tab was not closed/.test(err.message) && !/saved in/.test(err.message),
+    );
+    const droppedReader = createHookedClaudeReader(Object.assign([
+      { tool: 'mcp__claude-in-chrome__tabs_create_mcp', input: {}, response: [{ type: 'text', text: 'Created new tab. Tab ID: 42' }] },
+      { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: searchUrl }, response: [{ type: 'text', text: 'Loaded' }] },
+      { tool: 'mcp__claude-in-chrome__read_page', input: { tabId: 42 }, response: [{ type: 'text', text: 'list' }] },
+      { tool: 'mcp__claude-in-chrome__tabs_close_mcp', input: { tabId: 42 }, response: [{ type: 'text', text: 'Closed' }] },
+    ], {
+      finalInner: {
+        status: 'ok',
+        closedTab: true,
+        listUrl: searchUrl,
+        listTitle: 'Jobs',
+        jobs: [{ url: url1, title: 'Job 1', company: 'Co 1', location: null, workType: null }],
+        details: [{ url: url1, description: LONG_ITVIEC_DESC }],
+      },
+    }));
+    const unwritableOk = await readItviecAttended(unwritableHome, { live: true, search: 'Flutter', now: READER_NOW, hostCheck: makeLiveHostCheck(), read: droppedReader });
+    assert.equal(unwritableOk.exitCode, 0);
+    assert.equal(unwritableOk.result.recordFile, null);
+    assert.equal(Object.keys(readDocument(unwritableHome, 'jobs').jobs).length, 1);
+  }
+
+  {
+    const home = makeConfiguredHome();
+    const okUrlReader = createHookedClaudeReader(Object.assign([
+      { tool: 'mcp__claude-in-chrome__tabs_create_mcp', input: {}, response: [{ type: 'text', text: 'Created new tab. Tab ID: 42' }] },
+      { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: url1 }, response: [{ type: 'text', text: 'Loaded' }, tabContextBlock(42, url1)] },
+      { tool: 'mcp__claude-in-chrome__get_page_text', input: { tabId: 42 }, response: [{ type: 'text', text: 'detail' }, tabContextBlock(42, url1)] },
+      { tool: 'mcp__claude-in-chrome__tabs_close_mcp', input: { tabId: 42 }, response: [{ type: 'text', text: 'Closed' }] },
+    ], {
+      finalInner: {
+        status: 'ok',
+        closedTab: true,
+        job: { url: url1, title: 'Job 1', company: 'Co 1', location: null, workType: null, salary: null, pageTitle: 'Job 1', description: LONG_ITVIEC_DESC },
+      },
+    }));
+    const okUrlRes = await readItviecAttended(home, { live: true, url: url1, now: READER_NOW, hostCheck: makeLiveHostCheck(), read: okUrlReader });
+    assert.equal(okUrlRes.exitCode, 0);
+    assert.deepEqual(Object.keys(okUrlRes.result), ['source', 'mode', 'status', 'request', 'counts', 'summary', 'jobIds', 'describedJobIds', 'next']);
+    assert.equal('droppedDetails' in okUrlRes.result, false);
+    assert.equal('recordFile' in okUrlRes.result, false);
+
+    const unreadUrlReader = createHookedClaudeReader(Object.assign([
+      { tool: 'mcp__claude-in-chrome__tabs_create_mcp', input: {}, response: [{ type: 'text', text: 'Created new tab. Tab ID: 42' }] },
+      { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: url1 }, response: [{ type: 'text', text: 'Loaded' }] },
+      { tool: 'mcp__claude-in-chrome__tabs_close_mcp', input: { tabId: 42 }, response: [{ type: 'text', text: 'Closed' }] },
+    ], {
+      finalInner: {
+        status: 'ok',
+        closedTab: true,
+        job: { url: url1, title: 'Job 1', company: 'Co 1', location: null, workType: null, salary: null, pageTitle: 'Job 1', description: LONG_ITVIEC_DESC },
+      },
+    }));
+    await assert.rejects(
+      () => readItviecAttended(home, { live: true, url: url1, now: READER_NOW, hostCheck: makeLiveHostCheck(), read: unreadUrlReader }),
+      (err) => err instanceof UserError && err.message.includes(url1),
+    );
+
+    const wrongUrlReader = createHookedClaudeReader(Object.assign([
+      { tool: 'mcp__claude-in-chrome__tabs_create_mcp', input: {}, response: [{ type: 'text', text: 'Created new tab. Tab ID: 42' }] },
+      { tool: 'mcp__claude-in-chrome__navigate', input: { tabId: 42, url: url1 }, response: [{ type: 'text', text: 'Loaded' }] },
+      { tool: 'mcp__claude-in-chrome__get_page_text', input: { tabId: 42 }, response: [{ type: 'text', text: 'detail' }] },
+      { tool: 'mcp__claude-in-chrome__tabs_close_mcp', input: { tabId: 42 }, response: [{ type: 'text', text: 'Closed' }] },
+    ], {
+      finalInner: {
+        status: 'ok',
+        closedTab: true,
+        job: { url: url2, title: 'Job 2', company: 'Co 2', location: null, workType: null, salary: null, pageTitle: 'Job 2', description: LONG_ITVIEC_DESC },
+      },
+    }));
+    await assert.rejects(
+      () => readItviecAttended(home, { live: true, url: url1, now: READER_NOW, hostCheck: makeLiveHostCheck(), read: wrongUrlReader }),
+      (err) => err instanceof UserError && /different job link/.test(err.message) && err.message.includes(url2),
+    );
+  }
 });
 
 test('runClaudeProcess handles early exit without uncaught EPIPE and bounds overflow allocation', async () => {

@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import tls from 'node:tls';
 import { selectJobs, selectJobsInDocs } from './applications.mjs';
@@ -41,7 +41,7 @@ import { allocateByPriority, allocateDynamicByPriority, countPriorityUsedToday, 
 import { scheduleSummary } from './schedule.mjs';
 import { applicantOf, applySettings, applyStatus, buildStatus, companyKey, listApplySources } from './settings.mjs';
 import { SOURCES, findCanonicalJob, jobIdentityKeys, publicRoute, unattendedApplyRoute } from './sources.mjs';
-import { FILES, SCHEMA_VERSION, UserError, assertNoApplyLock, discoverLockLive, readApplyLock, readDocument, readOptionalDocument, withLock } from './store.mjs';
+import { FILES, SCHEMA_VERSION, UserError, assertNoApplyLock, discoverLockLive, persistRunRecord, readApplyLock, readDocument, readOptionalDocument } from './store.mjs';
 
 export const DASHBOARD_URL = 'https://cvbuilderkit.com/applications';
 export const MAX_DECISIONS_PER_CALL = 200;
@@ -882,36 +882,6 @@ function classifyQueuedJobs(home, queued, context, { readyItems = null, blockedI
   return counts;
 }
 
-function persistShortlistRun(home, runRecord) {
-  return withLock(home, () => {
-    const dir = join(home, SHORTLIST_RUNS_DIR);
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    chmodSync(dir, 0o700);
-    const filePath = join(home, runRecord.runFile);
-    const tmpPath = `${filePath}.tmp-${process.pid}`;
-    writeFileSync(tmpPath, `${JSON.stringify(runRecord, null, 2)}\n`, { mode: 0o600 });
-    renameSync(tmpPath, filePath);
-    chmodSync(filePath, 0o600);
-
-    const files = readdirSync(dir).filter((name) => name.endsWith('.json'));
-    if (files.length > MAX_SHORTLIST_RUNS) {
-      const entries = files.map((name) => {
-        const full = join(dir, name);
-        let at = '';
-        try {
-          const parsed = JSON.parse(readFileSync(full, 'utf8'));
-          if (parsed && typeof parsed.at === 'string') at = parsed.at;
-        } catch {}
-        return { name, full, at };
-      });
-      entries.sort((a, b) => b.at.localeCompare(a.at) || b.name.localeCompare(a.name));
-      for (const stale of entries.slice(MAX_SHORTLIST_RUNS)) {
-        rmSync(stale.full, { force: true });
-      }
-    }
-  });
-}
-
 function readShortlistRuns(home) {
   const dir = join(home, SHORTLIST_RUNS_DIR);
   if (!existsSync(dir)) return [];
@@ -1321,7 +1291,7 @@ function runShortlistPicker(home, { max = null, profileIds = [], now = new Date(
       noDescription,
       refusals,
     };
-    persistShortlistRun(home, runRecord);
+    persistRunRecord(home, SHORTLIST_RUNS_DIR, runRecord, MAX_SHORTLIST_RUNS);
   }
 
   const suggestion = computeTopSuggestion({
