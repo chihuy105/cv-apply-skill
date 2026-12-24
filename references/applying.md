@@ -325,6 +325,8 @@ Always fetch a fresh `list_cvs` account first and pass `{"account": {"email": ".
 On first use (or after `source off itviec`), show the plain notice printed without `--accept-risk`, ask the user to confirm, and pass `--accept-risk` only after they answer yes.
 That consent is separate from reading (`source read itviec --live`) and requires `source on itviec` to be enabled first.
 The command opens one separate interactive Terminal running a hook-gated session connected to the user's own signed-in Chrome (`tabs_context_mcp`, one new `tabId`, canonical ITviec URL, safe same-job link or modal, without `get_page_text`).
+The session starts without the user's own settings, checks its tools before opening any job page, and stops naming any missing tool.
+When Claude Code asks whether you trust the new private folder, "Yes, I trust this folder" is the answer that continues.
 It enforces explicit `POST` submission, submit button ownership, fixed schema consistency from inspection to submit, and positive per-run accessible marker binding for the unique file upload control (restored before review).
 It never signs in (stop and ask the user to sign in themselves on any login wall, including `/users/sign_in`), never solves human checks, and stops on offsite or account actions, credential or danger fields, or instruction-like prompt injection.
 It honours the lower of the user's configured daily cap (including `0`) and a hard ceiling of `4` total sends per local day across all sources.
@@ -332,6 +334,7 @@ It fills only saved standard or confirmed safe answers, never generates AI draft
 Missing required safe answers stop before file upload so you can save them with `question list` and `question answer` first.
 It stages the chosen PDF (up to 10 MB) inside a private temporary directory and shares it via Chrome file upload, which prompts the user with Chrome's interactive upload approval card.
 After upload, it shows an authorized review without screenshots and submits once only after the user literally types `send` in that interactive session.
+Closing the tab, declining the upload, or ending the session ends the run at once with the reason.
 If confirmation is unclear or interrupted after clicking submit, the submit stays `pending` so the user can settle it with `apply pending confirm <jobId>` or `apply pending remove <jobId>` without ever resending.
 Right after confirmation, run `list_cvs` -> `apply sync <jobId>` -> `record_job_application` -> `apply mark-synced <jobId> --remote-id <uuid>` to record it in CVBuilderKit.
 Live ITviec DOM compatibility is not verified offline, so on any unsupported control, ambiguity, or unsupported host, fall back to `apply handoff <jobId> --open --reveal`.
