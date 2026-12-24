@@ -3506,3 +3506,73 @@ test('early end: tab closed early, Stop before review, Stop at review_ready, Sto
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('starred labels like "Họ và tên *" and "Full Name *" match saved applicant details without missing questions', () => {
+  for (const starredLabel of ['Họ và tên *', 'Họ và tên*', 'Full Name *', 'Full Name*']) {
+    const { dir, home, job } = createItviecHome();
+    try {
+      const ctx = buildPolicyFixture({ home, job, runId: `run-starred-${starredLabel.length}` });
+      try {
+        let s = 0;
+        const nt = () => Date.parse(NOW) + ++s * 1000;
+        const rh = (ph, pay) => runItviecApplyHook({ phase: ph, stdinText: JSON.stringify(pay), env: { CV_APPLY_ITVIEC_APPLY_POLICY: ctx.policyPath }, nowMs: nt });
+        rh('pre', { session_id: 's-star', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true } });
+        rh('post', { session_id: 's-star', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true }, tool_response: {} });
+        rh('pre', { session_id: 's-star', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {} });
+        rh('post', { session_id: 's-star', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {}, tool_response: { tabId: 42 } });
+        rh('pre', { session_id: 's-star', tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: JOB_URL } });
+        rh('post', { session_id: 's-star', tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: JOB_URL }, tool_response: {} });
+        const ij = rh('pre', { session_id: 's-star', tool_use_id: '4', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.INSPECT_JOB } });
+        rh('post', { session_id: 's-star', tool_use_id: '4', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: ij.hookSpecificOutput.updatedInput, tool_response: scriptResponse({ url: JOB_URL, mode: 'inline-form' }) });
+
+        const fi = rh('pre', { session_id: 's-star', tool_use_id: '5', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.INSPECT_FORM } });
+        const fiPost = rh('post', {
+          session_id: 's-star',
+          tool_use_id: '5',
+          tool_name: 'mcp__claude-in-chrome__javascript_tool',
+          tool_input: fi.hookSpecificOutput.updatedInput,
+          tool_response: scriptResponse(makeInspectFormPayload({
+            url: JOB_URL,
+            controls: [
+              { tag: 'input', key: 'candidate_field', name: 'candidate_field', id: 'candidate_field', type: 'text', label: starredLabel, required: true, populated: false, value: '' },
+              { tag: 'input', key: 'email', name: 'email', id: 'email', type: 'email', label: 'Email *', required: true, populated: false, value: '' },
+              { tag: 'input', key: 'phone', name: 'phone', id: 'phone', type: 'tel', label: 'Số điện thoại *', required: true, populated: false, value: '' },
+              { tag: 'input', key: 'cv_file', name: 'cv_file', id: 'cv_file', type: 'file', label: 'Upload CV *', required: true, populated: false, value: '', files: [], fileSizes: [] },
+            ],
+          })),
+        });
+        assert.equal(fiPost.systemMessage, undefined);
+        const st = JSON.parse(readFileSync(ctx.stateFile, 'utf8'));
+        assert.equal(st.phase, 'form_inspected');
+        assert.equal(st.missingQuestions, null);
+
+        const plan = prepareApply(home, job.id, {
+          runId: ctx.lock.runId,
+          now: NOW,
+          timeZone: TIME_ZONE,
+          itviecContext: createItviecAttendedContext({
+            jobId: job.id,
+            runId: ctx.lock.runId,
+            lockId: ctx.lock.lockId,
+            routeId: job.id,
+            sourceId: job.sourceId,
+            url: JOB_URL,
+          }),
+        });
+        assert.equal(plan.ready, true);
+        assert.equal(plan.missing.length, 0);
+        const nameField = plan.fields.find((f) => f.fieldKey === 'candidate_field');
+        assert.equal(nameField?.label, starredLabel);
+        assert.equal(nameField?.origin, 'applicant');
+        assert.equal(nameField?.value, 'Jane Doe');
+      } finally {
+        try {
+          releaseApplyLock(home, job.id, NOW, { runId: ctx.lock.runId, lockId: ctx.lock.lockId });
+        } catch {}
+        rmSync(ctx.dir, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});

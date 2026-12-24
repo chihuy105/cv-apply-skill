@@ -1439,7 +1439,7 @@ function validateFormSafety(payload, canonicalUrl, { allowedUrls = null, expecte
 
 function inferStandardRole(control) {
   if (control.type === 'file') return 'resume';
-  const label = cleanTextLine(control.label, 300);
+  const label = cleanTextLine(control.label, 300).replace(/\s*\*$/, '').trim();
   const name = cleanTextLine(control.name, 300);
   const autocomplete = cleanTextLine(control.autocomplete, 60).toLowerCase();
   if (autocomplete === 'email' || control.type === 'email') return 'email';
