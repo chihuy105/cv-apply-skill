@@ -453,13 +453,13 @@ test('discovery, description confirmation/forget/prune, summary.newJobs, and rev
     'https://boards-api.greenhouse.io/robots.txt': { body: 'User-agent: *\nAllow: /\n' },
     'https://boards-api.greenhouse.io/v1/boards/remoteinc/jobs': { body: ghBoardJson },
     'https://boards-api.greenhouse.io/v1/boards/remoteinc/jobs/201': {
-      body: JSON.stringify({ id: 201, content: '<h3>Requirements</h3><ul><li>Go and PostgreSQL</li><li>Kubernetes</li></ul>' }),
+      body: JSON.stringify({ id: 201, content: '<p>Build and maintain backend services.</p><h3>Requirements</h3><ul><li>Go and PostgreSQL</li><li>Kubernetes</li></ul>' }),
     },
     'https://boards-api.greenhouse.io/v1/boards/remoteinc/jobs/202': {
-      body: JSON.stringify({ id: 202, content: '<h3>Requirements</h3><ul><li>Go and PostgreSQL</li><li>Kubernetes</li></ul><p>Remote across APAC.</p>' }),
+      body: JSON.stringify({ id: 202, content: '<p>Build and maintain backend services.</p><h3>Requirements</h3><ul><li>Go and PostgreSQL</li><li>Kubernetes</li></ul><p>Remote across APAC.</p>' }),
     },
     'https://boards-api.greenhouse.io/v1/boards/remoteinc/jobs/203': {
-      body: JSON.stringify({ id: 203, content: '<h3>Requirements</h3><ul><li>Go and PostgreSQL</li><li>Kubernetes</li></ul><p>Hiring in Vietnam and Singapore.</p>' }),
+      body: JSON.stringify({ id: 203, content: '<p>Build and maintain backend services.</p><h3>Requirements</h3><ul><li>Go and PostgreSQL</li><li>Kubernetes</li></ul><p>Hiring in Vietnam and Singapore.</p>' }),
     },
   });
 

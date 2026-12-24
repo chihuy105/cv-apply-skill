@@ -6,7 +6,7 @@ import { countryName } from './countries.mjs';
 import { readDescriptionText } from './descriptions.mjs';
 import { extractJobSeniority, parseSalaryText } from './firm-limits.mjs';
 import { INBOX_FILE, readInboxDoc } from './inbox.mjs';
-import { canonicalTagKey, extractJobTags, isRoleTag } from './job-tags.mjs';
+import { canonicalTagKey, extractJobTags, extractRoleDutyLines, isRoleTag } from './job-tags.mjs';
 import { cleanText } from './jobs.mjs';
 import { readLocalCv } from './local-cv.mjs';
 import { locationCountries, resolveProfileCountries } from './location.mjs';
@@ -663,9 +663,10 @@ export function evaluateJobFeedback(home, job, { rejections = [], description = 
     }
   }
 
-  if (jobCountries.length > 0 || jobLocationFold) {
+  if (jobCompanyKey && (jobCountries.length > 0 || jobLocationFold)) {
     const matches = active.filter((r) => {
       if (r.reason !== 'location') return false;
+      if (!r.features?.companyKey || r.features.companyKey !== jobCompanyKey) return false;
       const rejCountries = Array.isArray(r.features?.countries) ? r.features.countries : [];
       if (jobCountries.length > 0 && rejCountries.length > 0) {
         return jobCountries.some((c) => rejCountries.includes(c));
@@ -677,8 +678,17 @@ export function evaluateJobFeedback(home, job, { rejections = [], description = 
     });
     if (matches.length > 0) {
       const penalty = Math.min(PENALTY_CAPS.location.max, matches.length * PENALTY_CAPS.location.per);
-      const locLabel = jobCountries.length > 0
-        ? jobCountries.map((c) => countryName(c)).join('/')
+      const matchedCountries = [];
+      const seenCountries = new Set();
+      for (const country of jobCountries) {
+        if (seenCountries.has(country)) continue;
+        if (matches.some((r) => Array.isArray(r.features?.countries) && r.features.countries.includes(country))) {
+          seenCountries.add(country);
+          matchedCountries.push(country);
+        }
+      }
+      const locLabel = matchedCountries.length > 0
+        ? matchedCountries.map((c) => countryName(c)).join('/')
         : (job.location ?? 'similar location');
       signals.push({ reason: 'location', count: matches.length, penalty });
       noteParts.push(`${locLabel} (location)`);
@@ -737,6 +747,149 @@ export function rankJobsWithFeedback(home, items, { rejections = [], getJob = (i
     annotated.sort((a, b) => a.learnedPenalty - b.learnedPenalty);
   }
   return annotated;
+}
+
+function normalizeContractTitle(title) {
+  return foldPlain(String(title ?? '').slice(0, 500))
+    .replace(/&/g, ' and ')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function extractSubstantiveContractText(description) {
+  const kept = extractRoleDutyLines(description);
+  if (kept.length === 0) return '';
+  return foldPlain(kept.join(' '))
+    .replace(/&/g, ' and ')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function buildFrequencyMap(items) {
+  const counts = new Map();
+  for (const item of items) {
+    counts.set(item, (counts.get(item) ?? 0) + 1);
+  }
+  return counts;
+}
+
+function multisetDice(mapA, totalA, mapB, totalB) {
+  if (totalA === 0 || totalB === 0) return 0;
+  let overlap = 0;
+  for (const [key, countA] of mapA) {
+    const countB = mapB.get(key);
+    if (countB) overlap += Math.min(countA, countB);
+  }
+  return (2 * overlap) / (totalA + totalB);
+}
+
+function buildContractDescSignature(description) {
+  const normalized = extractSubstantiveContractText(description);
+  const compact = normalized.replace(/\s+/g, '');
+  if (compact.length < 15) return null;
+  const tokens = normalized.split(' ').filter(Boolean).slice(0, 2000);
+  const bigrams = [];
+  for (let i = 0; i + 1 < tokens.length; i += 1) {
+    bigrams.push(`${tokens[i]} ${tokens[i + 1]}`);
+  }
+  return {
+    compact,
+    tokens,
+    tokenCounts: buildFrequencyMap(tokens),
+    bigrams: buildFrequencyMap(bigrams),
+    bigramTotal: bigrams.length,
+  };
+}
+
+function contractSignaturesMatch(sigA, sigB) {
+  if (!sigA || !sigB) return false;
+  if (sigA.compact === sigB.compact) return true;
+  const tokenDice = multisetDice(sigA.tokenCounts, sigA.tokens.length, sigB.tokenCounts, sigB.tokens.length);
+  if (tokenDice < 0.85) return false;
+  if (sigA.bigramTotal >= 4 && sigB.bigramTotal >= 4) {
+    const bigramDice = multisetDice(sigA.bigrams, sigA.bigramTotal, sigB.bigrams, sigB.bigramTotal);
+    if (bigramDice < 0.72) return false;
+  }
+  return true;
+}
+
+export function createRejectedContractLookup(home, { rejections = [], jobsDoc = null } = {}) {
+  const jobsMap = jobsDoc?.jobs && typeof jobsDoc.jobs === 'object' && !Array.isArray(jobsDoc.jobs) ? jobsDoc.jobs : {};
+  const byIdentityKey = new Map();
+  const byCompany = new Map();
+
+  for (const r of Array.isArray(rejections) ? rejections : []) {
+    if (!r || r.active !== true) continue;
+    const rejJob = typeof r.jobId === 'string' && r.jobId ? findCanonicalJob(jobsMap, r.jobId) : null;
+    const rejectedJobId = rejJob?.id ?? (typeof r.jobId === 'string' ? r.jobId : null);
+    if (!rejectedJobId) continue;
+
+    const record = {
+      rejectedJobId,
+      rejectionId: r.id ?? null,
+      reason: r.reason ?? null,
+      note: r.note ?? null,
+      companyKey: companyKey(rejJob?.company ?? r.features?.company ?? ''),
+      titleNorm: normalizeContractTitle(rejJob?.title ?? ''),
+      descSig: null,
+    };
+
+    const keys = rejJob ? jobIdentityKeys(rejJob) : [rejectedJobId];
+    for (const key of keys) {
+      if (key && !byIdentityKey.has(key)) byIdentityKey.set(key, record);
+    }
+
+    if (record.companyKey && record.titleNorm && rejJob && home) {
+      const desc = readDescriptionText(home, rejJob);
+      record.descSig = desc ? buildContractDescSignature(desc) : null;
+      if (record.descSig) {
+        const list = byCompany.get(record.companyKey) ?? [];
+        list.push(record);
+        byCompany.set(record.companyKey, list);
+      }
+    }
+  }
+
+  return {
+    match(job, { description = undefined } = {}) {
+      if (!job || typeof job !== 'object') return null;
+      for (const key of jobIdentityKeys(job)) {
+        const direct = byIdentityKey.get(key);
+        if (direct) {
+          return {
+            rejectedJobId: direct.rejectedJobId,
+            rejectionId: direct.rejectionId,
+            reason: direct.reason,
+            note: direct.note,
+          };
+        }
+      }
+      const cKey = companyKey(job.company ?? '');
+      if (!cKey) return null;
+      const candidates = byCompany.get(cKey);
+      if (!candidates || candidates.length === 0) return null;
+      const titleNorm = normalizeContractTitle(job.title ?? '');
+      if (!titleNorm) return null;
+      const desc = description !== undefined ? description : (home ? readDescriptionText(home, job) : null);
+      const candSig = desc ? buildContractDescSignature(desc) : null;
+      if (!candSig) return null;
+
+      for (const entry of candidates) {
+        if (entry.titleNorm !== titleNorm) continue;
+        if (contractSignaturesMatch(entry.descSig, candSig)) {
+          return {
+            rejectedJobId: entry.rejectedJobId,
+            rejectionId: entry.rejectionId,
+            reason: entry.reason,
+            note: entry.note,
+          };
+        }
+      }
+      return null;
+    },
+  };
 }
 
 function buildWorkTypeCandidate(profile, rejectedWorkType, group) {

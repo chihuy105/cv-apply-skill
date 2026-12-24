@@ -20,7 +20,7 @@ import { DISCOVER_LOCK_DIR, UserError, acquireApplyLock, defaultDocument, initHo
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
 const NOW = '2026-12-10T10:00:00.000Z';
 const TZ = 'UTC';
-const DESCRIPTION = 'Requirements\n- Go and PostgreSQL\n- Kubernetes';
+const DESCRIPTION = 'Requirements\n- Build and maintain backend services with Go and PostgreSQL\n- Kubernetes';
 const BACKEND_TAGS = ['backend', 'go', 'postgresql', 'kubernetes'];
 
 function makeHome(t) {
@@ -1163,7 +1163,7 @@ test('shortlist routes unclear mandatory experience requirement (yearsOfExperien
 
 test('selectJobs with unattended: true enforces lock-time threshold and review recheck', (t) => {
   const home = world(t);
-  addJobs(home, [job('greenhouse:1240', { title: 'Software Engineer', noDecision: true })], { description: 'Requirements\n- Go\n- PostgreSQL\n- Kubernetes' });
+  addJobs(home, [job('greenhouse:1240', { title: 'Software Engineer', noDecision: true })], { description: 'Build and maintain services.\nRequirements\n- Go\n- PostgreSQL\n- Kubernetes' });
   decideCvForJob(home, {}, { jobId: 'greenhouse:1240', now: NOW });
   assert.equal(jobsOf(home)['greenhouse:1240'].cvDecision.overlapPercent, 100);
   updateDocument(home, 'profiles', (doc) => {
@@ -1654,4 +1654,309 @@ test('CLI autopilot preview supports JSON, --plain, --max, --profile, and reject
   const badPlain = runCli(home, ['autopilot', 'report', '--plain']);
   assert.equal(badPlain.status, 2);
   assert.match(badPlain.stderr, /--plain/);
+});
+
+test('autopilot shortlist, preview, and report hold training/rating/task-writing gigs, unclear text, and rejected reposts while keeping real builders', (t) => {
+  const home = fullReadyHome(t, { sources: ['greenhouse', 'lever', 'linkedin'], cap: 6, autopilot: true });
+  updateDocument(home, 'profiles', (doc) => {
+    const mob = upsertProfile(doc, {
+      id: 'mobile',
+      name: 'Mobile',
+      description: 'Flutter mobile',
+      cvId: 'cv-mobile',
+      cvTitle: 'Mobile CV',
+      tags: ['mobile', 'flutter', 'dart', 'rest api', 'firebase'],
+      search: { keywords: ['Flutter'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+    mob.pdf = { autoGenerate: false, ownPdf: 'pdfs/backend.pdf' };
+    const fs = upsertProfile(doc, {
+      id: 'fullstack',
+      name: 'Full Stack',
+      description: 'Full stack web & AI native',
+      cvId: 'cv-fullstack',
+      cvTitle: 'Full Stack CV',
+      tags: ['full stack', 'typescript', 'react', 'node.js', 'postgresql', 'llm'],
+      search: { keywords: ['Full Stack', 'AI'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+    fs.pdf = { autoGenerate: false, ownPdf: 'pdfs/backend.pdf' };
+  });
+
+  const taskForgeBoilerplate = [
+    'About TaskForge Labs',
+    'TaskForge Labs builds developer platforms and ships enterprise cloud software globally.',
+    'Benefits',
+    'Remote work, health coverage, flexible hours.',
+  ].join('\n');
+  const taskWritingDesc1 = [
+    taskForgeBoilerplate,
+    'Responsibilities',
+    '- Write Flutter coding tasks, prompts, and reference solutions for AI training datasets.',
+    '- Create sample code to test LLM prompt outputs; not building production software.',
+    'Requirements',
+    '- Experience building Flutter and Dart mobile apps.',
+    '- REST APIs and Firebase.',
+  ].join('\n');
+  const taskWritingDesc2 = [
+    '### About TaskForge Labs',
+    '• TaskForge Labs builds developer platforms and ships enterprise cloud software globally.',
+    '### Benefits',
+    '• Remote work, health coverage, flexible hours.',
+    '### Responsibilities:',
+    '• Write Flutter coding tasks, prompts & reference solutions for AI training datasets!',
+    '• Create sample code to test LLM prompt outputs; not building production software!',
+    '### Requirements',
+    '• Experience building Flutter and Dart mobile apps.',
+    '• REST APIs and Firebase.',
+  ].join('\n');
+
+  const ratingGigDesc = [
+    'What you will do',
+    '- Rate, rank, and label AI model answers and full-stack TypeScript/React tool outputs in our paid evaluation tool.',
+    '- Perform side-by-side comparisons of generated code responses.',
+    'Requirements',
+    '- TypeScript, React, Node.js, PostgreSQL, LLM.',
+  ].join('\n');
+  const backendRatingGigDesc = [
+    'What you will do',
+    '- Rate, rank, and label AI model answers and Go/Kubernetes backend outputs in our paid evaluation tool.',
+    '- Perform side-by-side comparisons of generated code responses.',
+    'Requirements',
+    '- Go, PostgreSQL, Kubernetes.',
+  ].join('\n');
+
+  const trainingGigDesc = [
+    'What you will do',
+    '- Train AI models to improve their coding accuracy instead of building production software.',
+    '- Coach foundation models on Go, PostgreSQL, and Kubernetes best practices.',
+    'Requirements',
+    '- Go, PostgreSQL, Kubernetes.',
+  ].join('\n');
+
+  const tagOnlyDesc = 'Requirements\n- Flutter\n- Dart\n- REST APIs\n- Firebase';
+
+  const mixedDutiesDesc = [
+    'What you will do',
+    '- Build internal React dashboards.',
+    '- Write coding prompts and rate AI model answers for benchmark datasets.',
+    'Requirements',
+    '- TypeScript, React, Node.js, PostgreSQL.',
+  ].join('\n');
+
+  const realFlutterDesc = [
+    'What you will do',
+    '- Build, ship, and maintain cross-platform mobile applications with Flutter and Dart.',
+    'Must-haves:',
+    '- Flutter',
+    '- Dart',
+    '- REST APIs',
+    'Strong candidates may also have:',
+    '- Native iOS or Android experience',
+  ].join('\n');
+
+  const realAiNativeDesc = [
+    'What you will do',
+    '- Build and ship AI-native developer workflows, coding agents, and full-stack web apps with TypeScript, React, Node.js, PostgreSQL, and LLMs.',
+    'Requirements',
+    '- TypeScript, React, Node.js, PostgreSQL, LLM.',
+  ].join('\n');
+
+  const realTwinDesc1 = [
+    taskForgeBoilerplate,
+    'What you will do',
+    '- Build and maintain our customer-facing Flutter mobile app for iOS and Android.',
+    'Requirements',
+    '- Flutter, Dart, REST APIs, Firebase.',
+  ].join('\n');
+  const realTwinDesc2 = [
+    '### About TaskForge Labs',
+    'TaskForge Labs builds developer platforms and ships enterprise cloud software globally.',
+    '### Benefits',
+    'Remote work, health coverage, flexible hours.',
+    '### What you will do',
+    '• Build and maintain our customer-facing Flutter mobile app for iOS and Android!',
+    '### Requirements',
+    '- Flutter, Dart, REST APIs, Firebase.',
+  ].join('\n');
+  const distinctEmployerBuilderDesc = [
+    taskForgeBoilerplate,
+    'What you will do',
+    '- Develop and ship full-stack TypeScript, React, Node.js, and PostgreSQL web applications.',
+    'Requirements',
+    '- TypeScript, React, Node.js, PostgreSQL.',
+  ].join('\n');
+
+  addJobs(home, [
+    job('greenhouse:9101', { title: 'Mobile Developer (Flutter)', company: 'TaskForge Labs', noDecision: true }),
+    job('lever:00000000-0000-4000-8000-000000009102', { title: 'Mobile Developer (Flutter)', company: 'TaskForge Labs, Inc.', noDecision: true }),
+    job('greenhouse:9103', { title: 'Full Stack Tool Specialist', company: 'EvalGrid', noDecision: true }),
+    job('greenhouse:9104', { title: 'Backend Code Specialist', company: 'ModelTutor', noDecision: true }),
+    job('greenhouse:9105', { title: 'Flutter Engineer', company: 'TagOnlyCo', noDecision: true }),
+    job('greenhouse:9106', { title: 'Full Stack Engineer', company: 'MixedDutyCo', noDecision: true }),
+    job('greenhouse:9107', { title: 'Senior Flutter Engineer', company: 'ElitezApp', noDecision: true }),
+    job('greenhouse:9108', { title: 'AI-Native Full Stack Builder', company: 'FactoryBuilderCo', noDecision: true }),
+    job('greenhouse:9109', {
+      title: 'Backend Trainer',
+      company: 'QueuedGigCo',
+      status: 'potential',
+      selectedProfileId: 'backend',
+      selectedBy: 'autopilot',
+    }),
+    job('ashby:9110', {
+      title: 'Flutter Manual',
+      company: 'ManualQueuedCo',
+      status: 'potential',
+      selectedProfileId: 'mobile',
+      selectedBy: 'manual',
+    }),
+    job('greenhouse:9111', {
+      title: 'Backend Held',
+      company: 'HeldQueuedCo',
+      status: 'potential',
+      selectedProfileId: 'backend',
+      selectedBy: 'autopilot',
+    }),
+  ], { description: null, decision: null });
+
+  const descMap = {
+    'greenhouse:9101': taskWritingDesc1,
+    'lever:00000000-0000-4000-8000-000000009102': taskWritingDesc2,
+    'greenhouse:9103': ratingGigDesc,
+    'greenhouse:9104': trainingGigDesc,
+    'greenhouse:9105': tagOnlyDesc,
+    'greenhouse:9106': mixedDutiesDesc,
+    'greenhouse:9107': realFlutterDesc,
+    'greenhouse:9108': realAiNativeDesc,
+    'greenhouse:9109': backendRatingGigDesc,
+    'ashby:9110': tagOnlyDesc,
+    'greenhouse:9111': tagOnlyDesc,
+  };
+  updateDocument(home, 'jobs', (doc) => {
+    for (const [jid, text] of Object.entries(descMap)) {
+      writeJobDescription(home, doc.jobs[jid], text, { source: 'board-api', now: NOW });
+    }
+    doc.jobs['greenhouse:9109'].cvDecision = buildCvDecisionRecord(
+      home,
+      readDocument(home, 'profiles'),
+      doc.jobs['greenhouse:9109'],
+      { profileId: 'backend', cvId: 'cv-backend', overlapPercent: 100, jobTags: BACKEND_TAGS, jobTagSource: 'job-description' },
+      NOW,
+    );
+    doc.jobs['ashby:9110'].cvDecision = buildCvDecisionRecord(
+      home,
+      readDocument(home, 'profiles'),
+      doc.jobs['ashby:9110'],
+      { profileId: 'mobile', cvId: 'cv-mobile', overlapPercent: 100, jobTags: ['mobile', 'flutter', 'dart', 'rest api', 'firebase'], jobTagSource: 'job-description' },
+      NOW,
+    );
+    doc.jobs['greenhouse:9111'].cvDecision = buildCvDecisionRecord(
+      home,
+      readDocument(home, 'profiles'),
+      doc.jobs['greenhouse:9111'],
+      { profileId: 'backend', cvId: 'cv-backend', overlapPercent: 100, jobTags: BACKEND_TAGS, jobTagSource: 'job-description' },
+      NOW,
+    );
+  });
+  seedKnownForm(home, 'greenhouse:9109');
+  addHold(home, { jobId: 'greenhouse:9111', kind: 'check', reason: 'Captcha hold.', now: NOW });
+
+  const treeBefore = snapshotHomeTree(home);
+  const previewA = previewAutopilot(home, { now: NOW, timeZone: TZ });
+  assert.deepEqual(snapshotHomeTree(home), treeBefore);
+
+  assert.deepEqual(
+    previewA.wouldAttempt.map((x) => x.jobId).sort(),
+    ['greenhouse:9107', 'greenhouse:9108'],
+  );
+  for (const heldId of ['greenhouse:9101', 'lever:00000000-0000-4000-8000-000000009102', 'greenhouse:9103', 'greenhouse:9104', 'greenhouse:9105', 'greenhouse:9106', 'greenhouse:9109']) {
+    assert.ok(previewA.heldForReview.some((x) => x.jobId === heldId), `${heldId} should be in preview heldForReview`);
+  }
+  assert.match(previewA.heldForReview.find((x) => x.jobId === 'greenhouse:9101').reasons.join(' '), /coding tasks|prompts/i);
+  assert.match(previewA.heldForReview.find((x) => x.jobId === 'greenhouse:9103').reasons.join(' '), /rate|rating|label|labeling/i);
+  assert.match(previewA.heldForReview.find((x) => x.jobId === 'greenhouse:9104').reasons.join(' '), /train(?:ing)?.*models/i);
+  const unclear9105Text = previewA.heldForReview.find((x) => x.jobId === 'greenhouse:9105').reasons.join(' ');
+  assert.match(unclear9105Text, /software-building|unclear|does not clearly/i);
+  assert.equal(/tag-only/i.test(unclear9105Text), false);
+  const mixed9106Text = previewA.heldForReview.find((x) => x.jobId === 'greenhouse:9106').reasons.join(' ');
+  assert.match(mixed9106Text, /mix|coding tasks|prompts|rating/i);
+  assert.equal(/focuses on/i.test(mixed9106Text), false);
+  const queuedBlocked = previewA.heldForReview.find((x) => x.jobId === 'greenhouse:9109');
+  assert.equal(queuedBlocked.kind, 'queued-blocked');
+  assert.match(queuedBlocked.reasons.join(' '), /rate|rating|label|labeling/i);
+  assert.equal(previewA.queueBreakdown.manual, 1);
+  assert.equal(previewA.queueBreakdown.held, 1);
+  assert.equal(previewA.queueBreakdown.blocked, 1);
+  assert.equal(previewA.queueBreakdown.ready, 0);
+
+  const reportA = reportAutopilot(home, { now: NOW, timeZone: TZ });
+  const repBlocked9109 = reportA.needsYou.blocked.find((x) => x.jobId === 'greenhouse:9109');
+  assert.ok(repBlocked9109);
+  assert.match(repBlocked9109.blockers.map((b) => b.reason).join(' '), /rate|rating|label|labeling/i);
+  assert.equal(reportA.needsYou.blocked.filter((x) => x.jobId === 'greenhouse:9109').length, 1);
+  assert.equal(reportA.queue.manual, 1);
+  assert.equal(reportA.queue.held, 1);
+  assert.equal(reportA.queue.blocked, 1);
+
+  rejectJob(home, 'greenhouse:9101', { reason: 'other', note: 'Task writing gig', now: NOW });
+  const previewB = previewAutopilot(home, { now: NOW, timeZone: TZ });
+  const held9102 = previewB.heldForReview.find((x) => x.jobId === 'lever:00000000-0000-4000-8000-000000009102');
+  assert.ok(held9102);
+  assert.match(held9102.reasons.join(' '), /coding tasks|prompts/i);
+  assert.match(held9102.reasons.join(' '), /repost|rejected/i);
+
+  addJobs(home, [
+    job('greenhouse:9112', { title: 'Customer Flutter Engineer', company: 'TaskForge Labs', noDecision: true }),
+    job('lever:00000000-0000-4000-8000-000000009113', { title: 'Customer Flutter Engineer', company: 'TaskForge Labs, Inc.', noDecision: true }),
+    job('greenhouse:9114', { title: 'Full Stack Product Builder', company: 'TaskForge Labs', noDecision: true }),
+    job('greenhouse:9115', { title: 'Flutter Mobile Engineer', company: 'SaigonBuilderCo', noDecision: true }),
+    job('greenhouse:9116', { title: 'Software Engineer', company: 'NounOnlyCo', noDecision: true }),
+    job('greenhouse:9117', { title: 'Software Engineer', company: 'DegreeOnlyCo', noDecision: true }),
+    job('greenhouse:9118', { title: 'Tool User Specialist', company: 'WriteTasksToolCo', noDecision: true }),
+    job('greenhouse:9119', { title: 'Data Rater', company: 'RateDataToolCo', noDecision: true }),
+    job('greenhouse:9120', { title: 'Mobile App Engineer', company: 'AboutRoleCo', noDecision: true }),
+    job('greenhouse:9121', { title: 'API Engineer', company: 'InlineDutyCo', noDecision: true }),
+  ], { description: null, decision: null });
+  updateDocument(home, 'jobs', (doc) => {
+    writeJobDescription(home, doc.jobs['greenhouse:9112'], realTwinDesc1, { source: 'board-api', now: NOW });
+    writeJobDescription(home, doc.jobs['lever:00000000-0000-4000-8000-000000009113'], realTwinDesc2, { source: 'board-api', now: NOW });
+    writeJobDescription(home, doc.jobs['greenhouse:9114'], distinctEmployerBuilderDesc, { source: 'board-api', now: NOW });
+    writeJobDescription(home, doc.jobs['greenhouse:9115'], 'Mô tả công việc\n- Phát triển và bảo trì ứng dụng di động Flutter và Dart.\nYêu cầu\n- Flutter, Dart, REST APIs, Firebase.', { source: 'board-api', now: NOW });
+    writeJobDescription(home, doc.jobs['greenhouse:9116'], 'Requirements\n- Software engineering\n- Go, PostgreSQL, Kubernetes', { source: 'board-api', now: NOW });
+    writeJobDescription(home, doc.jobs['greenhouse:9117'], 'Degree in software engineering\nRequirements\n- Go, PostgreSQL, Kubernetes', { source: 'board-api', now: NOW });
+    writeJobDescription(home, doc.jobs['greenhouse:9118'], 'Write tasks and label data using software tools\nRequirements\n- Go, PostgreSQL, Kubernetes', { source: 'board-api', now: NOW });
+    writeJobDescription(home, doc.jobs['greenhouse:9119'], 'Rate data using our developer tools\nRequirements\n- Go, PostgreSQL, Kubernetes', { source: 'board-api', now: NOW });
+    writeJobDescription(home, doc.jobs['greenhouse:9120'], 'About the role\nBuild and ship mobile apps.\nRequirements\n- Flutter, Dart, REST APIs', { source: 'board-api', now: NOW });
+    writeJobDescription(home, doc.jobs['greenhouse:9121'], 'About us\nWe build software.\nResponsibilities: Maintain production APIs.\nRequirements\n- Go, PostgreSQL, Kubernetes', { source: 'board-api', now: NOW });
+  });
+  rejectJob(home, 'greenhouse:9112', { reason: 'other', note: 'Already applied elsewhere', now: NOW });
+
+  const previewC = previewAutopilot(home, { now: NOW, timeZone: TZ });
+  const realC = shortlistAutopilot(home, { now: NOW, timeZone: TZ });
+
+  const held9113Preview = previewC.heldForReview.find((x) => x.jobId === 'lever:00000000-0000-4000-8000-000000009113');
+  const held9113Shortlist = realC.needsReview.find((x) => x.jobId === 'lever:00000000-0000-4000-8000-000000009113');
+  assert.ok(held9113Preview);
+  assert.ok(held9113Shortlist);
+  assert.match(held9113Preview.reasons.join(' '), /repost|rejected/i);
+  assert.deepEqual(held9113Preview.reasons, held9113Shortlist.reviewReasons);
+
+  for (const heldNonBuilder of ['greenhouse:9116', 'greenhouse:9117', 'greenhouse:9118', 'greenhouse:9119']) {
+    assert.ok(previewC.heldForReview.some((x) => x.jobId === heldNonBuilder), `${heldNonBuilder} must be held in preview`);
+    assert.ok(realC.needsReview.some((x) => x.jobId === heldNonBuilder), `${heldNonBuilder} must be held in shortlist`);
+  }
+  assert.match(previewC.heldForReview.find((x) => x.jobId === 'greenhouse:9118').reasons.join(' '), /tasks|rating|labeling/i);
+  assert.match(previewC.heldForReview.find((x) => x.jobId === 'greenhouse:9119').reasons.join(' '), /rate|rating|labeling/i);
+
+  assert.deepEqual(
+    previewC.wouldAttempt.map((x) => x.jobId).sort(),
+    ['greenhouse:9107', 'greenhouse:9108', 'greenhouse:9114', 'greenhouse:9115', 'greenhouse:9120', 'greenhouse:9121'],
+  );
+  assert.deepEqual(
+    realC.selected.map((x) => x.jobId).sort(),
+    ['greenhouse:9107', 'greenhouse:9108', 'greenhouse:9114', 'greenhouse:9115', 'greenhouse:9120', 'greenhouse:9121'],
+  );
+
+  const reportC = reportAutopilot(home, { now: NOW, timeZone: TZ });
+  for (const revId of ['lever:00000000-0000-4000-8000-000000009102', 'greenhouse:9103', 'greenhouse:9104', 'greenhouse:9105', 'greenhouse:9106', 'lever:00000000-0000-4000-8000-000000009113']) {
+    assert.ok(reportC.needsYou.review.some((x) => x.jobId === revId), `${revId} should be in report needsYou.review`);
+  }
 });

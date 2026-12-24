@@ -1185,7 +1185,7 @@ test('11. Autopilot route wiring & mixed-route workflows', async (t) => {
         { id: 'greenhouse:101010', url: 'https://job-boards.greenhouse.io/autoco/jobs/101010', board: 'autoco', region: 'us', firstSeenAt: NOW, lastSeenAt: NOW },
       ],
     };
-    writeJobDescription(homeA, shortlistJob, 'Backend Python PostgreSQL engineer role.', { source: 'board-api', now: NOW });
+    writeJobDescription(homeA, shortlistJob, 'Build and maintain Python PostgreSQL backend services.', { source: 'board-api', now: NOW });
     shortlistJob.cvDecision = makeFreshDecision(homeA, shortlistJob);
     doc.jobs[shortlistJob.id] = shortlistJob;
 
@@ -1253,7 +1253,7 @@ test('11. Autopilot route wiring & mixed-route workflows', async (t) => {
         { id: 'linkedin:4100000003', url: 'https://www.linkedin.com/jobs/view/4100000003/', easyApply: true, firstSeenAt: NOW, lastSeenAt: NOW },
       ],
     };
-    writeJobDescription(homeB, euMixed, 'EU Mixed Python PostgreSQL role.', { source: 'board-api', now: NOW });
+    writeJobDescription(homeB, euMixed, 'EU Mixed role building Python PostgreSQL backend services.', { source: 'board-api', now: NOW });
     euMixed.cvDecision = makeFreshDecision(homeB, euMixed);
     doc.jobs[euMixed.id] = euMixed;
   });
@@ -1343,7 +1343,7 @@ test('11. Autopilot route wiring & mixed-route workflows', async (t) => {
         { id: `lever:${leverAltId}`, url: `https://jobs.lever.co/rejectco/${leverAltId}`, board: 'rejectco', region: 'us', firstSeenAt: NOW, lastSeenAt: NOW },
       ],
     };
-    writeJobDescription(homeC, ghWithLever, 'Lever fallback Python role.', { source: 'board-api', now: NOW });
+    writeJobDescription(homeC, ghWithLever, 'Lever fallback role building Python backend services.', { source: 'board-api', now: NOW });
     ghWithLever.cvDecision = makeFreshDecision(homeC, ghWithLever);
     doc.jobs[ghWithLever.id] = ghWithLever;
   });

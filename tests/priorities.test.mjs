@@ -37,9 +37,9 @@ import { UserError, initHome, readDocument, updateDocument } from '../scripts/li
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
 const NOW = '2026-12-10T10:00:00.000Z';
 const TZ = 'UTC';
-const AI_DESCRIPTION = 'Requirements\n- Python, LLM, RAG, PyTorch';
-const FLUTTER_DESCRIPTION = 'Requirements\n- Flutter, Dart, Mobile, iOS';
-const FULLSTACK_DESCRIPTION = 'Requirements\n- TypeScript, React, Node, PostgreSQL';
+const AI_DESCRIPTION = 'Build and ship AI applications and services.\nRequirements\n- Python, LLM, RAG, PyTorch';
+const FLUTTER_DESCRIPTION = 'Build and ship mobile apps.\nRequirements\n- Flutter, Dart, Mobile, iOS';
+const FULLSTACK_DESCRIPTION = 'Build and maintain full-stack web apps.\nRequirements\n- TypeScript, React, Node, PostgreSQL';
 
 function makeHome(t) {
   const dir = mkdtempSync(join(tmpdir(), 'cv-apply-priorities-'));
@@ -431,7 +431,7 @@ test('no-file parity across discovery, Chrome plans, listJobs, shortlistAutopilo
     doc.jobs['greenhouse:1'] = makeJob('greenhouse:1', { title: 'Backend Engineer', profileIds: ['backend'], lastSeenAt: '2026-12-10T09:00:00.000Z' });
     doc.jobs['greenhouse:2'] = makeJob('greenhouse:2', { title: 'AI Engineer', profileIds: ['ai'], lastSeenAt: '2026-12-10T08:00:00.000Z' });
   });
-  saveJobDesc(home, 'greenhouse:1', 'Requirements\n- Go, PostgreSQL, Kubernetes, Docker');
+  saveJobDesc(home, 'greenhouse:1', 'Build and maintain backend services.\nRequirements\n- Go, PostgreSQL, Kubernetes, Docker');
   saveJobDesc(home, 'greenhouse:2', AI_DESCRIPTION);
 
   const unranked = listJobs(home, { ranked: false });

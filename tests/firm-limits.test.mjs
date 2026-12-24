@@ -511,7 +511,7 @@ test('6. Autopilot shortlist, reportAutopilot, unattended selectJobs, and cardEl
   });
 
   // Pass everything
-  addJob(home, { id: 'greenhouse:4001', company: 'Good Corp', location: 'Ho Chi Minh City, Vietnam', postedAt: '2026-12-09' }, { description: 'Senior Backend Go Kubernetes PostgreSQL\nSalary: $4,000 net/month' });
+  addJob(home, { id: 'greenhouse:4001', company: 'Good Corp', location: 'Ho Chi Minh City, Vietnam', postedAt: '2026-12-09' }, { description: 'Senior Backend engineer building Go Kubernetes PostgreSQL services\nSalary: $4,000 net/month' });
   // Unknown firm limits (negotiable salary + bare Remote) -> needsReview even when room = 1 is filled by 4001!
   addJob(home, { id: 'greenhouse:4002', company: 'Review Corp', location: 'Remote', postedAt: '2026-12-09' }, { description: 'Senior Backend Go Kubernetes PostgreSQL\nSalary: Negotiable' });
   // Definite fail (low salary) -> skipped['firm-limits'], NOT needsReview

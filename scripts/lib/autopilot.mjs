@@ -31,11 +31,12 @@ import {
   resolveCvDecision,
 } from './cv-match.mjs';
 import { readDescriptionText } from './descriptions.mjs';
+import { extractRoleDutyLines, foldDiacritics } from './job-tags.mjs';
 import { CASE_REFUSED, checkLinkedInAccessGate, classifyLinkedInIssue } from './linkedin-guard.mjs';
 import { decidedRuleIssue, evaluateFirmLimits } from './firm-limits.mjs';
 import { readLocalCv } from './local-cv.mjs';
 import { readGeneratedPdf } from './pdf.mjs';
-import { computeTopSuggestion, evaluateJobFeedback, loadEffectiveFeedback } from './rejection-learning.mjs';
+import { computeTopSuggestion, createRejectedContractLookup, evaluateJobFeedback, loadEffectiveFeedback } from './rejection-learning.mjs';
 import { allocateByPriority, allocateDynamicByPriority, countPriorityUsedToday, matchPriorityCategory, readPriorities } from './priorities.mjs';
 import { scheduleSummary } from './schedule.mjs';
 import { applicantOf, applySettings, applyStatus, buildStatus, companyKey, listApplySources } from './settings.mjs';
@@ -752,7 +753,92 @@ function buildHeldKeySet(pendingDoc) {
 
 const BLOCKED_CHECK_GATES = ['job', 'source', 'worktype', 'firm-limits', 'cv', 'blocklist', 'duplicate', 'company', 'questions'];
 
-function classifyQueuedJob(home, job, { config, profilesDoc, jobsDoc, appsDoc, pendingDoc, heldKeySet, isRouteRejected, now, timeZone }) {
+const TASK_WRITING_GIG_RE = /\b(?:writ(?:e|ing)|author(?:ing)?|creat(?:e|ing)|craft(?:ing)?|curat(?:e|ing)|design(?:ing)?|develop(?:ing)?|solv(?:e|ing)|generat(?:e|ing))\b[^.;\n]{0,60}\b(?:coding\s+tasks?|programming\s+tasks?|coding\s+prompts?|prompts?(?:\s+and\s+(?:reference\s+solutions?|ideal\s+responses?|answers?))?|benchmark\s+tasks?|eval(?:uation)?\s+tasks?|training\s+tasks?|reference\s+solutions?|synthetic\s+tasks?|prompt\s+datasets?)\b|\b(?:writ(?:e|ing)|author(?:ing)?|creat(?:e|ing)|craft(?:ing)?)\s+(?:[a-z]+\s+){0,2}\btasks?\b(?!\s+(?:queue|queues|runner|runners|scheduler|schedulers|manager|managers|worker|workers|list|lists|board|boards)\b)|\b(?:coding|programming)\s+(?:task|prompt)\s+(?:writer|author|creator|specialist)\b|\b(?:tasks?|prompts?|exercises?|problems?|challenges?|questions?|rubrics?)\b[^.;\n]{0,50}\bfor\s+(?:(?:ai|llm|llms|model|models)\s+(?:training|evaluation|evals?|datasets?|benchmarking|rlhf|fine[\s-]?tuning)|(?:training|evaluation|eval|benchmark)\s+datasets?)\b|\b(?:viet|tao|soan)\b[^.;\n]{0,40}\b(?:bai\s+tap|de\s+bai|prompt|cau\s+hoi|task)\b[^.;\n]{0,40}\b(?:lap\s+trinh|code|ai|llm|mo\s+hinh|huan\s+luyen|dataset|danh\s+gia)\b/;
+const RATING_LABELING_GIG_RE = /\b(?:rat(?:e|ing)|rank(?:ing)?|grad(?:e|ing)|scor(?:e|ing)|label(?:ing|ling)?|annotat(?:e|ing|ion)|evaluat(?:e|ing)|review(?:ing)?|compar(?:e|ing)|assess(?:ing)?|audit(?:ing)?|curat(?:e|ing)|verif(?:y|ying))\b[^.;\n]{0,60}\b(?:(?:ai|llm|model|chatbot|assistant)\s+(?:outputs?|responses?|answers?|completions?|generations?|trajectories|code)|(?:training|eval(?:uation)?|benchmark|labeled|labelled)\s+(?:data|datasets?|samples?|annotations?|outputs?|responses?)|side[\s-]by[\s-]side\s+(?:comparisons?|evaluations?|ratings?|responses?|outputs?)|generated\s+code\s+(?:outputs?|responses?|snippets?)|model\s+answers?|tool\s+outputs?)\b|\b(?:rat(?:e|ing)|rank(?:ing)?|grad(?:e|ing)|scor(?:e|ing)|label(?:ing|ling)?|annotat(?:e|ing|ion))\s+(?:[a-z]+\s+){0,2}\bdata\b|\b(?:side[\s-]by[\s-]side|pairwise)\s+(?:comparisons?|evaluations?|ratings?)\s+of\s+(?:generated\s+)?(?:code|model|ai|llm)\b|\b(?:data|ai|llm)\s+(?:annotator|annotating|annotation|labeler|labeller|labeling|labelling|rater|rating|evaluator)\b|\bprovide\s+human\s+feedback\s+on\b[^.;\n]{0,40}\b(?:ai|llm|model)\b|\b(?:gan\s+nhan|cham\s+diem|danh\s+gia|so\s+sanh)\b[^.;\n]{0,50}\b(?:cau\s+tra\s+loi|ket\s+qua|du\s+lieu|phan\s+hoi)\b[^.;\n]{0,30}\b(?:ai|llm|mo\s+hinh|huan\s+luyen)\b/;
+const TRAINING_MODELS_GIG_RE = /\b(?:train(?:ing)?|teach(?:ing)?|tutor(?:ing)?|coach(?:ing)?)\s+(?:the\s+)?(?:ai|llm|llms|foundation|language|coding)\s+models?\b|\b(?:ai|llm|code|coding|model)\s+(?:trainer|tutor)\b|\bhelp\s+train\s+(?:ai|llm|llms|foundation|language)\b|\bhuan\s+luyen\s+(?:mo\s+hinh|ai|llm)\b/;
+const NEGATED_BUILD_RE = /\b(?:no|not|never|without|rather\s+than|instead\s+of|outside\s+of|khong\s+phai|khong\s+bao\s+gom|khong\s+can)\b[^.;\n]{0,45}\b(?:build(?:ing)?|develop(?:ing|ment)?|ship(?:ping)?|maintain(?:ing)?|production\s+(?:code|software|apps?)|software\s+development|application\s+development|xay\s+dung|phat\s+trien)\b/;
+const PAST_EXPERIENCE_RE = /\b(?:years?(?:\s+(?:of|in))?\s+(?:experience|background)|experience\s+(?:in|with|building|developing|shipping|maintaining|implementing|creating|architecting)|background\s+(?:in|with|building|developing|shipping)|track\s+record\s+(?:of|in)\s+(?:building|developing|shipping)|familiarity\s+with|having\s+built|have\s+built|prior\s+work|previously\s+(?:built|developed|shipped)|kinh\s+nghiem\s+(?:lam\s+viec|xay\s+dung|phat\s+trien)|da\s+tung\s+(?:xay\s+dung|phat\s+trien))\b/;
+const SAMPLE_CODE_FOR_TRAINING_RE = /\b(?:sample|toy|demo|example|benchmark|eval(?:uation)?|training|synthetic|prompt|exercise|reference)\s+(?:code|apps?|applications?|solutions?|snippets?|scripts?|programs?|projects?|tasks?)\b/;
+const EMPLOYER_MARKETING_CLAUSE_RE = /^(?:we|our\s+company|our\s+platform|the\s+company)\s+(?:are|is|build|builds|develop|develops|ship|ships|create|creates|make|makes|provide|provides|power|powers)\b/;
+const ROLE_SEEKING_CUE_RE = /\b(?:hiring|looking\s+for|seeking|to\s+build|to\s+develop|to\s+ship|you(?:'ll|\s+will)?|your\s+role)\b/;
+const INSTRUMENTAL_TOOL_USE_RE = /\b(?:using|via)\s+(?:our\s+|the\s+|internal\s+|paid\s+)?(?:(?:software|developer|ai|paid|internal)\s+)*tools?\b/g;
+const SOFTWARE_BUILD_ACTION_RE = /\b(?:build(?:ing)?|develop(?:ing)?|maintain(?:ing)?|ship(?:ping)?|architect(?:ing)?|engineer(?:ing)?|implement(?:ing)?|creat(?:e|ing)|deliver(?:ing)?|deploy(?:ing)?|refactor(?:ing)?|scal(?:e|ing)|moderniz(?:e|ing)|design\s+(?:and|&)\s+build(?:ing)?|write\s+production|xay\s+dung|phat\s+trien|bao\s+tri|trien\s+khai|van\s+hanh|thiet\s+ke\s+va\s+phat\s+trien|lap\s+trinh)\b[^.,;\n]{0,60}\b(?:software|apps?|applications?|mobile\s+apps?|(?:ios|android)(?:\s+and\s+(?:ios|android))?\s+apps?|web\s+apps?|backends?|frontends?|full[\s-]?stack|services?|microservices?|apis?|sdks?|platforms?|products?|features?|systems?|pipelines?|infrastructure|codebases?|tooling|tools?|developer\s+(?:tools?|workflows?)|(?:ai|coding)\s+agents?|ai[\s-]+native\s+(?:apps?|applications?|tools?|workflows?|products?|systems?|developer)|ai\s+(?:apps?|applications?|integrations?|products?|systems?|tools?|workflows?)|llm\s+(?:apps?|applications?|integrations?|workflows?|services?)|rag\s+pipelines?|integrations?|clients?|interfaces?|databases?|production\s+(?:code|systems?|services?)|ung\s+dung|phan\s+mem|he\s+thong|dich\s+vu|san\s+pham|tinh\s+nang|nen\s+tang|cong\s+cu|tich\s+hop|ma\s+nguon)\b/;
+
+function classifyRoleDescription(description) {
+  const dutyLines = extractRoleDutyLines(description);
+  if (dutyLines.length === 0) {
+    return ['Job description is missing or unclear about software-building work.'];
+  }
+
+  let hasTaskWriting = false;
+  let hasRatingLabeling = false;
+  let hasTrainingModels = false;
+  let hasAffirmativeBuild = false;
+
+  for (const line of dutyLines) {
+    const clauses = line.replace(/^[-*•]+\s*/, '').split(/(?:\.\s+|;\s+)/);
+    for (const rawClause of clauses) {
+      const clause = foldDiacritics(rawClause.slice(0, 500))
+        .replace(/['’‘]/g, "'")
+        .replace(/&/g, ' and ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (!clause) continue;
+
+      if (TASK_WRITING_GIG_RE.test(clause)) hasTaskWriting = true;
+      if (RATING_LABELING_GIG_RE.test(clause)) hasRatingLabeling = true;
+      if (TRAINING_MODELS_GIG_RE.test(clause)) hasTrainingModels = true;
+
+      if (NEGATED_BUILD_RE.test(clause)) continue;
+      if (PAST_EXPERIENCE_RE.test(clause)) continue;
+      if (SAMPLE_CODE_FOR_TRAINING_RE.test(clause)) continue;
+      if (EMPLOYER_MARKETING_CLAUSE_RE.test(clause) && !ROLE_SEEKING_CUE_RE.test(clause)) continue;
+
+      const buildClause = clause.replace(INSTRUMENTAL_TOOL_USE_RE, ' ').replace(/\s+/g, ' ').trim();
+      if (SOFTWARE_BUILD_ACTION_RE.test(buildClause)) {
+        hasAffirmativeBuild = true;
+      }
+    }
+  }
+
+  const gigParts = [];
+  const gigReasons = [];
+  if (hasTaskWriting) {
+    gigParts.push('writing coding tasks or prompts');
+    gigReasons.push('Role asks to write coding tasks or prompts instead of building software.');
+  }
+  if (hasRatingLabeling) {
+    gigParts.push('rating or labeling data or model answers');
+    gigReasons.push('Role asks to rate or label data or model answers instead of building software.');
+  }
+  if (hasTrainingModels) {
+    gigParts.push('training AI models');
+    gigReasons.push('Role asks to train AI models instead of building software.');
+  }
+
+  if (gigParts.length > 0 && hasAffirmativeBuild) {
+    return [`Role mixes software work with ${gigParts.join(' and ')}; needs review.`];
+  }
+  if (gigReasons.length > 0) {
+    return gigReasons;
+  }
+  if (!hasAffirmativeBuild) {
+    return ['Description does not clearly show software-building work.'];
+  }
+  return [];
+}
+
+function reviewAutomaticCandidate(home, job, { description = undefined, rejectedContractLookup = null } = {}) {
+  const desc = description !== undefined ? description : (home ? readDescriptionText(home, job) : null);
+  const reasons = [...classifyRoleDescription(desc)];
+  const repost = rejectedContractLookup ? rejectedContractLookup.match(job, { description: desc }) : null;
+  if (repost) {
+    reasons.push(`Repost of a contract you already rejected (${repost.rejectedJobId}).`);
+  }
+  return [...new Set(reasons)];
+}
+
+function classifyQueuedJob(home, job, { config, profilesDoc, jobsDoc, appsDoc, pendingDoc, heldKeySet, isRouteRejected, rejectedContractLookup = null, now, timeZone }) {
   if (jobIdentityKeys(job).some((k) => heldKeySet.has(k))) return { bucket: 'held', routeSource: null, evaluation: null };
   if (job.selectedBy === 'manual' || unattendedApplyRoute(job, config, { isRouteRejected }) === null) return { bucket: 'manual', routeSource: null, evaluation: null };
   const evaluation = evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pendingDoc, job, mode: 'auto', now, timeZone, ignorePacing: true });
@@ -775,18 +861,22 @@ function classifyQueuedJob(home, job, { config, profilesDoc, jobsDoc, appsDoc, p
       return { bucket: 'blocked', routeSource: evaluation.route.source, evaluation };
     }
   }
+  const reviewReasons = reviewAutomaticCandidate(home, job, { rejectedContractLookup });
+  if (reviewReasons.length > 0) {
+    return { bucket: 'blocked', routeSource: evaluation.route.source, evaluation, reviewReasons };
+  }
   return { bucket: 'ready', routeSource: evaluation.route.source, evaluation };
 }
 
 function classifyQueuedJobs(home, queued, context, { readyItems = null, blockedItems = null } = {}) {
   const counts = { total: queued.length, ready: 0, manual: 0, held: 0, blocked: 0 };
   for (const job of queued) {
-    const { bucket, routeSource, evaluation } = classifyQueuedJob(home, job, context);
+    const { bucket, routeSource, evaluation, reviewReasons } = classifyQueuedJob(home, job, context);
     counts[bucket] += 1;
     if (bucket === 'ready' && Array.isArray(readyItems)) {
       readyItems.push({ job, routeSource, evaluation });
     } else if (bucket === 'blocked' && Array.isArray(blockedItems)) {
-      blockedItems.push({ job, routeSource, evaluation });
+      blockedItems.push({ job, routeSource, evaluation, ...(reviewReasons ? { reviewReasons } : {}) });
     }
   }
   return counts;
@@ -998,6 +1088,8 @@ function runShortlistPicker(home, { max = null, profileIds = [], now = new Date(
     appsDoc = readDocument(home, 'applications');
     pendingDoc = readOptionalDocument(home, 'pending');
   }
+  const { feedbackDoc, rejections } = loadEffectiveFeedback(home, { jobsDoc, appsDoc, pendingDoc });
+  const rejectedContractLookup = createRejectedContractLookup(home, { rejections, jobsDoc });
   const allJobs = Object.values(jobsOf(jobsDoc)).filter((job) => job && typeof job === 'object');
   const queued = allJobs.filter((job) => job.status === 'potential');
   const queueBefore = queued.length;
@@ -1012,6 +1104,7 @@ function runShortlistPicker(home, { max = null, profileIds = [], now = new Date(
     pendingDoc,
     heldKeySet,
     isRouteRejected,
+    rejectedContractLookup,
     now,
     timeZone,
   }, { readyItems: readyReserved, blockedItems });
@@ -1103,11 +1196,20 @@ function runShortlistPicker(home, { max = null, profileIds = [], now = new Date(
       addExcluded(job, 'needs-review', extraReasons.join(' '));
       continue;
     }
+    const description = readDescriptionText(home, job);
+    const roleRepostReasons = reviewAutomaticCandidate(home, job, { description, rejectedContractLookup });
+    if (roleRepostReasons.length > 0) {
+      count(skipped, 'needs-review');
+      if (needsReview.length < MAX_LISTED) {
+        needsReview.push(reviewSummary(job, decision, roleRepostReasons));
+      }
+      addExcluded(job, 'needs-review', roleRepostReasons.join(' '));
+      continue;
+    }
     const formState = evaluation.form?.known === true && evaluation.form?.progress !== 'partial' ? 'complete' : 'unread';
     gatePassing.push({ ...cand, evaluation, formState });
   }
 
-  const { feedbackDoc, rejections } = loadEffectiveFeedback(home, { jobsDoc, appsDoc, pendingDoc });
   const ranked = gatePassing.map((cand) => {
     const fb = evaluateJobFeedback(home, cand.job, { rejections, description: readDescriptionText(home, cand.job) });
     return { ...cand, learnedPenalty: fb.learnedPenalty, learnedNote: fb.learnedNote };
@@ -1799,7 +1901,7 @@ export function previewAutopilot(home, { max = null, profileIds = [], now = new 
   }
 
   for (const blocked of blockedItems) {
-    const { job, routeSource, evaluation } = blocked;
+    const { job, routeSource, evaluation, reviewReasons } = blocked;
     if (!job || typeof job.id !== 'string' || seenHeldIds.has(job.id)) continue;
     seenHeldIds.add(job.id);
     const failedGates = (evaluation?.gates ?? []).filter((g) => !g.ok && g.gate !== 'limits');
@@ -1809,6 +1911,9 @@ export function previewAutopilot(home, { max = null, profileIds = [], now = new 
     }
     if (reasons.length === 0 && evaluation?.firmLimits?.hasUnknown) {
       reasons.push(...evaluation.firmLimits.unknowns.map((item) => item.reason).filter(Boolean));
+    }
+    if (Array.isArray(reviewReasons) && reviewReasons.length > 0) {
+      reasons.push(...reviewReasons);
     }
     if (reasons.length === 0) reasons.push('Blocked by an unattended apply gate.');
     const questions = (Array.isArray(evaluation?.missing) ? evaluation.missing : [])
@@ -1943,6 +2048,9 @@ export function reportAutopilot(home, { since = null, now = new Date().toISOStri
       synced: typeof item.remoteId === 'string' && item.remoteId.trim() !== '',
     }));
 
+  const { feedbackDoc, rejections } = loadEffectiveFeedback(home, { jobsDoc, appsDoc, pendingDoc });
+  const rejectedContractLookup = createRejectedContractLookup(home, { rejections, jobsDoc });
+
   const held = lists.held.map((hold) => ({ jobId: hold.jobId, ...nameOf(hold.jobId, null), kind: hold.kind ?? null, reason: hold.reason ?? null, at: hold.at ?? null }));
   const heldIds = new Set(held.map((hold) => hold.jobId));
   const pending = lists.pending.map((item) => ({ ...item, ...nameOf(item.jobId, item) }));
@@ -1981,9 +2089,14 @@ export function reportAutopilot(home, { since = null, now = new Date().toISOStri
           : profileList.find((item) => item && item.cvId === decision.cvId);
         if (profile) {
           const firmLimits = evaluateFirmLimits({ job, profile, description, applicantLocation: applicantOf(config)?.location ?? null, now, timeZone });
-          if (!firmLimits.hasFailure && firmLimits.hasUnknown) {
+          if (firmLimits.hasFailure) return null;
+          if (firmLimits.hasUnknown) {
             const extraReasons = firmLimits.unknowns.map((item) => item.reason).filter(Boolean);
             return reviewSummary(job, decision, extraReasons);
+          }
+          const roleRepostReasons = reviewAutomaticCandidate(home, job, { description, rejectedContractLookup });
+          if (roleRepostReasons.length > 0) {
+            return reviewSummary(job, decision, roleRepostReasons);
           }
         }
       }
@@ -1996,6 +2109,7 @@ export function reportAutopilot(home, { since = null, now = new Date().toISOStri
   const queued = Object.values(jobs).filter((job) => job && typeof job === 'object' && job.status === 'potential');
   const heldKeySet = buildHeldKeySet(pendingDoc);
   const readyReserved = [];
+  const blockedItems = [];
   const queueBreakdown = classifyQueuedJobs(home, queued, {
     config,
     profilesDoc,
@@ -2004,9 +2118,26 @@ export function reportAutopilot(home, { since = null, now = new Date().toISOStri
     pendingDoc,
     heldKeySet,
     isRouteRejected,
+    rejectedContractLookup,
     now,
     timeZone,
-  }, { readyItems: readyReserved });
+  }, { readyItems: readyReserved, blockedItems });
+  const blockedIds = new Set(blocked.map((item) => item.jobId));
+  for (const item of blockedItems) {
+    if (blocked.length >= MAX_BLOCKED_LISTED) break;
+    const queuedJob = item?.job;
+    if (!queuedJob || typeof queuedJob.id !== 'string') continue;
+    if (heldIds.has(queuedJob.id) || blockedIds.has(queuedJob.id)) continue;
+    if (!Array.isArray(item.reviewReasons) || item.reviewReasons.length === 0) continue;
+    blockedIds.add(queuedJob.id);
+    blocked.push({
+      jobId: queuedJob.id,
+      title: queuedJob.title ?? null,
+      company: queuedJob.company ?? null,
+      blockers: item.reviewReasons.map((reason) => ({ gate: 'role-review', ok: false, reason })),
+      questions: [],
+    });
+  }
 
   const allRuns = readShortlistRuns(home);
   const lastShortlist = allRuns[0] ?? null;
@@ -2016,7 +2147,6 @@ export function reportAutopilot(home, { since = null, now = new Date().toISOStri
   }).slice(0, 10);
   const shortlistRuns = runsSince.length > 0 ? runsSince : (lastShortlist ? [lastShortlist] : []);
 
-  const { feedbackDoc, rejections } = loadEffectiveFeedback(home, { jobsDoc, appsDoc, pendingDoc });
   const feedbackSuggestion = computeTopSuggestion({
     rejections,
     config,
