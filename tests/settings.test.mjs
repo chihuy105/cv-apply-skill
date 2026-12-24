@@ -48,7 +48,8 @@ import {
   useAutoPdf,
   useOwnPdf,
 } from '../scripts/lib/settings.mjs';
-import { MAX_DESCRIPTION } from '../scripts/lib/descriptions.mjs';
+import { MAX_DESCRIPTION, showJob } from '../scripts/lib/descriptions.mjs';
+import { listJobs } from '../scripts/lib/applications.mjs';
 import {
   ITVIEC_CHROME_ALLOWED_TOOLS,
   ITVIEC_READER_NOTICE,
@@ -61,7 +62,9 @@ import {
   runNavHook,
   validateAndNormalizeReaderPayload,
   validateCanonicalItviecJobUrl,
+  validateItviecListUrl,
 } from '../scripts/lib/itviec-reader.mjs';
+import { safeCliError } from '../scripts/lib/safe-report.mjs';
 import { hashId } from '../scripts/lib/sources.mjs';
 import { UserError, browserSessions, defaultDocument, initHome, readDocument, siteBrowserProfile, updateDocument } from '../scripts/lib/store.mjs';
 
@@ -1537,7 +1540,8 @@ test('readItviecAttended imports search list and details, preserves skipped/bloc
   });
 
   assert.equal(res.exitCode, 0);
-  assert.deepEqual(res.result.counts, { found: 4, detailsRead: 2, new: 1, seenAgain: 1, duplicate: 1, blocked: 1 });
+  assert.deepEqual(res.result.counts, { listCards: 4, found: 4, detailsRead: 2, new: 1, seenAgain: 1, duplicate: 1, blocked: 1 });
+  assert.equal(res.result.summary, 'Loaded list page had 4 job cards; opened 2 job pages.');
   assert.equal(res.result.describedJobIds.length, 2);
   const serialized = JSON.stringify(res.result);
   assert.equal(serialized.includes('UNTRUSTED_TITLE_1'), false);
@@ -2669,4 +2673,440 @@ test('ITviec reader distinguishes tab-creation-failed from extension-unavailable
       label,
     );
   }
+});
+
+test('validateItviecListUrl accepts ITviec list shapes, refuses non-list URLs with CLI-safe landed addresses, and formats offsite wall stops and prompt wording', async (t) => {
+  const acceptedUrls = [
+    'https://itviec.com/it-jobs?query=AI%20Engineer',
+    'https://itviec.com/it-jobs/?query=AI%20Engineer',
+    'https://itviec.com/it-jobs?query=ai+engineer',
+    'https://itviec.com/it-jobs?query=AI%20Engineer&job_selected=senior-ai-engineer-acme-1234',
+    'https://itviec.com/it-jobs?query=AI%20Engineer&page=1',
+    'https://itviec.com/it-jobs/ai-engineer',
+    'https://itviec.com/it-jobs/ai-engineer/',
+    'https://itviec.com/it-jobs/ai',
+    'https://itviec.com/it-jobs/ai-engineer?job_selected=senior-ai-engineer-acme-1234',
+    'https://itviec.com/it-jobs/ai-engineer?query=AI%20Engineer&page=2',
+    'https://itviec.com/it-jobs/ai-engineer/ho-chi-minh-hcm',
+    'https://itviec.com/it-jobs/ai-engineer/ha-noi?job_selected=senior-ai-engineer-acme-1234',
+    'https://itviec.com/it-jobs/ai-engineer/da-nang',
+    'https://itviec.com/it-jobs/ai-engineer/others',
+    'https://itviec.com/viec-lam-it?query=AI%20Engineer',
+    'https://itviec.com/viec-lam-it/ai-engineer',
+    'https://itviec.com/viec-lam-it/ai-engineer/ho-chi-minh-hcm',
+    'https://itviec.com/it-jobs/web3',
+  ];
+  for (const url of acceptedUrls) {
+    assert.equal(validateItviecListUrl(url, 'AI Engineer'), new URL(url).toString(), url);
+  }
+  assert.equal(
+    validateItviecListUrl('https://itviec.com/it-jobs/ho-chi-minh-hcm', 'Ho Chi Minh HCM'),
+    'https://itviec.com/it-jobs/ho-chi-minh-hcm',
+  );
+
+  const refusedCases = [
+    {
+      url: 'https://evil.com/it-jobs?query=AI%20Engineer&token=SECRET_Q',
+      expectedAddress: 'evil.com/it-jobs',
+      forbidden: ['SECRET_Q', 'https://evil.com'],
+    },
+    {
+      url: 'https://www.itviec.com/it-jobs/ai-engineer',
+      expectedAddress: 'www.itviec.com/it-jobs/ai-engineer',
+      forbidden: ['https://itviec.com'],
+    },
+    {
+      url: 'https://www.itviec.com/it-jobs?query=AI%20Engineer',
+      expectedAddress: 'www.itviec.com/it-jobs',
+      forbidden: ['https://itviec.com'],
+    },
+    {
+      url: 'http://itviec.com/it-jobs/ai-engineer',
+      expectedAddress: 'http: itviec.com/it-jobs/ai-engineer',
+      forbidden: ['http://'],
+    },
+    {
+      url: 'https://user:SECRET_PASS@itviec.com/it-jobs/ai-engineer',
+      expectedAddress: 'https://itviec.com/it-jobs/ai-engineer',
+      forbidden: ['user', 'SECRET_PASS'],
+    },
+    {
+      url: 'https://itviec.com:8443/it-jobs/ai-engineer',
+      expectedAddress: 'itviec.com:8443/it-jobs/ai-engineer',
+      forbidden: ['https://itviec.com:8443'],
+    },
+    {
+      url: 'https://itviec.com/it-jobs/ai-engineer#SECRET_FRAG',
+      expectedAddress: 'https://itviec.com/it-jobs/ai-engineer',
+      forbidden: ['SECRET_FRAG'],
+    },
+    { url: 'https://itviec.com/sign_in', expectedAddress: 'https://itviec.com/sign_in' },
+    {
+      url: 'https://itviec.com/users/sign_in?token=SECRET_Q',
+      expectedAddress: 'https://itviec.com/users/sign_in',
+      forbidden: ['SECRET_Q'],
+    },
+    { url: 'https://itviec.com/customer/login', expectedAddress: 'https://itviec.com/customer/login' },
+    { url: 'https://itviec.com/dang-nhap', expectedAddress: 'https://itviec.com/dang-nhap' },
+    { url: 'https://itviec.com/it-jobs/sign-in', expectedAddress: 'https://itviec.com/it-jobs/sign-in' },
+    { url: 'https://itviec.com/it-jobs/Sign-In', expectedAddress: 'https://itviec.com/it-jobs/Sign-In' },
+    { url: 'https://itviec.com/companies/acme-tech', expectedAddress: 'https://itviec.com/companies/acme-tech' },
+    { url: 'https://itviec.com/it-companies', expectedAddress: 'https://itviec.com/it-companies' },
+    { url: 'https://itviec.com/employers', expectedAddress: 'https://itviec.com/employers' },
+    { url: 'https://itviec.com/profile', expectedAddress: 'https://itviec.com/profile' },
+    { url: 'https://itviec.com/my-jobs', expectedAddress: 'https://itviec.com/my-jobs' },
+    { url: 'https://itviec.com/it-jobs/profile', expectedAddress: 'https://itviec.com/it-jobs/profile' },
+    { url: 'https://itviec.com/it-jobs/Profile', expectedAddress: 'https://itviec.com/it-jobs/Profile' },
+    { url: 'https://itviec.com/it-jobs/companies', expectedAddress: 'https://itviec.com/it-jobs/companies' },
+    { url: 'https://itviec.com/cdn-cgi/challenge-platform/h/b/orchestrate', expectedAddress: 'https://itviec.com/cdn-cgi/challenge-platform/h/b/orchestrate' },
+    { url: 'https://itviec.com/', expectedAddress: 'https://itviec.com/' },
+    { url: 'https://itviec.com/blog/ai-jobs', expectedAddress: 'https://itviec.com/blog/ai-jobs' },
+    { url: 'https://itviec.com/it-jobs/ai-engineer/apply', expectedAddress: 'https://itviec.com/it-jobs/ai-engineer/apply' },
+    { url: 'https://itviec.com/it-jobs/ai-engineer/ho-chi-minh-hcm/extra', expectedAddress: 'https://itviec.com/it-jobs/ai-engineer/ho-chi-minh-hcm/extra' },
+    { url: 'https://itviec.com/it-jobs//ai-engineer', expectedAddress: 'https://itviec.com/it-jobs//ai-engineer' },
+    { url: 'https://itviec.com/it-jobs/senior-ai-engineer-1234', expectedAddress: 'https://itviec.com/it-jobs/senior-ai-engineer-1234' },
+    {
+      url: 'https://itviec.com/it-jobs/Senior-Dev-1234',
+      expectedAddress: 'https://itviec.com/it-jobs/Senior-Dev-1234',
+      expectedCliAddress: 'https://itviec.com/it-jobs/senior-dev-1234',
+    },
+    { url: 'https://itviec.com/viec-lam-it/senior-ai-engineer-1234', expectedAddress: 'https://itviec.com/viec-lam-it/senior-ai-engineer-1234' },
+    { url: 'https://itviec.com/it-jobs/ho-chi-minh-hcm', expectedAddress: 'https://itviec.com/it-jobs/ho-chi-minh-hcm' },
+    { url: 'https://itviec.com/it-jobs/Ho-Chi-Minh-HCM', expectedAddress: 'https://itviec.com/it-jobs/Ho-Chi-Minh-HCM' },
+    { url: 'https://itviec.com/it-jobs', expectedAddress: 'https://itviec.com/it-jobs' },
+    { url: 'https://itviec.com/viec-lam-it', expectedAddress: 'https://itviec.com/viec-lam-it' },
+    { url: 'https://itviec.com/it-jobs?query=Java', expectedAddress: 'https://itviec.com/it-jobs' },
+    { url: 'https://itviec.com/it-jobs/ai-engineer?query=Java', expectedAddress: 'https://itviec.com/it-jobs/ai-engineer' },
+    { url: 'https://itviec.com/it-jobs/ai-engineer?extra=1', expectedAddress: 'https://itviec.com/it-jobs/ai-engineer' },
+    { url: 'https://itviec.com/it-jobs/ai-engineer?page=0', expectedAddress: 'https://itviec.com/it-jobs/ai-engineer' },
+    { url: 'https://itviec.com/it-jobs/ai-engineer?page=abc', expectedAddress: 'https://itviec.com/it-jobs/ai-engineer' },
+    { url: 'https://itviec.com/it-jobs/ai-engineer?job_selected=bad', expectedAddress: 'https://itviec.com/it-jobs/ai-engineer' },
+    { url: 'about:blank', expectedAddress: 'about:blank' },
+    { url: 'javascript:alert(1)', expectedAddress: 'javascript://', forbidden: ['alert(1)'] },
+    { url: 'data:text/html,SECRET_DATA', expectedAddress: 'data://', forbidden: ['SECRET_DATA'] },
+  ];
+
+  for (const testCase of refusedCases) {
+    let caught = null;
+    assert.throws(
+      () => validateItviecListUrl(testCase.url, 'AI Engineer'),
+      (err) => {
+        caught = err;
+        return err instanceof UserError;
+      },
+      testCase.url,
+    );
+    const cliText = safeCliError(caught, { known: true });
+    assert.equal(caught.message.includes(`(landed on ${testCase.expectedAddress})`), true, `${testCase.url} -> ${caught.message}`);
+    assert.equal(cliText.includes(`(landed on ${testCase.expectedCliAddress ?? testCase.expectedAddress})`), true, `${testCase.url} -> ${cliText}`);
+    assert.equal(cliText.includes('[redacted-url]'), false, `${testCase.url} -> ${cliText}`);
+    for (const secret of testCase.forbidden ?? []) {
+      assert.equal(caught.message.includes(secret), false, `${testCase.url} leaked ${secret}`);
+      assert.equal(cliText.includes(secret), false, `${testCase.url} CLI leaked ${secret}`);
+    }
+  }
+
+  const home = makeItviecHome(t);
+  updateDocument(home, 'config', (config) => {
+    enableSource(config, 'itviec', READER_NOW);
+    config.sources.itviec.readerRiskAcceptedAt = READER_NOW;
+  });
+
+  const slug1 = 'senior-ai-engineer-northwind-5001';
+  const okRes = await readItviecAttended(home, {
+    live: true,
+    search: 'AI Engineer',
+    now: READER_NOW,
+    hostCheck: makeLiveHostCheck(),
+    read: async () => ({
+      status: 'ok',
+      closedTab: true,
+      listUrl: 'https://itviec.com/it-jobs/ai-engineer',
+      listTitle: 'AI Engineer Jobs | ITviec',
+      jobs: [
+        { url: `https://itviec.com/it-jobs/${slug1}`, title: 'Senior AI Engineer', company: 'Northwind', location: 'Ho Chi Minh', workType: 'hybrid' },
+      ],
+      details: [
+        { url: `https://itviec.com/it-jobs/${slug1}`, description: LONG_ITVIEC_DESC },
+      ],
+    }),
+  });
+  assert.equal(okRes.exitCode, 0);
+  assert.equal(okRes.result.counts.new, 1);
+
+  let refusedErr = null;
+  await assert.rejects(
+    () => readItviecAttended(home, {
+      live: true,
+      search: 'AI Engineer',
+      now: READER_NOW,
+      hostCheck: makeLiveHostCheck(),
+      read: async () => ({
+        status: 'ok',
+        closedTab: true,
+        listUrl: 'https://itviec.com/companies/acme-tech?secret=SECRET_Q',
+        listTitle: 'SECRET_PAGE_TEXT',
+        jobs: [
+          { url: 'https://itviec.com/it-jobs/ignored-job-5002', title: 'Ignored', company: 'Acme', location: null, workType: null },
+        ],
+        details: [],
+      }),
+    }),
+    (err) => {
+      refusedErr = err;
+      return err instanceof UserError;
+    },
+  );
+  const refusedCli = safeCliError(refusedErr, { known: true });
+  assert.equal(refusedCli.includes('https://itviec.com/companies/acme-tech'), true);
+  assert.equal(refusedCli.includes('SECRET_PAGE_TEXT'), false);
+  assert.equal(refusedCli.includes('SECRET_Q'), false);
+  assert.equal(refusedCli.includes('[redacted-url]'), false);
+  assert.equal(Object.keys(readDocument(home, 'jobs').jobs).length, 1);
+
+  const offsiteStop = await readItviecAttended(home, {
+    live: true,
+    search: 'AI Engineer',
+    now: READER_NOW,
+    hostCheck: makeLiveHostCheck(),
+    read: async () => ({
+      status: 'offsite',
+      closedTab: true,
+      observedUrl: 'https://itviec.com/companies/acme-tech?token=SECRET_Q',
+      wallTitle: 'SECRET_WALL_TEXT',
+    }),
+  });
+  assert.equal(offsiteStop.exitCode, 3);
+  assert.equal(offsiteStop.result.reason.includes('(landed on https://itviec.com/companies/acme-tech)'), true);
+  assert.equal(offsiteStop.result.reason.includes('SECRET_Q'), false);
+  assert.equal(offsiteStop.result.reason.includes('SECRET_WALL_TEXT'), false);
+
+  for (const badObserved of ['https://evil.com/has space', `https://evil.com/${'a'.repeat(2005)}`]) {
+    const malformedOffsiteStop = await readItviecAttended(home, {
+      live: true,
+      search: 'AI Engineer',
+      now: READER_NOW,
+      hostCheck: makeLiveHostCheck(),
+      read: async () => ({
+        status: 'offsite',
+        closedTab: true,
+        observedUrl: badObserved,
+      }),
+    });
+    assert.equal(malformedOffsiteStop.exitCode, 3);
+    assert.equal(malformedOffsiteStop.result.reason.includes('landed on'), false);
+  }
+
+  const promptSearch = buildItviecReaderPrompt({ mode: 'search', keyword: 'AI Engineer', searchUrl: 'https://itviec.com/it-jobs?query=AI%20Engineer' });
+  assert.equal(promptSearch.includes('https://itviec.com/it-jobs/...'), true);
+  assert.equal(promptSearch.includes('https://itviec.com/viec-lam-it/...'), true);
+  assert.equal(promptSearch.includes('"observedUrl":"<observed URL>"'), true);
+});
+
+test('ITviec reader extracts all loaded list cards with salary, normalizes sign-in salary prompts, validates salary atomically, and reports card counts', async (t) => {
+  const home = makeItviecHome(t);
+  updateDocument(home, 'config', (config) => {
+    enableSource(config, 'itviec', READER_NOW);
+    config.sources.itviec.readerRiskAcceptedAt = READER_NOW;
+  });
+
+  const slug1 = 'ai-engineer-alpha-6001';
+  const slug2 = 'llm-engineer-beta-6002';
+  const slug3 = 'ml-engineer-gamma-6003';
+  const slug4 = 'ai-platform-delta-6004';
+  const slug5 = 'nlp-engineer-epsilon-6005';
+  const id1 = `itviec:${hashId(slug1)}`;
+  const id2 = `itviec:${hashId(slug2)}`;
+  const id3 = `itviec:${hashId(slug3)}`;
+  const id4 = `itviec:${hashId(slug4)}`;
+  const id5 = `itviec:${hashId(slug5)}`;
+
+  const multiRes = await readItviecAttended(home, {
+    live: true,
+    search: 'AI',
+    now: READER_NOW,
+    hostCheck: makeLiveHostCheck(),
+    read: async () => ({
+      status: 'ok',
+      closedTab: true,
+      listUrl: 'https://itviec.com/it-jobs/ai',
+      listTitle: 'AI Jobs | ITviec',
+      jobs: [
+        { url: `https://itviec.com/it-jobs/${slug1}`, title: 'UNTRUSTED_CARD_TITLE_1', company: 'Alpha Co', location: 'Ho Chi Minh', workType: 'hybrid', salary: 'Up to $3,000 SECRET_SALARY_MARKER' },
+        { url: `https://itviec.com/it-jobs/${slug2}`, title: 'LLM Engineer', company: 'Beta Co', location: 'Ha Noi', workType: 'onsite', salary: null },
+        { url: `https://itviec.com/it-jobs/${slug3}`, title: 'ML Engineer', company: 'Gamma Co', location: 'Da Nang', workType: 'remote', salary: 'Sign in to view salary' },
+        { url: `https://itviec.com/it-jobs/${slug4}`, title: 'AI Platform Engineer', company: 'Delta Co', location: 'Ho Chi Minh', workType: null, salary: 'Đăng nhập để xem mức lương' },
+        { url: `https://itviec.com/it-jobs/${slug5}`, title: 'NLP Engineer', company: 'Epsilon Co', location: 'Ho Chi Minh', workType: 'hybrid', salary: "You'll love it" },
+      ],
+      details: [
+        { url: `https://itviec.com/it-jobs/${slug1}`, salary: 'Sign in to view salary', description: LONG_ITVIEC_DESC },
+        { url: `https://itviec.com/it-jobs/${slug2}`, salary: '1,500 - 2,500 USD', description: LONG_ITVIEC_DESC },
+      ],
+    }),
+  });
+
+  assert.equal(multiRes.exitCode, 0);
+  assert.deepEqual(multiRes.result.counts, { listCards: 5, found: 5, detailsRead: 2, new: 5, seenAgain: 0, duplicate: 0, blocked: 0 });
+  assert.equal(multiRes.result.summary, 'Loaded list page had 5 job cards; opened 2 job pages.');
+  assert.equal(multiRes.result.next.startsWith('Use job list to see all saved job cards,'), true);
+  const serializedMulti = JSON.stringify(multiRes.result);
+  assert.equal(serializedMulti.includes('UNTRUSTED_CARD_TITLE_1'), false);
+  assert.equal(serializedMulti.includes('SECRET_SALARY_MARKER'), false);
+  assert.equal(serializedMulti.includes("You'll love it"), false);
+
+  const listed = listJobs(home);
+  assert.equal(listed.jobs.length, 5);
+  const byId = new Map(listed.jobs.map((job) => [job.id, job]));
+  assert.equal(byId.get(id1).salary, 'Up to $3,000 SECRET_SALARY_MARKER');
+  assert.equal(byId.get(id2).salary, '1,500 - 2,500 USD');
+  assert.equal(Object.hasOwn(byId.get(id3), 'salary'), false);
+  assert.equal(Object.hasOwn(byId.get(id4), 'salary'), false);
+  assert.equal(byId.get(id5).salary, "You'll love it");
+  assert.equal(showJob(home, id1).job.salary, 'Up to $3,000 SECRET_SALARY_MARKER');
+  assert.equal(showJob(home, id3).job.title, 'ML Engineer');
+  assert.equal(showJob(home, id3).job.url, `https://itviec.com/it-jobs/${slug3}`);
+  assert.equal(Object.hasOwn(showJob(home, id3).job, 'salary'), false);
+
+  const seenAgainRes = await readItviecAttended(home, {
+    live: true,
+    search: 'AI',
+    now: '2026-12-16T00:00:00.000Z',
+    hostCheck: makeLiveHostCheck(),
+    read: async () => ({
+      status: 'ok',
+      closedTab: true,
+      listUrl: 'https://itviec.com/it-jobs/ai',
+      listTitle: 'AI Jobs | ITviec',
+      jobs: [
+        { url: `https://itviec.com/it-jobs/${slug3}`, title: 'ML Engineer', company: 'Gamma Co', location: 'Da Nang', workType: 'remote', salary: 'Negotiable' },
+      ],
+      details: [
+        { url: `https://itviec.com/it-jobs/${slug3}`, description: LONG_ITVIEC_DESC },
+      ],
+    }),
+  });
+  assert.equal(seenAgainRes.exitCode, 0);
+  assert.deepEqual(seenAgainRes.result.counts, { listCards: 1, found: 1, detailsRead: 1, new: 0, seenAgain: 1, duplicate: 0, blocked: 0 });
+  assert.equal(seenAgainRes.result.summary, 'Loaded list page had only 1 job card; opened 1 job page.');
+  assert.equal(showJob(home, id3).job.salary, 'Negotiable');
+
+  const oneCardNoDetails = await readItviecAttended(home, {
+    live: true,
+    search: 'AI',
+    now: READER_NOW,
+    hostCheck: makeLiveHostCheck(),
+    read: async () => ({
+      status: 'ok',
+      closedTab: true,
+      listUrl: 'https://itviec.com/it-jobs/ai',
+      listTitle: 'AI Jobs | ITviec',
+      jobs: [
+        { url: `https://itviec.com/it-jobs/${slug4}`, title: 'AI Platform Engineer', company: 'Delta Co', location: 'Ho Chi Minh', workType: null },
+      ],
+      details: [],
+    }),
+  });
+  assert.equal(oneCardNoDetails.result.counts.listCards, 1);
+  assert.equal(oneCardNoDetails.result.counts.detailsRead, 0);
+  assert.equal(oneCardNoDetails.result.summary, 'Loaded list page had only 1 job card; opened 0 job pages.');
+
+  const emptyRes = await readItviecAttended(home, {
+    live: true,
+    search: 'AI',
+    now: READER_NOW,
+    hostCheck: makeLiveHostCheck(),
+    read: async () => ({
+      status: 'ok',
+      closedTab: true,
+      listUrl: 'https://itviec.com/it-jobs/ai',
+      listTitle: 'AI Jobs | ITviec',
+      jobs: [],
+      details: [],
+    }),
+  });
+  assert.equal(emptyRes.exitCode, 0);
+  assert.equal(emptyRes.result.counts.listCards, 0);
+  assert.equal(emptyRes.result.counts.detailsRead, 0);
+  assert.equal(emptyRes.result.summary, 'Loaded list page had 0 job cards; opened 0 job pages.');
+
+  const urlSlug = 'ai-single-url-6006';
+  const urlModeRes = await readItviecAttended(home, {
+    live: true,
+    url: `https://itviec.com/it-jobs/${urlSlug}`,
+    now: READER_NOW,
+    hostCheck: makeLiveHostCheck(),
+    read: async () => ({
+      status: 'ok',
+      closedTab: true,
+      job: {
+        url: `https://itviec.com/it-jobs/${urlSlug}`,
+        title: 'Single AI Engineer',
+        company: 'Zeta Co',
+        location: 'Ho Chi Minh',
+        workType: 'remote',
+        salary: 'Up to $4,000',
+        pageTitle: 'Single AI Engineer | ITviec',
+        description: LONG_ITVIEC_DESC,
+      },
+    }),
+  });
+  assert.equal(urlModeRes.exitCode, 0);
+  assert.equal(urlModeRes.result.counts.listCards, 0);
+  assert.equal(urlModeRes.result.counts.detailsRead, 1);
+  assert.equal(urlModeRes.result.summary, 'Opened 1 job page.');
+  assert.equal(showJob(home, `itviec:${hashId(urlSlug)}`).job.salary, 'Up to $4,000');
+
+  const atomicBeforeCount = Object.keys(readDocument(home, 'jobs').jobs).length;
+  const atomicUnimportedSlug = 'atomic-unimported-6007';
+  for (const badSalary of [123, 'Bad\u0007Salary', 'x'.repeat(201)]) {
+    await assert.rejects(
+      () => readItviecAttended(home, {
+        live: true,
+        search: 'AI',
+        now: READER_NOW,
+        hostCheck: makeLiveHostCheck(),
+        read: async () => ({
+          status: 'ok',
+          closedTab: true,
+          listUrl: 'https://itviec.com/it-jobs/ai',
+          listTitle: 'AI Jobs | ITviec',
+          jobs: [
+            { url: `https://itviec.com/it-jobs/${atomicUnimportedSlug}`, title: 'Atomic Job', company: 'Atomic Co', location: null, workType: null, salary: badSalary },
+          ],
+          details: [],
+        }),
+      }),
+      UserError,
+    );
+    await assert.rejects(
+      () => readItviecAttended(home, {
+        live: true,
+        search: 'AI',
+        now: READER_NOW,
+        hostCheck: makeLiveHostCheck(),
+        read: async () => ({
+          status: 'ok',
+          closedTab: true,
+          listUrl: 'https://itviec.com/it-jobs/ai',
+          listTitle: 'AI Jobs | ITviec',
+          jobs: [
+            { url: `https://itviec.com/it-jobs/${atomicUnimportedSlug}`, title: 'Atomic Job', company: 'Atomic Co', location: null, workType: null, salary: '$2,000' },
+          ],
+          details: [
+            { url: `https://itviec.com/it-jobs/${atomicUnimportedSlug}`, salary: badSalary, description: LONG_ITVIEC_DESC },
+          ],
+        }),
+      }),
+      UserError,
+    );
+  }
+  assert.equal(Object.keys(readDocument(home, 'jobs').jobs).length, atomicBeforeCount);
+
+  const promptSearch = buildItviecReaderPrompt({ mode: 'search', keyword: 'LLM', searchUrl: 'https://itviec.com/it-jobs?query=LLM' });
+  assert.match(promptSearch, /extract EVERY job card visible/i);
+  assert.match(promptSearch, /mcp__claude-in-chrome__read_page/);
+  assert.match(promptSearch, /"salary"/);
+  assert.match(promptSearch, /Do NOT load extra list pages, click pagination or filters, or scroll beyond the loaded first list page/i);
+  assert.match(promptSearch, /at most 2 canonical job detail pages/i);
+  assert.match(promptSearch, /never invent cards/i);
 });

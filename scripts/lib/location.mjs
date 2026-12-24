@@ -893,3 +893,230 @@ export function evaluateWorkTypePlace({ location, description = null, workType, 
   }
   return { status: 'pass', countries, restrictedCountries };
 }
+
+const CITY_ALIASES = new Map([
+  ['hochiminh', { key: 'hochiminh', label: 'Ho Chi Minh City' }],
+  ['hochiminhcity', { key: 'hochiminh', label: 'Ho Chi Minh City' }],
+  ['hcmc', { key: 'hochiminh', label: 'Ho Chi Minh City' }],
+  ['hcm', { key: 'hochiminh', label: 'Ho Chi Minh City' }],
+  ['tphcm', { key: 'hochiminh', label: 'Ho Chi Minh City' }],
+  ['saigon', { key: 'hochiminh', label: 'Ho Chi Minh City' }],
+  ['tphochiminh', { key: 'hochiminh', label: 'Ho Chi Minh City' }],
+  ['thanhphohochiminh', { key: 'hochiminh', label: 'Ho Chi Minh City' }],
+  ['hanoi', { key: 'hanoi', label: 'Hanoi' }],
+  ['hn', { key: 'hanoi', label: 'Hanoi' }],
+  ['thudohanoi', { key: 'hanoi', label: 'Hanoi' }],
+  ['danang', { key: 'danang', label: 'Da Nang' }],
+  ['dn', { key: 'danang', label: 'Da Nang' }],
+  ['haiphong', { key: 'haiphong', label: 'Hai Phong' }],
+  ['cantho', { key: 'cantho', label: 'Can Tho' }],
+  ['bengaluru', { key: 'bengaluru', label: 'Bengaluru' }],
+  ['bangalore', { key: 'bengaluru', label: 'Bengaluru' }],
+  ['newyork', { key: 'newyork', label: 'New York' }],
+  ['newyorkcity', { key: 'newyork', label: 'New York' }],
+  ['nyc', { key: 'newyork', label: 'New York' }],
+  ['sanfrancisco', { key: 'sanfrancisco', label: 'San Francisco' }],
+  ['sf', { key: 'sanfrancisco', label: 'San Francisco' }],
+  ['munich', { key: 'munich', label: 'Munich' }],
+  ['munchen', { key: 'munich', label: 'Munich' }],
+  ['cologne', { key: 'cologne', label: 'Cologne' }],
+  ['koln', { key: 'cologne', label: 'Cologne' }],
+  ['gurugram', { key: 'gurugram', label: 'Gurugram' }],
+  ['gurgaon', { key: 'gurugram', label: 'Gurugram' }],
+  ['hongkong', { key: 'hongkong', label: 'Hong Kong' }],
+  ['hk', { key: 'hongkong', label: 'Hong Kong' }],
+  ['singapore', { key: 'singapore', label: 'Singapore' }],
+  ['sg', { key: 'singapore', label: 'Singapore' }],
+]);
+
+const CITY_STATE_KEYS = new Set(['singapore', 'hongkong']);
+
+const DISTRICT_EXACT_NAMES = new Set([
+  'binh thanh',
+  'tan binh',
+  'phu nhuan',
+  'go vap',
+  'cau giay',
+  'ba dinh',
+  'dong da',
+  'thanh xuan',
+  'hoan kiem',
+  'hai ba trung',
+]);
+
+function stripCityDecorations(text) {
+  let plain = foldPlain(cleanText(text));
+  if (!plain) return '';
+  plain = plain.replace(/^(?:tp\.\s*|tp\s+|thanh\s+pho\s+|city\s+of\s+|greater\s+|metropolitan\s+|metro\s+)+/, '');
+  plain = plain.replace(/(?:\s+metropolitan\s+area|\s+city|\s+area|\s+metro|\s+region)+$/, '');
+  return plain.trim();
+}
+
+export function canonicalCityKey(text) {
+  const stripped = stripCityDecorations(text);
+  if (!stripped) return '';
+  const compact = stripped.replace(/[^\p{L}\p{N}]+/gu, '');
+  if (!compact) return '';
+  return CITY_ALIASES.get(compact)?.key ?? compact;
+}
+
+export function canonicalCityLabel(text) {
+  const cleaned = cleanText(text);
+  if (!cleaned) return '';
+  const key = canonicalCityKey(cleaned);
+  if (!key) return '';
+  const alias = CITY_ALIASES.get(key);
+  if (alias) return alias.label;
+  return cleaned
+    .replace(/^(?:tp\.?\s+|thành\s+phố\s+|thanh\s+pho\s+|city\s+of\s+|greater\s+|metropolitan\s+|metro\s+)/i, '')
+    .replace(/\s+(?:metropolitan\s+area|city|area|metro|region)$/i, '')
+    .trim() || cleaned;
+}
+
+function isDistrictToken(part) {
+  const words = foldWords(part);
+  if (!words) return false;
+  if (/^(?:district|quan)\s+(?:\d+|[a-z]+)$/.test(words)) return true;
+  if (/^q\s*\d+$/.test(words)) return true;
+  if (/^(?:ward|phuong)\s+.+$/.test(words)) return true;
+  return DISTRICT_EXACT_NAMES.has(words);
+}
+
+function isPureCountryOrRegionToken(part) {
+  const trimmed = cleanText(part);
+  if (!trimmed) return true;
+  const key = canonicalCityKey(trimmed);
+  if (CITY_STATE_KEYS.has(key)) return false;
+  const folded = foldForMatch(trimmed);
+  if (!folded || WORK_MODE_TOKENS.has(folded)) return true;
+  if (/^[A-Z]{2,3}$/.test(trimmed)) {
+    if (EXPLICIT_SHORT_CODES.has(trimmed) || countryCode(trimmed)) return true;
+  }
+  if (countryCode(trimmed)) return true;
+  if (isRegionName(trimmed) || detectRegions(trimmed).length > 0) {
+    const words = foldWords(trimmed).replace(/\b(?:apac|sea|emea|europe|european|eu|anz|latam|americas|north america|southeast asia|south east asia|asia pacific|worldwide|global|anywhere)\b/g, '').trim();
+    if (!words) return true;
+  }
+  return false;
+}
+
+function isPureStateToken(part, hasPriorCity) {
+  const trimmed = cleanText(part);
+  if (!trimmed) return false;
+  const key = canonicalCityKey(trimmed);
+  if (CITY_ALIASES.has(key)) return false;
+  if (/^[A-Z]{2,3}$/.test(trimmed) && stateCodeCountries(trimmed).length > 0) return true;
+  const stateHits = stateNameCountries(trimmed);
+  if (stateHits.length > 0 && (hasPriorCity || !CITY_COUNTRIES.has(foldForMatch(trimmed)))) {
+    return true;
+  }
+  return false;
+}
+
+function extractCitiesFromPlaceText(rawText) {
+  const cleaned = cleanText(rawText);
+  if (!cleaned) return [];
+  const normalized = cleaned
+    .replace(/\(([^)]*)\)/g, ' | $1 | ')
+    .replace(/\s+(?:or|and|&|hoac|hoặc)\s+/gi, ' | ');
+  const segments = normalized
+    .split(/\s*(?:;|\||\n|\/)\s*|\s+[-–—]\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const found = new Map();
+  for (const seg of segments) {
+    const parts = seg
+      .split(',')
+      .map((p) => stripWorkModes(p).replace(/^(?:in|at|tai|tại|o|ở)\s+/i, '').replace(/[.,;:!?]+$/g, '').trim())
+      .filter(Boolean);
+    let segHasCity = false;
+    for (const part of parts) {
+      if (isDistrictToken(part)) continue;
+      if (isPureCountryOrRegionToken(part)) continue;
+      if (isPureStateToken(part, segHasCity)) continue;
+      const key = canonicalCityKey(part);
+      if (!key) continue;
+      if (!found.has(key)) {
+        found.set(key, { key, label: canonicalCityLabel(part) });
+      }
+      segHasCity = true;
+    }
+  }
+  return [...found.values()];
+}
+
+const DESCRIPTION_CITY_LABELED_RE = /^(?:[-*•]\s*)?(?:work\s*location|workplace|office(?:\s+location)?|location|dia\s+diem\s+lam\s+viec|noi\s+lam\s+viec)\s*:\s*(.+)$/i;
+const DESCRIPTION_CITY_INLINE_RE = /\b(?:hybrid\s+(?:in|at)|based\s+in|office\s+in|working\s+at\s+(?:our|the))\s+([a-z0-9\u00c0-\u024f\u1e00-\u1eff\s.,/&()-]{2,80}?)(?=\s+(?:office\b|\d+\s*days?|one\s+day|two\s+days|three\s+days|four\s+days|five\s+days|per\s+week|a\s+week|with\b|for\b|where\b)|[.;!\n()]|$)/gi;
+
+function extractDescriptionCities(description) {
+  if (typeof description !== 'string' || !description.trim()) return [];
+  const found = new Map();
+  const addCities = (placeText) => {
+    for (const city of extractCitiesFromPlaceText(placeText)) {
+      if (!found.has(city.key)) found.set(city.key, city);
+    }
+  };
+  for (const rawLine of description.split(/\r?\n|(?<=[.!?])\s+/)) {
+    const line = cleanText(rawLine);
+    if (!line) continue;
+    const foldedLine = foldPlain(line);
+    if (/\b(?:headquartered|headquarters|hq|founded)\s+in\b/.test(foldedLine)) continue;
+    const labeled = line.match(DESCRIPTION_CITY_LABELED_RE) ?? foldedLine.match(DESCRIPTION_CITY_LABELED_RE);
+    if (labeled) {
+      addCities(labeled[1]);
+      continue;
+    }
+    DESCRIPTION_CITY_INLINE_RE.lastIndex = 0;
+    for (const m of line.matchAll(DESCRIPTION_CITY_INLINE_RE)) {
+      addCities(m[1]);
+    }
+  }
+  return [...found.values()];
+}
+
+export function extractJobCities({ location, description = null } = {}) {
+  const locationCities = extractCitiesFromPlaceText(location);
+  const descriptionCities = extractDescriptionCities(description);
+  return {
+    cities: locationCities.length > 0 ? locationCities : descriptionCities,
+    locationCities,
+    descriptionCities,
+  };
+}
+
+export function workTypeCitiesFor(search, type) {
+  const raw = search?.workTypeCities;
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'object' || Array.isArray(raw)) return [];
+  if (typeof type !== 'string' || !Object.hasOwn(raw, type) || raw[type] === undefined) return null;
+  const entry = raw[type];
+  if (!Array.isArray(entry)) return [];
+  return entry.filter((item) => typeof item === 'string');
+}
+
+export function evaluateWorkTypeCities({ location, description = null, workType: _workType, allowedCities }) {
+  const allowedMap = new Map();
+  for (const raw of Array.isArray(allowedCities) ? allowedCities : []) {
+    if (typeof raw !== 'string') continue;
+    const key = canonicalCityKey(raw);
+    if (!key) continue;
+    if (!allowedMap.has(key)) allowedMap.set(key, canonicalCityLabel(raw));
+  }
+  const { cities, locationCities, descriptionCities } = extractJobCities({ location, description });
+  if (allowedMap.size === 0 || cities.length === 0) {
+    return { status: 'unknown', cities, matchedCities: [], unmatchedCities: [], conflictCities: [] };
+  }
+  const matchedCities = cities.filter((city) => allowedMap.has(city.key));
+  const unmatchedCities = cities.filter((city) => !allowedMap.has(city.key));
+  if (matchedCities.length === 0) {
+    return { status: 'fail', cities, matchedCities, unmatchedCities, conflictCities: [] };
+  }
+  if (unmatchedCities.length > 0) {
+    return { status: 'unknown', cities, matchedCities, unmatchedCities, conflictCities: [] };
+  }
+  if (locationCities.length > 0 && descriptionCities.length > 0 && !descriptionCities.some((city) => allowedMap.has(city.key))) {
+    return { status: 'unknown', cities, matchedCities, unmatchedCities, conflictCities: descriptionCities };
+  }
+  return { status: 'pass', cities, matchedCities, unmatchedCities: [], conflictCities: [] };
+}

@@ -1223,6 +1223,18 @@ export function applySuggestion(home, suggestionId, { confirmed = false, profile
       if (Object.keys(kept).length > 0) updatedSearch.workTypeCountries = kept;
       else delete updatedSearch.workTypeCountries;
     }
+    if (
+      suggestion.previewChange.workTypes
+      && updatedSearch.workTypeCities
+      && typeof updatedSearch.workTypeCities === 'object'
+      && !Array.isArray(updatedSearch.workTypeCities)
+    ) {
+      const keptCities = Object.fromEntries(
+        Object.entries(updatedSearch.workTypeCities).filter(([type]) => suggestion.previewChange.workTypes.includes(type)),
+      );
+      if (Object.keys(keptCities).length > 0) updatedSearch.workTypeCities = keptCities;
+      else delete updatedSearch.workTypeCities;
+    }
     const updatedInput = {
       id: targetProfile.id,
       name: targetProfile.name,

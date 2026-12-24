@@ -16,7 +16,7 @@ const NAMED_ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp:
 const COMPANY_CLASSES = ['job-card-container__primary-description', 'job-card-container__company-name', 'artdeco-entity-lockup__subtitle', 'base-search-card__subtitle'];
 const LOCATION_CLASSES = ['job-card-container__metadata-item', 'job-search-card__location', 'job-card-container__metadata-wrapper', 'artdeco-entity-lockup__caption'];
 const WORK_TYPE_TEXT = { remote: 'remote', hybrid: 'hybrid', 'on-site': 'onsite', onsite: 'onsite' };
-const OTHER_DESCRIPTIVE_FIELDS = ['url', 'title', 'company', 'location', 'postedAt', 'easyApply'];
+const OTHER_DESCRIPTIVE_FIELDS = ['url', 'title', 'company', 'location', 'salary', 'postedAt', 'easyApply'];
 const MAX_TITLE = 300;
 const MAX_COMPANY = 200;
 const MAX_LOCATION = 200;
@@ -474,6 +474,7 @@ export function mergeJobs(doc, found, { now, blocklist = [], appliedIds = [] }) 
     if (obs.conflict || obs.workType !== null) job.workTypeObservedAt = now;
     if (obs.origin === 'manual' && (obs.conflict || obs.workType !== null)) job.workTypeOrigin = 'manual';
     if (card.origin === 'manual') job.origin = 'manual';
+    if (typeof card.salary === 'string' && card.salary) job.salary = card.salary;
     if (card.board !== undefined) job.board = card.board;
     if (typeof card.site === 'string' && card.site && typeof card.siteLabel === 'string' && card.siteLabel) {
       job.site = card.site;
@@ -498,6 +499,7 @@ export function mergeJobs(doc, found, { now, blocklist = [], appliedIds = [] }) 
       title: job.title,
       company: job.company,
       location: job.location,
+      ...(job.salary ? { salary: job.salary } : {}),
       url: job.url,
       profileIds: [...job.profileIds],
       ...(typeof job.directApply === 'boolean' ? { directApply: job.directApply } : {}),

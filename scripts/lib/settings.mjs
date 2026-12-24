@@ -2,10 +2,10 @@ import { chmodSync, closeSync, copyFileSync, existsSync, openSync, readSync, sta
 import { join, resolve } from 'node:path';
 import { BOARD_LOCATION_FILTERS, BOARD_PRESETS, getBoardPreset } from './board-presets.mjs';
 import { CASE_REFUSED, CAUTIOUS_LIMIT_NOTE, linkedinDiscoveryGapStatus, linkedinPageBudgetStatus, linkedinRestStatus } from './linkedin-guard.mjs';
-import { parseCountryInput } from './countries.mjs';
+import { countryCode, isRegionName, parseCountryInput } from './countries.mjs';
 import { EXCLUDABLE_LEVELS } from './firm-limits.mjs';
 import { placeMatches } from './jobs.mjs';
-import { locationCountries, searchWorkTypes } from './location.mjs';
+import { canonicalCityKey, detectRegions, locationCountries, searchWorkTypes } from './location.mjs';
 import { parseSearchUrl } from './search-url.mjs';
 import { BOARD_NAME, BOARD_REGIONS, BOARD_SOURCES, SOURCES, VN_SOURCES } from './sources.mjs';
 import { UserError, browserSessions } from './store.mjs';
@@ -272,6 +272,80 @@ function parseWorkTypeCountries(raw, { workTypes, firmLimits, locations }) {
   return out;
 }
 
+const CITY_CONTROL_CHAR_RE = /[\u0000-\u001f\u007f\p{Cf}]/u;
+const BROAD_PLACE_TOKENS = new Set(['worldwide', 'global', 'anywhere', 'remote', 'hybrid', 'onsite']);
+
+function parseCitiesList(raw, label, { allowedCountries = null, max = 20 } = {}) {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > max) {
+    throw new UserError(`${label} must be a list of 1 to ${max} city names.`);
+  }
+  const out = [];
+  const seenKeys = new Set();
+  for (const item of raw) {
+    if (typeof item !== 'string' || !item.trim()) {
+      throw new UserError(`Each ${label} entry must be a non-empty city name.`);
+    }
+    const trimmed = item.trim();
+    if (trimmed.length > 80) {
+      throw new UserError(`Each ${label} entry must be at most 80 characters.`);
+    }
+    if (CITY_CONTROL_CHAR_RE.test(trimmed)) {
+      throw new UserError(`Each ${label} entry cannot contain control or invisible formatting characters.`);
+    }
+    const key = canonicalCityKey(trimmed);
+    if (!key) {
+      throw new UserError(`Unrecognized city "${trimmed}" in ${label}.`);
+    }
+    const isCityState = key === 'singapore' || key === 'hongkong';
+    if (!isCityState) {
+      if (countryCode(trimmed) || parseCountryInput(trimmed)) {
+        throw new UserError(`"${trimmed}" in ${label} is a country, not a city; use search.workTypeCountries for country limits.`);
+      }
+      if (isRegionName(trimmed) || detectRegions(trimmed).length > 0 || BROAD_PLACE_TOKENS.has(key)) {
+        throw new UserError(`"${trimmed}" in ${label} is a region or broad place, not a city; use search.workTypeCountries for country limits.`);
+      }
+    }
+    if (Array.isArray(allowedCountries) && allowedCountries.length > 0) {
+      const resolvedCountries = locationCountries(trimmed);
+      if (resolvedCountries.length === 1 && !allowedCountries.includes(resolvedCountries[0])) {
+        throw new UserError(`City "${trimmed}" in ${label} is in ${resolvedCountries[0]}, which is excluded by search.workTypeCountries.`);
+      }
+    }
+    if (!seenKeys.has(key)) {
+      seenKeys.add(key);
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
+
+function parseWorkTypeCities(raw, { workTypes, firmLimits, workTypeCountries }) {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new UserError('search.workTypeCities must be an object.');
+  }
+  const keys = Object.keys(raw);
+  if (keys.length === 0) return undefined;
+  const out = {};
+  for (const type of keys) {
+    if (!WORK_TYPES.includes(type)) {
+      throw new UserError(`search.workTypeCities has unknown work type "${type}"; expected one of: ${WORK_TYPES.join(', ')}.`);
+    }
+    if (raw[type] === undefined) continue;
+    if (!workTypes.includes(type)) {
+      throw new UserError(`search.workTypeCities.${type} requires "${type}" to be listed in search.workTypes.`);
+    }
+    out[type] = parseCitiesList(raw[type], `search.workTypeCities.${type}`, {
+      allowedCountries: workTypeCountries?.[type] ?? null,
+    });
+  }
+  if (Object.keys(out).length === 0) return undefined;
+  if (firmLimits?.workType === false) {
+    throw new UserError('search.workTypeCities cannot be used when search.firmLimits.workType is false, because the rule would not be enforced.');
+  }
+  return out;
+}
+
 function parseFirmLimits(raw, { locations, workTypes, seniority, minSalary: parsedMinSalary }) {
   if (raw === undefined || raw === null) return undefined;
   if (typeof raw !== 'object' || Array.isArray(raw)) throw new UserError('search.firmLimits must be an object.');
@@ -443,6 +517,11 @@ export function upsertProfile(doc, input, now = new Date().toISOString(), { loca
     firmLimits,
     locations: parsedLocations,
   });
+  const workTypeCities = parseWorkTypeCities(search.workTypeCities, {
+    workTypes: parsedWorkTypes,
+    firmLimits,
+    workTypeCountries,
+  });
   const profile = {
     id,
     name,
@@ -465,6 +544,7 @@ export function upsertProfile(doc, input, now = new Date().toISOString(), { loca
       minSalary: parsedMinSalary,
       ...(firmLimits !== undefined ? { firmLimits } : {}),
       ...(workTypeCountries !== undefined ? { workTypeCountries } : {}),
+      ...(workTypeCities !== undefined ? { workTypeCities } : {}),
       ...(parsedExcludedLevels.length > 0 ? { excludedLevels: parsedExcludedLevels } : {}),
       ...(parsedWorkRightCountries !== undefined ? { workRightCountries: parsedWorkRightCountries } : {}),
     },
