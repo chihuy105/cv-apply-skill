@@ -7,7 +7,10 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { writePrivateJson } from '../scripts/lib/apply.mjs';
 import {
+  CHECK_COMMANDS,
+  CHECK_CONNECTOR_TOOLS,
   CLI_OPTIONS,
+  REFUSED_COMMAND_REASON,
   SCHEDULED_COMMANDS,
   SCHEDULED_CONNECTOR_TOOLS,
   checkScheduledCommand,
@@ -25,6 +28,7 @@ const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url
 const run = (rest) => `node "${SCRIPT}" ${rest}`;
 const bash = (command, extra = {}) => ({ tool_name: 'Bash', tool_input: { command, ...extra } });
 const decide = (input) => decideToolUse(input, PATHS).decision;
+const decideCheck = (input) => decideToolUse(input, PATHS, { check: true }).decision;
 
 function makeHome(t) {
   const dir = mkdtempSync(join(tmpdir(), 'cv-apply-guard-'));
@@ -154,7 +158,7 @@ const REFUSED_COMMANDS = [
   'autopilot on', 'autopilot off', 'autopilot preview', 'autopilot preview --plain', 'cap set 1', 'detail set 1', 'profile list', 'profile remove p', 'applicant show', 'applicant set',
   'inbox status', 'inbox claim greenhouse:1', 'source on itviec', 'source read itviec --live --search react', 'source read itviec --live --accept-risk --url https://itviec.com/x', 'board add lever x', 'blocklist add x', 'cv local add /tmp/x.pdf',
   'connector open', 'linkedin resume --network-changed', 'schedule on --time 09:00', 'schedule off', 'schedule run', 'schedule approve',
-  'schedule status', 'discover plan', 'init',
+  'schedule approve check', 'schedule check', 'schedule status', 'discover plan', 'init',
 ];
 
 for (const command of REFUSED_COMMANDS) {
@@ -346,4 +350,103 @@ test('in a scheduled run send takes only an unattended plan without an inbox cla
   assert.match(send({ ...SEND_INPUT, inboxClaim: { attemptId: 'a' } }).stderr, /no CVBuilderKit job inbox approval/);
   assert.doesNotMatch(send({ ...SEND_INPUT, inboxClaim: { attemptId: 'a' } }, {}).stderr, /scheduled run/);
   assert.doesNotMatch(send({ ...SEND_INPUT, inboxClaim: null }).stderr, /scheduled run/);
+});
+
+const CHECK_WORDS = new Set(CHECK_COMMANDS.map((entry) => entry.words.join(' ')));
+
+test('in check mode the hook allows only the check commands and refuses all others', () => {
+  for (const entry of SCHEDULED_COMMANDS) {
+    const decision = decideToolUse(bash(normalForm(entry)), PATHS, { check: true });
+    if (CHECK_WORDS.has(entry.words.join(' '))) {
+      assert.equal(decision.decision, 'allow', entry.words.join(' '));
+    } else {
+      assert.equal(decision.decision, 'deny', entry.words.join(' '));
+      assert.equal(decision.reason, REFUSED_COMMAND_REASON);
+    }
+  }
+  for (const [name, command] of Object.entries(REFUSED_SHAPES)) {
+    assert.equal(decideCheck(bash(command)), 'deny', name);
+  }
+  for (const command of REFUSED_COMMANDS) {
+    assert.equal(decideCheck(bash(run(command))), 'deny', command);
+    assert.equal(decideCheck(bash(run(`${command} <<'JSON'\n{}\nJSON`))), 'deny', command);
+  }
+  for (const command of ['status --help', 'apply account --bind', 'autopilot preflight --network']) {
+    assert.equal(decideCheck(bash(run(command))), 'deny', command);
+  }
+  assert.equal(decideCheck(bash(run('status --browser agent-browser'))), 'allow');
+  assert.equal(decideCheck(bash(run("apply account <<'JSON'\n{\"account\":{\"email\":\"check@example.com\"}}\nJSON"))), 'allow');
+});
+
+test('in check mode only list_cvs is allowed among connector tools, and CHECK_COMMANDS matches SCHEDULED_COMMANDS', () => {
+  for (const name of SCHEDULED_CONNECTOR_TOOLS) {
+    assert.equal(decideCheck({ tool_name: name, tool_input: {} }), CHECK_CONNECTOR_TOOLS.includes(name) ? 'allow' : 'deny', name);
+  }
+  assert.equal(decideCheck({ tool_name: 'Agent', tool_input: { subagent_type: 'cv-apply-reviewer' } }), 'allow');
+  assert.equal(decideCheck({ tool_name: 'Skill', tool_input: { skill: 'cv-apply:cv-apply' } }), 'allow');
+  assert.equal(decideCheck({ tool_name: 'Read', tool_input: { file_path: '/x' } }), null);
+  assert.equal(decideCheck({ tool_name: 'ToolSearch', tool_input: { query: 'x' } }), null);
+
+  assert.ok(Object.isFrozen(CHECK_COMMANDS));
+  assert.ok(Object.isFrozen(CHECK_CONNECTOR_TOOLS));
+  for (const entry of CHECK_COMMANDS) {
+    assert.ok(Object.isFrozen(entry) && Object.isFrozen(entry.words) && Object.isFrozen(entry.options));
+    const scheduled = SCHEDULED_COMMANDS.find((item) => item.words.join(' ') === entry.words.join(' '));
+    assert.ok(scheduled, entry.words.join(' '));
+    assert.equal(entry.args, scheduled.args);
+    assert.equal(entry.heredoc, scheduled.heredoc);
+    for (const option of entry.options) assert.ok(scheduled.options.includes(option), option);
+  }
+});
+
+test('the CLI with CV_APPLY_SCHEDULED_CHECK=1 refuses non-check commands and changes nothing', (t) => {
+  const { dir, home } = makeHome(t);
+  const configBefore = readDocument(home, 'config');
+  const checkEnv = { CV_APPLY_SCHEDULED_CHECK: '1' };
+  for (const entry of SCHEDULED_COMMANDS) {
+    if (CHECK_WORDS.has(entry.words.join(' '))) continue;
+    const args = [
+      ...entry.words,
+      ...(entry.args > 0 ? ['greenhouse:101'] : []),
+      ...(entry.words.join(' ') === 'cv job-copy plan' ? ['--unattended'] : []),
+    ];
+    const refused = runCli(home, dir, args, entry.heredoc ? '{}' : '', checkEnv);
+    assert.equal(refused.status, 2, args.join(' '));
+    assert.match(refused.stderr, /schedule check/);
+  }
+  assert.deepEqual(readDocument(home, 'config'), configBefore);
+  assert.equal(runCli(home, dir, ['status', '--browser', 'agent-browser'], '', checkEnv).status, 0);
+  assert.equal(runCli(home, dir, ['apply', 'account'], '{"account":{"email":"check@example.com"}}', checkEnv).status, 0);
+});
+
+test('schedule approve check enters check mode without env and unknown approve subcommand exits 2', () => {
+  const sendCmd = `node "${cliPath}" apply send greenhouse:101 <<'JSON'\n{"account":{"email":"check@example.com"}}\nJSON\n`;
+  const env = { ...process.env, CV_APPLY_HOME: '/nonexistent/cv-apply-home' };
+  delete env.CV_APPLY_SCHEDULED_RUN;
+  delete env.CV_APPLY_SCHEDULED_CHECK;
+  const denied = spawnSync(process.execPath, [cliPath, 'schedule', 'approve', 'check'], {
+    encoding: 'utf8',
+    input: JSON.stringify(bash(sendCmd)),
+    env,
+  });
+  assert.equal(denied.status, 0, denied.stderr);
+  const output = JSON.parse(denied.stdout).hookSpecificOutput;
+  assert.equal(output.permissionDecision, 'deny');
+  assert.equal(output.permissionDecisionReason, REFUSED_COMMAND_REASON);
+
+  const allowed = spawnSync(process.execPath, [cliPath, 'schedule', 'approve', 'check'], {
+    encoding: 'utf8',
+    input: JSON.stringify(bash(`node "${cliPath}" status`)),
+    env,
+  });
+  assert.equal(allowed.status, 0, allowed.stderr);
+  assert.equal(JSON.parse(allowed.stdout).hookSpecificOutput.permissionDecision, 'allow');
+
+  const bad = spawnSync(process.execPath, [cliPath, 'schedule', 'approve', 'other'], {
+    encoding: 'utf8',
+    input: JSON.stringify(bash(`node "${cliPath}" status`)),
+    env,
+  });
+  assert.equal(bad.status, 2);
+  assert.equal(bad.stdout.includes('allow'), false);
 });

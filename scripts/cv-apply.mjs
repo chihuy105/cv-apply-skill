@@ -130,6 +130,7 @@ import { runPractice } from './lib/practice.mjs';
 import { scheduleOff, scheduleOn, scheduleStatus, scheduleSummary, scheduleWait } from './lib/schedule.mjs';
 import { CLI_OPTIONS, assertScheduledFill, assertScheduledSend, checkScheduledCommand, decideToolUse } from './lib/schedule-guard.mjs';
 import { runSchedule } from './lib/schedule-run.mjs';
+import { runScheduleCheck } from './lib/schedule-check.mjs';
 
 const MAX_HOOK_INPUT_BYTES = 2 * 1024 * 1024;
 
@@ -198,6 +199,7 @@ const USAGE = `Usage: cv-apply <command>
   schedule on --time <HH:MM> [--any-network]  (macOS with Claude Code: starts one autopilot round every day; only after the user asked for it)
   schedule off                (removes the daily job and stops a running scheduled round)
   schedule status             (read-only: whether the daily job is set and loaded, and what the last rounds did)
+  schedule check              (macOS with Claude Code: starts the same session as a daily round, which can only look, and says what works; sends nothing)
   schedule wait --until <ISO time>  (waits at most 30 minutes, for a scheduled round)
   schedule run / schedule approve  (started by the daily job, not by hand)
   applicant show
@@ -489,10 +491,10 @@ function readAccountStdin(label) {
   return parsed;
 }
 
-function approveToolUse() {
+function approveToolUse(check) {
   try {
     const input = parseJson(readBoundedStdin(MAX_HOOK_INPUT_BYTES, 'The hook input'), 'The hook input');
-    const { decision, reason } = decideToolUse(input, { scriptPath: realpathSync(fileURLToPath(import.meta.url)), nodePath: process.execPath });
+    const { decision, reason } = decideToolUse(input, { scriptPath: realpathSync(fileURLToPath(import.meta.url)), nodePath: process.execPath }, { check });
     if (decision) {
       const hookSpecificOutput = {
         hookEventName: 'PreToolUse',
@@ -511,9 +513,15 @@ function approveToolUse() {
 async function run(argv) {
   const { values, positionals } = parseArgs({ args: argv, allowPositionals: true, options: CLI_OPTIONS });
   const [command, sub, ...rest] = positionals;
-  if (command === 'schedule' && sub === 'approve' && rest.length === 0) return approveToolUse();
-  const scheduledRun = process.env.CV_APPLY_SCHEDULED_RUN === '1';
-  if (scheduledRun) checkScheduledCommand(positionals, values);
+  if (command === 'schedule' && sub === 'approve') {
+    if (rest.length === 0 || (rest.length === 1 && rest[0] === 'check')) {
+      return approveToolUse(rest[0] === 'check' || process.env.CV_APPLY_SCHEDULED_CHECK === '1');
+    }
+    throw usage();
+  }
+  const scheduledCheck = process.env.CV_APPLY_SCHEDULED_CHECK === '1';
+  const scheduledRun = process.env.CV_APPLY_SCHEDULED_RUN === '1' || scheduledCheck;
+  if (scheduledRun) checkScheduledCommand(positionals, values, { check: scheduledCheck });
   if (!command || values.help) {
     process.stdout.write(`${USAGE}\n`);
     return 0;
@@ -1097,6 +1105,11 @@ async function run(argv) {
       if (sub === 'status') {
         print(scheduleStatus(home));
         return 0;
+      }
+      if (sub === 'check') {
+        const { exitCode, ...result } = await runScheduleCheck(home, { readState });
+        print(result);
+        return exitCode;
       }
       if (sub === 'wait') {
         print(await scheduleWait({ until: values.until }));

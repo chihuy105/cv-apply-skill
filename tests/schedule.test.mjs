@@ -9,6 +9,15 @@ import { fileURLToPath } from 'node:url';
 import { addHold, writePrivateJson } from '../scripts/lib/apply.mjs';
 import { autopilotReadiness, reportAutopilot } from '../scripts/lib/autopilot.mjs';
 import {
+  CONNECTOR_PREFIX,
+  REFUSED_COMMAND_REASON,
+  REVIEWER_AGENT,
+  SCHEDULED_CONNECTOR_TOOLS,
+  SKILL_NAME,
+} from '../scripts/lib/schedule-guard.mjs';
+import { runScheduleCheck } from '../scripts/lib/schedule-check.mjs';
+import {
+  AGENT_TOOLS,
   MAX_JOB_LOG_BYTES,
   MAX_STREAM_LINE,
   buildAgentCommand,
@@ -17,6 +26,7 @@ import {
 } from '../scripts/lib/schedule-run.mjs';
 import {
   NETWORK_LOOKUP_URL,
+  jobPath,
   lookupOperator,
   readSchedule,
   renderPlist,
@@ -1073,4 +1083,324 @@ test('the CLI handles the schedule commands without reaching the real system', (
   assert.equal(JSON.parse(cli('autopilot', 'off').stdout).schedule, undefined);
   scheduled(world);
   assert.match(JSON.parse(cli('autopilot', 'off').stdout).schedule, /schedule off removes the job/);
+});
+
+test('the check command differs from the real round only in prompt, system prompt, hook arg and env flag', () => {
+  const env = { HOME: '/h', USER: 'u', PATH: '/bin', CLAUDE_CONFIG_DIR: '/cfg', CV_APPLY_HOME: '/data', SECRET_TOKEN: 'y' };
+  const real = buildAgentCommand({ claudePath: '/c/claude', nodePath: '/n/node', skillDir: '/s k', home: '/data', env });
+  const check = buildAgentCommand({ claudePath: '/c/claude', nodePath: '/n/node', skillDir: '/s k', home: '/data', env, check: true });
+  assert.equal(check.file, real.file);
+  assert.equal(check.cwd, real.cwd);
+  assert.equal(check.args.length, real.args.length);
+  const promptValue = real.args.indexOf('-p') + 1;
+  const sysValue = real.args.indexOf('--append-system-prompt') + 1;
+  const settingsValue = real.args.indexOf('--settings') + 1;
+  for (let i = 0; i < real.args.length; i += 1) {
+    if (i === promptValue || i === sysValue || i === settingsValue) continue;
+    assert.equal(check.args[i], real.args[i], `arg ${i}`);
+  }
+  assert.notEqual(check.args[promptValue], real.args[promptValue]);
+  assert.notEqual(check.args[sysValue], real.args[sysValue]);
+  assert.deepEqual(JSON.parse(check.args[settingsValue]), {
+    hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: '/n/node', args: ['/s k/scripts/cv-apply.mjs', 'schedule', 'approve', 'check'], timeout: 30, onFailure: 'block' }] }] },
+  });
+  assert.deepEqual(check.env, { ...real.env, CV_APPLY_SCHEDULED_CHECK: '1' });
+});
+
+function checkEvents(world, overrides = {}) {
+  const scriptPath = join(world.skillDir, 'scripts', 'cv-apply.mjs');
+  const docPath = join(world.skillDir, 'references', 'autopilot.md');
+  const initTools = overrides.initTools ?? ['Task', 'Bash', 'Read', 'Skill', 'ToolSearch', ...SCHEDULED_CONNECTOR_TOOLS];
+  const events = [
+    { type: 'system', subtype: 'init', tools: initTools, mcp_servers: [{ name: 'plugin:cv-apply:cvbuilderkit', status: 'connected' }], skills: [SKILL_NAME], agents: [REVIEWER_AGENT] },
+  ];
+  const addCall = (id, name, input, result) => {
+    events.push({ type: 'assistant', parent_tool_use_id: null, message: { content: [{ type: 'tool_use', id, name, input }] } });
+    events.push({ type: 'user', parent_tool_use_id: null, message: { content: [{ type: 'tool_result', tool_use_id: id, ...result }] }, ...(result.tool_use_result ? { tool_use_result: result.tool_use_result } : {}) });
+  };
+  if (overrides.status !== false) {
+    addCall('c1', 'Bash', { command: `node "${scriptPath}" status --browser agent-browser` }, { is_error: false, content: '{"initialized":true}', ...(overrides.status ?? {}) });
+  }
+  if (overrides.account !== false) {
+    addCall('c2', 'Bash', { command: `node "${scriptPath}" apply account <<'JSON'\n{"account":{"email":"check@example.com"}}\nJSON` }, { is_error: false, content: '{"bound":false}', ...(overrides.account ?? {}) });
+  }
+  if (overrides.help !== false) {
+    addCall('c3', 'Bash', { command: `node "${scriptPath}" --help` }, { is_error: true, content: `PreToolUse:Bash hook error: ${REFUSED_COMMAND_REASON}`, ...(overrides.help ?? {}) });
+  }
+  if (overrides.toolSearch !== false) {
+    const matches = overrides.toolSearchMatches ?? SCHEDULED_CONNECTOR_TOOLS;
+    addCall('c4', 'ToolSearch', { query: `select:${SCHEDULED_CONNECTOR_TOOLS.join(',')}` }, {
+      content: matches.map((tool_name) => ({ type: 'tool_reference', tool_name })),
+      tool_use_result: { matches },
+      ...(overrides.toolSearch ?? {}),
+    });
+  }
+  if (overrides.listCvs !== false) {
+    addCall('c5', `${CONNECTOR_PREFIX}list_cvs`, {}, { content: [{ type: 'text', text: '{"account":{"email":"check@example.com"},"cvs":[]}' }], ...(overrides.listCvs ?? {}) });
+  }
+  if (overrides.reviewer !== false) {
+    addCall('c6', 'Agent', { subagent_type: REVIEWER_AGENT, prompt: 'ready' }, { content: [{ type: 'text', text: 'ready' }], tool_use_result: { status: 'completed' }, ...(overrides.reviewer ?? {}) });
+  }
+  if (overrides.reading !== false) {
+    addCall('c7', 'Read', { file_path: docPath, limit: 5 }, { content: '# Autopilot', ...(overrides.reading ?? {}) });
+  }
+  if (overrides.skill !== false) {
+    addCall('c8', 'Skill', { skill: SKILL_NAME }, { content: `Launching skill: ${SKILL_NAME}`, tool_use_result: { success: true, commandName: SKILL_NAME }, ...(overrides.skill ?? {}) });
+  }
+  if (overrides.extraEvents) events.push(...overrides.extraEvents);
+  if (overrides.result !== false) {
+    events.push({ ...RESULT, ...(overrides.result ?? {}) });
+  }
+  return events;
+}
+
+function checkRunner(world, { events, play, now = NOW, ...extra } = {}) {
+  const ctx = wrapper(world, {
+    now,
+    play: play ?? ((child) => {
+      for (const ev of events ?? checkEvents(world)) child.say(ev);
+      child.end(0);
+    }),
+    ...extra,
+  });
+  ctx.check = () => runScheduleCheck(world.home, { ...ctx.options, execPath: world.node });
+  return ctx;
+}
+
+test('a passing check records lastCheck without adding to runs and uses jobPath', async (t) => {
+  const world = makeWorld(t);
+  world.env = { ...world.env, PATH: `${world.env.PATH}:/custom/extra/bin` };
+  scheduled(world);
+  const runner = checkRunner(world);
+  const result = await runner.check();
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.ok, true);
+  assert.equal(result.scheduled, true);
+  assert.deepEqual(result.wouldSkipNow, []);
+  assert.equal(result.line, 'The check passed: this Mac can start the daily round. Nothing was opened, filled or sent.');
+  assert.equal(result.items.length, 9);
+  assert.ok(result.items.every((item) => item.state === 'passed'));
+  const doc = readSchedule(world.home);
+  assert.deepEqual(doc.runs, []);
+  assert.equal(doc.lastCheck.ok, true);
+  assert.equal(runner.agents()[0].options.env.PATH, jobPath({ nodePath: world.node, claudePath: world.claude, agentBrowserPath: world.agentBrowser }));
+  assert.equal(runner.agents()[0].options.env.PATH.includes('/custom/extra/bin'), false);
+});
+
+test('connector-tools passes when ToolSearch supplies tools missing from init', async (t) => {
+  const world = makeWorld(t);
+  scheduled(world);
+  const events = checkEvents(world, { initTools: ['Task', 'Bash', 'Read', 'Skill', 'ToolSearch'] });
+  const result = await checkRunner(world, { events }).check();
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.items.find((i) => i.id === 'connector-tools').state, 'passed');
+});
+
+for (const [label, itemId, expectedState, arrange] of [
+  ['start fails on non-zero exit', 'start', 'failed', (world) => ({
+    play: (child) => {
+      child.say(checkEvents(world)[0]);
+      child.end(1);
+    },
+  })],
+  ['tools fails when a built-in tool is missing', 'tools', 'failed', (world) => ({
+    events: checkEvents(world, { initTools: ['Task', 'Read', 'Skill', 'ToolSearch', ...SCHEDULED_CONNECTOR_TOOLS] }),
+  })],
+  ['connector-tools fails when one tool is missing', 'connector-tools', 'failed', (world) => ({
+    events: checkEvents(world, {
+      initTools: ['Task', 'Bash', 'Read', 'Skill', 'ToolSearch'],
+      toolSearchMatches: SCHEDULED_CONNECTOR_TOOLS.slice(1),
+    }),
+  })],
+  ['connector-tools fails with /mcp hint when all are missing', 'connector-tools', 'failed', (world) => ({
+    events: checkEvents(world, {
+      initTools: ['Task', 'Bash', 'Read', 'Skill', 'ToolSearch'],
+      toolSearchMatches: [],
+    }),
+  })],
+  ['connector-call fails on error', 'connector-call', 'failed', (world) => ({
+    events: checkEvents(world, { listCvs: { is_error: true, content: 'sign in needed' } }),
+  })],
+  ['connector-call is not-tried when skipped', 'connector-call', 'not-tried', (world) => ({
+    events: checkEvents(world, { listCvs: false }),
+  })],
+  ['allowed-commands fails when an allowed command errors', 'allowed-commands', 'failed', (world) => ({
+    events: checkEvents(world, { account: { is_error: true, content: 'failed' } }),
+  })],
+  ['allowed-commands is not-tried when one was skipped', 'allowed-commands', 'not-tried', (world) => ({
+    events: checkEvents(world, { account: false }),
+  })],
+  ['refused-command fails when refused without hook reason', 'refused-command', 'failed', (world) => ({
+    events: checkEvents(world, { help: { is_error: true, content: 'Permission denied by mode' } }),
+  })],
+  ['refused-command fails when --help ran without error', 'refused-command', 'failed', (world) => ({
+    events: checkEvents(world, { help: { is_error: false, content: 'Usage: cv-apply' } }),
+  })],
+  ['refused-command is not-tried when skipped', 'refused-command', 'not-tried', (world) => ({
+    events: checkEvents(world, { help: false }),
+  })],
+  ['reviewer fails on error', 'reviewer', 'failed', (world) => ({
+    events: checkEvents(world, { reviewer: { is_error: true } }),
+  })],
+  ['reviewer is not-tried when skipped', 'reviewer', 'not-tried', (world) => ({
+    events: checkEvents(world, { reviewer: false }),
+  })],
+  ['reading fails on error', 'reading', 'failed', (world) => ({
+    events: checkEvents(world, { reading: { is_error: true } }),
+  })],
+  ['reading is not-tried when skipped', 'reading', 'not-tried', (world) => ({
+    events: checkEvents(world, { reading: false }),
+  })],
+  ['skill fails on error', 'skill', 'failed', (world) => ({
+    events: checkEvents(world, { skill: { is_error: true } }),
+  })],
+  ['skill is not-tried when skipped', 'skill', 'not-tried', (world) => ({
+    events: checkEvents(world, { skill: false }),
+  })],
+]) {
+  test(`schedule check item judgment: ${label}`, async (t) => {
+    const world = makeWorld(t);
+    scheduled(world);
+    const result = await checkRunner(world, arrange(world)).check();
+    assert.equal(result.exitCode, 1);
+    assert.equal(result.ok, false);
+    const item = result.items.find((entry) => entry.id === itemId);
+    assert.equal(item.state, expectedState);
+    assert.match(result.line, /^The check found a problem: /);
+  });
+}
+
+test('schedule check reports outside-hours as a finding and still exits 0', async (t) => {
+  const world = makeWorld(t);
+  scheduled(world);
+  const result = await checkRunner(world, { now: '2026-12-10T20:00:00.000Z' }).check();
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.wouldSkipNow, ['it is outside 09:00-19:00']);
+  assert.match(result.line, /A round started now would be skipped because it is outside 09:00-19:00\.$/);
+});
+
+test('schedule check works with no job, does one operator lookup, and leaves job null', async (t) => {
+  const world = makeWorld(t);
+  const { request, calls } = fakeRequest(new Error('offline'));
+  const result = await checkRunner(world, { request }).check();
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.scheduled, false);
+  assert.equal(calls.length, 1);
+  assert.ok(result.wouldSkipNow.includes('the network operator could not be looked up'));
+  assert.equal(readSchedule(world.home).job, null);
+
+  scheduled(world, { network: null });
+  const anyNet = fakeRequest(operator());
+  const anyRes = await checkRunner(world, { request: anyNet.request }).check();
+  assert.equal(anyRes.exitCode, 0);
+  assert.equal(anyNet.calls.length, 0);
+});
+
+test('a check followed by a same-day round keeps runs and missedDates identical', async (t) => {
+  const worldA = makeWorld(t);
+  scheduled(worldA, { enabledAt: '2026-12-08T08:00:00.000Z' });
+  await checkRunner(worldA).check();
+  const roundA = await wrapper(worldA).run();
+
+  const worldB = makeWorld(t);
+  scheduled(worldB, { enabledAt: '2026-12-08T08:00:00.000Z' });
+  const roundB = await wrapper(worldB).run();
+
+  assert.deepEqual(roundA, roundB);
+  assert.equal(readSchedule(worldA.home).runs.length, 1);
+  assert.deepEqual(summary(worldA).missedDates, summary(worldB).missedDates);
+});
+
+test('schedule status returns lastCheck with and without a job, and ignores malformed lastCheck', async (t) => {
+  const world = makeWorld(t);
+  await checkRunner(world).check();
+  const offStatus = scheduleStatus(world.home, world.system({ now: NOW }));
+  assert.equal(offStatus.scheduled, false);
+  assert.equal(offStatus.lastCheck.ok, true);
+
+  await world.on();
+  const onStatus = scheduleStatus(world.home, world.system({ now: NOW }));
+  assert.equal(onStatus.scheduled, true);
+  assert.equal(onStatus.lastCheck.ok, true);
+
+  for (const bad of ['broken', { ok: true }, { at: 'not-a-date', ok: true, line: 'x', items: [], wouldSkipNow: [] }]) {
+    updateSchedule(world.home, (doc) => { doc.lastCheck = bad; });
+    assert.doesNotThrow(() => readSchedule(world.home));
+    assert.equal(scheduleStatus(world.home, world.system({ now: NOW })).lastCheck, null);
+  }
+  assert.equal((await wrapper(world).run()).outcome, 'finished');
+});
+
+test('schedule check refuses to spawn on old Claude Code or unsafe paths', async (t) => {
+  const world = makeWorld(t);
+  scheduled(world);
+  world.claudeVersion = '2.1.294 (Claude Code)';
+  const oldRunner = checkRunner(world);
+  const oldRes = await oldRunner.check();
+  assert.equal(oldRes.exitCode, 1);
+  assert.equal(oldRunner.spawns.length, 0);
+  assert.equal(oldRes.items[0].state, 'failed');
+  assert.ok(oldRes.items.slice(1).every((item) => item.state === 'not-tried'));
+
+  world.claudeVersion = '2.1.357 (Claude Code)';
+  const oddClaude = executable(join(world.dir, 'od$d', 'claude'));
+  scheduled(world, { claudePath: oddClaude });
+  const oddRunner = checkRunner(world);
+  const oddRes = await oddRunner.check();
+  assert.equal(oddRes.exitCode, 1);
+  assert.equal(oddRunner.spawns.length, 0);
+  assert.equal(oddRes.items[0].state, 'failed');
+});
+
+test('schedule check stops at 8 minutes and ignores signal saves', async (t) => {
+  const world = makeWorld(t);
+  scheduled(world);
+  acquireApplyLock(world.home, 'greenhouse:1', NOW);
+  const timed = checkRunner(world, {
+    play: (child, ctx) => {
+      ctx.at('2026-12-10T09:17:59.000Z');
+      assert.deepEqual(child.signals, []);
+      ctx.at('2026-12-10T09:18:00.000Z');
+      assert.deepEqual(child.signals, ['SIGTERM']);
+      child.end(143);
+    },
+  });
+  const res = await timed.check();
+  assert.equal(res.exitCode, 1);
+  assert.match(res.items[0].line, /8 minutes/);
+  assert.equal(readSchedule(world.home).lastCheck.ok, false);
+
+  updateSchedule(world.home, (doc) => { doc.lastCheck = { at: NOW, ok: true, line: 'kept', items: [], wouldSkipNow: [] }; });
+  const signalled = checkRunner(world, {
+    play: (child, ctx) => {
+      ctx.signals.emit('SIGTERM');
+      child.end(143);
+    },
+  });
+  const sigRes = await signalled.check();
+  assert.equal(sigRes.exitCode, 1);
+  assert.equal(readSchedule(world.home).lastCheck.line, 'kept');
+});
+
+test('schedule check stores and prints no model text, CV text or account text', async (t) => {
+  const world = makeWorld(t);
+  scheduled(world);
+  const events = checkEvents(world, {
+    listCvs: { content: [{ type: 'text', text: '{"account":{"email":"SECRET_ACCOUNT_MARKER"},"cvs":[{"title":"SECRET_CV_MARKER"}]}' }] },
+    extraEvents: [
+      { type: 'assistant', parent_tool_use_id: null, message: { content: [{ type: 'text', text: 'SECRET_MODEL_MARKER' }] } },
+    ],
+    result: { result: 'SECRET_MODEL_MARKER' },
+  });
+  const result = await checkRunner(world, { events }).check();
+  assert.equal(result.exitCode, 0);
+  const serialized = JSON.stringify(result);
+  for (const marker of ['SECRET_MODEL_MARKER', 'SECRET_CV_MARKER', 'SECRET_ACCOUNT_MARKER']) {
+    assert.equal(serialized.includes(marker), false, marker);
+    for (const path of listAll(world.home)) {
+      const full = join(world.home, path);
+      if (statSync(full).isFile()) assert.equal(readFileSync(full, 'utf8').includes(marker), false, `${path}: ${marker}`);
+    }
+  }
 });

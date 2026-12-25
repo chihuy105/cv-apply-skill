@@ -28,7 +28,7 @@ const MAX_WAIT_MS = 30 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const TIME_PATTERN = /^\d{2}:\d{2}$/;
 const ISO_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/;
-const UNSAFE_PATH = /["'\\$`!\p{Cc}]/u;
+export const UNSAFE_PATH = /["'\\$`!\p{Cc}]/u;
 const SYSTEM_PATH = ['/usr/local/bin', '/opt/homebrew/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin'];
 const ROUND_PROCESS = /cv-apply\.mjs schedule run(\s|$)/;
 const NOT_LOADED = /No such process|Could not find (specified )?service/i;
@@ -110,6 +110,18 @@ function findOwnPlugin(plugins, skillDir) {
     const installed = typeof item.installPath === 'string' ? realOf(item.installPath) : null;
     return installed !== null && dirname(installed) === parent;
   }) ?? null;
+}
+
+export function findInstalledPlugin(claudePath, skillDir, exec = runFile, env = process.env) {
+  return findOwnPlugin(listPlugins(claudePath, exec, env), skillDir);
+}
+
+export function findScheduleTools(env = process.env, execPath = process.execPath) {
+  return {
+    claudePath: findTool('claude', env.CV_APPLY_CLAUDE, env),
+    nodePath: nodeFor(env, execPath),
+    agentBrowserPath: findTool('agent-browser', env.CV_APPLY_AGENT_BROWSER, env),
+  };
 }
 
 export function claudeSupported(claudePath, exec, env = process.env) {
@@ -197,6 +209,12 @@ export function updateSchedule(home, mutate) {
     const { realPath } = assertSafeHome(home);
     writePrivate(realPath, SCHEDULE_FILE, `${JSON.stringify(doc, null, 2)}\n`);
     return result;
+  });
+}
+
+export function saveCheck(home, check) {
+  return updateSchedule(home, (doc) => {
+    doc.lastCheck = check;
   });
 }
 
@@ -303,7 +321,7 @@ export function renderPlist({ label, programArguments, path, cvApplyHome = null,
   ].join('\n');
 }
 
-function jobPath({ nodePath, claudePath, agentBrowserPath }) {
+export function jobPath({ nodePath, claudePath, agentBrowserPath }) {
   const folders = [nodePath, claudePath, agentBrowserPath].filter(Boolean).map((path) => dirname(path));
   return [...new Set([...folders, ...SYSTEM_PATH])].join(':');
 }
@@ -382,7 +400,7 @@ function parseTime(time) {
   }
 }
 
-function unsupported(reason) {
+export function unsupported(reason) {
   return { scheduled: false, supported: false, reason, manualSteps: [...MANUAL_STEPS] };
 }
 
@@ -408,9 +426,9 @@ export async function scheduleOn(home, options = {}) {
   const { env, exec, skillDir, timeZone } = system;
   const { time, anyNetwork = false, readState } = options;
   if (system.platform !== 'darwin') return unsupported('The daily schedule can be set up only on macOS.');
-  const claudePath = findTool('claude', env.CV_APPLY_CLAUDE, env);
+  const { claudePath, nodePath, agentBrowserPath } = findScheduleTools(env, options.execPath ?? process.execPath);
   if (!claudePath) return unsupported('The claude command was not found, so the daily schedule cannot start Claude Code.');
-  const plugin = findOwnPlugin(listPlugins(claudePath, exec, env), skillDir);
+  const plugin = findInstalledPlugin(claudePath, skillDir, exec, env);
   if (!plugin) return unsupported('cv-apply is not running from an enabled Claude Code plugin install.');
   parseTime(time);
   if (!claudeSupported(claudePath, exec, env)) {
@@ -425,7 +443,6 @@ export async function scheduleOn(home, options = {}) {
   if (blockers.length > 0) throw new UserError(`The daily schedule cannot start yet: ${blockers.join(' ')}`);
 
   const root = resolve(home);
-  const nodePath = nodeFor(env, options.execPath ?? process.execPath);
   if ([root, nodePath, claudePath, skillDir].some((path) => UNSAFE_PATH.test(path))) {
     throw new UserError('The daily schedule cannot use a data folder, node, claude or skill path that holds quotes, a backslash, $, a backtick, ! or a control character.');
   }
@@ -451,7 +468,7 @@ export async function scheduleOn(home, options = {}) {
     plistPath,
     claudePath,
     nodePath,
-    agentBrowserPath: findTool('agent-browser', env.CV_APPLY_AGENT_BROWSER, env),
+    agentBrowserPath,
     pluginId: plugin.id,
     network,
   };
@@ -644,6 +661,16 @@ function jobProblems(home, job, system) {
   return problems;
 }
 
+function validCheck(check) {
+  return isObject(check)
+    && typeof check.at === 'string'
+    && !Number.isNaN(Date.parse(check.at))
+    && typeof check.ok === 'boolean'
+    && typeof check.line === 'string'
+    && Array.isArray(check.items)
+    && Array.isArray(check.wouldSkipNow);
+}
+
 export function scheduleStatus(home, options = {}) {
   const system = systemDefaults(options);
   const root = resolve(home);
@@ -653,7 +680,12 @@ export function scheduleStatus(home, options = {}) {
   const summary = summarize(doc, { now, timeZone, alive: system.alive });
   const { job } = doc;
   const base = { scheduled: Boolean(job), time: job?.time ?? null, timeZone };
-  const history = { lastRun: summary.lastRun, recentRuns: doc.runs.slice(0, RECENT_RUNS), line: summary.line };
+  const history = {
+    lastRun: summary.lastRun,
+    recentRuns: doc.runs.slice(0, RECENT_RUNS),
+    lastCheck: validCheck(doc.lastCheck) ? doc.lastCheck : null,
+    line: summary.line,
+  };
   if (!job) return { ...base, nextRun: null, network: null, loaded: null, problems: [], ...history };
   const problems = jobProblems(root, job, system);
   let loaded = null;

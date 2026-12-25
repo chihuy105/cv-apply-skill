@@ -179,6 +179,9 @@ Offer `<cv-apply> schedule on --time HH:MM` (09:00 to 18:59), which makes macOS 
 Run it only after the user asked for it and named or accepted a time, and show every sentence of the `notice` it prints word for word.
 `<cv-apply> schedule off` removes the job and stops a running scheduled round.
 `<cv-apply> schedule status` says whether the job is set and loaded, what is wrong with it and what the last rounds did; the autopilot report says in `schedule.line` whether today's round ran.
+Offer `<cv-apply> schedule check` before or after turning the schedule on (it also works while the schedule is off), and give the command enough timeout (at least 10 minutes).
+Tell the user `line` and each item that did not pass in plain words, and explain what each finding in `wouldSkipNow` means (for example outside 09:00-19:00 or autopilot off).
+Explain that the check starts the same Claude Code session with no ability to send, uses a little of the user's own Claude plan, and runs from the terminal's sign-in so it does not prove that macOS starts the job on time.
 
 `schedule on` needs cv-apply installed as an enabled Claude Code plugin, Claude Code 2.1.295 or newer, autopilot and unattended sending on, and setup complete on the agent-browser path.
 When it answers `scheduled: false` with `manualSteps`, it changed nothing; give the user those steps.
