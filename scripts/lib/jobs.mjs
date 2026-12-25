@@ -27,7 +27,7 @@ export function jobKey(source, sourceId) {
   return `${source}:${sourceId}`;
 }
 
-function escapeRegExp(value) {
+export function escapeRegExp(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 

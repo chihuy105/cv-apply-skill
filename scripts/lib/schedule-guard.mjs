@@ -80,6 +80,9 @@ export const SCHEDULED_CONNECTOR_TOOLS = Object.freeze([
   'undo_last_ai_change',
 ].map((name) => `${CONNECTOR_PREFIX}${name}`));
 
+export const CHECK_CONNECTOR_TOOLS = Object.freeze([`${CONNECTOR_PREFIX}list_cvs`]);
+export const REFUSED_COMMAND_REASON = 'This cv-apply command is not available in a scheduled run.';
+
 function command(words, args, options, heredoc, why) {
   return Object.freeze({ words: Object.freeze(words.split(' ')), args, options: Object.freeze(options), heredoc, why });
 }
@@ -113,24 +116,35 @@ export const SCHEDULED_COMMANDS = Object.freeze([
   command('schedule wait', 0, ['until'], false, 'waits for the next allowed send'),
 ]);
 
-function findCommand(positionals) {
-  return SCHEDULED_COMMANDS.find((entry) => positionals.length === entry.words.length + entry.args
+export const CHECK_COMMANDS = Object.freeze([
+  command('status', 0, ['browser'], false, 'reads the setup state'),
+  command('apply account', 0, [], true, 'compares an account and changes nothing'),
+]);
+
+function findCommand(positionals, list = SCHEDULED_COMMANDS) {
+  return list.find((entry) => positionals.length === entry.words.length + entry.args
     && entry.words.every((word, index) => positionals[index] === word)) ?? null;
 }
 
-export function checkScheduledCommand(positionals, values) {
-  const entry = findCommand(positionals);
+function matchCommand(positionals, values, list, label) {
+  const entry = findCommand(positionals, list);
   if (!entry) {
-    throw new UserError(`cv-apply ${positionals.slice(0, 2).join(' ')} is not available in a scheduled run; run it in a normal session.`);
+    throw new UserError(`cv-apply ${positionals.slice(0, 2).join(' ')} is not available in a ${label}; run it in a normal session.`);
   }
   const unlisted = Object.keys(values).find((name) => !entry.options.includes(name));
   if (unlisted !== undefined) {
-    throw new UserError(`--${unlisted} is not available for cv-apply ${entry.words.join(' ')} in a scheduled run.`);
+    throw new UserError(`--${unlisted} is not available for cv-apply ${entry.words.join(' ')} in a ${label}.`);
   }
+  return entry;
+}
+
+export function checkScheduledCommand(positionals, values, { check = false } = {}) {
+  const entry = matchCommand(positionals, values, SCHEDULED_COMMANDS, 'scheduled run');
   if (entry.words.join(' ') === 'cv job-copy plan' && values.unattended !== true) {
     throw new UserError('A scheduled run plans a CV copy only with --unattended.');
   }
-  return entry;
+  if (!check) return entry;
+  return matchCommand(positionals, values, CHECK_COMMANDS, 'schedule check');
 }
 
 const MAX_COMMAND_BYTES = 1024 * 1024;
@@ -204,7 +218,7 @@ const noOpinion = () => ({ decision: null, reason: null });
 
 const off = (value) => value === undefined || value === false;
 
-function decideBash(toolInput, paths) {
+function decideBash(toolInput, paths, { check = false } = {}) {
   if (!off(toolInput.run_in_background) || !off(toolInput.dangerouslyDisableSandbox)) {
     return deny('A scheduled run uses no background and no unsandboxed command.');
   }
@@ -212,22 +226,22 @@ function decideBash(toolInput, paths) {
   if (!parsed) return deny('A scheduled run takes one cv-apply command written as the instructions say, and nothing else.');
   try {
     const { values, positionals } = parseArgs({ args: parsed.words, allowPositionals: true, options: CLI_OPTIONS });
-    const entry = checkScheduledCommand(positionals, values);
+    const entry = checkScheduledCommand(positionals, values, { check });
     if (entry.heredoc !== (parsed.heredoc !== null)) return deny('This command has a heredoc that it does not take, or lacks the one it needs.');
   } catch {
-    return deny('This cv-apply command is not available in a scheduled run.');
+    return deny(REFUSED_COMMAND_REASON);
   }
   return allow('A listed cv-apply command.');
 }
 
-export function decideToolUse(input, paths) {
+export function decideToolUse(input, paths, { check = false } = {}) {
   const tool = input?.tool_name;
   if (typeof tool !== 'string') return deny('The tool call could not be read.');
   if ((input.agent_id ?? input.agent_type ?? null) !== null) {
     return tool === 'Read' ? noOpinion() : deny('A sub-agent of a scheduled run may only read.');
   }
   const toolInput = input.tool_input && typeof input.tool_input === 'object' ? input.tool_input : {};
-  if (tool === 'Bash') return decideBash(toolInput, paths);
+  if (tool === 'Bash') return decideBash(toolInput, paths, { check });
   if (tool === 'Agent' || tool === 'Task') {
     return toolInput.subagent_type === REVIEWER_AGENT ? allow('The reviewer sub-agent.') : deny('A scheduled run starts only the reviewer sub-agent.');
   }
@@ -235,7 +249,8 @@ export function decideToolUse(input, paths) {
     return toolInput.skill === SKILL_NAME ? allow('The cv-apply skill.') : deny('A scheduled run loads only the cv-apply skill.');
   }
   if (tool.startsWith('mcp__')) {
-    return SCHEDULED_CONNECTOR_TOOLS.includes(tool) ? allow('A listed CVBuilderKit tool.') : deny('This connector tool is not available in a scheduled run.');
+    const allowed = SCHEDULED_CONNECTOR_TOOLS.includes(tool) && (!check || CHECK_CONNECTOR_TOOLS.includes(tool));
+    return allowed ? allow('A listed CVBuilderKit tool.') : deny('This connector tool is not available in a scheduled run.');
   }
   if (tool === 'Read' || tool === 'ToolSearch') return noOpinion();
   return deny('This tool is not available in a scheduled run.');

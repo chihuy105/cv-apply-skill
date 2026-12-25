@@ -648,8 +648,94 @@ function promptParagraphFor(controls, groupEl) {
   return '';
 }
 
+const NOTE_SKIP_TAGS = new Set(['input', 'textarea', 'select', 'option']);
+
+function isPoliteNode(node) {
+  return (node.attrs['aria-live'] ?? '').toLowerCase() === 'polite';
+}
+
+function isNoteSkipped(node) {
+  return NOTE_SKIP_TAGS.has(node.tag) || isPoliteNode(node);
+}
+
+function describedByIds(node) {
+  if (!node?.attrs) return [];
+  const raw = `${node.attrs['aria-describedby'] ?? ''} ${node.attrs['aria-errormessage'] ?? ''}`;
+  return raw.trim().split(/\s+/).filter(Boolean);
+}
+
+function fieldDescribedByIds(controls, groupEl) {
+  const sources = new Set();
+  if (groupEl) sources.add(groupEl);
+  for (const ctrl of controls) {
+    sources.add(ctrl);
+    for (let cur = ctrl.parent; cur && cur.tag !== '#root'; cur = cur.parent) {
+      if (cur.tag === 'fieldset' || cur.attrs.role === 'radiogroup') {
+        sources.add(cur);
+      }
+    }
+  }
+  if (groupEl) {
+    for (const el of findAll(groupEl, (n) => n.tag === 'fieldset' || n.attrs.role === 'radiogroup')) {
+      sources.add(el);
+    }
+  }
+  const ids = [];
+  const seen = new Set();
+  for (const src of sources) {
+    for (const id of describedByIds(src)) {
+      if (!seen.has(id)) {
+        seen.add(id);
+        ids.push(id);
+      }
+    }
+  }
+  return ids;
+}
+
+function collectNotes(groupEl, descIds, byId) {
+  const notes = [];
+  const seen = new Set();
+  const walk = (node) => {
+    if (!node || notes.length >= 20) return;
+    if (node.tag === '#text' || isNoteSkipped(node)) return;
+    const direct = cleanText(
+      node.children
+        .filter((c) => c.tag === '#text')
+        .map((c) => c.text)
+        .join(' '),
+    ).slice(0, 300);
+    if (direct && !seen.has(direct)) {
+      seen.add(direct);
+      notes.push(direct);
+      if (notes.length >= 20) return;
+    }
+    for (const child of node.children) {
+      if (child.tag !== '#text') {
+        walk(child);
+        if (notes.length >= 20) return;
+      }
+    }
+  };
+  if (groupEl && !closest(groupEl, isNoteSkipped)) {
+    walk(groupEl);
+  }
+  for (const id of descIds) {
+    if (notes.length >= 20) break;
+    const target = byId.get(id);
+    if (target && !closest(target, isNoteSkipped)) {
+      walk(target);
+    }
+  }
+  return notes;
+}
+
 export function parseEasyApplyDialog(html, stateByRef = new Map()) {
   const root = parseHtml(html);
+  const byId = new Map();
+  for (const el of findAll(root, (n) => Boolean(n.attrs.id))) {
+    if (!byId.has(el.attrs.id)) byId.set(el.attrs.id, el);
+  }
   const headingEl = findAll(root, (n) => n.tag === 'h2' && Boolean(closest(n, (p) => p.tag === 'header')))[0];
   const heading = headingEl ? textOf(headingEl) : '';
 
@@ -703,6 +789,7 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
   const claimedRefs = new Set();
 
   const contact = { email: null, phoneCountry: null, phone: null };
+  const contactFields = [];
   for (const ctrl of findAll(root, (n) => (n.tag === 'select' || n.tag === 'input') && Boolean(n.attrs['data-cv-apply-ref']))) {
     const id = ctrl.attrs.id;
     if (!id || !labelsByFor.has(id)) continue;
@@ -713,12 +800,15 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
     const st = stateByRef.get(ref);
     if (cleanLabel === 'Email address' && ctrl.tag === 'select' && !contact.email) {
       contact.email = { ref, label: 'Email address', required, onScreen: st?.selected?.[0] ?? '' };
+      contactFields.push({ key: 'linkedin-email', label: 'Email address', ctrl });
       claimedRefs.add(ref);
     } else if (cleanLabel === 'Phone country code' && ctrl.tag === 'select' && !contact.phoneCountry) {
       contact.phoneCountry = { ref, label: 'Phone country code', required, onScreen: st?.selected?.[0] ?? '' };
+      contactFields.push({ key: 'linkedin-phone-country', label: 'Phone country code', ctrl });
       claimedRefs.add(ref);
     } else if (cleanLabel === 'Mobile phone number' && ctrl.tag === 'input' && !contact.phone) {
       contact.phone = { ref, label: 'Mobile phone number', required, onScreen: st?.value ?? '' };
+      contactFields.push({ key: 'linkedin-phone', label: 'Mobile phone number', ctrl });
       claimedRefs.add(ref);
     }
   }
@@ -774,6 +864,7 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
   }
 
   const questions = [];
+  const questionFields = [];
   for (const group of groups.values()) {
     const { groupEl, focusKey, controls } = group;
     const first = controls[0];
@@ -842,6 +933,10 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
       onScreen = stateByRef.get(ref)?.value ?? '';
     }
 
+    const descIds = fieldDescribedByIds(controls, groupEl);
+    const notes = collectNotes(groupEl, descIds, byId);
+    questionFields.push({ key, label, controls, descIds });
+
     questions.push({
       key,
       label,
@@ -851,15 +946,97 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
       options,
       controls: mappedControls,
       onScreen,
+      notes,
     });
   }
 
-  const errors = [];
+  const allFields = [
+    ...questionFields,
+    ...contactFields.map(({ key, label, ctrl }) => {
+      const focusEl = closest(ctrl, (n) => (n.attrs.componentkey ?? '').startsWith('easyApplyFieldFocus_'));
+      return {
+        key,
+        label,
+        controls: [ctrl],
+        descIds: fieldDescribedByIds([ctrl], focusEl || ctrl),
+      };
+    }),
+  ].map((f) => {
+    const descSet = new Set(f.descIds);
+    const errMsgIds = new Set();
+    for (const ctrl of f.controls) {
+      if (ctrl.attrs.id) errMsgIds.add(`error-message-${ctrl.attrs.id}`);
+      const name = ctrl.attrs.name ?? '';
+      if (name.startsWith('radio-group-') && name.length > 'radio-group-'.length) {
+        errMsgIds.add(`error-message-${name.slice('radio-group-'.length)}`);
+      }
+    }
+    return { ...f, descSet, errMsgIds };
+  });
+
+  const fieldsByContainer = new Map();
+  for (const f of allFields) {
+    for (const ctrl of f.controls) {
+      for (let cur = ctrl.parent; cur && cur.tag !== '#root'; cur = cur.parent) {
+        if (!fieldsByContainer.has(cur)) fieldsByContainer.set(cur, new Set());
+        fieldsByContainer.get(cur).add(f);
+      }
+    }
+  }
+
+  const errorEls = [];
+  const seenErrorEls = new Set();
   for (const el of findAll(root, (n) => (n.attrs.id ?? '').startsWith('error-message-') || n.attrs.role === 'alert')) {
-    const t = textOf(el);
+    seenErrorEls.add(el);
+    errorEls.push({ el, fromInvalid: false });
+  }
+  for (const invalidCtrl of findAll(root, (n) => n.attrs['aria-invalid'] === 'true')) {
+    for (const id of describedByIds(invalidCtrl)) {
+      const target = byId.get(id);
+      if (target && !seenErrorEls.has(target) && !closest(target, isPoliteNode)) {
+        seenErrorEls.add(target);
+        errorEls.push({ el: target, fromInvalid: true });
+      }
+    }
+  }
+
+  const errors = [];
+  const fieldErrors = [];
+  for (const { el, fromInvalid } of errorEls) {
+    const t = fromInvalid ? textOf(el, isPoliteNode) : textOf(el);
     if (!t) continue;
-    if (!(el.attrs.id ?? '').startsWith('error-message-') && t === 'Resume uploaded successfully') continue;
-    errors.push(t);
+    const elId = el.attrs.id ?? '';
+    if (!elId.startsWith('error-message-') && t === 'Resume uploaded successfully') continue;
+    if (!fromInvalid) errors.push(t);
+
+    let matched = null;
+    if (elId) {
+      const byDesc = allFields.filter((f) => f.descSet.has(elId));
+      if (byDesc.length === 1) {
+        matched = byDesc[0];
+      } else if (byDesc.length === 0) {
+        const byIdSuffix = allFields.filter((f) => f.errMsgIds.has(elId));
+        if (byIdSuffix.length === 1) {
+          matched = byIdSuffix[0];
+        } else if (byIdSuffix.length > 1) {
+          continue;
+        }
+      } else {
+        continue;
+      }
+    }
+    if (!matched) {
+      for (let cur = el.parent; cur && cur.tag !== '#root'; cur = cur.parent) {
+        const held = fieldsByContainer.get(cur);
+        if (held && held.size > 0) {
+          if (held.size === 1) matched = [...held][0];
+          break;
+        }
+      }
+    }
+    if (matched) {
+      fieldErrors.push({ key: matched.key, label: matched.label, text: t });
+    }
   }
 
   const alertsInside = [];
@@ -889,6 +1066,7 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
     follow,
     questions,
     errors,
+    fieldErrors,
     alertsInside,
     text,
     screenText,
