@@ -34,7 +34,7 @@ import {
 } from './form-page.mjs';
 import { ASHBY_HOSTS, GREENHOUSE_API_CONSENTS, GREENHOUSE_LEGACY_CONSENT, MAX_FORM_QUESTIONS, applyQuestions, formTarget, parseAshbyForm, robotsGate } from './forms.mjs';
 import { scrubSecretsFromText } from './data-privacy.mjs';
-import { cleanText } from './jobs.mjs';
+import { cleanText, escapeRegExp } from './jobs.mjs';
 import {
   ADVANCE_TEXTS,
   LINKEDIN_NO_RESULT,
@@ -1677,10 +1677,6 @@ function checkLinkedInReview(url, dialog, ctx) {
   return { screenSha256: linkedinScreenSha(url, dialog), submitRef: submits[0].ref };
 }
 
-function escapeRegExp(value) {
-  return String(value ?? '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
 function normalizeAnswerToken(value) {
   return cleanText(String(value ?? ''))
     .replace(/[\p{Cc}\p{Cf}]/gu, '')
@@ -1950,8 +1946,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
       const makeSafe = (value) => sanitizeLinkedInPageText(value, answerRe);
 
       const refusedByKey = new Map();
-      const addRefusedText = (key, label, rawText) => {
-        const safeText = makeSafe(rawText);
+      const addRefusedText = (key, label, safeText) => {
         if (!safeText) return;
         if (!refusedByKey.has(key)) {
           refusedByKey.set(key, { key, label: makeSafe(label), texts: [] });
@@ -1961,16 +1956,17 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
       };
 
       for (const fe of dialog.fieldErrors ?? []) {
-        addRefusedText(fe.key, fe.label, fe.text);
+        addRefusedText(fe.key, fe.label, makeSafe(fe.text));
       }
       for (const question of dialog.questions ?? []) {
         if (refusedByKey.has(question.key)) continue;
         if (!firstNotesByKey.has(question.key)) continue;
         const initialSet = new Set(firstNotesByKey.get(question.key));
         for (const note of question.notes ?? []) {
-          if (!initialSet.has(note)) {
-            addRefusedText(question.key, question.label, note);
-          }
+          if (initialSet.has(note)) continue;
+          const safeNote = makeSafe(note);
+          if (!/\p{L}/u.test(safeNote.replaceAll('[your answer]', ''))) continue;
+          addRefusedText(question.key, question.label, safeNote);
         }
       }
       const refusedFields = [...refusedByKey.values()].map((entry) => ({

@@ -6020,4 +6020,61 @@ test('LinkedIn blocked Easy Apply step names refused field, quotes safe error te
     const resNoErr = fillApply(home, jobId, { linkedinBrowserFactory: hNoErr.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
     assert.equal(resNoErr.reason, 'LinkedIn kept the Next, Review or Continue button disabled on this Easy Apply page.');
   }
+
+  {
+    const { home, jobId } = setupAnsweredSalary();
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const harness = createFakeLinkedInHarness({
+      extraQuestionHtml: salaryQuestionHtml,
+      canAdvance: ({ step }) => step !== 'questions',
+      transformHtml: ({ step, html, inputValues }) => {
+        if (step !== 'questions' || !inputValues.has('_r_sal_')) return html;
+        return html.replace(
+          'aria-label="Expected salary (USD)" type="text" value=""></div>',
+          'aria-label="Expected salary (USD)" type="text" value=""><p>2500-3000 USD</p></div>',
+        );
+      },
+    });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.reason, 'LinkedIn did not move to the next Easy Apply page.');
+    assert.equal(res.pageText, null);
+  }
+
+  {
+    const { home, jobId } = setupAnsweredSalary();
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const harness = createFakeLinkedInHarness({
+      extraQuestionHtml: salaryQuestionHtml,
+      canAdvance: ({ step }) => step !== 'questions',
+      transformHtml: ({ step, html, inputValues }) => {
+        if (step !== 'questions' || !inputValues.has('_r_sal_')) return html;
+        return html.replace(
+          'aria-label="Expected salary (USD)" type="text" value=""></div>',
+          'aria-label="Expected salary (USD)" type="text" value=""><p>13/20</p></div>',
+        );
+      },
+    });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.reason, 'LinkedIn did not move to the next Easy Apply page.');
+    assert.equal(res.pageText, null);
+  }
+
+  {
+    const { home, jobId } = setupAnsweredSalary();
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const harness = createFakeLinkedInHarness({
+      extraQuestionHtml: salaryQuestionHtml,
+      canAdvance: ({ step }) => step !== 'questions',
+      transformHtml: ({ step, html, inputValues }) => {
+        if (step !== 'questions' || !inputValues.has('_r_sal_')) return html;
+        return html.replace(
+          'aria-label="Expected salary (USD)" type="text" value=""></div>',
+          'aria-label="Expected salary (USD)" type="text" value=""><p>13/20</p><p>Invalid input</p></div>',
+        );
+      },
+    });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.reason, 'LinkedIn did not accept "Expected salary (USD)"; the page says: "Invalid input".');
+    assert.equal(res.pageText, 'Invalid input');
+  }
 });
