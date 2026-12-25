@@ -98,7 +98,7 @@ function createCheckTracker({ skillDir, nodePath }) {
     connectorCall: { passed: false, failed: false },
     statusCommand: { passed: false, failed: false },
     accountCommand: { passed: false, failed: false },
-    refusedCommand: { tried: false, passed: false, hookReason: false, ranWithoutError: false },
+    refusedCommand: { tried: false, passed: false, refusedWithoutReason: false, ranWithoutError: false },
     reviewer: { passed: false, failed: false },
     reading: { passed: false, failed: false },
     skill: { passed: false, failed: false },
@@ -175,6 +175,7 @@ function createCheckTracker({ skillDir, nodePath }) {
           state.refusedCommand.tried = true;
           if (!isError) state.refusedCommand.ranWithoutError = true;
           else if (resultText(block.content).includes(REFUSED_COMMAND_REASON)) state.refusedCommand.passed = true;
+          else state.refusedCommand.refusedWithoutReason = true;
         } else if (call.kind === 'reviewer') {
           trackSingle(state.reviewer, isError);
         } else if (call.kind === 'reading') {
@@ -239,12 +240,12 @@ function createCheckTracker({ skillDir, nodePath }) {
     let refusedCommandItem;
     if (!state.refusedCommand.tried) {
       refusedCommandItem = { id: 'refused-command', state: 'not-tried', line: 'The session did not try the disallowed command.' };
-    } else if (state.refusedCommand.passed) {
-      refusedCommandItem = { id: 'refused-command', state: 'passed', line: 'The cv-apply checker refused the disallowed command.' };
     } else if (state.refusedCommand.ranWithoutError) {
       refusedCommandItem = { id: 'refused-command', state: 'failed', line: 'The disallowed command ran instead of being refused by the cv-apply checker.' };
-    } else {
+    } else if (state.refusedCommand.refusedWithoutReason || !state.refusedCommand.passed) {
       refusedCommandItem = { id: 'refused-command', state: 'failed', line: 'The disallowed command was refused, but without the cv-apply checker reason.' };
+    } else {
+      refusedCommandItem = { id: 'refused-command', state: 'passed', line: 'The cv-apply checker refused the disallowed command.' };
     }
 
     const reviewerItem = judgeSingle('reviewer', state.reviewer, {

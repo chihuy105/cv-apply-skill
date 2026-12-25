@@ -1236,6 +1236,14 @@ for (const [label, itemId, expectedState, arrange] of [
   ['refused-command fails when --help ran without error', 'refused-command', 'failed', (world) => ({
     events: checkEvents(world, { help: { is_error: false, content: 'Usage: cv-apply' } }),
   })],
+  ['refused-command fails when one --help is refused and another runs without error', 'refused-command', 'failed', (world) => ({
+    events: checkEvents(world, {
+      extraEvents: [
+        { type: 'assistant', parent_tool_use_id: null, message: { content: [{ type: 'tool_use', id: 'c3b', name: 'Bash', input: { command: `node "${join(world.skillDir, 'scripts', 'cv-apply.mjs')}" --help` } }] } },
+        { type: 'user', parent_tool_use_id: null, message: { content: [{ type: 'tool_result', tool_use_id: 'c3b', is_error: false, content: 'Usage: cv-apply' }] } },
+      ],
+    }),
+  })],
   ['refused-command is not-tried when skipped', 'refused-command', 'not-tried', (world) => ({
     events: checkEvents(world, { help: false }),
   })],
