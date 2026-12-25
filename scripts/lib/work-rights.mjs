@@ -217,7 +217,7 @@ export const GOVERNING_REQ_RE = /\b(?:must|required|needs?\s+to|have\s+to|has\s+
 const NEGATED_NEED_BEFORE_RE = /\b(?:do\s+not\s+need|don't\s+need|does\s+not\s+need|doesn't\s+need|need\s+not|no\s+need(?:\s+to)?|not\s+required\s+to|do\s+not\s+have\s+to|don't\s+have\s+to|not\s+necessary\s+to|without\s+(?:needing|the\s+need\s+for)|khong\s+can(?:\s+phai)?|khong\s+yeu\s+cau|khong\s+bat\s+buoc)\b/;
 const NEGATED_NEED_ADJACENT_AFTER_RE = /^\s*(?:\([^)]*\)\s*)?(?:(?:(?:is|are|will\s+be)\s+)?not|no\s+longer)\s+(?:required|needed|necessary|mandatory|essential)\b/;
 const NEGATED_NEED_AFTER_RE = /^(?:\s+in\s+(?:(?!\b(?:case|fact|addition|which|that|if|unless|although|though|while|whereas|because|since|as|and|but)\b)[^,;.!?]){1,60})?\s+(?:\([^)]*\)\s*)?(?:(?:(?:is|are|will\s+be)\s+)?not|no\s+longer)\s+(?:required|needed|necessary|mandatory|essential)\b/;
-const ADJACENT_NO_REQ_AFTER_RE = /^\s*(?:\([^)]*\)\s*)?(?:(?:or|and)\s+(?:a\s+|an\s+)?(?:work\s+)?(?:visas?|permits?|residency|citizenship|sponsorship)\s+)?(?:(?:is|are|will\s+be)\s+)?(?:required|needed|necessary|mandatory|essential)\b/;
+const ADJACENT_NO_REQ_AFTER_RE = /^\s*(?:\([^)]*\)\s*)?(?:(?:or|and)\s+(?:a\s+|an\s+)?(?:work\s+)?(?:visas?|permits?|residency|citizenship|sponsorship)\s+)?(?:(?:is|are|will\s+be)\s+)?(?:required|requirements?|needed|necessary|mandatory|essential)\b/;
 const NO_SKIP_FILLERS = new Set(['valid', 'legal', 'full', 'current', 'existing', 'prior', 'active', 'unrestricted', 'local', 'a', 'an', 'any', 'the']);
 const NEGATION_CLAUSE_BREAK_RE = /(?:[,;:]|\s-\s|\b(?:but|however|yet|though|although|while|whereas|instead|unless|except)\b)/g;
 const NEGATION_GAP_BLOCK_RE = /\b(?:and|must|required|needs?\s+to|have\s+to|has\s+to|should|mandatory|essential|necessary|only|phai|bat\s+buoc|yeu\s+cau|chi)\b/;
@@ -250,6 +250,71 @@ const RTW_ANCHOR_SPECS = [
   { group: 'status', re: /\bpassports?\b/gi },
   { group: 'green-card', re: /\bgreen\s+cards?\b/gi },
 ];
+
+const CLEARANCE_SPECS = [
+  {
+    countries: ['AU'],
+    re: /\bAGSVA\b(?:\s+(?:Baseline|NV-?[12](?:\s*(?:\/|\bor\b|\band\b|\bto\b)\s*NV-?[12])?|Positive\s+Vetting|Negative\s+Vetting(?:\s+(?:Level\s*)?[12])?|PV))?(?:\s+security)?\s+(?:clearances?|vetting)\b|\bAGSVA\s+(?:Baseline|NV-?[12]|Positive\s+Vetting|Negative\s+Vetting(?:\s+(?:Level\s*)?[12])?|PV)\b/gi,
+  },
+  {
+    countries: ['AU'],
+    re: /\bBaseline(?:\s*(?:\/|,|\bor\b|\band\b|\bto\b)\s*(?:NV-?[12]|PV))?(?:\s+security)?\s+(?:clearances?|vetting)\b/gi,
+  },
+  {
+    countries: ['AU'],
+    re: /\bNegative\s+Vetting(?:\s+(?:Level\s*)?[12])?(?:\s+(?:security\s+)?(?:clearances?|vetting))?\b/gi,
+  },
+  {
+    countries: ['AU'],
+    re: /\bPositive\s+Vetting(?:\s+(?:security\s+)?(?:clearances?|vetting))?\b/gi,
+  },
+  {
+    countries: ['AU'],
+    re: /\bNV-?[12](?:\s*(?:\/|\bor\b|\band\b|\bto\b)\s*NV-?[12])?(?:\s+security)?\s+(?:clearances?|vetting)\b/gi,
+  },
+  {
+    countries: ['AU'],
+    standalone: true,
+    re: /\bNV-?[12](?:\s*(?:\/|\bor\b|\band\b|\bto\b)\s*NV-?[12])?\b/gi,
+  },
+  {
+    countries: ['AU'],
+    re: /\bPV(?:\s+(?:[Ss]ecurity|SECURITY))?\s+(?:[Cc]learances?|CLEARANCES?|[Vv]etting|VETTING)\b/g,
+  },
+  {
+    countries: ['US'],
+    re: /\bTS\s*[\/-]\s*SCI(?:\s+(?:security\s+)?clearances?)?\b/gi,
+  },
+  {
+    countries: ['US'],
+    re: /\bDoD(?:\s+(?:Top\s+Secret|Secret|Confidential))?(?:\s+security)?\s+clearances?\b/gi,
+  },
+  {
+    countries: ['US'],
+    re: /\bPublic\s+Trust(?:\s+security)?\s+clearances?\b/gi,
+  },
+  {
+    countries: ['GB'],
+    re: /\bUKSV(?:\s+(?:SC|DV|BPSS)(?:\s*(?:\/|\bor\b|\band\b)\s*(?:SC|DV|BPSS))*)?(?:\s+(?:security\s+)?(?:clearances?|vetting))?\b/gi,
+  },
+  {
+    countries: ['GB'],
+    re: /\bDeveloped\s+Vetting(?:\s+(?:security\s+)?(?:clearances?|vetting))?\b/gi,
+  },
+  {
+    countries: ['GB'],
+    re: /\b(?:SC|DV|BPSS)(?:\s*(?:\/|\bor\b|\band\b)\s*(?:SC|DV|BPSS))?(?:\s+(?:[Ss]ecurity|SECURITY))?\s+(?:[Cc]learances?|CLEARANCES?|[Vv]etting|VETTING)\b/g,
+  },
+  {
+    countries: null,
+    re: /\b(?:(?:top\s+secret|secret|confidential|government|federal|national|defence|defense|military|nato)(?:\s+security)?|security)\s+clearances?\b/gi,
+  },
+];
+
+const NON_SECURITY_CLEARANCE_BEFORE_RE = /\b(?:customs|inventory|sale|sales|regulatory|fda|medical|tax|police|ground|copyright|flight|land|drug|background)\s+$/i;
+const CLEARANCE_REQ_BEFORE_RE = /\b(?:eligib(?:le|ility)\s+for|abilit(?:y|ies)\s+to\s+obtain|able\s+to\s+obtain|willing(?:ness)?\s+to\s+obtain|hold(?:ing)?|possess(?:ing)?|maintain(?:ing)?|active|current|valid|existing|minimum)\b/;
+const CLEARANCE_STANDALONE_CUE_RE = /\b(?:required|mandatory|essential|must|only|hold|holding|active|current|valid|existing|eligib(?:le|ility)|obtain|possess|maintain|minimum|bat\s+buoc|can\s+thiet|yeu\s+cau)\b/;
+const CLEARANCE_LABEL_RE = /^\s*(?:security\s+)?clearance(?:\s+level)?\s*:/i;
 
 export const LIVING_STRONG_RE = /\b(?:must|needs?\s+to|have\s+to|has\s+to|required\s+to|should)\s+(?:(?:be|currently|already|also|physically|permanently|legally|all)\s+){0,3}(?:(?:based|located|live|living|reside|residing|resident|present|domiciled)\s+(?:in|within)|(?:in|within))\b/gi;
 export const LIVING_PRE_BASED_STRONG_RE = /\b(?:must|needs?\s+to|have\s+to|has\s+to|required\s+to|should)\s+(?:(?:currently|already|also|physically|permanently|legally|all)\s+){0,3}be\s+(?:(?:currently|already|also|physically|permanently|legally)\s+){0,2}(?=[\w-]{2,}[-\s]+based\b)/gi;
@@ -732,15 +797,15 @@ function hasGovWordForAnchor(plain, sentence, anchorStart, afterPlaceOffset, tok
   }
   if (afterPlaceOffset !== null) {
     const after = plain.slice(afterPlaceOffset);
-    if (/^\s*\(\s*(?:must\s+have|required|mandatory|essential|necessary|a\s+must)\s*\)/.test(after)) {
+    if (/^\s*\(\s*(?:must(?:\s+have)?|required|mandatory|essential|necessary|a\s+must)\s*\)/.test(after)) {
       return { gov: true, onlyStart: false };
     }
     const outsideParens = after.replace(/\([^)]*\)/g, ' ');
-    if (/^[^,;.!?]{0,40}\b(?:required|essential|mandatory|necessary|a\s+must|bat\s+buoc|can\s+thiet)\b/.test(outsideParens) && !NEGATED_NEED_AFTER_RE.test(outsideParens)) {
+    if (/^[^,;.!?]{0,60}\b(?:required|essential|mandatory|necessary|a\s+must|must\s+have|must(?=\s*(?:[,;.!?\-–—/)]|$))|bat\s+buoc|can\s+thiet)\b/.test(outsideParens) && !NEGATED_NEED_AFTER_RE.test(outsideParens)) {
       return { gov: true, onlyStart: false };
     }
   }
-  if (/\bonly\b/.test(plain) && !/\bnot\s+only\b/.test(plain)) {
+  if (/(?<!\bnot\s)\bonly\b/.test(plain)) {
     return { gov: true, onlyStart: false };
   }
   if (EXCLUSION_RE.test(plain)) {
@@ -1038,8 +1103,12 @@ function parseSentence(sentence) {
       if (hasNegatedNeed(plain, anchorStart, anchorEnd, fwd.lastPlaceEnd ?? anchorEnd, tokens, bwd.consumedFrom, fwd.lastPlaceEnd !== null)) continue;
 
       const { gov, onlyStart } = hasGovWordForAnchor(plain, sentence, anchorStart, fwd.lastPlaceEnd ?? anchorEnd, tokens, bwd.consumedFrom);
-      if (spec.group === 'status' && !gov) continue;
-      let strong = spec.group === 'status' ? gov : (gov || onlyStart);
+      const statusLabel = spec.group === 'status'
+        && onlyStart
+        && /^\s*(?:citizenship|nationality)\s*:/i.test(sentence)
+        && (fwd.countries.length > 0 || fwd.regions.length > 0);
+      if (spec.group === 'status' && !gov && !statusLabel) continue;
+      let strong = spec.group === 'status' ? (gov || statusLabel) : (gov || onlyStart);
 
       if (isQuestion || hasConditionalWord || hasSubgroup || hasHelpBefore(plain, anchorStart) || fwd.orRelocate) {
         strong = false;
@@ -1068,6 +1137,89 @@ function parseSentence(sentence) {
         out.push({ kind: 'unnamed', strong: true, countries: [], regions: [], unreadPlaces: [] });
         hasPlaceOrUnnamedInSentence = true;
       }
+    }
+  }
+
+  const clearanceCoveredRanges = [];
+  const clearanceLabel = CLEARANCE_LABEL_RE.test(sentence);
+  for (const spec of CLEARANCE_SPECS) {
+    spec.re.lastIndex = 0;
+    for (const m of sentence.matchAll(spec.re)) {
+      const anchorStart = m.index;
+      const anchorEnd = anchorStart + m[0].length;
+      if (clearanceCoveredRanges.some(([s, e]) => anchorStart < e && anchorEnd > s)) continue;
+      clearanceCoveredRanges.push([anchorStart, anchorEnd]);
+
+      if (NON_SECURITY_CLEARANCE_BEFORE_RE.test(sentence.slice(0, anchorStart))) continue;
+
+      const bwdEnd = tokenIndexEndingAtOrBefore(tokens, anchorStart);
+      const bwd = readPlaceListBackward(tokens, bwdEnd, { isVietnamese });
+
+      const afterAnchor = sentence.slice(anchorEnd);
+      const prepMatch = /^\s*(?:(?:holders?|status)\s+)?(?:in|within|for|of|from|:)\b\s*/i.exec(afterAnchor)
+        ?? /^\s*:\s*/.exec(afterAnchor);
+      let fwd = { special: null, countries: [], regions: [], unreadPlaces: [], consumedTo: 0, lastPlaceEnd: null, orRelocate: false, isTimeZone: false };
+      if (prepMatch) {
+        const fwdStartChar = anchorEnd + prepMatch[0].length;
+        const fwdIdx = tokenIndexAtOrAfter(tokens, fwdStartChar);
+        fwd = readPlaceListForward(tokens, fwdIdx, sentence, { isVietnamese });
+        if (fwd.isTimeZone) continue;
+      }
+      if (!fwd.special && fwd.countries.length === 0 && fwd.regions.length === 0 && fwd.unreadPlaces.length === 0) {
+        const delayedPrep = /^\s*[^,;.!?]{1,40}?\b(?:in|within)\s+/i.exec(afterAnchor);
+        if (delayedPrep && !/\b(?:and|or|not)\b/i.test(delayedPrep[0])) {
+          const fwdStartChar = anchorEnd + delayedPrep[0].length;
+          const fwdIdx = tokenIndexAtOrAfter(tokens, fwdStartChar);
+          const delayedFwd = readPlaceListForward(tokens, fwdIdx, sentence, { isVietnamese });
+          if (delayedFwd.isTimeZone) continue;
+          if (delayedFwd.special || delayedFwd.countries.length > 0 || delayedFwd.regions.length > 0 || delayedFwd.unreadPlaces.length > 0) {
+            fwd = delayedFwd;
+          }
+        }
+      }
+
+      const afterOffset = fwd.lastPlaceEnd ?? anchorEnd;
+      if (hasNegatedNeed(plain, anchorStart, anchorEnd, afterOffset, tokens, bwd.consumedFrom, fwd.lastPlaceEnd !== null)) continue;
+      if (/^\s*:\s*(?:none|n\/a|not\s+(?:required|needed|necessary|applicable))\b/.test(plain.slice(anchorEnd))) continue;
+      const beforeWin = plain.slice(Math.max(0, anchorStart - 40), anchorStart);
+      if (/\bno\s+(?:[\w'-]+\s+){0,3}$/.test(beforeWin) && ADJACENT_NO_REQ_AFTER_RE.test(plain.slice(afterOffset))) continue;
+      const beforeClauseShort = beforeWin.split(/[,;]/).at(-1);
+      if (/\bwithout\b[^,;.!?]{0,30}$/.test(beforeClauseShort) && !EXCLUSION_RE.test(plain) && !/\b(?:cannot|can't|unable|not\s+eligible|ineligible)\b/.test(beforeClauseShort)) continue;
+
+      const { gov: baseGov, onlyStart } = hasGovWordForAnchor(plain, sentence, anchorStart, afterOffset, tokens, bwd.consumedFrom);
+      const beforeClause = plain.slice(Math.max(0, anchorStart - 60), anchorStart);
+      const noCommaBefore = beforeClause.slice(beforeClause.lastIndexOf(',') + 1);
+      const gov = baseGov || CLEARANCE_REQ_BEFORE_RE.test(noCommaBefore);
+      const clearanceStart = onlyStart || clearanceLabel;
+
+      if (spec.standalone && !CLEARANCE_STANDALONE_CUE_RE.test(plain) && !clearanceLabel) continue;
+      if (!gov && !clearanceStart) continue;
+      if (hasOptionalWord && !baseGov) continue;
+      if (!gov && /^\s*(?:workflows?|tools?|software|platforms?|systems?|management|processes?|tracking)\b/i.test(afterAnchor)) continue;
+
+      let strong = true;
+      const beforeAnchor = plain.slice(0, anchorStart);
+      const hasEmployerHelp = !/\b(?:unable\s+to|cannot|can't)\s+(?:help|assist|support)\b/.test(beforeAnchor)
+        && /\b(?:help|assist|support)\b(?:\s+\w+){0,3}\s+(?:you|candidates|applicants|employees|to)?\b|\b(?:ho\s+tro|giup|tai\s+tro)\b/.test(beforeAnchor);
+      if (isQuestion || hasConditionalWord || hasSubgroup || hasEmployerHelp || fwd.orRelocate) {
+        strong = false;
+      }
+
+      const explicitCountries = [...new Set([...bwd.countries, ...fwd.countries])].sort();
+      const explicitRegions = [...new Set([...bwd.regions, ...fwd.regions])].sort();
+      const countries = explicitCountries.length > 0 || explicitRegions.length > 0
+        ? explicitCountries
+        : (spec.countries ? [...spec.countries] : []);
+      const regions = explicitCountries.length > 0 || explicitRegions.length > 0
+        ? explicitRegions
+        : [];
+
+      if (countries.length > 0 || regions.length > 0) {
+        out.push({ kind: 'place', strong, countries, regions, unreadPlaces: [] });
+      } else {
+        out.push({ kind: 'security-clearance', strong, countries: [], regions: [], unreadPlaces: [] });
+      }
+      hasPlaceOrUnnamedInSentence = true;
     }
   }
 
@@ -1224,7 +1376,8 @@ function descriptionNamesOpenPlaces(description, own) {
 const OPEN_ANYWHERE_PATTERNS = [
   /\b(?:work|live|based|located|remote(?:ly)?)\s+(?:from\s+)?anywhere\s+in\s+the\s+world\b/g,
   /\b(?:work|live|remote(?:ly)?)\s+from\s+anywhere\b(?!\s+(?:in|within|across|inside|throughout)\b)/g,
-  /\b(?:candidates|applicants|people|hire|hiring|open\s+to)\b[^.!;?\n]{0,40}\b(?:worldwide|anywhere\s+in\s+the\s+world|from\s+any\s+country)\b/g,
+  /\b(?:candidates|applicants|people|hire|hiring|open\s+to)\b[^.!;?\n]{0,40}\b(?:worldwide|anywhere\s+in\s+the\s+world|(?:of|from)\s+any\s+country)\b/g,
+  /\b(?:citizens|residents|nationals)\b[^.!;?\n]{0,30}\b(?:of|from)\s+any\s+country\b/g,
   /\b(?:applications?|applicants?|candidates?)\s+(?:are\s+)?(?:welcome|invited|encouraged)\s+(?:worldwide|globally|anywhere\s+in\s+the\s+world|(?:from\s+)?anywhere(?!\s+(?:in|within|across|inside|throughout)\b))/g,
   /\bopen\s+to\s+(?:(?:remote|qualified|talented|experienced|full-time|part-time|skilled)\s+){0,2}(?:candidates|applicants|people|engineers?|developers?|talent|contractors?|anyone)\s+(?:from\s+)?(?:anywhere\s+in\s+the\s+world|anywhere(?!\s+(?:in|within|across|inside|throughout)\b))/g,
   /\b(?:lam\s+viec\s+tu\s+bat\s+ky\s+dau|ung\s+vien\s+tren\s+toan\s+the\s+gioi)\b/g,
@@ -1302,6 +1455,11 @@ export function evaluateWorkRights({ job = {}, description = null, allowedCountr
   statements = resolveUnreadFromJobLocation(statements, loc);
 
   const locCountries = resolvePlaceCountries(loc);
+  if (locCountries.length === 1) {
+    statements = statements.map((stmt) => (stmt.kind === 'security-clearance'
+      ? { kind: 'place', strong: stmt.strong, countries: [locCountries[0]], regions: [], unreadPlaces: [] }
+      : stmt));
+  }
   const descCues = extractDescriptionCountryCues(description);
   const namedOpen = locCountries.some((c) => own.has(c))
     || (job?.countryRule === 'confirmed' && typeof job?.countryRuleTarget === 'string' && own.has(job.countryRuleTarget.trim().toUpperCase()))
@@ -1335,6 +1493,15 @@ export function evaluateWorkRights({ job = {}, description = null, allowedCountr
     };
   }
 
+  if (statements.some((s) => s.kind === 'security-clearance' && s.strong)) {
+    return {
+      status: namedOpen ? 'unknown' : 'fail',
+      cause: 'security-clearance',
+      countries: [],
+      regions: [],
+    };
+  }
+
   if (!vagueOpen) {
     const weakUnmetPlaces = statements.filter((s) => s.kind === 'place' && !s.strong && !statementCoversOwn(s, own));
     if (weakUnmetPlaces.length > 0) {
@@ -1344,6 +1511,9 @@ export function evaluateWorkRights({ job = {}, description = null, allowedCountr
         countries: [...new Set(weakUnmetPlaces.flatMap((s) => s.countries))].sort(),
         regions: [...new Set(weakUnmetPlaces.flatMap((s) => s.regions))].sort(),
       };
+    }
+    if (statements.some((s) => s.kind === 'security-clearance' && !s.strong)) {
+      return { status: 'unknown', cause: 'security-clearance', countries: [], regions: [] };
     }
     if (statements.some((s) => s.kind === 'unnamed')) {
       return { status: 'unknown', cause: 'unnamed', countries: [], regions: [] };

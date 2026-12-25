@@ -232,6 +232,255 @@ function firstExec(text, patterns) {
   return null;
 }
 
+const WORK_ARRANGEMENT_LABEL_NAMES = '(?:work(?:place)?\\s*(?:type|mode|model|arrangement|style|setup|schedule|location|policy|environment)|arrangement|location|hinh\\s+thuc(?:\\s+lam\\s+viec)?|mo\\s+hinh(?:\\s+lam\\s+viec)?|che\\s+do\\s+lam\\s+viec)';
+const WORK_ARRANGEMENT_LABEL_RE = new RegExp(`^(?:[-*•]\\s*)?${WORK_ARRANGEMENT_LABEL_NAMES}\\s*:\\s*(.+)$`, 'i');
+const INLINE_WORK_ARRANGEMENT_LABEL_RE = new RegExp(`\\b(${WORK_ARRANGEMENT_LABEL_NAMES})\\s*:\\s*([^.;|\\n]+)`, 'gi');
+const HYBRID_TECH_PAREN_RE = /\bhybrid\s*\([^)]*\b(?:flutter|react\s+native|ionic|cordova|capacitor|xamarin|kmp|maui|native|cross[\s-]*platform|mobile|apps?|web|ios|android|cloud|multi[\s-]*cloud|ai|ml|llm|rag|search|vector|bm25|neural|symbolic|frameworks?|sdks?|stacks?|architectures?|infra(?:structure)?|data(?:bases?)?|ui|ux)\b[^)]*\)/gi;
+const TECH_PAIR_WORD = '(?:native|cross[\\s-]*platform|web|mobile|flutter|react\\s+native|ionic|cordova|capacitor|ios|android|cloud|multi[\\s-]*cloud|on[\\s-]*prem(?:ises)?|public|private|vector|keyword|semantic|lexical|bm25|neural|symbolic|plug[\\s-]*in)';
+const PAIRED_TECH_HYBRID_RE = new RegExp(`\\b${TECH_PAIR_WORD}\\b\\s*(?:,|\\/|&|\\+|\\band\\b|\\bor\\b|-)\\s*hybrid\\b|\\bhybrid\\b\\s*(?:,|\\/|&|\\+|\\band\\b|\\bor\\b|-)\\s*\\b${TECH_PAIR_WORD}\\b`, 'gi');
+const HYBRID_TECH_COMPOUND_RE = /\bhybrid[\s-]+(?:mobile|apps?|applications?|frameworks?|cloud|multi[\s-]*cloud|infra(?:structure)?|architectures?|it|networks?|deployments?|data(?:bases?)?|storage|search|retrieval|rag|vectors?|ranking|recommendations?|ai|ml|llm|neural|symbolic|inference|engines?|platforms?|systems?|solutions?|approaches?|rendering|web|sdks?|stacks?|development|dev|ui|ux|native|cross[\s-]*platform|encryption|cryptography|ciphers?|consensus|vehicles?|cars?|electric|energy|power|solar|battery|events?|conferences?|meetings?|learning|courses?|classrooms?|education|retail|commerce|software|products?|experiences?|codebases?|tools?|components?|widgets?|modules?|pipelines?|workflows?|indexes?|indices|flutter|react\s+native|ionic|cordova|capacitor|xamarin|kmp|maui)\b/gi;
+const VERB_TECH_HYBRID_RE = /\b(?:build(?:ing|s)?|develop(?:ing|ed|s)?|maintain(?:ing|s)?|design(?:ing|ed|s)?|deliver(?:ing|ed|s)?|ship(?:ping|ped|s)?|architect(?:ing|ed|s)?|support(?:ing|ed|s)?|experience\s+(?:with|in|building|developing))\s+(?:[\w/-]+\s+){0,2}hybrid\b/gi;
+const HYBRID_MODEL_TECH_RE = /\b(?:ai|ml|llm|search|retrieval|ranking|ml\/ai|ai\/ml|data|cloud|pricing|billing|revenue|business|monetization|delivery|engagement|licensing|operating|go-to-market)\s+hybrid\s+models?\b|\bhybrid\s+models?\s+(?:for|using|with|in)\s+(?:ai|ml|search|rag|nlp|ranking)\b/gi;
+const ONSITE_NON_ARRANGEMENT_RE = /\bon[\s-]*site\s+(?:seo|search|analytics|optimi[sz]ation|conversion|messaging|banners?|merchandising|parking|gym|fitness|cafe|cafeteria|restaurant|dining|daycare|childcare|clinic|amenities|perks|laundry|barista|kitchen|snacks?|food|events?|retreats?|offsites?|summits?|gatherings?|conferences?|training\s+sessions?)\b/gi;
+const WORK_ARRANGEMENT_NEGATED_RE = /\b(?:no|not|never|non|zero|0)\s+(?:an?\s+)?(?:hybrid|on[\s-]*site|onsite|in[\s-]*office)\b|\bnon[-\s]+(?:hybrid|on[\s-]*site|onsite|in[\s-]*office)\b|\b(?:hybrid|on[\s-]*site|onsite|in[\s-]*office)\b[^,;.!?]{0,40}\b(?:not|no\s+longer)\s+(?:required|needed|mandatory|necessary|expected)\b|\b(?:no|zero|0)\s+(?:mandatory\s+)?(?:office\s+days|days\s+in\s+(?:the\s+)?office|in[\s-]*office\s+days|on[\s-]*site\s+days|onsite\s+days)\b/gi;
+
+function stripWorkArrangementNoise(plain) {
+  return plain
+    .replace(HYBRID_TECH_PAREN_RE, ' ')
+    .replace(PAIRED_TECH_HYBRID_RE, ' ')
+    .replace(HYBRID_TECH_COMPOUND_RE, ' ')
+    .replace(VERB_TECH_HYBRID_RE, ' ')
+    .replace(HYBRID_MODEL_TECH_RE, ' ')
+    .replace(ONSITE_NON_ARRANGEMENT_RE, ' ')
+    .replace(WORK_ARRANGEMENT_NEGATED_RE, ' ');
+}
+
+function shouldSkipWorkArrangementSegment(plain) {
+  if (
+    /\bremote\s*(?:\/|\||,|\bor\b|\band\/or\b|\bhoac\b)\s*(?:hybrid|on[\s-]*site|onsite|in[\s-]*office)\b/.test(plain)
+    || /\b(?:hybrid|on[\s-]*site|onsite|in[\s-]*office)\s*(?:\/|\||,|\bor\b|\band\/or\b|\bhoac\b)\s*remote\b/.test(plain)
+    || /\b(?:choice|option|flexibility)\b[^.!?\n]{0,50}\bremote\b/.test(plain)
+    || /\bwork\s+remotely\s+or\s+(?:in[\s-]*office|from\s+(?:the\s+|our\s+)?office|on[\s-]*site|onsite)\b/.test(plain)
+    || /\b(?:optional|voluntary|if\s+you\s+(?:prefer|wish|want|like|choose|live\s+near)|welcome\s+to|free\s+to|can\s+choose\s+to)\b/.test(plain)
+  ) {
+    return true;
+  }
+  if (
+    /\b(?:this|the)\s+(?:role|position|job|opening)\s+(?:is|will\s+be)\s+(?:(?:fully|100%|strictly|entirely)\s+)?remote\b/.test(plain)
+    || /\bremote\s+(?:hires?|international\s+candidates|elsewhere)\b/.test(plain)
+  ) {
+    return true;
+  }
+  if (
+    /\b(?:our|the)\s+(?!role\b|position\b|job\b|team\b)[a-z0-9'-]+(?:\s+[a-z0-9'-]+){0,3}\s+(?:office|hq|headquarters|hub|branch|studio|campus)\s+(?:is|are|runs?|operates?|follows?|works?)\b/.test(plain)
+    || /\b(?:other|some|certain|sales|marketing|operations|ops|support|finance|hr|legal|hardware|field|executive|leadership|corporate)\b[^.!?\n]{0,25}\b(?:roles?|positions?|teams?|departments?|staff|employees)\b/.test(plain)
+    || /\b(?:for|if\s+you\s+are)\s+(?:local|in[\s-]*country|[\w-]+-based|candidates\s+(?:in|near))\b/.test(plain)
+    || /\bfor\s+(?:our|the)\s+[a-z0-9'-]+(?:\s+[a-z0-9'-]+){0,3}\s+(?:office|hq|hub|branch|studio|campus)\b/.test(plain)
+    || /\b(?:our|the)\s+team\s+(?:in|at)\s+[a-z0-9'-]+\b/.test(plain)
+    || /\b[\w-]+-based\s+(?:employees?|staff|candidates|team\s+members?)\b/.test(plain)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function matchHybridSegment(target, { allowStandalone, isShortHeader }) {
+  const trimmed = target.trim();
+  if (!trimmed) return null;
+  if (allowStandalone) {
+    const standaloneMatch = firstExec(trimmed, [
+      /^hybrid(?:\s*(?:with|[-–—,:])\s*(?:\d+\s*(?:[-–—to/]+\s*\d+\s*)?days?\b|\bwfh\b|in[\s-]*office|on[\s-]*site|onsite|work\s+from\s+home|remote).*)?$/,
+      /^hybrid\s*\([^)]+\)$/,
+      /^hybrid$/,
+    ]);
+    if (standaloneMatch) return standaloneMatch;
+  }
+  if (isShortHeader) {
+    const headerMatch = firstExec(trimmed, [
+      /\(\s*hybrid\s*\)\s*$/,
+      /\[\s*hybrid\s*\]\s*$/,
+      /(?:[-–—|])\s*hybrid\s*$/,
+    ]);
+    if (headerMatch) return headerMatch;
+  }
+  return firstExec(trimmed, [
+    /\bhybrid\s+(?:work(?:ing)?(?:\s+(?:model|arrangement|schedule|policy|setup|environment|style|mode|hours|culture))?|role|position|job|opportunity|contract|engagement|assignment|arrangement|schedule|policy|setup|basis|workplace)\b/,
+    /\b(?:this|the)\s+(?:role|position|job|opening)\s+(?:is|will\s+be|operates?|follows?|requires?)\b[^.!?\n]{0,30}\bhybrid\b/,
+    /\b(?:work|working|operate|operating|follow|following)\s+(?:in|on|under)\s+(?:a\s+)?hybrid\s+(?:model|arrangement|schedule|setup|mode|basis|way|work|working)\b/,
+    /\b(?:lam\s+viec\s+hybrid|mo\s+hinh\s+lam\s+viec\s+hybrid|che\s+do\s+lam\s+viec\s+hybrid)\b/,
+    /\b[1-4]\s*(?:[-–—to/]+\s*[1-4]\s*)?days?\s+(?:a|per)\s+week\s+(?:in\s+(?:the|our)\s+office|on[\s-]*site|onsite|in[\s-]*office)\b/,
+    /\b(?:in\s+(?:the|our)\s+office|on[\s-]*site|onsite|in[\s-]*office)\s+(?:for\s+)?[1-4]\s*(?:[-–—to/]+\s*[1-4]\s*)?days?\s+(?:a|per)\s+week\b/,
+    /\b[1-4]\s*(?:[-–—to/]+\s*[1-4]\s*)?days?\s+(?:in\s+(?:the|our)\s+office|in[\s-]*office|on[\s-]*site|onsite)\b/,
+    /\b\d+\s+days?\s+(?:wfh|work\s+from\s+home|remote)\b[^.!?\n]{0,25}\b\d+\s+days?\s+(?:in\s+(?:the|our)\s+office|in[\s-]*office|on[\s-]*site|onsite)\b/,
+  ]);
+}
+
+function matchOnsiteSegment(target, { allowStandalone, isShortHeader }) {
+  const trimmed = target.trim();
+  if (!trimmed) return null;
+  if (allowStandalone) {
+    const standaloneMatch = firstExec(trimmed, [
+      /^(?:100%\s+|fully\s+|full[\s-]*time\s+|strictly\s+|exclusively\s+)?(?:on[\s-]*site|onsite|in[\s-]*office|tai\s+van\s+phong|truc\s+tiep\s+tai\s+van\s+phong)(?:\s*\([^)]*\))?$/,
+    ]);
+    if (standaloneMatch) return standaloneMatch;
+  }
+  if (isShortHeader) {
+    const headerMatch = firstExec(trimmed, [
+      /\(\s*(?:on[\s-]*site|onsite|in[\s-]*office)\s*\)\s*$/,
+      /\[\s*(?:on[\s-]*site|onsite|in[\s-]*office)\s*\]\s*$/,
+      /(?:[-–—|])\s*(?:on[\s-]*site|onsite|in[\s-]*office)\s*$/,
+    ]);
+    if (headerMatch) return headerMatch;
+  }
+  return firstExec(trimmed, [
+    /\b(?:100%|fully|full[\s-]*time|strictly|exclusively)\s+(?:on[\s-]*site|onsite|in[\s-]*office|in\s+(?:the|our)\s+office)\b/,
+    /\b(?:on[\s-]*site|onsite|in[\s-]*office)\s+(?:work(?:ing)?(?:\s+(?:model|arrangement|schedule|policy|setup|environment|style|mode|hours))?|role|position|job|opportunity|contract|engagement|assignment|arrangement|schedule|presence|attendance|basis|only)\b/,
+    /\b(?:this|the)\s+(?:role|position|job|opening)\s+(?:is|will\s+be|requires?)\b[^.!?\n]{0,30}\b(?:on[\s-]*site|onsite|in[\s-]*office|based\s+in\s+(?:the|our)\s+office)\b/,
+    /\b(?:must|required\s+to|expected\s+to|needs?\s+to)\s+(?:work|be)\s+(?:on[\s-]*site|onsite|in[\s-]*office|(?:in|from)\s+(?:the|our)\s+office)\b/,
+    /\b5\s+days?\s+(?:a|per)\s+week\s+(?:in\s+(?:the|our)\s+office|in[\s-]*office|on[\s-]*site|onsite)\b/,
+    /\b(?:in\s+(?:the|our)\s+office|in[\s-]*office|on[\s-]*site|onsite)\s+5\s+days?\s+(?:a|per)\s+week\b/,
+    /\b(?:lam\s+viec(?:\s+truc\s+tiep)?\s+tai\s+van\s+phong|toan\s+thoi\s+gian\s+tai\s+van\s+phong)\b/,
+  ]);
+}
+
+function classifyWorkArrangementSegment(rawSegment, { allowStandalone, excerptSource, hits, evidence }) {
+  const cleanSeg = cleanText(rawSegment);
+  if (!cleanSeg) return { hybrid: false, onsite: false };
+  const plainRaw = foldPlain(cleanSeg);
+  if (!plainRaw || shouldSkipWorkArrangementSegment(plainRaw)) return { hybrid: false, onsite: false };
+
+  const target = stripWorkArrangementNoise(plainRaw);
+  const isShortHeader = cleanSeg.length <= 80;
+  let lineHybrid = false;
+  let lineOnsite = false;
+
+  const labeled = target.match(WORK_ARRANGEMENT_LABEL_RE);
+  if (labeled) {
+    const val = labeled[1].trim();
+    const h = firstExec(val, [/\bhybrid\b/]) ?? matchHybridSegment(val, { allowStandalone: true, isShortHeader: false });
+    if (h) {
+      recordSignal(hits, evidence, 'hybrid', excerptSource, h);
+      lineHybrid = true;
+    }
+    const hybridDaysOnsite = lineHybrid && /\b[1-4]\s*(?:[-–—to/]+\s*[1-4]\s*)?days?\b[^.!?\n]{0,20}\b(?:on[\s-]*site|onsite|in[\s-]*office|in\s+(?:the|our)\s+office)\b/.test(val);
+    if (!hybridDaysOnsite) {
+      const o = firstExec(val, [/\b(?:on[\s-]*site|onsite|in[\s-]*office|tai\s+van\s+phong|truc\s+tiep\s+tai\s+van\s+phong)\b/]);
+      if (o) {
+        recordSignal(hits, evidence, 'onsite', excerptSource, o);
+        lineOnsite = true;
+      }
+    }
+    return { hybrid: lineHybrid, onsite: lineOnsite };
+  }
+
+  INLINE_WORK_ARRANGEMENT_LABEL_RE.lastIndex = 0;
+  for (const m of target.matchAll(INLINE_WORK_ARRANGEMENT_LABEL_RE)) {
+    const val = m[2].trim();
+    if (!val || shouldSkipWorkArrangementSegment(val)) continue;
+    const h = firstExec(val, [/\bhybrid\b/]) ?? matchHybridSegment(val, { allowStandalone: true, isShortHeader: false });
+    if (h) {
+      recordSignal(hits, evidence, 'hybrid', excerptSource, m[0]);
+      lineHybrid = true;
+    }
+    const hybridDaysOnsite = lineHybrid && /\b[1-4]\s*(?:[-–—to/]+\s*[1-4]\s*)?days?\b[^.!?\n]{0,20}\b(?:on[\s-]*site|onsite|in[\s-]*office|in\s+(?:the|our)\s+office)\b/.test(val);
+    if (!hybridDaysOnsite) {
+      const o = firstExec(val, [/\b(?:on[\s-]*site|onsite|in[\s-]*office|tai\s+van\s+phong|truc\s+tiep\s+tai\s+van\s+phong)\b/]);
+      if (o) {
+        recordSignal(hits, evidence, 'onsite', excerptSource, m[0]);
+        lineOnsite = true;
+      }
+    }
+  }
+
+  const hybridHit = matchHybridSegment(target, { allowStandalone, isShortHeader });
+  if (hybridHit) {
+    recordSignal(hits, evidence, 'hybrid', excerptSource, hybridHit);
+    lineHybrid = true;
+  }
+
+  const hybridDaysOnsite = lineHybrid && /\b[1-4]\s*(?:[-–—to/]+\s*[1-4]\s*)?days?\b[^.!?\n]{0,20}\b(?:on[\s-]*site|onsite|in[\s-]*office|in\s+(?:the|our)\s+office)\b/.test(target);
+  if (!hybridDaysOnsite) {
+    const onsiteHit = matchOnsiteSegment(target, { allowStandalone, isShortHeader });
+    if (onsiteHit) {
+      recordSignal(hits, evidence, 'onsite', excerptSource, onsiteHit);
+      lineOnsite = true;
+    }
+  }
+  return { hybrid: lineHybrid, onsite: lineOnsite };
+}
+
+export function extractTextWorkArrangements({ title = null, description = null } = {}) {
+  const hits = { hybrid: false, onsite: false };
+  const evidence = {};
+
+  if (typeof title === 'string' && title.trim()) {
+    const cleanTitle = cleanText(title);
+    const plainTitle = foldPlain(cleanTitle);
+    if (!shouldSkipWorkArrangementSegment(plainTitle)) {
+      const strippedTitle = stripWorkArrangementNoise(plainTitle);
+      for (const m of cleanTitle.matchAll(/\(([^()]+)\)|\[([^\[\]]+)\]/g)) {
+        const seg = (m[1] ?? m[2]).trim();
+        classifyWorkArrangementSegment(seg, { allowStandalone: true, excerptSource: cleanTitle, hits, evidence });
+      }
+      for (const seg of strippedTitle.split(/\s*\|\s*|\s+[-–—]\s+/)) {
+        classifyWorkArrangementSegment(seg, { allowStandalone: true, excerptSource: cleanTitle, hits, evidence });
+      }
+    }
+  }
+
+  if (typeof description === 'string' && description.trim()) {
+    for (const rawLine of description.split(/\r?\n/)) {
+      const cleanLine = cleanText(rawLine).replace(/^\s*(?:[-*•·‣▪▫◦\u2013\u2014+]|\d+[.)])\s*/, '').trim();
+      if (!cleanLine) continue;
+      const plainLine = foldPlain(cleanLine);
+      if (shouldSkipWorkArrangementSegment(plainLine)) continue;
+
+      const pipeParts = cleanLine.split(/\s*(?:\||•)\s*/).filter(Boolean);
+      if (pipeParts.length > 1) {
+        for (const part of pipeParts) {
+          classifyWorkArrangementSegment(part, { allowStandalone: true, excerptSource: cleanLine, hits, evidence });
+        }
+        continue;
+      }
+
+      const sentences = cleanLine.split(/(?<=[.!?])\s+/).filter(Boolean);
+      for (const sentence of sentences) {
+        classifyWorkArrangementSegment(sentence, { allowStandalone: sentences.length === 1, excerptSource: sentence, hits, evidence });
+      }
+    }
+  }
+
+  const workTypes = ['hybrid', 'onsite'].filter((t) => hits[t]);
+  return { workTypes, evidence };
+}
+
+export function detectWorkTypeTextConflict({ job = {}, description = null } = {}) {
+  if (job?.workType !== 'remote' || job?.workTypeConflict === true || job?.workTypeOrigin === 'user') {
+    return null;
+  }
+  const arrangement = extractTextWorkArrangements({ title: job?.title ?? null, description });
+  const textWorkTypes = arrangement.workTypes.filter((t) => t === 'hybrid' || t === 'onsite');
+  if (textWorkTypes.length === 0) return null;
+
+  const hasHybrid = textWorkTypes.includes('hybrid');
+  const hasOnsite = textWorkTypes.includes('onsite');
+  const textLabel = hasHybrid && hasOnsite ? 'hybrid and on-site' : (hasHybrid ? 'hybrid' : 'on-site');
+  const statements = textWorkTypes
+    .map((t) => arrangement.evidence[t]?.excerpt || arrangement.evidence[t]?.phrase)
+    .filter(Boolean);
+  const statement = [...new Set(statements)].join('; ');
+  const shortReason = `job card says remote, but job text states ${textLabel} ("${statement}")`;
+  const reason = `Job card says remote, but job text states ${textLabel} ("${statement}"); check the work arrangement with the user.`;
+
+  return {
+    cardWorkType: 'remote',
+    textWorkTypes,
+    statement,
+    reason,
+    shortReason,
+  };
+}
+
 function classifyEmploymentSegment(target, { allowBare, excerptSource, hits, evidence }) {
   if (!target.trim()) return;
 
@@ -584,7 +833,7 @@ function evaluateMatchers(rule, { workType, employment, contractLength }) {
   const unknownFacts = [];
 
   if (rule.matchWork) {
-    if (workType === 'conflict' || !workType) {
+    if (workType === 'conflict' || workType === 'text-conflict' || !workType) {
       unknownFacts.push('work type');
     } else if (!rule.matchWork.includes(workType)) {
       return { state: 'no-match', unknownFacts: [] };
@@ -741,7 +990,7 @@ function evaluateMinPayRequirement(rule, minPay, salary, exchangeRates, assumpti
   return { status: 'unknown', reason: `Rule "${rule.id}": job pay range could not be verified against ${reqLabel}.` };
 }
 
-function evaluateSingleRule(rule, { workType, employment, contractLength, salary, exchangeRates, assumptions }) {
+function evaluateSingleRule(rule, { workType, workTypeTextConflict = null, employment, contractLength, salary, exchangeRates, assumptions }) {
   const matcher = evaluateMatchers(rule, { workType, employment, contractLength });
   if (matcher.state === 'no-match') {
     return { ruleId: rule.id, matched: false, status: 'skipped', failures: [], unknowns: [] };
@@ -753,6 +1002,12 @@ function evaluateSingleRule(rule, { workType, employment, contractLength, salary
   if (rule.requireWork) {
     if (workType === 'conflict') {
       reqFailures.push({ ruleId: rule.id, dimension: 'workType', reason: `Rule "${rule.id}": job has conflicting work type evidence.` });
+    } else if (workType === 'text-conflict' && workTypeTextConflict) {
+      reqUnknowns.push({
+        ruleId: rule.id,
+        dimension: 'workType',
+        reason: `Rule "${rule.id}": ${workTypeTextConflict.shortReason}; needs review (requires ${rule.requireWork.join(' or ')}).`,
+      });
     } else if (!workType) {
       reqUnknowns.push({ ruleId: rule.id, dimension: 'workType', reason: `Rule "${rule.id}": job work type is not stated (requires ${rule.requireWork.join(' or ')}).` });
     } else if (!rule.requireWork.includes(workType)) {
@@ -824,6 +1079,37 @@ function evaluateSingleRule(rule, { workType, employment, contractLength, salary
   }
 
   if (matcher.state === 'unknown') {
+    if (workTypeTextConflict && matcher.unknownFacts.includes('work type')) {
+      if (reqFailures.length === 0 && reqUnknowns.length === 0) {
+        return {
+          ruleId: rule.id,
+          matched: true,
+          status: 'unknown',
+          failures: [],
+          unknowns: [{
+            ruleId: rule.id,
+            dimension: 'workType',
+            reason: `Rule "${rule.id}": ${workTypeTextConflict.shortReason}; needs review.`,
+          }],
+        };
+      }
+      const detail = [...reqFailures, ...reqUnknowns].map((item) => item.reason.replace(`Rule "${rule.id}": `, '')).join('; ');
+      const otherFacts = matcher.unknownFacts.filter((f) => f !== 'work type');
+      const reason = otherFacts.length > 0
+        ? `Rule "${rule.id}": ${workTypeTextConflict.shortReason}; ${otherFacts.join(' and ')} is not clear to check whether this rule applies (${detail}).`
+        : `Rule "${rule.id}": ${workTypeTextConflict.shortReason}; needs review (${detail}).`;
+      return {
+        ruleId: rule.id,
+        matched: true,
+        status: 'unknown',
+        failures: [],
+        unknowns: [{
+          ruleId: rule.id,
+          dimension: 'matcher',
+          reason,
+        }],
+      };
+    }
     if (employment.status === 'ambiguous') {
       if (matcher.unknownFacts.includes('employment type')) {
         if (reqFailures.length === 0 && reqUnknowns.length === 0) {
@@ -937,9 +1223,12 @@ export function evaluatePayAndContractRules({ job, description = null, prioritie
     };
   }
 
+  const workTypeTextConflict = job?.workTypeConflict === true
+    ? null
+    : detectWorkTypeTextConflict({ job, description });
   const workType = job?.workTypeConflict === true
     ? 'conflict'
-    : (typeof job?.workType === 'string' ? job.workType : null);
+    : (workTypeTextConflict ? 'text-conflict' : (typeof job?.workType === 'string' ? job.workType : null));
   const employment = extractJobEmploymentType({ job, description });
   const contractLength = extractContractLength({ job, description });
 
@@ -962,7 +1251,7 @@ export function evaluatePayAndContractRules({ job, description = null, prioritie
   const unknowns = [];
 
   for (const rule of priorities.rules) {
-    const res = evaluateSingleRule(rule, { workType, employment, contractLength, salary, exchangeRates, assumptions });
+    const res = evaluateSingleRule(rule, { workType, workTypeTextConflict, employment, contractLength, salary, exchangeRates, assumptions });
     ruleResults.push(res);
     failures.push(...res.failures);
     unknowns.push(...res.unknowns);

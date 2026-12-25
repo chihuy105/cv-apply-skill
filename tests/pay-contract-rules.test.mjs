@@ -3,20 +3,22 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { bindApplicationsAccount, listJobs, selectJobs } from '../scripts/lib/applications.mjs';
+import { bindApplicationsAccount, listJobs, selectJobs, setJobWorkType } from '../scripts/lib/applications.mjs';
 import { prepareApply } from '../scripts/lib/apply.mjs';
-import { previewAutopilot, shortlistAutopilot } from '../scripts/lib/autopilot.mjs';
+import { previewAutopilot, reportAutopilot, shortlistAutopilot } from '../scripts/lib/autopilot.mjs';
 import { buildCvDecisionRecord, decideCvForJob } from '../scripts/lib/cv-match.mjs';
 import { writeJobDescription } from '../scripts/lib/descriptions.mjs';
-import { evaluateFirmLimits, evaluateSalaryLimit, parseSalaryText } from '../scripts/lib/firm-limits.mjs';
+import { evaluateFirmLimits, evaluateSalaryLimit, evaluateWorkTypeLimit, parseSalaryText } from '../scripts/lib/firm-limits.mjs';
 import { parseGreenhouseForm } from '../scripts/lib/forms.mjs';
 import { prepareHandoff } from '../scripts/lib/handoff.mjs';
 import { planInboxPush } from '../scripts/lib/inbox.mjs';
 import {
   convertCurrencyAmount,
+  detectWorkTypeTextConflict,
   evaluatePayAndContractRules,
   extractContractLength,
   extractJobEmploymentType,
+  extractTextWorkArrangements,
 } from '../scripts/lib/job-rules.mjs';
 import {
   canonicalCityKey,
@@ -1498,4 +1500,211 @@ test('8. Hourly work arrangements, full-time freelance, near misses, Vietnamese 
   for (const list of [heldContraPreview.reasons, heldContraShortlist.reviewReasons]) {
     assert.ok(list.some((r) => r.includes('Permanent full-time position') && r.includes('An hourly work arrangement with weekly hours agreed in advance') && !r.includes('\n')));
   }
+});
+
+test('9. Card-vs-text hidden hybrid/onsite holds, Velan Consulting posting, near misses, and user confirmation override', async (t) => {
+  // 1. Exact Velan Consulting posting
+  const velanJob = {
+    id: 'linkedin:velan-1',
+    title: 'Senior Fullstack Engineer',
+    company: 'Velan Consulting',
+    location: 'Canberra, Australia',
+    workType: 'remote',
+    postedAt: '2026-12-09',
+  };
+  const velanDesc = 'ACT | Hybrid with 2 days WFH\nLong-term Contract\nAustralian citizens with Baseline MUST';
+  assert.equal(extractContractLength({ job: velanJob, description: velanDesc }).status, 'unknown');
+
+  const velanRules = parsePriorities([
+    '# Job priorities v2',
+    '## rules',
+    '### remote-contract',
+    '- match-work: remote',
+    '- min-contract: >= 6 months',
+  ].join('\n'));
+
+  for (const profile of [
+    { search: { workTypes: ['remote'], workRightCountries: ['VN'], postedWithin: 'week' } },
+    { search: { workTypes: ['remote', 'hybrid'], workRightCountries: ['US'], postedWithin: 'week' } },
+  ]) {
+    const limits = evaluateFirmLimits({
+      job: velanJob,
+      profile,
+      description: velanDesc,
+      priorities: velanRules,
+      now: NOW,
+      timeZone: TZ,
+    });
+    assert.equal(limits.checks.workRights.status, 'fail');
+    assert.deepEqual(limits.checks.workRights.observed.countries, ['AU']);
+    assert.equal(limits.checks.workType.status, 'unknown');
+    assert.equal(limits.checks.workType.observed, 'remote');
+    assert.match(limits.checks.workType.reason, /remote/i);
+    assert.match(limits.checks.workType.reason, /hybrid/i);
+    assert.match(limits.checks.workType.reason, /ACT \| Hybrid with 2 days WFH/);
+    assert.equal(limits.checks.jobRules.status, 'unknown');
+    assert.match(limits.checks.jobRules.reason, /remote/i);
+    assert.match(limits.checks.jobRules.reason, /hybrid/i);
+    assert.equal(limits.hasFailure, true);
+  }
+
+  // 2. Contradicted remote card variants (without citizenship line)
+  const rulesText = [
+    '# Job priorities v2',
+    '## rules',
+    '### match-remote-pay',
+    '- match-work: remote',
+    '- min-pay: >= 35M VND/month',
+    '### require-remote',
+    '- match-employment: full-time',
+    '- require-work: remote',
+  ].join('\n');
+  const parsedRules = parsePriorities(rulesText);
+
+  const contradictedVariants = [
+    ['Senior Fullstack Engineer', 'ACT | Hybrid with 2 days WFH', 'hybrid', /ACT \| Hybrid with 2 days WFH/],
+    ['Senior Fullstack Engineer', 'Work arrangement: Hybrid', 'hybrid', /Work arrangement: Hybrid/],
+    ['Senior Fullstack Engineer', 'This is a hybrid role based in Canberra.', 'hybrid', /hybrid role/i],
+    ['Senior Fullstack Engineer', 'Expected in the office 3 days a week.', 'hybrid', /3 days a week/i],
+    ['Senior Fullstack Engineer', 'This role is 100% onsite.', 'on-site', /100% onsite/i],
+    ['Senior Fullstack Engineer', 'Work type: On-site', 'on-site', /Work type: On-site/],
+    ['Senior Fullstack Engineer', 'Must work on-site from our office.', 'on-site', /Must work on-site/i],
+    ['Senior Flutter Engineer (Hybrid)', 'Build TypeScript and Flutter apps.', 'hybrid', /Senior Flutter Engineer \(Hybrid\)/],
+    ['Senior Fullstack Engineer', 'Làm việc hybrid', 'hybrid', /hybrid/i],
+    ['Senior Fullstack Engineer', 'Làm việc trực tiếp tại văn phòng', 'on-site', /truc tiep tai van phong|trực tiếp tại văn phòng/i],
+  ];
+
+  const remoteProfile = {
+    search: {
+      workTypes: ['remote', 'hybrid'],
+      workRightCountries: ['VN'],
+    },
+  };
+
+  for (const [title, desc, expectedKind, expectedExcerptRe] of contradictedVariants) {
+    const job = { id: 'greenhouse:test', title, location: 'Ho Chi Minh City, Vietnam', workType: 'remote', salary: '40M VND/month' };
+    const wtCheck = evaluateWorkTypeLimit(job, remoteProfile, undefined, { description: `${desc}\nFull-time role.` });
+    assert.equal(wtCheck.status, 'unknown', `${title} | ${desc}`);
+    assert.equal(wtCheck.observed, 'remote', `${title} | ${desc}`);
+    assert.equal(wtCheck.reason.includes('\n'), false, `${title} | ${desc}`);
+    assert.match(wtCheck.reason, /\bremote\b/i, `${title} | ${desc}`);
+    assert.match(wtCheck.reason, new RegExp(expectedKind, 'i'), `${title} | ${desc}`);
+    assert.match(wtCheck.reason, expectedExcerptRe, `${title} | ${desc}`);
+
+    const jrCheck = evaluatePayAndContractRules({
+      job,
+      description: `${desc}\nFull-time permanent role.`,
+      priorities: parsedRules,
+      parseSalary: parseSalaryText,
+    });
+    assert.equal(jrCheck.status, 'unknown', `${title} | ${desc}`);
+    assert.equal(jrCheck.reason.includes('\n'), false, `${title} | ${desc}`);
+    assert.equal(jrCheck.ruleResults.find((r) => r.ruleId === 'match-remote-pay').status, 'unknown');
+    assert.equal(jrCheck.ruleResults.find((r) => r.ruleId === 'require-remote').status, 'unknown');
+    assert.match(jrCheck.reason, /\bremote\b/i);
+    assert.match(jrCheck.reason, new RegExp(expectedKind, 'i'));
+  }
+
+  // End-to-end across shortlistAutopilot, previewAutopilot, reportAutopilot, prepareApply, selectJobs, prepareHandoff, and setJobWorkType override
+  const home = setupWorld(t, { prioritiesText: rulesText, dailyCap: 10 });
+  seedJob(home, {
+    id: 'greenhouse:9201',
+    workType: 'remote',
+    location: 'Ho Chi Minh City, Vietnam',
+    title: 'Senior Fullstack Engineer',
+    salary: '40M VND/month',
+  }, {
+    description: 'Build TypeScript, Node, React, and PostgreSQL web applications. Full-time role.\nACT | Hybrid with 2 days WFH',
+  });
+  seedJob(home, {
+    id: 'greenhouse:9202',
+    workType: 'remote',
+    location: 'Ho Chi Minh City, Vietnam',
+    title: 'Senior Fullstack Engineer',
+    salary: '40M VND/month',
+  }, {
+    description: 'Build TypeScript, Node, React, and PostgreSQL web applications. Full-time role.\nBuild hybrid mobile apps with Flutter and Dart.',
+  });
+
+  const preview = previewAutopilot(home, { now: NOW, timeZone: TZ });
+  assert.deepEqual(preview.wouldAttempt.map((j) => j.jobId), ['greenhouse:9202']);
+  assert.deepEqual(preview.heldForReview.map((j) => j.jobId), ['greenhouse:9201']);
+
+  const shortlist = shortlistAutopilot(home, { max: 10, now: NOW, timeZone: TZ });
+  assert.deepEqual(shortlist.selected.map((s) => s.jobId), ['greenhouse:9202']);
+  assert.deepEqual(shortlist.needsReview.map((r) => r.jobId), ['greenhouse:9201']);
+
+  const report = reportAutopilot(home, { now: NOW, timeZone: TZ });
+  assert.deepEqual(report.needsYou.review.map((r) => r.jobId), ['greenhouse:9201']);
+
+  assert.throws(
+    () => selectJobs(home, ['greenhouse:9201'], 'fullstack', { unattended: true, now: NOW }),
+    UserError,
+  );
+  selectJobs(home, ['greenhouse:9201'], 'fullstack', { unattended: false, now: NOW });
+
+  const heldPlan = prepareApply(home, 'greenhouse:9201', { unattended: true, now: NOW, timeZone: TZ });
+  assert.equal(heldPlan.ready, false);
+  assert.ok(heldPlan.gates.some((g) => !g.ok && g.gate === 'unattended'));
+
+  const handoffWarn = await prepareHandoff(home, 'greenhouse:9201', { now: NOW, timeZone: TZ });
+  assert.equal(handoffWarn.ready, true);
+  assert.ok(handoffWarn.warnings.some((w) => /remote/i.test(w) && /hybrid/i.test(w)));
+
+  // User confirmation clears the hold
+  setJobWorkType(home, 'greenhouse:9201', 'remote', { confirmed: true, now: NOW });
+  const confirmedPlan = prepareApply(home, 'greenhouse:9201', { unattended: true, now: NOW, timeZone: TZ });
+  assert.equal(confirmedPlan.ready, true);
+  assert.equal(confirmedPlan.firmLimits.checks.workType.status, 'pass');
+  assert.equal(confirmedPlan.firmLimits.checks.jobRules.status, 'pass');
+
+  // 3. Explicit near misses that MUST keep passing as remote
+  const nearMisses = [
+    ['Senior Fullstack Engineer', 'Remote or hybrid'],
+    ['Senior Fullstack Engineer', 'Work model: Remote / Hybrid'],
+    ['Senior Fullstack Engineer', 'Hybrid or remote (your choice)'],
+    ['Senior Fullstack Engineer', 'Optional office days'],
+    ['Senior Fullstack Engineer', 'This role is remote, or hybrid if you live near our Sydney office.'],
+    ['Senior Fullstack Engineer', 'Our Sydney office is hybrid, while this role is fully remote.'],
+    ['Senior Fullstack Engineer', 'Our Melbourne office operates on a hybrid schedule.'],
+    ['Senior Fullstack Engineer', 'Other roles in our London office are hybrid.'],
+    ['Senior Fullstack Engineer', 'Sales and marketing roles are hybrid.'],
+    ['Senior Fullstack Engineer', 'Hybrid for US-based employees; remote elsewhere.'],
+    ['Senior Fullstack Engineer', 'Build hybrid mobile apps with Flutter and Dart.'],
+    ['Senior Fullstack Engineer', 'Experience developing hybrid apps (Flutter, React Native, Ionic).'],
+    ['Senior Fullstack Engineer', 'Strong background in native and hybrid mobile development.'],
+    ['Flutter / Hybrid Mobile Engineer', 'Build mobile applications.'],
+    ['Senior Hybrid App Developer', 'Build mobile applications.'],
+    ['Senior Fullstack Engineer', 'Hybrid (Flutter / Native)'],
+    ['Senior Fullstack Engineer', 'Experience with hybrid frameworks such as Flutter or React Native.'],
+    ['Senior Fullstack Engineer', 'Architect and deploy hybrid cloud solutions on AWS.'],
+    ['Senior Fullstack Engineer', 'Hybrid multi-cloud infrastructure.'],
+    ['Senior Fullstack Engineer', 'Build hybrid search (BM25 + vector) and hybrid RAG pipelines.'],
+    ['Senior Fullstack Engineer', 'Hybrid AI inference model.'],
+    ['Senior Fullstack Engineer', 'Collaborate with a distributed hybrid team.'],
+    ['Senior Fullstack Engineer', 'We offer on-site parking, an on-site gym, and free lunch.'],
+    ['Senior Fullstack Engineer', 'Optimize on-site SEO and on-site search conversion.'],
+    ['Senior Fullstack Engineer', 'Not an onsite role; zero office days required.'],
+  ];
+
+  for (const [title, desc] of nearMisses) {
+    const job = { title, location: 'Ho Chi Minh City, Vietnam', workType: 'remote', salary: '40M VND/month' };
+    assert.equal(detectWorkTypeTextConflict({ job, description: desc }), null, `${title} | ${desc}`);
+    const wtCheck = evaluateWorkTypeLimit(job, remoteProfile, undefined, { description: desc });
+    assert.equal(wtCheck.status, 'pass', `${title} | ${desc}`);
+    const jrCheck = evaluatePayAndContractRules({
+      job,
+      description: `${desc}\nFull-time permanent role.`,
+      priorities: parsedRules,
+      parseSalary: parseSalaryText,
+    });
+    assert.equal(jrCheck.status, 'pass', `${title} | ${desc}`);
+  }
+
+  // 4. Hybrid card with "Hybrid (3 days onsite, 2 days WFH)" passes normally
+  const hybridJob = { title: 'Senior Fullstack Engineer', location: 'Ho Chi Minh City, Vietnam', workType: 'hybrid', salary: '40M VND/month' };
+  const hybridDesc = 'Hybrid (3 days onsite, 2 days WFH)';
+  assert.deepEqual(extractTextWorkArrangements({ title: hybridJob.title, description: hybridDesc }).workTypes, ['hybrid']);
+  assert.equal(detectWorkTypeTextConflict({ job: hybridJob, description: hybridDesc }), null);
+  assert.equal(evaluateWorkTypeLimit(hybridJob, remoteProfile, undefined, { description: hybridDesc }).status, 'pass');
 });

@@ -1506,3 +1506,159 @@ test('I. acceptedTimezones validation, CLI round trip, presence matching, and un
     assert.equal(gateOf(heldPlan, 'unattended').ok, false);
   }
 });
+
+test('J. verb-free citizenship, security clearances, near misses, and stage integration', (t) => {
+  const failCases = [
+    ['Remote', 'Australian citizens with Baseline MUST', 'place', ['AU']],
+    ['Remote', 'Australian citizens (MUST)', 'place', ['AU']],
+    ['Remote', 'US citizens only', 'place', ['US']],
+    ['Remote', 'Not only great benefits, US citizens only.', 'place', ['US']],
+    ['Remote', 'Citizenship: Australian', 'place', ['AU']],
+    ['Remote', 'NV1 clearance required', 'place', ['AU']],
+    ['Remote', 'NV1 or NV2 clearance required', 'place', ['AU']],
+    ['Remote', '- NV1 clearance', 'place', ['AU']],
+    ['Remote', 'Baseline security clearance required', 'place', ['AU']],
+    ['Remote', 'Must hold Baseline clearance', 'place', ['AU']],
+    ['Remote', 'Must be eligible to obtain Baseline security clearance', 'place', ['AU']],
+    ['Remote', 'NV1 clearance preferred, Australian citizens with Baseline MUST', 'place', ['AU']],
+    ['Remote', 'TS/SCI clearance required', 'place', ['US']],
+    ['Remote', 'DoD Secret clearance required', 'place', ['US']],
+    ['Remote', 'UK SC clearance required', 'place', ['GB']],
+    ['Remote', 'DV clearance mandatory', 'place', ['GB']],
+    ['Canberra, Australia', 'Security clearance required', 'place', ['AU']],
+    ['Remote', 'Security clearance required', 'security-clearance', []],
+    ['Worldwide', 'Security clearance required', 'security-clearance', []],
+    ['Remote', 'Active Secret clearance required', 'security-clearance', []],
+    ['Remote', 'Top Secret clearance mandatory', 'security-clearance', []],
+  ];
+  for (const [location, description, expectedCause, expectedCountries] of failCases) {
+    const res = evaluateWorkRights({ job: { location }, description, allowedCountries: ['VN'] });
+    assert.equal(res.status, 'fail', `${location}: ${description}`);
+    assert.equal(res.cause, expectedCause, `${location}: ${description}`);
+    assert.deepEqual(res.countries, expectedCountries, `${location}: ${description}`);
+  }
+
+  const namedOpenClearance = evaluateWorkRights({
+    job: { location: 'Remote' },
+    description: 'Open to candidates from any country. Security clearance required.',
+    allowedCountries: ['VN'],
+  });
+  assert.equal(namedOpenClearance.status, 'unknown');
+  assert.equal(namedOpenClearance.cause, 'security-clearance');
+
+  const auLimitFail = evaluateWorkRightLimit({
+    job: { location: 'Remote' },
+    profile: { search: { workRightCountries: ['VN'] } },
+    description: 'Security clearance required',
+  });
+  assert.equal(auLimitFail.status, 'fail');
+  assert.match(auLimitFail.reason, /requires a security clearance/i);
+  assert.equal(auLimitFail.reason.includes('\n'), false);
+
+  const auLimitUnknown = evaluateWorkRightLimit({
+    job: { location: 'Remote' },
+    profile: { search: { workRightCountries: ['VN'] } },
+    description: 'Open to candidates from any country. Security clearance required.',
+  });
+  assert.equal(auLimitUnknown.status, 'unknown');
+  assert.match(auLimitUnknown.reason, /mentions a security clearance/i);
+  assert.equal(auLimitUnknown.reason.includes('\n'), false);
+
+  for (const text of [
+    'Australian citizens with Baseline MUST',
+    'NV1 clearance required',
+  ]) {
+    assert.equal(requiresWorkElsewhere(text, 'VN'), true, text);
+    assert.equal(requiresWorkElsewhere(text, 'AU'), false, text);
+  }
+
+  const passNearMisses = [
+    ['Remote', 'No citizenship requirement'],
+    ['Remote', 'No US citizenship requirement'],
+    ['Remote', 'No security clearance required'],
+    ['Remote', 'Security clearance is not required'],
+    ['Remote', 'NV1 clearance preferred'],
+    ['Remote', 'Baseline clearance is a plus'],
+    ['Remote', 'Citizens and residents of any country'],
+    ['Remote', 'Open to citizens and residents of any country. No visa sponsorship.'],
+    ['Remote', 'Equal opportunity employer regardless of citizenship, national origin, or security clearance status.'],
+    ['Remote', 'We build tools for teams managing security clearance workflows.'],
+    ['Remote', 'Work on our e-commerce clearance sale platform.'],
+    ['Remote', 'Optimize retail inventory clearance workflows.'],
+    ['Remote', 'Automate customs clearance integrations.'],
+    ['Remote', 'Support regulatory clearance submissions.'],
+    ['Remote', 'Track FDA clearance milestones.'],
+    ['Remote', 'Manage medical clearance forms.'],
+    ['Remote', 'Build tax clearance reporting tools.'],
+    ['Remote', 'Integrate police clearance verification checks.'],
+    ['Remote', 'Simulate aircraft ground clearance telemetry.'],
+    ['Remote', 'Handle music copyright clearance licensing.'],
+    ['Remote', 'Model aviation flight clearance systems.'],
+  ];
+  for (const [location, description] of passNearMisses) {
+    const res = evaluateWorkRights({ job: { location }, description, allowedCountries: ['VN'] });
+    assert.equal(res.status, 'pass', `${location}: ${description}`);
+  }
+
+  const home = setupProfileWorld(t);
+  const profile = readDocument(home, 'profiles').profiles[0];
+
+  for (const [idx, [location, line]] of [
+    ['Remote', 'Australian citizens with Baseline MUST'],
+    ['Remote', 'NV1 clearance required'],
+    ['Remote', 'US citizens only'],
+  ].entries()) {
+    const limits = evaluateFirmLimits({
+      job: { title: 'Flutter Developer', location, workType: 'remote', postedAt: '2026-12-09' },
+      profile,
+      description: `Flutter Dart mobile engineer.\n${line}`,
+      applicantLocation: 'Ho Chi Minh City, Vietnam',
+      now: NOW,
+      timeZone: TZ,
+    });
+    assert.equal(limits.checks.workRights.status, 'fail', line);
+    assert.equal(limits.hasFailure, true, line);
+
+    const jobId = `greenhouse:640${idx + 1}`;
+    seedJob(home, { id: jobId, location, company: `BlockedCo${idx + 1}` }, {
+      description: `Flutter Dart mobile engineer building iOS and Android apps.\n${line}`,
+      withDecision: true,
+    });
+  }
+  seedJob(home, { id: 'greenhouse:6404', location: 'Remote', company: 'OpenCo' }, {
+    description: 'Flutter Dart mobile engineer building iOS and Android apps. Open to citizens and residents of any country. No visa sponsorship.',
+    withDecision: true,
+  });
+
+  const shortlist = shortlistAutopilot(home, { max: 10, now: NOW, timeZone: TZ });
+  assert.deepEqual(shortlist.selected.map((s) => s.jobId), ['greenhouse:6404']);
+  assert.deepEqual(shortlist.needsReview, []);
+  const excludedIds = shortlist.excluded.map((e) => e.jobId).sort();
+  assert.deepEqual(excludedIds, ['greenhouse:6401', 'greenhouse:6402', 'greenhouse:6403']);
+
+  assert.throws(
+    () => selectJobs(home, ['greenhouse:6401'], { profileId: 'mobile', now: NOW, timeZone: TZ }),
+    UserError,
+  );
+  assert.throws(
+    () => selectJobs(home, ['greenhouse:6402'], { profileId: 'mobile', now: NOW, timeZone: TZ }),
+    UserError,
+  );
+  assert.throws(
+    () => selectJobs(home, ['greenhouse:6403'], { profileId: 'mobile', now: NOW, timeZone: TZ }),
+    UserError,
+  );
+
+  updateDocument(home, 'jobs', (jobsDoc) => {
+    for (const id of ['greenhouse:6401', 'greenhouse:6402', 'greenhouse:6403']) {
+      jobsDoc.jobs[id].status = 'potential';
+      jobsDoc.jobs[id].selectedProfileId = 'mobile';
+    }
+  });
+  for (const id of ['greenhouse:6401', 'greenhouse:6402', 'greenhouse:6403']) {
+    seedCleanGreenhouseForm(home, id);
+    const plan = prepareApply(home, id, { unattended: true, now: NOW, timeZone: TZ });
+    assert.equal(plan.ready, false, id);
+    assert.equal(gateOf(plan, 'firm-limits').ok, false, id);
+  }
+});
