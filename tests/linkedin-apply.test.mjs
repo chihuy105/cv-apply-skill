@@ -8,6 +8,7 @@ import {
   LINKEDIN_READ_SCRIPT,
   UPLOAD_HOOK_SCRIPT,
   classifyNotice,
+  extractJobApplyTermsNotices,
   jobLabel,
   linkedinGuardScript,
   linkedinGuardVerdict,
@@ -35,6 +36,7 @@ import { enableApply, setApplicant, upsertProfile } from '../scripts/lib/setting
 import { initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
 
 const fixtureRaw = readFileSync(new URL('./fixtures/linkedin-easy-apply.html', import.meta.url), 'utf8');
+const onePageFixtureRaw = readFileSync(new URL('./fixtures/linkedin-easy-apply-one-page.html', import.meta.url), 'utf8').trim();
 
 function splitStates(raw) {
   const parts = raw.split(/<!-- state: (\w+) -->/);
@@ -1583,4 +1585,167 @@ test('parseEasyApplyDialog collects per-question notes without polite counters, 
   assert.deepEqual(invalidCounterDialog.errors, []);
   assert.equal(invalidCounterDialog.pageKey, baseDialog.pageKey);
   assert.equal(invalidCounterDialog.screenText, baseDialog.screenText);
+});
+
+test('parseEasyApplyDialog accepts LARION one-page Contact-only fixture and rejects near misses', () => {
+  const parseOnePage = (html, stateOverrides = {}) => {
+    const { html: tagged, refs } = withRefs(html);
+    const state = stateFor(refs, {
+      _r_11_: { selected: ['alex@example.com'] },
+      _r_13_: { selected: ['Vietnam (+84)'] },
+      ...stateOverrides,
+    });
+    return parseEasyApplyDialog(tagged, state);
+  };
+
+  const ok = parseOnePage(onePageFixtureRaw);
+  assert.equal(ok.heading, 'Apply to LARION');
+  assert.equal(ok.stepTitle, 'Contact info');
+  assert.equal(ok.review, false);
+  assert.equal(ok.final, true);
+  assert.equal(ok.onePageContactOnly, true);
+  assert.deepEqual(ok.unknownControls, []);
+  assert.deepEqual(ok.contact.email.options, ['alex@example.com', 'alex.work@example.com']);
+  assert.deepEqual(ok.contact.phoneCountry.options, ['Andorra (+376)', 'Canada (+1)', 'Vietnam (+84)', 'United States (+1)']);
+  assert.equal(ok.footer.length, 1);
+  assert.equal(ok.footer[0].text, 'Submit application');
+  assert.equal(ok.footer[0].visible, true);
+
+  const noPagesText = parseOnePage(onePageFixtureRaw.replace('<p componentkey="sduiA11y_screenStart">1/1 pages</p>', ''));
+  assert.equal(noPagesText.onePageContactOnly, true);
+
+  const withFollow = parseOnePage(
+    onePageFixtureRaw.replace(
+      '<footer>',
+      '<div><input id="_r_follow_" aria-label="Follow LARION to stay up to date with their page" type="checkbox"><label for="_r_follow_"></label><p>Follow LARION to stay up to date with their page</p></div><footer>',
+    ),
+  );
+  assert.equal(withFollow.onePageContactOnly, true);
+  assert.ok(withFollow.follow);
+
+  const extraQuestion = parseOnePage(
+    onePageFixtureRaw.replace('<footer>', '<div><label for="_r_extra_">City*</label><input id="_r_extra_" type="text" value="HCMC"></div><footer>'),
+  );
+  assert.equal(extraQuestion.onePageContactOnly, false);
+
+  const extraSelect = parseOnePage(
+    onePageFixtureRaw.replace('<footer>', '<div><select id="_r_extra_sel_"><option value="a">A</option></select></div><footer>'),
+  );
+  assert.equal(extraSelect.onePageContactOnly, false);
+
+  const extraTextarea = parseOnePage(
+    onePageFixtureRaw.replace('<footer>', '<div><textarea id="_r_ta_"></textarea></div><footer>'),
+  );
+  assert.equal(extraTextarea.onePageContactOnly, false);
+
+  const consentCheckbox = parseOnePage(
+    onePageFixtureRaw.replace(
+      '<footer>',
+      '<div><input id="_r_consent_" type="checkbox"><label for="_r_consent_">I agree to the Privacy Policy</label></div><footer>',
+    ),
+  );
+  assert.equal(consentCheckbox.onePageContactOnly, false);
+
+  const ariaConsentCheckbox = parseOnePage(
+    onePageFixtureRaw.replace(
+      '<footer>',
+      '<div role="checkbox" aria-checked="false" tabindex="0">I accept the recruitment terms</div><footer>',
+    ),
+  );
+  assert.equal(ariaConsentCheckbox.onePageContactOnly, false);
+  assert.ok(ariaConsentCheckbox.unknownControls.includes('role:checkbox'));
+
+  const followWithConsent = parseOnePage(
+    onePageFixtureRaw.replace(
+      '<footer>',
+      '<div><input id="_r_follow_c_" aria-label="Follow LARION" type="checkbox"><label for="_r_follow_c_"></label><p>Follow LARION and agree to our Privacy Policy</p></div><footer>',
+    ),
+  );
+  assert.equal(followWithConsent.onePageContactOnly, false);
+  assert.equal(followWithConsent.follow, null);
+
+  const nextAndSubmit = parseOnePage(
+    onePageFixtureRaw.replace(
+      '<footer>',
+      '<footer><button type="button"><span>Next</span></button>',
+    ),
+  );
+  assert.equal(nextAndSubmit.onePageContactOnly, false);
+
+  const reviewAndSubmit = parseOnePage(
+    onePageFixtureRaw.replace(
+      '<footer>',
+      '<footer><button type="button"><span>Review</span></button>',
+    ),
+  );
+  assert.equal(reviewAndSubmit.onePageContactOnly, false);
+
+  const hiddenSubmit = parseOnePage(onePageFixtureRaw.replace('<span><span>Submit application</span></span></button>', '<span><span>Submit application</span></span></button>'), {
+    '': undefined,
+  });
+  assert.equal(hiddenSubmit.onePageContactOnly, true);
+  const { html: hiddenTagged, refs: hiddenRefs } = withRefs(onePageFixtureRaw);
+  const hiddenSubmitRef = hiddenRefs.find((r) => r.innerText === 'Submit application' || r.tag === 'button' && !('data-dialog-dismiss' in r.attrs));
+  const hiddenState = stateFor(hiddenRefs, { _r_11_: { selected: ['alex@example.com'] }, _r_13_: { selected: ['Vietnam (+84)'] } });
+  hiddenState.get(hiddenSubmitRef.ref).visible = false;
+  assert.equal(parseEasyApplyDialog(hiddenTagged, hiddenState).onePageContactOnly, false);
+
+  const disabledSubmitState = stateFor(hiddenRefs, { _r_11_: { selected: ['alex@example.com'] }, _r_13_: { selected: ['Vietnam (+84)'] } });
+  disabledSubmitState.get(hiddenSubmitRef.ref).disabled = true;
+  assert.equal(parseEasyApplyDialog(hiddenTagged, disabledSubmitState).onePageContactOnly, false);
+
+  const extraButton = parseOnePage(onePageFixtureRaw.replace('<footer>', '<button type="button">Edit</button><footer>'));
+  assert.equal(extraButton.onePageContactOnly, false);
+
+  const fileInput = parseOnePage(onePageFixtureRaw.replace('<footer>', '<input type="file"><footer>'));
+  assert.equal(fileInput.onePageContactOnly, false);
+
+  const iframe = parseOnePage(onePageFixtureRaw.replace('<footer>', '<iframe src="https://example.com"></iframe><footer>'));
+  assert.equal(iframe.onePageContactOnly, false);
+
+  const contentEditable = parseOnePage(onePageFixtureRaw.replace('<footer>', '<div contenteditable="true">note</div><footer>'));
+  assert.equal(contentEditable.onePageContactOnly, false);
+
+  const twoOfTwo = parseOnePage(onePageFixtureRaw.replace('1/1 pages', '2/2 pages'));
+  assert.equal(twoOfTwo.onePageContactOnly, false);
+});
+
+test('linkedinScreenSha changes on live contact values and footer visibility/disabled state', () => {
+  const url = 'https://www.linkedin.com/jobs/view/4000000001/';
+  const build = ({ email = 'alex@example.com', country = 'Vietnam (+84)', phone = '0123456789', visible = true, disabled = false } = {}) => {
+    const { html, refs } = withRefs(onePageFixtureRaw);
+    const state = stateFor(refs, {
+      _r_11_: { selected: [email] },
+      _r_13_: { selected: [country] },
+      _r_15_: { value: phone },
+    });
+    const submitRef = refs.find((r) => r.tag === 'button' && !('data-dialog-dismiss' in r.attrs));
+    state.get(submitRef.ref).visible = visible;
+    state.get(submitRef.ref).disabled = disabled;
+    return parseEasyApplyDialog(html, state);
+  };
+
+  const base = linkedinScreenSha(url, build());
+  assert.notEqual(linkedinScreenSha(url, build({ email: 'alex.work@example.com' })), base);
+  assert.notEqual(linkedinScreenSha(url, build({ country: 'United States (+1)' })), base);
+  assert.notEqual(linkedinScreenSha(url, build({ phone: '0987654321' })), base);
+  assert.notEqual(linkedinScreenSha(url, build({ visible: false })), base);
+  assert.notEqual(linkedinScreenSha(url, build({ disabled: true })), base);
+});
+
+test('extractJobApplyTermsNotices extracts English and Vietnamese apply-terms sentences and skips unrelated mentions', () => {
+  const description = [
+    'About the role: You will protect customer data privacy and work under flexible employment terms.',
+    '1. By applying, you agree to LARION Privacy Policy (https://larion.com/privacy.html) and recruitment terms.',
+    'Please apply for this role if you love TypeScript. We agree to review your application promptly.',
+    'Khi ứng tuyển, bạn đồng ý với chính sách bảo mật dữ liệu cá nhân của công ty!',
+    '1. by applying, you agree to larion privacy policy (https://larion.com/privacy.html) and recruitment terms.',
+  ].join('\n');
+
+  assert.deepEqual(extractJobApplyTermsNotices(description), [
+    '1. By applying, you agree to LARION Privacy Policy (https://larion.com/privacy.html) and recruitment terms.',
+    'Khi ứng tuyển, bạn đồng ý với chính sách bảo mật dữ liệu cá nhân của công ty!',
+  ]);
+  assert.deepEqual(extractJobApplyTermsNotices(''), []);
+  assert.deepEqual(extractJobApplyTermsNotices(null), []);
 });

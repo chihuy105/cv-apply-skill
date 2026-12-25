@@ -965,6 +965,7 @@ export function resolveForm(home, jobId, { routeId = null, route = null, config 
     jobId: canonicalId,
     ...(formId !== canonicalId ? { routeJobId: formId } : {}),
     source: form.source ?? null,
+    ...(form.source === 'linkedin' && form.shape === 'one-page-contact' ? { shape: 'one-page-contact' } : {}),
     ...(form.board !== undefined ? { board: form.board } : {}),
     ...(form.region !== undefined ? { region: form.region } : {}),
     formUrl: form.formUrl ?? null,

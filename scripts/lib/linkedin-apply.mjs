@@ -8,6 +8,8 @@ export const LINKEDIN_HOST = 'www.linkedin.com';
 export const MAX_DIALOG_HTML = 400000;
 export const MAX_OTHER_DIALOG_HTML = 50000;
 export const LINKEDIN_MAX_PDF_BYTES = 2 * 1024 * 1024;
+export const LINKEDIN_ONE_PAGE_NO_CV_NOTICE = 'This form sends your LinkedIn profile and contact details, not your CV';
+export const LINKEDIN_ONE_PAGE_SHAPE = 'one-page-contact';
 export const ADVANCE_TEXTS = ['Next', 'Review', 'Continue'];
 export const SUBMIT_TEXT = 'Submit application';
 export const UPLOAD_BUTTON_TEXT = 'Upload resume';
@@ -730,6 +732,28 @@ function collectNotes(groupEl, descIds, byId) {
   return notes;
 }
 
+function followRowText(ctrl) {
+  const aria = cleanText(ctrl.attrs['aria-label'] ?? '');
+  const parts = [aria];
+  for (let cur = ctrl.parent; cur && cur.tag !== '#root'; cur = cur.parent) {
+    if (cur.tag === 'dialog' || cur.tag === 'form' || 'data-sdui-screen' in cur.attrs || cur.attrs['data-testid'] === 'lazy-column') break;
+    const controlCount = findAll(
+      cur,
+      (n) => (n.tag === 'input' && (n.attrs.type ?? '').toLowerCase() !== 'hidden') || n.tag === 'select' || n.tag === 'textarea',
+    ).length;
+    if (controlCount > 1) break;
+    if (findAll(cur, (n) => n.tag === 'h1' || n.tag === 'h2' || n.tag === 'h3' || n.tag === 'h4' || n.tag === 'hr').length > 0) break;
+    const text = textOf(cur);
+    if (text) {
+      parts.push(text);
+      break;
+    }
+  }
+  return parts.join(' ');
+}
+
+const CONSENT_CONTROL_RE = /\b(?:privacy|policy|terms|conditions|consent|agree|accept|acknowledge|gdpr|data\s+protection|personal\s+data|confidential|nda)\b/i;
+
 export function parseEasyApplyDialog(html, stateByRef = new Map()) {
   const root = parseHtml(html);
   const byId = new Map();
@@ -774,9 +798,17 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
   )[0];
   const dismissRef = dismissBtn ? dismissBtn.attrs['data-cv-apply-ref'] : null;
 
-  const footer = findAll(root, (n) => n.tag === 'button' && Boolean(n.attrs['data-cv-apply-ref']) && Boolean(closest(n, (p) => p.tag === 'footer'))).map((btn) => {
+  const footerButtons = findAll(root, (n) => n.tag === 'button' && Boolean(n.attrs['data-cv-apply-ref']) && Boolean(closest(n, (p) => p.tag === 'footer')));
+  const isRefVisible = (ref) => (stateByRef.size === 0 ? true : stateByRef.get(ref)?.visible === true);
+  const isRefDisabled = (ref) => stateByRef.get(ref)?.disabled === true;
+  const selectOptions = (ctrl) =>
+    findAll(ctrl, (n) => n.tag === 'option' && (n.attrs.value ?? '') !== '' && !('disabled' in n.attrs))
+      .map((opt) => textOf(opt))
+      .filter((t) => Boolean(t) && !/^select an option$/i.test(t));
+
+  const footer = footerButtons.map((btn) => {
     const ref = btn.attrs['data-cv-apply-ref'];
-    return { ref, text: textOf(btn), disabled: stateByRef.get(ref)?.disabled === true };
+    return { ref, text: textOf(btn), disabled: isRefDisabled(ref), visible: isRefVisible(ref) };
   });
 
   const uploadBtn = findAll(
@@ -787,6 +819,9 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
 
   const labelsByFor = labelForMap(root);
   const claimedRefs = new Set();
+  const allowedOnePageNodes = new Set();
+  if (dismissBtn) allowedOnePageNodes.add(dismissBtn);
+  for (const btn of footerButtons) allowedOnePageNodes.add(btn);
 
   const contact = { email: null, phoneCountry: null, phone: null };
   const contactFields = [];
@@ -799,17 +834,48 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
     const ref = ctrl.attrs['data-cv-apply-ref'];
     const st = stateByRef.get(ref);
     if (cleanLabel === 'Email address' && ctrl.tag === 'select' && !contact.email) {
-      contact.email = { ref, label: 'Email address', required, onScreen: st?.selected?.[0] ?? '' };
+      contact.email = {
+        ref,
+        label: 'Email address',
+        required,
+        onScreen: st?.selected?.[0] ?? '',
+        options: selectOptions(ctrl),
+        visible: isRefVisible(ref),
+        disabled: isRefDisabled(ref),
+      };
       contactFields.push({ key: 'linkedin-email', label: 'Email address', ctrl });
       claimedRefs.add(ref);
+      allowedOnePageNodes.add(ctrl);
+      for (const opt of findAll(ctrl, (n) => n.tag === 'option')) allowedOnePageNodes.add(opt);
     } else if (cleanLabel === 'Phone country code' && ctrl.tag === 'select' && !contact.phoneCountry) {
-      contact.phoneCountry = { ref, label: 'Phone country code', required, onScreen: st?.selected?.[0] ?? '' };
+      contact.phoneCountry = {
+        ref,
+        label: 'Phone country code',
+        required,
+        onScreen: st?.selected?.[0] ?? '',
+        options: selectOptions(ctrl),
+        visible: isRefVisible(ref),
+        disabled: isRefDisabled(ref),
+      };
       contactFields.push({ key: 'linkedin-phone-country', label: 'Phone country code', ctrl });
       claimedRefs.add(ref);
+      allowedOnePageNodes.add(ctrl);
+      for (const opt of findAll(ctrl, (n) => n.tag === 'option')) allowedOnePageNodes.add(opt);
     } else if (cleanLabel === 'Mobile phone number' && ctrl.tag === 'input' && !contact.phone) {
-      contact.phone = { ref, label: 'Mobile phone number', required, onScreen: st?.value ?? '' };
-      contactFields.push({ key: 'linkedin-phone', label: 'Mobile phone number', ctrl });
-      claimedRefs.add(ref);
+      const phoneType = cleanText(ctrl.attrs.type ?? 'tel').toLowerCase();
+      if (phoneType === '' || phoneType === 'tel' || phoneType === 'text') {
+        contact.phone = {
+          ref,
+          label: 'Mobile phone number',
+          required,
+          onScreen: st?.value ?? '',
+          visible: isRefVisible(ref),
+          disabled: isRefDisabled(ref),
+        };
+        contactFields.push({ key: 'linkedin-phone', label: 'Mobile phone number', ctrl });
+        claimedRefs.add(ref);
+        allowedOnePageNodes.add(ctrl);
+      }
     }
   }
 
@@ -824,9 +890,10 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
       Boolean(n.attrs['data-cv-apply-ref']) &&
       cleanText(n.attrs['aria-label'] ?? '').startsWith('Follow '),
   )[0];
-  if (followCtrl) {
+  if (followCtrl && !CONSENT_CONTROL_RE.test(followRowText(followCtrl))) {
     const ref = followCtrl.attrs['data-cv-apply-ref'];
     claimedRefs.add(ref);
+    allowedOnePageNodes.add(followCtrl);
     follow = {
       ref,
       label: cleanText(followCtrl.attrs['aria-label'] ?? ''),
@@ -1045,10 +1112,68 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
     if (t) alertsInside.push(t);
   }
 
+  const unknownControls = [];
+  for (const node of findAll(root, () => true)) {
+    if (node.tag === 'input') {
+      const type = cleanText(node.attrs.type ?? 'text').toLowerCase() || 'text';
+      if (type !== 'hidden' && !allowedOnePageNodes.has(node)) {
+        unknownControls.push(`input:${type}`);
+      }
+      continue;
+    }
+    if (node.tag === 'select') {
+      if (!allowedOnePageNodes.has(node)) unknownControls.push('select');
+      continue;
+    }
+    if (node.tag === 'textarea' || node.tag === 'fieldset' || node.tag === 'iframe') {
+      unknownControls.push(node.tag);
+      continue;
+    }
+    if (node.tag === 'button') {
+      if (node !== dismissBtn && !closest(node, (p) => p.tag === 'footer')) {
+        unknownControls.push('button');
+      } else if (closest(node, (p) => p.tag === 'footer') && !allowedOnePageNodes.has(node)) {
+        unknownControls.push('button:no-ref');
+      }
+      continue;
+    }
+    const role = cleanText(node.attrs.role ?? '').toLowerCase();
+    if (role && (INTERACTIVE_ROLES.has(role) || role === 'radiogroup' || role === 'searchbox') && !allowedOnePageNodes.has(node)) {
+      unknownControls.push(`role:${role}`);
+    }
+    if ('contenteditable' in node.attrs && cleanText(node.attrs.contenteditable).toLowerCase() !== 'false') {
+      unknownControls.push('contenteditable');
+    }
+  }
+
+  const hasAdvanceOrBackButton = findAll(root, (n) => n.tag === 'button').some((btn) => {
+    const t = textOf(btn);
+    return ADVANCE_TEXTS.includes(t) || t === 'Back';
+  });
+
   const screen = findAll(root, (n) => /easyapply/i.test(n.attrs['data-sdui-screen'] ?? ''))[0] ?? null;
   const screenText = screen ? textOf(screen, (n) => n.attrs.role === 'status' || 'aria-live' in n.attrs).slice(0, 20000) : '';
   const text = textOf(root).slice(0, 20000);
   const final = footer.some((btn) => btn.text === SUBMIT_TEXT);
+  const onePageContactOnly =
+    review !== true &&
+    final === true &&
+    (pages === null || (pages.current === 1 && pages.total === 1)) &&
+    /^contact info$/i.test(stepTitle) &&
+    footer.length === 1 &&
+    footer[0].text === SUBMIT_TEXT &&
+    footer[0].visible === true &&
+    footer[0].disabled !== true &&
+    !hasAdvanceOrBackButton &&
+    contact.email !== null &&
+    contact.email.visible === true &&
+    contact.email.disabled !== true &&
+    (!contact.phoneCountry || (contact.phoneCountry.visible === true && contact.phoneCountry.disabled !== true)) &&
+    (!contact.phone || (contact.phone.visible === true && contact.phone.disabled !== true)) &&
+    resume === null &&
+    uploadRef === null &&
+    questions.length === 0 &&
+    unknownControls.length === 0;
   const contactLabels = [contact.email, contact.phoneCountry, contact.phone].filter(Boolean).map((item) => item.label).sort();
   const pageKey = JSON.stringify([progress, pages, stepTitle, contactLabels, resume ? 'resume' : '', questions.map((q) => q.key).sort()]);
 
@@ -1065,6 +1190,8 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
     resume,
     follow,
     questions,
+    unknownControls,
+    onePageContactOnly,
     errors,
     fieldErrors,
     alertsInside,
@@ -1260,10 +1387,44 @@ export function linkedinScreenSha(url, dialog) {
     page,
     pageKey: dialog?.pageKey ?? '',
     text: dialog?.screenText ?? '',
-    footer: (dialog?.footer ?? []).map((btn) => btn.text),
+    footer: (dialog?.footer ?? []).map((btn) => ({
+      text: btn.text,
+      visible: btn.visible !== false,
+      disabled: btn.disabled === true,
+    })),
     follow: dialog?.follow ? dialog.follow.checked === true : null,
+    contact: {
+      email: dialog?.contact?.email ? dialog.contact.email.onScreen : null,
+      phoneCountry: dialog?.contact?.phoneCountry ? dialog.contact.phoneCountry.onScreen : null,
+      phone: dialog?.contact?.phone ? dialog.contact.phone.onScreen : null,
+    },
   };
   return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+}
+
+const TERMS_APPLY_ACTION_RE = /(?:^|[^\p{L}\p{N}])(?:apply(?:ing)?|submit(?:ting)?|submission|application|sending\s+your\s+application|clicking\s+(?:apply|submit)|ứng\s+tuyển|ung\s+tuyen|nộp\s+đơn|nop\s+don|nộp\s+hồ\s+sơ|nop\s+ho\s+so)(?=$|[^\p{L}\p{N}])/iu;
+const TERMS_ACCEPT_RE = /(?:^|[^\p{L}\p{N}])(?:accept(?:s|ed|ing)?|agree(?:s|d|ing)?|consent(?:s|ed|ing)?|acknowledge(?:s|d|ing)?|confirm(?:s|ed|ing)?|deemed\s+to\s+have\s+(?:read|accepted|agreed)|constitutes\s+(?:acceptance|agreement|consent)|bound\s+by|subject\s+to|đồng\s+ý|dong\s+y|chấp\s+nhận|chap\s+nhan|chấp\s+thuận|chap\s+thuan|xác\s+nhận|xac\s+nhan)(?=$|[^\p{L}\p{N}])/iu;
+const TERMS_PRIVACY_RE = /(?:^|[^\p{L}\p{N}])(?:privacy\s+(?:policy|notice|statement|terms)|terms\s+of\s+(?:use|service|application|employment)|terms\s+(?:and|&)\s+conditions|(?:our|the|company(?:'|’)?s?|employer(?:'|’)?s?|application|recruitment|candidate|legal)\s+terms|candidate\s+privacy|recruitment\s+privacy|data\s+(?:privacy|protection)|personal\s+data\s+(?:processing|protection|policy|notice)|chính\s+sách\s+bảo\s+mật|chinh\s+sach\s+bao\s+mat|điều\s+khoản|dieu\s+khoan|bảo\s+vệ\s+dữ\s+liệu|bao\s+ve\s+du\s+lieu|xử\s+lý\s+dữ\s+liệu\s+cá\s+nhân|xu\s+ly\s+du\s+lieu\s+ca\s+nhan)(?=$|[^\p{L}\p{N}])/iu;
+
+export function extractJobApplyTermsNotices(descriptionText) {
+  if (typeof descriptionText !== 'string' || !descriptionText.trim()) return [];
+  const results = [];
+  const seen = new Set();
+  for (const line of descriptionText.split(/\r?\n+/)) {
+    for (const raw of line.split(/(?<![0-9]\.)(?<=[.!?])\s+/)) {
+      const sentence = cleanText(raw.replace(/[\p{Cc}\p{Cf}]/gu, ' ')).slice(0, 500).trim();
+      if (!sentence) continue;
+      if (!TERMS_APPLY_ACTION_RE.test(sentence) || !TERMS_ACCEPT_RE.test(sentence) || !TERMS_PRIVACY_RE.test(sentence)) {
+        continue;
+      }
+      const key = sentence.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      results.push(sentence);
+      if (results.length >= 10) return results;
+    }
+  }
+  return results;
 }
 
 export function submitEvidence(model) {

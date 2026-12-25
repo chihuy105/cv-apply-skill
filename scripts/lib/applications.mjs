@@ -196,7 +196,11 @@ export function buildMcpPayload(entry, job = null) {
   const appendNote = (note) => {
     if (note && !payload.notes.includes(note)) payload.notes = payload.notes ? `${payload.notes} ${note}` : note;
   };
-  if (entry.cvId && !hasLocalPrefix(entry.cvId)) {
+  if (entry.cvAttached === false) {
+    if (!/\bno cv attached\b/i.test(payload.notes)) {
+      appendNote('No CV attached (LinkedIn profile and contact details only).');
+    }
+  } else if (entry.cvId && !hasLocalPrefix(entry.cvId)) {
     payload.cvId = entry.cvId;
     if (typeof entry.cvTitle === 'string' && entry.cvTitle.trim() && typeof entry.basedOnCvTitle === 'string' && entry.basedOnCvTitle.trim()) {
       appendNote(`CV used: ${entry.cvTitle.trim()}, made for this job from ${entry.basedOnCvTitle.trim()}.`);
@@ -1106,6 +1110,7 @@ export function addSubmittedApplication(jobsDoc, appsDoc, pending, { notes, now 
     location: pending.location ?? null,
     workType: MCP_WORK_TYPES.has(pending.workType) ? pending.workType : null,
     cvTitle: typeof pending.cvTitle === 'string' ? pending.cvTitle : null,
+    ...(pending.cvAttached === false ? { cvAttached: false } : {}),
     appliedDate: pending.localDate,
     localDate: pending.localDate,
     submittedAt: pending.submittedAt,
