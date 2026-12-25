@@ -264,6 +264,9 @@ export function assertScheduledFill(home, jobId) {
   if (plan?.gapApproval) {
     throw new UserError(`A scheduled run never uses a one-job gap approval; leave ${jobId} for a watched run.`);
   }
+  if (plan?.form?.onePageContactOnly === true || plan?.form?.noCv === true) {
+    throw new UserError(`A scheduled daily run stops on a one-page LinkedIn Easy Apply form with no CV step or Review page; leave ${jobId} for a watched run.`);
+  }
   if (plan?.mode === 'auto') return;
   if (plan?.source === 'linkedin' && plan.form?.progress === 'unread') return;
   throw new UserError(`A scheduled run fills only a plan made with apply prepare ${jobId} --unattended, or reads a LinkedIn form for the first time; leave this job for the user.`);
@@ -273,6 +276,9 @@ export function assertScheduledSend(home, jobId, input) {
   const plan = readPrivateSubmissionJson(home, jobId, 'plan.json');
   if (plan?.gapApproval) {
     throw new UserError(`A scheduled run never sends a job with a one-job gap approval; leave ${jobId} for a watched run.`);
+  }
+  if (plan?.form?.onePageContactOnly === true || plan?.form?.noCv === true) {
+    throw new UserError(`A scheduled daily run never sends a one-page LinkedIn Easy Apply form with no CV step or Review page; leave ${jobId} for a watched run.`);
   }
   if (plan?.mode !== 'auto') {
     throw new UserError(`A scheduled run sends only a plan made with apply prepare ${jobId} --unattended; leave this job for the user.`);

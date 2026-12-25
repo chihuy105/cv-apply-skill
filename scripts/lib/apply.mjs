@@ -28,7 +28,7 @@ import { evaluateFirmLimits, evaluateWorkTypeLimit, normalizeFirmLimits, workTyp
 import { validateGapApproval } from './gap-approval.mjs';
 import { parseItviecCanonicalJobUrl, validateItviecSameJobUrl } from './form-page.mjs';
 import { formTarget, LEGACY_EU_GREENHOUSE } from './forms.mjs';
-import { LINKEDIN_MAX_PDF_BYTES } from './linkedin-apply.mjs';
+import { LINKEDIN_MAX_PDF_BYTES, LINKEDIN_ONE_PAGE_NO_CV_NOTICE, LINKEDIN_ONE_PAGE_SHAPE } from './linkedin-apply.mjs';
 import { employerFileName, readLocalCv } from './local-cv.mjs';
 import { findSampleContentInPdf, readGeneratedPdf, readOwnPdf } from './pdf.mjs';
 import { linkedInFormProgress, loadForm, mentionsSensitive, requireJobId, resolveForm } from './questions.mjs';
@@ -756,6 +756,37 @@ function buildFields({ home, job, route, applicant, pdf, itviecContext = null })
         onScreenOnly: [],
       };
     }
+    if (resolved.shape === LINKEDIN_ONE_PAGE_SHAPE) {
+      const hasEmailQuestion = resolved.questions.some((q) => q.fieldKey === 'linkedin-email');
+      const onePageStandard = [
+        ...(!hasEmailQuestion
+          ? [{ section: 'standard', fieldKey: 'linkedin-email', label: 'Email address', kind: 'single-choice', required: true, value: applicant ? applicant.email : null, origin: 'applicant' }]
+          : []),
+        { section: 'standard', fieldKey: 'linkedin-phone', label: 'Mobile phone number', kind: 'text', required: false, value: applicant ? applicant.phone ?? null : null, origin: 'applicant' },
+      ];
+      return {
+        form: {
+          known: true,
+          progress: 'complete',
+          shape: LINKEDIN_ONE_PAGE_SHAPE,
+          onePageContactOnly: true,
+          noCv: true,
+          noCvNotice: LINKEDIN_ONE_PAGE_NO_CV_NOTICE,
+          onScreen: true,
+          source: 'linkedin',
+          formUrl: resolved.formUrl,
+          readFrom: resolved.readFrom,
+          fetchedAt: resolved.fetchedAt,
+          updatedAt: progress.updatedAt ?? null,
+          completedAt: progress.completedAt ?? null,
+          counts: resolved.counts,
+        },
+        formGate,
+        fields: [...onePageStandard, ...questions.fields],
+        missing: questions.missing,
+        onScreenOnly: [],
+      };
+    }
     return {
       form: {
         known: true,
@@ -1265,7 +1296,8 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
       isRouteRejected: isGreenhouseFormUnsupported(home),
     });
   }
-  const needsJobCopy = !(jobCopySettings(config).enabledAt !== null && activeRoute.source === 'linkedin' && resolveLinkedInFormOrNull(home, job.id, activeRoute.id) === null);
+  const resolvedLinkedIn = activeRoute.source === 'linkedin' ? resolveLinkedInFormOrNull(home, job.id, activeRoute.id) : null;
+  const needsJobCopy = !(jobCopySettings(config).enabledAt !== null && activeRoute.source === 'linkedin' && (resolvedLinkedIn === null || resolvedLinkedIn.shape === LINKEDIN_ONE_PAGE_SHAPE));
   const shared = evaluateSharedGates({
     home,
     config,
@@ -1352,7 +1384,11 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
     const declined = (Array.isArray(formBundle.fields) ? formBundle.fields : []).filter((field) => field.origin === 'eeo-decline');
     const incompatibleNumber = (Array.isArray(formBundle.missing) ? formBundle.missing : []).filter((item) => !item.required && (item.reason === 'salary-single-amount-required' || item.reason === 'number-value-required'));
     const remoteSend = isInboxRemote ? inboxSettings(config).remoteSend : null;
-    if (!isInboxRemote && !apply.unattended) {
+    if (formBundle.form?.onePageContactOnly === true) {
+      unattendedReason = isInboxRemote
+        ? 'This LinkedIn Easy Apply form is a single Contact info page with no CV step and no Review page, so remote sending for approved inbox jobs stops on it; apply to this job in a watched run so the user can review it and type send.'
+        : 'This LinkedIn Easy Apply form is a single Contact info page with no CV step and no Review page, so unattended sending stops on it; apply to this job in a watched run so the user can review it and type send.';
+    } else if (!isInboxRemote && !apply.unattended) {
       unattendedReason = 'Unattended sending is off; the user turns it on with apply unattended on --accept-risk.';
     } else if (isInboxRemote && !remoteSend) {
       unattendedReason = 'Remote sending for approved inbox jobs is off; the user turns it on with inbox remote-send on --accept-risk.';
@@ -1392,6 +1428,14 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
     } else if (shared.jobCopyIssue) {
       unattendedReason = shared.jobCopyIssue;
     }
+  }
+
+  if (scheduledRun === true && mode !== 'auto' && formBundle.form?.onePageContactOnly === true) {
+    formBundle.formGate = {
+      gate: 'form',
+      ok: false,
+      reason: 'This LinkedIn Easy Apply form is a single Contact info page with no CV step and no Review page; the daily run stops on it. Apply to this job in a watched run so the user can review it and type send.',
+    };
   }
 
   const minLinkedInPages = activeRoute.source === 'linkedin'
@@ -1865,6 +1909,9 @@ export function issueToken(home, { jobId, planSha256, screenSha256, screenshots,
       throw new UserError('The confirmed CVBuilderKit account changed since the apply plan was prepared; run apply prepare again.');
     }
     assertLinkedInFormComplete(home, plan, job);
+    if ((plan.form?.onePageContactOnly === true || plan.form?.noCv === true) && (plan.mode === 'auto' || plan.inboxApproval?.remoteSend || isScheduledEnv())) {
+      throw sendStopError('materials-changed', 'One-page LinkedIn Easy Apply forms with no CV step are allowed only on watched runs.');
+    }
     if (plan.gapApproval || job.gapApproval) {
       if (plan.mode === 'auto' || hasItviecContext) {
         throw sendStopError('materials-changed', 'One-job gap approvals are allowed only on watched runs.');
@@ -2109,6 +2156,9 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, acco
     if (plan.gapApproval && (plan.mode === 'auto' || plan.inboxApproval?.remoteSend || scheduledRun)) {
       throw sendStopError('materials-changed', 'One-job gap approvals are allowed only on watched runs.');
     }
+    if ((plan.form?.onePageContactOnly === true || plan.form?.noCv === true) && (plan.mode === 'auto' || plan.inboxApproval?.remoteSend || scheduledRun)) {
+      throw sendStopError('materials-changed', 'One-page LinkedIn Easy Apply forms with no CV step are allowed only on watched runs.');
+    }
     const config = readDocument(home, 'config');
     const profilesDoc = readDocument(home, 'profiles');
     const jobsDoc = readDocument(home, 'jobs');
@@ -2224,6 +2274,7 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, acco
 
     const effectiveRunId = cleanRunId ?? lock.runId ?? plan.runId ?? entry.runId ?? null;
     const jobKeys = identityKeys(job);
+    const noCv = plan.form?.noCv === true || plan.form?.onePageContactOnly === true;
     const record = {
       jobId: job.id,
       ...(effectiveRunId ? { runId: effectiveRunId } : {}),
@@ -2238,11 +2289,12 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, acco
       ...(evaluation.route.region ? { region: evaluation.route.region } : {}),
       location: job.location ?? null,
       workType: job.workType ?? null,
-      cvTitle: evaluation.profile.cvTitle ?? null,
+      ...(noCv ? { cvAttached: false } : {}),
+      cvTitle: noCv ? null : (evaluation.profile.cvTitle ?? null),
       profileId: evaluation.profile.id,
-      cvId: evaluation.profile.cvId,
-      ...(evaluation.profile.jobCopy ? { basedOnCvId: evaluation.profile.jobCopy.sourceCvId, basedOnCvTitle: evaluation.profile.jobCopy.sourceTitle } : {}),
-      pdfSha256: evaluation.pdf.sha256,
+      cvId: noCv ? null : evaluation.profile.cvId,
+      ...(!noCv && evaluation.profile.jobCopy ? { basedOnCvId: evaluation.profile.jobCopy.sourceCvId, basedOnCvTitle: evaluation.profile.jobCopy.sourceTitle } : {}),
+      pdfSha256: noCv ? null : evaluation.pdf.sha256,
       mode: plan.mode,
       submittedAt: now,
       localDate: localDateOf(now, timeZone),
@@ -2338,9 +2390,10 @@ export function completeSubmit(home, { jobId, confirmationText = null, confirmed
     const how = confirmedBy === 'screen' ? 'confirmed on screen' : 'confirmed by the user';
     const aiCount = Number.isInteger(pending.aiAnswers) ? pending.aiAnswers : 0;
     const ai = aiCount === 0 ? '' : aiCount === 1 ? ', with one AI-written answer' : `, with ${aiCount} AI-written answers`;
+    const noCvNote = pending.cvAttached === false ? ', with no CV attached (LinkedIn profile and contact details only)' : '';
     const notes = pending.mode === 'auto'
-      ? `Submitted by cv-apply on ${pending.localDate} in unattended mode, ${how}${ai}.`
-      : `Submitted by cv-apply on ${pending.localDate}, ${how}${ai}.`;
+      ? `Submitted by cv-apply on ${pending.localDate} in unattended mode, ${how}${ai}${noCvNote}.`
+      : `Submitted by cv-apply on ${pending.localDate}, ${how}${ai}${noCvNote}.`;
     const { entry } = addSubmittedApplication(jobsDoc, appsDoc, { ...pending, evidence }, { notes, now });
     pendingDoc.pending.splice(index, 1);
     const doneKeys = new Set([canonicalId, rawId, ...(pending.routeJobId ? [pending.routeJobId] : []), ...(Array.isArray(pending.identityKeys) ? pending.identityKeys : [])]);

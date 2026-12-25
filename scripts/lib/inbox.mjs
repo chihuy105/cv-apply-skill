@@ -171,10 +171,24 @@ function greenhouseFormPageUrl(home, job, config) {
   return null;
 }
 
+function isOnePageLinkedInForm(home, routeId) {
+  if (!routeId) return false;
+  try {
+    const form = loadForm(home, routeId);
+    return form?.source === 'linkedin' && form?.shape === 'one-page-contact';
+  } catch {
+    return false;
+  }
+}
+
 function classifyJobRoute(home, job, config) {
   const isRouteRejected = isGreenhouseFormUnsupportedLocal(home);
   const formPageUrl = greenhouseFormPageUrl(home, job, config);
-  return classifyInboxRoute(job, { config, isRouteRejected, formPageUrl });
+  const result = classifyInboxRoute(job, { config, isRouteRejected, formPageUrl });
+  if (result.route?.source === 'linkedin' && isOnePageLinkedInForm(home, result.route.id)) {
+    return { ...result, canRemoteSend: false };
+  }
+  return result;
 }
 
 export function entryKey(accountEmail, jobId) {

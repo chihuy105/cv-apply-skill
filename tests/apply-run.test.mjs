@@ -5,18 +5,21 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { bindApplicationsAccount, switchApplicationsAccount, syncApplication } from '../scripts/lib/applications.mjs';
-import { FILL_TRACE_FILE, REVIEW_CONTENT_FILE, SEND_APPROVAL_FILE, abortApply, beginSubmit, issueToken, listPending, prepareApply, readSendApproval, readyApply, releaseHold, submissionDir } from '../scripts/lib/apply.mjs';
+import { bindApplicationsAccount, buildMcpPayload, switchApplicationsAccount, syncApplication } from '../scripts/lib/applications.mjs';
+import { FILL_TRACE_FILE, REVIEW_CONTENT_FILE, SEND_APPROVAL_FILE, abortApply, beginSubmit, completeSubmit, issueToken, listPending, prepareApply, readSendApproval, readyApply, releaseHold, submissionDir } from '../scripts/lib/apply.mjs';
 import { closeApplyWindow, closeFormWindow, fillApply, questionsApply, readReviewContent, resultApply, reviewApply, sendApply } from '../scripts/lib/apply-run.mjs';
 import { BrowserError } from '../scripts/lib/discover.mjs';
 import { buildCvDecisionRecord } from '../scripts/lib/cv-match.mjs';
+import { writeJobDescription } from '../scripts/lib/descriptions.mjs';
 import { FORM_PROFILE_DIR, FORM_UPLOAD_DIR } from '../scripts/lib/form-browser.mjs';
 import { FormStop, NUMBER_FILL_REFUSAL, validateSnapshot } from '../scripts/lib/form-page.mjs';
 import { parseAshbyForm, parseGreenhouseForm, parseLeverForm } from '../scripts/lib/forms.mjs';
-import { LINKEDIN_NO_RESULT, LINKEDIN_NO_REVIEW, parseLinkedInRead } from '../scripts/lib/linkedin-apply.mjs';
+import { verifyInboxApproval, writeInboxDoc } from '../scripts/lib/inbox.mjs';
+import { LINKEDIN_NO_RESULT, LINKEDIN_NO_REVIEW, LINKEDIN_ONE_PAGE_NO_CV_NOTICE, LINKEDIN_ONE_PAGE_SHAPE, parseLinkedInRead } from '../scripts/lib/linkedin-apply.mjs';
 import { answerQuestion, forgetQuestion, loadForm, questionIdFor, resolveForm, saveForm, setStandardAnswer } from '../scripts/lib/questions.mjs';
 import { clearReviewShots } from '../scripts/lib/review-shots.mjs';
-import { disableApply, disableUnattended, enableApply, enableUnattended, setApplicant, upsertProfile } from '../scripts/lib/settings.mjs';
+import { assertScheduledFill, assertScheduledSend } from '../scripts/lib/schedule-guard.mjs';
+import { disableApply, disableUnattended, enableApply, enableInboxRemoteSend, enableUnattended, setApplicant, upsertProfile } from '../scripts/lib/settings.mjs';
 import { UserError, acquireApplyLock, browserSessions, initHome, readApplyLock, readDocument, readOptionalDocument, updateDocument } from '../scripts/lib/store.mjs';
 
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
@@ -27,6 +30,7 @@ const TZ = 'Asia/Ho_Chi_Minh';
 const PDF_BYTES = Buffer.from('%PDF-1.4\n1 0 obj << /Type /Pages /Count 1 /Kids [2 0 R] >> endobj\n2 0 obj << /Type /Page >> endobj\n%%EOF\n', 'latin1');
 const FAST_LIMITS = { formReadyMs: 50, resumeMs: { greenhouse: 50, lever: 50, ashby: 50, linkedin: 50 }, pollMs: 1, settleMs: 1, suggestMs: 5, passes: 3, confirmMs: 5, resultMs: 5, strikes: 3, linkedinPages: 10 };
 const linkedinEasyApplyRaw = readFileSync(new URL('./fixtures/linkedin-easy-apply.html', import.meta.url), 'utf8');
+const linkedinOnePageRaw = readFileSync(new URL('./fixtures/linkedin-easy-apply-one-page.html', import.meta.url), 'utf8').trim();
 const ACCOUNT_EMAIL = 'jane@example.com';
 const LIVE_ACCOUNT = { account: { email: ACCOUNT_EMAIL } };
 const LINKEDIN_EMAIL = 'alex@example.com';
@@ -6076,5 +6080,563 @@ test('LinkedIn blocked Easy Apply step names refused field, quotes safe error te
     const res = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
     assert.equal(res.reason, 'LinkedIn did not accept "Expected salary (USD)"; the page says: "Invalid input".');
     assert.equal(res.pageText, 'Invalid input');
+  }
+});
+
+test('LinkedIn one-page Contact-only LARION watched flow: discovery, prepare, review disclosure, once-only send, and no-CV recording', (t) => {
+  const { home, jobId } = setupLinkedIn(t);
+  const jobTermsSentence = 'By applying, you agree to LARION Privacy Policy (https://larion.com/privacy) and recruitment terms.';
+  const description = [
+    'Build scalable Backend Python PostgreSQL AWS services at LARION.',
+    jobTermsSentence,
+  ].join('\n');
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[jobId].company = 'LARION';
+    writeJobDescription(home, doc.jobs[jobId], description, { source: 'detail-page', now: NOW });
+    doc.jobs[jobId].cvDecision = makeFreshDecision(home, doc.jobs[jobId], { cvId: 'cv-backend-1', profileId: 'backend', overlapPercent: 85 });
+  });
+
+  // 1. Discovery on unread one-page Contact-only form
+  prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const discoveryHarness = createFakeLinkedInHarness({
+    order: ['one-page'],
+    states: { 'one-page': linkedinOnePageRaw },
+  });
+  const discovery = fillApply(home, jobId, { linkedinBrowserFactory: discoveryHarness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+  assert.equal(discovery.outcome, 'stopped');
+  assert.equal(discovery.kind, 'read');
+  assert.equal(discovery.progress, 'complete');
+  assert.match(discovery.next, /fill the complete form/);
+  assert.equal(discoveryHarness.log.some((entry) => entry.op === 'submit' || entry.op === 'upload' || entry.op === 'select'), false);
+
+  const savedForm = loadForm(home, jobId);
+  assert.equal(savedForm.shape, LINKEDIN_ONE_PAGE_SHAPE);
+  assert.equal(savedForm.progress.state, 'complete');
+
+  // 2. Prepare exposes one-page no-CV shape and omits resume
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(plan.ready, true);
+  assert.equal(plan.form.shape, LINKEDIN_ONE_PAGE_SHAPE);
+  assert.equal(plan.form.onePageContactOnly, true);
+  assert.equal(plan.form.noCv, true);
+  assert.equal(plan.form.noCvNotice, LINKEDIN_ONE_PAGE_NO_CV_NOTICE);
+  assert.equal(plan.fields.some((f) => f.kind === 'file' || f.fieldKey === 'resume'), false);
+  assert.equal(plan.fields.some((f) => f.fieldKey === 'linkedin-email'), true);
+
+  // 3. Fill reaches review with explicit no-CV and job terms disclosures
+  const fillHarness = createFakeLinkedInHarness({
+    order: ['one-page'],
+    states: { 'one-page': linkedinOnePageRaw },
+  });
+  const filled = fillApply(home, jobId, { linkedinBrowserFactory: fillHarness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+  assert.equal(filled.outcome, 'review');
+  assert.equal(filled.cvAttached, false);
+  assert.equal(filled.noCvNotice, LINKEDIN_ONE_PAGE_NO_CV_NOTICE);
+  assert.deepEqual(filled.jobTermsNotices, [jobTermsSentence]);
+  assert.deepEqual(filled.cv, {
+    attached: false,
+    title: null,
+    basedOnCvId: null,
+    pdf: null,
+    pages: null,
+    notice: LINKEDIN_ONE_PAGE_NO_CV_NOTICE,
+  });
+  assert.ok(filled.note.includes(LINKEDIN_ONE_PAGE_NO_CV_NOTICE));
+  assert.ok(filled.note.includes('jobTermsNotices'));
+  assert.ok(filled.note.includes('Type send to submit this application, or stop.'));
+
+  const reviewContent = readReviewContent(home, jobId, { now: NOW });
+  assert.equal(reviewContent.cvAttached, false);
+  assert.equal(reviewContent.noCvNotice, LINKEDIN_ONE_PAGE_NO_CV_NOTICE);
+  assert.deepEqual(reviewContent.jobTermsNotices, [jobTermsSentence]);
+  assert.deepEqual(
+    reviewContent.fields.map((row) => ({ fieldKey: row.fieldKey, label: row.label, onScreen: row.onScreen })),
+    [
+      { fieldKey: 'linkedin-email', label: 'Email address', onScreen: 'alex@example.com' },
+      { fieldKey: 'linkedin-phone-country', label: 'Phone country code', onScreen: 'Vietnam (+84)' },
+      { fieldKey: 'linkedin-phone', label: 'Mobile phone number', onScreen: '0123456789' },
+    ],
+  );
+
+  // 4. Send clicks Submit application once, confirms, and records no-CV application + MCP payload
+  const sent = sendApply(home, jobId, { account: LINKEDIN_ACCOUNT, linkedinBrowserFactory: fillHarness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+  assert.equal(sent.outcome, 'sent');
+  assert.equal(fillHarness.log.filter((entry) => entry.op === 'submit').length, 1);
+  assert.equal(fillHarness.log.filter((entry) => entry.op === 'checkConnection').length, 1);
+
+  const appsDoc = readDocument(home, 'applications');
+  assert.equal(appsDoc.applications.length, 1);
+  const app = appsDoc.applications[0];
+  assert.equal(app.cvAttached, false);
+  assert.equal(app.cvId, null);
+  assert.equal(app.cvTitle, null);
+  assert.equal(app.pdfSha256, null);
+  assert.ok(app.notes.includes(', with no CV attached (LinkedIn profile and contact details only)'));
+
+  const mcpPayload = buildMcpPayload(app, readDocument(home, 'jobs').jobs[jobId]);
+  assert.equal(Object.hasOwn(mcpPayload, 'cvId'), false);
+  assert.match(mcpPayload.notes, /no cv attached/i);
+});
+
+test('LinkedIn one-page uncertain submit keeps unconfirmed flow, never clicks twice, and user confirm records no-CV', (t) => {
+  const { home, jobId } = setupLinkedIn(t);
+  saveForm(home, jobId, {
+    jobId,
+    source: 'linkedin',
+    shape: LINKEDIN_ONE_PAGE_SHAPE,
+    formUrl: `https://www.linkedin.com/jobs/view/4000000001/`,
+    readFrom: `https://www.linkedin.com/jobs/view/4000000001/`,
+    fetchedAt: NOW,
+    fields: [],
+    standard: [],
+    onScreenOnly: [],
+    progress: { state: 'complete', complete: true, needs: null, step: { current: 1, total: 1 }, unsavable: false, updatedAt: NOW, completedAt: NOW },
+  });
+  prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const harness = createFakeLinkedInHarness({
+    order: ['one-page'],
+    states: { 'one-page': linkedinOnePageRaw },
+    afterSubmit: 'silent',
+  });
+  fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+  const unconfirmed = sendApply(home, jobId, { account: LINKEDIN_ACCOUNT, linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+  assert.equal(unconfirmed.outcome, 'unconfirmed');
+  assert.equal(harness.log.filter((entry) => entry.op === 'submit').length, 1);
+
+  const pendingDoc = readOptionalDocument(home, 'pending');
+  assert.equal(pendingDoc.pending[0].cvAttached, false);
+  assert.equal(pendingDoc.pending[0].cvId, null);
+  assert.equal(pendingDoc.pending[0].cvTitle, null);
+  assert.equal(pendingDoc.pending[0].pdfSha256, null);
+
+  abortApply(home, jobId, { now: NOW });
+  const confirmed = completeSubmit(home, { jobId, confirmedBy: 'user', now: NOW, timeZone: TZ });
+  assert.equal(confirmed.application.cvAttached, false);
+  assert.equal(confirmed.application.cvId, null);
+  assert.equal(confirmed.application.cvTitle, null);
+  assert.equal(confirmed.application.pdfSha256, null);
+  assert.ok(confirmed.application.notes.includes(', with no CV attached (LinkedIn profile and contact details only)'));
+});
+
+test('LinkedIn one-page email choice flow: asks user when options differ, selects chosen or matched email via browser.select', (t) => {
+  // Part A: applicant email not in LinkedIn options -> asks user via unplanned, never guesses
+  {
+    const { home, jobId } = setupLinkedIn(t, { email: 'custom@example.com' });
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const discoveryHarness = createFakeLinkedInHarness({
+      order: ['one-page'],
+      states: { 'one-page': linkedinOnePageRaw },
+      emailOnScreen: 'alex.work@example.com',
+    });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: discoveryHarness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.outcome, 'stopped');
+    assert.equal(res.kind, 'unplanned');
+    assert.equal(res.needs, 'needs-answer');
+    assert.equal(res.questions.length, 1);
+    assert.deepEqual(res.questions[0].options, ['alex@example.com', 'alex.work@example.com']);
+    assert.equal(discoveryHarness.log.some((entry) => entry.op === 'select' || entry.op === 'submit'), false);
+
+    const saved = loadForm(home, jobId);
+    assert.equal(saved.shape, LINKEDIN_ONE_PAGE_SHAPE);
+    assert.equal(saved.fields.length, 1);
+    assert.equal(saved.fields[0].fieldKey, 'linkedin-email');
+
+    answerQuestion(home, {
+      jobId,
+      questionId: saved.fields[0].questionId,
+      fieldKey: 'linkedin-email',
+      value: 'alex@example.com',
+      scope: 'never',
+    }, { now: NOW });
+
+    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(plan.ready, true);
+    assert.equal(plan.fields.filter((f) => f.fieldKey === 'linkedin-email').length, 1);
+    assert.equal(plan.fields.find((f) => f.fieldKey === 'linkedin-email').value, 'alex@example.com');
+
+    const fillHarness = createFakeLinkedInHarness({
+      order: ['one-page'],
+      states: { 'one-page': linkedinOnePageRaw },
+      emailOnScreen: 'alex.work@example.com',
+    });
+    const filled = fillApply(home, jobId, { linkedinBrowserFactory: fillHarness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(filled.outcome, 'review');
+    assert.equal(fillHarness.log.some((entry) => entry.op === 'select' && entry.label === 'alex@example.com'), true);
+    assert.equal(readReviewContent(home, jobId, { now: NOW }).fields.find((r) => r.fieldKey === 'linkedin-email').onScreen, 'alex@example.com');
+
+    const sent = sendApply(home, jobId, {
+      account: { account: { email: 'custom@example.com' } },
+      linkedinBrowserFactory: fillHarness.factory,
+      now: NOW,
+      timeZone: TZ,
+      limits: FAST_LIMITS,
+      random: () => 0,
+    });
+    assert.equal(sent.outcome, 'sent');
+  }
+
+  // Part B: applicant email is in LinkedIn options while another option is pre-selected -> selects applicant email
+  {
+    const { home, jobId } = setupLinkedIn(t);
+    saveForm(home, jobId, {
+      jobId,
+      source: 'linkedin',
+      shape: LINKEDIN_ONE_PAGE_SHAPE,
+      formUrl: `https://www.linkedin.com/jobs/view/4000000001/`,
+      readFrom: `https://www.linkedin.com/jobs/view/4000000001/`,
+      fetchedAt: NOW,
+      fields: [],
+      standard: [],
+      onScreenOnly: [],
+      progress: { state: 'complete', complete: true, needs: null, step: { current: 1, total: 1 }, unsavable: false, updatedAt: NOW, completedAt: NOW },
+    });
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const harness = createFakeLinkedInHarness({
+      order: ['one-page'],
+      states: { 'one-page': linkedinOnePageRaw },
+      emailOnScreen: 'alex.work@example.com',
+    });
+    const filled = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(filled.outcome, 'review');
+    assert.equal(harness.log.some((entry) => entry.op === 'select' && entry.label === 'alex@example.com'), true);
+  }
+});
+
+test('LinkedIn one-page phone verification stops on mismatch and required empty phone or country', (t) => {
+  for (const scenario of [
+    { phone: '+84 999 888 777', countryOnScreen: 'Vietnam (+84)', html: linkedinOnePageRaw, match: /differs from the confirmed phone number/ },
+    { phone: '+84 123 456 789', countryOnScreen: 'Vietnam (+84)', html: linkedinOnePageRaw.replace('value="0123456789"', 'value=""'), match: /"Mobile phone number" on LinkedIn is empty/ },
+    { phone: '+84 123 456 789', countryOnScreen: '', html: linkedinOnePageRaw, match: /"Phone country code" on LinkedIn is empty/ },
+  ]) {
+    const { home, jobId } = setupLinkedIn(t, { phone: scenario.phone });
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const harness = createFakeLinkedInHarness({
+      order: ['one-page'],
+      states: { 'one-page': scenario.html },
+      countryOnScreen: scenario.countryOnScreen,
+    });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.outcome, 'stopped');
+    assert.equal(res.kind, 'mismatch');
+    assert.match(res.reason, scenario.match);
+    assert.equal(harness.log.some((entry) => entry.op === 'fill' || entry.op === 'submit'), false);
+  }
+});
+
+test('LinkedIn one-page near misses keep the exact non-Review stop with zero fills or submits', (t) => {
+  const exactStop = "LinkedIn's last Easy Apply page is not its Review your application page; nothing was sent.";
+  const cases = [
+    {
+      name: 'one page with extra question',
+      order: ['near'],
+      states: { near: linkedinOnePageRaw.replace('<footer>', '<div><label for="_r_q_">City*</label><input id="_r_q_" type="text" value=""></div><footer>') },
+    },
+    {
+      name: 'one page with consent checkbox',
+      order: ['near'],
+      states: { near: linkedinOnePageRaw.replace('<footer>', '<div><input id="_r_c_" type="checkbox"><label for="_r_c_">I agree to the Privacy Policy</label></div><footer>') },
+    },
+    {
+      name: 'one page with Next and Submit application',
+      order: ['near'],
+      states: { near: linkedinOnePageRaw.replace('<footer>', '<footer><button type="button"><span>Next</span></button>') },
+    },
+    {
+      name: 'two-page form whose second page has no Review heading (2/2 pages)',
+      order: ['contact', 'near'],
+      states: {
+        contact: linkedinStates.contact,
+        near: linkedinOnePageRaw.replace('1/1 pages', '2/2 pages'),
+      },
+    },
+    {
+      name: 'two-page form whose second page omits pages text and looks like Contact info',
+      order: ['contact', 'near'],
+      states: {
+        contact: linkedinStates.contact,
+        near: linkedinOnePageRaw.replace('<p componentkey="sduiA11y_screenStart">1/1 pages</p>', ''),
+      },
+    },
+  ];
+
+  for (const c of cases) {
+    const { home, jobId } = setupLinkedIn(t);
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const harness = createFakeLinkedInHarness({
+      order: c.order,
+      states: c.states,
+    });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.outcome, 'stopped', c.name);
+    assert.equal(res.kind, 'mismatch', c.name);
+    assert.equal(res.reason, exactStop, c.name);
+    assert.equal(harness.log.some((entry) => entry.op === 'fill' || entry.op === 'submit' || entry.op === 'upload'), false, c.name);
+  }
+});
+
+test('LinkedIn one-page stops on changes between review and click, and between checkConnection and pre-click read', (t) => {
+  // 1. Phone/dialog changes between fillApply and sendApply
+  for (const mutation of ['email', 'phone', 'extra-question']) {
+    const { home, jobId } = setupLinkedIn(t);
+    saveForm(home, jobId, {
+      jobId,
+      source: 'linkedin',
+      shape: LINKEDIN_ONE_PAGE_SHAPE,
+      formUrl: `https://www.linkedin.com/jobs/view/4000000001/`,
+      readFrom: `https://www.linkedin.com/jobs/view/4000000001/`,
+      fetchedAt: NOW,
+      fields: [],
+      standard: [],
+      onScreenOnly: [],
+      progress: { state: 'complete', complete: true, needs: null, step: { current: 1, total: 1 }, unsavable: false, updatedAt: NOW, completedAt: NOW },
+    });
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    let tamper = false;
+    const harness = createFakeLinkedInHarness({
+      order: ['one-page'],
+      states: { 'one-page': linkedinOnePageRaw },
+      transformHtml: ({ html }) => {
+        if (!tamper) return html;
+        if (mutation === 'extra-question') {
+          return html.replace('<footer>', '<div><input id="_r_c_" type="checkbox"><label for="_r_c_">I agree to Terms</label></div><footer>');
+        }
+        return html;
+      },
+      onRead: ({ inputValues, selectedState }) => {
+        if (!tamper) return;
+        if (mutation === 'email') selectedState.set('_r_11_', ['alex.work@example.com']);
+        if (mutation === 'phone') inputValues.set('_r_15_', '0999999999');
+      },
+    });
+    fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.ok(readSendApproval(home, jobId));
+    tamper = true;
+    const sent = sendApply(home, jobId, { account: LINKEDIN_ACCOUNT, linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(sent.outcome, 'stopped', mutation);
+    assert.equal(sent.kind, 'mismatch', mutation);
+    assert.equal(harness.log.some((entry) => entry.op === 'submit'), false, mutation);
+    assert.equal(readSendApproval(home, jobId), null, mutation);
+  }
+
+  // 2. Dialog changes between checkConnection and second pre-click read
+  {
+    const { home, jobId } = setupLinkedIn(t);
+    saveForm(home, jobId, {
+      jobId,
+      source: 'linkedin',
+      shape: LINKEDIN_ONE_PAGE_SHAPE,
+      formUrl: `https://www.linkedin.com/jobs/view/4000000001/`,
+      readFrom: `https://www.linkedin.com/jobs/view/4000000001/`,
+      fetchedAt: NOW,
+      fields: [],
+      standard: [],
+      onScreenOnly: [],
+      progress: { state: 'complete', complete: true, needs: null, step: { current: 1, total: 1 }, unsavable: false, updatedAt: NOW, completedAt: NOW },
+    });
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    let tamperOnSecondRead = false;
+    const harness = createFakeLinkedInHarness({
+      order: ['one-page'],
+      states: { 'one-page': linkedinOnePageRaw },
+      checkConnection: () => {
+        tamperOnSecondRead = true;
+        return { ok: true, status: 200 };
+      },
+      onRead: ({ inputValues }) => {
+        if (tamperOnSecondRead) inputValues.set('_r_15_', '0888888888');
+      },
+    });
+    fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    const sent = sendApply(home, jobId, { account: LINKEDIN_ACCOUNT, linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(sent.outcome, 'stopped');
+    assert.equal(sent.kind, 'mismatch');
+    assert.equal(harness.log.some((entry) => entry.op === 'submit'), false);
+    assert.equal(readSendApproval(home, jobId), null);
+  }
+});
+
+test('LinkedIn one-page stops with plain reasons across unattended, daily scheduled, and inbox-remote runs', (t) => {
+  // 1. Unattended prepare + auto live discovery stop & hold
+  {
+    const { home, jobId } = setupLinkedIn(t);
+    turnOnUnattended(home);
+    saveForm(home, jobId, {
+      jobId,
+      source: 'linkedin',
+      shape: LINKEDIN_ONE_PAGE_SHAPE,
+      formUrl: `https://www.linkedin.com/jobs/view/4000000001/`,
+      readFrom: `https://www.linkedin.com/jobs/view/4000000001/`,
+      fetchedAt: NOW,
+      fields: [],
+      standard: [],
+      onScreenOnly: [],
+      progress: { state: 'complete', complete: true, needs: null, step: { current: 1, total: 1 }, unsavable: false, updatedAt: NOW, completedAt: NOW },
+    });
+    const autoPlan = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+    assert.equal(autoPlan.ready, false);
+    const gate = autoPlan.gates.find((g) => g.gate === 'unattended');
+    assert.equal(gate.ok, false);
+    assert.match(gate.reason, /single Contact info page with no CV step and no Review page/i);
+    assert.match(gate.reason, /watched run/i);
+  }
+  {
+    const { home, jobId } = setupLinkedIn(t);
+    turnOnUnattended(home);
+    saveForm(home, jobId, {
+      jobId,
+      source: 'linkedin',
+      formUrl: `https://www.linkedin.com/jobs/view/4000000001/`,
+      readFrom: `https://www.linkedin.com/jobs/view/4000000001/`,
+      fetchedAt: NOW,
+      fields: [],
+      standard: [],
+      onScreenOnly: [],
+      progress: { state: 'complete', complete: true, needs: null, step: { current: 1, total: 4 }, unsavable: false, updatedAt: NOW, completedAt: NOW },
+    });
+    prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+    const harness = createFakeLinkedInHarness({
+      order: ['one-page'],
+      states: { 'one-page': linkedinOnePageRaw },
+    });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.outcome, 'stopped');
+    assert.equal(res.held, true);
+    assert.match(res.reason, /single Contact info page with no CV step and no Review page/i);
+    assert.equal(harness.log.some((entry) => entry.op === 'submit'), false);
+  }
+
+  // 2. Daily scheduled run stops on unread live discovery, prepared plan, and schedule-guard
+  {
+    const { home, jobId } = setupLinkedIn(t);
+    const prevSched = process.env.CV_APPLY_SCHEDULED_RUN;
+    process.env.CV_APPLY_SCHEDULED_RUN = '1';
+    try {
+      prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+      const harness = createFakeLinkedInHarness({
+        order: ['one-page'],
+        states: { 'one-page': linkedinOnePageRaw },
+      });
+      const res = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+      assert.equal(res.outcome, 'stopped');
+      assert.match(res.reason, /daily run stops on it/i);
+      assert.equal(harness.log.some((entry) => entry.op === 'submit'), false);
+
+      const schedPlan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+      assert.equal(schedPlan.ready, false);
+      const formGate = schedPlan.gates.find((g) => g.gate === 'form');
+      assert.equal(formGate.ok, false);
+      assert.match(formGate.reason, /daily run stops on it/i);
+
+      assert.throws(() => assertScheduledFill(home, jobId), /one-page LinkedIn Easy Apply form with no CV step/);
+      assert.throws(() => assertScheduledSend(home, jobId, { inboxClaim: null }), /one-page LinkedIn Easy Apply form with no CV step/);
+    } finally {
+      if (prevSched === undefined) delete process.env.CV_APPLY_SCHEDULED_RUN;
+      else process.env.CV_APPLY_SCHEDULED_RUN = prevSched;
+    }
+  }
+
+  // 3. Remote sending of approved inbox jobs sets canRemoteSend: false and stops
+  {
+    const { home, jobId } = setupLinkedIn(t);
+    const desc = 'Backend Python PostgreSQL AWS Senior Engineer role.';
+    updateDocument(home, 'jobs', (doc) => {
+      writeJobDescription(home, doc.jobs[jobId], desc, { source: 'detail-page', now: NOW });
+      doc.jobs[jobId].cvDecision = makeFreshDecision(home, doc.jobs[jobId], { cvId: 'cv-backend-1', profileId: 'backend', overlapPercent: 85 });
+    });
+    updateDocument(home, 'config', (config) => {
+      enableInboxRemoteSend(config, true, NOW);
+    });
+    saveForm(home, jobId, {
+      jobId,
+      source: 'linkedin',
+      shape: LINKEDIN_ONE_PAGE_SHAPE,
+      formUrl: `https://www.linkedin.com/jobs/view/4000000001/`,
+      readFrom: `https://www.linkedin.com/jobs/view/4000000001/`,
+      fetchedAt: NOW,
+      fields: [],
+      standard: [],
+      onScreenOnly: [],
+      progress: { state: 'complete', complete: true, needs: null, step: { current: 1, total: 1 }, unsavable: false, updatedAt: NOW, completedAt: NOW },
+    });
+    const verified = verifyInboxApproval(home, jobId, {
+      listCvs: { account: { email: LINKEDIN_EMAIL } },
+      detail: {
+        account: { email: LINKEDIN_EMAIL },
+        job: {
+          id: 'app-li-one-page',
+          externalJobKey: jobId,
+          inboxState: 'approved',
+          inboxRevision: 'rev-1',
+          jobTitle: 'Senior Engineer',
+          company: 'Example Labs',
+          jobUrl: 'https://www.linkedin.com/jobs/view/4000000001/',
+          workType: 'remote',
+          description: desc,
+          cvId: 'cv-backend-1',
+          cvHasData: true,
+          cvVersion: 1,
+          cvCurrentVersion: 1,
+          selectedAnswerIds: [],
+          selectedAnswers: [],
+        },
+      },
+      now: NOW,
+      timeZone: TZ,
+    });
+    assert.equal(verified.valid, true);
+    assert.equal(verified.canRemoteSend, false);
+    assert.equal(verified.action, 'assisted-send');
+
+    writeInboxDoc(home, {
+      schemaVersion: 1,
+      entries: {
+        [`${LINKEDIN_EMAIL}::${jobId}`]: {
+          applicationId: 'app-li-one-page',
+          inboxState: 'approved',
+          inboxRevision: 'rev-1',
+          verifiedApproval: {
+            applicationId: 'app-li-one-page',
+            revision: 'rev-1',
+            accountEmail: LINKEDIN_EMAIL,
+            jobUrl: 'https://www.linkedin.com/jobs/view/4000000001/',
+            routeId: jobId,
+            cvId: 'cv-backend-1',
+            cvVersion: 1,
+            answerIds: [],
+            materialHash: verified.materialHash,
+            remoteSend: true,
+            unstoreableForRemote: false,
+            verifiedAt: NOW,
+          },
+        },
+      },
+    });
+    const remotePlan = prepareApply(home, jobId, { inboxRemote: true, now: NOW, timeZone: TZ });
+    assert.equal(remotePlan.ready, false);
+    const gate = remotePlan.gates.find((g) => g.gate === 'unattended');
+    assert.equal(gate.ok, false);
+    assert.match(gate.reason, /remote sending for approved inbox jobs stops on it/i);
+
+    saveForm(home, jobId, {
+      jobId,
+      source: 'linkedin',
+      formUrl: `https://www.linkedin.com/jobs/view/4000000001/`,
+      readFrom: `https://www.linkedin.com/jobs/view/4000000001/`,
+      fetchedAt: NOW,
+      fields: [],
+      standard: [],
+      onScreenOnly: [],
+      progress: { state: 'complete', complete: true, needs: null, step: { current: 1, total: 4 }, unsavable: false, updatedAt: NOW, completedAt: NOW },
+    });
+    const remoteReadyPlan = prepareApply(home, jobId, { inboxRemote: true, now: NOW, timeZone: TZ });
+    assert.equal(remoteReadyPlan.ready, true);
+    const remoteLiveHarness = createFakeLinkedInHarness({
+      order: ['one-page'],
+      states: { 'one-page': linkedinOnePageRaw },
+    });
+    const remoteFillRes = fillApply(home, jobId, { linkedinBrowserFactory: remoteLiveHarness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(remoteFillRes.outcome, 'stopped');
+    assert.match(remoteFillRes.reason, /remote sending for approved inbox jobs stops on it/i);
+    assert.equal(remoteLiveHarness.log.some((entry) => entry.op === 'submit'), false);
   }
 });
