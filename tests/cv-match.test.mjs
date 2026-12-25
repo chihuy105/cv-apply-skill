@@ -2704,7 +2704,7 @@ test('either/or skill groups score as one requirement unit across matchCvTags, d
 });
 
 test('may also have headings, optional lines, scope reset, and stale v5->v6 upgrade preserve manual requirements', (t) => {
-  assert.equal(CV_MATCH_RULES_VERSION, 8);
+  assert.equal(CV_MATCH_RULES_VERSION, 9);
 
   const headingVariants = [
     'Strong candidates may also have:',
@@ -3148,7 +3148,7 @@ test('SQL/NoSQL one-way matching, and/or clause parsing, and v7->v8 recompute', 
     { now: NOW },
   );
   assert.equal(recomputedV8.recomputed, true);
-  assert.equal(recomputedV8.decision.rulesVersion, 8);
+  assert.equal(recomputedV8.decision.rulesVersion, CV_MATCH_RULES_VERSION);
   assert.equal(recomputedV8.decision.action, 'hold');
   assert.equal(recomputedV8.decision.holdKind, 'missing-must-have');
   assert.deepEqual(recomputedV8.decision.missingMustHaves, ['langgraph']);
@@ -3197,4 +3197,255 @@ test('SQL/NoSQL one-way matching, and/or clause parsing, and v7->v8 recompute', 
     requirements: accentureTags.requirements,
   });
   assert.deepEqual(accentureMatch.missingMustHaves, []);
+});
+
+test('example skill lists score as one non-mandatory group, recompute v8->v9, and preserve standalone required skills', (t) => {
+  const accentureFullDesc = [
+    'Requirements',
+    '- Python',
+    '- LLM',
+    '- RAG',
+    '- Docker',
+    '- AWS',
+    '- PostgreSQL',
+    '- Experience with multi-agent workflows (e.g. LangGraph, CrewAI, AutoGen, Semantic Kernel, Claude Agent SDK,…)',
+  ].join('\n');
+  const accentureExtracted = extractJobTags({ title: 'AI Engineer', description: accentureFullDesc });
+  assert.deepEqual(
+    accentureExtracted.alternativeGroups,
+    [['langgraph', 'crewai', 'autogen', 'semantic kernel', 'claude agent sdk']],
+  );
+
+  const matchFiveOfSix = matchCvTags({
+    cvTags: ['Python', 'LLM', 'RAG', 'Docker', 'AWS'],
+    jobTags: accentureExtracted.tags,
+    mustHaveTags: accentureExtracted.mustHaveTags,
+    mustHaveGroups: accentureExtracted.mustHaveGroups,
+    alternativeGroups: accentureExtracted.alternativeGroups,
+    requirements: accentureExtracted.requirements,
+  });
+  assert.equal(matchFiveOfSix.matchedCount, 5);
+  assert.equal(matchFiveOfSix.jobTagCount, 7);
+  assert.equal(matchFiveOfSix.overlapPercent, 71.43);
+  assert.equal(matchFiveOfSix.matches, true);
+  assert.deepEqual(matchFiveOfSix.missingMustHaves, []);
+  assert.equal(matchFiveOfSix.missingSkills.length, 2);
+  assert.equal(matchFiveOfSix.missingSkills.includes('postgresql'), true);
+  assert.equal(matchFiveOfSix.missingSkills.some((s) => s.includes(' or ') && s.includes('langgraph')), true);
+
+  const matchSixOfSix = matchCvTags({
+    cvTags: ['Python', 'LLM', 'RAG', 'Docker', 'AWS', 'PostgreSQL'],
+    jobTags: accentureExtracted.tags,
+    mustHaveTags: accentureExtracted.mustHaveTags,
+    mustHaveGroups: accentureExtracted.mustHaveGroups,
+    alternativeGroups: accentureExtracted.alternativeGroups,
+    requirements: accentureExtracted.requirements,
+  });
+  assert.equal(matchSixOfSix.matchedCount, 6);
+  assert.equal(matchSixOfSix.jobTagCount, 7);
+  assert.equal(matchSixOfSix.overlapPercent, 85.71);
+  assert.equal(matchSixOfSix.missingSkills.length, 1);
+
+  for (const exampleSkill of ['CrewAI', 'Claude Agent SDK']) {
+    const matchAllSeven = matchCvTags({
+      cvTags: ['Python', 'LLM', 'RAG', 'Docker', 'AWS', 'PostgreSQL', exampleSkill],
+      jobTags: accentureExtracted.tags,
+      mustHaveTags: accentureExtracted.mustHaveTags,
+      mustHaveGroups: accentureExtracted.mustHaveGroups,
+      alternativeGroups: accentureExtracted.alternativeGroups,
+      requirements: accentureExtracted.requirements,
+    });
+    assert.equal(matchAllSeven.matchedCount, 7);
+    assert.equal(matchAllSeven.jobTagCount, 7);
+    assert.equal(matchAllSeven.overlapPercent, 100);
+    assert.deepEqual(matchAllSeven.missingSkills, []);
+  }
+
+  // Saved v8 Accenture decision recomputes automatically to v9
+  const home = makeHome(t);
+  updateDocument(home, 'profiles', (doc) => {
+    doc.profiles = [{
+      id: 'ai-eng',
+      name: 'AI Engineer',
+      cvId: 'cv-ai',
+      cvTitle: 'AI Engineer',
+      tags: ['Python', 'LLM', 'RAG', 'Docker', 'AWS'],
+      cvUpdatedAt: NOW,
+      search: { keywords: ['AI Engineer'], workTypes: ['hybrid'] },
+    }];
+  });
+  updateDocument(home, 'jobs', (doc) => {
+    const job = {
+      id: 'itviec:9200',
+      source: 'itviec',
+      sourceId: '9200',
+      title: 'AI Engineer',
+      company: 'Accenture',
+      status: 'new',
+      workType: 'hybrid',
+    };
+    writeJobDescription(home, job, accentureFullDesc, { source: 'detail-page', now: NOW });
+    doc.jobs['itviec:9200'] = job;
+  });
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs['itviec:9200'].cvDecision = {
+      ...buildCvDecisionRecord(home, readDocument(home, 'profiles'), doc.jobs['itviec:9200'], {
+        action: 'needs-variant',
+        cvId: null,
+        profileId: null,
+        overlapPercent: 45.45,
+        jobTags: accentureExtracted.tags,
+        mustHaveTags: [],
+        missingMustHaves: [],
+      }, NOW),
+      rulesVersion: 8,
+    };
+  });
+  const recomputedV9 = resolveCvDecision(
+    home,
+    readDocument(home, 'profiles'),
+    readDocument(home, 'jobs').jobs['itviec:9200'],
+    { now: NOW },
+  );
+  assert.equal(recomputedV9.recomputed, true);
+  assert.equal(recomputedV9.decision.rulesVersion, 9);
+  assert.equal(recomputedV9.decision.action, 'use');
+  assert.equal(recomputedV9.decision.overlapPercent, 71.43);
+
+  // LARION line stays met by LangChain under Requirements and Must-haves
+  const larionDesc = '- Experience designing agentic workflows with at least one framework (LangChain, LangGraph, LlamaIndex, Semantic Kernel, or equivalent)';
+  for (const heading of ['Requirements', 'Must-haves']) {
+    const parsed = extractJobTags({ title: 'AI Engineer', description: `${heading}\n${larionDesc}` });
+    const res = matchCvTags({
+      cvTags: ['LangChain'],
+      jobTags: parsed.tags,
+      mustHaveTags: parsed.mustHaveTags,
+      mustHaveGroups: parsed.mustHaveGroups,
+      alternativeGroups: parsed.alternativeGroups,
+      requirements: parsed.requirements,
+    });
+    assert.equal(res.matches, true, `LARION ${heading}`);
+    assert.equal(res.overlapPercent, 100);
+    assert.deepEqual(res.missingMustHaves, []);
+  }
+
+  // Two-item example lists across all four introducers (comma & and forms)
+  const twoItemExampleLines = [
+    '- Frameworks (e.g. LangGraph, CrewAI)',
+    '- Frameworks (e.g. LangGraph and CrewAI)',
+    '- Frameworks, for example LangGraph, CrewAI',
+    '- Frameworks (for example LangGraph and CrewAI)',
+    '- Frameworks such as LangGraph, CrewAI',
+    '- Frameworks such as LangGraph and CrewAI',
+    '- Frameworks like LangGraph, CrewAI',
+    '- Frameworks like LangGraph and CrewAI',
+  ];
+  for (const line of twoItemExampleLines) {
+    const parsed = extractJobTags({
+      title: 'AI Engineer',
+      description: `Must-haves\n- Python\n${line}`,
+    });
+    const metEither = matchCvTags({
+      cvTags: ['Python', 'CrewAI'],
+      jobTags: parsed.tags,
+      mustHaveTags: parsed.mustHaveTags,
+      mustHaveGroups: parsed.mustHaveGroups,
+      alternativeGroups: parsed.alternativeGroups,
+      requirements: parsed.requirements,
+    });
+    assert.equal(metEither.overlapPercent, 100, `metEither: ${line}`);
+    assert.equal(metEither.matches, true, `metEither matches: ${line}`);
+    assert.deepEqual(metEither.missingMustHaves, [], `metEither mustHave: ${line}`);
+
+    const missingGroup = matchCvTags({
+      cvTags: ['Python'],
+      jobTags: parsed.tags,
+      mustHaveTags: parsed.mustHaveTags,
+      mustHaveGroups: parsed.mustHaveGroups,
+      alternativeGroups: parsed.alternativeGroups,
+      requirements: parsed.requirements,
+    });
+    assert.equal(missingGroup.matchedCount, 1, `missingGroup matched: ${line}`);
+    assert.equal(missingGroup.jobTagCount, 2, `missingGroup jobTagCount: ${line}`);
+    assert.equal(missingGroup.missingSkills.length, 1, `missingGroup missingSkills: ${line}`);
+    assert.deepEqual(missingGroup.missingMustHaves, [], `missingGroup mustHave: ${line}`);
+  }
+
+  // Skill named as example AND mandatory elsewhere
+  const mandatoryAndExample = extractJobTags({
+    title: 'AI Engineer',
+    description: [
+      'Must-haves',
+      '- LangGraph',
+      '- Multi-agent workflows (e.g. LangGraph, CrewAI, AutoGen)',
+    ].join('\n'),
+  });
+  const crewAiOnly = matchCvTags({
+    cvTags: ['CrewAI'],
+    jobTags: mandatoryAndExample.tags,
+    mustHaveTags: mandatoryAndExample.mustHaveTags,
+    mustHaveGroups: mandatoryAndExample.mustHaveGroups,
+    alternativeGroups: mandatoryAndExample.alternativeGroups,
+    requirements: mandatoryAndExample.requirements,
+  });
+  assert.equal(crewAiOnly.matches, false);
+  assert.deepEqual(crewAiOnly.missingMustHaves, ['langgraph']);
+  assert.equal(crewAiOnly.missingSkills.includes('langgraph'), true);
+
+  const langGraphCv = matchCvTags({
+    cvTags: ['LangGraph'],
+    jobTags: mandatoryAndExample.tags,
+    mustHaveTags: mandatoryAndExample.mustHaveTags,
+    mustHaveGroups: mandatoryAndExample.mustHaveGroups,
+    alternativeGroups: mandatoryAndExample.alternativeGroups,
+    requirements: mandatoryAndExample.requirements,
+  });
+  assert.equal(langGraphCv.matches, true);
+  assert.deepEqual(langGraphCv.missingMustHaves, []);
+
+  // Skill named as example AND non-mandatory required elsewhere
+  const reqAndExample = extractJobTags({
+    title: 'AI Engineer',
+    description: [
+      'Requirements',
+      '- Experience with LangGraph',
+      '- Python, LLM, RAG',
+      '- Multi-agent workflows (e.g. LangGraph, CrewAI, AutoGen)',
+    ].join('\n'),
+  });
+  const reqMissingStandalone = matchCvTags({
+    cvTags: ['Python', 'LLM', 'RAG', 'CrewAI'],
+    jobTags: reqAndExample.tags,
+    mustHaveTags: reqAndExample.mustHaveTags,
+    mustHaveGroups: reqAndExample.mustHaveGroups,
+    alternativeGroups: reqAndExample.alternativeGroups,
+    requirements: reqAndExample.requirements,
+  });
+  assert.equal(reqMissingStandalone.matchedCount, 4);
+  assert.equal(reqMissingStandalone.jobTagCount, 5);
+  assert.equal(reqMissingStandalone.overlapPercent, 80);
+  assert.equal(reqMissingStandalone.missingSkills.includes('langgraph'), true);
+
+  // Every item in 2-item example list required standalone elsewhere -> no double counting
+  const allStandaloneExtracted = extractJobTags({
+    title: 'Software Engineer',
+    description: [
+      'Requirements',
+      '- Python',
+      '- Go',
+      '- Scripting (e.g. Python, Go)',
+    ].join('\n'),
+  });
+  const onlyPython = matchCvTags({
+    cvTags: ['Python'],
+    jobTags: allStandaloneExtracted.tags,
+    mustHaveTags: allStandaloneExtracted.mustHaveTags,
+    mustHaveGroups: allStandaloneExtracted.mustHaveGroups,
+    alternativeGroups: allStandaloneExtracted.alternativeGroups,
+    requirements: allStandaloneExtracted.requirements,
+  });
+  assert.equal(onlyPython.matchedCount, 1);
+  assert.equal(onlyPython.jobTagCount, 2);
+  assert.equal(onlyPython.overlapPercent, 50);
+  assert.deepEqual(onlyPython.missingSkills, ['go']);
 });

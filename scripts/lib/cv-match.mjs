@@ -15,7 +15,7 @@ import { unconfirmedCountryReason } from './board-presets.mjs';
 
 export { normalizeTag };
 
-export const CV_MATCH_RULES_VERSION = 8;
+export const CV_MATCH_RULES_VERSION = 9;
 export const CV_MATCH_THRESHOLD_PERCENT = 60;
 export const CV_VARIANT_CONFIRM_THRESHOLD_PERCENT = 20;
 export const UNATTENDED_MATCH_PERCENT = 75;
@@ -411,18 +411,33 @@ export function matchCvTags(input) {
           .map((req) => parseTagList(req.tags, 'requirements.tags'))
           .filter((group) => group.length >= 2),
       ];
+  const standaloneSkillKeys = new Set();
+  for (const group of effectiveGroups) {
+    if (group.length === 1) standaloneSkillKeys.add(group[0].key);
+  }
+  for (const req of explicitRequirements ?? []) {
+    if (req.kind !== 'skill') continue;
+    for (const tag of req.tags) {
+      const key = canonicalTagKey(tag);
+      if (key) standaloneSkillKeys.add(key);
+    }
+  }
+
   const jobKeySet = new Set(jobEntries.map((entry) => entry.key));
   const activeScoringGroups = [];
   const seenScoringIds = new Set();
   const coveredJobKeys = new Set();
   if (jobEntries.length > 0) {
     for (const group of candidateScoringGroups) {
+      if (group.every((entry) => standaloneSkillKeys.has(entry.key))) continue;
       const id = group.map((entry) => entry.key).sort().join('|');
       if (seenScoringIds.has(id)) continue;
       seenScoringIds.add(id);
       if (!group.some((entry) => jobKeySet.has(entry.key))) continue;
       activeScoringGroups.push(group);
-      for (const entry of group) coveredJobKeys.add(entry.key);
+      for (const entry of group) {
+        if (!standaloneSkillKeys.has(entry.key)) coveredJobKeys.add(entry.key);
+      }
     }
   }
 

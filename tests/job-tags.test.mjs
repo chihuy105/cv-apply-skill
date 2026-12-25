@@ -665,10 +665,9 @@ test('extractJobTags detects unambiguous either/or skill lists while keeping fla
   assert.equal(prep.requirements.some((r) => r.kind === 'skill' && r.tags[0] === 'ios'), true);
 });
 
-test('extractJobTags leaves and-lists, bare slash/comma stacks, mixed and+or, paired compounds, and preferred sections as all-required', () => {
+test('extractJobTags leaves and-lists, bare slash/comma stacks, mixed and+or, paired compounds, verb-like prose, and preferred sections as all-required', () => {
   const negativeCases = [
     { name: 'and list', line: '- Python, Java, and TypeScript' },
-    { name: 'such as and list', line: '- Distributed systems technologies such as Kafka, Cassandra, Elasticsearch and Spark' },
     { name: 'comma-only list', line: '- Python, Java, C#' },
     { name: 'slash-only stack', line: '- HTML/CSS/TypeScript/React' },
     { name: 'comma list with etc', line: '- PostgreSQL, Redis, etc.' },
@@ -676,6 +675,10 @@ test('extractJobTags leaves and-lists, bare slash/comma stacks, mixed and+or, pa
     { name: 'mixed or+and', line: '- Must have Python or Go and Kubernetes' },
     { name: 'mixed and/or + and', line: '- Familiarity with Ruby on Rails and/or JavaScript and Vue is a plus' },
     { name: 'paired compounds', line: '- Experience with either iOS with Swift or Android with Kotlin' },
+    { name: 'would like verb', line: '- We would like Python, Docker, and Kubernetes' },
+    { name: 'who like verb', line: '- Engineers who like Go and Rust' },
+    { name: 'hyphenated like', line: '- Unix-like systems (Linux, Bash)' },
+    { name: 'startup analogy like', line: '- Experience in an environment like a startup using Python' },
   ];
   for (const tc of negativeCases) {
     const res = extractJobTags({ title: 'Software Engineer', description: `Requirements\n${tc.line}` });
@@ -860,5 +863,116 @@ test('any-of framework lists, LARION data/framework lines, and e.g./for example 
   });
   assert.deepEqual(mixedStrict.mustHaveGroups, [['python'], ['docker']]);
   assert.deepEqual(mixedStrict.mustHaveTags, ['python', 'docker']);
-  assert.deepEqual(mixedStrict.alternativeGroups, [['python', 'go']]);
+  assert.deepEqual(mixedStrict.alternativeGroups, [['langgraph', 'crewai'], ['python', 'go']]);
+});
+
+test('example skill lists (e.g., for example, such as, like) group as non-mandatory alternatives and preserve standalone required skills', () => {
+  const suchAsAnd = extractJobTags({
+    title: 'Software Engineer',
+    description: 'Requirements\n- Distributed systems technologies such as Kafka, Cassandra, Elasticsearch and Spark',
+  });
+  assert.deepEqual(suchAsAnd.alternativeGroups, [['kafka', 'cassandra', 'elasticsearch', 'spark']]);
+  assert.deepEqual(suchAsAnd.mustHaveGroups, []);
+
+  const accentureLine = '- Experience with multi-agent workflows (e.g. LangGraph, CrewAI, AutoGen, Semantic Kernel, Claude Agent SDK,…)';
+  for (const heading of ['Requirements', 'Must-haves', 'Required:']) {
+    const parsed = extractJobTags({ title: 'AI Engineer', description: `${heading}\n${accentureLine}` });
+    assert.deepEqual(
+      parsed.alternativeGroups,
+      [['langgraph', 'crewai', 'autogen', 'semantic kernel', 'claude agent sdk']],
+      `${heading} accentureLine`,
+    );
+    assert.deepEqual(parsed.mustHaveGroups, [], `${heading} accentureLine mustHaveGroups`);
+  }
+
+  const larionLine = '- Experience designing agentic workflows with at least one framework (LangChain, LangGraph, LlamaIndex, Semantic Kernel, or equivalent)';
+  const larionReq = extractJobTags({ title: 'AI Engineer', description: `Requirements\n${larionLine}` });
+  assert.deepEqual(larionReq.alternativeGroups, [['langchain', 'langgraph', 'llamaindex', 'semantic kernel']]);
+  assert.deepEqual(larionReq.mustHaveGroups, []);
+  const larionMust = extractJobTags({ title: 'AI Engineer', description: `Must-haves\n${larionLine}` });
+  assert.deepEqual(larionMust.alternativeGroups, [['langchain', 'langgraph', 'llamaindex', 'semantic kernel']]);
+  assert.deepEqual(larionMust.mustHaveGroups, [['langchain', 'langgraph', 'llamaindex', 'semantic kernel']]);
+
+  const twoItemCases = [
+    { line: '- Frameworks (e.g. LangGraph, CrewAI)', expected: [['langgraph', 'crewai']] },
+    { line: '- Frameworks (e.g. LangGraph and CrewAI)', expected: [['langgraph', 'crewai']] },
+    { line: '- Frameworks (e.g. LangGraph or CrewAI)', expected: [['langgraph', 'crewai']] },
+    { line: '- Frameworks, eg. LangGraph, CrewAI', expected: [['langgraph', 'crewai']] },
+    { line: '- Frameworks, eg, LangGraph and CrewAI', expected: [['langgraph', 'crewai']] },
+    { line: '- Frameworks [e.g: LangGraph, CrewAI]', expected: [['langgraph', 'crewai']] },
+    { line: '- Frameworks [e.g: LangGraph and CrewAI]', expected: [['langgraph', 'crewai']] },
+    { line: '- Frameworks, for example LangGraph, CrewAI', expected: [['langgraph', 'crewai']] },
+    { line: '- Frameworks (for example, LangGraph and CrewAI)', expected: [['langgraph', 'crewai']] },
+    { line: '- Frameworks for example LangGraph or CrewAI', expected: [['langgraph', 'crewai']] },
+    { line: '- Frameworks such as LangGraph, CrewAI', expected: [['langgraph', 'crewai']] },
+    { line: '- Frameworks (such as LangGraph and CrewAI)', expected: [['langgraph', 'crewai']] },
+    { line: '- Frameworks such as LangGraph or CrewAI', expected: [['langgraph', 'crewai']] },
+    { line: '- Frameworks like Docker, Kubernetes', expected: [['docker', 'kubernetes']] },
+    { line: '- Frameworks (like Docker and Kubernetes)', expected: [['docker', 'kubernetes']] },
+    { line: '- Frameworks like Docker or Kubernetes', expected: [['docker', 'kubernetes']] },
+  ];
+  for (const tc of twoItemCases) {
+    for (const heading of ['Requirements', 'Must-haves']) {
+      const parsed = extractJobTags({ title: 'AI Engineer', description: `${heading}\n${tc.line}` });
+      assert.deepEqual(parsed.alternativeGroups, tc.expected, `${heading} ${tc.line}`);
+      assert.deepEqual(parsed.mustHaveGroups, [], `${heading} ${tc.line} mustHaveGroups`);
+    }
+  }
+
+  const mustHavesWithLikeAndPrefix = extractJobTags({
+    title: 'AI Engineer',
+    description: [
+      'Must-haves',
+      '- Frameworks like LangGraph, CrewAI',
+      '- Python, e.g., LangGraph, CrewAI',
+    ].join('\n'),
+  });
+  assert.deepEqual(mustHavesWithLikeAndPrefix.mustHaveGroups, [['python']]);
+  assert.deepEqual(mustHavesWithLikeAndPrefix.mustHaveTags, ['python']);
+  assert.equal(mustHavesWithLikeAndPrefix.mustHaveTags.includes('langgraph'), false);
+  assert.equal(mustHavesWithLikeAndPrefix.mustHaveTags.includes('crewai'), false);
+  assert.deepEqual(mustHavesWithLikeAndPrefix.alternativeGroups, [['langgraph', 'crewai']]);
+
+  const mandatoryElsewhere = extractJobTags({
+    title: 'AI Engineer',
+    description: [
+      'Must-haves',
+      '- LangGraph',
+      '- Multi-agent workflows (e.g. LangGraph, CrewAI, AutoGen)',
+    ].join('\n'),
+  });
+  assert.deepEqual(mandatoryElsewhere.mustHaveGroups, [['langgraph']]);
+  assert.deepEqual(mandatoryElsewhere.alternativeGroups, [['langgraph', 'crewai', 'autogen']]);
+  const mandatoryLanggraphReq = mandatoryElsewhere.requirements.find((r) => r.kind === 'skill' && r.tags[0] === 'langgraph');
+  assert.ok(mandatoryLanggraphReq);
+  assert.equal(mandatoryLanggraphReq.mandatory, true);
+
+  const reqElsewhere = extractJobTags({
+    title: 'AI Engineer',
+    description: [
+      'Requirements',
+      '- Experience with LangGraph',
+      '- Multi-agent workflows (e.g. LangGraph, CrewAI, AutoGen)',
+    ].join('\n'),
+  });
+  assert.deepEqual(reqElsewhere.mustHaveGroups, []);
+  assert.deepEqual(reqElsewhere.alternativeGroups, [['langgraph', 'crewai', 'autogen']]);
+  const reqLanggraph = reqElsewhere.requirements.find((r) => r.kind === 'skill' && r.tags[0] === 'langgraph');
+  assert.ok(reqLanggraph);
+  assert.equal(reqLanggraph.mandatory, false);
+  assert.equal(reqElsewhere.requirements.some((r) => r.kind === 'skill-group' && r.tags.includes('crewai')), true);
+
+  const allStandalone = extractJobTags({
+    title: 'Backend Engineer',
+    description: [
+      'Requirements',
+      '- Python',
+      '- Go',
+      '- Scripting (e.g. Python, Go)',
+    ].join('\n'),
+  });
+  assert.deepEqual(allStandalone.alternativeGroups, []);
+  assert.equal(allStandalone.requirements.some((r) => r.kind === 'skill-group'), false);
+  assert.equal(allStandalone.requirements.some((r) => r.kind === 'skill' && r.tags[0] === 'python'), true);
+  assert.equal(allStandalone.requirements.some((r) => r.kind === 'skill' && r.tags[0] === 'go'), true);
 });
