@@ -1,7 +1,7 @@
 import { localDateOf } from './apply-limits.mjs';
 import { countryName } from './countries.mjs';
 import { cleanText } from './jobs.mjs';
-import { convertCurrencyAmount, evaluatePayAndContractRules, hasPriorityRules } from './job-rules.mjs';
+import { convertCurrencyAmount, detectWorkTypeTextConflict, evaluatePayAndContractRules, hasPriorityRules } from './job-rules.mjs';
 import { canonicalCityLabel, evaluateCountryEligibility, evaluateWorkTypeCities, evaluateWorkTypePlace, locationCountries, regionLabel, resolveProfileCountries, workTypeCitiesFor, workTypeCountriesFor } from './location.mjs';
 import { foldForMatch } from './text-fold.mjs';
 import { evaluatePresence } from './presence.mjs';
@@ -736,6 +736,10 @@ export function evaluateWorkRightLimit({ job, profile, description = null } = {}
     reason = `This job is only for people who can already work or live in ${places}, and the search profile says you can work in ${own} without visa sponsorship.`;
   } else if (res.status === 'fail' && res.cause === 'needs-sponsorship') {
     reason = 'This job says the applicant needs visa sponsorship, and the search profile skips jobs that need it.';
+  } else if (res.status === 'fail' && res.cause === 'security-clearance') {
+    reason = `This job requires a security clearance, and the search profile says you can work in ${own} without visa sponsorship.`;
+  } else if (res.status === 'unknown' && res.cause === 'security-clearance') {
+    reason = 'This job mentions a security clearance, and cv-apply cannot tell whether you hold it; check it with the user.';
   } else if (res.status === 'unknown' && res.cause === 'conflict' && (res.countries.length > 0 || res.regions.length > 0)) {
     reason = `This job asks for the right to work or live in ${places}, but it also looks open to people in ${own}; check it with the user.`;
   } else if (res.status === 'unknown' && res.cause === 'conflict') {
@@ -1146,6 +1150,22 @@ export function evaluateWorkTypeLimit(job, profile, limits = normalizeFirmLimits
         reason,
       };
     }
+  }
+  const textConflict = detectWorkTypeTextConflict({ job, description });
+  if (textConflict) {
+    return {
+      dimension: 'workType',
+      firm: true,
+      conflict: false,
+      status: 'unknown',
+      requested: wanted,
+      observed: job.workType,
+      textWorkTypes: textConflict.textWorkTypes,
+      textEvidence: textConflict.statement,
+      ...(countryList !== undefined ? { countries: countryList } : {}),
+      assumptions: [],
+      reason: textConflict.reason,
+    };
   }
   if (countryUnknownCheck) return countryUnknownCheck;
   return {
