@@ -1462,3 +1462,125 @@ test('createLinkedInBrowser fill and select deliver values via eval --stdin with
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('parseEasyApplyDialog collects per-question notes without polite counters, ties fieldErrors by describedby, id suffix, container, fieldset and contact phone, and preserves errors, pageKey and screenText', () => {
+  const baseTagged = withRefs(states.questions);
+  const baseDialog = parseEasyApplyDialog(baseTagged.html, stateFor(baseTagged.refs));
+  assert.deepEqual(baseDialog.errors, []);
+  assert.deepEqual(baseDialog.fieldErrors, []);
+  for (const q of baseDialog.questions) {
+    assert.ok(Array.isArray(q.notes));
+    for (const note of q.notes) {
+      assert.equal(note.includes('1/20'), false);
+      assert.equal(note.includes('1 of 20 characters'), false);
+    }
+  }
+  assert.deepEqual(baseDialog.questions[1].notes, []);
+
+  const describedHtml = states.questions
+    .replace(
+      'id="_r_5c_" dir="auto" aria-describedby="_r_5c_-info"',
+      'id="_r_5c_" dir="auto" aria-invalid="true" aria-describedby="_r_5c_-info custom-react-err"',
+    )
+    .replace(
+      '<footer>',
+      '<div id="custom-react-err"><p aria-live="polite">1/20</p><p>Enter a whole number</p></div><footer>',
+    );
+  const describedTagged = withRefs(describedHtml);
+  const describedDialog = parseEasyApplyDialog(describedTagged.html, stateFor(describedTagged.refs));
+  assert.deepEqual(describedDialog.fieldErrors, [
+    {
+      key: 'li-32963561420',
+      label: 'How many years of work experience do you have with React.js?',
+      text: 'Enter a whole number',
+    },
+  ]);
+  assert.ok(describedDialog.questions[1].notes.includes('Enter a whole number'));
+  assert.equal(describedDialog.questions[1].notes.some((n) => n.includes('1/20')), false);
+  assert.deepEqual(describedDialog.errors, []);
+  assert.equal(describedDialog.pageKey, baseDialog.pageKey);
+  assert.equal(describedDialog.screenText, baseDialog.screenText.replace(' Back Review', ' Enter a whole number Back Review'));
+
+  const suffixHtml = states.questions.replace(
+    '<footer>',
+    '<p id="error-message-_r_5c_">Must be numeric</p><footer>',
+  );
+  const suffixTagged = withRefs(suffixHtml);
+  const suffixDialog = parseEasyApplyDialog(suffixTagged.html, stateFor(suffixTagged.refs));
+  assert.deepEqual(suffixDialog.fieldErrors, [
+    {
+      key: 'li-32963561420',
+      label: 'How many years of work experience do you have with React.js?',
+      text: 'Must be numeric',
+    },
+  ]);
+  assert.deepEqual(suffixDialog.errors, ['Must be numeric']);
+  assert.equal(suffixDialog.pageKey, baseDialog.pageKey);
+
+  const containerHtml = states.questions.replace(
+    '<div data-testid="text-input-helper-text" id="_r_5c_-info">',
+    '<p role="alert">Invalid input</p><div data-testid="text-input-helper-text" id="_r_5c_-info">',
+  );
+  const containerTagged = withRefs(containerHtml);
+  const containerDialog = parseEasyApplyDialog(containerTagged.html, stateFor(containerTagged.refs));
+  assert.deepEqual(containerDialog.fieldErrors, [
+    {
+      key: 'li-32963561420',
+      label: 'How many years of work experience do you have with React.js?',
+      text: 'Invalid input',
+    },
+  ]);
+  assert.deepEqual(containerDialog.errors, ['Invalid input']);
+
+  const radioHtml = states.questions.replace(
+    '</fieldset>',
+    '</fieldset><p id="error-message-_r_57_">Please select an option</p>',
+  );
+  const radioTagged = withRefs(radioHtml);
+  const radioDialog = parseEasyApplyDialog(radioTagged.html, stateFor(radioTagged.refs));
+  assert.deepEqual(radioDialog.fieldErrors, [
+    {
+      key: 'li-32963561428',
+      label: "Have you completed the following level of education: Bachelor's Degree?",
+      text: 'Please select an option',
+    },
+  ]);
+
+  const phoneHtml = states.contact.replace(
+    'aria-describedby="_r_15_-info" type="tel" value="0123456789"></div>',
+    'aria-describedby="_r_15_-info" type="tel" value="0123456789"></div><p id="error-message-_r_15_">Enter a valid phone number</p>',
+  );
+  const phoneTagged = withRefs(phoneHtml);
+  const phoneState = stateFor(phoneTagged.refs, {
+    _r_11_: { selected: ['alex@example.com'] },
+    _r_13_: { selected: ['Vietnam (+84)'] },
+  });
+  const phoneDialog = parseEasyApplyDialog(phoneTagged.html, phoneState);
+  assert.deepEqual(phoneDialog.fieldErrors, [
+    {
+      key: 'linkedin-phone',
+      label: 'Mobile phone number',
+      text: 'Enter a valid phone number',
+    },
+  ]);
+
+  const betweenHtml = states.questions.replace(
+    '<div><p>How many years of work experience do you have with React.js?*</p>',
+    '<p role="alert">Please check your answers</p><div><p>How many years of work experience do you have with React.js?*</p>',
+  );
+  const betweenTagged = withRefs(betweenHtml);
+  const betweenDialog = parseEasyApplyDialog(betweenTagged.html, stateFor(betweenTagged.refs));
+  assert.deepEqual(betweenDialog.errors, ['Please check your answers']);
+  assert.deepEqual(betweenDialog.fieldErrors, []);
+
+  const invalidOnlyCounterHtml = states.questions.replace(
+    'id="_r_5c_" dir="auto"',
+    'id="_r_5c_" aria-invalid="true" dir="auto"',
+  );
+  const invalidCounterTagged = withRefs(invalidOnlyCounterHtml);
+  const invalidCounterDialog = parseEasyApplyDialog(invalidCounterTagged.html, stateFor(invalidCounterTagged.refs));
+  assert.deepEqual(invalidCounterDialog.fieldErrors, []);
+  assert.deepEqual(invalidCounterDialog.errors, []);
+  assert.equal(invalidCounterDialog.pageKey, baseDialog.pageKey);
+  assert.equal(invalidCounterDialog.screenText, baseDialog.screenText);
+});

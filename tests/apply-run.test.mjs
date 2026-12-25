@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -5718,4 +5718,306 @@ test('attended LinkedIn flow via private local approval channel preserves expiry
   assert.equal(existsSync(approvalPath), false);
   assert.equal(harness2.log.filter((e) => e.op === 'submit').length, 1);
   assert.ok(readDocument(home, 'applications').applications.some((item) => item.jobId === jobId));
+});
+
+test('LinkedIn blocked Easy Apply step names refused field, quotes safe error text, hides user answers, ignores prior helper text, and handles disabled button', (t) => {
+  const salaryQuestionHtml = '<div componentkey="easyApplyFieldFocus_ea_validation_p2_0_999666555"><p>Expected salary (USD)*</p><input required="" id="_r_sal_" aria-label="Expected salary (USD)" type="text" value=""></div>';
+
+  function setupAnsweredSalary(extraQuestion = salaryQuestionHtml, { unattended = false, email = 'alex@example.com', phone = '+84 123 456 789' } = {}) {
+    const { home, jobId } = setupLinkedIn(t, { email, phone });
+    if (unattended) {
+      updateDocument(home, 'config', (config) => enableUnattended(config, true, NOW));
+    }
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const hRead = createFakeLinkedInHarness({ extraQuestionHtml: extraQuestion });
+    fillApply(home, jobId, { linkedinBrowserFactory: hRead.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    const form = loadForm(home, jobId);
+    for (const [fieldKey, value] of [
+      ['li-32963561428', 'Yes'],
+      ['li-32963561420', '6'],
+      ['li-32963561412', '1'],
+      ['li-999666555', '2500-3000 USD'],
+    ]) {
+      const f = form.fields.find((item) => item.fieldKey === fieldKey);
+      if (f) answerQuestion(home, { jobId, questionId: f.questionId, value, scope: 'never' }, { now: NOW });
+    }
+    return { home, jobId, form };
+  }
+
+  function snapshotTextFiles(dir, out = new Map()) {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        snapshotTextFiles(full, out);
+      } else if (/\.(?:json|jsonl|txt|md)$/i.test(entry.name)) {
+        out.set(full, readFileSync(full, 'utf8'));
+      }
+    }
+    return out;
+  }
+
+  {
+    const { home, jobId } = setupAnsweredSalary();
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const harness = createFakeLinkedInHarness({
+      extraQuestionHtml: salaryQuestionHtml,
+      canAdvance: ({ step }) => step !== 'questions',
+      transformHtml: ({ step, html, inputValues }) => {
+        if (step !== 'questions' || !inputValues.has('_r_sal_')) return html;
+        return html.replace(
+          'aria-label="Expected salary (USD)" type="text" value=""></div>',
+          'aria-label="Expected salary (USD)" type="text" value=""><p>Invalid input</p></div>',
+        );
+      },
+    });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.outcome, 'stopped');
+    assert.equal(res.kind, 'error');
+    assert.equal(res.reason, 'LinkedIn did not accept "Expected salary (USD)"; the page says: "Invalid input".');
+    assert.equal(res.pageText, 'Invalid input');
+    assert.match(res.next, /question answer/);
+    assert.match(res.next, /apply prepare/);
+    assert.match(res.next, /apply fill/);
+    assert.match(res.note, /quoted text in reason/);
+  }
+
+  {
+    const { home, jobId } = setupAnsweredSalary();
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const harness = createFakeLinkedInHarness({
+      extraQuestionHtml: salaryQuestionHtml,
+      canAdvance: ({ step }) => step !== 'questions',
+      transformHtml: ({ step, html, inputValues }) => {
+        if (step !== 'questions' || !inputValues.has('_r_sal_')) return html;
+        return html.replace(
+          'aria-label="Expected salary (USD)" type="text" value=""></div>',
+          'aria-label="Expected salary (USD)" type="text" value=""><p id="error-message-_r_sal_">Invalid input</p></div>',
+        );
+      },
+    });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.reason, 'LinkedIn did not accept "Expected salary (USD)"; the page says: "Invalid input".');
+    assert.equal(res.pageText, 'Invalid input');
+  }
+
+  {
+    const { home, jobId } = setupAnsweredSalary(salaryQuestionHtml, { unattended: true });
+    prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+    const beforeFiles = snapshotTextFiles(home);
+    const harness = createFakeLinkedInHarness({
+      extraQuestionHtml: salaryQuestionHtml,
+      canAdvance: ({ step }) => step !== 'questions',
+      transformHtml: ({ step, html, inputValues }) => {
+        if (step !== 'questions' || !inputValues.has('_r_sal_')) return html;
+        return html.replace(
+          'aria-label="Expected salary (USD)" type="text" value=""></div>',
+          'aria-label="Expected salary (USD)" type="text" value=""><p>Value 2500-3000 usd is invalid</p></div>',
+        );
+      },
+    });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.outcome, 'stopped');
+    assert.equal(res.held, true);
+    assert.equal(res.reason, 'LinkedIn did not accept "Expected salary (USD)"; the page says: "Value [your answer] is invalid".');
+    assert.equal(res.pageText, 'Value [your answer] is invalid');
+    assert.match(res.next, /apply unattended retry/);
+    assert.match(res.next, /question answer/);
+
+    const pending = readDocument(home, 'pending');
+    const hold = pending.holds.find((h) => h.jobId === jobId);
+    assert.ok(hold);
+    assert.ok(hold.reason.includes('[your answer]'));
+
+    const afterFiles = snapshotTextFiles(home);
+    const checkNoAnswer = (str, where) => {
+      assert.equal(/2500-3000\s*usd/i.test(str), false, where);
+    };
+    checkNoAnswer(res.reason, 'reason');
+    checkNoAnswer(res.pageText, 'pageText');
+    checkNoAnswer(res.next, 'next');
+    checkNoAnswer(hold.reason, 'hold.reason');
+    for (const [filePath, content] of afterFiles) {
+      if (beforeFiles.get(filePath) !== content) {
+        checkNoAnswer(content, filePath);
+      }
+    }
+  }
+
+  {
+    const { home, jobId } = setupAnsweredSalary();
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const harness = createFakeLinkedInHarness({
+      extraQuestionHtml: salaryQuestionHtml,
+      canAdvance: ({ step }) => step !== 'questions',
+      transformHtml: ({ step, html, inputValues }) => {
+        if (step !== 'questions' || !inputValues.has('_r_5d_')) return html;
+        return html.replace(
+          'id="_r_5d_" dir="auto" aria-describedby="_r_5d_-info"',
+          'id="_r_5d_" dir="auto" aria-invalid="true" aria-describedby="_r_5d_-info err-swift"',
+        ).replace(
+          '<footer>',
+          '<p id="err-swift">1 is outside between 10 and 99</p><footer>',
+        );
+      },
+    });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.pageText, '[your answer] is outside between 10 and 99');
+    assert.match(res.reason, /\[your answer\] is outside between 10 and 99/);
+  }
+
+  {
+    const { home, jobId } = setupAnsweredSalary();
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const harness = createFakeLinkedInHarness({
+      extraQuestionHtml: salaryQuestionHtml,
+      canAdvance: ({ step }) => step !== 'contact',
+      transformHtml: ({ step, html }) => {
+        if (step !== 'contact') return html;
+        return html.replace(
+          'aria-describedby="_r_15_-info" type="tel" value="0123456789"></div>',
+          'aria-describedby="_r_15_-info" type="tel" value="0123456789"></div><p id="error-message-_r_15_">Call 0123456789 or +84 123 456 789 or ALEX@EXAMPLE.COM</p>',
+        );
+      },
+    });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.reason, 'LinkedIn did not accept "Mobile phone number"; the page says: "Call [your answer] or [your answer] or [your answer]".');
+    assert.equal(res.pageText, 'Call [your answer] or [your answer] or [your answer]');
+    assert.equal(/0123456789|alex@example\.com|123 456 789/i.test(res.reason), false);
+    assert.equal(/0123456789|alex@example\.com|123 456 789/i.test(res.pageText), false);
+  }
+
+  {
+    const helperQ1 = '<div componentkey="easyApplyFieldFocus_ea_validation_p2_0_999666555"><p>Expected salary (USD)*</p><p>Enter whole numbers only</p><input required="" id="_r_sal_" aria-label="Expected salary (USD)" type="text" value=""></div>';
+    const helperQ2 = '<div componentkey="easyApplyFieldFocus_ea_validation_p2_0_999666444"><p>Bonus expectation*</p><p>Helper for later question</p><input required="" id="_r_bon_" aria-label="Bonus expectation" type="text" value=""></div>';
+    const { home, jobId } = setupLinkedIn(t);
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const hRead = createFakeLinkedInHarness({
+      extraQuestionHtml: helperQ1,
+      transformHtml: ({ step, html, inputValues }) => {
+        if (step === 'questions' && inputValues.has('_r_sal_')) {
+          return html.replace('<footer>', `${helperQ2}<footer>`);
+        }
+        return html;
+      },
+    });
+    fillApply(home, jobId, { linkedinBrowserFactory: hRead.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    const form = loadForm(home, jobId);
+    for (const [fieldKey, value] of [
+      ['li-32963561428', 'Yes'],
+      ['li-32963561420', '6'],
+      ['li-32963561412', '1'],
+      ['li-999666555', '2500-3000 USD'],
+    ]) {
+      answerQuestion(home, { jobId, questionId: form.fields.find((f) => f.fieldKey === fieldKey).questionId, value, scope: 'never' }, { now: NOW });
+    }
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const hCont = createFakeLinkedInHarness({
+      extraQuestionHtml: helperQ1,
+      transformHtml: ({ step, html, inputValues }) => {
+        if (step === 'questions' && inputValues.has('_r_sal_')) {
+          return html.replace('</div></div></div></div></div><div><div><hr role="presentation"><footer>', `${helperQ2}</div></div></div></div></div><div><div><hr role="presentation"><footer>`);
+        }
+        return html;
+      },
+    });
+    const rCont = fillApply(home, jobId, { linkedinBrowserFactory: hCont.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(rCont.kind, 'unplanned');
+    const form2 = loadForm(home, jobId);
+    answerQuestion(home, { jobId, questionId: form2.fields.find((f) => f.fieldKey === 'li-999666444').questionId, value: '500 USD', scope: 'never' }, { now: NOW });
+    const contPlan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const hCont2 = createFakeLinkedInHarness({
+      extraQuestionHtml: helperQ1,
+      transformHtml: ({ step, html, inputValues }) => {
+        if (step === 'questions' && inputValues.has('_r_sal_')) {
+          return html.replace('</div></div></div></div></div><div><div><hr role="presentation"><footer>', `${helperQ2}</div></div></div></div></div><div><div><hr role="presentation"><footer>`);
+        }
+        return html;
+      },
+    });
+    fillApply(home, jobId, { linkedinBrowserFactory: hCont2.factory, approvePlan: contPlan.planSha256, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+
+    const hBlocked = createFakeLinkedInHarness({
+      extraQuestionHtml: helperQ1,
+      canAdvance: ({ step }) => step !== 'questions',
+      transformHtml: ({ step, html, inputValues }) => {
+        if (step === 'questions' && inputValues.has('_r_sal_')) {
+          return html.replace('</div></div></div></div></div><div><div><hr role="presentation"><footer>', `${helperQ2}</div></div></div></div></div><div><div><hr role="presentation"><footer>`);
+        }
+        return html;
+      },
+    });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: hBlocked.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.reason, 'LinkedIn did not move to the next Easy Apply page.');
+    assert.equal(res.pageText, null);
+  }
+
+  {
+    const longLabel = 'L'.repeat(140);
+    const longText = 'E'.repeat(140);
+    const longQuestionHtml = `<div componentkey="easyApplyFieldFocus_ea_validation_p2_0_999666555"><p>${longLabel}*</p><input required="" id="_r_sal_" aria-label="${longLabel}" type="text" value=""></div>`;
+    const { home, jobId } = setupAnsweredSalary(longQuestionHtml);
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const harness = createFakeLinkedInHarness({
+      extraQuestionHtml: longQuestionHtml,
+      canAdvance: ({ step }) => step !== 'questions',
+      transformHtml: ({ step, html, inputValues }) => {
+        if (step !== 'questions' || !inputValues.has('_r_sal_')) return html;
+        return html
+          .replace(`aria-label="${longLabel}" type="text" value=""></div>`, `aria-label="${longLabel}" type="text" value=""><p id="error-message-_r_sal_">${longText}</p></div>`)
+          .replace('id="_r_5d_-info">', 'id="_r_5d_-info"><p>Second field error</p>');
+      },
+    });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.ok(res.reason.length < 300, `Expected reason < 300, got ${res.reason.length}: ${res.reason}`);
+    assert.ok(res.reason.includes(`"${'L'.repeat(100)}"`));
+    assert.ok(res.reason.includes(`"${'E'.repeat(100)}"`));
+    assert.match(res.reason, /1 more field\(s\) on this page also show an error\.$/);
+  }
+
+  {
+    const { home, jobId } = setupAnsweredSalary();
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const harness = createFakeLinkedInHarness({
+      extraQuestionHtml: salaryQuestionHtml,
+      canAdvance: ({ step }) => step !== 'questions',
+      transformHtml: ({ step, html, inputValues }) => {
+        if (step !== 'questions' || !inputValues.has('_r_sal_')) return html;
+        return html.replace(
+          'aria-label="Expected salary (USD)" type="text" value=""></div>',
+          'aria-label="Expected salary (USD)" type="text" value=""><p>Say &quot;hello&quot; and \u201cworld\u201d\u200b\u0007</p></div>',
+        );
+      },
+    });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.reason, 'LinkedIn did not accept "Expected salary (USD)"; the page says: "Say \'hello\' and \'world\'".');
+    assert.equal(res.pageText, "Say 'hello' and 'world'");
+    assert.equal(/[\p{Cc}\p{Cf}\u201c\u201d]/u.test(res.reason), false);
+    assert.equal(/[\p{Cc}\p{Cf}\u201c\u201d]/u.test(res.pageText), false);
+  }
+
+  {
+    const { home, jobId } = setupAnsweredSalary();
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const hWithErr = createFakeLinkedInHarness({
+      extraQuestionHtml: salaryQuestionHtml,
+      isDisabled: ({ step, entry }) => step === 'questions' && entry.tag === 'button' && entry.innerText === 'Review',
+      transformHtml: ({ step, html, inputValues }) => {
+        if (step !== 'questions' || !inputValues.has('_r_sal_')) return html;
+        return html.replace(
+          'aria-label="Expected salary (USD)" type="text" value=""></div>',
+          'aria-label="Expected salary (USD)" type="text" value=""><p>Invalid input</p></div>',
+        );
+      },
+    });
+    const resWithErr = fillApply(home, jobId, { linkedinBrowserFactory: hWithErr.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(resWithErr.reason, 'LinkedIn did not accept "Expected salary (USD)"; the page says: "Invalid input".');
+
+    const hNoErr = createFakeLinkedInHarness({
+      extraQuestionHtml: salaryQuestionHtml,
+      isDisabled: ({ step, entry }) => step === 'questions' && entry.tag === 'button' && entry.innerText === 'Review',
+    });
+    const resNoErr = fillApply(home, jobId, { linkedinBrowserFactory: hNoErr.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(resNoErr.reason, 'LinkedIn kept the Next, Review or Continue button disabled on this Easy Apply page.');
+  }
 });
