@@ -1,4 +1,5 @@
 import { keywordText, titleMatches } from './ats.mjs';
+import { REPOST_WINDOW_DAYS, companyTitleKey, createDuplicateIndex } from './dedupe.mjs';
 import { acceptsBoardDescription, htmlToText } from './descriptions.mjs';
 import { evaluateExcludedLevels, evaluateWorkTypeLimit, normalizeFirmLimits } from './firm-limits.mjs';
 import { appliedJobIds, decodeEntities, innerOfElementAt, normalizeWorkType, toText } from './jobs.mjs';
@@ -24,6 +25,7 @@ export const MAX_APPLY_URL = 2000;
 export const MAX_DETAIL_HTML = 400000;
 export const MAX_REQUESTED_DETAIL_JOBS = 4;
 export const DETAIL_FAILURE_REASONS = ['no-read', 'wrong-page', 'wrong-job', 'no-description'];
+const DAY_MS = 24 * 60 * 60 * 1000;
 const WORK_TYPE_UNKNOWN_RANK = 100;
 const WORK_TYPE_UNLISTED_RANK = 200;
 const JOB_ID = /^\d{6,20}$/;
@@ -380,7 +382,7 @@ export function normalizeRequestedJobIds(rawIds, { max = MAX_REQUESTED_DETAIL_JO
 
 export function checkRequestedDetailJob(jobId, { liveJobs, blocklist = [], appliedIds = [] }) {
   const jobsMap = liveJobs && typeof liveJobs === 'object' && !Array.isArray(liveJobs) ? liveJobs : {};
-  const live = Object.hasOwn(jobsMap, jobId) ? jobsMap[jobId] : null;
+  const live = Object.hasOwn(jobsMap, jobId) ? jobsMap[jobId] : createDuplicateIndex(jobsMap).alternateOf(jobId);
   if (!live || typeof live !== 'object') {
     return { ok: false, reason: 'missing', message: `Job "${jobId}" was not found in jobs.json.` };
   }
@@ -771,6 +773,22 @@ export function classifyLinkedInDetailRun({
   const blocked = new Set(blocklist.map(normalizeCompanyName));
   const requestedOrder = buildRequestedOrder(requestedJobIds);
   const appliedSet = new Set(Array.isArray(appliedIds) ? appliedIds : []);
+  const parsedRefTime = runStartedAt ? Date.parse(runStartedAt) : Number.NaN;
+  const refTime = Number.isNaN(parsedRefTime) ? null : parsedRefTime;
+  const describedRemoteByKey = new Map();
+  for (const job of Object.values(liveJobs ?? {})) {
+    if (!job || typeof job !== 'object') continue;
+    if (job.source !== 'linkedin' || !job.descriptionFile || job.workType !== 'remote') continue;
+    const applied = job.status === 'applied' || appliedSet.has(job.id);
+    if (!applied && refTime !== null) {
+      const first = typeof job.firstSeenAt === 'string' ? Date.parse(job.firstSeenAt) : Number.NaN;
+      if (Number.isNaN(first) || refTime - first > REPOST_WINDOW_DAYS * DAY_MS) continue;
+    }
+    const ctKey = companyTitleKey({ company: job.company ?? job.normalizedCompany, title: job.title });
+    if (ctKey && !describedRemoteByKey.has(ctKey)) {
+      describedRemoteByKey.set(ctKey, job);
+    }
+  }
   const seenIds = new Set(distinct.map((item) => item.id));
   const allItems = [...distinct];
   for (const jobId of requestedOrder.keys()) {
@@ -846,6 +864,29 @@ export function classifyLinkedInDetailRun({
       });
     } else if (live.descriptionForgottenAt || !acceptsBoardDescription(live, 'detail-page')) {
       exclude('forgotten', 'Saved description was forgotten with job forget.');
+    } else if (!isRequested && (live.workType === 'remote' || live.workType === null)) {
+      const ctKey = companyTitleKey({ company: live.company ?? item.company ?? live.normalizedCompany, title: live.title ?? item.title });
+      const other = ctKey ? describedRemoteByKey.get(ctKey) : null;
+      if (other && other.id !== item.id) {
+        exclude('repost', `Same remote posting as already-read ${other.id} (same company and title).`);
+      } else {
+        const profileIds = Array.isArray(item.profileIds) ? item.profileIds : [];
+        const match = matchProfileDetail({ ...live, profileIds }, profiles);
+        if (match.ok) {
+          counts.eligible += 1;
+          if (match.tier === 'variant') counts.variant += 1;
+          else counts.exact += 1;
+          eligibleItems.push({
+            base,
+            candidate: candidateFromLive({ ...live, profileIds }),
+            tier: match.tier,
+            acceptedProfiles: match.profiles,
+            requestedRank: null,
+          });
+        } else {
+          exclude(match.reason, match.detail);
+        }
+      }
     } else {
       const profileIds = Array.isArray(item.profileIds) ? item.profileIds : [];
       const match = matchProfileDetail({ ...live, profileIds }, profiles);
@@ -876,9 +917,40 @@ export function classifyLinkedInDetailRun({
   }
 
   const orderedItems = orderDetailItems(eligibleItems, { priorities, usedCounts, getJob: (entry) => entry.candidate });
+  const selectedRemoteByKey = new Map();
+  const filteredOrderedItems = [];
+  for (const entry of orderedItems) {
+    if (entry.candidate.workType === 'remote') {
+      const ctKey = companyTitleKey({
+        company: entry.candidate.normalizedCompany ?? liveJobs[entry.base.jobId]?.company,
+        title: entry.candidate.title ?? entry.base.title,
+      });
+      if (ctKey) {
+        if (!Number.isInteger(entry.requestedRank) && selectedRemoteByKey.has(ctKey)) {
+          const first = selectedRemoteByKey.get(ctKey);
+          counts.eligible -= 1;
+          if (entry.tier === 'variant') counts.variant -= 1;
+          else counts.exact -= 1;
+          counts.excluded += 1;
+          counts.excludedByReason.repost += 1;
+          entriesById.set(entry.base.jobId, {
+            ...entry.base,
+            outcome: 'excluded',
+            reason: 'repost',
+            detail: `Same remote posting as ${first.id} already selected in this run (same company and title).`,
+          });
+          continue;
+        }
+        if (!selectedRemoteByKey.has(ctKey)) {
+          selectedRemoteByKey.set(ctKey, entry.candidate);
+        }
+      }
+    }
+    filteredOrderedItems.push(entry);
+  }
   const canSelect = searchStatus === 'ok' && Number.isInteger(perRun) && perRun > 0 && Number.isInteger(limit) && limit > 0;
-  const selectedItems = canSelect ? orderedItems.slice(0, limit) : [];
-  const deferredItems = canSelect ? orderedItems.slice(limit) : orderedItems;
+  const selectedItems = canSelect ? filteredOrderedItems.slice(0, limit) : [];
+  const deferredItems = canSelect ? filteredOrderedItems.slice(limit) : filteredOrderedItems;
   counts.selected = selectedItems.length;
   counts.deferred = deferredItems.length;
 

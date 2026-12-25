@@ -13,7 +13,9 @@ import {
   TAG_DISPLAY_FORMS,
   canonicalTagKey,
   extractCvTags,
+  extractExperienceYears,
   extractJobTags,
+  extractSkillTagKeys,
   isRoleTag,
   normalizeTag,
   tagKind,
@@ -975,4 +977,61 @@ test('example skill lists (e.g., for example, such as, like) group as non-mandat
   assert.equal(allStandalone.requirements.some((r) => r.kind === 'skill-group'), false);
   assert.equal(allStandalone.requirements.some((r) => r.kind === 'skill' && r.tags[0] === 'python'), true);
   assert.equal(allStandalone.requirements.some((r) => r.kind === 'skill' && r.tags[0] === 'go'), true);
+});
+
+test('extractExperienceYears, skill-depth, grouped skill-experience, optional comma stripping, and extractSkillTagKeys', () => {
+  assert.equal(extractExperienceYears('5+ years deep in Swift or Kotlin'), 5);
+  assert.equal(extractExperienceYears('2+ years Python'), 2);
+  assert.equal(extractExperienceYears('3+ years shipping Flutter apps'), 3);
+  assert.equal(extractExperienceYears('5 years ago we started'), null);
+
+  const fuseBody = [
+    "You'll work in Swift and Kotlin across iOS and Android",
+    '5+ years building mobile applications, deep in Swift or Kotlin with the range to work across both',
+  ].join('\n');
+  for (const desc of [fuseBody, `Who we're looking for:\n${fuseBody}`]) {
+    const parsed = extractJobTags({ title: 'Senior Mobile Engineer', description: desc });
+    const skillExp = parsed.requirements.filter((r) => r.kind === 'skill-experience');
+    assert.equal(skillExp.length, 1);
+    assert.deepEqual(skillExp[0].tags, ['swift', 'kotlin']);
+    assert.equal(skillExp[0].minYears, 5);
+    assert.equal(skillExp[0].mandatory, true);
+    assert.equal(parsed.requirements.some((r) => r.kind === 'skill-depth'), false);
+  }
+
+  const depthOnly = extractJobTags({
+    title: 'Senior Mobile Engineer',
+    description: 'Requirements\n- Deep in Swift or Kotlin',
+  });
+  const depthReqs = depthOnly.requirements.filter((r) => r.kind === 'skill-depth');
+  assert.equal(depthReqs.length, 1);
+  assert.deepEqual(depthReqs[0].tags, ['swift', 'kotlin']);
+  assert.equal(depthReqs[0].minYears, null);
+  assert.equal(depthReqs[0].mandatory, true);
+
+  const flutterPlusKotlin = extractJobTags({
+    title: 'Senior Flutter Engineer',
+    description: 'Requirements\n- 5+ years of Flutter, Kotlin is a plus\nNice to have:\n- Kotlin',
+  });
+  const flutterExp = flutterPlusKotlin.requirements.filter((r) => r.kind === 'skill-experience');
+  assert.equal(flutterExp.length, 1);
+  assert.deepEqual(flutterExp[0].tags, ['flutter']);
+  assert.equal(flutterExp[0].minYears, 5);
+
+  const generalOnly = extractJobTags({
+    title: 'Full Stack Engineer',
+    description: 'Requirements\n- 5+ years of software development\n- TypeScript, React, Node.js',
+  });
+  assert.equal(generalOnly.requirements.some((r) => r.kind === 'skill-experience'), false);
+  const expReq = generalOnly.requirements.find((r) => r.kind === 'experience');
+  assert.ok(expReq);
+  assert.equal(expReq.minYears, 5);
+
+  const companyHistory = extractJobTags({
+    title: 'Software Engineer',
+    description: 'Founded in 2015, our company has 10+ years building Python tools for clients.',
+  });
+  assert.equal(companyHistory.requirements.some((r) => r.kind === 'skill-experience'), false);
+
+  assert.deepEqual(extractSkillTagKeys('Senior Flutter & Dart Engineer (TypeScript/React)'), ['flutter', 'dart', 'typescript', 'react']);
 });

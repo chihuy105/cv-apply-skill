@@ -12,6 +12,7 @@ import {
   DETAIL_READ_SCRIPT,
   DETAIL_SETTLE_MS,
   MAX_REQUESTED_DETAIL_JOBS,
+  checkRequestedDetailJob,
   classifyLinkedInDetailRun,
   clearRequestedDetailJobs,
   detailCandidates,
@@ -1334,4 +1335,145 @@ test('Chrome discover detail plan and ingest honor persisted requests, inline --
   assert.equal(finalJobs['linkedin:4200000803'].detailRequestedAt, '2026-12-02T00:00:00.001Z');
   assert.equal(finalJobs['linkedin:4200000803'].detailDeferredCount, 1);
   assert.equal(finalJobs['linkedin:4200000804'].detailDeferredCount, 1);
+});
+
+test('multi-city remote LinkedIn postings skip opening the second page when first is selected or already read, while non-remote different descriptions stay separate', async (t) => {
+  // 1. Both remote siblings arrive in the same discover run -> only ONE page opened
+  const sameRunHome = setupDetailHome(t, {
+    dailyCap: 10,
+    perRun: 10,
+    customProfiles: [
+      {
+        id: 'mobile',
+        name: 'Mobile',
+        description: 'Mobile roles',
+        cvId: 'cv-1',
+        cvTitle: 'Mobile CV',
+        search: { keywords: ['Senior Mobile Engineer'], locations: ['Remote'], workTypes: ['remote', 'hybrid', 'onsite'] },
+      },
+    ],
+  });
+  const sameRunBrowser = makeDiscoverBrowser({
+    defaultCards: [
+      { id: '4458513457', title: 'Senior Mobile Engineer', company: 'Fuse Energy', location: 'London, England, United Kingdom', workType: 'remote', postedAt: '2026-12-02' },
+      { id: '4458502899', title: 'Senior Mobile Engineer', company: 'Fuse Energy', location: 'Warsaw, Mazowieckie, Poland', workType: 'remote', postedAt: '2026-12-02' },
+    ],
+  });
+  const sameRunRes = await discover({
+    home: sameRunHome,
+    agentBrowserVersion: '0.38.1',
+    browserFactory: () => sameRunBrowser,
+    sleep: async () => {},
+    random: () => 0,
+    clock: () => new Date('2026-12-03T08:00:00.000Z'),
+    timeZone: 'UTC',
+  });
+  assert.equal(sameRunRes.exitCode, 0);
+  assert.equal(sameRunRes.summary.descriptions.jobPages.opened, 1);
+  assert.equal(sameRunBrowser.openedJobUrls.length, 1);
+  const excludedEntry = sameRunRes.summary.descriptions.jobPages.jobs.find((j) => j.outcome === 'excluded');
+  assert.ok(excludedEntry);
+  assert.equal(excludedEntry.reason, 'repost');
+
+  // 2. When 4458513457 is already read, 4458502899 in a subsequent run is NOT opened
+  const subseqHome = setupDetailHome(t, {
+    dailyCap: 10,
+    perRun: 10,
+    customProfiles: [
+      {
+        id: 'mobile',
+        name: 'Mobile',
+        description: 'Mobile roles',
+        cvId: 'cv-1',
+        cvTitle: 'Mobile CV',
+        search: { keywords: ['Senior Mobile Engineer'], locations: ['Remote'], workTypes: ['remote', 'hybrid', 'onsite'] },
+      },
+    ],
+  });
+  updateDocument(subseqHome, 'jobs', (doc) => {
+    const first = makeSavedLinkedInJob('4458513457', {
+      title: 'Senior Mobile Engineer',
+      company: 'Fuse Energy',
+      normalizedCompany: 'fuse energy',
+      location: 'London, England, United Kingdom',
+      workType: 'remote',
+      firstSeenAt: '2026-12-01T00:00:00.000Z',
+      alternates: [{ id: 'linkedin:4458599999', url: jobUrl('4458599999'), firstSeenAt: '2026-12-01T00:00:00.000Z', lastSeenAt: '2026-12-01T00:00:00.000Z' }],
+    });
+    writeJobDescription(subseqHome, first, '5+ years building mobile applications, deep in Swift or Kotlin.', { source: 'detail-page', now: '2026-12-01T00:00:00.000Z' });
+    doc.jobs['linkedin:4458513457'] = first;
+  });
+  // checkRequestedDetailJob also resolves alternates on already-described jobs
+  const altCheck = checkRequestedDetailJob('linkedin:4458599999', { liveJobs: readDocument(subseqHome, 'jobs').jobs });
+  assert.equal(altCheck.ok, false);
+  assert.equal(altCheck.reason, 'already-described');
+
+  const subseqBrowser = makeDiscoverBrowser({
+    defaultCards: [
+      { id: '4458502899', title: 'Senior Mobile Engineer', company: 'Fuse Energy', location: 'Warsaw, Mazowieckie, Poland', workType: 'remote', postedAt: '2026-12-02' },
+    ],
+  });
+  const subseqRes = await discover({
+    home: subseqHome,
+    agentBrowserVersion: '0.38.1',
+    browserFactory: () => subseqBrowser,
+    sleep: async () => {},
+    random: () => 0,
+    clock: () => new Date('2026-12-03T08:00:00.000Z'),
+    timeZone: 'UTC',
+  });
+  assert.equal(subseqRes.exitCode, 0);
+  assert.equal(subseqRes.summary.descriptions.jobPages.opened, 0);
+  assert.deepEqual(subseqBrowser.openedJobUrls, []);
+  const subseqEntry = subseqRes.summary.descriptions.jobPages.jobs.find((j) => j.jobId === 'linkedin:4458502899');
+  assert.equal(subseqEntry.outcome, 'excluded');
+  assert.equal(subseqEntry.reason, 'repost');
+
+  // 3. Non-remote jobs with the same company + title and DIFFERENT descriptions both open and stay separate,
+  //    while identical descriptions fold into alternates
+  const nonRemoteHome = setupDetailHome(t, {
+    dailyCap: 10,
+    perRun: 10,
+    customProfiles: [
+      {
+        id: 'mobile',
+        name: 'Mobile',
+        description: 'Mobile roles',
+        cvId: 'cv-1',
+        cvTitle: 'Mobile CV',
+        search: { keywords: ['Senior Mobile Engineer'], locations: ['London'], workTypes: ['remote', 'hybrid', 'onsite'] },
+      },
+    ],
+  });
+  const diffPageA = fixture.replaceAll(JOB_ID, '4458600001').replace('Build features in Flutter and Dart.', 'Build iOS Swift apps in London.');
+  const diffPageB = fixture.replaceAll(JOB_ID, '4458600002').replace('Build features in Flutter and Dart.', 'Build Android Kotlin apps in Warsaw.');
+  const samePageC = fixture.replaceAll(JOB_ID, '4458600003').replace('Build features in Flutter and Dart.', 'Build iOS Swift apps in London.');
+  const nonRemoteBrowser = makeDiscoverBrowser({
+    defaultCards: [
+      { id: '4458600001', title: 'Senior Mobile Engineer', company: 'Fuse Energy', location: 'London, UK', workType: 'hybrid', postedAt: '2026-12-02' },
+      { id: '4458600002', title: 'Senior Mobile Engineer', company: 'Fuse Energy', location: 'Warsaw, Poland', workType: 'hybrid', postedAt: '2026-12-02' },
+      { id: '4458600003', title: 'Senior Mobile Engineer', company: 'Fuse Energy', location: 'Paris, France', workType: 'hybrid', postedAt: '2026-12-02' },
+    ],
+    jobPages: {
+      '4458600001': { html: diffPageA },
+      '4458600002': { html: diffPageB },
+      '4458600003': { html: samePageC },
+    },
+  });
+  const nonRemoteRes = await discover({
+    home: nonRemoteHome,
+    agentBrowserVersion: '0.38.1',
+    browserFactory: () => nonRemoteBrowser,
+    sleep: async () => {},
+    random: () => 0,
+    clock: () => new Date('2026-12-03T08:00:00.000Z'),
+    timeZone: 'UTC',
+  });
+  assert.equal(nonRemoteRes.exitCode, 0);
+  assert.equal(nonRemoteRes.summary.descriptions.jobPages.opened, 3);
+  const nonRemoteJobs = readDocument(nonRemoteHome, 'jobs').jobs;
+  assert.ok(nonRemoteJobs['linkedin:4458600001']);
+  assert.ok(nonRemoteJobs['linkedin:4458600002']);
+  assert.equal(Object.hasOwn(nonRemoteJobs, 'linkedin:4458600003'), false);
+  assert.ok(nonRemoteJobs['linkedin:4458600001'].alternates.some((a) => a.id === 'linkedin:4458600003'));
 });

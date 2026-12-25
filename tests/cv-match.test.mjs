@@ -28,6 +28,7 @@ import {
   unattendedMatchIssue,
 } from '../scripts/lib/cv-match.mjs';
 import { forgetDescription, pruneDescriptions, showJob, writeJobDescription } from '../scripts/lib/descriptions.mjs';
+import { approveJobGaps } from '../scripts/lib/gap-approval.mjs';
 import { prepareHandoff } from '../scripts/lib/handoff.mjs';
 import { extractFitPayload, planInboxPush } from '../scripts/lib/inbox.mjs';
 import { canonicalTagKey, extractJobTags, readJobTags } from '../scripts/lib/job-tags.mjs';
@@ -2166,7 +2167,7 @@ test('targetCategory, evaluatedCandidates conflict isolation, tailored-copy over
     upsertProfile(doc, {
       id: 'mobile',
       name: 'Mobile',
-      description: 'Mobile',
+      description: 'Flutter mobile roles',
       cvId: 'cv-mobile',
       cvTitle: 'Untitled CV',
       // Local profile is tagless, while external candidate tags pass
@@ -2704,7 +2705,7 @@ test('either/or skill groups score as one requirement unit across matchCvTags, d
 });
 
 test('may also have headings, optional lines, scope reset, and stale v5->v6 upgrade preserve manual requirements', (t) => {
-  assert.equal(CV_MATCH_RULES_VERSION, 9);
+  assert.equal(CV_MATCH_RULES_VERSION, 10);
 
   const headingVariants = [
     'Strong candidates may also have:',
@@ -3308,7 +3309,7 @@ test('example skill lists score as one non-mandatory group, recompute v8->v9, an
     { now: NOW },
   );
   assert.equal(recomputedV9.recomputed, true);
-  assert.equal(recomputedV9.decision.rulesVersion, 9);
+  assert.equal(recomputedV9.decision.rulesVersion, CV_MATCH_RULES_VERSION);
   assert.equal(recomputedV9.decision.action, 'use');
   assert.equal(recomputedV9.decision.overlapPercent, 71.43);
 
@@ -3448,4 +3449,252 @@ test('example skill lists score as one non-mandatory group, recompute v8->v9, an
   assert.equal(onlyPython.jobTagCount, 2);
   assert.equal(onlyPython.overlapPercent, 50);
   assert.deepEqual(onlyPython.missingSkills, ['go']);
+});
+
+test('v10 skill-depth and skill-years: Fuse Energy hold, standard years, main stack, Flutter+plus, AI Python, Full-stack, and v9->v10 recompute', (t) => {
+  const home = makeHome(t);
+  updateDocument(home, 'config', (config) => {
+    enableApply(config, 'greenhouse', true, NOW);
+    enableUnattended(config, true, NOW);
+    enableAutopilot(config, true, NOW);
+    config.browser.signedInAt = NOW;
+    config.autoSubmit = { dailyCap: 5, riskAcceptedAt: NOW };
+    setInboxUploadConsent(config, 'granted', { acceptUpload: true, now: NOW });
+    setApplicant(config, {
+      firstName: 'Ada',
+      lastName: 'Lovelace',
+      email: 'ada@example.com',
+      phone: '+15550100',
+      location: 'Remote, United States',
+      cvId: 'cv-flutter',
+    }, { confirmed: true, now: NOW });
+  });
+  bindApplicationsAccount(home, { account: { email: 'ada@example.com' } }, { now: NOW });
+
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'flutter',
+      name: 'Flutter Mobile',
+      description: 'Senior Flutter and Dart mobile developer',
+      cvId: 'cv-flutter',
+      cvTitle: 'Senior Flutter Developer',
+      tags: ['Flutter', 'Dart', 'Mobile', 'iOS', 'Android', 'Kotlin', 'Java'],
+      yearsOfExperience: 8,
+      search: { keywords: ['Flutter', 'Mobile'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+    useAutoPdf(doc, 'flutter');
+    upsertProfile(doc, {
+      id: 'ai',
+      name: 'AI Engineer',
+      description: 'AI and LLM systems engineer',
+      cvId: 'cv-ai',
+      cvTitle: 'AI Engineer CV',
+      tags: ['LLM', 'RAG', 'LangChain', 'Python'],
+      yearsOfExperience: 8,
+      search: { keywords: ['AI', 'LLM'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+    useAutoPdf(doc, 'ai');
+    upsertProfile(doc, {
+      id: 'fullstack',
+      name: 'Full Stack Engineer',
+      description: 'Full stack TypeScript, React, and Node.js engineer',
+      cvId: 'cv-fullstack',
+      cvTitle: 'Full Stack Developer',
+      tags: ['TypeScript', 'React', 'Node.js', 'SQL'],
+      yearsOfExperience: 8,
+      search: { keywords: ['Full Stack', 'TypeScript'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+    useAutoPdf(doc, 'fullstack');
+  });
+  writeGeneratedPdfFixture(home, 'cv-flutter', { cvUpdatedAt: '2026-12-08T09:00:00.000Z', marker: 'Flutter' });
+  writeGeneratedPdfFixture(home, 'cv-ai', { cvUpdatedAt: '2026-12-08T09:00:00.000Z', marker: 'AI' });
+  writeGeneratedPdfFixture(home, 'cv-fullstack', { cvUpdatedAt: '2026-12-08T09:00:00.000Z', marker: 'FullStack' });
+
+  updateDocument(home, 'questions', (doc) => {
+    doc.standard = [
+      { id: 'years', topic: 'years', value: 8, answer: '8' },
+      { id: 'skill-years-flutter', topic: 'skill-years', skill: 'Flutter', skillKey: 'flutter', value: 6, answer: '6' },
+    ];
+  });
+
+  // a. Fuse Energy: held on Flutter CV with <100% honest overlap and blocked unattended
+  const fuseDesc = [
+    "You'll work in Swift and Kotlin across iOS and Android",
+    'Requirements:',
+    '- iOS and Android',
+    '- 5+ years building mobile applications, deep in Swift or Kotlin with the range to work across both',
+  ].join('\n');
+  setupJob(home, 'greenhouse:9101', {
+    title: 'Senior Mobile Engineer',
+    profileId: 'flutter',
+    description: fuseDesc,
+  });
+  const fuseDecided = decideCvForJob(home, {}, { jobId: 'greenhouse:9101', now: NOW });
+  assert.equal(fuseDecided.action, 'hold');
+  assert.equal(fuseDecided.holdKind, 'missing-must-have');
+  assert.equal(fuseDecided.bestCandidate.overlapPercent < 100, true);
+  assert.equal(fuseDecided.bestCandidate.overlapPercent >= 60, true);
+  assert.match(fuseDecided.holdReason, /5\+ years of swift or kotlin/i);
+  assert.equal(fuseDecided.needsReview, true);
+
+  const shortlistFuse = shortlistAutopilot(home, { now: NOW, timeZone: 'UTC', limit: 5 });
+  assert.equal(shortlistFuse.selected.some((s) => s.jobId === 'greenhouse:9101'), false);
+  assert.equal(unattendedMatchIssue(readDocument(home, 'jobs').jobs['greenhouse:9101'].cvDecision) !== null, true);
+
+  // Watched approveJobGaps accepts when overlapPercent >= 60%, and refuses when < 60%
+  const approvedFuse = approveJobGaps(home, 'greenhouse:9101', {
+    profileId: 'flutter',
+    acceptedSkills: ['swift or kotlin'],
+    confirmed: true,
+    now: NOW,
+    timeZone: 'UTC',
+  });
+  assert.equal(approvedFuse.approved, true);
+
+  setupJob(home, 'greenhouse:9102', {
+    title: 'Senior Mobile Engineer',
+    profileId: 'flutter',
+    description: `${fuseDesc}\nRequirements:\n- Rust\n- Kubernetes\n- Terraform`,
+  });
+  const lowFuse = decideCvForJob(home, {}, { jobId: 'greenhouse:9102', now: NOW });
+  assert.equal(lowFuse.action, 'hold');
+  assert.equal(lowFuse.bestCandidate.overlapPercent < 60, true);
+  assert.throws(
+    () => approveJobGaps(home, 'greenhouse:9102', {
+      profileId: 'flutter',
+      acceptedSkills: ['swift or kotlin', 'rust', 'kubernetes', 'terraform'],
+      confirmed: true,
+      now: NOW,
+      timeZone: 'UTC',
+    }),
+    (err) => err instanceof UserError,
+  );
+
+  // Native Kotlin/Swift CV with main stack or stated years is NOT held
+  const nativeMainStack = matchCvTags({
+    cvTags: ['Kotlin', 'Swift', 'iOS', 'Android', 'Mobile'],
+    jobTags: fuseDecided.jobTags,
+    alternativeGroups: fuseDecided.alternativeGroups,
+    requirements: fuseDecided.requirements,
+    yearsOfExperience: 8,
+    mainStack: ['Kotlin', 'Swift'],
+  });
+  assert.equal(nativeMainStack.matches, true);
+  assert.deepEqual(nativeMainStack.missingMustHaves, []);
+  const nativeStated = matchCvTags({
+    cvTags: ['Kotlin', 'Swift', 'iOS', 'Android', 'Mobile'],
+    jobTags: fuseDecided.jobTags,
+    alternativeGroups: fuseDecided.alternativeGroups,
+    requirements: fuseDecided.requirements,
+    yearsOfExperience: 8,
+    skillYears: { kotlin: 6 },
+  });
+  assert.equal(nativeStated.matches, true);
+  assert.equal(nativeStated.needsReview, false);
+
+  // b. Flutter job listing Kotlin as a plus -> NOT held
+  setupJob(home, 'greenhouse:9103', {
+    title: 'Senior Flutter Engineer',
+    profileId: 'flutter',
+    description: 'Requirements\n- 5+ years of Flutter, Kotlin is a plus\n- Dart\nNice to have:\n- Kotlin',
+  });
+  const flutterPlus = decideCvForJob(home, {}, { jobId: 'greenhouse:9103', now: NOW });
+  assert.equal(flutterPlus.action, 'use');
+  assert.equal(flutterPlus.cvId, 'cv-flutter');
+
+  // c. Flutter job with "5+ years of Flutter": met by standard answer 6, allowed on main stack, held when skillYears=3 < 5
+  const flutterReqOnly = extractJobTags({ title: 'Flutter Engineer', description: 'Requirements\n- 5+ years of Flutter\n- Dart' });
+  const flutterByStd = matchCvTags({
+    cvTags: ['Flutter', 'Dart'],
+    jobTags: flutterReqOnly.tags,
+    requirements: flutterReqOnly.requirements,
+    yearsOfExperience: 8,
+    skillYears: { flutter: 6 },
+    mainStack: ['Flutter'],
+  });
+  assert.equal(flutterByStd.matches, true);
+  assert.equal(flutterByStd.needsReview, false);
+  const flutterByMain = matchCvTags({
+    cvTags: ['Flutter', 'Dart'],
+    jobTags: flutterReqOnly.tags,
+    requirements: flutterReqOnly.requirements,
+    yearsOfExperience: 8,
+    mainStack: ['Flutter'],
+  });
+  assert.equal(flutterByMain.matches, true);
+  assert.equal(flutterByMain.needsReview, true);
+  const flutterTooLow = matchCvTags({
+    cvTags: ['Flutter', 'Dart'],
+    jobTags: flutterReqOnly.tags,
+    requirements: flutterReqOnly.requirements,
+    yearsOfExperience: 8,
+    skillYears: { flutter: 3 },
+    mainStack: ['Flutter'],
+  });
+  assert.equal(flutterTooLow.matches, false);
+  assert.deepEqual(flutterTooLow.missingMustHaves, ['flutter']);
+
+  // d. AI job with "2+ years of Python": held on AI CV without Python years, then recomputed to 'use' after saving Python=3
+  setupJob(home, 'greenhouse:9104', {
+    title: 'AI Engineer',
+    profileId: 'ai',
+    description: 'Requirements\n- LLM\n- RAG\n- 2+ years Python',
+  });
+  const aiHeld = decideCvForJob(home, {}, { jobId: 'greenhouse:9104', now: NOW });
+  assert.equal(aiHeld.action, 'hold');
+  assert.equal(aiHeld.holdKind, 'missing-must-have');
+  assert.equal(aiHeld.bestCandidate.overlapPercent < 100, true);
+  assert.match(aiHeld.holdReason, /2\+ years of python/i);
+  assert.equal(unattendedMatchIssue(readDocument(home, 'jobs').jobs['greenhouse:9104'].cvDecision) !== null, true);
+
+  updateDocument(home, 'questions', (doc) => {
+    doc.standard.push({ id: 'skill-years-python', topic: 'skill-years', skill: 'Python', skillKey: 'python', value: 3, answer: '3' });
+  });
+  const aiRecomputed = resolveCvDecision(
+    home,
+    readDocument(home, 'profiles'),
+    readDocument(home, 'jobs').jobs['greenhouse:9104'],
+    { now: NOW },
+  );
+  assert.equal(aiRecomputed.recomputed, true);
+  assert.equal(aiRecomputed.decision.action, 'use');
+  assert.equal(aiRecomputed.decision.needsReview, false);
+
+  // e. Full-stack job with general years ("5+ years of software development") -> NOT held
+  setupJob(home, 'greenhouse:9105', {
+    title: 'Full Stack Engineer',
+    profileId: 'fullstack',
+    description: 'Requirements\n- 5+ years of software development\n- TypeScript, React, Node.js',
+  });
+  const fsDecided = decideCvForJob(home, {}, { jobId: 'greenhouse:9105', now: NOW });
+  assert.equal(fsDecided.action, 'use');
+  assert.equal(fsDecided.cvId, 'cv-fullstack');
+
+  // f. v9 -> v10 recompute: saved v9 Fuse Energy 'use' at 100% automatically recomputes to v10 'hold'
+  setupJob(home, 'greenhouse:9106', {
+    title: 'Senior Mobile Engineer',
+    profileId: 'flutter',
+    description: fuseDesc,
+  });
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs['greenhouse:9106'].cvDecision = {
+      ...buildCvDecisionRecord(home, readDocument(home, 'profiles'), doc.jobs['greenhouse:9106'], {
+        action: 'use',
+        cvId: 'cv-flutter',
+        profileId: 'flutter',
+        overlapPercent: 100,
+        jobTags: ['mobile', 'swift', 'kotlin', 'ios', 'android'],
+      }, NOW),
+      rulesVersion: 9,
+    };
+  });
+  const recomputedFuse = resolveCvDecision(
+    home,
+    readDocument(home, 'profiles'),
+    readDocument(home, 'jobs').jobs['greenhouse:9106'],
+    { now: NOW },
+  );
+  assert.equal(recomputedFuse.recomputed, true);
+  assert.equal(recomputedFuse.decision.rulesVersion, CV_MATCH_RULES_VERSION);
+  assert.equal(recomputedFuse.decision.action, 'hold');
 });

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { normalizeCompanyName } from './settings.mjs';
 import { jobIdentityKeys } from './sources.mjs';
 
@@ -22,6 +23,62 @@ export function duplicateKey({ company, title, location }) {
   const normalizedTitle = title ? normalizeText(title) : '';
   if (!normalizedCompany || !normalizedTitle) return null;
   return JSON.stringify([normalizedCompany, normalizedTitle, location ? normalizeText(location) : '']);
+}
+
+export function companyTitleKey({ company, title } = {}) {
+  const normalizedCompany = company ? normalizeCompanyName(company) : '';
+  const normalizedTitle = title ? normalizeText(title) : '';
+  if (!normalizedCompany || !normalizedTitle) return null;
+  return JSON.stringify([normalizedCompany, normalizedTitle]);
+}
+
+export function descriptionTextHash(text) {
+  if (typeof text !== 'string') return null;
+  const normalized = normalizeText(text);
+  if (!normalized) return null;
+  return createHash('sha256').update(normalized).digest('hex');
+}
+
+export function findDescriptionDuplicate(jobs, candidate, textOrHash, { now = null, appliedIds = [], readDescription = null } = {}) {
+  if (!candidate) return null;
+  const ctKey = companyTitleKey(candidate);
+  const rawHash = typeof textOrHash === 'string' && /^[0-9a-f]{64}$/.test(textOrHash)
+    ? textOrHash
+    : descriptionTextHash(textOrHash);
+  if (!ctKey || !rawHash) return null;
+  const isApplied = appliedTo(appliedIds);
+  const nowTime = now ? timeOf(now) : null;
+  let best = null;
+  let bestRank = -1;
+  let bestTime = Number.POSITIVE_INFINITY;
+  for (const other of Object.values(jobs ?? {})) {
+    if (!other || !other.id || other.id === candidate.id) continue;
+    if (companyTitleKey(other) !== ctKey) continue;
+    const applied = isApplied(other);
+    if (!applied && nowTime !== null) {
+      const otherFirst = timeOf(other.firstSeenAt);
+      if (otherFirst === null || nowTime - otherFirst > REPOST_WINDOW_DAYS * DAY_MS) continue;
+    }
+    let otherHash = typeof other.descriptionTextSha256 === 'string' && /^[0-9a-f]{64}$/.test(other.descriptionTextSha256)
+      ? other.descriptionTextSha256
+      : null;
+    if (!otherHash && readDescription && other.descriptionFile) {
+      otherHash = descriptionTextHash(readDescription(other));
+    }
+    if (otherHash !== rawHash) continue;
+    const rank = applied ? 3 : (other.status === 'potential' ? 2 : 1);
+    const otherTime = timeOf(other.descriptionFetchedAt) ?? timeOf(other.firstSeenAt) ?? Number.POSITIVE_INFINITY;
+    if (
+      rank > bestRank
+      || (rank === bestRank && otherTime < bestTime)
+      || (rank === bestRank && otherTime === bestTime && String(other.id).localeCompare(String(best.id)) < 0)
+    ) {
+      best = other;
+      bestRank = rank;
+      bestTime = otherTime;
+    }
+  }
+  return best;
 }
 
 function timeOf(value) {

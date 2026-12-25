@@ -1,9 +1,9 @@
 import { UserError, readDocument, updateDocument } from './store.mjs';
 import { WORK_TYPES, findBoard, normalizeCompanyName } from './settings.mjs';
-import { createDuplicateIndex, duplicateKey, normalizeText } from './dedupe.mjs';
+import { createDuplicateIndex, duplicateKey, findDescriptionDuplicate, normalizeText } from './dedupe.mjs';
 import { appliedJobIds, jobKey, mergeJobs } from './jobs.mjs';
 import { BOARD_SOURCES, detectManualSite, hashId, identifyJobUrl, jobSiteOf } from './sources.mjs';
-import { MAX_DESCRIPTION, acceptsBoardDescription, cleanDescription, pruneDescriptions, writeJobDescription } from './descriptions.mjs';
+import { MAX_DESCRIPTION, acceptsBoardDescription, cleanDescription, mergeDuplicateJobInto, pruneDescriptions, readDescriptionText, writeJobDescription } from './descriptions.mjs';
 import { readLinkDescription } from './link-description.mjs';
 
 export { MAX_DESCRIPTION };
@@ -74,6 +74,34 @@ export function addManualJob(home, input, { now = new Date().toISOString(), fetc
       if (detected) {
         job.site = detected.site;
         job.siteLabel = detected.siteLabel;
+      }
+    }
+    const candidateText = description !== null
+      ? description
+      : (fetched && typeof fetched.text === 'string' ? cleanDescription(fetched.text) : null);
+    if (result.outcome === 'new' && candidateText) {
+      const existingDup = findDescriptionDuplicate(doc.jobs, job, candidateText, {
+        now,
+        appliedIds,
+        readDescription: (other) => readDescriptionText(home, other),
+      });
+      if (existingDup) {
+        const merged = mergeDuplicateJobInto(home, doc, existingDup, job, { now, appliedIds });
+        if (merged) {
+          pruneDescriptions(home, doc, { now, appliedIds });
+          const siteInfo = jobSiteOf(merged.canonical);
+          const output = {
+            id: result.id,
+            outcome: 'duplicate',
+            duplicateOf: merged.canonical.id,
+            site: siteInfo.site,
+            siteLabel: siteInfo.siteLabel,
+            hasDescription: Boolean(merged.canonical.descriptionFile),
+            job: { ...merged.canonical },
+          };
+          if (fetched && typeof fetched.note === 'string') output.descriptionNote = fetched.note;
+          return output;
+        }
       }
     }
     if (description !== null && !job.descriptionFile) {
