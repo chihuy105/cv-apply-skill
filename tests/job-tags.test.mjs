@@ -1180,4 +1180,13 @@ test('clause-scoped years attribution, comma-less modifiers, skill-proficiency, 
     description: 'Requirements\n- Working proficiency in Python\n- Strong proficiency in Python or another backend language\n- Strong Go skills (preferred)',
   });
   assert.equal(workingProfExcluded.requirements.some((r) => r.kind === 'skill-proficiency'), false);
+
+  assert.equal(extractExperienceYears('3-5+ years of QA automation experience'), 3);
+  assert.equal(extractExperienceYears('3-5+ năm kinh nghiệm'), 3);
+
+  const altChoiceProfExcluded = extractJobTags({
+    title: 'Detection Engineer',
+    description: 'Requirements\n- Working knowledge of at least one detection or query language (Sigma, KQL, SPL, YARA-L, EQL, or Panther), or strong SQL or Python skills and the drive to learn one quickly.',
+  });
+  assert.equal(altChoiceProfExcluded.requirements.some((r) => r.kind === 'skill-proficiency'), false);
 });

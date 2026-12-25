@@ -657,15 +657,15 @@ export function extractSkillTagKeys(text) {
 
 export function extractExperienceYears(line) {
   const folded = foldDiacritics(line);
-  const vnMatch = folded.match(/(?:toi\s+thieu|it\s+nhat|tren|tu)?\s*(\d{1,2})\s*(?:\+|-\s*\d{1,2})?\s*nam\s+kinh\s+nghiem\b/);
+  const vnMatch = folded.match(/(?:toi\s+thieu|it\s+nhat|tren|tu)?\s*(\d{1,2})\s*(?:\+|-\s*\d{1,2}\s*\+?)?\s*nam\s+kinh\s+nghiem\b/);
   if (vnMatch) {
     const years = Number(vnMatch[1]);
     if (years > 0 && years <= 50) return years;
   }
   const enPatterns = [
-    /(?:at\s+least|minimum(?:\s+of)?)\s+(\d{1,2})\s*(?:\+|plus)?\s*(?:-\s*\d{1,2}\s*)?years?\b/i,
-    /\b(\d{1,2})\s*(?:\+|plus)?\s*(?:-\s*\d{1,2}\s*)?years?\b(?:\s+(?:of|in|with|experience|building|developing|working|deep|hands[\s-]?on|shipping|writing|coding|programming|engineering|designing|architecting|leading|using)\b|\s*(?:'|’)?s\s+experience\b)/i,
-    /\bexperience\b[^\n]{0,30}\b(\d{1,2})\s*(?:\+|plus)?\s*(?:-\s*\d{1,2}\s*)?years?\b/i,
+    /(?:at\s+least|minimum(?:\s+of)?)\s+(\d{1,2})\s*(?:\+|plus)?\s*(?:-\s*\d{1,2}\s*(?:\+|plus)?\s*)?years?\b/i,
+    /\b(\d{1,2})\s*(?:\+|plus)?\s*(?:-\s*\d{1,2}\s*(?:\+|plus)?\s*)?years?\b(?:\s+(?:of|in|with|experience|building|developing|working|deep|hands[\s-]?on|shipping|writing|coding|programming|engineering|designing|architecting|leading|using)\b|\s*(?:'|’)?s\s+experience\b)/i,
+    /\bexperience\b[^\n]{0,30}\b(\d{1,2})\s*(?:\+|plus)?\s*(?:-\s*\d{1,2}\s*(?:\+|plus)?\s*)?years?\b/i,
   ];
   for (const re of enPatterns) {
     const match = line.match(re);
@@ -674,7 +674,7 @@ export function extractExperienceYears(line) {
       if (years > 0 && years <= 50) return years;
     }
   }
-  const directRe = /\b(\d{1,2})\s*(?:\+|plus)?\s*(?:-\s*\d{1,2}\s*)?years?\b\s+/gi;
+  const directRe = /\b(\d{1,2})\s*(?:\+|plus)?\s*(?:-\s*\d{1,2}\s*(?:\+|plus)?\s*)?years?\b\s+/gi;
   for (const match of String(line ?? '').matchAll(directRe)) {
     const years = Number(match[1]);
     if (years > 0 && years <= 50) {
@@ -1510,6 +1510,7 @@ export function extractJobTags({ title = '', description = null } = {}) {
           }
         }
         for (const clause of clauses) {
+          const foldedClause = foldDiacritics(clause);
           for (const subClause of splitExperienceSubClauses(clause)) {
             const foldedSub = foldDiacritics(subClause);
             if (!subClause || OPTIONAL_CUE_RE.test(foldedSub)) continue;
@@ -1603,7 +1604,7 @@ export function extractJobTags({ title = '', description = null } = {}) {
                   }
                 }
               }
-            } else if ((lineSection === 'requirements' || isMandatoryLine) && !OPTIONAL_CUE_RE.test(foldedRaw) && !OPTIONAL_CUE_RE.test(foldedSub) && PROFICIENCY_MUST_HAVE_RE.test(foldedSub)) {
+            } else if ((lineSection === 'requirements' || isMandatoryLine) && !OPTIONAL_CUE_RE.test(foldedRaw) && !OPTIONAL_CUE_RE.test(foldedSub) && !CHOICE_CUE_RE.test(foldedClause) && !/^\s*(?:or|hoac)\b/i.test(foldedSub) && PROFICIENCY_MUST_HAVE_RE.test(foldedSub)) {
               const profParts = (
                 OPTIONAL_OR_EXAMPLE_RE.test(foldedSub)
                 || /\b(?:and|va)\s+(?:experience|knowledge|familiar(?:ity)?|understanding|co\s+kinh\s+nghiem)\b/i.test(foldedSub)
