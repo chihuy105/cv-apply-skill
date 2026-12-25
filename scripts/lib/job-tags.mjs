@@ -207,6 +207,7 @@ const REQUIREMENT_HEADINGS = [
   /\bwhat (?:you'?ll|you will|you) (?:need|bring|have)\b/,
   /\bwhat (?:you|we) (?:should have|require|value)\b/,
   /\bwhat we(?:'re| are) looking for\b/,
+  /\bwho we(?:'re| are) looking for\b/,
   /\b(?:who you are|about you|ideal candidate)\b/,
   /\byou (?:have|bring|will have|might be|may be)\b|\byou'll (?:have|bring|need)\b/,
   /\b(?:skills|experience) (?:and|&) (?:experience|skills|qualifications)\b/,
@@ -640,7 +641,21 @@ function parseMandatorySkillClauses(rawLine) {
   return { ambiguous: false, groups };
 }
 
-function extractExperienceYears(line) {
+const SKILL_DEPTH_CUE_RE = /\b(?:deep\s+(?:in|experience|expertise|knowledge|proficiency|understanding|background|hands[\s-]?on)|expert(?:ise)?\s+(?:in|with)|expert[\s-]level|mastery\s+(?:of|in)|extensive\s+(?:experience|expertise|background)\s+(?:in|with))\b/i;
+const COMPANY_HISTORY_RE = /\b(?:we\s+have\s+been|our\s+company|founded\s+in|in\s+business|serving\s+customers|for\s+over\s+\d+\s+years|our\s+team\s+has)\b/i;
+
+export function extractSkillTagKeys(text) {
+  const seen = new Set();
+  const keys = [];
+  for (const { entry } of findTags(text, false).sort((a, b) => a.index - b.index)) {
+    if (entry.kind !== 'skill' || seen.has(entry.canonical)) continue;
+    seen.add(entry.canonical);
+    keys.push(entry.canonical);
+  }
+  return keys;
+}
+
+export function extractExperienceYears(line) {
   const folded = foldDiacritics(line);
   const vnMatch = folded.match(/(?:toi\s+thieu|it\s+nhat|tren|tu)?\s*(\d{1,2})\s*(?:\+|-\s*\d{1,2})?\s*nam\s+kinh\s+nghiem\b/);
   if (vnMatch) {
@@ -649,7 +664,7 @@ function extractExperienceYears(line) {
   }
   const enPatterns = [
     /(?:at\s+least|minimum(?:\s+of)?)\s+(\d{1,2})\s*(?:\+|plus)?\s*(?:-\s*\d{1,2}\s*)?years?\b/i,
-    /\b(\d{1,2})\s*(?:\+|plus)?\s*(?:-\s*\d{1,2}\s*)?years?\b(?:\s+(?:of|in|with|experience|building|developing|working)\b|\s*(?:'|’)?s\s+experience\b)/i,
+    /\b(\d{1,2})\s*(?:\+|plus)?\s*(?:-\s*\d{1,2}\s*)?years?\b(?:\s+(?:of|in|with|experience|building|developing|working|deep|hands[\s-]?on|shipping|writing|coding|programming|engineering|designing|architecting|leading|using)\b|\s*(?:'|’)?s\s+experience\b)/i,
     /\bexperience\b[^\n]{0,30}\b(\d{1,2})\s*(?:\+|plus)?\s*(?:-\s*\d{1,2}\s*)?years?\b/i,
   ];
   for (const re of enPatterns) {
@@ -657,6 +672,14 @@ function extractExperienceYears(line) {
     if (match) {
       const years = Number(match[1]);
       if (years > 0 && years <= 50) return years;
+    }
+  }
+  const directRe = /\b(\d{1,2})\s*(?:\+|plus)?\s*(?:-\s*\d{1,2}\s*)?years?\b\s+/gi;
+  for (const match of String(line ?? '').matchAll(directRe)) {
+    const years = Number(match[1]);
+    if (years > 0 && years <= 50) {
+      const after = String(line).slice(match.index + match[0].length);
+      if (findSkillSpans(after).some((sp) => sp.start === 0)) return years;
     }
   }
   return null;
@@ -1028,6 +1051,7 @@ const EMBEDDED_HEADING_SRC = [
   'Job\\s+description',
   'Responsibilities',
   'Requirements',
+  "Who\\s+we(?:['’]re|\\s+are)\\s+looking\\s+for",
   'Qualifications',
   'Must[\\s-]haves?',
   'Required\\s+(?:skills|qualifications)',
@@ -1209,6 +1233,9 @@ export function extractJobTags({ title = '', description = null } = {}) {
   let generalExperience = null;
   const skillExperienceReqs = [];
   const seenSkillExp = new Set();
+  const seenSkillExpGroups = new Set();
+  const skillDepthReqs = [];
+  const seenSkillDepth = new Set();
 
   const stats = new Map();
   let section = 'body';
@@ -1325,44 +1352,107 @@ export function extractJobTags({ title = '', description = null } = {}) {
       }
 
       const lineSkills = foundOnLine.map((item) => item.entry).filter((entry) => entry.kind === 'skill');
-      const hasExampleOnLine = EXAMPLE_CUE_RE.test(foldedTarget) || EXAMPLE_CUE_RE.test(foldedRaw) || findLikeExampleMatch(targetLine) !== null;
       let extractedGeneralExp = false;
-      if (!isOptional && !hasExampleOnLine && (lineSection === 'requirements' || isMandatoryLine)) {
-        const minYears = extractExperienceYears(targetLine);
-        if (minYears !== null) {
-          if (lineSkills.length > 0) {
-            const seenOnLine = new Set();
-            for (const entry of lineSkills) {
-              if (seenOnLine.has(entry.canonical)) continue;
-              seenOnLine.add(entry.canonical);
-              const expKey = `${entry.canonical}:${minYears}`;
-              if (!seenSkillExp.has(expKey) && skillExperienceReqs.length < 5) {
-                seenSkillExp.add(expKey);
-                skillExperienceReqs.push({
-                  id: `skill-experience:${entry.canonical}:${minYears}`,
-                  kind: 'skill-experience',
-                  label: `${minYears}+ years of ${entry.tag}`,
-                  tags: [entry.tag],
+      if (lineSection === 'requirements' || (lineSection === 'body' && !COMPANY_HISTORY_RE.test(foldedTarget))) {
+        const semiClauses = splitTopLevel(nonExampleTarget, /^\s*;\s*/);
+        const clauses = [];
+        for (const sc of semiClauses) {
+          for (const sent of splitSentences(sc)) {
+            if (sent) clauses.push(sent);
+          }
+        }
+        for (const clause of clauses) {
+          const commaParts = splitTopLevel(clause, /^\s*,\s*/).filter((part) => !OPTIONAL_CUE_RE.test(foldDiacritics(part)));
+          const cleanedClause = commaParts.map((p) => p.trim()).filter(Boolean).join(', ');
+          if (!cleanedClause || OPTIONAL_CUE_RE.test(foldDiacritics(cleanedClause))) continue;
+          const minYears = extractExperienceYears(cleanedClause);
+          const hasDepthCue = SKILL_DEPTH_CUE_RE.test(foldDiacritics(cleanedClause));
+          if (minYears === null && !hasDepthCue) continue;
+          const parsed = parseMandatorySkillClauses(cleanedClause);
+          let skillGroups = parsed.ambiguous ? [] : parsed.groups;
+          if (parsed.ambiguous || skillGroups.length === 0) {
+            const uniqueEntries = [];
+            const seenEntry = new Set();
+            for (const { entry } of findTags(cleanedClause, false).sort((a, b) => a.index - b.index)) {
+              if (entry.kind !== 'skill' || seenEntry.has(entry.canonical)) continue;
+              seenEntry.add(entry.canonical);
+              uniqueEntries.push(entry);
+            }
+            if (uniqueEntries.length > 0) {
+              skillGroups = hasDisjunctiveSeparator(cleanedClause) ? [uniqueEntries] : uniqueEntries.map((e) => [e]);
+            }
+          }
+          if (minYears !== null) {
+            if (skillGroups.length > 0) {
+              for (const group of skillGroups) {
+                const uniqueGroup = [];
+                const seenMember = new Set();
+                for (const entry of group) {
+                  if (entry.kind !== 'skill' || seenMember.has(entry.canonical)) continue;
+                  seenMember.add(entry.canonical);
+                  uniqueGroup.push(entry);
+                }
+                if (uniqueGroup.length === 0) continue;
+                const sortedKeys = uniqueGroup.map((e) => e.canonical).sort();
+                const groupKey = sortedKeys.join('|');
+                const expKey = `${groupKey}:${minYears}`;
+                if (!seenSkillExp.has(expKey) && skillExperienceReqs.length < 5) {
+                  seenSkillExp.add(expKey);
+                  seenSkillExpGroups.add(groupKey);
+                  const tags = uniqueGroup.map((e) => e.tag);
+                  skillExperienceReqs.push({
+                    id: `skill-experience:${groupKey}:${minYears}`,
+                    kind: 'skill-experience',
+                    label: `${minYears}+ years of ${tags.join(' or ')}`,
+                    tags,
+                    mandatory: true,
+                    section: lineSection,
+                    minYears,
+                    excerpt: lineExcerpt,
+                  });
+                }
+              }
+            } else if (hasGeneralExperienceContext(cleanedClause) && (lineSection === 'requirements' || isMandatoryLine)) {
+              extractedGeneralExp = true;
+              if (!generalExperience || minYears > generalExperience.minYears) {
+                generalExperience = {
+                  id: `experience:${minYears}`,
+                  kind: 'experience',
+                  label: `${minYears}+ years experience`,
+                  tags: [],
                   mandatory: true,
                   section: lineSection,
                   minYears,
                   excerpt: lineExcerpt,
-                });
+                };
               }
             }
-          } else if (hasGeneralExperienceContext(targetLine)) {
-            extractedGeneralExp = true;
-            if (!generalExperience || minYears > generalExperience.minYears) {
-              generalExperience = {
-                id: `experience:${minYears}`,
-                kind: 'experience',
-                label: `${minYears}+ years experience`,
-                tags: [],
-                mandatory: true,
-                section: lineSection,
-                minYears,
-                excerpt: lineExcerpt,
-              };
+          } else if (hasDepthCue && skillGroups.length > 0) {
+            for (const group of skillGroups) {
+              const uniqueGroup = [];
+              const seenMember = new Set();
+              for (const entry of group) {
+                if (entry.kind !== 'skill' || seenMember.has(entry.canonical)) continue;
+                seenMember.add(entry.canonical);
+                uniqueGroup.push(entry);
+              }
+              if (uniqueGroup.length === 0) continue;
+              const sortedKeys = uniqueGroup.map((e) => e.canonical).sort();
+              const groupKey = sortedKeys.join('|');
+              if (!seenSkillDepth.has(groupKey) && skillDepthReqs.length < 5) {
+                seenSkillDepth.add(groupKey);
+                const tags = uniqueGroup.map((e) => e.tag);
+                skillDepthReqs.push({
+                  id: `skill-depth:${groupKey}`,
+                  kind: 'skill-depth',
+                  label: `deep experience in ${tags.join(' or ')}`,
+                  tags,
+                  mandatory: true,
+                  section: lineSection,
+                  minYears: null,
+                  excerpt: lineExcerpt,
+                });
+              }
             }
           }
         }
@@ -1495,6 +1585,11 @@ export function extractJobTags({ title = '', description = null } = {}) {
   }
   if (generalExperience) requirements.push(generalExperience);
   for (const req of skillExperienceReqs) requirements.push(req);
+  for (const req of skillDepthReqs) {
+    const groupKey = req.tags.map(canonicalTagKey).sort().join('|');
+    if (seenSkillExpGroups.has(groupKey)) continue;
+    requirements.push(req);
+  }
   for (const excerpt of unverifiedRequirements) {
     const sha8 = createHash('sha256').update(excerpt).digest('hex').slice(0, 8);
     requirements.push({

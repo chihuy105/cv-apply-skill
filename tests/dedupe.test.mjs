@@ -1,6 +1,20 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
-import { closeUnseenJobs, createDuplicateIndex, duplicateKey, reopenIfClosedUnseen } from '../scripts/lib/dedupe.mjs';
+import {
+  closeUnseenJobs,
+  companyTitleKey,
+  createDuplicateIndex,
+  descriptionTextHash,
+  duplicateKey,
+  findDescriptionDuplicate,
+  reopenIfClosedUnseen,
+} from '../scripts/lib/dedupe.mjs';
+import { readDescriptionText, saveBoardDescriptions, writeJobDescription } from '../scripts/lib/descriptions.mjs';
+import { addManualJob } from '../scripts/lib/manual.mjs';
+import { initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
 
 function job(id, fields) {
   return {
@@ -128,4 +142,97 @@ test('closeUnseenJobs scopes company board closures to the listed boards', () =>
   const untouched = job('greenhouse:5100000004', { source: 'greenhouse', board: 'examplecorp', lastSeenAt: '2026-10-01T00:00:00.000Z' });
   assert.deepEqual(closeUnseenJobs({ [untouched.id]: untouched }, { now, source: 'greenhouse', profileIds: ['mobile'], boards: [] }), []);
   assert.equal(untouched.status, 'new');
+});
+
+test('companyTitleKey, descriptionTextHash, and findDescriptionDuplicate match normalized postings across locations', () => {
+  const ctA = companyTitleKey({ company: '  Fuse   Energy  ', title: 'Senior Mobile Engineer (Remote)' });
+  const ctB = companyTitleKey({ company: 'fuse energy', title: 'senior mobile engineer remote' });
+  assert.equal(ctA, ctB);
+  assert.equal(companyTitleKey({ company: '', title: 'Role' }), null);
+
+  const hashA = descriptionTextHash('Build Swift & Kotlin apps.\n\n5+ years experience!');
+  const hashB = descriptionTextHash('build swift kotlin apps 5 years experience');
+  assert.equal(hashA, hashB);
+  assert.equal(descriptionTextHash('   '), null);
+
+  const london = job('linkedin:4458513457', {
+    company: 'Fuse Energy',
+    title: 'Senior Mobile Engineer',
+    location: 'London, England, United Kingdom',
+    firstSeenAt: '2026-11-20T00:00:00.000Z',
+    descriptionFile: 'descriptions/linkedin_4458513457.txt',
+    descriptionTextSha256: hashA,
+  });
+  const warsaw = job('linkedin:4458502899', {
+    company: 'Fuse Energy',
+    title: 'Senior Mobile Engineer',
+    location: 'Warsaw, Mazowieckie, Poland',
+    firstSeenAt: '2026-11-25T00:00:00.000Z',
+  });
+  assert.equal(findDescriptionDuplicate({ [london.id]: london, [warsaw.id]: warsaw }, warsaw, hashB, { now: '2026-11-30T00:00:00.000Z' }), london);
+  assert.equal(findDescriptionDuplicate({ [london.id]: london, [warsaw.id]: warsaw }, warsaw, 'Different description text', { now: '2026-11-30T00:00:00.000Z' }), null);
+});
+
+test('saveBoardDescriptions and addManualJob consolidate identical cross-city descriptions into alternates while keeping different descriptions separate', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'cv-apply-dedupe-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const home = join(dir, 'home');
+  initHome(home);
+  const now = '2026-11-30T00:00:00.000Z';
+  const fuseDesc = 'You will work in Swift and Kotlin across iOS and Android. 5+ years building mobile applications.';
+  const differentDesc = 'Build Python backend microservices with FastAPI and PostgreSQL.';
+
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs['linkedin:4458513457'] = job('linkedin:4458513457', {
+      company: 'Fuse Energy',
+      title: 'Senior Mobile Engineer',
+      location: 'London, England, United Kingdom',
+      profileIds: ['mobile'],
+    });
+    doc.jobs['linkedin:4458502899'] = job('linkedin:4458502899', {
+      company: 'Fuse Energy',
+      title: 'Senior Mobile Engineer',
+      location: 'Warsaw, Mazowieckie, Poland',
+      profileIds: ['eu-mobile'],
+    });
+    doc.jobs['linkedin:4458509999'] = job('linkedin:4458509999', {
+      company: 'Fuse Energy',
+      title: 'Senior Mobile Engineer',
+      location: 'Berlin, Germany',
+      profileIds: ['eu-mobile'],
+    });
+    writeJobDescription(home, doc.jobs['linkedin:4458513457'], fuseDesc, { source: 'detail-page', now });
+    const res = saveBoardDescriptions(
+      home,
+      doc,
+      new Map([
+        ['linkedin:4458502899', fuseDesc],
+        ['linkedin:4458509999', differentDesc],
+      ]),
+      { now, source: 'detail-page' },
+    );
+    assert.equal(res.mergedInto.get('linkedin:4458502899'), 'linkedin:4458513457');
+    assert.equal(res.mergedInto.has('linkedin:4458509999'), false);
+    assert.equal(res.saved, 1);
+  });
+
+  const afterBoard = readDocument(home, 'jobs').jobs;
+  assert.equal(Object.hasOwn(afterBoard, 'linkedin:4458502899'), false);
+  assert.ok(afterBoard['linkedin:4458513457'].alternates.some((a) => a.id === 'linkedin:4458502899'));
+  assert.deepEqual(afterBoard['linkedin:4458513457'].profileIds.sort(), ['eu-mobile', 'mobile']);
+  assert.ok(afterBoard['linkedin:4458509999']);
+  assert.equal(readDescriptionText(home, afterBoard['linkedin:4458509999']), differentDesc);
+
+  const manualDup = addManualJob(home, {
+    title: 'Senior Mobile Engineer',
+    company: 'Fuse Energy',
+    location: 'Paris, France',
+    url: 'https://www.linkedin.com/jobs/view/4458507777/',
+    description: fuseDesc,
+  }, { now });
+  assert.equal(manualDup.outcome, 'duplicate');
+  assert.equal(manualDup.duplicateOf, 'linkedin:4458513457');
+  const afterManual = readDocument(home, 'jobs').jobs;
+  assert.equal(Object.hasOwn(afterManual, 'linkedin:4458507777'), false);
+  assert.ok(afterManual['linkedin:4458513457'].alternates.some((a) => a.id === 'linkedin:4458507777'));
 });

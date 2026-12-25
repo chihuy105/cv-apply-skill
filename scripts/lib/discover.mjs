@@ -739,7 +739,16 @@ function isProtectedJob(job, applied) {
 
 function applyDescriptionReads(home, doc, { textsBySource, details, failed, reasons = new Map(), deferredIds = [], clearRequestedIds = [], now, observedAt = now, appliedIds = [] }) {
   const index = createDuplicateIndex(doc.jobs);
-  const canonicalIdOf = (id) => (Object.hasOwn(doc.jobs, id) ? doc.jobs[id] : index.alternateOf(id))?.id ?? id;
+  const mergedInto = new Map();
+  const canonicalIdOf = (id) => {
+    let cur = id;
+    const seen = new Set();
+    while (mergedInto.has(cur) && !seen.has(cur)) {
+      seen.add(cur);
+      cur = mergedInto.get(cur);
+    }
+    return (Object.hasOwn(doc.jobs, cur) ? doc.jobs[cur] : index.alternateOf(cur))?.id ?? cur;
+  };
   const applied = new Set(appliedIds);
   for (const rawId of failed) {
     const id = canonicalIdOf(rawId);
@@ -775,7 +784,10 @@ function applyDescriptionReads(home, doc, { textsBySource, details, failed, reas
         activeTexts.set(id, text);
       }
     }
-    const written = saveBoardDescriptions(home, doc, activeTexts, { now, onlyMissing: true, source: kind });
+    const written = saveBoardDescriptions(home, doc, activeTexts, { now, onlyMissing: true, source: kind, appliedIds });
+    if (written.mergedInto) {
+      for (const [fromId, toId] of written.mergedInto) mergedInto.set(fromId, toId);
+    }
     if (written.errors.length > 0) errors.push(`${written.errors.length} job descriptions could not be saved: ${written.errors.join('; ')}`);
     saved[kind] = written.saved;
   }
@@ -799,7 +811,7 @@ function applyDescriptionReads(home, doc, { textsBySource, details, failed, reas
       );
     }
   }
-  return { saved, errors };
+  return { saved, errors, mergedInto };
 }
 
 export function saveDescriptionReads(home, { textsBySource, details, failed, deferredIds = [], clearRequestedIds = [], now, observedAt = now }) {
@@ -829,7 +841,7 @@ export function detailPageSaver(home, { now, observedAt = null }) {
     });
     const added = written.saved['detail-page'] ?? 0;
     counts.saved += added;
-    if (added > 0) savedIds.add(job.id);
+    if (added > 0 && !written.mergedInto?.has(job.id)) savedIds.add(job.id);
     counts.errors.push(...written.errors);
   };
   return { onPage, counts, savedIds };

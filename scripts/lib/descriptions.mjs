@@ -2,9 +2,9 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { currentCvDecision } from './cv-match.mjs';
-import { createDuplicateIndex, lastSeenTime } from './dedupe.mjs';
+import { createDuplicateIndex, descriptionTextHash, findDescriptionDuplicate, lastSeenTime, reopenIfClosedUnseen } from './dedupe.mjs';
 import { toText } from './jobs.mjs';
-import { collectAppliedKeys, jobIdentityKeys } from './sources.mjs';
+import { collectAppliedKeys, jobIdentityKeys, routeRegionOfUrl } from './sources.mjs';
 import { UserError, readDocument, readOptionalDocument, updateDocument } from './store.mjs';
 import { descriptionConfirmsCountry } from './board-presets.mjs';
 
@@ -16,7 +16,7 @@ export const DESCRIPTION_SOURCES = ['board-api', 'detail-page', 'pasted'];
 export const OPEN_MARKER = '<<<JOB_DESCRIPTION';
 export const CLOSE_MARKER = 'JOB_DESCRIPTION>>>';
 export const CLIP_NOTE = '[cv-apply: the rest of this description was cut at 50,000 characters]';
-const STORED_FIELDS = ['descriptionFile', 'descriptionSource', 'descriptionFetchedAt', 'descriptionSha256', 'descriptionTruncated'];
+const STORED_FIELDS = ['descriptionFile', 'descriptionSource', 'descriptionFetchedAt', 'descriptionSha256', 'descriptionTextSha256', 'descriptionTruncated'];
 const SAFE_FILE = /^descriptions\/[A-Za-z0-9_-]+\.txt$/;
 const LINE_BREAK = '\uE000';
 const BLOCK_BOUNDARY = /<\/?(?:p|div|h[1-6]|tr|ul|ol|table|section|article|blockquote|pre)\b[^>]*>|<br\s*\/?>|<\/li\s*>/gi;
@@ -119,6 +119,7 @@ export function writeJobDescription(home, job, text, { source, now }) {
   job.descriptionSource = source;
   job.descriptionFetchedAt = now;
   job.descriptionSha256 = sha256(cleaned);
+  job.descriptionTextSha256 = descriptionTextHash(cleaned);
   job.descriptionTruncated = truncated;
   reconcileCountryRuleWithDescription(job, cleaned);
   delete job.descriptionFailedAt;
@@ -157,8 +158,79 @@ export function acceptsBoardDescription(job, source = 'board-api') {
   return !job.descriptionFile || job.descriptionSource === source;
 }
 
-export function saveBoardDescriptions(home, doc, texts, { now, onlyMissing = false, source = 'board-api' }) {
-  const result = { saved: 0, errors: [] };
+export function mergeDuplicateJobInto(home, doc, canonical, duplicate, { now, appliedIds = [] } = {}) {
+  if (!canonical || !duplicate || canonical.id === duplicate.id) return null;
+  const appliedSet = new Set(appliedIds);
+  const isProtected = (job) => job.status === 'applied' || appliedSet.has(job.id) || job.status === 'potential';
+  if (isProtected(canonical) && isProtected(duplicate)) return null;
+  if (isProtected(duplicate) && !isProtected(canonical)) {
+    [canonical, duplicate] = [duplicate, canonical];
+  }
+  if (!Array.isArray(canonical.alternates)) canonical.alternates = [];
+  const addAlt = (entry) => {
+    if (!entry || !entry.id || entry.id === canonical.id) return;
+    const known = canonical.alternates.find((a) => a.id === entry.id);
+    if (known) {
+      const entrySeen = timeOf(entry.lastSeenAt);
+      const knownSeen = timeOf(known.lastSeenAt);
+      if (entrySeen !== null && (knownSeen === null || entrySeen > knownSeen)) {
+        known.lastSeenAt = entry.lastSeenAt;
+      }
+      return;
+    }
+    canonical.alternates.push({ ...entry });
+  };
+  const dupEntry = {
+    id: duplicate.id,
+    url: duplicate.url ?? null,
+    firstSeenAt: duplicate.firstSeenAt ?? now,
+    lastSeenAt: duplicate.lastSeenAt ?? now,
+  };
+  if (typeof duplicate.board === 'string' && duplicate.board) dupEntry.board = duplicate.board;
+  const region = routeRegionOfUrl(duplicate.source, duplicate.url);
+  if (region !== null) dupEntry.region = region;
+  if (canonical.source !== duplicate.source) {
+    if (typeof duplicate.easyApply === 'boolean') dupEntry.easyApply = duplicate.easyApply;
+    if (duplicate.origin === 'manual') dupEntry.origin = 'manual';
+  }
+  addAlt(dupEntry);
+  for (const alt of Array.isArray(duplicate.alternates) ? duplicate.alternates : []) {
+    addAlt(alt);
+  }
+  if (Array.isArray(duplicate.profileIds)) {
+    if (!Array.isArray(canonical.profileIds)) canonical.profileIds = [];
+    for (const pid of duplicate.profileIds) {
+      if (typeof pid === 'string' && pid && !canonical.profileIds.includes(pid)) {
+        canonical.profileIds.push(pid);
+      }
+    }
+  }
+  const dupSeen = timeOf(duplicate.lastSeenAt);
+  const canSeen = timeOf(canonical.lastSeenAt);
+  if (dupSeen !== null && (canSeen === null || dupSeen > canSeen)) {
+    canonical.lastSeenAt = duplicate.lastSeenAt;
+  }
+  if (!appliedSet.has(canonical.id) && canonical.status !== 'applied') {
+    reopenIfClosedUnseen(canonical);
+  }
+  if (home && !canonical.descriptionFile && duplicate.descriptionFile) {
+    const text = readDescriptionText(home, duplicate);
+    if (text) {
+      writeJobDescription(home, canonical, text, {
+        source: duplicate.descriptionSource ?? 'board-api',
+        now: duplicate.descriptionFetchedAt ?? now,
+      });
+    }
+  }
+  if (home && duplicate.descriptionFile) {
+    removeDescriptionFile(home, duplicate);
+  }
+  delete doc.jobs[duplicate.id];
+  return { canonical, removedId: duplicate.id };
+}
+
+export function saveBoardDescriptions(home, doc, texts, { now, onlyMissing = false, source = 'board-api', appliedIds = [] }) {
+  const result = { saved: 0, errors: [], mergedInto: new Map() };
   for (const [id, text] of texts) {
     const job = Object.hasOwn(doc.jobs, id) ? doc.jobs[id] : null;
     if (!acceptsBoardDescription(job, source) || (onlyMissing && job.descriptionFile)) continue;
@@ -166,6 +238,18 @@ export function saveBoardDescriptions(home, doc, texts, { now, onlyMissing = fal
     if (!cleaned) continue;
     reconcileCountryRuleWithDescription(job, cleaned);
     if (job.descriptionFile && job.descriptionSha256 === sha256(cleaned)) continue;
+    const dup = findDescriptionDuplicate(doc.jobs, job, cleaned, {
+      now,
+      appliedIds,
+      readDescription: (other) => readDescriptionText(home, other),
+    });
+    if (dup) {
+      const merged = mergeDuplicateJobInto(home, doc, dup, job, { now, appliedIds });
+      if (merged) {
+        result.mergedInto.set(id, merged.canonical.id);
+        continue;
+      }
+    }
     try {
       if (writeJobDescription(home, job, cleaned, { source, now })) result.saved += 1;
     } catch (err) {
