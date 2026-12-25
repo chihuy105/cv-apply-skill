@@ -1175,3 +1175,327 @@ test('7. F40 ITviec street/ward/district/city addresses resolve to one city whil
     'pass',
   );
 });
+
+test('8. Hourly work arrangements, full-time freelance, near misses, Vietnamese wording, and contradicting-evidence holds', (t) => {
+  const freelancePayRules = parsePriorities([
+    '# Job priorities v2',
+    '## rules',
+    '### remote-freelance-pay',
+    '- match-work: remote',
+    '- match-employment: freelance',
+    '- min-pay: >= 35M VND/month',
+    '- range-end: top',
+    '- no-pay: hold',
+    '### hybrid-full-time',
+    '- match-work: hybrid',
+    '- require-employment: full-time',
+    '- min-pay: > 50M VND/month',
+    '- range-end: top',
+    '- no-pay: hold',
+  ].join('\n'));
+  const freelanceNoPayPickRules = parsePriorities([
+    '# Job priorities v2',
+    '## rules',
+    '### remote-freelance-pay',
+    '- match-work: remote',
+    '- match-employment: freelance',
+    '- min-pay: >= 35M VND/month',
+    '- range-end: top',
+    '- no-pay: pick',
+  ].join('\n'));
+
+  // 1. Crewlia exact wording (multiline, single-line collapsed, inline metadata, and structured employmentType)
+  const crewliaCases = [
+    ['multiline', { job: { title: 'Senior Fullstack Engineer' }, description: 'Type: Full Time\nAn hourly work arrangement with weekly hours agreed in advance' }],
+    ['single-line', { job: { title: 'Senior Fullstack Engineer' }, description: 'Type: Full Time An hourly work arrangement with weekly hours agreed in advance' }],
+    ['inline', { job: { title: 'Senior Fullstack Engineer' }, description: 'Location: Remote Type: Full Time An hourly work arrangement with weekly hours agreed in advance' }],
+    ['structured', { job: { title: 'Senior Fullstack Engineer', employmentType: 'Full Time' }, description: 'An hourly work arrangement with weekly hours agreed in advance.' }],
+  ];
+  for (const [label, input] of crewliaCases) {
+    const emp = extractJobEmploymentType(input);
+    assert.deepEqual(emp, { status: 'known', types: ['freelance', 'fixed-term-contract'], primary: 'freelance' }, label);
+
+    const noPayHold = evaluatePayAndContractRules({
+      job: { ...input.job, workType: 'remote' },
+      description: input.description,
+      priorities: freelancePayRules,
+      parseSalary: parseSalaryText,
+    });
+    assert.equal(noPayHold.status, 'unknown', `${label} no-pay hold`);
+    assert.match(noPayHold.reason, /remote-freelance-pay/);
+
+    const noPayPick = evaluatePayAndContractRules({
+      job: { ...input.job, workType: 'remote' },
+      description: input.description,
+      priorities: freelanceNoPayPickRules,
+      parseSalary: parseSalaryText,
+    });
+    assert.equal(noPayPick.status, 'pass', `${label} no-pay pick`);
+
+    const lowPay = evaluatePayAndContractRules({
+      job: { ...input.job, workType: 'remote', salary: '20-30M VND/month' },
+      description: input.description,
+      priorities: freelancePayRules,
+      parseSalary: parseSalaryText,
+    });
+    assert.equal(lowPay.status, 'fail', `${label} low pay`);
+
+    const passPay = evaluatePayAndContractRules({
+      job: { ...input.job, workType: 'remote', salary: '20-35M VND/month' },
+      description: input.description,
+      priorities: freelancePayRules,
+      parseSalary: parseSalaryText,
+    });
+    assert.equal(passPay.status, 'pass', `${label} pass pay`);
+
+    const hybridFail = evaluatePayAndContractRules({
+      job: { ...input.job, workType: 'hybrid', location: 'Ho Chi Minh City, Vietnam', salary: '60M VND/month' },
+      description: input.description,
+      priorities: freelancePayRules,
+      parseSalary: parseSalaryText,
+    });
+    assert.equal(hybridFail.status, 'fail', `${label} hybrid-full-time fail`);
+    assert.match(hybridFail.reason, /hybrid-full-time/);
+  }
+
+  // 2. Additional hourly / per-hour arrangement phrasings (English & Vietnamese)
+  for (const desc of [
+    'This is a per-hour work arrangement.',
+    'You will work on an hourly basis.',
+    'Engagement is an hourly contract.',
+    'Work arrangement: Hourly',
+    'Contractors are billed hourly.',
+    'Làm việc theo giờ.',
+    'Hợp đồng theo giờ.',
+    'Loại hình công việc: Toàn thời gian\nLàm việc theo giờ',
+  ]) {
+    const emp = extractJobEmploymentType({ job: { title: 'Backend Engineer' }, description: desc });
+    assert.deepEqual(emp, { status: 'known', types: ['freelance', 'fixed-term-contract'], primary: 'freelance' }, desc);
+  }
+
+  // 3. Near misses that must NOT be read as freelance
+  const permHourlyRate = extractJobEmploymentType({
+    job: { title: 'Backend Engineer' },
+    description: 'Permanent full-time role. Hourly rate: $50/hr with health insurance and 401(k).',
+  });
+  assert.deepEqual(permHourlyRate, { status: 'known', types: ['full-time'], primary: 'full-time' });
+  const permSkipped = evaluatePayAndContractRules({
+    job: { workType: 'remote', title: 'Backend Engineer' },
+    description: 'Permanent full-time role. Hourly rate: $50/hr with health insurance and 401(k).',
+    priorities: freelancePayRules,
+    parseSalary: parseSalaryText,
+  });
+  assert.equal(permSkipped.status, 'pass');
+  assert.equal(permSkipped.ruleResults.find((r) => r.ruleId === 'remote-freelance-pay').status, 'skipped');
+
+  assert.deepEqual(
+    extractJobEmploymentType({
+      job: { title: 'Backend Engineer' },
+      description: 'Full-time role. Benefits include health insurance and PTO. Hourly rate: $45/hr.',
+    }),
+    { status: 'known', types: ['full-time'], primary: 'full-time' },
+  );
+  assert.deepEqual(
+    extractJobEmploymentType({
+      job: { title: 'Backend Engineer' },
+      description: 'Salary: $90,000/year ($45/hour) with full benefits.',
+    }),
+    { status: 'unknown', types: [], primary: null },
+  );
+  assert.deepEqual(
+    extractJobEmploymentType({
+      job: { title: 'Backend Engineer' },
+      description: 'Type: Full Time. Benefits include flexible 40 weekly hours, medical insurance, and paid leave.',
+    }),
+    { status: 'known', types: ['full-time'], primary: 'full-time' },
+  );
+  assert.deepEqual(
+    extractJobEmploymentType({
+      job: { title: 'Backend Engineer' },
+      description: 'Permanent full-time position, salaried, not an hourly arrangement.',
+    }),
+    { status: 'known', types: ['full-time'], primary: 'full-time' },
+  );
+  assert.deepEqual(
+    extractJobEmploymentType({
+      job: { title: 'Backend Engineer' },
+      description: 'Return type: contract. Build APIs.',
+    }),
+    { status: 'unknown', types: [], primary: null },
+  );
+
+  // 4. "full-time freelance" variants
+  for (const desc of [
+    'Full-time freelance',
+    'Full-time freelance role.',
+    'Employment type: Full-time freelance',
+    'Type: Full Time\nFreelance developer',
+  ]) {
+    const emp = extractJobEmploymentType({ job: { title: 'Developer' }, description: desc });
+    assert.deepEqual(emp, { status: 'known', types: ['freelance'], primary: 'freelance' }, desc);
+    const evalRes = evaluatePayAndContractRules({
+      job: { workType: 'remote', title: 'Developer', salary: '40M VND/month' },
+      description: desc,
+      priorities: freelancePayRules,
+      parseSalary: parseSalaryText,
+    });
+    assert.equal(evalRes.status, 'pass', desc);
+    assert.equal(evalRes.ruleResults.find((r) => r.ruleId === 'remote-freelance-pay').status, 'pass', desc);
+  }
+
+  // 5. Vietnamese wording already supported + mixed hourly pay near miss
+  for (const [desc, expected] of [
+    ['Loại hình công việc: Toàn thời gian', { status: 'known', types: ['full-time'], primary: 'full-time' }],
+    ['Nhân viên chính thức.', { status: 'known', types: ['full-time'], primary: 'full-time' }],
+    ['Hợp đồng không xác định thời hạn.', { status: 'known', types: ['full-time'], primary: 'full-time' }],
+    ['Cộng tác viên.', { status: 'known', types: ['freelance'], primary: 'freelance' }],
+    ['Làm việc freelance.', { status: 'known', types: ['freelance'], primary: 'freelance' }],
+    ['Hợp đồng có thời hạn.', { status: 'known', types: ['fixed-term-contract'], primary: 'fixed-term-contract' }],
+    ['Bán thời gian.', { status: 'known', types: ['part-time'], primary: 'part-time' }],
+    ['Toàn thời gian.\nLàm việc freelance.', { status: 'known', types: ['freelance'], primary: 'freelance' }],
+    ['Nhân viên chính thức. Lương theo giờ: 300,000 VND/giờ.', { status: 'known', types: ['full-time'], primary: 'full-time' }],
+  ]) {
+    assert.deepEqual(extractJobEmploymentType({ job: { title: 'Developer' }, description: desc }), expected, desc);
+  }
+
+  // 6. Contradicting evidence that cannot be settled
+  const bothMatchRules = parsePriorities([
+    '# Job priorities v2',
+    '## rules',
+    '### remote-either',
+    '- match-work: remote',
+    '- match-employment: full-time, freelance',
+    '- min-pay: >= 35M VND/month',
+    '- no-pay: pick',
+  ].join('\n'));
+  const noEmpMatcherRules = parsePriorities([
+    '# Job priorities v2',
+    '## rules',
+    '### pay-floor',
+    '- min-pay: >= 35M VND/month',
+  ].join('\n'));
+  const requireBothRules = parsePriorities([
+    '# Job priorities v2',
+    '## rules',
+    '### remote-require-either',
+    '- match-work: remote',
+    '- require-employment: full-time, freelance',
+    '- min-pay: >= 35M VND/month',
+    '- no-pay: pick',
+  ].join('\n'));
+
+  const contradictions = [
+    {
+      desc: 'Permanent full-time position.\nAn hourly work arrangement with weekly hours agreed in advance.',
+      a: /Permanent full-time position/,
+      b: /An hourly work arrangement with weekly hours agreed in advance/,
+    },
+    {
+      desc: 'Nhân viên chính thức.\nLàm việc theo giờ.',
+      a: /Nhân viên chính thức/,
+      b: /Làm việc theo giờ/,
+    },
+    {
+      desc: 'Permanent employee.\nFreelance role.',
+      a: /Permanent employee/,
+      b: /Freelance role/,
+    },
+    {
+      desc: 'Open to Full-time or Freelance candidates.',
+      a: /Open to Full-time or Freelance candidates/,
+      b: /Open to Full-time or Freelance candidates/,
+    },
+  ];
+
+  for (const item of contradictions) {
+    const emp = extractJobEmploymentType({ job: { title: 'Developer' }, description: item.desc });
+    assert.equal(emp.status, 'ambiguous', item.desc);
+    assert.ok(Array.isArray(emp.statements) && emp.statements.length >= 1, item.desc);
+    assert.equal(typeof emp.uncertainty, 'string', item.desc);
+    assert.equal(emp.uncertainty.includes('\n'), false, item.desc);
+    assert.match(emp.uncertainty, item.a, item.desc);
+    assert.match(emp.uncertainty, item.b, item.desc);
+
+    for (const [ruleName, rules, salary] of [
+      ['no-pay hold', freelancePayRules, undefined],
+      ['no-pay pick', freelanceNoPayPickRules, undefined],
+      ['passing pay', freelancePayRules, '40M VND/month'],
+      ['match-employment allMatch', bothMatchRules, '40M VND/month'],
+      ['require-employment allMatch', requireBothRules, '40M VND/month'],
+      ['no employment matcher', noEmpMatcherRules, '40M VND/month'],
+    ]) {
+      const res = evaluatePayAndContractRules({
+        job: { workType: 'remote', title: 'Developer', ...(salary ? { salary } : {}) },
+        description: item.desc,
+        priorities: rules,
+        parseSalary: parseSalaryText,
+      });
+      assert.equal(res.status, 'unknown', `${ruleName} -> ${item.desc}`);
+      assert.equal(res.reason.includes('\n'), false, `${ruleName} single-line`);
+      assert.match(res.reason, item.a, `${ruleName} names A`);
+      assert.match(res.reason, item.b, `${ruleName} names B`);
+    }
+  }
+
+  // 7. Job with no employment evidence at all keeps today's behaviour
+  const noEvidenceInput = {
+    job: { workType: 'remote', title: 'Senior Fullstack Engineer' },
+    description: 'Build TypeScript, Node, React, and PostgreSQL web applications.',
+  };
+  assert.deepEqual(extractJobEmploymentType(noEvidenceInput), { status: 'unknown', types: [], primary: null });
+  const noEvidenceEval = evaluatePayAndContractRules({
+    ...noEvidenceInput,
+    priorities: freelancePayRules,
+    parseSalary: parseSalaryText,
+  });
+  assert.equal(noEvidenceEval.status, 'pass');
+  assert.equal(noEvidenceEval.ruleResults.find((r) => r.ruleId === 'remote-freelance-pay').status, 'skipped');
+
+  // End-to-end autopilot integration: Crewlia no-pay and contradicting evidence are both held in needsReview / heldForReview
+  const home = setupWorld(t, {
+    prioritiesText: [
+      '# Job priorities v2',
+      '## rules',
+      '### remote-freelance-pay',
+      '- match-work: remote',
+      '- match-employment: freelance',
+      '- min-pay: >= 35M VND/month',
+      '- range-end: top',
+      '- no-pay: hold',
+    ].join('\n'),
+    dailyCap: 10,
+  });
+  const baseStack = 'Build TypeScript, Node, React, and PostgreSQL web applications.';
+  seedJob(home, {
+    id: 'greenhouse:8101',
+    workType: 'remote',
+    location: 'Ho Chi Minh City, Vietnam',
+    title: 'Senior Fullstack Engineer',
+  }, {
+    description: `${baseStack}\nType: Full Time\nAn hourly work arrangement with weekly hours agreed in advance`,
+  });
+  seedJob(home, {
+    id: 'greenhouse:8102',
+    workType: 'remote',
+    location: 'Ho Chi Minh City, Vietnam',
+    title: 'Senior Fullstack Engineer',
+    salary: '40M VND/month',
+  }, {
+    description: `${baseStack}\nPermanent full-time position.\nAn hourly work arrangement with weekly hours agreed in advance.`,
+  });
+
+  const preview = previewAutopilot(home, { now: NOW, timeZone: TZ });
+  const shortlist = shortlistAutopilot(home, { now: NOW, timeZone: TZ });
+  assert.deepEqual(preview.wouldAttempt, []);
+  assert.deepEqual(shortlist.selected, []);
+  assert.deepEqual(preview.heldForReview.map((j) => j.jobId).sort(), ['greenhouse:8101', 'greenhouse:8102']);
+  assert.deepEqual(shortlist.needsReview.map((j) => j.jobId).sort(), ['greenhouse:8101', 'greenhouse:8102']);
+
+  const heldCrewlia = preview.heldForReview.find((j) => j.jobId === 'greenhouse:8101');
+  assert.ok(heldCrewlia.reasons.some((r) => r.includes('remote-freelance-pay') && !r.includes('\n')));
+  const heldContraPreview = preview.heldForReview.find((j) => j.jobId === 'greenhouse:8102');
+  const heldContraShortlist = shortlist.needsReview.find((j) => j.jobId === 'greenhouse:8102');
+  for (const list of [heldContraPreview.reasons, heldContraShortlist.reviewReasons]) {
+    assert.ok(list.some((r) => r.includes('Permanent full-time position') && r.includes('An hourly work arrangement with weekly hours agreed in advance') && !r.includes('\n')));
+  }
+});
