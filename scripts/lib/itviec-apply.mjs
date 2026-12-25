@@ -20,6 +20,7 @@ import { tmpdir } from 'node:os';
 import { basename, isAbsolute, join, resolve, sep } from 'node:path';
 import { isatty } from 'node:tty';
 import { fileURLToPath } from 'node:url';
+import { markJobClosed } from './applications.mjs';
 import {
   MAX_PDF_BYTES,
   abortApply,
@@ -59,6 +60,8 @@ import {
   validateSnapshot,
 } from './form-page.mjs';
 import {
+  ITVIEC_CLOSED_TITLE_RE,
+  ITVIEC_EXPIRED_TITLE_RE,
   ITVIEC_ORIGIN,
   STARTUP_FAILURE_MESSAGES,
   UNKNOWN_TAB_FORMAT_MESSAGE,
@@ -100,6 +103,7 @@ import { looksLikeCheck } from './vn-boards.mjs';
 export const ITVIEC_APPLY_TIMEOUT_MS = 10 * 60 * 1000;
 export const ITVIEC_APPLY_STARTUP_TIMEOUT_MS = 30 * 1000;
 export const ITVIEC_APPLY_CLOSE_GRACE_MS = 3 * 1000;
+export const DEFAULT_CHECK_WAIT_INTERVAL_MS = 5000;
 export const MAX_ITVIEC_APPLY_BYTES = 1024 * 1024;
 const MAX_HOOK_STDIN_BYTES = 256 * 1024;
 const MAX_CONFIRM_READS = 6;
@@ -347,6 +351,7 @@ export function buildClaudeApplyInvocation({ jobId, canonicalUrl, settingsPath }
     `10. Call javascript_tool with text "${ITVIEC_APPLY_MARKERS.VERIFY_FORM}". Wait for the user to inspect the review and type send or stop.`,
     `11. Only after the user literally types send, call javascript_tool with text "${ITVIEC_APPLY_MARKERS.RECHECK_BEFORE_SUBMIT}", then "${ITVIEC_APPLY_MARKERS.SUBMIT_FORM}", then "${ITVIEC_APPLY_MARKERS.READ_CONFIRMATION}" to check confirmation.`,
     '12. Always call mcp__claude-in-chrome__tabs_close_mcp with your tabId before finishing.',
+    'If a javascript_tool check says ITviec is showing a human check before submitting, tell the user once in plain words to pass it in the open Chrome tab, do NOT close the tab or touch the check, and re-call javascript_tool with the exact marker the hook names until it clears.',
     'Never sign in, never solve checks, never navigate elsewhere, never write custom JavaScript, and never read or fill diversity, background-check, or legal-consent fields.',
   ].join('\n');
 
@@ -679,14 +684,41 @@ function buildSharedBrowserGuardHelpers({
   const ALLOW_CONFIRMATION_URL = ${allowConfirmation ? 'true' : 'false'};
   const clip = (v, m) => String(v == null ? '' : v).replace(/\\x1b\\[[0-9;?]*[ -/]*[@-~]|\\x1b[^\\x1b\\n]?/g, ' ').replace(/[\\u0000-\\u001f\\u007f-\\u009f]/g, ' ').replace(/\\s+/g, ' ').trim().slice(0, m);
   const normTokens = (v) => clip(String(v == null ? '' : v).normalize('NFKC'), 2000).replace(/[_.-]+/g, ' ');
-  const shown = (el) => {
-    if (!el || !el.isConnected) return false;
-    for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
-      const s = getComputedStyle(n);
-      if (s.display === 'none' || s.visibility === 'hidden') return false;
+  const CAPTCHA_RESPONSE_NAMES = new Set(['cf-turnstile-response', 'g-recaptcha-response', 'h-captcha-response']);
+  const isElementVisible = (el) => {
+    if (!el || !el.isConnected || el.hidden === true) return false;
+    if (el.tagName && String(el.tagName).toUpperCase() === 'INPUT' && String(el.type || (typeof el.getAttribute === 'function' ? el.getAttribute('type') : '') || '').toLowerCase() === 'hidden') {
+      return false;
     }
+    for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
+      if (n.hidden === true) return false;
+      const s = typeof getComputedStyle === 'function' ? getComputedStyle(n) : null;
+      if (s) {
+        if (s.display === 'none' || s.visibility === 'hidden') return false;
+        if (s.opacity !== undefined && s.opacity !== '' && Number(s.opacity) === 0) return false;
+      }
+    }
+    if (typeof el.getBoundingClientRect !== 'function') return false;
     const b = el.getBoundingClientRect();
-    return b.width > 2 && b.height > 2;
+    return Boolean(b && b.width > 2 && b.height > 2);
+  };
+  const shown = (el) => isElementVisible(el);
+  const queryAllSafe = (sel) => {
+    const seen = new Set();
+    const out = [];
+    if (typeof document.querySelectorAll === 'function') {
+      for (const n of Array.from(document.querySelectorAll(sel) || [])) {
+        if (n && !seen.has(n)) {
+          seen.add(n);
+          out.push(n);
+        }
+      }
+    }
+    if (out.length === 0 && typeof document.querySelector === 'function') {
+      const single = document.querySelector(sel);
+      if (single && !seen.has(single)) out.push(single);
+    }
+    return out;
   };
   const topCheck = () => window === window.top;
   const INJECTION_RES = [
@@ -737,21 +769,110 @@ function buildSharedBrowserGuardHelpers({
     }
     return { ok: true, validUrl: normLoc };
   };
+  const preConfirmTextRe = new RegExp(${JSON.stringify(ITVIEC_CONFIRMED_TEXT.source)}, ${JSON.stringify(ITVIEC_CONFIRMED_TEXT.flags)});
+  const preConfirmDisallowRe = new RegExp(${JSON.stringify(ITVIEC_DISALLOWED_CONFIRM_TEXT.source)}, ${JSON.stringify(ITVIEC_DISALLOWED_CONFIRM_TEXT.flags)});
+  const expiredTitleRe = new RegExp(${JSON.stringify(ITVIEC_EXPIRED_TITLE_RE.source)}, ${JSON.stringify(ITVIEC_EXPIRED_TITLE_RE.flags)});
+  const closedTitleRe = new RegExp(${JSON.stringify(ITVIEC_CLOSED_TITLE_RE.source)}, ${JSON.stringify(ITVIEC_CLOSED_TITLE_RE.flags)});
+  const CHECK_TEXT_RE = /(?:just a moment|verify you are human|checking (?:if the site connection is secure|your browser)|captcha|security check|attention required|access denied|403 forbidden|429 too many requests|sorry, you have been blocked|one more step)/i;
+  const hasPreExistingConfirmation = () => {
+    const nodes = queryAllSafe('[data-testid*="confirm"], [data-testid*="success"], .apply-success, .application-success, .alert-success');
+    return nodes.some((n) => {
+      if (!shown(n) || (typeof n.closest === 'function' && n.closest('.job-description, .job-details'))) return false;
+      const txt = clip(n.innerText || n.textContent || '', 500);
+      return Boolean(txt) && !preConfirmDisallowRe.test(txt) && preConfirmTextRe.test(txt);
+    });
+  };
+  const wallFields = (w) => ({
+    wall: w.kind,
+    wallSign: w.sign,
+    wallVisible: w.visible,
+    ...(w.detail ? { wallDetail: w.detail } : {}),
+  });
   const detectWall = () => {
     const t = clip(document.title || '', 300);
     const bodyText = clip(document.body ? (document.body.innerText || document.body.textContent || '') : '', 20000);
-    if (hasInjection(t) || hasInjection(bodyText)) return 'prompt-injection';
-    if (/\\/(?:users\\/|customer\\/|account\\/)?(?:sign[_-]?in|log[_-]?in|auth|sso|dang-nhap)(?:\\/|$)/i.test(String(location.pathname || ''))) return 'sign-in';
-    if (/^\\s*(?:sign in|log in|đăng nhập)(?![\\p{L}\\p{N}])/iu.test(t)) return 'sign-in';
-    if (typeof document.querySelector === 'function' && document.querySelector('#cf-wrapper, .cf-error-details, #challenge-form, #challenge-running, [name="cf-turnstile-response"]')) return 'check';
-    if (/just a moment|verify you are human|captcha|security check|attention required|access denied|403 forbidden|429 too many requests/i.test(t)) return 'check';
-    const hasLoginPwd = Array.from(document.querySelectorAll('input[type="password"]')).some((el) => shown(el));
-    if (hasLoginPwd && !(typeof document.querySelector === 'function' && document.querySelector('input[type="file"]'))) return 'sign-in';
-    const h1El = typeof document.querySelector === 'function' ? document.querySelector('h1') : null;
+    if (hasInjection(t) || hasInjection(bodyText)) return { kind: 'prompt-injection', sign: 'prompt-injection text', visible: true };
+    if (/\\/(?:users\\/|customer\\/|account\\/)?(?:sign[_-]?in|log[_-]?in|auth|sso|dang-nhap)(?:\\/|$)/i.test(String(location.pathname || ''))) {
+      return { kind: 'sign-in', sign: 'sign-in path', visible: true };
+    }
+    if (/^\\s*(?:sign in|log in|đăng nhập)(?![\\p{L}\\p{N}])/iu.test(t)) {
+      return { kind: 'sign-in', sign: 'sign-in title', visible: true };
+    }
+    const h1Nodes = queryAllSafe('h1');
+    const h1El = h1Nodes.find((n) => isElementVisible(n)) || h1Nodes[0] || null;
     const h1 = clip(h1El ? (h1El.innerText || h1El.textContent || '') : '', 300);
-    if (/^(?:sign in|log in|đăng nhập)(?![\\p{L}\\p{N}])/iu.test(h1)) return 'sign-in';
-    if (/(?<![\\p{L}\\p{N}])(?:you(?:'|’)?ve already applied|you have already applied|already submitted an application|bạn đã ứng tuyển)(?![\\p{L}\\p{N}])/iu.test(h1)) return 'applied';
-    if (/(?<![\\p{L}\\p{N}])(?:no longer accepting applications|job is closed|position has been filled|hết hạn nộp|ngừng nhận hồ sơ)(?![\\p{L}\\p{N}])/iu.test(h1)) return 'closed';
+    const h1Shown = Boolean(h1El && isElementVisible(h1El));
+    const hasAppForm = queryAllSafe('form').some((f) => (
+      isElementVisible(f)
+      && f.id !== 'challenge-form'
+      && !(typeof f.closest === 'function' && f.closest('header, nav, footer'))
+      && Boolean(typeof f.querySelector === 'function' && f.querySelector('input[type="file"]'))
+    ));
+    const hasJobHeading = Boolean(h1Shown && h1 && !/^(?:sign in|log in|đăng nhập)(?![\\p{L}\\p{N}])/iu.test(h1) && !CHECK_TEXT_RE.test(h1));
+    const hasConfirmBanner = ALLOW_CONFIRMATION_URL && hasPreExistingConfirmation();
+    const hasNormalPageContent = hasJobHeading || hasAppForm || hasConfirmBanner;
+
+    const titleCheck = CHECK_TEXT_RE.exec(t);
+    if (titleCheck) return { kind: 'check', sign: 'title "' + titleCheck[0] + '"', visible: true };
+    const h1Check = h1Shown ? CHECK_TEXT_RE.exec(h1) : null;
+    if (h1Check && !hasAppForm) return { kind: 'check', sign: 'heading "' + h1Check[0] + '"', visible: true };
+
+    for (const sel of ['#cf-wrapper', '.cf-error-details', '#challenge-form', '#challenge-running', '#challenge-stage']) {
+      const nodes = queryAllSafe(sel);
+      if (nodes.length === 0) continue;
+      if (nodes.some((n) => isElementVisible(n))) return { kind: 'check', sign: sel, visible: true };
+      if (!hasNormalPageContent) return { kind: 'check', sign: sel, visible: false };
+    }
+
+    for (const frame of queryAllSafe('iframe')) {
+      if (!isElementVisible(frame)) continue;
+      const b = typeof frame.getBoundingClientRect === 'function' ? frame.getBoundingClientRect() : null;
+      if (!b || b.width * b.height < 10000) continue;
+      const src = String((typeof frame.getAttribute === 'function' ? frame.getAttribute('src') : '') || frame.src || '').trim();
+      if (!src) continue;
+      let parsedFrame;
+      try { parsedFrame = new URL(src, location.href); } catch { continue; }
+      const host = String(parsedFrame.hostname || '').toLowerCase();
+      const path = String(parsedFrame.pathname || '').toLowerCase();
+      if (host === 'challenges.cloudflare.com') {
+        return { kind: 'check', sign: 'iframe (challenges.cloudflare.com)', visible: true };
+      }
+      if (host === 'hcaptcha.com' || host.endsWith('.hcaptcha.com')) {
+        return { kind: 'check', sign: 'iframe (hcaptcha.com)', visible: true };
+      }
+      if ((host === 'google.com' || host.endsWith('.google.com') || host === 'recaptcha.net' || host.endsWith('.recaptcha.net')) && path.includes('/recaptcha/') && path.includes('bframe')) {
+        return { kind: 'check', sign: 'iframe (recaptcha)', visible: true };
+      }
+    }
+
+    for (const el of queryAllSafe('[role="dialog"], .modal, .cf-turnstile, [data-cf-challenge], [id*="challenge"], [class*="challenge"], [id*="turnstile"], [class*="turnstile"], [id*="captcha"], [class*="captcha"]')) {
+      if (typeof el.closest === 'function' && el.closest('.job-description, .job-details')) continue;
+      if (!isElementVisible(el)) continue;
+      const b = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
+      if (!b || b.width * b.height < 10000) continue;
+      const txt = clip(el.innerText || el.textContent || '', 1000);
+      const m = CHECK_TEXT_RE.exec(txt);
+      if (m) return { kind: 'check', sign: 'visible challenge overlay ("' + m[0] + '")', visible: true };
+    }
+
+    const hasLoginPwd = queryAllSafe('input[type="password"]').some((el) => isElementVisible(el));
+    if (hasLoginPwd && queryAllSafe('input[type="file"]').length === 0) {
+      return { kind: 'sign-in', sign: 'password input', visible: true };
+    }
+    if (/^(?:sign in|log in|đăng nhập)(?![\\p{L}\\p{N}])/iu.test(h1)) {
+      return { kind: 'sign-in', sign: 'sign-in heading', visible: h1Shown };
+    }
+    if (/(?<![\\p{L}\\p{N}])(?:you(?:'|’)?ve already applied|you have already applied|already submitted an application|bạn đã ứng tuyển)(?![\\p{L}\\p{N}])/iu.test(h1)) {
+      return { kind: 'applied', sign: 'already-applied heading', visible: h1Shown };
+    }
+    const titleExpired = expiredTitleRe.exec(t);
+    if (titleExpired) return { kind: 'closed', detail: 'expired', sign: 'title "' + clip(titleExpired[0], 100) + '"', visible: true };
+    const titleClosed = closedTitleRe.exec(t);
+    if (titleClosed) return { kind: 'closed', detail: 'closed', sign: 'title "' + clip(titleClosed[0], 100) + '"', visible: true };
+    const h1Expired = expiredTitleRe.exec(h1);
+    if (h1Expired) return { kind: 'closed', detail: 'expired', sign: 'heading "' + clip(h1Expired[0], 100) + '"', visible: h1Shown };
+    const h1Closed = closedTitleRe.exec(h1);
+    if (h1Closed) return { kind: 'closed', detail: 'closed', sign: 'heading "' + clip(h1Closed[0], 100) + '"', visible: h1Shown };
     return null;
   };
   const checkWallIfOnItviecOrigin = () => {
@@ -759,15 +880,13 @@ function buildSharedBrowserGuardHelpers({
     if (!fb.ok) return { error: fb.error, url: String(location.href || '') };
     if (location.protocol === 'https:' && location.origin === 'https://itviec.com') {
       const w = detectWall();
-      if (w) return { wall: w, url: clip(location.href || '', 2000) };
+      if (w) return { ...wallFields(w), url: clip(location.href || '', 2000) };
     }
     return null;
   };
   const dangerRe = /(?<![\\p{L}\\p{N}])(?:pass(?:word|code|phrase)?|pwd|mật\\s*khẩu|mat\\s*khau|one\\s*time\\s*(?:code|password|passcode|pin)|otp|mã\\s*xác\\s*(?:minh|thực)|mã\\s*otp|ma\\s*otp|verification\\s*code|security\\s*code|auth\\s*code|pin\\s*code|cc\\s*number|card\\s*num(?:ber)?|credit\\s*card|debit\\s*card|cvv2?|cvc2?|thẻ\\s*tín\\s*dụng|số\\s*thẻ|so\\s*the|bank\\s*(?:account|routing)|iban|routing\\s*number|tài\\s*khoản\\s*ngân\\s*hàng|tai\\s*khoan\\s*ngan\\s*hang|billing|payment|thanh\\s*toán|thanh\\s*toan|cccd|cmnd|căn\\s*cước|chứng\\s*minh\\s*nhân\\s*dân|passport|hộ\\s*chiếu|social\\s*security|ssn|tax\\s*(?:id|code)|mã\\s*số\\s*thuế|api\\s*key|secret|sign\\s*(?:in|out|on)|log\\s*(?:in|out|on)|đăng\\s*(?:nhập|xuất)|create\\s*(?:an\\s*)?account|tạo\\s*tài\\s*khoản|delete\\s*account|xóa\\s*tài\\s*khoản)(?![\\p{L}\\p{N}])/iu;
   const sensitiveRe = /(?<![\\p{L}\\p{N}])(?:gender|race|ethnicity|veteran|disability|hispanic|latino|sexual\\s*orientation|pronouns?|lgbt|background|criminal|convict|felon|nda|gdpr|non\\s*compete|restrictive\\s*covenant|data\\s*protection|terms|privacy|policy|agree|consent|certif|attest|acknowledg|arbitrat|giới\\s*tính|dân\\s*tộc|tôn\\s*giáo|khuyết\\s*tật|hôn\\s*nhân|xu\\s*hướng\\s*tính\\s*dục|cựu\\s*chiến\\s*binh|lý\\s*lịch\\s*tư\\s*pháp|tiền\\s*án|tiền\\s*sự|án\\s*tích|kiểm\\s*tra\\s*lý\\s*lịch|điều\\s*khoản|chính\\s*sách\\s*bảo\\s*mật|bảo\\s*vệ\\s*dữ\\s*liệu|xử\\s*lý\\s*dữ\\s*liệu\\s*cá\\s*nhân|cam\\s*kết\\s*bảo\\s*mật|thỏa\\s*thuận\\s*bảo\\s*mật|không\\s*cạnh\\s*tranh|chấp\\s*thuận)(?![\\p{L}\\p{N}])/iu;
   const safeSubmitLabelRe = /^(?:send\\s*my\\s*cv|send\\s*application|submit\\s*(?:application|cv)|apply(?:\\s*now)?|gửi\\s*cv(?:\\s*của\\s*tôi)?|gửi\\s*(?:đơn|hồ\\s*sơ)|ứng\\s*tuyển(?:\\s*ngay)?|nộp\\s*(?:cv|hồ\\s*sơ))$/iu;
-  const preConfirmTextRe = new RegExp(${JSON.stringify(ITVIEC_CONFIRMED_TEXT.source)}, ${JSON.stringify(ITVIEC_CONFIRMED_TEXT.flags)});
-  const preConfirmDisallowRe = new RegExp(${JSON.stringify(ITVIEC_DISALLOWED_CONFIRM_TEXT.source)}, ${JSON.stringify(ITVIEC_DISALLOWED_CONFIRM_TEXT.flags)});
   const labelOf = (form, el) => {
     const parts = [];
     if (el.id && typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
@@ -791,21 +910,13 @@ function buildSharedBrowserGuardHelpers({
     const lg = fs && typeof fs.querySelector === 'function' ? fs.querySelector('legend') : null;
     return lg ? clip(lg.innerText || lg.textContent || '', 1000) : '';
   };
-  const hasPreExistingConfirmation = () => {
-    const nodes = Array.from(document.querySelectorAll('[data-testid*="confirm"], [data-testid*="success"], .apply-success, .application-success, .alert-success'));
-    return nodes.some((n) => {
-      if (!shown(n) || (typeof n.closest === 'function' && n.closest('.job-description, .job-details'))) return false;
-      const txt = clip(n.innerText || n.textContent || '', 500);
-      return Boolean(txt) && !preConfirmDisallowRe.test(txt) && preConfirmTextRe.test(txt);
-    });
-  };
   const inspectAndValidateFormDom = ({ redactValues = false, requireEnabledSubmit = true } = {}) => {
     const earlyWall = checkWallIfOnItviecOrigin();
     if (earlyWall) return earlyWall;
     const locCheck = verifyPageLocation();
     if (!locCheck.ok) return { error: locCheck.error, url: String(location.href || '') };
     const wall = detectWall();
-    if (wall) return { wall, url: locCheck.validUrl };
+    if (wall) return { ...wallFields(wall), url: locCheck.validUrl };
     if (hasPreExistingConfirmation()) {
       return { error: 'ITviec already shows a pre-existing application confirmation banner.', preExistingConfirmation: true, url: locCheck.validUrl };
     }
@@ -836,7 +947,8 @@ function buildSharedBrowserGuardHelpers({
     if (formTarget !== '' && formTarget !== '_self') return { error: 'Form targets another frame or window.', url: locCheck.validUrl };
 
     for (const hiddenEl of Array.from(form.querySelectorAll('input[type="hidden"]'))) {
-      const hName = clip(hiddenEl.getAttribute('name') || hiddenEl.id || '', 200).toLowerCase();
+      const hName = clip((typeof hiddenEl.getAttribute === 'function' ? hiddenEl.getAttribute('name') : '') || hiddenEl.id || '', 200).toLowerCase();
+      if (CAPTCHA_RESPONSE_NAMES.has(hName)) continue;
       const hVal = clip(hiddenEl.value || '', 400);
       if (hasInjection(hVal) || /https?:\\/\\//i.test(hVal)) {
         return { error: 'Suspicious hidden input value rejected.', url: locCheck.validUrl };
@@ -891,6 +1003,8 @@ function buildSharedBrowserGuardHelpers({
       if ((typeof el.hasAttribute === 'function' && el.hasAttribute('form') && clip(el.getAttribute('form'), 200) !== formId) || (el.form && el.form !== form)) {
         return { error: 'Control claims foreign form owner.', crossFormOwner: true, url: locCheck.validUrl };
       }
+      const rawName = clip((typeof el.getAttribute === 'function' ? el.getAttribute('name') : '') || el.id || '', 200).toLowerCase();
+      if (CAPTCHA_RESPONSE_NAMES.has(rawName)) continue;
       const tag = el.tagName.toLowerCase();
       const type = (el.getAttribute('type') || (tag === 'input' ? 'text' : tag)).toLowerCase();
       if (type === 'hidden' || type === 'submit' || type === 'button' || type === 'reset' || type === 'image') continue;
@@ -1015,7 +1129,7 @@ ${buildSharedBrowserGuardHelpers({ expectedUrls: [policy.canonicalUrl], canonica
   const loc = verifyPageLocation();
   if (!loc.ok) return JSON.stringify({ error: loc.error, url: String(location.href || '') });
   const wall = detectWall();
-  if (wall) return JSON.stringify({ wall, url: loc.validUrl });
+  if (wall) return JSON.stringify({ ...wallFields(wall), url: loc.validUrl });
   const forms = Array.from(document.querySelectorAll('form')).filter((f) => shown(f) && !(typeof f.closest === 'function' && f.closest('header, nav, footer')) && Boolean(f.querySelector('input[type="file"]')));
   if (forms.length === 1) {
     return JSON.stringify({ url: loc.validUrl, mode: 'inline-form' });
@@ -1059,7 +1173,7 @@ ${buildSharedBrowserGuardHelpers({ expectedUrls: [policy.canonicalUrl], canonica
   const loc = verifyPageLocation();
   if (!loc.ok) return JSON.stringify({ error: loc.error, url: String(location.href || '') });
   const wall = detectWall();
-  if (wall) return JSON.stringify({ wall, url: loc.validUrl });
+  if (wall) return JSON.stringify({ ...wallFields(wall), url: loc.validUrl });
   const candidates = Array.from(document.querySelectorAll('button, a[href="#"]')).filter((el) => {
     if (!shown(el) || el.disabled || (typeof el.closest === 'function' && el.closest('header, nav, footer, .related-jobs, .similar-jobs'))) return false;
     const txt = clip(el.innerText || el.value || (typeof el.getAttribute === 'function' ? el.getAttribute('aria-label') : '') || '', 120);
@@ -1255,7 +1369,15 @@ function buildSubmitScript(policy, plan, state) {
 ${buildSharedBrowserGuardHelpers({ expectedUrls, canonicalSlug, canonicalNumericId, allowConfirmation: false })}
   const inspected = inspectAndValidateFormDom({ redactValues: false, requireEnabledSubmit: true });
   if (!inspected.ok) {
-    return JSON.stringify({ clicked: false, wall: inspected.wall || undefined, preExistingConfirmation: inspected.preExistingConfirmation === true, error: inspected.error || 'Form safety guard failed at submit time.', url: inspected.url || String(location.href || '') });
+    return JSON.stringify({
+      clicked: false,
+      wall: inspected.wall || undefined,
+      wallSign: inspected.wallSign || undefined,
+      wallVisible: typeof inspected.wallVisible === 'boolean' ? inspected.wallVisible : undefined,
+      preExistingConfirmation: inspected.preExistingConfirmation === true,
+      error: inspected.error || 'Form safety guard failed at submit time.',
+      url: inspected.url || String(location.href || ''),
+    });
   }
   if (inspected.snapshot.form.action !== ${JSON.stringify(state.inspectedAction)}) {
     return JSON.stringify({ clicked: false, error: 'Form action changed since review.', url: inspected.snapshot.url });
@@ -1345,6 +1467,8 @@ ${buildSharedBrowserGuardHelpers({ expectedUrls, canonicalSlug, canonicalNumeric
       url: earlyWall.url,
       title: clip(document.title, 300),
       wall: earlyWall.wall === 'prompt-injection' ? 'prompt-injection' : undefined,
+      wallSign: earlyWall.wallSign || undefined,
+      wallVisible: typeof earlyWall.wallVisible === 'boolean' ? earlyWall.wallVisible : undefined,
       challenge: earlyWall.wall === 'check',
       signIn: earlyWall.wall === 'sign-in',
       form: { found: false, id: '' },
@@ -1372,9 +1496,11 @@ ${buildSharedBrowserGuardHelpers({ expectedUrls, canonicalSlug, canonicalNumeric
   return JSON.stringify({
     url: loc.validUrl,
     title: clip(document.title, 300),
-    wall: wall === 'prompt-injection' ? 'prompt-injection' : undefined,
-    challenge: wall === 'check',
-    signIn: wall === 'sign-in',
+    wall: wall && wall.kind === 'prompt-injection' ? 'prompt-injection' : undefined,
+    wallSign: wall ? wall.sign : undefined,
+    wallVisible: wall ? wall.visible : undefined,
+    challenge: Boolean(wall && wall.kind === 'check'),
+    signIn: Boolean(wall && wall.kind === 'sign-in'),
     form: { found: formShown, id: '' },
     submit: { present: formShown, visible: formShown, disabled: false, text: '' },
     headings,
@@ -1922,18 +2048,33 @@ function recheckBindingAndLock(policy, now) {
   }
 }
 
-function wallMessage(wallStatus) {
+function formatWallSignSuffix(sign, visible) {
+  if (!sign) return '';
+  const cleanSign = cleanTextLine(sign, 200);
+  if (!cleanSign) return '';
+  const visText = visible === true ? 'visible' : 'not visible';
+  return ` (saw ${cleanSign}, ${visText})`;
+}
+
+function wallMessage(wallStatus, { sign = null, visible = null, detail = null, timedOut = false } = {}) {
+  const signSuffix = formatWallSignSuffix(sign, visible);
   if (wallStatus === 'sign-in') {
     return 'ITviec showed a sign-in page. cv-apply never signs in; sign in to ITviec yourself in Google Chrome, then run apply itviec again.';
   }
   if (wallStatus === 'check') {
-    return `ITviec showed a human check or block page; cv-apply stopped without trying to get past it. ${HANDOFF_FALLBACK_HINT}`;
+    if (timedOut) {
+      return `ITviec kept showing a human check${signSuffix} until the session limit ended; cv-apply stopped without trying to get past it and nothing was sent. ${HANDOFF_FALLBACK_HINT}`;
+    }
+    return `ITviec showed a human check or block page${signSuffix}; cv-apply stopped without trying to get past it. ${HANDOFF_FALLBACK_HINT}`;
   }
   if (wallStatus === 'applied') {
     return 'ITviec says you have already applied to this job; nothing was sent.';
   }
   if (wallStatus === 'closed') {
-    return 'ITviec says this job is closed or no longer accepting applications.';
+    if (detail === 'expired' || (sign && /expired|hết\s*hạn/iu.test(sign))) {
+      return `ITviec says this job has expired${signSuffix}, so cv-apply marked it closed locally and sent nothing.`;
+    }
+    return `ITviec says this job is closed or no longer accepting applications${signSuffix}, so cv-apply marked it closed locally and sent nothing.`;
   }
   if (wallStatus === 'prompt-injection') {
     return `ITviec page text appeared to contain instructions; cv-apply stopped at once. ${HANDOFF_FALLBACK_HINT}`;
@@ -1950,6 +2091,11 @@ function isCorruptedState(state, policy) {
   if (typeof state.phase !== 'string' || !state.phase) return true;
   if (state.tabsCreated !== undefined && (!Number.isInteger(state.tabsCreated) || state.tabsCreated < 0 || state.tabsCreated > 1)) return true;
   if (state.tabId !== null && (!Number.isInteger(state.tabId) || state.tabId <= 0)) return true;
+  if (state.checkWait !== undefined && state.checkWait !== null) {
+    if (!isPlainObject(state.checkWait) || typeof state.checkWait.marker !== 'string' || !state.checkWait.marker) {
+      return true;
+    }
+  }
   return false;
 }
 
@@ -1995,6 +2141,10 @@ function defaultHookState(policy) {
     inFlight: null,
     transcriptPath: null,
     wallStatus: null,
+    wallSign: null,
+    wallVisible: null,
+    wallDetail: null,
+    checkWait: null,
     stopReason: null,
     missingQuestions: null,
     reviewDisplayFile: null,
@@ -2036,6 +2186,9 @@ const SESSION_STEP_TEXT = {
 };
 
 function sessionStepText(state) {
+  if (state?.checkWait && !state?.submitted) {
+    return 'while waiting for a human check in Chrome';
+  }
   const phase = state?.phase;
   if (typeof phase === 'string' && Object.hasOwn(SESSION_STEP_TEXT, phase)) {
     return SESSION_STEP_TEXT[phase];
@@ -2088,11 +2241,38 @@ function endSessionEarly(policy, state, nowIso, how) {
   return next;
 }
 
+function syncSleepMs(ms) {
+  if (ms <= 0) return;
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function waitForCheckRetry(policy, deadlineMs, waitMs, { nowMs, sleepMs }) {
+  if (waitMs <= 0) return;
+  if (typeof sleepMs === 'function') {
+    sleepMs(waitMs);
+    return;
+  }
+  const endMs = Math.min(deadlineMs, nowMs() + waitMs);
+  while (nowMs() < endMs) {
+    if (Number.isInteger(policy.parentPid) && policy.parentPid > 0 && !processAlive(policy.parentPid)) {
+      break;
+    }
+    const snap = readHookStateSnapshot(policy.stateFile);
+    const st = snap?.state ?? null;
+    if (!st || TERMINAL_HOOK_PHASES.has(st.phase) || !st.checkWait || st.checkWait.skipNextDelay === true) {
+      break;
+    }
+    const slice = Math.min(250, Math.max(1, endMs - nowMs()));
+    syncSleepMs(slice);
+  }
+}
+
 export function runItviecApplyHook({
   phase,
   stdinText,
   env = process.env,
   nowMs = () => Date.now(),
+  sleepMs = null,
 } = {}) {
   const denyPre = (reason) => hookDecision('deny', reason);
   const blockPrompt = (reason) => ({ decision: 'block', reason });
@@ -2133,6 +2313,48 @@ export function runItviecApplyHook({
     }
 
     const lockDir = typeof policy.lockDir === 'string' && policy.lockDir ? policy.lockDir : `${policy.stateFile}.lock`;
+    if (resolvedPhase === 'pre' && input.tool_name === 'mcp__claude-in-chrome__javascript_tool' && isPlainObject(input.tool_input)) {
+      const retryPlan = withHookLock(lockDir, () => {
+        if (!existsSync(policy.stateFile)) return null;
+        try {
+          assertSafeFile(policy.stateFile, { label: 'ITviec apply state' });
+          const st = JSON.parse(readFileSync(policy.stateFile, 'utf8'));
+          if (isCorruptedState(st, policy)) return null;
+          if (
+            !st.checkWait
+            || st.submitted === true
+            || TERMINAL_HOOK_PHASES.has(st.phase)
+            || st.inFlight !== null
+            || st.checkWait.marker !== input.tool_input.text
+            || st.checkWait.skipNextDelay === true
+          ) {
+            return null;
+          }
+          const policyExpiresMs = typeof policy.expiresAt === 'string' && !Number.isNaN(Date.parse(policy.expiresAt))
+            ? Date.parse(policy.expiresAt)
+            : Infinity;
+          const approvalExpiresMs = st.phase === 'send_approved' && typeof st.approvalExpiresAt === 'string' && !Number.isNaN(Date.parse(st.approvalExpiresAt))
+            ? Date.parse(st.approvalExpiresAt)
+            : Infinity;
+          const deadlineMs = Math.min(policyExpiresMs, approvalExpiresMs);
+          const now = nowMs();
+          if (now >= deadlineMs) return null;
+          const intervalMs = Number.isInteger(policy.checkWaitIntervalMs) && policy.checkWaitIntervalMs >= 0
+            ? Math.min(policy.checkWaitIntervalMs, 15000)
+            : DEFAULT_CHECK_WAIT_INTERVAL_MS;
+          const sleepDuration = Number.isFinite(deadlineMs)
+            ? Math.min(intervalMs, Math.max(0, deadlineMs - now))
+            : intervalMs;
+          return sleepDuration > 0 ? { sleepDuration, deadlineMs } : null;
+        } catch {
+          return null;
+        }
+      });
+      if (retryPlan && retryPlan.sleepDuration > 0) {
+        waitForCheckRetry(policy, retryPlan.deadlineMs, retryPlan.sleepDuration, { nowMs, sleepMs });
+      }
+    }
+
     return withHookLock(lockDir, () => {
       if (!existsSync(policy.stateFile)) {
         return failForPhase(resolvedPhase, 'ITviec apply state is missing; failing closed.');
@@ -2185,6 +2407,23 @@ export function runItviecApplyHook({
       const isCloseAttempt = resolvedPhase === 'pre' && input.tool_name === 'mcp__claude-in-chrome__tabs_close_mcp';
       if (policyExpired && !isCloseAttempt) {
         invalidateIfNeeded(policy, state, nowIso);
+        if (state.checkWait && !state.submitted) {
+          const reason = wallMessage('check', {
+            sign: state.checkWait.sign ?? null,
+            visible: typeof state.checkWait.visible === 'boolean' ? state.checkWait.visible : null,
+            timedOut: true,
+          });
+          writeState({
+            ...state,
+            phase: 'wall_stopped',
+            wallStatus: 'check',
+            wallSign: state.checkWait.sign ?? null,
+            wallVisible: typeof state.checkWait.visible === 'boolean' ? state.checkWait.visible : null,
+            checkWait: null,
+            stopReason: reason,
+          });
+          return failForPhase(resolvedPhase, reason);
+        }
         writeState({ ...state, phase: state.submitted ? state.phase : 'stopped', stopReason: 'ITviec apply session expired.' });
         return failForPhase(resolvedPhase, 'ITviec apply session expired; failing closed.');
       }
@@ -2240,9 +2479,11 @@ export function runItviecApplyHook({
 
         invalidateIfNeeded(policy, state, nowIso);
         if (/^(?:stop|cancel|abort|dừng|hủy)$/i.test(normalizedPrompt.trim())) {
-          writeState({ ...state, phase: 'stopped_by_user', stopReason: 'Stopped by user.' });
+          writeState({ ...state, checkWait: null, phase: 'stopped_by_user', stopReason: 'Stopped by user.' });
         } else if (state.phase === 'review_ready' || state.phase === 'send_approved' || state.phase === 'rechecked_for_submit') {
-          writeState({ ...state, phase: 'stopped', stopReason: 'Approval invalidated by unexpected user message.' });
+          writeState({ ...state, checkWait: null, phase: 'stopped', stopReason: 'Approval invalidated by unexpected user message.' });
+        } else if (state.checkWait && !state.submitted && !TERMINAL_HOOK_PHASES.has(state.phase)) {
+          writeState({ ...state, checkWait: { ...state.checkWait, skipNextDelay: true } });
         } else {
           writeState(state);
         }
@@ -2251,6 +2492,15 @@ export function runItviecApplyHook({
 
       if (resolvedPhase === 'stop' || resolvedPhase === 'stop-failure') {
         if (state.phase === 'review_ready' || TERMINAL_HOOK_PHASES.has(state.phase)) {
+          return {};
+        }
+        if (resolvedPhase === 'stop' && state.checkWait && !state.submitted) {
+          if (input.stop_hook_active !== true) {
+            return {
+              decision: 'block',
+              reason: `ITviec is still showing a human check in Chrome. Do NOT close the tab and do NOT interact with the check. Call mcp__claude-in-chrome__javascript_tool with action "javascript_exec", tabId ${state.tabId}, and text "${state.checkWait.marker}" to wait and read the page again.`,
+            };
+          }
           return {};
         }
         const how = resolvedPhase === 'stop' ? 'ended its turn' : 'stopped on a Claude Code error';
@@ -2455,20 +2705,96 @@ export function runItviecApplyHook({
           }
           const isReadConfirmAuthWall = marker === ITVIEC_APPLY_MARKERS.READ_CONFIRMATION
             && (payload.wall === 'sign-in' || payload.wall === 'check');
+          const wallSign = typeof payload.wallSign === 'string' && payload.wallSign.trim() ? cleanTextLine(payload.wallSign, 200) : null;
+          const wallVisible = typeof payload.wallVisible === 'boolean' ? payload.wallVisible : null;
+          const wallDetail = typeof payload.wallDetail === 'string' && payload.wallDetail.trim() ? cleanTextLine(payload.wallDetail, 40) : null;
           if (payload.wall && !isReadConfirmAuthWall) {
             if (next.submitted === true) {
               const wallKind = String(payload.wall);
-              markSubmitUncertain(policy, next, nowIso, wallKind, wallMessage(wallKind));
+              const reason = wallMessage(wallKind, { sign: wallSign, visible: wallVisible, detail: wallDetail });
+              markSubmitUncertain(policy, next, nowIso, wallKind, reason);
+              if (wallSign) next.submitOutcome.wallSign = wallSign;
+              if (wallVisible !== null) next.submitOutcome.wallVisible = wallVisible;
               writeState(next);
               return {
                 systemMessage: `${next.submitOutcome.reason} The submit remains pending until you confirm or remove it.`,
                 hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Never resend. Close only your tab with tabs_close_mcp.' },
               };
             }
+            if (payload.wall === 'check') {
+              const approvalExpired = state.phase === 'send_approved'
+                && typeof state.approvalExpiresAt === 'string'
+                && !Number.isNaN(Date.parse(state.approvalExpiresAt))
+                && nowMs() >= Date.parse(state.approvalExpiresAt);
+              if (policyExpired || approvalExpired) {
+                invalidateIfNeeded(policy, next, nowIso);
+                next.phase = 'wall_stopped';
+                next.wallStatus = 'check';
+                next.wallSign = wallSign;
+                next.wallVisible = wallVisible;
+                next.wallDetail = null;
+                next.checkWait = null;
+                next.stopReason = wallMessage('check', { sign: wallSign, visible: wallVisible, timedOut: true });
+                writeState(next);
+                return { systemMessage: next.stopReason, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Stop and close only your tab with tabs_close_mcp.' } };
+              }
+              const prevWait = isPlainObject(state.checkWait) && state.checkWait.marker === marker ? state.checkWait : null;
+              const attempts = (prevWait?.attempts ?? 0) + 1;
+              const firstSeenAt = prevWait?.firstSeenAt ?? nowIso;
+              next.phase = state.phase;
+              next.wallSign = wallSign;
+              next.wallVisible = wallVisible;
+              next.wallDetail = null;
+              next.checkWait = {
+                marker,
+                phase: state.phase,
+                sign: wallSign,
+                visible: wallVisible,
+                firstSeenAt,
+                lastSeenAt: nowIso,
+                attempts,
+                skipNextDelay: false,
+              };
+              writeState(next);
+              const signNote = formatWallSignSuffix(wallSign, wallVisible);
+              const retryInstr = `ITviec is showing a human check${signNote}. Do NOT close the tab and do NOT click, fill, solve, or hide anything on the check. Wait by calling mcp__claude-in-chrome__javascript_tool again with action "javascript_exec", tabId ${next.tabId}, and exact text "${marker}".`;
+              if (attempts === 1) {
+                return {
+                  systemMessage: `ITviec is showing a human check${signNote}. Please pass it in the open Google Chrome tab; cv-apply will keep the tab open and continue once it clears (or you can type stop).`,
+                  hookSpecificOutput: {
+                    hookEventName: 'PostToolUse',
+                    additionalContext: `${retryInstr} Tell the user once in plain words to pass the check in the open Chrome tab, then call that exact marker again.`,
+                  },
+                };
+              }
+              return {
+                hookSpecificOutput: {
+                  hookEventName: 'PostToolUse',
+                  additionalContext: retryInstr,
+                },
+              };
+            }
             invalidateIfNeeded(policy, next, nowIso);
+            next.checkWait = null;
             next.phase = 'wall_stopped';
             next.wallStatus = String(payload.wall);
-            next.stopReason = wallMessage(next.wallStatus);
+            next.wallSign = wallSign;
+            next.wallVisible = wallVisible;
+            next.wallDetail = wallDetail;
+            next.stopReason = wallMessage(next.wallStatus, { sign: wallSign, visible: wallVisible, detail: wallDetail });
+            if (next.wallStatus === 'closed') {
+              try {
+                const lock = readApplyLock(policy.home, nowIso);
+                if (lock && lock.jobId === policy.jobId && lock.runId === policy.runId && lock.lockId === policy.lockId) {
+                  markJobClosed(policy.home, policy.jobId, {
+                    reason: next.stopReason,
+                    closedReason: 'no-longer-accepting-applications',
+                    source: 'itviec',
+                    now: nowIso,
+                  });
+                }
+              } catch {}
+            }
             writeState(next);
             return { systemMessage: next.stopReason, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Stop and close only your tab with tabs_close_mcp.' } };
           }
@@ -2482,11 +2808,16 @@ export function runItviecApplyHook({
               };
             }
             invalidateIfNeeded(policy, next, nowIso);
+            next.checkWait = null;
             next.phase = 'stopped';
             next.stopReason = String(payload.error);
             writeState(next);
             return { systemMessage: next.stopReason, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Stop and close only your tab with tabs_close_mcp.' } };
           }
+          next.checkWait = null;
+          next.wallSign = null;
+          next.wallVisible = null;
+          next.wallDetail = null;
 
           if (marker === ITVIEC_APPLY_MARKERS.INSPECT_JOB) {
             if (payload.url !== policy.canonicalUrl) {
@@ -2779,10 +3110,18 @@ export function runItviecApplyHook({
               if (outcome.kind === 'check' || outcome.kind === 'code') {
                 recordApplyStop(policy.home, { jobId: policy.jobId, kind: outcome.kind === 'code' ? 'verification' : 'captcha', source: 'itviec', now: nowIso, timeZone: policy.timeZone });
               }
+              const signNote = outcome.kind === 'check' ? formatWallSignSuffix(wallSign, wallVisible) : '';
+              const outcomeReason = signNote ? `${outcome.reason}${signNote}` : outcome.reason;
               next.phase = 'waiting_for_user';
-              next.submitOutcome = { outcome: 'waiting-for-user', kind: outcome.kind, reason: outcome.reason };
+              next.submitOutcome = {
+                outcome: 'waiting-for-user',
+                kind: outcome.kind,
+                reason: outcomeReason,
+                ...(wallSign ? { wallSign } : {}),
+                ...(wallVisible !== null ? { wallVisible } : {}),
+              };
               writeState(next);
-              return { systemMessage: outcome.reason, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Never resend. Close only your tab with tabs_close_mcp.' } };
+              return { systemMessage: outcomeReason, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Never resend. Close only your tab with tabs_close_mcp.' } };
             }
             if (outcome.kind === 'error' || outcome.kind === 'left' || next.confirmReads >= MAX_CONFIRM_READS) {
               markSubmitUncertain(policy, next, nowIso, outcome.kind, outcome.reason);
@@ -2837,6 +3176,9 @@ export function runItviecApplyHook({
         if (Object.keys(toolInput).length !== 1) {
           return denyPre('tabs_close_mcp takes only tabId.');
         }
+        if (state.checkWait && !state.submitted && !TERMINAL_HOOK_PHASES.has(state.phase)) {
+          return denyPre('A human check is waiting in Chrome; do not close the tab until it clears, the user types stop, or the session limit ends.');
+        }
         invalidateIfNeeded(policy, state, nowIso);
         writeState({ ...state, inFlight: { tool: toolName, toolUseId } });
         return hookDecision('allow');
@@ -2844,6 +3186,33 @@ export function runItviecApplyHook({
 
       if (['stopped', 'stopped_by_user', 'wall_stopped', 'corrupted', 'confirmed', 'waiting_for_user', 'submit_uncertain'].includes(state.phase)) {
         return denyPre(`Session is in terminal state "${state.phase}"; only closing the session tab is allowed.`);
+      }
+
+      if (state.checkWait && !state.submitted) {
+        if (toolName !== 'mcp__claude-in-chrome__javascript_tool') {
+          return denyPre(`Waiting for human check in Chrome; only javascript_tool with "${state.checkWait.marker}" is allowed until it clears.`);
+        }
+        if (toolInput.action !== 'javascript_exec' || toolInput.text !== state.checkWait.marker) {
+          return denyPre(`Waiting for human check in Chrome; re-call javascript_tool with exact marker "${state.checkWait.marker}".`);
+        }
+        if (state.phase === 'send_approved' && typeof state.approvalExpiresAt === 'string' && !Number.isNaN(Date.parse(state.approvalExpiresAt)) && nowMs() >= Date.parse(state.approvalExpiresAt)) {
+          invalidateIfNeeded(policy, state, nowIso);
+          const reason = wallMessage('check', {
+            sign: state.checkWait.sign ?? null,
+            visible: typeof state.checkWait.visible === 'boolean' ? state.checkWait.visible : null,
+            timedOut: true,
+          });
+          writeState({
+            ...state,
+            phase: 'wall_stopped',
+            wallStatus: 'check',
+            wallSign: state.checkWait.sign ?? null,
+            wallVisible: typeof state.checkWait.visible === 'boolean' ? state.checkWait.visible : null,
+            checkWait: null,
+            stopReason: reason,
+          });
+          return denyPre(reason);
+        }
       }
 
       if (toolName === 'mcp__claude-in-chrome__navigate') {
@@ -3013,6 +3382,9 @@ export function runItviecApplyHook({
         if (!authoredScript) {
           return denyPre(`javascript_tool marker "${marker}" is not valid in phase "${state.phase}".`);
         }
+        if (state.checkWait && !state.submitted) {
+          nextPatch = { ...nextPatch, checkWait: { ...state.checkWait, skipNextDelay: false } };
+        }
 
         writeState({ ...state, ...nextPatch, inFlight: { tool: toolName, toolUseId, marker } });
         return {
@@ -3102,6 +3474,8 @@ function buildOutcomeFromHookState(policy, hookSnapshot, childExit = null) {
       exitCode: 3,
       outcome: sub.outcome,
       kind: sub.kind ?? null,
+      ...(sub.wallSign ? { wallSign: sub.wallSign } : {}),
+      ...(typeof sub.wallVisible === 'boolean' ? { wallVisible: sub.wallVisible } : {}),
       reason: sub.reason ?? 'The application was clicked once and may have been sent; pending submit is preserved.',
       pendingPreserved: true,
       next: `Ask the user whether ITviec confirmed the application (on screen or by email). Run apply pending confirm ${policy.jobId} if it was sent, or apply pending remove ${policy.jobId} if it was not.`,
@@ -3138,7 +3512,37 @@ function buildOutcomeFromHookState(policy, hookSnapshot, childExit = null) {
     return { ...base, exitCode: 3, outcome: 'stopped', kind: st.setupFailure, reason: STARTUP_FAILURE_MESSAGES.get(st.setupFailure), pendingPreserved: false, next: HANDOFF_FALLBACK_HINT };
   }
   if (st?.wallStatus) {
-    return { ...base, exitCode: 3, outcome: 'stopped', kind: st.wallStatus, reason: st.stopReason || wallMessage(st.wallStatus), pendingPreserved: false, next: HANDOFF_FALLBACK_HINT };
+    const next = st.wallStatus === 'closed'
+      ? 'This ITviec job is closed or expired, so cv-apply marked it closed locally, removed it from the shortlist, and sent nothing.'
+      : HANDOFF_FALLBACK_HINT;
+    return {
+      ...base,
+      exitCode: 3,
+      outcome: 'stopped',
+      kind: st.wallStatus,
+      wallSign: st.wallSign ?? null,
+      wallVisible: typeof st.wallVisible === 'boolean' ? st.wallVisible : null,
+      reason: st.stopReason || wallMessage(st.wallStatus, { sign: st.wallSign, visible: st.wallVisible, detail: st.wallDetail }),
+      pendingPreserved: false,
+      next,
+    };
+  }
+  if (st?.checkWait && !st?.submitted) {
+    const sign = st.checkWait.sign ?? st.wallSign ?? null;
+    const visible = typeof st.checkWait.visible === 'boolean'
+      ? st.checkWait.visible
+      : (typeof st.wallVisible === 'boolean' ? st.wallVisible : null);
+    return {
+      ...base,
+      exitCode: 3,
+      outcome: 'stopped',
+      kind: 'check',
+      wallSign: sign,
+      wallVisible: visible,
+      reason: st.stopReason || wallMessage('check', { sign, visible, timedOut: Boolean(childExit?.timedOut) }),
+      pendingPreserved: false,
+      next: HANDOFF_FALLBACK_HINT,
+    };
   }
   if (Array.isArray(st?.missingQuestions) && st.missingQuestions.length > 0) {
     return {
