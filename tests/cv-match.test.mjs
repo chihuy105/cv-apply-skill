@@ -3152,4 +3152,49 @@ test('SQL/NoSQL one-way matching, and/or clause parsing, and v7->v8 recompute', 
   assert.equal(recomputedV8.decision.action, 'hold');
   assert.equal(recomputedV8.decision.holdKind, 'missing-must-have');
   assert.deepEqual(recomputedV8.decision.missingMustHaves, ['langgraph']);
+
+  // LARION real framework + data lines satisfied by LangChain + PostgreSQL/MongoDB
+  const larionDesc = [
+    'Requirements',
+    '- Experience designing agentic workflows with at least one framework (LangChain, LangGraph, LlamaIndex, Semantic Kernel, or equivalent)',
+    '- Strong data foundations: SQL and/or NoSQL, data processing, and data quality.',
+  ].join('\n');
+  for (const heading of ['Requirements', 'Must-haves']) {
+    const extracted = extractJobTags({
+      title: 'AI Engineer',
+      description: larionDesc.replace('Requirements', heading),
+    });
+    for (const dbTag of ['PostgreSQL', 'MongoDB']) {
+      const res = matchCvTags({
+        cvTags: ['LangChain', dbTag],
+        jobTags: extracted.tags,
+        mustHaveTags: extracted.mustHaveTags,
+        mustHaveGroups: extracted.mustHaveGroups,
+        alternativeGroups: extracted.alternativeGroups,
+        requirements: extracted.requirements,
+      });
+      assert.equal(res.matches, true, `${heading} with ${dbTag}: ${JSON.stringify(res)}`);
+      assert.deepEqual(res.missingMustHaves, []);
+      assert.equal(res.missingSkills.includes('langgraph'), false);
+    }
+  }
+
+  // Accenture e.g. agent frameworks never block a Python CV as missing must-haves
+  const accentureTags = extractJobTags({
+    title: 'AI Engineer',
+    description: [
+      'Must-haves',
+      '- Must have Python (e.g. LangGraph, CrewAI, AutoGen, Semantic Kernel, Claude Agent SDK)',
+      '- e.g. LangGraph, CrewAI, AutoGen, Semantic Kernel, Claude Agent SDK',
+    ].join('\n'),
+  });
+  const accentureMatch = matchCvTags({
+    cvTags: ['Python'],
+    jobTags: accentureTags.tags,
+    mustHaveTags: accentureTags.mustHaveTags,
+    mustHaveGroups: accentureTags.mustHaveGroups,
+    alternativeGroups: accentureTags.alternativeGroups,
+    requirements: accentureTags.requirements,
+  });
+  assert.deepEqual(accentureMatch.missingMustHaves, []);
 });
