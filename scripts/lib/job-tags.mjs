@@ -221,11 +221,59 @@ const MANDATORY_LINE_CUE_RE = /\b(?:must\s+have|must[\s-]have|mandatory|required
 const PROFICIENCY_MUST_HAVE_RE = /\bthanh\s+thao\b|\bproficien(?:t|cy)\s+(?:in|with)\b|\bstrong\b[^.;,]{0,40}\b(?:proficien(?:t|cy)|skills?)\b/i;
 const OPTIONAL_CUE_PART = 'not\\s+required|not\\s+necessary|no\\s+required|optional|preferred|nice[\\s-]+to[\\s-]+haves?|is\\s+a\\s+plus|would\\s+be\\s+a\\s+plus|bonus|helpful|beneficial|khong\\s+bat\\s+buoc|uu\\s+tien|diem\\s+cong|loi\\s+the|neu\\s+co';
 const OPTIONAL_CUE_RE = new RegExp(`\\b(?:${OPTIONAL_CUE_PART})\\b`, 'i');
-const EG_CUE_SRC = '(?:e\\.g\\.?(?=[\\s,:;)\\]"\'\\/]|$)|eg(?=\\.|,|:)|(?:for\\s+example|vi\\s+du|chang\\s+han)\\b)';
+const EG_CUE_SRC = '(?:e\\.g\\.?(?=[\\s,:;)\\]"\'\\/]|$)|eg(?=\\.|,|:)|(?:for\\s+example|v[ií]\\s+d[uụ]|ch[aẳ]ng\\s+h[aạ]n)\\b)';
 const EG_INNER_RE = new RegExp(`(?:^|[^\\p{L}\\p{N}])${EG_CUE_SRC}`, 'iu');
+const SUCH_AS_CUE_RE = /(?:^|[^\p{L}\p{N}])such\s+as(?=\s|:|,|$)/iu;
 const EXAMPLE_CUE_RE = new RegExp(`(?:^|[^\\p{L}\\p{N}])${EG_CUE_SRC}|\\b(?:or\\s+similar|such\\s+as|hoac\\s+tuong\\s+duong)\\b`, 'iu');
 const OPTIONAL_OR_EXAMPLE_RE = new RegExp(`(?:(?:^|[^\\p{L}\\p{N}])${EG_CUE_SRC}|\\b(?:${OPTIONAL_CUE_PART}|or\\s+similar|such\\s+as|hoac\\s+tuong\\s+duong)\\b)`, 'iu');
 const ANY_OF_CLAUSE_RE = /\b(?:at\s+least\s+one(?:\s+of)?|one\s+of(?:\s+the\s+following)?|any(?:\s+one)?\s+of|either|such\s+as|it\s+nhat\s+mot(?:\s+trong(?:\s+cac)?)?|mot\s+trong(?:\s+cac)?)\b|\b(?:or|hoac)\s+(?:equivalent|equivalents|similar|comparable|tuong\s+duong)\b/i;
+const LIKE_SCAN_RE = /(?:^|[\s,(;:[–—])like(?:\s*[:,])?(?=\s)/giu;
+const LIKE_BEFORE_REJECT_RE = /(?:^|[\s,(;:[–—])(?:would|will|might|may|we|you|i|they|who|to|also|really|can|could|should|do|does|did|don't|doesn't|didn't|not)\s+$|['’]d\s+$|-$/i;
+const LIKE_AFTER_REJECT_RE = /^(?:to|working|building|using|having|seeing|finding|learning|solving|creating|developing|writing|designing|exploring|helping|mentoring|leading|minded)\b/i;
+const LIKE_AFTER_PREFIX_RE = /^\s*(?:[a-z0-9+#./-]+(?:\s+[a-z0-9+#./-]+){0,2}\s*,\s*){0,2}$/i;
+
+function findLikeExampleMatch(text) {
+  const str = String(text ?? '');
+  if (!str) return null;
+  LIKE_SCAN_RE.lastIndex = 0;
+  for (const m of str.matchAll(LIKE_SCAN_RE)) {
+    const likeOffset = m[0].search(/like/i);
+    const likeIdx = m.index + likeOffset;
+    const before = foldDiacritics(str.slice(0, likeIdx)).replace(/[‘’]/g, "'");
+    if (LIKE_BEFORE_REJECT_RE.test(before)) continue;
+    const endIndex = m.index + m[0].length;
+    const after = str.slice(endIndex);
+    const afterTrimFolded = foldDiacritics(after.trimStart());
+    if (LIKE_AFTER_REJECT_RE.test(afterTrimFolded)) continue;
+    const afterSpans = findSkillSpans(after);
+    if (afterSpans.length === 0) continue;
+    const prefixBeforeSkill = foldDiacritics(after.slice(0, afterSpans[0].start));
+    if (!LIKE_AFTER_PREFIX_RE.test(prefixBeforeSkill)) continue;
+    return { index: m.index, cueStart: likeIdx, endIndex, kind: 'like' };
+  }
+  return null;
+}
+
+function findFirstExampleIntroducer(text) {
+  const str = String(text ?? '');
+  if (!str) return null;
+  const candidates = [];
+  const egMatch = EG_INNER_RE.exec(str);
+  if (egMatch) {
+    candidates.push({ index: egMatch.index, endIndex: egMatch.index + egMatch[0].length, kind: 'eg' });
+  }
+  const suchAsMatch = SUCH_AS_CUE_RE.exec(str);
+  if (suchAsMatch) {
+    candidates.push({ index: suchAsMatch.index, endIndex: suchAsMatch.index + suchAsMatch[0].length, kind: 'such-as' });
+  }
+  const likeMatch = findLikeExampleMatch(str);
+  if (likeMatch) {
+    candidates.push(likeMatch);
+  }
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => a.index - b.index || a.endIndex - b.endIndex);
+  return candidates[0];
+}
 const UNVERIFIED_EXCLUSION_RE = new RegExp(`\\b(?:${OPTIONAL_CUE_PART}|used\\s+under\\s+license|trademark|equal\\s+opportunity|privacy\\s+policy)\\b`, 'i');
 const CLEARANCE_REQ_RE = /\b(?:security\s+clearance|ts\/sci|secret\s+clearance|active\s+clearance|export\s+control)\b/i;
 const LANGUAGE_REQ_RE = /\b(?:fluent|native|bilingual|professional\s+(?:working\s+)?proficiency)\s+(?:in\s+)?[a-z]+\b|\b(?:english|german|french|spanish|japanese|korean|mandarin|cantonese|chinese|vietnamese|dutch|italian|portuguese|polish|arabic)\s+(?:is\s+)?(?:required|mandatory)\b|(?:thanh\s+thao|giao\s+tiep\s+tot|trinh\s+do|su\s+dung\s+tot|luu\s+loat|doc\s+hieu\s+tot)\s+(?:tieng\s+(?:anh|nhat|han|trung|duc|phap)|english|japanese|korean|chinese)\b|\b(?:ielts|toeic|jlpt|topik|hsk)\s*(?:>=?|tu|toi\s+thieu|tren)?\s*[a-z0-9.+]+\b/i;
@@ -419,31 +467,96 @@ function splitTopLevel(text, separatorRe) {
   return parts;
 }
 
+const EXAMPLE_CHAIN_TAIL_RE = /^\s*,?\s*(?:etc\.?|…|\.\.\.|(?:or|hoac)\s+(?:similar|equivalent|equivalents|comparable|tuong\s+duong)\b)/i;
+const EXAMPLE_START_PREFIX_RE = /^\s*[:,]?\s*(?:[a-z0-9+#./-]+(?:\s+[a-z0-9+#./-]+){0,2}\s*,\s*){0,2}$/i;
+
+function isDepthZeroAt(text, index) {
+  let depth = 0;
+  for (let i = 0; i < index; i += 1) {
+    const ch = text[i];
+    if (ch === '(' || ch === '[') depth += 1;
+    else if ((ch === ')' || ch === ']') && depth > 0) depth -= 1;
+  }
+  return depth === 0;
+}
+
+function stripClauseExamples(clause) {
+  let text = clause.trim();
+  while (text) {
+    const match = findFirstExampleIntroducer(text);
+    if (!match || !isDepthZeroAt(text, match.cueStart ?? match.index)) break;
+    let before = text.slice(0, match.index).replace(/[,;:\-\s]+$/, '').trim();
+    if (/^[-*•]+$/.test(before)) before = '';
+    const after = text.slice(match.endIndex);
+    const spans = findSkillSpans(after);
+    if (spans.length === 0) {
+      text = before;
+      break;
+    }
+    const startPrefix = foldDiacritics(after.slice(0, spans[0].start));
+    if (!EXAMPLE_START_PREFIX_RE.test(startPrefix)) {
+      text = before;
+      break;
+    }
+    let chainEnd = spans[0].end;
+    let sawAnd = false;
+    for (let i = 1; i < spans.length; i += 1) {
+      if (sawAnd) break;
+      const prev = spans[i - 1];
+      const curr = spans[i];
+      const gapKind = classifyGap(after.slice(prev.end, curr.start));
+      if (gapKind === null) break;
+      if (gapKind === 'and') sawAnd = true;
+      chainEnd = curr.end;
+    }
+    const tailAfterChain = after.slice(chainEnd);
+    const trailingMatch = EXAMPLE_CHAIN_TAIL_RE.exec(foldDiacritics(tailAfterChain));
+    const stripEnd = trailingMatch ? chainEnd + trailingMatch[0].length : chainEnd;
+    const tail = after.slice(stripEnd);
+    if (!tail.trim()) {
+      text = before;
+      break;
+    }
+    if (!before) {
+      text = tail.replace(/^[\s,;:\-]+/, '').trim();
+    } else if (/^\s*[,;.:]/.test(tail)) {
+      text = `${before}${tail.trimStart()}`;
+    } else {
+      text = `${before} ${tail.trimStart()}`;
+    }
+  }
+  return text.trim();
+}
+
 function stripExampleClauses(rawLine) {
   const str = maskUrlsAndCicd(rawLine);
-  const withoutParens = str.replace(/\(([^()]*)\)|\[([^\[\]]*)\]/g, (full, parenInner, bracketInner) => {
+  const withoutParens = str.replace(/\(([^()]*)\)|\[([^\[\]]*)\]/g, (full, parenInner, bracketInner, offset, fullStr) => {
     const inner = parenInner ?? bracketInner ?? '';
-    const m = EG_INNER_RE.exec(inner);
-    if (!m) return full;
-    const prefix = inner.slice(0, m.index).replace(/[,;:\s]+$/, '').trim();
-    if (!prefix) return ' ';
-    return parenInner !== undefined ? `(${prefix})` : `[${prefix}]`;
+    const m = findFirstExampleIntroducer(inner);
+    if (m) {
+      const prefix = inner.slice(0, m.index).replace(/[,;:\s]+$/, '').trim();
+      if (!prefix) return ' ';
+      return parenInner !== undefined ? `(${prefix})` : `[${prefix}]`;
+    }
+    const before = fullStr.slice(Math.max(0, offset - 80), offset);
+    const localBefore = sliceLocalPrefix(before);
+    const precededByExample = (
+      new RegExp(`(?:^|[^\\p{L}\\p{N}])${EG_CUE_SRC}\\s*[:,]?\\s*$`, 'iu').test(localBefore)
+      || /(?:^|[^\p{L}\p{N}])such\s+as\s*[:,]?\s*$/iu.test(localBefore)
+      || (() => {
+        const likeMatch = findLikeExampleMatch(localBefore + inner);
+        return likeMatch !== null && likeMatch.endIndex <= localBefore.length;
+      })()
+    );
+    if (precededByExample && findSkillSpans(inner).length > 0) {
+      return ' ';
+    }
+    return full;
   });
   const semiParts = splitTopLevel(withoutParens, /^\s*;\s*/);
   const cleaned = semiParts.map((part) => {
-    let depth = 0;
-    for (let i = 0; i < part.length; i += 1) {
-      const ch = part[i];
-      if (ch === '(' || ch === '[') depth += 1;
-      else if ((ch === ')' || ch === ']') && depth > 0) depth -= 1;
-      else if (depth === 0) {
-        const m = EG_INNER_RE.exec(part.slice(i));
-        if (m && m.index === 0) {
-          return part.slice(0, i).replace(/[,;:\-\s]+$/, '').trim();
-        }
-      }
-    }
-    return part.trim();
+    const sentences = splitSentences(part);
+    return sentences.map(stripClauseExamples).filter(Boolean).join('; ');
   }).filter(Boolean);
   return cleaned.join('; ');
 }
@@ -647,7 +760,10 @@ function findSkillSpans(text) {
 
 function classifyGap(gapText) {
   const folded = foldDiacritics(gapText).replace(/\band\s*\/\s*or\b/gi, '__AND_OR__');
-  if (/^\s*,\s*$/.test(folded) || /^\s*,\s*[a-z0-9+#./-]+(?:\s+[a-z0-9+#./-]+){0,2}\s*,\s*$/i.test(folded)) {
+  if (EG_INNER_RE.test(gapText) || SUCH_AS_CUE_RE.test(gapText) || /\blike\b/i.test(folded)) {
+    return null;
+  }
+  if (/^\s*,\s*$/.test(folded) || /^\s*(?:,\s*[a-z0-9+#./-]+(?:\s+[a-z0-9+#./-]+){0,2}){1,2}\s*,\s*$/i.test(folded)) {
     return 'comma';
   }
   if (/^\s*\/\s*$/.test(folded)) {
@@ -655,18 +771,39 @@ function classifyGap(gapText) {
   }
   if (
     /^\s*,?\s*(?:or|hoac|__AND_OR__)\s*$/i.test(folded)
-    || /^\s*,\s*[a-z0-9+#./-]+(?:\s+[a-z0-9+#./-]+){0,2}\s*,\s*(?:or|hoac)\s*$/i.test(folded)
+    || /^\s*(?:,\s*[a-z0-9+#./-]+(?:\s+[a-z0-9+#./-]+){0,2}){1,2}\s*,?\s*(?:or|hoac|__AND_OR__)\s*$/i.test(folded)
     || /^\s*,?\s*(?:or|hoac|__AND_OR__)\s+(?:strong|solid|deep|modern|good|basic|familiarity\s+with|experience\s+with)\s*$/i.test(folded)
   ) {
     return 'or';
   }
-  if (/^\s*,?\s*(?:and|va|&|\+)\s*$/i.test(folded)) {
+  if (
+    /^\s*,?\s*(?:and|va|&|\+)\s*$/i.test(folded)
+    || /^\s*(?:,\s*[a-z0-9+#./-]+(?:\s+[a-z0-9+#./-]+){0,2}){1,2}\s*,?\s*(?:and|va|&|\+)\s*$/i.test(folded)
+  ) {
     return 'and';
   }
   return null;
 }
 
-function extractGroupsFromSpan(span, inheritedCue = false, inheritedSingularOf = false) {
+function sliceLocalPrefix(rawPrefix) {
+  const str = String(rawPrefix ?? '');
+  const masked = str
+    .replace(/\be\.g\./gi, 'e_g_')
+    .replace(/\beg\./gi, 'eg_')
+    .replace(/\bi\.e\./gi, 'i_e_');
+  let lastCut = 0;
+  for (const m of masked.matchAll(/(?:[.;]|\b(?:and|v[aà])\b)/gi)) {
+    lastCut = m.index + m[0].length;
+  }
+  return str.slice(lastCut);
+}
+
+function extractGroupsFromSpan(span, options = {}) {
+  const {
+    inheritedCue = false,
+    inheritedSingularOf = false,
+    inheritedExample = false,
+  } = options;
   const spans = findSkillSpans(span);
   if (spans.length < 2) return [];
 
@@ -703,20 +840,34 @@ function extractGroupsFromSpan(span, inheritedCue = false, inheritedSingularOf =
       if (PAIRED_PREP_RE.test(nextGap)) continue;
     }
 
+    const prevChainEnd = ci === 0
+      ? 0
+      : chains[ci - 1].items[chains[ci - 1].items.length - 1].end;
     const firstStart = chain.items[0].start;
     const lastEnd = chain.items[chain.items.length - 1].end;
-    const prefix = foldDiacritics(span.slice(Math.max(0, firstStart - 80), firstStart));
-    const localPrefix = prefix.replace(/^.*(?:[.;]|\b(?:and|va)\b)/, '');
+    const rawPrefix = span.slice(Math.max(prevChainEnd, firstStart - 80), firstStart);
+    const localRawPrefix = sliceLocalPrefix(rawPrefix);
+    const localPrefix = foldDiacritics(localRawPrefix);
     const suffix = foldDiacritics(span.slice(lastEnd, lastEnd + 60));
 
     const hasOr = chain.gaps.includes('or');
     const hasAnd = chain.gaps.includes('and');
     const hasTrailingOr = TRAILING_OR_RE.test(suffix);
-    const hasChoiceCue = inheritedCue || CHOICE_CUE_RE.test(localPrefix);
-    const hasSingularOf = inheritedSingularOf || SINGULAR_OF_CUE_RE.test(localPrefix);
+    const hasChoiceCue = (ci === 0 && inheritedCue) || CHOICE_CUE_RE.test(localPrefix);
+    const hasSingularOf = (ci === 0 && inheritedSingularOf) || SINGULAR_OF_CUE_RE.test(localPrefix);
+    const likeMatch = findLikeExampleMatch(localRawPrefix + span.slice(firstStart));
+    const hasExampleCue = (ci === 0 && inheritedExample)
+      || EG_INNER_RE.test(localRawPrefix)
+      || SUCH_AS_CUE_RE.test(localRawPrefix)
+      || (likeMatch !== null && likeMatch.endIndex <= localRawPrefix.length);
+    const singleTrailingAnd = hasAnd
+      && !hasOr
+      && chain.gaps.filter((g) => g === 'and').length === 1
+      && chain.gaps[chain.gaps.length - 1] === 'and';
 
     const accepted = (!hasAnd && (hasOr || hasTrailingOr || hasChoiceCue))
-      || (hasAnd && !hasOr && !hasTrailingOr && hasSingularOf && chain.gaps.filter((g) => g === 'and').length === 1 && chain.gaps[chain.gaps.length - 1] === 'and');
+      || (singleTrailingAnd && !hasTrailingOr && hasSingularOf)
+      || (hasExampleCue && (!hasAnd || singleTrailingAnd));
 
     if (!accepted) continue;
 
@@ -728,67 +879,119 @@ function extractGroupsFromSpan(span, inheritedCue = false, inheritedSingularOf =
       unique.push(item.entry);
     }
     if (unique.length >= 2) {
-      groups.push(unique);
+      groups.push({ entries: unique, start: firstStart, end: lastEnd, isExample: hasExampleCue });
     }
   }
   return groups;
 }
 
-function extractAlternativeGroupsFromLine(rawLine) {
-  const masked = String(rawLine ?? '')
-    .normalize('NFC')
+function extractGroupMatchesFromLine(rawLine) {
+  const normalized = String(rawLine ?? '').normalize('NFC');
+  const masked = normalized
     .replace(/https?:\/\/\S+/gi, (match) => ' '.repeat(match.length))
     .replace(/\bci\/cd\b/gi, 'ci-cd')
     .replace(/\be\.g\./gi, '\u0001eg\u0001')
-    .replace(/\bi\.e\./gi, 'ie  ');
+    .replace(/\beg\./gi, '\u0001eg')
+    .replace(/\bi\.e\./gi, '\u0001ie\u0001');
 
-  const sentences = masked.split(/(?:\.\s+(?=[A-Z0-9])|;\s*)/).map((s) => s.replaceAll('\u0001eg\u0001', 'e.g.'));
+  const sentenceRanges = [];
+  const sepRe = /(?:\.\s+(?=[A-Z0-9])|;\s*)/g;
+  let lastStart = 0;
+  for (const m of masked.matchAll(sepRe)) {
+    sentenceRanges.push({ start: lastStart, end: m.index });
+    lastStart = m.index + m[0].length;
+  }
+  sentenceRanges.push({ start: lastStart, end: masked.length });
+
   const results = [];
-  for (const sentence of sentences) {
+  for (const range of sentenceRanges) {
+    const sentence = masked
+      .slice(range.start, range.end)
+      .replaceAll('\u0001eg\u0001', 'e.g.')
+      .replaceAll('\u0001eg', 'eg.')
+      .replaceAll('\u0001ie\u0001', 'i.e.');
     if (!sentence.trim()) continue;
-    const parenSpans = [];
-    let depth = 0;
-    let openIdx = -1;
+
+    const bracketSpans = [];
+    const stack = [];
     for (let i = 0; i < sentence.length; i += 1) {
       const ch = sentence[i];
-      if (ch === '(') {
-        if (depth === 0) openIdx = i;
-        depth += 1;
-      } else if (ch === ')') {
-        if (depth > 0) {
-          depth -= 1;
-          if (depth === 0 && openIdx >= 0) {
-            parenSpans.push({ openIdx, closeIdx: i, inner: sentence.slice(openIdx + 1, i) });
-            openIdx = -1;
+      if (ch === '(' || ch === '[') {
+        stack.push({ openChar: ch, openIdx: i });
+      } else if (ch === ')' || ch === ']') {
+        const expectedOpen = ch === ')' ? '(' : '[';
+        if (stack.length > 0 && stack[stack.length - 1].openChar === expectedOpen) {
+          const top = stack.pop();
+          if (stack.length === 0) {
+            bracketSpans.push({ openIdx: top.openIdx, closeIdx: i, inner: sentence.slice(top.openIdx + 1, i) });
           }
         }
       }
     }
 
     const replacedRanges = [];
-    for (const ps of parenSpans) {
-      if (EG_INNER_RE.test(ps.inner)) {
-        const beforeEg = ps.inner.slice(0, EG_INNER_RE.exec(ps.inner).index).replace(/[,;:\s]+$/, '').trim();
-        if (beforeEg) {
-          const beforeSkills = new Set(findSkillSpans(beforeEg).map((sp) => sp.entry.canonical));
+    for (const ps of bracketSpans) {
+      const rawBefore = sentence.slice(Math.max(0, ps.openIdx - 80), ps.openIdx);
+      const localRawBefore = sliceLocalPrefix(rawBefore);
+      const localFoldedBefore = foldDiacritics(localRawBefore);
+      const inheritedCue = CHOICE_CUE_RE.test(localFoldedBefore);
+      const inheritedSingularOf = SINGULAR_OF_CUE_RE.test(localFoldedBefore);
+      const endsWithExampleCue = (
+        new RegExp(`(?:^|[^\\p{L}\\p{N}])${EG_CUE_SRC}\\s*[:,]?\\s*$`, 'iu').test(localRawBefore)
+        || /(?:^|[^\p{L}\p{N}])such\s+as\s*[:,]?\s*$/iu.test(localRawBefore)
+        || (() => {
+          const likeMatch = findLikeExampleMatch(localRawBefore + ps.inner);
+          return likeMatch !== null && likeMatch.endIndex <= localRawBefore.length;
+        })()
+      );
+
+      const exMatch = findFirstExampleIntroducer(ps.inner);
+      if (exMatch) {
+        const beforeEx = ps.inner.slice(0, exMatch.index).replace(/[,;:\s]+$/, '');
+        if (beforeEx.trim()) {
+          const beforeSkills = new Set(findSkillSpans(beforeEx).map((sp) => sp.entry.canonical));
           if (beforeSkills.size >= 2) {
-            const before = foldDiacritics(sentence.slice(Math.max(0, ps.openIdx - 80), ps.openIdx));
-            const localBefore = before.replace(/^.*(?:[.;]|\b(?:and|va)\b)/, '');
-            const inheritedCue = CHOICE_CUE_RE.test(localBefore);
-            const inheritedSingularOf = SINGULAR_OF_CUE_RE.test(localBefore);
-            results.push(...extractGroupsFromSpan(beforeEg, inheritedCue, inheritedSingularOf));
+            for (const g of extractGroupsFromSpan(beforeEx, {
+              inheritedCue,
+              inheritedSingularOf,
+              inheritedExample: endsWithExampleCue,
+            })) {
+              results.push({
+                entries: g.entries,
+                start: range.start + ps.openIdx + 1 + g.start,
+                end: range.start + ps.openIdx + 1 + g.end,
+                isExample: g.isExample,
+              });
+            }
           }
+        }
+        const afterEx = ps.inner.slice(exMatch.endIndex);
+        for (const g of extractGroupsFromSpan(afterEx, { inheritedExample: true })) {
+          results.push({
+            entries: g.entries,
+            start: range.start + ps.openIdx + 1 + exMatch.endIndex + g.start,
+            end: range.start + ps.openIdx + 1 + exMatch.endIndex + g.end,
+            isExample: g.isExample,
+          });
         }
         replacedRanges.push({ start: ps.openIdx, end: ps.closeIdx + 1 });
         continue;
       }
+
       const innerSkillKeys = new Set(findSkillSpans(ps.inner).map((sp) => sp.entry.canonical));
       if (innerSkillKeys.size < 2) continue;
-      const before = foldDiacritics(sentence.slice(Math.max(0, ps.openIdx - 80), ps.openIdx));
-      const localBefore = before.replace(/^.*(?:[.;]|\b(?:and|va)\b)/, '');
-      const inheritedCue = CHOICE_CUE_RE.test(localBefore);
-      const inheritedSingularOf = SINGULAR_OF_CUE_RE.test(localBefore);
-      results.push(...extractGroupsFromSpan(ps.inner, inheritedCue, inheritedSingularOf));
+      for (const g of extractGroupsFromSpan(ps.inner, {
+        inheritedCue,
+        inheritedSingularOf,
+        inheritedExample: endsWithExampleCue,
+      })) {
+        results.push({
+          entries: g.entries,
+          start: range.start + ps.openIdx + 1 + g.start,
+          end: range.start + ps.openIdx + 1 + g.end,
+          isExample: g.isExample,
+        });
+      }
       replacedRanges.push({ start: ps.openIdx, end: ps.closeIdx + 1 });
     }
 
@@ -796,17 +999,27 @@ function extractAlternativeGroupsFromLine(rawLine) {
     if (replacedRanges.length > 0) {
       let rebuilt = '';
       let cursor = 0;
-      for (const range of replacedRanges) {
-        rebuilt += sentence.slice(cursor, range.start) + ' ';
-        cursor = range.end;
+      for (const rr of replacedRanges) {
+        rebuilt += sentence.slice(cursor, rr.start) + ' '.repeat(rr.end - rr.start);
+        cursor = rr.end;
       }
       rebuilt += sentence.slice(cursor);
       outer = rebuilt;
     }
-    outer = stripExampleClauses(outer);
-    results.push(...extractGroupsFromSpan(outer, false, false));
+    for (const g of extractGroupsFromSpan(outer)) {
+      results.push({
+        entries: g.entries,
+        start: range.start + g.start,
+        end: range.start + g.end,
+        isExample: g.isExample,
+      });
+    }
   }
   return results;
+}
+
+function extractAlternativeGroupsFromLine(rawLine) {
+  return extractGroupMatchesFromLine(rawLine).map((g) => g.entries);
 }
 
 const EMBEDDED_HEADING_SRC = [
@@ -835,7 +1048,7 @@ const EMBEDDED_HEADING_SRC = [
   'T[aạ]i\\s+sao\\s+b[aạ]n\\s+s[eẽ]\\s+y[eê]u\\s+th[ií]ch\\s+l[aà]m\\s+vi[eệ]c\\s+t[aạ]i\\s+[đd][aâ]y',
 ].join('|');
 const EMBEDDED_HEADING_RE = new RegExp(`(?:^|(?<=[.!?;])\\s+)(${EMBEDDED_HEADING_SRC})(\\s*[:：]|\\.(?=\\s|$))`, 'giu');
-const SENTENCE_PROTECT_RE = /https?:\/\/\S+|\b(?:e\.g\.|i\.e\.|etc\.|vs\.)|(?:^|(?<=[^\w.]))\.NET\b|\b(?:Node|Next|Vue|React|Express|Nuxt|Nest|Three|D3|Chart)\.js\b|\d+\.\d+/gi;
+const SENTENCE_PROTECT_RE = /https?:\/\/\S+|\b(?:e\.g\.|eg\.|i\.e\.|etc\.|vs\.)|(?:^|(?<=[^\w.]))\.NET\b|\b(?:Node|Next|Vue|React|Express|Nuxt|Nest|Three|D3|Chart)\.js\b|\d+\.\d+/gi;
 
 function splitSentences(text) {
   const trimmed = String(text ?? '').trim();
@@ -947,8 +1160,13 @@ export function extractJobTags({ title = '', description = null } = {}) {
       mustHaveGroupEvidence.set(key, { priority: SECTION_EVIDENCE_PRIORITY[sec] ?? 0, section: sec, excerpt });
     }
   };
+  const standaloneReqKeys = new Set();
+  const standaloneBodyCounts = new Map();
   for (const { entry } of titleFound) {
-    if (entry.kind === 'skill') addMustHaveGroup([entry], 'title', titleExcerpt);
+    if (entry.kind === 'skill') {
+      addMustHaveGroup([entry], 'title', titleExcerpt);
+      standaloneReqKeys.add(entry.canonical);
+    }
   }
 
   const unverifiedRequirements = [];
@@ -1091,11 +1309,25 @@ export function extractJobTags({ title = '', description = null } = {}) {
         for (const altEntries of extractAlternativeGroupsFromLine(targetLine)) {
           addCandidateAltGroup(altEntries, lineSection, lineExcerpt);
         }
+        const nonExampleGroupSpans = extractGroupMatchesFromLine(nonExampleTarget).filter((g) => !g.isExample);
+        const seenLineStandalone = new Set();
+        for (const sp of findSkillSpans(nonExampleTarget)) {
+          const inGroup = nonExampleGroupSpans.some((g) => sp.start >= g.start && sp.end <= g.end);
+          if (inGroup) continue;
+          const key = sp.entry.canonical;
+          if (lineSection === 'requirements') {
+            standaloneReqKeys.add(key);
+          } else if (!seenLineStandalone.has(key)) {
+            seenLineStandalone.add(key);
+            standaloneBodyCounts.set(key, (standaloneBodyCounts.get(key) ?? 0) + 1);
+          }
+        }
       }
 
       const lineSkills = foundOnLine.map((item) => item.entry).filter((entry) => entry.kind === 'skill');
+      const hasExampleOnLine = EXAMPLE_CUE_RE.test(foldedTarget) || EXAMPLE_CUE_RE.test(foldedRaw) || findLikeExampleMatch(targetLine) !== null;
       let extractedGeneralExp = false;
-      if (!isOptional && (lineSection === 'requirements' || isMandatoryLine)) {
+      if (!isOptional && !hasExampleOnLine && (lineSection === 'requirements' || isMandatoryLine)) {
         const minYears = extractExperienceYears(targetLine);
         if (minYears !== null) {
           if (lineSkills.length > 0) {
@@ -1180,8 +1412,17 @@ export function extractJobTags({ title = '', description = null } = {}) {
     }
   }
 
+  const standaloneSkillKeys = new Set(standaloneReqKeys);
+  for (const [key, count] of standaloneBodyCounts) {
+    if (count >= MIN_BODY_COUNT) standaloneSkillKeys.add(key);
+  }
+  for (const group of mustHaveGroups) {
+    if (group.length === 1) standaloneSkillKeys.add(canonicalTagKey(group[0]));
+  }
+
   const pickedKeys = new Set(picked.map((entry) => entry.canonical));
   const keptAltGroups = candidateAltGroups.filter((group) => {
+    if (group.keys.every((k) => standaloneSkillKeys.has(k))) return false;
     const matchedInPicked = group.keys.filter((k) => pickedKeys.has(k)).length;
     if (group.section === 'requirements') return matchedInPicked >= 1;
     if (group.section === 'body') return matchedInPicked >= 2;
@@ -1196,6 +1437,7 @@ export function extractJobTags({ title = '', description = null } = {}) {
   }
 
   const requirements = [];
+  const seenReqSkillKeys = new Set();
   for (const group of mustHaveGroups) {
     const canonicalKeys = group.map(canonicalTagKey);
     const key = [...canonicalKeys].sort().join('|');
@@ -1210,8 +1452,14 @@ export function extractJobTags({ title = '', description = null } = {}) {
       minYears: null,
       excerpt: ev?.excerpt ?? null,
     });
+    if (group.length === 1) {
+      seenReqSkillKeys.add(canonicalKeys[0]);
+    } else {
+      for (const k of canonicalKeys) {
+        if (!standaloneSkillKeys.has(k)) seenReqSkillKeys.add(k);
+      }
+    }
   }
-  const seenReqSkillKeys = new Set(seenMustHave);
   for (const g of keptAltGroups) {
     const key = [...g.keys].sort().join('|');
     if (!seenGroupKeys.has(key)) {
@@ -1227,7 +1475,9 @@ export function extractJobTags({ title = '', description = null } = {}) {
         excerpt: g.excerpt ?? null,
       });
     }
-    for (const k of g.keys) seenReqSkillKeys.add(k);
+    for (const k of g.keys) {
+      if (!standaloneSkillKeys.has(k)) seenReqSkillKeys.add(k);
+    }
   }
   for (const entry of picked) {
     if (seenReqSkillKeys.has(entry.canonical)) continue;
