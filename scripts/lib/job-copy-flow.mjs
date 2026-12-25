@@ -264,6 +264,7 @@ export function planJobCopy(home, jobId, listCvs, { unattended = false, allowSam
         timeZone,
         allowUnknownWorkType: true,
         allowFirmLimits: false,
+        allowGapApproval: true,
       });
       blockers = [
         evaluation.jobGate,

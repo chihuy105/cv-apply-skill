@@ -189,7 +189,7 @@ function hasOpenPendingOrClaim(home, id) {
   }
 }
 
-export function loadContext(home, requestedId, { now, timeZone, requireLock, checkPacing = false, liveAccount = null, approvePlan = undefined, allowClaimedInbox = false, runId = null, itviecContext = null }) {
+export function loadContext(home, requestedId, { now, timeZone, requireLock, checkPacing = false, liveAccount = null, approvePlan = undefined, allowClaimedInbox = false, runId = null, itviecContext = null, scheduledRun = process.env.CV_APPLY_SCHEDULED_RUN === '1' || process.env.CV_APPLY_SCHEDULED_CHECK === '1' }) {
   const cleanRunId = normalizeRunId(runId);
   const hasItviecContext = itviecContext !== null && itviecContext !== undefined;
   const jobsDoc = readDocument(home, 'jobs');
@@ -255,6 +255,9 @@ export function loadContext(home, requestedId, { now, timeZone, requireLock, che
       throw sendStopError('materials-changed', 'The CVBuilderKit job inbox approval changed or expired since the apply plan was prepared; run inbox verify and apply prepare again.');
     }
   }
+  if (plan.gapApproval && (plan.mode === 'auto' || plan.inboxApproval?.remoteSend || scheduledRun)) {
+    throw sendStopError('materials-changed', 'One-job gap approvals are allowed only on watched runs.');
+  }
   const pendingDoc = readOptionalDocument(home, 'pending');
   const evaluation = evaluateGates({
     home,
@@ -273,6 +276,7 @@ export function loadContext(home, requestedId, { now, timeZone, requireLock, che
     preferredRouteId: plan.route?.id ?? null,
     inboxApproval: plan.inboxApproval ?? null,
     itviecContext,
+    scheduledRun,
   });
 
   if (evaluation.cvDecisionRecomputed && evaluation.cvDecision) {
@@ -288,6 +292,9 @@ export function loadContext(home, requestedId, { now, timeZone, requireLock, che
       ? itviecFormPage({ canonicalUrl: evaluation.route.url, applyUrl: evaluation.form?.readFrom ?? null })
       : formPage(evaluation.route);
 
+  if ((plan.gapApproval?.approvalSha256 ?? null) !== (evaluation.gapApproval?.approvalSha256 ?? null)) {
+    throw sendStopError('materials-changed', 'The one-job gap approval changed or was removed since the apply plan was prepared; run apply prepare again.');
+  }
   const failures = evaluation.gates.filter((gate) => !gate.ok).map((gate) => gate.reason);
   if (failures.length > 0) {
     throw sendStopError(gateFailureCode(evaluation.gates), failures.join(' '));
@@ -1026,6 +1033,21 @@ function reviewOutput(ctx, result, snapshot, step, shots, screenSha256 = null) {
       pdf: plan.pdf.name,
       pages: plan.pdf.pages,
     },
+    ...(plan.gapApproval ? {
+      cvMatch: {
+        overlapPercent: plan.cvDecision?.overlapPercent ?? null,
+        missingSkills: Array.isArray(plan.cvDecision?.missingSkills) ? plan.cvDecision.missingSkills : [],
+        missingMustHaves: Array.isArray(plan.cvDecision?.missingMustHaves) ? plan.cvDecision.missingMustHaves : [],
+      },
+      gapApproval: {
+        jobId: plan.gapApproval.jobId,
+        profileId: plan.gapApproval.profileId,
+        cvId: plan.gapApproval.cvId,
+        approvedAt: plan.gapApproval.approvedAt,
+        acceptedSkills: plan.gapApproval.acceptedSkills,
+        acceptedRules: plan.gapApproval.acceptedRules,
+      },
+    } : {}),
     applicant: plan.applicant,
     fields: result.rows,
     leftEmpty: result.optional.map((entry) => ({ label: entry.label.slice(0, 300), required: false })),
@@ -1077,6 +1099,8 @@ export function reviewWithToken(home, ctx, result, snapshot, step, now, shots, s
     screenSha256: out.screenSha256,
     screenshots: out.screenshots,
     cv: out.cv,
+    ...(out.cvMatch ? { cvMatch: out.cvMatch } : {}),
+    ...(out.gapApproval ? { gapApproval: out.gapApproval } : {}),
     fields: out.fields.map(redactReviewField),
     fieldSummary: {
       total: out.fields.length,

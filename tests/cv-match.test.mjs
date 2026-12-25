@@ -30,7 +30,7 @@ import {
 import { forgetDescription, pruneDescriptions, showJob, writeJobDescription } from '../scripts/lib/descriptions.mjs';
 import { prepareHandoff } from '../scripts/lib/handoff.mjs';
 import { extractFitPayload, planInboxPush } from '../scripts/lib/inbox.mjs';
-import { extractJobTags, readJobTags } from '../scripts/lib/job-tags.mjs';
+import { canonicalTagKey, extractJobTags, readJobTags } from '../scripts/lib/job-tags.mjs';
 import { addLocalCv, readLocalCv } from '../scripts/lib/local-cv.mjs';
 import { mergeJobs } from '../scripts/lib/jobs.mjs';
 import { readOwnPdf } from '../scripts/lib/pdf.mjs';
@@ -2704,7 +2704,7 @@ test('either/or skill groups score as one requirement unit across matchCvTags, d
 });
 
 test('may also have headings, optional lines, scope reset, and stale v5->v6 upgrade preserve manual requirements', (t) => {
-  assert.equal(CV_MATCH_RULES_VERSION, 7);
+  assert.equal(CV_MATCH_RULES_VERSION, 8);
 
   const headingVariants = [
     'Strong candidates may also have:',
@@ -2980,7 +2980,7 @@ test('F38 and F39: missing must-haves hold with plain reasons, ranking prefers a
     { now: NOW },
   );
   assert.equal(recomputedV7.recomputed, true);
-  assert.equal(recomputedV7.decision.rulesVersion, 7);
+  assert.equal(recomputedV7.decision.rulesVersion, CV_MATCH_RULES_VERSION);
   assert.equal(recomputedV7.decision.action, 'hold');
   assert.equal(recomputedV7.decision.holdKind, 'missing-must-have');
 
@@ -3014,4 +3014,187 @@ test('F38 and F39: missing must-haves hold with plain reasons, ranking prefers a
   assert.equal(tagless.holdKind, 'no-job-tags');
   assert.match(tagless.holdReason, /no recognizable job tags/i);
   assert.equal(readDocument(home, 'jobs').jobs['greenhouse:9005'].cvDecision.overlapPercent, null);
+});
+
+test('SQL/NoSQL one-way matching, and/or clause parsing, and v7->v8 recompute', (t) => {
+  assert.notEqual(canonicalTagKey('sql'), canonicalTagKey('postgresql'));
+  assert.notEqual(canonicalTagKey('sql'), canonicalTagKey('sql server'));
+  assert.notEqual(canonicalTagKey('sql'), canonicalTagKey('nosql'));
+
+  for (const cvDb of ['PostgreSQL', 'MySQL', 'SQL Server', 'MSSQL', 'SQLite']) {
+    const matched = matchCvTags({
+      cvTags: ['Python', cvDb],
+      jobTags: ['python', 'sql'],
+      mustHaveTags: ['sql'],
+    });
+    assert.equal(matched.matches, true, `Expected ${cvDb} to satisfy sql`);
+    assert.deepEqual(matched.missingMustHaves, []);
+    const sqlReq = matched.fitSummary.requirements.find((r) => r.label === 'sql');
+    assert.equal(sqlReq.status, 'met');
+    assert.equal(sqlReq.evidence.cvEvidence, `Saved CV tag: ${cvDb}`);
+    assert.equal(matched.cvTagCount, 2);
+  }
+
+  for (const nosqlDb of ['MongoDB', 'Redis', 'DynamoDB', 'NoSQL']) {
+    const unmatched = matchCvTags({
+      cvTags: ['Python', nosqlDb],
+      jobTags: ['python', 'sql'],
+      mustHaveTags: ['sql'],
+    });
+    assert.equal(unmatched.matches, false, `Expected ${nosqlDb} alone NOT to satisfy plain sql`);
+    assert.deepEqual(unmatched.missingMustHaves, ['sql']);
+  }
+
+  for (const cvTag of ['SQL', 'MySQL']) {
+    const reverse = matchCvTags({
+      cvTags: ['Python', cvTag],
+      jobTags: ['python', 'postgresql'],
+      mustHaveTags: ['postgresql'],
+    });
+    assert.equal(reverse.matches, false, `Expected CV ${cvTag} NOT to satisfy PostgreSQL`);
+    assert.deepEqual(reverse.missingMustHaves, ['postgresql']);
+  }
+
+  for (const line of [
+    'Requirements:\n- Must have SQL and/or NoSQL',
+    'Requirements:\n- Must have SQL and / or NoSQL',
+    'Requirements:\n- Must have Python, SQL and/or NoSQL, Docker',
+  ]) {
+    const parsed = extractJobTags({ title: 'Backend Engineer', description: line });
+    assert.equal(
+      parsed.mustHaveGroups.some((g) => g.includes('sql') && g.includes('nosql') && g.length === 2),
+      true,
+      `Expected either-or [sql, nosql] group for: ${line}`,
+    );
+    const pgMatch = matchCvTags({
+      cvTags: ['Python', 'PostgreSQL', 'Docker'],
+      jobTags: parsed.tags,
+      mustHaveTags: parsed.mustHaveTags,
+      mustHaveGroups: parsed.mustHaveGroups,
+    });
+    assert.deepEqual(pgMatch.missingMustHaves, []);
+    const mongoMatch = matchCvTags({
+      cvTags: ['Python', 'MongoDB', 'Docker'],
+      jobTags: parsed.tags,
+      mustHaveTags: parsed.mustHaveTags,
+      mustHaveGroups: parsed.mustHaveGroups,
+    });
+    assert.deepEqual(mongoMatch.missingMustHaves, []);
+    const neitherMatch = matchCvTags({
+      cvTags: ['Python', 'Docker'],
+      jobTags: parsed.tags,
+      mustHaveTags: parsed.mustHaveTags,
+      mustHaveGroups: parsed.mustHaveGroups,
+    });
+    assert.deepEqual(neitherMatch.missingMustHaves, ['sql or nosql']);
+  }
+
+  const sqlServerParsed = extractJobTags({
+    title: 'Backend Engineer',
+    description: 'Requirements:\n- Must have SQL Server and MS SQL',
+  });
+  assert.equal(sqlServerParsed.mustHaveTags.includes('sql server'), true);
+  assert.equal(sqlServerParsed.mustHaveTags.includes('sql'), false);
+
+  const home = makeHome(t);
+  updateDocument(home, 'profiles', (doc) => {
+    doc.profiles = [{
+      id: 'ai-eng',
+      name: 'AI Engineer',
+      cvId: 'cv-ai',
+      cvTitle: 'AI Engineer',
+      tags: ['Python', 'LLM', 'RAG', 'PostgreSQL', 'Docker'],
+      cvUpdatedAt: NOW,
+      search: { keywords: ['AI Engineer'], workTypes: ['hybrid'] },
+    }];
+  });
+  updateDocument(home, 'jobs', (doc) => {
+    const job = {
+      id: 'greenhouse:9100',
+      source: 'greenhouse',
+      sourceId: '9100',
+      title: 'AI Engineer',
+      company: 'TestCo',
+      status: 'new',
+      workType: 'hybrid',
+    };
+    writeJobDescription(
+      home,
+      job,
+      'Requirements\n- Must have Python, LLM, RAG, LangGraph, SQL, Docker',
+      { source: 'detail-page', now: NOW },
+    );
+    doc.jobs['greenhouse:9100'] = job;
+  });
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs['greenhouse:9100'].cvDecision = {
+      ...buildCvDecisionRecord(home, readDocument(home, 'profiles'), doc.jobs['greenhouse:9100'], {
+        action: 'hold',
+        holdKind: 'missing-must-have',
+        cvId: null,
+        profileId: null,
+        overlapPercent: 66.67,
+        jobTags: ['python', 'llm', 'rag', 'langgraph', 'sql', 'docker'],
+        mustHaveTags: ['python', 'llm', 'rag', 'langgraph', 'sql', 'docker'],
+        missingMustHaves: ['langgraph', 'sql'],
+      }, NOW),
+      rulesVersion: 7,
+    };
+  });
+  const recomputedV8 = resolveCvDecision(
+    home,
+    readDocument(home, 'profiles'),
+    readDocument(home, 'jobs').jobs['greenhouse:9100'],
+    { now: NOW },
+  );
+  assert.equal(recomputedV8.recomputed, true);
+  assert.equal(recomputedV8.decision.rulesVersion, 8);
+  assert.equal(recomputedV8.decision.action, 'hold');
+  assert.equal(recomputedV8.decision.holdKind, 'missing-must-have');
+  assert.deepEqual(recomputedV8.decision.missingMustHaves, ['langgraph']);
+
+  // LARION real framework + data lines satisfied by LangChain + PostgreSQL/MongoDB
+  const larionDesc = [
+    'Requirements',
+    '- Experience designing agentic workflows with at least one framework (LangChain, LangGraph, LlamaIndex, Semantic Kernel, or equivalent)',
+    '- Strong data foundations: SQL and/or NoSQL, data processing, and data quality.',
+  ].join('\n');
+  for (const heading of ['Requirements', 'Must-haves']) {
+    const extracted = extractJobTags({
+      title: 'AI Engineer',
+      description: larionDesc.replace('Requirements', heading),
+    });
+    for (const dbTag of ['PostgreSQL', 'MongoDB']) {
+      const res = matchCvTags({
+        cvTags: ['LangChain', dbTag],
+        jobTags: extracted.tags,
+        mustHaveTags: extracted.mustHaveTags,
+        mustHaveGroups: extracted.mustHaveGroups,
+        alternativeGroups: extracted.alternativeGroups,
+        requirements: extracted.requirements,
+      });
+      assert.equal(res.matches, true, `${heading} with ${dbTag}: ${JSON.stringify(res)}`);
+      assert.deepEqual(res.missingMustHaves, []);
+      assert.equal(res.missingSkills.includes('langgraph'), false);
+    }
+  }
+
+  // Accenture e.g. agent frameworks never block a Python CV as missing must-haves
+  const accentureTags = extractJobTags({
+    title: 'AI Engineer',
+    description: [
+      'Must-haves',
+      '- Must have Python (e.g. LangGraph, CrewAI, AutoGen, Semantic Kernel, Claude Agent SDK)',
+      '- e.g. LangGraph, CrewAI, AutoGen, Semantic Kernel, Claude Agent SDK',
+    ].join('\n'),
+  });
+  const accentureMatch = matchCvTags({
+    cvTags: ['Python'],
+    jobTags: accentureTags.tags,
+    mustHaveTags: accentureTags.mustHaveTags,
+    mustHaveGroups: accentureTags.mustHaveGroups,
+    alternativeGroups: accentureTags.alternativeGroups,
+    requirements: accentureTags.requirements,
+  });
+  assert.deepEqual(accentureMatch.missingMustHaves, []);
 });

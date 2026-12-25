@@ -756,3 +756,109 @@ test('F39 single-line collapsed descriptions expand embedded headings and split 
   assert.equal(multiLineScoped.mustHaveTags.includes('ios'), false);
   assert.equal(multiLineScoped.mustHaveTags.includes('android'), false);
 });
+
+test('any-of framework lists, LARION data/framework lines, and e.g./for example lists never emit solo must-haves', () => {
+  const larionLine = '- Experience designing agentic workflows with at least one framework (LangChain, LangGraph, LlamaIndex, Semantic Kernel, or equivalent)';
+  const larionDataLine = '- Strong data foundations: SQL and/or NoSQL, data processing, and data quality.';
+
+  for (const heading of ['Requirements', 'Must-haves']) {
+    const parsed = extractJobTags({
+      title: 'AI Engineer',
+      description: [heading, larionLine, larionDataLine].join('\n'),
+    });
+    assert.equal(
+      parsed.alternativeGroups.some((g) => g.includes('langchain') && g.includes('langgraph') && g.includes('llamaindex') && g.includes('semantic kernel')),
+      true,
+      `${heading}: expected full framework alternativeGroup, got ${JSON.stringify(parsed.alternativeGroups)}`,
+    );
+    if (heading === 'Must-haves') {
+      assert.equal(parsed.mustHaveTags.includes('langgraph'), true);
+      assert.equal(parsed.mustHaveTags.includes('langchain'), true);
+      assert.deepEqual(parsed.mustHaveGroups, [
+        ['langchain', 'langgraph', 'llamaindex', 'semantic kernel'],
+        ['sql', 'nosql'],
+      ]);
+    } else {
+      assert.deepEqual(parsed.mustHaveGroups, []);
+      assert.deepEqual(parsed.mustHaveTags, []);
+      assert.equal(
+        parsed.alternativeGroups.some((g) => g.includes('sql') && g.includes('nosql') && g.length === 2),
+        true,
+        `expected [sql, nosql] alternativeGroup, got ${JSON.stringify(parsed.alternativeGroups)}`,
+      );
+    }
+  }
+
+  // Lists with one of, any of, such as, or equivalent (including single known vocab skill + unlisted tools)
+  const anyOfLines = [
+    '- Experience with one of: LangChain, LangGraph, LlamaIndex',
+    '- Familiarity with any of LangChain, LangGraph, Semantic Kernel',
+    '- Frameworks such as LangChain, LangGraph, LlamaIndex',
+    '- Experience with LangChain, LangGraph, or equivalent',
+  ];
+  for (const line of anyOfLines) {
+    const reqParsed = extractJobTags({ title: 'AI Engineer', description: `Requirements\n${line}` });
+    assert.deepEqual(reqParsed.mustHaveGroups, [], `${line} (Requirements)`);
+    assert.equal(reqParsed.alternativeGroups.length, 1, `${line} (Requirements) altGroups`);
+    assert.equal(reqParsed.alternativeGroups[0].includes('langchain'), true);
+    assert.equal(reqParsed.alternativeGroups[0].includes('langgraph'), true);
+
+    const strictParsed = extractJobTags({ title: 'AI Engineer', description: `Must-haves\n${line}` });
+    assert.equal(
+      strictParsed.mustHaveGroups.some((g) => g.length === 1 && g[0] === 'langgraph'),
+      false,
+      `${line} (Must-haves) must never emit solo langgraph`,
+    );
+  }
+
+  const singleKnownAnyOfLines = [
+    '- Experience designing agentic workflows with at least one framework (LangGraph, CustomTool, or equivalent)',
+    '- Experience with one of LangGraph, CustomTool',
+    '- Experience with any of LangGraph, CustomTool',
+    '- Frameworks such as LangGraph, CustomTool',
+    '- Experience with LangGraph, CustomTool, or equivalent',
+  ];
+  for (const line of singleKnownAnyOfLines) {
+    for (const heading of ['Requirements', 'Must-haves']) {
+      const parsed = extractJobTags({ title: 'AI Engineer', description: `${heading}\n${line}` });
+      assert.deepEqual(parsed.mustHaveGroups, [], `${heading} ${line}`);
+      assert.deepEqual(parsed.mustHaveTags, [], `${heading} ${line}`);
+    }
+  }
+
+  // Accenture on ITviec e.g. / eg / for example variants
+  const exampleLines = [
+    '- e.g. LangGraph, CrewAI, AutoGen, Semantic Kernel, Claude Agent SDK',
+    '- Agent frameworks (e.g., LangGraph, CrewAI, AutoGen, Semantic Kernel, Claude Agent SDK)',
+    '- Agent frameworks [e.g: LangGraph, CrewAI, AutoGen]',
+    '- Agent frameworks (e.g LangGraph, CrewAI)',
+    '- Agent frameworks (eg. LangGraph, CrewAI)',
+    '- Agent frameworks, eg, LangGraph, CrewAI',
+    '- Agent frameworks (E.g. LangGraph, CrewAI)',
+    '- Agent frameworks, for example LangGraph, CrewAI, AutoGen',
+    '- Proficiency in e.g. LangGraph, CrewAI, AutoGen',
+  ];
+  for (const line of exampleLines) {
+    for (const heading of ['Requirements', 'Must-haves', 'Required']) {
+      const parsed = extractJobTags({ title: 'AI Engineer', description: `${heading}\n${line}` });
+      assert.deepEqual(parsed.mustHaveGroups, [], `${heading} ${line}`);
+      assert.deepEqual(parsed.mustHaveTags, [], `${heading} ${line}`);
+    }
+  }
+
+  // Mandatory skill before (e.g. ...) stays intact without turning example items into must-haves
+  const mixedStrict = extractJobTags({
+    title: 'AI Engineer',
+    description: [
+      'Must-haves',
+      '- Python (e.g. LangGraph, CrewAI)',
+      '- Must have Docker, e.g. Kubernetes',
+      'Requirements',
+      '- Proficiency in Python (e.g. LangGraph, CrewAI)',
+      '- Python (e.g. LangGraph) or Go',
+    ].join('\n'),
+  });
+  assert.deepEqual(mixedStrict.mustHaveGroups, [['python'], ['docker']]);
+  assert.deepEqual(mixedStrict.mustHaveTags, ['python', 'docker']);
+  assert.deepEqual(mixedStrict.alternativeGroups, [['python', 'go']]);
+});

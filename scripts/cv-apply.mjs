@@ -96,6 +96,7 @@ import { createFormBrowser } from './lib/form-browser.mjs';
 import { createLinkedInBrowser } from './lib/linkedin-browser.mjs';
 import { decideCvForJob, matchCvTags } from './lib/cv-match.mjs';
 import { readJobTags } from './lib/job-tags.mjs';
+import { approveJobGaps, removeJobGapApproval, showJobGapApproval } from './lib/gap-approval.mjs';
 import { answerQuestion, forgetQuestion, forgetStandardAnswer, listQuestions, listStandardAnswers, searchOptions, setStandardAnswer } from './lib/questions.mjs';
 import { DEFAULT_MAX_WRITES, recordSync, syncAnswers, unbindSync } from './lib/answer-sync.mjs';
 import { generatePdf, readGeneratedPdf } from './lib/pdf.mjs';
@@ -154,7 +155,10 @@ const USAGE = `Usage: cv-apply <command>
   discover fallback           (the skill's reading of a saved page as JSON on stdin)
   job add                     (one job as JSON on stdin)
   job list [--status <s...>] [--company <q>] [--limit <n>] [--ranked]
-  job select <jobId>... --profile <id>
+  job select <jobId>... --profile <id> [--allow-gap-approval]
+  job approve <jobId> --profile <id> [--accept-skill <skill>]... [--accept-rule <ruleKey>]... --confirmed
+  job approve show <jobId>
+  job approve remove <jobId>
   job unselect <jobId>...
   job work-type <jobId> <onsite|hybrid|remote> --confirmed [--override-page]  (confirm one job's work type by hand after checking its page)
   job reject <jobId> [--reason <reason>] [--note <text>]  (marks a job skipped and learns optional feedback; never hides future jobs)
@@ -170,7 +174,7 @@ const USAGE = `Usage: cv-apply <command>
   apply update                (status or notes update as JSON on stdin)
   apply list [--status <s...>] [--unsynced]
   apply questions <jobId> [--route <id|source>]  (reads a Greenhouse, Lever or Ashby job's application form; an Ashby form in a read-only window; sends nothing)
-  apply prepare <jobId> [--route <id|source>] [--allow-same-company] [--unattended | --inbox-approved | --inbox-remote] [--run-id <id>]  (builds and checks the apply plan; sends nothing)
+  apply prepare <jobId> [--route <id|source>] [--allow-same-company] [--allow-gap-approval] [--unattended | --inbox-approved | --inbox-remote] [--run-id <id>]  (builds and checks the apply plan; sends nothing)
   apply handoff <jobId> [--open] [--reveal] [--allow-same-company] [--allow-firm-limits] [--route <id|source>] [--profile <id>]  (stages a private CV PDF and prepares an Apply Pack for manual submission; optional --open opens the link in your OS browser and --reveal highlights the PDF in Finder/Explorer)
   apply ready  (read-only: every shortlisted job's blockers and open questions, and applications not on CVBuilderKit yet)
   apply browser-start <jobId> [--route chrome|devtools|other] / apply browser-abort <jobId>  (marks an application you submit in another browser, reading fresh list_cvs account on stdin for browser-start; no other application starts until it is recorded or dropped)
@@ -532,6 +536,12 @@ async function run(argv) {
   if (values['allow-firm-limits'] === true && !(command === 'apply' && sub === 'handoff' && rest.length === 1)) {
     throw new UserError('--allow-firm-limits applies only to apply handoff <jobId>.');
   }
+  if ((values['accept-skill'] !== undefined || values['accept-rule'] !== undefined) && !(command === 'job' && sub === 'approve' && rest.length === 1 && rest[0] !== 'show' && rest[0] !== 'remove')) {
+    throw new UserError('--accept-skill and --accept-rule apply only to job approve <jobId>.');
+  }
+  if (values['allow-gap-approval'] === true && !((command === 'job' && sub === 'select' && rest.length > 0) || (command === 'apply' && sub === 'prepare' && rest.length === 1))) {
+    throw new UserError('--allow-gap-approval applies only to job select and apply prepare <jobId>.');
+  }
   const validRunId = command === 'apply' && (
     (['prepare', 'fill', 'review', 'send', 'abort'].includes(sub) && rest.length === 1)
     || (sub === 'review' && rest[0] === 'show' && rest.length === 2)
@@ -746,10 +756,57 @@ async function run(argv) {
           return 0;
         }
       }
+      if (sub === 'approve') {
+        if (rest.length === 2 && rest[0] === 'show') {
+          print(showJobGapApproval(home, rest[1]));
+          return 0;
+        }
+        if (rest.length === 2 && rest[0] === 'remove') {
+          print(removeJobGapApproval(home, rest[1]));
+          return 0;
+        }
+        if (rest.length === 1) {
+          if (values.unattended === true || values['inbox-remote'] === true) {
+            throw new UserError('job approve is allowed only on watched runs, never with --unattended or --inbox-remote.');
+          }
+          const profiles = values.profile ?? [];
+          if (profiles.length > 1) throw new UserError('job approve takes at most one --profile <id>.');
+          let profileId = profiles[0] ?? null;
+          let acceptedSkills = values['accept-skill'];
+          let acceptedRules = values['accept-rule'];
+          if (acceptedSkills === undefined && acceptedRules === undefined && !stdinIsTerminal()) {
+            const raw = readStdin().trim();
+            if (raw) {
+              const parsed = parseJson(raw, 'The job approve input');
+              if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                throw new UserError('job approve stdin must be a JSON object with profileId, acceptedSkills, and acceptedRules.');
+              }
+              if (Object.hasOwn(parsed, 'profileId')) {
+                if (profileId && parsed.profileId && profileId !== parsed.profileId) {
+                  throw new UserError('CLI --profile and stdin profileId do not match.');
+                }
+                profileId = parsed.profileId ?? profileId;
+              }
+              acceptedSkills = Object.hasOwn(parsed, 'acceptedSkills') ? parsed.acceptedSkills : [];
+              acceptedRules = Object.hasOwn(parsed, 'acceptedRules') ? parsed.acceptedRules : [];
+            }
+          }
+          print(approveJobGaps(home, rest[0], {
+            profileId,
+            acceptedSkills: acceptedSkills ?? [],
+            acceptedRules: acceptedRules ?? [],
+            confirmed: values.confirmed === true,
+          }));
+          return 0;
+        }
+      }
       if (sub === 'select' && rest.length > 0) {
+        if (values['allow-gap-approval'] === true && (values.unattended === true || values['inbox-remote'] === true)) {
+          throw new UserError('One-job gap approvals are allowed only on watched runs, never in unattended or remote-inbox mode.');
+        }
         const profiles = values.profile ?? [];
         if (profiles.length !== 1) throw new UserError('job select needs one --profile <id>.');
-        print(selectJobs(home, rest, profiles[0]));
+        print(selectJobs(home, rest, profiles[0], { allowGapApproval: values['allow-gap-approval'] === true }));
         return 0;
       }
       if (sub === 'unselect' && rest.length > 0) {
@@ -875,6 +932,8 @@ async function run(argv) {
           unattended: values.unattended === true,
           inboxApproved: values['inbox-approved'] === true,
           inboxRemote: values['inbox-remote'] === true,
+          allowGapApproval: values['allow-gap-approval'] === true,
+          scheduledRun,
           route: optionalRoute(values.route),
           runId: values['run-id'] ?? null,
         }));

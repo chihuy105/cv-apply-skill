@@ -62,7 +62,7 @@ export const TAG_VOCABULARY = Object.freeze([
   { tag: 'c++', kind: 'skill', aliases: ['cpp'] },
   { tag: 'c#', kind: 'skill', aliases: ['csharp'] },
   { tag: 'r', kind: 'skill', bare: false, raw: [/(?:^|[\s,(/])R(?=[\s,)/]|$)(?!\s*&)/] },
-  { tag: 'sql', kind: 'skill' },
+  { tag: 'sql', kind: 'skill', bare: false, raw: [/(?<!\bno\s)(?<!\bms\s)(?<!\bmicrosoft\s)\bsql\b(?!\s+server\b)/i] },
   { tag: 'react', kind: 'skill', bare: false, aliases: ['react.js', 'reactjs'], raw: [/\bReact\b(?!\s+(?:Native|to|quickly|fast|well|calmly|appropriately|effectively|immediately|promptly|positively|negatively|strongly|differently|accordingly)\b)/] },
   { tag: 'react native', kind: 'skill' },
   { tag: 'next.js', kind: 'skill', aliases: ['nextjs'] },
@@ -95,6 +95,8 @@ export const TAG_VOCABULARY = Object.freeze([
   { tag: 'postgresql', kind: 'skill', aliases: ['postgres'] },
   { tag: 'mysql', kind: 'skill' },
   { tag: 'sqlite', kind: 'skill' },
+  { tag: 'sql server', kind: 'skill', aliases: ['mssql', 'ms sql', 'microsoft sql server'] },
+  { tag: 'nosql', kind: 'skill', aliases: ['no sql'] },
   { tag: 'mongodb', kind: 'skill' },
   { tag: 'redis', kind: 'skill' },
   { tag: 'cassandra', kind: 'skill' },
@@ -120,7 +122,13 @@ export const TAG_VOCABULARY = Object.freeze([
   { tag: 'llm', kind: 'skill', aliases: ['large language model'] },
   { tag: 'rag', kind: 'skill', bare: false, aliases: ['retrieval augmented generation', 'retrieval-augmented generation'], raw: [/\bRAG\b/] },
   { tag: 'mcp', kind: 'skill', bare: false, aliases: ['model context protocol'], raw: [/\bMCP\b/] },
+  { tag: 'langchain', kind: 'skill' },
   { tag: 'langgraph', kind: 'skill' },
+  { tag: 'llamaindex', kind: 'skill', aliases: ['llama index'] },
+  { tag: 'semantic kernel', kind: 'skill' },
+  { tag: 'crewai', kind: 'skill', aliases: ['crew ai'] },
+  { tag: 'autogen', kind: 'skill', aliases: ['auto gen'] },
+  { tag: 'claude agent sdk', kind: 'skill' },
   { tag: 'nlp', kind: 'skill', aliases: ['natural language processing'] },
   { tag: 'computer vision', kind: 'skill' },
   { tag: 'aws', kind: 'skill', aliases: ['amazon web services'] },
@@ -213,13 +221,33 @@ const MANDATORY_LINE_CUE_RE = /\b(?:must\s+have|must[\s-]have|mandatory|required
 const PROFICIENCY_MUST_HAVE_RE = /\bthanh\s+thao\b|\bproficien(?:t|cy)\s+(?:in|with)\b|\bstrong\b[^.;,]{0,40}\b(?:proficien(?:t|cy)|skills?)\b/i;
 const OPTIONAL_CUE_PART = 'not\\s+required|not\\s+necessary|no\\s+required|optional|preferred|nice[\\s-]+to[\\s-]+haves?|is\\s+a\\s+plus|would\\s+be\\s+a\\s+plus|bonus|helpful|beneficial|khong\\s+bat\\s+buoc|uu\\s+tien|diem\\s+cong|loi\\s+the|neu\\s+co';
 const OPTIONAL_CUE_RE = new RegExp(`\\b(?:${OPTIONAL_CUE_PART})\\b`, 'i');
-const EXAMPLE_CUE_RE = /(?:^|[\s,(])e\.g\.(?=[\s,):]|$)|\b(?:or\s+similar|such\s+as|for\s+example|vi\s+du|chang\s+han|hoac\s+tuong\s+duong)\b/i;
-const OPTIONAL_OR_EXAMPLE_RE = new RegExp(`(?:(?:^|[\\s,(])e\\.g\\.(?=[\\s,):]|$)|\\b(?:${OPTIONAL_CUE_PART}|or\\s+similar|such\\s+as|for\\s+example|vi\\s+du|chang\\s+han|hoac\\s+tuong\\s+duong)\\b)`, 'i');
+const EG_CUE_SRC = '(?:e\\.g\\.?(?=[\\s,:;)\\]"\'\\/]|$)|eg(?=\\.|,|:)|(?:for\\s+example|vi\\s+du|chang\\s+han)\\b)';
+const EG_INNER_RE = new RegExp(`(?:^|[^\\p{L}\\p{N}])${EG_CUE_SRC}`, 'iu');
+const EXAMPLE_CUE_RE = new RegExp(`(?:^|[^\\p{L}\\p{N}])${EG_CUE_SRC}|\\b(?:or\\s+similar|such\\s+as|hoac\\s+tuong\\s+duong)\\b`, 'iu');
+const OPTIONAL_OR_EXAMPLE_RE = new RegExp(`(?:(?:^|[^\\p{L}\\p{N}])${EG_CUE_SRC}|\\b(?:${OPTIONAL_CUE_PART}|or\\s+similar|such\\s+as|hoac\\s+tuong\\s+duong)\\b)`, 'iu');
+const ANY_OF_CLAUSE_RE = /\b(?:at\s+least\s+one(?:\s+of)?|one\s+of(?:\s+the\s+following)?|any(?:\s+one)?\s+of|either|such\s+as|it\s+nhat\s+mot(?:\s+trong(?:\s+cac)?)?|mot\s+trong(?:\s+cac)?)\b|\b(?:or|hoac)\s+(?:equivalent|equivalents|similar|comparable|tuong\s+duong)\b/i;
 const UNVERIFIED_EXCLUSION_RE = new RegExp(`\\b(?:${OPTIONAL_CUE_PART}|used\\s+under\\s+license|trademark|equal\\s+opportunity|privacy\\s+policy)\\b`, 'i');
 const CLEARANCE_REQ_RE = /\b(?:security\s+clearance|ts\/sci|secret\s+clearance|active\s+clearance|export\s+control)\b/i;
 const LANGUAGE_REQ_RE = /\b(?:fluent|native|bilingual|professional\s+(?:working\s+)?proficiency)\s+(?:in\s+)?[a-z]+\b|\b(?:english|german|french|spanish|japanese|korean|mandarin|cantonese|chinese|vietnamese|dutch|italian|portuguese|polish|arabic)\s+(?:is\s+)?(?:required|mandatory)\b|(?:thanh\s+thao|giao\s+tiep\s+tot|trinh\s+do|su\s+dung\s+tot|luu\s+loat|doc\s+hieu\s+tot)\s+(?:tieng\s+(?:anh|nhat|han|trung|duc|phap)|english|japanese|korean|chinese)\b|\b(?:ielts|toeic|jlpt|topik|hsk)\s*(?:>=?|tu|toi\s+thieu|tren)?\s*[a-z0-9.+]+\b/i;
 const LICENSE_REQ_RE = /\b(?:must\s+hold|requires?\s+(?:an?\s+)?(?:active\s+)?(?:valid\s+)?|active\s+).{0,40}\b(?:license|certification|certified|cpa|cfa|bar\s+admission)\b|\b(?:certification|license)\s+(?:is\s+)?(?:required|mandatory)\b|(?:bat\s+buoc|yeu\s+cau|phai)\s+co\s+chung\s+chi\b/i;
 const RESIDENCY_REQ_RE = /\b(?:must\s+(?:be\s+)?(?:reside|located|based|living|authorized|eligible\s+to\s+work)|citizenship\s+(?:is\s+)?required|u\.?s\.?\s+citizen(?:ship)?\s+(?:required|only))\b|(?:bat\s+buoc|phai)\s+(?:sinh\s+song|cu\s+tru|o|co\s+mat|lam\s+viec\s+truc\s+tiep)\s+tai\b/i;
+const WORK_PERMISSION_REQ_RE = /\b(?:work\s+(?:authorization|authorisation|permit)|authorized\s+to\s+work|authorised\s+to\s+work|eligible\s+to\s+work|right\s+to\s+work|no\s+visa\s+sponsorship|without\s+(?:visa\s+)?sponsorship|sponsorship\s+(?:is\s+)?not\s+(?:available|provided|offered)|citizens?\s+only|citizenship\s+(?:is\s+)?required|must\s+be\s+(?:a\s+)?(?:u\.?s\.?\s+)?citizen|permanent\s+residen(?:t|cy)\s+(?:required|only|status\s+required))\b/i;
+
+export function isClearanceRequirement(line) {
+  const folded = foldDiacritics(line);
+  if (!folded || UNVERIFIED_EXCLUSION_RE.test(folded)) return false;
+  return CLEARANCE_REQ_RE.test(folded);
+}
+
+export function isWorkPermissionOrResidencyRequirement(line) {
+  const folded = foldDiacritics(line);
+  if (!folded || UNVERIFIED_EXCLUSION_RE.test(folded)) return false;
+  return RESIDENCY_REQ_RE.test(folded) || WORK_PERMISSION_REQ_RE.test(folded);
+}
+
+export function isHardComplianceRequirement(line) {
+  return isClearanceRequirement(line) || isWorkPermissionOrResidencyRequirement(line);
+}
 const SOFT_SKILL_STOPWORDS = new Set([
   'strong', 'excellent', 'good', 'great', 'effective', 'proven', 'solid', 'demonstrated',
   'ability', 'to', 'with', 'and', 'or', 'in', 'of', 'the', 'a', 'an', 'for', 'on', 'as',
@@ -391,8 +419,37 @@ function splitTopLevel(text, separatorRe) {
   return parts;
 }
 
+function stripExampleClauses(rawLine) {
+  const str = maskUrlsAndCicd(rawLine);
+  const withoutParens = str.replace(/\(([^()]*)\)|\[([^\[\]]*)\]/g, (full, parenInner, bracketInner) => {
+    const inner = parenInner ?? bracketInner ?? '';
+    const m = EG_INNER_RE.exec(inner);
+    if (!m) return full;
+    const prefix = inner.slice(0, m.index).replace(/[,;:\s]+$/, '').trim();
+    if (!prefix) return ' ';
+    return parenInner !== undefined ? `(${prefix})` : `[${prefix}]`;
+  });
+  const semiParts = splitTopLevel(withoutParens, /^\s*;\s*/);
+  const cleaned = semiParts.map((part) => {
+    let depth = 0;
+    for (let i = 0; i < part.length; i += 1) {
+      const ch = part[i];
+      if (ch === '(' || ch === '[') depth += 1;
+      else if ((ch === ')' || ch === ']') && depth > 0) depth -= 1;
+      else if (depth === 0) {
+        const m = EG_INNER_RE.exec(part.slice(i));
+        if (m && m.index === 0) {
+          return part.slice(0, i).replace(/[,;:\-\s]+$/, '').trim();
+        }
+      }
+    }
+    return part.trim();
+  }).filter(Boolean);
+  return cleaned.join('; ');
+}
+
 function parseMandatorySkillClauses(rawLine) {
-  const masked = maskUrlsAndCicd(rawLine);
+  const masked = maskUrlsAndCicd(rawLine).replace(/\band\s*\/\s*or\b/gi, 'and/or');
   const topChunks = [];
   let depth = 0;
   let current = '';
@@ -412,9 +469,14 @@ function parseMandatorySkillClauses(rawLine) {
   topChunks.push(current);
   const topJoined = topChunks.join(' ');
   const topFolded = foldDiacritics(topJoined);
-  const hasTopAnd = /\b(?:and|va)\b|;|\s+\+\s+/.test(topFolded);
+  const topWithoutAndOr = topFolded.replace(/\band\s*\/\s*or\b/gi, ' ');
+  const hasTopAnd = /\b(?:and|va)\b|;|\s+\+\s+/.test(topWithoutAndOr);
   const hasTopComma = /,/.test(topJoined);
-  const hasTopWordOr = /\b(?:or|hoac)\b|\s+\/\s+/.test(topFolded);
+  const hasTopWordOr = /\b(?:or|hoac)\b|\s+\/\s+/.test(topWithoutAndOr);
+  const topSkills = findTags(topJoined, false).filter((item) => item.entry.kind === 'skill');
+  const firstTopSkillIndex = topSkills.length > 0 ? Math.min(...topSkills.map((item) => item.index)) : -1;
+  const topSingularMatch = SINGULAR_OF_CUE_RE.exec(topFolded);
+  const topSingularBeforeSkills = Boolean(topSingularMatch) && (firstTopSkillIndex < 0 || topSingularMatch.index < firstTopSkillIndex);
 
   if (hasTopAnd && hasTopWordOr) {
     const andParts = splitTopLevel(masked, /^(?:\s+(?:and|v[aà])\s+|;\s*|\s+\+\s+)/i);
@@ -433,7 +495,9 @@ function parseMandatorySkillClauses(rawLine) {
   }
 
   let segments;
-  if (!hasTopAnd && hasTopWordOr && hasTopComma) {
+  if (topSkills.length > 0 && ((!hasTopAnd && (hasTopWordOr && hasTopComma || ANY_OF_CLAUSE_RE.test(topFolded))) || (hasTopAnd && topSingularBeforeSkills && !hasTopWordOr))) {
+    segments = [masked];
+  } else if (!hasTopAnd && hasTopWordOr && hasTopComma) {
     segments = [masked];
   } else {
     segments = splitTopLevel(masked, /^(?:\s*,\s*|\s*;\s*|\s+(?:and|v[aà])\s+|\s+\+\s+)/i);
@@ -449,7 +513,12 @@ function parseMandatorySkillClauses(rawLine) {
       .filter((entry) => entry.kind === 'skill');
     if (segSkills.length === 0) continue;
     const distinctCount = new Set(segSkills.map((entry) => entry.canonical)).size;
-    if (distinctCount >= 2 && hasDisjunctiveSeparator(trimmed)) {
+    const isAnyOfSegment = ANY_OF_CLAUSE_RE.test(foldDiacritics(trimmed));
+    if (isAnyOfSegment) {
+      if (distinctCount >= 2) {
+        groups.push(segSkills);
+      }
+    } else if (distinctCount >= 2 && hasDisjunctiveSeparator(trimmed)) {
       groups.push(segSkills);
     } else {
       for (const entry of segSkills) groups.push([entry]);
@@ -522,7 +591,7 @@ function findTags(line, allowRoles) {
 }
 
 const SPAN_TOKEN_RE = /[\p{L}\p{N}+#]+/gu;
-const CHOICE_CUE_RE = /\b(?:at\s+least\s+one(?:\s+of)?|one\s+of(?:\s+the\s+following)?|any(?:\s+one)?\s+of|either|it\s+nhat\s+mot(?:\s+trong(?:\s+cac)?)?|mot\s+trong(?:\s+cac)?)\b|\b(?:at\s+least\s+one|one)(?:\s+[a-z0-9-]+){1,4}\s*(?:,?\s*(?:such\s+as|like|eg)\b|:)/i;
+const CHOICE_CUE_RE = /\b(?:at\s+least\s+one(?:\s+of)?|one\s+of(?:\s+the\s+following)?|any(?:\s+one)?\s+of|either|such\s+as|it\s+nhat\s+mot(?:\s+trong(?:\s+cac)?)?|mot\s+trong(?:\s+cac)?)\b|\b(?:at\s+least\s+one|one)(?:\s+[a-z0-9-]+){1,4}\s*(?:,?\s*(?:such\s+as|like|eg)\b|:)/i;
 const SINGULAR_OF_CUE_RE = /\b(?:(?:at\s+least\s+one|one|any(?:\s+one)?)\s+of(?:\s+the\s+following)?|(?:it\s+nhat\s+mot|mot)\s+trong(?:\s+cac)?)\b/i;
 const TRAILING_OR_RE = /^\s*(?:(?:,\s*[a-z0-9+#./-]+(?:\s+[a-z0-9+#./-]+){0,2})*\s*)?,\s*(?:or|hoac)\s+\S|^\s*(?:or|hoac)\s+(?:similar|equivalent|equivalents|comparable|other|another|tuong\s+duong)\b/i;
 const PAIRED_PREP_RE = /^\s+(?:with|in|on|using)\s+$/i;
@@ -670,10 +739,10 @@ function extractAlternativeGroupsFromLine(rawLine) {
     .normalize('NFC')
     .replace(/https?:\/\/\S+/gi, (match) => ' '.repeat(match.length))
     .replace(/\bci\/cd\b/gi, 'ci-cd')
-    .replace(/\be\.g\./gi, 'eg  ')
+    .replace(/\be\.g\./gi, '\u0001eg\u0001')
     .replace(/\bi\.e\./gi, 'ie  ');
 
-  const sentences = masked.split(/(?:\.\s+(?=[A-Z0-9])|;\s*)/);
+  const sentences = masked.split(/(?:\.\s+(?=[A-Z0-9])|;\s*)/).map((s) => s.replaceAll('\u0001eg\u0001', 'e.g.'));
   const results = [];
   for (const sentence of sentences) {
     if (!sentence.trim()) continue;
@@ -698,6 +767,21 @@ function extractAlternativeGroupsFromLine(rawLine) {
 
     const replacedRanges = [];
     for (const ps of parenSpans) {
+      if (EG_INNER_RE.test(ps.inner)) {
+        const beforeEg = ps.inner.slice(0, EG_INNER_RE.exec(ps.inner).index).replace(/[,;:\s]+$/, '').trim();
+        if (beforeEg) {
+          const beforeSkills = new Set(findSkillSpans(beforeEg).map((sp) => sp.entry.canonical));
+          if (beforeSkills.size >= 2) {
+            const before = foldDiacritics(sentence.slice(Math.max(0, ps.openIdx - 80), ps.openIdx));
+            const localBefore = before.replace(/^.*(?:[.;]|\b(?:and|va)\b)/, '');
+            const inheritedCue = CHOICE_CUE_RE.test(localBefore);
+            const inheritedSingularOf = SINGULAR_OF_CUE_RE.test(localBefore);
+            results.push(...extractGroupsFromSpan(beforeEg, inheritedCue, inheritedSingularOf));
+          }
+        }
+        replacedRanges.push({ start: ps.openIdx, end: ps.closeIdx + 1 });
+        continue;
+      }
       const innerSkillKeys = new Set(findSkillSpans(ps.inner).map((sp) => sp.entry.canonical));
       if (innerSkillKeys.size < 2) continue;
       const before = foldDiacritics(sentence.slice(Math.max(0, ps.openIdx - 80), ps.openIdx));
@@ -719,6 +803,7 @@ function extractAlternativeGroupsFromLine(rawLine) {
       rebuilt += sentence.slice(cursor);
       outer = rebuilt;
     }
+    outer = stripExampleClauses(outer);
     results.push(...extractGroupsFromSpan(outer, false, false));
   }
   return results;
@@ -943,11 +1028,13 @@ export function extractJobTags({ title = '', description = null } = {}) {
 
     if (lineSection === 'requirements' || lineSection === 'body') {
       const isBullet = /^[-*•]\s+/.test(rawLine);
+      const nonExampleTarget = stripExampleClauses(targetLine);
+      const foldedNonExample = foldDiacritics(nonExampleTarget);
       const isMandatoryLine = lineStrict || MANDATORY_LINE_CUE_RE.test(foldedTarget) || MANDATORY_LINE_CUE_RE.test(foldedRaw);
       const isOptional = OPTIONAL_OR_EXAMPLE_RE.test(foldedTarget) || OPTIONAL_OR_EXAMPLE_RE.test(foldedRaw);
 
       if (isMandatoryLine && !isOptional) {
-        const parsed = parseMandatorySkillClauses(targetLine);
+        const parsed = parseMandatorySkillClauses(nonExampleTarget);
         if (parsed.ambiguous) {
           addUnverified(rawLine);
         } else {
@@ -955,11 +1042,11 @@ export function extractJobTags({ title = '', description = null } = {}) {
             addMustHaveGroup(groupEntries, lineSection, lineExcerpt);
           }
         }
-      } else if (isOptional && MANDATORY_LINE_CUE_RE.test(foldedTarget) && !EXAMPLE_CUE_RE.test(foldedTarget)) {
-        const clauses = splitTopLevel(maskUrlsAndCicd(targetLine), /^(?:\s*,\s*|\s*;\s*)/);
+      } else if (isOptional && (MANDATORY_LINE_CUE_RE.test(foldedNonExample) || (lineStrict && isBullet)) && !EXAMPLE_CUE_RE.test(foldedNonExample)) {
+        const clauses = splitTopLevel(nonExampleTarget, /^(?:\s*,\s*|\s*;\s*)/);
         for (const clause of clauses) {
           const foldedClause = foldDiacritics(clause);
-          if (!MANDATORY_LINE_CUE_RE.test(foldedClause) || OPTIONAL_OR_EXAMPLE_RE.test(foldedClause)) continue;
+          if ((!lineStrict && !MANDATORY_LINE_CUE_RE.test(foldedClause)) || OPTIONAL_OR_EXAMPLE_RE.test(foldedClause)) continue;
           const parsed = parseMandatorySkillClauses(clause);
           if (parsed.ambiguous) {
             addUnverified(rawLine);
@@ -971,15 +1058,15 @@ export function extractJobTags({ title = '', description = null } = {}) {
         }
       }
 
-      if (lineSection === 'requirements' && !OPTIONAL_CUE_RE.test(foldedTarget) && !OPTIONAL_CUE_RE.test(foldedRaw)) {
-        const semiClauses = splitTopLevel(maskUrlsAndCicd(targetLine), /^\s*;\s*/);
+      if (lineSection === 'requirements' && !OPTIONAL_CUE_RE.test(foldedNonExample) && !OPTIONAL_CUE_RE.test(foldedRaw)) {
+        const semiClauses = splitTopLevel(nonExampleTarget, /^\s*;\s*/);
         for (const clause of semiClauses) {
           const foldedClause = foldDiacritics(clause);
           if (!PROFICIENCY_MUST_HAVE_RE.test(foldedClause) || CHOICE_CUE_RE.test(foldedClause) || OPTIONAL_CUE_RE.test(foldedClause)) {
             continue;
           }
           const subClauses = OPTIONAL_OR_EXAMPLE_RE.test(foldedClause)
-            ? splitTopLevel(maskUrlsAndCicd(clause), /^\s+(?:and|v[aà])\s+/i)
+            ? splitTopLevel(clause, /^\s+(?:and|v[aà])\s+/i)
             : [clause];
           for (const sub of subClauses) {
             const foldedSub = foldDiacritics(sub);
