@@ -1267,3 +1267,181 @@ test('F42: presence check detects foreign onsite, client-site, travel, and reloc
   assert.equal(clientLimits.hasUnknown, true);
   assert.match(clientLimits.checks.presence.reason, /clients or partners in United States/i);
 });
+
+test('readItviecAttended marks expired and closed ITviec job pages closed locally in --url and --search without overwriting applied jobs', async (t) => {
+  // 1. --url mode: English and Vietnamese expired titles mark existing shortlisted ITviec job closed even with short description
+  for (const expiredPageTitle of [
+    'Job expired | [Remote] Senior Flutter Developer at Acme | ITviec',
+    'Hết hạn nộp hồ sơ | Senior NodeJS Engineer at Acme | ITviec',
+  ]) {
+    const home = setupWorld(t);
+    const jobUrl = 'https://itviec.com/it-jobs/senior-flutter-dev-9101';
+    const added = addManualJob(home, {
+      url: jobUrl,
+      title: 'Senior Flutter Developer',
+      company: 'Acme',
+      location: 'Ho Chi Minh City',
+      workType: 'remote',
+      description: LONG_DESC,
+    }, { now: NOW });
+    const jobId = added.job.id;
+    seedDecision(home, jobId);
+    addHold(home, { jobId, kind: 'captcha', reason: 'Wait', now: NOW });
+
+    const res = await readItviecAttended(home, {
+      live: true,
+      url: jobUrl,
+      now: LATER,
+      hostCheck: () => ({ ok: true }),
+      read: async () => ({
+        status: 'ok',
+        closedTab: true,
+        job: {
+          url: jobUrl,
+          title: 'Senior Flutter Developer',
+          company: 'Acme',
+          location: 'not-shown',
+          workType: 'not-shown',
+          salary: 'not-shown',
+          pageTitle: expiredPageTitle,
+          description: 'Job expired.',
+        },
+      }),
+    });
+    assert.equal(res.exitCode, 0);
+    assert.deepEqual(res.result.closedJobIds, [jobId]);
+    assert.deepEqual(res.result.closedAddresses, [jobUrl]);
+    assert.match(res.result.summary, /expired.*marked closed locally/i);
+    assert.equal(res.result.pageNotes.length, 1);
+    assert.match(res.result.pageNotes[0].reason, /expired.*marked closed/i);
+
+    const saved = readDocument(home, 'jobs').jobs[jobId];
+    assert.equal(saved.status, 'closed');
+    assert.equal(saved.closedReason, 'no-longer-accepting-applications');
+    assert.equal(saved.selectedProfileId, null);
+    assert.equal(saved.history.at(-1).event, 'closed');
+    assert.equal(saved.history.at(-1).source, 'itviec');
+    assert.equal(readOptionalDocument(home, 'pending')?.holds?.length ?? 0, 0);
+  }
+
+  // 2. --search mode: one detail is expired (does not import/reopen as open, marks closed), another job imports normally
+  {
+    const home = setupWorld(t);
+    const expiredUrl = 'https://itviec.com/it-jobs/expired-backend-9102';
+    const openUrl = 'https://itviec.com/it-jobs/open-backend-9103';
+    const savedExpired = addManualJob(home, {
+      url: expiredUrl,
+      title: 'Expired Backend',
+      company: 'Old Co',
+      location: 'Ho Chi Minh City',
+      workType: 'remote',
+      description: LONG_DESC,
+    }, { now: NOW });
+    seedDecision(home, savedExpired.job.id);
+
+    const res = await readItviecAttended(home, {
+      live: true,
+      search: 'NodeJS',
+      now: LATER,
+      hostCheck: () => ({ ok: true }),
+      read: async () => ({
+        status: 'ok',
+        closedTab: true,
+        listUrl: 'https://itviec.com/it-jobs?query=NodeJS',
+        listTitle: 'NodeJS jobs | ITviec',
+        jobs: [
+          {
+            url: expiredUrl,
+            title: 'Expired Backend',
+            company: 'Old Co',
+            location: 'Ho Chi Minh City',
+            workType: 'remote',
+            salary: 'not-shown',
+          },
+          {
+            url: openUrl,
+            title: 'Open Backend',
+            company: 'Fresh Co',
+            location: 'Ho Chi Minh City',
+            workType: 'hybrid',
+            salary: '60,000,000 VND/month',
+          },
+        ],
+        details: [
+          {
+            url: expiredUrl,
+            title: 'Expired Backend',
+            company: 'Old Co',
+            location: 'Ho Chi Minh City',
+            workType: 'remote',
+            salary: 'not-shown',
+            pageTitle: 'Job expired | Expired Backend at Old Co | ITviec',
+            description: 'Short expired notice.',
+          },
+          {
+            url: openUrl,
+            title: 'Open Backend',
+            company: 'Fresh Co',
+            location: 'Ho Chi Minh City',
+            workType: 'hybrid',
+            salary: '60,000,000 VND/month',
+            pageTitle: 'Open Backend at Fresh Co | ITviec',
+            description: LONG_DESC,
+          },
+        ],
+      }),
+    });
+    assert.equal(res.exitCode, 0);
+    assert.deepEqual(res.result.closedJobIds, [savedExpired.job.id]);
+    assert.deepEqual(res.result.closedAddresses, [expiredUrl]);
+    assert.equal(res.result.counts.detailsRead, 2);
+    assert.equal(res.result.counts.found, 1);
+    assert.equal(readDocument(home, 'jobs').jobs[savedExpired.job.id].status, 'closed');
+    const openId = res.result.jobIds[0];
+    assert.ok(openId);
+    assert.notEqual(openId, savedExpired.job.id);
+    assert.equal(readDocument(home, 'jobs').jobs[openId].status, 'new');
+  }
+
+  // 3. Already-applied ITviec job read with an expired title stays applied
+  {
+    const home = setupWorld(t);
+    const appliedUrl = 'https://itviec.com/it-jobs/already-applied-9104';
+    const added = addManualJob(home, {
+      url: appliedUrl,
+      title: 'Senior NodeJS Engineer',
+      company: 'Acme',
+      location: 'Ho Chi Minh City',
+      workType: 'remote',
+      description: LONG_DESC,
+    }, { now: NOW });
+    updateDocument(home, 'jobs', (doc) => {
+      doc.jobs[added.job.id].status = 'applied';
+    });
+
+    const res = await readItviecAttended(home, {
+      live: true,
+      url: appliedUrl,
+      now: LATER,
+      hostCheck: () => ({ ok: true }),
+      read: async () => ({
+        status: 'ok',
+        closedTab: true,
+        job: {
+          url: appliedUrl,
+          title: 'Senior NodeJS Engineer',
+          company: 'Acme',
+          location: 'not-shown',
+          workType: 'not-shown',
+          salary: 'not-shown',
+          pageTitle: 'Job expired | Senior NodeJS Engineer at Acme | ITviec',
+          description: 'Job expired.',
+        },
+      }),
+    });
+    assert.equal(res.exitCode, 0);
+    assert.deepEqual(res.result.closedJobIds, []);
+    assert.deepEqual(res.result.closedAddresses, [appliedUrl]);
+    assert.equal(readDocument(home, 'jobs').jobs[added.job.id].status, 'applied');
+  }
+});

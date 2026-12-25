@@ -4,9 +4,11 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readSync, renameSync,
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { markJobClosed } from './applications.mjs';
 import { keywordText, titleMatches } from './ats.mjs';
 import { MAX_DESCRIPTION, cleanDescription } from './descriptions.mjs';
 import { normalizeFirmLimits } from './firm-limits.mjs';
+import { jobKey } from './jobs.mjs';
 import { searchWorkTypes } from './location.mjs';
 import { addManualJob, parseManualJob } from './manual.mjs';
 import { safeJobId, safeReportText } from './safe-report.mjs';
@@ -66,6 +68,23 @@ const EMBEDDED_URL_RE = /(?:https?|ftp):\/\//i;
 const ISO_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/;
 const SIGN_IN_TEXT_RE = /^\s*(?:sign in|log in|đăng nhập)\b/i;
 const SIGN_IN_URL_RE = /\/(?:users\/|customer\/|account\/)?(?:sign[_-]?in|log[_-]?in|dang-nhap)(?:\/|$)/i;
+export const ITVIEC_EXPIRED_TITLE_RE = /(?:(?<![\p{L}\p{N}])(?:job\s+expired|hết\s+hạn\s+nộp|(?:tin(?:\s+tuyển\s+dụng)?|công\s+việc|việc\s+làm)\s+(?:đã\s+)?hết\s+hạn)(?![\p{L}\p{N}])|^\s*(?:đã\s+)?hết\s+hạn(?![\p{L}\p{N}]))/iu;
+export const ITVIEC_CLOSED_TITLE_RE = /(?:(?<![\p{L}\p{N}])(?:job\s+expired|hết\s+hạn\s+nộp|(?:tin(?:\s+tuyển\s+dụng)?|công\s+việc|việc\s+làm)\s+(?:đã\s+)?hết\s+hạn|no\s+longer\s+accepting\s+applications|job\s+(?:posting\s+)?(?:is\s+)?(?:no\s+longer\s+available|closed)|position\s+has\s+been\s+filled|ngừng\s+nhận\s+hồ\s+sơ)(?![\p{L}\p{N}])|^\s*(?:đã\s+)?hết\s+hạn(?![\p{L}\p{N}]))/iu;
+
+export function classifyItviecClosedTitle(title) {
+  if (typeof title !== 'string') return null;
+  const clean = title.replace(CONTROL_CHARS_RE, ' ').replace(/\s+/g, ' ').trim();
+  if (!clean) return null;
+  const expiredMatch = ITVIEC_EXPIRED_TITLE_RE.exec(clean);
+  if (expiredMatch) {
+    return { closed: true, expired: true, matched: expiredMatch[0].trim() };
+  }
+  const closedMatch = ITVIEC_CLOSED_TITLE_RE.exec(clean);
+  if (closedMatch) {
+    return { closed: true, expired: false, matched: closedMatch[0].trim() };
+  }
+  return null;
+}
 const WALL_STATUSES = new Set(['check', 'sign-in', 'blocked', 'offsite', 'prompt-injection']);
 export const STARTUP_FAILURE_MESSAGES = new Map([
   ['extension-unavailable', EXTENSION_UNAVAILABLE_MESSAGE],
@@ -1670,7 +1689,7 @@ function validateDetailRecord(rawDetail, { label, expectedUrl = null, fallback =
   if (!isPlainObject(rawDetail) || !hasOnlyKeys(rawDetail, DETAIL_JOB_KEYS)) {
     throw new UserError(`The ${label} entry contains invalid or unexpected fields.`);
   }
-  const { url } = validateCanonicalItviecJobUrl(rawDetail.url, `${label}.url`);
+  const { url, sourceId } = validateCanonicalItviecJobUrl(rawDetail.url, `${label}.url`);
   if (expectedUrl !== null && url !== expectedUrl) {
     throw new UserError('The ITviec reader returned a different job link than requested.');
   }
@@ -1682,6 +1701,20 @@ function validateDetailRecord(rawDetail, { label, expectedUrl = null, fallback =
   const wall = detectWallPayload({ url, title: pageTitle, text: description });
   if (wall) {
     return { stopped: true, wallStatus: wall, reason: wallStopMessage(wall) };
+  }
+  const closedInfo = classifyItviecClosedTitle(pageTitle);
+  if (closedInfo) {
+    return {
+      stopped: false,
+      closed: true,
+      expired: closedInfo.expired,
+      url,
+      sourceId,
+      matched: closedInfo.matched,
+      reason: closedInfo.expired
+        ? 'ITviec says this job has expired.'
+        : 'ITviec says this job is closed or no longer accepting applications.',
+    };
   }
   if (description.length < MIN_ITVIEC_DESCRIPTION_CHARS) {
     throw new UserError(`${label}.description must be at least ${MIN_ITVIEC_DESCRIPTION_CHARS} characters.`);
@@ -1844,6 +1877,7 @@ export function validateAndNormalizeReaderPayload(payload, request, { pickFallba
 
     const seenDetails = new Set();
     const detailItems = new Map();
+    const closedDetails = new Map();
     const detailSuppliedFields = new Map();
     for (let i = 0; i < payload.details.length; i += 1) {
       const rawDetail = payload.details[i];
@@ -1864,6 +1898,10 @@ export function validateAndNormalizeReaderPayload(payload, request, { pickFallba
           fallback: listFallback ?? pickFallback,
         });
         if (checked.stopped) return checked;
+        if (checked.closed) {
+          closedDetails.set(checkedUrl, checked);
+          return null;
+        }
         detailItems.set(checkedUrl, checked.item);
         detailSuppliedFields.set(checkedUrl, checked.suppliedFields);
         return null;
@@ -1875,10 +1913,11 @@ export function validateAndNormalizeReaderPayload(payload, request, { pickFallba
 
     const items = [];
     for (const [url, base] of listJobsByUrl.entries()) {
+      if (closedDetails.has(url)) continue;
       items.push(detailItems.get(url) ?? base);
     }
     for (const [url, detailItem] of detailItems.entries()) {
-      if (!listJobsByUrl.has(url)) {
+      if (!listJobsByUrl.has(url) && !closedDetails.has(url)) {
         items.push(detailItem);
       }
     }
@@ -1888,10 +1927,11 @@ export function validateAndNormalizeReaderPayload(payload, request, { pickFallba
       reason: null,
       items,
       listCards: listJobsByUrl.size,
-      detailsRead: detailItems.size,
+      detailsRead: detailItems.size + closedDetails.size,
       cardFields,
       detailAddresses: seenDetails,
       detailSuppliedFields,
+      closedDetails,
     };
   }
 
@@ -1905,6 +1945,18 @@ export function validateAndNormalizeReaderPayload(payload, request, { pickFallba
     );
     if (checked.stopped) {
       return { stopped: true, wallStatus: checked.wallStatus, reason: checked.reason, items: [], listCards: 0, detailsRead: 0 };
+    }
+    if (checked.closed) {
+      return {
+        stopped: false,
+        wallStatus: null,
+        reason: null,
+        items: [],
+        listCards: 0,
+        detailsRead: 1,
+        closedDetails: new Map([[checked.url, checked]]),
+        detailSuppliedFields: new Map(),
+      };
     }
     return {
       stopped: false,
@@ -2156,15 +2208,17 @@ export async function readItviecAttended(home, {
   const savedByAddress = new Map();
   const preExistingDescribedJobIds = new Set();
   const describedJobs = [];
-  if (request.mode === 'search') {
+  {
     const jobsDoc = readOptionalDocument(home, 'jobs');
     const jobsMap = isPlainObject(jobsDoc?.jobs) ? jobsDoc.jobs : {};
     for (const job of Object.values(jobsMap)) {
       if (!isPlainObject(job)) continue;
-      const hasDesc = typeof job.descriptionFile === 'string' && job.descriptionFile.length > 0;
-      if (hasDesc && typeof job.id === 'string' && job.id) {
-        preExistingDescribedJobIds.add(job.id);
-        describedJobs.push(job);
+      if (request.mode === 'search') {
+        const hasDesc = typeof job.descriptionFile === 'string' && job.descriptionFile.length > 0;
+        if (hasDesc && typeof job.id === 'string' && job.id) {
+          preExistingDescribedJobIds.add(job.id);
+          describedJobs.push(job);
+        }
       }
       const primaryAddr = itviecJobAddress(job.url);
       if (primaryAddr) savedByAddress.set(primaryAddr, job);
@@ -2343,18 +2397,68 @@ export async function readItviecAttended(home, {
     }
   }
 
+  const closedJobIds = [];
+  const closedAddresses = [];
+  const closedNotes = [];
+  const closedDetailSet = new Set();
+  if (validated.closedDetails instanceof Map && validated.closedDetails.size > 0) {
+    for (const [closedUrl, info] of validated.closedDetails.entries()) {
+      closedDetailSet.add(closedUrl);
+      const targetId = savedByAddress.get(closedUrl)?.id ?? jobKey('itviec', info.sourceId);
+      const marked = markJobClosed(home, targetId, {
+        reason: info.reason,
+        closedReason: 'no-longer-accepting-applications',
+        source: 'itviec',
+        now,
+      });
+      if (marked.closed) {
+        closedJobIds.push(marked.jobId);
+      }
+      closedAddresses.push(closedUrl);
+      const noteReason = marked.alreadyApplied
+        ? (info.expired ? 'this job has expired, but it is already marked applied locally' : 'this job is closed, but it is already marked applied locally')
+        : (marked.closed
+          ? (info.expired ? 'this job has expired and was marked closed' : 'this job is closed and was marked closed')
+          : (info.expired ? 'this job has expired (not saved locally)' : 'this job is closed (not saved locally)'));
+      closedNotes.push({ address: closedUrl, reason: noteReason });
+    }
+  }
+
   const allDropped = Array.isArray(evidence.dropped) ? evidence.dropped : [];
   const droppedDetails = allDropped.slice(0, 60);
   let summary = buildItviecReadSummary(request.mode, counts);
   const extras = {};
+  if (closedAddresses.length > 0) {
+    extras.closedJobIds = closedJobIds;
+    extras.closedAddresses = closedAddresses;
+    if (request.mode === 'url') {
+      const firstClosed = [...validated.closedDetails.values()][0];
+      if (firstClosed?.expired) {
+        summary += closedJobIds.length > 0
+          ? ' ITviec says this job has expired; marked closed locally.'
+          : ' ITviec says this job has expired.';
+      } else {
+        summary += closedJobIds.length > 0
+          ? ' ITviec says this job is closed or no longer accepting applications; marked closed locally.'
+          : ' ITviec says this job is closed or no longer accepting applications.';
+      }
+    } else {
+      const nClosed = closedAddresses.length;
+      const nMarked = closedJobIds.length;
+      summary += nMarked > 0
+        ? ` Found ${nClosed} expired or closed job ${nClosed === 1 ? 'page' : 'pages'}; marked ${nMarked} closed locally.`
+        : ` Found ${nClosed} expired or closed job ${nClosed === 1 ? 'page' : 'pages'}.`;
+    }
+  }
   if (request.mode === 'search') {
     const excludedSet = new Set(guidance?.excludedWorkTypes ?? []);
-    const pageNotes = [...contradictionNotes];
+    const pageNotes = [...contradictionNotes, ...closedNotes];
     if (evidence.collected === true && Array.isArray(evidence.navigated)) {
       for (const opened of evidence.navigated.slice(1)) {
         const address = itviecJobAddress(opened);
-        if (!address) continue;
+        if (!address || closedDetailSet.has(address)) continue;
         const landedAddr = itviecJobAddress(evidence.landedUrls?.[opened]);
+        if (landedAddr && closedDetailSet.has(landedAddr)) continue;
         if (alreadyReadFullSet.has(address) || (landedAddr && alreadyReadFullSet.has(landedAddr))) {
           pageNotes.push({ address, reason: 'it was already read before this run' });
           continue;
@@ -2366,7 +2470,7 @@ export async function readItviecAttended(home, {
       }
     }
     for (const pickAddr of picks) {
-      if (!describedThisRunAddresses.has(pickAddr)) {
+      if (!describedThisRunAddresses.has(pickAddr) && !closedDetailSet.has(pickAddr)) {
         pageNotes.push({ address: pickAddr, reason: 'the picked job page was not read' });
       }
     }
@@ -2379,8 +2483,8 @@ export async function readItviecAttended(home, {
       const n = allDropped.length;
       summary += ` Left out ${n} job ${n === 1 ? 'description' : 'descriptions'} not read from an opened job page; the job cards are kept and droppedDetails says why.`;
     }
-  } else if (contradictionNotes.length > 0) {
-    extras.pageNotes = contradictionNotes;
+  } else if (contradictionNotes.length > 0 || closedNotes.length > 0) {
+    extras.pageNotes = [...contradictionNotes, ...closedNotes];
   }
 
   const next = request.mode === 'search'
