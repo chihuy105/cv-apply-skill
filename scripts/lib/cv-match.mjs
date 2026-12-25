@@ -15,7 +15,7 @@ import { unconfirmedCountryReason } from './board-presets.mjs';
 
 export { normalizeTag };
 
-export const CV_MATCH_RULES_VERSION = 10;
+export const CV_MATCH_RULES_VERSION = 11;
 export const CV_MATCH_THRESHOLD_PERCENT = 60;
 export const CV_VARIANT_CONFIRM_THRESHOLD_PERCENT = 20;
 export const UNATTENDED_MATCH_PERCENT = 75;
@@ -102,7 +102,7 @@ function buildChoiceMissingPhrase(missingMustHaves, unmetDepth = []) {
 
 const UNMET_DEPTH_BY_RESULT = new WeakMap();
 
-const VALID_REQ_KINDS = new Set(['skill', 'skill-group', 'experience', 'skill-experience', 'skill-depth', 'other']);
+const VALID_REQ_KINDS = new Set(['skill', 'skill-group', 'experience', 'skill-experience', 'skill-depth', 'skill-proficiency', 'other']);
 const VALID_SECTIONS = new Set(['requirements', 'title', 'body', 'preferred', 'other']);
 
 function sha256Text(text) {
@@ -340,7 +340,9 @@ function parseRequirements(value) {
           ? `skill-experience:${tagEntries.map((t) => t.key).sort().join('|') || 'unknown'}:${minYears}`
           : item.kind === 'skill-depth'
             ? `skill-depth:${tagEntries.map((t) => t.key).sort().join('|') || 'unknown'}`
-            : item.kind === 'skill-group'
+            : item.kind === 'skill-proficiency'
+              ? `skill-proficiency:${tagEntries.map((t) => t.key).sort().join('|') || 'unknown'}`
+              : item.kind === 'skill-group'
             ? `group:${tagEntries.map((t) => t.key).sort().join('|')}`
             : item.kind === 'skill'
               ? `skill:${tagEntries[0]?.key ?? canonicalTagKey(label)}`
@@ -476,45 +478,52 @@ export function formatFitSummaryText(requirements) {
   return text;
 }
 
+function findSkillDepthEvidence(k, { cvSet, cvRawByKey, skillYearsMap, mainStackSet, cvExcerptsByKey }) {
+  const matchedKeys = matchedCvKeysForTag(k, cvSet);
+  if (matchedKeys.length === 0) return null;
+  const matchedRawTags = matchedKeys.map((mk) => cvRawByKey.get(mk) ?? mk);
+  let statedYears = null;
+  let statedSource = null;
+  let excerptText = null;
+  if (skillYearsMap.has(k)) {
+    statedYears = skillYearsMap.get(k);
+    statedSource = 'standard-answer';
+  } else {
+    for (const mk of matchedKeys) {
+      if (skillYearsMap.has(mk)) {
+        statedYears = skillYearsMap.get(mk);
+        statedSource = 'standard-answer';
+        break;
+      }
+    }
+  }
+  if (statedYears === null) {
+    const excerptCandidates = [cvExcerptsByKey.get(k), ...matchedKeys.map((mk) => cvExcerptsByKey.get(mk))].filter(Boolean);
+    for (const ex of excerptCandidates) {
+      const parsed = extractExperienceYears(ex);
+      if (parsed !== null) {
+        statedYears = parsed;
+        statedSource = 'cv-excerpt';
+        excerptText = ex;
+        break;
+      }
+    }
+  }
+  const isMainStack = mainStackSet.has(k) || matchedKeys.some((mk) => mainStackSet.has(mk));
+  return { matchedKeys, matchedRawTags, statedYears, statedSource, excerptText, isMainStack };
+}
+
 function evaluateSkillDepthRequirement(req, { cvSet, cvRawByKey, skillYearsMap, mainStackSet, yearsOfExperience, cvExcerptsByKey, tagSource }) {
   const reqTagKeys = req.tags.map((t) => canonicalTagKey(t)).filter(Boolean);
   let best = null;
   for (const k of reqTagKeys) {
-    const matchedKeys = matchedCvKeysForTag(k, cvSet);
-    if (matchedKeys.length === 0) {
+    const ev = findSkillDepthEvidence(k, { cvSet, cvRawByKey, skillYearsMap, mainStackSet, cvExcerptsByKey });
+    if (!ev) {
       const cand = { rank: 0, outcomeKind: 'missing-skill' };
       if (!best || cand.rank > best.rank) best = cand;
       continue;
     }
-    const matchedRawTags = matchedKeys.map((mk) => cvRawByKey.get(mk) ?? mk);
-    let statedYears = null;
-    let statedSource = null;
-    let excerptText = null;
-    if (skillYearsMap.has(k)) {
-      statedYears = skillYearsMap.get(k);
-      statedSource = 'standard-answer';
-    } else {
-      for (const mk of matchedKeys) {
-        if (skillYearsMap.has(mk)) {
-          statedYears = skillYearsMap.get(mk);
-          statedSource = 'standard-answer';
-          break;
-        }
-      }
-    }
-    if (statedYears === null) {
-      const excerptCandidates = [cvExcerptsByKey.get(k), ...matchedKeys.map((mk) => cvExcerptsByKey.get(mk))].filter(Boolean);
-      for (const ex of excerptCandidates) {
-        const parsed = extractExperienceYears(ex);
-        if (parsed !== null) {
-          statedYears = parsed;
-          statedSource = 'cv-excerpt';
-          excerptText = ex;
-          break;
-        }
-      }
-    }
-    const isMainStack = mainStackSet.has(k) || matchedKeys.some((mk) => mainStackSet.has(mk));
+    const { matchedKeys, matchedRawTags, statedYears, statedSource, excerptText, isMainStack } = ev;
     let cand;
     if (statedYears !== null && statedYears !== undefined) {
       if (req.kind === 'skill-experience') {
@@ -622,6 +631,59 @@ function evaluateSkillDepthRequirement(req, { cvSet, cvRawByKey, skillYearsMap, 
     reason: req.kind === 'skill-depth'
       ? `Missing skill for depth requirement: ${req.label}.`
       : `Missing skill for duration requirement: ${req.label}.`,
+  };
+}
+
+function evaluateSkillProficiencyRequirement(req, { cvSet, cvRawByKey, skillYearsMap, mainStackSet, cvExcerptsByKey, tagSource }) {
+  const reqTagKeys = req.tags.map((t) => canonicalTagKey(t)).filter(Boolean);
+  let best = null;
+  for (const k of reqTagKeys) {
+    const ev = findSkillDepthEvidence(k, { cvSet, cvRawByKey, skillYearsMap, mainStackSet, cvExcerptsByKey });
+    if (!ev) continue;
+    const { matchedRawTags, statedYears, statedSource, excerptText, isMainStack } = ev;
+    let cand;
+    if (statedYears !== null && statedYears >= 2) {
+      cand = { rank: 3, statedYears, statedSource, excerptText, matchedRawTags };
+    } else if (isMainStack) {
+      cand = { rank: 3, statedYears: null, statedSource: 'cv-main-stack', excerptText: null, matchedRawTags };
+    } else if (statedYears !== null) {
+      cand = { rank: 2, statedYears, statedSource, excerptText, matchedRawTags };
+    } else {
+      cand = { rank: 1, statedYears: null, statedSource: null, excerptText: null, matchedRawTags };
+    }
+    if (!best || cand.rank > best.rank) best = cand;
+  }
+  if (!best) {
+    return { status: 'missing', cvSource: null, cvEvidence: null, reason: null };
+  }
+  if (best.rank === 3) {
+    let cvEvidence;
+    if (best.statedSource === 'standard-answer') {
+      cvEvidence = `Standard answer: ${best.statedYears} years of ${best.matchedRawTags.join(', ')}`;
+    } else if (best.statedSource === 'cv-excerpt') {
+      cvEvidence = best.excerptText;
+    } else {
+      cvEvidence = `CV main stack: ${best.matchedRawTags.join(', ')}`;
+    }
+    return { status: 'met', cvSource: best.statedSource, cvEvidence, reason: null };
+  }
+  let cvSource;
+  let cvEvidence;
+  if (best.statedSource === 'standard-answer') {
+    cvSource = 'standard-answer';
+    cvEvidence = `Standard answer: ${best.statedYears} years of ${best.matchedRawTags.join(', ')}`;
+  } else if (best.statedSource === 'cv-excerpt') {
+    cvSource = 'cv-excerpt';
+    cvEvidence = best.excerptText;
+  } else {
+    cvSource = tagSource === 'search-keywords' ? 'search-keywords' : 'cv-tags';
+    cvEvidence = `${cvSource === 'search-keywords' ? 'Search keyword only (unverified): ' : 'Saved CV tag: '}${best.matchedRawTags.join(', ')} (proficiency unstated)`;
+  }
+  return {
+    status: 'unclear',
+    cvSource,
+    cvEvidence,
+    reason: `CV lists ${best.matchedRawTags.join(', ')}, but does not state how strong (${req.label}).`,
   };
 }
 
@@ -920,6 +982,26 @@ export function matchCvTags(input) {
       };
     }
 
+    if (req.kind === 'skill-proficiency') {
+      const profRes = evaluateSkillProficiencyRequirement(req, {
+        cvSet,
+        cvRawByKey,
+        skillYearsMap,
+        mainStackSet,
+        cvExcerptsByKey,
+        tagSource,
+      });
+      return {
+        id: req.id,
+        kind: req.kind,
+        label: req.label,
+        mandatory: req.mandatory,
+        status: profRes.status,
+        evidence: { jobExcerpt, cvEvidence: profRes.cvEvidence, cvSource: profRes.cvSource },
+        reason: profRes.reason,
+      };
+    }
+
     return {
       id: req.id,
       kind: req.kind,
@@ -972,7 +1054,7 @@ export function matchCvTags(input) {
     const evReq = evaluatedReqs[idx];
     const srcReq = requirementsToEval[idx];
     if (!evReq.mandatory || evReq.status === 'met') continue;
-    if (evReq.kind === 'experience' || evReq.kind === 'skill-experience' || evReq.kind === 'skill-depth') {
+    if (evReq.kind === 'experience' || evReq.kind === 'skill-experience' || evReq.kind === 'skill-depth' || evReq.kind === 'skill-proficiency') {
       if (evReq.reason) reviewReasons.push(evReq.reason);
       continue;
     }
@@ -1647,7 +1729,7 @@ function evaluateDecision(home, input, job, { profilesDoc = null } = {}) {
         }
       }
       const descMandatoryReqs = descRanked.requirements.filter((req) => req.mandatory);
-      const descMandatoryNonGroup = descMandatoryReqs.filter((req) => req.kind === 'experience' || req.kind === 'skill-experience' || req.kind === 'skill-depth');
+      const descMandatoryNonGroup = descMandatoryReqs.filter((req) => req.kind === 'experience' || req.kind === 'skill-experience' || req.kind === 'skill-depth' || req.kind === 'skill-proficiency');
       if (explicitReqs !== null) {
         evalRequirements = mergeRequirementLists(explicitReqs, descMandatoryReqs);
       } else if (descMandatoryNonGroup.length > 0) {

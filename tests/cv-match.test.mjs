@@ -2705,7 +2705,7 @@ test('either/or skill groups score as one requirement unit across matchCvTags, d
 });
 
 test('may also have headings, optional lines, scope reset, and stale v5->v6 upgrade preserve manual requirements', (t) => {
-  assert.equal(CV_MATCH_RULES_VERSION, 10);
+  assert.equal(CV_MATCH_RULES_VERSION, 11);
 
   const headingVariants = [
     'Strong candidates may also have:',
@@ -3534,7 +3534,7 @@ test('v10 skill-depth and skill-years: Fuse Energy hold, standard years, main st
   assert.equal(fuseDecided.holdKind, 'missing-must-have');
   assert.equal(fuseDecided.bestCandidate.overlapPercent < 100, true);
   assert.equal(fuseDecided.bestCandidate.overlapPercent >= 60, true);
-  assert.match(fuseDecided.holdReason, /5\+ years of swift or kotlin/i);
+  assert.match(fuseDecided.holdReason, /deep experience in swift or kotlin/i);
   assert.equal(fuseDecided.needsReview, true);
 
   const shortlistFuse = shortlistAutopilot(home, { now: NOW, timeZone: 'UTC', limit: 5 });
@@ -3697,4 +3697,194 @@ test('v10 skill-depth and skill-years: Fuse Energy hold, standard years, main st
   assert.equal(recomputedFuse.recomputed, true);
   assert.equal(recomputedFuse.decision.rulesVersion, CV_MATCH_RULES_VERSION);
   assert.equal(recomputedFuse.decision.action, 'hold');
+});
+
+test('v11 clause-scoped years, non-holding skill-proficiency review notes, still-held cases, Vietnamese, and v10->v11 recompute', (t) => {
+  const home = makeHome(t);
+  updateDocument(home, 'config', (config) => {
+    enableApply(config, 'greenhouse', true, NOW);
+    enableUnattended(config, true, NOW);
+    enableAutopilot(config, true, NOW);
+    config.browser.signedInAt = NOW;
+    config.autoSubmit = { dailyCap: 5, riskAcceptedAt: NOW };
+    setInboxUploadConsent(config, 'granted', { acceptUpload: true, now: NOW });
+    setApplicant(config, {
+      firstName: 'Ada',
+      lastName: 'Lovelace',
+      email: 'ada@example.com',
+      phone: '+15550100',
+      location: 'Remote, United States',
+      cvId: 'cv-flutter',
+    }, { confirmed: true, now: NOW });
+  });
+  bindApplicationsAccount(home, { account: { email: 'ada@example.com' } }, { now: NOW });
+
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'flutter',
+      name: 'Flutter Mobile',
+      description: 'Senior Flutter and Dart mobile developer',
+      cvId: 'cv-flutter',
+      cvTitle: 'Senior Flutter Developer',
+      tags: ['Flutter', 'Dart', 'Mobile', 'iOS', 'Android'],
+      yearsOfExperience: 8,
+      search: { keywords: ['Flutter', 'Mobile'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+    useAutoPdf(doc, 'flutter');
+    upsertProfile(doc, {
+      id: 'ai',
+      name: 'AI Engineer',
+      description: 'AI and LLM systems engineer',
+      cvId: 'cv-ai',
+      cvTitle: 'AI Engineer CV',
+      tags: ['LLM', 'RAG', 'LangChain', 'Python'],
+      yearsOfExperience: 8,
+      search: { keywords: ['AI', 'LLM'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+    useAutoPdf(doc, 'ai');
+  });
+  writeGeneratedPdfFixture(home, 'cv-flutter', { cvUpdatedAt: '2026-12-08T09:00:00.000Z', marker: 'Flutter' });
+  writeGeneratedPdfFixture(home, 'cv-ai', { cvUpdatedAt: '2026-12-08T09:00:00.000Z', marker: 'AI' });
+
+  updateDocument(home, 'questions', (doc) => {
+    doc.standard = [
+      { id: 'years', topic: 'years', value: 8, answer: '8' },
+      { id: 'skill-years-flutter', topic: 'skill-years', skill: 'Flutter', skillKey: 'flutter', value: 6, answer: '6' },
+    ];
+  });
+
+  // Accenture: general years met, skill:python met, skill-proficiency emits non-holding review note
+  const accentureDesc = [
+    'Must have: 2+ years of software engineering experience, with strong Python skills',
+    'Requirements:',
+    '- LLM',
+    '- RAG',
+  ].join('\n');
+  setupJob(home, 'greenhouse:9201', {
+    title: 'AI Engineer',
+    profileId: 'ai',
+    description: accentureDesc,
+  });
+  const accentureDecided = decideCvForJob(home, {}, { jobId: 'greenhouse:9201', now: NOW });
+  assert.equal(accentureDecided.action, 'use');
+  assert.equal(accentureDecided.cvId, 'cv-ai');
+  assert.deepEqual(accentureDecided.missingMustHaves, []);
+  assert.equal(accentureDecided.overlapPercent, 100);
+  assert.equal(accentureDecided.requirements.some((r) => r.kind === 'skill-experience'), false);
+  const accExpEval = accentureDecided.fitSummary.requirements.find((r) => r.kind === 'experience');
+  assert.equal(accExpEval?.status, 'met');
+  const accPyEval = accentureDecided.fitSummary.requirements.find((r) => r.id === 'skill:python');
+  assert.equal(accPyEval?.status, 'met');
+  assert.equal(accentureDecided.needsReview, true);
+  assert.equal(accentureDecided.reviewReasons.some((r) => /does not state how strong/i.test(r)), true);
+
+  // Accenture on a CV missing Python still holds without duplicating proficiency review noise
+  const accParsed = extractJobTags({ title: 'AI Engineer', description: accentureDesc });
+  const missingPython = matchCvTags({
+    cvTags: ['LLM', 'RAG'],
+    jobTags: accParsed.tags,
+    mustHaveTags: accParsed.mustHaveTags,
+    mustHaveGroups: accParsed.mustHaveGroups,
+    requirements: accParsed.requirements,
+    yearsOfExperience: 8,
+  });
+  assert.equal(missingPython.matches, false);
+  assert.deepEqual(missingPython.missingMustHaves, ['python']);
+  assert.equal(missingPython.reviewReasons.some((r) => /does not state how strong/i.test(r)), false);
+
+  // Citylink Shuttle: 8+ years of mobile/full-stack delivery, including recent multiplatform production apps (Flutter, KMP or React Native)
+  const citylinkDesc = [
+    'Requirements:',
+    '- 8+ years of mobile/full-stack delivery, including recent multiplatform production apps (Flutter, KMP or React Native)',
+    '- Mobile',
+  ].join('\n');
+  setupJob(home, 'greenhouse:9202', {
+    title: 'Senior Mobile Engineer',
+    profileId: 'flutter',
+    description: citylinkDesc,
+  });
+  const citylinkDecided = decideCvForJob(home, {}, { jobId: 'greenhouse:9202', now: NOW });
+  assert.equal(citylinkDecided.action, 'use');
+  assert.equal(citylinkDecided.cvId, 'cv-flutter');
+  assert.deepEqual(citylinkDecided.missingMustHaves, []);
+  assert.equal(citylinkDecided.overlapPercent, 100);
+  assert.equal(citylinkDecided.needsReview, false);
+  const cityExpEval = citylinkDecided.fitSummary.requirements.find((r) => r.kind === 'experience');
+  assert.equal(cityExpEval?.status, 'met');
+
+  // Still-held cases on AI / Flutter CVs without stated years
+  const stillHeldCases = [
+    { id: 'greenhouse:9203', title: 'AI Engineer', profileId: 'ai', desc: 'Requirements:\n- LLM\n- RAG\n- 2+ years of Python' },
+    { id: 'greenhouse:9204', title: 'Senior Mobile Engineer', profileId: 'flutter', desc: 'Requirements:\n- iOS and Android\n- 5+ years building mobile applications, deep in Swift or Kotlin' },
+    { id: 'greenhouse:9205', title: 'AI Engineer', profileId: 'ai', desc: 'Requirements:\n- LLM\n- 8+ years with Python and RAG' },
+    { id: 'greenhouse:9206', title: 'AI Engineer', profileId: 'ai', desc: 'Requirements:\n- LLM\n- RAG\n- Expertise in Python' },
+    { id: 'greenhouse:9207', title: 'AI Engineer', profileId: 'ai', desc: 'Requirements:\n- LLM\n- RAG\n- 2+ years of experience in Python' },
+    { id: 'greenhouse:9208', title: 'AI Engineer', profileId: 'ai', desc: 'Requirements:\n- LLM\n- RAG\n- 2+ years of Python development' },
+    { id: 'greenhouse:9209', title: 'AI Engineer', profileId: 'ai', desc: 'Yêu cầu:\n- LLM\n- RAG\n- 2 năm kinh nghiệm với Python' },
+  ];
+  for (const item of stillHeldCases) {
+    setupJob(home, item.id, { title: item.title, profileId: item.profileId, description: item.desc });
+    const held = decideCvForJob(home, {}, { jobId: item.id, now: NOW });
+    assert.equal(held.action, 'hold', `${item.id} should hold`);
+    assert.equal(held.holdKind, 'missing-must-have', `${item.id} holdKind`);
+  }
+
+  // Vietnamese non-holding cases
+  setupJob(home, 'greenhouse:9210', {
+    title: 'AI Engineer',
+    profileId: 'ai',
+    description: 'Tối thiểu 2 năm kinh nghiệm phát triển phần mềm, thành thạo Python\nYêu cầu:\n- LLM\n- RAG',
+  });
+  const vnAcc = decideCvForJob(home, {}, { jobId: 'greenhouse:9210', now: NOW });
+  assert.equal(vnAcc.action, 'use');
+  assert.equal(vnAcc.cvId, 'cv-ai');
+  assert.equal(vnAcc.needsReview, true);
+  assert.equal(vnAcc.reviewReasons.some((r) => /does not state how strong/i.test(r)), true);
+
+  setupJob(home, 'greenhouse:9211', {
+    title: 'Senior Mobile Engineer',
+    profileId: 'flutter',
+    description: 'Yêu cầu:\n- 3 năm kinh nghiệm phát triển ứng dụng di động, bao gồm Flutter hoặc React Native\n- Mobile',
+  });
+  const vnCity = decideCvForJob(home, {}, { jobId: 'greenhouse:9211', now: NOW });
+  assert.equal(vnCity.action, 'use');
+  assert.equal(vnCity.cvId, 'cv-flutter');
+  assert.equal(vnCity.needsReview, false);
+
+  // v10 -> v11 recompute: saved v10 hold on Accenture and Citylink automatically recompute to v11 'use'
+  for (const jobId of ['greenhouse:9201', 'greenhouse:9202']) {
+    updateDocument(home, 'jobs', (doc) => {
+      doc.jobs[jobId].cvDecision = {
+        ...buildCvDecisionRecord(home, readDocument(home, 'profiles'), doc.jobs[jobId], {
+          action: 'hold',
+          holdKind: 'missing-must-have',
+          holdReason: 'CV does not state required years.',
+        }, NOW),
+        rulesVersion: 10,
+      };
+    });
+    const recomputed = resolveCvDecision(
+      home,
+      readDocument(home, 'profiles'),
+      readDocument(home, 'jobs').jobs[jobId],
+      { now: NOW },
+    );
+    assert.equal(recomputed.recomputed, true);
+    assert.equal(recomputed.decision.rulesVersion, CV_MATCH_RULES_VERSION);
+    assert.equal(recomputed.decision.action, 'use');
+  }
+
+  // Adding skillYears: { python: 3 } clears Accenture needsReview to false
+  updateDocument(home, 'questions', (doc) => {
+    doc.standard.push({ id: 'skill-years-python', topic: 'skill-years', skill: 'Python', skillKey: 'python', value: 3, answer: '3' });
+  });
+  const accCleared = resolveCvDecision(
+    home,
+    readDocument(home, 'profiles'),
+    readDocument(home, 'jobs').jobs['greenhouse:9201'],
+    { now: NOW },
+  );
+  assert.equal(accCleared.recomputed, true);
+  assert.equal(accCleared.decision.action, 'use');
+  assert.equal(accCleared.decision.needsReview, false);
 });

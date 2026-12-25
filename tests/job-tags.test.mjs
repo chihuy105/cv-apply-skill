@@ -989,15 +989,32 @@ test('extractExperienceYears, skill-depth, grouped skill-experience, optional co
     "You'll work in Swift and Kotlin across iOS and Android",
     '5+ years building mobile applications, deep in Swift or Kotlin with the range to work across both',
   ].join('\n');
-  for (const desc of [fuseBody, `Who we're looking for:\n${fuseBody}`]) {
+  for (const [idx, desc] of [fuseBody, `Who we're looking for:\n${fuseBody}`].entries()) {
     const parsed = extractJobTags({ title: 'Senior Mobile Engineer', description: desc });
-    const skillExp = parsed.requirements.filter((r) => r.kind === 'skill-experience');
-    assert.equal(skillExp.length, 1);
-    assert.deepEqual(skillExp[0].tags, ['swift', 'kotlin']);
-    assert.equal(skillExp[0].minYears, 5);
-    assert.equal(skillExp[0].mandatory, true);
-    assert.equal(parsed.requirements.some((r) => r.kind === 'skill-depth'), false);
+    assert.equal(parsed.requirements.some((r) => r.kind === 'skill-experience'), false);
+    const depthReqs = parsed.requirements.filter((r) => r.kind === 'skill-depth');
+    assert.equal(depthReqs.length, 1);
+    assert.deepEqual(depthReqs[0].tags, ['swift', 'kotlin']);
+    assert.equal(depthReqs[0].minYears, null);
+    assert.equal(depthReqs[0].mandatory, true);
+    const expReq = parsed.requirements.find((r) => r.kind === 'experience');
+    if (idx === 1) {
+      assert.ok(expReq);
+      assert.equal(expReq.minYears, 5);
+    } else {
+      assert.equal(expReq, undefined);
+    }
   }
+
+  const singleClauseFuse = extractJobTags({
+    title: 'Senior Mobile Engineer',
+    description: 'Requirements\n- 5+ years deep in Swift or Kotlin',
+  });
+  const singleClauseExp = singleClauseFuse.requirements.filter((r) => r.kind === 'skill-experience');
+  assert.equal(singleClauseExp.length, 1);
+  assert.equal(singleClauseExp[0].id, 'skill-experience:kotlin|swift:5');
+  assert.deepEqual(singleClauseExp[0].tags, ['swift', 'kotlin']);
+  assert.equal(singleClauseExp[0].minYears, 5);
 
   const depthOnly = extractJobTags({
     title: 'Senior Mobile Engineer',
@@ -1034,4 +1051,133 @@ test('extractExperienceYears, skill-depth, grouped skill-experience, optional co
   assert.equal(companyHistory.requirements.some((r) => r.kind === 'skill-experience'), false);
 
   assert.deepEqual(extractSkillTagKeys('Senior Flutter & Dart Engineer (TypeScript/React)'), ['flutter', 'dart', 'typescript', 'react']);
+});
+
+test('clause-scoped years attribution, comma-less modifiers, skill-proficiency, and Vietnamese wording (v11)', () => {
+  const accenture = extractJobTags({
+    title: 'AI Engineer',
+    description: 'Must have: 2+ years of software engineering experience, with strong Python skills',
+  });
+  assert.equal(accenture.requirements.some((r) => r.kind === 'skill-experience'), false);
+  const accExp = accenture.requirements.find((r) => r.kind === 'experience');
+  assert.ok(accExp);
+  assert.equal(accExp.minYears, 2);
+  const accSkill = accenture.requirements.find((r) => r.kind === 'skill' && r.tags[0] === 'python');
+  assert.ok(accSkill);
+  assert.equal(accSkill.mandatory, true);
+  const accProf = accenture.requirements.find((r) => r.kind === 'skill-proficiency');
+  assert.ok(accProf);
+  assert.equal(accProf.id, 'skill-proficiency:python');
+  assert.equal(accProf.label, 'strong python skills');
+  assert.deepEqual(accProf.tags, ['python']);
+  assert.equal(accProf.mandatory, true);
+
+  const citylink = extractJobTags({
+    title: 'Senior Mobile Engineer',
+    description: 'Requirements\n- 8+ years of mobile/full-stack delivery, including recent multiplatform production apps (Flutter, KMP or React Native)',
+  });
+  assert.equal(citylink.requirements.some((r) => r.kind === 'skill-experience'), false);
+  assert.equal(citylink.requirements.some((r) => r.kind === 'skill-depth'), false);
+  const cityExp = citylink.requirements.find((r) => r.kind === 'experience');
+  assert.ok(cityExp);
+  assert.equal(cityExp.minYears, 8);
+  const cityGroup = citylink.requirements.find((r) => r.id === 'group:flutter|react native');
+  assert.ok(cityGroup);
+
+  const twoYearsPython = extractJobTags({
+    title: 'AI Engineer',
+    description: 'Requirements\n- 2+ years of Python',
+  });
+  assert.equal(twoYearsPython.requirements.some((r) => r.id === 'skill-experience:python:2'), true);
+
+  const eightYearsWithPythonRag = extractJobTags({
+    title: 'AI Engineer',
+    description: 'Requirements\n- 8+ years with Python and RAG',
+  });
+  assert.equal(eightYearsWithPythonRag.requirements.some((r) => r.id === 'skill-experience:python:8'), true);
+  assert.equal(eightYearsWithPythonRag.requirements.some((r) => r.id === 'skill-experience:rag:8'), true);
+
+  const expertisePython = extractJobTags({
+    title: 'AI Engineer',
+    description: 'Requirements\n- Expertise in Python',
+  });
+  assert.equal(expertisePython.requirements.some((r) => r.id === 'skill-depth:python'), true);
+
+  for (const desc of [
+    'Requirements\n- 2+ years of experience in Python',
+    'Requirements\n- 2+ years of Python development',
+    'Requirements\n- 2+ years of experience with Python',
+  ]) {
+    const parsed = extractJobTags({ title: 'Python Engineer', description: desc });
+    assert.equal(parsed.requirements.some((r) => r.id === 'skill-experience:python:2'), true, desc);
+  }
+
+  const commalessAccenture = extractJobTags({
+    title: 'AI Engineer',
+    description: 'Requirements\n- 2+ years of software engineering experience with strong Python skills',
+  });
+  assert.equal(commalessAccenture.requirements.some((r) => r.kind === 'skill-experience'), false);
+  assert.equal(commalessAccenture.requirements.find((r) => r.kind === 'experience')?.minYears, 2);
+  assert.equal(commalessAccenture.requirements.some((r) => r.id === 'skill-proficiency:python'), true);
+
+  const commalessCitylink = extractJobTags({
+    title: 'Mobile Engineer',
+    description: 'Requirements\n- 8+ years of mobile/full-stack delivery including Flutter or React Native',
+  });
+  assert.equal(commalessCitylink.requirements.some((r) => r.kind === 'skill-experience'), false);
+  assert.equal(commalessCitylink.requirements.find((r) => r.kind === 'experience')?.minYears, 8);
+
+  const commalessUsing = extractJobTags({
+    title: 'Backend Engineer',
+    description: 'Requirements\n- 3+ years of backend development using Python and Go',
+  });
+  assert.equal(commalessUsing.requirements.some((r) => r.kind === 'skill-experience'), false);
+  assert.equal(commalessUsing.requirements.find((r) => r.kind === 'experience')?.minYears, 3);
+
+  const vnAccenture = extractJobTags({
+    title: 'AI Engineer',
+    description: 'Tối thiểu 2 năm kinh nghiệm phát triển phần mềm, thành thạo Python',
+  });
+  assert.equal(vnAccenture.requirements.some((r) => r.kind === 'skill-experience'), false);
+  assert.equal(vnAccenture.requirements.find((r) => r.kind === 'experience')?.minYears, 2);
+  assert.equal(vnAccenture.requirements.find((r) => r.kind === 'skill' && r.tags[0] === 'python')?.mandatory, true);
+  assert.equal(vnAccenture.requirements.some((r) => r.id === 'skill-proficiency:python'), true);
+
+  const vnCitylink = extractJobTags({
+    title: 'Mobile Engineer',
+    description: 'Yêu cầu\n- 3 năm kinh nghiệm phát triển ứng dụng di động, bao gồm Flutter hoặc React Native',
+  });
+  assert.equal(vnCitylink.requirements.some((r) => r.kind === 'skill-experience'), false);
+  assert.equal(vnCitylink.requirements.find((r) => r.kind === 'experience')?.minYears, 3);
+
+  const vnUsing = extractJobTags({
+    title: 'Backend Engineer',
+    description: 'Yêu cầu\n- 2 năm kinh nghiệm phát triển phần mềm sử dụng Python',
+  });
+  assert.equal(vnUsing.requirements.some((r) => r.kind === 'skill-experience'), false);
+  assert.equal(vnUsing.requirements.find((r) => r.kind === 'experience')?.minYears, 2);
+
+  const vnFlutter = extractJobTags({
+    title: 'Mobile Engineer',
+    description: 'Yêu cầu\n- 3 năm kinh nghiệm Flutter',
+  });
+  assert.equal(vnFlutter.requirements.some((r) => r.id === 'skill-experience:flutter:3'), true);
+
+  const vnGoRust = extractJobTags({
+    title: 'Backend Engineer',
+    description: 'Tối thiểu 3 năm kinh nghiệm lập trình Go hoặc Rust',
+  });
+  assert.equal(vnGoRust.requirements.some((r) => r.id === 'skill-experience:go|rust:3'), true);
+
+  const vnWithPython = extractJobTags({
+    title: 'AI Engineer',
+    description: 'Yêu cầu\n- 2 năm kinh nghiệm với Python',
+  });
+  assert.equal(vnWithPython.requirements.some((r) => r.id === 'skill-experience:python:2'), true);
+
+  const workingProfExcluded = extractJobTags({
+    title: 'Backend Engineer',
+    description: 'Requirements\n- Working proficiency in Python\n- Strong proficiency in Python or another backend language\n- Strong Go skills (preferred)',
+  });
+  assert.equal(workingProfExcluded.requirements.some((r) => r.kind === 'skill-proficiency'), false);
 });
