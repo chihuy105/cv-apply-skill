@@ -34,6 +34,9 @@ export const CLI_OPTIONS = {
   'override-page': { type: 'boolean' },
   'allow-same-company': { type: 'boolean' },
   'allow-firm-limits': { type: 'boolean' },
+  'allow-gap-approval': { type: 'boolean' },
+  'accept-skill': { type: 'string', multiple: true },
+  'accept-rule': { type: 'string', multiple: true },
   'confirm-local-on': { type: 'boolean' },
   'follow-site': { type: 'boolean' },
   'in-place': { type: 'boolean' },
@@ -258,6 +261,9 @@ export function decideToolUse(input, paths, { check = false } = {}) {
 
 export function assertScheduledFill(home, jobId) {
   const plan = readPrivateSubmissionJson(home, jobId, 'plan.json');
+  if (plan?.gapApproval) {
+    throw new UserError(`A scheduled run never uses a one-job gap approval; leave ${jobId} for a watched run.`);
+  }
   if (plan?.mode === 'auto') return;
   if (plan?.source === 'linkedin' && plan.form?.progress === 'unread') return;
   throw new UserError(`A scheduled run fills only a plan made with apply prepare ${jobId} --unattended, or reads a LinkedIn form for the first time; leave this job for the user.`);
@@ -265,6 +271,9 @@ export function assertScheduledFill(home, jobId) {
 
 export function assertScheduledSend(home, jobId, input) {
   const plan = readPrivateSubmissionJson(home, jobId, 'plan.json');
+  if (plan?.gapApproval) {
+    throw new UserError(`A scheduled run never sends a job with a one-job gap approval; leave ${jobId} for a watched run.`);
+  }
   if (plan?.mode !== 'auto') {
     throw new UserError(`A scheduled run sends only a plan made with apply prepare ${jobId} --unattended; leave this job for the user.`);
   }

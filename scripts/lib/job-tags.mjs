@@ -62,7 +62,7 @@ export const TAG_VOCABULARY = Object.freeze([
   { tag: 'c++', kind: 'skill', aliases: ['cpp'] },
   { tag: 'c#', kind: 'skill', aliases: ['csharp'] },
   { tag: 'r', kind: 'skill', bare: false, raw: [/(?:^|[\s,(/])R(?=[\s,)/]|$)(?!\s*&)/] },
-  { tag: 'sql', kind: 'skill' },
+  { tag: 'sql', kind: 'skill', bare: false, raw: [/(?<!\bno\s)(?<!\bms\s)(?<!\bmicrosoft\s)\bsql\b(?!\s+server\b)/i] },
   { tag: 'react', kind: 'skill', bare: false, aliases: ['react.js', 'reactjs'], raw: [/\bReact\b(?!\s+(?:Native|to|quickly|fast|well|calmly|appropriately|effectively|immediately|promptly|positively|negatively|strongly|differently|accordingly)\b)/] },
   { tag: 'react native', kind: 'skill' },
   { tag: 'next.js', kind: 'skill', aliases: ['nextjs'] },
@@ -95,6 +95,8 @@ export const TAG_VOCABULARY = Object.freeze([
   { tag: 'postgresql', kind: 'skill', aliases: ['postgres'] },
   { tag: 'mysql', kind: 'skill' },
   { tag: 'sqlite', kind: 'skill' },
+  { tag: 'sql server', kind: 'skill', aliases: ['mssql', 'ms sql', 'microsoft sql server'] },
+  { tag: 'nosql', kind: 'skill', aliases: ['no sql'] },
   { tag: 'mongodb', kind: 'skill' },
   { tag: 'redis', kind: 'skill' },
   { tag: 'cassandra', kind: 'skill' },
@@ -220,6 +222,23 @@ const CLEARANCE_REQ_RE = /\b(?:security\s+clearance|ts\/sci|secret\s+clearance|a
 const LANGUAGE_REQ_RE = /\b(?:fluent|native|bilingual|professional\s+(?:working\s+)?proficiency)\s+(?:in\s+)?[a-z]+\b|\b(?:english|german|french|spanish|japanese|korean|mandarin|cantonese|chinese|vietnamese|dutch|italian|portuguese|polish|arabic)\s+(?:is\s+)?(?:required|mandatory)\b|(?:thanh\s+thao|giao\s+tiep\s+tot|trinh\s+do|su\s+dung\s+tot|luu\s+loat|doc\s+hieu\s+tot)\s+(?:tieng\s+(?:anh|nhat|han|trung|duc|phap)|english|japanese|korean|chinese)\b|\b(?:ielts|toeic|jlpt|topik|hsk)\s*(?:>=?|tu|toi\s+thieu|tren)?\s*[a-z0-9.+]+\b/i;
 const LICENSE_REQ_RE = /\b(?:must\s+hold|requires?\s+(?:an?\s+)?(?:active\s+)?(?:valid\s+)?|active\s+).{0,40}\b(?:license|certification|certified|cpa|cfa|bar\s+admission)\b|\b(?:certification|license)\s+(?:is\s+)?(?:required|mandatory)\b|(?:bat\s+buoc|yeu\s+cau|phai)\s+co\s+chung\s+chi\b/i;
 const RESIDENCY_REQ_RE = /\b(?:must\s+(?:be\s+)?(?:reside|located|based|living|authorized|eligible\s+to\s+work)|citizenship\s+(?:is\s+)?required|u\.?s\.?\s+citizen(?:ship)?\s+(?:required|only))\b|(?:bat\s+buoc|phai)\s+(?:sinh\s+song|cu\s+tru|o|co\s+mat|lam\s+viec\s+truc\s+tiep)\s+tai\b/i;
+const WORK_PERMISSION_REQ_RE = /\b(?:work\s+(?:authorization|authorisation|permit)|authorized\s+to\s+work|authorised\s+to\s+work|eligible\s+to\s+work|right\s+to\s+work|no\s+visa\s+sponsorship|without\s+(?:visa\s+)?sponsorship|sponsorship\s+(?:is\s+)?not\s+(?:available|provided|offered)|citizens?\s+only|citizenship\s+(?:is\s+)?required|must\s+be\s+(?:a\s+)?(?:u\.?s\.?\s+)?citizen|permanent\s+residen(?:t|cy)\s+(?:required|only|status\s+required))\b/i;
+
+export function isClearanceRequirement(line) {
+  const folded = foldDiacritics(line);
+  if (!folded || UNVERIFIED_EXCLUSION_RE.test(folded)) return false;
+  return CLEARANCE_REQ_RE.test(folded);
+}
+
+export function isWorkPermissionOrResidencyRequirement(line) {
+  const folded = foldDiacritics(line);
+  if (!folded || UNVERIFIED_EXCLUSION_RE.test(folded)) return false;
+  return RESIDENCY_REQ_RE.test(folded) || WORK_PERMISSION_REQ_RE.test(folded);
+}
+
+export function isHardComplianceRequirement(line) {
+  return isClearanceRequirement(line) || isWorkPermissionOrResidencyRequirement(line);
+}
 const SOFT_SKILL_STOPWORDS = new Set([
   'strong', 'excellent', 'good', 'great', 'effective', 'proven', 'solid', 'demonstrated',
   'ability', 'to', 'with', 'and', 'or', 'in', 'of', 'the', 'a', 'an', 'for', 'on', 'as',
@@ -392,7 +411,7 @@ function splitTopLevel(text, separatorRe) {
 }
 
 function parseMandatorySkillClauses(rawLine) {
-  const masked = maskUrlsAndCicd(rawLine);
+  const masked = maskUrlsAndCicd(rawLine).replace(/\band\s*\/\s*or\b/gi, 'and/or');
   const topChunks = [];
   let depth = 0;
   let current = '';
@@ -412,9 +431,10 @@ function parseMandatorySkillClauses(rawLine) {
   topChunks.push(current);
   const topJoined = topChunks.join(' ');
   const topFolded = foldDiacritics(topJoined);
-  const hasTopAnd = /\b(?:and|va)\b|;|\s+\+\s+/.test(topFolded);
+  const topWithoutAndOr = topFolded.replace(/\band\s*\/\s*or\b/gi, ' ');
+  const hasTopAnd = /\b(?:and|va)\b|;|\s+\+\s+/.test(topWithoutAndOr);
   const hasTopComma = /,/.test(topJoined);
-  const hasTopWordOr = /\b(?:or|hoac)\b|\s+\/\s+/.test(topFolded);
+  const hasTopWordOr = /\b(?:or|hoac)\b|\s+\/\s+/.test(topWithoutAndOr);
 
   if (hasTopAnd && hasTopWordOr) {
     const andParts = splitTopLevel(masked, /^(?:\s+(?:and|v[aà])\s+|;\s*|\s+\+\s+)/i);

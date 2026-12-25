@@ -20,6 +20,7 @@ import {
   readEntryOwner,
 } from './browser-apply.mjs';
 import { readApprovedInboxEntry, readStandingInboxApproval } from './inbox.mjs';
+import { validateGapApproval } from './gap-approval.mjs';
 import { jobCopyOf, jobCopyState } from './job-copy.mjs';
 import { computeTopSuggestion, evaluateJobFeedback, loadEffectiveFeedback } from './rejection-learning.mjs';
 import { allocateByPriority, countPriorityUsedToday, readPriorities } from './priorities.mjs';
@@ -360,7 +361,10 @@ function cleanJobIdList(jobIds, label) {
   return out;
 }
 
-export function selectJobsInDocs(home, { profilesDoc, jobsDoc }, jobIds, profileId, { now = new Date().toISOString(), unattended = false, enforceRules = true, dryRun = false, priorities = undefined } = {}) {
+export function selectJobsInDocs(home, { profilesDoc, jobsDoc }, jobIds, profileId, { now = new Date().toISOString(), unattended = false, enforceRules = true, dryRun = false, priorities = undefined, allowGapApproval = false } = {}) {
+  if (allowGapApproval === true && unattended === true) {
+    throw new UserError('One-job gap approvals are allowed only on watched runs, never in unattended or autopilot mode.');
+  }
   const ids = cleanJobIdList(jobIds, 'job select');
   const cleanProfileId = cleanOptionalId(profileId, 'profileId', 100);
   if (!cleanProfileId) throw new UserError('job select needs --profile <id>.');
@@ -381,6 +385,7 @@ export function selectJobsInDocs(home, { profilesDoc, jobsDoc }, jobIds, profile
 
   let cvRecomputed = false;
   const manualDecisions = new Map();
+  const gapApprovals = new Map();
   for (const rawId of ids) {
     const job = jobsDoc.jobs[rawId] ?? index.alternateOf(rawId);
     if (!job) throw new UserError(`Job "${rawId}" was not found in jobs.json.`);
@@ -423,8 +428,37 @@ export function selectJobsInDocs(home, { profilesDoc, jobsDoc }, jobIds, profile
       cvRecomputed = true;
     }
     const current = manualDecisions.get(job.id) ?? currentCvDecision(job, { home, profilesDoc });
+    let activeGapApproval = null;
+    if (unattended !== true && job.gapApproval) {
+      const config = home ? readOptionalDocument(home, 'config') : null;
+      const description = home ? readDescriptionText(home, job) : null;
+      const firmLimits = evaluateFirmLimits({
+        job,
+        profile,
+        description,
+        priorities: resolvedPriorities,
+        applicantLocation: applicantOf(config)?.location ?? null,
+        now,
+      });
+      const gapResult = validateGapApproval({
+        home,
+        job,
+        profile,
+        decision: current,
+        firmLimits,
+        description,
+      });
+      if (gapResult.active && !gapResult.valid) {
+        if (cvRecomputed && !dryRun) writeDocument(home, 'jobs', jobsDoc);
+        throw new UserError(gapResult.reason);
+      }
+      if (gapResult.valid) {
+        activeGapApproval = gapResult.approval;
+        gapApprovals.set(job.id, activeGapApproval);
+      }
+    }
     if (current) {
-      const gate = cvDecisionGate(job, profile, { home, profilesDoc, decision: current });
+      const gate = cvDecisionGate(job, profile, { home, profilesDoc, decision: current, gapApproval: activeGapApproval });
       if (!gate.ok) {
         if (cvRecomputed && !dryRun) writeDocument(home, 'jobs', jobsDoc);
         throw new UserError(gate.reason);
@@ -478,7 +512,18 @@ export function selectJobsInDocs(home, { profilesDoc, jobsDoc }, jobIds, profile
     cvId: profile.cvId,
     selected: resolved.map((job) => {
       const current = currentCvDecision(job, { home, profilesDoc });
-      const summary = { ...summarizeJob(job), cvCheck: cvDecisionGate(job, profile, { home, profilesDoc, decision: current }) };
+      const approved = gapApprovals.get(job.id) ?? null;
+      const summary = {
+        ...summarizeJob(job),
+        cvCheck: cvDecisionGate(job, profile, { home, profilesDoc, decision: current, gapApproval: approved }),
+        ...(approved ? {
+          gapApproval: {
+            approvedAt: approved.approvedAt,
+            acceptedSkills: approved.acceptedSkills,
+            acceptedRules: approved.acceptedRules,
+          },
+        } : {}),
+      };
       if (current) {
         summary.cvMatch = {
           overlapPercent: current.overlapPercent ?? 0,
@@ -498,7 +543,10 @@ export function selectJobsInDocs(home, { profilesDoc, jobsDoc }, jobIds, profile
   };
 }
 
-export function selectJobs(home, jobIds, profileId, { now = new Date().toISOString(), unattended = false } = {}) {
+export function selectJobs(home, jobIds, profileId, { now = new Date().toISOString(), unattended = false, allowGapApproval = false } = {}) {
+  if (allowGapApproval === true && unattended === true) {
+    throw new UserError('One-job gap approvals are allowed only on watched runs, never in unattended or autopilot mode.');
+  }
   cleanJobIdList(jobIds, 'job select');
   const cleanProfileId = cleanOptionalId(profileId, 'profileId', 100);
   if (!cleanProfileId) throw new UserError('job select needs --profile <id>.');
@@ -506,7 +554,7 @@ export function selectJobs(home, jobIds, profileId, { now = new Date().toISOStri
   return withLock(home, () => {
     const profilesDoc = readDocument(home, 'profiles');
     const jobsDoc = readDocument(home, 'jobs');
-    return selectJobsInDocs(home, { profilesDoc, jobsDoc }, jobIds, cleanProfileId, { now, unattended });
+    return selectJobsInDocs(home, { profilesDoc, jobsDoc }, jobIds, cleanProfileId, { now, unattended, allowGapApproval });
   });
 }
 

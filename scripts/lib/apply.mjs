@@ -25,6 +25,7 @@ export { UNATTENDED_MATCH_PERCENT };
 import { createDuplicateIndex, normalizeText } from './dedupe.mjs';
 import { readDescriptionText } from './descriptions.mjs';
 import { evaluateFirmLimits, evaluateWorkTypeLimit, normalizeFirmLimits, workTypeConflictMessage, workTypeOverrideWarning } from './firm-limits.mjs';
+import { validateGapApproval } from './gap-approval.mjs';
 import { parseItviecCanonicalJobUrl, validateItviecSameJobUrl } from './form-page.mjs';
 import { formTarget, LEGACY_EU_GREENHOUSE } from './forms.mjs';
 import { LINKEDIN_MAX_PDF_BYTES } from './linkedin-apply.mjs';
@@ -990,6 +991,10 @@ export function assertPlanWorkTypeCurrent(plan, job) {
   }
 }
 
+function isScheduledEnv() {
+  return process.env.CV_APPLY_SCHEDULED_RUN === '1' || process.env.CV_APPLY_SCHEDULED_CHECK === '1';
+}
+
 export function evaluateSharedGates({
   home,
   config,
@@ -1003,6 +1008,7 @@ export function evaluateSharedGates({
   timeZone,
   allowUnknownWorkType = false,
   allowFirmLimits = false,
+  allowGapApproval = false,
   handoffHint = false,
   pdfSizeCheck = null,
   extraIdentityKeys = [],
@@ -1035,17 +1041,44 @@ export function evaluateSharedGates({
     allowFirmLimits,
   });
 
+  const resolvedCv = resolveCvDecision(home, profilesDoc, job, { now });
+  const gapResult = allowGapApproval === true && job?.gapApproval
+    ? validateGapApproval({
+        home,
+        job,
+        profile,
+        decision: resolvedCv.decision,
+        firmLimits,
+        description,
+      })
+    : null;
+  const activeGapApproval = gapResult?.valid ? gapResult.approval : null;
+  const cv = cvDecisionGate(job, profile, {
+    home,
+    profilesDoc,
+    decision: resolvedCv.decision,
+    gapApproval: activeGapApproval,
+  });
+
   const handoffSuffix = ' Pass --allow-firm-limits only after the user knowingly chooses to continue.';
   const workTypeReason = workType.reason && handoffHint === true && !allowFirmLimits && job?.workTypeConflict !== true
     ? `${workType.reason}${handoffSuffix}`
     : workType.reason;
 
+  const acceptsSalaryUnknown = Boolean(activeGapApproval?.acceptedRules?.some((r) => r.key === 'salary'));
+  const effectiveNonWorkTypeBlocking = acceptsSalaryUnknown
+    ? firmLimits.nonWorkTypeBlocking.filter((item) => !(item.dimension === 'salary' && item.status === 'unknown'))
+    : firmLimits.nonWorkTypeBlocking;
+
   let firmLimitsReason = null;
-  if (firmLimits.nonWorkTypeBlocking.length > 0 && !allowFirmLimits) {
-    firmLimitsReason = firmLimits.nonWorkTypeBlocking.map((item) => item.reason).filter(Boolean).join(' ');
+  if (effectiveNonWorkTypeBlocking.length > 0 && !allowFirmLimits) {
+    firmLimitsReason = effectiveNonWorkTypeBlocking.map((item) => item.reason).filter(Boolean).join(' ');
     if (handoffHint === true && firmLimitsReason) {
       firmLimitsReason = `${firmLimitsReason}${handoffSuffix}`;
     }
+  }
+  if (gapResult?.active && !gapResult.valid && gapResult.reason) {
+    firmLimitsReason = firmLimitsReason ? `${firmLimitsReason} ${gapResult.reason}` : gapResult.reason;
   }
   const firmLimitsGate = { gate: 'firm-limits', ok: firmLimitsReason === null, reason: firmLimitsReason };
 
@@ -1055,6 +1088,14 @@ export function evaluateSharedGates({
       if (item.reason) firmLimitWarnings.push(`Continuing past firm ${item.dimension} limit: ${item.reason}`);
     }
     if (workType.warning) firmLimitWarnings.push(workType.warning);
+  }
+  if (activeGapApproval) {
+    if (activeGapApproval.acceptedSkills.length > 0) {
+      firmLimitWarnings.push(`Using one-job gap approval (${activeGapApproval.approvedAt}) for missing must-have skills: ${activeGapApproval.acceptedSkills.join(', ')}.`);
+    }
+    if (activeGapApproval.acceptedRules.length > 0) {
+      firmLimitWarnings.push(`Using one-job gap approval (${activeGapApproval.approvedAt}) for unknown rule results: ${activeGapApproval.acceptedRules.map((r) => r.key).join(', ')}.`);
+    }
   }
   if (workType.warning && !firmLimitWarnings.includes(workType.warning)) {
     firmLimitWarnings.push(workType.warning);
@@ -1071,9 +1112,6 @@ export function evaluateSharedGates({
     if (reviewWarningChecks.has(item)) firmLimitWarnings.push(item);
   }
   const firmLimitAssumptions = firmLimits.assumptions;
-
-  const resolvedCv = resolveCvDecision(home, profilesDoc, job, { now });
-  const cv = cvDecisionGate(job, profile, { home, profilesDoc, decision: resolvedCv.decision });
 
   const jobCompanyKey = companyKey(job.company);
   let blocklistReason = null;
@@ -1170,6 +1208,7 @@ export function evaluateSharedGates({
     keys,
     cvDecision: resolvedCv.decision,
     cvDecisionRecomputed: resolvedCv.recomputed,
+    gapApproval: activeGapApproval,
     jobCopyIssue: copy.issue,
     workTypeWarning: workType.warning,
     firmLimits,
@@ -1198,8 +1237,10 @@ function normalizeUrlForMatch(raw) {
   }
 }
 
-export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pendingDoc, job, allowSameCompany = false, mode = 'assisted', now, timeZone, ignorePacing = false, ignorePageBudget = false, route = null, preferredRouteId = null, inboxApproval = null, priorities = undefined, itviecContext = null }) {
+export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pendingDoc, job, allowSameCompany = false, mode = 'assisted', now, timeZone, ignorePacing = false, ignorePageBudget = false, route = null, preferredRouteId = null, inboxApproval = null, priorities = undefined, itviecContext = null, scheduledRun = isScheduledEnv(), allowGapApproval = false }) {
   const hasItviecContext = itviecContext !== null && itviecContext !== undefined;
+  const canUseGapApproval = mode === 'assisted' && !hasItviecContext && !inboxApproval?.remoteSend && !scheduledRun;
+  void allowGapApproval;
   let activeRoute;
   if (hasItviecContext) {
     assertItviecAttendedContext(itviecContext, { jobId: job.id });
@@ -1238,6 +1279,7 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
     timeZone,
     allowUnknownWorkType: false,
     allowFirmLimits: false,
+    allowGapApproval: canUseGapApproval,
     pdfSizeCheck: (pdfBytes) => {
       if (activeRoute.source === 'linkedin' && pdfBytes >= LINKEDIN_MAX_PDF_BYTES) {
         return `LinkedIn takes CV files under 2 MB; this PDF is ${(pdfBytes / 1048576).toFixed(1)} MB.`;
@@ -1403,6 +1445,7 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
     firmLimitWarnings: shared.firmLimitWarnings,
     cvDecision: shared.cvDecision,
     cvDecisionRecomputed: shared.cvDecisionRecomputed,
+    gapApproval: shared.gapApproval,
     jobCopyIssue: shared.jobCopyIssue,
   };
 }
@@ -1474,11 +1517,14 @@ function assertNoConflictingClaim(pendingDoc, keys, { runId = null, lockId = nul
   }
 }
 
-export function prepareApply(home, jobId, { allowSameCompany = false, unattended = false, inboxApproved = false, inboxRemote = false, route = null, runId = null, now = new Date().toISOString(), timeZone = systemTimeZone(), itviecContext = null } = {}) {
+export function prepareApply(home, jobId, { allowSameCompany = false, unattended = false, inboxApproved = false, inboxRemote = false, allowGapApproval = false, scheduledRun = isScheduledEnv(), route = null, runId = null, now = new Date().toISOString(), timeZone = systemTimeZone(), itviecContext = null } = {}) {
   if (inboxRemote === true && unattended === true) {
     throw new UserError('Pass either --unattended or --inbox-remote, not both.');
   }
   const hasItviecContext = itviecContext !== null && itviecContext !== undefined;
+  if (allowGapApproval === true && (unattended === true || inboxRemote === true || scheduledRun || hasItviecContext)) {
+    throw new UserError('One-job gap approvals are allowed only on watched runs, never with --unattended, --inbox-remote, scheduled runs, or ITviec.');
+  }
   const cleanRunId = normalizeRunId(runId);
   const useInbox = inboxApproved === true || inboxRemote === true;
   if (hasItviecContext && (unattended === true || useInbox)) {
@@ -1535,6 +1581,8 @@ export function prepareApply(home, jobId, { allowSameCompany = false, unattended
       route: hasItviecContext ? itviecContext.routeId : route,
       inboxApproval,
       itviecContext,
+      scheduledRun,
+      allowGapApproval,
     });
     if (evaluation.cvDecisionRecomputed && evaluation.cvDecision) {
       job.cvDecision = evaluation.cvDecision;
@@ -1554,6 +1602,7 @@ export function prepareApply(home, jobId, { allowSameCompany = false, unattended
       route: publicRoute(evaluation.route),
       ...(route ? { routePinned: true } : {}),
       ...(inboxApproval ? { inboxApproval } : {}),
+      ...(evaluation.gapApproval ? { gapApproval: evaluation.gapApproval } : {}),
       location: job.location ?? null,
       workType: job.workType ?? null,
       workTypeRevision: workTypeRevisionOf(job),
@@ -1816,6 +1865,44 @@ export function issueToken(home, { jobId, planSha256, screenSha256, screenshots,
       throw new UserError('The confirmed CVBuilderKit account changed since the apply plan was prepared; run apply prepare again.');
     }
     assertLinkedInFormComplete(home, plan, job);
+    if (plan.gapApproval || job.gapApproval) {
+      if (plan.mode === 'auto' || hasItviecContext) {
+        throw sendStopError('materials-changed', 'One-job gap approvals are allowed only on watched runs.');
+      }
+      const config = readDocument(home, 'config');
+      const profilesDoc = readDocument(home, 'profiles');
+      const priorities = readPriorities(home);
+      const profile = job.selectedProfileId
+        ? (Array.isArray(profilesDoc?.profiles) ? profilesDoc.profiles.find((p) => p && p.id === job.selectedProfileId) ?? null : null)
+        : null;
+      const description = readDescriptionText(home, job);
+      const resolvedCv = resolveCvDecision(home, profilesDoc, job, { now });
+      const firmLimits = profile
+        ? evaluateFirmLimits({
+            job,
+            profile,
+            description,
+            priorities,
+            applicantLocation: applicantOf(config)?.location ?? null,
+            now,
+            timeZone: systemTimeZone(),
+          })
+        : null;
+      const gapResult = validateGapApproval({
+        home,
+        job,
+        profile,
+        decision: resolvedCv.decision,
+        firmLimits,
+        description,
+      });
+      if (plan.gapApproval && (!gapResult.valid || gapResult.approval.approvalSha256 !== plan.gapApproval.approvalSha256)) {
+        throw sendStopError('materials-changed', gapResult.reason || 'The one-job gap approval changed or was removed since the apply plan was prepared; run apply prepare again.');
+      }
+      if (!plan.gapApproval && job.gapApproval) {
+        throw sendStopError('materials-changed', 'A one-job gap approval was added after the apply plan was prepared; run apply prepare again.');
+      }
+    }
     const pendingDoc = readOptionalDocument(home, 'pending');
     if (!Array.isArray(pendingDoc.tokens)) pendingDoc.tokens = [];
     if (!Array.isArray(pendingDoc.pending)) pendingDoc.pending = [];
@@ -1864,7 +1951,7 @@ export function issueToken(home, { jobId, planSha256, screenSha256, screenshots,
   });
 }
 
-export function beginSubmit(home, { jobId, token, planSha256, screenSha256, account, autoReview = null, inboxClaim = null, runId = null, now = new Date().toISOString(), timeZone = systemTimeZone(), random = Math.random, itviecContext = null }) {
+export function beginSubmit(home, { jobId, token, planSha256, screenSha256, account, autoReview = null, inboxClaim = null, runId = null, now = new Date().toISOString(), timeZone = systemTimeZone(), random = Math.random, itviecContext = null, scheduledRun = isScheduledEnv() } = {}) {
   const id = canonicalIdOf(home, requireJobId(jobId));
   const cleanRunId = normalizeRunId(runId);
   const hasItviecContext = itviecContext !== null && itviecContext !== undefined;
@@ -2019,6 +2106,9 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, acco
       throw new UserError('An auto review is read only for an unattended plan; this plan needs the user\'s send.');
     }
 
+    if (plan.gapApproval && (plan.mode === 'auto' || plan.inboxApproval?.remoteSend || scheduledRun)) {
+      throw sendStopError('materials-changed', 'One-job gap approvals are allowed only on watched runs.');
+    }
     const config = readDocument(home, 'config');
     const profilesDoc = readDocument(home, 'profiles');
     const jobsDoc = readDocument(home, 'jobs');
@@ -2040,6 +2130,7 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, acco
       preferredRouteId: plan.route?.id ?? null,
       inboxApproval: plan.inboxApproval ?? null,
       itviecContext,
+      scheduledRun,
     });
     if (evaluation.cvDecisionRecomputed && evaluation.cvDecision) {
       job.cvDecision = evaluation.cvDecision;
@@ -2051,6 +2142,9 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, acco
     }
     assertPlanWorkTypeCurrent(plan, job);
     const failures = [];
+    if ((plan.gapApproval?.approvalSha256 ?? null) !== (evaluation.gapApproval?.approvalSha256 ?? null)) {
+      failures.push('The one-job gap approval changed or was removed since the apply plan was prepared; run apply prepare again.');
+    }
     if (plan.source !== evaluation.route.source || (plan.url ?? null) !== (evaluation.route.url ?? null) || (plan.route?.id ?? plan.jobId) !== evaluation.route.id) {
       failures.push('The application route changed since the apply plan was prepared; run apply prepare again.');
     }

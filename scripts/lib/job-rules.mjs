@@ -852,6 +852,7 @@ function evaluateSingleRule(rule, { workType, employment, contractLength, salary
           unknowns: [{
             ruleId: rule.id,
             dimension: 'matcher',
+            unknownFacts: [...matcher.unknownFacts],
             reason,
           }],
         };
@@ -879,6 +880,7 @@ function evaluateSingleRule(rule, { workType, employment, contractLength, salary
         unknowns: [{
           ruleId: rule.id,
           dimension: 'matcher',
+          unknownFacts: [...matcher.unknownFacts],
           reason: `Rule "${rule.id}": ${empUncertainty} ${factText} is not clear to check whether this rule applies (${detail}).`,
         }],
       };
@@ -897,6 +899,7 @@ function evaluateSingleRule(rule, { workType, employment, contractLength, salary
       unknowns: [{
         ruleId: rule.id,
         dimension: 'matcher',
+        unknownFacts: [...matcher.unknownFacts],
         reason: `Rule "${rule.id}": ${factText} is not clear to check whether this rule applies (${detail}).`,
       }],
     };

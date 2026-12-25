@@ -15,10 +15,46 @@ import { unconfirmedCountryReason } from './board-presets.mjs';
 
 export { normalizeTag };
 
-export const CV_MATCH_RULES_VERSION = 7;
+export const CV_MATCH_RULES_VERSION = 8;
 export const CV_MATCH_THRESHOLD_PERCENT = 60;
 export const CV_VARIANT_CONFIRM_THRESHOLD_PERCENT = 20;
 export const UNATTENDED_MATCH_PERCENT = 75;
+
+const SQL_DATABASE_KEYS = new Set([
+  'postgresql', 'mysql', 'sqlite', 'sql server', 'mariadb',
+  'oracle', 'oracle db', 'oracle database', 'cockroachdb', 'clickhouse',
+  'duckdb', 'snowflake', 'bigquery', 'redshift', 'tsql', 't sql', 'plsql', 'pl sql',
+]);
+const NOSQL_DATABASE_KEYS = new Set([
+  'mongodb', 'redis', 'cassandra', 'dynamodb', 'elasticsearch',
+  'firestore', 'couchdb', 'couchbase', 'neo4j', 'cosmosdb',
+  'hbase', 'scylladb', 'firebase', 'memcached',
+]);
+
+function matchedCvKeysForTag(tagKey, cvSet) {
+  if (cvSet.has(tagKey)) return [tagKey];
+  if (tagKey === 'sql') return [...cvSet].filter((k) => SQL_DATABASE_KEYS.has(k));
+  if (tagKey === 'nosql') return [...cvSet].filter((k) => NOSQL_DATABASE_KEYS.has(k));
+  return [];
+}
+
+function cvSatisfiesTag(tagKey, cvSet) {
+  return matchedCvKeysForTag(tagKey, cvSet).length > 0;
+}
+
+export function canonicalMustHaveKey(label) {
+  return [...new Set(
+    String(label ?? '')
+      .split(/\s+or\s+/i)
+      .map((part) => canonicalTagKey(part.trim()))
+      .filter(Boolean),
+  )].sort().join('|');
+}
+
+export function canonicalMissingMustHaveKeys(list) {
+  if (!Array.isArray(list)) return [];
+  return [...new Set(list.map(canonicalMustHaveKey).filter(Boolean))].sort();
+}
 
 const NO_JOB_TAGS_REASON = 'No recognizable job tags were extracted from this job; review the job description before choosing a CV.';
 
@@ -103,7 +139,7 @@ function parseStringList(value, label) {
   return out;
 }
 
-function canonicalTagKeys(tags) {
+export function canonicalTagKeys(tags) {
   if (!Array.isArray(tags)) return [];
   const keys = new Set();
   for (const tag of tags) {
@@ -399,7 +435,7 @@ export function matchCvTags(input) {
   for (const entry of jobEntries) {
     if (coveredJobKeys.has(entry.key)) continue;
     jobTagCount += 1;
-    if (cvSet.has(entry.key)) {
+    if (cvSatisfiesTag(entry.key, cvSet)) {
       matchedCount += 1;
       if (!seenMatchedKey.has(entry.key)) {
         seenMatchedKey.add(entry.key);
@@ -412,7 +448,7 @@ export function matchCvTags(input) {
 
   for (const group of activeScoringGroups) {
     jobTagCount += 1;
-    const groupMatches = group.filter((entry) => cvSet.has(entry.key));
+    const groupMatches = group.filter((entry) => cvSatisfiesTag(entry.key, cvSet));
     if (groupMatches.length > 0) {
       matchedCount += 1;
       for (const entry of groupMatches) {
@@ -441,7 +477,7 @@ export function matchCvTags(input) {
         mustHaveTags.push(entry.raw);
       }
     }
-    if (!group.some((entry) => cvSet.has(entry.key))) {
+    if (!group.some((entry) => cvSatisfiesTag(entry.key, cvSet))) {
       missingMustHaves.push(group.length === 1 ? group[0].raw : group.map((entry) => entry.raw).join(' or '));
       missingMustHaveKeySet.add(group.map((entry) => entry.key).sort().join('|'));
     }
@@ -469,7 +505,7 @@ export function matchCvTags(input) {
     const jobExcerpt = req.excerpt ?? reqTagKeys.map((k) => tagEvidenceByKey.get(k)).find(Boolean) ?? null;
 
     if (req.kind === 'skill' || req.kind === 'skill-group') {
-      const matchedKeys = reqTagKeys.filter((k) => cvSet.has(k));
+      const matchedKeys = [...new Set(reqTagKeys.flatMap((k) => matchedCvKeysForTag(k, cvSet)))];
       if (matchedKeys.length > 0) {
         const matchedRawTags = matchedKeys.map((k) => cvRawByKey.get(k) ?? k);
         const excerpt = matchedKeys.map((k) => cvExcerptsByKey.get(k)).find(Boolean) ?? null;
@@ -542,7 +578,7 @@ export function matchCvTags(input) {
     }
 
     if (req.kind === 'skill-experience') {
-      const matchedKeys = reqTagKeys.filter((k) => cvSet.has(k));
+      const matchedKeys = [...new Set(reqTagKeys.flatMap((k) => matchedCvKeysForTag(k, cvSet)))];
       if (matchedKeys.length === 0) {
         return {
           id: req.id,
@@ -733,7 +769,7 @@ export function profileTags(profile) {
   return Array.isArray(profile?.search?.keywords) ? profile.search.keywords : [];
 }
 
-function profileTagSource(profile) {
+export function profileTagSource(profile) {
   if (Array.isArray(profile?.tags) && profile.tags.length > 0) return 'cv-tags';
   if (profile?.basedOnCvId) return 'cv-tags';
   return 'search-keywords';
@@ -1919,7 +1955,12 @@ function hasStructuralDecisionFields(job, decision, expectedRulesVersion = CV_MA
 
   const currentSelected = job.selectedProfileId ?? null;
   const savedSelected = decision.selectedProfileId ?? null;
-  if (currentSelected !== savedSelected && !(decision.action === 'use' && currentSelected !== null && currentSelected === decision.profileId)) {
+  const matchesUse = decision.action === 'use' && currentSelected !== null && currentSelected === decision.profileId;
+  const matchesHeld = decision.action === 'hold'
+    && decision.holdKind === 'missing-must-have'
+    && currentSelected !== null
+    && currentSelected === (decision.chosenCandidate?.profileId ?? null);
+  if (currentSelected !== savedSelected && !matchesUse && !matchesHeld) {
     return false;
   }
   return true;
@@ -2165,8 +2206,34 @@ export function cvDecisionGate(job, profile, options = {}) {
   if (!decision) {
     return { ok: false, reason: `Run cv decide ${job.id} again; its saved result is missing or older than the job's title or description.` };
   }
+  const gapApproval = options.gapApproval ?? null;
   if (decision.action === 'hold') {
     const missing = Array.isArray(decision.missingMustHaves) ? decision.missingMustHaves : [];
+    if (gapApproval && decision.holdKind === 'missing-must-have' && missing.length > 0) {
+      const chosenCvId = decision.chosenCandidate?.cvId ?? null;
+      const chosenProfileId = decision.chosenCandidate?.profileId ?? null;
+      if (
+        gapApproval.jobId === job.id
+        && gapApproval.profileId === profile.id
+        && gapApproval.cvId === profile.cvId
+        && chosenCvId === profile.cvId
+        && (!chosenProfileId || chosenProfileId === profile.id)
+        && typeof decision.overlapPercent === 'number'
+        && decision.overlapPercent >= CV_MATCH_THRESHOLD_PERCENT
+      ) {
+        if (profile.basedOnCvId && !tailoredCopyReviewed(profile)) {
+          return { ok: false, reason: reviewReason(profile) };
+        }
+        const missingKeys = canonicalMissingMustHaveKeys(missing);
+        const acceptedKeys = Array.isArray(gapApproval.acceptedSkillKeys)
+          ? [...new Set(gapApproval.acceptedSkillKeys)].sort()
+          : [];
+        if (missingKeys.length === acceptedKeys.length && missingKeys.every((k, i) => k === acceptedKeys[i])) {
+          return { ok: true, reason: null, gapApproved: true };
+        }
+        return { ok: false, reason: missingMustHaveReason(missing) };
+      }
+    }
     const reason = (typeof decision.holdReason === 'string' && decision.holdReason.trim())
       ? decision.holdReason.trim()
       : (missing.length > 0
