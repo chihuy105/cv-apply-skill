@@ -28,7 +28,7 @@ import { evaluateFirmLimits, evaluateWorkTypeLimit, normalizeFirmLimits, workTyp
 import { validateGapApproval } from './gap-approval.mjs';
 import { parseItviecCanonicalJobUrl, validateItviecSameJobUrl } from './form-page.mjs';
 import { formTarget, LEGACY_EU_GREENHOUSE } from './forms.mjs';
-import { LINKEDIN_MAX_PDF_BYTES, LINKEDIN_ONE_PAGE_NO_CV_NOTICE, LINKEDIN_ONE_PAGE_SHAPE } from './linkedin-apply.mjs';
+import { LINKEDIN_CONTACT_LABELS, LINKEDIN_MAX_PDF_BYTES, LINKEDIN_ONE_PAGE_NO_CV_NOTICE, LINKEDIN_ONE_PAGE_SHAPE, linkedInContactLabel } from './linkedin-apply.mjs';
 import { employerFileName, readLocalCv } from './local-cv.mjs';
 import { findSampleContentInPdf, readGeneratedPdf, readOwnPdf } from './pdf.mjs';
 import { linkedInFormProgress, loadForm, mentionsSensitive, requireJobId, resolveForm } from './questions.mjs';
@@ -696,15 +696,17 @@ function buildFields({ home, job, route, applicant, pdf, itviecContext = null })
     };
   }
   if (route.source === 'linkedin') {
+    const resolved = resolveLinkedInFormOrNull(home, job.id, route.id);
+    const emailLabel = linkedInContactLabel({ label: resolved?.contactLabels?.email }, LINKEDIN_CONTACT_LABELS.email[0]);
+    const phoneLabel = linkedInContactLabel({ label: resolved?.contactLabels?.phone }, LINKEDIN_CONTACT_LABELS.phone[0]);
     const standard = [
       { section: 'standard', fieldKey: 'resume', label: 'Resume', kind: 'file', required: true, value: pdf ? pdf.name : null, origin: 'cv-pdf' },
-      { section: 'standard', fieldKey: 'linkedin-email', label: 'Email address', kind: 'single-choice', required: true, value: applicant ? applicant.email : null, origin: 'applicant' },
-      { section: 'standard', fieldKey: 'linkedin-phone', label: 'Mobile phone number', kind: 'text', required: false, value: applicant ? applicant.phone ?? null : null, origin: 'applicant' },
+      { section: 'standard', fieldKey: 'linkedin-email', label: emailLabel, kind: 'single-choice', required: true, value: applicant ? applicant.email : null, origin: 'applicant' },
+      { section: 'standard', fieldKey: 'linkedin-phone', label: phoneLabel, kind: 'text', required: false, value: applicant ? applicant.phone ?? null : null, origin: 'applicant' },
     ];
     const formGate = route.easyApply === true || (route.easyApply === null && route.origin === 'manual')
       ? { gate: 'form', ok: true, reason: null }
       : { gate: 'form', ok: false, reason: 'cv-apply applies on LinkedIn only to Easy Apply jobs; this job has no Easy Apply button saved from its job page.' };
-    const resolved = resolveLinkedInFormOrNull(home, job.id, route.id);
     if (!resolved) {
       return {
         form: {
@@ -760,9 +762,9 @@ function buildFields({ home, job, route, applicant, pdf, itviecContext = null })
       const hasEmailQuestion = resolved.questions.some((q) => q.fieldKey === 'linkedin-email');
       const onePageStandard = [
         ...(!hasEmailQuestion
-          ? [{ section: 'standard', fieldKey: 'linkedin-email', label: 'Email address', kind: 'single-choice', required: true, value: applicant ? applicant.email : null, origin: 'applicant' }]
+          ? [{ section: 'standard', fieldKey: 'linkedin-email', label: emailLabel, kind: 'single-choice', required: true, value: applicant ? applicant.email : null, origin: 'applicant' }]
           : []),
-        { section: 'standard', fieldKey: 'linkedin-phone', label: 'Mobile phone number', kind: 'text', required: false, value: applicant ? applicant.phone ?? null : null, origin: 'applicant' },
+        { section: 'standard', fieldKey: 'linkedin-phone', label: phoneLabel, kind: 'text', required: false, value: applicant ? applicant.phone ?? null : null, origin: 'applicant' },
       ];
       return {
         form: {

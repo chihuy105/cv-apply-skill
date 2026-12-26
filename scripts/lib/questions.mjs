@@ -595,6 +595,9 @@ function valueFitsNumberInput(value) {
 const INCOMPATIBLE_REFUSALS = new Set(['salary-single-amount-required', 'number-value-required', 'kind-changed']);
 
 function refusal(answer, { field, classified, jobId, verifiedIds = new Set([jobId]), region, currency }) {
+  if (field?.fieldKey === 'linkedin-email' && answer.linkedinEmailChoice !== true) {
+    return 'contact-question-conflict';
+  }
   if (classified.kind === 'number') {
     if (answer.kind !== 'number' && answer.kind !== 'text') return 'kind-changed';
     if (!valueFitsNumberInput(answer.value)) return classified.category === 'salary' ? 'salary-single-amount-required' : 'number-value-required';
@@ -966,6 +969,9 @@ export function resolveForm(home, jobId, { routeId = null, route = null, config 
     ...(formId !== canonicalId ? { routeJobId: formId } : {}),
     source: form.source ?? null,
     ...(form.source === 'linkedin' && form.shape === 'one-page-contact' ? { shape: 'one-page-contact' } : {}),
+    ...(form.source === 'linkedin' && form.contactLabels && typeof form.contactLabels === 'object' && !Array.isArray(form.contactLabels)
+      ? { contactLabels: form.contactLabels }
+      : {}),
     ...(form.board !== undefined ? { board: form.board } : {}),
     ...(form.region !== undefined ? { region: form.region } : {}),
     formUrl: form.formUrl ?? null,
@@ -1057,6 +1063,7 @@ export function answerQuestion(home, input, { now = new Date().toISOString(), ro
       source,
       draftable: classified.draftable,
       category: classified.category,
+      ...(form.source === 'linkedin' && field.fieldKey === 'linkedin-email' ? { linkedinEmailChoice: true } : {}),
       savedAt: now,
     };
     const key = reuseKey(answer);

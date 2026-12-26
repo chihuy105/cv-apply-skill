@@ -38,6 +38,7 @@ import { cleanText, escapeRegExp } from './jobs.mjs';
 import { readDescriptionText } from './descriptions.mjs';
 import {
   ADVANCE_TEXTS,
+  LINKEDIN_CONTACT_LABELS,
   LINKEDIN_NO_RESULT,
   LINKEDIN_NO_REVIEW,
   LINKEDIN_ONE_PAGE_NO_CV_NOTICE,
@@ -45,11 +46,13 @@ import {
   SUBMIT_TEXT,
   extractJobApplyTermsNotices,
   jobLabel,
+  linkedInContactLabel,
   linkedinPage,
   linkedinScreenSha,
   linkedinSubmitOutcome,
   pageNotice,
   phoneMatches,
+  savedPhoneMatchesApplicant,
   submitEvidence,
 } from './linkedin-apply.mjs';
 import {
@@ -67,9 +70,9 @@ import {
   recordLinkedInRest,
   updateLinkedInAccess,
 } from './linkedin-guard.mjs';
-import { classifyField, loadForm, requireJobId, resolveForm, saveForm, salaryValueFitsField } from './questions.mjs';
+import { bankOf, classifyField, loadForm, questionIdFor, requireJobId, resolveForm, saveForm, salaryValueFitsField } from './questions.mjs';
 import { listReviewShots } from './review-shots.mjs';
-import { findCanonicalJob, jobIdentityKeys, jobRoutes, selectApplyRoute, selectFormRoute } from './sources.mjs';
+import { findCanonicalJob, jobIdentityKeys, jobRoutes, selectApplyRoute, selectFormRoute, verifiedJobIds } from './sources.mjs';
 import { UserError, acquireApplyLock, browserSessions, normalizeRunId, readApplyLock, readDocument, readOptionalDocument, releaseApplyLock, withLock, writeDocument } from './store.mjs';
 
 function syncSleep(ms) {
@@ -1422,18 +1425,109 @@ function summarizeStoredFields(fields) {
   }));
 }
 
-function saveLinkedInState({ home, id, formId, url, fields, progress, shape = null, now }) {
+function contactLabelsOf(dialog) {
+  const email = dialog?.contact?.email ? linkedInContactLabel(dialog.contact.email, LINKEDIN_CONTACT_LABELS.email[0]) : null;
+  const phoneCountry = dialog?.contact?.phoneCountry ? linkedInContactLabel(dialog.contact.phoneCountry, LINKEDIN_CONTACT_LABELS.phoneCountry[0]) : null;
+  const phone = dialog?.contact?.phone ? linkedInContactLabel(dialog.contact.phone, LINKEDIN_CONTACT_LABELS.phone[0]) : null;
+  if (!email && !phoneCountry && !phone) return null;
+  return { email, phoneCountry, phone };
+}
+
+function assertNoDuplicateLinkedInContacts(dialog) {
+  const dup = dialog?.duplicateContacts?.[0];
+  if (!dup) return;
+  const shown = dup.labels.map((label) => `"${label}"`).join(' and ');
+  throw new FormStop('mismatch', `LinkedIn shows more than one contact field (${shown}); nothing was sent.`);
+}
+
+function assertNoConflictingSavedContactAnswers(home, ctx, dialog) {
+  if (!dialog?.contact) return;
+  const emailField = dialog.contact.email;
+  const phoneCountryField = dialog.contact.phoneCountry;
+  const phoneField = dialog.contact.phone;
+  if (!emailField && !phoneCountryField && !phoneField) return;
+
+  const bank = bankOf(readOptionalDocument(home, 'questions'));
+  if (bank.length === 0) return;
+
+  const jobId = ctx.job?.id ?? ctx.plan?.jobId ?? null;
+  const verifiedIds = new Set(ctx.job ? verifiedJobIds(ctx.job) : (jobId ? [jobId] : []));
+  const isApplicable = (answer) => {
+    if (!answer || typeof answer !== 'object') return false;
+    if (jobId && answer.jobId === jobId) return true;
+    if (typeof answer.jobId === 'string' && verifiedIds.has(answer.jobId)) return true;
+    return typeof answer.scope === 'string' && answer.scope !== 'never';
+  };
+
+  if (emailField) {
+    const emailLabel = linkedInContactLabel(emailField, LINKEDIN_CONTACT_LABELS.email[0]);
+    const emailOptions = Array.isArray(emailField.options) ? emailField.options : [];
+    const applicantEmail = String(ctx.plan.applicant?.email ?? '').trim();
+    const applicantInOptions = emailOptions.length > 0 && emailOptions.some((opt) => opt.toLowerCase() === applicantEmail.toLowerCase());
+    const allowExplicitChoice = dialog.onePageContactOnly === true && emailOptions.length > 0 && !applicantInOptions;
+    for (const label of LINKEDIN_CONTACT_LABELS.email) {
+      const entry = bank.find((item) => item.id === questionIdFor(label));
+      if (!entry) continue;
+      for (const answer of entry.answers) {
+        if (!isApplicable(answer)) continue;
+        const sameJob = (jobId && answer.jobId === jobId) || (typeof answer.jobId === 'string' && verifiedIds.has(answer.jobId));
+        if (allowExplicitChoice && sameJob && answer.linkedinEmailChoice === true) continue;
+        const saved = cleanText(String(answer.value ?? ''));
+        if (!saved || !applicantEmail || saved.toLowerCase() !== applicantEmail.toLowerCase()) {
+          throw new FormStop('mismatch', `A saved question answer for "${emailLabel}" differs from the confirmed applicant email; update or forget the saved answer or update the applicant details first.`);
+        }
+      }
+    }
+  }
+
+  if (phoneCountryField) {
+    const phoneCountryLabel = linkedInContactLabel(phoneCountryField, LINKEDIN_CONTACT_LABELS.phoneCountry[0]);
+    const onScreen = cleanText(phoneCountryField.onScreen ?? '');
+    for (const label of LINKEDIN_CONTACT_LABELS.phoneCountry) {
+      const entry = bank.find((item) => item.id === questionIdFor(label));
+      if (!entry) continue;
+      for (const answer of entry.answers) {
+        if (!isApplicable(answer)) continue;
+        const saved = cleanText(String(answer.value ?? ''));
+        if (!saved || !onScreen || saved.toLowerCase() !== onScreen.toLowerCase()) {
+          throw new FormStop('mismatch', `A saved question answer for "${phoneCountryLabel}" differs from the phone country code on LinkedIn; update or forget the saved answer or update it on LinkedIn first.`);
+        }
+      }
+    }
+  }
+
+  if (phoneField) {
+    const phoneLabel = linkedInContactLabel(phoneField, LINKEDIN_CONTACT_LABELS.phone[0]);
+    const countryText = phoneCountryField?.onScreen ?? '';
+    const applicantPhone = ctx.plan.applicant?.phone ?? '';
+    for (const label of LINKEDIN_CONTACT_LABELS.phone) {
+      const entry = bank.find((item) => item.id === questionIdFor(label));
+      if (!entry) continue;
+      for (const answer of entry.answers) {
+        if (!isApplicable(answer)) continue;
+        const saved = cleanText(String(answer.value ?? ''));
+        if (!savedPhoneMatchesApplicant(applicantPhone, countryText, saved)) {
+          throw new FormStop('mismatch', `A saved question answer for "${phoneLabel}" differs from the confirmed phone number; update or forget the saved answer or update the applicant details first.`);
+        }
+      }
+    }
+  }
+}
+
+function saveLinkedInState({ home, id, formId, url, fields, progress, shape = null, contactLabels = null, now }) {
   let existing = null;
   try {
     existing = loadForm(home, formId);
   } catch (err) {
     if (!(err instanceof UserError)) throw err;
   }
+  const nextContactLabels = contactLabels ?? existing?.contactLabels ?? null;
   saveForm(home, formId, {
     jobId: id,
     ...(formId !== id ? { routeJobId: formId } : {}),
     source: 'linkedin',
     ...(shape ? { shape } : {}),
+    ...(nextContactLabels ? { contactLabels: nextContactLabels } : {}),
     formUrl: existing?.formUrl ?? url,
     readFrom: existing?.readFrom ?? url,
     fetchedAt: existing?.fetchedAt ?? now,
@@ -1730,11 +1824,12 @@ function plannedLinkedInEmail(ctx) {
   };
 }
 
-function checkLinkedInReview(url, dialog, ctx) {
+function checkLinkedInReview(url, dialog, ctx, { home = null } = {}) {
   if (ctx.plan.form?.onePageContactOnly === true) {
     if (!isWatchedRun(ctx)) {
       throw new FormStop('mismatch', nonWatchedOnePageReason(ctx));
     }
+    assertNoDuplicateLinkedInContacts(dialog);
     if (!dialog || dialog.onePageContactOnly !== true) {
       throw new FormStop('mismatch', "LinkedIn's last Easy Apply page is not its Review your application page; nothing was sent.");
     }
@@ -1742,6 +1837,10 @@ function checkLinkedInReview(url, dialog, ctx) {
       throw new FormStop('mismatch', 'The LinkedIn review page shows questions or errors cv-apply did not expect.', { pageText: dialog.errors.join(' | ').slice(0, 300) || null });
     }
     if (dialog.follow?.checked) throw new FormStop('mismatch', 'LinkedIn still ticks "Follow" the company.');
+    if (home) assertNoConflictingSavedContactAnswers(home, ctx, dialog);
+    const emailLabel = linkedInContactLabel(dialog.contact.email, LINKEDIN_CONTACT_LABELS.email[0]);
+    const phoneCountryLabel = linkedInContactLabel(dialog.contact.phoneCountry, LINKEDIN_CONTACT_LABELS.phoneCountry[0]);
+    const phoneLabel = linkedInContactLabel(dialog.contact.phone, LINKEDIN_CONTACT_LABELS.phone[0]);
     const { value: wantedEmail } = plannedLinkedInEmail(ctx);
     const shownEmail = cleanText(dialog.contact.email?.onScreen ?? '');
     const emailOptions = Array.isArray(dialog.contact.email?.options) ? dialog.contact.email.options : [];
@@ -1751,17 +1850,17 @@ function checkLinkedInReview(url, dialog, ctx) {
       shownEmail.toLowerCase() !== wantedEmail.toLowerCase() ||
       (emailOptions.length > 0 && !emailOptions.some((opt) => opt.toLowerCase() === wantedEmail.toLowerCase()))
     ) {
-      throw new FormStop('mismatch', '"Email address" on LinkedIn does not match the planned email.');
+      throw new FormStop('mismatch', `"${emailLabel}" on LinkedIn does not match the planned email.`);
     }
     if (dialog.contact.phoneCountry?.required && !cleanText(dialog.contact.phoneCountry.onScreen)) {
-      throw new FormStop('mismatch', '"Phone country code" on LinkedIn is empty; nothing was sent.');
+      throw new FormStop('mismatch', `"${phoneCountryLabel}" on LinkedIn is empty; nothing was sent.`);
     }
     if (dialog.contact.phone) {
       if (dialog.contact.phone.required && !cleanText(dialog.contact.phone.onScreen)) {
-        throw new FormStop('mismatch', '"Mobile phone number" on LinkedIn is empty; nothing was sent.');
+        throw new FormStop('mismatch', `"${phoneLabel}" on LinkedIn is empty; nothing was sent.`);
       }
       if (!phoneMatches(ctx.plan.applicant.phone, dialog.contact.phoneCountry?.onScreen ?? '', dialog.contact.phone.onScreen)) {
-        throw new FormStop('mismatch', '"Mobile phone number" on LinkedIn differs from the confirmed phone number; change it on LinkedIn or in the applicant details first.');
+        throw new FormStop('mismatch', `"${phoneLabel}" on LinkedIn differs from the confirmed phone number; change it on LinkedIn or in the applicant details first.`);
       }
     }
     const submits = dialog.footer.filter((btn) => btn.text === SUBMIT_TEXT && btn.visible !== false && !btn.disabled);
@@ -1985,11 +2084,23 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
     }
     let mergedSavedFields = [...existingSavedFields];
     let observedFields = [];
+    let observedContactLabels = null;
     let unsavable = false;
     const rows = new Map();
     let resumeShown = false;
     let confirmUploaded = null;
     const firstNotesByKey = new Map();
+
+    const observeContactLabels = (dialog) => {
+      const labels = contactLabelsOf(dialog);
+      if (labels) {
+        observedContactLabels = {
+          email: labels.email ?? observedContactLabels?.email ?? null,
+          phoneCountry: labels.phoneCountry ?? observedContactLabels?.phoneCountry ?? null,
+          phone: labels.phone ?? observedContactLabels?.phone ?? null,
+        };
+      }
+    };
 
     const rememberQuestionNotes = (questions) => {
       for (const question of questions ?? []) {
@@ -2020,6 +2131,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
         formId,
         url: ctx.page.url,
         fields: mergedSavedFields,
+        contactLabels: observedContactLabels,
         progress: {
           state: 'partial',
           complete: false,
@@ -2270,6 +2382,8 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
     for (let pageIndex = 0; pageIndex < limits.linkedinPages; pageIndex += 1) {
       let dialog = model.dialog;
       rememberQuestionNotes(dialog.questions);
+      assertNoDuplicateLinkedInContacts(dialog);
+      observeContactLabels(dialog);
 
       if (dialog.final && dialog.review !== true) {
         const isOnePage = pageIndex === 0 && dialog.onePageContactOnly === true;
@@ -2297,6 +2411,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
               url: ctx.page.url,
               fields: [],
               shape: LINKEDIN_ONE_PAGE_SHAPE,
+              contactLabels: contactLabelsOf(dialog),
               progress: {
                 state: 'complete',
                 complete: true,
@@ -2312,19 +2427,23 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
           throw new FormStop('mismatch', nonWatchedOnePageReason(ctx));
         }
 
+        assertNoConflictingSavedContactAnswers(home, ctx, dialog);
+        const emailLabel = linkedInContactLabel(dialog.contact.email, LINKEDIN_CONTACT_LABELS.email[0]);
         const emailOptions = Array.isArray(dialog.contact.email?.options) ? dialog.contact.email.options : [];
         const applicantEmail = String(ctx.plan.applicant?.email ?? '').trim();
         const matchOption = (target) => emailOptions.find((opt) => opt.toLowerCase() === target.toLowerCase()) ?? null;
         const validateOnePagePhone = (curDialog) => {
+          const curPhoneCountryLabel = linkedInContactLabel(curDialog.contact.phoneCountry, LINKEDIN_CONTACT_LABELS.phoneCountry[0]);
+          const curPhoneLabel = linkedInContactLabel(curDialog.contact.phone, LINKEDIN_CONTACT_LABELS.phone[0]);
           if (curDialog.contact.phoneCountry?.required && !cleanText(curDialog.contact.phoneCountry.onScreen)) {
-            throw new FormStop('mismatch', '"Phone country code" on LinkedIn is empty; fill or update it on LinkedIn first.');
+            throw new FormStop('mismatch', `"${curPhoneCountryLabel}" on LinkedIn is empty; fill or update it on LinkedIn first.`);
           }
           if (curDialog.contact.phone) {
             if (curDialog.contact.phone.required && !cleanText(curDialog.contact.phone.onScreen)) {
-              throw new FormStop('mismatch', '"Mobile phone number" on LinkedIn is empty; fill or update it on LinkedIn first.');
+              throw new FormStop('mismatch', `"${curPhoneLabel}" on LinkedIn is empty; fill or update it on LinkedIn first.`);
             }
             if (!phoneMatches(ctx.plan.applicant.phone, curDialog.contact.phoneCountry?.onScreen ?? '', curDialog.contact.phone.onScreen)) {
-              throw new FormStop('mismatch', '"Mobile phone number" on LinkedIn differs from the confirmed phone number; change it on LinkedIn or in the applicant details first.');
+              throw new FormStop('mismatch', `"${curPhoneLabel}" on LinkedIn differs from the confirmed phone number; change it on LinkedIn or in the applicant details first.`);
             }
           }
         };
@@ -2335,10 +2454,10 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
             : cleanText(dialog.contact.email.onScreen).toLowerCase() === applicantEmail.toLowerCase();
           if (!emailMatchesApplicant) {
             if (emailOptions.length === 0) {
-              throw new FormStop('mismatch', '"Email address" on LinkedIn has no option matching the confirmed email.');
+              throw new FormStop('mismatch', `"${emailLabel}" on LinkedIn has no option matching the confirmed email.`);
             }
             const converted = toLinkedInFields([
-              { key: 'linkedin-email', label: 'Email address', kind: 'single-choice', options: emailOptions, required: true, multiline: false },
+              { key: 'linkedin-email', label: emailLabel, kind: 'single-choice', options: emailOptions, required: true, multiline: false },
             ]);
             saveLinkedInState({
               home,
@@ -2347,6 +2466,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
               url: ctx.page.url,
               fields: converted.fields,
               shape: LINKEDIN_ONE_PAGE_SHAPE,
+              contactLabels: contactLabelsOf(dialog),
               progress: {
                 state: 'complete',
                 complete: true,
@@ -2360,7 +2480,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
             });
             const unanswered = unansweredLinkedInQuestions(home, id, formId, converted.fields);
             if (unanswered.length > 0) {
-              throw new FormStop('unplanned', 'None of LinkedIn\'s "Email address" options matches your saved applicant email; choose one with question answer (cv-apply never guesses).', {
+              throw new FormStop('unplanned', `None of LinkedIn's "${emailLabel}" options matches your saved applicant email; choose one with question answer (cv-apply never guesses).`, {
                 questions: unanswered,
                 complete: true,
                 progress: 'complete',
@@ -2382,6 +2502,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
             url: ctx.page.url,
             fields: [],
             shape: LINKEDIN_ONE_PAGE_SHAPE,
+            contactLabels: contactLabelsOf(dialog),
             progress: {
               state: 'complete',
               complete: true,
@@ -2408,6 +2529,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
             url: ctx.page.url,
             fields: [],
             shape: LINKEDIN_ONE_PAGE_SHAPE,
+            contactLabels: contactLabelsOf(dialog),
             progress: {
               state: 'complete',
               complete: true,
@@ -2425,7 +2547,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
         const { field: plannedEmailField, value: plannedEmail } = plannedLinkedInEmail(ctx);
         if (plannedEmailField?.origin === 'applicant' && emailOptions.length > 0 && !matchOption(applicantEmail)) {
           const converted = toLinkedInFields([
-            { key: 'linkedin-email', label: 'Email address', kind: 'single-choice', options: emailOptions, required: true, multiline: false },
+            { key: 'linkedin-email', label: emailLabel, kind: 'single-choice', options: emailOptions, required: true, multiline: false },
           ]);
           saveLinkedInState({
             home,
@@ -2434,6 +2556,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
             url: ctx.page.url,
             fields: converted.fields,
             shape: LINKEDIN_ONE_PAGE_SHAPE,
+            contactLabels: contactLabelsOf(dialog),
             progress: {
               state: 'complete',
               complete: true,
@@ -2445,7 +2568,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
             },
             now,
           });
-          throw new FormStop('unplanned', 'None of LinkedIn\'s "Email address" options matches your saved applicant email; choose one with question answer (cv-apply never guesses).', {
+          throw new FormStop('unplanned', `None of LinkedIn's "${emailLabel}" options matches your saved applicant email; choose one with question answer (cv-apply never guesses).`, {
             questions: unansweredLinkedInQuestions(home, id, formId, converted.fields),
             complete: true,
             progress: 'complete',
@@ -2457,7 +2580,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
           ? matchOption(plannedEmail)
           : (cleanText(dialog.contact.email.onScreen).toLowerCase() === plannedEmail.toLowerCase() ? cleanText(dialog.contact.email.onScreen) : null);
         if (!targetEmail) {
-          throw new FormStop('mismatch', `"Email address" on LinkedIn has no option "${plannedEmail}".`);
+          throw new FormStop('mismatch', `"${emailLabel}" on LinkedIn has no option "${plannedEmail}".`);
         }
         if (cleanText(dialog.contact.email.onScreen).toLowerCase() !== targetEmail.toLowerCase()) {
           browser.select(dialog.contact.email.ref, targetEmail);
@@ -2465,11 +2588,14 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
           model = readChecked();
           if (!model.dialog) throw new FormStop('error', 'The Easy Apply dialog closed unexpectedly.');
           dialog = model.dialog;
+          assertNoDuplicateLinkedInContacts(dialog);
           if (dialog.onePageContactOnly !== true) {
             throw new FormStop('mismatch', "LinkedIn's last Easy Apply page is not its Review your application page; nothing was sent.");
           }
+          assertNoConflictingSavedContactAnswers(home, ctx, dialog);
+          const nextEmailLabel = linkedInContactLabel(dialog.contact.email, LINKEDIN_CONTACT_LABELS.email[0]);
           if (cleanText(dialog.contact.email?.onScreen ?? '').toLowerCase() !== targetEmail.toLowerCase()) {
-            throw new FormStop('mismatch', `"Email address" on LinkedIn shows ${dialog.contact.email?.onScreen || 'nothing'}, not "${targetEmail}".`);
+            throw new FormStop('mismatch', `"${nextEmailLabel}" on LinkedIn shows ${dialog.contact.email?.onScreen || 'nothing'}, not "${targetEmail}".`);
           }
         }
         validateOnePagePhone(dialog);
@@ -2480,22 +2606,26 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
           if (model.dialog.follow?.checked) {
             throw new FormStop('mismatch', 'LinkedIn still ticks "Follow" the company.');
           }
+          assertNoDuplicateLinkedInContacts(model.dialog);
           if (model.dialog.onePageContactOnly !== true) {
             throw new FormStop('mismatch', "LinkedIn's last Easy Apply page is not its Review your application page; nothing was sent.");
           }
           dialog = model.dialog;
         }
-        const reviewed = checkLinkedInReview(model.url, dialog, ctx);
+        const reviewed = checkLinkedInReview(model.url, dialog, ctx, { home });
         const shots = browser.reviewShots(submissionDir(home, id));
         const settled = readChecked();
-        const settledReviewed = checkLinkedInReview(settled.url, settled.dialog, ctx);
+        const settledReviewed = checkLinkedInReview(settled.url, settled.dialog, ctx, { home });
         if (settledReviewed.screenSha256 !== reviewed.screenSha256) {
           throw new FormStop('mismatch', 'The Easy Apply dialog changed while cv-apply took the review screenshots; run apply fill again.');
         }
+        const finalEmailLabel = linkedInContactLabel(dialog.contact.email, LINKEDIN_CONTACT_LABELS.email[0]);
+        const finalPhoneCountryLabel = linkedInContactLabel(dialog.contact.phoneCountry, LINKEDIN_CONTACT_LABELS.phoneCountry[0]);
+        const finalPhoneLabel = linkedInContactLabel(dialog.contact.phone, LINKEDIN_CONTACT_LABELS.phone[0]);
         const reviewRows = [
           {
             fieldKey: 'linkedin-email',
-            label: 'Email address',
+            label: finalEmailLabel,
             value: plannedEmail,
             origin: plannedEmailField?.origin ?? 'applicant',
             savedAt: plannedEmailField?.savedAt ?? null,
@@ -2505,7 +2635,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
           ...(dialog.contact.phoneCountry
             ? [{
                 fieldKey: 'linkedin-phone-country',
-                label: 'Phone country code',
+                label: finalPhoneCountryLabel,
                 value: dialog.contact.phoneCountry.onScreen,
                 origin: 'applicant',
                 savedAt: null,
@@ -2516,7 +2646,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
           ...(dialog.contact.phone
             ? [{
                 fieldKey: 'linkedin-phone',
-                label: 'Mobile phone number',
+                label: finalPhoneLabel,
                 value: ctx.plan.applicant?.phone ?? null,
                 origin: 'applicant',
                 savedAt: null,
@@ -2538,19 +2668,22 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
         );
       }
 
-      if (dialog.contact.email || dialog.contact.phone) {
+      if (dialog.contact.email || dialog.contact.phoneCountry || dialog.contact.phone) {
+        assertNoConflictingSavedContactAnswers(home, ctx, dialog);
         if (dialog.contact.email) {
+          const emailLabel = linkedInContactLabel(dialog.contact.email, LINKEDIN_CONTACT_LABELS.email[0]);
           const shown = dialog.contact.email.onScreen;
           if (!shown || shown.toLowerCase() !== String(ctx.plan.applicant.email ?? '').toLowerCase()) {
-            throw new FormStop('mismatch', `"Email address" on LinkedIn shows ${shown || 'nothing'}, not the confirmed email.`);
+            throw new FormStop('mismatch', `"${emailLabel}" on LinkedIn shows ${shown || 'nothing'}, not the confirmed email.`);
           }
           rows.set('linkedin-email', shown);
         }
         if (dialog.contact.phone) {
+          const phoneLabel = linkedInContactLabel(dialog.contact.phone, LINKEDIN_CONTACT_LABELS.phone[0]);
           const country = dialog.contact.phoneCountry?.onScreen ?? '';
           const local = dialog.contact.phone.onScreen;
           if (!phoneMatches(ctx.plan.applicant.phone, country, local)) {
-            throw new FormStop('mismatch', '"Mobile phone number" on LinkedIn differs from the confirmed phone number; change it on LinkedIn or in the applicant details first.');
+            throw new FormStop('mismatch', `"${phoneLabel}" on LinkedIn differs from the confirmed phone number; change it on LinkedIn or in the applicant details first.`);
           }
           rows.set('linkedin-phone', cleanText(`${country} ${local}`));
         }
@@ -2675,6 +2808,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
             formId,
             url: ctx.page.url,
             fields: observedFields,
+            contactLabels: observedContactLabels,
             progress: {
               state: 'complete',
               complete: true,
@@ -2720,7 +2854,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
           }
           dialog = model.dialog;
         }
-        const reviewed = checkLinkedInReview(model.url, dialog, ctx);
+        const reviewed = checkLinkedInReview(model.url, dialog, ctx, { home });
         for (const field of plannedNonFile) {
           if (!rows.has(field.fieldKey)) {
             if (field.fieldKey === 'linkedin-phone' && field.value === null) continue;
@@ -2735,9 +2869,14 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
         if (!settled.dialog || !settled.dialog.final || settled.dialog.pageKey !== dialog.pageKey || settled.dialog.follow?.checked || linkedinScreenSha(settled.url, settled.dialog) !== reviewed.screenSha256) {
           throw new FormStop('mismatch', 'The Easy Apply dialog changed while cv-apply took the review screenshots; run apply fill again.');
         }
+        const labelForReviewRow = (field) => {
+          if (field.fieldKey === 'linkedin-email' && observedContactLabels?.email) return observedContactLabels.email;
+          if (field.fieldKey === 'linkedin-phone' && observedContactLabels?.phone) return observedContactLabels.phone;
+          return field.label;
+        };
         const reviewRows = plannedNonFile.map((field) => ({
           fieldKey: field.fieldKey,
-          label: field.label,
+          label: labelForReviewRow(field),
           value: field.value,
           origin: field.origin,
           savedAt: field.savedAt ?? null,
@@ -3439,7 +3578,7 @@ function sendLinkedIn(home, id, { browserFactory, linkedinBrowserFactory, token,
   try {
     const validateReview = () => {
       const model = stopOnJobLabel(readLinkedIn(browser, ctx.page));
-      const checked = checkLinkedInReview(model.url, model.dialog, ctx);
+      const checked = checkLinkedInReview(model.url, model.dialog, ctx, { home });
       const entry = tokenEntry(home, token);
       if (entry && entry.jobId === id && !entry.usedAt && !entry.voidedAt && entry.screenSha256 !== checked.screenSha256) {
         invalidateSendApproval(home, id, { token, runId: ctx.runId, lockId: ctx.lockId, now });
