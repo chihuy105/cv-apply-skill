@@ -268,7 +268,7 @@ function buildApplyFormHtml(scenario = 'happy') {
 
       <div class="field-block">
         <label for="job_application_fullname">Full name *</label>
-        <input type="text" id="job_application_fullname" name="job_application[fullname]" value="Jane Doe" required>
+        <input type="text" id="job_application_fullname" name="job_application[fullname]" value="Đặng Minh Tuấn" required>
       </div>
 
       <div class="field-block">
@@ -686,8 +686,8 @@ if (isMainThread) {
       setApplicant(
         config,
         {
-          firstName: 'Jane',
-          lastName: 'Doe',
+          firstName: 'Minh Tuan',
+          lastName: 'Dang',
           email: 'jane@example.com',
           phone: '+84 900000001',
           cvId: 'cv-backend',
@@ -1011,6 +1011,7 @@ if (isMainThread) {
       const appRec = appsDoc.applications.find((a) => a.jobId === jobId);
       assert.equal(appRec?.status, 'applied');
 
+      assert.match(reviewCaptured, /Full name(?:\s*\*)?:\s*"Đặng Minh Tuấn"/);
       assert.match(reviewCaptured, /Preferred work location:\s*\["Ho Chi Minh"\]\s*\(from your ITviec profile\)|Preferred work location:\s*Ho Chi Minh.*from your ITviec profile/);
       assert.match(reviewCaptured, /Job expertise:\s*"Backend Developer"\s*\(from your ITviec profile\)/);
       assert.match(reviewCaptured, /Foreign language:\s*"English"/);
@@ -1024,7 +1025,7 @@ if (isMainThread) {
 
       const submitted = await fetchServerSubmission(localOrigin);
       assert.ok(submitted, 'multipart POST must reach server');
-      assert.equal(submitted.fields['job_application[fullname]'], 'Jane Doe');
+      assert.equal(submitted.fields['job_application[fullname]'], 'Đặng Minh Tuấn');
       assert.equal(submitted.fields['phone_number'], '0900000001');
       assert.equal(submitted.fields['preferred_work_locations[]'], 'Ho Chi Minh');
       assert.equal(submitted.fields['job_expertise_id'], 'Backend Developer');
@@ -1110,7 +1111,8 @@ if (isMainThread) {
         assert.equal(existsSync(outlinePath), true);
         assert.equal(lstatSync(outlinePath).mode & 0o777, 0o600);
         const outlineRaw = readFileSync(outlinePath, 'utf8');
-        assert.equal(outlineRaw.includes('Jane Doe'), false);
+        assert.equal(outlineRaw.includes('Đặng Minh Tuấn'), false);
+        assert.equal(outlineRaw.includes('Minh Tuan Dang'), false);
         assert.equal(outlineRaw.includes('0900000001'), false);
         assert.equal(outlineRaw.includes('0911111111'), false);
       });

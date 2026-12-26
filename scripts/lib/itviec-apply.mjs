@@ -362,6 +362,25 @@ export function itviecPhoneMatches(applicantPhone, screenPhone) {
   return Boolean(locA && locB && locA === locB);
 }
 
+export function itviecNameMatches(applicantName, screenName) {
+  const normalizeWords = (value) => {
+    const cleaned = cleanTextLine(value, 4000);
+    if (!cleaned) return [];
+    return cleaned
+      .normalize('NFD')
+      .replace(/\p{Mn}/gu, '')
+      .replace(/[đĐ]/g, 'd')
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean)
+      .sort();
+  };
+  const wordsA = normalizeWords(applicantName);
+  const wordsB = normalizeWords(screenName);
+  if (wordsA.length === 0 || wordsA.length !== wordsB.length) return false;
+  return wordsA.every((word, i) => word === wordsB[i]);
+}
+
 const ENGLISH_FLUENT_SET = new Set([
   'fluent',
   'nearly native',
@@ -3145,18 +3164,20 @@ function sanitizeInspectedControls(controls, applicant, { home = null, jobId = n
                   : role === 'org'
                     ? applicant.currentCompany
                     : null;
-      let presetPhoneValue = null;
+      let presetValue = null;
       if (anyPopulated) {
         const currentVal = cleanTextLine(first.value, 4000);
-        const matches = role === 'phone'
-          ? Boolean(expected && itviecPhoneMatches(expected, currentVal))
-          : Boolean(expected && currentVal === cleanTextLine(expected, 4000));
+        const matches = role === 'name'
+          ? Boolean(expected && itviecNameMatches(expected, currentVal))
+          : role === 'phone'
+            ? Boolean(expected && itviecPhoneMatches(expected, currentVal))
+            : Boolean(expected && currentVal === cleanTextLine(expected, 4000));
         if (!matches) {
           const fieldDisplayName = role === 'name' ? 'Full name' : role === 'phone' ? 'Phone number' : (first.cleanLabel || key).replace(/\*$/, '').trim();
           return failCheck('trusted-prefill', `ITviec form pre-filled ${fieldDisplayName} ("${first.cleanLabel || key}") with an unexpected value (untrusted prefill refused).`, fieldDisplayName);
         }
-        if (role === 'phone') {
-          presetPhoneValue = currentVal;
+        if (role === 'phone' || role === 'name') {
+          presetValue = currentVal;
         }
       }
       standard.push({
@@ -3165,7 +3186,7 @@ function sanitizeInspectedControls(controls, applicant, { home = null, jobId = n
         required,
         kind: 'text',
         role,
-        ...(presetPhoneValue !== null ? { presetValue: presetPhoneValue } : {}),
+        ...(presetValue !== null ? { presetValue } : {}),
       });
       continue;
     }

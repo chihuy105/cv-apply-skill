@@ -413,7 +413,7 @@ function matchApplicantLink(applicant, questionLabel) {
   return null;
 }
 
-function fillStandardField(entry, { applicant, pdf, missing }) {
+function fillStandardField(entry, { applicant, pdf, missing, source = null }) {
   const required = entry.required === true;
   const names = typeof entry.role === 'string' && entry.role
     ? [entry.role]
@@ -461,7 +461,9 @@ function fillStandardField(entry, { applicant, pdf, missing }) {
     origin = 'applicant';
   } else if (names.includes('name')) {
     applicantField = true;
-    value = applicant ? `${applicant.firstName} ${applicant.lastName}` : null;
+    value = applicant
+      ? (source === 'itviec' && typeof entry.presetValue === 'string' && entry.presetValue !== '' ? entry.presetValue : `${applicant.firstName} ${applicant.lastName}`)
+      : null;
     origin = 'applicant';
   } else if (names.includes('email')) {
     applicantField = true;
@@ -703,7 +705,7 @@ function buildFields({ home, job, route, applicant, pdf, itviecContext = null })
     const fields = [];
     const missing = [];
     for (const entry of resolved.standard) {
-      fields.push(fillStandardField(entry, { applicant, pdf, missing }));
+      fields.push(fillStandardField(entry, { applicant, pdf, missing, source: resolved.source }));
     }
     let rawFieldByKey = new Map();
     try {
@@ -1004,7 +1006,7 @@ function buildFields({ home, job, route, applicant, pdf, itviecContext = null })
   const missing = [];
 
   for (const entry of resolved.standard) {
-    fields.push(fillStandardField(entry, { applicant, pdf, missing }));
+    fields.push(fillStandardField(entry, { applicant, pdf, missing, source: resolved.source }));
   }
 
   const questions = questionFields(resolved, applicant);
