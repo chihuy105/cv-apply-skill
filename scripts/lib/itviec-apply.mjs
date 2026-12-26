@@ -22,6 +22,7 @@ import { isatty } from 'node:tty';
 import { fileURLToPath } from 'node:url';
 import { markJobClosed } from './applications.mjs';
 import {
+  DIALOG_OUTLINE_FILE,
   MAX_PDF_BYTES,
   abortApply,
   beginSubmit,
@@ -32,6 +33,8 @@ import {
   prepareApply,
   readSendApproval,
   recordApplyStop,
+  submissionDir,
+  submissionFolder,
   writePrivateJson,
 } from './apply.mjs';
 import {
@@ -82,6 +85,7 @@ import {
   withHookLock,
 } from './itviec-reader.mjs';
 import { employerFileName, isSafePdfName } from './local-cv.mjs';
+import { OUTLINE_SPEC, buildOutlineTree, sanitizeOutlinePayload } from './page-outline.mjs';
 import { classifyField, questionIdFor, requireJobId, saveForm } from './questions.mjs';
 import { findCanonicalJob, jobRoutes } from './sources.mjs';
 import {
@@ -181,6 +185,187 @@ const STANDARD_ROLE_RULES = [
   { role: 'org', re: /^(?:current\s*company|company|employer|công\s*ty\s*hiện\s*tại)$/iu },
   { role: 'cover_letter', re: /^(?:cover\s*letter|additional\s*information|message|note|thư\s*xin\s*việc|thư\s*giới\s*thiệu|lời\s*nhắn|ghi\s*chú)$/iu },
 ];
+
+const ITVIEC_CHECK_REASON_CATALOG = Object.freeze({
+  'top-frame': 'Page is not the top-level browser frame',
+  'frame-and-base': 'Document base address or frame target is unsafe',
+  'same-job-url': 'Page address is outside the selected ITviec job and application pages',
+  'pinned-route-url': 'Page address changed from the inspected ITviec form route',
+  'no-preexisting-confirmation': 'ITviec already shows a confirmation notice before submitting',
+  'single-application-form': (n) => (Number.isSafeInteger(n) ? `Expected 1 visible application form with a CV upload input, found ${n}` : 'Expected 1 visible application form with a CV upload input'),
+  'single-file-input': (n) => (Number.isSafeInteger(n) ? `Expected 1 CV file upload input on the page, found ${n}` : 'Expected 1 CV file upload input on the page'),
+  'no-external-form-controls': 'A control outside the application form is bound to it',
+  'form-method-post': 'Application form does not submit with POST',
+  'form-action-url': 'Application form target address is outside verified same-job ITviec endpoints',
+  'form-target-self': 'Application form targets another window or frame',
+  'hidden-inputs-safe': 'Application form contains an unsafe hidden input',
+  'hidden-job-match': 'Application form hidden job identifier does not match this job',
+  'single-submit-button': (n) => (Number.isSafeInteger(n) ? `Expected 1 submit button on the application form, found ${n}` : 'Submit button is missing or ambiguous'),
+  'submit-button-owner': 'Submit button does not belong to the inspected application form',
+  'submit-button-enabled': 'Submit button is disabled',
+  'submit-button-method-post': 'Submit button overrides form method to a non-POST method',
+  'submit-button-target-self': 'Submit button targets another window or frame',
+  'submit-button-action-url': 'Submit button overrides form action to an unverified endpoint',
+  'submit-button-label': 'Submit button label is missing or unsafe',
+  'control-count-limit': (n) => (Number.isSafeInteger(n) ? `Application form has ${n} controls, exceeding the maximum allowed` : 'Application form exceeds the maximum allowed number of controls'),
+  'control-form-owner': 'Form control belongs to a different form',
+  'no-danger-fields': 'Application form contains a credential, payment, or sensitive identity field',
+  'no-prompt-injection': 'Page or form text contains suspicious instruction-like content',
+  'no-sensitive-fields': 'Application form contains a required or pre-filled diversity, background-check, or legal-consent field',
+  'no-duplicate-field-keys': 'Application form contains duplicate control keys',
+  'select-option-limit': 'A dropdown control exceeds the maximum allowed number of options',
+  'form-action-unchanged': 'Application form target address changed since inspection',
+  'form-schema-unchanged': 'Application form fields or submit button changed since inspection',
+  'no-form-alerts': (n) => (Number.isSafeInteger(n) ? `Application form shows ${n} error or alert banner(s)` : 'Application form shows an error or alert banner'),
+  'no-unexpected-controls': 'An unexpected required or pre-filled control appeared on the form',
+  'file-input-present': 'CV file upload input is missing',
+  'planned-controls-match': 'A planned form control is missing or its requirements or options changed',
+  'attached-cv-matches': 'Attached CV file does not match the staged PDF filename or size',
+  'supported-control-types': 'Application form requires an unsupported control type',
+  'trusted-prefill': 'Application form pre-filled a field with an untrusted or unexpected value',
+  'named-required-controls': 'Application form has an unidentifiable required or pre-filled control',
+  'labelled-required-questions': 'Application form has an unlabelled required question',
+  'readable-choice-options': 'Required choice question has no readable options',
+  'missing-required-answers': (n) => (Number.isSafeInteger(n) ? `${n} required application question(s) still need answers` : 'One or more required application questions still need answers'),
+  'apply-gates': (n) => (Number.isSafeInteger(n) ? `${n} pre-apply safety gate(s) did not pass` : 'One or more pre-apply safety gates did not pass'),
+  'unique-file-input-ref': 'Could not uniquely identify the bound CV file upload control',
+  'file-upload-failed': 'CV PDF file upload failed or was declined',
+  'verified-fields-match': (n) => (Number.isSafeInteger(n) ? `${n} filled form field(s) do not match the reviewed plan` : 'One or more filled form values do not match the reviewed plan'),
+  'required-fields-present': (n) => (Number.isSafeInteger(n) ? `${n} planned required control(s) are missing from the form` : 'One or more planned required controls are missing from the form'),
+  'no-unplanned-blocking-controls': (n) => (Number.isSafeInteger(n) ? `Application form has ${n} unplanned required or pre-filled control(s)` : 'Application form has an unplanned required or pre-filled control'),
+  'screen-unchanged-after-review': 'Form contents changed after the user review',
+  'script-result-unreadable': 'Browser step returned an unreadable or truncated result',
+  'page-wall-sign-in': 'ITviec is showing a sign-in wall',
+  'page-wall-applied': 'ITviec reports you have already applied to this job',
+  'page-wall-closed': 'ITviec reports this job is closed or expired',
+  'page-wall-check': 'ITviec is showing a human verification check',
+  'page-wall-prompt-injection': 'Page content triggered the prompt-injection safety stop',
+  'confirmation-error': 'ITviec showed an error message after submit',
+  'confirmation-left': 'After submit, the tab left the selected ITviec job pages',
+  'confirmation-waiting': 'ITviec did not confirm submission within the confirmation check limit',
+  'confirmation-check': 'After submit, ITviec showed a human verification check',
+  'confirmation-code': 'After submit, ITviec asked for a verification code',
+  'confirmation-sign-in': 'After submit, ITviec showed a sign-in page',
+  'submit-not-confirmed': 'Submit click could not be verified or failed',
+  'form-step-failed': 'An ITviec form step failed before completion',
+});
+
+const FORM_AND_AFTER_MARKERS = new Set([
+  ITVIEC_APPLY_MARKERS.INSPECT_FORM,
+  ITVIEC_APPLY_MARKERS.FILL_FORM,
+  ITVIEC_APPLY_MARKERS.VERIFY_FORM,
+  ITVIEC_APPLY_MARKERS.RECHECK_BEFORE_SUBMIT,
+  ITVIEC_APPLY_MARKERS.SUBMIT_FORM,
+  ITVIEC_APPLY_MARKERS.READ_CONFIRMATION,
+]);
+
+function markerToStepName(marker) {
+  if (marker === ITVIEC_APPLY_MARKERS.INSPECT_FORM) return 'inspect-form';
+  if (marker === ITVIEC_APPLY_MARKERS.FILL_FORM) return 'fill-form';
+  if (marker === ITVIEC_APPLY_MARKERS.VERIFY_FORM) return 'verify-form';
+  if (marker === ITVIEC_APPLY_MARKERS.RECHECK_BEFORE_SUBMIT) return 'recheck-before-submit';
+  if (marker === ITVIEC_APPLY_MARKERS.SUBMIT_FORM) return 'submit-form';
+  if (marker === ITVIEC_APPLY_MARKERS.READ_CONFIRMATION) return 'read-confirmation';
+  return 'form-step';
+}
+
+function normalizeFailedCheck(rawSlug, fallback = 'form-step-failed') {
+  if (typeof rawSlug === 'string' && Object.hasOwn(ITVIEC_CHECK_REASON_CATALOG, rawSlug)) {
+    return rawSlug;
+  }
+  return Object.hasOwn(ITVIEC_CHECK_REASON_CATALOG, fallback) ? fallback : 'form-step-failed';
+}
+
+function describeFailedCheck(rawSlug, count = null) {
+  const slug = normalizeFailedCheck(rawSlug);
+  const entry = ITVIEC_CHECK_REASON_CATALOG[slug];
+  const safeCount = Number.isSafeInteger(count) && count >= 0 ? count : null;
+  return typeof entry === 'function' ? entry(safeCount) : entry;
+}
+
+function failCheck(slug, reason, count = null) {
+  const failedCheck = normalizeFailedCheck(slug);
+  return {
+    ok: false,
+    reason,
+    failedCheck,
+    failedCheckReason: describeFailedCheck(failedCheck, count),
+  };
+}
+
+function clearSubmissionOutline(home, jobId) {
+  try {
+    const outlinePath = join(submissionDir(home, jobId), DIALOG_OUTLINE_FILE);
+    const st = lstatSync(outlinePath);
+    if (!st.isSymbolicLink()) {
+      rmSync(outlinePath, { force: true });
+    }
+  } catch {}
+}
+
+function cachedOutlinePath(policy) {
+  assertSafeDirectory(policy.stateDir, { label: 'ITviec apply state directory' });
+  return join(realpathSync.native(policy.stateDir), 'last-page-outline.json');
+}
+
+function cachePageOutline(policy, rawOutline) {
+  const clean = sanitizeOutlinePayload(rawOutline);
+  if (!clean) return null;
+  try {
+    const p = cachedOutlinePath(policy);
+    const tmp = `${p}.tmp-${process.pid}`;
+    writeFileSync(tmp, `${JSON.stringify(clean)}\n`, { mode: 0o600 });
+    chmodSync(tmp, 0o600);
+    renameSync(tmp, p);
+  } catch {}
+  return clean;
+}
+
+function readCachedOutline(policy) {
+  try {
+    const p = cachedOutlinePath(policy);
+    if (!existsSync(p)) return null;
+    assertSafeFile(p, { label: 'ITviec cached outline' });
+    return sanitizeOutlinePayload(JSON.parse(readFileSync(p, 'utf8')));
+  } catch {
+    return null;
+  }
+}
+
+function recordFormStopDiagnostic(
+  policy,
+  next,
+  { step = 'form-step', failedChecks = [], failedCheckReasons = [], rawOutline = null, nowIso = new Date().toISOString() } = {},
+) {
+  const checks = [];
+  const reasons = [];
+  const rawList = Array.isArray(failedChecks) && failedChecks.length > 0 ? failedChecks : ['form-step-failed'];
+  for (let i = 0; i < rawList.length; i += 1) {
+    const slug = normalizeFailedCheck(rawList[i]);
+    if (!checks.includes(slug)) {
+      checks.push(slug);
+      const provided = Array.isArray(failedCheckReasons) ? failedCheckReasons[i] : null;
+      reasons.push(typeof provided === 'string' && provided.trim() ? provided.trim() : describeFailedCheck(slug));
+    }
+  }
+  next.failedChecks = checks;
+  next.failedCheckReasons = reasons;
+
+  const outline = sanitizeOutlinePayload(rawOutline) ?? readCachedOutline(policy);
+  if (outline) {
+    try {
+      writePrivateJson(join(submissionDir(policy.home, policy.jobId), DIALOG_OUTLINE_FILE), {
+        jobId: policy.jobId,
+        recordedAt: nowIso,
+        step: typeof step === 'string' && step ? step : 'form-step',
+        failedChecks: checks,
+        failedCheckReasons: reasons,
+        ...outline,
+      });
+      next.dialogOutlineFile = `${submissionFolder(policy.jobId)}/${DIALOG_OUTLINE_FILE}`;
+    } catch {}
+  }
+}
 
 function sha256Hex(value) {
   return createHash('sha256').update(value).digest('hex');
@@ -757,25 +942,156 @@ function buildSharedBrowserGuardHelpers({
   const checkUrlStrict = ${itviecSameJobUrlCheck.toString()};
   const isSameJobUrlStrict = (raw, allowConf) => checkUrlStrict(raw, CANONICAL_SLUG, CANONICAL_NUMERIC_ID, allowConf);
   const compareSchemaFn = ${compareInspectedSchema.toString()};
+  const OUTLINE_SPEC = ${JSON.stringify(OUTLINE_SPEC)};
+  const buildOutlineTree = ${buildOutlineTree.toString()};
+  const collectPageOutline = (matchedForm = null) => {
+    try {
+      const allForms = queryAllSafe('form');
+      const visibleForms = allForms.filter((f) => shown(f));
+      const appForms = visibleForms.filter((f) => !(typeof f.closest === 'function' && f.closest('header, nav, footer')) && Boolean(typeof f.querySelector === 'function' && f.querySelector('input[type="file"]')));
+      const allFileInputs = queryAllSafe('input[type="file"]');
+      const visibleFileInputs = allFileInputs.filter((n) => shown(n));
+      const targetForm = matchedForm || (appForms.length === 1 ? appForms[0] : null);
+      const submitNodes = targetForm && typeof targetForm.querySelectorAll === 'function'
+        ? Array.from(targetForm.querySelectorAll('button[type="submit"], input[type="submit"], button:not([type])') || [])
+        : queryAllSafe('button[type="submit"], input[type="submit"], button:not([type])');
+      const visibleSubmits = submitNodes.filter((b) => shown(b));
+      const disabledSubmits = visibleSubmits.filter((b) => b.disabled === true || (typeof b.getAttribute === 'function' && b.getAttribute('aria-disabled') === 'true'));
+      const controlNodes = targetForm && typeof targetForm.querySelectorAll === 'function'
+        ? Array.from(targetForm.querySelectorAll('input, select, textarea') || [])
+        : queryAllSafe('input, select, textarea');
+      const summary = {
+        totalFormCount: allForms.length,
+        visibleFormCount: visibleForms.length,
+        appFormCount: appForms.length,
+        fileInputCount: allFileInputs.length,
+        visibleFileInputCount: visibleFileInputs.length,
+        submitButtonCount: visibleSubmits.length,
+        disabledSubmitCount: disabledSubmits.length,
+        controlCount: controlNodes.length,
+        iframeCount: queryAllSafe('iframe').length,
+        dialogCount: queryAllSafe('[role="dialog"], .modal.show, .modal').filter((n) => shown(n)).length,
+        alertCount: queryAllSafe('[role="alert"], .alert-danger, .error-message, .error').filter((n) => shown(n)).length,
+        hasConfirmationNode: queryAllSafe('[data-testid*="confirm"], [data-testid*="success"], .apply-success, .application-success, .alert-success').some((n) => shown(n) && !(typeof n.closest === 'function' && n.closest('.job-description, .job-details'))),
+        hasErrorNode: queryAllSafe('.apply-error, .application-error, .alert-danger').some((n) => shown(n) && !(typeof n.closest === 'function' && n.closest('.job-description, .job-details'))),
+      };
+
+      const skipTags = new Set(['script', 'style', 'noscript', 'template', 'option']);
+      const chromeCollapseTags = new Set(['header', 'nav', 'footer']);
+      const readTag = (node) => String((node && (node.tagName || node.tag)) || '').toLowerCase();
+      const adapter = {
+        skip: (node) => !node || (node.nodeType !== undefined && node.nodeType !== 1) || skipTags.has(readTag(node)),
+        getTag: (node) => readTag(node),
+        getRole: (node) => (typeof node.getAttribute === 'function' ? (node.getAttribute('role') || '') : ''),
+        getType: (node) => (typeof node.getAttribute === 'function' ? (node.getAttribute('type') || '') : '') || String(node.type || ''),
+        getChildren: (node, rawTag) => {
+          if (rawTag === 'svg') return [];
+          if (chromeCollapseTags.has(rawTag)) {
+            const hasFormOrFile = typeof node.querySelector === 'function' && Boolean(node.querySelector('form') || node.querySelector('input[type="file"]'));
+            if (!hasFormOrFile) return [];
+          }
+          if (node.children != null) return Array.from(node.children);
+          if (rawTag === 'form' && typeof node.querySelectorAll === 'function') {
+            return Array.from(node.querySelectorAll('input, select, textarea, button') || []);
+          }
+          return [];
+        },
+        getState: (node, rawTag, role, isControl) => {
+          if (!isControl && rawTag !== 'form') return null;
+          const hasDisabled = ['input', 'select', 'textarea', 'button'].includes(rawTag) || role !== '';
+          return {
+            hasVisible: true,
+            visible: Boolean(shown(node)),
+            hasDisabled,
+            disabled: hasDisabled
+              ? Boolean(node.disabled === true || (typeof node.getAttribute === 'function' && String(node.getAttribute('aria-disabled') || '').toLowerCase() === 'true'))
+              : undefined,
+          };
+        },
+        getExtra: (node, rawTag) => {
+          const extra = {};
+          const hasCe = typeof node.hasAttribute === 'function'
+            ? node.hasAttribute('contenteditable')
+            : (typeof node.getAttribute === 'function' && node.getAttribute('contenteditable') !== null);
+          if (hasCe) {
+            const ceVal = typeof node.getAttribute === 'function' ? node.getAttribute('contenteditable') : '';
+            if (String(ceVal ?? '').trim().toLowerCase() !== 'false') extra.contentEditable = true;
+          }
+          if (rawTag === 'a') {
+            const hasHref = typeof node.hasAttribute === 'function'
+              ? node.hasAttribute('href')
+              : Boolean(typeof node.getAttribute === 'function' && node.getAttribute('href'));
+            if (hasHref) extra.hasHref = true;
+          }
+          if (node.hidden === true || (typeof node.hasAttribute === 'function' && node.hasAttribute('hidden'))) {
+            extra.hiddenAttr = true;
+          }
+          if (typeof node.getAttribute === 'function' && String(node.getAttribute('aria-hidden') || '').trim().toLowerCase() === 'true') {
+            extra.ariaHidden = true;
+          }
+          if (
+            node.required === true
+            || (typeof node.hasAttribute === 'function' && node.hasAttribute('required'))
+            || (typeof node.getAttribute === 'function' && String(node.getAttribute('aria-required') || '').trim().toLowerCase() === 'true')
+          ) {
+            extra.required = true;
+          }
+          if (rawTag === 'select' && node.options) {
+            extra.optionCount = Math.max(0, Number(node.options.length) || 0);
+          }
+          return extra;
+        },
+        hasKeepFlag: (_node, _rawTag, extra) => Boolean(extra && (extra.contentEditable || extra.hasHref || extra.hiddenAttr || extra.ariaHidden || extra.required)),
+      };
+
+      let rootChildren = [];
+      if (document.body && document.body.children != null) {
+        rootChildren = Array.from(document.body.children);
+      } else {
+        const seenRoots = new Set();
+        for (const f of allForms) {
+          if (f && !seenRoots.has(f)) {
+            seenRoots.add(f);
+            rootChildren.push(f);
+          }
+        }
+        if (matchedForm && !seenRoots.has(matchedForm)) {
+          seenRoots.add(matchedForm);
+          rootChildren.push(matchedForm);
+        }
+        if (rootChildren.length === 0) {
+          for (const n of queryAllSafe('[role="dialog"], [role="alert"], .alert-danger, .apply-error, .apply-success')) {
+            if (n && !seenRoots.has(n)) {
+              seenRoots.add(n);
+              rootChildren.push(n);
+            }
+          }
+        }
+      }
+      return buildOutlineTree(rootChildren, adapter, { ...OUTLINE_SPEC, summary });
+    } catch {
+      return { summary: {}, tree: null, truncated: false };
+    }
+  };
   const verifyFrameAndBase = () => {
-    if (!topCheck()) return { ok: false, error: 'Not top frame.' };
+    if (!topCheck()) return { ok: false, failedCheck: 'top-frame', error: 'Not top frame.' };
     try {
       const baseOrigin = new URL(document.baseURI || location.href).origin;
-      if (baseOrigin !== 'https://itviec.com') return { ok: false, error: 'Untrusted baseURI detected.' };
+      if (baseOrigin !== 'https://itviec.com') return { ok: false, failedCheck: 'frame-and-base', error: 'Untrusted baseURI detected.' };
     } catch {
-      return { ok: false, error: 'Invalid document baseURI.' };
+      return { ok: false, failedCheck: 'frame-and-base', error: 'Invalid document baseURI.' };
     }
     if (typeof document.querySelector === 'function' && document.querySelector('base')) {
       const baseEl = document.querySelector('base');
       try {
         const baseHref = new URL(baseEl.getAttribute('href') || '', location.href);
-        if (baseHref.origin !== 'https://itviec.com') return { ok: false, error: 'Offsite <base> element detected.' };
+        if (baseHref.origin !== 'https://itviec.com') return { ok: false, failedCheck: 'frame-and-base', error: 'Offsite <base> element detected.' };
       } catch {
-        return { ok: false, error: 'Invalid <base> element.' };
+        return { ok: false, failedCheck: 'frame-and-base', error: 'Invalid <base> element.' };
       }
       const baseTarget = (typeof baseEl.getAttribute === 'function' ? baseEl.getAttribute('target') || '' : '').trim();
       if (baseTarget !== '' && baseTarget !== '_self') {
-        return { ok: false, error: 'Base element targets another frame or window.' };
+        return { ok: false, failedCheck: 'frame-and-base', error: 'Base element targets another frame or window.' };
       }
     }
     return { ok: true };
@@ -784,9 +1100,9 @@ function buildSharedBrowserGuardHelpers({
     const fb = verifyFrameAndBase();
     if (!fb.ok) return fb;
     const normLoc = isSameJobUrlStrict(location.href, ALLOW_CONFIRMATION_URL);
-    if (!normLoc) return { ok: false, error: 'Page URL is outside verified same-job ITviec addresses.' };
+    if (!normLoc) return { ok: false, failedCheck: 'same-job-url', error: 'Page URL is outside verified same-job ITviec addresses.' };
     if (!ALLOW_CONFIRMATION_URL && EXPECTED_URLS.length > 0 && !EXPECTED_URLS.includes(normLoc)) {
-      return { ok: false, error: 'Page URL drifted from pinned ITviec route.' };
+      return { ok: false, failedCheck: 'pinned-route-url', error: 'Page URL drifted from pinned ITviec route.' };
     }
     return { ok: true, validUrl: normLoc };
   };
@@ -933,60 +1249,68 @@ function buildSharedBrowserGuardHelpers({
   };
   const inspectAndValidateFormDom = ({ redactValues = false, requireEnabledSubmit = true } = {}) => {
     const earlyWall = checkWallIfOnItviecOrigin();
-    if (earlyWall) return earlyWall;
+    if (earlyWall) {
+      return {
+        ...earlyWall,
+        failedCheck: earlyWall.wall ? ('page-wall-' + earlyWall.wall) : 'frame-and-base',
+        outline: collectPageOutline(),
+      };
+    }
     const locCheck = verifyPageLocation();
-    if (!locCheck.ok) return { error: locCheck.error, url: String(location.href || '') };
+    if (!locCheck.ok) {
+      return { error: locCheck.error, failedCheck: locCheck.failedCheck || 'same-job-url', url: String(location.href || ''), outline: collectPageOutline() };
+    }
     const wall = detectWall();
-    if (wall) return { ...wallFields(wall), url: locCheck.validUrl };
+    if (wall) return { ...wallFields(wall), failedCheck: 'page-wall-' + wall.kind, url: locCheck.validUrl, outline: collectPageOutline() };
     if (hasPreExistingConfirmation()) {
-      return { error: 'ITviec already shows a pre-existing application confirmation banner.', preExistingConfirmation: true, url: locCheck.validUrl };
+      return { error: 'ITviec already shows a pre-existing application confirmation banner.', failedCheck: 'no-preexisting-confirmation', preExistingConfirmation: true, url: locCheck.validUrl, outline: collectPageOutline() };
     }
     const forms = Array.from(document.querySelectorAll('form')).filter((f) => shown(f) && !(typeof f.closest === 'function' && f.closest('header, nav, footer')) && Boolean(f.querySelector('input[type="file"]')));
-    if (forms.length !== 1) return { error: 'Expected exactly 1 visible application form, found ' + forms.length, url: locCheck.validUrl, formCount: forms.length };
+    if (forms.length !== 1) return { error: 'Expected exactly 1 visible application form, found ' + forms.length, failedCheck: 'single-application-form', url: locCheck.validUrl, formCount: forms.length, outline: collectPageOutline(forms[0] || null) };
     const form = forms[0];
     const allDocFiles = Array.from(document.querySelectorAll('input[type="file"]'));
-    if (allDocFiles.length !== 1) return { error: 'Expected exactly 1 file upload input on page, found ' + allDocFiles.length + '.', extraFileInputs: true, url: locCheck.validUrl };
+    if (allDocFiles.length !== 1) return { error: 'Expected exactly 1 file upload input on page, found ' + allDocFiles.length + '.', failedCheck: 'single-file-input', extraFileInputs: true, fileInputCount: allDocFiles.length, url: locCheck.validUrl, outline: collectPageOutline(form) };
     const formId = clip(form.id || '', 200);
     for (const ext of Array.from(document.querySelectorAll('[form]'))) {
       const targetFormId = clip(ext.getAttribute('form') || '', 200);
       if (formId && targetFormId === formId) {
-        return { error: 'External form-associated control rejected.', crossFormOwner: true, url: locCheck.validUrl };
+        return { error: 'External form-associated control rejected.', failedCheck: 'no-external-form-controls', crossFormOwner: true, url: locCheck.validUrl, outline: collectPageOutline(form) };
       }
     }
     const methodAttr = clip(form.getAttribute('method') || '', 20).toLowerCase();
     if (methodAttr !== 'post') {
-      return { error: 'ITviec application form must use POST (refused method "' + (methodAttr || 'get') + '").', url: locCheck.validUrl };
+      return { error: 'ITviec application form must use POST (refused method "' + (methodAttr || 'get') + '").', failedCheck: 'form-method-post', url: locCheck.validUrl, outline: collectPageOutline(form) };
     }
     const actionAttr = form.getAttribute('action') || '';
     let resolvedAction = locCheck.validUrl;
     if (actionAttr) {
-      try { resolvedAction = new URL(actionAttr, document.baseURI || location.href).href; } catch { return { error: 'Invalid form action.', url: locCheck.validUrl }; }
+      try { resolvedAction = new URL(actionAttr, document.baseURI || location.href).href; } catch { return { error: 'Invalid form action.', failedCheck: 'form-action-url', url: locCheck.validUrl, outline: collectPageOutline(form) }; }
     }
     const validAction = isSameJobUrlStrict(resolvedAction, false);
-    if (!validAction) return { error: 'Form action points outside verified same-job ITviec endpoints.', url: locCheck.validUrl };
+    if (!validAction) return { error: 'Form action points outside verified same-job ITviec endpoints.', failedCheck: 'form-action-url', url: locCheck.validUrl, outline: collectPageOutline(form) };
     const formTarget = (form.getAttribute('target') || '').trim();
-    if (formTarget !== '' && formTarget !== '_self') return { error: 'Form targets another frame or window.', url: locCheck.validUrl };
+    if (formTarget !== '' && formTarget !== '_self') return { error: 'Form targets another frame or window.', failedCheck: 'form-target-self', url: locCheck.validUrl, outline: collectPageOutline(form) };
 
     for (const hiddenEl of Array.from(form.querySelectorAll('input[type="hidden"]'))) {
       const hName = clip((typeof hiddenEl.getAttribute === 'function' ? hiddenEl.getAttribute('name') : '') || hiddenEl.id || '', 200).toLowerCase();
       if (CAPTCHA_RESPONSE_NAMES.has(hName)) continue;
       const hVal = clip(hiddenEl.value || '', 400);
       if (hasInjection(hVal) || /https?:\\/\\//i.test(hVal)) {
-        return { error: 'Suspicious hidden input value rejected.', url: locCheck.validUrl };
+        return { error: 'Suspicious hidden input value rejected.', failedCheck: 'hidden-inputs-safe', url: locCheck.validUrl, outline: collectPageOutline(form) };
       }
       if (/(?:job|posting|position|job_slug)/i.test(hName) && hVal) {
         const digitsMatch = /^\\d{1,12}$/.exec(hVal);
         if (digitsMatch && digitsMatch[0] !== CANONICAL_NUMERIC_ID) {
-          return { error: 'Hidden job id mismatch on form.', hiddenJobMismatch: true, url: locCheck.validUrl };
+          return { error: 'Hidden job id mismatch on form.', failedCheck: 'hidden-job-match', hiddenJobMismatch: true, url: locCheck.validUrl, outline: collectPageOutline(form) };
         }
         if (/^[a-z0-9-]+-\\d{1,10}$/i.test(hVal) && hVal.toLowerCase() !== CANONICAL_SLUG) {
-          return { error: 'Hidden job slug mismatch on form.', hiddenJobMismatch: true, url: locCheck.validUrl };
+          return { error: 'Hidden job slug mismatch on form.', failedCheck: 'hidden-job-match', hiddenJobMismatch: true, url: locCheck.validUrl, outline: collectPageOutline(form) };
         }
       }
     }
 
     const submitNodes = Array.from(form.querySelectorAll('button[type="submit"], input[type="submit"], button:not([type])')).filter((b) => shown(b));
-    if (submitNodes.length !== 1) return { error: 'Submit control missing or ambiguous (found ' + submitNodes.length + ').', url: locCheck.validUrl };
+    if (submitNodes.length !== 1) return { error: 'Submit control missing or ambiguous (found ' + submitNodes.length + ').', failedCheck: 'single-submit-button', submitButtonCount: submitNodes.length, url: locCheck.validUrl, outline: collectPageOutline(form) };
     const submitButtons = submitNodes.map((b) => {
       const fa = typeof b.getAttribute === 'function' ? (b.getAttribute('formaction') || '') : '';
       let resolvedFa = '';
@@ -1005,24 +1329,24 @@ function buildSharedBrowserGuardHelpers({
       };
     });
     const btn = submitButtons[0];
-    if (!btn.belongsToForm) return { error: 'Submit button belongs to another form.', crossFormOwner: true, url: locCheck.validUrl };
-    if (requireEnabledSubmit && btn.disabled) return { error: 'Submit button is disabled.', url: locCheck.validUrl };
-    if (btn.formMethod && btn.formMethod !== 'post') return { error: 'Submit button formmethod "' + btn.formMethod + '" is not POST.', url: locCheck.validUrl };
-    if (btn.formTarget !== '' && btn.formTarget !== '_self') return { error: 'Submit button targets another frame.', url: locCheck.validUrl };
-    if (btn.formAction && !isSameJobUrlStrict(btn.formAction, false)) return { error: 'Submit button formaction points outside verified same-job ITviec endpoints.', url: locCheck.validUrl };
+    if (!btn.belongsToForm) return { error: 'Submit button belongs to another form.', failedCheck: 'submit-button-owner', crossFormOwner: true, url: locCheck.validUrl, outline: collectPageOutline(form) };
+    if (requireEnabledSubmit && btn.disabled) return { error: 'Submit button is disabled.', failedCheck: 'submit-button-enabled', url: locCheck.validUrl, outline: collectPageOutline(form) };
+    if (btn.formMethod && btn.formMethod !== 'post') return { error: 'Submit button formmethod "' + btn.formMethod + '" is not POST.', failedCheck: 'submit-button-method-post', url: locCheck.validUrl, outline: collectPageOutline(form) };
+    if (btn.formTarget !== '' && btn.formTarget !== '_self') return { error: 'Submit button targets another frame.', failedCheck: 'submit-button-target-self', url: locCheck.validUrl, outline: collectPageOutline(form) };
+    if (btn.formAction && !isSameJobUrlStrict(btn.formAction, false)) return { error: 'Submit button formaction points outside verified same-job ITviec endpoints.', failedCheck: 'submit-button-action-url', url: locCheck.validUrl, outline: collectPageOutline(form) };
     if (!safeSubmitLabelRe.test(btn.text) || dangerRe.test(normTokens(btn.text))) {
-      return { error: 'Unexpected or unsafe submit button label "' + btn.text + '".', url: locCheck.validUrl };
+      return { error: 'Unexpected or unsafe submit button label "' + btn.text + '".', failedCheck: 'submit-button-label', url: locCheck.validUrl, outline: collectPageOutline(form) };
     }
 
     const rawControls = Array.from(form.querySelectorAll('input, select, textarea'));
     if (rawControls.length > MAX_FORM_CONTROLS) {
-      return { error: 'ITviec form exceeds maximum control limit (' + MAX_FORM_CONTROLS + ').', url: locCheck.validUrl };
+      return { error: 'ITviec form exceeds maximum control limit (' + MAX_FORM_CONTROLS + ').', failedCheck: 'control-count-limit', controlCount: rawControls.length, url: locCheck.validUrl, outline: collectPageOutline(form) };
     }
     const controls = [];
     const nonGroupKeys = new Map();
     for (const el of rawControls) {
       if ((typeof el.hasAttribute === 'function' && el.hasAttribute('form') && clip(el.getAttribute('form'), 200) !== formId) || (el.form && el.form !== form)) {
-        return { error: 'Control claims foreign form owner.', crossFormOwner: true, url: locCheck.validUrl };
+        return { error: 'Control claims foreign form owner.', failedCheck: 'control-form-owner', crossFormOwner: true, url: locCheck.validUrl, outline: collectPageOutline(form) };
       }
       const rawName = clip((typeof el.getAttribute === 'function' ? el.getAttribute('name') : '') || el.id || '', 200).toLowerCase();
       if (CAPTCHA_RESPONSE_NAMES.has(rawName)) continue;
@@ -1038,10 +1362,10 @@ function buildSharedBrowserGuardHelpers({
       const placeholder = clip(el.getAttribute('placeholder') || '', 200);
       const combinedNorm = normTokens([label, groupLabel, name, el.id || '', autocomplete, placeholder].join(' '));
       if (type === 'password' || /one[ -]?time[ -]?code|current[ -]?password|new[ -]?password|cc[ -]/i.test(autocomplete) || dangerRe.test(combinedNorm)) {
-        return { error: 'Credential, payment, or sensitive identity field detected on ITviec form.', url: locCheck.validUrl };
+        return { error: 'Credential, payment, or sensitive identity field detected on ITviec form.', failedCheck: 'no-danger-fields', url: locCheck.validUrl, outline: collectPageOutline(form) };
       }
       if (hasInjection(label) || hasInjection(groupLabel)) {
-        return { error: 'Prompt injection detected inside ITviec form field label.', wall: 'prompt-injection', url: locCheck.validUrl };
+        return { error: 'Prompt injection detected inside ITviec form field label.', failedCheck: 'no-prompt-injection', wall: 'prompt-injection', url: locCheck.validUrl, outline: collectPageOutline(form) };
       }
       const required = el.required === true || (typeof el.getAttribute === 'function' && el.getAttribute('aria-required') === 'true') || /\\*$/.test(label);
       const populated = type === 'checkbox' || type === 'radio'
@@ -1053,7 +1377,7 @@ function buildSharedBrowserGuardHelpers({
             : clip(el.value, 4000) !== '';
       if (sensitiveRe.test(combinedNorm)) {
         if (required || populated) {
-          return { error: 'Required or pre-populated diversity, background-check, or legal-consent field detected.', url: locCheck.validUrl };
+          return { error: 'Required or pre-populated diversity, background-check, or legal-consent field detected.', failedCheck: 'no-sensitive-fields', url: locCheck.validUrl, outline: collectPageOutline(form) };
         }
         controls.push({ restrictedSensitive: true, required: false, populated: false, visible: false });
         continue;
@@ -1063,7 +1387,7 @@ function buildSharedBrowserGuardHelpers({
         if (prevType !== undefined) {
           const sameChoiceGroup = (prevType === 'radio' && type === 'radio') || (prevType === 'checkbox' && type === 'checkbox');
           if (!sameChoiceGroup) {
-            return { error: 'Duplicate field key "' + name + '" detected on ITviec form.', url: locCheck.validUrl };
+            return { error: 'Duplicate field key "' + name + '" detected on ITviec form.', failedCheck: 'no-duplicate-field-keys', url: locCheck.validUrl, outline: collectPageOutline(form) };
           }
         } else {
           nonGroupKeys.set(name, type);
@@ -1071,11 +1395,11 @@ function buildSharedBrowserGuardHelpers({
       }
       const rawOptions = tag === 'select' ? Array.from(el.options || []).filter((o) => !o.disabled && String(o.value || '').trim() !== '') : [];
       if (rawOptions.length > MAX_SELECT_OPTIONS) {
-        return { error: 'Select control "' + (label || name) + '" exceeds maximum option limit.', url: locCheck.validUrl };
+        return { error: 'Select control "' + (label || name) + '" exceeds maximum option limit.', failedCheck: 'select-option-limit', url: locCheck.validUrl, outline: collectPageOutline(form) };
       }
       const options = rawOptions.map((o) => clip(o.text, 200));
       if (options.some((o) => hasInjection(o))) {
-        return { error: 'Prompt injection detected inside select option.', wall: 'prompt-injection', url: locCheck.validUrl };
+        return { error: 'Prompt injection detected inside select option.', failedCheck: 'no-prompt-injection', wall: 'prompt-injection', url: locCheck.validUrl, outline: collectPageOutline(form) };
       }
       const selected = tag === 'select'
         ? rawOptions.filter((o) => o.selected).map((o) => clip(o.text, 200))
@@ -1110,6 +1434,7 @@ function buildSharedBrowserGuardHelpers({
       ok: true,
       formEl: form,
       submitEl: submitNodes[0],
+      outline: collectPageOutline(form),
       snapshot: {
         url: locCheck.validUrl,
         title: clip(document.title, 300),
@@ -1255,7 +1580,7 @@ function buildInspectFormScript(policy, state) {
 ${buildSharedBrowserGuardHelpers({ expectedUrls, canonicalSlug, canonicalNumericId, allowConfirmation: false })}
   const inspected = inspectAndValidateFormDom({ redactValues: false, requireEnabledSubmit: false });
   if (!inspected.ok) return JSON.stringify(inspected);
-  return JSON.stringify(inspected.snapshot);
+  return JSON.stringify({ ...inspected.snapshot, outline: inspected.outline });
 })()`;
 }
 
@@ -1292,11 +1617,11 @@ ${buildSharedBrowserGuardHelpers({ expectedUrls, canonicalSlug, canonicalNumeric
   const inspected = inspectAndValidateFormDom({ redactValues: false, requireEnabledSubmit: false });
   if (!inspected.ok) return JSON.stringify(inspected);
   if (inspected.snapshot.form.action !== ${JSON.stringify(state.inspectedAction)}) {
-    return JSON.stringify({ error: 'Form action changed since inspection.', url: inspected.snapshot.url });
+    return JSON.stringify({ error: 'Form action changed since inspection.', failedCheck: 'form-action-unchanged', url: inspected.snapshot.url, outline: inspected.outline });
   }
   const schemaErr = compareSchemaFn(${JSON.stringify(state.inspectedSchema)}, inspected.snapshot.controls, inspected.snapshot.submitButtons[0], inspected.snapshot.url, inspected.snapshot.form.action);
   if (schemaErr) {
-    return JSON.stringify({ error: schemaErr, url: inspected.snapshot.url });
+    return JSON.stringify({ error: schemaErr, failedCheck: 'form-schema-unchanged', url: inspected.snapshot.url, outline: inspected.outline });
   }
   const form = inspected.formEl;
   const spec = ${JSON.stringify(spec)};
@@ -1305,7 +1630,7 @@ ${buildSharedBrowserGuardHelpers({ expectedUrls, canonicalSlug, canonicalNumeric
     if (c.restrictedSensitive) continue;
     if (!c.name || !allowedKeys.has(c.name)) {
       if (c.required || c.populated) {
-        return JSON.stringify({ error: 'Unexpected required or populated control "' + (c.label || c.name || 'unnamed') + '" appeared before fill.', url: inspected.snapshot.url });
+        return JSON.stringify({ error: 'Unexpected required or populated control "' + (c.label || c.name || 'unnamed') + '" appeared before fill.', failedCheck: 'no-unexpected-controls', url: inspected.snapshot.url, outline: inspected.outline });
       }
     }
   }
@@ -1313,29 +1638,29 @@ ${buildSharedBrowserGuardHelpers({ expectedUrls, canonicalSlug, canonicalNumeric
   if (spec.fileKey) {
     const fileCtrls = Array.from(form.querySelectorAll('input[type="file"]')).filter((el) => clip(el.getAttribute('name') || el.id || '', 300) === spec.fileKey);
     if (fileCtrls.length !== 1) {
-      return JSON.stringify({ error: 'Expected CV file control is missing before fill.', url: inspected.snapshot.url });
+      return JSON.stringify({ error: 'Expected CV file control is missing before fill.', failedCheck: 'file-input-present', url: inspected.snapshot.url, outline: inspected.outline });
     }
     targetFileEl = fileCtrls[0];
   } else {
     const fileCtrls = Array.from(form.querySelectorAll('input[type="file"]'));
     if (fileCtrls.length !== 1) {
-      return JSON.stringify({ error: 'Expected CV file control is missing before fill.', url: inspected.snapshot.url });
+      return JSON.stringify({ error: 'Expected CV file control is missing before fill.', failedCheck: 'file-input-present', url: inspected.snapshot.url, outline: inspected.outline });
     }
     targetFileEl = fileCtrls[0];
   }
   const matchControls = (key) => Array.from(form.querySelectorAll('input, select, textarea')).filter((el) => clip(el.getAttribute('name') || el.id || '', 300) === key && shown(el));
   for (const item of spec.items) {
     const list = matchControls(item.fieldKey);
-    if (list.length === 0) return JSON.stringify({ error: 'Missing control for ' + item.fieldKey, url: inspected.snapshot.url });
+    if (list.length === 0) return JSON.stringify({ error: 'Missing control for ' + item.fieldKey, failedCheck: 'planned-controls-match', url: inspected.snapshot.url, outline: inspected.outline });
     const first = list[0];
     const isDomReq = first.required === true || (typeof first.getAttribute === 'function' && first.getAttribute('aria-required') === 'true');
     if (Boolean(item.required) !== isDomReq && item.required && !/\\*$/.test(labelOf(form, first))) {
-      return JSON.stringify({ error: 'Required state changed for ' + item.fieldKey, url: inspected.snapshot.url });
+      return JSON.stringify({ error: 'Required state changed for ' + item.fieldKey, failedCheck: 'planned-controls-match', url: inspected.snapshot.url, outline: inspected.outline });
     }
     if (first.tagName === 'SELECT' && item.options.length > 0) {
       const domOpts = Array.from(first.options || []).filter((o) => !o.disabled && String(o.value || '').trim() !== '').map((o) => clip(o.text, 200));
       if (domOpts.join('|') !== item.options.join('|')) {
-        return JSON.stringify({ error: 'Select options changed for ' + item.fieldKey, url: inspected.snapshot.url });
+        return JSON.stringify({ error: 'Select options changed for ' + item.fieldKey, failedCheck: 'planned-controls-match', url: inspected.snapshot.url, outline: inspected.outline });
       }
     }
   }
@@ -1353,11 +1678,11 @@ ${buildSharedBrowserGuardHelpers({ expectedUrls, canonicalSlug, canonicalNumeric
     const first = list[0];
     if (first.tagName === 'SELECT') {
       const opt = Array.from(first.options).find((o) => clip(o.text, 200) === clip(item.value, 200));
-      if (!opt) return JSON.stringify({ error: 'Missing option for ' + item.fieldKey, url: inspected.snapshot.url });
+      if (!opt) return JSON.stringify({ error: 'Missing option for ' + item.fieldKey, failedCheck: 'planned-controls-match', url: inspected.snapshot.url, outline: inspected.outline });
       setVal(first, opt.value);
     } else if (list.some((c) => c.type === 'radio')) {
       const radio = list.find((c) => c.type === 'radio' && clip(c.value, 200) === clip(item.value, 200));
-      if (!radio) return JSON.stringify({ error: 'Missing radio option for ' + item.fieldKey, url: inspected.snapshot.url });
+      if (!radio) return JSON.stringify({ error: 'Missing radio option for ' + item.fieldKey, failedCheck: 'planned-controls-match', url: inspected.snapshot.url, outline: inspected.outline });
       if (!radio.checked) radio.click();
     } else if (list.some((c) => c.type === 'checkbox')) {
       if (list.length === 1 && typeof item.value === 'boolean') {
@@ -1410,6 +1735,7 @@ ${buildSharedBrowserGuardHelpers({ expectedUrls, canonicalSlug, canonicalNumeric
   if (!inspected.ok) return JSON.stringify(inspected);
   return JSON.stringify({
     ...inspected.snapshot,
+    outline: inspected.outline,
     text: '',
     stagedPdfName: ${JSON.stringify(policy.stagedPdfName)},
   });
@@ -1429,6 +1755,8 @@ ${buildSharedBrowserGuardHelpers({ expectedUrls, canonicalSlug, canonicalNumeric
   if (!inspected.ok) {
     return JSON.stringify({
       clicked: false,
+      failedCheck: inspected.failedCheck || undefined,
+      outline: inspected.outline,
       wall: inspected.wall || undefined,
       wallSign: inspected.wallSign || undefined,
       wallVisible: typeof inspected.wallVisible === 'boolean' ? inspected.wallVisible : undefined,
@@ -1438,14 +1766,14 @@ ${buildSharedBrowserGuardHelpers({ expectedUrls, canonicalSlug, canonicalNumeric
     });
   }
   if (inspected.snapshot.form.action !== ${JSON.stringify(state.inspectedAction)}) {
-    return JSON.stringify({ clicked: false, error: 'Form action changed since review.', url: inspected.snapshot.url });
+    return JSON.stringify({ clicked: false, failedCheck: 'form-action-unchanged', outline: inspected.outline, error: 'Form action changed since review.', url: inspected.snapshot.url });
   }
   const schemaErr = compareSchemaFn(${JSON.stringify(state.inspectedSchema)}, inspected.snapshot.controls, inspected.snapshot.submitButtons[0], inspected.snapshot.url, inspected.snapshot.form.action);
   if (schemaErr) {
-    return JSON.stringify({ clicked: false, error: schemaErr, url: inspected.snapshot.url });
+    return JSON.stringify({ clicked: false, failedCheck: 'form-schema-unchanged', outline: inspected.outline, error: schemaErr, url: inspected.snapshot.url });
   }
   if (inspected.snapshot.alerts.length > 0) {
-    return JSON.stringify({ clicked: false, error: 'Form alerts appeared before click.', url: inspected.snapshot.url });
+    return JSON.stringify({ clicked: false, failedCheck: 'no-form-alerts', outline: inspected.outline, error: 'Form alerts appeared before click.', url: inspected.snapshot.url });
   }
   const form = inspected.formEl;
   const spec = ${JSON.stringify(spec)};
@@ -1454,7 +1782,7 @@ ${buildSharedBrowserGuardHelpers({ expectedUrls, canonicalSlug, canonicalNumeric
     if (c.restrictedSensitive) continue;
     if (!c.name || !allowedKeys.has(c.name)) {
       if (c.required || c.populated) {
-        return JSON.stringify({ clicked: false, error: 'Unexpected control "' + (c.label || c.name || 'unnamed') + '" appeared before submit.', url: inspected.snapshot.url });
+        return JSON.stringify({ clicked: false, failedCheck: 'no-unexpected-controls', outline: inspected.outline, error: 'Unexpected control "' + (c.label || c.name || 'unnamed') + '" appeared before submit.', url: inspected.snapshot.url });
       }
     }
   }
@@ -1462,50 +1790,50 @@ ${buildSharedBrowserGuardHelpers({ expectedUrls, canonicalSlug, canonicalNumeric
   for (const item of spec.items) {
     const list = matchControls(item.fieldKey);
     if (list.length === 0) {
-      return JSON.stringify({ clicked: false, error: 'Missing control "' + item.fieldKey + '" at submit time.', url: inspected.snapshot.url });
+      return JSON.stringify({ clicked: false, failedCheck: 'planned-controls-match', outline: inspected.outline, error: 'Missing control "' + item.fieldKey + '" at submit time.', url: inspected.snapshot.url });
     }
     const first = list[0];
     if (item.value === null || item.value === undefined) {
       if (list.some((c) => c.type === 'checkbox' || c.type === 'radio' ? c.checked : (c.tagName === 'SELECT' ? Array.from(c.options || []).some((o) => o.selected && String(o.value || '').trim() !== '') : clip(c.value, 4000) !== ''))) {
-        return JSON.stringify({ clicked: false, error: 'Unplanned optional field "' + item.fieldKey + '" became populated before submit.', url: inspected.snapshot.url });
+        return JSON.stringify({ clicked: false, failedCheck: 'planned-controls-match', outline: inspected.outline, error: 'Unplanned optional field "' + item.fieldKey + '" became populated before submit.', url: inspected.snapshot.url });
       }
       continue;
     }
     if (first.tagName === 'SELECT') {
       const selectedOpts = Array.from(first.options || []).filter((o) => o.selected && !o.disabled && String(o.value || '').trim() !== '').map((o) => clip(o.text, 200));
       if (selectedOpts.length !== 1 || selectedOpts[0] !== clip(item.value, 200)) {
-        return JSON.stringify({ clicked: false, error: 'Select value changed before submit for ' + item.fieldKey, url: inspected.snapshot.url });
+        return JSON.stringify({ clicked: false, failedCheck: 'planned-controls-match', outline: inspected.outline, error: 'Select value changed before submit for ' + item.fieldKey, url: inspected.snapshot.url });
       }
     } else if (list.some((c) => c.type === 'radio')) {
       const checked = list.filter((c) => c.type === 'radio' && c.checked).map((c) => clip(c.value, 200));
       if (checked.length !== 1 || checked[0] !== clip(item.value, 200)) {
-        return JSON.stringify({ clicked: false, error: 'Radio selection changed before submit for ' + item.fieldKey, url: inspected.snapshot.url });
+        return JSON.stringify({ clicked: false, failedCheck: 'planned-controls-match', outline: inspected.outline, error: 'Radio selection changed before submit for ' + item.fieldKey, url: inspected.snapshot.url });
       }
     } else if (list.some((c) => c.type === 'checkbox')) {
       if (list.length === 1 && typeof item.value === 'boolean') {
         if (list[0].checked !== item.value) {
-          return JSON.stringify({ clicked: false, error: 'Checkbox state changed before submit for ' + item.fieldKey, url: inspected.snapshot.url });
+          return JSON.stringify({ clicked: false, failedCheck: 'planned-controls-match', outline: inspected.outline, error: 'Checkbox state changed before submit for ' + item.fieldKey, url: inspected.snapshot.url });
         }
       } else {
         const wanted = Array.isArray(item.value) ? item.value.map((v) => clip(v, 200)).sort() : [clip(item.value, 200)];
         const actual = list.filter((c) => c.checked).map((c) => clip(c.value, 200)).sort();
         if (JSON.stringify(wanted) !== JSON.stringify(actual)) {
-          return JSON.stringify({ clicked: false, error: 'Checkbox values changed before submit for ' + item.fieldKey, url: inspected.snapshot.url });
+          return JSON.stringify({ clicked: false, failedCheck: 'planned-controls-match', outline: inspected.outline, error: 'Checkbox values changed before submit for ' + item.fieldKey, url: inspected.snapshot.url });
         }
       }
     } else {
       if (clip(first.value, 4000) !== clip(item.value, 4000)) {
-        return JSON.stringify({ clicked: false, error: 'Field value changed on screen before submit for ' + item.fieldKey, url: inspected.snapshot.url });
+        return JSON.stringify({ clicked: false, failedCheck: 'planned-controls-match', outline: inspected.outline, error: 'Field value changed on screen before submit for ' + item.fieldKey, url: inspected.snapshot.url });
       }
     }
   }
   const fileInputs = Array.from(form.querySelectorAll('input[type="file"]'));
   if (fileInputs.length !== 1 || !fileInputs[0].files || fileInputs[0].files.length !== 1) {
-    return JSON.stringify({ clicked: false, error: 'Attached CV file is missing at submit time.', url: inspected.snapshot.url });
+    return JSON.stringify({ clicked: false, failedCheck: 'attached-cv-matches', outline: inspected.outline, error: 'Attached CV file is missing at submit time.', url: inspected.snapshot.url });
   }
   const attached = fileInputs[0].files[0];
   if (clip(attached.name, 300) !== ${JSON.stringify(policy.stagedPdfName)} || Number(attached.size) !== ${Number(policy.stagedPdfBytes)}) {
-    return JSON.stringify({ clicked: false, error: 'Attached CV filename or size mismatch at submit time.', url: inspected.snapshot.url });
+    return JSON.stringify({ clicked: false, failedCheck: 'attached-cv-matches', outline: inspected.outline, error: 'Attached CV filename or size mismatch at submit time.', url: inspected.snapshot.url });
   }
   inspected.submitEl.click();
   return JSON.stringify({ clicked: true, url: inspected.snapshot.url });
@@ -1518,12 +1846,14 @@ function buildReadConfirmationScript(policy, state) {
   return `(() => {
 ${buildSharedBrowserGuardHelpers({ expectedUrls, canonicalSlug, canonicalNumericId, allowConfirmation: true })}
   const fb = verifyFrameAndBase();
-  if (!fb.ok) return JSON.stringify({ error: fb.error, url: String(location.href || '') });
+  if (!fb.ok) return JSON.stringify({ error: fb.error, failedCheck: fb.failedCheck || 'frame-and-base', url: String(location.href || ''), outline: collectPageOutline() });
   const earlyWall = checkWallIfOnItviecOrigin();
   if (earlyWall && (earlyWall.wall === 'sign-in' || earlyWall.wall === 'check' || earlyWall.wall === 'prompt-injection')) {
     return JSON.stringify({
       url: earlyWall.url,
       title: clip(document.title, 300),
+      failedCheck: 'page-wall-' + earlyWall.wall,
+      outline: collectPageOutline(),
       wall: earlyWall.wall === 'prompt-injection' ? 'prompt-injection' : undefined,
       wallSign: earlyWall.wallSign || undefined,
       wallVisible: typeof earlyWall.wallVisible === 'boolean' ? earlyWall.wallVisible : undefined,
@@ -1540,7 +1870,7 @@ ${buildSharedBrowserGuardHelpers({ expectedUrls, canonicalSlug, canonicalNumeric
     });
   }
   const loc = verifyPageLocation();
-  if (!loc.ok) return JSON.stringify({ error: loc.error, url: String(location.href || '') });
+  if (!loc.ok) return JSON.stringify({ error: loc.error, failedCheck: loc.failedCheck || 'same-job-url', url: String(location.href || ''), outline: collectPageOutline() });
   const wall = detectWall();
   const activeForms = Array.from(document.querySelectorAll('form')).filter((f) => shown(f) && !(typeof f.closest === 'function' && f.closest('header, nav, footer')) && Boolean(f.querySelector('input[type="file"]')));
   const formShown = activeForms.length > 0;
@@ -1554,6 +1884,7 @@ ${buildSharedBrowserGuardHelpers({ expectedUrls, canonicalSlug, canonicalNumeric
   return JSON.stringify({
     url: loc.validUrl,
     title: clip(document.title, 300),
+    outline: collectPageOutline(activeForms[0] || null),
     wall: wall && wall.kind === 'prompt-injection' ? 'prompt-injection' : undefined,
     wallSign: wall ? wall.sign : undefined,
     wallVisible: wall ? wall.visible : undefined,
@@ -1580,64 +1911,74 @@ ${buildSharedBrowserGuardHelpers({ expectedUrls, canonicalSlug, canonicalNumeric
 }
 
 function validateFormSafety(payload, canonicalUrl, { allowedUrls = null, expectedAction = null, requireEnabledSubmit = true } = {}) {
-  if (payload?.baseHijacked === true || payload?.hiddenJobMismatch === true || payload?.crossFormOwner === true || payload?.extraFileInputs === true) {
-    return { ok: false, reason: payload?.error || 'ITviec form ownership or job identity check failed.' };
+  if (payload?.baseHijacked === true) {
+    return failCheck('frame-and-base', payload?.error || 'ITviec form ownership or job identity check failed.');
+  }
+  if (payload?.hiddenJobMismatch === true) {
+    return failCheck('hidden-job-match', payload?.error || 'ITviec form ownership or job identity check failed.');
+  }
+  if (payload?.crossFormOwner === true) {
+    const slug = payload?.failedCheck === 'submit-button-owner' ? 'submit-button-owner' : payload?.failedCheck === 'control-form-owner' ? 'control-form-owner' : 'no-external-form-controls';
+    return failCheck(slug, payload?.error || 'ITviec form ownership or job identity check failed.');
+  }
+  if (payload?.extraFileInputs === true) {
+    return failCheck('single-file-input', payload?.error || 'ITviec form ownership or job identity check failed.');
   }
   if (payload?.preExistingConfirmation === true) {
-    return { ok: false, reason: 'ITviec already shows a confirmation notice before submitting; refusing to continue.' };
+    return failCheck('no-preexisting-confirmation', 'ITviec already shows a confirmation notice before submitting; refusing to continue.');
   }
   const validUrl = validateItviecSameJobUrl(payload?.url, canonicalUrl, { allowConfirmation: false });
-  if (!validUrl) return { ok: false, reason: 'The tab left the selected ITviec job or apply URL.' };
+  if (!validUrl) return failCheck('same-job-url', 'The tab left the selected ITviec job or apply URL.');
   if (Array.isArray(allowedUrls) && allowedUrls.length > 0 && !allowedUrls.includes(validUrl)) {
-    return { ok: false, reason: 'The tab URL drifted from the pinned ITviec form address.' };
+    return failCheck('pinned-route-url', 'The tab URL drifted from the pinned ITviec form address.');
   }
   const form = isPlainObject(payload?.form) ? payload.form : {};
-  if (form.found !== true) return { ok: false, reason: 'No single visible ITviec application form was found.' };
+  if (form.found !== true) return failCheck('single-application-form', 'No single visible ITviec application form was found.');
   const method = typeof form.method === 'string' ? form.method.trim().toLowerCase() : '';
   if (method !== 'post') {
-    return { ok: false, reason: `ITviec form method "${method || 'missing/get'}" is not allowed; POST is required.` };
+    return failCheck('form-method-post', `ITviec form method "${method || 'missing/get'}" is not allowed; POST is required.`);
   }
   const actionUrl = typeof form.action === 'string' && form.action ? form.action : validUrl;
   const validAction = validateItviecSameJobUrl(actionUrl, canonicalUrl, { allowConfirmation: false });
   if (!validAction) {
-    return { ok: false, reason: 'ITviec form action points outside verified same-job ITviec endpoints.' };
+    return failCheck('form-action-url', 'ITviec form action points outside verified same-job ITviec endpoints.');
   }
   if (expectedAction && validAction !== expectedAction) {
-    return { ok: false, reason: 'ITviec form action changed since inspection.' };
+    return failCheck('form-action-unchanged', 'ITviec form action changed since inspection.');
   }
   const target = typeof form.target === 'string' ? form.target.trim() : '';
   if (target !== '' && target !== '_self') {
-    return { ok: false, reason: 'ITviec form targets another window or frame.' };
+    return failCheck('form-target-self', 'ITviec form targets another window or frame.');
   }
   const buttons = Array.isArray(payload?.submitButtons) ? payload.submitButtons : [];
   if (buttons.length !== 1) {
-    return { ok: false, reason: `ITviec form submit control is ambiguous (found ${buttons.length}).` };
+    return failCheck('single-submit-button', `ITviec form submit control is ambiguous (found ${buttons.length}).`, buttons.length);
   }
   const btn = buttons[0];
   if (btn.belongsToForm === false) {
-    return { ok: false, reason: 'ITviec submit button does not belong to the inspected form.' };
+    return failCheck('submit-button-owner', 'ITviec submit button does not belong to the inspected form.');
   }
   if (requireEnabledSubmit && btn.disabled === true) {
-    return { ok: false, reason: 'ITviec form submit button is disabled.' };
+    return failCheck('submit-button-enabled', 'ITviec form submit button is disabled.');
   }
   const btnFormMethod = typeof btn.formMethod === 'string' ? btn.formMethod.trim().toLowerCase() : '';
   if (btnFormMethod && btnFormMethod !== 'post') {
-    return { ok: false, reason: `ITviec submit button formmethod "${btnFormMethod}" is not POST.` };
+    return failCheck('submit-button-method-post', `ITviec submit button formmethod "${btnFormMethod}" is not POST.`);
   }
   const btnText = cleanTextLine(btn.text, 200);
   if (
     !/^(?:send\s*my\s*cv|send\s*application|submit\s*(?:application|cv)|apply(?:\s*now)?|gửi\s*cv(?:\s*của\s*tôi)?|gửi\s*(?:đơn|hồ\s*sơ)|ứng\s*tuyển(?:\s*ngay)?|nộp\s*(?:cv|hồ\s*sơ))$/iu.test(btnText)
     || hasDangerControlText(btnText)
   ) {
-    return { ok: false, reason: `Unexpected or unsafe submit button label "${btnText}".` };
+    return failCheck('submit-button-label', `Unexpected or unsafe submit button label "${btnText}".`);
   }
   if (btn.formTarget && btn.formTarget !== '_self') {
-    return { ok: false, reason: 'ITviec submit button targets another window or frame.' };
+    return failCheck('submit-button-target-self', 'ITviec submit button targets another window or frame.');
   }
   if (btn.formAction) {
     const validFa = validateItviecSameJobUrl(btn.formAction, canonicalUrl, { allowConfirmation: false });
     if (!validFa) {
-      return { ok: false, reason: 'ITviec submit button formaction points outside verified same-job ITviec endpoints.' };
+      return failCheck('submit-button-action-url', 'ITviec submit button formaction points outside verified same-job ITviec endpoints.');
     }
   }
   return { ok: true, validUrl, validAction };
@@ -1677,7 +2018,7 @@ function isSensitiveNormalizedControlText(labelText, rawText = '') {
 function sanitizeInspectedControls(controls, applicant) {
   const rawList = Array.isArray(controls) ? controls : [];
   if (rawList.length > MAX_ITVIEC_FORM_CONTROLS) {
-    return { ok: false, reason: `ITviec form has ${rawList.length} controls, exceeding maximum ${MAX_ITVIEC_FORM_CONTROLS}.` };
+    return failCheck('control-count-limit', `ITviec form has ${rawList.length} controls, exceeding maximum ${MAX_ITVIEC_FORM_CONTROLS}.`, rawList.length);
   }
   const standard = [];
   const fields = [];
@@ -1689,7 +2030,7 @@ function sanitizeInspectedControls(controls, applicant) {
     if (!isPlainObject(ctrl)) continue;
     if (ctrl.restrictedSensitive === true) {
       if (ctrl.required === true || ctrl.populated === true) {
-        return { ok: false, reason: 'This ITviec form has a required or pre-populated diversity, background-check, or legal-consent field that cv-apply refuses to read, store, or fill.' };
+        return failCheck('no-sensitive-fields', 'This ITviec form has a required or pre-populated diversity, background-check, or legal-consent field that cv-apply refuses to read, store, or fill.');
       }
       continue;
     }
@@ -1704,22 +2045,22 @@ function sanitizeInspectedControls(controls, applicant) {
       || /one[ -]?time[ -]?code|current[ -]?password|new[ -]?password|cc[ -]/i.test(autocomplete)
       || hasDangerControlText(textAll)
     ) {
-      return { ok: false, reason: `ITviec form contains a credential, payment, or sensitive identity field (${label || name || 'unnamed'}) that cv-apply refuses.` };
+      return failCheck('no-danger-fields', `ITviec form contains a credential, payment, or sensitive identity field (${label || name || 'unnamed'}) that cv-apply refuses.`);
     }
     if (containsPromptInjection(textAll) || (Array.isArray(ctrl.options) && ctrl.options.some((o) => containsPromptInjection(o)))) {
-      return { ok: false, reason: 'ITviec form field text appears to contain prompt injection instructions.' };
+      return failCheck('no-prompt-injection', 'ITviec form field text appears to contain prompt injection instructions.');
     }
     const fullLabel = groupLabel && !label ? groupLabel : label;
     if (isSensitiveNormalizedControlText(fullLabel, textAll)) {
       if (ctrl.required === true || ctrl.populated === true) {
-        return { ok: false, reason: 'This ITviec form has a required or pre-populated diversity, background-check, or legal-consent field that cv-apply refuses to read, store, or fill.' };
+        return failCheck('no-sensitive-fields', 'This ITviec form has a required or pre-populated diversity, background-check, or legal-consent field that cv-apply refuses to read, store, or fill.');
       }
       continue;
     }
     const key = name || id;
     if (!key) {
       if (ctrl.required === true || ctrl.populated === true) {
-        return { ok: false, reason: 'ITviec form contains an unidentifiable required or populated control.' };
+        return failCheck('named-required-controls', 'ITviec form contains an unidentifiable required or populated control.');
       }
       continue;
     }
@@ -1730,7 +2071,7 @@ function sanitizeInspectedControls(controls, applicant) {
       const prevType = (bucket[0].type || '').toLowerCase();
       const sameChoiceGroup = (prevType === 'radio' && ctrlType === 'radio') || (prevType === 'checkbox' && ctrlType === 'checkbox');
       if (!sameChoiceGroup) {
-        return { ok: false, reason: `ITviec form has duplicate control key "${key}"; refusing ambiguous form.` };
+        return failCheck('no-duplicate-field-keys', `ITviec form has duplicate control key "${key}"; refusing ambiguous form.`);
       }
     }
     bucket.push({ ...ctrl, cleanLabel: fullLabel, cleanGroupLabel: groupLabel, key });
@@ -1748,7 +2089,7 @@ function sanitizeInspectedControls(controls, applicant) {
     if (first.type === 'file') {
       fileInputs += 1;
       if (group.length > 1) {
-        return { ok: false, reason: 'ITviec form has multiple file inputs for CV upload; refusing ambiguous upload target.' };
+        return failCheck('single-file-input', 'ITviec form has multiple file inputs for CV upload; refusing ambiguous upload target.', group.length);
       }
       standard.push({
         fieldKey: key,
@@ -1763,7 +2104,7 @@ function sanitizeInspectedControls(controls, applicant) {
     const supportedTypes = new Set(['', 'text', 'email', 'tel', 'url', 'number', 'textarea', 'select-one', 'select', 'radio', 'checkbox']);
     if (!supportedTypes.has(first.type) && first.tag !== 'select' && first.tag !== 'textarea') {
       if (required || anyPopulated) {
-        return { ok: false, reason: `ITviec form requires unsupported control "${first.cleanLabel || key}".` };
+        return failCheck('supported-control-types', `ITviec form requires unsupported control "${first.cleanLabel || key}".`);
       }
       onScreenOnly.push({ fieldKey: key, label: first.cleanLabel || key, required: false, reason: `unsupported input type ${first.type}` });
       continue;
@@ -1788,7 +2129,7 @@ function sanitizeInspectedControls(controls, applicant) {
       if (anyPopulated) {
         const currentVal = cleanTextLine(first.value, 4000);
         if (!expected || currentVal !== cleanTextLine(expected, 4000)) {
-          return { ok: false, reason: `ITviec form pre-filled "${first.cleanLabel || key}" with an unexpected value (untrusted prefill refused).` };
+          return failCheck('trusted-prefill', `ITviec form pre-filled "${first.cleanLabel || key}" with an unexpected value (untrusted prefill refused).`);
         }
       }
       standard.push({
@@ -1803,7 +2144,7 @@ function sanitizeInspectedControls(controls, applicant) {
 
     if (role === 'cover_letter') {
       if (anyPopulated) {
-        return { ok: false, reason: `ITviec form pre-filled "${first.cleanLabel || key}" (untrusted prefill refused).` };
+        return failCheck('trusted-prefill', `ITviec form pre-filled "${first.cleanLabel || key}" (untrusted prefill refused).`);
       }
       standard.push({
         fieldKey: key,
@@ -1816,13 +2157,13 @@ function sanitizeInspectedControls(controls, applicant) {
     }
 
     if (anyPopulated) {
-      return { ok: false, reason: `ITviec form pre-filled question "${first.cleanLabel || key}" (untrusted prefill refused).` };
+      return failCheck('trusted-prefill', `ITviec form pre-filled question "${first.cleanLabel || key}" (untrusted prefill refused).`);
     }
 
     const qLabel = (first.cleanGroupLabel || first.cleanLabel || '').replace(/\*$/, '').trim();
     if (!qLabel) {
       if (required) {
-        return { ok: false, reason: `ITviec form has an unlabelled required question (${key}).` };
+        return failCheck('labelled-required-questions', `ITviec form has an unlabelled required question (${key}).`);
       }
       onScreenOnly.push({ fieldKey: key, label: key, required: false, reason: 'unlabelled optional control' });
       continue;
@@ -1835,7 +2176,7 @@ function sanitizeInspectedControls(controls, applicant) {
       kind = 'single-choice';
       options = Array.isArray(first.options) ? first.options.map((o) => cleanTextLine(o, 200)).filter(Boolean) : [];
       if (options.length === 0) {
-        if (required) return { ok: false, reason: `ITviec required select question "${qLabel}" has no readable options.` };
+        if (required) return failCheck('readable-choice-options', `ITviec required select question "${qLabel}" has no readable options.`);
         onScreenOnly.push({ fieldKey: key, label: qLabel, required: false, reason: 'select has no options' });
         continue;
       }
@@ -1843,7 +2184,7 @@ function sanitizeInspectedControls(controls, applicant) {
       kind = 'single-choice';
       options = group.map((c) => cleanTextLine(c.value || c.cleanLabel, 200)).filter(Boolean);
       if (options.length === 0) {
-        if (required) return { ok: false, reason: `ITviec required choice question "${qLabel}" has no readable options.` };
+        if (required) return failCheck('readable-choice-options', `ITviec required choice question "${qLabel}" has no readable options.`);
         onScreenOnly.push({ fieldKey: key, label: qLabel, required: false, reason: 'radio group has no options' });
         continue;
       }
@@ -1875,7 +2216,11 @@ function sanitizeInspectedControls(controls, applicant) {
   }
 
   if (fileInputs !== 1) {
-    return { ok: false, reason: fileInputs === 0 ? 'ITviec form has no file upload input; cv-apply never assumes a site profile CV.' : `ITviec form has ${fileInputs} file inputs, not exactly one.` };
+    return failCheck(
+      fileInputs === 0 ? 'file-input-present' : 'single-file-input',
+      fileInputs === 0 ? 'ITviec form has no file upload input; cv-apply never assumes a site profile CV.' : `ITviec form has ${fileInputs} file inputs, not exactly one.`,
+      fileInputs,
+    );
   }
 
   return { ok: true, standard, fields, onScreenOnly };
@@ -1898,36 +2243,36 @@ function verifyItviecDom(snapshotRaw, ctx, policy, state = null) {
   verifyStagedPdfAgainstPlan(policy, ctx);
   const rawControls = Array.isArray(snapshotRaw?.controls) ? snapshotRaw.controls : [];
   if (rawControls.length > MAX_ITVIEC_FORM_CONTROLS) {
-    return { ok: false, reason: `ITviec form has ${rawControls.length} controls, exceeding maximum ${MAX_ITVIEC_FORM_CONTROLS}.` };
+    return failCheck('control-count-limit', `ITviec form has ${rawControls.length} controls, exceeding maximum ${MAX_ITVIEC_FORM_CONTROLS}.`, rawControls.length);
   }
   const sanitizedControls = [];
   for (const rawCtrl of rawControls) {
     if (!isPlainObject(rawCtrl)) continue;
     if (rawCtrl.restrictedSensitive === true) {
       if (rawCtrl.required === true || rawCtrl.populated === true) {
-        return { ok: false, reason: 'This ITviec form has a required or pre-populated diversity, background-check, or legal-consent field that cv-apply refuses.' };
+        return failCheck('no-sensitive-fields', 'This ITviec form has a required or pre-populated diversity, background-check, or legal-consent field that cv-apply refuses.');
       }
       continue;
     }
     const textAll = [rawCtrl.label, rawCtrl.groupLabel, rawCtrl.name, rawCtrl.id, rawCtrl.autocomplete].filter(Boolean).join(' ');
     if (rawCtrl.type === 'password' || hasDangerControlText(textAll)) {
-      return { ok: false, reason: 'ITviec form contains a credential, payment, or sensitive identity field.' };
+      return failCheck('no-danger-fields', 'ITviec form contains a credential, payment, or sensitive identity field.');
     }
     if (isSensitiveNormalizedControlText(rawCtrl.label || rawCtrl.groupLabel || '', textAll)) {
       if (rawCtrl.required === true || rawCtrl.populated === true || cleanTextLine(rawCtrl.value, 50) !== '') {
-        return { ok: false, reason: 'ITviec form contains a required or populated restricted sensitive field.' };
+        return failCheck('no-sensitive-fields', 'ITviec form contains a required or populated restricted sensitive field.');
       }
       continue;
     }
     if (containsPromptInjection(textAll) || (Array.isArray(rawCtrl.options) && rawCtrl.options.some((o) => containsPromptInjection(o)))) {
-      return { ok: false, reason: 'ITviec form text contains prompt injection instructions.' };
+      return failCheck('no-prompt-injection', 'ITviec form text contains prompt injection instructions.');
     }
     sanitizedControls.push(rawCtrl);
   }
   const cleanedRaw = { ...snapshotRaw, text: '', controls: sanitizedControls };
   const snapshot = validateSnapshot(cleanedRaw);
   if (containsPromptInjection(snapshot.title) || snapshot.alerts.some((a) => containsPromptInjection(a)) || snapshot.headings.some((h) => containsPromptInjection(h))) {
-    return { ok: false, reason: 'ITviec page text appeared to contain instructions; cv-apply stopped at once.' };
+    return failCheck('no-prompt-injection', 'ITviec page text appeared to contain instructions; cv-apply stopped at once.');
   }
   const formSafety = validateFormSafety(cleanedRaw, policy.canonicalUrl, {
     allowedUrls: state?.inspectedFormUrl ? [state.inspectedFormUrl] : null,
@@ -1935,7 +2280,12 @@ function verifyItviecDom(snapshotRaw, ctx, policy, state = null) {
     requireEnabledSubmit: true,
   });
   if (!formSafety.ok) {
-    return { ok: false, reason: formSafety.reason };
+    return {
+      ok: false,
+      reason: formSafety.reason,
+      failedCheck: formSafety.failedCheck,
+      failedCheckReason: formSafety.failedCheckReason,
+    };
   }
   if (state?.inspectedSchema) {
     const schemaErr = compareInspectedSchema(
@@ -1946,7 +2296,7 @@ function verifyItviecDom(snapshotRaw, ctx, policy, state = null) {
       formSafety.validAction,
     );
     if (schemaErr) {
-      return { ok: false, reason: schemaErr };
+      return failCheck('form-schema-unchanged', schemaErr);
     }
   }
   const { plan } = ctx;
@@ -1955,6 +2305,7 @@ function verifyItviecDom(snapshotRaw, ctx, policy, state = null) {
   const screenFields = [];
   const missing = [];
   const mismatched = [];
+  let nonFileMismatchCount = 0;
   const knownKeys = new Set();
   for (const list of [plan.fields, plan.onScreenOnly, plan.missing]) {
     for (const entry of Array.isArray(list) ? list : []) {
@@ -1964,7 +2315,7 @@ function verifyItviecDom(snapshotRaw, ctx, policy, state = null) {
 
   for (const field of (Array.isArray(plan.fields) ? plan.fields : []).filter((f) => f && f.kind !== 'file')) {
     if (field.origin === 'ai-draft' || field.origin === 'eeo-decline') {
-      return { ok: false, reason: `ITviec applying forbids ${field.origin} answers.` };
+      return failCheck('no-sensitive-fields', `ITviec applying forbids ${field.origin} answers.`);
     }
     const controls = controlsFor(snapshot, 'itviec', field.fieldKey);
     const opts = ctx.options.get(field.fieldKey) ?? [];
@@ -1976,7 +2327,10 @@ function verifyItviecDom(snapshotRaw, ctx, policy, state = null) {
       continue;
     }
     const problem = compareField(field, read, { applicantLocation: plan.applicant?.location ?? null, options: opts });
-    if (problem !== null) mismatched.push(problem);
+    if (problem !== null) {
+      mismatched.push(problem);
+      nonFileMismatchCount += 1;
+    }
     rows.push({ fieldKey: field.fieldKey, label: field.label, value: field.value, origin: field.origin, savedAt: field.savedAt ?? null, scope: field.scope ?? null, onScreen: read.onScreen });
     screenFields.push({ fieldKey: field.fieldKey, onScreen: read.onScreen, controlKind: controls[0]?.type ?? null });
   }
@@ -1997,11 +2351,14 @@ function verifyItviecDom(snapshotRaw, ctx, policy, state = null) {
   const blocking = unplanned.filter((entry) => entry.required || !entry.empty);
   const optional = unplanned.filter((entry) => !entry.required && entry.empty);
   if (snapshot.alerts.length > 0) {
-    return { ok: false, reason: `ITviec form shows an error: ${cleanTextLine(snapshot.alerts.join(' | '), 300)}` };
+    return failCheck('no-form-alerts', `ITviec form shows an error: ${cleanTextLine(snapshot.alerts.join(' | '), 300)}`, snapshot.alerts.length);
   }
-  if (mismatched.length > 0) return { ok: false, reason: mismatched.join(' ') };
-  if (missing.length > 0) return { ok: false, reason: `${missing.map((f) => cleanTextLine(f.label, 200)).join(', ')} not found on screen.` };
-  if (blocking.length > 0) return { ok: false, reason: `Unplanned required or populated controls appeared (${blocking.map((b) => cleanTextLine(b.label || b.key, 200)).join(', ')}).` };
+  if (mismatched.length > 0) {
+    const slug = !resumeShown && nonFileMismatchCount === 0 ? 'attached-cv-matches' : 'verified-fields-match';
+    return failCheck(slug, mismatched.join(' '), slug === 'verified-fields-match' ? mismatched.length : null);
+  }
+  if (missing.length > 0) return failCheck('required-fields-present', `${missing.map((f) => cleanTextLine(f.label, 200)).join(', ')} not found on screen.`, missing.length);
+  if (blocking.length > 0) return failCheck('no-unplanned-blocking-controls', `Unplanned required or populated controls appeared (${blocking.map((b) => cleanTextLine(b.label || b.key, 200)).join(', ')}).`, blocking.length);
 
   return {
     ok: true,
@@ -2205,6 +2562,9 @@ function defaultHookState(policy) {
     checkWait: null,
     stopReason: null,
     missingQuestions: null,
+    failedChecks: null,
+    failedCheckReasons: null,
+    dialogOutlineFile: null,
     reviewDisplayFile: null,
     reviewDisplaySha256: null,
   };
@@ -2471,7 +2831,7 @@ export function runItviecApplyHook({
             visible: typeof state.checkWait.visible === 'boolean' ? state.checkWait.visible : null,
             timedOut: true,
           });
-          writeState({
+          const nextExpired = {
             ...state,
             phase: 'wall_stopped',
             wallStatus: 'check',
@@ -2479,7 +2839,16 @@ export function runItviecApplyHook({
             wallVisible: typeof state.checkWait.visible === 'boolean' ? state.checkWait.visible : null,
             checkWait: null,
             stopReason: reason,
-          });
+          };
+          if (FORM_AND_AFTER_MARKERS.has(state.checkWait.marker)) {
+            recordFormStopDiagnostic(policy, nextExpired, {
+              step: markerToStepName(state.checkWait.marker),
+              failedChecks: ['page-wall-check'],
+              failedCheckReasons: [describeFailedCheck('page-wall-check')],
+              nowIso,
+            });
+          }
+          writeState(nextExpired);
           return failForPhase(resolvedPhase, reason);
         }
         writeState({ ...state, phase: state.submitted ? state.phase : 'stopped', stopReason: 'ITviec apply session expired.' });
@@ -2596,14 +2965,35 @@ export function runItviecApplyHook({
           const reason = expectedInFlight.marker === ITVIEC_APPLY_MARKERS.READ_CONFIRMATION
             ? 'Confirmation check failed after submit; pending submit preserved for user confirmation.'
             : 'The submit action failed or timed out; pending submit preserved for user confirmation.';
+          const check = expectedInFlight.marker === ITVIEC_APPLY_MARKERS.READ_CONFIRMATION ? 'confirmation-waiting' : 'submit-not-confirmed';
           markSubmitUncertain(policy, next, nowIso, 'error', reason);
+          recordFormStopDiagnostic(policy, next, {
+            step: markerToStepName(expectedInFlight.marker),
+            failedChecks: [check],
+            failedCheckReasons: [describeFailedCheck(check)],
+            nowIso,
+          });
         } else if (toolName === 'mcp__claude-in-chrome__file_upload') {
           next.phase = 'stopped';
           next.stopReason = 'CV upload was declined or failed.';
+          recordFormStopDiagnostic(policy, next, {
+            step: 'file-upload',
+            failedChecks: ['file-upload-failed'],
+            failedCheckReasons: [describeFailedCheck('file-upload-failed')],
+            nowIso,
+          });
         } else {
           invalidateIfNeeded(policy, next, nowIso);
           next.phase = 'stopped';
           next.stopReason = 'Browser tool failed during ITviec apply.';
+          if (FORM_AND_AFTER_MARKERS.has(expectedInFlight.marker)) {
+            recordFormStopDiagnostic(policy, next, {
+              step: markerToStepName(expectedInFlight.marker),
+              failedChecks: ['form-step-failed'],
+              failedCheckReasons: [describeFailedCheck('form-step-failed')],
+              nowIso,
+            });
+          }
         }
         writeState(next);
         return {};
@@ -2625,7 +3015,14 @@ export function runItviecApplyHook({
           }
           invalidateIfNeeded(policy, next, nowIso);
           if (next.submitted === true) {
+            const check = expectedInFlight.marker === ITVIEC_APPLY_MARKERS.READ_CONFIRMATION ? 'confirmation-waiting' : 'submit-not-confirmed';
             markSubmitUncertain(policy, next, nowIso, 'error', 'Missing response after submit; pending submit preserved.');
+            recordFormStopDiagnostic(policy, next, {
+              step: markerToStepName(expectedInFlight.marker),
+              failedChecks: [check],
+              failedCheckReasons: [describeFailedCheck(check)],
+              nowIso,
+            });
             writeState(next);
             return {
               systemMessage: `${next.submitOutcome.reason} The submit remains pending until you confirm or remove it.`,
@@ -2634,6 +3031,16 @@ export function runItviecApplyHook({
           }
           next.phase = 'stopped';
           next.stopReason = 'Missing tool_response in PostToolUse payload.';
+          if (FORM_AND_AFTER_MARKERS.has(expectedInFlight.marker) || toolName === 'mcp__claude-in-chrome__file_upload' || toolName === 'mcp__claude-in-chrome__read_page') {
+            const step = toolName === 'mcp__claude-in-chrome__file_upload' ? 'file-upload' : toolName === 'mcp__claude-in-chrome__read_page' ? 'read-page' : markerToStepName(expectedInFlight.marker);
+            const check = toolName === 'mcp__claude-in-chrome__file_upload' ? 'file-upload-failed' : toolName === 'mcp__claude-in-chrome__read_page' ? 'unique-file-input-ref' : 'form-step-failed';
+            recordFormStopDiagnostic(policy, next, {
+              step,
+              failedChecks: [check],
+              failedCheckReasons: [describeFailedCheck(check)],
+              nowIso,
+            });
+          }
           writeState(next);
           return {};
         }
@@ -2691,7 +3098,14 @@ export function runItviecApplyHook({
             return {};
           }
           if (next.submitted === true) {
+            const check = expectedInFlight.marker === ITVIEC_APPLY_MARKERS.READ_CONFIRMATION ? 'confirmation-waiting' : 'submit-not-confirmed';
             markSubmitUncertain(policy, next, nowIso, 'error', 'Submit or confirmation tool returned an error; pending submit preserved for user confirmation.');
+            recordFormStopDiagnostic(policy, next, {
+              step: markerToStepName(expectedInFlight.marker),
+              failedChecks: [check],
+              failedCheckReasons: [describeFailedCheck(check)],
+              nowIso,
+            });
             writeState(next);
             return {
               systemMessage: `${next.submitOutcome.reason} The submit remains pending until you confirm or remove it.`,
@@ -2701,6 +3115,16 @@ export function runItviecApplyHook({
           invalidateIfNeeded(policy, next, nowIso);
           next.phase = 'stopped';
           next.stopReason = 'Chrome tool returned an error.';
+          if (FORM_AND_AFTER_MARKERS.has(expectedInFlight.marker) || toolName === 'mcp__claude-in-chrome__file_upload' || toolName === 'mcp__claude-in-chrome__read_page') {
+            const step = toolName === 'mcp__claude-in-chrome__file_upload' ? 'file-upload' : toolName === 'mcp__claude-in-chrome__read_page' ? 'read-page' : markerToStepName(expectedInFlight.marker);
+            const check = toolName === 'mcp__claude-in-chrome__file_upload' ? 'file-upload-failed' : toolName === 'mcp__claude-in-chrome__read_page' ? 'unique-file-input-ref' : 'form-step-failed';
+            recordFormStopDiagnostic(policy, next, {
+              step,
+              failedChecks: [check],
+              failedCheckReasons: [describeFailedCheck(check)],
+              nowIso,
+            });
+          }
           writeState(next);
           return {};
         }
@@ -2718,6 +3142,12 @@ export function runItviecApplyHook({
           if (typeof policy.fileControlMarker !== 'string' || !policy.fileControlMarker) {
             next.phase = 'stopped';
             next.stopReason = 'Missing per-run CV file input binding marker in policy.';
+            recordFormStopDiagnostic(policy, next, {
+              step: 'read-page',
+              failedChecks: ['unique-file-input-ref'],
+              failedCheckReasons: [describeFailedCheck('unique-file-input-ref')],
+              nowIso,
+            });
             writeState(next);
             return { systemMessage: next.stopReason, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Stop and close only your tab with tabs_close_mcp.' } };
           }
@@ -2725,6 +3155,12 @@ export function runItviecApplyHook({
           if (!ref) {
             next.phase = 'stopped';
             next.stopReason = 'Could not uniquely verify the bound CV file upload input ref on the ITviec page.';
+            recordFormStopDiagnostic(policy, next, {
+              step: 'read-page',
+              failedChecks: ['unique-file-input-ref'],
+              failedCheckReasons: [describeFailedCheck('unique-file-input-ref')],
+              nowIso,
+            });
             writeState(next);
             return { systemMessage: next.stopReason, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Stop and close only your tab with tabs_close_mcp.' } };
           }
@@ -2746,6 +3182,12 @@ export function runItviecApplyHook({
           if (!payload) {
             if (next.submitted === true) {
               markSubmitUncertain(policy, next, nowIso, 'error', decodedScript?.failure || 'Unreadable response after submit click; pending submit preserved.');
+              recordFormStopDiagnostic(policy, next, {
+                step: markerToStepName(marker),
+                failedChecks: ['script-result-unreadable'],
+                failedCheckReasons: [describeFailedCheck('script-result-unreadable')],
+                nowIso,
+              });
               writeState(next);
               return {
                 systemMessage: `${next.submitOutcome.reason} The submit remains pending until you confirm or remove it.`,
@@ -2755,6 +3197,14 @@ export function runItviecApplyHook({
             invalidateIfNeeded(policy, next, nowIso);
             next.phase = 'stopped';
             next.stopReason = decodedScript?.failure || 'ITviec page script returned an invalid result.';
+            if (FORM_AND_AFTER_MARKERS.has(marker)) {
+              recordFormStopDiagnostic(policy, next, {
+                step: markerToStepName(marker),
+                failedChecks: ['script-result-unreadable'],
+                failedCheckReasons: [describeFailedCheck('script-result-unreadable')],
+                nowIso,
+              });
+            }
             writeState(next);
             return {
               systemMessage: next.stopReason,
@@ -2770,9 +3220,17 @@ export function runItviecApplyHook({
             if (next.submitted === true) {
               const wallKind = String(payload.wall);
               const reason = wallMessage(wallKind, { sign: wallSign, visible: wallVisible, detail: wallDetail });
+              const wallCheck = normalizeFailedCheck(`page-wall-${wallKind}`, 'submit-not-confirmed');
               markSubmitUncertain(policy, next, nowIso, wallKind, reason);
               if (wallSign) next.submitOutcome.wallSign = wallSign;
               if (wallVisible !== null) next.submitOutcome.wallVisible = wallVisible;
+              recordFormStopDiagnostic(policy, next, {
+                step: markerToStepName(marker),
+                failedChecks: [wallCheck],
+                failedCheckReasons: [describeFailedCheck(wallCheck)],
+                rawOutline: payload.outline,
+                nowIso,
+              });
               writeState(next);
               return {
                 systemMessage: `${next.submitOutcome.reason} The submit remains pending until you confirm or remove it.`,
@@ -2793,6 +3251,15 @@ export function runItviecApplyHook({
                 next.wallDetail = null;
                 next.checkWait = null;
                 next.stopReason = wallMessage('check', { sign: wallSign, visible: wallVisible, timedOut: true });
+                if (FORM_AND_AFTER_MARKERS.has(marker)) {
+                  recordFormStopDiagnostic(policy, next, {
+                    step: markerToStepName(marker),
+                    failedChecks: ['page-wall-check'],
+                    failedCheckReasons: [describeFailedCheck('page-wall-check')],
+                    rawOutline: payload.outline,
+                    nowIso,
+                  });
+                }
                 writeState(next);
                 return { systemMessage: next.stopReason, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Stop and close only your tab with tabs_close_mcp.' } };
               }
@@ -2853,12 +3320,39 @@ export function runItviecApplyHook({
                 }
               } catch {}
             }
+            if (FORM_AND_AFTER_MARKERS.has(marker)) {
+              const wallCheck = normalizeFailedCheck(`page-wall-${next.wallStatus}`, 'form-step-failed');
+              recordFormStopDiagnostic(policy, next, {
+                step: markerToStepName(marker),
+                failedChecks: [wallCheck],
+                failedCheckReasons: [describeFailedCheck(wallCheck)],
+                rawOutline: payload.outline,
+                nowIso,
+              });
+            }
             writeState(next);
             return { systemMessage: next.stopReason, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Stop and close only your tab with tabs_close_mcp.' } };
           }
           if (payload.error) {
+            const payloadCount = Number.isSafeInteger(payload.formCount)
+              ? payload.formCount
+              : Number.isSafeInteger(payload.fileInputCount)
+                ? payload.fileInputCount
+                : Number.isSafeInteger(payload.submitButtonCount)
+                  ? payload.submitButtonCount
+                  : Number.isSafeInteger(payload.controlCount)
+                    ? payload.controlCount
+                    : null;
             if (next.submitted === true) {
+              const slug = normalizeFailedCheck(payload.failedCheck, 'submit-not-confirmed');
               markSubmitUncertain(policy, next, nowIso, 'error', String(payload.error));
+              recordFormStopDiagnostic(policy, next, {
+                step: markerToStepName(marker),
+                failedChecks: [slug],
+                failedCheckReasons: [describeFailedCheck(slug, payloadCount)],
+                rawOutline: payload.outline,
+                nowIso,
+              });
               writeState(next);
               return {
                 systemMessage: `${next.submitOutcome.reason} The submit remains pending until you confirm or remove it.`,
@@ -2869,6 +3363,16 @@ export function runItviecApplyHook({
             next.checkWait = null;
             next.phase = 'stopped';
             next.stopReason = String(payload.error);
+            if (FORM_AND_AFTER_MARKERS.has(marker)) {
+              const slug = normalizeFailedCheck(payload.failedCheck, 'form-step-failed');
+              recordFormStopDiagnostic(policy, next, {
+                step: markerToStepName(marker),
+                failedChecks: [slug],
+                failedCheckReasons: [describeFailedCheck(slug, payloadCount)],
+                rawOutline: payload.outline,
+                nowIso,
+              });
+            }
             writeState(next);
             return { systemMessage: next.stopReason, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Stop and close only your tab with tabs_close_mcp.' } };
           }
@@ -2937,6 +3441,13 @@ export function runItviecApplyHook({
             if (!safety.ok) {
               next.phase = 'stopped';
               next.stopReason = safety.reason;
+              recordFormStopDiagnostic(policy, next, {
+                step: 'inspect-form',
+                failedChecks: [safety.failedCheck],
+                failedCheckReasons: [safety.failedCheckReason],
+                rawOutline: payload.outline,
+                nowIso,
+              });
               writeState(next);
               return { systemMessage: safety.reason, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Stop and close only your tab with tabs_close_mcp.' } };
             }
@@ -2952,13 +3463,25 @@ export function runItviecApplyHook({
                 if (!applicant) throw new UserError('Confirmed applicant details are required.');
                 const sanitized = sanitizeInspectedControls(payload.controls, applicant);
                 if (!sanitized.ok) {
-                  return { ready: false, stopReason: sanitized.reason };
+                  return {
+                    ready: false,
+                    stopReason: sanitized.reason,
+                    failedCheck: sanitized.failedCheck,
+                    failedCheckReason: sanitized.failedCheckReason,
+                  };
                 }
                 return { ready: true, sanitized };
               });
               if (!prepared.ready) {
                 next.phase = 'stopped';
                 next.stopReason = prepared.stopReason;
+                recordFormStopDiagnostic(policy, next, {
+                  step: 'inspect-form',
+                  failedChecks: [prepared.failedCheck],
+                  failedCheckReasons: [prepared.failedCheckReason],
+                  rawOutline: payload.outline,
+                  nowIso,
+                });
                 writeState(next);
                 return { systemMessage: prepared.stopReason, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Stop and close only your tab with tabs_close_mcp.' } };
               }
@@ -2988,9 +3511,19 @@ export function runItviecApplyHook({
                 next.stopReason = missingSafe.length > 0
                   ? `Missing required answer(s): ${missingSafe.map((m) => cleanTextLine(m.label, 200)).join(', ')}. Answer safe questions with question list --job ${policy.jobId} and question answer (or question standard set) before retrying.`
                   : failedGates.map((g) => g.reason).filter(Boolean).join(' ') || 'Apply gates did not pass.';
+                const check = missingSafe.length > 0 ? 'missing-required-answers' : 'apply-gates';
+                const count = missingSafe.length > 0 ? missingSafe.length : failedGates.length;
+                recordFormStopDiagnostic(policy, next, {
+                  step: 'inspect-form',
+                  failedChecks: [check],
+                  failedCheckReasons: [describeFailedCheck(check, count)],
+                  rawOutline: payload.outline,
+                  nowIso,
+                });
                 writeState(next);
                 return { systemMessage: next.stopReason, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Stop and close only your tab with tabs_close_mcp.' } };
               }
+              cachePageOutline(policy, payload.outline);
               next.currentUrl = safety.validUrl;
               next.inspectedFormUrl = safety.validUrl;
               next.inspectedAction = safety.validAction;
@@ -3004,6 +3537,14 @@ export function runItviecApplyHook({
             } catch (err) {
               next.phase = 'stopped';
               next.stopReason = err.message;
+              const slug = normalizeFailedCheck(err.failedCheck, 'form-step-failed');
+              recordFormStopDiagnostic(policy, next, {
+                step: 'inspect-form',
+                failedChecks: [slug],
+                failedCheckReasons: [err.failedCheckReason || describeFailedCheck(slug)],
+                rawOutline: payload.outline,
+                nowIso,
+              });
               writeState(next);
               return { systemMessage: next.stopReason, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Stop and close only your tab with tabs_close_mcp.' } };
             }
@@ -3013,6 +3554,14 @@ export function runItviecApplyHook({
             if (payload.ok !== true) {
               next.phase = 'stopped';
               next.stopReason = payload.error || 'Form fill did not complete.';
+              const slug = normalizeFailedCheck(payload.failedCheck, 'form-step-failed');
+              recordFormStopDiagnostic(policy, next, {
+                step: 'fill-form',
+                failedChecks: [slug],
+                failedCheckReasons: [describeFailedCheck(slug)],
+                rawOutline: payload.outline,
+                nowIso,
+              });
               writeState(next);
               return {};
             }
@@ -3031,6 +3580,13 @@ export function runItviecApplyHook({
               next.preExistingConfirmation = true;
               next.phase = 'stopped';
               next.stopReason = 'ITviec already shows a confirmation notice before submitting; refusing to continue.';
+              recordFormStopDiagnostic(policy, next, {
+                step: 'verify-form',
+                failedChecks: ['no-preexisting-confirmation'],
+                failedCheckReasons: [describeFailedCheck('no-preexisting-confirmation')],
+                rawOutline: payload.outline,
+                nowIso,
+              });
               writeState(next);
               return { systemMessage: next.stopReason, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Stop and close only your tab with tabs_close_mcp.' } };
             }
@@ -3047,7 +3603,10 @@ export function runItviecApplyHook({
                 });
                 const verified = verifyItviecDom(payload, loaded, policy, next);
                 if (!verified.ok) {
-                  throw new UserError(verified.reason);
+                  const err = new UserError(verified.reason);
+                  err.failedCheck = verified.failedCheck;
+                  err.failedCheckReason = verified.failedCheckReason;
+                  throw err;
                 }
                 return { ctx: loaded, checked: verified };
               });
@@ -3058,6 +3617,7 @@ export function runItviecApplyHook({
                 itviecContext,
                 now: nowIso,
               });
+              cachePageOutline(policy, payload.outline);
               next.screenSha256 = review.screenSha256;
               next.approvalExpiresAt = review.approvalExpiresAt;
               next.phase = 'review_ready';
@@ -3087,6 +3647,14 @@ export function runItviecApplyHook({
             } catch (err) {
               next.phase = 'stopped';
               next.stopReason = err.message;
+              const slug = normalizeFailedCheck(err.failedCheck, 'form-step-failed');
+              recordFormStopDiagnostic(policy, next, {
+                step: 'verify-form',
+                failedChecks: [slug],
+                failedCheckReasons: [err.failedCheckReason || describeFailedCheck(slug)],
+                rawOutline: payload.outline,
+                nowIso,
+              });
               writeState(next);
               return { systemMessage: next.stopReason, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Stop and close only your tab with tabs_close_mcp.' } };
             }
@@ -3105,12 +3673,21 @@ export function runItviecApplyHook({
                   itviecContext,
                 });
                 const checked = verifyItviecDom(payload, ctx, policy, next);
-                if (!checked.ok) throw new UserError(checked.reason);
+                if (!checked.ok) {
+                  const err = new UserError(checked.reason);
+                  err.failedCheck = checked.failedCheck;
+                  err.failedCheckReason = checked.failedCheckReason;
+                  throw err;
+                }
                 const currentScreenSha = screenShaOf(checked.snapshot, checked.result);
                 if (currentScreenSha !== state.screenSha256) {
-                  throw new UserError('The form on screen changed after review; nothing was sent.');
+                  const err = new UserError('The form on screen changed after review; nothing was sent.');
+                  err.failedCheck = 'screen-unchanged-after-review';
+                  err.failedCheckReason = describeFailedCheck('screen-unchanged-after-review');
+                  throw err;
                 }
               });
+              cachePageOutline(policy, payload.outline);
               next.phase = 'rechecked_for_submit';
               writeState(next);
               return {};
@@ -3118,6 +3695,14 @@ export function runItviecApplyHook({
               invalidateIfNeeded(policy, next, nowIso);
               next.phase = 'stopped';
               next.stopReason = err.message;
+              const slug = normalizeFailedCheck(err.failedCheck, 'form-step-failed');
+              recordFormStopDiagnostic(policy, next, {
+                step: 'recheck-before-submit',
+                failedChecks: [slug],
+                failedCheckReasons: [err.failedCheckReason || describeFailedCheck(slug)],
+                rawOutline: payload.outline,
+                nowIso,
+              });
               writeState(next);
               return { systemMessage: next.stopReason, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Stop and close only your tab with tabs_close_mcp.' } };
             }
@@ -3128,7 +3713,15 @@ export function runItviecApplyHook({
               next.preExistingConfirmation = true;
             }
             if (payload.clicked !== true) {
+              const slug = normalizeFailedCheck(payload.failedCheck, 'submit-not-confirmed');
               markSubmitUncertain(policy, next, nowIso, 'error', payload.error || 'Submit click could not be verified; pending submit preserved for user confirmation.');
+              recordFormStopDiagnostic(policy, next, {
+                step: 'submit-form',
+                failedChecks: [slug],
+                failedCheckReasons: [describeFailedCheck(slug)],
+                rawOutline: payload.outline,
+                nowIso,
+              });
               writeState(next);
               return { systemMessage: next.submitOutcome.reason, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Never resend. Close only your tab with tabs_close_mcp.' } };
             }
@@ -3137,7 +3730,7 @@ export function runItviecApplyHook({
           }
 
           if (marker === ITVIEC_APPLY_MARKERS.READ_CONFIRMATION) {
-            const page = itviecFormPage({ canonicalUrl: policy.canonicalUrl, applyUrl: policy.applyUrl ?? next.extractedApplyUrl });
+            const page = itviecFormPage({ canonicalUrl: policy.canonicalUrl, applyUrl: policy.applyUrl ?? next.extractedApplyUrl ?? next.inspectedFormUrl ?? null });
             const snap = validateSnapshot(payload);
             snap.challenge = payload.challenge === true || payload.wall === 'check';
             snap.signIn = payload.signIn === true || payload.wall === 'sign-in';
@@ -3155,6 +3748,7 @@ export function runItviecApplyHook({
                 now: nowIso,
                 timeZone: policy.timeZone,
               });
+              clearSubmissionOutline(policy.home, policy.jobId);
               next.phase = 'confirmed';
               next.submitOutcome = {
                 outcome: 'sent',
@@ -3173,6 +3767,7 @@ export function runItviecApplyHook({
               }
               const signNote = outcome.kind === 'check' ? formatWallSignSuffix(wallSign, wallVisible) : '';
               const outcomeReason = signNote ? `${outcome.reason}${signNote}` : outcome.reason;
+              const slug = normalizeFailedCheck(`confirmation-${outcome.kind}`, 'confirmation-waiting');
               next.phase = 'waiting_for_user';
               next.submitOutcome = {
                 outcome: 'waiting-for-user',
@@ -3181,11 +3776,26 @@ export function runItviecApplyHook({
                 ...(wallSign ? { wallSign } : {}),
                 ...(wallVisible !== null ? { wallVisible } : {}),
               };
+              recordFormStopDiagnostic(policy, next, {
+                step: 'read-confirmation',
+                failedChecks: [slug],
+                failedCheckReasons: [describeFailedCheck(slug)],
+                rawOutline: payload.outline,
+                nowIso,
+              });
               writeState(next);
               return { systemMessage: outcomeReason, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Never resend. Close only your tab with tabs_close_mcp.' } };
             }
             if (outcome.kind === 'error' || outcome.kind === 'left' || next.confirmReads >= MAX_CONFIRM_READS) {
+              const slug = normalizeFailedCheck(`confirmation-${outcome.kind}`, 'confirmation-waiting');
               markSubmitUncertain(policy, next, nowIso, outcome.kind, outcome.reason);
+              recordFormStopDiagnostic(policy, next, {
+                step: 'read-confirmation',
+                failedChecks: [slug],
+                failedCheckReasons: [describeFailedCheck(slug)],
+                rawOutline: payload.outline,
+                nowIso,
+              });
               writeState(next);
               return { systemMessage: `${outcome.reason} The submit remains pending until you confirm or remove it.`, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Never resend. Close only your tab with tabs_close_mcp.' } };
             }
@@ -3342,7 +3952,14 @@ export function runItviecApplyHook({
           });
         } catch (err) {
           invalidateIfNeeded(policy, state, nowIso);
-          writeState({ ...state, phase: 'stopped', stopReason: err.message });
+          const nextPre = { ...state, phase: 'stopped', stopReason: err.message };
+          recordFormStopDiagnostic(policy, nextPre, {
+            step: 'file-upload',
+            failedChecks: ['file-upload-failed'],
+            failedCheckReasons: [describeFailedCheck('file-upload-failed')],
+            nowIso,
+          });
+          writeState(nextPre);
           return denyPre(err.message);
         }
         writeState({ ...state, uploadAttempted: true, inFlight: { tool: toolName, toolUseId } });
@@ -3376,12 +3993,26 @@ export function runItviecApplyHook({
             if (ctx.planSha256 !== state.planSha256) throw new UserError('Apply plan changed before fill.');
             authoredScript = buildFillScript(ctx.plan, policy, state);
           } catch (err) {
-            writeState({ ...state, phase: 'stopped', stopReason: err.message });
+            const nextPre = { ...state, phase: 'stopped', stopReason: err.message };
+            recordFormStopDiagnostic(policy, nextPre, {
+              step: 'fill-form',
+              failedChecks: ['form-step-failed'],
+              failedCheckReasons: [describeFailedCheck('form-step-failed')],
+              nowIso,
+            });
+            writeState(nextPre);
             return denyPre(err.message);
           }
         } else if (marker === ITVIEC_APPLY_MARKERS.VERIFY_FORM && state.phase === 'uploaded' && state.uploadSucceeded === true && Boolean(state.inspectedFormUrl) && Boolean(state.inspectedAction) && isPlainObject(state.inspectedSchema)) {
           if (!parentAlive) {
-            writeState({ ...state, phase: 'stopped', stopReason: 'Parent CLI exited before review.' });
+            const nextPre = { ...state, phase: 'stopped', stopReason: 'Parent CLI exited before review.' };
+            recordFormStopDiagnostic(policy, nextPre, {
+              step: 'verify-form',
+              failedChecks: ['form-step-failed'],
+              failedCheckReasons: [describeFailedCheck('form-step-failed')],
+              nowIso,
+            });
+            writeState(nextPre);
             return denyPre('Parent CLI exited before review.');
           }
           try {
@@ -3393,13 +4024,27 @@ export function runItviecApplyHook({
             });
             authoredScript = buildVerifyScript(policy, state);
           } catch (err) {
-            writeState({ ...state, phase: 'stopped', stopReason: err.message });
+            const nextPre = { ...state, phase: 'stopped', stopReason: err.message };
+            recordFormStopDiagnostic(policy, nextPre, {
+              step: 'verify-form',
+              failedChecks: ['form-step-failed'],
+              failedCheckReasons: [describeFailedCheck('form-step-failed')],
+              nowIso,
+            });
+            writeState(nextPre);
             return denyPre(err.message);
           }
         } else if (marker === ITVIEC_APPLY_MARKERS.RECHECK_BEFORE_SUBMIT && state.phase === 'send_approved' && state.userApprovedSend === true && !state.submitted && !state.approvalInvalidated && Boolean(state.inspectedFormUrl) && Boolean(state.inspectedAction) && isPlainObject(state.inspectedSchema)) {
           if (!parentAlive) {
             invalidateIfNeeded(policy, state, nowIso);
-            writeState({ ...state, phase: 'stopped', stopReason: 'Parent CLI exited before submit recheck.' });
+            const nextPre = { ...state, phase: 'stopped', stopReason: 'Parent CLI exited before submit recheck.' };
+            recordFormStopDiagnostic(policy, nextPre, {
+              step: 'recheck-before-submit',
+              failedChecks: ['form-step-failed'],
+              failedCheckReasons: [describeFailedCheck('form-step-failed')],
+              nowIso,
+            });
+            writeState(nextPre);
             return denyPre('Parent CLI exited before submit recheck.');
           }
           authoredScript = buildVerifyScript(policy, state);
@@ -3407,7 +4052,15 @@ export function runItviecApplyHook({
           if (!parentAlive || state.preExistingConfirmation === true) {
             invalidateIfNeeded(policy, state, nowIso);
             const reason = state.preExistingConfirmation ? 'Pre-existing confirmation noticed before submit.' : 'Parent CLI exited before submit.';
-            writeState({ ...state, phase: 'stopped', stopReason: reason });
+            const check = state.preExistingConfirmation ? 'no-preexisting-confirmation' : 'form-step-failed';
+            const nextPre = { ...state, phase: 'stopped', stopReason: reason };
+            recordFormStopDiagnostic(policy, nextPre, {
+              step: 'submit-form',
+              failedChecks: [check],
+              failedCheckReasons: [describeFailedCheck(check)],
+              nowIso,
+            });
+            writeState(nextPre);
             return denyPre(reason);
           }
           try {
@@ -3432,7 +4085,14 @@ export function runItviecApplyHook({
             nextPatch = { submitted: true, phase: 'submit_dispatched' };
           } catch (err) {
             invalidateIfNeeded(policy, state, nowIso);
-            writeState({ ...state, phase: 'stopped', stopReason: err.message });
+            const nextPre = { ...state, phase: 'stopped', stopReason: err.message };
+            recordFormStopDiagnostic(policy, nextPre, {
+              step: 'submit-form',
+              failedChecks: ['form-step-failed'],
+              failedCheckReasons: [describeFailedCheck('form-step-failed')],
+              nowIso,
+            });
+            writeState(nextPre);
             return denyPre(err.message);
           }
         } else if (marker === ITVIEC_APPLY_MARKERS.READ_CONFIRMATION && state.phase === 'submit_dispatched' && state.submitted === true && state.confirmReads < MAX_CONFIRM_READS) {
@@ -3517,6 +4177,11 @@ function buildOutcomeFromHookState(policy, hookSnapshot, childExit = null) {
     tabClosed,
     tabCloseNote: tabId !== null && !tabClosed ? 'Warning: the ITviec Chrome tab opened by this session could not be confirmed closed; close it in Chrome.' : null,
   };
+  const diagnosticFields = {
+    ...(Array.isArray(st?.failedChecks) && st.failedChecks.length > 0 ? { failedChecks: st.failedChecks } : {}),
+    ...(Array.isArray(st?.failedCheckReasons) && st.failedCheckReasons.length > 0 ? { failedCheckReasons: st.failedCheckReasons } : {}),
+    ...(typeof st?.dialogOutlineFile === 'string' && st.dialogOutlineFile ? { dialogOutlineFile: st.dialogOutlineFile } : {}),
+  };
   if (st?.submitOutcome) {
     const sub = st.submitOutcome;
     if (sub.outcome === 'sent') {
@@ -3537,6 +4202,7 @@ function buildOutcomeFromHookState(policy, hookSnapshot, childExit = null) {
       kind: sub.kind ?? null,
       ...(sub.wallSign ? { wallSign: sub.wallSign } : {}),
       ...(typeof sub.wallVisible === 'boolean' ? { wallVisible: sub.wallVisible } : {}),
+      ...diagnosticFields,
       reason: sub.reason ?? 'The application was clicked once and may have been sent; pending submit is preserved.',
       pendingPreserved: true,
       next: `Ask the user whether ITviec confirmed the application (on screen or by email). Run apply pending confirm ${policy.jobId} if it was sent, or apply pending remove ${policy.jobId} if it was not.`,
@@ -3548,6 +4214,7 @@ function buildOutcomeFromHookState(policy, hookSnapshot, childExit = null) {
       exitCode: 3,
       outcome: 'unconfirmed',
       kind: 'interrupted',
+      ...diagnosticFields,
       reason: 'The submit click was dispatched, and the session ended before confirmation was confirmed; pending submit is preserved.',
       pendingPreserved: true,
       next: `Ask the user whether ITviec confirmed the application (on screen or by email). Run apply pending confirm ${policy.jobId} if it was sent, or apply pending remove ${policy.jobId} if it was not.`,
@@ -3561,16 +4228,17 @@ function buildOutcomeFromHookState(policy, hookSnapshot, childExit = null) {
       ...base,
       exitCode: 3,
       outcome: 'stopped',
+      ...diagnosticFields,
       reason,
       pendingPreserved: false,
       next: HANDOFF_FALLBACK_HINT,
     };
   }
   if (st?.unknownTabFormat) {
-    return { ...base, exitCode: 3, outcome: 'stopped', reason: UNKNOWN_TAB_FORMAT_MESSAGE, pendingPreserved: false, next: HANDOFF_FALLBACK_HINT };
+    return { ...base, exitCode: 3, outcome: 'stopped', ...diagnosticFields, reason: UNKNOWN_TAB_FORMAT_MESSAGE, pendingPreserved: false, next: HANDOFF_FALLBACK_HINT };
   }
   if (st?.setupFailure && STARTUP_FAILURE_MESSAGES.has(st.setupFailure)) {
-    return { ...base, exitCode: 3, outcome: 'stopped', kind: st.setupFailure, reason: STARTUP_FAILURE_MESSAGES.get(st.setupFailure), pendingPreserved: false, next: HANDOFF_FALLBACK_HINT };
+    return { ...base, exitCode: 3, outcome: 'stopped', kind: st.setupFailure, ...diagnosticFields, reason: STARTUP_FAILURE_MESSAGES.get(st.setupFailure), pendingPreserved: false, next: HANDOFF_FALLBACK_HINT };
   }
   if (st?.wallStatus) {
     const next = st.wallStatus === 'closed'
@@ -3583,6 +4251,7 @@ function buildOutcomeFromHookState(policy, hookSnapshot, childExit = null) {
       kind: st.wallStatus,
       wallSign: st.wallSign ?? null,
       wallVisible: typeof st.wallVisible === 'boolean' ? st.wallVisible : null,
+      ...diagnosticFields,
       reason: st.stopReason || wallMessage(st.wallStatus, { sign: st.wallSign, visible: st.wallVisible, detail: st.wallDetail }),
       pendingPreserved: false,
       next,
@@ -3600,6 +4269,7 @@ function buildOutcomeFromHookState(policy, hookSnapshot, childExit = null) {
       kind: 'check',
       wallSign: sign,
       wallVisible: visible,
+      ...diagnosticFields,
       reason: st.stopReason || wallMessage('check', { sign, visible, timedOut: Boolean(childExit?.timedOut) }),
       pendingPreserved: false,
       next: HANDOFF_FALLBACK_HINT,
@@ -3611,6 +4281,7 @@ function buildOutcomeFromHookState(policy, hookSnapshot, childExit = null) {
       exitCode: 3,
       outcome: 'missing-answers',
       questions: st.missingQuestions,
+      ...diagnosticFields,
       reason: st.stopReason,
       pendingPreserved: false,
       next: `Ask the user the missing safe questions, save them with question list --job ${policy.jobId} and question answer (or question standard set), then run apply itviec ${policy.jobId} --live again.`,
@@ -3627,6 +4298,7 @@ function buildOutcomeFromHookState(policy, hookSnapshot, childExit = null) {
     ...base,
     exitCode: 3,
     outcome: 'stopped',
+    ...diagnosticFields,
     reason: st?.stopReason || fallbackReason,
     pendingPreserved: false,
     next: HANDOFF_FALLBACK_HINT,
@@ -4305,6 +4977,7 @@ export async function applyItviecAttended(home, jobId, {
   });
 
   const { job, route, lock, pdfBytes, pdfName, accountEmail } = preSession;
+  clearSubmissionOutline(home, job.id);
   const cwd = mkdtempSync(join(tmpdir(), 'cv-apply-itviec-apply-cwd-'));
   const stateDir = mkdtempSync(join(tmpdir(), 'cv-apply-itviec-apply-state-'));
   chmodSync(cwd, 0o700);

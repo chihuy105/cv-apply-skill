@@ -1,6 +1,19 @@
 import { createHash } from 'node:crypto';
 import { FormStop, NUMBER_FILL_REFUSAL, SENSITIVE_TEXT } from './form-page.mjs';
 import { cleanText, decodeEntities } from './jobs.mjs';
+import {
+  MAX_OUTLINE_DEPTH,
+  MAX_OUTLINE_NODES,
+  OUTLINE_CONTROL_TAGS,
+  OUTLINE_SPEC,
+  OUTLINE_STRUCTURAL_TAGS,
+  SAFE_ARIA_ROLES,
+  SAFE_INPUT_TYPES,
+  buildOutlineTree,
+  sanitizeInputType,
+  sanitizeRole,
+  sanitizeTag,
+} from './page-outline.mjs';
 import { questionIdFor, salaryValueFitsField } from './questions.mjs';
 import { UserError } from './store.mjs';
 
@@ -821,50 +834,7 @@ function followRowText(ctrl) {
 
 const CONSENT_CONTROL_RE = /\b(?:privacy|policy|terms|conditions|consent|agree|accept|acknowledge|gdpr|data\s+protection|personal\s+data|confidential|nda)\b/i;
 
-const SAFE_ARIA_ROLES = new Set([
-  'alert', 'alertdialog', 'application', 'article', 'banner', 'button', 'cell', 'checkbox', 'columnheader',
-  'combobox', 'complementary', 'contentinfo', 'definition', 'dialog', 'directory', 'document', 'feed',
-  'figure', 'form', 'grid', 'gridcell', 'group', 'heading', 'img', 'link', 'list', 'listbox', 'listitem',
-  'log', 'main', 'marquee', 'math', 'menu', 'menubar', 'menuitem', 'menuitemcheckbox', 'menuitemradio',
-  'navigation', 'none', 'note', 'option', 'presentation', 'progressbar', 'radio', 'radiogroup', 'region',
-  'row', 'rowgroup', 'rowheader', 'scrollbar', 'search', 'searchbox', 'separator', 'slider', 'spinbutton',
-  'status', 'switch', 'tab', 'table', 'tablist', 'tabpanel', 'term', 'textbox', 'timer', 'toolbar',
-  'tooltip', 'tree', 'treegrid', 'treeitem',
-]);
-
-const SAFE_INPUT_TYPES = new Set([
-  'button', 'checkbox', 'color', 'date', 'datetime-local', 'email', 'file', 'hidden', 'image', 'month',
-  'number', 'password', 'radio', 'range', 'reset', 'search', 'submit', 'tel', 'text', 'time', 'url', 'week',
-]);
-
 const SAFE_QUESTION_KINDS = new Set(['text', 'number', 'single-choice', 'multi-choice', 'yes-no', 'checkbox']);
-
-const OUTLINE_STRUCTURAL_TAGS = new Set([
-  'dialog', 'header', 'footer', 'form', 'section', 'main', 'nav', 'fieldset', 'legend', 'label',
-  'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'figure', 'img', 'svg', 'progress', 'iframe',
-  'ul', 'ol', 'li', 'input', 'select', 'textarea', 'button', 'a',
-]);
-
-const OUTLINE_CONTROL_TAGS = new Set(['input', 'select', 'textarea', 'button', 'a', 'iframe', 'fieldset', 'progress']);
-const MAX_OUTLINE_NODES = 200;
-const MAX_OUTLINE_DEPTH = 24;
-
-function sanitizeRole(raw) {
-  const token = cleanText(String(raw ?? '')).toLowerCase();
-  if (!token) return '';
-  return SAFE_ARIA_ROLES.has(token) ? token : 'other';
-}
-
-function sanitizeInputType(raw, fallback = '') {
-  const token = cleanText(String(raw ?? '')).toLowerCase();
-  if (!token) return fallback;
-  return SAFE_INPUT_TYPES.has(token) ? token : 'other';
-}
-
-function sanitizeTag(tag) {
-  const t = String(tag ?? '').toLowerCase();
-  return /^[a-z][a-z0-9:-]{0,30}$/.test(t) ? t : 'unknown';
-}
 
 function describeExtraQuestions(questions) {
   if (!questions || questions.length === 0) return null;
@@ -957,19 +927,9 @@ function buildDialogOutline({
   regionOf,
   summary,
 }) {
-  let rawTruncated = false;
-
-  const collapse = (node, rawDepth) => {
-    if (!node || node.tag === '#text' || node.tag === 'script' || node.tag === 'style' || node.tag === 'option') {
-      return [];
-    }
-    if (rawDepth >= 120) {
-      rawTruncated = true;
-      return [];
-    }
-
-    const tag = sanitizeTag(node.tag);
-    const role = sanitizeRole(node.attrs.role ?? '');
+  const metaCache = new WeakMap();
+  const metaOf = (node) => {
+    if (metaCache.has(node)) return metaCache.get(node);
     const easyApplyScreen = /easyapply/i.test(node.attrs['data-sdui-screen'] ?? '');
     const lazyColumn = node === lazy;
     const profileCard = profileCardRoots.has(node);
@@ -989,14 +949,6 @@ function buildDialogOutline({
     const hasRef = Boolean(ref);
     const contactField = contactKindByNode.get(node) ?? null;
     const unknownControl = unknownSafeByNode.get(node) ?? null;
-
-    const keptChildren = [];
-    if (node.tag !== 'svg' && Array.isArray(node.children)) {
-      for (const child of node.children) {
-        for (const k of collapse(child, rawDepth + 1)) keptChildren.push(k);
-      }
-    }
-
     const hasFlag =
       easyApplyScreen ||
       lazyColumn ||
@@ -1015,90 +967,94 @@ function buildDialogOutline({
       hasRef ||
       Boolean(contactField) ||
       Boolean(unknownControl);
-
-    const keep = OUTLINE_STRUCTURAL_TAGS.has(node.tag) || role !== '' || hasFlag;
-    if (!keep) {
-      if (keptChildren.length === 0) return [];
-      if (keptChildren.length === 1) return keptChildren;
-    }
-
-    const entry = { tag };
-    if (role) entry.role = role;
-    if (node.tag === 'input' || node.tag === 'button') {
-      entry.type = sanitizeInputType(node.attrs.type ?? '', node.tag === 'input' ? 'text' : 'button');
-    }
-    const isControl = OUTLINE_CONTROL_TAGS.has(node.tag) || role !== '' || contentEditable;
-    const st = hasRef ? stateByRef.get(ref) ?? null : null;
-    if (st) {
-      entry.visible = st.visible === true;
-      entry.disabled = st.disabled === true;
-    } else if (hasRef || isControl) {
-      entry.visible = null;
-      if (['input', 'select', 'textarea', 'button'].includes(node.tag) || role !== '') {
-        entry.disabled = 'disabled' in node.attrs || cleanText(node.attrs['aria-disabled'] ?? '').toLowerCase() === 'true';
-      }
-    }
-    if (contactField) entry.contactField = contactField;
-    if (unknownControl) entry.unknownControl = unknownControl;
-    if (isControl || unknownControl || contactField) {
-      entry.region = regionOf(node);
-    }
-    if (easyApplyScreen) entry.easyApplyScreen = true;
-    if (lazyColumn) entry.lazyColumn = true;
-    if (profileCard) entry.profileCard = true;
-    if (dismissButton) entry.dismissButton = true;
-    if (hasDismissAttr) entry.hasDismissAttr = true;
-    if (submitButton) entry.submitButton = true;
-    if (advanceOrBackButton) entry.advanceOrBackButton = true;
-    if (uploadButton) entry.uploadButton = true;
-    if (followCheckbox) entry.followCheckbox = true;
-    if (contentEditable) entry.contentEditable = true;
-    if (hasHref) entry.hasHref = true;
-    if (hiddenAttr) entry.hiddenAttr = true;
-    if (ariaHidden) entry.ariaHidden = true;
-    if (required) entry.required = true;
-    if (hasRef) entry.hasRef = true;
-    if (node.tag === 'select') {
-      entry.optionCount = findAll(node, (n) => n.tag === 'option').length;
-    }
-    if (keptChildren.length > 0) entry.children = keptChildren;
-    return [entry];
+    const m = {
+      easyApplyScreen,
+      lazyColumn,
+      profileCard,
+      dismissButton,
+      hasDismissAttr,
+      submitButton,
+      advanceOrBackButton,
+      uploadButton,
+      followCheckbox,
+      contentEditable,
+      hasHref,
+      hiddenAttr,
+      ariaHidden,
+      required,
+      ref,
+      hasRef,
+      contactField,
+      unknownControl,
+      hasFlag,
+    };
+    metaCache.set(node, m);
+    return m;
   };
 
-  const collapsedRoots = [];
-  for (const child of root.children ?? []) {
-    for (const item of collapse(child, 0)) collapsedRoots.push(item);
-  }
-
-  let nodeCount = 0;
-  let truncated = rawTruncated;
-  const trimNode = (node, depth) => {
-    if (depth >= MAX_OUTLINE_DEPTH || nodeCount >= MAX_OUTLINE_NODES) {
-      truncated = true;
+  const adapter = {
+    skip: (node) => !node || node.tag === '#text' || node.tag === 'script' || node.tag === 'style' || node.tag === 'option',
+    getTag: (node) => node.tag,
+    getRole: (node) => node.attrs.role ?? '',
+    getType: (node) => node.attrs.type ?? '',
+    getChildren: (node) => (node.tag !== 'svg' && Array.isArray(node.children) ? node.children : []),
+    getState: (node, rawTag, role, isControl) => {
+      const m = metaOf(node);
+      const st = m.hasRef ? stateByRef.get(m.ref) ?? null : null;
+      if (st) {
+        return {
+          hasVisible: true,
+          visible: st.visible === true,
+          hasDisabled: true,
+          disabled: st.disabled === true,
+        };
+      }
+      if (m.hasRef || isControl) {
+        const hasDisabled = ['input', 'select', 'textarea', 'button'].includes(rawTag) || role !== '';
+        return {
+          hasVisible: true,
+          visible: null,
+          hasDisabled,
+          disabled: hasDisabled
+            ? ('disabled' in node.attrs || cleanText(node.attrs['aria-disabled'] ?? '').toLowerCase() === 'true')
+            : undefined,
+        };
+      }
       return null;
-    }
-    nodeCount += 1;
-    const out = { ...node };
-    if (Array.isArray(node.children)) {
-      const nextChildren = [];
-      for (const child of node.children) {
-        const trimmed = trimNode(child, depth + 1);
-        if (trimmed) nextChildren.push(trimmed);
+    },
+    getExtra: (node, rawTag, role) => {
+      const m = metaOf(node);
+      const isControl = OUTLINE_CONTROL_TAGS.has(rawTag) || role !== '' || m.contentEditable;
+      const extra = {};
+      if (m.contactField) extra.contactField = m.contactField;
+      if (m.unknownControl) extra.unknownControl = m.unknownControl;
+      if (isControl || m.unknownControl || m.contactField) {
+        extra.region = regionOf(node);
       }
-      if (nextChildren.length > 0) out.children = nextChildren;
-      else delete out.children;
-    }
-    return out;
+      if (m.easyApplyScreen) extra.easyApplyScreen = true;
+      if (m.lazyColumn) extra.lazyColumn = true;
+      if (m.profileCard) extra.profileCard = true;
+      if (m.dismissButton) extra.dismissButton = true;
+      if (m.hasDismissAttr) extra.hasDismissAttr = true;
+      if (m.submitButton) extra.submitButton = true;
+      if (m.advanceOrBackButton) extra.advanceOrBackButton = true;
+      if (m.uploadButton) extra.uploadButton = true;
+      if (m.followCheckbox) extra.followCheckbox = true;
+      if (m.contentEditable) extra.contentEditable = true;
+      if (m.hasHref) extra.hasHref = true;
+      if (m.hiddenAttr) extra.hiddenAttr = true;
+      if (m.ariaHidden) extra.ariaHidden = true;
+      if (m.required) extra.required = true;
+      if (m.hasRef) extra.hasRef = true;
+      if (rawTag === 'select') {
+        extra.optionCount = findAll(node, (n) => n.tag === 'option').length;
+      }
+      return extra;
+    },
+    hasKeepFlag: (node) => metaOf(node).hasFlag,
   };
 
-  const trimmedRoots = [];
-  for (const item of collapsedRoots) {
-    const trimmed = trimNode(item, 0);
-    if (trimmed) trimmedRoots.push(trimmed);
-  }
-
-  const tree = trimmedRoots.length === 0 ? null : trimmedRoots.length === 1 ? trimmedRoots[0] : trimmedRoots;
-  return { summary, tree, truncated };
+  return buildOutlineTree(root.children ?? [], adapter, { ...OUTLINE_SPEC, summary });
 }
 
 export function formatNonReviewStop(dialog, { pageIndex = null, expectReviewHeading = false } = {}) {

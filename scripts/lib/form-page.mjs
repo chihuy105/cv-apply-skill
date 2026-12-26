@@ -97,7 +97,13 @@ export function itviecSameJobUrlCheck(rawUrl, canonicalSlug, canonicalNumericId,
   }
   const slug = canonicalSlug.trim().toLowerCase();
   const numericId = canonicalNumericId.trim();
-  if (!slug || !numericId) return null;
+  if (
+    !/^[a-z0-9]+(?:-[a-z0-9]+)*-\d{1,10}$/.test(slug)
+    || !/^\d{1,10}$/.test(numericId)
+    || !slug.endsWith(`-${numericId}`)
+  ) {
+    return null;
+  }
   const text = rawUrl.trim();
   if (
     !text
@@ -153,14 +159,16 @@ export function itviecSameJobUrlCheck(rawUrl, canonicalSlug, canonicalNumericId,
       return null;
     }
   }
-  const jobBase = `/it-jobs/${slug}`;
+  const jobBases = [`/it-jobs/${slug}`, `/job/${slug}`];
   const applyAllowed = new Set([
-    jobBase,
-    `${jobBase}/apply`,
-    `${jobBase}/job_applications`,
-    `${jobBase}/job_applications/new`,
-    `${jobBase}/job-applications`,
-    `${jobBase}/job-applications/new`,
+    ...jobBases.flatMap((base) => [
+      base,
+      `${base}/apply`,
+      `${base}/job_applications`,
+      `${base}/job_applications/new`,
+      `${base}/job-applications`,
+      `${base}/job-applications/new`,
+    ]),
     `/apply/${slug}`,
     `/apply/${numericId}`,
     `/job_applications/${slug}`,
@@ -168,13 +176,17 @@ export function itviecSameJobUrlCheck(rawUrl, canonicalSlug, canonicalNumericId,
   ]);
   const confirmAllowed = new Set([
     ...applyAllowed,
-    `${jobBase}/applied`,
-    `${jobBase}/confirmation`,
-    `${jobBase}/success`,
-    `${jobBase}/apply/confirmation`,
-    `${jobBase}/apply/success`,
-    `${jobBase}/job_applications/confirmation`,
-    `${jobBase}/job_applications/success`,
+    ...jobBases.flatMap((base) => [
+      `${base}/applied`,
+      `${base}/confirmation`,
+      `${base}/success`,
+      `${base}/apply/confirmation`,
+      `${base}/apply/success`,
+      `${base}/job_applications/confirmation`,
+      `${base}/job_applications/success`,
+      `${base}/job-applications/confirmation`,
+      `${base}/job-applications/success`,
+    ]),
     `/job_applications/${slug}/confirmation`,
     `/job_applications/${slug}/success`,
     `/job_applications/${numericId}/confirmation`,
