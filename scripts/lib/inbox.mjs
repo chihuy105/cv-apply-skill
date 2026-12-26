@@ -175,7 +175,7 @@ function isOnePageLinkedInForm(home, routeId) {
   if (!routeId) return false;
   try {
     const form = loadForm(home, routeId);
-    return form?.source === 'linkedin' && form?.shape === 'one-page-contact';
+    return form?.source === 'linkedin' && (form?.shape === 'one-page-contact' || form?.shape === 'one-page-contact-resume');
   } catch {
     return false;
   }

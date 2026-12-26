@@ -5,11 +5,14 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { FormStop, NUMBER_FILL_REFUSAL } from '../scripts/lib/form-page.mjs';
 import {
+  LINKEDIN_ONE_PAGE_RESUME_SHAPE,
+  LINKEDIN_ONE_PAGE_SHAPE,
   LINKEDIN_READ_SCRIPT,
   UPLOAD_HOOK_SCRIPT,
   classifyNotice,
   extractJobApplyTermsNotices,
   formatNonReviewStop,
+  isOnePageLinkedInShape,
   jobLabel,
   linkedinGuardScript,
   linkedinGuardVerdict,
@@ -40,6 +43,7 @@ import { initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs
 const fixtureRaw = readFileSync(new URL('./fixtures/linkedin-easy-apply.html', import.meta.url), 'utf8');
 const onePageFixtureRaw = readFileSync(new URL('./fixtures/linkedin-easy-apply-one-page.html', import.meta.url), 'utf8').trim();
 const larionOnePageFixtureRaw = readFileSync(new URL('./fixtures/linkedin-easy-apply-one-page-larion.html', import.meta.url), 'utf8').trim();
+const larionOnePageResumeFixtureRaw = readFileSync(new URL('./fixtures/linkedin-easy-apply-one-page-larion-resume.html', import.meta.url), 'utf8').trim();
 
 function splitStates(raw) {
   const parts = raw.split(/<!-- state: (\w+) -->/);
@@ -2294,4 +2298,233 @@ test('LINKEDIN_READ_SCRIPT records visibility for non-input Easy Apply elements 
       { ref: '3', tag: 'div', visible: false },
     ],
   );
+});
+
+test('parseEasyApplyDialog recognises one-page-contact-resume, allows strict resume controls, rejects unsafe variants, and hashes resume state', () => {
+  const parseLarionResume = (html, stateOverrides = {}, extraMutator = null) => {
+    const { html: tagged, refs } = withRefs(html);
+    const state = stateFor(refs, {
+      _r_11_: { selected: ['alex@example.com'] },
+      _r_13_: { selected: ['Vietnam (+84)'] },
+      _r_1a_: { visible: false, checked: true },
+      _r_1e_: { visible: false, checked: false },
+      _r_1g_: { visible: false, checked: false },
+      ...stateOverrides,
+    });
+    if (extraMutator) extraMutator(refs, state);
+    return parseEasyApplyDialog(tagged, state);
+  };
+
+  assert.equal(isOnePageLinkedInShape(LINKEDIN_ONE_PAGE_SHAPE), true);
+  assert.equal(isOnePageLinkedInShape(LINKEDIN_ONE_PAGE_RESUME_SHAPE), true);
+  assert.equal(isOnePageLinkedInShape('multi-page'), false);
+
+  const valid = parseLarionResume(larionOnePageResumeFixtureRaw);
+  assert.equal(valid.onePageWithResume, true);
+  assert.equal(valid.onePageContactOnly, false);
+  assert.equal(valid.onePageShape, LINKEDIN_ONE_PAGE_RESUME_SHAPE);
+  assert.deepEqual(valid.unknownControls, []);
+  assert.deepEqual(valid.onePageFailedChecks, []);
+  assert.equal(valid.resume?.uploadSlotEmpty, true);
+  assert.equal(valid.resume?.rows.length, 3);
+  assert.equal(valid.follow?.checked, true);
+
+  const withoutFollow = parseLarionResume(
+    larionOnePageResumeFixtureRaw.replace(
+      '<div componentkey="68a4dbd3-abd5-4470-b8ea-fc8b04648c03"><div componentkey="68a4dbd3-abd5-4470-b8ea-fc8b04648c03"><div><div><div><input id="_r_5g_" tabindex="0" aria-label="Follow LARION to stay up to date with their page" type="checkbox" checked=""><label for="_r_5g_"></label></div></div><div><p>Follow LARION to stay up to date with their page</p></div></div></div></div>',
+      '',
+    ),
+  );
+  assert.equal(withoutFollow.onePageWithResume, true);
+  assert.equal(withoutFollow.follow, null);
+  assert.deepEqual(withoutFollow.unknownControls, []);
+
+  const scopedFileInUploadContainer = parseLarionResume(
+    larionOnePageResumeFixtureRaw.replace(
+      '<span><span>Upload resume</span></span></button>',
+      '<span><span>Upload resume</span></span></button><input id="_r_up_" type="file" aria-label="Upload resume">',
+    ),
+  );
+  assert.equal(scopedFileInUploadContainer.onePageWithResume, true);
+  assert.deepEqual(scopedFileInUploadContainer.unknownControls, []);
+
+  const markedFileInput = parseLarionResume(
+    larionOnePageResumeFixtureRaw.replace(
+      '<footer>',
+      '<input id="_r_up_" type="file" data-cv-apply-upload="" aria-label="CV PDF"><footer>',
+    ),
+  );
+  assert.equal(markedFileInput.onePageWithResume, true);
+  assert.deepEqual(markedFileInput.unknownControls, []);
+
+  const uploadedSlotHtml = larionOnePageResumeFixtureRaw.replace(
+    '<div id="easyApplyUploadedResumeRef" componentkey="easyApplyUploadedResumeRef"></div>',
+    '<div id="easyApplyUploadedResumeRef" componentkey="easyApplyUploadedResumeRef"><div data-display-contents="true"><div><div><div role="button" tabindex="0"><p>PDF</p><p><span>Alex_Custom.pdf</span></p><p>12/26/2026</p></div><a tabindex="0" href="https://www.linkedin.com/ambry/?x-li-ambry-ep=SCRUBBED" target="_blank"><svg role="img"></svg></a></div><div><input id="_r_uploaded_" aria-label="Alex_Custom.pdf" tabindex="0" type="radio" checked="" name="radio-group-_r_16_"><label for="_r_uploaded_"></label></div></div></div></div>',
+  );
+  const postUpload = parseLarionResume(uploadedSlotHtml, {
+    _r_1a_: { visible: false, checked: false },
+    _r_uploaded_: { visible: false, checked: true },
+  });
+  assert.equal(postUpload.onePageWithResume, true);
+  assert.deepEqual(postUpload.unknownControls, []);
+  assert.equal(postUpload.resume?.uploadSlotEmpty, false);
+  assert.equal(postUpload.resume?.rows.some((r) => r.inUploadSlot && r.checked && r.name === 'Alex_Custom.pdf'), true);
+
+  const extraText = parseLarionResume(
+    larionOnePageResumeFixtureRaw.replace('<footer>', '<div><label for="_r_q_">City*</label><input id="_r_q_" type="text" value="HCMC"></div><footer>'),
+  );
+  assert.equal(extraText.onePageWithResume, false);
+  assert.deepEqual(extraText.onePageFailedChecks, ['no-extra-questions', 'no-unknown-controls']);
+
+  const consentCheck = parseLarionResume(
+    larionOnePageResumeFixtureRaw.replace('<footer>', '<div><input id="_r_c_" type="checkbox"><label for="_r_c_">I agree</label></div><footer>'),
+  );
+  assert.equal(consentCheck.onePageWithResume, false);
+  assert.deepEqual(consentCheck.onePageFailedChecks, ['no-extra-questions', 'no-unknown-controls']);
+
+  const consentRole = parseLarionResume(
+    larionOnePageResumeFixtureRaw.replace('<footer>', '<div role="checkbox" aria-checked="false">I consent</div><footer>'),
+  );
+  assert.equal(consentRole.onePageWithResume, false);
+  assert.deepEqual(consentRole.onePageFailedChecks, ['no-unknown-controls']);
+
+  const consentFollow = parseLarionResume(
+    larionOnePageResumeFixtureRaw.replace(
+      'Follow LARION to stay up to date with their page</p>',
+      'Follow LARION and agree to terms</p>',
+    ),
+  );
+  assert.equal(consentFollow.follow, null);
+  assert.equal(consentFollow.onePageWithResume, false);
+  assert.deepEqual(consentFollow.onePageFailedChecks, ['no-extra-questions', 'no-unknown-controls']);
+
+  const extraBtnInRow = parseLarionResume(
+    larionOnePageResumeFixtureRaw.replace(
+      '<a tabindex="0" href="https://www.linkedin.com/ambry/?x-li-ambry-ep=SCRUBBED" target="_blank" componentkey="2483a5e3-b79a-4bb1-adbe-cae68af79fdb">',
+      '<button type="button">Delete</button><a tabindex="0" href="https://www.linkedin.com/ambry/?x-li-ambry-ep=SCRUBBED" target="_blank" componentkey="2483a5e3-b79a-4bb1-adbe-cae68af79fdb">',
+    ),
+  );
+  assert.equal(extraBtnInRow.onePageWithResume, false);
+  assert.deepEqual(extraBtnInRow.onePageFailedChecks, ['no-unknown-controls']);
+
+  const extraBtnOutside = parseLarionResume(
+    larionOnePageResumeFixtureRaw.replace('<footer>', '<button type="button">Extra</button><footer>'),
+  );
+  assert.equal(extraBtnOutside.onePageWithResume, false);
+  assert.deepEqual(extraBtnOutside.onePageFailedChecks, ['no-unknown-controls']);
+
+  const secondRoleBtnInRow = parseLarionResume(
+    larionOnePageResumeFixtureRaw.replace(
+      '<a tabindex="0" href="https://www.linkedin.com/ambry/?x-li-ambry-ep=SCRUBBED" target="_blank" componentkey="2483a5e3-b79a-4bb1-adbe-cae68af79fdb">',
+      '<div role="button" tabindex="0">Second</div><a tabindex="0" href="https://www.linkedin.com/ambry/?x-li-ambry-ep=SCRUBBED" target="_blank" componentkey="2483a5e3-b79a-4bb1-adbe-cae68af79fdb">',
+    ),
+  );
+  assert.equal(secondRoleBtnInRow.onePageWithResume, false);
+  assert.deepEqual(secondRoleBtnInRow.onePageFailedChecks, ['no-unknown-controls']);
+
+  const outsideCoverLetterFile = parseLarionResume(
+    larionOnePageResumeFixtureRaw.replace('<footer>', '<input id="_r_cl_" type="file" aria-label="Cover letter"><footer>'),
+  );
+  assert.equal(outsideCoverLetterFile.onePageWithResume, false);
+  assert.deepEqual(outsideCoverLetterFile.onePageFailedChecks, ['no-unknown-controls']);
+
+  const insideCoverLetterFile = parseLarionResume(
+    larionOnePageResumeFixtureRaw.replace(
+      '<span><span>Upload resume</span></span></button>',
+      '<span><span>Upload resume</span></span></button><input id="_r_cl2_" type="file" aria-label="Cover letter">',
+    ),
+  );
+  assert.equal(insideCoverLetterFile.onePageWithResume, false);
+  assert.deepEqual(insideCoverLetterFile.onePageFailedChecks, ['no-unknown-controls']);
+
+  const twoFileInputs = parseLarionResume(
+    larionOnePageResumeFixtureRaw.replace(
+      '<span><span>Upload resume</span></span></button>',
+      '<span><span>Upload resume</span></span></button><input id="_r_f1_" type="file"><input id="_r_f2_" type="file">',
+    ),
+  );
+  assert.equal(twoFileInputs.onePageWithResume, false);
+  assert.deepEqual(twoFileInputs.onePageFailedChecks, ['no-unknown-controls']);
+
+  const hiddenUpload = parseLarionResume(larionOnePageResumeFixtureRaw, {}, (refs, state) => {
+    const uploadRef = refs.find((r) => r.tag === 'button' && r.attrs.componentkey === 'ef218b86-c3e4-4ad1-a8ec-43434a3cbe37').ref;
+    state.get(uploadRef).visible = false;
+  });
+  assert.equal(hiddenUpload.onePageWithResume, false);
+  assert.deepEqual(hiddenUpload.onePageFailedChecks, ['upload-button-visible']);
+
+  const disabledUpload = parseLarionResume(larionOnePageResumeFixtureRaw, {}, (refs, state) => {
+    const uploadRef = refs.find((r) => r.tag === 'button' && r.attrs.componentkey === 'ef218b86-c3e4-4ad1-a8ec-43434a3cbe37').ref;
+    state.get(uploadRef).disabled = true;
+  });
+  assert.equal(disabledUpload.onePageWithResume, false);
+  assert.deepEqual(disabledUpload.onePageFailedChecks, ['upload-button-enabled']);
+
+  const fieldsetNoUpload = parseLarionResume(
+    larionOnePageResumeFixtureRaw.replace(
+      '<div><button type="button" componentkey="ef218b86-c3e4-4ad1-a8ec-43434a3cbe37"><span><span>Upload resume</span></span></button></div>',
+      '',
+    ),
+  );
+  assert.equal(fieldsetNoUpload.onePageWithResume, false);
+  assert.equal(fieldsetNoUpload.onePageContactOnly, false);
+  assert.ok(fieldsetNoUpload.onePageFailedChecks.includes('no-resume-section'));
+
+  const uploadNoFieldset = parseLarionResume(
+    larionOnePageResumeFixtureRaw.replace(/<fieldset[\s\S]*?<\/fieldset>/, ''),
+  );
+  assert.equal(uploadNoFieldset.onePageWithResume, false);
+  assert.equal(uploadNoFieldset.onePageContactOnly, false);
+  assert.ok(uploadNoFieldset.onePageFailedChecks.includes('no-upload-button'));
+
+  const contactOnlyDialog = parseLarionResume(larionOnePageFixtureRaw);
+  assert.deepEqual(
+    formatNonReviewStop(valid, { expectedShape: LINKEDIN_ONE_PAGE_SHAPE }).failedChecks,
+    ['no-resume-section', 'no-upload-button'],
+  );
+  assert.deepEqual(
+    formatNonReviewStop(contactOnlyDialog, { expectedShape: LINKEDIN_ONE_PAGE_RESUME_SHAPE }).failedChecks,
+    ['resume-section-present', 'upload-button-present'],
+  );
+
+  // linkedinScreenSha sensitivity on one-page-contact-resume
+  const url = 'https://www.linkedin.com/jobs/view/4000000001/';
+  const sameNameSlotHtml = larionOnePageResumeFixtureRaw
+    .replace('Alex_Example_Resume.pdf', 'Alex_CV.pdf')
+    .replace('Alex_Example_Resume.pdf', 'Alex_CV.pdf')
+    .replace('Alex_Example_Resume.pdf', 'Alex_CV.pdf')
+    .replace(
+      '<div id="easyApplyUploadedResumeRef" componentkey="easyApplyUploadedResumeRef"></div>',
+      '<div id="easyApplyUploadedResumeRef" componentkey="easyApplyUploadedResumeRef"><div data-display-contents="true"><div><div><div role="button" tabindex="0"><p>PDF</p><p><span>Alex_CV.pdf</span></p><p>12/26/2026</p></div><a tabindex="0" href="https://www.linkedin.com/ambry/?x-li-ambry-ep=SCRUBBED" target="_blank"><svg role="img"></svg></a></div><div><input id="_r_uploaded_" aria-label="Alex_CV.pdf" tabindex="0" type="radio" checked="" name="radio-group-_r_16_"><label for="_r_uploaded_"></label></div></div></div></div>',
+    );
+  const shaUploadedChecked = linkedinScreenSha(
+    url,
+    parseLarionResume(sameNameSlotHtml, { _r_1a_: { visible: false, checked: false }, _r_uploaded_: { visible: false, checked: true } }),
+  );
+  const shaOldSameNameChecked = linkedinScreenSha(
+    url,
+    parseLarionResume(sameNameSlotHtml, { _r_1a_: { visible: false, checked: true }, _r_uploaded_: { visible: false, checked: false } }),
+  );
+  assert.notEqual(shaUploadedChecked, shaOldSameNameChecked);
+
+  const shaSlotEmpty = linkedinScreenSha(url, valid);
+  const shaSlotFilled = linkedinScreenSha(url, postUpload);
+  assert.notEqual(shaSlotEmpty, shaSlotFilled);
+
+  const shaFollowUnchecked = linkedinScreenSha(url, parseLarionResume(larionOnePageResumeFixtureRaw, { _r_5g_: { checked: false } }));
+  assert.notEqual(shaFollowUnchecked, shaSlotEmpty);
+
+  const shaEmailChanged = linkedinScreenSha(url, parseLarionResume(larionOnePageResumeFixtureRaw, { _r_11_: { selected: ['alex.work@example.com'] } }));
+  assert.notEqual(shaEmailChanged, shaSlotEmpty);
+
+  const shaPhoneChanged = linkedinScreenSha(url, parseLarionResume(larionOnePageResumeFixtureRaw, { _r_15_: { value: '0999888777' } }));
+  assert.notEqual(shaPhoneChanged, shaSlotEmpty);
+
+  const withSuccessAlert = parseLarionResume(
+    larionOnePageResumeFixtureRaw.replace(
+      '<div componentkey="68a4dbd3-abd5-4470-b8ea-fc8b04648c03">',
+      '<div role="alert">Resume uploaded successfully</div><div componentkey="68a4dbd3-abd5-4470-b8ea-fc8b04648c03">',
+    ),
+  );
+  assert.equal(linkedinScreenSha(url, withSuccessAlert), shaSlotEmpty);
 });

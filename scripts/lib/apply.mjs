@@ -28,7 +28,14 @@ import { evaluateFirmLimits, evaluateWorkTypeLimit, normalizeFirmLimits, workTyp
 import { validateGapApproval } from './gap-approval.mjs';
 import { parseItviecCanonicalJobUrl, validateItviecSameJobUrl } from './form-page.mjs';
 import { formTarget, LEGACY_EU_GREENHOUSE } from './forms.mjs';
-import { LINKEDIN_CONTACT_LABELS, LINKEDIN_MAX_PDF_BYTES, LINKEDIN_ONE_PAGE_NO_CV_NOTICE, LINKEDIN_ONE_PAGE_SHAPE, linkedInContactLabel } from './linkedin-apply.mjs';
+import {
+  LINKEDIN_CONTACT_LABELS,
+  LINKEDIN_MAX_PDF_BYTES,
+  LINKEDIN_ONE_PAGE_NO_CV_NOTICE,
+  LINKEDIN_ONE_PAGE_RESUME_SHAPE,
+  LINKEDIN_ONE_PAGE_SHAPE,
+  linkedInContactLabel,
+} from './linkedin-apply.mjs';
 import { employerFileName, readLocalCv } from './local-cv.mjs';
 import { findSampleContentInPdf, readGeneratedPdf, readOwnPdf } from './pdf.mjs';
 import { linkedInFormProgress, loadForm, mentionsSensitive, requireJobId, resolveForm } from './questions.mjs';
@@ -790,6 +797,36 @@ function buildFields({ home, job, route, applicant, pdf, itviecContext = null })
         onScreenOnly: [],
       };
     }
+    if (resolved.shape === LINKEDIN_ONE_PAGE_RESUME_SHAPE) {
+      const hasEmailQuestion = resolved.questions.some((q) => q.fieldKey === 'linkedin-email');
+      const onePageResumeStandard = [
+        { section: 'standard', fieldKey: 'resume', label: 'Resume', kind: 'file', required: true, value: pdf ? pdf.name : null, origin: 'cv-pdf' },
+        ...(!hasEmailQuestion
+          ? [{ section: 'standard', fieldKey: 'linkedin-email', label: emailLabel, kind: 'single-choice', required: true, value: applicant ? applicant.email : null, origin: 'applicant' }]
+          : []),
+        { section: 'standard', fieldKey: 'linkedin-phone', label: phoneLabel, kind: 'text', required: false, value: applicant ? applicant.phone ?? null : null, origin: 'applicant' },
+      ];
+      return {
+        form: {
+          known: true,
+          progress: 'complete',
+          shape: LINKEDIN_ONE_PAGE_RESUME_SHAPE,
+          onePageWithResume: true,
+          onScreen: true,
+          source: 'linkedin',
+          formUrl: resolved.formUrl,
+          readFrom: resolved.readFrom,
+          fetchedAt: resolved.fetchedAt,
+          updatedAt: progress.updatedAt ?? null,
+          completedAt: progress.completedAt ?? null,
+          counts: resolved.counts,
+        },
+        formGate,
+        fields: [...onePageResumeStandard, ...questions.fields],
+        missing: questions.missing,
+        onScreenOnly: [],
+      };
+    }
     return {
       form: {
         known: true,
@@ -1391,6 +1428,10 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
       unattendedReason = isInboxRemote
         ? 'This LinkedIn Easy Apply form is a single Contact info page with no CV step and no Review page, so remote sending for approved inbox jobs stops on it; apply to this job in a watched run so the user can review it and type send.'
         : 'This LinkedIn Easy Apply form is a single Contact info page with no CV step and no Review page, so unattended sending stops on it; apply to this job in a watched run so the user can review it and type send.';
+    } else if (formBundle.form?.onePageWithResume === true) {
+      unattendedReason = isInboxRemote
+        ? 'This LinkedIn Easy Apply form is a single page with no Review page, so remote sending for approved inbox jobs stops on it; apply to this job in a watched run so the user can review it and type send.'
+        : 'This LinkedIn Easy Apply form is a single page with no Review page, so unattended sending stops on it; apply to this job in a watched run so the user can review it and type send.';
     } else if (!isInboxRemote && !apply.unattended) {
       unattendedReason = 'Unattended sending is off; the user turns it on with apply unattended on --accept-risk.';
     } else if (isInboxRemote && !remoteSend) {
@@ -1438,6 +1479,12 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
       gate: 'form',
       ok: false,
       reason: 'This LinkedIn Easy Apply form is a single Contact info page with no CV step and no Review page; the daily run stops on it. Apply to this job in a watched run so the user can review it and type send.',
+    };
+  } else if (scheduledRun === true && mode !== 'auto' && formBundle.form?.onePageWithResume === true) {
+    formBundle.formGate = {
+      gate: 'form',
+      ok: false,
+      reason: 'This LinkedIn Easy Apply form is a single page with no Review page; the daily run stops on it. Apply to this job in a watched run so the user can review it and type send.',
     };
   }
 
@@ -1915,6 +1962,9 @@ export function issueToken(home, { jobId, planSha256, screenSha256, screenshots,
     if ((plan.form?.onePageContactOnly === true || plan.form?.noCv === true) && (plan.mode === 'auto' || plan.inboxApproval?.remoteSend || isScheduledEnv())) {
       throw sendStopError('materials-changed', 'One-page LinkedIn Easy Apply forms with no CV step are allowed only on watched runs.');
     }
+    if ((plan.form?.onePageWithResume === true || plan.form?.shape === LINKEDIN_ONE_PAGE_RESUME_SHAPE) && (plan.mode === 'auto' || plan.inboxApproval?.remoteSend || isScheduledEnv())) {
+      throw sendStopError('materials-changed', 'One-page LinkedIn Easy Apply forms with no Review page are allowed only on watched runs.');
+    }
     if (plan.gapApproval || job.gapApproval) {
       if (plan.mode === 'auto' || hasItviecContext) {
         throw sendStopError('materials-changed', 'One-job gap approvals are allowed only on watched runs.');
@@ -2161,6 +2211,9 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, acco
     }
     if ((plan.form?.onePageContactOnly === true || plan.form?.noCv === true) && (plan.mode === 'auto' || plan.inboxApproval?.remoteSend || scheduledRun)) {
       throw sendStopError('materials-changed', 'One-page LinkedIn Easy Apply forms with no CV step are allowed only on watched runs.');
+    }
+    if ((plan.form?.onePageWithResume === true || plan.form?.shape === LINKEDIN_ONE_PAGE_RESUME_SHAPE) && (plan.mode === 'auto' || plan.inboxApproval?.remoteSend || scheduledRun)) {
+      throw sendStopError('materials-changed', 'One-page LinkedIn Easy Apply forms with no Review page are allowed only on watched runs.');
     }
     const config = readDocument(home, 'config');
     const profilesDoc = readDocument(home, 'profiles');

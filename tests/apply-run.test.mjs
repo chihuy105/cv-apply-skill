@@ -15,7 +15,7 @@ import { FORM_PROFILE_DIR, FORM_UPLOAD_DIR } from '../scripts/lib/form-browser.m
 import { FormStop, NUMBER_FILL_REFUSAL, validateSnapshot } from '../scripts/lib/form-page.mjs';
 import { parseAshbyForm, parseGreenhouseForm, parseLeverForm } from '../scripts/lib/forms.mjs';
 import { verifyInboxApproval, writeInboxDoc } from '../scripts/lib/inbox.mjs';
-import { LINKEDIN_NO_RESULT, LINKEDIN_NO_REVIEW, LINKEDIN_ONE_PAGE_NO_CV_NOTICE, LINKEDIN_ONE_PAGE_SHAPE, parseLinkedInRead } from '../scripts/lib/linkedin-apply.mjs';
+import { LINKEDIN_NO_RESULT, LINKEDIN_NO_REVIEW, LINKEDIN_ONE_PAGE_NO_CV_NOTICE, LINKEDIN_ONE_PAGE_RESUME_SHAPE, LINKEDIN_ONE_PAGE_SHAPE, parseLinkedInRead } from '../scripts/lib/linkedin-apply.mjs';
 import { answerQuestion, forgetQuestion, loadForm, questionIdFor, resolveForm, saveForm, setStandardAnswer } from '../scripts/lib/questions.mjs';
 import { clearReviewShots } from '../scripts/lib/review-shots.mjs';
 import { assertScheduledFill, assertScheduledSend } from '../scripts/lib/schedule-guard.mjs';
@@ -32,6 +32,7 @@ const FAST_LIMITS = { formReadyMs: 50, resumeMs: { greenhouse: 50, lever: 50, as
 const linkedinEasyApplyRaw = readFileSync(new URL('./fixtures/linkedin-easy-apply.html', import.meta.url), 'utf8');
 const linkedinOnePageRaw = readFileSync(new URL('./fixtures/linkedin-easy-apply-one-page.html', import.meta.url), 'utf8').trim();
 const linkedinOnePageLarionRaw = readFileSync(new URL('./fixtures/linkedin-easy-apply-one-page-larion.html', import.meta.url), 'utf8').trim();
+const linkedinOnePageLarionResumeRaw = readFileSync(new URL('./fixtures/linkedin-easy-apply-one-page-larion-resume.html', import.meta.url), 'utf8').trim();
 const ACCOUNT_EMAIL = 'jane@example.com';
 const LIVE_ACCOUNT = { account: { email: ACCOUNT_EMAIL } };
 const LINKEDIN_EMAIL = 'alex@example.com';
@@ -2961,8 +2962,8 @@ function createFakeLinkedInHarness(hooks = {}) {
     if (step === 'job-page' || step === 'discard' || step === 'sent' || step === 'limit') return null;
     if (hooks.closedAtStep && hooks.closedAtStep === step) return null;
     let html = (hooks.states && hooks.states[step]) ?? linkedinStates[step];
-    if (step === 'resume' && uploaded && pdfName) {
-      const slot = '<div id="easyApplyUploadedResumeRef" componentkey="easyApplyUploadedResumeRef"></div>';
+    const slot = '<div id="easyApplyUploadedResumeRef" componentkey="easyApplyUploadedResumeRef"></div>';
+    if ((step === 'resume' || step === 'one-page') && uploaded && pdfName && html.includes(slot)) {
       const row = `<div id="easyApplyUploadedResumeRef" componentkey="easyApplyUploadedResumeRef"><div data-display-contents="true"><div><div><div role="button" tabindex="0"><p>PDF</p><p><span>${pdfName}</span></p><p>12/12/2026</p></div></div><div><div aria-label="${pdfName}"><input id="_r_uploaded_" aria-label="${pdfName}" tabindex="0" type="radio" checked="" name="radio-group-_r_16_"><label for="_r_uploaded_"></label></div></div></div></div></div>`;
       html = html.replace(slot, row);
       checkedState.set('_r_1a_', false);
@@ -7250,5 +7251,465 @@ test('LinkedIn saved Email and Phone question answers: matching pass, differing 
       random: () => 0,
     });
     assert.equal(sent.outcome, 'sent');
+  }
+});
+
+test('LinkedIn one-page Contact + Resume LARION flow: watched upload/untick/review/send/CV recording and failure/refusal gates', (t) => {
+  const jobTermsSentence = 'By applying, you agree to LARION Privacy Policy (https://larion.com/privacy) and recruitment terms.';
+  const setupLarionResumeJob = (opts = {}) => {
+    const setup = setupLinkedIn(t, opts);
+    updateDocument(setup.home, 'jobs', (doc) => {
+      doc.jobs[setup.jobId].company = 'LARION';
+      writeJobDescription(setup.home, doc.jobs[setup.jobId], `Backend Python PostgreSQL AWS at LARION.\n${jobTermsSentence}`, { source: 'detail-page', now: NOW });
+      doc.jobs[setup.jobId].cvDecision = makeFreshDecision(setup.home, doc.jobs[setup.jobId], { cvId: 'cv-backend-1', profileId: 'backend', overlapPercent: 85 });
+    });
+    return setup;
+  };
+  const completeResumeForm = (home, jobId) => {
+    saveForm(home, jobId, {
+      jobId,
+      source: 'linkedin',
+      shape: LINKEDIN_ONE_PAGE_RESUME_SHAPE,
+      contactLabels: { email: 'Email', phoneCountry: 'Phone country code', phone: 'Phone' },
+      formUrl: 'https://www.linkedin.com/jobs/view/4000000001/',
+      readFrom: 'https://www.linkedin.com/jobs/view/4000000001/',
+      fetchedAt: NOW,
+      fields: [],
+      standard: [],
+      onScreenOnly: [],
+      progress: { state: 'complete', complete: true, needs: null, step: null, unsavable: false, updatedAt: NOW, completedAt: NOW },
+    });
+  };
+  const followBlock = '<div componentkey="68a4dbd3-abd5-4470-b8ea-fc8b04648c03"><div componentkey="68a4dbd3-abd5-4470-b8ea-fc8b04648c03"><div><div><div><input id="_r_5g_" tabindex="0" aria-label="Follow LARION to stay up to date with their page" type="checkbox" checked=""><label for="_r_5g_"></label></div></div><div><p>Follow LARION to stay up to date with their page</p></div></div></div></div>';
+
+  // 1. Full watched path: dry plan -> discovery -> complete plan -> fill (upload + untick + review) -> send -> CV recorded
+  {
+    const { home, jobId } = setupLarionResumeJob();
+    const dryPlan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(dryPlan.ready, true);
+    assert.equal(dryPlan.form.known, false);
+
+    const discoveryHarness = createFakeLinkedInHarness({
+      order: ['one-page'],
+      states: { 'one-page': linkedinOnePageLarionResumeRaw },
+    });
+    const discovery = fillApply(home, jobId, { linkedinBrowserFactory: discoveryHarness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(discovery.outcome, 'stopped');
+    assert.equal(discovery.kind, 'read');
+    assert.equal(discovery.progress, 'complete');
+    assert.match(discovery.reason, /Contact info and Resume, no Review page/);
+    assert.equal(discoveryHarness.log.some((entry) => entry.op === 'upload' || entry.op === 'uncheck' || entry.op === 'submit'), false);
+
+    const savedForm = loadForm(home, jobId);
+    assert.equal(savedForm.shape, LINKEDIN_ONE_PAGE_RESUME_SHAPE);
+    assert.deepEqual(savedForm.contactLabels, { email: 'Email', phoneCountry: 'Phone country code', phone: 'Phone' });
+
+    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(plan.ready, true);
+    assert.equal(plan.form.shape, LINKEDIN_ONE_PAGE_RESUME_SHAPE);
+    assert.equal(plan.form.onePageWithResume, true);
+    assert.equal(Object.hasOwn(plan.form, 'noCv'), false);
+    assert.equal(Object.hasOwn(plan.form, 'noCvNotice'), false);
+    assert.equal(plan.fields.find((f) => f.fieldKey === 'resume')?.value, plan.pdf.name);
+
+    const fillHarness = createFakeLinkedInHarness({
+      order: ['one-page'],
+      states: { 'one-page': linkedinOnePageLarionResumeRaw },
+    });
+    const filled = fillApply(home, jobId, { linkedinBrowserFactory: fillHarness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(filled.outcome, 'review');
+    assert.equal(filled.cvAttached, true);
+    assert.equal(Object.hasOwn(filled, 'noCvNotice'), false);
+    assert.equal(filled.cv.attached, true);
+    assert.equal(filled.cv.pdf, plan.pdf.name);
+    assert.deepEqual(filled.jobTermsNotices, [jobTermsSentence]);
+    assert.ok(filled.note.includes(plan.pdf.name));
+    assert.equal(filled.note.includes(LINKEDIN_ONE_PAGE_NO_CV_NOTICE), false);
+    assert.equal(fillHarness.log.filter((entry) => entry.op === 'upload').length, 1);
+    assert.equal(fillHarness.log.filter((entry) => entry.op === 'uncheck').length, 1);
+
+    const reviewContent = readReviewContent(home, jobId, { now: NOW });
+    assert.equal(reviewContent.cvAttached, true);
+    assert.equal(reviewContent.cv.attached, true);
+    assert.equal(reviewContent.cv.pdf, plan.pdf.name);
+    assert.deepEqual(
+      reviewContent.fields.map((row) => ({ fieldKey: row.fieldKey, label: row.label, onScreen: row.onScreen })),
+      [
+        { fieldKey: 'resume', label: 'Resume', onScreen: plan.pdf.name },
+        { fieldKey: 'linkedin-email', label: 'Email', onScreen: 'alex@example.com' },
+        { fieldKey: 'linkedin-phone-country', label: 'Phone country code', onScreen: 'Vietnam (+84)' },
+        { fieldKey: 'linkedin-phone', label: 'Phone', onScreen: '0123456789' },
+      ],
+    );
+
+    const sent = sendApply(home, jobId, { account: LINKEDIN_ACCOUNT, linkedinBrowserFactory: fillHarness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(sent.outcome, 'sent');
+    assert.match(sent.confirmation, /application was sent/i);
+    assert.equal(fillHarness.log.filter((entry) => entry.op === 'submit').length, 1);
+
+    const appsDoc = readDocument(home, 'applications');
+    assert.equal(appsDoc.applications.length, 1);
+    assert.equal(Object.hasOwn(appsDoc.applications[0], 'cvAttached'), false);
+    assert.equal(appsDoc.applications[0].cvId, 'cv-backend-1');
+    assert.equal(appsDoc.applications[0].cvTitle, 'Backend CV');
+    assert.equal(appsDoc.applications[0].pdfSha256, plan.pdf.sha256);
+    const mcpPayload = buildMcpPayload(appsDoc.applications[0], readDocument(home, 'jobs').jobs[jobId]);
+    assert.equal(mcpPayload.cvId, 'cv-backend-1');
+  }
+
+  // 2. Optional absent Follow checkbox succeeds end-to-end
+  {
+    const { home, jobId } = setupLarionResumeJob();
+    completeResumeForm(home, jobId);
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const noFollowHtml = linkedinOnePageLarionResumeRaw.replace(followBlock, '');
+    const harness = createFakeLinkedInHarness({
+      order: ['one-page'],
+      states: { 'one-page': noFollowHtml },
+    });
+    const filled = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(filled.outcome, 'review');
+    assert.equal(filled.cvAttached, true);
+    assert.equal(harness.log.some((entry) => entry.op === 'uncheck'), false);
+    const sent = sendApply(home, jobId, { account: LINKEDIN_ACCOUNT, linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(sent.outcome, 'sent');
+  }
+
+  // 3. Upload failures: no file input, LinkedIn error after upload, uploaded row never appears
+  for (const uploadFailCase of [
+    {
+      name: 'uploadTargets 0',
+      hooks: { uploadTargets: 0 },
+      reasonRe: /opened no file input/i,
+    },
+    {
+      name: 'error after upload',
+      hooks: {
+        transformHtml: ({ html, uploaded }) => (uploaded
+          ? html.replace('</fieldset>', '</fieldset><div id="error-message-_r_16_" role="alert">Please upload a smaller file</div>')
+          : html),
+      },
+      reasonRe: /did not accept the CV file/i,
+    },
+    {
+      name: 'uploaded row never appears',
+      hooks: {
+        states: {
+          'one-page': linkedinOnePageLarionResumeRaw.replace(
+            '<div id="easyApplyUploadedResumeRef" componentkey="easyApplyUploadedResumeRef"></div>',
+            '<div id="easyApplyUploadedResumeRef" data-no-inject="1" componentkey="easyApplyUploadedResumeRef"></div>',
+          ),
+        },
+      },
+      reasonRe: /did not show the uploaded CV as the chosen resume/i,
+    },
+  ]) {
+    const { home, jobId } = setupLarionResumeJob();
+    completeResumeForm(home, jobId);
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const harness = createFakeLinkedInHarness({
+      order: ['one-page'],
+      states: { 'one-page': linkedinOnePageLarionResumeRaw },
+      ...uploadFailCase.hooks,
+    });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.outcome, 'stopped', uploadFailCase.name);
+    assert.equal(res.kind, 'upload', uploadFailCase.name);
+    assert.match(res.reason, uploadFailCase.reasonRe, uploadFailCase.name);
+    assert.equal(existsSync(join(submissionDir(home, jobId), SEND_APPROVAL_FILE)), false, uploadFailCase.name);
+    assert.equal(harness.log.some((entry) => entry.op === 'submit'), false, uploadFailCase.name);
+  }
+
+  // 4a. Same-named older resume stays checked during fill (both with unticked upload slot row and empty upload slot)
+  for (const sameNameCase of [
+    {
+      name: 'unticked upload slot row',
+      transformHtml: ({ html, uploaded, checkedState }) => {
+        if (uploaded) {
+          checkedState.set('_r_1a_', true);
+          checkedState.set('_r_uploaded_', false);
+        }
+        return html;
+      },
+    },
+    {
+      name: 'empty upload slot with same-named older row checked',
+      htmlMutate: (raw) => raw.replace(
+        '<div id="easyApplyUploadedResumeRef" componentkey="easyApplyUploadedResumeRef"></div>',
+        '<div id="easyApplyUploadedResumeRef" data-no-inject="1" componentkey="easyApplyUploadedResumeRef"></div>',
+      ),
+    },
+  ]) {
+    const { home, jobId } = setupLarionResumeJob();
+    completeResumeForm(home, jobId);
+    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const baseSameName = linkedinOnePageLarionResumeRaw.replaceAll('Alex_Example_Resume.pdf', plan.pdf.name);
+    const sameNameHtml = sameNameCase.htmlMutate ? sameNameCase.htmlMutate(baseSameName) : baseSameName;
+    const harness = createFakeLinkedInHarness({
+      order: ['one-page'],
+      states: { 'one-page': sameNameHtml },
+      ...sameNameCase,
+    });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.outcome, 'stopped', sameNameCase.name);
+    assert.equal(res.kind, 'upload', sameNameCase.name);
+    assert.equal(existsSync(join(submissionDir(home, jobId), SEND_APPROVAL_FILE)), false, sameNameCase.name);
+    assert.equal(harness.log.some((entry) => entry.op === 'submit'), false, sameNameCase.name);
+  }
+
+  // 4b. Post-review tamper switching radio from uploaded row to same-named older saved resume invalidates approval
+  {
+    const { home, jobId } = setupLarionResumeJob();
+    completeResumeForm(home, jobId);
+    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const sameNameHtml = linkedinOnePageLarionResumeRaw.replaceAll('Alex_Example_Resume.pdf', plan.pdf.name);
+    let tamperRadio = false;
+    const harness = createFakeLinkedInHarness({
+      order: ['one-page'],
+      states: { 'one-page': sameNameHtml },
+      transformHtml: ({ html, checkedState }) => {
+        if (tamperRadio) {
+          checkedState.set('_r_1a_', true);
+          checkedState.set('_r_uploaded_', false);
+        }
+        return html;
+      },
+    });
+    const filled = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(filled.outcome, 'review');
+    const approvalPath = join(submissionDir(home, jobId), SEND_APPROVAL_FILE);
+    assert.equal(existsSync(approvalPath), true);
+
+    tamperRadio = true;
+    const sent = sendApply(home, jobId, { account: LINKEDIN_ACCOUNT, linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(sent.outcome, 'stopped');
+    assert.ok(sent.kind === 'upload' || sent.kind === 'mismatch');
+    assert.equal(existsSync(approvalPath), false);
+    assert.equal(harness.log.some((entry) => entry.op === 'submit'), false);
+  }
+
+  // 5. Follow cannot be unticked
+  {
+    const { home, jobId } = setupLarionResumeJob();
+    completeResumeForm(home, jobId);
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const harness = createFakeLinkedInHarness({
+      order: ['one-page'],
+      states: { 'one-page': linkedinOnePageLarionResumeRaw },
+      onRead: ({ checkedState }) => {
+        checkedState.set('_r_5g_', true);
+      },
+    });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.outcome, 'stopped');
+    assert.equal(res.kind, 'mismatch');
+    assert.match(res.reason, /still ticks "Follow"/);
+    assert.equal(existsSync(join(submissionDir(home, jobId), SEND_APPROVAL_FILE)), false);
+    assert.equal(harness.log.some((entry) => entry.op === 'submit'), false);
+  }
+
+  // 6a. Extra question or consent box on discovery/fill refuses with failedChecks + outline, zero uploads/submits
+  for (const unsafeHtml of [
+    linkedinOnePageLarionResumeRaw.replace('<footer>', '<div><label for="_r_city_">City*</label><input id="_r_city_" type="text" value="HCMC"></div><footer>'),
+    linkedinOnePageLarionResumeRaw.replace('<footer>', '<div><input id="_r_consent_" type="checkbox"><label for="_r_consent_">I agree</label></div><footer>'),
+  ]) {
+    const { home, jobId } = setupLarionResumeJob();
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const harness = createFakeLinkedInHarness({
+      order: ['one-page'],
+      states: { 'one-page': unsafeHtml },
+    });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.outcome, 'stopped');
+    assert.equal(res.kind, 'mismatch');
+    assert.ok(res.failedChecks.includes('no-extra-questions') || res.failedChecks.includes('no-unknown-controls'));
+    assert.equal(res.dialogOutlineFile, `submissions/${jobId.replace(':', '_')}/${DIALOG_OUTLINE_FILE}`);
+    assert.equal(existsSync(join(submissionDir(home, jobId), DIALOG_OUTLINE_FILE)), true);
+    assert.equal(harness.log.some((entry) => entry.op === 'upload' || entry.op === 'submit'), false);
+  }
+
+  // 6b. Consent box tampered onto page before sendApply refuses and invalidates approval
+  {
+    const { home, jobId } = setupLarionResumeJob();
+    completeResumeForm(home, jobId);
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    let tamperConsent = false;
+    const harness = createFakeLinkedInHarness({
+      order: ['one-page'],
+      states: { 'one-page': linkedinOnePageLarionResumeRaw },
+      transformHtml: ({ html }) => (tamperConsent
+        ? html.replace('<footer>', '<div><input id="_r_consent_" type="checkbox"><label for="_r_consent_">I agree</label></div><footer>')
+        : html),
+    });
+    const filled = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(filled.outcome, 'review');
+    const approvalPath = join(submissionDir(home, jobId), SEND_APPROVAL_FILE);
+    assert.equal(existsSync(approvalPath), true);
+
+    tamperConsent = true;
+    const sent = sendApply(home, jobId, { account: LINKEDIN_ACCOUNT, linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(sent.outcome, 'stopped');
+    assert.equal(sent.kind, 'mismatch');
+    assert.equal(existsSync(approvalPath), false);
+    assert.equal(harness.log.some((entry) => entry.op === 'submit'), false);
+  }
+
+  // 7. Prepared one-page-contact-resume changing to multi-page stops on page 0 without advancing or uploading
+  {
+    const { home, jobId } = setupLarionResumeJob();
+    completeResumeForm(home, jobId);
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const harness = createFakeLinkedInHarness({
+      order: ['contact', 'resume', 'questions', 'review'],
+    });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.outcome, 'stopped');
+    assert.equal(res.kind, 'mismatch');
+    assert.equal(harness.log.some((entry) => entry.op === 'press' && entry.action === 'advance'), false);
+    assert.equal(harness.log.some((entry) => entry.op === 'upload' || entry.op === 'submit'), false);
+  }
+
+  // 8. Unattended, daily scheduled (including assertScheduledFill / assertScheduledSend), and inbox-remote refusals
+  {
+    const { home, jobId } = setupLarionResumeJob();
+    turnOnUnattended(home);
+    completeResumeForm(home, jobId);
+    const plan = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+    assert.equal(plan.ready, false);
+    const gate = plan.gates.find((g) => g.gate === 'unattended');
+    assert.equal(gate.ok, false);
+    assert.match(gate.reason, /single page with no Review page/i);
+    assert.equal(/with no CV step/i.test(gate.reason), false);
+
+    // Live unattended stop when saved form was multi-page
+    saveForm(home, jobId, {
+      jobId,
+      source: 'linkedin',
+      formUrl: 'https://www.linkedin.com/jobs/view/4000000001/',
+      readFrom: 'https://www.linkedin.com/jobs/view/4000000001/',
+      fetchedAt: NOW,
+      fields: [],
+      standard: [],
+      onScreenOnly: [],
+      progress: { state: 'complete', complete: true, needs: null, step: { current: 1, total: 4 }, unsavable: false, updatedAt: NOW, completedAt: NOW },
+    });
+    prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+    const harness = createFakeLinkedInHarness({
+      order: ['one-page'],
+      states: { 'one-page': linkedinOnePageLarionResumeRaw },
+    });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.outcome, 'stopped');
+    assert.equal(res.held, true);
+    assert.match(res.reason, /single page with no Review page/i);
+    assert.equal(/with no CV step/i.test(res.reason), false);
+    assert.equal(harness.log.some((entry) => entry.op === 'upload' || entry.op === 'submit'), false);
+  }
+  {
+    const { home, jobId } = setupLarionResumeJob();
+    completeResumeForm(home, jobId);
+    const prevSched = process.env.CV_APPLY_SCHEDULED_RUN;
+    process.env.CV_APPLY_SCHEDULED_RUN = '1';
+    try {
+      const schedPlan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+      assert.equal(schedPlan.ready, false);
+      const formGate = schedPlan.gates.find((g) => g.gate === 'form');
+      assert.equal(formGate.ok, false);
+      assert.match(formGate.reason, /single page with no Review page/i);
+      assert.equal(/with no CV step/i.test(formGate.reason), false);
+
+      assert.throws(() => assertScheduledFill(home, jobId), /no Review page/i);
+      assert.throws(() => assertScheduledSend(home, jobId, {}), /no Review page/i);
+    } finally {
+      if (prevSched === undefined) delete process.env.CV_APPLY_SCHEDULED_RUN;
+      else process.env.CV_APPLY_SCHEDULED_RUN = prevSched;
+    }
+  }
+  {
+    const { home, jobId } = setupLarionResumeJob();
+    updateDocument(home, 'config', (config) => {
+      enableInboxRemoteSend(config, true, NOW);
+    });
+    completeResumeForm(home, jobId);
+    const desc = `Backend Python PostgreSQL AWS at LARION.\n${jobTermsSentence}`;
+    const verified = verifyInboxApproval(home, jobId, {
+      listCvs: { account: { email: LINKEDIN_EMAIL } },
+      detail: {
+        account: { email: LINKEDIN_EMAIL },
+        job: {
+          id: 'app-li-larion-resume',
+          externalJobKey: jobId,
+          inboxState: 'approved',
+          inboxRevision: 'rev-1',
+          jobTitle: 'Senior Engineer',
+          company: 'LARION',
+          jobUrl: 'https://www.linkedin.com/jobs/view/4000000001/',
+          workType: 'remote',
+          description: desc,
+          cvId: 'cv-backend-1',
+          cvHasData: true,
+          cvVersion: 1,
+          cvCurrentVersion: 1,
+          selectedAnswerIds: [],
+          selectedAnswers: [],
+        },
+      },
+      now: NOW,
+      timeZone: TZ,
+    });
+    assert.equal(verified.canRemoteSend, false);
+    writeInboxDoc(home, {
+      schemaVersion: 1,
+      entries: {
+        [`${LINKEDIN_EMAIL}::${jobId}`]: {
+          applicationId: 'app-li-larion-resume',
+          inboxState: 'approved',
+          inboxRevision: 'rev-1',
+          verifiedApproval: {
+            applicationId: 'app-li-larion-resume',
+            revision: 'rev-1',
+            accountEmail: LINKEDIN_EMAIL,
+            jobUrl: 'https://www.linkedin.com/jobs/view/4000000001/',
+            routeId: jobId,
+            cvId: 'cv-backend-1',
+            cvVersion: 1,
+            answerIds: [],
+            materialHash: verified.materialHash,
+            remoteSend: true,
+            unstoreableForRemote: false,
+            verifiedAt: NOW,
+          },
+        },
+      },
+    });
+    const remotePlan = prepareApply(home, jobId, { inboxRemote: true, now: NOW, timeZone: TZ });
+    assert.equal(remotePlan.ready, false);
+    const gate = remotePlan.gates.find((g) => g.gate === 'unattended');
+    assert.equal(gate.ok, false);
+    assert.match(gate.reason, /single page with no Review page/i);
+    assert.equal(/with no CV step/i.test(gate.reason), false);
+
+    // Live inbox-remote stop when saved form was multi-page
+    saveForm(home, jobId, {
+      jobId,
+      source: 'linkedin',
+      formUrl: 'https://www.linkedin.com/jobs/view/4000000001/',
+      readFrom: 'https://www.linkedin.com/jobs/view/4000000001/',
+      fetchedAt: NOW,
+      fields: [],
+      standard: [],
+      onScreenOnly: [],
+      progress: { state: 'complete', complete: true, needs: null, step: { current: 1, total: 4 }, unsavable: false, updatedAt: NOW, completedAt: NOW },
+    });
+    prepareApply(home, jobId, { inboxRemote: true, now: NOW, timeZone: TZ });
+    const harness = createFakeLinkedInHarness({
+      order: ['one-page'],
+      states: { 'one-page': linkedinOnePageLarionResumeRaw },
+    });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.outcome, 'stopped');
+    assert.match(res.reason, /single page with no Review page/i);
+    assert.equal(/with no CV step/i.test(res.reason), false);
+    assert.equal(harness.log.some((entry) => entry.op === 'upload' || entry.op === 'submit'), false);
   }
 });
