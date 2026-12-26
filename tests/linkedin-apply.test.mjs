@@ -9,6 +9,7 @@ import {
   UPLOAD_HOOK_SCRIPT,
   classifyNotice,
   extractJobApplyTermsNotices,
+  formatNonReviewStop,
   jobLabel,
   linkedinGuardScript,
   linkedinGuardVerdict,
@@ -1920,4 +1921,377 @@ test('savedPhoneMatchesApplicant matches local and international equivalents and
   assert.equal(savedPhoneMatchesApplicant('+84 123 456 789', 'Vietnam (+84)', '+84 999 888 777'), false);
   assert.equal(savedPhoneMatchesApplicant('', 'Vietnam (+84)', '0123456789'), false);
   assert.equal(savedPhoneMatchesApplicant('', 'Vietnam (+84)', ''), true);
+});
+
+test('parseEasyApplyDialog returns named onePageChecks, plain-word failure reasons, and formatNonReviewStop', () => {
+  const parseLarion = (html, stateOverrides = {}, extraMutator = null) => {
+    const { html: tagged, refs } = withRefs(html);
+    const state = stateFor(refs, {
+      _r_11_: { selected: ['alex@example.com'] },
+      _r_13_: { selected: ['Vietnam (+84)'] },
+      ...stateOverrides,
+    });
+    if (extraMutator) extraMutator(refs, state);
+    return parseEasyApplyDialog(tagged, state);
+  };
+
+  const passing = parseLarion(larionOnePageFixtureRaw);
+  assert.equal(passing.onePageContactOnly, true);
+  assert.equal(passing.onePageChecks.length, 20);
+  assert.ok(passing.onePageChecks.every((c) => c.ok === true && c.detail === null));
+  assert.deepEqual(passing.onePageFailedChecks, []);
+  assert.deepEqual(passing.onePageFailureReasons, []);
+
+  const profileCardLink = parseLarion(
+    larionOnePageFixtureRaw.replace('<span>Alex Example</span>', '<span role="link" tabindex="0">Alex Example</span>'),
+  );
+  assert.equal(profileCardLink.onePageContactOnly, false);
+  assert.deepEqual(profileCardLink.onePageFailedChecks, ['no-unknown-controls']);
+  assert.deepEqual(profileCardLink.onePageFailureReasons, ['an unexpected control: a link in the profile card']);
+
+  const hiddenSubmit = parseLarion(larionOnePageFixtureRaw, {}, (refs, state) => {
+    const btn = refs.find((r) => r.tag === 'button' && !('data-dialog-dismiss' in r.attrs));
+    state.get(btn.ref).visible = false;
+  });
+  assert.deepEqual(hiddenSubmit.onePageFailedChecks, ['submit-button-visible']);
+  assert.deepEqual(hiddenSubmit.onePageFailureReasons, ['Submit application button is not visible']);
+
+  const disabledSubmit = parseLarion(larionOnePageFixtureRaw, {}, (refs, state) => {
+    const btn = refs.find((r) => r.tag === 'button' && !('data-dialog-dismiss' in r.attrs));
+    state.get(btn.ref).disabled = true;
+  });
+  assert.deepEqual(disabledSubmit.onePageFailedChecks, ['submit-button-enabled']);
+  assert.deepEqual(disabledSubmit.onePageFailureReasons, ['Submit application button is disabled']);
+
+  const hiddenEmail = parseLarion(larionOnePageFixtureRaw, { _r_11_: { selected: ['alex@example.com'], visible: false } });
+  assert.deepEqual(hiddenEmail.onePageFailedChecks, ['email-contact-visible']);
+
+  const disabledPhone = parseLarion(larionOnePageFixtureRaw, { _r_15_: { value: '0123456789', disabled: true } });
+  assert.deepEqual(disabledPhone.onePageFailedChecks, ['phone-contact-enabled']);
+
+  const hiddenCountry = parseLarion(larionOnePageFixtureRaw, { _r_13_: { selected: ['Vietnam (+84)'], visible: false } });
+  assert.deepEqual(hiddenCountry.onePageFailedChecks, ['phone-country-visible']);
+
+  const nextAndSubmit = parseLarion(
+    larionOnePageFixtureRaw.replace('<footer>', '<footer><button type="button"><span>Next</span></button>'),
+  );
+  assert.deepEqual(nextAndSubmit.onePageFailedChecks, ['single-footer-button', 'no-advance-or-back-button']);
+
+  const twoOfTwo = parseLarion(larionOnePageFixtureRaw.replace('1/1 pages', '2/2 pages'));
+  assert.deepEqual(twoOfTwo.onePageFailedChecks, ['single-page-indicator']);
+  assert.deepEqual(twoOfTwo.onePageFailureReasons, ['page counter shows 2/2 pages instead of 1/1']);
+
+  const extraTextQ = parseLarion(
+    larionOnePageFixtureRaw.replace('<footer>', '<div><label for="_r_city_">City*</label><input id="_r_city_" type="text" value="HCMC"></div><footer>'),
+  );
+  assert.deepEqual(extraTextQ.onePageFailedChecks, ['no-extra-questions', 'no-unknown-controls']);
+  assert.deepEqual(extraTextQ.onePageFailureReasons, [
+    '1 extra question field (text)',
+    'an unexpected control: a text input in the dialog body',
+  ]);
+
+  const consentCheckbox = parseLarion(
+    larionOnePageFixtureRaw.replace('<footer>', '<div><input id="_r_c_" type="checkbox"><label for="_r_c_">I agree</label></div><footer>'),
+  );
+  assert.deepEqual(consentCheckbox.onePageFailedChecks, ['no-extra-questions', 'no-unknown-controls']);
+
+  const fileInput = parseLarion(larionOnePageFixtureRaw.replace('<footer>', '<input type="file"><footer>'));
+  assert.deepEqual(fileInput.onePageFailedChecks, ['no-unknown-controls']);
+  assert.deepEqual(fileInput.onePageFailureReasons, ['an unexpected control: a file upload input in the dialog body']);
+
+  const iframe = parseLarion(larionOnePageFixtureRaw.replace('<footer>', '<iframe src="https://example.com"></iframe><footer>'));
+  assert.deepEqual(iframe.onePageFailedChecks, ['no-unknown-controls']);
+
+  const contentEditable = parseLarion(larionOnePageFixtureRaw.replace('<footer>', '<div contenteditable="true">note</div><footer>'));
+  assert.deepEqual(contentEditable.onePageFailedChecks, ['no-unknown-controls']);
+
+  const missingEmail = parseLarion(
+    larionOnePageFixtureRaw.replace('<label for="_r_11_"><div>Email*</div></label>', '<label for="_r_11_"><div>Account</div></label>'),
+  );
+  assert.ok(missingEmail.onePageFailedChecks.includes('email-contact-present'));
+
+  const resumeSection = parseLarion(
+    larionOnePageFixtureRaw.replace(
+      '<footer>',
+      '<fieldset role="radiogroup"><div id="easyApplyUploadedResumeRef"></div><input id="_r_res_" type="radio" aria-label="Alex.pdf"><label for="_r_res_"></label></fieldset><footer>',
+    ),
+  );
+  assert.ok(resumeSection.onePageFailedChecks.includes('no-resume-section'));
+
+  const uploadBtn = parseLarion(
+    larionOnePageFixtureRaw.replace('<footer>', '<button type="button">Upload resume</button><footer>'),
+  );
+  assert.ok(uploadBtn.onePageFailedChecks.includes('no-upload-button'));
+
+  const hiddenExtraBtn = parseLarion(
+    larionOnePageFixtureRaw.replace('<footer>', '<button id="_r_extra_btn_" type="button">Edit</button><footer>'),
+    { _r_extra_btn_: { visible: false } },
+  );
+  assert.deepEqual(hiddenExtraBtn.onePageFailedChecks, ['no-unknown-controls']);
+  assert.deepEqual(hiddenExtraBtn.onePageFailureReasons, ['an unexpected control: a hidden button in the dialog body']);
+
+  const noDialogStop = formatNonReviewStop(null);
+  assert.deepEqual(noDialogStop, {
+    reason: "LinkedIn's last Easy Apply page is not its Review your application page (no Easy Apply dialog is open); nothing was sent.",
+    failedChecks: ['no-dialog'],
+    failedCheckReasons: ['no Easy Apply dialog is open'],
+  });
+
+  const page1Stop = formatNonReviewStop(passing, { pageIndex: 1 });
+  assert.deepEqual(page1Stop, {
+    reason: "LinkedIn's last Easy Apply page is not its Review your application page (not the first page of the Easy Apply dialog); nothing was sent.",
+    failedChecks: ['first-page'],
+    failedCheckReasons: ['not the first page of the Easy Apply dialog'],
+  });
+
+  const reviewHeadingStop = formatNonReviewStop(passing, { expectReviewHeading: true });
+  assert.deepEqual(reviewHeadingStop, {
+    reason: "LinkedIn's last Easy Apply page is not its Review your application page (page has no Review your application heading); nothing was sent.",
+    failedChecks: ['not-review-page'],
+    failedCheckReasons: ['page has no Review your application heading'],
+  });
+
+  const noSubmitReviewStop = formatNonReviewStop(
+    parseLarion(larionOnePageFixtureRaw.replace('<span><span>Submit application</span></span>', '<span><span>Next</span></span>')),
+    { expectReviewHeading: true },
+  );
+  assert.deepEqual(noSubmitReviewStop, {
+    reason: "LinkedIn's last Easy Apply page is not its Review your application page (footer has no Submit application button); nothing was sent.",
+    failedChecks: ['has-submit-button'],
+    failedCheckReasons: ['footer has no Submit application button'],
+  });
+});
+
+test('parseEasyApplyDialog accepts fixture-backed <a href><span role="link"> and progressbar while rejecting unsafe variants', () => {
+  const parseLarion = (html, stateOverrides = {}, extraMutator = null) => {
+    const { html: tagged, refs } = withRefs(html);
+    const state = stateFor(refs, {
+      _r_11_: { selected: ['alex@example.com'] },
+      _r_13_: { selected: ['Vietnam (+84)'] },
+      ...stateOverrides,
+    });
+    if (extraMutator) extraMutator(refs, state);
+    return parseEasyApplyDialog(tagged, state);
+  };
+
+  const sduiCardOk = parseLarion(
+    larionOnePageFixtureRaw.replace(
+      '<p><span>Alex Example</span></p>',
+      '<a href="https://www.linkedin.com/in/example/"><div><figure><svg aria-hidden="true"></svg><img alt="Alex" src="https://example.com/a.png"></figure><p><span role="link" tabindex="0">Alex Example</span></p></div></a>',
+    ),
+  );
+  assert.equal(sduiCardOk.onePageContactOnly, true);
+
+  const nativeAnchorRoleLinkOk = parseLarion(
+    larionOnePageFixtureRaw.replace(
+      '<footer>',
+      '<p><a href="https://www.linkedin.com/help/linkedin/answer/a507694/" role="link">Learn more</a></p><footer>',
+    ),
+  );
+  assert.equal(nativeAnchorRoleLinkOk.onePageContactOnly, true);
+
+  const progressOk = parseLarion(
+    larionOnePageFixtureRaw.replace(
+      '<footer>',
+      '<progress value="100" max="100"></progress><div role="progressbar" aria-valuenow="100"></div><footer>',
+    ),
+  );
+  assert.equal(progressOk.onePageContactOnly, true);
+
+  const rejectedCases = [
+    [
+      'standalone span role=link outside a[href]',
+      larionOnePageFixtureRaw.replace('<footer>', '<p><span role="link" tabindex="0">Terms</span></p><footer>'),
+    ],
+    [
+      'span role=link inside <a> without href',
+      larionOnePageFixtureRaw.replace('<p><span>Alex Example</span></p>', '<a tabindex="0"><p><span role="link">Alex Example</span></p></a>'),
+    ],
+    [
+      'div role=link inside a[href]',
+      larionOnePageFixtureRaw.replace('<p><span>Alex Example</span></p>', '<a href="https://www.linkedin.com/in/example/"><div role="link">Alex Example</div></a>'),
+    ],
+    [
+      'span role=button inside a[href]',
+      larionOnePageFixtureRaw.replace('<footer>', '<a href="https://www.linkedin.com/"><span role="button">Click</span></a><footer>'),
+    ],
+    [
+      'checkbox inside a[href]',
+      larionOnePageFixtureRaw.replace('<footer>', '<a href="https://www.linkedin.com/"><input type="checkbox"></a><footer>'),
+    ],
+    [
+      'close button without data-dialog-dismiss',
+      larionOnePageFixtureRaw.replace('data-dialog-dismiss=""', ''),
+    ],
+    [
+      'submit button outside footer',
+      larionOnePageFixtureRaw.replace('<footer><button type="button" componentkey="78309afa-b331-46c7-998a-b2b5ad206357"><span><span>Submit application</span></span></button></footer>', '<button type="button"><span><span>Submit application</span></span></button><footer></footer>'),
+    ],
+  ];
+  for (const [name, html] of rejectedCases) {
+    assert.equal(parseLarion(html).onePageContactOnly, false, name);
+  }
+
+  const hiddenExtraButton = parseLarion(
+    larionOnePageFixtureRaw.replace('<footer>', '<button id="_r_hid_" type="button">Hidden</button><footer>'),
+    { _r_hid_: { visible: false } },
+  );
+  assert.equal(hiddenExtraButton.onePageContactOnly, false);
+});
+
+test('parseEasyApplyDialog builds sanitized outline with zero PII, tokens, or URLs and respects depth/node caps', () => {
+  const { html, refs } = withRefs(
+    larionOnePageFixtureRaw
+      .replace('Apply to LARION', 'Apply to Secret Corp')
+      .replace('Alex Example', 'Jane Secret Applicant')
+      .replace('Senior Engineer at Example Corp', '123 Secret Street, Apt 99')
+      .replace('0123456789', '+1-555-867-5309')
+      .replace(
+        '<footer>',
+        '<div id="secret-id-999" class="secret-class" componentkey="secret-ck" aria-label="Secret Name" role="secret-token-value">'
+        + '<a href="https://evil.example.com/path?token=cvk_secret12345678" role="link">Secret Link</a>'
+        + '<input id="_r_sec_" type="secret-type-value" value="secret-field-val">'
+        + '</div><footer>',
+      ),
+  );
+  const state = stateFor(refs, {
+    _r_11_: { selected: ['jane.secret@example.com'] },
+    _r_13_: { selected: ['Vietnam (+84)'] },
+    _r_15_: { value: '+1-555-867-5309' },
+    _r_sec_: { value: 'secret-field-val' },
+  });
+  const parsed = parseEasyApplyDialog(html, state);
+  const serialized = JSON.stringify(parsed.outline);
+
+  for (const forbidden of [
+    'Secret Corp',
+    'Jane Secret Applicant',
+    '123 Secret Street',
+    '555-867-5309',
+    'jane.secret@example.com',
+    'alex@example.com',
+    'evil.example.com',
+    'cvk_secret12345678',
+    'secret-id-999',
+    'secret-class',
+    'secret-ck',
+    'Secret Name',
+    'Secret Link',
+    'secret-token-value',
+    'secret-type-value',
+    'secret-field-val',
+  ]) {
+    assert.equal(serialized.includes(forbidden), false, `outline must not leak "${forbidden}"`);
+  }
+
+  assert.equal(parsed.outline.summary.isContactPage, true);
+  assert.deepEqual(parsed.outline.summary.matchedContacts, ['email', 'phoneCountry', 'phone']);
+  assert.equal(parsed.outline.truncated, false);
+
+  const flatNodes = [];
+  const walk = (node) => {
+    if (!node) return;
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item);
+      return;
+    }
+    flatNodes.push(node);
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) walk(child);
+    }
+  };
+  walk(parsed.outline.tree);
+
+  const emailNode = flatNodes.find((n) => n.contactField === 'email');
+  assert.equal(emailNode.tag, 'select');
+  assert.equal(emailNode.optionCount, 3);
+  assert.equal(emailNode.visible, true);
+  assert.equal(emailNode.disabled, false);
+  assert.equal(emailNode.region, 'dialog body');
+
+  const otherRoleNode = flatNodes.find((n) => n.role === 'other');
+  assert.ok(otherRoleNode);
+  const otherTypeInput = flatNodes.find((n) => n.unknownControl === 'input:other');
+  assert.ok(otherTypeInput);
+  assert.equal(otherTypeInput.type, 'other');
+
+  const wideHtml = `<dialog open><div>${'<button type="button">B</button>'.repeat(230)}</div></dialog>`;
+  const wideParsed = parseEasyApplyDialog(wideHtml, new Map());
+  assert.equal(wideParsed.outline.truncated, true);
+
+  const deepHtml = `<dialog open>${'<section>'.repeat(30)}<p>Deep</p>${'</section>'.repeat(30)}</dialog>`;
+  const deepParsed = parseEasyApplyDialog(deepHtml, new Map());
+  assert.equal(deepParsed.outline.truncated, true);
+});
+
+test('LINKEDIN_READ_SCRIPT records visibility for non-input Easy Apply elements without shifting primary refs', () => {
+  assert.doesNotThrow(() => new Function(LINKEDIN_READ_SCRIPT));
+
+  const makeEl = (tag, attrs = {}, opts = {}) => {
+    const attrMap = { ...attrs };
+    return {
+      tagName: tag.toUpperCase(),
+      nodeType: 1,
+      isConnected: true,
+      id: attrMap.id ?? '',
+      value: opts.value ?? '',
+      checked: opts.checked === true,
+      disabled: opts.disabled === true,
+      selectedOptions: opts.selectedOptions ?? [],
+      innerText: opts.innerText ?? '',
+      outerHTML: opts.outerHTML ?? `<${tag}></${tag}>`,
+      parentElement: opts.parentElement ?? null,
+      children: [],
+      getAttribute(k) { return Object.hasOwn(attrMap, k) ? attrMap[k] : null; },
+      setAttribute(k, v) { attrMap[k] = String(v); },
+      removeAttribute(k) { delete attrMap[k]; },
+      hasAttribute(k) { return Object.hasOwn(attrMap, k); },
+      getBoundingClientRect() { return opts.rect ?? { width: 100, height: 24 }; },
+      contains(other) { return other === this || this.children.includes(other); },
+      querySelectorAll(sel) {
+        if (sel === 'input, select, textarea, button, a[href]') return opts.primary ?? [];
+        if (sel.includes('[role]:not')) return opts.extra ?? [];
+        return [];
+      },
+      querySelector(sel) {
+        if (sel.includes('data-sdui-screen')) return opts.hasSdui ? {} : null;
+        return null;
+      },
+    };
+  };
+
+  const primaryInput = makeEl('input', { type: 'tel', id: 'p1' });
+  const roleLink = makeEl('span', { role: 'link' }, { rect: { width: 80, height: 18 } });
+  const hiddenRoleBtn = makeEl('div', { role: 'button' }, { rect: { width: 0, height: 0 } });
+  const easyDialog = makeEl('dialog', { open: '' }, {
+    hasSdui: true,
+    primary: [primaryInput],
+    extra: [primaryInput, roleLink, hiddenRoleBtn],
+    outerHTML: '<dialog open><div data-sdui-screen="easyapply"></div></dialog>',
+  });
+
+  const globals = {
+    location: { href: 'https://www.linkedin.com/jobs/view/4000000001/' },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible' }),
+    document: {
+      title: 'Test Job',
+      querySelectorAll(sel) {
+        if (sel === '[data-cv-apply-ref]') return [];
+        if (sel.startsWith('dialog[open]')) return [easyDialog];
+        return [];
+      },
+      querySelector() { return null; },
+    },
+  };
+  const fn = new Function(...Object.keys(globals), `return ${LINKEDIN_READ_SCRIPT};`);
+  const parsed = JSON.parse(fn(...Object.values(globals)));
+  assert.equal(parsed.state.length, 3);
+  assert.deepEqual(
+    parsed.state.map((s) => ({ ref: s.ref, tag: s.tag, visible: s.visible })),
+    [
+      { ref: '1', tag: 'input', visible: true },
+      { ref: '2', tag: 'span', visible: true },
+      { ref: '3', tag: 'div', visible: false },
+    ],
+  );
 });

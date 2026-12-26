@@ -51,6 +51,7 @@ export const SAME_COMPANY_DAYS = 30;
 export const MAX_REVIEW_NOTES = 500;
 export const AUTO_REVIEW_FILE = 'auto-review.json';
 export const FILL_TRACE_FILE = 'fill-trace.json';
+export const DIALOG_OUTLINE_FILE = 'dialog-outline.json';
 export const SEND_APPROVAL_FILE = 'send-approval.json';
 export const REVIEW_CONTENT_FILE = 'review.json';
 export const MAX_PDF_BYTES = 10 * 1024 * 1024;

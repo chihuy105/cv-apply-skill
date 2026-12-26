@@ -239,6 +239,25 @@ export const LINKEDIN_READ_SCRIPT = String.raw`(() => {
       });
     }
   }
+  if (easy && state.length < 600) {
+    for (const element of easy.querySelectorAll('[role]:not([role="presentation"]):not([role="none"]), [contenteditable], fieldset, iframe, progress')) {
+      if (state.length >= 600) break;
+      if (element.hasAttribute('data-cv-apply-ref')) continue;
+      const ref = mark(element);
+      const tag = element.tagName.toLowerCase();
+      state.push({
+        ref,
+        tag,
+        type: tag,
+        id: '',
+        value: '',
+        checked: false,
+        selected: [],
+        disabled: element.disabled === true || element.getAttribute('aria-disabled') === 'true',
+        visible: shown(element),
+      });
+    }
+  }
   const inDialog = (element) => dialogs.some((dialog) => dialog.contains(element));
   const applyButtons = Array.from(document.querySelectorAll('button[aria-label="Easy Apply to this job"]')).filter((element) => !inDialog(element) && shown(element));
   const applyButton = { count: applyButtons.length, ref: applyButtons.length === 1 ? mark(applyButtons[0]) : '' };
@@ -802,6 +821,319 @@ function followRowText(ctrl) {
 
 const CONSENT_CONTROL_RE = /\b(?:privacy|policy|terms|conditions|consent|agree|accept|acknowledge|gdpr|data\s+protection|personal\s+data|confidential|nda)\b/i;
 
+const SAFE_ARIA_ROLES = new Set([
+  'alert', 'alertdialog', 'application', 'article', 'banner', 'button', 'cell', 'checkbox', 'columnheader',
+  'combobox', 'complementary', 'contentinfo', 'definition', 'dialog', 'directory', 'document', 'feed',
+  'figure', 'form', 'grid', 'gridcell', 'group', 'heading', 'img', 'link', 'list', 'listbox', 'listitem',
+  'log', 'main', 'marquee', 'math', 'menu', 'menubar', 'menuitem', 'menuitemcheckbox', 'menuitemradio',
+  'navigation', 'none', 'note', 'option', 'presentation', 'progressbar', 'radio', 'radiogroup', 'region',
+  'row', 'rowgroup', 'rowheader', 'scrollbar', 'search', 'searchbox', 'separator', 'slider', 'spinbutton',
+  'status', 'switch', 'tab', 'table', 'tablist', 'tabpanel', 'term', 'textbox', 'timer', 'toolbar',
+  'tooltip', 'tree', 'treegrid', 'treeitem',
+]);
+
+const SAFE_INPUT_TYPES = new Set([
+  'button', 'checkbox', 'color', 'date', 'datetime-local', 'email', 'file', 'hidden', 'image', 'month',
+  'number', 'password', 'radio', 'range', 'reset', 'search', 'submit', 'tel', 'text', 'time', 'url', 'week',
+]);
+
+const SAFE_QUESTION_KINDS = new Set(['text', 'number', 'single-choice', 'multi-choice', 'yes-no', 'checkbox']);
+
+const OUTLINE_STRUCTURAL_TAGS = new Set([
+  'dialog', 'header', 'footer', 'form', 'section', 'main', 'nav', 'fieldset', 'legend', 'label',
+  'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'figure', 'img', 'svg', 'progress', 'iframe',
+  'ul', 'ol', 'li', 'input', 'select', 'textarea', 'button', 'a',
+]);
+
+const OUTLINE_CONTROL_TAGS = new Set(['input', 'select', 'textarea', 'button', 'a', 'iframe', 'fieldset', 'progress']);
+const MAX_OUTLINE_NODES = 200;
+const MAX_OUTLINE_DEPTH = 24;
+
+function sanitizeRole(raw) {
+  const token = cleanText(String(raw ?? '')).toLowerCase();
+  if (!token) return '';
+  return SAFE_ARIA_ROLES.has(token) ? token : 'other';
+}
+
+function sanitizeInputType(raw, fallback = '') {
+  const token = cleanText(String(raw ?? '')).toLowerCase();
+  if (!token) return fallback;
+  return SAFE_INPUT_TYPES.has(token) ? token : 'other';
+}
+
+function sanitizeTag(tag) {
+  const t = String(tag ?? '').toLowerCase();
+  return /^[a-z][a-z0-9:-]{0,30}$/.test(t) ? t : 'unknown';
+}
+
+function describeExtraQuestions(questions) {
+  if (!questions || questions.length === 0) return null;
+  const kinds = [];
+  for (const q of questions) {
+    const kind = SAFE_QUESTION_KINDS.has(q?.kind) ? q.kind : 'other';
+    if (!kinds.includes(kind)) kinds.push(kind);
+  }
+  const noun = questions.length === 1 ? '1 extra question field' : `${questions.length} extra question fields`;
+  return `${noun} (${kinds.join(', ')})`;
+}
+
+function describeUnknownControl(detail) {
+  let noun;
+  if (detail.tag === 'input') {
+    if (detail.type === 'file') noun = 'file upload input';
+    else if (detail.type === 'checkbox') noun = 'checkbox';
+    else if (detail.type === 'radio') noun = 'radio button';
+    else if (detail.type === 'submit') noun = 'submit input';
+    else if (detail.type === 'button') noun = 'button input';
+    else if (detail.type === 'other') noun = 'input';
+    else noun = `${detail.type || 'text'} input`;
+  } else if (detail.tag === 'select') {
+    noun = 'dropdown';
+  } else if (detail.tag === 'textarea') {
+    noun = 'text area';
+  } else if (detail.tag === 'fieldset') {
+    noun = 'field group';
+  } else if (detail.tag === 'iframe') {
+    noun = 'embedded frame';
+  } else if (detail.tag === 'button') {
+    noun = detail.code === 'button:no-ref' ? 'untracked footer button' : 'button';
+  } else if (detail.code === 'contenteditable') {
+    noun = 'editable text area';
+  } else if (detail.code.startsWith('role:')) {
+    const roleMap = {
+      link: 'link',
+      button: 'button',
+      checkbox: 'checkbox',
+      radio: 'radio button',
+      radiogroup: 'radio group',
+      switch: 'switch',
+      textbox: 'text box',
+      searchbox: 'search box',
+      combobox: 'combobox',
+      listbox: 'listbox',
+      slider: 'slider',
+      spinbutton: 'spinbutton',
+      tab: 'tab',
+      menuitem: 'menu item',
+      option: 'option',
+    };
+    noun = roleMap[detail.role] ?? 'interactive control';
+  } else {
+    noun = 'control';
+  }
+  const adj = detail.visible === false ? 'hidden ' : detail.disabled === true ? 'disabled ' : '';
+  const lead = `${adj}${noun}`;
+  const article = /^[aeiou]/i.test(lead) ? 'an' : 'a';
+  return `${article} ${lead} in the ${detail.region}`;
+}
+
+function describeUnknownControls(details) {
+  if (!details || details.length === 0) return null;
+  const unique = [];
+  const seen = new Set();
+  for (const detail of details) {
+    const phrase = describeUnknownControl(detail);
+    if (!seen.has(phrase)) {
+      seen.add(phrase);
+      unique.push(phrase);
+    }
+  }
+  if (unique.length === 0) return null;
+  if (unique.length === 1) return `an unexpected control: ${unique[0]}`;
+  if (unique.length <= 5) return `unexpected controls: ${unique.join(', ')}`;
+  return `unexpected controls: ${unique.slice(0, 5).join(', ')}, and ${unique.length - 5} more`;
+}
+
+function buildDialogOutline({
+  root,
+  lazy,
+  profileCardRoots,
+  contactKindByNode,
+  unknownSafeByNode,
+  dismissBtn,
+  uploadBtn,
+  matchedFollowCtrl,
+  stateByRef,
+  regionOf,
+  summary,
+}) {
+  let rawTruncated = false;
+
+  const collapse = (node, rawDepth) => {
+    if (!node || node.tag === '#text' || node.tag === 'script' || node.tag === 'style' || node.tag === 'option') {
+      return [];
+    }
+    if (rawDepth >= 120) {
+      rawTruncated = true;
+      return [];
+    }
+
+    const tag = sanitizeTag(node.tag);
+    const role = sanitizeRole(node.attrs.role ?? '');
+    const easyApplyScreen = /easyapply/i.test(node.attrs['data-sdui-screen'] ?? '');
+    const lazyColumn = node === lazy;
+    const profileCard = profileCardRoots.has(node);
+    const dismissButton = node === dismissBtn;
+    const hasDismissAttr = 'data-dialog-dismiss' in node.attrs;
+    const footerBtnText = node.tag === 'button' ? textOf(node) : '';
+    const submitButton = node.tag === 'button' && Boolean(closest(node, (p) => p.tag === 'footer')) && footerBtnText === SUBMIT_TEXT;
+    const advanceOrBackButton = node.tag === 'button' && (ADVANCE_TEXTS.includes(footerBtnText) || footerBtnText === 'Back');
+    const uploadButton = node === uploadBtn;
+    const followCheckbox = Boolean(matchedFollowCtrl && node === matchedFollowCtrl);
+    const contentEditable = 'contenteditable' in node.attrs && cleanText(node.attrs.contenteditable).toLowerCase() !== 'false';
+    const hasHref = node.tag === 'a' && Boolean(node.attrs.href);
+    const hiddenAttr = 'hidden' in node.attrs;
+    const ariaHidden = cleanText(node.attrs['aria-hidden'] ?? '').toLowerCase() === 'true';
+    const required = 'required' in node.attrs || cleanText(node.attrs['aria-required'] ?? '').toLowerCase() === 'true';
+    const ref = node.attrs['data-cv-apply-ref'] ?? '';
+    const hasRef = Boolean(ref);
+    const contactField = contactKindByNode.get(node) ?? null;
+    const unknownControl = unknownSafeByNode.get(node) ?? null;
+
+    const keptChildren = [];
+    if (node.tag !== 'svg' && Array.isArray(node.children)) {
+      for (const child of node.children) {
+        for (const k of collapse(child, rawDepth + 1)) keptChildren.push(k);
+      }
+    }
+
+    const hasFlag =
+      easyApplyScreen ||
+      lazyColumn ||
+      profileCard ||
+      dismissButton ||
+      hasDismissAttr ||
+      submitButton ||
+      advanceOrBackButton ||
+      uploadButton ||
+      followCheckbox ||
+      contentEditable ||
+      hasHref ||
+      hiddenAttr ||
+      ariaHidden ||
+      required ||
+      hasRef ||
+      Boolean(contactField) ||
+      Boolean(unknownControl);
+
+    const keep = OUTLINE_STRUCTURAL_TAGS.has(node.tag) || role !== '' || hasFlag;
+    if (!keep) {
+      if (keptChildren.length === 0) return [];
+      if (keptChildren.length === 1) return keptChildren;
+    }
+
+    const entry = { tag };
+    if (role) entry.role = role;
+    if (node.tag === 'input' || node.tag === 'button') {
+      entry.type = sanitizeInputType(node.attrs.type ?? '', node.tag === 'input' ? 'text' : 'button');
+    }
+    const isControl = OUTLINE_CONTROL_TAGS.has(node.tag) || role !== '' || contentEditable;
+    const st = hasRef ? stateByRef.get(ref) ?? null : null;
+    if (st) {
+      entry.visible = st.visible === true;
+      entry.disabled = st.disabled === true;
+    } else if (hasRef || isControl) {
+      entry.visible = null;
+      if (['input', 'select', 'textarea', 'button'].includes(node.tag) || role !== '') {
+        entry.disabled = 'disabled' in node.attrs || cleanText(node.attrs['aria-disabled'] ?? '').toLowerCase() === 'true';
+      }
+    }
+    if (contactField) entry.contactField = contactField;
+    if (unknownControl) entry.unknownControl = unknownControl;
+    if (isControl || unknownControl || contactField) {
+      entry.region = regionOf(node);
+    }
+    if (easyApplyScreen) entry.easyApplyScreen = true;
+    if (lazyColumn) entry.lazyColumn = true;
+    if (profileCard) entry.profileCard = true;
+    if (dismissButton) entry.dismissButton = true;
+    if (hasDismissAttr) entry.hasDismissAttr = true;
+    if (submitButton) entry.submitButton = true;
+    if (advanceOrBackButton) entry.advanceOrBackButton = true;
+    if (uploadButton) entry.uploadButton = true;
+    if (followCheckbox) entry.followCheckbox = true;
+    if (contentEditable) entry.contentEditable = true;
+    if (hasHref) entry.hasHref = true;
+    if (hiddenAttr) entry.hiddenAttr = true;
+    if (ariaHidden) entry.ariaHidden = true;
+    if (required) entry.required = true;
+    if (hasRef) entry.hasRef = true;
+    if (node.tag === 'select') {
+      entry.optionCount = findAll(node, (n) => n.tag === 'option').length;
+    }
+    if (keptChildren.length > 0) entry.children = keptChildren;
+    return [entry];
+  };
+
+  const collapsedRoots = [];
+  for (const child of root.children ?? []) {
+    for (const item of collapse(child, 0)) collapsedRoots.push(item);
+  }
+
+  let nodeCount = 0;
+  let truncated = rawTruncated;
+  const trimNode = (node, depth) => {
+    if (depth >= MAX_OUTLINE_DEPTH || nodeCount >= MAX_OUTLINE_NODES) {
+      truncated = true;
+      return null;
+    }
+    nodeCount += 1;
+    const out = { ...node };
+    if (Array.isArray(node.children)) {
+      const nextChildren = [];
+      for (const child of node.children) {
+        const trimmed = trimNode(child, depth + 1);
+        if (trimmed) nextChildren.push(trimmed);
+      }
+      if (nextChildren.length > 0) out.children = nextChildren;
+      else delete out.children;
+    }
+    return out;
+  };
+
+  const trimmedRoots = [];
+  for (const item of collapsedRoots) {
+    const trimmed = trimNode(item, 0);
+    if (trimmed) trimmedRoots.push(trimmed);
+  }
+
+  const tree = trimmedRoots.length === 0 ? null : trimmedRoots.length === 1 ? trimmedRoots[0] : trimmedRoots;
+  return { summary, tree, truncated };
+}
+
+export function formatNonReviewStop(dialog, { pageIndex = null, expectReviewHeading = false } = {}) {
+  if (!dialog) {
+    return {
+      reason: "LinkedIn's last Easy Apply page is not its Review your application page (no Easy Apply dialog is open); nothing was sent.",
+      failedChecks: ['no-dialog'],
+      failedCheckReasons: ['no Easy Apply dialog is open'],
+    };
+  }
+  if (expectReviewHeading && dialog.final !== true) {
+    return {
+      reason: "LinkedIn's last Easy Apply page is not its Review your application page (footer has no Submit application button); nothing was sent.",
+      failedChecks: ['has-submit-button'],
+      failedCheckReasons: ['footer has no Submit application button'],
+    };
+  }
+  const failed = (dialog.onePageChecks ?? [])
+    .filter((entry) => !entry.ok)
+    .map((entry) => ({ name: entry.name, detail: entry.detail }));
+  if (Number.isInteger(pageIndex) && pageIndex > 0) {
+    failed.push({ name: 'first-page', detail: 'not the first page of the Easy Apply dialog' });
+  }
+  if (failed.length === 0) {
+    failed.push({ name: 'not-review-page', detail: 'page has no Review your application heading' });
+  }
+  const failedChecks = failed.map((entry) => entry.name);
+  const failedCheckReasons = failed.map((entry) => entry.detail).filter(Boolean);
+  return {
+    reason: `LinkedIn's last Easy Apply page is not its Review your application page (${failedCheckReasons.join('; ')}); nothing was sent.`,
+    failedChecks,
+    failedCheckReasons,
+  };
+}
+
 export function parseEasyApplyDialog(html, stateByRef = new Map()) {
   const root = parseHtml(html);
   const byId = new Map();
@@ -831,10 +1163,11 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
 
   const lazy = findAll(root, (n) => n.attrs['data-testid'] === 'lazy-column')[0] || null;
   let stepTitle = '';
+  let titleNode = null;
   if (lazy) {
     const firstH3 = findAll(lazy, (n) => n.tag === 'h3')[0];
     const firstP = findAll(lazy, (n) => n.tag === 'p')[0];
-    const titleNode = firstH3 || firstP;
+    titleNode = firstH3 || firstP || null;
     if (titleNode) stepTitle = textOf(titleNode).replace(/\*$/, '').trim();
   }
 
@@ -874,6 +1207,7 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
   const isContactPage = /^contact info$/i.test(stepTitle);
   const contact = { email: null, phoneCountry: null, phone: null };
   const contactFields = [];
+  const contactKindByNode = new Map();
   const duplicateContactsByKind = new Map();
   const recordDuplicateContact = (kind, firstLabel, nextLabel) => {
     let entry = duplicateContactsByKind.get(kind);
@@ -909,6 +1243,7 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
             disabled: isRefDisabled(ref),
           };
           contactFields.push({ key: 'linkedin-email', label: cleanLabel, ctrl });
+          contactKindByNode.set(ctrl, 'email');
           claimedRefs.add(ref);
           allowedOnePageNodes.add(ctrl);
           for (const opt of findAll(ctrl, (n) => n.tag === 'option')) allowedOnePageNodes.add(opt);
@@ -927,6 +1262,7 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
             disabled: isRefDisabled(ref),
           };
           contactFields.push({ key: 'linkedin-phone-country', label: cleanLabel, ctrl });
+          contactKindByNode.set(ctrl, 'phoneCountry');
           claimedRefs.add(ref);
           allowedOnePageNodes.add(ctrl);
           for (const opt of findAll(ctrl, (n) => n.tag === 'option')) allowedOnePageNodes.add(opt);
@@ -946,6 +1282,7 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
               disabled: isRefDisabled(ref),
             };
             contactFields.push({ key: 'linkedin-phone', label: cleanLabel, ctrl });
+            contactKindByNode.set(ctrl, 'phone');
             claimedRefs.add(ref);
             allowedOnePageNodes.add(ctrl);
           } else {
@@ -956,6 +1293,54 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
     }
   }
   const duplicateContacts = [...duplicateContactsByKind.values()];
+
+  const profileCardRoots = new Set();
+  if (isContactPage && lazy && titleNode) {
+    const contactIds = new Set([...contactKindByNode.keys()].map((n) => n.attrs.id).filter(Boolean));
+    const contactLabelNodes = new Set(findAll(root, (n) => n.tag === 'label' && Boolean(n.attrs.for) && contactIds.has(n.attrs.for)));
+    let container = null;
+    if (contactKindByNode.size > 0) {
+      for (let cur = titleNode.parent; cur && cur.tag !== '#root'; cur = cur.parent) {
+        if (cur !== lazy && !closest(cur, (p) => p === lazy)) break;
+        if (findAll(cur, (n) => contactKindByNode.has(n)).length > 0) {
+          container = cur;
+          break;
+        }
+        if (cur === lazy) break;
+      }
+    }
+    if (!container) container = titleNode.parent;
+    if (container && (container === lazy || closest(container, (p) => p === lazy))) {
+      const elementChildren = container.children.filter((c) => c.tag !== '#text');
+      const titleIdx = elementChildren.findIndex((c) => c === titleNode || Boolean(closest(titleNode, (p) => p === c)));
+      if (titleIdx !== -1) {
+        let candidates;
+        if (contactKindByNode.size > 0) {
+          const contactIdx = elementChildren.findIndex(
+            (c, idx) => idx > titleIdx && findAll(c, (n) => contactKindByNode.has(n) || contactLabelNodes.has(n)).length > 0,
+          );
+          candidates = contactIdx > titleIdx + 1 ? elementChildren.slice(titleIdx + 1, contactIdx) : [];
+        } else {
+          candidates = elementChildren.slice(titleIdx + 1, titleIdx + 2);
+        }
+        for (const sib of candidates) {
+          if (findAll(sib, (n) => n.tag === 'input' || n.tag === 'select' || n.tag === 'textarea' || n.tag === 'fieldset').length === 0) {
+            profileCardRoots.add(sib);
+          }
+        }
+      }
+    }
+  }
+
+  const regionOf = (node) => {
+    if (closest(node, (p) => p.tag === 'header')) return 'header';
+    if (closest(node, (p) => p.tag === 'footer')) return 'footer';
+    if (closest(node, (p) => profileCardRoots.has(p))) return 'profile card';
+    if (closest(node, (p) => p === lazy || p.attrs['data-testid'] === 'dialog-content' || 'data-sdui-screen' in p.attrs)) {
+      return 'dialog body';
+    }
+    return 'dialog';
+  };
 
   const resume = parseResumeSection(root, stateByRef, claimedRefs);
 
@@ -1191,36 +1576,61 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
   }
 
   const unknownControls = [];
+  const unknownControlDetails = [];
+  const unknownSafeByNode = new Map();
+  const addUnknownControl = (node, code, safeCode, { role = '', type = '' } = {}) => {
+    unknownControls.push(code);
+    if (!unknownSafeByNode.has(node)) unknownSafeByNode.set(node, safeCode);
+    const ref = node.attrs['data-cv-apply-ref'] ?? '';
+    const st = ref ? stateByRef.get(ref) ?? null : null;
+    const visible = st ? st.visible === true : (('hidden' in node.attrs || cleanText(node.attrs['aria-hidden'] ?? '').toLowerCase() === 'true') ? false : null);
+    const disabled = st ? st.disabled === true : ('disabled' in node.attrs || cleanText(node.attrs['aria-disabled'] ?? '').toLowerCase() === 'true');
+    unknownControlDetails.push({
+      code: safeCode,
+      tag: sanitizeTag(node.tag),
+      role: sanitizeRole(role),
+      type: sanitizeInputType(type),
+      visible,
+      disabled,
+      region: regionOf(node),
+    });
+  };
   for (const node of findAll(root, () => true)) {
     if (node.tag === 'input') {
       const type = cleanText(node.attrs.type ?? 'text').toLowerCase() || 'text';
       if (type !== 'hidden' && !allowedOnePageNodes.has(node)) {
-        unknownControls.push(`input:${type}`);
+        const safeType = sanitizeInputType(type, 'text');
+        addUnknownControl(node, `input:${type}`, `input:${safeType}`, { type: safeType });
       }
       continue;
     }
     if (node.tag === 'select') {
-      if (!allowedOnePageNodes.has(node)) unknownControls.push('select');
+      if (!allowedOnePageNodes.has(node)) addUnknownControl(node, 'select', 'select');
       continue;
     }
     if (node.tag === 'textarea' || node.tag === 'fieldset' || node.tag === 'iframe') {
-      unknownControls.push(node.tag);
+      addUnknownControl(node, node.tag, node.tag);
       continue;
     }
     if (node.tag === 'button') {
       if (node !== dismissBtn && !closest(node, (p) => p.tag === 'footer')) {
-        unknownControls.push('button');
+        addUnknownControl(node, 'button', 'button');
       } else if (closest(node, (p) => p.tag === 'footer') && !allowedOnePageNodes.has(node)) {
-        unknownControls.push('button:no-ref');
+        addUnknownControl(node, 'button:no-ref', 'button:no-ref');
       }
       continue;
     }
     const role = cleanText(node.attrs.role ?? '').toLowerCase();
-    if (role && (INTERACTIVE_ROLES.has(role) || role === 'radiogroup' || role === 'searchbox') && !allowedOnePageNodes.has(node)) {
-      unknownControls.push(`role:${role}`);
+    const isNativeLinkRole = role === 'link' && (
+      (node.tag === 'a' && Boolean(node.attrs.href)) ||
+      (node.tag === 'span' && Boolean(closest(node.parent, (p) => p.tag === 'a' && Boolean(p.attrs.href))))
+    );
+    if (role && !isNativeLinkRole && (INTERACTIVE_ROLES.has(role) || role === 'radiogroup' || role === 'searchbox') && !allowedOnePageNodes.has(node)) {
+      const safeRole = sanitizeRole(role);
+      addUnknownControl(node, `role:${role}`, `role:${safeRole}`, { role: safeRole });
     }
     if ('contenteditable' in node.attrs && cleanText(node.attrs.contenteditable).toLowerCase() !== 'false') {
-      unknownControls.push('contenteditable');
+      addUnknownControl(node, 'contenteditable', 'contenteditable');
     }
   }
 
@@ -1233,26 +1643,72 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
   const screenText = screen ? textOf(screen, (n) => n.attrs.role === 'status' || 'aria-live' in n.attrs).slice(0, 20000) : '';
   const text = textOf(root).slice(0, 20000);
   const final = footer.some((btn) => btn.text === SUBMIT_TEXT);
-  const onePageContactOnly =
-    review !== true &&
-    final === true &&
-    (pages === null || (pages.current === 1 && pages.total === 1)) &&
-    isContactPage &&
-    duplicateContacts.length === 0 &&
-    footer.length === 1 &&
-    footer[0].text === SUBMIT_TEXT &&
-    footer[0].visible === true &&
-    footer[0].disabled !== true &&
-    !hasAdvanceOrBackButton &&
-    contact.email !== null &&
-    contact.email.visible === true &&
-    contact.email.disabled !== true &&
-    (!contact.phoneCountry || (contact.phoneCountry.visible === true && contact.phoneCountry.disabled !== true)) &&
-    (!contact.phone || (contact.phone.visible === true && contact.phone.disabled !== true)) &&
-    resume === null &&
-    uploadRef === null &&
-    questions.length === 0 &&
-    unknownControls.length === 0;
+  const submitBtn = footer.find((btn) => btn.text === SUBMIT_TEXT) ?? null;
+
+  const makeCheck = (name, ok, detail) => ({ name, ok: Boolean(ok), detail: ok ? null : detail });
+  const onePageChecks = [
+    makeCheck('not-review-page', review !== true, 'page has a Review your application heading'),
+    makeCheck('has-submit-button', final === true, 'footer has no Submit application button'),
+    makeCheck(
+      'single-page-indicator',
+      pages === null || (pages.current === 1 && pages.total === 1),
+      pages ? `page counter shows ${pages.current}/${pages.total} pages instead of 1/1` : null,
+    ),
+    makeCheck('contact-info-step', isContactPage, 'step heading is not Contact info'),
+    makeCheck('no-duplicate-contacts', duplicateContacts.length === 0, 'more than one contact field of the same kind'),
+    makeCheck(
+      'single-footer-button',
+      footer.length === 1,
+      footer.length === 0 ? 'footer has no buttons' : `footer has ${footer.length} buttons instead of 1`,
+    ),
+    makeCheck('submit-button-visible', !submitBtn || submitBtn.visible === true, 'Submit application button is not visible'),
+    makeCheck('submit-button-enabled', !submitBtn || submitBtn.disabled !== true, 'Submit application button is disabled'),
+    makeCheck('no-advance-or-back-button', !hasAdvanceOrBackButton, 'page has a Next, Review, Continue or Back button'),
+    makeCheck('email-contact-present', contact.email !== null, 'no recognised Email contact dropdown'),
+    makeCheck('email-contact-visible', !contact.email || contact.email.visible === true, 'Email contact field is not visible'),
+    makeCheck('email-contact-enabled', !contact.email || contact.email.disabled !== true, 'Email contact field is disabled'),
+    makeCheck('phone-country-visible', !contact.phoneCountry || contact.phoneCountry.visible === true, 'Phone country code field is not visible'),
+    makeCheck('phone-country-enabled', !contact.phoneCountry || contact.phoneCountry.disabled !== true, 'Phone country code field is disabled'),
+    makeCheck('phone-contact-visible', !contact.phone || contact.phone.visible === true, 'Phone contact field is not visible'),
+    makeCheck('phone-contact-enabled', !contact.phone || contact.phone.disabled !== true, 'Phone contact field is disabled'),
+    makeCheck('no-resume-section', resume === null, 'page has a Resume section'),
+    makeCheck('no-upload-button', uploadRef === null, 'page has an Upload resume button'),
+    makeCheck('no-extra-questions', questions.length === 0, describeExtraQuestions(questions)),
+    makeCheck('no-unknown-controls', unknownControls.length === 0, describeUnknownControls(unknownControlDetails)),
+  ];
+
+  const onePageFailedChecks = onePageChecks.filter((c) => !c.ok).map((c) => c.name);
+  const onePageFailureReasons = onePageChecks.filter((c) => !c.ok).map((c) => c.detail).filter(Boolean);
+  const onePageContactOnly = onePageFailedChecks.length === 0;
+
+  const outline = buildDialogOutline({
+    root,
+    lazy,
+    profileCardRoots,
+    contactKindByNode,
+    unknownSafeByNode,
+    dismissBtn,
+    uploadBtn,
+    matchedFollowCtrl: follow ? followCtrl : null,
+    stateByRef,
+    regionOf,
+    summary: {
+      review,
+      final,
+      isContactPage,
+      pages: pages ? { current: pages.current, total: pages.total } : null,
+      footerButtonCount: footer.length,
+      hasDismissButton: Boolean(dismissBtn),
+      hasResumeSection: resume !== null,
+      hasUploadButton: uploadRef !== null,
+      hasFollowCheckbox: follow !== null,
+      duplicateContactCount: duplicateContacts.length,
+      questionCount: questions.length,
+      unknownControlCount: unknownControls.length,
+      matchedContacts: ['email', 'phoneCountry', 'phone'].filter((k) => Boolean(contact[k])),
+    },
+  });
+
   const contactLabels = [contact.email, contact.phoneCountry, contact.phone].filter(Boolean).map((item) => item.label).sort();
   const pageKey = JSON.stringify([progress, pages, stepTitle, contactLabels, resume ? 'resume' : '', questions.map((q) => q.key).sort()]);
 
@@ -1271,7 +1727,11 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
     follow,
     questions,
     unknownControls,
+    onePageChecks,
+    onePageFailedChecks,
+    onePageFailureReasons,
     onePageContactOnly,
+    outline,
     errors,
     fieldErrors,
     alertsInside,
