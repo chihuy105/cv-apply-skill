@@ -31,7 +31,11 @@ export function isOnePageLinkedInShape(shape) {
 export const ADVANCE_TEXTS = ['Next', 'Review', 'Continue'];
 export const SUBMIT_TEXT = 'Submit application';
 export const UPLOAD_BUTTON_TEXT = 'Upload resume';
+export const UPLOADING_BUTTON_TEXT = 'Uploading';
 export const RESUME_UPLOADED_NOTICE_TEXT = 'Resume uploaded successfully';
+
+const isUploadingButtonText = (text) =>
+  text === UPLOADING_BUTTON_TEXT || text === `${UPLOADING_BUTTON_TEXT}...` || text === `${UPLOADING_BUTTON_TEXT}…`;
 export const EASY_APPLY_LABEL = 'Easy Apply to this job';
 export const DISCARD_HEADING = 'Save this application?';
 export const LINKEDIN_NO_REVIEW = 'cv-apply does not read a filled LinkedIn application again; run apply abort <jobId>, then apply fill <jobId> for a new review.';
@@ -1387,6 +1391,11 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
   const footerButtons = findAll(root, (n) => n.tag === 'button' && Boolean(n.attrs['data-cv-apply-ref']) && Boolean(closest(n, (p) => p.tag === 'footer')));
   const isRefVisible = (ref) => (stateByRef.size === 0 ? true : stateByRef.get(ref)?.visible === true);
   const isRefDisabled = (ref) => stateByRef.get(ref)?.disabled === true;
+  const isNodeDisabled = (node) => {
+    const ref = node.attrs['data-cv-apply-ref'] ?? '';
+    if (ref && stateByRef.has(ref)) return stateByRef.get(ref)?.disabled === true;
+    return 'disabled' in node.attrs || cleanText(node.attrs['aria-disabled'] ?? '').toLowerCase() === 'true';
+  };
   const selectOptions = (ctrl) =>
     findAll(ctrl, (n) => n.tag === 'option' && (n.attrs.value ?? '') !== '' && !('disabled' in n.attrs))
       .map((opt) => textOf(opt))
@@ -1401,8 +1410,24 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
     root,
     (n) => n.tag === 'button' && Boolean(n.attrs['data-cv-apply-ref']) && !closest(n, (p) => p.tag === 'footer') && textOf(n) === UPLOAD_BUTTON_TEXT,
   );
+  const uploadingBtns = findAll(
+    root,
+    (n) =>
+      n.tag === 'button' &&
+      Boolean(n.attrs['data-cv-apply-ref']) &&
+      !closest(n, (p) => p.tag === 'footer') &&
+      isNodeDisabled(n) &&
+      isRefVisible(n.attrs['data-cv-apply-ref']) &&
+      isUploadingButtonText(textOf(n, (c) => c.tag === 'svg')),
+  );
   const uploadBtn = uploadBtns[0] ?? null;
   const uploadRef = uploadBtn ? uploadBtn.attrs['data-cv-apply-ref'] : null;
+  const activeUploadBtn =
+    uploadBtns.length === 1 && uploadingBtns.length === 0
+      ? uploadBtns[0]
+      : uploadBtns.length === 0 && uploadingBtns.length === 1
+        ? uploadingBtns[0]
+        : null;
 
   const labelsByFor = labelForMap(root);
   const claimedRefs = new Set();
@@ -1550,10 +1575,11 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
 
   const resumeSection = parseResumeSection(root, stateByRef, claimedRefs);
   const resume = resumeSection ? { rows: resumeSection.rows, uploadSlotEmpty: resumeSection.uploadSlotEmpty } : null;
-  const hasRecognisedResumeSection = Boolean(resumeSection && resumeSection.fieldsetCount === 1 && uploadBtns.length === 1 && uploadBtn);
+  const hasRecognisedResumeSection = Boolean(resumeSection && resumeSection.fieldsetCount === 1 && activeUploadBtn);
+  const resumeUploading = Boolean(hasRecognisedResumeSection && uploadingBtns.length === 1 && activeUploadBtn === uploadingBtns[0]);
   if (hasRecognisedResumeSection) {
     for (const node of resumeSection.allowedNodes) allowedOnePageNodes.add(node);
-    allowedOnePageNodes.add(uploadBtn);
+    allowedOnePageNodes.add(activeUploadBtn);
     const isSafeResumeContainer = (node) => {
       if (!node || node === root || node.tag === '#root' || node === lazy) return false;
       if (node.tag === 'dialog' || node.attrs['data-testid'] === 'dialog' || node.attrs['data-testid'] === 'dialog-content') return false;
@@ -1566,11 +1592,11 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
     };
     let resumeSectionContainer = null;
     for (let cur = resumeSection.fieldset.parent; cur && cur.tag !== '#root'; cur = cur.parent) {
-      if (!closest(uploadBtn, (p) => p === cur)) continue;
+      if (!closest(activeUploadBtn, (p) => p === cur)) continue;
       if (isSafeResumeContainer(cur)) resumeSectionContainer = cur;
       break;
     }
-    const uploadContainer = isSafeResumeContainer(uploadBtn.parent) ? uploadBtn.parent : null;
+    const uploadContainer = isSafeResumeContainer(activeUploadBtn.parent) ? activeUploadBtn.parent : null;
     const candidateFileInputs = findAll(
       root,
       (n) =>
@@ -1977,14 +2003,19 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
     makeCheck('phone-contact-visible', !contact.phone || contact.phone.visible === true, 'Phone contact field is not visible'),
     makeCheck('phone-contact-enabled', !contact.phone || contact.phone.disabled !== true, 'Phone contact field is disabled'),
   ];
+  const activeUploadRef = activeUploadBtn ? activeUploadBtn.attrs['data-cv-apply-ref'] : null;
   const resumeChecks = hasRecognisedResumeSection
     ? [
-        makeCheck('upload-button-visible', isRefVisible(uploadRef) === true, 'Upload resume button is not visible'),
-        makeCheck('upload-button-enabled', isRefDisabled(uploadRef) !== true, 'Upload resume button is disabled'),
+        makeCheck('upload-button-visible', isRefVisible(activeUploadRef) === true, 'Upload resume button is not visible'),
+        makeCheck(
+          'upload-button-enabled',
+          !resumeUploading && isRefDisabled(activeUploadRef) !== true,
+          resumeUploading ? 'Upload resume button is still uploading' : 'Upload resume button is disabled',
+        ),
       ]
     : [
         makeCheck('no-resume-section', resume === null, 'page has a Resume section'),
-        makeCheck('no-upload-button', uploadRef === null, 'page has an Upload resume button'),
+        makeCheck('no-upload-button', uploadRef === null && uploadingBtns.length === 0, 'page has an Upload resume button'),
       ];
   const onePageChecks = [
     ...sharedOnePageChecks,
@@ -2006,7 +2037,7 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
     contactKindByNode,
     unknownSafeByNode,
     dismissBtn,
-    uploadBtn,
+    uploadBtn: activeUploadBtn,
     matchedFollowCtrl: follow ? followCtrl : null,
     savedRowItems: resumeSection?.savedRowItems ?? null,
     stateByRef,
@@ -2019,7 +2050,8 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
       footerButtonCount: footer.length,
       hasDismissButton: Boolean(dismissBtn),
       hasResumeSection: resume !== null,
-      hasUploadButton: uploadRef !== null,
+      hasUploadButton: activeUploadBtn !== null,
+      resumeUploading,
       hasFollowCheckbox: follow !== null,
       duplicateContactCount: duplicateContacts.length,
       questionCount: questions.length,
@@ -2040,6 +2072,7 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
     dismissRef,
     footer,
     uploadRef,
+    resumeUploading,
     contact,
     duplicateContacts,
     resume,

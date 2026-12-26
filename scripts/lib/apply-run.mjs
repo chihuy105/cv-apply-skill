@@ -87,6 +87,7 @@ function syncSleep(ms) {
 const DEFAULT_LIMITS = {
   formReadyMs: 20000,
   resumeMs: { greenhouse: 15000, lever: 30000, ashby: 30000, linkedin: 30000 },
+  resumeUploadMaxMs: 180000,
   uploadNoticeMs: 15000,
   pollMs: 1000,
   settleMs: 3000,
@@ -102,10 +103,12 @@ const DEFAULT_LIMITS = {
 
 function resolveLimits(raw = {}) {
   const resumeMs = { ...DEFAULT_LIMITS.resumeMs, ...(raw?.resumeMs ?? {}) };
+  const resumeUploadMaxMs = raw?.resumeUploadMaxMs ?? Math.max(DEFAULT_LIMITS.resumeUploadMaxMs, resumeMs.linkedin);
   return {
     ...DEFAULT_LIMITS,
     ...raw,
     resumeMs,
+    resumeUploadMaxMs,
     uploadNoticeMs: raw?.uploadNoticeMs ?? Math.min(DEFAULT_LIMITS.uploadNoticeMs, resumeMs.linkedin),
   };
 }
@@ -2090,7 +2093,7 @@ function sanitizeLinkedInPageText(raw, answerRe) {
   return out.trim();
 }
 
-function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, random, sleep = syncSleep }) {
+function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, random, sleep = syncSleep, currentNow = () => now }) {
   try {
     rmSync(join(submissionDir(home, id), DIALOG_OUTLINE_FILE), { force: true });
   } catch {
@@ -2559,7 +2562,14 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
 
     const uploadAndConfirmLinkedInResume = (curModel) => {
       const curDialog = curModel.dialog;
-      if (!curDialog?.uploadRef) throw new FormStop('upload', 'LinkedIn shows no Upload resume button.');
+      if (!curDialog?.uploadRef) {
+        throw new FormStop(
+          'upload',
+          curDialog?.resumeUploading
+            ? 'LinkedIn was still uploading a CV before cv-apply could upload.'
+            : 'LinkedIn shows no Upload resume button.',
+        );
+      }
       const slotWasEmpty = curDialog.resume.uploadSlotEmpty === true;
       const hadNamedBefore = curDialog.resume.rows.some((row) => row.name === pdf.name);
       const before = new Set(curDialog.resume.rows.map((row) => row.id).filter(Boolean));
@@ -2597,17 +2607,30 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
         );
       };
       const hasUploaded = (cur) => Boolean(findUploadedRow(cur));
-      let resumeWaited = 0;
+      let totalWaited = 0;
+      let idleWaited = 0;
       let nextModel = readChecked();
       let uploadedRow = findUploadedRow(nextModel);
-      while (!uploadedRow) {
-        if (resumeWaited >= limits.resumeMs.linkedin) {
+      let uploading = nextModel.dialog?.resumeUploading === true;
+      while (!uploadedRow || uploading) {
+        if (!nextModel.dialog) {
+          throw new FormStop('error', 'The Easy Apply dialog closed unexpectedly.');
+        }
+        if (totalWaited >= limits.resumeUploadMaxMs) {
+          if (uploading) {
+            throw new FormStop('upload', 'LinkedIn was still uploading the CV when the wait limit passed.');
+          }
+          throw new FormStop('upload', 'LinkedIn did not show the uploaded CV as the chosen resume.');
+        }
+        if (!uploading && idleWaited >= limits.resumeMs.linkedin) {
           throw new FormStop('upload', 'LinkedIn did not show the uploaded CV as the chosen resume.');
         }
         browser.wait(limits.pollMs);
-        resumeWaited += limits.pollMs;
+        totalWaited += limits.pollMs;
+        if (!uploading) idleWaited += limits.pollMs;
         nextModel = readChecked();
         uploadedRow = findUploadedRow(nextModel);
+        uploading = nextModel.dialog?.resumeUploading === true;
       }
       return { model: nextModel, hasUploaded, uploadedRow };
     };
@@ -2952,7 +2975,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
           { rows: reviewRows, optional: [], resumeShown: isOnePageWithResume, noCv: !isOnePageWithResume, jobTermsNotices },
           { url: model.url },
           'fill',
-          now,
+          currentNow(),
           shots,
           reviewed.screenSha256,
         );
@@ -3125,7 +3148,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
           scope: field.scope ?? null,
           onScreen: rows.get(field.fieldKey) ?? null,
         }));
-        return reviewWithToken(home, ctx, { rows: reviewRows, optional: [], resumeShown }, { url: model.url }, 'fill', now, shots, reviewed.screenSha256);
+        return reviewWithToken(home, ctx, { rows: reviewRows, optional: [], resumeShown }, { url: model.url }, 'fill', currentNow(), shots, reviewed.screenSha256);
       }
 
       const advanceButtons = dialog.footer.filter((btn) => ADVANCE_TEXTS.includes(btn.text));
@@ -3177,6 +3200,7 @@ function saveFillTrace(home, id, browser, startedAt, result, failure) {
 }
 
 export function fillApply(home, jobId, options = {}) {
+  const hasExplicitNow = options.now !== undefined;
   const {
     browserFactory,
     linkedinBrowserFactory,
@@ -3197,7 +3221,15 @@ export function fillApply(home, jobId, options = {}) {
   const ctx = withLock(home, () => loadContext(home, requestedId, { now, timeZone, requireLock: false, approvePlan, runId }));
   const id = ctx.job.id;
   if (ctx.page.source === 'linkedin') {
-    return fillLinkedIn(home, id, ctx, { browserFactory: linkedinBrowserFactory, limits, now, timeZone, random, sleep });
+    return fillLinkedIn(home, id, ctx, {
+      browserFactory: linkedinBrowserFactory,
+      limits,
+      now,
+      timeZone,
+      random,
+      sleep,
+      currentNow: () => (hasExplicitNow ? now : new Date().toISOString()),
+    });
   }
 
   rmSync(join(submissionDir(home, id), FILL_TRACE_FILE), { force: true });

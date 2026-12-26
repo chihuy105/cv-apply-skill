@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { bindApplicationsAccount, buildMcpPayload, switchApplicationsAccount, syncApplication } from '../scripts/lib/applications.mjs';
-import { DIALOG_OUTLINE_FILE, FILL_TRACE_FILE, REVIEW_CONTENT_FILE, SEND_APPROVAL_FILE, abortApply, beginSubmit, completeSubmit, issueToken, listPending, prepareApply, readSendApproval, readyApply, releaseHold, submissionDir } from '../scripts/lib/apply.mjs';
+import { DIALOG_OUTLINE_FILE, FILL_TRACE_FILE, REVIEW_CONTENT_FILE, SEND_APPROVAL_FILE, TOKEN_MS, abortApply, beginSubmit, completeSubmit, issueToken, listPending, prepareApply, readSendApproval, readyApply, releaseHold, submissionDir } from '../scripts/lib/apply.mjs';
 import { closeApplyWindow, closeFormWindow, fillApply, questionsApply, readReviewContent, resultApply, reviewApply, sendApply } from '../scripts/lib/apply-run.mjs';
 import { BrowserError } from '../scripts/lib/discover.mjs';
 import { buildCvDecisionRecord } from '../scripts/lib/cv-match.mjs';
@@ -8310,4 +8310,263 @@ test('LinkedIn multi-page radio, multi-choice checkbox, and single checkbox ques
   // Expect exactly 3 question toggles (q2 Yes check, q3 Jira uncheck, q3 Docker check) + 1 Follow uncheck on review = 4 total
   assert.equal(touchedIds.filter((e) => e.op === 'check').length, 2);
   assert.equal(touchedIds.filter((e) => e.op === 'uncheck').length, 2);
+});
+
+test('LinkedIn slow resume upload waits up to 3 minutes while disabled Uploading, handles endless and unchosen stops, and keeps send approval fresh', (t) => {
+  const UPLOAD_BTN_HTML = '<button type="button" componentkey="ef218b86-c3e4-4ad1-a8ec-43434a3cbe37"><span><span>Upload resume</span></span></button>';
+  const UPLOADING_BTN_HTML = '<button type="button" disabled="" componentkey="ef218b86-c3e4-4ad1-a8ec-43434a3cbe37"><svg><title>Loading</title></svg><span><span>Uploading</span></span></button>';
+  const EMPTY_SLOT_HTML = '<div id="easyApplyUploadedResumeRef" componentkey="easyApplyUploadedResumeRef"></div>';
+  const UPLOADED_SLOT_RE = /<div id="easyApplyUploadedResumeRef" componentkey="easyApplyUploadedResumeRef">[\s\S]*?<\/div><\/div><\/div><\/div><\/div>/;
+
+  const setupOnePagePrepared = ({ now = NOW, html25 = false } = {}) => {
+    const setup = setupLinkedIn(t);
+    updateDocument(setup.home, 'profiles', (doc) => {
+      const p = doc.profiles.find((item) => item.id === 'backend');
+      if (p) {
+        p.createdAt = now;
+        p.updatedAt = now;
+      }
+    });
+    updateDocument(setup.home, 'config', (config) => {
+      config.applicant.confirmedAt = now;
+      config.browser.signedInAt = now;
+      config.apply.sources.linkedin.enabledAt = now;
+      config.apply.linkedinApplyRiskAcceptedAt = now;
+    });
+    updateDocument(setup.home, 'jobs', (doc) => {
+      const job = doc.jobs[setup.jobId];
+      job.company = 'LARION';
+      writeJobDescription(setup.home, job, 'Backend Python PostgreSQL AWS at LARION.', { source: 'detail-page', now });
+      const profilesDoc = readDocument(setup.home, 'profiles');
+      job.cvDecision = buildCvDecisionRecord(
+        setup.home,
+        profilesDoc,
+        job,
+        {
+          action: 'use',
+          cvId: 'cv-backend-1',
+          profileId: 'backend',
+          overlapPercent: 85,
+          jobTags: ['Backend', 'Python', 'PostgreSQL', 'AWS'],
+          jobTagSource: 'input',
+          matchedTags: ['Backend', 'Python', 'PostgreSQL'],
+          matchedSkills: ['Python', 'PostgreSQL'],
+          matchedRoles: ['Backend'],
+          missingTags: ['AWS'],
+          missingSkills: ['AWS'],
+        },
+        now,
+      );
+    });
+    bindApplicationsAccount(setup.home, { account: { email: LINKEDIN_EMAIL } }, { now });
+    saveForm(setup.home, setup.jobId, {
+      jobId: setup.jobId,
+      source: 'linkedin',
+      shape: LINKEDIN_ONE_PAGE_RESUME_SHAPE,
+      contactLabels: { email: 'Email', phoneCountry: 'Phone country code', phone: 'Phone' },
+      formUrl: 'https://www.linkedin.com/jobs/view/4000000001/',
+      readFrom: 'https://www.linkedin.com/jobs/view/4000000001/',
+      fetchedAt: now,
+      fields: [],
+      standard: [],
+      onScreenOnly: [],
+      progress: { state: 'complete', complete: true, needs: null, step: null, unsavable: false, updatedAt: now, completedAt: now },
+    });
+    prepareApply(setup.home, setup.jobId, { now, timeZone: TZ });
+
+    let stateHtml = linkedinOnePageLarionResumeRaw;
+    if (html25) {
+      const makeSavedRow = (idx) =>
+        `<div data-display-contents="true"><div><div><div role="button" tabindex="0"><p>PDF</p><p><span>Secret_Saved_${idx}.pdf</span></p><p>12/1/2026</p></div><a tabindex="0" href="https://www.linkedin.com/ambry/?x-li-ambry-ep=SECRET_${idx}" target="_blank"><svg role="img"></svg></a></div><div><input id="_r_saved_${idx}_" aria-label="Secret_Saved_${idx}.pdf" tabindex="0" type="radio" name="radio-group-_r_16_"${idx === 1 ? ' checked=""' : ''}><label for="_r_saved_${idx}_"></label></div></div></div>`;
+      const rows25 = Array.from({ length: 25 }, (_, i) => makeSavedRow(i + 1)).join('');
+      stateHtml = linkedinOnePageLarionResumeRaw.replace(
+        /<fieldset[\s\S]*?<\/fieldset>/,
+        `<fieldset aria-describedby="error-message-_r_16_" role="radiogroup"><div>${EMPTY_SLOT_HTML}${rows25}</div></fieldset>`,
+      );
+    }
+    return { ...setup, stateHtml };
+  };
+
+  const setupMultiPagePrepared = () => answeredLinkedIn(t);
+
+  const createSimulatedUploadHarness = ({ flow, stateHtml = linkedinOnePageLarionResumeRaw, uploadingMs, chooseFileAfter = true, showUploadedAtMs = null, onWait = null }) => {
+    let simulatedMs = 0;
+    let uploadStarted = false;
+    let currentStep = null;
+    const harness = createFakeLinkedInHarness({
+      order: flow === 'one-page' ? ['one-page'] : ['contact', 'resume', 'questions', 'review'],
+      ...(flow === 'one-page' ? { states: { 'one-page': stateHtml } } : {}),
+      onRead: ({ step }) => {
+        currentStep = step;
+      },
+      isDisabled: ({ entry }) => 'disabled' in entry.attrs,
+      transformHtml: ({ step, html, uploaded, checkedState }) => {
+        if (!uploaded || (step !== 'one-page' && step !== 'resume')) return html;
+        const stillUploading = simulatedMs < uploadingMs;
+        const showChosen = showUploadedAtMs !== null ? simulatedMs >= showUploadedAtMs : !stillUploading && chooseFileAfter;
+        let next = html;
+        if (stillUploading) {
+          next = next.replace(UPLOAD_BTN_HTML, UPLOADING_BTN_HTML);
+        }
+        if (!showChosen) {
+          next = next.replace(UPLOADED_SLOT_RE, EMPTY_SLOT_HTML);
+          checkedState.set('_r_1a_', true);
+          checkedState.set('_r_uploaded_', false);
+        }
+        return next;
+      },
+    });
+    const factory = (opts) => {
+      const api = harness.factory(opts);
+      return {
+        ...api,
+        upload() {
+          uploadStarted = true;
+          return api.upload();
+        },
+        wait(ms) {
+          if (uploadStarted && (currentStep === 'one-page' || currentStep === 'resume')) {
+            simulatedMs += ms;
+          }
+          if (onWait) onWait({ ms, uploadStarted, simulatedMs });
+          return api.wait(ms);
+        },
+      };
+    };
+    return {
+      harness,
+      factory,
+      getSimulatedMs: () => simulatedMs,
+    };
+  };
+
+  const flattenOutline = (tree) => {
+    const out = [];
+    const walk = (node) => {
+      if (!node) return;
+      if (Array.isArray(node)) {
+        for (const item of node) walk(item);
+        return;
+      }
+      out.push(node);
+      if (Array.isArray(node.children)) {
+        for (const child of node.children) walk(child);
+      }
+    };
+    walk(tree);
+    return out;
+  };
+
+  for (const flow of ['one-page', 'multi-page']) {
+    // 1a. Slow upload taking 45s while showing disabled Uploading, then succeeding
+    {
+      const setup = flow === 'one-page' ? setupOnePagePrepared() : setupMultiPagePrepared();
+      const sim = createSimulatedUploadHarness({ flow, stateHtml: setup.stateHtml, uploadingMs: 45000, chooseFileAfter: true });
+      const filled = fillApply(setup.home, setup.jobId, { linkedinBrowserFactory: sim.factory, now: NOW, timeZone: TZ, random: () => 0 });
+      assert.equal(filled.outcome, 'review', flow);
+      assert.ok(sim.getSimulatedMs() >= 45000, flow);
+      assert.equal(sim.harness.log.filter((e) => e.op === 'press' && e.action === 'upload-button').length, 1, flow);
+      assert.equal(sim.harness.log.filter((e) => e.op === 'upload').length, 1, flow);
+      const sent = sendApply(setup.home, setup.jobId, { account: LINKEDIN_ACCOUNT, linkedinBrowserFactory: sim.factory, now: NOW, timeZone: TZ, random: () => 0 });
+      assert.equal(sent.outcome, 'sent', flow);
+    }
+
+    // 1b. Uploaded row appears at 44s while Uploading button is still disabled until 45s -> waits for Uploading to clear
+    {
+      const setup = flow === 'one-page' ? setupOnePagePrepared() : setupMultiPagePrepared();
+      const sim = createSimulatedUploadHarness({ flow, stateHtml: setup.stateHtml, uploadingMs: 45000, showUploadedAtMs: 44000, chooseFileAfter: true });
+      const filled = fillApply(setup.home, setup.jobId, { linkedinBrowserFactory: sim.factory, now: NOW, timeZone: TZ, random: () => 0 });
+      assert.equal(filled.outcome, 'review', `${flow} row-at-44s`);
+      assert.equal(sim.getSimulatedMs(), 45000, `${flow} row-at-44s`);
+      assert.equal(sim.harness.log.filter((e) => e.op === 'press' && e.action === 'upload-button').length, 1, `${flow} row-at-44s`);
+      assert.equal(sim.harness.log.filter((e) => e.op === 'upload').length, 1, `${flow} row-at-44s`);
+    }
+
+    // 2. Upload that never ends (disabled Uploading forever) stops at 180s with still-uploading reason and clean outline
+    {
+      const setup = flow === 'one-page' ? setupOnePagePrepared({ html25: true }) : setupMultiPagePrepared();
+      const sim = createSimulatedUploadHarness({ flow, stateHtml: setup.stateHtml, uploadingMs: Infinity, chooseFileAfter: false });
+      const stopped = fillApply(setup.home, setup.jobId, { linkedinBrowserFactory: sim.factory, now: NOW, timeZone: TZ, random: () => 0 });
+      assert.equal(stopped.outcome, 'stopped', flow);
+      assert.equal(stopped.kind, 'upload', flow);
+      assert.equal(sim.getSimulatedMs(), 180000, flow);
+      assert.match(stopped.reason, /still uploading/i, flow);
+      assert.doesNotMatch(stopped.reason, /did not show the uploaded CV as the chosen resume/i, flow);
+      assert.equal(sim.harness.log.filter((e) => e.op === 'press' && e.action === 'upload-button').length, 1, flow);
+      assert.equal(sim.harness.log.filter((e) => e.op === 'upload').length, 1, flow);
+      assert.equal(sim.harness.log.some((e) => e.op === 'submit'), false, flow);
+
+      const outlineDoc = JSON.parse(readFileSync(join(submissionDir(setup.home, setup.jobId), DIALOG_OUTLINE_FILE), 'utf8'));
+      assert.equal(outlineDoc.kind, 'upload', flow);
+      assert.equal(outlineDoc.summary.resumeUploading, true, flow);
+      assert.equal(outlineDoc.summary.hasResumeSection, true, flow);
+      assert.equal(outlineDoc.summary.unknownControlCount, 0, flow);
+      const flat = flattenOutline(outlineDoc.tree);
+      assert.equal(flat.some((n) => Boolean(n.unknownControl)), false, flow);
+      if (flow === 'one-page') {
+        assert.deepEqual(
+          flat.filter((n) => typeof n.collapsedResumeRows === 'number').map((n) => n.collapsedResumeRows),
+          [24],
+        );
+      }
+    }
+
+    // 3. Upload shows Uploading for 45s then finishes without choosing uploaded file -> stops after 30s idle (75s total)
+    {
+      const setup = flow === 'one-page' ? setupOnePagePrepared() : setupMultiPagePrepared();
+      const sim = createSimulatedUploadHarness({ flow, stateHtml: setup.stateHtml, uploadingMs: 45000, chooseFileAfter: false });
+      const stopped = fillApply(setup.home, setup.jobId, { linkedinBrowserFactory: sim.factory, now: NOW, timeZone: TZ, random: () => 0 });
+      assert.equal(stopped.outcome, 'stopped', flow);
+      assert.equal(stopped.kind, 'upload', flow);
+      assert.equal(sim.getSimulatedMs(), 75000, flow);
+      assert.match(stopped.reason, /did not show the uploaded CV as the chosen resume/i, flow);
+      assert.doesNotMatch(stopped.reason, /still uploading/i, flow);
+      assert.equal(sim.harness.log.filter((e) => e.op === 'press' && e.action === 'upload-button').length, 1, flow);
+      assert.equal(sim.harness.log.filter((e) => e.op === 'upload').length, 1, flow);
+      assert.equal(sim.harness.log.some((e) => e.op === 'submit'), false, flow);
+    }
+
+    // 4. Upload shows Uploading for 170s then finishes without choosing file -> stops at 180s overall cap with not-chosen reason
+    {
+      const setup = flow === 'one-page' ? setupOnePagePrepared() : setupMultiPagePrepared();
+      const sim = createSimulatedUploadHarness({ flow, stateHtml: setup.stateHtml, uploadingMs: 170000, chooseFileAfter: false });
+      const stopped = fillApply(setup.home, setup.jobId, { linkedinBrowserFactory: sim.factory, now: NOW, timeZone: TZ, random: () => 0 });
+      assert.equal(stopped.outcome, 'stopped', flow);
+      assert.equal(stopped.kind, 'upload', flow);
+      assert.equal(sim.getSimulatedMs(), 180000, flow);
+      assert.match(stopped.reason, /did not show the uploaded CV as the chosen resume/i, flow);
+      assert.doesNotMatch(stopped.reason, /still uploading/i, flow);
+      assert.equal(sim.harness.log.filter((e) => e.op === 'press' && e.action === 'upload-button').length, 1, flow);
+      assert.equal(sim.harness.log.filter((e) => e.op === 'upload').length, 1, flow);
+      assert.equal(sim.harness.log.some((e) => e.op === 'submit'), false, flow);
+    }
+  }
+
+  // 5. Omitting options.now on fillApply refreshes send approval expiresAt against wall-clock time after upload wait finishes
+  {
+    const realNow = new Date().toISOString();
+    const setup = setupOnePagePrepared({ now: realNow });
+    const startMs = Date.now();
+    let delayedOnce = false;
+    let afterWaitMs = 0;
+    const sim = createSimulatedUploadHarness({
+      flow: 'one-page',
+      stateHtml: setup.stateHtml,
+      uploadingMs: 2000,
+      chooseFileAfter: true,
+      onWait: ({ uploadStarted }) => {
+        if (uploadStarted && !delayedOnce) {
+          delayedOnce = true;
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60);
+          afterWaitMs = Date.now();
+        }
+      },
+    });
+    const filled = fillApply(setup.home, setup.jobId, { linkedinBrowserFactory: sim.factory, timeZone: TZ, random: () => 0 });
+    assert.equal(filled.outcome, 'review');
+    assert.ok(afterWaitMs >= startMs + 50);
+    const approval = readSendApproval(setup.home, setup.jobId);
+    assert.ok(Date.parse(approval.expiresAt) >= afterWaitMs + TOKEN_MS);
+    assert.ok(Date.parse(approval.expiresAt) >= Date.now() + TOKEN_MS - 5000);
+  }
 });
