@@ -21,6 +21,7 @@ import {
   parseLinkedInRead,
   parseOtherDialog,
   phoneMatches,
+  savedPhoneMatchesApplicant,
   submitEvidence,
 } from '../scripts/lib/linkedin-apply.mjs';
 import { LINKEDIN_UPLOAD_DIR, createLinkedInBrowser } from '../scripts/lib/linkedin-browser.mjs';
@@ -37,6 +38,7 @@ import { initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs
 
 const fixtureRaw = readFileSync(new URL('./fixtures/linkedin-easy-apply.html', import.meta.url), 'utf8');
 const onePageFixtureRaw = readFileSync(new URL('./fixtures/linkedin-easy-apply-one-page.html', import.meta.url), 'utf8').trim();
+const larionOnePageFixtureRaw = readFileSync(new URL('./fixtures/linkedin-easy-apply-one-page-larion.html', import.meta.url), 'utf8').trim();
 
 function splitStates(raw) {
   const parts = raw.split(/<!-- state: (\w+) -->/);
@@ -1748,4 +1750,174 @@ test('extractJobApplyTermsNotices extracts English and Vietnamese apply-terms se
   ]);
   assert.deepEqual(extractJobApplyTermsNotices(''), []);
   assert.deepEqual(extractJobApplyTermsNotices(null), []);
+});
+
+test('parseEasyApplyDialog supports short Email/Phone labels on LARION fixture with strict page, type, exact-label, and duplicate guards', () => {
+  const parseLarion = (html, stateOverrides = {}) => {
+    const { html: tagged, refs } = withRefs(html);
+    const state = stateFor(refs, {
+      _r_11_: { selected: ['alex@example.com'] },
+      _r_13_: { selected: ['Vietnam (+84)'] },
+      ...stateOverrides,
+    });
+    return parseEasyApplyDialog(tagged, state);
+  };
+
+  const ok = parseLarion(larionOnePageFixtureRaw);
+  assert.equal(ok.onePageContactOnly, true);
+  assert.equal(ok.contact.email.label, 'Email');
+  assert.equal(ok.contact.phoneCountry.label, 'Phone country code');
+  assert.equal(ok.contact.phone.label, 'Phone');
+  assert.deepEqual(ok.duplicateContacts, []);
+  assert.deepEqual(ok.questions, []);
+  assert.deepEqual(ok.unknownControls, []);
+
+  const withoutStars = parseLarion(
+    larionOnePageFixtureRaw
+      .replace('<div>Email*</div>', '<div>Email</div>')
+      .replace('<div>Phone country code*</div>', '<div>Phone country code</div>')
+      .replace('<div>Phone*</div>', '<div>Phone</div>'),
+  );
+  assert.equal(withoutStars.onePageContactOnly, true);
+  assert.equal(withoutStars.contact.email.label, 'Email');
+  assert.equal(withoutStars.contact.phoneCountry.label, 'Phone country code');
+  assert.equal(withoutStars.contact.phone.label, 'Phone');
+
+  const emailAsEmailInput = parseLarion(
+    larionOnePageFixtureRaw.replace(
+      '<select id="_r_11_" required=""><option value="" disabled="" hidden="">Select an option</option><option value="alex@example.com">alex@example.com</option><option value="alex.work@example.com">alex.work@example.com</option></select>',
+      '<input id="_r_11_" type="email" value="alex@example.com" required="">',
+    ),
+    { _r_11_: { value: 'alex@example.com' } },
+  );
+  assert.equal(emailAsEmailInput.onePageContactOnly, false);
+  assert.equal(emailAsEmailInput.contact.email, null);
+  assert.ok(emailAsEmailInput.questions.some((q) => q.label === 'Email'));
+
+  const emailAsTextInput = parseLarion(
+    larionOnePageFixtureRaw.replace(
+      '<select id="_r_11_" required=""><option value="" disabled="" hidden="">Select an option</option><option value="alex@example.com">alex@example.com</option><option value="alex.work@example.com">alex.work@example.com</option></select>',
+      '<input id="_r_11_" type="text" value="alex@example.com" required="">',
+    ),
+    { _r_11_: { value: 'alex@example.com' } },
+  );
+  assert.equal(emailAsTextInput.onePageContactOnly, false);
+  assert.equal(emailAsTextInput.contact.email, null);
+  assert.ok(emailAsTextInput.questions.some((q) => q.label === 'Email'));
+
+  const emailNonEmailOptions = parseLarion(
+    larionOnePageFixtureRaw.replace(
+      '<select id="_r_11_" required=""><option value="" disabled="" hidden="">Select an option</option><option value="alex@example.com">alex@example.com</option><option value="alex.work@example.com">alex.work@example.com</option></select>',
+      '<select id="_r_11_" required=""><option value="Yes">Yes</option><option value="No">No</option></select>',
+    ),
+    { _r_11_: { selected: ['Yes'] } },
+  );
+  assert.equal(emailNonEmailOptions.onePageContactOnly, false);
+  assert.equal(emailNonEmailOptions.contact.email, null);
+  assert.ok(emailNonEmailOptions.questions.some((q) => q.label === 'Email'));
+
+  const phoneAsSelect = parseLarion(
+    larionOnePageFixtureRaw.replace(
+      '<input required="" id="_r_15_" dir="auto" aria-describedby="_r_15_-info" type="tel" value="0123456789">',
+      '<select id="_r_15_" required=""><option value="iPhone">iPhone</option></select>',
+    ),
+    { _r_15_: { selected: ['iPhone'] } },
+  );
+  assert.equal(phoneAsSelect.onePageContactOnly, false);
+  assert.equal(phoneAsSelect.contact.phone, null);
+  assert.ok(phoneAsSelect.questions.some((q) => q.label === 'Phone'));
+
+  const phoneAsCheckbox = parseLarion(
+    larionOnePageFixtureRaw.replace(
+      '<input required="" id="_r_15_" dir="auto" aria-describedby="_r_15_-info" type="tel" value="0123456789">',
+      '<input id="_r_15_" type="checkbox">',
+    ),
+    { _r_15_: { checked: false } },
+  );
+  assert.equal(phoneAsCheckbox.onePageContactOnly, false);
+  assert.equal(phoneAsCheckbox.contact.phone, null);
+  assert.ok(phoneAsCheckbox.questions.some((q) => q.label === 'Phone'));
+
+  const nearLabelEmail = parseLarion(
+    larionOnePageFixtureRaw.replace('<footer>', '<div><label for="_r_ref_email_">Email of your reference*</label><select id="_r_ref_email_"><option value="ref@example.com">ref@example.com</option></select></div><footer>'),
+    { _r_ref_email_: { selected: ['ref@example.com'] } },
+  );
+  assert.equal(nearLabelEmail.onePageContactOnly, false);
+  assert.equal(nearLabelEmail.duplicateContacts.length, 0);
+  assert.ok(nearLabelEmail.questions.some((q) => q.label === 'Email of your reference'));
+
+  const nearLabelPhone = parseLarion(
+    larionOnePageFixtureRaw.replace('<footer>', '<div><label for="_r_phone_model_">Phone model you develop for*</label><input id="_r_phone_model_" type="text" value="Pixel"></div><footer>'),
+  );
+  assert.equal(nearLabelPhone.onePageContactOnly, false);
+  assert.equal(nearLabelPhone.duplicateContacts.length, 0);
+  assert.ok(nearLabelPhone.questions.some((q) => q.label === 'Phone model you develop for'));
+
+  const nonContactPage = parseLarion(
+    larionOnePageFixtureRaw.replace('<p>Contact info</p>', '<p>Additional Questions</p>'),
+  );
+  assert.equal(nonContactPage.onePageContactOnly, false);
+  assert.equal(nonContactPage.contact.email, null);
+  assert.equal(nonContactPage.contact.phoneCountry, null);
+  assert.equal(nonContactPage.contact.phone, null);
+  assert.equal(nonContactPage.questions.length, 3);
+  assert.deepEqual(nonContactPage.questions.map((q) => q.label), ['Email', 'Phone country code', 'Phone']);
+
+  const dupCases = [
+    {
+      name: 'Email address + Email',
+      html: onePageFixtureRaw.replace('<footer>', '<div><label for="_r_dup_e_">Email*</label><select id="_r_dup_e_"><option value="other@example.com">other@example.com</option></select></div><footer>'),
+      kind: 'email',
+      labels: ['Email address', 'Email'],
+    },
+    {
+      name: 'two Email fields',
+      html: larionOnePageFixtureRaw.replace('<footer>', '<div><label for="_r_dup_e2_">Email*</label><select id="_r_dup_e2_"><option value="other@example.com">other@example.com</option></select></div><footer>'),
+      kind: 'email',
+      labels: ['Email', 'Email'],
+    },
+    {
+      name: 'Mobile phone number + Phone',
+      html: onePageFixtureRaw.replace('<footer>', '<div><label for="_r_dup_p_">Phone*</label><input id="_r_dup_p_" type="tel" value="0999"></div><footer>'),
+      kind: 'phone',
+      labels: ['Mobile phone number', 'Phone'],
+    },
+    {
+      name: 'two Phone fields',
+      html: larionOnePageFixtureRaw.replace('<footer>', '<div><label for="_r_dup_p2_">Phone*</label><input id="_r_dup_p2_" type="tel" value="0999"></div><footer>'),
+      kind: 'phone',
+      labels: ['Phone', 'Phone'],
+    },
+    {
+      name: 'two Phone country code fields',
+      html: larionOnePageFixtureRaw.replace('<footer>', '<div><label for="_r_dup_c_">Phone country code*</label><select id="_r_dup_c_"><option value="us">United States (+1)</option></select></div><footer>'),
+      kind: 'phoneCountry',
+      labels: ['Phone country code', 'Phone country code'],
+    },
+  ];
+  for (const dc of dupCases) {
+    const parsed = parseLarion(dc.html);
+    assert.equal(parsed.onePageContactOnly, false, dc.name);
+    assert.deepEqual(parsed.duplicateContacts, [{ kind: dc.kind, labels: dc.labels }], dc.name);
+  }
+
+  const withPhoneError = parseLarion(
+    larionOnePageFixtureRaw.replace(
+      '<div><input required="" id="_r_15_" dir="auto" aria-describedby="_r_15_-info" type="tel" value="0123456789"></div>',
+      '<div><input required="" id="_r_15_" dir="auto" aria-describedby="_r_15_-info error-message-_r_15_" aria-invalid="true" type="tel" value=""><span id="error-message-_r_15_" role="alert">Enter a valid phone number</span></div>',
+    ),
+    { _r_15_: { value: '' } },
+  );
+  assert.deepEqual(withPhoneError.fieldErrors, [{ key: 'linkedin-phone', label: 'Phone', text: 'Enter a valid phone number' }]);
+});
+
+test('savedPhoneMatchesApplicant matches local and international equivalents and rejects differing numbers', () => {
+  assert.equal(savedPhoneMatchesApplicant('+84 123 456 789', 'Vietnam (+84)', '0123456789'), true);
+  assert.equal(savedPhoneMatchesApplicant('+84 123 456 789', 'Vietnam (+84)', '+84 123 456 789'), true);
+  assert.equal(savedPhoneMatchesApplicant('0123456789', 'Vietnam (+84)', '+84 123 456 789'), true);
+  assert.equal(savedPhoneMatchesApplicant('0123456789', 'Vietnam (+84)', '0123456789'), true);
+  assert.equal(savedPhoneMatchesApplicant('+84 123 456 789', 'Vietnam (+84)', '0999888777'), false);
+  assert.equal(savedPhoneMatchesApplicant('+84 123 456 789', 'Vietnam (+84)', '+84 999 888 777'), false);
+  assert.equal(savedPhoneMatchesApplicant('', 'Vietnam (+84)', '0123456789'), false);
+  assert.equal(savedPhoneMatchesApplicant('', 'Vietnam (+84)', ''), true);
 });

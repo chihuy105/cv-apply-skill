@@ -53,6 +53,30 @@ export function linkedinPage(job) {
   };
 }
 
+export const LINKEDIN_CONTACT_LABELS = Object.freeze({
+  email: Object.freeze(['Email address', 'Email']),
+  phoneCountry: Object.freeze(['Phone country code']),
+  phone: Object.freeze(['Mobile phone number', 'Phone']),
+});
+
+export function cleanLinkedInLabel(rawLabel) {
+  return cleanText(String(rawLabel ?? '')).replace(/\*$/, '').trim();
+}
+
+export function linkedInContactFieldKind(rawLabel) {
+  const cleaned = cleanLinkedInLabel(rawLabel);
+  if (!cleaned) return null;
+  if (LINKEDIN_CONTACT_LABELS.email.includes(cleaned)) return 'email';
+  if (LINKEDIN_CONTACT_LABELS.phoneCountry.includes(cleaned)) return 'phoneCountry';
+  if (LINKEDIN_CONTACT_LABELS.phone.includes(cleaned)) return 'phone';
+  return null;
+}
+
+export function linkedInContactLabel(field, fallback) {
+  const label = cleanLinkedInLabel(field?.label ?? '');
+  return label || fallback;
+}
+
 export function phoneMatches(applicantPhone, countryText, localNumber) {
   const digits = (value) => String(value ?? '').replace(/\D/g, '');
   const local = digits(localNumber).replace(/^0+/, '');
@@ -64,6 +88,30 @@ export function phoneMatches(applicantPhone, countryText, localNumber) {
     return Boolean(code) && digits(wanted) === `${code[1]}${local}`;
   }
   return digits(wanted).replace(/^0+/, '') === local;
+}
+
+export function savedPhoneMatchesApplicant(applicantPhone, countryText, savedValue) {
+  const wanted = String(applicantPhone ?? '').trim();
+  const saved = String(savedValue ?? '').trim();
+  if (!wanted) return saved === '';
+  if (!saved) return false;
+  if (phoneMatches(wanted, countryText, saved)) return true;
+  if (wanted.startsWith('+') && saved.startsWith('+')) {
+    const digits = (value) => String(value ?? '').replace(/\D/g, '');
+    return digits(wanted) !== '' && digits(wanted) === digits(saved);
+  }
+  if (saved.startsWith('+') && !wanted.startsWith('+') && phoneMatches(saved, countryText, wanted)) {
+    return true;
+  }
+  return false;
+}
+
+const EMAIL_ADDRESS_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function isEmailAddressSelect(options, onScreen) {
+  if (options.length > 0) return options.every((opt) => EMAIL_ADDRESS_RE.test(opt));
+  const shown = cleanText(onScreen ?? '');
+  return Boolean(shown) && EMAIL_ADDRESS_RE.test(shown);
 }
 
 const NOTICE_PATTERNS = [
@@ -823,61 +871,91 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
   if (dismissBtn) allowedOnePageNodes.add(dismissBtn);
   for (const btn of footerButtons) allowedOnePageNodes.add(btn);
 
+  const isContactPage = /^contact info$/i.test(stepTitle);
   const contact = { email: null, phoneCountry: null, phone: null };
   const contactFields = [];
-  for (const ctrl of findAll(root, (n) => (n.tag === 'select' || n.tag === 'input') && Boolean(n.attrs['data-cv-apply-ref']))) {
-    const id = ctrl.attrs.id;
-    if (!id || !labelsByFor.has(id)) continue;
-    const rawLabel = cleanText(labelsByFor.get(id).join(' '));
-    const cleanLabel = rawLabel.replace(/\*$/, '').trim();
-    const required = 'required' in ctrl.attrs || ctrl.attrs['aria-required'] === 'true' || rawLabel.endsWith('*');
-    const ref = ctrl.attrs['data-cv-apply-ref'];
-    const st = stateByRef.get(ref);
-    if (cleanLabel === 'Email address' && ctrl.tag === 'select' && !contact.email) {
-      contact.email = {
-        ref,
-        label: 'Email address',
-        required,
-        onScreen: st?.selected?.[0] ?? '',
-        options: selectOptions(ctrl),
-        visible: isRefVisible(ref),
-        disabled: isRefDisabled(ref),
-      };
-      contactFields.push({ key: 'linkedin-email', label: 'Email address', ctrl });
-      claimedRefs.add(ref);
-      allowedOnePageNodes.add(ctrl);
-      for (const opt of findAll(ctrl, (n) => n.tag === 'option')) allowedOnePageNodes.add(opt);
-    } else if (cleanLabel === 'Phone country code' && ctrl.tag === 'select' && !contact.phoneCountry) {
-      contact.phoneCountry = {
-        ref,
-        label: 'Phone country code',
-        required,
-        onScreen: st?.selected?.[0] ?? '',
-        options: selectOptions(ctrl),
-        visible: isRefVisible(ref),
-        disabled: isRefDisabled(ref),
-      };
-      contactFields.push({ key: 'linkedin-phone-country', label: 'Phone country code', ctrl });
-      claimedRefs.add(ref);
-      allowedOnePageNodes.add(ctrl);
-      for (const opt of findAll(ctrl, (n) => n.tag === 'option')) allowedOnePageNodes.add(opt);
-    } else if (cleanLabel === 'Mobile phone number' && ctrl.tag === 'input' && !contact.phone) {
-      const phoneType = cleanText(ctrl.attrs.type ?? 'tel').toLowerCase();
-      if (phoneType === '' || phoneType === 'tel' || phoneType === 'text') {
-        contact.phone = {
-          ref,
-          label: 'Mobile phone number',
-          required,
-          onScreen: st?.value ?? '',
-          visible: isRefVisible(ref),
-          disabled: isRefDisabled(ref),
-        };
-        contactFields.push({ key: 'linkedin-phone', label: 'Mobile phone number', ctrl });
-        claimedRefs.add(ref);
-        allowedOnePageNodes.add(ctrl);
+  const duplicateContactsByKind = new Map();
+  const recordDuplicateContact = (kind, firstLabel, nextLabel) => {
+    let entry = duplicateContactsByKind.get(kind);
+    if (!entry) {
+      entry = { kind, labels: [firstLabel] };
+      duplicateContactsByKind.set(kind, entry);
+    }
+    entry.labels.push(nextLabel);
+  };
+  if (isContactPage) {
+    for (const ctrl of findAll(root, (n) => (n.tag === 'select' || n.tag === 'input') && Boolean(n.attrs['data-cv-apply-ref']))) {
+      const id = ctrl.attrs.id;
+      if (!id || !labelsByFor.has(id)) continue;
+      const rawLabel = cleanText(labelsByFor.get(id).join(' '));
+      const cleanLabel = cleanLinkedInLabel(rawLabel);
+      const contactKind = linkedInContactFieldKind(cleanLabel);
+      if (!contactKind) continue;
+      const required = 'required' in ctrl.attrs || ctrl.attrs['aria-required'] === 'true' || rawLabel.endsWith('*');
+      const ref = ctrl.attrs['data-cv-apply-ref'];
+      const st = stateByRef.get(ref);
+      if (contactKind === 'email' && ctrl.tag === 'select') {
+        const options = selectOptions(ctrl);
+        const onScreen = st?.selected?.[0] ?? '';
+        if (!isEmailAddressSelect(options, onScreen)) continue;
+        if (!contact.email) {
+          contact.email = {
+            ref,
+            label: cleanLabel,
+            required,
+            onScreen,
+            options,
+            visible: isRefVisible(ref),
+            disabled: isRefDisabled(ref),
+          };
+          contactFields.push({ key: 'linkedin-email', label: cleanLabel, ctrl });
+          claimedRefs.add(ref);
+          allowedOnePageNodes.add(ctrl);
+          for (const opt of findAll(ctrl, (n) => n.tag === 'option')) allowedOnePageNodes.add(opt);
+        } else {
+          recordDuplicateContact('email', contact.email.label, cleanLabel);
+        }
+      } else if (contactKind === 'phoneCountry' && ctrl.tag === 'select') {
+        if (!contact.phoneCountry) {
+          contact.phoneCountry = {
+            ref,
+            label: cleanLabel,
+            required,
+            onScreen: st?.selected?.[0] ?? '',
+            options: selectOptions(ctrl),
+            visible: isRefVisible(ref),
+            disabled: isRefDisabled(ref),
+          };
+          contactFields.push({ key: 'linkedin-phone-country', label: cleanLabel, ctrl });
+          claimedRefs.add(ref);
+          allowedOnePageNodes.add(ctrl);
+          for (const opt of findAll(ctrl, (n) => n.tag === 'option')) allowedOnePageNodes.add(opt);
+        } else {
+          recordDuplicateContact('phoneCountry', contact.phoneCountry.label, cleanLabel);
+        }
+      } else if (contactKind === 'phone' && ctrl.tag === 'input') {
+        const phoneType = cleanText(ctrl.attrs.type ?? 'tel').toLowerCase();
+        if (phoneType === '' || phoneType === 'tel' || phoneType === 'text') {
+          if (!contact.phone) {
+            contact.phone = {
+              ref,
+              label: cleanLabel,
+              required,
+              onScreen: st?.value ?? '',
+              visible: isRefVisible(ref),
+              disabled: isRefDisabled(ref),
+            };
+            contactFields.push({ key: 'linkedin-phone', label: cleanLabel, ctrl });
+            claimedRefs.add(ref);
+            allowedOnePageNodes.add(ctrl);
+          } else {
+            recordDuplicateContact('phone', contact.phone.label, cleanLabel);
+          }
+        }
       }
     }
   }
+  const duplicateContacts = [...duplicateContactsByKind.values()];
 
   const resume = parseResumeSection(root, stateByRef, claimedRefs);
 
@@ -1159,7 +1237,8 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
     review !== true &&
     final === true &&
     (pages === null || (pages.current === 1 && pages.total === 1)) &&
-    /^contact info$/i.test(stepTitle) &&
+    isContactPage &&
+    duplicateContacts.length === 0 &&
     footer.length === 1 &&
     footer[0].text === SUBMIT_TEXT &&
     footer[0].visible === true &&
@@ -1187,6 +1266,7 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
     footer,
     uploadRef,
     contact,
+    duplicateContacts,
     resume,
     follow,
     questions,
