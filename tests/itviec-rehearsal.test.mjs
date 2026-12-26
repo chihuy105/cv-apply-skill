@@ -783,14 +783,15 @@ if (isMainThread) {
     return { home, jobId, pdfBuf };
   }
 
-  function makeRh(policyPath) {
+  function makeRh(policyPath, baseNowIso) {
     let step = 0;
+    const baseMs = Date.parse(baseNowIso);
     return (phase, payload) =>
       runItviecApplyHook({
         phase,
         stdinText: JSON.stringify(payload),
         env: { CV_APPLY_ITVIEC_APPLY_POLICY: policyPath },
-        nowMs: () => Date.now() + ++step * 10,
+        nowMs: () => baseMs + ++step * 10,
       });
   }
 
@@ -893,7 +894,7 @@ if (isMainThread) {
         execVersion: () => ({ status: 0, stdout: '2.1.358 (Claude Code)' }),
         hostCheck: () => ({ ok: true }),
         launchTerminal: async ({ policyPath, policy }) => {
-          const rh = makeRh(policyPath);
+          const rh = makeRh(policyPath, '2026-12-26T10:00:00.000Z');
           return runSupervisorProcess(policyPath, {
             requireTty: false,
             timeoutMs: 25000,
@@ -1059,7 +1060,7 @@ if (isMainThread) {
           execVersion: () => ({ status: 0, stdout: '2.1.358 (Claude Code)' }),
           hostCheck: () => ({ ok: true }),
           launchTerminal: async ({ policyPath }) => {
-            const rh = makeRh(policyPath);
+            const rh = makeRh(policyPath, '2026-12-26T10:10:00.000Z');
             return runSupervisorProcess(policyPath, {
               requireTty: false,
               timeoutMs: 18000,
@@ -1144,7 +1145,7 @@ if (isMainThread) {
         execVersion: () => ({ status: 0, stdout: '2.1.358 (Claude Code)' }),
         hostCheck: () => ({ ok: true }),
         launchTerminal: async ({ policyPath, policy }) => {
-          const rh = makeRh(policyPath);
+          const rh = makeRh(policyPath, '2026-12-26T10:20:00.000Z');
           return runSupervisorProcess(policyPath, {
             requireTty: false,
             timeoutMs: 25000,

@@ -134,12 +134,117 @@ export function savedPhoneMatchesApplicant(applicantPhone, countryText, savedVal
   return false;
 }
 
-const EMAIL_ADDRESS_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+export const EMAIL_ADDRESS_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+export const LINKEDIN_OWN_EMAIL_ORIGIN = 'linkedin-own-email';
+export const LINKEDIN_OWN_EMAIL_NOTE = "LinkedIn's own selected email";
+export const LINKEDIN_OWN_EMAIL_ENABLE_CMD = 'apply linkedin-own-email on --accept-risk';
+
+export function isValidLinkedInEmail(value) {
+  const text = cleanText(value ?? '');
+  return Boolean(text) && !/^select an option$/i.test(text) && EMAIL_ADDRESS_RE.test(text);
+}
 
 function isEmailAddressSelect(options, onScreen) {
   if (options.length > 0) return options.every((opt) => EMAIL_ADDRESS_RE.test(opt));
-  const shown = cleanText(onScreen ?? '');
-  return Boolean(shown) && EMAIL_ADDRESS_RE.test(shown);
+  return isValidLinkedInEmail(onScreen);
+}
+
+export function resolveLinkedInEmailField({ emailField, applicantEmail, allowOwnEmail = false, plannedField = null }) {
+  const label = linkedInContactLabel(emailField, LINKEDIN_CONTACT_LABELS.email[0]);
+  const options = Array.isArray(emailField?.options) ? emailField.options : [];
+  const shown = cleanText(emailField?.onScreen ?? '');
+  const matchOption = (target) => {
+    const needle = cleanText(target ?? '').toLowerCase();
+    if (!needle) return null;
+    return options.find((opt) => cleanText(opt).toLowerCase() === needle) ?? null;
+  };
+  const applicantClean = cleanText(applicantEmail ?? '');
+  const matchedApplicant = options.length > 0
+    ? matchOption(applicantClean)
+    : (applicantClean && emailField?.selectedPlaceholder !== true && isValidLinkedInEmail(shown) && shown.toLowerCase() === applicantClean.toLowerCase() ? shown : null);
+  if (matchedApplicant) {
+    return {
+      ok: true,
+      mode: 'applicant',
+      value: matchedApplicant,
+      origin: 'applicant',
+      note: null,
+      needsSelect: options.length > 0 && (emailField?.selectedPlaceholder === true || shown.toLowerCase() !== matchedApplicant.toLowerCase()),
+      label,
+    };
+  }
+  if ((plannedField?.section === 'question' || plannedField?.origin === 'question' || plannedField?.origin === 'question-bank') && plannedField.value) {
+    const plannedClean = cleanText(plannedField.value);
+    const matchedPlanned = options.length > 0
+      ? matchOption(plannedClean)
+      : (plannedClean && emailField?.selectedPlaceholder !== true && isValidLinkedInEmail(shown) && shown.toLowerCase() === plannedClean.toLowerCase() ? shown : null);
+    if (!matchedPlanned) {
+      return {
+        ok: false,
+        kind: 'mismatch',
+        reason: `"${label}" on LinkedIn has no option matching the planned email.`,
+        label,
+      };
+    }
+    return {
+      ok: true,
+      mode: 'question',
+      value: matchedPlanned,
+      origin: plannedField.origin ?? 'question',
+      note: null,
+      needsSelect: options.length > 0 && (emailField?.selectedPlaceholder === true || shown.toLowerCase() !== matchedPlanned.toLowerCase()),
+      label,
+    };
+  }
+  if (options.length === 0) {
+    return {
+      ok: false,
+      kind: 'mismatch',
+      reason: `"${label}" on LinkedIn has no option matching the confirmed email.`,
+      label,
+    };
+  }
+  if (allowOwnEmail !== true) {
+    return {
+      ok: false,
+      kind: 'setting-off',
+      label,
+      options,
+    };
+  }
+  const matchedShown = matchOption(shown);
+  if (emailField?.selectedPlaceholder === true || !isValidLinkedInEmail(shown) || !matchedShown) {
+    return {
+      ok: false,
+      kind: 'invalid-selected',
+      reason: `"${label}" on LinkedIn has no valid email address selected; cv-apply never picks an address from the list.`,
+      label,
+    };
+  }
+  return {
+    ok: true,
+    mode: 'own-email',
+    value: matchedShown,
+    origin: LINKEDIN_OWN_EMAIL_ORIGIN,
+    note: LINKEDIN_OWN_EMAIL_NOTE,
+    needsSelect: false,
+    label,
+  };
+}
+
+export function expectedLinkedInPlanEmail(plan) {
+  const fields = Array.isArray(plan?.fields) ? plan.fields : [];
+  const field = fields.find((item) => item?.fieldKey === 'linkedin-email') ?? null;
+  const value = cleanText(field?.value ?? plan?.applicant?.email ?? '');
+  const origin = field?.origin ?? 'applicant';
+  const isOwnEmail = origin === LINKEDIN_OWN_EMAIL_ORIGIN;
+  const note = field?.note ?? (isOwnEmail ? LINKEDIN_OWN_EMAIL_NOTE : null);
+  return { field, value, origin, isOwnEmail, note };
+}
+
+export function reviewPageHasPlannedLinkedInEmail(dialogText, expectedEmail) {
+  if (!isValidLinkedInEmail(expectedEmail)) return false;
+  return String(dialogText ?? '').toLowerCase().includes(cleanText(expectedEmail).toLowerCase());
 }
 
 const NOTICE_PATTERNS = [
@@ -296,6 +401,7 @@ export const LINKEDIN_READ_SCRIPT = String.raw`(() => {
         value: tag === 'button' || tag === 'a' || type === 'file' ? '' : clip(element.value, 4000),
         checked: element.checked === true,
         selected: tag === 'select' ? Array.from(element.selectedOptions).map((option) => clip(option.text, 200)).filter(Boolean) : [],
+        selectedPlaceholder: tag === 'select' && element.selectedOptions.length > 0 && Array.from(element.selectedOptions).every((option) => option.disabled || (option.getAttribute('value') ?? '') === '' || /^select an option$/i.test(clip(option.text, 200))),
         disabled: element.disabled === true || element.getAttribute('aria-disabled') === 'true',
         visible: shown(element),
       });
@@ -752,6 +858,7 @@ export function validateLinkedInRead(raw) {
         .map((s) => cleanText(s).slice(0, 200))
         .filter(Boolean)
         .slice(0, 100),
+      selectedPlaceholder: item.selectedPlaceholder === true,
       disabled: item.disabled === true,
       visible: item.visible === true,
     }))
@@ -1469,6 +1576,7 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
             label: cleanLabel,
             required,
             onScreen,
+            selectedPlaceholder: st?.selectedPlaceholder === true,
             options,
             visible: isRefVisible(ref),
             disabled: isRefDisabled(ref),

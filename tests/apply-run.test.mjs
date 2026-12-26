@@ -16,11 +16,26 @@ import { allowance, normalizeLimits } from '../scripts/lib/apply-limits.mjs';
 import { FormStop, NUMBER_FILL_REFUSAL, classifySiteBlock, formPage, pageStop, submitOutcome, validateSnapshot } from '../scripts/lib/form-page.mjs';
 import { parseAshbyForm, parseGreenhouseForm, parseLeverForm } from '../scripts/lib/forms.mjs';
 import { verifyInboxApproval, writeInboxDoc } from '../scripts/lib/inbox.mjs';
-import { LINKEDIN_NO_RESULT, LINKEDIN_NO_REVIEW, LINKEDIN_ONE_PAGE_NO_CV_NOTICE, LINKEDIN_ONE_PAGE_RESUME_SHAPE, LINKEDIN_ONE_PAGE_SHAPE, parseLinkedInRead } from '../scripts/lib/linkedin-apply.mjs';
+import {
+  LINKEDIN_NO_RESULT,
+  LINKEDIN_NO_REVIEW,
+  LINKEDIN_ONE_PAGE_NO_CV_NOTICE,
+  LINKEDIN_ONE_PAGE_RESUME_SHAPE,
+  LINKEDIN_ONE_PAGE_SHAPE,
+  LINKEDIN_OWN_EMAIL_ENABLE_CMD,
+  LINKEDIN_OWN_EMAIL_NOTE,
+  LINKEDIN_OWN_EMAIL_ORIGIN,
+  expectedLinkedInPlanEmail,
+  isValidLinkedInEmail,
+  parseEasyApplyDialog,
+  parseLinkedInRead,
+  resolveLinkedInEmailField,
+  reviewPageHasPlannedLinkedInEmail,
+} from '../scripts/lib/linkedin-apply.mjs';
 import { answerQuestion, forgetQuestion, loadForm, questionIdFor, resolveForm, saveForm, setStandardAnswer } from '../scripts/lib/questions.mjs';
 import { clearReviewShots } from '../scripts/lib/review-shots.mjs';
 import { assertScheduledFill, assertScheduledSend } from '../scripts/lib/schedule-guard.mjs';
-import { disableApply, disableUnattended, enableApply, enableInboxRemoteSend, enableUnattended, setApplicant, upsertProfile } from '../scripts/lib/settings.mjs';
+import { disableApply, disableLinkedinOwnEmail, disableUnattended, enableApply, enableInboxRemoteSend, enableLinkedinOwnEmail, enableUnattended, setApplicant, upsertProfile } from '../scripts/lib/settings.mjs';
 import { UserError, acquireApplyLock, browserSessions, initHome, readApplyLock, readDocument, readOptionalDocument, updateDocument } from '../scripts/lib/store.mjs';
 
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
@@ -3047,6 +3062,10 @@ function createFakeLinkedInHarness(hooks = {}) {
             value: inputValues.has(r.id) ? inputValues.get(r.id) : (r.tag === 'button' || r.tag === 'a' || type === 'file' ? '' : (r.attrs.value ?? '')),
             checked: checkedState.has(r.id) ? checkedState.get(r.id) : 'checked' in r.attrs,
             selected: selectedState.has(r.id) ? selectedState.get(r.id) : [],
+            selectedPlaceholder: r.tag === 'select' && (
+              hooks.selectedPlaceholder === true
+              || (selectedState.get(r.id) ?? []).some((val) => /^select an option$/i.test(String(val)))
+            ),
             disabled,
             visible: true,
           };
@@ -3477,12 +3496,15 @@ test('unattended LinkedIn fill and send holds on failed review and confirms on i
 
 test('LinkedIn walk stops on contact mismatch, upload failure, unplanned question, notices, and checkpoint', (t) => {
   {
-    const { home, jobId, cookieFile } = setupLinkedIn(t);
+    const { home, jobId, cookieFile } = setupLinkedIn(t, { email: 'custom@example.com' });
     prepareApply(home, jobId, { now: NOW, timeZone: TZ });
     const harness = createFakeLinkedInHarness({ emailOnScreen: 'alex.work@example.com' });
     const res = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
     assert.equal(res.kind, 'mismatch');
-    assert.equal(harness.log.some((e) => e.op === 'upload'), false);
+    assert.ok(res.reason.includes(LINKEDIN_OWN_EMAIL_ENABLE_CMD));
+    assert.equal(res.reason.includes('custom@example.com'), false);
+    assert.equal(res.reason.includes('alex.work@example.com'), false);
+    assert.equal(harness.log.some((e) => e.op === 'select' || e.op === 'upload'), false);
     assert.equal(harness.log.some((e) => e.op === 'discardAndClose'), true);
     assert.equal(readApplyLock(home, NOW), null);
     assert.equal(existsSync(cookieFile), true);
@@ -8478,7 +8500,7 @@ test('LinkedIn slow resume upload waits up to 3 minutes while disabled Uploading
   const EMPTY_SLOT_HTML = '<div id="easyApplyUploadedResumeRef" componentkey="easyApplyUploadedResumeRef"></div>';
   const UPLOADED_SLOT_RE = /<div id="easyApplyUploadedResumeRef" componentkey="easyApplyUploadedResumeRef">[\s\S]*?<\/div><\/div><\/div><\/div><\/div>/;
 
-  const setupOnePagePrepared = ({ now = NOW, html25 = false } = {}) => {
+  const setupOnePagePrepared = ({ now = NOW, timeZone = TZ, html25 = false } = {}) => {
     const setup = setupLinkedIn(t);
     updateDocument(setup.home, 'profiles', (doc) => {
       const p = doc.profiles.find((item) => item.id === 'backend');
@@ -8532,7 +8554,7 @@ test('LinkedIn slow resume upload waits up to 3 minutes while disabled Uploading
       onScreenOnly: [],
       progress: { state: 'complete', complete: true, needs: null, step: null, unsavable: false, updatedAt: now, completedAt: now },
     });
-    prepareApply(setup.home, setup.jobId, { now, timeZone: TZ });
+    prepareApply(setup.home, setup.jobId, { now, timeZone });
 
     let stateHtml = linkedinOnePageLarionResumeRaw;
     if (html25) {
@@ -8704,8 +8726,15 @@ test('LinkedIn slow resume upload waits up to 3 minutes while disabled Uploading
 
   // 5. Omitting options.now on fillApply refreshes send approval expiresAt against wall-clock time after upload wait finishes
   {
-    const realNow = new Date().toISOString();
-    const setup = setupOnePagePrepared({ now: realNow });
+    const realDate = new Date();
+    const realNow = realDate.toISOString();
+    const offsetHours = 12 - realDate.getUTCHours();
+    const safeTz = offsetHours === 0
+      ? 'Etc/UTC'
+      : offsetHours > 0
+        ? `Etc/GMT-${offsetHours}`
+        : `Etc/GMT+${-offsetHours}`;
+    const setup = setupOnePagePrepared({ now: realNow, timeZone: safeTz });
     const startMs = Date.now();
     let delayedOnce = false;
     let afterWaitMs = 0;
@@ -8722,11 +8751,548 @@ test('LinkedIn slow resume upload waits up to 3 minutes while disabled Uploading
         }
       },
     });
-    const filled = fillApply(setup.home, setup.jobId, { linkedinBrowserFactory: sim.factory, timeZone: TZ, random: () => 0 });
+    const filled = fillApply(setup.home, setup.jobId, { linkedinBrowserFactory: sim.factory, timeZone: safeTz, random: () => 0 });
     assert.equal(filled.outcome, 'review');
     assert.ok(afterWaitMs >= startMs + 50);
     const approval = readSendApproval(setup.home, setup.jobId);
     assert.ok(Date.parse(approval.expiresAt) >= afterWaitMs + TOKEN_MS);
     assert.ok(Date.parse(approval.expiresAt) >= Date.now() + TOKEN_MS - 5000);
+  }
+});
+
+test('LinkedIn multi-page selects confirmed email when in options even if another option is pre-selected', (t) => {
+  const { home, jobId } = setupLinkedIn(t, { email: 'alex@example.com' });
+  prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+
+  const discoveryHarness = createFakeLinkedInHarness({ emailOnScreen: 'alex.work@example.com' });
+  const disc = fillApply(home, jobId, { linkedinBrowserFactory: discoveryHarness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+  assert.equal(disc.outcome, 'stopped');
+  assert.equal(disc.kind, 'unplanned');
+  assert.equal(discoveryHarness.log.some((e) => e.op === 'select'), false);
+
+  const form = loadForm(home, jobId);
+  assert.equal(form.linkedinOwnEmail, undefined);
+  for (const [fieldKey, value] of [['li-32963561428', 'Yes'], ['li-32963561420', '6'], ['li-32963561412', '1']]) {
+    answerQuestion(home, { jobId, questionId: form.fields.find((f) => f.fieldKey === fieldKey).questionId, value, scope: 'never' }, { now: NOW });
+  }
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(plan.ready, true);
+  assert.equal(plan.fields.find((f) => f.fieldKey === 'linkedin-email').origin, 'applicant');
+  assert.equal(plan.fields.find((f) => f.fieldKey === 'linkedin-email').value, 'alex@example.com');
+
+  const fillHarness = createFakeLinkedInHarness({ emailOnScreen: 'alex.work@example.com' });
+  const filled = fillApply(home, jobId, { linkedinBrowserFactory: fillHarness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+  assert.equal(filled.outcome, 'review');
+  assert.equal(fillHarness.log.some((e) => e.op === 'select' && e.label === 'alex@example.com'), true);
+  assert.equal(readReviewContent(home, jobId, { now: NOW }).fields.find((r) => r.fieldKey === 'linkedin-email').onScreen, 'alex@example.com');
+
+  const sent = sendApply(home, jobId, { account: LINKEDIN_ACCOUNT, linkedinBrowserFactory: fillHarness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+  assert.equal(sent.outcome, 'sent');
+});
+
+test('shared LinkedIn email rule: resolveLinkedInEmailField, placeholders, invalid selections, and reviewPageHasPlannedLinkedInEmail', () => {
+  assert.equal(isValidLinkedInEmail('alex.linkedin@example.com'), true);
+  assert.equal(isValidLinkedInEmail('Select an option'), false);
+  assert.equal(isValidLinkedInEmail(''), false);
+  assert.equal(isValidLinkedInEmail('not-an-email'), false);
+
+  assert.equal(reviewPageHasPlannedLinkedInEmail('Email alex.linkedin@example.com', 'alex.linkedin@example.com'), true);
+  assert.equal(reviewPageHasPlannedLinkedInEmail('Email alex.linkedin@example.com', ''), false);
+  assert.equal(reviewPageHasPlannedLinkedInEmail('Email alex.linkedin@example.com', 'not-an-email'), false);
+
+  // Confirmed email in options -> selects it when another or placeholder is shown
+  assert.deepEqual(
+    resolveLinkedInEmailField({
+      emailField: { label: 'Email', onScreen: 'alex.linkedin@example.com', options: ['alex.new@example.com', 'alex.linkedin@example.com'], selectedPlaceholder: false },
+      applicantEmail: 'alex.new@example.com',
+      allowOwnEmail: false,
+    }),
+    { ok: true, mode: 'applicant', value: 'alex.new@example.com', origin: 'applicant', note: null, needsSelect: true, label: 'Email' },
+  );
+  assert.deepEqual(
+    resolveLinkedInEmailField({
+      emailField: { label: 'Email', onScreen: 'Select an option', options: ['alex.new@example.com'], selectedPlaceholder: true },
+      applicantEmail: 'alex.new@example.com',
+      allowOwnEmail: true,
+    }),
+    { ok: true, mode: 'applicant', value: 'alex.new@example.com', origin: 'applicant', note: null, needsSelect: true, label: 'Email' },
+  );
+
+  // Confirmed email absent, setting OFF
+  const offRes = resolveLinkedInEmailField({
+    emailField: { label: 'Email address', onScreen: 'alex.linkedin@example.com', options: ['alex.linkedin@example.com', 'alex.alt@example.com'], selectedPlaceholder: false },
+    applicantEmail: 'alex.new@example.com',
+    allowOwnEmail: false,
+  });
+  assert.equal(offRes.ok, false);
+  assert.equal(offRes.kind, 'setting-off');
+
+  // Confirmed email absent, setting ON, invalid selections still stop and never pick from list
+  for (const badField of [
+    { label: 'Email', onScreen: '', options: ['alex.linkedin@example.com'], selectedPlaceholder: false },
+    { label: 'Email', onScreen: 'Select an option', options: ['alex.linkedin@example.com'], selectedPlaceholder: true },
+    { label: 'Email', onScreen: 'alex.linkedin@example.com', options: ['alex.linkedin@example.com'], selectedPlaceholder: true },
+    { label: 'Email', onScreen: 'not-an-email', options: ['alex.linkedin@example.com'], selectedPlaceholder: false },
+    { label: 'Email', onScreen: 'alex.other@example.com', options: ['alex.linkedin@example.com'], selectedPlaceholder: false },
+  ]) {
+    const res = resolveLinkedInEmailField({ emailField: badField, applicantEmail: 'alex.new@example.com', allowOwnEmail: true });
+    assert.equal(res.ok, false);
+    assert.equal(res.kind, 'invalid-selected');
+    assert.match(res.reason, /never picks an address from the list/);
+  }
+  const emptyOptsRes = resolveLinkedInEmailField({
+    emailField: { label: 'Email', onScreen: 'alex.linkedin@example.com', options: [], selectedPlaceholder: false },
+    applicantEmail: 'alex.new@example.com',
+    allowOwnEmail: true,
+  });
+  assert.equal(emptyOptsRes.ok, false);
+  assert.equal(emptyOptsRes.kind, 'mismatch');
+
+  // Confirmed email absent, setting ON, valid selection -> own-email without touching select
+  assert.deepEqual(
+    resolveLinkedInEmailField({
+      emailField: { label: 'Email', onScreen: 'alex.linkedin@example.com', options: ['alex.linkedin@example.com', 'alex.alt@example.com'], selectedPlaceholder: false },
+      applicantEmail: 'alex.new@example.com',
+      allowOwnEmail: true,
+    }),
+    { ok: true, mode: 'own-email', value: 'alex.linkedin@example.com', origin: LINKEDIN_OWN_EMAIL_ORIGIN, note: LINKEDIN_OWN_EMAIL_NOTE, needsSelect: false, label: 'Email' },
+  );
+});
+
+test('linkedinOwnEmail ON: one-page Contact-only, one-page Contact+Resume, and multi-page full flows plus typed-email isolation', (t) => {
+  const customStates = (baseHtml) => baseHtml
+    .replaceAll('alex@example.com', 'alex.linkedin@example.com')
+    .replaceAll('alex.work@example.com', 'alex.alt@example.com');
+
+  // 1. One-page Contact-only with setting OFF stops unplanned naming command, then ON keeps alex.linkedin@example.com
+  {
+    const offSetup = setupLinkedIn(t, { email: 'alex.new@example.com' });
+    prepareApply(offSetup.home, offSetup.jobId, { now: NOW, timeZone: TZ });
+
+    const offHarness = createFakeLinkedInHarness({
+      order: ['one-page'],
+      states: { 'one-page': customStates(linkedinOnePageRaw) },
+      emailOnScreen: 'alex.linkedin@example.com',
+    });
+    const offRes = fillApply(offSetup.home, offSetup.jobId, { linkedinBrowserFactory: offHarness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(offRes.outcome, 'stopped');
+    assert.equal(offRes.kind, 'unplanned');
+    assert.ok(offRes.reason.includes(LINKEDIN_OWN_EMAIL_ENABLE_CMD));
+    assert.equal(offRes.reason.includes('alex.new@example.com'), false);
+    assert.equal(offRes.reason.includes('alex.linkedin@example.com'), false);
+    assert.equal(offHarness.log.some((e) => e.op === 'select'), false);
+
+    const { home, jobId } = setupLinkedIn(t, { email: 'alex.new@example.com' });
+    updateDocument(home, 'config', (config) => enableLinkedinOwnEmail(config, true, NOW));
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+
+    const discHarness = createFakeLinkedInHarness({
+      order: ['one-page'],
+      states: { 'one-page': customStates(linkedinOnePageRaw) },
+      emailOnScreen: 'alex.linkedin@example.com',
+    });
+    const disc = fillApply(home, jobId, { linkedinBrowserFactory: discHarness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(disc.outcome, 'stopped');
+    assert.equal(disc.kind, 'read');
+    assert.equal(disc.progress, 'complete');
+    assert.equal(discHarness.log.some((e) => e.op === 'select'), false);
+    assert.equal(loadForm(home, jobId).linkedinOwnEmail, 'alex.linkedin@example.com');
+
+    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(plan.ready, true);
+    assert.equal(plan.form.linkedinOwnEmail, true);
+    assert.equal(plan.form.linkedinOwnEmailNote, LINKEDIN_OWN_EMAIL_NOTE);
+    const emailPlanField = plan.fields.find((f) => f.fieldKey === 'linkedin-email');
+    assert.equal(emailPlanField.value, 'alex.linkedin@example.com');
+    assert.equal(emailPlanField.origin, LINKEDIN_OWN_EMAIL_ORIGIN);
+    assert.equal(emailPlanField.note, LINKEDIN_OWN_EMAIL_NOTE);
+
+    const fillHarness = createFakeLinkedInHarness({
+      order: ['one-page'],
+      states: { 'one-page': customStates(linkedinOnePageRaw) },
+      emailOnScreen: 'alex.linkedin@example.com',
+    });
+    const filled = fillApply(home, jobId, { linkedinBrowserFactory: fillHarness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(filled.outcome, 'review');
+    assert.equal(filled.linkedinOwnEmail, true);
+    assert.equal(filled.linkedinOwnEmailNote, LINKEDIN_OWN_EMAIL_NOTE);
+    assert.ok(filled.note.includes(LINKEDIN_OWN_EMAIL_NOTE));
+    assert.equal(filled.fields.find((f) => f.fieldKey === 'linkedin-email').note, LINKEDIN_OWN_EMAIL_NOTE);
+    assert.equal(fillHarness.log.some((e) => e.op === 'select'), false);
+
+    const reviewContent = readReviewContent(home, jobId, { now: NOW });
+    assert.equal(reviewContent.linkedinOwnEmail, true);
+    assert.equal(reviewContent.linkedinOwnEmailNote, LINKEDIN_OWN_EMAIL_NOTE);
+    const reviewEmail = reviewContent.fields.find((f) => f.fieldKey === 'linkedin-email');
+    assert.equal(reviewEmail.value, 'alex.linkedin@example.com');
+    assert.equal(reviewEmail.onScreen, 'alex.linkedin@example.com');
+    assert.equal(reviewEmail.origin, LINKEDIN_OWN_EMAIL_ORIGIN);
+    assert.equal(reviewEmail.note, LINKEDIN_OWN_EMAIL_NOTE);
+
+    const sent = sendApply(home, jobId, {
+      account: { account: { email: 'alex.new@example.com' } },
+      linkedinBrowserFactory: fillHarness.factory,
+      now: NOW,
+      timeZone: TZ,
+      limits: FAST_LIMITS,
+      random: () => 0,
+    });
+    assert.equal(sent.outcome, 'sent');
+  }
+
+  // 2. One-page Contact+Resume with setting ON
+  {
+    const { home, jobId } = setupLinkedIn(t, { email: 'alex.new@example.com' });
+    updateDocument(home, 'config', (config) => enableLinkedinOwnEmail(config, true, NOW));
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+
+    const discHarness = createFakeLinkedInHarness({
+      order: ['one-page'],
+      states: { 'one-page': customStates(linkedinOnePageLarionResumeRaw) },
+      emailOnScreen: 'alex.linkedin@example.com',
+    });
+    const disc = fillApply(home, jobId, { linkedinBrowserFactory: discHarness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(disc.outcome, 'stopped');
+    assert.equal(disc.kind, 'read');
+    assert.equal(discHarness.log.some((e) => e.op === 'select'), false);
+
+    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(plan.ready, true);
+    assert.equal(plan.form.shape, LINKEDIN_ONE_PAGE_RESUME_SHAPE);
+    assert.equal(plan.form.linkedinOwnEmail, true);
+    assert.equal(plan.fields.find((f) => f.fieldKey === 'linkedin-email').value, 'alex.linkedin@example.com');
+
+    const fillHarness = createFakeLinkedInHarness({
+      order: ['one-page'],
+      states: { 'one-page': customStates(linkedinOnePageLarionResumeRaw) },
+      emailOnScreen: 'alex.linkedin@example.com',
+    });
+    const filled = fillApply(home, jobId, { linkedinBrowserFactory: fillHarness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(filled.outcome, 'review');
+    assert.equal(filled.linkedinOwnEmail, true);
+    assert.equal(fillHarness.log.some((e) => e.op === 'select'), false);
+
+    const sent = sendApply(home, jobId, {
+      account: { account: { email: 'alex.new@example.com' } },
+      linkedinBrowserFactory: fillHarness.factory,
+      now: NOW,
+      timeZone: TZ,
+      limits: FAST_LIMITS,
+      random: () => 0,
+    });
+    assert.equal(sent.outcome, 'sent');
+  }
+
+  // 3. Multi-page with setting ON (discovery -> plan -> fill -> review -> send)
+  {
+    const { home, jobId } = setupLinkedIn(t, { email: 'alex.new@example.com' });
+    updateDocument(home, 'config', (config) => enableLinkedinOwnEmail(config, true, NOW));
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+
+    const multiStates = {
+      contact: customStates(linkedinStates.contact),
+      resume: linkedinStates.resume,
+      questions: linkedinStates.questions,
+      review: customStates(linkedinStates.review),
+    };
+    const discHarness = createFakeLinkedInHarness({ states: multiStates, emailOnScreen: 'alex.linkedin@example.com' });
+    const disc = fillApply(home, jobId, { linkedinBrowserFactory: discHarness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(disc.outcome, 'stopped');
+    assert.equal(disc.kind, 'unplanned');
+    assert.equal(discHarness.log.some((e) => e.op === 'select'), false);
+
+    const saved = loadForm(home, jobId);
+    assert.equal(saved.linkedinOwnEmail, 'alex.linkedin@example.com');
+    for (const [fieldKey, value] of [['li-32963561428', 'Yes'], ['li-32963561420', '6'], ['li-32963561412', '1']]) {
+      answerQuestion(home, { jobId, questionId: saved.fields.find((f) => f.fieldKey === fieldKey).questionId, value, scope: 'never' }, { now: NOW });
+    }
+
+    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(plan.ready, true);
+    assert.equal(plan.form.linkedinOwnEmail, true);
+    assert.equal(plan.fields.find((f) => f.fieldKey === 'linkedin-email').origin, LINKEDIN_OWN_EMAIL_ORIGIN);
+    assert.equal(plan.fields.find((f) => f.fieldKey === 'linkedin-email').value, 'alex.linkedin@example.com');
+
+    const fillHarness = createFakeLinkedInHarness({ states: multiStates, emailOnScreen: 'alex.linkedin@example.com' });
+    const filled = fillApply(home, jobId, { linkedinBrowserFactory: fillHarness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(filled.outcome, 'review');
+    assert.equal(filled.linkedinOwnEmail, true);
+    assert.equal(filled.linkedinOwnEmailNote, LINKEDIN_OWN_EMAIL_NOTE);
+    assert.equal(fillHarness.log.some((e) => e.op === 'select'), false);
+
+    const reviewContent = readReviewContent(home, jobId, { now: NOW });
+    assert.equal(reviewContent.fields.find((f) => f.fieldKey === 'linkedin-email').onScreen, 'alex.linkedin@example.com');
+    assert.equal(reviewContent.fields.find((f) => f.fieldKey === 'linkedin-email').note, LINKEDIN_OWN_EMAIL_NOTE);
+
+    const sent = sendApply(home, jobId, {
+      account: { account: { email: 'alex.new@example.com' } },
+      linkedinBrowserFactory: fillHarness.factory,
+      now: NOW,
+      timeZone: TZ,
+      limits: FAST_LIMITS,
+      random: () => 0,
+    });
+    assert.equal(sent.outcome, 'sent');
+  }
+
+  // 4. Typed email inputs always use confirmed applicant email even with linkedinOwnEmail ON
+  {
+    const { home, jobId } = setupGreenhouse(t);
+    updateDocument(home, 'config', (config) => enableLinkedinOwnEmail(config, true, NOW));
+    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(plan.ready, true);
+    const ghEmail = plan.fields.find((f) => f.fieldKey === 'email');
+    assert.equal(ghEmail.value, 'jane@example.com');
+    assert.equal(ghEmail.origin, 'applicant');
+
+    // LinkedIn <input type="email"> on Contact info is never treated as contact.email
+    const htmlInputEmail = customStates(linkedinStates.contact).replace(
+      /<select id="_r_11_"[\s\S]*?<\/select>/,
+      '<input id="_r_11_" type="email" value="alex.linkedin@example.com" required="">',
+    );
+    const parsed = parseEasyApplyDialog({
+      easyApply: htmlInputEmail.replace('<input id="_r_11_"', '<input data-cv-apply-ref="1" id="_r_11_"'),
+      state: [
+        { ref: '1', tag: 'input', type: 'email', id: '_r_11_', value: 'alex.linkedin@example.com', checked: false, selected: [], selectedPlaceholder: false, disabled: false, visible: true },
+      ],
+    });
+    assert.equal(parsed.contact.email, null);
+  }
+});
+
+test('linkedinOwnEmail ON: placeholder/invalid stops, legacy form mismatch, mid-flow email drift, submit-time stops, and unattended review', (t) => {
+  const customStates = (baseHtml) => baseHtml
+    .replaceAll('alex@example.com', 'alex.linkedin@example.com')
+    .replaceAll('alex.work@example.com', 'alex.alt@example.com');
+
+  const multiStates = {
+    contact: customStates(linkedinStates.contact),
+    resume: linkedinStates.resume,
+    questions: linkedinStates.questions,
+    review: customStates(linkedinStates.review),
+  };
+
+  // 1. Placeholder and invalid selections stop on discovery even with setting ON
+  for (const scenario of [
+    { emailOnScreen: '', selectedPlaceholder: false },
+    { emailOnScreen: 'Select an option', selectedPlaceholder: true },
+    { emailOnScreen: 'alex.linkedin@example.com', selectedPlaceholder: true },
+    { emailOnScreen: 'not-an-email', selectedPlaceholder: false },
+  ]) {
+    const { home, jobId } = setupLinkedIn(t, { email: 'alex.new@example.com' });
+    updateDocument(home, 'config', (config) => enableLinkedinOwnEmail(config, true, NOW));
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const harness = createFakeLinkedInHarness({
+      states: multiStates,
+      emailOnScreen: scenario.emailOnScreen,
+      selectedPlaceholder: scenario.selectedPlaceholder,
+    });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.outcome, 'stopped');
+    assert.equal(res.kind, 'mismatch');
+    assert.match(res.reason, /no valid email address selected/i);
+    assert.equal(harness.log.some((e) => e.op === 'select'), false);
+  }
+
+  // 2. Previously saved complete form lacking linkedinOwnEmail stops on fill, records it, and requires re-prepare
+  {
+    const { home, jobId } = setupLinkedIn(t, { email: 'alex.new@example.com' });
+    updateDocument(home, 'config', (config) => enableLinkedinOwnEmail(config, true, NOW));
+    saveForm(home, jobId, {
+      jobId,
+      source: 'linkedin',
+      shape: LINKEDIN_ONE_PAGE_SHAPE,
+      formUrl: 'https://www.linkedin.com/jobs/view/4000000001/',
+      readFrom: 'https://www.linkedin.com/jobs/view/4000000001/',
+      fetchedAt: NOW,
+      fields: [],
+      standard: [],
+      onScreenOnly: [],
+      progress: { state: 'complete', complete: true, needs: null, step: { current: 1, total: 1 }, unsavable: false, updatedAt: NOW, completedAt: NOW },
+    });
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const h1 = createFakeLinkedInHarness({
+      order: ['one-page'],
+      states: { 'one-page': customStates(linkedinOnePageRaw) },
+      emailOnScreen: 'alex.linkedin@example.com',
+    });
+    const stopped = fillApply(home, jobId, { linkedinBrowserFactory: h1.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(stopped.outcome, 'stopped');
+    assert.equal(stopped.kind, 'mismatch');
+    assert.equal(loadForm(home, jobId).linkedinOwnEmail, 'alex.linkedin@example.com');
+
+    const reprepared = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(reprepared.fields.find((f) => f.fieldKey === 'linkedin-email').origin, LINKEDIN_OWN_EMAIL_ORIGIN);
+    assert.equal(reprepared.fields.find((f) => f.fieldKey === 'linkedin-email').value, 'alex.linkedin@example.com');
+  }
+
+  // Helper to set up a prepared multi-page own-email job
+  const setupPreparedMulti = () => {
+    const { home, jobId } = setupLinkedIn(t, { email: 'alex.new@example.com' });
+    updateDocument(home, 'config', (config) => enableLinkedinOwnEmail(config, true, NOW));
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const discHarness = createFakeLinkedInHarness({ states: multiStates, emailOnScreen: 'alex.linkedin@example.com' });
+    fillApply(home, jobId, { linkedinBrowserFactory: discHarness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    const saved = loadForm(home, jobId);
+    for (const [fieldKey, value] of [['li-32963561428', 'Yes'], ['li-32963561420', '6'], ['li-32963561412', '1']]) {
+      answerQuestion(home, { jobId, questionId: saved.fields.find((f) => f.fieldKey === fieldKey).questionId, value, scope: 'never' }, { now: NOW });
+    }
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    return { home, jobId };
+  };
+
+  // 3. Email differs on Contact info during fill -> mismatch
+  {
+    const { home, jobId } = setupPreparedMulti();
+    const h = createFakeLinkedInHarness({ states: multiStates, emailOnScreen: 'alex.alt@example.com' });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: h.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.outcome, 'stopped');
+    assert.equal(res.kind, 'mismatch');
+  }
+
+  // 4. Email differs on Review page (hasEmail shows different email) -> mismatch
+  {
+    const { home, jobId } = setupPreparedMulti();
+    const h = createFakeLinkedInHarness({
+      states: {
+        ...multiStates,
+        review: multiStates.review.replace('alex.linkedin@example.com', 'alex.alt@example.com'),
+      },
+      emailOnScreen: 'alex.linkedin@example.com',
+    });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: h.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.outcome, 'stopped');
+    assert.equal(res.kind, 'mismatch');
+  }
+
+  // 5. Email differs at settled re-read (after screenshots) -> mismatch
+  {
+    const { home, jobId } = setupPreparedMulti();
+    let afterShots = false;
+    const h = createFakeLinkedInHarness({
+      states: multiStates,
+      emailOnScreen: 'alex.linkedin@example.com',
+      onReviewShots: () => { afterShots = true; },
+      transformHtml: ({ step, html }) => (step === 'review' && afterShots ? html.replace('alex.linkedin@example.com', 'alex.alt@example.com') : html),
+    });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: h.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.outcome, 'stopped');
+    assert.equal(res.kind, 'mismatch');
+  }
+
+  // 6. Email differs at submit check (one-page select & multi-page review text) -> mismatch and invalidates approval
+  {
+    const { home, jobId } = setupLinkedIn(t, { email: 'alex.new@example.com' });
+    updateDocument(home, 'config', (config) => enableLinkedinOwnEmail(config, true, NOW));
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const disc = createFakeLinkedInHarness({ order: ['one-page'], states: { 'one-page': customStates(linkedinOnePageRaw) }, emailOnScreen: 'alex.linkedin@example.com' });
+    fillApply(home, jobId, { linkedinBrowserFactory: disc.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    let tamper = false;
+    const fillH = createFakeLinkedInHarness({
+      order: ['one-page'],
+      states: { 'one-page': customStates(linkedinOnePageRaw) },
+      emailOnScreen: 'alex.linkedin@example.com',
+      onRead: ({ selectedState }) => {
+        if (tamper) selectedState.set('_r_11_', ['alex.alt@example.com']);
+      },
+    });
+    const filled = fillApply(home, jobId, { linkedinBrowserFactory: fillH.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(filled.outcome, 'review');
+    tamper = true;
+    const sent = sendApply(home, jobId, {
+      account: { account: { email: 'alex.new@example.com' } },
+      linkedinBrowserFactory: fillH.factory,
+      now: NOW,
+      timeZone: TZ,
+      limits: FAST_LIMITS,
+      random: () => 0,
+    });
+    assert.equal(sent.outcome, 'stopped');
+    assert.equal(sent.kind, 'mismatch');
+    assert.equal(fillH.log.some((e) => e.op === 'submit'), false);
+    assert.equal(readSendApproval(home, jobId), null);
+  }
+  {
+    const { home, jobId } = setupPreparedMulti();
+    let tamper = false;
+    const fillH = createFakeLinkedInHarness({
+      states: multiStates,
+      emailOnScreen: 'alex.linkedin@example.com',
+      transformHtml: ({ step, html }) => (step === 'review' && tamper ? html.replace('alex.linkedin@example.com', 'alex.alt@example.com') : html),
+    });
+    const filled = fillApply(home, jobId, { linkedinBrowserFactory: fillH.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(filled.outcome, 'review');
+    tamper = true;
+    const sent = sendApply(home, jobId, {
+      account: { account: { email: 'alex.new@example.com' } },
+      linkedinBrowserFactory: fillH.factory,
+      now: NOW,
+      timeZone: TZ,
+      limits: FAST_LIMITS,
+      random: () => 0,
+    });
+    assert.equal(sent.outcome, 'stopped');
+    assert.equal(sent.kind, 'mismatch');
+    assert.equal(fillH.log.some((e) => e.op === 'submit'), false);
+    assert.equal(readSendApproval(home, jobId), null);
+  }
+
+  // 7. Turning apply linkedin-own-email off between fill and send -> materials-changed
+  {
+    const { home, jobId } = setupPreparedMulti();
+    const fillH = createFakeLinkedInHarness({ states: multiStates, emailOnScreen: 'alex.linkedin@example.com' });
+    const filled = fillApply(home, jobId, { linkedinBrowserFactory: fillH.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(filled.outcome, 'review');
+    updateDocument(home, 'config', (config) => disableLinkedinOwnEmail(config));
+    assert.throws(
+      () => sendApply(home, jobId, {
+        account: { account: { email: 'alex.new@example.com' } },
+        linkedinBrowserFactory: fillH.factory,
+        now: NOW,
+        timeZone: TZ,
+        limits: FAST_LIMITS,
+        random: () => 0,
+      }),
+      (err) => err instanceof UserError && /materials-changed|run apply prepare again/i.test(err.message),
+    );
+    assert.equal(fillH.log.some((e) => e.op === 'submit'), false);
+  }
+
+  // 8. Unattended multi-page flow (mode: 'auto') with setting ON
+  {
+    const { home, jobId } = setupPreparedMulti();
+    turnOnUnattended(home);
+    const autoPlan = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+    assert.equal(autoPlan.ready, true);
+    assert.equal(autoPlan.mode, 'auto');
+    assert.equal(autoPlan.fields.find((f) => f.fieldKey === 'linkedin-email').origin, LINKEDIN_OWN_EMAIL_ORIGIN);
+
+    const h = createFakeLinkedInHarness({ states: multiStates, emailOnScreen: 'alex.linkedin@example.com' });
+    const filled = fillApply(home, jobId, { linkedinBrowserFactory: h.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(filled.outcome, 'review');
+    assert.equal(filled.mode, 'auto');
+    assert.equal(filled.linkedinOwnEmail, true);
+    assert.equal(filled.linkedinOwnEmailNote, LINKEDIN_OWN_EMAIL_NOTE);
+    assert.ok(filled.note.includes(LINKEDIN_OWN_EMAIL_ORIGIN));
+    assert.ok(filled.note.includes(LINKEDIN_OWN_EMAIL_NOTE));
+    assert.ok(filled.note.includes('do not fail the form'));
+
+    const sent = sendApply(home, jobId, {
+      account: { account: { email: 'alex.new@example.com' } },
+      autoReview: {
+        verdict: 'passed',
+        screenSha256: filled.screenSha256,
+        screenshots: filled.screenshots.length,
+        notes: 'All fields and LinkedIn own email match.',
+      },
+      linkedinBrowserFactory: h.factory,
+      now: NOW,
+      timeZone: TZ,
+      limits: FAST_LIMITS,
+      random: () => 0,
+    });
+    assert.equal(sent.outcome, 'sent');
+    assert.equal(h.log.filter((e) => e.op === 'submit').length, 1);
   }
 });

@@ -7,14 +7,19 @@ import { test } from 'node:test';
 import { Worker } from 'node:worker_threads';
 import { bindApplicationsAccount } from '../scripts/lib/applications.mjs';
 import { DIALOG_OUTLINE_FILE, SEND_APPROVAL_FILE, prepareApply, readSendApproval, submissionDir } from '../scripts/lib/apply.mjs';
-import { fillApply, sendApply } from '../scripts/lib/apply-run.mjs';
+import { fillApply, readReviewContent, sendApply } from '../scripts/lib/apply-run.mjs';
 import { buildCvDecisionRecord } from '../scripts/lib/cv-match.mjs';
 import { writeJobDescription } from '../scripts/lib/descriptions.mjs';
 import { revealedField } from '../scripts/lib/form-page.mjs';
-import { LINKEDIN_ONE_PAGE_RESUME_SHAPE } from '../scripts/lib/linkedin-apply.mjs';
+import {
+  LINKEDIN_ONE_PAGE_RESUME_SHAPE,
+  LINKEDIN_OWN_EMAIL_ENABLE_CMD,
+  LINKEDIN_OWN_EMAIL_NOTE,
+  LINKEDIN_OWN_EMAIL_ORIGIN,
+} from '../scripts/lib/linkedin-apply.mjs';
 import { createLinkedInBrowser } from '../scripts/lib/linkedin-browser.mjs';
 import { answerQuestion, loadForm, saveForm } from '../scripts/lib/questions.mjs';
-import { enableApply, setApplicant, upsertProfile } from '../scripts/lib/settings.mjs';
+import { enableApply, enableLinkedinOwnEmail, setApplicant, upsertProfile } from '../scripts/lib/settings.mjs';
 import { browserSessions, initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
 
 const probe = spawnSync('agent-browser', ['--version'], { encoding: 'utf8' });
@@ -111,7 +116,24 @@ const COMMON_STYLE = `
   }
 `;
 
-function buildLarionOnePageHtml({ linkInsideFollowLabel = false, uploadDelayMs = 1200, toastDurationMs = 10000 } = {}) {
+const DEFAULT_ONE_PAGE_EMAIL_OPTIONS = [
+  'alex.alt@example.com',
+  'alex@example.com',
+  'alex.work@example.com',
+  'alex.dev@example.com',
+  'alex.personal@example.com',
+];
+
+function buildLarionOnePageHtml({
+  linkInsideFollowLabel = false,
+  uploadDelayMs = 1200,
+  toastDurationMs = 10000,
+  emailOptions = DEFAULT_ONE_PAGE_EMAIL_OPTIONS,
+  selectedEmail = 'alex.alt@example.com',
+} = {}) {
+  const emailOptionsHtml = emailOptions
+    .map((opt) => `<option value="${opt}"${opt === selectedEmail ? ' selected=""' : ''}>${opt}</option>`)
+    .join('');
   const savedNames = [
     'Alex_Example_CV.pdf',
     'Alex_Example_Old.pdf',
@@ -181,11 +203,7 @@ function buildLarionOnePageHtml({ linkInsideFollowLabel = false, uploadDelayMs =
                           <div>
                             <select id="_r_11_" required="">
                               <option value="" disabled="" hidden="">Select an option</option>
-                              <option value="alex.alt@example.com" selected="">alex.alt@example.com</option>
-                              <option value="alex@example.com">alex@example.com</option>
-                              <option value="alex.work@example.com">alex.work@example.com</option>
-                              <option value="alex.dev@example.com">alex.dev@example.com</option>
-                              <option value="alex.personal@example.com">alex.personal@example.com</option>
+                              ${emailOptionsHtml}
                             </select>
                           </div>
                         </div>
@@ -351,7 +369,13 @@ function buildLarionOnePageHtml({ linkInsideFollowLabel = false, uploadDelayMs =
 </html>`;
 }
 
-function buildMultiPageHiddenQuestionsHtml() {
+function buildMultiPageHiddenQuestionsHtml({
+  emailOptions = ['alex@example.com'],
+  selectedEmail = 'alex@example.com',
+} = {}) {
+  const emailOptionsHtml = emailOptions
+    .map((opt) => `<option value="${opt}"${opt === selectedEmail ? ' selected=""' : ''}>${opt}</option>`)
+    .join('');
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -364,12 +388,14 @@ function buildMultiPageHiddenQuestionsHtml() {
     <section aria-label="Primary content">
       <h1>Staff Platform Engineer</h1>
       <p>Example Labs · Remote</p>
-      <button type="button" id="open-easy-apply" aria-label="Easy Apply to this job"><span>Easy Apply</span></button>
+      <div id="apply-action">
+        <button type="button" id="open-easy-apply" aria-label="Easy Apply to this job"><span>Easy Apply</span></button>
+      </div>
     </section>
   </main>
   <script>
     const state = {
-      email: 'alex@example.com',
+      email: ${JSON.stringify(selectedEmail)},
       phoneCountry: 'Vietnam (+84)',
       phone: '0123456789',
       resumeName: 'Old_Resume.pdf',
@@ -396,7 +422,7 @@ function buildMultiPageHiddenQuestionsHtml() {
           <div data-testid="lazy-column" data-component-type="LazyColumn">
             <div>
               <p>Contact info</p>
-              <div><label for="_r_11_"><div>Email*</div></label><select id="_r_11_" required=""><option value="alex@example.com" selected="">alex@example.com</option></select></div>
+              <div><label for="_r_11_"><div>Email*</div></label><select id="_r_11_" required="">${emailOptionsHtml}</select></div>
               <div><label for="_r_13_"><div>Phone country code*</div></label><select id="_r_13_" required=""><option value="vn" selected="">Vietnam (+84)</option></select></div>
               <div componentkey="easyApplyFieldFocus_ea.q::32963561396::PHONE_MOBILE::phoneNumber.validation"><label for="_r_15_"><div>Phone*</div></label><input required="" id="_r_15_" type="tel" value="\${state.phone}"></div>
             </div>
@@ -573,6 +599,29 @@ function buildMultiPageHiddenQuestionsHtml() {
           state.follow = followEl.checked;
         });
       }
+      const submitBtn = dialog.querySelector('#submit-btn');
+      if (submitBtn) {
+        submitBtn.addEventListener('click', () => {
+          const submitted = {
+            email: state.email,
+            phone: state.phone,
+            selectedResumeName: state.resumeName,
+            followChecked: Boolean(state.follow),
+          };
+          fetch('/__submitted', {
+            method: 'POST',
+            keepalive: true,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(submitted),
+          });
+          dialog.remove();
+          document.getElementById('apply-action').innerHTML = '<p>Applied 1 second ago</p>';
+          const sentDialog = document.createElement('dialog');
+          sentDialog.open = true;
+          sentDialog.innerHTML = '<h2>Application sent</h2><p>Your application was sent to Example Labs!</p><button type="button">Done</button>';
+          document.body.appendChild(sentDialog);
+        });
+      }
     }
 
     document.getElementById('open-easy-apply').addEventListener('click', () => {
@@ -711,7 +760,7 @@ function createLocalLinkedInSpawn(port) {
   };
 }
 
-function setupRehearsalHome(t, { sourceId, company, title }) {
+function setupRehearsalHome(t, { sourceId, company, title, email = 'alex@example.com' }) {
   const dir = mkdtempSync(join(tmpdir(), 'cv-apply-li-rehearsal-'));
   t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const home = join(dir, 'home');
@@ -750,7 +799,7 @@ function setupRehearsalHome(t, { sourceId, company, title }) {
       {
         firstName: 'Alex',
         lastName: 'Example',
-        email: 'alex@example.com',
+        email,
         phone: '+84 123 456 789',
         location: 'Testland',
         currentCompany: 'Example Corp',
@@ -804,7 +853,7 @@ function setupRehearsalHome(t, { sourceId, company, title }) {
     );
     doc.jobs[jobId] = entry;
   });
-  bindApplicationsAccount(home, LINKEDIN_ACCOUNT, { now: NOW });
+  bindApplicationsAccount(home, { account: { email } }, { now: NOW });
 
   return { home, jobId, profileDir, session };
 }
@@ -828,6 +877,16 @@ test('real local Chromium rehearsal: full LARION one-page watched flow across 10
     '/jobs/view/4504678668/': buildLarionOnePageHtml(),
     '/jobs/view/4504678669/': buildLarionOnePageHtml({ linkInsideFollowLabel: true }),
     '/jobs/view/4504678670/': buildMultiPageHiddenQuestionsHtml(),
+    '/jobs/view/4504678671/': buildLarionOnePageHtml({
+      uploadDelayMs: 50,
+      toastDurationMs: 200,
+      emailOptions: ['alex.linkedin@example.com', 'alex.alt@example.com'],
+      selectedEmail: 'alex.linkedin@example.com',
+    }),
+    '/jobs/view/4504678672/': buildMultiPageHiddenQuestionsHtml({
+      emailOptions: ['alex.linkedin@example.com', 'alex.alt@example.com'],
+      selectedEmail: 'alex.linkedin@example.com',
+    }),
   });
   const localSpawn = createLocalLinkedInSpawn(server.port);
   const browserFactory = (opts) => createLinkedInBrowser({ ...opts, headed: false, spawn: localSpawn });
@@ -1043,5 +1102,187 @@ test('real local Chromium rehearsal: full LARION one-page watched flow across 10
     // Radio 'Yes' (check) + Java (uncheck) + PostgreSQL (check) + Review Follow (uncheck); Python (already checked) is skipped
     assert.equal(toggledOps.filter((o) => o.op === 'check').length, 2);
     assert.equal(toggledOps.filter((o) => o.op === 'uncheck').length, 2);
+  }
+
+  // 4. Real-browser one-page flow when confirmed email is absent from LinkedIn's dropdown
+  {
+    const offSetup = setupRehearsalHome(t, {
+      sourceId: '4504678671',
+      company: 'LARION',
+      title: 'Senior Backend Engineer',
+      email: 'alex.new@example.com',
+    });
+    prepareApply(offSetup.home, offSetup.jobId, { now: NOW, timeZone: TZ });
+    const offSelects = [];
+    const offFactory = (opts) => {
+      const api = browserFactory(opts);
+      return {
+        ...api,
+        select(ref, label) {
+          offSelects.push({ ref, label });
+          return api.select(ref, label);
+        },
+      };
+    };
+    const beforeSubOff = (await server.getSubmitted()).length;
+    const offStopped = fillApply(offSetup.home, offSetup.jobId, {
+      linkedinBrowserFactory: offFactory,
+      now: NOW,
+      timeZone: TZ,
+      limits: REHEARSAL_LIMITS,
+      random: () => 0,
+    });
+    assert.equal(offStopped.outcome, 'stopped');
+    assert.equal(offStopped.kind, 'unplanned');
+    assert.ok(offStopped.reason.includes(LINKEDIN_OWN_EMAIL_ENABLE_CMD));
+    assert.equal(offSelects.length, 0);
+    assert.equal((await server.getSubmitted()).length, beforeSubOff);
+
+    const { home, jobId } = setupRehearsalHome(t, {
+      sourceId: '4504678671',
+      company: 'LARION',
+      title: 'Senior Backend Engineer',
+      email: 'alex.new@example.com',
+    });
+    updateDocument(home, 'config', (config) => enableLinkedinOwnEmail(config, true, NOW));
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+
+    const selectCalls = [];
+    const trackedFactory = (opts) => {
+      const api = browserFactory(opts);
+      return {
+        ...api,
+        select(ref, label) {
+          selectCalls.push({ ref, label });
+          return api.select(ref, label);
+        },
+      };
+    };
+
+    const discovery = fillApply(home, jobId, {
+      linkedinBrowserFactory: trackedFactory,
+      now: NOW,
+      timeZone: TZ,
+      limits: REHEARSAL_LIMITS,
+      random: () => 0,
+    });
+    assert.equal(discovery.outcome, 'stopped');
+    assert.equal(discovery.kind, 'read');
+    assert.equal(selectCalls.length, 0);
+    assert.equal(loadForm(home, jobId).linkedinOwnEmail, 'alex.linkedin@example.com');
+
+    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(plan.ready, true);
+    assert.equal(plan.form.linkedinOwnEmail, true);
+    const planEmail = plan.fields.find((f) => f.fieldKey === 'linkedin-email');
+    assert.equal(planEmail.origin, LINKEDIN_OWN_EMAIL_ORIGIN);
+    assert.equal(planEmail.note, LINKEDIN_OWN_EMAIL_NOTE);
+    assert.equal(planEmail.value, 'alex.linkedin@example.com');
+
+    const filled = fillApply(home, jobId, {
+      linkedinBrowserFactory: trackedFactory,
+      now: NOW,
+      timeZone: TZ,
+      limits: REHEARSAL_LIMITS,
+      random: () => 0,
+    });
+    assert.equal(filled.outcome, 'review', filled.reason);
+    assert.equal(filled.linkedinOwnEmail, true);
+    assert.equal(filled.linkedinOwnEmailNote, LINKEDIN_OWN_EMAIL_NOTE);
+    assert.equal(selectCalls.length, 0);
+    const review = readReviewContent(home, jobId, { now: NOW });
+    assert.equal(review.linkedinOwnEmailNote, LINKEDIN_OWN_EMAIL_NOTE);
+    assert.equal(review.fields.find((f) => f.fieldKey === 'linkedin-email').onScreen, 'alex.linkedin@example.com');
+
+    const sent = sendApply(home, jobId, {
+      account: { account: { email: 'alex.new@example.com' } },
+      linkedinBrowserFactory: trackedFactory,
+      now: NOW,
+      timeZone: TZ,
+      limits: REHEARSAL_LIMITS,
+      random: () => 0,
+    });
+    assert.equal(sent.outcome, 'sent');
+    const submitted = await server.getSubmitted();
+    assert.equal(submitted.length, beforeSubOff + 1);
+    assert.equal(submitted[submitted.length - 1].email, 'alex.linkedin@example.com');
+  }
+
+  // 5. Real-browser multi-page flow when confirmed email is absent and setting is ON
+  {
+    const { home, jobId } = setupRehearsalHome(t, {
+      sourceId: '4504678672',
+      company: 'Example Labs',
+      title: 'Staff Platform Engineer',
+      email: 'alex.new@example.com',
+    });
+    updateDocument(home, 'config', (config) => enableLinkedinOwnEmail(config, true, NOW));
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+
+    const selectCalls = [];
+    const trackedFactory = (opts) => {
+      const api = browserFactory(opts);
+      return {
+        ...api,
+        select(ref, label) {
+          selectCalls.push({ ref, label });
+          return api.select(ref, label);
+        },
+      };
+    };
+
+    const disc = fillApply(home, jobId, {
+      linkedinBrowserFactory: trackedFactory,
+      now: NOW,
+      timeZone: TZ,
+      limits: REHEARSAL_LIMITS,
+      random: () => 0,
+    });
+    assert.equal(disc.outcome, 'stopped');
+    assert.equal(disc.kind, 'unplanned');
+    assert.equal(selectCalls.length, 0);
+
+    const saved = loadForm(home, jobId);
+    assert.equal(saved.linkedinOwnEmail, 'alex.linkedin@example.com');
+    const q1 = saved.fields.find((f) => f.label.includes('legally authorized'));
+    const q2 = saved.fields.find((f) => f.label.includes('Which stacks'));
+    answerQuestion(home, { jobId, questionId: q1.questionId, value: 'Yes', scope: 'never' }, { now: NOW });
+    answerQuestion(home, { jobId, questionId: q2.questionId, value: ['Python', 'PostgreSQL'], scope: 'never' }, { now: NOW });
+
+    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(plan.ready, true, JSON.stringify(plan.gates));
+    assert.equal(plan.form.linkedinOwnEmail, true);
+    assert.equal(plan.fields.find((f) => f.fieldKey === 'linkedin-email').origin, LINKEDIN_OWN_EMAIL_ORIGIN);
+    assert.equal(plan.fields.find((f) => f.fieldKey === 'linkedin-email').value, 'alex.linkedin@example.com');
+
+    const filled = fillApply(home, jobId, {
+      linkedinBrowserFactory: trackedFactory,
+      now: NOW,
+      timeZone: TZ,
+      limits: REHEARSAL_LIMITS,
+      random: () => 0,
+    });
+    assert.equal(filled.outcome, 'review', filled.reason);
+    assert.equal(filled.linkedinOwnEmail, true);
+    assert.equal(filled.linkedinOwnEmailNote, LINKEDIN_OWN_EMAIL_NOTE);
+    assert.equal(selectCalls.length, 0);
+
+    const review = readReviewContent(home, jobId, { now: NOW });
+    assert.equal(review.linkedinOwnEmailNote, LINKEDIN_OWN_EMAIL_NOTE);
+    assert.equal(review.fields.find((f) => f.fieldKey === 'linkedin-email').onScreen, 'alex.linkedin@example.com');
+
+    const beforeSub = (await server.getSubmitted()).length;
+    const sent = sendApply(home, jobId, {
+      account: { account: { email: 'alex.new@example.com' } },
+      linkedinBrowserFactory: trackedFactory,
+      now: NOW,
+      timeZone: TZ,
+      limits: REHEARSAL_LIMITS,
+      random: () => 0,
+    });
+    assert.equal(sent.outcome, 'sent');
+    const submitted = await server.getSubmitted();
+    assert.equal(submitted.length, beforeSub + 1);
+    assert.equal(submitted[submitted.length - 1].email, 'alex.linkedin@example.com');
   }
 });
