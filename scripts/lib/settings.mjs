@@ -756,12 +756,17 @@ export function applySettings(config) {
   const autopilot = autopilotRaw && typeof autopilotRaw.enabledAt === 'string'
     ? { enabledAt: autopilotRaw.enabledAt, riskAcceptedAt: typeof autopilotRaw.riskAcceptedAt === 'string' ? autopilotRaw.riskAcceptedAt : autopilotRaw.enabledAt }
     : null;
+  const linkedinOwnEmailRaw = raw.linkedinOwnEmail && typeof raw.linkedinOwnEmail === 'object' && !Array.isArray(raw.linkedinOwnEmail) ? raw.linkedinOwnEmail : null;
+  const linkedinOwnEmail = linkedinOwnEmailRaw && typeof linkedinOwnEmailRaw.enabledAt === 'string'
+    ? { enabledAt: linkedinOwnEmailRaw.enabledAt, riskAcceptedAt: typeof linkedinOwnEmailRaw.riskAcceptedAt === 'string' ? linkedinOwnEmailRaw.riskAcceptedAt : linkedinOwnEmailRaw.enabledAt }
+    : null;
   config.apply = {
     sources,
     linkedinApplyRiskAcceptedAt: typeof raw.linkedinApplyRiskAcceptedAt === 'string' ? raw.linkedinApplyRiskAcceptedAt : null,
     linkedinOff: off,
     unattended,
     autopilot,
+    linkedinOwnEmail,
   };
   return config.apply;
 }
@@ -857,6 +862,24 @@ export function disableUnattendedAiAnswers(config) {
   const wasOn = Boolean(apply.unattended && apply.unattended.aiAnswers);
   if (apply.unattended) apply.unattended.aiAnswers = null;
   return { aiAnswers: false, wasOn };
+}
+
+export const LINKEDIN_OWN_EMAIL_NOTICE = 'When LinkedIn Easy Apply shows an email list that does not include your confirmed applicant email, cv-apply will keep the valid email address LinkedIn already selected without touching that dropdown. This sends an address from your LinkedIn account that you have not confirmed in cv-apply, and employers may reply to it. Whenever your confirmed applicant email is in LinkedIn\'s list, cv-apply still selects it, and any email field cv-apply types into (on LinkedIn or anywhere else) still uses your confirmed applicant email. If nothing is selected, a placeholder is selected, or a non-email value is shown, cv-apply still stops and never picks an address from the list. You can turn this off anytime with apply linkedin-own-email off. Do you want cv-apply to keep LinkedIn\'s own selected email when your confirmed email is not in the list?';
+
+export function enableLinkedinOwnEmail(config, acceptRisk, now = new Date().toISOString()) {
+  const apply = applySettings(config);
+  if (acceptRisk !== true) {
+    throw new UserError(`${LINKEDIN_OWN_EMAIL_NOTICE} Turning on LinkedIn own email needs --accept-risk, passed only after the user has read this notice and answered yes.`);
+  }
+  apply.linkedinOwnEmail = { enabledAt: now, riskAcceptedAt: now };
+  return { linkedinOwnEmail: true, enabledAt: now, riskAcceptedAt: now, notice: LINKEDIN_OWN_EMAIL_NOTICE };
+}
+
+export function disableLinkedinOwnEmail(config) {
+  const apply = applySettings(config);
+  const wasOn = apply.linkedinOwnEmail !== null;
+  apply.linkedinOwnEmail = null;
+  return { linkedinOwnEmail: false, wasOn };
 }
 
 export const INBOX_UPLOAD_NOTICE = 'Do you want me to save the jobs I find to the job inbox in your CVBuilderKit account, the one you confirmed, so you can review them and approve or reject them from your phone or computer? For each job I save its details, the job description, a short summary of how well you fit, the CV chosen for it, and your synced application answers (work permission, pay expectations, notice period, years of experience, profile links, relocation, past-employer and other job answers, including one-job answers). These never leave this computer: your answers about diversity (such as gender, ethnicity, disability or veteran status), background checks and legal consent, and any CV PDF kept only on this computer. You can change your mind at any time: just ask me to turn it off.';
@@ -1324,6 +1347,9 @@ export function applyStatus({ config, pending, applications, applyLock, now, tim
     unattended: apply.unattended
       ? { on: true, enabledAt: apply.unattended.enabledAt, riskAcceptedAt: apply.unattended.riskAcceptedAt, aiAnswers: apply.unattended.aiAnswers ? { on: true, enabledAt: apply.unattended.aiAnswers.enabledAt, riskAcceptedAt: apply.unattended.aiAnswers.riskAcceptedAt } : { on: false, enabledAt: null, riskAcceptedAt: null } }
       : { on: false, enabledAt: null, riskAcceptedAt: null, aiAnswers: { on: false, enabledAt: null, riskAcceptedAt: null } },
+    linkedinOwnEmail: apply.linkedinOwnEmail
+      ? { on: true, enabledAt: apply.linkedinOwnEmail.enabledAt, riskAcceptedAt: apply.linkedinOwnEmail.riskAcceptedAt }
+      : { on: false, enabledAt: null, riskAcceptedAt: null },
     lock: applyLock,
     applicant: applicant ? { confirmedAt: applicant.confirmedAt, cvId: applicant.cvId } : null,
     generatedPdfs: true,

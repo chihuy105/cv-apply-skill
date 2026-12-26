@@ -10,6 +10,7 @@ import {
   AUTOPILOT_NOTICE,
   COMPANY_APPLY_NOTICE,
   EXPERIENCE_LEVELS,
+  LINKEDIN_OWN_EMAIL_NOTICE,
   MIN_AGENT_BROWSER,
   SENIORITY_CUT_YEARS,
   UNATTENDED_AI_ANSWERS_NOTICE,
@@ -22,11 +23,13 @@ import {
   applySettings,
   disableApply,
   disableAutopilot,
+  disableLinkedinOwnEmail,
   disableSource,
   disableUnattended,
   disableUnattendedAiAnswers,
   enableApply,
   enableAutopilot,
+  enableLinkedinOwnEmail,
   enableSource,
   enableUnattended,
   enableUnattendedAiAnswers,
@@ -4582,6 +4585,66 @@ test('split daily caps: setDailyCap targets, CLI cap show/set, applyStatus siteP
   assert.equal(status.apply.cap.otherSites.effectiveCap, 9);
   assert.equal(status.apply.cap.otherSites.usedToday, 1);
   assert.equal(status.apply.sitePauses.greenhouse.kind, 'limit');
+});
+
+test('linkedinOwnEmail risk-consent setting: defaults, notice gate, enable/disable, and CLI commands', (t) => {
+  const cfg = defaultDocument('config');
+  const normalized = applySettings(cfg);
+  assert.equal(normalized.linkedinOwnEmail, null);
+
+  const now = '2026-12-20T10:00:00.000Z';
+  assert.throws(
+    () => enableLinkedinOwnEmail(cfg, false, now),
+    (err) => err instanceof UserError
+      && err.message.includes(LINKEDIN_OWN_EMAIL_NOTICE)
+      && err.message.includes('--accept-risk'),
+  );
+  assert.equal(applySettings(cfg).linkedinOwnEmail, null);
+
+  const enabled = enableLinkedinOwnEmail(cfg, true, now);
+  assert.equal(enabled.linkedinOwnEmail, true);
+  assert.equal(enabled.enabledAt, now);
+  assert.equal(enabled.riskAcceptedAt, now);
+  assert.equal(enabled.notice, LINKEDIN_OWN_EMAIL_NOTICE);
+  assert.deepEqual(applySettings(cfg).linkedinOwnEmail, { enabledAt: now, riskAcceptedAt: now });
+
+  const disabled = disableLinkedinOwnEmail(cfg);
+  assert.deepEqual(disabled, { linkedinOwnEmail: false, wasOn: true });
+  assert.equal(applySettings(cfg).linkedinOwnEmail, null);
+  assert.deepEqual(disableLinkedinOwnEmail(cfg), { linkedinOwnEmail: false, wasOn: false });
+
+  const tmp = makeTmp(t);
+  const home = join(tmp, 'home');
+  runCli(home, ['init']);
+
+  const initialStatus = JSON.parse(runCli(home, ['status']).stdout);
+  assert.deepEqual(initialStatus.apply.linkedinOwnEmail, { on: false, enabledAt: null, riskAcceptedAt: null });
+
+  const refused = runCli(home, ['apply', 'linkedin-own-email', 'on']);
+  assert.equal(refused.status, 2);
+  const refusedErr = JSON.parse(refused.stderr);
+  assert.ok(refusedErr.error.includes(LINKEDIN_OWN_EMAIL_NOTICE));
+  assert.ok(refusedErr.error.includes('--accept-risk'));
+
+  const accepted = runCli(home, ['apply', 'linkedin-own-email', 'on', '--accept-risk']);
+  assert.equal(accepted.status, 0, accepted.stderr);
+  const acceptedJson = JSON.parse(accepted.stdout);
+  assert.equal(acceptedJson.linkedinOwnEmail, true);
+  assert.equal(acceptedJson.notice, LINKEDIN_OWN_EMAIL_NOTICE);
+  assert.equal(typeof acceptedJson.enabledAt, 'string');
+  assert.equal(typeof acceptedJson.riskAcceptedAt, 'string');
+
+  const onStatus = JSON.parse(runCli(home, ['status']).stdout);
+  assert.equal(onStatus.apply.linkedinOwnEmail.on, true);
+  assert.equal(onStatus.apply.linkedinOwnEmail.enabledAt, acceptedJson.enabledAt);
+  assert.equal(onStatus.apply.linkedinOwnEmail.riskAcceptedAt, acceptedJson.riskAcceptedAt);
+
+  const turnedOff = runCli(home, ['apply', 'linkedin-own-email', 'off']);
+  assert.equal(turnedOff.status, 0, turnedOff.stderr);
+  assert.deepEqual(JSON.parse(turnedOff.stdout), { linkedinOwnEmail: false, wasOn: true });
+
+  const offStatus = JSON.parse(runCli(home, ['status']).stdout);
+  assert.deepEqual(offStatus.apply.linkedinOwnEmail, { on: false, enabledAt: null, riskAcceptedAt: null });
 });
 
 
