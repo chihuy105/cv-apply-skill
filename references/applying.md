@@ -340,7 +340,7 @@ It never signs in (stop and ask the user to sign in themselves on any login wall
 It honours the lower of the user's configured daily cap (including `0`) and a hard ceiling of `4` total sends per local day across all sources.
 It fills only saved standard or confirmed safe answers, never generates AI drafts or automatic declines, and never reads, stores, fills, or syncs diversity (EEO), background-check, or legal-consent fields.
 Missing required safe answers stop before file upload so you can save them with `question list` and `question answer` first.
-It stages the chosen PDF (up to 10 MB) inside a private temporary directory and shares it via Chrome file upload, which prompts the user with Chrome's interactive upload approval card.
+It stages the chosen PDF (up to 3 MB) inside a private temporary directory and shares it via Chrome file upload, which prompts the user with Chrome's interactive upload approval card.
 After upload, it shows an authorized review without screenshots and submits once only after the user literally types `send` in that interactive session.
 Closing the tab, declining the upload, or ending the session ends the run at once with the reason.
 If confirmation is unclear or interrupted after clicking submit, the submit stays `pending` so the user can settle it with `apply pending confirm <jobId>` or `apply pending remove <jobId>` without ever resending.
