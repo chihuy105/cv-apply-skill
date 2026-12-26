@@ -227,6 +227,27 @@ export function containsPromptInjection(text) {
   return PROMPT_INJECTION_PATTERNS.some((re) => re.test(text));
 }
 
+function formatSafeApplyTarget(raw) {
+  if (typeof raw !== 'string') return null;
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return cleanTextLine(parsed.protocol || 'unknown:', 40);
+  }
+  const host = cleanTextLine(parsed.host || parsed.hostname || '', 200);
+  if (!host) return null;
+  const rawPath = cleanTextLine(parsed.pathname || '/', 200);
+  const path = rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
+  const target = parsed.protocol === 'http:' ? `http: ${host}${path}` : `${host}${path}`;
+  let decodedTarget = target;
+  try { decodedTarget = decodeURIComponent(target); } catch {}
+  return (containsPromptInjection(target) || containsPromptInjection(decodedTarget)) ? host : target;
+}
+
 function hasValidApplyConsent(config) {
   const entry = config?.sources?.itviec;
   return Boolean(entry && typeof entry === 'object' && isValidIsoTimestamp(entry.applyRiskAcceptedAt));
@@ -1151,11 +1172,48 @@ ${buildSharedBrowserGuardHelpers({ expectedUrls: [policy.canonicalUrl], canonica
       }
       return JSON.stringify({ url: loc.validUrl, mode: 'button' });
     }
-    let resolved = '';
-    try { resolved = new URL(href, document.baseURI || location.href).href; } catch { return JSON.stringify({ error: 'Invalid apply link.', url: loc.validUrl }); }
-    const validApply = isSameJobUrlStrict(resolved, false);
-    if (!validApply) return JSON.stringify({ error: 'Apply link points outside allowed same-job ITviec URLs.', url: loc.validUrl });
-    return JSON.stringify({ url: loc.validUrl, mode: 'link', applyUrl: validApply });
+    let parsedApply;
+    try {
+      parsedApply = new URL(href, document.baseURI || location.href);
+    } catch {
+      return JSON.stringify({ error: 'Invalid apply link.', url: loc.validUrl });
+    }
+    const validApply = isSameJobUrlStrict(parsedApply.href, false);
+    if (validApply) {
+      return JSON.stringify({ url: loc.validUrl, mode: 'link', applyUrl: validApply });
+    }
+    const isItviecSignInLink = (
+      parsedApply.protocol === 'https:'
+      && parsedApply.username === ''
+      && parsedApply.password === ''
+      && parsedApply.port === ''
+      && parsedApply.origin === 'https://itviec.com'
+      && /^\\/(?:(?:en|vi)\\/)?(?:users\\/|customer\\/|account\\/)?(?:sign[_-]?in|log[_-]?in|auth|sso|dang-nhap)\\/?$/i.test(String(parsedApply.pathname || ''))
+    );
+    if (isItviecSignInLink) {
+      return JSON.stringify({
+        ...wallFields({ kind: 'sign-in', sign: 'sign-in apply link', visible: true }),
+        url: loc.validUrl,
+      });
+    }
+    let safeTarget = '';
+    if (parsedApply.protocol !== 'http:' && parsedApply.protocol !== 'https:') {
+      safeTarget = clip(parsedApply.protocol || 'unknown:', 40);
+    } else {
+      const host = clip(parsedApply.host || parsedApply.hostname || '', 200);
+      const rawPath = clip(parsedApply.pathname || '/', 200);
+      const path = rawPath.startsWith('/') ? rawPath : '/' + rawPath;
+      const targetAddr = parsedApply.protocol === 'http:' ? 'http: ' + host + path : host + path;
+      let decodedAddr = targetAddr;
+      try { decodedAddr = decodeURIComponent(targetAddr); } catch {}
+      safeTarget = (hasInjection(targetAddr) || hasInjection(decodedAddr)) ? (host || 'unknown') : targetAddr;
+    }
+    return JSON.stringify({
+      error: safeTarget
+        ? 'Apply link points outside allowed same-job ITviec URLs (' + safeTarget + ').'
+        : 'Apply link points outside allowed same-job ITviec URLs.',
+      url: loc.validUrl,
+    });
   }
   if (target.form || (typeof target.hasAttribute === 'function' && target.hasAttribute('formaction')) || clip(typeof target.getAttribute === 'function' ? target.getAttribute('type') : '', 20).toLowerCase() === 'submit') {
     return JSON.stringify({ error: 'Refused Apply button attached to submit form.', url: loc.validUrl });
@@ -2059,7 +2117,7 @@ function formatWallSignSuffix(sign, visible) {
 function wallMessage(wallStatus, { sign = null, visible = null, detail = null, timedOut = false } = {}) {
   const signSuffix = formatWallSignSuffix(sign, visible);
   if (wallStatus === 'sign-in') {
-    return 'ITviec showed a sign-in page. cv-apply never signs in; sign in to ITviec yourself in Google Chrome, then run apply itviec again.';
+    return 'ITviec requires you to sign in. cv-apply never signs in; sign in to ITviec yourself in Google Chrome, then run apply itviec again.';
   }
   if (wallStatus === 'check') {
     if (timedOut) {
@@ -2836,8 +2894,11 @@ export function runItviecApplyHook({
             } else if (payload.mode === 'link') {
               const validApplyUrl = validateItviecSameJobUrl(payload.applyUrl, policy.canonicalUrl, { allowConfirmation: false });
               if (!validApplyUrl) {
+                const safeTarget = formatSafeApplyTarget(payload.applyUrl);
                 next.phase = 'stopped';
-                next.stopReason = 'The ITviec Apply link pointed outside the allowed same-job ITviec application URLs.';
+                next.stopReason = safeTarget
+                  ? `The ITviec Apply link pointed outside the allowed same-job ITviec application URLs (${safeTarget}).`
+                  : 'The ITviec Apply link pointed outside the allowed same-job ITviec application URLs.';
                 writeState(next);
                 return { systemMessage: next.stopReason, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Stop and close only your tab with tabs_close_mcp.' } };
               }
