@@ -44,6 +44,11 @@ export function refSelector(ref) {
 }
 
 export const UPLOAD_SELECTOR = '[data-cv-apply-upload]';
+export const TOGGLE_LABEL_SELECTOR = '[data-cv-apply-toggle-label="1"]';
+export const CLEAR_TOGGLE_LABEL_SCRIPT = String.raw`(() => {
+  for (const old of document.querySelectorAll('[data-cv-apply-toggle-label]')) old.removeAttribute('data-cv-apply-toggle-label');
+  return JSON.stringify({ cleared: true });
+})()`;
 
 export function linkedinPage(job) {
   if (!job || job.source !== 'linkedin' || !/^\d{6,20}$/.test(String(job.sourceId ?? ''))) {
@@ -177,16 +182,50 @@ export function challengeFrame(frames) {
 const FILL_TYPES = new Set(['', 'text', 'tel', 'number', 'email', 'url', 'search']);
 const BUTTON_ACTIONS = new Set(['open', 'advance', 'upload-button', 'dismiss', 'discard']);
 
+export function canToggleHiddenInputViaLabel(info, action) {
+  if (!info || info.count !== 1) return false;
+  if (action !== 'check' && action !== 'uncheck') return false;
+  if (info.visible === true || info.inEasyApply !== true || info.disabled === true || info.formSubmit === true || info.tag !== 'input') {
+    return false;
+  }
+  if (action === 'uncheck') {
+    if (info.type !== 'checkbox' || info.checked !== true) return false;
+  } else if ((info.type !== 'checkbox' && info.type !== 'radio') || info.checked !== false) {
+    return false;
+  }
+  const lbl = info.toggleLabel;
+  if (!lbl || typeof lbl !== 'object') return false;
+  if (
+    lbl.visibleCount !== 1 ||
+    lbl.pointsToTarget !== true ||
+    lbl.hasControlOrLink === true ||
+    lbl.inInteractiveAncestor === true ||
+    lbl.inFooter === true ||
+    lbl.disabled === true
+  ) {
+    return false;
+  }
+  if (SENSITIVE_TEXT.test([info.ariaLabel, info.label, info.text, lbl.ariaLabel, lbl.text].join(' '))) {
+    return false;
+  }
+  return true;
+}
+
 export function linkedinGuardVerdict(info, action, expected = '') {
   if (!info || info.count !== 1) return `cv-apply refused to ${action}: the target matches ${info?.count ?? 0} elements, not exactly one.`;
   const text = cleanText(String(info.text ?? ''));
   const aria = cleanText(String(info.ariaLabel ?? ''));
-  if (info.type === 'password' || /one-time-code|current-password|new-password/.test(String(info.autocomplete ?? '')) || SENSITIVE_TEXT.test([info.ariaLabel, info.label, info.text].join(' '))) {
+  if (
+    info.type === 'password' ||
+    /one-time-code|current-password|new-password/.test(String(info.autocomplete ?? '')) ||
+    SENSITIVE_TEXT.test([info.ariaLabel, info.label, info.text, info.toggleLabel?.ariaLabel, info.toggleLabel?.text].join(' '))
+  ) {
     return 'cv-apply never types into or clicks a sign-in, password or verification field.';
   }
   if (info.formSubmit === true) return `cv-apply refused to ${action}: the target is a submit control.`;
   if (info.disabled === true) return `cv-apply refused to ${action}: the target is disabled.`;
-  if (action !== 'upload' && info.visible !== true) return `cv-apply refused to ${action}: the target is hidden.`;
+  const allowHiddenToggle = (action === 'check' || action === 'uncheck') && canToggleHiddenInputViaLabel(info, action);
+  if (action !== 'upload' && !allowHiddenToggle && info.visible !== true) return `cv-apply refused to ${action}: the target is hidden.`;
   if (action === 'submit') {
     return info.tag === 'button' && info.inEasyApply === true && info.inFooter === true && text === SUBMIT_TEXT && text === cleanText(String(expected)) ? null : "cv-apply clicks only the Easy Apply dialog's own Submit application button.";
   }
@@ -310,6 +349,33 @@ export const LINKEDIN_READ_SCRIPT = String.raw`(() => {
   });
 })()`;
 
+const TOGGLE_LABEL_DOM_HELPERS = String.raw`
+  const INTERACTIVE_ROLES = new Set(['button', 'link', 'checkbox', 'radio', 'switch', 'textbox', 'combobox', 'listbox', 'slider', 'spinbutton', 'menuitem', 'tab', 'option', 'radiogroup', 'searchbox']);
+  const UNSAFE_TAGS = new Set(['a', 'button', 'input', 'select', 'textarea', 'iframe', 'form', 'details', 'summary', 'object', 'embed']);
+  const isEditable = (node) => node.hasAttribute('contenteditable') && String(node.getAttribute('contenteditable') || '').trim().toLowerCase() !== 'false';
+  const labelHasControlOrLink = (lbl, element) => {
+    const lblRole = clip(lbl.getAttribute('role'), 40).toLowerCase();
+    if (INTERACTIVE_ROLES.has(lblRole) || isEditable(lbl)) return true;
+    for (const d of lbl.querySelectorAll('*')) {
+      if (d === element) continue;
+      if (UNSAFE_TAGS.has(d.tagName.toLowerCase()) || isEditable(d)) return true;
+      const dRole = clip(d.getAttribute('role'), 40).toLowerCase();
+      if (INTERACTIVE_ROLES.has(dRole)) return true;
+      const rawTab = d.getAttribute('tabindex');
+      if (rawTab !== null) {
+        const trimmedTab = rawTab.trim();
+        if (/^[+-]?\d+$/.test(trimmedTab) && Number.parseInt(trimmedTab, 10) >= 0) return true;
+      }
+    }
+    return false;
+  };
+  const findVisibleToggleLabels = (element, dialog) => {
+    const id = element.id;
+    return Array.from(dialog.querySelectorAll('label[for]'))
+      .filter((lbl) => lbl.getAttribute('for') === id && shown(lbl));
+  };
+`;
+
 export function linkedinGuardScript(selector) {
   return String.raw`(() => {
   const selector = ${JSON.stringify(String(selector))};
@@ -322,6 +388,34 @@ export function linkedinGuardScript(selector) {
     }
     const box = element.getBoundingClientRect();
     return box.width > 2 && box.height > 2;
+  };
+  ${TOGGLE_LABEL_DOM_HELPERS}
+  const inspectToggleLabel = (element, dialog, easy) => {
+    if (!easy || !dialog || !element.id) return null;
+    const visibleLabels = findVisibleToggleLabels(element, dialog);
+    if (visibleLabels.length !== 1) {
+      return {
+        visibleCount: visibleLabels.length,
+        pointsToTarget: false,
+        hasControlOrLink: false,
+        inInteractiveAncestor: false,
+        inFooter: false,
+        disabled: false,
+        ariaLabel: '',
+        text: '',
+      };
+    }
+    const lbl = visibleLabels[0];
+    return {
+      visibleCount: 1,
+      pointsToTarget: lbl.control === element,
+      hasControlOrLink: labelHasControlOrLink(lbl, element),
+      inInteractiveAncestor: Boolean(lbl.closest('a, button, summary, [role="button"], [role="link"]')),
+      inFooter: Boolean(lbl.closest('footer')),
+      disabled: lbl.getAttribute('aria-disabled') === 'true',
+      ariaLabel: clip(lbl.getAttribute('aria-label'), 300),
+      text: clip(lbl.innerText, 200),
+    };
   };
   let nodes;
   try {
@@ -339,10 +433,12 @@ export function linkedinGuardScript(selector) {
     for (const label of document.querySelectorAll('label[for="' + CSS.escape(element.id) + '"]')) labels.push(label.innerText);
   }
   const tag = element.tagName.toLowerCase();
+  const type = clip(element.getAttribute('type') || (tag === 'input' ? 'text' : ''), 40).toLowerCase();
   return JSON.stringify({
     count: 1,
     tag,
-    type: clip(element.getAttribute('type') || (tag === 'input' ? 'text' : ''), 40).toLowerCase(),
+    type,
+    checked: element.checked === true,
     text: tag === 'select' ? '' : clip(element.innerText || element.value, 200),
     ariaLabel: clip(element.getAttribute('aria-label'), 300),
     label: clip(labels.join(' '), 600),
@@ -356,7 +452,66 @@ export function linkedinGuardScript(selector) {
     formSubmit: tag === 'button' ? (element.getAttribute('type') || 'submit').toLowerCase() === 'submit' && Boolean(element.form) : tag === 'input' && /^(submit|image)$/i.test(element.type),
     visible: shown(element),
     disabled: element.disabled === true || element.getAttribute('aria-disabled') === 'true',
+    toggleLabel: tag === 'input' && (type === 'checkbox' || type === 'radio') ? inspectToggleLabel(element, dialog, easy) : null,
   });
+})()`;
+}
+
+export function markLinkedInToggleLabelScript(selector, action) {
+  return String.raw`(() => {
+  const selector = ${JSON.stringify(String(selector))};
+  const action = ${JSON.stringify(String(action))};
+  const fail = () => JSON.stringify({ ok: false, reason: 'cv-apply refused to ' + action + ': the target is hidden.' });
+  for (const old of document.querySelectorAll('[data-cv-apply-toggle-label]')) old.removeAttribute('data-cv-apply-toggle-label');
+  if (action !== 'check' && action !== 'uncheck') return fail();
+  const clip = (value, max) => String(value == null ? '' : value).replace(/\s+/g, ' ').trim().slice(0, max);
+  const shown = (element) => {
+    if (!element || !element.isConnected) return false;
+    for (let node = element; node && node.nodeType === 1; node = node.parentElement) {
+      const style = getComputedStyle(node);
+      if (style.display === 'none' || style.visibility === 'hidden') return false;
+    }
+    const box = element.getBoundingClientRect();
+    return box.width > 2 && box.height > 2;
+  };
+  ${TOGGLE_LABEL_DOM_HELPERS}
+  let nodes;
+  try {
+    nodes = Array.from(document.querySelectorAll(selector));
+  } catch (error) {
+    return fail();
+  }
+  if (nodes.length !== 1) return fail();
+  const element = nodes[0];
+  const dialog = element.closest('dialog, [role="dialog"], [role="alertdialog"], [aria-modal="true"]');
+  const easy = Boolean(dialog && dialog.querySelector('[data-sdui-screen*="easyapply" i]'));
+  const tag = element.tagName.toLowerCase();
+  const type = clip(element.getAttribute('type') || (tag === 'input' ? 'text' : ''), 40).toLowerCase();
+  const formSubmit = tag === 'button' ? (element.getAttribute('type') || 'submit').toLowerCase() === 'submit' && Boolean(element.form) : tag === 'input' && /^(submit|image)$/i.test(element.type);
+  const disabled = element.disabled === true || element.getAttribute('aria-disabled') === 'true';
+  if (!easy || !dialog || !element.id || tag !== 'input' || disabled || formSubmit || shown(element)) return fail();
+  if (action === 'uncheck') {
+    if (type !== 'checkbox' || element.checked !== true) return fail();
+  } else {
+    if ((type !== 'checkbox' && type !== 'radio') || element.checked !== false) return fail();
+  }
+  const visibleLabels = findVisibleToggleLabels(element, dialog);
+  if (visibleLabels.length !== 1) return fail();
+  const lbl = visibleLabels[0];
+  if (
+    lbl.control !== element
+    || labelHasControlOrLink(lbl, element)
+    || Boolean(lbl.closest('a, button, summary, [role="button"], [role="link"]'))
+    || Boolean(lbl.closest('footer'))
+    || lbl.getAttribute('aria-disabled') === 'true'
+  ) {
+    return fail();
+  }
+  if (typeof lbl.scrollIntoView === 'function') {
+    lbl.scrollIntoView({ block: 'center', inline: 'nearest' });
+  }
+  lbl.setAttribute('data-cv-apply-toggle-label', '1');
+  return JSON.stringify({ ok: true });
 })()`;
 }
 
@@ -1138,6 +1293,7 @@ function buildDialogOutline({
       return extra;
     },
     hasKeepFlag: (node) => metaOf(node).hasFlag,
+    isPriority: (node) => Boolean(node.followCheckbox),
   };
 
   return buildOutlineTree(root.children ?? [], adapter, { ...OUTLINE_SPEC, summary });
@@ -1543,7 +1699,7 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
         const ref = ctrl.attrs['data-cv-apply-ref'];
         const option = optionTextFor(ctrl, groupEl, labelsByFor);
         if (option) options.push(option);
-        mappedControls.push({ ref, tag: ctrl.tag, type: 'radio', option });
+        mappedControls.push({ ref, tag: ctrl.tag, type: 'radio', option, checked: stateByRef.get(ref)?.checked === true });
       }
       kind = options.length === 2 && [...options].sort().join('|') === 'No|Yes' ? 'yes-no' : 'single-choice';
       const checked = mappedControls.find((c) => stateByRef.get(c.ref)?.checked === true);
@@ -1553,7 +1709,7 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
         const ref = ctrl.attrs['data-cv-apply-ref'];
         const option = optionTextFor(ctrl, groupEl, labelsByFor);
         if (option) options.push(option);
-        mappedControls.push({ ref, tag: ctrl.tag, type: 'checkbox', option });
+        mappedControls.push({ ref, tag: ctrl.tag, type: 'checkbox', option, checked: stateByRef.get(ref)?.checked === true });
       }
       if (controls.length >= 2) {
         kind = 'multi-choice';

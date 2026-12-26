@@ -3,7 +3,21 @@ import { join } from 'node:path';
 import { BrowserError, createAgentBrowserCall, readString } from './discover.mjs';
 import { checkedPdfBytes, fillScript, scrubBrowserText, selectScript, stagePdf } from './form-browser.mjs';
 import { FormStop, NUMBER_FILL_REFUSAL } from './form-page.mjs';
-import { LINKEDIN_HOST, LINKEDIN_READ_SCRIPT, SUBMIT_TEXT, UPLOAD_HOOK_SCRIPT, UPLOAD_SELECTOR, linkedinGuardScript, linkedinGuardVerdict, parseLinkedInRead, refSelector } from './linkedin-apply.mjs';
+import {
+  CLEAR_TOGGLE_LABEL_SCRIPT,
+  LINKEDIN_HOST,
+  LINKEDIN_READ_SCRIPT,
+  SUBMIT_TEXT,
+  TOGGLE_LABEL_SELECTOR,
+  UPLOAD_HOOK_SCRIPT,
+  UPLOAD_SELECTOR,
+  canToggleHiddenInputViaLabel,
+  linkedinGuardScript,
+  linkedinGuardVerdict,
+  markLinkedInToggleLabelScript,
+  parseLinkedInRead,
+  refSelector,
+} from './linkedin-apply.mjs';
 import { REVIEW_REGIONS, captureReviewShots, captureStopShot, reviewScrollScript } from './review-shots.mjs';
 import { CASE_REFUSED, REFUSED_NEXT_TEXT, classifyLinkedInIssue, classifyLinkedInPage, hasSessionCookie } from './linkedin-guard.mjs';
 
@@ -45,12 +59,12 @@ const LINKEDIN_CONNECTION_SCRIPT = String.raw`(async () => {
   }
 })()`;
 
-export function createLinkedInBrowser({ bin = 'agent-browser', home, page, pdf = null, session, profileDir, timeouts = {}, spawn }) {
+export function createLinkedInBrowser({ bin = 'agent-browser', home, page, pdf = null, session, profileDir, timeouts = {}, headed = true, spawn }) {
   if (typeof session !== 'string' || !session || typeof profileDir !== 'string' || !profileDir) {
     throw new FormStop('sign-in', "cv-apply's LinkedIn browser profile is not set up; do setup step 5 first.");
   }
   const uploadDir = join(home, LINKEDIN_UPLOAD_DIR);
-  const { call: rawCall, limits } = createAgentBrowserCall({ bin, session, profileDir, headed: true, timeouts, ...(spawn ? { spawn } : {}) });
+  const { call: rawCall, limits } = createAgentBrowserCall({ bin, session, profileDir, headed, timeouts, ...(spawn ? { spawn } : {}) });
   let clicked = false;
 
   function call(name, args, options) {
@@ -97,6 +111,38 @@ export function createLinkedInBrowser({ bin = 'agent-browser', home, page, pdf =
     }
     const verdict = linkedinGuardVerdict(info, action, expected);
     if (verdict !== null) throw new FormStop('refused', verdict, verdict === NUMBER_FILL_REFUSAL ? { numberInput: true } : {});
+    return info;
+  }
+
+  function toggleInput(ref, action) {
+    assertWritable(action);
+    const selector = refSelector(ref);
+    const info = guard(selector, action);
+    if (info.visible === true) {
+      call(action, [action, selector]);
+      return;
+    }
+    if (!canToggleHiddenInputViaLabel(info, action)) {
+      throw new FormStop('refused', `cv-apply refused to ${action}: the target is hidden.`);
+    }
+    let prepared;
+    try {
+      prepared = JSON.parse(evaluate(markLinkedInToggleLabelScript(selector, action)));
+    } catch (err) {
+      if (err instanceof BrowserError) throw err;
+      throw new FormStop('error', 'cv-apply could not inspect the target element on LinkedIn.');
+    }
+    if (prepared?.ok !== true) {
+      throw new FormStop('refused', prepared?.reason || `cv-apply refused to ${action}: the target is hidden.`);
+    }
+    try {
+      call('click', ['click', TOGGLE_LABEL_SELECTOR]);
+    } finally {
+      try {
+        evaluate(CLEAR_TOGGLE_LABEL_SCRIPT);
+      } catch {
+      }
+    }
   }
 
   const api = {
@@ -220,16 +266,10 @@ export function createLinkedInBrowser({ bin = 'agent-browser', home, page, pdf =
       runEvalAction('select', selectScript(selector, label), [String(label ?? '')]);
     },
     check(ref) {
-      assertWritable('check');
-      const selector = refSelector(ref);
-      guard(selector, 'check');
-      call('check', ['check', selector]);
+      toggleInput(ref, 'check');
     },
     uncheck(ref) {
-      assertWritable('uncheck');
-      const selector = refSelector(ref);
-      guard(selector, 'uncheck');
-      call('uncheck', ['uncheck', selector]);
+      toggleInput(ref, 'uncheck');
     },
     installUploadHook() {
       assertWritable('installUploadHook');

@@ -5,10 +5,13 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { FormStop, NUMBER_FILL_REFUSAL } from '../scripts/lib/form-page.mjs';
 import {
+  CLEAR_TOGGLE_LABEL_SCRIPT,
   LINKEDIN_ONE_PAGE_RESUME_SHAPE,
   LINKEDIN_ONE_PAGE_SHAPE,
   LINKEDIN_READ_SCRIPT,
+  TOGGLE_LABEL_SELECTOR,
   UPLOAD_HOOK_SCRIPT,
+  canToggleHiddenInputViaLabel,
   classifyNotice,
   extractJobApplyTermsNotices,
   formatNonReviewStop,
@@ -19,6 +22,7 @@ import {
   linkedinPage,
   linkedinScreenSha,
   linkedinSubmitOutcome,
+  markLinkedInToggleLabelScript,
   pageNotice,
   parseEasyApplyDialog,
   parseHtml,
@@ -2859,4 +2863,295 @@ test('parseEasyApplyDialog accepts strict single-button Resume uploaded successf
   );
   assert.equal(flatRow10.some((n) => n.tag === 'button' && n.unknownControl === 'button'), true);
   assert.equal(flatRow10.filter((n) => n.tag === 'input' && n.type === 'radio').length, 2);
+});
+
+test('canToggleHiddenInputViaLabel and linkedinGuardVerdict enforce strict hidden toggle rules and keep other actions strictly hidden-refused', () => {
+  const validLabel = {
+    visibleCount: 1,
+    pointsToTarget: true,
+    hasControlOrLink: false,
+    inInteractiveAncestor: false,
+    inFooter: false,
+    disabled: false,
+    ariaLabel: '',
+    text: '',
+  };
+  const baseHiddenCheckbox = {
+    count: 1,
+    tag: 'input',
+    type: 'checkbox',
+    checked: true,
+    text: '',
+    ariaLabel: 'Follow LARION to stay up to date with their page',
+    label: '',
+    autocomplete: '',
+    inDialog: true,
+    inEasyApply: true,
+    dialogHeading: 'Apply to LARION',
+    inFooter: false,
+    dismiss: false,
+    uploadMarked: false,
+    formSubmit: false,
+    visible: false,
+    disabled: false,
+    toggleLabel: validLabel,
+  };
+
+  assert.equal(canToggleHiddenInputViaLabel(baseHiddenCheckbox, 'uncheck'), true);
+  assert.equal(linkedinGuardVerdict(baseHiddenCheckbox, 'uncheck'), null);
+
+  const uncheckedCheckbox = { ...baseHiddenCheckbox, checked: false, ariaLabel: 'Yes' };
+  assert.equal(canToggleHiddenInputViaLabel(uncheckedCheckbox, 'check'), true);
+  assert.equal(linkedinGuardVerdict(uncheckedCheckbox, 'check'), null);
+
+  const uncheckedRadio = { ...uncheckedCheckbox, type: 'radio', checked: false };
+  assert.equal(canToggleHiddenInputViaLabel(uncheckedRadio, 'check'), true);
+  assert.equal(linkedinGuardVerdict(uncheckedRadio, 'check'), null);
+
+  assert.equal(canToggleHiddenInputViaLabel({ ...baseHiddenCheckbox, checked: false }, 'uncheck'), false);
+  assert.ok(linkedinGuardVerdict({ ...baseHiddenCheckbox, checked: false }, 'uncheck'));
+  assert.equal(canToggleHiddenInputViaLabel({ ...baseHiddenCheckbox, type: 'radio', checked: true }, 'uncheck'), false);
+  assert.ok(linkedinGuardVerdict({ ...baseHiddenCheckbox, type: 'radio', checked: true }, 'uncheck'));
+  assert.equal(canToggleHiddenInputViaLabel(baseHiddenCheckbox, 'check'), false);
+  assert.ok(linkedinGuardVerdict(baseHiddenCheckbox, 'check'));
+  assert.equal(canToggleHiddenInputViaLabel({ ...uncheckedRadio, checked: true }, 'check'), false);
+  assert.ok(linkedinGuardVerdict({ ...uncheckedRadio, checked: true }, 'check'));
+
+  const badToggleCases = [
+    ['visibleCount 0', { toggleLabel: { ...validLabel, visibleCount: 0 } }],
+    ['visibleCount 2', { toggleLabel: { ...validLabel, visibleCount: 2 } }],
+    ['pointsToTarget false', { toggleLabel: { ...validLabel, pointsToTarget: false } }],
+    ['hasControlOrLink true', { toggleLabel: { ...validLabel, hasControlOrLink: true } }],
+    ['inInteractiveAncestor true', { toggleLabel: { ...validLabel, inInteractiveAncestor: true } }],
+    ['inFooter true', { toggleLabel: { ...validLabel, inFooter: true } }],
+    ['toggleLabel disabled', { toggleLabel: { ...validLabel, disabled: true } }],
+    ['inEasyApply false', { inEasyApply: false }],
+    ['info disabled', { disabled: true }],
+    ['info formSubmit', { formSubmit: true }],
+    ['toggleLabel text sensitive', { toggleLabel: { ...validLabel, text: 'Enter verification code' } }],
+    ['toggleLabel ariaLabel sensitive', { toggleLabel: { ...validLabel, ariaLabel: 'Sign in' } }],
+    ['missing toggleLabel', { toggleLabel: null }],
+  ];
+  for (const [name, override] of badToggleCases) {
+    const info = { ...baseHiddenCheckbox, ...override };
+    assert.equal(canToggleHiddenInputViaLabel(info, 'uncheck'), false, name);
+    assert.ok(linkedinGuardVerdict(info, 'uncheck'), name);
+  }
+
+  const nonToggleHiddenCases = [
+    ['fill', { tag: 'input', type: 'text' }, 'abc'],
+    ['select', { tag: 'select', type: '' }, 'abc'],
+    ['open', { tag: 'button', type: 'button', inDialog: false, inEasyApply: false, ariaLabel: 'Easy Apply to this job' }, ''],
+    ['advance', { tag: 'button', type: 'button', inFooter: true, text: 'Next' }, 'Next'],
+    ['upload-button', { tag: 'button', type: 'button', text: 'Upload resume' }, ''],
+    ['dismiss', { tag: 'button', type: 'button', dismiss: true, ariaLabel: 'Dismiss' }, ''],
+    ['discard', { tag: 'button', type: 'button', inEasyApply: false, dialogHeading: 'Save this application?', text: 'Discard' }, ''],
+    ['submit', { tag: 'button', type: 'button', inFooter: true, text: 'Submit application' }, 'Submit application'],
+  ];
+  for (const [action, override, expected] of nonToggleHiddenCases) {
+    const info = { ...baseHiddenCheckbox, ...override, visible: false, toggleLabel: validLabel };
+    assert.match(linkedinGuardVerdict(info, action, expected), new RegExp(`refused to ${action}: the target is hidden\\.`));
+  }
+
+  assert.doesNotThrow(() => new Function(markLinkedInToggleLabelScript('[data-cv-apply-ref="1"]', 'uncheck')));
+  assert.doesNotThrow(() => new Function(CLEAR_TOGGLE_LABEL_SCRIPT));
+});
+
+test('createLinkedInBrowser toggles hidden inputs via verified label click, cleans up on error, preserves visible native toggles, and honors headed flag', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cv-apply-li-toggle-'));
+  try {
+    const home = join(dir, 'home');
+    initHome(home);
+    const profileDir = join(home, 'browser-profile');
+    mkdirSync(profileDir, { recursive: true });
+    const page = linkedinPage({ source: 'linkedin', sourceId: '4000000001' });
+
+    const validLabel = {
+      visibleCount: 1,
+      pointsToTarget: true,
+      hasControlOrLink: false,
+      inInteractiveAncestor: false,
+      inFooter: false,
+      disabled: false,
+      ariaLabel: '',
+      text: '',
+    };
+
+    const runWithStub = ({ guardInfo, markReply = { ok: true }, failClick = false, headed }) => {
+      const calls = [];
+      const spawn = (_bin, args, opts) => {
+        calls.push({ args, input: opts?.input ?? '' });
+        if (args.includes('eval')) {
+          const script = String(opts?.input ?? '');
+          if (script.includes('data-cv-apply-toggle-label') && script.includes('cleared')) {
+            return { status: 0, stdout: JSON.stringify({ success: true, data: { result: JSON.stringify({ cleared: true }) } }), stderr: '' };
+          }
+          if (script.includes('data-cv-apply-toggle-label')) {
+            return { status: 0, stdout: JSON.stringify({ success: true, data: { result: JSON.stringify(markReply) } }), stderr: '' };
+          }
+          return { status: 0, stdout: JSON.stringify({ success: true, data: { result: JSON.stringify(guardInfo) } }), stderr: '' };
+        }
+        if (failClick && args.includes('click')) {
+          return { status: 1, stdout: JSON.stringify({ success: false, error: 'click failed' }), stderr: '' };
+        }
+        return { status: 0, stdout: JSON.stringify({ success: true, data: {} }), stderr: '' };
+      };
+      const browser = createLinkedInBrowser({ home, page, session: 'cv-apply-li-test', profileDir, ...(headed === undefined ? {} : { headed }), spawn });
+      return { browser, calls };
+    };
+
+    // 1. Hidden checked checkbox uncheck marks label, clicks TOGGLE_LABEL_SELECTOR, and clears marker
+    {
+      const { browser, calls } = runWithStub({
+        guardInfo: {
+          count: 1,
+          tag: 'input',
+          type: 'checkbox',
+          checked: true,
+          text: '',
+          ariaLabel: 'Follow LARION to stay up to date with their page',
+          label: '',
+          autocomplete: '',
+          inDialog: true,
+          inEasyApply: true,
+          dialogHeading: 'Apply to LARION',
+          inFooter: false,
+          dismiss: false,
+          uploadMarked: false,
+          formSubmit: false,
+          visible: false,
+          disabled: false,
+          toggleLabel: validLabel,
+        },
+      });
+      browser.uncheck('7');
+      assert.equal(calls.some((c) => c.args.includes('uncheck')), false);
+      assert.equal(calls.filter((c) => c.args.includes('click') && c.args.includes(TOGGLE_LABEL_SELECTOR)).length, 1);
+      assert.equal(calls.some((c) => c.args.includes('eval') && c.input.includes('data-cv-apply-toggle-label') && !c.input.includes('cleared')), true);
+      assert.equal(calls.some((c) => c.args.includes('eval') && c.input.includes('cleared')), true);
+      assert.equal(calls.every((c) => c.args.includes('--headed')), true);
+    }
+
+    // 2. Hidden checkbox uncheck still clears temporary label marker when click throws
+    {
+      const { browser, calls } = runWithStub({
+        failClick: true,
+        headed: false,
+        guardInfo: {
+          count: 1,
+          tag: 'input',
+          type: 'checkbox',
+          checked: true,
+          text: '',
+          ariaLabel: 'Follow LARION',
+          label: '',
+          autocomplete: '',
+          inDialog: true,
+          inEasyApply: true,
+          dialogHeading: 'Apply to LARION',
+          inFooter: false,
+          dismiss: false,
+          uploadMarked: false,
+          formSubmit: false,
+          visible: false,
+          disabled: false,
+          toggleLabel: validLabel,
+        },
+      });
+      assert.throws(() => browser.uncheck('7'), BrowserError);
+      assert.equal(calls.some((c) => c.args.includes('eval') && c.input.includes('cleared')), true);
+      assert.equal(calls.some((c) => c.args.includes('--headed')), false);
+    }
+
+    // 3. Hidden unchecked radio and checkbox check use shared label click + cleanup
+    for (const type of ['radio', 'checkbox']) {
+      const { browser, calls } = runWithStub({
+        guardInfo: {
+          count: 1,
+          tag: 'input',
+          type,
+          checked: false,
+          text: '',
+          ariaLabel: 'Yes',
+          label: 'Yes',
+          autocomplete: '',
+          inDialog: true,
+          inEasyApply: true,
+          dialogHeading: 'Apply to Example',
+          inFooter: false,
+          dismiss: false,
+          uploadMarked: false,
+          formSubmit: false,
+          visible: false,
+          disabled: false,
+          toggleLabel: { ...validLabel, text: 'Yes' },
+        },
+      });
+      browser.check('9');
+      assert.equal(calls.some((c) => c.args.includes('check')), false);
+      assert.equal(calls.filter((c) => c.args.includes('click') && c.args.includes(TOGGLE_LABEL_SELECTOR)).length, 1);
+      assert.equal(calls.some((c) => c.args.includes('eval') && c.input.includes('cleared')), true);
+    }
+
+    // 4. Visible checkbox/radio uses native check/uncheck without marking or clicking a label
+    {
+      const { browser, calls } = runWithStub({
+        guardInfo: {
+          count: 1,
+          tag: 'input',
+          type: 'checkbox',
+          checked: false,
+          text: '',
+          ariaLabel: 'Agree',
+          label: 'Agree',
+          autocomplete: '',
+          inDialog: true,
+          inEasyApply: true,
+          dialogHeading: 'Apply to Example',
+          inFooter: false,
+          dismiss: false,
+          uploadMarked: false,
+          formSubmit: false,
+          visible: true,
+          disabled: false,
+          toggleLabel: null,
+        },
+      });
+      browser.check('3');
+      assert.equal(calls.filter((c) => c.args.includes('check')).length, 1);
+      assert.equal(calls.some((c) => c.args.includes('click')), false);
+      assert.equal(calls.some((c) => c.input.includes('data-cv-apply-toggle-label')), false);
+    }
+
+    // 5. Unsafe hidden checkbox/radio refuses before marking or clicking anything
+    {
+      const { browser, calls } = runWithStub({
+        guardInfo: {
+          count: 1,
+          tag: 'input',
+          type: 'checkbox',
+          checked: true,
+          text: '',
+          ariaLabel: 'Follow LARION',
+          label: '',
+          autocomplete: '',
+          inDialog: true,
+          inEasyApply: true,
+          dialogHeading: 'Apply to LARION',
+          inFooter: false,
+          dismiss: false,
+          uploadMarked: false,
+          formSubmit: false,
+          visible: false,
+          disabled: false,
+          toggleLabel: { ...validLabel, hasControlOrLink: true },
+        },
+      });
+      assert.throws(() => browser.uncheck('7'), (err) => err instanceof FormStop && err.kind === 'refused');
+      assert.equal(calls.some((c) => c.args.includes('click')), false);
+      assert.equal(calls.some((c) => c.input.includes('data-cv-apply-toggle-label')), false);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
