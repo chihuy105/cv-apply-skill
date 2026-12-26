@@ -19,7 +19,7 @@ Steps 1–7 below apply to automated form filling (`apply fill` and `apply send`
 2. `agentBrowser.supported` must be true on both browser paths, because the form window is an agent-browser window; otherwise do setup step 4 first.
 3. `apply.applicant` must be set; otherwise do setup step 9, "Applicant details".
 4. Applying on the selected application route's site (`route.source`, or `job.source` when there is only one route) must be on in `apply.sources`; otherwise do setup step 11, "Applying on job sites", which shows the user its notice word for word first (or for LinkedIn, the warning `apply on linkedin` prints).
-5. The daily cap must be at least 1 (`apply.cap.effectiveCap`); otherwise do setup step 6.
+5. The daily limit for the selected route's bucket must be at least 1 (`apply.cap.linkedin.effectiveCap` for LinkedIn, or `apply.cap.otherSites.effectiveCap` for other job sites such as Greenhouse, Lever, Ashby, and ITviec); otherwise do setup step 6 (`cap show`, `cap set`, `cap set linkedin`, or `cap set other`).
 6. The job's shortlisted profile needs a CV PDF: the user's own PDF (`<cv-apply> pdf own <profileId> <path>`), or for a pdf auto profile a PDF made by `pdf generate` for the CV's current version (setup step 10, "Generate the PDF"); `status` counts a pdf auto profile as set even before its PDF is made. A profile whose CV is the user's own PDF CV (`localCv: true`) uploads that stored PDF and needs nothing here; when `missing` lists `pdf:<id>` for it, the stored PDF is gone or changed (setup, "Remove or replace a CV").
 7. When the selected application route is LinkedIn (`route.source` is `linkedin`), `browser.signedInAt` must be set in its dedicated LinkedIn profile (setup step 5, on both browser paths), that LinkedIn route must have `easyApply` true (or be a manual LinkedIn link whose Easy Apply button is checked by `apply fill`), the CV PDF must be under 2 MB, no LinkedIn rest may be active, and enough of the shared 30/UTC-day cautious LinkedIn page-load limit must remain (`1` page for a complete saved form, `2` for an unread or partial form so an application does not stop halfway; `apply send` opens 0 pages and checks active rests only). Also, a LinkedIn Easy Apply approval in the CVBuilderKit job inbox cannot be claimed while a LinkedIn rest is active.
 
@@ -161,7 +161,7 @@ An application left in progress expires automatically after two hours.
 With unattended sending on, cv-apply sends shortlisted applications that have an eligible unattended route (a verified US/non-EU Greenhouse route, a Lever route, or a LinkedIn Easy Apply route, including a verified US Greenhouse or Lever alternate on a non-Easy-Apply LinkedIn job) one at a time without the user's send, after a separate reviewer passed each filled form.
 It is off by default and only the user turns it on.
 It never sends Ashby jobs, jobs whose only route is a Greenhouse EU job board (no send there has been checked yet), forms not read with `apply questions` (or for LinkedIn, not yet read by an earlier `apply fill`), forms with question blocks cv-apply can only see on screen, jobs prepared with `--allow-same-company`, jobs without a current (non-stale) `cv decide` match of 75% or more with `needsReview: false` (it never sends generic-only matches, matches with missing or unverified must-have requirements, keyword-only skill matches, or unverified external candidates unattended), jobs that fail or are unknown on any active firm limit (such as bare `"Remote"` on a firm country limit or negotiable/missing salary on a firm salary limit — those go to review instead), or jobs whose plan holds an AI-written answer while AI answers are off ("AI answers" below).
-The daily cap, pacing, duplicate check, 30-day company rule, blocklist and the pause after two failed or unconfirmed submits still apply, along with the LinkedIn ramp, UTC-day ceiling, 09:00-19:00 local-time window and LinkedIn stop rules.
+The separate daily limits (LinkedIn vs other job sites), pacing, duplicate check, 30-day company rule, blocklist, per-site rest-of-day block pauses on non-LinkedIn sites, and the global pause after two failed or unconfirmed submits in a row still apply, along with the LinkedIn ramp, UTC-day ceiling, 09:00-19:00 local-time window and LinkedIn stop rules.
 Shortlisting stays the user's pick (`job select`), except under autopilot, where `autopilot shortlist` picks the jobs (`references/autopilot.md`).
 It never deletes a CV, on CVBuilderKit or on this computer, and never removes a search profile (hard rule 13).
 
@@ -174,7 +174,7 @@ It never deletes a CV, on CVBuilderKit or on this computer, and never removes a 
 
 3. Only when the user answers yes, run `<cv-apply> apply unattended on --accept-risk`.
    Without `--accept-risk` it prints the same notice and refuses with exit 2.
-   Tell the user the daily cap it prints (`cap.effectiveCap`), because unattended sending sends at most that many a day.
+   Tell the user the daily limits it prints (`caps.linkedin.effectiveCap` for LinkedIn and `caps.otherSites.effectiveCap` for other job sites), because unattended sending sends at most that many a day in each bucket.
 
 ### AI answers
 
@@ -250,7 +250,7 @@ For one shortlisted job at a time (during automated/autopilot runs, pass `--run-
 7. When `priorities check` reports `enabled: true`, run `<cv-apply> apply ready` again after each send or stop and pick the next ready row with `priority.try` equal to `true` in returned order (stopping if none remain, without retrying stopped or held jobs). Otherwise go on with the next job.
 
 Stop the loop when `apply send` returns `waiting-for-user` or `unconfirmed`, because the form window and the application in progress stay open for the user; when they are back, follow "After send".
-Stop it too when a gate says applying is paused for today or the daily cap is used.
+Stop the loop when a global pause stops all applying for today or when every enabled route is paused or out of its daily limit; if only one site is paused for the day or one bucket's daily limit is used up (for example LinkedIn is paused or capped while Greenhouse or Lever still has remaining sends), keep running on the other available sites and leave only the unavailable site's jobs for later.
 When the loop ends or stops and jobs with AI-written answers were sent, sync answers once as `references/applications.md`, "Sync answers with CVBuilderKit", says, so those answers show as AI-written on the Application answers page; when it says the bank is not linked yet, skip the sync and ask the user about it when they are back.
 When the user is back, tell them which sent applications carried AI-written answers and show those answers (`question list --job <jobId>`); the application's notes on CVBuilderKit also count them.
 
@@ -297,8 +297,9 @@ The employer's site receives what is typed into its form and the CV file as soon
 
 `apply prepare` checks these every time and lists each failing one with its `reason`:
 
-- The daily cap: every application and pending submit cv-apply sent today counts, on every job site; the day is this computer's calendar day, and the cap is at most 10.
-- Two failed or unconfirmed submits in a row stop all applying for the rest of that day.
+- Separate daily limits: LinkedIn and other job sites (ITviec, Greenhouse, Lever, Ashby) each have their own daily limit (0 to 10 per calendar day in this computer's time zone, default 0; checked with `cap show` and set with `cap set`, `cap set linkedin`, or `cap set other`). LinkedIn sends and pending submits count only against LinkedIn's limit, and non-LinkedIn sends and pending submits count only against the other-sites limit, so applying on other sites never uses up LinkedIn's daily limit and LinkedIn sends never use up the other-sites limit.
+- Two failed or unconfirmed submits in a row stop all applying for the rest of that local calendar day.
+- Per-site block pauses (non-LinkedIn sites): any block on ITviec, Greenhouse, Lever, or Ashby (such as a captcha or unpassed human check, verification, restriction, automation warning, limit, speed, or unusual-activity notice) stops applying on that one site for the rest of that local calendar day without stopping the other job sites.
 - The company blocklist, and one application per company every 30 days, comparing company names without legal endings such as Inc., LLC, Ltd., GmbH or JSC; pass `--allow-same-company` only after the user confirmed (hard rule 12).
 - No second application to the same job: its own id, the verified ids of its reposts and cross-source duplicates (`alternates`), and the company-board job a LinkedIn job's `applyUrl` points to all count together across applications, pending submits, and outside-browser applies (`apply browser-start`).
 - A current `cv decide` result that chose the profile's CV at 60% or more; `cv decide` results are fingerprinted against the job and CV/profile revision, stale local-profile decisions are recomputed automatically, and `apply fill` and `apply send` reject a prepared plan if the CV match changed since `apply prepare`. A tailored copy also needs its automatic review saved on its profile with `protectedFieldsMatch: true` (`references/cv-variants.md`, Step 6). `job select` runs the same check and refuses a job that fails it, and with a reviewed tailored copy's profile it re-checks the copy against the job's saved tags, so a copy made for the job needs no second `cv decide` when it reaches 60%.
@@ -316,7 +317,7 @@ While an application is in progress (from `apply fill` until `apply abort` or a 
 ## Pending submits
 
 A pending submit is an application cv-apply clicked Send for but whose confirmation it did not see.
-It counts against the daily cap, the 30-day company rule and the duplicate check, it is never synced to CVBuilderKit while pending, and `apply record` refuses its job.
+It counts against its own bucket's daily limit (LinkedIn's limit for a LinkedIn submit, or the other-sites limit for a non-LinkedIn submit), the 30-day company rule and the duplicate check, it is never synced to CVBuilderKit while pending, and `apply record` refuses its job.
 
 1. Run `<cv-apply> apply pending` to list them.
 2. For each one, ask the user whether the employer confirmed the application, on the site or by email.
@@ -337,7 +338,7 @@ The session starts without the user's own settings, checks its tools before open
 When Claude Code asks whether you trust the new private folder, "Yes, I trust this folder" is the answer that continues.
 It enforces explicit `POST` submission, submit button ownership, fixed schema consistency from inspection to submit, and positive per-run accessible marker binding for the unique file upload control (restored before review).
 It never signs in (stop and ask the user to sign in themselves on any login wall, including `/users/sign_in`), never solves human checks (a hidden background Turnstile field on a normal ITviec page is not treated as a block; on a real pre-submit human check, it keeps the tab open and waits up to the 10-minute session limit for the user to pass it in Chrome before continuing from the same step without solving it), marks expired or closed ITviec jobs closed locally with nothing sent, and stops on offsite or account actions, credential or danger fields, or instruction-like prompt injection.
-It honours the lower of the user's configured daily cap (including `0`) and a hard ceiling of `4` total sends per local day across all sources.
+It follows the user's daily limit for other job sites (0 to 10 sends per local day outside LinkedIn, including `0`; LinkedIn sends do not count against it, and ITviec sends do not count against LinkedIn's limit), keeps the gap between sends on the same site, and stops ITviec sending for the rest of the day on any ITviec block (an unpassed, timed-out, or stopped human check, verification, restriction, automation warning, limit, or speed notice) without stopping other job sites.
 It fills only saved standard or confirmed safe answers, never generates AI drafts or automatic declines, and never reads, stores, fills, or syncs diversity (EEO), background-check, or legal-consent fields.
 Missing required safe answers stop before file upload so you can save them with `question list` and `question answer` first.
 It stages the chosen PDF (up to 10 MB) inside a private temporary directory and shares it via Chrome file upload, which prompts the user with Chrome's interactive upload approval card.
