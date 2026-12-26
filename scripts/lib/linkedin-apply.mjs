@@ -23,6 +23,11 @@ export const MAX_OTHER_DIALOG_HTML = 50000;
 export const LINKEDIN_MAX_PDF_BYTES = 2 * 1024 * 1024;
 export const LINKEDIN_ONE_PAGE_NO_CV_NOTICE = 'This form sends your LinkedIn profile and contact details, not your CV';
 export const LINKEDIN_ONE_PAGE_SHAPE = 'one-page-contact';
+export const LINKEDIN_ONE_PAGE_RESUME_SHAPE = 'one-page-contact-resume';
+
+export function isOnePageLinkedInShape(shape) {
+  return shape === LINKEDIN_ONE_PAGE_SHAPE || shape === LINKEDIN_ONE_PAGE_RESUME_SHAPE;
+}
 export const ADVANCE_TEXTS = ['Next', 'Review', 'Continue'];
 export const SUBMIT_TEXT = 'Submit application';
 export const UPLOAD_BUTTON_TEXT = 'Upload resume';
@@ -650,10 +655,12 @@ function parseResumeSection(root, stateByRef, claimedRefs) {
   const fieldset = fieldsets[0];
   const slot = findAll(fieldset, (c) => c.attrs.id === 'easyApplyUploadedResumeRef')[0];
   const uploadSlotEmpty = !slot.children.some((c) => c.tag !== '#text');
+  const allowedNodes = new Set([fieldset]);
   const rows = [];
   for (const radio of findAll(fieldset, (n) => n.tag === 'input' && (n.attrs.type ?? '').toLowerCase() === 'radio' && Boolean(n.attrs['data-cv-apply-ref']))) {
     const ref = radio.attrs['data-cv-apply-ref'];
     claimedRefs.add(ref);
+    allowedNodes.add(radio);
     const st = stateByRef.get(ref);
     const rowEl = closest(
       radio,
@@ -665,6 +672,15 @@ function parseResumeSection(root, stateByRef, claimedRefs) {
     );
     let date = '';
     if (rowEl) {
+      if (findAll(rowEl, (c) => c.tag === 'input' && (c.attrs.type ?? '').toLowerCase() === 'radio').length === 1) {
+        const rowButtons = findAll(rowEl, (c) => c.tag === 'div' && cleanText(c.attrs.role ?? '').toLowerCase() === 'button');
+        if (rowButtons.length === 1) allowedNodes.add(rowButtons[0]);
+        const rowLinks = findAll(
+          rowEl,
+          (c) => c.tag === 'a' && Boolean(c.attrs.href) && (!c.attrs.role || cleanText(c.attrs.role).toLowerCase() === 'link'),
+        );
+        if (rowLinks.length === 1) allowedNodes.add(rowLinks[0]);
+      }
       for (const p of findAll(rowEl, (c) => c.tag === 'p')) {
         const text = textOf(p);
         if (/^\d{1,2}\/\d{1,2}\/\d{4}$/.test(text)) {
@@ -682,7 +698,7 @@ function parseResumeSection(root, stateByRef, claimedRefs) {
       inUploadSlot: Boolean(closest(radio, (n) => n === slot)),
     });
   }
-  return { rows, uploadSlotEmpty };
+  return { rows, uploadSlotEmpty, fieldset, fieldsetCount: fieldsets.length, allowedNodes };
 }
 
 function optionTextFor(ctrl, groupEl, labelsByFor) {
@@ -1057,7 +1073,7 @@ function buildDialogOutline({
   return buildOutlineTree(root.children ?? [], adapter, { ...OUTLINE_SPEC, summary });
 }
 
-export function formatNonReviewStop(dialog, { pageIndex = null, expectReviewHeading = false } = {}) {
+export function formatNonReviewStop(dialog, { pageIndex = null, expectReviewHeading = false, expectedShape = null } = {}) {
   if (!dialog) {
     return {
       reason: "LinkedIn's last Easy Apply page is not its Review your application page (no Easy Apply dialog is open); nothing was sent.",
@@ -1077,6 +1093,13 @@ export function formatNonReviewStop(dialog, { pageIndex = null, expectReviewHead
     .map((entry) => ({ name: entry.name, detail: entry.detail }));
   if (Number.isInteger(pageIndex) && pageIndex > 0) {
     failed.push({ name: 'first-page', detail: 'not the first page of the Easy Apply dialog' });
+  }
+  if (expectedShape === LINKEDIN_ONE_PAGE_SHAPE && dialog.onePageWithResume === true) {
+    failed.push({ name: 'no-resume-section', detail: 'page has a Resume section' });
+    failed.push({ name: 'no-upload-button', detail: 'page has an Upload resume button' });
+  } else if (expectedShape === LINKEDIN_ONE_PAGE_RESUME_SHAPE && dialog.onePageContactOnly === true) {
+    failed.push({ name: 'resume-section-present', detail: 'page has no Resume section' });
+    failed.push({ name: 'upload-button-present', detail: 'page has no Upload resume button' });
   }
   if (failed.length === 0) {
     failed.push({ name: 'not-review-page', detail: 'page has no Review your application heading' });
@@ -1148,10 +1171,11 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
     return { ref, text: textOf(btn), disabled: isRefDisabled(ref), visible: isRefVisible(ref) };
   });
 
-  const uploadBtn = findAll(
+  const uploadBtns = findAll(
     root,
     (n) => n.tag === 'button' && Boolean(n.attrs['data-cv-apply-ref']) && !closest(n, (p) => p.tag === 'footer') && textOf(n) === UPLOAD_BUTTON_TEXT,
-  )[0];
+  );
+  const uploadBtn = uploadBtns[0] ?? null;
   const uploadRef = uploadBtn ? uploadBtn.attrs['data-cv-apply-ref'] : null;
 
   const labelsByFor = labelForMap(root);
@@ -1298,7 +1322,48 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
     return 'dialog';
   };
 
-  const resume = parseResumeSection(root, stateByRef, claimedRefs);
+  const resumeSection = parseResumeSection(root, stateByRef, claimedRefs);
+  const resume = resumeSection ? { rows: resumeSection.rows, uploadSlotEmpty: resumeSection.uploadSlotEmpty } : null;
+  const hasRecognisedResumeSection = Boolean(resumeSection && resumeSection.fieldsetCount === 1 && uploadBtns.length === 1 && uploadBtn);
+  if (hasRecognisedResumeSection) {
+    for (const node of resumeSection.allowedNodes) allowedOnePageNodes.add(node);
+    allowedOnePageNodes.add(uploadBtn);
+    const isSafeResumeContainer = (node) => {
+      if (!node || node === root || node.tag === '#root' || node === lazy) return false;
+      if (node.tag === 'dialog' || node.attrs['data-testid'] === 'dialog' || node.attrs['data-testid'] === 'dialog-content') return false;
+      const nodeRole = cleanText(node.attrs.role ?? '').toLowerCase();
+      if (nodeRole === 'dialog' || nodeRole === 'alertdialog') return false;
+      if ('data-sdui-screen' in node.attrs) return false;
+      if (findAll(node, (c) => c.tag === 'footer').length > 0) return false;
+      if (findAll(node, (c) => contactKindByNode.has(c)).length > 0) return false;
+      return true;
+    };
+    let resumeSectionContainer = null;
+    for (let cur = resumeSection.fieldset.parent; cur && cur.tag !== '#root'; cur = cur.parent) {
+      if (!closest(uploadBtn, (p) => p === cur)) continue;
+      if (isSafeResumeContainer(cur)) resumeSectionContainer = cur;
+      break;
+    }
+    const uploadContainer = isSafeResumeContainer(uploadBtn.parent) ? uploadBtn.parent : null;
+    const candidateFileInputs = findAll(
+      root,
+      (n) =>
+        n.tag === 'input' &&
+        cleanText(n.attrs.type ?? '').toLowerCase() === 'file' &&
+        ('data-cv-apply-upload' in n.attrs ||
+          (resumeSectionContainer && Boolean(closest(n, (p) => p === resumeSectionContainer))) ||
+          (uploadContainer && Boolean(closest(n, (p) => p === uploadContainer)))),
+    );
+    if (candidateFileInputs.length === 1) {
+      const fileInput = candidateFileInputs[0];
+      const aria = cleanText(fileInput.attrs['aria-label'] ?? '');
+      const forLabels = fileInput.attrs.id && labelsByFor.has(fileInput.attrs.id) ? labelsByFor.get(fileInput.attrs.id) : [];
+      const fileLabel = cleanText([aria, ...forLabels].filter(Boolean).join(' '));
+      if (!fileLabel || (/\b(?:resume|cv|upload)\b/i.test(fileLabel) && !/\bcover\s*letter\b/i.test(fileLabel))) {
+        allowedOnePageNodes.add(fileInput);
+      }
+    }
+  }
 
   let follow = null;
   const followCtrl = findAll(
@@ -1564,13 +1629,17 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
       if (!allowedOnePageNodes.has(node)) addUnknownControl(node, 'select', 'select');
       continue;
     }
-    if (node.tag === 'textarea' || node.tag === 'fieldset' || node.tag === 'iframe') {
+    if (node.tag === 'textarea' || node.tag === 'iframe') {
       addUnknownControl(node, node.tag, node.tag);
+      continue;
+    }
+    if (node.tag === 'fieldset') {
+      if (!allowedOnePageNodes.has(node)) addUnknownControl(node, node.tag, node.tag);
       continue;
     }
     if (node.tag === 'button') {
       if (node !== dismissBtn && !closest(node, (p) => p.tag === 'footer')) {
-        addUnknownControl(node, 'button', 'button');
+        if (!allowedOnePageNodes.has(node)) addUnknownControl(node, 'button', 'button');
       } else if (closest(node, (p) => p.tag === 'footer') && !allowedOnePageNodes.has(node)) {
         addUnknownControl(node, 'button:no-ref', 'button:no-ref');
       }
@@ -1596,13 +1665,21 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
   });
 
   const screen = findAll(root, (n) => /easyapply/i.test(n.attrs['data-sdui-screen'] ?? ''))[0] ?? null;
-  const screenText = screen ? textOf(screen, (n) => n.attrs.role === 'status' || 'aria-live' in n.attrs).slice(0, 20000) : '';
+  const screenText = screen
+    ? textOf(
+        screen,
+        (n) =>
+          n.attrs.role === 'status' ||
+          'aria-live' in n.attrs ||
+          (n.attrs.role === 'alert' && !(n.attrs.id ?? '').startsWith('error-message-') && textOf(n) === 'Resume uploaded successfully'),
+      ).slice(0, 20000)
+    : '';
   const text = textOf(root).slice(0, 20000);
   const final = footer.some((btn) => btn.text === SUBMIT_TEXT);
   const submitBtn = footer.find((btn) => btn.text === SUBMIT_TEXT) ?? null;
 
   const makeCheck = (name, ok, detail) => ({ name, ok: Boolean(ok), detail: ok ? null : detail });
-  const onePageChecks = [
+  const sharedOnePageChecks = [
     makeCheck('not-review-page', review !== true, 'page has a Review your application heading'),
     makeCheck('has-submit-button', final === true, 'footer has no Submit application button'),
     makeCheck(
@@ -1627,15 +1704,28 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
     makeCheck('phone-country-enabled', !contact.phoneCountry || contact.phoneCountry.disabled !== true, 'Phone country code field is disabled'),
     makeCheck('phone-contact-visible', !contact.phone || contact.phone.visible === true, 'Phone contact field is not visible'),
     makeCheck('phone-contact-enabled', !contact.phone || contact.phone.disabled !== true, 'Phone contact field is disabled'),
-    makeCheck('no-resume-section', resume === null, 'page has a Resume section'),
-    makeCheck('no-upload-button', uploadRef === null, 'page has an Upload resume button'),
+  ];
+  const resumeChecks = hasRecognisedResumeSection
+    ? [
+        makeCheck('upload-button-visible', isRefVisible(uploadRef) === true, 'Upload resume button is not visible'),
+        makeCheck('upload-button-enabled', isRefDisabled(uploadRef) !== true, 'Upload resume button is disabled'),
+      ]
+    : [
+        makeCheck('no-resume-section', resume === null, 'page has a Resume section'),
+        makeCheck('no-upload-button', uploadRef === null, 'page has an Upload resume button'),
+      ];
+  const onePageChecks = [
+    ...sharedOnePageChecks,
+    ...resumeChecks,
     makeCheck('no-extra-questions', questions.length === 0, describeExtraQuestions(questions)),
     makeCheck('no-unknown-controls', unknownControls.length === 0, describeUnknownControls(unknownControlDetails)),
   ];
 
   const onePageFailedChecks = onePageChecks.filter((c) => !c.ok).map((c) => c.name);
   const onePageFailureReasons = onePageChecks.filter((c) => !c.ok).map((c) => c.detail).filter(Boolean);
-  const onePageContactOnly = onePageFailedChecks.length === 0;
+  const onePageContactOnly = !hasRecognisedResumeSection && onePageFailedChecks.length === 0;
+  const onePageWithResume = hasRecognisedResumeSection && onePageFailedChecks.length === 0;
+  const onePageShape = onePageContactOnly ? LINKEDIN_ONE_PAGE_SHAPE : onePageWithResume ? LINKEDIN_ONE_PAGE_RESUME_SHAPE : null;
 
   const outline = buildDialogOutline({
     root,
@@ -1687,6 +1777,8 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
     onePageFailedChecks,
     onePageFailureReasons,
     onePageContactOnly,
+    onePageWithResume,
+    onePageShape,
     outline,
     errors,
     fieldErrors,
@@ -1895,6 +1987,17 @@ export function linkedinScreenSha(url, dialog) {
       phone: dialog?.contact?.phone ? dialog.contact.phone.onScreen : null,
     },
   };
+  if (dialog?.resume) {
+    payload.resume = {
+      uploadSlotEmpty: dialog.resume.uploadSlotEmpty === true,
+      rows: (dialog.resume.rows ?? []).map((row) => ({
+        id: row.id ?? '',
+        name: row.name ?? '',
+        checked: row.checked === true,
+        inUploadSlot: row.inUploadSlot === true,
+      })),
+    };
+  }
   return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
 }
 
