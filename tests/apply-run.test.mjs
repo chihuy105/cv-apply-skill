@@ -8021,3 +8021,293 @@ test('LinkedIn one-page Contact + Resume post-upload notice handling: transient 
     );
   }
 });
+
+test('LinkedIn stops write mode-0600 dialog-outline.json with kind, sanitized reason, and followCheckbox priority while read leaves none', (t) => {
+  const setupLarionPrepared = () => {
+    const setup = setupLinkedIn(t);
+    updateDocument(setup.home, 'jobs', (doc) => {
+      doc.jobs[setup.jobId].company = 'LARION';
+      writeJobDescription(setup.home, doc.jobs[setup.jobId], 'Backend Python PostgreSQL AWS at LARION.', { source: 'detail-page', now: NOW });
+      doc.jobs[setup.jobId].cvDecision = makeFreshDecision(setup.home, doc.jobs[setup.jobId], { cvId: 'cv-backend-1', profileId: 'backend', overlapPercent: 85 });
+    });
+    saveForm(setup.home, setup.jobId, {
+      jobId: setup.jobId,
+      source: 'linkedin',
+      shape: LINKEDIN_ONE_PAGE_RESUME_SHAPE,
+      contactLabels: { email: 'Email', phoneCountry: 'Phone country code', phone: 'Phone' },
+      formUrl: 'https://www.linkedin.com/jobs/view/4000000001/',
+      readFrom: 'https://www.linkedin.com/jobs/view/4000000001/',
+      fetchedAt: NOW,
+      fields: [],
+      standard: [],
+      onScreenOnly: [],
+      progress: { state: 'complete', complete: true, needs: null, step: null, unsavable: false, updatedAt: NOW, completedAt: NOW },
+    });
+    prepareApply(setup.home, setup.jobId, { now: NOW, timeZone: TZ });
+    return setup;
+  };
+
+  // 1. Normal read discovery writes no dialog-outline.json
+  {
+    const { home, jobId } = setupLinkedIn(t);
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const hRead = createFakeLinkedInHarness({
+      order: ['one-page'],
+      states: { 'one-page': linkedinOnePageLarionResumeRaw },
+    });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: hRead.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.outcome, 'stopped');
+    assert.equal(res.kind, 'read');
+    assert.equal(res.dialogOutlineFile, undefined);
+    assert.equal(existsSync(join(submissionDir(home, jobId), DIALOG_OUTLINE_FILE)), false);
+  }
+
+  // 2. Refused Follow uncheck writes mode-0600 dialog-outline.json with kind='refused', reason, and followCheckbox even with 25 resume rows
+  {
+    const { home, jobId } = setupLarionPrepared();
+    const makeSavedRow = (idx) =>
+      `<div data-display-contents="true"><div><div><div role="button" tabindex="0"><p>PDF</p><p><span>Secret_Saved_${idx}.pdf</span></p><p>12/1/2026</p></div><a tabindex="0" href="https://www.linkedin.com/ambry/?x-li-ambry-ep=SECRET_${idx}" target="_blank"><svg role="img"></svg></a></div><div><input id="_r_saved_${idx}_" aria-label="Secret_Saved_${idx}.pdf" tabindex="0" type="radio" name="radio-group-_r_16_"${idx === 1 ? ' checked=""' : ''}><label for="_r_saved_${idx}_"></label></div></div></div>`;
+    const rows25Html = Array.from({ length: 25 }, (_, i) => makeSavedRow(i + 1)).join('');
+    const html25 = linkedinOnePageLarionResumeRaw.replace(
+      /<fieldset[\s\S]*?<\/fieldset>/,
+      `<fieldset aria-describedby="error-message-_r_16_" role="radiogroup"><div><div id="easyApplyUploadedResumeRef" componentkey="easyApplyUploadedResumeRef"></div>${rows25Html}</div></fieldset>`,
+    );
+    const harness = createFakeLinkedInHarness({
+      order: ['one-page'],
+      states: { 'one-page': html25 },
+    });
+    const refusingFactory = (opts) => {
+      const api = harness.factory(opts);
+      return {
+        ...api,
+        uncheck() {
+          throw new FormStop('refused', 'cv-apply refused to uncheck: the target is hidden.');
+        },
+      };
+    };
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: refusingFactory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.outcome, 'stopped');
+    assert.equal(res.kind, 'refused');
+    assert.equal(res.dialogOutlineFile, `submissions/${jobId.replace(':', '_')}/${DIALOG_OUTLINE_FILE}`);
+    assert.equal(harness.log.some((e) => e.op === 'submit'), false);
+
+    const outlinePath = join(submissionDir(home, jobId), DIALOG_OUTLINE_FILE);
+    assert.equal(existsSync(outlinePath), true);
+    if (process.platform !== 'win32') {
+      assert.equal(statSync(outlinePath).mode & 0o777, 0o600);
+    }
+    const rawOutline = readFileSync(outlinePath, 'utf8');
+    for (const forbidden of ['alex@example.com', '0123456789', 'Alex Example', 'Secret_Saved_', 'https://']) {
+      assert.equal(rawOutline.includes(forbidden), false, `outline leaked "${forbidden}"`);
+    }
+    const outlineDoc = JSON.parse(rawOutline);
+    assert.equal(outlineDoc.kind, 'refused');
+    assert.equal(outlineDoc.reason, 'cv-apply refused to uncheck: the target is hidden.');
+    assert.equal(JSON.stringify(outlineDoc.tree).includes('"followCheckbox":true'), true);
+  }
+
+  // 3. Upload stop, PII/URL scrubbing in stop reason, Follow disappearance on re-read, and send-step refusal all write sanitized dialog-outline.json
+  {
+    const { home, jobId } = setupLarionPrepared();
+    const hUpload = createFakeLinkedInHarness({
+      order: ['one-page'],
+      states: { 'one-page': linkedinOnePageLarionResumeRaw },
+      uploadTargets: 0,
+    });
+    const resUpload = fillApply(home, jobId, { linkedinBrowserFactory: hUpload.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(resUpload.kind, 'upload');
+    assert.equal(resUpload.dialogOutlineFile, `submissions/${jobId.replace(':', '_')}/${DIALOG_OUTLINE_FILE}`);
+    const uploadOutline = JSON.parse(readFileSync(join(submissionDir(home, jobId), DIALOG_OUTLINE_FILE), 'utf8'));
+    assert.equal(uploadOutline.kind, 'upload');
+    assert.match(uploadOutline.reason, /Upload resume button opened no file input/);
+    assert.ok(uploadOutline.tree);
+  }
+
+  {
+    const { home, jobId } = setupLarionPrepared();
+    const hPii = createFakeLinkedInHarness({
+      order: ['one-page'],
+      states: { 'one-page': linkedinOnePageLarionResumeRaw },
+    });
+    const piiFactory = (opts) => {
+      const api = hPii.factory(opts);
+      return {
+        ...api,
+        uncheck() {
+          throw new FormStop('mismatch', 'Error for Alex Example (alex@example.com, +84 123 456 789, other@secret.org) at https://evil.example/cb?token=cvk_secret');
+        },
+      };
+    };
+    const resPii = fillApply(home, jobId, { linkedinBrowserFactory: piiFactory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(resPii.kind, 'mismatch');
+    assert.equal(resPii.dialogOutlineFile, `submissions/${jobId.replace(':', '_')}/${DIALOG_OUTLINE_FILE}`);
+    const rawPii = readFileSync(join(submissionDir(home, jobId), DIALOG_OUTLINE_FILE), 'utf8');
+    for (const forbidden of ['Alex Example', 'alex@example.com', '+84 123 456 789', 'other@secret.org', 'https://evil.example', 'cvk_secret']) {
+      assert.equal(rawPii.includes(forbidden), false, `scrubbed outline must not contain "${forbidden}"`);
+    }
+    const parsedPii = JSON.parse(rawPii);
+    assert.equal(parsedPii.kind, 'mismatch');
+    assert.ok(parsedPii.reason.includes('[url]'));
+    assert.ok(parsedPii.reason.includes('[email]'));
+  }
+
+  {
+    const { home, jobId } = setupLarionPrepared();
+    let uncheckCalled = false;
+    const hDisappear = createFakeLinkedInHarness({
+      order: ['one-page'],
+      states: { 'one-page': linkedinOnePageLarionResumeRaw },
+      transformHtml: ({ html }) => (uncheckCalled
+        ? html.replace(/<div componentkey="68a4dbd3-abd5-4470-b8ea-fc8b04648c03">[\s\S]*?<\/div><\/div><\/div><\/div>(?=<div><div><hr role="presentation"><footer>)/, '')
+        : html),
+    });
+    const trackFactory = (opts) => {
+      const api = hDisappear.factory(opts);
+      return {
+        ...api,
+        uncheck(ref) {
+          uncheckCalled = true;
+          return api.uncheck(ref);
+        },
+      };
+    };
+    const resDisappear = fillApply(home, jobId, { linkedinBrowserFactory: trackFactory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(resDisappear.outcome, 'stopped');
+    assert.equal(resDisappear.kind, 'mismatch');
+    assert.match(resDisappear.reason, /still ticks "Follow"/);
+    assert.equal(resDisappear.dialogOutlineFile, `submissions/${jobId.replace(':', '_')}/${DIALOG_OUTLINE_FILE}`);
+    const disappearOutline = JSON.parse(readFileSync(join(submissionDir(home, jobId), DIALOG_OUTLINE_FILE), 'utf8'));
+    assert.equal(disappearOutline.kind, 'mismatch');
+  }
+
+  {
+    const { home, jobId } = setupLarionPrepared();
+    const hSendRefuse = createFakeLinkedInHarness({
+      order: ['one-page'],
+      states: { 'one-page': linkedinOnePageLarionResumeRaw },
+    });
+    const sendRefuseFactory = (opts) => {
+      const api = hSendRefuse.factory(opts);
+      return {
+        ...api,
+        submit() {
+          throw new FormStop('refused', 'cv-apply refused to submit for alex@example.com at https://evil.example/stop');
+        },
+      };
+    };
+    const filled = fillApply(home, jobId, { linkedinBrowserFactory: sendRefuseFactory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(filled.outcome, 'review');
+    const sent = sendApply(home, jobId, { account: LINKEDIN_ACCOUNT, linkedinBrowserFactory: sendRefuseFactory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(sent.outcome, 'stopped');
+    assert.equal(sent.kind, 'refused');
+    assert.equal(sent.dialogOutlineFile, `submissions/${jobId.replace(':', '_')}/${DIALOG_OUTLINE_FILE}`);
+    const rawSendOutline = readFileSync(join(submissionDir(home, jobId), DIALOG_OUTLINE_FILE), 'utf8');
+    assert.equal(rawSendOutline.includes('alex@example.com'), false);
+    assert.equal(rawSendOutline.includes('https://'), false);
+    const sendOutline = JSON.parse(rawSendOutline);
+    assert.equal(sendOutline.kind, 'refused');
+    assert.ok(sendOutline.tree);
+  }
+});
+
+test('LinkedIn multi-page radio, multi-choice checkbox, and single checkbox questions skip already-matching controls and prove state on re-read', (t) => {
+  const questionsHtml = `
+    <dialog data-testid="dialog" aria-labelledby="dialog-header" open="">
+      <button type="button" data-dialog-dismiss="" aria-label="Dismiss"><span></span></button>
+      <div>
+        <header id="dialog-header"><h2>Apply to Example Labs</h2></header>
+        <div data-testid="dialog-content">
+          <div data-sdui-screen="com.linkedin.sdui.flagshipnav.jobs.easyapply.EasyApply">
+            <div>
+              <div id="prog">75 percent complete</div>
+              <p componentkey="sduiA11y_screenStart">3/4 pages</p>
+              <div data-testid="lazy-column" data-component-type="LazyColumn">
+                <div>
+                  <p>Additional Questions</p>
+                  <div componentkey="easyApplyFieldFocus_ea_validation_p2_0_91000001">
+                    <p>Already matching radio?*</p>
+                    <fieldset role="radiogroup">
+                      <div><input id="_r_q1_yes_" type="radio" checked="" name="rg_q1"><label for="_r_q1_yes_"></label><p>Yes</p></div>
+                      <div><input id="_r_q1_no_" type="radio" name="rg_q1"><label for="_r_q1_no_"></label><p>No</p></div>
+                    </fieldset>
+                  </div>
+                  <div componentkey="easyApplyFieldFocus_ea_validation_p2_0_91000002">
+                    <p>Needs switch radio?*</p>
+                    <fieldset role="radiogroup">
+                      <div><input id="_r_q2_yes_" type="radio" name="rg_q2"><label for="_r_q2_yes_"></label><p>Yes</p></div>
+                      <div><input id="_r_q2_no_" type="radio" checked="" name="rg_q2"><label for="_r_q2_no_"></label><p>No</p></div>
+                    </fieldset>
+                  </div>
+                  <div componentkey="easyApplyFieldFocus_ea_validation_p2_0_91000003">
+                    <p>Preferred work tools?*</p>
+                    <fieldset>
+                      <div><input id="_r_q3_a_" type="checkbox" checked=""><label for="_r_q3_a_"></label><p>Git</p></div>
+                      <div><input id="_r_q3_b_" type="checkbox" checked=""><label for="_r_q3_b_"></label><p>Jira</p></div>
+                      <div><input id="_r_q3_c_" type="checkbox"><label for="_r_q3_c_"></label><p>Docker</p></div>
+                    </fieldset>
+                  </div>
+                  <div componentkey="easyApplyFieldFocus_ea_validation_p2_0_91000004">
+                    <input id="_r_q4_cb_" type="checkbox" checked=""><label for="_r_q4_cb_">Can start immediately?</label>
+                  </div>
+                </div>
+              </div>
+              <footer><button type="button"><span><span>Review</span></span></button></footer>
+            </div>
+          </div>
+        </div>
+      </div>
+      <section><h2 data-testid="toasts-title">0 notifications</h2></section>
+    </dialog>
+  `;
+  const reviewHtml = linkedinStates.review.replace(
+    '<div><p>Have you completed the following level of education: Bachelor\'s Degree?</p><p>Yes</p></div><div><p>How many years of work experience do you have with React.js?</p><p>6</p></div><div><p>How many years of work experience do you have with Swift (Programming Language)?</p><p>1</p></div>',
+    '<div><p>Already matching radio?</p><p>Yes</p></div>',
+  );
+
+  const { home, jobId } = setupLinkedIn(t);
+  prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const hRead = createFakeLinkedInHarness({
+    order: ['contact', 'resume', 'questions', 'review'],
+    states: { questions: questionsHtml, review: reviewHtml },
+  });
+  const readRes = fillApply(home, jobId, { linkedinBrowserFactory: hRead.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+  assert.equal(readRes.kind, 'unplanned');
+
+  const form = loadForm(home, jobId);
+  for (const [key, value] of [
+    ['li-91000001', 'Yes'],
+    ['li-91000002', 'Yes'],
+    ['li-91000003', ['Git', 'Docker']],
+    ['li-91000004', true],
+  ]) {
+    answerQuestion(home, { jobId, questionId: form.fields.find((f) => f.fieldKey === key).questionId, value, scope: 'never' }, { now: NOW });
+  }
+  const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(plan.ready, true, JSON.stringify(plan.gates));
+
+  const touchedIds = [];
+  const hFill = createFakeLinkedInHarness({
+    order: ['contact', 'resume', 'questions', 'review'],
+    states: { questions: questionsHtml, review: reviewHtml },
+  });
+  const wrapFactory = (opts) => {
+    const api = hFill.factory(opts);
+    return {
+      ...api,
+      check(ref) {
+        touchedIds.push({ op: 'check', ref });
+        return api.check(ref);
+      },
+      uncheck(ref) {
+        touchedIds.push({ op: 'uncheck', ref });
+        return api.uncheck(ref);
+      },
+    };
+  };
+  const fillRes = fillApply(home, jobId, { linkedinBrowserFactory: wrapFactory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+  assert.equal(fillRes.outcome, 'review');
+
+  // Expect exactly 3 question toggles (q2 Yes check, q3 Jira uncheck, q3 Docker check) + 1 Follow uncheck on review = 4 total
+  assert.equal(touchedIds.filter((e) => e.op === 'check').length, 2);
+  assert.equal(touchedIds.filter((e) => e.op === 'uncheck').length, 2);
+});

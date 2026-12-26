@@ -1612,7 +1612,34 @@ function formStopForLinkedInIssue(issue) {
   return new FormStop(kind, issue.reason, { ...(record ? { record } : {}), issue });
 }
 
-function handleLinkedInStop(err, { browser, home, id, now, timeZone, mode = 'assisted', routeId = null, pageUrl = null, sourceCommand = 'apply-fill', runId = null, lockId = null, lockOwned = null }) {
+function sanitizeOutlineReason(reason, answerRe = null) {
+  return sanitizeLinkedInPageText(String(reason ?? ''), answerRe)
+    .replace(/\bhttps?:\/\/\S+/gi, '[url]')
+    .replace(/\b[^\s@]+@[^\s@]+\.[^\s@]+\b/g, '[email]')
+    .slice(0, 500)
+    .trim();
+}
+
+function writeLinkedInDialogOutline({ home, id, now, dialog, kind = null, reason = null, failedChecks = [], failedCheckReasons = [], answerRe = null }) {
+  if (!home || !id || !dialog?.outline) return null;
+  try {
+    const safeReason = reason ? sanitizeOutlineReason(reason, answerRe) : '';
+    writePrivateJson(join(submissionDir(home, id), DIALOG_OUTLINE_FILE), {
+      jobId: id,
+      recordedAt: now ?? new Date().toISOString(),
+      ...(kind ? { kind } : {}),
+      ...(safeReason ? { reason: safeReason } : {}),
+      failedChecks: Array.isArray(failedChecks) ? failedChecks : [],
+      failedCheckReasons: Array.isArray(failedCheckReasons) ? failedCheckReasons : [],
+      ...dialog.outline,
+    });
+    return `${submissionFolder(id)}/${DIALOG_OUTLINE_FILE}`;
+  } catch {
+    return null;
+  }
+}
+
+function handleLinkedInStop(err, { browser, home, id, now, timeZone, mode = 'assisted', routeId = null, pageUrl = null, sourceCommand = 'apply-fill', runId = null, lockId = null, lockOwned = null, lastDialog = null, planMap = null, applicant = null }) {
   const auto = mode === 'auto';
   const ownsLock = lockOwned !== null ? lockOwned : isLockOwnedByCaller(home, id, { runId, lockId, now });
   if (!(err instanceof FormStop)) {
@@ -1620,6 +1647,17 @@ function handleLinkedInStop(err, { browser, home, id, now, timeZone, mode = 'ass
     if (rawIssue) {
       err = formStopForLinkedInIssue(rawIssue);
     } else {
+      if (lastDialog?.outline) {
+        writeLinkedInDialogOutline({
+          home,
+          id,
+          now,
+          dialog: lastDialog,
+          kind: 'error',
+          reason: err?.message ?? String(err),
+          answerRe: collectLinkedInAnswers(lastDialog, planMap, applicant),
+        });
+      }
       if (ownsLock) {
         try {
           browser.discardAndClose();
@@ -1636,6 +1674,20 @@ function handleLinkedInStop(err, { browser, home, id, now, timeZone, mode = 'ass
   }
 
   const issue = err.details?.issue ?? null;
+  let dialogOutlineFile = err.details?.dialogOutlineFile ?? null;
+  if (!dialogOutlineFile && lastDialog?.outline && !['read', 'host', 'sign-in', 'closed'].includes(err.kind) && issue?.case !== CASE_NETWORK) {
+    dialogOutlineFile = writeLinkedInDialogOutline({
+      home,
+      id,
+      now,
+      dialog: lastDialog,
+      kind: err.kind,
+      reason: err.message,
+      failedChecks: err.details?.failedChecks ?? [],
+      failedCheckReasons: err.details?.failedCheckReasons ?? [],
+      answerRe: collectLinkedInAnswers(lastDialog, planMap, applicant),
+    });
+  }
   const shotDir = submissionDir(home, id);
   if (err.kind !== 'host' && issue?.case !== CASE_NETWORK) {
     try {
@@ -1743,7 +1795,7 @@ function handleLinkedInStop(err, { browser, home, id, now, timeZone, mode = 'ass
     ...(err.details?.needs ? { needs: err.details.needs } : {}),
     ...(Array.isArray(err.details?.failedChecks) && err.details.failedChecks.length > 0 ? { failedChecks: err.details.failedChecks } : {}),
     ...(Array.isArray(err.details?.failedCheckReasons) && err.details.failedCheckReasons.length > 0 ? { failedCheckReasons: err.details.failedCheckReasons } : {}),
-    ...(err.details?.dialogOutlineFile ? { dialogOutlineFile: err.details.dialogOutlineFile } : {}),
+    ...(dialogOutlineFile ? { dialogOutlineFile } : {}),
     pageText: err.details?.pageText ?? null,
     questions: err.details?.questions ?? [],
     window: 'closed',
@@ -1774,20 +1826,16 @@ function isTransientPostUploadButtonOnly(beforeDialog, afterDialog) {
 
 function nonReviewPageStop(dialog, { home = null, id = null, now = null, pageIndex = null, expectReviewHeading = false, expectedShape = null, progress = undefined } = {}) {
   const { reason, failedChecks, failedCheckReasons } = formatNonReviewStop(dialog, { pageIndex, expectReviewHeading, expectedShape });
-  let dialogOutlineFile = null;
-  if (home && id && dialog?.outline) {
-    try {
-      writePrivateJson(join(submissionDir(home, id), DIALOG_OUTLINE_FILE), {
-        jobId: id,
-        recordedAt: now ?? new Date().toISOString(),
-        failedChecks,
-        failedCheckReasons,
-        ...dialog.outline,
-      });
-      dialogOutlineFile = `${submissionFolder(id)}/${DIALOG_OUTLINE_FILE}`;
-    } catch {
-    }
-  }
+  const dialogOutlineFile = writeLinkedInDialogOutline({
+    home,
+    id,
+    now,
+    dialog,
+    kind: 'mismatch',
+    reason,
+    failedChecks,
+    failedCheckReasons,
+  });
   return new FormStop('mismatch', reason, {
     ...(progress ? { progress } : {}),
     failedChecks,
@@ -2068,8 +2116,13 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
     throw err;
   }
 
+  let lastDialog = null;
+  let planMap = null;
+
   function readChecked(opts) {
-    return stopOnJobLabel(readLinkedIn(browser, ctx.page, opts));
+    const res = stopOnJobLabel(readLinkedIn(browser, ctx.page, opts));
+    if (res?.dialog) lastDialog = res.dialog;
+    return res;
   }
 
   try {
@@ -2115,6 +2168,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
             flushCharge();
           },
         });
+        if (model?.dialog) lastDialog = model.dialog;
         networkPolicy.markConnected();
         priorUrl = attempt.observedUrl ?? priorUrl;
         break;
@@ -2176,7 +2230,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
     const isDiscovery = !isKnown && !isContinuation;
     const pdf = ctx.plan.pdf;
     const plannedNonFile = planFields(ctx.plan);
-    const planMap = new Map(plannedNonFile.map((field) => [field.fieldKey, field]));
+    planMap = new Map(plannedNonFile.map((field) => [field.fieldKey, field]));
     let existingSavedFields = [];
     try {
       existingSavedFields = [...(loadForm(home, formId).fields ?? [])];
@@ -2401,6 +2455,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
         const wanted = String(field.value);
         const ctrl = question.controls.find((item) => item.option === wanted);
         if (!ctrl) throw new FormStop('mismatch', `"${field.label}" has no option "${wanted}" on LinkedIn.`);
+        if (ctrl.checked === true) return false;
         browser.check(ctrl.ref);
       } else if (question.kind === 'single-choice') {
         const wanted = String(field.value);
@@ -2413,12 +2468,23 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
         for (const item of wanted) {
           if (!question.options.includes(item)) throw new FormStop('mismatch', `"${field.label}" has no option "${item}" on LinkedIn.`);
         }
+        let changed = false;
         for (const ctrl of question.controls) {
-          if (wanted.includes(ctrl.option)) browser.check(ctrl.ref);
-          else browser.uncheck(ctrl.ref);
+          if (wanted.includes(ctrl.option)) {
+            if (ctrl.checked !== true) {
+              browser.check(ctrl.ref);
+              changed = true;
+            }
+          } else if (ctrl.checked === true) {
+            browser.uncheck(ctrl.ref);
+            changed = true;
+          }
         }
+        return changed;
       } else if (question.kind === 'checkbox') {
-        if (field.value === true) browser.check(question.controls[0].ref);
+        const wantChecked = field.value === true;
+        if (question.controls[0].checked === wantChecked) return false;
+        if (wantChecked) browser.check(question.controls[0].ref);
         else browser.uncheck(question.controls[0].ref);
       }
       return true;
@@ -2485,7 +2551,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
       browser.uncheck(curModel.dialog.follow.ref);
       const next = readChecked();
       if (!next.dialog) throw new FormStop('error', 'The Easy Apply dialog closed unexpectedly.');
-      if (next.dialog.follow?.checked) {
+      if (next.dialog.follow?.checked !== false) {
         throw new FormStop('mismatch', 'LinkedIn still ticks "Follow" the company.');
       }
       return next;
@@ -3089,7 +3155,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
 
     throw new FormStop('error', 'The Easy Apply dialog has more pages than cv-apply walks.');
   } catch (err) {
-    return handleLinkedInStop(err, { browser, home, id, now, timeZone, mode: ctx.plan.mode, routeId: routeArgOf(id, ctx), pageUrl: ctx.page.url, sourceCommand: 'apply-fill', runId: ctx.runId, lockId: ctx.lockId });
+    return handleLinkedInStop(err, { browser, home, id, now, timeZone, mode: ctx.plan.mode, routeId: routeArgOf(id, ctx), pageUrl: ctx.page.url, sourceCommand: 'apply-fill', runId: ctx.runId, lockId: ctx.lockId, lastDialog, planMap, applicant: ctx.plan.applicant });
   }
 }
 
@@ -3737,13 +3803,14 @@ function sendLinkedIn(home, id, { browserFactory, linkedinBrowserFactory, token,
   const mode = ctx.plan.mode;
   const browser = linkedinBrowserFactory({ home, page: ctx.page, pdf: ctx.plan.pdf, session: ctx.linkedin.session, profileDir: ctx.linkedin.profileDir });
 
+  let lastDialog = null;
   if (mode === 'auto' && review.verdict !== 'passed') {
     if (!isLockOwnedByCaller(home, id, { runId: ctx.runId, lockId: ctx.lockId, now }) || hasOpenPendingOrClaim(home, id)) {
       throw new UserError(`Another run already claimed the send for ${id}; leaving the active session untouched.`);
     }
     return withStopInboxAction(
       home,
-      handleLinkedInStop(new FormStop('review', `The auto review did not pass: ${review.notes || 'no reason given'}`), { browser, home, id, now, timeZone, mode, pageUrl: ctx.page.url, sourceCommand: 'apply-send', runId: ctx.runId, lockId: ctx.lockId }),
+      handleLinkedInStop(new FormStop('review', `The auto review did not pass: ${review.notes || 'no reason given'}`), { browser, home, id, now, timeZone, mode, pageUrl: ctx.page.url, sourceCommand: 'apply-send', runId: ctx.runId, lockId: ctx.lockId, lastDialog, applicant: ctx.plan.applicant }),
       attempt,
       inboxClaim,
       now,
@@ -3754,6 +3821,7 @@ function sendLinkedIn(home, id, { browserFactory, linkedinBrowserFactory, token,
   try {
     const validateReview = () => {
       const model = stopOnJobLabel(readLinkedIn(browser, ctx.page));
+      if (model?.dialog) lastDialog = model.dialog;
       let checked;
       try {
         checked = checkLinkedInReview(model.url, model.dialog, ctx, { home, now });
@@ -3793,7 +3861,7 @@ function sendLinkedIn(home, id, { browserFactory, linkedinBrowserFactory, token,
     }
     return withStopInboxAction(
       home,
-      handleLinkedInStop(err, { browser, home, id, now, timeZone, mode, pageUrl: ctx.page.url, sourceCommand: 'apply-send', runId: ctx.runId, lockId: ctx.lockId }),
+      handleLinkedInStop(err, { browser, home, id, now, timeZone, mode, pageUrl: ctx.page.url, sourceCommand: 'apply-send', runId: ctx.runId, lockId: ctx.lockId, lastDialog, applicant: ctx.plan.applicant }),
       attempt,
       inboxClaim,
       now,
@@ -3857,7 +3925,7 @@ function sendLinkedIn(home, id, { browserFactory, linkedinBrowserFactory, token,
     if (notClickedIssue?.case === CASE_NETWORK || notClickedIssue?.case === CASE_REFUSED) {
       return withStopInboxAction(
         home,
-        handleLinkedInStop(notClicked, { browser, home, id, now, timeZone, mode, pageUrl: ctx.page.url, sourceCommand: 'apply-send', runId: ctx.runId, lockId: ctx.lockId, lockOwned: true }),
+        handleLinkedInStop(notClicked, { browser, home, id, now, timeZone, mode, pageUrl: ctx.page.url, sourceCommand: 'apply-send', runId: ctx.runId, lockId: ctx.lockId, lockOwned: true, lastDialog, applicant: ctx.plan.applicant }),
         attempt,
         inboxClaim,
         now,
@@ -3868,7 +3936,7 @@ function sendLinkedIn(home, id, { browserFactory, linkedinBrowserFactory, token,
       home,
       handleLinkedInStop(
         notClicked instanceof FormStop ? notClicked : new FormStop('refused', 'cv-apply could not reach the Submit application button.'),
-        { browser, home, id, now, timeZone, mode, pageUrl: ctx.page.url, sourceCommand: 'apply-send', runId: ctx.runId, lockId: ctx.lockId, lockOwned: true },
+        { browser, home, id, now, timeZone, mode, pageUrl: ctx.page.url, sourceCommand: 'apply-send', runId: ctx.runId, lockId: ctx.lockId, lockOwned: true, lastDialog, applicant: ctx.plan.applicant },
       ),
       attempt,
       inboxClaim,
