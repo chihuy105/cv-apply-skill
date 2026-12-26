@@ -422,18 +422,28 @@ test('linkedinDetailToday matches job pages to today\'s remaining applies plus 3
   const timeZone = 'UTC';
   assert.equal(LINKEDIN_DETAIL_SPARE, 3);
   const cfg = (dailyCap, perRun = 10) => ({ autoSubmit: { dailyCap }, linkedinDetail: { perRun } });
-  const sent = (jobId, localDate, submittedAt = `${localDate}T01:00:00.000Z`) => ({ jobId, mode: 'assisted', submittedAt, localDate });
+  const sent = (jobId, localDate, submittedAt = `${localDate}T01:00:00.000Z`, source = jobId.split(':')[0]) => ({ jobId, source, mode: 'assisted', submittedAt, localDate });
 
   const capZero = linkedinDetailToday({ config: cfg(0, 10), applications: { applications: [] }, pending: null, now, timeZone });
   assert.equal(capZero.limit, 0);
   assert.equal(capZero.spare, 3);
   assert.match(capZero.reason, /daily cap is 0/);
 
-  const usedUp = linkedinDetailToday({ config: cfg(2, 10), applications: { applications: [sent('greenhouse:1', '2026-12-12'), sent('greenhouse:2', '2026-12-12')] }, pending: null, now, timeZone });
+  const nonLinkedinIgnored = linkedinDetailToday({
+    config: cfg(2, 10),
+    applications: { applications: [sent('greenhouse:1', '2026-12-12'), sent('itviec:2', '2026-12-12')] },
+    pending: null,
+    now,
+    timeZone,
+  });
+  assert.equal(nonLinkedinIgnored.limit, 5);
+  assert.equal(nonLinkedinIgnored.reason, null);
+
+  const usedUp = linkedinDetailToday({ config: cfg(2, 10), applications: { applications: [sent('linkedin:1', '2026-12-12'), sent('linkedin:2', '2026-12-12')] }, pending: null, now, timeZone });
   assert.equal(usedUp.limit, 0);
   assert.match(usedUp.reason, /used up/);
 
-  const oneSent = linkedinDetailToday({ config: cfg(2, 10), applications: { applications: [sent('greenhouse:1', '2026-12-12')] }, pending: null, now, timeZone });
+  const oneSent = linkedinDetailToday({ config: cfg(2, 10), applications: { applications: [sent('linkedin:1', '2026-12-12')] }, pending: null, now, timeZone });
   assert.equal(oneSent.limit, 4);
   assert.equal(oneSent.reason, null);
 
@@ -449,10 +459,10 @@ test('linkedinDetailToday matches job pages to today\'s remaining applies plus 3
   assert.equal(detailOff.limit, 0);
   assert.equal(detailOff.reason, null);
 
-  const yesterday = linkedinDetailToday({ config: cfg(1, 10), applications: { applications: [sent('greenhouse:1', '2026-12-11')] }, pending: null, now, timeZone });
+  const yesterday = linkedinDetailToday({ config: cfg(1, 10), applications: { applications: [sent('linkedin:1', '2026-12-11')] }, pending: null, now, timeZone });
   assert.equal(yesterday.limit, 4);
 
-  const pendingCounts = linkedinDetailToday({ config: cfg(1, 10), applications: { applications: [] }, pending: { pending: [sent('greenhouse:1', '2026-12-12')] }, now, timeZone });
+  const pendingCounts = linkedinDetailToday({ config: cfg(1, 10), applications: { applications: [] }, pending: { pending: [sent('linkedin:1', '2026-12-12')] }, now, timeZone });
   assert.equal(pendingCounts.limit, 0);
   assert.match(pendingCounts.reason, /used up/);
 });

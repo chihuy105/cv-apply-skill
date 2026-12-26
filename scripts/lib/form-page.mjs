@@ -553,6 +553,87 @@ function visibleChallenge(snapshot, { anchor = false } = {}) {
   });
 }
 
+export const SITE_BLOCK_RULES = Object.freeze([
+  {
+    kind: 'restriction',
+    re: /\bsorry,\s*you have been blocked\b|\byou have been blocked\b|\baccess denied\b|\b403\s+forbidden\b|\b(?:account|ip)\b[^.]{0,40}\b(?:restricted|blocked|suspended)\b|\btemporarily (?:restricted|blocked|suspended)\b/i,
+  },
+  {
+    kind: 'automation-warning',
+    re: /\bautomat(?:ed|ion)\s+(?:tools?|software|activity|behaviou?r|scripts?|traffic|requests?)\b|\bbot\s+detected\b|\bsuspicious\s+bot\b|\bdetected\s+automated\b/i,
+  },
+  {
+    kind: 'limit',
+    re: /\b429\b[^.]{0,30}\btoo many\b|\btoo many requests\b|\brate[\s-]?limit(?:ed|s)?\b|\b(?:reached|hit|exceeded)\b[^.]{0,50}\b(?:daily |application )?limit\b|\bapplication limit\b/i,
+  },
+  {
+    kind: 'speed',
+    re: /\btoo (?:fast|quickly)\b|\bslow down\b|\bplease wait before (?:trying|applying|submitting) again\b/i,
+  },
+  {
+    kind: 'unusual-activity',
+    re: /\b(?:unusual|suspicious)\b[^.]{0,40}\bactivity\b/i,
+  },
+  {
+    kind: 'verification',
+    re: /\bsecurity (?:check|verification)\b|\bverify your identity\b|\bidentity verification\b/i,
+  },
+  {
+    kind: 'captcha',
+    re: /\bverify (?:that )?you(?:'|’)?(?:re| are) (?:a )?human\b|\bare you a robot\b|\bcomplete (?:the )?captcha\b|\bhuman verification\b|\bjust a moment\b|\bchecking (?:if the site connection is secure|your browser)\b|\battention required\b/i,
+  },
+]);
+
+export function classifySiteBlock(text) {
+  if (typeof text !== 'string' || !text.trim()) return null;
+  for (const rule of SITE_BLOCK_RULES) {
+    if (rule.re.test(text)) return rule.kind;
+  }
+  return null;
+}
+
+function siteBlockReason(kind, { afterSubmit = false } = {}) {
+  let msg;
+  switch (kind) {
+    case 'limit':
+      msg = 'The site says too many requests or applications were made.';
+      break;
+    case 'speed':
+      msg = 'The site asked to slow down before applying again.';
+      break;
+    case 'restriction':
+      msg = 'The site blocked or restricted access.';
+      break;
+    case 'automation-warning':
+      msg = 'The site warned about automated activity.';
+      break;
+    case 'unusual-activity':
+      msg = 'The site reported unusual activity.';
+      break;
+    case 'verification':
+      msg = 'The site asked for a security verification check.';
+      break;
+    case 'captcha':
+      msg = 'The site shows a human check or captcha.';
+      break;
+    default:
+      msg = 'The site blocked the application.';
+      break;
+  }
+  return afterSubmit ? `After the submit, ${msg.charAt(0).toLowerCase()}${msg.slice(1)}` : msg;
+}
+
+function findSiteBlock(texts, options = {}) {
+  for (const raw of texts) {
+    if (typeof raw !== 'string' || !raw.trim()) continue;
+    const kind = classifySiteBlock(raw);
+    if (kind) {
+      return { kind, record: kind, reason: siteBlockReason(kind, options), text: cleanText(raw).slice(0, 300) };
+    }
+  }
+  return null;
+}
+
 export function pageStop(snapshot, page) {
   const hostReason = page.check(snapshot.url);
   if (hostReason !== null) {
@@ -593,6 +674,21 @@ export function pageStop(snapshot, page) {
       kind: 'closed',
       reason: 'The page says this job is closed or no longer accepting applications.',
       pageText: matchRegion(snapshot.text, closedMatch),
+    };
+  }
+  const blockCandidates = [
+    ...(Array.isArray(snapshot.alerts) ? snapshot.alerts : []),
+    ...(Array.isArray(snapshot.dialogs) ? snapshot.dialogs : []),
+    ...(Array.isArray(snapshot.headings) ? snapshot.headings : []),
+    ...(snapshot.form?.found !== true ? [snapshot.text ?? ''] : []),
+  ];
+  const block = findSiteBlock(blockCandidates);
+  if (block) {
+    return {
+      kind: block.kind,
+      record: block.record,
+      reason: block.reason,
+      pageText: block.text,
     };
   }
   if (snapshot.form.found !== true) {
@@ -648,6 +744,15 @@ export function submitOutcome(snapshot, page) {
         text: '',
       };
     }
+    const itviecBlock = findSiteBlock([
+      snapshot.confirmation?.failureText ?? '',
+      ...(Array.isArray(snapshot.alerts) ? snapshot.alerts : []),
+      ...(Array.isArray(snapshot.dialogs) ? snapshot.dialogs : []),
+      ...(Array.isArray(snapshot.headings) ? snapshot.headings : []),
+    ], { afterSubmit: true });
+    if (itviecBlock) {
+      return itviecBlock;
+    }
     if (snapshot.confirmation?.failure === true || snapshot.alerts.length > 0) {
       const errText = snapshot.confirmation?.failureText || snapshot.alerts.join(' | ');
       return { kind: 'error', reason: 'ITviec shows an error message after the submit.', text: cleanText(errText).slice(0, 300) };
@@ -689,9 +794,6 @@ export function submitOutcome(snapshot, page) {
       text: '',
     };
   }
-  if (page.source === 'ashby' && snapshot.confirmation.failure) {
-    return { kind: 'error', reason: 'Ashby says it could not submit the application.', text: snapshot.confirmation.failureText };
-  }
   const codeField = snapshot.codeInputs > 0 || snapshot.sensitiveInputs > 0;
   const codeText = [...snapshot.headings, ...snapshot.alerts, ...snapshot.dialogs].some((text) => CODE_TEXT.test(text));
   if (codeField || codeText) {
@@ -700,6 +802,18 @@ export function submitOutcome(snapshot, page) {
       reason: 'After the submit the site asks for a code, for example one sent by email; the user must enter it in the open window. cv-apply never types it.',
       text: '',
     };
+  }
+  const siteBlock = findSiteBlock([
+    ...(Array.isArray(snapshot.alerts) ? snapshot.alerts : []),
+    ...(Array.isArray(snapshot.dialogs) ? snapshot.dialogs : []),
+    ...(Array.isArray(snapshot.headings) ? snapshot.headings : []),
+    snapshot.confirmation?.failureText ?? '',
+  ], { afterSubmit: true });
+  if (siteBlock) {
+    return siteBlock;
+  }
+  if (page.source === 'ashby' && snapshot.confirmation.failure) {
+    return { kind: 'error', reason: 'Ashby says it could not submit the application.', text: snapshot.confirmation.failureText };
   }
   if (pathname === page.formPath && snapshot.alerts.length > 0) {
     return { kind: 'error', reason: 'The form shows an error message after the submit.', text: snapshot.alerts.join(' | ').slice(0, 300) };

@@ -1,16 +1,24 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  ITVIEC_ATTENDED_DAILY_CEILING,
+  SITE_BLOCK_KINDS,
+  activeSitePauses,
   allowance,
+  capBucketOf,
+  capToday,
   countLinkedinUtcDay,
   countLocalDay,
+  createItviecAttendedContext,
   effectiveCap,
+  effectiveCaps,
   linkedinCeiling,
   localDateOf,
   normalizeLimits,
   noteSubmit,
   noteSuccess,
   recordStop,
+  sitePauseToday,
   submittedRecords,
   utcDateOf,
 } from '../scripts/lib/apply-limits.mjs';
@@ -219,4 +227,124 @@ test('recordStop restarts the failed-submit streak on the local day after a paus
   const second = recordStop(limits, apply, { source: 'greenhouse', kind: 'unconfirmed-submit', now: day2, timeZone: tz });
   assert.deepEqual(second.effects, ['all-paused-today']);
   assert.equal(limits.pausedLocalDate, '2026-12-02');
+});
+
+test('split caps preserve legacy dailyCap, fail closed on invalid split caps, and isolate LinkedIn from other sites', () => {
+  const tz = 'Asia/Ho_Chi_Minh';
+  const now = '2026-12-01T03:00:00.000Z';
+
+  // Legacy { dailyCap: 4 } -> both LinkedIn 4 and other sites 4
+  const legacy = { autoSubmit: { dailyCap: 4 } };
+  assert.deepEqual(effectiveCaps(legacy), {
+    linkedin: { dailyCap: 4, effectiveCap: 4, ceiling: 10, ceilingApplied: false },
+    otherSites: { dailyCap: 4, effectiveCap: 4, ceiling: 10, ceilingApplied: false },
+  });
+
+  // Explicit split caps with independent values
+  const split = { autoSubmit: { dailyCap: 4, linkedinDailyCap: 4, otherSitesDailyCap: 10 } };
+  assert.deepEqual(effectiveCaps(split), {
+    linkedin: { dailyCap: 4, effectiveCap: 4, ceiling: 10, ceilingApplied: false },
+    otherSites: { dailyCap: 10, effectiveCap: 10, ceiling: 10, ceilingApplied: false },
+  });
+
+  // Explicit invalid non-integer/negative values fail closed to 0 rather than falling back to dailyCap
+  assert.equal(effectiveCap({ autoSubmit: { dailyCap: 5, linkedinDailyCap: -1, otherSitesDailyCap: 'abc' } }, 'linkedin').effectiveCap, 0);
+  assert.equal(effectiveCap({ autoSubmit: { dailyCap: 5, linkedinDailyCap: -1, otherSitesDailyCap: 1.5 } }, 'other').effectiveCap, 0);
+  assert.equal(effectiveCap({ autoSubmit: { dailyCap: 5, linkedinDailyCap: null, otherSitesDailyCap: undefined } }, 'linkedin').effectiveCap, 5);
+
+  // LinkedIn sends count only against LinkedIn, non-LinkedIn sends count only against other sites
+  const records = [
+    { jobId: 'greenhouse:1', source: 'greenhouse', mode: 'auto', submittedAt: now },
+    { jobId: 'lever:1', source: 'lever', mode: 'auto', submittedAt: now },
+    { jobId: 'itviec:1', source: 'itviec', mode: 'assisted', submittedAt: now },
+    { jobId: 'linkedin:1', source: 'linkedin', mode: 'auto', submittedAt: now },
+  ];
+  assert.equal(capBucketOf('linkedin'), 'linkedin');
+  assert.equal(capBucketOf('itviec'), 'other');
+  assert.equal(capBucketOf('greenhouse'), 'other');
+  const todaySummary = capToday(split, records, now, tz);
+  assert.equal(todaySummary.linkedin.usedToday, 1);
+  assert.equal(todaySummary.linkedin.remainingToday, 3);
+  assert.equal(todaySummary.otherSites.usedToday, 3);
+  assert.equal(todaySummary.otherSites.remainingToday, 7);
+
+  // Filling LinkedIn cap (1) does not block Greenhouse/ITviec, and filling other cap (1) does not block LinkedIn
+  const liFullCfg = { autoSubmit: { dailyCap: 1, linkedinDailyCap: 1, otherSitesDailyCap: 4 } };
+  const liRecord = [{ jobId: 'linkedin:1', source: 'linkedin', mode: 'auto', submittedAt: now }];
+  assert.equal(allowance({ config: liFullCfg, limits: normalizeLimits({}), records: liRecord, source: 'linkedin', now, timeZone: tz }).ok, false);
+  assert.equal(allowance({ config: liFullCfg, limits: normalizeLimits({}), records: liRecord, source: 'greenhouse', now, timeZone: tz }).ok, true);
+
+  const otherFullCfg = { autoSubmit: { dailyCap: 4, linkedinDailyCap: 4, otherSitesDailyCap: 1 } };
+  const ghRecord = [{ jobId: 'greenhouse:1', source: 'greenhouse', mode: 'auto', submittedAt: now }];
+  assert.equal(allowance({ config: otherFullCfg, limits: normalizeLimits({}), records: ghRecord, source: 'greenhouse', now, timeZone: tz }).ok, false);
+  assert.equal(allowance({ config: otherFullCfg, limits: normalizeLimits({}), records: ghRecord, source: 'linkedin', now, timeZone: tz }).ok, true);
+});
+
+test('ITviec uses other-sites cap up to 10 counting only non-LinkedIn sends while keeping pacing', () => {
+  assert.equal(ITVIEC_ATTENDED_DAILY_CEILING, 10);
+  const tz = 'Asia/Ho_Chi_Minh';
+  const now = '2026-12-01T03:00:00.000Z';
+  const ctx = createItviecAttendedContext({
+    jobId: 'itviec:10',
+    runId: 'run-it',
+    lockId: 'lock-it',
+    sourceId: '10',
+    url: 'https://itviec.com/it-jobs/backend-dev-10',
+  });
+  const cfg = { autoSubmit: { dailyCap: 2, linkedinDailyCap: 2, otherSitesDailyCap: 10 } };
+  const nineOtherPlusThreeLinkedin = [
+    ...Array.from({ length: 9 }, (_, i) => ({ jobId: `greenhouse:${i}`, source: 'greenhouse', mode: 'auto', submittedAt: now })),
+    ...Array.from({ length: 3 }, (_, i) => ({ jobId: `linkedin:${i}`, source: 'linkedin', mode: 'auto', submittedAt: now })),
+  ];
+  const atNine = allowance({ config: cfg, limits: normalizeLimits({}), records: nineOtherPlusThreeLinkedin, source: 'itviec', now, timeZone: tz, ignorePacing: true, itviecContext: ctx });
+  assert.equal(atNine.ok, true);
+  assert.equal(atNine.cap.effectiveCap, 10);
+  assert.equal(atNine.cap.usedToday, 9);
+  assert.equal(atNine.cap.remainingToday, 1);
+
+  const atTen = allowance({
+    config: cfg,
+    limits: normalizeLimits({}),
+    records: [...nineOtherPlusThreeLinkedin, { jobId: 'itviec:9', source: 'itviec', mode: 'assisted', submittedAt: now }],
+    source: 'itviec',
+    now,
+    timeZone: tz,
+    ignorePacing: true,
+    itviecContext: ctx,
+  });
+  assert.equal(atTen.ok, false);
+  assert.equal(atTen.cap.remainingToday, 0);
+
+  // Pacing (4-9 min same-site, 2 min cross-site) still applies
+  const limits = normalizeLimits({});
+  noteSubmit(limits, 'itviec', now, () => 0);
+  const paced = allowance({ config: cfg, limits, records: [], source: 'itviec', now: '2026-12-01T03:02:30.000Z', timeZone: tz, itviecContext: ctx });
+  assert.equal(paced.ok, false);
+  assert.equal(paced.nextAllowedAt, '2026-12-01T03:04:00.000Z');
+});
+
+test('non-LinkedIn site block pauses isolate only that site for the local day and reset next day', () => {
+  const tz = 'Asia/Ho_Chi_Minh';
+  const day1 = '2026-12-01T03:00:00.000Z';
+  const day2 = '2026-12-02T03:00:00.000Z';
+  const config = { autoSubmit: { dailyCap: 5, linkedinDailyCap: 5, otherSitesDailyCap: 5 } };
+  const apply = { sources: { linkedin: { enabledAt: day1 }, greenhouse: { enabledAt: day1 }, lever: { enabledAt: day1 } }, linkedinOff: null };
+
+  for (const kind of SITE_BLOCK_KINDS) {
+    const limits = normalizeLimits({});
+    const res = recordStop(limits, apply, { source: 'greenhouse', kind, now: day1, timeZone: tz });
+    assert.deepEqual(res.effects, ['site-paused-today'], kind);
+    assert.equal(apply.linkedinOff, null, kind);
+    assert.equal(limits.linkedin.pausedUtcDate, null, kind);
+    assert.ok(sitePauseToday(limits, 'greenhouse', day1, tz), kind);
+    assert.equal(sitePauseToday(limits, 'lever', day1, tz), null, kind);
+    assert.ok(activeSitePauses(limits, day1, tz).greenhouse, kind);
+
+    // Greenhouse is blocked on day1, Lever and LinkedIn remain allowed, and Greenhouse resets on day2
+    assert.equal(allowance({ config, limits, records: [], source: 'greenhouse', now: day1, timeZone: tz }).ok, false, kind);
+    assert.equal(allowance({ config, limits, records: [], source: 'lever', now: day1, timeZone: tz }).ok, true, kind);
+    assert.equal(allowance({ config, limits, records: [], source: 'linkedin', now: day1, timeZone: tz }).ok, true, kind);
+    assert.equal(allowance({ config, limits, records: [], source: 'greenhouse', now: day2, timeZone: tz }).ok, true, kind);
+    assert.deepEqual(activeSitePauses(limits, day2, tz), {}, kind);
+  }
 });

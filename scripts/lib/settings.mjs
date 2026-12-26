@@ -17,12 +17,16 @@ import {
   LINKEDIN_START_HOUR,
   LINKEDIN_WEEK1_PER_DAY,
   LINKEDIN_WEEK2_PER_DAY,
+  activeSitePauses,
   capToday,
   countLinkedinUtcDay,
   effectiveCap,
+  effectiveCaps,
   linkedinCeiling,
   localDateOf,
   normalizeLimits,
+  siteBlockLabel,
+  siteDisplayName,
   submittedRecords,
   systemTimeZone,
   utcDateOf,
@@ -592,14 +596,88 @@ export function removeProfile(doc, id) {
   return profile;
 }
 
-export function setDailyCap(config, raw, acceptRisk, now = new Date().toISOString()) {
+export function setDailyCap(config, raw, acceptRisk, now = new Date().toISOString(), { target = 'all' } = {}) {
+  if (!['all', 'linkedin', 'other'].includes(target)) {
+    throw new UserError('The cap target must be linkedin or other.');
+  }
   const value = typeof raw === 'number' ? raw : /^\d+$/.test(String(raw ?? '').trim()) ? Number(String(raw).trim()) : Number.NaN;
-  if (!Number.isSafeInteger(value) || value < 0) throw new UserError('The daily cap must be a whole number, 0 or higher.');
-  if (value > DAILY_CEILING) throw new UserError(`The daily cap can be at most ${DAILY_CEILING}; cv-apply never sends more than ${DAILY_CEILING} applications a day.`);
-  if (value > 0 && acceptRisk !== true) throw new UserError('A daily cap above 0 needs --accept-risk, passed only after the user has read and accepted the LinkedIn account-ban warning.');
-  config.autoSubmit.dailyCap = value;
+  const capLabel = target === 'linkedin' ? 'LinkedIn daily cap' : target === 'other' ? 'daily cap for other job sites' : 'daily cap';
+  if (!Number.isSafeInteger(value) || value < 0) throw new UserError(`The ${capLabel} must be a whole number, 0 or higher.`);
+  if (value > DAILY_CEILING) throw new UserError(`The ${capLabel} can be at most ${DAILY_CEILING}; cv-apply never sends more than ${DAILY_CEILING} applications a day.`);
+  if (value > 0 && acceptRisk !== true) {
+    if (target === 'other') {
+      throw new UserError('Setting the daily limit for other job sites above 0 needs --accept-risk, passed only after the user has read and accepted the automated-applying warning.');
+    }
+    throw new UserError('A daily cap above 0 needs --accept-risk, passed only after the user has read and accepted the LinkedIn account-ban warning.');
+  }
+  if (!config.autoSubmit || typeof config.autoSubmit !== 'object' || Array.isArray(config.autoSubmit)) {
+    config.autoSubmit = { dailyCap: 0, riskAcceptedAt: null };
+  }
+  const prevLinkedin = effectiveCap(config, 'linkedin').dailyCap;
+  const prevOther = effectiveCap(config, 'other').dailyCap;
+  if (target === 'all') {
+    config.autoSubmit.dailyCap = value;
+    delete config.autoSubmit.linkedinDailyCap;
+    delete config.autoSubmit.otherSitesDailyCap;
+  } else if (target === 'linkedin') {
+    config.autoSubmit.dailyCap = value;
+    config.autoSubmit.linkedinDailyCap = value;
+    config.autoSubmit.otherSitesDailyCap = prevOther;
+  } else {
+    config.autoSubmit.dailyCap = prevLinkedin;
+    config.autoSubmit.linkedinDailyCap = prevLinkedin;
+    config.autoSubmit.otherSitesDailyCap = value;
+  }
   if (value > 0) config.autoSubmit.riskAcceptedAt = now;
-  return { ...config.autoSubmit, ...effectiveCap(config) };
+  return {
+    ...config.autoSubmit,
+    ...effectiveCap(config, target === 'all' ? null : target),
+    target,
+    linkedin: effectiveCap(config, 'linkedin'),
+    otherSites: effectiveCap(config, 'other'),
+  };
+}
+
+export function capStatus({ config, pending = null, applications = null, now = new Date().toISOString(), timeZone = systemTimeZone() }) {
+  const records = recordsOf(applications, pending);
+  const limits = normalizeLimits(pending && pending.limits);
+  const cap = capToday(config, records, now, timeZone);
+  const linkedinRamp = linkedinCeiling(limits, now);
+  const linkedinUtcUsed = countLinkedinUtcDay(records, now);
+  const sitePauses = activeSitePauses(limits, now, timeZone);
+  const localDate = localDateOf(now, timeZone);
+  const pausedToday = limits.pausedLocalDate === localDate;
+  const linkedinPausedUtc = limits.linkedin.pausedUtcDate === utcDateOf(now);
+  const parts = [
+    `LinkedIn: ${cap.linkedin.usedToday} of ${cap.linkedin.effectiveCap} used today (ramp ${linkedinRamp.ceiling}/UTC day, ${linkedinRamp.stage}).`,
+    `Other job sites: ${cap.otherSites.usedToday} of ${cap.otherSites.effectiveCap} used today.`,
+  ];
+  if (pausedToday) {
+    parts.push('All sending is stopped for the rest of today after two failed or unconfirmed submits in a row.');
+  } else if (linkedinPausedUtc) {
+    parts.push('LinkedIn sending is stopped for the rest of this UTC day.');
+  }
+  const pausedSites = Object.entries(sitePauses);
+  if (pausedSites.length > 0) {
+    parts.push(`Stopped for today: ${pausedSites.map(([site, entry]) => `${siteDisplayName(site)} (${siteBlockLabel(entry.kind)})`).join(', ')}.`);
+  }
+  return {
+    localDate,
+    linkedin: {
+      ...cap.linkedin,
+      ramp: {
+        ...linkedinRamp,
+        usedToday: linkedinUtcUsed,
+        remaining: Math.max(0, linkedinRamp.ceiling - linkedinUtcUsed),
+        utcDate: utcDateOf(now),
+        pausedToday: linkedinPausedUtc,
+      },
+    },
+    otherSites: cap.otherSites,
+    pausedToday,
+    sitePauses,
+    summary: parts.join(' '),
+  };
 }
 
 export const LINKEDIN_DETAIL_DEFAULT = 10;
@@ -627,15 +705,15 @@ function recordsOf(applications, pending) {
 
 export function linkedinDetailToday({ config, applications, pending, now, timeZone }) {
   const perRun = linkedinDetailLimit(config);
-  const cap = capToday(config, recordsOf(applications, pending), now, timeZone);
+  const cap = capToday(config, recordsOf(applications, pending), now, timeZone, { bucket: 'linkedin' });
   const limits = normalizeLimits(pending && pending.limits);
   const pageBudget = linkedinPageBudgetStatus(limits, now, timeZone);
   const rest = linkedinRestStatus(limits, now, timeZone);
   const baseLimit = cap.remainingToday === 0 ? 0 : Math.min(perRun, cap.remainingToday + LINKEDIN_DETAIL_SPARE);
   let limit = baseLimit;
   let reason = null;
-  if (perRun > 0 && cap.effectiveCap === 0) reason = 'The daily cap is 0, so cv-apply opens no LinkedIn job pages: it reads job pages only for jobs it can still apply to today.';
-  else if (perRun > 0 && cap.remainingToday === 0) reason = `Today's daily cap of ${cap.effectiveCap} is used up, so cv-apply opens no LinkedIn job pages until tomorrow.`;
+  if (perRun > 0 && cap.effectiveCap === 0) reason = 'The LinkedIn daily cap is 0, so cv-apply opens no LinkedIn job pages: it reads job pages only for jobs it can still apply to today.';
+  else if (perRun > 0 && cap.remainingToday === 0) reason = `Today's LinkedIn daily cap of ${cap.effectiveCap} is used up, so cv-apply opens no LinkedIn job pages until tomorrow.`;
   if (rest.active) {
     limit = 0;
     if (perRun > 0 && reason === null) {
@@ -729,7 +807,7 @@ export function enableUnattended(config, acceptRisk, now = new Date().toISOStrin
   }
   const aiAnswers = apply.unattended ? apply.unattended.aiAnswers : null;
   apply.unattended = { enabledAt: now, riskAcceptedAt: now, aiAnswers };
-  return { unattended: true, enabledAt: now, riskAcceptedAt: now, aiAnswers: aiAnswers !== null, notice: UNATTENDED_NOTICE, cap: effectiveCap(config) };
+  return { unattended: true, enabledAt: now, riskAcceptedAt: now, aiAnswers: aiAnswers !== null, notice: UNATTENDED_NOTICE, cap: effectiveCap(config), caps: effectiveCaps(config) };
 }
 
 export function disableUnattended(config) {
@@ -750,7 +828,7 @@ export function enableAutopilot(config, acceptRisk, now = new Date().toISOString
   }
   const unattended = enableUnattended(config, true, now);
   applySettings(config).autopilot = { enabledAt: now, riskAcceptedAt: now };
-  return { autopilot: true, enabledAt: now, unattended: true, aiAnswers: unattended.aiAnswers, notice: AUTOPILOT_NOTICE, cap: effectiveCap(config) };
+  return { autopilot: true, enabledAt: now, unattended: true, aiAnswers: unattended.aiAnswers, notice: AUTOPILOT_NOTICE, cap: effectiveCap(config), caps: effectiveCaps(config) };
 }
 
 export function disableAutopilot(config) {
@@ -1237,6 +1315,7 @@ export function applyStatus({ config, pending, applications, applyLock, now, tim
     cap: { ...capToday(config, records, now, timeZone), localDate: localDateOf(now, timeZone) },
     linkedin: { ...linkedin, usedToday: linkedinUsed, remaining: Math.max(0, linkedin.ceiling - linkedinUsed), utcDate: utcDateOf(now), pausedToday: limits.linkedin.pausedUtcDate === utcDateOf(now), rampStartedAt: limits.linkedin.rampStartedAt, rest },
     pausedToday: limits.pausedLocalDate === localDateOf(now, timeZone),
+    sitePauses: activeSitePauses(limits, now, timeZone),
     pending: pendingList.length,
     held: pending && Array.isArray(pending.holds) ? pending.holds.length : 0,
     autopilot: apply.autopilot && apply.unattended

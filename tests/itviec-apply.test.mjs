@@ -1587,7 +1587,8 @@ test('upload safety, ambiguous read_page refs, early/wrong/replay/expired approv
   }
 });
 
-test('limits enforce ceiling of 4 across sites, honor lower user caps including 0, and missing/corrupted hooks fail closed', () => {
+test('limits enforce other-sites cap up to 10 counting only non-LinkedIn sends, honor lower user caps including 0, and missing/corrupted hooks fail closed', () => {
+  assert.equal(ITVIEC_ATTENDED_DAILY_CEILING, 10);
   const { dir, home, job } = createItviecHome({ dailyCap: 10 });
   try {
     const itviecCtx = createItviecAttendedContext({
@@ -1599,31 +1600,51 @@ test('limits enforce ceiling of 4 across sites, honor lower user caps including 
       url: JOB_URL,
     });
     const configHigh = readDocument(home, 'config');
-    const twoToday = submittedRecords(
+    const fourPlusLinkedin = submittedRecords(
       [
         { jobId: 'greenhouse:1', source: 'greenhouse', mode: 'assisted', status: 'applied', submittedAt: NOW, localDate: '2026-06-15' },
         { jobId: 'linkedin:1', source: 'linkedin', mode: 'assisted', status: 'applied', submittedAt: NOW, localDate: '2026-06-15' },
+        { jobId: 'linkedin:2', source: 'linkedin', mode: 'assisted', status: 'applied', submittedAt: NOW, localDate: '2026-06-15' },
       ],
-      [],
-    );
-    const fourToday = submittedRecords(
-      twoToday,
       [
         { jobId: 'lever:1', source: 'lever', mode: 'assisted', status: 'pending', submittedAt: NOW, localDate: '2026-06-15' },
         { jobId: 'ashby:1', source: 'ashby', mode: 'assisted', status: 'pending', submittedAt: NOW, localDate: '2026-06-15' },
       ],
     );
 
-    const allowAt2 = allowance({ config: configHigh, limits: normalizeLimits(null), records: twoToday, source: 'itviec', now: NOW, timeZone: TIME_ZONE, ignorePacing: true, itviecContext: itviecCtx });
-    assert.equal(allowAt2.ok, true);
-    assert.equal(allowAt2.cap.effectiveCap, ITVIEC_ATTENDED_DAILY_CEILING);
+    const allowAt4 = allowance({ config: configHigh, limits: normalizeLimits(null), records: fourPlusLinkedin, source: 'itviec', now: NOW, timeZone: TIME_ZONE, ignorePacing: true, itviecContext: itviecCtx });
+    assert.equal(allowAt4.ok, true);
+    assert.equal(allowAt4.cap.effectiveCap, 10);
+    assert.equal(allowAt4.cap.usedToday, 3);
 
-    const denyAt4 = allowance({ config: configHigh, limits: normalizeLimits(null), records: fourToday, source: 'itviec', now: NOW, timeZone: TIME_ZONE, ignorePacing: true, itviecContext: itviecCtx });
-    assert.equal(denyAt4.ok, false);
+    const tenOtherToday = submittedRecords(
+      Array.from({ length: 10 }, (_, i) => ({
+        jobId: `greenhouse:cap-${i}`,
+        source: 'greenhouse',
+        mode: 'auto',
+        status: 'applied',
+        submittedAt: NOW,
+        localDate: '2026-06-15',
+      })),
+      [{ jobId: 'linkedin:extra', source: 'linkedin', mode: 'auto', status: 'applied', submittedAt: NOW, localDate: '2026-06-15' }],
+    );
+    const denyAt10 = allowance({ config: configHigh, limits: normalizeLimits(null), records: tenOtherToday, source: 'itviec', now: NOW, timeZone: TIME_ZONE, ignorePacing: true, itviecContext: itviecCtx });
+    assert.equal(denyAt10.ok, false);
+    assert.equal(denyAt10.cap.usedToday, 10);
+    assert.equal(denyAt10.cap.remainingToday, 0);
+
+    // Split cap: LinkedIn 2 + otherSites 10 -> ITviec uses otherSites 10 even with LinkedIn sends
+    const configSplit = structuredClone(configHigh);
+    configSplit.autoSubmit.dailyCap = 2;
+    configSplit.autoSubmit.linkedinDailyCap = 2;
+    configSplit.autoSubmit.otherSitesDailyCap = 10;
+    const allowSplit = allowance({ config: configSplit, limits: normalizeLimits(null), records: fourPlusLinkedin, source: 'itviec', now: NOW, timeZone: TIME_ZONE, ignorePacing: true, itviecContext: itviecCtx });
+    assert.equal(allowSplit.ok, true);
+    assert.equal(allowSplit.cap.effectiveCap, 10);
 
     const configLow = structuredClone(configHigh);
     configLow.autoSubmit.dailyCap = 1;
-    const denyAtCap1 = allowance({ config: configLow, limits: normalizeLimits(null), records: [twoToday[0]], source: 'itviec', now: NOW, timeZone: TIME_ZONE, ignorePacing: true, itviecContext: itviecCtx });
+    const denyAtCap1 = allowance({ config: configLow, limits: normalizeLimits(null), records: [fourPlusLinkedin[0]], source: 'itviec', now: NOW, timeZone: TIME_ZONE, ignorePacing: true, itviecContext: itviecCtx });
     assert.equal(denyAtCap1.ok, false);
     assert.equal(denyAtCap1.cap.effectiveCap, 1);
 
@@ -6314,4 +6335,206 @@ test('form-page and post-submit stops save sanitized 0600 dialog-outline.json wi
   assert.equal(serialized.includes('full_name'), false);
   assert.equal(serialized.includes('Secret Link'), false);
   assert.equal(serialized.includes('extraTopField'), false);
+});
+
+test('ITviec site blocks (hard walls, timed-out/stopped/terminated checkWait, post-submit walls/check/code) pause only ITviec without affecting other sites', async () => {
+  const assertOnlyItviecPaused = (home, expectedKind) => {
+    const limits = normalizeLimits(readDocument(home, 'pending').limits);
+    assert.equal(limits.sitePauses.itviec?.kind, expectedKind, `expected itviec pause ${expectedKind}`);
+    const config = readDocument(home, 'config');
+    const itviecCtx = createItviecAttendedContext({
+      jobId: 'itviec:999',
+      runId: 'run-check',
+      lockId: 'lock-check',
+      sourceId: '999',
+      url: JOB_URL,
+    });
+    assert.equal(allowance({ config, limits, records: [], source: 'itviec', now: NOW, timeZone: TIME_ZONE, ignorePacing: true, itviecContext: itviecCtx }).ok, false);
+    assert.equal(allowance({ config, limits, records: [], source: 'greenhouse', now: NOW, timeZone: TIME_ZONE, ignorePacing: true }).ok, true);
+    assert.equal(allowance({ config, limits, records: [], source: 'lever', now: NOW, timeZone: TIME_ZONE, ignorePacing: true }).ok, true);
+    assert.equal(allowance({ config, limits, records: [], source: 'linkedin', now: '2026-06-15T10:00:00.000Z', timeZone: TIME_ZONE, ignorePacing: true }).ok, true);
+  };
+
+  // 1. Hard block wall detection in VM DOM + forwarding in READ_CONFIRMATION + immediate wall_stopped in hook
+  for (const [titleText, expectedWall] of [
+    ['429 Too Many Requests | ITviec', 'limit'],
+    ['Sorry, you have been blocked | ITviec', 'restriction'],
+    ['Please slow down | ITviec', 'speed'],
+    ['Automation detected | ITviec', 'automation-warning'],
+  ]) {
+    const { dir, home, job } = createItviecHome();
+    const ctx = buildPolicyFixture({ home, job, runId: `run-hard-${expectedWall}` });
+    try {
+      const rh = (ph, pay) => runItviecApplyHook({ phase: ph, stdinText: JSON.stringify(pay), env: { CV_APPLY_ITVIEC_APPLY_POLICY: ctx.policyPath }, nowMs: () => Date.parse(NOW) });
+      rh('pre', { session_id: 's-hw', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true } });
+      rh('post', { session_id: 's-hw', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true }, tool_response: {} });
+      rh('pre', { session_id: 's-hw', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {} });
+      rh('post', { session_id: 's-hw', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {}, tool_response: { tabId: 42 } });
+      rh('pre', { session_id: 's-hw', tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: JOB_URL } });
+      rh('post', { session_id: 's-hw', tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: JOB_URL }, tool_response: {} });
+      const ij = rh('pre', { session_id: 's-hw', tool_use_id: '4', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.INSPECT_JOB } });
+      const vmDom = buildVmDom({ url: JOB_URL, action: APPLY_LINK_URL, controls: [] });
+      vmDom.sandbox.document.title = titleText;
+      const { envelope, parsed } = runWrappedVmScript(ij.hookSpecificOutput.updatedInput.text, vmDom.sandbox);
+      assert.equal(parsed.wall, expectedWall, titleText);
+
+      const postRes = rh('post', {
+        session_id: 's-hw',
+        tool_use_id: '4',
+        tool_name: 'mcp__claude-in-chrome__javascript_tool',
+        tool_input: ij.hookSpecificOutput.updatedInput,
+        tool_response: chromeToolResponse(envelope, 42),
+      });
+      assert.match(postRes.systemMessage, /stopped for the rest of today/i);
+      const st = JSON.parse(readFileSync(ctx.stateFile, 'utf8'));
+      assert.equal(st.phase, 'wall_stopped');
+      assert.equal(st.checkWait, null);
+      assert.equal(st.sitePaused, true);
+      assertOnlyItviecPaused(home, expectedWall);
+    } finally {
+      try { releaseApplyLock(home, job.id, NOW, { runId: ctx.lock.runId, lockId: ctx.lock.lockId }); } catch {}
+      rmSync(ctx.dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 2. Live checkWait does NOT pause ITviec until timeout, user stop, or supervisor termination
+  {
+    const { dir, home, job } = createItviecHome();
+    const ctx = buildPolicyFixture({ home, job, runId: 'run-cw-stop' });
+    try {
+      const rh = (ph, pay) => runItviecApplyHook({ phase: ph, stdinText: JSON.stringify(pay), env: { CV_APPLY_ITVIEC_APPLY_POLICY: ctx.policyPath }, nowMs: () => Date.parse(NOW) });
+      rh('pre', { session_id: 's-cws', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true } });
+      rh('post', { session_id: 's-cws', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true }, tool_response: {} });
+      rh('pre', { session_id: 's-cws', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {} });
+      rh('post', { session_id: 's-cws', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {}, tool_response: { tabId: 42 } });
+      rh('pre', { session_id: 's-cws', tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: JOB_URL } });
+      rh('post', { session_id: 's-cws', tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: JOB_URL }, tool_response: {} });
+      const ij = rh('pre', { session_id: 's-cws', tool_use_id: '4', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.INSPECT_JOB } });
+      rh('post', {
+        session_id: 's-cws',
+        tool_use_id: '4',
+        tool_name: 'mcp__claude-in-chrome__javascript_tool',
+        tool_input: ij.hookSpecificOutput.updatedInput,
+        tool_response: scriptResponse({ wall: 'check', wallSign: 'title "Just a moment"', wallVisible: true, url: JOB_URL }),
+      });
+      // Still live in checkWait -> ITviec is NOT paused yet so user can clear it
+      assert.equal(normalizeLimits(readOptionalDocument(home, 'pending').limits).sitePauses.itviec, undefined);
+
+      // User types stop -> pauses ITviec as captcha
+      rh('prompt', { session_id: 's-cws', prompt: 'stop' });
+      assertOnlyItviecPaused(home, 'captcha');
+    } finally {
+      try { releaseApplyLock(home, job.id, NOW, { runId: ctx.lock.runId, lockId: ctx.lock.lockId }); } catch {}
+      rmSync(ctx.dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 3. Supervisor exit while checkWait is active records site pause via finalizeSupervisorSession
+  {
+    const { dir, home, job } = createItviecHome();
+    const ctx = buildPolicyFixture({ home, job, runId: 'run-cw-sup' });
+    try {
+      const rh = (ph, pay) => runItviecApplyHook({ phase: ph, stdinText: JSON.stringify(pay), env: { CV_APPLY_ITVIEC_APPLY_POLICY: ctx.policyPath }, nowMs: () => Date.parse(NOW) });
+      rh('pre', { session_id: 's-sup', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true } });
+      rh('post', { session_id: 's-sup', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true }, tool_response: {} });
+      rh('pre', { session_id: 's-sup', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {} });
+      rh('post', { session_id: 's-sup', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {}, tool_response: { tabId: 42 } });
+      rh('pre', { session_id: 's-sup', tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: JOB_URL } });
+      rh('post', { session_id: 's-sup', tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: JOB_URL }, tool_response: {} });
+      const ij = rh('pre', { session_id: 's-sup', tool_use_id: '4', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.INSPECT_JOB } });
+      rh('post', {
+        session_id: 's-sup',
+        tool_use_id: '4',
+        tool_name: 'mcp__claude-in-chrome__javascript_tool',
+        tool_input: ij.hookSpecificOutput.updatedInput,
+        tool_response: scriptResponse({ wall: 'check', wallSign: '#challenge-form', wallVisible: true, url: JOB_URL }),
+      });
+
+      const outcome = await runSupervisorProcess(ctx.policyPath, {
+        requireTty: false,
+        timeoutMs: 80,
+        closeGraceMs: 20,
+        pollMs: 15,
+        execVersion: () => ({ status: 0, stdout: '2.1.358' }),
+        listTools: () => ITVIEC_APPLY_REQUIRED_TOOLS,
+        spawnChild: () => fakeSupervisedChild({ pid: 99991, onKill: () => {} }),
+      });
+      assert.equal(outcome.outcome, 'stopped');
+      assert.equal(outcome.kind, 'check');
+      assert.equal(outcome.sitePaused, true);
+      const limits = normalizeLimits(readOptionalDocument(home, 'pending').limits);
+      assert.equal(limits.sitePauses.itviec?.kind, 'captcha');
+    } finally {
+      try { releaseApplyLock(home, job.id, NOW, { runId: ctx.lock.runId, lockId: ctx.lock.lockId }); } catch {}
+      rmSync(ctx.dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 4. Post-submit SUBMIT_FORM wall & READ_CONFIRMATION hard block wall / code pause ITviec only
+  for (const mode of ['submit-wall', 'confirm-block', 'confirm-code']) {
+    const { dir, home, job, pdfBytes } = createItviecHome();
+    const ctx = buildPolicyFixture({ home, job, runId: `run-post-${mode}` });
+    try {
+      const { runHook: rh } = advanceToReviewReady({ ...ctx, pdfBytes });
+      rh('prompt', { session_id: 'sess-1', prompt: 'send' });
+      const rc = rh('pre', { session_id: 'sess-1', tool_use_id: 'tu-rc', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.RECHECK_BEFORE_SUBMIT } });
+      rh('post', { session_id: 'sess-1', tool_use_id: 'tu-rc', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: rc.hookSpecificOutput.updatedInput, tool_response: scriptResponse(makeVerifiedSnapshot({ pdfBytes })) });
+      const sub = rh('pre', { session_id: 'sess-1', tool_use_id: 'tu-sub', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.SUBMIT_FORM } });
+
+      if (mode === 'submit-wall') {
+        rh('post', {
+          session_id: 'sess-1',
+          tool_use_id: 'tu-sub',
+          tool_name: 'mcp__claude-in-chrome__javascript_tool',
+          tool_input: sub.hookSpecificOutput.updatedInput,
+          tool_response: scriptResponse({ clicked: true, wall: 'check', wallSign: 'title "Just a moment"', wallVisible: true, url: APPLY_LINK_URL }),
+        });
+        assertOnlyItviecPaused(home, 'captcha');
+      } else {
+        rh('post', { session_id: 'sess-1', tool_use_id: 'tu-sub', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: sub.hookSpecificOutput.updatedInput, tool_response: scriptResponse({ clicked: true, url: APPLY_LINK_URL }) });
+        const conf = rh('pre', { session_id: 'sess-1', tool_use_id: 'tu-conf', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.READ_CONFIRMATION } });
+        if (mode === 'confirm-block') {
+          const vmDom = buildVmDom({ url: CONFIRM_URL, action: '', controls: [] });
+          vmDom.sandbox.document.title = '429 Too Many Requests | ITviec';
+          const { envelope, parsed } = runWrappedVmScript(conf.hookSpecificOutput.updatedInput.text, vmDom.sandbox);
+          assert.equal(parsed.wall, 'limit');
+          rh('post', {
+            session_id: 'sess-1',
+            tool_use_id: 'tu-conf',
+            tool_name: 'mcp__claude-in-chrome__javascript_tool',
+            tool_input: conf.hookSpecificOutput.updatedInput,
+            tool_response: chromeToolResponse(envelope, 42),
+          });
+          assertOnlyItviecPaused(home, 'limit');
+        } else {
+          rh('post', {
+            session_id: 'sess-1',
+            tool_use_id: 'tu-conf',
+            tool_name: 'mcp__claude-in-chrome__javascript_tool',
+            tool_input: conf.hookSpecificOutput.updatedInput,
+            tool_response: scriptResponse({
+              url: CONFIRM_URL,
+              title: 'Verify',
+              form: { found: false, id: '' },
+              submit: { present: false, visible: false, disabled: false, text: '' },
+              headings: ['Enter the verification code sent to your email'],
+              dialogs: [],
+              alerts: [],
+              codeInputs: 1,
+              sensitiveInputs: 0,
+              confirmation: { success: false, text: '', failure: false, failureText: '', formShown: false, inDescription: false, preExisting: false },
+            }),
+          });
+          assertOnlyItviecPaused(home, 'verification');
+        }
+      }
+    } finally {
+      try { releaseApplyLock(home, job.id, NOW, { runId: ctx.lock.runId, lockId: ctx.lock.lockId }); } catch {}
+      rmSync(ctx.dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
 });

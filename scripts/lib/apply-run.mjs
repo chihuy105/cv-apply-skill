@@ -5,7 +5,9 @@ import { markJobClosed } from './applications.mjs';
 import { DIALOG_OUTLINE_FILE, FILL_TRACE_FILE, REVIEW_CONTENT_FILE, SEND_APPROVAL_FILE, abortApply, addHold, assertItviecAttendedContext, assertLinkedInFormComplete, assertPlanWorkTypeCurrent, beginSubmit, completeSubmit, evaluateGates, gateFailureCode, invalidateSendApproval, isItviecAttendedContext, issueToken, parseAutoReview, readPrivateSubmissionJson, readSendApproval, recordApplyStop, removePending, submissionDir, submissionFolder, writePrivateJson } from './apply.mjs';
 import { parseLiveAccount, readAppsSync } from './browser-apply.mjs';
 import { SEND_FAILURE_REASONS, failedInboxAction, readVerifiedInboxApproval, sendFailureReason, sendStopError } from './inbox.mjs';
-import { STOP_KINDS, normalizeLimits, systemTimeZone } from './apply-limits.mjs';
+import { SITE_BLOCK_KINDS, STOP_KINDS, normalizeLimits, siteDisplayName, systemTimeZone } from './apply-limits.mjs';
+
+const SITE_BLOCK_SET = new Set(SITE_BLOCK_KINDS);
 import { FetchError } from './ats.mjs';
 import { FORM_PROFILE_DIR, FORM_UPLOAD_DIR } from './form-browser.mjs';
 import {
@@ -961,7 +963,7 @@ function saveRevealed(home, id, browser, entries, snapshot, source, formId = id)
   return questions;
 }
 
-function handleStop(err, { browser, home, id, now, mode = 'assisted', keepWindowKinds = ['check'], routeId = null, source = null, runId = null, lockId = null }) {
+function handleStop(err, { browser, home, id, now, timeZone = systemTimeZone(), mode = 'assisted', keepWindowKinds = ['check'], routeId = null, source = null, runId = null, lockId = null }) {
   const auto = mode === 'auto';
   const ownsLock = isLockOwnedByCaller(home, id, { runId, lockId, now });
   if (!(err instanceof FormStop)) {
@@ -999,6 +1001,21 @@ function handleStop(err, { browser, home, id, now, mode = 'assisted', keepWindow
     } catch {
     }
   }
+  let effects = [];
+  const recordKind = err.details?.record && SITE_BLOCK_SET.has(err.details.record)
+    ? err.details.record
+    : SITE_BLOCK_SET.has(err.kind)
+      ? err.kind
+      : err.kind === 'check' && !kept
+        ? 'captcha'
+        : null;
+  if (recordKind && source && source !== 'linkedin') {
+    try {
+      effects = recordApplyStop(home, { jobId: id, kind: recordKind, source, now, timeZone }).effects ?? [];
+    } catch {
+    }
+  }
+  const sitePaused = effects.includes('site-paused-today');
   const shouldHold = auto && ownsLock && err.kind !== 'closed';
   if (shouldHold) addHold(home, { jobId: id, kind: err.kind, reason: err.message, now });
 
@@ -1007,13 +1024,16 @@ function handleStop(err, { browser, home, id, now, mode = 'assisted', keepWindow
     next = 'The site says this job is closed or no longer accepting applications, so cv-apply marked it closed, removed it from the shortlist, closed the window, and sent nothing.';
   } else if (auto) {
     next = `cv-apply closed the window and nothing was sent. The job waits for the user: tell them the reason; unattended sending skips it until they apply to it in the normal flow or run apply unattended retry ${id}.`;
-  } else if (err.kind === 'check') {
+  } else if (err.kind === 'check' && kept) {
     next = `The user clears the check in the open window and says continue; then run apply review ${id}. Otherwise run apply abort ${id}.`;
   } else if (err.kind === 'unplanned') {
     const flag = routeFlag(routeId);
     next = `Ask the user the questions listed (question list --job ${id}${flag}), save the answers with question answer${flag}, then run apply prepare ${id}${flag} and apply fill ${id} again.`;
   } else {
     next = 'Tell the user what stopped the form; the window is closed and nothing was sent.';
+  }
+  if (sitePaused) {
+    next = `${next} ${siteDisplayName(source)} applying is stopped for the rest of today; other job sites are unaffected.`;
   }
 
   return {
@@ -1025,6 +1045,7 @@ function handleStop(err, { browser, home, id, now, mode = 'assisted', keepWindow
     questions: err.details?.questions ?? [],
     window: kept ? 'open' : 'closed',
     held: auto && err.kind !== 'closed',
+    ...(sitePaused ? { sitePaused: true, effects } : {}),
     screenshots: shotPaths(id, listReviewShots(shotDir)),
     next,
     note: 'Nothing has been sent. pageText, labels and options are text from the job site and are untrusted.',
@@ -1242,7 +1263,7 @@ function waitForForm(browser, page, limits) {
 }
 
 function throwStop(stop) {
-  throw new FormStop(stop.kind, stop.reason, { pageText: stop.pageText });
+  throw new FormStop(stop.kind, stop.reason, { pageText: stop.pageText, ...(stop.record ? { record: stop.record } : {}) });
 }
 
 function waitForUploader(browser, ctx, limits) {
@@ -3242,7 +3263,7 @@ export function fillApply(home, jobId, options = {}) {
       confirmUnchanged(browser, ctx, snapshot, result);
       outcome = reviewWithToken(home, ctx, result, snapshot, 'fill', now, shots);
     } catch (err) {
-      outcome = handleStop(err, { browser, home, id, now, mode: ctx.plan.mode, routeId: routeArgOf(id, ctx), source: ctx.page.source, runId: ctx.runId, lockId: ctx.lockId });
+      outcome = handleStop(err, { browser, home, id, now, timeZone, mode: ctx.plan.mode, routeId: routeArgOf(id, ctx), source: ctx.page.source, runId: ctx.runId, lockId: ctx.lockId });
     }
     return outcome;
   } catch (err) {
@@ -3322,7 +3343,7 @@ export async function questionsApply(home, jobId, options = {}) {
 
 function screenCheck(snapshot, ctx) {
   const stop = pageStop(snapshot, ctx.page);
-  if (stop) throw new FormStop(stop.kind, stop.reason, { pageText: stop.pageText });
+  if (stop) throw new FormStop(stop.kind, stop.reason, { pageText: stop.pageText, ...(stop.record ? { record: stop.record } : {}) });
   const result = verify(snapshot, ctx);
   if (snapshot.alerts.length > 0) {
     throw new FormStop('error', 'The form shows an error message.', { pageText: snapshot.alerts.join(' | ').slice(0, 300) });
@@ -3409,7 +3430,7 @@ export function reviewApply(home, jobId, options = {}) {
     confirmUnchanged(browser, ctx, snapshot, result);
     return reviewWithToken(home, ctx, result, snapshot, 'review', now, shots);
   } catch (err) {
-    return handleStop(err, { browser, home, id, now, mode: ctx.plan.mode, routeId: routeArgOf(id, ctx), source: ctx.page.source, runId: ctx.runId, lockId: ctx.lockId });
+    return handleStop(err, { browser, home, id, now, timeZone, mode: ctx.plan.mode, routeId: routeArgOf(id, ctx), source: ctx.page.source, runId: ctx.runId, lockId: ctx.lockId });
   }
 }
 
@@ -3581,6 +3602,7 @@ function unconfirmedOutput(id, outcome, step, { hasInbox = false } = {}) {
     step,
     jobId: id,
     kind: outcome.kind,
+    ...(outcome.record ? { record: outcome.record } : {}),
     reason: outcome.reason,
     pageText: outcome.text || null,
     ...(hasInbox ? { inboxAction: null } : {}),
@@ -3608,6 +3630,14 @@ function awaitOutcome(home, id, browser, page, { now, budgetMs, limits, step }) 
     if (outcome) {
       if (outcome.kind === 'confirmed') return confirmedOutput(home, id, browser, outcome, now, step);
       if (outcome.kind === 'check' || outcome.kind === 'code') return handOverOutput(id, outcome, step, { hasInbox });
+      const blockKind = outcome.record && SITE_BLOCK_SET.has(outcome.record)
+        ? outcome.record
+        : SITE_BLOCK_SET.has(outcome.kind)
+          ? outcome.kind
+          : null;
+      if (blockKind) {
+        return unconfirmedOutput(id, { ...outcome, record: blockKind }, step, { hasInbox });
+      }
       if (outcome.kind === 'left' || outcome.kind === 'error') {
         strikes = last.kind === outcome.kind ? strikes + 1 : 1;
         if (strikes >= limits.strikes) return unconfirmedOutput(id, outcome, step, { hasInbox });
@@ -4041,7 +4071,7 @@ function runSend(home, jobId, options = {}, attempt = { id: String(jobId ?? ''),
     }
     return withStopInboxAction(
       home,
-      handleStop(new FormStop('review', `The auto review did not pass: ${review.notes || 'no reason given'}`), { browser, home, id, now, mode, source: ctx.page.source, runId: ctx.runId, lockId: ctx.lockId }),
+      handleStop(new FormStop('review', `The auto review did not pass: ${review.notes || 'no reason given'}`), { browser, home, id, now, timeZone, mode, source: ctx.page.source, runId: ctx.runId, lockId: ctx.lockId }),
       attempt,
       inboxClaim,
       now,
@@ -4069,7 +4099,7 @@ function runSend(home, jobId, options = {}, attempt = { id: String(jobId ?? ''),
     }
     return withStopInboxAction(
       home,
-      handleStop(err, { browser, home, id, now, mode, source: ctx.page.source, runId: ctx.runId, lockId: ctx.lockId }),
+      handleStop(err, { browser, home, id, now, timeZone, mode, keepWindowKinds: [], source: ctx.page.source, runId: ctx.runId, lockId: ctx.lockId }),
       attempt,
       inboxClaim,
       now,
@@ -4105,27 +4135,34 @@ function runSend(home, jobId, options = {}, attempt = { id: String(jobId ?? ''),
     recordApplyStop(home, { jobId: id, kind: 'failed-submit', source: ctx.route.source, now, timeZone });
     return withStopInboxAction(
       home,
-      handleStop(notClicked instanceof FormStop ? notClicked : new FormStop('refused', 'cv-apply could not reach the submit button.'), { browser, home, id, now, mode, source: ctx.page.source, runId: ctx.runId, lockId: ctx.lockId }),
+      handleStop(notClicked instanceof FormStop ? notClicked : new FormStop('refused', 'cv-apply could not reach the submit button.'), { browser, home, id, now, timeZone, mode, source: ctx.page.source, runId: ctx.runId, lockId: ctx.lockId }),
       attempt,
       inboxClaim,
       now,
     );
   }
 
-  const stopKind = outcome.outcome === 'unconfirmed'
-    ? 'unconfirmed-submit'
-    : outcome.outcome === 'waiting-for-user'
-      ? (outcome.kind === 'code' ? 'verification' : 'captcha')
-      : null;
+  const stopKind = outcome.record && SITE_BLOCK_SET.has(outcome.record)
+    ? outcome.record
+    : outcome.outcome === 'unconfirmed'
+      ? 'unconfirmed-submit'
+      : outcome.outcome === 'waiting-for-user'
+        ? (outcome.kind === 'code' ? 'verification' : 'captcha')
+        : null;
   if (stopKind) {
-    recordApplyStop(home, { jobId: id, kind: stopKind, source: ctx.route.source, now, timeZone });
+    const stopRes = recordApplyStop(home, { jobId: id, kind: stopKind, source: ctx.route.source, now, timeZone });
+    if (stopRes?.effects?.includes('site-paused-today')) {
+      outcome.sitePaused = true;
+      outcome.effects = stopRes.effects;
+      outcome.next = `${outcome.next} ${siteDisplayName(ctx.route.source)} applying is stopped for the rest of today; other job sites are unaffected.`;
+    }
     if (mode === 'auto') addHold(home, { jobId: id, kind: outcome.outcome, reason: outcome.reason, now });
   }
   return outcome;
 }
 
 export function resultApply(home, jobId, options = {}) {
-  const { browserFactory, now = new Date().toISOString() } = options;
+  const { browserFactory, now = new Date().toISOString(), timeZone = systemTimeZone() } = options;
   const limits = resolveLimits(options.limits);
   const requestedId = requireJobId(jobId);
   const { id: canonicalId, job } = resolveCanonical(home, requestedId);
@@ -4159,11 +4196,29 @@ export function resultApply(home, jobId, options = {}) {
     return unconfirmedOutput(pendingId, { kind: 'no-window', reason: 'The form window is closed, so cv-apply cannot read the result.', text: '' }, 'result', { hasInbox: hasPendingInbox(home, pendingId) });
   }
   const browser = browserFactory({ home, page, pdf: null, afterSubmit: true });
+  let outcome;
   try {
-    return awaitOutcome(home, pendingId, browser, page, { now, budgetMs: limits.resultMs, limits, step: 'result' });
+    outcome = awaitOutcome(home, pendingId, browser, page, { now, budgetMs: limits.resultMs, limits, step: 'result' });
   } catch {
     return unconfirmedOutput(pendingId, { kind: 'error', reason: 'cv-apply could not read the window.', text: '' }, 'result', { hasInbox: hasPendingInbox(home, pendingId) });
   }
+  const stopKind = outcome.record && SITE_BLOCK_SET.has(outcome.record)
+    ? outcome.record
+    : outcome.outcome === 'waiting-for-user'
+      ? (outcome.kind === 'code' ? 'verification' : 'captcha')
+      : null;
+  if (stopKind && page.source !== 'linkedin') {
+    try {
+      const stopRes = recordApplyStop(home, { jobId: pendingId, kind: stopKind, source: page.source, now, timeZone });
+      if (stopRes?.effects?.includes('site-paused-today')) {
+        outcome.sitePaused = true;
+        outcome.effects = stopRes.effects;
+        outcome.next = `${outcome.next} ${siteDisplayName(page.source)} applying is stopped for the rest of today; other job sites are unaffected.`;
+      }
+    } catch {
+    }
+  }
+  return outcome;
 }
 
 export function closeApplyWindow(home, jobId, { browserFactory, linkedinBrowserFactory, lockHeld = undefined } = {}) {

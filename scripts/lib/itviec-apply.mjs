@@ -39,11 +39,37 @@ import {
 } from './apply.mjs';
 import {
   ITVIEC_ATTENDED_DAILY_CEILING,
+  SITE_BLOCK_KINDS,
   allowance,
   normalizeLimits,
   submittedRecords,
   systemTimeZone,
 } from './apply-limits.mjs';
+
+const SITE_BLOCK_SET = new Set(SITE_BLOCK_KINDS);
+const HARD_BLOCK_WALLS = Object.freeze(['limit', 'speed', 'restriction', 'automation-warning', 'unusual-activity', 'blocked']);
+const ITVIEC_HARD_BLOCK_RULES = Object.freeze([
+  {
+    kind: 'restriction',
+    re: /\bsorry,\s*you have been blocked\b|\byou have been blocked\b|\baccess denied\b|\b403\s+forbidden\b|\baccount\s+restricted\b|\btemporarily\s+(?:restricted|blocked|suspended)\b/i,
+  },
+  {
+    kind: 'automation-warning',
+    re: /\bautomated\s+tools?\b|\bautomation\s+detected\b|\bbot\s+detected\b|\bsuspicious\s+bot\b/i,
+  },
+  {
+    kind: 'limit',
+    re: /\b429\s+too many requests\b|\btoo many requests\b|\brate[-\s]?limit(?:ed|s)?\b|\bapplication limit\b|\bdaily limit\b/i,
+  },
+  {
+    kind: 'speed',
+    re: /\btoo\s+(?:fast|quickly)\b|\bslow down\b/i,
+  },
+  {
+    kind: 'unusual-activity',
+    re: /\bunusual activity\b|\bsuspicious activity\b/i,
+  },
+]);
 import { loadContext, readReviewContent, reviewWithToken, screenShaOf } from './apply-run.mjs';
 import { assertNoOpenBrowserApply, parseLiveAccount, readAppsSync } from './browser-apply.mjs';
 import { readDescriptionText } from './descriptions.mjs';
@@ -239,6 +265,12 @@ const ITVIEC_CHECK_REASON_CATALOG = Object.freeze({
   'page-wall-applied': 'ITviec reports you have already applied to this job',
   'page-wall-closed': 'ITviec reports this job is closed or expired',
   'page-wall-check': 'ITviec is showing a human verification check',
+  'page-wall-limit': 'ITviec reported a rate or application limit notice',
+  'page-wall-speed': 'ITviec asked to slow down',
+  'page-wall-restriction': 'ITviec blocked or restricted access',
+  'page-wall-blocked': 'ITviec blocked or restricted access',
+  'page-wall-automation-warning': 'ITviec warned about automated activity',
+  'page-wall-unusual-activity': 'ITviec reported unusual activity',
   'page-wall-prompt-injection': 'Page content triggered the prompt-injection safety stop',
   'confirmation-error': 'ITviec showed an error message after submit',
   'confirmation-left': 'After submit, the tab left the selected ITviec job pages',
@@ -246,6 +278,11 @@ const ITVIEC_CHECK_REASON_CATALOG = Object.freeze({
   'confirmation-check': 'After submit, ITviec showed a human verification check',
   'confirmation-code': 'After submit, ITviec asked for a verification code',
   'confirmation-sign-in': 'After submit, ITviec showed a sign-in page',
+  'confirmation-limit': 'After submit, ITviec reported a rate or application limit notice',
+  'confirmation-speed': 'After submit, ITviec asked to slow down',
+  'confirmation-restriction': 'After submit, ITviec blocked or restricted access',
+  'confirmation-automation-warning': 'After submit, ITviec warned about automated activity',
+  'confirmation-unusual-activity': 'After submit, ITviec reported unusual activity',
   'submit-not-confirmed': 'Submit click could not be verified or failed',
   'form-step-failed': 'An ITviec form step failed before completion',
 });
@@ -1110,7 +1147,16 @@ function buildSharedBrowserGuardHelpers({
   const preConfirmDisallowRe = new RegExp(${JSON.stringify(ITVIEC_DISALLOWED_CONFIRM_TEXT.source)}, ${JSON.stringify(ITVIEC_DISALLOWED_CONFIRM_TEXT.flags)});
   const expiredTitleRe = new RegExp(${JSON.stringify(ITVIEC_EXPIRED_TITLE_RE.source)}, ${JSON.stringify(ITVIEC_EXPIRED_TITLE_RE.flags)});
   const closedTitleRe = new RegExp(${JSON.stringify(ITVIEC_CLOSED_TITLE_RE.source)}, ${JSON.stringify(ITVIEC_CLOSED_TITLE_RE.flags)});
-  const CHECK_TEXT_RE = /(?:just a moment|verify you are human|checking (?:if the site connection is secure|your browser)|captcha|security check|attention required|access denied|403 forbidden|429 too many requests|sorry, you have been blocked|one more step)/i;
+  const BLOCK_WALL_RULES = [${ITVIEC_HARD_BLOCK_RULES.map((rule) => `{ kind: ${JSON.stringify(rule.kind)}, re: new RegExp(${JSON.stringify(rule.re.source)}, ${JSON.stringify(rule.re.flags)}) }`).join(', ')}];
+  const matchBlockRule = (txt) => {
+    if (!txt) return null;
+    for (const rule of BLOCK_WALL_RULES) {
+      const m = rule.re.exec(txt);
+      if (m) return { kind: rule.kind, match: m[0] };
+    }
+    return null;
+  };
+  const CHECK_TEXT_RE = /(?:just a moment|verify you are human|checking (?:if the site connection is secure|your browser)|captcha|security check|attention required|one more step)/i;
   const hasPreExistingConfirmation = () => {
     const nodes = queryAllSafe('[data-testid*="confirm"], [data-testid*="success"], .apply-success, .application-success, .alert-success');
     return nodes.some((n) => {
@@ -1145,9 +1191,21 @@ function buildSharedBrowserGuardHelpers({
       && !(typeof f.closest === 'function' && f.closest('header, nav, footer'))
       && Boolean(typeof f.querySelector === 'function' && f.querySelector('input[type="file"]'))
     ));
-    const hasJobHeading = Boolean(h1Shown && h1 && !/^(?:sign in|log in|đăng nhập)(?![\\p{L}\\p{N}])/iu.test(h1) && !CHECK_TEXT_RE.test(h1));
+    const hasJobHeading = Boolean(h1Shown && h1 && !/^(?:sign in|log in|đăng nhập)(?![\\p{L}\\p{N}])/iu.test(h1) && !matchBlockRule(h1) && !CHECK_TEXT_RE.test(h1));
     const hasConfirmBanner = ALLOW_CONFIRMATION_URL && hasPreExistingConfirmation();
     const hasNormalPageContent = hasJobHeading || hasAppForm || hasConfirmBanner;
+
+    const blockTitle = matchBlockRule(t);
+    if (blockTitle) return { kind: blockTitle.kind, sign: 'title "' + blockTitle.match + '"', visible: true };
+    const blockH1 = h1Shown ? matchBlockRule(h1) : null;
+    if (blockH1 && !hasAppForm) return { kind: blockH1.kind, sign: 'heading "' + blockH1.match + '"', visible: true };
+    for (const el of queryAllSafe('[role="dialog"], [role="alert"], .alert-danger, .error-message, .modal, .cf-turnstile, [data-cf-challenge], [id*="challenge"], [class*="challenge"], [id*="turnstile"], [class*="turnstile"], [id*="captcha"], [class*="captcha"]')) {
+      if (typeof el.closest === 'function' && el.closest('.job-description, .job-details')) continue;
+      if (!isElementVisible(el)) continue;
+      const txt = clip(el.innerText || el.textContent || '', 1000);
+      const blockOverlay = matchBlockRule(txt);
+      if (blockOverlay) return { kind: blockOverlay.kind, sign: 'visible block notice ("' + blockOverlay.match + '")', visible: true };
+    }
 
     const titleCheck = CHECK_TEXT_RE.exec(t);
     if (titleCheck) return { kind: 'check', sign: 'title "' + titleCheck[0] + '"', visible: true };
@@ -1157,7 +1215,12 @@ function buildSharedBrowserGuardHelpers({
     for (const sel of ['#cf-wrapper', '.cf-error-details', '#challenge-form', '#challenge-running', '#challenge-stage']) {
       const nodes = queryAllSafe(sel);
       if (nodes.length === 0) continue;
-      if (nodes.some((n) => isElementVisible(n))) return { kind: 'check', sign: sel, visible: true };
+      const visNode = nodes.find((n) => isElementVisible(n));
+      if (visNode) {
+        const blockCf = matchBlockRule(clip(visNode.innerText || visNode.textContent || '', 1000));
+        if (blockCf) return { kind: blockCf.kind, sign: sel + ' ("' + blockCf.match + '")', visible: true };
+        return { kind: 'check', sign: sel, visible: true };
+      }
       if (!hasNormalPageContent) return { kind: 'check', sign: sel, visible: false };
     }
 
@@ -1848,13 +1911,14 @@ ${buildSharedBrowserGuardHelpers({ expectedUrls, canonicalSlug, canonicalNumeric
   const fb = verifyFrameAndBase();
   if (!fb.ok) return JSON.stringify({ error: fb.error, failedCheck: fb.failedCheck || 'frame-and-base', url: String(location.href || ''), outline: collectPageOutline() });
   const earlyWall = checkWallIfOnItviecOrigin();
-  if (earlyWall && (earlyWall.wall === 'sign-in' || earlyWall.wall === 'check' || earlyWall.wall === 'prompt-injection')) {
+  const hardBlockWalls = new Set(['limit', 'speed', 'restriction', 'automation-warning', 'unusual-activity', 'blocked']);
+  if (earlyWall && (earlyWall.wall === 'sign-in' || earlyWall.wall === 'check' || earlyWall.wall === 'prompt-injection' || hardBlockWalls.has(earlyWall.wall))) {
     return JSON.stringify({
       url: earlyWall.url,
       title: clip(document.title, 300),
       failedCheck: 'page-wall-' + earlyWall.wall,
       outline: collectPageOutline(),
-      wall: earlyWall.wall === 'prompt-injection' ? 'prompt-injection' : undefined,
+      wall: (earlyWall.wall === 'prompt-injection' || hardBlockWalls.has(earlyWall.wall)) ? earlyWall.wall : undefined,
       wallSign: earlyWall.wallSign || undefined,
       wallVisible: typeof earlyWall.wallVisible === 'boolean' ? earlyWall.wallVisible : undefined,
       challenge: earlyWall.wall === 'check',
@@ -1885,7 +1949,7 @@ ${buildSharedBrowserGuardHelpers({ expectedUrls, canonicalSlug, canonicalNumeric
     url: loc.validUrl,
     title: clip(document.title, 300),
     outline: collectPageOutline(activeForms[0] || null),
-    wall: wall && wall.kind === 'prompt-injection' ? 'prompt-injection' : undefined,
+    wall: wall && (wall.kind === 'prompt-injection' || hardBlockWalls.has(wall.kind)) ? wall.kind : undefined,
     wallSign: wall ? wall.sign : undefined,
     wallVisible: wall ? wall.visible : undefined,
     challenge: Boolean(wall && wall.kind === 'check'),
@@ -2471,6 +2535,29 @@ function formatWallSignSuffix(sign, visible) {
   return ` (saw ${cleanSign}, ${visText})`;
 }
 
+function mapItviecSiteBlockKind(kind) {
+  if (kind === 'check') return 'captcha';
+  if (kind === 'blocked') return 'restriction';
+  if (kind === 'code') return 'verification';
+  return SITE_BLOCK_SET.has(kind) ? kind : null;
+}
+
+function recordItviecSiteBlock(policy, kind, nowIso) {
+  const mapped = mapItviecSiteBlockKind(kind);
+  if (!mapped) return [];
+  try {
+    return recordApplyStop(policy.home, {
+      jobId: policy.jobId,
+      kind: mapped,
+      source: 'itviec',
+      now: nowIso,
+      timeZone: policy.timeZone,
+    }).effects ?? [];
+  } catch {
+    return [];
+  }
+}
+
 function wallMessage(wallStatus, { sign = null, visible = null, detail = null, timedOut = false } = {}) {
   const signSuffix = formatWallSignSuffix(sign, visible);
   if (wallStatus === 'sign-in') {
@@ -2478,9 +2565,21 @@ function wallMessage(wallStatus, { sign = null, visible = null, detail = null, t
   }
   if (wallStatus === 'check') {
     if (timedOut) {
-      return `ITviec kept showing a human check${signSuffix} until the session limit ended; cv-apply stopped without trying to get past it and nothing was sent. ${HANDOFF_FALLBACK_HINT}`;
+      return `ITviec kept showing a human check${signSuffix} until the session limit ended; cv-apply stopped without trying to get past it, nothing was sent, and ITviec applying is stopped for the rest of today (other sites are unaffected). ${HANDOFF_FALLBACK_HINT}`;
     }
     return `ITviec showed a human check or block page${signSuffix}; cv-apply stopped without trying to get past it. ${HANDOFF_FALLBACK_HINT}`;
+  }
+  if (HARD_BLOCK_WALLS.includes(wallStatus)) {
+    const what = wallStatus === 'limit'
+      ? 'a rate or application limit notice'
+      : wallStatus === 'speed'
+        ? 'a speed limit notice'
+        : wallStatus === 'automation-warning'
+          ? 'an automation warning'
+          : wallStatus === 'unusual-activity'
+            ? 'an unusual-activity notice'
+            : 'a block or access-denied page';
+    return `ITviec showed ${what}${signSuffix}; cv-apply stopped without trying to get past it, and ITviec applying is stopped for the rest of today while other job sites are unaffected. ${HANDOFF_FALLBACK_HINT}`;
   }
   if (wallStatus === 'applied') {
     return 'ITviec says you have already applied to this job; nothing was sent.';
@@ -2654,6 +2753,10 @@ function endSessionEarly(policy, state, nowIso, how) {
     return next;
   }
   invalidateIfNeeded(policy, next, nowIso);
+  if (state.checkWait) {
+    const blockEffects = recordItviecSiteBlock(policy, 'captcha', nowIso);
+    if (blockEffects.includes('site-paused-today')) next.sitePaused = true;
+  }
   next.phase = 'stopped';
   next.stopReason = `The ITviec session ${how} ${sessionStepText(state)}; nothing was sent.`;
   return next;
@@ -2906,7 +3009,14 @@ export function runItviecApplyHook({
 
         invalidateIfNeeded(policy, state, nowIso);
         if (/^(?:stop|cancel|abort|dừng|hủy)$/i.test(normalizedPrompt.trim())) {
-          writeState({ ...state, checkWait: null, phase: 'stopped_by_user', stopReason: 'Stopped by user.' });
+          const blockEffects = state.checkWait && !state.submitted ? recordItviecSiteBlock(policy, 'captcha', nowIso) : [];
+          writeState({
+            ...state,
+            checkWait: null,
+            phase: 'stopped_by_user',
+            stopReason: 'Stopped by user.',
+            ...(blockEffects.includes('site-paused-today') ? { sitePaused: true } : {}),
+          });
         } else if (state.phase === 'review_ready' || state.phase === 'send_approved' || state.phase === 'rechecked_for_submit') {
           writeState({ ...state, checkWait: null, phase: 'stopped', stopReason: 'Approval invalidated by unexpected user message.' });
         } else if (state.checkWait && !state.submitted && !TERMINAL_HOOK_PHASES.has(state.phase)) {
@@ -3222,6 +3332,11 @@ export function runItviecApplyHook({
               const reason = wallMessage(wallKind, { sign: wallSign, visible: wallVisible, detail: wallDetail });
               const wallCheck = normalizeFailedCheck(`page-wall-${wallKind}`, 'submit-not-confirmed');
               markSubmitUncertain(policy, next, nowIso, wallKind, reason);
+              const blockEffects = recordItviecSiteBlock(policy, wallKind, nowIso);
+              if (blockEffects.includes('site-paused-today')) {
+                next.sitePaused = true;
+                next.submitOutcome.sitePaused = true;
+              }
               if (wallSign) next.submitOutcome.wallSign = wallSign;
               if (wallVisible !== null) next.submitOutcome.wallVisible = wallVisible;
               recordFormStopDiagnostic(policy, next, {
@@ -3233,7 +3348,7 @@ export function runItviecApplyHook({
               });
               writeState(next);
               return {
-                systemMessage: `${next.submitOutcome.reason} The submit remains pending until you confirm or remove it.`,
+                systemMessage: `${next.submitOutcome.reason}${next.sitePaused ? ' ITviec applying is stopped for the rest of today while other job sites are unaffected.' : ''} The submit remains pending until you confirm or remove it.`,
                 hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Never resend. Close only your tab with tabs_close_mcp.' },
               };
             }
@@ -3250,6 +3365,8 @@ export function runItviecApplyHook({
                 next.wallVisible = wallVisible;
                 next.wallDetail = null;
                 next.checkWait = null;
+                const blockEffects = recordItviecSiteBlock(policy, 'captcha', nowIso);
+                if (blockEffects.includes('site-paused-today')) next.sitePaused = true;
                 next.stopReason = wallMessage('check', { sign: wallSign, visible: wallVisible, timedOut: true });
                 if (FORM_AND_AFTER_MARKERS.has(marker)) {
                   recordFormStopDiagnostic(policy, next, {
@@ -3306,6 +3423,8 @@ export function runItviecApplyHook({
             next.wallSign = wallSign;
             next.wallVisible = wallVisible;
             next.wallDetail = wallDetail;
+            const blockEffects = recordItviecSiteBlock(policy, next.wallStatus, nowIso);
+            if (blockEffects.includes('site-paused-today')) next.sitePaused = true;
             next.stopReason = wallMessage(next.wallStatus, { sign: wallSign, visible: wallVisible, detail: wallDetail });
             if (next.wallStatus === 'closed') {
               try {
@@ -3762,8 +3881,11 @@ export function runItviecApplyHook({
               };
             }
             if (outcome.kind === 'check' || outcome.kind === 'code' || outcome.kind === 'sign-in') {
+              let sitePaused = false;
               if (outcome.kind === 'check' || outcome.kind === 'code') {
-                recordApplyStop(policy.home, { jobId: policy.jobId, kind: outcome.kind === 'code' ? 'verification' : 'captcha', source: 'itviec', now: nowIso, timeZone: policy.timeZone });
+                const stopEffects = recordItviecSiteBlock(policy, outcome.kind === 'code' ? 'verification' : 'captcha', nowIso);
+                sitePaused = stopEffects.includes('site-paused-today');
+                if (sitePaused) next.sitePaused = true;
               }
               const signNote = outcome.kind === 'check' ? formatWallSignSuffix(wallSign, wallVisible) : '';
               const outcomeReason = signNote ? `${outcome.reason}${signNote}` : outcome.reason;
@@ -3773,6 +3895,7 @@ export function runItviecApplyHook({
                 outcome: 'waiting-for-user',
                 kind: outcome.kind,
                 reason: outcomeReason,
+                ...(sitePaused ? { sitePaused: true } : {}),
                 ...(wallSign ? { wallSign } : {}),
                 ...(wallVisible !== null ? { wallVisible } : {}),
               };
@@ -3784,7 +3907,34 @@ export function runItviecApplyHook({
                 nowIso,
               });
               writeState(next);
-              return { systemMessage: outcomeReason, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Never resend. Close only your tab with tabs_close_mcp.' } };
+              const pauseNote = sitePaused ? ' ITviec applying is stopped for the rest of today while other job sites are unaffected.' : '';
+              return { systemMessage: `${outcomeReason}${pauseNote}`, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Never resend. Close only your tab with tabs_close_mcp.' } };
+            }
+            const blockKind = outcome.record && SITE_BLOCK_SET.has(outcome.record)
+              ? outcome.record
+              : SITE_BLOCK_SET.has(outcome.kind)
+                ? outcome.kind
+                : null;
+            if (blockKind) {
+              const slug = normalizeFailedCheck(`confirmation-${blockKind}`, 'confirmation-error');
+              markSubmitUncertain(policy, next, nowIso, blockKind, outcome.reason);
+              const blockEffects = recordItviecSiteBlock(policy, blockKind, nowIso);
+              if (blockEffects.includes('site-paused-today')) {
+                next.sitePaused = true;
+                next.submitOutcome.sitePaused = true;
+              }
+              recordFormStopDiagnostic(policy, next, {
+                step: 'read-confirmation',
+                failedChecks: [slug],
+                failedCheckReasons: [describeFailedCheck(slug)],
+                rawOutline: payload.outline,
+                nowIso,
+              });
+              writeState(next);
+              return {
+                systemMessage: `${outcome.reason}${next.sitePaused ? ' ITviec applying is stopped for the rest of today while other job sites are unaffected.' : ''} The submit remains pending until you confirm or remove it.`,
+                hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Never resend. Close only your tab with tabs_close_mcp.' },
+              };
             }
             if (outcome.kind === 'error' || outcome.kind === 'left' || next.confirmReads >= MAX_CONFIRM_READS) {
               const slug = normalizeFailedCheck(`confirmation-${outcome.kind}`, 'confirmation-waiting');
@@ -4147,6 +4297,12 @@ export function buildHookSettings(nodePath, hookScriptPath) {
 
 function finalizeSupervisorSession(policy, outcomeObj) {
   const nowIso = new Date().toISOString();
+  if (outcomeObj && outcomeObj.outcome === 'stopped' && outcomeObj.kind === 'check') {
+    const effects = recordItviecSiteBlock(policy, 'captcha', nowIso);
+    if (effects.includes('site-paused-today')) {
+      outcomeObj.sitePaused = true;
+    }
+  }
   try {
     invalidateSendApproval(policy.home, policy.jobId, { runId: policy.runId, lockId: policy.lockId, now: nowIso });
   } catch {}
@@ -4169,6 +4325,7 @@ function buildOutcomeFromHookState(policy, hookSnapshot, childExit = null) {
   const st = hookSnapshot?.state ?? null;
   const tabClosed = st?.tabClosed === true;
   const tabId = Number.isInteger(st?.tabId) ? st.tabId : null;
+  const sitePaused = st?.sitePaused === true || st?.submitOutcome?.sitePaused === true || Boolean(st?.checkWait && !st?.submitted);
   const base = {
     source: 'itviec',
     jobId: policy.jobId,
@@ -4200,6 +4357,7 @@ function buildOutcomeFromHookState(policy, hookSnapshot, childExit = null) {
       exitCode: 3,
       outcome: sub.outcome,
       kind: sub.kind ?? null,
+      ...(sitePaused ? { sitePaused: true } : {}),
       ...(sub.wallSign ? { wallSign: sub.wallSign } : {}),
       ...(typeof sub.wallVisible === 'boolean' ? { wallVisible: sub.wallVisible } : {}),
       ...diagnosticFields,
@@ -4249,6 +4407,7 @@ function buildOutcomeFromHookState(policy, hookSnapshot, childExit = null) {
       exitCode: 3,
       outcome: 'stopped',
       kind: st.wallStatus,
+      ...(sitePaused ? { sitePaused: true } : {}),
       wallSign: st.wallSign ?? null,
       wallVisible: typeof st.wallVisible === 'boolean' ? st.wallVisible : null,
       ...diagnosticFields,
@@ -4267,6 +4426,7 @@ function buildOutcomeFromHookState(policy, hookSnapshot, childExit = null) {
       exitCode: 3,
       outcome: 'stopped',
       kind: 'check',
+      ...(sitePaused ? { sitePaused: true } : {}),
       wallSign: sign,
       wallVisible: visible,
       ...diagnosticFields,
@@ -4298,6 +4458,7 @@ function buildOutcomeFromHookState(policy, hookSnapshot, childExit = null) {
     ...base,
     exitCode: 3,
     outcome: 'stopped',
+    ...(sitePaused ? { sitePaused: true } : {}),
     ...diagnosticFields,
     reason: st?.stopReason || fallbackReason,
     pendingPreserved: false,
@@ -4807,7 +4968,12 @@ async function defaultTerminalLauncher({ commandPath, policy, timeoutMs, closeGr
     }
     if (supervisorPid !== null && !processAlive(supervisorPid) && !existsSync(policy.outcomeFile)) {
       const hookSnapshot = readHookStateSnapshot(policy.stateFile);
-      return buildOutcomeFromHookState(policy, hookSnapshot, { timedOut: false });
+      const outcomeObj = buildOutcomeFromHookState(policy, hookSnapshot, { timedOut: false });
+      if (outcomeObj?.outcome === 'stopped' && outcomeObj?.kind === 'check') {
+        const effects = recordItviecSiteBlock(policy, 'captcha', new Date().toISOString());
+        if (effects.includes('site-paused-today')) outcomeObj.sitePaused = true;
+      }
+      return outcomeObj;
     }
     if (elapsed > timeoutMs + closeGraceMs + 5000) {
       if (supervisorPid !== null) {
@@ -4823,7 +4989,12 @@ async function defaultTerminalLauncher({ commandPath, policy, timeoutMs, closeGr
       if (existsSync(policy.outcomeFile)) {
         return JSON.parse(readFileSync(policy.outcomeFile, 'utf8'));
       }
-      return buildOutcomeFromHookState(policy, hookSnapshot, { timedOut: true });
+      const outcomeObj = buildOutcomeFromHookState(policy, hookSnapshot, { timedOut: true });
+      if (outcomeObj?.outcome === 'stopped' && outcomeObj?.kind === 'check') {
+        const effects = recordItviecSiteBlock(policy, 'captcha', new Date().toISOString());
+        if (effects.includes('site-paused-today')) outcomeObj.sitePaused = true;
+      }
+      return outcomeObj;
     }
     await new Promise((r) => setTimeout(r, 150));
   }

@@ -1775,13 +1775,26 @@ test('discover opens no LinkedIn job page when the daily cap is 0 or used up', a
   assert.equal(zero.summary.descriptions.jobPages.deferred, 2);
   assert.match(zero.summary.descriptions.jobPages.reason, /daily cap is 0/);
 
+  const homeOtherOnly = setupHome(t, { withLeader: false });
+  updateDocument(homeOtherOnly, 'config', (config) => {
+    config.autoSubmit.dailyCap = 1;
+    config.linkedinDetail = { perRun: 2 };
+  });
+  updateDocument(homeOtherOnly, 'applications', (doc) => {
+    doc.applications.push({ jobId: 'greenhouse:1', source: 'greenhouse', mode: 'assisted', submittedAt: FIXED_TIME, localDate: '2026-11-30' });
+  });
+  const otherNotExhaustedBrowser = makeFakeBrowser({ pagesByLocation: { Remote: { cardsHtml: flutterCards() }, Singapore: { cardsHtml: flutterCards() } }, jobPage: detailJobPage() });
+  const otherNotExhausted = await discover({ home: homeOtherOnly, agentBrowserVersion: MIN_AGENT_BROWSER, browserFactory: otherNotExhaustedBrowser.factory, sleep: async () => {}, random: () => 0.5, clock: () => new Date(FIXED_TIME), timeZone: 'UTC' });
+  assert.equal(otherNotExhaustedBrowser.calls.some((call) => call.method === 'open' && call.url.includes('/jobs/view/')), true);
+  assert.equal(otherNotExhausted.summary.descriptions.jobPages.opened, 2);
+
   const homeUsed = setupHome(t, { withLeader: false });
   updateDocument(homeUsed, 'config', (config) => {
     config.autoSubmit.dailyCap = 1;
     config.linkedinDetail = { perRun: 2 };
   });
   updateDocument(homeUsed, 'applications', (doc) => {
-    doc.applications.push({ jobId: 'greenhouse:1', mode: 'assisted', submittedAt: FIXED_TIME, localDate: '2026-11-30' });
+    doc.applications.push({ jobId: 'linkedin:999999', source: 'linkedin', mode: 'assisted', submittedAt: FIXED_TIME, localDate: '2026-11-30' });
   });
   const usedBrowser = makeFakeBrowser({ pagesByLocation: { Remote: { cardsHtml: flutterCards() }, Singapore: { cardsHtml: flutterCards() } }, jobPage: detailJobPage() });
   const used = await discover({ home: homeUsed, agentBrowserVersion: MIN_AGENT_BROWSER, browserFactory: usedBrowser.factory, sleep: async () => {}, random: () => 0.5, clock: () => new Date(FIXED_TIME), timeZone: 'UTC' });

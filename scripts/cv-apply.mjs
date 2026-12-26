@@ -34,6 +34,7 @@ import {
   recordConnector,
   removeFromBlocklist,
   removeBoard,
+  capStatus,
   removeBoardPreset,
   removeProfile,
   setApplicant,
@@ -239,7 +240,10 @@ const USAGE = `Usage: cv-apply <command>
   cv local remove <cvId>
   cv delete plan              (the list_cvs result, every list_job_applications page and the cvIds to remove as JSON on stdin; writes nothing)
   cv delete record            (the cvIds delete_cv deleted as JSON on stdin; deletes their generated PDFs)
-  cap set <n> [--accept-risk]
+  cap show                    (shows the separate daily limits for LinkedIn and other job sites, today's usage, and any site pause)
+  cap set <n> [--accept-risk] (sets both the LinkedIn and other-sites daily limits to <n>, 0 to 10)
+  cap set linkedin <n> [--accept-risk]  (sets only LinkedIn's daily limit, 0 to 10; LinkedIn's own ramp still applies)
+  cap set other <n> [--accept-risk]     (sets only the daily limit for other job sites such as ITviec, Greenhouse, Lever and Ashby, 0 to 10)
   detail set <n>              (most LinkedIn job pages one discovery run may open, 0 to 10, default 10; a run opens at most today's remaining applies plus 3)
   detail request <jobId>...   (queues up to 4 saved LinkedIn jobs to be read first on the next search run, within the same per-run limit and daily page budget)
   detail requests             (read-only: lists queued LinkedIn job-page read requests)
@@ -1345,9 +1349,22 @@ async function run(argv) {
       }
       throw usage();
     case 'cap':
-      if (sub !== 'set' || rest.length !== 1) throw usage();
-      print(updateDocument(home, 'config', (config) => setDailyCap(config, rest[0], values['accept-risk'] === true)));
-      return 0;
+      if ((sub === undefined || sub === 'show') && rest.length === 0) {
+        const config = readDocument(home, 'config');
+        const pending = readOptionalDocument(home, 'pending');
+        const applications = readOptionalDocument(home, 'applications');
+        print(capStatus({ config, pending, applications }));
+        return 0;
+      }
+      if (sub === 'set' && rest.length === 1) {
+        print(updateDocument(home, 'config', (config) => setDailyCap(config, rest[0], values['accept-risk'] === true, undefined, { target: 'all' })));
+        return 0;
+      }
+      if (sub === 'set' && rest.length === 2) {
+        print(updateDocument(home, 'config', (config) => setDailyCap(config, rest[1], values['accept-risk'] === true, undefined, { target: rest[0] })));
+        return 0;
+      }
+      throw usage();
     case 'detail':
       if (sub === 'set' && rest.length === 1) {
         print(updateDocument(home, 'config', (config) => setLinkedinDetail(config, rest[0])));

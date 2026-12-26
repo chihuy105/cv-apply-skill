@@ -954,9 +954,11 @@ test('8. Persisted destination routes resultApply, closeApplyWindow, and recordA
     (err) => err instanceof UserError && /Applying on Greenhouse is off/.test(err.message),
   );
 
-  // Pre-submit recordApplyStop and closeApplyWindow still target Greenhouse (not LinkedIn)
+  // Pre-submit recordApplyStop and closeApplyWindow still target Greenhouse (not LinkedIn), and Greenhouse pause resets the next day without affecting LinkedIn
   const stopRes = recordApplyStop(home, { jobId: 'linkedin:4000000070', kind: 'verification', now: NOW, timeZone: TZ });
   assert.equal(stopRes.effects.includes('linkedin-switched-off'), false);
+  assert.equal(stopRes.effects.includes('site-paused-today'), true);
+  assert.equal(readDocument(home, 'config').apply.linkedinOff, null);
 
   let formCloseCalled = false;
   let liCloseCalled = false;
@@ -969,11 +971,16 @@ test('8. Persisted destination routes resultApply, closeApplyWindow, and recordA
   assert.equal(formCloseCalled, true);
   assert.equal(liCloseCalled, false);
 
-  // Re-enable Greenhouse, re-fill, submit unconfirmed, then disable Greenhouse and confirm resultApply still routes to Greenhouse
+  // Re-enable Greenhouse, confirm Greenhouse is paused on NOW while next day resets, re-fill, submit unconfirmed, then disable Greenhouse and confirm resultApply still routes to Greenhouse
+  const NEXT_DAY = '2026-12-11T10:00:00.000Z';
   updateDocument(home, 'config', (config) => enableApply(config, 'greenhouse', false, NOW));
   abortApply(home, 'linkedin:4000000070', { now: NOW });
-  const filled2 = fillApply(home, 'linkedin:4000000070', { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
-  const sent2 = sendApply(home, 'linkedin:4000000070', { browserFactory: harness.factory, token: filled2.sendToken, account: LIVE_ACCOUNT, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+  assert.throws(
+    () => fillApply(home, 'linkedin:4000000070', { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 }),
+    (err) => err instanceof UserError && /Greenhouse applying is stopped for the rest of today/.test(err.message),
+  );
+  const filled2 = fillApply(home, 'linkedin:4000000070', { browserFactory: harness.factory, now: NEXT_DAY, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+  const sent2 = sendApply(home, 'linkedin:4000000070', { browserFactory: harness.factory, token: filled2.sendToken, account: LIVE_ACCOUNT, now: NEXT_DAY, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
   assert.equal(sent2.outcome, 'unconfirmed');
 
   updateDocument(home, 'config', (config) => disableApply(config, 'greenhouse'));
@@ -984,7 +991,7 @@ test('8. Persisted destination routes resultApply, closeApplyWindow, and recordA
     b.submit();
     return b;
   };
-  const resultRes = resultApply(home, 'greenhouse:660011', { browserFactory: confirmFactory, now: NOW, limits: FAST_LIMITS });
+  const resultRes = resultApply(home, 'greenhouse:660011', { browserFactory: confirmFactory, now: NEXT_DAY, limits: FAST_LIMITS });
   assert.equal(resultRes.outcome, 'sent');
   assert.equal(confirmHarness.openedUrls.length, 0);
 });
