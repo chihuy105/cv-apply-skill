@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { bindApplicationsAccount, buildMcpPayload, switchApplicationsAccount, syncApplication } from '../scripts/lib/applications.mjs';
-import { FILL_TRACE_FILE, REVIEW_CONTENT_FILE, SEND_APPROVAL_FILE, abortApply, beginSubmit, completeSubmit, issueToken, listPending, prepareApply, readSendApproval, readyApply, releaseHold, submissionDir } from '../scripts/lib/apply.mjs';
+import { DIALOG_OUTLINE_FILE, FILL_TRACE_FILE, REVIEW_CONTENT_FILE, SEND_APPROVAL_FILE, abortApply, beginSubmit, completeSubmit, issueToken, listPending, prepareApply, readSendApproval, readyApply, releaseHold, submissionDir } from '../scripts/lib/apply.mjs';
 import { closeApplyWindow, closeFormWindow, fillApply, questionsApply, readReviewContent, resultApply, reviewApply, sendApply } from '../scripts/lib/apply-run.mjs';
 import { BrowserError } from '../scripts/lib/discover.mjs';
 import { buildCvDecisionRecord } from '../scripts/lib/cv-match.mjs';
@@ -6324,23 +6324,28 @@ test('LinkedIn one-page phone verification stops on mismatch and required empty 
   }
 });
 
-test('LinkedIn one-page near misses keep the exact non-Review stop with zero fills or submits', (t) => {
-  const exactStop = "LinkedIn's last Easy Apply page is not its Review your application page; nothing was sent.";
+test('LinkedIn one-page near misses stop with named failed checks, plain reasons, and sanitized dialog-outline.json with zero fills or submits', (t) => {
   const cases = [
     {
       name: 'one page with extra question',
       order: ['near'],
       states: { near: linkedinOnePageRaw.replace('<footer>', '<div><label for="_r_q_">City*</label><input id="_r_q_" type="text" value=""></div><footer>') },
+      expectedChecks: ['no-extra-questions', 'no-unknown-controls'],
+      expectedReasons: ['1 extra question field (text)', 'an unexpected control: a text input in the dialog body'],
     },
     {
       name: 'one page with consent checkbox',
       order: ['near'],
       states: { near: linkedinOnePageRaw.replace('<footer>', '<div><input id="_r_c_" type="checkbox"><label for="_r_c_">I agree to the Privacy Policy</label></div><footer>') },
+      expectedChecks: ['no-extra-questions', 'no-unknown-controls'],
+      expectedReasons: ['1 extra question field (checkbox)', 'an unexpected control: a checkbox in the dialog body'],
     },
     {
       name: 'one page with Next and Submit application',
       order: ['near'],
       states: { near: linkedinOnePageRaw.replace('<footer>', '<footer><button type="button"><span>Next</span></button>') },
+      expectedChecks: ['single-footer-button', 'no-advance-or-back-button'],
+      expectedReasons: ['footer has 2 buttons instead of 1', 'page has a Next, Review, Continue or Back button'],
     },
     {
       name: 'two-page form whose second page has no Review heading (2/2 pages)',
@@ -6349,6 +6354,8 @@ test('LinkedIn one-page near misses keep the exact non-Review stop with zero fil
         contact: linkedinStates.contact,
         near: linkedinOnePageRaw.replace('1/1 pages', '2/2 pages'),
       },
+      expectedChecks: ['single-page-indicator', 'first-page'],
+      expectedReasons: ['page counter shows 2/2 pages instead of 1/1', 'not the first page of the Easy Apply dialog'],
     },
     {
       name: 'two-page form whose second page omits pages text and looks like Contact info',
@@ -6357,6 +6364,8 @@ test('LinkedIn one-page near misses keep the exact non-Review stop with zero fil
         contact: linkedinStates.contact,
         near: linkedinOnePageRaw.replace('<p componentkey="sduiA11y_screenStart">1/1 pages</p>', ''),
       },
+      expectedChecks: ['first-page'],
+      expectedReasons: ['not the first page of the Easy Apply dialog'],
     },
   ];
 
@@ -6370,8 +6379,144 @@ test('LinkedIn one-page near misses keep the exact non-Review stop with zero fil
     const res = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
     assert.equal(res.outcome, 'stopped', c.name);
     assert.equal(res.kind, 'mismatch', c.name);
-    assert.equal(res.reason, exactStop, c.name);
+    assert.ok(res.reason.startsWith("LinkedIn's last Easy Apply page is not its Review your application page ("), c.name);
+    assert.ok(res.reason.endsWith('); nothing was sent.'), c.name);
+    assert.deepEqual(res.failedChecks, c.expectedChecks, c.name);
+    assert.deepEqual(res.failedCheckReasons, c.expectedReasons, c.name);
+    assert.equal(res.reason, `LinkedIn's last Easy Apply page is not its Review your application page (${res.failedCheckReasons.join('; ')}); nothing was sent.`, c.name);
+    assert.equal(res.dialogOutlineFile, `submissions/${jobId.replace(':', '_')}/${DIALOG_OUTLINE_FILE}`, c.name);
+
+    const outlinePath = join(submissionDir(home, jobId), DIALOG_OUTLINE_FILE);
+    assert.equal(existsSync(outlinePath), true, c.name);
+    if (process.platform !== 'win32') {
+      assert.equal(statSync(outlinePath).mode & 0o777, 0o600, c.name);
+    }
+    const rawOutline = readFileSync(outlinePath, 'utf8');
+    const outline = JSON.parse(rawOutline);
+    assert.deepEqual(outline.failedChecks, c.expectedChecks, c.name);
+    assert.deepEqual(outline.failedCheckReasons, c.expectedReasons, c.name);
+    assert.ok(outline.summary && typeof outline.summary === 'object', c.name);
+    assert.ok(outline.tree && typeof outline.tree === 'object', c.name);
+    for (const forbidden of ['Alex Example', 'alex@example.com', '0123456789', 'Testland', 'Privacy Policy', 'City*']) {
+      assert.equal(rawOutline.includes(forbidden), false, `${c.name}: outline leaked "${forbidden}"`);
+    }
     assert.equal(harness.log.some((entry) => entry.op === 'fill' || entry.op === 'submit' || entry.op === 'upload'), false, c.name);
+  }
+});
+
+test('LinkedIn one-page handles standalone vs fixture-backed profile card links, clears stale dialog-outline.json, excludes it from evidence, and records outline on sendApply stop', (t) => {
+  // 1. Standalone <span role="link"> in profile card stops with plain reason and private outline not in evidence/MCP payload
+  {
+    const { home, jobId } = setupLinkedIn(t);
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const badHtml = linkedinOnePageLarionRaw
+      .replace('<span>Alex Example</span>', '<span role="link" tabindex="0">Alex Example</span>')
+      .replace('<footer>', '<a href="https://evil.example.com/?token=cvk_secret12345" role="link">Help</a><footer>');
+    const harness = createFakeLinkedInHarness({
+      order: ['near'],
+      states: { near: badHtml },
+    });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.outcome, 'stopped');
+    assert.equal(res.kind, 'mismatch');
+    assert.ok(res.failedChecks.includes('no-unknown-controls'));
+    assert.ok(res.failedCheckReasons.includes('an unexpected control: a link in the profile card'));
+    assert.ok(res.reason.includes('an unexpected control: a link in the profile card'));
+    assert.equal(res.dialogOutlineFile, `submissions/${jobId.replace(':', '_')}/${DIALOG_OUTLINE_FILE}`);
+
+    const outlinePath = join(submissionDir(home, jobId), DIALOG_OUTLINE_FILE);
+    const rawOutline = readFileSync(outlinePath, 'utf8');
+    for (const forbidden of ['Alex Example', 'alex@example.com', '0123456789', 'Testland', 'evil.example.com', 'cvk_secret12345']) {
+      assert.equal(rawOutline.includes(forbidden), false, `outline leaked "${forbidden}"`);
+    }
+
+    // Complete a subsequent valid run and confirm dialog-outline.json is cleared and never part of evidence or buildMcpPayload
+    const contPlan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(existsSync(outlinePath), true);
+    const goodHarness = createFakeLinkedInHarness({
+      order: ['one-page'],
+      states: { 'one-page': linkedinOnePageLarionRaw },
+    });
+    const discovery = fillApply(home, jobId, { linkedinBrowserFactory: goodHarness.factory, approvePlan: contPlan.planSha256, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(discovery.outcome, 'stopped');
+    assert.equal(discovery.kind, 'read');
+    assert.equal(existsSync(outlinePath), false);
+
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const filled = fillApply(home, jobId, { linkedinBrowserFactory: goodHarness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(filled.outcome, 'review');
+    assert.equal(existsSync(outlinePath), false);
+
+    const sent = sendApply(home, jobId, { account: LINKEDIN_ACCOUNT, linkedinBrowserFactory: goodHarness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(sent.outcome, 'sent');
+    const appsDoc = readDocument(home, 'applications');
+    const app = appsDoc.applications[0];
+    assert.equal(app.evidence.files.includes(DIALOG_OUTLINE_FILE), false);
+    const mcpPayload = buildMcpPayload(app, readDocument(home, 'jobs').jobs[jobId]);
+    assert.equal(JSON.stringify(mcpPayload).includes(DIALOG_OUTLINE_FILE), false);
+  }
+
+  // 2. Fixture-backed <a href>...<span role="link"> inside profile card succeeds through discovery + fill to review
+  {
+    const { home, jobId } = setupLinkedIn(t);
+    const fixtureCardHtml = linkedinOnePageLarionRaw.replace(
+      '<p><span>Alex Example</span></p>',
+      '<a href="https://www.linkedin.com/in/example/"><figure><img alt="Alex Example" src="https://example.com/photo.jpg"></figure><p><span role="link" tabindex="0">Alex Example</span></p></a>',
+    );
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const harness = createFakeLinkedInHarness({
+      order: ['one-page'],
+      states: { 'one-page': fixtureCardHtml },
+    });
+    const discovery = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(discovery.outcome, 'stopped');
+    assert.equal(discovery.kind, 'read');
+    assert.equal(loadForm(home, jobId).shape, LINKEDIN_ONE_PAGE_SHAPE);
+
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const filled = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(filled.outcome, 'review');
+    assert.equal(existsSync(join(submissionDir(home, jobId), DIALOG_OUTLINE_FILE)), false);
+  }
+
+  // 3. Tampered one-page dialog on sendApply returns failedChecks, failedCheckReasons, plain reason, and writes dialog-outline.json
+  {
+    const { home, jobId } = setupLinkedIn(t);
+    saveForm(home, jobId, {
+      jobId,
+      source: 'linkedin',
+      shape: LINKEDIN_ONE_PAGE_SHAPE,
+      formUrl: 'https://www.linkedin.com/jobs/view/4000000001/',
+      readFrom: 'https://www.linkedin.com/jobs/view/4000000001/',
+      fetchedAt: NOW,
+      fields: [],
+      standard: [],
+      onScreenOnly: [],
+      progress: { state: 'complete', complete: true, needs: null, step: { current: 1, total: 1 }, unsavable: false, updatedAt: NOW, completedAt: NOW },
+    });
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    let tamper = false;
+    const harness = createFakeLinkedInHarness({
+      order: ['one-page'],
+      states: { 'one-page': linkedinOnePageLarionRaw },
+      transformHtml: ({ html }) => (
+        tamper
+          ? html.replace('<footer>', '<div><input id="_r_c_" type="checkbox"><label for="_r_c_">I agree to Terms</label></div><footer>')
+          : html
+      ),
+    });
+    const filled = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(filled.outcome, 'review');
+    tamper = true;
+    const sent = sendApply(home, jobId, { account: LINKEDIN_ACCOUNT, linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(sent.outcome, 'stopped');
+    assert.equal(sent.kind, 'mismatch');
+    assert.deepEqual(sent.failedChecks, ['no-extra-questions', 'no-unknown-controls']);
+    assert.deepEqual(sent.failedCheckReasons, ['1 extra question field (checkbox)', 'an unexpected control: a checkbox in the dialog body']);
+    assert.ok(sent.reason.includes('1 extra question field (checkbox); an unexpected control: a checkbox in the dialog body'));
+    assert.equal(sent.dialogOutlineFile, `submissions/${jobId.replace(':', '_')}/${DIALOG_OUTLINE_FILE}`);
+    assert.equal(existsSync(join(submissionDir(home, jobId), DIALOG_OUTLINE_FILE)), true);
+    assert.equal(harness.log.some((entry) => entry.op === 'submit'), false);
   }
 });
 

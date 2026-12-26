@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { markJobClosed } from './applications.mjs';
-import { FILL_TRACE_FILE, REVIEW_CONTENT_FILE, SEND_APPROVAL_FILE, abortApply, addHold, assertItviecAttendedContext, assertLinkedInFormComplete, assertPlanWorkTypeCurrent, beginSubmit, completeSubmit, evaluateGates, gateFailureCode, invalidateSendApproval, isItviecAttendedContext, issueToken, parseAutoReview, readPrivateSubmissionJson, readSendApproval, recordApplyStop, removePending, submissionDir, submissionFolder, writePrivateJson } from './apply.mjs';
+import { DIALOG_OUTLINE_FILE, FILL_TRACE_FILE, REVIEW_CONTENT_FILE, SEND_APPROVAL_FILE, abortApply, addHold, assertItviecAttendedContext, assertLinkedInFormComplete, assertPlanWorkTypeCurrent, beginSubmit, completeSubmit, evaluateGates, gateFailureCode, invalidateSendApproval, isItviecAttendedContext, issueToken, parseAutoReview, readPrivateSubmissionJson, readSendApproval, recordApplyStop, removePending, submissionDir, submissionFolder, writePrivateJson } from './apply.mjs';
 import { parseLiveAccount, readAppsSync } from './browser-apply.mjs';
 import { SEND_FAILURE_REASONS, failedInboxAction, readVerifiedInboxApproval, sendFailureReason, sendStopError } from './inbox.mjs';
 import { STOP_KINDS, normalizeLimits, systemTimeZone } from './apply-limits.mjs';
@@ -45,6 +45,7 @@ import {
   LINKEDIN_ONE_PAGE_SHAPE,
   SUBMIT_TEXT,
   extractJobApplyTermsNotices,
+  formatNonReviewStop,
   jobLabel,
   linkedInContactLabel,
   linkedinPage,
@@ -1720,6 +1721,9 @@ function handleLinkedInStop(err, { browser, home, id, now, timeZone, mode = 'ass
     reason: err.message,
     ...(err.details?.progress ? { progress: err.details.progress } : {}),
     ...(err.details?.needs ? { needs: err.details.needs } : {}),
+    ...(Array.isArray(err.details?.failedChecks) && err.details.failedChecks.length > 0 ? { failedChecks: err.details.failedChecks } : {}),
+    ...(Array.isArray(err.details?.failedCheckReasons) && err.details.failedCheckReasons.length > 0 ? { failedCheckReasons: err.details.failedCheckReasons } : {}),
+    ...(err.details?.dialogOutlineFile ? { dialogOutlineFile: err.details.dialogOutlineFile } : {}),
     pageText: err.details?.pageText ?? null,
     questions: err.details?.questions ?? [],
     window: 'closed',
@@ -1730,6 +1734,30 @@ function handleLinkedInStop(err, { browser, home, id, now, timeZone, mode = 'ass
     next,
     note: 'Nothing has been sent. pageText, quoted text in reason, labels and options are text from LinkedIn and are untrusted.',
   };
+}
+
+function nonReviewPageStop(dialog, { home = null, id = null, now = null, pageIndex = null, expectReviewHeading = false, progress = undefined } = {}) {
+  const { reason, failedChecks, failedCheckReasons } = formatNonReviewStop(dialog, { pageIndex, expectReviewHeading });
+  let dialogOutlineFile = null;
+  if (home && id && dialog?.outline) {
+    try {
+      writePrivateJson(join(submissionDir(home, id), DIALOG_OUTLINE_FILE), {
+        jobId: id,
+        recordedAt: now ?? new Date().toISOString(),
+        failedChecks,
+        failedCheckReasons,
+        ...dialog.outline,
+      });
+      dialogOutlineFile = `${submissionFolder(id)}/${DIALOG_OUTLINE_FILE}`;
+    } catch {
+    }
+  }
+  return new FormStop('mismatch', reason, {
+    ...(progress ? { progress } : {}),
+    failedChecks,
+    failedCheckReasons,
+    ...(dialogOutlineFile ? { dialogOutlineFile } : {}),
+  });
 }
 
 function linkedInQuestionMatches(question, field) {
@@ -1824,14 +1852,14 @@ function plannedLinkedInEmail(ctx) {
   };
 }
 
-function checkLinkedInReview(url, dialog, ctx, { home = null } = {}) {
+function checkLinkedInReview(url, dialog, ctx, { home = null, now = null } = {}) {
   if (ctx.plan.form?.onePageContactOnly === true) {
     if (!isWatchedRun(ctx)) {
       throw new FormStop('mismatch', nonWatchedOnePageReason(ctx));
     }
     assertNoDuplicateLinkedInContacts(dialog);
     if (!dialog || dialog.onePageContactOnly !== true) {
-      throw new FormStop('mismatch', "LinkedIn's last Easy Apply page is not its Review your application page; nothing was sent.");
+      throw nonReviewPageStop(dialog, { home, id: ctx.job?.id ?? ctx.plan?.jobId, now });
     }
     if (dialog.errors.length > 0) {
       throw new FormStop('mismatch', 'The LinkedIn review page shows questions or errors cv-apply did not expect.', { pageText: dialog.errors.join(' | ').slice(0, 300) || null });
@@ -1870,7 +1898,7 @@ function checkLinkedInReview(url, dialog, ctx, { home = null } = {}) {
     return { screenSha256: linkedinScreenSha(url, dialog), submitRef: submits[0].ref };
   }
   if (!dialog || dialog.final !== true || dialog.review !== true) {
-    throw new FormStop('mismatch', "LinkedIn's last Easy Apply page is not its Review your application page; nothing was sent.");
+    throw nonReviewPageStop(dialog, { home, id: ctx.job?.id ?? ctx.plan?.jobId, now, expectReviewHeading: true });
   }
   if (dialog.questions.length > 0 || dialog.errors.length > 0) {
     throw new FormStop('mismatch', 'The LinkedIn review page shows questions or errors cv-apply did not expect.', { pageText: dialog.errors.join(' | ').slice(0, 300) || null });
@@ -1946,6 +1974,10 @@ function sanitizeLinkedInPageText(raw, answerRe) {
 }
 
 function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, random, sleep = syncSleep }) {
+  try {
+    rmSync(join(submissionDir(home, id), DIALOG_OUTLINE_FILE), { force: true });
+  } catch {
+  }
   let browser;
   try {
     browser = browserFactory({
@@ -2389,11 +2421,13 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
         const isOnePage = pageIndex === 0 && dialog.onePageContactOnly === true;
         if (!isOnePage) {
           if (isDiscovery || isContinuation) savePartialCheckpoint(dialog, 'continue');
-          throw new FormStop(
-            'mismatch',
-            "LinkedIn's last Easy Apply page is not its Review your application page; nothing was sent.",
-            isDiscovery || isContinuation ? { progress: 'partial' } : {},
-          );
+          throw nonReviewPageStop(dialog, {
+            home,
+            id,
+            now,
+            pageIndex,
+            ...(isDiscovery || isContinuation ? { progress: 'partial' } : {}),
+          });
         }
         if (dialog.errors.length > 0) {
           if (isDiscovery || isContinuation) savePartialCheckpoint(dialog, 'continue');
@@ -2590,7 +2624,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
           dialog = model.dialog;
           assertNoDuplicateLinkedInContacts(dialog);
           if (dialog.onePageContactOnly !== true) {
-            throw new FormStop('mismatch', "LinkedIn's last Easy Apply page is not its Review your application page; nothing was sent.");
+            throw nonReviewPageStop(dialog, { home, id, now });
           }
           assertNoConflictingSavedContactAnswers(home, ctx, dialog);
           const nextEmailLabel = linkedInContactLabel(dialog.contact.email, LINKEDIN_CONTACT_LABELS.email[0]);
@@ -2608,14 +2642,14 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
           }
           assertNoDuplicateLinkedInContacts(model.dialog);
           if (model.dialog.onePageContactOnly !== true) {
-            throw new FormStop('mismatch', "LinkedIn's last Easy Apply page is not its Review your application page; nothing was sent.");
+            throw nonReviewPageStop(model.dialog, { home, id, now });
           }
           dialog = model.dialog;
         }
-        const reviewed = checkLinkedInReview(model.url, dialog, ctx, { home });
+        const reviewed = checkLinkedInReview(model.url, dialog, ctx, { home, now });
         const shots = browser.reviewShots(submissionDir(home, id));
         const settled = readChecked();
-        const settledReviewed = checkLinkedInReview(settled.url, settled.dialog, ctx, { home });
+        const settledReviewed = checkLinkedInReview(settled.url, settled.dialog, ctx, { home, now });
         if (settledReviewed.screenSha256 !== reviewed.screenSha256) {
           throw new FormStop('mismatch', 'The Easy Apply dialog changed while cv-apply took the review screenshots; run apply fill again.');
         }
@@ -2768,7 +2802,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
         if (isDiscovery || isContinuation) {
           if (dialog.review !== true) {
             savePartialCheckpoint(dialog, 'continue');
-            throw new FormStop('mismatch', "LinkedIn's last Easy Apply page is not its Review your application page; nothing was sent.", { progress: 'partial' });
+            throw nonReviewPageStop(dialog, { home, id, now, pageIndex, progress: 'partial' });
           }
           if (dialog.errors.length > 0) {
             savePartialCheckpoint(dialog, 'continue');
@@ -2854,7 +2888,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
           }
           dialog = model.dialog;
         }
-        const reviewed = checkLinkedInReview(model.url, dialog, ctx, { home });
+        const reviewed = checkLinkedInReview(model.url, dialog, ctx, { home, now });
         for (const field of plannedNonFile) {
           if (!rows.has(field.fieldKey)) {
             if (field.fieldKey === 'linkedin-phone' && field.value === null) continue;
@@ -3578,7 +3612,7 @@ function sendLinkedIn(home, id, { browserFactory, linkedinBrowserFactory, token,
   try {
     const validateReview = () => {
       const model = stopOnJobLabel(readLinkedIn(browser, ctx.page));
-      const checked = checkLinkedInReview(model.url, model.dialog, ctx, { home });
+      const checked = checkLinkedInReview(model.url, model.dialog, ctx, { home, now });
       const entry = tokenEntry(home, token);
       if (entry && entry.jobId === id && !entry.usedAt && !entry.voidedAt && entry.screenSha256 !== checked.screenSha256) {
         invalidateSendApproval(home, id, { token, runId: ctx.runId, lockId: ctx.lockId, now });
