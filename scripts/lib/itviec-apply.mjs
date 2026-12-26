@@ -23,7 +23,7 @@ import { fileURLToPath } from 'node:url';
 import { markJobClosed } from './applications.mjs';
 import {
   DIALOG_OUTLINE_FILE,
-  MAX_PDF_BYTES,
+  ITVIEC_MAX_PDF_BYTES,
   abortApply,
   beginSubmit,
   completeSubmit,
@@ -37,6 +37,7 @@ import {
   submissionFolder,
   writePrivateJson,
 } from './apply.mjs';
+export { ITVIEC_MAX_PDF_BYTES };
 import {
   ITVIEC_ATTENDED_DAILY_CEILING,
   allowance,
@@ -85,8 +86,10 @@ import {
   withHookLock,
 } from './itviec-reader.mjs';
 import { employerFileName, isSafePdfName } from './local-cv.mjs';
+import { extractJobApplyTermsNotices } from './linkedin-apply.mjs';
 import { OUTLINE_SPEC, buildOutlineTree, sanitizeOutlinePayload } from './page-outline.mjs';
-import { classifyField, questionIdFor, requireJobId, saveForm } from './questions.mjs';
+import { classifyField, loadForm, questionIdFor, requireJobId, resolveForm, saveForm } from './questions.mjs';
+import { applicantOf } from './settings.mjs';
 import { findCanonicalJob, jobRoutes } from './sources.mjs';
 import {
   UserError,
@@ -186,6 +189,9 @@ const STANDARD_ROLE_RULES = [
   { role: 'cover_letter', re: /^(?:cover\s*letter|additional\s*information|message|note|thư\s*xin\s*việc|thư\s*giới\s*thiệu|lời\s*nhắn|ghi\s*chú)$/iu },
 ];
 
+const PLACEHOLDER_OPTION_RE = /^(?:select\s+level|search\s+language|select\s+language|select\s+an?\s+option|chọn\s+trình\s+độ|tìm\s+ngôn\s+ngữ|chọn\s+ngôn\s+ngữ|--\s*select\s*--|choose\s+an?\s+option)$/iu;
+const CONSENT_CHECKBOX_RE = /(?<![\p{L}\p{N}])(?:terms|privacy|policy|agree|consent|certif|attest|acknowledg|gdpr|nda|data\s*protection|arbitrat|điều\s*khoản|chính\s*sách\s*bảo\s*mật|bảo\s*vệ\s*dữ\s*liệu|xử\s*lý\s*dữ\s*liệu\s*cá\s*nhân|đồng\s*ý|chấp\s*thuận|cam\s*kết)(?![\p{L}\p{N}])/iu;
+
 const ITVIEC_CHECK_REASON_CATALOG = Object.freeze({
   'top-frame': 'Page is not the top-level browser frame',
   'frame-and-base': 'Document base address or frame target is unsafe',
@@ -222,7 +228,12 @@ const ITVIEC_CHECK_REASON_CATALOG = Object.freeze({
   'planned-controls-match': 'A planned form control is missing or its requirements or options changed',
   'attached-cv-matches': 'Attached CV file does not match the staged PDF filename or size',
   'supported-control-types': 'Application form requires an unsupported control type',
-  'trusted-prefill': 'Application form pre-filled a field with an untrusted or unexpected value',
+  'trusted-prefill': (detail) => (typeof detail === 'string' && detail.trim() ? `Application form pre-filled a field with an untrusted or unexpected value (${detail.trim()})` : 'Application form pre-filled a field with an untrusted or unexpected value'),
+  'cv-upload-mode-selected': 'Upload a new CV option is not selected; cv-apply never sends the CV already stored on ITviec',
+  'combobox-select-mismatch': 'Visible combobox display does not match the underlying select value',
+  'consent-checkbox': 'Application form contains a consent checkbox that cv-apply stops on and leaves to the user',
+  'field-maxlength-exceeded': 'Saved answer exceeds the form field maximum character length',
+  'pre-browser-missing-answers': 'Required ITviec applicant details or saved form answers are missing before opening Chrome',
   'named-required-controls': 'Application form has an unidentifiable required or pre-filled control',
   'labelled-required-questions': 'Application form has an unlabelled required question',
   'readable-choice-options': 'Required choice question has no readable options',
@@ -276,20 +287,320 @@ function normalizeFailedCheck(rawSlug, fallback = 'form-step-failed') {
   return Object.hasOwn(ITVIEC_CHECK_REASON_CATALOG, fallback) ? fallback : 'form-step-failed';
 }
 
-function describeFailedCheck(rawSlug, count = null) {
+function describeFailedCheck(rawSlug, countOrDetail = null) {
   const slug = normalizeFailedCheck(rawSlug);
   const entry = ITVIEC_CHECK_REASON_CATALOG[slug];
-  const safeCount = Number.isSafeInteger(count) && count >= 0 ? count : null;
-  return typeof entry === 'function' ? entry(safeCount) : entry;
+  if (typeof entry !== 'function') return entry;
+  if (typeof countOrDetail === 'string') return entry(countOrDetail);
+  const safeCount = Number.isSafeInteger(countOrDetail) && countOrDetail >= 0 ? countOrDetail : null;
+  return entry(safeCount);
 }
 
-function failCheck(slug, reason, count = null) {
+function failCheck(slug, reason, countOrDetail = null) {
   const failedCheck = normalizeFailedCheck(slug);
   return {
     ok: false,
     reason,
     failedCheck,
-    failedCheckReason: describeFailedCheck(failedCheck, count),
+    failedCheckReason: describeFailedCheck(failedCheck, countOrDetail),
+  };
+}
+
+export function itviecPhoneMatches(applicantPhone, screenPhone) {
+  const a = cleanTextLine(applicantPhone, 200);
+  const b = cleanTextLine(screenPhone, 200);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const digitsA = a.replace(/\D+/g, '');
+  const digitsB = b.replace(/\D+/g, '');
+  if (!digitsA || !digitsB) return false;
+  if (digitsA === digitsB) return true;
+  const toLocalVn = (d) => {
+    if (/^84\d{8,10}$/.test(d)) return `0${d.slice(2)}`;
+    if (/^0\d{8,10}$/.test(d)) return d;
+    return null;
+  };
+  const locA = toLocalVn(digitsA);
+  const locB = toLocalVn(digitsB);
+  return Boolean(locA && locB && locA === locB);
+}
+
+const ENGLISH_FLUENT_SET = new Set([
+  'fluent',
+  'nearly native',
+  'near native',
+  'near-native',
+  'nearly-native',
+  'professional',
+  'professional working',
+  'professional working proficiency',
+  'full professional',
+  'full professional proficiency',
+  'native',
+  'bilingual',
+  'native or bilingual',
+  'native or bilingual proficiency',
+  'native / bilingual',
+  'c2',
+]);
+const ENGLISH_ADVANCED_SET = new Set(['advanced', 'c1']);
+const ENGLISH_INTERMEDIATE_SET = new Set([
+  'intermediate',
+  'limited working',
+  'limited working proficiency',
+  'conversational',
+  'b1',
+  'b2',
+]);
+const ENGLISH_BASIC_SET = new Set(['basic', 'elementary', 'elementary proficiency', 'beginner', 'a1', 'a2']);
+
+export function mapEnglishLevelToItviec(rawValue, availableOptions = ['Basic', 'Intermediate', 'Advanced', 'Fluent']) {
+  if (typeof rawValue !== 'string') return { ok: false, reason: 'unmapped', rawValue };
+  const norm = rawValue
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[\u2010-\u2015]/g, '-')
+    .replace(/\s*\/\s*/g, ' / ')
+    .replace(/[.,;:]+$/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!norm) return { ok: false, reason: 'unmapped', rawValue };
+  let target = null;
+  if (ENGLISH_FLUENT_SET.has(norm)) target = 'Fluent';
+  else if (ENGLISH_ADVANCED_SET.has(norm)) target = 'Advanced';
+  else if (ENGLISH_INTERMEDIATE_SET.has(norm)) target = 'Intermediate';
+  else if (ENGLISH_BASIC_SET.has(norm)) target = 'Basic';
+  if (!target) return { ok: false, reason: 'unmapped', rawValue };
+  const opts = Array.isArray(availableOptions) ? availableOptions : [];
+  const matchedOption = opts.find((opt) => typeof opt === 'string' && opt.trim().toLowerCase() === target.toLowerCase()) ?? null;
+  if (!matchedOption) return { ok: false, reason: 'unmapped', rawValue };
+  return { ok: true, level: target, matchedOption };
+}
+
+const ENGLISH_PROMPT_RE = /(?<![\p{L}\p{N}])(?:english|tiếng\s*anh|tieng\s*anh)(?![\p{L}\p{N}])/iu;
+const ENGLISH_LEVEL_CUE_RE = /(?<![\p{L}\p{N}])(?:proficiency|level|fluency|fluent|language|trình\s*độ|trinh\s*do|thành\s*thạo|thanh\s*thao|ngoại\s*ngữ|ngoai\s*ngu|ngôn\s*ngữ|ngon\s*ngu|cefr)(?![\p{L}\p{N}])/iu;
+const ENGLISH_OPTION_CUE_RE = /^(?:fluent|nearly\s*native|near[- ]native|professional(?:\s+working(?:\s+proficiency)?)?|full\s+professional(?:\s+proficiency)?|native(?:\s*(?:or|\/)\s*bilingual(?:\s+proficiency)?)?|bilingual|limited\s+working(?:\s+proficiency)?|elementary(?:\s+proficiency)?|conversational|intermediate|advanced|basic|beginner|[abc][12])$/iu;
+
+function isEnglishProficiencyEntry(entry) {
+  const text = cleanTextLine(entry?.text ?? '', 500);
+  if (!text || !ENGLISH_PROMPT_RE.test(text)) return false;
+  if (/\byears?\s+(?:of\s+)?experience\b|\bhow\s+many\s+years\b/iu.test(text)) return false;
+  const bareEnglish = /^(?:english|tiếng\s*anh|tieng\s*anh)(?:\s*(?:level|proficiency|fluency))?$/iu.test(text.replace(/[?:*]+$/, '').trim());
+  if (bareEnglish || ENGLISH_LEVEL_CUE_RE.test(text)) return true;
+  const answers = Array.isArray(entry?.answers) ? entry.answers : [];
+  return answers.some((ans) => Array.isArray(ans?.options) && ans.options.some((opt) => typeof opt === 'string' && ENGLISH_OPTION_CUE_RE.test(opt.trim())));
+}
+
+export function resolveSavedEnglishForItviec(home, { jobId = null, levelOptions = ['Basic', 'Intermediate', 'Advanced', 'Fluent'] } = {}) {
+  let doc = null;
+  try {
+    doc = readOptionalDocument(home, 'questions');
+  } catch {
+    doc = null;
+  }
+  const bank = Array.isArray(doc?.questions) ? doc.questions : [];
+  const candidates = [];
+  for (const entry of bank) {
+    if (!isEnglishProficiencyEntry(entry)) continue;
+    const answers = Array.isArray(entry.answers) ? entry.answers : [];
+    for (const ans of answers) {
+      if (!ans || ans.source === 'ai-draft') continue;
+      if (ans.kind === 'yes-no') continue;
+      if (typeof ans.value !== 'string' || !ans.value.trim()) continue;
+      const valTrim = ans.value.trim();
+      if (/^(?:yes|no|true|false)$/i.test(valTrim)) continue;
+      const mapped = mapEnglishLevelToItviec(valTrim, levelOptions);
+      candidates.push({
+        rawValue: valTrim,
+        savedAt: typeof ans.savedAt === 'string' ? ans.savedAt : '',
+        ansJobId: typeof ans.jobId === 'string' ? ans.jobId : null,
+        mapped,
+      });
+    }
+  }
+  if (candidates.length === 0) {
+    return { status: 'missing' };
+  }
+  const jobCandidates = jobId ? candidates.filter((c) => c.ansJobId === jobId) : [];
+  const pool = jobCandidates.length > 0 ? jobCandidates : candidates;
+  const mappedLevels = new Set(pool.filter((c) => c.mapped.ok).map((c) => c.mapped.matchedOption));
+  const hasUnmapped = pool.some((c) => !c.mapped.ok);
+  const distinctValues = [...new Set(pool.map((c) => c.rawValue))];
+  if (mappedLevels.size === 0) {
+    const newest = [...pool].sort((a, b) => b.savedAt.localeCompare(a.savedAt))[0];
+    return {
+      status: 'unmapped',
+      rawValue: newest.rawValue,
+      reason: `Saved English proficiency answer "${newest.rawValue}" does not map cleanly to ITviec levels (${levelOptions.join(', ')}).`,
+    };
+  }
+  if (mappedLevels.size > 1 || (mappedLevels.size === 1 && hasUnmapped)) {
+    return {
+      status: 'ambiguous',
+      values: distinctValues,
+      reason: `Multiple conflicting saved English proficiency answers found (${distinctValues.join(', ')}); please confirm which ITviec level to use (${levelOptions.join(', ')}).`,
+    };
+  }
+  const sorted = [...pool].sort((a, b) => b.savedAt.localeCompare(a.savedAt));
+  const chosen = sorted[0];
+  return {
+    status: 'resolved',
+    language: 'English',
+    level: chosen.mapped.matchedOption,
+    rawValue: chosen.rawValue,
+    savedAt: chosen.savedAt,
+  };
+}
+
+export function checkItviecKnownMissingAnswers(home, jobId, { routeId = null } = {}) {
+  const blockingMissing = [];
+  const advisoryMissing = [];
+  let config = null;
+  try {
+    config = readOptionalDocument(home, 'config');
+  } catch {
+    config = null;
+  }
+  const applicant = applicantOf(config);
+  if (!applicant) {
+    blockingMissing.push({
+      fieldKey: 'applicant',
+      questionId: null,
+      label: 'Confirmed applicant details (Full name, Phone number)',
+      options: [],
+      reason: 'Confirmed applicant details are required before applying on ITviec.',
+    });
+  } else {
+    if (!cleanTextLine(applicant.firstName || '', 200) || !cleanTextLine(applicant.lastName || '', 200)) {
+      blockingMissing.push({
+        fieldKey: 'job_application[fullname]',
+        questionId: null,
+        label: 'Full name',
+        options: [],
+        reason: 'Confirmed applicant first or last name is missing.',
+      });
+    }
+    if (!cleanTextLine(applicant.phone || '', 200)) {
+      blockingMissing.push({
+        fieldKey: 'phone_number',
+        questionId: null,
+        label: 'Phone number',
+        options: [],
+        reason: 'Confirmed applicant phone number is missing.',
+      });
+    }
+  }
+
+  let hasSavedForm = false;
+  let resolved = null;
+  try {
+    resolved = resolveForm(home, jobId, { routeId });
+  } catch {
+    resolved = null;
+  }
+  if (resolved && resolved.source === 'itviec') {
+    hasSavedForm = true;
+    let savedForm = null;
+    try {
+      savedForm = loadForm(home, resolved.routeJobId ?? routeId ?? jobId);
+    } catch {
+      savedForm = null;
+    }
+    const questions = Array.isArray(resolved.questions) ? resolved.questions : [];
+    const englishFromBank = resolveSavedEnglishForItviec(home, { jobId });
+    const hasEnglishRow = questions.some((q) => /^languages\[\d+\]\[(language|level)\]$/i.test(String(q?.fieldKey || '')));
+    const resolvedEnglishCoversRow = hasEnglishRow && englishFromBank.status === 'resolved';
+
+    for (const q of questions) {
+      if (!q || q.required !== true) continue;
+      const isLangField = /^languages\[\d+\]\[(language|level)\]$/i.test(String(q.fieldKey || ''));
+      const saved = q.answer?.state === 'saved' && q.answer?.source !== 'ai-draft';
+      if (saved) continue;
+      if (isLangField && resolvedEnglishCoversRow) {
+        const langQ = questions.find((item) => /^languages\[\d+\]\[language\]$/i.test(String(item?.fieldKey || '')));
+        const langHasEnglishOpt = !langQ || (Array.isArray(langQ.options) && langQ.options.some((o) => String(o).toLowerCase() === 'english'));
+        if (langHasEnglishOpt) continue;
+      }
+      const opts = Array.isArray(q.options) ? q.options : [];
+      let reason = q.answer?.source === 'ai-draft' ? 'ITviec forbids AI-drafted answers; a manual answer is required.' : (q.answer?.reason || 'no-answer');
+      if (isLangField && englishFromBank.status !== 'resolved' && englishFromBank.reason) {
+        reason = englishFromBank.reason;
+      }
+      blockingMissing.push({
+        fieldKey: q.fieldKey,
+        questionId: q.questionId ?? null,
+        label: q.label,
+        options: opts,
+        reason,
+      });
+    }
+
+    for (const entry of Array.isArray(resolved.standard) ? resolved.standard : []) {
+      if (!entry || entry.required !== true) continue;
+      if (entry.role === 'itviec_profile_preset' && (entry.presetValue === null || entry.presetValue === undefined || entry.presetValue === '' || (Array.isArray(entry.presetValue) && entry.presetValue.length === 0))) {
+        blockingMissing.push({
+          fieldKey: entry.fieldKey,
+          questionId: null,
+          label: entry.label,
+          options: Array.isArray(entry.options) ? entry.options : [],
+          reason: 'Missing preset value on ITviec form.',
+        });
+      }
+      if (entry.role === 'itviec_english' && (entry.resolvedValue === null || entry.resolvedValue === undefined || entry.resolvedValue === '')) {
+        blockingMissing.push({
+          fieldKey: entry.fieldKey,
+          questionId: null,
+          label: entry.label,
+          options: Array.isArray(entry.options) ? entry.options : [],
+          reason: englishFromBank.reason || 'Missing saved English proficiency answer.',
+        });
+      }
+    }
+
+    for (const entry of Array.isArray(savedForm?.onScreenOnly) ? savedForm.onScreenOnly : []) {
+      if (entry && entry.required === true) {
+        blockingMissing.push({
+          fieldKey: entry.fieldKey ?? null,
+          questionId: null,
+          label: entry.label,
+          options: [],
+          reason: entry.reason || 'on-screen-only',
+        });
+      }
+    }
+  } else {
+    const englishFromBank = resolveSavedEnglishForItviec(home, { jobId });
+    if (englishFromBank.status !== 'resolved') {
+      advisoryMissing.push({
+        fieldKey: 'languages[0][level]',
+        questionId: null,
+        label: 'Foreign language level (English)',
+        options: ['Basic', 'Intermediate', 'Advanced', 'Fluent'],
+        reason: englishFromBank.reason
+          || 'No saved English proficiency answer found in questions.json; if your ITviec profile does not already have a language row preset, the form will ask for language and level (Basic, Intermediate, Advanced, Fluent).',
+      });
+    }
+  }
+
+  const parts = [];
+  if (blockingMissing.length > 0) {
+    parts.push(
+      `Missing required ITviec answer(s) before opening Chrome: ${blockingMissing.map((m) => {
+        const optText = Array.isArray(m.options) && m.options.length > 0 ? ` [options: ${m.options.slice(0, 12).join(', ')}${m.options.length > 12 ? ', ...' : ''}]` : '';
+        return `${cleanTextLine(m.label, 200)}${optText}`;
+      }).join('; ')}.`,
+    );
+  }
+  if (advisoryMissing.length > 0) {
+    parts.push(
+      `Pre-browser notice: ${advisoryMissing.map((a) => `${a.label} (${a.options.join(', ')}) — ${a.reason}`).join(' ')}`,
+    );
+  }
+  return {
+    hasSavedForm,
+    blockingMissing,
+    advisoryMissing,
+    summary: parts.join(' '),
   };
 }
 
@@ -509,7 +820,7 @@ function verifyStagedPdfRegularFile(cwdReal, stagedPdfPath, expectedSha256) {
     throw new UserError('Refusing staged CV PDF in unclean private workspace directory.');
   }
   const bytes = readFileSync(realFile);
-  if (bytes.length === 0 || bytes.length > MAX_PDF_BYTES) {
+  if (bytes.length === 0 || bytes.length > ITVIEC_MAX_PDF_BYTES) {
     throw new UserError('Staged CV PDF size is out of bounds.');
   }
   if (sha256Hex(bytes) !== expectedSha256) {
@@ -852,8 +1163,8 @@ function buildInspectedSchema(validUrl, validAction, payload) {
         fieldKey: cleanTextLine(c.name || c.id || '', 300),
         tag: cleanTextLine(c.tag || fallbackTag, 40).toLowerCase(),
         type: cType,
-        label: cleanTextLine(c.label || '', 300),
-        groupLabel: cleanTextLine(c.groupLabel || '', 300),
+        label: cleanTextLine(c.label || '', 2000),
+        groupLabel: cleanTextLine(c.groupLabel || '', 2000),
         required: c.required === true,
         valueOption: (cType === 'radio' || cType === 'checkbox') ? cleanTextLine(c.value || '', 200) : '',
         options: cleanTextLine(c.tag || fallbackTag, 40).toLowerCase() === 'select' && Array.isArray(c.options)
@@ -1223,6 +1534,14 @@ function buildSharedBrowserGuardHelpers({
   };
   const dangerRe = /(?<![\\p{L}\\p{N}])(?:pass(?:word|code|phrase)?|pwd|mật\\s*khẩu|mat\\s*khau|one\\s*time\\s*(?:code|password|passcode|pin)|otp|mã\\s*xác\\s*(?:minh|thực)|mã\\s*otp|ma\\s*otp|verification\\s*code|security\\s*code|auth\\s*code|pin\\s*code|cc\\s*number|card\\s*num(?:ber)?|credit\\s*card|debit\\s*card|cvv2?|cvc2?|thẻ\\s*tín\\s*dụng|số\\s*thẻ|so\\s*the|bank\\s*(?:account|routing)|iban|routing\\s*number|tài\\s*khoản\\s*ngân\\s*hàng|tai\\s*khoan\\s*ngan\\s*hang|billing|payment|thanh\\s*toán|thanh\\s*toan|cccd|cmnd|căn\\s*cước|chứng\\s*minh\\s*nhân\\s*dân|passport|hộ\\s*chiếu|social\\s*security|ssn|tax\\s*(?:id|code)|mã\\s*số\\s*thuế|api\\s*key|secret|sign\\s*(?:in|out|on)|log\\s*(?:in|out|on)|đăng\\s*(?:nhập|xuất)|create\\s*(?:an\\s*)?account|tạo\\s*tài\\s*khoản|delete\\s*account|xóa\\s*tài\\s*khoản)(?![\\p{L}\\p{N}])/iu;
   const sensitiveRe = /(?<![\\p{L}\\p{N}])(?:gender|race|ethnicity|veteran|disability|hispanic|latino|sexual\\s*orientation|pronouns?|lgbt|background|criminal|convict|felon|nda|gdpr|non\\s*compete|restrictive\\s*covenant|data\\s*protection|terms|privacy|policy|agree|consent|certif|attest|acknowledg|arbitrat|giới\\s*tính|dân\\s*tộc|tôn\\s*giáo|khuyết\\s*tật|hôn\\s*nhân|xu\\s*hướng\\s*tính\\s*dục|cựu\\s*chiến\\s*binh|lý\\s*lịch\\s*tư\\s*pháp|tiền\\s*án|tiền\\s*sự|án\\s*tích|kiểm\\s*tra\\s*lý\\s*lịch|điều\\s*khoản|chính\\s*sách\\s*bảo\\s*mật|bảo\\s*vệ\\s*dữ\\s*liệu|xử\\s*lý\\s*dữ\\s*liệu\\s*cá\\s*nhân|cam\\s*kết\\s*bảo\\s*mật|thỏa\\s*thuận\\s*bảo\\s*mật|không\\s*cạnh\\s*tranh|chấp\\s*thuận)(?![\\p{L}\\p{N}])/iu;
+  const consentCheckboxRe = /(?<![\\p{L}\\p{N}])(?:terms|privacy|policy|agree|consent|certif|attest|acknowledg|gdpr|nda|data\\s*protection|arbitrat|điều\\s*khoản|chính\\s*sách\\s*bảo\\s*mật|bảo\\s*vệ\\s*dữ\\s*liệu|xử\\s*lý\\s*dữ\\s*liệu\\s*cá\\s*nhân|đồng\\s*ý|chấp\\s*thuận|cam\\s*kết)(?![\\p{L}\\p{N}])/iu;
+  const placeholderOptRe = /^(?:select\\s+level|search\\s+language|select\\s+language|select\\s+an?\\s+option|chọn\\s+trình\\s+độ|tìm\\s+ngôn\\s+ngữ|chọn\\s+ngôn\\s+ngữ|--\\s*select\\s*--|choose\\s+an?\\s+option)$/iu;
+  const isPlaceholderOptText = (txt) => {
+    const clean = clip(txt, 200);
+    return !clean || placeholderOptRe.test(clean);
+  };
+  const policyActionCueRe = /(?:by\\s+(?:clicking|submitting|applying|sending)|when\\s+you\\s+(?:click|apply|submit|send)|applying\\s+means|bằng\\s+(?:cách|việc)\\s+(?:nhấn|gửi|ứng\\s+tuyển|nộp)|khi\\s+(?:nhấn|gửi|ứng\\s+tuyển|nộp)|terms\\s+(?:of\\s+use|of\\s+service|&\\s*conditions|and\\s+conditions)|privacy\\s+(?:policy|notice|statement)|điều\\s*khoản|chính\\s*sách\\s*bảo\\s*mật)/iu;
+  const policyLegalCueRe = /(?:terms|privacy|policy|personal\\s+data|data\\s+protection|agree|consent|acknowledge|điều\\s*khoản|chính\\s*sách|dữ\\s*liệu|đồng\\s*ý|chấp\\s*thuận)/iu;
   const safeSubmitLabelRe = /^(?:send\\s*my\\s*cv|send\\s*application|submit\\s*(?:application|cv)|apply(?:\\s*now)?|gửi\\s*cv(?:\\s*của\\s*tôi)?|gửi\\s*(?:đơn|hồ\\s*sơ)|ứng\\s*tuyển(?:\\s*ngay)?|nộp\\s*(?:cv|hồ\\s*sơ))$/iu;
   const labelOf = (form, el) => {
     const parts = [];
@@ -1240,12 +1559,143 @@ function buildSharedBrowserGuardHelpers({
     }
     if (!parts.length && el.getAttribute('aria-label')) parts.push(el.getAttribute('aria-label'));
     if (!parts.length && el.getAttribute('placeholder')) parts.push(el.getAttribute('placeholder'));
-    return clip(parts.join(' '), 1000);
+    return clip(parts.join(' '), 2000);
   };
   const groupLabelOf = (el) => {
     const fs = typeof el.closest === 'function' ? el.closest('fieldset') : null;
     const lg = fs && typeof fs.querySelector === 'function' ? fs.querySelector('legend') : null;
-    return lg ? clip(lg.innerText || lg.textContent || '', 1000) : '';
+    return lg ? clip(lg.innerText || lg.textContent || '', 2000) : '';
+  };
+  const isRadioInVisibleLabel = (el) => {
+    if (!el || String(el.tagName || '').toLowerCase() !== 'input') return false;
+    const t = String((typeof el.getAttribute === 'function' ? el.getAttribute('type') : '') || el.type || '').toLowerCase();
+    if (t !== 'radio') return false;
+    const wrap = typeof el.closest === 'function' ? el.closest('label') : null;
+    return Boolean(wrap && shown(wrap));
+  };
+  const cvChoiceRoleOf = (form, el) => {
+    if (!el || String(el.tagName || '').toLowerCase() !== 'input') return '';
+    const t = String((typeof el.getAttribute === 'function' ? el.getAttribute('type') : '') || el.type || '').toLowerCase();
+    if (t !== 'radio') return '';
+    const name = clip((typeof el.getAttribute === 'function' ? el.getAttribute('name') : '') || '', 200);
+    const wrap = typeof el.closest === 'function' ? el.closest('label') : null;
+    const txt = clip((wrap ? (wrap.innerText || wrap.textContent || '') : '') + ' ' + labelOf(form, el), 1000);
+    const hasFileSibling = Boolean(wrap && typeof wrap.querySelector === 'function' && wrap.querySelector('input[type="file"]'))
+      || Boolean(el.parentElement && typeof el.parentElement.querySelector === 'function' && el.parentElement.querySelector('input[type="file"]'));
+    if (hasFileSibling || /(?:upload\\s+a\\s+new\\s+cv|tải\\s+(?:lên\\s+)?cv\\s+mới)/iu.test(txt)) return 'upload-new';
+    if (/(?:use\\s+your\\s+current\\s+cv|sử\\s+dụng\\s+cv\\s+hiện\\s+tại|dùng\\s+cv\\s+hiện\\s+tại)/iu.test(txt)) return 'use-current';
+    if (name === 'selectCVRadio') {
+      const group = Array.from(form.querySelectorAll('input[type="radio"]')).filter((r) => clip((typeof r.getAttribute === 'function' ? r.getAttribute('name') : '') || '', 200) === 'selectCVRadio');
+      if (group.length === 2 && group[0] === el) return 'use-current';
+      if (group.length === 2 && group[1] === el) return 'upload-new';
+    }
+    return '';
+  };
+  const findComboboxWrapperForSelect = (form, selectEl) => {
+    if (!selectEl || String(selectEl.tagName || '').toLowerCase() !== 'select') return null;
+    const matchesComboInput = (n) => {
+      if (!n || String(n.tagName || '').toLowerCase() !== 'input') return false;
+      const r = typeof n.getAttribute === 'function' ? String(n.getAttribute('role') || '').toLowerCase() : '';
+      const ac = typeof n.getAttribute === 'function' ? String(n.getAttribute('aria-controls') || '') : '';
+      const ao = typeof n.getAttribute === 'function' ? String(n.getAttribute('aria-owns') || '') : '';
+      const nm = typeof n.getAttribute === 'function' ? String(n.getAttribute('name') || '') : '';
+      return r === 'combobox' || Boolean(ac || ao) || !nm;
+    };
+    const qsa = (node, sel) => (node && typeof node.querySelectorAll === 'function' ? Array.from(node.querySelectorAll(sel) || []) : []);
+    const qs = (node, sel) => (node && typeof node.querySelector === 'function' ? node.querySelector(sel) : null);
+    let wrapper = null;
+    const nextSib = selectEl.nextElementSibling || null;
+    if (nextSib && (
+      (typeof nextSib.matches === 'function' && nextSib.matches('.ts-wrapper, .choices, .select2'))
+      || Boolean(qs(nextSib, '[role="combobox"], [role="listbox"], .ts-control, .choices__inner, .select2-selection'))
+    )) {
+      wrapper = nextSib;
+    } else if (selectEl.parentElement && selectEl.parentElement !== form) {
+      const parent = selectEl.parentElement;
+      const siblingSelects = qsa(parent, 'select');
+      if (siblingSelects.length === 1) {
+        const hasComboChild = Boolean(qs(parent, '[role="combobox"], [role="listbox"], .ts-wrapper, .ts-control, .choices, .select2'));
+        const ctrlAttr = typeof parent.getAttribute === 'function' ? String(parent.getAttribute('data-controller') || '') : '';
+        if (hasComboChild || /(?:select|location|language)/i.test(ctrlAttr)) {
+          wrapper = parent;
+        }
+      }
+    }
+    if (!wrapper && selectEl.id) {
+      const linked = qsa(form, 'input[role="combobox"], input[aria-controls], input[aria-owns]').find((inp) => {
+        const ac = String((typeof inp.getAttribute === 'function' ? inp.getAttribute('aria-controls') : '') || '');
+        const ao = String((typeof inp.getAttribute === 'function' ? inp.getAttribute('aria-owns') : '') || '');
+        const ds = String((typeof inp.getAttribute === 'function' ? inp.getAttribute('data-select-id') : '') || '');
+        return ac.includes(selectEl.id) || ao.includes(selectEl.id) || ds === selectEl.id;
+      });
+      if (linked) {
+        wrapper = (typeof linked.closest === 'function' && linked.closest('.ts-wrapper, .choices, .select2, .form-floating, [data-controller]')) || linked.parentElement || null;
+      }
+    }
+    if (!wrapper) return null;
+    const inputs = qsa(wrapper, 'input').filter(matchesComboInput);
+    const comboInput = inputs.find((n) => typeof n.getAttribute === 'function' && n.getAttribute('role') === 'combobox') || inputs[0] || null;
+    return { wrapper, comboInput, inputs };
+  };
+  const readComboboxUiSelected = (comboInfo) => {
+    if (!comboInfo || !comboInfo.wrapper) return [];
+    const { wrapper, comboInput } = comboInfo;
+    const qsa = (node, sel) => (node && typeof node.querySelectorAll === 'function' ? Array.from(node.querySelectorAll(sel) || []) : []);
+    const chipText = (node) => {
+      if (!node || !shown(node)) return '';
+      if (typeof node.cloneNode === 'function') {
+        const clone = node.cloneNode(true);
+        if (typeof clone.querySelectorAll === 'function') {
+          for (const rem of Array.from(clone.querySelectorAll('a.remove, button.remove, button, [data-ts-item-remove], [aria-label*="remove" i], .choices__button, .select2-selection__choice__remove'))) {
+            if (typeof rem.remove === 'function') rem.remove();
+          }
+        }
+        return clip(clone.innerText || clone.textContent || '', 200);
+      }
+      return clip(node.innerText || node.textContent || '', 200);
+    };
+    const chips = qsa(wrapper, '.ts-control .item, .choices__list .choices__item--selectable, .select2-selection__choice, [data-selected-item]')
+      .map(chipText)
+      .filter((t) => !isPlaceholderOptText(t));
+    if (chips.length > 0) return chips;
+    const rendered = qsa(wrapper, '.select2-selection__rendered, [data-combobox-display]')
+      .filter((n) => shown(n) && !(typeof n.querySelector === 'function' && n.querySelector('.select2-selection__placeholder')))
+      .map(chipText)
+      .filter((t) => !isPlaceholderOptText(t));
+    if (rendered.length > 0) return rendered;
+    if (comboInput && shown(comboInput)) {
+      const inpVal = clip(comboInput.value || '', 200);
+      const inpPh = clip((typeof comboInput.getAttribute === 'function' ? comboInput.getAttribute('placeholder') : '') || '', 200);
+      if (inpVal && inpVal !== inpPh && !isPlaceholderOptText(inpVal)) {
+        return [inpVal];
+      }
+    }
+    return [];
+  };
+  const sameStringSet = (a, b) => {
+    const sa = new Set((Array.isArray(a) ? a : []).map((x) => clip(x, 200)).filter(Boolean));
+    const sb = new Set((Array.isArray(b) ? b : []).map((x) => clip(x, 200)).filter(Boolean));
+    return sa.size === sb.size && [...sa].every((x) => sb.has(x));
+  };
+  const canonicalItviecFieldLabel = (name, rawLabel) => {
+    if (rawLabel) return rawLabel;
+    if (name === 'preferred_work_locations[]') return 'Preferred work location';
+    if (name === 'job_expertise_id') return 'Job expertise';
+    const langMatch = /^languages\\[(\\d+)\\]\\[(language|level)\\]$/i.exec(name);
+    if (langMatch) {
+      const idx = Number.parseInt(langMatch[1], 10);
+      const base = langMatch[2].toLowerCase() === 'level' ? 'Foreign language level' : 'Foreign language';
+      return idx === 0 ? base : (base + ' (' + (idx + 1) + ')');
+    }
+    return rawLabel;
+  };
+  const isControlAccessibleInForm = (form, el) => {
+    if (shown(el) || isRadioInVisibleLabel(el)) return true;
+    if (String(el.tagName || '').toLowerCase() === 'select') {
+      const ci = findComboboxWrapperForSelect(form, el);
+      return Boolean(ci && ci.wrapper && shown(ci.wrapper));
+    }
+    return false;
   };
   const inspectAndValidateFormDom = ({ redactValues = false, requireEnabledSubmit = true } = {}) => {
     const earlyWall = checkWallIfOnItviecOrigin();
@@ -1265,11 +1715,14 @@ function buildSharedBrowserGuardHelpers({
     if (hasPreExistingConfirmation()) {
       return { error: 'ITviec already shows a pre-existing application confirmation banner.', failedCheck: 'no-preexisting-confirmation', preExistingConfirmation: true, url: locCheck.validUrl, outline: collectPageOutline() };
     }
-    const forms = Array.from(document.querySelectorAll('form')).filter((f) => shown(f) && !(typeof f.closest === 'function' && f.closest('header, nav, footer')) && Boolean(f.querySelector('input[type="file"]')));
-    if (forms.length !== 1) return { error: 'Expected exactly 1 visible application form, found ' + forms.length, failedCheck: 'single-application-form', url: locCheck.validUrl, formCount: forms.length, outline: collectPageOutline(forms[0] || null) };
-    const form = forms[0];
-    const allDocFiles = Array.from(document.querySelectorAll('input[type="file"]'));
-    if (allDocFiles.length !== 1) return { error: 'Expected exactly 1 file upload input on page, found ' + allDocFiles.length + '.', failedCheck: 'single-file-input', extraFileInputs: true, fileInputCount: allDocFiles.length, url: locCheck.validUrl, outline: collectPageOutline(form) };
+    const allVisibleFileForms = Array.from(document.querySelectorAll('form')).filter((f) => shown(f) && Boolean(typeof f.querySelector === 'function' && f.querySelector('input[type="file"]')));
+    const appForms = allVisibleFileForms.filter((f) => !(typeof f.closest === 'function' && f.closest('header, nav, footer')));
+    if (allVisibleFileForms.length !== 1 || appForms.length !== 1) {
+      return { error: 'Expected exactly 1 visible application form with a file upload input, found ' + allVisibleFileForms.length, failedCheck: 'single-application-form', url: locCheck.validUrl, formCount: allVisibleFileForms.length, outline: collectPageOutline(appForms[0] || null) };
+    }
+    const form = appForms[0];
+    const formFiles = Array.from(form.querySelectorAll('input[type="file"]')).filter((el) => String(el?.tagName || '').toLowerCase() === 'input' && String((typeof el.getAttribute === 'function' ? el.getAttribute('type') : '') || el.type || '').toLowerCase() === 'file');
+    if (formFiles.length !== 1) return { error: 'Expected exactly 1 file upload input inside the application form, found ' + formFiles.length + '.', failedCheck: 'single-file-input', extraFileInputs: true, fileInputCount: formFiles.length, url: locCheck.validUrl, outline: collectPageOutline(form) };
     const formId = clip(form.id || '', 200);
     for (const ext of Array.from(document.querySelectorAll('[form]'))) {
       const targetFormId = clip(ext.getAttribute('form') || '', 200);
@@ -1298,7 +1751,8 @@ function buildSharedBrowserGuardHelpers({
       if (hasInjection(hVal) || /https?:\\/\\//i.test(hVal)) {
         return { error: 'Suspicious hidden input value rejected.', failedCheck: 'hidden-inputs-safe', url: locCheck.validUrl, outline: collectPageOutline(form) };
       }
-      if (/(?:job|posting|position|job_slug)/i.test(hName) && hVal) {
+      const hInnerName = hName.replace(/^job_?application(?:\\[([^\\]]+)\\]|_(.*))$/i, '$1$2');
+      if (/(?:job|posting|position|job_slug)/i.test(hInnerName) && hVal) {
         const digitsMatch = /^\\d{1,12}$/.exec(hVal);
         if (digitsMatch && digitsMatch[0] !== CANONICAL_NUMERIC_ID) {
           return { error: 'Hidden job id mismatch on form.', failedCheck: 'hidden-job-match', hiddenJobMismatch: true, url: locCheck.validUrl, outline: collectPageOutline(form) };
@@ -1342,9 +1796,23 @@ function buildSharedBrowserGuardHelpers({
     if (rawControls.length > MAX_FORM_CONTROLS) {
       return { error: 'ITviec form exceeds maximum control limit (' + MAX_FORM_CONTROLS + ').', failedCheck: 'control-count-limit', controlCount: rawControls.length, url: locCheck.validUrl, outline: collectPageOutline(form) };
     }
+    const selectComboMap = new Map();
+    const pairedComboboxInputs = new Set();
+    for (const candidate of rawControls) {
+      if (String(candidate.tagName || '').toLowerCase() === 'select') {
+        const comboInfo = findComboboxWrapperForSelect(form, candidate);
+        if (comboInfo) {
+          selectComboMap.set(candidate, comboInfo);
+          for (const inp of comboInfo.inputs) pairedComboboxInputs.add(inp);
+        }
+      }
+    }
+    const noForeignCb = rawControls.find((n) => clip((typeof n.getAttribute === 'function' ? n.getAttribute('name') : '') || '', 200) === 'no_foreign_language') || null;
+    const noForeignChecked = Boolean(noForeignCb && noForeignCb.checked === true);
     const controls = [];
     const nonGroupKeys = new Map();
     for (const el of rawControls) {
+      if (pairedComboboxInputs.has(el)) continue;
       if ((typeof el.hasAttribute === 'function' && el.hasAttribute('form') && clip(el.getAttribute('form'), 200) !== formId) || (el.form && el.form !== form)) {
         return { error: 'Control claims foreign form owner.', failedCheck: 'control-form-owner', crossFormOwner: true, url: locCheck.validUrl, outline: collectPageOutline(form) };
       }
@@ -1353,11 +1821,23 @@ function buildSharedBrowserGuardHelpers({
       const tag = el.tagName.toLowerCase();
       const type = (el.getAttribute('type') || (tag === 'input' ? 'text' : tag)).toLowerCase();
       if (type === 'hidden' || type === 'submit' || type === 'button' || type === 'reset' || type === 'image') continue;
-      const isVisible = shown(el);
+      const comboInfo = tag === 'select' ? (selectComboMap.get(el) || null) : null;
+      const radioInLabel = isRadioInVisibleLabel(el);
+      const isVisible = shown(el) || radioInLabel || Boolean(comboInfo && comboInfo.wrapper && shown(comboInfo.wrapper));
       if (!isVisible && type !== 'file') continue;
       const name = clip(el.getAttribute('name') || el.id || '', 300);
-      const label = labelOf(form, el);
-      const groupLabel = groupLabelOf(el);
+      const cvChoiceRole = cvChoiceRoleOf(form, el);
+      let label = canonicalItviecFieldLabel(name, labelOf(form, el));
+      let groupLabel = groupLabelOf(el);
+      if (cvChoiceRole === 'use-current') {
+        label = 'Use your current CV';
+        groupLabel = 'CV upload option';
+      } else if (cvChoiceRole === 'upload-new') {
+        label = 'Upload a new CV';
+        groupLabel = 'CV upload option';
+      } else if (type === 'file' && (name === 'job_application[cv_local]' || /(?:upload\\s+a\\s+new\\s+cv|choose\\s+file|no\\s+file\\s+chosen)/iu.test(label))) {
+        label = 'Upload CV';
+      }
       const autocomplete = clip(el.getAttribute('autocomplete') || '', 60).toLowerCase();
       const placeholder = clip(el.getAttribute('placeholder') || '', 200);
       const combinedNorm = normTokens([label, groupLabel, name, el.id || '', autocomplete, placeholder].join(' '));
@@ -1367,13 +1847,20 @@ function buildSharedBrowserGuardHelpers({
       if (hasInjection(label) || hasInjection(groupLabel)) {
         return { error: 'Prompt injection detected inside ITviec form field label.', failedCheck: 'no-prompt-injection', wall: 'prompt-injection', url: locCheck.validUrl, outline: collectPageOutline(form) };
       }
-      const required = el.required === true || (typeof el.getAttribute === 'function' && el.getAttribute('aria-required') === 'true') || /\\*$/.test(label);
+      if (type === 'checkbox' && consentCheckboxRe.test(combinedNorm)) {
+        return { error: 'ITviec form contains a consent checkbox; cv-apply stops and leaves it to the user.', failedCheck: 'consent-checkbox', url: locCheck.validUrl, outline: collectPageOutline(form) };
+      }
+      const dataRuleReq = typeof el.getAttribute === 'function' && String(el.getAttribute('data-rule-required') || '').toLowerCase() === 'true';
+      let required = el.required === true || (typeof el.getAttribute === 'function' && el.getAttribute('aria-required') === 'true') || dataRuleReq || /\\*$/.test(label);
+      if (/^languages\\[\\d+\\]\\[level\\]$/i.test(name) && !noForeignChecked) {
+        required = true;
+      }
       const populated = type === 'checkbox' || type === 'radio'
         ? el.checked === true
         : type === 'file'
           ? Boolean(el.files && el.files.length > 0)
           : tag === 'select'
-            ? Array.from(el.options || []).some((o) => o.selected && String(o.value || '').trim() !== '')
+            ? Array.from(el.options || []).some((o) => o.selected && !o.disabled && String(o.value || '').trim() !== '' && !isPlaceholderOptText(o.text))
             : clip(el.value, 4000) !== '';
       if (sensitiveRe.test(combinedNorm)) {
         if (required || populated) {
@@ -1393,7 +1880,9 @@ function buildSharedBrowserGuardHelpers({
           nonGroupKeys.set(name, type);
         }
       }
-      const rawOptions = tag === 'select' ? Array.from(el.options || []).filter((o) => !o.disabled && String(o.value || '').trim() !== '') : [];
+      const rawOptions = tag === 'select'
+        ? Array.from(el.options || []).filter((o) => !o.disabled && String(o.value || '').trim() !== '' && !isPlaceholderOptText(o.text))
+        : [];
       if (rawOptions.length > MAX_SELECT_OPTIONS) {
         return { error: 'Select control "' + (label || name) + '" exceeds maximum option limit.', failedCheck: 'select-option-limit', url: locCheck.validUrl, outline: collectPageOutline(form) };
       }
@@ -1404,6 +1893,17 @@ function buildSharedBrowserGuardHelpers({
       const selected = tag === 'select'
         ? rawOptions.filter((o) => o.selected).map((o) => clip(o.text, 200))
         : [];
+      const hasCombobox = Boolean(comboInfo);
+      const uiSelected = hasCombobox ? readComboboxUiSelected(comboInfo) : [];
+      const comboboxSynced = hasCombobox ? sameStringSet(selected, uiSelected) : true;
+      if (hasCombobox && !comboboxSynced) {
+        return { error: 'Combobox display for "' + (label || name || 'select') + '" does not match underlying select value.', failedCheck: 'combobox-select-mismatch', url: locCheck.validUrl, outline: collectPageOutline(form) };
+      }
+      const rawMaxLenAttr = typeof el.getAttribute === 'function' ? (el.getAttribute('data-rule-maxlength') || el.getAttribute('maxlength')) : null;
+      const maxLength = rawMaxLenAttr !== null && /^\\d+$/.test(String(rawMaxLenAttr).trim()) ? Number.parseInt(String(rawMaxLenAttr).trim(), 10) : null;
+      const rawMaxItemsAttr = (typeof el.getAttribute === 'function' && el.getAttribute('data-location-selection-max-items-value'))
+        || (comboInfo && comboInfo.wrapper && typeof comboInfo.wrapper.getAttribute === 'function' ? comboInfo.wrapper.getAttribute('data-location-selection-max-items-value') : null);
+      const maxItems = rawMaxItemsAttr !== null && /^\\d+$/.test(String(rawMaxItemsAttr).trim()) ? Number.parseInt(String(rawMaxItemsAttr).trim(), 10) : null;
       const files = type === 'file' && el.files ? Array.from(el.files).slice(0, 10).map((f) => clip(f.name, 300)) : [];
       const fileSizes = type === 'file' && el.files ? Array.from(el.files).slice(0, 10).map((f) => Number(f.size) || 0) : [];
       controls.push({
@@ -1419,6 +1919,12 @@ function buildSharedBrowserGuardHelpers({
         disabled: el.disabled === true,
         ariaHidden: typeof el.getAttribute === 'function' && el.getAttribute('aria-hidden') === 'true',
         combobox: false,
+        hasCombobox,
+        comboboxSynced,
+        uiSelected,
+        cvChoiceRole,
+        ...(Number.isInteger(maxLength) && maxLength > 0 ? { maxLength } : {}),
+        ...(Number.isInteger(maxItems) && maxItems > 0 ? { maxItems } : {}),
         populated,
         value: redactValues || type === 'file' ? '' : clip(el.value, 4000),
         checked: el.checked === true,
@@ -1427,6 +1933,39 @@ function buildSharedBrowserGuardHelpers({
         options,
         selected,
       });
+    }
+    const policyNotices = [];
+    const seenNotices = new Set();
+    const policyCandidates = Array.from(form.querySelectorAll('p, small, span, div, li')).filter((n) => {
+      const nTag = String(n?.tagName || '').toLowerCase();
+      if (!nTag || ['input', 'select', 'textarea', 'button', 'label', 'option'].includes(nTag)) return false;
+      if (typeof n.closest === 'function' && n.closest('label, select, [role="listbox"], .ts-dropdown, [role="alert"], .error, .alert-danger')) return false;
+      return shown(n);
+    });
+    for (const node of policyCandidates) {
+      const rawTxt = clip(node.innerText || node.textContent || '', 1000);
+      if (!rawTxt || rawTxt.length < 15 || rawTxt === btn.text) continue;
+      const hasChildMatch = typeof node.querySelectorAll === 'function' && Array.from(node.querySelectorAll('p, small, span, div, li')).some((ch) => {
+        if (ch === node || !shown(ch)) return false;
+        const cTxt = clip(ch.innerText || ch.textContent || '', 1000);
+        return Boolean(cTxt && cTxt.length >= 15 && policyActionCueRe.test(cTxt) && policyLegalCueRe.test(cTxt));
+      });
+      if (hasChildMatch) continue;
+      for (const sentenceRaw of rawTxt.split(/(?<![0-9]\\.)(?<=[.!?])\\s+/)) {
+        const sentence = clip(sentenceRaw, 1000);
+        if (!sentence || sentence.length < 15) continue;
+        if (hasInjection(sentence)) {
+          return { error: 'Prompt injection detected inside ITviec policy notice.', failedCheck: 'no-prompt-injection', wall: 'prompt-injection', url: locCheck.validUrl, outline: collectPageOutline(form) };
+        }
+        if (!policyActionCueRe.test(sentence) || !policyLegalCueRe.test(sentence)) continue;
+        const key = sentence.toLowerCase();
+        if (!seenNotices.has(key)) {
+          seenNotices.add(key);
+          policyNotices.push(sentence);
+          if (policyNotices.length >= 10) break;
+        }
+      }
+      if (policyNotices.length >= 10) break;
     }
     const headings = Array.from(form.querySelectorAll('h1, h2, h3, h4, legend')).slice(0, 10).map((h) => clip(h.innerText || h.textContent || '', 300)).filter(Boolean);
     const alerts = Array.from(form.querySelectorAll('[role="alert"], .error, .alert-danger')).filter((n) => shown(n)).slice(0, 10).map((n) => clip(n.innerText || n.textContent || '', 300)).filter(Boolean);
@@ -1443,6 +1982,7 @@ function buildSharedBrowserGuardHelpers({
         submit: { present: true, visible: true, disabled: btn.disabled, text: btn.text },
         headings,
         alerts,
+        policyNotices,
         controls,
         sensitiveInputs: 0,
       },
@@ -1597,6 +2137,7 @@ function expectedFillPlanSpec(plan) {
     items: fields.map((f) => ({
       fieldKey: f.fieldKey,
       kind: f.kind,
+      origin: f.origin ?? '',
       required: Boolean(f.required),
       options: Array.isArray(f.options) ? f.options : [],
       value: f.value ?? null,
@@ -1636,29 +2177,33 @@ ${buildSharedBrowserGuardHelpers({ expectedUrls, canonicalSlug, canonicalNumeric
   }
   let targetFileEl = null;
   if (spec.fileKey) {
-    const fileCtrls = Array.from(form.querySelectorAll('input[type="file"]')).filter((el) => clip(el.getAttribute('name') || el.id || '', 300) === spec.fileKey);
+    const fileCtrls = Array.from(form.querySelectorAll('input[type="file"]')).filter((el) => String(el?.tagName || '').toLowerCase() === 'input' && String((typeof el.getAttribute === 'function' ? el.getAttribute('type') : '') || el.type || '').toLowerCase() === 'file' && clip(el.getAttribute('name') || el.id || '', 300) === spec.fileKey);
     if (fileCtrls.length !== 1) {
       return JSON.stringify({ error: 'Expected CV file control is missing before fill.', failedCheck: 'file-input-present', url: inspected.snapshot.url, outline: inspected.outline });
     }
     targetFileEl = fileCtrls[0];
   } else {
-    const fileCtrls = Array.from(form.querySelectorAll('input[type="file"]'));
+    const fileCtrls = Array.from(form.querySelectorAll('input[type="file"]')).filter((el) => String(el?.tagName || '').toLowerCase() === 'input' && String((typeof el.getAttribute === 'function' ? el.getAttribute('type') : '') || el.type || '').toLowerCase() === 'file');
     if (fileCtrls.length !== 1) {
       return JSON.stringify({ error: 'Expected CV file control is missing before fill.', failedCheck: 'file-input-present', url: inspected.snapshot.url, outline: inspected.outline });
     }
     targetFileEl = fileCtrls[0];
   }
-  const matchControls = (key) => Array.from(form.querySelectorAll('input, select, textarea')).filter((el) => clip(el.getAttribute('name') || el.id || '', 300) === key && shown(el));
+  const matchControls = (key) => Array.from(form.querySelectorAll('input, select, textarea')).filter((el) => clip(el.getAttribute('name') || el.id || '', 300) === key && isControlAccessibleInForm(form, el));
   for (const item of spec.items) {
     const list = matchControls(item.fieldKey);
     if (list.length === 0) return JSON.stringify({ error: 'Missing control for ' + item.fieldKey, failedCheck: 'planned-controls-match', url: inspected.snapshot.url, outline: inspected.outline });
     const first = list[0];
-    const isDomReq = first.required === true || (typeof first.getAttribute === 'function' && first.getAttribute('aria-required') === 'true');
+    const isCvGroup = list.some((c) => Boolean(cvChoiceRoleOf(form, c)));
+    const isDataRuleReq = typeof first.getAttribute === 'function' && String(first.getAttribute('data-rule-required') || '').toLowerCase() === 'true';
+    const noForeignNode = form.querySelector ? form.querySelector('input[name="no_foreign_language"]') : null;
+    const isLangLevelReq = /^languages\\[\\d+\\]\\[level\\]$/i.test(item.fieldKey) && !(noForeignNode && noForeignNode.checked === true);
+    const isDomReq = first.required === true || (typeof first.getAttribute === 'function' && first.getAttribute('aria-required') === 'true') || isDataRuleReq || isLangLevelReq || isCvGroup;
     if (Boolean(item.required) !== isDomReq && item.required && !/\\*$/.test(labelOf(form, first))) {
       return JSON.stringify({ error: 'Required state changed for ' + item.fieldKey, failedCheck: 'planned-controls-match', url: inspected.snapshot.url, outline: inspected.outline });
     }
     if (first.tagName === 'SELECT' && item.options.length > 0) {
-      const domOpts = Array.from(first.options || []).filter((o) => !o.disabled && String(o.value || '').trim() !== '').map((o) => clip(o.text, 200));
+      const domOpts = Array.from(first.options || []).filter((o) => !o.disabled && String(o.value || '').trim() !== '' && !isPlaceholderOptText(o.text)).map((o) => clip(o.text, 200));
       if (domOpts.join('|') !== item.options.join('|')) {
         return JSON.stringify({ error: 'Select options changed for ' + item.fieldKey, failedCheck: 'planned-controls-match', url: inspected.snapshot.url, outline: inspected.outline });
       }
@@ -1672,18 +2217,134 @@ ${buildSharedBrowserGuardHelpers({ expectedUrls, canonicalSlug, canonicalNumeric
     el.dispatchEvent(new Event('input', { bubbles: true }));
     el.dispatchEvent(new Event('change', { bubbles: true }));
   };
+  const findDropdownOptions = (selectEl, comboInfo) => {
+    const seen = new Set();
+    const out = [];
+    const addFrom = (root) => {
+      if (!root || typeof root.querySelectorAll !== 'function') return;
+      for (const n of Array.from(root.querySelectorAll('[role="option"], .option, .choices__item--choice, .select2-results__option') || [])) {
+        if (n && !seen.has(n)) {
+          seen.add(n);
+          out.push(n);
+        }
+      }
+    };
+    if (comboInfo && comboInfo.comboInput && typeof comboInfo.comboInput.getAttribute === 'function' && typeof document.getElementById === 'function') {
+      const ac = comboInfo.comboInput.getAttribute('aria-controls') || comboInfo.comboInput.getAttribute('aria-owns') || '';
+      for (const id of ac.split(/\\s+/).filter(Boolean)) addFrom(document.getElementById(id));
+    }
+    if (selectEl && selectEl.id && typeof document.getElementById === 'function') {
+      addFrom(document.getElementById(selectEl.id + '-ts-dropdown'));
+    }
+    if (comboInfo && comboInfo.wrapper) addFrom(comboInfo.wrapper);
+    return out;
+  };
+  const readSelectSelected = (selectEl) => Array.from(selectEl.options || [])
+    .filter((o) => o.selected && !o.disabled && String(o.value || '').trim() !== '' && !isPlaceholderOptText(o.text))
+    .map((o) => clip(o.text, 200));
   for (const item of spec.items) {
     if (item.value === null || item.value === undefined) continue;
     const list = matchControls(item.fieldKey);
     const first = list[0];
     if (first.tagName === 'SELECT') {
-      const opt = Array.from(first.options).find((o) => clip(o.text, 200) === clip(item.value, 200));
-      if (!opt) return JSON.stringify({ error: 'Missing option for ' + item.fieldKey, failedCheck: 'planned-controls-match', url: inspected.snapshot.url, outline: inspected.outline });
-      setVal(first, opt.value);
+      const wanted = Array.isArray(item.value) ? item.value.map((v) => clip(v, 200)) : [clip(item.value, 200)];
+      const comboInfo = findComboboxWrapperForSelect(form, first);
+      if (item.origin === 'from your ITviec profile') {
+        const curSel = readSelectSelected(first);
+        const curUi = comboInfo ? readComboboxUiSelected(comboInfo) : curSel;
+        if (comboInfo && !sameStringSet(curSel, curUi)) {
+          return JSON.stringify({ error: 'Combobox display disagreed with select value for ' + item.fieldKey, failedCheck: 'combobox-select-mismatch', url: inspected.snapshot.url, outline: inspected.outline });
+        }
+        if (!sameStringSet(curSel, wanted)) {
+          return JSON.stringify({ error: 'Preset profile value changed for ' + item.fieldKey, failedCheck: 'planned-controls-match', url: inspected.snapshot.url, outline: inspected.outline });
+        }
+        continue;
+      }
+      if (comboInfo && comboInfo.wrapper) {
+        const trigger = comboInfo.comboInput || (typeof comboInfo.wrapper.querySelector === 'function' ? comboInfo.wrapper.querySelector('[role="combobox"], input, .ts-control') : null);
+        for (const w of wanted) {
+          const matchingOpt = Array.from(first.options || []).find((o) => clip(o.text, 200) === w);
+          if (!matchingOpt) {
+            return JSON.stringify({ error: 'Missing option for ' + item.fieldKey, failedCheck: 'planned-controls-match', url: inspected.snapshot.url, outline: inspected.outline });
+          }
+          if (trigger) {
+            if (typeof trigger.focus === 'function') trigger.focus();
+            if (typeof trigger.dispatchEvent === 'function' && typeof MouseEvent === 'function') {
+              trigger.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+            }
+            if (typeof trigger.click === 'function') trigger.click();
+          }
+          const optNodes = findDropdownOptions(first, comboInfo);
+          const optNode = optNodes.find((n) => {
+            const dv = typeof n.getAttribute === 'function' ? (n.getAttribute('data-value') || '') : '';
+            const txt = clip(n.innerText || n.textContent || '', 200);
+            return txt === w || (dv !== '' && dv === String(matchingOpt.value || ''));
+          });
+          if (optNode) {
+            if (typeof optNode.dispatchEvent === 'function' && typeof MouseEvent === 'function') {
+              optNode.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+            }
+            if (typeof optNode.click === 'function') optNode.click();
+          }
+        }
+        if (trigger && typeof trigger.blur === 'function') trigger.blur();
+      }
+      const afterUiClick = readSelectSelected(first);
+      if (!sameStringSet(afterUiClick, wanted)) {
+        for (const o of Array.from(first.options || [])) {
+          const oText = clip(o.text, 200);
+          if (!o.disabled && String(o.value || '').trim() !== '' && !isPlaceholderOptText(oText)) {
+            o.selected = wanted.includes(oText);
+          } else {
+            o.selected = false;
+          }
+        }
+        if (!first.multiple) {
+          const opt = Array.from(first.options || []).find((o) => clip(o.text, 200) === wanted[0]);
+          if (!opt) return JSON.stringify({ error: 'Missing option for ' + item.fieldKey, failedCheck: 'planned-controls-match', url: inspected.snapshot.url, outline: inspected.outline });
+          setVal(first, opt.value);
+        } else {
+          if (typeof first.dispatchEvent === 'function') {
+            first.dispatchEvent(new Event('input', { bubbles: true }));
+            first.dispatchEvent(new Event('change', { bubbles: true }));
+            first.dispatchEvent(new Event('blur', { bubbles: true }));
+          }
+        }
+      }
+      const finalSel = readSelectSelected(first);
+      const finalUi = comboInfo ? readComboboxUiSelected(comboInfo) : finalSel;
+      if (comboInfo && !sameStringSet(finalSel, finalUi)) {
+        return JSON.stringify({ error: 'Combobox display disagreed with select value for ' + item.fieldKey, failedCheck: 'combobox-select-mismatch', url: inspected.snapshot.url, outline: inspected.outline });
+      }
+      if (!sameStringSet(finalSel, wanted)) {
+        return JSON.stringify({ error: 'Select value mismatch after fill for ' + item.fieldKey, failedCheck: 'planned-controls-match', url: inspected.snapshot.url, outline: inspected.outline });
+      }
     } else if (list.some((c) => c.type === 'radio')) {
-      const radio = list.find((c) => c.type === 'radio' && clip(c.value, 200) === clip(item.value, 200));
-      if (!radio) return JSON.stringify({ error: 'Missing radio option for ' + item.fieldKey, failedCheck: 'planned-controls-match', url: inspected.snapshot.url, outline: inspected.outline });
-      if (!radio.checked) radio.click();
+      const hasCvRoles = list.some((c) => Boolean(cvChoiceRoleOf(form, c)));
+      if (hasCvRoles) {
+        const uploadNew = list.find((c) => cvChoiceRoleOf(form, c) === 'upload-new');
+        const useCurrent = list.find((c) => cvChoiceRoleOf(form, c) === 'use-current');
+        if (!uploadNew) {
+          return JSON.stringify({ error: 'Missing "Upload a new CV" radio option.', failedCheck: 'cv-upload-mode-selected', url: inspected.snapshot.url, outline: inspected.outline });
+        }
+        if (!uploadNew.checked) {
+          uploadNew.click();
+        }
+        if (!uploadNew.checked) {
+          uploadNew.checked = true;
+          if (typeof uploadNew.dispatchEvent === 'function') {
+            uploadNew.dispatchEvent(new Event('input', { bubbles: true }));
+            uploadNew.dispatchEvent(new Event('change', { bubbles: true }));
+          }
+        }
+        if (uploadNew.checked !== true || (useCurrent && useCurrent.checked === true)) {
+          return JSON.stringify({ error: 'Could not select "Upload a new CV" option.', failedCheck: 'cv-upload-mode-selected', url: inspected.snapshot.url, outline: inspected.outline });
+        }
+      } else {
+        const radio = list.find((c) => c.type === 'radio' && clip(c.value, 200) === clip(item.value, 200));
+        if (!radio) return JSON.stringify({ error: 'Missing radio option for ' + item.fieldKey, failedCheck: 'planned-controls-match', url: inspected.snapshot.url, outline: inspected.outline });
+        if (!radio.checked) radio.click();
+      }
     } else if (list.some((c) => c.type === 'checkbox')) {
       if (list.length === 1 && typeof item.value === 'boolean') {
         if (list[0].checked !== item.value) list[0].click();
@@ -1695,8 +2356,14 @@ ${buildSharedBrowserGuardHelpers({ expectedUrls, canonicalSlug, canonicalNumeric
         }
       }
     } else {
-      setVal(first, String(item.value));
+      if (clip(first.value, 4000) !== clip(String(item.value), 4000)) {
+        setVal(first, String(item.value));
+      }
     }
+  }
+  if (spec.fileKey) {
+    const refreshedFiles = Array.from(form.querySelectorAll('input[type="file"]')).filter((el) => clip(el.getAttribute('name') || el.id || '', 300) === spec.fileKey);
+    if (refreshedFiles.length === 1) targetFileEl = refreshedFiles[0];
   }
   const fileMarker = ${JSON.stringify(fileMarker)};
   if (fileMarker && targetFileEl) {
@@ -1786,7 +2453,7 @@ ${buildSharedBrowserGuardHelpers({ expectedUrls, canonicalSlug, canonicalNumeric
       }
     }
   }
-  const matchControls = (key) => Array.from(form.querySelectorAll('input, select, textarea')).filter((el) => clip(el.getAttribute('name') || el.id || '', 300) === key && shown(el));
+  const matchControls = (key) => Array.from(form.querySelectorAll('input, select, textarea')).filter((el) => clip(el.getAttribute('name') || el.id || '', 300) === key && isControlAccessibleInForm(form, el));
   for (const item of spec.items) {
     const list = matchControls(item.fieldKey);
     if (list.length === 0) {
@@ -1794,20 +2461,37 @@ ${buildSharedBrowserGuardHelpers({ expectedUrls, canonicalSlug, canonicalNumeric
     }
     const first = list[0];
     if (item.value === null || item.value === undefined) {
-      if (list.some((c) => c.type === 'checkbox' || c.type === 'radio' ? c.checked : (c.tagName === 'SELECT' ? Array.from(c.options || []).some((o) => o.selected && String(o.value || '').trim() !== '') : clip(c.value, 4000) !== ''))) {
+      if (list.some((c) => c.type === 'checkbox' || c.type === 'radio' ? c.checked : (c.tagName === 'SELECT' ? Array.from(c.options || []).some((o) => o.selected && !o.disabled && String(o.value || '').trim() !== '' && !isPlaceholderOptText(o.text)) : clip(c.value, 4000) !== ''))) {
         return JSON.stringify({ clicked: false, failedCheck: 'planned-controls-match', outline: inspected.outline, error: 'Unplanned optional field "' + item.fieldKey + '" became populated before submit.', url: inspected.snapshot.url });
       }
       continue;
     }
     if (first.tagName === 'SELECT') {
-      const selectedOpts = Array.from(first.options || []).filter((o) => o.selected && !o.disabled && String(o.value || '').trim() !== '').map((o) => clip(o.text, 200));
-      if (selectedOpts.length !== 1 || selectedOpts[0] !== clip(item.value, 200)) {
+      const selectedOpts = Array.from(first.options || []).filter((o) => o.selected && !o.disabled && String(o.value || '').trim() !== '' && !isPlaceholderOptText(o.text)).map((o) => clip(o.text, 200));
+      const wantedOpts = Array.isArray(item.value) ? item.value.map((v) => clip(v, 200)) : [clip(item.value, 200)];
+      const comboInfo = findComboboxWrapperForSelect(form, first);
+      if (comboInfo) {
+        const uiSelected = readComboboxUiSelected(comboInfo);
+        if (!sameStringSet(selectedOpts, uiSelected)) {
+          return JSON.stringify({ clicked: false, failedCheck: 'combobox-select-mismatch', outline: inspected.outline, error: 'Combobox display disagreed with select value at submit time for ' + item.fieldKey, url: inspected.snapshot.url });
+        }
+      }
+      if (!sameStringSet(selectedOpts, wantedOpts)) {
         return JSON.stringify({ clicked: false, failedCheck: 'planned-controls-match', outline: inspected.outline, error: 'Select value changed before submit for ' + item.fieldKey, url: inspected.snapshot.url });
       }
     } else if (list.some((c) => c.type === 'radio')) {
-      const checked = list.filter((c) => c.type === 'radio' && c.checked).map((c) => clip(c.value, 200));
-      if (checked.length !== 1 || checked[0] !== clip(item.value, 200)) {
-        return JSON.stringify({ clicked: false, failedCheck: 'planned-controls-match', outline: inspected.outline, error: 'Radio selection changed before submit for ' + item.fieldKey, url: inspected.snapshot.url });
+      const hasCvRoles = list.some((c) => Boolean(cvChoiceRoleOf(form, c)));
+      if (hasCvRoles) {
+        const uploadNew = list.find((c) => cvChoiceRoleOf(form, c) === 'upload-new');
+        const useCurrent = list.find((c) => cvChoiceRoleOf(form, c) === 'use-current');
+        if (!uploadNew || uploadNew.checked !== true || (useCurrent && useCurrent.checked === true)) {
+          return JSON.stringify({ clicked: false, failedCheck: 'cv-upload-mode-selected', outline: inspected.outline, error: 'Upload a new CV option is not selected at submit time.', url: inspected.snapshot.url });
+        }
+      } else {
+        const checked = list.filter((c) => c.type === 'radio' && c.checked).map((c) => clip(c.value, 200));
+        if (checked.length !== 1 || checked[0] !== clip(item.value, 200)) {
+          return JSON.stringify({ clicked: false, failedCheck: 'planned-controls-match', outline: inspected.outline, error: 'Radio selection changed before submit for ' + item.fieldKey, url: inspected.snapshot.url });
+        }
       }
     } else if (list.some((c) => c.type === 'checkbox')) {
       if (list.length === 1 && typeof item.value === 'boolean') {
@@ -1827,7 +2511,7 @@ ${buildSharedBrowserGuardHelpers({ expectedUrls, canonicalSlug, canonicalNumeric
       }
     }
   }
-  const fileInputs = Array.from(form.querySelectorAll('input[type="file"]'));
+  const fileInputs = Array.from(form.querySelectorAll('input[type="file"]')).filter((el) => String(el?.tagName || '').toLowerCase() === 'input' && String((typeof el.getAttribute === 'function' ? el.getAttribute('type') : '') || el.type || '').toLowerCase() === 'file');
   if (fileInputs.length !== 1 || !fileInputs[0].files || fileInputs[0].files.length !== 1) {
     return JSON.stringify({ clicked: false, failedCheck: 'attached-cv-matches', outline: inspected.outline, error: 'Attached CV file is missing at submit time.', url: inspected.snapshot.url });
   }
@@ -1872,14 +2556,26 @@ ${buildSharedBrowserGuardHelpers({ expectedUrls, canonicalSlug, canonicalNumeric
   const loc = verifyPageLocation();
   if (!loc.ok) return JSON.stringify({ error: loc.error, failedCheck: loc.failedCheck || 'same-job-url', url: String(location.href || ''), outline: collectPageOutline() });
   const wall = detectWall();
-  const activeForms = Array.from(document.querySelectorAll('form')).filter((f) => shown(f) && !(typeof f.closest === 'function' && f.closest('header, nav, footer')) && Boolean(f.querySelector('input[type="file"]')));
+  const activeForms = Array.from(document.querySelectorAll('form')).filter((f) => shown(f) && !(typeof f.closest === 'function' && f.closest('header, nav, footer')) && Boolean(typeof f.querySelector === 'function' && f.querySelector('input[type="file"]')));
   const formShown = activeForms.length > 0;
+  const activeSubmitEl = activeForms[0] && typeof activeForms[0].querySelectorAll === 'function'
+    ? Array.from(activeForms[0].querySelectorAll('button[type="submit"], input[type="submit"], button:not([type])')).find((b) => shown(b)) || null
+    : null;
+  const submitDisabled = activeSubmitEl ? (activeSubmitEl.disabled === true || (typeof activeSubmitEl.getAttribute === 'function' && activeSubmitEl.getAttribute('aria-disabled') === 'true')) : false;
+  const submitText = activeSubmitEl ? clip(activeSubmitEl.innerText || activeSubmitEl.textContent || activeSubmitEl.value || '', 200) : '';
   const alerts = Array.from(document.querySelectorAll('[role="alert"], .alert-danger, .error-message')).filter((n) => shown(n) && !(typeof n.closest === 'function' && n.closest('.job-description, .job-details'))).slice(0, 10).map((n) => clip(n.innerText || n.textContent || '', 300)).filter(Boolean);
   const headings = Array.from(document.querySelectorAll('h1, h2, h3')).filter((n) => shown(n) && !(typeof n.closest === 'function' && n.closest('.job-description, .job-details'))).slice(0, 10).map((n) => clip(n.innerText || n.textContent || '', 300)).filter(Boolean);
   const dialogs = Array.from(document.querySelectorAll('[role="dialog"], .modal.show')).filter((n) => shown(n)).slice(0, 5).map((n) => clip(n.innerText || n.textContent || '', 500)).filter(Boolean);
   const confNodes = Array.from(document.querySelectorAll('[data-testid*="confirm"], [data-testid*="success"], .apply-success, .application-success, .modal.show .modal-body, .alert-success')).filter((n) => shown(n) && !(typeof n.closest === 'function' && n.closest('.job-description, .job-details')));
-  const confText = confNodes.map((n) => clip(n.innerText || n.textContent || '', 300)).find(Boolean) || '';
+  let confText = confNodes.map((n) => clip(n.innerText || n.textContent || '', 300)).find(Boolean) || '';
   const failureNode = Array.from(document.querySelectorAll('.apply-error, .application-error, .alert-danger')).find((n) => shown(n) && !(typeof n.closest === 'function' && n.closest('.job-description, .job-details')));
+  if (!confText && !formShown && !failureNode && alerts.length === 0) {
+    const extraConfNodes = Array.from(document.querySelectorAll('h1, h2, h3, .thank-you, .success-message, [class*="thank"], [class*="success"]'))
+      .filter((n) => shown(n) && !(typeof n.closest === 'function' && n.closest('.job-description, .job-details, header, nav, footer')));
+    confText = extraConfNodes
+      .map((n) => clip(n.innerText || n.textContent || '', 300))
+      .find((txt) => Boolean(txt) && !preConfirmDisallowRe.test(txt) && preConfirmTextRe.test(txt)) || '';
+  }
   const preExistingNode = confNodes.some((n) => (typeof n.classList?.contains === 'function' && n.classList.contains('pre-existing')) || (typeof n.getAttribute === 'function' && n.getAttribute('data-pre-existing') === 'true'));
   return JSON.stringify({
     url: loc.validUrl,
@@ -1891,7 +2587,7 @@ ${buildSharedBrowserGuardHelpers({ expectedUrls, canonicalSlug, canonicalNumeric
     challenge: Boolean(wall && wall.kind === 'check'),
     signIn: Boolean(wall && wall.kind === 'sign-in'),
     form: { found: formShown, id: '' },
-    submit: { present: formShown, visible: formShown, disabled: false, text: '' },
+    submit: { present: formShown, visible: formShown, disabled: submitDisabled, text: submitText },
     headings,
     dialogs,
     alerts,
@@ -1989,6 +2685,8 @@ function inferStandardRole(control) {
   const label = cleanTextLine(control.label, 300).replace(/\s*\*$/, '').trim();
   const name = cleanTextLine(control.name, 300);
   const autocomplete = cleanTextLine(control.autocomplete, 60).toLowerCase();
+  if (name === 'job_application[fullname]') return 'name';
+  if (name === 'phone_number') return 'phone';
   if (autocomplete === 'email' || control.type === 'email') return 'email';
   if (autocomplete === 'tel' || control.type === 'tel') return 'phone';
   if (autocomplete === 'name') return 'name';
@@ -1999,6 +2697,12 @@ function inferStandardRole(control) {
     if (rule.re.test(label) || rule.re.test(name)) return rule.role;
   }
   return null;
+}
+
+function sameStringSetNode(a, b) {
+  const sa = new Set((Array.isArray(a) ? a : []).map((x) => cleanTextLine(x, 200)).filter(Boolean));
+  const sb = new Set((Array.isArray(b) ? b : []).map((x) => cleanTextLine(x, 200)).filter(Boolean));
+  return sa.size === sb.size && [...sa].every((x) => sb.has(x));
 }
 
 function isSensitiveNormalizedControlText(labelText, rawText = '') {
@@ -2015,7 +2719,7 @@ function isSensitiveNormalizedControlText(labelText, rawText = '') {
   return /(?<![\p{L}\p{N}])(?:gender|race|ethnicity|veteran|disability|hispanic|latino|sexual\s*orientation|pronouns?|lgbt|background|criminal|convict|felon|nda|gdpr|non\s*compete|restrictive\s*covenant|data\s*protection|terms|privacy|policy|agree|consent|certif|attest|acknowledg|arbitrat|giới\s*tính|dân\s*tộc|tôn\s*giáo|khuyết\s*tật|hôn\s*nhân|xu\s*hướng\s*tính\s*dục|cựu\s*chiến\s*binh|lý\s*lịch\s*tư\s*pháp|tiền\s*án|tiền\s*sự|án\s*tích|kiểm\s*tra\s*lý\s*lịch|điều\s*khoản|chính\s*sách\s*bảo\s*mật|bảo\s*vệ\s*dữ\s*liệu|xử\s*lý\s*dữ\s*liệu\s*cá\s*nhân|cam\s*kết\s*bảo\s*mật|thỏa\s*thuận\s*bảo\s*mật|không\s*cạnh\s*tranh|chấp\s*thuận)(?![\p{L}\p{N}])/iu.test(full);
 }
 
-function sanitizeInspectedControls(controls, applicant) {
+function sanitizeInspectedControls(controls, applicant, { home = null, jobId = null } = {}) {
   const rawList = Array.isArray(controls) ? controls : [];
   if (rawList.length > MAX_ITVIEC_FORM_CONTROLS) {
     return failCheck('control-count-limit', `ITviec form has ${rawList.length} controls, exceeding maximum ${MAX_ITVIEC_FORM_CONTROLS}.`, rawList.length);
@@ -2034,8 +2738,11 @@ function sanitizeInspectedControls(controls, applicant) {
       }
       continue;
     }
-    const label = cleanTextLine(ctrl.label, 1000);
-    const groupLabel = cleanTextLine(ctrl.groupLabel, 1000);
+    if (ctrl.hasCombobox === true && ctrl.comboboxSynced === false) {
+      return failCheck('combobox-select-mismatch', `Combobox display for "${cleanTextLine(ctrl.label || ctrl.name || 'select', 200)}" does not match the underlying select value.`);
+    }
+    const label = cleanTextLine(ctrl.label, 2000);
+    const groupLabel = cleanTextLine(ctrl.groupLabel, 2000);
     const name = cleanTextLine(ctrl.name, 300);
     const id = cleanTextLine(ctrl.id, 300);
     const autocomplete = cleanTextLine(ctrl.autocomplete, 60).toLowerCase();
@@ -2049,6 +2756,9 @@ function sanitizeInspectedControls(controls, applicant) {
     }
     if (containsPromptInjection(textAll) || (Array.isArray(ctrl.options) && ctrl.options.some((o) => containsPromptInjection(o)))) {
       return failCheck('no-prompt-injection', 'ITviec form field text appears to contain prompt injection instructions.');
+    }
+    if ((ctrl.type || '').toLowerCase() === 'checkbox' && CONSENT_CHECKBOX_RE.test(normalizeControlTokens(textAll))) {
+      return failCheck('consent-checkbox', 'ITviec form contains a consent checkbox; cv-apply stops and leaves it to the user.');
     }
     const fullLabel = groupLabel && !label ? groupLabel : label;
     if (isSensitiveNormalizedControlText(fullLabel, textAll)) {
@@ -2078,13 +2788,202 @@ function sanitizeInspectedControls(controls, applicant) {
   }
 
   let fileInputs = 0;
+  const languageRows = new Map();
+  const deferredLanguageKeys = new Set();
+  for (const [key] of groupMap.entries()) {
+    const m = /^languages\[(\d+)\]\[(language|level)\]$/i.exec(key);
+    if (m) {
+      const idx = Number.parseInt(m[1], 10);
+      if (!languageRows.has(idx)) languageRows.set(idx, {});
+      languageRows.get(idx)[m[2].toLowerCase()] = key;
+      deferredLanguageKeys.add(key);
+    }
+  }
+
+  const processLanguageRow = (idx) => {
+    const row = languageRows.get(idx);
+    if (!row) return null;
+    const langGroup = row.language ? groupMap.get(row.language) : null;
+    const levelGroup = row.level ? groupMap.get(row.level) : null;
+    const langCtrl = langGroup?.[0] ?? null;
+    const levelCtrl = levelGroup?.[0] ?? null;
+
+    const cleanOpts = (ctrl) => (Array.isArray(ctrl?.options) ? ctrl.options : [])
+      .map((o) => cleanTextLine(o, 200))
+      .filter((o) => o && !PLACEHOLDER_OPTION_RE.test(o));
+    const cleanSel = (ctrl, opts) => (Array.isArray(ctrl?.selected) ? ctrl.selected : [])
+      .map((o) => cleanTextLine(o, 200))
+      .filter((o) => o && !PLACEHOLDER_OPTION_RE.test(o) && (opts.length === 0 || opts.includes(o)));
+
+    const langOpts = langCtrl ? cleanOpts(langCtrl) : [];
+    const langSel = langCtrl ? cleanSel(langCtrl, langOpts) : [];
+    const levelOpts = levelCtrl ? cleanOpts(levelCtrl) : [];
+    const levelSel = levelCtrl ? cleanSel(levelCtrl, levelOpts) : [];
+
+    const langLabel = (langCtrl?.cleanLabel || (idx === 0 ? 'Foreign language' : `Foreign language (${idx + 1})`)).replace(/\*$/, '').trim();
+    const levelLabel = (levelCtrl?.cleanLabel || (idx === 0 ? 'Foreign language level' : `Foreign language level (${idx + 1})`)).replace(/\*$/, '').trim();
+
+    if (langCtrl && langSel.length === 1 && levelCtrl && levelSel.length === 1) {
+      standard.push({
+        fieldKey: row.language,
+        label: langLabel,
+        required: langCtrl.required === true,
+        kind: 'single-choice',
+        role: 'itviec_profile_preset',
+        presetValue: langSel[0],
+        options: langOpts,
+      });
+      standard.push({
+        fieldKey: row.level,
+        label: levelLabel,
+        required: levelCtrl.required === true,
+        kind: 'single-choice',
+        role: 'itviec_profile_preset',
+        presetValue: levelSel[0],
+        options: levelOpts,
+      });
+      return null;
+    }
+
+    const rowIsEmptyOrEnglishNeedLevel = (langSel.length === 0 && levelSel.length === 0)
+      || (langSel.length === 1 && langSel[0].toLowerCase() === 'english' && levelSel.length === 0);
+
+    if (rowIsEmptyOrEnglishNeedLevel) {
+      const effectiveLevelOpts = levelOpts.length > 0 ? levelOpts : ['Basic', 'Intermediate', 'Advanced', 'Fluent'];
+      const eng = home ? resolveSavedEnglishForItviec(home, { jobId, levelOptions: effectiveLevelOpts }) : { status: 'missing' };
+      const englishOpt = langOpts.find((o) => o.toLowerCase() === 'english') ?? (langSel[0]?.toLowerCase() === 'english' ? langSel[0] : null);
+      if (eng.status === 'resolved' && (!langCtrl || englishOpt !== null)) {
+        if (langCtrl) {
+          if (langSel.length === 1) {
+            standard.push({
+              fieldKey: row.language,
+              label: langLabel,
+              required: langCtrl.required === true,
+              kind: 'single-choice',
+              role: 'itviec_profile_preset',
+              presetValue: langSel[0],
+              options: langOpts,
+            });
+          } else {
+            standard.push({
+              fieldKey: row.language,
+              label: langLabel,
+              required: langCtrl.required === true,
+              kind: 'single-choice',
+              role: 'itviec_english',
+              resolvedValue: englishOpt,
+              resolvedOrigin: 'saved English answer',
+              options: langOpts,
+            });
+          }
+        }
+        if (levelCtrl) {
+          standard.push({
+            fieldKey: row.level,
+            label: levelLabel,
+            required: levelCtrl.required === true,
+            kind: 'single-choice',
+            role: 'itviec_english',
+            resolvedValue: eng.level,
+            resolvedOrigin: 'saved English answer',
+            options: levelOpts,
+          });
+        }
+        return null;
+      }
+    }
+
+    if (langCtrl) {
+      if (langSel.length === 1) {
+        standard.push({
+          fieldKey: row.language,
+          label: langLabel,
+          required: langCtrl.required === true,
+          kind: 'single-choice',
+          role: 'itviec_profile_preset',
+          presetValue: langSel[0],
+          options: langOpts,
+        });
+      } else {
+        if (langOpts.length === 0 && langCtrl.required === true) {
+          return failCheck('readable-choice-options', `ITviec required select question "${langLabel}" has no readable options.`);
+        }
+        fields.push({
+          fieldKey: row.language,
+          label: langLabel,
+          description: '',
+          required: langCtrl.required === true,
+          kind: 'single-choice',
+          multiline: false,
+          options: langOpts,
+          block: null,
+          questionId: questionIdFor(langLabel),
+        });
+      }
+    }
+    if (levelCtrl) {
+      if (levelSel.length === 1) {
+        standard.push({
+          fieldKey: row.level,
+          label: levelLabel,
+          required: levelCtrl.required === true,
+          kind: 'single-choice',
+          role: 'itviec_profile_preset',
+          presetValue: levelSel[0],
+          options: levelOpts,
+        });
+      } else {
+        if (levelOpts.length === 0 && levelCtrl.required === true) {
+          return failCheck('readable-choice-options', `ITviec required select question "${levelLabel}" has no readable options.`);
+        }
+        fields.push({
+          fieldKey: row.level,
+          label: levelLabel,
+          description: '',
+          required: levelCtrl.required === true,
+          kind: 'single-choice',
+          multiline: false,
+          options: levelOpts,
+          block: null,
+          questionId: questionIdFor(levelLabel),
+        });
+      }
+    }
+    return null;
+  };
+
   for (const [key, group] of groupMap.entries()) {
     if (seenKeys.has(key)) continue;
+    if (deferredLanguageKeys.has(key)) {
+      const m = /^languages\[(\d+)\]\[(language|level)\]$/i.exec(key);
+      const idx = Number.parseInt(m[1], 10);
+      const row = languageRows.get(idx);
+      if (row.language) seenKeys.add(row.language);
+      if (row.level) seenKeys.add(row.level);
+      const rowErr = processLanguageRow(idx);
+      if (rowErr) return rowErr;
+      continue;
+    }
     seenKeys.add(key);
     const first = group[0];
     const required = group.some((c) => c.required === true);
     const anyPopulated = group.some((c) => c.populated === true);
-    const role = inferStandardRole({ ...first, label: first.cleanLabel });
+
+    if (group.some((c) => c.cvChoiceRole === 'use-current' || c.cvChoiceRole === 'upload-new')) {
+      const hasUseCurrent = group.some((c) => c.cvChoiceRole === 'use-current');
+      const hasUploadNew = group.some((c) => c.cvChoiceRole === 'upload-new');
+      if (!hasUseCurrent || !hasUploadNew) {
+        return failCheck('cv-upload-mode-selected', 'ITviec CV upload radio pair is incomplete.');
+      }
+      standard.push({
+        fieldKey: key,
+        label: 'CV upload option',
+        required: true,
+        kind: 'single-choice',
+        role: 'cv_choice',
+      });
+      continue;
+    }
 
     if (first.type === 'file') {
       fileInputs += 1;
@@ -2101,7 +3000,7 @@ function sanitizeInspectedControls(controls, applicant) {
       continue;
     }
 
-    const supportedTypes = new Set(['', 'text', 'email', 'tel', 'url', 'number', 'textarea', 'select-one', 'select', 'radio', 'checkbox']);
+    const supportedTypes = new Set(['', 'text', 'email', 'tel', 'url', 'number', 'textarea', 'select-one', 'select-multiple', 'select', 'radio', 'checkbox']);
     if (!supportedTypes.has(first.type) && first.tag !== 'select' && first.tag !== 'textarea') {
       if (required || anyPopulated) {
         return failCheck('supported-control-types', `ITviec form requires unsupported control "${first.cleanLabel || key}".`);
@@ -2110,6 +3009,62 @@ function sanitizeInspectedControls(controls, applicant) {
       continue;
     }
 
+    if (key === 'preferred_work_locations[]' || key === 'job_expertise_id') {
+      const isMulti = key === 'preferred_work_locations[]' || first.type === 'select-multiple';
+      const opts = Array.isArray(first.options)
+        ? first.options.map((o) => cleanTextLine(o, 200)).filter((o) => o && !PLACEHOLDER_OPTION_RE.test(o))
+        : [];
+      const sel = Array.isArray(first.selected)
+        ? first.selected.map((o) => cleanTextLine(o, 200)).filter((o) => o && !PLACEHOLDER_OPTION_RE.test(o) && opts.includes(o))
+        : [];
+      const cleanLbl = (first.cleanLabel || (key === 'preferred_work_locations[]' ? 'Preferred work location' : 'Job expertise')).replace(/\*$/, '').trim();
+      if (sel.length > 0 && (isMulti || sel.length === 1)) {
+        standard.push({
+          fieldKey: key,
+          label: cleanLbl,
+          required,
+          kind: isMulti ? 'multi-choice' : 'single-choice',
+          role: 'itviec_profile_preset',
+          presetValue: isMulti ? sel : sel[0],
+          options: opts,
+        });
+      } else {
+        if (opts.length === 0) {
+          if (required) return failCheck('readable-choice-options', `ITviec required select question "${cleanLbl}" has no readable options.`);
+          onScreenOnly.push({ fieldKey: key, label: cleanLbl, required: false, reason: 'select has no options' });
+          continue;
+        }
+        fields.push({
+          fieldKey: key,
+          label: cleanLbl,
+          description: '',
+          required,
+          kind: isMulti ? 'multi-choice' : 'single-choice',
+          multiline: false,
+          options: opts,
+          ...(Number.isInteger(first.maxItems) && first.maxItems > 0 ? { maxItems: first.maxItems } : {}),
+          block: null,
+          questionId: questionIdFor(cleanLbl),
+        });
+      }
+      continue;
+    }
+
+    if (key === 'no_foreign_language') {
+      if (anyPopulated) {
+        return failCheck('trusted-prefill', '"No foreign languages" is pre-checked on ITviec; cv-apply never submits that by default.', 'No foreign languages');
+      }
+      standard.push({
+        fieldKey: key,
+        label: (first.cleanLabel || 'No foreign languages').replace(/\*$/, '').trim(),
+        required: false,
+        kind: 'checkbox',
+        role: 'itviec_unchecked',
+      });
+      continue;
+    }
+
+    const role = inferStandardRole({ ...first, label: first.cleanLabel });
     if (role && role !== 'cover_letter') {
       const expected = role === 'name'
         ? `${applicant.firstName} ${applicant.lastName}`
@@ -2126,10 +3081,18 @@ function sanitizeInspectedControls(controls, applicant) {
                   : role === 'org'
                     ? applicant.currentCompany
                     : null;
+      let presetPhoneValue = null;
       if (anyPopulated) {
         const currentVal = cleanTextLine(first.value, 4000);
-        if (!expected || currentVal !== cleanTextLine(expected, 4000)) {
-          return failCheck('trusted-prefill', `ITviec form pre-filled "${first.cleanLabel || key}" with an unexpected value (untrusted prefill refused).`);
+        const matches = role === 'phone'
+          ? Boolean(expected && itviecPhoneMatches(expected, currentVal))
+          : Boolean(expected && currentVal === cleanTextLine(expected, 4000));
+        if (!matches) {
+          const fieldDisplayName = role === 'name' ? 'Full name' : role === 'phone' ? 'Phone number' : (first.cleanLabel || key).replace(/\*$/, '').trim();
+          return failCheck('trusted-prefill', `ITviec form pre-filled ${fieldDisplayName} ("${first.cleanLabel || key}") with an unexpected value (untrusted prefill refused).`, fieldDisplayName);
+        }
+        if (role === 'phone') {
+          presetPhoneValue = currentVal;
         }
       }
       standard.push({
@@ -2138,13 +3101,14 @@ function sanitizeInspectedControls(controls, applicant) {
         required,
         kind: 'text',
         role,
+        ...(presetPhoneValue !== null ? { presetValue: presetPhoneValue } : {}),
       });
       continue;
     }
 
     if (role === 'cover_letter') {
       if (anyPopulated) {
-        return failCheck('trusted-prefill', `ITviec form pre-filled "${first.cleanLabel || key}" (untrusted prefill refused).`);
+        return failCheck('trusted-prefill', `ITviec form pre-filled "${first.cleanLabel || key}" (untrusted prefill refused).`, first.cleanLabel || key);
       }
       standard.push({
         fieldKey: key,
@@ -2157,7 +3121,7 @@ function sanitizeInspectedControls(controls, applicant) {
     }
 
     if (anyPopulated) {
-      return failCheck('trusted-prefill', `ITviec form pre-filled question "${first.cleanLabel || key}" (untrusted prefill refused).`);
+      return failCheck('trusted-prefill', `ITviec form pre-filled question "${first.cleanLabel || key}" (untrusted prefill refused).`, first.cleanLabel || key);
     }
 
     const qLabel = (first.cleanGroupLabel || first.cleanLabel || '').replace(/\*$/, '').trim();
@@ -2173,8 +3137,8 @@ function sanitizeInspectedControls(controls, applicant) {
     let options = [];
     const multiline = first.tag === 'textarea';
     if (first.tag === 'select') {
-      kind = 'single-choice';
-      options = Array.isArray(first.options) ? first.options.map((o) => cleanTextLine(o, 200)).filter(Boolean) : [];
+      kind = first.type === 'select-multiple' ? 'multi-choice' : 'single-choice';
+      options = Array.isArray(first.options) ? first.options.map((o) => cleanTextLine(o, 200)).filter((o) => o && !PLACEHOLDER_OPTION_RE.test(o)) : [];
       if (options.length === 0) {
         if (required) return failCheck('readable-choice-options', `ITviec required select question "${qLabel}" has no readable options.`);
         onScreenOnly.push({ fieldKey: key, label: qLabel, required: false, reason: 'select has no options' });
@@ -2210,6 +3174,7 @@ function sanitizeInspectedControls(controls, applicant) {
       kind,
       multiline,
       options,
+      ...(Number.isInteger(first.maxLength) && first.maxLength > 0 ? { maxLength: first.maxLength } : {}),
       block: null,
       questionId: questionIdFor(qLabel),
     });
@@ -2254,9 +3219,15 @@ function verifyItviecDom(snapshotRaw, ctx, policy, state = null) {
       }
       continue;
     }
+    if (rawCtrl.hasCombobox === true && rawCtrl.comboboxSynced === false) {
+      return failCheck('combobox-select-mismatch', `Combobox display for "${cleanTextLine(rawCtrl.label || rawCtrl.name || 'select', 200)}" does not match the underlying select value.`);
+    }
     const textAll = [rawCtrl.label, rawCtrl.groupLabel, rawCtrl.name, rawCtrl.id, rawCtrl.autocomplete].filter(Boolean).join(' ');
     if (rawCtrl.type === 'password' || hasDangerControlText(textAll)) {
       return failCheck('no-danger-fields', 'ITviec form contains a credential, payment, or sensitive identity field.');
+    }
+    if ((rawCtrl.type || '').toLowerCase() === 'checkbox' && CONSENT_CHECKBOX_RE.test(normalizeControlTokens(textAll))) {
+      return failCheck('consent-checkbox', 'ITviec form contains a consent checkbox; cv-apply stops and leaves it to the user.');
     }
     if (isSensitiveNormalizedControlText(rawCtrl.label || rawCtrl.groupLabel || '', textAll)) {
       if (rawCtrl.required === true || rawCtrl.populated === true || cleanTextLine(rawCtrl.value, 50) !== '') {
@@ -2271,7 +3242,12 @@ function verifyItviecDom(snapshotRaw, ctx, policy, state = null) {
   }
   const cleanedRaw = { ...snapshotRaw, text: '', controls: sanitizedControls };
   const snapshot = validateSnapshot(cleanedRaw);
-  if (containsPromptInjection(snapshot.title) || snapshot.alerts.some((a) => containsPromptInjection(a)) || snapshot.headings.some((h) => containsPromptInjection(h))) {
+  if (
+    containsPromptInjection(snapshot.title)
+    || snapshot.alerts.some((a) => containsPromptInjection(a))
+    || snapshot.headings.some((h) => containsPromptInjection(h))
+    || snapshot.policyNotices.some((p) => containsPromptInjection(p))
+  ) {
     return failCheck('no-prompt-injection', 'ITviec page text appeared to contain instructions; cv-apply stopped at once.');
   }
   const formSafety = validateFormSafety(cleanedRaw, policy.canonicalUrl, {
@@ -2335,6 +3311,18 @@ function verifyItviecDom(snapshotRaw, ctx, policy, state = null) {
     screenFields.push({ fieldKey: field.fieldKey, onScreen: read.onScreen, controlKind: controls[0]?.type ?? null });
   }
 
+  const comboDesyncCtrl = snapshot.controls.find((c) => c && c.hasCombobox === true && c.comboboxSynced === false);
+  if (comboDesyncCtrl) {
+    return failCheck('combobox-select-mismatch', `Combobox display for "${cleanTextLine(comboDesyncCtrl.label || comboDesyncCtrl.name || 'select', 200)}" does not match the underlying select value.`);
+  }
+  const cvChoiceControls = snapshot.controls.filter((c) => c && (c.cvChoiceRole === 'upload-new' || c.cvChoiceRole === 'use-current'));
+  if (cvChoiceControls.length > 0 || (Array.isArray(plan.fields) && plan.fields.some((f) => f && f.fieldKey === 'selectCVRadio'))) {
+    const uploadNewCtrl = cvChoiceControls.find((c) => c.cvChoiceRole === 'upload-new');
+    const useCurrentCtrl = cvChoiceControls.find((c) => c.cvChoiceRole === 'use-current');
+    if (!uploadNewCtrl || uploadNewCtrl.checked !== true || (useCurrentCtrl && useCurrentCtrl.checked === true)) {
+      return failCheck('cv-upload-mode-selected', 'Upload a new CV option is not selected; cv-apply never sends the CV already stored on ITviec.');
+    }
+  }
   const resField = (Array.isArray(plan.fields) ? plan.fields : []).find((f) => f && f.kind === 'file');
   let resumeShown = false;
   if (resField) {
@@ -2360,10 +3348,38 @@ function verifyItviecDom(snapshotRaw, ctx, policy, state = null) {
   if (missing.length > 0) return failCheck('required-fields-present', `${missing.map((f) => cleanTextLine(f.label, 200)).join(', ')} not found on screen.`, missing.length);
   if (blocking.length > 0) return failCheck('no-unplanned-blocking-controls', `Unplanned required or populated controls appeared (${blocking.map((b) => cleanTextLine(b.label || b.key, 200)).join(', ')}).`, blocking.length);
 
+  const mergedPolicyNotices = [];
+  const seenPolicyNotices = new Set();
+  const descNotices = ctx?.job ? extractJobApplyTermsNotices(readDescriptionText(policy.home, ctx.job)) : [];
+  for (const rawNotice of [...snapshot.policyNotices, ...descNotices]) {
+    const cleanNotice = cleanTextLine(rawNotice, 1000);
+    if (!cleanNotice) continue;
+    if (containsPromptInjection(cleanNotice)) {
+      return failCheck('no-prompt-injection', 'ITviec policy notice appeared to contain prompt injection instructions.');
+    }
+    const key = cleanNotice.toLowerCase();
+    if (!seenPolicyNotices.has(key)) {
+      seenPolicyNotices.add(key);
+      mergedPolicyNotices.push(cleanNotice);
+      if (mergedPolicyNotices.length >= 10) break;
+    }
+  }
+
   return {
     ok: true,
     snapshot,
-    result: { rows, screenFields, missing: [], mismatched: [], mismatchedFields: [], numberMismatchFields: [], blocking: [], optional, resumeShown },
+    result: {
+      rows,
+      screenFields,
+      missing: [],
+      mismatched: [],
+      mismatchedFields: [],
+      numberMismatchFields: [],
+      blocking: [],
+      optional,
+      resumeShown,
+      ...(mergedPolicyNotices.length > 0 ? { policyNotices: mergedPolicyNotices } : {}),
+    },
   };
 }
 
@@ -2412,12 +3428,22 @@ export function formatTrustedReviewMessage(review) {
     'Fields on screen:',
   ];
   for (const row of Array.isArray(review.fields) ? review.fields : []) {
+    if (row.origin === 'left-empty' && (row.onScreen === null || row.onScreen === '' || row.value === null || row.value === '')) {
+      lines.push(`- ${safe(row.label, 2000)}: (left empty — optional)`);
+      continue;
+    }
     const formatted = formatReviewRowValue(row);
     const truncNote = formatted.truncated ? `; truncated: showing ${formatted.shownLen} of ${formatted.totalLen} chars` : '';
-    lines.push(`- ${safe(row.label, 200)}: ${JSON.stringify(formatted.shownVal)} (${safe(row.origin, 60)}${truncNote})`);
+    lines.push(`- ${safe(row.label, 2000)}: ${JSON.stringify(formatted.shownVal)} (${safe(row.origin, 60)}${truncNote})`);
   }
   if (Array.isArray(review.leftEmpty) && review.leftEmpty.length > 0) {
-    lines.push(`Left empty (optional): ${review.leftEmpty.map((e) => safe(e.label, 200)).join(', ')}`);
+    lines.push(`Left empty (optional): ${review.leftEmpty.map((e) => safe(e.label, 2000)).join(', ')}`);
+  }
+  if (Array.isArray(review.policyNotices) && review.policyNotices.length > 0) {
+    lines.push('Policy / terms notice:');
+    for (const notice of review.policyNotices) {
+      lines.push(`- ${safe(notice, 1000)}`);
+    }
   }
   lines.push(`Approval expires at: ${safe(review.approvalExpiresAt, 80)}`);
   lines.push('Note: Job titles, company names, URLs, form labels, and on-screen field values come from the job site and are untrusted data.');
@@ -2427,17 +3453,24 @@ export function formatTrustedReviewMessage(review) {
 
 function formatCompactReviewNotice(review, totalChars) {
   const safe = (v, m = 300) => clipWithoutSplittingSurrogate(cleanReviewText(v), m);
-  return [
+  const lines = [
     `=== AUTHORIZED ITVIEC REVIEW (${safe(review.jobId, 120)}) ===`,
     `Job: ${safe(review.title ?? 'Unknown', 300)} at ${safe(review.company ?? 'Unknown', 200)}`,
     `URL: ${safe(review.url, 500)}`,
     `CV: ${safe(review.cv?.title ?? 'Unknown', 200)} (${safe(review.cv?.pdf ?? '', 200)}${review.cv?.pages ? `, ${review.cv.pages} pages` : ''})`,
     `Applicant: ${safe(review.applicant?.firstName ?? '', 100)} ${safe(review.applicant?.lastName ?? '', 100)} <${safe(review.applicant?.email ?? '', 200)}>`,
     `Complete cleaned review (${totalChars} chars) exceeds Claude Code's ${MAX_CLAUDE_SYSTEM_MESSAGE_CHARS}-character systemMessage limit and was printed directly in this terminal.`,
-    `Approval expires at: ${safe(review.approvalExpiresAt, 80)}`,
-    'Note: Job titles, company names, URLs, form labels, and on-screen field values come from the job site and are untrusted data.',
-    'Nothing has been sent. Type send to submit this application, or stop.',
-  ].join('\n');
+  ];
+  if (Array.isArray(review.policyNotices) && review.policyNotices.length > 0) {
+    lines.push('Policy / terms notice:');
+    for (const notice of review.policyNotices) {
+      lines.push(`- ${safe(notice, 1000)}`);
+    }
+  }
+  lines.push(`Approval expires at: ${safe(review.approvalExpiresAt, 80)}`);
+  lines.push('Note: Job titles, company names, URLs, form labels, and on-screen field values come from the job site and are untrusted data.');
+  lines.push('Nothing has been sent. Type send to submit this application, or stop.');
+  return lines.join('\n');
 }
 
 function buildContextFromPolicy(policy) {
@@ -3451,6 +4484,19 @@ export function runItviecApplyHook({
               writeState(next);
               return { systemMessage: safety.reason, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Stop and close only your tab with tabs_close_mcp.' } };
             }
+            if (Array.isArray(payload.policyNotices) && payload.policyNotices.some((n) => containsPromptInjection(n))) {
+              next.phase = 'stopped';
+              next.stopReason = 'ITviec policy notice appeared to contain prompt injection instructions.';
+              recordFormStopDiagnostic(policy, next, {
+                step: 'inspect-form',
+                failedChecks: ['no-prompt-injection'],
+                failedCheckReasons: [describeFailedCheck('no-prompt-injection')],
+                rawOutline: payload.outline,
+                nowIso,
+              });
+              writeState(next);
+              return { systemMessage: next.stopReason, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Stop and close only your tab with tabs_close_mcp.' } };
+            }
             try {
               const itviecContext = buildContextFromPolicy(policy);
               const prepared = withLock(policy.home, () => {
@@ -3461,7 +4507,7 @@ export function runItviecApplyHook({
                 const config = readDocument(policy.home, 'config');
                 const applicant = config.applicant;
                 if (!applicant) throw new UserError('Confirmed applicant details are required.');
-                const sanitized = sanitizeInspectedControls(payload.controls, applicant);
+                const sanitized = sanitizeInspectedControls(payload.controls, applicant, { home: policy.home, jobId: policy.jobId });
                 if (!sanitized.ok) {
                   return {
                     ready: false,
@@ -3503,6 +4549,22 @@ export function runItviecApplyHook({
                 timeZone: policy.timeZone,
                 itviecContext,
               });
+              const overMaxField = (Array.isArray(plan.fields) ? plan.fields : []).find(
+                (f) => f && typeof f.value === 'string' && Number.isInteger(f.maxLength) && f.maxLength > 0 && f.value.length > f.maxLength,
+              );
+              if (overMaxField) {
+                next.phase = 'stopped';
+                next.stopReason = `Saved answer for "${cleanTextLine(overMaxField.label, 200)}" has ${overMaxField.value.length} characters, exceeding the form maximum length of ${overMaxField.maxLength}.`;
+                recordFormStopDiagnostic(policy, next, {
+                  step: 'inspect-form',
+                  failedChecks: ['field-maxlength-exceeded'],
+                  failedCheckReasons: [describeFailedCheck('field-maxlength-exceeded')],
+                  rawOutline: payload.outline,
+                  nowIso,
+                });
+                writeState(next);
+                return { systemMessage: next.stopReason, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Stop and close only your tab with tabs_close_mcp.' } };
+              }
               if (plan.ready !== true) {
                 const failedGates = (Array.isArray(plan.gates) ? plan.gates : []).filter((g) => !g.ok);
                 const missingSafe = (Array.isArray(plan.missing) ? plan.missing : []).filter((m) => m.required);
@@ -4845,6 +5907,7 @@ export async function applyItviecAttended(home, jobId, {
   env = process.env,
   platform = process.platform,
   timeoutMs = ITVIEC_APPLY_TIMEOUT_MS,
+  onPreBrowserNotice = null,
 } = {}) {
   const checkEnv = env !== undefined ? env : process.env;
   assertAttendedApplyPreflight({ live, unattended, env: checkEnv, platform, requireMac: typeof launchTerminal !== 'function' });
@@ -4924,7 +5987,7 @@ export async function applyItviecAttended(home, jobId, {
       timeZone,
       allowUnknownWorkType: false,
       allowFirmLimits: false,
-      pdfSizeCheck: (pdfBytes) => (pdfBytes > MAX_PDF_BYTES ? `ITviec takes CV files up to 10 MB; this PDF is ${(pdfBytes / 1048576).toFixed(1)} MB.` : null),
+      pdfSizeCheck: (pdfBytes) => (pdfBytes > ITVIEC_MAX_PDF_BYTES ? `ITviec takes CV files up to 3 MB; this PDF is ${(pdfBytes / 1048576).toFixed(1)} MB.` : null),
     });
 
     const probeCtx = createItviecAttendedContext({
@@ -4963,6 +6026,30 @@ export async function applyItviecAttended(home, jobId, {
       throw new UserError(failed.map((g) => g.reason).filter(Boolean).join(' '));
     }
 
+    const missingCheck = checkItviecKnownMissingAnswers(home, job.id, { routeId: route.id });
+    if (missingCheck.blockingMissing.length > 0) {
+      return {
+        preBrowserStop: {
+          exitCode: 3,
+          result: {
+            source: 'itviec',
+            jobId: job.id,
+            url: route.url,
+            exitCode: 3,
+            outcome: 'stopped',
+            step: 'pre-browser',
+            failedChecks: ['pre-browser-missing-answers'],
+            failedCheckReasons: [describeFailedCheck('pre-browser-missing-answers')],
+            missingQuestions: missingCheck.blockingMissing,
+            questions: missingCheck.blockingMissing,
+            reason: missingCheck.summary,
+            pendingPreserved: false,
+            next: `Provide the missing required applicant details or save the missing answers, then run apply itviec ${job.id} --live again.`,
+          },
+        },
+      };
+    }
+
     const pdfBytes = checkedPdfBytes(home, shared.pdf);
     const pdfName = employerFileName(shared.applicant);
     const lock = acquireApplyLock(home, job.id, now, { runId });
@@ -4973,10 +6060,23 @@ export async function applyItviecAttended(home, jobId, {
       pdfBytes,
       pdfName,
       accountEmail: appsSync.accountEmail,
+      advisoryMissing: missingCheck.advisoryMissing,
+      advisorySummary: missingCheck.summary,
     };
   });
 
-  const { job, route, lock, pdfBytes, pdfName, accountEmail } = preSession;
+  if (preSession.preBrowserStop) {
+    return preSession.preBrowserStop;
+  }
+
+  const { job, route, lock, pdfBytes, pdfName, accountEmail, advisoryMissing, advisorySummary } = preSession;
+  if (Array.isArray(advisoryMissing) && advisoryMissing.length > 0) {
+    if (typeof onPreBrowserNotice === 'function') {
+      onPreBrowserNotice(advisorySummary, advisoryMissing);
+    } else {
+      process.stderr.write(`${advisorySummary}\n`);
+    }
+  }
   clearSubmissionOutline(home, job.id);
   const cwd = mkdtempSync(join(tmpdir(), 'cv-apply-itviec-apply-cwd-'));
   const stateDir = mkdtempSync(join(tmpdir(), 'cv-apply-itviec-apply-state-'));
@@ -5086,7 +6186,9 @@ export async function applyItviecAttended(home, jobId, {
     }
     return {
       exitCode: outcome?.outcome === 'sent' ? 0 : 3,
-      result: outcome,
+      result: Array.isArray(advisoryMissing) && advisoryMissing.length > 0 && outcome && typeof outcome === 'object'
+        ? { ...outcome, knownMissingAnswers: advisoryMissing }
+        : outcome,
     };
   } finally {
     process.off('SIGINT', onParentSignal);

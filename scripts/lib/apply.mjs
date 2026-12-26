@@ -62,6 +62,7 @@ export const DIALOG_OUTLINE_FILE = 'dialog-outline.json';
 export const SEND_APPROVAL_FILE = 'send-approval.json';
 export const REVIEW_CONTENT_FILE = 'review.json';
 export const MAX_PDF_BYTES = 10 * 1024 * 1024;
+export const ITVIEC_MAX_PDF_BYTES = 3 * 1024 * 1024;
 export const ATS_SOURCES = ['greenhouse', 'lever', 'ashby'];
 const DAY_MS = 24 * 60 * 60 * 1000;
 const SHA256 = /^[0-9a-f]{64}$/;
@@ -432,6 +433,24 @@ function fillStandardField(entry, { applicant, pdf, missing }) {
   } else if (entry.kind === 'file' && names.includes('resume')) {
     value = pdf ? pdf.name : null;
     origin = 'cv-pdf';
+  } else if (names.includes('cv_choice')) {
+    value = 'Upload a new CV';
+    origin = 'cv-pdf';
+  } else if (names.includes('itviec_profile_preset')) {
+    value = entry.presetValue ?? null;
+    origin = 'from your ITviec profile';
+    if (required && (value === null || value === undefined || value === '' || (Array.isArray(value) && value.length === 0))) {
+      missing.push({ fieldKey: entry.fieldKey, questionId: null, label: entry.label, required: true, reason: 'cv-apply cannot fill this required field.' });
+    }
+  } else if (names.includes('itviec_unchecked')) {
+    value = false;
+    origin = 'left-empty';
+  } else if (names.includes('itviec_english')) {
+    value = entry.resolvedValue ?? null;
+    origin = entry.resolvedOrigin || 'saved English answer';
+    if (required && (value === null || value === undefined || value === '')) {
+      missing.push({ fieldKey: entry.fieldKey, questionId: null, label: entry.label, required: true, reason: 'cv-apply cannot fill this required field.' });
+    }
   } else if (names.includes('first_name')) {
     applicantField = true;
     value = applicant ? applicant.firstName : null;
@@ -450,7 +469,9 @@ function fillStandardField(entry, { applicant, pdf, missing }) {
     origin = 'applicant';
   } else if (names.includes('phone')) {
     applicantField = true;
-    value = applicant ? applicant.phone : null;
+    value = applicant
+      ? (typeof entry.presetValue === 'string' && entry.presetValue !== '' ? entry.presetValue : applicant.phone)
+      : null;
     origin = 'applicant';
   } else if (names.includes('location')) {
     applicantField = true;
@@ -476,6 +497,8 @@ function fillStandardField(entry, { applicant, pdf, missing }) {
     required,
     value,
     origin,
+    ...(Array.isArray(entry.options) && entry.options.length > 0 ? { options: entry.options } : {}),
+    ...(Number.isInteger(entry.maxLength) && entry.maxLength > 0 ? { maxLength: entry.maxLength } : {}),
   };
 }
 
@@ -483,6 +506,10 @@ function questionFields(resolved, applicant, { allowAiDraft = true, allowDecline
   const fields = [];
   const missing = [];
   for (const question of resolved.questions) {
+    const constraintMeta = {
+      ...(Number.isInteger(question.maxLength) && question.maxLength > 0 ? { maxLength: question.maxLength } : {}),
+      ...(Number.isInteger(question.maxItems) && question.maxItems > 0 ? { maxItems: question.maxItems } : {}),
+    };
     if (question.answer.state === 'saved') {
       const aiDraft = question.answer.source === 'ai-draft';
       if (aiDraft && !allowAiDraft) {
@@ -495,6 +522,7 @@ function questionFields(resolved, applicant, { allowAiDraft = true, allowDecline
           required: question.required,
           value: null,
           origin: 'left-empty',
+          ...constraintMeta,
         });
         if (question.required) {
           missing.push({
@@ -522,6 +550,7 @@ function questionFields(resolved, applicant, { allowAiDraft = true, allowDecline
         givenFor: question.answer.givenFor,
         ...(question.answer.standard ? { standard: question.answer.standard } : {}),
         ...(aiDraft ? { draftable: question.draftable === true, description: typeof question.description === 'string' ? question.description : '' } : {}),
+        ...constraintMeta,
       });
       if (question.required && question.kind === 'checkbox' && question.answer.value === false) {
         missing.push({
@@ -546,6 +575,7 @@ function questionFields(resolved, applicant, { allowAiDraft = true, allowDecline
           required: question.required,
           value: linkUrl,
           origin: 'applicant',
+          ...constraintMeta,
         });
         continue;
       }
@@ -561,6 +591,7 @@ function questionFields(resolved, applicant, { allowAiDraft = true, allowDecline
         required: true,
         value: decline,
         origin: 'eeo-decline',
+        ...constraintMeta,
       });
       continue;
     }
@@ -573,6 +604,7 @@ function questionFields(resolved, applicant, { allowAiDraft = true, allowDecline
       required: question.required,
       value: null,
       origin: 'left-empty',
+      ...constraintMeta,
     });
     if (question.required) {
       missing.push({
@@ -673,7 +705,26 @@ function buildFields({ home, job, route, applicant, pdf, itviecContext = null })
     for (const entry of resolved.standard) {
       fields.push(fillStandardField(entry, { applicant, pdf, missing }));
     }
-    const questions = questionFields(resolved, applicant, { allowAiDraft: false, allowDecline: false });
+    let rawFieldByKey = new Map();
+    try {
+      const rawForm = loadForm(home, resolved.routeJobId ?? route.id ?? job.id);
+      if (Array.isArray(rawForm?.fields)) {
+        rawFieldByKey = new Map(rawForm.fields.filter((f) => f && f.fieldKey).map((f) => [f.fieldKey, f]));
+      }
+    } catch {}
+    const enrichedResolved = {
+      ...resolved,
+      questions: (Array.isArray(resolved.questions) ? resolved.questions : []).map((q) => {
+        const raw = rawFieldByKey.get(q?.fieldKey);
+        if (!raw) return q;
+        return {
+          ...q,
+          ...(Number.isInteger(raw.maxLength) && raw.maxLength > 0 ? { maxLength: raw.maxLength } : {}),
+          ...(Number.isInteger(raw.maxItems) && raw.maxItems > 0 ? { maxItems: raw.maxItems } : {}),
+        };
+      }),
+    };
+    const questions = questionFields(enrichedResolved, applicant, { allowAiDraft: false, allowDecline: false });
     fields.push(...questions.fields);
     missing.push(...questions.missing);
     for (const entry of resolved.onScreenOnly) {
@@ -1356,8 +1407,8 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
       if (activeRoute.source === 'linkedin' && pdfBytes >= LINKEDIN_MAX_PDF_BYTES) {
         return `LinkedIn takes CV files under 2 MB; this PDF is ${(pdfBytes / 1048576).toFixed(1)} MB.`;
       }
-      if (activeRoute.source === 'itviec' && pdfBytes > MAX_PDF_BYTES) {
-        return `ITviec takes CV files up to 10 MB; this PDF is ${(pdfBytes / 1048576).toFixed(1)} MB.`;
+      if (activeRoute.source === 'itviec' && pdfBytes > ITVIEC_MAX_PDF_BYTES) {
+        return `ITviec takes CV files up to 3 MB; this PDF is ${(pdfBytes / 1048576).toFixed(1)} MB.`;
       }
       return null;
     },
