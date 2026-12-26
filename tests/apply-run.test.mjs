@@ -8500,7 +8500,7 @@ test('LinkedIn slow resume upload waits up to 3 minutes while disabled Uploading
   const EMPTY_SLOT_HTML = '<div id="easyApplyUploadedResumeRef" componentkey="easyApplyUploadedResumeRef"></div>';
   const UPLOADED_SLOT_RE = /<div id="easyApplyUploadedResumeRef" componentkey="easyApplyUploadedResumeRef">[\s\S]*?<\/div><\/div><\/div><\/div><\/div>/;
 
-  const setupOnePagePrepared = ({ now = NOW, html25 = false } = {}) => {
+  const setupOnePagePrepared = ({ now = NOW, timeZone = TZ, html25 = false } = {}) => {
     const setup = setupLinkedIn(t);
     updateDocument(setup.home, 'profiles', (doc) => {
       const p = doc.profiles.find((item) => item.id === 'backend');
@@ -8554,7 +8554,7 @@ test('LinkedIn slow resume upload waits up to 3 minutes while disabled Uploading
       onScreenOnly: [],
       progress: { state: 'complete', complete: true, needs: null, step: null, unsavable: false, updatedAt: now, completedAt: now },
     });
-    prepareApply(setup.home, setup.jobId, { now, timeZone: TZ });
+    prepareApply(setup.home, setup.jobId, { now, timeZone });
 
     let stateHtml = linkedinOnePageLarionResumeRaw;
     if (html25) {
@@ -8726,8 +8726,15 @@ test('LinkedIn slow resume upload waits up to 3 minutes while disabled Uploading
 
   // 5. Omitting options.now on fillApply refreshes send approval expiresAt against wall-clock time after upload wait finishes
   {
-    const realNow = new Date().toISOString();
-    const setup = setupOnePagePrepared({ now: realNow });
+    const realDate = new Date();
+    const realNow = realDate.toISOString();
+    const offsetHours = 12 - realDate.getUTCHours();
+    const safeTz = offsetHours === 0
+      ? 'Etc/UTC'
+      : offsetHours > 0
+        ? `Etc/GMT-${offsetHours}`
+        : `Etc/GMT+${-offsetHours}`;
+    const setup = setupOnePagePrepared({ now: realNow, timeZone: safeTz });
     const startMs = Date.now();
     let delayedOnce = false;
     let afterWaitMs = 0;
@@ -8744,7 +8751,7 @@ test('LinkedIn slow resume upload waits up to 3 minutes while disabled Uploading
         }
       },
     });
-    const filled = fillApply(setup.home, setup.jobId, { linkedinBrowserFactory: sim.factory, timeZone: TZ, random: () => 0 });
+    const filled = fillApply(setup.home, setup.jobId, { linkedinBrowserFactory: sim.factory, timeZone: safeTz, random: () => 0 });
     assert.equal(filled.outcome, 'review');
     assert.ok(afterWaitMs >= startMs + 50);
     const approval = readSendApproval(setup.home, setup.jobId);
