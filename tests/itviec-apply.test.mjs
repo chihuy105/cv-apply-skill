@@ -12,6 +12,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -42,6 +43,7 @@ import {
   stageItviecPdf,
 } from '../scripts/lib/itviec-apply.mjs';
 import {
+  DIALOG_OUTLINE_FILE,
   abortApply,
   beginSubmit,
   completeSubmit,
@@ -51,6 +53,8 @@ import {
   listPending,
   prepareApply,
   readSendApproval,
+  submissionDir,
+  submissionFolder,
   writePrivateJson,
 } from '../scripts/lib/apply.mjs';
 import {
@@ -69,13 +73,26 @@ import {
   reviewWithToken,
   sendApply,
 } from '../scripts/lib/apply-run.mjs';
-import { formPage, itviecFormPage, submitOutcome, validateItviecSameJobUrl, validateSnapshot } from '../scripts/lib/form-page.mjs';
+import {
+  formPage,
+  itviecFormPage,
+  itviecSameJobUrlCheck,
+  submitOutcome,
+  validateItviecSameJobUrl,
+  validateSnapshot,
+} from '../scripts/lib/form-page.mjs';
+import {
+  MAX_OUTLINE_DEPTH,
+  MAX_OUTLINE_NODES,
+  sanitizeOutlinePayload,
+} from '../scripts/lib/page-outline.mjs';
 import { buildCvDecisionRecord } from '../scripts/lib/cv-match.mjs';
 import { employerFileName } from '../scripts/lib/local-cv.mjs';
 import { addManualJob } from '../scripts/lib/manual.mjs';
 import { answerQuestion, questionIdFor, saveForm, setStandardAnswer } from '../scripts/lib/questions.mjs';
 import {
   bindApplicationsAccount,
+  buildMcpPayload,
   selectJobs,
   syncApplication,
 } from '../scripts/lib/applications.mjs';
@@ -5249,4 +5266,1052 @@ test('signed-out ITviec Apply link triggers clean sign-in stop, refusal formatti
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('itviecSameJobUrlCheck and itviecFormPage accept singular /job/<slug> apply and confirm paths and enforce strict refusals', () => {
+  const slug = 'remote-fullstack-engineer-ai-python-reactjs-geointegrate-0928';
+  const numericId = '0928';
+  const canonicalUrl = `https://itviec.com/it-jobs/${slug}`;
+
+  const validApplyUrls = [
+    `https://itviec.com/job/${slug}/job_applications/new`,
+    `https://itviec.com/job/${slug}/job_applications/new/`,
+    `https://itviec.com/JOB/${slug.toUpperCase()}/job_applications/new/`,
+    `https://itviec.com/job/${slug}/job_applications`,
+    `https://itviec.com/job/${slug}/apply`,
+    `https://itviec.com/job/${slug}`,
+    `https://itviec.com/job/${slug}/job-applications`,
+    `https://itviec.com/job/${slug}/job-applications/new`,
+  ];
+  for (const raw of validApplyUrls) {
+    const normalized = raw.replace(/\/+$/, '').toLowerCase();
+    assert.equal(validateItviecSameJobUrl(raw, canonicalUrl), normalized, raw);
+    assert.equal(validateItviecSameJobUrl(raw, canonicalUrl, { allowConfirmation: true }), normalized, raw);
+    assert.equal(itviecSameJobUrlCheck(raw, slug, numericId, false), normalized, raw);
+  }
+
+  const validConfirmOnlyUrls = [
+    `https://itviec.com/job/${slug}/job_applications/success`,
+    `https://itviec.com/job/${slug}/job_applications/confirmation`,
+    `https://itviec.com/job/${slug}/job-applications/success`,
+    `https://itviec.com/job/${slug}/job-applications/confirmation`,
+    `https://itviec.com/job/${slug}/applied`,
+    `https://itviec.com/job/${slug}/confirmation`,
+    `https://itviec.com/job/${slug}/success`,
+    `https://itviec.com/job/${slug}/apply/confirmation`,
+    `https://itviec.com/job/${slug}/apply/success`,
+    `https://itviec.com/job/${slug}/job_applications/success?applied=true`,
+    `https://itviec.com/job/${slug}/job_applications/success?submitted=true`,
+    `https://itviec.com/job/${slug}/job_applications/success?status=ok`,
+    `https://itviec.com/it-jobs/${slug}/job-applications/confirmation`,
+    `https://itviec.com/it-jobs/${slug}/job-applications/success`,
+  ];
+  for (const raw of validConfirmOnlyUrls) {
+    assert.equal(validateItviecSameJobUrl(raw, canonicalUrl, { allowConfirmation: false }), null, `apply should refuse ${raw}`);
+    assert.equal(validateItviecSameJobUrl(raw, canonicalUrl, { allowConfirmation: true }), raw, `confirm should accept ${raw}`);
+  }
+
+  const refusedUrls = [
+    `https://itviec.com/job/other-job-0928/job_applications/new`,
+    `https://itviec.com/job/remote-fullstack-engineer-ai-python-reactjs-geointegrate-9999/job_applications/new`,
+    `https://itviec.com/job/remote-fullstack-engineer-ai-python-reactjs-geointegrate/job_applications/new`,
+    `https://itviec.com/job/${numericId}/job_applications/new`,
+    `https://itviec.com/job/${numericId}`,
+    `http://itviec.com/job/${slug}/job_applications/new`,
+    `https://www.itviec.com/job/${slug}/job_applications/new`,
+    `https://evil.example/job/${slug}/job_applications/new`,
+    `https://itviec.com:8443/job/${slug}/job_applications/new`,
+    `https://itviec.com:443/job/${slug}/job_applications/new`,
+    `https://user:pass@itviec.com/job/${slug}/job_applications/new`,
+    `https://itviec.com/job/${slug}/job_applications/new#x`,
+    `https://itviec.com/job/${slug}/../other-9999`,
+    `https://itviec.com/job/${slug}%2fjob_applications%2fnew`,
+    `https://itviec.com/job/${slug}/%2e%2e/other-9999`,
+    `https://itviec.com/job/${slug}/sign_in`,
+    `https://itviec.com/job/${slug}/login`,
+    `https://itviec.com/job/${slug}/job_applications/new?redirect=https://evil.example`,
+    `https://itviec.com/job/${slug}/job_applications/new?return_to=/x`,
+    `https://itviec.com/job/${slug}/job_applications/new?next=/x`,
+    `https://itviec.com/job/${slug}/job_applications/new?url=https://evil.example`,
+    `https://itviec.com/job/${slug}/job_applications/new?token=secret`,
+    `https://itviec.com/job/${slug}/job_applications/new?code=1234`,
+    `https://itviec.com/job/${slug}/job_applications/new?auth=1`,
+    `https://itviec.com/job/${slug}/job_applications/new?foo=bar`,
+  ];
+  for (const raw of refusedUrls) {
+    assert.equal(validateItviecSameJobUrl(raw, canonicalUrl, { allowConfirmation: false }), null, `apply should refuse ${raw}`);
+    assert.equal(validateItviecSameJobUrl(raw, canonicalUrl, { allowConfirmation: true }), null, `confirm should refuse ${raw}`);
+  }
+
+  assert.equal(itviecSameJobUrlCheck(`https://itviec.com/job/${slug}/job_applications/new`, 'no-number-slug', '0928', false), null);
+  assert.equal(itviecSameJobUrlCheck(`https://itviec.com/job/${slug}/job_applications/new`, slug, '9999', false), null);
+
+  const singularApplyUrl = `https://itviec.com/job/${slug}/job_applications/new`;
+  const page = itviecFormPage({ canonicalUrl, applyUrl: singularApplyUrl });
+  assert.equal(page.url, canonicalUrl);
+  assert.equal(page.applyUrl, singularApplyUrl);
+  assert.equal(page.check(canonicalUrl), null);
+  assert.equal(page.check(singularApplyUrl), null);
+  assert.match(page.check(`https://itviec.com/job/other-job-0928/job_applications/new`), /left the selected ITviec job page/);
+  assert.equal(page.checkSubmitted(`https://itviec.com/job/${slug}/job_applications/success`), null);
+  assert.match(page.checkSubmitted(`https://itviec.com/job/other-job-0928/job_applications/success`), /left the selected ITviec job/);
+});
+
+function makeRichFormDom({
+  url,
+  action,
+  method = 'post',
+  controls,
+  submitButtons = [{ text: 'Send my CV', disabled: false }],
+  navLinkCount = 240,
+  extraAlerts = [],
+  includeForm = true,
+  preExistingConfirmation = false,
+  confirmationSuccess = false,
+  confirmationError = false,
+  title = 'Remote Fullstack Engineer | ITviec',
+} = {}) {
+  class FakeEvent {
+    constructor(t) {
+      this.type = t;
+    }
+  }
+  const makeEl = (tagName, props = {}, children = []) => {
+    const el = {
+      tagName: tagName.toUpperCase(),
+      nodeType: 1,
+      isConnected: true,
+      hidden: Boolean(props.hidden),
+      disabled: Boolean(props.disabled),
+      required: Boolean(props.required),
+      id: props.id ?? '',
+      name: props.name ?? '',
+      type: props.type ?? '',
+      value: props.value ?? '',
+      checked: Boolean(props.checked),
+      innerText: props.innerText ?? '',
+      textContent: props.innerText ?? '',
+      options: props.options ?? [],
+      files: props.files ?? [],
+      dataset: {},
+      parentElement: null,
+      children,
+      _attrs: { ...(props.attrs ?? {}) },
+      getAttribute(name) {
+        if (name === 'role' && props.role) return props.role;
+        if (name === 'type' && props.type) return props.type;
+        if (name === 'name' && props.name) return props.name;
+        if (name === 'href' && props.href) return props.href;
+        if (name === 'action' && props.action !== undefined) return props.action;
+        if (name === 'method' && props.method !== undefined) return props.method;
+        if (name === 'aria-label' && props.ariaLabel) return props.ariaLabel;
+        if (name === 'required') return this.required ? '' : null;
+        return Object.hasOwn(this._attrs, name) ? this._attrs[name] : null;
+      },
+      setAttribute(name, val) {
+        this._attrs[name] = String(val);
+      },
+      removeAttribute(name) {
+        delete this._attrs[name];
+      },
+      hasAttribute(name) {
+        if (name === 'href') return Boolean(props.href || this._attrs.href);
+        if (name === 'required') return this.required;
+        return Object.hasOwn(this._attrs, name);
+      },
+      getBoundingClientRect() {
+        return props.rect ?? { width: 220, height: 34 };
+      },
+      closest(sel) {
+        let cur = this.parentElement;
+        while (cur) {
+          const tag = String(cur.tagName || '').toLowerCase();
+          if (sel.split(',').some((s) => s.trim() === tag)) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      dispatchEvent() {
+        return true;
+      },
+      click() {
+        if (this.type === 'checkbox' || this.type === 'radio') this.checked = !this.checked;
+        props.onClick?.(this);
+      },
+      querySelector(sel) {
+        return this.querySelectorAll(sel)[0] ?? null;
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        const match = (n) => {
+          const tag = String(n.tagName || '').toLowerCase();
+          const type = String(n.type || '').toLowerCase();
+          const role = typeof n.getAttribute === 'function' ? String(n.getAttribute('role') || '').toLowerCase() : '';
+          for (const part of sel.split(',').map((s) => s.trim())) {
+            if (part === 'form' && tag === 'form') return true;
+            if (part === 'input[type="file"]' && tag === 'input' && type === 'file') return true;
+            if (part === 'input' && tag === 'input') return true;
+            if (part === 'select' && tag === 'select') return true;
+            if (part === 'textarea' && tag === 'textarea') return true;
+            if (part === 'button[type="submit"]' && tag === 'button' && type === 'submit') return true;
+            if (part === 'input[type="submit"]' && tag === 'input' && type === 'submit') return true;
+            if (part === 'button:not([type])' && tag === 'button' && !type) return true;
+            if (part === 'input[type="hidden"]' && tag === 'input' && type === 'hidden') return true;
+            if (part === '[role="alert"]' && role === 'alert') return true;
+            if (part === '[role="dialog"]' && role === 'dialog') return true;
+            if (part === '.alert-danger' && props.className === 'alert-danger') return true;
+            if (part === '.apply-error' && props.className === 'apply-error') return true;
+            if (part === '.apply-success' && props.className === 'apply-success') return true;
+          }
+          return false;
+        };
+        const walk = (node) => {
+          for (const ch of node.children ?? []) {
+            if (match(ch)) out.push(ch);
+            walk(ch);
+          }
+        };
+        walk(this);
+        return out;
+      },
+    };
+    for (const ch of children) {
+      if (ch) ch.parentElement = el;
+    }
+    return el;
+  };
+
+  class FakeInputElement {
+    constructor(c) {
+      this.tagName = c.type === 'textarea' ? 'TEXTAREA' : c.type === 'select' ? 'SELECT' : 'INPUT';
+      this.type = c.type;
+      this.id = c.id ?? '';
+      this.name = c.name ?? '';
+      this.required = Boolean(c.required);
+      this.disabled = Boolean(c.disabled);
+      this.hidden = Boolean(c.hidden);
+      this.isConnected = true;
+      this.nodeType = 1;
+      this.parentElement = null;
+      this.dataset = {};
+      this.value = c.value ?? '';
+      this.checked = Boolean(c.checked);
+      this.files = (c.files ?? []).map((name, idx) => ({ name, size: c.fileSizes?.[idx] ?? 0 }));
+      this.options = (c.options ?? []).map((o) => ({ text: o, value: o, selected: false, disabled: false }));
+      this._attrs = { name: this.name, type: this.type, 'aria-label': c.label ?? '' };
+      if (c.hidden) this._attrs.hidden = '';
+    }
+    getAttribute(name) {
+      if (name === 'required') return this.required ? '' : null;
+      return Object.hasOwn(this._attrs, name) ? this._attrs[name] : null;
+    }
+    setAttribute(name, val) {
+      this._attrs[name] = String(val);
+    }
+    removeAttribute(name) {
+      delete this._attrs[name];
+    }
+    hasAttribute(name) {
+      return name === 'required' ? this.required : Object.hasOwn(this._attrs, name);
+    }
+    getBoundingClientRect() {
+      return this.hidden ? { width: 0, height: 0 } : { width: 240, height: 32 };
+    }
+    closest() {
+      return null;
+    }
+    dispatchEvent() {
+      return true;
+    }
+    click() {
+      if (this.type === 'checkbox' || this.type === 'radio') this.checked = !this.checked;
+    }
+    querySelectorAll() {
+      return [];
+    }
+  }
+
+  const navLinks = Array.from({ length: navLinkCount }, (_, idx) =>
+    makeEl('a', { href: `https://itviec.com/nav-${idx}?token=SECRET_NAV_TOKEN_${idx}`, innerText: `Nav ${idx}` }),
+  );
+  const headerEl = makeEl('header', { role: 'banner' }, [makeEl('nav', { role: 'navigation' }, navLinks)]);
+
+  const controlNodes = (controls ?? []).map((c) => new FakeInputElement(c));
+  const labelAndFieldRows = controlNodes.map((ctrlEl, idx) => {
+    const lbl = makeEl('label', { innerText: controls[idx].label ?? '', attrs: { for: ctrlEl.id } });
+    return makeEl('div', {}, [lbl, ctrlEl]);
+  });
+
+  const csrfHidden = new FakeInputElement({ type: 'hidden', name: 'authenticity_token', id: 'csrf', value: 'CSRF_SECRET_999' });
+  const submitNodes = submitButtons.map((sb) =>
+    makeEl('button', {
+      type: 'submit',
+      innerText: sb.text,
+      disabled: Boolean(sb.disabled),
+      onClick: sb.onClick,
+    }),
+  );
+
+  const alertNodes = extraAlerts.map((msg) => makeEl('div', { role: 'alert', innerText: msg }));
+  const formChildren = [...labelAndFieldRows, csrfHidden, ...alertNodes, ...submitNodes];
+  const formEl = includeForm
+    ? makeEl('form', { id: 'itviec-app-form', action, method, rect: { width: 500, height: 500 } }, formChildren)
+    : null;
+  if (formEl) {
+    for (const ctrlEl of controlNodes) ctrlEl.form = formEl;
+    for (const btnEl of submitNodes) btnEl.form = formEl;
+    formEl.querySelectorAll = (sel) => {
+      if (sel.includes('hidden')) return [csrfHidden];
+      if (sel.includes('submit')) return submitNodes;
+      if (sel.includes('file')) return controlNodes.filter((c) => c.type === 'file');
+      if (sel.includes('[role="alert"]')) return alertNodes;
+      if (sel.includes('input, select, textarea')) return controlNodes;
+      return [];
+    };
+    formEl.querySelector = (sel) => formEl.querySelectorAll(sel)[0] ?? null;
+  }
+
+  const bodyChildren = [headerEl];
+  if (formEl) {
+    bodyChildren.push(makeEl('main', {}, [makeEl('section', {}, [makeEl('div', {}, [formEl])])]));
+  }
+  if (preExistingConfirmation) {
+    bodyChildren.push(makeEl('div', { className: 'apply-success', innerText: 'Thank you for applying!' }));
+  }
+  if (confirmationSuccess) {
+    bodyChildren.push(makeEl('div', { className: 'apply-success', innerText: 'Your application has been submitted successfully!' }));
+  }
+  if (confirmationError) {
+    bodyChildren.push(makeEl('div', { className: 'apply-error', innerText: 'Application submission failed!' }));
+  }
+  const footerEl = makeEl('footer', { role: 'contentinfo' }, [
+    makeEl('a', { href: 'https://itviec.com/terms?token=SECRET_FOOTER_TOKEN', innerText: 'Terms' }),
+  ]);
+  bodyChildren.push(footerEl);
+
+  const bodyEl = makeEl('body', { innerText: title }, bodyChildren);
+  const parsedLoc = new URL(url);
+  const docEl = {
+    title,
+    baseURI: url,
+    body: bodyEl,
+    querySelector: (sel) => {
+      if (sel === 'base') return null;
+      if (sel === 'h1') return null;
+      return bodyEl.querySelector(sel);
+    },
+    querySelectorAll: (sel) => {
+      if (sel === 'form') return formEl ? [formEl] : [];
+      if (sel === 'input[type="file"]') return controlNodes.filter((c) => c.type === 'file');
+      if (sel.includes('submit')) return submitNodes;
+      if (sel.includes('input, select, textarea')) return controlNodes;
+      if (sel === 'a') return [...navLinks, footerEl.children[0]];
+      if (sel.includes('.apply-success') || sel.includes('[data-testid*="success"]')) {
+        return bodyChildren.filter((n) => n.innerText && n.innerText.includes('submitted') || n.innerText === 'Thank you for applying!');
+      }
+      if (sel.includes('.apply-error')) {
+        return bodyChildren.filter((n) => n.innerText && n.innerText.includes('failed'));
+      }
+      if (sel.includes('[role="alert"]')) return alertNodes;
+      return [];
+    },
+    getElementById: () => null,
+  };
+  const sandbox = {
+    document: docEl,
+    window: null,
+    location: {
+      href: url,
+      pathname: parsedLoc.pathname,
+      origin: parsedLoc.origin,
+      protocol: parsedLoc.protocol,
+    },
+    Event: FakeEvent,
+    HTMLInputElement: FakeInputElement,
+    HTMLTextAreaElement: FakeInputElement,
+    HTMLSelectElement: FakeInputElement,
+    CSS: { escape: (x) => String(x) },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    URL,
+  };
+  sandbox.window = sandbox;
+  sandbox.window.top = sandbox;
+  sandbox.window.self = sandbox;
+  return { sandbox, controlNodes, submitNodes };
+}
+
+test('full watched ITviec /job/<slug> apply flow succeeds through record, duplicate refusal, and daily limit count', async () => {
+  const slug = 'remote-fullstack-engineer-ai-python-reactjs-geointegrate-0928';
+  const canonicalUrl = `https://itviec.com/it-jobs/${slug}`;
+  const applyUrl = `https://itviec.com/job/${slug}/job_applications/new`;
+  const actionUrl = `https://itviec.com/job/${slug}/job_applications`;
+  const confirmUrl = `https://itviec.com/job/${slug}/job_applications/success`;
+
+  const { dir, home, job, pdfBytes } = createItviecHome({ jobUrl: canonicalUrl });
+  try {
+    // Seed a stale dialog-outline.json to prove the new run clears it
+    const staleOutlinePath = join(submissionDir(home, job.id), DIALOG_OUTLINE_FILE);
+    writePrivateJson(staleOutlinePath, { stale: true });
+    assert.equal(existsSync(staleOutlinePath), true);
+
+    const jobApplyLink = makeFakeDomNode({
+      tagName: 'A',
+      innerText: 'Apply now',
+      href: applyUrl,
+      rect: { width: 150, height: 44 },
+    });
+    const jobH1 = makeFakeDomNode({
+      tagName: 'H1',
+      innerText: 'Remote Fullstack Engineer',
+      rect: { width: 420, height: 40 },
+    });
+    const jobDom = makeWallDom({
+      url: canonicalUrl,
+      title: 'Remote Fullstack Engineer | GeoIntegrate | ITviec',
+      h1: jobH1,
+      elementsBySelector: { 'a[href], button': [jobApplyLink] },
+    });
+
+    const formControls = [
+      { type: 'text', name: 'full_name', id: 'full_name', label: 'Full Name', required: true, value: '' },
+      { type: 'email', name: 'email', id: 'email', label: 'Email', required: true, value: '' },
+      { type: 'tel', name: 'phone', id: 'phone', label: 'Phone number', required: true, value: '' },
+      { type: 'textarea', name: 'cover_letter', id: 'cover_letter', label: 'Cover Letter', required: false, value: '' },
+      { type: 'file', name: 'cv_file', id: 'cv_file', label: 'Upload CV', required: true, files: [] },
+    ];
+    let submittedClicked = false;
+    const formDom = makeRichFormDom({
+      url: applyUrl,
+      action: actionUrl,
+      controls: formControls,
+      submitButtons: [{ text: 'Send my CV', onClick: () => { submittedClicked = true; } }],
+    });
+    const confirmDom = makeRichFormDom({
+      url: confirmUrl,
+      action: actionUrl,
+      controls: [],
+      includeForm: false,
+      confirmationSuccess: true,
+    });
+
+    const pdfName = employerFileName({ firstName: 'Jane', lastName: 'Doe' });
+    const outcome = await applyItviecAttended(home, job.id, {
+      live: true,
+      acceptRisk: true,
+      account: ACCOUNT,
+      now: NOW,
+      timeZone: TIME_ZONE,
+      env: {},
+      platform: 'darwin',
+      execVersion: () => ({ status: 0, stdout: '2.1.358 (Claude Code)' }),
+      hostCheck: () => ({ ok: true }),
+      launchTerminal: async ({ policyPath, policy }) => {
+        assert.equal(existsSync(staleOutlinePath), false);
+        let step = 0;
+        const rh = (ph, pay) => runItviecApplyHook({
+          phase: ph,
+          stdinText: JSON.stringify(pay),
+          env: { CV_APPLY_ITVIEC_APPLY_POLICY: policyPath },
+          nowMs: () => Date.parse(NOW) + ++step * 1000,
+        });
+        return runSupervisorProcess(policyPath, {
+          requireTty: false,
+          timeoutMs: 8000,
+          closeGraceMs: 40,
+          pollMs: 15,
+          execVersion: () => ({ status: 0, stdout: '2.1.358 (Claude Code)' }),
+          listTools: () => ITVIEC_APPLY_REQUIRED_TOOLS,
+          spawnChild: () => {
+            setTimeout(() => {
+              rh('pre', { session_id: 's-geo', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true } });
+              rh('post', { session_id: 's-geo', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true }, tool_response: {} });
+              rh('pre', { session_id: 's-geo', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {} });
+              rh('post', { session_id: 's-geo', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {}, tool_response: { tabId: 42 } });
+              rh('pre', { session_id: 's-geo', tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: canonicalUrl } });
+              rh('post', { session_id: 's-geo', tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: canonicalUrl }, tool_response: {} });
+
+              const ijPre = rh('pre', { session_id: 's-geo', tool_use_id: '4', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.INSPECT_JOB } });
+              const { envelope: ijEnv } = runWrappedVmScript(ijPre.hookSpecificOutput.updatedInput.text, jobDom.sandbox);
+              rh('post', { session_id: 's-geo', tool_use_id: '4', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: ijPre.hookSpecificOutput.updatedInput, tool_response: chromeToolResponse(ijEnv, 42) });
+
+              rh('pre', { session_id: 's-geo', tool_use_id: '5', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: applyUrl } });
+              rh('post', { session_id: 's-geo', tool_use_id: '5', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: applyUrl }, tool_response: {} });
+
+              const ifPre = rh('pre', { session_id: 's-geo', tool_use_id: '6', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.INSPECT_FORM } });
+              const { envelope: ifEnv } = runWrappedVmScript(ifPre.hookSpecificOutput.updatedInput.text, formDom.sandbox);
+              rh('post', { session_id: 's-geo', tool_use_id: '6', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: ifPre.hookSpecificOutput.updatedInput, tool_response: chromeToolResponse(ifEnv, 42) });
+
+              const ffPre = rh('pre', { session_id: 's-geo', tool_use_id: '7', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.FILL_FORM } });
+              const { envelope: ffEnv } = runWrappedVmScript(ffPre.hookSpecificOutput.updatedInput.text, formDom.sandbox);
+              rh('post', { session_id: 's-geo', tool_use_id: '7', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: ffPre.hookSpecificOutput.updatedInput, tool_response: chromeToolResponse(ffEnv, 42) });
+
+              const rpPre = rh('pre', { session_id: 's-geo', tool_use_id: '8', tool_name: 'mcp__claude-in-chrome__read_page', tool_input: { tabId: 42, filter: 'interactive' } });
+              assert.equal(rpPre.hookSpecificOutput.permissionDecision, 'allow');
+              const fileAria = formDom.controlNodes[4].getAttribute('aria-label');
+              rh('post', { session_id: 's-geo', tool_use_id: '8', tool_name: 'mcp__claude-in-chrome__read_page', tool_input: { tabId: 42, filter: 'interactive' }, tool_response: { nodes: [{ tag: 'input', type: 'file', ariaLabel: fileAria, ref: 'ref_geo_cv' }] } });
+
+              rh('pre', { session_id: 's-geo', tool_use_id: '9', tool_name: 'mcp__claude-in-chrome__file_upload', tool_input: { origin: 'https://itviec.com', tabId: 42, ref: 'ref_geo_cv', paths: [policy.stagedPdfPath] } });
+              formDom.controlNodes[4].files = [{ name: pdfName, size: pdfBytes.length }];
+              rh('post', { session_id: 's-geo', tool_use_id: '9', tool_name: 'mcp__claude-in-chrome__file_upload', tool_input: { origin: 'https://itviec.com', tabId: 42, ref: 'ref_geo_cv', paths: [policy.stagedPdfPath] }, tool_response: { ok: true } });
+
+              const vfPre = rh('pre', { session_id: 's-geo', tool_use_id: '10', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.VERIFY_FORM } });
+              const { envelope: vfEnv } = runWrappedVmScript(vfPre.hookSpecificOutput.updatedInput.text, formDom.sandbox);
+              rh('post', { session_id: 's-geo', tool_use_id: '10', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: vfPre.hookSpecificOutput.updatedInput, tool_response: chromeToolResponse(vfEnv, 42) });
+
+              assert.deepEqual(rh('prompt', { session_id: 's-geo', prompt: 'send' }), {});
+
+              const rcPre = rh('pre', { session_id: 's-geo', tool_use_id: '11', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.RECHECK_BEFORE_SUBMIT } });
+              const { envelope: rcEnv } = runWrappedVmScript(rcPre.hookSpecificOutput.updatedInput.text, formDom.sandbox);
+              rh('post', { session_id: 's-geo', tool_use_id: '11', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: rcPre.hookSpecificOutput.updatedInput, tool_response: chromeToolResponse(rcEnv, 42) });
+
+              const subPre = rh('pre', { session_id: 's-geo', tool_use_id: '12', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.SUBMIT_FORM } });
+              const { envelope: subEnv } = runWrappedVmScript(subPre.hookSpecificOutput.updatedInput.text, formDom.sandbox);
+              rh('post', { session_id: 's-geo', tool_use_id: '12', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: subPre.hookSpecificOutput.updatedInput, tool_response: chromeToolResponse(subEnv, 42) });
+
+              const confPre = rh('pre', { session_id: 's-geo', tool_use_id: '13', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.READ_CONFIRMATION } });
+              const { envelope: confEnv } = runWrappedVmScript(confPre.hookSpecificOutput.updatedInput.text, confirmDom.sandbox);
+              rh('post', { session_id: 's-geo', tool_use_id: '13', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: confPre.hookSpecificOutput.updatedInput, tool_response: chromeToolResponse(confEnv, 42) });
+
+              rh('pre', { session_id: 's-geo', tool_use_id: '14', tool_name: 'mcp__claude-in-chrome__tabs_close_mcp', tool_input: { tabId: 42 } });
+              rh('post', { session_id: 's-geo', tool_use_id: '14', tool_name: 'mcp__claude-in-chrome__tabs_close_mcp', tool_input: { tabId: 42 }, tool_response: { ok: true } });
+            }, 25);
+            return fakeSupervisedChild({ pid: 99983, onKill: () => {} });
+          },
+        });
+      },
+    });
+
+    assert.equal(submittedClicked, true);
+    assert.equal(outcome.exitCode, 0);
+    assert.equal(outcome.result.outcome, 'sent');
+    assert.equal(outcome.result.dialogOutlineFile, undefined);
+    assert.equal(outcome.result.failedChecks, undefined);
+    assert.equal(outcome.result.failedCheckReasons, undefined);
+    assert.equal(existsSync(staleOutlinePath), false);
+    assert.equal(listPending(home).pending.length, 0);
+    assert.equal(readApplyLock(home, NOW), null);
+
+    const appsDoc = readDocument(home, 'applications');
+    assert.equal(appsDoc.applications.length, 1);
+    const app = appsDoc.applications[0];
+    assert.equal(app.url, canonicalUrl);
+    assert.equal(app.source, 'itviec');
+    assert.equal(app.evidence.files.includes(DIALOG_OUTLINE_FILE), false);
+
+    const liveJob = readDocument(home, 'jobs').jobs[job.id];
+    assert.equal(liveJob.status, 'applied');
+    const mcpPayload = buildMcpPayload(app, liveJob);
+    assert.equal(JSON.stringify(mcpPayload).includes(DIALOG_OUTLINE_FILE), false);
+
+    const itviecCtx = createItviecAttendedContext({
+      jobId: job.id,
+      runId: 'run-cap-check',
+      lockId: 'lock-cap-check',
+      routeId: job.id,
+      sourceId: job.sourceId,
+      url: canonicalUrl,
+    });
+    const allow = allowance({
+      config: readDocument(home, 'config'),
+      limits: normalizeLimits(readOptionalDocument(home, 'pending')?.limits),
+      records: submittedRecords(appsDoc.applications, listPending(home).pending),
+      source: 'itviec',
+      now: NOW,
+      timeZone: TIME_ZONE,
+      ignorePacing: true,
+      itviecContext: itviecCtx,
+    });
+    assert.equal(allow.ok, true);
+    assert.equal(allow.cap.usedToday, 1);
+    assert.equal(allow.cap.remainingToday, 3);
+
+    await assert.rejects(
+      () => applyItviecAttended(home, job.id, {
+        live: true,
+        acceptRisk: true,
+        account: ACCOUNT,
+        now: NOW,
+        timeZone: TIME_ZONE,
+        env: {},
+        platform: 'darwin',
+        execVersion: () => ({ status: 0, stdout: '2.1.358 (Claude Code)' }),
+        hostCheck: () => ({ ok: true }),
+      }),
+      /already applied/i,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('form-page and post-submit stops save sanitized 0600 dialog-outline.json with plain-English failedChecks, collapse nav chrome, and never leak values or tokens', async () => {
+  const slug = 'remote-fullstack-engineer-ai-python-reactjs-geointegrate-0928';
+  const canonicalUrl = `https://itviec.com/it-jobs/${slug}`;
+  const applyUrl = `https://itviec.com/job/${slug}/job_applications/new`;
+  const actionUrl = `https://itviec.com/job/${slug}/job_applications`;
+
+  const sensitiveTokens = [
+    'Jane Doe',
+    'candidate@example.com',
+    '+84 900000001',
+    '123 Secret Street',
+    'CSRF_SECRET_999',
+    'SECRET_NAV_TOKEN',
+    'SECRET_FOOTER_TOKEN',
+    'SECRET_ACTION_TOKEN',
+    'Canary Custom Question Label',
+    'authenticity_token',
+    'full_name',
+    'custom_canary_q',
+    'https://itviec.com',
+    'https://evil.example',
+    'WRONG_PREFILL_VAL',
+  ];
+
+  const assertOutlineSafe = (home, jobId, expectedChecks, expectedStep) => {
+    const outlinePath = join(submissionDir(home, jobId), DIALOG_OUTLINE_FILE);
+    assert.equal(existsSync(outlinePath), true, `missing outline for ${expectedChecks.join(',')}`);
+    if (process.platform !== 'win32') {
+      assert.equal(statSync(outlinePath).mode & 0o777, 0o600);
+    }
+    const raw = readFileSync(outlinePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    assert.equal(parsed.jobId, jobId);
+    assert.equal(parsed.step, expectedStep);
+    assert.deepEqual(parsed.failedChecks, expectedChecks);
+    assert.ok(Array.isArray(parsed.failedCheckReasons) && parsed.failedCheckReasons.length === expectedChecks.length);
+    for (const reason of parsed.failedCheckReasons) {
+      assert.equal(typeof reason, 'string');
+      assert.ok(reason.length > 0);
+    }
+    for (const forbidden of sensitiveTokens) {
+      assert.equal(raw.includes(forbidden), false, `outline leaked "${forbidden}"`);
+    }
+    return parsed;
+  };
+
+  // 1. INSPECT_FORM stops across 5 distinct checks, collapsing >220 nav links so the form reaches the outline cleanly
+  const inspectCases = [
+    {
+      name: '0 visible app forms',
+      expectedCheck: 'single-application-form',
+      expectedReasonRe: /Expected 1 visible application form/,
+      buildDom: () => makeRichFormDom({
+        url: applyUrl,
+        action: `${actionUrl}?token=SECRET_ACTION_TOKEN`,
+        includeForm: false,
+        controls: [],
+      }),
+    },
+    {
+      name: '2 submit buttons',
+      expectedCheck: 'single-submit-button',
+      expectedReasonRe: /Expected 1 submit button.*found 2/,
+      buildDom: () => makeRichFormDom({
+        url: applyUrl,
+        action: actionUrl,
+        controls: [
+          { type: 'text', name: 'full_name', id: 'full_name', label: 'Full Name', required: true, value: 'Jane Doe' },
+          { type: 'file', name: 'cv_file', id: 'cv_file', label: 'Upload CV', required: true, files: [] },
+        ],
+        submitButtons: [{ text: 'Send my CV' }, { text: 'Apply now' }],
+      }),
+    },
+    {
+      name: 'disallowed form action',
+      expectedCheck: 'form-action-url',
+      expectedReasonRe: /Form action.*outside verified same-job ITviec endpoints|Application form target address/i,
+      buildDom: () => makeRichFormDom({
+        url: applyUrl,
+        action: 'https://evil.example/steal?token=SECRET_ACTION_TOKEN',
+        controls: [
+          { type: 'text', name: 'full_name', id: 'full_name', label: 'Full Name', required: true, value: '' },
+          { type: 'file', name: 'cv_file', id: 'cv_file', label: 'Upload CV', required: true, files: [] },
+        ],
+      }),
+    },
+    {
+      name: 'unexpected submit label',
+      expectedCheck: 'submit-button-label',
+      expectedReasonRe: /Submit button label is missing or unsafe/,
+      buildDom: () => makeRichFormDom({
+        url: applyUrl,
+        action: actionUrl,
+        controls: [
+          { type: 'text', name: 'full_name', id: 'full_name', label: 'Full Name', required: true, value: '' },
+          { type: 'file', name: 'cv_file', id: 'cv_file', label: 'Upload CV', required: true, files: [] },
+        ],
+        submitButtons: [{ text: 'Pay Now' }],
+      }),
+    },
+    {
+      name: 'untrusted prefill',
+      expectedCheck: 'trusted-prefill',
+      expectedReasonRe: /pre-filled a field with an untrusted/,
+      buildDom: () => makeRichFormDom({
+        url: applyUrl,
+        action: actionUrl,
+        controls: [
+          { type: 'text', name: 'full_name', id: 'full_name', label: 'Full Name', required: true, value: 'WRONG_PREFILL_VAL' },
+          { type: 'text', name: 'custom_canary_q', id: 'custom_canary_q', label: 'Canary Custom Question Label', required: false, value: '' },
+          { type: 'text', name: 'address', id: 'address', label: 'Address', required: false, value: '123 Secret Street' },
+          { type: 'file', name: 'cv_file', id: 'cv_file', label: 'Upload CV', required: true, files: [] },
+        ],
+      }),
+    },
+  ];
+
+  for (const tc of inspectCases) {
+    const { dir, home, job } = createItviecHome({ jobUrl: canonicalUrl });
+    try {
+      const formDom = tc.buildDom();
+      const outcome = await applyItviecAttended(home, job.id, {
+        live: true,
+        acceptRisk: true,
+        account: ACCOUNT,
+        now: NOW,
+        timeZone: TIME_ZONE,
+        env: {},
+        platform: 'darwin',
+        execVersion: () => ({ status: 0, stdout: '2.1.358 (Claude Code)' }),
+        hostCheck: () => ({ ok: true }),
+        launchTerminal: async ({ policyPath }) => {
+          let step = 0;
+          const rh = (ph, pay) => runItviecApplyHook({
+            phase: ph,
+            stdinText: JSON.stringify(pay),
+            env: { CV_APPLY_ITVIEC_APPLY_POLICY: policyPath },
+            nowMs: () => Date.parse(NOW) + ++step * 1000,
+          });
+          return runSupervisorProcess(policyPath, {
+            requireTty: false,
+            timeoutMs: 8000,
+            closeGraceMs: 40,
+            pollMs: 15,
+            execVersion: () => ({ status: 0, stdout: '2.1.358 (Claude Code)' }),
+            listTools: () => ITVIEC_APPLY_REQUIRED_TOOLS,
+            spawnChild: () => {
+              setTimeout(() => {
+                rh('pre', { session_id: 's-ins', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true } });
+                rh('post', { session_id: 's-ins', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true }, tool_response: {} });
+                rh('pre', { session_id: 's-ins', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {} });
+                rh('post', { session_id: 's-ins', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {}, tool_response: { tabId: 42 } });
+                rh('pre', { session_id: 's-ins', tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: canonicalUrl } });
+                rh('post', { session_id: 's-ins', tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: canonicalUrl }, tool_response: {} });
+                const ijPre = rh('pre', { session_id: 's-ins', tool_use_id: '4', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.INSPECT_JOB } });
+                rh('post', { session_id: 's-ins', tool_use_id: '4', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: ijPre.hookSpecificOutput.updatedInput, tool_response: scriptResponse({ url: canonicalUrl, mode: 'link', applyUrl }) });
+                rh('pre', { session_id: 's-ins', tool_use_id: '5', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: applyUrl } });
+                rh('post', { session_id: 's-ins', tool_use_id: '5', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: applyUrl }, tool_response: {} });
+                const ifPre = rh('pre', { session_id: 's-ins', tool_use_id: '6', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.INSPECT_FORM } });
+                const { envelope: ifEnv } = runWrappedVmScript(ifPre.hookSpecificOutput.updatedInput.text, formDom.sandbox);
+                rh('post', { session_id: 's-ins', tool_use_id: '6', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: ifPre.hookSpecificOutput.updatedInput, tool_response: chromeToolResponse(ifEnv, 42) });
+                rh('pre', { session_id: 's-ins', tool_use_id: '7', tool_name: 'mcp__claude-in-chrome__tabs_close_mcp', tool_input: { tabId: 42 } });
+                rh('post', { session_id: 's-ins', tool_use_id: '7', tool_name: 'mcp__claude-in-chrome__tabs_close_mcp', tool_input: { tabId: 42 }, tool_response: { ok: true } });
+              }, 25);
+              return fakeSupervisedChild({ pid: 99984, onKill: () => {} });
+            },
+          });
+        },
+      });
+
+      assert.equal(outcome.result.outcome, 'stopped', tc.name);
+      assert.deepEqual(outcome.result.failedChecks, [tc.expectedCheck], tc.name);
+      assert.match(outcome.result.failedCheckReasons[0], tc.expectedReasonRe, tc.name);
+      assert.equal(outcome.result.dialogOutlineFile, `${submissionFolder(job.id)}/${DIALOG_OUTLINE_FILE}`, tc.name);
+
+      const outline = assertOutlineSafe(home, job.id, [tc.expectedCheck], 'inspect-form');
+      assert.equal(outline.truncated, false, `${tc.name}: header/nav chrome should collapse without truncating`);
+      const treeJson = JSON.stringify(outline.tree);
+      assert.ok(treeJson.includes('"tag":"header"'), tc.name);
+      assert.ok(treeJson.includes('"tag":"footer"'), tc.name);
+      if (tc.expectedCheck !== 'single-application-form') {
+        assert.ok(treeJson.includes('"tag":"form"'), tc.name);
+        assert.ok(treeJson.includes('"tag":"button"'), tc.name);
+        assert.ok(treeJson.includes('"children":'), tc.name);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 2. read_page ambiguous file ref uses cached outline from INSPECT_FORM
+  {
+    const { dir, home, job } = createItviecHome({ jobUrl: canonicalUrl });
+    try {
+      const formDom = makeRichFormDom({
+        url: applyUrl,
+        action: actionUrl,
+        controls: [
+          { type: 'text', name: 'full_name', id: 'full_name', label: 'Full Name', required: true, value: '' },
+          { type: 'email', name: 'email', id: 'email', label: 'Email', required: true, value: '' },
+          { type: 'tel', name: 'phone', id: 'phone', label: 'Phone number', required: true, value: '' },
+          { type: 'file', name: 'cv_file', id: 'cv_file', label: 'Upload CV', required: true, files: [] },
+        ],
+      });
+      const outcome = await applyItviecAttended(home, job.id, {
+        live: true,
+        acceptRisk: true,
+        account: ACCOUNT,
+        now: NOW,
+        timeZone: TIME_ZONE,
+        env: {},
+        platform: 'darwin',
+        execVersion: () => ({ status: 0, stdout: '2.1.358 (Claude Code)' }),
+        hostCheck: () => ({ ok: true }),
+        launchTerminal: async ({ policyPath }) => {
+          let step = 0;
+          const rh = (ph, pay) => runItviecApplyHook({
+            phase: ph,
+            stdinText: JSON.stringify(pay),
+            env: { CV_APPLY_ITVIEC_APPLY_POLICY: policyPath },
+            nowMs: () => Date.parse(NOW) + ++step * 1000,
+          });
+          return runSupervisorProcess(policyPath, {
+            requireTty: false,
+            timeoutMs: 8000,
+            closeGraceMs: 40,
+            pollMs: 15,
+            execVersion: () => ({ status: 0, stdout: '2.1.358 (Claude Code)' }),
+            listTools: () => ITVIEC_APPLY_REQUIRED_TOOLS,
+            spawnChild: () => {
+              setTimeout(() => {
+                rh('pre', { session_id: 's-rp', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true } });
+                rh('post', { session_id: 's-rp', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true }, tool_response: {} });
+                rh('pre', { session_id: 's-rp', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {} });
+                rh('post', { session_id: 's-rp', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {}, tool_response: { tabId: 42 } });
+                rh('pre', { session_id: 's-rp', tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: canonicalUrl } });
+                rh('post', { session_id: 's-rp', tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: canonicalUrl }, tool_response: {} });
+                const ijPre = rh('pre', { session_id: 's-rp', tool_use_id: '4', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.INSPECT_JOB } });
+                rh('post', { session_id: 's-rp', tool_use_id: '4', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: ijPre.hookSpecificOutput.updatedInput, tool_response: scriptResponse({ url: canonicalUrl, mode: 'link', applyUrl }) });
+                rh('pre', { session_id: 's-rp', tool_use_id: '5', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: applyUrl } });
+                rh('post', { session_id: 's-rp', tool_use_id: '5', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: applyUrl }, tool_response: {} });
+                const ifPre = rh('pre', { session_id: 's-rp', tool_use_id: '6', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.INSPECT_FORM } });
+                const { envelope: ifEnv } = runWrappedVmScript(ifPre.hookSpecificOutput.updatedInput.text, formDom.sandbox);
+                rh('post', { session_id: 's-rp', tool_use_id: '6', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: ifPre.hookSpecificOutput.updatedInput, tool_response: chromeToolResponse(ifEnv, 42) });
+                const ffPre = rh('pre', { session_id: 's-rp', tool_use_id: '7', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.FILL_FORM } });
+                const { envelope: ffEnv } = runWrappedVmScript(ffPre.hookSpecificOutput.updatedInput.text, formDom.sandbox);
+                rh('post', { session_id: 's-rp', tool_use_id: '7', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: ffPre.hookSpecificOutput.updatedInput, tool_response: chromeToolResponse(ffEnv, 42) });
+                rh('pre', { session_id: 's-rp', tool_use_id: '8', tool_name: 'mcp__claude-in-chrome__read_page', tool_input: { tabId: 42, filter: 'interactive' } });
+                rh('post', {
+                  session_id: 's-rp',
+                  tool_use_id: '8',
+                  tool_name: 'mcp__claude-in-chrome__read_page',
+                  tool_input: { tabId: 42, filter: 'interactive' },
+                  tool_response: { nodes: [{ tag: 'input', type: 'file', ref: 'ref_a' }, { tag: 'input', type: 'file', ref: 'ref_b' }] },
+                });
+                rh('pre', { session_id: 's-rp', tool_use_id: '9', tool_name: 'mcp__claude-in-chrome__tabs_close_mcp', tool_input: { tabId: 42 } });
+                rh('post', { session_id: 's-rp', tool_use_id: '9', tool_name: 'mcp__claude-in-chrome__tabs_close_mcp', tool_input: { tabId: 42 }, tool_response: { ok: true } });
+              }, 25);
+              return fakeSupervisedChild({ pid: 99985, onKill: () => {} });
+            },
+          });
+        },
+      });
+      assert.equal(outcome.result.outcome, 'stopped');
+      assert.deepEqual(outcome.result.failedChecks, ['unique-file-input-ref']);
+      assert.equal(outcome.result.dialogOutlineFile, `${submissionFolder(job.id)}/${DIALOG_OUTLINE_FILE}`);
+      const outline = assertOutlineSafe(home, job.id, ['unique-file-input-ref'], 'read-page');
+      assert.ok(JSON.stringify(outline.tree).includes('"tag":"form"'));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 3. VERIFY_FORM stop (field mismatch / alert) and READ_CONFIRMATION post-submit stops (error, left, waiting)
+  {
+    const { dir, home, job, pdfBytes } = createItviecHome({ jobUrl: canonicalUrl });
+    const ctx = buildPolicyFixture({ home, job, runId: 'run-diag-stops' });
+    try {
+      const pdfName = employerFileName({ firstName: 'Jane', lastName: 'Doe' });
+      const formDom = makeRichFormDom({
+        url: applyUrl,
+        action: actionUrl,
+        controls: [
+          { type: 'text', name: 'full_name', id: 'full_name', label: 'Full Name', required: true, value: '' },
+          { type: 'email', name: 'email', id: 'email', label: 'Email', required: true, value: '' },
+          { type: 'tel', name: 'phone', id: 'phone', label: 'Phone number', required: true, value: '' },
+          { type: 'file', name: 'cv_file', id: 'cv_file', label: 'Upload CV', required: true, files: [] },
+        ],
+      });
+      let step = 0;
+      const rh = (ph, pay) => runItviecApplyHook({
+        phase: ph,
+        stdinText: JSON.stringify(pay),
+        env: { CV_APPLY_ITVIEC_APPLY_POLICY: ctx.policyPath },
+        nowMs: () => Date.parse(NOW) + ++step * 1000,
+      });
+      rh('pre', { session_id: 's-vf', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true } });
+      rh('post', { session_id: 's-vf', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true }, tool_response: {} });
+      rh('pre', { session_id: 's-vf', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {} });
+      rh('post', { session_id: 's-vf', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {}, tool_response: { tabId: 42 } });
+      rh('pre', { session_id: 's-vf', tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: canonicalUrl } });
+      rh('post', { session_id: 's-vf', tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: canonicalUrl }, tool_response: {} });
+      const ijPre = rh('pre', { session_id: 's-vf', tool_use_id: '4', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.INSPECT_JOB } });
+      rh('post', { session_id: 's-vf', tool_use_id: '4', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: ijPre.hookSpecificOutput.updatedInput, tool_response: scriptResponse({ url: canonicalUrl, mode: 'link', applyUrl }) });
+      rh('pre', { session_id: 's-vf', tool_use_id: '5', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: applyUrl } });
+      rh('post', { session_id: 's-vf', tool_use_id: '5', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: applyUrl }, tool_response: {} });
+      const ifPre = rh('pre', { session_id: 's-vf', tool_use_id: '6', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.INSPECT_FORM } });
+      const { envelope: ifEnv } = runWrappedVmScript(ifPre.hookSpecificOutput.updatedInput.text, formDom.sandbox);
+      rh('post', { session_id: 's-vf', tool_use_id: '6', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: ifPre.hookSpecificOutput.updatedInput, tool_response: chromeToolResponse(ifEnv, 42) });
+      const ffPre = rh('pre', { session_id: 's-vf', tool_use_id: '7', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.FILL_FORM } });
+      const { envelope: ffEnv } = runWrappedVmScript(ffPre.hookSpecificOutput.updatedInput.text, formDom.sandbox);
+      rh('post', { session_id: 's-vf', tool_use_id: '7', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: ffPre.hookSpecificOutput.updatedInput, tool_response: chromeToolResponse(ffEnv, 42) });
+      rh('pre', { session_id: 's-vf', tool_use_id: '8', tool_name: 'mcp__claude-in-chrome__read_page', tool_input: { tabId: 42, filter: 'interactive' } });
+      const fileAria = formDom.controlNodes[3].getAttribute('aria-label');
+      rh('post', { session_id: 's-vf', tool_use_id: '8', tool_name: 'mcp__claude-in-chrome__read_page', tool_input: { tabId: 42, filter: 'interactive' }, tool_response: { nodes: [{ tag: 'input', type: 'file', ariaLabel: fileAria, ref: 'ref_vf_cv' }] } });
+      rh('pre', { session_id: 's-vf', tool_use_id: '9', tool_name: 'mcp__claude-in-chrome__file_upload', tool_input: { origin: 'https://itviec.com', tabId: 42, ref: 'ref_vf_cv', paths: [ctx.staged.stagedPdfPath] } });
+      formDom.controlNodes[3].files = [{ name: pdfName, size: pdfBytes.length }];
+      rh('post', { session_id: 's-vf', tool_use_id: '9', tool_name: 'mcp__claude-in-chrome__file_upload', tool_input: { origin: 'https://itviec.com', tabId: 42, ref: 'ref_vf_cv', paths: [ctx.staged.stagedPdfPath] }, tool_response: { ok: true } });
+
+      // Mutate phone on screen before VERIFY_FORM -> stops with verified-fields-match and saves outline
+      formDom.controlNodes[2].value = '+84 999999999';
+      const vfPre = rh('pre', { session_id: 's-vf', tool_use_id: '10', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.VERIFY_FORM } });
+      const { envelope: vfEnv } = runWrappedVmScript(vfPre.hookSpecificOutput.updatedInput.text, formDom.sandbox);
+      rh('post', { session_id: 's-vf', tool_use_id: '10', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: vfPre.hookSpecificOutput.updatedInput, tool_response: chromeToolResponse(vfEnv, 42) });
+
+      const stVf = JSON.parse(readFileSync(ctx.stateFile, 'utf8'));
+      assert.equal(stVf.phase, 'stopped');
+      assert.deepEqual(stVf.failedChecks, ['verified-fields-match']);
+      assert.equal(stVf.dialogOutlineFile, `${submissionFolder(job.id)}/${DIALOG_OUTLINE_FILE}`);
+      assertOutlineSafe(home, job.id, ['verified-fields-match'], 'verify-form');
+    } finally {
+      try { releaseApplyLock(home, job.id, NOW, { runId: ctx.lock.runId, lockId: ctx.lock.lockId }); } catch {}
+      rmSync(ctx.dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  for (const postKind of ['error', 'left', 'waiting']) {
+    const { dir, home, job, pdfBytes } = createItviecHome({ jobUrl: canonicalUrl });
+    const ctx = buildPolicyFixture({ home, job, runId: `run-conf-${postKind}` });
+    try {
+      const pdfName = employerFileName({ firstName: 'Jane', lastName: 'Doe' });
+      const formDom = makeRichFormDom({
+        url: applyUrl,
+        action: actionUrl,
+        controls: [
+          { type: 'text', name: 'full_name', id: 'full_name', label: 'Full Name', required: true, value: '' },
+          { type: 'email', name: 'email', id: 'email', label: 'Email', required: true, value: '' },
+          { type: 'tel', name: 'phone', id: 'phone', label: 'Phone number', required: true, value: '' },
+          { type: 'file', name: 'cv_file', id: 'cv_file', label: 'Upload CV', required: true, files: [] },
+        ],
+      });
+      let step = 0;
+      const rh = (ph, pay) => runItviecApplyHook({
+        phase: ph,
+        stdinText: JSON.stringify(pay),
+        env: { CV_APPLY_ITVIEC_APPLY_POLICY: ctx.policyPath },
+        nowMs: () => Date.parse(NOW) + ++step * 1000,
+      });
+      rh('pre', { session_id: 's-pc', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true } });
+      rh('post', { session_id: 's-pc', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true }, tool_response: {} });
+      rh('pre', { session_id: 's-pc', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {} });
+      rh('post', { session_id: 's-pc', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {}, tool_response: { tabId: 42 } });
+      rh('pre', { session_id: 's-pc', tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: canonicalUrl } });
+      rh('post', { session_id: 's-pc', tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: canonicalUrl }, tool_response: {} });
+      const ijPre = rh('pre', { session_id: 's-pc', tool_use_id: '4', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.INSPECT_JOB } });
+      rh('post', { session_id: 's-pc', tool_use_id: '4', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: ijPre.hookSpecificOutput.updatedInput, tool_response: scriptResponse({ url: canonicalUrl, mode: 'link', applyUrl }) });
+      rh('pre', { session_id: 's-pc', tool_use_id: '5', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: applyUrl } });
+      rh('post', { session_id: 's-pc', tool_use_id: '5', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: applyUrl }, tool_response: {} });
+      const ifPre = rh('pre', { session_id: 's-pc', tool_use_id: '6', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.INSPECT_FORM } });
+      const { envelope: ifEnv } = runWrappedVmScript(ifPre.hookSpecificOutput.updatedInput.text, formDom.sandbox);
+      rh('post', { session_id: 's-pc', tool_use_id: '6', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: ifPre.hookSpecificOutput.updatedInput, tool_response: chromeToolResponse(ifEnv, 42) });
+      const ffPre = rh('pre', { session_id: 's-pc', tool_use_id: '7', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.FILL_FORM } });
+      const { envelope: ffEnv } = runWrappedVmScript(ffPre.hookSpecificOutput.updatedInput.text, formDom.sandbox);
+      rh('post', { session_id: 's-pc', tool_use_id: '7', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: ffPre.hookSpecificOutput.updatedInput, tool_response: chromeToolResponse(ffEnv, 42) });
+      rh('pre', { session_id: 's-pc', tool_use_id: '8', tool_name: 'mcp__claude-in-chrome__read_page', tool_input: { tabId: 42, filter: 'interactive' } });
+      const fileAria = formDom.controlNodes[3].getAttribute('aria-label');
+      rh('post', { session_id: 's-pc', tool_use_id: '8', tool_name: 'mcp__claude-in-chrome__read_page', tool_input: { tabId: 42, filter: 'interactive' }, tool_response: { nodes: [{ tag: 'input', type: 'file', ariaLabel: fileAria, ref: 'ref_pc_cv' }] } });
+      rh('pre', { session_id: 's-pc', tool_use_id: '9', tool_name: 'mcp__claude-in-chrome__file_upload', tool_input: { origin: 'https://itviec.com', tabId: 42, ref: 'ref_pc_cv', paths: [ctx.staged.stagedPdfPath] } });
+      formDom.controlNodes[3].files = [{ name: pdfName, size: pdfBytes.length }];
+      rh('post', { session_id: 's-pc', tool_use_id: '9', tool_name: 'mcp__claude-in-chrome__file_upload', tool_input: { origin: 'https://itviec.com', tabId: 42, ref: 'ref_pc_cv', paths: [ctx.staged.stagedPdfPath] }, tool_response: { ok: true } });
+      const vfPre = rh('pre', { session_id: 's-pc', tool_use_id: '10', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.VERIFY_FORM } });
+      const { envelope: vfEnv } = runWrappedVmScript(vfPre.hookSpecificOutput.updatedInput.text, formDom.sandbox);
+      rh('post', { session_id: 's-pc', tool_use_id: '10', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: vfPre.hookSpecificOutput.updatedInput, tool_response: chromeToolResponse(vfEnv, 42) });
+      assert.deepEqual(rh('prompt', { session_id: 's-pc', prompt: 'send' }), {});
+      const rcPre = rh('pre', { session_id: 's-pc', tool_use_id: '11', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.RECHECK_BEFORE_SUBMIT } });
+      const { envelope: rcEnv } = runWrappedVmScript(rcPre.hookSpecificOutput.updatedInput.text, formDom.sandbox);
+      rh('post', { session_id: 's-pc', tool_use_id: '11', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: rcPre.hookSpecificOutput.updatedInput, tool_response: chromeToolResponse(rcEnv, 42) });
+      const subPre = rh('pre', { session_id: 's-pc', tool_use_id: '12', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.SUBMIT_FORM } });
+      const { envelope: subEnv } = runWrappedVmScript(subPre.hookSpecificOutput.updatedInput.text, formDom.sandbox);
+      rh('post', { session_id: 's-pc', tool_use_id: '12', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: subPre.hookSpecificOutput.updatedInput, tool_response: chromeToolResponse(subEnv, 42) });
+
+      if (postKind === 'error') {
+        const errDom = makeRichFormDom({
+          url: actionUrl,
+          action: actionUrl,
+          controls: [],
+          includeForm: false,
+          confirmationError: true,
+        });
+        const confPre = rh('pre', { session_id: 's-pc', tool_use_id: '13', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.READ_CONFIRMATION } });
+        const { envelope: confEnv } = runWrappedVmScript(confPre.hookSpecificOutput.updatedInput.text, errDom.sandbox);
+        rh('post', { session_id: 's-pc', tool_use_id: '13', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: confPre.hookSpecificOutput.updatedInput, tool_response: chromeToolResponse(confEnv, 42) });
+      } else if (postKind === 'left') {
+        const leftDom = makeRichFormDom({
+          url: 'https://itviec.com/companies/acme?token=SECRET_NAV_TOKEN',
+          action: actionUrl,
+          controls: [],
+          includeForm: false,
+        });
+        const confPre = rh('pre', { session_id: 's-pc', tool_use_id: '13', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.READ_CONFIRMATION } });
+        const { envelope: confEnv } = runWrappedVmScript(confPre.hookSpecificOutput.updatedInput.text, leftDom.sandbox);
+        // Script detects left via verifyPageLocation() and sets failedCheck: 'same-job-url'
+        rh('post', { session_id: 's-pc', tool_use_id: '13', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: confPre.hookSpecificOutput.updatedInput, tool_response: chromeToolResponse(confEnv, 42) });
+      } else {
+        for (let r = 1; r <= 6; r += 1) {
+          const id = `c${r}`;
+          const confPre = rh('pre', { session_id: 's-pc', tool_use_id: id, tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.READ_CONFIRMATION } });
+          const { envelope: confEnv } = runWrappedVmScript(confPre.hookSpecificOutput.updatedInput.text, formDom.sandbox);
+          rh('post', { session_id: 's-pc', tool_use_id: id, tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: confPre.hookSpecificOutput.updatedInput, tool_response: chromeToolResponse(confEnv, 42) });
+        }
+      }
+
+      const st = JSON.parse(readFileSync(ctx.stateFile, 'utf8'));
+      assert.equal(st.phase, 'submit_uncertain', postKind);
+      const expectedCheck = postKind === 'error' ? 'confirmation-error' : postKind === 'left' ? 'same-job-url' : 'confirmation-waiting';
+      assert.deepEqual(st.failedChecks, [expectedCheck], postKind);
+      assert.equal(st.dialogOutlineFile, `${submissionFolder(job.id)}/${DIALOG_OUTLINE_FILE}`, postKind);
+      assertOutlineSafe(home, job.id, [expectedCheck], 'read-confirmation');
+    } finally {
+      try { releaseApplyLock(home, job.id, NOW, { runId: ctx.lock.runId, lockId: ctx.lock.lockId }); } catch {}
+      rmSync(ctx.dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 4. sanitizeOutlinePayload strips hostile injected keys, strings, URLs, tokens, and enforces depth/node caps
+  const deepNode = (depth) => (depth <= 0
+    ? { tag: 'input', type: 'text', value: 'Jane Doe', name: 'full_name', evilKey: 'SECRET_TOKEN' }
+    : { tag: 'section', evilUrl: 'https://evil.example/?token=SECRET', children: [deepNode(depth - 1)] });
+  const hostile = {
+    summary: {
+      totalFormCount: 1,
+      appFormCount: 1,
+      evilSummaryUrl: 'https://evil.example/?token=SECRET',
+      fileInputCount: -5,
+      hasErrorNode: 'not-bool',
+      hasConfirmationNode: false,
+    },
+    tree: [
+      deepNode(MAX_OUTLINE_DEPTH + 4),
+      ...Array.from({ length: MAX_OUTLINE_NODES + 20 }, () => ({
+        tag: 'a',
+        hasHref: true,
+        href: 'https://evil.example/?token=SECRET',
+        label: 'Secret Link',
+      })),
+    ],
+    extraTopField: 'https://evil.example/leak',
+  };
+  const sanitized = sanitizeOutlinePayload(hostile);
+  const serialized = JSON.stringify(sanitized);
+  assert.equal(sanitized.truncated, true);
+  assert.deepEqual(sanitized.summary, { totalFormCount: 1, appFormCount: 1, hasConfirmationNode: false });
+  assert.equal(serialized.includes('evil'), false);
+  assert.equal(serialized.includes('SECRET'), false);
+  assert.equal(serialized.includes('Jane Doe'), false);
+  assert.equal(serialized.includes('full_name'), false);
+  assert.equal(serialized.includes('Secret Link'), false);
+  assert.equal(serialized.includes('extraTopField'), false);
 });
