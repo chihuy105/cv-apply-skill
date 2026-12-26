@@ -87,6 +87,7 @@ function syncSleep(ms) {
 const DEFAULT_LIMITS = {
   formReadyMs: 20000,
   resumeMs: { greenhouse: 15000, lever: 30000, ashby: 30000, linkedin: 30000 },
+  uploadNoticeMs: 15000,
   pollMs: 1000,
   settleMs: 3000,
   suggestMs: 10000,
@@ -100,10 +101,12 @@ const DEFAULT_LIMITS = {
 };
 
 function resolveLimits(raw = {}) {
+  const resumeMs = { ...DEFAULT_LIMITS.resumeMs, ...(raw?.resumeMs ?? {}) };
   return {
     ...DEFAULT_LIMITS,
     ...raw,
-    resumeMs: { ...DEFAULT_LIMITS.resumeMs, ...(raw?.resumeMs ?? {}) },
+    resumeMs,
+    uploadNoticeMs: raw?.uploadNoticeMs ?? Math.min(DEFAULT_LIMITS.uploadNoticeMs, resumeMs.linkedin),
   };
 }
 
@@ -1753,6 +1756,22 @@ function handleLinkedInStop(err, { browser, home, id, now, timeZone, mode = 'ass
   };
 }
 
+function isTransientPostUploadButtonOnly(beforeDialog, afterDialog) {
+  if (!beforeDialog || !afterDialog) return false;
+  if ((beforeDialog.unknownControls?.length ?? 0) !== 0) return false;
+  if ((afterDialog.errors?.length ?? 0) !== 0) return false;
+  if (beforeDialog.dismissRef && !afterDialog.dismissRef) return false;
+  if (afterDialog.onePageFailedChecks?.length !== 1 || afterDialog.onePageFailedChecks[0] !== 'no-unknown-controls') {
+    return false;
+  }
+  if (!Array.isArray(afterDialog.unknownControlDetails) || afterDialog.unknownControlDetails.length === 0) {
+    return false;
+  }
+  return afterDialog.unknownControlDetails.every(
+    (detail) => (detail.code === 'button' || detail.code === 'role:button') && detail.region !== 'footer',
+  );
+}
+
 function nonReviewPageStop(dialog, { home = null, id = null, now = null, pageIndex = null, expectReviewHeading = false, expectedShape = null, progress = undefined } = {}) {
   const { reason, failedChecks, failedCheckReasons } = formatNonReviewStop(dialog, { pageIndex, expectReviewHeading, expectedShape });
   let dialogOutlineFile = null;
@@ -2771,6 +2790,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
         validateOnePagePhone(dialog);
         let uploadedResumeName = null;
         if (isOnePageWithResume) {
+          const beforeUploadDialog = dialog;
           const uploadResult = uploadAndConfirmLinkedInResume(model);
           model = uploadResult.model;
           confirmUploaded = uploadResult.hasUploaded;
@@ -2778,6 +2798,21 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
           uploadedResumeName = uploadResult.uploadedRow?.name ?? pdf.name;
           dialog = model.dialog;
           assertNoDuplicateLinkedInContacts(dialog);
+          if (dialog.onePageShape !== onePageShape && isTransientPostUploadButtonOnly(beforeUploadDialog, dialog)) {
+            let noticeWaited = 0;
+            while (
+              dialog.onePageShape !== onePageShape &&
+              isTransientPostUploadButtonOnly(beforeUploadDialog, dialog) &&
+              noticeWaited < limits.uploadNoticeMs
+            ) {
+              browser.wait(limits.pollMs);
+              noticeWaited += limits.pollMs;
+              model = readChecked();
+              if (!model.dialog) throw new FormStop('error', 'The Easy Apply dialog closed unexpectedly.');
+              dialog = model.dialog;
+              assertNoDuplicateLinkedInContacts(dialog);
+            }
+          }
           if (dialog.onePageShape !== onePageShape) {
             throw nonReviewPageStop(dialog, { home, id, now, expectedShape: onePageShape });
           }

@@ -31,6 +31,7 @@ export function isOnePageLinkedInShape(shape) {
 export const ADVANCE_TEXTS = ['Next', 'Review', 'Continue'];
 export const SUBMIT_TEXT = 'Submit application';
 export const UPLOAD_BUTTON_TEXT = 'Upload resume';
+export const RESUME_UPLOADED_NOTICE_TEXT = 'Resume uploaded successfully';
 export const EASY_APPLY_LABEL = 'Easy Apply to this job';
 export const DISCARD_HEADING = 'Save this application?';
 export const LINKEDIN_NO_REVIEW = 'cv-apply does not read a filled LinkedIn application again; run apply abort <jobId>, then apply fill <jobId> for a new review.';
@@ -656,6 +657,7 @@ function parseResumeSection(root, stateByRef, claimedRefs) {
   const slot = findAll(fieldset, (c) => c.attrs.id === 'easyApplyUploadedResumeRef')[0];
   const uploadSlotEmpty = !slot.children.some((c) => c.tag !== '#text');
   const allowedNodes = new Set([fieldset]);
+  const savedRowItems = new Set();
   const rows = [];
   for (const radio of findAll(fieldset, (n) => n.tag === 'input' && (n.attrs.type ?? '').toLowerCase() === 'radio' && Boolean(n.attrs['data-cv-apply-ref']))) {
     const ref = radio.attrs['data-cv-apply-ref'];
@@ -689,16 +691,30 @@ function parseResumeSection(root, stateByRef, claimedRefs) {
         }
       }
     }
+    const inUploadSlot = Boolean(closest(radio, (n) => n === slot));
+    if (!inUploadSlot && rowEl) {
+      let rowItem = rowEl;
+      while (
+        rowItem.parent &&
+        rowItem.parent !== fieldset &&
+        rowItem.parent !== slot &&
+        rowItem.parent.tag === 'div' &&
+        rowItem.parent.children.filter((c) => c.tag !== '#text').length === 1
+      ) {
+        rowItem = rowItem.parent;
+      }
+      savedRowItems.add(rowItem);
+    }
     rows.push({
       ref,
       id: radio.attrs.id ?? '',
       name: cleanText(radio.attrs['aria-label'] ?? ''),
       date,
       checked: st?.checked === true,
-      inUploadSlot: Boolean(closest(radio, (n) => n === slot)),
+      inUploadSlot,
     });
   }
-  return { rows, uploadSlotEmpty, fieldset, fieldsetCount: fieldsets.length, allowedNodes };
+  return { rows, uploadSlotEmpty, fieldset, fieldsetCount: fieldsets.length, allowedNodes, savedRowItems };
 }
 
 function optionTextFor(ctrl, groupEl, labelsByFor) {
@@ -939,10 +955,25 @@ function buildDialogOutline({
   dismissBtn,
   uploadBtn,
   matchedFollowCtrl,
+  savedRowItems,
   stateByRef,
   regionOf,
   summary,
 }) {
+  const collapsibleResumeRows = new Set();
+  for (const rowItem of savedRowItems ?? []) {
+    const hasSpecial = findAll(
+      rowItem,
+      (d) =>
+        unknownSafeByNode.has(d) ||
+        contactKindByNode.has(d) ||
+        d === dismissBtn ||
+        d === uploadBtn ||
+        (matchedFollowCtrl && d === matchedFollowCtrl) ||
+        d.tag === 'footer',
+    ).length > 0;
+    if (!hasSpecial) collapsibleResumeRows.add(rowItem);
+  }
   const metaCache = new WeakMap();
   const metaOf = (node) => {
     if (metaCache.has(node)) return metaCache.get(node);
@@ -965,6 +996,9 @@ function buildDialogOutline({
     const hasRef = Boolean(ref);
     const contactField = contactKindByNode.get(node) ?? null;
     const unknownControl = unknownSafeByNode.get(node) ?? null;
+    const collapsedResumeRows = Number.isSafeInteger(node.__collapsedResumeRows) && node.__collapsedResumeRows > 0
+      ? node.__collapsedResumeRows
+      : 0;
     const hasFlag =
       easyApplyScreen ||
       lazyColumn ||
@@ -982,7 +1016,8 @@ function buildDialogOutline({
       required ||
       hasRef ||
       Boolean(contactField) ||
-      Boolean(unknownControl);
+      Boolean(unknownControl) ||
+      collapsedResumeRows > 0;
     const m = {
       easyApplyScreen,
       lazyColumn,
@@ -1002,6 +1037,7 @@ function buildDialogOutline({
       hasRef,
       contactField,
       unknownControl,
+      collapsedResumeRows,
       hasFlag,
     };
     metaCache.set(node, m);
@@ -1013,7 +1049,40 @@ function buildDialogOutline({
     getTag: (node) => node.tag,
     getRole: (node) => node.attrs.role ?? '',
     getType: (node) => node.attrs.type ?? '',
-    getChildren: (node) => (node.tag !== 'svg' && Array.isArray(node.children) ? node.children : []),
+    getChildren: (node) => {
+      if (node.tag === 'svg' || !Array.isArray(node.children)) return [];
+      const children = node.children;
+      const collapsibleCount = children.reduce((acc, c) => acc + (collapsibleResumeRows.has(c) ? 1 : 0), 0);
+      if (collapsibleCount < 3) return children;
+      const out = [];
+      let keptExemplar = false;
+      let run = [];
+      const flushRun = () => {
+        if (run.length === 0) return;
+        if (run.length >= 2) {
+          out.push({ tag: 'div', attrs: {}, children: [], __collapsedResumeRows: run.length });
+        } else {
+          out.push(run[0]);
+        }
+        run = [];
+      };
+      for (const child of children) {
+        if (child.tag === '#text' && !cleanText(child.text ?? '')) continue;
+        if (collapsibleResumeRows.has(child)) {
+          if (!keptExemplar) {
+            keptExemplar = true;
+            out.push(child);
+          } else {
+            run.push(child);
+          }
+        } else {
+          flushRun();
+          out.push(child);
+        }
+      }
+      flushRun();
+      return out;
+    },
     getState: (node, rawTag, role, isControl) => {
       const m = metaOf(node);
       const st = m.hasRef ? stateByRef.get(m.ref) ?? null : null;
@@ -1044,6 +1113,7 @@ function buildDialogOutline({
       const extra = {};
       if (m.contactField) extra.contactField = m.contactField;
       if (m.unknownControl) extra.unknownControl = m.unknownControl;
+      if (m.collapsedResumeRows > 0) extra.collapsedResumeRows = m.collapsedResumeRows;
       if (isControl || m.unknownControl || m.contactField) {
         extra.region = regionOf(node);
       }
@@ -1385,6 +1455,21 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
     };
   }
 
+  const isToastsTitle = (node) =>
+    Boolean(node && node.attrs && node.attrs['data-testid'] === 'toasts-title' && /^\d+\s+notifications?$/i.test(textOf(node)));
+  const resumeUploadNotice = hasRecognisedResumeSection
+    ? findResumeUploadNotice(root, {
+        lazy,
+        dismissBtn,
+        allowedOnePageNodes,
+        resumeFieldset: resumeSection.fieldset,
+        isToastsTitle,
+      })
+    : { noticeEl: null, button: null };
+  if (resumeUploadNotice.button) {
+    allowedOnePageNodes.add(resumeUploadNotice.button);
+  }
+
   const groups = new Map();
   for (const ctrl of findAll(
     root,
@@ -1557,7 +1642,21 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
     const t = fromInvalid ? textOf(el, isPoliteNode) : textOf(el);
     if (!t) continue;
     const elId = el.attrs.id ?? '';
-    if (!elId.startsWith('error-message-') && t === 'Resume uploaded successfully') continue;
+    const isMatchedUploadNotice =
+      !fromInvalid &&
+      !elId.startsWith('error-message-') &&
+      (t === RESUME_UPLOADED_NOTICE_TEXT ||
+        (Boolean(resumeUploadNotice.noticeEl) &&
+          (el === resumeUploadNotice.noticeEl || Boolean(closest(resumeUploadNotice.noticeEl, (p) => p === el))) &&
+          textOf(el, (n) => n === resumeUploadNotice.button || isToastsTitle(n)) === RESUME_UPLOADED_NOTICE_TEXT &&
+          findAll(
+            el,
+            (d) =>
+              (d.attrs.id ?? '').startsWith('error-message-') ||
+              (d !== resumeUploadNotice.button &&
+                (d.tag === 'button' || cleanText(d.attrs.role ?? '').toLowerCase() === 'button')),
+          ).length === 0));
+    if (isMatchedUploadNotice) continue;
     if (!fromInvalid) errors.push(t);
 
     let matched = null;
@@ -1665,13 +1764,30 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
   });
 
   const screen = findAll(root, (n) => /easyapply/i.test(n.attrs['data-sdui-screen'] ?? ''))[0] ?? null;
+  const isStandaloneButtonlessUploadNotice = (node) => {
+    if (!hasRecognisedResumeSection || !node || node === screen) return false;
+    if ((node.attrs.id ?? '').startsWith('error-message-')) return false;
+    if (textOf(node) !== RESUME_UPLOADED_NOTICE_TEXT) return false;
+    return (
+      findAll(node, (d) => {
+        if (NOTICE_FORBIDDEN_TAGS.has(d.tag) || d.tag === 'button') return true;
+        if ((d.attrs.id ?? '').startsWith('error-message-')) return true;
+        if ('contenteditable' in d.attrs && cleanText(d.attrs.contenteditable).toLowerCase() !== 'false') return true;
+        const dRole = cleanText(d.attrs.role ?? '').toLowerCase();
+        return Boolean(dRole && (INTERACTIVE_ROLES.has(dRole) || dRole === 'radiogroup' || dRole === 'searchbox'));
+      }).length === 0
+    );
+  };
   const screenText = screen
     ? textOf(
         screen,
         (n) =>
           n.attrs.role === 'status' ||
           'aria-live' in n.attrs ||
-          (n.attrs.role === 'alert' && !(n.attrs.id ?? '').startsWith('error-message-') && textOf(n) === 'Resume uploaded successfully'),
+          isToastsTitle(n) ||
+          Boolean(resumeUploadNotice.noticeEl && n === resumeUploadNotice.noticeEl) ||
+          (n.attrs.role === 'alert' && !(n.attrs.id ?? '').startsWith('error-message-') && textOf(n) === RESUME_UPLOADED_NOTICE_TEXT) ||
+          isStandaloneButtonlessUploadNotice(n),
       ).slice(0, 20000)
     : '';
   const text = textOf(root).slice(0, 20000);
@@ -1736,6 +1852,7 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
     dismissBtn,
     uploadBtn,
     matchedFollowCtrl: follow ? followCtrl : null,
+    savedRowItems: resumeSection?.savedRowItems ?? null,
     stateByRef,
     regionOf,
     summary: {
@@ -1773,6 +1890,7 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
     follow,
     questions,
     unknownControls,
+    unknownControlDetails,
     onePageChecks,
     onePageFailedChecks,
     onePageFailureReasons,
@@ -1794,6 +1912,89 @@ const INTERACTIVE_ROLES = new Set([
   'button', 'link', 'checkbox', 'radio', 'switch', 'textbox',
   'combobox', 'listbox', 'slider', 'spinbutton', 'menuitem', 'tab', 'option',
 ]);
+
+const NOTICE_FORBIDDEN_TAGS = new Set(['input', 'select', 'textarea', 'fieldset', 'iframe', 'a', 'form', 'progress']);
+const NOTICE_FORBIDDEN_BUTTON_ATTRS = ['form', 'formaction', 'formmethod', 'formtarget', 'formenctype', 'formnovalidate'];
+const NOTICE_BUTTON_TEXT_RE = /^(?:×|✕|✖|x|close|dismiss(?:\s+(?:notification|toast|alert|message|notice))?|close\s+(?:notification|toast|alert|message|notice))$/i;
+const NOTICE_BUTTON_UNSAFE_ARIA_RE = /\b(?:submit|apply|send|next|review|continue|agree|accept|consent|confirm|upload|delete|remove|discard|save)\b/i;
+
+function findResumeUploadNotice(root, { lazy, dismissBtn, allowedOnePageNodes, resumeFieldset, isToastsTitle }) {
+  const matches = [];
+  const candidates = findAll(
+    root,
+    (n) => n.tag === 'button' || cleanText(n.attrs.role ?? '').toLowerCase() === 'button',
+  );
+  for (const node of candidates) {
+    if (node === dismissBtn || allowedOnePageNodes.has(node)) continue;
+    if (closest(node, (p) => p.tag === 'footer' || p.tag === 'header')) continue;
+    if (resumeFieldset && closest(node, (p) => p === resumeFieldset)) continue;
+    if ('data-dialog-dismiss' in node.attrs) continue;
+    if (closest(node, (p) => p.tag === 'form')) continue;
+    if (NOTICE_FORBIDDEN_BUTTON_ATTRS.some((attr) => attr in node.attrs)) continue;
+    if (node.tag === 'button') {
+      const rawType = cleanText(node.attrs.type ?? '').toLowerCase();
+      if (rawType !== '' && rawType !== 'button') continue;
+    }
+    const btnText = textOf(node);
+    if (btnText !== '' && !NOTICE_BUTTON_TEXT_RE.test(btnText)) continue;
+    const btnAria = cleanText(node.attrs['aria-label'] ?? '');
+    if (NOTICE_BUTTON_UNSAFE_ARIA_RE.test(btnAria)) continue;
+    const hasNestedUnsafe = findAll(node, (d) => {
+      if (d === node) return false;
+      if (NOTICE_FORBIDDEN_TAGS.has(d.tag) || d.tag === 'button') return true;
+      if ('contenteditable' in d.attrs && cleanText(d.attrs.contenteditable).toLowerCase() !== 'false') return true;
+      const dRole = cleanText(d.attrs.role ?? '').toLowerCase();
+      return Boolean(dRole && (INTERACTIVE_ROLES.has(dRole) || dRole === 'radiogroup' || dRole === 'searchbox'));
+    }).length > 0;
+    if (hasNestedUnsafe) continue;
+
+    let cur = node.parent;
+    for (let step = 0; step < 6 && cur && cur.tag !== '#root'; step += 1, cur = cur.parent) {
+      const curRole = cleanText(cur.attrs.role ?? '').toLowerCase();
+      const curTestId = cur.attrs['data-testid'] ?? '';
+      if (
+        cur.tag === 'dialog' ||
+        cur.tag === 'form' ||
+        cur.tag === 'header' ||
+        cur.tag === 'footer' ||
+        cur === lazy ||
+        'data-sdui-screen' in cur.attrs ||
+        curTestId === 'dialog' ||
+        curTestId === 'dialog-content' ||
+        curTestId === 'lazy-column' ||
+        curRole === 'dialog' ||
+        curRole === 'alertdialog' ||
+        (cur.attrs.id ?? '').startsWith('error-message-')
+      ) {
+        break;
+      }
+      const descendants = findAll(cur, () => true);
+      if (descendants.length > 25) break;
+      const hasForbiddenDescendant = descendants.some((d) => {
+        if (NOTICE_FORBIDDEN_TAGS.has(d.tag)) return true;
+        if (d.tag === 'button' && d !== node) return true;
+        if ('data-dialog-dismiss' in d.attrs) return true;
+        if ((d.attrs.id ?? '').startsWith('error-message-')) return true;
+        if ('contenteditable' in d.attrs && cleanText(d.attrs.contenteditable).toLowerCase() !== 'false') return true;
+        const dRole = cleanText(d.attrs.role ?? '').toLowerCase();
+        if (d !== node && dRole && (INTERACTIVE_ROLES.has(dRole) || dRole === 'radiogroup' || dRole === 'searchbox')) {
+          return true;
+        }
+        if (/^h[1-6]$/.test(d.tag) && !isToastsTitle(d)) return true;
+        return false;
+      });
+      if (hasForbiddenDescendant) break;
+
+      const noticeText = textOf(cur, (n) => n === node || isToastsTitle(n));
+      if (noticeText === '') continue;
+      if (noticeText === RESUME_UPLOADED_NOTICE_TEXT) {
+        matches.push({ noticeEl: cur, button: node });
+      }
+      break;
+    }
+  }
+  return matches.length === 1 ? matches[0] : { noticeEl: null, button: null };
+}
 
 function isStandardDismissButton(node) {
   if (node.tag !== 'button') return false;

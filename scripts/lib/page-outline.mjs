@@ -155,14 +155,64 @@ export function buildOutlineTree(rootChildren, adapter, spec) {
     }
   }
 
-  let nodeCount = 0;
+  const isPriorityNode = (node) => Boolean(node && (node.unknownControl || (typeof adapter?.isPriority === 'function' && adapter.isPriority(node))));
+  const mustKeep = new Set();
+  const keepSibling = new Set();
+  const ancestors = [];
+  const collectPriority = (node) => {
+    if (!node) return;
+    if (isPriorityNode(node)) {
+      mustKeep.add(node);
+      for (const anc of ancestors) mustKeep.add(anc);
+      const parent = ancestors[ancestors.length - 1];
+      if (parent && Array.isArray(parent.children)) {
+        for (const sib of parent.children) {
+          if (sib !== node) keepSibling.add(sib);
+        }
+        if (parent.children.length === 1 && ancestors.length >= 2) {
+          const grandParent = ancestors[ancestors.length - 2];
+          if (grandParent && Array.isArray(grandParent.children)) {
+            for (const sib of grandParent.children) {
+              if (sib !== parent) keepSibling.add(sib);
+            }
+          }
+        }
+      }
+    }
+    if (Array.isArray(node.children)) {
+      ancestors.push(node);
+      for (const child of node.children) collectPriority(child);
+      ancestors.pop();
+    }
+  };
+  for (const item of collapsedRoots) collectPriority(item);
+  if (collapsedRoots.length > 1 && collapsedRoots.some(isPriorityNode)) {
+    for (const item of collapsedRoots) {
+      if (!mustKeep.has(item)) keepSibling.add(item);
+    }
+  }
+  for (const n of mustKeep) keepSibling.delete(n);
+
+  let siblingBudget = Math.max(0, maxNodes - mustKeep.size);
+  const reservedSiblings = Math.min(keepSibling.size, siblingBudget);
+  let normalBudget = Math.max(0, maxNodes - mustKeep.size - reservedSiblings);
+
   let truncated = rawTruncated;
   const trimNode = (node, depth) => {
-    if (depth >= maxDepth || nodeCount >= maxNodes) {
-      truncated = true;
-      return null;
+    if (mustKeep.has(node)) {
+    } else if (keepSibling.has(node)) {
+      if (siblingBudget <= 0) {
+        truncated = true;
+        return null;
+      }
+      siblingBudget -= 1;
+    } else {
+      if (depth >= maxDepth || normalBudget <= 0) {
+        truncated = true;
+        return null;
+      }
+      normalBudget -= 1;
     }
-    nodeCount += 1;
     const out = { ...node };
     if (Array.isArray(node.children)) {
       const nextChildren = [];

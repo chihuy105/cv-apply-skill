@@ -7713,3 +7713,311 @@ test('LinkedIn one-page Contact + Resume LARION flow: watched upload/untick/revi
     assert.equal(harness.log.some((entry) => entry.op === 'upload' || entry.op === 'submit'), false);
   }
 });
+
+test('LinkedIn one-page Contact + Resume post-upload notice handling: transient wait, persistent notice, post-approval disappearance, strict refusals, and 25-row stop outline', (t) => {
+  const setupLarionResumePrepared = () => {
+    const setup = setupLinkedIn(t);
+    updateDocument(setup.home, 'jobs', (doc) => {
+      doc.jobs[setup.jobId].company = 'LARION';
+      writeJobDescription(setup.home, doc.jobs[setup.jobId], 'Backend Python PostgreSQL AWS at LARION.', { source: 'detail-page', now: NOW });
+      doc.jobs[setup.jobId].cvDecision = makeFreshDecision(setup.home, doc.jobs[setup.jobId], { cvId: 'cv-backend-1', profileId: 'backend', overlapPercent: 85 });
+    });
+    saveForm(setup.home, setup.jobId, {
+      jobId: setup.jobId,
+      source: 'linkedin',
+      shape: LINKEDIN_ONE_PAGE_RESUME_SHAPE,
+      contactLabels: { email: 'Email', phoneCountry: 'Phone country code', phone: 'Phone' },
+      formUrl: 'https://www.linkedin.com/jobs/view/4000000001/',
+      readFrom: 'https://www.linkedin.com/jobs/view/4000000001/',
+      fetchedAt: NOW,
+      fields: [],
+      standard: [],
+      onScreenOnly: [],
+      progress: { state: 'complete', complete: true, needs: null, step: null, unsavable: false, updatedAt: NOW, completedAt: NOW },
+    });
+    prepareApply(setup.home, setup.jobId, { now: NOW, timeZone: TZ });
+    return setup;
+  };
+
+  const replaceToastSection = (html, nextSection) =>
+    html.replace('<section><h2 data-testid="toasts-title">0 notifications</h2></section>', nextSection);
+
+  // 1a. Non-matching detached button appears right after upload, disappears after 3 polls -> waits without clicking, reaches review and send
+  {
+    const { home, jobId } = setupLarionResumePrepared();
+    let postUploadReads = 0;
+    const harness = createFakeLinkedInHarness({
+      order: ['one-page'],
+      states: { 'one-page': linkedinOnePageLarionResumeRaw },
+      transformHtml: ({ html, uploaded }) => {
+        if (!uploaded) return html;
+        postUploadReads += 1;
+        if (postUploadReads <= 4) {
+          return replaceToastSection(
+            html,
+            '<section><h2 data-testid="toasts-title">1 notification</h2><div><button type="button" aria-label="Transient close">×</button></div></section>',
+          );
+        }
+        return html;
+      },
+    });
+    const filled = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(filled.outcome, 'review');
+    assert.deepEqual(
+      harness.log.filter((e) => e.op === 'press').map((e) => e.action),
+      ['open', 'upload-button'],
+    );
+    const sent = sendApply(home, jobId, { account: LINKEDIN_ACCOUNT, linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(sent.outcome, 'sent');
+  }
+
+  // 1b. Detached button that does NOT disappear within limits.uploadNoticeMs stops with no-unknown-controls and saves outline
+  {
+    const { home, jobId } = setupLarionResumePrepared();
+    const harness = createFakeLinkedInHarness({
+      order: ['one-page'],
+      states: { 'one-page': linkedinOnePageLarionResumeRaw },
+      transformHtml: ({ html, uploaded }) => (uploaded
+        ? replaceToastSection(
+            html,
+            '<section><h2 data-testid="toasts-title">1 notification</h2><div><button type="button" aria-label="Stuck transient">×</button></div></section>',
+          )
+        : html),
+    });
+    const stopped = fillApply(home, jobId, {
+      linkedinBrowserFactory: harness.factory,
+      now: NOW,
+      timeZone: TZ,
+      limits: { ...FAST_LIMITS, uploadNoticeMs: 3, pollMs: 1 },
+      random: () => 0,
+    });
+    assert.equal(stopped.outcome, 'stopped');
+    assert.equal(stopped.kind, 'mismatch');
+    assert.deepEqual(stopped.failedChecks, ['no-unknown-controls']);
+    assert.equal(harness.log.some((e) => e.op === 'submit'), false);
+    const outlineDoc = JSON.parse(readFileSync(join(submissionDir(home, jobId), DIALOG_OUTLINE_FILE), 'utf8'));
+    assert.equal(JSON.stringify(outlineDoc.tree).includes('"unknownControl":"button"'), true);
+  }
+
+  // 2. Persistent "Resume uploaded successfully" toast with safe close button stays through fill, screenshots, and send without being clicked
+  {
+    const { home, jobId } = setupLarionResumePrepared();
+    const harness = createFakeLinkedInHarness({
+      order: ['one-page'],
+      states: { 'one-page': linkedinOnePageLarionResumeRaw },
+      transformHtml: ({ html, uploaded }) => (uploaded
+        ? replaceToastSection(
+            html,
+            '<section><h2 data-testid="toasts-title">1 notification</h2><div role="alert"><p>Resume uploaded successfully</p><button type="button" aria-label="Dismiss notification">×</button></div></section>',
+          )
+        : html),
+    });
+    const filled = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(filled.outcome, 'review');
+    const sent = sendApply(home, jobId, { account: LINKEDIN_ACCOUNT, linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(sent.outcome, 'sent');
+    assert.deepEqual(
+      harness.log.filter((e) => e.op === 'press').map((e) => e.action),
+      ['open', 'upload-button'],
+    );
+  }
+
+  // 3. Notice disappears after approval (dialog-level toast, inline [data-sdui-screen], and mid-send between checkConnection and final read); real change still invalidates approval
+  for (const placement of ['dialog-toast', 'inline-sdui', 'mid-send-disappear']) {
+    const { home, jobId } = setupLarionResumePrepared();
+    let showNotice = true;
+    const injectNotice = (html) => {
+      if (!showNotice) return html;
+      if (placement === 'inline-sdui') {
+        return html.replace(
+          '<div componentkey="68a4dbd3-abd5-4470-b8ea-fc8b04648c03">',
+          '<div role="alert">Resume uploaded successfully<button type="button" aria-label="Dismiss">×</button></div><div componentkey="68a4dbd3-abd5-4470-b8ea-fc8b04648c03">',
+        );
+      }
+      return replaceToastSection(
+        html,
+        '<section><h2 data-testid="toasts-title">1 notification</h2><div role="alert">Resume uploaded successfully<button type="button" aria-label="Dismiss">×</button></div></section>',
+      );
+    };
+    const harness = createFakeLinkedInHarness({
+      order: ['one-page'],
+      states: { 'one-page': linkedinOnePageLarionResumeRaw },
+      transformHtml: ({ html, uploaded }) => (uploaded ? injectNotice(html) : html),
+      checkConnection: () => {
+        if (placement === 'mid-send-disappear') showNotice = false;
+        return { ok: true, status: 200 };
+      },
+    });
+    const filled = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(filled.outcome, 'review', placement);
+    if (placement !== 'mid-send-disappear') {
+      showNotice = false;
+    }
+    const sent = sendApply(home, jobId, { account: LINKEDIN_ACCOUNT, linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(sent.outcome, 'sent', placement);
+  }
+
+  for (const tamperKind of ['extra-text', 'follow-reticked']) {
+    const { home, jobId } = setupLarionResumePrepared();
+    let tamper = false;
+    const harness = createFakeLinkedInHarness({
+      order: ['one-page'],
+      states: { 'one-page': linkedinOnePageLarionResumeRaw },
+      transformHtml: ({ html, uploaded, checkedState }) => {
+        let next = uploaded
+          ? replaceToastSection(
+              html,
+              '<section><h2 data-testid="toasts-title">1 notification</h2><div role="alert">Resume uploaded successfully<button type="button">×</button></div></section>',
+            )
+          : html;
+        if (tamper) {
+          if (tamperKind === 'extra-text') {
+            next = next.replace('<footer>', '<p>Unexpected added terms</p><footer>');
+          } else {
+            checkedState.set('_r_5g_', true);
+          }
+        }
+        return next;
+      },
+    });
+    const filled = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(filled.outcome, 'review', tamperKind);
+    const approvalPath = join(submissionDir(home, jobId), SEND_APPROVAL_FILE);
+    assert.equal(existsSync(approvalPath), true, tamperKind);
+    tamper = true;
+    const sent = sendApply(home, jobId, { account: LINKEDIN_ACCOUNT, linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(sent.outcome, 'stopped', tamperKind);
+    assert.equal(sent.kind, 'mismatch', tamperKind);
+    assert.equal(existsSync(approvalPath), false, tamperKind);
+    assert.equal(harness.log.some((e) => e.op === 'submit'), false, tamperKind);
+  }
+
+  // 4 & 5. Second unknown button OR notice with other text (both during fillApply after upload and before sendApply)
+  for (const badCase of [
+    {
+      name: 'second unknown button alongside valid notice',
+      mutate: (html) =>
+        replaceToastSection(
+          html,
+          '<section><h2 data-testid="toasts-title">1 notification</h2><div role="alert">Resume uploaded successfully<button type="button">×</button></div></section>',
+        ).replace('<footer>', '<button type="button">Extra</button><footer>'),
+    },
+    {
+      name: 'notice with Profile updated text',
+      mutate: (html) =>
+        replaceToastSection(
+          html,
+          '<section><h2 data-testid="toasts-title">1 notification</h2><div role="status">Profile updated<button type="button">×</button></div></section>',
+        ),
+    },
+    {
+      name: 'notice with extra terms text',
+      mutate: (html) =>
+        replaceToastSection(
+          html,
+          '<section><h2 data-testid="toasts-title">1 notification</h2><div role="status">Resume uploaded successfully. Please accept terms.<button type="button">×</button></div></section>',
+        ),
+    },
+  ]) {
+    // During fillApply
+    {
+      const { home, jobId } = setupLarionResumePrepared();
+      const harness = createFakeLinkedInHarness({
+        order: ['one-page'],
+        states: { 'one-page': linkedinOnePageLarionResumeRaw },
+        transformHtml: ({ html, uploaded }) => (uploaded ? badCase.mutate(html) : html),
+      });
+      const stopped = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+      assert.equal(stopped.outcome, 'stopped', `${badCase.name} (fill)`);
+      assert.equal(stopped.kind, 'mismatch', `${badCase.name} (fill)`);
+      assert.deepEqual(stopped.failedChecks, ['no-unknown-controls'], `${badCase.name} (fill)`);
+      assert.equal(harness.log.some((e) => e.op === 'submit'), false, `${badCase.name} (fill)`);
+      const outlineDoc = JSON.parse(readFileSync(join(submissionDir(home, jobId), DIALOG_OUTLINE_FILE), 'utf8'));
+      assert.equal(JSON.stringify(outlineDoc.tree).includes('"unknownControl":"button"'), true, `${badCase.name} (fill)`);
+    }
+
+    // Before sendApply
+    {
+      const { home, jobId } = setupLarionResumePrepared();
+      let injectBeforeSend = false;
+      const harness = createFakeLinkedInHarness({
+        order: ['one-page'],
+        states: { 'one-page': linkedinOnePageLarionResumeRaw },
+        transformHtml: ({ html }) => (injectBeforeSend ? badCase.mutate(html) : html),
+      });
+      const filled = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+      assert.equal(filled.outcome, 'review', `${badCase.name} (send)`);
+      const approvalPath = join(submissionDir(home, jobId), SEND_APPROVAL_FILE);
+      assert.equal(existsSync(approvalPath), true, `${badCase.name} (send)`);
+      injectBeforeSend = true;
+      const sent = sendApply(home, jobId, { account: LINKEDIN_ACCOUNT, linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+      assert.equal(sent.outcome, 'stopped', `${badCase.name} (send)`);
+      assert.equal(sent.kind, 'mismatch', `${badCase.name} (send)`);
+      assert.deepEqual(sent.failedChecks, ['no-unknown-controls'], `${badCase.name} (send)`);
+      assert.equal(existsSync(approvalPath), false, `${badCase.name} (send)`);
+      assert.equal(harness.log.some((e) => e.op === 'submit'), false, `${badCase.name} (send)`);
+      const outlineDoc = JSON.parse(readFileSync(join(submissionDir(home, jobId), DIALOG_OUTLINE_FILE), 'utf8'));
+      assert.equal(JSON.stringify(outlineDoc.tree).includes('"unknownControl":"button"'), true, `${badCase.name} (send)`);
+    }
+  }
+
+  // 6. Stop outline with 25 saved resume rows collapses repeated rows and preserves trailing unexpected button + ancestors + siblings without PII/URLs
+  {
+    const { home, jobId } = setupLarionResumePrepared();
+    const makeSavedRow = (idx) =>
+      `<div data-display-contents="true"><div><div><div role="button" tabindex="0"><p>PDF</p><p><span>Secret_Saved_${idx}.pdf</span></p><p>12/1/2026</p></div><a tabindex="0" href="https://www.linkedin.com/ambry/?x-li-ambry-ep=SECRET_${idx}" target="_blank"><svg role="img"></svg></a></div><div><input id="_r_saved_${idx}_" aria-label="Secret_Saved_${idx}.pdf" tabindex="0" type="radio" name="radio-group-_r_16_"${idx === 1 ? ' checked=""' : ''}><label for="_r_saved_${idx}_"></label></div></div></div>`;
+    const rows25Html = Array.from({ length: 25 }, (_, i) => makeSavedRow(i + 1)).join('');
+    const base25Html = linkedinOnePageLarionResumeRaw.replace(
+      /<fieldset[\s\S]*?<\/fieldset>/,
+      `<fieldset aria-describedby="error-message-_r_16_" role="radiogroup"><div><div id="easyApplyUploadedResumeRef" componentkey="easyApplyUploadedResumeRef"></div>${rows25Html}</div></fieldset>`,
+    );
+    const harness = createFakeLinkedInHarness({
+      order: ['one-page'],
+      states: { 'one-page': base25Html },
+      transformHtml: ({ html, uploaded, checkedState }) => {
+        if (uploaded) {
+          checkedState.set('_r_saved_1_', false);
+          return replaceToastSection(
+            html,
+            '<section><h2 data-testid="toasts-title">1 notification</h2><div role="status"><button type="button">Unexpected Toast Button</button></div></section>',
+          );
+        }
+        return html;
+      },
+    });
+    const stopped = fillApply(home, jobId, { linkedinBrowserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(stopped.outcome, 'stopped');
+    assert.equal(stopped.kind, 'mismatch');
+    assert.deepEqual(stopped.failedChecks, ['no-unknown-controls']);
+    assert.equal(harness.log.some((e) => e.op === 'submit'), false);
+
+    const outlineRaw = readFileSync(join(submissionDir(home, jobId), DIALOG_OUTLINE_FILE), 'utf8');
+    for (const forbidden of ['Secret_Saved_', 'SECRET_', 'Unexpected Toast Button', 'alex@example.com', 'https://']) {
+      assert.equal(outlineRaw.includes(forbidden), false, `outline must not leak "${forbidden}"`);
+    }
+    const outlineDoc = JSON.parse(outlineRaw);
+    assert.equal(outlineDoc.truncated, false);
+    const flat = [];
+    const walk = (node) => {
+      if (!node) return;
+      if (Array.isArray(node)) {
+        for (const item of node) walk(item);
+        return;
+      }
+      flat.push(node);
+      if (Array.isArray(node.children)) {
+        for (const child of node.children) walk(child);
+      }
+    };
+    walk(outlineDoc.tree);
+    assert.deepEqual(
+      flat.filter((n) => typeof n.collapsedResumeRows === 'number').map((n) => n.collapsedResumeRows),
+      [24],
+    );
+    assert.equal(flat.some((n) => n.tag === 'button' && n.unknownControl === 'button'), true);
+    assert.equal(
+      flat.some((n) => n.tag === 'section' && Array.isArray(n.children) && n.children.some((c) => c.tag === 'h2') && n.children.some((c) => c.role === 'status')),
+      true,
+    );
+  }
+});
