@@ -289,6 +289,9 @@ test('setDailyCap enforces non-negative integer, ceiling of 10, and acceptRisk f
     effectiveCap: 0,
     ceiling: 10,
     ceilingApplied: false,
+    target: 'all',
+    linkedin: { dailyCap: 0, effectiveCap: 0, ceiling: 10, ceilingApplied: false },
+    otherSites: { dailyCap: 0, effectiveCap: 0, ceiling: 10, ceilingApplied: false },
   });
   assert.throws(() => setDailyCap(config, '3', false, now), UserError);
   assert.deepEqual(setDailyCap(config, '3', true, now), {
@@ -297,6 +300,9 @@ test('setDailyCap enforces non-negative integer, ceiling of 10, and acceptRisk f
     effectiveCap: 3,
     ceiling: 10,
     ceilingApplied: false,
+    target: 'all',
+    linkedin: { dailyCap: 3, effectiveCap: 3, ceiling: 10, ceilingApplied: false },
+    otherSites: { dailyCap: 3, effectiveCap: 3, ceiling: 10, ceilingApplied: false },
   });
   for (const bad of ['-1', '2.5', 'abc', '', '11', '1000']) {
     assert.throws(() => setDailyCap(config, bad, true, now), UserError);
@@ -307,6 +313,9 @@ test('setDailyCap enforces non-negative integer, ceiling of 10, and acceptRisk f
     effectiveCap: 10,
     ceiling: 10,
     ceilingApplied: false,
+    target: 'all',
+    linkedin: { dailyCap: 10, effectiveCap: 10, ceiling: 10, ceilingApplied: false },
+    otherSites: { dailyCap: 10, effectiveCap: 10, ceiling: 10, ceilingApplied: false },
   });
 });
 
@@ -1223,7 +1232,18 @@ test('enableAutopilot needs accept-risk, turns unattended sending on and keeps A
   assert.equal(config.apply.unattended, null);
   config.autoSubmit.dailyCap = 4;
   const on = enableAutopilot(config, true, t1);
-  assert.deepEqual(on, { autopilot: true, enabledAt: t1, unattended: true, aiAnswers: false, notice: AUTOPILOT_NOTICE, cap: { dailyCap: 4, effectiveCap: 4, ceiling: 10, ceilingApplied: false } });
+  assert.deepEqual(on, {
+    autopilot: true,
+    enabledAt: t1,
+    unattended: true,
+    aiAnswers: false,
+    notice: AUTOPILOT_NOTICE,
+    cap: { dailyCap: 4, effectiveCap: 4, ceiling: 10, ceilingApplied: false },
+    caps: {
+      linkedin: { dailyCap: 4, effectiveCap: 4, ceiling: 10, ceilingApplied: false },
+      otherSites: { dailyCap: 4, effectiveCap: 4, ceiling: 10, ceilingApplied: false },
+    },
+  });
   assert.deepEqual(config.apply.autopilot, { enabledAt: t1, riskAcceptedAt: t1 });
   assert.deepEqual(config.apply.unattended, { enabledAt: t1, riskAcceptedAt: t1, aiAnswers: null });
   enableUnattendedAiAnswers(config, true, t1);
@@ -4471,6 +4491,97 @@ test('ITviec reader treats quoted null strings as not read and ends rule 10 addr
   const promptUrl = buildItviecReaderPrompt({ mode: 'url', url: url1 });
   assert.equal(promptUrl.includes('JSON null without quotes'), true);
   assert.equal(promptUrl.includes('"null"'), false);
+});
+
+test('split daily caps: setDailyCap targets, CLI cap show/set, applyStatus sitePauses, and legacy dailyCap preservation', (t) => {
+  const now = '2026-12-01T10:00:00.000Z';
+  const cfg = defaultDocument('config');
+  cfg.autoSubmit.dailyCap = 4;
+
+  // Raising other sites preserves LinkedIn at 4 (no silent loosening) and requires --accept-risk
+  assert.throws(() => setDailyCap(cfg, '8', false, now, { target: 'other' }), UserError);
+  const otherUp = setDailyCap(cfg, '8', true, now, { target: 'other' });
+  assert.equal(otherUp.linkedin.effectiveCap, 4);
+  assert.equal(otherUp.otherSites.effectiveCap, 8);
+  assert.equal(cfg.autoSubmit.dailyCap, 4);
+  assert.equal(cfg.autoSubmit.linkedinDailyCap, 4);
+  assert.equal(cfg.autoSubmit.otherSitesDailyCap, 8);
+
+  // Changing LinkedIn preserves otherSitesDailyCap at 8
+  const liDown = setDailyCap(cfg, '2', true, now, { target: 'linkedin' });
+  assert.equal(liDown.linkedin.effectiveCap, 2);
+  assert.equal(liDown.otherSites.effectiveCap, 8);
+  assert.equal(cfg.autoSubmit.dailyCap, 2);
+  assert.equal(cfg.autoSubmit.linkedinDailyCap, 2);
+  assert.equal(cfg.autoSubmit.otherSitesDailyCap, 8);
+
+  // cap set <n> resets both and clears split overrides so cap set 0 disables both
+  const reset = setDailyCap(cfg, '0', false, now, { target: 'all' });
+  assert.equal(reset.linkedin.effectiveCap, 0);
+  assert.equal(reset.otherSites.effectiveCap, 0);
+  assert.equal(Object.hasOwn(cfg.autoSubmit, 'linkedinDailyCap'), false);
+  assert.equal(Object.hasOwn(cfg.autoSubmit, 'otherSitesDailyCap'), false);
+
+  // Invalid target throws UserError
+  assert.throws(() => setDailyCap(cfg, '3', true, now, { target: 'greenhouse' }), UserError);
+
+  // CLI cap set other / linkedin / show and buildStatus split fields + sitePauses
+  const tmp = makeTmp(t);
+  const home = join(tmp, 'home');
+  runCli(home, ['init']);
+  const legacyRes = runCli(home, ['cap', 'set', '4', '--accept-risk']);
+  assert.equal(legacyRes.status, 0);
+  const setOther = runCli(home, ['cap', 'set', 'other', '9', '--accept-risk']);
+  assert.equal(setOther.status, 0, setOther.stderr);
+  assert.equal(JSON.parse(setOther.stdout).linkedin.effectiveCap, 4);
+  assert.equal(JSON.parse(setOther.stdout).otherSites.effectiveCap, 9);
+
+  const setLi = runCli(home, ['cap', 'set', 'linkedin', '3', '--accept-risk']);
+  assert.equal(setLi.status, 0, setLi.stderr);
+  assert.equal(JSON.parse(setLi.stdout).linkedin.effectiveCap, 3);
+  assert.equal(JSON.parse(setLi.stdout).otherSites.effectiveCap, 9);
+
+  const showRes = runCli(home, ['cap', 'show']);
+  assert.equal(showRes.status, 0, showRes.stderr);
+  const shown = JSON.parse(showRes.stdout);
+  assert.equal(shown.linkedin.effectiveCap, 3);
+  assert.equal(shown.otherSites.effectiveCap, 9);
+  assert.match(shown.summary, /LinkedIn: 0 of 3/);
+  assert.match(shown.summary, /Other job sites: 0 of 9/);
+
+  const storedCfg = readDocument(home, 'config');
+  const today = new Date().toISOString().slice(0, 10);
+  const status = buildStatus({
+    home,
+    config: storedCfg,
+    profiles: defaultDocument('profiles'),
+    agentBrowserVersion: null,
+    browserProfileExists: false,
+    fileExists: () => false,
+    pending: {
+      schemaVersion: 1,
+      pending: [],
+      tokens: [],
+      limits: {
+        sitePauses: {
+          greenhouse: { localDate: today, kind: 'limit', at: `${today}T01:00:00.000Z` },
+        },
+      },
+    },
+    applications: {
+      schemaVersion: 1,
+      applications: [
+        { jobId: 'greenhouse:1', source: 'greenhouse', mode: 'auto', submittedAt: `${today}T01:00:00.000Z`, localDate: today },
+      ],
+    },
+    now: `${today}T10:00:00.000Z`,
+    timeZone: 'UTC',
+  });
+  assert.equal(status.apply.cap.linkedin.effectiveCap, 3);
+  assert.equal(status.apply.cap.linkedin.usedToday, 0);
+  assert.equal(status.apply.cap.otherSites.effectiveCap, 9);
+  assert.equal(status.apply.cap.otherSites.usedToday, 1);
+  assert.equal(status.apply.sitePauses.greenhouse.kind, 'limit');
 });
 
 

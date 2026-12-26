@@ -5,9 +5,11 @@ import tls from 'node:tls';
 import { selectJobs, selectJobsInDocs } from './applications.mjs';
 import { evaluateGates, isGreenhouseFormUnsupported, listPending, readyApply } from './apply.mjs';
 import {
+  activeSitePauses,
   capToday,
   countLinkedinUtcDay,
   effectiveCap,
+  effectiveCaps,
   formatLocalTime,
   linkedinCeiling,
   LINKEDIN_END_HOUR,
@@ -17,6 +19,9 @@ import {
   nextAllowanceAt,
   normalizeLimits,
   paceCheck,
+  siteBlockLabel,
+  siteDisplayName,
+  sitePauseToday,
   submittedRecords,
   systemTimeZone,
   utcDateOf,
@@ -88,6 +93,18 @@ function sourceIsOn(status, source) {
   return list.some((item) => item && item.source === source && item.on === true);
 }
 
+function bucketCapOf(applyCap, bucket) {
+  const fallback = applyCap && typeof applyCap === 'object' ? applyCap : {};
+  const selected = bucket === 'linkedin' ? fallback.linkedin : fallback.otherSites;
+  const source = selected && typeof selected === 'object' ? selected : fallback;
+  return {
+    dailyCap: Number.isFinite(source.dailyCap) ? source.dailyCap : 0,
+    effectiveCap: Number.isFinite(source.effectiveCap) ? source.effectiveCap : 0,
+    usedToday: Number.isFinite(source.usedToday) ? source.usedToday : 0,
+    remainingToday: Number.isFinite(source.remainingToday) ? source.remainingToday : 0,
+  };
+}
+
 function collectSetupBlockers({ status, skipAgentBrowser = false, requestedSites = [] }) {
   const setupBlockers = [];
   const machineBlockers = [];
@@ -110,9 +127,37 @@ function collectSetupBlockers({ status, skipAgentBrowser = false, requestedSites
     setupBlockers.push(blocker);
     machineBlockers.push(blocker);
   }
-  const cap = apply.cap && Number.isFinite(apply.cap.effectiveCap) ? apply.cap.effectiveCap : 0;
-  if (cap < 1) {
-    const blocker = entry('cap', 'The daily cap is 0, so autopilot would send nothing.', 'Set a cap with cap set <n> --accept-risk, passed only after the user accepted the account-ban warning.');
+  const liCap = bucketCapOf(apply.cap, 'linkedin');
+  const otherCap = bucketCapOf(apply.cap, 'other');
+  const liCapEff = liCap.effectiveCap;
+  const otherCapEff = otherCap.effectiveCap;
+  const linkedinWantedForCap = sourceIsOn(status, 'linkedin') || requestedSites.includes('linkedin');
+  const otherWantedForCap = sourceIsOn(status, 'greenhouse')
+    || sourceIsOn(status, 'lever')
+    || requestedSites.includes('greenhouse')
+    || requestedSites.includes('lever');
+  if (liCapEff < 1 && otherCapEff < 1) {
+    const blocker = entry(
+      'cap',
+      'Both daily limits are 0 (LinkedIn: 0, other job sites: 0), so autopilot would send nothing.',
+      'Set limits with cap set <n> --accept-risk, cap set linkedin <n> --accept-risk, or cap set other <n> --accept-risk after the user accepted the warning.',
+    );
+    setupBlockers.push(blocker);
+    consentBlockers.push(blocker);
+  } else if ((linkedinWantedForCap && !otherWantedForCap && liCapEff < 1) || (requestedSites.includes('linkedin') && liCapEff < 1)) {
+    const blocker = entry(
+      'cap',
+      "LinkedIn's daily cap is 0, so autopilot would send nothing on LinkedIn.",
+      'Raise it with cap set linkedin <n> --accept-risk (or cap set <n> --accept-risk) after the user accepted the account-ban warning.',
+    );
+    setupBlockers.push(blocker);
+    consentBlockers.push(blocker);
+  } else if ((otherWantedForCap && !linkedinWantedForCap && otherCapEff < 1) || ((requestedSites.includes('greenhouse') || requestedSites.includes('lever')) && otherCapEff < 1)) {
+    const blocker = entry(
+      'cap',
+      'The daily cap for other job sites is 0, so autopilot would send nothing on Greenhouse or Lever.',
+      'Raise it with cap set other <n> --accept-risk (or cap set <n> --accept-risk) after the user accepted the warning.',
+    );
     setupBlockers.push(blocker);
     consentBlockers.push(blocker);
   }
@@ -212,10 +257,11 @@ function formatRestartText(nextRestart) {
   return `${nextRestart.local} (${nextRestart.timeZone}, ${nextRestart.at}, subject to recheck)`;
 }
 
-function buildRuntimeBlockers({ setupComplete, routes, pausedToday, linkedinPausedToday, cap, lock, discoverLock, browserApply, nextRestart }) {
+function buildRuntimeBlockers({ setupComplete, routes, pausedToday, linkedinPausedToday, cap, sitePauses = {}, lock, discoverLock, browserApply, nextRestart }) {
   if (!setupComplete) return [];
   const list = AUTOPILOT_SOURCES.map((source) => routes[source]);
   if (list.some((route) => route.available)) return [];
+  const enabledRoutes = list.filter((route) => route.enabled);
   const restartText = formatRestartText(nextRestart);
   const blockers = [];
   if (discoverLock) {
@@ -227,14 +273,33 @@ function buildRuntimeBlockers({ setupComplete, routes, pausedToday, linkedinPaus
   if (lock) {
     blockers.push(entry('apply-lock', `An application for ${lock.jobId ?? 'a job'} is in progress until ${lock.expiresAt}.`, restartText ? `Finish it or run apply abort ${lock.jobId ?? '<jobId>'}, or wait until ${restartText}.` : `Finish it or run apply abort ${lock.jobId ?? '<jobId>'}.`));
   }
+  const liCap = bucketCapOf(cap, 'linkedin');
+  const otherCap = bucketCapOf(cap, 'other');
+  const liCapUsed = liCap.effectiveCap > 0 && liCap.remainingToday === 0;
+  const otherCapUsed = otherCap.effectiveCap > 0 && otherCap.remainingToday === 0;
+  const allEnabledCapUsed = enabledRoutes.length > 0 && enabledRoutes.every((route) => (route.source === 'linkedin' ? liCapUsed : otherCapUsed));
+  const allEnabledSitePaused = enabledRoutes.length > 0 && enabledRoutes.every((route) => route.source !== 'linkedin' && Boolean(route.sitePause ?? sitePauses?.[route.source]));
   if (pausedToday) {
     blockers.push(entry('paused-local', 'Applying is stopped for the rest of this local day after two failed or unconfirmed submits in a row.', restartText ? `Wait until ${restartText}.` : 'Wait until the next local day and recheck readiness.'));
-  } else if (cap && cap.effectiveCap > 0 && cap.remainingToday === 0) {
-    blockers.push(entry('cap-used', `Today's cap of ${cap.effectiveCap} is used up (${cap.usedToday} sent or pending today).`, restartText ? `Wait until ${restartText}.` : 'Wait until the next local day and recheck readiness.'));
-  } else if (linkedinPausedToday && list.filter((route) => route.enabled).every((route) => route.source === 'linkedin')) {
+  } else if (allEnabledCapUsed) {
+    const liActive = enabledRoutes.some((r) => r.source === 'linkedin');
+    const otherActive = enabledRoutes.some((r) => r.source !== 'linkedin');
+    const reason = liActive && otherActive
+      ? `Today's daily caps are used up (LinkedIn ${liCap.usedToday}/${liCap.effectiveCap}, other job sites ${otherCap.usedToday}/${otherCap.effectiveCap}).`
+      : liActive
+        ? `Today's LinkedIn daily cap of ${liCap.effectiveCap} is used up (${liCap.usedToday} sent or pending today).`
+        : `Today's daily cap of ${otherCap.effectiveCap} for other job sites is used up (${otherCap.usedToday} sent or pending outside LinkedIn today).`;
+    blockers.push(entry('cap-used', reason, restartText ? `Wait until ${restartText}.` : 'Wait until the next local day and recheck readiness.'));
+  } else if (linkedinPausedToday && enabledRoutes.length > 0 && enabledRoutes.every((route) => route.source === 'linkedin')) {
     blockers.push(entry('linkedin-paused-utc', 'LinkedIn applying is stopped for the rest of this UTC day after a LinkedIn notice or two LinkedIn stops in a row.', restartText ? `Wait until ${restartText}.` : 'Wait until the next UTC day and recheck readiness.'));
+  } else if (allEnabledSitePaused) {
+    const stoppedList = enabledRoutes.map((route) => {
+      const pause = route.sitePause ?? sitePauses?.[route.source];
+      return `${route.label} (${siteBlockLabel(pause?.kind)})`;
+    });
+    blockers.push(entry('site-paused', `Applying is stopped for the rest of today on ${stoppedList.join(', ')}.`, restartText ? `Wait until ${restartText}.` : 'Wait until the next local day and recheck readiness.'));
   } else if (blockers.length === 0) {
-    const reasons = [...new Set(list.filter((route) => route.enabled).flatMap((route) => route.reasons))];
+    const reasons = [...new Set(enabledRoutes.flatMap((route) => route.reasons))];
     blockers.push(entry('runtime-limit', reasons.join(' ') || 'No enabled apply site can operate right now.', restartText ? `Wait until ${restartText}.` : 'Recheck readiness later.'));
   }
   return blockers;
@@ -260,6 +325,9 @@ function evaluateAutopilotRoutes({
   const switchesOn = Boolean(applySnap.autopilot?.on && applySnap.unattended?.on);
   const pausedToday = applySnap.pausedToday === true;
   const linkedinPausedToday = applySnap.linkedin?.pausedToday === true;
+  const liCap = bucketCapOf(applySnap.cap, 'linkedin');
+  const otherCap = bucketCapOf(applySnap.cap, 'other');
+  const sitePauses = applySnap.sitePauses ?? activeSitePauses(limits, now, timeZone);
   const routes = {};
   for (const source of AUTOPILOT_SOURCES) {
     const switchEntry = applySnap.sources.find((item) => item && item.source === source);
@@ -281,11 +349,21 @@ function evaluateAutopilotRoutes({
     if (lock) reasons.push(`An application for ${lock.jobId ?? 'a job'} is in progress until ${lock.expiresAt}.`);
     for (const r of evalRes.allowance.reasons) if (!reasons.includes(r)) reasons.push(r);
     const available = sourceSetupOk && !lock && !discoverLock && !browserApply && evalRes.allowance.ok;
-    const rawCeiling = source === 'linkedin' ? applySnap.linkedin.ceiling : applySnap.cap.effectiveCap;
-    const rawRemaining = source === 'linkedin' ? applySnap.linkedin.remaining : applySnap.cap.remainingToday;
-    const effectiveRemaining = !available ? 0 : source === 'linkedin' ? Math.min(applySnap.cap.remainingToday, applySnap.linkedin.remaining) : applySnap.cap.remainingToday;
-    const paused = pausedToday || (source === 'linkedin' && linkedinPausedToday);
-    const pauseScope = pausedToday && source === 'linkedin' && linkedinPausedToday ? 'both' : pausedToday ? 'local-day' : source === 'linkedin' && linkedinPausedToday ? 'utc-day' : null;
+    const sourceCap = source === 'linkedin' ? liCap : otherCap;
+    const sitePause = source === 'linkedin' ? null : (sitePauses?.[source] ?? sitePauseToday(limits, source, now, timeZone));
+    const rawCeiling = source === 'linkedin' ? applySnap.linkedin.ceiling : sourceCap.effectiveCap;
+    const rawRemaining = source === 'linkedin' ? applySnap.linkedin.remaining : sourceCap.remainingToday;
+    const effectiveRemaining = !available ? 0 : source === 'linkedin' ? Math.min(sourceCap.remainingToday, applySnap.linkedin.remaining) : sourceCap.remainingToday;
+    const paused = pausedToday || (source === 'linkedin' ? linkedinPausedToday : Boolean(sitePause));
+    const pauseScope = pausedToday && (source === 'linkedin' ? linkedinPausedToday : Boolean(sitePause))
+      ? 'both'
+      : pausedToday
+        ? 'local-day'
+        : source === 'linkedin' && linkedinPausedToday
+          ? 'utc-day'
+          : sitePause
+            ? 'site-local-day'
+            : null;
     const eligibleJobs = eligibleBySource[source]?.eligible ?? 0;
     routes[source] = {
       source,
@@ -295,6 +373,7 @@ function evaluateAutopilotRoutes({
       available,
       paused,
       pauseScope,
+      sitePause: sitePause ? { localDate: sitePause.localDate, kind: sitePause.kind, at: sitePause.at } : null,
       rawCeiling,
       rawRemaining,
       effectiveRemaining,
@@ -305,15 +384,22 @@ function evaluateAutopilotRoutes({
     };
   }
   const enabledRoutes = AUTOPILOT_SOURCES.map((s) => routes[s]).filter((r) => r.enabled);
+  const linkedinEnabled = enabledRoutes.some((r) => r.source === 'linkedin');
+  const otherEnabled = enabledRoutes.some((r) => r.source !== 'linkedin');
+  const enabledEffectiveCap = !linkedinEnabled && !otherEnabled
+    ? Math.max(liCap.effectiveCap, otherCap.effectiveCap)
+    : (linkedinEnabled ? liCap.effectiveCap : 0) + (otherEnabled ? otherCap.effectiveCap : 0);
+  const enabledRawRemaining = !linkedinEnabled && !otherEnabled
+    ? liCap.remainingToday + otherCap.remainingToday
+    : (linkedinEnabled ? liCap.remainingToday : 0) + (otherEnabled ? otherCap.remainingToday : 0);
   const effectivePaused = pausedToday || (enabledRoutes.length > 0 && enabledRoutes.every((r) => r.paused));
   const anyAvailable = AUTOPILOT_SOURCES.some((s) => routes[s].available);
   const nextRestart = anyAvailable ? null : earliestRestart(enabledRoutes);
-  const runtimeBlockers = buildRuntimeBlockers({ setupComplete, routes, pausedToday, linkedinPausedToday, cap: applySnap.cap, lock, discoverLock, browserApply, nextRestart });
+  const runtimeBlockers = buildRuntimeBlockers({ setupComplete, routes, pausedToday, linkedinPausedToday, cap: applySnap.cap, sitePauses, lock, discoverLock, browserApply, nextRestart });
   const capEffectiveRemaining = !anyAvailable
     ? 0
-    : enabledRoutes.every((r) => r.source === 'linkedin')
-      ? routes.linkedin.effectiveRemaining
-      : applySnap.cap.remainingToday;
+    : (linkedinEnabled && routes.linkedin.available ? routes.linkedin.effectiveRemaining : 0)
+      + (otherEnabled && enabledRoutes.some((r) => r.source !== 'linkedin' && r.available) ? otherCap.remainingToday : 0);
   const eligibleTotal = Object.values(eligibleBySource).reduce((sum, item) => sum + (item?.eligible ?? 0), 0);
   const readyJobsCount = setupComplete && switchesOn
     ? AUTOPILOT_SOURCES.reduce((sum, source) => sum + (routes[source].available ? routes[source].eligibleJobs : 0), 0)
@@ -328,15 +414,18 @@ function evaluateAutopilotRoutes({
     pausedToday,
     linkedinPausedToday,
     effectivePaused,
+    sitePauses,
     discoverLock,
     browserApply,
     cap: {
       dailyCap: applySnap.cap.dailyCap,
-      effectiveCap: applySnap.cap.effectiveCap,
+      effectiveCap: enabledEffectiveCap,
       usedToday: applySnap.cap.usedToday,
-      rawRemaining: applySnap.cap.remainingToday,
+      rawRemaining: enabledRawRemaining,
       effectiveRemaining: capEffectiveRemaining,
       localDate: applySnap.cap.localDate,
+      linkedin: { ...liCap, rawRemaining: liCap.remainingToday },
+      otherSites: { ...otherCap, rawRemaining: otherCap.remainingToday },
     },
     routes,
     queue: {
@@ -357,10 +446,10 @@ function minimalSetupFallback({ status, setupBlockers, setupComplete }) {
   const sources = Array.isArray(apply.sources) ? apply.sources : [];
   const pausedToday = apply.pausedToday === true;
   const linkedinPausedToday = apply.linkedin?.pausedToday === true;
+  const sitePauses = apply.sitePauses && typeof apply.sitePauses === 'object' ? apply.sitePauses : {};
   const lock = apply.lock ?? null;
-  const capEffective = Number.isFinite(apply.cap?.effectiveCap) ? apply.cap.effectiveCap : 0;
-  const capRemaining = Number.isFinite(apply.cap?.remainingToday) ? apply.cap.remainingToday : 0;
-  const capUsedOut = capEffective > 0 && capRemaining === 0;
+  const liCap = bucketCapOf(apply.cap, 'linkedin');
+  const otherCap = bucketCapOf(apply.cap, 'other');
   const liRemaining = Number.isFinite(apply.linkedin?.remaining) ? apply.linkedin.remaining : null;
   const liCeiling = Number.isFinite(apply.linkedin?.ceiling) ? apply.linkedin.ceiling : null;
   const liUsedOut = liRemaining === 0;
@@ -371,8 +460,19 @@ function minimalSetupFallback({ status, setupBlockers, setupComplete }) {
     const switchOn = sources.some((item) => item && item.source === source && item.on === true);
     const enabled = switchOn && (source !== 'linkedin' || !apply.linkedinOff);
     const sourceSetupOk = globalSetupOk && enabled && (source !== 'linkedin' || !linkedinBlocked);
-    const paused = pausedToday || (source === 'linkedin' && linkedinPausedToday);
-    const pauseScope = pausedToday && source === 'linkedin' && linkedinPausedToday ? 'both' : pausedToday ? 'local-day' : source === 'linkedin' && linkedinPausedToday ? 'utc-day' : null;
+    const sourceCap = source === 'linkedin' ? liCap : otherCap;
+    const capUsedOut = sourceCap.effectiveCap > 0 && sourceCap.remainingToday === 0;
+    const sitePause = source === 'linkedin' ? null : (sitePauses?.[source] ?? null);
+    const paused = pausedToday || (source === 'linkedin' ? linkedinPausedToday : Boolean(sitePause));
+    const pauseScope = pausedToday && (source === 'linkedin' ? linkedinPausedToday : Boolean(sitePause))
+      ? 'both'
+      : pausedToday
+        ? 'local-day'
+        : source === 'linkedin' && linkedinPausedToday
+          ? 'utc-day'
+          : sitePause
+            ? 'site-local-day'
+            : null;
     const reasons = [];
     if (!switchOn) reasons.push(`Applying on ${SOURCES[source].label} is off.`);
     if (source === 'linkedin' && linkedinBlocked) {
@@ -381,13 +481,20 @@ function minimalSetupFallback({ status, setupBlockers, setupComplete }) {
     }
     if (lock) reasons.push(`An application for ${lock.jobId ?? 'a job'} is in progress until ${lock.expiresAt}.`);
     if (pausedToday) reasons.push('Applying is stopped for the rest of this local day after two failed or unconfirmed submits in a row.');
-    if (capUsedOut) reasons.push(`Today's cap of ${capEffective} is used up.`);
+    if (sitePause) reasons.push(`${siteDisplayName(source)} applying is stopped for the rest of today after a ${siteBlockLabel(sitePause.kind)}.`);
+    if (capUsedOut) {
+      reasons.push(
+        source === 'linkedin'
+          ? `Today's LinkedIn daily cap of ${sourceCap.effectiveCap} is used up.`
+          : `Today's daily cap of ${sourceCap.effectiveCap} for other job sites is used up.`,
+      );
+    }
     if (source === 'linkedin' && linkedinPausedToday) reasons.push('LinkedIn applying is stopped for the rest of this UTC day.');
     if (source === 'linkedin' && liUsedOut) reasons.push('The LinkedIn limit for this UTC day is used up.');
-    const available = sourceSetupOk && !lock && !pausedToday && !capUsedOut && (source !== 'linkedin' || (!linkedinPausedToday && !liUsedOut));
-    const rawCeiling = source === 'linkedin' ? liCeiling : capEffective;
-    const rawRemaining = source === 'linkedin' ? liRemaining : capRemaining;
-    const effectiveRemaining = !available ? 0 : source === 'linkedin' && liRemaining !== null ? Math.min(capRemaining, liRemaining) : capRemaining;
+    const available = sourceSetupOk && !lock && !pausedToday && !capUsedOut && !sitePause && (source !== 'linkedin' || (!linkedinPausedToday && !liUsedOut));
+    const rawCeiling = source === 'linkedin' ? liCeiling : sourceCap.effectiveCap;
+    const rawRemaining = source === 'linkedin' ? liRemaining : sourceCap.remainingToday;
+    const effectiveRemaining = !available ? 0 : source === 'linkedin' && liRemaining !== null ? Math.min(sourceCap.remainingToday, liRemaining) : sourceCap.remainingToday;
     routes[source] = {
       source,
       label: SOURCES[source].label,
@@ -396,6 +503,7 @@ function minimalSetupFallback({ status, setupBlockers, setupComplete }) {
       available,
       paused,
       pauseScope,
+      sitePause: sitePause ? { localDate: sitePause.localDate, kind: sitePause.kind, at: sitePause.at } : null,
       rawCeiling,
       rawRemaining,
       effectiveRemaining,
@@ -408,7 +516,7 @@ function minimalSetupFallback({ status, setupBlockers, setupComplete }) {
   const enabledRoutes = AUTOPILOT_SOURCES.map((s) => routes[s]).filter((r) => r.enabled);
   const effectivePaused = pausedToday || (enabledRoutes.length > 0 && enabledRoutes.every((r) => r.paused));
   const anyAvailable = AUTOPILOT_SOURCES.some((s) => routes[s].available);
-  const runtimeBlockers = buildRuntimeBlockers({ setupComplete, routes, pausedToday, linkedinPausedToday, cap: apply.cap ?? null, lock, discoverLock: false, browserApply: null, nextRestart: null });
+  const runtimeBlockers = buildRuntimeBlockers({ setupComplete, routes, pausedToday, linkedinPausedToday, cap: apply.cap ?? null, sitePauses, lock, discoverLock: false, browserApply: null, nextRestart: null });
   return {
     setupComplete,
     ready: setupComplete && anyAvailable,
@@ -416,6 +524,7 @@ function minimalSetupFallback({ status, setupBlockers, setupComplete }) {
     pausedToday,
     linkedinPausedToday,
     effectivePaused,
+    sitePauses,
     discoverLock: false,
     browserApply: null,
     routes,
@@ -625,8 +734,17 @@ export function preflightAutopilot({ status, standard, network = null, profiles 
   }
   if (Number.isFinite(apply.held) && apply.held > 0) info.push({ id: 'held', reason: `${apply.held} job${apply.held === 1 ? ' is' : 's are'} held for you after a stop.` });
   if (Number.isFinite(apply.pending) && apply.pending > 0) info.push({ id: 'pending', reason: `${apply.pending} submit${apply.pending === 1 ? ' is' : 's are'} not confirmed yet.` });
-  const cap = apply.cap && Number.isFinite(apply.cap.effectiveCap) ? apply.cap.effectiveCap : 0;
-  if (apply.cap && Number.isFinite(apply.cap.remainingToday)) info.push({ id: 'cap-remaining', reason: `Raw daily cap quota: ${apply.cap.remainingToday} of ${cap} applications left today.` });
+  if (apply.cap && apply.cap.linkedin && apply.cap.otherSites) {
+    const li = apply.cap.linkedin;
+    const other = apply.cap.otherSites;
+    info.push({
+      id: 'cap-remaining',
+      reason: `Raw daily limits left today: LinkedIn ${li.remainingToday} of ${li.effectiveCap}, other sites ${other.remainingToday} of ${other.effectiveCap}.`,
+    });
+  } else if (apply.cap && Number.isFinite(apply.cap.remainingToday)) {
+    const cap = Number.isFinite(apply.cap.effectiveCap) ? apply.cap.effectiveCap : 0;
+    info.push({ id: 'cap-remaining', reason: `Raw daily cap quota: ${apply.cap.remainingToday} of ${cap} applications left today.` });
+  }
   if (resolved.ready) {
     for (const route of AUTOPILOT_SOURCES.map((s) => resolved.routes[s]).filter((r) => r.enabled && !r.available)) {
       const until = route.nextRestart ? ` Next restart: ${formatRestartText(route.nextRestart)}.` : '';
@@ -653,6 +771,7 @@ export function preflightAutopilot({ status, standard, network = null, profiles 
     pausedToday: resolved.pausedToday,
     linkedinPausedToday: resolved.linkedinPausedToday,
     effectivePaused: resolved.effectivePaused,
+    sitePauses: resolved.sitePauses ?? {},
     nextRestart: resolved.nextRestart,
   };
 }
@@ -1096,7 +1215,9 @@ function runShortlistPicker(home, { max = null, profileIds = [], now = new Date(
     timeZone,
   }, { readyItems: readyReserved, blockedItems });
   const readyBefore = queueBreakdown.ready;
-  const target = wantedMax ?? Math.min(QUEUE_MAX, Math.max(QUEUE_MIN, 2 * effectiveCap(config).effectiveCap));
+  const caps = effectiveCaps(config);
+  const shortlistCap = Math.max(caps.linkedin.effectiveCap, caps.otherSites.effectiveCap);
+  const target = wantedMax ?? Math.min(QUEUE_MAX, Math.max(QUEUE_MIN, 2 * shortlistCap));
   const room = Math.max(0, target - readyBefore);
 
   const taken = new Set(queued.map((job) => companyKey(job.company)).filter(Boolean));
@@ -1420,13 +1541,23 @@ export function formatAutopilotPreview(preview) {
   }
 
   lines.push('');
-  if (cap.effectiveCap === 0) {
+  const liCap = cap.linkedin ?? cap;
+  const otherCap = cap.otherSites ?? cap;
+  if (cap.linkedin && cap.otherSites) {
+    lines.push(
+      `Today's limits: LinkedIn ${liCap.usedToday ?? 0} of ${liCap.effectiveCap ?? 0} used today (${liCap.remainingToday ?? 0} remaining); other job sites ${otherCap.usedToday ?? 0} of ${otherCap.effectiveCap ?? 0} used today (${otherCap.remainingToday ?? 0} remaining).`,
+    );
+  } else if (cap.effectiveCap === 0) {
     lines.push("Today's limits: daily cap is 0 (0 remaining today).");
   } else {
     lines.push(`Today's limits: daily cap ${cap.usedToday ?? 0} of ${cap.effectiveCap ?? 0} used today (${cap.remainingToday ?? 0} remaining).`);
   }
   if (limits.pausedToday) {
     lines.push('Applying is paused for the rest of today after repeated submit stops.');
+  }
+  for (const [site, pause] of Object.entries(limits.sitePauses ?? {})) {
+    if (!pause) continue;
+    lines.push(`${siteDisplayName(site)} applying is stopped for the rest of today after a ${siteBlockLabel(pause.kind)} (other sites are unaffected).`);
   }
 
   const hasLinkedInItems = wouldAttempt.some((item) => item.source === 'linkedin')
@@ -1476,10 +1607,10 @@ export function formatAutopilotPreview(preview) {
   if (wouldAttempt.length === 0) {
     if (limits.pausedToday) {
       lines.push('- None: applying is paused for the rest of today.');
-    } else if (cap.effectiveCap === 0) {
+    } else if (liCap.effectiveCap === 0 && otherCap.effectiveCap === 0) {
       lines.push('- None: daily cap is 0.');
-    } else if ((cap.remainingToday ?? 0) === 0) {
-      lines.push(`- None: today's daily cap of ${cap.effectiveCap} is already used up.`);
+    } else if ((liCap.remainingToday ?? 0) === 0 && (otherCap.remainingToday ?? 0) === 0 && (liCap.effectiveCap > 0 || otherCap.effectiveCap > 0)) {
+      lines.push('- None: today\'s daily limits are already used up.');
     } else if (deferredByLimit.length > 0) {
       lines.push('- None: all matching jobs are waiting beyond today\'s limits (listed below).');
     } else {
@@ -1577,6 +1708,7 @@ export function previewAutopilot(home, { max = null, profileIds = [], now = new 
   const limitsDoc = normalizeLimits(pendingDoc?.limits);
 
   const cap = capToday(config, records, now, timeZone);
+  const sitePauses = activeSitePauses(limitsDoc, now, timeZone);
   const localToday = localDateOf(now, timeZone);
   const utcToday = utcDateOf(now);
   const pausedToday = limitsDoc.pausedLocalDate === localToday;
@@ -1602,6 +1734,7 @@ export function previewAutopilot(home, { max = null, profileIds = [], now = new 
         ? utcDateOf(pace.nextAllowedAt) > utcToday
         : localDateOf(pace.nextAllowedAt, timeZone) > localToday)
       : false;
+    const sitePause = source === 'linkedin' ? null : (sitePauses[source] ?? null);
     let unavailableReason = null;
     if (!info.on) {
       unavailableReason = `Applying on ${info.label} is off.`;
@@ -1620,6 +1753,8 @@ export function previewAutopilot(home, { max = null, profileIds = [], now = new 
       switchOn: info.on,
       available: unavailableReason === null,
       unavailableReason,
+      pausedToday: source === 'linkedin' ? liPausedToday : Boolean(sitePause),
+      sitePause,
       pacing: {
         waiting: !pace.ok,
         nextAllowedAt: pace.nextAllowedAt,
@@ -1635,6 +1770,7 @@ export function previewAutopilot(home, { max = null, profileIds = [], now = new 
       localDate: localToday,
     },
     pausedToday,
+    sitePauses,
     applyLock,
     discoverLock,
     browserApply,
@@ -1785,7 +1921,8 @@ export function previewAutopilot(home, { max = null, profileIds = [], now = new 
     }
   }
 
-  let overallRemaining = pausedToday ? 0 : cap.remainingToday;
+  let linkedinCapRemaining = pausedToday ? 0 : cap.linkedin.remainingToday;
+  let otherSitesCapRemaining = pausedToday ? 0 : cap.otherSites.remainingToday;
   const linkedinAllowedNow = sites.linkedin.available
     && !liPausedToday
     && !liAccess.rest.active
@@ -1794,6 +1931,7 @@ export function previewAutopilot(home, { max = null, profileIds = [], now = new 
   let linkedinRemaining = linkedinAllowedNow ? liRemaining : 0;
   let linkedinPagesRemaining = liAccess.pageLoads.remaining;
   let linkedinPlannedCount = 0;
+  let otherSitesPlannedCount = 0;
   const attemptedCompanies = new Set();
   const wouldAttempt = [];
 
@@ -1816,26 +1954,34 @@ export function previewAutopilot(home, { max = null, profileIds = [], now = new 
       deferReason = 'LinkedIn applying is paused for the rest of this UTC day.';
     } else if (entry.source === 'linkedin' && liAccess.rest.active) {
       deferReason = `LinkedIn is resting until ${liAccess.rest.untilLocal?.local ?? liAccess.rest.until}.`;
+    } else if (entry.source !== 'linkedin' && siteState.sitePause) {
+      deferReason = `${siteState.label} applying is stopped for the rest of today after a ${siteBlockLabel(siteState.sitePause.kind)} (other sites are unaffected).`;
     } else if (siteState.pacing.blocksToday) {
       deferReason = `Pacing for ${siteState.label} waits until ${siteState.pacing.nextAllowedLocal?.local ?? siteState.pacing.nextAllowedAt} (after today).`;
     } else if (pausedToday) {
       deferReason = 'Applying is paused for the rest of today after repeated submit stops.';
-    } else if (cap.effectiveCap === 0) {
-      deferReason = 'The daily cap is 0, so nothing would be sent today.';
-    } else if (overallRemaining <= 0) {
-      deferReason = cap.usedToday >= cap.effectiveCap
-        ? `Today's daily cap of ${cap.effectiveCap} is already reached (${cap.usedToday} sent or pending today).`
-        : `Today's daily cap of ${cap.effectiveCap} would be reached (${cap.usedToday} already sent today + ${wouldAttempt.length} earlier in today's list).`;
     } else if (entry.source === 'linkedin') {
       const neededPages = entry.formState === 'complete' ? 1 : 2;
       const halvedText = liCeil.halved ? ', halved after a limit notice' : '';
-      if (linkedinRemaining <= 0) {
+      if (cap.linkedin.effectiveCap === 0) {
+        deferReason = "LinkedIn's daily cap is 0, so nothing would be sent on LinkedIn today.";
+      } else if (linkedinCapRemaining <= 0) {
+        deferReason = cap.linkedin.usedToday >= cap.linkedin.effectiveCap
+          ? `Today's LinkedIn daily cap of ${cap.linkedin.effectiveCap} is already reached (${cap.linkedin.usedToday} LinkedIn sent or pending today).`
+          : `Today's LinkedIn daily cap of ${cap.linkedin.effectiveCap} would be reached (${cap.linkedin.usedToday} already sent today + ${linkedinPlannedCount} earlier in today's list).`;
+      } else if (linkedinRemaining <= 0) {
         deferReason = liUsed >= liCeil.ceiling
           ? `Today's LinkedIn ${liCeil.stage} ramp limit of ${liCeil.ceiling}/day${halvedText} is already reached (${liUsed} sent today).`
           : `Today's LinkedIn ${liCeil.stage} ramp limit of ${liCeil.ceiling}/day${halvedText} would be reached (${liUsed} already sent today + ${linkedinPlannedCount} earlier in today's list).`;
       } else if (linkedinPagesRemaining < neededPages) {
         deferReason = `Today's cautious LinkedIn page-load budget (${liAccess.pageLoads.limit}/UTC day, ${linkedinPagesRemaining} left) does not have ${neededPages} page loads remaining.`;
       }
+    } else if (cap.otherSites.effectiveCap === 0) {
+      deferReason = 'The daily cap is 0 for other job sites, so nothing would be sent there today.';
+    } else if (otherSitesCapRemaining <= 0) {
+      deferReason = cap.otherSites.usedToday >= cap.otherSites.effectiveCap
+        ? `Today's daily cap of ${cap.otherSites.effectiveCap} for other job sites is already reached (${cap.otherSites.usedToday} sent or pending outside LinkedIn today).`
+        : `Today's daily cap of ${cap.otherSites.effectiveCap} for other job sites would be reached (${cap.otherSites.usedToday} already sent today + ${otherSitesPlannedCount} earlier in today's list).`;
     }
 
     const key = companyKey(entry.company);
@@ -1849,12 +1995,15 @@ export function previewAutopilot(home, { max = null, profileIds = [], now = new 
     }
 
     wouldAttempt.push(cleanEntry);
-    overallRemaining -= 1;
     if (entry.source === 'linkedin') {
       const neededPages = entry.formState === 'complete' ? 1 : 2;
+      linkedinCapRemaining -= 1;
       linkedinRemaining -= 1;
       linkedinPlannedCount += 1;
       linkedinPagesRemaining -= neededPages;
+    } else {
+      otherSitesCapRemaining -= 1;
+      otherSitesPlannedCount += 1;
     }
     if (key) attemptedCompanies.add(key);
   }
@@ -2167,14 +2316,17 @@ export function reportAutopilot(home, { since = null, now = new Date().toISOStri
     reasons: readiness.reasons,
     today: {
       sent: status.cap.usedToday,
-      capRawRemaining: status.cap.remainingToday,
+      capRawRemaining: readiness.cap.rawRemaining,
       capRemaining: readiness.cap.effectiveRemaining,
+      linkedinCap: status.cap.linkedin ?? null,
+      otherSitesCap: status.cap.otherSites ?? null,
       linkedinRawCeiling: status.linkedin.ceiling,
       linkedinRawRemaining: status.linkedin.remaining,
       linkedinRemaining: readiness.routes.linkedin.effectiveRemaining,
       pausedToday: status.pausedToday,
       linkedinPausedToday: readiness.linkedinPausedToday,
       effectivePaused: readiness.effectivePaused,
+      sitePauses: readiness.sitePauses ?? status.sitePauses ?? {},
       linkedinOff: settings.linkedinOff,
       lock: status.lock,
       discoverLock: readiness.discoverLock,

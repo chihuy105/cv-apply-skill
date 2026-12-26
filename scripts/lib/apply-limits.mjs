@@ -2,7 +2,8 @@ import { UserError } from './store.mjs';
 import { checkLinkedInAccessGate, normalizeLinkedInAccess } from './linkedin-guard.mjs';
 
 export const DAILY_CEILING = 10;
-export const ITVIEC_ATTENDED_DAILY_CEILING = 4;
+export const ITVIEC_ATTENDED_DAILY_CEILING = DAILY_CEILING;
+export const CAP_TARGETS = Object.freeze(['linkedin', 'other']);
 export const APPLY_SOURCES = ['greenhouse', 'lever', 'ashby', 'linkedin'];
 export const SUBMITTED_MODES = ['assisted', 'auto'];
 export const LINKEDIN_WEEK1_PER_DAY = 2;
@@ -14,13 +15,16 @@ export const LINKEDIN_START_HOUR = 9;
 export const LINKEDIN_END_HOUR = 19;
 export const SAME_SITE_GAP_MS = [4 * 60000, 9 * 60000];
 export const CROSS_SITE_GAP_MS = 2 * 60000;
+export const SITE_BLOCK_KINDS = Object.freeze(['limit', 'speed', 'unusual-activity', 'captcha', 'verification', 'restriction', 'automation-warning']);
 export const STOP_KINDS = ['limit', 'speed', 'unusual-activity', 'captcha', 'verification', 'restriction', 'automation-warning', 'form', 'failed-submit', 'unconfirmed-submit'];
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-const LINKEDIN_NOTICES = new Set(['limit', 'speed', 'unusual-activity', 'captcha', 'verification', 'restriction', 'automation-warning']);
+const SITE_BLOCK_SET = new Set(SITE_BLOCK_KINDS);
+const LINKEDIN_NOTICES = SITE_BLOCK_SET;
 const LINKEDIN_SWITCH_OFF = new Set(['verification', 'restriction', 'automation-warning']);
 const SUBMIT_FAILURES = new Set(['failed-submit', 'unconfirmed-submit']);
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
+const SITE_KEY = /^[a-z0-9-]+$/;
 
 function objectOf(raw) {
   return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
@@ -121,6 +125,17 @@ export function normalizeLimits(raw) {
     if (isoOrNull(value)) nextAt[key] = value;
   }
   const streaks = objectOf(source.streaks);
+  const sitePauses = {};
+  for (const [site, entry] of Object.entries(objectOf(source.sitePauses))) {
+    if (!SITE_KEY.test(site) || site === 'linkedin') continue;
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const localDate = dateOrNull(entry.localDate);
+    const kind = SITE_BLOCK_SET.has(entry.kind) ? entry.kind : null;
+    const at = isoOrNull(entry.at);
+    if (localDate && kind && at) {
+      sitePauses[site] = { localDate, kind, at };
+    }
+  }
   return {
     linkedin: {
       rampStartedAt: isoOrNull(linkedin.rampStartedAt),
@@ -130,14 +145,38 @@ export function normalizeLimits(raw) {
       ...normalizeLinkedInAccess(linkedin),
     },
     pausedLocalDate: dateOrNull(source.pausedLocalDate),
+    sitePauses,
     pacing: { lastSubmitAt: isoOrNull(pacing.lastSubmitAt), nextAt },
     streaks: { failedSubmits: countOf(streaks.failedSubmits), linkedinStops: countOf(streaks.linkedinStops) },
   };
 }
 
-export function effectiveCap(config) {
-  const raw = config && config.autoSubmit && Number.isSafeInteger(config.autoSubmit.dailyCap) && config.autoSubmit.dailyCap > 0 ? config.autoSubmit.dailyCap : 0;
+export function capBucketOf(source) {
+  return source === 'linkedin' ? 'linkedin' : 'other';
+}
+
+function rawCapValue(autoSubmit, key) {
+  if (!autoSubmit || typeof autoSubmit !== 'object' || Array.isArray(autoSubmit)) return 0;
+  if (key && autoSubmit[key] !== undefined && autoSubmit[key] !== null) {
+    return Number.isSafeInteger(autoSubmit[key]) && autoSubmit[key] > 0 ? autoSubmit[key] : 0;
+  }
+  return Number.isSafeInteger(autoSubmit.dailyCap) && autoSubmit.dailyCap > 0 ? autoSubmit.dailyCap : 0;
+}
+
+export function effectiveCap(config, target = null) {
+  const autoSubmit = config && typeof config === 'object' ? config.autoSubmit : null;
+  let key = null;
+  if (target === 'linkedin') key = 'linkedinDailyCap';
+  else if (target === 'other') key = 'otherSitesDailyCap';
+  const raw = rawCapValue(autoSubmit, key);
   return { dailyCap: raw, effectiveCap: Math.min(raw, DAILY_CEILING), ceiling: DAILY_CEILING, ceilingApplied: raw > DAILY_CEILING };
+}
+
+export function effectiveCaps(config) {
+  return {
+    linkedin: effectiveCap(config, 'linkedin'),
+    otherSites: effectiveCap(config, 'other'),
+  };
 }
 
 export function submittedRecords(applications, pending) {
@@ -152,15 +191,94 @@ export function submittedRecords(applications, pending) {
   return out;
 }
 
-export function countLocalDay(records, now, timeZone) {
+export function countLocalDay(records, now, timeZone, { bucket = 'all' } = {}) {
   const today = localDateOf(now, timeZone);
-  return records.filter((entry) => (dateOrNull(entry.localDate) ?? localDateOf(entry.submittedAt, timeZone)) === today).length;
+  return records.filter((entry) => {
+    if ((dateOrNull(entry.localDate) ?? localDateOf(entry.submittedAt, timeZone)) !== today) return false;
+    if (bucket === 'linkedin') return entry.source === 'linkedin';
+    if (bucket === 'other') return entry.source !== 'linkedin';
+    return true;
+  }).length;
 }
 
-export function capToday(config, records, now, timeZone) {
-  const cap = effectiveCap(config);
-  const usedToday = countLocalDay(records, now, timeZone);
-  return { ...cap, usedToday, remainingToday: Math.max(0, cap.effectiveCap - usedToday) };
+export function capToday(config, records, now, timeZone, { bucket = null } = {}) {
+  if (bucket === 'linkedin' || bucket === 'other') {
+    const cap = effectiveCap(config, bucket);
+    const usedToday = countLocalDay(records, now, timeZone, { bucket });
+    return { ...cap, usedToday, remainingToday: Math.max(0, cap.effectiveCap - usedToday) };
+  }
+  const linkedin = capToday(config, records, now, timeZone, { bucket: 'linkedin' });
+  const otherSites = capToday(config, records, now, timeZone, { bucket: 'other' });
+  return {
+    dailyCap: Math.max(linkedin.dailyCap, otherSites.dailyCap),
+    effectiveCap: Math.max(linkedin.effectiveCap, otherSites.effectiveCap),
+    ceiling: DAILY_CEILING,
+    ceilingApplied: linkedin.ceilingApplied || otherSites.ceilingApplied,
+    usedToday: linkedin.usedToday + otherSites.usedToday,
+    remainingToday: linkedin.remainingToday + otherSites.remainingToday,
+    linkedin,
+    otherSites,
+  };
+}
+
+export function siteDisplayName(source) {
+  switch (source) {
+    case 'linkedin':
+      return 'LinkedIn';
+    case 'itviec':
+      return 'ITviec';
+    case 'greenhouse':
+      return 'Greenhouse';
+    case 'lever':
+      return 'Lever';
+    case 'ashby':
+      return 'Ashby';
+    default:
+      return typeof source === 'string' && source ? source : 'This site';
+  }
+}
+
+export function siteBlockLabel(kind) {
+  switch (kind) {
+    case 'captcha':
+      return 'captcha or human check';
+    case 'verification':
+      return 'verification check';
+    case 'restriction':
+      return 'site block or restriction';
+    case 'automation-warning':
+      return 'automation warning';
+    case 'limit':
+      return 'rate or application limit notice';
+    case 'speed':
+      return 'speed limit notice';
+    case 'unusual-activity':
+      return 'unusual-activity notice';
+    default:
+      return 'site block';
+  }
+}
+
+export function sitePauseToday(limits, source, now, timeZone) {
+  if (typeof source !== 'string' || !source || source === 'linkedin') return null;
+  const entry = limits?.sitePauses?.[source];
+  if (!entry || typeof entry !== 'object') return null;
+  const today = localDateOf(now, timeZone);
+  if (entry.localDate !== today || !SITE_BLOCK_SET.has(entry.kind)) return null;
+  return { localDate: entry.localDate, kind: entry.kind, at: entry.at };
+}
+
+export function activeSitePauses(limits, now, timeZone) {
+  const today = localDateOf(now, timeZone);
+  const out = {};
+  for (const [source, entry] of Object.entries(objectOf(limits?.sitePauses))) {
+    if (!SITE_KEY.test(source) || source === 'linkedin') continue;
+    if (!entry || typeof entry !== 'object') continue;
+    if (entry.localDate === today && SITE_BLOCK_SET.has(entry.kind) && isoOrNull(entry.at)) {
+      out[source] = { localDate: entry.localDate, kind: entry.kind, at: entry.at };
+    }
+  }
+  return out;
 }
 
 export function countLinkedinUtcDay(records, now) {
@@ -255,27 +373,32 @@ export function assertItviecAttendedContext(ctx, { jobId = null, runId = null, l
 
 export function allowance({ config, limits, records, source, now, timeZone, ignorePacing = false, ignorePageBudget = false, minLinkedInPages = 1, itviecContext = null }) {
   const reasons = [];
-  const rawCap = capToday(config, records, now, timeZone);
+  const bucket = capBucketOf(source);
+  const cap = capToday(config, records, now, timeZone, { bucket });
   const itviecAllowed = source === 'itviec' && isItviecAttendedContext(itviecContext);
-  const cap = itviecAllowed
-    ? (() => {
-        const ceiling = Math.min(rawCap.ceiling, ITVIEC_ATTENDED_DAILY_CEILING);
-        const eff = Math.min(rawCap.effectiveCap, ITVIEC_ATTENDED_DAILY_CEILING);
-        return {
-          dailyCap: rawCap.dailyCap,
-          effectiveCap: eff,
-          ceiling,
-          ceilingApplied: rawCap.dailyCap > ceiling,
-          usedToday: rawCap.usedToday,
-          remainingToday: Math.max(0, eff - rawCap.usedToday),
-        };
-      })()
-    : rawCap;
   const { usedToday, remainingToday } = cap;
   if (!APPLY_SOURCES.includes(source) && !itviecAllowed) reasons.push(`cv-apply cannot send applications on ${source} jobs.`);
-  if (cap.effectiveCap === 0) reasons.push('The daily cap is 0; it must be raised with cap set <n> --accept-risk first.');
-  else if (remainingToday === 0) reasons.push(`Today's cap of ${cap.effectiveCap} is used up (${usedToday} sent or pending today).`);
+  if (cap.effectiveCap === 0) {
+    reasons.push(
+      bucket === 'linkedin'
+        ? 'Your LinkedIn daily cap is 0; raise it with cap set linkedin <n> --accept-risk (or cap set <n> --accept-risk) first.'
+        : 'Your daily cap for other job sites is 0; raise it with cap set other <n> --accept-risk (or cap set <n> --accept-risk) first.',
+    );
+  } else if (remainingToday === 0) {
+    reasons.push(
+      bucket === 'linkedin'
+        ? `Today's LinkedIn daily cap of ${cap.effectiveCap} is used up (${usedToday} LinkedIn sent or pending today).`
+        : `Today's daily cap of ${cap.effectiveCap} for other job sites is used up (${usedToday} sent or pending outside LinkedIn today).`,
+    );
+  }
   if (limits.pausedLocalDate === localDateOf(now, timeZone)) reasons.push('Applying is stopped for the rest of today after two failed or unconfirmed submits in a row.');
+  let sitePause = null;
+  if (source !== 'linkedin') {
+    sitePause = sitePauseToday(limits, source, now, timeZone);
+    if (sitePause) {
+      reasons.push(`${siteDisplayName(source)} applying is stopped for the rest of today after a ${siteBlockLabel(sitePause.kind)}.`);
+    }
+  }
   let linkedin = null;
   if (source === 'linkedin') {
     const ceiling = linkedinCeiling(limits, now);
@@ -297,7 +420,7 @@ export function allowance({ config, limits, records, source, now, timeZone, igno
   }
   const pace = paceCheck(limits, source, now);
   if (!pace.ok && !ignorePacing) reasons.push(`The next application may be sent at ${pace.nextAllowedAt}.`);
-  return { ok: reasons.length === 0, reasons, cap, linkedin, nextAllowedAt: pace.nextAllowedAt };
+  return { ok: reasons.length === 0, reasons, cap, linkedin, sitePause, nextAllowedAt: pace.nextAllowedAt };
 }
 
 export function nextAllowanceAt({ config, limits, records, source, now, timeZone, applyLock = null, discoverLock = false, browserApply = null, horizonDays = 15 }) {
@@ -400,6 +523,16 @@ export function recordStop(limits, apply, { source, kind, now, timeZone }) {
       if (apply.sources && typeof apply.sources === 'object') delete apply.sources.linkedin;
       effects.push('linkedin-switched-off');
     }
+  } else if (typeof source === 'string' && source && SITE_BLOCK_SET.has(kind)) {
+    if (!limits.sitePauses || typeof limits.sitePauses !== 'object' || Array.isArray(limits.sitePauses)) {
+      limits.sitePauses = {};
+    }
+    limits.sitePauses[source] = {
+      localDate: localDateOf(now, timeZone),
+      kind,
+      at: now,
+    };
+    effects.push('site-paused-today');
   }
   return { source, kind, effects };
 }

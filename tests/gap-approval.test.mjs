@@ -759,6 +759,18 @@ test('4. Hard blocks can never be accepted or bypassed', (t) => {
         localDate: '2026-12-25',
       });
     });
+    const otherSitePrep = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(otherSitePrep.gates.find((g) => g.gate === 'limits').ok, true);
+    updateDocument(home, 'applications', (apps) => {
+      apps.applications.push({
+        jobId: 'linkedin:other',
+        source: 'linkedin',
+        company: 'AnotherCo',
+        mode: 'assisted',
+        submittedAt: NOW,
+        localDate: '2026-12-25',
+      });
+    });
     const capPrep = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
     assert.equal(capPrep.ready, false);
     assert.equal(capPrep.gates.find((g) => g.gate === 'limits').ok, false);

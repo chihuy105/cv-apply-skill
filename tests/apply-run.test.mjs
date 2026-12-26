@@ -12,7 +12,8 @@ import { BrowserError } from '../scripts/lib/discover.mjs';
 import { buildCvDecisionRecord } from '../scripts/lib/cv-match.mjs';
 import { writeJobDescription } from '../scripts/lib/descriptions.mjs';
 import { FORM_PROFILE_DIR, FORM_UPLOAD_DIR } from '../scripts/lib/form-browser.mjs';
-import { FormStop, NUMBER_FILL_REFUSAL, validateSnapshot } from '../scripts/lib/form-page.mjs';
+import { allowance, normalizeLimits } from '../scripts/lib/apply-limits.mjs';
+import { FormStop, NUMBER_FILL_REFUSAL, classifySiteBlock, formPage, pageStop, submitOutcome, validateSnapshot } from '../scripts/lib/form-page.mjs';
 import { parseAshbyForm, parseGreenhouseForm, parseLeverForm } from '../scripts/lib/forms.mjs';
 import { verifyInboxApproval, writeInboxDoc } from '../scripts/lib/inbox.mjs';
 import { LINKEDIN_NO_RESULT, LINKEDIN_NO_REVIEW, LINKEDIN_ONE_PAGE_NO_CV_NOTICE, LINKEDIN_ONE_PAGE_RESUME_SHAPE, LINKEDIN_ONE_PAGE_SHAPE, parseLinkedInRead } from '../scripts/lib/linkedin-apply.mjs';
@@ -1238,6 +1239,7 @@ test('captcha check keeps window and lock open, and reviewApply finishes without
   assert.equal(stopped.window, 'open');
   assert.equal(readApplyLock(home, NOW)?.jobId, jobId);
   assert.equal(harness.log.some((e) => e.op === 'close'), false);
+  assert.deepEqual(normalizeLimits(readOptionalDocument(home, 'pending').limits).sitePauses, {});
 
   harness.state.iframes = [];
   const formPath = join(home, 'forms', 'greenhouse_4012345.json');
@@ -8310,6 +8312,164 @@ test('LinkedIn multi-page radio, multi-choice checkbox, and single checkbox ques
   // Expect exactly 3 question toggles (q2 Yes check, q3 Jira uncheck, q3 Docker check) + 1 Follow uncheck on review = 4 total
   assert.equal(touchedIds.filter((e) => e.op === 'check').length, 2);
   assert.equal(touchedIds.filter((e) => e.op === 'uncheck').length, 2);
+});
+
+test('site block classification and Greenhouse/Lever/Ashby stops pause only that site while keeping assisted fill check open', (t) => {
+  // 1. classifySiteBlock, pageStop (ignores job description text when form.found === true), and submitOutcome
+  assert.equal(classifySiteBlock('429 Too Many Requests'), 'limit');
+  assert.equal(classifySiteBlock('Sorry, you have been blocked'), 'restriction');
+  assert.equal(classifySiteBlock('Automated tools detected'), 'automation-warning');
+  assert.equal(classifySiteBlock('You are moving too fast, slow down'), 'speed');
+  assert.equal(classifySiteBlock('Unusual activity detected'), 'unusual-activity');
+  assert.equal(classifySiteBlock('Security verification required'), 'verification');
+  assert.equal(classifySiteBlock('Just a moment... Verify you are human'), 'captcha');
+
+  const ghPage = formPage({ source: 'greenhouse', sourceId: '4012345', board: 'examplecorp', url: 'https://job-boards.greenhouse.io/examplecorp/jobs/4012345' });
+  const formWithDescBlock = validateSnapshot({
+    url: 'https://job-boards.greenhouse.io/examplecorp/jobs/4012345',
+    form: { found: true, id: 'application_form' },
+    submit: { present: true, visible: true, disabled: false, text: 'Submit' },
+    text: 'This security verification team prevents bot detected incidents and rate limiting.',
+    headings: ['Backend Engineer'],
+    alerts: [],
+    dialogs: [],
+  });
+  assert.equal(pageStop(formWithDescBlock, ghPage), null);
+
+  const blockBanner = validateSnapshot({
+    url: 'https://job-boards.greenhouse.io/examplecorp/jobs/4012345',
+    form: { found: false, id: '' },
+    headings: ['429 Too Many Requests'],
+    alerts: [],
+    dialogs: [],
+    text: 'Too many requests, please wait before trying again.',
+  });
+  const ghBlockStop = pageStop(blockBanner, ghPage);
+  assert.equal(ghBlockStop?.kind, 'limit');
+  assert.equal(ghBlockStop?.record, 'limit');
+
+  const postBlock = submitOutcome(
+    validateSnapshot({
+      url: 'https://job-boards.greenhouse.io/examplecorp/jobs/4012345',
+      formCount: 1,
+      formFound: true,
+      alerts: ['Sorry, you have been blocked by security policy.'],
+      headings: [],
+      dialogs: [],
+    }),
+    ghPage,
+  );
+  assert.equal(postBlock.kind, 'restriction');
+  assert.equal(postBlock.record, 'restriction');
+
+  // 2. Unattended Greenhouse captcha check closes window and pauses only Greenhouse
+  {
+    const { home, jobId, form } = setupGreenhouse(t);
+    updateDocument(home, 'config', (config) => {
+      enableUnattended(config, true, NOW);
+    });
+    const plan = prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ });
+    const harness = createFakeBrowserHarness(home, plan, form, {
+      onRead(state) {
+        state.iframes.push({ host: 'www.google.com', path: '/recaptcha/api2/bframe', width: 400, height: 580, visible: true });
+      },
+    });
+    const stopped = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+    assert.equal(stopped.outcome, 'stopped');
+    assert.equal(stopped.kind, 'check');
+    assert.equal(stopped.window, 'closed');
+    assert.equal(stopped.sitePaused, true);
+    const limits = normalizeLimits(readOptionalDocument(home, 'pending').limits);
+    assert.equal(limits.sitePauses.greenhouse?.kind, 'captcha');
+    const cfg = readDocument(home, 'config');
+    assert.equal(allowance({ config: cfg, limits, records: [], source: 'greenhouse', now: NOW, timeZone: TZ, ignorePacing: true }).ok, false);
+    assert.equal(allowance({ config: cfg, limits, records: [], source: 'lever', now: NOW, timeZone: TZ, ignorePacing: true }).ok, true);
+  }
+
+  // 3. Lever hard block notice in fillApply pauses only Lever
+  {
+    const { home, jobId, form } = setupLever(t);
+    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const harness = createFakeBrowserHarness(home, plan, form, {
+      onRead(state) {
+        state.form = { found: false, id: '' };
+        state.headings = ['Sorry, you have been blocked'];
+        state.text = 'Sorry, you have been blocked';
+      },
+    });
+    const stopped = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+    assert.equal(stopped.outcome, 'stopped');
+    assert.equal(stopped.kind, 'restriction');
+    assert.equal(stopped.window, 'closed');
+    assert.equal(stopped.sitePaused, true);
+    const limits = normalizeLimits(readOptionalDocument(home, 'pending').limits);
+    assert.equal(limits.sitePauses.lever?.kind, 'restriction');
+    assert.equal(limits.sitePauses.greenhouse, undefined);
+  }
+
+  // 4. Pre-submit sendApply captcha check closes window (keepWindowKinds: []) and pauses only Ashby
+  {
+    const { home, jobId } = setupAshbyFill(t);
+    let injectPreSubmitCheck = false;
+    const harness = createAshbyFillHarness(home, ashbyFillEntries(), {
+      onRead(state) {
+        if (injectPreSubmitCheck) {
+          state.iframes.push({ host: 'challenges.cloudflare.com', path: '/turnstile', width: 320, height: 200, visible: true });
+        }
+      },
+    });
+    const filled = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+    assert.equal(filled.outcome, 'review');
+    injectPreSubmitCheck = true;
+    const stopped = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, account: LIVE_ACCOUNT, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+    assert.equal(stopped.outcome, 'stopped');
+    assert.equal(stopped.kind, 'check');
+    assert.equal(stopped.window, 'closed');
+    assert.equal(stopped.sitePaused, true);
+    const limits = normalizeLimits(readOptionalDocument(home, 'pending').limits);
+    assert.equal(limits.sitePauses.ashby?.kind, 'captcha');
+  }
+
+  // 5. Post-submit hard block in sendApply and post-submit verification code in resultApply pause only that site
+  {
+    const { home, jobId, form } = setupGreenhouse(t);
+    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const harness = createFakeBrowserHarness(home, plan, form, {
+      onSubmit(state) {
+        state.alerts = ['429 Too Many Requests - application limit reached'];
+      },
+    });
+    const filled = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+    const res = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, account: LIVE_ACCOUNT, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+    assert.equal(res.outcome, 'unconfirmed');
+    assert.equal(res.kind, 'limit');
+    assert.equal(res.sitePaused, true);
+    assert.equal(normalizeLimits(readOptionalDocument(home, 'pending').limits).sitePauses.greenhouse?.kind, 'limit');
+  }
+
+  {
+    const { home, jobId, form } = setupLever(t);
+    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const harness = createFakeBrowserHarness(home, plan, form, {
+      leverFinishAt: 2,
+      onUpload(state) {
+        state.resume.working = true;
+      },
+    });
+    const filled = fillApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+    assert.equal(filled.outcome, 'review');
+    const sent = sendApply(home, jobId, { browserFactory: harness.factory, token: filled.sendToken, account: LIVE_ACCOUNT, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+    assert.equal(sent.outcome, 'unconfirmed');
+
+    harness.state.headings = ['Enter the security code sent to your email'];
+    const resultRes = resultApply(home, jobId, { browserFactory: harness.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS });
+    assert.equal(resultRes.outcome, 'waiting-for-user');
+    assert.equal(resultRes.kind, 'code');
+    assert.equal(resultRes.sitePaused, true);
+    const limits = normalizeLimits(readOptionalDocument(home, 'pending').limits);
+    assert.equal(limits.sitePauses.lever?.kind, 'verification');
+    assert.equal(limits.sitePauses.greenhouse, undefined);
+  }
 });
 
 test('LinkedIn slow resume upload waits up to 3 minutes while disabled Uploading, handles endless and unchosen stops, and keeps send approval fresh', (t) => {

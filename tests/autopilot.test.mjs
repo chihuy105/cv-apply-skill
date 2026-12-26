@@ -7,15 +7,15 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { selectJobs } from '../scripts/lib/applications.mjs';
-import { UNATTENDED_MATCH_PERCENT, addHold, prepareApply, readyApply } from '../scripts/lib/apply.mjs';
+import { UNATTENDED_MATCH_PERCENT, addHold, prepareApply, readyApply, recordApplyStop } from '../scripts/lib/apply.mjs';
 import { autopilotReadiness, checkReachable, formatAutopilotPreview, preflightAutopilot, previewAutopilot, reportAutopilot, shortlistAutopilot } from '../scripts/lib/autopilot.mjs';
 import { buildCvDecisionRecord, decideCvForJob } from '../scripts/lib/cv-match.mjs';
 import { writeJobDescription } from '../scripts/lib/descriptions.mjs';
 import { installPriorities } from '../scripts/lib/priorities.mjs';
 import { answerQuestion, saveForm } from '../scripts/lib/questions.mjs';
 import { rejectJob } from '../scripts/lib/rejection-learning.mjs';
-import { AUTOPILOT_NOTICE, buildStatus, enableApply, enableAutopilot, setApplicant, upsertProfile, useOwnPdf } from '../scripts/lib/settings.mjs';
-import { DISCOVER_LOCK_DIR, UserError, acquireApplyLock, defaultDocument, initHome, readDocument, releaseApplyLock, updateDocument } from '../scripts/lib/store.mjs';
+import { AUTOPILOT_NOTICE, buildStatus, enableApply, enableAutopilot, setApplicant, setDailyCap, upsertProfile, useOwnPdf } from '../scripts/lib/settings.mjs';
+import { DISCOVER_LOCK_DIR, UserError, acquireApplyLock, defaultDocument, initHome, readDocument, readOptionalDocument, releaseApplyLock, updateDocument } from '../scripts/lib/store.mjs';
 
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
 const NOW = '2026-12-10T10:00:00.000Z';
@@ -2008,4 +2008,88 @@ test('F38 and F39: autopilot shortlist, preview, and report hold missing-must-ha
   assert.deepEqual(report.needsYou.review.map((item) => item.jobId), ['greenhouse:9201', 'greenhouse:9202']);
   assert.match(report.needsYou.review[0].reviewReasons.join(' '), /python/i);
   assert.equal(report.needsYou.review[1].overlapPercent, null);
+});
+
+test('split caps and per-site block pauses isolate LinkedIn and non-LinkedIn across preflight, readiness, preview, and report', (t) => {
+  // 1. LinkedIn 0 + otherSites 4 with Greenhouse on -> no cap blocker, readiness.cap.effectiveCap = 4, and cap-used when 4 non-LinkedIn sent
+  const home = fullReadyHome(t, { sources: ['greenhouse', 'lever'], cap: 0, autopilot: true });
+  updateDocument(home, 'config', (config) => {
+    setDailyCap(config, '4', true, NOW, { target: 'other' });
+  });
+  const status = buildStatus({
+    home,
+    config: readDocument(home, 'config'),
+    profiles: readDocument(home, 'profiles'),
+    agentBrowserVersion: '0.38.1',
+    browserProfileExists: true,
+    fileExists: () => true,
+    applications: readOptionalDocument(home, 'applications'),
+    pending: readOptionalDocument(home, 'pending'),
+    now: NOW,
+    timeZone: TZ,
+  });
+  const pre = preflightAutopilot({ status, standard: STANDARD_OK, network: { linkedin: { reachable: true } } });
+  assert.equal(pre.setupComplete, true);
+  assert.equal(pre.blockers.some((b) => b.id === 'cap'), false);
+  assert.match(pre.info.find((i) => i.id === 'cap-remaining').reason, /LinkedIn 0 of 0, other sites 4 of 4/);
+
+  const rep = reportAutopilot(home, { now: NOW, timeZone: TZ });
+  assert.equal(rep.today.linkedinCap.effectiveCap, 0);
+  assert.equal(rep.today.otherSitesCap.effectiveCap, 4);
+
+  // Fill otherSites cap with 4 Greenhouse sends -> readiness.cap.effectiveCap = 4 and rawRemaining = 0 (schedule-run cap-used compatible)
+  updateDocument(home, 'applications', (doc) => {
+    for (let i = 0; i < 4; i += 1) {
+      doc.applications.push({
+        jobId: `greenhouse:980${i}`,
+        source: 'greenhouse',
+        mode: 'auto',
+        submittedAt: '2026-12-10T09:00:00.000Z',
+        localDate: '2026-12-10',
+      });
+    }
+  });
+  const exhaustedReadiness = autopilotReadiness(home, { now: NOW, timeZone: TZ, network: { linkedin: { reachable: true } } });
+  assert.equal(exhaustedReadiness.ready, false);
+  assert.equal(exhaustedReadiness.cap.effectiveCap, 4);
+  assert.equal(exhaustedReadiness.cap.rawRemaining, 0);
+  assert.equal(exhaustedReadiness.runtimeBlockers.some((b) => b.id === 'cap-used'), true);
+
+  // 2. Preview allocates LinkedIn and Greenhouse/Lever from independent limits
+  const previewHome = fullReadyHome(t, { sources: ['greenhouse', 'lever', 'linkedin'], cap: 2, autopilot: true });
+  updateDocument(previewHome, 'config', (config) => {
+    setDailyCap(config, '6', true, NOW, { target: 'other' });
+  });
+  addJobs(previewHome, [
+    job('linkedin:9901', { company: 'LiSplit1', easyApply: true, lastSeenAt: '2026-12-09T12:00:00.000Z' }),
+    job('linkedin:9902', { company: 'LiSplit2', easyApply: true, lastSeenAt: '2026-12-09T11:00:00.000Z' }),
+    job('greenhouse:9903', { company: 'GhSplit1', lastSeenAt: '2026-12-09T10:00:00.000Z' }),
+    job('greenhouse:9904', { company: 'GhSplit2', lastSeenAt: '2026-12-09T09:00:00.000Z' }),
+    job('lever:00000000-0000-4000-8000-000000009905', { company: 'LvSplit1', lastSeenAt: '2026-12-09T08:00:00.000Z' }),
+    job('lever:00000000-0000-4000-8000-000000009906', { company: 'LvSplit2', lastSeenAt: '2026-12-09T07:00:00.000Z' }),
+  ]);
+  const splitPreview = previewAutopilot(previewHome, { now: NOW, timeZone: TZ });
+  assert.equal(splitPreview.wouldAttempt.filter((x) => x.source === 'linkedin').length, 2);
+  assert.equal(splitPreview.wouldAttempt.filter((x) => x.source !== 'linkedin').length, 4);
+  assert.match(splitPreview.plainText, /LinkedIn 0 of 2 used today \(2 remaining\); other job sites 0 of 6 used today \(6 remaining\)/);
+
+  // 3. Greenhouse block pauses only Greenhouse while Lever and LinkedIn remain available
+  recordApplyStop(previewHome, { jobId: 'greenhouse:9903', kind: 'limit', source: 'greenhouse', now: NOW, timeZone: TZ });
+  const pausedPreview = previewAutopilot(previewHome, { now: NOW, timeZone: TZ });
+  assert.equal(pausedPreview.wouldAttempt.some((x) => x.source === 'greenhouse'), false);
+  assert.equal(pausedPreview.wouldAttempt.some((x) => x.source === 'lever'), true);
+  assert.equal(pausedPreview.wouldAttempt.some((x) => x.source === 'linkedin'), true);
+  assert.match(pausedPreview.plainText, /Greenhouse applying is stopped for the rest of today/);
+  assert.ok(pausedPreview.deferredByLimit.some((x) => x.source === 'greenhouse' && /Greenhouse applying is stopped/.test(x.deferReason)));
+
+  const pausedReadiness = autopilotReadiness(previewHome, { now: NOW, timeZone: TZ, network: { linkedin: { reachable: true } } });
+  assert.equal(pausedReadiness.ready, true);
+  assert.equal(pausedReadiness.routes.greenhouse.available, false);
+  assert.equal(pausedReadiness.routes.greenhouse.paused, true);
+  assert.equal(pausedReadiness.routes.greenhouse.pauseScope, 'site-local-day');
+  assert.equal(pausedReadiness.routes.lever.available, true);
+  assert.equal(pausedReadiness.routes.linkedin.available, true);
+
+  const pausedReport = reportAutopilot(previewHome, { now: NOW, timeZone: TZ });
+  assert.equal(pausedReport.today.sitePauses.greenhouse.kind, 'limit');
 });

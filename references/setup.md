@@ -305,9 +305,12 @@ When `guard` exits 3, stop and tell the user its `state` and `reason`:
 
 On a later run, re-check this step with check 3 alone (open the feed with `--profile "<dir>"` first); any non-ok result stops that run.
 
-## Step 6: Daily auto-submit cap
+## Step 6: Daily auto-submit limits
 
-Show this warning word for word, then ask for a number:
+Explain in plain words that LinkedIn and other job sites (ITviec, Greenhouse, Lever, Ashby) have **separate daily limits**, so applying on other job sites never uses up LinkedIn's daily limit, and LinkedIn sends never use up the daily limit for other job sites. Both start at 0 by default (at most 10 a day each).
+
+- To check both limits and today's usage at any time: run `<cv-apply> cap show`.
+- Before setting LinkedIn's daily limit (or both limits together) above 0, show this warning word for word, then ask for a number:
 
 > LinkedIn's User Agreement (effective 3 November 2025), section 8.2 "Don'ts", forbids using bots, scripts or other automated methods to access LinkedIn.
 > cv-apply drives a real browser on your account, so LinkedIn may restrict or permanently ban that account.
@@ -315,14 +318,16 @@ Show this warning word for word, then ask for a number:
 > The default is 0, which means cv-apply never submits on its own. Keep it at 0 if you cannot afford to lose this LinkedIn account.
 > Full text: https://www.linkedin.com/legal/user-agreement
 
-- 0, or no answer: run `<cv-apply> cap set 0`.
-- Above 0: ask "Do you accept the risk of a LinkedIn restriction or ban for this account?" Only after a clear yes, run `<cv-apply> cap set <n> --accept-risk`.
+- 0, or no answer: run `<cv-apply> cap set 0` (turns both off) or `<cv-apply> cap set linkedin 0` / `<cv-apply> cap set other 0` for one bucket.
+- Both limits set to the same number above 0: ask "Do you accept the risk of a LinkedIn restriction or ban for this account?" Only after a clear yes, run `<cv-apply> cap set <n> --accept-risk`.
+- LinkedIn limit only (0 to 10): after a clear yes to the LinkedIn warning above, run `<cv-apply> cap set linkedin <n> --accept-risk`.
+- Other job sites limit only (0 to 10, for ITviec, Greenhouse, Lever and Ashby): if setting it above 0 without LinkedIn, first show the automated-applying warning from Step 11 (`cv-apply will fill and send company job forms in a browser window you can watch. Some sites use automatic checks against automated forms; cv-apply stops at any check and never gets past one.`) and ask for a clear yes, then run `<cv-apply> cap set other <n> --accept-risk`.
 
 Then tell the user in plain words:
 
-- The cap counts every application cv-apply sends, on every job site, per calendar day in this computer's time zone.
-- It is at most 10, and `cap set` refuses more; an older setting above 10 is kept but used as 10, and `status` then shows `apply.cap.ceilingApplied: true`.
-- With 0, `apply prepare` marks no apply plan ready.
+- LinkedIn sends count only against LinkedIn's daily limit, and non-LinkedIn sends (ITviec, Greenhouse, Lever, Ashby) count only against the daily limit for other job sites, per calendar day in this computer's time zone.
+- Each limit is 0 to 10, and `cap set` refuses more than 10; existing setups keep their stored number on both LinkedIn and other sites until you change one, neither limit is ever raised silently, an older setting above 10 is kept but used as 10, and `status` shows both limits under `apply.cap.linkedin` and `apply.cap.otherSites` (with `ceilingApplied: true` when an older value is above 10).
+- With 0 for a bucket, `apply prepare` marks no apply plan ready for jobs in that bucket.
 
 ## Step 7: Company blocklist
 
@@ -417,7 +422,7 @@ Filling a form needs agent-browser (step 4) on both browser paths.
 ## Step 12: Finish
 
 Run `<cv-apply> status`.
-When `configured` is true, summarise in a few plain sentences: each profile and its CV, the daily cap, the blocklist, the company job boards, the PDF choices, the applicant details, the standard answers and which job sites applying is on for.
+When `configured` is true, summarise in a few plain sentences: each profile and its CV, both daily limits (LinkedIn and other job sites), the blocklist, the company job boards, the PDF choices, the applicant details, the standard answers and which job sites applying is on for.
 When something is still listed under `missing`, name it and offer to do that step (or note when LinkedIn was intentionally skipped).
 Then call `list_cvs` again. When it has CVs that no search profile uses (compare each CV's id with the `cvId` of every profile in `status`) or empty ones (`parseStatus` `empty` or `failed`), say how many in one sentence and offer once to remove them from the CVBuilderKit account.
 Only when the user says yes, follow "Remove or replace a CV" below; otherwise leave them.

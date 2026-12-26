@@ -541,7 +541,11 @@ test('discover detail plan and ingest follow today\'s daily cap plus 3 spare and
   assert.match(planZero.reason, /daily cap is 0/);
 
   updateDocument(capOne.home, 'applications', (doc) => {
-    doc.applications.push({ jobId: 'greenhouse:1', mode: 'assisted', submittedAt: FIXED().toISOString(), localDate: '2026-12-03' });
+    doc.applications.push({ jobId: 'greenhouse:1', source: 'greenhouse', mode: 'assisted', submittedAt: FIXED().toISOString(), localDate: '2026-12-03' });
+  });
+  assert.equal(planChromeDetails({ home: capOne.home, runId: capOne.runId, clock: FIXED, timeZone: 'UTC' }).limit, 4);
+  updateDocument(capOne.home, 'applications', (doc) => {
+    doc.applications.push({ jobId: 'linkedin:1', source: 'linkedin', mode: 'assisted', submittedAt: FIXED().toISOString(), localDate: '2026-12-03' });
   });
   assert.equal(planChromeDetails({ home: capOne.home, runId: capOne.runId, clock: FIXED, timeZone: 'UTC' }).limit, 0);
   const reads = planOne.targets.map((target) => jobRead(idOf(target)));
