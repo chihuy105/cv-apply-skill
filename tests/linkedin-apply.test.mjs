@@ -2219,9 +2219,45 @@ test('parseEasyApplyDialog builds sanitized outline with zero PII, tokens, or UR
   assert.ok(otherTypeInput);
   assert.equal(otherTypeInput.type, 'other');
 
-  const wideHtml = `<dialog open><div>${'<button type="button">B</button>'.repeat(230)}</div></dialog>`;
+  const wideHtml = `<dialog open><div>${'<label>L</label>'.repeat(230)}</div></dialog>`;
   const wideParsed = parseEasyApplyDialog(wideHtml, new Map());
   assert.equal(wideParsed.outline.truncated, true);
+
+  const wideWithUnknownHtml = `<dialog open><div>${'<label>L</label>'.repeat(230)}<button type="button">Extra</button></div></dialog>`;
+  const wideWithUnknown = parseEasyApplyDialog(wideWithUnknownHtml, new Map());
+  assert.equal(wideWithUnknown.outline.truncated, true);
+  const wideUnknownNodes = [];
+  const walkWide = (node) => {
+    if (!node) return;
+    if (Array.isArray(node)) {
+      for (const item of node) walkWide(item);
+      return;
+    }
+    wideUnknownNodes.push(node);
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) walkWide(child);
+    }
+  };
+  walkWide(wideWithUnknown.outline.tree);
+  assert.equal(wideUnknownNodes.some((n) => n.tag === 'button' && n.unknownControl === 'button'), true);
+  assert.equal(wideUnknownNodes.some((n) => n.tag === 'label'), true);
+
+  const allUnknownHtml = `<dialog open><div>${'<button type="button">B</button>'.repeat(230)}</div></dialog>`;
+  const allUnknown = parseEasyApplyDialog(allUnknownHtml, new Map());
+  const allUnknownNodes = [];
+  const walkAllUnknown = (node) => {
+    if (!node) return;
+    if (Array.isArray(node)) {
+      for (const item of node) walkAllUnknown(item);
+      return;
+    }
+    allUnknownNodes.push(node);
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) walkAllUnknown(child);
+    }
+  };
+  walkAllUnknown(allUnknown.outline.tree);
+  assert.equal(allUnknownNodes.filter((n) => n.unknownControl === 'button').length, 230);
 
   const deepHtml = `<dialog open>${'<section>'.repeat(30)}<p>Deep</p>${'</section>'.repeat(30)}</dialog>`;
   const deepParsed = parseEasyApplyDialog(deepHtml, new Map());
@@ -2527,4 +2563,300 @@ test('parseEasyApplyDialog recognises one-page-contact-resume, allows strict res
     ),
   );
   assert.equal(linkedinScreenSha(url, withSuccessAlert), shaSlotEmpty);
+});
+
+test('parseEasyApplyDialog accepts strict single-button Resume uploaded successfully notice, keeps screenSha stable, rejects unsafe variants, and collapses 25 resume rows while preserving unknown controls', () => {
+  const parseLarionResume = (html, stateOverrides = {}) => {
+    const { html: tagged, refs } = withRefs(html);
+    const state = stateFor(refs, {
+      _r_11_: { selected: ['alex@example.com'] },
+      _r_13_: { selected: ['Vietnam (+84)'] },
+      _r_1a_: { visible: false, checked: true },
+      _r_1e_: { visible: false, checked: false },
+      _r_1g_: { visible: false, checked: false },
+      ...stateOverrides,
+    });
+    return parseEasyApplyDialog(tagged, state);
+  };
+
+  const url = 'https://www.linkedin.com/jobs/view/4000000001/';
+  const baseDialog = parseLarionResume(larionOnePageResumeFixtureRaw);
+  const baseSha = linkedinScreenSha(url, baseDialog);
+
+  const toastSectionVariants = [
+    '<section><h2 data-testid="toasts-title">1 notification</h2><div role="alert"><p>Resume uploaded successfully</p><button type="button" aria-label="Dismiss notification"><svg role="img"></svg></button></div></section>',
+    '<section><h2 data-testid="toasts-title">1 notification</h2><div role="status"><span>Resume uploaded successfully</span><button type="button">×</button></div></section>',
+    '<section><h2 data-testid="toasts-title">1 notification</h2><div><p>Resume uploaded successfully</p><button type="button">Dismiss</button></div></section>',
+    '<section><h2 data-testid="toasts-title">1 notification</h2><div role="alert"><p>Resume uploaded successfully</p><div role="button" tabindex="0" aria-label="Close notification">×</div></div></section>',
+  ];
+  for (const variant of toastSectionVariants) {
+    const html = larionOnePageResumeFixtureRaw.replace('<section><h2 data-testid="toasts-title">0 notifications</h2></section>', variant);
+    const parsed = parseLarionResume(html);
+    assert.equal(parsed.onePageWithResume, true, variant);
+    assert.deepEqual(parsed.errors, [], variant);
+    assert.deepEqual(parsed.unknownControls, [], variant);
+    assert.deepEqual(parsed.unknownControlDetails, [], variant);
+    assert.equal(linkedinScreenSha(url, parsed), baseSha, variant);
+  }
+
+  const directChildNotice = parseLarionResume(
+    larionOnePageResumeFixtureRaw.replace(
+      '</dialog>',
+      '<div role="alert">Resume uploaded successfully<button type="button" aria-label="Close">×</button></div></dialog>',
+    ),
+  );
+  assert.equal(directChildNotice.onePageWithResume, true);
+  assert.deepEqual(directChildNotice.errors, []);
+  assert.deepEqual(directChildNotice.unknownControls, []);
+  assert.equal(linkedinScreenSha(url, directChildNotice), baseSha);
+
+  for (const inlineNotice of [
+    '<div role="alert">Resume uploaded successfully<button type="button" aria-label="Dismiss">×</button></div>',
+    '<div role="status">Resume uploaded successfully<button type="button">Dismiss</button></div>',
+    '<div><p>Resume uploaded successfully</p><button type="button" aria-label="Close notification"></button></div>',
+    '<div><p>Resume uploaded successfully</p></div>',
+  ]) {
+    const parsed = parseLarionResume(
+      larionOnePageResumeFixtureRaw.replace(
+        '<div componentkey="68a4dbd3-abd5-4470-b8ea-fc8b04648c03">',
+        `${inlineNotice}<div componentkey="68a4dbd3-abd5-4470-b8ea-fc8b04648c03">`,
+      ),
+    );
+    assert.equal(parsed.onePageWithResume, true, inlineNotice);
+    assert.deepEqual(parsed.errors, [], inlineNotice);
+    assert.deepEqual(parsed.unknownControls, [], inlineNotice);
+    assert.equal(linkedinScreenSha(url, parsed), baseSha, inlineNotice);
+  }
+
+  const inlineRealChange = parseLarionResume(
+    larionOnePageResumeFixtureRaw.replace(
+      '<div componentkey="68a4dbd3-abd5-4470-b8ea-fc8b04648c03">',
+      '<div>Extra unexpected notice</div><div componentkey="68a4dbd3-abd5-4470-b8ea-fc8b04648c03">',
+    ),
+  );
+  assert.notEqual(linkedinScreenSha(url, inlineRealChange), baseSha);
+  assert.notEqual(
+    linkedinScreenSha(url, parseLarionResume(larionOnePageResumeFixtureRaw, { _r_11_: { selected: ['alex.work@example.com'] } })),
+    baseSha,
+  );
+  assert.notEqual(
+    linkedinScreenSha(url, parseLarionResume(larionOnePageResumeFixtureRaw, { _r_5g_: { checked: false } })),
+    baseSha,
+  );
+  assert.notEqual(
+    linkedinScreenSha(url, parseLarionResume(larionOnePageResumeFixtureRaw, { _r_1a_: { visible: false, checked: false }, _r_1e_: { visible: false, checked: true } })),
+    baseSha,
+  );
+
+  const unsafeVariants = [
+    {
+      name: 'second button inside same notice',
+      html: larionOnePageResumeFixtureRaw.replace(
+        '<section><h2 data-testid="toasts-title">0 notifications</h2></section>',
+        '<section><h2 data-testid="toasts-title">1 notification</h2><div role="alert"><p>Resume uploaded successfully</p><button type="button">×</button><button type="button">Dismiss</button></div></section>',
+      ),
+    },
+    {
+      name: 'second Resume uploaded successfully notice with button',
+      html: larionOnePageResumeFixtureRaw.replace(
+        '<section><h2 data-testid="toasts-title">0 notifications</h2></section>',
+        '<section><h2 data-testid="toasts-title">2 notifications</h2><div role="alert">Resume uploaded successfully<button type="button">×</button></div><div role="alert">Resume uploaded successfully<button type="button">×</button></div></section>',
+      ),
+    },
+    {
+      name: 'second unknown button elsewhere alongside valid notice',
+      html: larionOnePageResumeFixtureRaw
+        .replace(
+          '<section><h2 data-testid="toasts-title">0 notifications</h2></section>',
+          '<section><h2 data-testid="toasts-title">1 notification</h2><div role="alert">Resume uploaded successfully<button type="button">×</button></div></section>',
+        )
+        .replace('<footer>', '<button type="button">Extra</button><footer>'),
+    },
+    {
+      name: 'button outside separate notice in dialog',
+      html: larionOnePageResumeFixtureRaw.replace(
+        '</dialog>',
+        '<div role="alert">Resume uploaded successfully</div><button type="button">×</button></dialog>',
+      ),
+    },
+    {
+      name: 'notice with extra terms text',
+      html: larionOnePageResumeFixtureRaw.replace(
+        '<section><h2 data-testid="toasts-title">0 notifications</h2></section>',
+        '<section><h2 data-testid="toasts-title">1 notification</h2><div role="alert">Resume uploaded successfully. By applying you agree<button type="button">×</button></div></section>',
+      ),
+    },
+    {
+      name: 'notice with Profile updated text',
+      html: larionOnePageResumeFixtureRaw.replace(
+        '<section><h2 data-testid="toasts-title">0 notifications</h2></section>',
+        '<section><h2 data-testid="toasts-title">1 notification</h2><div role="alert">Profile updated<button type="button">×</button></div></section>',
+      ),
+    },
+    {
+      name: 'notice containing link',
+      html: larionOnePageResumeFixtureRaw.replace(
+        '<section><h2 data-testid="toasts-title">0 notifications</h2></section>',
+        '<section><h2 data-testid="toasts-title">1 notification</h2><div>Resume uploaded successfully<a href="https://example.com">View</a><button type="button">×</button></div></section>',
+      ),
+    },
+    {
+      name: 'notice containing input',
+      html: larionOnePageResumeFixtureRaw.replace(
+        '<section><h2 data-testid="toasts-title">0 notifications</h2></section>',
+        '<section><h2 data-testid="toasts-title">1 notification</h2><div>Resume uploaded successfully<input type="text"><button type="button">×</button></div></section>',
+      ),
+    },
+    {
+      name: 'notice containing interactive role',
+      html: larionOnePageResumeFixtureRaw.replace(
+        '<section><h2 data-testid="toasts-title">0 notifications</h2></section>',
+        '<section><h2 data-testid="toasts-title">1 notification</h2><div>Resume uploaded successfully<span role="checkbox"></span><button type="button">×</button></div></section>',
+      ),
+    },
+    {
+      name: 'notice button type=submit',
+      html: larionOnePageResumeFixtureRaw.replace(
+        '<section><h2 data-testid="toasts-title">0 notifications</h2></section>',
+        '<section><h2 data-testid="toasts-title">1 notification</h2><div>Resume uploaded successfully<button type="submit">×</button></div></section>',
+      ),
+    },
+    {
+      name: 'notice button type=reset',
+      html: larionOnePageResumeFixtureRaw.replace(
+        '<section><h2 data-testid="toasts-title">0 notifications</h2></section>',
+        '<section><h2 data-testid="toasts-title">1 notification</h2><div>Resume uploaded successfully<button type="reset">×</button></div></section>',
+      ),
+    },
+    {
+      name: 'notice button formaction',
+      html: larionOnePageResumeFixtureRaw.replace(
+        '<section><h2 data-testid="toasts-title">0 notifications</h2></section>',
+        '<section><h2 data-testid="toasts-title">1 notification</h2><div>Resume uploaded successfully<button type="button" formaction="/apply">×</button></div></section>',
+      ),
+    },
+    {
+      name: 'notice button form attr',
+      html: larionOnePageResumeFixtureRaw.replace(
+        '<section><h2 data-testid="toasts-title">0 notifications</h2></section>',
+        '<section><h2 data-testid="toasts-title">1 notification</h2><div>Resume uploaded successfully<button type="button" form="f">×</button></div></section>',
+      ),
+    },
+    {
+      name: 'notice inside form',
+      html: larionOnePageResumeFixtureRaw.replace(
+        '<section><h2 data-testid="toasts-title">0 notifications</h2></section>',
+        '<section><h2 data-testid="toasts-title">1 notification</h2><form><div>Resume uploaded successfully<button type="button">×</button></div></form></section>',
+      ),
+    },
+    {
+      name: 'notice button text Submit',
+      html: larionOnePageResumeFixtureRaw.replace(
+        '<section><h2 data-testid="toasts-title">0 notifications</h2></section>',
+        '<section><h2 data-testid="toasts-title">1 notification</h2><div>Resume uploaded successfully<button type="button">Submit</button></div></section>',
+      ),
+    },
+    {
+      name: 'notice button aria-label Submit application',
+      html: larionOnePageResumeFixtureRaw.replace(
+        '<section><h2 data-testid="toasts-title">0 notifications</h2></section>',
+        '<section><h2 data-testid="toasts-title">1 notification</h2><div>Resume uploaded successfully<button type="button" aria-label="Submit application">×</button></div></section>',
+      ),
+    },
+    {
+      name: 'notice with id=error-message-upload',
+      html: larionOnePageResumeFixtureRaw.replace(
+        '<section><h2 data-testid="toasts-title">0 notifications</h2></section>',
+        '<section><h2 data-testid="toasts-title">1 notification</h2><div id="error-message-upload" role="alert">Resume uploaded successfully<button type="button">×</button></div></section>',
+      ),
+      expectError: true,
+    },
+    {
+      name: 'notice on Contact-only page without resume section',
+      html: larionOnePageFixtureRaw.replace(
+        '</dialog>',
+        '<section><h2 data-testid="toasts-title">1 notification</h2><div role="alert">Resume uploaded successfully<button type="button">×</button></div></section></dialog>',
+      ),
+      contactOnly: true,
+    },
+  ];
+
+  for (const variant of unsafeVariants) {
+    const parsed = parseLarionResume(variant.html);
+    assert.equal(parsed.onePageWithResume, false, variant.name);
+    if (variant.contactOnly) {
+      assert.equal(parsed.onePageContactOnly, false, variant.name);
+    }
+    assert.ok(parsed.onePageFailedChecks.includes('no-unknown-controls'), variant.name);
+    assert.ok(parsed.unknownControls.length >= 1, variant.name);
+    if (variant.expectError) {
+      assert.ok(parsed.errors.length >= 1, variant.name);
+    }
+  }
+
+  // 25 saved resume rows collapse in dialog outline and preserve trailing unknown control + ancestors + siblings
+  const makeSavedRow = (idx, extraInside = '') =>
+    `<div data-display-contents="true"><div><div><div role="button" tabindex="0"><p>PDF</p><p><span>Secret_Resume_${idx}.pdf</span></p><p>12/1/2026</p></div>${extraInside}<a tabindex="0" href="https://www.linkedin.com/ambry/?x-li-ambry-ep=SECRET_${idx}" target="_blank"><svg role="img"></svg></a></div><div><input id="_r_row_${idx}_" aria-label="Secret_Resume_${idx}.pdf" tabindex="0" type="radio" name="radio-group-_r_16_"${idx === 1 ? ' checked=""' : ''}><label for="_r_row_${idx}_"></label></div></div></div>`;
+  const rows25Html = Array.from({ length: 25 }, (_, i) => makeSavedRow(i + 1)).join('');
+  const fieldsetReplacement = `<fieldset aria-describedby="error-message-_r_16_" role="radiogroup"><div><div id="easyApplyUploadedResumeRef" componentkey="easyApplyUploadedResumeRef"></div>${rows25Html}</div></fieldset>`;
+  const html25WithTrailingUnknown = larionOnePageResumeFixtureRaw
+    .replace(/<fieldset[\s\S]*?<\/fieldset>/, fieldsetReplacement)
+    .replace(
+      '<section><h2 data-testid="toasts-title">0 notifications</h2></section>',
+      '<section><h2 data-testid="toasts-title">1 notification</h2><div role="alert"><button type="button">Unexpected</button></div></section>',
+    );
+  const parsed25 = parseLarionResume(html25WithTrailingUnknown, { _r_row_1_: { visible: false, checked: true } });
+  assert.equal(parsed25.outline.truncated, false);
+  const serialized25 = JSON.stringify(parsed25.outline);
+  assert.equal(serialized25.includes('Secret_Resume_'), false);
+  assert.equal(serialized25.includes('SECRET_'), false);
+  assert.equal(serialized25.includes('Unexpected'), false);
+
+  const flat25 = [];
+  const walk25 = (node) => {
+    if (!node) return;
+    if (Array.isArray(node)) {
+      for (const item of node) walk25(item);
+      return;
+    }
+    flat25.push(node);
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) walk25(child);
+    }
+  };
+  walk25(parsed25.outline.tree);
+
+  const collapsedPlaceholders25 = flat25.filter((n) => typeof n.collapsedResumeRows === 'number');
+  assert.deepEqual(collapsedPlaceholders25.map((n) => n.collapsedResumeRows), [24]);
+  assert.equal(flat25.some((n) => n.tag === 'button' && n.unknownControl === 'button'), true);
+  assert.equal(flat25.some((n) => n.tag === 'section' && Array.isArray(n.children) && n.children.some((c) => c.tag === 'h2') && n.children.some((c) => c.role === 'alert')), true);
+
+  // 25 saved resume rows where row #10 contains an unknown button
+  const rows25WithRow10UnknownHtml = Array.from({ length: 25 }, (_, i) =>
+    makeSavedRow(i + 1, i + 1 === 10 ? '<button type="button">Row10Btn</button>' : ''),
+  ).join('');
+  const html25Row10 = larionOnePageResumeFixtureRaw.replace(
+    /<fieldset[\s\S]*?<\/fieldset>/,
+    `<fieldset aria-describedby="error-message-_r_16_" role="radiogroup"><div><div id="easyApplyUploadedResumeRef" componentkey="easyApplyUploadedResumeRef"></div>${rows25WithRow10UnknownHtml}</div></fieldset>`,
+  );
+  const parsed25Row10 = parseLarionResume(html25Row10, { _r_row_1_: { visible: false, checked: true } });
+  const flatRow10 = [];
+  const walkRow10 = (node) => {
+    if (!node) return;
+    if (Array.isArray(node)) {
+      for (const item of node) walkRow10(item);
+      return;
+    }
+    flatRow10.push(node);
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) walkRow10(child);
+    }
+  };
+  walkRow10(parsed25Row10.outline.tree);
+  assert.deepEqual(
+    flatRow10.filter((n) => typeof n.collapsedResumeRows === 'number').map((n) => n.collapsedResumeRows),
+    [8, 15],
+  );
+  assert.equal(flatRow10.some((n) => n.tag === 'button' && n.unknownControl === 'button'), true);
+  assert.equal(flatRow10.filter((n) => n.tag === 'input' && n.type === 'radio').length, 2);
 });
