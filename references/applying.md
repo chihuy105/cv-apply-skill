@@ -341,7 +341,7 @@ It never signs in (stop and ask the user to sign in themselves on any login wall
 It follows the user's daily limit for other job sites (0 to 10 sends per local day outside LinkedIn, including `0`; LinkedIn sends do not count against it, and ITviec sends do not count against LinkedIn's limit), keeps the gap between sends on the same site, and stops ITviec sending for the rest of the day on any ITviec block (an unpassed, timed-out, or stopped human check, verification, restriction, automation warning, limit, or speed notice) without stopping other job sites.
 It fills only saved standard or confirmed safe answers, never generates AI drafts or automatic declines, and never reads, stores, fills, or syncs diversity (EEO), background-check, or legal-consent fields.
 Missing required safe answers stop before file upload so you can save them with `question list` and `question answer` first.
-It stages the chosen PDF (up to 10 MB) inside a private temporary directory and shares it via Chrome file upload, which prompts the user with Chrome's interactive upload approval card.
+It stages the chosen PDF (up to 3 MB) inside a private temporary directory and shares it via Chrome file upload, which prompts the user with Chrome's interactive upload approval card.
 After upload, it shows an authorized review without screenshots and submits once only after the user literally types `send` in that interactive session.
 Closing the tab, declining the upload, or ending the session ends the run at once with the reason.
 If confirmation is unclear or interrupted after clicking submit, the submit stays `pending` so the user can settle it with `apply pending confirm <jobId>` or `apply pending remove <jobId>` without ever resending.

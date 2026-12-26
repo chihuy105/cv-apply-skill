@@ -10,6 +10,7 @@ import {
   LINKEDIN_ONE_PAGE_SHAPE,
   LINKEDIN_READ_SCRIPT,
   TOGGLE_LABEL_SELECTOR,
+  UPLOADING_BUTTON_TEXT,
   UPLOAD_HOOK_SCRIPT,
   canToggleHiddenInputViaLabel,
   classifyNotice,
@@ -2863,6 +2864,200 @@ test('parseEasyApplyDialog accepts strict single-button Resume uploaded successf
   );
   assert.equal(flatRow10.some((n) => n.tag === 'button' && n.unknownControl === 'button'), true);
   assert.equal(flatRow10.filter((n) => n.tag === 'input' && n.type === 'radio').length, 2);
+});
+
+test('parseEasyApplyDialog recognises disabled Uploading button state, keeps resume section and outline clean, and rejects unsafe variants', () => {
+  assert.equal(UPLOADING_BUTTON_TEXT, 'Uploading');
+
+  const parseLarionResume = (html, stateOverrides = {}, mutateState = null, { emptyState = false } = {}) => {
+    const { html: tagged, refs } = withRefs(html);
+    if (emptyState) {
+      return parseEasyApplyDialog(tagged, new Map());
+    }
+    const state = stateFor(refs, {
+      _r_11_: { selected: ['alex@example.com'] },
+      _r_13_: { selected: ['Vietnam (+84)'] },
+      _r_1a_: { visible: false, checked: true },
+      _r_1e_: { visible: false, checked: false },
+      _r_1g_: { visible: false, checked: false },
+      ...stateOverrides,
+    });
+    if (mutateState) mutateState(refs, state);
+    return parseEasyApplyDialog(tagged, state);
+  };
+
+  const replaceUploadBtn = (html, btnHtml) =>
+    html.replace('<button type="button" componentkey="ef218b86-c3e4-4ad1-a8ec-43434a3cbe37"><span><span>Upload resume</span></span></button>', btnHtml);
+
+  const flattenTree = (tree) => {
+    const nodes = [];
+    const walk = (node) => {
+      if (!node) return;
+      if (Array.isArray(node)) {
+        for (const item of node) walk(item);
+        return;
+      }
+      nodes.push(node);
+      if (Array.isArray(node.children)) {
+        for (const child of node.children) walk(child);
+      }
+    };
+    walk(tree);
+    return nodes;
+  };
+
+  const uploadingVariants = [
+    {
+      name: 'stateByRef disabled Uploading with svg title spinner and file input',
+      html: replaceUploadBtn(
+        larionOnePageResumeFixtureRaw,
+        '<button type="button" componentkey="ef218b86-c3e4-4ad1-a8ec-43434a3cbe37"><svg><title>Loading</title></svg><span><span>Uploading</span></span></button><input type="file" data-cv-apply-upload="">',
+      ),
+      mutateState: (refs, state) => {
+        const ref = refs.find((r) => r.tag === 'button' && r.attrs.componentkey === 'ef218b86-c3e4-4ad1-a8ec-43434a3cbe37').ref;
+        state.get(ref).disabled = true;
+      },
+    },
+    {
+      name: 'stateByRef disabled Uploading with role=progressbar',
+      html: replaceUploadBtn(
+        larionOnePageResumeFixtureRaw,
+        '<button type="button" componentkey="ef218b86-c3e4-4ad1-a8ec-43434a3cbe37"><div role="progressbar"></div><span><span>Uploading</span></span></button>',
+      ),
+      mutateState: (refs, state) => {
+        const ref = refs.find((r) => r.tag === 'button' && r.attrs.componentkey === 'ef218b86-c3e4-4ad1-a8ec-43434a3cbe37').ref;
+        state.get(ref).disabled = true;
+      },
+    },
+    {
+      name: 'ASCII Uploading... variant',
+      html: replaceUploadBtn(
+        larionOnePageResumeFixtureRaw,
+        '<button type="button" disabled="" componentkey="ef218b86-c3e4-4ad1-a8ec-43434a3cbe37"><span><span>Uploading...</span></span></button>',
+      ),
+    },
+    {
+      name: 'Unicode Uploading… variant',
+      html: replaceUploadBtn(
+        larionOnePageResumeFixtureRaw,
+        '<button type="button" disabled="" componentkey="ef218b86-c3e4-4ad1-a8ec-43434a3cbe37"><span><span>Uploading\u2026</span></span></button>',
+      ),
+    },
+    {
+      name: 'HTML disabled attribute with empty stateByRef',
+      html: replaceUploadBtn(
+        larionOnePageResumeFixtureRaw,
+        '<button type="button" disabled="" componentkey="ef218b86-c3e4-4ad1-a8ec-43434a3cbe37"><span><span>Uploading</span></span></button>',
+      ),
+      emptyState: true,
+    },
+    {
+      name: 'HTML aria-disabled=true with empty stateByRef',
+      html: replaceUploadBtn(
+        larionOnePageResumeFixtureRaw,
+        '<button type="button" aria-disabled="true" componentkey="ef218b86-c3e4-4ad1-a8ec-43434a3cbe37"><span><span>Uploading</span></span></button>',
+      ),
+      emptyState: true,
+    },
+  ];
+
+  for (const variant of uploadingVariants) {
+    const dialog = parseLarionResume(variant.html, {}, variant.mutateState ?? null, { emptyState: variant.emptyState === true });
+    assert.equal(dialog.resumeUploading, true, variant.name);
+    assert.equal(dialog.uploadRef, null, variant.name);
+    assert.notEqual(dialog.resume, null, variant.name);
+    assert.equal(dialog.onePageWithResume, false, variant.name);
+    assert.equal(dialog.onePageShape, null, variant.name);
+    assert.deepEqual(dialog.onePageFailedChecks, ['upload-button-enabled'], variant.name);
+    assert.deepEqual(dialog.unknownControls, [], variant.name);
+    assert.deepEqual(dialog.unknownControlDetails, [], variant.name);
+    assert.equal(dialog.outline.summary.hasResumeSection, true, variant.name);
+    assert.equal(dialog.outline.summary.hasUploadButton, true, variant.name);
+    assert.equal(dialog.outline.summary.resumeUploading, true, variant.name);
+    assert.equal(dialog.outline.summary.unknownControlCount, 0, variant.name);
+    const flat = flattenTree(dialog.outline.tree);
+    assert.equal(flat.some((n) => Boolean(n.unknownControl)), false, variant.name);
+    assert.equal(flat.some((n) => n.tag === 'button' && n.uploadButton === true), true, variant.name);
+  }
+
+  // 25 saved rows while Uploading collapses cleanly with zero unknownControls
+  const makeSavedRow = (idx) =>
+    `<div data-display-contents="true"><div><div><div role="button" tabindex="0"><p>PDF</p><p><span>Secret_Uploading_${idx}.pdf</span></p><p>12/1/2026</p></div><a tabindex="0" href="https://www.linkedin.com/ambry/?x-li-ambry-ep=SECRET_${idx}" target="_blank"><svg role="img"></svg></a></div><div><input id="_r_up_${idx}_" aria-label="Secret_Uploading_${idx}.pdf" tabindex="0" type="radio" name="radio-group-_r_16_"${idx === 1 ? ' checked=""' : ''}><label for="_r_up_${idx}_"></label></div></div></div>`;
+  const rows25 = Array.from({ length: 25 }, (_, i) => makeSavedRow(i + 1)).join('');
+  const html25Uploading = replaceUploadBtn(
+    larionOnePageResumeFixtureRaw.replace(
+      /<fieldset[\s\S]*?<\/fieldset>/,
+      `<fieldset aria-describedby="error-message-_r_16_" role="radiogroup"><div><div id="easyApplyUploadedResumeRef" componentkey="easyApplyUploadedResumeRef"></div>${rows25}</div></fieldset>`,
+    ),
+    '<button type="button" disabled="" componentkey="ef218b86-c3e4-4ad1-a8ec-43434a3cbe37"><svg><title>Loading</title></svg><span><span>Uploading</span></span></button>',
+  );
+  const parsed25 = parseLarionResume(html25Uploading, { _r_up_1_: { visible: false, checked: true } });
+  assert.equal(parsed25.resumeUploading, true);
+  assert.equal(parsed25.outline.truncated, false);
+  assert.equal(parsed25.outline.summary.hasResumeSection, true);
+  assert.equal(parsed25.outline.summary.hasUploadButton, true);
+  assert.equal(parsed25.outline.summary.resumeUploading, true);
+  assert.equal(parsed25.outline.summary.unknownControlCount, 0);
+  const flat25 = flattenTree(parsed25.outline.tree);
+  assert.deepEqual(
+    flat25.filter((n) => typeof n.collapsedResumeRows === 'number').map((n) => n.collapsedResumeRows),
+    [24],
+  );
+  assert.equal(flat25.some((n) => Boolean(n.unknownControl)), false);
+
+  // Rejection cases where resumeUploading must be false
+  const rejectionCases = [
+    {
+      name: 'enabled Uploading button',
+      html: replaceUploadBtn(
+        larionOnePageResumeFixtureRaw,
+        '<button type="button" componentkey="ef218b86-c3e4-4ad1-a8ec-43434a3cbe37"><span><span>Uploading</span></span></button>',
+      ),
+    },
+    {
+      name: 'hidden disabled Uploading button',
+      html: replaceUploadBtn(
+        larionOnePageResumeFixtureRaw,
+        '<button type="button" disabled="" componentkey="ef218b86-c3e4-4ad1-a8ec-43434a3cbe37"><span><span>Uploading</span></span></button>',
+      ),
+      mutateState: (refs, state) => {
+        const ref = refs.find((r) => r.tag === 'button' && r.attrs.componentkey === 'ef218b86-c3e4-4ad1-a8ec-43434a3cbe37').ref;
+        state.get(ref).visible = false;
+      },
+    },
+    {
+      name: 'disabled Uploading button without resume fieldset (Contact-only page)',
+      html: larionOnePageFixtureRaw.replace(
+        '<footer>',
+        '<div><button type="button" disabled=""><span><span>Uploading</span></span></button></div><footer>',
+      ),
+    },
+    {
+      name: 'disabled Uploading button inside footer',
+      html: replaceUploadBtn(
+        larionOnePageResumeFixtureRaw,
+        '',
+      ).replace(
+        '<footer>',
+        '<footer><button type="button" disabled=""><span><span>Uploading</span></span></button>',
+      ),
+    },
+    {
+      name: 'simultaneous Upload resume and disabled Uploading buttons',
+      html: replaceUploadBtn(
+        larionOnePageResumeFixtureRaw,
+        '<button type="button" componentkey="ef218b86-c3e4-4ad1-a8ec-43434a3cbe37"><span><span>Upload resume</span></span></button><button type="button" disabled=""><span><span>Uploading</span></span></button>',
+      ),
+    },
+  ];
+
+  for (const c of rejectionCases) {
+    const dialog = parseLarionResume(c.html, {}, c.mutateState ?? null);
+    assert.equal(dialog.resumeUploading, false, c.name);
+    assert.equal(dialog.outline.summary.resumeUploading, false, c.name);
+    assert.equal(dialog.onePageWithResume, false, c.name);
+    assert.equal(dialog.onePageContactOnly, false, c.name);
+  }
 });
 
 test('canToggleHiddenInputViaLabel and linkedinGuardVerdict enforce strict hidden toggle rules and keep other actions strictly hidden-refused', () => {

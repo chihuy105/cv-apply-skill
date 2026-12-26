@@ -455,6 +455,11 @@ export function validateSnapshot(raw) {
         disabled: item.disabled === true,
         ariaHidden: item.ariaHidden === true,
         combobox: item.combobox === true,
+        hasCombobox: item.hasCombobox === true,
+        comboboxSynced: typeof item.comboboxSynced === 'boolean' ? item.comboboxSynced : null,
+        uiSelected: stringList(item.uiSelected, 50, 300),
+        cvChoiceRole: clip(item.cvChoiceRole, 40),
+        maxLength: Number.isInteger(item.maxLength) && item.maxLength > 0 ? item.maxLength : null,
         value: clip(item.value, 4000),
         checked: item.checked === true,
         files: stringList(item.files, 10, 300),
@@ -499,6 +504,7 @@ export function validateSnapshot(raw) {
     },
     headings: stringList(doc.headings, 10, 300),
     dialogs: stringList(doc.dialogs, 5, 1000),
+    policyNotices: stringList(doc.policyNotices, 10, 1000),
     codeInputs: Number.isSafeInteger(doc.codeInputs) && doc.codeInputs > 0 ? doc.codeInputs : 0,
     confirmation: {
       success: confirmation.success === true,
@@ -948,11 +954,24 @@ export function readField(field, controls, { snapshot, pdfName = null, options =
   }
   const select = list.find((control) => control.tag === 'select');
   if (select) {
-    const selected = Array.isArray(select.selected) ? select.selected : [];
     const multi = field.kind === 'multi-choice' || field.kind === 'checkbox';
+    if (select.hasCombobox === true && select.comboboxSynced === false) {
+      return { present, onScreen: multi ? [] : '' };
+    }
+    const selected = Array.isArray(select.selected) ? select.selected : [];
     return { present, onScreen: multi ? selected : selected[0] ?? '' };
   }
   if (list.some((control) => control.type === 'radio')) {
+    if (list.some((control) => control.cvChoiceRole === 'upload-new' || control.cvChoiceRole === 'use-current')) {
+      const uploadNew = list.find((control) => control.cvChoiceRole === 'upload-new');
+      const useCurrent = list.find((control) => control.cvChoiceRole === 'use-current');
+      const onScreen = uploadNew?.checked === true && useCurrent?.checked !== true
+        ? 'Upload a new CV'
+        : useCurrent?.checked === true && uploadNew?.checked !== true
+          ? 'Use your current CV'
+          : '';
+      return { present, onScreen };
+    }
     const checked = list.find((control) => control.type === 'radio' && control.checked === true);
     return { present, onScreen: checked ? checked.value : '' };
   }
@@ -1199,7 +1218,7 @@ export function revealedField(entry, menuOptions = []) {
   };
 }
 
-export function screenHash({ url, fields, resumeShown, unplannedKeys }) {
+export function screenHash({ url, fields, resumeShown, unplannedKeys, policyNotices }) {
   let page = '';
   try {
     const parsed = new URL(url);
@@ -1214,6 +1233,7 @@ export function screenHash({ url, fields, resumeShown, unplannedKeys }) {
     )),
     resumeShown: resumeShown === true,
     unplanned: [...(unplannedKeys ?? [])].sort(),
+    ...(Array.isArray(policyNotices) && policyNotices.length > 0 ? { policyNotices } : {}),
   };
   return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
 }

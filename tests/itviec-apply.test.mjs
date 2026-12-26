@@ -27,6 +27,7 @@ import {
   ITVIEC_APPLY_NOTICE,
   ITVIEC_APPLY_REQUIRED_TOOLS,
   ITVIEC_APPLY_TIMEOUT_MS,
+  ITVIEC_MAX_PDF_BYTES,
   applyItviecAttended,
   assertAttendedApplyPreflight,
   assertItviecSessionTools,
@@ -34,10 +35,14 @@ import {
   buildClaudeApplyInvocation,
   buildHookSettings,
   buildTerminalCommandScript,
+  checkItviecKnownMissingAnswers,
   containsPromptInjection,
   extractUniqueFileInputRef,
   formatTrustedReviewMessage,
   initializeItviecHookState,
+  itviecPhoneMatches,
+  mapEnglishLevelToItviec,
+  resolveSavedEnglishForItviec,
   runItviecApplyHook,
   runSupervisorProcess,
   stageItviecPdf,
@@ -71,6 +76,7 @@ import {
   resultApply,
   reviewApply,
   reviewWithToken,
+  screenShaOf,
   sendApply,
 } from '../scripts/lib/apply-run.mjs';
 import {
@@ -1878,7 +1884,7 @@ test('consent separation, source off clearing, preflight host/scheduler/print/ac
   }
 });
 
-test('generated DOM scripts run cleanly in VM with EEO omission, English confirm, 10MB gate, and PDF disk-tamper check', async () => {
+test('generated DOM scripts run cleanly in VM with EEO omission, English confirm, 3MB gate, and PDF disk-tamper check', async () => {
   const { dir, home, job } = createItviecHome();
   try {
     const ctx = buildPolicyFixture({ home, job, runId: 'run-vm-all' });
@@ -2028,10 +2034,19 @@ test('generated DOM scripts run cleanly in VM with EEO omission, English confirm
 
     const hugeDir = mkdtempSync(join(tmpdir(), 'cv-apply-huge-'));
     try {
-      const hugePdf = join(hugeDir, 'huge.pdf');
-      writeFileSync(hugePdf, Buffer.concat([Buffer.from('%PDF-1.4\n'), Buffer.alloc(11 * 1024 * 1024, 65), Buffer.from('\n%%EOF\n')]));
+      const okPdf = join(hugeDir, 'under3mb.pdf');
+      const okBytes = Buffer.concat([Buffer.from('%PDF-1.4\n'), Buffer.alloc(Math.floor(2.9 * 1024 * 1024), 65), Buffer.from('\n%%EOF\n')]);
+      writeFileSync(okPdf, okBytes);
+      assert.ok(okBytes.length <= ITVIEC_MAX_PDF_BYTES);
+      const okStageDir = join(hugeDir, 'stage-ok');
+      mkdirSync(okStageDir, { mode: 0o700 });
+      const stagedOk = stageItviecPdf(okStageDir, 'Jane_Doe_CV.pdf', okBytes);
+      assert.equal(stagedOk.stagedPdfBytes, okBytes.length);
+
+      const over3Pdf = join(hugeDir, 'over3mb.pdf');
+      writeFileSync(over3Pdf, Buffer.concat([Buffer.from('%PDF-1.4\n'), Buffer.alloc(Math.floor(3.1 * 1024 * 1024), 65), Buffer.from('\n%%EOF\n')]));
       updateDocument(home, 'profiles', (doc) => {
-        useOwnPdf(home, doc, 'backend', hugePdf);
+        useOwnPdf(home, doc, 'backend', over3Pdf);
       });
       await assert.rejects(
         () => applyItviecAttended(home, job.id, {
@@ -2043,7 +2058,7 @@ test('generated DOM scripts run cleanly in VM with EEO omission, English confirm
           platform: 'darwin',
           hostCheck: () => ({ ok: true }),
         }),
-        /10 MB/i,
+        /3 MB/i,
       );
     } finally {
       rmSync(hugeDir, { recursive: true, force: true });
@@ -3803,15 +3818,19 @@ test('formatTrustedReviewMessage handles 4000 exact, >4000 truncation with both 
   const msgSanitized = formatTrustedReviewMessage({
     ...baseReview,
     title: `Title\x1b[31m\u202e ${'T'.repeat(350)}`,
-    fields: [{ label: `Label\u200b${'L'.repeat(250)}`, onScreen: dirty, value: dirty, origin: 'manual' }],
+    fields: [
+      { label: `Label\u200b${'L'.repeat(350)}__FULL_Q_TAIL__`, onScreen: dirty, value: dirty, origin: 'manual' },
+      { label: `VeryLongLabel${'M'.repeat(2100)}`, onScreen: 'ok', value: 'ok', origin: 'manual' },
+    ],
   });
   assert.equal(/[\x00-\x09\x0b-\x1f\x7f-\x9f\u00ad\u200b\u202e\u2066\ufeff]/.test(msgSanitized), false);
   assert.ok(msgSanitized.includes('__CLEAN_TAIL__'));
+  assert.ok(msgSanitized.includes('__FULL_Q_TAIL__'));
   const titleLine = msgSanitized.split('\n').find((l) => l.startsWith('Job:'));
   assert.ok(titleLine.length < 360);
-  const labelLine = msgSanitized.split('\n').find((l) => l.startsWith('- Label'));
-  const colonIdx = labelLine.indexOf(':');
-  assert.ok(colonIdx <= 203);
+  const veryLongLine = msgSanitized.split('\n').find((l) => l.startsWith('- VeryLongLabel'));
+  const colonIdx = veryLongLine.indexOf(':');
+  assert.ok(colonIdx <= 2003);
   assert.match(msgSanitized, /on-screen/i);
   assert.match(msgSanitized, /untrusted/i);
   assert.ok(msgSanitized.includes('Nothing has been sent. Type send to submit this application, or stop.'));
@@ -6534,6 +6553,1102 @@ test('ITviec site blocks (hard walls, timed-out/stopped/terminated checkWait, po
     } finally {
       try { releaseApplyLock(home, job.id, NOW, { runId: ctx.lock.runId, lockId: ctx.lock.lockId }); } catch {}
       rmSync(ctx.dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('itviecPhoneMatches and English level mapping/bank lookup cover real ITviec presets and LinkedIn scope:never answers', () => {
+  assert.equal(itviecPhoneMatches('+84 900000001', '+84 900000001'), true);
+  assert.equal(itviecPhoneMatches('+84 900000001', '0900000001'), true);
+  assert.equal(itviecPhoneMatches('0900 000 001', '84900000001'), true);
+  assert.equal(itviecPhoneMatches('+84 900000001', '0900000002'), false);
+  assert.equal(itviecPhoneMatches('', '0900000001'), false);
+
+  assert.equal(mapEnglishLevelToItviec('Nearly native').matchedOption, 'Fluent');
+  assert.equal(mapEnglishLevelToItviec('Professional').matchedOption, 'Fluent');
+  assert.equal(mapEnglishLevelToItviec('Professional working proficiency').matchedOption, 'Fluent');
+  assert.equal(mapEnglishLevelToItviec('Native or bilingual').matchedOption, 'Fluent');
+  assert.equal(mapEnglishLevelToItviec('C2').matchedOption, 'Fluent');
+  assert.equal(mapEnglishLevelToItviec('Advanced').matchedOption, 'Advanced');
+  assert.equal(mapEnglishLevelToItviec('C1').matchedOption, 'Advanced');
+  assert.equal(mapEnglishLevelToItviec('Intermediate').matchedOption, 'Intermediate');
+  assert.equal(mapEnglishLevelToItviec('Limited working proficiency').matchedOption, 'Intermediate');
+  assert.equal(mapEnglishLevelToItviec('Conversational').matchedOption, 'Intermediate');
+  assert.equal(mapEnglishLevelToItviec('B1').matchedOption, 'Intermediate');
+  assert.equal(mapEnglishLevelToItviec('Basic').matchedOption, 'Basic');
+  assert.equal(mapEnglishLevelToItviec('Elementary proficiency').matchedOption, 'Basic');
+  assert.equal(mapEnglishLevelToItviec('A2').matchedOption, 'Basic');
+  assert.equal(mapEnglishLevelToItviec('IELTS 7.5').ok, false);
+
+  const { dir, home, job } = createItviecHome();
+  try {
+    assert.equal(resolveSavedEnglishForItviec(home, { jobId: job.id }).status, 'missing');
+
+    const liJob = addManualJob(home, {
+      url: 'https://www.linkedin.com/jobs/view/99001122/',
+      title: 'Backend Engineer',
+      company: 'LinkedIn Co',
+      location: 'Ho Chi Minh City',
+      workType: 'remote',
+      description: 'Node.js role',
+    }, { now: NOW }).job;
+    const engLabel = 'What is your level of proficiency in English?';
+    saveForm(home, liJob.id, {
+      jobId: liJob.id,
+      source: 'linkedin',
+      formUrl: liJob.url,
+      readFrom: liJob.url,
+      fetchedAt: NOW,
+      standard: [],
+      onScreenOnly: [],
+      fields: [{
+        fieldKey: 'li-eng',
+        label: engLabel,
+        description: '',
+        required: true,
+        kind: 'single-choice',
+        multiline: false,
+        options: ['Elementary', 'Limited working', 'Professional', 'Native or bilingual'],
+        block: null,
+        questionId: questionIdFor(engLabel),
+      }],
+    });
+    answerQuestion(home, { jobId: liJob.id, questionId: questionIdFor(engLabel), value: 'Professional', scope: 'never' }, { now: NOW });
+    const resolved1 = resolveSavedEnglishForItviec(home, { jobId: job.id });
+    assert.equal(resolved1.status, 'resolved');
+    assert.equal(resolved1.language, 'English');
+    assert.equal(resolved1.level, 'Fluent');
+
+    const liJob2 = addManualJob(home, {
+      url: 'https://www.linkedin.com/jobs/view/99001133/',
+      title: 'Frontend Engineer',
+      company: 'Other Co',
+      location: 'Ho Chi Minh City',
+      workType: 'remote',
+      description: 'React role',
+    }, { now: NOW }).job;
+    const engLabelVi = 'Trình độ tiếng Anh của bạn';
+    saveForm(home, liJob2.id, {
+      jobId: liJob2.id,
+      source: 'linkedin',
+      formUrl: liJob2.url,
+      readFrom: liJob2.url,
+      fetchedAt: NOW,
+      standard: [],
+      onScreenOnly: [],
+      fields: [{
+        fieldKey: 'li-eng-vi',
+        label: engLabelVi,
+        description: '',
+        required: true,
+        kind: 'single-choice',
+        multiline: false,
+        options: ['Basic', 'Intermediate', 'Advanced', 'Fluent'],
+        block: null,
+        questionId: questionIdFor(engLabelVi),
+      }],
+    });
+    answerQuestion(home, { jobId: liJob2.id, questionId: questionIdFor(engLabelVi), value: 'Intermediate', scope: 'never' }, { now: NOW });
+    const ambiguous = resolveSavedEnglishForItviec(home, { jobId: job.id });
+    assert.equal(ambiguous.status, 'ambiguous');
+    assert.ok(ambiguous.values.includes('Professional'));
+    assert.ok(ambiguous.values.includes('Intermediate'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('real ITviec form VM + hook: hidden /feedbacks ignored, selectCVRadio safe click, presets, combobox sync, employer question >300 chars, policy notice & screenSha256', async () => {
+  const slug = 'remote-fullstack-engineer-ai-python-reactjs-geointegrate-0928';
+  const canonicalUrl = `https://itviec.com/it-jobs/${slug}`;
+  const applyUrl = `https://itviec.com/job/${slug}/job_applications/new`;
+  const actionUrl = `https://itviec.com/job/${slug}/job_applications`;
+  const longQuestion = 'Briefly describe a software feature or complex bug you independently implemented or resolved using AI coding tools. Which tools did you use, how did you approach the task, and how did you verify that the resulting code was correct, secure, and maintainable in production? Please include specific engineering trade-offs.';
+  assert.ok(longQuestion.length > 300);
+  const policySentence = 'By clicking Send my CV, you agree to ITviec Terms of Use and Privacy Policy.';
+
+  const buildRealShapeVmDom = ({
+    secondVisibleFileForm = false,
+    presetName = 'Jane Doe',
+    presetPhone = '0900000001',
+    locationSelected = ['Ho Chi Minh'],
+    expertiseSelected = ['Backend Developer'],
+    noForeignChecked = false,
+    langSelected = [],
+    levelSelected = [],
+    comboboxDesyncOnLevel = false,
+    optionalConsentCheckbox = false,
+    advantagesMaxLength = 500,
+    keepUseCurrentOnVerify = false,
+    policyText = policySentence,
+    formShownAfterSubmit = false,
+    confirmationText = 'Your application has been submitted successfully!',
+  } = {}) => {
+    let linkClicked = false;
+    const makeEl = (tagName, attrs = {}) => {
+      const el = {
+        tagName: tagName.toUpperCase(),
+        type: attrs.type || '',
+        id: attrs.id || '',
+        name: attrs.name || '',
+        value: attrs.value ?? '',
+        checked: Boolean(attrs.checked),
+        required: Boolean(attrs.required),
+        disabled: Boolean(attrs.disabled),
+        multiple: Boolean(attrs.multiple),
+        innerText: attrs.innerText ?? '',
+        textContent: attrs.textContent ?? attrs.innerText ?? '',
+        isConnected: true,
+        nodeType: 1,
+        parentElement: null,
+        nextElementSibling: null,
+        dataset: {},
+        options: attrs.options || [],
+        files: attrs.files || [],
+        _hidden: Boolean(attrs.hidden),
+        _attrs: { ...(attrs.rawAttrs || {}) },
+        _children: [],
+        getAttribute(k) {
+          if (k === 'type') return this.type;
+          if (k === 'id') return this.id;
+          if (k === 'name') return this.name;
+          return Object.hasOwn(this._attrs, k) ? this._attrs[k] : null;
+        },
+        setAttribute(k, v) { this._attrs[k] = String(v); },
+        removeAttribute(k) { delete this._attrs[k]; },
+        hasAttribute(k) { return k === 'required' ? this.required : Object.hasOwn(this._attrs, k); },
+        getBoundingClientRect() { return this._hidden ? { width: 0, height: 0 } : { width: 200, height: 32 }; },
+        closest(sel) {
+          if (sel === 'label') return this._wrapLabel || null;
+          if (sel.includes('header')) return null;
+          if (sel.includes('.job-description')) return null;
+          if (sel.includes('label')) return null;
+          return null;
+        },
+        matches(sel) {
+          if (sel.includes('.ts-wrapper') && this._attrs.class?.includes('ts-wrapper')) return true;
+          return false;
+        },
+        querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+        querySelectorAll(sel) {
+          const out = [];
+          const walk = (n) => {
+            for (const c of n._children || []) {
+              let hit = false;
+              if (sel === 'input[type="file"]' && c.tagName === 'INPUT' && c.type === 'file') hit = true;
+              else if (sel.includes('submit') && c.tagName === 'BUTTON' && c.type === 'submit') hit = true;
+              else if (sel === 'input, select, textarea' && ['INPUT', 'SELECT', 'TEXTAREA'].includes(c.tagName)) hit = true;
+              else if (sel === 'select' && c.tagName === 'SELECT') hit = true;
+              else if (sel === 'input' && c.tagName === 'INPUT') hit = true;
+              else if (sel.includes('label[for') && c.tagName === 'LABEL' && c._attrs.for && sel.includes(c._attrs.for)) hit = true;
+              else if (sel.includes('[role="combobox"]') && (c._attrs.role === 'combobox' || c._attrs.class?.includes('ts-control'))) hit = true;
+              else if (sel.includes('.ts-control .item') && c._attrs.class?.includes('ts-item')) hit = true;
+              else if (sel.includes('[role="option"]') && c._attrs.role === 'option') hit = true;
+              else if (sel.includes('p, small, span, div, li') && ['P', 'SMALL', 'SPAN', 'DIV', 'LI'].includes(c.tagName)) hit = true;
+              else if (sel.includes('[role="alert"]') && c._attrs.role === 'alert') hit = true;
+              else if (sel.includes('h1, h2') && ['H1', 'H2', 'H3', 'H4'].includes(c.tagName)) hit = true;
+              else if (sel.includes('input[type="radio"]') && c.tagName === 'INPUT' && c.type === 'radio') hit = true;
+              if (hit) out.push(c);
+              walk(c);
+            }
+          };
+          walk(this);
+          return out;
+        },
+        cloneNode() { return { ...this, querySelectorAll: () => [] }; },
+        dispatchEvent() { return true; },
+        click() {
+          if (this.tagName === 'A') linkClicked = true;
+          if (this.type === 'radio' && !keepUseCurrentOnVerify) {
+            for (const sib of formRadios) sib.checked = sib === this;
+          } else if (this.type === 'checkbox') {
+            this.checked = !this.checked;
+          } else if (this._attrs.role === 'option') {
+            if (this._onPick) this._onPick();
+          }
+        },
+      };
+      return el;
+    };
+
+    const form = makeEl('form', { rawAttrs: { action: actionUrl, method: 'post' } });
+    form.id = 'app-form';
+
+    const useCurLabel = makeEl('label', { innerText: 'Use your current CV old_cv.pdf Upload date: 01/01/2026' });
+    const useCurRadio = makeEl('input', { type: 'radio', name: 'selectCVRadio', value: 'on', checked: true, hidden: true });
+    useCurRadio._wrapLabel = useCurLabel;
+    useCurRadio.form = form;
+    const cvLink = makeEl('a', { rawAttrs: { href: 'https://itviec.com/rails/active_storage/blobs/old_cv.pdf' }, innerText: 'old_cv.pdf' });
+    useCurLabel._children.push(useCurRadio, cvLink);
+
+    const upNewLabel = makeEl('label', { innerText: 'Upload a new CV Choose file No file chosen' });
+    const upNewRadio = makeEl('input', { type: 'radio', name: 'selectCVRadio', value: 'on', checked: false, hidden: true });
+    upNewRadio._wrapLabel = upNewLabel;
+    upNewRadio.form = form;
+    const cvFile = makeEl('input', { type: 'file', id: 'cv_local', name: 'job_application[cv_local]', required: true, hidden: true });
+    cvFile._wrapLabel = upNewLabel;
+    cvFile.form = form;
+    upNewLabel._children.push(upNewRadio, cvFile);
+    const formRadios = [useCurRadio, upNewRadio];
+
+    const fullName = makeEl('input', { type: 'text', id: 'fullname', name: 'job_application[fullname]', required: true, value: presetName });
+    fullName.form = form;
+    const fullNameLbl = makeEl('label', { innerText: 'Full name *', rawAttrs: { for: 'fullname' } });
+    const phone = makeEl('input', { type: 'text', id: 'phone_number', name: 'phone_number', required: true, value: presetPhone });
+    phone.form = form;
+    const phoneLbl = makeEl('label', { innerText: 'Phone number *', rawAttrs: { for: 'phone_number' } });
+
+    const makeComboSelect = ({ id, name, labelText, required, multiple, optionsList, initiallySelected, desync = false }) => {
+      const box = makeEl('div', { rawAttrs: { class: 'form-floating' } });
+      const lbl = makeEl('label', { innerText: labelText, rawAttrs: { for: id } });
+      const opts = optionsList.map((txt, idx) => ({
+        text: txt,
+        value: txt === 'Search language' || txt === 'Select level' || txt === '' ? '' : `v_${idx}_${txt}`,
+        disabled: false,
+        selected: initiallySelected.includes(txt),
+      }));
+      const sel = makeEl('select', { type: multiple ? 'select-multiple' : 'select-one', id, name, required, multiple, hidden: true, options: opts });
+      sel.form = form;
+      sel.parentElement = box;
+      const tsWrap = makeEl('div', { rawAttrs: { class: 'ts-wrapper' } });
+      const tsCtrl = makeEl('div', { rawAttrs: { class: 'ts-control' } });
+      const comboInput = makeEl('input', { type: 'text', rawAttrs: { role: 'combobox', 'aria-controls': `${id}-dropdown` } });
+      const listbox = makeEl('div', { rawAttrs: { id: `${id}-dropdown`, role: 'listbox' } });
+      const syncChips = () => {
+        tsCtrl._children = [comboInput];
+        const chosen = desync ? ['WrongDisplay'] : opts.filter((o) => o.selected).map((o) => o.text);
+        for (const ch of chosen) {
+          tsCtrl._children.unshift(makeEl('div', { innerText: ch, rawAttrs: { class: 'ts-item' } }));
+        }
+      };
+      syncChips();
+      for (const o of opts) {
+        if (!o.value) continue;
+        const optNode = makeEl('div', { innerText: o.text, rawAttrs: { role: 'option', 'data-value': o.value } });
+        optNode._onPick = () => {
+          if (!multiple) {
+            for (const allO of opts) allO.selected = false;
+          }
+          o.selected = true;
+          syncChips();
+        };
+        listbox._children.push(optNode);
+      }
+      tsWrap._children.push(tsCtrl, comboInput, listbox);
+      box._children.push(sel, tsWrap, lbl);
+      sel.nextElementSibling = tsWrap;
+      return { box, sel, lbl };
+    };
+
+    const locCombo = makeComboSelect({
+      id: 'pref_loc',
+      name: 'preferred_work_locations[]',
+      labelText: 'Preferred work location *',
+      required: true,
+      multiple: true,
+      optionsList: ['Hà Nội', 'Ho Chi Minh', 'Đà Nẵng'],
+      initiallySelected: locationSelected,
+    });
+    const expCombo = makeComboSelect({
+      id: 'job_exp',
+      name: 'job_expertise_id',
+      labelText: 'Job expertise *',
+      required: true,
+      multiple: false,
+      optionsList: ['', 'Backend Developer', 'Fullstack Developer'],
+      initiallySelected: expertiseSelected,
+    });
+
+    const noForeign = makeEl('input', { type: 'checkbox', id: 'no_foreign_language', name: 'no_foreign_language', value: 'true', checked: noForeignChecked });
+    noForeign.form = form;
+    const noForeignLbl = makeEl('label', { innerText: 'No foreign languages', rawAttrs: { for: 'no_foreign_language' } });
+
+    const langCombo = makeComboSelect({
+      id: 'lang_0',
+      name: 'languages[0][language]',
+      labelText: '',
+      required: true,
+      multiple: false,
+      optionsList: ['Search language', 'Vietnamese', 'English'],
+      initiallySelected: langSelected,
+    });
+    const levelCombo = makeComboSelect({
+      id: 'level_0',
+      name: 'languages[0][level]',
+      labelText: '',
+      required: false,
+      multiple: false,
+      optionsList: ['Select level', 'Basic', 'Intermediate', 'Advanced', 'Fluent'],
+      initiallySelected: levelSelected,
+      desync: comboboxDesyncOnLevel,
+    });
+
+    const advTextarea = makeEl('textarea', {
+      type: 'textarea',
+      id: 'advantages',
+      name: 'job_application[advantages]',
+      required: false,
+      value: '',
+      rawAttrs: { 'data-rule-maxlength': String(advantagesMaxLength) },
+    });
+    advTextarea.form = form;
+    const advLbl = makeEl('label', { innerText: longQuestion, rawAttrs: { for: 'advantages' } });
+
+    const policyP = makeEl('p', { innerText: policyText });
+    const submitBtn = makeEl('button', { type: 'submit', innerText: 'Send my CV' });
+    submitBtn.form = form;
+
+    form._children.push(
+      useCurLabel,
+      upNewLabel,
+      fullName,
+      fullNameLbl,
+      phone,
+      phoneLbl,
+      locCombo.box,
+      expCombo.box,
+      noForeign,
+      noForeignLbl,
+      langCombo.box,
+      levelCombo.box,
+      advTextarea,
+      advLbl,
+      policyP,
+      submitBtn,
+    );
+    if (optionalConsentCheckbox) {
+      const consentCb = makeEl('input', { type: 'checkbox', id: 'consent_opt', name: 'consent_opt', required: false, checked: false });
+      consentCb.form = form;
+      const consentLbl = makeEl('label', { innerText: 'I agree to the data processing privacy policy', rawAttrs: { for: 'consent_opt' } });
+      form._children.push(consentCb, consentLbl);
+    }
+
+    const feedbackForm = makeEl('form', { hidden: true, rawAttrs: { action: '/feedbacks', method: 'post' } });
+    feedbackForm._children.push(
+      makeEl('input', { type: 'file', name: 'fb_file_1', hidden: true }),
+      makeEl('input', { type: 'file', name: 'fb_file_2', hidden: true }),
+    );
+    const extraForms = [feedbackForm];
+    if (secondVisibleFileForm) {
+      const extraVis = makeEl('form', { rawAttrs: { action: '/other', method: 'post' } });
+      extraVis._children.push(makeEl('input', { type: 'file', name: 'extra_f' }));
+      extraForms.push(extraVis);
+    }
+
+    const confNode = makeEl('div', { innerText: confirmationText, rawAttrs: { class: 'apply-success' } });
+    const parsedLoc = new URL(applyUrl);
+    const byId = new Map([
+      ['lang_0-dropdown', langCombo.box.querySelector('[role="listbox"]')],
+      ['level_0-dropdown', levelCombo.box.querySelector('[role="listbox"]')],
+      ['pref_loc-dropdown', locCombo.box.querySelector('[role="listbox"]')],
+      ['job_exp-dropdown', expCombo.box.querySelector('[role="listbox"]')],
+    ]);
+
+    const formActive = formShownAfterSubmit === true ? [] : [form, ...extraForms];
+    const sandbox = {
+      Event: class { constructor(t) { this.type = t; } },
+      MouseEvent: class { constructor(t) { this.type = t; } },
+      CSS: { escape: (x) => String(x) },
+      HTMLInputElement: function () {},
+      HTMLTextAreaElement: function () {},
+      HTMLSelectElement: function () {},
+      getComputedStyle: (el) => ({ display: el._hidden ? 'none' : 'block', visibility: 'visible', opacity: '1' }),
+      URL,
+      location: { href: applyUrl, pathname: parsedLoc.pathname, origin: parsedLoc.origin, protocol: parsedLoc.protocol },
+      document: {
+        title: 'Apply | ITviec',
+        baseURI: applyUrl,
+        body: { innerText: 'Apply\nSend my CV', textContent: 'Apply\nSend my CV', children: [form, ...extraForms] },
+        getElementById: (id) => byId.get(id) || null,
+        querySelector: () => null,
+        querySelectorAll(sel) {
+          if (sel === 'form') return formShownAfterSubmit === false ? [form, ...extraForms] : extraForms;
+          if (sel === 'input[type="file"]') return [cvFile, ...extraForms.flatMap((f) => f.querySelectorAll('input[type="file"]'))];
+          if (sel.includes('apply-success')) return (formShownAfterSubmit && confirmationText) ? [confNode] : [];
+          return [];
+        },
+      },
+      setFormVisibleForConfirm(vis, btnDisabled = false, btnText = 'Send my CV') {
+        form._hidden = !vis;
+        submitBtn.disabled = btnDisabled;
+        submitBtn.innerText = btnText;
+        submitBtn.textContent = btnText;
+        this.document.querySelectorAll = (sel) => {
+          if (sel === 'form') return vis ? [form, ...extraForms] : extraForms;
+          if (sel === 'input[type="file"]') return [cvFile, ...extraForms.flatMap((f) => f.querySelectorAll('input[type="file"]'))];
+          if (sel.includes('apply-success')) return (!vis && confirmationText) ? [confNode] : [];
+          return [];
+        };
+      },
+    };
+    sandbox.window = sandbox;
+    sandbox.window.top = sandbox;
+    return {
+      sandbox,
+      form,
+      cvFile,
+      useCurRadio,
+      upNewRadio,
+      submitBtn,
+      wasLinkClicked: () => linkClicked,
+      getFormActive: () => formActive,
+    };
+  };
+
+  // 1. Happy path with hidden /feedbacks ignored, preset phone/location/expertise, LinkedIn scope:never English -> Fluent, full >300 employer question left empty, verbatim policy notice, data-disable-with wait -> genuine confirm
+  {
+    const { dir, home, job, pdfBytes } = createItviecHome({ jobUrl: canonicalUrl });
+    try {
+      const liJob = addManualJob(home, {
+        url: 'https://www.linkedin.com/jobs/view/88776655/',
+        title: 'Backend',
+        company: 'LinkedIn Co',
+        location: 'Ho Chi Minh City',
+        workType: 'remote',
+        description: 'Backend',
+      }, { now: NOW }).job;
+      const engPrompt = 'What is your level of proficiency in English?';
+      saveForm(home, liJob.id, {
+        jobId: liJob.id,
+        source: 'linkedin',
+        formUrl: liJob.url,
+        readFrom: liJob.url,
+        fetchedAt: NOW,
+        standard: [],
+        onScreenOnly: [],
+        fields: [{ fieldKey: 'li-e', label: engPrompt, description: '', required: true, kind: 'single-choice', multiline: false, options: ['Elementary', 'Professional'], block: null, questionId: questionIdFor(engPrompt) }],
+      });
+      answerQuestion(home, { jobId: liJob.id, questionId: questionIdFor(engPrompt), value: 'Professional', scope: 'never' }, { now: NOW });
+
+      const dom = buildRealShapeVmDom();
+      const reviewTexts = [];
+      const outcome = await applyItviecAttended(home, job.id, {
+        live: true,
+        acceptRisk: true,
+        account: ACCOUNT,
+        now: NOW,
+        timeZone: TIME_ZONE,
+        env: {},
+        platform: 'darwin',
+        execVersion: () => ({ status: 0, stdout: '2.1.358 (Claude Code)' }),
+        hostCheck: () => ({ ok: true }),
+        launchTerminal: async ({ policyPath, policy }) => {
+          let step = 0;
+          const rh = (ph, pay) => runItviecApplyHook({
+            phase: ph,
+            stdinText: JSON.stringify(pay),
+            env: { CV_APPLY_ITVIEC_APPLY_POLICY: policyPath },
+            nowMs: () => Date.parse(NOW) + ++step * 1000,
+          });
+          return runSupervisorProcess(policyPath, {
+            requireTty: false,
+            timeoutMs: 8000,
+            closeGraceMs: 40,
+            pollMs: 15,
+            execVersion: () => ({ status: 0, stdout: '2.1.358 (Claude Code)' }),
+            listTools: () => ITVIEC_APPLY_REQUIRED_TOOLS,
+            spawnChild: () => {
+              setTimeout(() => {
+                rh('pre', { session_id: 'sr', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true } });
+                rh('post', { session_id: 'sr', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true }, tool_response: {} });
+                rh('pre', { session_id: 'sr', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {} });
+                rh('post', { session_id: 'sr', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {}, tool_response: { tabId: 42 } });
+                rh('pre', { session_id: 'sr', tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: canonicalUrl } });
+                rh('post', { session_id: 'sr', tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: canonicalUrl }, tool_response: {} });
+                const ijPre = rh('pre', { session_id: 'sr', tool_use_id: '4', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.INSPECT_JOB } });
+                rh('post', { session_id: 'sr', tool_use_id: '4', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: ijPre.hookSpecificOutput.updatedInput, tool_response: scriptResponse({ url: canonicalUrl, mode: 'link', applyUrl }) });
+                rh('pre', { session_id: 'sr', tool_use_id: '5', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: applyUrl } });
+                rh('post', { session_id: 'sr', tool_use_id: '5', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: applyUrl }, tool_response: {} });
+
+                const ifPre = rh('pre', { session_id: 'sr', tool_use_id: '6', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.INSPECT_FORM } });
+                const { envelope: ifEnv } = runWrappedVmScript(ifPre.hookSpecificOutput.updatedInput.text, dom.sandbox);
+                rh('post', { session_id: 'sr', tool_use_id: '6', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: ifPre.hookSpecificOutput.updatedInput, tool_response: chromeToolResponse(ifEnv, 42) });
+
+                const ffPre = rh('pre', { session_id: 'sr', tool_use_id: '7', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.FILL_FORM } });
+                const { envelope: ffEnv, parsed: ffParsed } = runWrappedVmScript(ffPre.hookSpecificOutput.updatedInput.text, dom.sandbox);
+                assert.equal(ffParsed.ok, true, ffParsed.error);
+                assert.equal(dom.wasLinkClicked(), false);
+                assert.equal(dom.upNewRadio.checked, true);
+                assert.equal(dom.useCurRadio.checked, false);
+                rh('post', { session_id: 'sr', tool_use_id: '7', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: ffPre.hookSpecificOutput.updatedInput, tool_response: chromeToolResponse(ffEnv, 42) });
+
+                rh('pre', { session_id: 'sr', tool_use_id: '8', tool_name: 'mcp__claude-in-chrome__read_page', tool_input: { tabId: 42, filter: 'interactive' } });
+                rh('post', { session_id: 'sr', tool_use_id: '8', tool_name: 'mcp__claude-in-chrome__read_page', tool_input: { tabId: 42, filter: 'interactive' }, tool_response: { nodes: [{ tag: 'input', type: 'file', name: 'job_application[cv_local]', ariaLabel: `Upload CV ${policy.fileControlMarker}`, ref: 'ref_cv_real' }] } });
+                rh('pre', { session_id: 'sr', tool_use_id: '9', tool_name: 'mcp__claude-in-chrome__file_upload', tool_input: { origin: 'https://itviec.com', tabId: 42, ref: 'ref_cv_real', paths: [policy.stagedPdfPath] } });
+                dom.cvFile.files = [{ name: policy.stagedPdfName, size: policy.stagedPdfBytes }];
+                rh('post', { session_id: 'sr', tool_use_id: '9', tool_name: 'mcp__claude-in-chrome__file_upload', tool_input: { origin: 'https://itviec.com', tabId: 42, ref: 'ref_cv_real', paths: [policy.stagedPdfPath] }, tool_response: { ok: true } });
+
+                const vfPre = rh('pre', { session_id: 'sr', tool_use_id: '10', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.VERIFY_FORM } });
+                const { envelope: vfEnv } = runWrappedVmScript(vfPre.hookSpecificOutput.updatedInput.text, dom.sandbox);
+                const vfPost = rh('post', { session_id: 'sr', tool_use_id: '10', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: vfPre.hookSpecificOutput.updatedInput, tool_response: chromeToolResponse(vfEnv, 42) });
+                reviewTexts.push(vfPost.systemMessage);
+
+                rh('prompt', { session_id: 'sr', prompt: 'send' });
+                const rcPre = rh('pre', { session_id: 'sr', tool_use_id: '11', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.RECHECK_BEFORE_SUBMIT } });
+                const { envelope: rcEnv } = runWrappedVmScript(rcPre.hookSpecificOutput.updatedInput.text, dom.sandbox);
+                rh('post', { session_id: 'sr', tool_use_id: '11', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: rcPre.hookSpecificOutput.updatedInput, tool_response: chromeToolResponse(rcEnv, 42) });
+
+                const subPre = rh('pre', { session_id: 'sr', tool_use_id: '12', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.SUBMIT_FORM } });
+                const { envelope: subEnv, parsed: subParsed } = runWrappedVmScript(subPre.hookSpecificOutput.updatedInput.text, dom.sandbox);
+                assert.equal(subParsed.clicked, true, subParsed.error);
+                rh('post', { session_id: 'sr', tool_use_id: '12', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: subPre.hookSpecificOutput.updatedInput, tool_response: chromeToolResponse(subEnv, 42) });
+
+                // First READ_CONFIRMATION while button shows data-disable-with and form is still visible -> waiting
+                dom.sandbox.setFormVisibleForConfirm(true, true, 'Sending...');
+                const c1Pre = rh('pre', { session_id: 'sr', tool_use_id: '13', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.READ_CONFIRMATION } });
+                const { envelope: c1Env, parsed: c1Parsed } = runWrappedVmScript(c1Pre.hookSpecificOutput.updatedInput.text, dom.sandbox);
+                assert.equal(c1Parsed.form.found, true);
+                assert.equal(c1Parsed.submit.disabled, true);
+                assert.equal(c1Parsed.submit.text, 'Sending...');
+                assert.equal(c1Parsed.confirmation.success, false);
+                rh('post', { session_id: 'sr', tool_use_id: '13', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: c1Pre.hookSpecificOutput.updatedInput, tool_response: chromeToolResponse(c1Env, 42) });
+
+                // Second READ_CONFIRMATION after redirect/confirmation banner -> confirmed
+                dom.sandbox.setFormVisibleForConfirm(false);
+                const c2Pre = rh('pre', { session_id: 'sr', tool_use_id: '14', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.READ_CONFIRMATION } });
+                const { envelope: c2Env } = runWrappedVmScript(c2Pre.hookSpecificOutput.updatedInput.text, dom.sandbox);
+                rh('post', { session_id: 'sr', tool_use_id: '14', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: c2Pre.hookSpecificOutput.updatedInput, tool_response: chromeToolResponse(c2Env, 42) });
+
+                rh('pre', { session_id: 'sr', tool_use_id: '15', tool_name: 'mcp__claude-in-chrome__tabs_close_mcp', tool_input: { tabId: 42 } });
+                rh('post', { session_id: 'sr', tool_use_id: '15', tool_name: 'mcp__claude-in-chrome__tabs_close_mcp', tool_input: { tabId: 42 }, tool_response: { ok: true } });
+              }, 25);
+              return fakeSupervisedChild({ pid: 99989, onKill: () => {} });
+            },
+          });
+        },
+      });
+      assert.equal(outcome.exitCode, 0);
+      assert.equal(outcome.result.outcome, 'sent');
+      assert.equal(reviewTexts.length, 1);
+      const reviewMsg = reviewTexts[0];
+      assert.ok(reviewMsg.includes('from your ITviec profile'));
+      assert.ok(reviewMsg.includes('saved English answer'));
+      assert.ok(reviewMsg.includes(longQuestion));
+      assert.ok(reviewMsg.includes('left empty — optional'));
+      assert.ok(reviewMsg.includes(policySentence));
+      assert.ok(reviewMsg.indexOf(policySentence) < reviewMsg.indexOf('Type send'));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 2. screenShaOf includes policyNotices so changing policy notice invalidates hash
+  {
+    const snap1 = validateSnapshot({ url: applyUrl, form: { found: true }, policyNotices: [policySentence], controls: [] });
+    const snap2 = validateSnapshot({ url: applyUrl, form: { found: true }, policyNotices: ['Different terms'], controls: [] });
+    const res1 = { screenFields: [], rows: [], optional: [], resumeShown: true, policyNotices: [policySentence] };
+    const res2 = { screenFields: [], rows: [], optional: [], resumeShown: true, policyNotices: ['Different terms'] };
+    assert.notEqual(screenShaOf(snap1, res1), screenShaOf(snap2, res2));
+  }
+
+  // 3. Stop cases: second visible file form, preset phone mismatch, combobox desync, optional consent checkbox, no_foreign_language pre-checked, cv-upload-mode-selected, field-maxlength-exceeded
+  const runStopCase = async (name, { setupFn, domOpts, expectedCheck, afterFillMutate = null }) => {
+    const { dir, home, job } = createItviecHome({ jobUrl: canonicalUrl });
+    try {
+      if (setupFn) setupFn({ home, job });
+      const dom = buildRealShapeVmDom(domOpts);
+      const outcome = await applyItviecAttended(home, job.id, {
+        live: true,
+        acceptRisk: true,
+        account: ACCOUNT,
+        now: NOW,
+        timeZone: TIME_ZONE,
+        env: {},
+        platform: 'darwin',
+        execVersion: () => ({ status: 0, stdout: '2.1.358 (Claude Code)' }),
+        hostCheck: () => ({ ok: true }),
+        launchTerminal: async ({ policyPath, policy }) => {
+          let step = 0;
+          const rh = (ph, pay) => runItviecApplyHook({
+            phase: ph,
+            stdinText: JSON.stringify(pay),
+            env: { CV_APPLY_ITVIEC_APPLY_POLICY: policyPath },
+            nowMs: () => Date.parse(NOW) + ++step * 1000,
+          });
+          return runSupervisorProcess(policyPath, {
+            requireTty: false,
+            timeoutMs: 8000,
+            closeGraceMs: 40,
+            pollMs: 15,
+            execVersion: () => ({ status: 0, stdout: '2.1.358 (Claude Code)' }),
+            listTools: () => ITVIEC_APPLY_REQUIRED_TOOLS,
+            spawnChild: () => {
+              setTimeout(() => {
+                rh('pre', { session_id: 'sc', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true } });
+                rh('post', { session_id: 'sc', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true }, tool_response: {} });
+                rh('pre', { session_id: 'sc', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {} });
+                rh('post', { session_id: 'sc', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {}, tool_response: { tabId: 42 } });
+                rh('pre', { session_id: 'sc', tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: canonicalUrl } });
+                rh('post', { session_id: 'sc', tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: canonicalUrl }, tool_response: {} });
+                const ijPre = rh('pre', { session_id: 'sc', tool_use_id: '4', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.INSPECT_JOB } });
+                rh('post', { session_id: 'sc', tool_use_id: '4', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: ijPre.hookSpecificOutput.updatedInput, tool_response: scriptResponse({ url: canonicalUrl, mode: 'link', applyUrl }) });
+                rh('pre', { session_id: 'sc', tool_use_id: '5', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: applyUrl } });
+                rh('post', { session_id: 'sc', tool_use_id: '5', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: applyUrl }, tool_response: {} });
+
+                const ifPre = rh('pre', { session_id: 'sc', tool_use_id: '6', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.INSPECT_FORM } });
+                const { envelope: ifEnv, parsed: ifParsed } = runWrappedVmScript(ifPre.hookSpecificOutput.updatedInput.text, dom.sandbox);
+                rh('post', { session_id: 'sc', tool_use_id: '6', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: ifPre.hookSpecificOutput.updatedInput, tool_response: chromeToolResponse(ifEnv, 42) });
+
+                if (!ifParsed.error && afterFillMutate) {
+                  const ffPre = rh('pre', { session_id: 'sc', tool_use_id: '7', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.FILL_FORM } });
+                  const { envelope: ffEnv } = runWrappedVmScript(ffPre.hookSpecificOutput.updatedInput.text, dom.sandbox);
+                  rh('post', { session_id: 'sc', tool_use_id: '7', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: ffPre.hookSpecificOutput.updatedInput, tool_response: chromeToolResponse(ffEnv, 42) });
+                  rh('pre', { session_id: 'sc', tool_use_id: '8', tool_name: 'mcp__claude-in-chrome__read_page', tool_input: { tabId: 42, filter: 'interactive' } });
+                  rh('post', { session_id: 'sc', tool_use_id: '8', tool_name: 'mcp__claude-in-chrome__read_page', tool_input: { tabId: 42, filter: 'interactive' }, tool_response: { nodes: [{ tag: 'input', type: 'file', name: 'job_application[cv_local]', ariaLabel: `Upload CV ${policy.fileControlMarker}`, ref: 'ref_cv_real' }] } });
+                  rh('pre', { session_id: 'sc', tool_use_id: '9', tool_name: 'mcp__claude-in-chrome__file_upload', tool_input: { origin: 'https://itviec.com', tabId: 42, ref: 'ref_cv_real', paths: [policy.stagedPdfPath] } });
+                  dom.cvFile.files = [{ name: policy.stagedPdfName, size: policy.stagedPdfBytes }];
+                  rh('post', { session_id: 'sc', tool_use_id: '9', tool_name: 'mcp__claude-in-chrome__file_upload', tool_input: { origin: 'https://itviec.com', tabId: 42, ref: 'ref_cv_real', paths: [policy.stagedPdfPath] }, tool_response: { ok: true } });
+                  afterFillMutate(dom);
+                  const vfPre = rh('pre', { session_id: 'sc', tool_use_id: '10', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.VERIFY_FORM } });
+                  const { envelope: vfEnv } = runWrappedVmScript(vfPre.hookSpecificOutput.updatedInput.text, dom.sandbox);
+                  rh('post', { session_id: 'sc', tool_use_id: '10', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: vfPre.hookSpecificOutput.updatedInput, tool_response: chromeToolResponse(vfEnv, 42) });
+                }
+                rh('pre', { session_id: 'sc', tool_use_id: '11', tool_name: 'mcp__claude-in-chrome__tabs_close_mcp', tool_input: { tabId: 42 } });
+                rh('post', { session_id: 'sc', tool_use_id: '11', tool_name: 'mcp__claude-in-chrome__tabs_close_mcp', tool_input: { tabId: 42 }, tool_response: { ok: true } });
+              }, 25);
+              return fakeSupervisedChild({ pid: 99990, onKill: () => {} });
+            },
+          });
+        },
+      });
+      assert.equal(outcome.result.outcome, 'stopped', name);
+      assert.deepEqual(outcome.result.failedChecks, [expectedCheck], name);
+      assert.equal(existsSync(join(submissionDir(home, job.id), DIALOG_OUTLINE_FILE)), true, name);
+      return outcome;
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  await runStopCase('second visible file form', {
+    domOpts: { secondVisibleFileForm: true },
+    expectedCheck: 'single-application-form',
+  });
+  const phoneStop = await runStopCase('mismatched preset phone', {
+    domOpts: { presetPhone: '0999999999' },
+    expectedCheck: 'trusted-prefill',
+  });
+  assert.match(phoneStop.result.reason, /Phone number/);
+
+  const nameStop = await runStopCase('mismatched preset full name', {
+    domOpts: { presetName: 'Other Person' },
+    expectedCheck: 'trusted-prefill',
+  });
+  assert.match(nameStop.result.reason, /Full name/);
+
+  await runStopCase('combobox desync', {
+    domOpts: { comboboxDesyncOnLevel: true },
+    expectedCheck: 'combobox-select-mismatch',
+  });
+  await runStopCase('optional consent checkbox', {
+    domOpts: { optionalConsentCheckbox: true },
+    expectedCheck: 'consent-checkbox',
+  });
+  await runStopCase('no_foreign_language pre-checked', {
+    domOpts: { noForeignChecked: true },
+    expectedCheck: 'trusted-prefill',
+  });
+  await runStopCase('use-current CV radio still checked on verify', {
+    domOpts: { langSelected: ['English'], levelSelected: ['Fluent'] },
+    expectedCheck: 'cv-upload-mode-selected',
+    afterFillMutate: (dom) => {
+      dom.upNewRadio.checked = false;
+      dom.useCurRadio.checked = true;
+    },
+  });
+  await runStopCase('employer question exceeds data-rule-maxlength', {
+    setupFn: ({ home, job }) => {
+      saveForm(home, job.id, {
+        jobId: job.id,
+        source: 'itviec',
+        formUrl: canonicalUrl,
+        readFrom: applyUrl,
+        fetchedAt: NOW,
+        standard: [],
+        onScreenOnly: [],
+        fields: [{ fieldKey: 'job_application[advantages]', label: longQuestion, description: '', required: false, kind: 'text', multiline: true, options: [], maxLength: 20, block: null, questionId: questionIdFor(longQuestion) }],
+      });
+      answerQuestion(home, { jobId: job.id, questionId: questionIdFor(longQuestion), value: 'This manual answer is definitely longer than 20 characters.', scope: 'never' }, { now: NOW });
+    },
+    domOpts: { langSelected: ['English'], levelSelected: ['Fluent'], advantagesMaxLength: 20 },
+    expectedCheck: 'field-maxlength-exceeded',
+  });
+});
+
+test('checkItviecKnownMissingAnswers and applyItviecAttended pre-browser gate stop before Terminal on missing saved answers or phone, and emit advisory when no form is saved', async () => {
+  const { dir, home, job } = createItviecHome();
+  try {
+    // 1. No saved form & no English answer -> advisory notice emitted, Terminal still launches
+    const checkNoForm = checkItviecKnownMissingAnswers(home, job.id);
+    assert.equal(checkNoForm.hasSavedForm, false);
+    assert.equal(checkNoForm.blockingMissing.length, 0);
+    assert.equal(checkNoForm.advisoryMissing.length, 1);
+    assert.deepEqual(checkNoForm.advisoryMissing[0].options, ['Basic', 'Intermediate', 'Advanced', 'Fluent']);
+
+    let advisoryNoticed = null;
+    let launched = false;
+    const advOutcome = await applyItviecAttended(home, job.id, {
+      live: true,
+      acceptRisk: true,
+      account: ACCOUNT,
+      now: NOW,
+      env: {},
+      platform: 'darwin',
+      hostCheck: () => ({ ok: true }),
+      execVersion: () => ({ status: 0, stdout: '2.1.358 (Claude Code)' }),
+      onPreBrowserNotice: (msg) => { advisoryNoticed = msg; },
+      launchTerminal: async () => {
+        launched = true;
+        return { outcome: 'stopped', reason: 'test-stop' };
+      },
+    });
+    assert.equal(launched, true);
+    assert.ok(advisoryNoticed && advisoryNoticed.includes('Foreign language level (English)'));
+    assert.equal(advOutcome.result.knownMissingAnswers.length, 1);
+
+    // 2. Saved ITviec form with missing required question -> stops before launching Terminal
+    const locLabel = 'Preferred work location';
+    saveForm(home, job.id, {
+      jobId: job.id,
+      source: 'itviec',
+      formUrl: job.url,
+      readFrom: `${job.url}/job_applications/new`,
+      fetchedAt: NOW,
+      standard: [],
+      onScreenOnly: [],
+      fields: [{
+        fieldKey: 'preferred_work_locations[]',
+        label: locLabel,
+        description: '',
+        required: true,
+        kind: 'multi-choice',
+        multiline: false,
+        options: ['Hà Nội', 'Ho Chi Minh'],
+        block: null,
+        questionId: questionIdFor(locLabel),
+      }],
+    });
+    const checkSaved = checkItviecKnownMissingAnswers(home, job.id);
+    assert.equal(checkSaved.hasSavedForm, true);
+    assert.equal(checkSaved.blockingMissing.length, 1);
+    assert.equal(checkSaved.blockingMissing[0].label, locLabel);
+
+    let launchedWhenBlocked = false;
+    const blockedOutcome = await applyItviecAttended(home, job.id, {
+      live: true,
+      acceptRisk: true,
+      account: ACCOUNT,
+      now: NOW,
+      env: {},
+      platform: 'darwin',
+      hostCheck: () => ({ ok: true }),
+      launchTerminal: async () => {
+        launchedWhenBlocked = true;
+        return { outcome: 'sent' };
+      },
+    });
+    assert.equal(launchedWhenBlocked, false);
+    assert.equal(blockedOutcome.exitCode, 3);
+    assert.equal(blockedOutcome.result.step, 'pre-browser');
+    assert.deepEqual(blockedOutcome.result.failedChecks, ['pre-browser-missing-answers']);
+    assert.equal(readApplyLock(home, NOW), null);
+
+    // 3. Confirmed applicant missing phone -> stops before launching Terminal
+    updateDocument(home, 'config', (cfg) => {
+      cfg.applicant.phone = null;
+    });
+    const missingPhoneCheck = checkItviecKnownMissingAnswers(home, job.id);
+    assert.ok(missingPhoneCheck.blockingMissing.some((m) => m.label === 'Phone number'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('real ITviec form edge cases: empty presets/English ask with real options, preset language row kept, employer AI-draft ignored vs manual filled, and unclear confirmation preserves pending + outline', async () => {
+  const slug = 'remote-fullstack-engineer-ai-python-reactjs-geointegrate-0928';
+  const canonicalUrl = `https://itviec.com/it-jobs/${slug}`;
+  const applyUrl = `https://itviec.com/job/${slug}/job_applications/new`;
+  const actionUrl = `https://itviec.com/job/${slug}/job_applications`;
+  const employerQ = 'Briefly describe an engineering problem you solved recently with AI coding tools and how you verified correctness and performance in production across your full-stack services.';
+
+  const runInspectOnly = async ({ home, job, controls }) => {
+    const outcome = await applyItviecAttended(home, job.id, {
+      live: true,
+      acceptRisk: true,
+      account: ACCOUNT,
+      now: NOW,
+      timeZone: TIME_ZONE,
+      env: {},
+      platform: 'darwin',
+      execVersion: () => ({ status: 0, stdout: '2.1.358 (Claude Code)' }),
+      hostCheck: () => ({ ok: true }),
+      launchTerminal: async ({ policyPath }) => {
+        let step = 0;
+        const rh = (ph, pay) => runItviecApplyHook({
+          phase: ph,
+          stdinText: JSON.stringify(pay),
+          env: { CV_APPLY_ITVIEC_APPLY_POLICY: policyPath },
+          nowMs: () => Date.parse(NOW) + ++step * 1000,
+        });
+        return runSupervisorProcess(policyPath, {
+          requireTty: false,
+          timeoutMs: 8000,
+          closeGraceMs: 40,
+          pollMs: 15,
+          execVersion: () => ({ status: 0, stdout: '2.1.358 (Claude Code)' }),
+          listTools: () => ITVIEC_APPLY_REQUIRED_TOOLS,
+          spawnChild: () => {
+            setTimeout(() => {
+              rh('pre', { session_id: 'se', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true } });
+              rh('post', { session_id: 'se', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true }, tool_response: {} });
+              rh('pre', { session_id: 'se', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {} });
+              rh('post', { session_id: 'se', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {}, tool_response: { tabId: 42 } });
+              rh('pre', { session_id: 'se', tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: canonicalUrl } });
+              rh('post', { session_id: 'se', tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: canonicalUrl }, tool_response: {} });
+              const ijPre = rh('pre', { session_id: 'se', tool_use_id: '4', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.INSPECT_JOB } });
+              rh('post', { session_id: 'se', tool_use_id: '4', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: ijPre.hookSpecificOutput.updatedInput, tool_response: scriptResponse({ url: canonicalUrl, mode: 'link', applyUrl }) });
+              rh('pre', { session_id: 'se', tool_use_id: '5', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: applyUrl } });
+              rh('post', { session_id: 'se', tool_use_id: '5', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: applyUrl }, tool_response: {} });
+              const ifPre = rh('pre', { session_id: 'se', tool_use_id: '6', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.INSPECT_FORM } });
+              rh('post', {
+                session_id: 'se',
+                tool_use_id: '6',
+                tool_name: 'mcp__claude-in-chrome__javascript_tool',
+                tool_input: ifPre.hookSpecificOutput.updatedInput,
+                tool_response: scriptResponse({
+                  url: applyUrl,
+                  form: { found: true, action: actionUrl, method: 'post', target: '' },
+                  submitButtons: [{ text: 'Send my CV', disabled: false, formAction: '', formTarget: '', formMethod: '' }],
+                  controls,
+                }),
+              });
+              rh('pre', { session_id: 'se', tool_use_id: '7', tool_name: 'mcp__claude-in-chrome__tabs_close_mcp', tool_input: { tabId: 42 } });
+              rh('post', { session_id: 'se', tool_use_id: '7', tool_name: 'mcp__claude-in-chrome__tabs_close_mcp', tool_input: { tabId: 42 }, tool_response: { ok: true } });
+            }, 25);
+            return fakeSupervisedChild({ pid: 99991, onKill: () => {} });
+          },
+        });
+      },
+    });
+    return outcome;
+  };
+
+  // 1. Empty location, empty expertise, and unmapped English -> surfaces as missing-answers with real options
+  {
+    const { dir, home, job } = createItviecHome({ jobUrl: canonicalUrl });
+    try {
+      const liJob = addManualJob(home, { url: 'https://www.linkedin.com/jobs/view/77665544/', title: 'Dev', company: 'Co', location: 'Ho Chi Minh City', workType: 'remote', description: 'Dev' }, { now: NOW }).job;
+      const engQ = 'English proficiency';
+      saveForm(home, liJob.id, {
+        jobId: liJob.id,
+        source: 'linkedin',
+        formUrl: liJob.url,
+        readFrom: liJob.url,
+        fetchedAt: NOW,
+        standard: [],
+        onScreenOnly: [],
+        fields: [{ fieldKey: 'e', label: engQ, description: '', required: true, kind: 'text', multiline: false, options: [], block: null, questionId: questionIdFor(engQ) }],
+      });
+      answerQuestion(home, { jobId: liJob.id, questionId: questionIdFor(engQ), value: 'IELTS 7.5', scope: 'never' }, { now: NOW });
+
+      const outcome = await runInspectOnly({
+        home,
+        job,
+        controls: [
+          { tag: 'input', type: 'radio', name: 'selectCVRadio', cvChoiceRole: 'use-current', checked: true, populated: true, value: 'on' },
+          { tag: 'input', type: 'radio', name: 'selectCVRadio', cvChoiceRole: 'upload-new', checked: false, populated: false, value: 'on' },
+          { tag: 'input', type: 'file', name: 'job_application[cv_local]', label: 'Upload CV', required: true, populated: false, files: [], fileSizes: [] },
+          { tag: 'input', type: 'text', name: 'job_application[fullname]', label: 'Full name *', required: true, populated: true, value: 'Jane Doe' },
+          { tag: 'input', type: 'text', name: 'phone_number', label: 'Phone number *', required: true, populated: true, value: '0900000001' },
+          { tag: 'select', type: 'select-multiple', name: 'preferred_work_locations[]', label: 'Preferred work location *', required: true, populated: false, options: ['Hà Nội', 'Ho Chi Minh'], selected: [], hasCombobox: true, comboboxSynced: true, uiSelected: [] },
+          { tag: 'select', type: 'select-one', name: 'job_expertise_id', label: 'Job expertise *', required: true, populated: false, options: ['Backend Developer', 'Fullstack Developer'], selected: [], hasCombobox: true, comboboxSynced: true, uiSelected: [] },
+          { tag: 'input', type: 'checkbox', name: 'no_foreign_language', label: 'No foreign languages', required: false, populated: false, checked: false },
+          { tag: 'select', type: 'select-one', name: 'languages[0][language]', label: 'Foreign language', required: true, populated: false, options: ['Vietnamese', 'English'], selected: [], hasCombobox: true, comboboxSynced: true, uiSelected: [] },
+          { tag: 'select', type: 'select-one', name: 'languages[0][level]', label: 'Foreign language level', required: true, populated: false, options: ['Basic', 'Intermediate', 'Advanced', 'Fluent'], selected: [], hasCombobox: true, comboboxSynced: true, uiSelected: [] },
+        ],
+      });
+      assert.equal(outcome.result.outcome, 'missing-answers');
+      assert.deepEqual(outcome.result.failedChecks, ['missing-required-answers']);
+      const labels = outcome.result.questions.map((q) => q.label);
+      assert.ok(labels.includes('Preferred work location'));
+      assert.ok(labels.includes('Job expertise'));
+      assert.ok(labels.includes('Foreign language'));
+      assert.ok(labels.includes('Foreign language level'));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 2. Preset language row kept as 'from your ITviec profile', and AI-draft answer for job_application[advantages] is ignored while manual answer is filled
+  {
+    const { dir, home, job } = createItviecHome({ jobUrl: canonicalUrl, enableAi: true });
+    try {
+      const baseControls = [
+        { tag: 'input', type: 'radio', name: 'selectCVRadio', cvChoiceRole: 'use-current', checked: true, populated: true, value: 'on' },
+        { tag: 'input', type: 'radio', name: 'selectCVRadio', cvChoiceRole: 'upload-new', checked: false, populated: false, value: 'on' },
+        { tag: 'input', type: 'file', name: 'job_application[cv_local]', label: 'Upload CV', required: true, populated: false, files: [], fileSizes: [] },
+        { tag: 'input', type: 'text', name: 'job_application[fullname]', label: 'Full name *', required: true, populated: true, value: 'Jane Doe' },
+        { tag: 'input', type: 'text', name: 'phone_number', label: 'Phone number *', required: true, populated: true, value: '0900000001' },
+        { tag: 'select', type: 'select-one', name: 'languages[0][language]', label: 'Foreign language', required: true, populated: true, options: ['Japanese', 'English'], selected: ['English'], hasCombobox: true, comboboxSynced: true, uiSelected: ['English'] },
+        { tag: 'select', type: 'select-one', name: 'languages[0][level]', label: 'Foreign language level', required: true, populated: true, options: ['Basic', 'Intermediate', 'Advanced', 'Fluent'], selected: ['Advanced'], hasCombobox: true, comboboxSynced: true, uiSelected: ['Advanced'] },
+        { tag: 'textarea', type: 'textarea', name: 'job_application[advantages]', label: employerQ, required: false, populated: false, value: '', maxLength: 500 },
+      ];
+      await runInspectOnly({ home, job, controls: baseControls });
+      const lockP1 = acquireApplyLock(home, job.id, NOW, { runId: 'run-p1' });
+      try {
+        const ctx1 = createItviecAttendedContext({ jobId: job.id, runId: lockP1.runId, lockId: lockP1.lockId, routeId: job.id, sourceId: job.sourceId, url: canonicalUrl });
+        const planNoAns = prepareApply(home, job.id, { runId: lockP1.runId, now: NOW, timeZone: TIME_ZONE, itviecContext: ctx1 });
+        assert.equal(planNoAns.fields.find((f) => f.fieldKey === 'languages[0][language]').origin, 'from your ITviec profile');
+        assert.equal(planNoAns.fields.find((f) => f.fieldKey === 'languages[0][level]').origin, 'from your ITviec profile');
+
+        // Release lock briefly to call answerQuestion, then re-acquire lock for prepareApply
+        releaseApplyLock(home, job.id, NOW, { runId: lockP1.runId, lockId: lockP1.lockId });
+
+        // Save AI-draft answer -> ITviec must ignore it and leave advantages empty
+        answerQuestion(home, { jobId: job.id, questionId: questionIdFor(employerQ), value: 'AI generated answer', source: 'ai-draft', scope: 'never' }, { now: NOW });
+        const lockP2 = acquireApplyLock(home, job.id, NOW, { runId: 'run-p2' });
+        try {
+          const ctx2 = createItviecAttendedContext({ jobId: job.id, runId: lockP2.runId, lockId: lockP2.lockId, routeId: job.id, sourceId: job.sourceId, url: canonicalUrl });
+          const planAi = prepareApply(home, job.id, { runId: lockP2.runId, now: NOW, timeZone: TIME_ZONE, itviecContext: ctx2 });
+          const advAi = planAi.fields.find((f) => f.fieldKey === 'job_application[advantages]');
+          assert.equal(advAi.value, null);
+          assert.equal(advAi.origin, 'left-empty');
+        } finally {
+          releaseApplyLock(home, job.id, NOW, { runId: lockP2.runId, lockId: lockP2.lockId });
+        }
+
+        // Save manual answer -> ITviec fills it
+        answerQuestion(home, { jobId: job.id, questionId: questionIdFor(employerQ), value: 'Manual verified answer', source: 'manual', scope: 'never' }, { now: NOW });
+        const lockP3 = acquireApplyLock(home, job.id, NOW, { runId: 'run-p3' });
+        try {
+          const ctx3 = createItviecAttendedContext({ jobId: job.id, runId: lockP3.runId, lockId: lockP3.lockId, routeId: job.id, sourceId: job.sourceId, url: canonicalUrl });
+          const planManual = prepareApply(home, job.id, { runId: lockP3.runId, now: NOW, timeZone: TIME_ZONE, itviecContext: ctx3 });
+          const advManual = planManual.fields.find((f) => f.fieldKey === 'job_application[advantages]');
+          assert.equal(advManual.value, 'Manual verified answer');
+          assert.equal(advManual.origin, 'question-bank');
+        } finally {
+          releaseApplyLock(home, job.id, NOW, { runId: lockP3.runId, lockId: lockP3.lockId });
+        }
+      } finally {
+        try { releaseApplyLock(home, job.id, NOW, { runId: lockP1.runId, lockId: lockP1.lockId }); } catch {}
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 3. Unclear post-submit text (not matching ITVIEC_CONFIRMED_TEXT) preserves pending and saves outline
+  {
+    const { dir, home, job, pdfBytes } = createItviecHome();
+    try {
+      const ctx = buildPolicyFixture({ home, job, runId: 'run-unclear-conf' });
+      try {
+        const { runHook } = advanceToReviewReady(ctx);
+        assert.deepEqual(runHook('prompt', { session_id: 'sess-1', prompt: 'send' }), {});
+        const rcPre = runHook('pre', { session_id: 'sess-1', tool_use_id: 'rc-u', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.RECHECK_BEFORE_SUBMIT } });
+        runHook('post', { session_id: 'sess-1', tool_use_id: 'rc-u', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: rcPre.hookSpecificOutput.updatedInput, tool_response: scriptResponse(makeVerifiedSnapshot({ pdfBytes })) });
+        const subPre = runHook('pre', { session_id: 'sess-1', tool_use_id: 'sub-u', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.SUBMIT_FORM } });
+        runHook('post', { session_id: 'sess-1', tool_use_id: 'sub-u', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: subPre.hookSpecificOutput.updatedInput, tool_response: scriptResponse({ clicked: true, url: APPLY_LINK_URL }) });
+
+        for (let r = 1; r <= 6; r += 1) {
+          const cPre = runHook('pre', { session_id: 'sess-1', tool_use_id: `cu-${r}`, tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.READ_CONFIRMATION } });
+          runHook('post', {
+            session_id: 'sess-1',
+            tool_use_id: `cu-${r}`,
+            tool_name: 'mcp__claude-in-chrome__javascript_tool',
+            tool_input: cPre.hookSpecificOutput.updatedInput,
+            tool_response: scriptResponse({
+              url: CONFIRM_URL,
+              title: 'ITviec',
+              form: { found: false, id: '' },
+              submit: { present: false, visible: false, disabled: false, text: '' },
+              headings: ['Explore more IT jobs'],
+              dialogs: [],
+              alerts: [],
+              confirmation: { success: true, text: 'Thanks for visiting ITviec today!', failure: false, failureText: '', formShown: false, inDescription: false, preExisting: false },
+              outline: { summary: { totalFormCount: 0, appFormCount: 0 }, tree: { tag: 'main' }, truncated: false },
+            }),
+          });
+        }
+        const st = JSON.parse(readFileSync(ctx.stateFile, 'utf8'));
+        assert.equal(st.phase, 'submit_uncertain');
+        assert.deepEqual(st.failedChecks, ['confirmation-waiting']);
+        assert.equal(listPending(home).pending.length, 1);
+        assert.equal(existsSync(join(submissionDir(home, job.id), DIALOG_OUTLINE_FILE)), true);
+      } finally {
+        try { releaseApplyLock(home, job.id, NOW, { runId: ctx.lock.runId, lockId: ctx.lock.lockId }); } catch {}
+        rmSync(ctx.dir, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 4. Hidden job_application[cv_id] passes while job_application[job_id] mismatch fails hidden-job-match
+  {
+    const { dir, home, job } = createItviecHome();
+    try {
+      const ctx = buildPolicyFixture({ home, job, runId: 'run-hidden-cv-id' });
+      try {
+        const rh = (ph, pay) => runItviecApplyHook({
+          phase: ph,
+          stdinText: JSON.stringify(pay),
+          env: { CV_APPLY_ITVIEC_APPLY_POLICY: ctx.policyPath },
+          nowMs: () => Date.parse(NOW) + 5000,
+        });
+        rh('pre', { session_id: 's-h', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true } });
+        rh('post', { session_id: 's-h', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true }, tool_response: {} });
+        rh('pre', { session_id: 's-h', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {} });
+        rh('post', { session_id: 's-h', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {}, tool_response: { tabId: 42 } });
+        rh('pre', { session_id: 's-h', tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: JOB_URL } });
+        rh('post', { session_id: 's-h', tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: JOB_URL }, tool_response: {} });
+        const ijPre = rh('pre', { session_id: 's-h', tool_use_id: '4', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.INSPECT_JOB } });
+        rh('post', { session_id: 's-h', tool_use_id: '4', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: ijPre.hookSpecificOutput.updatedInput, tool_response: scriptResponse({ url: JOB_URL, mode: 'link', applyUrl: APPLY_LINK_URL }) });
+        rh('pre', { session_id: 's-h', tool_use_id: '5', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: APPLY_LINK_URL } });
+        rh('post', { session_id: 's-h', tool_use_id: '5', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: APPLY_LINK_URL }, tool_response: {} });
+        const ifPre = rh('pre', { session_id: 's-h', tool_use_id: '6', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.INSPECT_FORM } });
+        const inspectScript = ifPre.hookSpecificOutput.updatedInput.text;
+
+        const actionUrl = 'https://itviec.com/it-jobs/senior-nodejs-engineer-1234/job_applications';
+        const makeDomWithHidden = (hiddenName, hiddenVal) => {
+          const dom = makeRichFormDom({
+            url: APPLY_LINK_URL,
+            action: actionUrl,
+            controls: [
+              { type: 'text', name: 'job_application[fullname]', id: 'fn', label: 'Full name', required: true, value: 'Jane Doe' },
+              { type: 'file', name: 'job_application[cv_local]', id: 'cv', label: 'Upload CV', required: true },
+            ],
+            submitButtons: [{ text: 'Send my CV' }],
+          });
+          const hiddenNode = {
+            tagName: 'INPUT',
+            type: 'hidden',
+            name: hiddenName,
+            id: hiddenName,
+            value: hiddenVal,
+            getAttribute: (attr) => (attr === 'name' ? hiddenName : attr === 'type' ? 'hidden' : attr === 'value' ? hiddenVal : null),
+          };
+          const f = dom.sandbox.document.querySelectorAll('form')[0];
+          const origQsa = f.querySelectorAll.bind(f);
+          f.querySelectorAll = (sel) => (sel.includes('type="hidden"') ? [hiddenNode] : origQsa(sel));
+          return dom;
+        };
+
+        const okDom = makeDomWithHidden('job_application[cv_id]', '987654');
+        const { envelope: okEnv } = runWrappedVmScript(inspectScript, okDom.sandbox);
+        const okPayload = JSON.parse(okEnv.parts.join(''));
+        assert.equal(okPayload.failedCheck, undefined);
+
+        const badDom = makeDomWithHidden('job_application[job_id]', '999999');
+        const { envelope: badEnv } = runWrappedVmScript(inspectScript, badDom.sandbox);
+        const badPayload = JSON.parse(badEnv.parts.join(''));
+        assert.equal(badPayload.failedCheck, 'hidden-job-match');
+      } finally {
+        try { releaseApplyLock(home, job.id, NOW, { runId: ctx.lock.runId, lockId: ctx.lock.lockId }); } catch {}
+        rmSync(ctx.dir, { recursive: true, force: true });
+      }
+    } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   }
