@@ -137,9 +137,12 @@ export const ITVIEC_APPLY_TIMEOUT_MS = 10 * 60 * 1000;
 export const ITVIEC_APPLY_STARTUP_TIMEOUT_MS = 30 * 1000;
 export const ITVIEC_APPLY_CLOSE_GRACE_MS = 3 * 1000;
 export const DEFAULT_CHECK_WAIT_INTERVAL_MS = 5000;
+export const DEFAULT_VERIFY_WAIT_MS = 1000;
 export const MAX_ITVIEC_APPLY_BYTES = 1024 * 1024;
 const MAX_HOOK_STDIN_BYTES = 256 * 1024;
 const MAX_CONFIRM_READS = 6;
+const MAX_VERIFY_READS = 5;
+const VERIFY_UPLOAD_RETRY_CHECKS = new Set(['attached-cv-matches', 'cv-upload-mode-selected', 'submit-button-enabled']);
 const MAX_ITVIEC_FORM_CONTROLS = 100;
 const MAX_ITVIEC_SELECT_OPTIONS = 200;
 const MAX_ITVIEC_REVIEW_ANSWER_CHARS = 4000;
@@ -919,9 +922,9 @@ export function buildClaudeApplyInvocation({ jobId, canonicalUrl, settingsPath }
     `5. Depending on the result: if "link", navigate to that exact extracted applyUrl; if "button", call javascript_tool with text "${ITVIEC_APPLY_MARKERS.OPEN_APPLY_CONTROL}"; if "inline-form", proceed directly.`,
     `6. Call javascript_tool with text "${ITVIEC_APPLY_MARKERS.INSPECT_FORM}". If stopped or missing answers, close your tab with tabs_close_mcp and explain clearly.`,
     `7. Call javascript_tool with text "${ITVIEC_APPLY_MARKERS.FILL_FORM}".`,
-    '8. Call mcp__claude-in-chrome__read_page with that tabId and {"filter":"interactive"} to locate the unique file upload input ref.',
+    '8. Call mcp__claude-in-chrome__read_page with that tabId and no filter to locate the unique file upload input ref.',
     '9. Call mcp__claude-in-chrome__file_upload with origin "https://itviec.com", that tabId, the unique file input ref, and paths containing only the staged PDF path given after form fill.',
-    `10. Call javascript_tool with text "${ITVIEC_APPLY_MARKERS.VERIFY_FORM}". Wait for the user to inspect the review and type send or stop.`,
+    `10. Call javascript_tool with text "${ITVIEC_APPLY_MARKERS.VERIFY_FORM}". If the hook says it is waiting for the upload to settle, call "${ITVIEC_APPLY_MARKERS.VERIFY_FORM}" again. Otherwise wait for the user to inspect the review and type send or stop.`,
     `11. Only after the user literally types send, call javascript_tool with text "${ITVIEC_APPLY_MARKERS.RECHECK_BEFORE_SUBMIT}", then "${ITVIEC_APPLY_MARKERS.SUBMIT_FORM}", then "${ITVIEC_APPLY_MARKERS.READ_CONFIRMATION}" to check confirmation.`,
     '12. Always call mcp__claude-in-chrome__tabs_close_mcp with your tabId before finishing.',
     'If a javascript_tool check says ITviec is showing a human check before submitting, tell the user once in plain words to pass it in the open Chrome tab, do NOT close the tab or touch the check, and re-call javascript_tool with the exact marker the hook names until it clears.',
@@ -948,6 +951,9 @@ export function buildTerminalCommandScript({ nodePath, modulePath, policyPath })
 }
 
 export function extractUniqueFileInputRef(readPageResp, expectedFileKey = null, { requireMarker = Boolean(expectedFileKey) } = {}) {
+  if (requireMarker && (typeof expectedFileKey !== 'string' || !expectedFileKey)) {
+    return null;
+  }
   let serialized = '';
   try {
     serialized = typeof readPageResp === 'string' ? readPageResp : JSON.stringify(readPageResp ?? '');
@@ -992,19 +998,32 @@ export function extractUniqueFileInputRef(readPageResp, expectedFileKey = null, 
       node.id,
     ].filter((v) => typeof v === 'string' && v.trim()).join(' ');
     const isFileInput = (tag === 'input' && type === 'file') || role === 'file' || type === 'file';
-    const isFileButton = role === 'button' && (
-      (Boolean(expectedFileKey) && accText.includes(expectedFileKey))
-      || /^(?:choose file|no file chosen|tải (?:lên )?cv|chọn tệp)\b/iu.test(cleanTextLine(node.name || node.label || node.ariaLabel || node['aria-label'] || '', 200))
-    );
-    if (isFileInput || isFileButton) {
-      totalCandidates += 1;
-      if (requireMarker || expectedFileKey) {
-        if (!expectedFileKey || !accText.includes(expectedFileKey)) {
+    if (requireMarker) {
+      if (accText.includes(expectedFileKey)) {
+        totalCandidates += 1;
+        const isMarkedFileButton = role === 'button'
+          && (!type || type === 'file')
+          && (!tag || tag === 'input')
+          && /\b(?:upload\s+cv|choose\s+file|no\s+file\s+chosen|tải\s+(?:lên\s+)?cv|chọn\s+tệp)\b/iu.test(accText);
+        if (isFileInput || isMarkedFileButton) {
+          addRef(node.ref ?? node.ref_id ?? node.refId);
+        } else {
           mismatchSeen = true;
-          return;
         }
       }
-      addRef(node.ref ?? node.ref_id ?? node.refId);
+    } else {
+      const isFileButton = role === 'button' && (
+        (Boolean(expectedFileKey) && accText.includes(expectedFileKey))
+        || /^(?:choose file|no file chosen|tải (?:lên )?cv|chọn tệp)\b/iu.test(cleanTextLine(node.name || node.label || node.ariaLabel || node['aria-label'] || '', 200))
+      );
+      if (isFileInput || isFileButton) {
+        totalCandidates += 1;
+        if (expectedFileKey && !accText.includes(expectedFileKey)) {
+          mismatchSeen = true;
+        } else {
+          addRef(node.ref ?? node.ref_id ?? node.refId);
+        }
+      }
     }
     for (const key of ['children', 'nodes', 'elements', 'items']) {
       if (node[key] !== undefined) inspectNode(node[key]);
@@ -1018,6 +1037,30 @@ export function extractUniqueFileInputRef(readPageResp, expectedFileKey = null, 
         inspectNode(JSON.parse(trimmed));
         return;
       } catch {}
+    }
+    if (requireMarker) {
+      for (const line of trimmed.split(/\r?\n/)) {
+        if (!line.includes(expectedFileKey)) continue;
+        totalCandidates += 1;
+        const hasFileTreePrefix = /^\s*(?:[-*•]\s*)?(?:\[[^\]]+\]\s*)?(?:input\b|button\b|role=["']?file["']?|file(?:\s+input|\s+button)\b|Choose File\b)/i.test(line);
+        const hasExplicitFileType = /\b(?:type|role)=["']?file["']?/i.test(line);
+        const hasButtonPrefix = /^\s*(?:[-*•]\s*)?(?:\[[^\]]+\]\s*)?button\b/i.test(line);
+        const hasNonFileType = /\btype=["']?(?!file\b)[A-Za-z0-9_-]+["']?/i.test(line);
+        const hasFileButtonWording = /\b(?:upload\s+cv|choose\s+file|no\s+file\s+chosen|file(?:\s+input|\s+button)|tải\s+(?:lên\s+)?cv|chọn\s+tệp)\b/iu.test(line);
+        if (!hasFileTreePrefix || (!hasExplicitFileType && !(hasButtonPrefix && !hasNonFileType && hasFileButtonWording))) {
+          mismatchSeen = true;
+          continue;
+        }
+        const refMatches = [...line.matchAll(/\[(?:ref=)?(ref_[A-Za-z0-9_.:-]{1,60})\]|\[ref=([A-Za-z0-9_.:-]{1,60})\]|\bref(?:_id)?[:=]\s*["']?([A-Za-z0-9_.:-]{1,60})["']?/gi)];
+        if (refMatches.length !== 1) {
+          mismatchSeen = true;
+          continue;
+        }
+        const rawRef = refMatches[0][1] || refMatches[0][2] || refMatches[0][3];
+        if (rawRef) addRef(rawRef);
+        else mismatchSeen = true;
+      }
+      return;
     }
     for (const line of trimmed.split(/\r?\n/)) {
       const hasTreePrefix = /^\s*(?:[-*•]\s*)?(?:\[[^\]]+\]\s*)?(?:input\b|role=["']?file["']?|Choose File\b|file(?:\s+input|\s+button)?\b|button\b|generic\b|textbox\b)/i.test(line);
@@ -1192,13 +1235,14 @@ function compareInspectedSchema(expectedSchema, controls, submitBtn, validUrl, v
   for (let i = 0; i < expCtrls.length; i += 1) {
     const e = expCtrls[i];
     const a = actCtrls[i];
+    const isSameFileControl = e.tag === 'input' && e.type === 'file' && a.tag === 'input' && a.type === 'file' && e.fieldKey === a.fieldKey;
     if (
       e.fieldKey !== a.fieldKey
       || e.tag !== a.tag
       || e.type !== a.type
-      || e.label !== a.label
+      || (!isSameFileControl && e.label !== a.label)
       || e.groupLabel !== a.groupLabel
-      || Boolean(e.required) !== Boolean(a.required)
+      || (!isSameFileControl && Boolean(e.required) !== Boolean(a.required))
       || e.valueOption !== a.valueOption
       || JSON.stringify(e.options || []) !== JSON.stringify(a.options || [])
     ) {
@@ -3704,6 +3748,7 @@ function defaultHookState(policy) {
     userApprovedSend: false,
     approvalInvalidated: false,
     submitted: false,
+    verifyReads: 0,
     confirmReads: 0,
     submitOutcome: null,
     inFlight: null,
@@ -3821,7 +3866,7 @@ function syncSleepMs(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-function waitForCheckRetry(policy, deadlineMs, waitMs, { nowMs, sleepMs }) {
+function waitForRetrySleep(policy, deadlineMs, waitMs, { nowMs, sleepMs }, shouldStop) {
   if (waitMs <= 0) return;
   if (typeof sleepMs === 'function') {
     sleepMs(waitMs);
@@ -3834,12 +3879,16 @@ function waitForCheckRetry(policy, deadlineMs, waitMs, { nowMs, sleepMs }) {
     }
     const snap = readHookStateSnapshot(policy.stateFile);
     const st = snap?.state ?? null;
-    if (!st || TERMINAL_HOOK_PHASES.has(st.phase) || !st.checkWait || st.checkWait.skipNextDelay === true) {
+    if (!st || TERMINAL_HOOK_PHASES.has(st.phase) || shouldStop(st)) {
       break;
     }
     const slice = Math.min(250, Math.max(1, endMs - nowMs()));
     syncSleepMs(slice);
   }
+}
+
+function verifyRetryAdditionalContext(tabId, slug) {
+  return `Waiting for ITviec form to finish updating after CV upload (${slug}). Call mcp__claude-in-chrome__javascript_tool again with action "javascript_exec", tabId ${tabId}, and exact text "${ITVIEC_APPLY_MARKERS.VERIFY_FORM}".`;
 }
 
 export function runItviecApplyHook({
@@ -3895,38 +3944,66 @@ export function runItviecApplyHook({
           assertSafeFile(policy.stateFile, { label: 'ITviec apply state' });
           const st = JSON.parse(readFileSync(policy.stateFile, 'utf8'));
           if (isCorruptedState(st, policy)) return null;
-          if (
-            !st.checkWait
-            || st.submitted === true
-            || TERMINAL_HOOK_PHASES.has(st.phase)
-            || st.inFlight !== null
-            || st.checkWait.marker !== input.tool_input.text
-            || st.checkWait.skipNextDelay === true
-          ) {
-            return null;
-          }
           const policyExpiresMs = typeof policy.expiresAt === 'string' && !Number.isNaN(Date.parse(policy.expiresAt))
             ? Date.parse(policy.expiresAt)
             : Infinity;
-          const approvalExpiresMs = st.phase === 'send_approved' && typeof st.approvalExpiresAt === 'string' && !Number.isNaN(Date.parse(st.approvalExpiresAt))
-            ? Date.parse(st.approvalExpiresAt)
-            : Infinity;
-          const deadlineMs = Math.min(policyExpiresMs, approvalExpiresMs);
-          const now = nowMs();
-          if (now >= deadlineMs) return null;
-          const intervalMs = Number.isInteger(policy.checkWaitIntervalMs) && policy.checkWaitIntervalMs >= 0
-            ? Math.min(policy.checkWaitIntervalMs, 15000)
-            : DEFAULT_CHECK_WAIT_INTERVAL_MS;
-          const sleepDuration = Number.isFinite(deadlineMs)
-            ? Math.min(intervalMs, Math.max(0, deadlineMs - now))
-            : intervalMs;
-          return sleepDuration > 0 ? { sleepDuration, deadlineMs } : null;
+          if (
+            st.checkWait
+            && st.submitted !== true
+            && !TERMINAL_HOOK_PHASES.has(st.phase)
+            && st.inFlight === null
+            && st.checkWait.marker === input.tool_input.text
+            && st.checkWait.skipNextDelay !== true
+          ) {
+            const approvalExpiresMs = st.phase === 'send_approved' && typeof st.approvalExpiresAt === 'string' && !Number.isNaN(Date.parse(st.approvalExpiresAt))
+              ? Date.parse(st.approvalExpiresAt)
+              : Infinity;
+            const deadlineMs = Math.min(policyExpiresMs, approvalExpiresMs);
+            const now = nowMs();
+            if (now >= deadlineMs) return null;
+            const intervalMs = Number.isInteger(policy.checkWaitIntervalMs) && policy.checkWaitIntervalMs >= 0
+              ? Math.min(policy.checkWaitIntervalMs, 15000)
+              : DEFAULT_CHECK_WAIT_INTERVAL_MS;
+            const sleepDuration = Number.isFinite(deadlineMs)
+              ? Math.min(intervalMs, Math.max(0, deadlineMs - now))
+              : intervalMs;
+            return sleepDuration > 0 ? { kind: 'check', sleepDuration, deadlineMs } : null;
+          }
+          if (
+            input.tool_input.text === ITVIEC_APPLY_MARKERS.VERIFY_FORM
+            && st.phase === 'uploaded'
+            && st.uploadSucceeded === true
+            && st.inFlight === null
+            && !TERMINAL_HOOK_PHASES.has(st.phase)
+            && Number.isInteger(st.verifyReads)
+            && st.verifyReads > 0
+            && st.verifyReads < MAX_VERIFY_READS
+          ) {
+            const now = nowMs();
+            if (now >= policyExpiresMs) return null;
+            const verifyIntervalMs = Number.isInteger(policy.verifyWaitIntervalMs) && policy.verifyWaitIntervalMs >= 0
+              ? Math.min(policy.verifyWaitIntervalMs, 5000)
+              : DEFAULT_VERIFY_WAIT_MS;
+            const sleepDuration = Number.isFinite(policyExpiresMs)
+              ? Math.min(verifyIntervalMs, Math.max(0, policyExpiresMs - now))
+              : verifyIntervalMs;
+            return sleepDuration > 0 ? { kind: 'verify', sleepDuration, deadlineMs: policyExpiresMs } : null;
+          }
+          return null;
         } catch {
           return null;
         }
       });
       if (retryPlan && retryPlan.sleepDuration > 0) {
-        waitForCheckRetry(policy, retryPlan.deadlineMs, retryPlan.sleepDuration, { nowMs, sleepMs });
+        waitForRetrySleep(
+          policy,
+          retryPlan.deadlineMs,
+          retryPlan.sleepDuration,
+          { nowMs, sleepMs },
+          retryPlan.kind === 'verify'
+            ? (st) => st.phase !== 'uploaded'
+            : (st) => !st.checkWait || st.checkWait.skipNextDelay === true,
+        );
       }
     }
 
@@ -4532,6 +4609,20 @@ export function runItviecApplyHook({
                 hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Never resend. Close only your tab with tabs_close_mcp.' },
               };
             }
+            if (marker === ITVIEC_APPLY_MARKERS.VERIFY_FORM && next.submitted !== true && !policyExpired) {
+              const slug = normalizeFailedCheck(payload.failedCheck, 'form-step-failed');
+              if (VERIFY_UPLOAD_RETRY_CHECKS.has(slug) && (next.verifyReads ?? 0) < MAX_VERIFY_READS) {
+                next.checkWait = null;
+                next.phase = 'uploaded';
+                writeState(next);
+                return {
+                  hookSpecificOutput: {
+                    hookEventName: 'PostToolUse',
+                    additionalContext: verifyRetryAdditionalContext(next.tabId, slug),
+                  },
+                };
+              }
+            }
             invalidateIfNeeded(policy, next, nowIso);
             next.checkWait = null;
             next.phase = 'stopped';
@@ -4772,7 +4863,7 @@ export function runItviecApplyHook({
             return {
               hookSpecificOutput: {
                 hookEventName: 'PostToolUse',
-                additionalContext: `Form filled. Call read_page with tabId ${next.tabId} and {"filter":"interactive"}, then call file_upload with origin "https://itviec.com", tabId ${next.tabId}, the unique file input ref, and paths: [${JSON.stringify(policy.stagedPdfPath)}].`,
+                additionalContext: `Form filled. Call read_page with tabId ${next.tabId} and no filter, then call file_upload with origin "https://itviec.com", tabId ${next.tabId}, the unique file input ref, and paths: [${JSON.stringify(policy.stagedPdfPath)}].`,
               },
             };
           }
@@ -4847,9 +4938,19 @@ export function runItviecApplyHook({
                 },
               };
             } catch (err) {
+              const slug = normalizeFailedCheck(err.failedCheck, 'form-step-failed');
+              if (VERIFY_UPLOAD_RETRY_CHECKS.has(slug) && (next.verifyReads ?? 0) < MAX_VERIFY_READS && !policyExpired) {
+                next.phase = 'uploaded';
+                writeState(next);
+                return {
+                  hookSpecificOutput: {
+                    hookEventName: 'PostToolUse',
+                    additionalContext: verifyRetryAdditionalContext(next.tabId, slug),
+                  },
+                };
+              }
               next.phase = 'stopped';
               next.stopReason = err.message;
-              const slug = normalizeFailedCheck(err.failedCheck, 'form-step-failed');
               recordFormStopDiagnostic(policy, next, {
                 step: 'verify-form',
                 failedChecks: [slug],
@@ -5146,8 +5247,8 @@ export function runItviecApplyHook({
         if (!Object.keys(toolInput).every((k) => allowedKeys.has(k)) || state.phase !== 'filled' || state.readPageAttempted === true) {
           return denyPre('read_page may be called only once after form fill without ref_id or depth to locate the unique file upload ref.');
         }
-        if (toolInput.filter !== undefined && toolInput.filter !== 'interactive') {
-          return denyPre('read_page filter may only be omitted or "interactive".');
+        if (toolInput.filter !== undefined && toolInput.filter !== 'all' && toolInput.filter !== 'interactive') {
+          return denyPre('read_page filter may only be omitted, "all", or "interactive".');
         }
         writeState({ ...state, readPageAttempted: true, inFlight: { tool: toolName, toolUseId } });
         return hookDecision('allow');
@@ -5236,7 +5337,7 @@ export function runItviecApplyHook({
             writeState(nextPre);
             return denyPre(err.message);
           }
-        } else if (marker === ITVIEC_APPLY_MARKERS.VERIFY_FORM && state.phase === 'uploaded' && state.uploadSucceeded === true && Boolean(state.inspectedFormUrl) && Boolean(state.inspectedAction) && isPlainObject(state.inspectedSchema)) {
+        } else if (marker === ITVIEC_APPLY_MARKERS.VERIFY_FORM && state.phase === 'uploaded' && state.uploadSucceeded === true && (state.verifyReads ?? 0) < MAX_VERIFY_READS && Boolean(state.inspectedFormUrl) && Boolean(state.inspectedAction) && isPlainObject(state.inspectedSchema)) {
           if (!parentAlive) {
             const nextPre = { ...state, phase: 'stopped', stopReason: 'Parent CLI exited before review.' };
             recordFormStopDiagnostic(policy, nextPre, {
@@ -5256,6 +5357,7 @@ export function runItviecApplyHook({
               verifyStagedPdfAgainstPlan(policy, loaded);
             });
             authoredScript = buildVerifyScript(policy, state);
+            nextPatch = { verifyReads: (state.verifyReads ?? 0) + 1 };
           } catch (err) {
             const nextPre = { ...state, phase: 'stopped', stopReason: err.message };
             recordFormStopDiagnostic(policy, nextPre, {
