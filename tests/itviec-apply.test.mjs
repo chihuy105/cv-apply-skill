@@ -9049,7 +9049,7 @@ test('apply pending check <jobId> --live: settles matching pending ITviec submit
         runClaude: async ({ args, env }) => {
           capturedArgs = args;
           const policyPath = env.CV_APPLY_ITVIEC_PENDING_POLICY;
-          const rh = (ph, pay) => runItviecPendingCheckHook({ phase: ph, stdinText: JSON.stringify(pay), env: { CV_APPLY_ITVIEC_PENDING_POLICY: policyPath }, nowMs: () => Date.parse('2026-12-27T10:00:00.000Z') });
+          const rh = (ph, pay) => runItviecPendingCheckHook({ phase: ph, stdinText: JSON.stringify(pay), env: { CV_APPLY_ITVIEC_PENDING_POLICY: policyPath } });
           rh('pre', { session_id: 'sp-1', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true } });
           rh('post', { session_id: 'sp-1', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true }, tool_response: {} });
           rh('pre', { session_id: 'sp-1', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {} });
@@ -9119,7 +9119,7 @@ test('apply pending check <jobId> --live: settles matching pending ITviec submit
         jobPageConfirmWaitMs: 0,
         runClaude: async ({ env }) => {
           const policyPath = env.CV_APPLY_ITVIEC_PENDING_POLICY;
-          const rh = (ph, pay) => runItviecPendingCheckHook({ phase: ph, stdinText: JSON.stringify(pay), env: { CV_APPLY_ITVIEC_PENDING_POLICY: policyPath }, nowMs: () => Date.parse('2026-12-27T10:00:00.000Z') });
+          const rh = (ph, pay) => runItviecPendingCheckHook({ phase: ph, stdinText: JSON.stringify(pay), env: { CV_APPLY_ITVIEC_PENDING_POLICY: policyPath } });
           rh('pre', { session_id: 'sp-m', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true } });
           rh('post', { session_id: 'sp-m', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true }, tool_response: {} });
           rh('pre', { session_id: 'sp-m', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {} });
@@ -9140,6 +9140,7 @@ test('apply pending check <jobId> --live: settles matching pending ITviec submit
       assert.equal(out.result.outcome, 'unconfirmed', missCase.name);
       assert.equal(out.result.settled, false, missCase.name);
       assert.equal(out.result.pendingPreserved, true, missCase.name);
+      assert.notEqual(out.result.kind, 'timeout', missCase.name);
       assert.equal(readFileSync(join(home, 'pending.json'), 'utf8'), beforePending, missCase.name);
       assert.equal(readFileSync(join(home, 'applications.json'), 'utf8'), beforeApps, missCase.name);
       assert.equal(readFileSync(join(home, 'jobs.json'), 'utf8'), beforeJobs, missCase.name);
@@ -9155,7 +9156,7 @@ test('apply pending check <jobId> --live: settles matching pending ITviec submit
       await assert.rejects(() => checkPendingItviecAttended(home, job.id, { live: false, env: {}, platform: 'darwin' }), /--live/);
       await assert.rejects(() => checkPendingItviecAttended(home, job.id, { live: true, unattended: true, env: {}, platform: 'darwin' }), /unattended/i);
       await assert.rejects(() => checkPendingItviecAttended(home, job.id, { live: true, env: { CI: 'true' }, platform: 'darwin' }), /Chrome|macOS|Claude Code/i);
-      await assert.rejects(() => checkPendingItviecAttended(home, 'missing-job-999', { live: true, env: {}, platform: 'darwin', execVersion: () => ({ status: 0, stdout: '2.1.358 (Claude Code)' }), hostCheck: () => ({ ok: true }) }), /No pending submit/);
+      await assert.rejects(() => checkPendingItviecAttended(home, 'itviec:missing-job-999', { live: true, env: {}, platform: 'darwin', execVersion: () => ({ status: 0, stdout: '2.1.358 (Claude Code)' }), hostCheck: () => ({ ok: true }) }), /No pending submit/);
 
       // Active lock before Chrome
       const heldLock = acquireApplyLock(home, job.id, '2026-12-27T10:00:00.000Z', { runId: 'other-run' });
@@ -9173,7 +9174,7 @@ test('apply pending check <jobId> --live: settles matching pending ITviec submit
         hostCheck: () => ({ ok: true }),
         runClaude: async ({ env }) => {
           const policyPath = env.CV_APPLY_ITVIEC_PENDING_POLICY;
-          const rh = (ph, pay) => runItviecPendingCheckHook({ phase: ph, stdinText: JSON.stringify(pay), env: { CV_APPLY_ITVIEC_PENDING_POLICY: policyPath }, nowMs: () => Date.parse('2026-12-27T10:00:00.000Z') });
+          const rh = (ph, pay) => runItviecPendingCheckHook({ phase: ph, stdinText: JSON.stringify(pay), env: { CV_APPLY_ITVIEC_PENDING_POLICY: policyPath } });
           rh('pre', { session_id: 'sp-l', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true } });
           rh('post', { session_id: 'sp-l', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true }, tool_response: {} });
           rh('pre', { session_id: 'sp-l', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {} });
@@ -9203,10 +9204,11 @@ test('apply pending check <jobId> --live: settles matching pending ITviec submit
     try {
       await assert.rejects(() => checkPendingItviecAttended(home, job.id, { live: true, env: {}, platform: 'darwin', hostCheck: () => ({ ok: true }) }), /ITviec/);
       const cliPath = resolve(dirname(fileURLToPath(import.meta.url)), '../scripts/cv-apply.mjs');
-      const noLive = spawnSync(process.execPath, [cliPath, 'apply', 'pending', 'check', job.id], { env: { ...process.env, CV_APPLY_HOME: home }, encoding: 'utf8' });
+      const cleanEnv = { PATH: process.env.PATH || '', HOME: process.env.HOME || dir, CV_APPLY_HOME: home };
+      const noLive = spawnSync(process.execPath, [cliPath, 'apply', 'pending', 'check', job.id], { env: cleanEnv, encoding: 'utf8' });
       assert.notEqual(noLive.status, 0);
       assert.match(noLive.stderr + noLive.stdout, /--live/);
-      const badFlag = spawnSync(process.execPath, [cliPath, 'apply', 'pending', 'check', job.id, '--live', '--open'], { env: { ...process.env, CV_APPLY_HOME: home }, encoding: 'utf8' });
+      const badFlag = spawnSync(process.execPath, [cliPath, 'apply', 'pending', 'check', job.id, '--live', '--open'], { env: cleanEnv, encoding: 'utf8' });
       assert.notEqual(badFlag.status, 0);
       assert.match(badFlag.stderr + badFlag.stdout, /--open/);
     } finally {

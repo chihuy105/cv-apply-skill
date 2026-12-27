@@ -2469,10 +2469,11 @@ function pendingMatchesId(item, canonicalId, rawId) {
   return item.jobId === canonicalId || item.routeJobId === rawId || (Array.isArray(item.identityKeys) && item.identityKeys.includes(rawId));
 }
 
-export function completeSubmit(home, { jobId, confirmationText = null, confirmedBy = 'screen', now = new Date().toISOString(), timeZone = systemTimeZone() }) {
+export function completeSubmit(home, { jobId, confirmationText = null, confirmedBy = 'screen', now = new Date().toISOString(), timeZone = systemTimeZone(), requireNoApplyLock = false }) {
   const rawId = requireJobId(jobId);
   const id = canonicalIdOf(home, rawId);
   return withLock(home, () => {
+    if (requireNoApplyLock) assertNoApplyLock(home, now);
     const pendingDoc = readOptionalDocument(home, 'pending');
     if (!Array.isArray(pendingDoc.pending)) pendingDoc.pending = [];
     const index = pendingDoc.pending.findIndex((item) => pendingMatchesId(item, id, rawId));

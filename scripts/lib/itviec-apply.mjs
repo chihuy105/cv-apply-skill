@@ -7932,23 +7932,15 @@ export async function checkPendingItviecAttended(home, jobId, {
       && Boolean(st.checkResult.confirmation);
 
     if (matched) {
-      const recorded = withLock(home, () => {
-        assertNoApplyLock(home, now);
-        const livePendingDoc = readOptionalDocument(home, 'pending');
-        const livePending = (Array.isArray(livePendingDoc?.pending) ? livePendingDoc.pending : []).find((item) => item && item.jobId === pending.jobId);
-        if (!livePending) {
-          throw new UserError(`Pending submit for ${pending.jobId} was already settled or removed.`);
-        }
-        const res = completeSubmit(home, {
-          jobId: pending.jobId,
-          confirmationText: `${st.checkResult.confirmation} (confirmed on job page)`,
-          confirmedBy: 'job-page',
-          now,
-          timeZone,
-        });
-        clearSubmissionOutline(home, pending.jobId);
-        return res;
+      const recorded = completeSubmit(home, {
+        jobId: pending.jobId,
+        confirmationText: `${st.checkResult.confirmation} (confirmed on job page)`,
+        confirmedBy: 'job-page',
+        now,
+        timeZone,
+        requireNoApplyLock: true,
       });
+      clearSubmissionOutline(home, pending.jobId);
       return {
         exitCode: 0,
         result: {

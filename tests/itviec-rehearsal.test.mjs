@@ -622,13 +622,13 @@ if (!isMainThread) {
     }
 
     if (req.method === 'GET' && reqUrl.pathname === '/__submission') {
-      res.writeHead(200, { 'content-type': 'application/json' });
+      res.writeHead(200, { 'content-type': 'application/json', connection: 'close' });
       res.end(JSON.stringify(latestSubmission));
       return;
     }
 
     if (req.method === 'GET' && reqUrl.pathname === '/__stats') {
-      res.writeHead(200, { 'content-type': 'application/json' });
+      res.writeHead(200, { 'content-type': 'application/json', connection: 'close' });
       res.end(JSON.stringify({ postCount }));
       return;
     }
@@ -648,7 +648,7 @@ if (!isMainThread) {
           if (typeof body.jobPageState === 'string' && body.jobPageState) currentJobPageState = body.jobPageState;
           if (typeof body.postJobPageState === 'string' && body.postJobPageState) nextPostJobPageState = body.postJobPageState;
         } catch {}
-        res.writeHead(200, { 'content-type': 'application/json' });
+        res.writeHead(200, { 'content-type': 'application/json', connection: 'close' });
         res.end(JSON.stringify({ ok: true }));
       });
       return;
@@ -974,13 +974,13 @@ if (isMainThread) {
   }
 
   async function fetchServerSubmission(localOrigin) {
-    const res = await fetch(`${localOrigin}/__submission`);
+    const res = await fetch(`${localOrigin}/__submission`, { headers: { connection: 'close' } });
     assert.equal(res.status, 200);
     return res.json();
   }
 
   async function fetchServerStats(localOrigin) {
-    const res = await fetch(`${localOrigin}/__stats`);
+    const res = await fetch(`${localOrigin}/__stats`, { headers: { connection: 'close' } });
     assert.equal(res.status, 200);
     return res.json();
   }
@@ -988,7 +988,7 @@ if (isMainThread) {
   async function resetServerSubmission(localOrigin, { postDelayMs = 450, scenario = 'happy', jobPageState = 'default', postJobPageState = null } = {}) {
     const res = await fetch(`${localOrigin}/__reset`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', connection: 'close' },
       body: JSON.stringify({ postDelayMs, scenario, jobPageState, postJobPageState }),
     });
     assert.equal(res.status, 200);
@@ -1011,11 +1011,11 @@ if (isMainThread) {
         );
       } catch {}
       await stopWorkerServer(worker);
-      rmSync(workspace, { recursive: true, force: true });
+      rmSync(workspace, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
     });
 
     await t.test('happy path: real Chromium full ITviec form, file upload, policy notice, delayed confirmation', async () => {
-      await resetServerSubmission(localOrigin, { postDelayMs: 650, scenario: 'happy' });
+      await resetServerSubmission(localOrigin, { postDelayMs: 2500, scenario: 'happy' });
       const caseRoot = join(workspace, 'happy');
       mkdirSync(caseRoot, { recursive: true });
       const { home, jobId, pdfBuf } = seedHome(caseRoot);
@@ -1506,6 +1506,9 @@ if (isMainThread) {
       mkdirSync(caseRoot, { recursive: true });
       const nowIso = '2026-12-27T00:00:00.000Z';
       const { home, jobId } = seedHome(caseRoot, { now: nowIso });
+      updateDocument(home, 'config', (cfg) => {
+        cfg.sources.itviec.readRiskAcceptedAt = nowIso;
+      });
       updateDocument(home, 'pending', (doc) => {
         doc.pending = [
           {
@@ -1536,7 +1539,7 @@ if (isMainThread) {
         runClaude: async ({ env }) => {
           await resetServerSubmission(localOrigin, { jobPageState: pageState });
           const policyPath = env.CV_APPLY_ITVIEC_PENDING_POLICY;
-          const rh = (ph, pay) => runItviecPendingCheckHook({ phase: ph, stdinText: JSON.stringify(pay), env: { CV_APPLY_ITVIEC_PENDING_POLICY: policyPath }, nowMs: () => Date.parse('2026-12-27T08:00:00.000Z') });
+          const rh = (ph, pay) => runItviecPendingCheckHook({ phase: ph, stdinText: JSON.stringify(pay), env: { CV_APPLY_ITVIEC_PENDING_POLICY: policyPath } });
           rh('pre', { session_id: 's-pcr', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true } });
           rh('post', { session_id: 's-pcr', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true }, tool_response: {} });
           rh('pre', { session_id: 's-pcr', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {} });
