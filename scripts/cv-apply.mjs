@@ -104,6 +104,7 @@ import { answerQuestion, forgetQuestion, forgetStandardAnswer, listQuestions, li
 import { DEFAULT_MAX_WRITES, recordSync, syncAnswers, unbindSync } from './lib/answer-sync.mjs';
 import { generatePdf, readGeneratedPdf } from './lib/pdf.mjs';
 import { openSignInLink, parseSignInLink } from './lib/sign-in-link.mjs';
+import { MAX_NOTIFY_STDIN_BYTES, parseNotifyInput, sendNotification } from './lib/notify.mjs';
 import { safeCliError } from './lib/safe-report.mjs';
 import { addLocalCv, listLocalCvs, readLocalCv, removeLocalCv, showLocalCv } from './lib/local-cv.mjs';
 import { planCvDeletion, recordDeletedCvs } from './lib/cv-delete.mjs';
@@ -144,6 +145,7 @@ const USAGE = `Usage: cv-apply <command>
   practice [--headless]
   connector record --cv-count <n>
   connector open              (the CVBuilderKit sign-in link on stdin; opens it in the default browser)
+  notify                      ({"message", "title"?, "company"?, "jobTitle"?} as JSON on stdin; shows a desktop notification with sound on macOS/Windows, no-op elsewhere, never stops a run)
   browser mark-signed-in
   guard --url <url> [--title <title>] [--cookies-stdin]
   linkedin status             (read-only: saved LinkedIn rest time, discovery gap, and daily LinkedIn page-load count)
@@ -622,6 +624,17 @@ async function run(argv) {
       if (sub !== 'record' || rest.length > 0) throw usage();
       print(updateDocument(home, 'config', (config) => recordConnector(config, values['cv-count'])));
       return 0;
+    case 'notify': {
+      if (sub !== undefined || rest.length > 0 || Object.keys(values).length > 0) {
+        throw new UserError('notify takes no flags or arguments; pass {"message": "..."} as JSON on stdin.');
+      }
+      if (stdinIsTerminal()) {
+        throw new UserError('notify expects {"message": "..."} as JSON on stdin.');
+      }
+      const parsed = parseNotifyInput(readBoundedStdin(MAX_NOTIFY_STDIN_BYTES, 'The notify input'));
+      print(sendNotification(parsed));
+      return 0;
+    }
     case 'browser': {
       if (sub !== 'mark-signed-in' || rest.length > 0) throw usage();
       const version = agentBrowserVersion();

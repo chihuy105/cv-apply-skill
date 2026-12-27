@@ -117,6 +117,7 @@ export const SCHEDULED_COMMANDS = Object.freeze([
   command('cv check', 0, [], true, 'looks for example content before a CV download is used'),
   command('pdf generate', 1, ['job'], true, 'makes the CV PDF'),
   command('schedule wait', 0, ['until'], false, 'waits for the next allowed send'),
+  command('notify', 0, [], true, 'sends at most one summary notification when items wait for the user'),
 ]);
 
 export const CHECK_COMMANDS = Object.freeze([
