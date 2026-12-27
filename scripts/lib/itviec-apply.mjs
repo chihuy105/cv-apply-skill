@@ -21,6 +21,7 @@ import { basename, isAbsolute, join, resolve, sep } from 'node:path';
 import { isatty } from 'node:tty';
 import { fileURLToPath } from 'node:url';
 import { markJobClosed } from './applications.mjs';
+import { sendNotification } from './notify.mjs';
 import {
   DIALOG_OUTLINE_FILE,
   ITVIEC_MAX_PDF_BYTES,
@@ -3897,10 +3898,22 @@ export function runItviecApplyHook({
   env = process.env,
   nowMs = () => Date.now(),
   sleepMs = null,
+  notify = null,
 } = {}) {
   const denyPre = (reason) => hookDecision('deny', reason);
   const blockPrompt = (reason) => ({ decision: 'block', reason });
   const failForPhase = (resolvedPhase, reason) => (resolvedPhase === 'prompt' ? blockPrompt(reason) : resolvedPhase === 'pre' ? denyPre(reason) : {});
+  const emitNotify = (message, detail = {}) => {
+    if (typeof notify !== 'function') return;
+    try {
+      notify({
+        title: 'cv-apply',
+        message,
+        ...(typeof detail.company === 'string' && detail.company ? { company: detail.company } : {}),
+        ...(typeof detail.jobTitle === 'string' && detail.jobTitle ? { jobTitle: detail.jobTitle } : {}),
+      });
+    } catch {}
+  };
 
   let resolvedPhase = phase;
   try {
@@ -4532,6 +4545,7 @@ export function runItviecApplyHook({
               const signNote = formatWallSignSuffix(wallSign, wallVisible);
               const retryInstr = `ITviec is showing a human check${signNote}. Do NOT close the tab and do NOT click, fill, solve, or hide anything on the check. Wait by calling mcp__claude-in-chrome__javascript_tool again with action "javascript_exec", tabId ${next.tabId}, and exact text "${marker}".`;
               if (attempts === 1) {
+                emitNotify('Human check waiting in Chrome', { company: policy.company, jobTitle: policy.jobTitle });
                 return {
                   systemMessage: `ITviec is showing a human check${signNote}. Please pass it in the open Google Chrome tab; cv-apply will keep the tab open and continue once it clears (or you can type stop).`,
                   hookSpecificOutput: {
@@ -4930,6 +4944,10 @@ export function runItviecApplyHook({
                 hookSystemMessage = formatCompactReviewNotice(review, fullReviewText.length);
               }
               writeState(next);
+              emitNotify('Review ready — type send to submit', {
+                company: review.company ?? policy.company,
+                jobTitle: review.title ?? policy.jobTitle,
+              });
               return {
                 systemMessage: hookSystemMessage,
                 hookSpecificOutput: {
@@ -5297,6 +5315,7 @@ export function runItviecApplyHook({
           return denyPre(err.message);
         }
         writeState({ ...state, uploadAttempted: true, inFlight: { tool: toolName, toolUseId } });
+        emitNotify('Allow CV upload in Chrome', { company: policy.company, jobTitle: policy.jobTitle });
         return hookDecision('ask', 'Allow uploading your staged CV PDF to ITviec.');
       }
 
@@ -6430,6 +6449,8 @@ export async function applyItviecAttended(home, jobId, {
       runId: lock.runId,
       lockId: lock.lockId,
       jobId: job.id,
+      jobTitle: typeof job.title === 'string' ? job.title : null,
+      company: typeof job.company === 'string' ? job.company : null,
       routeId: route.id,
       sourceId: route.sourceId,
       canonicalUrl: route.url,
@@ -6526,7 +6547,7 @@ if (isMainEntry) {
     const phaseIdx = process.argv.indexOf('--hook-phase');
     const phase = phaseIdx >= 0 ? process.argv[phaseIdx + 1] : undefined;
     const stdinText = readBoundedHookStdin(MAX_HOOK_STDIN_BYTES);
-    const decision = runItviecApplyHook({ phase, stdinText });
+    const decision = runItviecApplyHook({ phase, stdinText, notify: (payload) => sendNotification(payload) });
     process.stdout.write(`${JSON.stringify(decision)}\n`);
   } else if (process.argv.includes('--supervise')) {
     const supIdx = process.argv.indexOf('--supervise');
