@@ -63,7 +63,7 @@ import { clearRequestedDetailJobs, listRequestedDetailJobs, requestDetailJobs } 
 import { BrowserError, createAgentBrowser, discover, withRunLock } from './lib/discover.mjs';
 import { VN_SOURCE_TERMS, applyFallback, planFallback } from './lib/vn-boards.mjs';
 import { assertAttendedReaderPreflight, readItviecAttended } from './lib/itviec-reader.mjs';
-import { applyItviecAttended, assertAttendedApplyPreflight } from './lib/itviec-apply.mjs';
+import { applyItviecAttended, assertAttendedApplyPreflight, checkPendingItviecAttended } from './lib/itviec-apply.mjs';
 import { checkChromeSession, chromeScript, ingestChromeDetails, ingestChromeRun, planChromeDetails, planChromeRun, validateReadEntry } from './lib/chrome.mjs';
 import { addManualJobFromInput } from './lib/manual.mjs';
 import { forgetDescription, showJob } from './lib/descriptions.mjs';
@@ -190,7 +190,7 @@ const USAGE = `Usage: cv-apply <command>
   apply send <jobId> [--run-id <id>]  # stdin JSON: {"account": ...}[, "autoReview", "inboxClaim", "sendToken", "screenSha256"] (never pass --token in argv)
   apply result <jobId>          (reads the form window again after apply send; never clicks)
   apply abort <jobId> [--run-id <id>]
-  apply pending [confirm|remove <jobId>]
+  apply pending [confirm|remove <jobId> | check <jobId> --live]
   apply forget <jobId>         (deletes that job's saved submission plan and evidence)
   apply on <greenhouse|lever|ashby|linkedin> [--accept-risk]
   apply off <greenhouse|lever|ashby|linkedin>
@@ -577,8 +577,13 @@ async function run(argv) {
   if (values.until !== undefined && !(command === 'schedule' && sub === 'wait')) {
     throw new UserError('--until applies only to schedule wait.');
   }
-  if (values.live === true && !(command === 'source' && sub === 'read') && !(command === 'apply' && sub === 'itviec' && rest.length === 1)) {
-    throw new UserError('--live applies only to source read itviec and apply itviec <jobId>.');
+  if (
+    values.live === true
+    && !(command === 'source' && sub === 'read')
+    && !(command === 'apply' && sub === 'itviec' && rest.length === 1)
+    && !(command === 'apply' && sub === 'pending' && rest.length === 2 && rest[0] === 'check')
+  ) {
+    throw new UserError('--live applies only to source read itviec, apply itviec <jobId>, and apply pending check <jobId>.');
   }
   if (values.pick !== undefined && !(command === 'source' && sub === 'read')) {
     throw new UserError('--pick applies only to source read itviec.');
@@ -1083,6 +1088,21 @@ async function run(argv) {
           assertNoApplyLock(home);
           print(removePending(home, rest[1]));
           return 0;
+        }
+        if (rest.length === 2 && rest[0] === 'check') {
+          const allowedPendingCheckOptions = new Set(['live', 'unattended']);
+          for (const [key, value] of Object.entries(values)) {
+            if (value !== undefined && !allowedPendingCheckOptions.has(key)) {
+              throw new UserError(`--${key} is not accepted by apply pending check.`);
+            }
+          }
+          assertNoApplyLock(home);
+          const outcome = await checkPendingItviecAttended(home, rest[1], {
+            live: values.live === true,
+            unattended: values.unattended === true,
+          });
+          print(outcome.result);
+          return outcome.exitCode;
         }
       }
       if (sub === 'forget' && rest.length === 1) {

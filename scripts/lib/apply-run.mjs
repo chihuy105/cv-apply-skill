@@ -4413,7 +4413,7 @@ export function resultApply(home, jobId, options = {}) {
         throw new UserError(LINKEDIN_NO_RESULT.replaceAll('<jobId>', canonicalId));
       }
       if (activeSource === 'itviec') {
-        throw new UserError(`ITviec applications cannot be re-checked with apply result; ask the user whether ITviec confirmed the application, then run apply pending confirm ${canonicalId} if it was sent or apply pending remove ${canonicalId} if it was not.`);
+        throw new UserError(`ITviec applications cannot be re-checked with apply result; run apply pending check ${canonicalId} --live, or ask the user whether ITviec confirmed the application and run apply pending confirm ${canonicalId} or apply pending remove ${canonicalId}.`);
       }
       throw new UserError(`No submitted application for ${requestedId} is waiting for a result; apply result only reads the window after apply send.`);
     }
@@ -4421,7 +4421,7 @@ export function resultApply(home, jobId, options = {}) {
       throw new UserError(LINKEDIN_NO_RESULT.replaceAll('<jobId>', pending.jobId));
     }
     if (pending.source === 'itviec') {
-      throw new UserError(`ITviec applications cannot be re-checked with apply result; ask the user whether ITviec confirmed the application, then run apply pending confirm ${pending.jobId} if it was sent or apply pending remove ${pending.jobId} if it was not.`);
+      throw new UserError(`ITviec applications cannot be re-checked with apply result; run apply pending check ${pending.jobId} --live, or ask the user whether ITviec confirmed the application and run apply pending confirm ${pending.jobId} or apply pending remove ${pending.jobId}.`);
     }
     const lock = readApplyLock(home, now);
     if (lock && lock.jobId !== pending.jobId) {
