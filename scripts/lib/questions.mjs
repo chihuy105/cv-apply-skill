@@ -974,6 +974,9 @@ export function resolveForm(home, jobId, { routeId = null, route = null, config 
     ...(form.source === 'linkedin' && form.contactLabels && typeof form.contactLabels === 'object' && !Array.isArray(form.contactLabels)
       ? { contactLabels: form.contactLabels }
       : {}),
+    ...(form.source === 'linkedin' && typeof form.linkedinOwnEmail === 'string' && form.linkedinOwnEmail.trim()
+      ? { linkedinOwnEmail: form.linkedinOwnEmail.trim() }
+      : {}),
     ...(form.board !== undefined ? { board: form.board } : {}),
     ...(form.region !== undefined ? { region: form.region } : {}),
     formUrl: form.formUrl ?? null,

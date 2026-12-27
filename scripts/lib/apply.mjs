@@ -34,6 +34,10 @@ import {
   LINKEDIN_ONE_PAGE_NO_CV_NOTICE,
   LINKEDIN_ONE_PAGE_RESUME_SHAPE,
   LINKEDIN_ONE_PAGE_SHAPE,
+  LINKEDIN_OWN_EMAIL_NOTE,
+  LINKEDIN_OWN_EMAIL_ORIGIN,
+  expectedLinkedInPlanEmail,
+  isValidLinkedInEmail,
   linkedInContactLabel,
 } from './linkedin-apply.mjs';
 import { employerFileName, readLocalCv } from './local-cv.mjs';
@@ -661,7 +665,7 @@ function resolveLinkedInFormOrNull(home, jobId, routeId) {
 
 const ITVIEC_SENSITIVE_CATEGORIES = new Set(['eeo', 'background', 'legal']);
 
-function buildFields({ home, job, route, applicant, pdf, itviecContext = null }) {
+function buildFields({ home, job, route, applicant, pdf, itviecContext = null, allowLinkedinOwnEmail = false }) {
   if (route.source === 'itviec' && isItviecAttendedContext(itviecContext)) {
     let resolved;
     try {
@@ -760,9 +764,18 @@ function buildFields({ home, job, route, applicant, pdf, itviecContext = null })
     const resolved = resolveLinkedInFormOrNull(home, job.id, route.id);
     const emailLabel = linkedInContactLabel({ label: resolved?.contactLabels?.email }, LINKEDIN_CONTACT_LABELS.email[0]);
     const phoneLabel = linkedInContactLabel({ label: resolved?.contactLabels?.phone }, LINKEDIN_CONTACT_LABELS.phone[0]);
+    const rawOwnEmail = typeof resolved?.linkedinOwnEmail === 'string' ? resolved.linkedinOwnEmail.trim() : '';
+    const ownEmail = allowLinkedinOwnEmail === true
+      && isValidLinkedInEmail(rawOwnEmail)
+      && (!applicant?.email || rawOwnEmail.toLowerCase() !== String(applicant.email).trim().toLowerCase())
+      ? rawOwnEmail
+      : null;
+    const emailStandardField = ownEmail
+      ? { section: 'standard', fieldKey: 'linkedin-email', label: emailLabel, kind: 'single-choice', required: true, value: ownEmail, origin: LINKEDIN_OWN_EMAIL_ORIGIN, note: LINKEDIN_OWN_EMAIL_NOTE }
+      : { section: 'standard', fieldKey: 'linkedin-email', label: emailLabel, kind: 'single-choice', required: true, value: applicant ? applicant.email : null, origin: 'applicant' };
     const standard = [
       { section: 'standard', fieldKey: 'resume', label: 'Resume', kind: 'file', required: true, value: pdf ? pdf.name : null, origin: 'cv-pdf' },
-      { section: 'standard', fieldKey: 'linkedin-email', label: emailLabel, kind: 'single-choice', required: true, value: applicant ? applicant.email : null, origin: 'applicant' },
+      emailStandardField,
       { section: 'standard', fieldKey: 'linkedin-phone', label: phoneLabel, kind: 'text', required: false, value: applicant ? applicant.phone ?? null : null, origin: 'applicant' },
     ];
     const formGate = route.easyApply === true || (route.easyApply === null && route.origin === 'manual')
@@ -786,6 +799,10 @@ function buildFields({ home, job, route, applicant, pdf, itviecContext = null })
       };
     }
     const questions = questionFields(resolved, applicant);
+    const hasEmailQuestion = resolved.questions.some((q) => q.fieldKey === 'linkedin-email');
+    const ownEmailFormFields = ownEmail && !hasEmailQuestion
+      ? { linkedinOwnEmail: true, linkedinOwnEmailNote: LINKEDIN_OWN_EMAIL_NOTE }
+      : {};
     const progress = resolved.progress ?? { state: 'partial', complete: false, legacy: true, needs: 'continue', step: null, unsavable: false, updatedAt: resolved.fetchedAt ?? null, completedAt: null };
     if (progress.state !== 'complete') {
       const reason = progress.legacy
@@ -805,6 +822,7 @@ function buildFields({ home, job, route, applicant, pdf, itviecContext = null })
           unsavable: progress.unsavable === true,
           onScreen: true,
           source: 'linkedin',
+          ...(ownEmail ? { linkedinOwnEmail: true, linkedinOwnEmailNote: LINKEDIN_OWN_EMAIL_NOTE } : {}),
           formUrl: resolved.formUrl,
           readFrom: resolved.readFrom,
           fetchedAt: resolved.fetchedAt,
@@ -820,11 +838,8 @@ function buildFields({ home, job, route, applicant, pdf, itviecContext = null })
       };
     }
     if (resolved.shape === LINKEDIN_ONE_PAGE_SHAPE) {
-      const hasEmailQuestion = resolved.questions.some((q) => q.fieldKey === 'linkedin-email');
       const onePageStandard = [
-        ...(!hasEmailQuestion
-          ? [{ section: 'standard', fieldKey: 'linkedin-email', label: emailLabel, kind: 'single-choice', required: true, value: applicant ? applicant.email : null, origin: 'applicant' }]
-          : []),
+        ...(!hasEmailQuestion ? [emailStandardField] : []),
         { section: 'standard', fieldKey: 'linkedin-phone', label: phoneLabel, kind: 'text', required: false, value: applicant ? applicant.phone ?? null : null, origin: 'applicant' },
       ];
       return {
@@ -837,6 +852,7 @@ function buildFields({ home, job, route, applicant, pdf, itviecContext = null })
           noCvNotice: LINKEDIN_ONE_PAGE_NO_CV_NOTICE,
           onScreen: true,
           source: 'linkedin',
+          ...ownEmailFormFields,
           formUrl: resolved.formUrl,
           readFrom: resolved.readFrom,
           fetchedAt: resolved.fetchedAt,
@@ -851,12 +867,9 @@ function buildFields({ home, job, route, applicant, pdf, itviecContext = null })
       };
     }
     if (resolved.shape === LINKEDIN_ONE_PAGE_RESUME_SHAPE) {
-      const hasEmailQuestion = resolved.questions.some((q) => q.fieldKey === 'linkedin-email');
       const onePageResumeStandard = [
         { section: 'standard', fieldKey: 'resume', label: 'Resume', kind: 'file', required: true, value: pdf ? pdf.name : null, origin: 'cv-pdf' },
-        ...(!hasEmailQuestion
-          ? [{ section: 'standard', fieldKey: 'linkedin-email', label: emailLabel, kind: 'single-choice', required: true, value: applicant ? applicant.email : null, origin: 'applicant' }]
-          : []),
+        ...(!hasEmailQuestion ? [emailStandardField] : []),
         { section: 'standard', fieldKey: 'linkedin-phone', label: phoneLabel, kind: 'text', required: false, value: applicant ? applicant.phone ?? null : null, origin: 'applicant' },
       ];
       return {
@@ -867,6 +880,7 @@ function buildFields({ home, job, route, applicant, pdf, itviecContext = null })
           onePageWithResume: true,
           onScreen: true,
           source: 'linkedin',
+          ...ownEmailFormFields,
           formUrl: resolved.formUrl,
           readFrom: resolved.readFrom,
           fetchedAt: resolved.fetchedAt,
@@ -886,6 +900,7 @@ function buildFields({ home, job, route, applicant, pdf, itviecContext = null })
         progress: 'complete',
         onScreen: true,
         source: 'linkedin',
+        ...(ownEmail ? { linkedinOwnEmail: true, linkedinOwnEmailNote: LINKEDIN_OWN_EMAIL_NOTE } : {}),
         formUrl: resolved.formUrl,
         readFrom: resolved.readFrom,
         fetchedAt: resolved.fetchedAt,
@@ -1444,7 +1459,7 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
     }
   }
 
-  const formBundle = buildFields({ home, job, route: activeRoute, applicant, pdf, itviecContext });
+  const formBundle = buildFields({ home, job, route: activeRoute, applicant, pdf, itviecContext, allowLinkedinOwnEmail: Boolean(apply.linkedinOwnEmail) });
   const requiredMissing = formBundle.missing.filter((item) => item.required);
   const questionsReason = requiredMissing.length === 0
     ? null
@@ -2371,6 +2386,17 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, acco
       ];
       if (JSON.stringify((evaluation.fields ?? []).map(fieldSig)) !== JSON.stringify((plan.fields ?? []).map(fieldSig))) {
         failures.push('The saved answers or form fields changed since the apply plan was prepared; start the ITviec application again.');
+      }
+    }
+    if (plan.source === 'linkedin') {
+      const planEmail = expectedLinkedInPlanEmail(plan);
+      const evalEmail = expectedLinkedInPlanEmail({ fields: evaluation.fields, applicant: evaluation.applicant });
+      if (
+        planEmail.origin !== evalEmail.origin
+        || planEmail.value.toLowerCase() !== evalEmail.value.toLowerCase()
+        || (planEmail.isOwnEmail && !applySettings(config).linkedinOwnEmail)
+      ) {
+        failures.push('The planned LinkedIn email changed since the apply plan was prepared; run apply prepare again.');
       }
     }
     const accountChanged = (plan.accountEmail ?? null) !== appsSync.accountEmail;

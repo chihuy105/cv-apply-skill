@@ -17,12 +17,14 @@ import {
   disableApply,
   disableAutopilot,
   disableInboxRemoteSend,
+  disableLinkedinOwnEmail,
   disableSource,
   disableUnattended,
   disableUnattendedAiAnswers,
   enableApply,
   enableAutopilot,
   enableInboxRemoteSend,
+  enableLinkedinOwnEmail,
   enableSource,
   enableUnattended,
   enableUnattendedAiAnswers,
@@ -195,6 +197,8 @@ const USAGE = `Usage: cv-apply <command>
   apply unattended retry <jobId>      (lets unattended sending try a job it stopped on again)
   apply unattended ai-answers on --accept-risk  (lets unattended sending send free-text answers the AI wrote; unattended sending must be on)
   apply unattended ai-answers off
+  apply linkedin-own-email on --accept-risk  (keeps LinkedIn's already-selected email when your confirmed email is not in LinkedIn's Easy Apply list)
+  apply linkedin-own-email off
   autopilot preflight [--browser chrome|agent-browser] [--network] [--before-consent] [--site <greenhouse|lever|linkedin>]...  (read-only: what stops hands-off applying; prints ready, blockers, warnings and info)
   autopilot on --accept-risk  (runs the preflight, then turns on autopilot and unattended sending; only after the user read the notice and said yes)
   autopilot off               (turns off autopilot and unattended sending)
@@ -1091,6 +1095,16 @@ async function run(argv) {
         }
         if (rest.length === 2 && rest[0] === 'ai-answers' && rest[1] === 'off') {
           print(updateDocument(home, 'config', (config) => disableUnattendedAiAnswers(config)));
+          return 0;
+        }
+      }
+      if (sub === 'linkedin-own-email') {
+        if (rest.length === 1 && rest[0] === 'on') {
+          print(updateDocument(home, 'config', (config) => enableLinkedinOwnEmail(config, values['accept-risk'] === true)));
+          return 0;
+        }
+        if (rest.length === 1 && rest[0] === 'off') {
+          print(updateDocument(home, 'config', (config) => disableLinkedinOwnEmail(config)));
           return 0;
         }
       }
