@@ -25,7 +25,15 @@ import {
   submissionDir,
 } from '../scripts/lib/apply.mjs';
 import { buildCvDecisionRecord } from '../scripts/lib/cv-match.mjs';
-import { applyItviecAttended, ITVIEC_APPLY_MARKERS, ITVIEC_APPLY_REQUIRED_TOOLS, runItviecApplyHook, runSupervisorProcess } from '../scripts/lib/itviec-apply.mjs';
+import {
+  applyItviecAttended,
+  checkPendingItviecAttended,
+  ITVIEC_APPLY_MARKERS,
+  ITVIEC_APPLY_REQUIRED_TOOLS,
+  runItviecApplyHook,
+  runItviecPendingCheckHook,
+  runSupervisorProcess,
+} from '../scripts/lib/itviec-apply.mjs';
 import { addManualJob } from '../scripts/lib/manual.mjs';
 import { answerQuestion, questionIdFor, saveForm } from '../scripts/lib/questions.mjs';
 import {
@@ -44,6 +52,7 @@ const APPLY_PATH = `/job/${SLUG}/job_applications/new`;
 const SUBMIT_PATH = `/job/${SLUG}/job_applications`;
 const SUCCESS_PATH = `/job/${SLUG}/job_applications/success`;
 const UNCLEAR_PATH = `/job/${SLUG}/job_applications/confirmation`;
+const UNKNOWN_AFTER_SUBMIT_PATH = '/job-apply/thanks/987654?token=secret';
 
 const LONG_EMPLOYER_QUESTION =
   'Please describe your hands-on experience designing distributed microservices, PostgreSQL performance tuning, event-driven message brokers, automated regression testing, CI/CD release pipelines, and production observability dashboards across high-throughput backend systems in enterprise environments.';
@@ -147,7 +156,33 @@ function parseMultipartFormData(contentType, bodyBuffer) {
   return { fields, files };
 }
 
-function buildJobPageHtml() {
+function buildJobPageHtml(jobPageState = 'default') {
+  if (jobPageState === 'wall-signin') {
+    return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Sign in | ITviec</title>
+</head>
+<body>
+  <main>
+    <h1>Sign in</h1>
+    <form><input type="password" name="password"></form>
+  </main>
+</body>
+</html>`;
+  }
+  const headerBadge = jobPageState === 'confirmed-today'
+    ? '<div class="applied-status">Applied 27/12/2026</div>'
+    : jobPageState === 'old-date'
+      ? '<div class="applied-status">Applied 26/12/2026</div>'
+      : '';
+  const applyLink = jobPageState === 'default'
+    ? `<a id="apply-now-link" href="${APPLY_PATH}">Apply Now</a>`
+    : '';
+  const similarJobs = jobPageState === 'similar-job-mark'
+    ? `<section class="similar-jobs"><h2>Similar Jobs</h2><div class="job-card"><a href="/it-jobs/other-role-9999">Other Role</a><span>Applied 27/12/2026</span></div></section>`
+    : '';
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -158,13 +193,17 @@ function buildJobPageHtml() {
   <header><nav><a href="/">ITviec</a></nav></header>
   <main>
     <section>
-      <h1>Backend Developer (NodeJS, PostgreSQL)</h1>
-      <p>GeoIntegrate · Ho Chi Minh</p>
+      <div class="job-header-info">
+        <h1>Backend Developer (NodeJS, PostgreSQL)</h1>
+        <p>GeoIntegrate · Ho Chi Minh</p>
+        ${headerBadge}
+        ${applyLink}
+      </div>
       <div class="job-description">
         <h2>Job Description</h2>
         <p>Build reliable APIs and distributed services.</p>
       </div>
-      <a id="apply-now-link" href="${APPLY_PATH}">Apply Now</a>
+      ${similarJobs}
     </section>
   </main>
 </body>
@@ -511,15 +550,18 @@ function buildUnclearHtml() {
 
 if (!isMainThread) {
   let latestSubmission = null;
+  let postCount = 0;
   let postDelayMs = 450;
   let currentScenario = 'happy';
+  let currentJobPageState = 'default';
+  let nextPostJobPageState = null;
 
   const server = http.createServer((req, res) => {
     const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
 
     if (req.method === 'GET' && reqUrl.pathname === JOB_PATH) {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-      res.end(buildJobPageHtml());
+      res.end(buildJobPageHtml(currentJobPageState));
       return;
     }
 
@@ -535,6 +577,7 @@ if (!isMainThread) {
       req.on('end', () => {
         const rawBuf = Buffer.concat(chunks);
         const parsed = parseMultipartFormData(req.headers['content-type'], rawBuf);
+        postCount += 1;
         latestSubmission = {
           fields: parsed.fields,
           files: parsed.files.map((f) => ({
@@ -544,7 +587,14 @@ if (!isMainThread) {
             bytesBase64: f.bytes.toString('base64'),
           })),
         };
-        const redirectTarget = currentScenario === 'unclear-confirmation' ? UNCLEAR_PATH : SUCCESS_PATH;
+        if (nextPostJobPageState) {
+          currentJobPageState = nextPostJobPageState;
+        }
+        const redirectTarget = currentScenario === 'unclear-confirmation'
+          ? UNCLEAR_PATH
+          : currentScenario === 'unknown-after-submit'
+            ? UNKNOWN_AFTER_SUBMIT_PATH
+            : SUCCESS_PATH;
         setTimeout(() => {
           res.writeHead(303, { location: redirectTarget });
           res.end();
@@ -565,9 +615,21 @@ if (!isMainThread) {
       return;
     }
 
+    if (req.method === 'GET' && reqUrl.pathname === '/job-apply/thanks/987654') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end('<!doctype html><html><head><title>Application Received</title></head><body><main><h1>Thanks!</h1></main></body></html>');
+      return;
+    }
+
     if (req.method === 'GET' && reqUrl.pathname === '/__submission') {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify(latestSubmission));
+      return;
+    }
+
+    if (req.method === 'GET' && reqUrl.pathname === '/__stats') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ postCount }));
       return;
     }
 
@@ -576,10 +638,15 @@ if (!isMainThread) {
       req.on('data', (c) => chunks.push(c));
       req.on('end', () => {
         latestSubmission = null;
+        postCount = 0;
+        currentJobPageState = 'default';
+        nextPostJobPageState = null;
         try {
           const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
           if (Number.isInteger(body.postDelayMs)) postDelayMs = body.postDelayMs;
           if (typeof body.scenario === 'string' && body.scenario) currentScenario = body.scenario;
+          if (typeof body.jobPageState === 'string' && body.jobPageState) currentJobPageState = body.jobPageState;
+          if (typeof body.postJobPageState === 'string' && body.postJobPageState) nextPostJobPageState = body.postJobPageState;
         } catch {}
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ ok: true }));
@@ -912,11 +979,17 @@ if (isMainThread) {
     return res.json();
   }
 
-  async function resetServerSubmission(localOrigin, { postDelayMs = 450, scenario = 'happy' } = {}) {
+  async function fetchServerStats(localOrigin) {
+    const res = await fetch(`${localOrigin}/__stats`);
+    assert.equal(res.status, 200);
+    return res.json();
+  }
+
+  async function resetServerSubmission(localOrigin, { postDelayMs = 450, scenario = 'happy', jobPageState = 'default', postJobPageState = null } = {}) {
     const res = await fetch(`${localOrigin}/__reset`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ postDelayMs, scenario }),
+      body: JSON.stringify({ postDelayMs, scenario, jobPageState, postJobPageState }),
     });
     assert.equal(res.status, 200);
   }
@@ -1267,6 +1340,233 @@ if (isMainThread) {
       const outlinePath = join(subDir, DIALOG_OUTLINE_FILE);
       assert.equal(existsSync(outlinePath), true);
       assert.equal(lstatSync(outlinePath).mode & 0o777, 0o600);
+    });
+
+    async function runUnknownAfterSubmitScenario({ name, postJobPageState, expectOutcome, expectCheck = null }) {
+      await t.test(`unknown after-submit (${name}): real Chromium job-page fallback`, async () => {
+        await resetServerSubmission(localOrigin, {
+          postDelayMs: 120,
+          scenario: 'unknown-after-submit',
+          postJobPageState,
+        });
+        const caseRoot = join(workspace, name);
+        mkdirSync(caseRoot, { recursive: true });
+        const nowIso = '2026-12-27T00:00:00.000Z';
+        const { home, jobId } = seedHome(caseRoot, { now: nowIso });
+        const subDir = submissionDir(home, jobId);
+
+        let driver = null;
+        const outcome = await applyItviecAttended(home, jobId, {
+          live: true,
+          acceptRisk: true,
+          account: { account: { email: 'jane@example.com' } },
+          now: nowIso,
+          timeZone: 'Asia/Ho_Chi_Minh',
+          jobPageConfirmWaitMs: 0,
+          env: {},
+          platform: 'darwin',
+          execVersion: () => ({ status: 0, stdout: '2.1.358 (Claude Code)' }),
+          hostCheck: () => ({ ok: true }),
+          launchTerminal: async ({ policyPath, policy }) => {
+            const rh = makeRh(policyPath, nowIso);
+            return runSupervisorProcess(policyPath, {
+              requireTty: false,
+              timeoutMs: 25000,
+              closeGraceMs: 40,
+              pollMs: 15,
+              execVersion: () => ({ status: 0, stdout: '2.1.358 (Claude Code)' }),
+              listTools: () => ITVIEC_APPLY_REQUIRED_TOOLS,
+              spawnChild: () => {
+                driver = createFakeChildDriver(async () => {
+                  rh('pre', { session_id: `s-${name}`, tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true } });
+                  rh('post', { session_id: `s-${name}`, tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true }, tool_response: {} });
+                  rh('pre', { session_id: `s-${name}`, tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {} });
+                  rh('post', { session_id: `s-${name}`, tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {}, tool_response: { tabId: 401 } });
+
+                  rh('pre', { session_id: `s-${name}`, tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 401, url: `https://itviec.com${JOB_PATH}` } });
+                  runAb(session, profileDir, ['open', `${localOrigin}${JOB_PATH}`]);
+                  rh('post', { session_id: `s-${name}`, tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 401, url: `https://itviec.com${JOB_PATH}` }, tool_response: {} });
+
+                  const ijPre = rh('pre', { session_id: `s-${name}`, tool_use_id: '4', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 401, text: ITVIEC_APPLY_MARKERS.INSPECT_JOB } });
+                  const ijEnv = evalHookScript(session, profileDir, localOrigin, ijPre, 'INSPECT_JOB');
+                  rh('post', { session_id: `s-${name}`, tool_use_id: '4', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: ijPre.hookSpecificOutput.updatedInput, tool_response: chromeResponse(ijEnv, 401) });
+
+                  rh('pre', { session_id: `s-${name}`, tool_use_id: '5', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 401, url: `https://itviec.com${APPLY_PATH}` } });
+                  runAb(session, profileDir, ['open', `${localOrigin}${APPLY_PATH}`]);
+                  rh('post', { session_id: `s-${name}`, tool_use_id: '5', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 401, url: `https://itviec.com${APPLY_PATH}` }, tool_response: {} });
+
+                  const ifPre = rh('pre', { session_id: `s-${name}`, tool_use_id: '6', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 401, text: ITVIEC_APPLY_MARKERS.INSPECT_FORM } });
+                  const ifEnv = evalHookScript(session, profileDir, localOrigin, ifPre, 'INSPECT_FORM');
+                  rh('post', { session_id: `s-${name}`, tool_use_id: '6', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: ifPre.hookSpecificOutput.updatedInput, tool_response: chromeResponse(ifEnv, 401) });
+
+                  const ffPre = rh('pre', { session_id: `s-${name}`, tool_use_id: '7', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 401, text: ITVIEC_APPLY_MARKERS.FILL_FORM } });
+                  const ffEnv = evalHookScript(session, profileDir, localOrigin, ffPre, 'FILL_FORM');
+                  rh('post', { session_id: `s-${name}`, tool_use_id: '7', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: ffPre.hookSpecificOutput.updatedInput, tool_response: chromeResponse(ffEnv, 401) });
+
+                  uploadHiddenCvViaUnfilteredReadPage(rh, session, profileDir, policy, { sessionId: `s-${name}`, tabId: 401 });
+
+                  const vfPre = rh('pre', { session_id: `s-${name}`, tool_use_id: '10', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 401, text: ITVIEC_APPLY_MARKERS.VERIFY_FORM } });
+                  const vfEnv = evalHookScript(session, profileDir, localOrigin, vfPre, 'VERIFY_FORM');
+                  rh('post', { session_id: `s-${name}`, tool_use_id: '10', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: vfPre.hookSpecificOutput.updatedInput, tool_response: chromeResponse(vfEnv, 401) });
+
+                  assert.deepEqual(rh('prompt', { session_id: `s-${name}`, prompt: 'send' }), {});
+
+                  const rcPre = rh('pre', { session_id: `s-${name}`, tool_use_id: '11', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 401, text: ITVIEC_APPLY_MARKERS.RECHECK_BEFORE_SUBMIT } });
+                  const rcEnv = evalHookScript(session, profileDir, localOrigin, rcPre, 'RECHECK_BEFORE_SUBMIT');
+                  rh('post', { session_id: `s-${name}`, tool_use_id: '11', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: rcPre.hookSpecificOutput.updatedInput, tool_response: chromeResponse(rcEnv, 401) });
+
+                  const smPre = rh('pre', { session_id: `s-${name}`, tool_use_id: '12', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 401, text: ITVIEC_APPLY_MARKERS.SUBMIT_FORM } });
+                  const smEnv = evalHookScript(session, profileDir, localOrigin, smPre, 'SUBMIT_FORM');
+                  rh('post', { session_id: `s-${name}`, tool_use_id: '12', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: smPre.hookSpecificOutput.updatedInput, tool_response: chromeResponse(smEnv, 401) });
+
+                  await waitForUrlMatch(session, profileDir, '/job-apply/thanks/987654');
+
+                  const cPre = rh('pre', { session_id: `s-${name}`, tool_use_id: '13', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 401, text: ITVIEC_APPLY_MARKERS.READ_CONFIRMATION } });
+                  const cEnv = evalHookScript(session, profileDir, localOrigin, cPre, 'READ_CONFIRMATION');
+                  rh('post', { session_id: `s-${name}`, tool_use_id: '13', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: cPre.hookSpecificOutput.updatedInput, tool_response: chromeResponse(cEnv, 401) });
+
+                  const navFbPre = rh('pre', { session_id: `s-${name}`, tool_use_id: '14', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 401, url: `https://itviec.com${JOB_PATH}` } });
+                  assert.equal(navFbPre.hookSpecificOutput.permissionDecision, 'allow');
+                  runAb(session, profileDir, ['open', `${localOrigin}${JOB_PATH}`]);
+                  rh('post', { session_id: `s-${name}`, tool_use_id: '14', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 401, url: `https://itviec.com${JOB_PATH}` }, tool_response: {} });
+
+                  const reads = ['similar-job-mark', 'no-mark'].includes(postJobPageState) ? 4 : 1;
+                  for (let r = 1; r <= reads; r += 1) {
+                    const jpPre = rh('pre', { session_id: `s-${name}`, tool_use_id: `jp-${r}`, tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 401, text: ITVIEC_APPLY_MARKERS.READ_JOB_PAGE_CONFIRMATION } });
+                    const jpEnv = evalHookScript(session, profileDir, localOrigin, jpPre, `READ_JOB_PAGE_${r}`);
+                    rh('post', { session_id: `s-${name}`, tool_use_id: `jp-${r}`, tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: jpPre.hookSpecificOutput.updatedInput, tool_response: chromeResponse(jpEnv, 401) });
+                  }
+
+                  rh('pre', { session_id: `s-${name}`, tool_use_id: 'close', tool_name: 'mcp__claude-in-chrome__tabs_close_mcp', tool_input: { tabId: 401 } });
+                  rh('post', { session_id: `s-${name}`, tool_use_id: 'close', tool_name: 'mcp__claude-in-chrome__tabs_close_mcp', tool_input: { tabId: 401 }, tool_response: {} });
+                });
+                return driver.child;
+              },
+            });
+          },
+        });
+        if (driver?.getError()) throw driver.getError();
+
+        const stats = await fetchServerStats(localOrigin);
+        assert.equal(stats.postCount, 1);
+        assert.equal(outcome.result.afterSubmitAddress, 'https://itviec.com/job-apply/thanks/<id>');
+        assert.equal(outcome.result.outcome, expectOutcome);
+        if (expectOutcome === 'sent') {
+          assert.equal(outcome.exitCode, 0);
+          assert.equal(outcome.result.confirmationSource, 'job-page');
+          assert.equal(listPending(home).pending.length, 0);
+          assert.equal(existsSync(join(subDir, DIALOG_OUTLINE_FILE)), false);
+          const appsDoc = readDocument(home, 'applications');
+          const appRec = appsDoc.applications.find((a) => a.jobId === jobId);
+          assert.equal(appRec?.confirmationSource, 'job-page');
+        } else {
+          assert.equal(outcome.exitCode, 3);
+          assert.equal(listPending(home).pending.length, 1);
+          assert.equal(existsSync(join(subDir, DIALOG_OUTLINE_FILE)), true);
+          if (expectCheck) {
+            assert.ok(outcome.result.failedChecks.includes(expectCheck), `expected ${expectCheck} in ${JSON.stringify(outcome.result.failedChecks)}`);
+          }
+        }
+        return { home, jobId };
+      });
+    }
+
+    await runUnknownAfterSubmitScenario({
+      name: 'unknown-after-submit-confirmed-today',
+      postJobPageState: 'confirmed-today',
+      expectOutcome: 'sent',
+    });
+    await runUnknownAfterSubmitScenario({
+      name: 'unknown-after-submit-old-date',
+      postJobPageState: 'old-date',
+      expectOutcome: 'unconfirmed',
+      expectCheck: 'job-page-applied-date-mismatch',
+    });
+    await runUnknownAfterSubmitScenario({
+      name: 'unknown-after-submit-similar-job-mark',
+      postJobPageState: 'similar-job-mark',
+      expectOutcome: 'unconfirmed',
+      expectCheck: 'job-page-unconfirmed',
+    });
+    await runUnknownAfterSubmitScenario({
+      name: 'unknown-after-submit-no-mark',
+      postJobPageState: 'no-mark',
+      expectOutcome: 'unconfirmed',
+      expectCheck: 'job-page-unconfirmed',
+    });
+    await runUnknownAfterSubmitScenario({
+      name: 'unknown-after-submit-wall',
+      postJobPageState: 'wall-signin',
+      expectOutcome: 'unconfirmed',
+      expectCheck: 'page-wall-sign-in',
+    });
+
+    await t.test('pending check Chromium rehearsal: miss leaves pending untouched, hit settles as sent', async () => {
+      const caseRoot = join(workspace, 'pending-check-rehearsal');
+      mkdirSync(caseRoot, { recursive: true });
+      const nowIso = '2026-12-27T00:00:00.000Z';
+      const { home, jobId } = seedHome(caseRoot, { now: nowIso });
+      updateDocument(home, 'pending', (doc) => {
+        doc.pending = [
+          {
+            jobId,
+            accountEmail: 'jane@example.com',
+            source: 'itviec',
+            title: 'Backend Developer (NodeJS, PostgreSQL)',
+            company: 'GeoIntegrate',
+            url: `https://itviec.com${JOB_PATH}`,
+            localDate: '2026-12-27',
+            submittedAt: nowIso,
+            mode: 'assisted',
+            identityKeys: [jobId],
+            evidence: { folder: `submissions/${jobId}`, files: [] },
+          },
+        ];
+      });
+
+      const runRealCheck = (pageState) => checkPendingItviecAttended(home, jobId, {
+        live: true,
+        now: '2026-12-27T08:00:00.000Z',
+        timeZone: 'Asia/Ho_Chi_Minh',
+        env: {},
+        platform: 'darwin',
+        execVersion: () => ({ status: 0, stdout: '2.1.358 (Claude Code)' }),
+        hostCheck: () => ({ ok: true }),
+        jobPageConfirmWaitMs: 0,
+        runClaude: async ({ env }) => {
+          await resetServerSubmission(localOrigin, { jobPageState: pageState });
+          const policyPath = env.CV_APPLY_ITVIEC_PENDING_POLICY;
+          const rh = (ph, pay) => runItviecPendingCheckHook({ phase: ph, stdinText: JSON.stringify(pay), env: { CV_APPLY_ITVIEC_PENDING_POLICY: policyPath }, nowMs: () => Date.parse('2026-12-27T08:00:00.000Z') });
+          rh('pre', { session_id: 's-pcr', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true } });
+          rh('post', { session_id: 's-pcr', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true }, tool_response: {} });
+          rh('pre', { session_id: 's-pcr', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {} });
+          rh('post', { session_id: 's-pcr', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {}, tool_response: { tabId: 501 } });
+          rh('pre', { session_id: 's-pcr', tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 501, url: `https://itviec.com${JOB_PATH}` } });
+          runAb(session, profileDir, ['open', `${localOrigin}${JOB_PATH}`]);
+          rh('post', { session_id: 's-pcr', tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 501, url: `https://itviec.com${JOB_PATH}` }, tool_response: {} });
+          const reads = pageState === 'no-mark' ? 4 : 1;
+          for (let r = 1; r <= reads; r += 1) {
+            const jpPre = rh('pre', { session_id: 's-pcr', tool_use_id: `jp-${r}`, tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 501, text: ITVIEC_APPLY_MARKERS.READ_JOB_PAGE_CONFIRMATION } });
+            const jpEnv = evalHookScript(session, profileDir, localOrigin, jpPre, `PENDING_CHECK_${r}`);
+            rh('post', { session_id: 's-pcr', tool_use_id: `jp-${r}`, tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: jpPre.hookSpecificOutput.updatedInput, tool_response: chromeResponse(jpEnv, 501) });
+          }
+          rh('pre', { session_id: 's-pcr', tool_use_id: 'close', tool_name: 'mcp__claude-in-chrome__tabs_close_mcp', tool_input: { tabId: 501 } });
+          rh('post', { session_id: 's-pcr', tool_use_id: 'close', tool_name: 'mcp__claude-in-chrome__tabs_close_mcp', tool_input: { tabId: 501 }, tool_response: {} });
+          return { status: 0, signal: null, timedOut: false, outputOverflow: false, stdout: JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'done' }), stderr: '' };
+        },
+      });
+
+      const missOut = await runRealCheck('no-mark');
+      assert.equal(missOut.exitCode, 3);
+      assert.equal(missOut.result.settled, false);
+      assert.equal(listPending(home).pending.length, 1);
+
+      const hitOut = await runRealCheck('confirmed-today');
+      assert.equal(hitOut.exitCode, 0);
+      assert.equal(hitOut.result.settled, true);
+      assert.equal(hitOut.result.confirmationSource, 'job-page');
+      assert.equal(listPending(home).pending.length, 0);
+      assert.equal(readDocument(home, 'applications').applications.find((a) => a.jobId === jobId)?.confirmationSource, 'job-page');
     });
   });
 }

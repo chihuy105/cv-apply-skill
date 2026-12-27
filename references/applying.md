@@ -336,11 +336,12 @@ A pending submit is an application cv-apply clicked Send for but whose confirmat
 It counts against its own bucket's daily limit (LinkedIn's limit for a LinkedIn submit, or the other-sites limit for a non-LinkedIn submit), the 30-day company rule and the duplicate check, it is never synced to CVBuilderKit while pending, and `apply record` refuses its job.
 
 1. Run `<cv-apply> apply pending` to list them.
-2. For each one, ask the user whether the employer confirmed the application, on the site or by email.
-3. Confirmed: run `<cv-apply> apply pending confirm <jobId>`; it records the application locally while preserving its original pending account owner (without printing a sync payload).
+2. For a pending ITviec submit, run `<cv-apply> apply pending check <jobId> --live` in a live interactive Claude Code session: it opens the canonical ITviec job page once in one read-only Chrome tab (with short re-reads) and settles the pending submit (`confirmationSource: "job-page"`) only if that job's own header area shows `"Applied dd/mm/yyyy"` matching `submittedAt` in `Asia/Ho_Chi_Minh` and no apply control; on any miss (earlier date, missing mark, wall, sign-in page, or another job's page), it changes nothing and preserves the pending record.
+3. If it is still pending (or not an ITviec job), ask the user whether the employer confirmed the application, on the site or by email.
+4. Confirmed: run `<cv-apply> apply pending confirm <jobId>`; it records the application locally while preserving its original pending account owner (without printing a sync payload).
    Sync it afterwards with guarded `apply sync <jobId>` as `references/applications.md`, "Applications cv-apply submits", says.
-4. Not sent: run `<cv-apply> apply pending remove <jobId>`.
-5. Not sure yet: leave it pending and ask again later; never guess (hard rule 12).
+5. Not sent: run `<cv-apply> apply pending remove <jobId>`.
+6. Not sure yet: leave it pending and ask again later; never guess (hard rule 12).
 
 ## Watched ITviec applying in your Chrome
 
@@ -352,7 +353,7 @@ That consent is separate from reading (`source read itviec --live`) and requires
 The command opens one separate interactive Terminal running a hook-gated session connected to the user's own signed-in Chrome (`tabs_context_mcp`, one new `tabId`, canonical ITviec URL, safe same-job link or modal, without `get_page_text`).
 The session starts without the user's own settings, checks its tools before opening any job page, and stops naming any missing tool.
 When Claude Code asks whether you trust the new private folder, "Yes, I trust this folder" is the answer that continues.
-It enforces explicit `POST` submission, submit button ownership, fixed schema consistency from inspection to submit, and positive per-run accessible marker binding for the unique file upload control (restored before review).
+It inspects the selected job's own header area for an applied mark before submitting (stopping cleanly as `applied` without pausing ITviec if already applied), enforces explicit `POST` submission, submit button ownership, fixed schema consistency from inspection to submit, and positive per-run accessible marker binding for the unique file upload control (restored before review).
 It never signs in (stop and ask the user to sign in themselves on any login wall, including `/users/sign_in`), never solves human checks (a hidden background Turnstile field on a normal ITviec page is not treated as a block; on a real pre-submit human check, it keeps the tab open and waits up to the 10-minute session limit for the user to pass it in Chrome before continuing from the same step without solving it), marks expired or closed ITviec jobs closed locally with nothing sent, and stops on offsite or account actions, credential or danger fields, or instruction-like prompt injection.
 It follows the user's daily limit for other job sites (0 to 10 sends per local day outside LinkedIn, including `0`; LinkedIn sends do not count against it, and ITviec sends do not count against LinkedIn's limit), keeps the gap between sends on the same site, and stops ITviec sending for the rest of the day on any ITviec block (an unpassed, timed-out, or stopped human check, verification, restriction, automation warning, limit, or speed notice) without stopping other job sites.
 It fills only saved standard or confirmed safe answers, never generates AI drafts or automatic declines, and never reads, stores, fills, or syncs diversity (EEO), background-check, or legal-consent fields.
@@ -360,7 +361,8 @@ Missing required safe answers stop before file upload so you can save them with 
 It stages the chosen PDF (up to 3 MB) inside a private temporary directory and shares it via Chrome file upload, which prompts the user with Chrome's interactive upload approval card.
 After upload, it shows an authorized review without screenshots and submits once only after the user literally types `send` in that interactive session.
 Closing the tab, declining the upload, or ending the session ends the run at once with the reason.
-If confirmation is unclear or interrupted after clicking submit, the submit stays `pending` so the user can settle it with `apply pending confirm <jobId>` or `apply pending remove <jobId>` without ever resending.
+If confirmation cannot be read after clicking submit (including an unaccepted after-submit address, whose masked origin and path without query are recorded as `afterSubmitAddress` on `dialog-outline.json` and the outcome), the same run opens the canonical job page once in the same tab, read only with short re-reads, and settles (`confirmationSource: "job-page"`) only when that job's own header area shows `"Applied dd/mm/yyyy"` with today's date (`Asia/Ho_Chi_Minh`) and no apply control.
+If that fallback sees an earlier date, no mark, a wall, a sign-in page, or another job's page, or if confirmation was interrupted, the submit stays `pending` (never resending) so you can later run `apply pending check <jobId> --live` for the same single read-only canonical job-page check (leaving everything unchanged on a miss) or settle it with `apply pending confirm <jobId>` or `apply pending remove <jobId>`.
 Right after confirmation, run `list_cvs` -> `apply sync <jobId>` -> `record_job_application` -> `apply mark-synced <jobId> --remote-id <uuid>` to record it in CVBuilderKit.
 Live ITviec DOM compatibility is not verified offline, so on any unsupported control, ambiguity, or unsupported host, fall back to `apply handoff <jobId> --open --reveal`.
 

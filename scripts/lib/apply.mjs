@@ -2522,14 +2522,22 @@ export function completeSubmit(home, { jobId, confirmationText = null, confirmed
       }
     }
     const evidence = { folder, files };
-    const how = confirmedBy === 'screen' ? 'confirmed on screen' : 'confirmed by the user';
+    const how = confirmedBy === 'screen'
+      ? 'confirmed on screen'
+      : confirmedBy === 'job-page'
+        ? 'confirmed on the job page'
+        : 'confirmed by the user';
     const aiCount = Number.isInteger(pending.aiAnswers) ? pending.aiAnswers : 0;
     const ai = aiCount === 0 ? '' : aiCount === 1 ? ', with one AI-written answer' : `, with ${aiCount} AI-written answers`;
     const noCvNote = pending.cvAttached === false ? ', with no CV attached (LinkedIn profile and contact details only)' : '';
     const notes = pending.mode === 'auto'
       ? `Submitted by cv-apply on ${pending.localDate} in unattended mode, ${how}${ai}${noCvNote}.`
       : `Submitted by cv-apply on ${pending.localDate}, ${how}${ai}${noCvNote}.`;
-    const { entry } = addSubmittedApplication(jobsDoc, appsDoc, { ...pending, evidence }, { notes, now });
+    const { entry } = addSubmittedApplication(jobsDoc, appsDoc, { ...pending, evidence }, {
+      notes,
+      now,
+      confirmationSource: confirmedBy === 'job-page' ? 'job-page' : null,
+    });
     pendingDoc.pending.splice(index, 1);
     const doneKeys = new Set([canonicalId, rawId, ...(pending.routeJobId ? [pending.routeJobId] : []), ...(Array.isArray(pending.identityKeys) ? pending.identityKeys : [])]);
     pendingDoc.holds = holdList(pendingDoc).filter((hold) => !holdKeys(hold).some((key) => doneKeys.has(key)));

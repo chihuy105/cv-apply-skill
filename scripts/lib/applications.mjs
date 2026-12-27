@@ -1085,7 +1085,7 @@ export function recordApplication(home, input, { now = new Date().toISOString(),
   return recorded;
 }
 
-export function addSubmittedApplication(jobsDoc, appsDoc, pending, { notes, now }) {
+export function addSubmittedApplication(jobsDoc, appsDoc, pending, { notes, now, confirmationSource = null }) {
   const job = findCanonicalJob(jobsDoc.jobs ?? {}, pending.jobId);
   if (job) {
     job.status = 'applied';
@@ -1121,6 +1121,7 @@ export function addSubmittedApplication(jobsDoc, appsDoc, pending, { notes, now 
     evidence: pending.evidence ?? null,
     status: 'applied',
     notes: typeof notes === 'string' ? scrubSecretsFromText(notes) : notes,
+    ...(typeof confirmationSource === 'string' && confirmationSource ? { confirmationSource } : {}),
     ...(pending.inbox && typeof pending.inbox === 'object' ? { inbox: { ...pending.inbox } } : {}),
     remoteId: null,
     syncedAt: null,
