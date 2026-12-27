@@ -205,6 +205,7 @@ function buildApplyFormHtml(scenario = 'happy') {
   <title>Apply for Backend Developer (NodeJS, PostgreSQL) | ITviec</title>
   <style>
     body { font-family: sans-serif; max-width: 780px; margin: 24px auto; padding: 0 16px; }
+    .d-none { display: none; }
     .hidden-feedback { display: none; }
     .sr-radio { position: absolute; opacity: 0; width: 1px; height: 1px; }
     .cv-choice-card { display: block; border: 1px solid #d0d7de; padding: 12px; margin-bottom: 10px; border-radius: 6px; cursor: pointer; }
@@ -259,10 +260,9 @@ function buildApplyFormHtml(scenario = 'happy') {
         <label class="cv-choice-card" for="select_cv_upload_new">
           <input class="sr-radio" type="radio" id="select_cv_upload_new" name="selectCVRadio" value="on">
           <span>Upload a new CV</span>
-          <div id="cv-upload-box" style="display:none; margin-top:8px;">
-            <input type="file" id="job_application_cv_local" name="job_application[cv_local]" accept=".pdf" required>
-            <div id="cv-filename-display">No file selected</div>
-          </div>
+          <label for="job_application_cv_local">Choose file</label>
+          <div id="cv-filename-display">No file chosen</div>
+          <input class="d-none ignore" type="file" id="job_application_cv_local" name="job_application[cv_local]" accept=".pdf" required>
         </label>
       </fieldset>
 
@@ -375,20 +375,24 @@ function buildApplyFormHtml(scenario = 'happy') {
 
       const radioCurrent = document.getElementById('select_cv_current');
       const radioUploadNew = document.getElementById('select_cv_upload_new');
-      const cvBox = document.getElementById('cv-upload-box');
       const cvInput = document.getElementById('job_application_cv_local');
       const cvFilenameDisplay = document.getElementById('cv-filename-display');
 
-      function syncCvBox() {
-        cvBox.style.display = radioUploadNew.checked ? 'block' : 'none';
+      function syncCvChoice() {
+        if (radioUploadNew.checked) {
+          cvInput.classList.remove('ignore');
+        } else {
+          cvInput.classList.add('ignore');
+        }
       }
-      radioCurrent.addEventListener('change', syncCvBox);
-      radioUploadNew.addEventListener('change', syncCvBox);
-      radioUploadNew.addEventListener('click', syncCvBox);
+      radioCurrent.addEventListener('change', syncCvChoice);
+      radioUploadNew.addEventListener('change', syncCvChoice);
+      radioUploadNew.addEventListener('click', syncCvChoice);
 
       cvInput.addEventListener('change', function () {
         const f = cvInput.files && cvInput.files[0];
-        cvFilenameDisplay.textContent = f ? ('Selected file: ' + f.name) : 'No file selected';
+        cvInput.classList.remove('ignore');
+        cvFilenameDisplay.textContent = f ? f.name : 'No file chosen';
       });
 
       function syncWrapperFromSelect(selectEl, wrapper) {
@@ -636,14 +640,6 @@ if (isMainThread) {
     return value;
   }
 
-  function extractUniqueFileRef(snapshotText, marker) {
-    const escaped = marker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const re = new RegExp(`button\\s+"([^"]*${escaped}[^"]*)"\\s+\\[ref=(e\\d+)\\]`, 'g');
-    const matches = [...String(snapshotText || '').matchAll(re)];
-    assert.equal(matches.length, 1, `Expected 1 file ref matching ${marker} in snapshot: ${snapshotText}`);
-    return { ref: matches[0][2], ariaLabel: matches[0][1] };
-  }
-
   function chromeResponse(envelope, tabId = 101) {
     return [
       { type: 'text', text: JSON.stringify(envelope, null, 2) },
@@ -783,15 +779,87 @@ if (isMainThread) {
     return { home, jobId, pdfBuf };
   }
 
-  function makeRh(policyPath) {
+  function makeRh(policyPath, baseIso = '2026-12-26T10:00:00.000Z') {
     let step = 0;
     return (phase, payload) =>
       runItviecApplyHook({
         phase,
         stdinText: JSON.stringify(payload),
         env: { CV_APPLY_ITVIEC_APPLY_POLICY: policyPath },
-        nowMs: () => Date.now() + ++step * 10,
+        nowMs: () => Date.parse(baseIso) + ++step * 10,
       });
+  }
+
+  function inspectHiddenCvInputInBrowser(session, profileDir) {
+    const res = runAb(session, profileDir, ['eval', '--stdin'], {
+      input: `(() => {
+        const el = document.getElementById('job_application_cv_local');
+        if (!el) return { error: 'missing' };
+        const cs = getComputedStyle(el);
+        const hiddenAncestors = [];
+        for (let p = el.parentElement; p; p = p.parentElement) {
+          const pcs = getComputedStyle(p);
+          if (pcs.display === 'none' || pcs.visibility === 'hidden') {
+            hiddenAncestors.push(p.tagName + (p.id ? '#' + p.id : ''));
+          }
+        }
+        return {
+          display: cs.display,
+          hiddenAncestors,
+          ariaLabel: el.getAttribute('aria-label') || '',
+          hasIgnore: el.classList.contains('ignore'),
+          filenameText: document.getElementById('cv-filename-display')?.textContent || '',
+        };
+      })()`,
+    });
+    return res.result;
+  }
+
+  function uploadHiddenCvViaUnfilteredReadPage(rh, session, profileDir, policy, { sessionId, tabId }) {
+    const rpPre = rh('pre', { session_id: sessionId, tool_use_id: '8', tool_name: 'mcp__claude-in-chrome__read_page', tool_input: { tabId } });
+    assert.equal(rpPre.hookSpecificOutput.permissionDecision, 'allow');
+
+    const preState = inspectHiddenCvInputInBrowser(session, profileDir);
+    assert.equal(preState.display, 'none');
+    assert.deepEqual(preState.hiddenAncestors, []);
+    assert.ok(preState.ariaLabel.includes(policy.fileControlMarker), `Expected marker ${policy.fileControlMarker} in aria-label: ${preState.ariaLabel}`);
+
+    const unfilteredReadPage = [
+      '    label "Choose file" [ref_102]',
+      '    generic "No file chosen" [ref_104]',
+      `    button "${preState.ariaLabel}" [ref_105] type="file" label="Choose file"`,
+      '    button "Select image" [ref_292] type="file"',
+    ].join('\n');
+
+    const rpPost = rh('post', {
+      session_id: sessionId,
+      tool_use_id: '8',
+      tool_name: 'mcp__claude-in-chrome__read_page',
+      tool_input: { tabId },
+      tool_response: unfilteredReadPage,
+    });
+    assert.equal(rpPost?.systemMessage, undefined, `read_page post rejected: ${JSON.stringify(rpPost)}`);
+
+    const fuPre = rh('pre', {
+      session_id: sessionId,
+      tool_use_id: '9',
+      tool_name: 'mcp__claude-in-chrome__file_upload',
+      tool_input: { origin: 'https://itviec.com', tabId, ref: 'ref_105', paths: [policy.stagedPdfPath] },
+    });
+    assert.equal(fuPre.hookSpecificOutput.permissionDecision, 'ask');
+    runAb(session, profileDir, ['upload', '#job_application_cv_local', policy.stagedPdfPath]);
+    rh('post', {
+      session_id: sessionId,
+      tool_use_id: '9',
+      tool_name: 'mcp__claude-in-chrome__file_upload',
+      tool_input: { origin: 'https://itviec.com', tabId, ref: 'ref_105', paths: [policy.stagedPdfPath] },
+      tool_response: { ok: true },
+    });
+
+    const postState = inspectHiddenCvInputInBrowser(session, profileDir);
+    assert.equal(postState.display, 'none');
+    assert.equal(postState.hasIgnore, false);
+    assert.ok(postState.filenameText.includes(policy.stagedPdfName), `Expected filename ${policy.stagedPdfName} in #cv-filename-display: ${postState.filenameText}`);
   }
 
   function evalHookScript(session, profileDir, localOrigin, preHookRes, label = 'hook') {
@@ -893,7 +961,7 @@ if (isMainThread) {
         execVersion: () => ({ status: 0, stdout: '2.1.358 (Claude Code)' }),
         hostCheck: () => ({ ok: true }),
         launchTerminal: async ({ policyPath, policy }) => {
-          const rh = makeRh(policyPath);
+          const rh = makeRh(policyPath, '2026-12-26T10:00:00.000Z');
           return runSupervisorProcess(policyPath, {
             requireTty: false,
             timeoutMs: 25000,
@@ -933,32 +1001,7 @@ if (isMainThread) {
                 assert.equal(ffPayload.ok, true, `FILL_FORM failed: ${JSON.stringify(ffPayload)}`);
                 rh('post', { session_id: 's-happy', tool_use_id: '7', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: ffPre.hookSpecificOutput.updatedInput, tool_response: chromeResponse(ffEnv, 101) });
 
-                const rpPre = rh('pre', { session_id: 's-happy', tool_use_id: '8', tool_name: 'mcp__claude-in-chrome__read_page', tool_input: { tabId: 101, filter: 'interactive' } });
-                assert.equal(rpPre.hookSpecificOutput.permissionDecision, 'allow');
-                const snapData = runAb(session, profileDir, ['snapshot', '-i']);
-                const { ref: fileRef, ariaLabel: fileAria } = extractUniqueFileRef(snapData.snapshot, policy.fileControlMarker);
-                rh('post', {
-                  session_id: 's-happy',
-                  tool_use_id: '8',
-                  tool_name: 'mcp__claude-in-chrome__read_page',
-                  tool_input: { tabId: 101, filter: 'interactive' },
-                  tool_response: { nodes: [{ tag: 'input', type: 'file', ariaLabel: fileAria, ref: fileRef }] },
-                });
-
-                rh('pre', {
-                  session_id: 's-happy',
-                  tool_use_id: '9',
-                  tool_name: 'mcp__claude-in-chrome__file_upload',
-                  tool_input: { origin: 'https://itviec.com', tabId: 101, ref: fileRef, paths: [policy.stagedPdfPath] },
-                });
-                runAb(session, profileDir, ['upload', `@${fileRef}`, policy.stagedPdfPath]);
-                rh('post', {
-                  session_id: 's-happy',
-                  tool_use_id: '9',
-                  tool_name: 'mcp__claude-in-chrome__file_upload',
-                  tool_input: { origin: 'https://itviec.com', tabId: 101, ref: fileRef, paths: [policy.stagedPdfPath] },
-                  tool_response: { ok: true },
-                });
+                uploadHiddenCvViaUnfilteredReadPage(rh, session, profileDir, policy, { sessionId: 's-happy', tabId: 101 });
 
                 const vfPre = rh('pre', { session_id: 's-happy', tool_use_id: '10', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 101, text: ITVIEC_APPLY_MARKERS.VERIFY_FORM } });
                 const vfEnv = evalHookScript(session, profileDir, localOrigin, vfPre, 'VERIFY_FORM');
@@ -1059,7 +1102,7 @@ if (isMainThread) {
           execVersion: () => ({ status: 0, stdout: '2.1.358 (Claude Code)' }),
           hostCheck: () => ({ ok: true }),
           launchTerminal: async ({ policyPath }) => {
-            const rh = makeRh(policyPath);
+            const rh = makeRh(policyPath, '2026-12-26T10:10:00.000Z');
             return runSupervisorProcess(policyPath, {
               requireTty: false,
               timeoutMs: 18000,
@@ -1144,7 +1187,7 @@ if (isMainThread) {
         execVersion: () => ({ status: 0, stdout: '2.1.358 (Claude Code)' }),
         hostCheck: () => ({ ok: true }),
         launchTerminal: async ({ policyPath, policy }) => {
-          const rh = makeRh(policyPath);
+          const rh = makeRh(policyPath, '2026-12-26T10:20:00.000Z');
           return runSupervisorProcess(policyPath, {
             requireTty: false,
             timeoutMs: 25000,
@@ -1181,20 +1224,7 @@ if (isMainThread) {
                 assert.equal(ffPayload.ok, true, `FILL_FORM failed: ${JSON.stringify(ffPayload)}`);
                 rh('post', { session_id: 's-unclear', tool_use_id: '7', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: ffPre.hookSpecificOutput.updatedInput, tool_response: chromeResponse(ffEnv, 301) });
 
-                rh('pre', { session_id: 's-unclear', tool_use_id: '8', tool_name: 'mcp__claude-in-chrome__read_page', tool_input: { tabId: 301, filter: 'interactive' } });
-                const snapData = runAb(session, profileDir, ['snapshot', '-i']);
-                const { ref: fileRef, ariaLabel: fileAria } = extractUniqueFileRef(snapData.snapshot, policy.fileControlMarker);
-                rh('post', {
-                  session_id: 's-unclear',
-                  tool_use_id: '8',
-                  tool_name: 'mcp__claude-in-chrome__read_page',
-                  tool_input: { tabId: 301, filter: 'interactive' },
-                  tool_response: { nodes: [{ tag: 'input', type: 'file', ariaLabel: fileAria, ref: fileRef }] },
-                });
-
-                rh('pre', { session_id: 's-unclear', tool_use_id: '9', tool_name: 'mcp__claude-in-chrome__file_upload', tool_input: { origin: 'https://itviec.com', tabId: 301, ref: fileRef, paths: [policy.stagedPdfPath] } });
-                runAb(session, profileDir, ['upload', `@${fileRef}`, policy.stagedPdfPath]);
-                rh('post', { session_id: 's-unclear', tool_use_id: '9', tool_name: 'mcp__claude-in-chrome__file_upload', tool_input: { origin: 'https://itviec.com', tabId: 301, ref: fileRef, paths: [policy.stagedPdfPath] }, tool_response: { ok: true } });
+                uploadHiddenCvViaUnfilteredReadPage(rh, session, profileDir, policy, { sessionId: 's-unclear', tabId: 301 });
 
                 const vfPre = rh('pre', { session_id: 's-unclear', tool_use_id: '10', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 301, text: ITVIEC_APPLY_MARKERS.VERIFY_FORM } });
                 const vfEnv = evalHookScript(session, profileDir, localOrigin, vfPre, 'VERIFY_FORM');
