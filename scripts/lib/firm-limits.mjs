@@ -757,6 +757,34 @@ export function evaluateWorkRightLimit({ job, profile, description = null } = {}
   return result(res.status, { cause: res.cause, countries: res.countries, regions: res.regions }, reason);
 }
 
+// Where the profile accepts going to an office: the places listed for its hybrid and
+// on-site work types. null countries/cities mean the profile lists none, so the
+// applicant's own countries and city apply.
+export function attendancePlacesFor(profile) {
+  const search = profile?.search;
+  const types = (Array.isArray(search?.workTypes) ? search.workTypes : []).filter((t) => t === 'hybrid' || t === 'onsite');
+  const countries = new Set();
+  const cities = new Set();
+  let countriesListed = false;
+  let citiesListed = false;
+  for (const type of types) {
+    const c = workTypeCountriesFor(search, type);
+    if (c !== null) {
+      countriesListed = true;
+      for (const code of c) countries.add(String(code).trim().toUpperCase());
+    }
+    const k = workTypeCitiesFor(search, type);
+    if (k !== null) {
+      citiesListed = true;
+      for (const city of k) cities.add(city);
+    }
+  }
+  return {
+    countries: countriesListed ? [...countries] : null,
+    cities: citiesListed ? [...cities] : null,
+  };
+}
+
 export function evaluatePresenceLimit({ job, profile, description = null, applicantLocation = null, workRightsCheck = null } = {}) {
   const raw = profile?.search?.workRightCountries;
   const fromWorkRights = Array.isArray(raw)
@@ -778,7 +806,7 @@ export function evaluatePresenceLimit({ job, profile, description = null, applic
   });
   if (own.length === 0) return result('not-set', null, null, false);
 
-  const res = evaluatePresence({ job, description, ownCountries: own, applicantLocation, acceptedTimezones });
+  const res = evaluatePresence({ job, description, ownCountries: own, applicantLocation, acceptedTimezones, attendance: attendancePlacesFor(profile) });
   if (res.status === 'pass') return result('pass', { cause: null, countries: [], regions: [] });
 
   const wrObserved = workRightsCheck?.observed;
@@ -812,6 +840,16 @@ export function evaluatePresenceLimit({ job, profile, description = null, applic
     reason = `This job title names ${places}, and your saved location and work countries are ${ownText}; check with the user whether someone in ${ownText} can take it.`;
   } else if (res.cause === 'client') {
     reason = `This job mentions clients or partners in ${places}, and your saved location and work countries are ${ownText}; check with the user whether someone in ${ownText} can take it.`;
+  }
+
+  if (res.status === 'fail') {
+    const attend = attendancePlacesFor(profile);
+    const acceptedText = attend.countries !== null && attend.countries.length > 0
+      ? formatCountryNames(attend.countries, 'or')
+      : ownText;
+    const where = places || 'another place';
+    reason = `This job asks for office attendance, onsite work or relocation in ${where}, and the search profile accepts it only in ${attend.cities !== null && attend.cities.length > 0 ? joinList(attend.cities.map((c) => canonicalCityLabel(c) || c), 'or') : acceptedText}.`;
+    return result('fail', { cause: res.cause, countries: res.countries, regions: res.regions }, reason);
   }
 
   return result('unknown', { cause: res.cause, countries: res.countries, regions: res.regions }, reason);
@@ -1153,6 +1191,44 @@ export function evaluateWorkTypeLimit(job, profile, limits = normalizeFirmLimits
   }
   const textConflict = detectWorkTypeTextConflict({ job, description });
   if (textConflict) {
+    // A remote card whose text states hybrid or on-site work, in a place the profile
+    // does not accept for that work type, is a skip rather than a question.
+    for (const textType of textConflict.textWorkTypes) {
+      if (!wanted.includes(textType)) continue;
+      const typeText = WORK_TYPE_WORDS[textType] ?? textType;
+      const placeCountries = workTypeCountriesFor(profile?.search, textType);
+      const placeCities = workTypeCitiesFor(profile?.search, textType);
+      let outside = null;
+      if (placeCountries !== null && placeCountries.length > 0) {
+        const res = evaluateWorkTypePlace({ location: job.location, description: null, workType: textType, allowedCountries: placeCountries });
+        if (res.status === 'fail' && res.countries.length > 0) {
+          outside = { where: formatCountryNames(res.countries, 'and'), allowed: formatCountryNames(placeCountries, 'or') };
+        }
+      }
+      if (!outside && placeCities !== null && placeCities.length > 0) {
+        const res = evaluateWorkTypeCities({ location: job.location, description: null, workType: textType, allowedCities: placeCities });
+        if (res.status === 'fail' && res.cities.length > 0) {
+          outside = {
+            where: joinList(res.cities.map((c) => c.label), 'and'),
+            allowed: joinList(placeCities.map((c) => canonicalCityLabel(c) || c), 'or'),
+          };
+        }
+      }
+      if (outside) {
+        return {
+          dimension: 'workType',
+          firm: true,
+          conflict: false,
+          status: 'fail',
+          requested: wanted,
+          observed: job.workType,
+          textWorkTypes: textConflict.textWorkTypes,
+          textEvidence: textConflict.statement,
+          assumptions: [],
+          reason: `This job card says remote, but its text states ${typeText} work ("${textConflict.statement}") in ${outside.where}, and the search profile accepts ${typeText} jobs only in ${outside.allowed}.`,
+        };
+      }
+    }
     return {
       dimension: 'workType',
       firm: true,
@@ -1261,6 +1337,7 @@ export function evaluateFirmLimits({
     ...otherChecks.filter((c) => c.firm && (c.status === 'fail' || c.status === 'unknown')),
     ...(levelCheck.firm && levelCheck.status === 'fail' ? [levelCheck] : []),
     ...(workRightsCheck.firm && workRightsCheck.status === 'fail' ? [workRightsCheck] : []),
+    ...(presenceCheck.firm && presenceCheck.status === 'fail' ? [presenceCheck] : []),
     ...(jobRulesCheck.firm && jobRulesCheck.status === 'fail' ? [jobRulesCheck] : []),
   ];
 
@@ -1365,7 +1442,8 @@ export function searchRuleIssue(job, profile, { description = null, priorities =
     const workTypeCheck = evaluateWorkTypeLimit(cleanJob, profile, normalizeFirmLimits(profile), { description });
     const levelCheck = evaluateExcludedLevels({ job: cleanJob, profile, description });
     const workRightsCheck = evaluateWorkRightLimit({ job: cleanJob, profile, description });
-    for (const check of [workTypeCheck, levelCheck, workRightsCheck]) {
+    const presenceCheck = evaluatePresenceLimit({ job: cleanJob, profile, description, workRightsCheck });
+    for (const check of [workTypeCheck, levelCheck, workRightsCheck, presenceCheck]) {
       if (check.status === 'fail' && check.reason) reasons.push(check.reason);
     }
   }

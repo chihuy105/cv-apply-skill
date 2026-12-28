@@ -1212,7 +1212,7 @@ test('F42: presence check detects foreign onsite, client-site, travel, and reloc
       ownCountries: ['VN'],
       applicantLocation: 'Ho Chi Minh City, Vietnam',
     });
-    assert.equal(res.status, 'unknown', desc);
+    assert.equal(res.status, 'fail', desc);
     assert.equal(res.cause, 'visit', desc);
     assert.deepEqual(res.countries, [expectedCountry], desc);
 
@@ -1224,8 +1224,8 @@ test('F42: presence check detects foreign onsite, client-site, travel, and reloc
       now: NOW,
       timeZone: TZ,
     });
-    assert.equal(limits.hasFailure, false, desc);
-    assert.equal(limits.hasUnknown, true, desc);
+    assert.equal(limits.hasFailure, true, desc);
+    assert.equal(limits.checks.presence.status, 'fail', desc);
     assert.match(limits.checks.presence.reason, new RegExp(expectedName), desc);
   }
 

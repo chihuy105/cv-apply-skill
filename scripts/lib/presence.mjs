@@ -103,7 +103,7 @@ const TITLE_ONLY_FORWARD_FILLERS = new Set([
 ]);
 
 const VISIT_ANCHOR_RE = /\b(?:visits?|visiting|trips?|travel(?:l?ing)?|commut(?:e|ing)|in[\s-]person|on[\s-]?site|onsite|office\s+days?|client[\s-]sites?|customer[\s-]sites?|work(?:ing)?\s+(?:at|from)\s+(?:the\s+|our\s+|a\s+)?(?:(?:client|customer|company|partner|project)(?:'s)?\s+)?(?:office|offices|site|sites|location|locations|hq|headquarters|hub|hubs|campus|premises|studio)|relocat(?:e|ing|ion))\b/gi;
-const VISIT_REQ_SIGNAL_RE = /\b(?:requires?|required|must|needs?\s+to|expected\s+to|will\s+need\s+to|willing(?:ness)?(?:\s+to)?|able\s+to|ability\s+to|available\s+to|ready\s+to|open\s+to|occasional(?:ly)?|regular(?:ly)?|periodic(?:ally)?|monthly|quarterly|weekly|\d+\s+days?\s+(?:a|per)\s+(?:week|month)|(?:once|twice|\d+\s+times?)\s+(?:a|per)\s+(?:week|month|quarter|year))\b/;
+const VISIT_REQ_SIGNAL_RE = /\b(?:requires?|required|must|\d+(?:\s*[-\u2013]\s*\d+)?\s+days?\b[^.;!?]{0,25}?\b(?:on[\s-]?site|onsite|in[\s-]person|in\s+(?:the|our)\s+office)|needs?\s+to|expected\s+to|will\s+need\s+to|willing(?:ness)?(?:\s+to)?|able\s+to|ability\s+to|available\s+to|ready\s+to|open\s+to|occasional(?:ly)?|regular(?:ly)?|periodic(?:ally)?|monthly|quarterly|weekly|\d+\s+days?\s+(?:a|per)\s+(?:week|month)|(?:once|twice|\d+\s+times?)\s+(?:a|per)\s+(?:week|month|quarter|year))\b/;
 const OFFICE_WORD_IN_SENTENCE_RE = /\b(?:office|offices|hq|headquarters|hub|hubs|campus|site|sites|premises|studio|in[\s-]person|on[\s-]?site|onsite|office\s+days?)\b/;
 const STANDALONE_ONSITE_VISIT_RE = /^\s*(?:work(?:ing)?\s+)?(?:on[\s-]?site|onsite)\s+(?:in|at)\b/i;
 const RELOCATE_TO_RE = /\brelocat(?:e|ing|ion)\s+to\b/i;
@@ -504,6 +504,47 @@ function readPlacesBackward(tokens, endIdxExclusive) {
   };
 }
 
+const ATTEND_OFFICE_NOUNS = new Set(['office', 'offices', 'hq', 'headquarters', 'hub', 'hubs', 'campus', 'premises', 'studio']);
+const ATTEND_CUE_RE = /(?:\b(?:work(?:ing)?|attend(?:ing)?|come|coming|go|going|commut(?:e|ing)|be|being|present|sit(?:ting)?|travel(?:l?ing)?|fly(?:ing)?|visit(?:ing)?)|\bdays?(?:\s+(?:a|per)\s+(?:week|month))?|\b(?:once|twice)\s+(?:a|per)\s+(?:week|month))\s+(?:(?:from|to|into|at|in|out\s+of)\s+)?(?:(?:the|our|a|an|one\s+of\s+our|either)\s+)*$/i;
+const ATTEND_SIGNAL_RE = /\b(?:must|required|requires?|mandatory|expected|need(?:s|ed)?\s+to|have\s+to|will|you'll|\d+\s+days?|(?:one|two|three|four|five)\s+days?|(?:once|twice)\s+a|when(?:ever)?\s+(?:needed|required|necessary)|as\s+(?:needed|required)|from\s+time\s+to\s+time|regularly|weekly|monthly|quarterly|occasionally|periodically)\b/i;
+const ATTEND_OPTIONAL_RE = /\b(?:optional(?:ly)?|can|could|may|welcome|free\s+to|feel\s+free|if\s+you\s+(?:like|wish|want|prefer)|your\s+choice|up\s+to\s+you|prefer(?:red)?|not\s+required|no\s+need|(?:or|and\s*\/\s*or)\s+(?:(?:from|at)\s+)?(?:home|anywhere|remotely|remote)|(?:home|anywhere|remotely|remote)\s+or)\b/i;
+const ATTEND_OFFICE_FOLLOW_NOUNS = new Set(['manager', 'managers', 'team', 'teams', 'lead', 'leads', 'head', 'director', 'staff', 'colleagues', 'employees', 'culture', 'party', 'parties', 'events', 'event', 'lunch', 'perks', 'benefits']);
+const ATTEND_HARD_RE = /\b(?:must|required|requires?|mandatory|expected|need(?:s|ed)?\s+to|have\s+to)\b/i;
+
+function readAttendanceOffices(sentence, plain, tokens, isOptionalSentence) {
+  if (!ATTEND_SIGNAL_RE.test(plain)) return [];
+  if (ATTEND_OPTIONAL_RE.test(plain) && !ATTEND_HARD_RE.test(plain)) return [];
+  const out = [];
+  for (let k = 0; k < tokens.length; k += 1) {
+    const tok = tokens[k];
+    if (tok.isPunct || !ATTEND_OFFICE_NOUNS.has(tok.lower)) continue;
+    const bwd = readPlacesBackward(tokens, k);
+    let placesFound = null;
+    let cueEnd = tok.start;
+    let afterOffset = tok.end;
+    if (bwd.consumedFrom < k && (bwd.countries.length > 0 || bwd.regions.length > 0)) {
+      placesFound = { countries: bwd.countries, regions: bwd.regions, places: bwd.places };
+      cueEnd = tokens[bwd.consumedFrom].start;
+    } else if (k + 2 < tokens.length && !tokens[k + 1].isPunct && (tokens[k + 1].lower === 'in' || tokens[k + 1].lower === 'at')) {
+      const fwd = readPresencePlaces(tokens, k + 2, sentence);
+      if (!fwd.isTimeZone && !fwd.orRelocate && (fwd.countries.length > 0 || fwd.regions.length > 0)) {
+        placesFound = { countries: fwd.countries, regions: fwd.regions, places: fwd.places };
+        afterOffset = fwd.afterOffset ?? fwd.lastPlaceEnd ?? tok.end;
+      }
+    }
+    if (!placesFound) continue;
+    const follow = tokens[k + 1];
+    if (follow && !follow.isPunct && ATTEND_OFFICE_FOLLOW_NOUNS.has(follow.lower)) continue;
+    const prefix = sentence.slice(0, cueEnd);
+    const cue = ATTEND_CUE_RE.exec(prefix);
+    if (!cue) continue;
+    if (shouldSkipAnchor(plain, cue.index, cueEnd, afterOffset, tokens, tokenIndexEndingAtOrBefore(tokens, cue.index), true, isOptionalSentence)) continue;
+    if (hasHelpBefore(plain, cue.index)) continue;
+    out.push({ kind: 'visit', countries: placesFound.countries, regions: placesFound.regions, places: placesFound.places, unnamed: false });
+  }
+  return out;
+}
+
 function parsePresenceSentence(sentence) {
   const plain = sentence.toLowerCase();
   if (shouldSkipSentence(sentence, plain)) return [];
@@ -759,6 +800,8 @@ function parsePresenceSentence(sentence) {
       results.push(stmt);
     }
   }
+
+  results.push(...readAttendanceOffices(sentence, plain, tokens, isOptionalSentence));
 
   if (TZ_REQ_SIGNAL_RE.test(plain) && !TZ_OPEN_PHRASE_RE.test(plain)) {
     TZ_ANCHOR_RE.lastIndex = 0;
@@ -1069,6 +1112,7 @@ export function evaluatePresence({
   ownCountries = [],
   applicantLocation = null,
   acceptedTimezones = [],
+  attendance = null,
 } = {}) {
   const own = new Set(
     (Array.isArray(ownCountries) ? ownCountries : [])
@@ -1113,6 +1157,17 @@ export function evaluatePresence({
   ], { includeTimezoneMeta: hasAcceptedTimezones });
   const unmet = [];
 
+  // Places where the profile accepts going to an office (hybrid, on-site, visits).
+  // Without a profile list this is the applicant's own countries and city.
+  const attendCountries = new Set(
+    Array.isArray(attendance?.countries) && attendance.countries.length > 0
+      ? attendance.countries.map((c) => String(c).trim().toUpperCase())
+      : [...own],
+  );
+  const attendCityKeys = Array.isArray(attendance?.cities) && attendance.cities.length > 0
+    ? new Set(attendance.cities.map((c) => canonicalCityKey(c)).filter(Boolean))
+    : null;
+
   for (const stmt of statements) {
     if (stmt.kind === 'based' && stmt.unnamed) {
       unmet.push({ cause: 'unnamed-based', countries: [], regions: [] });
@@ -1142,9 +1197,32 @@ export function evaluatePresence({
       }
       continue;
     }
+    if (stmt.kind === 'visit') {
+      const visitCovered = statementCoversOwn(stmt, attendCountries);
+      let visitCityOk = true;
+      if (visitCovered) {
+        const cityCountries = attendCityKeys ? attendCountries : applicantCountries;
+        const cityPlaces = stmt.places.filter(
+          (place) => place.level === 'city' && resolvePlaceCountries(place.text).some((c) => cityCountries.has(c)),
+        );
+        if (cityPlaces.length > 0) {
+          visitCityOk = cityPlaces.some((place) => {
+            const placeKey = canonicalCityKey(place.text);
+            if (attendCityKeys) return Boolean(placeKey && attendCityKeys.has(placeKey));
+            if (placeKey && applicantCityKeys.has(placeKey)) return true;
+            const placeFold = foldForMatch(place.text);
+            return Boolean(applicantFold && placeFold && applicantFold.includes(placeFold));
+          });
+        }
+      }
+      if (!visitCovered || !visitCityOk) {
+        unmet.push({ cause: 'visit', countries: stmt.countries, regions: stmt.regions, named: true });
+      }
+      continue;
+    }
     const covers = statementCoversOwn(stmt, own);
     let cityOk = true;
-    if (covers && (stmt.kind === 'based' || stmt.kind === 'visit' || stmt.kind === 'title')) {
+    if (covers && (stmt.kind === 'based' || stmt.kind === 'title')) {
       const sameCountryCities = stmt.places.filter(
         (place) => place.level === 'city' && resolvePlaceCountries(place.text).some((c) => applicantCountries.has(c)),
       );
@@ -1166,6 +1244,16 @@ export function evaluatePresence({
     return { status: 'pass', cause: null, countries: [], regions: [] };
   }
 
+  // A named office, visit or relocation outside the accepted places is a skip, not a question.
+  const namedVisits = unmet.filter((u) => u.cause === 'visit' && u.named);
+  if (namedVisits.length > 0) {
+    return {
+      status: 'fail',
+      cause: 'visit',
+      countries: [...new Set(namedVisits.flatMap((u) => u.countries))].sort(),
+      regions: [...new Set(namedVisits.flatMap((u) => u.regions))].sort(),
+    };
+  }
   const cause = CAUSE_PRIORITY.find((c) => unmet.some((u) => u.cause === c)) ?? unmet[0].cause;
   const countries = [...new Set(unmet.flatMap((u) => u.countries))].sort();
   const regions = [...new Set(unmet.flatMap((u) => u.regions))].sort();
