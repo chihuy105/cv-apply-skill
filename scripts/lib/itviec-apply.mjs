@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomBytes, sign, verify } from 'node:crypto';
 import {
   chmodSync,
   closeSync,
@@ -17,7 +17,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, isAbsolute, join, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { isatty } from 'node:tty';
 import { fileURLToPath } from 'node:url';
 import { markJobClosed } from './applications.mjs';
@@ -26,11 +26,13 @@ import {
   DIALOG_OUTLINE_FILE,
   ITVIEC_MAX_PDF_BYTES,
   abortApply,
+  addHold,
   beginSubmit,
   completeSubmit,
   createItviecAttendedContext,
   evaluateSharedGates,
   invalidateSendApproval,
+  parseAutoReview,
   prepareApply,
   readSendApproval,
   recordApplyStop,
@@ -118,7 +120,7 @@ import { employerFileName, isSafePdfName } from './local-cv.mjs';
 import { extractJobApplyTermsNotices } from './linkedin-apply.mjs';
 import { OUTLINE_SPEC, buildOutlineTree, sanitizeOutlinePayload } from './page-outline.mjs';
 import { classifyField, loadForm, questionIdFor, requireJobId, resolveForm, saveForm } from './questions.mjs';
-import { applicantOf } from './settings.mjs';
+import { applicantOf, applySettings } from './settings.mjs';
 import { findCanonicalJob, jobRoutes } from './sources.mjs';
 import {
   UserError,
@@ -146,6 +148,9 @@ export const ITVIEC_CONFIRMATION_TIME_ZONE = 'Asia/Ho_Chi_Minh';
 export const MAX_JOB_PAGE_CONFIRM_READS = 4;
 export const DEFAULT_JOB_PAGE_CONFIRM_WAIT_MS = 1500;
 export const ITVIEC_PENDING_CHECK_TIMEOUT_MS = 120 * 1000;
+export const ITVIEC_UNATTENDED_HOOK_WAIT_SLICE_MS = 15 * 1000;
+export const ITVIEC_UNATTENDED_MAX_APPROVAL_WAIT_CYCLES = 12;
+export const ITVIEC_UNATTENDED_REVIEW_WAIT_MS = 3 * 60 * 1000;
 export const MAX_ITVIEC_APPLY_BYTES = 1024 * 1024;
 const MAX_HOOK_STDIN_BYTES = 256 * 1024;
 const MAX_CONFIRM_READS = 6;
@@ -192,11 +197,13 @@ export const ITVIEC_APPLY_REQUIRED_TOOLS = Object.freeze([
 ]);
 
 export const ITVIEC_APPLY_MARKERS = Object.freeze({
+  HOOK_PROBE: 'CV_APPLY_ITVIEC_HOOK_PROBE',
   INSPECT_JOB: 'CV_APPLY_ITVIEC_INSPECT_JOB',
   OPEN_APPLY_CONTROL: 'CV_APPLY_ITVIEC_OPEN_APPLY_CONTROL',
   INSPECT_FORM: 'CV_APPLY_ITVIEC_INSPECT_FORM',
   FILL_FORM: 'CV_APPLY_ITVIEC_FILL_FORM',
   VERIFY_FORM: 'CV_APPLY_ITVIEC_VERIFY_FORM',
+  WAIT_APPROVAL: 'CV_APPLY_ITVIEC_WAIT_APPROVAL',
   RECHECK_BEFORE_SUBMIT: 'CV_APPLY_ITVIEC_RECHECK_BEFORE_SUBMIT',
   SUBMIT_FORM: 'CV_APPLY_ITVIEC_SUBMIT_FORM',
   READ_CONFIRMATION: 'CV_APPLY_ITVIEC_READ_CONFIRMATION',
@@ -205,7 +212,7 @@ export const ITVIEC_APPLY_MARKERS = Object.freeze({
 
 export const ITVIEC_APPLY_NOTICE = 'When you ask to apply to an ITviec job live, cv-apply opens a separate interactive Terminal window and launches a one-off Claude Code session connected to your own signed-in Google Chrome. It opens one new ITviec tab for this single picked job, inspects the application form, fills only safe confirmed fields, shares your chosen CV PDF through Chrome file upload (which will ask you to allow the file attachment), shows you a review of everything on screen, and submits ONLY after you type send in that session. It never signs in to ITviec (if ITviec asks to sign in, you must sign in yourself) and never solves human checks. You can always use apply handoff to submit manually in your browser instead. Do you accept this for attended ITviec applications in your own Chrome?';
 
-const HANDOFF_FALLBACK_HINT = 'You can apply manually with apply handoff <jobId> --open --reveal instead.';
+export const HANDOFF_FALLBACK_HINT = 'You can apply manually with apply handoff <jobId> --open --reveal instead.';
 const UNSUPPORTED_HOST_MESSAGE = `Attended ITviec applying runs only from a live interactive Claude Code terminal session on macOS with Google Chrome. ${HANDOFF_FALLBACK_HINT}`;
 
 const PROMPT_INJECTION_PATTERNS = [
@@ -238,7 +245,7 @@ const STANDARD_ROLE_RULES = [
 const PLACEHOLDER_OPTION_RE = /^(?:select\s+level|search\s+language|select\s+language|select\s+an?\s+option|chọn\s+trình\s+độ|tìm\s+ngôn\s+ngữ|chọn\s+ngôn\s+ngữ|--\s*select\s*--|choose\s+an?\s+option)$/iu;
 const CONSENT_CHECKBOX_RE = /(?<![\p{L}\p{N}])(?:terms|privacy|policy|agree|consent|certif|attest|acknowledg|gdpr|nda|data\s*protection|arbitrat|điều\s*khoản|chính\s*sách\s*bảo\s*mật|bảo\s*vệ\s*dữ\s*liệu|xử\s*lý\s*dữ\s*liệu\s*cá\s*nhân|đồng\s*ý|chấp\s*thuận|cam\s*kết)(?![\p{L}\p{N}])/iu;
 
-const ITVIEC_CHECK_REASON_CATALOG = Object.freeze({
+export const ITVIEC_CHECK_REASON_CATALOG = Object.freeze({
   'top-frame': 'Page is not the top-level browser frame',
   'frame-and-base': 'Document base address or frame target is unsafe',
   'same-job-url': 'Page address is outside the selected ITviec job and application pages',
@@ -319,6 +326,16 @@ const ITVIEC_CHECK_REASON_CATALOG = Object.freeze({
   'job-page-check-failed': 'Checking the canonical ITviec job page after submit failed',
   'submit-not-confirmed': 'Submit click could not be verified or failed',
   'form-step-failed': 'An ITviec form step failed before completion',
+  'hook-not-loaded': 'Unattended ITviec hook self-check failed to block tool execution',
+  'unexpected-prompt': 'Unattended ITviec session received an unexpected prompt',
+  'approval-forged': 'Unattended ITviec approval signature could not be verified',
+  'approval-mismatch': 'Unattended ITviec approval payload did not match this session',
+  'approval-replayed': 'Unattended ITviec approval was already consumed or had a mismatched nonce',
+  'approval-expired': 'Unattended ITviec approval expired before submit',
+  'review-failed': 'External read-only AI reviewer failed the form readback',
+  'step-timeout': 'An unattended ITviec step timed out before completion',
+  'outer-timeout': 'The unattended ITviec session exceeded its overall timeout',
+  'dry-run-stopped': 'Dry run stopped before submitting as requested',
 });
 
 const FORM_AND_AFTER_MARKERS = new Set([
@@ -332,9 +349,11 @@ const FORM_AND_AFTER_MARKERS = new Set([
 ]);
 
 function markerToStepName(marker) {
+  if (marker === ITVIEC_APPLY_MARKERS.HOOK_PROBE) return 'hook-probe';
   if (marker === ITVIEC_APPLY_MARKERS.INSPECT_FORM) return 'inspect-form';
   if (marker === ITVIEC_APPLY_MARKERS.FILL_FORM) return 'fill-form';
   if (marker === ITVIEC_APPLY_MARKERS.VERIFY_FORM) return 'verify-form';
+  if (marker === ITVIEC_APPLY_MARKERS.WAIT_APPROVAL) return 'wait-approval';
   if (marker === ITVIEC_APPLY_MARKERS.RECHECK_BEFORE_SUBMIT) return 'recheck-before-submit';
   if (marker === ITVIEC_APPLY_MARKERS.SUBMIT_FORM) return 'submit-form';
   if (marker === ITVIEC_APPLY_MARKERS.READ_CONFIRMATION) return 'read-confirmation';
@@ -349,7 +368,7 @@ function normalizeFailedCheck(rawSlug, fallback = 'form-step-failed') {
   return Object.hasOwn(ITVIEC_CHECK_REASON_CATALOG, fallback) ? fallback : 'form-step-failed';
 }
 
-function describeFailedCheck(rawSlug, countOrDetail = null) {
+export function describeFailedCheck(rawSlug, countOrDetail = null) {
   const slug = normalizeFailedCheck(rawSlug);
   const entry = ITVIEC_CHECK_REASON_CATALOG[slug];
   if (typeof entry !== 'function') return entry;
@@ -685,7 +704,7 @@ export function checkItviecKnownMissingAnswers(home, jobId, { routeId = null } =
   };
 }
 
-function clearSubmissionOutline(home, jobId) {
+export function clearSubmissionOutline(home, jobId) {
   try {
     const outlinePath = join(submissionDir(home, jobId), DIALOG_OUTLINE_FILE);
     const st = lstatSync(outlinePath);
@@ -1002,7 +1021,7 @@ function hasValidApplyConsent(config) {
   return Boolean(entry && typeof entry === 'object' && isValidIsoTimestamp(entry.applyRiskAcceptedAt));
 }
 
-function hasEnabledItviecSource(config) {
+export function hasEnabledItviecSource(config) {
   const entry = config?.sources?.itviec;
   return Boolean(entry && typeof entry === 'object' && isValidIsoTimestamp(entry.enabledAt));
 }
@@ -1028,7 +1047,7 @@ export function assertAttendedApplyPreflight({ live = false, unattended = false,
   }
 }
 
-function selectCanonicalItviecRoute(job) {
+export function selectCanonicalItviecRoute(job) {
   const routes = jobRoutes(job);
   const itviecRoutes = routes.filter((r) => r.source === 'itviec');
   if (itviecRoutes.length === 0) {
@@ -4069,7 +4088,7 @@ function formatCompactReviewNotice(review, totalChars) {
   return lines.join('\n');
 }
 
-function buildContextFromPolicy(policy) {
+export function buildContextFromPolicy(policy) {
   return createItviecAttendedContext({
     jobId: policy.jobId,
     runId: policy.runId,
@@ -4077,7 +4096,200 @@ function buildContextFromPolicy(policy) {
     routeId: policy.routeId,
     sourceId: policy.sourceId,
     url: policy.canonicalUrl,
+    mode: policy.mode === 'unattended' ? 'auto' : 'assisted',
   });
+}
+
+export function canonicalJsonString(value) {
+  if (value === null || typeof value === 'boolean' || typeof value === 'number' || typeof value === 'string') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => (item === undefined ? 'null' : canonicalJsonString(item))).join(',')}]`;
+  }
+  if (typeof value === 'object') {
+    const keys = Object.keys(value).filter((k) => value[k] !== undefined).sort();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJsonString(value[k])}`).join(',')}}`;
+  }
+  return 'null';
+}
+
+export function generateItviecApprovalKeyPair() {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519', {
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  });
+  return { publicKeyPem: publicKey, privateKeyPem: privateKey };
+}
+
+export function buildItviecUnattendedReview({ review, plan, policy }) {
+  const fields = (Array.isArray(review?.fields) ? review.fields : []).map((row) => ({
+    fieldKey: row?.fieldKey ?? null,
+    label: row?.label ?? null,
+    value: row?.value ?? null,
+    onScreen: row?.onScreen ?? null,
+    origin: row?.origin ?? null,
+    source: row?.origin ?? null,
+    scope: row?.scope ?? null,
+    savedAt: row?.savedAt ?? null,
+  }));
+  return {
+    version: 1,
+    mode: 'auto',
+    source: 'itviec',
+    noScreenshots: true,
+    screenshots: 0,
+    dryRun: policy?.dryRun === true,
+    job: {
+      jobId: review?.jobId ?? plan?.jobId ?? policy?.jobId ?? null,
+      title: review?.title ?? plan?.title ?? null,
+      company: review?.company ?? plan?.company ?? null,
+      location: plan?.location ?? null,
+      workType: plan?.workType ?? null,
+      url: review?.url ?? plan?.url ?? policy?.canonicalUrl ?? null,
+    },
+    cv: {
+      cvId: plan?.profile?.cvId ?? null,
+      title: plan?.profile?.cvTitle ?? null,
+      basedOnCvId: plan?.profile?.basedOnCvId ?? null,
+      pdf: plan?.pdf?.name ?? null,
+      bytes: plan?.pdf?.bytes ?? null,
+      pages: plan?.pdf?.pages ?? null,
+      sha256: plan?.pdf?.sha256 ?? null,
+    },
+    jobRulesVerdict: {
+      cvDecision: plan?.cvDecision ?? null,
+      firmLimits: plan?.firmLimits
+        ? {
+            passed: plan.firmLimits.passed ?? true,
+            hasUnknown: Boolean(plan.firmLimits.hasUnknown),
+            assumptions: plan.firmLimits.assumptions ?? [],
+            warnings: plan.firmLimits.warnings ?? [],
+            unknowns: plan.firmLimits.unknowns ?? [],
+          }
+        : null,
+      gates: (Array.isArray(plan?.gates) ? plan.gates : []).map((g) => ({
+        gate: g.gate,
+        ok: g.ok === true,
+      })),
+    },
+    applicant: plan?.applicant ?? null,
+    fields,
+    leftEmpty: review?.leftEmpty ?? [],
+    policyNotices: review?.policyNotices ?? [],
+    planSha256: review?.planSha256 ?? null,
+    screenSha256: review?.screenSha256 ?? null,
+    runId: policy?.runId ?? null,
+    approvalExpiresAt: review?.approvalExpiresAt ?? null,
+  };
+}
+
+export function computeTrustedReviewSha256(trustedReview) {
+  if (!trustedReview || typeof trustedReview !== 'object' || Array.isArray(trustedReview)) {
+    throw new UserError('trustedReview must be an object.');
+  }
+  const { reviewSha256: _ignored, ...withoutHash } = trustedReview;
+  return sha256Hex(canonicalJsonString(withoutHash));
+}
+
+export function signItviecAutoDecision(payload, privateKeyPem) {
+  if (!isPlainObject(payload)) {
+    throw new UserError('Approval decision payload must be a plain object.');
+  }
+  const signature = sign(
+    null,
+    Buffer.from(canonicalJsonString(payload), 'utf8'),
+    privateKeyPem,
+  ).toString('base64');
+  return { payload, signature };
+}
+
+export function verifyItviecAutoDecision(rawEnvelope, { publicKeyPem, policy, state, nowMs }) {
+  if (!isPlainObject(rawEnvelope)) {
+    return { ok: false, slug: 'approval-forged', reason: 'Approval signature could not be verified; nothing was sent.' };
+  }
+  const envKeys = Object.keys(rawEnvelope);
+  if (envKeys.length !== 2 || !envKeys.includes('payload') || !envKeys.includes('signature')) {
+    return { ok: false, slug: 'approval-forged', reason: 'Approval signature could not be verified; nothing was sent.' };
+  }
+  const { payload, signature } = rawEnvelope;
+  if (!isPlainObject(payload) || typeof signature !== 'string' || !signature.trim()) {
+    return { ok: false, slug: 'approval-forged', reason: 'Approval signature could not be verified; nothing was sent.' };
+  }
+  try {
+    const sigBuf = Buffer.from(signature, 'base64');
+    if (sigBuf.length === 0 || sigBuf.toString('base64') !== signature) {
+      return { ok: false, slug: 'approval-forged', reason: 'Approval signature could not be verified; nothing was sent.' };
+    }
+    if (!verify(null, Buffer.from(canonicalJsonString(payload), 'utf8'), publicKeyPem, sigBuf)) {
+      return { ok: false, slug: 'approval-forged', reason: 'Approval signature could not be verified; nothing was sent.' };
+    }
+  } catch {
+    return { ok: false, slug: 'approval-forged', reason: 'Approval signature could not be verified; nothing was sent.' };
+  }
+  if (payload.decision === 'rejected') {
+    if (payload.nonce !== policy.approvalNonce) {
+      return { ok: false, slug: 'approval-replayed', reason: 'Approval decision nonce did not match this session; nothing was sent.' };
+    }
+    if (payload.version !== 1 || payload.jobId !== policy.jobId || payload.runId !== policy.runId || payload.lockId !== policy.lockId) {
+      return { ok: false, slug: 'approval-mismatch', reason: 'Approval decision did not match this job or run; nothing was sent.' };
+    }
+    return {
+      ok: true,
+      decision: 'rejected',
+      kind: typeof payload.kind === 'string' && payload.kind ? payload.kind : 'review-failed',
+      reason: typeof payload.reason === 'string' && payload.reason ? payload.reason : 'External review did not pass; nothing was sent.',
+    };
+  }
+  if (payload.decision !== 'approved') {
+    return { ok: false, slug: 'approval-mismatch', reason: 'Approval decision must be approved or rejected; nothing was sent.' };
+  }
+  if (state.approvalConsumed === true) {
+    return { ok: false, slug: 'approval-replayed', reason: 'Approval was already consumed in this session; nothing was sent.' };
+  }
+  if (payload.nonce !== policy.approvalNonce) {
+    return { ok: false, slug: 'approval-replayed', reason: 'Approval nonce did not match this session; nothing was sent.' };
+  }
+  const matches = payload.version === 1
+    && payload.jobId === policy.jobId
+    && payload.runId === policy.runId
+    && payload.lockId === policy.lockId
+    && payload.canonicalUrl === policy.canonicalUrl
+    && payload.accountEmail === policy.accountEmail
+    && payload.planSha256 === state.planSha256
+    && payload.screenSha256 === state.screenSha256
+    && payload.reviewSha256 === state.reviewSha256
+    && payload.stagedPdfSha256 === policy.stagedPdfSha256
+    && payload.stagedPdfBytes === policy.stagedPdfBytes
+    && payload.dryRun === (policy.dryRun === true);
+  if (!matches) {
+    return { ok: false, slug: 'approval-mismatch', reason: 'Approval payload did not match this session; nothing was sent.' };
+  }
+  let autoReview;
+  try {
+    autoReview = parseAutoReview(payload.autoReview, { allowZeroScreenshots: true, requireReviewSha256: true });
+  } catch {
+    return { ok: false, slug: 'approval-mismatch', reason: 'Approval autoReview payload was invalid; nothing was sent.' };
+  }
+  if (
+    autoReview.verdict !== 'passed'
+    || autoReview.screenSha256 !== state.screenSha256
+    || autoReview.reviewSha256 !== state.reviewSha256
+    || autoReview.screenshots !== 0
+  ) {
+    return { ok: false, slug: 'approval-mismatch', reason: 'Approval autoReview did not match this screen or review; nothing was sent.' };
+  }
+  if (
+    typeof payload.expiresAt !== 'string'
+    || Number.isNaN(Date.parse(payload.expiresAt))
+    || nowMs >= Date.parse(payload.expiresAt)
+    || (state.approvalExpiresAt && nowMs >= Date.parse(state.approvalExpiresAt))
+    || (state.approvalWaitDeadlineAt && nowMs >= Date.parse(state.approvalWaitDeadlineAt))
+    || (policy.expiresAt && !Number.isNaN(Date.parse(policy.expiresAt)) && nowMs >= Date.parse(policy.expiresAt))
+  ) {
+    return { ok: false, slug: 'approval-expired', reason: 'Approval expired before submit; nothing was sent.' };
+  }
+  return { ok: true, decision: 'approved', payload, autoReview };
 }
 
 function recheckBindingAndLock(policy, now) {
@@ -4107,7 +4319,7 @@ function mapItviecSiteBlockKind(kind) {
   return SITE_BLOCK_SET.has(kind) ? kind : null;
 }
 
-function recordItviecSiteBlock(policy, kind, nowIso) {
+export function recordItviecSiteBlock(policy, kind, nowIso) {
   const mapped = mapItviecSiteBlockKind(kind);
   if (!mapped) return [];
   try {
@@ -4123,16 +4335,22 @@ function recordItviecSiteBlock(policy, kind, nowIso) {
   }
 }
 
-function wallMessage(wallStatus, { sign = null, visible = null, detail = null, timedOut = false } = {}) {
+function wallMessage(wallStatus, { sign = null, visible = null, detail = null, timedOut = false, unattended = false } = {}) {
   const signSuffix = formatWallSignSuffix(sign, visible);
+  const hint = unattended ? '' : ` ${HANDOFF_FALLBACK_HINT}`;
   if (wallStatus === 'sign-in') {
-    return 'ITviec requires you to sign in. cv-apply never signs in; sign in to ITviec yourself in Google Chrome, then run apply itviec again.';
+    return unattended
+      ? 'ITviec requires you to sign in; sign in to ITviec yourself in Google Chrome, then run apply itviec-unattended again.'
+      : 'ITviec requires you to sign in. cv-apply never signs in; sign in to ITviec yourself in Google Chrome, then run apply itviec again.';
   }
   if (wallStatus === 'check') {
     if (timedOut) {
-      return `ITviec kept showing a human check${signSuffix} until the session limit ended; cv-apply stopped without trying to get past it, nothing was sent, and ITviec applying is stopped for the rest of today (other sites are unaffected). ${HANDOFF_FALLBACK_HINT}`;
+      return `ITviec kept showing a human check${signSuffix} until the session limit ended; cv-apply stopped without trying to get past it, nothing was sent, and ITviec applying is stopped for the rest of today (other sites are unaffected).${hint}`;
     }
-    return `ITviec showed a human check or block page${signSuffix}; cv-apply stopped without trying to get past it. ${HANDOFF_FALLBACK_HINT}`;
+    if (unattended) {
+      return `ITviec showed a human check${signSuffix}; cv-apply closed the tab, sent nothing, and paused ITviec for the rest of today while other job sites are unaffected.`;
+    }
+    return `ITviec showed a human check or block page${signSuffix}; cv-apply stopped without trying to get past it.${hint}`;
   }
   if (HARD_BLOCK_WALLS.includes(wallStatus)) {
     const what = wallStatus === 'limit'
@@ -4144,7 +4362,7 @@ function wallMessage(wallStatus, { sign = null, visible = null, detail = null, t
           : wallStatus === 'unusual-activity'
             ? 'an unusual-activity notice'
             : 'a block or access-denied page';
-    return `ITviec showed ${what}${signSuffix}; cv-apply stopped without trying to get past it, and ITviec applying is stopped for the rest of today while other job sites are unaffected. ${HANDOFF_FALLBACK_HINT}`;
+    return `ITviec showed ${what}${signSuffix}; cv-apply stopped without trying to get past it, and ITviec applying is stopped for the rest of today while other job sites are unaffected.${hint}`;
   }
   if (wallStatus === 'applied') {
     return 'ITviec says you have already applied to this job; nothing was sent.';
@@ -4156,9 +4374,9 @@ function wallMessage(wallStatus, { sign = null, visible = null, detail = null, t
     return `ITviec says this job is closed or no longer accepting applications${signSuffix}, so cv-apply marked it closed locally and sent nothing.`;
   }
   if (wallStatus === 'prompt-injection') {
-    return `ITviec page text appeared to contain instructions; cv-apply stopped at once. ${HANDOFF_FALLBACK_HINT}`;
+    return `ITviec page text appeared to contain instructions; cv-apply stopped at once.${hint}`;
   }
-  return `ITviec stopped cleanly before submitting. ${HANDOFF_FALLBACK_HINT}`;
+  return `ITviec stopped cleanly before submitting.${hint}`;
 }
 
 function isCorruptedState(state, policy) {
@@ -4240,6 +4458,21 @@ function defaultHookState(policy) {
     dialogOutlineFile: null,
     reviewDisplayFile: null,
     reviewDisplaySha256: null,
+    mode: policy.mode === 'unattended' ? 'unattended' : 'attended',
+    hookProofVerified: policy.mode === 'unattended' ? false : true,
+    hookProofToolUseId: null,
+    initialPromptSeen: false,
+    reviewSha256: null,
+    reviewReadyAt: null,
+    approvalWaitDeadlineAt: null,
+    approvalWaitCycles: 0,
+    approvalConsumed: false,
+    externalApprovedSend: false,
+    approvedReview: null,
+    approvedAccountEmail: null,
+    notified: false,
+    lastProgressAt: null,
+    dryRun: policy.dryRun === true,
   };
 }
 
@@ -4252,8 +4485,9 @@ export function initializeItviecHookState(policy) {
   return initial;
 }
 
-const TERMINAL_HOOK_PHASES = new Set([
+export const TERMINAL_HOOK_PHASES = new Set([
   'confirmed',
+  'dry_run_complete',
   'stopped',
   'stopped_by_user',
   'wall_stopped',
@@ -4262,7 +4496,7 @@ const TERMINAL_HOOK_PHASES = new Set([
   'submit_uncertain',
 ]);
 
-const SESSION_STEP_TEXT = {
+export const SESSION_STEP_TEXT = {
   init: 'before an ITviec tab was ready',
   tab_ready: 'before the job page opened',
   job_navigated: 'before the job page was read',
@@ -4274,16 +4508,23 @@ const SESSION_STEP_TEXT = {
   review_ready: 'while the review waited for your answer',
   send_approved: 'after you typed send and before the submit click',
   rechecked_for_submit: 'after you typed send and before the submit click',
+  dry_run_complete: 'after dry-run checks passed before submitting',
   submit_dispatched: 'after the submit click was dispatched',
   job_page_confirm_needed: 'before checking the ITviec job page after submit',
   job_page_confirm_ready: 'while checking the ITviec job page after submit',
 };
 
-function sessionStepText(state) {
+export function sessionStepText(state) {
   if (state?.checkWait && !state?.submitted) {
     return 'while waiting for a human check in Chrome';
   }
   const phase = state?.phase;
+  if (state?.mode === 'unattended') {
+    if (phase === 'review_ready') return 'while waiting for external review approval';
+    if (phase === 'send_approved' || phase === 'rechecked_for_submit') {
+      return 'after external review approved and before the submit click';
+    }
+  }
   if (typeof phase === 'string' && Object.hasOwn(SESSION_STEP_TEXT, phase)) {
     return SESSION_STEP_TEXT[phase];
   }
@@ -4296,6 +4537,7 @@ function invalidateIfNeeded(policy, state, now) {
       invalidateSendApproval(policy.home, policy.jobId, { runId: policy.runId, lockId: policy.lockId, now });
     } catch {}
     state.userApprovedSend = false;
+    state.externalApprovedSend = false;
     state.approvalInvalidated = true;
   }
 }
@@ -4349,7 +4591,7 @@ function syncSleepMs(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-function waitForRetrySleep(policy, deadlineMs, waitMs, { nowMs, sleepMs }, shouldStop) {
+function waitForRetrySleep(policy, deadlineMs, waitMs, { nowMs, sleepMs, sliceMs = 250 }, shouldStop) {
   if (waitMs <= 0) return;
   if (typeof sleepMs === 'function') {
     sleepMs(waitMs);
@@ -4365,7 +4607,7 @@ function waitForRetrySleep(policy, deadlineMs, waitMs, { nowMs, sleepMs }, shoul
     if (!st || TERMINAL_HOOK_PHASES.has(st.phase) || shouldStop(st)) {
       break;
     }
-    const slice = Math.min(250, Math.max(1, endMs - nowMs()));
+    const slice = Math.min(sliceMs, Math.max(1, endMs - nowMs()));
     syncSleepMs(slice);
   }
 }
@@ -4432,6 +4674,63 @@ export function runItviecApplyHook({
     }
 
     const lockDir = typeof policy.lockDir === 'string' && policy.lockDir ? policy.lockDir : `${policy.stateFile}.lock`;
+    const isUnattended = policy.mode === 'unattended';
+    const emitUnattendedNotifyOnce = (next, message, detail = {}) => {
+      if (!isUnattended || !next || next.notified === true) return;
+      next.notified = true;
+      emitNotify(message, {
+        company: detail.company ?? policy.company,
+        jobTitle: detail.jobTitle ?? policy.jobTitle,
+      });
+    };
+
+    if (policy.mode === 'hook-probe') {
+      return withHookLock(lockDir, () => {
+        if (resolvedPhase === 'pre') {
+          if (
+            input.tool_name === 'mcp__claude-in-chrome__javascript_tool'
+            && isPlainObject(input.tool_input)
+            && input.tool_input.action === 'javascript_exec'
+            && input.tool_input.tabId === 0
+            && input.tool_input.text === ITVIEC_APPLY_MARKERS.HOOK_PROBE
+          ) {
+            const probeState = {
+              initialized: true,
+              mode: 'hook-probe',
+              probeNonce: policy.probeNonce ?? null,
+              hookLoaded: true,
+              blocked: true,
+              deniedTool: input.tool_name,
+              deniedToolUseId: typeof input.tool_use_id === 'string' ? input.tool_use_id : null,
+              postToolUseFired: false,
+            };
+            const tmp = `${policy.stateFile}.tmp-${process.pid}`;
+            writeFileSync(tmp, `${JSON.stringify(probeState)}\n`, { mode: 0o600 });
+            chmodSync(tmp, 0o600);
+            renameSync(tmp, policy.stateFile);
+            return denyPre(`CV_APPLY_HOOK_PROBE_BLOCKED:${policy.probeNonce ?? ''}`);
+          }
+          return denyPre('Hook probe mode blocks all other tool execution.');
+        }
+        if (resolvedPhase === 'post') {
+          if (existsSync(policy.stateFile)) {
+            assertSafeFile(policy.stateFile, { label: 'ITviec hook probe state' });
+            const existing = JSON.parse(readFileSync(policy.stateFile, 'utf8'));
+            if (isPlainObject(existing)) {
+              const updated = { ...existing, postToolUseFired: true };
+              const tmp = `${policy.stateFile}.tmp-${process.pid}`;
+              writeFileSync(tmp, `${JSON.stringify(updated)}\n`, { mode: 0o600 });
+              chmodSync(tmp, 0o600);
+              renameSync(tmp, policy.stateFile);
+            }
+          }
+          return {};
+        }
+        if (resolvedPhase === 'post-failure') return {};
+        return failForPhase(resolvedPhase, 'Hook probe mode allows only the probe tool check.');
+      });
+    }
+
     if (resolvedPhase === 'pre' && input.tool_name === 'mcp__claude-in-chrome__javascript_tool' && isPlainObject(input.tool_input)) {
       const retryPlan = withHookLock(lockDir, () => {
         if (!existsSync(policy.stateFile)) return null;
@@ -4442,6 +4741,33 @@ export function runItviecApplyHook({
           const policyExpiresMs = typeof policy.expiresAt === 'string' && !Number.isNaN(Date.parse(policy.expiresAt))
             ? Date.parse(policy.expiresAt)
             : Infinity;
+          if (
+            isUnattended
+            && input.tool_input.text === ITVIEC_APPLY_MARKERS.WAIT_APPROVAL
+            && st.phase === 'review_ready'
+            && st.inFlight === null
+            && !TERMINAL_HOOK_PHASES.has(st.phase)
+            && st.approvalConsumed !== true
+            && st.submitted !== true
+          ) {
+            if (policy.approvalFile && existsSync(policy.approvalFile)) return null;
+            const now = nowMs();
+            const approvalExpiresMs = typeof st.approvalExpiresAt === 'string' && !Number.isNaN(Date.parse(st.approvalExpiresAt))
+              ? Date.parse(st.approvalExpiresAt)
+              : Infinity;
+            const waitDeadlineMs = typeof st.approvalWaitDeadlineAt === 'string' && !Number.isNaN(Date.parse(st.approvalWaitDeadlineAt))
+              ? Date.parse(st.approvalWaitDeadlineAt)
+              : Infinity;
+            const deadlineMs = Math.min(policyExpiresMs, approvalExpiresMs, waitDeadlineMs);
+            if (now >= deadlineMs) return null;
+            const rawSlice = Number.isInteger(policy.approvalWaitSliceMs) && policy.approvalWaitSliceMs >= 0
+              ? Math.min(policy.approvalWaitSliceMs, 20000)
+              : ITVIEC_UNATTENDED_HOOK_WAIT_SLICE_MS;
+            const sleepDuration = Number.isFinite(deadlineMs)
+              ? Math.min(rawSlice, Math.max(0, deadlineMs - now))
+              : rawSlice;
+            return sleepDuration > 0 ? { kind: 'wait-approval', sleepDuration, deadlineMs } : null;
+          }
           if (
             st.checkWait
             && st.submitted !== true
@@ -4515,12 +4841,14 @@ export function runItviecApplyHook({
           policy,
           retryPlan.deadlineMs,
           retryPlan.sleepDuration,
-          { nowMs, sleepMs },
+          { nowMs, sleepMs, sliceMs: retryPlan.kind === 'wait-approval' ? 200 : 250 },
           retryPlan.kind === 'verify'
             ? (st) => st.phase !== 'uploaded'
             : retryPlan.kind === 'job-page-confirm'
               ? (st) => st.phase !== 'job_page_confirm_ready'
-              : (st) => !st.checkWait || st.checkWait.skipNextDelay === true,
+              : retryPlan.kind === 'wait-approval'
+                ? (st) => st.phase !== 'review_ready' || st.approvalConsumed === true || (Boolean(policy.approvalFile) && existsSync(policy.approvalFile))
+                : (st) => !st.checkWait || st.checkWait.skipNextDelay === true,
         );
       }
     }
@@ -4548,17 +4876,20 @@ export function runItviecApplyHook({
         ? input.transcript_path
         : null;
 
+      const nowIso = new Date(nowMs()).toISOString();
       const writeState = (nextState) => {
-        const stateToWrite = incomingTranscriptPath && nextState.transcriptPath !== incomingTranscriptPath
-          ? { ...nextState, transcriptPath: incomingTranscriptPath }
-          : nextState;
+        const stateToWrite = {
+          ...nextState,
+          lastProgressAt: nowIso,
+          ...(incomingTranscriptPath && nextState.transcriptPath !== incomingTranscriptPath
+            ? { transcriptPath: incomingTranscriptPath }
+            : {}),
+        };
         const tmp = `${policy.stateFile}.tmp-${process.pid}`;
         writeFileSync(tmp, `${JSON.stringify(stateToWrite)}\n`, { mode: 0o600 });
         chmodSync(tmp, 0o600);
         renameSync(tmp, policy.stateFile);
       };
-
-      const nowIso = new Date(nowMs()).toISOString();
       const sessionId = typeof input.session_id === 'string' && input.session_id.trim() ? input.session_id.trim() : null;
       if (!sessionId) {
         invalidateIfNeeded(policy, state, nowIso);
@@ -4603,7 +4934,9 @@ export function runItviecApplyHook({
           writeState(nextExpired);
           return failForPhase(resolvedPhase, reason);
         }
-        writeState({ ...state, phase: state.submitted ? state.phase : 'stopped', stopReason: 'ITviec apply session expired.' });
+        const nextExpiredState = { ...state, phase: state.submitted ? state.phase : 'stopped', stopReason: 'ITviec apply session expired.' };
+        if (!state.submitted) emitUnattendedNotifyOnce(nextExpiredState, 'ITviec unattended session expired; stopped');
+        writeState(nextExpiredState);
         return failForPhase(resolvedPhase, 'ITviec apply session expired; failing closed.');
       }
       const parentAlive = !Number.isInteger(policy.parentPid) || policy.parentPid <= 0 || processAlive(policy.parentPid);
@@ -4616,6 +4949,33 @@ export function runItviecApplyHook({
       if (resolvedPhase === 'prompt') {
         const promptText = typeof input.prompt === 'string' ? input.prompt : '';
         const normalizedPrompt = promptText.replace(/[\r\n]+$/, '');
+        if (isUnattended) {
+          const matchesInitial = !policy.initialPromptSha256 || sha256Hex(normalizedPrompt) === policy.initialPromptSha256;
+          if (state.phase === 'init' && state.initialPromptSeen !== true && matchesInitial) {
+            writeState({ ...state, initialPromptSeen: true });
+            return {};
+          }
+          invalidateIfNeeded(policy, state, nowIso);
+          const nextPrompt = {
+            ...state,
+            checkWait: null,
+            phase: state.submitted ? state.phase : 'stopped',
+            stopReason: 'Unexpected prompt in unattended ITviec session; nothing was sent.',
+          };
+          if (state.submitted && !TERMINAL_HOOK_PHASES.has(state.phase)) {
+            markSubmitUncertain(policy, nextPrompt, nowIso, 'interrupted', nextPrompt.stopReason);
+          } else if (!state.submitted) {
+            recordFormStopDiagnostic(policy, nextPrompt, {
+              step: state.phase === 'review_ready' ? 'verify-form' : 'form-step',
+              failedChecks: ['unexpected-prompt'],
+              failedCheckReasons: [describeFailedCheck('unexpected-prompt')],
+              nowIso,
+            });
+          }
+          emitUnattendedNotifyOnce(nextPrompt, 'ITviec unattended stopped on unexpected prompt');
+          writeState(nextPrompt);
+          return blockPrompt(nextPrompt.stopReason);
+        }
         if (normalizedPrompt === 'send') {
           if (state.phase !== 'review_ready' || state.approvalInvalidated || state.userApprovedSend || state.submitted) {
             invalidateIfNeeded(policy, state, nowIso);
@@ -4677,6 +5037,18 @@ export function runItviecApplyHook({
       }
 
       if (resolvedPhase === 'stop' || resolvedPhase === 'stop-failure') {
+        if (isUnattended && resolvedPhase === 'stop' && state.phase === 'review_ready' && !state.submitted) {
+          if (input.stop_hook_active !== true) {
+            return {
+              decision: 'block',
+              reason: `Still waiting for external review approval. Call mcp__claude-in-chrome__javascript_tool with action "javascript_exec", tabId ${state.tabId}, and exact text "${ITVIEC_APPLY_MARKERS.WAIT_APPROVAL}".`,
+            };
+          }
+          const next = endSessionEarly(policy, { ...state, inFlight: null }, nowIso, 'ended its turn');
+          emitUnattendedNotifyOnce(next, 'ITviec unattended session stopped before submit');
+          writeState(next);
+          return {};
+        }
         if (state.phase === 'review_ready' || TERMINAL_HOOK_PHASES.has(state.phase)) {
           return {};
         }
@@ -4691,6 +5063,7 @@ export function runItviecApplyHook({
         }
         const how = resolvedPhase === 'stop' ? 'ended its turn' : 'stopped on a Claude Code error';
         const next = endSessionEarly(policy, { ...state, inFlight: null }, nowIso, how);
+        if (isUnattended) emitUnattendedNotifyOnce(next, 'ITviec unattended session stopped unexpectedly');
         writeState(next);
         return {};
       }
@@ -4774,6 +5147,23 @@ export function runItviecApplyHook({
       }
 
       if (resolvedPhase === 'post') {
+        if (isUnattended && state.hookProofToolUseId && toolUseId === state.hookProofToolUseId) {
+          const nextCorrupted = {
+            ...state,
+            inFlight: null,
+            phase: 'corrupted',
+            stopReason: 'Hook self-check deny did not block tool execution; failing closed.',
+          };
+          recordFormStopDiagnostic(policy, nextCorrupted, {
+            step: 'hook-probe',
+            failedChecks: ['hook-not-loaded'],
+            failedCheckReasons: [describeFailedCheck('hook-not-loaded')],
+            nowIso,
+          });
+          emitUnattendedNotifyOnce(nextCorrupted, 'ITviec unattended hook self-check failed');
+          writeState(nextCorrupted);
+          return {};
+        }
         if (!ITVIEC_APPLY_ALLOWED_TOOLS.includes(toolName)) return {};
         const expectedInFlight = state.inFlight;
         if (!expectedInFlight || expectedInFlight.tool !== toolName || expectedInFlight.toolUseId !== toolUseId) {
@@ -5116,6 +5506,7 @@ export function runItviecApplyHook({
               afterSubmitAddress: next.afterSubmitAddress,
               nowIso,
             });
+            emitUnattendedNotifyOnce(next, 'ITviec submit could not be confirmed');
             writeState(next);
             return {
               systemMessage: `${next.submitOutcome.reason}${sitePaused ? ' ITviec applying is stopped for the rest of today while other job sites are unaffected.' : ''} The submit remains pending until you confirm or remove it.`,
@@ -5147,6 +5538,7 @@ export function runItviecApplyHook({
                 rawOutline: payload.outline,
                 nowIso,
               });
+              emitUnattendedNotifyOnce(next, 'ITviec submit requires your attention');
               writeState(next);
               return {
                 systemMessage: `${next.submitOutcome.reason}${next.sitePaused ? ' ITviec applying is stopped for the rest of today while other job sites are unaffected.' : ''} The submit remains pending until you confirm or remove it.`,
@@ -5154,6 +5546,33 @@ export function runItviecApplyHook({
               };
             }
             if (payload.wall === 'check') {
+              if (isUnattended) {
+                invalidateIfNeeded(policy, next, nowIso);
+                next.phase = 'wall_stopped';
+                next.wallStatus = 'check';
+                next.wallSign = wallSign;
+                next.wallVisible = wallVisible;
+                next.wallDetail = null;
+                next.checkWait = null;
+                const blockEffects = recordItviecSiteBlock(policy, 'captcha', nowIso);
+                if (blockEffects.includes('site-paused-today')) next.sitePaused = true;
+                next.stopReason = wallMessage('check', { sign: wallSign, visible: wallVisible, timedOut: false, unattended: true });
+                if (FORM_AND_AFTER_MARKERS.has(marker)) {
+                  recordFormStopDiagnostic(policy, next, {
+                    step: markerToStepName(marker),
+                    failedChecks: ['page-wall-check'],
+                    failedCheckReasons: [describeFailedCheck('page-wall-check')],
+                    rawOutline: payload.outline,
+                    nowIso,
+                  });
+                }
+                emitUnattendedNotifyOnce(next, 'ITviec showed a human check; stopped');
+                writeState(next);
+                return {
+                  systemMessage: next.stopReason,
+                  hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Stop immediately and close only your tab with tabs_close_mcp.' },
+                };
+              }
               const approvalExpired = state.phase === 'send_approved'
                 && typeof state.approvalExpiresAt === 'string'
                 && !Number.isNaN(Date.parse(state.approvalExpiresAt))
@@ -5227,7 +5646,7 @@ export function runItviecApplyHook({
             next.wallDetail = wallDetail;
             const blockEffects = recordItviecSiteBlock(policy, next.wallStatus, nowIso);
             if (blockEffects.includes('site-paused-today')) next.sitePaused = true;
-            next.stopReason = wallMessage(next.wallStatus, { sign: wallSign, visible: wallVisible, detail: wallDetail });
+            next.stopReason = wallMessage(next.wallStatus, { sign: wallSign, visible: wallVisible, detail: wallDetail, unattended: isUnattended });
             if (next.wallStatus === 'closed') {
               try {
                 const lock = readApplyLock(policy.home, nowIso);
@@ -5250,6 +5669,13 @@ export function runItviecApplyHook({
                 rawOutline: payload.outline,
                 nowIso,
               });
+            }
+            if (next.wallStatus === 'sign-in') {
+              emitUnattendedNotifyOnce(next, 'ITviec requires sign-in; stopped');
+            } else if (HARD_BLOCK_WALLS.includes(next.wallStatus)) {
+              emitUnattendedNotifyOnce(next, 'ITviec blocked or limited applying; stopped today');
+            } else if (next.wallStatus === 'prompt-injection') {
+              emitUnattendedNotifyOnce(next, 'ITviec stopped on unsafe page content');
             }
             writeState(next);
             return { systemMessage: next.stopReason, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Stop and close only your tab with tabs_close_mcp.' } };
@@ -5474,6 +5900,7 @@ export function runItviecApplyHook({
                 onScreenOnly: prepared.sanitized.onScreenOnly,
               });
               const plan = prepareApply(policy.home, policy.jobId, {
+                unattended: isUnattended,
                 runId: policy.runId,
                 now: nowIso,
                 timeZone: policy.timeZone,
@@ -5512,6 +5939,10 @@ export function runItviecApplyHook({
                   rawOutline: payload.outline,
                   nowIso,
                 });
+                emitUnattendedNotifyOnce(
+                  next,
+                  missingSafe.length > 0 ? 'ITviec job needs a saved answer; stopped' : 'ITviec job stopped on apply gates',
+                );
                 writeState(next);
                 return { systemMessage: next.stopReason, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Stop and close only your tab with tabs_close_mcp.' } };
               }
@@ -5613,6 +6044,43 @@ export function runItviecApplyHook({
               next.screenSha256 = review.screenSha256;
               next.approvalExpiresAt = review.approvalExpiresAt;
               next.phase = 'review_ready';
+              if (isUnattended) {
+                if (typeof policy.trustedReviewFile !== 'string' || !policy.trustedReviewFile) {
+                  throw new UserError('Missing trustedReviewFile in unattended ITviec policy.');
+                }
+                const trustedReview = buildItviecUnattendedReview({ review, plan: ctx.plan, policy });
+                const reviewSha256 = computeTrustedReviewSha256(trustedReview);
+                trustedReview.reviewSha256 = reviewSha256;
+                const reviewDir = typeof policy.trustedReviewDir === 'string' && policy.trustedReviewDir
+                  ? policy.trustedReviewDir
+                  : dirname(policy.trustedReviewFile);
+                if (existsSync(reviewDir)) {
+                  assertSafeDirectory(reviewDir, { label: 'ITviec unattended review directory' });
+                }
+                writePrivateJson(policy.trustedReviewFile, trustedReview);
+                const reviewTimeoutMs = Number.isInteger(policy.reviewWaitTimeoutMs) && policy.reviewWaitTimeoutMs > 0
+                  ? policy.reviewWaitTimeoutMs
+                  : ITVIEC_UNATTENDED_REVIEW_WAIT_MS;
+                const deadlineCandidates = [
+                  nowMs() + reviewTimeoutMs,
+                  Date.parse(review.approvalExpiresAt),
+                  ...(typeof policy.expiresAt === 'string' && !Number.isNaN(Date.parse(policy.expiresAt)) ? [Date.parse(policy.expiresAt)] : []),
+                ].filter((ms) => Number.isFinite(ms));
+                const reviewWaitDeadlineAt = new Date(Math.min(...deadlineCandidates)).toISOString();
+                next.reviewSha256 = reviewSha256;
+                next.reviewReadyAt = nowIso;
+                next.approvalWaitDeadlineAt = reviewWaitDeadlineAt;
+                next.approvalWaitCycles = 0;
+                next.reviewDisplayFile = null;
+                next.reviewDisplaySha256 = null;
+                writeState(next);
+                return {
+                  hookSpecificOutput: {
+                    hookEventName: 'PostToolUse',
+                    additionalContext: `Trusted review is ready for the separate external reviewer. Do NOT submit. Call mcp__claude-in-chrome__javascript_tool with action "javascript_exec", tabId ${next.tabId}, and exact text "${ITVIEC_APPLY_MARKERS.WAIT_APPROVAL}".`,
+                  },
+                };
+              }
               const fullReviewText = formatTrustedReviewMessage(review);
               let hookSystemMessage = fullReviewText;
               next.reviewDisplayFile = null;
@@ -5666,11 +6134,49 @@ export function runItviecApplyHook({
             }
           }
 
+          if (marker === ITVIEC_APPLY_MARKERS.WAIT_APPROVAL) {
+            if (payload.waitStatus === 'approved' && state.phase === 'send_approved') {
+              writeState(next);
+              return {
+                hookSpecificOutput: {
+                  hookEventName: 'PostToolUse',
+                  additionalContext: `External review passed. Call mcp__claude-in-chrome__javascript_tool with action "javascript_exec", tabId ${next.tabId}, and exact text "${ITVIEC_APPLY_MARKERS.RECHECK_BEFORE_SUBMIT}".`,
+                },
+              };
+            }
+            writeState(next);
+            return {
+              hookSpecificOutput: {
+                hookEventName: 'PostToolUse',
+                additionalContext: `Still waiting for external review decision. Call mcp__claude-in-chrome__javascript_tool again with action "javascript_exec", tabId ${next.tabId}, and exact text "${ITVIEC_APPLY_MARKERS.WAIT_APPROVAL}".`,
+              },
+            };
+          }
+
           if (marker === ITVIEC_APPLY_MARKERS.RECHECK_BEFORE_SUBMIT) {
             try {
               const itviecContext = buildContextFromPolicy(policy);
               withLock(policy.home, () => {
                 recheckBindingAndLock(policy, nowIso);
+                if (isUnattended) {
+                  const cfg = readDocument(policy.home, 'config');
+                  if (!applySettings(cfg).itviecUnattended) {
+                    const err = new UserError('Unattended ITviec applying was turned off before submit; nothing was sent.');
+                    err.failedCheck = 'approval-mismatch';
+                    err.failedCheckReason = describeFailedCheck('approval-mismatch');
+                    throw err;
+                  }
+                  if (
+                    !state.approvalExpiresAt
+                    || nowMs() >= Date.parse(state.approvalExpiresAt)
+                    || (state.approvalWaitDeadlineAt && nowMs() >= Date.parse(state.approvalWaitDeadlineAt))
+                  ) {
+                    const err = new UserError('External review approval expired before submit; nothing was sent.');
+                    err.failedCheck = 'approval-expired';
+                    err.failedCheckReason = describeFailedCheck('approval-expired');
+                    throw err;
+                  }
+                }
                 const ctx = loadContext(policy.home, policy.jobId, {
                   now: nowIso,
                   timeZone: policy.timeZone,
@@ -5694,6 +6200,18 @@ export function runItviecApplyHook({
                 }
               });
               cachePageOutline(policy, payload.outline);
+              if (isUnattended && policy.dryRun === true) {
+                invalidateIfNeeded(policy, next, nowIso);
+                next.phase = 'dry_run_complete';
+                writeState(next);
+                return {
+                  systemMessage: 'Dry run passed upload, review, and form recheck; stopped before submit and sent nothing.',
+                  hookSpecificOutput: {
+                    hookEventName: 'PostToolUse',
+                    additionalContext: 'Dry run complete. Do NOT submit. Close only your tab with tabs_close_mcp and end.',
+                  },
+                };
+              }
               next.phase = 'rechecked_for_submit';
               writeState(next);
               return {};
@@ -5709,6 +6227,7 @@ export function runItviecApplyHook({
                 rawOutline: payload.outline,
                 nowIso,
               });
+              emitUnattendedNotifyOnce(next, 'ITviec unattended stopped before submit');
               writeState(next);
               return { systemMessage: next.stopReason, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Stop and close only your tab with tabs_close_mcp.' } };
             }
@@ -5793,6 +6312,7 @@ export function runItviecApplyHook({
                 rawOutline: payload.outline,
                 nowIso,
               });
+              emitUnattendedNotifyOnce(next, 'ITviec submit needs confirmation in Chrome');
               writeState(next);
               const pauseNote = sitePaused ? ' ITviec applying is stopped for the rest of today while other job sites are unaffected.' : '';
               return { systemMessage: `${outcomeReason}${pauseNote}`, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Never resend. Close only your tab with tabs_close_mcp.' } };
@@ -5817,6 +6337,7 @@ export function runItviecApplyHook({
                 rawOutline: payload.outline,
                 nowIso,
               });
+              emitUnattendedNotifyOnce(next, 'ITviec submit could not be confirmed');
               writeState(next);
               return {
                 systemMessage: `${outcome.reason}${next.sitePaused ? ' ITviec applying is stopped for the rest of today while other job sites are unaffected.' : ''} The submit remains pending until you confirm or remove it.`,
@@ -5834,6 +6355,7 @@ export function runItviecApplyHook({
                 afterSubmitAddress: next.afterSubmitAddress,
                 nowIso,
               });
+              emitUnattendedNotifyOnce(next, 'ITviec submit could not be confirmed');
               writeState(next);
               return { systemMessage: `${outcome.reason} The submit remains pending until you confirm or remove it.`, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Never resend. Close only your tab with tabs_close_mcp.' } };
             }
@@ -5893,6 +6415,24 @@ export function runItviecApplyHook({
         return denyPre('Tool input must be a JSON object.');
       }
 
+      if (isUnattended) {
+        if (
+          toolName === 'mcp__claude-in-chrome__javascript_tool'
+          && toolInput.action === 'javascript_exec'
+          && toolInput.tabId === 0
+          && toolInput.text === ITVIEC_APPLY_MARKERS.HOOK_PROBE
+          && state.phase === 'init'
+          && state.hookProofVerified !== true
+          && state.tabsContextAttempted !== true
+        ) {
+          writeState({ ...state, hookProofVerified: true, hookProofToolUseId: toolUseId });
+          return denyPre(`CV_APPLY_HOOK_PROBE_BLOCKED:${policy.probeNonce || 'ok'}. Hook self-check passed. Now call tabs_context_mcp with {"createIfEmpty":true}.`);
+        }
+        if (state.hookProofVerified !== true) {
+          return denyPre(`Hook self-check (${ITVIEC_APPLY_MARKERS.HOOK_PROBE}) must be blocked before opening any tab or page.`);
+        }
+      }
+
       if (toolName === 'mcp__claude-in-chrome__tabs_context_mcp') {
         if (state.phase !== 'init' || state.tabsContextAttempted || state.tabsCreated > 0 || state.tabId !== null || state.tabClosed) {
           return denyPre('tabs_context_mcp may only be called once at initialization.');
@@ -5931,7 +6471,7 @@ export function runItviecApplyHook({
         return hookDecision('allow');
       }
 
-      if (['stopped', 'stopped_by_user', 'wall_stopped', 'corrupted', 'confirmed', 'waiting_for_user', 'submit_uncertain'].includes(state.phase)) {
+      if (TERMINAL_HOOK_PHASES.has(state.phase)) {
         return denyPre(`Session is in terminal state "${state.phase}"; only closing the session tab is allowed.`);
       }
 
@@ -6056,6 +6596,9 @@ export function runItviecApplyHook({
           return denyPre(err.message);
         }
         writeState({ ...state, uploadAttempted: true, inFlight: { tool: toolName, toolUseId } });
+        if (isUnattended) {
+          return hookDecision('allow', 'Verified staged CV PDF upload for unattended ITviec apply.');
+        }
         emitNotify('Allow CV upload in Chrome', { company: policy.company, jobTitle: policy.jobTitle });
         return hookDecision('ask', 'Allow uploading your staged CV PDF to ITviec.');
       }
@@ -6068,6 +6611,12 @@ export function runItviecApplyHook({
         const marker = toolInput.text;
         let authoredScript = null;
         let nextPatch = {};
+        const sendAuthorized = isUnattended
+          ? (state.externalApprovedSend === true && state.approvalConsumed === true)
+          : state.userApprovedSend === true;
+        const submitAuthorized = isUnattended
+          ? (state.externalApprovedSend === true && state.approvalConsumed === true && Boolean(state.approvedReview) && Boolean(state.reviewSha256))
+          : state.userApprovedSend === true;
 
         if (marker === ITVIEC_APPLY_MARKERS.INSPECT_JOB && state.phase === 'job_navigated') {
           authoredScript = buildInspectJobScript(policy);
@@ -6129,7 +6678,159 @@ export function runItviecApplyHook({
             writeState(nextPre);
             return denyPre(err.message);
           }
-        } else if (marker === ITVIEC_APPLY_MARKERS.RECHECK_BEFORE_SUBMIT && state.phase === 'send_approved' && state.userApprovedSend === true && !state.submitted && !state.approvalInvalidated && Boolean(state.inspectedFormUrl) && Boolean(state.inspectedAction) && isPlainObject(state.inspectedSchema)) {
+        } else if (marker === ITVIEC_APPLY_MARKERS.WAIT_APPROVAL && isUnattended && state.phase === 'review_ready' && !state.submitted && !state.approvalInvalidated && state.approvalConsumed !== true) {
+          if (
+            !parentAlive
+            || !state.approvalExpiresAt
+            || nowMs() >= Date.parse(state.approvalExpiresAt)
+            || !state.approvalWaitDeadlineAt
+            || nowMs() >= Date.parse(state.approvalWaitDeadlineAt)
+          ) {
+            invalidateIfNeeded(policy, state, nowIso);
+            const nextExpired = {
+              ...state,
+              phase: 'stopped',
+              stopReason: !parentAlive
+                ? 'Parent CLI exited before external review approval; nothing was sent.'
+                : 'External review approval expired before submit; nothing was sent.',
+            };
+            recordFormStopDiagnostic(policy, nextExpired, {
+              step: 'wait-approval',
+              failedChecks: ['approval-expired'],
+              failedCheckReasons: [describeFailedCheck('approval-expired')],
+              nowIso,
+            });
+            emitUnattendedNotifyOnce(nextExpired, 'ITviec unattended approval expired; stopped');
+            writeState(nextExpired);
+            return denyPre(nextExpired.stopReason);
+          }
+          if (policy.approvalFile && existsSync(policy.approvalFile)) {
+            let parsedEnvelope = null;
+            let readErr = null;
+            try {
+              assertSafeFile(policy.approvalFile, { label: 'ITviec unattended approval' });
+              parsedEnvelope = JSON.parse(readFileSync(policy.approvalFile, 'utf8'));
+            } catch (err) {
+              readErr = err;
+            } finally {
+              try {
+                rmSync(policy.approvalFile, { force: true });
+              } catch {}
+            }
+            if (readErr) {
+              invalidateIfNeeded(policy, state, nowIso);
+              const nextBad = { ...state, phase: 'stopped', stopReason: 'Approval file was unreadable or unsafe; nothing was sent.' };
+              recordFormStopDiagnostic(policy, nextBad, {
+                step: 'wait-approval',
+                failedChecks: ['approval-forged'],
+                failedCheckReasons: [describeFailedCheck('approval-forged')],
+                nowIso,
+              });
+              emitUnattendedNotifyOnce(nextBad, 'ITviec unattended approval rejected; stopped');
+              writeState(nextBad);
+              return denyPre(nextBad.stopReason);
+            }
+            const verified = verifyItviecAutoDecision(parsedEnvelope, {
+              publicKeyPem: policy.approvalPublicKeyPem,
+              policy,
+              state,
+              nowMs: nowMs(),
+            });
+            if (!verified.ok) {
+              invalidateIfNeeded(policy, state, nowIso);
+              const nextBad = { ...state, phase: 'stopped', stopReason: verified.reason };
+              recordFormStopDiagnostic(policy, nextBad, {
+                step: 'wait-approval',
+                failedChecks: [verified.slug],
+                failedCheckReasons: [describeFailedCheck(verified.slug)],
+                nowIso,
+              });
+              emitUnattendedNotifyOnce(nextBad, 'ITviec unattended approval failed verification');
+              writeState(nextBad);
+              return denyPre(verified.reason);
+            }
+            if (verified.decision === 'rejected') {
+              invalidateIfNeeded(policy, state, nowIso);
+              const slug = verified.kind === 'review-failed' ? 'review-failed' : 'form-step-failed';
+              const nextRej = { ...state, phase: 'stopped', stopReason: verified.reason };
+              recordFormStopDiagnostic(policy, nextRej, {
+                step: 'wait-approval',
+                failedChecks: [slug],
+                failedCheckReasons: [describeFailedCheck(slug)],
+                nowIso,
+              });
+              emitUnattendedNotifyOnce(nextRej, 'ITviec external review did not pass; stopped');
+              writeState(nextRej);
+              return denyPre(verified.reason);
+            }
+            try {
+              const itviecContext = buildContextFromPolicy(policy);
+              withLock(policy.home, () => {
+                recheckBindingAndLock(policy, nowIso);
+                const cfg = readDocument(policy.home, 'config');
+                if (!applySettings(cfg).itviecUnattended) {
+                  throw new UserError('Unattended ITviec applying was turned off before approval; nothing was sent.');
+                }
+                const loaded = loadContext(policy.home, policy.jobId, {
+                  now: nowIso,
+                  timeZone: policy.timeZone,
+                  requireLock: true,
+                  runId: policy.runId,
+                  itviecContext,
+                });
+                verifyStagedPdfAgainstPlan(policy, loaded);
+                const approval = readSendApproval(policy.home, policy.jobId, { runId: policy.runId });
+                if (!approval || approval.planSha256 !== state.planSha256 || approval.screenSha256 !== state.screenSha256) {
+                  throw new UserError('Send approval token mismatch or expired.');
+                }
+              });
+            } catch (err) {
+              invalidateIfNeeded(policy, state, nowIso);
+              const nextErr = { ...state, phase: 'stopped', stopReason: err.message };
+              recordFormStopDiagnostic(policy, nextErr, {
+                step: 'wait-approval',
+                failedChecks: ['approval-mismatch'],
+                failedCheckReasons: [describeFailedCheck('approval-mismatch')],
+                nowIso,
+              });
+              emitUnattendedNotifyOnce(nextErr, 'ITviec unattended approval check failed');
+              writeState(nextErr);
+              return denyPre(err.message);
+            }
+            authoredScript = `JSON.stringify(${JSON.stringify({ waitStatus: 'approved' })})`;
+            nextPatch = {
+              phase: 'send_approved',
+              externalApprovedSend: true,
+              approvalConsumed: true,
+              approvedReview: verified.autoReview,
+              approvedAccountEmail: verified.payload.accountEmail,
+            };
+          } else {
+            const maxCycles = Number.isInteger(policy.maxApprovalWaitCycles) && policy.maxApprovalWaitCycles > 0
+              ? policy.maxApprovalWaitCycles
+              : ITVIEC_UNATTENDED_MAX_APPROVAL_WAIT_CYCLES;
+            const nextCycles = (state.approvalWaitCycles ?? 0) + 1;
+            if (nextCycles > maxCycles) {
+              invalidateIfNeeded(policy, state, nowIso);
+              const nextTimeout = {
+                ...state,
+                phase: 'stopped',
+                stopReason: 'External review approval did not arrive in time; nothing was sent.',
+              };
+              recordFormStopDiagnostic(policy, nextTimeout, {
+                step: 'wait-approval',
+                failedChecks: ['approval-expired'],
+                failedCheckReasons: [describeFailedCheck('approval-expired')],
+                nowIso,
+              });
+              emitUnattendedNotifyOnce(nextTimeout, 'ITviec external review timed out; stopped');
+              writeState(nextTimeout);
+              return denyPre(nextTimeout.stopReason);
+            }
+            authoredScript = `JSON.stringify(${JSON.stringify({ waitStatus: 'pending', cycle: nextCycles })})`;
+            nextPatch = { approvalWaitCycles: nextCycles };
+          }
+        } else if (marker === ITVIEC_APPLY_MARKERS.RECHECK_BEFORE_SUBMIT && state.phase === 'send_approved' && sendAuthorized && !state.submitted && !state.approvalInvalidated && Boolean(state.inspectedFormUrl) && Boolean(state.inspectedAction) && isPlainObject(state.inspectedSchema)) {
           if (!parentAlive) {
             invalidateIfNeeded(policy, state, nowIso);
             const nextPre = { ...state, phase: 'stopped', stopReason: 'Parent CLI exited before submit recheck.' };
@@ -6139,11 +6840,18 @@ export function runItviecApplyHook({
               failedCheckReasons: [describeFailedCheck('form-step-failed')],
               nowIso,
             });
+            emitUnattendedNotifyOnce(nextPre, 'ITviec unattended stopped before submit');
             writeState(nextPre);
             return denyPre('Parent CLI exited before submit recheck.');
           }
           authoredScript = buildVerifyScript(policy, state);
-        } else if (marker === ITVIEC_APPLY_MARKERS.SUBMIT_FORM && state.phase === 'rechecked_for_submit' && state.userApprovedSend === true && !state.submitted && !state.approvalInvalidated && Boolean(state.inspectedFormUrl) && Boolean(state.inspectedAction) && isPlainObject(state.inspectedSchema)) {
+        } else if (marker === ITVIEC_APPLY_MARKERS.SUBMIT_FORM && state.phase === 'rechecked_for_submit' && submitAuthorized && !state.submitted && !state.approvalInvalidated && Boolean(state.inspectedFormUrl) && Boolean(state.inspectedAction) && isPlainObject(state.inspectedSchema)) {
+          if (policy.dryRun === true) {
+            invalidateIfNeeded(policy, state, nowIso);
+            const nextDry = { ...state, phase: 'dry_run_complete', stopReason: 'Dry run stopped before submit; nothing was sent.' };
+            writeState(nextDry);
+            return denyPre('Dry run mode forbids submitting; nothing was sent.');
+          }
           if (!parentAlive || state.preExistingConfirmation === true || state.preSubmitNoAppliedMark !== true) {
             invalidateIfNeeded(policy, state, nowIso);
             const reason = state.preExistingConfirmation
@@ -6163,6 +6871,7 @@ export function runItviecApplyHook({
               failedCheckReasons: [describeFailedCheck(check)],
               nowIso,
             });
+            emitUnattendedNotifyOnce(nextPre, 'ITviec unattended stopped before submit');
             writeState(nextPre);
             return denyPre(reason);
           }
@@ -6178,7 +6887,15 @@ export function runItviecApplyHook({
               jobId: policy.jobId,
               planSha256: state.planSha256,
               screenSha256: state.screenSha256,
-              account: { account: { email: policy.accountEmail } },
+              ...(isUnattended
+                ? {
+                    autoReview: state.approvedReview,
+                    expectedReviewSha256: state.reviewSha256,
+                    account: { account: { email: state.approvedAccountEmail || policy.accountEmail } },
+                  }
+                : {
+                    account: { account: { email: policy.accountEmail } },
+                  }),
               runId: policy.runId,
               now: nowIso,
               timeZone: policy.timeZone,
@@ -6195,6 +6912,7 @@ export function runItviecApplyHook({
               failedCheckReasons: [describeFailedCheck('form-step-failed')],
               nowIso,
             });
+            emitUnattendedNotifyOnce(nextPre, 'ITviec unattended stopped before submit');
             writeState(nextPre);
             return denyPre(err.message);
           }
@@ -6258,7 +6976,24 @@ export function buildHookSettings(nodePath, hookScriptPath) {
   };
 }
 
-function finalizeSupervisorSession(policy, outcomeObj) {
+export function buildUnattendedHookSettings(nodePath, hookScriptPath) {
+  const mkCmd = (phaseName) => `${shellQuote(nodePath)} ${shellQuote(hookScriptPath)} --apply-hook --hook-phase ${phaseName}`;
+  return {
+    permissions: {
+      deny: ['Read'],
+    },
+    hooks: {
+      PreToolUse: [{ matcher: '.*', hooks: [{ type: 'command', command: mkCmd('pre'), timeout: 30, onFailure: 'block' }] }],
+      PostToolUse: [{ matcher: '.*', hooks: [{ type: 'command', command: mkCmd('post'), timeout: 30, onFailure: 'block' }] }],
+      PostToolUseFailure: [{ matcher: '.*', hooks: [{ type: 'command', command: mkCmd('post-failure'), timeout: 30, onFailure: 'block' }] }],
+      UserPromptSubmit: [{ hooks: [{ type: 'command', command: mkCmd('prompt'), timeout: 30, onFailure: 'block' }] }],
+      Stop: [{ hooks: [{ type: 'command', command: mkCmd('stop'), timeout: 30 }] }],
+      StopFailure: [{ hooks: [{ type: 'command', command: mkCmd('stop-failure'), timeout: 30 }] }],
+    },
+  };
+}
+
+export function finalizeSupervisorSession(policy, outcomeObj) {
   const nowIso = new Date().toISOString();
   if (outcomeObj && outcomeObj.outcome === 'stopped' && outcomeObj.kind === 'check') {
     const effects = recordItviecSiteBlock(policy, 'captcha', nowIso);
@@ -6284,10 +7019,11 @@ function finalizeSupervisorSession(policy, outcomeObj) {
   }
 }
 
-function buildOutcomeFromHookState(policy, hookSnapshot, childExit = null) {
+export function buildOutcomeFromHookState(policy, hookSnapshot, childExit = null) {
   const st = hookSnapshot?.state ?? null;
   const tabClosed = st?.tabClosed === true;
   const tabId = Number.isInteger(st?.tabId) ? st.tabId : null;
+  const isUnattended = policy.mode === 'unattended';
   const sitePaused = st?.sitePaused === true || st?.submitOutcome?.sitePaused === true || Boolean(st?.checkWait && !st?.submitted);
   const base = {
     source: 'itviec',
@@ -6297,9 +7033,16 @@ function buildOutcomeFromHookState(policy, hookSnapshot, childExit = null) {
     tabClosed,
     tabCloseNote: tabId !== null && !tabClosed ? 'Warning: the ITviec Chrome tab opened by this session could not be confirmed closed; close it in Chrome.' : null,
   };
+  const timeoutSlug = !st?.submitted && childExit?.outerTimedOut
+    ? 'outer-timeout'
+    : (!st?.submitted && childExit?.stepTimedOut ? 'step-timeout' : null);
   const diagnosticFields = {
-    ...(Array.isArray(st?.failedChecks) && st.failedChecks.length > 0 ? { failedChecks: st.failedChecks } : {}),
-    ...(Array.isArray(st?.failedCheckReasons) && st.failedCheckReasons.length > 0 ? { failedCheckReasons: st.failedCheckReasons } : {}),
+    ...(Array.isArray(st?.failedChecks) && st.failedChecks.length > 0
+      ? { failedChecks: st.failedChecks }
+      : (timeoutSlug ? { failedChecks: [timeoutSlug] } : {})),
+    ...(Array.isArray(st?.failedCheckReasons) && st.failedCheckReasons.length > 0
+      ? { failedCheckReasons: st.failedCheckReasons }
+      : (timeoutSlug ? { failedCheckReasons: [describeFailedCheck(timeoutSlug)] } : {})),
     ...(typeof st?.dialogOutlineFile === 'string' && st.dialogOutlineFile ? { dialogOutlineFile: st.dialogOutlineFile } : {}),
   };
   if (st?.submitOutcome) {
@@ -6344,6 +7087,22 @@ function buildOutcomeFromHookState(policy, hookSnapshot, childExit = null) {
       reason: st?.fallbackReason || 'The submit click was dispatched, and the session ended before confirmation was confirmed; pending submit is preserved.',
       pendingPreserved: true,
       next: `Run apply pending check ${policy.jobId} --live, or ask the user whether ITviec confirmed the application (on screen or by email) and run apply pending confirm ${policy.jobId} if it was sent or apply pending remove ${policy.jobId} if it was not.`,
+    };
+  }
+  if (st?.phase === 'dry_run_complete') {
+    return {
+      ...base,
+      exitCode: 0,
+      outcome: 'dry-run',
+      mode: 'auto',
+      dryRun: true,
+      submitted: false,
+      reviewSha256: st.reviewSha256 ?? null,
+      screenSha256: st.screenSha256 ?? null,
+      autoReview: st.approvedReview ?? null,
+      pendingPreserved: false,
+      reason: 'Dry run completed upload, external review, and form recheck, and stopped before sending.',
+      next: `Nothing was sent. Run apply itviec-unattended start ${policy.jobId} without --dry-run when ready to send.`,
     };
   }
   if (childExit?.declinedTool) {
@@ -6412,16 +7171,24 @@ function buildOutcomeFromHookState(policy, hookSnapshot, childExit = null) {
       ...diagnosticFields,
       reason: st.stopReason,
       pendingPreserved: false,
-      next: `Ask the user the missing safe questions, save them with question list --job ${policy.jobId} and question answer (or question standard set), then run apply itviec ${policy.jobId} --live again.`,
+      next: isUnattended
+        ? `Ask the user the missing safe questions, save them with question list --job ${policy.jobId} and question answer (or question standard set), then run apply itviec-unattended start ${policy.jobId} again.`
+        : `Ask the user the missing safe questions, save them with question list --job ${policy.jobId} and question answer (or question standard set), then run apply itviec ${policy.jobId} --live again.`,
     };
   }
   const stepPhrase = sessionStepText(st);
-  const initTrustHint = !st?.phase || st.phase === 'init'
+  const initTrustHint = !isUnattended && (!st?.phase || st.phase === 'init')
     ? ' If Claude Code asked whether you trust the folder, choose "Yes, I trust this folder" next time.'
     : '';
-  const fallbackReason = childExit?.timedOut
-    ? `The interactive ITviec session timed out ${stepPhrase}; nothing was sent.${initTrustHint}`
-    : `The interactive ITviec session ended ${stepPhrase}; nothing was sent.${initTrustHint}`;
+  const fallbackReason = isUnattended
+    ? (childExit?.outerTimedOut
+      ? `The unattended ITviec session exceeded its overall timeout ${stepPhrase}; nothing was sent.`
+      : childExit?.stepTimedOut || childExit?.timedOut
+        ? `The unattended ITviec session timed out ${stepPhrase}; nothing was sent.`
+        : `The unattended ITviec session ended ${stepPhrase}; nothing was sent.`)
+    : (childExit?.timedOut
+      ? `The interactive ITviec session timed out ${stepPhrase}; nothing was sent.${initTrustHint}`
+      : `The interactive ITviec session ended ${stepPhrase}; nothing was sent.${initTrustHint}`);
   return {
     ...base,
     exitCode: 3,
@@ -7848,7 +8615,7 @@ export async function checkPendingItviecAttended(home, jobId, {
     throw new UserError('ITviec is turned off; turn it on with source on itviec before running apply pending check.');
   }
   const itviecConfig = config?.sources?.itviec;
-  if (!hasValidApplyConsent(config) && !isValidIsoTimestamp(itviecConfig?.readRiskAcceptedAt)) {
+  if (!hasValidApplyConsent(config) && !isValidIsoTimestamp(itviecConfig?.readRiskAcceptedAt) && !applySettings(config).itviecUnattended) {
     throw new UserError('ITviec Chrome access has not been accepted yet.');
   }
 

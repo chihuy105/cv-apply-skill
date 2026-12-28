@@ -6,10 +6,10 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { bindApplicationsAccount, buildMcpPayload, switchApplicationsAccount, syncApplication } from '../scripts/lib/applications.mjs';
-import { DIALOG_OUTLINE_FILE, FILL_TRACE_FILE, REVIEW_CONTENT_FILE, SEND_APPROVAL_FILE, TOKEN_MS, abortApply, beginSubmit, completeSubmit, issueToken, listPending, prepareApply, readSendApproval, readyApply, releaseHold, submissionDir } from '../scripts/lib/apply.mjs';
-import { closeApplyWindow, closeFormWindow, fillApply, questionsApply, readReviewContent, resultApply, reviewApply, sendApply } from '../scripts/lib/apply-run.mjs';
+import { DIALOG_OUTLINE_FILE, FILL_TRACE_FILE, REVIEW_CONTENT_FILE, SEND_APPROVAL_FILE, TOKEN_MS, abortApply, beginSubmit, completeSubmit, createItviecAttendedContext, issueToken, listPending, prepareApply, readSendApproval, readyApply, releaseHold, submissionDir } from '../scripts/lib/apply.mjs';
+import { closeApplyWindow, closeFormWindow, fillApply, loadContext, questionsApply, readReviewContent, resultApply, reviewApply, reviewWithToken, sendApply } from '../scripts/lib/apply-run.mjs';
 import { BrowserError } from '../scripts/lib/discover.mjs';
-import { buildCvDecisionRecord } from '../scripts/lib/cv-match.mjs';
+import { buildCvDecisionRecord, decideCvForJob } from '../scripts/lib/cv-match.mjs';
 import { writeJobDescription } from '../scripts/lib/descriptions.mjs';
 import { FORM_PROFILE_DIR, FORM_UPLOAD_DIR } from '../scripts/lib/form-browser.mjs';
 import { allowance, normalizeLimits } from '../scripts/lib/apply-limits.mjs';
@@ -35,7 +35,7 @@ import {
 import { answerQuestion, forgetQuestion, loadForm, questionIdFor, resolveForm, saveForm, setStandardAnswer } from '../scripts/lib/questions.mjs';
 import { clearReviewShots } from '../scripts/lib/review-shots.mjs';
 import { assertScheduledFill, assertScheduledSend } from '../scripts/lib/schedule-guard.mjs';
-import { disableApply, disableLinkedinOwnEmail, disableUnattended, enableApply, enableInboxRemoteSend, enableLinkedinOwnEmail, enableUnattended, setApplicant, upsertProfile } from '../scripts/lib/settings.mjs';
+import { disableApply, disableLinkedinOwnEmail, disableUnattended, enableApply, enableInboxRemoteSend, enableItviecUnattended, enableLinkedinOwnEmail, enableSource, enableUnattended, setApplicant, upsertProfile } from '../scripts/lib/settings.mjs';
 import { UserError, acquireApplyLock, browserSessions, initHome, readApplyLock, readDocument, readOptionalDocument, updateDocument } from '../scripts/lib/store.mjs';
 
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
@@ -9293,4 +9293,144 @@ test('linkedinOwnEmail ON: placeholder/invalid stops, legacy form mismatch, mid-
     assert.equal(sent.outcome, 'sent');
     assert.equal(h.log.filter((e) => e.op === 'submit').length, 1);
   }
+});
+
+test('apply-run loadContext, reviewWithToken, and readReviewContent support unattended ITviec mode and reject mode mismatches', (t) => {
+  const tmp = mkdtempSync(join(tmpdir(), 'cv-apply-itviec-run-'));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const home = join(tmp, 'home');
+  initHome(home);
+  const jobId = 'itviec:8801';
+  const jobUrl = 'https://itviec.com/it-jobs/backend-dev-8801';
+  const pdfBytes = Buffer.from('%PDF-1.4\n1 0 obj << /Type /Pages /Count 1 /Kids [2 0 R] >> endobj\n2 0 obj << /Type /Page >> endobj\n%%EOF\n', 'latin1');
+
+  updateDocument(home, 'profiles', (doc) => {
+    const profile = upsertProfile(
+      doc,
+      {
+        id: 'backend',
+        name: 'Backend',
+        description: 'Node.js backend roles',
+        cvId: 'cv-it-1',
+        cvTitle: 'Backend CV',
+        tags: ['Node.js', 'PostgreSQL', 'Backend'],
+        yearsOfExperience: 5,
+        search: {
+          keywords: ['Node.js'],
+          locations: ['Ho Chi Minh'],
+          workTypes: ['hybrid'],
+          firmLimits: { salary: false, country: false, seniority: false, workType: false, postedWithin: false },
+        },
+      },
+      NOW,
+    );
+    writeFileSync(join(home, 'pdfs/backend.pdf'), pdfBytes, { mode: 0o600 });
+    profile.pdf = { autoGenerate: false, ownPdf: 'pdfs/backend.pdf' };
+  });
+
+  updateDocument(home, 'config', (cfg) => {
+    enableSource(cfg, 'itviec', NOW);
+    enableItviecUnattended(cfg, true, NOW);
+    cfg.autoSubmit.dailyCap = 3;
+    cfg.autoSubmit.riskAcceptedAt = NOW;
+    setApplicant(
+      cfg,
+      { firstName: 'Jane', lastName: 'Doe', email: 'jane@example.com', phone: '+84 900000001', location: 'Ho Chi Minh', cvId: 'cv-it-1' },
+      { confirmed: true, now: NOW },
+    );
+    return cfg;
+  });
+
+  bindApplicationsAccount(home, { account: { email: 'jane@example.com' } }, NOW);
+
+  const job = {
+    id: jobId,
+    source: 'itviec',
+    sourceId: '8801',
+    title: 'Senior Node.js PostgreSQL Backend Engineer',
+    company: 'ITviec Corp',
+    location: 'Ho Chi Minh',
+    workType: 'hybrid',
+    url: jobUrl,
+    status: 'potential',
+    selectedProfileId: 'backend',
+    tags: ['Node.js', 'PostgreSQL'],
+    routes: [{ id: jobId, source: 'itviec', url: jobUrl, role: 'primary' }],
+    descriptionFile: null,
+  };
+  writeJobDescription(home, job, 'Senior Node.js PostgreSQL backend engineer', { source: 'detail-page', now: NOW });
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[jobId] = job;
+    return doc;
+  });
+  decideCvForJob(home, {}, { jobId, now: NOW });
+
+  saveForm(home, jobId, {
+    jobId,
+    source: 'itviec',
+    formUrl: jobUrl,
+    readFrom: jobUrl,
+    fetchedAt: NOW,
+    standard: [
+      { fieldKey: 'name', label: 'Full Name', kind: 'text', role: 'name', required: true },
+      { fieldKey: 'phone', label: 'Phone', kind: 'text', role: 'phone', required: true },
+      { fieldKey: 'cv', label: 'CV', kind: 'file', role: 'resume', required: true },
+    ],
+    fields: [],
+    onScreenOnly: [],
+  });
+
+  const lock = acquireApplyLock(home, jobId, NOW, { runId: 'run-itviec-auto-1' });
+  const autoCtx = createItviecAttendedContext({
+    jobId,
+    runId: lock.runId,
+    lockId: lock.lockId,
+    routeId: jobId,
+    sourceId: '8801',
+    url: jobUrl,
+    mode: 'auto',
+  });
+  const assistedCtx = createItviecAttendedContext({
+    jobId,
+    runId: lock.runId,
+    lockId: lock.lockId,
+    routeId: jobId,
+    sourceId: '8801',
+    url: jobUrl,
+    mode: 'assisted',
+  });
+
+  const plan = prepareApply(home, jobId, { unattended: true, runId: lock.runId, now: NOW, timeZone: TZ, itviecContext: autoCtx });
+  assert.equal(plan.ready, true, JSON.stringify(plan.gates));
+
+  assert.throws(
+    () => loadContext(home, jobId, { now: NOW, timeZone: TZ, requireLock: true, runId: lock.runId, itviecContext: assistedCtx }),
+    UserError,
+  );
+  const ctx = loadContext(home, jobId, { now: NOW, timeZone: TZ, requireLock: true, runId: lock.runId, itviecContext: autoCtx });
+  assert.equal(ctx.plan.mode, 'auto');
+
+  const reviewOut = reviewWithToken(
+    home,
+    ctx,
+    { rows: [{ fieldKey: 'name', label: 'Full Name', value: 'Jane Doe', onScreen: 'Jane Doe', origin: 'applicant', matched: true }], optional: [] },
+    { url: jobUrl },
+    'review',
+    NOW,
+    [],
+    'f'.repeat(64),
+  );
+  assert.equal(reviewOut.mode, 'auto');
+  assert.equal(reviewOut.cv.cvId, 'cv-it-1');
+  assert.equal(reviewOut.cv.bytes, pdfBytes.length);
+  assert.equal(typeof reviewOut.cv.sha256, 'string');
+  assert.ok(reviewOut.note.includes('no screenshots'));
+
+  assert.throws(
+    () => readReviewContent(home, jobId, { runId: lock.runId, lockId: lock.lockId, itviecContext: assistedCtx, now: NOW }),
+    UserError,
+  );
+  const stored = readReviewContent(home, jobId, { runId: lock.runId, lockId: lock.lockId, itviecContext: autoCtx, now: NOW });
+  assert.equal(stored.mode, 'auto');
+  assert.equal(stored.cv.bytes, pdfBytes.length);
 });

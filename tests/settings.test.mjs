@@ -10,6 +10,7 @@ import {
   AUTOPILOT_NOTICE,
   COMPANY_APPLY_NOTICE,
   EXPERIENCE_LEVELS,
+  ITVIEC_UNATTENDED_NOTICE,
   LINKEDIN_OWN_EMAIL_NOTICE,
   MIN_AGENT_BROWSER,
   SENIORITY_CUT_YEARS,
@@ -17,18 +18,21 @@ import {
   UNATTENDED_NOTICE,
   addToBlocklist,
   addBoard,
+  applyStatus,
   buildStatus,
   companyKey,
   compareVersions,
   applySettings,
   disableApply,
   disableAutopilot,
+  disableItviecUnattended,
   disableLinkedinOwnEmail,
   disableSource,
   disableUnattended,
   disableUnattendedAiAnswers,
   enableApply,
   enableAutopilot,
+  enableItviecUnattended,
   enableLinkedinOwnEmail,
   enableSource,
   enableUnattended,
@@ -4645,6 +4649,60 @@ test('linkedinOwnEmail risk-consent setting: defaults, notice gate, enable/disab
 
   const offStatus = JSON.parse(runCli(home, ['status']).stdout);
   assert.deepEqual(offStatus.apply.linkedinOwnEmail, { on: false, enabledAt: null, riskAcceptedAt: null });
+});
+
+test('itviecUnattended risk-consent setting: defaults, notice gate, enable/disable, applyStatus, and source off cleanup', () => {
+  const cfg = defaultDocument('config');
+  assert.equal(applySettings(cfg).itviecUnattended, null);
+
+  assert.equal(ITVIEC_UNATTENDED_NOTICE.toLowerCase().includes('battery'), false);
+  assert.equal(ITVIEC_UNATTENDED_NOTICE.toLowerCase().includes('plug'), false);
+  assert.ok(ITVIEC_UNATTENDED_NOTICE.includes('Mac must be awake'));
+  assert.ok(ITVIEC_UNATTENDED_NOTICE.includes('Claude in Chrome extension connected'));
+  assert.ok(ITVIEC_UNATTENDED_NOTICE.includes('no screenshots'));
+  assert.ok(ITVIEC_UNATTENDED_NOTICE.includes('apply itviec-unattended off'));
+
+  const now = '2026-12-20T10:00:00.000Z';
+  assert.throws(
+    () => enableItviecUnattended(cfg, false, now),
+    (err) => err instanceof UserError
+      && err.message.includes(ITVIEC_UNATTENDED_NOTICE)
+      && err.message.includes('--accept-risk'),
+  );
+  assert.throws(() => enableItviecUnattended(cfg, true, 'not-a-timestamp'), UserError);
+  assert.equal(applySettings(cfg).itviecUnattended, null);
+
+  const enabled = enableItviecUnattended(cfg, true, now);
+  assert.deepEqual(enabled, {
+    itviecUnattended: true,
+    enabledAt: now,
+    riskAcceptedAt: now,
+    notice: ITVIEC_UNATTENDED_NOTICE,
+  });
+  assert.deepEqual(applySettings(cfg).itviecUnattended, { enabledAt: now, riskAcceptedAt: now });
+  assert.equal(applySettings(cfg).unattended, null);
+  assert.equal(applySettings(cfg).autopilot, null);
+  assert.equal(cfg.sources?.itviec, undefined);
+
+  const statusOn = applyStatus({ config: cfg, pending: null, applications: null, applyLock: null, now, timeZone: 'UTC' });
+  assert.deepEqual(statusOn.itviecUnattended, { on: true, enabledAt: now, riskAcceptedAt: now });
+
+  cfg.apply.itviecUnattended = { enabledAt: 'invalid', riskAcceptedAt: now };
+  assert.equal(applySettings(cfg).itviecUnattended, null);
+  cfg.apply.itviecUnattended = { enabledAt: now, riskAcceptedAt: 'invalid' };
+  assert.equal(applySettings(cfg).itviecUnattended, null);
+
+  enableSource(cfg, 'itviec', now);
+  enableItviecUnattended(cfg, true, now);
+  disableSource(cfg, 'itviec');
+  assert.equal(applySettings(cfg).itviecUnattended, null);
+
+  enableItviecUnattended(cfg, true, now);
+  assert.deepEqual(disableItviecUnattended(cfg), { itviecUnattended: false, wasOn: true });
+  assert.equal(applySettings(cfg).itviecUnattended, null);
+  assert.deepEqual(disableItviecUnattended(cfg), { itviecUnattended: false, wasOn: false });
+  const statusOff = applyStatus({ config: cfg, pending: null, applications: null, applyLock: null, now, timeZone: 'UTC' });
+  assert.deepEqual(statusOff.itviecUnattended, { on: false, enabledAt: null, riskAcceptedAt: null });
 });
 
 

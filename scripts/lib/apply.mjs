@@ -10,6 +10,7 @@ import {
   assertItviecAttendedContext,
   createItviecAttendedContext,
   isItviecAttendedContext,
+  isItviecUnattendedContext,
   localDateOf,
   noteSubmit,
   noteSuccess,
@@ -19,9 +20,9 @@ import {
   systemTimeZone,
   utcDateOf,
 } from './apply-limits.mjs';
-export { ITVIEC_ATTENDED_DAILY_CEILING, assertItviecAttendedContext, createItviecAttendedContext, isItviecAttendedContext };
+export { ITVIEC_ATTENDED_DAILY_CEILING, assertItviecAttendedContext, createItviecAttendedContext, isItviecAttendedContext, isItviecUnattendedContext };
 import { UNATTENDED_MATCH_PERCENT, cvDecisionGate, resolveCvDecision, unattendedMatchIssue } from './cv-match.mjs';
-export { UNATTENDED_MATCH_PERCENT };
+export { UNATTENDED_MATCH_PERCENT, unattendedMatchIssue };
 import { createDuplicateIndex, normalizeText } from './dedupe.mjs';
 import { readDescriptionText } from './descriptions.mjs';
 import { evaluateFirmLimits, evaluateWorkTypeLimit, normalizeFirmLimits, workTypeConflictMessage, workTypeOverrideWarning } from './firm-limits.mjs';
@@ -336,30 +337,46 @@ function holdKeys(hold) {
   return [hold.jobId, ...(Array.isArray(hold.identityKeys) ? hold.identityKeys.filter((key) => typeof key === 'string') : [])];
 }
 
-function heldEntry(pendingDoc, keys) {
+export function heldEntry(pendingDoc, keys) {
   const wanted = new Set(keys);
   return holdList(pendingDoc).find((hold) => holdKeys(hold).some((key) => wanted.has(key))) ?? null;
 }
 
-export function parseAutoReview(raw) {
+export function parseAutoReview(raw, { allowZeroScreenshots = false, requireReviewSha256 = false } = {}) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new UserError('An unattended send needs the auto review as JSON on stdin: {"verdict": "passed" or "failed", "screenSha256": "<the screenSha256 of the review>", "screenshots": <the number of review screenshots it checked>, "notes": "<short text>"}.');
   }
+  const allowedKeys = requireReviewSha256
+    ? ['verdict', 'screenSha256', 'reviewSha256', 'screenshots', 'notes']
+    : ['verdict', 'screenSha256', 'screenshots', 'notes'];
   for (const key of Object.keys(raw)) {
-    if (!['verdict', 'screenSha256', 'screenshots', 'notes'].includes(key)) throw new UserError(`The auto review has an unknown field "${key}".`);
+    if (!allowedKeys.includes(key)) throw new UserError(`The auto review has an unknown field "${key}".`);
   }
   if (raw.verdict !== 'passed' && raw.verdict !== 'failed') throw new UserError('The auto review verdict must be passed or failed.');
   if (typeof raw.screenSha256 !== 'string' || !SHA256.test(raw.screenSha256)) {
     throw new UserError('The auto review screenSha256 must be the 64-character screenSha256 of the review it checked.');
   }
-  if (!Number.isInteger(raw.screenshots) || raw.screenshots < 1 || raw.screenshots > MAX_REVIEW_SHOTS) {
+  if (requireReviewSha256 && (typeof raw.reviewSha256 !== 'string' || !SHA256.test(raw.reviewSha256))) {
+    throw new UserError('The auto review reviewSha256 must be the 64-character reviewSha256 of the review it checked.');
+  }
+  if (allowZeroScreenshots) {
+    if (!Number.isInteger(raw.screenshots) || raw.screenshots !== 0) {
+      throw new UserError('The auto review screenshots must be 0 for a zero-screenshot review.');
+    }
+  } else if (!Number.isInteger(raw.screenshots) || raw.screenshots < 1 || raw.screenshots > MAX_REVIEW_SHOTS) {
     throw new UserError(`The auto review screenshots must be the number of review screenshots it checked, from 1 to ${MAX_REVIEW_SHOTS}.`);
   }
   const notes = raw.notes === undefined || raw.notes === null ? '' : raw.notes;
   if (typeof notes !== 'string') throw new UserError('The auto review notes must be text.');
   const cleaned = notes.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').trim();
   if (cleaned.length > MAX_REVIEW_NOTES) throw new UserError(`The auto review notes must be at most ${MAX_REVIEW_NOTES} characters.`);
-  return { verdict: raw.verdict, screenSha256: raw.screenSha256, screenshots: raw.screenshots, notes: cleaned };
+  return {
+    verdict: raw.verdict,
+    screenSha256: raw.screenSha256,
+    ...(requireReviewSha256 ? { reviewSha256: raw.reviewSha256 } : {}),
+    screenshots: raw.screenshots,
+    notes: cleaned,
+  };
 }
 
 function sampleContentRefusal(buffer, nextStep) {
@@ -1382,9 +1399,14 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
   void allowGapApproval;
   let activeRoute;
   if (hasItviecContext) {
-    assertItviecAttendedContext(itviecContext, { jobId: job.id });
-    if (mode !== 'assisted' || inboxApproval) {
-      throw new UserError('Attended ITviec applying only supports assisted mode without job inbox approval.');
+    const expectedMode = isItviecUnattendedContext(itviecContext) ? 'auto' : 'assisted';
+    assertItviecAttendedContext(itviecContext, { jobId: job.id, mode: expectedMode });
+    if (mode !== expectedMode || inboxApproval) {
+      throw new UserError(
+        expectedMode === 'auto'
+          ? 'Unattended ITviec applying only supports auto mode without job inbox approval.'
+          : 'Attended ITviec applying only supports assisted mode without job inbox approval.',
+      );
     }
     const matched = jobRoutes(job).find((entry) => (
       entry.id === itviecContext.routeId
@@ -1440,8 +1462,19 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
   let sourceReason = null;
   if (activeRoute.source === 'itviec' && hasItviecContext) {
     const itviecEntry = config?.sources?.itviec;
+    const expectedMode = isItviecUnattendedContext(itviecContext) ? 'auto' : 'assisted';
     if (!itviecEntry || typeof itviecEntry !== 'object' || typeof itviecEntry.enabledAt !== 'string' || Number.isNaN(Date.parse(itviecEntry.enabledAt))) {
       sourceReason = 'ITviec is turned off; turn it on with source on itviec before applying on ITviec.';
+    } else if (expectedMode === 'auto') {
+      if (
+        !apply.itviecUnattended
+        || typeof apply.itviecUnattended.enabledAt !== 'string'
+        || Number.isNaN(Date.parse(apply.itviecUnattended.enabledAt))
+        || typeof apply.itviecUnattended.riskAcceptedAt !== 'string'
+        || Number.isNaN(Date.parse(apply.itviecUnattended.riskAcceptedAt))
+      ) {
+        sourceReason = 'Unattended ITviec applying is off; turn it on with apply itviec-unattended on --accept-risk.';
+      }
     } else if (typeof itviecEntry.applyRiskAcceptedAt !== 'string' || Number.isNaN(Date.parse(itviecEntry.applyRiskAcceptedAt))) {
       sourceReason = 'Attended ITviec applying needs --accept-risk first.';
     }
@@ -1482,6 +1515,7 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
 
   let unattendedReason = null;
   if (mode === 'auto') {
+    const isItviecUnattended = activeRoute.source === 'itviec' && isItviecUnattendedContext(itviecContext);
     const hold = heldEntry(pendingDoc, keys);
     const verifiedIds = new Set(verifiedJobIds(job));
     const unknownBlocks = (Array.isArray(formBundle.onScreenOnly) ? formBundle.onScreenOnly : []).filter((entry) => !entry || !entry.fieldKey);
@@ -1500,7 +1534,9 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
       unattendedReason = isInboxRemote
         ? 'This LinkedIn Easy Apply form is a single page with no Review page, so remote sending for approved inbox jobs stops on it; apply to this job in a watched run so the user can review it and type send.'
         : 'This LinkedIn Easy Apply form is a single page with no Review page, so unattended sending stops on it; apply to this job in a watched run so the user can review it and type send.';
-    } else if (!isInboxRemote && !apply.unattended) {
+    } else if (isItviecUnattended && !apply.itviecUnattended) {
+      unattendedReason = 'Unattended ITviec applying is off; turn it on with apply itviec-unattended on --accept-risk.';
+    } else if (!isItviecUnattended && !isInboxRemote && !apply.unattended) {
       unattendedReason = 'Unattended sending is off; the user turns it on with apply unattended on --accept-risk.';
     } else if (isInboxRemote && !remoteSend) {
       unattendedReason = 'Remote sending for approved inbox jobs is off; the user turns it on with inbox remote-send on --accept-risk.';
@@ -1531,6 +1567,8 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
       unattendedReason = cvAutoIssue;
     } else if (unsafeDrafts.length > 0) {
       unattendedReason = `${unsafeDrafts.length === 1 ? 'An AI-written answer on this form is' : `${unsafeDrafts.length} AI-written answers on this form are`} not a free-text answer written for this job on a question that asks nothing sensitive (${draftLabels(unsafeDrafts)}); cv-apply never sends such an answer unattended, so apply to this job with the user.`;
+    } else if (aiDrafts.length > 0 && isItviecUnattended) {
+      unattendedReason = `Unattended ITviec applying never sends AI-written answers (${draftLabels(aiDrafts)}); save your own answer or apply with the user.`;
     } else if (aiDrafts.length > 0 && !apply.unattended?.aiAnswers) {
       unattendedReason = `${aiDrafts.length === 1 ? 'An answer on this form is an AI-written draft' : `${aiDrafts.length} answers on this form are AI-written drafts`} (${draftLabels(aiDrafts)}); cv-apply sends an AI-written answer unattended only while AI answers are on, which only the user turns on with apply unattended ai-answers on --accept-risk, so apply to this job with the user.`;
     } else if (hold) {
@@ -1689,14 +1727,19 @@ export function prepareApply(home, jobId, { allowSameCompany = false, unattended
   }
   const cleanRunId = normalizeRunId(runId);
   const useInbox = inboxApproved === true || inboxRemote === true;
-  if (hasItviecContext && (unattended === true || useInbox)) {
-    throw new UserError('Attended ITviec applying does not support --unattended or job inbox.');
-  }
-  const mode = unattended === true || inboxRemote === true ? 'auto' : 'assisted';
   const id = requireJobId(jobId);
   if (hasItviecContext) {
-    assertItviecAttendedContext(itviecContext, { jobId: id, runId: cleanRunId });
+    const expectedMode = isItviecUnattendedContext(itviecContext) ? 'auto' : 'assisted';
+    if (expectedMode === 'auto') {
+      if (unattended !== true || useInbox || allowGapApproval === true || allowSameCompany === true || scheduledRun) {
+        throw new UserError('Unattended ITviec applying requires unattended mode and forbids job inbox, gap approvals, same-company override, and scheduled runs.');
+      }
+    } else if (unattended === true || useInbox) {
+      throw new UserError('Attended ITviec applying does not support --unattended or job inbox.');
+    }
+    assertItviecAttendedContext(itviecContext, { jobId: id, runId: cleanRunId, mode: expectedMode });
   }
+  const mode = unattended === true || inboxRemote === true ? 'auto' : 'assisted';
   return withLock(home, () => {
     if (hasItviecContext) {
       const held = readApplyLock(home, now);
@@ -1975,6 +2018,7 @@ export function issueToken(home, { jobId, planSha256, screenSha256, screenshots,
         jobId: id,
         runId: cleanRunId ?? lock.runId,
         lockId: lock.lockId,
+        mode: isItviecUnattendedContext(itviecContext) ? 'auto' : 'assisted',
       });
     }
     if (typeof planSha256 !== 'string' || !SHA256.test(planSha256)) {
@@ -2009,13 +2053,21 @@ export function issueToken(home, { jobId, planSha256, screenSha256, screenshots,
       throw new UserError(`The apply plan for ${id} is not ready; resolve all failing gates first.`);
     }
     if (plan.source === 'itviec' || hasItviecContext) {
-      if (!hasItviecContext || plan.source !== 'itviec' || plan.mode !== 'assisted') {
+      const expectedMode = isItviecUnattendedContext(itviecContext) ? 'auto' : 'assisted';
+      if (!hasItviecContext || plan.source !== 'itviec' || plan.mode !== expectedMode) {
         throw new UserError('ITviec send approvals can only be issued inside an active attended ITviec session.');
       }
-      assertItviecAttendedContext(itviecContext, { jobId: id, runId: plan.runId ?? lock.runId, lockId: lock.lockId, url: plan.url });
+      assertItviecAttendedContext(itviecContext, { jobId: id, runId: plan.runId ?? lock.runId, lockId: lock.lockId, url: plan.url, mode: expectedMode });
       const config = readDocument(home, 'config');
       const itviecEntry = config?.sources?.itviec;
-      if (!itviecEntry || typeof itviecEntry.enabledAt !== 'string' || typeof itviecEntry.applyRiskAcceptedAt !== 'string') {
+      if (!itviecEntry || typeof itviecEntry.enabledAt !== 'string' || Number.isNaN(Date.parse(itviecEntry.enabledAt))) {
+        throw new UserError('ITviec source is no longer enabled.');
+      }
+      if (expectedMode === 'auto') {
+        if (!applySettings(config).itviecUnattended) {
+          throw new UserError('Unattended ITviec applying is no longer enabled.');
+        }
+      } else if (typeof itviecEntry.applyRiskAcceptedAt !== 'string' || Number.isNaN(Date.parse(itviecEntry.applyRiskAcceptedAt))) {
         throw new UserError('ITviec source or attended applying consent is no longer enabled.');
       }
     }
@@ -2119,7 +2171,7 @@ export function issueToken(home, { jobId, planSha256, screenSha256, screenshots,
   });
 }
 
-export function beginSubmit(home, { jobId, token, planSha256, screenSha256, account, autoReview = null, inboxClaim = null, runId = null, now = new Date().toISOString(), timeZone = systemTimeZone(), random = Math.random, itviecContext = null, scheduledRun = isScheduledEnv() } = {}) {
+export function beginSubmit(home, { jobId, token, planSha256, screenSha256, account, autoReview = null, expectedReviewSha256 = null, inboxClaim = null, runId = null, now = new Date().toISOString(), timeZone = systemTimeZone(), random = Math.random, itviecContext = null, scheduledRun = isScheduledEnv() } = {}) {
   const id = canonicalIdOf(home, requireJobId(jobId));
   const cleanRunId = normalizeRunId(runId);
   const hasItviecContext = itviecContext !== null && itviecContext !== undefined;
@@ -2140,6 +2192,7 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, acco
         jobId: id,
         runId: cleanRunId ?? lock.runId,
         lockId: lock.lockId,
+        mode: isItviecUnattendedContext(itviecContext) ? 'auto' : 'assisted',
       });
     }
     const appsDoc = readDocument(home, 'applications');
@@ -2188,7 +2241,8 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, acco
       throw new UserError(`The apply plan for ${id} belongs to run ${parsedPlan.runId}.`);
     }
     if (parsedPlan?.source === 'itviec' || hasItviecContext) {
-      if (!hasItviecContext || parsedPlan?.source !== 'itviec' || parsedPlan?.mode !== 'assisted') {
+      const expectedMode = isItviecUnattendedContext(itviecContext) ? 'auto' : 'assisted';
+      if (!hasItviecContext || parsedPlan?.source !== 'itviec' || parsedPlan?.mode !== expectedMode) {
         throw new UserError('ITviec applications can only be submitted inside an active attended ITviec session.');
       }
       assertItviecAttendedContext(itviecContext, {
@@ -2196,6 +2250,7 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, acco
         runId: parsedPlan.runId ?? lock.runId,
         lockId: lock.lockId,
         url: parsedPlan.url,
+        mode: expectedMode,
       });
       if ((entry.runId ?? null) !== itviecContext.runId || (entry.lockId ?? null) !== itviecContext.lockId) {
         throw new UserError('That ITviec send token does not belong to the active attended ITviec session.');
@@ -2265,11 +2320,22 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, acco
     }
     let review = null;
     if (plan.mode === 'auto') {
-      review = parseAutoReview(autoReview);
-      if (review.verdict !== 'passed') throw new UserError('The auto review did not pass; nothing was sent.');
-      if (review.screenSha256 !== entry.screenSha256) throw new UserError('The auto review is for another screen than this send token; fill the form again.');
-      if (!Number.isInteger(entry.screenshots)) throw new UserError('This send token is from before cv-apply captured the whole form for the review; fill the form again.');
-      if (review.screenshots !== entry.screenshots) throw new UserError(`The auto review checked ${review.screenshots} of the ${entry.screenshots} review screenshots; nothing was sent. Give the reviewer every screenshot and fill the form again.`);
+      if (isItviecUnattendedContext(itviecContext)) {
+        if (typeof expectedReviewSha256 !== 'string' || !SHA256.test(expectedReviewSha256)) {
+          throw new UserError('Unattended ITviec submit requires a valid 64-character expectedReviewSha256.');
+        }
+        review = parseAutoReview(autoReview, { allowZeroScreenshots: true, requireReviewSha256: true });
+        if (review.verdict !== 'passed') throw new UserError('The auto review did not pass; nothing was sent.');
+        if (review.screenSha256 !== entry.screenSha256) throw new UserError('The auto review is for another screen than this send token; fill the form again.');
+        if (review.reviewSha256 !== expectedReviewSha256) throw new UserError('The auto review is for another review readback than this send token; nothing was sent.');
+        if (entry.screenshots !== 0 || review.screenshots !== 0) throw new UserError('Unattended ITviec auto review requires zero screenshots.');
+      } else {
+        review = parseAutoReview(autoReview);
+        if (review.verdict !== 'passed') throw new UserError('The auto review did not pass; nothing was sent.');
+        if (review.screenSha256 !== entry.screenSha256) throw new UserError('The auto review is for another screen than this send token; fill the form again.');
+        if (!Number.isInteger(entry.screenshots)) throw new UserError('This send token is from before cv-apply captured the whole form for the review; fill the form again.');
+        if (review.screenshots !== entry.screenshots) throw new UserError(`The auto review checked ${review.screenshots} of the ${entry.screenshots} review screenshots; nothing was sent. Give the reviewer every screenshot and fill the form again.`);
+      }
     } else if (autoReview !== null && autoReview !== undefined) {
       throw new UserError('An auto review is read only for an unattended plan; this plan needs the user\'s send.');
     }

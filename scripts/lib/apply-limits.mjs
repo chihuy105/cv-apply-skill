@@ -325,7 +325,7 @@ function requireNonEmptyContextText(value, label) {
   return value.trim();
 }
 
-export function createItviecAttendedContext({ jobId, runId, lockId, routeId = null, sourceId, url }) {
+export function createItviecAttendedContext({ jobId, runId, lockId, routeId = null, sourceId, url, mode = 'assisted' }) {
   const cleanJobId = requireNonEmptyContextText(jobId, 'jobId');
   const cleanRunId = requireNonEmptyContextText(runId, 'runId');
   const cleanLockId = requireNonEmptyContextText(lockId, 'lockId');
@@ -335,8 +335,12 @@ export function createItviecAttendedContext({ jobId, runId, lockId, routeId = nu
   if (!cleanUrl.startsWith('https://itviec.com/it-jobs/')) {
     throw new UserError('ITviec attended context requires a canonical ITviec job URL.');
   }
+  if (mode !== 'assisted' && mode !== 'auto') {
+    throw new UserError('ITviec context mode must be "assisted" or "auto".');
+  }
   const ctx = Object.freeze({
     source: 'itviec',
+    mode,
     jobId: cleanJobId,
     runId: cleanRunId,
     lockId: cleanLockId,
@@ -352,9 +356,16 @@ export function isItviecAttendedContext(ctx) {
   return Boolean(ctx && typeof ctx === 'object' && ITVIEC_ATTENDED_CONTEXTS.has(ctx));
 }
 
-export function assertItviecAttendedContext(ctx, { jobId = null, runId = null, lockId = null, url = null } = {}) {
+export function isItviecUnattendedContext(ctx) {
+  return isItviecAttendedContext(ctx) && ctx.mode === 'auto';
+}
+
+export function assertItviecAttendedContext(ctx, { jobId = null, runId = null, lockId = null, url = null, mode = null } = {}) {
   if (!isItviecAttendedContext(ctx)) {
     throw new UserError('ITviec applying requires an active attended ITviec session context.');
+  }
+  if (mode !== null && mode !== undefined && ctx.mode !== mode) {
+    throw new UserError(`ITviec context mode is "${ctx.mode}", not "${mode}".`);
   }
   if (jobId !== null && jobId !== undefined && ctx.jobId !== jobId) {
     throw new UserError(`ITviec attended context belongs to ${ctx.jobId}, not ${jobId}.`);

@@ -18,8 +18,12 @@ import {
   addHold,
   beginSubmit,
   completeSubmit,
+  createItviecAttendedContext,
+  evaluateGates,
   forgetSubmission,
+  heldEntry,
   invalidateSendApproval,
+  isItviecUnattendedContext,
   issueToken,
   listPending,
   parseAutoReview,
@@ -31,13 +35,14 @@ import {
   releaseHold,
   removePending,
   submissionDir,
+  unattendedMatchIssue,
 } from '../scripts/lib/apply.mjs';
 import { abortBrowserApply, startBrowserApply } from '../scripts/lib/browser-apply.mjs';
 import { allowance, normalizeLimits, submittedRecords } from '../scripts/lib/apply-limits.mjs';
 import { withRunLock } from '../scripts/lib/discover.mjs';
 import { parseGreenhouseForm } from '../scripts/lib/forms.mjs';
 import { answerQuestion, loadForm, mentionsSensitive, questionIdFor, requireJobId, resolveForm, saveForm, setStandardAnswer } from '../scripts/lib/questions.mjs';
-import { disableApply, disableUnattended, disableUnattendedAiAnswers, enableApply, enableUnattended, enableUnattendedAiAnswers, setApplicant, upsertProfile, useAutoPdf } from '../scripts/lib/settings.mjs';
+import { disableApply, disableUnattended, disableUnattendedAiAnswers, enableApply, enableItviecUnattended, enableSource, enableUnattended, enableUnattendedAiAnswers, setApplicant, upsertProfile, useAutoPdf } from '../scripts/lib/settings.mjs';
 import { UserError, acquireApplyLock, initHome, readApplyLock, readDocument, readOptionalDocument, updateDocument, withLock } from '../scripts/lib/store.mjs';
 import { SAMPLE_CV_TEXT, buildPdf } from './helpers/pdf-fixtures.mjs';
 
@@ -2505,4 +2510,236 @@ test('send-approval.json enforces 0600/0700 non-symlink permissions and unlinks 
   abortApply(home, jobId, { now: NOW, runId: 'run-alpha' });
   assert.equal(existsSync(approvalPath), false);
   assert.equal(lock.runId, 'run-alpha');
+});
+
+test('parseAutoReview supports allowZeroScreenshots and requireReviewSha256 without changing defaults', () => {
+  const reviewSha = 'c'.repeat(64);
+  assert.throws(
+    () => parseAutoReview({ verdict: 'passed', screenSha256: SCREEN_SHA, screenshots: 0, notes: 'ok' }),
+    UserError,
+  );
+  assert.throws(
+    () => parseAutoReview({ verdict: 'passed', screenSha256: SCREEN_SHA, reviewSha256: reviewSha, screenshots: 1, notes: 'ok' }),
+    UserError,
+  );
+
+  const parsed = parseAutoReview(
+    { verdict: 'passed', screenSha256: SCREEN_SHA, reviewSha256: reviewSha, screenshots: 0, notes: 'readback ok' },
+    { allowZeroScreenshots: true, requireReviewSha256: true },
+  );
+  assert.deepEqual(parsed, {
+    verdict: 'passed',
+    screenSha256: SCREEN_SHA,
+    reviewSha256: reviewSha,
+    screenshots: 0,
+    notes: 'readback ok',
+  });
+
+  assert.throws(
+    () => parseAutoReview({ verdict: 'passed', screenSha256: SCREEN_SHA, reviewSha256: reviewSha, screenshots: 1, notes: 'bad' }, { allowZeroScreenshots: true, requireReviewSha256: true }),
+    UserError,
+  );
+  assert.throws(
+    () => parseAutoReview({ verdict: 'passed', screenSha256: SCREEN_SHA, screenshots: 0, notes: 'missing hash' }, { allowZeroScreenshots: true, requireReviewSha256: true }),
+    UserError,
+  );
+});
+
+test('unattended ITviec gates, prepareApply, issueToken, and beginSubmit enforce itviecUnattended, zero shots, and reviewSha256', (t) => {
+  const home = makeHome(t);
+  initHome(home, NOW);
+  const jobId = 'itviec:9901';
+  const jobUrl = 'https://itviec.com/it-jobs/senior-node-9901';
+  const reviewSha = 'd'.repeat(64);
+  const wrongReviewSha = 'e'.repeat(64);
+
+  updateDocument(home, 'profiles', (doc) => {
+    const profile = upsertProfile(
+      doc,
+      {
+        id: 'node-profile',
+        name: 'Node Backend',
+        description: 'Senior Node.js backend services',
+        cvId: 'cv-1',
+        cvTitle: 'Node CV',
+        tags: ['Node.js', 'PostgreSQL', 'Backend'],
+        yearsOfExperience: 5,
+        search: {
+          keywords: ['Node.js'],
+          locations: ['Ho Chi Minh'],
+          workTypes: ['hybrid'],
+          firmLimits: { salary: false, country: false, seniority: false, workType: false, postedWithin: false },
+        },
+      },
+      NOW,
+    );
+    writeFileSync(join(home, 'pdfs/node-profile.pdf'), PDF_BYTES, { mode: 0o600 });
+    profile.pdf = { autoGenerate: false, ownPdf: 'pdfs/node-profile.pdf' };
+  });
+
+  updateDocument(home, 'config', (cfg) => {
+    enableSource(cfg, 'itviec', NOW);
+    cfg.autoSubmit.dailyCap = 3;
+    cfg.autoSubmit.riskAcceptedAt = NOW;
+    setApplicant(
+      cfg,
+      {
+        firstName: 'Jane',
+        lastName: 'Doe',
+        email: ACCOUNT_EMAIL,
+        phone: '+84 900000000',
+        location: 'Ho Chi Minh',
+        cvId: 'cv-1',
+      },
+      { confirmed: true, now: NOW },
+    );
+    return cfg;
+  });
+
+  bindApplicationsAccount(home, LIVE_ACCOUNT, NOW);
+
+  const job = {
+    id: jobId,
+    source: 'itviec',
+    sourceId: '9901',
+    title: 'Senior NodeJS Engineer',
+    company: 'Acme Tech',
+    location: 'Ho Chi Minh',
+    workType: 'hybrid',
+    url: jobUrl,
+    status: 'potential',
+    selectedProfileId: 'node-profile',
+    tags: ['Node.js', 'PostgreSQL', 'Backend'],
+    routes: [{ id: jobId, source: 'itviec', url: jobUrl, role: 'primary' }],
+    descriptionFile: null,
+  };
+  writeJobDescription(home, job, 'Senior Node.js PostgreSQL backend engineer', { source: 'detail-page', now: NOW });
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[jobId] = job;
+    return doc;
+  });
+  decideCvForJob(home, {}, { jobId, now: NOW });
+
+  saveForm(home, jobId, {
+    jobId,
+    source: 'itviec',
+    formUrl: jobUrl,
+    readFrom: jobUrl,
+    fetchedAt: NOW,
+    standard: [
+      { fieldKey: 'name', label: 'Full Name', kind: 'text', role: 'name', required: true },
+      { fieldKey: 'phone', label: 'Phone', kind: 'text', role: 'phone', required: true },
+      { fieldKey: 'cv', label: 'CV', kind: 'file', role: 'resume', required: true },
+    ],
+    fields: [
+      { fieldKey: 'cover', label: 'Cover Letter', kind: 'textarea', required: false },
+    ],
+    onScreenOnly: [],
+  });
+
+  const lock = withLock(home, () => acquireApplyLock(home, jobId, NOW, { runId: 'run-auto-1' }));
+  const autoCtx = createItviecAttendedContext({
+    jobId,
+    runId: lock.runId,
+    lockId: lock.lockId,
+    routeId: jobId,
+    sourceId: '9901',
+    url: jobUrl,
+    mode: 'auto',
+  });
+  assert.equal(isItviecUnattendedContext(autoCtx), true);
+
+  // Refuses when apply.itviecUnattended is off even if apply.unattended is on
+  updateDocument(home, 'config', (cfg) => {
+    enableUnattended(cfg, true, NOW);
+    return cfg;
+  });
+  const offPlan = prepareApply(home, jobId, { unattended: true, runId: lock.runId, now: NOW, timeZone: TZ, itviecContext: autoCtx });
+  assert.equal(offPlan.ready, false);
+  assert.ok(offPlan.gates.some((g) => g.gate === 'source' && !g.ok));
+  assert.ok(offPlan.gates.some((g) => g.gate === 'unattended' && !g.ok));
+
+  // Turn on itviecUnattended (without watched applyRiskAcceptedAt or apply.unattended)
+  updateDocument(home, 'config', (cfg) => {
+    disableUnattended(cfg);
+    enableItviecUnattended(cfg, true, NOW);
+    return cfg;
+  });
+
+  // Forbids watched / invalid flags on auto ITviec context
+  assert.throws(
+    () => prepareApply(home, jobId, { unattended: false, runId: lock.runId, now: NOW, timeZone: TZ, itviecContext: autoCtx }),
+    UserError,
+  );
+  assert.throws(
+    () => prepareApply(home, jobId, { unattended: true, allowSameCompany: true, runId: lock.runId, now: NOW, timeZone: TZ, itviecContext: autoCtx }),
+    UserError,
+  );
+
+  // Ready when all gates pass
+  const plan = prepareApply(home, jobId, { unattended: true, runId: lock.runId, now: NOW, timeZone: TZ, itviecContext: autoCtx });
+  assert.equal(plan.ready, true, JSON.stringify(plan.gates));
+  assert.equal(plan.mode, 'auto');
+  assert.equal(plan.source, 'itviec');
+
+  // issueToken enforces screenshots === 0 and mode === 'auto'
+  assert.throws(
+    () => issueToken(home, { jobId, planSha256: plan.planSha256, screenSha256: SCREEN_SHA, screenshots: 1, runId: lock.runId, now: NOW, itviecContext: autoCtx }),
+    UserError,
+  );
+  const { token } = issueToken(home, {
+    jobId,
+    planSha256: plan.planSha256,
+    screenSha256: SCREEN_SHA,
+    screenshots: 0,
+    runId: lock.runId,
+    now: NOW,
+    itviecContext: autoCtx,
+  });
+
+  // beginSubmit rejects mismatched expectedReviewSha256
+  assert.throws(
+    () => beginSubmit(home, {
+      jobId,
+      token,
+      planSha256: plan.planSha256,
+      screenSha256: SCREEN_SHA,
+      account: LIVE_ACCOUNT,
+      autoReview: { verdict: 'passed', screenSha256: SCREEN_SHA, reviewSha256: reviewSha, screenshots: 0, notes: 'ok' },
+      expectedReviewSha256: wrongReviewSha,
+      runId: lock.runId,
+      now: NOW,
+      timeZone: TZ,
+      itviecContext: autoCtx,
+    }),
+    UserError,
+  );
+
+  // Re-issue and succeed with matching expectedReviewSha256
+  const issued2 = issueToken(home, {
+    jobId,
+    planSha256: plan.planSha256,
+    screenSha256: SCREEN_SHA,
+    screenshots: 0,
+    runId: lock.runId,
+    now: NOW,
+    itviecContext: autoCtx,
+  });
+  const submitRes = beginSubmit(home, {
+    jobId,
+    token: issued2.token,
+    planSha256: plan.planSha256,
+    screenSha256: SCREEN_SHA,
+    account: LIVE_ACCOUNT,
+    autoReview: { verdict: 'passed', screenSha256: SCREEN_SHA, reviewSha256: reviewSha, screenshots: 0, notes: 'ok' },
+    expectedReviewSha256: reviewSha,
+    runId: lock.runId,
+    now: NOW,
+    timeZone: TZ,
+    random: () => 0,
+    itviecContext: autoCtx,
+  });
+  assert.equal(submitRes.jobId, jobId);
+  assert.equal(typeof heldEntry, 'function');
+  assert.equal(typeof unattendedMatchIssue, 'function');
 });

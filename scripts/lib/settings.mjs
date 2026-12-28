@@ -760,6 +760,16 @@ export function applySettings(config) {
   const linkedinOwnEmail = linkedinOwnEmailRaw && typeof linkedinOwnEmailRaw.enabledAt === 'string'
     ? { enabledAt: linkedinOwnEmailRaw.enabledAt, riskAcceptedAt: typeof linkedinOwnEmailRaw.riskAcceptedAt === 'string' ? linkedinOwnEmailRaw.riskAcceptedAt : linkedinOwnEmailRaw.enabledAt }
     : null;
+  const itviecUnattendedRaw = raw.itviecUnattended && typeof raw.itviecUnattended === 'object' && !Array.isArray(raw.itviecUnattended) ? raw.itviecUnattended : null;
+  const itviecUnattended = itviecUnattendedRaw
+    && typeof itviecUnattendedRaw.enabledAt === 'string'
+    && !Number.isNaN(Date.parse(itviecUnattendedRaw.enabledAt))
+    && (itviecUnattendedRaw.riskAcceptedAt === undefined || itviecUnattendedRaw.riskAcceptedAt === null || (typeof itviecUnattendedRaw.riskAcceptedAt === 'string' && !Number.isNaN(Date.parse(itviecUnattendedRaw.riskAcceptedAt))))
+    ? {
+      enabledAt: itviecUnattendedRaw.enabledAt,
+      riskAcceptedAt: typeof itviecUnattendedRaw.riskAcceptedAt === 'string' ? itviecUnattendedRaw.riskAcceptedAt : itviecUnattendedRaw.enabledAt,
+    }
+    : null;
   config.apply = {
     sources,
     linkedinApplyRiskAcceptedAt: typeof raw.linkedinApplyRiskAcceptedAt === 'string' ? raw.linkedinApplyRiskAcceptedAt : null,
@@ -767,6 +777,7 @@ export function applySettings(config) {
     unattended,
     autopilot,
     linkedinOwnEmail,
+    itviecUnattended,
   };
   return config.apply;
 }
@@ -880,6 +891,27 @@ export function disableLinkedinOwnEmail(config) {
   const wasOn = apply.linkedinOwnEmail !== null;
   apply.linkedinOwnEmail = null;
   return { linkedinOwnEmail: false, wasOn };
+}
+
+export const ITVIEC_UNATTENDED_NOTICE = 'With unattended ITviec applying on, cv-apply can submit ITviec applications in your own signed-in Google Chrome without opening a separate Terminal window or asking you to approve the CV upload or type send. Before it runs, your Mac must be awake and Google Chrome must be open and signed in to ITviec with the Claude in Chrome extension connected. For each shortlisted ITviec job that passes your job rules and your daily limit for other job sites, cv-apply opens one ITviec tab, fills only your confirmed details and saved answers (never AI-written answers), uploads your chosen CV PDF, and gives a readback of every field, the CV name and size, the job, and the job rules check (with no screenshots) to a separate read-only AI reviewer. Nothing is sent unless that reviewer passes that exact form and nothing changes on screen before submit. Each application goes out in your name, you are answerable for what it says, and cv-apply cannot recall it once sent. If ITviec asks to sign in, shows a human check or block, or asks a required question without a saved answer, cv-apply immediately closes the tab, sends nothing, sends you one notification, and leaves the job for you (and pauses ITviec for the rest of the day on a block). Turning this on does not turn on the daily schedule or LinkedIn unattended sending, and you can turn it off at any time with apply itviec-unattended off. Do you want cv-apply to send ITviec applications without asking you each time?';
+
+export function enableItviecUnattended(config, acceptRisk, now = new Date().toISOString()) {
+  const apply = applySettings(config);
+  if (acceptRisk !== true) {
+    throw new UserError(`${ITVIEC_UNATTENDED_NOTICE} Turning on unattended ITviec applying needs --accept-risk, passed only after the user has read this notice and answered yes.`);
+  }
+  if (typeof now !== 'string' || Number.isNaN(Date.parse(now))) {
+    throw new UserError('now must be a valid ISO timestamp.');
+  }
+  apply.itviecUnattended = { enabledAt: now, riskAcceptedAt: now };
+  return { itviecUnattended: true, enabledAt: now, riskAcceptedAt: now, notice: ITVIEC_UNATTENDED_NOTICE };
+}
+
+export function disableItviecUnattended(config) {
+  const apply = applySettings(config);
+  const wasOn = apply.itviecUnattended !== null;
+  apply.itviecUnattended = null;
+  return { itviecUnattended: false, wasOn };
 }
 
 export const INBOX_UPLOAD_NOTICE = 'Do you want me to save the jobs I find to the job inbox in your CVBuilderKit account, the one you confirmed, so you can review them and approve or reject them from your phone or computer? For each job I save its details, the job description, a short summary of how well you fit, the CV chosen for it, and your synced application answers (work permission, pay expectations, notice period, years of experience, profile links, relocation, past-employer and other job answers, including one-job answers). These never leave this computer: your answers about diversity (such as gender, ethnicity, disability or veteran status), background checks and legal consent, and any CV PDF kept only on this computer. You can change your mind at any time: just ask me to turn it off.';
@@ -1059,6 +1091,7 @@ export function enableSource(config, raw, now = new Date().toISOString()) {
 export function disableSource(config, raw) {
   const source = vnSource(raw);
   if (config.sources && typeof config.sources === 'object' && !Array.isArray(config.sources)) delete config.sources[source];
+  if (source === 'itviec') applySettings(config).itviecUnattended = null;
   return { source, on: false, sources: listSources(config) };
 }
 
@@ -1349,6 +1382,9 @@ export function applyStatus({ config, pending, applications, applyLock, now, tim
       : { on: false, enabledAt: null, riskAcceptedAt: null, aiAnswers: { on: false, enabledAt: null, riskAcceptedAt: null } },
     linkedinOwnEmail: apply.linkedinOwnEmail
       ? { on: true, enabledAt: apply.linkedinOwnEmail.enabledAt, riskAcceptedAt: apply.linkedinOwnEmail.riskAcceptedAt }
+      : { on: false, enabledAt: null, riskAcceptedAt: null },
+    itviecUnattended: apply.itviecUnattended
+      ? { on: true, enabledAt: apply.itviecUnattended.enabledAt, riskAcceptedAt: apply.itviecUnattended.riskAcceptedAt }
       : { on: false, enabledAt: null, riskAcceptedAt: null },
     lock: applyLock,
     applicant: applicant ? { confirmedAt: applicant.confirmedAt, cvId: applicant.cvId } : null,
