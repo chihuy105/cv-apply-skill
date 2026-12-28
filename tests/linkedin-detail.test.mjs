@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -13,6 +13,7 @@ import {
   DETAIL_SETTLE_MS,
   MAX_REQUESTED_DETAIL_JOBS,
   checkRequestedDetailJob,
+  checkSingleDetailJob,
   classifyLinkedInDetailRun,
   clearRequestedDetailJobs,
   detailCandidates,
@@ -23,13 +24,25 @@ import {
   readLinkedInDetails,
   requestDetailJobs,
 } from '../scripts/lib/linkedin-detail.mjs';
-import { discover, finishRun, newRunSummary } from '../scripts/lib/discover.mjs';
+import { BrowserError, EXIT_CODES, discover, finishRun, newRunSummary, readSingleLinkedInDetail } from '../scripts/lib/discover.mjs';
 import { ingestChromeDetails, ingestChromeRun, planChromeDetails, planChromeRun, readChecksum } from '../scripts/lib/chrome.mjs';
-import { forgetDescription, writeJobDescription } from '../scripts/lib/descriptions.mjs';
+import { forgetDescription, showJob, writeJobDescription } from '../scripts/lib/descriptions.mjs';
+import { evaluateFirmLimits } from '../scripts/lib/firm-limits.mjs';
+import { readJobTags } from '../scripts/lib/job-tags.mjs';
 import { parsePriorities } from '../scripts/lib/priorities.mjs';
-import { LINKEDIN_DAILY_PAGE_LIMIT, LINKEDIN_DISCOVERY_GAP_MS } from '../scripts/lib/linkedin-guard.mjs';
+import {
+  CASE_NETWORK,
+  CASE_REFUSED,
+  INITIAL_NETWORK_RETRY_DELAYS_MS,
+  INITIAL_NETWORK_RETRY_MAX,
+  LINKEDIN_DAILY_PAGE_LIMIT,
+  LINKEDIN_DISCOVERY_GAP_MS,
+  NETWORK_REST_BASE_MS,
+  REFUSED_REST_BASE_MS,
+  readLinkedInAccess,
+} from '../scripts/lib/linkedin-guard.mjs';
 import { LINKEDIN_DETAIL_DEFAULT, LINKEDIN_DETAIL_MAX, LINKEDIN_DETAIL_SPARE, linkedinDetailLimit, linkedinDetailToday, normalizeCompanyName, setLinkedinDetail, upsertProfile } from '../scripts/lib/settings.mjs';
-import { UserError, initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
+import { DISCOVER_LOCK_DIR, UserError, acquireApplyLock, initHome, readDocument, releaseApplyLock, updateDocument } from '../scripts/lib/store.mjs';
 
 const fixture = readFileSync(new URL('./fixtures/linkedin-job-page.html', import.meta.url), 'utf8');
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
@@ -1486,4 +1499,672 @@ test('multi-city remote LinkedIn postings skip opening the second page when firs
   assert.ok(nonRemoteJobs['linkedin:4458600002']);
   assert.equal(Object.hasOwn(nonRemoteJobs, 'linkedin:4458600003'), false);
   assert.ok(nonRemoteJobs['linkedin:4458600001'].alternates.some((a) => a.id === 'linkedin:4458600003'));
+});
+
+test('detail read CLI validation and one-sentence refusals for ineligible jobs open nothing', (t) => {
+  const home = setupDetailHome(t);
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs['linkedin:4200000901'] = makeSavedLinkedInJob('4200000901', { status: 'closed' });
+    doc.jobs['linkedin:4200000902'] = makeSavedLinkedInJob('4200000902', { status: 'applied' });
+    doc.jobs['linkedin:4200000903'] = makeSavedLinkedInJob('4200000903', { status: 'new' });
+    doc.jobs['linkedin:4200000904'] = makeSavedLinkedInJob('4200000904', { descriptionFile: 'descriptions/linkedin_4200000904.txt' });
+    doc.jobs['greenhouse:gh-901'] = { id: 'greenhouse:gh-901', source: 'greenhouse', sourceId: 'gh-901', status: 'new', title: 'GH' };
+    doc.jobs['linkedin:bad-id'] = makeSavedLinkedInJob('bad-id', { sourceId: 'bad-id' });
+    doc.jobs['linkedin:4200000905'] = makeSavedLinkedInJob('4200000905', { company: 'Contoso Ltd', normalizedCompany: normalizeCompanyName('Contoso Ltd') });
+    doc.jobs['linkedin:4200000906'] = makeSavedLinkedInJob('4200000906', { descriptionForgottenAt: '2026-12-01T00:00:00.000Z' });
+    doc.jobs['linkedin:4200000907'] = makeSavedLinkedInJob('4200000907', { status: 'skipped' });
+    doc.jobs['linkedin:4200000908'] = makeSavedLinkedInJob('4200000908', { status: 'new' });
+  });
+  updateDocument(home, 'applications', (doc) => {
+    doc.applications.push({ jobId: 'linkedin:4200000903', appliedDate: '2026-12-01', status: 'applied' });
+  });
+
+  for (const [id, pattern] of [
+    ['linkedin:4200009999', /was not found in jobs\.json/],
+    ['linkedin:4200000901', /is closed, so no job page was opened/],
+    ['linkedin:4200000902', /already been applied to, so no job page was opened/],
+    ['linkedin:4200000903', /already been applied to, so no job page was opened/],
+    ['linkedin:4200000904', /already has a saved description, so no job page was opened/],
+    ['greenhouse:gh-901', /not a LinkedIn job/],
+    ['linkedin:bad-id', /valid LinkedIn job id/],
+    ['linkedin:4200000905', /blocklisted company, so no job page was opened/],
+    ['linkedin:4200000906', /forgotten with job forget/],
+    ['linkedin:4200000907', /has status "skipped", so no job page was opened/],
+  ]) {
+    const res = runCli(home, ['detail', 'read', id]);
+    assert.equal(res.status, 2, `${id}: ${res.stdout} ${res.stderr}`);
+    const err = JSON.parse(res.stderr).error;
+    assert.match(err, pattern);
+    assert.equal(err.includes('\n'), false);
+    assert.equal(err.endsWith('.'), true);
+  }
+
+  for (const args of [
+    ['detail', 'read'],
+    ['detail', 'read', 'linkedin:4200000908', 'linkedin:4200000901'],
+    ['detail', 'read', 'linkedin:4200000908', '--pages', '2'],
+    ['detail', 'read', 'linkedin:4200000908', '--source', 'linkedin'],
+    ['detail', 'read', 'linkedin:4200000908', '--profile', 'mobile'],
+    ['detail', 'read', 'linkedin:4200000908', '--job', 'linkedin:4200000908'],
+  ]) {
+    const res = runCli(home, args);
+    assert.equal(res.status, 2, `${args.join(' ')}: ${res.stdout} ${res.stderr}`);
+  }
+
+  // --headed is accepted on detail read (fails later only because test stub agent-browser is missing)
+  const headedRes = runCli(home, ['detail', 'read', 'linkedin:4200000908', '--headed']);
+  assert.equal(headedRes.status, 2);
+  assert.match(JSON.parse(headedRes.stderr).error, /agent-browser is not installed/);
+  assert.equal(checkSingleDetailJob('linkedin:4200000908', { liveJobs: readDocument(home, 'jobs').jobs }).ok, true);
+});
+
+test('readSingleLinkedInDetail reads one page inside 2h gap, clears request & rest, preserves lastDiscoveryAt, and matches search read', async (t) => {
+  const home = setupDetailHome(t, { dailyCap: 10, perRun: 10 });
+  const priorDiscoveryAt = '2026-12-03T09:50:00.000Z';
+  const readAt = '2026-12-03T10:00:00.000Z';
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs['linkedin:4200001001'] = makeSavedLinkedInJob('4200001001', { title: 'Flutter Engineer' });
+  });
+  requestDetailJobs(home, ['linkedin:4200001001'], { now: '2026-12-03T08:00:00.000Z' });
+  updateDocument(home, 'pending', (doc) => {
+    doc.limits = {
+      linkedin: {
+        lastDiscoveryAt: priorDiscoveryAt,
+        dailyPageLoads: { utcDate: '2026-12-03', count: 5 },
+        rest: { kind: 'network-unreachable', until: '2026-12-03T09:00:00.000Z', streak: 2 },
+      },
+    };
+  });
+
+  const openedUrls = [];
+  const sleeps = [];
+  let guardUrlCalls = 0;
+  let guardTitleCalls = 0;
+  let guardCookieCalls = 0;
+  let closed = 0;
+  let seenHeaded = null;
+  let reachHost = null;
+  const pageHtml = fixture.replaceAll(JOB_ID, '4200001001');
+
+  const res = await readSingleLinkedInDetail({
+    home,
+    jobId: 'linkedin:4200001001',
+    headed: true,
+    agentBrowserVersion: '0.38.1',
+    checkReachable: async (host) => {
+      reachHost = host;
+      return { host, reachable: true, ms: 5, reason: null, classification: null };
+    },
+    browserFactory: (opts) => {
+      seenHeaded = opts.headed;
+      return {
+        open(url) {
+          openedUrls.push(url);
+        },
+        wait() {},
+        close() {
+          closed += 1;
+        },
+        url() {
+          guardUrlCalls += 1;
+          return 'https://www.linkedin.com/jobs/view/4200001001/';
+        },
+        title() {
+          guardTitleCalls += 1;
+          return 'Flutter Engineer | LinkedIn';
+        },
+        cookies() {
+          guardCookieCalls += 1;
+          return [{ name: 'li_at', value: 'x', domain: '.linkedin.com' }];
+        },
+        evaluate(script) {
+          assert.equal(script, DETAIL_READ_SCRIPT);
+          return JSON.stringify({ url: 'https://www.linkedin.com/jobs/view/4200001001/', html: pageHtml });
+        },
+      };
+    },
+    sleep: async (ms) => {
+      sleeps.push(ms);
+    },
+    random: () => 0,
+    clock: () => new Date(readAt),
+    timeZone: 'UTC',
+  });
+
+  assert.equal(res.exitCode, EXIT_CODES.completed);
+  assert.equal(reachHost, 'www.linkedin.com');
+  assert.equal(seenHeaded, true);
+  assert.deepEqual(openedUrls, ['https://www.linkedin.com/jobs/view/4200001001/']);
+  assert.deepEqual(sleeps, [DETAIL_MIN_DELAY_MS]);
+  assert.equal(guardUrlCalls, 3);
+  assert.equal(guardTitleCalls, 3);
+  assert.equal(guardCookieCalls, 3);
+  assert.equal(closed, 1);
+
+  assert.equal(res.result.outcome, 'saved');
+  assert.equal(res.result.saved, true);
+  assert.equal(res.result.opened, 1);
+  assert.equal(res.result.clearedRequest, true);
+  assert.equal(res.result.mergedInto, null);
+  assert.equal(res.result.descriptionSource, 'detail-page');
+  assert.equal(res.result.easyApply, true);
+  assert.equal(res.result.workType, 'remote');
+
+  assert.equal(listRequestedDetailJobs(home).count, 0);
+  const access = readLinkedInAccess(home, { now: readAt, timeZone: 'UTC' });
+  assert.equal(access.pageLoads.used, 6);
+  assert.equal(access.rest.streak, 0);
+  assert.equal(access.rest.active, false);
+  assert.equal(access.discoveryGap.lastDiscoveryAt, priorDiscoveryAt);
+
+  // Compare saved job shape against a search read and check downstream showJob / readJobTags / evaluateFirmLimits
+  const searchHome = setupDetailHome(t, { dailyCap: 10, perRun: 10 });
+  const searchBrowser = makeDiscoverBrowser({
+    defaultCards: [{ id: '4200001001', title: 'Flutter Engineer', company: 'Acme', workType: 'remote', postedAt: '2026-12-02' }],
+  });
+  await discover({
+    home: searchHome,
+    agentBrowserVersion: '0.38.1',
+    browserFactory: () => searchBrowser,
+    sleep: async () => {},
+    random: () => 0,
+    clock: () => new Date(readAt),
+    timeZone: 'UTC',
+  });
+  const singleJob = readDocument(home, 'jobs').jobs['linkedin:4200001001'];
+  const searchJob = readDocument(searchHome, 'jobs').jobs['linkedin:4200001001'];
+  for (const field of ['descriptionFile', 'descriptionSource', 'descriptionFetchedAt', 'descriptionSha256', 'descriptionTextSha256', 'descriptionTruncated', 'easyApply', 'applyUrl', 'workType']) {
+    assert.equal(singleJob[field], searchJob[field], `mismatch on ${field}`);
+  }
+  assert.equal(singleJob.detailRequestedAt, undefined);
+
+  const shown = showJob(home, 'linkedin:4200001001');
+  assert.match(shown.description, /Build features in Flutter and Dart/);
+  const tags = readJobTags(home, 'linkedin:4200001001');
+  assert.ok(tags.tags.length > 0);
+  const profile = readDocument(home, 'profiles').profiles[0];
+  const rules = evaluateFirmLimits({ job: singleJob, profile, description: shown.description, now: readAt, timeZone: 'UTC' });
+  assert.equal(rules.ok, true);
+});
+
+test('readSingleLinkedInDetail merges duplicate descriptions atomically and clears detailRequestedAt', async (t) => {
+  const home = setupDetailHome(t, { dailyCap: 10, perRun: 10 });
+  const readAt = '2026-12-03T10:00:00.000Z';
+  updateDocument(home, 'jobs', (doc) => {
+    const existing = makeSavedLinkedInJob('4200001101', {
+      title: 'Flutter Engineer',
+      company: 'Acme',
+      normalizedCompany: 'acme',
+      workType: 'hybrid',
+      firstSeenAt: '2026-12-01T00:00:00.000Z',
+    });
+    const parsed = parseJobPage(fixture.replaceAll(JOB_ID, '4200001101'), '4200001101');
+    writeJobDescription(home, existing, parsed.description, { source: 'detail-page', now: '2026-12-01T00:00:00.000Z' });
+    doc.jobs['linkedin:4200001101'] = existing;
+    doc.jobs['linkedin:4200001102'] = makeSavedLinkedInJob('4200001102', {
+      title: 'Flutter Engineer',
+      company: 'Acme',
+      normalizedCompany: 'acme',
+      workType: 'hybrid',
+      firstSeenAt: '2026-12-02T00:00:00.000Z',
+    });
+  });
+  requestDetailJobs(home, ['linkedin:4200001102'], { now: '2026-12-03T08:00:00.000Z' });
+
+  const browser = makeDiscoverBrowser({
+    jobPages: { '4200001102': { html: fixture.replaceAll(JOB_ID, '4200001102') } },
+  });
+  const res = await readSingleLinkedInDetail({
+    home,
+    jobId: 'linkedin:4200001102',
+    agentBrowserVersion: '0.38.1',
+    checkReachable: async () => ({ host: 'www.linkedin.com', reachable: true, ms: 1, reason: null, classification: null }),
+    browserFactory: () => browser,
+    sleep: async () => {},
+    random: () => 0,
+    clock: () => new Date(readAt),
+    timeZone: 'UTC',
+  });
+
+  assert.equal(res.exitCode, EXIT_CODES.completed);
+  assert.equal(res.result.outcome, 'saved');
+  assert.equal(res.result.saved, true);
+  assert.equal(res.result.mergedInto, 'linkedin:4200001101');
+  assert.equal(res.result.savedJobId, 'linkedin:4200001101');
+  assert.equal(res.result.clearedRequest, true);
+  const jobs = readDocument(home, 'jobs').jobs;
+  assert.equal(Object.hasOwn(jobs, 'linkedin:4200001102'), false);
+  assert.equal(jobs['linkedin:4200001101'].detailRequestedAt, undefined);
+  assert.ok(jobs['linkedin:4200001101'].alternates.some((a) => a.id === 'linkedin:4200001102'));
+  assert.equal(listRequestedDetailJobs(home).count, 0);
+});
+
+test('readSingleLinkedInDetail enforces window, caps, limits, pauses, rest, locks, network drops, and refusals', async (t) => {
+  const makeEligibleHome = (opts = {}) => {
+    const h = setupDetailHome(t, opts);
+    updateDocument(h, 'jobs', (doc) => {
+      doc.jobs['linkedin:4200001201'] = makeSavedLinkedInJob('4200001201', { title: 'Flutter Engineer' });
+    });
+    return h;
+  };
+  const okReach = async () => ({ host: 'www.linkedin.com', reachable: true, ms: 1, reason: null, classification: null });
+  const neverOpenFactory = (label) => () => {
+    throw new Error(`browser should not be constructed: ${label}`);
+  };
+
+  // 1. 09:00-19:00 local window: refused at 08:59 and 19:00; allowed at 09:00 and 18:59
+  for (const iso of ['2026-12-03T08:59:59.000Z', '2026-12-03T19:00:00.000Z']) {
+    const h = makeEligibleHome();
+    await assert.rejects(
+      () =>
+        readSingleLinkedInDetail({
+          home: h,
+          jobId: 'linkedin:4200001201',
+          agentBrowserVersion: '0.38.1',
+          checkReachable: async () => {
+            throw new Error('checkReachable should not run outside window');
+          },
+          browserFactory: neverOpenFactory(iso),
+          clock: () => new Date(iso),
+          timeZone: 'UTC',
+        }),
+      (err) => err instanceof UserError && /09:00 and 19:00/.test(err.message),
+    );
+  }
+  for (const iso of ['2026-12-03T09:00:00.000Z', '2026-12-03T18:59:00.000Z']) {
+    const h = makeEligibleHome();
+    const res = await readSingleLinkedInDetail({
+      home: h,
+      jobId: 'linkedin:4200001201',
+      agentBrowserVersion: '0.38.1',
+      checkReachable: okReach,
+      browserFactory: () => makeDiscoverBrowser(),
+      sleep: async () => {},
+      random: () => 0,
+      clock: () => new Date(iso),
+      timeZone: 'UTC',
+    });
+    assert.equal(res.exitCode, 0);
+    assert.equal(res.result.saved, true);
+  }
+
+  // 2. Daily 30/UTC-day page-load limit exhausted
+  {
+    const h = makeEligibleHome();
+    updateDocument(h, 'pending', (doc) => {
+      doc.limits = { linkedin: { dailyPageLoads: { utcDate: '2026-12-03', count: LINKEDIN_DAILY_PAGE_LIMIT } } };
+    });
+    await assert.rejects(
+      () =>
+        readSingleLinkedInDetail({
+          home: h,
+          jobId: 'linkedin:4200001201',
+          agentBrowserVersion: '0.38.1',
+          checkReachable: okReach,
+          browserFactory: neverOpenFactory('page-limit'),
+          clock: () => new Date('2026-12-03T10:00:00.000Z'),
+          timeZone: 'UTC',
+        }),
+      (err) => err instanceof UserError && /30 LinkedIn page loads/.test(err.message),
+    );
+  }
+
+  // 3. detail set 0, dailyCap === 0, and daily LinkedIn cap used up today
+  {
+    const hOff = makeEligibleHome({ dailyCap: 10, perRun: 0 });
+    await assert.rejects(
+      () =>
+        readSingleLinkedInDetail({
+          home: hOff,
+          jobId: 'linkedin:4200001201',
+          agentBrowserVersion: '0.38.1',
+          checkReachable: okReach,
+          browserFactory: neverOpenFactory('detail-set-0'),
+          clock: () => new Date('2026-12-03T10:00:00.000Z'),
+          timeZone: 'UTC',
+        }),
+      (err) => err instanceof UserError && /detail set 0/.test(err.message),
+    );
+
+    const hCap0 = makeEligibleHome({ dailyCap: 0, perRun: 10 });
+    await assert.rejects(
+      () =>
+        readSingleLinkedInDetail({
+          home: hCap0,
+          jobId: 'linkedin:4200001201',
+          agentBrowserVersion: '0.38.1',
+          checkReachable: okReach,
+          browserFactory: neverOpenFactory('cap-0'),
+          clock: () => new Date('2026-12-03T10:00:00.000Z'),
+          timeZone: 'UTC',
+        }),
+      (err) => err instanceof UserError && /daily cap is 0/.test(err.message),
+    );
+
+    const hCapUsed = makeEligibleHome({ dailyCap: 1, perRun: 10 });
+    updateDocument(hCapUsed, 'applications', (doc) => {
+      doc.applications.push({
+        jobId: 'linkedin:4200009000',
+        source: 'linkedin',
+        mode: 'auto',
+        submittedAt: '2026-12-03T09:30:00.000Z',
+        localDate: '2026-12-03',
+      });
+    });
+    await assert.rejects(
+      () =>
+        readSingleLinkedInDetail({
+          home: hCapUsed,
+          jobId: 'linkedin:4200001201',
+          agentBrowserVersion: '0.38.1',
+          checkReachable: okReach,
+          browserFactory: neverOpenFactory('cap-used'),
+          clock: () => new Date('2026-12-03T10:00:00.000Z'),
+          timeZone: 'UTC',
+        }),
+      (err) => err instanceof UserError && /daily cap of 1 is used up/.test(err.message),
+    );
+  }
+
+  // 4. Pause states: apply.linkedinOff, pausedUtcDate, pausedLocalDate
+  {
+    const hOff = makeEligibleHome();
+    updateDocument(hOff, 'config', (cfg) => {
+      cfg.apply.linkedinOff = { reason: 'restriction', at: '2026-12-03T09:00:00.000Z' };
+    });
+    await assert.rejects(
+      () =>
+        readSingleLinkedInDetail({
+          home: hOff,
+          jobId: 'linkedin:4200001201',
+          agentBrowserVersion: '0.38.1',
+          checkReachable: okReach,
+          browserFactory: neverOpenFactory('linkedinOff'),
+          clock: () => new Date('2026-12-03T10:00:00.000Z'),
+          timeZone: 'UTC',
+        }),
+      (err) => err instanceof UserError && /switched off/.test(err.message),
+    );
+
+    const hUtcPause = makeEligibleHome();
+    updateDocument(hUtcPause, 'pending', (doc) => {
+      doc.limits = { linkedin: { pausedUtcDate: '2026-12-03' } };
+    });
+    await assert.rejects(
+      () =>
+        readSingleLinkedInDetail({
+          home: hUtcPause,
+          jobId: 'linkedin:4200001201',
+          agentBrowserVersion: '0.38.1',
+          checkReachable: okReach,
+          browserFactory: neverOpenFactory('pausedUtcDate'),
+          clock: () => new Date('2026-12-03T10:00:00.000Z'),
+          timeZone: 'UTC',
+        }),
+      (err) => err instanceof UserError && /paused for the rest of this UTC day/.test(err.message),
+    );
+
+    const hLocalPause = makeEligibleHome();
+    updateDocument(hLocalPause, 'pending', (doc) => {
+      doc.limits = { pausedLocalDate: '2026-12-03' };
+    });
+    await assert.rejects(
+      () =>
+        readSingleLinkedInDetail({
+          home: hLocalPause,
+          jobId: 'linkedin:4200001201',
+          agentBrowserVersion: '0.38.1',
+          checkReachable: okReach,
+          browserFactory: neverOpenFactory('pausedLocalDate'),
+          clock: () => new Date('2026-12-03T10:00:00.000Z'),
+          timeZone: 'UTC',
+        }),
+      (err) => err instanceof UserError && /Applying is paused/.test(err.message),
+    );
+  }
+
+  // 5. Active rests (network-unreachable and linkedin-refused)
+  for (const kind of [CASE_NETWORK, CASE_REFUSED]) {
+    const h = makeEligibleHome();
+    updateDocument(h, 'pending', (doc) => {
+      doc.limits = { linkedin: { rest: { kind, until: '2026-12-03T15:00:00.000Z', streak: 1 } } };
+    });
+    await assert.rejects(
+      () =>
+        readSingleLinkedInDetail({
+          home: h,
+          jobId: 'linkedin:4200001201',
+          agentBrowserVersion: '0.38.1',
+          checkReachable: okReach,
+          browserFactory: neverOpenFactory(kind),
+          clock: () => new Date('2026-12-03T10:00:00.000Z'),
+          timeZone: 'UTC',
+        }),
+      (err) => err instanceof UserError && /resting until/.test(err.message),
+    );
+  }
+
+  // 6. Pre-open network check failure: 30m doubling rest, 0 page loads, no browser, keeps detailRequestedAt and lastDiscoveryAt
+  {
+    const h = makeEligibleHome();
+    const priorDiscovery = '2026-12-03T09:30:00.000Z';
+    const nowIso = '2026-12-03T10:00:00.000Z';
+    requestDetailJobs(h, ['linkedin:4200001201'], { now: '2026-12-03T08:00:00.000Z' });
+    updateDocument(h, 'pending', (doc) => {
+      doc.limits = { linkedin: { lastDiscoveryAt: priorDiscovery } };
+    });
+    const res = await readSingleLinkedInDetail({
+      home: h,
+      jobId: 'linkedin:4200001201',
+      agentBrowserVersion: '0.38.1',
+      checkReachable: async () => ({
+        host: 'www.linkedin.com',
+        reachable: false,
+        ms: 8000,
+        reason: 'ETIMEDOUT',
+        classification: null,
+      }),
+      browserFactory: neverOpenFactory('reach-fail'),
+      clock: () => new Date(nowIso),
+      timeZone: 'UTC',
+    });
+    assert.equal(res.exitCode, EXIT_CODES.failed);
+    assert.equal(res.result.outcome, 'failed');
+    assert.equal(res.result.saved, false);
+    assert.equal(res.result.opened, 0);
+    assert.equal(res.result.clearedRequest, false);
+    assert.equal(res.result.rest.kind, CASE_NETWORK);
+    assert.equal(Date.parse(res.result.rest.until) - Date.parse(nowIso), NETWORK_REST_BASE_MS);
+    const access = readLinkedInAccess(h, { now: nowIso, timeZone: 'UTC' });
+    assert.equal(access.pageLoads.used, 0);
+    assert.equal(access.discoveryGap.lastDiscoveryAt, priorDiscovery);
+    assert.equal(listRequestedDetailJobs(h).count, 1);
+  }
+
+  // 7. Mid-open network drop: retries via createLinkedInNetworkPolicy (1,2,4,8s zero-cost) and recovers, or records 30m rest on exhaustion
+  {
+    const hRec = makeEligibleHome();
+    let opens = 0;
+    const sleeps = [];
+    const resRec = await readSingleLinkedInDetail({
+      home: hRec,
+      jobId: 'linkedin:4200001201',
+      agentBrowserVersion: '0.38.1',
+      checkReachable: okReach,
+      browserFactory: () => ({
+        open() {
+          opens += 1;
+          if (opens <= 2) throw new BrowserError('agent-browser open failed: net::ERR_CONNECTION_RESET');
+        },
+        wait() {},
+        close() {},
+        url: () => 'https://www.linkedin.com/jobs/view/4200001201/',
+        title: () => 'Flutter Engineer | LinkedIn',
+        cookies: () => [{ name: 'li_at', value: 'x', domain: '.linkedin.com' }],
+        evaluate: () => JSON.stringify({ url: 'https://www.linkedin.com/jobs/view/4200001201/', html: fixture.replaceAll(JOB_ID, '4200001201') }),
+      }),
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+      random: () => 0,
+      clock: () => new Date('2026-12-03T10:00:00.000Z'),
+      timeZone: 'UTC',
+    });
+    assert.equal(resRec.exitCode, 0);
+    assert.equal(resRec.result.saved, true);
+    assert.equal(opens, 3);
+    assert.deepEqual(sleeps, [DETAIL_MIN_DELAY_MS, INITIAL_NETWORK_RETRY_DELAYS_MS[0], INITIAL_NETWORK_RETRY_DELAYS_MS[1]]);
+    assert.equal(readLinkedInAccess(hRec, { now: '2026-12-03T10:00:00.000Z', timeZone: 'UTC' }).pageLoads.used, 1);
+
+    const hExhaust = makeEligibleHome();
+    let exhaustOpens = 0;
+    let exhaustCloses = 0;
+    const exhaustSleeps = [];
+    const resExhaust = await readSingleLinkedInDetail({
+      home: hExhaust,
+      jobId: 'linkedin:4200001201',
+      agentBrowserVersion: '0.38.1',
+      checkReachable: okReach,
+      browserFactory: () => ({
+        open() {
+          exhaustOpens += 1;
+          throw new BrowserError('agent-browser open failed: net::ERR_CONNECTION_CLOSED');
+        },
+        wait() {},
+        close() {
+          exhaustCloses += 1;
+        },
+        url: () => 'chrome-error://chromewebdata/',
+        title: () => '',
+        cookies: () => [],
+        evaluate: () => '',
+      }),
+      sleep: async (ms) => {
+        exhaustSleeps.push(ms);
+      },
+      random: () => 0,
+      clock: () => new Date('2026-12-03T10:00:00.000Z'),
+      timeZone: 'UTC',
+    });
+    assert.equal(resExhaust.exitCode, EXIT_CODES.failed);
+    assert.equal(resExhaust.result.saved, false);
+    assert.equal(exhaustOpens, INITIAL_NETWORK_RETRY_MAX + 1);
+    assert.equal(exhaustCloses, 1);
+    assert.deepEqual(exhaustSleeps, [DETAIL_MIN_DELAY_MS, ...INITIAL_NETWORK_RETRY_DELAYS_MS]);
+    assert.equal(resExhaust.result.rest.kind, CASE_NETWORK);
+    assert.equal(readLinkedInAccess(hExhaust, { now: '2026-12-03T10:00:00.000Z', timeZone: 'UTC' }).pageLoads.used, 0);
+  }
+
+  // 8. LinkedIn refusal (checkpoint / captcha / signed-out / 429) stops immediately with exit 3, 0 retries, charges 1 load, 24h rest, closes browser, keeps request
+  for (const [label, guardUrl, guardTitle] of [
+    ['signed-out', 'https://www.linkedin.com/login', 'LinkedIn Login'],
+    ['checkpoint', 'https://www.linkedin.com/checkpoint/challenge/AgF', 'Security Verification | LinkedIn'],
+    ['captcha', 'https://www.linkedin.com/feed/', "Verify you're human"],
+    ['rate-limited', 'https://www.linkedin.com/jobs/view/4200001201/', '429 Too Many Requests'],
+  ]) {
+    const h = makeEligibleHome();
+    requestDetailJobs(h, ['linkedin:4200001201'], { now: '2026-12-03T08:00:00.000Z' });
+    let opens = 0;
+    let closes = 0;
+    const nowIso = '2026-12-03T10:00:00.000Z';
+    const res = await readSingleLinkedInDetail({
+      home: h,
+      jobId: 'linkedin:4200001201',
+      agentBrowserVersion: '0.38.1',
+      checkReachable: okReach,
+      browserFactory: () => ({
+        open() {
+          opens += 1;
+        },
+        wait() {},
+        close() {
+          closes += 1;
+        },
+        url: () => guardUrl,
+        title: () => guardTitle,
+        cookies: () => [{ name: 'li_at', value: 'x', domain: '.linkedin.com' }],
+        evaluate() {
+          throw new Error('evaluate should not run after guard stop');
+        },
+      }),
+      sleep: async () => {},
+      random: () => 0,
+      clock: () => new Date(nowIso),
+      timeZone: 'UTC',
+    });
+    assert.equal(res.exitCode, EXIT_CODES.stopped, label);
+    assert.equal(res.result.outcome, 'stopped', label);
+    assert.equal(res.result.saved, false, label);
+    assert.equal(res.result.clearedRequest, false, label);
+    assert.equal(opens, 1, label);
+    assert.equal(closes, 1, label);
+    assert.equal(res.result.rest.kind, CASE_REFUSED, label);
+    assert.equal(Date.parse(res.result.rest.until) - Date.parse(nowIso), REFUSED_REST_BASE_MS, label);
+    assert.equal(readLinkedInAccess(h, { now: nowIso, timeZone: 'UTC' }).pageLoads.used, 1, label);
+    assert.equal(listRequestedDetailJobs(h).count, 1, label);
+  }
+
+  // 9. Unreadable job page (no-description): records descriptionFailedAt/Reason, exit 1, keeps detailRequestedAt
+  {
+    const h = makeEligibleHome();
+    requestDetailJobs(h, ['linkedin:4200001201'], { now: '2026-12-03T08:00:00.000Z' });
+    const res = await readSingleLinkedInDetail({
+      home: h,
+      jobId: 'linkedin:4200001201',
+      agentBrowserVersion: '0.38.1',
+      checkReachable: okReach,
+      browserFactory: () => makeDiscoverBrowser({ jobPages: { '4200001201': { html: '<div>no description</div>' } } }),
+      sleep: async () => {},
+      random: () => 0,
+      clock: () => new Date('2026-12-03T10:00:00.000Z'),
+      timeZone: 'UTC',
+    });
+    assert.equal(res.exitCode, EXIT_CODES.failed);
+    assert.equal(res.result.outcome, 'failed');
+    assert.equal(res.result.failure, 'no-description');
+    assert.equal(res.result.clearedRequest, false);
+    const saved = readDocument(h, 'jobs').jobs['linkedin:4200001201'];
+    assert.equal(saved.descriptionFailedReason, 'no-description');
+    assert.equal(saved.descriptionFailedAt, '2026-12-03T10:00:00.000Z');
+    assert.equal(listRequestedDetailJobs(h).count, 1);
+  }
+
+  // 10. Browser locks: refused while .discover-lock/ or .apply-lock/ is active, opening nothing
+  {
+    const hDisc = makeEligibleHome();
+    const discLockDir = join(hDisc, DISCOVER_LOCK_DIR);
+    mkdirSync(discLockDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(discLockDir, 'owner.json'), JSON.stringify({ pid: process.pid, startedAt: '2026-12-03T09:59:00.000Z' }));
+    await assert.rejects(
+      () =>
+        readSingleLinkedInDetail({
+          home: hDisc,
+          jobId: 'linkedin:4200001201',
+          agentBrowserVersion: '0.38.1',
+          checkReachable: okReach,
+          browserFactory: neverOpenFactory('discover-lock'),
+          clock: () => new Date('2026-12-03T10:00:00.000Z'),
+          timeZone: 'UTC',
+        }),
+      (err) => err instanceof UserError && /Another discovery run is in progress/.test(err.message),
+    );
+    rmSync(discLockDir, { recursive: true, force: true });
+
+    const hApply = makeEligibleHome();
+    acquireApplyLock(hApply, 'linkedin:4200001201');
+    await assert.rejects(
+      () =>
+        readSingleLinkedInDetail({
+          home: hApply,
+          jobId: 'linkedin:4200001201',
+          agentBrowserVersion: '0.38.1',
+          checkReachable: okReach,
+          browserFactory: neverOpenFactory('apply-lock'),
+          clock: () => new Date('2026-12-03T10:00:00.000Z'),
+          timeZone: 'UTC',
+        }),
+      (err) => err instanceof UserError && /An application for/.test(err.message),
+    );
+    releaseApplyLock(hApply, 'linkedin:4200001201');
+  }
 });

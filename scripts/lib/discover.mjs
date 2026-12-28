@@ -2,8 +2,9 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DISCOVER_LOCK_DIR, UserError, assertNoApplyLock, discoverLockLive, readDocument, readOptionalDocument, siteBrowserProfile, updateDocument, withLock } from './store.mjs';
-import { MIN_AGENT_BROWSER, compareVersions, linkedinDetailToday, listBoards, listSources, normalizeCompanyName } from './settings.mjs';
-import { normalizeLimits, systemTimeZone } from './apply-limits.mjs';
+import { MIN_AGENT_BROWSER, applySettings, compareVersions, linkedinDetailToday, listBoards, listSources, normalizeCompanyName } from './settings.mjs';
+import { LINKEDIN_END_HOUR, LINKEDIN_START_HOUR, localDateOf, localHourOf, normalizeLimits, systemTimeZone, utcDateOf } from './apply-limits.mjs';
+import { checkReachable as defaultCheckReachable } from './autopilot.mjs';
 import {
   CASE_NETWORK,
   CASE_REFUSED,
@@ -32,8 +33,11 @@ import { boardSources } from './ats.mjs';
 import { emptyItviecPagesResult, pruneFallbackEvidence } from './vn-boards.mjs';
 import {
   MAX_REQUESTED_DETAIL_JOBS,
+  candidateFromLive,
+  checkSingleDetailJob,
   classifyLinkedInDetailRun,
   collectLinkedInSightings,
+  detailPageUrl,
   emptyDetailResult,
   emptyJobPageCounts,
   readLinkedInDetails,
@@ -823,14 +827,15 @@ export function saveDescriptionReads(home, { textsBySource, details, failed, def
   });
 }
 
-export function detailPageSaver(home, { now, observedAt = null }) {
-  const counts = { saved: 0, errors: [] };
+export function detailPageSaver(home, { now, observedAt = null, prune = false }) {
+  const counts = { saved: 0, errors: [], removed: 0 };
   const savedIds = new Set();
+  const mergedInto = new Map();
   const onPage = async ({ job, text, detail, failure }) => {
     const written = updateDocument(home, 'jobs', (doc) => {
       const currentNow = now();
       const appliedIds = appliedJobIds(readDocument(home, 'applications'), doc);
-      return applyDescriptionReads(home, doc, {
+      const res = applyDescriptionReads(home, doc, {
         textsBySource: new Map([['detail-page', text === null ? new Map() : new Map([[job.id, text]])]]),
         details: detail === null ? new Map() : new Map([[job.id, detail]]),
         failed: failure === null ? [] : [job.id],
@@ -839,13 +844,30 @@ export function detailPageSaver(home, { now, observedAt = null }) {
         observedAt: observedAt ?? currentNow,
         appliedIds,
       });
+      const merged = writtenMergedIntoHas(res, job.id);
+      if (merged) {
+        const targetId = res.mergedInto.get(job.id);
+        if (Object.hasOwn(doc.jobs, targetId)) delete doc.jobs[targetId].detailRequestedAt;
+      }
+      const removed = prune === true && ((res.saved['detail-page'] ?? 0) > 0 || merged)
+        ? pruneDescriptions(home, doc, { now: currentNow, appliedIds })
+        : 0;
+      return { ...res, removed };
     });
     const added = written.saved['detail-page'] ?? 0;
     counts.saved += added;
+    counts.removed += written.removed ?? 0;
+    if (written.mergedInto) {
+      for (const [fromId, toId] of written.mergedInto) mergedInto.set(fromId, toId);
+    }
     if (added > 0 && !written.mergedInto?.has(job.id)) savedIds.add(job.id);
     counts.errors.push(...written.errors);
   };
-  return { onPage, counts, savedIds };
+  return { onPage, counts, savedIds, mergedInto };
+}
+
+function writtenMergedIntoHas(written, jobId) {
+  return Boolean(written.mergedInto && written.mergedInto.has(jobId));
 }
 
 async function readDescriptionsOneByOne({ home, summary, sources, candidates, itviecCandidates: itviecPending = [], clock, linkedinContext = null }) {
@@ -1170,6 +1192,252 @@ export async function runDiscovery({ home, summary, sources, blocklist, clock, t
   return finishRun({ home, summary, found, scopes, blocklist, clock, timeZone, sources, profiles, priorities, detail, readJobIds });
 }
 
+function createLinkedInAccessCallbacks(home, { clock, timeZone, onCleanRead = () => {} }) {
+  const canOpenLinkedInPage = () => {
+    const pendingDoc = readOptionalDocument(home, 'pending');
+    const budget = linkedinPageBudgetStatus(normalizeLimits(pendingDoc.limits), clock().toISOString(), timeZone);
+    return {
+      ok: budget.ok,
+      remaining: budget.remaining,
+      reason: budget.ok
+        ? null
+        : `Today's cautious limit of ${budget.limit} LinkedIn page loads is used up until ${budget.resetsAtLocal.local} (${timeZone}, ${budget.resetsAt}). ${budget.note}`,
+    };
+  };
+  const noteLinkedInOpen = () => updateLinkedInAccess(home, (limits) => recordLinkedInPageLoads(limits, 1, clock().toISOString()));
+  const noteLinkedInSuccess = () => {
+    onCleanRead();
+    return updateLinkedInAccess(home, (limits) => clearLinkedInRestOnSuccess(limits, clock().toISOString()));
+  };
+  const noteLinkedInIssue = (issue, sourceCommand) =>
+    updateLinkedInAccess(home, (limits) => recordLinkedInRest(limits, issue, { now: clock().toISOString(), sourceCommand, timeZone }));
+  return { canOpenLinkedInPage, noteLinkedInOpen, noteLinkedInSuccess, noteLinkedInIssue };
+}
+
+export async function readSingleLinkedInDetail({
+  home,
+  jobId,
+  headed = false,
+  agentBrowserVersion,
+  browserFactory,
+  checkReachable = defaultCheckReachable,
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  random = Math.random,
+  clock = () => new Date(),
+  timeZone = systemTimeZone(),
+  networkRetryDelayMs = NETWORK_RETRY_DELAY_MS,
+}) {
+  const cleanId = typeof jobId === 'string' ? jobId.trim() : '';
+  if (!cleanId) {
+    throw new UserError('Give one saved LinkedIn job id to read.');
+  }
+  const preflight = () => {
+    const config = readDocument(home, 'config');
+    const jobsDoc = readOptionalDocument(home, 'jobs');
+    const applicationsDoc = readOptionalDocument(home, 'applications');
+    const pendingDoc = readOptionalDocument(home, 'pending');
+    const nowIso = clock().toISOString();
+    const limits = normalizeLimits(pendingDoc.limits);
+
+    const check = checkSingleDetailJob(cleanId, {
+      liveJobs: jobsDoc.jobs ?? {},
+      blocklist: config.companyBlocklist,
+      appliedIds: appliedJobIds(applicationsDoc, jobsDoc),
+    });
+    if (!check.ok) throw new UserError(check.message);
+
+    if (!config.browser?.signedInAt) throw new UserError('The dedicated LinkedIn browser profile is not signed in yet; do setup step 5 first.');
+    if (!agentBrowserVersion) throw new UserError('agent-browser is not installed; do setup step 4 first.');
+    if (compareVersions(agentBrowserVersion, MIN_AGENT_BROWSER) < 0) {
+      throw new UserError(`agent-browser ${agentBrowserVersion} is older than ${MIN_AGENT_BROWSER}; run agent-browser upgrade (setup step 4).`);
+    }
+
+    const hour = localHourOf(nowIso, timeZone);
+    if (hour < LINKEDIN_START_HOUR || hour >= LINKEDIN_END_HOUR) {
+      throw new UserError('LinkedIn job pages are read only between 09:00 and 19:00 local time.');
+    }
+
+    const apply = applySettings(config);
+    if (apply.linkedinOff) {
+      throw new UserError(`LinkedIn was switched off after a ${apply.linkedinOff.reason} notice at ${apply.linkedinOff.at}, so cv-apply opens no LinkedIn job pages.`);
+    }
+    if (limits.linkedin.pausedUtcDate === utcDateOf(nowIso)) {
+      throw new UserError('LinkedIn is paused for the rest of this UTC day after a LinkedIn notice or two LinkedIn stops in a row, so cv-apply opens no LinkedIn job pages.');
+    }
+    if (limits.pausedLocalDate === localDateOf(nowIso, timeZone)) {
+      throw new UserError('Applying is paused for the rest of today after two failed or unconfirmed submits in a row, so cv-apply opens no LinkedIn job pages.');
+    }
+
+    const gate = checkLinkedInAccessGate(limits, { now: nowIso, timeZone, kind: 'detail', minPages: 1 });
+    if (!gate.ok) throw new UserError(gate.reason);
+
+    const detailToday = linkedinDetailToday({
+      config,
+      applications: applicationsDoc,
+      pending: pendingDoc,
+      now: nowIso,
+      timeZone,
+    });
+    if (detailToday.perRun === 0) {
+      throw new UserError('LinkedIn job page reading is turned off (detail set 0), so cv-apply opens no LinkedIn job pages.');
+    }
+    if (detailToday.limit <= 0) {
+      throw new UserError(detailToday.reason || 'No LinkedIn job pages can be opened right now.');
+    }
+
+    return { config, targetJob: check.job, nowIso };
+  };
+
+  preflight();
+
+  return withRunLock(home, async () => {
+    const { config, targetJob, nowIso: startedAt } = preflight();
+    const wasRequested = typeof targetJob.detailRequestedAt === 'string' && targetJob.detailRequestedAt.trim() !== '';
+    const url = detailPageUrl(targetJob.sourceId);
+    const { canOpenLinkedInPage, noteLinkedInOpen, noteLinkedInSuccess, noteLinkedInIssue } = createLinkedInAccessCallbacks(home, {
+      clock,
+      timeZone,
+    });
+
+    const reach = await checkReachable('www.linkedin.com');
+    if (!reach || reach.reachable !== true) {
+      const issue = reach?.classification ?? classifyLinkedInIssue({ reachable: false, reason: reach?.reason ?? 'unreachable' });
+      const rest = noteLinkedInIssue(issue, 'detail-read');
+      return {
+        result: {
+          jobId: targetJob.id,
+          savedJobId: targetJob.id,
+          mergedInto: null,
+          url,
+          outcome: 'failed',
+          saved: false,
+          opened: 0,
+          descriptionFile: null,
+          descriptionSource: null,
+          easyApply: targetJob.easyApply ?? null,
+          applyUrl: targetJob.applyUrl ?? null,
+          workType: targetJob.workType ?? null,
+          clearedRequest: false,
+          failure: null,
+          reason: safeReportText(`${issue.reason} LinkedIn is resting until ${rest.untilLocal.local} (${rest.untilLocal.timeZone}, ${rest.until}). ${issue.next}`),
+          stop: null,
+          issue,
+          rest,
+          pageLoads: linkedinPageBudgetStatus(normalizeLimits(readOptionalDocument(home, 'pending').limits), clock().toISOString(), timeZone),
+        },
+        exitCode: EXIT_CODES.failed,
+      };
+    }
+
+    const browser = browserFactory({ ...siteBrowserProfile(home, 'linkedin', config, { create: false }), headed });
+    const saver = detailPageSaver(home, { now: () => clock().toISOString(), observedAt: startedAt, prune: true });
+    const candidate = candidateFromLive(targetJob);
+    const canOpenSinglePage = () => {
+      const currentNow = clock().toISOString();
+      const hour = localHourOf(currentNow, timeZone);
+      if (hour < LINKEDIN_START_HOUR || hour >= LINKEDIN_END_HOUR) {
+        return { ok: false, remaining: 0, reason: 'LinkedIn job pages are read only between 09:00 and 19:00 local time.' };
+      }
+      const currentPending = readOptionalDocument(home, 'pending');
+      const currentGate = checkLinkedInAccessGate(normalizeLimits(currentPending.limits), { now: currentNow, timeZone, kind: 'detail', minPages: 1 });
+      if (!currentGate.ok) {
+        return { ok: false, remaining: currentGate.pageLoads?.remaining ?? 0, reason: currentGate.reason };
+      }
+      return canOpenLinkedInPage();
+    };
+
+    let recordedRest = null;
+    let detailResult;
+    try {
+      detailResult = await readLinkedInDetails({
+        browser,
+        guard: guardPage,
+        isBrowserError: (err) => err instanceof BrowserError,
+        candidates: [candidate],
+        profiles: [],
+        blocklist: config.companyBlocklist,
+        limit: 1,
+        picked: { jobs: [candidate], deferred: 0 },
+        onPage: saver.onPage,
+        sleep,
+        random,
+        now: () => clock().getTime(),
+        networkRetries: createLinkedInNetworkPolicy({ slowDelayMs: networkRetryDelayMs }),
+        canOpenPage: canOpenSinglePage,
+        onOpenPage: noteLinkedInOpen,
+        onPageSuccess: noteLinkedInSuccess,
+        onIssue: (issue) => {
+          recordedRest = noteLinkedInIssue(issue, 'detail-read');
+          return recordedRest;
+        },
+        closeOnExit: false,
+      });
+    } finally {
+      try {
+        browser.close();
+      } catch {}
+    }
+
+    const mergedTargetId = saver.mergedInto.get(targetJob.id) ?? null;
+    const saved = saver.counts.saved > 0 || mergedTargetId !== null;
+    const savedJobId = mergedTargetId ?? targetJob.id;
+    const liveAfter = readOptionalDocument(home, 'jobs').jobs?.[savedJobId] ?? targetJob;
+    const pageLoads = linkedinPageBudgetStatus(
+      normalizeLimits(readOptionalDocument(home, 'pending').limits),
+      clock().toISOString(),
+      timeZone,
+    );
+
+    let outcome;
+    let exitCode;
+    let failure = null;
+    let reason = null;
+    if (detailResult.stop !== null) {
+      outcome = 'stopped';
+      exitCode = EXIT_CODES.stopped;
+      reason = detailResult.stop.reason ?? null;
+    } else if (saved) {
+      outcome = 'saved';
+      exitCode = EXIT_CODES.completed;
+      reason = saver.counts.errors.length > 0 ? saver.counts.errors.join(' ') : null;
+    } else if (detailResult.failures.length > 0) {
+      outcome = 'failed';
+      exitCode = EXIT_CODES.failed;
+      failure = detailResult.failures[0].reason;
+      reason = `Could not read LinkedIn job page (${failure}).`;
+    } else {
+      outcome = 'failed';
+      exitCode = EXIT_CODES.failed;
+      reason = detailResult.reason || (saver.counts.errors.length > 0 ? saver.counts.errors.join(' ') : 'Could not read LinkedIn job page.');
+    }
+
+    return {
+      result: {
+        jobId: targetJob.id,
+        savedJobId,
+        mergedInto: mergedTargetId,
+        url,
+        outcome,
+        saved,
+        opened: detailResult.opened ?? 0,
+        descriptionFile: saved ? (liveAfter?.descriptionFile ?? null) : null,
+        descriptionSource: saved ? (liveAfter?.descriptionSource ?? null) : null,
+        easyApply: liveAfter?.easyApply ?? null,
+        applyUrl: liveAfter?.applyUrl ?? null,
+        workType: liveAfter?.workType ?? null,
+        clearedRequest: wasRequested && saved,
+        failure,
+        reason: reason !== null ? safeReportText(reason) : null,
+        stop: detailResult.stop ?? null,
+        issue: detailResult.issue ?? null,
+        rest: recordedRest,
+        pageLoads,
+      },
+      exitCode,
+    };
+  });
+}
+
 export async function discover({
   home,
   profileIds = [],
@@ -1249,24 +1517,13 @@ export async function discover({
     const networkRetries = createLinkedInNetworkPolicy({ slowDelayMs: networkRetryDelayMs });
     let cleanLinkedInReads = 0;
     let endedWithNetworkFailure = false;
-    const canOpenLinkedInPage = () => {
-      const pendingDoc = readOptionalDocument(home, 'pending');
-      const budget = linkedinPageBudgetStatus(normalizeLimits(pendingDoc.limits), clock().toISOString(), timeZone);
-      return {
-        ok: budget.ok,
-        remaining: budget.remaining,
-        reason: budget.ok
-          ? null
-          : `Today's cautious limit of ${budget.limit} LinkedIn page loads is used up until ${budget.resetsAtLocal.local} (${timeZone}, ${budget.resetsAt}). ${budget.note}`,
-      };
-    };
-    const noteLinkedInOpen = () => updateLinkedInAccess(home, (limits) => recordLinkedInPageLoads(limits, 1, clock().toISOString()));
-    const noteLinkedInSuccess = () => {
-      cleanLinkedInReads += 1;
-      return updateLinkedInAccess(home, (limits) => clearLinkedInRestOnSuccess(limits, clock().toISOString()));
-    };
-    const noteLinkedInIssue = (issue, sourceCommand) =>
-      updateLinkedInAccess(home, (limits) => recordLinkedInRest(limits, issue, { now: clock().toISOString(), sourceCommand, timeZone }));
+    const { canOpenLinkedInPage, noteLinkedInOpen, noteLinkedInSuccess, noteLinkedInIssue } = createLinkedInAccessCallbacks(home, {
+      clock,
+      timeZone,
+      onCleanRead: () => {
+        cleanLinkedInReads += 1;
+      },
+    });
     const linkedin = {
       source: 'linkedin',
       read: async (found) => {
