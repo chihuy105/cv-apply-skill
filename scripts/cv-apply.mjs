@@ -65,7 +65,7 @@ import {
 } from './lib/inbox.mjs';
 import { classifyLinkedInPage, hasSessionCookie, readLinkedInAccess, resumeLinkedInRest, updateLinkedInAccess } from './lib/linkedin-guard.mjs';
 import { clearRequestedDetailJobs, listRequestedDetailJobs, requestDetailJobs } from './lib/linkedin-detail.mjs';
-import { BrowserError, createAgentBrowser, discover, withRunLock } from './lib/discover.mjs';
+import { BrowserError, createAgentBrowser, discover, readSingleLinkedInDetail, withRunLock } from './lib/discover.mjs';
 import { VN_SOURCE_TERMS, applyFallback, planFallback } from './lib/vn-boards.mjs';
 import { assertAttendedReaderPreflight, readItviecAttended } from './lib/itviec-reader.mjs';
 import { applyItviecAttended, assertAttendedApplyPreflight, checkPendingItviecAttended } from './lib/itviec-apply.mjs';
@@ -275,6 +275,7 @@ const USAGE = `Usage: cv-apply <command>
   detail request <jobId>...   (queues up to 4 saved LinkedIn jobs to be read first on the next search run, within the same per-run limit and daily page budget)
   detail requests             (read-only: lists queued LinkedIn job-page read requests)
   detail clear [jobId...]     (clears queued LinkedIn job-page read requests)
+  detail read <jobId> [--headed]  (opens one saved unread LinkedIn job page without running a search, under the same LinkedIn limits, 09:00-19:00 window, pause, rest, network check, and browser lock)
   profile upsert              (one profile as JSON on stdin)
   profile from-url            (one LinkedIn job search URL on stdin)
   profile remove <id>
@@ -1584,6 +1585,25 @@ async function run(argv) {
       if (sub === 'clear') {
         print(clearRequestedDetailJobs(home, rest));
         return 0;
+      }
+      if (sub === 'read') {
+        for (const [key, value] of Object.entries(values)) {
+          if (value !== undefined && key !== 'headed') {
+            throw new UserError(`--${key} is not accepted by detail read.`);
+          }
+        }
+        if (rest.length !== 1) {
+          throw new UserError('detail read takes exactly one saved LinkedIn job id.');
+        }
+        const { result, exitCode } = await readSingleLinkedInDetail({
+          home,
+          jobId: rest[0],
+          headed: values.headed === true,
+          agentBrowserVersion: agentBrowserVersion(),
+          browserFactory: (options) => createAgentBrowser({ bin: process.env.CV_APPLY_AGENT_BROWSER || 'agent-browser', ...options }),
+        });
+        print(result);
+        return exitCode;
       }
       throw usage();
     case 'profile': {

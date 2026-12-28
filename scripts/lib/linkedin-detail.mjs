@@ -410,6 +410,32 @@ export function checkRequestedDetailJob(jobId, { liveJobs, blocklist = [], appli
   return { ok: true, job: live };
 }
 
+export function checkSingleDetailJob(jobId, { liveJobs = {}, blocklist = [], appliedIds = [] } = {}) {
+  const check = checkRequestedDetailJob(jobId, { liveJobs, blocklist, appliedIds });
+  if (check.ok) return check;
+  const jobsMap = liveJobs && typeof liveJobs === 'object' && !Array.isArray(liveJobs) ? liveJobs : {};
+  const live = Object.hasOwn(jobsMap, jobId) ? jobsMap[jobId] : createDuplicateIndex(jobsMap).alternateOf(jobId);
+  const appliedSet = new Set(Array.isArray(appliedIds) ? appliedIds : []);
+  if (check.reason === 'status') {
+    if (live?.status === 'applied' || appliedSet.has(live?.id ?? jobId)) {
+      return { ok: false, reason: 'status', message: `Job "${jobId}" has already been applied to, so no job page was opened.` };
+    }
+    if (live?.status === 'closed') {
+      return { ok: false, reason: 'status', message: `Job "${jobId}" is closed, so no job page was opened.` };
+    }
+    return { ok: false, reason: 'status', message: `Job "${jobId}" has status "${live?.status}", so no job page was opened.` };
+  }
+  const messages = {
+    missing: `Job "${jobId}" was not found in jobs.json.`,
+    source: `Job "${jobId}" is not a LinkedIn job; only saved LinkedIn jobs can be read with detail read.`,
+    invalid: `Job "${jobId}" does not have a valid LinkedIn job id.`,
+    blocked: `Job "${jobId}" is from a blocklisted company, so no job page was opened.`,
+    'already-described': `Job "${jobId}" already has a saved description, so no job page was opened.`,
+    forgotten: `Job "${jobId}" had its description forgotten with job forget; paste it with job add if needed.`,
+  };
+  return { ok: false, reason: check.reason, message: messages[check.reason] ?? check.message };
+}
+
 export function validateRequestedDetailJobs(rawIds, { liveJobs = {}, blocklist = [], appliedIds = [], max = MAX_REQUESTED_DETAIL_JOBS } = {}) {
   const ids = normalizeRequestedJobIds(rawIds, { max });
   for (const id of ids) {
@@ -710,7 +736,7 @@ const EXCLUDED_LABEL = {
   laterRun: 'updated by a later run',
 };
 
-function candidateFromLive(job) {
+export function candidateFromLive(job) {
   return {
     id: job.id,
     sourceId: job.sourceId,
