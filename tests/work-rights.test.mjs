@@ -866,7 +866,7 @@ test('F. evaluatePresence and evaluateFirmLimits handle based, visit, timezone, 
     ownCountries,
     applicantLocation,
   });
-  assert.equal(intermediaRes.status, 'unknown');
+  assert.equal(intermediaRes.status, 'fail');
   assert.equal(intermediaRes.cause, 'visit');
   assert.deepEqual(intermediaRes.countries, ['GB']);
 
@@ -882,19 +882,19 @@ test('F. evaluatePresence and evaluateFirmLimits handle based, visit, timezone, 
 
   const unknownCases = [
     ['Must be based in Hanoi.', 'Vietnam', 'based'],
-    ['You will be required to visit our Hanoi office monthly.', 'Vietnam', 'visit'],
+    ['You will be required to visit our Hanoi office monthly.', 'Vietnam', 'visit', 'fail'],
     ['Must overlap 4 hours with EST.', 'Remote', 'timezone'],
     ['We are hiring a UK-based engineer.', 'United Kingdom', 'based'],
     ['Occasional visits to the office are required.', 'United Kingdom', 'visit'],
   ];
-  for (const [description, location, expectedCause] of unknownCases) {
+  for (const [description, location, expectedCause, expectedStatus = 'unknown'] of unknownCases) {
     const res = evaluatePresence({
       job: { location, workType: 'remote' },
       description,
       ownCountries,
       applicantLocation,
     });
-    assert.equal(res.status, 'unknown', description);
+    assert.equal(res.status, expectedStatus, description);
     assert.equal(res.cause, expectedCause, description);
   }
 
@@ -982,12 +982,12 @@ test('G. stages keep region-bound jobs out of autopilot shortlist and unattended
 
   const shortlist = shortlistAutopilot(home, { max: 10, now: NOW, timeZone: TZ });
   assert.deepEqual(shortlist.selected.map((s) => s.jobId), ['greenhouse:6043']);
-  assert.equal(shortlist.needsReview.some((r) => r.jobId === 'greenhouse:6041'), true);
+  assert.equal(shortlist.needsReview.some((r) => r.jobId === 'greenhouse:6041'), false);
   assert.equal(shortlist.needsReview.some((r) => r.jobId === 'greenhouse:6042'), true);
 
   const ex6041 = shortlist.excluded.find((e) => e.jobId === 'greenhouse:6041');
   const ex6042 = shortlist.excluded.find((e) => e.jobId === 'greenhouse:6042');
-  assert.equal(ex6041.reason, 'needs-review');
+  assert.equal(ex6041.reason, 'firm-limits');
   assert.match(ex6041.detail, /United Kingdom/);
   assert.equal(ex6042.reason, 'needs-review');
   assert.match(ex6042.detail, /United Kingdom/);
@@ -1006,7 +1006,11 @@ test('G. stages keep region-bound jobs out of autopilot shortlist and unattended
   const secondShortlist = shortlistAutopilot(home, { max: 10, now: NOW, timeZone: TZ });
   assert.equal(secondShortlist.queueBreakdown.blocked, 2);
 
-  for (const id of ['greenhouse:6044', 'greenhouse:6045']) {
+  const skippedPlan = prepareApply(home, 'greenhouse:6044', { unattended: true, now: NOW, timeZone: TZ });
+  assert.equal(skippedPlan.ready, false);
+  assert.equal(skippedPlan.firmLimits.checks.presence.status, 'fail');
+
+  for (const id of ['greenhouse:6045']) {
     const autoPlan = prepareApply(home, id, { unattended: true, now: NOW, timeZone: TZ });
     assert.equal(autoPlan.ready, false);
     assert.equal(gateOf(autoPlan, 'unattended').ok, false);
@@ -1447,6 +1451,10 @@ test('I. acceptedTimezones validation, CLI round trip, presence matching, and un
     const limits = evaluateFirmLimits({ job, profile: auProfile, description: desc, applicantLocation, now: NOW, timeZone: TZ });
     if (expected.workRights) {
       assert.equal(limits.checks.workRights.status, expected.workRights, desc);
+      assert.equal(limits.hasFailure, true, desc);
+    } else if (expected.cause === 'visit') {
+      assert.equal(limits.checks.presence.status, 'fail', desc);
+      assert.equal(limits.checks.presence.observed.cause, 'visit', desc);
       assert.equal(limits.hasFailure, true, desc);
     } else {
       assert.equal(limits.checks.presence.status, 'unknown', desc);
