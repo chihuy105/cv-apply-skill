@@ -17,6 +17,7 @@ import {
   disableApply,
   disableAutopilot,
   disableInboxRemoteSend,
+  disableItviecUnattended,
   disableLinkedinOwnEmail,
   disableSource,
   disableUnattended,
@@ -24,6 +25,7 @@ import {
   enableApply,
   enableAutopilot,
   enableInboxRemoteSend,
+  enableItviecUnattended,
   enableLinkedinOwnEmail,
   enableSource,
   enableUnattended,
@@ -64,6 +66,12 @@ import { BrowserError, createAgentBrowser, discover, withRunLock } from './lib/d
 import { VN_SOURCE_TERMS, applyFallback, planFallback } from './lib/vn-boards.mjs';
 import { assertAttendedReaderPreflight, readItviecAttended } from './lib/itviec-reader.mjs';
 import { applyItviecAttended, assertAttendedApplyPreflight, checkPendingItviecAttended } from './lib/itviec-apply.mjs';
+import {
+  abortItviecUnattended,
+  approveItviecUnattended,
+  readItviecUnattendedReview,
+  startItviecUnattended,
+} from './lib/itviec-unattended.mjs';
 import { checkChromeSession, chromeScript, ingestChromeDetails, ingestChromeRun, planChromeDetails, planChromeRun, validateReadEntry } from './lib/chrome.mjs';
 import { addManualJobFromInput } from './lib/manual.mjs';
 import { forgetDescription, showJob } from './lib/descriptions.mjs';
@@ -184,6 +192,11 @@ const USAGE = `Usage: cv-apply <command>
   apply ready  (read-only: every shortlisted job's blockers and open questions, and applications not on CVBuilderKit yet)
   apply browser-start <jobId> [--route chrome|devtools|other] / apply browser-abort <jobId>  (marks an application you submit in another browser, reading fresh list_cvs account on stdin for browser-start; no other application starts until it is recorded or dropped)
   apply itviec <jobId> --live [--accept-risk]  (attended ITviec application in your own Chrome via a separate interactive terminal, reading fresh list_cvs account on stdin; sends only after you type send)
+  apply itviec-unattended on --accept-risk | off | retry <jobId>
+  apply itviec-unattended start <jobId> [--dry-run] [--run-id <id>]  (unattended ITviec print-mode session in your own Chrome; stops at external review)
+  apply itviec-unattended review <jobId> [--run-id <id>]  (prints the zero-screenshot trusted review for an active unattended ITviec session)
+  apply itviec-unattended approve <jobId> [--run-id <id>]  # stdin JSON: {"account": ..., "autoReview": ...} (signs one decision for external review)
+  apply itviec-unattended abort <jobId> [--run-id <id>]  (aborts an active unattended ITviec session and cleans up)
   apply fill <jobId> [--approve-plan <planSha256>] [--run-id <id>]  (fills the job's Greenhouse, Lever, Ashby or LinkedIn Easy Apply form and stops for review with a private one-time approval; sends nothing; continuing a partial LinkedIn read requires --approve-plan)
   apply review <jobId> [--run-id <id>]  (reads the open form window again; sends nothing)
   apply review show <jobId> [--run-id <id>]  (prints the authorized review content for an active review; never prints sendToken)
@@ -525,7 +538,11 @@ function approveToolUse(check) {
 }
 
 async function run(argv) {
-  const { values, positionals } = parseArgs({ args: argv, allowPositionals: true, options: CLI_OPTIONS });
+  const { values, positionals } = parseArgs({
+    args: argv,
+    allowPositionals: true,
+    options: { ...CLI_OPTIONS, 'dry-run': { type: 'boolean' } },
+  });
   const [command, sub, ...rest] = positionals;
   if (command === 'schedule' && sub === 'approve') {
     if (rest.length === 0 || (rest.length === 1 && rest[0] === 'check')) {
@@ -555,9 +572,13 @@ async function run(argv) {
   const validRunId = command === 'apply' && (
     (['prepare', 'fill', 'review', 'send', 'abort'].includes(sub) && rest.length === 1)
     || (sub === 'review' && rest[0] === 'show' && rest.length === 2)
+    || (sub === 'itviec-unattended' && ['start', 'review', 'approve', 'abort'].includes(rest[0]) && rest.length === 2)
   );
   if (values['run-id'] !== undefined && !validRunId) {
-    throw new UserError('--run-id applies only to apply prepare|fill|review|review show|send|abort <jobId>.');
+    throw new UserError('--run-id applies only to apply prepare|fill|review|review show|send|abort <jobId> and apply itviec-unattended start|review|approve|abort <jobId>.');
+  }
+  if (values['dry-run'] !== undefined && !(command === 'apply' && sub === 'itviec-unattended' && rest[0] === 'start' && rest.length === 2)) {
+    throw new UserError('--dry-run applies only to apply itviec-unattended start <jobId>.');
   }
   if (values.token !== undefined && !(command === 'apply' && sub === 'send' && rest.length === 1)) {
     throw new UserError('Do not pass --token in command arguments; apply send uses the private local approval channel (or stdin JSON).');
@@ -1108,6 +1129,68 @@ async function run(argv) {
       if (sub === 'forget' && rest.length === 1) {
         print(forgetSubmission(home, rest[0]));
         return 0;
+      }
+      if (sub === 'itviec-unattended') {
+        const rejectUnexpected = (allowed, label) => {
+          for (const [key, value] of Object.entries(values)) {
+            if (value !== undefined && !allowed.has(key)) {
+              throw new UserError(`--${key} is not accepted by ${label}.`);
+            }
+          }
+        };
+        if (rest.length === 1 && rest[0] === 'on') {
+          rejectUnexpected(new Set(['accept-risk']), 'apply itviec-unattended on');
+          print(updateDocument(home, 'config', (config) => enableItviecUnattended(config, values['accept-risk'] === true)));
+          return 0;
+        }
+        if (rest.length === 1 && rest[0] === 'off') {
+          rejectUnexpected(new Set(), 'apply itviec-unattended off');
+          print(updateDocument(home, 'config', (config) => disableItviecUnattended(config)));
+          return 0;
+        }
+        if (rest.length === 2 && rest[0] === 'retry') {
+          rejectUnexpected(new Set(), 'apply itviec-unattended retry');
+          print(releaseHold(home, rest[1]));
+          return 0;
+        }
+        if (rest.length === 2 && rest[0] === 'start') {
+          rejectUnexpected(new Set(['dry-run', 'run-id']), 'apply itviec-unattended start');
+          const accountInput = readAccountStdin('apply itviec-unattended start');
+          const outcome = await startItviecUnattended(home, rest[1], {
+            dryRun: values['dry-run'] === true,
+            runId: values['run-id'] ?? null,
+            account: accountInput,
+          });
+          print(outcome.result);
+          return outcome.exitCode;
+        }
+        if (rest.length === 2 && rest[0] === 'review') {
+          rejectUnexpected(new Set(['run-id']), 'apply itviec-unattended review');
+          print(readItviecUnattendedReview(home, rest[1], { runId: values['run-id'] ?? null }));
+          return 0;
+        }
+        if (rest.length === 2 && rest[0] === 'approve') {
+          rejectUnexpected(new Set(['run-id']), 'apply itviec-unattended approve');
+          const parsed = readAccountStdin('apply itviec-unattended approve');
+          for (const key of Object.keys(parsed)) {
+            if (!['account', 'autoReview', 'cvs'].includes(key)) {
+              throw new UserError(`apply itviec-unattended approve stdin has an unknown field "${key}"; pass {"account": ..., "autoReview": ...}.`);
+            }
+          }
+          const outcome = await approveItviecUnattended(home, rest[1], {
+            runId: values['run-id'] ?? null,
+            account: { account: parsed.account },
+            autoReview: Object.hasOwn(parsed, 'autoReview') ? parsed.autoReview : null,
+          });
+          print(outcome.result);
+          return outcome.exitCode;
+        }
+        if (rest.length === 2 && rest[0] === 'abort') {
+          rejectUnexpected(new Set(['run-id']), 'apply itviec-unattended abort');
+          const outcome = await abortItviecUnattended(home, rest[1], { runId: values['run-id'] ?? null });
+          print(outcome.result);
+          return outcome.exitCode;
+        }
       }
       if (sub === 'unattended') {
         if (rest.length === 1 && rest[0] === 'on') {

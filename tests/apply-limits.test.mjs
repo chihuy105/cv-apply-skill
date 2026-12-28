@@ -5,6 +5,7 @@ import {
   SITE_BLOCK_KINDS,
   activeSitePauses,
   allowance,
+  assertItviecAttendedContext,
   capBucketOf,
   capToday,
   countLinkedinUtcDay,
@@ -12,6 +13,8 @@ import {
   createItviecAttendedContext,
   effectiveCap,
   effectiveCaps,
+  isItviecAttendedContext,
+  isItviecUnattendedContext,
   linkedinCeiling,
   localDateOf,
   normalizeLimits,
@@ -347,4 +350,33 @@ test('non-LinkedIn site block pauses isolate only that site for the local day an
     assert.equal(allowance({ config, limits, records: [], source: 'greenhouse', now: day2, timeZone: tz }).ok, true, kind);
     assert.deepEqual(activeSitePauses(limits, day2, tz), {}, kind);
   }
+});
+
+test('ITviec session context enforces verified mode via WeakSet and assertItviecAttendedContext', () => {
+  const base = {
+    jobId: 'itviec:42',
+    runId: 'run-42',
+    lockId: 'lock-42',
+    sourceId: '42',
+    url: 'https://itviec.com/it-jobs/senior-dev-42',
+  };
+  const assisted = createItviecAttendedContext(base);
+  assert.equal(assisted.mode, 'assisted');
+  assert.equal(isItviecAttendedContext(assisted), true);
+  assert.equal(isItviecUnattendedContext(assisted), false);
+  assert.equal(assertItviecAttendedContext(assisted, { mode: 'assisted' }), assisted);
+  assert.throws(() => assertItviecAttendedContext(assisted, { mode: 'auto' }), UserError);
+
+  const auto = createItviecAttendedContext({ ...base, mode: 'auto' });
+  assert.equal(auto.mode, 'auto');
+  assert.equal(isItviecAttendedContext(auto), true);
+  assert.equal(isItviecUnattendedContext(auto), true);
+  assert.equal(assertItviecAttendedContext(auto, { mode: 'auto' }), auto);
+  assert.throws(() => assertItviecAttendedContext(auto, { mode: 'assisted' }), UserError);
+
+  const forged = { ...auto };
+  assert.equal(isItviecAttendedContext(forged), false);
+  assert.equal(isItviecUnattendedContext(forged), false);
+  assert.throws(() => assertItviecAttendedContext(forged, { mode: 'auto' }), UserError);
+  assert.throws(() => createItviecAttendedContext({ ...base, mode: 'bogus' }), UserError);
 });

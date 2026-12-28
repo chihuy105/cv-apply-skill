@@ -28,26 +28,38 @@ import {
   ITVIEC_APPLY_NOTICE,
   ITVIEC_APPLY_REQUIRED_TOOLS,
   ITVIEC_APPLY_TIMEOUT_MS,
+  ITVIEC_CHECK_REASON_CATALOG,
   ITVIEC_CONFIRMATION_TIME_ZONE,
   ITVIEC_MAX_PDF_BYTES,
   ITVIEC_PENDING_CHECK_ALLOWED_TOOLS,
+  ITVIEC_UNATTENDED_HOOK_WAIT_SLICE_MS,
+  ITVIEC_UNATTENDED_MAX_APPROVAL_WAIT_CYCLES,
   MAX_JOB_PAGE_CONFIRM_READS,
+  SESSION_STEP_TEXT,
+  TERMINAL_HOOK_PHASES,
   applyItviecAttended,
   assertAttendedApplyPreflight,
   assertItviecSessionTools,
   assertSupportedClaudeCli,
   buildClaudeApplyInvocation,
   buildClaudePendingCheckInvocation,
+  buildContextFromPolicy,
   buildHookSettings,
+  buildItviecUnattendedReview,
+  buildOutcomeFromHookState,
   buildPendingCheckHookSettings,
   buildTerminalCommandScript,
+  buildUnattendedHookSettings,
+  canonicalJsonString,
   checkItviecKnownMissingAnswers,
   checkPendingItviecAttended,
+  computeTrustedReviewSha256,
   containsPromptInjection,
   evaluateJobPageConfirmation,
   extractUniqueFileInputRef,
   formatMaskedAfterSubmitAddress,
   formatTrustedReviewMessage,
+  generateItviecApprovalKeyPair,
   initializeItviecHookState,
   initializeItviecPendingCheckState,
   itviecNameMatches,
@@ -58,7 +70,10 @@ import {
   runItviecApplyHook,
   runItviecPendingCheckHook,
   runSupervisorProcess,
+  sessionStepText,
+  signItviecAutoDecision,
   stageItviecPdf,
+  verifyItviecAutoDecision,
 } from '../scripts/lib/itviec-apply.mjs';
 import {
   DIALOG_OUTLINE_FILE,
@@ -117,6 +132,7 @@ import {
 } from '../scripts/lib/applications.mjs';
 import {
   disableSource,
+  enableItviecUnattended,
   enableSource,
   setApplicant,
   setDailyCap,
@@ -3306,7 +3322,9 @@ async function buildOutcomeViaSupervisor(policyPath) {
 }
 
 test('every marker stops on missing part, cut part, and [BLOCKED: part, keeping VERIFY silent and SUBMIT/READ_CONFIRMATION unconfirmed', () => {
-  const markers = Object.values(ITVIEC_APPLY_MARKERS);
+  const markers = Object.values(ITVIEC_APPLY_MARKERS).filter(
+    (m) => m !== ITVIEC_APPLY_MARKERS.HOOK_PROBE && m !== ITVIEC_APPLY_MARKERS.WAIT_APPROVAL,
+  );
   const corruptions = [
     { name: 'missing-part', response: chromeToolResponse({ cvApplyResult: 1, count: 2, length: 12, parts: ['{"ok":true'] }), match: /invalid result/i },
     { name: 'cut-part', response: chromeToolResponse({ cvApplyResult: 1, count: 1, length: 1200, parts: ['x'.repeat(1200)] }), match: /cut before cv-apply/i },
@@ -9295,6 +9313,508 @@ test('apply pending check <jobId> --live: settles matching pending ITviec submit
       assert.equal(ITVIEC_CONFIRMATION_TIME_ZONE, 'Asia/Ho_Chi_Minh');
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('Ed25519 approval signing, verification, trusted review hashing, and unattended hook settings', () => {
+  assert.equal(TERMINAL_HOOK_PHASES.has('dry_run_complete'), true);
+  assert.ok(ITVIEC_CHECK_REASON_CATALOG['hook-not-loaded']);
+  assert.ok(ITVIEC_CHECK_REASON_CATALOG['approval-forged']);
+  assert.ok(SESSION_STEP_TEXT.dry_run_complete);
+
+  const settings = buildUnattendedHookSettings('/usr/local/bin/node', '/opt/itviec-apply.mjs');
+  assert.deepEqual(settings.permissions, { deny: ['Read'] });
+
+  assert.equal(canonicalJsonString({ b: 2, a: 1 }), canonicalJsonString({ a: 1, b: 2 }));
+
+  const { publicKeyPem, privateKeyPem } = generateItviecApprovalKeyPair();
+  const policy = {
+    mode: 'unattended',
+    jobId: 'itviec:1234',
+    routeId: 'itviec:1234',
+    sourceId: '1234',
+    runId: 'run-u1',
+    lockId: 'lock-u1',
+    canonicalUrl: JOB_URL,
+    accountEmail: 'candidate@example.com',
+    stagedPdfSha256: '1'.repeat(64),
+    stagedPdfBytes: 512,
+    dryRun: false,
+    approvalNonce: 'nonce-123',
+    expiresAt: '2099-01-01T00:00:00.000Z',
+  };
+  const trusted = buildItviecUnattendedReview({
+    review: {
+      jobId: 'itviec:1234',
+      title: 'Senior NodeJS Engineer',
+      company: 'Acme',
+      url: APPLY_LINK_URL,
+      planSha256: '2'.repeat(64),
+      screenSha256: '3'.repeat(64),
+      approvalExpiresAt: '2026-12-27T10:15:00.000Z',
+      fields: [{ fieldKey: 'name', label: 'Full Name', value: 'Jane', onScreen: 'Jane', origin: 'applicant', scope: null, savedAt: null }],
+    },
+    plan: {
+      jobId: 'itviec:1234',
+      title: 'Senior NodeJS Engineer',
+      company: 'Acme',
+      location: 'Ho Chi Minh',
+      workType: 'hybrid',
+      url: APPLY_LINK_URL,
+      profile: { cvId: 'cv-1', cvTitle: 'Backend CV', basedOnCvId: null },
+      pdf: { name: 'Jane-Doe-CV.pdf', bytes: 512, pages: 1, sha256: '1'.repeat(64) },
+      cvDecision: { overlapPercent: 85 },
+      firmLimits: { passed: true, hasUnknown: false },
+      gates: [{ gate: 'source', ok: true }],
+      applicant: { firstName: 'Jane', lastName: 'Doe', email: 'candidate@example.com' },
+    },
+    policy,
+  });
+  const reviewSha256 = computeTrustedReviewSha256(trusted);
+  assert.equal(computeTrustedReviewSha256({ ...trusted, reviewSha256 }), reviewSha256);
+
+  const state = {
+    planSha256: '2'.repeat(64),
+    screenSha256: '3'.repeat(64),
+    reviewSha256,
+    approvalExpiresAt: '2026-12-27T10:15:00.000Z',
+    approvalWaitDeadlineAt: '2026-12-27T10:03:00.000Z',
+    approvalConsumed: false,
+  };
+  const validPayload = {
+    version: 1,
+    decision: 'approved',
+    jobId: policy.jobId,
+    runId: policy.runId,
+    lockId: policy.lockId,
+    canonicalUrl: policy.canonicalUrl,
+    accountEmail: policy.accountEmail,
+    planSha256: state.planSha256,
+    screenSha256: state.screenSha256,
+    reviewSha256,
+    stagedPdfSha256: policy.stagedPdfSha256,
+    stagedPdfBytes: policy.stagedPdfBytes,
+    dryRun: false,
+    nonce: policy.approvalNonce,
+    autoReview: {
+      verdict: 'passed',
+      screenSha256: state.screenSha256,
+      reviewSha256,
+      screenshots: 0,
+      notes: 'Looks good.',
+    },
+    issuedAt: '2026-12-27T10:00:00.000Z',
+    expiresAt: '2026-12-27T10:03:00.000Z',
+  };
+  const envSigned = signItviecAutoDecision(validPayload, privateKeyPem);
+  const okRes = verifyItviecAutoDecision(envSigned, { publicKeyPem, policy, state, nowMs: Date.parse('2026-12-27T10:01:00.000Z') });
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.decision, 'approved');
+
+  const forged = { ...envSigned, payload: { ...validPayload, dryRun: true } };
+  assert.equal(verifyItviecAutoDecision(forged, { publicKeyPem, policy, state, nowMs: Date.parse('2026-12-27T10:01:00.000Z') }).slug, 'approval-forged');
+
+  const replayed = verifyItviecAutoDecision(envSigned, { publicKeyPem, policy, state: { ...state, approvalConsumed: true }, nowMs: Date.parse('2026-12-27T10:01:00.000Z') });
+  assert.equal(replayed.slug, 'approval-replayed');
+
+  const expired = verifyItviecAutoDecision(envSigned, { publicKeyPem, policy, state, nowMs: Date.parse('2026-12-27T10:04:00.000Z') });
+  assert.equal(expired.slug, 'approval-expired');
+
+  const rejectedSigned = signItviecAutoDecision({ version: 1, decision: 'rejected', jobId: policy.jobId, runId: policy.runId, lockId: policy.lockId, nonce: policy.approvalNonce, kind: 'review-failed', reason: 'Mismatch' }, privateKeyPem);
+  const rejRes = verifyItviecAutoDecision(rejectedSigned, { publicKeyPem, policy, state, nowMs: Date.parse('2026-12-27T10:01:00.000Z') });
+  assert.deepEqual(rejRes, { ok: true, decision: 'rejected', kind: 'review-failed', reason: 'Mismatch' });
+
+  const autoCtx = buildContextFromPolicy(policy);
+  assert.equal(autoCtx.mode, 'auto');
+  assert.equal(sessionStepText({ mode: 'unattended', phase: 'review_ready' }), 'while waiting for external review approval');
+});
+
+test('unattended ITviec hook state machine: hook-probe, HOOK_PROBE, silent upload, WAIT_APPROVAL, dry-run, and happy send', () => {
+  // 1. Standalone hook-probe mode
+  {
+    const tmp = mkdtempSync(join(tmpdir(), 'cv-apply-hp-'));
+    try {
+      const policyPath = join(tmp, 'probe-policy.json');
+      const stateFile = join(tmp, 'probe-state.json');
+      writePrivateJson(policyPath, {
+        home: tmp,
+        mode: 'hook-probe',
+        probeNonce: 'pn-99',
+        stateFile,
+        lockDir: join(tmp, 'lock'),
+      });
+      const rh = (ph, pay) => runItviecApplyHook({ phase: ph, stdinText: JSON.stringify(pay), env: { CV_APPLY_ITVIEC_APPLY_POLICY: policyPath } });
+      const other = rh('pre', { session_id: 's', tool_use_id: 't0', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true } });
+      assert.equal(other.hookSpecificOutput.permissionDecision, 'deny');
+      const probe = rh('pre', {
+        session_id: 's',
+        tool_use_id: 't1',
+        tool_name: 'mcp__claude-in-chrome__javascript_tool',
+        tool_input: { action: 'javascript_exec', tabId: 0, text: ITVIEC_APPLY_MARKERS.HOOK_PROBE },
+      });
+      assert.equal(probe.hookSpecificOutput.permissionDecision, 'deny');
+      assert.ok(probe.hookSpecificOutput.permissionDecisionReason.includes('CV_APPLY_HOOK_PROBE_BLOCKED:pn-99'));
+      const afterPre = JSON.parse(readFileSync(stateFile, 'utf8'));
+      assert.equal(afterPre.hookLoaded, true);
+      assert.equal(afterPre.blocked, true);
+      assert.equal(afterPre.postToolUseFired, false);
+      rh('post', { session_id: 's', tool_use_id: 't1', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: {} });
+      assert.equal(JSON.parse(readFileSync(stateFile, 'utf8')).postToolUseFired, true);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  }
+
+  // 2. Full unattended run through WAIT_APPROVAL + dryRun + send + outcome helpers
+  for (const dryRun of [true, false]) {
+    const { dir, home, job, pdfBytes } = createItviecHome({ withConsent: false });
+    try {
+      updateDocument(home, 'config', (cfg) => {
+        enableItviecUnattended(cfg, true, NOW);
+        return cfg;
+      });
+      const { publicKeyPem, privateKeyPem } = generateItviecApprovalKeyPair();
+      const extraDir = mkdtempSync(join(tmpdir(), 'cv-apply-unatt-io-'));
+      try {
+        const trustedReviewFile = join(extraDir, 'trusted-review.json');
+        const approvalFile = join(extraDir, 'approval.json');
+        const initialPrompt = 'Apply to this job.';
+        const ctx = buildPolicyFixture({
+          home,
+          job,
+          runId: `run-unatt-${dryRun ? 'dry' : 'send'}`,
+          extraPolicy: {
+            mode: 'unattended',
+            dryRun,
+            probeNonce: 'nonce-probe',
+            initialPromptSha256: sha256(Buffer.from(initialPrompt, 'utf8')),
+            approvalNonce: 'nonce-approve-1',
+            approvalPublicKeyPem: publicKeyPem,
+            trustedReviewDir: extraDir,
+            trustedReviewFile,
+            approvalFile,
+            approvalWaitSliceMs: 50,
+            maxApprovalWaitCycles: 3,
+            expiresAt: '2099-01-01T00:00:00.000Z',
+          },
+        });
+        try {
+          const notifications = [];
+          const sleepCalls = [];
+          let stepSec = 0;
+          const nt = () => Date.parse(NOW) + ++stepSec * 1000;
+          const rh = (ph, pay) => runItviecApplyHook({
+            phase: ph,
+            stdinText: JSON.stringify(pay),
+            env: { CV_APPLY_ITVIEC_APPLY_POLICY: ctx.policyPath },
+            nowMs: nt,
+            sleepMs: (ms) => sleepCalls.push(ms),
+            notify: (n) => notifications.push(n),
+          });
+
+          // Initial prompt allowed once
+          assert.deepEqual(rh('prompt', { session_id: 'su', prompt: initialPrompt }), {});
+
+          // Must run HOOK_PROBE before tabs_context_mcp
+          const blockedEarly = rh('pre', { session_id: 'su', tool_use_id: 'p0', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true } });
+          assert.equal(blockedEarly.hookSpecificOutput.permissionDecision, 'deny');
+
+          const probePre = rh('pre', { session_id: 'su', tool_use_id: 'probe-1', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 0, text: ITVIEC_APPLY_MARKERS.HOOK_PROBE } });
+          assert.equal(probePre.hookSpecificOutput.permissionDecision, 'deny');
+          assert.ok(probePre.hookSpecificOutput.permissionDecisionReason.includes('CV_APPLY_HOOK_PROBE_BLOCKED:nonce-probe'));
+
+          rh('pre', { session_id: 'su', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true } });
+          rh('post', { session_id: 'su', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true }, tool_response: {} });
+          rh('pre', { session_id: 'su', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {} });
+          rh('post', { session_id: 'su', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {}, tool_response: { tabId: 42 } });
+          rh('pre', { session_id: 'su', tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: JOB_URL } });
+          rh('post', { session_id: 'su', tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: JOB_URL }, tool_response: {} });
+          const p4 = rh('pre', { session_id: 'su', tool_use_id: '4', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.INSPECT_JOB } });
+          rh('post', { session_id: 'su', tool_use_id: '4', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: p4.hookSpecificOutput.updatedInput, tool_response: scriptResponse({ url: JOB_URL, mode: 'button' }) });
+          const p5 = rh('pre', { session_id: 'su', tool_use_id: '5', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.OPEN_APPLY_CONTROL } });
+          rh('post', { session_id: 'su', tool_use_id: '5', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: p5.hookSpecificOutput.updatedInput, tool_response: scriptResponse({ url: JOB_URL, opened: true }) });
+          const p6 = rh('pre', { session_id: 'su', tool_use_id: '6', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.INSPECT_FORM } });
+          rh('post', { session_id: 'su', tool_use_id: '6', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: p6.hookSpecificOutput.updatedInput, tool_response: scriptResponse(makeInspectFormPayload({ url: JOB_URL })) });
+          const p7 = rh('pre', { session_id: 'su', tool_use_id: '7', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.FILL_FORM } });
+          rh('post', { session_id: 'su', tool_use_id: '7', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: p7.hookSpecificOutput.updatedInput, tool_response: scriptResponse({ ok: true }) });
+          rh('pre', { session_id: 'su', tool_use_id: '8', tool_name: 'mcp__claude-in-chrome__read_page', tool_input: { tabId: 42, filter: 'interactive' } });
+          rh('post', { session_id: 'su', tool_use_id: '8', tool_name: 'mcp__claude-in-chrome__read_page', tool_input: { tabId: 42, filter: 'interactive' }, tool_response: `- button "Upload CV ${ctx.policy.fileControlMarker}" [ref_u1]` });
+
+          // file_upload is allowed automatically without ask or notify
+          const uploadPre = rh('pre', { session_id: 'su', tool_use_id: '9', tool_name: 'mcp__claude-in-chrome__file_upload', tool_input: { origin: 'https://itviec.com', tabId: 42, ref: 'ref_u1', paths: [ctx.staged.stagedPdfPath] } });
+          assert.equal(uploadPre.hookSpecificOutput.permissionDecision, 'allow');
+          assert.equal(notifications.length, 0);
+          rh('post', { session_id: 'su', tool_use_id: '9', tool_name: 'mcp__claude-in-chrome__file_upload', tool_input: { origin: 'https://itviec.com', tabId: 42, ref: 'ref_u1', paths: [ctx.staged.stagedPdfPath] }, tool_response: { ok: true } });
+
+          // VERIFY_FORM writes trustedReview and emits no user notification
+          const p10 = rh('pre', { session_id: 'su', tool_use_id: '10', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.VERIFY_FORM } });
+          const vPost = rh('post', { session_id: 'su', tool_use_id: '10', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: p10.hookSpecificOutput.updatedInput, tool_response: scriptResponse(makeVerifiedSnapshot({ url: JOB_URL, action: 'https://itviec.com/it-jobs/senior-nodejs-engineer-1234/job_applications', pdfBytes })) });
+          assert.equal(notifications.length, 0);
+          assert.ok(vPost.hookSpecificOutput.additionalContext.includes(ITVIEC_APPLY_MARKERS.WAIT_APPROVAL));
+          assert.equal(existsSync(trustedReviewFile), true);
+          const storedReview = JSON.parse(readFileSync(trustedReviewFile, 'utf8'));
+          assert.equal(storedReview.screenshots, 0);
+          assert.equal(storedReview.noScreenshots, true);
+          assert.equal(storedReview.dryRun, dryRun);
+          assert.equal(storedReview.reviewSha256, computeTrustedReviewSha256(storedReview));
+
+          // First Stop at review_ready blocks and points to WAIT_APPROVAL
+          const stopBlocked = rh('stop', { session_id: 'su', stop_hook_active: false });
+          assert.equal(stopBlocked.decision, 'block');
+          assert.ok(stopBlocked.reason.includes(ITVIEC_APPLY_MARKERS.WAIT_APPROVAL));
+
+          // WAIT_APPROVAL pending cycle sleeps once and returns waitStatus: 'pending'
+          const w1Pre = rh('pre', { session_id: 'su', tool_use_id: 'w1', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.WAIT_APPROVAL } });
+          assert.equal(w1Pre.hookSpecificOutput.permissionDecision, 'allow');
+          assert.equal(sleepCalls.length, 1);
+          const w1Post = rh('post', { session_id: 'su', tool_use_id: 'w1', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: w1Pre.hookSpecificOutput.updatedInput, tool_response: scriptResponse({ waitStatus: 'pending', cycle: 1 }) });
+          assert.ok(w1Post.hookSpecificOutput.additionalContext.includes(ITVIEC_APPLY_MARKERS.WAIT_APPROVAL));
+
+          // Write signed Ed25519 approval and run WAIT_APPROVAL again
+          const curState = JSON.parse(readFileSync(ctx.stateFile, 'utf8'));
+          const decisionPayload = {
+            version: 1,
+            decision: 'approved',
+            jobId: ctx.policy.jobId,
+            runId: ctx.policy.runId,
+            lockId: ctx.policy.lockId,
+            canonicalUrl: ctx.policy.canonicalUrl,
+            accountEmail: ctx.policy.accountEmail,
+            planSha256: curState.planSha256,
+            screenSha256: curState.screenSha256,
+            reviewSha256: storedReview.reviewSha256,
+            stagedPdfSha256: ctx.policy.stagedPdfSha256,
+            stagedPdfBytes: ctx.policy.stagedPdfBytes,
+            dryRun,
+            nonce: ctx.policy.approvalNonce,
+            autoReview: {
+              verdict: 'passed',
+              screenSha256: curState.screenSha256,
+              reviewSha256: storedReview.reviewSha256,
+              screenshots: 0,
+              notes: 'Verified zero-shot readback.',
+            },
+            issuedAt: NOW,
+            expiresAt: curState.approvalExpiresAt,
+          };
+          writePrivateJson(approvalFile, signItviecAutoDecision(decisionPayload, privateKeyPem));
+
+          const w2Pre = rh('pre', { session_id: 'su', tool_use_id: 'w2', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.WAIT_APPROVAL } });
+          assert.equal(w2Pre.hookSpecificOutput.permissionDecision, 'allow');
+          assert.equal(existsSync(approvalFile), false);
+          const w2Post = rh('post', { session_id: 'su', tool_use_id: 'w2', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: w2Pre.hookSpecificOutput.updatedInput, tool_response: scriptResponse({ waitStatus: 'approved' }) });
+          assert.ok(w2Post.hookSpecificOutput.additionalContext.includes(ITVIEC_APPLY_MARKERS.RECHECK_BEFORE_SUBMIT));
+
+          // RECHECK_BEFORE_SUBMIT
+          const rcPre = rh('pre', { session_id: 'su', tool_use_id: 'rc', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.RECHECK_BEFORE_SUBMIT } });
+          assert.equal(rcPre.hookSpecificOutput.permissionDecision, 'allow');
+          const rcPost = rh('post', { session_id: 'su', tool_use_id: 'rc', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: rcPre.hookSpecificOutput.updatedInput, tool_response: scriptResponse(makeVerifiedSnapshot({ url: JOB_URL, action: 'https://itviec.com/it-jobs/senior-nodejs-engineer-1234/job_applications', pdfBytes })) });
+
+          if (dryRun) {
+            assert.ok(rcPost.systemMessage.includes('Dry run'));
+            const subDenied = rh('pre', { session_id: 'su', tool_use_id: 'sub-dry', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.SUBMIT_FORM } });
+            assert.equal(subDenied.hookSpecificOutput.permissionDecision, 'deny');
+            rh('pre', { session_id: 'su', tool_use_id: 'cl', tool_name: 'mcp__claude-in-chrome__tabs_close_mcp', tool_input: { tabId: 42 } });
+            rh('post', { session_id: 'su', tool_use_id: 'cl', tool_name: 'mcp__claude-in-chrome__tabs_close_mcp', tool_input: { tabId: 42 }, tool_response: {} });
+            const dryOut = buildOutcomeFromHookState(ctx.policy, { state: JSON.parse(readFileSync(ctx.stateFile, 'utf8')) });
+            assert.equal(dryOut.outcome, 'dry-run');
+            assert.equal(dryOut.exitCode, 0);
+            assert.equal(dryOut.dryRun, true);
+            assert.equal(dryOut.submitted, false);
+            assert.equal(dryOut.tabClosed, true);
+            assert.equal(notifications.length, 0);
+          } else {
+            const smPre = rh('pre', { session_id: 'su', tool_use_id: 'sm', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.SUBMIT_FORM } });
+            assert.equal(smPre.hookSpecificOutput.permissionDecision, 'allow');
+            rh('post', { session_id: 'su', tool_use_id: 'sm', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: smPre.hookSpecificOutput.updatedInput, tool_response: scriptResponse({ clicked: true, url: CONFIRM_URL }) });
+            const cfPre = rh('pre', { session_id: 'su', tool_use_id: 'cf', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.READ_CONFIRMATION } });
+            rh('post', {
+              session_id: 'su',
+              tool_use_id: 'cf',
+              tool_name: 'mcp__claude-in-chrome__javascript_tool',
+              tool_input: cfPre.hookSpecificOutput.updatedInput,
+              tool_response: scriptResponse({
+                url: CONFIRM_URL,
+                action: '',
+                target: '',
+                formCount: 0,
+                submitButtonCount: 0,
+                title: 'Application submitted',
+                headings: ['Cảm ơn bạn đã ứng tuyển'],
+                dialogs: [],
+                alerts: [],
+                confirmation: {
+                  success: true,
+                  text: 'Cảm ơn bạn đã ứng tuyển vị trí Senior NodeJS Engineer tại Acme Tech.',
+                  failure: false,
+                  formShown: false,
+                },
+                controls: [],
+              }),
+            });
+            const sentOut = buildOutcomeFromHookState(ctx.policy, { state: JSON.parse(readFileSync(ctx.stateFile, 'utf8')) });
+            assert.equal(sentOut.outcome, 'sent');
+            assert.equal(sentOut.exitCode, 0);
+          }
+        } finally {
+          try {
+            releaseApplyLock(home, job.id, NOW, { runId: ctx.lock.runId, lockId: ctx.lock.lockId });
+          } catch {}
+          rmSync(ctx.dir, { recursive: true, force: true });
+        }
+      } finally {
+        rmSync(extraDir, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 3. Unattended check wall stops immediately with site pause & single notify; unexpected prompt blocks send; checkPendingItviecAttended accepts itviecUnattended
+  {
+    const { dir, home, job } = createItviecHome({ withConsent: false });
+    try {
+      updateDocument(home, 'config', (cfg) => {
+        enableItviecUnattended(cfg, true, NOW);
+        return cfg;
+      });
+      const ctx = buildPolicyFixture({
+        home,
+        job,
+        runId: 'run-unatt-stop',
+        extraPolicy: { mode: 'unattended', probeNonce: 'np-2', expiresAt: '2099-01-01T00:00:00.000Z' },
+      });
+      try {
+        const notifications = [];
+        let s = 0;
+        const rh = (ph, pay) => runItviecApplyHook({
+          phase: ph,
+          stdinText: JSON.stringify(pay),
+          env: { CV_APPLY_ITVIEC_APPLY_POLICY: ctx.policyPath },
+          nowMs: () => Date.parse(NOW) + ++s * 1000,
+          notify: (n) => notifications.push(n),
+        });
+        rh('pre', { session_id: 's-wall', tool_use_id: 'pr', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 0, text: ITVIEC_APPLY_MARKERS.HOOK_PROBE } });
+        rh('pre', { session_id: 's-wall', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true } });
+        rh('post', { session_id: 's-wall', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true }, tool_response: {} });
+        rh('pre', { session_id: 's-wall', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {} });
+        rh('post', { session_id: 's-wall', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {}, tool_response: { tabId: 42 } });
+        rh('pre', { session_id: 's-wall', tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: JOB_URL } });
+        rh('post', { session_id: 's-wall', tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: JOB_URL }, tool_response: {} });
+        const p4 = rh('pre', { session_id: 's-wall', tool_use_id: '4', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.INSPECT_JOB } });
+        rh('post', { session_id: 's-wall', tool_use_id: '4', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: p4.hookSpecificOutput.updatedInput, tool_response: scriptResponse({ wall: 'check', wallSign: 'Cloudflare', wallVisible: true }) });
+
+        const stWall = JSON.parse(readFileSync(ctx.stateFile, 'utf8'));
+        assert.equal(stWall.phase, 'wall_stopped');
+        assert.equal(stWall.checkWait, null);
+        assert.equal(stWall.sitePaused, true);
+        assert.equal(notifications.length, 1);
+
+        // Second prompt in unattended mode is blocked and triggers single notify only if not already notified
+        const secondPrompt = rh('prompt', { session_id: 's-wall', prompt: 'send\n' });
+        assert.equal(secondPrompt.decision, 'block');
+        assert.equal(notifications.length, 1);
+
+        // Timeout diagnostics in buildOutcomeFromHookState
+        const stepTimeoutOut = buildOutcomeFromHookState(ctx.policy, { state: { ...stWall, wallStatus: null, phase: 'job_navigated', submitted: false } }, { stepTimedOut: true });
+        assert.deepEqual(stepTimeoutOut.failedChecks, ['step-timeout']);
+        assert.equal(stepTimeoutOut.reason.includes('trust the folder'), false);
+
+        const submittedTimeoutOut = buildOutcomeFromHookState(ctx.policy, { state: { submitted: true, phase: 'submit_dispatched' } }, { outerTimedOut: true });
+        assert.equal(submittedTimeoutOut.outcome, 'unconfirmed');
+        assert.equal(submittedTimeoutOut.pendingPreserved, true);
+
+        const reviewFailedOut = buildOutcomeFromHookState(ctx.policy, { state: { phase: 'stopped', failedChecks: ['review-failed'], stopReason: 'Mismatch' } });
+        assert.equal(reviewFailedOut.outcome, 'stopped');
+        assert.equal(reviewFailedOut.kind, 'review-failed');
+      } finally {
+        try {
+          releaseApplyLock(home, job.id, NOW, { runId: ctx.lock.runId, lockId: ctx.lock.lockId });
+        } catch {}
+        rmSync(ctx.dir, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 4. Unattended INSPECT_FORM missing-answers names exact job and exact question text in notification, stopReason, askUser, and next
+  {
+    const { dir, home, job } = createItviecHome({ withConsent: false });
+    try {
+      updateDocument(home, 'config', (cfg) => {
+        enableItviecUnattended(cfg, true, NOW);
+        return cfg;
+      });
+      const ctx = buildPolicyFixture({
+        home,
+        job,
+        runId: 'run-unatt-missing-q',
+        extraPolicy: {
+          mode: 'unattended',
+          probeNonce: 'np-miss',
+          expiresAt: '2099-01-01T00:00:00.000Z',
+          jobTitle: job.title,
+          company: job.company,
+        },
+      });
+      try {
+        const notifications = [];
+        let s = 0;
+        const rh = (ph, pay) => runItviecApplyHook({
+          phase: ph,
+          stdinText: JSON.stringify(pay),
+          env: { CV_APPLY_ITVIEC_APPLY_POLICY: ctx.policyPath },
+          nowMs: () => Date.parse(NOW) + ++s * 1000,
+          notify: (n) => notifications.push(n),
+        });
+        rh('pre', { session_id: 's-miss', tool_use_id: 'pr', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 0, text: ITVIEC_APPLY_MARKERS.HOOK_PROBE } });
+        rh('pre', { session_id: 's-miss', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true } });
+        rh('post', { session_id: 's-miss', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true }, tool_response: {} });
+        rh('pre', { session_id: 's-miss', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {} });
+        rh('post', { session_id: 's-miss', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {}, tool_response: { tabId: 42 } });
+        rh('pre', { session_id: 's-miss', tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: JOB_URL } });
+        rh('post', { session_id: 's-miss', tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: JOB_URL }, tool_response: {} });
+        const p4 = rh('pre', { session_id: 's-miss', tool_use_id: '4', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.INSPECT_JOB } });
+        rh('post', { session_id: 's-miss', tool_use_id: '4', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: p4.hookSpecificOutput.updatedInput, tool_response: scriptResponse({ url: JOB_URL, mode: 'inline-form' }) });
+        const p5 = rh('pre', { session_id: 's-miss', tool_use_id: '5', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.INSPECT_FORM } });
+        const formPayload = makeInspectFormPayload({
+          url: JOB_URL,
+          controls: [
+            ...makeInspectFormPayload({ url: JOB_URL }).controls,
+            { key: 'relocation_q', name: 'relocation_q', id: 'relocation_q', tag: 'select', type: 'select-one', label: 'Can you relocate to Da Nang?', required: true, options: ['Yes', 'No'], value: '' },
+          ],
+        });
+        const inspectPost = rh('post', { session_id: 's-miss', tool_use_id: '5', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: p5.hookSpecificOutput.updatedInput, tool_response: scriptResponse(formPayload) });
+
+        assert.equal(notifications.length, 1);
+        assert.match(notifications[0].message, /Can you relocate to Da Nang\?/);
+        assert.equal(notifications[0].jobTitle, 'Senior NodeJS Engineer');
+        assert.equal(notifications[0].company, 'Acme Tech');
+        assert.match(inspectPost.systemMessage, /Senior NodeJS Engineer/);
+        assert.match(inspectPost.systemMessage, /Acme Tech/);
+        assert.match(inspectPost.systemMessage, /Can you relocate to Da Nang\?/);
+
+        const stMiss = JSON.parse(readFileSync(ctx.stateFile, 'utf8'));
+        const outMiss = buildOutcomeFromHookState(ctx.policy, { state: stMiss });
+        assert.equal(outMiss.outcome, 'missing-answers');
+        assert.equal(outMiss.jobTitle, 'Senior NodeJS Engineer');
+        assert.equal(outMiss.company, 'Acme Tech');
+        assert.match(outMiss.askUser, /Senior NodeJS Engineer at Acme Tech/);
+        assert.match(outMiss.askUser, /Can you relocate to Da Nang\?/);
+        assert.match(outMiss.askUser, /Yes, No/);
+        assert.match(outMiss.next, /Senior NodeJS Engineer at Acme Tech/);
+        assert.match(outMiss.next, /Can you relocate to Da Nang\?/);
+        assert.match(outMiss.next, /apply itviec-unattended retry/);
+      } finally {
+        try {
+          releaseApplyLock(home, job.id, NOW, { runId: ctx.lock.runId, lockId: ctx.lock.lockId });
+        } catch {}
+        rmSync(ctx.dir, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   }
 });
