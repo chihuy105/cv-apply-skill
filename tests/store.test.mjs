@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { DIRS, FILES, UserError, browserSessions, defaultDocument, discardItviecProfile, initHome, readDocument, readOptionalDocument, resolveHome, siteBrowserProfile, updateDocument, withLock, writeDocument } from '../scripts/lib/store.mjs';
+import { TOPDEV_CLOSED_MESSAGE } from '../scripts/lib/sources.mjs';
+import { DIRS, FILES, UserError, assertSafeFormStorage, browserSessions, defaultDocument, discardItviecProfile, initHome, readDocument, readOptionalDocument, resolveHome, siteBrowserProfile, updateDocument, withLock, writeDocument } from '../scripts/lib/store.mjs';
 
 function makeTmp(t) {
   const dir = mkdtempSync(join(tmpdir(), 'cv-apply-'));
@@ -137,10 +138,9 @@ test('browserSessions gives each data folder its own stable session names', (t) 
   assert.match(before.linkedin, /^cv-apply-[0-9a-f]{12}$/);
   assert.match(before.form, /^cv-apply-form-[0-9a-f]{12}$/);
   assert.match(before.itviec, /^cv-apply-itviec-[0-9a-f]{12}$/);
-  assert.match(before.topdev, /^cv-apply-topdev-[0-9a-f]{12}$/);
+  assert.equal(Object.hasOwn(before, 'topdev'), false);
   assert.equal(before.form.slice('cv-apply-form-'.length), before.linkedin.slice('cv-apply-'.length));
   assert.equal(before.itviec.slice('cv-apply-itviec-'.length), before.linkedin.slice('cv-apply-'.length));
-  assert.equal(before.topdev.slice('cv-apply-topdev-'.length), before.linkedin.slice('cv-apply-'.length));
   mkdirSync(a);
   assert.deepEqual(browserSessions(a), before);
   assert.deepEqual(browserSessions(`${a}/`), before);
@@ -179,16 +179,16 @@ test('siteBrowserProfile isolates site directories, enforces 0700 privacy, avoid
   assert.deepEqual(itviecAgain, itviec);
   assert.equal(existsSync(join(itviec.profileDir, 'board-state')), true);
 
-  const topdev = siteBrowserProfile(home, 'topdev');
-  assert.deepEqual(topdev, { session: browserSessions(home).topdev, profileDir: join(home, 'topdev-profile') });
-  assert.deepEqual(readdirSync(topdev.profileDir), []);
-  assert.equal(statSync(topdev.profileDir).mode & 0o777, 0o700);
+  assert.throws(
+    () => siteBrowserProfile(home, 'topdev'),
+    (err) => err instanceof UserError && err.message === TOPDEV_CLOSED_MESSAGE,
+  );
+  assert.equal(existsSync(join(home, 'topdev-profile')), false);
 
   const linkedTmp = join(tmp, 'linked-root');
   symlinkSync(tmp, linkedTmp);
   const linkedHome = join(linkedTmp, 'home');
   assert.equal(siteBrowserProfile(linkedHome, 'itviec').session, itviec.session);
-  assert.equal(siteBrowserProfile(linkedHome, 'topdev').session, topdev.session);
 
   for (const unknown of ['greenhouse', 'form', 'bogus', '', '__proto__']) {
     assert.throws(() => siteBrowserProfile(home, unknown), UserError);
@@ -206,6 +206,24 @@ test('siteBrowserProfile isolates site directories, enforces 0700 privacy, avoid
     initHome(fileHome);
     writeFileSync(join(fileHome, 'topdev-profile'), 'not-a-dir', { mode: 0o600 });
     assert.throws(() => siteBrowserProfile(fileHome, 'topdev'), UserError);
+  }
+
+  for (const badDir of ['topdev-profile', 'sub/../topdev-profile']) {
+    for (const withExisting of [false, true]) {
+      const tdHome = join(tmp, `td-${badDir.replace(/[^a-z0-9]/gi, '_')}-${withExisting ? 'existing' : 'absent'}`);
+      initHome(tdHome);
+      if (withExisting) {
+        mkdirSync(join(tdHome, 'topdev-profile'), { mode: 0o700 });
+        writeFileSync(join(tdHome, 'topdev-profile', 'state'), 'topdev-state', { mode: 0o600 });
+      }
+      const badConfig = { ...defaultDocument('config'), browser: { profileDir: badDir, signedInAt: null, agentBrowserVersion: null } };
+      assert.throws(() => siteBrowserProfile(tdHome, 'linkedin', badConfig), UserError, `expected ${badDir} to fail for linkedin`);
+      if (withExisting) {
+        assert.equal(readFileSync(join(tdHome, 'topdev-profile', 'state'), 'utf8'), 'topdev-state');
+      } else {
+        assert.equal(existsSync(join(tdHome, 'topdev-profile')), false);
+      }
+    }
   }
 
   for (const badDir of ['itviec-profile', './itviec-profile', 'itviec-profile/', 'sub/../itviec-profile', '.', 'itviec-profile/nested']) {
@@ -260,8 +278,19 @@ test('siteBrowserProfile isolates site directories, enforces 0700 privacy, avoid
   const peerHome = join(tmp, 'peer-alias');
   initHome(peerHome);
   symlinkSync(join(peerHome, 'itviec-profile'), join(peerHome, 'topdev-profile'));
-  assert.throws(() => siteBrowserProfile(peerHome, 'topdev'), UserError);
+  assert.throws(
+    () => siteBrowserProfile(peerHome, 'topdev'),
+    (err) => err instanceof UserError && err.message === TOPDEV_CLOSED_MESSAGE,
+  );
   assert.throws(() => siteBrowserProfile(peerHome, 'itviec'), UserError);
+
+  const revPeerHome = join(tmp, 'rev-peer-alias');
+  initHome(revPeerHome);
+  mkdirSync(join(revPeerHome, 'topdev-profile'), { mode: 0o700 });
+  writeFileSync(join(revPeerHome, 'topdev-profile', 'state'), 'topdev-state', { mode: 0o600 });
+  symlinkSync(join(revPeerHome, 'topdev-profile'), join(revPeerHome, 'itviec-profile'));
+  assert.throws(() => siteBrowserProfile(revPeerHome, 'itviec'), UserError);
+  assert.equal(readFileSync(join(revPeerHome, 'topdev-profile', 'state'), 'utf8'), 'topdev-state');
 
   let caseInsensitive = false;
   try {
@@ -509,7 +538,20 @@ test('siteBrowserProfile checks home, LinkedIn profile safety, ownership, and fo
   initHome(overlapHome);
   symlinkSync(join(overlapHome, 'itviec-profile'), join(overlapHome, 'form-profile'));
   assert.throws(() => siteBrowserProfile(overlapHome, 'itviec', null, { create: false }), UserError);
-  assert.throws(() => siteBrowserProfile(overlapHome, 'topdev', null, { create: false }), UserError);
+  assert.throws(
+    () => siteBrowserProfile(overlapHome, 'topdev', null, { create: false }),
+    (err) => err instanceof UserError && err.message === TOPDEV_CLOSED_MESSAGE,
+  );
+
+  for (const formDir of ['form-profile', 'form-upload']) {
+    const formTopdevOverlapHome = join(tmp, `form-topdev-${formDir}-overlap-home`);
+    initHome(formTopdevOverlapHome);
+    mkdirSync(join(formTopdevOverlapHome, 'topdev-profile'), { mode: 0o700 });
+    writeFileSync(join(formTopdevOverlapHome, 'topdev-profile', 'state'), 'topdev-state', { mode: 0o600 });
+    symlinkSync(join(formTopdevOverlapHome, 'topdev-profile'), join(formTopdevOverlapHome, formDir));
+    assert.throws(() => assertSafeFormStorage(formTopdevOverlapHome), UserError);
+    assert.equal(readFileSync(join(formTopdevOverlapHome, 'topdev-profile', 'state'), 'utf8'), 'topdev-state');
+  }
 });
 
 test('discardItviecProfile deletes only itviec-profile after verifying storage and refuses unsafe targets', (t) => {
@@ -519,8 +561,9 @@ test('discardItviecProfile deletes only itviec-profile after verifying storage a
   const home = join(tmp, 'home');
   initHome(home);
   writeFileSync(join(home, 'browser-profile', 'Cookies'), 'linkedin-cookies', { mode: 0o600 });
-  const topdev = siteBrowserProfile(home, 'topdev');
-  writeFileSync(join(topdev.profileDir, 'state'), 'topdev-state', { mode: 0o600 });
+  const topdevProfileDir = join(home, 'topdev-profile');
+  mkdirSync(topdevProfileDir, { mode: 0o700 });
+  writeFileSync(join(topdevProfileDir, 'state'), 'topdev-state', { mode: 0o600 });
 
   let closedCalls = [];
   const absent = discardItviecProfile(home, {
@@ -550,7 +593,7 @@ test('discardItviecProfile deletes only itviec-profile after verifying storage a
   assert.deepEqual(closedCalls, [{ session: browserSessions(home).itviec, profileDir: join(home, 'itviec-profile') }]);
   assert.equal(existsSync(itviec.profileDir), false);
   assert.equal(existsSync(join(home, 'browser-profile', 'Cookies')), true);
-  assert.equal(existsSync(join(topdev.profileDir, 'state')), true);
+  assert.equal(existsSync(join(topdevProfileDir, 'state')), true);
   assert.equal(existsSync(join(home, 'config.json')), true);
 
   closedCalls = [];

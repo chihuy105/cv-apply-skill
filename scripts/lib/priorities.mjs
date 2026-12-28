@@ -5,7 +5,7 @@ import { countLocalDay, submittedRecords } from './apply-limits.mjs';
 import { keywordText, titleMatches } from './ats.mjs';
 import { parseLiveAccount, readAppsSync } from './browser-apply.mjs';
 import { WORK_TYPES } from './settings.mjs';
-import { JOB_SOURCES } from './sources.mjs';
+import { JOB_SOURCES, TOPDEV_CLOSED_MESSAGE, isRetiredSource } from './sources.mjs';
 import { UserError, assertSafeFile, assertSafeHome, readOptionalDocument, withLock } from './store.mjs';
 
 export const PRIORITIES_FILE = 'priorities.md';
@@ -144,12 +144,20 @@ function parseTarget(rawValue, lineNumber) {
   return num;
 }
 
-function parseSite(rawValue, lineNumber) {
+function parseSite(rawValue, lineNumber, { allowRetiredSites = false } = {}) {
   const trimmed = rawValue.trim();
-  if (!trimmed || !VALID_SITES.includes(trimmed)) {
-    throw syntaxError(lineNumber, `unknown site; expected one of ${VALID_SITES.join(', ')}.`);
+  if (trimmed && VALID_SITES.includes(trimmed)) {
+    return trimmed;
   }
-  return trimmed;
+  if (trimmed && isRetiredSource(trimmed)) {
+    if (allowRetiredSites && trimmed === trimmed.toLowerCase()) {
+      return trimmed;
+    }
+    if (!allowRetiredSites) {
+      throw syntaxError(lineNumber, TOPDEV_CLOSED_MESSAGE);
+    }
+  }
+  throw syntaxError(lineNumber, `unknown site; expected one of ${VALID_SITES.join(', ')}.`);
 }
 
 function parseKeyLine(line, expectedKey, lineNumber, missingMessage) {
@@ -443,7 +451,7 @@ function parseRuleBullet(line, lineNumber, rule) {
   }
 }
 
-export function parsePriorities(text) {
+export function parsePriorities(text, { allowRetiredSites = false } = {}) {
   if (typeof text !== 'string') {
     throw new UserError(`${PRIORITIES_FILE} must be UTF-8 text.`);
   }
@@ -554,7 +562,7 @@ export function parsePriorities(text) {
 
       if (stage === 'site') {
         const value = parseKeyLine(line, 'site', lineNumber, 'expected "- site: <site>".');
-        current.site = parseSite(value, lineNumber);
+        current.site = parseSite(value, lineNumber, { allowRetiredSites });
         stage = 'titles';
         continue;
       }
@@ -760,7 +768,7 @@ export function parsePriorities(text) {
 
     if (stage === 'site') {
       const value = parseKeyLine(line, 'site', lineNumber, 'expected "- site: <site>".');
-      current.site = parseSite(value, lineNumber);
+      current.site = parseSite(value, lineNumber, { allowRetiredSites });
       stage = 'titles';
       continue;
     }
@@ -809,6 +817,9 @@ export function parsePriorities(text) {
   if (hasExchangeRatesSection && exchangeRates.length === 0) {
     throw syntaxError(exchangeRatesSectionLine, '"## exchange-rates" must contain at least one exchange rate entry.');
   }
+  const activeCategories = allowRetiredSites
+    ? categories.filter((category) => !isRetiredSource(category.site))
+    : categories;
   if (version === 1) {
     if (categories.length === 0) {
       throw syntaxError(lastLine, 'at least one category section is required.');
@@ -816,7 +827,7 @@ export function parsePriorities(text) {
     return {
       version: 1,
       fallback,
-      categories,
+      categories: activeCategories,
     };
   }
 
@@ -827,7 +838,7 @@ export function parsePriorities(text) {
   return {
     version: 2,
     fallback,
-    categories,
+    categories: activeCategories,
     rules,
     exchangeRates,
   };
@@ -873,7 +884,7 @@ export function readPriorities(home, options = {}) {
   } catch (err) {
     throw new UserError(`Could not read ${PRIORITIES_FILE}: ${err.message}`);
   }
-  return parsePriorities(text);
+  return parsePriorities(text, { allowRetiredSites: true });
 }
 
 export function checkPriorities(home, options = {}) {
@@ -1031,7 +1042,7 @@ function installPrioritiesLocked(home, homeReal, text, options = {}) {
     let diff;
     try {
       const previousText = new TextDecoder('utf-8', { fatal: true }).decode(previousRaw);
-      const previousParsed = parsePriorities(previousText);
+      const previousParsed = parsePriorities(previousText, { allowRetiredSites: true });
       diff = diffPriorities(previousParsed, parsed);
     } catch (err) {
       previousValid = false;
@@ -1226,7 +1237,7 @@ function readLocalV2RulesTextIfPresent(homeReal, options) {
     });
     const raw = readFileSync(existing.realPath);
     const text = new TextDecoder('utf-8', { fatal: true }).decode(raw);
-    const parsed = parsePriorities(text);
+    const parsed = parsePriorities(text, { allowRetiredSites: true });
     if (parsed.version === 2 && ((parsed.rules?.length ?? 0) > 0 || (parsed.exchangeRates?.length ?? 0) > 0)) {
       return text;
     }
@@ -1264,7 +1275,7 @@ export function syncPrioritiesFromDashboard(home, input, options = {}) {
     if (typeof input.markdown !== 'string') {
       throw new UserError('priorities sync needs get_job_priorities JSON with markdown text when enabled is true.');
     }
-    parsedDashboard = parsePriorities(input.markdown);
+    parsedDashboard = parsePriorities(input.markdown, { allowRetiredSites: true });
   }
 
   return withLock(home, () => {
@@ -1332,7 +1343,7 @@ export function syncPrioritiesFromDashboard(home, input, options = {}) {
       const localV2Text = readLocalV2RulesTextIfPresent(homeReal, options);
       if (localV2Text !== null) {
         const mergedText = mergeDashboardWithLocalV2Rules(input.markdown, localV2Text);
-        parsedToInstall = parsePriorities(mergedText);
+        parsedToInstall = parsePriorities(mergedText, { allowRetiredSites: true });
         markdownToInstall = mergedText;
         preservedLocalRules = true;
       }
@@ -1363,6 +1374,7 @@ export function matchPriorityCategory(priorities, job, { site = null } = {}) {
 
   for (let index = 0; index < priorities.categories.length; index += 1) {
     const category = priorities.categories[index];
+    if (isRetiredSource(category.site)) continue;
     if (category.site !== resolvedSite) continue;
     if (!category.workTypes.includes(job.workType)) continue;
     if (category.titles.some((phrase) => titleMatches(job.title, phrase))) {

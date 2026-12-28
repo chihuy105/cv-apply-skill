@@ -20,6 +20,8 @@ import {
   PRIORITIES_BACKUP_FILE,
   PRIORITIES_FILE,
   PRIORITIES_UNTRUSTED_NOTE,
+  VALID_SITES,
+  allocateByPriority,
   checkPriorities,
   countPriorityUsedToday,
   diffPriorities,
@@ -32,6 +34,7 @@ import {
 } from '../scripts/lib/priorities.mjs';
 import { saveForm } from '../scripts/lib/questions.mjs';
 import { enableApply, enableAutopilot, setApplicant, upsertProfile, useOwnPdf } from '../scripts/lib/settings.mjs';
+import { TOPDEV_CLOSED_MESSAGE } from '../scripts/lib/sources.mjs';
 import { UserError, initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
 
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
@@ -1480,4 +1483,140 @@ test('priorities install and sync never alter config.json caps, autopilot, unatt
   assert.equal(check.ok, false);
   assert.equal(check.cap.effectiveCap, 2);
   assert.equal(check.linkedin.ceiling, 2);
+});
+
+test('priorities reject topdev on parse/install while loading and skipping saved topdev categories cleanly', (t) => {
+  assert.equal(VALID_SITES.includes('topdev'), false);
+
+  const v1Topdev = [
+    '# Job priorities v1',
+    '- fallback: next',
+    '',
+    '## topdev-react',
+    '- site: topdev',
+    '- titles: React Developer',
+    '- work: hybrid, onsite',
+    '- target: 2',
+    '',
+  ].join('\n');
+
+  const v1Mixed = [
+    '# Job priorities v1',
+    '- fallback: next',
+    '',
+    '## topdev-react',
+    '- site: topdev',
+    '- titles: React Developer',
+    '- work: hybrid, onsite',
+    '- target: 2',
+    '',
+    '## li-backend',
+    '- site: linkedin',
+    '- titles: Backend Engineer',
+    '- work: remote',
+    '- target: 3',
+    '',
+  ].join('\n');
+
+  assert.throws(
+    () => parsePriorities(v1Mixed),
+    (err) => err instanceof UserError && err.message.includes(TOPDEV_CLOSED_MESSAGE),
+  );
+
+  const homeStrict = makeHome(t);
+  assert.throws(
+    () => installPriorities(homeStrict, v1Mixed),
+    (err) => err instanceof UserError && err.message.includes(TOPDEV_CLOSED_MESSAGE),
+  );
+  assert.equal(existsSync(join(homeStrict, PRIORITIES_FILE)), false);
+
+  const cliReject = runCli(homeStrict, ['priorities', 'install'], v1Mixed);
+  assert.equal(cliReject.status, 2);
+  assert.ok(cliReject.stderr.includes(TOPDEV_CLOSED_MESSAGE));
+  assert.equal(existsSync(join(homeStrict, PRIORITIES_FILE)), false);
+
+  const homeMixed = makeHome(t);
+  writePrioritiesFile(homeMixed, v1Mixed);
+  const loadedMixed = readPriorities(homeMixed);
+  assert.equal(loadedMixed.categories.length, 1);
+  assert.equal(loadedMixed.categories[0].id, 'li-backend');
+  const checkedMixed = checkPriorities(homeMixed);
+  assert.equal(checkedMixed.enabled, true);
+  assert.equal(checkedMixed.priorities.categories.length, 1);
+  assert.equal(readFileSync(join(homeMixed, PRIORITIES_FILE), 'utf8'), v1Mixed);
+
+  const homeTopdevOnly = makeHome(t);
+  writePrioritiesFile(homeTopdevOnly, v1Topdev);
+  const loadedTopdevOnly = readPriorities(homeTopdevOnly);
+  assert.equal(loadedTopdevOnly.version, 1);
+  assert.deepEqual(loadedTopdevOnly.categories, []);
+  assert.equal(readFileSync(join(homeTopdevOnly, PRIORITIES_FILE), 'utf8'), v1Topdev);
+  const alloc = allocateByPriority(
+    [{ id: 'linkedin:1', source: 'linkedin', title: 'Backend Engineer', workType: 'remote' }],
+    { priorities: loadedTopdevOnly },
+  );
+  assert.equal(alloc.primary.length, 1);
+  assert.equal(alloc.primary[0].status, 'unrestricted');
+
+  const v2Mixed = [
+    '# Job priorities v2',
+    '- fallback: next',
+    '',
+    '## topdev-react',
+    '- site: topdev',
+    '- titles: React Developer',
+    '- work: hybrid',
+    '- target: 2',
+    '',
+    '## rules',
+    '',
+    '### default-rules',
+    '- match-work: remote, hybrid',
+    '- min-pay: >= 1000 USD/month',
+    '- no-pay: pick',
+    '',
+  ].join('\n');
+
+  const homeV2 = makeHome(t);
+  writePrioritiesFile(homeV2, v2Mixed);
+  const loadedV2 = readPriorities(homeV2);
+  assert.equal(loadedV2.version, 2);
+  assert.deepEqual(loadedV2.categories, []);
+  assert.equal(loadedV2.rules.length, 1);
+  assert.equal(loadedV2.rules[0].id, 'default-rules');
+
+  const dashSync = syncPrioritiesFromDashboard(homeV2, {
+    account: { email: 'user@example.com' },
+    enabled: true,
+    markdown: v1Mixed,
+  });
+  assert.equal(dashSync.synced, true);
+  assert.equal(dashSync.preservedLocalRules, true);
+  assert.equal(dashSync.priorities.categories.length, 1);
+  assert.equal(dashSync.priorities.categories[0].id, 'li-backend');
+  assert.equal(dashSync.priorities.rules.length, 1);
+
+  const homeDashTopdev = makeHome(t);
+  const dashOnlyTopdev = syncPrioritiesFromDashboard(homeDashTopdev, {
+    account: { email: 'user@example.com' },
+    enabled: true,
+    markdown: v1Topdev,
+  });
+  assert.equal(dashOnlyTopdev.synced, true);
+  assert.deepEqual(dashOnlyTopdev.priorities.categories, []);
+
+  const activeV1 = [
+    '# Job priorities v1',
+    '- fallback: next',
+    '',
+    '## li-backend',
+    '- site: linkedin',
+    '- titles: Backend Engineer',
+    '- work: remote',
+    '- target: 3',
+    '',
+  ].join('\n');
+  const replaced = installPriorities(homeTopdevOnly, activeV1);
+  assert.equal(replaced.previousValid, true);
+  assert.equal(replaced.replaced, true);
 });

@@ -8,13 +8,12 @@ export const SOURCES = {
   lever: { label: 'Lever' },
   ashby: { label: 'Ashby' },
   itviec: { label: 'ITviec' },
-  topdev: { label: 'TopDev' },
 };
 
 export const JOB_SOURCES = Object.keys(SOURCES);
 export const VN_SOURCES = ['itviec'];
 export const RETIRED_SOURCES = {
-  topdev: { label: 'TopDev' },
+  topdev: { label: 'TopDev', hosts: ['topdev.vn'], profileDir: 'topdev-profile' },
 };
 export const KNOWN_JOB_SOURCES = [...new Set([...JOB_SOURCES, ...Object.keys(RETIRED_SOURCES)])];
 export const TOPDEV_CLOSED_MESSAGE = 'TopDev has closed and moved to Saramin, which cv-apply does not support; use LinkedIn, ITviec, or Greenhouse, Lever, or Ashby job boards instead.';
@@ -56,12 +55,9 @@ const FORM_SUFFIX = { lever: 'apply', ashby: 'application' };
 const VN_HOSTS = new Map([
   ['itviec.com', 'itviec'],
   ['www.itviec.com', 'itviec'],
-  ['topdev.vn', 'topdev'],
-  ['www.topdev.vn', 'topdev'],
 ]);
 const VN_EXAMPLES = {
   itviec: 'https://itviec.com/it-jobs/<job-name>-<number>',
-  topdev: 'https://topdev.vn/detail-jobs/<job-name>-<number>',
 };
 export const KNOWN_PORTAL_HOSTS = new Map([
   ['topcv.vn', { site: 'topcv', siteLabel: 'TopCV' }],
@@ -85,7 +81,6 @@ export const KNOWN_PORTAL_HOSTS = new Map([
   ['www.nodeflair.com', { site: 'nodeflair', siteLabel: 'NodeFlair' }],
 ]);
 export const ITVIEC_JOB_SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*-\d{1,10}$/;
-export const TOPDEV_JOB_SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*-(\d{5,10})$/;
 export const BOARD_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 export const BOARD_SOURCES = ['greenhouse', 'lever', 'ashby'];
 export const BOARD_REGIONS = { lever: ['us', 'eu'] };
@@ -142,13 +137,16 @@ function itviecJob(url) {
   return { sourceId: hashId(slug), url: `https://itviec.com/it-jobs/${slug}` };
 }
 
-function topdevJob(url) {
-  const parts = pathParts(url);
-  if (parts.length !== 2 || parts[0] !== 'detail-jobs') return null;
-  const slug = parts[1].toLowerCase();
-  const match = TOPDEV_JOB_SLUG.exec(slug);
-  if (!match) return null;
-  return { sourceId: match[1], url: `https://topdev.vn/detail-jobs/${slug}` };
+function retiredSourceForHost(hostname) {
+  const host = typeof hostname === 'string' ? hostname.toLowerCase() : '';
+  if (!host) return null;
+  for (const [source, meta] of Object.entries(RETIRED_SOURCES)) {
+    const hosts = Array.isArray(meta?.hosts) ? meta.hosts : [];
+    if (hosts.some((domain) => host === domain || host.endsWith(`.${domain}`))) {
+      return source;
+    }
+  }
+  return null;
 }
 
 function greenhouseJob(url) {
@@ -242,9 +240,12 @@ export function identifyJobUrl(raw) {
     if (!job) throw new UserError(`This ${SOURCES[atsSource].label} link is not a job link; use the job's own link, which looks like ${ATS_EXAMPLES[atsSource]}.`);
     return { source: atsSource, sourceId: job.sourceId, board: job.board, url: job.url };
   }
+  if (retiredSourceForHost(url.hostname)) {
+    throw new UserError(TOPDEV_CLOSED_MESSAGE);
+  }
   const vnSource = VN_HOSTS.get(url.hostname);
   if (vnSource) {
-    const job = vnSource === 'itviec' ? itviecJob(url) : topdevJob(url);
+    const job = itviecJob(url);
     if (!job) throw new UserError(`This ${SOURCES[vnSource].label} link is not a job link; use the job's own link, which looks like ${VN_EXAMPLES[vnSource]}.`);
     return { source: vnSource, sourceId: job.sourceId, url: job.url };
   }
@@ -271,8 +272,8 @@ export function detectManualSite(rawUrl) {
 
 export function jobSiteOf(job, { source = null, url = null } = {}) {
   const src = source ?? job?.source ?? null;
-  if (src && src !== 'manual' && Object.hasOwn(SOURCES, src)) {
-    return { site: src, siteLabel: SOURCES[src].label };
+  if (src && src !== 'manual' && isKnownJobSource(src)) {
+    return { site: src, siteLabel: sourceLabel(src) };
   }
   const detected = detectManualSite(url ?? job?.url);
   if (detected) return detected;
@@ -288,7 +289,7 @@ export function parseJobId(id) {
   if (colon <= 0) return null;
   const source = id.slice(0, colon);
   const sourceId = id.slice(colon + 1);
-  if (!JOB_SOURCES.includes(source) || !/^[A-Za-z0-9_-]{1,64}$/.test(sourceId)) return null;
+  if (!isKnownJobSource(source) || !/^[A-Za-z0-9_-]{1,64}$/.test(sourceId)) return null;
   return { source, sourceId };
 }
 
@@ -490,7 +491,7 @@ export function matchExplicitRoute(routes, selector) {
   if (!sel) throw new UserError('route must be a job id or source name.');
   const exact = routes.find((r) => r.id === sel);
   if (exact) return exact;
-  if (JOB_SOURCES.includes(sel)) {
+  if (isKnownJobSource(sel)) {
     const matches = routes.filter((r) => r.source === sel).sort(compareApplyRoutes);
     if (matches.length > 0) return matches[0];
   }

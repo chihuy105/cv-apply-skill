@@ -1,11 +1,33 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
-import { JOB_SOURCES, canonicalJobUrl, greenhouseRegionOfUrl, hashId, identifyJobUrl } from '../scripts/lib/sources.mjs';
-import { jobKey } from '../scripts/lib/jobs.mjs';
-import { UserError } from '../scripts/lib/store.mjs';
+import { buildMcpPayload, listApplications, listJobs } from '../scripts/lib/applications.mjs';
+import {
+  JOB_SOURCES,
+  KNOWN_JOB_SOURCES,
+  TOPDEV_CLOSED_MESSAGE,
+  canonicalJobUrl,
+  greenhouseRegionOfUrl,
+  hashId,
+  identifyJobUrl,
+  isKnownJobSource,
+  isRetiredSource,
+  jobSiteOf,
+  parseJobId,
+  sourceLabel,
+} from '../scripts/lib/sources.mjs';
+import { jobKey, mergeJobs } from '../scripts/lib/jobs.mjs';
+import { addManualJob } from '../scripts/lib/manual.mjs';
+import { UserError, initHome, updateDocument } from '../scripts/lib/store.mjs';
 
-test('JOB_SOURCES lists linkedin, manual and the ATS sources', () => {
-  assert.deepEqual(JOB_SOURCES, ['linkedin', 'manual', 'greenhouse', 'lever', 'ashby', 'itviec', 'topdev']);
+test('JOB_SOURCES lists active sources and KNOWN_JOB_SOURCES retains retired TopDev', () => {
+  assert.deepEqual(JOB_SOURCES, ['linkedin', 'manual', 'greenhouse', 'lever', 'ashby', 'itviec']);
+  assert.equal(KNOWN_JOB_SOURCES.includes('topdev'), true);
+  assert.equal(isKnownJobSource('topdev'), true);
+  assert.equal(isRetiredSource('topdev'), true);
+  assert.equal(sourceLabel('topdev'), 'TopDev');
 });
 
 test('identifyJobUrl keys ITviec job links by a hash of their slug', () => {
@@ -24,12 +46,32 @@ test('identifyJobUrl keys ITviec job links by a hash of their slug', () => {
   }
 });
 
-test('identifyJobUrl keys TopDev job links by their trailing numeric id', () => {
-  const expected = { source: 'topdev', sourceId: '2149151', url: 'https://topdev.vn/detail-jobs/senior-software-engineer-example-tech-2149151' };
-  assert.deepEqual(identifyJobUrl('https://topdev.vn/detail-jobs/senior-software-engineer-example-tech-2149151?src=topdev_home&medium=superhotjobs'), expected);
-  assert.throws(() => identifyJobUrl('https://topdev.vn/jobs/search?keyword=React'), UserError);
+test('identifyJobUrl rejects TopDev links while keeping lookalikes manual and legacy id helpers compatible', () => {
+  for (const raw of [
+    'https://topdev.vn/detail-jobs/senior-software-engineer-example-tech-2149151?src=topdev_home',
+    'https://www.topdev.vn/jobs/search?keyword=React',
+    'https://jobs.topdev.vn/role-123',
+    'http://topdev.vn/',
+  ]) {
+    assert.throws(
+      () => identifyJobUrl(raw),
+      (err) => err instanceof UserError && err.message === TOPDEV_CLOSED_MESSAGE,
+      raw,
+    );
+  }
+  for (const raw of [
+    'https://evil-topdev.vn/detail-jobs/a-12345',
+    'https://topdev.vn.evil.example/detail-jobs/a-12345',
+  ]) {
+    assert.equal(identifyJobUrl(raw).source, 'manual', raw);
+  }
+  assert.throws(() => jobKey('topdev', '2149151'), Error);
   assert.doesNotThrow(() => jobKey('itviec', hashId('senior-react-developer-example-tech-1234')));
-  assert.doesNotThrow(() => jobKey('topdev', '2149151'));
+  assert.deepEqual(parseJobId('topdev:2149151'), { source: 'topdev', sourceId: '2149151' });
+  assert.deepEqual(
+    jobSiteOf({ source: 'topdev', url: 'https://topdev.vn/detail-jobs/old-2149151' }),
+    { site: 'topdev', siteLabel: 'TopDev' },
+  );
 });
 
 test('identifyJobUrl keys LinkedIn job links by their job id', () => {
@@ -141,4 +183,108 @@ test('greenhouseRegionOfUrl names the region only for exact Greenhouse job page 
   ]) {
     assert.equal(greenhouseRegionOfUrl(raw), null, String(raw));
   }
+});
+
+test('legacy TopDev jobs and applications remain readable, listable, dedupable, and MCP-syncable while new TopDev URLs are rejected', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'cva-legacy-topdev-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const home = join(dir, 'home');
+  initHome(home);
+  const now = '2026-12-10T10:00:00.000Z';
+
+  assert.throws(
+    () => addManualJob(home, {
+      url: 'https://topdev.vn/detail-jobs/senior-software-engineer-example-tech-2149151',
+      title: 'Senior Software Engineer',
+      company: 'Example Tech',
+      location: 'Ho Chi Minh City',
+    }, { now }),
+    (err) => err instanceof UserError && err.message === TOPDEV_CLOSED_MESSAGE,
+  );
+
+  const legacyJob = {
+    id: 'topdev:2149151',
+    source: 'topdev',
+    sourceId: '2149151',
+    url: 'https://topdev.vn/detail-jobs/senior-software-engineer-example-tech-2149151',
+    title: 'Senior Software Engineer',
+    company: 'Example Tech',
+    location: 'Ho Chi Minh City',
+    workType: 'hybrid',
+    status: 'new',
+    firstSeenAt: now,
+    lastSeenAt: now,
+    profileIds: ['backend'],
+  };
+  const legacyApp = {
+    jobId: 'topdev:2149151',
+    source: 'topdev',
+    title: 'Senior Software Engineer',
+    company: 'Example Tech',
+    location: 'Ho Chi Minh City',
+    url: 'https://topdev.vn/detail-jobs/senior-software-engineer-example-tech-2149151?utm_source=x',
+    status: 'applied',
+    appliedDate: '2026-12-09',
+    submittedAt: '2026-12-09T08:00:00.000Z',
+  };
+
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[legacyJob.id] = legacyJob;
+  });
+  updateDocument(home, 'applications', (doc) => {
+    doc.applications.push(legacyApp);
+  });
+
+  const jobsRawBefore = readFileSync(join(home, 'jobs.json'), 'utf8');
+  const appsRawBefore = readFileSync(join(home, 'applications.json'), 'utf8');
+
+  const listedJobs = listJobs(home, { now });
+  assert.equal(listedJobs.jobs.length, 1);
+  assert.equal(listedJobs.jobs[0].id, 'topdev:2149151');
+  assert.equal(listedJobs.jobs[0].source, 'topdev');
+  assert.equal(listedJobs.jobs[0].site, 'topdev');
+  assert.equal(listedJobs.jobs[0].siteLabel, 'TopDev');
+
+  const listedApps = listApplications(home);
+  assert.equal(listedApps.applications.length, 1);
+  assert.equal(listedApps.applications[0].jobId, 'topdev:2149151');
+  assert.equal(listedApps.applications[0].source, 'topdev');
+  assert.equal(listedApps.applications[0].site, 'topdev');
+  assert.equal(listedApps.applications[0].siteLabel, 'TopDev');
+
+  const mcp = buildMcpPayload(legacyApp, legacyJob);
+  assert.equal(mcp.source, 'topdev');
+  assert.equal(mcp.externalJobKey, 'topdev:2149151');
+  assert.equal(mcp.jobUrl, 'https://topdev.vn/detail-jobs/senior-software-engineer-example-tech-2149151');
+
+  assert.equal(readFileSync(join(home, 'jobs.json'), 'utf8'), jobsRawBefore);
+  assert.equal(readFileSync(join(home, 'applications.json'), 'utf8'), appsRawBefore);
+
+  const dupManual = addManualJob(home, {
+    url: 'https://careers.example.com/jobs/senior-software-engineer',
+    title: 'Senior Software Engineer',
+    company: 'Example Tech',
+    location: 'Ho Chi Minh City',
+  }, { now });
+  assert.equal(dupManual.outcome, 'duplicate');
+  assert.equal(dupManual.duplicateOf, 'topdev:2149151');
+
+  const mergeResult = mergeJobs(
+    { schemaVersion: 1, jobs: { [legacyJob.id]: { ...legacyJob } } },
+    [{
+      profileId: 'backend',
+      card: {
+        id: '999888',
+        source: 'greenhouse',
+        sourceId: '999888',
+        url: 'https://job-boards.greenhouse.io/exampletech/jobs/999888',
+        title: 'Senior Software Engineer',
+        company: 'Example Tech',
+        location: 'Ho Chi Minh City',
+      },
+    }],
+    { now },
+  );
+  assert.equal(mergeResult.outcomes[0].outcome, 'repost');
+  assert.equal(mergeResult.outcomes[0].repostOf, 'topdev:2149151');
 });
