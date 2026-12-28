@@ -1201,6 +1201,7 @@ test('17. hidden characters are stripped from plan, draft/server comparisons, an
   updateDocument(home, 'jobs', (doc) => {
     doc.jobs[jobId].company = 'Example\u200B Corp';
     doc.jobs[jobId].title = 'Senior\u00AD Backend Engineer';
+    doc.jobs[jobId].cvDecision = makeFreshDecision(home, doc.jobs[jobId]);
   });
 
   const plan = planJobCopy(home, jobId, makeListCvs(), { now: NOW, timeZone: TZ });
