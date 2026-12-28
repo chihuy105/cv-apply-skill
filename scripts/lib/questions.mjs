@@ -2,10 +2,12 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { countryCode, countryName, isRegionName, parseCountryInput, placeParts } from './countries.mjs';
+import { systemTimeZone } from './apply-limits.mjs';
+import { computeStartDate, isStartOrAvailabilityDateQuestion, parseDateAnswer } from './dates.mjs';
 import { normalizeText } from './dedupe.mjs';
 import { readDescriptionText } from './descriptions.mjs';
 import { resolvePlaceCountries } from './location.mjs';
-import { applicantOf } from './settings.mjs';
+import { applicantOf, startDateSettings } from './settings.mjs';
 import {
   JOB_SOURCES,
   canonicalSkillKey,
@@ -179,10 +181,12 @@ export function classifyField({ label, kind, multiline = false, block = null }) 
   const matched = ruleFor(normalizeText(label), block, label);
   const rule = matched.category === 'link' && (kind !== 'text' || multiline) ? OTHER : matched;
   const parsedSkillYears = rule.category === 'years' ? parseSkillYearsQuestion(label) : null;
-  const answerKind = rule.category === 'years' && kind === 'text' && !multiline && parsedSkillYears?.mode !== 'threshold' ? 'number' : kind;
+  const answerKind = kind === 'date'
+    ? 'date'
+    : (rule.category === 'years' && kind === 'text' && !multiline && parsedSkillYears?.mode !== 'threshold' ? 'number' : kind);
   return {
     category: rule.category,
-    scopes: multiline ? ['never'] : [...rule.scopes],
+    scopes: multiline || kind === 'date' ? ['never'] : [...rule.scopes],
     sensitive: rule.sensitive,
     kind: answerKind,
     unit: rule.category === 'years' && answerKind === 'number' ? 'years' : null,
@@ -465,13 +469,18 @@ function choiceRefusal(value, options, search) {
   return `value must be exactly one of the form's ${options.length} options; ${found}. Find the exact text with question options <jobId> <questionId> --search <words>.`;
 }
 
-export function checkValue(value, kind, options, { search = false } = {}) {
+export function checkValue(value, kind, options, { search = false, placeholder = '', dateHint = '' } = {}) {
   if (kind === 'text') {
     if (typeof value !== 'string') throw new UserError('value must be text for this question.');
     const text = value.replace(/\r\n?/g, '\n').replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/g, ' ').trim();
     if (!text) throw new UserError('value must not be empty.');
     if (text.length > MAX_TEXT_ANSWER) throw new UserError(`value must be at most ${MAX_TEXT_ANSWER} characters.`);
     return text;
+  }
+  if (kind === 'date') {
+    const parsed = parseDateAnswer(value, { placeholder, dateHint });
+    if (parsed === null) throw new UserError('value must be a valid calendar date in YYYY-MM-DD format (for example 2027-01-15).');
+    return parsed;
   }
   if (kind === 'number') {
     const parsed = normalizePlainSalaryDecimal(value);
@@ -592,13 +601,18 @@ function valueFitsNumberInput(value) {
   return typeof value === 'string' && /^\d+(?:\.\d+)?$/.test(value) && salaryValueFitsField(value, { label: '' }, { kind: 'number' });
 }
 
-const INCOMPATIBLE_REFUSALS = new Set(['salary-single-amount-required', 'number-value-required', 'kind-changed']);
+const INCOMPATIBLE_REFUSALS = new Set(['salary-single-amount-required', 'number-value-required', 'date-value-required', 'kind-changed']);
 
 function refusal(answer, { field, classified, jobId, verifiedIds = new Set([jobId]), region, currency }) {
   if (field?.fieldKey === 'linkedin-email' && answer.linkedinEmailChoice !== true) {
     return 'contact-question-conflict';
   }
-  if (classified.kind === 'number') {
+  if (classified.kind === 'date') {
+    if (answer.kind !== 'date' && answer.kind !== 'text') return 'kind-changed';
+    if (parseDateAnswer(answer.value, { placeholder: field.placeholder ?? '', dateHint: field.dateHint ?? '' }) === null) {
+      return 'date-value-required';
+    }
+  } else if (classified.kind === 'number') {
     if (answer.kind !== 'number' && answer.kind !== 'text') return 'kind-changed';
     if (!valueFitsNumberInput(answer.value)) return classified.category === 'salary' ? 'salary-single-amount-required' : 'number-value-required';
   } else if (answer.kind !== classified.kind) {
@@ -883,7 +897,7 @@ function findBankEntryForField(bank, field) {
   return null;
 }
 
-export function resolveField({ bank, field, job, jobs = {}, standard = [], applicant = null, verifiedIds = null }) {
+export function resolveField({ bank, field, job, jobs = {}, standard = [], applicant = null, verifiedIds = null, startDateSetting = null, now = new Date().toISOString(), timeZone = systemTimeZone() }) {
   const ids = verifiedIds ?? new Set(verifiedJobIds(job));
   const classified = classifyField(field);
   const question = {
@@ -896,6 +910,9 @@ export function resolveField({ bank, field, job, jobs = {}, standard = [], appli
     controlKind: field.kind,
     unit: classified.unit,
     multiline: field.multiline === true,
+    ...(typeof field.placeholder === 'string' && field.placeholder ? { placeholder: field.placeholder } : {}),
+    ...(typeof field.dateHint === 'string' && field.dateHint ? { dateHint: field.dateHint } : {}),
+    ...(field.recheck === true ? { recheck: true } : {}),
     options: field.search === true ? [] : field.options,
     optionCount: Array.isArray(field.options) ? field.options.length : 0,
     search: field.search === true,
@@ -909,6 +926,26 @@ export function resolveField({ bank, field, job, jobs = {}, standard = [], appli
   const fallback = (reason) => {
     const matched = matchStandard({ standard, applicant, field, classified, job });
     if (matched) return { ...question, answer: matched };
+    if (classified.kind === 'date' && startDateSetting && isStartOrAvailabilityDateQuestion(field.label)) {
+      const computedDate = computeStartDate(startDateSetting, { now, timeZone });
+      return {
+        ...question,
+        answer: {
+          state: 'saved',
+          value: computedDate,
+          scope: 'global',
+          givenFor: null,
+          source: 'manual',
+          origin: 'start-date-setting',
+          savedAt: startDateSetting.updatedAt,
+          startDate: {
+            daysAfterApplying: startDateSetting.daysAfterApplying,
+            weekendToMonday: startDateSetting.weekendToMonday,
+            computedDate,
+          },
+        },
+      };
+    }
     const nextReason = reason === 'no-answer'
       ? incompatibleStandardNumberReason({ standard, field, classified }) ?? reason
       : reason;
@@ -938,10 +975,13 @@ export function resolveField({ bank, field, job, jobs = {}, standard = [], appli
   if (usable.length === 0) return fallback(reason);
   usable.sort((a, b) => Number(b.jobId === job.id) - Number(a.jobId === job.id) || Number(ids.has(b.jobId)) - Number(ids.has(a.jobId)) || String(b.savedAt).localeCompare(String(a.savedAt)));
   const chosen = usable[0];
-  return { ...question, answer: { state: 'saved', value: chosen.value, scope: chosen.scope, givenFor: chosen.jobId, source: chosen.source ?? 'manual', savedAt: chosen.savedAt } };
+  const resolvedValue = classified.kind === 'date'
+    ? (parseDateAnswer(chosen.value, { placeholder: field.placeholder ?? '', dateHint: field.dateHint ?? '' }) ?? chosen.value)
+    : chosen.value;
+  return { ...question, answer: { state: 'saved', value: resolvedValue, scope: chosen.scope, givenFor: chosen.jobId, source: chosen.source ?? 'manual', savedAt: chosen.savedAt } };
 }
 
-export function resolveForm(home, jobId, { routeId = null, route = null, config = null } = {}) {
+export function resolveForm(home, jobId, { routeId = null, route = null, config = null, now = new Date().toISOString(), timeZone = systemTimeZone() } = {}) {
   const id = requireJobId(jobId);
   const cfg = config ?? readConfigSafe(home);
   const { job, jobs, canonicalId, formId, verifiedIds } = resolveJobAndFormId(home, id, { routeId, route, config: cfg });
@@ -949,9 +989,11 @@ export function resolveForm(home, jobId, { routeId = null, route = null, config 
   const questionsDoc = readDocument(home, 'questions');
   const bank = bankOf(questionsDoc);
   const standard = standardOf(questionsDoc);
-  const applicant = applicantOf(cfg ?? readDocument(home, 'config'));
+  const effectiveCfg = cfg ?? readDocument(home, 'config');
+  const applicant = applicantOf(effectiveCfg);
+  const startDateSetting = startDateSettings(effectiveCfg);
   const jobContext = { ...(job ?? { location: null }), id: canonicalId, descriptionText: job ? readDescriptionText(home, job) : null };
-  const questions = form.fields.map((field) => resolveField({ bank, field, job: jobContext, jobs, standard, applicant, verifiedIds }));
+  const questions = form.fields.map((field) => resolveField({ bank, field, job: jobContext, jobs, standard, applicant, verifiedIds, startDateSetting, now, timeZone }));
   const toAsk = questions.filter((question) => question.answer.state === 'ask');
   const counts = {
     questions: questions.length,
@@ -1015,12 +1057,22 @@ export function answerQuestion(home, input, { now = new Date().toISOString(), ro
   if (source === 'ai-draft' && !classified.draftable) {
     throw new UserError('cv-apply keeps an AI-written answer only for a multi-line free-text question that is not about the applicant\'s eligibility, pay, links, background or demographics; ask the user for this answer in their own words.');
   }
-  const value = checkValue(input.value, classified.kind, field.options, { search: field.search === true });
+  const value = checkValue(input.value, classified.kind, field.options, {
+    search: field.search === true,
+    placeholder: field.placeholder ?? '',
+    dateHint: field.dateHint ?? '',
+  });
   if (classified.kind === 'text' && field.multiline !== true && value.includes('\n')) throw new UserError('value must be one line for this single-line question.');
 
+  const clearRecheck = (f) => {
+    const copy = { ...f };
+    delete copy.recheck;
+    return copy;
+  };
   let invalidateDependent = false;
   if (form.source === 'linkedin') {
     const cfg = readConfigSafe(home);
+    const effectiveCfg = cfg ?? readDocument(home, 'config');
     const prevQuestionsDoc = readDocument(home, 'questions');
     const prevResolved = resolveField({
       bank: bankOf(prevQuestionsDoc),
@@ -1028,8 +1080,10 @@ export function answerQuestion(home, input, { now = new Date().toISOString(), ro
       job: jobContext,
       jobs,
       standard: standardOf(prevQuestionsDoc),
-      applicant: applicantOf(cfg ?? readDocument(home, 'config')),
+      applicant: applicantOf(effectiveCfg),
       verifiedIds,
+      startDateSetting: startDateSettings(effectiveCfg),
+      now,
     });
     if (prevResolved.answer.state === 'saved' && JSON.stringify(prevResolved.answer.value) !== JSON.stringify(value)) {
       invalidateDependent = true;
@@ -1094,11 +1148,35 @@ export function answerQuestion(home, input, { now = new Date().toISOString(), ro
   });
   if (invalidateDependent) {
     const priorProgress = linkedInFormProgress(form);
+    const updatedDoc = readDocument(home, 'questions');
+    const updatedBank = bankOf(updatedDoc);
+    const updatedStandard = standardOf(updatedDoc);
+    const updatedCfg = readConfigSafe(home) ?? readDocument(home, 'config');
+    const updatedApplicant = applicantOf(updatedCfg);
+    const updatedStartDateSetting = startDateSettings(updatedCfg);
+    const timeZone = systemTimeZone();
+    const updatedFields = form.fields.map((item, idx) => {
+      if (idx <= fieldIndex) return idx === fieldIndex ? clearRecheck(item) : item;
+      if (item.required !== true) return item;
+      const resolved = resolveField({
+        bank: updatedBank,
+        field: item,
+        job: jobContext,
+        jobs,
+        standard: updatedStandard,
+        applicant: updatedApplicant,
+        verifiedIds,
+        startDateSetting: updatedStartDateSetting,
+        now,
+        timeZone,
+      });
+      return resolved.answer.state === 'saved' ? clearRecheck(item) : { ...item, recheck: true };
+    });
     saveForm(home, formId, {
       ...form,
       jobId: canonicalId,
       ...(formId !== canonicalId ? { routeJobId: formId } : {}),
-      fields: form.fields.slice(0, fieldIndex + 1),
+      fields: updatedFields,
       progress: {
         state: 'partial',
         complete: false,
@@ -1108,6 +1186,13 @@ export function answerQuestion(home, input, { now = new Date().toISOString(), ro
         updatedAt: now,
         completedAt: null,
       },
+    });
+  } else if (form.source === 'linkedin' && field.recheck === true) {
+    saveForm(home, formId, {
+      ...form,
+      jobId: canonicalId,
+      ...(formId !== canonicalId ? { routeJobId: formId } : {}),
+      fields: form.fields.map((item, idx) => (idx === fieldIndex ? clearRecheck(item) : item)),
     });
   }
   return savedResult;

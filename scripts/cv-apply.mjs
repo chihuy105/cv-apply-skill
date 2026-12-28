@@ -39,12 +39,15 @@ import {
   removeFromBlocklist,
   removeBoard,
   capStatus,
+  clearStartDateSetting,
   removeBoardPreset,
   removeProfile,
   setApplicant,
   setDailyCap,
   setInboxUploadConsent,
   setLinkedinDetail,
+  setStartDateSetting,
+  startDateSettings,
   upsertProfile,
   useAutoPdf,
   useOwnPdf,
@@ -218,6 +221,7 @@ const USAGE = `Usage: cv-apply <command>
   apply unattended ai-answers off
   apply linkedin-own-email on --accept-risk  (keeps LinkedIn's already-selected email when your confirmed email is not in LinkedIn's Easy Apply list)
   apply linkedin-own-email off
+  apply start-date [set [<days>] | off]  (off by default; fills calendar start/availability date questions with N days after applying, moving weekends to Monday; set also accepts JSON on stdin with daysAfterApplying and optional weekendToMonday)
   autopilot preflight [--browser chrome|agent-browser] [--network] [--before-consent] [--site <greenhouse|lever|linkedin>]...  (read-only: what stops hands-off applying; prints ready, blockers, warnings and info)
   autopilot on --accept-risk  (runs the preflight, then turns on autopilot and unattended sending; only after the user read the notice and said yes)
   autopilot off               (turns off autopilot and unattended sending)
@@ -1255,6 +1259,42 @@ async function run(argv) {
         if (rest.length === 1 && rest[0] === 'off') {
           print(updateDocument(home, 'config', (config) => disableLinkedinOwnEmail(config)));
           return 0;
+        }
+      }
+      if (sub === 'start-date') {
+        if (rest.length === 0) {
+          const setting = startDateSettings(readDocument(home, 'config'));
+          print({
+            startDate: setting
+              ? { on: true, ...setting }
+              : { on: false, daysAfterApplying: null, weekendToMonday: false, updatedAt: null },
+          });
+          return 0;
+        }
+        if (rest.length === 1 && rest[0] === 'off') {
+          print(updateDocument(home, 'config', (config) => clearStartDateSetting(config)));
+          return 0;
+        }
+        if (rest[0] === 'set') {
+          if (rest.length === 2) {
+            if (!/^\d+$/.test(rest[1])) {
+              throw new UserError('apply start-date set <days> requires a non-negative integer number of days.');
+            }
+            const daysAfterApplying = Number(rest[1]);
+            print(updateDocument(home, 'config', (config) => setStartDateSetting(config, { daysAfterApplying, weekendToMonday: true })));
+            return 0;
+          }
+          if (rest.length === 1) {
+            const parsed = parseJson(readStdin(), 'The start-date input');
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+              throw new UserError('The start-date input must be a JSON object with daysAfterApplying.');
+            }
+            print(updateDocument(home, 'config', (config) => setStartDateSetting(config, {
+              daysAfterApplying: parsed.daysAfterApplying,
+              ...(parsed.weekendToMonday !== undefined ? { weekendToMonday: parsed.weekendToMonday } : {}),
+            })));
+            return 0;
+          }
         }
       }
       if (sub === 'on' && rest.length === 1) {

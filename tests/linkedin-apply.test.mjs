@@ -3476,3 +3476,167 @@ test('parseEasyApplyDialog detects suggestionList, parses safe suggestion listbo
     assert.ok(dialog.unknownControls.includes('role:listbox'));
   }
 });
+
+test('parseEasyApplyDialog recognises date fields strictly from DOM signals, detects inline & portal calendars, guards blur/toggle, and reports outline booleans without PII', () => {
+  const buildQuestionsHtml = (bodyHtml) => `
+    <dialog open>
+      <div data-sdui-screen="easyapply-questions">
+        <header><h2>Apply to Example Labs</h2><button type="button" data-dialog-dismiss aria-label="Dismiss"></button></header>
+        <div data-testid="lazy-column">
+          <h3>Additional Questions</h3>
+          ${bodyHtml}
+        </div>
+        <footer><button type="button">Next</button></footer>
+      </div>
+    </dialog>
+  `;
+
+  // 1. Positive DOM signals for date fields: native type="date", labeled calendar button, unlabeled icon button, placeholder, aria-describedby note
+  {
+    const raw = buildQuestionsHtml(`
+      <div componentkey="easyApplyFieldFocus_100001">
+        <p>Native date</p>
+        <input id="f1" type="date" aria-label="Native date" value="2027-01-15">
+      </div>
+      <div componentkey="easyApplyFieldFocus_100002">
+        <p>Labeled calendar button</p>
+        <input id="f2" type="text" aria-label="Labeled calendar button" value="01/15/2027">
+        <button type="button" aria-label="Open calendar"></button>
+      </div>
+      <div componentkey="easyApplyFieldFocus_100003">
+        <p>Icon-only calendar button</p>
+        <input id="f3" type="text" aria-label="Icon-only calendar button">
+        <button type="button"></button>
+      </div>
+      <div componentkey="easyApplyFieldFocus_100004">
+        <p>Placeholder date</p>
+        <input id="f4" type="text" aria-label="Placeholder date" placeholder="mm/dd/yyyy">
+      </div>
+      <div componentkey="easyApplyFieldFocus_100005">
+        <p>Hint note date</p>
+        <input id="f5" type="text" aria-label="Hint note date" aria-describedby="hint-f5">
+        <p id="hint-f5">Enter a date in dd/mm/yyyy format</p>
+      </div>
+      <div componentkey="easyApplyFieldFocus_100006">
+        <p>Date Available</p>
+        <input id="f6" type="text" aria-label="Date Available">
+      </div>
+      <div componentkey="easyApplyFieldFocus_100007">
+        <p>Clearable text</p>
+        <input id="f7" type="text" aria-label="Clearable text">
+        <button type="button" aria-label="Clear"></button>
+      </div>
+      <div componentkey="easyApplyFieldFocus_100008">
+        <p>Info text</p>
+        <input id="f8" type="text" aria-label="Info text">
+        <button type="button" aria-label="More info"></button>
+      </div>
+    `);
+    const { html, refs } = withRefs(raw);
+    const dialog = parseEasyApplyDialog(html, stateFor(refs));
+    const byLabel = new Map(dialog.questions.map((q) => [q.label, q]));
+    assert.equal(byLabel.get('Native date')?.kind, 'date');
+    assert.equal(byLabel.get('Native date')?.dateInputType, 'date');
+    assert.equal(byLabel.get('Labeled calendar button')?.kind, 'date');
+    assert.equal(byLabel.get('Labeled calendar button')?.dateInputType, 'text');
+    assert.ok(byLabel.get('Labeled calendar button')?.calendarButtonRef);
+    assert.equal(byLabel.get('Icon-only calendar button')?.kind, 'date');
+    assert.ok(byLabel.get('Icon-only calendar button')?.calendarButtonRef);
+    assert.equal(byLabel.get('Placeholder date')?.kind, 'date');
+    assert.equal(byLabel.get('Placeholder date')?.placeholder, 'mm/dd/yyyy');
+    assert.equal(byLabel.get('Hint note date')?.kind, 'date');
+    assert.equal(byLabel.get('Hint note date')?.dateHint, 'Enter a date in dd/mm/yyyy format');
+
+    // Negative: human label alone or Clear/Info button stays 'text'
+    assert.equal(byLabel.get('Date Available')?.kind, 'text');
+    assert.equal(byLabel.get('Clearable text')?.kind, 'text');
+    assert.equal(byLabel.get('Info text')?.kind, 'text');
+
+    // Outline summary booleans and zero PII/typed values
+    assert.equal(dialog.calendarOpen, false);
+    assert.equal(dialog.suggestionListOpen, false);
+    assert.equal(dialog.outline.summary.calendarOpen, false);
+    assert.equal(dialog.outline.summary.suggestionListOpen, false);
+    const outlineJson = JSON.stringify(dialog.outline);
+    assert.equal(outlineJson.includes('2027-01-15'), false);
+    assert.equal(outlineJson.includes('01/15/2027'), false);
+  }
+
+  // 2. Inline [role="grid"] calendar popup inside Easy Apply dialog
+  {
+    const dayCells = Array.from({ length: 14 }, (_, idx) => `<button type="button" role="gridcell">${idx + 1}</button>`).join('');
+    const raw = buildQuestionsHtml(`
+      <div componentkey="easyApplyFieldFocus_100010">
+        <p>Date Available</p>
+        <input id="fd" type="text" aria-label="Date Available" placeholder="mm/dd/yyyy">
+        <div role="grid" aria-label="Choose a date">${dayCells}<input type="text" value="ignored"></div>
+      </div>
+    `);
+    const { html, refs } = withRefs(raw);
+    const dialog = parseEasyApplyDialog(html, stateFor(refs));
+    assert.equal(dialog.calendarOpen, true);
+    assert.equal(dialog.outline.summary.calendarOpen, true);
+    assert.equal(dialog.questions.length, 1);
+    assert.equal(dialog.questions[0].label, 'Date Available');
+  }
+
+  // 3. Portal calendar dialog in otherDialogs sets dialog.calendarOpen and does NOT trigger unusual-activity
+  {
+    const easyRaw = buildQuestionsHtml(`
+      <div componentkey="easyApplyFieldFocus_100011">
+        <p>Date Available</p>
+        <input id="fp" type="text" aria-label="Date Available" placeholder="mm/dd/yyyy">
+      </div>
+    `);
+    const dayBtns = Array.from({ length: 10 }, (_, idx) => `<button type="button">${idx + 1}</button>`).join('');
+    const portalRaw = `<div role="dialog" class="artdeco-datepicker"><div role="grid">${dayBtns}</div></div>`;
+    const unexpectedRaw = `<div role="dialog"><h2>Unexpected Security Notice</h2><p>Something happened</p></div>`;
+
+    const modelPortal = parseLinkedInRead({
+      url: 'https://www.linkedin.com/jobs/view/1234567/',
+      title: 'Job',
+      easyApply: easyRaw,
+      otherDialogs: [portalRaw],
+      state: [],
+      applyButton: { count: 0, ref: '' },
+      topText: '',
+      alerts: [],
+      toasts: [],
+      iframes: [],
+      sensitiveInputs: 0,
+      calendarOpen: false,
+    });
+    assert.equal(modelPortal.dialog.calendarOpen, true);
+    assert.equal(modelPortal.dialog.outline.summary.calendarOpen, true);
+    assert.equal(pageNotice(modelPortal), null);
+
+    const modelUnexpected = parseLinkedInRead({
+      url: 'https://www.linkedin.com/jobs/view/1234567/',
+      title: 'Job',
+      easyApply: easyRaw,
+      otherDialogs: [unexpectedRaw],
+      state: [],
+      applyButton: { count: 0, ref: '' },
+      topText: '',
+      alerts: [],
+      toasts: [],
+      iframes: [],
+      sensitiveInputs: 0,
+      calendarOpen: false,
+    });
+    assert.equal(pageNotice(modelUnexpected)?.record, 'unusual-activity');
+  }
+
+  // 4. Guard verdicts for blur, calendar-toggle, and type="date" fill
+  {
+    const baseInfo = { count: 1, visible: true, disabled: false, inEasyApply: true, inFooter: false, dismiss: false, inLink: false, hasUnsafeChild: false, inCalendarPopup: false };
+    assert.equal(linkedinGuardVerdict({ ...baseInfo, tag: 'input', type: 'date' }, 'fill', '2027-01-15'), null);
+    assert.equal(linkedinGuardVerdict({ ...baseInfo, tag: 'input', type: 'text' }, 'blur'), null);
+    assert.ok(linkedinGuardVerdict({ ...baseInfo, tag: 'button', type: 'button' }, 'blur'));
+    assert.equal(linkedinGuardVerdict({ ...baseInfo, tag: 'button', type: 'button', text: '', ariaLabel: 'Open calendar' }, 'calendar-toggle'), null);
+    assert.ok(linkedinGuardVerdict({ ...baseInfo, tag: 'button', type: 'button', inFooter: true, text: 'Next' }, 'calendar-toggle'));
+    assert.ok(linkedinGuardVerdict({ ...baseInfo, tag: 'button', type: 'button', inCalendarPopup: true, text: '15' }, 'calendar-toggle'));
+    assert.ok(linkedinGuardVerdict({ ...baseInfo, tag: 'button', type: 'button', text: 'Submit application' }, 'calendar-toggle'));
+    assert.ok(linkedinGuardVerdict({ ...baseInfo, tag: 'a', role: 'button', inLink: true, text: 'Calendar' }, 'calendar-toggle'));
+  }
+});

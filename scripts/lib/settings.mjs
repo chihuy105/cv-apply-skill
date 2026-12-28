@@ -770,6 +770,19 @@ export function applySettings(config) {
       riskAcceptedAt: typeof itviecUnattendedRaw.riskAcceptedAt === 'string' ? itviecUnattendedRaw.riskAcceptedAt : itviecUnattendedRaw.enabledAt,
     }
     : null;
+  const startDateRaw = raw.startDate && typeof raw.startDate === 'object' && !Array.isArray(raw.startDate) ? raw.startDate : null;
+  const startDate = startDateRaw
+    && Number.isInteger(startDateRaw.daysAfterApplying)
+    && startDateRaw.daysAfterApplying >= 0
+    && startDateRaw.daysAfterApplying <= 365
+    && typeof startDateRaw.updatedAt === 'string'
+    && !Number.isNaN(Date.parse(startDateRaw.updatedAt))
+    ? {
+      daysAfterApplying: startDateRaw.daysAfterApplying,
+      weekendToMonday: startDateRaw.weekendToMonday !== false,
+      updatedAt: startDateRaw.updatedAt,
+    }
+    : null;
   config.apply = {
     sources,
     linkedinApplyRiskAcceptedAt: typeof raw.linkedinApplyRiskAcceptedAt === 'string' ? raw.linkedinApplyRiskAcceptedAt : null,
@@ -778,6 +791,7 @@ export function applySettings(config) {
     autopilot,
     linkedinOwnEmail,
     itviecUnattended,
+    startDate,
   };
   return config.apply;
 }
@@ -912,6 +926,32 @@ export function disableItviecUnattended(config) {
   const wasOn = apply.itviecUnattended !== null;
   apply.itviecUnattended = null;
   return { itviecUnattended: false, wasOn };
+}
+
+export function startDateSettings(config) {
+  return applySettings(config).startDate;
+}
+
+export function setStartDateSetting(config, { daysAfterApplying, weekendToMonday = true }, now = new Date().toISOString()) {
+  if (!Number.isInteger(daysAfterApplying) || daysAfterApplying < 0 || daysAfterApplying > 365) {
+    throw new UserError('daysAfterApplying must be an integer between 0 and 365.');
+  }
+  if (typeof weekendToMonday !== 'boolean') {
+    throw new UserError('weekendToMonday must be a boolean.');
+  }
+  if (typeof now !== 'string' || Number.isNaN(Date.parse(now))) {
+    throw new UserError('now must be a valid ISO timestamp.');
+  }
+  const apply = applySettings(config);
+  apply.startDate = { daysAfterApplying, weekendToMonday, updatedAt: now };
+  return { startDate: { on: true, daysAfterApplying, weekendToMonday, updatedAt: now } };
+}
+
+export function clearStartDateSetting(config) {
+  const apply = applySettings(config);
+  const wasOn = apply.startDate !== null;
+  apply.startDate = null;
+  return { startDate: { on: false, daysAfterApplying: null, weekendToMonday: false, updatedAt: null }, wasOn };
 }
 
 export const INBOX_UPLOAD_NOTICE = 'Do you want me to save the jobs I find to the job inbox in your CVBuilderKit account, the one you confirmed, so you can review them and approve or reject them from your phone or computer? For each job I save its details, the job description, a short summary of how well you fit, the CV chosen for it, and your synced application answers (work permission, pay expectations, notice period, years of experience, profile links, relocation, past-employer and other job answers, including one-job answers). These never leave this computer: your answers about diversity (such as gender, ethnicity, disability or veteran status), background checks and legal consent, and any CV PDF kept only on this computer. You can change your mind at any time: just ask me to turn it off.';
@@ -1386,6 +1426,9 @@ export function applyStatus({ config, pending, applications, applyLock, now, tim
     itviecUnattended: apply.itviecUnattended
       ? { on: true, enabledAt: apply.itviecUnattended.enabledAt, riskAcceptedAt: apply.itviecUnattended.riskAcceptedAt }
       : { on: false, enabledAt: null, riskAcceptedAt: null },
+    startDate: apply.startDate
+      ? { on: true, daysAfterApplying: apply.startDate.daysAfterApplying, weekendToMonday: apply.startDate.weekendToMonday, updatedAt: apply.startDate.updatedAt }
+      : { on: false, daysAfterApplying: null, weekendToMonday: false, updatedAt: null },
     lock: applyLock,
     applicant: applicant ? { confirmedAt: applicant.confirmedAt, cvId: applicant.cvId } : null,
     generatedPdfs: true,

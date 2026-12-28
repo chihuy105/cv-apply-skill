@@ -533,6 +533,8 @@ function questionFields(resolved, applicant, { allowAiDraft = true, allowDecline
     const constraintMeta = {
       ...(Number.isInteger(question.maxLength) && question.maxLength > 0 ? { maxLength: question.maxLength } : {}),
       ...(Number.isInteger(question.maxItems) && question.maxItems > 0 ? { maxItems: question.maxItems } : {}),
+      ...(typeof question.placeholder === 'string' && question.placeholder ? { placeholder: question.placeholder } : {}),
+      ...(typeof question.dateHint === 'string' && question.dateHint ? { dateHint: question.dateHint } : {}),
     };
     if (question.answer.state === 'saved') {
       const aiDraft = question.answer.source === 'ai-draft';
@@ -573,6 +575,7 @@ function questionFields(resolved, applicant, { allowAiDraft = true, allowDecline
         scope: question.answer.scope,
         givenFor: question.answer.givenFor,
         ...(question.answer.standard ? { standard: question.answer.standard } : {}),
+        ...(question.answer.startDate ? { startDate: question.answer.startDate } : {}),
         ...(aiDraft ? { draftable: question.draftable === true, description: typeof question.description === 'string' ? question.description : '' } : {}),
         ...constraintMeta,
       });
@@ -585,6 +588,9 @@ function questionFields(resolved, applicant, { allowAiDraft = true, allowDecline
           reason: 'The form accepts this box only ticked, and the saved answer is no; cv-apply can apply only after the user answers yes.',
         });
       }
+      continue;
+    }
+    if (question.recheck === true && question.required === true) {
       continue;
     }
     if (question.category === 'link') {
@@ -638,7 +644,10 @@ function questionFields(resolved, applicant, { allowAiDraft = true, allowDecline
         required: true,
         reason: question.answer.reason,
       });
-    } else if (question.kind === 'number' && (question.answer.reason === 'salary-single-amount-required' || question.answer.reason === 'number-value-required')) {
+    } else if (
+      (question.kind === 'number' && (question.answer.reason === 'salary-single-amount-required' || question.answer.reason === 'number-value-required'))
+      || (question.kind === 'date' && question.answer.reason === 'date-value-required')
+    ) {
       missing.push({
         fieldKey: question.fieldKey,
         questionId: question.questionId,
@@ -672,9 +681,9 @@ function greenhousePageReason(job, route, page) {
   return null;
 }
 
-function resolveLinkedInFormOrNull(home, jobId, routeId) {
+function resolveLinkedInFormOrNull(home, jobId, routeId, { now, timeZone } = {}) {
   try {
-    return resolveForm(home, jobId, { routeId }) ?? null;
+    return resolveForm(home, jobId, { routeId, now, timeZone }) ?? null;
   } catch (err) {
     if (err instanceof UserError) return null;
     throw err;
@@ -683,7 +692,7 @@ function resolveLinkedInFormOrNull(home, jobId, routeId) {
 
 const ITVIEC_SENSITIVE_CATEGORIES = new Set(['eeo', 'background', 'legal']);
 
-function buildFields({ home, job, route, applicant, pdf, itviecContext = null, allowLinkedinOwnEmail = false }) {
+function buildFields({ home, job, route, applicant, pdf, itviecContext = null, allowLinkedinOwnEmail = false, now, timeZone }) {
   if (route.source === 'itviec' && isItviecAttendedContext(itviecContext)) {
     let resolved;
     try {
@@ -779,7 +788,7 @@ function buildFields({ home, job, route, applicant, pdf, itviecContext = null, a
     };
   }
   if (route.source === 'linkedin') {
-    const resolved = resolveLinkedInFormOrNull(home, job.id, route.id);
+    const resolved = resolveLinkedInFormOrNull(home, job.id, route.id, { now, timeZone });
     const emailLabel = linkedInContactLabel({ label: resolved?.contactLabels?.email }, LINKEDIN_CONTACT_LABELS.email[0]);
     const phoneLabel = linkedInContactLabel({ label: resolved?.contactLabels?.phone }, LINKEDIN_CONTACT_LABELS.phone[0]);
     const rawOwnEmail = typeof resolved?.linkedinOwnEmail === 'string' ? resolved.linkedinOwnEmail.trim() : '';
@@ -1668,6 +1677,9 @@ export function evaluateUnattendedGates({
   const incompatibleNumber = formBundle
     ? (Array.isArray(formBundle.missing) ? formBundle.missing : []).filter((item) => !item.required && (item.reason === 'salary-single-amount-required' || item.reason === 'number-value-required'))
     : [];
+  const incompatibleDate = formBundle
+    ? (Array.isArray(formBundle.missing) ? formBundle.missing : []).filter((item) => !item.required && item.reason === 'date-value-required')
+    : [];
   const remoteSend = isInboxRemote ? inboxSettings(config).remoteSend : null;
   const itviecEntry = config?.sources?.itviec;
   const itviecSourceOn = Boolean(itviecEntry && typeof itviecEntry === 'object' && typeof itviecEntry.enabledAt === 'string' && !Number.isNaN(Date.parse(itviecEntry.enabledAt)));
@@ -1717,6 +1729,8 @@ export function evaluateUnattendedGates({
     unattendedReason = `${declined.length === 1 ? 'A required diversity (EEO) question on this form has' : `${declined.length} required diversity (EEO) questions on this form have`} no saved answer (${draftLabels(declined)}); cv-apply picks the form's decline option only when the user sends, so save the user's own answers, such as "I don't wish to answer" for every job, or apply to this job with the user.`;
   } else if (formBundle && incompatibleNumber.length > 0) {
     unattendedReason = `${incompatibleNumber.length === 1 ? 'An optional number-only question on this form has' : `${incompatibleNumber.length} optional number-only questions on this form have`} a saved answer that does not fit one number (${incompatibleNumber.map((item) => item.label).join(', ').slice(0, 300)}); ask the user for one number or apply to this job with the user.`;
+  } else if (formBundle && incompatibleDate.length > 0) {
+    unattendedReason = `${incompatibleDate.length === 1 ? 'An optional date question on this form has' : `${incompatibleDate.length} optional date questions on this form have`} a saved answer that is not a calendar date (${incompatibleDate.map((item) => item.label).join(', ').slice(0, 300)}); ask the user for a date or apply to this job with the user.`;
   } else if (allowSameCompany) {
     unattendedReason = 'Applying to the same company again within 30 days needs the user\'s send; prepare it without --unattended.';
   } else if (cvAndRules.cvAutoIssue) {
@@ -1824,7 +1838,7 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
       isRouteRejected: isGreenhouseFormUnsupported(home),
     });
   }
-  const resolvedLinkedIn = activeRoute.source === 'linkedin' ? resolveLinkedInFormOrNull(home, job.id, activeRoute.id) : null;
+  const resolvedLinkedIn = activeRoute.source === 'linkedin' ? resolveLinkedInFormOrNull(home, job.id, activeRoute.id, { now, timeZone }) : null;
   const needsJobCopy = !(jobCopySettings(config).enabledAt !== null && activeRoute.source === 'linkedin' && (resolvedLinkedIn === null || resolvedLinkedIn.shape === LINKEDIN_ONE_PAGE_SHAPE));
   const shared = evaluateSharedGates({
     home,
@@ -1859,7 +1873,7 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
   const apply = applySettings(config);
   const sourceReason = evaluateSourceReason({ config, route: activeRoute, mode, itviecContext });
 
-  const formBundle = buildFields({ home, job, route: activeRoute, applicant, pdf, itviecContext, allowLinkedinOwnEmail: Boolean(apply.linkedinOwnEmail) });
+  const formBundle = buildFields({ home, job, route: activeRoute, applicant, pdf, itviecContext, allowLinkedinOwnEmail: Boolean(apply.linkedinOwnEmail), now, timeZone });
   const requiredMissing = formBundle.missing.filter((item) => item.required);
   const questionsReason = requiredMissing.length === 0
     ? null

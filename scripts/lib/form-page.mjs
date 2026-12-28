@@ -1197,7 +1197,7 @@ export function unplannedAshbyEntries(snapshot, knownKeys) {
   return results;
 }
 
-const REVEALED_KINDS = new Set(['text', 'number', 'single-choice', 'multi-choice', 'yes-no', 'checkbox']);
+const REVEALED_KINDS = new Set(['text', 'number', 'date', 'single-choice', 'multi-choice', 'yes-no', 'checkbox']);
 
 export function revealedField(entry, menuOptions = []) {
   if (!entry || typeof entry !== 'object') return null;
@@ -1229,6 +1229,9 @@ export function revealedField(entry, menuOptions = []) {
     if (new Set(options).size !== options.length) return null;
   }
 
+  const placeholder = typeof entry.placeholder === 'string' ? cleanText(entry.placeholder).slice(0, 80) : '';
+  const dateHint = typeof entry.dateHint === 'string' ? cleanText(entry.dateHint).slice(0, 80) : '';
+
   return {
     fieldKey: entry.key,
     label,
@@ -1236,6 +1239,8 @@ export function revealedField(entry, menuOptions = []) {
     required: entry.required === true,
     kind,
     multiline: kind === 'text' && entry.multiline === true,
+    ...(placeholder ? { placeholder } : {}),
+    ...(dateHint ? { dateHint } : {}),
     options,
     block: null,
     questionId: questionIdFor(label),
