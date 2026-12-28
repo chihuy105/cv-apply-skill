@@ -53,6 +53,8 @@ const SUBMIT_PATH = `/job/${SLUG}/job_applications`;
 const SUCCESS_PATH = `/job/${SLUG}/job_applications/success`;
 const UNCLEAR_PATH = `/job/${SLUG}/job_applications/confirmation`;
 const UNKNOWN_AFTER_SUBMIT_PATH = '/job-apply/thanks/987654?token=secret';
+const THANKYOU_SAME_JOB_PATH = `/thankyou/${SLUG}`;
+const THANKYOU_OTHER_JOB_PATH = '/thankyou/other-role-9999';
 
 const LONG_EMPLOYER_QUESTION =
   'Please describe your hands-on experience designing distributed microservices, PostgreSQL performance tuning, event-driven message brokers, automated regression testing, CI/CD release pipelines, and production observability dashboards across high-throughput backend systems in enterprise environments.';
@@ -172,12 +174,15 @@ function buildJobPageHtml(jobPageState = 'default') {
 </body>
 </html>`;
   }
-  const headerBadge = jobPageState === 'confirmed-today'
-    ? '<div class="applied-status">Applied 27/12/2026</div>'
+  const badgeDate = jobPageState === 'confirmed-today' || jobPageState === 'confirmed-today-with-apply'
+    ? '27/12/2026'
     : jobPageState === 'old-date'
-      ? '<div class="applied-status">Applied 26/12/2026</div>'
-      : '';
-  const applyLink = jobPageState === 'default'
+      ? '26/12/2026'
+      : null;
+  const headerBadge = badgeDate
+    ? `<div class="bg-light-success-color ip-2 d-flex align-items-center border-radius-normal"><div class="text-it-black">\n<span>Applied</span>\n<span>${badgeDate}</span>\n</div></div>`
+    : '';
+  const applyLink = jobPageState === 'default' || jobPageState === 'confirmed-today-with-apply'
     ? `<a id="apply-now-link" href="${APPLY_PATH}">Apply Now</a>`
     : '';
   const similarJobs = jobPageState === 'similar-job-mark'
@@ -193,11 +198,15 @@ function buildJobPageHtml(jobPageState = 'default') {
   <header><nav><a href="/">ITviec</a></nav></header>
   <main>
     <section>
-      <div class="job-header-info">
-        <h1>Backend Developer (NodeJS, PostgreSQL)</h1>
-        <p>GeoIntegrate · Ho Chi Minh</p>
-        ${headerBadge}
-        ${applyLink}
+      <div class="imt-8 ipb-3 ipx-5 bg-it-white text-rich-grey w-100 position-sticky job-show-header">
+        <div class="job-header-info">
+          <h1 class="ipt-xl-6 text-it-black">Backend Developer (NodeJS, PostgreSQL)</h1>
+          <p>GeoIntegrate · Ho Chi Minh</p>
+        </div>
+        <div class="job-actions">
+          ${headerBadge}
+          ${applyLink}
+        </div>
       </div>
       <div class="job-description">
         <h2>Job Description</h2>
@@ -548,6 +557,21 @@ function buildUnclearHtml() {
 </html>`;
 }
 
+function buildThankYouNoConfirmTextHtml() {
+  return `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Application status | ITviec</title></head>
+<body>
+  <main>
+    <section>
+      <h1>Application status</h1>
+      <p>Please check your dashboard for updates.</p>
+    </section>
+  </main>
+</body>
+</html>`;
+}
+
 if (!isMainThread) {
   let latestSubmission = null;
   let postCount = 0;
@@ -594,7 +618,11 @@ if (!isMainThread) {
           ? UNCLEAR_PATH
           : currentScenario === 'unknown-after-submit'
             ? UNKNOWN_AFTER_SUBMIT_PATH
-            : SUCCESS_PATH;
+            : currentScenario === 'thankyou-same-job-confirmed' || currentScenario === 'thankyou-same-job-no-text'
+              ? THANKYOU_SAME_JOB_PATH
+              : currentScenario === 'thankyou-other-job'
+                ? THANKYOU_OTHER_JOB_PATH
+                : SUCCESS_PATH;
         setTimeout(() => {
           res.writeHead(303, { location: redirectTarget });
           res.end();
@@ -604,6 +632,18 @@ if (!isMainThread) {
     }
 
     if (req.method === 'GET' && reqUrl.pathname === SUCCESS_PATH) {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(buildSuccessHtml());
+      return;
+    }
+
+    if (req.method === 'GET' && reqUrl.pathname === THANKYOU_SAME_JOB_PATH) {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(currentScenario === 'thankyou-same-job-no-text' ? buildThankYouNoConfirmTextHtml() : buildSuccessHtml());
+      return;
+    }
+
+    if (req.method === 'GET' && reqUrl.pathname === THANKYOU_OTHER_JOB_PATH) {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
       res.end(buildSuccessHtml());
       return;
@@ -1342,11 +1382,22 @@ if (isMainThread) {
       assert.equal(lstatSync(outlinePath).mode & 0o777, 0o600);
     });
 
-    async function runUnknownAfterSubmitScenario({ name, postJobPageState, expectOutcome, expectCheck = null }) {
-      await t.test(`unknown after-submit (${name}): real Chromium job-page fallback`, async () => {
+    async function runUnknownAfterSubmitScenario({
+      name,
+      scenario = 'unknown-after-submit',
+      postJobPageState = 'default',
+      afterSubmitWaitPath = '/job-apply/thanks/987654',
+      confirmReads = 1,
+      expectFallback = true,
+      expectOutcome,
+      expectConfirmationSource = 'job-page',
+      expectAfterSubmitAddress = 'https://itviec.com/job-apply/thanks/<id>',
+      expectCheck = null,
+    }) {
+      await t.test(`after-submit confirmation (${name}): real Chromium rehearsal`, async () => {
         await resetServerSubmission(localOrigin, {
           postDelayMs: 120,
-          scenario: 'unknown-after-submit',
+          scenario,
           postJobPageState,
         });
         const caseRoot = join(workspace, name);
@@ -1419,22 +1470,26 @@ if (isMainThread) {
                   const smEnv = evalHookScript(session, profileDir, localOrigin, smPre, 'SUBMIT_FORM');
                   rh('post', { session_id: `s-${name}`, tool_use_id: '12', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: smPre.hookSpecificOutput.updatedInput, tool_response: chromeResponse(smEnv, 401) });
 
-                  await waitForUrlMatch(session, profileDir, '/job-apply/thanks/987654');
+                  await waitForUrlMatch(session, profileDir, afterSubmitWaitPath);
 
-                  const cPre = rh('pre', { session_id: `s-${name}`, tool_use_id: '13', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 401, text: ITVIEC_APPLY_MARKERS.READ_CONFIRMATION } });
-                  const cEnv = evalHookScript(session, profileDir, localOrigin, cPre, 'READ_CONFIRMATION');
-                  rh('post', { session_id: `s-${name}`, tool_use_id: '13', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: cPre.hookSpecificOutput.updatedInput, tool_response: chromeResponse(cEnv, 401) });
+                  for (let n = 1; n <= confirmReads; n += 1) {
+                    const cPre = rh('pre', { session_id: `s-${name}`, tool_use_id: `13-${n}`, tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 401, text: ITVIEC_APPLY_MARKERS.READ_CONFIRMATION } });
+                    const cEnv = evalHookScript(session, profileDir, localOrigin, cPre, `READ_CONFIRMATION_${n}`);
+                    rh('post', { session_id: `s-${name}`, tool_use_id: `13-${n}`, tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: cPre.hookSpecificOutput.updatedInput, tool_response: chromeResponse(cEnv, 401) });
+                  }
 
-                  const navFbPre = rh('pre', { session_id: `s-${name}`, tool_use_id: '14', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 401, url: `https://itviec.com${JOB_PATH}` } });
-                  assert.equal(navFbPre.hookSpecificOutput.permissionDecision, 'allow');
-                  runAb(session, profileDir, ['open', `${localOrigin}${JOB_PATH}`]);
-                  rh('post', { session_id: `s-${name}`, tool_use_id: '14', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 401, url: `https://itviec.com${JOB_PATH}` }, tool_response: {} });
+                  if (expectFallback) {
+                    const navFbPre = rh('pre', { session_id: `s-${name}`, tool_use_id: '14', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 401, url: `https://itviec.com${JOB_PATH}` } });
+                    assert.equal(navFbPre.hookSpecificOutput.permissionDecision, 'allow');
+                    runAb(session, profileDir, ['open', `${localOrigin}${JOB_PATH}`]);
+                    rh('post', { session_id: `s-${name}`, tool_use_id: '14', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 401, url: `https://itviec.com${JOB_PATH}` }, tool_response: {} });
 
-                  const reads = ['similar-job-mark', 'no-mark'].includes(postJobPageState) ? 4 : 1;
-                  for (let r = 1; r <= reads; r += 1) {
-                    const jpPre = rh('pre', { session_id: `s-${name}`, tool_use_id: `jp-${r}`, tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 401, text: ITVIEC_APPLY_MARKERS.READ_JOB_PAGE_CONFIRMATION } });
-                    const jpEnv = evalHookScript(session, profileDir, localOrigin, jpPre, `READ_JOB_PAGE_${r}`);
-                    rh('post', { session_id: `s-${name}`, tool_use_id: `jp-${r}`, tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: jpPre.hookSpecificOutput.updatedInput, tool_response: chromeResponse(jpEnv, 401) });
+                    const reads = ['similar-job-mark', 'no-mark', 'confirmed-today-with-apply'].includes(postJobPageState) ? 4 : 1;
+                    for (let r = 1; r <= reads; r += 1) {
+                      const jpPre = rh('pre', { session_id: `s-${name}`, tool_use_id: `jp-${r}`, tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 401, text: ITVIEC_APPLY_MARKERS.READ_JOB_PAGE_CONFIRMATION } });
+                      const jpEnv = evalHookScript(session, profileDir, localOrigin, jpPre, `READ_JOB_PAGE_${r}`);
+                      rh('post', { session_id: `s-${name}`, tool_use_id: `jp-${r}`, tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: jpPre.hookSpecificOutput.updatedInput, tool_response: chromeResponse(jpEnv, 401) });
+                    }
                   }
 
                   rh('pre', { session_id: `s-${name}`, tool_use_id: 'close', tool_name: 'mcp__claude-in-chrome__tabs_close_mcp', tool_input: { tabId: 401 } });
@@ -1449,22 +1504,33 @@ if (isMainThread) {
 
         const stats = await fetchServerStats(localOrigin);
         assert.equal(stats.postCount, 1);
-        assert.equal(outcome.result.afterSubmitAddress, 'https://itviec.com/job-apply/thanks/<id>');
+        if (expectAfterSubmitAddress !== null) {
+          assert.equal(outcome.result.afterSubmitAddress, expectAfterSubmitAddress);
+        }
         assert.equal(outcome.result.outcome, expectOutcome);
         if (expectOutcome === 'sent') {
           assert.equal(outcome.exitCode, 0);
-          assert.equal(outcome.result.confirmationSource, 'job-page');
+          if (expectConfirmationSource !== null) {
+            assert.equal(outcome.result.confirmationSource, expectConfirmationSource);
+          }
           assert.equal(listPending(home).pending.length, 0);
           assert.equal(existsSync(join(subDir, DIALOG_OUTLINE_FILE)), false);
           const appsDoc = readDocument(home, 'applications');
           const appRec = appsDoc.applications.find((a) => a.jobId === jobId);
-          assert.equal(appRec?.confirmationSource, 'job-page');
+          if (expectConfirmationSource !== null) {
+            assert.equal(appRec?.confirmationSource, expectConfirmationSource);
+          } else {
+            assert.equal(appRec?.confirmationSource, undefined);
+          }
         } else {
           assert.equal(outcome.exitCode, 3);
           assert.equal(listPending(home).pending.length, 1);
           assert.equal(existsSync(join(subDir, DIALOG_OUTLINE_FILE)), true);
           if (expectCheck) {
-            assert.ok(outcome.result.failedChecks.includes(expectCheck), `expected ${expectCheck} in ${JSON.stringify(outcome.result.failedChecks)}`);
+            const expectedChecks = Array.isArray(expectCheck) ? expectCheck : [expectCheck];
+            for (const chk of expectedChecks) {
+              assert.ok(outcome.result.failedChecks.includes(chk), `expected ${chk} in ${JSON.stringify(outcome.result.failedChecks)}`);
+            }
           }
         }
         return { home, jobId };
@@ -1489,6 +1555,12 @@ if (isMainThread) {
       expectCheck: 'job-page-unconfirmed',
     });
     await runUnknownAfterSubmitScenario({
+      name: 'unknown-after-submit-confirmed-today-with-apply',
+      postJobPageState: 'confirmed-today-with-apply',
+      expectOutcome: 'unconfirmed',
+      expectCheck: 'job-page-unconfirmed',
+    });
+    await runUnknownAfterSubmitScenario({
       name: 'unknown-after-submit-no-mark',
       postJobPageState: 'no-mark',
       expectOutcome: 'unconfirmed',
@@ -1499,6 +1571,34 @@ if (isMainThread) {
       postJobPageState: 'wall-signin',
       expectOutcome: 'unconfirmed',
       expectCheck: 'page-wall-sign-in',
+    });
+    await runUnknownAfterSubmitScenario({
+      name: 'thankyou-other-job',
+      scenario: 'thankyou-other-job',
+      afterSubmitWaitPath: THANKYOU_OTHER_JOB_PATH,
+      postJobPageState: 'no-mark',
+      expectOutcome: 'unconfirmed',
+      expectAfterSubmitAddress: 'https://itviec.com/thankyou/<slug>-<id>',
+      expectCheck: ['same-job-url', 'job-page-unconfirmed'],
+    });
+    await runUnknownAfterSubmitScenario({
+      name: 'thankyou-same-job-confirmed',
+      scenario: 'thankyou-same-job-confirmed',
+      afterSubmitWaitPath: THANKYOU_SAME_JOB_PATH,
+      expectFallback: false,
+      expectOutcome: 'sent',
+      expectConfirmationSource: null,
+      expectAfterSubmitAddress: null,
+    });
+    await runUnknownAfterSubmitScenario({
+      name: 'thankyou-same-job-no-text-fallback',
+      scenario: 'thankyou-same-job-no-text',
+      afterSubmitWaitPath: THANKYOU_SAME_JOB_PATH,
+      confirmReads: 6,
+      postJobPageState: 'confirmed-today',
+      expectOutcome: 'sent',
+      expectConfirmationSource: 'job-page',
+      expectAfterSubmitAddress: null,
     });
 
     await t.test('pending check Chromium rehearsal: miss leaves pending untouched, hit settles as sent', async () => {
