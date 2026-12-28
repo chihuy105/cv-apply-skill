@@ -1864,6 +1864,7 @@ function buildSharedBrowserGuardHelpers({
   const APPLIED_UNDATED_SHORT_RE = new RegExp(${JSON.stringify(ITVIEC_APPLIED_UNDATED_SHORT_RE.source)}, ${JSON.stringify(ITVIEC_APPLIED_UNDATED_SHORT_RE.flags)});
   const EXCLUDED_H1_ANCESTOR_SEL = 'header, nav, footer, aside, .related-jobs, .similar-jobs, .other-jobs, .more-jobs, .job-list, .jobs-list, .job-card, .search-results, [class*="similar-job"], [class*="related-job"], [class*="other-job"], [data-testid*="similar"], [data-testid*="related"], .job-description, .job-details, .reviews, .company-reviews';
   const EXCLUDED_HEADER_PART_SEL = 'header, nav, footer, aside, form, script, style, noscript, template, svg, .job-description, .job-details, .job-body, .jd-content, .job-content, [class*="description"], [class*="job-desc"], [data-testid*="description"], .related-jobs, .similar-jobs, .other-jobs, .more-jobs, .job-list, .jobs-list, .job-card, .search-results, [class*="similar-job"], [class*="related-job"], [class*="other-job"], [data-testid*="similar"], [data-testid*="related"], .reviews, .company-reviews, .review-list, .review-card, .rating-reviews, [class*="review"], [data-testid*="review"]';
+  const PRIMARY_HEADER_CONTAINER_SEL = '.job-show-header';
   const HEADER_CONTAINER_SEL = '.job-header-info, .job-header, .jd-header, .job-detail-header, .preview-header, [data-testid="job-header"], [data-testid*="job-header"]';
   const EXCLUDED_APPLY_SEL = 'header, nav, footer, aside, .related-jobs, .similar-jobs, .other-jobs, .more-jobs, .job-list, .jobs-list, .job-card, .search-results, [class*="similar-job"], [class*="related-job"], [class*="other-job"], [data-testid*="similar"], [data-testid*="related"], .reviews, .company-reviews, [class*="review"]';
   const CUTOFF_HEADING_RE = /^(?:job\\s+description|your\\s+skills|top\\s+\\d+\\s+reasons|why\\s+you['’]?ll\\s+love|similar\\s+jobs|related\\s+jobs|other\\s+jobs|more\\s+jobs|company\\s+reviews?|reviews?|mô\\s+tả\\s+công\\s+việc|yêu\\s+cầu\\s+công\\s+việc|việc\\s+làm\\s+tương\\s+tự|đánh\\s+giá)/iu;
@@ -1922,17 +1923,18 @@ function buildSharedBrowserGuardHelpers({
     };
     const visibleJobH1s = queryAllSafe('h1').filter((n) => shown(n) && !isExcludedAncestor(n, EXCLUDED_H1_ANCESTOR_SEL));
     const jobH1 = visibleJobH1s.length === 1 ? visibleJobH1s[0] : null;
-    const containsJobH1 = (node) => {
-      if (!jobH1 || !node) return false;
-      if (node === jobH1) return true;
-      if (typeof node.contains === 'function') {
-        try { return Boolean(node.contains(jobH1)); } catch {}
+    const nodeContains = (parent, target) => {
+      if (!parent || !target) return false;
+      if (parent === target) return true;
+      if (typeof parent.contains === 'function') {
+        try { return Boolean(parent.contains(target)); } catch {}
       }
-      for (let cur = jobH1.parentElement; cur && cur.nodeType === 1; cur = cur.parentElement) {
-        if (cur === node) return true;
+      for (let cur = target.parentElement; cur && cur.nodeType === 1; cur = cur.parentElement) {
+        if (cur === parent) return true;
       }
       return false;
     };
+    const containsJobH1 = (node) => nodeContains(node, jobH1);
     const isOtherJobLink = (a) => {
       const rawHref = (typeof a.getAttribute === 'function' ? a.getAttribute('href') : '') || a.href || '';
       if (!rawHref) return false;
@@ -1943,23 +1945,52 @@ function buildSharedBrowserGuardHelpers({
       if (!m) return false;
       return Boolean(CANONICAL_SLUG && m[1].toLowerCase() !== CANONICAL_SLUG.toLowerCase());
     };
-    const linksToOtherJob = (node) => {
+    const linksToOtherJob = (node, excludeEl = null) => {
       if (!node || node.nodeType !== 1) return false;
-      if (String(node.tagName || '').toLowerCase() === 'a' && isOtherJobLink(node)) return true;
+      if (node !== excludeEl && String(node.tagName || '').toLowerCase() === 'a' && isOtherJobLink(node)) return true;
       if (typeof node.querySelectorAll === 'function') {
         const anchors = Array.from(node.querySelectorAll('a[href]') || []);
         for (const a of anchors) {
-          if (isOtherJobLink(a)) return true;
+          if (a !== excludeEl && isOtherJobLink(a)) return true;
         }
       }
       return false;
     };
+    let headerRoot = null;
+    if (jobH1) {
+      if (typeof jobH1.closest === 'function') {
+        for (const sel of [PRIMARY_HEADER_CONTAINER_SEL, HEADER_CONTAINER_SEL]) {
+          try {
+            const cand = jobH1.closest(sel);
+            if (cand && cand !== document.body && cand !== document.documentElement && shown(cand) && !matchesExcludedPart(cand)) {
+              headerRoot = cand;
+              break;
+            }
+          } catch {}
+        }
+      }
+      if (!headerRoot && jobH1.parentElement && jobH1.parentElement !== document.body && jobH1.parentElement !== document.documentElement) {
+        let cur = jobH1.parentElement;
+        for (let step = 0; step < 2; step += 1) {
+          const parent = cur.parentElement;
+          if (!parent || parent === document.body || parent === document.documentElement) break;
+          if (matchesExcludedPart(parent) || !shown(parent)) break;
+          const childCount = cur.children != null ? cur.children.length : 0;
+          if (childCount > 1) break;
+          cur = parent;
+        }
+        if (cur && cur !== document.body && cur !== document.documentElement && shown(cur) && !matchesExcludedPart(cur)) {
+          headerRoot = cur;
+        }
+      }
+    }
     const applyCandidates = queryAllSafe('a[href], button').filter((el) => {
-      if (!shown(el) || isExcludedAncestor(el, EXCLUDED_APPLY_SEL)) return false;
-      let cur = el;
-      for (let depth = 0; depth < 4 && cur && cur !== document.body && cur !== document.documentElement; depth += 1) {
-        if (containsJobH1(cur)) break;
-        if (linksToOtherJob(cur)) return false;
+      if (!shown(el) || isExcludedAncestor(el, EXCLUDED_APPLY_SEL) || matchesExcludedPart(el)) return false;
+      const maxDepth = headerRoot && nodeContains(headerRoot, el) ? 12 : 4;
+      let cur = el.parentElement;
+      for (let depth = 0; depth < maxDepth && cur && cur !== document.body && cur !== document.documentElement; depth += 1) {
+        if (cur === headerRoot || containsJobH1(cur)) break;
+        if (matchesExcludedPart(cur) || linksToOtherJob(cur, el)) return false;
         cur = cur.parentElement;
       }
       const txt = clip(el.innerText || el.value || (typeof el.getAttribute === 'function' ? el.getAttribute('aria-label') : '') || '', 120);
@@ -1969,34 +2000,8 @@ function buildSharedBrowserGuardHelpers({
     const applyControlCount = applyCandidates.length + inlineForms.length;
     const hasApplyControl = applyControlCount > 0;
 
-    if (!jobH1) {
-      return { hasHeader: false, hasApplyControl, applyControlCount, appliedMark: emptyMark };
-    }
-    let headerRoot = null;
-    if (typeof jobH1.closest === 'function') {
-      try {
-        const cand = jobH1.closest(HEADER_CONTAINER_SEL);
-        if (cand && cand !== document.body && cand !== document.documentElement && shown(cand) && !matchesExcludedPart(cand)) {
-          headerRoot = cand;
-        }
-      } catch {}
-    }
-    if (!headerRoot && jobH1.parentElement && jobH1.parentElement !== document.body && jobH1.parentElement !== document.documentElement) {
-      let cur = jobH1.parentElement;
-      for (let step = 0; step < 2; step += 1) {
-        const parent = cur.parentElement;
-        if (!parent || parent === document.body || parent === document.documentElement) break;
-        if (matchesExcludedPart(parent) || !shown(parent)) break;
-        const childCount = cur.children != null ? cur.children.length : 0;
-        if (childCount > 1) break;
-        cur = parent;
-      }
-      if (cur && cur !== document.body && cur !== document.documentElement && shown(cur) && !matchesExcludedPart(cur)) {
-        headerRoot = cur;
-      }
-    }
-    if (!headerRoot) {
-      return { hasHeader: false, hasApplyControl, applyControlCount, appliedMark: emptyMark };
+    if (!jobH1 || !headerRoot) {
+      return { hasHeader: false, hasApplyControl, applyControlCount, applyControls: applyCandidates, inlineForms, appliedMark: emptyMark };
     }
     const isCutoffHeading = (el) => {
       if (!el || el.nodeType !== 1) return false;
@@ -2066,6 +2071,8 @@ function buildSharedBrowserGuardHelpers({
         hasHeader: true,
         hasApplyControl,
         applyControlCount,
+        applyControls: applyCandidates,
+        inlineForms,
         appliedMark: { found: false, ambiguous: true, dated: false, text: '', dateRaw: null, isoDate: null, dates: Array.from(datedMatches.keys()) },
       };
     }
@@ -2075,6 +2082,8 @@ function buildSharedBrowserGuardHelpers({
         hasHeader: true,
         hasApplyControl,
         applyControlCount,
+        applyControls: applyCandidates,
+        inlineForms,
         appliedMark: { found: true, dated: true, text: only.text, dateRaw: only.dateRaw, isoDate: only.isoDate },
       };
     }
@@ -2083,10 +2092,12 @@ function buildSharedBrowserGuardHelpers({
         hasHeader: true,
         hasApplyControl,
         applyControlCount,
+        applyControls: applyCandidates,
+        inlineForms,
         appliedMark: undatedMatch,
       };
     }
-    return { hasHeader: true, hasApplyControl, applyControlCount, appliedMark: emptyMark };
+    return { hasHeader: true, hasApplyControl, applyControlCount, applyControls: applyCandidates, inlineForms, appliedMark: emptyMark };
   };
   const dangerRe = /(?<![\\p{L}\\p{N}])(?:pass(?:word|code|phrase)?|pwd|mật\\s*khẩu|mat\\s*khau|one\\s*time\\s*(?:code|password|passcode|pin)|otp|mã\\s*xác\\s*(?:minh|thực)|mã\\s*otp|ma\\s*otp|verification\\s*code|security\\s*code|auth\\s*code|pin\\s*code|cc\\s*number|card\\s*num(?:ber)?|credit\\s*card|debit\\s*card|cvv2?|cvc2?|thẻ\\s*tín\\s*dụng|số\\s*thẻ|so\\s*the|bank\\s*(?:account|routing)|iban|routing\\s*number|tài\\s*khoản\\s*ngân\\s*hàng|tai\\s*khoan\\s*ngan\\s*hang|billing|payment|thanh\\s*toán|thanh\\s*toan|cccd|cmnd|căn\\s*cước|chứng\\s*minh\\s*nhân\\s*dân|passport|hộ\\s*chiếu|social\\s*security|ssn|tax\\s*(?:id|code)|mã\\s*số\\s*thuế|api\\s*key|secret|sign\\s*(?:in|out|on)|log\\s*(?:in|out|on)|đăng\\s*(?:nhập|xuất)|create\\s*(?:an\\s*)?account|tạo\\s*tài\\s*khoản|delete\\s*account|xóa\\s*tài\\s*khoản)(?![\\p{L}\\p{N}])/iu;
   const sensitiveRe = /(?<![\\p{L}\\p{N}])(?:gender|race|ethnicity|veteran|disability|hispanic|latino|sexual\\s*orientation|pronouns?|lgbt|background|criminal|convict|felon|nda|gdpr|non\\s*compete|restrictive\\s*covenant|data\\s*protection|terms|privacy|policy|agree|consent|certif|attest|acknowledg|arbitrat|giới\\s*tính|dân\\s*tộc|tôn\\s*giáo|khuyết\\s*tật|hôn\\s*nhân|xu\\s*hướng\\s*tính\\s*dục|cựu\\s*chiến\\s*binh|lý\\s*lịch\\s*tư\\s*pháp|tiền\\s*án|tiền\\s*sự|án\\s*tích|kiểm\\s*tra\\s*lý\\s*lịch|điều\\s*khoản|chính\\s*sách\\s*bảo\\s*mật|bảo\\s*vệ\\s*dữ\\s*liệu|xử\\s*lý\\s*dữ\\s*liệu\\s*cá\\s*nhân|cam\\s*kết\\s*bảo\\s*mật|thỏa\\s*thuận\\s*bảo\\s*mật|không\\s*cạnh\\s*tranh|chấp\\s*thuận)(?![\\p{L}\\p{N}])/iu;
@@ -2580,15 +2591,10 @@ ${buildSharedBrowserGuardHelpers({ expectedUrls: [policy.canonicalUrl], canonica
       url: loc.validUrl,
     });
   }
-  const forms = Array.from(document.querySelectorAll('form')).filter((f) => shown(f) && !(typeof f.closest === 'function' && f.closest('header, nav, footer')) && Boolean(f.querySelector('input[type="file"]')));
-  if (forms.length === 1) {
+  if (headerStatus.inlineForms.length === 1) {
     return JSON.stringify({ url: loc.validUrl, mode: 'inline-form' });
   }
-  const candidates = Array.from(document.querySelectorAll('a[href], button')).filter((el) => {
-    if (!shown(el) || (typeof el.closest === 'function' && el.closest('header, nav, footer, .related-jobs, .similar-jobs'))) return false;
-    const txt = clip(el.innerText || el.value || (typeof el.getAttribute === 'function' ? el.getAttribute('aria-label') : '') || '', 120);
-    return /^(?:apply(?:\\s+now)?|ứng\\s+tuyển(?:\\s+ngay)?|nộp\\s+(?:hồ\\s+sơ|cv))$/iu.test(txt);
-  });
+  const candidates = headerStatus.applyControls;
   if (candidates.length !== 1) {
     return JSON.stringify({ error: 'Ambiguous or missing Apply control (' + candidates.length + ').', url: loc.validUrl, count: candidates.length });
   }
