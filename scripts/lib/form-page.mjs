@@ -912,6 +912,30 @@ export function placeQuestion(label, wanted) {
   return `"${label}" has no single site suggestion for ${place.city} in ${country}; ask the user which of the suggestions the site shows is where they live, or for their city and country, ${next}`;
 }
 
+export function resolvePlaceTarget(wanted, applicantLocation) {
+  const rawValue = cleanText(String(wanted ?? ''));
+  const applicantRaw = cleanText(String(applicantLocation ?? ''));
+  const valuePlace = placeParts(rawValue);
+  const applicantPlace = placeParts(applicantRaw);
+  if (valuePlace.country) {
+    if (
+      applicantPlace.country === valuePlace.country
+      && valuePlace.city
+      && applicantPlace.city
+      && foldForMatch(valuePlace.city) === foldForMatch(applicantPlace.city)
+      && valuePlace.regions.length === 0
+      && applicantPlace.regions.length > 0
+    ) {
+      return applicantRaw;
+    }
+    return rawValue;
+  }
+  if (!applicantPlace.country) return rawValue;
+  if (applicantPlace.city && foldForMatch(rawValue) === foldForMatch(applicantPlace.city)) return applicantRaw;
+  if (!applicantPlace.city && rawValue) return `${rawValue}, ${countryName(applicantPlace.country)}`;
+  return rawValue;
+}
+
 export function isLeverPlace(source, field) {
   return source === 'lever' && field?.origin === 'applicant' && String(field?.fieldKey ?? '').split(',')[0].trim() === 'location';
 }

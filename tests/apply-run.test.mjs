@@ -46,6 +46,7 @@ const TZ = 'Asia/Ho_Chi_Minh';
 const PDF_BYTES = Buffer.from('%PDF-1.4\n1 0 obj << /Type /Pages /Count 1 /Kids [2 0 R] >> endobj\n2 0 obj << /Type /Page >> endobj\n%%EOF\n', 'latin1');
 const FAST_LIMITS = { formReadyMs: 50, resumeMs: { greenhouse: 50, lever: 50, ashby: 50, linkedin: 50 }, pollMs: 1, settleMs: 1, suggestMs: 5, passes: 3, confirmMs: 5, resultMs: 5, strikes: 3, linkedinPages: 10 };
 const linkedinEasyApplyRaw = readFileSync(new URL('./fixtures/linkedin-easy-apply.html', import.meta.url), 'utf8');
+const linkedinLocationRaw = readFileSync(new URL('./fixtures/linkedin-easy-apply-location.html', import.meta.url), 'utf8');
 const linkedinOnePageRaw = readFileSync(new URL('./fixtures/linkedin-easy-apply-one-page.html', import.meta.url), 'utf8').trim();
 const linkedinOnePageLarionRaw = readFileSync(new URL('./fixtures/linkedin-easy-apply-one-page-larion.html', import.meta.url), 'utf8').trim();
 const linkedinOnePageLarionResumeRaw = readFileSync(new URL('./fixtures/linkedin-easy-apply-one-page-larion-resume.html', import.meta.url), 'utf8').trim();
@@ -2860,19 +2861,34 @@ function splitLinkedInStates(raw) {
 }
 
 const linkedinStates = splitLinkedInStates(linkedinEasyApplyRaw);
+const linkedinLocationStates = splitLinkedInStates(linkedinLocationRaw);
 
 function tagLinkedInRefs(html) {
   let n = 0;
   const refs = [];
-  const tagged = html.replace(/<(input|select|textarea|button|a)(\s[^>]*?)?>/gi, (full, tagName, attrPart = '') => {
-    if (tagName.toLowerCase() === 'a' && !/\bhref\s*=/.test(attrPart)) return full;
-    n += 1;
-    const ref = String(n);
+  const parseTagAttrs = (attrPart) => {
     const attrs = {};
     for (const m of attrPart.matchAll(/([a-zA-Z0-9:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g)) {
       attrs[m[1].toLowerCase()] = m[2] ?? m[3] ?? m[4] ?? '';
     }
-    const textMatch = new RegExp(`^<${tagName}[^>]*>([\\s\\S]*?)</${tagName}>`, 'i').exec(html.slice(html.indexOf(full)));
+    return attrs;
+  };
+  let tagged = html.replace(/<(input|select|textarea|button|a)(\s[^>]*?)?>/gi, (full, tagName, attrPart = '', offset = 0) => {
+    if (tagName.toLowerCase() === 'a' && !/\bhref\s*=/.test(attrPart)) return full;
+    n += 1;
+    const ref = String(n);
+    const attrs = parseTagAttrs(attrPart);
+    const textMatch = new RegExp(`^<${tagName}[^>]*>([\\s\\S]*?)</${tagName}>`, 'i').exec(html.slice(offset));
+    const innerText = textMatch ? textMatch[1].replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim() : '';
+    refs.push({ ref, tag: tagName.toLowerCase(), id: attrs.id ?? '', name: attrs.name ?? '', attrs, innerText });
+    return `<${tagName}${attrPart} data-cv-apply-ref="${ref}">`;
+  });
+  tagged = tagged.replace(/<([a-z0-9-]+)([^>]*\brole\s*=\s*(?:"(?:listbox|option|button)"|'(?:listbox|option|button)')[^>]*)>/gi, (full, tagName, attrPart, offset) => {
+    if (/\bdata-cv-apply-ref\s*=/.test(attrPart)) return full;
+    n += 1;
+    const ref = String(n);
+    const attrs = parseTagAttrs(attrPart);
+    const textMatch = new RegExp(`^<${tagName}[^>]*>([\\s\\S]*?)</${tagName}>`, 'i').exec(tagged.slice(offset));
     const innerText = textMatch ? textMatch[1].replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim() : '';
     refs.push({ ref, tag: tagName.toLowerCase(), id: attrs.id ?? '', name: attrs.name ?? '', attrs, innerText });
     return `<${tagName}${attrPart} data-cv-apply-ref="${ref}">`;
@@ -2880,7 +2896,7 @@ function tagLinkedInRefs(html) {
   return { html: tagged, refs };
 }
 
-function setupLinkedIn(t, { email = 'alex@example.com', phone = '+84 123 456 789' } = {}) {
+function setupLinkedIn(t, { email = 'alex@example.com', phone = '+84 123 456 789', location = 'Testland' } = {}) {
   const home = makeHome(t);
   const jobId = 'linkedin:4000000001';
   const profileId = 'backend';
@@ -2899,7 +2915,7 @@ function setupLinkedIn(t, { email = 'alex@example.com', phone = '+84 123 456 789
         cvId,
         cvTitle: 'Backend CV',
         tags: ['Backend', 'Python', 'PostgreSQL', 'AWS'],
-        search: { keywords: ['Python'], locations: ['Testland'], workTypes: ['remote'], seniority: ['mid-senior'], postedWithin: 'week' },
+        search: { keywords: ['Python'], locations: [location], workTypes: ['remote'], seniority: ['mid-senior'], postedWithin: 'week' },
       },
       NOW,
     );
@@ -2915,7 +2931,7 @@ function setupLinkedIn(t, { email = 'alex@example.com', phone = '+84 123 456 789
         lastName: 'Example',
         email,
         phone,
-        location: 'Testland',
+        location,
         currentCompany: 'Example Corp',
         links: [],
         cvId,
@@ -3054,6 +3070,9 @@ function createFakeLinkedInHarness(hooks = {}) {
           const disabled = typeof hooks.isDisabled === 'function'
             ? Boolean(hooks.isDisabled({ step, ref: r.ref, entry: r, uploaded, inputValues, checkedState, selectedState }))
             : false;
+          const visible = typeof hooks.isVisible === 'function'
+            ? Boolean(hooks.isVisible({ step, ref: r.ref, entry: r, uploaded, inputValues, checkedState, selectedState, state }))
+            : true;
           return {
             ref: r.ref,
             tag: r.tag,
@@ -3067,7 +3086,7 @@ function createFakeLinkedInHarness(hooks = {}) {
               || (selectedState.get(r.id) ?? []).some((val) => /^select an option$/i.test(String(val)))
             ),
             disabled,
-            visible: true,
+            visible,
           };
         });
         const alerts = step === 'limit'
@@ -3116,12 +3135,15 @@ function createFakeLinkedInHarness(hooks = {}) {
           step = 'discard';
         } else if (action === 'discard') {
           step = 'job-page';
+        } else if (action === 'suggestion') {
+          hooks.onSuggestionPress?.({ step, ref, expected, text, entry: refEntry, inputValues, state });
         }
       },
       fill(ref, text) {
         log.push({ op: 'fill', ref, text });
         const refEntry = currentRefs.find((r) => r.ref === ref);
         if (refEntry?.id) inputValues.set(refEntry.id, text);
+        hooks.onFill?.({ step, ref, text, entry: refEntry, inputValues, state });
       },
       select(ref, label) {
         log.push({ op: 'select', ref, label });
@@ -9433,4 +9455,290 @@ test('apply-run loadContext, reviewWithToken, and readReviewContent support unat
   const stored = readReviewContent(home, jobId, { runId: lock.runId, lockId: lock.lockId, itviecContext: autoCtx, now: NOW });
   assert.equal(stored.mode, 'auto');
   assert.equal(stored.cv.bytes, pdfBytes.length);
+});
+
+function buildSuggestionListboxHtml(options, listboxId = 'city-suggestions') {
+  const rows = options
+    .map((text) => `<div role="option" aria-selected="false"><div role="button" tabindex="-1">${text}</div></div>`)
+    .join('');
+  return `<div role="listbox" id="${listboxId}"><div>${rows}</div></div>`;
+}
+
+function setupAnsweredLinkedInLocation(t, {
+  location = 'Ho Chi Minh City, Viet Nam',
+  cityAnswer = 'Ho Chi Minh City',
+  currentCityAnswer = cityAnswer,
+  preferredCityAnswer = cityAnswer,
+} = {}) {
+  const { home, jobId } = setupLinkedIn(t, { location });
+  prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const hRead = createFakeLinkedInHarness({ states: linkedinLocationStates });
+  fillApply(home, jobId, { linkedinBrowserFactory: hRead.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+  const form = loadForm(home, jobId);
+  for (const [fieldKey, value] of [
+    ['li-39074951344', 'Alex'],
+    ['li-39074951345', 'Example'],
+    ['li-39074951346', cityAnswer],
+    ['li-39074951347', currentCityAnswer],
+    ['li-39074951348', preferredCityAnswer],
+  ]) {
+    const qid = form.fields.find((f) => f.fieldKey === fieldKey).questionId;
+    answerQuestion(home, { jobId, questionId: qid, value, scope: 'never' }, { now: NOW });
+  }
+  prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  return { home, jobId };
+}
+
+function createLocationFillHarness({
+  contactOptions = () => [],
+  questionsOptions = () => [],
+  keepContactOpen = false,
+  keepQuestionsOpen = false,
+  onModel = null,
+} = {}) {
+  const openListboxes = new Map();
+  return createFakeLinkedInHarness({
+    states: linkedinLocationStates,
+    transformHtml({ step, html }) {
+      if (step === 'contact') {
+        const opts = openListboxes.get('contact');
+        if (opts && opts.length > 0) {
+          return html.replace(
+            '<div role="status"></div></div>',
+            `<div role="status"></div></div>${buildSuggestionListboxHtml(opts, 'contact-city-listbox')}`,
+          );
+        }
+      }
+      if (step === 'questions') {
+        const opts = openListboxes.get('questions');
+        if (opts && opts.length > 0) {
+          return html.replace(
+            '<input required="" id="_r_curr_city_"',
+            `${buildSuggestionListboxHtml(opts, 'questions-city-listbox')}<input required="" id="_r_curr_city_"`,
+          );
+        }
+      }
+      return html;
+    },
+    onFill({ step, text, entry }) {
+      if (step === 'contact' && entry?.id === '_r_city_') {
+        const opts = contactOptions(text);
+        if (opts.length > 0) openListboxes.set('contact', opts);
+        else openListboxes.delete('contact');
+      }
+      if (step === 'questions' && entry?.id === '_r_curr_city_') {
+        const opts = questionsOptions(text);
+        if (opts.length > 0) openListboxes.set('questions', opts);
+        else openListboxes.delete('questions');
+      }
+    },
+    onSuggestionPress({ step, expected, inputValues }) {
+      if (step === 'contact') {
+        inputValues.set('_r_city_', expected);
+        if (!keepContactOpen) openListboxes.delete('contact');
+      }
+      if (step === 'questions') {
+        inputValues.set('_r_curr_city_', expected);
+        if (!keepQuestionsOpen) openListboxes.delete('questions');
+      }
+    },
+    onModel,
+  });
+}
+
+test('LinkedIn Easy Apply picks matching location suggestion on page 1 and page 3, keeps plain city text, and records picked text in review', (t) => {
+  const { home, jobId } = setupAnsweredLinkedInLocation(t, {
+    location: 'Ho Chi Minh City, Viet Nam',
+    cityAnswer: 'Ho Chi Minh City',
+    currentCityAnswer: 'Ho Chi Minh City',
+    preferredCityAnswer: 'Ho Chi Minh City',
+  });
+  const models = [];
+  const harness = createLocationFillHarness({
+    contactOptions: () => ['Ho Chi Minh City, Vietnam', 'Hanoi, Vietnam'],
+    questionsOptions: () => ['Ho Chi Minh City, Vietnam', 'Da Nang, Vietnam'],
+    onModel: (m) => models.push(m),
+  });
+
+  const out = fillApply(home, jobId, {
+    linkedinBrowserFactory: harness.factory,
+    now: NOW,
+    timeZone: TZ,
+    limits: FAST_LIMITS,
+    random: () => 0,
+  });
+  assert.equal(out.outcome, 'review');
+
+  const review = readReviewContent(home, jobId, { now: NOW });
+  const byKey = new Map(review.fields.map((r) => [r.fieldKey, r]));
+  assert.equal(byKey.get('li-39074951346')?.value, 'Ho Chi Minh City, Vietnam');
+  assert.equal(byKey.get('li-39074951346')?.onScreen, 'Ho Chi Minh City, Vietnam');
+  assert.equal(byKey.get('li-39074951347')?.value, 'Ho Chi Minh City, Vietnam');
+  assert.equal(byKey.get('li-39074951347')?.onScreen, 'Ho Chi Minh City, Vietnam');
+  assert.equal(byKey.get('li-39074951348')?.value, 'Ho Chi Minh City');
+  assert.equal(byKey.get('li-39074951348')?.onScreen, 'Ho Chi Minh City');
+
+  const contactPickIdx = harness.log.findIndex((e) => e.op === 'press' && e.action === 'suggestion' && e.step === 'contact');
+  const contactNextIdx = harness.log.findIndex((e) => e.op === 'press' && e.action === 'advance' && e.step === 'contact');
+  assert.ok(contactPickIdx !== -1 && contactNextIdx > contactPickIdx);
+  assert.equal(harness.log[contactPickIdx].expected, 'Ho Chi Minh City, Vietnam');
+
+  const qPickIdx = harness.log.findIndex((e) => e.op === 'press' && e.action === 'suggestion' && e.step === 'questions');
+  const qNextIdx = harness.log.findIndex((e) => e.op === 'press' && e.action === 'advance' && e.step === 'questions');
+  assert.ok(qPickIdx !== -1 && qNextIdx > qPickIdx);
+  assert.equal(harness.log[qPickIdx].expected, 'Ho Chi Minh City, Vietnam');
+  assert.equal(harness.log.filter((e) => e.op === 'press' && e.action === 'suggestion').length, 2);
+
+  for (const m of models) {
+    if (!m.model.dialog) continue;
+    assert.equal(m.model.dialog.questions.some((q) => /Vietnam/.test(q.label)), false);
+  }
+});
+
+test('LinkedIn Easy Apply picks the right country when two countries share a city name, and stops on ambiguous same-country or countryless matches', (t) => {
+  {
+    const { home, jobId } = setupAnsweredLinkedInLocation(t, {
+      location: 'London, England, United Kingdom',
+      cityAnswer: 'London',
+      currentCityAnswer: 'London',
+      preferredCityAnswer: 'London',
+    });
+    const harness = createLocationFillHarness({
+      contactOptions: () => ['London, Ontario, Canada', 'London, England, United Kingdom'],
+      questionsOptions: () => ['London, Ontario, Canada', 'London, England, United Kingdom'],
+    });
+    const out = fillApply(home, jobId, {
+      linkedinBrowserFactory: harness.factory,
+      now: NOW,
+      timeZone: TZ,
+      limits: FAST_LIMITS,
+      random: () => 0,
+    });
+    assert.equal(out.outcome, 'review');
+    const review = readReviewContent(home, jobId, { now: NOW });
+    const byKey = new Map(review.fields.map((r) => [r.fieldKey, r]));
+    assert.equal(byKey.get('li-39074951346')?.value, 'London, England, United Kingdom');
+    assert.equal(byKey.get('li-39074951346')?.onScreen, 'London, England, United Kingdom');
+  }
+
+  {
+    const { home, jobId } = setupAnsweredLinkedInLocation(t, {
+      location: 'Springfield, United States',
+      cityAnswer: 'Springfield',
+    });
+    const harness = createLocationFillHarness({
+      contactOptions: () => ['Springfield, Illinois, United States', 'Springfield, Missouri, United States'],
+    });
+    const out = fillApply(home, jobId, {
+      linkedinBrowserFactory: harness.factory,
+      now: NOW,
+      timeZone: TZ,
+      limits: FAST_LIMITS,
+      random: () => 0,
+    });
+    assert.equal(out.outcome, 'stopped');
+    assert.equal(out.kind, 'mismatch');
+    assert.match(out.reason, /has no single site suggestion for Springfield in United States/);
+    assert.equal(out.pageText, 'Springfield, Illinois, United States | Springfield, Missouri, United States');
+    assert.equal(harness.log.some((e) => e.op === 'press' && e.action === 'suggestion'), false);
+    assert.equal(harness.log.some((e) => e.op === 'press' && e.action === 'advance'), false);
+  }
+
+  {
+    const { home, jobId } = setupAnsweredLinkedInLocation(t, {
+      location: 'Testland',
+      cityAnswer: 'London',
+    });
+    const harness = createLocationFillHarness({
+      contactOptions: () => ['London, Ontario, Canada', 'London, England, United Kingdom'],
+    });
+    const out = fillApply(home, jobId, {
+      linkedinBrowserFactory: harness.factory,
+      now: NOW,
+      timeZone: TZ,
+      limits: FAST_LIMITS,
+      random: () => 0,
+    });
+    assert.equal(out.outcome, 'stopped');
+    assert.equal(out.kind, 'mismatch');
+    assert.match(out.reason, /names no country/);
+    assert.equal(out.pageText, 'London, Ontario, Canada | London, England, United Kingdom');
+    assert.equal(harness.log.some((e) => e.op === 'press' && e.action === 'suggestion'), false);
+    assert.equal(harness.log.some((e) => e.op === 'press' && e.action === 'advance'), false);
+  }
+});
+
+test('LinkedIn Easy Apply stops cleanly when no suggestion matches, when the list never opens, or when the list stays open after picking', (t) => {
+  {
+    const { home, jobId } = setupAnsweredLinkedInLocation(t, {
+      location: 'Ho Chi Minh City, Vietnam',
+      cityAnswer: 'Ho Chi Minh City',
+    });
+    const harness = createLocationFillHarness({
+      contactOptions: () => ['Hanoi, Vietnam', 'Da Nang, Vietnam'],
+    });
+    const out = fillApply(home, jobId, {
+      linkedinBrowserFactory: harness.factory,
+      now: NOW,
+      timeZone: TZ,
+      limits: FAST_LIMITS,
+      random: () => 0,
+    });
+    assert.equal(out.outcome, 'stopped');
+    assert.equal(out.kind, 'mismatch');
+    assert.match(out.reason, /has no single site suggestion for Ho Chi Minh City in Vietnam/);
+    assert.equal(out.pageText, 'Hanoi, Vietnam | Da Nang, Vietnam');
+    assert.equal(harness.log.some((e) => e.op === 'press' && e.action === 'suggestion'), false);
+    assert.equal(harness.log.some((e) => e.op === 'press' && e.action === 'advance'), false);
+  }
+
+  {
+    const { home, jobId } = setupAnsweredLinkedInLocation(t, {
+      location: 'Ho Chi Minh City, Vietnam',
+      cityAnswer: 'Ho Chi Minh City',
+    });
+    const harness = createLocationFillHarness({
+      contactOptions: () => [],
+    });
+    const out = fillApply(home, jobId, {
+      linkedinBrowserFactory: harness.factory,
+      now: NOW,
+      timeZone: TZ,
+      limits: FAST_LIMITS,
+      random: () => 0,
+    });
+    assert.equal(out.outcome, 'stopped');
+    assert.equal(out.kind, 'mismatch');
+    assert.equal(harness.log.filter((e) => e.op === 'open').length, 1);
+    assert.equal(harness.log.filter((e) => e.op === 'fill' && e.text === 'Ho Chi Minh City').length, 1);
+    assert.equal(harness.log.some((e) => e.op === 'press' && e.action === 'suggestion'), false);
+    assert.equal(harness.log.some((e) => e.op === 'press' && e.action === 'advance'), false);
+    const fillIdx = harness.log.findIndex((e) => e.op === 'fill' && e.text === 'Ho Chi Minh City');
+    assert.ok(fillIdx !== -1);
+    const pollWaits = harness.log.slice(fillIdx + 1).filter((e) => e.op === 'wait' && e.ms === FAST_LIMITS.pollMs);
+    assert.equal(pollWaits.length, FAST_LIMITS.suggestMs);
+  }
+
+  {
+    const { home, jobId } = setupAnsweredLinkedInLocation(t, {
+      location: 'Ho Chi Minh City, Vietnam',
+      cityAnswer: 'Ho Chi Minh City',
+    });
+    const harness = createLocationFillHarness({
+      contactOptions: () => ['Ho Chi Minh City, Vietnam', 'Hanoi, Vietnam'],
+      keepContactOpen: true,
+    });
+    const out = fillApply(home, jobId, {
+      linkedinBrowserFactory: harness.factory,
+      now: NOW,
+      timeZone: TZ,
+      limits: FAST_LIMITS,
+      random: () => 0,
+    });
+    assert.equal(out.outcome, 'stopped');
+    assert.equal(out.kind, 'mismatch');
+    assert.match(out.reason, /kept its suggestion list open after picking "Ho Chi Minh City, Vietnam"/);
+    assert.equal(harness.log.filter((e) => e.op === 'press' && e.action === 'suggestion').length, 1);
+    assert.equal(harness.log.some((e) => e.op === 'press' && e.action === 'advance'), false);
+  }
 });
