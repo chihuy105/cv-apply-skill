@@ -6,7 +6,7 @@ import { isatty } from 'node:tty';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { FILES, UserError, assertNoApplyLock, discardItviecProfile, initHome, normalizeRunId, readApplyLock, readDocument, readOptionalDocument, resolveHome, siteBrowserProfile, updateDocument } from './lib/store.mjs';
-import { findCanonicalJob } from './lib/sources.mjs';
+import { TOPDEV_CLOSED_MESSAGE, findCanonicalJob, isRetiredSource } from './lib/sources.mjs';
 import {
   BROWSER_PATHS,
   addBoard,
@@ -294,8 +294,8 @@ const USAGE = `Usage: cv-apply <command>
   board presets
   board add-preset <vietnam-it|apac-remote-it>...
   board remove-preset <vietnam-it|apac-remote-it>...
-  source on <itviec|topdev>
-  source off <itviec|topdev>
+  source on itviec
+  source off itviec
   source read itviec --live (--search <keyword> [--pick <jobUrl>]... | --url <jobUrl>) [--accept-risk]
   source discard-profile itviec
   source list
@@ -1730,6 +1730,7 @@ async function run(argv) {
         return 0;
       }
       if (sub === 'check') {
+        if (isRetiredSource(rest[0])) throw new UserError(TOPDEV_CLOSED_MESSAGE);
         throw new UserError('source check is retired; ITviec no longer opens an agent-browser check window. Use source read itviec --live (--search <keyword> | --url <jobUrl>) in a live Claude Code chat with Claude in Chrome, or paste the job link and description with job add.');
       }
       if (sub === 'read' && rest.length === 1) {
@@ -1741,7 +1742,8 @@ async function run(argv) {
         }
         const source = rest[0];
         if (source !== 'itviec') {
-          throw new UserError('Only ITviec supports source read itviec; TopDev stays on discover or job add.');
+          if (isRetiredSource(source)) throw new UserError(TOPDEV_CLOSED_MESSAGE);
+          throw new UserError('Only ITviec supports source read itviec.');
         }
         assertAttendedReaderPreflight({ live: values.live === true, unattended: values.unattended === true });
         const outcome = await withRunLock(home, () => readItviecAttended(home, {

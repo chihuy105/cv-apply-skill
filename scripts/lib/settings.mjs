@@ -7,7 +7,7 @@ import { EXCLUDABLE_LEVELS } from './firm-limits.mjs';
 import { placeMatches } from './jobs.mjs';
 import { canonicalCityKey, detectRegions, locationCountries, parseRegionInput, searchWorkTypes } from './location.mjs';
 import { parseSearchUrl } from './search-url.mjs';
-import { BOARD_NAME, BOARD_REGIONS, BOARD_SOURCES, SOURCES, VN_SOURCES } from './sources.mjs';
+import { BOARD_NAME, BOARD_REGIONS, BOARD_SOURCES, SOURCES, TOPDEV_CLOSED_MESSAGE, VN_SOURCES, isRetiredSource } from './sources.mjs';
 import { UserError, browserSessions } from './store.mjs';
 import {
   APPLY_SOURCES,
@@ -1116,6 +1116,7 @@ export function listSources(config) {
 }
 
 function vnSource(raw) {
+  if (isRetiredSource(raw)) throw new UserError(TOPDEV_CLOSED_MESSAGE);
   if (VN_SOURCES.includes(raw)) return raw;
   throw new UserError(`The source must be one of: ${VN_SOURCES.join(', ')}.`);
 }

@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { UserError, readDocument, updateDocument } from './store.mjs';
-import { ITVIEC_JOB_SLUG, SOURCES, VN_SOURCES, identifyJobUrl } from './sources.mjs';
+import { ITVIEC_JOB_SLUG, SOURCES, TOPDEV_CLOSED_MESSAGE, identifyJobUrl, isRetiredSource } from './sources.mjs';
 import { cleanText, decodeEntities, toText, innerOfElementAt, findByClass, mergeJobs, appliedJobIds } from './jobs.mjs';
 import { cleanDescription, greenhouseContentText, htmlToText } from './descriptions.mjs';
 import { readRobots, robotsAllows, robotsUrlFor, keywordText, MAX_CRAWL_DELAY_MS } from './ats.mjs';
@@ -27,26 +27,17 @@ export const VN_SOURCE_TERMS = {
     maxPagesPerRun: 10,
     budgetMs: 300000,
   },
-  topdev: {
-    host: 'topdev.vn',
-    termsUrl: 'https://topdev.vn/term-of-services',
-    regulationUrl: 'https://topdev.vn/operation-regulation',
-    checkedAt: '2026-12-04',
-    readAllowed: true,
-    minDelayMs: 5000,
-    delaySpreadMs: 3000,
-    settleMs: 4000,
-    maxPagesPerRun: 10,
-    budgetMs: 300000,
-  },
 };
 
+function assertItviecSource(source) {
+  if (isRetiredSource(source)) throw new UserError(TOPDEV_CLOSED_MESSAGE);
+  if (source !== 'itviec') throw new UserError('Only ITviec is supported.');
+}
+
 export function searchUrlFor(source, keyword, page = 1) {
-  if (source === 'itviec') {
-    const base = `https://itviec.com/it-jobs?query=${encodeURIComponent(keyword)}`;
-    return page > 1 ? `${base}&page=${page}` : base;
-  }
-  return `https://topdev.vn/jobs/search?keyword=${encodeURIComponent(keyword)}`;
+  assertItviecSource(source);
+  const base = `https://itviec.com/it-jobs?query=${encodeURIComponent(keyword)}`;
+  return page > 1 ? `${base}&page=${page}` : base;
 }
 
 export function pathAndQuery(raw) {
@@ -62,7 +53,6 @@ const SIGN_IN_PATH = /^\/(?:users\/|customer\/|account\/)?(?:sign[_-]?in|log[_-]
 const SIGN_IN_TITLE = /^\s*(?:sign in|log in|đăng nhập)\b/i;
 const PASSWORD_INPUT = /<input\b[^>]*\btype=["']password["']/i;
 const ITVIEC_CONTENT = /\bclass="[^"]*\b(?:job-card|headline-total-jobs|job-description|job-details|job-reason-to-join-us|job-experiences)\b|"JobPosting"/i;
-const TOPDEV_CONTENT = /\/detail-jobs\/|\bresults?\b/i;
 export const WALL_WAIT_MS = 3000;
 export const WALL_CHECKS = 5;
 
@@ -78,13 +68,12 @@ export function looksLikeCheck({ title, html }) {
   return looksLikeAutoCheck({ title, html }) || looksLikeHardBlock({ title, html });
 }
 
-function hasJobContent(source, html) {
-  return source === 'itviec' ? ITVIEC_CONTENT.test(html ?? '') : TOPDEV_CONTENT.test(html ?? '');
+function hasJobContent(html) {
+  return ITVIEC_CONTENT.test(html ?? '');
 }
 
 const ALLOWED_BOARD_ORIGINS = {
   itviec: new Set(['https://itviec.com', 'https://www.itviec.com']),
-  topdev: new Set(['https://topdev.vn', 'https://www.topdev.vn']),
 };
 const ITVIEC_KEYWORD_SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/i;
 
@@ -116,7 +105,8 @@ function unexpectedAddressLabel(rawUrl) {
 }
 
 export function classifyVnWall({ source, url, title, html, kind = 'search' }) {
-  const label = SOURCES[source].label;
+  assertItviecSource(source);
+  const label = SOURCES.itviec.label;
   const parsedUrl = parseAllowedBoardUrl(source, url);
   if (!parsedUrl) {
     return {
@@ -129,7 +119,7 @@ export function classifyVnWall({ source, url, title, html, kind = 'search' }) {
   if (
     SIGN_IN_PATH.test(pathname)
     || SIGN_IN_TITLE.test(title ?? '')
-    || (PASSWORD_INPUT.test(html ?? '') && !hasJobContent(source, html))
+    || (PASSWORD_INPUT.test(html ?? '') && !hasJobContent(html))
   ) {
     return {
       state: 'sign-in',
@@ -141,7 +131,7 @@ export function classifyVnWall({ source, url, title, html, kind = 'search' }) {
     return {
       state: 'blocked',
       reason: `${label} showed a check or block page (${safeWallLabel('block', title)}); cv-apply never tries to get past it.`,
-      userCheck: source === 'itviec',
+      userCheck: true,
     };
   }
   if (looksLikeHardBlock({ title, html })) {
@@ -544,64 +534,13 @@ export function parseItviecSearch(html, { keyword, finalUrl }) {
   return { state, total: total ?? (noResultText ? 0 : null), cards: parsedCards.cards, invalid: parsedCards.invalid, searchKept };
 }
 
-function topdevHeader(html) {
-  return /<span\b[^>]*\bclass="[^"]*\bfont-semibold\b[^"]*"[^>]*>\s*(\d[\d,.]*)\s+results?\s*<\/span>/i.exec(html);
-}
-
-function topdevRegion(html, header) {
-  const openings = [...html.slice(0, header.index).matchAll(/<div\b[^>]*>/gi)];
-  for (const opening of openings.slice(-12).reverse()) {
-    const inner = innerOfElementAt(html, opening.index);
-    const end = opening.index + opening[0].length + inner.length;
-    const region = html.slice(opening.index, end);
-    if (header.index < end && /\/detail-jobs\//i.test(region)) return region;
-  }
-  return '';
-}
-
-function topdevCards(region) {
-  const links = [...region.matchAll(/<a\b[^>]*\bhref="(\/detail-jobs\/[^"]+)"[^>]*>/gi)];
-  const cards = [];
-  let invalid = 0;
-  for (let index = 0; index < links.length; index += 1) {
-    const link = links[index];
-    const end = links[index + 1]?.index ?? region.length;
-    const segment = region.slice(link.index, end);
-    const title = toText(innerOfElementAt(region, link.index));
-    const companyMatch = /<span\b[^>]*\bclass="[^"]*line-clamp-1[^"]*font-medium[^"]*"[^>]*>/i.exec(segment);
-    const locationMatch = /<span\b[^>]*\bclass="line-clamp-1"[^>]*>/i.exec(segment);
-    const href = new URL(link[1].replace(/&amp;/g, '&'), 'https://topdev.vn').toString();
-    const card = cardFor('topdev', href, title, companyMatch ? toText(innerOfElementAt(segment, companyMatch.index)) : null, locationMatch ? toText(innerOfElementAt(segment, locationMatch.index)) : null, null);
-    if (card) cards.push(card);
-    else invalid += 1;
-  }
-  return { cards: dedupe(cards), invalid };
-}
-
-export function parseTopdevSearch(html, { keyword, finalUrl }) {
-  let searchKept = false;
-  try {
-    const url = new URL(finalUrl);
-    searchKept = url.pathname === '/jobs/search' && keywordText(url.searchParams.get('keyword') ?? '') === keywordText(keyword);
-  } catch {
-    searchKept = false;
-  }
-  const header = topdevHeader(html);
-  const total = header ? Number(header[1].replace(/[,.]/g, '')) : null;
-  const region = header ? topdevRegion(html, header) : '';
-  const parsedCards = topdevCards(region);
-  const emptyMarker = /no matching jobs found/i.test(toText(html)) && !(header && total > 0);
-  const state = searchKept && header && total > 0 && parsedCards.cards.length > 0 ? 'ok' : searchKept && (emptyMarker || total === 0) ? 'empty' : 'unrecognised';
-  return { state, total, cards: parsedCards.cards, invalid: parsedCards.invalid, searchKept };
-}
-
 const EVIDENCE_PATTERNS = {
   itviec: String.raw`^https://(?:www\.)?itviec\.com/it-jobs/[a-z0-9]+(?:-[a-z0-9]+)*-\d{1,10}(?:[?#]|$)`,
-  topdev: String.raw`^https://(?:www\.)?topdev\.vn/detail-jobs/[a-z0-9]+(?:-[a-z0-9]+)*-\d{5,10}(?:[?#]|$)`,
 };
 export const MAX_EVIDENCE_LINKS = 80;
 
 export function evidenceScript(source) {
+  assertItviecSource(source);
   return String.raw`(() => {
       const pattern = new RegExp(${JSON.stringify(EVIDENCE_PATTERNS[source])}, 'i');
       const clip = (value, max) => {
@@ -821,8 +760,9 @@ export async function readItviecDetails({
 }
 
 export async function readVnSource({ source, profiles, summary, found, browser = null, createBrowser = null, browserReady, browserReason, fetchImpl, sleep, now = Date.now, random = Math.random, home, runBase, terms = VN_SOURCE_TERMS[source], pages = 1, keepOpen = false, onState = null }) {
-  const label = SOURCES[source].label;
-  const maxSearchPages = source === 'itviec' ? Math.min(Math.max(1, Number(pages) || 1), ITVIEC_MAX_SEARCH_PAGES_PER_KEYWORD) : 1;
+  assertItviecSource(source);
+  const label = SOURCES.itviec.label;
+  const maxSearchPages = Math.min(Math.max(1, Number(pages) || 1), ITVIEC_MAX_SEARCH_PAGES_PER_KEYWORD);
   const reportState = (state) => {
     if (typeof onState === 'function') onState(state);
   };
@@ -852,9 +792,7 @@ export async function readVnSource({ source, profiles, summary, found, browser =
   }
   const robotsResult = await readRobotsWithRetry(terms.host, fetchImpl, sleep);
   if (robotsResult.error) {
-    const reason = source === 'topdev' && robotsResult.transient === true
-      ? 'TopDev could not be reached from this network after 3 tries, so TopDev was skipped for this run. Try again later or paste a TopDev job link and description to add it by hand.'
-      : `robots.txt could not be checked, so ${label} was not read: ${robotsResult.error}.`;
+    const reason = `robots.txt could not be checked, so ${label} was not read: ${robotsResult.error}.`;
     for (const entry of entries) { entry.status = 'error'; entry.reason = reason; }
     reportState({ robots: null, searchStatus: 'error', hadLoad: false, retainedBrowser: null });
     return { status: 'error', reason };
@@ -922,7 +860,7 @@ export async function readVnSource({ source, profiles, summary, found, browser =
           continue;
         }
         entry.finalUrl = safeSearchUrl(finalUrl, { source });
-        const parsed = source === 'itviec' ? parseItviecSearch(html, { keyword: entry.keyword, finalUrl }) : parseTopdevSearch(html, { keyword: entry.keyword, finalUrl });
+        const parsed = parseItviecSearch(html, { keyword: entry.keyword, finalUrl });
         entry.total = parsed.total;
         entry.cards = parsed.cards.length;
         if (parsed.state === 'ok' || parsed.state === 'empty') {
@@ -931,7 +869,7 @@ export async function readVnSource({ source, profiles, summary, found, browser =
           let totalInvalid = parsed.invalid;
           let page2Note = null;
           for (const card of parsed.cards) for (const profileId of entry.profileIds) found.push({ profileId, card });
-          if (source === 'itviec' && maxSearchPages >= 2 && parsed.state === 'ok' && parsed.total !== null && parsed.total > parsed.cards.length) {
+          if (maxSearchPages >= 2 && parsed.state === 'ok' && parsed.total !== null && parsed.total > parsed.cards.length) {
             const page2Url = searchUrlFor(source, entry.keyword, 2);
             const page2Path = pathAndQuery(page2Url);
             const delay2 = Math.max(terms.minDelayMs + Math.floor(random() * terms.delaySpreadMs), robots.crawlDelayMs);
@@ -1017,16 +955,10 @@ export async function readVnSource({ source, profiles, summary, found, browser =
         entry.reason = evidenceSaved ? `cv-apply did not recognise this ${label} page; the skill can read the saved links with discover fallback.` : `cv-apply did not recognise this ${label} page${parsed.searchKept ? '' : ', and it no longer showed the search for this keyword'}.`;
       } catch (error) {
         const rawMessage = error instanceof Error ? error.message : String(error);
-        const isConnectionDrop = /ERR_CONNECTION_CLOSED|ERR_CONNECTION_RESET|ERR_TIMED_OUT|ERR_CONNECTION_REFUSED|timed out/i.test(rawMessage);
         entry.status = 'error';
-        if (source === 'topdev' && isConnectionDrop) {
-          entry.reason = 'TopDev closed the connection or could not be reached from this network, so TopDev was skipped for this run. Try again later or paste a TopDev job link and description to add it by hand.';
-          stopReason = entry.reason;
-        } else {
-          const detail = safeBrowserErrorDetail(rawMessage);
-          entry.reason = detail ? `${label} could not be read (${detail}).` : `${label} could not be read because of a browser error.`;
-          stopReason = `cv-apply stopped reading ${label} after a browser error.`;
-        }
+        const detail = safeBrowserErrorDetail(rawMessage);
+        entry.reason = detail ? `${label} could not be read (${detail}).` : `${label} could not be read because of a browser error.`;
+        stopReason = `cv-apply stopped reading ${label} after a browser error.`;
         for (const pending of entries.slice(index + 1)) { pending.status = 'skipped'; pending.reason = stopReason; }
       }
     }
@@ -1044,7 +976,7 @@ export async function readVnSource({ source, profiles, summary, found, browser =
       return { status: 'skipped', reason: sourceReason(entries) || null };
     }
     const complete = used.length === entries.length && entries.every((entry) => entry.complete);
-    keepBrowserOpen = keepOpen === true && source === 'itviec';
+    keepBrowserOpen = keepOpen === true;
     reportState({ robots, searchStatus: 'ok', hadLoad: loads > 0, retainedBrowser: keepBrowserOpen ? activeBrowser : null });
     return { status: 'ok', complete, reason: complete ? null : 'not every search was read completely, so none of its jobs were closed as unseen.', closeScope: complete ? { profileIds: profiles.map((profile) => profile.id) } : undefined };
   } finally {
@@ -1057,13 +989,9 @@ export async function readVnSource({ source, profiles, summary, found, browser =
 export function vnSources({ activeSources, profiles, summary, createBrowser, browserReady, browserReason, fetchImpl, sleep, now, random, home, runBase, pages = 1, headed = false }) {
   if (!Array.isArray(activeSources)) throw new Error('activeSources array is required for vnSources.');
   if (activeSources.length > 0 && typeof createBrowser !== 'function') throw new Error('createBrowser function is required for vnSources.');
-  const active = [...activeSources];
-  if (headed === true) {
-    active.sort((a, b) => (a.source === 'itviec' ? 1 : 0) - (b.source === 'itviec' ? 1 : 0));
-  }
-  return active.map(({ source }) => {
-    const isItviec = source === 'itviec';
-    const itviecState = isItviec ? { robots: null, searchStatus: 'skipped', hadLoad: false, retainedBrowser: null } : null;
+  return activeSources.map(({ source }) => {
+    assertItviecSource(source);
+    const itviecState = { robots: null, searchStatus: 'skipped', hadLoad: false, retainedBrowser: null };
     const read = (found) => readVnSource({
       source,
       profiles,
@@ -1078,11 +1006,10 @@ export function vnSources({ activeSources, profiles, summary, createBrowser, bro
       random,
       home,
       runBase,
-      pages: isItviec ? pages : 1,
-      keepOpen: isItviec && headed === true,
-      onState: isItviec ? (state) => Object.assign(itviecState, state) : null,
+      pages,
+      keepOpen: headed === true,
+      onState: (state) => Object.assign(itviecState, state),
     });
-    if (!isItviec) return { source, read };
     return {
       source,
       read,
@@ -1150,6 +1077,8 @@ export function planFallback({ home, input, profiles }) {
   if (ids.at(-1)?.[1] !== input.run) fallbackError(`Only the newest discovery run (${ids.at(-1)?.[1] ?? 'none'}) can take a fallback reading; run discovery again and use its run.`);
   if (!Number.isInteger(input.search) || input.search < 0 || input.search >= run.searches.length) fallbackError('search must be an index in the discovery run searches.');
   const entry = run.searches[input.search];
+  if (isRetiredSource(entry.source)) fallbackError(TOPDEV_CLOSED_MESSAGE);
+  if (entry.source !== 'itviec') fallbackError('Only ITviec searches support discover fallback.');
   if (entry.status !== 'unrecognised' || !entry.evidenceFile || entry.fallback !== null) fallbackError(`search ${input.search} is not an unread fallback search, has no saved evidence, or was already read.`);
   const profileIds = entry.profileIds.filter((id) => {
     const profile = profiles.find((item) => item.id === id);

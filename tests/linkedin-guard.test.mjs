@@ -46,6 +46,7 @@ import {
 import { bindApplicationsAccount } from '../scripts/lib/applications.mjs';
 import { buildCvDecisionRecord } from '../scripts/lib/cv-match.mjs';
 import { MIN_AGENT_BROWSER, addBoard, enableApply, setApplicant, setInboxUploadConsent, upsertProfile } from '../scripts/lib/settings.mjs';
+import { TOPDEV_CLOSED_MESSAGE } from '../scripts/lib/sources.mjs';
 import { UserError, browserSessions, initHome, readApplyLock, readDocument, readOptionalDocument, updateDocument } from '../scripts/lib/store.mjs';
 
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
@@ -766,44 +767,36 @@ test('discover keeps one browser connection across search, mixed sources, and de
       clock: () => new Date(FIXED_TIME),
       timeZone: TZ,
     });
-    assert.equal(mixed.sources?.length ?? mixed.summary.sources.length, 3);
-    assert.equal(mixedTracker.controllers.length, 2);
+    assert.equal(mixed.summary.sources.length, 2);
+    assert.deepEqual(mixed.summary.sources.map((s) => s.source), ['linkedin', 'greenhouse']);
+    assert.equal(mixedTracker.controllers.length, 1);
     const sessions = browserSessions(home);
     const liCtrl = mixedTracker.controllers.find((c) => c.options?.session === sessions.linkedin);
-    const tdCtrl = mixedTracker.controllers.find((c) => c.options?.session === sessions.topdev);
     assert.ok(liCtrl);
-    assert.ok(tdCtrl);
     assert.equal(liCtrl.options.profileDir, join(home, 'browser-profile'));
-    assert.equal(tdCtrl.options.profileDir, join(home, 'topdev-profile'));
     assert.equal(liCtrl.events[0], 'close');
     assert.equal(liCtrl.events.at(-1), 'close');
     assert.equal(liCtrl.events.filter((e) => e === 'close').length, 2);
     assert.ok(liCtrl.events.includes('cookies'));
     assert.equal(liCtrl.events.some((e) => e.startsWith('open:') && e !== 'open:www.linkedin.com'), false);
-    assert.equal(tdCtrl.events[0], 'close');
-    assert.equal(tdCtrl.events.at(-1), 'close');
-    assert.equal(tdCtrl.events.filter((e) => e === 'close').length, 2);
-    assert.equal(tdCtrl.events.includes('cookies'), false);
-    assert.equal(tdCtrl.events.some((e) => e.startsWith('open:') && e !== 'open:topdev.vn'), false);
+    assert.equal(readDocument(home, 'config').sources.topdev.enabledAt, FIXED_TIME);
 
     const vnTracker = makeIsolatedFactory();
-    const vnRes = await discover({
-      home,
-      sources: ['topdev'],
-      agentBrowserVersion: MIN_AGENT_BROWSER,
-      browserFactory: vnTracker.browserFactory,
-      fetchImpl,
-      sleep: async () => {},
-      random: () => 0.5,
-      clock: () => new Date('2026-12-10T10:05:00.000Z'),
-      timeZone: TZ,
-    });
-    assert.equal(vnRes.summary.sources[0].source, 'topdev');
-    assert.equal(vnTracker.controllers.length, 1);
-    assert.equal(vnTracker.controllers[0].options.session, sessions.topdev);
-    assert.equal(vnTracker.controllers[0].options.profileDir, join(home, 'topdev-profile'));
-    assert.equal(vnTracker.controllers[0].events.filter((e) => e === 'close').length, 2);
-    assert.equal(vnTracker.controllers[0].events.includes('cookies'), false);
+    await assert.rejects(
+      () => discover({
+        home,
+        sources: ['topdev'],
+        agentBrowserVersion: MIN_AGENT_BROWSER,
+        browserFactory: vnTracker.browserFactory,
+        fetchImpl,
+        sleep: async () => {},
+        random: () => 0.5,
+        clock: () => new Date('2026-12-10T10:05:00.000Z'),
+        timeZone: TZ,
+      }),
+      (err) => err instanceof UserError && err.message === TOPDEV_CLOSED_MESSAGE,
+    );
+    assert.equal(vnTracker.controllers.length, 0);
   }
 
   {

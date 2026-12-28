@@ -74,7 +74,7 @@ import {
   validateItviecListUrl,
 } from '../scripts/lib/itviec-reader.mjs';
 import { safeCliError } from '../scripts/lib/safe-report.mjs';
-import { hashId } from '../scripts/lib/sources.mjs';
+import { TOPDEV_CLOSED_MESSAGE, hashId } from '../scripts/lib/sources.mjs';
 import { UserError, browserSessions, defaultDocument, initHome, readDocument, siteBrowserProfile, updateDocument } from '../scripts/lib/store.mjs';
 
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
@@ -622,7 +622,6 @@ test('source settings enable, preserve timestamps, disable, and list safely', ()
     source: 'itviec', on: true,
     sources: [
       { source: 'itviec', label: 'ITviec', on: true, enabledAt: now },
-      { source: 'topdev', label: 'TopDev', on: false, enabledAt: null },
     ],
   });
   enableSource(config, 'itviec', '2026-12-05T00:00:00.000Z');
@@ -631,8 +630,20 @@ test('source settings enable, preserve timestamps, disable, and list safely', ()
   assert.deepEqual(config.sources, {});
   assert.deepEqual(listSources({}), [
     { source: 'itviec', label: 'ITviec', on: false, enabledAt: null },
-    { source: 'topdev', label: 'TopDev', on: false, enabledAt: null },
   ]);
+  assert.throws(
+    () => enableSource(config, 'topdev'),
+    (err) => err instanceof UserError && err.message === TOPDEV_CLOSED_MESSAGE,
+  );
+  assert.throws(
+    () => disableSource(config, 'topdev'),
+    (err) => err instanceof UserError && err.message === TOPDEV_CLOSED_MESSAGE,
+  );
+  config.sources.topdev = { enabledAt: now };
+  assert.deepEqual(listSources(config), [
+    { source: 'itviec', label: 'ITviec', on: false, enabledAt: null },
+  ]);
+  assert.deepEqual(config.sources.topdev, { enabledAt: now });
   assert.throws(() => enableSource(config, 'unknown'), UserError);
   assert.deepEqual(buildStatus({ home: '/tmp/cv-apply-home', config, profiles: defaultDocument('profiles'), agentBrowserVersion: null, browserProfileExists: false, fileExists: () => false }).sources, listSources(config));
 });
@@ -681,14 +692,23 @@ test('CLI source commands show terms and reject source selection on Chrome plann
   const listed = runCli(home, ['source', 'list']);
   assert.equal(listed.status, 0);
   const sources = JSON.parse(listed.stdout);
+  assert.equal(sources.length, 1);
+  assert.equal(sources[0].source, 'itviec');
   assert.equal(sources[0].on, true);
   assert.equal(sources[0].termsUrl, 'https://itviec.com/blog/terms-conditions-vn/');
   const rejected = runCli(home, ['discover', 'plan', '--source', 'itviec']);
   assert.equal(rejected.status, 2);
   assert.ok(JSON.parse(rejected.stderr).error.includes('--source applies only to the agent-browser discover command'));
-  const unsupportedCheck = runCli(home, ['source', 'check', 'topdev']);
-  assert.equal(unsupportedCheck.status, 2);
-  assert.match(JSON.parse(unsupportedCheck.stderr).error, /retired/i);
+  for (const args of [
+    ['source', 'on', 'topdev'],
+    ['source', 'off', 'topdev'],
+    ['source', 'check', 'topdev'],
+  ]) {
+    const topdevRes = runCli(home, args);
+    assert.equal(topdevRes.status, 2);
+    assert.equal(JSON.parse(topdevRes.stderr).error, TOPDEV_CLOSED_MESSAGE);
+    assert.doesNotMatch(topdevRes.stderr, /\n\s+at\s+/);
+  }
   const retiredCheck = runCli(home, ['source', 'check', 'itviec'], undefined, { CV_APPLY_AGENT_BROWSER: '/definitely/missing/agent-browser' });
   assert.equal(retiredCheck.status, 2);
   assert.match(JSON.parse(retiredCheck.stderr).error, /retired/i);
@@ -714,12 +734,19 @@ process.exit(0);
   for (const args of [
     ['source', 'check', 'itviec'],
     ['source', 'check', 'itviec', '--done'],
+  ]) {
+    const res = runCli(home, args, undefined, env);
+    assert.equal(res.status, 2);
+    assert.match(JSON.parse(res.stderr).error, /retired/i);
+  }
+  for (const args of [
     ['source', 'check', 'topdev'],
     ['source', 'check', 'topdev', '--done'],
   ]) {
     const res = runCli(home, args, undefined, env);
     assert.equal(res.status, 2);
-    assert.match(JSON.parse(res.stderr).error, /retired/i);
+    assert.equal(JSON.parse(res.stderr).error, TOPDEV_CLOSED_MESSAGE);
+    assert.doesNotMatch(res.stderr, /\n\s+at\s+/);
   }
   assert.equal(existsSync(logPath), false);
   assert.equal(existsSync(join(home, 'itviec-profile')), false);
@@ -743,8 +770,9 @@ test('CLI source discard-profile itviec safely removes only itviec-profile and b
   const home = join(tmp, 'home');
   runCli(home, ['init']);
   writeFileSync(join(home, 'browser-profile', 'Cookies'), 'linkedin-cookies', { mode: 0o600 });
-  const topdev = siteBrowserProfile(home, 'topdev');
-  writeFileSync(join(topdev.profileDir, 'state'), 'topdev-state', { mode: 0o600 });
+  const topdevDir = join(home, 'topdev-profile');
+  mkdirSync(topdevDir, { mode: 0o700 });
+  writeFileSync(join(topdevDir, 'state'), 'topdev-state', { mode: 0o600 });
 
   const binPath = join(tmp, 'fake-agent-browser');
   const logPath = join(tmp, 'ab-discard.log');
@@ -784,7 +812,7 @@ process.stdout.write(JSON.stringify({ success: true, data: { closed: true } }) +
   });
   assert.equal(existsSync(itviec.profileDir), false);
   assert.equal(readFileSync(join(home, 'browser-profile', 'Cookies'), 'utf8'), 'linkedin-cookies');
-  assert.equal(readFileSync(join(topdev.profileDir, 'state'), 'utf8'), 'topdev-state');
+  assert.equal(readFileSync(join(topdevDir, 'state'), 'utf8'), 'topdev-state');
   assert.equal(existsSync(join(home, 'config.json')), true);
   const logged = readLog();
   assert.equal(logged.length, 1);
@@ -2172,6 +2200,9 @@ test('CLI source read itviec rejects unattended, missing --live, unsupported fla
     const res = runCli(home, args);
     assert.equal(res.status, 2, args.join(' '));
   }
+  const topdevReadRes = runCli(home, ['source', 'read', 'topdev', '--live', '--search', 'Flutter']);
+  assert.equal(topdevReadRes.status, 2);
+  assert.equal(JSON.parse(topdevReadRes.stderr).error, TOPDEV_CLOSED_MESSAGE);
 
   const cleanHostEnv = {
     PATH: process.env.PATH ?? '',

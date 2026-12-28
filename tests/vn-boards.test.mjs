@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { MAX_ROBOTS_BYTES, ROBOTS_TIMEOUT_MS } from '../scripts/lib/ats.mjs';
-import { hashId } from '../scripts/lib/sources.mjs';
+import { TOPDEV_CLOSED_MESSAGE, hashId } from '../scripts/lib/sources.mjs';
 import { extractJobTags } from '../scripts/lib/job-tags.mjs';
 import { UserError, initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
 import {
@@ -24,17 +24,15 @@ import {
   parseEvidence,
   parseItviecJobPage,
   parseItviecSearch,
-  parseTopdevSearch,
   planFallback,
   readItviecDetails,
   readVnSource,
+  searchUrlFor,
 } from '../scripts/lib/vn-boards.mjs';
 
 const itviec = readFileSync(new URL('./fixtures/itviec-search.html', import.meta.url), 'utf8');
 const itviecChallenge = readFileSync(new URL('./fixtures/itviec-challenge.html', import.meta.url), 'utf8');
 const itviecEmpty = readFileSync(new URL('./fixtures/itviec-empty.html', import.meta.url), 'utf8');
-const topdev = readFileSync(new URL('./fixtures/topdev-search.html', import.meta.url), 'utf8');
-const topdevEmpty = readFileSync(new URL('./fixtures/topdev-empty.html', import.meta.url), 'utf8');
 const profiles = [
   { id: 'mobile', search: { keywords: ['Java', 'React'] } },
   { id: 'systems', search: { keywords: ['java'] } },
@@ -95,16 +93,6 @@ test('parseItviecSearch recognises results, totals, links, locations and work ty
   assert.equal(parseItviecSearch(itviec.replace(/<h1[^>]*>[\s\S]*?<\/h1>/, ''), { keyword: 'Java', finalUrl: 'https://itviec.com/it-jobs/java' }).state, 'unrecognised');
 });
 
-test('parseTopdevSearch excludes carousels, detail panes and no-match suggestions', () => {
-  const parsed = parseTopdevSearch(topdev, { keyword: 'react', finalUrl: 'https://topdev.vn/jobs/search?keyword=React' });
-  assert.equal(parsed.state, 'ok');
-  assert.equal(parsed.total, 2);
-  assert.deepEqual(parsed.cards.map(({ id, company, location }) => [id, company, location]), [['2149151', 'Example Tech', 'Ho Chi Minh'], ['2149152', 'Acme Software', 'Ha Noi']]);
-  assert.equal(parseTopdevSearch(topdevEmpty, { keyword: 'zzqx', finalUrl: 'https://topdev.vn/jobs/search?keyword=zzqx' }).state, 'empty');
-  assert.deepEqual(parseTopdevSearch(topdevEmpty, { keyword: 'zzqx', finalUrl: 'https://topdev.vn/jobs/search?keyword=zzqx' }).cards, []);
-  assert.equal(parseTopdevSearch(topdev, { keyword: 'react', finalUrl: 'https://topdev.vn/jobs/search' }).state, 'unrecognised');
-});
-
 test('detectWall catches challenge pages and redirects outside the source host', () => {
   const args = { source: 'itviec', url: 'https://itviec.com/it-jobs/java', title: '', html: '' };
   assert.match(detectWall({ ...args, title: 'Just a moment...' }), /check or block page/);
@@ -118,7 +106,6 @@ test('detectWall catches challenge pages and redirects outside the source host',
   assert.match(detectWall({ ...args, url: 'https://user:pass@itviec.com/it-jobs/java' }), /sent cv-apply to/);
   assert.match(detectWall({ ...args, url: 'https://itviec.com:8443/it-jobs/java' }), /sent cv-apply to itviec\.com:8443/);
   assert.equal(detectWall({ ...args, html: itviec }), null);
-  assert.equal(detectWall({ ...args, source: 'topdev', url: 'https://topdev.vn/jobs/search', html: topdev }), null);
   assert.equal(looksLikeCheck({ title: 'Just a moment...', html: '' }), true);
 });
 
@@ -225,12 +212,7 @@ test('readVnSource marks only ITviec human checks for the user', async (t) => {
   const redirectedResult = await readVnSource({ source: 'itviec', profiles: profiles.slice(0, 1), summary: redirectedSummary, found: [], browser: redirected, browserReady: true, fetchImpl, sleep: async () => {}, home, runBase: '20261204T120000Z' });
   assert.equal(redirectedResult.status, 'blocked');
   assert.equal(redirectedSummary.searches[0].userCheck, false);
-  const topdevSummary = { searches: [] };
-  const topdevBrowser = fakeBrowser(() => ({ url: 'https://topdev.vn/jobs/search?keyword=Java', title: 'Just a moment...', html: itviecChallenge }));
-  const topdevResult = await readVnSource({ source: 'topdev', profiles: profiles.slice(0, 1), summary: topdevSummary, found: [], browser: topdevBrowser, browserReady: true, fetchImpl: fetchFor().fetchImpl, sleep: async () => {}, home, runBase: '20261204T120000Z' });
-  assert.equal(topdevResult.status, 'blocked');
-  assert.equal(topdevSummary.searches[0].userCheck, false);
-  for (const browser of [challenged, redirected, topdevBrowser]) {
+  for (const browser of [challenged, redirected]) {
     assert.ok(browser.calls.every(([name]) => ['open', 'wait', 'close', 'url', 'title', 'bodyHtml'].includes(name)));
   }
 });
@@ -430,7 +412,7 @@ test('readVnSource rejects strict robots failures without redirect, retries, bro
       build: () => new Response(`User-agent: *\nAllow: /\n#${'a'.repeat(MAX_ROBOTS_BYTES + 64)}`, { status: 200, headers: { 'content-type': 'text/plain' } }),
     },
   ];
-  for (const source of ['itviec', 'topdev']) {
+  for (const source of ['itviec']) {
     for (const tc of invalidCases) {
       const fetchCalls = [];
       const sleeps = [];
@@ -483,17 +465,13 @@ test('readVnSource rejects strict robots failures without redirect, retries, bro
         createBrowser: () => {
           browserCreated += 1;
           return {
-            ...fakeBrowser(() => (
-              source === 'itviec'
-                ? { url: 'https://itviec.com/it-jobs/java', html: itviec }
-                : { url: 'https://topdev.vn/jobs/search?keyword=Java', html: topdev.replace('keyword=React', 'keyword=Java') }
-            )),
+            ...fakeBrowser(() => ({ url: 'https://itviec.com/it-jobs/java', html: itviec })),
             async open(url) { browserOpened += 1; },
             close() {},
             async wait() {},
-            url() { return source === 'itviec' ? 'https://itviec.com/it-jobs/java' : 'https://topdev.vn/jobs/search?keyword=Java'; },
+            url() { return 'https://itviec.com/it-jobs/java'; },
             title() { return 'Jobs'; },
-            bodyHtml() { return source === 'itviec' ? itviec : topdev.replace('keyword=React', 'keyword=Java'); },
+            bodyHtml() { return itviec; },
           };
         },
         browserReady: true,
@@ -667,10 +645,6 @@ test('classifyVnWall distinguishes sign-in walls, auto checks, hard blocks, and 
   const auto = classifyVnWall({ source: 'itviec', url: okUrl, title: 'Just a moment...', html: itviecChallenge, kind: 'detail' });
   assert.equal(auto?.state, 'blocked');
   assert.equal(auto?.userCheck, true);
-
-  const topdevAuto = classifyVnWall({ source: 'topdev', url: 'https://topdev.vn/jobs/search?keyword=Java', title: 'Just a moment...', html: itviecChallenge });
-  assert.equal(topdevAuto?.state, 'blocked');
-  assert.equal(topdevAuto?.userCheck, false);
 
   for (const [title, html] of [
     ['403 Forbidden', '<h1>403 Forbidden</h1>'],
@@ -907,7 +881,7 @@ test('readItviecDetails caps at 10, paces 5-8s, checks robots on target/final UR
   }
 });
 
-test('readVnSource supports optional ITviec page 2 (deduped & capped) while keeping TopDev page 1 only', async (t) => {
+test('readVnSource supports optional ITviec page 2 (deduped & capped)', async (t) => {
   const home = makeTmp(t);
   const page1Html = itviec.replace('>3 <span', '>4 <span');
   const page2Html = itviec
@@ -942,67 +916,68 @@ test('readVnSource supports optional ITviec page 2 (deduped & capped) while keep
   assert.equal(found.length, 4);
   assert.equal(summary.searches[0].cards, 4);
   assert.equal(summary.searches[0].complete, true);
-
-  const topdevFound = [];
-  const topdevBrowser = fakeBrowser(() => ({
-    url: 'https://topdev.vn/jobs/search?keyword=react',
-    html: topdev.replace('2 results', '20 results'),
-  }));
-  const topdevRes = await readVnSource({
-    source: 'topdev',
-    profiles: [{ id: 'p', search: { keywords: ['react'] } }],
-    summary: { searches: [] },
-    found: topdevFound,
-    browser: topdevBrowser,
-    browserReady: true,
-    fetchImpl: fetchFor().fetchImpl,
-    sleep: async () => {},
-    home,
-    runBase: '20261204T120000Z',
-    pages: 2,
-  });
-  assert.equal(topdevRes.status, 'ok');
-  assert.equal(topdevBrowser.calls.filter(([name]) => name === 'open').length, 1);
-  assert.equal(topdevFound.length, 2);
 });
 
-test('TopDev reports plain-language unreachable messages on network and browser connection drops', async (t) => {
+test('TopDev helpers reject with TOPDEV_CLOSED_MESSAGE without network or browser calls', async (t) => {
   const home = makeTmp(t);
-  const netSummary = { searches: [] };
-  const netResult = await readVnSource({
-    source: 'topdev',
-    profiles: [{ id: 'p', search: { keywords: ['React'] } }],
-    summary: netSummary,
-    found: [],
-    browser: fakeBrowser(() => ({ url: 'https://topdev.vn/jobs/search?keyword=React', html: topdev })),
-    browserReady: true,
-    fetchImpl: async () => { throw new Error('connect ETIMEDOUT'); },
-    sleep: async () => {},
-    home,
-    runBase: '20261204T120000Z',
-  });
-  assert.equal(netResult.status, 'error');
-  assert.match(netResult.reason, /TopDev could not be reached from this network after 3 tries/);
-  assert.match(netResult.reason, /paste a TopDev job link and description/);
+  initHome(home);
+  assert.throws(
+    () => searchUrlFor('topdev', 'React'),
+    (err) => err instanceof UserError && err.message === TOPDEV_CLOSED_MESSAGE,
+  );
+  assert.throws(
+    () => classifyVnWall({ source: 'topdev', url: 'https://topdev.vn/jobs/search?keyword=React', title: '', html: '' }),
+    (err) => err instanceof UserError && err.message === TOPDEV_CLOSED_MESSAGE,
+  );
+  let fetched = 0;
+  let browserOpened = 0;
+  await assert.rejects(
+    readVnSource({
+      source: 'topdev',
+      profiles: [{ id: 'p', search: { keywords: ['React'] } }],
+      summary: { searches: [] },
+      found: [],
+      createBrowser: () => {
+        browserOpened += 1;
+        return fakeBrowser(() => ({ url: 'https://topdev.vn/jobs/search?keyword=React', html: '' }));
+      },
+      browserReady: true,
+      fetchImpl: async () => {
+        fetched += 1;
+        return new Response('User-agent: *\nAllow: /\n', { status: 200 });
+      },
+      sleep: async () => {},
+      home,
+      runBase: '20261204T120000Z',
+    }),
+    (err) => err instanceof UserError && err.message === TOPDEV_CLOSED_MESSAGE,
+  );
+  assert.equal(fetched, 0);
+  assert.equal(browserOpened, 0);
 
-  const dropBrowser = {
-    close() {},
-    async open() { throw new Error('net::ERR_CONNECTION_CLOSED'); },
-  };
-  const dropResult = await readVnSource({
-    source: 'topdev',
-    profiles: [{ id: 'p', search: { keywords: ['React'] } }],
-    summary: { searches: [] },
-    found: [],
-    browser: dropBrowser,
-    browserReady: true,
-    fetchImpl: fetchFor().fetchImpl,
-    sleep: async () => {},
-    home,
-    runBase: '20261204T120000Z',
-  });
-  assert.equal(dropResult.status, 'error');
-  assert.match(dropResult.reason, /TopDev closed the connection or could not be reached from this network/);
+  const runId = '20261204T120000Z';
+  const entry = newSearchEntry('topdev', 'React', ['mobile'], 'https://topdev.vn/jobs/search?keyword=React');
+  entry.status = 'unrecognised';
+  entry.evidenceFile = `runs/fallback/${runId}-topdev-1.json`;
+  mkdirSync(join(home, 'runs', 'fallback'), { recursive: true });
+  writeFileSync(join(home, entry.evidenceFile), JSON.stringify({
+    url: 'https://topdev.vn/jobs/search?keyword=React',
+    title: 'React Jobs',
+    links: [{ href: 'https://topdev.vn/detail-jobs/senior-react-developer-2149151', text: 'Senior React Developer', context: 'Senior React Developer Example Tech' }],
+  }));
+  writeFileSync(join(home, 'runs', `${runId}.json`), JSON.stringify({ kind: 'discover', searches: [entry] }));
+  assert.throws(
+    () => planFallback({
+      home,
+      input: {
+        run: runId,
+        search: 0,
+        jobs: [{ url: 'https://topdev.vn/detail-jobs/senior-react-developer-2149151', title: 'Senior React Developer', company: 'Example Tech', location: null }],
+      },
+      profiles,
+    }),
+    (err) => err instanceof UserError && err.message === TOPDEV_CLOSED_MESSAGE,
+  );
 });
 
 test('extractJobTags handles Vietnamese sections, mandatory/optional cues, hoac groups and soft-skill lines', () => {
