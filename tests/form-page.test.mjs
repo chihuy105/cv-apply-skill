@@ -25,6 +25,7 @@ import {
   placeSearches,
   readAshbyField,
   readField,
+  resolvePlaceTarget,
   revealedField,
   screenHash,
   submitOutcome,
@@ -468,6 +469,16 @@ test('placeSearches and placeQuestion turn the applicant location into Lever sea
   assert.match(placeQuestion('Current location', 'Toronto'), /^"Current location" needs a real place from the site's suggestions, and "Toronto" names no country; ask the user for the city and country they live in, save it as the applicant location/);
   assert.match(placeQuestion('Current location', 'Remote, Canada'), /^"Current location" has no site suggestion for Canada on its own; ask the user which city in Canada they live in/);
   assert.match(placeQuestion('Current location', 'London, England, United Kingdom'), /^"Current location" has no single site suggestion for London in United Kingdom; ask the user which of the suggestions the site shows is where they live/);
+});
+
+test('resolvePlaceTarget inherits applicant country/regions only when matching or country-only, and preserves explicit city+country', () => {
+  assert.equal(resolvePlaceTarget('Ho Chi Minh City', 'Ho Chi Minh City, Viet Nam'), 'Ho Chi Minh City, Viet Nam');
+  assert.equal(resolvePlaceTarget('London', 'London, England, United Kingdom'), 'London, England, United Kingdom');
+  assert.equal(resolvePlaceTarget('Ho Chi Minh City', 'Remote, Vietnam'), 'Ho Chi Minh City, Vietnam');
+  assert.equal(resolvePlaceTarget('London', 'Ho Chi Minh City, Vietnam'), 'London');
+  assert.equal(resolvePlaceTarget('London', 'Testland'), 'London');
+  assert.equal(resolvePlaceTarget('London, Canada', 'London, England, United Kingdom'), 'London, Canada');
+  assert.equal(resolvePlaceTarget('London, United Kingdom', 'London, England, United Kingdom'), 'London, England, United Kingdom');
 });
 
 test('a Lever location counts as filled only when a place suggestion was picked', () => {

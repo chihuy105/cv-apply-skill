@@ -46,6 +46,7 @@ import { enableApply, setApplicant, upsertProfile } from '../scripts/lib/setting
 import { initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
 
 const fixtureRaw = readFileSync(new URL('./fixtures/linkedin-easy-apply.html', import.meta.url), 'utf8');
+const locationFixtureRaw = readFileSync(new URL('./fixtures/linkedin-easy-apply-location.html', import.meta.url), 'utf8');
 const onePageFixtureRaw = readFileSync(new URL('./fixtures/linkedin-easy-apply-one-page.html', import.meta.url), 'utf8').trim();
 const larionOnePageFixtureRaw = readFileSync(new URL('./fixtures/linkedin-easy-apply-one-page-larion.html', import.meta.url), 'utf8').trim();
 const larionOnePageResumeFixtureRaw = readFileSync(new URL('./fixtures/linkedin-easy-apply-one-page-larion-resume.html', import.meta.url), 'utf8').trim();
@@ -458,6 +459,33 @@ test('linkedinGuardVerdict enforces strict click, fill, upload and submit rules'
   assert.ok(linkedinGuardVerdict({ ...base, tag: 'input', type: 'password', text: '', inFooter: false }, 'fill', 'secret'));
   assert.ok(linkedinGuardVerdict({ count: 2 }, 'advance', 'Next'));
   assert.ok(linkedinGuardVerdict({ ...base, formSubmit: true }, 'advance', 'Next'));
+
+  const suggestionBase = {
+    ...base,
+    tag: 'div',
+    type: '',
+    role: 'button',
+    text: 'Ho Chi Minh City, Vietnam',
+    inFooter: false,
+    inListbox: true,
+    inOption: true,
+    inLink: false,
+    hasUnsafeChild: false,
+  };
+  assert.equal(linkedinGuardVerdict(suggestionBase, 'suggestion', 'Ho Chi Minh City, Vietnam'), null);
+  assert.equal(linkedinGuardVerdict({ ...suggestionBase, role: 'option' }, 'suggestion', 'Ho Chi Minh City, Vietnam'), null);
+  assert.equal(linkedinGuardVerdict({ ...suggestionBase, tag: 'button', type: 'button', role: '' }, 'suggestion', 'Ho Chi Minh City, Vietnam'), null);
+  assert.ok(linkedinGuardVerdict({ ...suggestionBase, inEasyApply: false }, 'suggestion', 'Ho Chi Minh City, Vietnam'));
+  assert.ok(linkedinGuardVerdict({ ...suggestionBase, inListbox: false }, 'suggestion', 'Ho Chi Minh City, Vietnam'));
+  assert.ok(linkedinGuardVerdict({ ...suggestionBase, inOption: false }, 'suggestion', 'Ho Chi Minh City, Vietnam'));
+  assert.ok(linkedinGuardVerdict({ ...suggestionBase, inFooter: true }, 'suggestion', 'Ho Chi Minh City, Vietnam'));
+  assert.ok(linkedinGuardVerdict({ ...suggestionBase, inLink: true }, 'suggestion', 'Ho Chi Minh City, Vietnam'));
+  assert.ok(linkedinGuardVerdict({ ...suggestionBase, hasUnsafeChild: true }, 'suggestion', 'Ho Chi Minh City, Vietnam'));
+  assert.ok(linkedinGuardVerdict(suggestionBase, 'suggestion', 'Hanoi, Vietnam'));
+  assert.ok(linkedinGuardVerdict(suggestionBase, 'suggestion', ''));
+  assert.ok(linkedinGuardVerdict({ ...suggestionBase, text: 'Submit application' }, 'suggestion', 'Submit application'));
+  assert.ok(linkedinGuardVerdict({ ...suggestionBase, visible: false }, 'suggestion', 'Ho Chi Minh City, Vietnam'));
+  assert.ok(linkedinGuardVerdict({ ...suggestionBase, disabled: true }, 'suggestion', 'Ho Chi Minh City, Vietnam'));
 });
 
 test('phoneMatches validates local and international phone formats', () => {
@@ -3348,5 +3376,103 @@ test('createLinkedInBrowser toggles hidden inputs via verified label click, clea
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('parseEasyApplyDialog detects suggestionList, parses safe suggestion listboxes, and excludes suggestion rows from questions and unknownControls', () => {
+  const locationStates = splitStates(locationFixtureRaw);
+  const tagAllRefs = (html) => {
+    const first = withRefs(html);
+    let n = first.refs.length;
+    const refs = [...first.refs];
+    const tagged = first.html.replace(/<([a-z0-9-]+)([^>]*\brole\s*=\s*(?:"(?:listbox|option|button)"|'(?:listbox|option|button)')[^>]*)>/gi, (full, tagName, attrPart) => {
+      if (/\bdata-cv-apply-ref\s*=/.test(attrPart)) return full;
+      n += 1;
+      const ref = String(n);
+      const attrs = parseAttrs(attrPart);
+      refs.push({ ref, tag: tagName.toLowerCase(), id: attrs.id ?? '', attrs });
+      return `<${tagName}${attrPart} data-cv-apply-ref="${ref}">`;
+    });
+    return { html: tagged, refs };
+  };
+
+  {
+    const { html, refs } = tagAllRefs(locationStates.contact);
+    const state = stateFor(refs, { _r_11_: { selected: ['alex@example.com'] }, _r_13_: { selected: ['Vietnam (+84)'] } });
+    const dialog = parseEasyApplyDialog(html, state);
+    const byLabel = new Map(dialog.questions.map((q) => [q.label, q]));
+    assert.equal(byLabel.get('First name')?.suggestionList, false);
+    assert.equal(byLabel.get('Last name')?.suggestionList, false);
+    assert.equal(byLabel.get('Location (city)')?.suggestionList, true);
+    assert.equal(dialog.suggestionListOpen, false);
+    assert.deepEqual(dialog.suggestions, []);
+  }
+
+  {
+    const { html, refs } = tagAllRefs(locationStates.questions);
+    const dialog = parseEasyApplyDialog(html, stateFor(refs));
+    const byLabel = new Map(dialog.questions.map((q) => [q.label, q]));
+    assert.equal(byLabel.get('Current city')?.suggestionList, true);
+    assert.equal(byLabel.get('Preferred work city')?.suggestionList, false);
+  }
+
+  {
+    const { html, refs } = tagAllRefs(locationStates.contact_open);
+    const state = stateFor(refs, { _r_11_: { selected: ['alex@example.com'] }, _r_13_: { selected: ['Vietnam (+84)'] } });
+    const dialog = parseEasyApplyDialog(html, state);
+    assert.equal(dialog.suggestionListOpen, true);
+    assert.deepEqual(
+      dialog.suggestions.map((s) => s.text),
+      ['Ho Chi Minh City, Vietnam', 'Hanoi, Vietnam'],
+    );
+    const hcmcRef = refs.find((r) => r.attrs.role === 'button' && html.includes(`data-cv-apply-ref="${r.ref}">Ho Chi Minh City, Vietnam`))?.ref;
+    assert.equal(dialog.suggestions[0].ref, hcmcRef);
+    assert.deepEqual(
+      dialog.questions.map((q) => q.label),
+      ['First name', 'Last name', 'Location (city)'],
+    );
+    assert.equal(dialog.unknownControls.some((c) => c === 'role:listbox' || c === 'role:option' || c === 'role:button'), false);
+    assert.equal(
+      dialog.unknownControlDetails.some((d) => ['listbox', 'option', 'button'].includes(d.role) || d.tag === 'button'),
+      false,
+    );
+    assert.equal(dialog.outline.summary.unknownControlCount, 3);
+    assert.equal(dialog.screenText.includes('Hanoi, Vietnam'), false);
+
+    const listboxRef = refs.find((r) => r.attrs.role === 'listbox')?.ref;
+    assert.ok(listboxRef);
+    state.get(listboxRef).visible = false;
+    const hiddenDialog = parseEasyApplyDialog(html, state);
+    assert.equal(hiddenDialog.suggestionListOpen, false);
+    assert.deepEqual(hiddenDialog.suggestions, []);
+    assert.equal(hiddenDialog.unknownControls.some((c) => c === 'role:listbox' || c === 'role:option' || c === 'role:button'), false);
+    assert.equal(hiddenDialog.outline.summary.unknownControlCount, 3);
+  }
+
+  {
+    const rogueHtml = onePageFixtureRaw.replace(
+      '</div></div></div></div><div><div><hr role="presentation"><footer>',
+      '<div role="listbox"><div role="option"><div role="button">Rogue option</div></div></div></div></div></div></div><div><div><hr role="presentation"><footer>',
+    );
+    const { html, refs } = tagAllRefs(rogueHtml);
+    const state = stateFor(refs, { _r_11_: { selected: ['alex@example.com'] }, _r_13_: { selected: ['Vietnam (+84)'] } });
+    const dialog = parseEasyApplyDialog(html, state);
+    assert.equal(dialog.suggestionListOpen, false);
+    assert.deepEqual(dialog.suggestions, []);
+    const unkCheck = dialog.onePageChecks.find((c) => c.name === 'no-unknown-controls');
+    assert.equal(unkCheck.ok, false);
+  }
+
+  {
+    const unsafeHtml = locationStates.contact_open.replace(
+      '<div role="option" aria-selected="false"><div role="button" tabindex="-1">Hanoi, Vietnam</div></div>',
+      '<div role="option" aria-selected="false"><a href="https://evil.example">Hanoi, Vietnam</a></div>',
+    );
+    const { html, refs } = tagAllRefs(unsafeHtml);
+    const state = stateFor(refs, { _r_11_: { selected: ['alex@example.com'] }, _r_13_: { selected: ['Vietnam (+84)'] } });
+    const dialog = parseEasyApplyDialog(html, state);
+    assert.equal(dialog.suggestionListOpen, false);
+    assert.deepEqual(dialog.suggestions, []);
+    assert.ok(dialog.unknownControls.includes('role:listbox'));
   }
 });

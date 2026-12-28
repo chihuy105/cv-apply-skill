@@ -350,6 +350,28 @@ export function linkedinGuardVerdict(info, action, expected = '') {
     return info.tag === 'input' && info.type === 'file' && (info.uploadMarked === true || info.inEasyApply === true) ? null : 'cv-apply refused to upload: the target is not the file input the Upload resume button opened.';
   }
   if (info.inEasyApply !== true) return `cv-apply refused to ${action}: the target is not inside the Easy Apply dialog.`;
+  if (action === 'suggestion') {
+    const expectedText = cleanText(String(expected));
+    const allowedRoleOrButton =
+      info.role === 'option'
+      || (info.role === 'button' && info.tag !== 'a')
+      || (info.tag === 'button' && info.type === 'button');
+    if (
+      info.inFooter !== true
+      && info.dismiss !== true
+      && info.inListbox === true
+      && info.inOption === true
+      && info.inLink !== true
+      && info.hasUnsafeChild !== true
+      && allowedRoleOrButton
+      && !/submit/i.test(`${text} ${aria}`)
+      && Boolean(expectedText)
+      && text === expectedText
+    ) {
+      return null;
+    }
+    return 'cv-apply clicks only the matching suggestion inside the Easy Apply dialog.';
+  }
   if (action === 'fill') {
     const type = String(info.type ?? '').toLowerCase();
     const allowed = info.tag === 'textarea' || (info.tag === 'input' && FILL_TYPES.has(type));
@@ -562,6 +584,11 @@ export function linkedinGuardScript(selector) {
     formSubmit: tag === 'button' ? (element.getAttribute('type') || 'submit').toLowerCase() === 'submit' && Boolean(element.form) : tag === 'input' && /^(submit|image)$/i.test(element.type),
     visible: shown(element),
     disabled: element.disabled === true || element.getAttribute('aria-disabled') === 'true',
+    role: clip(element.getAttribute('role'), 40).toLowerCase(),
+    inListbox: Boolean(element.closest('[role="listbox"]')),
+    inOption: Boolean(element.closest('[role="option"]')),
+    inLink: Boolean(element.closest('a[href]')),
+    hasUnsafeChild: Boolean(element.querySelector('a[href], input, select, textarea, iframe, form, [type="submit"]')),
     toggleLabel: tag === 'input' && (type === 'checkbox' || type === 'radio') ? inspectToggleLabel(element, dialog, easy) : null,
   });
 })()`;
@@ -1497,6 +1524,11 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
 
   const footerButtons = findAll(root, (n) => n.tag === 'button' && Boolean(n.attrs['data-cv-apply-ref']) && Boolean(closest(n, (p) => p.tag === 'footer')));
   const isRefVisible = (ref) => (stateByRef.size === 0 ? true : stateByRef.get(ref)?.visible === true);
+  const isNodeVisible = (node) => {
+    const ref = node.attrs['data-cv-apply-ref'] ?? '';
+    if (ref && stateByRef.has(ref)) return stateByRef.get(ref)?.visible === true;
+    return !('hidden' in node.attrs) && cleanText(node.attrs['aria-hidden'] ?? '').toLowerCase() !== 'true';
+  };
   const isRefDisabled = (ref) => stateByRef.get(ref)?.disabled === true;
   const isNodeDisabled = (node) => {
     const ref = node.attrs['data-cv-apply-ref'] ?? '';
@@ -1767,6 +1799,7 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
   )) {
     const ref = ctrl.attrs['data-cv-apply-ref'];
     if (claimedRefs.has(ref)) continue;
+    if (closest(ctrl, (n) => cleanText(n.attrs.role ?? '').toLowerCase() === 'listbox')) continue;
     const type = ctrl.tag === 'input' ? cleanText(ctrl.attrs.type ?? 'text').toLowerCase() || 'text' : ctrl.tag;
     if (ctrl.tag === 'input' && SKIP_TEXT_INPUTS.has(type)) continue;
 
@@ -1859,6 +1892,28 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
       onScreen = stateByRef.get(ref)?.value ?? '';
     }
 
+    const firstRole = cleanText(first.attrs.role ?? '').toLowerCase();
+    const autoComplete = cleanText(first.attrs['aria-autocomplete'] ?? '').toLowerCase();
+    const hasPopup = cleanText(first.attrs['aria-haspopup'] ?? '').toLowerCase();
+    const hasControlsOrOwns = Boolean(cleanText(first.attrs['aria-controls'] ?? '') || cleanText(first.attrs['aria-owns'] ?? ''));
+    const hasTypeaheadHint = /typeahead/i.test(`${first.attrs.id ?? ''} ${first.attrs.name ?? ''} ${focusKey} ${first.attrs.componentkey ?? ''}`);
+    const hasStatusSibling = Boolean(
+      first.parent && first.parent.children.some((sib) => sib !== first && cleanText(sib.attrs?.role ?? '').toLowerCase() === 'status'),
+    );
+    const suggestionList =
+      kind === 'text'
+      && !multiline
+      && (
+        firstRole === 'combobox'
+        || autoComplete === 'list'
+        || autoComplete === 'both'
+        || hasPopup === 'listbox'
+        || 'aria-expanded' in first.attrs
+        || hasControlsOrOwns
+        || hasTypeaheadHint
+        || hasStatusSibling
+      );
+
     const descIds = fieldDescribedByIds(controls, groupEl);
     const notes = collectNotes(groupEl, descIds, byId);
     questionFields.push({ key, label, controls, descIds });
@@ -1869,11 +1924,89 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
       required,
       kind,
       multiline,
+      suggestionList,
       options,
       controls: mappedControls,
       onScreen,
       notes,
     });
+  }
+
+  const hasTextQuestion = questions.some((q) => q.kind === 'text');
+  const suggestions = [];
+  let suggestionListOpen = false;
+  const suggestionListboxes = new Set();
+  const isSubmitButtonNode = (n) => {
+    if (n.tag !== 'button' && cleanText(n.attrs.role ?? '').toLowerCase() !== 'button') return false;
+    if (cleanText(n.attrs.type ?? '').toLowerCase() === 'submit') return true;
+    return /submit/i.test(`${textOf(n)} ${cleanText(n.attrs['aria-label'] ?? '')}`);
+  };
+  const isRecognisedSuggestionListbox = (listbox) => {
+    if (!hasTextQuestion) return false;
+    for (const d of findAll(listbox, (node) => node !== listbox)) {
+      if (d.tag === 'input' || d.tag === 'select' || d.tag === 'textarea' || d.tag === 'fieldset' || d.tag === 'iframe' || d.tag === 'form') {
+        return false;
+      }
+      if (d.tag === 'a' && 'href' in d.attrs) return false;
+      if ('contenteditable' in d.attrs && cleanText(d.attrs.contenteditable).toLowerCase() !== 'false') return false;
+      if (isSubmitButtonNode(d)) return false;
+      const dRole = cleanText(d.attrs.role ?? '').toLowerCase();
+      const isInteractive = d.tag === 'button' || Boolean(dRole && (INTERACTIVE_ROLES.has(dRole) || dRole === 'radiogroup' || dRole === 'searchbox'));
+      if (!isInteractive) continue;
+      if (dRole === 'option') continue;
+      if ((d.tag === 'button' || dRole === 'button') && closest(d.parent, (p) => p !== listbox && cleanText(p.attrs.role ?? '').toLowerCase() === 'option')) {
+        continue;
+      }
+      return false;
+    }
+    return true;
+  };
+  for (const listbox of findAll(
+    root,
+    (n) =>
+      cleanText(n.attrs.role ?? '').toLowerCase() === 'listbox'
+      && !closest(n.parent, (p) => cleanText(p.attrs.role ?? '').toLowerCase() === 'listbox' || p.tag === 'footer' || p.tag === 'header'),
+  )) {
+    if (!isRecognisedSuggestionListbox(listbox)) continue;
+    suggestionListboxes.add(listbox);
+    allowedOnePageNodes.add(listbox);
+    const optionNodes = findAll(listbox, (d) => d !== listbox && cleanText(d.attrs.role ?? '').toLowerCase() === 'option');
+    for (const optNode of optionNodes) {
+      allowedOnePageNodes.add(optNode);
+      for (const btnNode of findAll(
+        optNode,
+        (d) => d !== optNode && (d.tag === 'button' || cleanText(d.attrs.role ?? '').toLowerCase() === 'button') && !isSubmitButtonNode(d),
+      )) {
+        allowedOnePageNodes.add(btnNode);
+      }
+    }
+    if (!isNodeVisible(listbox)) continue;
+    suggestionListOpen = true;
+    for (const optNode of optionNodes) {
+      if (!isNodeVisible(optNode)) continue;
+      const btnCandidates = findAll(
+        optNode,
+        (d) =>
+          d !== optNode
+          && (d.tag === 'button' || cleanText(d.attrs.role ?? '').toLowerCase() === 'button')
+          && !isSubmitButtonNode(d)
+          && Boolean(d.attrs['data-cv-apply-ref'])
+          && isNodeVisible(d),
+      );
+      const clickNode = btnCandidates.length === 1 ? btnCandidates[0] : optNode;
+      const clickRef = clickNode.attrs['data-cv-apply-ref'] ?? '';
+      const optionText = textOf(optNode);
+      const disabled = isNodeDisabled(optNode) || (clickNode !== optNode && isNodeDisabled(clickNode));
+      if (optionText && clickRef && !disabled) {
+        suggestions.push({
+          ref: clickRef,
+          optionRef: optNode.attrs['data-cv-apply-ref'] ?? '',
+          text: optionText,
+          selected: cleanText(optNode.attrs['aria-selected'] ?? '').toLowerCase() === 'true',
+          listboxId: listbox.attrs.id ?? '',
+        });
+      }
+    }
   }
 
   const allFields = [
@@ -2072,6 +2205,7 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
     ? textOf(
         screen,
         (n) =>
+          suggestionListboxes.has(n) ||
           n.attrs.role === 'status' ||
           'aria-live' in n.attrs ||
           isToastsTitle(n) ||
@@ -2186,6 +2320,8 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
     resume,
     follow,
     questions,
+    suggestions,
+    suggestionListOpen,
     unknownControls,
     unknownControlDetails,
     onePageChecks,

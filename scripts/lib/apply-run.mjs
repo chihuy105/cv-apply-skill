@@ -29,6 +29,7 @@ import {
   placeSearches,
   readAshbyField,
   readField,
+  resolvePlaceTarget,
   revealedField,
   screenHash,
   submitOutcome,
@@ -645,13 +646,13 @@ function exactOptions(text) {
   return (options) => options.filter((option) => cleanText(option.text) === wanted);
 }
 
-function waitForMenuOption(browser, choose, limits) {
+function waitForMenuOption(browser, choose, limits, read = () => browser.read()) {
   let waited = 0;
-  let snap = browser.read();
+  let snap = read();
   while (choose(snap.menuOptions).length === 0 && waited < limits.suggestMs) {
     browser.wait(limits.pollMs);
     waited += limits.pollMs;
-    snap = browser.read();
+    snap = read();
   }
   return { snap, hits: choose(snap.menuOptions) };
 }
@@ -681,34 +682,50 @@ function clickMenuOption(browser, hit, choose, reopen, limits) {
   }
 }
 
-function suggestionsShown(browser, wanted, enter, limits, snap) {
+function suggestionsShown(browser, wanted, enter, limits, snap, read = () => browser.read()) {
   const head = wanted.split(',')[0].trim();
   if (snap.menuOptions.length > 0 || !head || head === wanted) return snap.menuOptions;
   enter(head);
   let waited = 0;
-  let next = browser.read();
+  let next = read();
   while (next.menuOptions.length === 0 && waited < limits.suggestMs) {
     browser.wait(limits.pollMs);
     waited += limits.pollMs;
-    next = browser.read();
+    next = read();
   }
   return next.menuOptions;
 }
 
-function pickSuggestion(browser, field, selector, limits, { clickToOpen = false } = {}) {
-  const wanted = cleanText(String(field.value));
-  const enter = (text) => browser.fill(selector, text);
-  enter(String(field.value));
-  const choose = exactOptions(wanted);
-  const { snap, hits } = waitForMenuOption(browser, choose, limits);
-  if (hits.length !== 1 || !hits[0].id) {
-    const shown = suggestionsShown(browser, wanted, enter, limits, snap);
-    throw new FormStop('mismatch', `"${field.label}" has no single suggestion that matches "${wanted}"; set the applicant location to one of the suggestions the site shows.`, { pageText: shown.slice(0, 5).map((option) => option.text).join(' | ').slice(0, 300) });
+function pickSuggestion(browser, field, selector, limits, options = {}) {
+  const {
+    clickToOpen = false,
+    wanted = cleanText(String(field.value)),
+    enter = (text) => browser.fill(selector, text),
+    read = () => browser.read(),
+    choose = exactOptions(wanted),
+    optionKey = (option) => option?.id,
+    noMatchMessage = () => `"${field.label}" has no single suggestion that matches "${wanted}"; set the applicant location to one of the suggestions the site shows.`,
+    fallbackHead = true,
+    selectOption = null,
+    skipEnter = false,
+  } = options;
+  if (!skipEnter) enter(String(field.value));
+  const { snap, hits } = waitForMenuOption(browser, choose, limits, read);
+  if (hits.length !== 1 || !optionKey(hits[0])) {
+    const shown = fallbackHead ? suggestionsShown(browser, wanted, enter, limits, snap, read) : snap.menuOptions;
+    throw new FormStop('mismatch', noMatchMessage(shown), {
+      pageText: shown.slice(0, 5).map((option) => option.text).join(' | ').slice(0, 300),
+    });
   }
-  clickMenuOption(browser, hits[0], choose, (closed) => {
-    if (closed && clickToOpen) browser.click(selector);
-    enter(String(field.value));
-  }, limits);
+  if (selectOption) {
+    selectOption(hits[0]);
+  } else {
+    clickMenuOption(browser, hits[0], choose, (closed) => {
+      if (closed && clickToOpen) browser.click(selector);
+      enter(String(field.value));
+    }, limits);
+  }
+  return hits[0];
 }
 
 function pickLeverPlace(browser, field, selector, limits) {
@@ -1928,7 +1945,25 @@ function nonReviewPageStop(dialog, { home = null, id = null, now = null, pageInd
   });
 }
 
-function linkedInQuestionMatches(question, field) {
+const LINKEDIN_EXACT_LOCATION_PROMPTS = new Set([
+  'where are you located',
+  'where are you currently located',
+  'where are you based',
+  'where are you currently based',
+  'where do you live',
+  'where do you currently live',
+]);
+
+function isLinkedInLocationQuestion(label) {
+  const norm = cleanText(String(label ?? '')).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  if (!/\b(?:location|city)\b/.test(norm) && !LINKEDIN_EXACT_LOCATION_PROMPTS.has(norm)) return false;
+  return !/\b(?:relocat|commut|travel|zip|postal|street|sponsor|authoriz|authoris|visa|country code)\b/.test(norm);
+}
+
+function linkedInQuestionMatches(question, field, expectedOverride = undefined) {
+  if (expectedOverride !== undefined) {
+    return cleanText(String(question.onScreen ?? '')) === cleanText(String(expectedOverride));
+  }
   if (field.value === null) {
     if (question.kind === 'multi-choice') return Array.isArray(question.onScreen) && question.onScreen.length === 0;
     if (question.kind === 'checkbox') return question.onScreen === false;
@@ -2337,6 +2372,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
     let observedLinkedInOwnEmail = undefined;
     let unsavable = false;
     const rows = new Map();
+    const pickedByKey = new Map();
     let resumeShown = false;
     let confirmUploaded = null;
     const firstNotesByKey = new Map();
@@ -2516,6 +2552,57 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
       throw new FormStop('error', message, { progress: isKnown ? undefined : 'partial', pageText: pageErr });
     };
 
+    const pickLinkedInLocationSuggestion = (question, field, { skipEnter = false } = {}) => {
+      const targetPlace = resolvePlaceTarget(field.value, ctx.plan.applicant?.location);
+      const readSuggestions = () => {
+        model = readChecked();
+        if (!model.dialog) throw new FormStop('error', 'The Easy Apply dialog closed unexpectedly.');
+        return { menuOptions: model.dialog.suggestions ?? [], model };
+      };
+      const picked = pickSuggestion(browser, field, question.controls[0].ref, limits, {
+        wanted: targetPlace,
+        enter: (text) => browser.fill(question.controls[0].ref, text),
+        read: readSuggestions,
+        choose: (options) => {
+          const hit = choosePlace(options, targetPlace);
+          return hit && hit.ref ? [hit] : [];
+        },
+        optionKey: (option) => option?.ref,
+        noMatchMessage: () => placeQuestion(field.label, targetPlace),
+        fallbackHead: false,
+        skipEnter,
+        selectOption: (hit) => {
+          browser.wait(300 + Math.floor(random() * 600));
+          browser.press(hit.ref, 'suggestion', hit.text);
+        },
+      });
+      browser.wait(300 + Math.floor(random() * 600));
+      let waited = 0;
+      let listClosed = false;
+      let valueMatches = false;
+      let updated = null;
+      while (true) {
+        model = readChecked();
+        if (!model.dialog) throw new FormStop('error', 'The Easy Apply dialog closed unexpectedly.');
+        updated = model.dialog.questions.find((q) => q.key === question.key) ?? null;
+        listClosed = model.dialog.suggestionListOpen !== true && (model.dialog.suggestions ?? []).length === 0;
+        valueMatches = cleanText(String(updated?.onScreen ?? '')) === cleanText(picked.text);
+        if (listClosed && valueMatches) break;
+        if (waited >= limits.suggestMs) break;
+        browser.wait(limits.pollMs);
+        waited += limits.pollMs;
+      }
+      if (!listClosed) {
+        throw new FormStop('mismatch', `"${field.label}" kept its suggestion list open after picking "${picked.text}" on LinkedIn.`, {
+          pageText: (model.dialog.suggestions ?? []).slice(0, 5).map((option) => option.text).join(' | ').slice(0, 300),
+        });
+      }
+      if (!valueMatches) {
+        throw new FormStop('mismatch', `"${field.label}" shows "${cleanText(String(updated?.onScreen ?? ''))}" on LinkedIn, not "${picked.text}".`);
+      }
+      pickedByKey.set(field.fieldKey, picked.text);
+    };
+
     const applyLinkedInQuestion = (question, field, dialog) => {
       if (field.value === null) {
         if (question.kind === 'text' || question.kind === 'number') {
@@ -2534,6 +2621,21 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
           throw new FormStop('mismatch', `LinkedIn filled in "${field.label}", and cv-apply cannot clear it; save an answer for it with question answer, then run apply prepare and apply fill again.`);
         }
         return false;
+      }
+      if (question.kind === 'text' && !question.multiline && isLinkedInLocationQuestion(question.label)) {
+        if (question.suggestionList === true) {
+          pickLinkedInLocationSuggestion(question, field, { skipEnter: false });
+          return 'settled';
+        }
+        browser.fill(question.controls[0].ref, String(field.value));
+        browser.wait(300 + Math.floor(random() * 600));
+        model = readChecked();
+        if (!model.dialog) throw new FormStop('error', 'The Easy Apply dialog closed unexpectedly.');
+        if (model.dialog.suggestionListOpen === true || (model.dialog.suggestions ?? []).length > 0) {
+          const live = model.dialog.questions.find((q) => q.key === question.key) ?? question;
+          pickLinkedInLocationSuggestion(live, field, { skipEnter: true });
+        }
+        return 'settled';
       }
       if (question.kind === 'text' || question.kind === 'number') {
         if ((question.kind === 'number' || field.kind === 'number') && !valueFitsNumberBox(field.value)) {
@@ -2598,18 +2700,22 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
         }
         if (cur.questions.length === 0) return cur;
 
-        let wrote = false;
+        let needsRead = false;
         for (const question of cur.questions) {
           if (filledKeys.has(question.key)) continue;
-          const field = matchingPlannedField(planMap, question);
-          if (applyLinkedInQuestion(question, field, cur)) {
+          const liveQuestion = (model.dialog?.questions ?? []).find((item) => item.key === question.key) ?? question;
+          const field = matchingPlannedField(planMap, liveQuestion);
+          const outcome = applyLinkedInQuestion(liveQuestion, field, cur);
+          if (outcome === 'settled') {
+            needsRead = false;
+          } else if (outcome) {
             browser.wait(300 + Math.floor(random() * 600));
-            wrote = true;
+            needsRead = true;
           }
-          filledKeys.add(question.key);
+          filledKeys.add(liveQuestion.key);
         }
 
-        if (wrote) model = readChecked();
+        if (needsRead) model = readChecked();
         const after = model.dialog;
         if (!after) throw new FormStop('error', 'The Easy Apply dialog closed unexpectedly.');
         const extra = after.questions.filter((item) => !matchingPlannedField(planMap, item));
@@ -2628,14 +2734,23 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
             continue;
           }
           const field = matchingPlannedField(planMap, question);
-          if (!linkedInQuestionMatches(question, field)) {
+          const expectedValue = pickedByKey.get(field.fieldKey);
+          if (!linkedInQuestionMatches(question, field, expectedValue)) {
             const shown = Array.isArray(question.onScreen) ? question.onScreen.join(', ') : String(question.onScreen ?? '');
-            throw new FormStop('mismatch', `"${field.label}" shows "${shown}" on LinkedIn, not "${field.value === null ? '' : field.value}".`);
+            const wantedText = expectedValue !== undefined ? expectedValue : (field.value === null ? '' : field.value);
+            throw new FormStop('mismatch', `"${field.label}" shows "${shown}" on LinkedIn, not "${wantedText}".`);
           }
           rows.set(field.fieldKey, question.onScreen);
         }
         cur = after;
-        if (!hasPending) return cur;
+        if (!hasPending) {
+          if (after.suggestionListOpen === true || (after.suggestions ?? []).length > 0) {
+            throw new FormStop('mismatch', 'The Easy Apply dialog still has an open suggestion list before moving on.', {
+              pageText: (after.suggestions ?? []).slice(0, 5).map((option) => option.text).join(' | ').slice(0, 300),
+            });
+          }
+          return cur;
+        }
         if (pass + 1 >= maxPasses) {
           throw new FormStop('error', 'The Easy Apply page kept revealing new questions without settling.');
         }
@@ -3399,7 +3514,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
         const reviewRows = plannedNonFile.map((field) => ({
           fieldKey: field.fieldKey,
           label: labelForReviewRow(field),
-          value: field.value,
+          value: pickedByKey.get(field.fieldKey) ?? field.value,
           origin: field.origin,
           ...(field.note ? { note: field.note } : {}),
           savedAt: field.savedAt ?? null,
