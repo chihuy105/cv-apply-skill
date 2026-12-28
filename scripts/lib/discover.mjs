@@ -26,10 +26,10 @@ import { cardEligibleForFallback } from './firm-limits.mjs';
 import { FILTER_KEYS, FILTER_WORDS, MAX_PAGES, PAGE_SIZE, buildSearchUrls, droppedFiltersFromChecks, formatFilterCheck, inspectSearchFilters } from './search-url.mjs';
 import { appliedJobIds, formatRunMarkdown, jobKey, locationHonoured, mergeJobs, parseSearchResults, reconcileJobWorkType } from './jobs.mjs';
 import { closeUnseenJobs, createDuplicateIndex } from './dedupe.mjs';
-import { BOARD_NAME, identifyJobUrl, jobRoutes, SOURCES } from './sources.mjs';
+import { BOARD_NAME, identifyJobUrl, jobRoutes, SOURCES, TOPDEV_CLOSED_MESSAGE, isRetiredSource, sourceLabel } from './sources.mjs';
 import { acceptsBoardDescription, pruneDescriptions, saveBoardDescriptions } from './descriptions.mjs';
 import { boardSources } from './ats.mjs';
-import { emptyItviecPagesResult, pruneFallbackEvidence, vnSources } from './vn-boards.mjs';
+import { emptyItviecPagesResult, pruneFallbackEvidence } from './vn-boards.mjs';
 import {
   MAX_REQUESTED_DETAIL_JOBS,
   classifyLinkedInDetailRun,
@@ -49,7 +49,7 @@ export const DEFAULT_TIMEOUTS = { open: 60000, eval: 120000, close: 15000, other
 export const SETTLE_MS = 2500;
 export const MIN_DELAY_MS = 3000;
 export const DELAY_SPREAD_MS = 4000;
-export const DISCOVER_SOURCES = ['linkedin', 'greenhouse', 'lever', 'ashby', 'itviec', 'topdev'];
+export const DISCOVER_SOURCES = ['linkedin', 'greenhouse', 'lever', 'ashby', 'itviec'];
 export const RUN_ID = /^\d{8}T\d{6}Z(?:-\d{1,2})?$/;
 const NO_SESSION = /no (?:active |running )?(?:browser|session)|not running|not open|no such session|session not found/i;
 const PROFILE_IN_USE = /SingletonLock|ProcessSingleton|profile (?:directory )?is (?:already )?in use/i;
@@ -259,7 +259,7 @@ export function newRunSummary({ startedAt, pages, headed, profileIds, browser })
 }
 
 export function newSourceEntry(source) {
-  return { source, label: SOURCES[source].label, status: 'ok', complete: false, reason: null, found: 0, new: 0, seenAgain: 0, reposts: 0, blocked: 0, closed: 0 };
+  return { source, label: sourceLabel(source), status: 'ok', complete: false, reason: null, found: 0, new: 0, seenAgain: 0, reposts: 0, blocked: 0, closed: 0 };
 }
 
 export function newProfileEntry(profile) {
@@ -340,6 +340,7 @@ export function parseSourceKeys(raw) {
   if (!Array.isArray(raw) || raw.length === 0) return null;
   const selected = new Set();
   for (const key of raw) {
+    if (isRetiredSource(key)) throw new UserError(TOPDEV_CLOSED_MESSAGE);
     if (!DISCOVER_SOURCES.includes(key)) throw new UserError(`--source must be one of: ${DISCOVER_SOURCES.join(', ')}.`);
     selected.add(key);
   }
@@ -1215,24 +1216,18 @@ export async function discover({
       if (wanted.has(key) && !boards.some((board) => board.source === key)) throw new UserError(`No ${SOURCES[key].label} job board is listed; add one with board add, or leave out --source ${key}.`);
     }
     const onSources = new Set(listSources(config).filter(({ on }) => on).map(({ source }) => source));
-    for (const key of ['itviec', 'topdev']) {
-      if (wanted.has(key) && !onSources.has(key)) throw new UserError(`${SOURCES[key].label} is turned off; turn it on with source on ${key}, or leave out --source ${key}.`);
+    if (wanted.has('itviec') && !onSources.has('itviec')) {
+      throw new UserError(`${SOURCES.itviec.label} is turned off; turn it on with source on itviec, or leave out --source itviec.`);
     }
   }
-  const enabledVnSources = listSources(config).filter(({ source, on }) => on && (wanted === null || wanted.has(source)));
-  const itviecSkipped = enabledVnSources.some(({ source }) => source === 'itviec');
-  const activeVnSources = enabledVnSources.filter(({ source }) => source !== 'itviec');
-  const browserReady = Boolean(agentBrowserVersion) && compareVersions(agentBrowserVersion, MIN_AGENT_BROWSER) >= 0;
-  const browserReason = !agentBrowserVersion
-    ? 'agent-browser is not installed, and TopDev is read through it; do setup step 4 first.'
-    : `agent-browser ${agentBrowserVersion} is older than ${MIN_AGENT_BROWSER}, and TopDev is read through it; run agent-browser upgrade (setup step 4).`;
-  if (!wantLinkedIn && boards.length === 0 && activeVnSources.length === 0 && !itviecSkipped) throw new UserError('There is nothing to read: no source was chosen that has something to read.');
+  const itviecSkipped = listSources(config).some(({ source, on }) => source === 'itviec' && on && (wanted === null || wanted.has('itviec')));
+  if (!wantLinkedIn && boards.length === 0 && !itviecSkipped) throw new UserError('There is nothing to read: no source was chosen that has something to read.');
   let linkedinBlockedGate = null;
   if (wantLinkedIn) {
     const pendingDoc = readOptionalDocument(home, 'pending');
     const gate = checkLinkedInAccessGate(normalizeLimits(pendingDoc.limits), { now: clock().toISOString(), timeZone, kind: 'discover' });
     if (!gate.ok) {
-      const hasOtherSources = boards.length > 0 || activeVnSources.length > 0;
+      const hasOtherSources = boards.length > 0;
       const explicitLinkedIn = wanted !== null && wanted.has('linkedin');
       if (!hasOtherSources || explicitLinkedIn) throw new UserError(gate.reason);
       linkedinBlockedGate = gate;
@@ -1241,10 +1236,8 @@ export async function discover({
   return withRunLock(home, async () => {
     const summary = newRunSummary({ startedAt: clock().toISOString(), pages: pageCount, headed, profileIds: selected.map((profile) => profile.id), browser: 'agent-browser' });
     const linkedinOwnsBrowser = wantLinkedIn && !linkedinBlockedGate;
-    const readyVnSources = browserReady ? activeVnSources.map(({ source }) => source) : [];
-    const browserSites = [...(linkedinOwnsBrowser ? ['linkedin'] : []), ...readyVnSources];
-    const preflightProfiles = new Map(browserSites.map((site) => [site, siteBrowserProfile(home, site, config, { create: false })]));
-    const browser = linkedinOwnsBrowser ? browserFactory({ ...preflightProfiles.get('linkedin'), headed }) : null;
+    const linkedinProfile = linkedinOwnsBrowser ? siteBrowserProfile(home, 'linkedin', config, { create: false }) : null;
+    const browser = linkedinProfile ? browserFactory({ ...linkedinProfile, headed }) : null;
     const computeDetailLimits = () =>
       linkedinOwnsBrowser
         ? linkedinDetailToday({ config, applications: readDocument(home, 'applications'), pending: readOptionalDocument(home, 'pending'), now: clock().toISOString(), timeZone })
@@ -1345,25 +1338,6 @@ export async function discover({
     const sources = [
       ...(wantLinkedIn ? [linkedin] : []),
       ...boardSources({ boards, profiles: selected, summary, fetchImpl, sleep }),
-      ...vnSources({
-        activeSources: activeVnSources,
-        profiles: selected,
-        summary,
-        createBrowser: (source) => {
-          const profile = siteBrowserProfile(home, source, config);
-          return browserFactory({ ...profile, headed });
-        },
-        browserReady,
-        browserReason,
-        fetchImpl,
-        sleep,
-        now: () => clock().getTime(),
-        random,
-        home,
-        runBase: runBaseOf(summary.startedAt),
-        pages: pageCount,
-        headed,
-      }),
       ...(itviecSkipped ? [itviecSkipSource] : []),
     ];
     try {

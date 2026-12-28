@@ -12,7 +12,27 @@ export const SOURCES = {
 };
 
 export const JOB_SOURCES = Object.keys(SOURCES);
-export const VN_SOURCES = ['itviec', 'topdev'];
+export const VN_SOURCES = ['itviec'];
+export const RETIRED_SOURCES = {
+  topdev: { label: 'TopDev' },
+};
+export const KNOWN_JOB_SOURCES = [...new Set([...JOB_SOURCES, ...Object.keys(RETIRED_SOURCES)])];
+export const TOPDEV_CLOSED_MESSAGE = 'TopDev has closed and moved to Saramin, which cv-apply does not support; use LinkedIn, ITviec, or Greenhouse, Lever, or Ashby job boards instead.';
+
+export function isRetiredSource(source) {
+  return typeof source === 'string' && Object.hasOwn(RETIRED_SOURCES, source.trim().toLowerCase());
+}
+
+export function isKnownJobSource(source) {
+  return typeof source === 'string' && KNOWN_JOB_SOURCES.includes(source);
+}
+
+export function sourceLabel(source) {
+  if (typeof source !== 'string') return String(source ?? '');
+  if (Object.hasOwn(SOURCES, source)) return SOURCES[source].label;
+  if (Object.hasOwn(RETIRED_SOURCES, source)) return RETIRED_SOURCES[source].label;
+  return source;
+}
 
 const MAX_URL = 2000;
 const TRACKING_PARAM = /^(?:utm_.+|gclid|fbclid|msclkid)$/i;
