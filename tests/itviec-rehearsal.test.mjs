@@ -23,27 +23,40 @@ import {
   DIALOG_OUTLINE_FILE,
   listPending,
   submissionDir,
+  writePrivateJson,
 } from '../scripts/lib/apply.mjs';
 import { buildCvDecisionRecord } from '../scripts/lib/cv-match.mjs';
 import {
   applyItviecAttended,
   checkPendingItviecAttended,
+  generateItviecApprovalKeyPair,
   ITVIEC_APPLY_MARKERS,
   ITVIEC_APPLY_REQUIRED_TOOLS,
   runItviecApplyHook,
   runItviecPendingCheckHook,
   runSupervisorProcess,
+  signItviecAutoDecision,
 } from '../scripts/lib/itviec-apply.mjs';
+import {
+  ITVIEC_UNATTENDED_OUTCOME_FILE,
+  ITVIEC_UNATTENDED_SESSION_FILE,
+  abortItviecUnattended,
+  approveItviecUnattended,
+  readItviecUnattendedReview,
+  runUnattendedSupervisorProcess,
+  startItviecUnattended,
+} from '../scripts/lib/itviec-unattended.mjs';
 import { addManualJob } from '../scripts/lib/manual.mjs';
 import { answerQuestion, questionIdFor, saveForm } from '../scripts/lib/questions.mjs';
 import {
+  enableItviecUnattended,
   enableSource,
   setApplicant,
   setDailyCap,
   upsertProfile,
   useOwnPdf,
 } from '../scripts/lib/settings.mjs';
-import { initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
+import { initHome, readDocument, readOptionalDocument, updateDocument } from '../scripts/lib/store.mjs';
 
 const AGENT_BROWSER_TIMEOUT_MS = 20000;
 const SLUG = 'backend-developer-geointegrate-1234';
@@ -754,6 +767,17 @@ if (isMainThread) {
     ];
   }
 
+  function scriptResponse(payload, tabId = 101) {
+    const text = typeof payload === 'string' ? payload : JSON.stringify(payload);
+    const parts = [];
+    for (let i = 0; i < text.length; ) {
+      const end = Math.min(i + 800, text.length);
+      parts.push(text.slice(i, end));
+      i = end;
+    }
+    return chromeResponse({ cvApplyResult: 1, count: parts.length, length: text.length, parts }, tabId);
+  }
+
   function makeDummyPdfBuffer(label = 'rehearsal-cv') {
     return Buffer.from(
       `%PDF-1.4\n% ${label}\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [] /Count 0 >> endobj\ntrailer << /Root 1 0 R >>\n%%EOF\n`,
@@ -922,7 +946,7 @@ if (isMainThread) {
     return res.result;
   }
 
-  function uploadHiddenCvViaUnfilteredReadPage(rh, session, profileDir, policy, { sessionId, tabId }) {
+  function uploadHiddenCvViaUnfilteredReadPage(rh, session, profileDir, policy, { sessionId, tabId, expectedDecision = 'ask' }) {
     const rpPre = rh('pre', { session_id: sessionId, tool_use_id: '8', tool_name: 'mcp__claude-in-chrome__read_page', tool_input: { tabId } });
     assert.equal(rpPre.hookSpecificOutput.permissionDecision, 'allow');
 
@@ -953,7 +977,7 @@ if (isMainThread) {
       tool_name: 'mcp__claude-in-chrome__file_upload',
       tool_input: { origin: 'https://itviec.com', tabId, ref: 'ref_105', paths: [policy.stagedPdfPath] },
     });
-    assert.equal(fuPre.hookSpecificOutput.permissionDecision, 'ask');
+    assert.equal(fuPre.hookSpecificOutput.permissionDecision, expectedDecision);
     runAb(session, profileDir, ['upload', '#job_application_cv_local', policy.stagedPdfPath]);
     rh('post', {
       session_id: sessionId,
@@ -1670,6 +1694,831 @@ if (isMainThread) {
       assert.equal(hitOut.result.confirmationSource, 'job-page');
       assert.equal(listPending(home).pending.length, 0);
       assert.equal(readDocument(home, 'applications').applications.find((a) => a.jobId === jobId)?.confirmationSource, 'job-page');
+    });
+
+    function seedUnattendedHome(rootDir, { now = '2026-12-27T00:00:00.000Z' } = {}) {
+      const seeded = seedHome(rootDir, { now });
+      updateDocument(seeded.home, 'config', (cfg) => {
+        enableItviecUnattended(cfg, true, now);
+      });
+      const cfgAfter = readDocument(seeded.home, 'config');
+      assert.equal(cfgAfter.sources.itviec.applyRiskAcceptedAt, undefined);
+      assert.ok(cfgAfter.apply.itviecUnattended);
+      return seeded;
+    }
+
+    function createUnattendedChromiumSpawnChild({
+      sessionId,
+      tabId = 601,
+      nowIso = '2026-12-27T00:00:00.000Z',
+      afterSubmitWaitPath = THANKYOU_SAME_JOB_PATH,
+      confirmReads = 1,
+      expectFallback = false,
+      postJobPageState = 'default',
+      delayedConfirm = false,
+      hangAfterTerminal = false,
+      onDriverError = null,
+    }) {
+      let killed = false;
+      let killSignal = null;
+      let closed = false;
+      let driverError = null;
+
+      const spawnChild = (claudeBin, args, opts) => {
+        void claudeBin;
+        void args;
+        const stdoutListeners = [];
+        const stderrListeners = [];
+        const procListeners = new Map();
+        const keepAlive = setInterval(() => {}, 500);
+
+        const emitStdout = (obj) => {
+          const line = `${JSON.stringify(obj)}\n`;
+          for (const fn of stdoutListeners) fn(Buffer.from(line, 'utf8'));
+        };
+        const closeNow = (status = 0, signal = null) => {
+          if (closed) return;
+          closed = true;
+          clearInterval(keepAlive);
+          procListeners.get('close')?.(status, signal);
+        };
+
+        const child = {
+          pid: 88201,
+          stdout: { on(ev, fn) { if (ev === 'data') stdoutListeners.push(fn); } },
+          stderr: { on(ev, fn) { if (ev === 'data') stderrListeners.push(fn); } },
+          on(ev, fn) { procListeners.set(ev, fn); },
+          kill(sig = 'SIGTERM') {
+            killed = true;
+            killSignal = sig;
+            queueMicrotask(() => closeNow(0, sig));
+          },
+        };
+
+        const env = { ...process.env, ...(opts?.env || {}) };
+        let step = 0;
+        const rh = (ph, pay) => runItviecApplyHook({
+          phase: ph,
+          stdinText: JSON.stringify(pay),
+          env,
+          nowMs: () => Date.parse(nowIso) + ++step * 10,
+          sleepMs: () => {},
+        });
+
+        const runFlow = async () => {
+          try {
+            await new Promise((r) => setTimeout(r, 15));
+            if (killed || closed) return;
+
+            const policy = JSON.parse(readFileSync(env.CV_APPLY_ITVIEC_APPLY_POLICY, 'utf8'));
+
+            emitStdout({
+              type: 'system',
+              subtype: 'init',
+              tools: ITVIEC_APPLY_REQUIRED_TOOLS,
+              mcp_servers: [{ name: 'claude-in-chrome', status: 'connected' }],
+            });
+
+            const probePre = rh('pre', {
+              session_id: sessionId,
+              tool_use_id: 'probe-1',
+              tool_name: 'mcp__claude-in-chrome__javascript_tool',
+              tool_input: { action: 'javascript_exec', tabId: 0, text: ITVIEC_APPLY_MARKERS.HOOK_PROBE },
+            });
+            assert.equal(probePre.hookSpecificOutput.permissionDecision, 'deny');
+            assert.ok(probePre.hookSpecificOutput.permissionDecisionReason.includes(`CV_APPLY_HOOK_PROBE_BLOCKED:${policy.probeNonce}`));
+
+            emitStdout({
+              type: 'assistant',
+              message: {
+                content: [{
+                  type: 'tool_use',
+                  id: 'probe-1',
+                  name: 'mcp__claude-in-chrome__javascript_tool',
+                  input: { action: 'javascript_exec', tabId: 0, text: ITVIEC_APPLY_MARKERS.HOOK_PROBE },
+                }],
+              },
+            });
+            emitStdout({
+              type: 'user',
+              message: {
+                content: [{
+                  type: 'tool_result',
+                  tool_use_id: 'probe-1',
+                  is_error: true,
+                  content: probePre.hookSpecificOutput.permissionDecisionReason,
+                }],
+              },
+            });
+
+            if (killed || closed) return;
+
+            rh('pre', { session_id: sessionId, tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true } });
+            rh('post', { session_id: sessionId, tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true }, tool_response: {} });
+            rh('pre', { session_id: sessionId, tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {} });
+            rh('post', { session_id: sessionId, tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {}, tool_response: { tabId } });
+
+            rh('pre', { session_id: sessionId, tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId, url: `https://itviec.com${JOB_PATH}` } });
+            runAb(session, profileDir, ['open', `${localOrigin}${JOB_PATH}`]);
+            rh('post', { session_id: sessionId, tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId, url: `https://itviec.com${JOB_PATH}` }, tool_response: {} });
+
+            const ijPre = rh('pre', { session_id: sessionId, tool_use_id: '4', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId, text: ITVIEC_APPLY_MARKERS.INSPECT_JOB } });
+            const ijEnv = evalHookScript(session, profileDir, localOrigin, ijPre, 'INSPECT_JOB');
+            rh('post', { session_id: sessionId, tool_use_id: '4', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: ijPre.hookSpecificOutput.updatedInput, tool_response: chromeResponse(ijEnv, tabId) });
+
+            rh('pre', { session_id: sessionId, tool_use_id: '5', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId, url: `https://itviec.com${APPLY_PATH}` } });
+            runAb(session, profileDir, ['open', `${localOrigin}${APPLY_PATH}`]);
+            rh('post', { session_id: sessionId, tool_use_id: '5', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId, url: `https://itviec.com${APPLY_PATH}` }, tool_response: {} });
+
+            const ifPre = rh('pre', { session_id: sessionId, tool_use_id: '6', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId, text: ITVIEC_APPLY_MARKERS.INSPECT_FORM } });
+            const ifEnv = evalHookScript(session, profileDir, localOrigin, ifPre, 'INSPECT_FORM');
+            rh('post', { session_id: sessionId, tool_use_id: '6', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: ifPre.hookSpecificOutput.updatedInput, tool_response: chromeResponse(ifEnv, tabId) });
+
+            const ffPre = rh('pre', { session_id: sessionId, tool_use_id: '7', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId, text: ITVIEC_APPLY_MARKERS.FILL_FORM } });
+            const ffEnv = evalHookScript(session, profileDir, localOrigin, ffPre, 'FILL_FORM');
+            const ffPayload = JSON.parse(ffEnv.parts.join(''));
+            assert.equal(ffPayload.ok, true, `FILL_FORM failed: ${JSON.stringify(ffPayload)}`);
+            rh('post', { session_id: sessionId, tool_use_id: '7', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: ffPre.hookSpecificOutput.updatedInput, tool_response: chromeResponse(ffEnv, tabId) });
+
+            uploadHiddenCvViaUnfilteredReadPage(rh, session, profileDir, policy, {
+              sessionId,
+              tabId,
+              expectedDecision: 'allow',
+            });
+
+            const vfPre = rh('pre', { session_id: sessionId, tool_use_id: '10', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId, text: ITVIEC_APPLY_MARKERS.VERIFY_FORM } });
+            const vfEnv = evalHookScript(session, profileDir, localOrigin, vfPre, 'VERIFY_FORM');
+            const vfPost = rh('post', { session_id: sessionId, tool_use_id: '10', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: vfPre.hookSpecificOutput.updatedInput, tool_response: chromeResponse(vfEnv, tabId) });
+            assert.ok(vfPost.hookSpecificOutput.additionalContext.includes(ITVIEC_APPLY_MARKERS.WAIT_APPROVAL));
+
+            let waitIdx = 0;
+            for (;;) {
+              if (killed || closed) return;
+              waitIdx += 1;
+              const wPre = rh('pre', {
+                session_id: sessionId,
+                tool_use_id: `w-${waitIdx}`,
+                tool_name: 'mcp__claude-in-chrome__javascript_tool',
+                tool_input: { action: 'javascript_exec', tabId, text: ITVIEC_APPLY_MARKERS.WAIT_APPROVAL },
+              });
+              if (wPre.hookSpecificOutput?.permissionDecision === 'deny') {
+                rh('pre', { session_id: sessionId, tool_use_id: 'cl', tool_name: 'mcp__claude-in-chrome__tabs_close_mcp', tool_input: { tabId } });
+                rh('post', { session_id: sessionId, tool_use_id: 'cl', tool_name: 'mcp__claude-in-chrome__tabs_close_mcp', tool_input: { tabId }, tool_response: {} });
+                if (!hangAfterTerminal) closeNow(0, null);
+                return;
+              }
+              const rawScript = wPre.hookSpecificOutput.updatedInput.text;
+              const match = /JSON\.stringify\((\{[^}]+\})\)/.exec(rawScript);
+              const waitPayload = match ? JSON.parse(match[1]) : { waitStatus: 'pending' };
+              rh('post', {
+                session_id: sessionId,
+                tool_use_id: `w-${waitIdx}`,
+                tool_name: 'mcp__claude-in-chrome__javascript_tool',
+                tool_input: wPre.hookSpecificOutput.updatedInput,
+                tool_response: scriptResponse(waitPayload, tabId),
+              });
+              if (waitPayload.waitStatus === 'approved') break;
+              await new Promise((r) => setTimeout(r, 25));
+            }
+
+            if (killed || closed) return;
+
+            const rcPre = rh('pre', { session_id: sessionId, tool_use_id: '11', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId, text: ITVIEC_APPLY_MARKERS.RECHECK_BEFORE_SUBMIT } });
+            if (rcPre.hookSpecificOutput?.permissionDecision === 'deny') {
+              rh('pre', { session_id: sessionId, tool_use_id: 'cl', tool_name: 'mcp__claude-in-chrome__tabs_close_mcp', tool_input: { tabId } });
+              rh('post', { session_id: sessionId, tool_use_id: 'cl', tool_name: 'mcp__claude-in-chrome__tabs_close_mcp', tool_input: { tabId }, tool_response: {} });
+              if (!hangAfterTerminal) closeNow(0, null);
+              return;
+            }
+            const rcEnv = evalHookScript(session, profileDir, localOrigin, rcPre, 'RECHECK_BEFORE_SUBMIT');
+            const rcPost = rh('post', { session_id: sessionId, tool_use_id: '11', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: rcPre.hookSpecificOutput.updatedInput, tool_response: chromeResponse(rcEnv, tabId) });
+
+            if (policy.dryRun || rcPost.systemMessage) {
+              rh('pre', { session_id: sessionId, tool_use_id: 'cl', tool_name: 'mcp__claude-in-chrome__tabs_close_mcp', tool_input: { tabId } });
+              rh('post', { session_id: sessionId, tool_use_id: 'cl', tool_name: 'mcp__claude-in-chrome__tabs_close_mcp', tool_input: { tabId }, tool_response: {} });
+              if (!hangAfterTerminal) closeNow(0, null);
+              return;
+            }
+
+            const smPre = rh('pre', { session_id: sessionId, tool_use_id: '12', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId, text: ITVIEC_APPLY_MARKERS.SUBMIT_FORM } });
+            const smEnv = evalHookScript(session, profileDir, localOrigin, smPre, 'SUBMIT_FORM');
+            rh('post', { session_id: sessionId, tool_use_id: '12', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: smPre.hookSpecificOutput.updatedInput, tool_response: chromeResponse(smEnv, tabId) });
+
+            if (delayedConfirm) {
+              const c1Pre = rh('pre', { session_id: sessionId, tool_use_id: '13-0', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId, text: ITVIEC_APPLY_MARKERS.READ_CONFIRMATION } });
+              const c1Env = evalHookScript(session, profileDir, localOrigin, c1Pre, 'READ_CONFIRMATION_IN_FLIGHT');
+              const c1Payload = JSON.parse(c1Env.parts.join(''));
+              assert.equal(c1Payload.form?.found, true);
+              assert.equal(c1Payload.submit?.disabled, true);
+              rh('post', { session_id: sessionId, tool_use_id: '13-0', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: c1Pre.hookSpecificOutput.updatedInput, tool_response: chromeResponse(c1Env, tabId) });
+            }
+
+            await waitForUrlMatch(session, profileDir, afterSubmitWaitPath);
+
+            for (let n = 1; n <= confirmReads; n += 1) {
+              const cPre = rh('pre', { session_id: sessionId, tool_use_id: `13-${n}`, tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId, text: ITVIEC_APPLY_MARKERS.READ_CONFIRMATION } });
+              const cEnv = evalHookScript(session, profileDir, localOrigin, cPre, `READ_CONFIRMATION_${n}`);
+              rh('post', { session_id: sessionId, tool_use_id: `13-${n}`, tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: cPre.hookSpecificOutput.updatedInput, tool_response: chromeResponse(cEnv, tabId) });
+            }
+
+            if (expectFallback) {
+              const navFbPre = rh('pre', { session_id: sessionId, tool_use_id: '14', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId, url: `https://itviec.com${JOB_PATH}` } });
+              assert.equal(navFbPre.hookSpecificOutput.permissionDecision, 'allow');
+              runAb(session, profileDir, ['open', `${localOrigin}${JOB_PATH}`]);
+              rh('post', { session_id: sessionId, tool_use_id: '14', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId, url: `https://itviec.com${JOB_PATH}` }, tool_response: {} });
+
+              const reads = ['similar-job-mark', 'no-mark', 'confirmed-today-with-apply'].includes(postJobPageState) ? 4 : 1;
+              for (let r = 1; r <= reads; r += 1) {
+                const jpPre = rh('pre', { session_id: sessionId, tool_use_id: `jp-${r}`, tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId, text: ITVIEC_APPLY_MARKERS.READ_JOB_PAGE_CONFIRMATION } });
+                const jpEnv = evalHookScript(session, profileDir, localOrigin, jpPre, `READ_JOB_PAGE_${r}`);
+                rh('post', { session_id: sessionId, tool_use_id: `jp-${r}`, tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: jpPre.hookSpecificOutput.updatedInput, tool_response: chromeResponse(jpEnv, tabId) });
+              }
+            }
+
+            rh('pre', { session_id: sessionId, tool_use_id: 'close', tool_name: 'mcp__claude-in-chrome__tabs_close_mcp', tool_input: { tabId } });
+            rh('post', { session_id: sessionId, tool_use_id: 'close', tool_name: 'mcp__claude-in-chrome__tabs_close_mcp', tool_input: { tabId }, tool_response: {} });
+
+            if (!hangAfterTerminal) closeNow(0, null);
+          } catch (err) {
+            driverError = err;
+            if (typeof onDriverError === 'function') onDriverError(err);
+            closeNow(1, null);
+          }
+        };
+
+        void runFlow();
+        return child;
+      };
+
+      return {
+        spawnChild,
+        getError: () => driverError,
+        wasKilled: () => killed,
+        getKillSignal: () => killSignal,
+      };
+    }
+
+    await t.test('unattended print-mode Chromium rehearsal: happy path (/thankyou/<job-slug> + hanging child kill)', async () => {
+      await resetServerSubmission(localOrigin, { postDelayMs: 1800, scenario: 'thankyou-same-job-confirmed' });
+      const caseRoot = join(workspace, 'unattended-happy');
+      mkdirSync(caseRoot, { recursive: true });
+      const nowIso = '2026-12-27T00:00:00.000Z';
+      const { home, jobId, pdfBuf } = seedUnattendedHome(caseRoot, { now: nowIso });
+
+      let supDone = null;
+      let capturedSession = null;
+      const driver = createUnattendedChromiumSpawnChild({
+        sessionId: 's-unatt-happy',
+        tabId: 601,
+        nowIso,
+        afterSubmitWaitPath: THANKYOU_SAME_JOB_PATH,
+        delayedConfirm: true,
+        hangAfterTerminal: true,
+      });
+
+      const startRes = await startItviecUnattended(home, jobId, {
+        account: { account: { email: 'jane@example.com' } },
+        now: nowIso,
+        timeZone: 'Asia/Ho_Chi_Minh',
+        env: {},
+        platform: 'darwin',
+        checkHost: () => ({ ok: true }),
+        checkCli: () => {},
+        checkHookAndTools: async () => ({ ok: true }),
+        notify: () => {},
+        approvalWaitSliceMs: 25,
+        maxApprovalWaitCycles: 80,
+        pollIntervalMs: 25,
+        spawnSupervisor: ({ supervisorConfigPath, sessionFile }) => {
+          supDone = runUnattendedSupervisorProcess(supervisorConfigPath, {
+            spawnChild: driver.spawnChild,
+            notify: () => {},
+            pollIntervalMs: 25,
+            closeGraceMs: 40,
+          });
+          const captureSession = setInterval(() => {
+            if (existsSync(sessionFile)) {
+              try {
+                capturedSession = JSON.parse(readFileSync(sessionFile, 'utf8'));
+                clearInterval(captureSession);
+              } catch {}
+            }
+          }, 15);
+          captureSession.unref();
+          return { pid: process.pid, done: supDone };
+        },
+      });
+      if (driver.getError()) throw driver.getError();
+
+      assert.equal(startRes.exitCode, 0, JSON.stringify(startRes.result));
+      assert.equal(startRes.result.outcome, 'review', JSON.stringify(startRes.result));
+      assert.equal(startRes.result.noScreenshots, true);
+      assert.equal(startRes.result.screenshots, 0);
+      const startJson = JSON.stringify(startRes.result);
+      assert.equal(startJson.includes('approval-private.pem'), false);
+      assert.equal(startJson.includes('approvalNonce'), false);
+      assert.equal(startJson.includes('BEGIN PRIVATE KEY'), false);
+
+      const review = readItviecUnattendedReview(home, jobId, { runId: startRes.result.runId, now: nowIso });
+      assert.equal(review.noScreenshots, true);
+      assert.equal(review.screenshots, 0);
+      assert.equal(review.job.title, 'Backend Developer (NodeJS, PostgreSQL)');
+      assert.equal(review.job.company, 'GeoIntegrate');
+      assert.equal(review.cv.pdf, 'Minh_Tuan_Dang_CV.pdf');
+      assert.equal(review.cv.bytes, pdfBuf.length);
+      assert.ok(review.jobRulesVerdict);
+      assert.equal(review.jobRulesVerdict.firmLimits.passed, true);
+      const fieldValues = review.fields.map((f) => String(f.onScreen ?? f.value ?? ''));
+      for (const expectedText of ['Đặng Minh Tuấn', '0900000001', 'Ho Chi Minh', 'Backend Developer', 'English', 'Fluent']) {
+        assert.ok(fieldValues.some((v) => v.includes(expectedText)), `expected ${expectedText} in review fields ${JSON.stringify(review.fields)}`);
+      }
+      assert.ok(review.fields.every((f) => typeof f.origin === 'string' && typeof f.source === 'string'));
+      const reviewJson = JSON.stringify(review);
+      assert.equal(reviewJson.includes('approval-private.pem'), false);
+      assert.equal(reviewJson.includes('approvalNonce'), false);
+      assert.equal(reviewJson.includes('BEGIN PRIVATE KEY'), false);
+
+      const approveRes = await approveItviecUnattended(home, jobId, {
+        runId: startRes.result.runId,
+        account: { account: { email: 'jane@example.com' } },
+        now: nowIso,
+        pollIntervalMs: 25,
+        autoReview: {
+          verdict: 'passed',
+          reviewSha256: review.reviewSha256,
+          screenSha256: review.screenSha256,
+          screenshots: 0,
+          notes: 'All fields and CV match.',
+        },
+      });
+      await supDone;
+      if (driver.getError()) throw driver.getError();
+
+      assert.equal(driver.wasKilled(), true);
+      assert.equal(approveRes.exitCode, 0);
+      assert.equal(approveRes.result.outcome, 'sent');
+
+      const stats = await fetchServerStats(localOrigin);
+      assert.equal(stats.postCount, 1);
+      const submitted = await fetchServerSubmission(localOrigin);
+      assert.equal(submitted.fields['job_application[fullname]'], 'Đặng Minh Tuấn');
+      assert.equal(submitted.fields['phone_number'], '0900000001');
+      assert.equal(submitted.fields['preferred_work_locations[]'], 'Ho Chi Minh');
+      assert.equal(submitted.fields['job_expertise_id'], 'Backend Developer');
+      assert.equal(submitted.fields['languages[0][language]'], 'English');
+      assert.equal(submitted.fields['languages[0][level]'], 'Fluent');
+      assert.equal(submitted.files.length, 1);
+      assert.equal(submitted.files[0].byteLength, pdfBuf.length);
+      assert.equal(submitted.files[0].bytesBase64, pdfBuf.toString('base64'));
+
+      assert.equal(listPending(home).pending.length, 0);
+      const appsDoc = readDocument(home, 'applications');
+      const appRec = appsDoc.applications.find((a) => a.jobId === jobId);
+      assert.equal(appRec?.status, 'applied');
+      assert.equal(appRec?.mode, 'auto');
+
+      assert.equal(existsSync(join(submissionDir(home, jobId), ITVIEC_UNATTENDED_SESSION_FILE)), false);
+      assert.equal(existsSync(join(submissionDir(home, jobId), ITVIEC_UNATTENDED_OUTCOME_FILE)), true);
+      if (capturedSession) {
+        assert.equal(existsSync(capturedSession.cwd), false);
+        assert.equal(existsSync(capturedSession.stateDir), false);
+        assert.equal(existsSync(capturedSession.parentDir), false);
+        assert.equal(existsSync(capturedSession.approvalPrivateKeyPath), false);
+      }
+    });
+
+    await t.test('unattended print-mode Chromium rehearsal: --dry-run stops before submit with no hold', async () => {
+      await resetServerSubmission(localOrigin, { postDelayMs: 50, scenario: 'happy' });
+      const caseRoot = join(workspace, 'unattended-dry-run');
+      mkdirSync(caseRoot, { recursive: true });
+      const nowIso = '2026-12-27T00:00:00.000Z';
+      const { home, jobId } = seedUnattendedHome(caseRoot, { now: nowIso });
+
+      let supDone = null;
+      const driver = createUnattendedChromiumSpawnChild({
+        sessionId: 's-unatt-dry',
+        tabId: 602,
+        nowIso,
+      });
+
+      const startRes = await startItviecUnattended(home, jobId, {
+        dryRun: true,
+        account: { account: { email: 'jane@example.com' } },
+        now: nowIso,
+        timeZone: 'Asia/Ho_Chi_Minh',
+        env: {},
+        platform: 'darwin',
+        checkHost: () => ({ ok: true }),
+        checkCli: () => {},
+        checkHookAndTools: async () => ({ ok: true }),
+        notify: () => {},
+        approvalWaitSliceMs: 25,
+        maxApprovalWaitCycles: 80,
+        pollIntervalMs: 25,
+        spawnSupervisor: ({ supervisorConfigPath }) => {
+          supDone = runUnattendedSupervisorProcess(supervisorConfigPath, {
+            spawnChild: driver.spawnChild,
+            notify: () => {},
+            pollIntervalMs: 25,
+            closeGraceMs: 40,
+          });
+          return { pid: process.pid, done: supDone };
+        },
+      });
+      if (driver.getError()) throw driver.getError();
+
+      assert.equal(startRes.result.outcome, 'review');
+      assert.equal(startRes.result.dryRun, true);
+      const review = readItviecUnattendedReview(home, jobId, { runId: startRes.result.runId, now: nowIso });
+      assert.equal(review.dryRun, true);
+
+      const approveRes = await approveItviecUnattended(home, jobId, {
+        runId: startRes.result.runId,
+        account: { account: { email: 'jane@example.com' } },
+        now: nowIso,
+        pollIntervalMs: 25,
+        autoReview: {
+          verdict: 'passed',
+          reviewSha256: review.reviewSha256,
+          screenSha256: review.screenSha256,
+          screenshots: 0,
+          notes: 'Dry run check ok.',
+        },
+      });
+      await supDone;
+      if (driver.getError()) throw driver.getError();
+
+      assert.equal(approveRes.exitCode, 0);
+      assert.equal(approveRes.result.outcome, 'dry-run');
+      assert.equal(approveRes.result.dryRun, true);
+      assert.equal(approveRes.result.submitted, false);
+      assert.equal(approveRes.result.held ?? false, false);
+      assert.equal((await fetchServerStats(localOrigin)).postCount, 0);
+      assert.equal(listPending(home).pending.length, 0);
+      assert.equal(readOptionalDocument(home, 'pending').holds?.length ?? 0, 0);
+    });
+
+    await t.test('unattended print-mode Chromium rehearsal: changed form after review catches screen-unchanged-after-review', async () => {
+      await resetServerSubmission(localOrigin, { postDelayMs: 50, scenario: 'happy' });
+      const caseRoot = join(workspace, 'unattended-changed-form');
+      mkdirSync(caseRoot, { recursive: true });
+      const nowIso = '2026-12-27T00:00:00.000Z';
+      const { home, jobId } = seedUnattendedHome(caseRoot, { now: nowIso });
+
+      let supDone = null;
+      const driver = createUnattendedChromiumSpawnChild({
+        sessionId: 's-unatt-changed',
+        tabId: 603,
+        nowIso,
+      });
+
+      const startRes = await startItviecUnattended(home, jobId, {
+        account: { account: { email: 'jane@example.com' } },
+        now: nowIso,
+        timeZone: 'Asia/Ho_Chi_Minh',
+        env: {},
+        platform: 'darwin',
+        checkHost: () => ({ ok: true }),
+        checkCli: () => {},
+        checkHookAndTools: async () => ({ ok: true }),
+        notify: () => {},
+        approvalWaitSliceMs: 25,
+        maxApprovalWaitCycles: 80,
+        pollIntervalMs: 25,
+        spawnSupervisor: ({ supervisorConfigPath }) => {
+          supDone = runUnattendedSupervisorProcess(supervisorConfigPath, {
+            spawnChild: driver.spawnChild,
+            notify: () => {},
+            pollIntervalMs: 25,
+            closeGraceMs: 40,
+          });
+          return { pid: process.pid, done: supDone };
+        },
+      });
+      if (driver.getError()) throw driver.getError();
+
+      const review = readItviecUnattendedReview(home, jobId, { runId: startRes.result.runId, now: nowIso });
+      runAb(session, profileDir, ['eval', '--stdin'], {
+        input: "(() => { const el = document.getElementById('apply-policy-notice'); el.textContent = 'By clicking Send my CV, you agree to the updated ITviec Terms & Conditions and Privacy Policy for GeoIntegrate.'; })()",
+      });
+
+      const approveRes = await approveItviecUnattended(home, jobId, {
+        runId: startRes.result.runId,
+        account: { account: { email: 'jane@example.com' } },
+        now: nowIso,
+        pollIntervalMs: 25,
+        autoReview: {
+          verdict: 'passed',
+          reviewSha256: review.reviewSha256,
+          screenSha256: review.screenSha256,
+          screenshots: 0,
+          notes: 'Reviewed before mutation.',
+        },
+      });
+      await supDone;
+      if (driver.getError()) throw driver.getError();
+
+      assert.equal(approveRes.exitCode, 3);
+      assert.equal(approveRes.result.outcome, 'stopped');
+      assert.ok(approveRes.result.failedChecks.includes('screen-unchanged-after-review'));
+      assert.equal(approveRes.result.held, true);
+      assert.equal(approveRes.result.tabClosed, true);
+      assert.equal((await fetchServerStats(localOrigin)).postCount, 0);
+      assert.equal(listPending(home).pending.length, 0);
+    });
+
+    await t.test('unattended print-mode Chromium rehearsal: forged, wrong-review, failed-review, and replayed approval stops', async () => {
+      const nowIso = '2026-12-27T00:00:00.000Z';
+
+      for (const stopCase of ['forged', 'wrong-review-then-failed', 'replayed']) {
+        await resetServerSubmission(localOrigin, { postDelayMs: 50, scenario: 'happy' });
+        const caseRoot = join(workspace, `unattended-stop-${stopCase}`);
+        mkdirSync(caseRoot, { recursive: true });
+        const { home, jobId } = seedUnattendedHome(caseRoot, { now: nowIso });
+
+        let supDone = null;
+        let driverPolicy = null;
+        const driver = createUnattendedChromiumSpawnChild({
+          sessionId: `s-unatt-${stopCase}`,
+          tabId: 604,
+          nowIso,
+        });
+
+        const startRes = await startItviecUnattended(home, jobId, {
+          account: { account: { email: 'jane@example.com' } },
+          now: nowIso,
+          timeZone: 'Asia/Ho_Chi_Minh',
+          env: {},
+          platform: 'darwin',
+          checkHost: () => ({ ok: true }),
+          checkCli: () => {},
+          checkHookAndTools: async () => ({ ok: true }),
+          notify: () => {},
+          approvalWaitSliceMs: 25,
+          maxApprovalWaitCycles: 80,
+          pollIntervalMs: 25,
+          spawnSupervisor: ({ supervisorConfigPath, policy }) => {
+            driverPolicy = policy;
+            supDone = runUnattendedSupervisorProcess(supervisorConfigPath, {
+              spawnChild: driver.spawnChild,
+              notify: () => {},
+              pollIntervalMs: 25,
+              closeGraceMs: 40,
+            });
+            return { pid: process.pid, done: supDone };
+          },
+        });
+        if (driver.getError()) throw driver.getError();
+
+        const review = readItviecUnattendedReview(home, jobId, { runId: startRes.result.runId, now: nowIso });
+        const sessionFile = join(submissionDir(home, jobId), ITVIEC_UNATTENDED_SESSION_FILE);
+        const sess = JSON.parse(readFileSync(sessionFile, 'utf8'));
+
+        if (stopCase === 'forged') {
+          const attackerKeys = generateItviecApprovalKeyPair();
+          writePrivateJson(
+            sess.approvalFile,
+            signItviecAutoDecision({ version: 1, decision: 'approved', jobId: sess.jobId }, attackerKeys.privateKeyPem),
+          );
+          const out = await supDone;
+          assert.equal(out.outcome, 'stopped');
+          assert.ok(out.failedChecks.includes('approval-forged'));
+        } else if (stopCase === 'replayed') {
+          const state = JSON.parse(readFileSync(sess.stateFile, 'utf8'));
+          const privPem = readFileSync(sess.approvalPrivateKeyPath, 'utf8');
+          writePrivateJson(
+            sess.approvalFile,
+            signItviecAutoDecision({
+              version: 1,
+              decision: 'approved',
+              jobId: driverPolicy.jobId,
+              runId: driverPolicy.runId,
+              lockId: driverPolicy.lockId,
+              canonicalUrl: driverPolicy.canonicalUrl,
+              accountEmail: driverPolicy.accountEmail,
+              planSha256: state.planSha256,
+              screenSha256: state.screenSha256,
+              reviewSha256: state.reviewSha256,
+              stagedPdfSha256: driverPolicy.stagedPdfSha256,
+              stagedPdfBytes: driverPolicy.stagedPdfBytes,
+              dryRun: false,
+              nonce: 'replayed-wrong-nonce',
+              autoReview: {
+                verdict: 'passed',
+                screenSha256: state.screenSha256,
+                reviewSha256: state.reviewSha256,
+                screenshots: 0,
+                notes: 'Replayed',
+              },
+              issuedAt: nowIso,
+              expiresAt: state.approvalExpiresAt,
+            }, privPem),
+          );
+          const out = await supDone;
+          assert.equal(out.outcome, 'stopped');
+          assert.ok(out.failedChecks.includes('approval-replayed'));
+        } else {
+          await assert.rejects(
+            () => approveItviecUnattended(home, jobId, {
+              runId: startRes.result.runId,
+              account: { account: { email: 'jane@example.com' } },
+              now: nowIso,
+              autoReview: {
+                verdict: 'passed',
+                reviewSha256: 'f'.repeat(64),
+                screenSha256: review.screenSha256,
+                screenshots: 0,
+                notes: 'Wrong review hash.',
+              },
+            }),
+            /does not match/,
+          );
+
+          const failRes = await approveItviecUnattended(home, jobId, {
+            runId: startRes.result.runId,
+            account: { account: { email: 'jane@example.com' } },
+            now: nowIso,
+            pollIntervalMs: 25,
+            autoReview: {
+              verdict: 'failed',
+              reviewSha256: review.reviewSha256,
+              screenSha256: review.screenSha256,
+              screenshots: 0,
+              notes: 'Reviewer flagged mismatch.',
+            },
+          });
+          await supDone;
+          assert.equal(failRes.exitCode, 3);
+          assert.equal(failRes.result.outcome, 'stopped');
+          assert.equal(failRes.result.kind, 'review-failed');
+          assert.equal(failRes.result.held, true);
+          assert.equal(failRes.result.tabClosed, true);
+        }
+
+        if (driver.getError()) throw driver.getError();
+        assert.equal((await fetchServerStats(localOrigin)).postCount, 0);
+        assert.equal(listPending(home).pending.length, 0);
+      }
+    });
+
+    await t.test('unattended print-mode Chromium rehearsal: hanging child after unconfirmed submit preserves pending.json', async () => {
+      await resetServerSubmission(localOrigin, { postDelayMs: 120, scenario: 'unclear-confirmation' });
+      const caseRoot = join(workspace, 'unattended-unconfirmed-hang');
+      mkdirSync(caseRoot, { recursive: true });
+      const nowIso = '2026-12-27T00:00:00.000Z';
+      const { home, jobId } = seedUnattendedHome(caseRoot, { now: nowIso });
+
+      let supDone = null;
+      let capturedSession = null;
+      const driver = createUnattendedChromiumSpawnChild({
+        sessionId: 's-unatt-unconfirmed',
+        tabId: 605,
+        nowIso,
+        afterSubmitWaitPath: UNCLEAR_PATH,
+        confirmReads: 6,
+        hangAfterTerminal: true,
+      });
+
+      const startRes = await startItviecUnattended(home, jobId, {
+        account: { account: { email: 'jane@example.com' } },
+        now: nowIso,
+        timeZone: 'Asia/Ho_Chi_Minh',
+        env: {},
+        platform: 'darwin',
+        checkHost: () => ({ ok: true }),
+        checkCli: () => {},
+        checkHookAndTools: async () => ({ ok: true }),
+        notify: () => {},
+        approvalWaitSliceMs: 25,
+        maxApprovalWaitCycles: 80,
+        pollIntervalMs: 25,
+        spawnSupervisor: ({ supervisorConfigPath, sessionFile }) => {
+          supDone = runUnattendedSupervisorProcess(supervisorConfigPath, {
+            spawnChild: driver.spawnChild,
+            notify: () => {},
+            pollIntervalMs: 25,
+            closeGraceMs: 40,
+          });
+          const captureSession = setInterval(() => {
+            if (existsSync(sessionFile)) {
+              try {
+                capturedSession = JSON.parse(readFileSync(sessionFile, 'utf8'));
+                clearInterval(captureSession);
+              } catch {}
+            }
+          }, 15);
+          captureSession.unref();
+          return { pid: process.pid, done: supDone };
+        },
+      });
+      if (driver.getError()) throw driver.getError();
+
+      const review = readItviecUnattendedReview(home, jobId, { runId: startRes.result.runId, now: nowIso });
+      const approveRes = await approveItviecUnattended(home, jobId, {
+        runId: startRes.result.runId,
+        account: { account: { email: 'jane@example.com' } },
+        now: nowIso,
+        pollIntervalMs: 25,
+        autoReview: {
+          verdict: 'passed',
+          reviewSha256: review.reviewSha256,
+          screenSha256: review.screenSha256,
+          screenshots: 0,
+          notes: 'Submit allowed.',
+        },
+      });
+      await supDone;
+      if (driver.getError()) throw driver.getError();
+
+      assert.equal(driver.wasKilled(), true);
+      assert.equal(approveRes.exitCode, 3);
+      assert.equal(approveRes.result.outcome, 'unconfirmed');
+      assert.equal(approveRes.result.pendingPreserved, true);
+      assert.equal((await fetchServerStats(localOrigin)).postCount, 1);
+      const pending = listPending(home).pending;
+      assert.equal(pending.length, 1);
+      assert.equal(pending[0].jobId, jobId);
+      if (capturedSession) {
+        assert.equal(existsSync(capturedSession.cwd), false);
+        assert.equal(existsSync(capturedSession.stateDir), false);
+        assert.equal(existsSync(capturedSession.parentDir), false);
+        assert.equal(existsSync(capturedSession.approvalPrivateKeyPath), false);
+      }
+    });
+
+    await t.test('unattended print-mode Chromium rehearsal: PR 172+173 job-page confirmation fallback settles as sent', async () => {
+      await resetServerSubmission(localOrigin, {
+        postDelayMs: 120,
+        scenario: 'unknown-after-submit',
+        postJobPageState: 'confirmed-today',
+      });
+      const caseRoot = join(workspace, 'unattended-job-page-fallback');
+      mkdirSync(caseRoot, { recursive: true });
+      const nowIso = '2026-12-27T00:00:00.000Z';
+      const { home, jobId } = seedUnattendedHome(caseRoot, { now: nowIso });
+
+      let supDone = null;
+      const driver = createUnattendedChromiumSpawnChild({
+        sessionId: 's-unatt-fallback',
+        tabId: 606,
+        nowIso,
+        afterSubmitWaitPath: '/job-apply/thanks/987654',
+        confirmReads: 1,
+        expectFallback: true,
+        postJobPageState: 'confirmed-today',
+      });
+
+      const startRes = await startItviecUnattended(home, jobId, {
+        account: { account: { email: 'jane@example.com' } },
+        now: nowIso,
+        timeZone: 'Asia/Ho_Chi_Minh',
+        jobPageConfirmWaitMs: 0,
+        env: {},
+        platform: 'darwin',
+        checkHost: () => ({ ok: true }),
+        checkCli: () => {},
+        checkHookAndTools: async () => ({ ok: true }),
+        notify: () => {},
+        approvalWaitSliceMs: 25,
+        maxApprovalWaitCycles: 80,
+        pollIntervalMs: 25,
+        spawnSupervisor: ({ supervisorConfigPath }) => {
+          supDone = runUnattendedSupervisorProcess(supervisorConfigPath, {
+            spawnChild: driver.spawnChild,
+            notify: () => {},
+            pollIntervalMs: 25,
+            closeGraceMs: 40,
+          });
+          return { pid: process.pid, done: supDone };
+        },
+      });
+      if (driver.getError()) throw driver.getError();
+
+      const review = readItviecUnattendedReview(home, jobId, { runId: startRes.result.runId, now: nowIso });
+      const approveRes = await approveItviecUnattended(home, jobId, {
+        runId: startRes.result.runId,
+        account: { account: { email: 'jane@example.com' } },
+        now: nowIso,
+        pollIntervalMs: 25,
+        autoReview: {
+          verdict: 'passed',
+          reviewSha256: review.reviewSha256,
+          screenSha256: review.screenSha256,
+          screenshots: 0,
+          notes: 'Fallback confirm check.',
+        },
+      });
+      await supDone;
+      if (driver.getError()) throw driver.getError();
+
+      assert.equal(approveRes.exitCode, 0);
+      assert.equal(approveRes.result.outcome, 'sent');
+      assert.equal(approveRes.result.confirmationSource, 'job-page');
+      assert.equal((await fetchServerStats(localOrigin)).postCount, 1);
+      assert.equal(listPending(home).pending.length, 0);
+      const appRec = readDocument(home, 'applications').applications.find((a) => a.jobId === jobId);
+      assert.equal(appRec?.confirmationSource, 'job-page');
+      assert.equal(appRec?.mode, 'auto');
     });
   });
 }

@@ -9317,7 +9317,6 @@ test('apply pending check <jobId> --live: settles matching pending ITviec submit
   }
 });
 
-<<<<<<< HEAD
 test('Ed25519 approval signing, verification, trusted review hashing, and unattended hook settings', () => {
   assert.equal(TERMINAL_HOOK_PHASES.has('dry_run_complete'), true);
   assert.ok(ITVIEC_CHECK_REASON_CATALOG['hook-not-loaded']);
@@ -10257,5 +10256,4 @@ test('real ITviec job-show-header two-span markup and /thankyou/<slug> vs /thank
       rmSync(dir, { recursive: true, force: true });
     }
   }
->>>>>>> origin/main
 });
