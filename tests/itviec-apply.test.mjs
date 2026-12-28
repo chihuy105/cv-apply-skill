@@ -30,6 +30,7 @@ import {
   ITVIEC_APPLY_TIMEOUT_MS,
   ITVIEC_CHECK_REASON_CATALOG,
   ITVIEC_CONFIRMATION_TIME_ZONE,
+  ITVIEC_HOOK_PERMISSIONS,
   ITVIEC_MAX_PDF_BYTES,
   ITVIEC_PENDING_CHECK_ALLOWED_TOOLS,
   ITVIEC_UNATTENDED_HOOK_WAIT_SLICE_MS,
@@ -2929,7 +2930,7 @@ test('fake claude probe checks real launch flags vs --restricted, missing javasc
         const binPath = join(binDir, name);
         const logPath = join(binDir, `${name}.json`);
         writeFileSync(implPath, `
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 const args = process.argv.slice(2);
 if (args.includes('--version') || args.includes('-v')) {
   process.stdout.write('2.1.358 (Claude Code)\\n');
@@ -2972,6 +2973,14 @@ if (mode === 'no-chrome') {
   const toolsIdx = args.indexOf('--tools');
   if (toolsIdx < 0 || args[toolsIdx + 1] !== 'Read') {
     tools = tools.filter((t) => t !== 'Read');
+  }
+  if (settingsIdx >= 0 && args[settingsIdx + 1]) {
+    try {
+      const settingsObj = JSON.parse(readFileSync(args[settingsIdx + 1], 'utf8'));
+      const denyRules = Array.isArray(settingsObj?.permissions?.deny) ? settingsObj.permissions.deny : [];
+      const bareDenied = new Set(denyRules.filter((r) => typeof r === 'string' && !r.includes('(')));
+      tools = tools.filter((t) => !bareDenied.has(t));
+    } catch {}
   }
   process.stdout.write(JSON.stringify({
     type: 'system',
@@ -3017,6 +3026,24 @@ if (mode === 'no-chrome') {
         const oldInit = JSON.parse(oldOut.trim().split('\n')[0]);
         assert.equal(oldInit.tools.includes('mcp__claude-in-chrome__javascript_tool'), false);
         assert.equal(oldInit.tools.includes('Read'), false);
+
+        const bareDenySettingsPath = join(binDir, 'bare-deny-settings.json');
+        writePrivateJson(bareDenySettingsPath, { permissions: { deny: ['Read'] } });
+        const bareDenyOut = execFileSync(fakeNormal.binPath, [
+          ...ITVIEC_APPLY_LAUNCH_FLAGS,
+          '--settings', bareDenySettingsPath,
+          '--no-session-persistence', '-p', '--output-format', 'stream-json', '--verbose', 'ok',
+        ], { encoding: 'utf8', timeout: 5000 });
+        const bareDenyInit = JSON.parse(bareDenyOut.trim().split('\n')[0]);
+        assert.equal(bareDenyInit.tools.includes('Read'), false);
+        await assert.rejects(
+          () => assertItviecSessionTools({
+            claudeBin: fakeNormal.binPath,
+            settingsPath: bareDenySettingsPath,
+            cwd: ctx.cwd,
+          }),
+          /without Read/,
+        );
       } finally {
         releaseApplyLock(home, job.id, NOW, { runId: ctx.lock.runId, lockId: ctx.lock.lockId });
         rmSync(ctx.dir, { recursive: true, force: true });
@@ -9320,11 +9347,17 @@ test('apply pending check <jobId> --live: settles matching pending ITviec submit
 test('Ed25519 approval signing, verification, trusted review hashing, and unattended hook settings', () => {
   assert.equal(TERMINAL_HOOK_PHASES.has('dry_run_complete'), true);
   assert.ok(ITVIEC_CHECK_REASON_CATALOG['hook-not-loaded']);
+  assert.ok(ITVIEC_CHECK_REASON_CATALOG['hook-probe-failed']);
   assert.ok(ITVIEC_CHECK_REASON_CATALOG['approval-forged']);
   assert.ok(SESSION_STEP_TEXT.dry_run_complete);
 
   const settings = buildUnattendedHookSettings('/usr/local/bin/node', '/opt/itviec-apply.mjs');
-  assert.deepEqual(settings.permissions, { deny: ['Read'] });
+  const attendedSettings = buildHookSettings('/usr/local/bin/node', '/opt/itviec-apply.mjs');
+  const pendingSettings = buildPendingCheckHookSettings('/usr/local/bin/node', '/opt/itviec-apply.mjs');
+  assert.deepEqual(ITVIEC_HOOK_PERMISSIONS, { deny: ['Read(~/**)'] });
+  assert.deepEqual(settings, attendedSettings);
+  assert.deepEqual(settings.permissions, { deny: ['Read(~/**)'] });
+  assert.deepEqual(pendingSettings.permissions, settings.permissions);
 
   assert.equal(canonicalJsonString({ b: 2, a: 1 }), canonicalJsonString({ a: 1, b: 2 }));
 
@@ -9437,14 +9470,31 @@ test('unattended ITviec hook state machine: hook-probe, HOOK_PROBE, silent uploa
     try {
       const policyPath = join(tmp, 'probe-policy.json');
       const stateFile = join(tmp, 'probe-state.json');
+      const probePrompt = 'Run hook self-check only.';
       writePrivateJson(policyPath, {
         home: tmp,
         mode: 'hook-probe',
         probeNonce: 'pn-99',
+        initialPromptSha256: sha256(Buffer.from(probePrompt, 'utf8')),
         stateFile,
         lockDir: join(tmp, 'lock'),
       });
       const rh = (ph, pay) => runItviecApplyHook({ phase: ph, stdinText: JSON.stringify(pay), env: { CV_APPLY_ITVIEC_APPLY_POLICY: policyPath } });
+      assert.equal(rh('prompt', { session_id: 's', prompt: 'wrong prompt' }).decision, 'block');
+      assert.deepEqual(rh('prompt', { session_id: 's', prompt: `${probePrompt}\n` }), {});
+      assert.equal(rh('prompt', { session_id: 's', prompt: probePrompt }).decision, 'block');
+
+      for (const [toolName, toolInput] of [
+        ['Read', { file_path: '~/secret' }],
+        ['Read', { file_path: '/etc/passwd' }],
+        ['Bash', { command: 'ls' }],
+        ['mcp__claude-in-chrome__computer', { action: 'screenshot' }],
+        ['mcp__claude-in-chrome__browser_batch', { actions: [] }],
+      ]) {
+        const denied = rh('pre', { session_id: 's', tool_use_id: `deny-${toolName}`, tool_name: toolName, tool_input: toolInput });
+        assert.equal(denied.hookSpecificOutput.permissionDecision, 'deny', `${toolName} should be denied in hook-probe`);
+      }
+
       const other = rh('pre', { session_id: 's', tool_use_id: 't0', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true } });
       assert.equal(other.hookSpecificOutput.permissionDecision, 'deny');
       const probe = rh('pre', {
@@ -9458,6 +9508,7 @@ test('unattended ITviec hook state machine: hook-probe, HOOK_PROBE, silent uploa
       const afterPre = JSON.parse(readFileSync(stateFile, 'utf8'));
       assert.equal(afterPre.hookLoaded, true);
       assert.equal(afterPre.blocked, true);
+      assert.equal(afterPre.initialPromptSeen, true);
       assert.equal(afterPre.postToolUseFired, false);
       rh('post', { session_id: 's', tool_use_id: 't1', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: {} });
       assert.equal(JSON.parse(readFileSync(stateFile, 'utf8')).postToolUseFired, true);
@@ -9516,6 +9567,20 @@ test('unattended ITviec hook state machine: hook-probe, HOOK_PROBE, silent uploa
           // Initial prompt allowed once
           assert.deepEqual(rh('prompt', { session_id: 'su', prompt: initialPrompt }), {});
 
+          const assertDisallowedToolsDenied = (tag) => {
+            for (const [toolName, toolInput] of [
+              ['Read', { file_path: ctx.staged.stagedPdfPath }],
+              ['Read', { file_path: '/etc/passwd' }],
+              ['Bash', { command: 'pwd' }],
+              ['mcp__claude-in-chrome__computer', { action: 'screenshot' }],
+            ]) {
+              const res = rh('pre', { session_id: 'su', tool_use_id: `${tag}-${toolName}`, tool_name: toolName, tool_input: toolInput });
+              assert.equal(res.hookSpecificOutput.permissionDecision, 'deny', `${toolName} allowed at ${tag}`);
+            }
+          };
+
+          assertDisallowedToolsDenied('before-probe');
+
           // Must run HOOK_PROBE before tabs_context_mcp
           const blockedEarly = rh('pre', { session_id: 'su', tool_use_id: 'p0', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true } });
           assert.equal(blockedEarly.hookSpecificOutput.permissionDecision, 'deny');
@@ -9523,6 +9588,18 @@ test('unattended ITviec hook state machine: hook-probe, HOOK_PROBE, silent uploa
           const probePre = rh('pre', { session_id: 'su', tool_use_id: 'probe-1', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 0, text: ITVIEC_APPLY_MARKERS.HOOK_PROBE } });
           assert.equal(probePre.hookSpecificOutput.permissionDecision, 'deny');
           assert.ok(probePre.hookSpecificOutput.permissionDecisionReason.includes('CV_APPLY_HOOK_PROBE_BLOCKED:nonce-probe'));
+
+          // PostToolUseFailure for the intentionally denied hookProofToolUseId must not corrupt state
+          assert.deepEqual(
+            rh('post-failure', { session_id: 'su', tool_use_id: 'probe-1', tool_name: 'mcp__claude-in-chrome__javascript_tool', error: 'Denied by PreToolUse hook' }),
+            {},
+          );
+          const afterProbeFailure = JSON.parse(readFileSync(ctx.stateFile, 'utf8'));
+          assert.equal(afterProbeFailure.phase, 'init');
+          assert.equal(afterProbeFailure.inFlight, null);
+          assert.equal(afterProbeFailure.hookProofVerified, true);
+
+          assertDisallowedToolsDenied('after-probe');
 
           rh('pre', { session_id: 'su', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true } });
           rh('post', { session_id: 'su', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true }, tool_response: {} });

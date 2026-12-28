@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
@@ -11,7 +11,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -19,9 +19,11 @@ import {
   ITVIEC_APPLY_ALLOWED_TOOLS,
   ITVIEC_APPLY_MARKERS,
   ITVIEC_APPLY_REQUIRED_TOOLS,
+  ITVIEC_HOOK_PERMISSIONS,
   buildOutcomeFromHookState,
   buildUnattendedHookSettings,
   computeTrustedReviewSha256,
+  describeFailedCheck,
   formatItviecMissingAnswersNotification,
   generateItviecApprovalKeyPair,
   initializeItviecHookState,
@@ -258,12 +260,57 @@ function createUnattendedItviecHome({ withUnattended = true, withConsent = false
   return { dir, home, job, pdfPath, pdfBytes };
 }
 
-function writeFakeClaudeScript(dir, scriptBody) {
-  const scriptPath = join(dir, 'fake-claude.mjs');
+function writeFakeClaudeScript(dir, scriptBody, fileName = 'fake-claude.mjs') {
+  const scriptPath = join(dir, fileName);
   writeFileSync(scriptPath, `#!/usr/bin/env node\n${scriptBody}\n`, { mode: 0o700 });
   chmodSync(scriptPath, 0o700);
   return scriptPath;
 }
+
+function deriveInitToolsFromArgs(args, { chromeConnected = true } = {}) {
+  const toolsIdx = args.indexOf('--tools');
+  const rawTools = toolsIdx >= 0 ? String(args[toolsIdx + 1] ?? '') : '';
+  let tools = rawTools.split(',').map((t) => t.trim()).filter(Boolean);
+  if (args.includes('--chrome') && chromeConnected) {
+    for (const t of ITVIEC_APPLY_ALLOWED_TOOLS) {
+      if (!tools.includes(t)) tools.push(t);
+    }
+  }
+  if (args.includes('--restricted')) {
+    tools = tools.filter((t) => t !== 'mcp__claude-in-chrome__javascript_tool');
+  }
+  const settingsIdx = args.indexOf('--settings');
+  if (settingsIdx >= 0 && args[settingsIdx + 1]) {
+    try {
+      const settingsObj = JSON.parse(readFileSync(args[settingsIdx + 1], 'utf8'));
+      const denyRules = Array.isArray(settingsObj?.permissions?.deny) ? settingsObj.permissions.deny : [];
+      const bareDenied = new Set(denyRules.filter((r) => typeof r === 'string' && !r.includes('(')));
+      tools = tools.filter((t) => !bareDenied.has(t));
+    } catch {}
+  }
+  for (const flag of ['--disallowedTools', '--disallowed-tools']) {
+    const idx = args.indexOf(flag);
+    if (idx >= 0 && args[idx + 1]) {
+      const bareDisallowed = new Set(
+        String(args[idx + 1]).split(',').map((s) => s.trim()).filter((s) => s && !s.includes('(')),
+      );
+      tools = tools.filter((t) => !bareDisallowed.has(t));
+    }
+  }
+  return tools;
+}
+
+function extractInitialPromptFromArgs(args) {
+  const sepIdx = args.indexOf('--');
+  if (sepIdx >= 0 && sepIdx + 1 < args.length) return String(args[sepIdx + 1] ?? '');
+  return args.length > 0 ? String(args[args.length - 1] ?? '') : '';
+}
+
+const FAKE_CLAUDE_COMMON = `
+const ITVIEC_APPLY_ALLOWED_TOOLS = ${JSON.stringify(ITVIEC_APPLY_ALLOWED_TOOLS)};
+${deriveInitToolsFromArgs.toString()}
+${extractInitialPromptFromArgs.toString()}
+`;
 
 function makeInlineHookDriver({
   onPhase = null,
@@ -279,7 +326,8 @@ function makeInlineHookDriver({
 } = {}) {
   return (claudeBin, args, opts) => {
     void claudeBin;
-    void args;
+    const initTools = deriveInitToolsFromArgs(args);
+    const initialPrompt = extractInitialPromptFromArgs(args);
     const { EventEmitter } = globalThis;
     const stdoutListeners = [];
     const stderrListeners = [];
@@ -326,7 +374,7 @@ function makeInlineHookDriver({
       emitStdout({
         type: 'system',
         subtype: 'init',
-        tools: ITVIEC_APPLY_REQUIRED_TOOLS,
+        tools: initTools,
         mcp_servers: [{ name: 'claude-in-chrome', status: 'connected' }],
       });
 
@@ -363,6 +411,23 @@ function makeInlineHookDriver({
 
       const policy = JSON.parse(readFileSync(env.CV_APPLY_ITVIEC_APPLY_POLICY, 'utf8'));
       const pdfBytes = readFileSync(policy.stagedPdfPath);
+
+      const promptRes = rh('prompt', {
+        session_id: 's-auto',
+        hook_event_name: 'UserPromptSubmit',
+        prompt: initialPrompt,
+      });
+      if (promptRes && promptRes.decision === 'block') {
+        emitStdout({
+          type: 'result',
+          subtype: 'success',
+          num_turns: 0,
+          is_error: true,
+          result: promptRes.reason || 'Blocked by UserPromptSubmit hook',
+        });
+        closeNow(0, null);
+        return;
+      }
 
       const probePre = rh('pre', {
         session_id: 's-auto',
@@ -732,12 +797,34 @@ test('3. Layer 1 preflight hook & extension probe + Layer 2 supervisor stream mo
     assert.equal(applyInv.systemPrompt.includes('approval-private.pem'), false);
     assert.equal(applyInv.systemPrompt.includes('parentDir'), false);
 
-    // Fake claude binary that invokes real hook, emits stream-json, and HANGS -> must pass and kill cleanly
+    // Fake claude binary that runs UserPromptSubmit + PreToolUse hooks honestly, derives init.tools from flags/settings, and HANGS -> must pass and kill cleanly
     const hangingPassBin = writeFakeClaudeScript(tmp, `
       import { spawnSync } from 'node:child_process';
       import { readFileSync } from 'node:fs';
-      const settingsIdx = process.argv.indexOf('--settings');
-      const settings = JSON.parse(readFileSync(process.argv[settingsIdx + 1], 'utf8'));
+      ${FAKE_CLAUDE_COMMON}
+      const args = process.argv.slice(2);
+      const initTools = deriveInitToolsFromArgs(args);
+      const initialPrompt = extractInitialPromptFromArgs(args);
+      const settingsIdx = args.indexOf('--settings');
+      const settings = JSON.parse(readFileSync(args[settingsIdx + 1], 'utf8'));
+      const promptEntry = settings.hooks?.UserPromptSubmit?.[0]?.hooks?.[0];
+      if (promptEntry) {
+        const promptOut = spawnSync('sh', ['-c', promptEntry.command], {
+          input: JSON.stringify({
+            session_id: 'probe-s',
+            hook_event_name: 'UserPromptSubmit',
+            prompt: initialPrompt,
+          }),
+          encoding: 'utf8',
+        });
+        let parsedPrompt = null;
+        try { parsedPrompt = JSON.parse(promptOut.stdout); } catch {}
+        if (((promptOut.status !== 0 || !parsedPrompt) && promptEntry.onFailure === 'block') || parsedPrompt?.decision === 'block') {
+          process.stdout.write(JSON.stringify({ type: 'system', subtype: 'init', tools: initTools, mcp_servers: [{ name: 'claude-in-chrome', status: 'connected' }] }) + '\\n');
+          process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', num_turns: 0, is_error: true, result: parsedPrompt?.reason || 'Blocked by UserPromptSubmit hook' }) + '\\n');
+          process.exit(0);
+        }
+      }
       const preCmd = settings.hooks.PreToolUse[0].hooks[0].command;
       const hookOut = spawnSync('sh', ['-c', preCmd], {
         input: JSON.stringify({
@@ -750,20 +837,159 @@ test('3. Layer 1 preflight hook & extension probe + Layer 2 supervisor stream mo
         encoding: 'utf8',
       });
       const parsedHook = JSON.parse(hookOut.stdout);
-      process.stdout.write(JSON.stringify({ type: 'system', subtype: 'init', tools: ${JSON.stringify(ITVIEC_APPLY_REQUIRED_TOOLS)}, mcp_servers: [{ name: 'claude-in-chrome', status: 'connected' }] }) + '\\n');
+      process.stdout.write(JSON.stringify({ type: 'system', subtype: 'init', tools: initTools, mcp_servers: [{ name: 'claude-in-chrome', status: 'connected' }] }) + '\\n');
       process.stdout.write(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'tp-1', name: 'mcp__claude-in-chrome__javascript_tool', input: { action: 'javascript_exec', tabId: 0, text: ${JSON.stringify(ITVIEC_APPLY_MARKERS.HOOK_PROBE)} } }] } }) + '\\n');
       process.stdout.write(JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'tp-1', is_error: true, content: parsedHook.hookSpecificOutput.permissionDecisionReason }] } }) + '\\n');
       setInterval(() => {}, 1000);
-    `);
+    `, 'fake-claude-pass.mjs');
     const t0 = Date.now();
+    let observedPassInitTools = null;
     const okRes = await assertItviecUnattendedHookAndTools({ claudeBin: hangingPassBin, hookScriptPath: HOOK_SCRIPT, timeoutMs: 10000 });
     assert.equal(okRes.ok, true);
     assert.ok(Date.now() - t0 < 5000);
 
+    // Real buildUnattendedHookSettings preserves Read in init.tools and passes preflight with honest stand-in
+    const realHookSettingsPath = join(tmp, 'real-hook-settings.json');
+    const realHookSettings = buildUnattendedHookSettings(process.execPath, HOOK_SCRIPT);
+    assert.deepEqual(realHookSettings.permissions, ITVIEC_HOOK_PERMISSIONS);
+    writePrivateJson(realHookSettingsPath, realHookSettings);
+    const derivedRealTools = deriveInitToolsFromArgs(buildClaudeHookProbeInvocation({ settingsPath: realHookSettingsPath }).args);
+    assert.equal(derivedRealTools.includes('Read'), true);
+    assert.equal(derivedRealTools.includes('mcp__claude-in-chrome__javascript_tool'), true);
+
+    // Honest stand-in with bare permissions.deny: ['Read'] omits Read from init.tools and rejects
+    const bareDenySettingsPath = join(tmp, 'bare-deny-settings.json');
+    writePrivateJson(bareDenySettingsPath, { permissions: { deny: ['Read'] }, hooks: realHookSettings.hooks });
+    await assert.rejects(
+      () => assertItviecUnattendedHookAndTools({
+        claudeBin: hangingPassBin,
+        hookScriptPath: HOOK_SCRIPT,
+        runProbe: async ({ claudeBin, args, cwd, env }) => {
+          const rewrittenArgs = [...args];
+          const sIdx = rewrittenArgs.indexOf('--settings');
+          rewrittenArgs[sIdx + 1] = bareDenySettingsPath;
+          const stdout = await new Promise((resolveOut, rejectOut) => {
+            const child = spawn(claudeBin, rewrittenArgs, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
+            let buf = '';
+            child.on('error', rejectOut);
+            child.stdout.on('data', (chunk) => {
+              buf += chunk.toString('utf8');
+              if (buf.includes('\n')) {
+                try {
+                  const first = JSON.parse(buf.split('\n')[0]);
+                  if (first.type === 'system' && first.subtype === 'init') {
+                    observedPassInitTools = first.tools;
+                    child.kill('SIGKILL');
+                  }
+                } catch {}
+              }
+            });
+            child.on('close', () => resolveOut(buf));
+          });
+          return { stdout };
+        },
+      }),
+      /without required tools \(Read\)/,
+    );
+    assert.equal(observedPassInitTools.includes('Read'), false);
+
+    // Mismatched prompt in hook-probe mode blocks UserPromptSubmit and fails assertItviecUnattendedHookAndTools
+    await assert.rejects(
+      () => assertItviecUnattendedHookAndTools({
+        claudeBin: hangingPassBin,
+        hookScriptPath: HOOK_SCRIPT,
+        runProbe: ({ claudeBin, args, cwd, env }) => {
+          const rewrittenArgs = [...args];
+          rewrittenArgs[rewrittenArgs.length - 1] = 'Mismatched preflight prompt';
+          const out = spawnSync(claudeBin, rewrittenArgs, { cwd, env, encoding: 'utf8', timeout: 5000 });
+          return { stdout: out.stdout };
+        },
+      }),
+      /did not load|did not block/i,
+    );
+
+    // Real buildUnattendedHookSettings PreToolUse command denies Read (home and non-home) and non-allowed tools in both hook-probe and unattended modes
+    const preHookCmd = realHookSettings.hooks.PreToolUse[0].hooks[0].command;
+    for (const mode of ['hook-probe', 'unattended']) {
+      const modePolicyPath = join(tmp, `pre-check-${mode}-policy.json`);
+      const modeStateFile = join(tmp, `pre-check-${mode}-state.json`);
+      const modeLockDir = join(tmp, `pre-check-${mode}.lock`);
+      const assertPreDenied = (policyFile) => {
+        for (const [toolName, toolInput] of [
+          ['Read', { file_path: join(homedir(), 'secret.txt') }],
+          ['Read', { file_path: '/etc/passwd' }],
+          ['Bash', { command: 'ls' }],
+          ['mcp__claude-in-chrome__computer', { action: 'screenshot' }],
+        ]) {
+          const res = spawnSync('sh', ['-c', preHookCmd], {
+            input: JSON.stringify({ session_id: 's-pre', hook_event_name: 'PreToolUse', tool_use_id: `tu-${toolName}`, tool_name: toolName, tool_input: toolInput }),
+            env: { ...process.env, CV_APPLY_ITVIEC_APPLY_POLICY: policyFile },
+            encoding: 'utf8',
+          });
+          assert.equal(res.status, 0);
+          assert.equal(JSON.parse(res.stdout).hookSpecificOutput.permissionDecision, 'deny', `${mode} ${toolName}`);
+        }
+      };
+      if (mode === 'hook-probe') {
+        writePrivateJson(modePolicyPath, {
+          home: tmp,
+          mode: 'hook-probe',
+          probeNonce: 'np-check',
+          initialPromptSha256: createHash('sha256').update('probe').digest('hex'),
+          stateFile: modeStateFile,
+          lockDir: modeLockDir,
+        });
+        assertPreDenied(modePolicyPath);
+      } else {
+        const { dir: uDir, home: uHome, job: uJob, pdfBytes: uPdf } = createUnattendedItviecHome();
+        try {
+          const uCwd = join(tmp, 'u-cwd');
+          mkdirSync(uCwd, { recursive: true, mode: 0o700 });
+          chmodSync(uCwd, 0o700);
+          const staged = stageItviecPdf(uCwd, 'Jane-Doe-CV.pdf', uPdf);
+          const uLock = acquireApplyLock(uHome, uJob.id, NOW, { runId: 'run-pre-deny-check' });
+          const uPolicy = {
+            mode: 'unattended',
+            dryRun: true,
+            home: uHome,
+            cwd: uCwd,
+            stateDir: join(tmp, 'u-state'),
+            runId: uLock.runId,
+            lockId: uLock.lockId,
+            jobId: uJob.id,
+            routeId: uJob.id,
+            sourceId: '1234',
+            canonicalUrl: JOB_URL,
+            accountEmail: ACCOUNT.account.email,
+            stagedPdfPath: staged.stagedPdfPath,
+            stagedPdfSha256: staged.stagedPdfSha256,
+            stagedPdfBytes: staged.stagedPdfBytes,
+            fileControlMarker: 'fcm-1',
+            probeNonce: 'np-u',
+            stateFile: modeStateFile,
+            lockDir: modeLockDir,
+            expiresAt: '2099-01-01T00:00:00.000Z',
+          };
+          mkdirSync(uPolicy.stateDir, { recursive: true });
+          writePrivateJson(modePolicyPath, uPolicy);
+          initializeItviecHookState(uPolicy);
+          assertPreDenied(modePolicyPath);
+        } finally {
+          rmSync(uDir, { recursive: true, force: true });
+        }
+      }
+    }
+
+    // hook-probe-failed produces a specific reason (not form-step-failed)
+    assert.notEqual(describeFailedCheck('hook-probe-failed'), describeFailedCheck('form-step-failed'));
+    assert.match(describeFailedCheck('hook-probe-failed'), /safety hook self-check failed/i);
+
     // Extension disconnected -> clear error
     const noExtBin = writeFakeClaudeScript(tmp, `
-      process.stdout.write(JSON.stringify({ type: 'system', subtype: 'init', tools: ['Read'], mcp_servers: [{ name: 'claude-in-chrome', status: 'disconnected' }] }) + '\\n');
-    `);
+      ${FAKE_CLAUDE_COMMON}
+      const initTools = deriveInitToolsFromArgs(process.argv.slice(2), { chromeConnected: false });
+      process.stdout.write(JSON.stringify({ type: 'system', subtype: 'init', tools: initTools, mcp_servers: [{ name: 'claude-in-chrome', status: 'disconnected' }] }) + '\\n');
+    `, 'fake-claude-noext.mjs');
     await assert.rejects(
       () => assertItviecUnattendedHookAndTools({ claudeBin: noExtBin, hookScriptPath: HOOK_SCRIPT }),
       /Claude in Chrome extension is not connected/,
@@ -771,10 +997,12 @@ test('3. Layer 1 preflight hook & extension probe + Layer 2 supervisor stream mo
 
     // Hook not loaded (probeStateFile missing) -> fails closed
     const noHookBin = writeFakeClaudeScript(tmp, `
-      process.stdout.write(JSON.stringify({ type: 'system', subtype: 'init', tools: ${JSON.stringify(ITVIEC_APPLY_REQUIRED_TOOLS)}, mcp_servers: [{ name: 'claude-in-chrome', status: 'connected' }] }) + '\\n');
+      ${FAKE_CLAUDE_COMMON}
+      const initTools = deriveInitToolsFromArgs(process.argv.slice(2));
+      process.stdout.write(JSON.stringify({ type: 'system', subtype: 'init', tools: initTools, mcp_servers: [{ name: 'claude-in-chrome', status: 'connected' }] }) + '\\n');
       process.stdout.write(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'tp-1', name: 'mcp__claude-in-chrome__javascript_tool', input: { action: 'javascript_exec', tabId: 0, text: ${JSON.stringify(ITVIEC_APPLY_MARKERS.HOOK_PROBE)} } }] } }) + '\\n');
       process.stdout.write(JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'tp-1', is_error: false, content: 'oops' }] } }) + '\\n');
-    `);
+    `, 'fake-claude-nohook.mjs');
     await assert.rejects(
       () => assertItviecUnattendedHookAndTools({ claudeBin: noHookBin, hookScriptPath: HOOK_SCRIPT }),
       /did not block|did not load/i,
@@ -782,10 +1010,25 @@ test('3. Layer 1 preflight hook & extension probe + Layer 2 supervisor stream mo
 
     // Non-probe tool attempted -> killed immediately and rejected
     const nonProbeBin = writeFakeClaudeScript(tmp, `
-      process.stdout.write(JSON.stringify({ type: 'system', subtype: 'init', tools: ${JSON.stringify(ITVIEC_APPLY_REQUIRED_TOOLS)}, mcp_servers: [{ name: 'claude-in-chrome', status: 'connected' }] }) + '\\n');
+      import { spawnSync } from 'node:child_process';
+      import { readFileSync } from 'node:fs';
+      ${FAKE_CLAUDE_COMMON}
+      const args = process.argv.slice(2);
+      const initTools = deriveInitToolsFromArgs(args);
+      const initialPrompt = extractInitialPromptFromArgs(args);
+      const settingsIdx = args.indexOf('--settings');
+      const settings = JSON.parse(readFileSync(args[settingsIdx + 1], 'utf8'));
+      const promptEntry = settings.hooks?.UserPromptSubmit?.[0]?.hooks?.[0];
+      if (promptEntry) {
+        spawnSync('sh', ['-c', promptEntry.command], {
+          input: JSON.stringify({ session_id: 'probe-s', hook_event_name: 'UserPromptSubmit', prompt: initialPrompt }),
+          encoding: 'utf8',
+        });
+      }
+      process.stdout.write(JSON.stringify({ type: 'system', subtype: 'init', tools: initTools, mcp_servers: [{ name: 'claude-in-chrome', status: 'connected' }] }) + '\\n');
       process.stdout.write(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'tp-bad', name: 'mcp__claude-in-chrome__tabs_context_mcp', input: { createIfEmpty: true } }] } }) + '\\n');
       setInterval(() => {}, 1000);
-    `);
+    `, 'fake-claude-nonprobe.mjs');
     await assert.rejects(
       () => assertItviecUnattendedHookAndTools({ claudeBin: nonProbeBin, hookScriptPath: HOOK_SCRIPT }),
       /other than the safety hook self-check probe/,
@@ -1716,5 +1959,99 @@ test('7. dry-run, repeating WAIT_APPROVAL slices, hanging print-mode kill, pendi
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  }
+});
+
+test('approveItviecUnattended handles an already-exited non-self supervisor PID when outcome appears right after exit', async () => {
+  const { dir, home, job } = createUnattendedItviecHome();
+  const supChild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000);'], { stdio: 'ignore' });
+  try {
+    const runId = 'run-approve-exited-sup';
+    const subDir = submissionDir(home, job.id);
+    const stateDir = join(subDir, 'unattended-test-state');
+    mkdirSync(stateDir, { recursive: true });
+    const lock = acquireApplyLock(home, job.id, NOW, { runId });
+    const stateFile = join(stateDir, 'state.json');
+    const approvalFile = join(stateDir, 'approval.json');
+    const approvalPrivateKeyPath = join(stateDir, 'approval-private.pem');
+    const sessionFile = join(subDir, ITVIEC_UNATTENDED_SESSION_FILE);
+    const outcomeFile = join(subDir, ITVIEC_UNATTENDED_OUTCOME_FILE);
+    const { privateKeyPem } = generateItviecApprovalKeyPair();
+    writeFileSync(approvalPrivateKeyPath, privateKeyPem, { mode: 0o600 });
+
+    const planSha256 = 'a'.repeat(64);
+    const screenSha256 = 'b'.repeat(64);
+    const reviewSha256 = 'c'.repeat(64);
+    writePrivateJson(stateFile, {
+      initialized: true,
+      mode: 'unattended',
+      jobId: job.id,
+      runId,
+      lockId: lock.lockId,
+      phase: 'review_ready',
+      planSha256,
+      screenSha256,
+      reviewSha256,
+      approvalConsumed: false,
+      approvalInvalidated: false,
+      approvalExpiresAt: '2099-01-01T00:00:00.000Z',
+      approvalWaitDeadlineAt: '2099-01-01T00:00:00.000Z',
+    });
+    writePrivateJson(sessionFile, {
+      jobId: job.id,
+      runId,
+      lockId: lock.lockId,
+      canonicalUrl: JOB_URL,
+      accountEmail: ACCOUNT.account.email,
+      stagedPdfSha256: 'd'.repeat(64),
+      stagedPdfBytes: 512,
+      dryRun: false,
+      approvalNonce: 'nonce-exited-sup',
+      supervisorPid: supChild.pid,
+      stateFile,
+      approvalFile,
+      approvalPrivateKeyPath,
+    });
+
+    const approvePromise = approveItviecUnattended(home, job.id, {
+      runId,
+      account: ACCOUNT,
+      now: NOW,
+      pollIntervalMs: 20,
+      waitTimeoutMs: 5000,
+      autoReview: {
+        verdict: 'passed',
+        screenSha256,
+        reviewSha256,
+        screenshots: 0,
+        notes: 'OK',
+      },
+    });
+
+    const approvalDeadline = Date.now() + 2000;
+    while (!existsSync(approvalFile) && Date.now() < approvalDeadline) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.equal(existsSync(approvalFile), true);
+
+    const exitedPromise = new Promise((resolveExit) => supChild.once('exit', resolveExit));
+    supChild.kill('SIGKILL');
+    await exitedPromise;
+    await new Promise((r) => setTimeout(r, 25));
+
+    writePrivateJson(outcomeFile, {
+      exitCode: 0,
+      outcome: 'sent',
+      runId,
+      jobId: job.id,
+    });
+    rmSync(sessionFile, { force: true });
+
+    const res = await approvePromise;
+    assert.equal(res.exitCode, 0);
+    assert.equal(res.result.outcome, 'sent');
+  } finally {
+    try { supChild.kill('SIGKILL'); } catch {}
+    rmSync(dir, { recursive: true, force: true });
   }
 });

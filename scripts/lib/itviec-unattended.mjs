@@ -381,16 +381,18 @@ export async function assertItviecUnattendedHookAndTools({
     const probePolicyPath = join(probeDir, 'probe-policy.json');
     const probeSettingsPath = join(probeDir, 'probe-settings.json');
 
+    const { args, initialPrompt } = buildClaudeHookProbeInvocation({ settingsPath: probeSettingsPath });
+    const initialPromptSha256 = sha256Hex(Buffer.from(initialPrompt.replace(/[\r\n]+$/, ''), 'utf8'));
+
     writePrivateJson(probePolicyPath, {
       home: probeDir,
       mode: 'hook-probe',
       probeNonce,
+      initialPromptSha256,
       stateFile: probeStateFile,
       lockDir: probeLockDir,
     });
     writePrivateJson(probeSettingsPath, buildUnattendedHookSettings(nodePath, hookScriptPath));
-
-    const { args } = buildClaudeHookProbeInvocation({ settingsPath: probeSettingsPath });
     const probeEnv = buildScrubbedChildEnv(env, '');
     delete probeEnv.CV_APPLY_ITVIEC_HOOK_POLICY;
     delete probeEnv.CV_APPLY_ITVIEC_PENDING_POLICY;
@@ -1732,13 +1734,9 @@ export async function approveItviecUnattended(home, jobId, {
     if (!supAlive) {
       await sleepAsync(50);
       if (existsSync(outcomeFile)) {
-        if (supDonePromise) {
-          await supDonePromise.catch(() => {});
-        } else {
-          const cleanupDeadline = Date.now() + 2000;
-          while (existsSync(sessionFile) && Date.now() < cleanupDeadline) {
-            await sleepAsync(20);
-          }
+        const cleanupDeadline = Date.now() + 2000;
+        while (existsSync(sessionFile) && Date.now() < cleanupDeadline) {
+          await sleepAsync(20);
         }
         const outcome = JSON.parse(readFileSync(outcomeFile, 'utf8'));
         return { exitCode: outcome.exitCode ?? 3, result: outcome };

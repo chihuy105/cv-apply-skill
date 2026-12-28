@@ -329,6 +329,7 @@ export const ITVIEC_CHECK_REASON_CATALOG = Object.freeze({
   'submit-not-confirmed': 'Submit click could not be verified or failed',
   'form-step-failed': 'An ITviec form step failed before completion',
   'hook-not-loaded': 'Unattended ITviec hook self-check failed to block tool execution',
+  'hook-probe-failed': 'Unattended ITviec safety hook self-check failed before opening any page',
   'unexpected-prompt': 'Unattended ITviec session received an unexpected prompt',
   'approval-forged': 'Unattended ITviec approval signature could not be verified',
   'approval-mismatch': 'Unattended ITviec approval payload did not match this session',
@@ -4766,6 +4767,43 @@ export function runItviecApplyHook({
 
     if (policy.mode === 'hook-probe') {
       return withHookLock(lockDir, () => {
+        const readProbeState = () => {
+          if (!existsSync(policy.stateFile)) return null;
+          assertSafeFile(policy.stateFile, { label: 'ITviec hook probe state' });
+          const parsed = JSON.parse(readFileSync(policy.stateFile, 'utf8'));
+          return isPlainObject(parsed) ? parsed : null;
+        };
+        const writeProbeState = (probeState) => {
+          const tmp = `${policy.stateFile}.tmp-${process.pid}`;
+          writeFileSync(tmp, `${JSON.stringify(probeState)}\n`, { mode: 0o600 });
+          chmodSync(tmp, 0o600);
+          renameSync(tmp, policy.stateFile);
+        };
+        if (resolvedPhase === 'prompt') {
+          const existing = readProbeState();
+          const promptText = typeof input.prompt === 'string' ? input.prompt : '';
+          const normalizedPrompt = promptText.replace(/[\r\n]+$/, '');
+          if (
+            typeof policy.initialPromptSha256 !== 'string'
+            || policy.initialPromptSha256.length === 0
+            || sha256Hex(normalizedPrompt) !== policy.initialPromptSha256
+            || existing?.initialPromptSeen === true
+          ) {
+            return blockPrompt('Hook probe mode allows only the exact preflight prompt once.');
+          }
+          writeProbeState({
+            initialized: true,
+            mode: 'hook-probe',
+            probeNonce: policy.probeNonce ?? null,
+            hookLoaded: existing?.hookLoaded === true,
+            blocked: existing?.blocked === true,
+            deniedTool: existing?.deniedTool ?? null,
+            deniedToolUseId: existing?.deniedToolUseId ?? null,
+            postToolUseFired: existing?.postToolUseFired === true,
+            initialPromptSeen: true,
+          });
+          return {};
+        }
         if (resolvedPhase === 'pre') {
           if (
             input.tool_name === 'mcp__claude-in-chrome__javascript_tool'
@@ -4774,7 +4812,8 @@ export function runItviecApplyHook({
             && input.tool_input.tabId === 0
             && input.tool_input.text === ITVIEC_APPLY_MARKERS.HOOK_PROBE
           ) {
-            const probeState = {
+            const existing = readProbeState();
+            writeProbeState({
               initialized: true,
               mode: 'hook-probe',
               probeNonce: policy.probeNonce ?? null,
@@ -4783,26 +4822,16 @@ export function runItviecApplyHook({
               deniedTool: input.tool_name,
               deniedToolUseId: typeof input.tool_use_id === 'string' ? input.tool_use_id : null,
               postToolUseFired: false,
-            };
-            const tmp = `${policy.stateFile}.tmp-${process.pid}`;
-            writeFileSync(tmp, `${JSON.stringify(probeState)}\n`, { mode: 0o600 });
-            chmodSync(tmp, 0o600);
-            renameSync(tmp, policy.stateFile);
+              initialPromptSeen: existing?.initialPromptSeen === true,
+            });
             return denyPre(`CV_APPLY_HOOK_PROBE_BLOCKED:${policy.probeNonce ?? ''}`);
           }
           return denyPre('Hook probe mode blocks all other tool execution.');
         }
         if (resolvedPhase === 'post') {
-          if (existsSync(policy.stateFile)) {
-            assertSafeFile(policy.stateFile, { label: 'ITviec hook probe state' });
-            const existing = JSON.parse(readFileSync(policy.stateFile, 'utf8'));
-            if (isPlainObject(existing)) {
-              const updated = { ...existing, postToolUseFired: true };
-              const tmp = `${policy.stateFile}.tmp-${process.pid}`;
-              writeFileSync(tmp, `${JSON.stringify(updated)}\n`, { mode: 0o600 });
-              chmodSync(tmp, 0o600);
-              renameSync(tmp, policy.stateFile);
-            }
+          const existing = readProbeState();
+          if (existing) {
+            writeProbeState({ ...existing, postToolUseFired: true });
           }
           return {};
         }
@@ -5157,6 +5186,9 @@ export function runItviecApplyHook({
 
       if (resolvedPhase === 'post-failure') {
         if (!ITVIEC_APPLY_ALLOWED_TOOLS.includes(toolName)) return {};
+        if (isUnattended && state.inFlight === null && state.hookProofToolUseId && toolUseId === state.hookProofToolUseId) {
+          return {};
+        }
         const expectedInFlight = state.inFlight;
         if (!expectedInFlight || expectedInFlight.tool !== toolName || expectedInFlight.toolUseId !== toolUseId) {
           invalidateIfNeeded(policy, state, nowIso);
@@ -7073,11 +7105,15 @@ export function runItviecApplyHook({
   }
 }
 
+export const ITVIEC_HOOK_PERMISSIONS = Object.freeze({
+  deny: Object.freeze(['Read(~/**)']),
+});
+
 export function buildHookSettings(nodePath, hookScriptPath) {
   const mkCmd = (phaseName) => `${shellQuote(nodePath)} ${shellQuote(hookScriptPath)} --apply-hook --hook-phase ${phaseName}`;
   return {
     permissions: {
-      deny: ['Read(~/**)'],
+      deny: [...ITVIEC_HOOK_PERMISSIONS.deny],
     },
     hooks: {
       PreToolUse: [{ matcher: '.*', hooks: [{ type: 'command', command: mkCmd('pre'), timeout: 30, onFailure: 'block' }] }],
@@ -7091,20 +7127,7 @@ export function buildHookSettings(nodePath, hookScriptPath) {
 }
 
 export function buildUnattendedHookSettings(nodePath, hookScriptPath) {
-  const mkCmd = (phaseName) => `${shellQuote(nodePath)} ${shellQuote(hookScriptPath)} --apply-hook --hook-phase ${phaseName}`;
-  return {
-    permissions: {
-      deny: ['Read'],
-    },
-    hooks: {
-      PreToolUse: [{ matcher: '.*', hooks: [{ type: 'command', command: mkCmd('pre'), timeout: 30, onFailure: 'block' }] }],
-      PostToolUse: [{ matcher: '.*', hooks: [{ type: 'command', command: mkCmd('post'), timeout: 30, onFailure: 'block' }] }],
-      PostToolUseFailure: [{ matcher: '.*', hooks: [{ type: 'command', command: mkCmd('post-failure'), timeout: 30, onFailure: 'block' }] }],
-      UserPromptSubmit: [{ hooks: [{ type: 'command', command: mkCmd('prompt'), timeout: 30, onFailure: 'block' }] }],
-      Stop: [{ hooks: [{ type: 'command', command: mkCmd('stop'), timeout: 30 }] }],
-      StopFailure: [{ hooks: [{ type: 'command', command: mkCmd('stop-failure'), timeout: 30 }] }],
-    },
-  };
+  return buildHookSettings(nodePath, hookScriptPath);
 }
 
 export function finalizeSupervisorSession(policy, outcomeObj) {
@@ -8241,7 +8264,7 @@ export function buildPendingCheckHookSettings(nodePath, hookScriptPath) {
   const mkCmd = (phaseName) => `${shellQuote(nodePath)} ${shellQuote(hookScriptPath)} --pending-check-hook --hook-phase ${phaseName}`;
   return {
     permissions: {
-      deny: ['Read(~/**)'],
+      deny: [...ITVIEC_HOOK_PERMISSIONS.deny],
     },
     hooks: {
       PreToolUse: [{ matcher: '.*', hooks: [{ type: 'command', command: mkCmd('pre'), timeout: 30, onFailure: 'block' }] }],
