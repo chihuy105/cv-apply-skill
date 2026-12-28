@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { hasDateHintText, parseDateFormat } from './dates.mjs';
 import { FormStop, NUMBER_FILL_REFUSAL, SENSITIVE_TEXT } from './form-page.mjs';
 import { cleanText, decodeEntities } from './jobs.mjs';
 import {
@@ -288,7 +289,7 @@ export function challengeFrame(frames) {
   });
 }
 
-const FILL_TYPES = new Set(['', 'text', 'tel', 'number', 'email', 'url', 'search']);
+const FILL_TYPES = new Set(['', 'text', 'tel', 'number', 'email', 'url', 'search', 'date']);
 const BUTTON_ACTIONS = new Set(['open', 'advance', 'upload-button', 'dismiss', 'discard']);
 
 export function canToggleHiddenInputViaLabel(info, action) {
@@ -350,6 +351,29 @@ export function linkedinGuardVerdict(info, action, expected = '') {
     return info.tag === 'input' && info.type === 'file' && (info.uploadMarked === true || info.inEasyApply === true) ? null : 'cv-apply refused to upload: the target is not the file input the Upload resume button opened.';
   }
   if (info.inEasyApply !== true) return `cv-apply refused to ${action}: the target is not inside the Easy Apply dialog.`;
+  if (action === 'blur') {
+    return info.inEasyApply === true && info.tag === 'input' && FILL_TYPES.has(String(info.type ?? '').toLowerCase())
+      ? null
+      : 'cv-apply blurs only an input inside the Easy Apply dialog.';
+  }
+  if (action === 'calendar-toggle') {
+    const allowedBtn =
+      (info.tag === 'button' && info.type === 'button')
+      || (info.role === 'button' && info.tag !== 'a');
+    if (
+      info.inEasyApply === true
+      && info.inFooter !== true
+      && info.dismiss !== true
+      && info.inLink !== true
+      && info.hasUnsafeChild !== true
+      && info.inCalendarPopup !== true
+      && allowedBtn
+      && !/submit|apply|send|next|review|continue|discard|delete|remove/i.test(`${text} ${aria}`)
+    ) {
+      return null;
+    }
+    return 'cv-apply toggles only the date field calendar button inside the Easy Apply dialog.';
+  }
   if (action === 'suggestion') {
     const expectedText = cleanText(String(expected));
     const allowedRoleOrButton =
@@ -466,6 +490,13 @@ export const LINKEDIN_READ_SCRIPT = String.raw`(() => {
     return { host: clip(host, 300), path: clip(path, 300), visible: shown(frame), width: Math.round(box.width), height: Math.round(box.height) };
   });
   const sensitiveInputs = Array.from(document.querySelectorAll('input')).filter((element) => shown(element) && (element.type === 'password' || /one-time-code|current-password|new-password/.test(element.getAttribute('autocomplete') || ''))).length;
+  const calendarOpen = Array.from(document.querySelectorAll('[role="grid"], [class*="datepicker" i], [class*="date-picker" i], [class*="daypicker" i], [aria-label*="calendar" i], [aria-label*="date picker" i]')).some((element) => {
+    if (!shown(element)) return false;
+    if (easy && easy.contains(element)) return false;
+    if (inDialog(element)) return false;
+    const cells = Array.from(element.querySelectorAll('[role="gridcell"], button, td')).filter(shown);
+    return cells.length >= 7;
+  });
   return JSON.stringify({
     url: location.href,
     title: clip(document.title, 300),
@@ -478,6 +509,7 @@ export const LINKEDIN_READ_SCRIPT = String.raw`(() => {
     toasts,
     iframes,
     sensitiveInputs,
+    calendarOpen,
   });
 })()`;
 
@@ -566,6 +598,17 @@ export function linkedinGuardScript(selector) {
   }
   const tag = element.tagName.toLowerCase();
   const type = clip(element.getAttribute('type') || (tag === 'input' ? 'text' : ''), 40).toLowerCase();
+  const calendarSelector = '[role="grid"], [class*="datepicker" i], [class*="date-picker" i], [class*="daypicker" i], [aria-label*="calendar" i], [aria-label*="date picker" i]';
+  let inCalendarPopup = false;
+  for (let cur = element.parentElement; cur && cur !== dialog && cur !== document.body; cur = cur.parentElement) {
+    if (!cur.matches || !cur.matches(calendarSelector)) continue;
+    const hasGridOrCells = Boolean(cur.querySelector('[role="grid"], table')) || cur.querySelectorAll('[role="gridcell"], button, td').length >= 7;
+    const hasNonHiddenInput = Boolean(cur.querySelector('input:not([type="hidden"])'));
+    if (hasGridOrCells && !hasNonHiddenInput) {
+      inCalendarPopup = true;
+      break;
+    }
+  }
   return JSON.stringify({
     count: 1,
     tag,
@@ -587,6 +630,7 @@ export function linkedinGuardScript(selector) {
     role: clip(element.getAttribute('role'), 40).toLowerCase(),
     inListbox: Boolean(element.closest('[role="listbox"]')),
     inOption: Boolean(element.closest('[role="option"]')),
+    inCalendarPopup,
     inLink: Boolean(element.closest('a[href]')),
     hasUnsafeChild: Boolean(element.querySelector('a[href], input, select, textarea, iframe, form, [type="submit"]')),
     toggleLabel: tag === 'input' && (type === 'checkbox' || type === 'radio') ? inspectToggleLabel(element, dialog, easy) : null,
@@ -925,6 +969,7 @@ export function validateLinkedInRead(raw) {
         height: Number.isFinite(item.height) ? Math.round(item.height) : 0,
       })),
     sensitiveInputs: Number.isFinite(raw.sensitiveInputs) ? Math.max(0, Math.trunc(raw.sensitiveInputs)) : 0,
+    calendarOpen: raw.calendarOpen === true,
   };
 }
 
@@ -1159,7 +1204,7 @@ function followRowText(ctrl) {
 
 const CONSENT_CONTROL_RE = /\b(?:privacy|policy|terms|conditions|consent|agree|accept|acknowledge|gdpr|data\s+protection|personal\s+data|confidential|nda)\b/i;
 
-const SAFE_QUESTION_KINDS = new Set(['text', 'number', 'single-choice', 'multi-choice', 'yes-no', 'checkbox']);
+const SAFE_QUESTION_KINDS = new Set(['text', 'number', 'date', 'single-choice', 'multi-choice', 'yes-no', 'checkbox']);
 
 function describeExtraQuestions(questions) {
   if (!questions || questions.length === 0) return null;
@@ -1792,6 +1837,52 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
     allowedOnePageNodes.add(resumeUploadNotice.button);
   }
 
+  const isSubmitButtonNode = (n) => {
+    if (n.tag !== 'button' && cleanText(n.attrs.role ?? '').toLowerCase() !== 'button') return false;
+    if (cleanText(n.attrs.type ?? '').toLowerCase() === 'submit') return true;
+    return /submit/i.test(`${textOf(n)} ${cleanText(n.attrs['aria-label'] ?? '')}`);
+  };
+  const CALENDAR_CONTAINER_RE = /\b(?:date-?picker|day-?picker|calendar)\b/i;
+  const CALENDAR_BUTTON_RE = /\b(?:calendar|date-?picker|choose\s+date|select\s+date|open\s+calendar|pick(?:er)?\s+date)\b/i;
+  const NON_CALENDAR_BUTTON_RE = /\b(?:clear|reset|remove|delete|close|dismiss|search|show|hide|password|info|help|tooltip|dropdown|menu|submit|next|back|upload|add|edit)\b/i;
+  const calendarPopups = new Set();
+  for (const node of findAll(
+    root,
+    (n) => n !== root && !closest(n, (p) => p.tag === 'header' || p.tag === 'footer'),
+  )) {
+    if (!isNodeVisible(node)) continue;
+    const role = cleanText(node.attrs.role ?? '').toLowerCase();
+    const attrText = `${node.attrs.class ?? ''} ${node.attrs.id ?? ''} ${node.attrs['data-testid'] ?? ''} ${node.attrs.componentkey ?? ''} ${node.attrs['aria-label'] ?? ''}`;
+    const hasGridOrTable = findAll(
+      node,
+      (d) => d.tag === 'table' || ['grid', 'gridcell'].includes(cleanText(d.attrs.role ?? '').toLowerCase()),
+    ).length > 0;
+    const dayCellNodes = findAll(
+      node,
+      (d) => d.tag === 'button' || d.tag === 'td' || cleanText(d.attrs.role ?? '').toLowerCase() === 'gridcell',
+    );
+    const dayNumberCount = dayCellNodes.filter((d) => /^(?:[1-9]|[12]\d|3[01])$/.test(textOf(d))).length;
+    const hasGrid =
+      role === 'grid'
+      && (dayNumberCount >= 7 || dayCellNodes.length >= 7 || CALENDAR_CONTAINER_RE.test(attrText));
+    const hasNestedDialog =
+      role === 'dialog'
+      && (CALENDAR_CONTAINER_RE.test(attrText) || (hasGridOrTable && dayNumberCount >= 7));
+    const hasNonHiddenTextInput =
+      findAll(
+        node,
+        (d) => d.tag === 'input' && ['', 'text', 'date'].includes(cleanText(d.attrs.type ?? 'text').toLowerCase()),
+      ).length > 0;
+    const hasPickerContainer =
+      CALENDAR_CONTAINER_RE.test(attrText)
+      && (hasGridOrTable || dayNumberCount >= 7)
+      && !hasNonHiddenTextInput;
+    if (hasGrid || hasNestedDialog || hasPickerContainer) {
+      calendarPopups.add(node);
+    }
+  }
+  let calendarOpen = calendarPopups.size > 0;
+
   const groups = new Map();
   for (const ctrl of findAll(
     root,
@@ -1799,7 +1890,7 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
   )) {
     const ref = ctrl.attrs['data-cv-apply-ref'];
     if (claimedRefs.has(ref)) continue;
-    if (closest(ctrl, (n) => cleanText(n.attrs.role ?? '').toLowerCase() === 'listbox')) continue;
+    if (closest(ctrl, (n) => cleanText(n.attrs.role ?? '').toLowerCase() === 'listbox' || calendarPopups.has(n))) continue;
     const type = ctrl.tag === 'input' ? cleanText(ctrl.attrs.type ?? 'text').toLowerCase() || 'text' : ctrl.tag;
     if (ctrl.tag === 'input' && SKIP_TEXT_INPUTS.has(type)) continue;
 
@@ -1900,7 +1991,7 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
     const hasStatusSibling = Boolean(
       first.parent && first.parent.children.some((sib) => sib !== first && cleanText(sib.attrs?.role ?? '').toLowerCase() === 'status'),
     );
-    const suggestionList =
+    let suggestionList =
       kind === 'text'
       && !multiline
       && (
@@ -1916,6 +2007,67 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
 
     const descIds = fieldDescribedByIds(controls, groupEl);
     const notes = collectNotes(groupEl, descIds, byId);
+    const placeholder = firstTag === 'input' ? cleanText(first.attrs.placeholder ?? '').slice(0, 80) : '';
+    const ariaDesc = cleanText(first.attrs['aria-description'] ?? '').slice(0, 120);
+    const dateHint = notes.find((n) => parseDateFormat(n) !== null) ?? (parseDateFormat(ariaDesc) ? ariaDesc : '');
+
+    let calendarButton = null;
+    if (kind === 'text' && !multiline) {
+      const searchRoot = groupEl !== first
+        ? groupEl
+        : (first.parent && findAll(first.parent, (n) => n.tag === 'input' || n.tag === 'select' || n.tag === 'textarea').length === 1
+            ? first.parent
+            : null);
+      if (searchRoot) {
+        const singleInputInRoot = findAll(searchRoot, (n) => n.tag === 'input' || n.tag === 'select' || n.tag === 'textarea').length === 1;
+        const btnCandidates = findAll(
+          searchRoot,
+          (n) =>
+            (n.tag === 'button' || cleanText(n.attrs.role ?? '').toLowerCase() === 'button')
+            && n !== dismissBtn
+            && !closest(n, (p) => p.tag === 'footer' || cleanText(p.attrs.role ?? '').toLowerCase() === 'listbox' || calendarPopups.has(p))
+            && !isSubmitButtonNode(n),
+        );
+        for (const btn of btnCandidates) {
+          const svgMeta = findAll(btn, (d) => d.tag === 'svg' || d.tag === 'use')
+            .map((d) => `${d.attrs['data-test-icon'] ?? ''} ${d.attrs['aria-label'] ?? ''} ${d.attrs.class ?? ''} ${d.attrs.id ?? ''} ${d.attrs.href ?? ''} ${d.attrs['xlink:href'] ?? ''}`)
+            .join(' ');
+          const btnMeta = `${btn.attrs['aria-label'] ?? ''} ${btn.attrs.title ?? ''} ${btn.attrs.id ?? ''} ${btn.attrs.name ?? ''} ${btn.attrs['data-testid'] ?? ''} ${btn.attrs.class ?? ''} ${btn.attrs.componentkey ?? ''}`;
+          const btnHasPopup = cleanText(btn.attrs['aria-haspopup'] ?? '').toLowerCase();
+          const hasExplicitCalendarSignal = CALENDAR_BUTTON_RE.test(`${btnMeta} ${svgMeta}`);
+          const hasDialogPopupSignal = !suggestionList && (btnHasPopup === 'dialog' || btnHasPopup === 'grid' || btnHasPopup === 'true');
+          const hasIconPairSignal =
+            !suggestionList
+            && singleInputInRoot
+            && textOf(btn) === ''
+            && !NON_CALENDAR_BUTTON_RE.test(btnMeta);
+          if (hasExplicitCalendarSignal || hasDialogPopupSignal || hasIconPairSignal) {
+            calendarButton = btn;
+            break;
+          }
+        }
+      }
+    }
+
+    let dateInputType;
+    let calendarButtonRef;
+    if (kind === 'text' && !multiline) {
+      const hasDateSignal =
+        firstType === 'date'
+        || parseDateFormat(placeholder) !== null
+        || hasDateHintText(placeholder)
+        || notes.some(hasDateHintText)
+        || hasDateHintText(ariaDesc)
+        || /date-?picker|artdeco-datepicker|calendar/i.test(`${first.attrs.id ?? ''} ${first.attrs.name ?? ''} ${first.attrs.class ?? ''} ${focusKey} ${first.attrs.componentkey ?? ''}`)
+        || Boolean(calendarButton);
+      if (hasDateSignal) {
+        kind = 'date';
+        suggestionList = false;
+        dateInputType = firstType === 'date' ? 'date' : 'text';
+        calendarButtonRef = calendarButton?.attrs['data-cv-apply-ref'] ?? null;
+      }
+    }
+
     questionFields.push({ key, label, controls, descIds });
 
     questions.push({
@@ -1925,6 +2077,9 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
       kind,
       multiline,
       suggestionList,
+      placeholder,
+      ...(dateHint ? { dateHint } : {}),
+      ...(kind === 'date' ? { dateInputType, calendarButtonRef } : {}),
       options,
       controls: mappedControls,
       onScreen,
@@ -1936,11 +2091,6 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
   const suggestions = [];
   let suggestionListOpen = false;
   const suggestionListboxes = new Set();
-  const isSubmitButtonNode = (n) => {
-    if (n.tag !== 'button' && cleanText(n.attrs.role ?? '').toLowerCase() !== 'button') return false;
-    if (cleanText(n.attrs.type ?? '').toLowerCase() === 'submit') return true;
-    return /submit/i.test(`${textOf(n)} ${cleanText(n.attrs['aria-label'] ?? '')}`);
-  };
   const isRecognisedSuggestionListbox = (listbox) => {
     if (!hasTextQuestion) return false;
     for (const d of findAll(listbox, (node) => node !== listbox)) {
@@ -2298,6 +2448,8 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
       duplicateContactCount: duplicateContacts.length,
       questionCount: questions.length,
       unknownControlCount: unknownControls.length,
+      calendarOpen,
+      suggestionListOpen,
       matchedContacts: ['email', 'phoneCountry', 'phone'].filter((k) => Boolean(contact[k])),
     },
   });
@@ -2322,6 +2474,7 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
     questions,
     suggestions,
     suggestionListOpen,
+    calendarOpen,
     unknownControls,
     unknownControlDetails,
     onePageChecks,
@@ -2488,17 +2641,49 @@ export function parseOtherDialog(html, stateByRef = new Map()) {
     if (label === 'Discard' && !discardRef && stateByRef.get(ref)?.disabled !== true) discardRef = ref;
     if (label === 'Save' && !saveRef && stateByRef.get(ref)?.disabled !== true) saveRef = ref;
   }
-  return { heading, text, discardRef, saveRef, isDiscardPrompt, isLoadingEasyApply };
+  const hasPasswordOrControlStop = findAll(
+    root,
+    (n) =>
+      (n.tag === 'input' && (n.attrs.type ?? '').toLowerCase() === 'password')
+      || (n.tag === 'button' && ((n.attrs.type ?? '').toLowerCase() === 'submit' || /\b(?:submit|discard|save|apply|sign\s*in|log\s*in|verify|continue)\b/i.test(textOf(n)))),
+  ).length > 0;
+  const hasCalendarAttr = findAll(
+    root,
+    (n) => /\b(?:date-?picker|day-?picker|calendar)\b/i.test(`${n.attrs.class ?? ''} ${n.attrs.id ?? ''} ${n.attrs['data-testid'] ?? ''} ${n.attrs['aria-label'] ?? ''}`),
+  ).length > 0;
+  const dayButtonCount = findAll(
+    root,
+    (d) => (d.tag === 'button' || d.tag === 'td' || cleanText(d.attrs.role ?? '').toLowerCase() === 'gridcell') && /^(?:[1-9]|[12]\d|3[01])$/.test(textOf(d)),
+  ).length;
+  const hasGrid = findAll(root, (n) => cleanText(n.attrs.role ?? '').toLowerCase() === 'grid').length > 0;
+  const hasCalendarTable = findAll(root, (n) => n.tag === 'table').some(
+    (tbl) => findAll(tbl, (d) => (d.tag === 'button' || d.tag === 'td' || cleanText(d.attrs.role ?? '').toLowerCase() === 'gridcell') && /^(?:[1-9]|[12]\d|3[01])$/.test(textOf(d))).length >= 7,
+  );
+  const isCalendarPopup =
+    !isDiscardPrompt
+    && !isLoadingEasyApply
+    && !classifyNotice(`${heading} ${fullText}`)
+    && !hasPasswordOrControlStop
+    && (hasGrid || hasCalendarTable || (hasCalendarAttr && dayButtonCount >= 7));
+  return { heading, text, discardRef, saveRef, isDiscardPrompt, isLoadingEasyApply, isCalendarPopup };
 }
 
 export function parseLinkedInRead(raw) {
   const data = validateLinkedInRead(raw);
   const stateByRef = new Map(data.state.map((entry) => [entry.ref, entry]));
+  const dialog = data.easyApply ? parseEasyApplyDialog(data.easyApply, stateByRef) : null;
+  const otherDialogs = data.otherDialogs.map((html) => parseOtherDialog(html, stateByRef));
+  if (dialog && (data.calendarOpen === true || otherDialogs.some((other) => other.isCalendarPopup === true))) {
+    dialog.calendarOpen = true;
+    if (dialog.outline?.summary) {
+      dialog.outline.summary.calendarOpen = true;
+    }
+  }
   return {
     url: data.url,
     title: data.title,
-    dialog: data.easyApply ? parseEasyApplyDialog(data.easyApply, stateByRef) : null,
-    otherDialogs: data.otherDialogs.map((html) => parseOtherDialog(html, stateByRef)),
+    dialog,
+    otherDialogs,
     applyButton: data.applyButton,
     topText: data.topText,
     applied: /\bApplied\b[^.]{0,40}\bago\b|\bApplication (?:submitted|sent)\b/i.test(data.topText),
@@ -2541,6 +2726,7 @@ export function pageNotice(model, { allowDiscardPrompt = false, allowLoadingEasy
       };
     }
     if (allowLoadingEasyApply && !model.dialog && other.isLoadingEasyApply) continue;
+    if (model.dialog && other.isCalendarPopup === true) continue;
     return {
       kind: 'notice',
       record: 'unusual-activity',

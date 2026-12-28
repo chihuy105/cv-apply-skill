@@ -35,7 +35,7 @@ import {
 import { answerQuestion, forgetQuestion, loadForm, questionIdFor, resolveForm, saveForm, setStandardAnswer } from '../scripts/lib/questions.mjs';
 import { clearReviewShots } from '../scripts/lib/review-shots.mjs';
 import { assertScheduledFill, assertScheduledSend } from '../scripts/lib/schedule-guard.mjs';
-import { disableApply, disableLinkedinOwnEmail, disableUnattended, enableApply, enableInboxRemoteSend, enableItviecUnattended, enableLinkedinOwnEmail, enableSource, enableUnattended, setApplicant, upsertProfile } from '../scripts/lib/settings.mjs';
+import { disableApply, disableLinkedinOwnEmail, disableUnattended, enableApply, enableInboxRemoteSend, enableItviecUnattended, enableLinkedinOwnEmail, enableSource, enableUnattended, setApplicant, setStartDateSetting, upsertProfile } from '../scripts/lib/settings.mjs';
 import { UserError, acquireApplyLock, browserSessions, initHome, readApplyLock, readDocument, readOptionalDocument, updateDocument } from '../scripts/lib/store.mjs';
 
 const cliPath = fileURLToPath(new URL('../scripts/cv-apply.mjs', import.meta.url));
@@ -3104,6 +3104,7 @@ function createFakeLinkedInHarness(hooks = {}) {
           toasts: hooks.toasts ?? [],
           iframes: hooks.iframes ?? [],
           sensitiveInputs: hooks.sensitiveInputs ?? 0,
+          calendarOpen: typeof hooks.calendarOpen === 'function' ? Boolean(hooks.calendarOpen({ step, inputValues, state })) : Boolean(hooks.calendarOpen),
         };
         const model = parseLinkedInRead(raw);
         hooks.onModel?.({ step, uploaded, pdfName: pdf?.name ?? null, model });
@@ -3137,6 +3138,8 @@ function createFakeLinkedInHarness(hooks = {}) {
           step = 'job-page';
         } else if (action === 'suggestion') {
           hooks.onSuggestionPress?.({ step, ref, expected, text, entry: refEntry, inputValues, state });
+        } else if (action === 'calendar-toggle') {
+          hooks.onCalendarToggle?.({ step, ref, entry: refEntry, inputValues, state });
         }
       },
       fill(ref, text) {
@@ -3144,6 +3147,15 @@ function createFakeLinkedInHarness(hooks = {}) {
         const refEntry = currentRefs.find((r) => r.ref === ref);
         if (refEntry?.id) inputValues.set(refEntry.id, text);
         hooks.onFill?.({ step, ref, text, entry: refEntry, inputValues, state });
+      },
+      blur(ref) {
+        log.push({ op: 'blur', ref, step });
+        const refEntry = currentRefs.find((r) => r.ref === ref);
+        hooks.onBlur?.({ step, ref, entry: refEntry, inputValues, state });
+      },
+      clickDialogHeading() {
+        log.push({ op: 'clickDialogHeading', step });
+        return hooks.onClickDialogHeading?.({ step, inputValues, state }) ?? { ok: true };
       },
       select(ref, label) {
         log.push({ op: 'select', ref, label });
@@ -4421,20 +4433,13 @@ test('LinkedIn conditional follow-up on continuation and reread downgrades compl
   assert.equal(prepareApply(home, jobId, { unattended: true, now: NOW, timeZone: TZ }).ready, false);
   const contNoBranch1 = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
   assert.equal(contNoBranch1.ready, true, JSON.stringify(contNoBranch1.gates));
-  const hNoBranch1 = createFakeLinkedInHarness({ states: { questions: baseQuestionsHtml } });
-  const resNoBranch1 = fillApply(home, jobId, { linkedinBrowserFactory: hNoBranch1.factory, approvePlan: contNoBranch1.planSha256, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
-  assert.equal(resNoBranch1.outcome, 'stopped');
-  assert.equal(resNoBranch1.kind, 'read');
-  assert.equal(resNoBranch1.progress, 'partial');
-  assert.equal(hNoBranch1.log.some((e) => e.op === 'fill' && (e.text === '6' || e.text === '1')), false);
-
-  const contNoBranch2 = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
-  assert.equal(contNoBranch2.ready, true, JSON.stringify(contNoBranch2.gates));
-  const hNoBranch2 = createFakeLinkedInHarness({ states: { questions: baseQuestionsHtml } });
-  const resNoBranch2 = fillApply(home, jobId, { linkedinBrowserFactory: hNoBranch2.factory, approvePlan: contNoBranch2.planSha256, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
-  assert.equal(resNoBranch2.outcome, 'stopped');
-  assert.equal(resNoBranch2.kind, 'read');
-  assert.equal(resNoBranch2.progress, 'complete');
+  const hNoBranch = createFakeLinkedInHarness({ states: { questions: baseQuestionsHtml } });
+  const resNoBranch = fillApply(home, jobId, { linkedinBrowserFactory: hNoBranch.factory, approvePlan: contNoBranch1.planSha256, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+  assert.equal(resNoBranch.outcome, 'stopped');
+  assert.equal(resNoBranch.kind, 'read');
+  assert.equal(resNoBranch.progress, 'complete');
+  assert.equal(hNoBranch.log.some((e) => e.op === 'fill' && e.text === '6'), true);
+  assert.equal(hNoBranch.log.some((e) => e.op === 'fill' && e.text === '1'), true);
   const finalSaved = loadForm(home, jobId);
   assert.equal(finalSaved.progress.state, 'complete');
   assert.equal(finalSaved.fields.length, 3);
@@ -9740,5 +9745,418 @@ test('LinkedIn Easy Apply stops cleanly when no suggestion matches, when the lis
     assert.match(out.reason, /kept its suggestion list open after picking "Ho Chi Minh City, Vietnam"/);
     assert.equal(harness.log.filter((e) => e.op === 'press' && e.action === 'suggestion').length, 1);
     assert.equal(harness.log.some((e) => e.op === 'press' && e.action === 'advance'), false);
+  }
+});
+
+test('F84: editing an answer on a LinkedIn form keeps optional left-empty and answered fields across prepares and stops on genuine unknown optional/required fields', (t) => {
+  const { home, jobId } = setupLinkedIn(t);
+  const page3Extra = `
+    <div componentkey="easyApplyFieldFocus_ea_validation_p2_0_888111222">
+      <p>Date Available*</p>
+      <input required="" id="_r_date_" aria-label="Date Available" placeholder="mm/dd/yyyy" type="text" value="">
+      <button type="button" aria-label="Open calendar"></button>
+    </div>
+    <div componentkey="easyApplyFieldFocus_ea_validation_p2_0_888111333">
+      <p>Referred by (Name)</p>
+      <input id="_r_ref_" aria-label="Referred by (Name)" type="text" value="">
+    </div>
+  `;
+
+  // 1. Discovery stops on page 3 (questions)
+  const f84DiscoveryHooks = {
+    extraQuestionHtml: page3Extra,
+    isDisabled: ({ step, entry, inputValues }) => (
+      step === 'questions' && entry.tag === 'button' && entry.innerText === 'Review' && !inputValues.get('_r_date_')
+    ),
+    canAdvance: ({ step, inputValues }) => !(step === 'questions' && !inputValues.get('_r_date_')),
+  };
+  prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const hDisc = createFakeLinkedInHarness(f84DiscoveryHooks);
+  const resDisc = fillApply(home, jobId, { linkedinBrowserFactory: hDisc.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+  assert.equal(resDisc.outcome, 'stopped');
+  assert.equal(resDisc.kind, 'unplanned');
+  assert.equal(resDisc.progress, 'partial');
+
+  const form1 = loadForm(home, jobId);
+  assert.ok(form1.fields.some((f) => f.label === 'Referred by (Name)' && f.required === false));
+  for (const [fieldKey, value] of [
+    ['li-32963561428', 'Yes'],
+    ['li-32963561420', '6'],
+    ['li-32963561412', '1'],
+    ['li-888111222', '2027-01-15'],
+  ]) {
+    answerQuestion(home, { jobId, questionId: form1.fields.find((f) => f.fieldKey === fieldKey).questionId, value, scope: 'never' }, { now: NOW });
+  }
+
+  // 2. prepareApply includes "Referred by (Name)" as left-empty
+  const plan1 = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(plan1.ready, true);
+  assert.equal(plan1.fields.some((f) => f.label === 'Referred by (Name)' && f.origin === 'left-empty' && f.value === null), true);
+
+  // 3. fillApply stops on page 3 (mismatch on Date Available)
+  const hStop = createFakeLinkedInHarness({
+    extraQuestionHtml: page3Extra,
+    onFill: ({ entry, inputValues }) => {
+      if (entry?.id === '_r_date_') inputValues.set('_r_date_', '01/16/2027');
+    },
+  });
+  const resStop = fillApply(home, jobId, { linkedinBrowserFactory: hStop.factory, approvePlan: plan1.planSha256, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+  assert.equal(resStop.outcome, 'stopped');
+  assert.equal(resStop.kind, 'mismatch');
+
+  // 4. Edit an earlier answer on page 3 -> invalidateDependent fires, yet ALL fields stay preserved
+  answerQuestion(home, { jobId, questionId: form1.fields.find((f) => f.fieldKey === 'li-32963561428').questionId, value: 'No', scope: 'never' }, { now: NOW });
+  const formAfterEdit = loadForm(home, jobId);
+  assert.equal(formAfterEdit.progress.state, 'partial');
+  assert.equal(formAfterEdit.fields.some((f) => f.label === 'Referred by (Name)'), true);
+  assert.equal(formAfterEdit.fields.some((f) => f.label === 'Date Available'), true);
+
+  // 5. Re-prepare STILL includes "Referred by (Name)" as left-empty and all answered questions
+  const plan2 = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(plan2.ready, true);
+  assert.equal(plan2.fields.some((f) => f.label === 'Referred by (Name)' && f.origin === 'left-empty' && f.value === null), true);
+  assert.equal(plan2.fields.some((f) => f.label === 'Date Available' && f.value === '2027-01-15'), true);
+
+  // 6. Multiple prepares & continuation fill completes cleanly without false unplanned
+  const plan3 = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const hComplete = createFakeLinkedInHarness({ extraQuestionHtml: page3Extra });
+  const resComplete = fillApply(home, jobId, { linkedinBrowserFactory: hComplete.factory, approvePlan: plan3.planSha256, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+  assert.equal(resComplete.outcome, 'stopped');
+  assert.equal(resComplete.kind, 'read');
+  assert.equal(resComplete.progress, 'complete');
+
+  const finalPlan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  const hReview = createFakeLinkedInHarness({ extraQuestionHtml: page3Extra });
+  const resReview = fillApply(home, jobId, { linkedinBrowserFactory: hReview.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+  assert.equal(resReview.outcome, 'review');
+  abortApply(home, jobId, { now: NOW });
+
+  // 7. Genuinely unknown optional and required questions on screen still stop as unplanned
+  const hUnknownOpt = createFakeLinkedInHarness({
+    extraQuestionHtml: `${page3Extra}<div componentkey="easyApplyFieldFocus_ea_validation_p2_0_888111444"><p>Optional note</p><input id="_r_opt_" aria-label="Optional note" type="text" value=""></div>`,
+  });
+  const resUnknownOpt = fillApply(home, jobId, { linkedinBrowserFactory: hUnknownOpt.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+  assert.equal(resUnknownOpt.outcome, 'stopped');
+  assert.equal(resUnknownOpt.kind, 'unplanned');
+  assert.equal(resUnknownOpt.questions.some((q) => q.label === 'Optional note'), true);
+
+  const planRetry = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+  assert.equal(planRetry.ready, true);
+  const hUnknownReq = createFakeLinkedInHarness({
+    extraQuestionHtml: `${page3Extra}<div componentkey="easyApplyFieldFocus_ea_validation_p2_0_888111555"><p>Required note*</p><input required="" id="_r_req_" aria-label="Required note" type="text" value=""></div>`,
+  });
+  const resUnknownReq = fillApply(home, jobId, { linkedinBrowserFactory: hUnknownReq.factory, ...(planRetry.form.progress === 'partial' ? { approvePlan: planRetry.planSha256 } : {}), now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+  assert.equal(resUnknownReq.outcome, 'stopped');
+  assert.equal(resUnknownReq.kind, 'unplanned');
+  assert.equal(resUnknownReq.questions.some((q) => q.label === 'Required note'), true);
+});
+
+test('F83: LinkedIn date fields, placeholder order, day>12 guard, calendar closing, startDate setting, review, and scrubbed stop outline', (t) => {
+  const dateQuestionHtml = ({ placeholder = 'mm/dd/yyyy', inputType = 'text', label = 'Date Available', id = '_r_date_', key = '888222111', withBtn = true } = {}) => `
+    <div componentkey="easyApplyFieldFocus_ea_validation_p2_0_${key}">
+      <p>${label}*</p>
+      <input required="" id="${id}" aria-label="${label}" ${placeholder ? `placeholder="${placeholder}"` : ''} type="${inputType}" value="">
+      ${withBtn ? '<button type="button" aria-label="Open calendar"></button>' : ''}
+    </div>
+  `;
+  const setupDateForm = (extraHtml, answers = []) => {
+    const ctx = setupLinkedIn(t);
+    prepareApply(ctx.home, ctx.jobId, { now: NOW, timeZone: TZ });
+    const hDisc = createFakeLinkedInHarness({
+      extraQuestionHtml: extraHtml,
+      isDisabled: ({ step, entry }) => step === 'questions' && entry.tag === 'button' && entry.innerText === 'Review',
+      canAdvance: ({ step }) => step !== 'questions',
+    });
+    fillApply(ctx.home, ctx.jobId, { linkedinBrowserFactory: hDisc.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    const form = loadForm(ctx.home, ctx.jobId);
+    for (const [fieldKey, value] of [
+      ['li-32963561428', 'Yes'],
+      ['li-32963561420', '6'],
+      ['li-32963561412', '1'],
+      ...answers,
+    ]) {
+      const qid = form.fields.find((f) => f.fieldKey === fieldKey).questionId;
+      answerQuestion(ctx.home, { jobId: ctx.jobId, questionId: qid, value, scope: 'never' }, { now: NOW });
+    }
+    return { ...ctx, form };
+  };
+
+  // 1. Legacy incompatible text answer ('2 weeks notice') blocks prepareApply BEFORE opening browser
+  {
+    const { home, jobId, form } = setupDateForm(dateQuestionHtml());
+    const dateField = form.fields.find((f) => f.fieldKey === 'li-888222111');
+    updateDocument(home, 'questions', (doc) => {
+      doc.questions.push({
+        id: dateField.questionId,
+        text: 'Date Available',
+        answers: [{ value: '2 weeks notice', kind: 'text', scope: 'never', jobId, savedAt: NOW }],
+      });
+      return doc;
+    });
+    const prep = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(prep.ready, false);
+    assert.equal(prep.missing.some((m) => m.fieldKey === 'li-888222111' && m.reason === 'date-value-required'), true);
+  }
+
+  // 2. Legacy '01/15/2027' accepted, typed as '01/15/2027' under mm/dd/yyyy, matches LinkedIn '1/15/2027', review shows sent date
+  {
+    const { home, jobId, form } = setupDateForm(dateQuestionHtml());
+    const dateField = form.fields.find((f) => f.fieldKey === 'li-888222111');
+    updateDocument(home, 'questions', (doc) => {
+      doc.questions.push({
+        id: dateField.questionId,
+        text: 'Date Available',
+        answers: [{ value: '01/15/2027', kind: 'text', scope: 'never', jobId, savedAt: NOW }],
+      });
+      return doc;
+    });
+    const plan1 = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(plan1.ready, true);
+    const hCont = createFakeLinkedInHarness({
+      extraQuestionHtml: dateQuestionHtml(),
+      onFill: ({ entry, inputValues }) => {
+        if (entry?.id === '_r_date_') inputValues.set('_r_date_', '1/15/2027');
+      },
+    });
+    const contRes = fillApply(home, jobId, { linkedinBrowserFactory: hCont.factory, approvePlan: plan1.planSha256, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(contRes.outcome, 'stopped');
+    assert.equal(contRes.kind, 'read');
+    assert.equal(contRes.progress, 'complete');
+
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const hRev = createFakeLinkedInHarness({
+      extraQuestionHtml: dateQuestionHtml(),
+      onFill: ({ entry, inputValues }) => {
+        if (entry?.id === '_r_date_') inputValues.set('_r_date_', '1/15/2027');
+      },
+    });
+    const revRes = fillApply(home, jobId, { linkedinBrowserFactory: hRev.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(revRes.outcome, 'review');
+    const review = readReviewContent(home, jobId, { now: NOW });
+    const row = review.fields.find((f) => f.fieldKey === 'li-888222111');
+    assert.equal(row.value, '2027-01-15');
+    assert.equal(row.sentDate, '01/15/2027');
+    assert.equal(row.onScreen, '1/15/2027');
+  }
+
+  // 3. dd/mm/yyyy & yyyy-mm-dd formatting; no-placeholder day>12 passes; no-placeholder day<=12 stops BEFORE typing with scrubbed dialog-outline.json
+  {
+    for (const [placeholder, expectedTyped] of [['dd/mm/yyyy', '05/01/2027'], ['yyyy-mm-dd', '2027-01-05']]) {
+      const { home, jobId } = setupDateForm(dateQuestionHtml({ placeholder }), [['li-888222111', '2027-01-05']]);
+      const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+      const h = createFakeLinkedInHarness({ extraQuestionHtml: dateQuestionHtml({ placeholder }) });
+      const res = fillApply(home, jobId, { linkedinBrowserFactory: h.factory, approvePlan: plan.planSha256, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+      assert.equal(res.outcome, 'stopped');
+      assert.equal(res.kind, 'read');
+      assert.equal(h.log.some((e) => e.op === 'fill' && e.text === expectedTyped), true);
+    }
+
+    // No placeholder + day > 12 succeeds
+    {
+      const { home, jobId } = setupDateForm(dateQuestionHtml({ placeholder: '' }), [['li-888222111', '2027-01-15']]);
+      const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+      const h = createFakeLinkedInHarness({ extraQuestionHtml: dateQuestionHtml({ placeholder: '' }) });
+      const res = fillApply(home, jobId, { linkedinBrowserFactory: h.factory, approvePlan: plan.planSha256, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+      assert.equal(res.outcome, 'stopped');
+      assert.equal(res.kind, 'read');
+      assert.equal(h.log.some((e) => e.op === 'fill' && e.text === '01/15/2027'), true);
+    }
+
+    // No placeholder + day <= 12 stops BEFORE typing and writes stopField in dialog-outline.json with zero typed values
+    {
+      const { home, jobId } = setupDateForm(dateQuestionHtml({ placeholder: '' }), [['li-888222111', '2027-01-05']]);
+      const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+      const h = createFakeLinkedInHarness({ extraQuestionHtml: dateQuestionHtml({ placeholder: '' }) });
+      const res = fillApply(home, jobId, { linkedinBrowserFactory: h.factory, approvePlan: plan.planSha256, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+      assert.equal(res.outcome, 'stopped');
+      assert.equal(res.kind, 'mismatch');
+      assert.equal(h.log.some((e) => e.op === 'fill' && e.text.includes('2027')), false);
+      const outline = JSON.parse(readFileSync(join(submissionDir(home, jobId), DIALOG_OUTLINE_FILE), 'utf8'));
+      assert.equal(outline.stopField.fieldKey, 'li-888222111');
+      assert.equal(outline.stopField.kind, 'date');
+      assert.equal(outline.stopField.placeholder, null);
+      assert.equal(outline.stopField.calendarOpen, false);
+      assert.equal(outline.stopField.suggestionListOpen, false);
+      assert.equal(JSON.stringify(outline).includes('2027-01-05'), false);
+    }
+  }
+
+  // 4. Wrong readback ('2' or '01/16/2027') stops with exact shown text and scrubs typed date from dialog-outline.json
+  {
+    for (const badShown of ['2', '01/16/2027']) {
+      const { home, jobId } = setupDateForm(dateQuestionHtml(), [['li-888222111', '2027-01-15']]);
+      const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+      const h = createFakeLinkedInHarness({
+        extraQuestionHtml: dateQuestionHtml(),
+        onFill: ({ entry, inputValues }) => {
+          if (entry?.id === '_r_date_') inputValues.set('_r_date_', badShown);
+        },
+      });
+      const res = fillApply(home, jobId, { linkedinBrowserFactory: h.factory, approvePlan: plan.planSha256, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+      assert.equal(res.outcome, 'stopped');
+      assert.equal(res.kind, 'mismatch');
+      assert.ok(res.reason.includes(`"${badShown}"`));
+      const outline = JSON.parse(readFileSync(join(submissionDir(home, jobId), DIALOG_OUTLINE_FILE), 'utf8'));
+      assert.equal(outline.stopField.placeholder, 'mm/dd/yyyy');
+      assert.equal(outline.stopField.calendarOpen, false);
+      assert.equal(outline.stopField.suggestionListOpen, false);
+      const outlineText = JSON.stringify(outline);
+      assert.equal(outlineText.includes('01/15/2027'), false);
+      assert.equal(outlineText.includes('2027-01-15'), false);
+      assert.equal(String(outline.reason ?? '').includes(`"${badShown}"`), false);
+      if (badShown.length > 1) assert.equal(outlineText.includes(badShown), false);
+    }
+  }
+
+  // 5. Calendar popup closes cleanly via blur (or toggle / heading); stuck calendar stops with calendarOpen: true; altered day stops with shown text
+  {
+    // Closes via blur without picking another day
+    {
+      const { home, jobId } = setupDateForm(dateQuestionHtml(), [['li-888222111', '2027-01-15']]);
+      const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+      const h = createFakeLinkedInHarness({
+        extraQuestionHtml: dateQuestionHtml(),
+        calendarOpen: ({ state }) => Boolean(state.popupOpen),
+        onFill: ({ entry, state }) => {
+          if (entry?.id === '_r_date_') state.popupOpen = true;
+        },
+        onBlur: ({ state }) => {
+          state.popupOpen = false;
+        },
+      });
+      const res = fillApply(home, jobId, { linkedinBrowserFactory: h.factory, approvePlan: plan.planSha256, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+      assert.equal(res.outcome, 'stopped');
+      assert.equal(res.kind, 'read');
+      assert.equal(res.progress, 'complete');
+      assert.equal(h.log.some((e) => e.op === 'blur'), true);
+      assert.equal(h.log.some((e) => e.op === 'press' && e.action === 'calendar-toggle'), false);
+    }
+
+    // Falls back to toggle -> heading click when blur doesn't close it
+    {
+      const { home, jobId } = setupDateForm(dateQuestionHtml(), [['li-888222111', '2027-01-15']]);
+      const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+      const h = createFakeLinkedInHarness({
+        extraQuestionHtml: dateQuestionHtml(),
+        calendarOpen: ({ state }) => Boolean(state.popupOpen),
+        onFill: ({ entry, state }) => {
+          if (entry?.id === '_r_date_') state.popupOpen = true;
+        },
+        onClickDialogHeading: ({ state }) => {
+          state.popupOpen = false;
+          return { ok: true };
+        },
+      });
+      const res = fillApply(home, jobId, { linkedinBrowserFactory: h.factory, approvePlan: plan.planSha256, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+      assert.equal(res.outcome, 'stopped');
+      assert.equal(res.kind, 'read');
+      assert.equal(h.log.some((e) => e.op === 'blur'), true);
+      assert.equal(h.log.some((e) => e.op === 'press' && e.action === 'calendar-toggle'), true);
+      assert.equal(h.log.some((e) => e.op === 'clickDialogHeading'), true);
+    }
+
+    // Stuck calendar stops with calendarOpen: true in dialog-outline.json
+    {
+      const { home, jobId } = setupDateForm(dateQuestionHtml(), [['li-888222111', '2027-01-15']]);
+      const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+      const h = createFakeLinkedInHarness({
+        extraQuestionHtml: dateQuestionHtml(),
+        calendarOpen: ({ state }) => Boolean(state.popupOpen),
+        onFill: ({ entry, state }) => {
+          if (entry?.id === '_r_date_') state.popupOpen = true;
+        },
+      });
+      const res = fillApply(home, jobId, { linkedinBrowserFactory: h.factory, approvePlan: plan.planSha256, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+      assert.equal(res.outcome, 'stopped');
+      assert.equal(res.kind, 'mismatch');
+      const outline = JSON.parse(readFileSync(join(submissionDir(home, jobId), DIALOG_OUTLINE_FILE), 'utf8'));
+      assert.equal(outline.summary.calendarOpen, true);
+      assert.equal(outline.stopField.calendarOpen, true);
+    }
+
+    // Closing calendar alters day -> stops with exact shown text
+    {
+      const { home, jobId } = setupDateForm(dateQuestionHtml(), [['li-888222111', '2027-01-15']]);
+      const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+      const h = createFakeLinkedInHarness({
+        extraQuestionHtml: dateQuestionHtml(),
+        calendarOpen: ({ state }) => Boolean(state.popupOpen),
+        onFill: ({ entry, state }) => {
+          if (entry?.id === '_r_date_') state.popupOpen = true;
+        },
+        onBlur: ({ inputValues, state }) => {
+          state.popupOpen = false;
+          inputValues.set('_r_date_', '01/18/2027');
+        },
+      });
+      const res = fillApply(home, jobId, { linkedinBrowserFactory: h.factory, approvePlan: plan.planSha256, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+      assert.equal(res.outcome, 'stopped');
+      assert.equal(res.kind, 'mismatch');
+      assert.ok(res.reason.includes('"01/18/2027"'));
+    }
+  }
+
+  // 6. Start-date setting: off by default; when on, fills Date Available with computed Monday date; saved job answer wins; Date of birth & Graduation date never filled
+  {
+    const multiDateHtml = [
+      dateQuestionHtml({ label: 'Date Available', id: '_r_avail_', key: '888333111' }),
+      dateQuestionHtml({ label: 'Date of birth', id: '_r_dob_', key: '888333222' }),
+      `
+      <div componentkey="easyApplyFieldFocus_ea_validation_p2_0_888333333">
+        <p>Graduation date</p>
+        <input id="_r_grad_date_" aria-label="Graduation date" placeholder="mm/dd/yyyy" type="text" value="">
+      </div>
+      `,
+    ].join('');
+    const { home, jobId } = setupDateForm(multiDateHtml);
+
+    // Off by default -> Date Available asks
+    const offPrep = prepareApply(home, jobId, { now: '2027-01-02T09:00:00Z', timeZone: 'UTC' });
+    assert.equal(offPrep.ready, false);
+    assert.equal(offPrep.missing.some((m) => m.fieldKey === 'li-888333111'), true);
+
+    // Enable startDate setting (14 days, weekendToMonday: true; 2027-01-02 + 14d = Sat 2027-01-16 -> Mon 2027-01-18)
+    updateDocument(home, 'config', (cfg) => {
+      setStartDateSetting(cfg, { daysAfterApplying: 14, weekendToMonday: true }, '2027-01-02T09:00:00Z');
+      return cfg;
+    });
+
+    // Date of birth (required) STILL asks; Date Available gets 2027-01-18; Graduation date (optional) stays left-empty
+    const onPrep = prepareApply(home, jobId, { now: '2027-01-02T09:00:00Z', timeZone: 'UTC' });
+    assert.equal(onPrep.ready, false);
+    assert.deepEqual(onPrep.missing.map((m) => m.fieldKey), ['li-888333222']);
+    assert.equal(onPrep.fields.find((f) => f.fieldKey === 'li-888333111')?.value, '2027-01-18');
+    assert.equal(onPrep.fields.find((f) => f.fieldKey === 'li-888333111')?.origin, 'start-date-setting');
+    assert.equal(onPrep.fields.find((f) => f.fieldKey === 'li-888333333')?.value, null);
+    assert.equal(onPrep.fields.find((f) => f.fieldKey === 'li-888333333')?.origin, 'left-empty');
+
+    // Answer Date of birth and run to review -> Date Available fills 01/18/2027 and appears in review
+    const form = loadForm(home, jobId);
+    answerQuestion(home, { jobId, questionId: form.fields.find((f) => f.fieldKey === 'li-888333222').questionId, value: '1995-05-20', scope: 'never' }, { now: NOW });
+    const contPrep = prepareApply(home, jobId, { now: '2027-01-02T09:00:00Z', timeZone: 'UTC' });
+    assert.equal(contPrep.ready, true);
+    const hCont = createFakeLinkedInHarness({ extraQuestionHtml: multiDateHtml });
+    const resCont = fillApply(home, jobId, { linkedinBrowserFactory: hCont.factory, approvePlan: contPrep.planSha256, now: '2027-01-02T09:00:00Z', timeZone: 'UTC', limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(resCont.outcome, 'stopped');
+    assert.equal(resCont.kind, 'read');
+    assert.equal(resCont.progress, 'complete');
+
+    prepareApply(home, jobId, { now: '2027-01-02T09:00:00Z', timeZone: 'UTC' });
+    const hRev = createFakeLinkedInHarness({ extraQuestionHtml: multiDateHtml });
+    const resRev = fillApply(home, jobId, { linkedinBrowserFactory: hRev.factory, now: '2027-01-02T09:00:00Z', timeZone: 'UTC', limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(resRev.outcome, 'review');
+    const review = readReviewContent(home, jobId, { now: '2027-01-02T09:00:00Z' });
+    const availRow = review.fields.find((f) => f.fieldKey === 'li-888333111');
+    assert.equal(availRow.value, '2027-01-18');
+    assert.equal(availRow.sentDate, '01/18/2027');
+    assert.equal(availRow.origin, 'start-date-setting');
+    assert.match(availRow.note, /2027-01-18/);
+    abortApply(home, jobId, { now: '2027-01-02T09:00:00Z' });
+
+    // Job-saved date answer wins over startDate setting
+    answerQuestion(home, { jobId, questionId: form.fields.find((f) => f.fieldKey === 'li-888333111').questionId, value: '2027-02-15', scope: 'never' }, { now: NOW });
+    const overridePrep = prepareApply(home, jobId, { now: '2027-01-02T09:00:00Z', timeZone: 'UTC' });
+    assert.equal(overridePrep.fields.find((f) => f.fieldKey === 'li-888333111')?.value, '2027-02-15');
+    assert.equal(overridePrep.fields.find((f) => f.fieldKey === 'li-888333111')?.origin, 'question-bank');
   }
 });

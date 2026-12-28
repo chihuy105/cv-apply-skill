@@ -259,6 +259,54 @@ export function createLinkedInBrowser({ bin = 'agent-browser', home, page, pdf =
       guard(selector, 'fill', text);
       runEvalAction('fill', fillScript(selector, text), [String(text ?? '')]);
     },
+    blur(ref) {
+      assertWritable('blur');
+      const selector = refSelector(ref);
+      guard(selector, 'blur');
+      const script = String.raw`(() => {
+  const nodes = Array.from(document.querySelectorAll(${JSON.stringify(String(selector))}));
+  if (nodes.length !== 1) return JSON.stringify({ ok: false, reason: 'target count ' + nodes.length });
+  const el = nodes[0];
+  el.blur();
+  el.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+  el.dispatchEvent(new FocusEvent('blur', { bubbles: false }));
+  return JSON.stringify({ ok: true });
+})()`;
+      runEvalAction('blur', script, []);
+    },
+    clickDialogHeading() {
+      assertWritable('clickDialogHeading');
+      const script = String.raw`(() => {
+  const dialogs = Array.from(document.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]'));
+  const easy = dialogs.find((d) => Boolean(d.querySelector('[data-sdui-screen*="easyapply" i]')));
+  if (!easy) return JSON.stringify({ ok: false });
+  const heading = easy.querySelector('header h2');
+  if (!heading) return JSON.stringify({ ok: false });
+  const interactiveSelector = 'a, button, input, select, textarea, [role="button"], [role="link"]';
+  if (heading.closest(interactiveSelector) || heading.querySelector(interactiveSelector)) {
+    return JSON.stringify({ ok: false });
+  }
+  heading.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+  heading.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }));
+  heading.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+  const hadTabIndex = heading.hasAttribute('tabindex');
+  if (!hadTabIndex) heading.setAttribute('tabindex', '-1');
+  try {
+    heading.focus({ preventScroll: true });
+    heading.blur();
+  } catch {
+  }
+  if (!hadTabIndex) heading.removeAttribute('tabindex');
+  return JSON.stringify({ ok: true });
+})()`;
+      try {
+        const parsed = JSON.parse(evaluate(script));
+        return { ok: parsed?.ok === true };
+      } catch (err) {
+        if (err instanceof BrowserError) throw err;
+        return { ok: false };
+      }
+    },
     select(ref, label) {
       assertWritable('select');
       const selector = refSelector(ref);
