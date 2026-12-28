@@ -21,7 +21,7 @@ import {
   syncAnswers,
   unbindSync,
 } from '../scripts/lib/answer-sync.mjs';
-import { answerQuestion, extractOnboardingAnswers, forgetQuestion, forgetStandardAnswer, listQuestions, listStandardAnswers, questionIdFor, resolveForm, saveForm, setStandardAnswer } from '../scripts/lib/questions.mjs';
+import { answerQuestion, extractOnboardingAnswers, forgetQuestion, forgetStandardAnswer, listQuestions, listStandardAnswers, questionIdFor, requireJobId, resolveForm, saveForm, setStandardAnswer } from '../scripts/lib/questions.mjs';
 import { collectJobInboxAnswers } from '../scripts/lib/inbox.mjs';
 import { skillYearsQuestionId } from '../scripts/lib/sources.mjs';
 import { UserError, initHome, readDocument, updateDocument } from '../scripts/lib/store.mjs';
@@ -1712,4 +1712,69 @@ test('X: skill-years refusal fallback notifies once, preserves order, recovers, 
   recordSync(home, { saved: [remote(goWrite.args, { id: 'sy-go-ok', updatedAt: '2026-12-10 02:00:00' })] }, { now: NOW });
   assert.equal(isStandardRemoteRefused(readDocument(home, 'questions').standard.find((s) => s.skillKey === 'go')), false);
   assert.equal(readDocument(home, 'questions').sync.skillYearsRefusedNoticedAt, null);
+});
+
+test('Y: legacy topdev:<id> single-job answers remain valid in requireJobId and syncAnswers pull/push', (t) => {
+  assert.equal(requireJobId('topdev:2149151'), 'topdev:2149151');
+  assert.throws(() => requireJobId('bogus:2149151'), UserError);
+
+  const home = makeHome(t);
+  const topdevJobId = 'topdev:2149151';
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[topdevJobId] = {
+      id: topdevJobId,
+      source: 'topdev',
+      sourceId: '2149151',
+      url: 'https://topdev.vn/detail-jobs/senior-software-engineer-2149151',
+      title: 'Senior Software Engineer',
+      company: 'Example Tech',
+      location: 'Ho Chi Minh City',
+      status: 'new',
+    };
+  });
+
+  const remoteQLabel = 'Why do you want to join Example Tech?';
+  const remoteQid = questionIdFor(remoteQLabel);
+  const remoteTopdev = remote({
+    questionId: remoteQid,
+    label: remoteQLabel,
+    category: 'other',
+    kind: 'text',
+    options: [],
+    value: 'Excited about the platform.',
+    scope: 'never',
+    scopeKey: null,
+    source: 'manual',
+    jobId: topdevJobId,
+    jobTitle: 'Senior Software Engineer',
+  }, { id: 'td-remote-1', updatedAt: '2026-12-10 01:00:00' });
+
+  const pulled = syncAnswers(home, { pages: [page(EMAIL, [remoteTopdev])] }, { bind: true, now: NOW });
+  assert.equal(pulled.pulled.added, 1);
+  assert.equal(pulled.skipped.length, 0);
+  const qDocAfterPull = readDocument(home, 'questions');
+  assert.equal(qDocAfterPull.questions.length, 1);
+  assert.equal(qDocAfterPull.questions[0].answers.length, 1);
+  assert.equal(qDocAfterPull.questions[0].answers[0].jobId, topdevJobId);
+  assert.equal(qDocAfterPull.questions[0].answers[0].remote.id, 'td-remote-1');
+
+  const localQLabel = 'What is your expected start date for Example Tech?';
+  const localQid = questionIdFor(localQLabel);
+  saveForm(home, topdevJobId, {
+    source: 'topdev',
+    formUrl: null,
+    readFrom: null,
+    fetchedAt: NOW,
+    fields: [
+      { questionId: localQid, fieldKey: 'k_start', label: localQLabel, description: '', required: true, kind: 'text', multiline: false, options: [] },
+    ],
+    standard: [],
+    onScreenOnly: [],
+  });
+  answerQuestion(home, { questionId: localQid, jobId: topdevJobId, value: '2 weeks' }, { now: NOW });
+
+  const pushed = syncAnswers(home, { pages: [page(EMAIL, [remoteTopdev])] }, { now: NOW });
+  assert.equal(pushed.writes.length, 1);
+  assert.equal(pushed.writes[0].args.jobId, topdevJobId);
+  assert.equal(pushed.writes[0].args.scope, 'never');
 });

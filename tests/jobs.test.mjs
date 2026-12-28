@@ -517,7 +517,8 @@ test('formatRunMarkdown lists Vietnamese search outcomes and names site layout f
     { source: 'itviec', keyword: 'Java', profileIds: ['mobile', 'systems'], status: 'ok', cards: 3, total: 3, complete: true, reason: null },
     { source: 'topdev', keyword: 'React', profileIds: ['mobile'], status: 'unrecognised', reason: 'page changed' },
   ] });
-  assert.ok(markdown.includes('## ITviec and TopDev searches'));
+  assert.ok(markdown.includes('## ITviec searches'));
+  assert.equal(markdown.includes('## ITviec and TopDev searches'), false);
   assert.ok(markdown.includes('- ITviec "Java" (mobile, systems): 3 jobs read of 3.'));
   assert.ok(markdown.includes('- TopDev "React" (mobile): page not recognised. page changed'));
   assert.ok(markdown.includes('or the site searched something other than what was asked'));

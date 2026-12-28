@@ -1,4 +1,4 @@
-import { ITVIEC_JOB_SLUG, JOB_SOURCES, TOPDEV_JOB_SLUG, identifyJobUrl } from './sources.mjs';
+import { ITVIEC_JOB_SLUG, isKnownJobSource, identifyJobUrl } from './sources.mjs';
 
 const MAX_URL = 2000;
 const UNSAFE_URL_CHARS = /[\s\u0000-\u001f\u007f-\u009f]/;
@@ -9,7 +9,6 @@ const LINKEDIN_HOST = /^(?:www\.|[a-z]{2}\.)?linkedin\.com$/i;
 const LINKEDIN_SEARCH_PATHS = new Set(['/jobs/search', '/jobs/search/', '/jobs/search-results', '/jobs/search-results/']);
 const LINKEDIN_SEARCH_PARAMS = new Set(['keywords', 'location', 'geoId', 'f_WT', 'f_E', 'f_TPR', 'f_AL', 'sortBy', 'start', 'currentJobId']);
 const ITVIEC_HOSTS = new Set(['itviec.com', 'www.itviec.com']);
-const TOPDEV_HOSTS = new Set(['topdev.vn', 'www.topdev.vn']);
 const SLUG_SEGMENT = /^[a-z0-9]+(?:-[a-z0-9]+)*$/i;
 const PAGE_PARAM_RE = /^\d{1,3}$/;
 const GREENHOUSE_EMBED_HOSTS = new Set([
@@ -22,7 +21,6 @@ const SAFE_DOC_HOSTS = new Set([
   'cvbuilderkit.com',
   'www.linkedin.com',
   'itviec.com',
-  'topdev.vn',
   'job-boards.greenhouse.io',
   'boards.greenhouse.io',
   'job-boards.eu.greenhouse.io',
@@ -90,7 +88,7 @@ export function safeJobId(raw) {
   if (colon <= 0) return null;
   const source = text.slice(0, colon);
   const id = text.slice(colon + 1);
-  if (!JOB_SOURCES.includes(source) || !JOB_ID_SUFFIX.test(id)) return null;
+  if (!isKnownJobSource(source) || !JOB_ID_SUFFIX.test(id)) return null;
   return text;
 }
 
@@ -157,8 +155,7 @@ export function safeSearchUrl(raw, { source = null } = {}) {
   const resolvedSource = source
     ?? (LINKEDIN_HOST.test(host) ? 'linkedin'
       : ITVIEC_HOSTS.has(host) ? 'itviec'
-        : TOPDEV_HOSTS.has(host) ? 'topdev'
-          : null);
+        : null);
 
   if (resolvedSource === 'linkedin') {
     if (!LINKEDIN_HOST.test(host) || !LINKEDIN_SEARCH_PATHS.has(url.pathname)) return null;
@@ -186,24 +183,6 @@ export function safeSearchUrl(raw, { source = null } = {}) {
       if (key === 'query') {
         const cleaned = cleanSearchParamValue(value, 120);
         if (cleaned !== null) out.searchParams.set('query', cleaned);
-      } else if (key === 'page' && PAGE_PARAM_RE.test(value)) {
-        out.searchParams.set('page', value);
-      }
-    }
-    const result = out.toString();
-    return result.length <= MAX_URL ? result : null;
-  }
-
-  if (resolvedSource === 'topdev') {
-    if (!TOPDEV_HOSTS.has(host)) return null;
-    if (url.pathname !== '/jobs/search' && url.pathname !== '/jobs/search/') return null;
-    const parts = url.pathname.split('/').filter(Boolean);
-    if (parts.length === 2 && parts[0] === 'detail-jobs' && TOPDEV_JOB_SLUG.test(parts[1].toLowerCase())) return null;
-    const out = new URL(`https://topdev.vn${url.pathname}`);
-    for (const [key, value] of url.searchParams.entries()) {
-      if (key === 'keyword') {
-        const cleaned = cleanSearchParamValue(value, 120);
-        if (cleaned !== null) out.searchParams.set('keyword', cleaned);
       } else if (key === 'page' && PAGE_PARAM_RE.test(value)) {
         out.searchParams.set('page', value);
       }

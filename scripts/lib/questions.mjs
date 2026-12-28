@@ -9,7 +9,7 @@ import { readDescriptionText } from './descriptions.mjs';
 import { resolvePlaceCountries } from './location.mjs';
 import { applicantOf, startDateSettings } from './settings.mjs';
 import {
-  JOB_SOURCES,
+  KNOWN_JOB_SOURCES,
   canonicalSkillKey,
   extractSkillFromRemoteLabel,
   findCanonicalJob,
@@ -34,7 +34,7 @@ export const MAX_TEXT_ANSWER = 2000;
 export const MAX_NUMBER_ANSWER = 1000000000;
 export const MAX_FORMS = 300;
 export const FORMS_DIR = 'forms';
-const JOB_ID = new RegExp(`^(?:${JOB_SOURCES.join('|')}):[A-Za-z0-9_-]{1,64}$`);
+const JOB_ID = new RegExp(`^(?:${KNOWN_JOB_SOURCES.join('|')}):[A-Za-z0-9_-]{1,64}$`);
 export const SOURCES = ['manual', 'ai-draft'];
 export const MAX_DRAFT_CANDIDATES = 5;
 const ANSWER_KEYS = ['questionId', 'jobId', 'fieldKey', 'value', 'scope', 'source'];

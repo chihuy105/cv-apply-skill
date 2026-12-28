@@ -95,6 +95,7 @@ test('1. unit allowlist helpers validate IDs, canonicalize URLs, scrub secrets, 
   assert.equal(safeJobId(' linkedin:4100000001 '), 'linkedin:4100000001');
   assert.equal(safeJobId('lever:6ed76ce8-4156-4b60-b120-403538bd66cd'), 'lever:6ed76ce8-4156-4b60-b120-403538bd66cd');
   assert.equal(safeJobId('itviec:abc_123'), 'itviec:abc_123');
+  assert.equal(safeJobId('topdev:12345'), 'topdev:12345');
   assert.equal(safeJobId('unknown:123'), null);
   assert.equal(safeJobId('linkedin:-bad'), null);
   assert.equal(safeJobId(`linkedin:${SECRET_TOKEN}`), 'linkedin:SECRET_MARKER_TOKEN_9X7Q');
@@ -112,6 +113,10 @@ test('1. unit allowlist helpers validate IDs, canonicalize URLs, scrub secrets, 
   );
   assert.equal(
     safeJobUrl(`https://topdev.vn/detail-jobs/react-dev-12345?utm_source=x&secret=${SECRET_QUERY}`),
+    null,
+  );
+  assert.equal(
+    safeJobUrl(`https://topdev.vn/detail-jobs/react-dev-12345?utm_source=x&secret=${SECRET_QUERY}`, { allowManual: true }),
     'https://topdev.vn/detail-jobs/react-dev-12345',
   );
   assert.equal(
@@ -151,7 +156,7 @@ test('1. unit allowlist helpers validate IDs, canonicalize URLs, scrub secrets, 
     null,
   );
   assert.equal(
-    safeJobUrl('https://itviec.com/it-jobs/backend-dev-1234', { expectedSource: 'topdev' }),
+    safeJobUrl('https://itviec.com/it-jobs/backend-dev-1234', { expectedSource: 'greenhouse' }),
     null,
   );
 
@@ -170,8 +175,9 @@ test('1. unit allowlist helpers validate IDs, canonicalize URLs, scrub secrets, 
   assert.equal(safeSearchUrl('https://itviec.com/it-jobs/senior-dev-1234', { source: 'itviec' }), null);
   assert.equal(
     safeSearchUrl(`https://www.topdev.vn/jobs/search?keyword=React&page=1&secret=${SECRET_TOKEN}#${SECRET_QUERY}`),
-    'https://topdev.vn/jobs/search?keyword=React&page=1',
+    null,
   );
+  assert.equal(safeSearchUrl('https://topdev.vn/jobs/search?keyword=React', { source: 'topdev' }), null);
   assert.equal(safeSearchUrl('https://topdev.vn:8443/jobs/search?keyword=React'), null);
 
   assert.equal(safeReportUrl(`https://www.linkedin.com/feed/?trk=${SECRET_QUERY}#${SECRET_TOKEN}`), 'https://www.linkedin.com/feed/');
@@ -227,6 +233,10 @@ test('1. unit allowlist helpers validate IDs, canonicalize URLs, scrub secrets, 
   assert.ok(scrubbed.includes('https://api.cvbuilderkit.com/authorize '));
   assert.ok(scrubbed.includes('[redacted-url]'));
   assert.ok(scrubbed.includes('https://www.linkedin.com/jobs/view/4100000001/'));
+  assert.equal(
+    safeReportText(`See https://topdev.vn/jobs/search?token=${SECRET_TOKEN}`),
+    'See [redacted-url]',
+  );
 
   assertNoSecrets(safeCliError(new UserError(`Bad link https://evil.example/cb?token=${SECRET_TOKEN}`), { known: true }));
   assert.equal(safeCliError(new Error(`Secret crash ${SECRET_ERR}`), { known: false }), 'Unexpected error: the command failed.');
@@ -768,7 +778,7 @@ test('4. discover.mjs filters browser errors and sanitizes run summaries in JSON
         },
       },
       {
-        source: 'topdev',
+        source: 'greenhouse',
         read: async () => {
           throw new Error(`Browser crashed ${SECRET_ERR} token=${SECRET_TOKEN}`);
         },

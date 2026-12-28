@@ -1,6 +1,6 @@
 import { CLOSE_UNSEEN_DAYS, createDuplicateIndex, normalizeText, placeMatches, reopenIfClosedUnseen } from './dedupe.mjs';
 import { normalizeCompanyName } from './settings.mjs';
-import { collectAppliedKeys, hasVerifiedEmployerUrl, JOB_SOURCES, routeRegionOfUrl, SOURCES } from './sources.mjs';
+import { collectAppliedKeys, hasVerifiedEmployerUrl, JOB_SOURCES, routeRegionOfUrl, sourceLabel } from './sources.mjs';
 import { FILTER_KEYS, FILTER_WORDS, formatFilterCheck } from './search-url.mjs';
 import { sanitizeRunSummary } from './safe-report.mjs';
 
@@ -649,7 +649,7 @@ function sourceLine(entry) {
 }
 
 function boardLine(board) {
-  const name = `${SOURCES[board.source] ? SOURCES[board.source].label : board.source} ${board.board} (${board.company})`;
+  const name = `${sourceLabel(board.source)} ${board.board} (${board.company})`;
   switch (board.status) {
     case 'ok': {
       const filterNote = board.locationFilter
@@ -665,7 +665,7 @@ function boardLine(board) {
 }
 
 function searchLine(search) {
-  const label = SOURCES[search.source]?.label ?? search.source;
+  const label = sourceLabel(search.source);
   let status;
   switch (search.status) {
     case 'ok':
@@ -752,7 +752,7 @@ export function formatRunMarkdown(rawSummary) {
   }
   const searches = Array.isArray(summary.searches) ? summary.searches : [];
   if (searches.length > 0) {
-    lines.push('## ITviec and TopDev searches', '');
+    lines.push('## ITviec searches', '');
     for (const search of searches) lines.push(searchLine(search));
     lines.push('');
   }

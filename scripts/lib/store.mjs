@@ -2,6 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { RETIRED_SOURCES, TOPDEV_CLOSED_MESSAGE, isRetiredSource } from './sources.mjs';
 
 export const SCHEMA_VERSION = 1;
 
@@ -45,8 +46,13 @@ function canonicalPath(path) {
 
 const BOARD_PROFILE_DIRS = {
   itviec: 'itviec-profile',
-  topdev: 'topdev-profile',
 };
+
+function retiredProfileDirs() {
+  return Object.values(RETIRED_SOURCES)
+    .map((meta) => meta?.profileDir)
+    .filter((dir) => typeof dir === 'string' && dir);
+}
 
 export const FORM_STORAGE_DIRS = ['form-profile', 'form-upload'];
 
@@ -324,11 +330,13 @@ export function browserSessions(home) {
     linkedin: `cv-apply-${id}`,
     form: `cv-apply-form-${id}`,
     itviec: `cv-apply-itviec-${id}`,
-    topdev: `cv-apply-topdev-${id}`,
   };
 }
 
 export function siteBrowserProfile(home, site, config = null, { create = true, expectedUid } = {}) {
+  if (isRetiredSource(site)) {
+    throw new UserError(TOPDEV_CLOSED_MESSAGE);
+  }
   if (site !== 'linkedin' && !Object.hasOwn(BOARD_PROFILE_DIRS, site)) {
     throw new UserError(`Unknown browser site: ${String(site)}`);
   }
@@ -373,13 +381,12 @@ export function siteBrowserProfile(home, site, config = null, { create = true, e
 
   const defaultLinkedinPath = join(home, 'browser-profile');
   const itviecPath = join(home, BOARD_PROFILE_DIRS.itviec);
-  const topdevPath = join(home, BOARD_PROFILE_DIRS.topdev);
   const formProfilePath = join(home, FORM_STORAGE_DIRS[0]);
   const formUploadPath = join(home, FORM_STORAGE_DIRS[1]);
 
   const configuredLinkedinInfo = describeProfilePath(configuredLinkedinPath);
   const itviecInfo = describeProfilePath(itviecPath);
-  const topdevInfo = describeProfilePath(topdevPath);
+  const retiredInfos = retiredProfileDirs().map((dir) => describeProfilePath(join(home, dir)));
   const formProfileInfo = describeProfilePath(formProfilePath);
   const formUploadInfo = describeProfilePath(formUploadPath);
   const caseInsensitive = isCaseInsensitiveFs(homeInfo.canonical);
@@ -387,7 +394,7 @@ export function siteBrowserProfile(home, site, config = null, { create = true, e
   if (site === 'linkedin') {
     if (
       profilePathsOverlap(configuredLinkedinInfo, itviecInfo, caseInsensitive)
-      || profilePathsOverlap(configuredLinkedinInfo, topdevInfo, caseInsensitive)
+      || retiredInfos.some((info) => profilePathsOverlap(configuredLinkedinInfo, info, caseInsensitive))
       || profilePathsOverlap(configuredLinkedinInfo, formProfileInfo, caseInsensitive)
       || profilePathsOverlap(configuredLinkedinInfo, formUploadInfo, caseInsensitive)
     ) {
@@ -410,9 +417,8 @@ export function siteBrowserProfile(home, site, config = null, { create = true, e
   const defaultLinkedinInfo = resolve(defaultLinkedinPath) === configuredLinkedinPath
     ? configuredLinkedinInfo
     : describeProfilePath(defaultLinkedinPath);
-  const targetPath = site === 'itviec' ? itviecPath : topdevPath;
-  const targetInfo = site === 'itviec' ? itviecInfo : topdevInfo;
-  const siblingInfo = site === 'itviec' ? topdevInfo : itviecInfo;
+  const targetPath = itviecPath;
+  const targetInfo = itviecInfo;
 
   if (targetInfo.lstat) {
     assertSafeDirectory(targetPath, {
@@ -428,8 +434,8 @@ export function siteBrowserProfile(home, site, config = null, { create = true, e
   ) {
     throw new UserError(`${site} browser profile directory ${targetPath} overlaps the LinkedIn browser profile.`);
   }
-  if (profilePathsOverlap(targetInfo, siblingInfo, caseInsensitive)) {
-    throw new UserError(`${site} browser profile directory ${targetPath} overlaps the sibling board profile.`);
+  if (retiredInfos.some((info) => profilePathsOverlap(targetInfo, info, caseInsensitive))) {
+    throw new UserError(`${site} browser profile directory ${targetPath} overlaps a retired board profile.`);
   }
   if (
     profilePathsOverlap(targetInfo, formProfileInfo, caseInsensitive)
@@ -486,7 +492,6 @@ export function assertSafeFormStorage(home, { config = null, expectedUid } = {})
     : resolve(resolve(home), configuredLinkedinDir);
   const defaultLinkedinPath = join(home, 'browser-profile');
   const itviecPath = join(home, BOARD_PROFILE_DIRS.itviec);
-  const topdevPath = join(home, BOARD_PROFILE_DIRS.topdev);
   const formProfilePath = join(home, FORM_STORAGE_DIRS[0]);
   const formUploadPath = join(home, FORM_STORAGE_DIRS[1]);
 
@@ -497,7 +502,7 @@ export function assertSafeFormStorage(home, { config = null, expectedUid } = {})
     ? configuredLinkedinInfo
     : describeProfilePath(defaultLinkedinPath);
   const itviecInfo = describeProfilePath(itviecPath);
-  const topdevInfo = describeProfilePath(topdevPath);
+  const retiredInfos = retiredProfileDirs().map((dir) => describeProfilePath(join(home, dir)));
   const caseInsensitive = isCaseInsensitiveFs(homeReal);
 
   if (profilePathsOverlap(formProfileInfo, formUploadInfo, caseInsensitive)) {
@@ -508,7 +513,7 @@ export function assertSafeFormStorage(home, { config = null, expectedUid } = {})
       profilePathsOverlap(formInfo, configuredLinkedinInfo, caseInsensitive)
       || profilePathsOverlap(formInfo, defaultLinkedinInfo, caseInsensitive)
       || profilePathsOverlap(formInfo, itviecInfo, caseInsensitive)
-      || profilePathsOverlap(formInfo, topdevInfo, caseInsensitive)
+      || retiredInfos.some((info) => profilePathsOverlap(formInfo, info, caseInsensitive))
     ) {
       throw new UserError(`Form storage directory (${label}) cannot overlap LinkedIn, ITviec, or TopDev browser profiles.`);
     }

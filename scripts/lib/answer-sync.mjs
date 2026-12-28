@@ -1,6 +1,6 @@
 import { countryName } from './countries.mjs';
 import { normalizeText } from './dedupe.mjs';
-import { JOB_SOURCES, extractSkillFromRemoteLabel, isSkillYearsQuestionId, skillYearsQuestionId } from './sources.mjs';
+import { KNOWN_JOB_SOURCES, extractSkillFromRemoteLabel, isSkillYearsQuestionId, skillYearsQuestionId } from './sources.mjs';
 import {
   ALL_ONBOARDING_QUESTION_IDS,
   MAX_ANSWERS,
@@ -55,7 +55,7 @@ const CATEGORY_SCOPES = {
   other: ['never'],
 };
 const QUESTION_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
-const JOB_ID = new RegExp(`^(?:${JOB_SOURCES.join('|')}):[A-Za-z0-9_-]{1,64}$`);
+const JOB_ID = new RegExp(`^(?:${KNOWN_JOB_SOURCES.join('|')}):[A-Za-z0-9_-]{1,64}$`);
 const CURRENCY_KEY = /^[A-Z]{3}\/(?:year|month|hour)$/;
 const INVISIBLE_RANGES = [[0xad, 0xad], [0x61c, 0x61c], [0x180e, 0x180e], [0x200b, 0x200f], [0x202a, 0x202e], [0x2060, 0x2064], [0x2066, 0x206f], [0xfeff, 0xfeff]];
 const INVISIBLE = new RegExp(`[${INVISIBLE_RANGES.map(([from, to]) => `${String.fromCharCode(from)}-${String.fromCharCode(to)}`).join('')}]`, 'g');
