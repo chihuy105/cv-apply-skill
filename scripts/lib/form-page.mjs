@@ -9,6 +9,65 @@ import { validateCanonicalItviecJobUrl } from './itviec-reader.mjs';
 import { UserError } from './store.mjs';
 
 export const NUMBER_FILL_REFUSAL = 'cv-apply refused to fill a non-numeric value into a number-only input.';
+export const FIELD_MAXLENGTH_CHECK = 'field-maxlength-exceeded';
+export const FIELD_MAXLENGTH_CHECK_REASON = 'Saved answer exceeds the form field maximum character length';
+export const VALID_MAXLENGTH_MODES = new Set(['utf16', 'utf16-crlf', 'code-points', 'code-points-crlf', 'graphemes']);
+
+const GRAPHEME_SEGMENTER = typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function'
+  ? new Intl.Segmenter('en', { granularity: 'grapheme' })
+  : null;
+
+export function normalizeMaxLengthMode(mode) {
+  return typeof mode === 'string' && VALID_MAXLENGTH_MODES.has(mode) ? mode : null;
+}
+
+export function fieldTextLength(value, mode = null) {
+  const text = typeof value === 'string' ? value : String(value ?? '');
+  const normalized = normalizeMaxLengthMode(mode);
+  if (normalized === 'graphemes') {
+    if (GRAPHEME_SEGMENTER) {
+      let count = 0;
+      for (const _ of GRAPHEME_SEGMENTER.segment(text)) count += 1;
+      return count;
+    }
+    return [...text].length;
+  }
+  if (normalized === 'code-points') {
+    return [...text].length;
+  }
+  if (normalized === 'code-points-crlf') {
+    return [...text.replace(/\r\n|\r|\n/g, '\r\n')].length;
+  }
+  if (normalized === 'utf16') {
+    return text.length;
+  }
+  return text.replace(/\r\n|\r|\n/g, '\r\n').length;
+}
+
+export function formatFieldMaxLengthMessage(label, length, maxLength) {
+  const cleanLabel = cleanText(String(label ?? '')).slice(0, 200);
+  return `Saved answer for "${cleanLabel}" has ${length} characters, exceeding the form maximum length of ${maxLength}.`;
+}
+
+export function findOverMaxLengthFields(fields) {
+  if (!Array.isArray(fields)) return [];
+  const over = [];
+  for (const field of fields) {
+    if (!field || typeof field.value !== 'string' || !Number.isInteger(field.maxLength) || field.maxLength <= 0) {
+      continue;
+    }
+    const length = fieldTextLength(field.value, field.maxLengthMode);
+    if (length > field.maxLength) {
+      over.push({
+        field,
+        length,
+        maxLength: field.maxLength,
+        message: formatFieldMaxLengthMessage(field.label, length, field.maxLength),
+      });
+    }
+  }
+  return over;
+}
 
 export class FormStop extends UserError {
   constructor(kind, message, details = {}) {
@@ -1231,6 +1290,8 @@ export function revealedField(entry, menuOptions = []) {
 
   const placeholder = typeof entry.placeholder === 'string' ? cleanText(entry.placeholder).slice(0, 80) : '';
   const dateHint = typeof entry.dateHint === 'string' ? cleanText(entry.dateHint).slice(0, 80) : '';
+  const maxLength = kind === 'text' && Number.isInteger(entry.maxLength) && entry.maxLength > 0 ? entry.maxLength : null;
+  const maxLengthMode = maxLength ? normalizeMaxLengthMode(entry.maxLengthMode) : null;
 
   return {
     fieldKey: entry.key,
@@ -1241,6 +1302,8 @@ export function revealedField(entry, menuOptions = []) {
     multiline: kind === 'text' && entry.multiline === true,
     ...(placeholder ? { placeholder } : {}),
     ...(dateHint ? { dateHint } : {}),
+    ...(maxLength ? { maxLength } : {}),
+    ...(maxLengthMode ? { maxLengthMode } : {}),
     options,
     block: null,
     questionId: questionIdFor(label),

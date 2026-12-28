@@ -81,10 +81,14 @@ import { assertNoOpenBrowserApply, parseLiveAccount, readAppsSync } from './brow
 import { readDescriptionText } from './descriptions.mjs';
 import { checkedPdfBytes } from './form-browser.mjs';
 import {
+  FIELD_MAXLENGTH_CHECK,
+  FIELD_MAXLENGTH_CHECK_REASON,
   ITVIEC_CONFIRMED_TEXT,
   ITVIEC_DISALLOWED_CONFIRM_TEXT,
   compareField,
   controlsFor,
+  findOverMaxLengthFields,
+  formatFieldMaxLengthMessage,
   itviecFormPage,
   itviecSameJobUrlCheck,
   parseItviecCanonicalJobUrl,
@@ -287,7 +291,7 @@ export const ITVIEC_CHECK_REASON_CATALOG = Object.freeze({
   'cv-upload-mode-selected': 'Upload a new CV option is not selected; cv-apply never sends the CV already stored on ITviec',
   'combobox-select-mismatch': 'Visible combobox display does not match the underlying select value',
   'consent-checkbox': 'Application form contains a consent checkbox that cv-apply stops on and leaves to the user',
-  'field-maxlength-exceeded': 'Saved answer exceeds the form field maximum character length',
+  [FIELD_MAXLENGTH_CHECK]: FIELD_MAXLENGTH_CHECK_REASON,
   'pre-browser-missing-answers': 'Required ITviec applicant details or saved form answers are missing before opening Chrome',
   'named-required-controls': 'Application form has an unidentifiable required or pre-filled control',
   'labelled-required-questions': 'Application form has an unlabelled required question',
@@ -6018,16 +6022,14 @@ export function runItviecApplyHook({
                 timeZone: policy.timeZone,
                 itviecContext,
               });
-              const overMaxField = (Array.isArray(plan.fields) ? plan.fields : []).find(
-                (f) => f && typeof f.value === 'string' && Number.isInteger(f.maxLength) && f.maxLength > 0 && f.value.length > f.maxLength,
-              );
-              if (overMaxField) {
+              const overMaxFields = findOverMaxLengthFields(plan.fields);
+              if (overMaxFields.length > 0) {
                 next.phase = 'stopped';
-                next.stopReason = `Saved answer for "${cleanTextLine(overMaxField.label, 200)}" has ${overMaxField.value.length} characters, exceeding the form maximum length of ${overMaxField.maxLength}.`;
+                next.stopReason = overMaxFields.map((item) => item.message).join(' ');
                 recordFormStopDiagnostic(policy, next, {
                   step: 'inspect-form',
-                  failedChecks: ['field-maxlength-exceeded'],
-                  failedCheckReasons: [describeFailedCheck('field-maxlength-exceeded')],
+                  failedChecks: [FIELD_MAXLENGTH_CHECK],
+                  failedCheckReasons: [describeFailedCheck(FIELD_MAXLENGTH_CHECK)],
                   rawOutline: payload.outline,
                   nowIso,
                 });

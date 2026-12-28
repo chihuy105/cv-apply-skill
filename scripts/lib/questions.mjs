@@ -912,6 +912,8 @@ export function resolveField({ bank, field, job, jobs = {}, standard = [], appli
     multiline: field.multiline === true,
     ...(typeof field.placeholder === 'string' && field.placeholder ? { placeholder: field.placeholder } : {}),
     ...(typeof field.dateHint === 'string' && field.dateHint ? { dateHint: field.dateHint } : {}),
+    ...(Number.isInteger(field.maxLength) && field.maxLength > 0 ? { maxLength: field.maxLength } : {}),
+    ...(Number.isInteger(field.maxLength) && field.maxLength > 0 && typeof field.maxLengthMode === 'string' && field.maxLengthMode ? { maxLengthMode: field.maxLengthMode } : {}),
     ...(field.recheck === true ? { recheck: true } : {}),
     options: field.search === true ? [] : field.options,
     optionCount: Array.isArray(field.options) ? field.options.length : 0,

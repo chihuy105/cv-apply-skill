@@ -12,6 +12,8 @@ const SITE_BLOCK_SET = new Set(SITE_BLOCK_KINDS);
 import { FetchError } from './ats.mjs';
 import { FORM_PROFILE_DIR, FORM_UPLOAD_DIR } from './form-browser.mjs';
 import {
+  FIELD_MAXLENGTH_CHECK,
+  FIELD_MAXLENGTH_CHECK_REASON,
   FormStop,
   ashbyEntry,
   choosePlace,
@@ -19,7 +21,9 @@ import {
   controlsFor,
   cssAttr,
   fieldSelector,
+  fieldTextLength,
   formPage,
+  formatFieldMaxLengthMessage,
   isLeverPlace,
   itviecFormPage,
   optionSelector,
@@ -38,7 +42,7 @@ import {
 } from './form-page.mjs';
 import { ASHBY_HOSTS, GREENHOUSE_API_CONSENTS, GREENHOUSE_LEGACY_CONSENT, MAX_FORM_QUESTIONS, applyQuestions, formTarget, parseAshbyForm, robotsGate } from './forms.mjs';
 import { scrubSecretsFromText } from './data-privacy.mjs';
-import { datesMatchOnScreen, formatDateForInput } from './dates.mjs';
+import { datesMatchOnScreen, formatDateForInput, parseDateAnswer } from './dates.mjs';
 import { cleanText, escapeRegExp } from './jobs.mjs';
 import { readDescriptionText } from './descriptions.mjs';
 import {
@@ -1506,6 +1510,8 @@ function toLinkedInFields(entries) {
       multiline: entry.multiline,
       placeholder: entry.placeholder,
       dateHint: entry.dateHint,
+      maxLength: entry.maxLength,
+      maxLengthMode: entry.maxLengthMode,
     });
     if (field !== null) fields.push(field);
     else unsavable = true;
@@ -1513,6 +1519,7 @@ function toLinkedInFields(entries) {
       label: String(entry.label ?? '').slice(0, 300),
       required: entry.required === true,
       kind: field ? field.kind : entry.kind,
+      ...(field && Number.isInteger(field.maxLength) && field.maxLength > 0 ? { maxLength: field.maxLength } : {}),
       options: (field ? field.options : Array.isArray(entry.options) ? entry.options : []).slice(0, 20),
       saved: field !== null,
     });
@@ -1542,6 +1549,7 @@ function summarizeStoredFields(fields) {
     required: field.required === true,
     kind: field.kind,
     ...(field.placeholder ? { placeholder: field.placeholder } : {}),
+    ...(Number.isInteger(field.maxLength) && field.maxLength > 0 ? { maxLength: field.maxLength } : {}),
     options: (Array.isArray(field.options) ? field.options : []).slice(0, 20),
     saved: true,
   }));
@@ -1682,6 +1690,7 @@ function unansweredLinkedInQuestions(home, id, formId, fields, { now, timeZone }
       required: field.required === true,
       kind: field.kind,
       ...(field.placeholder ? { placeholder: field.placeholder } : {}),
+      ...(Number.isInteger(field.maxLength) && field.maxLength > 0 ? { maxLength: field.maxLength } : {}),
       options: (Array.isArray(field.options) ? field.options : []).slice(0, 20),
       saved: true,
     }));
@@ -1726,30 +1735,54 @@ function sanitizeOutlineReason(reason, answerRe = null) {
     .trim();
 }
 
-function stopFieldMeta(question, field, dialog) {
+function stopFieldMeta(question, field, dialog, extra = {}) {
+  const rawMax = extra.maxLength ?? question?.maxLength ?? field?.maxLength ?? null;
+  const maxLength = Number.isInteger(rawMax) && rawMax > 0 ? rawMax : null;
+  let answerLength = null;
+  if (Number.isInteger(extra.answerLength) && extra.answerLength >= 0) {
+    answerLength = extra.answerLength;
+  } else if (maxLength !== null || extra.includeAnswerLength === true) {
+    const sample = typeof field?.value === 'string'
+      ? field.value
+      : (typeof question?.onScreen === 'string' && question.onScreen.length > 0 ? question.onScreen : null);
+    if (sample !== null) {
+      answerLength = fieldTextLength(sample, question?.maxLengthMode ?? field?.maxLengthMode ?? null);
+    }
+  }
   return {
     fieldKey: field?.fieldKey ?? question?.key ?? null,
     kind: question?.kind ?? field?.kind ?? null,
     placeholder: question?.placeholder || field?.placeholder || null,
+    ...(typeof extra.issue === 'string' && extra.issue ? { issue: extra.issue } : {}),
+    ...(maxLength !== null ? { maxLength } : {}),
+    ...(answerLength !== null ? { answerLength } : {}),
     calendarOpen: dialog?.calendarOpen === true,
     suggestionListOpen: dialog?.suggestionListOpen === true,
   };
 }
 
-function writeLinkedInDialogOutline({ home, id, now, dialog, kind = null, reason = null, failedChecks = [], failedCheckReasons = [], stopField = null, answerRe = null }) {
+function writeLinkedInDialogOutline({ home, id, now, dialog, kind = null, reason = null, failedChecks = [], failedCheckReasons = [], stopField = null, stopFields = null, answerRe = null }) {
   if (!home || !id || !dialog?.outline) return null;
   try {
     const safeReason = reason ? sanitizeOutlineReason(reason, answerRe) : '';
-    const safeStopField = stopField && typeof stopField === 'object'
-      ? {
-          ...(typeof stopField.fieldKey === 'string' && stopField.fieldKey ? { fieldKey: stopField.fieldKey } : {}),
-          ...(typeof stopField.kind === 'string' && stopField.kind ? { kind: stopField.kind } : {}),
-          placeholder: typeof stopField.placeholder === 'string' && stopField.placeholder.trim()
-            ? sanitizeOutlineReason(stopField.placeholder, answerRe).slice(0, 80) || null
-            : null,
-          calendarOpen: Boolean(stopField.calendarOpen ?? dialog?.calendarOpen),
-          suggestionListOpen: Boolean(stopField.suggestionListOpen ?? dialog?.suggestionListOpen),
-        }
+    const sanitizeStopField = (sf) => {
+      if (!sf || typeof sf !== 'object') return null;
+      return {
+        ...(typeof sf.fieldKey === 'string' && sf.fieldKey ? { fieldKey: sf.fieldKey } : {}),
+        ...(typeof sf.kind === 'string' && sf.kind ? { kind: sf.kind } : {}),
+        placeholder: typeof sf.placeholder === 'string' && sf.placeholder.trim()
+          ? sanitizeOutlineReason(sf.placeholder, answerRe).slice(0, 80) || null
+          : null,
+        ...(typeof sf.issue === 'string' && sf.issue ? { issue: sf.issue } : {}),
+        ...(Number.isInteger(sf.maxLength) && sf.maxLength > 0 ? { maxLength: sf.maxLength } : {}),
+        ...(Number.isInteger(sf.answerLength) && sf.answerLength >= 0 ? { answerLength: sf.answerLength } : {}),
+        calendarOpen: Boolean(sf.calendarOpen ?? dialog?.calendarOpen),
+        suggestionListOpen: Boolean(sf.suggestionListOpen ?? dialog?.suggestionListOpen),
+      };
+    };
+    const safeStopField = sanitizeStopField(stopField);
+    const safeStopFields = Array.isArray(stopFields)
+      ? stopFields.map(sanitizeStopField).filter(Boolean)
       : null;
     writePrivateJson(join(submissionDir(home, id), DIALOG_OUTLINE_FILE), {
       jobId: id,
@@ -1759,6 +1792,7 @@ function writeLinkedInDialogOutline({ home, id, now, dialog, kind = null, reason
       failedChecks: Array.isArray(failedChecks) ? failedChecks : [],
       failedCheckReasons: Array.isArray(failedCheckReasons) ? failedCheckReasons : [],
       ...(safeStopField ? { stopField: safeStopField } : {}),
+      ...(safeStopFields && safeStopFields.length > 0 ? { stopFields: safeStopFields } : {}),
       ...dialog.outline,
     });
     return `${submissionFolder(id)}/${DIALOG_OUTLINE_FILE}`;
@@ -1814,6 +1848,7 @@ function handleLinkedInStop(err, { browser, home, id, now, timeZone, mode = 'ass
       failedChecks: err.details?.failedChecks ?? [],
       failedCheckReasons: err.details?.failedCheckReasons ?? [],
       stopField: err.details?.stopField ?? null,
+      stopFields: err.details?.stopFields ?? null,
       answerRe: collectLinkedInAnswers(lastDialog, planMap, applicant, extraAnswerValues),
     });
   }
@@ -2028,11 +2063,33 @@ function matchingPlannedField(planMap, question) {
     multiline: question.multiline,
     placeholder: question.placeholder,
     dateHint: question.dateHint,
+    maxLength: question.maxLength,
+    maxLengthMode: question.maxLengthMode,
   });
   if (!screenField) return null;
   if (field.questionId && screenField.questionId !== field.questionId) return null;
   if (classifyField(screenField).kind !== field.kind) return null;
   if (typeof field.controlKind === 'string' && screenField.kind !== field.controlKind) return null;
+  return field;
+}
+
+function findKeyedPlannedField(planMap, question) {
+  const field = planMap.get(question.key);
+  if (!field) return null;
+  const screenField = revealedField({
+    key: question.key,
+    label: question.label,
+    kind: question.kind,
+    options: question.options,
+    required: question.required,
+    multiline: question.multiline,
+    placeholder: question.placeholder,
+    dateHint: question.dateHint,
+    maxLength: question.maxLength,
+    maxLengthMode: question.maxLengthMode,
+  });
+  if (!screenField) return null;
+  if (field.questionId && screenField.questionId !== field.questionId) return null;
   return field;
 }
 
@@ -2219,6 +2276,8 @@ function collectLinkedInAnswers(dialog, planMap, applicant, extraValues = []) {
     addValue(question.onScreen);
     const field = planMap ? matchingPlannedField(planMap, question) : null;
     if (field) addValue(field.value);
+    const keyedField = planMap?.get(question.key);
+    if (keyedField && keyedField !== field) addValue(keyedField.value);
   }
   for (const val of extraValues ?? []) {
     addValue(val);
@@ -2470,6 +2529,246 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
           completedAt: null,
         },
         now,
+      });
+    };
+
+    const limitChanged = (beforeFields, afterFields) => {
+      if (beforeFields.length !== afterFields.length) return true;
+      const beforeByKey = new Map(beforeFields.map((f) => [f.fieldKey, f]));
+      for (const f of afterFields) {
+        const prev = beforeByKey.get(f.fieldKey);
+        if (!prev) return true;
+        if ((prev.maxLength ?? null) !== (f.maxLength ?? null)) return true;
+        if ((prev.maxLengthMode ?? null) !== (f.maxLengthMode ?? null)) return true;
+      }
+      return false;
+    };
+
+    const persistLearnedLinkedInLimits = (dialog) => {
+      let existingForm = null;
+      try {
+        existingForm = loadForm(home, formId);
+      } catch {
+        existingForm = null;
+      }
+      const preservedProgress = isKnown
+        ? (existingForm?.progress ?? {
+            state: 'complete',
+            complete: true,
+            needs: null,
+            step: sanitizedStep(dialog?.pages),
+            unsavable: false,
+            updatedAt: now,
+            completedAt: now,
+          })
+        : {
+            state: 'partial',
+            complete: false,
+            needs: 'continue',
+            step: sanitizedStep(dialog?.pages),
+            unsavable,
+            updatedAt: now,
+            completedAt: null,
+          };
+      saveLinkedInState({
+        home,
+        id,
+        formId,
+        url: ctx.page.url,
+        fields: mergedSavedFields,
+        shape: existingForm?.shape ?? null,
+        contactLabels: observedContactLabels ?? existingForm?.contactLabels ?? null,
+        linkedinOwnEmail: observedLinkedInOwnEmail,
+        progress: preservedProgress,
+        now,
+      });
+    };
+
+    const inspectLinkedInPagePreflight = (dialog) => {
+      const beforeFields = [...mergedSavedFields];
+      const beforeObservedCount = observedFields.length;
+      const unfitIssues = [];
+      const otherUnplanned = [];
+
+      for (const question of dialog?.questions ?? []) {
+        const exactField = matchingPlannedField(planMap, question);
+        const keyedField = exactField ?? findKeyedPlannedField(planMap, question);
+
+        if (exactField && exactField.value !== null && exactField.value !== undefined) {
+          if (question.kind === 'text') {
+            const limit = question.maxLength ?? exactField.maxLength ?? null;
+            const mode = question.maxLengthMode ?? exactField.maxLengthMode ?? null;
+            const textVal = String(exactField.value);
+            const len = fieldTextLength(textVal, mode);
+            if (Number.isInteger(limit) && limit > 0 && len > limit) {
+              unfitIssues.push({
+                question,
+                field: exactField,
+                kindChanged: false,
+                issue: FIELD_MAXLENGTH_CHECK,
+                maxLength: limit,
+                answerLength: len,
+                message: formatFieldMaxLengthMessage(exactField.label, len, limit),
+              });
+            } else if (!question.multiline && /[\r\n]/.test(textVal)) {
+              unfitIssues.push({
+                question,
+                field: exactField,
+                kindChanged: false,
+                issue: 'multiline-in-single-line',
+                maxLength: Number.isInteger(limit) && limit > 0 ? limit : null,
+                answerLength: len,
+                message: `Saved answer for "${cleanText(exactField.label).slice(0, 200)}" has multiple lines, but the field accepts a single line.`,
+              });
+            }
+          } else if (question.kind === 'yes-no' || (question.kind === 'single-choice' && question.controls[0]?.type === 'radio')) {
+            const wanted = String(exactField.value);
+            if (!question.controls.some((item) => item.option === wanted)) {
+              unfitIssues.push({
+                question,
+                field: exactField,
+                kindChanged: false,
+                issue: 'option-not-in-list',
+                message: `"${exactField.label}" has no option "${wanted}" on LinkedIn.`,
+              });
+            }
+          } else if (question.kind === 'single-choice') {
+            const wanted = String(exactField.value);
+            if (question.options.length > 0 && !question.options.includes(wanted)) {
+              unfitIssues.push({
+                question,
+                field: exactField,
+                kindChanged: false,
+                issue: 'option-not-in-list',
+                message: `"${exactField.label}" has no option "${wanted}" on LinkedIn.`,
+              });
+            }
+          } else if (question.kind === 'multi-choice') {
+            const wanted = (Array.isArray(exactField.value) ? exactField.value : []).map(String);
+            const missingOpts = wanted.filter((item) => !question.options.includes(item));
+            if (missingOpts.length > 0) {
+              unfitIssues.push({
+                question,
+                field: exactField,
+                kindChanged: false,
+                issue: 'option-not-in-list',
+                message: `"${exactField.label}" has no option ${missingOpts.map((o) => `"${o}"`).join(', ')} on LinkedIn.`,
+              });
+            }
+          } else if (question.kind === 'number') {
+            if (!valueFitsNumberBox(exactField.value)) {
+              unfitIssues.push({
+                question,
+                field: exactField,
+                kindChanged: false,
+                issue: 'number-value-required',
+                message: `"${exactField.label}" accepts only a number on LinkedIn, and the saved answer does not fit a number field.`,
+              });
+            }
+          } else if (question.kind === 'date') {
+            const formatted = formatDateForInput(String(exactField.value), {
+              inputType: question.dateInputType ?? 'text',
+              placeholder: question.placeholder || exactField.placeholder || '',
+              dateHint: question.dateHint || exactField.dateHint || '',
+            });
+            if (!formatted.ok) {
+              unfitIssues.push({
+                question,
+                field: exactField,
+                kindChanged: false,
+                issue: formatted.reason === 'invalid-date' ? 'date-value-required' : 'date-format-mismatch',
+                message: `"${exactField.label}": ${formatted.message}`,
+              });
+            }
+          }
+        } else if (!exactField && keyedField && keyedField.value !== null && keyedField.value !== undefined) {
+          if (question.kind === 'number' && !valueFitsNumberBox(keyedField.value)) {
+            unfitIssues.push({
+              question,
+              field: keyedField,
+              kindChanged: true,
+              issue: 'number-value-required',
+              message: `"${keyedField.label}" accepts only a number on LinkedIn, and the saved answer does not fit a number field.`,
+            });
+          } else if (
+            question.kind === 'date'
+            && parseDateAnswer(String(keyedField.value), { placeholder: question.placeholder || '', dateHint: question.dateHint || '' }) === null
+          ) {
+            unfitIssues.push({
+              question,
+              field: keyedField,
+              kindChanged: true,
+              issue: 'date-value-required',
+              message: `"${keyedField.label}" accepts only a calendar date on LinkedIn, and the saved answer does not fit a date field.`,
+            });
+          } else {
+            otherUnplanned.push(question);
+          }
+        } else if (!exactField) {
+          otherUnplanned.push(question);
+        }
+      }
+
+      if (unfitIssues.length === 0 && otherUnplanned.length === 0) {
+        recordLinkedInEntries(dialog.questions, { recordObserved: isContinuation });
+        if (limitChanged(beforeFields, mergedSavedFields) || (isContinuation && observedFields.length > beforeObservedCount)) {
+          persistLearnedLinkedInLimits(dialog);
+        }
+        return;
+      }
+
+      if (unfitIssues.length === 0 && otherUnplanned.length > 0) {
+        recordLinkedInEntries(dialog.questions, { recordObserved: isContinuation });
+        stopUnplanned(dialog, otherUnplanned);
+        return;
+      }
+
+      recordLinkedInEntries(dialog.questions, { recordObserved: isContinuation });
+      const stopFields = unfitIssues.map((u) => stopFieldMeta(u.question, u.field, dialog, {
+        issue: u.issue,
+        ...(Number.isInteger(u.maxLength) && u.maxLength > 0 ? { maxLength: u.maxLength } : {}),
+        ...(Number.isInteger(u.answerLength) && u.answerLength >= 0 ? { answerLength: u.answerLength } : {}),
+      }));
+      const hasSchemaChange = otherUnplanned.length > 0 || unfitIssues.some((u) => u.kindChanged);
+      if (hasSchemaChange) {
+        savePartialCheckpoint(dialog, 'needs-answer');
+      } else if (isKnown) {
+        if (limitChanged(beforeFields, mergedSavedFields)) {
+          persistLearnedLinkedInLimits(dialog);
+        }
+      } else {
+        savePartialCheckpoint(dialog, 'continue');
+      }
+
+      const reasonParts = unfitIssues.map((u) => u.message);
+      if (otherUnplanned.length > 0) {
+        reasonParts.push(`Also found ${otherUnplanned.length} unplanned question(s) on this page.`);
+      }
+      const reason = reasonParts.join(' ');
+      const failedChecks = unfitIssues.some((u) => u.issue === FIELD_MAXLENGTH_CHECK) ? [FIELD_MAXLENGTH_CHECK] : [];
+      const failedCheckReasons = failedChecks.length > 0 ? [FIELD_MAXLENGTH_CHECK_REASON] : [];
+
+      if (unfitIssues.every((u) => u.kindChanged)) {
+        const unanswered = unansweredLinkedInQuestions(home, id, formId, toLinkedInFields(dialog.questions).fields, { now, timeZone });
+        throw new FormStop('unplanned', reason, {
+          questions: unanswered,
+          progress: 'partial',
+          needs: 'needs-answer',
+          stopField: stopFields[0],
+          stopFields,
+          ...(failedChecks.length > 0 ? { failedChecks, failedCheckReasons } : {}),
+        });
+      }
+
+      throw new FormStop('mismatch', reason, {
+        ...(isKnown ? {} : { progress: 'partial' }),
+        refusedField: true,
+        stopField: stopFields[0],
+        stopFields,
+        ...(failedChecks.length > 0 ? { failedChecks, failedCheckReasons } : {}),
+        ...(otherUnplanned.length > 0
+          ? { questions: unansweredLinkedInQuestions(home, id, formId, toLinkedInFields(otherUnplanned).fields, { now, timeZone }) }
+          : {}),
       });
     };
 
@@ -2797,10 +3096,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
       const maxPasses = Math.max(limits.passes, 1) + 2;
       for (let pass = 0; ; pass += 1) {
         rememberQuestionNotes(cur.questions);
-        const unplanned = cur.questions.filter((question) => !matchingPlannedField(planMap, question));
-        if (unplanned.length > 0) {
-          stopUnplanned(cur, unplanned);
-        }
+        inspectLinkedInPagePreflight(cur);
         if (cur.questions.length === 0) return cur;
 
         let needsRead = false;
@@ -2821,10 +3117,7 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
         if (needsRead) model = readChecked();
         const after = model.dialog;
         if (!after) throw new FormStop('error', 'The Easy Apply dialog closed unexpectedly.');
-        const extra = after.questions.filter((item) => !matchingPlannedField(planMap, item));
-        if (extra.length > 0) {
-          stopUnplanned(after, extra);
-        }
+        inspectLinkedInPagePreflight(after);
         if (isContinuation) {
           const beforeCount = observedFields.length;
           recordLinkedInEntries(after.questions);
@@ -3365,6 +3658,10 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
         );
       }
 
+      if (!isDiscovery) {
+        inspectLinkedInPagePreflight(dialog);
+      }
+
       if (dialog.contact.email || dialog.contact.phoneCountry || dialog.contact.phone) {
         assertNoConflictingSavedContactAnswers(home, ctx, dialog);
         if (dialog.contact.email) {
@@ -3485,11 +3782,6 @@ function fillLinkedIn(home, id, ctx, { browserFactory, limits, now, timeZone, ra
       }
 
       if (!isDiscovery) {
-        const unplanned = dialog.questions.filter((question) => !matchingPlannedField(planMap, question));
-        if (unplanned.length > 0) {
-          stopUnplanned(dialog, unplanned);
-        }
-
         const onResume = Boolean(dialog.resume);
         if (dialog.resume && !confirmUploaded) {
           const uploadResult = uploadAndConfirmLinkedInResume(model);

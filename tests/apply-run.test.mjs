@@ -10160,3 +10160,292 @@ test('F83: LinkedIn date fields, placeholder order, day>12 guard, calendar closi
     assert.equal(overridePrep.fields.find((f) => f.fieldKey === 'li-888333111')?.origin, 'question-bank');
   }
 });
+
+test('LinkedIn Easy Apply enforces field character limits in preflight & prepare, names all unfit answers together before any interaction, and scrubs dialog-outline.json', (t) => {
+  const twoLimitExtraHtml = `
+    <div componentkey="easyApplyFieldFocus_ea_validation_p2_0_999111001">
+      <p>Short Bio*</p>
+      <input required="" id="_r_bio_" aria-label="Short Bio" type="text" maxlength="20" value="">
+    </div>
+    <div componentkey="easyApplyFieldFocus_ea_validation_p2_0_999111002">
+      <p>Elevator Pitch*</p>
+      <input required="" id="_r_pitch_" aria-label="Elevator Pitch" type="text" aria-describedby="_r_pitch_-info" value="">
+      <div data-testid="text-input-helper-text" id="_r_pitch_-info"><p aria-live="polite">0/15</p></div>
+    </div>
+  `;
+
+  // 1. Two long answers on one page stop before typing into ANY field, name both with lengths & limits, and keep only limits/lengths in dialog-outline.json
+  {
+    const { home, jobId } = setupLinkedIn(t);
+    const bioQid = questionIdFor('Short Bio');
+    const pitchQid = questionIdFor('Elevator Pitch');
+    saveForm(home, jobId, {
+      source: 'linkedin',
+      formUrl: 'https://www.linkedin.com/jobs/view/4000000001/',
+      readFrom: 'https://www.linkedin.com/jobs/view/4000000001/',
+      fetchedAt: NOW,
+      fields: [
+        { fieldKey: 'li-32963561428', questionId: questionIdFor("Have you completed the following level of education: Bachelor's Degree?"), label: "Have you completed the following level of education: Bachelor's Degree?", description: '', required: true, kind: 'yes-no', multiline: false, options: ['Yes', 'No'], block: null, revealed: true },
+        { fieldKey: 'li-32963561420', questionId: questionIdFor('How many years of work experience do you have with React.js?'), label: 'How many years of work experience do you have with React.js?', description: '', required: true, kind: 'text', multiline: false, options: [], block: null, revealed: true },
+        { fieldKey: 'li-32963561412', questionId: questionIdFor('How many years of work experience do you have with Swift (Programming Language)?'), label: 'How many years of work experience do you have with Swift (Programming Language)?', description: '', required: true, kind: 'text', multiline: false, options: [], block: null, revealed: true },
+        { fieldKey: 'li-999111001', questionId: bioQid, label: 'Short Bio', description: '', required: true, kind: 'text', multiline: false, options: [], block: null, revealed: true },
+        { fieldKey: 'li-999111002', questionId: pitchQid, label: 'Elevator Pitch', description: '', required: true, kind: 'text', multiline: false, options: [], block: null, revealed: true },
+      ],
+      standard: [],
+      onScreenOnly: [],
+      progress: { state: 'complete', complete: true, needs: null, step: { current: 4, total: 4 }, unsavable: false, updatedAt: NOW, completedAt: NOW },
+    });
+    for (const [qid, value] of [
+      [questionIdFor("Have you completed the following level of education: Bachelor's Degree?"), 'Yes'],
+      [questionIdFor('How many years of work experience do you have with React.js?'), '6'],
+      [questionIdFor('How many years of work experience do you have with Swift (Programming Language)?'), '1'],
+      [bioQid, 'A'.repeat(24)],
+      [pitchQid, 'B'.repeat(18)],
+    ]) {
+      answerQuestion(home, { jobId, questionId: qid, value, scope: 'never' }, { now: NOW });
+    }
+    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(plan.ready, true);
+
+    const h = createFakeLinkedInHarness({ extraQuestionHtml: twoLimitExtraHtml });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: h.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.outcome, 'stopped');
+    assert.equal(res.kind, 'mismatch');
+    assert.match(res.next, /answer the named field accepts/);
+    assert.deepEqual(res.failedChecks, ['field-maxlength-exceeded']);
+    assert.equal(h.log.some((e) => e.op === 'fill'), false);
+    assert.ok(res.reason.includes('Saved answer for "Short Bio" has 24 characters, exceeding the form maximum length of 20.'));
+    assert.ok(res.reason.includes('Saved answer for "Elevator Pitch" has 18 characters, exceeding the form maximum length of 15.'));
+
+    const outline = JSON.parse(readFileSync(join(submissionDir(home, jobId), DIALOG_OUTLINE_FILE), 'utf8'));
+    assert.deepEqual(outline.failedChecks, ['field-maxlength-exceeded']);
+    assert.equal(outline.stopFields.length, 2);
+    assert.equal(outline.stopField.fieldKey, 'li-999111001');
+    assert.equal(outline.stopField.maxLength, 20);
+    assert.equal(outline.stopField.answerLength, 24);
+    assert.equal(outline.stopFields[1].fieldKey, 'li-999111002');
+    assert.equal(outline.stopFields[1].maxLength, 15);
+    assert.equal(outline.stopFields[1].answerLength, 18);
+    const outlineText = JSON.stringify(outline);
+    assert.equal(outlineText.includes('AAAA'), false);
+    assert.equal(outlineText.includes('BBBB'), false);
+  }
+
+  // 2. Mixed visibly-unfit planned answers on one page (plus contact email needing select) are all named together before ANY fill/select/check
+  {
+    const { home, jobId } = setupLinkedIn(t);
+    const mixedFieldsHtml = `
+      <div componentkey="easyApplyFieldFocus_ea_validation_p1_0_999222001">
+        <p>Headline*</p>
+        <input required="" id="_r_head_" aria-label="Headline" type="text" aria-describedby="_r_head_-info" value="">
+        <p id="_r_head_-info" aria-live="polite">0/20</p>
+      </div>
+      <div componentkey="easyApplyFieldFocus_ea_validation_p1_0_999222002">
+        <p>Work Mode*</p>
+        <select required="" id="_r_mode_" aria-label="Work Mode">
+          <option value="">Select an option</option>
+          <option value="Remote">Remote</option>
+          <option value="Hybrid">Hybrid</option>
+        </select>
+      </div>
+      <div componentkey="easyApplyFieldFocus_ea_validation_p1_0_999222003">
+        <p>Years Coding*</p>
+        <input required="" id="_r_num_" aria-label="Years Coding" type="number" value="">
+      </div>
+      <div componentkey="easyApplyFieldFocus_ea_validation_p1_0_999222004">
+        <p>Start Date*</p>
+        <input required="" id="_r_sdate_" aria-label="Start Date" placeholder="mm/dd/yyyy" type="text" value="">
+        <button type="button" aria-label="Open calendar"></button>
+      </div>
+    `;
+    const contactWithMixedHtml = linkedinStates.contact.replace(
+      '</div></div></div></div><div><div><hr role="presentation"><footer>',
+      `${mixedFieldsHtml}</div></div></div></div><div><div><hr role="presentation"><footer>`,
+    );
+
+    const hQid = questionIdFor('Headline');
+    const mQid = questionIdFor('Work Mode');
+    const nQid = questionIdFor('Years Coding');
+    const dQid = questionIdFor('Start Date');
+    saveForm(home, jobId, {
+      source: 'linkedin',
+      formUrl: 'https://www.linkedin.com/jobs/view/4000000001/',
+      readFrom: 'https://www.linkedin.com/jobs/view/4000000001/',
+      fetchedAt: NOW,
+      fields: [
+        { fieldKey: 'li-999222001', questionId: hQid, label: 'Headline', description: '', required: true, kind: 'text', multiline: false, options: [], block: null, revealed: true },
+        { fieldKey: 'li-999222002', questionId: mQid, label: 'Work Mode', description: '', required: true, kind: 'single-choice', multiline: false, options: ['Remote', 'Hybrid', 'On-site'], block: null, revealed: true },
+        { fieldKey: 'li-999222003', questionId: nQid, label: 'Years Coding', description: '', required: true, kind: 'text', multiline: false, options: [], block: null, revealed: true },
+        { fieldKey: 'li-999222004', questionId: dQid, label: 'Start Date', description: '', required: true, kind: 'text', multiline: false, options: [], block: null, revealed: true },
+      ],
+      standard: [],
+      onScreenOnly: [],
+      progress: { state: 'complete', complete: true, needs: null, step: { current: 2, total: 2 }, unsavable: false, updatedAt: NOW, completedAt: NOW },
+    });
+    for (const [qid, value] of [
+      [hQid, 'Too long headline answer'],
+      [mQid, 'On-site'],
+      [nQid, 'five years'],
+      [dQid, '2 weeks notice'],
+    ]) {
+      answerQuestion(home, { jobId, questionId: qid, value, scope: 'never' }, { now: NOW });
+    }
+    const plan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(plan.ready, true);
+
+    const h = createFakeLinkedInHarness({
+      emailOnScreen: 'alex.work@example.com',
+      states: { contact: contactWithMixedHtml },
+      order: ['contact', 'review'],
+    });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: h.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.outcome, 'stopped');
+    assert.equal(res.kind, 'mismatch');
+    assert.deepEqual(res.failedChecks, ['field-maxlength-exceeded']);
+    assert.equal(h.log.some((e) => e.op === 'fill' || e.op === 'select' || e.op === 'check'), false);
+    assert.ok(res.reason.includes('Headline'));
+    assert.ok(res.reason.includes('Work Mode'));
+    assert.ok(res.reason.includes('Years Coding'));
+    assert.ok(res.reason.includes('Start Date'));
+
+    const outline = JSON.parse(readFileSync(join(submissionDir(home, jobId), DIALOG_OUTLINE_FILE), 'utf8'));
+    assert.equal(outline.stopFields.length, 4);
+    assert.equal(outline.stopFields[0].maxLength, 20);
+    assert.equal(outline.stopFields[0].answerLength, 24);
+    const outlineText = JSON.stringify(outline);
+    for (const secret of ['Too long headline answer', 'On-site', 'five years', '2 weeks notice']) {
+      assert.equal(outlineText.includes(secret), false);
+    }
+  }
+
+  // 3. Limit learned in one run is persisted and blocks the next prepareApply before any browser opens (leaving saved answer untouched)
+  {
+    const { home, jobId } = setupLinkedIn(t);
+    const salaryLabel = 'Desired Salary';
+    const salaryQid = questionIdFor(salaryLabel);
+    const longValue = 'Twenty three chars long';
+    assert.equal(longValue.length, 23);
+
+    saveForm(home, jobId, {
+      source: 'linkedin',
+      formUrl: 'https://www.linkedin.com/jobs/view/4000000001/',
+      readFrom: 'https://www.linkedin.com/jobs/view/4000000001/',
+      fetchedAt: NOW,
+      fields: [
+        { fieldKey: 'li-32963561428', questionId: questionIdFor("Have you completed the following level of education: Bachelor's Degree?"), label: "Have you completed the following level of education: Bachelor's Degree?", description: '', required: true, kind: 'yes-no', multiline: false, options: ['Yes', 'No'], block: null, revealed: true },
+        { fieldKey: 'li-32963561420', questionId: questionIdFor('How many years of work experience do you have with React.js?'), label: 'How many years of work experience do you have with React.js?', description: '', required: true, kind: 'text', multiline: false, options: [], block: null, revealed: true },
+        { fieldKey: 'li-32963561412', questionId: questionIdFor('How many years of work experience do you have with Swift (Programming Language)?'), label: 'How many years of work experience do you have with Swift (Programming Language)?', description: '', required: true, kind: 'text', multiline: false, options: [], block: null, revealed: true },
+        { fieldKey: 'li-999333001', questionId: salaryQid, label: salaryLabel, description: '', required: true, kind: 'text', multiline: false, options: [], block: null, revealed: true },
+      ],
+      standard: [],
+      onScreenOnly: [],
+      progress: { state: 'complete', complete: true, needs: null, step: { current: 4, total: 4 }, unsavable: false, updatedAt: NOW, completedAt: NOW },
+    });
+    for (const [qid, value] of [
+      [questionIdFor("Have you completed the following level of education: Bachelor's Degree?"), 'Yes'],
+      [questionIdFor('How many years of work experience do you have with React.js?'), '6'],
+      [questionIdFor('How many years of work experience do you have with Swift (Programming Language)?'), '1'],
+      [salaryQid, longValue],
+    ]) {
+      answerQuestion(home, { jobId, questionId: qid, value, scope: 'never' }, { now: NOW });
+    }
+    const planBefore = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(planBefore.ready, true);
+
+    const salaryExtraHtml = `
+      <div componentkey="easyApplyFieldFocus_ea_validation_p2_0_999333001">
+        <p>Desired Salary*</p>
+        <input required="" id="_r_sal_limit_" aria-label="Desired Salary" type="text" aria-describedby="_r_sal_limit_-info" value="">
+        <p id="_r_sal_limit_-info" aria-live="polite">0/20</p>
+      </div>
+    `;
+    const h = createFakeLinkedInHarness({ extraQuestionHtml: salaryExtraHtml });
+    const res = fillApply(home, jobId, { linkedinBrowserFactory: h.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(res.outcome, 'stopped');
+    assert.equal(res.kind, 'mismatch');
+    assert.deepEqual(res.failedChecks, ['field-maxlength-exceeded']);
+
+    const persistedForm = loadForm(home, jobId);
+    assert.equal(persistedForm.progress.state, 'complete');
+    assert.equal(persistedForm.fields.find((f) => f.fieldKey === 'li-999333001')?.maxLength, 20);
+
+    const planNext = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(planNext.ready, false);
+    const qGate = planNext.gates.find((g) => g.gate === 'questions');
+    assert.equal(qGate.ok, false);
+    assert.ok(qGate.reason.includes('Saved answer for "Desired Salary" has 23 characters, exceeding the form maximum length of 20.'));
+    assert.equal(planNext.missing.some((m) => m.code === 'field-maxlength-exceeded' && m.maxLength === 20 && m.length === 23), true);
+    assert.equal(planNext.fields.find((f) => f.fieldKey === 'li-999333001')?.value, longValue);
+    const questionsDoc = readDocument(home, 'questions');
+    assert.equal(questionsDoc.questions.find((q) => q.id === salaryQid)?.answers?.[0]?.value, longValue);
+  }
+
+  // 4. Discovery-to-prepare flow and optional field gating
+  {
+    const { home, jobId } = setupLinkedIn(t);
+    const noticeQid = questionIdFor('Notice period');
+    const optQid = questionIdFor('Optional Note');
+    const longValue = 'Twenty three chars long';
+    const extraHtml = `
+      <div componentkey="easyApplyFieldFocus_ea_validation_p2_0_999444001">
+        <p>Notice period*</p>
+        <input required="" id="_r_notice_disc_" aria-label="Notice period" type="text" aria-describedby="_r_notice_disc_-info" value="">
+        <p id="_r_notice_disc_-info" aria-live="polite">0/20</p>
+      </div>
+      <div componentkey="easyApplyFieldFocus_ea_validation_p2_0_999444002">
+        <p>Optional Note</p>
+        <input id="_r_opt_disc_" aria-label="Optional Note" type="text" maxlength="20" value="">
+      </div>
+    `;
+    setStandardAnswer(home, { topic: 'notice', value: longValue }, { now: NOW });
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+
+    const hDisc = createFakeLinkedInHarness({
+      extraQuestionHtml: extraHtml,
+      isDisabled: ({ step, entry }) => step === 'questions' && entry.tag === 'button' && entry.innerText === 'Review',
+      canAdvance: ({ step }) => step !== 'questions',
+    });
+    const resDisc = fillApply(home, jobId, { linkedinBrowserFactory: hDisc.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(resDisc.outcome, 'stopped');
+    assert.equal(resDisc.kind, 'unplanned');
+
+    const discoveredForm = loadForm(home, jobId);
+    assert.equal(discoveredForm.fields.find((f) => f.fieldKey === 'li-999444001')?.maxLength, 20);
+    assert.equal(discoveredForm.fields.find((f) => f.fieldKey === 'li-999444002')?.maxLength, 20);
+
+    for (const [fieldKey, value] of [
+      ['li-32963561428', 'Yes'],
+      ['li-32963561420', '6'],
+      ['li-32963561412', '1'],
+    ]) {
+      answerQuestion(home, { jobId, questionId: discoveredForm.fields.find((f) => f.fieldKey === fieldKey).questionId, value, scope: 'never' }, { now: NOW });
+    }
+
+    const blockedPlan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(blockedPlan.ready, false);
+    assert.equal(blockedPlan.missing.some((m) => m.fieldKey === 'li-999444001' && m.code === 'field-maxlength-exceeded'), true);
+
+    // Fix required answer, then put a too-long answer on the OPTIONAL field -> still blocks prepareApply
+    answerQuestion(home, { jobId, questionId: noticeQid, value: 'Nineteen chars ok!!', scope: 'never' }, { now: NOW });
+    answerQuestion(home, { jobId, questionId: optQid, value: longValue, scope: 'never' }, { now: NOW });
+    const optBlockedPlan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(optBlockedPlan.ready, false);
+    assert.equal(optBlockedPlan.missing.some((m) => m.fieldKey === 'li-999444002' && m.required === false && m.code === 'field-maxlength-exceeded'), true);
+
+    // Clear optional answer (left-empty) -> ready: true and fillApply reaches review
+    forgetQuestion(home, optQid, { jobId, now: NOW });
+    const readyPlan = prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    assert.equal(readyPlan.ready, true);
+
+    const hCont = createFakeLinkedInHarness({ extraQuestionHtml: extraHtml });
+    const contRes = fillApply(home, jobId, { linkedinBrowserFactory: hCont.factory, approvePlan: readyPlan.planSha256, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(contRes.outcome, 'stopped');
+    assert.equal(contRes.kind, 'read');
+    assert.equal(contRes.progress, 'complete');
+
+    prepareApply(home, jobId, { now: NOW, timeZone: TZ });
+    const hRev = createFakeLinkedInHarness({ extraQuestionHtml: extraHtml });
+    const revRes = fillApply(home, jobId, { linkedinBrowserFactory: hRev.factory, now: NOW, timeZone: TZ, limits: FAST_LIMITS, random: () => 0 });
+    assert.equal(revRes.outcome, 'review');
+  }
+});

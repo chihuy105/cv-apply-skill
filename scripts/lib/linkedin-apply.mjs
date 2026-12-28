@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { hasDateHintText, parseDateFormat } from './dates.mjs';
-import { FormStop, NUMBER_FILL_REFUSAL, SENSITIVE_TEXT } from './form-page.mjs';
+import { FormStop, NUMBER_FILL_REFUSAL, SENSITIVE_TEXT, fieldTextLength, normalizeMaxLengthMode } from './form-page.mjs';
 import { cleanText, decodeEntities } from './jobs.mjs';
 import {
   MAX_OUTLINE_DEPTH,
@@ -1072,13 +1072,13 @@ function optionTextFor(ctrl, groupEl, labelsByFor) {
   return '';
 }
 
-function promptParagraphFor(controls, groupEl) {
+function promptParagraphNodeFor(controls, groupEl) {
   const focusEl = closest(controls[0], (n) => (n.attrs.componentkey ?? '').startsWith('easyApplyFieldFocus_'));
   if (focusEl) {
     for (const child of focusEl.children) {
       if (child.tag === 'p') {
         const t = textOf(child);
-        if (t) return t;
+        if (t) return child;
       }
     }
   }
@@ -1092,12 +1092,93 @@ function promptParagraphFor(controls, groupEl) {
       const sib = p.children[j];
       if (sib.tag === 'p') {
         const t = textOf(sib);
-        if (t) return t;
+        if (t) return sib;
       }
     }
     if (p === parentLimit) break;
   }
-  return '';
+  return null;
+}
+
+function promptParagraphFor(controls, groupEl) {
+  const node = promptParagraphNodeFor(controls, groupEl);
+  return node ? textOf(node) : '';
+}
+
+function parseCounterText(raw) {
+  const text = cleanText(String(raw ?? ''));
+  if (!text) return null;
+  const slashMatch = /^(\d{1,6})\s*\/\s*(\d{1,6})(?:\s*(?:characters?|chars?))?$/i.exec(text);
+  const ofMatch = slashMatch ? null : /^(\d{1,6})\s+of\s+(\d{1,6})\s+(?:characters?|chars?)$/i.exec(text);
+  const match = slashMatch || ofMatch;
+  if (!match) return null;
+  const current = Number.parseInt(match[1], 10);
+  const max = Number.parseInt(match[2], 10);
+  if (!Number.isInteger(current) || current < 0 || !Number.isInteger(max) || max <= 0 || max > 100000) {
+    return null;
+  }
+  return { current, max };
+}
+
+function collectCounterMatchesFromSubtree(container, { skipNode = null } = {}) {
+  const matches = [];
+  const walk = (node) => {
+    if (!node || node.tag === '#text' || node.tag === 'script' || node.tag === 'style') return;
+    if (skipNode && skipNode(node)) return;
+    const text = textOf(node, skipNode);
+    if (!text) return;
+    const direct = parseCounterText(text);
+    if (direct) {
+      matches.push(direct);
+      return;
+    }
+    for (const child of node.children ?? []) {
+      if (child.tag !== '#text') walk(child);
+    }
+  };
+  walk(container);
+  return matches;
+}
+
+function extractCountersFromSubtree(container, { skipNode = null, onConflict = null } = {}) {
+  const matches = collectCounterMatchesFromSubtree(container, { skipNode });
+  if (matches.length === 0) return null;
+  const maxValues = new Set(matches.map((m) => m.max));
+  if (maxValues.size !== 1) {
+    if (onConflict) onConflict();
+    return null;
+  }
+  const currentValues = new Set(matches.map((m) => m.current));
+  return {
+    max: matches[0].max,
+    current: currentValues.size === 1 ? matches[0].current : null,
+  };
+}
+
+function inferCounterMode(onScreen, observedCurrent) {
+  if (typeof onScreen !== 'string' || onScreen.length === 0 || !Number.isInteger(observedCurrent) || observedCurrent <= 0) {
+    return null;
+  }
+  const u16 = fieldTextLength(onScreen, 'utf16');
+  const u16Crlf = fieldTextLength(onScreen, 'utf16-crlf');
+  const cp = fieldTextLength(onScreen, 'code-points');
+  const cpCrlf = fieldTextLength(onScreen, 'code-points-crlf');
+  const gr = fieldTextLength(onScreen, 'graphemes');
+
+  if (gr < cp && observedCurrent === gr) return 'graphemes';
+  if (cp < u16) {
+    if (u16Crlf > u16 && observedCurrent === cpCrlf && cpCrlf !== u16Crlf && cpCrlf !== cp) {
+      return 'code-points-crlf';
+    }
+    if (observedCurrent === cp) return 'code-points';
+    if (u16Crlf > u16 && observedCurrent === u16Crlf) return 'utf16-crlf';
+    if (observedCurrent === u16) return 'utf16';
+  }
+  if (u16Crlf > u16) {
+    if (observedCurrent === u16Crlf) return 'utf16-crlf';
+    if (observedCurrent === u16) return 'utf16';
+  }
+  return null;
 }
 
 const NOTE_SKIP_TAGS = new Set(['input', 'textarea', 'select', 'option']);
@@ -1290,6 +1371,7 @@ function buildDialogOutline({
   profileCardRoots,
   contactKindByNode,
   unknownSafeByNode,
+  maxLengthByNode,
   dismissBtn,
   uploadBtn,
   matchedFollowCtrl,
@@ -1334,6 +1416,7 @@ function buildDialogOutline({
     const hasRef = Boolean(ref);
     const contactField = contactKindByNode.get(node) ?? null;
     const unknownControl = unknownSafeByNode.get(node) ?? null;
+    const maxLength = maxLengthByNode?.get(node) ?? null;
     const collapsedResumeRows = Number.isSafeInteger(node.__collapsedResumeRows) && node.__collapsedResumeRows > 0
       ? node.__collapsedResumeRows
       : 0;
@@ -1355,6 +1438,7 @@ function buildDialogOutline({
       hasRef ||
       Boolean(contactField) ||
       Boolean(unknownControl) ||
+      (Number.isInteger(maxLength) && maxLength > 0) ||
       collapsedResumeRows > 0;
     const m = {
       easyApplyScreen,
@@ -1375,6 +1459,7 @@ function buildDialogOutline({
       hasRef,
       contactField,
       unknownControl,
+      maxLength,
       collapsedResumeRows,
       hasFlag,
     };
@@ -1470,6 +1555,7 @@ function buildDialogOutline({
       if (m.ariaHidden) extra.ariaHidden = true;
       if (m.required) extra.required = true;
       if (m.hasRef) extra.hasRef = true;
+      if (Number.isInteger(m.maxLength) && m.maxLength > 0) extra.maxLength = m.maxLength;
       if (rawTag === 'select') {
         extra.optionCount = findAll(node, (n) => n.tag === 'option').length;
       }
@@ -1913,14 +1999,41 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
     groups.get(groupKey).controls.push(ctrl);
   }
 
+  const isNonHiddenFormControl = (n) =>
+    (n.tag === 'input' && cleanText(n.attrs.type ?? 'text').toLowerCase() !== 'hidden')
+    || n.tag === 'select'
+    || n.tag === 'textarea';
+  const descIdCounts = new Map();
+  const descIdOwner = new Map();
+  const registerDescIds = (ownerKey, ids) => {
+    for (const id of ids) {
+      const next = (descIdCounts.get(id) ?? 0) + 1;
+      descIdCounts.set(id, next);
+      if (next === 1) descIdOwner.set(id, ownerKey);
+      else descIdOwner.delete(id);
+    }
+  };
+  const groupDescIds = new Map();
+  for (const [groupKey, group] of groups.entries()) {
+    const ids = fieldDescribedByIds(group.controls, group.groupEl);
+    groupDescIds.set(groupKey, ids);
+    registerDescIds(groupKey, ids);
+  }
+  for (const cf of contactFields) {
+    const focusEl = closest(cf.ctrl, (n) => (n.attrs.componentkey ?? '').startsWith('easyApplyFieldFocus_'));
+    registerDescIds(`contact:${cf.key}`, fieldDescribedByIds([cf.ctrl], focusEl || cf.ctrl));
+  }
+
   const questions = [];
   const questionFields = [];
-  for (const group of groups.values()) {
+  const maxLengthByNode = new Map();
+  for (const [groupKey, group] of groups.entries()) {
     const { groupEl, focusKey, controls } = group;
     const first = controls[0];
     const ariaLabel = cleanText(first.attrs['aria-label'] ?? '');
     const forRaw = first.attrs.id && labelsByFor.has(first.attrs.id) ? cleanText(labelsByFor.get(first.attrs.id).join(' ')) : '';
-    const promptRaw = promptParagraphFor(controls, groupEl);
+    const promptNode = promptParagraphNodeFor(controls, groupEl);
+    const promptRaw = promptNode ? textOf(promptNode) : '';
     const rawLabel = ariaLabel || forRaw || promptRaw;
     const label = cleanText(rawLabel).replace(/\*$/, '').trim();
     const required =
@@ -2005,7 +2118,7 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
         || hasStatusSibling
       );
 
-    const descIds = fieldDescribedByIds(controls, groupEl);
+    const descIds = groupDescIds.get(groupKey) ?? fieldDescribedByIds(controls, groupEl);
     const notes = collectNotes(groupEl, descIds, byId);
     const placeholder = firstTag === 'input' ? cleanText(first.attrs.placeholder ?? '').slice(0, 80) : '';
     const ariaDesc = cleanText(first.attrs['aria-description'] ?? '').slice(0, 120);
@@ -2068,6 +2181,101 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
       }
     }
 
+    let maxLength = null;
+    let maxLengthMode = null;
+    if (kind === 'text') {
+      const rawMaxAttr = cleanText(first.attrs.maxlength ?? '');
+      const attrMaxLength = /^\d+$/.test(rawMaxAttr) ? Number.parseInt(rawMaxAttr, 10) : null;
+      const validAttrMax = Number.isInteger(attrMaxLength) && attrMaxLength > 0 ? attrMaxLength : null;
+
+      const controlSet = new Set(controls);
+      const skipCounterNode = (n) => {
+        if (!n || n.tag === '#text') return false;
+        if (n === promptNode) return true;
+        if (n.tag === 'label' || n.tag === 'input' || n.tag === 'textarea' || n.tag === 'select' || n.tag === 'option' || n.tag === 'button') {
+          return true;
+        }
+        const nid = n.attrs.id;
+        if (nid) {
+          const count = descIdCounts.get(nid) ?? 0;
+          if (count > 1) return true;
+          if (count === 1 && descIdOwner.get(nid) !== groupKey) return true;
+        }
+        return false;
+      };
+
+      const counterMatches = [];
+      let counterConflict = false;
+      const seenCounterRoots = new Set();
+      const collectFromRoot = (counterRoot) => {
+        if (!counterRoot || seenCounterRoots.has(counterRoot)) return;
+        seenCounterRoots.add(counterRoot);
+        const extracted = extractCountersFromSubtree(counterRoot, {
+          skipNode: skipCounterNode,
+          onConflict: () => {
+            counterConflict = true;
+          },
+        });
+        if (extracted) {
+          counterMatches.push(extracted);
+        }
+      };
+
+      for (const id of descIds) {
+        if (descIdCounts.get(id) !== 1) continue;
+        const target = byId.get(id);
+        if (!target) continue;
+        const otherControls = findAll(target, (n) => isNonHiddenFormControl(n) && !controlSet.has(n));
+        if (otherControls.length === 0) {
+          collectFromRoot(target);
+        }
+      }
+
+      const containerRoot = groupEl !== first ? groupEl : first.parent;
+      const isAllowedContainer =
+        containerRoot &&
+        containerRoot !== root &&
+        containerRoot.tag !== '#root' &&
+        containerRoot !== lazy &&
+        containerRoot.tag !== 'dialog' &&
+        containerRoot.tag !== 'form' &&
+        !('data-sdui-screen' in containerRoot.attrs) &&
+        containerRoot.attrs['data-testid'] !== 'dialog-content' &&
+        containerRoot.attrs['data-testid'] !== 'lazy-column';
+      if (isAllowedContainer) {
+        const containerControls = findAll(containerRoot, isNonHiddenFormControl);
+        if (containerControls.length === 1 && containerControls[0] === first) {
+          collectFromRoot(containerRoot);
+        }
+      }
+
+      let counter = null;
+      if (!counterConflict && counterMatches.length > 0) {
+        const distinctMax = new Set(counterMatches.map((m) => m.max));
+        if (distinctMax.size === 1) {
+          const distinctCurrent = new Set(counterMatches.map((m) => m.current));
+          counter = {
+            max: counterMatches[0].max,
+            current: distinctCurrent.size === 1 ? counterMatches[0].current : null,
+          };
+        }
+      }
+
+      if (validAttrMax !== null && counter !== null) {
+        maxLength = Math.min(validAttrMax, counter.max);
+      } else {
+        maxLength = validAttrMax ?? counter?.max ?? null;
+      }
+
+      if (maxLength && counter !== null && (validAttrMax === null || counter.max < validAttrMax)) {
+        maxLengthMode = normalizeMaxLengthMode(inferCounterMode(onScreen, counter.current));
+      }
+
+      if (Number.isInteger(maxLength) && maxLength > 0) {
+        maxLengthByNode.set(first, maxLength);
+      }
+    }
+
     questionFields.push({ key, label, controls, descIds });
 
     questions.push({
@@ -2079,6 +2287,8 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
       suggestionList,
       placeholder,
       ...(dateHint ? { dateHint } : {}),
+      ...(Number.isInteger(maxLength) && maxLength > 0 ? { maxLength } : {}),
+      ...(maxLength && maxLengthMode ? { maxLengthMode } : {}),
       ...(kind === 'date' ? { dateInputType, calendarButtonRef } : {}),
       options,
       controls: mappedControls,
@@ -2428,6 +2638,7 @@ export function parseEasyApplyDialog(html, stateByRef = new Map()) {
     profileCardRoots,
     contactKindByNode,
     unknownSafeByNode,
+    maxLengthByNode,
     dismissBtn,
     uploadBtn: activeUploadBtn,
     matchedFollowCtrl: follow ? followCtrl : null,
