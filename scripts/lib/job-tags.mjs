@@ -48,7 +48,7 @@ export const TAG_VOCABULARY = Object.freeze([
   { tag: 'java', kind: 'skill' },
   { tag: 'javascript', kind: 'skill' },
   { tag: 'typescript', kind: 'skill' },
-  { tag: 'go', kind: 'skill', bare: false, aliases: ['golang'], raw: [/\bGo\b(?!\s*-\s*to\b)(?!\s+(?:to|beyond|live|ahead|forward|above)\b)/] },
+  { tag: 'go', kind: 'skill', bare: false, aliases: ['golang'], raw: [/\bGo\b(?!\s*-\s*to\b)(?!\s+(?:to|beyond|live|ahead|forward|above|through|over|into|out|back|away|off)\b)/] },
   { tag: 'rust', kind: 'skill', bare: false, raw: [/\bRust\b/] },
   { tag: 'ruby', kind: 'skill', bare: false, raw: [/\bRuby\b(?!\s+on\s+Rails)/] },
   { tag: 'kotlin', kind: 'skill' },
@@ -213,6 +213,10 @@ const REQUIREMENT_HEADINGS = [
   /\b(?:skills|experience) (?:and|&) (?:experience|skills|qualifications)\b/,
   /\bskills you'?ll need\b/,
   /\b(?:technologies we use|our tech)\b/,
+  /\b(?:tech(?:nology)?\s+stack|our\s+stack|the\s+stack)\b/,
+  /^(?:(?:technical|core|key)\s+)?skills$/,
+  /^(?:candidate\s+)?profile$/,
+  /\b(?:you'?re|you are)\s+a\s+(?:great|good|strong)\s+fit\b|\bthis\s+(?:role|job)\s+is\s+for\s+you\b|\bwho\s+should\s+apply\b/,
   /\byour (?:experience|skills|background|profile)\b/,
   /\b(?:yeu cau(?: cong viec| ung vien| chuyen mon| ky nang| bat buoc| toi thieu| kinh nghiem)?|ky nang (?:yeu cau|bat buoc)|(?:ky nang|kinh nghiem) (?:va|&) (?:kinh nghiem|ky nang)|trinh do chuyen mon|dieu kien bat buoc|bat buoc|tieu chuan ung vien|ung vien ly tuong|ban can co|nhung gi ban can)\b/,
 ];
@@ -313,27 +317,35 @@ const SOFT_SKILL_STOPWORDS = new Set([
   'linh', 'hoat', 'chiu', 'duoc', 'ap', 'luc', 'cao', 'tot', 'manh', 'vung', 'kha', 'doc', 'lap', 'phoi',
   'hop', 'voi', 'cac', 'bo', 'co', 'va', 'hoac', 'trong', 'moi', 'truong', 'bat', 'buoc',
 ]);
+const ROLE_HEADINGS = [
+  /\b(?:about (?:the|this|your) (?:role|job|position)|(?:the|your) (?:role|job|opportunity)|(?:role|job|position) (?:overview|summary|description)|an? overview of (?:the|this) (?:role|job|position)|what (?:you'?ll|you will) (?:do|build|work on|be doing|be working on|achieve)|responsibilit(?:y|ies)|responsiblit(?:y|ies)|duties)\b/,
+  /\b(?:mo ta cong viec|trach nhiem cong viec|noi dung cong viec)\b/,
+];
 const OTHER_HEADINGS = [
-  /\b(?:benefits?|perks|compensation|salary|pay|about (?:us|the (?:company|team|role))|who we are|our (?:team|mission|culture|values)|what (?:you'?ll|you will) do|responsibilities|the role|the opportunity|equal (?:employment )?opportunity|eeo|how to apply|interview process|location|why join|why (?:you'?ll|you will) love working here)\b/,
-  /\b(?:quyen loi|phuc loi|che do dai ngo|mo ta cong viec|trach nhiem cong viec|ve cong ty|ve chung toi|gioi thieu cong ty|muc luong|thu nhap|luong thuong|dia diem lam viec|thoi gian lam viec|quy trinh phong van|cach thuc ung tuyen|thong tin lien he|ly do de gia nhap|tai sao ban se (?:yeu )?thich(?: lam viec tai day)?)\b/,
+  /\b(?:benefits?|perks|compensation|salary|pay|equity|what we offer|about (?:us|the (?:company|team))|who we are|our (?:company|team|mission|culture|values)|equal (?:employment )?opportunity|eeo|privacy policy|how to apply|(?:interview|hiring|application) process|location|why join|why (?:you'?ll|you will) love working here)\b/,
+  /\b(?:quyen loi|phuc loi|che do dai ngo|ve cong ty|ve chung toi|gioi thieu cong ty|muc luong|thu nhap|luong thuong|dia diem lam viec|thoi gian lam viec|quy trinh phong van|cach thuc ung tuyen|thong tin lien he|ly do de gia nhap|tai sao ban se (?:yeu )?thich(?: lam viec tai day)?)\b/,
 ];
 
 function classifyHeadingText(heading, { allowBareLabel = false } = {}) {
   if (PREFERRED_HEADINGS.some((re) => re.test(heading))) {
-    return { section: 'preferred', strictMustHave: false, mustHaves: false };
+    return { section: 'preferred', roleSection: false, strictMustHave: false, mustHaves: false };
   }
   if (REQUIREMENT_HEADINGS.some((re) => re.test(heading))) {
     return {
       section: 'requirements',
+      roleSection: false,
       strictMustHave: STRICT_MUST_HAVE_HEADINGS.test(heading),
       mustHaves: MUST_HAVES_HEADING_RE.test(heading),
     };
   }
   if (allowBareLabel && /^(?:required|mandatory)$/.test(heading)) {
-    return { section: 'requirements', strictMustHave: true, mustHaves: true };
+    return { section: 'requirements', roleSection: false, strictMustHave: true, mustHaves: true };
+  }
+  if (ROLE_HEADINGS.some((re) => re.test(heading))) {
+    return { section: 'other', roleSection: true, strictMustHave: false, mustHaves: false };
   }
   if (OTHER_HEADINGS.some((re) => re.test(heading))) {
-    return { section: 'other', strictMustHave: false, mustHaves: false };
+    return { section: 'other', roleSection: false, strictMustHave: false, mustHaves: false };
   }
   return null;
 }
@@ -416,7 +428,7 @@ function headingOf(line) {
   }
   const matched = classifyHeadingText(heading, { allowBareLabel: hasTrailingColon });
   if (matched) return { ...matched, inline: null, scopedOnly: false };
-  if (hasTrailingColon) return { section: 'body', strictMustHave: false, mustHaves: false, inline: null, scopedOnly: false };
+  if (hasTrailingColon) return { section: 'body', roleSection: false, strictMustHave: false, mustHaves: false, inline: null, scopedOnly: false };
   return null;
 }
 
@@ -1208,6 +1220,8 @@ const EMBEDDED_HEADING_SRC = [
   'Benefits',
   'Perks',
   'About\\s+(?:us|the\\s+role)',
+  'The\\s+role',
+  'Tech(?:nology)?\\s+stack',
   'M[oô]\\s+t[aả]\\s+c[oô]ng\\s+vi[eệ]c',
   'Y[eê]u\\s+c[aầ]u\\s+(?:c[oô]ng\\s+vi[eệ]c|[uứ]ng\\s+vi[eê]n)',
   'K[yỹ]\\s+n[aă]ng\\s+v[aà]\\s+kinh\\s+nghi[eệ]m',
@@ -1269,6 +1283,36 @@ function expandDescriptionLines(rawLines) {
     out.push(...expandDescriptionLine(line));
   }
   return out;
+}
+
+function extractPlainEligibleSkillKeys(targetLine) {
+  const keys = new Set();
+  const foldedLine = foldDiacritics(targetLine);
+  if (!foldedLine || COMPANY_HISTORY_RE.test(foldedLine)) return keys;
+  const sentences = splitSentences(targetLine);
+  const parts = sentences.length > 0 ? sentences : [targetLine];
+  for (const sentence of parts) {
+    const foldedSentence = foldDiacritics(sentence);
+    if (!foldedSentence || COMPANY_HISTORY_RE.test(foldedSentence)) continue;
+    if (!UNVERIFIED_EXCLUSION_RE.test(foldedSentence)) {
+      for (const { entry } of findTags(sentence, false)) {
+        keys.add(entry.canonical);
+      }
+      continue;
+    }
+    if (OPTIONAL_CUE_RE.test(foldedSentence)) {
+      for (const clause of splitTopLevel(sentence, /^\s*;\s*/)) {
+        const foldedClause = foldDiacritics(clause);
+        if (!foldedClause || UNVERIFIED_EXCLUSION_RE.test(foldedClause) || COMPANY_HISTORY_RE.test(foldedClause)) {
+          continue;
+        }
+        for (const { entry } of findTags(clause, false)) {
+          keys.add(entry.canonical);
+        }
+      }
+    }
+  }
+  return keys;
 }
 
 export function extractJobTags({ title = '', description = null } = {}) {
@@ -1387,20 +1431,24 @@ export function extractJobTags({ title = '', description = null } = {}) {
 
   const stats = new Map();
   let section = 'body';
+  let roleSection = false;
   let strictMustHave = false;
   let mustHavesHeading = false;
   lines.forEach((rawLine, lineIndex) => {
     const heading = headingOf(rawLine);
     let targetLine = rawLine;
     let lineSection = section;
+    let lineRoleSection = roleSection;
     let lineStrict = strictMustHave;
     let lineMustHaves = mustHavesHeading;
     if (heading !== null) {
       lineSection = heading.section;
+      lineRoleSection = heading.roleSection;
       lineStrict = heading.strictMustHave;
       lineMustHaves = heading.mustHaves;
       if (!heading.scopedOnly) {
         section = heading.section;
+        roleSection = heading.roleSection;
         strictMustHave = heading.strictMustHave;
         mustHavesHeading = heading.mustHaves;
       }
@@ -1411,12 +1459,16 @@ export function extractJobTags({ title = '', description = null } = {}) {
     const foldedTarget = foldDiacritics(targetLine);
     const foldedRaw = foldDiacritics(rawLine);
     const foundOnLine = findTags(targetLine, false).sort((a, b) => a.index - b.index);
+    const plainEligible = (lineSection === 'body' || lineRoleSection)
+      ? extractPlainEligibleSkillKeys(targetLine)
+      : null;
     for (const { entry, index } of foundOnLine) {
-      const stat = stats.get(entry.canonical) ?? { entry, required: 0, total: 0, first: lineIndex * 100000 + index };
+      const stat = stats.get(entry.canonical) ?? { entry, required: 0, total: 0, plain: 0, first: lineIndex * 100000 + index };
       if (lineSection === 'requirements') stat.required += 1;
+      if (plainEligible?.has(entry.canonical)) stat.plain += 1;
       stat.total += 1;
       stats.set(entry.canonical, stat);
-      recordTagEvidence(entry.canonical, lineSection, lineExcerpt);
+      recordTagEvidence(entry.canonical, lineRoleSection ? 'body' : lineSection, lineExcerpt);
     }
 
     if (lineSection === 'requirements' || lineSection === 'body') {
@@ -1682,6 +1734,22 @@ export function extractJobTags({ title = '', description = null } = {}) {
           addUnverified(rawLine);
         }
       }
+    } else if (lineRoleSection && !OPTIONAL_CUE_RE.test(foldedTarget) && !OPTIONAL_CUE_RE.test(foldedRaw)) {
+      const nonExampleTarget = stripExampleClauses(targetLine);
+      for (const altEntries of extractAlternativeGroupsFromLine(targetLine)) {
+        addCandidateAltGroup(altEntries, 'body', lineExcerpt);
+      }
+      const nonExampleGroupSpans = extractGroupMatchesFromLine(nonExampleTarget).filter((g) => !g.isExample);
+      const seenLineStandalone = new Set();
+      for (const sp of findSkillSpans(nonExampleTarget)) {
+        const inGroup = nonExampleGroupSpans.some((g) => sp.start >= g.start && sp.end <= g.end);
+        if (inGroup) continue;
+        const key = sp.entry.canonical;
+        if (!seenLineStandalone.has(key)) {
+          seenLineStandalone.add(key);
+          standaloneBodyCounts.set(key, (standaloneBodyCounts.get(key) ?? 0) + 1);
+        }
+      }
     }
   });
   const all = [...stats.values()];
@@ -1695,6 +1763,13 @@ export function extractJobTags({ title = '', description = null } = {}) {
     if (picked.length >= MAX_BODY_FILL) break;
     if (add(stat.entry)) fromDescription.push(stat.entry.tag);
   }
+  const usedPlainFallback = fromRequirements.length === 0;
+  if (usedPlainFallback && picked.length < MAX_BODY_FILL) {
+    for (const stat of all.filter((item) => item.plain > 0).sort((a, b) => b.plain - a.plain || b.total - a.total || a.first - b.first)) {
+      if (picked.length >= MAX_BODY_FILL) break;
+      if (add(stat.entry)) fromDescription.push(stat.entry.tag);
+    }
+  }
   const mustHaveTags = [];
   const seenMustHave = new Set();
   for (const group of mustHaveGroups) {
@@ -1707,8 +1782,9 @@ export function extractJobTags({ title = '', description = null } = {}) {
   }
 
   const standaloneSkillKeys = new Set(standaloneReqKeys);
+  const standaloneBodyThreshold = usedPlainFallback ? 1 : MIN_BODY_COUNT;
   for (const [key, count] of standaloneBodyCounts) {
-    if (count >= MIN_BODY_COUNT) standaloneSkillKeys.add(key);
+    if (count >= standaloneBodyThreshold) standaloneSkillKeys.add(key);
   }
   for (const group of mustHaveGroups) {
     if (group.length === 1) standaloneSkillKeys.add(canonicalTagKey(group[0]));

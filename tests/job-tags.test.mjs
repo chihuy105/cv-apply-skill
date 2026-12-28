@@ -1190,3 +1190,98 @@ test('clause-scoped years attribution, comma-less modifiers, skill-proficiency, 
   });
   assert.equal(altChoiceProfExcluded.requirements.some((r) => r.kind === 'skill-proficiency'), false);
 });
+
+test('plain-text and role-headed job descriptions extract skills while keeping non-technical prose at zero tags', () => {
+  const dreamshiftPlain = extractJobTags({
+    title: 'Software Engineer',
+    description: [
+      'Dreamshift builds developer tooling.',
+      '',
+      'The role',
+      '3+ years building production software with strong TypeScript and Node.js.',
+      'You will ship TypeScript services, stay comfortable on Linux servers, and build with Claude Code; React and Electron apps.',
+    ].join('\n'),
+  });
+  assert.deepEqual(dreamshiftPlain.tags, ['typescript', 'node.js', 'linux', 'react']);
+  assert.equal(dreamshiftPlain.fromTitle.length, 0);
+  assert.equal(dreamshiftPlain.fromRequirements.length, 0);
+  assert.deepEqual(dreamshiftPlain.fromDescription, ['typescript', 'node.js', 'linux', 'react']);
+  assert.equal(dreamshiftPlain.mustHaveGroups.length, 0);
+  assert.equal(dreamshiftPlain.unverifiedRequirements.length, 0);
+
+  const structuredComparison = extractJobTags({
+    title: 'Software Engineer',
+    description: [
+      'Requirements',
+      '- 3+ years building production software',
+      '- Strong TypeScript and Node.js',
+      '- Comfortable on Linux servers',
+      '- Experience with React and Electron apps',
+    ].join('\n'),
+  });
+  assert.deepEqual(structuredComparison.fromRequirements, ['typescript', 'node.js', 'linux', 'react']);
+  assert.deepEqual(structuredComparison.tags, ['typescript', 'node.js', 'linux', 'react']);
+
+  const aktorPlain = extractJobTags({
+    title: '(Senior) AI Solutions Engineer',
+    description: [
+      'About the role',
+      'Design and ship production LLM agents with RAG pipelines, evaluation datasets, and prompt engineering.',
+    ].join('\n'),
+  });
+  assert.deepEqual(aktorPlain.tags, ['llm', 'rag']);
+  assert.deepEqual(aktorPlain.fromDescription, ['llm', 'rag']);
+
+  const nonTechProse = extractJobTags({
+    title: 'Customer Operations Coordinator',
+    description: [
+      'The role',
+      'Go through customer requests every morning and coordinate onboarding schedules.',
+      'React quickly to incidents, document follow-up notes, and support billing inquiries.',
+    ].join('\n'),
+  });
+  assert.deepEqual(nonTechProse.tags, []);
+
+  const nonTechAtTechCompany = extractJobTags({
+    title: 'Office Manager',
+    description: [
+      'About us',
+      'Our platform runs on AWS to serve logistics teams worldwide.',
+      '',
+      'The role',
+      'Manage office supplies, coordinate vendor contracts, and welcome visitors.',
+      '',
+      'Benefits',
+      'Budget for workshops covering Kubernetes and cloud operations.',
+      '',
+      'Nice to have',
+      'Curiosity about Rust or developer tools.',
+    ].join('\n'),
+  });
+  assert.deepEqual(nonTechAtTechCompany.tags, []);
+});
+
+test('plain-text optional-clause hygiene and role-section alternative groups', () => {
+  const plainOptional = extractJobTags({
+    title: 'Software Engineer',
+    description: [
+      'The role: Build backend APIs with TypeScript and Node.js. Kubernetes is a plus. Strong TypeScript and Node.js; Rust is optional. Nice to have experience with Docker, Terraform.',
+    ].join('\n'),
+  });
+  assert.deepEqual(plainOptional.tags, ['typescript', 'node.js']);
+  assert.equal(plainOptional.tags.includes('kubernetes'), false);
+  assert.equal(plainOptional.tags.includes('rust'), false);
+  assert.equal(plainOptional.tags.includes('docker'), false);
+  assert.equal(plainOptional.tags.includes('terraform'), false);
+
+  const roleAlts = extractJobTags({
+    title: 'Platform Engineer',
+    description: [
+      'What you will do',
+      'Build services in Go or Rust and deploy to PostgreSQL.',
+    ].join('\n'),
+  });
+  assert.deepEqual(roleAlts.tags, ['go', 'rust', 'postgresql']);
+  assert.deepEqual(roleAlts.alternativeGroups, [['go', 'rust']]);
+  assert.equal(roleAlts.requirements.some((r) => r.kind === 'skill-group' && r.tags.join(',') === 'go,rust'), true);
+});
