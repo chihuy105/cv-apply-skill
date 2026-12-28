@@ -2705,7 +2705,7 @@ test('either/or skill groups score as one requirement unit across matchCvTags, d
 });
 
 test('may also have headings, optional lines, scope reset, and stale v5->v6 upgrade preserve manual requirements', (t) => {
-  assert.equal(CV_MATCH_RULES_VERSION, 11);
+  assert.equal(CV_MATCH_RULES_VERSION, 12);
 
   const headingVariants = [
     'Strong candidates may also have:',
@@ -3887,4 +3887,127 @@ test('v11 clause-scoped years, non-holding skill-proficiency review notes, still
   assert.equal(accCleared.recomputed, true);
   assert.equal(accCleared.decision.action, 'use');
   assert.equal(accCleared.decision.needsReview, false);
+});
+
+test('end-to-end job add and cv decide handles plain-text Dreamshift, AKTOR, non-tech hold, and v11->v12 recompute', (t) => {
+  const home = makeHome(t);
+  updateDocument(home, 'profiles', (doc) => {
+    upsertProfile(doc, {
+      id: 'fullstack',
+      name: 'Full-Stack',
+      description: 'TypeScript, Node.js, and React engineer',
+      cvId: 'cv-fullstack',
+      cvTitle: 'Full-Stack Engineer CV',
+      tags: ['TypeScript', 'Node.js', 'React'],
+      yearsOfExperience: 5,
+      search: { keywords: ['TypeScript', 'Node.js'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+    useAutoPdf(doc, 'fullstack');
+    upsertProfile(doc, {
+      id: 'ai',
+      name: 'AI Engineer',
+      description: 'LLM and RAG systems engineer',
+      cvId: 'cv-ai',
+      cvTitle: 'AI Engineer CV',
+      tags: ['LLM', 'RAG', 'Python'],
+      yearsOfExperience: 5,
+      search: { keywords: ['LLM', 'RAG'], locations: ['Remote'], workTypes: ['remote'] },
+    }, NOW);
+    useAutoPdf(doc, 'ai');
+  });
+  writeGeneratedPdfFixture(home, 'cv-fullstack', { cvUpdatedAt: '2026-12-08T09:00:00.000Z', marker: 'FullStack' });
+  writeGeneratedPdfFixture(home, 'cv-ai', { cvUpdatedAt: '2026-12-08T09:00:00.000Z', marker: 'AI' });
+
+  const dreamshiftAdd = runCli(home, ['job', 'add'], JSON.stringify({
+    title: 'Software Engineer',
+    company: 'Dreamshift',
+    location: 'Remote',
+    workType: 'remote',
+    description: [
+      'The role',
+      '3+ years building production software with strong TypeScript and Node.js.',
+      'You will ship TypeScript services, stay comfortable on Linux servers, and build with Claude Code; React and Electron apps.',
+    ].join('\n'),
+  }));
+  assert.equal(dreamshiftAdd.status, 0, dreamshiftAdd.stderr);
+  const dreamshiftId = JSON.parse(dreamshiftAdd.stdout).id;
+
+  const dreamshiftDecide = runCli(home, ['cv', 'decide', dreamshiftId], '');
+  assert.equal(dreamshiftDecide.status, 0, dreamshiftDecide.stderr);
+  const dreamshift = JSON.parse(dreamshiftDecide.stdout);
+  assert.equal(dreamshift.action, 'use');
+  assert.notEqual(dreamshift.holdKind, 'no-job-tags');
+  assert.equal(dreamshift.cvId, 'cv-fullstack');
+  assert.deepEqual(dreamshift.jobTags, ['typescript', 'node.js', 'linux', 'react']);
+  assert.equal(dreamshift.overlapPercent, 75);
+  assert.deepEqual(dreamshift.missingSkills, ['linux']);
+  assert.deepEqual(dreamshift.fitSummary.missing, ['linux']);
+  assert.deepEqual(readDocument(home, 'profiles').profiles.find((p) => p.id === 'fullstack').tags, ['TypeScript', 'Node.js', 'React']);
+
+  const aktorAdd = runCli(home, ['job', 'add'], JSON.stringify({
+    title: '(Senior) AI Solutions Engineer',
+    company: 'AKTOR',
+    location: 'Remote',
+    workType: 'remote',
+    description: [
+      'About the role',
+      'Build production LLM agents with RAG pipelines, evaluation datasets, and prompt engineering.',
+    ].join('\n'),
+  }));
+  assert.equal(aktorAdd.status, 0, aktorAdd.stderr);
+  const aktorId = JSON.parse(aktorAdd.stdout).id;
+
+  const aktorDecide = runCli(home, ['cv', 'decide', aktorId], '');
+  assert.equal(aktorDecide.status, 0, aktorDecide.stderr);
+  const aktor = JSON.parse(aktorDecide.stdout);
+  assert.equal(aktor.action, 'use');
+  assert.notEqual(aktor.holdKind, 'no-job-tags');
+  assert.equal(aktor.cvId, 'cv-ai');
+  assert.deepEqual(aktor.jobTags, ['llm', 'rag']);
+  assert.equal(aktor.overlapPercent, 100);
+
+  const nonTechAdd = runCli(home, ['job', 'add'], JSON.stringify({
+    title: 'Office Operations Coordinator',
+    company: 'Northwind Operations',
+    location: 'Remote',
+    workType: 'remote',
+    description: [
+      'The role',
+      'Go through customer requests every day, react quickly to incidents, and coordinate office logistics.',
+    ].join('\n'),
+  }));
+  assert.equal(nonTechAdd.status, 0, nonTechAdd.stderr);
+  const nonTechId = JSON.parse(nonTechAdd.stdout).id;
+
+  const nonTechDecide = runCli(home, ['cv', 'decide', nonTechId], '');
+  assert.equal(nonTechDecide.status, 0, nonTechDecide.stderr);
+  const nonTech = JSON.parse(nonTechDecide.stdout);
+  assert.equal(nonTech.action, 'hold');
+  assert.equal(nonTech.holdKind, 'no-job-tags');
+  assert.deepEqual(nonTech.jobTags, []);
+
+  // Saved v11 hold: no-job-tags on plain-text job automatically recomputes to v12
+  updateDocument(home, 'jobs', (doc) => {
+    doc.jobs[dreamshiftId].cvDecision = {
+      ...buildCvDecisionRecord(home, readDocument(home, 'profiles'), doc.jobs[dreamshiftId], {
+        action: 'hold',
+        holdKind: 'no-job-tags',
+        holdReason: 'No recognizable skills were found in the job description.',
+        jobTags: [],
+      }, NOW),
+      rulesVersion: 11,
+    };
+  });
+  const upgraded = resolveCvDecision(
+    home,
+    readDocument(home, 'profiles'),
+    readDocument(home, 'jobs').jobs[dreamshiftId],
+    { now: NOW },
+  );
+  assert.equal(upgraded.recomputed, true);
+  assert.equal(upgraded.decision.rulesVersion, 12);
+  assert.equal(upgraded.decision.rulesVersion, CV_MATCH_RULES_VERSION);
+  assert.equal(upgraded.decision.action, 'use');
+  assert.deepEqual(upgraded.decision.jobTags, ['typescript', 'node.js', 'linux', 'react']);
+  assert.deepEqual(upgraded.decision.missingSkills, ['linux']);
 });
