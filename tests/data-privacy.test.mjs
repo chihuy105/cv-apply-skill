@@ -251,6 +251,7 @@ test('Pillar 1: outbound disclosures cover answer categories, single-job answers
   const skillMd = readFileSync(new URL('../SKILL.md', import.meta.url), 'utf8');
   assert.ok(skillMd.includes(INBOX_UPLOAD_NOTICE));
   assert.ok(skillMd.includes(INBOX_REMOTE_SEND_NOTICE));
+  assert.equal(/topdev/i.test(INBOX_REMOTE_SEND_NOTICE), false);
 });
 
 test('Pillar 2: sanitizeOutboundUrl and scrubSecretsFromText strip secrets while preserving safe URLs and prose', (t) => {

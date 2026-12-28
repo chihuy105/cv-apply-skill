@@ -2115,6 +2115,14 @@ test('inbox notices avoid technical jargon and match SKILL.md word for word', ()
   const skillMd = readFileSync(new URL('../SKILL.md', import.meta.url), 'utf8');
   assert.ok(skillMd.includes(INBOX_UPLOAD_NOTICE));
   assert.ok(skillMd.includes(INBOX_REMOTE_SEND_NOTICE));
+  assert.equal(/topdev/i.test(INBOX_REMOTE_SEND_NOTICE), false);
+
+  const preExistingConfig = { inbox: { remoteSend: { enabledAt: NOW, riskAcceptedAt: NOW } } };
+  assert.deepEqual(inboxSettings(preExistingConfig).remoteSend, { enabledAt: NOW, riskAcceptedAt: NOW });
+
+  const legacyTopdev = classifyInboxRoute({ id: 'topdev:12345', source: 'topdev', sourceId: '12345', url: 'https://topdev.vn/detail-jobs/be-12345' });
+  assert.equal(legacyTopdev.kind, 'handoff');
+  assert.equal(legacyTopdev.canRemoteSend, false);
 });
 
 test('SEND_FAILURE_REASONS sentences and sendFailureReason mapping obey format and fallback rules', () => {
