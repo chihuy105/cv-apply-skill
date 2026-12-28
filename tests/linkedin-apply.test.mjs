@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { FormStop, NUMBER_FILL_REFUSAL } from '../scripts/lib/form-page.mjs';
+import { FormStop, NUMBER_FILL_REFUSAL, fieldTextLength } from '../scripts/lib/form-page.mjs';
 import {
   CLEAR_TOGGLE_LABEL_SCRIPT,
   LINKEDIN_ONE_PAGE_RESUME_SHAPE,
@@ -3638,5 +3638,191 @@ test('parseEasyApplyDialog recognises date fields strictly from DOM signals, det
     assert.ok(linkedinGuardVerdict({ ...baseInfo, tag: 'button', type: 'button', inCalendarPopup: true, text: '15' }, 'calendar-toggle'));
     assert.ok(linkedinGuardVerdict({ ...baseInfo, tag: 'button', type: 'button', text: 'Submit application' }, 'calendar-toggle'));
     assert.ok(linkedinGuardVerdict({ ...baseInfo, tag: 'a', role: 'button', inLink: true, text: 'Calendar' }, 'calendar-toggle'));
+  }
+});
+
+test('parseEasyApplyDialog extracts maxlength attrs and field-owned counters, rejects neighbour/shared counters, infers counting modes, and keeps outline/notes clean', () => {
+  const buildQuestionsHtml = (bodyHtml) => `
+    <dialog open>
+      <div data-sdui-screen="easyapply-questions">
+        <header><h2>Apply to Example Labs</h2><button type="button" data-dialog-dismiss aria-label="Dismiss"></button></header>
+        <div data-testid="lazy-column">
+          <h3>Additional Questions</h3>
+          ${bodyHtml}
+        </div>
+        <footer><button type="button">Next</button></footer>
+      </div>
+    </dialog>
+  `;
+
+  // 1. Real states.questions fixture returns maxLength: 20 on React and Swift fields without polite counter leaking into notes
+  {
+    const { html, refs } = withRefs(states.questions);
+    const dialog = parseEasyApplyDialog(html, stateFor(refs));
+    const reactQ = dialog.questions.find((q) => q.label.includes('React.js'));
+    const swiftQ = dialog.questions.find((q) => q.label.includes('Swift'));
+    assert.equal(reactQ?.maxLength, 20);
+    assert.equal(swiftQ?.maxLength, 20);
+    assert.equal(reactQ?.notes.some((n) => /1\/20|20 characters/i.test(n)), false);
+  }
+
+  // 2. maxlength attr on input and textarea, counter only (0/20, 23/20, composite), both (min wins), and no limit
+  {
+    const raw = buildQuestionsHtml(`
+      <div componentkey="easyApplyFieldFocus_200001">
+        <p>Short input</p>
+        <input id="m1" type="text" aria-label="Short input" maxlength="30" value="hello">
+      </div>
+      <div componentkey="easyApplyFieldFocus_200002">
+        <p>Summary textarea</p>
+        <textarea id="m2" aria-label="Summary textarea" maxlength="120"></textarea>
+      </div>
+      <div componentkey="easyApplyFieldFocus_200003">
+        <p>Counter zero</p>
+        <input id="m3" type="text" aria-label="Counter zero" aria-describedby="m3-c">
+        <p id="m3-c" aria-live="polite">0/20</p>
+      </div>
+      <div componentkey="easyApplyFieldFocus_200004">
+        <p>Counter over</p>
+        <input id="m4" type="text" aria-label="Counter over" aria-describedby="m4-c" value="12345678901234567890123">
+        <div data-testid="text-input-helper-text" id="m4-c"><p aria-live="polite"><span aria-hidden="true">23/20</span><span>23 of 20 characters</span></p></div>
+      </div>
+      <div componentkey="easyApplyFieldFocus_200005">
+        <p>Attr and counter</p>
+        <input id="m5" type="text" aria-label="Attr and counter" maxlength="50" aria-describedby="m5-c">
+        <p id="m5-c" aria-live="polite">0/25</p>
+      </div>
+      <div componentkey="easyApplyFieldFocus_200006">
+        <p>Counter larger than attr</p>
+        <input id="m6" type="text" aria-label="Counter larger than attr" maxlength="15" aria-describedby="m6-c">
+        <p id="m6-c" aria-live="polite">0/40</p>
+      </div>
+      <div componentkey="easyApplyFieldFocus_200007">
+        <p>No limit</p>
+        <input id="m7" type="text" aria-label="No limit" value="free text">
+      </div>
+    `);
+    const { html, refs } = withRefs(raw);
+    const dialog = parseEasyApplyDialog(html, stateFor(refs));
+    const byLabel = new Map(dialog.questions.map((q) => [q.label, q]));
+    assert.equal(byLabel.get('Short input')?.maxLength, 30);
+    assert.equal(byLabel.get('Summary textarea')?.maxLength, 120);
+    assert.equal(byLabel.get('Counter zero')?.maxLength, 20);
+    assert.equal(byLabel.get('Counter over')?.maxLength, 20);
+    assert.equal(byLabel.get('Attr and counter')?.maxLength, 25);
+    assert.equal(byLabel.get('Counter larger than attr')?.maxLength, 15);
+    assert.equal('maxLength' in (byLabel.get('No limit') ?? {}), false);
+    assert.equal(byLabel.get('Counter over')?.notes.some((n) => /23\/20|20 characters/i.test(n)), false);
+    assert.equal(dialog.fieldErrors.some((fe) => /23\/20|20 characters/i.test(fe.text)), false);
+
+    // Outline preserves structural maxLength without typed values
+    const outlineJson = JSON.stringify(dialog.outline);
+    assert.equal(outlineJson.includes('"maxLength":30'), true);
+    assert.equal(outlineJson.includes('"maxLength":120'), true);
+    assert.equal(outlineJson.includes('"maxLength":25'), true);
+    assert.equal(outlineJson.includes('12345678901234567890123'), false);
+    assert.equal(outlineJson.includes('free text'), false);
+  }
+
+  // 3. Neighbouring, shared-parent, shared aria-describedby, and contradictory counters are ignored
+  {
+    const raw = buildQuestionsHtml(`
+      <div componentkey="easyApplyFieldFocus_200010">
+        <p>Neighbour with counter</p>
+        <input id="n1" type="text" aria-label="Neighbour with counter" aria-describedby="n1-c">
+        <p id="n1-c" aria-live="polite">0/20</p>
+      </div>
+      <div componentkey="easyApplyFieldFocus_200011">
+        <p>Adjacent without counter</p>
+        <input id="n2" type="text" aria-label="Adjacent without counter">
+      </div>
+      <div class="shared-row">
+        <input id="n3" type="text" aria-label="Shared parent A">
+        <input id="n4" type="text" aria-label="Shared parent B">
+        <p aria-live="polite">0/10</p>
+      </div>
+      <div componentkey="easyApplyFieldFocus_200012">
+        <p>Shared desc A</p>
+        <input id="n5" type="text" aria-label="Shared desc A" aria-describedby="shared-c">
+        <p id="shared-c" aria-live="polite">0/12</p>
+      </div>
+      <div componentkey="easyApplyFieldFocus_200013">
+        <p>Shared desc B</p>
+        <input id="n6" type="text" aria-label="Shared desc B" aria-describedby="shared-c">
+      </div>
+      <div componentkey="easyApplyFieldFocus_200014">
+        <p>Contradictory counters</p>
+        <input id="n7" type="text" aria-label="Contradictory counters">
+        <p aria-live="polite">0/15</p>
+        <p aria-live="polite">0/25</p>
+      </div>
+    `);
+    const { html, refs } = withRefs(raw);
+    const dialog = parseEasyApplyDialog(html, stateFor(refs));
+    const byLabel = new Map(dialog.questions.map((q) => [q.label, q]));
+    assert.equal(byLabel.get('Neighbour with counter')?.maxLength, 20);
+    assert.equal(byLabel.get('Adjacent without counter')?.maxLength, undefined);
+    assert.equal(byLabel.get('Shared parent A')?.maxLength, undefined);
+    assert.equal(byLabel.get('Shared parent B')?.maxLength, undefined);
+    assert.equal(byLabel.get('Shared desc A')?.maxLength, undefined);
+    assert.equal(byLabel.get('Shared desc B')?.maxLength, undefined);
+    assert.equal(byLabel.get('Contradictory counters')?.maxLength, undefined);
+  }
+
+  // 4. Counting mode inference & conservative default
+  {
+    const emoji19Plus = `${'a'.repeat(19)}😀`;
+    const raw = buildQuestionsHtml(`
+      <div componentkey="easyApplyFieldFocus_200020">
+        <p>Code points counter</p>
+        <input id="c1" type="text" aria-label="Code points counter" aria-describedby="c1-c">
+        <p id="c1-c" aria-live="polite">1/20</p>
+      </div>
+      <div componentkey="easyApplyFieldFocus_200021">
+        <p>UTF-16 counter</p>
+        <input id="c2" type="text" aria-label="UTF-16 counter" aria-describedby="c2-c">
+        <p id="c2-c" aria-live="polite">2/20</p>
+      </div>
+      <div componentkey="easyApplyFieldFocus_200022">
+        <p>Empty counter</p>
+        <input id="c3" type="text" aria-label="Empty counter" aria-describedby="c3-c">
+        <p id="c3-c" aria-live="polite">0/20</p>
+      </div>
+      <div componentkey="easyApplyFieldFocus_200023">
+        <p>Native attr plus counter</p>
+        <input id="c4" type="text" aria-label="Native attr plus counter" maxlength="20" aria-describedby="c4-c">
+        <p id="c4-c" aria-live="polite">1/20</p>
+      </div>
+    `);
+    const { html, refs } = withRefs(raw);
+    const state = stateFor(refs, {
+      c1: { value: '😀' },
+      c2: { value: '😀' },
+      c3: { value: '' },
+      c4: { value: '😀' },
+    });
+    const dialog = parseEasyApplyDialog(html, state);
+    const byLabel = new Map(dialog.questions.map((q) => [q.label, q]));
+
+    const cpQ = byLabel.get('Code points counter');
+    assert.equal(cpQ.maxLength, 20);
+    assert.equal(cpQ.maxLengthMode, 'code-points');
+    assert.equal(fieldTextLength(emoji19Plus, cpQ.maxLengthMode), 20);
+
+    const u16Q = byLabel.get('UTF-16 counter');
+    assert.equal(u16Q.maxLength, 20);
+    assert.equal(u16Q.maxLengthMode, 'utf16');
+    assert.equal(fieldTextLength(emoji19Plus, u16Q.maxLengthMode), 21);
+
+    const emptyQ = byLabel.get('Empty counter');
+    assert.equal(emptyQ.maxLength, 20);
+    assert.equal(emptyQ.maxLengthMode, undefined);
+    assert.equal(fieldTextLength(emoji19Plus, emptyQ.maxLengthMode), 21);
+    assert.equal(fieldTextLength('a\nb', emptyQ.maxLengthMode), 4);
+
+    const nativeQ = byLabel.get('Native attr plus counter');
+    assert.equal(nativeQ.maxLength, 20);
+    assert.equal(nativeQ.maxLengthMode, undefined);
+    assert.equal(fieldTextLength(emoji19Plus, nativeQ.maxLengthMode), 21);
   }
 });

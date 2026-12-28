@@ -28,7 +28,7 @@ import { readDescriptionText } from './descriptions.mjs';
 import { evaluateFirmLimits, evaluateWorkTypeLimit, normalizeFirmLimits, workTypeConflictMessage, workTypeOverrideWarning } from './firm-limits.mjs';
 import { validateGapApproval } from './gap-approval.mjs';
 import { isGenericOnlyReview, validateUserPick } from './user-pick.mjs';
-import { parseItviecCanonicalJobUrl, validateItviecSameJobUrl } from './form-page.mjs';
+import { FIELD_MAXLENGTH_CHECK, fieldTextLength, formatFieldMaxLengthMessage, parseItviecCanonicalJobUrl, validateItviecSameJobUrl } from './form-page.mjs';
 import { formTarget, LEGACY_EU_GREENHOUSE } from './forms.mjs';
 import {
   LINKEDIN_CONTACT_LABELS,
@@ -513,6 +513,22 @@ function fillStandardField(entry, { applicant, pdf, missing, source = null }) {
     missing.push({ fieldKey: entry.fieldKey, questionId: null, label: entry.label, required: true, reason: 'The confirmed applicant details have no value for this field.' });
   }
 
+  if (typeof value === 'string' && Number.isInteger(entry.maxLength) && entry.maxLength > 0) {
+    const length = fieldTextLength(value, entry.maxLengthMode);
+    if (length > entry.maxLength) {
+      missing.push({
+        fieldKey: entry.fieldKey,
+        questionId: null,
+        label: entry.label,
+        required,
+        code: FIELD_MAXLENGTH_CHECK,
+        maxLength: entry.maxLength,
+        length,
+        reason: formatFieldMaxLengthMessage(entry.label, length, entry.maxLength),
+      });
+    }
+  }
+
   return {
     section: 'standard',
     fieldKey: entry.fieldKey,
@@ -523,15 +539,33 @@ function fillStandardField(entry, { applicant, pdf, missing, source = null }) {
     origin,
     ...(Array.isArray(entry.options) && entry.options.length > 0 ? { options: entry.options } : {}),
     ...(Number.isInteger(entry.maxLength) && entry.maxLength > 0 ? { maxLength: entry.maxLength } : {}),
+    ...(Number.isInteger(entry.maxLength) && entry.maxLength > 0 && typeof entry.maxLengthMode === 'string' && entry.maxLengthMode ? { maxLengthMode: entry.maxLengthMode } : {}),
   };
 }
 
 function questionFields(resolved, applicant, { allowAiDraft = true, allowDecline = true } = {}) {
   const fields = [];
   const missing = [];
+  const pushOverMaxIfNeeded = (question, value) => {
+    if (typeof value !== 'string' || !Number.isInteger(question.maxLength) || question.maxLength <= 0) return;
+    const length = fieldTextLength(value, question.maxLengthMode);
+    if (length > question.maxLength) {
+      missing.push({
+        fieldKey: question.fieldKey,
+        questionId: question.questionId,
+        label: question.label,
+        required: question.required === true,
+        code: FIELD_MAXLENGTH_CHECK,
+        maxLength: question.maxLength,
+        length,
+        reason: formatFieldMaxLengthMessage(question.label, length, question.maxLength),
+      });
+    }
+  };
   for (const question of resolved.questions) {
     const constraintMeta = {
       ...(Number.isInteger(question.maxLength) && question.maxLength > 0 ? { maxLength: question.maxLength } : {}),
+      ...(Number.isInteger(question.maxLength) && question.maxLength > 0 && typeof question.maxLengthMode === 'string' && question.maxLengthMode ? { maxLengthMode: question.maxLengthMode } : {}),
       ...(Number.isInteger(question.maxItems) && question.maxItems > 0 ? { maxItems: question.maxItems } : {}),
       ...(typeof question.placeholder === 'string' && question.placeholder ? { placeholder: question.placeholder } : {}),
       ...(typeof question.dateHint === 'string' && question.dateHint ? { dateHint: question.dateHint } : {}),
@@ -588,6 +622,7 @@ function questionFields(resolved, applicant, { allowAiDraft = true, allowDecline
           reason: 'The form accepts this box only ticked, and the saved answer is no; cv-apply can apply only after the user answers yes.',
         });
       }
+      pushOverMaxIfNeeded(question, question.answer.value);
       continue;
     }
     if (question.recheck === true && question.required === true) {
@@ -607,6 +642,7 @@ function questionFields(resolved, applicant, { allowAiDraft = true, allowDecline
           origin: 'applicant',
           ...constraintMeta,
         });
+        pushOverMaxIfNeeded(question, linkUrl);
         continue;
       }
     }
@@ -623,6 +659,7 @@ function questionFields(resolved, applicant, { allowAiDraft = true, allowDecline
         origin: 'eeo-decline',
         ...constraintMeta,
       });
+      pushOverMaxIfNeeded(question, decline);
       continue;
     }
     fields.push({
@@ -1597,6 +1634,21 @@ function evaluateSourceReason({ config, route, mode, itviecContext = null }) {
   return null;
 }
 
+function questionsGateReason(missing) {
+  const items = Array.isArray(missing) ? missing : [];
+  const overMax = items.filter((item) => item.code === FIELD_MAXLENGTH_CHECK);
+  const otherRequiredMissing = items.filter((item) => item.required && item.code !== FIELD_MAXLENGTH_CHECK);
+  if (overMax.length === 0 && otherRequiredMissing.length === 0) return null;
+  const parts = [];
+  if (overMax.length > 0) {
+    parts.push(overMax.map((item) => item.reason).join(' '));
+  }
+  if (otherRequiredMissing.length > 0) {
+    parts.push(`${otherRequiredMissing.length} required ${otherRequiredMissing.length === 1 ? 'field or question needs' : 'fields or questions need'} an answer or cannot be filled automatically.`);
+  }
+  return parts.join(' ');
+}
+
 export function evaluateUnattendedGates({
   home,
   config,
@@ -1767,12 +1819,7 @@ export function evaluateUnattendedGates({
   const sourceReason = isItviecUnattended && itviecContext === null
     ? null
     : evaluateSourceReason({ config, route, mode: 'auto', itviecContext });
-  const requiredMissing = formBundle ? formBundle.missing.filter((item) => item.required) : [];
-  const questionsReason = formBundle
-    ? (requiredMissing.length === 0
-      ? null
-      : `${requiredMissing.length} required ${requiredMissing.length === 1 ? 'field or question needs' : 'fields or questions need'} an answer or cannot be filled automatically.`)
-    : null;
+  const questionsReason = formBundle ? questionsGateReason(formBundle.missing) : null;
 
   const gates = [
     resolvedShared.jobGate,
@@ -1874,10 +1921,7 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
   const sourceReason = evaluateSourceReason({ config, route: activeRoute, mode, itviecContext });
 
   const formBundle = buildFields({ home, job, route: activeRoute, applicant, pdf, itviecContext, allowLinkedinOwnEmail: Boolean(apply.linkedinOwnEmail), now, timeZone });
-  const requiredMissing = formBundle.missing.filter((item) => item.required);
-  const questionsReason = requiredMissing.length === 0
-    ? null
-    : `${requiredMissing.length} required ${requiredMissing.length === 1 ? 'field or question needs' : 'fields or questions need'} an answer or cannot be filled automatically.`;
+  const questionsReason = questionsGateReason(formBundle.missing);
 
   let inboxReason = null;
   if (inboxApproval) {
