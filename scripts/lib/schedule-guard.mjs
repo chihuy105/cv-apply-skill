@@ -37,6 +37,7 @@ export const CLI_OPTIONS = {
   'allow-gap-approval': { type: 'boolean' },
   'accept-skill': { type: 'string', multiple: true },
   'accept-rule': { type: 'string', multiple: true },
+  'confirm-holds': { type: 'string' },
   'confirm-local-on': { type: 'boolean' },
   'follow-site': { type: 'boolean' },
   'in-place': { type: 'boolean' },

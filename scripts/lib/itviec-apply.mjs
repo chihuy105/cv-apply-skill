@@ -76,6 +76,7 @@ const ITVIEC_HARD_BLOCK_RULES = Object.freeze([
   },
 ]);
 import { loadContext, readReviewContent, reviewWithToken, screenShaOf } from './apply-run.mjs';
+import { formatUserPickForReview } from './user-pick.mjs';
 import { assertNoOpenBrowserApply, parseLiveAccount, readAppsSync } from './browser-apply.mjs';
 import { readDescriptionText } from './descriptions.mjs';
 import { checkedPdfBytes } from './form-browser.mjs';
@@ -4252,6 +4253,7 @@ export function buildItviecUnattendedReview({ review, plan, policy }) {
       })),
     },
     applicant: plan?.applicant ?? null,
+    ...(plan?.userPick ? { userPick: formatUserPickForReview(plan.userPick) } : {}),
     fields,
     leftEmpty: review?.leftEmpty ?? [],
     policyNotices: review?.policyNotices ?? [],

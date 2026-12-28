@@ -1191,6 +1191,7 @@ export function evaluateFirmLimits({
   timeZone = 'UTC',
   allowUnknownWorkType = false,
   allowFirmLimits = false,
+  site = null,
 }) {
   const limits = normalizeFirmLimits(profile);
   const exchangeRates = Array.isArray(priorities?.exchangeRates) ? priorities.exchangeRates : [];
@@ -1237,7 +1238,7 @@ export function evaluateFirmLimits({
   const levelCheck = evaluateExcludedLevels({ job, profile, description });
   const workRightsCheck = evaluateWorkRightLimit({ job, profile, description });
   const presenceCheck = evaluatePresenceLimit({ job, profile, description, applicantLocation, workRightsCheck });
-  const jobRulesCheck = evaluatePayAndContractRules({ job, description, priorities, parseSalary: parseSalaryText });
+  const jobRulesCheck = evaluatePayAndContractRules({ job, description, priorities, parseSalary: parseSalaryText, site });
 
   const checks = {
     salary: salaryCheck,
@@ -1354,7 +1355,7 @@ export function hasSearchRules(profile) {
   return hasWorkTypeCountries || hasWorkTypeCities || hasExcludedLevels || hasWorkRightCountries;
 }
 
-export function searchRuleIssue(job, profile, { description = null, priorities = null } = {}) {
+export function searchRuleIssue(job, profile, { description = null, priorities = null, site = null } = {}) {
   const profileRulesActive = hasSearchRules(profile);
   const priorityRulesActive = hasPriorityRules(priorities);
   if (!profileRulesActive && !priorityRulesActive) return null;
@@ -1369,38 +1370,38 @@ export function searchRuleIssue(job, profile, { description = null, priorities =
     }
   }
   if (priorityRulesActive) {
-    const jobRulesCheck = evaluatePayAndContractRules({ job: cleanJob, description, priorities, parseSalary: parseSalaryText });
+    const jobRulesCheck = evaluatePayAndContractRules({ job: cleanJob, description, priorities, parseSalary: parseSalaryText, site });
     if (jobRulesCheck.status === 'fail' && jobRulesCheck.reason) reasons.push(jobRulesCheck.reason);
   }
   return reasons.length > 0 ? reasons.join(' ') : null;
 }
 
-export function jobRuleIssue(job, profiles, { description = null, priorities = null } = {}) {
+export function jobRuleIssue(job, profiles, { description = null, priorities = null, site = null } = {}) {
   const list = Array.isArray(profiles) ? profiles : [];
   if (job?.selectedProfileId) {
     const selected = list.find((item) => item && item.id === job.selectedProfileId);
-    if (selected) return searchRuleIssue(job, selected, { description, priorities });
+    if (selected) return searchRuleIssue(job, selected, { description, priorities, site });
   }
   const ids = Array.isArray(job?.profileIds) ? job.profileIds : [];
   const matched = ids.map((id) => list.find((item) => item && item.id === id)).filter(Boolean);
   if (matched.length === 0) {
     if (!hasPriorityRules(priorities)) return null;
     const cleanJob = job?.workTypeConflict ? { ...job, workTypeConflict: false } : job;
-    const jobRulesCheck = evaluatePayAndContractRules({ job: cleanJob, description, priorities, parseSalary: parseSalaryText });
+    const jobRulesCheck = evaluatePayAndContractRules({ job: cleanJob, description, priorities, parseSalary: parseSalaryText, site });
     return jobRulesCheck.status === 'fail' && jobRulesCheck.reason ? jobRulesCheck.reason : null;
   }
-  const issues = matched.map((profile) => searchRuleIssue(job, profile, { description, priorities }));
+  const issues = matched.map((profile) => searchRuleIssue(job, profile, { description, priorities, site }));
   return issues.every((issue) => issue !== null) ? issues[0] : null;
 }
 
-export function decidedRuleIssue(job, decision, profiles, { description = null, priorities = null } = {}) {
+export function decidedRuleIssue(job, decision, profiles, { description = null, priorities = null, site = null } = {}) {
   const list = Array.isArray(profiles) ? profiles : [];
   const profile = decision?.profileId
     ? list.find((item) => item && item.id === decision.profileId)
     : decision?.cvId
       ? list.find((item) => item && item.cvId === decision.cvId)
       : null;
-  return profile ? searchRuleIssue(job, profile, { description, priorities }) : jobRuleIssue(job, list, { description, priorities });
+  return profile ? searchRuleIssue(job, profile, { description, priorities, site }) : jobRuleIssue(job, list, { description, priorities, site });
 }
 
 export function cardEligibleForFallback(card, profile, { blocklist = [], now = new Date().toISOString(), timeZone = 'UTC' } = {}) {

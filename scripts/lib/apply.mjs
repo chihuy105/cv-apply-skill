@@ -21,12 +21,13 @@ import {
   utcDateOf,
 } from './apply-limits.mjs';
 export { ITVIEC_ATTENDED_DAILY_CEILING, assertItviecAttendedContext, createItviecAttendedContext, isItviecAttendedContext, isItviecUnattendedContext };
-import { UNATTENDED_MATCH_PERCENT, cvDecisionGate, resolveCvDecision, unattendedMatchIssue } from './cv-match.mjs';
+import { CV_MATCH_THRESHOLD_PERCENT, UNATTENDED_MATCH_PERCENT, cvDecisionGate, resolveCvDecision, unattendedMatchIssue } from './cv-match.mjs';
 export { UNATTENDED_MATCH_PERCENT, unattendedMatchIssue };
 import { createDuplicateIndex, normalizeText } from './dedupe.mjs';
 import { readDescriptionText } from './descriptions.mjs';
 import { evaluateFirmLimits, evaluateWorkTypeLimit, normalizeFirmLimits, workTypeConflictMessage, workTypeOverrideWarning } from './firm-limits.mjs';
 import { validateGapApproval } from './gap-approval.mjs';
+import { isGenericOnlyReview, validateUserPick } from './user-pick.mjs';
 import { parseItviecCanonicalJobUrl, validateItviecSameJobUrl } from './form-page.mjs';
 import { formTarget, LEGACY_EU_GREENHOUSE } from './forms.mjs';
 import {
@@ -1171,6 +1172,8 @@ export function evaluateSharedGates({
   inboxApproval = null,
   needsJobCopy = true,
   priorities = undefined,
+  site = null,
+  allowUserPick = false,
 }) {
   const profiles = Array.isArray(profilesDoc?.profiles) ? profilesDoc.profiles : [];
   const profile = job.selectedProfileId ? profiles.find((item) => item && item.id === job.selectedProfileId) ?? null : null;
@@ -1195,6 +1198,7 @@ export function evaluateSharedGates({
     timeZone,
     allowUnknownWorkType,
     allowFirmLimits,
+    site,
   });
 
   const resolvedCv = resolveCvDecision(home, profilesDoc, job, { now });
@@ -1209,6 +1213,23 @@ export function evaluateSharedGates({
       })
     : null;
   const activeGapApproval = gapResult?.valid ? gapResult.approval : null;
+  const userPickResult = allowUserPick === true && job?.userPick
+    ? validateUserPick({
+        home,
+        config,
+        jobsDoc,
+        appsDoc,
+        pendingDoc,
+        job,
+        profile,
+        decision: resolvedCv.decision,
+        firmLimits,
+        description,
+        now,
+        timeZone,
+      })
+    : { active: false, valid: false, expired: false, reason: null, pick: null, coveredKeys: new Set() };
+  const activeUserPick = userPickResult.valid ? userPickResult.pick : null;
   const cv = cvDecisionGate(job, profile, {
     home,
     profilesDoc,
@@ -1221,7 +1242,8 @@ export function evaluateSharedGates({
     ? `${workType.reason}${handoffSuffix}`
     : workType.reason;
 
-  const acceptsSalaryUnknown = Boolean(activeGapApproval?.acceptedRules?.some((r) => r.key === 'salary'));
+  const acceptsSalaryUnknown = Boolean(activeGapApproval?.acceptedRules?.some((r) => r.key === 'salary'))
+    || Boolean(allowUserPick === true && activeUserPick && userPickResult.coveredKeys.has('job-rule:salary'));
   const effectiveNonWorkTypeBlocking = acceptsSalaryUnknown
     ? firmLimits.nonWorkTypeBlocking.filter((item) => !(item.dimension === 'salary' && item.status === 'unknown'))
     : firmLimits.nonWorkTypeBlocking;
@@ -1362,9 +1384,12 @@ export function evaluateSharedGates({
     pdf,
     pdfBytes,
     keys,
+    description,
     cvDecision: resolvedCv.decision,
     cvDecisionRecomputed: resolvedCv.recomputed,
     gapApproval: activeGapApproval,
+    userPick: activeUserPick,
+    userPickResult,
     jobCopyIssue: copy.issue,
     workTypeWarning: workType.warning,
     firmLimits,
@@ -1393,9 +1418,382 @@ function normalizeUrlForMatch(raw) {
   }
 }
 
+export function evaluateUnattendedCvAndRuleGates({
+  home,
+  config = null,
+  jobsDoc = null,
+  appsDoc = null,
+  pendingDoc = null,
+  job,
+  profile,
+  cvDecision,
+  firmLimits,
+  description = null,
+  now = new Date().toISOString(),
+  timeZone = systemTimeZone(),
+  isInboxRemote = false,
+} = {}) {
+  const userPickResult = !isInboxRemote && job?.userPick
+    ? validateUserPick({
+        home,
+        config,
+        jobsDoc,
+        appsDoc,
+        pendingDoc,
+        job,
+        profile,
+        decision: cvDecision,
+        firmLimits,
+        description,
+        now,
+        timeZone,
+      })
+    : { active: false, valid: false, expired: false, reason: null, pick: null, coveredKeys: new Set() };
+  const userPick = userPickResult.valid ? userPickResult.pick : null;
+
+  let cvAutoIssue = null;
+  if (!isInboxRemote) {
+    const overlap = cvDecision && typeof cvDecision.overlapPercent === 'number' ? cvDecision.overlapPercent : null;
+    const missingMustHaves = Array.isArray(cvDecision?.missingMustHaves) ? cvDecision.missingMustHaves : [];
+    const genericOnlyOk = isGenericOnlyReview(cvDecision);
+    const matchPercentCovered = Boolean(
+      userPick
+      && userPickResult.coveredKeys.has('cv:match-percent')
+      && cvDecision?.action === 'use'
+      && missingMustHaves.length === 0
+      && overlap !== null
+      && overlap >= CV_MATCH_THRESHOLD_PERCENT
+      && overlap < UNATTENDED_MATCH_PERCENT,
+    );
+    const genericCovered = Boolean(
+      userPick
+      && userPickResult.coveredKeys.has('cv:generic-only')
+      && genericOnlyOk,
+    );
+
+    if (cvDecision?.unverifiedExternalCandidate === true) {
+      cvAutoIssue = 'Unattended sending paused for review: The saved external candidate match could not be verified against the current local profile and CV revision; refresh with cv decide or apply to this job with the user.';
+    } else if (overlap === null || overlap < UNATTENDED_MATCH_PERCENT) {
+      if (!matchPercentCovered) {
+        cvAutoIssue = `Unattended sending needs a CV match of ${UNATTENDED_MATCH_PERCENT}% or more; the saved match is ${overlap ?? 0}%.`;
+      }
+    }
+    if (!cvAutoIssue && cvDecision?.needsReview === true && !genericCovered) {
+      const reasons = Array.isArray(cvDecision.reviewReasons) && cvDecision.reviewReasons.length > 0
+        ? cvDecision.reviewReasons.join(' ')
+        : 'The CV match needs human review.';
+      cvAutoIssue = `Unattended sending paused for review: ${reasons} Apply to this job with the user.`;
+    }
+    if (cvAutoIssue && userPickResult.active && !userPickResult.valid && userPickResult.reason) {
+      cvAutoIssue = `${cvAutoIssue} (User pick no longer counts: ${userPickResult.reason})`;
+    }
+  }
+
+  let unknownRulesIssue = null;
+  let unknownsCoveredByPick = false;
+  if (firmLimits?.hasUnknown) {
+    const uncoveredReasons = [];
+    for (const item of Array.isArray(firmLimits.unknowns) ? firmLimits.unknowns : []) {
+      if (!item || typeof item !== 'object') continue;
+      if (item.dimension === 'salary') {
+        if (!isInboxRemote && userPick && userPickResult.coveredKeys.has('job-rule:salary')) {
+          continue;
+        }
+        if (item.reason) uncoveredReasons.push(item.reason);
+        continue;
+      }
+      if (item.dimension === 'jobRules') {
+        const subUnknowns = Array.isArray(item.unknowns) ? item.unknowns : [];
+        if (subUnknowns.length === 0) {
+          if (item.reason) uncoveredReasons.push(item.reason);
+          continue;
+        }
+        for (const sub of subUnknowns) {
+          const ruleId = typeof sub?.ruleId === 'string' ? sub.ruleId : String(sub?.ruleId ?? '');
+          const key = `job-rule:${ruleId}:${sub?.dimension}`;
+          if (!isInboxRemote && userPick && userPickResult.coveredKeys.has(key)) {
+            continue;
+          }
+          if (sub?.reason) uncoveredReasons.push(sub.reason);
+        }
+        continue;
+      }
+      if (item.reason) uncoveredReasons.push(item.reason);
+    }
+    if (uncoveredReasons.length > 0) {
+      unknownRulesIssue = `Unattended sending paused for review: ${uncoveredReasons.join(' ')}`;
+      if (!isInboxRemote && userPickResult.active && !userPickResult.valid && userPickResult.reason) {
+        unknownRulesIssue = `${unknownRulesIssue} (User pick no longer counts: ${userPickResult.reason})`;
+      }
+    } else if (!isInboxRemote && userPick) {
+      unknownsCoveredByPick = true;
+    }
+  }
+
+  return {
+    userPickResult,
+    userPick,
+    cvAutoIssue,
+    unknownRulesIssue,
+    unknownsCoveredByPick,
+  };
+}
+
+function evaluateSourceReason({ config, route, mode, itviecContext = null }) {
+  const hasItviecContext = itviecContext !== null && itviecContext !== undefined;
+  const label = SOURCES[route.source]?.label ?? route.source;
+  const apply = applySettings(config);
+  const sourceSwitch = listApplySources(config).find((item) => item.source === route.source);
+  if (route.source === 'itviec' && hasItviecContext) {
+    const itviecEntry = config?.sources?.itviec;
+    const expectedMode = isItviecUnattendedContext(itviecContext) ? 'auto' : 'assisted';
+    if (!itviecEntry || typeof itviecEntry !== 'object' || typeof itviecEntry.enabledAt !== 'string' || Number.isNaN(Date.parse(itviecEntry.enabledAt))) {
+      return 'ITviec is turned off; turn it on with source on itviec before applying on ITviec.';
+    }
+    if (expectedMode === 'auto') {
+      if (
+        !apply.itviecUnattended
+        || typeof apply.itviecUnattended.enabledAt !== 'string'
+        || Number.isNaN(Date.parse(apply.itviecUnattended.enabledAt))
+        || typeof apply.itviecUnattended.riskAcceptedAt !== 'string'
+        || Number.isNaN(Date.parse(apply.itviecUnattended.riskAcceptedAt))
+      ) {
+        return 'Unattended ITviec applying is off; turn it on with apply itviec-unattended on --accept-risk.';
+      }
+      return null;
+    }
+    if (typeof itviecEntry.applyRiskAcceptedAt !== 'string' || Number.isNaN(Date.parse(itviecEntry.applyRiskAcceptedAt))) {
+      return 'Attended ITviec applying needs --accept-risk first.';
+    }
+    return null;
+  }
+  if (!APPLY_SOURCES.includes(route.source)) {
+    return `cv-apply cannot send applications for ${label} jobs.`;
+  }
+  if (!sourceSwitch || !sourceSwitch.on) {
+    return `Applying on ${label} is off; the user turns it on with apply on ${route.source}.`;
+  }
+  if (route.source === 'linkedin') {
+    if (apply.linkedinOff) {
+      return `LinkedIn applying was switched off after a ${apply.linkedinOff.reason} notice at ${apply.linkedinOff.at}; only the user can turn it on again with apply on linkedin --accept-risk.`;
+    }
+    if (!apply.linkedinApplyRiskAcceptedAt) {
+      return 'LinkedIn applying needs --accept-risk; turn it on with apply on linkedin --accept-risk.';
+    }
+    if (!config.browser || !config.browser.signedInAt) {
+      return "Sign in to LinkedIn in cv-apply's own browser first (setup step 5); cv-apply applies on LinkedIn only from that window.";
+    }
+  }
+  void mode;
+  return null;
+}
+
+export function evaluateUnattendedGates({
+  home,
+  config,
+  profilesDoc,
+  jobsDoc,
+  appsDoc,
+  pendingDoc,
+  job,
+  route,
+  shared = null,
+  allowSameCompany = false,
+  now,
+  timeZone,
+  ignorePacing = false,
+  ignorePageBudget = false,
+  minLinkedInPages = 1,
+  isInboxRemote = false,
+  inboxApproval = null,
+  itviecContext = null,
+  formBundle = null,
+  priorities = undefined,
+  pdfSizeCheck = null,
+  needsJobCopy = true,
+}) {
+  const resolvedShared = shared ?? evaluateSharedGates({
+    home,
+    config,
+    profilesDoc,
+    jobsDoc,
+    appsDoc,
+    pendingDoc,
+    job,
+    allowSameCompany,
+    now,
+    timeZone,
+    allowUnknownWorkType: false,
+    allowFirmLimits: false,
+    allowGapApproval: false,
+    pdfSizeCheck,
+    inboxApproval,
+    needsJobCopy,
+    priorities,
+    site: route.source,
+    allowUserPick: !isInboxRemote,
+  });
+
+  const cvAndRules = evaluateUnattendedCvAndRuleGates({
+    home,
+    config,
+    jobsDoc,
+    appsDoc,
+    pendingDoc,
+    job,
+    profile: resolvedShared.profile,
+    cvDecision: resolvedShared.cvDecision,
+    firmLimits: resolvedShared.firmLimits,
+    description: resolvedShared.description,
+    now,
+    timeZone,
+    isInboxRemote,
+  });
+
+  const apply = applySettings(config);
+  const isItviecUnattended = route.source === 'itviec' && (itviecContext === null || isItviecUnattendedContext(itviecContext));
+  const hold = heldEntry(pendingDoc, resolvedShared.keys);
+  const verifiedIds = new Set(verifiedJobIds(job));
+  const unknownBlocks = formBundle
+    ? (Array.isArray(formBundle.onScreenOnly) ? formBundle.onScreenOnly : []).filter((entry) => !entry || !entry.fieldKey)
+    : [];
+  const aiDrafts = formBundle
+    ? (Array.isArray(formBundle.fields) ? formBundle.fields : []).filter((field) => field.origin === 'ai-draft')
+    : [];
+  const unsafeDrafts = aiDrafts.filter((field) => field.draftable !== true || field.scope !== 'never' || (field.givenFor !== job.id && !verifiedIds.has(field.givenFor)) || mentionsSensitive(field.description ?? ''));
+  const draftLabels = (list) => list.map((field) => field.label).join(', ').slice(0, 300);
+  const declined = formBundle
+    ? (Array.isArray(formBundle.fields) ? formBundle.fields : []).filter((field) => field.origin === 'eeo-decline')
+    : [];
+  const incompatibleNumber = formBundle
+    ? (Array.isArray(formBundle.missing) ? formBundle.missing : []).filter((item) => !item.required && (item.reason === 'salary-single-amount-required' || item.reason === 'number-value-required'))
+    : [];
+  const remoteSend = isInboxRemote ? inboxSettings(config).remoteSend : null;
+  const itviecEntry = config?.sources?.itviec;
+  const itviecSourceOn = Boolean(itviecEntry && typeof itviecEntry === 'object' && typeof itviecEntry.enabledAt === 'string' && !Number.isNaN(Date.parse(itviecEntry.enabledAt)));
+  const itviecAutoOn = Boolean(
+    apply.itviecUnattended
+    && typeof apply.itviecUnattended.enabledAt === 'string'
+    && !Number.isNaN(Date.parse(apply.itviecUnattended.enabledAt))
+    && typeof apply.itviecUnattended.riskAcceptedAt === 'string'
+    && !Number.isNaN(Date.parse(apply.itviecUnattended.riskAcceptedAt)),
+  );
+
+  let unattendedReason = null;
+  if (formBundle?.form?.onePageContactOnly === true) {
+    unattendedReason = isInboxRemote
+      ? 'This LinkedIn Easy Apply form is a single Contact info page with no CV step and no Review page, so remote sending for approved inbox jobs stops on it; apply to this job in a watched run so the user can review it and type send.'
+      : 'This LinkedIn Easy Apply form is a single Contact info page with no CV step and no Review page, so unattended sending stops on it; apply to this job in a watched run so the user can review it and type send.';
+  } else if (formBundle?.form?.onePageWithResume === true) {
+    unattendedReason = isInboxRemote
+      ? 'This LinkedIn Easy Apply form is a single page with no Review page, so remote sending for approved inbox jobs stops on it; apply to this job in a watched run so the user can review it and type send.'
+      : 'This LinkedIn Easy Apply form is a single page with no Review page, so unattended sending stops on it; apply to this job in a watched run so the user can review it and type send.';
+  } else if (isItviecUnattended && !itviecSourceOn) {
+    unattendedReason = 'ITviec is turned off; turn it on with source on itviec before running apply itviec-unattended.';
+  } else if (isItviecUnattended && !itviecAutoOn) {
+    unattendedReason = 'Unattended ITviec applying is off; turn it on with apply itviec-unattended on --accept-risk.';
+  } else if (!isItviecUnattended && !isInboxRemote && !apply.unattended) {
+    unattendedReason = 'Unattended sending is off; the user turns it on with apply unattended on --accept-risk.';
+  } else if (isInboxRemote && !remoteSend) {
+    unattendedReason = 'Remote sending for approved inbox jobs is off; the user turns it on with inbox remote-send on --accept-risk.';
+  } else if (isInboxRemote && inboxApproval?.unstoreableForRemote) {
+    unattendedReason = 'This job uses an answer that CVBuilderKit cannot store, so remote sending refuses it; prepare without --inbox-remote.';
+  } else if (route.source === 'ashby') {
+    unattendedReason = 'cv-apply sends Ashby applications only after the user types send.';
+  } else if (route.source === 'greenhouse' && (route.region ?? greenhouseRegionOfUrl(route.url)) === 'eu') {
+    unattendedReason = "cv-apply sends applications on Greenhouse's EU job boards only after the user types send.";
+  } else if (formBundle && formBundle.form.known !== true) {
+    if (route.source === 'linkedin') {
+      const flag = assistedRouteFlag(home, config, job, route);
+      unattendedReason = formBundle.form.progress === 'partial'
+        ? `cv-apply sends a LinkedIn job unattended only after its Easy Apply form is completely read to the Review page; this saved form is partial${formBundle.form.legacy ? ' (legacy unmarked save)' : ''}. With the user, answer any open questions (question list --job ${job.id}${flag}), run apply prepare ${job.id}${flag}, and only with their approval run apply fill ${job.id} --approve-plan <planSha256> until it completes.`
+        : `cv-apply sends a LinkedIn job unattended only after apply fill read its Easy Apply questions; with the user, run apply prepare ${job.id}${flag} and apply fill ${job.id}, then answer the questions it saved.`;
+    } else {
+      unattendedReason = 'cv-apply sends unattended only to Greenhouse and Lever forms it has read with apply questions.';
+    }
+  } else if (formBundle && unknownBlocks.length > 0) {
+    unattendedReason = `The form has questions cv-apply can only see on screen (${unknownBlocks.map((entry) => entry?.label || 'unnamed').join(', ').slice(0, 300)}); apply to this job with the user.`;
+  } else if (formBundle && declined.length > 0) {
+    unattendedReason = `${declined.length === 1 ? 'A required diversity (EEO) question on this form has' : `${declined.length} required diversity (EEO) questions on this form have`} no saved answer (${draftLabels(declined)}); cv-apply picks the form's decline option only when the user sends, so save the user's own answers, such as "I don't wish to answer" for every job, or apply to this job with the user.`;
+  } else if (formBundle && incompatibleNumber.length > 0) {
+    unattendedReason = `${incompatibleNumber.length === 1 ? 'An optional number-only question on this form has' : `${incompatibleNumber.length} optional number-only questions on this form have`} a saved answer that does not fit one number (${incompatibleNumber.map((item) => item.label).join(', ').slice(0, 300)}); ask the user for one number or apply to this job with the user.`;
+  } else if (allowSameCompany) {
+    unattendedReason = 'Applying to the same company again within 30 days needs the user\'s send; prepare it without --unattended.';
+  } else if (cvAndRules.cvAutoIssue) {
+    unattendedReason = cvAndRules.cvAutoIssue;
+  } else if (formBundle && unsafeDrafts.length > 0) {
+    unattendedReason = `${unsafeDrafts.length === 1 ? 'An AI-written answer on this form is' : `${unsafeDrafts.length} AI-written answers on this form are`} not a free-text answer written for this job on a question that asks nothing sensitive (${draftLabels(unsafeDrafts)}); cv-apply never sends such an answer unattended, so apply to this job with the user.`;
+  } else if (formBundle && aiDrafts.length > 0 && isItviecUnattended) {
+    unattendedReason = `Unattended ITviec applying never sends AI-written answers (${draftLabels(aiDrafts)}); save your own answer or apply with the user.`;
+  } else if (formBundle && aiDrafts.length > 0 && !apply.unattended?.aiAnswers) {
+    unattendedReason = `${aiDrafts.length === 1 ? 'An answer on this form is an AI-written draft' : `${aiDrafts.length} answers on this form are AI-written drafts`} (${draftLabels(aiDrafts)}); cv-apply sends an AI-written answer unattended only while AI answers are on, which only the user turns on with apply unattended ai-answers on --accept-risk, so apply to this job with the user.`;
+  } else if (hold) {
+    unattendedReason = isItviecUnattended
+      ? `cv-apply stopped on ${job.id} at ${hold.at} (${hold.kind}: ${hold.reason}) and left it for the user; apply with the user, or clear the hold with apply itviec-unattended retry ${job.id}.`
+      : `cv-apply stopped on this job at ${hold.at} (${hold.kind}: ${hold.reason}) and left it for the user; apply to it with the user, or let unattended sending try it again with apply unattended retry ${job.id}.`;
+  } else if (cvAndRules.unknownRulesIssue) {
+    unattendedReason = cvAndRules.unknownRulesIssue;
+  } else if (resolvedShared.jobCopyIssue) {
+    unattendedReason = resolvedShared.jobCopyIssue;
+  }
+
+  const limits = allowance({
+    config,
+    limits: normalizeLimits(pendingDoc?.limits),
+    records: submittedRecords(appsDoc?.applications, pendingDoc?.pending),
+    source: route.source,
+    now,
+    timeZone,
+    ignorePacing,
+    ignorePageBudget,
+    minLinkedInPages,
+    itviecContext,
+  });
+
+  const sourceReason = isItviecUnattended && itviecContext === null
+    ? null
+    : evaluateSourceReason({ config, route, mode: 'auto', itviecContext });
+  const requiredMissing = formBundle ? formBundle.missing.filter((item) => item.required) : [];
+  const questionsReason = formBundle
+    ? (requiredMissing.length === 0
+      ? null
+      : `${requiredMissing.length} required ${requiredMissing.length === 1 ? 'field or question needs' : 'fields or questions need'} an answer or cannot be filled automatically.`)
+    : null;
+
+  const gates = [
+    resolvedShared.jobGate,
+    ...(isItviecUnattended ? [] : [{ gate: 'source', ok: sourceReason === null, reason: sourceReason }]),
+    resolvedShared.workTypeGate,
+    resolvedShared.firmLimitsGate,
+    resolvedShared.cvGate,
+    resolvedShared.pdfGate,
+    resolvedShared.applicantGate,
+    resolvedShared.blocklistGate,
+    resolvedShared.duplicateGate,
+    resolvedShared.companyGate,
+    ...(formBundle ? [formBundle.formGate, { gate: 'questions', ok: questionsReason === null, reason: questionsReason }] : []),
+    { gate: 'limits', ok: limits.ok, reason: limits.ok ? null : limits.reasons.join(' ') },
+    { gate: 'unattended', ok: unattendedReason === null, reason: unattendedReason },
+  ];
+
+  return {
+    shared: resolvedShared,
+    sourceReason,
+    unattendedReason,
+    userPick: cvAndRules.userPick,
+    userPickResult: cvAndRules.userPickResult,
+    cvAutoIssue: cvAndRules.cvAutoIssue,
+    unknownRulesIssue: cvAndRules.unknownRulesIssue,
+    unknownsCoveredByPick: cvAndRules.unknownsCoveredByPick,
+    limits,
+    gates,
+  };
+}
+
 export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pendingDoc, job, allowSameCompany = false, mode = 'assisted', now, timeZone, ignorePacing = false, ignorePageBudget = false, route = null, preferredRouteId = null, inboxApproval = null, priorities = undefined, itviecContext = null, scheduledRun = isScheduledEnv(), allowGapApproval = false }) {
   const hasItviecContext = itviecContext !== null && itviecContext !== undefined;
   const canUseGapApproval = mode === 'assisted' && !hasItviecContext && !inboxApproval?.remoteSend && !scheduledRun;
+  const isInboxRemote = Boolean(inboxApproval && inboxApproval.remoteSend === true);
   void allowGapApproval;
   let activeRoute;
   if (hasItviecContext) {
@@ -1454,43 +1852,12 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
     inboxApproval,
     needsJobCopy,
     priorities,
+    site: activeRoute.source,
+    allowUserPick: mode === 'auto' && !isInboxRemote,
   });
-  const { profile, applicant, pdf, keys } = shared;
-  const label = SOURCES[activeRoute.source]?.label ?? activeRoute.source;
+  const { profile, applicant, pdf } = shared;
   const apply = applySettings(config);
-  const sourceSwitch = listApplySources(config).find((item) => item.source === activeRoute.source);
-  let sourceReason = null;
-  if (activeRoute.source === 'itviec' && hasItviecContext) {
-    const itviecEntry = config?.sources?.itviec;
-    const expectedMode = isItviecUnattendedContext(itviecContext) ? 'auto' : 'assisted';
-    if (!itviecEntry || typeof itviecEntry !== 'object' || typeof itviecEntry.enabledAt !== 'string' || Number.isNaN(Date.parse(itviecEntry.enabledAt))) {
-      sourceReason = 'ITviec is turned off; turn it on with source on itviec before applying on ITviec.';
-    } else if (expectedMode === 'auto') {
-      if (
-        !apply.itviecUnattended
-        || typeof apply.itviecUnattended.enabledAt !== 'string'
-        || Number.isNaN(Date.parse(apply.itviecUnattended.enabledAt))
-        || typeof apply.itviecUnattended.riskAcceptedAt !== 'string'
-        || Number.isNaN(Date.parse(apply.itviecUnattended.riskAcceptedAt))
-      ) {
-        sourceReason = 'Unattended ITviec applying is off; turn it on with apply itviec-unattended on --accept-risk.';
-      }
-    } else if (typeof itviecEntry.applyRiskAcceptedAt !== 'string' || Number.isNaN(Date.parse(itviecEntry.applyRiskAcceptedAt))) {
-      sourceReason = 'Attended ITviec applying needs --accept-risk first.';
-    }
-  } else if (!APPLY_SOURCES.includes(activeRoute.source)) {
-    sourceReason = `cv-apply cannot send applications for ${label} jobs.`;
-  } else if (!sourceSwitch || !sourceSwitch.on) {
-    sourceReason = `Applying on ${label} is off; the user turns it on with apply on ${activeRoute.source}.`;
-  } else if (activeRoute.source === 'linkedin') {
-    if (apply.linkedinOff) {
-      sourceReason = `LinkedIn applying was switched off after a ${apply.linkedinOff.reason} notice at ${apply.linkedinOff.at}; only the user can turn it on again with apply on linkedin --accept-risk.`;
-    } else if (!apply.linkedinApplyRiskAcceptedAt) {
-      sourceReason = 'LinkedIn applying needs --accept-risk; turn it on with apply on linkedin --accept-risk.';
-    } else if (!config.browser || !config.browser.signedInAt) {
-      sourceReason = "Sign in to LinkedIn in cv-apply's own browser first (setup step 5); cv-apply applies on LinkedIn only from that window.";
-    }
-  }
+  const sourceReason = evaluateSourceReason({ config, route: activeRoute, mode, itviecContext });
 
   const formBundle = buildFields({ home, job, route: activeRoute, applicant, pdf, itviecContext, allowLinkedinOwnEmail: Boolean(apply.linkedinOwnEmail) });
   const requiredMissing = formBundle.missing.filter((item) => item.required);
@@ -1498,7 +1865,6 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
     ? null
     : `${requiredMissing.length} required ${requiredMissing.length === 1 ? 'field or question needs' : 'fields or questions need'} an answer or cannot be filled automatically.`;
 
-  const isInboxRemote = Boolean(inboxApproval && inboxApproval.remoteSend === true);
   let inboxReason = null;
   if (inboxApproval) {
     const appsSync = readAppsSync(appsDoc);
@@ -1513,102 +1879,64 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
     }
   }
 
-  let unattendedReason = null;
-  if (mode === 'auto') {
-    const isItviecUnattended = activeRoute.source === 'itviec' && isItviecUnattendedContext(itviecContext);
-    const hold = heldEntry(pendingDoc, keys);
-    const verifiedIds = new Set(verifiedJobIds(job));
-    const unknownBlocks = (Array.isArray(formBundle.onScreenOnly) ? formBundle.onScreenOnly : []).filter((entry) => !entry || !entry.fieldKey);
-    const cvAutoIssue = isInboxRemote ? null : unattendedMatchIssue(shared.cvDecision, UNATTENDED_MATCH_PERCENT);
-    const aiDrafts = (Array.isArray(formBundle.fields) ? formBundle.fields : []).filter((field) => field.origin === 'ai-draft');
-    const unsafeDrafts = aiDrafts.filter((field) => field.draftable !== true || field.scope !== 'never' || (field.givenFor !== job.id && !verifiedIds.has(field.givenFor)) || mentionsSensitive(field.description ?? ''));
-    const draftLabels = (list) => list.map((field) => field.label).join(', ').slice(0, 300);
-    const declined = (Array.isArray(formBundle.fields) ? formBundle.fields : []).filter((field) => field.origin === 'eeo-decline');
-    const incompatibleNumber = (Array.isArray(formBundle.missing) ? formBundle.missing : []).filter((item) => !item.required && (item.reason === 'salary-single-amount-required' || item.reason === 'number-value-required'));
-    const remoteSend = isInboxRemote ? inboxSettings(config).remoteSend : null;
-    if (formBundle.form?.onePageContactOnly === true) {
-      unattendedReason = isInboxRemote
-        ? 'This LinkedIn Easy Apply form is a single Contact info page with no CV step and no Review page, so remote sending for approved inbox jobs stops on it; apply to this job in a watched run so the user can review it and type send.'
-        : 'This LinkedIn Easy Apply form is a single Contact info page with no CV step and no Review page, so unattended sending stops on it; apply to this job in a watched run so the user can review it and type send.';
-    } else if (formBundle.form?.onePageWithResume === true) {
-      unattendedReason = isInboxRemote
-        ? 'This LinkedIn Easy Apply form is a single page with no Review page, so remote sending for approved inbox jobs stops on it; apply to this job in a watched run so the user can review it and type send.'
-        : 'This LinkedIn Easy Apply form is a single page with no Review page, so unattended sending stops on it; apply to this job in a watched run so the user can review it and type send.';
-    } else if (isItviecUnattended && !apply.itviecUnattended) {
-      unattendedReason = 'Unattended ITviec applying is off; turn it on with apply itviec-unattended on --accept-risk.';
-    } else if (!isItviecUnattended && !isInboxRemote && !apply.unattended) {
-      unattendedReason = 'Unattended sending is off; the user turns it on with apply unattended on --accept-risk.';
-    } else if (isInboxRemote && !remoteSend) {
-      unattendedReason = 'Remote sending for approved inbox jobs is off; the user turns it on with inbox remote-send on --accept-risk.';
-    } else if (isInboxRemote && inboxApproval.unstoreableForRemote) {
-      unattendedReason = 'This job uses an answer that CVBuilderKit cannot store, so remote sending refuses it; prepare without --inbox-remote.';
-    } else if (activeRoute.source === 'ashby') {
-      unattendedReason = 'cv-apply sends Ashby applications only after the user types send.';
-    } else if (activeRoute.source === 'greenhouse' && (activeRoute.region ?? greenhouseRegionOfUrl(activeRoute.url)) === 'eu') {
-      unattendedReason = "cv-apply sends applications on Greenhouse's EU job boards only after the user types send.";
-    } else if (formBundle.form.known !== true) {
-      if (activeRoute.source === 'linkedin') {
-        const flag = assistedRouteFlag(home, config, job, activeRoute);
-        unattendedReason = formBundle.form.progress === 'partial'
-          ? `cv-apply sends a LinkedIn job unattended only after its Easy Apply form is completely read to the Review page; this saved form is partial${formBundle.form.legacy ? ' (legacy unmarked save)' : ''}. With the user, answer any open questions (question list --job ${job.id}${flag}), run apply prepare ${job.id}${flag}, and only with their approval run apply fill ${job.id} --approve-plan <planSha256> until it completes.`
-          : `cv-apply sends a LinkedIn job unattended only after apply fill read its Easy Apply questions; with the user, run apply prepare ${job.id}${flag} and apply fill ${job.id}, then answer the questions it saved.`;
-      } else {
-        unattendedReason = 'cv-apply sends unattended only to Greenhouse and Lever forms it has read with apply questions.';
-      }
-    } else if (unknownBlocks.length > 0) {
-      unattendedReason = `The form has questions cv-apply can only see on screen (${unknownBlocks.map((entry) => entry?.label || 'unnamed').join(', ').slice(0, 300)}); apply to this job with the user.`;
-    } else if (declined.length > 0) {
-      unattendedReason = `${declined.length === 1 ? 'A required diversity (EEO) question on this form has' : `${declined.length} required diversity (EEO) questions on this form have`} no saved answer (${draftLabels(declined)}); cv-apply picks the form's decline option only when the user sends, so save the user's own answers, such as "I don't wish to answer" for every job, or apply to this job with the user.`;
-    } else if (incompatibleNumber.length > 0) {
-      unattendedReason = `${incompatibleNumber.length === 1 ? 'An optional number-only question on this form has' : `${incompatibleNumber.length} optional number-only questions on this form have`} a saved answer that does not fit one number (${incompatibleNumber.map((item) => item.label).join(', ').slice(0, 300)}); ask the user for one number or apply to this job with the user.`;
-    } else if (allowSameCompany) {
-      unattendedReason = 'Applying to the same company again within 30 days needs the user\'s send; prepare it without --unattended.';
-    } else if (cvAutoIssue) {
-      unattendedReason = cvAutoIssue;
-    } else if (unsafeDrafts.length > 0) {
-      unattendedReason = `${unsafeDrafts.length === 1 ? 'An AI-written answer on this form is' : `${unsafeDrafts.length} AI-written answers on this form are`} not a free-text answer written for this job on a question that asks nothing sensitive (${draftLabels(unsafeDrafts)}); cv-apply never sends such an answer unattended, so apply to this job with the user.`;
-    } else if (aiDrafts.length > 0 && isItviecUnattended) {
-      unattendedReason = `Unattended ITviec applying never sends AI-written answers (${draftLabels(aiDrafts)}); save your own answer or apply with the user.`;
-    } else if (aiDrafts.length > 0 && !apply.unattended?.aiAnswers) {
-      unattendedReason = `${aiDrafts.length === 1 ? 'An answer on this form is an AI-written draft' : `${aiDrafts.length} answers on this form are AI-written drafts`} (${draftLabels(aiDrafts)}); cv-apply sends an AI-written answer unattended only while AI answers are on, which only the user turns on with apply unattended ai-answers on --accept-risk, so apply to this job with the user.`;
-    } else if (hold) {
-      unattendedReason = `cv-apply stopped on this job at ${hold.at} (${hold.kind}: ${hold.reason}) and left it for the user; apply to it with the user, or let unattended sending try it again with apply unattended retry ${job.id}.`;
-    } else if (shared.firmLimits.hasUnknown) {
-      unattendedReason = `Unattended sending paused for review: ${shared.firmLimits.unknowns.map((item) => item.reason).filter(Boolean).join(' ')}`;
-    } else if (shared.jobCopyIssue) {
-      unattendedReason = shared.jobCopyIssue;
-    }
-  }
-
-  if (scheduledRun === true && mode !== 'auto' && formBundle.form?.onePageContactOnly === true) {
-    formBundle.formGate = {
-      gate: 'form',
-      ok: false,
-      reason: 'This LinkedIn Easy Apply form is a single Contact info page with no CV step and no Review page; the daily run stops on it. Apply to this job in a watched run so the user can review it and type send.',
-    };
-  } else if (scheduledRun === true && mode !== 'auto' && formBundle.form?.onePageWithResume === true) {
-    formBundle.formGate = {
-      gate: 'form',
-      ok: false,
-      reason: 'This LinkedIn Easy Apply form is a single page with no Review page; the daily run stops on it. Apply to this job in a watched run so the user can review it and type send.',
-    };
-  }
-
   const minLinkedInPages = activeRoute.source === 'linkedin'
     ? (formBundle.form?.known === true && formBundle.form?.progress === 'complete' ? 1 : 2)
     : 1;
-  const limits = allowance({
-    config,
-    limits: normalizeLimits(pendingDoc?.limits),
-    records: submittedRecords(appsDoc?.applications, pendingDoc?.pending),
-    source: activeRoute.source,
-    now,
-    timeZone,
-    ignorePacing,
-    ignorePageBudget,
-    minLinkedInPages,
-    itviecContext,
-  });
+
+  let unattendedResult = null;
+  let limits;
+  if (mode === 'auto') {
+    unattendedResult = evaluateUnattendedGates({
+      home,
+      config,
+      profilesDoc,
+      jobsDoc,
+      appsDoc,
+      pendingDoc,
+      job,
+      route: activeRoute,
+      shared,
+      allowSameCompany,
+      now,
+      timeZone,
+      ignorePacing,
+      ignorePageBudget,
+      minLinkedInPages,
+      isInboxRemote,
+      inboxApproval,
+      itviecContext,
+      formBundle,
+      priorities,
+      needsJobCopy,
+    });
+    limits = unattendedResult.limits;
+  } else {
+    if (scheduledRun === true && formBundle.form?.onePageContactOnly === true) {
+      formBundle.formGate = {
+        gate: 'form',
+        ok: false,
+        reason: 'This LinkedIn Easy Apply form is a single Contact info page with no CV step and no Review page; the daily run stops on it. Apply to this job in a watched run so the user can review it and type send.',
+      };
+    } else if (scheduledRun === true && formBundle.form?.onePageWithResume === true) {
+      formBundle.formGate = {
+        gate: 'form',
+        ok: false,
+        reason: 'This LinkedIn Easy Apply form is a single page with no Review page; the daily run stops on it. Apply to this job in a watched run so the user can review it and type send.',
+      };
+    }
+    limits = allowance({
+      config,
+      limits: normalizeLimits(pendingDoc?.limits),
+      records: submittedRecords(appsDoc?.applications, pendingDoc?.pending),
+      source: activeRoute.source,
+      now,
+      timeZone,
+      ignorePacing,
+      ignorePageBudget,
+      minLinkedInPages,
+      itviecContext,
+    });
+  }
 
   const gates = [
     shared.jobGate,
@@ -1626,7 +1954,7 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
     { gate: 'limits', ok: limits.ok, reason: limits.ok ? null : limits.reasons.join(' ') },
   ];
   if (inboxApproval) gates.push({ gate: 'inbox', ok: inboxReason === null, reason: inboxReason });
-  if (mode === 'auto') gates.push({ gate: 'unattended', ok: unattendedReason === null, reason: unattendedReason });
+  if (mode === 'auto') gates.push({ gate: 'unattended', ok: unattendedResult.unattendedReason === null, reason: unattendedResult.unattendedReason });
 
   return {
     gates,
@@ -1646,6 +1974,10 @@ export function evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pen
     cvDecision: shared.cvDecision,
     cvDecisionRecomputed: shared.cvDecisionRecomputed,
     gapApproval: shared.gapApproval,
+    userPick: mode === 'auto' ? (unattendedResult?.userPick ?? null) : null,
+    userPickResult: mode === 'auto' ? (unattendedResult?.userPickResult ?? null) : null,
+    cvAutoBlocked: mode === 'auto' ? Boolean(unattendedResult?.cvAutoIssue) : false,
+    unattendedUnknownsCovered: mode === 'auto' ? Boolean(unattendedResult?.unknownsCoveredByPick) : false,
     jobCopyIssue: shared.jobCopyIssue,
   };
 }
@@ -1808,6 +2140,7 @@ export function prepareApply(home, jobId, { allowSameCompany = false, unattended
       ...(route ? { routePinned: true } : {}),
       ...(inboxApproval ? { inboxApproval } : {}),
       ...(evaluation.gapApproval ? { gapApproval: evaluation.gapApproval } : {}),
+      ...(evaluation.userPick ? { userPick: evaluation.userPick } : {}),
       location: job.location ?? null,
       workType: job.workType ?? null,
       workTypeRevision: workTypeRevisionOf(job),
@@ -1831,6 +2164,7 @@ export function prepareApply(home, jobId, { allowSameCompany = false, unattended
             overlapPercent: activeCv.overlapPercent,
             matchedTags: activeCv.matchedTags ?? [],
             matchedSkills: activeCv.matchedSkills ?? [],
+            missingTags: Array.isArray(activeCv.missingTags) ? activeCv.missingTags : (Array.isArray(activeCv.missingSkills) ? activeCv.missingSkills : []),
             missingSkills: activeCv.missingSkills ?? [],
             missingMustHaves: activeCv.missingMustHaves ?? [],
             unverifiedRequirements: activeCv.unverifiedRequirements ?? [],
@@ -2123,6 +2457,46 @@ export function issueToken(home, { jobId, planSha256, screenSha256, screenshots,
         throw sendStopError('materials-changed', 'A one-job gap approval was added after the apply plan was prepared; run apply prepare again.');
       }
     }
+    if (plan.mode === 'auto' && plan.userPick) {
+      const config = readDocument(home, 'config');
+      const profilesDoc = readDocument(home, 'profiles');
+      const appsDoc = readDocument(home, 'applications');
+      const pendingDoc = readOptionalDocument(home, 'pending');
+      const priorities = readPriorities(home);
+      const profile = job.selectedProfileId
+        ? (Array.isArray(profilesDoc?.profiles) ? profilesDoc.profiles.find((p) => p && p.id === job.selectedProfileId) ?? null : null)
+        : null;
+      const description = readDescriptionText(home, job);
+      const resolvedCv = resolveCvDecision(home, profilesDoc, job, { now });
+      const firmLimits = profile
+        ? evaluateFirmLimits({
+            job,
+            profile,
+            description,
+            priorities,
+            applicantLocation: applicantOf(config)?.location ?? null,
+            now,
+            timeZone: systemTimeZone(),
+            site: plan.source ?? null,
+          })
+        : null;
+      const pickResult = validateUserPick({
+        home,
+        config,
+        jobsDoc,
+        appsDoc,
+        pendingDoc,
+        job,
+        profile,
+        decision: resolvedCv.decision,
+        firmLimits,
+        description,
+        now,
+      });
+      if (!pickResult.valid || pickResult.pick.pickSha256 !== plan.userPick.pickSha256) {
+        throw sendStopError('materials-changed', pickResult.reason || 'The user pick changed, expired, or was removed since the apply plan was prepared; run apply prepare again.');
+      }
+    }
     const pendingDoc = readOptionalDocument(home, 'pending');
     if (!Array.isArray(pendingDoc.tokens)) pendingDoc.tokens = [];
     if (!Array.isArray(pendingDoc.pending)) pendingDoc.pending = [];
@@ -2375,6 +2749,9 @@ export function beginSubmit(home, { jobId, token, planSha256, screenSha256, acco
     if (evaluation.cvDecisionRecomputed && evaluation.cvDecision) {
       job.cvDecision = evaluation.cvDecision;
       writeDocument(home, 'jobs', jobsDoc);
+    }
+    if (plan.mode === 'auto' && plan.userPick && (evaluation.userPick?.pickSha256 ?? null) !== plan.userPick.pickSha256) {
+      throw sendStopError('materials-changed', evaluation.userPickResult?.reason || 'The user pick changed, expired, or was removed since the apply plan was prepared; run apply prepare again.');
     }
     const gateFailures = evaluation.gates.filter((gate) => !gate.ok).map((gate) => gate.reason);
     if (gateFailures.length > 0) {

@@ -69,6 +69,8 @@ const RULE_KEYS = new Set([
   'min-pay',
   'range-end',
   'no-pay',
+  'no-pay-linkedin',
+  'no-pay-other',
   'min-contract',
   'max-contract',
 ]);
@@ -306,6 +308,8 @@ function createEmptyRule(id, lineNumber) {
     _seenKeys: new Set(),
     _rangeEndLine: null,
     _noPayLine: null,
+    _noPayLinkedinLine: null,
+    _noPayOtherLine: null,
     _maxContractLine: null,
     matchWork: null,
     matchEmployment: null,
@@ -315,6 +319,8 @@ function createEmptyRule(id, lineNumber) {
     minPay: null,
     rangeEnd: null,
     noPay: null,
+    noPayLinkedin: null,
+    noPayOther: null,
     minContract: null,
     maxContract: null,
   };
@@ -327,6 +333,12 @@ function finalizeRule(rule, endLine) {
   if (rule.noPay !== null && !rule.minPay) {
     throw syntaxError(rule._noPayLine, '"- no-pay:" requires "- min-pay:" on the same rule.');
   }
+  if (rule.noPayLinkedin !== null && !rule.minPay) {
+    throw syntaxError(rule._noPayLinkedinLine, '"- no-pay-linkedin:" requires "- min-pay:" on the same rule.');
+  }
+  if (rule.noPayOther !== null && !rule.minPay) {
+    throw syntaxError(rule._noPayOtherLine, '"- no-pay-other:" requires "- min-pay:" on the same rule.');
+  }
   if (!rule.requireWork && !rule.requireEmployment && !rule.minPay && !rule.minContract && !rule.maxContract) {
     throw syntaxError(endLine, 'rule must include at least one requirement.');
   }
@@ -338,11 +350,21 @@ function finalizeRule(rule, endLine) {
       throw syntaxError(rule._maxContractLine, 'min-contract cannot exceed max-contract.');
     }
   }
+  const baseNoPay = rule.noPay ?? 'hold';
+  const hasSiteGroupNoPay = rule.noPayLinkedin !== null || rule.noPayOther !== null;
   const minPay = rule.minPay
     ? {
         ...rule.minPay,
         rangeEnd: rule.rangeEnd ?? 'top',
-        noPay: rule.noPay ?? 'hold',
+        noPay: baseNoPay,
+        ...(hasSiteGroupNoPay
+          ? {
+              noPayBySiteGroup: {
+                linkedin: rule.noPayLinkedin ?? baseNoPay,
+                other: rule.noPayOther ?? baseNoPay,
+              },
+            }
+          : {}),
       }
     : null;
   return {
@@ -399,6 +421,20 @@ function parseRuleBullet(line, lineNumber, rule) {
     }
     rule.noPay = val;
     rule._noPayLine = lineNumber;
+  } else if (key === 'no-pay-linkedin') {
+    const val = rest.trim().toLowerCase();
+    if (!NO_PAY_ACTIONS.includes(val)) {
+      throw syntaxError(lineNumber, 'no-pay-linkedin must be "hold" or "pick".');
+    }
+    rule.noPayLinkedin = val;
+    rule._noPayLinkedinLine = lineNumber;
+  } else if (key === 'no-pay-other') {
+    const val = rest.trim().toLowerCase();
+    if (!NO_PAY_ACTIONS.includes(val)) {
+      throw syntaxError(lineNumber, 'no-pay-other must be "hold" or "pick".');
+    }
+    rule.noPayOther = val;
+    rule._noPayOtherLine = lineNumber;
   } else if (key === 'min-contract') {
     rule.minContract = parseContractBound(rest, lineNumber, '- min-contract:', ['>=', '>'], '>=');
   } else if (key === 'max-contract') {

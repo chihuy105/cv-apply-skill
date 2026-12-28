@@ -881,15 +881,45 @@ function evaluateMatchers(rule, { workType, employment, contractLength }) {
   };
 }
 
-function evaluateMinPayRequirement(rule, minPay, salary, exchangeRates, assumptions) {
+export function siteGroupOf(job, site = null) {
+  const siteStr = typeof site === 'string' ? site.trim().toLowerCase() : '';
+  const sourceStr = typeof job?.source === 'string' ? job.source.trim().toLowerCase() : '';
+  const raw = siteStr || sourceStr;
+  if (raw === 'linkedin') return 'linkedin';
+  if (raw === 'manual' || !raw) {
+    if (typeof job?.url === 'string' && job.url.trim()) {
+      try {
+        const host = new URL(job.url.trim()).hostname.toLowerCase();
+        if (host === 'linkedin.com' || host.endsWith('.linkedin.com')) {
+          return 'linkedin';
+        }
+      } catch {}
+    }
+  }
+  return raw ? 'other' : null;
+}
+
+function effectiveNoPayAction(minPay, siteGroup) {
+  if (minPay?.noPayBySiteGroup && typeof minPay.noPayBySiteGroup === 'object') {
+    const linkedinAction = minPay.noPayBySiteGroup.linkedin ?? minPay.noPay ?? 'hold';
+    const otherAction = minPay.noPayBySiteGroup.other ?? minPay.noPay ?? 'hold';
+    if (siteGroup === 'linkedin') return linkedinAction;
+    if (siteGroup === 'other') return otherAction;
+    return linkedinAction === 'pick' && otherAction === 'pick' ? 'pick' : 'hold';
+  }
+  return minPay?.noPay ?? 'hold';
+}
+
+function evaluateMinPayRequirement(rule, minPay, salary, exchangeRates, assumptions, siteGroup = null) {
   const reqLabel = `${minPay.comparator} ${formatMoney(minPay.amount, minPay.currency, minPay.period)}${minPay.basis ? ` ${minPay.basis}` : ''}`;
+  const noPayAction = effectiveNoPayAction(minPay, siteGroup);
 
   if (salary.status === 'none') {
-    if (minPay.noPay === 'pick') return { status: 'pass', reason: null };
+    if (noPayAction === 'pick') return { status: 'pass', reason: null };
     return { status: 'unknown', reason: `Rule "${rule.id}": job does not list pay to verify minimum (${reqLabel}).` };
   }
   if (salary.status === 'negotiable') {
-    if (minPay.noPay === 'pick') return { status: 'pass', reason: null };
+    if (noPayAction === 'pick') return { status: 'pass', reason: null };
     return { status: 'unknown', reason: `Rule "${rule.id}": job lists pay as negotiable rather than an amount to verify minimum (${reqLabel}).` };
   }
   if (salary.status === 'ambiguous') {
@@ -990,7 +1020,7 @@ function evaluateMinPayRequirement(rule, minPay, salary, exchangeRates, assumpti
   return { status: 'unknown', reason: `Rule "${rule.id}": job pay range could not be verified against ${reqLabel}.` };
 }
 
-function evaluateSingleRule(rule, { workType, workTypeTextConflict = null, employment, contractLength, salary, exchangeRates, assumptions }) {
+function evaluateSingleRule(rule, { workType, workTypeTextConflict = null, employment, contractLength, salary, exchangeRates, assumptions, siteGroup = null }) {
   const matcher = evaluateMatchers(rule, { workType, employment, contractLength });
   if (matcher.state === 'no-match') {
     return { ruleId: rule.id, matched: false, status: 'skipped', failures: [], unknowns: [] };
@@ -1038,7 +1068,7 @@ function evaluateSingleRule(rule, { workType, workTypeTextConflict = null, emplo
   }
 
   if (rule.minPay) {
-    const payRes = evaluateMinPayRequirement(rule, rule.minPay, salary, exchangeRates, assumptions);
+    const payRes = evaluateMinPayRequirement(rule, rule.minPay, salary, exchangeRates, assumptions, siteGroup);
     if (payRes.status === 'fail') {
       reqFailures.push({ ruleId: rule.id, dimension: 'minPay', reason: payRes.reason });
     } else if (payRes.status === 'unknown') {
@@ -1209,7 +1239,7 @@ function evaluateSingleRule(rule, { workType, workTypeTextConflict = null, emplo
   };
 }
 
-export function evaluatePayAndContractRules({ job, description = null, priorities = null, parseSalary = null } = {}) {
+export function evaluatePayAndContractRules({ job, description = null, priorities = null, parseSalary = null, site = null } = {}) {
   if (!hasPriorityRules(priorities)) {
     return {
       dimension: 'jobRules',
@@ -1247,6 +1277,7 @@ export function evaluatePayAndContractRules({ job, description = null, prioritie
     }
   }
 
+  const siteGroup = siteGroupOf(job, site);
   const exchangeRates = Array.isArray(priorities.exchangeRates) ? priorities.exchangeRates : [];
   const assumptions = [];
   const ruleResults = [];
@@ -1254,7 +1285,7 @@ export function evaluatePayAndContractRules({ job, description = null, prioritie
   const unknowns = [];
 
   for (const rule of priorities.rules) {
-    const res = evaluateSingleRule(rule, { workType, workTypeTextConflict, employment, contractLength, salary, exchangeRates, assumptions });
+    const res = evaluateSingleRule(rule, { workType, workTypeTextConflict, employment, contractLength, salary, exchangeRates, assumptions, siteGroup });
     ruleResults.push(res);
     failures.push(...res.failures);
     unknowns.push(...res.unknowns);
