@@ -1,6 +1,7 @@
+import { evaluateUnattendedCvAndRuleGates } from './apply.mjs';
 import { localDateOf, systemTimeZone } from './apply-limits.mjs';
 import { titleMatches } from './ats.mjs';
-import { UNATTENDED_MATCH_PERCENT, buildManualCvChoice, currentCvDecision, cvDecisionGate, recheckTailoredCopy, resolveCvDecision, unattendedMatchIssue } from './cv-match.mjs';
+import { buildManualCvChoice, currentCvDecision, cvDecisionGate, recheckTailoredCopy, resolveCvDecision } from './cv-match.mjs';
 import { sanitizeOutboundUrl, scrubSecretsFromText } from './data-privacy.mjs';
 import { createDuplicateIndex, duplicateKey, normalizeText } from './dedupe.mjs';
 import { readDescriptionText } from './descriptions.mjs';
@@ -330,7 +331,7 @@ export function listJobs(home, { statuses = [], company = null, limit = null, ra
     const status = job.status ?? 'new';
     if (rulesActive && (status === 'new' || status === 'potential')) {
       const description = home ? readDescriptionText(home, job) : null;
-      const skipReason = jobRuleIssue(job, profiles, { description, priorities });
+      const skipReason = jobRuleIssue(job, profiles, { description, priorities, site: selectFormRoute(job)?.source ?? job.source ?? null });
       if (skipReason !== null) summary.skipReason = skipReason;
     }
     return summary;
@@ -404,7 +405,8 @@ export function selectJobsInDocs(home, { profilesDoc, jobsDoc }, jobIds, profile
     }
     if (enforceRules === true && unattended !== true) {
       const description = home ? readDescriptionText(home, job) : null;
-      const ruleIssue = searchRuleIssue(job, profile, { description, priorities: resolvedPriorities });
+      const site = selectFormRoute(job)?.source ?? job.source ?? null;
+      const ruleIssue = searchRuleIssue(job, profile, { description, priorities: resolvedPriorities, site });
       if (ruleIssue) {
         if (cvRecomputed && !dryRun) writeDocument(home, 'jobs', jobsDoc);
         throw new UserError(`${ruleIssue} You can change the profile's rules, or apply by hand with apply handoff ${job.id} --profile ${profile.id} --allow-firm-limits.`);
@@ -436,6 +438,7 @@ export function selectJobsInDocs(home, { profilesDoc, jobsDoc }, jobIds, profile
     if (unattended !== true && job.gapApproval) {
       const config = home ? readOptionalDocument(home, 'config') : null;
       const description = home ? readDescriptionText(home, job) : null;
+      const site = selectFormRoute(job)?.source ?? job.source ?? null;
       const firmLimits = evaluateFirmLimits({
         job,
         profile,
@@ -443,6 +446,7 @@ export function selectJobsInDocs(home, { profilesDoc, jobsDoc }, jobIds, profile
         priorities: resolvedPriorities,
         applicantLocation: applicantOf(config)?.location ?? null,
         now,
+        site,
       });
       const gapResult = validateGapApproval({
         home,
@@ -468,24 +472,43 @@ export function selectJobsInDocs(home, { profilesDoc, jobsDoc }, jobIds, profile
         throw new UserError(gate.reason);
       }
       if (unattended === true) {
-        const autoIssue = unattendedMatchIssue(current, UNATTENDED_MATCH_PERCENT);
-        if (autoIssue) {
-          if (cvRecomputed && !dryRun) writeDocument(home, 'jobs', jobsDoc);
-          throw new UserError(autoIssue);
-        }
-        const applicantLocation = home ? applicantOf(readOptionalDocument(home, 'config'))?.location ?? null : null;
+        const config = home ? readOptionalDocument(home, 'config') : null;
+        const appsDoc = home ? readOptionalDocument(home, 'applications') : null;
+        const pendingDoc = home ? readOptionalDocument(home, 'pending') : null;
+        const description = home ? readDescriptionText(home, job) : null;
+        const applicantLocation = applicantOf(config)?.location ?? null;
+        const site = selectFormRoute(job)?.source ?? job.source ?? null;
         const firmLimits = evaluateFirmLimits({
           job,
           profile,
-          description: home ? readDescriptionText(home, job) : null,
+          description,
           priorities: resolvedPriorities,
           applicantLocation,
           now,
+          site,
         });
-        if (firmLimits.hasFailure || firmLimits.hasUnknown) {
+        if (firmLimits.hasFailure) {
           if (cvRecomputed && !dryRun) writeDocument(home, 'jobs', jobsDoc);
-          const reasons = [...firmLimits.failures, ...firmLimits.unknowns].map((item) => item.reason).filter(Boolean).join(' ');
+          const reasons = firmLimits.failures.map((item) => item.reason).filter(Boolean).join(' ');
           throw new UserError(reasons || `Job "${job.id}" does not pass firm limits for unattended selection.`);
+        }
+        const cvAndRules = evaluateUnattendedCvAndRuleGates({
+          home,
+          config,
+          jobsDoc,
+          appsDoc,
+          pendingDoc,
+          job,
+          profile,
+          cvDecision: current,
+          firmLimits,
+          description,
+          now,
+        });
+        if (cvAndRules.cvAutoIssue || cvAndRules.unknownRulesIssue) {
+          if (cvRecomputed && !dryRun) writeDocument(home, 'jobs', jobsDoc);
+          const reasons = [cvAndRules.cvAutoIssue, cvAndRules.unknownRulesIssue].filter(Boolean).join(' ');
+          throw new UserError(reasons);
         }
       }
     } else if (unattended === true) {

@@ -3,7 +3,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import tls from 'node:tls';
 import { selectJobs, selectJobsInDocs } from './applications.mjs';
-import { evaluateGates, isGreenhouseFormUnsupported, listPending, readyApply } from './apply.mjs';
+import { evaluateGates, evaluateUnattendedCvAndRuleGates, isGreenhouseFormUnsupported, listPending, readyApply } from './apply.mjs';
 import {
   activeSitePauses,
   capToday,
@@ -973,11 +973,11 @@ function firmLimitUnknownReasons(firmLimits) {
 
 function classifyQueuedJob(home, job, { config, profilesDoc, jobsDoc, appsDoc, pendingDoc, priorities = null, heldKeySet, isRouteRejected, rejectedContractLookup = null, now, timeZone }) {
   if (jobIdentityKeys(job).some((k) => heldKeySet.has(k))) return { bucket: 'held', routeSource: null, evaluation: null };
-  if (job.selectedBy === 'manual' || unattendedApplyRoute(job, config, { isRouteRejected }) === null) return { bucket: 'manual', routeSource: null, evaluation: null };
+  if ((job.selectedBy === 'manual' && !job.userPick) || unattendedApplyRoute(job, config, { isRouteRejected }) === null) return { bucket: 'manual', routeSource: null, evaluation: null };
   const evaluation = evaluateGates({ home, config, profilesDoc, jobsDoc, appsDoc, pendingDoc, job, mode: 'auto', now, timeZone, ignorePacing: true, priorities });
   const gateMap = new Map(evaluation.gates.map((g) => [g.gate, g]));
   if (BLOCKED_CHECK_GATES.some((name) => gateMap.get(name)?.ok === false)) return { bucket: 'blocked', routeSource: evaluation.route.source, evaluation };
-  if (evaluation.firmLimits.hasFailure || evaluation.firmLimits.hasUnknown) return { bucket: 'blocked', routeSource: evaluation.route.source, evaluation };
+  if (evaluation.firmLimits.hasFailure || (evaluation.firmLimits.hasUnknown && !evaluation.unattendedUnknownsCovered)) return { bucket: 'blocked', routeSource: evaluation.route.source, evaluation };
   if (evaluation.route.source === 'linkedin' && (gateMap.get('form')?.ok === false || evaluation.form?.progress === 'partial')) {
     return { bucket: 'blocked', routeSource: evaluation.route.source, evaluation };
   }
@@ -990,7 +990,7 @@ function classifyQueuedJob(home, job, { config, profilesDoc, jobsDoc, appsDoc, p
   }
   if (isUnread) {
     const cv = evaluation.cvDecision;
-    if (!cv || cv.action !== 'use' || (cv.overlapPercent ?? 0) < UNATTENDED_MATCH_PERCENT || cv.needsReview === true || cv.unverifiedExternalCandidate === true) {
+    if (!cv || cv.action !== 'use' || evaluation.cvAutoBlocked) {
       return { bucket: 'blocked', routeSource: evaluation.route.source, evaluation };
     }
   }
@@ -1224,11 +1224,13 @@ function runShortlistPicker(home, { max = null, profileIds = [], now = new Date(
   const preGateCandidates = [];
   for (const job of allJobs.filter(isNewJob)) {
     const description = readDescriptionText(home, job);
-    if (!unattendedRoute(job) || description === null) continue;
+    const route = unattendedRoute(job);
+    if (!route || description === null) continue;
+    const site = route.source ?? job.source ?? null;
     const decision = currentCvDecision(job, { home, profilesDoc });
     if (!decision) continue;
     if (VARIANT_ACTIONS.has(decision.action)) {
-      const ruleIssue = decidedRuleIssue(job, decision, profiles, { description, priorities });
+      const ruleIssue = decidedRuleIssue(job, decision, profiles, { description, priorities, site });
       if (ruleIssue) {
         count(skipped, 'firm-limits');
         addExcluded(job, 'firm-limits', ruleIssue);
@@ -1240,7 +1242,7 @@ function runShortlistPicker(home, { max = null, profileIds = [], now = new Date(
       continue;
     }
     if (decision.action === 'hold') {
-      const ruleIssue = decidedRuleIssue(job, decision, profiles, { description, priorities });
+      const ruleIssue = decidedRuleIssue(job, decision, profiles, { description, priorities, site });
       if (ruleIssue) {
         count(skipped, 'firm-limits');
         addExcluded(job, 'firm-limits', ruleIssue);
@@ -1256,8 +1258,45 @@ function runShortlistPicker(home, { max = null, profileIds = [], now = new Date(
       addExcluded(job, 'cv', 'CV decision action is not use.');
       continue;
     }
-    if (decision.needsReview === true || decision.unverifiedExternalCandidate === true || (Array.isArray(decision.missingMustHaves) && decision.missingMustHaves.length > 0)) {
-      const ruleIssue = decidedRuleIssue(job, decision, profiles, { description, priorities });
+    const profile = decision.profileId
+      ? profiles.find((item) => item && item.id === decision.profileId && item.cvId === decision.cvId)
+      : (job.userPick?.profileId
+          ? profiles.find((item) => item && item.id === job.userPick.profileId && item.cvId === decision.cvId)
+          : null) ?? profiles.find((item) => item && item.cvId === decision.cvId);
+    const overlap = typeof decision.overlapPercent === 'number' ? decision.overlapPercent : 0;
+    let pickCvGate = null;
+    if (job.userPick && profile) {
+      const firmLimits = evaluateFirmLimits({
+        job,
+        profile,
+        description,
+        priorities,
+        applicantLocation: applicantOf(config)?.location ?? null,
+        now,
+        timeZone,
+        site,
+      });
+      pickCvGate = evaluateUnattendedCvAndRuleGates({
+        home,
+        config,
+        jobsDoc,
+        appsDoc,
+        pendingDoc,
+        job,
+        profile,
+        cvDecision: decision,
+        firmLimits,
+        description,
+        now,
+        timeZone,
+      });
+    }
+    const hasMissingMustHaves = Array.isArray(decision.missingMustHaves) && decision.missingMustHaves.length > 0;
+    const reviewBlocked = decision.unverifiedExternalCandidate === true
+      || hasMissingMustHaves
+      || (decision.needsReview === true && !(pickCvGate?.userPick && pickCvGate.cvAutoIssue === null));
+    if (reviewBlocked) {
+      const ruleIssue = decidedRuleIssue(job, decision, profiles, { description, priorities, site });
       if (ruleIssue) {
         count(skipped, 'firm-limits');
         addExcluded(job, 'firm-limits', ruleIssue);
@@ -1268,15 +1307,11 @@ function runShortlistPicker(home, { max = null, profileIds = [], now = new Date(
       addExcluded(job, 'needs-review', reviewReasonsOf(decision).join(' '));
       continue;
     }
-    const overlap = typeof decision.overlapPercent === 'number' ? decision.overlapPercent : 0;
-    if (overlap < UNATTENDED_MATCH_PERCENT) {
+    if (overlap < UNATTENDED_MATCH_PERCENT && !(pickCvGate?.userPick && pickCvGate.cvAutoIssue === null)) {
       count(skipped, 'low-match');
       addExcluded(job, 'low-match', `CV match overlap ${overlap}% is below ${UNATTENDED_MATCH_PERCENT}%.`);
       continue;
     }
-    const profile = decision.profileId
-      ? profiles.find((item) => item && item.id === decision.profileId && item.cvId === decision.cvId)
-      : profiles.find((item) => item && item.cvId === decision.cvId);
     if (!profile || (onlyProfiles.length > 0 && !onlyProfiles.includes(profile.id))) {
       count(skipped, 'profile');
       addExcluded(job, 'profile', 'Job does not match requested search profile.');
@@ -1307,7 +1342,7 @@ function runShortlistPicker(home, { max = null, profileIds = [], now = new Date(
       addExcluded(job, reasonKey, evaluation.firmLimits.failures.map((item) => item.reason).filter(Boolean).join(' '));
       continue;
     }
-    if (evaluation.firmLimits.hasUnknown) {
+    if (evaluation.firmLimits.hasUnknown && !evaluation.unattendedUnknownsCovered) {
       count(skipped, 'needs-review');
       const extraReasons = firmLimitUnknownReasons(evaluation.firmLimits);
       if (needsReview.length < MAX_LISTED) {
@@ -2222,24 +2257,50 @@ export function reportAutopilot(home, { since = null, now = new Date().toISOStri
     .filter(isNewJob)
     .map((job) => {
       const description = readDescriptionText(home, job);
-      if (unattendedApplyRoute(job, config, { isRouteRejected }) === null || description === null) return null;
+      const route = unattendedApplyRoute(job, config, { isRouteRejected });
+      if (route === null || description === null) return null;
+      const site = route.source ?? job.source ?? null;
       const resolved = resolveCvDecision(home, profilesDoc, job, { now });
       const decision = resolved.decision;
       if (!decision || (decision.action !== 'use' && decision.action !== 'hold')) return null;
-      if (decision.action === 'hold' || decision.needsReview === true || decision.unverifiedExternalCandidate === true || (Array.isArray(decision.missingMustHaves) && decision.missingMustHaves.length > 0)) {
-        if (decidedRuleIssue(job, decision, profileList, { description, priorities })) return null;
-        return reviewSummary(job, decision);
-      }
       const jobCompanyKey = companyKey(job.company);
       if (jobCompanyKey && blockedCompanies.has(jobCompanyKey)) return null;
-      if ((decision.overlapPercent ?? 0) >= UNATTENDED_MATCH_PERCENT) {
-        const profile = decision.profileId
-          ? profileList.find((item) => item && item.id === decision.profileId && item.cvId === decision.cvId)
-          : profileList.find((item) => item && item.cvId === decision.cvId);
-        if (profile) {
-          const firmLimits = evaluateFirmLimits({ job, profile, description, priorities, applicantLocation: applicantOf(config)?.location ?? null, now, timeZone });
+      const profile = decision.profileId
+        ? profileList.find((item) => item && item.id === decision.profileId && item.cvId === decision.cvId)
+        : (job.userPick?.profileId
+            ? profileList.find((item) => item && item.id === job.userPick.profileId && item.cvId === decision.cvId)
+            : null) ?? profileList.find((item) => item && item.cvId === decision.cvId);
+      const firmLimits = profile
+        ? evaluateFirmLimits({ job, profile, description, priorities, applicantLocation: applicantOf(config)?.location ?? null, now, timeZone, site })
+        : null;
+      const pickGate = profile && job.userPick && decision.action === 'use'
+        ? evaluateUnattendedCvAndRuleGates({
+            home,
+            config,
+            jobsDoc,
+            appsDoc,
+            pendingDoc,
+            job,
+            profile,
+            cvDecision: decision,
+            firmLimits,
+            description,
+            now,
+            timeZone,
+          })
+        : null;
+      if (decision.action === 'hold' || decision.needsReview === true || decision.unverifiedExternalCandidate === true || (Array.isArray(decision.missingMustHaves) && decision.missingMustHaves.length > 0)) {
+        if (decidedRuleIssue(job, decision, profileList, { description, priorities, site })) return null;
+        if (pickGate?.userPick && pickGate.cvAutoIssue === null && pickGate.unknownRulesIssue === null) {
+          const roleRepostReasons = reviewAutomaticCandidate(home, job, { description, rejectedContractLookup });
+          return roleRepostReasons.length > 0 ? reviewSummary(job, decision, roleRepostReasons) : null;
+        }
+        return reviewSummary(job, decision);
+      }
+      if ((decision.overlapPercent ?? 0) >= UNATTENDED_MATCH_PERCENT || (pickGate?.userPick && pickGate.cvAutoIssue === null)) {
+        if (firmLimits) {
           if (firmLimits.hasFailure) return null;
-          if (firmLimits.hasUnknown) {
+          if (firmLimits.hasUnknown && !(pickGate?.userPick && pickGate.unknownRulesIssue === null)) {
             const extraReasons = firmLimitUnknownReasons(firmLimits);
             return reviewSummary(job, decision, extraReasons);
           }

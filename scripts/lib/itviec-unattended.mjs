@@ -14,21 +14,15 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  UNATTENDED_MATCH_PERCENT,
   abortApply,
   addHold,
   createItviecAttendedContext,
-  evaluateSharedGates,
-  heldEntry,
+  evaluateUnattendedGates,
   parseAutoReview,
   submissionDir,
-  unattendedMatchIssue,
   writePrivateJson,
 } from './apply.mjs';
 import {
-  allowance,
-  normalizeLimits,
-  submittedRecords,
   systemTimeZone,
 } from './apply-limits.mjs';
 import { assertNoOpenBrowserApply, parseLiveAccount, readAppsSync } from './browser-apply.mjs';
@@ -1117,38 +1111,6 @@ export async function startItviecUnattended(home, jobId, {
 
     assertNoOpenBrowserApply(home);
 
-    const shared = evaluateSharedGates({
-      home,
-      config,
-      profilesDoc,
-      jobsDoc,
-      appsDoc,
-      pendingDoc,
-      job,
-      allowSameCompany: false,
-      now,
-      timeZone,
-      allowUnknownWorkType: false,
-      allowFirmLimits: false,
-      pdfSizeCheck: (pdfBytes) => (pdfBytes > ITVIEC_MAX_PDF_BYTES ? `ITviec takes CV files up to 3 MB; this PDF is ${(pdfBytes / 1048576).toFixed(1)} MB.` : null),
-    });
-
-    const hold = heldEntry(pendingDoc, shared.keys);
-    if (hold) {
-      throw new UserError(`cv-apply stopped on ${job.id} at ${hold.at} (${hold.kind}: ${hold.reason}) and left it for the user; apply with the user, or clear the hold with apply itviec-unattended retry ${job.id}.`);
-    }
-
-    const cvAutoIssue = unattendedMatchIssue(shared.cvDecision, UNATTENDED_MATCH_PERCENT);
-    if (cvAutoIssue) {
-      throw new UserError(cvAutoIssue);
-    }
-    if (shared.firmLimits.hasUnknown) {
-      throw new UserError(`Unattended ITviec applying stopped on unknown job rules: ${shared.firmLimits.unknowns.map((item) => item.reason).filter(Boolean).join(' ')}`);
-    }
-    if (shared.jobCopyIssue) {
-      throw new UserError(shared.jobCopyIssue);
-    }
-
     const probeCtx = createItviecAttendedContext({
       jobId: job.id,
       runId: resolvedRunId,
@@ -1158,33 +1120,28 @@ export async function startItviecUnattended(home, jobId, {
       url: route.url,
       mode: 'auto',
     });
-    const limits = allowance({
+    const unattendedResult = evaluateUnattendedGates({
+      home,
       config,
-      limits: normalizeLimits(pendingDoc?.limits),
-      records: submittedRecords(appsDoc?.applications, pendingDoc?.pending),
-      source: 'itviec',
+      profilesDoc,
+      jobsDoc,
+      appsDoc,
+      pendingDoc,
+      job,
+      route,
+      allowSameCompany: false,
       now,
       timeZone,
       ignorePacing: false,
       itviecContext: probeCtx,
+      formBundle: null,
+      pdfSizeCheck: (pdfBytes) => (pdfBytes > ITVIEC_MAX_PDF_BYTES ? `ITviec takes CV files up to 3 MB; this PDF is ${(pdfBytes / 1048576).toFixed(1)} MB.` : null),
     });
-
-    const gates = [
-      shared.jobGate,
-      shared.workTypeGate,
-      shared.firmLimitsGate,
-      shared.cvGate,
-      shared.pdfGate,
-      shared.applicantGate,
-      shared.blocklistGate,
-      shared.duplicateGate,
-      shared.companyGate,
-      { gate: 'limits', ok: limits.ok, reason: limits.ok ? null : limits.reasons.join(' ') },
-    ];
-    const failed = gates.filter((g) => !g.ok);
+    const failed = unattendedResult.gates.filter((g) => !g.ok);
     if (failed.length > 0) {
       throw new UserError(failed.map((g) => g.reason).filter(Boolean).join(' '));
     }
+    const { shared } = unattendedResult;
 
     const missingCheck = checkItviecKnownMissingAnswers(home, job.id, { routeId: route.id });
     if (missingCheck.blockingMissing.length > 0) {

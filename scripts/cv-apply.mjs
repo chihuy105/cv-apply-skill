@@ -108,6 +108,7 @@ import { createLinkedInBrowser } from './lib/linkedin-browser.mjs';
 import { decideCvForJob, matchCvTags } from './lib/cv-match.mjs';
 import { readJobTags } from './lib/job-tags.mjs';
 import { approveJobGaps, removeJobGapApproval, showJobGapApproval } from './lib/gap-approval.mjs';
+import { previewUserPick, recordUserPick, removeUserPick, showUserPick } from './lib/user-pick.mjs';
 import { answerQuestion, forgetQuestion, forgetStandardAnswer, listQuestions, listStandardAnswers, searchOptions, setStandardAnswer } from './lib/questions.mjs';
 import { DEFAULT_MAX_WRITES, recordSync, syncAnswers, unbindSync } from './lib/answer-sync.mjs';
 import { generatePdf, readGeneratedPdf } from './lib/pdf.mjs';
@@ -172,6 +173,9 @@ const USAGE = `Usage: cv-apply <command>
   job approve <jobId> --profile <id> [--accept-skill <skill>]... [--accept-rule <ruleKey>]... --confirmed
   job approve show <jobId>
   job approve remove <jobId>
+  job pick <jobId> [--profile <id>] [--confirm-holds <holdsSha256>]
+  job pick show <jobId>
+  job pick remove <jobId>
   job unselect <jobId>...
   job work-type <jobId> <onsite|hybrid|remote> --confirmed [--override-page]  (confirm one job's work type by hand after checking its page)
   job reject <jobId> [--reason <reason>] [--note <text>]  (marks a job skipped and learns optional feedback; never hides future jobs)
@@ -566,6 +570,9 @@ async function run(argv) {
   if ((values['accept-skill'] !== undefined || values['accept-rule'] !== undefined) && !(command === 'job' && sub === 'approve' && rest.length === 1 && rest[0] !== 'show' && rest[0] !== 'remove')) {
     throw new UserError('--accept-skill and --accept-rule apply only to job approve <jobId>.');
   }
+  if (values['confirm-holds'] !== undefined && !(command === 'job' && sub === 'pick' && rest.length === 1 && rest[0] !== 'show' && rest[0] !== 'remove')) {
+    throw new UserError('--confirm-holds applies only to job pick <jobId>.');
+  }
   if (values['allow-gap-approval'] === true && !((command === 'job' && sub === 'select' && rest.length > 0) || (command === 'apply' && sub === 'prepare' && rest.length === 1))) {
     throw new UserError('--allow-gap-approval applies only to job select and apply prepare <jobId>.');
   }
@@ -844,6 +851,32 @@ async function run(argv) {
             acceptedRules: acceptedRules ?? [],
             confirmed: values.confirmed === true,
           }));
+          return 0;
+        }
+      }
+      if (sub === 'pick') {
+        if (rest.length === 2 && rest[0] === 'show') {
+          if (values.profile !== undefined) throw new UserError('job pick show does not accept --profile.');
+          print(showUserPick(home, rest[1]));
+          return 0;
+        }
+        if (rest.length === 2 && rest[0] === 'remove') {
+          if (values.profile !== undefined) throw new UserError('job pick remove does not accept --profile.');
+          print(removeUserPick(home, rest[1]));
+          return 0;
+        }
+        if (rest.length === 1) {
+          const profiles = values.profile ?? [];
+          if (profiles.length > 1) throw new UserError('job pick takes at most one --profile <id>.');
+          if (values['confirm-holds'] !== undefined) {
+            print(recordUserPick(home, rest[0], {
+              profileId: profiles[0] ?? null,
+              confirmHolds: values['confirm-holds'],
+              scheduledRun,
+            }));
+          } else {
+            print(previewUserPick(home, rest[0], { profileId: profiles[0] ?? null }));
+          }
           return 0;
         }
       }
