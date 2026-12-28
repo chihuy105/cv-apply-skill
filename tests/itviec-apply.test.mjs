@@ -9681,6 +9681,89 @@ test('unattended ITviec hook state machine: hook-probe, HOOK_PROBE, silent uploa
         const submittedTimeoutOut = buildOutcomeFromHookState(ctx.policy, { state: { submitted: true, phase: 'submit_dispatched' } }, { outerTimedOut: true });
         assert.equal(submittedTimeoutOut.outcome, 'unconfirmed');
         assert.equal(submittedTimeoutOut.pendingPreserved, true);
+
+        const reviewFailedOut = buildOutcomeFromHookState(ctx.policy, { state: { phase: 'stopped', failedChecks: ['review-failed'], stopReason: 'Mismatch' } });
+        assert.equal(reviewFailedOut.outcome, 'stopped');
+        assert.equal(reviewFailedOut.kind, 'review-failed');
+      } finally {
+        try {
+          releaseApplyLock(home, job.id, NOW, { runId: ctx.lock.runId, lockId: ctx.lock.lockId });
+        } catch {}
+        rmSync(ctx.dir, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 4. Unattended INSPECT_FORM missing-answers names exact job and exact question text in notification, stopReason, askUser, and next
+  {
+    const { dir, home, job } = createItviecHome({ withConsent: false });
+    try {
+      updateDocument(home, 'config', (cfg) => {
+        enableItviecUnattended(cfg, true, NOW);
+        return cfg;
+      });
+      const ctx = buildPolicyFixture({
+        home,
+        job,
+        runId: 'run-unatt-missing-q',
+        extraPolicy: {
+          mode: 'unattended',
+          probeNonce: 'np-miss',
+          expiresAt: '2099-01-01T00:00:00.000Z',
+          jobTitle: job.title,
+          company: job.company,
+        },
+      });
+      try {
+        const notifications = [];
+        let s = 0;
+        const rh = (ph, pay) => runItviecApplyHook({
+          phase: ph,
+          stdinText: JSON.stringify(pay),
+          env: { CV_APPLY_ITVIEC_APPLY_POLICY: ctx.policyPath },
+          nowMs: () => Date.parse(NOW) + ++s * 1000,
+          notify: (n) => notifications.push(n),
+        });
+        rh('pre', { session_id: 's-miss', tool_use_id: 'pr', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 0, text: ITVIEC_APPLY_MARKERS.HOOK_PROBE } });
+        rh('pre', { session_id: 's-miss', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true } });
+        rh('post', { session_id: 's-miss', tool_use_id: '1', tool_name: 'mcp__claude-in-chrome__tabs_context_mcp', tool_input: { createIfEmpty: true }, tool_response: {} });
+        rh('pre', { session_id: 's-miss', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {} });
+        rh('post', { session_id: 's-miss', tool_use_id: '2', tool_name: 'mcp__claude-in-chrome__tabs_create_mcp', tool_input: {}, tool_response: { tabId: 42 } });
+        rh('pre', { session_id: 's-miss', tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: JOB_URL } });
+        rh('post', { session_id: 's-miss', tool_use_id: '3', tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { tabId: 42, url: JOB_URL }, tool_response: {} });
+        const p4 = rh('pre', { session_id: 's-miss', tool_use_id: '4', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.INSPECT_JOB } });
+        rh('post', { session_id: 's-miss', tool_use_id: '4', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: p4.hookSpecificOutput.updatedInput, tool_response: scriptResponse({ url: JOB_URL, mode: 'inline-form' }) });
+        const p5 = rh('pre', { session_id: 's-miss', tool_use_id: '5', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: { action: 'javascript_exec', tabId: 42, text: ITVIEC_APPLY_MARKERS.INSPECT_FORM } });
+        const formPayload = makeInspectFormPayload({
+          url: JOB_URL,
+          controls: [
+            ...makeInspectFormPayload({ url: JOB_URL }).controls,
+            { key: 'relocation_q', name: 'relocation_q', id: 'relocation_q', tag: 'select', type: 'select-one', label: 'Can you relocate to Da Nang?', required: true, options: ['Yes', 'No'], value: '' },
+          ],
+        });
+        const inspectPost = rh('post', { session_id: 's-miss', tool_use_id: '5', tool_name: 'mcp__claude-in-chrome__javascript_tool', tool_input: p5.hookSpecificOutput.updatedInput, tool_response: scriptResponse(formPayload) });
+
+        assert.equal(notifications.length, 1);
+        assert.match(notifications[0].message, /Can you relocate to Da Nang\?/);
+        assert.equal(notifications[0].jobTitle, 'Senior NodeJS Engineer');
+        assert.equal(notifications[0].company, 'Acme Tech');
+        assert.match(inspectPost.systemMessage, /Senior NodeJS Engineer/);
+        assert.match(inspectPost.systemMessage, /Acme Tech/);
+        assert.match(inspectPost.systemMessage, /Can you relocate to Da Nang\?/);
+
+        const stMiss = JSON.parse(readFileSync(ctx.stateFile, 'utf8'));
+        const outMiss = buildOutcomeFromHookState(ctx.policy, { state: stMiss });
+        assert.equal(outMiss.outcome, 'missing-answers');
+        assert.equal(outMiss.jobTitle, 'Senior NodeJS Engineer');
+        assert.equal(outMiss.company, 'Acme Tech');
+        assert.match(outMiss.askUser, /Senior NodeJS Engineer at Acme Tech/);
+        assert.match(outMiss.askUser, /Can you relocate to Da Nang\?/);
+        assert.match(outMiss.askUser, /Yes, No/);
+        assert.match(outMiss.next, /Senior NodeJS Engineer at Acme Tech/);
+        assert.match(outMiss.next, /Can you relocate to Da Nang\?/);
+        assert.match(outMiss.next, /apply itviec-unattended retry/);
       } finally {
         try {
           releaseApplyLock(home, job.id, NOW, { runId: ctx.lock.runId, lockId: ctx.lock.lockId });

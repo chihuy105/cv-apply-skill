@@ -21,7 +21,7 @@ import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { isatty } from 'node:tty';
 import { fileURLToPath } from 'node:url';
 import { markJobClosed } from './applications.mjs';
-import { sendNotification } from './notify.mjs';
+import { MAX_NOTIFY_MESSAGE, sendNotification } from './notify.mjs';
 import {
   DIALOG_OUTLINE_FILE,
   ITVIEC_MAX_PDF_BYTES,
@@ -138,6 +138,7 @@ import {
 } from './store.mjs';
 import { MIN_CLAUDE_VERSION, claudeSupported } from './schedule.mjs';
 import { looksLikeCheck } from './vn-boards.mjs';
+export { assertSafeDirectory, assertSafeFile };
 
 export const ITVIEC_APPLY_TIMEOUT_MS = 10 * 60 * 1000;
 export const ITVIEC_APPLY_STARTUP_TIMEOUT_MS = 30 * 1000;
@@ -812,6 +813,77 @@ function clipWithoutSplittingSurrogate(text, max) {
     }
   }
   return text.slice(0, end);
+}
+
+function truncateCodePointsEllipsis(text, maxLength) {
+  if (maxLength <= 0) return '';
+  const chars = Array.from(String(text ?? ''));
+  if (chars.length <= maxLength) return chars.join('');
+  if (maxLength <= 3) return chars.slice(0, maxLength).join('');
+  return `${chars.slice(0, maxLength - 3).join('').trimEnd()}...`;
+}
+
+export function formatItviecJobLabel({ jobId = null, jobTitle = null, company = null } = {}) {
+  const cleanTitle = typeof jobTitle === 'string' ? cleanTextLine(jobTitle, 120) : '';
+  const cleanCompany = typeof company === 'string' ? cleanTextLine(company, 80) : '';
+  const cleanId = typeof jobId === 'string' ? cleanTextLine(jobId, 80) : '';
+  if (cleanTitle && cleanCompany) return `${cleanTitle} at ${cleanCompany}`;
+  if (cleanTitle) return cleanTitle;
+  if (cleanCompany) return cleanCompany;
+  return cleanId || 'ITviec job';
+}
+
+export function formatItviecMissingAnswersNotification({ jobId = null, jobTitle = null, company = null, questions = [] } = {}) {
+  const cleanTitle = typeof jobTitle === 'string' ? cleanTextLine(jobTitle, 200) : '';
+  const cleanCompany = typeof company === 'string' ? cleanTextLine(company, 200) : '';
+  const compactTitle = cleanTitle ? truncateCodePointsEllipsis(cleanTitle, 32) : '';
+  const compactCompany = cleanCompany ? truncateCodePointsEllipsis(cleanCompany, 24) : '';
+  const cleanId = typeof jobId === 'string' ? cleanTextLine(jobId, 60) : '';
+  const labels = (Array.isArray(questions) ? questions : [])
+    .map((q) => cleanTextLine(q?.label || '', 120))
+    .filter(Boolean);
+  const questionList = labels.length > 0 ? labels : ['Required question'];
+  const hasJobDetail = Boolean(compactTitle || compactCompany);
+  const idPart = !hasJobDetail && cleanId ? ` for ${cleanId}` : '';
+  const rawMessage = questionList.length === 1
+    ? `Answer needed${idPart}: "${questionList[0]}"`
+    : `Answers needed (${questionList.length})${idPart}: ${questionList.map((label) => `"${label}"`).join('; ')}`;
+  let suffixLen = 0;
+  if (compactTitle && compactCompany) {
+    suffixLen = Array.from(` (${compactTitle} at ${compactCompany})`).length;
+  } else if (compactTitle) {
+    suffixLen = Array.from(` (${compactTitle})`).length;
+  } else if (compactCompany) {
+    suffixLen = Array.from(` (${compactCompany})`).length;
+  }
+  const maxMessageLen = Math.max(24, MAX_NOTIFY_MESSAGE - suffixLen);
+  return {
+    message: truncateCodePointsEllipsis(rawMessage, maxMessageLen),
+    company: compactCompany || null,
+    jobTitle: compactTitle || null,
+  };
+}
+
+export function formatItviecMissingAnswersAsk({ jobId = null, jobTitle = null, company = null, questions = [] } = {}) {
+  const jobLabel = formatItviecJobLabel({ jobId, jobTitle, company });
+  const cleanId = typeof jobId === 'string' ? cleanTextLine(jobId, 80) : '';
+  const jobHeader = cleanId && jobLabel !== cleanId ? `${jobLabel} (${cleanId})` : jobLabel;
+  const items = (Array.isArray(questions) ? questions : [])
+    .filter(Boolean)
+    .map((q) => {
+      const label = cleanTextLine(q.label || q.fieldKey || 'Required question', 200);
+      const opts = Array.isArray(q.options)
+        ? q.options.map((o) => cleanTextLine(o, 80)).filter(Boolean)
+        : [];
+      const optSuffix = opts.length > 0
+        ? ` [options: ${opts.slice(0, 12).join(', ')}${opts.length > 12 ? ', ...' : ''}]`
+        : '';
+      return `- "${label}"${optSuffix}`;
+    });
+  if (items.length === 0) {
+    return `ITviec job ${jobHeader} needs saved answers before applying.`;
+  }
+  return `ITviec job ${jobHeader} needs saved answer(s) before applying:\n${items.join('\n')}`;
 }
 
 function normalizeControlTokens(text) {
@@ -5924,11 +5996,35 @@ export function runItviecApplyHook({
               }
               if (plan.ready !== true) {
                 const failedGates = (Array.isArray(plan.gates) ? plan.gates : []).filter((g) => !g.ok);
-                const missingSafe = (Array.isArray(plan.missing) ? plan.missing : []).filter((m) => m.required);
+                const sanitizedOptionsByKey = new Map(
+                  [
+                    ...(Array.isArray(prepared.sanitized?.fields) ? prepared.sanitized.fields : []),
+                    ...(Array.isArray(prepared.sanitized?.standard) ? prepared.sanitized.standard : []),
+                  ]
+                    .filter((f) => f && f.fieldKey && Array.isArray(f.options) && f.options.length > 0)
+                    .map((f) => [f.fieldKey, f.options]),
+                );
+                const missingSafe = (Array.isArray(plan.missing) ? plan.missing : [])
+                  .filter((m) => m.required)
+                  .map((m) => {
+                    if (Array.isArray(m.options) && m.options.length > 0) return m;
+                    const opts = m.fieldKey ? sanitizedOptionsByKey.get(m.fieldKey) : null;
+                    return opts ? { ...m, options: opts } : m;
+                  });
+                const jobLabel = formatItviecJobLabel({
+                  jobId: policy.jobId,
+                  jobTitle: policy.jobTitle,
+                  company: policy.company,
+                });
                 next.phase = 'stopped';
                 next.missingQuestions = missingSafe;
                 next.stopReason = missingSafe.length > 0
-                  ? `Missing required answer(s): ${missingSafe.map((m) => cleanTextLine(m.label, 200)).join(', ')}. Answer safe questions with question list --job ${policy.jobId} and question answer (or question standard set) before retrying.`
+                  ? `Missing required answer(s) for ${jobLabel} (${policy.jobId}): ${missingSafe.map((m) => {
+                    const opts = Array.isArray(m.options) && m.options.length > 0
+                      ? ` [options: ${m.options.slice(0, 12).map((o) => cleanTextLine(o, 80)).filter(Boolean).join(', ')}${m.options.length > 12 ? ', ...' : ''}]`
+                      : '';
+                    return `"${cleanTextLine(m.label, 200)}"${opts}`;
+                  }).join('; ')}. Answer safe questions with question list --job ${policy.jobId} and question answer (or question standard set) before retrying.`
                   : failedGates.map((g) => g.reason).filter(Boolean).join(' ') || 'Apply gates did not pass.';
                 const check = missingSafe.length > 0 ? 'missing-required-answers' : 'apply-gates';
                 const count = missingSafe.length > 0 ? missingSafe.length : failedGates.length;
@@ -5939,10 +6035,20 @@ export function runItviecApplyHook({
                   rawOutline: payload.outline,
                   nowIso,
                 });
-                emitUnattendedNotifyOnce(
-                  next,
-                  missingSafe.length > 0 ? 'ITviec job needs a saved answer; stopped' : 'ITviec job stopped on apply gates',
-                );
+                if (missingSafe.length > 0) {
+                  const notif = formatItviecMissingAnswersNotification({
+                    jobId: policy.jobId,
+                    jobTitle: policy.jobTitle,
+                    company: policy.company,
+                    questions: missingSafe,
+                  });
+                  emitUnattendedNotifyOnce(next, notif.message, {
+                    company: notif.company ?? undefined,
+                    jobTitle: notif.jobTitle ?? undefined,
+                  });
+                } else {
+                  emitUnattendedNotifyOnce(next, 'ITviec job stopped on apply gates');
+                }
                 writeState(next);
                 return { systemMessage: next.stopReason, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'Stop and close only your tab with tabs_close_mcp.' } };
               }
@@ -7163,16 +7269,35 @@ export function buildOutcomeFromHookState(policy, hookSnapshot, childExit = null
     };
   }
   if (Array.isArray(st?.missingQuestions) && st.missingQuestions.length > 0) {
+    const jobLabel = formatItviecJobLabel({
+      jobId: policy.jobId,
+      jobTitle: policy.jobTitle,
+      company: policy.company,
+    });
+    const questionLabels = st.missingQuestions
+      .map((q) => (q && typeof q.label === 'string' ? `"${cleanTextLine(q.label, 120)}"` : ''))
+      .filter(Boolean)
+      .join('; ');
+    const askUser = formatItviecMissingAnswersAsk({
+      jobId: policy.jobId,
+      jobTitle: policy.jobTitle,
+      company: policy.company,
+      questions: st.missingQuestions,
+    });
     return {
       ...base,
+      ...(policy.jobTitle ? { jobTitle: policy.jobTitle } : {}),
+      ...(policy.company ? { company: policy.company } : {}),
       exitCode: 3,
       outcome: 'missing-answers',
+      missingQuestions: st.missingQuestions,
       questions: st.missingQuestions,
+      askUser,
       ...diagnosticFields,
       reason: st.stopReason,
       pendingPreserved: false,
       next: isUnattended
-        ? `Ask the user the missing safe questions, save them with question list --job ${policy.jobId} and question answer (or question standard set), then run apply itviec-unattended start ${policy.jobId} again.`
+        ? `Ask the user for the missing answer(s) for ${jobLabel} (${policy.jobId}): ${questionLabels || 'required question(s)'}. Save them with question list --job ${policy.jobId} and question answer (or question standard set), clear the hold with apply itviec-unattended retry ${policy.jobId}, and run apply itviec-unattended start ${policy.jobId} again.`
         : `Ask the user the missing safe questions, save them with question list --job ${policy.jobId} and question answer (or question standard set), then run apply itviec ${policy.jobId} --live again.`,
     };
   }
@@ -7189,10 +7314,12 @@ export function buildOutcomeFromHookState(policy, hookSnapshot, childExit = null
     : (childExit?.timedOut
       ? `The interactive ITviec session timed out ${stepPhrase}; nothing was sent.${initTrustHint}`
       : `The interactive ITviec session ended ${stepPhrase}; nothing was sent.${initTrustHint}`);
+  const isReviewFailed = Array.isArray(st?.failedChecks) && st.failedChecks.includes('review-failed');
   return {
     ...base,
     exitCode: 3,
     outcome: 'stopped',
+    ...(isReviewFailed ? { kind: 'review-failed' } : {}),
     ...(sitePaused ? { sitePaused: true } : {}),
     ...diagnosticFields,
     reason: st?.stopReason || fallbackReason,
