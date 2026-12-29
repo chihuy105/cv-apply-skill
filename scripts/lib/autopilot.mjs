@@ -7,6 +7,7 @@ import { evaluateGates, evaluateUnattendedCvAndRuleGates, isGreenhouseFormUnsupp
 import {
   activeSitePauses,
   capToday,
+  capUsageText,
   countLinkedinUtcDay,
   effectiveCap,
   effectiveCaps,
@@ -97,7 +98,11 @@ function bucketCapOf(applyCap, bucket) {
   const fallback = applyCap && typeof applyCap === 'object' ? applyCap : {};
   const selected = bucket === 'linkedin' ? fallback.linkedin : fallback.otherSites;
   const source = selected && typeof selected === 'object' ? selected : fallback;
+  if (source.unlimited === true) {
+    return { dailyCap: Infinity, effectiveCap: Infinity, usedToday: Number.isFinite(source.usedToday) ? source.usedToday : 0, remainingToday: Infinity, unlimited: true };
+  }
   return {
+    unlimited: false,
     dailyCap: Number.isFinite(source.dailyCap) ? source.dailyCap : 0,
     effectiveCap: Number.isFinite(source.effectiveCap) ? source.effectiveCap : 0,
     usedToday: Number.isFinite(source.usedToday) ? source.usedToday : 0,
@@ -739,7 +744,7 @@ export function preflightAutopilot({ status, standard, network = null, profiles 
     const other = apply.cap.otherSites;
     info.push({
       id: 'cap-remaining',
-      reason: `Raw daily limits left today: LinkedIn ${li.remainingToday} of ${li.effectiveCap}, other sites ${other.remainingToday} of ${other.effectiveCap}.`,
+      reason: `Raw daily limits left today: LinkedIn ${li.remainingToday} of ${li.effectiveCap}, other sites ${other.unlimited === true ? 'no daily limit' : `${other.remainingToday} of ${other.effectiveCap}`}.`,
     });
   } else if (apply.cap && Number.isFinite(apply.cap.remainingToday)) {
     const cap = Number.isFinite(apply.cap.effectiveCap) ? apply.cap.effectiveCap : 0;
@@ -1580,7 +1585,7 @@ export function formatAutopilotPreview(preview) {
   const otherCap = cap.otherSites ?? cap;
   if (cap.linkedin && cap.otherSites) {
     lines.push(
-      `Today's limits: LinkedIn ${liCap.usedToday ?? 0} of ${liCap.effectiveCap ?? 0} used today (${liCap.remainingToday ?? 0} remaining); other job sites ${otherCap.usedToday ?? 0} of ${otherCap.effectiveCap ?? 0} used today (${otherCap.remainingToday ?? 0} remaining).`,
+      `Today's limits: LinkedIn ${capUsageText(liCap)}; other job sites ${capUsageText(otherCap)}.`,
     );
   } else if (cap.effectiveCap === 0) {
     lines.push("Today's limits: daily cap is 0 (0 remaining today).");
@@ -1601,7 +1606,7 @@ export function formatAutopilotPreview(preview) {
   if (hasLinkedInItems && li) {
     const halvedNote = li.halved ? ', halved after limit notice' : '';
     lines.push(
-      `LinkedIn: ${li.stage ?? 'week-1'} ramp (${li.usedToday ?? 0}/${li.ceiling ?? 0}/UTC day used, ${li.remainingToday ?? 0} remaining${halvedNote}); page-load budget ${li.pageLoads?.used ?? 0}/${li.pageLoads?.limit ?? 0} used (${li.pageLoads?.remaining ?? 0} left).`,
+      `LinkedIn: daily limit (${li.usedToday ?? 0}/${li.ceiling ?? 0}/UTC day used, ${li.remainingToday ?? 0} remaining${halvedNote}); page-load budget ${li.pageLoads?.used ?? 0}/${li.pageLoads?.limit ?? 0} used (${li.pageLoads?.remaining ?? 0} left).`,
     );
     if (li.off) {
       lines.push(`LinkedIn applying is turned off (${sanitizeLineText(li.off.reason)}).`);
@@ -2006,8 +2011,8 @@ export function previewAutopilot(home, { max = null, profileIds = [], now = new 
           : `Today's LinkedIn daily cap of ${cap.linkedin.effectiveCap} would be reached (${cap.linkedin.usedToday} already sent today + ${linkedinPlannedCount} earlier in today's list).`;
       } else if (linkedinRemaining <= 0) {
         deferReason = liUsed >= liCeil.ceiling
-          ? `Today's LinkedIn ${liCeil.stage} ramp limit of ${liCeil.ceiling}/day${halvedText} is already reached (${liUsed} sent today).`
-          : `Today's LinkedIn ${liCeil.stage} ramp limit of ${liCeil.ceiling}/day${halvedText} would be reached (${liUsed} already sent today + ${linkedinPlannedCount} earlier in today's list).`;
+          ? `Today's LinkedIn daily limit of ${liCeil.ceiling}/day${halvedText} is already reached (${liUsed} sent today).`
+          : `Today's LinkedIn daily limit of ${liCeil.ceiling}/day${halvedText} would be reached (${liUsed} already sent today + ${linkedinPlannedCount} earlier in today's list).`;
       } else if (linkedinPagesRemaining < neededPages) {
         deferReason = `Today's cautious LinkedIn page-load budget (${liAccess.pageLoads.limit}/UTC day, ${linkedinPagesRemaining} left) does not have ${neededPages} page loads remaining.`;
       }

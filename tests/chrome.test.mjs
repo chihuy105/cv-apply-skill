@@ -421,7 +421,7 @@ test('discover detail ingest saves descriptions and apply details into the same 
   assert.equal(exitCode, 0);
   assert.equal(summary.id, runId);
   assert.deepEqual(summary.descriptions.jobPages, {
-    limit: 10,
+    limit: 7,
     opened: 3,
     saved: 3,
     failed: 0,

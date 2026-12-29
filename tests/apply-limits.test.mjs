@@ -7,6 +7,7 @@ import {
   allowance,
   assertItviecAttendedContext,
   capBucketOf,
+  capText,
   capToday,
   countLinkedinUtcDay,
   countLocalDay,
@@ -71,65 +72,60 @@ test('applications the user sent in their own browser count toward the daily lim
   assert.equal(capToday({ autoSubmit: { linkedinDailyCap: 4, otherSitesDailyCap: 10 } }, records, now, tz, { bucket: 'linkedin' }).remainingToday, 3);
 });
 
-test('effectiveCap applies ceiling of 10 without mutating stored cap and handles missing autoSubmit', () => {
+test('effectiveCap applies ceiling of 10 (4 for LinkedIn) without mutating stored cap, handles missing autoSubmit and unlimited other sites', () => {
   assert.deepEqual(effectiveCap({ autoSubmit: { dailyCap: 25 } }), {
     dailyCap: 25,
     effectiveCap: 10,
     ceiling: 10,
     ceilingApplied: true,
+    unlimited: false,
   });
   assert.deepEqual(effectiveCap({ autoSubmit: { dailyCap: 3 } }), {
     dailyCap: 3,
     effectiveCap: 3,
     ceiling: 10,
     ceilingApplied: false,
+    unlimited: false,
   });
   assert.deepEqual(effectiveCap({}), {
     dailyCap: 0,
     effectiveCap: 0,
     ceiling: 10,
     ceilingApplied: false,
+    unlimited: false,
   });
+  assert.equal(effectiveCap({ autoSubmit: { dailyCap: 9, linkedinDailyCap: 9 } }, 'linkedin').effectiveCap, 4);
+  assert.equal(effectiveCap({ autoSubmit: { dailyCap: 9, linkedinDailyCap: 9 } }, 'linkedin').ceilingApplied, true);
+  const unlimited = effectiveCap({ autoSubmit: { dailyCap: 4, linkedinDailyCap: 4, otherSitesDailyCap: 'unlimited' } }, 'other');
+  assert.equal(unlimited.unlimited, true);
+  assert.equal(unlimited.effectiveCap, Infinity);
+  assert.equal(capText(unlimited), 'no limit');
+  assert.equal(effectiveCap({ autoSubmit: { dailyCap: 4, linkedinDailyCap: 'unlimited' } }, 'linkedin').effectiveCap, 0);
 });
 
-test('linkedinCeiling computes week-1, week-2, full stages, 4-day cap, and 7-day halving', () => {
-  const noAnchor = normalizeLimits({});
-  assert.deepEqual(linkedinCeiling(noAnchor, '2026-12-01T10:00:00.000Z'), {
-    ceiling: 2,
-    stage: 'week-1',
+test('linkedinCeiling is a fixed 4 a day with no ramp and halves for 7 days after a limit notice', () => {
+  const plain = normalizeLimits({});
+  assert.deepEqual(linkedinCeiling(plain, '2026-12-01T10:00:00.000Z'), {
+    ceiling: 4,
+    stage: 'daily',
     halved: false,
     halvedUntil: null,
   });
-
-  const week1 = normalizeLimits({
-    linkedin: {
-      rampStartedAt: '2026-12-01T10:00:00.000Z',
-      week1Days: ['2026-12-01', '2026-12-02', '2026-12-03', '2026-12-04'],
-    },
+  const oldRamp = normalizeLimits({
+    linkedin: { rampStartedAt: '2026-12-01T10:00:00.000Z', week1Days: ['2026-12-01', '2026-12-02', '2026-12-03', '2026-12-04'] },
   });
-  assert.equal(linkedinCeiling(week1, '2026-12-04T12:00:00.000Z').ceiling, 2);
-  assert.equal(linkedinCeiling(week1, '2026-12-05T12:00:00.000Z').ceiling, 0);
-  assert.equal(linkedinCeiling(week1, '2026-12-08T10:00:00.000Z').ceiling, 3);
-  assert.equal(linkedinCeiling(week1, '2026-12-08T10:00:00.000Z').stage, 'week-2');
-  assert.equal(linkedinCeiling(week1, '2026-12-15T10:00:00.000Z').ceiling, 5);
-  assert.equal(linkedinCeiling(week1, '2026-12-15T10:00:00.000Z').stage, 'full');
+  assert.equal(linkedinCeiling(oldRamp, '2026-12-05T12:00:00.000Z').ceiling, 4);
+  assert.equal(linkedinCeiling(oldRamp, '2026-12-08T10:00:00.000Z').ceiling, 4);
 
   const noticeAt = '2026-12-12T10:00:00.000Z';
-  const halvedFull = normalizeLimits({
-    linkedin: { rampStartedAt: '2026-11-01T10:00:00.000Z', limitNoticeAt: noticeAt },
-  });
-  const after3Days = linkedinCeiling(halvedFull, '2026-12-15T10:00:00.000Z');
+  const halved = normalizeLimits({ linkedin: { limitNoticeAt: noticeAt } });
+  const after3Days = linkedinCeiling(halved, '2026-12-15T10:00:00.000Z');
   assert.equal(after3Days.ceiling, 2);
   assert.equal(after3Days.halved, true);
   assert.equal(after3Days.halvedUntil, '2026-12-19T10:00:00.000Z');
 
-  const halvedWeek1 = normalizeLimits({
-    linkedin: { rampStartedAt: '2026-12-12T10:00:00.000Z', limitNoticeAt: noticeAt },
-  });
-  assert.equal(linkedinCeiling(halvedWeek1, '2026-12-15T10:00:00.000Z').ceiling, 1);
-
-  const after8Days = linkedinCeiling(halvedFull, '2026-12-20T10:00:00.000Z');
-  assert.equal(after8Days.ceiling, 5);
+  const after8Days = linkedinCeiling(halved, '2026-12-20T10:00:00.000Z');
+  assert.equal(after8Days.ceiling, 4);
   assert.equal(after8Days.halved, false);
   assert.equal(after8Days.halvedUntil, null);
 });
@@ -171,22 +167,20 @@ test('allowance enforces cap, pending counts, LinkedIn hours, off switch, pauses
   assert.equal(paceRes.nextAllowedAt, '2026-12-01T02:05:00.000Z');
 });
 
-test('noteSubmit sets pacing windows and tracks LinkedIn ramp anchor and week1Days only for linkedin', () => {
+test('noteSubmit sets pacing windows for every site and keeps no LinkedIn ramp state', () => {
   const now = '2026-12-01T10:00:00.000Z';
   const limitsMin = normalizeLimits({});
   noteSubmit(limitsMin, 'greenhouse', now, () => 0);
   assert.equal(limitsMin.pacing.lastSubmitAt, now);
   assert.equal(limitsMin.pacing.nextAt.greenhouse, '2026-12-01T10:04:00.000Z');
   assert.equal(limitsMin.pacing.nextAt.any, '2026-12-01T10:02:00.000Z');
-  assert.equal(limitsMin.linkedin.rampStartedAt, null);
-  assert.deepEqual(limitsMin.linkedin.week1Days, []);
 
   const limitsMax = normalizeLimits({});
   noteSubmit(limitsMax, 'linkedin', now, () => 0.999999);
   assert.equal(limitsMax.pacing.nextAt.linkedin, '2026-12-01T10:09:00.000Z');
   assert.equal(limitsMax.pacing.nextAt.any, '2026-12-01T10:02:00.000Z');
-  assert.equal(limitsMax.linkedin.rampStartedAt, now);
-  assert.deepEqual(limitsMax.linkedin.week1Days, ['2026-12-01']);
+  assert.equal('rampStartedAt' in limitsMax.linkedin, false);
+  assert.equal('week1Days' in limitsMax.linkedin, false);
 });
 
 test('recordStop and noteSuccess manage streaks, pauses, halving, and LinkedIn switch-off', () => {
@@ -255,21 +249,21 @@ test('split caps preserve legacy dailyCap, fail closed on invalid split caps, an
   // Legacy { dailyCap: 4 } -> both LinkedIn 4 and other sites 4
   const legacy = { autoSubmit: { dailyCap: 4 } };
   assert.deepEqual(effectiveCaps(legacy), {
-    linkedin: { dailyCap: 4, effectiveCap: 4, ceiling: 10, ceilingApplied: false },
-    otherSites: { dailyCap: 4, effectiveCap: 4, ceiling: 10, ceilingApplied: false },
+    linkedin: { dailyCap: 4, effectiveCap: 4, ceiling: 10, ceilingApplied: false, unlimited: false },
+    otherSites: { dailyCap: 4, effectiveCap: 4, ceiling: 10, ceilingApplied: false, unlimited: false },
   });
 
   // Explicit split caps with independent values
   const split = { autoSubmit: { dailyCap: 4, linkedinDailyCap: 4, otherSitesDailyCap: 10 } };
   assert.deepEqual(effectiveCaps(split), {
-    linkedin: { dailyCap: 4, effectiveCap: 4, ceiling: 10, ceilingApplied: false },
-    otherSites: { dailyCap: 10, effectiveCap: 10, ceiling: 10, ceilingApplied: false },
+    linkedin: { dailyCap: 4, effectiveCap: 4, ceiling: 10, ceilingApplied: false, unlimited: false },
+    otherSites: { dailyCap: 10, effectiveCap: 10, ceiling: 10, ceilingApplied: false, unlimited: false },
   });
 
   // Explicit invalid non-integer/negative values fail closed to 0 rather than falling back to dailyCap
   assert.equal(effectiveCap({ autoSubmit: { dailyCap: 5, linkedinDailyCap: -1, otherSitesDailyCap: 'abc' } }, 'linkedin').effectiveCap, 0);
   assert.equal(effectiveCap({ autoSubmit: { dailyCap: 5, linkedinDailyCap: -1, otherSitesDailyCap: 1.5 } }, 'other').effectiveCap, 0);
-  assert.equal(effectiveCap({ autoSubmit: { dailyCap: 5, linkedinDailyCap: null, otherSitesDailyCap: undefined } }, 'linkedin').effectiveCap, 5);
+  assert.equal(effectiveCap({ autoSubmit: { dailyCap: 5, linkedinDailyCap: null, otherSitesDailyCap: undefined } }, 'linkedin').effectiveCap, 4);
 
   // LinkedIn sends count only against LinkedIn, non-LinkedIn sends count only against other sites
   const records = [
@@ -297,6 +291,28 @@ test('split caps preserve legacy dailyCap, fail closed on invalid split caps, an
   const ghRecord = [{ jobId: 'greenhouse:1', source: 'greenhouse', mode: 'auto', submittedAt: now }];
   assert.equal(allowance({ config: otherFullCfg, limits: normalizeLimits({}), records: ghRecord, source: 'greenhouse', now, timeZone: tz }).ok, false);
   assert.equal(allowance({ config: otherFullCfg, limits: normalizeLimits({}), records: ghRecord, source: 'linkedin', now, timeZone: tz }).ok, true);
+});
+
+test('unlimited other sites never run out, never count against LinkedIn, and have no send window', () => {
+  const tz = 'Asia/Ho_Chi_Minh';
+  const cfg = { autoSubmit: { dailyCap: 4, linkedinDailyCap: 4, otherSitesDailyCap: 'unlimited' } };
+  const night = '2026-12-01T20:00:00.000Z';
+  const many = Array.from({ length: 40 }, (_, i) => ({ jobId: `ashby:${i}`, source: 'ashby', mode: 'manual', submittedAt: night }));
+  const summary = capToday(cfg, many, night, tz);
+  assert.equal(summary.otherSites.unlimited, true);
+  assert.equal(summary.otherSites.usedToday, 40);
+  assert.equal(summary.otherSites.remainingToday, Infinity);
+  assert.equal(summary.linkedin.usedToday, 0);
+  const other = allowance({ config: cfg, limits: normalizeLimits({}), records: many, source: 'ashby', now: night, timeZone: tz, ignorePacing: true });
+  assert.equal(other.ok, true);
+  assert.equal(other.linkedin, null);
+  const linkedinAtNight = allowance({ config: cfg, limits: normalizeLimits({}), records: [], source: 'linkedin', now: night, timeZone: tz, ignorePageBudget: true });
+  assert.equal(linkedinAtNight.ok, false);
+  assert.ok(linkedinAtNight.reasons.some((reason) => reason.includes('09:00 and 19:00')));
+  const linkedinRecords = Array.from({ length: 4 }, (_, i) => ({ jobId: `linkedin:${i}`, source: 'linkedin', mode: 'auto', submittedAt: '2026-12-01T03:00:00.000Z' }));
+  const full = allowance({ config: cfg, limits: normalizeLimits({}), records: linkedinRecords, source: 'linkedin', now: '2026-12-01T04:00:00.000Z', timeZone: tz, ignorePageBudget: true, ignorePacing: true });
+  assert.equal(full.ok, false);
+  assert.equal(full.linkedin.remaining, 0);
 });
 
 test('ITviec uses other-sites cap up to 10 counting only non-LinkedIn sends while keeping pacing', () => {
