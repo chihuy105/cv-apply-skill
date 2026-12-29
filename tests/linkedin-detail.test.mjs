@@ -461,7 +461,7 @@ test('linkedinDetailToday matches job pages to today\'s remaining applies plus 3
   assert.equal(oneSent.reason, null);
 
   const freshTen = linkedinDetailToday({ config: cfg(10, 10), applications: { applications: [] }, pending: null, now, timeZone });
-  assert.equal(freshTen.limit, 10);
+  assert.equal(freshTen.limit, 7);
   assert.equal(freshTen.reason, null);
 
   const lowerPerRun = linkedinDetailToday({ config: cfg(10, 2), applications: { applications: [] }, pending: null, now, timeZone });

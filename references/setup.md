@@ -307,7 +307,7 @@ On a later run, re-check this step with check 3 alone (open the feed with `--pro
 
 ## Step 6: Daily auto-submit limits
 
-Explain in plain words that LinkedIn and other job sites (ITviec, Greenhouse, Lever, Ashby) have **separate daily limits**, so applying on other job sites never uses up LinkedIn's daily limit, and LinkedIn sends never use up the daily limit for other job sites. Both start at 0 by default (at most 10 a day each).
+Explain in plain words that LinkedIn and other job sites (ITviec, Greenhouse, Lever, Ashby) have **separate daily limits**, so applying on other job sites never uses up LinkedIn's daily limit, and LinkedIn sends never use up the daily limit for other job sites. Both start at 0 by default. LinkedIn can be at most 4 a day (it also sends only between 09:00 and 19:00 local time); other job sites can be 0 to 10 a day or unlimited, with no send window.
 
 - To check both limits and today's usage at any time: run `<cv-apply> cap show`.
 - Before setting LinkedIn's daily limit (or both limits together) above 0, show this warning word for word, then ask for a number (see "Asking the user" in SKILL.md):
@@ -320,13 +320,13 @@ Explain in plain words that LinkedIn and other job sites (ITviec, Greenhouse, Le
 
 - 0, or no answer: run `<cv-apply> cap set 0` (turns both off) or `<cv-apply> cap set linkedin 0` / `<cv-apply> cap set other 0` for one bucket.
 - Both limits set to the same number above 0: ask "Do you accept the risk of a LinkedIn restriction or ban for this account?" (see "Asking the user" in SKILL.md, including the warning's substance in the dialog without recommending yes). Only after a clear yes, run `<cv-apply> cap set <n> --accept-risk`.
-- LinkedIn limit only (0 to 10): after a clear yes to the LinkedIn warning above, run `<cv-apply> cap set linkedin <n> --accept-risk`.
-- Other job sites limit only (0 to 10, for ITviec, Greenhouse, Lever and Ashby): if setting it above 0 without LinkedIn, first show the automated-applying warning from Step 11 (`cv-apply will fill and send company job forms in a browser window you can watch. Some sites use automatic checks against automated forms; cv-apply stops at any check and never gets past one.`) and ask for a clear yes (see "Asking the user" in SKILL.md), then run `<cv-apply> cap set other <n> --accept-risk`.
+- LinkedIn limit only (0 to 4): after a clear yes to the LinkedIn warning above, run `<cv-apply> cap set linkedin <n> --accept-risk`.
+- Other job sites limit only (0 to 10 or `unlimited`, for ITviec, Greenhouse, Lever and Ashby): if setting it above 0 without LinkedIn, first show the automated-applying warning from Step 11 (`cv-apply will fill and send company job forms in a browser window you can watch. Some sites use automatic checks against automated forms; cv-apply stops at any check and never gets past one.`) and ask for a clear yes (see "Asking the user" in SKILL.md), then run `<cv-apply> cap set other <n> --accept-risk` (or `<cv-apply> cap set other unlimited --accept-risk` for no daily limit).
 
 Then tell the user in plain words:
 
 - LinkedIn sends count only against LinkedIn's daily limit, and non-LinkedIn sends (ITviec, Greenhouse, Lever, Ashby) count only against the daily limit for other job sites, per calendar day in this computer's time zone.
-- Each limit is 0 to 10, and `cap set` refuses more than 10; existing setups keep their stored number on both LinkedIn and other sites until you change one, neither limit is ever raised silently, an older setting above 10 is kept but used as 10, and `status` shows both limits under `apply.cap.linkedin` and `apply.cap.otherSites` (with `ceilingApplied: true` when an older value is above 10).
+- LinkedIn is 0 to 4 and other job sites 0 to 10 or `unlimited`; `cap set` refuses more; existing setups keep their stored number until you change one, neither limit is ever raised silently, an older LinkedIn setting above 4 is kept but used as 4, and `status` shows both limits under `apply.cap.linkedin` and `apply.cap.otherSites` (an unlimited bucket shows `unlimited: true` and a null number, with `ceilingApplied: true` when an older value is above the maximum).
 - With 0 for a bucket, `apply prepare` marks no apply plan ready for jobs in that bucket.
 
 ## Step 7: Company blocklist

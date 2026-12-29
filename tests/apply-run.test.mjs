@@ -3346,7 +3346,7 @@ test('sendApply sends LinkedIn application once and confirms on invented confirm
   assert.equal(app.accountEmail, LINKEDIN_EMAIL);
   assert.deepEqual(listPending(home).pending, []);
   assert.equal(readApplyLock(home, NOW), null);
-  assert.equal(readOptionalDocument(home, 'pending').limits.linkedin.rampStartedAt, NOW);
+  assert.equal('rampStartedAt' in (readOptionalDocument(home, 'pending').limits.linkedin ?? {}), false);
   assert.equal(existsSync(join(home, 'submissions', 'linkedin_4000000001', 'confirmation.png')), true);
   assert.equal(existsSync(cookieFile), true);
 });

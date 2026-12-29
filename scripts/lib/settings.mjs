@@ -15,9 +15,9 @@ import {
   LINKEDIN_END_HOUR,
   LINKEDIN_MAX_PER_DAY,
   LINKEDIN_START_HOUR,
-  LINKEDIN_WEEK1_PER_DAY,
-  LINKEDIN_WEEK2_PER_DAY,
   activeSitePauses,
+  UNLIMITED_CAP,
+  capText,
   capToday,
   countLinkedinUtcDay,
   effectiveCap,
@@ -600,10 +600,13 @@ export function setDailyCap(config, raw, acceptRisk, now = new Date().toISOStrin
   if (!['all', 'linkedin', 'other'].includes(target)) {
     throw new UserError('The cap target must be linkedin or other.');
   }
-  const value = typeof raw === 'number' ? raw : /^\d+$/.test(String(raw ?? '').trim()) ? Number(String(raw).trim()) : Number.NaN;
   const capLabel = target === 'linkedin' ? 'LinkedIn daily cap' : target === 'other' ? 'daily cap for other job sites' : 'daily cap';
-  if (!Number.isSafeInteger(value) || value < 0) throw new UserError(`The ${capLabel} must be a whole number, 0 or higher.`);
-  if (value > DAILY_CEILING) throw new UserError(`The ${capLabel} can be at most ${DAILY_CEILING}; cv-apply never sends more than ${DAILY_CEILING} applications a day.`);
+  const unlimited = String(raw ?? '').trim().toLowerCase() === UNLIMITED_CAP;
+  if (unlimited && target !== 'other') throw new UserError('Only the daily cap for other job sites can be unlimited: use cap set other unlimited --accept-risk.');
+  const value = unlimited ? Infinity : typeof raw === 'number' ? raw : /^\d+$/.test(String(raw ?? '').trim()) ? Number(String(raw).trim()) : Number.NaN;
+  if (!unlimited && (!Number.isSafeInteger(value) || value < 0)) throw new UserError(`The ${capLabel} must be a whole number, 0 or higher${target === 'other' ? ', or unlimited' : ''}.`);
+  if (target === 'linkedin' && value > LINKEDIN_MAX_PER_DAY) throw new UserError(`The ${capLabel} can be at most ${LINKEDIN_MAX_PER_DAY}; cv-apply never sends more than ${LINKEDIN_MAX_PER_DAY} LinkedIn applications a day.`);
+  if (target !== 'linkedin' && !unlimited && value > DAILY_CEILING) throw new UserError(`The ${capLabel} can be at most ${DAILY_CEILING}${target === 'other' ? ', or unlimited' : ''}; LinkedIn never sends more than ${LINKEDIN_MAX_PER_DAY} a day.`);
   if (value > 0 && acceptRisk !== true) {
     if (target === 'other') {
       throw new UserError('Setting the daily limit for other job sites above 0 needs --accept-risk, passed only after the user has read and accepted the automated-applying warning.');
@@ -614,7 +617,8 @@ export function setDailyCap(config, raw, acceptRisk, now = new Date().toISOStrin
     config.autoSubmit = { dailyCap: 0, riskAcceptedAt: null };
   }
   const prevLinkedin = effectiveCap(config, 'linkedin').dailyCap;
-  const prevOther = effectiveCap(config, 'other').dailyCap;
+  const prevOtherCap = effectiveCap(config, 'other');
+  const prevOther = prevOtherCap.unlimited ? UNLIMITED_CAP : prevOtherCap.dailyCap;
   if (target === 'all') {
     config.autoSubmit.dailyCap = value;
     delete config.autoSubmit.linkedinDailyCap;
@@ -626,7 +630,7 @@ export function setDailyCap(config, raw, acceptRisk, now = new Date().toISOStrin
   } else {
     config.autoSubmit.dailyCap = prevLinkedin;
     config.autoSubmit.linkedinDailyCap = prevLinkedin;
-    config.autoSubmit.otherSitesDailyCap = value;
+    config.autoSubmit.otherSitesDailyCap = unlimited ? UNLIMITED_CAP : value;
   }
   if (value > 0) config.autoSubmit.riskAcceptedAt = now;
   return {
@@ -649,8 +653,8 @@ export function capStatus({ config, pending = null, applications = null, now = n
   const pausedToday = limits.pausedLocalDate === localDate;
   const linkedinPausedUtc = limits.linkedin.pausedUtcDate === utcDateOf(now);
   const parts = [
-    `LinkedIn: ${cap.linkedin.usedToday} of ${cap.linkedin.effectiveCap} used today (ramp ${linkedinRamp.ceiling}/UTC day, ${linkedinRamp.stage}).`,
-    `Other job sites: ${cap.otherSites.usedToday} of ${cap.otherSites.effectiveCap} used today.`,
+    `LinkedIn: ${cap.linkedin.usedToday} of ${cap.linkedin.effectiveCap} used today (${linkedinRamp.ceiling}/UTC day).`,
+    cap.otherSites.unlimited ? `Other job sites: no daily limit (${cap.otherSites.usedToday} sent today).` : `Other job sites: ${cap.otherSites.usedToday} of ${cap.otherSites.effectiveCap} used today.`,
   ];
   if (pausedToday) {
     parts.push('All sending is stopped for the rest of today after two failed or unconfirmed submits in a row.');
@@ -737,7 +741,7 @@ function linkedinDetailStatus(options) {
 export const COMPANY_APPLY_NOTICE = 'cv-apply will fill and send company job forms in a browser window you can watch. Some sites use automatic checks against automated forms; cv-apply stops at any check and never gets past one.';
 
 export function linkedinApplyWarning() {
-  return `LinkedIn's User Agreement forbids bots, browser extensions and AI agents that automate activity on LinkedIn, and applying with cv-apply is that kind of automation. LinkedIn may restrict or permanently ban this account, and you could lose your connections and messages. cv-apply applies from its own browser window that you signed in to yourself, at most ${LINKEDIN_WEEK1_PER_DAY} applications a day in the first week, ${LINKEDIN_WEEK2_PER_DAY} in the second and ${LINKEDIN_MAX_PER_DAY} after that (counted per UTC day), one at a time, 4 to 9 minutes apart and only between ${String(LINKEDIN_START_HOUR).padStart(2, '0')}:00 and ${LINKEDIN_END_HOUR}:00 your time. It stops all LinkedIn applying at any LinkedIn limit, warning or security check and never gets past one, but it cannot make this safe. Do you accept this risk for this account?`;
+  return `LinkedIn's User Agreement forbids bots, browser extensions and AI agents that automate activity on LinkedIn, and applying with cv-apply is that kind of automation. LinkedIn may restrict or permanently ban this account, and you could lose your connections and messages. cv-apply applies from its own browser window that you signed in to yourself, at most ${LINKEDIN_MAX_PER_DAY} applications a day (counted per UTC day), one at a time, 4 to 9 minutes apart and only between ${String(LINKEDIN_START_HOUR).padStart(2, '0')}:00 and ${LINKEDIN_END_HOUR}:00 your time. It stops all LinkedIn applying at any LinkedIn limit, warning or security check and never gets past one, but it cannot make this safe. Do you accept this risk for this account?`;
 }
 
 export function applySettings(config) {
@@ -1410,7 +1414,7 @@ export function applyStatus({ config, pending, applications, applyLock, now, tim
     linkedinApplyRiskAcceptedAt: apply.linkedinApplyRiskAcceptedAt,
     linkedinOff: apply.linkedinOff,
     cap: { ...capToday(config, records, now, timeZone), localDate: localDateOf(now, timeZone) },
-    linkedin: { ...linkedin, usedToday: linkedinUsed, remaining: Math.max(0, linkedin.ceiling - linkedinUsed), utcDate: utcDateOf(now), pausedToday: limits.linkedin.pausedUtcDate === utcDateOf(now), rampStartedAt: limits.linkedin.rampStartedAt, rest },
+    linkedin: { ...linkedin, usedToday: linkedinUsed, remaining: Math.max(0, linkedin.ceiling - linkedinUsed), utcDate: utcDateOf(now), pausedToday: limits.linkedin.pausedUtcDate === utcDateOf(now), rest },
     pausedToday: limits.pausedLocalDate === localDateOf(now, timeZone),
     sitePauses: activeSitePauses(limits, now, timeZone),
     pending: pendingList.length,

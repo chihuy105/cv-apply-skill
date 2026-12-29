@@ -794,7 +794,7 @@ test('shortlistAutopilot enforces targets 3+1, fallback next/stop, overflow, non
   assert.equal(slNext.skipped['priority-unmatched'], 1);
 });
 
-test('readyApply uses evaluated route, keeps manual/blocked/nonmatch rows, allocates ready only, and cap/ramp stay unchanged', (t) => {
+test('readyApply uses evaluated route, keeps manual/blocked/nonmatch rows, allocates ready only, and cap/limit stay unchanged', (t) => {
   const home = makeHome(t);
   setupAutopilotEnv(home, { cap: 2, sources: ['greenhouse', 'lever', 'ashby', 'linkedin'] });
   const profiles = [
@@ -908,7 +908,7 @@ test('readyApply uses evaluated route, keeps manual/blocked/nonmatch rows, alloc
   assert.equal(readyAfter.jobs[0].jobId, 'linkedin:504');
   assert.equal(readyAfter.jobs[0].priority.try, true);
 
-  // Verify cap and LinkedIn week-1 ramp (2/day) remain unchanged even if target is 10
+  // Verify cap and the LinkedIn daily limit (4/day) remain unchanged even if target is 10
   const config = readDocument(home, 'config');
   const limits = normalizeLimits({});
   const records = [
@@ -918,7 +918,7 @@ test('readyApply uses evaluated route, keeps manual/blocked/nonmatch rows, alloc
   const check = allowance({ config, limits, records, source: 'linkedin', now: NOW, timeZone: TZ });
   assert.equal(check.ok, false);
   assert.equal(check.cap.effectiveCap, 2);
-  assert.equal(check.linkedin.ceiling, 2);
+  assert.equal(check.linkedin.ceiling, 4);
 });
 
 test('readyApply uses actual evaluated route over primary source and targetless categories are unlimited', (t) => {
@@ -1482,7 +1482,7 @@ test('priorities install and sync never alter config.json caps, autopilot, unatt
   const check = allowance({ config, limits, records, source: 'linkedin', now: NOW, timeZone: TZ });
   assert.equal(check.ok, false);
   assert.equal(check.cap.effectiveCap, 2);
-  assert.equal(check.linkedin.ceiling, 2);
+  assert.equal(check.linkedin.ceiling, 4);
 });
 
 test('priorities reject topdev on parse/install while loading and skipping saved topdev categories cleanly', (t) => {

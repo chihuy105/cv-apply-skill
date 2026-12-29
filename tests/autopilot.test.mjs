@@ -950,7 +950,7 @@ test('readiness handles mixed routes, source-only setup failures, eligible short
   assert.equal(offLi.nextRestart, null);
 });
 
-test('readiness computes local vs UTC restart with DST, pacing, week-1 4-day ramp, halvedUntil, and partial home safety', (t) => {
+test('readiness computes local vs UTC restart with pacing, halvedUntil, and partial home safety', (t) => {
   const partialHome = makeHome(t);
   rmSync(join(partialHome, 'jobs.json'), { force: true });
   rmSync(join(partialHome, 'applications.json'), { force: true });
@@ -960,20 +960,6 @@ test('readiness computes local vs UTC restart with DST, pacing, week-1 4-day ram
   assert.equal(partialPreflight.status, 0, partialPreflight.stderr);
 
   const home = fullReadyHome(t, { sources: ['linkedin'], cap: 5, autopilot: true });
-  updateDocument(home, 'pending', (doc) => {
-    doc.limits = {
-      linkedin: {
-        rampStartedAt: '2026-03-04T15:00:00.000Z',
-        week1Days: ['2026-03-04', '2026-03-05', '2026-03-06', '2026-03-07'],
-      },
-    };
-  });
-  const rampReport = reportAutopilot(home, { now: '2026-03-08T15:00:00.000Z', timeZone: 'America/New_York' });
-  assert.equal(rampReport.ready, false);
-  assert.equal(rampReport.nextRestart.timeZone, 'America/New_York');
-  assert.equal(rampReport.nextRestart.local, '2026-03-11 09:00');
-  assert.equal(rampReport.nextRestart.at, '2026-03-11T13:00:00.000Z');
-
   updateDocument(home, 'pending', (doc) => {
     doc.limits = {
       pacing: { nextAt: { linkedin: '2026-12-10T19:05:00.000Z' } },
@@ -986,7 +972,6 @@ test('readiness computes local vs UTC restart with DST, pacing, week-1 4-day ram
   updateDocument(home, 'pending', (doc) => {
     doc.limits = {
       linkedin: {
-        rampStartedAt: '2026-11-01T10:00:00.000Z',
         limitNoticeAt: '2026-12-03T14:30:00.000Z',
       },
     };
@@ -1475,7 +1460,7 @@ test('autopilot preview matches shortlistAutopilot picker decisions, scores, nee
   assert.equal(preview.decided, real.decided);
 });
 
-test('autopilot preview enforces daily cap, LinkedIn week-1 ramp, already sent today, pauses, cap 0, outside hours, and pacing', (t) => {
+test('autopilot preview enforces daily cap, LinkedIn daily limit, already sent today, pauses, cap 0, outside hours, and pacing', (t) => {
   const buildQuotaHome = ({ cap = 4, sentTodayLinkedin = 0, pausedLocalDate = null, nextAtLinkedin = null } = {}) => {
     const home = fullReadyHome(t, { sources: ['greenhouse', 'linkedin'], cap, autopilot: true });
     addJobs(home, [
@@ -1509,29 +1494,28 @@ test('autopilot preview enforces daily cap, LinkedIn week-1 ramp, already sent t
     return home;
   };
 
-  // Daily cap 4 + week-1 LinkedIn ceiling 2 + 0 sent today -> 2 LinkedIn + 2 Greenhouse in wouldAttempt, 3rd LinkedIn deferred
+  // LinkedIn limit 4 + 0 sent today -> 3 LinkedIn + 2 Greenhouse (other sites have their own limit)
   const home0 = buildQuotaHome({ cap: 4, sentTodayLinkedin: 0 });
   const p0 = previewAutopilot(home0, { now: NOW, timeZone: TZ });
-  assert.equal(p0.wouldAttempt.length, 4);
-  assert.equal(p0.wouldAttempt.filter((x) => x.source === 'linkedin').length, 2);
+  assert.equal(p0.wouldAttempt.length, 5);
+  assert.equal(p0.wouldAttempt.filter((x) => x.source === 'linkedin').length, 3);
   assert.equal(p0.wouldAttempt.filter((x) => x.source === 'greenhouse').length, 2);
-  const liDeferred0 = p0.deferredByLimit.find((x) => x.jobId === 'linkedin:7003');
-  assert.ok(liDeferred0);
-  assert.match(liDeferred0.deferReason, /week-1 ramp limit of 2\/day/);
 
-  // 1 LinkedIn already sent today -> 1 LinkedIn + 2 Greenhouse (total 3 = 4 - 1)
-  const home1 = buildQuotaHome({ cap: 4, sentTodayLinkedin: 1 });
+  // 2 LinkedIn already sent today -> 2 LinkedIn left, the 3rd is deferred, Greenhouse unaffected
+  const home1 = buildQuotaHome({ cap: 4, sentTodayLinkedin: 2 });
   const p1 = previewAutopilot(home1, { now: NOW, timeZone: TZ });
-  assert.equal(p1.wouldAttempt.length, 3);
-  assert.equal(p1.wouldAttempt.filter((x) => x.source === 'linkedin').length, 1);
+  assert.equal(p1.wouldAttempt.filter((x) => x.source === 'linkedin').length, 2);
   assert.equal(p1.wouldAttempt.filter((x) => x.source === 'greenhouse').length, 2);
 
-  // 2 LinkedIn already sent today -> 0 LinkedIn + 2 Greenhouse
-  const home2 = buildQuotaHome({ cap: 4, sentTodayLinkedin: 2 });
+  // 4 LinkedIn already sent today -> 0 LinkedIn + 2 Greenhouse
+  const home2 = buildQuotaHome({ cap: 4, sentTodayLinkedin: 4 });
   const p2 = previewAutopilot(home2, { now: NOW, timeZone: TZ });
   assert.equal(p2.wouldAttempt.length, 2);
   assert.equal(p2.wouldAttempt.filter((x) => x.source === 'linkedin').length, 0);
   assert.equal(p2.wouldAttempt.filter((x) => x.source === 'greenhouse').length, 2);
+  const liDeferred2 = p2.deferredByLimit.find((x) => x.jobId === 'linkedin:7003');
+  assert.ok(liDeferred2);
+  assert.match(liDeferred2.deferReason, /LinkedIn daily cap of 4 is already reached/);
 
   // Daily cap = 0 -> empty wouldAttempt, passing jobs in deferredByLimit
   const homeCap0 = buildQuotaHome({ cap: 0 });
@@ -1550,7 +1534,7 @@ test('autopilot preview enforces daily cap, LinkedIn week-1 ramp, already sent t
   // Outside LinkedIn 09:00-19:00 local hours -> still computes daily quota + reports outsideSendHours & nextWindowAt
   const outsideNow = '2026-12-10T21:00:00.000Z';
   const pOutside = previewAutopilot(home0, { now: outsideNow, timeZone: TZ });
-  assert.equal(pOutside.wouldAttempt.filter((x) => x.source === 'linkedin').length, 2);
+  assert.equal(pOutside.wouldAttempt.filter((x) => x.source === 'linkedin').length, 3);
   assert.equal(pOutside.limits.linkedin.outsideSendHours, true);
   assert.equal(pOutside.limits.linkedin.nextWindowAt, '2026-12-11T09:00:00.000Z');
   assert.match(pOutside.plainText, /outside send hours/i);
@@ -1558,7 +1542,7 @@ test('autopilot preview enforces daily cap, LinkedIn week-1 ramp, already sent t
   // Same-day pacing delay -> stays in wouldAttempt with waiting=true, blocksToday=false, and plain-words note
   const sameDayPace = buildQuotaHome({ cap: 4, nextAtLinkedin: '2026-12-10T10:05:00.000Z' });
   const pSamePace = previewAutopilot(sameDayPace, { now: NOW, timeZone: TZ });
-  assert.equal(pSamePace.wouldAttempt.filter((x) => x.source === 'linkedin').length, 2);
+  assert.equal(pSamePace.wouldAttempt.filter((x) => x.source === 'linkedin').length, 3);
   assert.equal(pSamePace.limits.sites.linkedin.pacing.waiting, true);
   assert.equal(pSamePace.limits.sites.linkedin.pacing.blocksToday, false);
   assert.match(pSamePace.plainText, /LinkedIn pacing: next send allowed at 2026-12-10 10:05/);

@@ -13,10 +13,8 @@ export function countsTowardDailyLimits(entry) {
   if (SUBMITTED_MODES.includes(entry.mode)) return true;
   return entry.mode === 'manual' && OWN_BROWSER_COUNTED_SOURCES.includes(entry.source);
 }
-export const LINKEDIN_WEEK1_PER_DAY = 2;
-export const LINKEDIN_WEEK2_PER_DAY = 3;
-export const LINKEDIN_MAX_PER_DAY = 5;
-export const LINKEDIN_WEEK1_MAX_DAYS = 4;
+export const LINKEDIN_MAX_PER_DAY = 4;
+export const UNLIMITED_CAP = 'unlimited';
 export const LIMIT_HALVING_DAYS = 7;
 export const LINKEDIN_START_HOUR = 9;
 export const LINKEDIN_END_HOUR = 19;
@@ -119,10 +117,6 @@ export function utcDateOf(iso) {
   return new Date(timeOf(iso)).toISOString().slice(0, 10);
 }
 
-function daysBetween(fromDate, toDate) {
-  return Math.round((Date.parse(`${toDate}T00:00:00Z`) - Date.parse(`${fromDate}T00:00:00Z`)) / DAY_MS);
-}
-
 export function normalizeLimits(raw) {
   const source = objectOf(raw);
   const linkedin = objectOf(source.linkedin);
@@ -145,8 +139,6 @@ export function normalizeLimits(raw) {
   }
   return {
     linkedin: {
-      rampStartedAt: isoOrNull(linkedin.rampStartedAt),
-      week1Days: Array.isArray(linkedin.week1Days) ? linkedin.week1Days.filter((day) => dateOrNull(day)) : [],
       limitNoticeAt: isoOrNull(linkedin.limitNoticeAt),
       pausedUtcDate: dateOrNull(linkedin.pausedUtcDate),
       ...normalizeLinkedInAccess(linkedin),
@@ -164,6 +156,7 @@ export function capBucketOf(source) {
 
 function rawCapValue(autoSubmit, key) {
   if (!autoSubmit || typeof autoSubmit !== 'object' || Array.isArray(autoSubmit)) return 0;
+  if (key === 'otherSitesDailyCap' && autoSubmit[key] === UNLIMITED_CAP) return Infinity;
   if (key && autoSubmit[key] !== undefined && autoSubmit[key] !== null) {
     return Number.isSafeInteger(autoSubmit[key]) && autoSubmit[key] > 0 ? autoSubmit[key] : 0;
   }
@@ -176,7 +169,18 @@ export function effectiveCap(config, target = null) {
   if (target === 'linkedin') key = 'linkedinDailyCap';
   else if (target === 'other') key = 'otherSitesDailyCap';
   const raw = rawCapValue(autoSubmit, key);
-  return { dailyCap: raw, effectiveCap: Math.min(raw, DAILY_CEILING), ceiling: DAILY_CEILING, ceilingApplied: raw > DAILY_CEILING };
+  if (raw === Infinity) return { dailyCap: Infinity, effectiveCap: Infinity, ceiling: null, ceilingApplied: false, unlimited: true };
+  const effective = target === 'linkedin' ? Math.min(raw, DAILY_CEILING, LINKEDIN_MAX_PER_DAY) : Math.min(raw, DAILY_CEILING);
+  return { dailyCap: raw, effectiveCap: effective, ceiling: DAILY_CEILING, ceilingApplied: raw > effective, unlimited: false };
+}
+
+export function capText(cap) {
+  return cap && cap.unlimited === true ? 'no limit' : String(cap?.effectiveCap ?? 0);
+}
+
+export function capUsageText(cap) {
+  if (cap && cap.unlimited === true) return `${cap.usedToday ?? 0} sent today, no daily limit`;
+  return `${cap?.usedToday ?? 0} of ${cap?.effectiveCap ?? 0} used today (${cap?.remainingToday ?? 0} remaining)`;
 }
 
 export function effectiveCaps(config) {
@@ -221,6 +225,7 @@ export function capToday(config, records, now, timeZone, { bucket = null } = {})
     effectiveCap: Math.max(linkedin.effectiveCap, otherSites.effectiveCap),
     ceiling: DAILY_CEILING,
     ceilingApplied: linkedin.ceilingApplied || otherSites.ceilingApplied,
+    unlimited: otherSites.unlimited,
     usedToday: linkedin.usedToday + otherSites.usedToday,
     remainingToday: linkedin.remainingToday + otherSites.remainingToday,
     linkedin,
@@ -295,25 +300,11 @@ export function countLinkedinUtcDay(records, now) {
 
 export function linkedinCeiling(limits, now) {
   const linkedin = limits.linkedin;
-  const today = utcDateOf(now);
-  let ceiling = LINKEDIN_WEEK1_PER_DAY;
-  let stage = 'week-1';
-  if (linkedin.rampStartedAt) {
-    const day = daysBetween(utcDateOf(linkedin.rampStartedAt), today);
-    if (day >= 14) {
-      ceiling = LINKEDIN_MAX_PER_DAY;
-      stage = 'full';
-    } else if (day >= 7) {
-      ceiling = LINKEDIN_WEEK2_PER_DAY;
-      stage = 'week-2';
-    } else if (linkedin.week1Days.length >= LINKEDIN_WEEK1_MAX_DAYS && !linkedin.week1Days.includes(today)) {
-      ceiling = 0;
-    }
-  }
+  let ceiling = LINKEDIN_MAX_PER_DAY;
   const noticeMs = linkedin.limitNoticeAt ? Date.parse(linkedin.limitNoticeAt) : Number.NaN;
   const halved = !Number.isNaN(noticeMs) && timeOf(now) - noticeMs < LIMIT_HALVING_DAYS * DAY_MS;
   if (halved) ceiling = Math.floor(ceiling / 2);
-  return { ceiling, stage, halved, halvedUntil: halved ? new Date(noticeMs + LIMIT_HALVING_DAYS * DAY_MS).toISOString() : null };
+  return { ceiling, stage: 'daily', halved, halvedUntil: halved ? new Date(noticeMs + LIMIT_HALVING_DAYS * DAY_MS).toISOString() : null };
 }
 
 export function paceCheck(limits, source, now) {
@@ -432,7 +423,7 @@ export function allowance({ config, limits, records, source, now, timeZone, igno
     const off = config && config.apply ? config.apply.linkedinOff : null;
     if (off) reasons.push(`LinkedIn applying was switched off after a ${off.reason} notice at ${off.at}; only the user can turn it on again with apply on linkedin --accept-risk.`);
     if (limits.linkedin.pausedUtcDate === utcDateOf(now)) reasons.push('LinkedIn applying is stopped for the rest of this UTC day after a LinkedIn notice or two LinkedIn stops in a row.');
-    if (linkedin.remaining === 0) reasons.push(`The LinkedIn limit for this UTC day (${ceiling.ceiling}, ${ceiling.stage}${ceiling.halved ? ', halved after a limit notice' : ''}) is used up.`);
+    if (linkedin.remaining === 0) reasons.push(`The LinkedIn limit for this UTC day (${ceiling.ceiling}${ceiling.halved ? ', halved after a limit notice' : ''}) is used up.`);
     const hour = localHourOf(now, timeZone);
     if (hour < LINKEDIN_START_HOUR || hour >= LINKEDIN_END_HOUR) reasons.push('LinkedIn applications are sent only between 09:00 and 19:00 local time.');
   }
@@ -496,12 +487,6 @@ export function noteSubmit(limits, source, now, random = Math.random) {
   limits.pacing.lastSubmitAt = now;
   limits.pacing.nextAt[source] = new Date(nowMs + low + Math.floor(random() * (high - low + 1))).toISOString();
   limits.pacing.nextAt.any = new Date(nowMs + CROSS_SITE_GAP_MS).toISOString();
-  if (source === 'linkedin') {
-    const linkedin = limits.linkedin;
-    if (!linkedin.rampStartedAt) linkedin.rampStartedAt = now;
-    const today = utcDateOf(now);
-    if (daysBetween(utcDateOf(linkedin.rampStartedAt), today) < 7 && !linkedin.week1Days.includes(today)) linkedin.week1Days.push(today);
-  }
   return limits;
 }
 

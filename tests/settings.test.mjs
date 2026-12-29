@@ -287,43 +287,56 @@ test('removeProfile removes existing profile and throws on unknown id', () => {
   assert.throws(() => removeProfile(doc, 'unknown'), UserError);
 });
 
-test('setDailyCap enforces non-negative integer, ceiling of 10, and acceptRisk for non-zero cap', () => {
+test('setDailyCap enforces non-negative integer, LinkedIn maximum of 4, other-sites ceiling of 10 or unlimited, and acceptRisk for non-zero cap', () => {
   const config = defaultDocument('config');
   const now = '2026-11-30T00:00:00.000Z';
+  const bucket = (dailyCap, effective = dailyCap) => ({ dailyCap, effectiveCap: effective, ceiling: 10, ceilingApplied: false, unlimited: false });
   assert.deepEqual(setDailyCap(config, '0', false, now), {
     dailyCap: 0,
     riskAcceptedAt: null,
     effectiveCap: 0,
     ceiling: 10,
     ceilingApplied: false,
+    unlimited: false,
     target: 'all',
-    linkedin: { dailyCap: 0, effectiveCap: 0, ceiling: 10, ceilingApplied: false },
-    otherSites: { dailyCap: 0, effectiveCap: 0, ceiling: 10, ceilingApplied: false },
+    linkedin: bucket(0),
+    otherSites: bucket(0),
   });
   assert.throws(() => setDailyCap(config, '3', false, now), UserError);
+  const allFive = setDailyCap(config, '5', true, now);
+  assert.equal(allFive.linkedin.effectiveCap, 4);
+  assert.equal(allFive.linkedin.ceilingApplied, true);
+  assert.equal(allFive.otherSites.effectiveCap, 5);
   assert.deepEqual(setDailyCap(config, '3', true, now), {
     dailyCap: 3,
     riskAcceptedAt: now,
     effectiveCap: 3,
     ceiling: 10,
     ceilingApplied: false,
+    unlimited: false,
     target: 'all',
-    linkedin: { dailyCap: 3, effectiveCap: 3, ceiling: 10, ceilingApplied: false },
-    otherSites: { dailyCap: 3, effectiveCap: 3, ceiling: 10, ceilingApplied: false },
+    linkedin: bucket(3),
+    otherSites: bucket(3),
   });
-  for (const bad of ['-1', '2.5', 'abc', '', '11', '1000']) {
+  for (const bad of ['-1', '2.5', 'abc', '', '11', '1000', 'unlimited']) {
     assert.throws(() => setDailyCap(config, bad, true, now), UserError);
   }
-  assert.deepEqual(setDailyCap(config, '10', true, now), {
-    dailyCap: 10,
-    riskAcceptedAt: now,
-    effectiveCap: 10,
-    ceiling: 10,
-    ceilingApplied: false,
-    target: 'all',
-    linkedin: { dailyCap: 10, effectiveCap: 10, ceiling: 10, ceilingApplied: false },
-    otherSites: { dailyCap: 10, effectiveCap: 10, ceiling: 10, ceilingApplied: false },
-  });
+  assert.throws(() => setDailyCap(config, '5', true, now, { target: 'linkedin' }), UserError);
+  assert.throws(() => setDailyCap(config, 'unlimited', true, now, { target: 'linkedin' }), UserError);
+  assert.throws(() => setDailyCap(config, '11', true, now, { target: 'other' }), UserError);
+  assert.throws(() => setDailyCap(config, 'unlimited', false, now, { target: 'other' }), UserError);
+  assert.deepEqual(setDailyCap(config, '4', true, now, { target: 'linkedin' }).linkedin, bucket(4));
+  assert.deepEqual(setDailyCap(config, '10', true, now, { target: 'other' }).otherSites, bucket(10));
+
+  const unlimited = setDailyCap(config, 'unlimited', true, now, { target: 'other' });
+  assert.equal(config.autoSubmit.otherSitesDailyCap, 'unlimited');
+  assert.equal(unlimited.otherSites.unlimited, true);
+  assert.equal(unlimited.otherSites.effectiveCap, Infinity);
+  assert.deepEqual(unlimited.linkedin, bucket(4));
+  const relinkedin = setDailyCap(config, '2', true, now, { target: 'linkedin' });
+  assert.equal(config.autoSubmit.otherSitesDailyCap, 'unlimited');
+  assert.equal(relinkedin.otherSites.unlimited, true);
+  assert.equal(setDailyCap(config, '7', true, now, { target: 'other' }).otherSites.effectiveCap, 7);
 });
 
 test('addToBlocklist and removeFromBlocklist normalize company names', () => {
@@ -1273,10 +1286,10 @@ test('enableAutopilot needs accept-risk, turns unattended sending on and keeps A
     unattended: true,
     aiAnswers: false,
     notice: AUTOPILOT_NOTICE,
-    cap: { dailyCap: 4, effectiveCap: 4, ceiling: 10, ceilingApplied: false },
+    cap: { dailyCap: 4, effectiveCap: 4, ceiling: 10, ceilingApplied: false, unlimited: false },
     caps: {
-      linkedin: { dailyCap: 4, effectiveCap: 4, ceiling: 10, ceilingApplied: false },
-      otherSites: { dailyCap: 4, effectiveCap: 4, ceiling: 10, ceilingApplied: false },
+      linkedin: { dailyCap: 4, effectiveCap: 4, ceiling: 10, ceilingApplied: false, unlimited: false },
+      otherSites: { dailyCap: 4, effectiveCap: 4, ceiling: 10, ceilingApplied: false, unlimited: false },
     },
   });
   assert.deepEqual(config.apply.autopilot, { enabledAt: t1, riskAcceptedAt: t1 });
