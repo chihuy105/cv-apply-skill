@@ -55,6 +55,22 @@ test('submittedRecords filters non-submitted entries and deduplicates across pen
   assert.deepEqual(out.map((item) => item.jobId), ['greenhouse:1', 'lever:1']);
 });
 
+test('applications the user sent in their own browser count toward the daily limits of their site', () => {
+  const tz = 'Asia/Ho_Chi_Minh';
+  const now = '2026-12-29T03:00:00.000Z';
+  const applications = [
+    { jobId: 'linkedin:9', source: 'linkedin', mode: 'manual', submittedAt: '2026-12-29T02:11:01.288Z', localDate: '2026-12-29' },
+    { jobId: 'itviec:9', source: 'itviec', mode: 'manual', submittedAt: '2026-12-29T02:12:00.000Z', localDate: '2026-12-29' },
+    { jobId: 'manual:topcv', source: 'manual', mode: 'manual', submittedAt: '2026-12-29T02:13:00.000Z', localDate: '2026-12-29' },
+  ];
+  const records = submittedRecords(applications, []);
+  assert.deepEqual(records.map((item) => item.jobId), ['linkedin:9', 'itviec:9']);
+  assert.equal(countLocalDay(records, now, tz, { bucket: 'linkedin' }), 1);
+  assert.equal(countLocalDay(records, now, tz, { bucket: 'other' }), 1);
+  assert.equal(countLinkedinUtcDay(records, now), 1);
+  assert.equal(capToday({ autoSubmit: { linkedinDailyCap: 4, otherSitesDailyCap: 10 } }, records, now, tz, { bucket: 'linkedin' }).remainingToday, 3);
+});
+
 test('effectiveCap applies ceiling of 10 without mutating stored cap and handles missing autoSubmit', () => {
   assert.deepEqual(effectiveCap({ autoSubmit: { dailyCap: 25 } }), {
     dailyCap: 25,

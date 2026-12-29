@@ -6,6 +6,13 @@ export const ITVIEC_ATTENDED_DAILY_CEILING = DAILY_CEILING;
 export const CAP_TARGETS = Object.freeze(['linkedin', 'other']);
 export const APPLY_SOURCES = ['greenhouse', 'lever', 'ashby', 'linkedin'];
 export const SUBMITTED_MODES = ['assisted', 'auto'];
+export const OWN_BROWSER_COUNTED_SOURCES = [...APPLY_SOURCES, 'itviec'];
+
+export function countsTowardDailyLimits(entry) {
+  if (!entry || typeof entry !== 'object') return false;
+  if (SUBMITTED_MODES.includes(entry.mode)) return true;
+  return entry.mode === 'manual' && OWN_BROWSER_COUNTED_SOURCES.includes(entry.source);
+}
 export const LINKEDIN_WEEK1_PER_DAY = 2;
 export const LINKEDIN_WEEK2_PER_DAY = 3;
 export const LINKEDIN_MAX_PER_DAY = 5;
@@ -184,7 +191,7 @@ export function submittedRecords(applications, pending) {
   const out = [];
   for (const entry of [...(Array.isArray(pending) ? pending : []), ...(Array.isArray(applications) ? applications : [])]) {
     if (!entry || typeof entry !== 'object' || typeof entry.jobId !== 'string' || seen.has(entry.jobId)) continue;
-    if (!SUBMITTED_MODES.includes(entry.mode) || !isoOrNull(entry.submittedAt)) continue;
+    if (!countsTowardDailyLimits(entry) || !isoOrNull(entry.submittedAt)) continue;
     seen.add(entry.jobId);
     out.push(entry);
   }
