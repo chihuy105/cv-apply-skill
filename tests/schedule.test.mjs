@@ -316,11 +316,10 @@ for (const [name, arrange] of Object.entries(UNSUPPORTED)) {
 const REFUSED_ON = {
   'autopilot off': [{ readState: () => readyState({ applyStatus: { autopilot: { on: false }, unattended: { on: false } } }) }, /Autopilot is off.*Unattended sending is off/],
   'setup incomplete': [{ readState: () => readyState({ setupComplete: false, setupBlockers: [{ reason: 'Cap is 0.', fix: 'Set one.' }] }) }, /Cap is 0\. Set one\./],
-  'no time': [{ time: undefined }, /between 09:00 and 18:59/],
-  'an early time': [{ time: '08:59' }, /between 09:00 and 18:59/],
-  'a late time': [{ time: '19:00' }, /between 09:00 and 18:59/],
-  'a malformed time': [{ time: '9:10' }, /between 09:00 and 18:59/],
-  'impossible minutes': [{ time: '09:75' }, /between 09:00 and 18:59/],
+  'no time': [{ time: undefined }, /between 00:00 and 23:59/],
+  'an hour past midnight': [{ time: '24:00' }, /between 00:00 and 23:59/],
+  'a malformed time': [{ time: '9:10' }, /between 00:00 and 23:59/],
+  'impossible minutes': [{ time: '09:75' }, /between 00:00 and 23:59/],
   'a failed lookup': [{ request: fakeRequest(new Error('offline')).request }, /--any-network/],
 };
 
@@ -586,7 +585,6 @@ const SKIPS = {
   'round-running': { arrange: (world) => addRun(world, { outcome: 'running', pid: 999999, localDate: '2026-12-09' }), options: { alive: () => true } },
   'autopilot-off': { arrange: (world) => updateDocument(world.home, 'config', (config) => { config.apply.unattended = null; }) },
   'already-ran': { arrange: (world) => addRun(world, { outcome: 'failed' }) },
-  'outside-hours': { options: { now: '2026-12-10T19:00:00.000Z' } },
   'setup-incomplete': { options: { readState: () => readyState({ setupComplete: false, setupBlockers: [{ reason: 'No profile.' }] }) }, detail: /No profile\./ },
   'cv-apply-busy': { arrange: (world) => acquireApplyLock(world.home, 'greenhouse:1', NOW) },
   'network-unknown': { options: { request: fakeRequest(new Error('offline')).request } },
@@ -620,8 +618,8 @@ test('the wrapper checks in order, so the first failing check is the one recorde
 test('a skipped start does not block a later one the same day', async (t) => {
   const world = makeWorld(t);
   scheduled(world);
-  const early = wrapper(world, { now: '2026-12-10T08:00:00.000Z' });
-  assert.equal((await early.run()).reason, 'outside-hours');
+  const early = wrapper(world, { now: '2026-12-10T08:00:00.000Z', readState: () => readyState({ setupComplete: false, setupBlockers: [{ reason: 'No profile.' }] }) });
+  assert.equal((await early.run()).reason, 'setup-incomplete');
   const later = wrapper(world, { now: '2026-12-10T17:30:00.000Z' });
   assert.equal((await later.run()).outcome, 'finished');
   assert.equal(later.agents().length, 1);
@@ -821,13 +819,15 @@ test('a round is stopped after 3 hours, then killed after 30 seconds', async (t)
   assert.deepEqual(await round.run(), { exitCode: 0, outcome: 'stopped', reason: 'time-limit' });
 });
 
-test('a round is stopped at 19:00', async (t) => {
+test('a round is stopped at midnight', async (t) => {
   const world = makeWorld(t);
   scheduled(world);
   const round = wrapper(world, {
-    now: '2026-12-10T18:00:00.000Z',
+    now: '2026-12-10T22:00:00.000Z',
     play: (child, context) => {
-      context.at('2026-12-10T19:00:00.000Z');
+      context.at('2026-12-10T23:59:00.000Z');
+      assert.deepEqual(child.signals, []);
+      context.at('2026-12-11T00:00:00.000Z');
       assert.deepEqual(child.signals, ['SIGTERM']);
       child.end(143);
     },
@@ -1278,14 +1278,13 @@ for (const [label, itemId, expectedState, arrange] of [
   });
 }
 
-test('schedule check reports outside-hours as a finding and still exits 0', async (t) => {
+test('schedule check no longer skips a round started outside 09:00-19:00', async (t) => {
   const world = makeWorld(t);
   scheduled(world);
   const result = await checkRunner(world, { now: '2026-12-10T20:00:00.000Z' }).check();
   assert.equal(result.exitCode, 0);
   assert.equal(result.ok, true);
-  assert.deepEqual(result.wouldSkipNow, ['it is outside 09:00-19:00']);
-  assert.match(result.line, /A round started now would be skipped because it is outside 09:00-19:00\.$/);
+  assert.deepEqual(result.wouldSkipNow, []);
 });
 
 test('schedule check works with no job, does one operator lookup, and leaves job null', async (t) => {

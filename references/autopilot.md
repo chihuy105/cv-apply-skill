@@ -178,12 +178,12 @@ Changing the cap, the profiles, the blocklist or an apply source never needs aut
 ## Make it recurring
 
 A run is this agent following "One run".
-Suggest once a day, in the morning, because the LinkedIn window is 09:00 to 19:00 and the daily limits are small.
+Suggest once a day, in the morning by default, because the LinkedIn window is 09:00 to 19:00; other sites have no send window, so any time of day works.
 Do not set up a schedule yourself unless the user asks; a schedule runs commands on their computer.
 
 ### macOS with Claude Code
 
-Offer `<cv-apply> schedule on --time HH:MM` (09:00 to 18:59), which makes macOS start one autopilot round through Claude Code every day with nobody watching.
+Offer `<cv-apply> schedule on --time HH:MM` (any time, 00:00 to 23:59), which makes macOS start one autopilot round through Claude Code every day with nobody watching.
 Run it only after the user asked for it and named or accepted a time, and show every sentence of the `notice` it prints word for word.
 `<cv-apply> schedule off` removes the job and stops a running scheduled round.
 `<cv-apply> schedule status` says whether the job is set and loaded, what is wrong with it and what the last rounds did; the autopilot report says in `schedule.line` whether today's round ran.
@@ -194,7 +194,7 @@ Explain that the check starts the same Claude Code session with no ability to se
 `schedule on` needs cv-apply installed as an enabled Claude Code plugin, Claude Code 2.1.295 or newer, autopilot and unattended sending on, and setup complete on the agent-browser path.
 When it answers `scheduled: false` with `manualSteps`, it changed nothing; give the user those steps.
 
-Each start checks, in this order: the schedule is on, no other scheduled round is running, autopilot and unattended sending are on, no round ran today, the time is between 09:00 and 19:00, setup is complete, no application or search is in progress, the Mac is on the recorded network, and Claude Code is new enough.
+Each start checks, in this order: the schedule is on, no other scheduled round is running, autopilot and unattended sending are on, no round ran today, setup is complete, no application or search is in progress, the Mac is on the recorded network, and Claude Code is new enough.
 A start that fails a check is recorded as skipped and does not count as the day's round.
 
 `schedule on` records which network operator the Mac is on (its AS number and name), and a round starts only on the same AS number.
@@ -207,7 +207,7 @@ Everything else is refused, including changing settings, the cap, search profile
 The Mac must be on and signed in.
 When it sleeps at the set time, the round starts on wake.
 A day without a record of a start is shown as missed: the round did not start, the Mac may have been off, asleep or signed out, and `<cv-apply> schedule status` shows whether something is wrong with the job.
-A round is stopped at 19:00 or after 3 hours.
+A round is stopped at midnight or after 3 hours. Only LinkedIn sends stay inside 09:00-19:00; they are skipped outside it while other sites carry on.
 It uses the user's own Claude Code plan.
 
 ### Codex, Antigravity and other systems

@@ -19,8 +19,6 @@ export const MAX_RUNS = 60;
 const SCHEMA = 1;
 const LOOKUP_TIMEOUT_MS = 5000;
 const LOOKUP_MAX_BYTES = 1024;
-const FIRST_HOUR = 9;
-const LAST_HOUR = 18;
 const MISSED_AFTER_MS = 15 * 60 * 1000;
 const LOOK_BACK_DAYS = 7;
 const RECENT_RUNS = 7;
@@ -37,7 +35,7 @@ const NOTABLE_REASONS = ['linkedin-warning', 'waiting-for-user', 'application-le
 const MANUAL_STEPS = Object.freeze([
   'Claude Code: create a scheduled task with /schedule or /loop and the prompt "run a cv-apply autopilot run", on the computer where cv-apply and agent-browser are installed.',
   'Codex or Antigravity: add an automation or a cron entry that starts the agent with that prompt in a non-interactive mode.',
-  'Run it once a day, in the morning, because LinkedIn applications go out only between 09:00 and 19:00.',
+  'Run it once a day; LinkedIn applications go out only between 09:00 and 19:00, other sites at any hour.',
 ]);
 
 export function instant(now) {
@@ -395,8 +393,8 @@ function roundRunning(doc, alive) {
 
 function parseTime(time) {
   const [hour, minute] = TIME_PATTERN.test(time ?? '') ? time.split(':').map(Number) : [];
-  if (!(hour >= FIRST_HOUR && hour <= LAST_HOUR && minute <= 59)) {
-    throw new UserError('schedule on needs --time <HH:MM> between 09:00 and 18:59, such as --time 09:10.');
+  if (!(hour <= 23 && minute <= 59)) {
+    throw new UserError('schedule on needs --time <HH:MM> between 00:00 and 23:59, such as --time 09:10.');
   }
 }
 
@@ -408,10 +406,10 @@ function scheduleNotice({ time, timeZone, network }) {
   return [
     `Every day at ${time} (${timeZone}) this Mac starts Claude Code for one autopilot round, which sends applications without asking you, within your daily cap and job rules.`,
     'The daily cap does not change.',
-    'The Mac must be on and signed in; when it sleeps at that time, the round starts on wake if that is before 19:00.',
+    'The Mac must be on and signed in; when it sleeps at that time, the round starts on wake the same day.',
     network
-      ? 'The round stops outside 09:00-19:00, on a LinkedIn warning, and when this Mac is not on the recorded network.'
-      : 'The round stops outside 09:00-19:00 and on a LinkedIn warning.',
+      ? 'LinkedIn applications are sent only between 09:00 and 19:00; other sites at any hour. The round stops on a LinkedIn warning and when this Mac is not on the recorded network.'
+      : 'LinkedIn applications are sent only between 09:00 and 19:00; other sites at any hour. The round stops on a LinkedIn warning.',
     network
       ? `The recorded network is ${network.name} (AS${network.asn}). Before each round cv-apply asks ipinfo.io which operator the Mac is on (up to 5 times when a lookup fails), which shows that service the Mac's public IP address and nothing else.`
       : 'With --any-network the network is not checked, so a round starts on any network.',
