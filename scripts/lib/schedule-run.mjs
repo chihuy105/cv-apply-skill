@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { appendFileSync, closeSync, existsSync, fstatSync, ftruncateSync, openSync, readFileSync, readSync, readdirSync, writeSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
-import { LINKEDIN_END_HOUR, LINKEDIN_START_HOUR, localDateOf, localHourOf, systemTimeZone } from './apply-limits.mjs';
+import { localDateOf, localHourOf, systemTimeZone } from './apply-limits.mjs';
 import { SHORTLIST_RUNS_DIR } from './autopilot.mjs';
 import { scrubSecretsFromText } from './data-privacy.mjs';
 import { CONNECTOR_PREFIX, REVIEWER_AGENT, SCHEDULED_CONNECTOR_TOOLS, SKILL_NAME } from './schedule-guard.mjs';
@@ -40,7 +40,7 @@ const DENIED_AGENTS = ['general-purpose', 'Explore', 'Plan', 'claude', 'web-fetc
 const DENIED_FLAGS = ['--accept-risk', '--accept-upload', '--switch', '--bind', '--approve-plan'];
 
 const STOP_DETAILS = {
-  'end-of-day': 'It was stopped at 19:00.',
+  'end-of-day': 'It was stopped at midnight.',
   'time-limit': 'It was stopped after 3 hours.',
   signal: 'It was stopped because the schedule was turned off or the Mac signed out.',
 };
@@ -265,9 +265,9 @@ function everyInterval(fn, ms) {
 }
 
 function limitReached(startedAt, now, timeZone) {
-  const endOfDay = localDateOf(now, timeZone) !== localDateOf(startedAt, timeZone) || localHourOf(now, timeZone) >= LINKEDIN_END_HOUR;
+  const endOfDay = localDateOf(now, timeZone) !== localDateOf(startedAt, timeZone);
   if (Date.parse(now) - Date.parse(startedAt) < RUN_LIMIT_MS) return endOfDay ? 'end-of-day' : null;
-  return endOfDay && localHourOf(startedAt, timeZone) >= LINKEDIN_END_HOUR - 3 ? 'end-of-day' : 'time-limit';
+  return endOfDay && localHourOf(startedAt, timeZone) >= 24 - RUN_LIMIT_MS / 3600000 ? 'end-of-day' : 'time-limit';
 }
 
 export function watchAgent(home, agent, system, control, { stream = readAgentStream(), limit = () => null, graceMs = 0 } = {}) {
@@ -421,13 +421,6 @@ function dayBlock(doc, system, now) {
   return null;
 }
 
-function hourBlock(system, now) {
-  const hour = localHourOf(now, system.timeZone);
-  return hour < LINKEDIN_START_HOUR || hour >= LINKEDIN_END_HOUR
-    ? ['outside-hours', 'It started outside 09:00-19:00.', 'it is outside 09:00-19:00']
-    : null;
-}
-
 export function preflightSteps(home, job, system) {
   const doc = readSchedule(home);
   const now = system.now();
@@ -440,7 +433,6 @@ export function preflightSteps(home, job, system) {
         : null;
     },
     () => dayBlock(doc, system, now),
-    () => hourBlock(system, now),
     () => {
       const { readiness } = system.readState(home);
       return !readiness.setupComplete
@@ -568,7 +560,7 @@ async function startRound(home, job, system) {
     const run = entry(now, system.timeZone, { pid: process.pid });
     const late = updateSchedule(home, (doc) => {
       if (!doc.job) return { off: true };
-      const found = runningBlock(doc, system) ?? dayBlock(doc, system, now) ?? hourBlock(system, now);
+      const found = runningBlock(doc, system) ?? dayBlock(doc, system, now);
       if (!found) doc.runs.unshift(run);
       return { block: found };
     });
