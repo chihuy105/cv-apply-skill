@@ -1080,6 +1080,19 @@ export function evaluateWorkTypeLimit(job, profile, limits = normalizeFirmLimits
       reason: `The search profile wants ${list} jobs, but this job is ${WORK_TYPE_WORDS[job.workType] ?? job.workType}.`,
     };
   }
+  const onsiteSources = profile?.search?.onsiteSources;
+  if (job.workType === 'onsite' && Array.isArray(onsiteSources) && onsiteSources.length > 0 && !onsiteSources.includes(job.source)) {
+    return {
+      dimension: 'workType',
+      firm: true,
+      conflict: false,
+      status: 'fail',
+      requested: wanted,
+      observed: job.workType,
+      assumptions: [],
+      reason: `The search profile accepts on-site jobs only from ${onsiteSources.join(' or ')}, and this on-site job is from ${job.source ?? 'another site'}.`,
+    };
+  }
   const allowedCountries = workTypeCountriesFor(profile?.search, job.workType);
   const typeWord = WORK_TYPE_WORDS[job.workType] ?? job.workType;
   let countryUnknownCheck = null;
