@@ -548,6 +548,7 @@ export function upsertProfile(doc, input, now = new Date().toISOString(), { loca
     firmLimits,
     workTypeCountries,
   });
+  const onsiteSources = parseOnsiteSources(search.onsiteSources, parsedWorkTypes);
   const profile = {
     id,
     name,
@@ -571,6 +572,7 @@ export function upsertProfile(doc, input, now = new Date().toISOString(), { loca
       ...(firmLimits !== undefined ? { firmLimits } : {}),
       ...(workTypeCountries !== undefined ? { workTypeCountries } : {}),
       ...(workTypeCities !== undefined ? { workTypeCities } : {}),
+      ...(onsiteSources !== undefined ? { onsiteSources } : {}),
       ...(parsedExcludedLevels.length > 0 ? { excludedLevels: parsedExcludedLevels } : {}),
       ...(parsedWorkRightCountries !== undefined ? { workRightCountries: parsedWorkRightCountries } : {}),
       ...(parsedAcceptedTimezones !== undefined ? { acceptedTimezones: parsedAcceptedTimezones } : {}),
@@ -582,6 +584,24 @@ export function upsertProfile(doc, input, now = new Date().toISOString(), { loca
   if (existing) doc.profiles[doc.profiles.indexOf(existing)] = profile;
   else doc.profiles.push(profile);
   return profile;
+}
+
+const SOURCE_ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
+
+/** The job sites whose on-site jobs the profile accepts; on-site jobs from any other site are refused. Unset means every site. */
+function parseOnsiteSources(raw, workTypes) {
+  if (raw === undefined || raw === null) return undefined;
+  if (!Array.isArray(raw)) throw new UserError('search.onsiteSources must be a list of job site ids such as ["itviec"].');
+  if (raw.length === 0) return undefined;
+  if (!workTypes.includes('onsite')) throw new UserError('search.onsiteSources requires "onsite" to be listed in search.workTypes.');
+  if (raw.length > 20) throw new UserError('search.onsiteSources can list at most 20 sites.');
+  const out = [];
+  for (const item of raw) {
+    const id = typeof item === 'string' ? item.trim().toLowerCase() : '';
+    if (!SOURCE_ID.test(id)) throw new UserError('Each search.onsiteSources entry must be a job site id such as itviec or linkedin.');
+    if (!out.includes(id)) out.push(id);
+  }
+  return out;
 }
 
 function easyApplyOnly(raw) {
