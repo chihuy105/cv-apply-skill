@@ -27,7 +27,7 @@ import { createDuplicateIndex, normalizeText } from './dedupe.mjs';
 import { readDescriptionText } from './descriptions.mjs';
 import { evaluateFirmLimits, evaluateWorkTypeLimit, normalizeFirmLimits, workTypeConflictMessage, workTypeOverrideWarning } from './firm-limits.mjs';
 import { validateGapApproval } from './gap-approval.mjs';
-import { isGenericOnlyReview, validateUserPick } from './user-pick.mjs';
+import { isChoiceOnlyReview, isGenericOnlyReview, validateUserPick } from './user-pick.mjs';
 import { FIELD_MAXLENGTH_CHECK, fieldTextLength, formatFieldMaxLengthMessage, parseItviecCanonicalJobUrl, validateItviecSameJobUrl } from './form-page.mjs';
 import { formTarget, LEGACY_EU_GREENHOUSE } from './forms.mjs';
 import {
@@ -1517,6 +1517,13 @@ export function evaluateUnattendedCvAndRuleGates({
       && genericOnlyOk,
     );
 
+    const choiceCovered = Boolean(
+      userPick
+      && userPickResult.coveredKeys.has('cv:choice')
+      && isChoiceOnlyReview(cvDecision)
+      && userPick.cvId === cvDecision.cvId,
+    );
+
     if (cvDecision?.unverifiedExternalCandidate === true) {
       cvAutoIssue = 'Unattended sending paused for review: The saved external candidate match could not be verified against the current local profile and CV revision; refresh with cv decide or apply to this job with the user.';
     } else if (overlap === null || overlap < UNATTENDED_MATCH_PERCENT) {
@@ -1524,7 +1531,7 @@ export function evaluateUnattendedCvAndRuleGates({
         cvAutoIssue = `Unattended sending needs a CV match of ${UNATTENDED_MATCH_PERCENT}% or more; the saved match is ${overlap ?? 0}%.`;
       }
     }
-    if (!cvAutoIssue && cvDecision?.needsReview === true && !genericCovered) {
+    if (!cvAutoIssue && cvDecision?.needsReview === true && !genericCovered && !choiceCovered) {
       const reasons = Array.isArray(cvDecision.reviewReasons) && cvDecision.reviewReasons.length > 0
         ? cvDecision.reviewReasons.join(' ')
         : 'The CV match needs human review.';
