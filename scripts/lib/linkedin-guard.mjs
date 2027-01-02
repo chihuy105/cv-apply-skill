@@ -27,6 +27,10 @@ const HTTP_999_TEXT = /\b(?:http(?:\s+(?:status|error))?\s*:?\s*)?999\b|\breques
 const PROFILE_IN_USE = /SingletonLock|ProcessSingleton|profile (?:directory )?is (?:already )?in use|is already open in another agent-browser window/i;
 const NETWORK_ERROR_PATTERN = /ERR_CONNECTION_CLOSED|ERR_CONNECTION_RESET|ERR_TIMED_OUT|ERR_CONNECTION_TIMED_OUT|ERR_CONNECTION_REFUSED|ERR_CONNECTION_ABORTED|ERR_EMPTY_RESPONSE|ERR_SSL_|ERR_TUNNEL_CONNECTION_FAILED|ERR_NETWORK_CHANGED|ERR_INTERNET_DISCONNECTED|ERR_NAME_NOT_RESOLVED|ERR_ADDRESS_UNREACHABLE|ERR_SOCKET_NOT_CONNECTED|ERR_DNS_NO_MATCHING_SUPPORTED_ALPN|chrome-error:\/\/|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ECONNABORTED|EPIPE|EHOSTUNREACH|ENETUNREACH|ENOTFOUND|EAI_AGAIN|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET|socket hang up|tls handshake|client network socket disconnected|connection closed|connection reset|timed out after|navigation timeout|timeout \d+\s*ms exceeded|this site can.?t be reached|unexpectedly closed the connection|took too long to respond/i;
 
+// A read step (eval, wait, snapshot...) that timed out on a page that had already loaded is a stalled page, not proof that the network blocks LinkedIn.
+const STALLED_PAGE_STEP = /^agent-browser (?!open\b|goto\b|navigate\b)[\w-]+ failed: timed out after \d+ ms/i;
+const STALLED_PAGE_NEXT_TEXT = 'LinkedIn stopped answering inside cv-apply\'s window after the page had opened, so this is probably a slow page rather than a blocked network; cv-apply rests LinkedIn for a while and carries on with your other job sources. If it keeps happening, try mobile data or another Wi-Fi network.';
+
 const NETWORK_UNREACHABLE_REASON = 'The current network is not letting LinkedIn through (chrome-error://), rather than LinkedIn blocking your account.';
 const NETWORK_NEXT_TEXT = 'Try switching to mobile data or another Wi-Fi network, and carry on with your other job sources.';
 export const REFUSED_NEXT_TEXT = 'Stop all LinkedIn work for now. Open LinkedIn normally in your own browser first before resuming.';
@@ -376,6 +380,18 @@ export function classifyLinkedInIssue(input = {}) {
 
   const netCandidate = [errMsg, errCode, reason].filter((value) => typeof value === 'string' && value.trim()).join(' ');
   const match = netCandidate ? NETWORK_ERROR_PATTERN.exec(netCandidate) : null;
+  if (match && STALLED_PAGE_STEP.test(errMsg) && !/ERR_|chrome-error:\/\/|ECONN|ENOTFOUND|EAI_AGAIN/i.test(netCandidate.replace(STALLED_PAGE_STEP, ''))) {
+    const rawDetail = stringOrNull(errMsg) || match[0];
+    return {
+      case: CASE_NETWORK,
+      state: 'network-unreachable',
+      detail: match[0],
+      retryable: true,
+      rawDetail,
+      reason: `LinkedIn's page stopped answering in cv-apply's window (${rawDetail}), which does not show that the network blocks LinkedIn or that LinkedIn blocked your account.`,
+      next: STALLED_PAGE_NEXT_TEXT,
+    };
+  }
   if (match) {
     const rawDetail = stringOrNull(errMsg) || stringOrNull(reason) || stringOrNull(errCode) || match[0];
     return {

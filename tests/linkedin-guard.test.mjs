@@ -227,6 +227,18 @@ test('classifyLinkedInIssue separates Case 1 network drops, Case 2 refusals, and
   assert.equal(classifyLinkedInIssue({ error: new UserError('timed out after 60000 ms') }), null);
 });
 
+test('a read step that times out on a loaded page is named a stalled page, not a blocked network, and still rests LinkedIn', () => {
+  const stalled = classifyLinkedInIssue({ error: new BrowserError('agent-browser eval failed: timed out after 120000 ms') });
+  assert.equal(stalled.case, CASE_NETWORK);
+  assert.equal(stalled.retryable, true);
+  assert.match(stalled.reason, /page stopped answering/);
+  assert.doesNotMatch(stalled.reason, /not letting LinkedIn through/);
+  const open = classifyLinkedInIssue({ error: new BrowserError('agent-browser open failed: timed out after 60000 ms') });
+  assert.match(open.reason, /not letting LinkedIn through/);
+  const dropped = classifyLinkedInIssue({ error: new BrowserError('agent-browser eval failed: net::ERR_CONNECTION_RESET timed out after 1000 ms') });
+  assert.match(dropped.reason, /not letting LinkedIn through/);
+});
+
 test('createLinkedInNetworkPolicy models 5 initial attempts (1,2,4,8s), switches to slow on first navigation/success, respects zero overrides and charging rules', () => {
   const netIssue = classifyLinkedInIssue({ error: new BrowserError('net::ERR_DNS_NO_MATCHING_SUPPORTED_ALPN') });
   const refusedIssue = classifyLinkedInIssue({ httpStatus: 429 });

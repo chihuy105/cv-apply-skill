@@ -206,6 +206,10 @@ test('externalApplyUrl keeps only https links off LinkedIn of at most 2000 chara
   assert.equal(externalApplyUrl(''), null);
   assert.equal(externalApplyUrl(`https://example.com/${'a'.repeat(2000)}`), null);
   assert.equal(externalApplyUrl('https://example.com/careers/1'), 'https://example.com/careers/1');
+  assert.equal(externalApplyUrl('https://www.linkedin.com/safety/go/?url=https%3A%2F%2Fjobs.lever.co%2Facme%2F1&urlhash=abc'), 'https://jobs.lever.co/acme/1');
+  assert.equal(externalApplyUrl('https://www.linkedin.com/jobs/view/externalApply/4200000001?url=https%3A%2F%2Fboards.greenhouse.io%2Facme%2Fjobs%2F7'), 'https://boards.greenhouse.io/acme/jobs/7');
+  assert.equal(externalApplyUrl('https://www.linkedin.com/safety/go/?url=https%3A%2F%2Fwww.linkedin.com%2Ffeed%2F'), null);
+  assert.equal(externalApplyUrl('https://www.linkedin.com/jobs/view/externalApply/abc?url=https%3A%2F%2Fexample.com%2F'), null);
 });
 
 test('pickDetailJobs keeps titled, unblocked jobs of the run profiles, fresh and newest first, and caps them', () => {

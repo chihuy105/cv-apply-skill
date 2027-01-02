@@ -38,7 +38,8 @@ const EASY_APPLY = /<(?:button|a)\b[^>]*\baria-label="\s*Easy Apply\b[^"]*"/i;
 const APPLY_CONTROL = /<(button|a)\b[^>]*\baria-label="\s*Apply\b[^"]*"[^>]*>/i;
 const HREF = /\bhref="([^"]*)"/i;
 const BUTTON = /<button\b[^>]*>[\s\S]*?<\/button>/gi;
-const REDIRECT_PATH = /^\/redir\/redirect\/?$/;
+// LinkedIn wraps an employer link in one of these redirect pages; only the `url` parameter is read, never opened here.
+const REDIRECT_PATH = /^\/(?:redir\/redirect|safety\/go|jobs\/view\/externalApply\/\d{1,20})\/?$/;
 const BADGE_TAGS = ['a', 'button', 'li'];
 const BADGE_SKIP_TAGS = ['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6'];
 const BADGE_SKIP_SELECTOR = `${BADGE_SKIP_TAGS.join(', ')}, [role="heading"]`;
