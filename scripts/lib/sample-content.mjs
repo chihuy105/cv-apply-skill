@@ -118,11 +118,105 @@ export function sampleContentReason(findings, nextStep) {
   return `This CV still holds CVBuilderKit's example content instead of the user's own, in ${parts.join('; ')}. Delete or replace that example text in the CV, then ${nextStep}.`;
 }
 
+const DENSE_SUMMARY_CHARS = 600;
+
+function blank(value) {
+  return typeof value !== 'string' || value.trim() === '';
+}
+
+function isBlankItem(item) {
+  if (!item || typeof item !== 'object') return true;
+  switch (item.kind) {
+    case 'entry':
+      return (
+        blank(item.title) &&
+        blank(item.subtitle) &&
+        blank(item.location) &&
+        blank(item.period?.start) &&
+        blank(item.period?.end) &&
+        !item.period?.present &&
+        (item.bullets ?? []).every(blank) &&
+        (item.projects ?? []).length === 0
+      );
+    case 'text':
+      return blank(item.text);
+    case 'tag':
+    case 'rated':
+    case 'contact':
+      return blank(item.label);
+    case 'achievement':
+      return blank(item.title) && blank(item.description);
+    case 'skillRow':
+      return blank(item.label) && blank(item.value);
+    case 'iconLine':
+      return blank(item.title) && blank(item.meta);
+    case 'groupList':
+      return blank(item.label) && (item.entries ?? []).every((entry) => blank(entry?.name) && blank(entry?.description));
+    default:
+      return false;
+  }
+}
+
+function sectionTitle(section) {
+  const title = typeof section.title === 'string' && section.title.trim() ? section.title.trim() : null;
+  return title ?? (typeof section.type === 'string' ? section.type : 'Section');
+}
+
+/**
+ * Finds the parts of a CV that would look unfinished to an employer: a section heading with
+ * nothing under it (for example a "References" heading over an empty entry) and a group label
+ * with no entries ("Game 2048:" and nothing after it). These block a send. A summary that is
+ * one long paragraph is only a warning, because how a summary reads is the user's choice.
+ */
+export function findUntidyContentInCv(cv) {
+  const data = cv && typeof cv === 'object' && !Array.isArray(cv) ? cv.data : null;
+  if (!data || typeof data !== 'object' || Array.isArray(data) || !Array.isArray(data.sections)) {
+    throw new UserError('cv check needs the get_cv result as JSON on stdin, with its data.sections; a CV whose parseStatus is not ready has nothing to check yet.');
+  }
+  const empty = [];
+  const warnings = [];
+  data.sections.forEach((section, index) => {
+    if (!section || typeof section !== 'object' || Array.isArray(section) || section.hidden === true) return;
+    const position = index + 1;
+    const title = sectionTitle(section);
+    const items = Array.isArray(section.items) ? section.items.filter((item) => !(item && item.hidden === true)) : [];
+    const filled = items.filter((item) => !isBlankItem(item));
+    if (filled.length === 0) {
+      empty.push({ section: title, type: typeof section.type === 'string' ? section.type : null, position, problem: 'no content under its heading' });
+      return;
+    }
+    for (const item of filled) {
+      if (item.kind === 'groupList' && !blank(item.label) && (item.entries ?? []).every((entry) => blank(entry?.name) && blank(entry?.description))) {
+        empty.push({ section: title, type: typeof section.type === 'string' ? section.type : null, position, problem: `"${String(item.label).trim().slice(0, 60)}" has nothing under it` });
+      }
+    }
+    if (section.type === 'summary') {
+      const longest = Math.max(0, ...filled.map((item) => (item.kind === 'text' && typeof item.text === 'string' ? item.text.trim().length : 0)));
+      const hasBreak = filled.some((item) => item.kind === 'text' && /\n/.test(item.text.trim()));
+      if (longest > DENSE_SUMMARY_CHARS && !hasBreak) {
+        warnings.push({ section: title, type: 'summary', position, problem: `one paragraph of ${longest} characters; shorter lines or a few short paragraphs read more easily` });
+      }
+    }
+  });
+  return { empty, warnings };
+}
+
+function untidyReason(empty) {
+  const parts = empty.map((item) => `${item.section} (section ${item.position}): ${item.problem}`);
+  return `This CV has parts that look unfinished to an employer, in ${parts.join('; ')}. Delete those sections or entries, or fill them in, on the CV.`;
+}
+
 export function checkCvForSampleContent(cv) {
   const findings = findSampleContentInCv(cv);
+  const { empty, warnings } = findUntidyContentInCv(cv);
+  const reasons = [];
+  if (findings.length > 0) reasons.push(sampleContentReason(findings, 'make its PDF'));
+  if (empty.length > 0) reasons.push(untidyReason(empty));
   return {
-    clean: findings.length === 0,
+    clean: findings.length === 0 && empty.length === 0,
     findings,
-    reason: findings.length === 0 ? null : sampleContentReason(findings, 'make its PDF'),
+    emptySections: empty,
+    warnings,
+    reason: reasons.length === 0 ? null : reasons.join(' '),
   };
 }
