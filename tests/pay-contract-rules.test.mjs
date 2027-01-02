@@ -454,6 +454,10 @@ test('2. search.workTypeCities validation, rejection-learning pruning, city extr
 });
 
 test('3. Posting extraction for employment type, contract length, salary text, and dated currency conversion', () => {
+  // A benefit line (allowance, fund, stipend) is not a salary, even with an amount and a period.
+  assert.equal(parseSalaryText('Learning and wellbeing fund: 4,200,000₫ per year to spend on anything that supports your learning.', { locationCountry: 'VN' }).status, 'none');
+  assert.equal(parseSalaryText('Home office allowance of $500 per year.', {}).status, 'none');
+  assert.equal(parseSalaryText('Salary: $4,000 - $6,000 per month plus a learning allowance of $500 per year', {}).min, 4000);
   // Employment type extraction
   assert.equal(extractJobEmploymentType({ job: { title: 'Backend Engineer' }, description: 'Employment type: Full-time' }).primary, 'full-time');
   assert.equal(extractJobEmploymentType({ job: { title: 'Freelance Developer' }, description: '8-month freelance contract' }).primary, 'freelance');

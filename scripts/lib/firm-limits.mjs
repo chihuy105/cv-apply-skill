@@ -33,7 +33,7 @@ const SENIORITY_LABELS = {
   executive: 'Executive',
 };
 
-const METRIC_NOISE_RE = /\b(?:series\s+[a-f]|funding|funded|raised|valuation|revenue|arr|mrr|gmv|users?|customers?|downloads?|transactions?|budget|employees?|headcount|von|doanh\s+thu|nguoi\s+dung|khach\s+hang|nhan\s+vien)\b/i;
+const METRIC_NOISE_RE = /\b(?:series\s+[a-f]|funding|funded|raised|valuation|revenue|arr|mrr|gmv|users?|customers?|downloads?|transactions?|budget|allowances?|stipends?|reimburs\w*|subsid\w*|vouchers?|perks?|funds?|wellbeing|wellness|employees?|headcount|von|doanh\s+thu|nguoi\s+dung|khach\s+hang|nhan\s+vien)\b/i;
 const EXPLICIT_SALARY_LABEL_RE = /\b(?:salary|compensation|remuneration|pay\s*range|base\s*pay|package|muc\s*luong|luong|thu\s+nhap|dai\s+ngo)\b\s*[:\-–]?/i;
 const SALARY_CUE_RE = /\b(?:salary|compensation|pay|remuneration|base|package|offer|luong|muc\s+luong|thu\s+nhap|dai\s+ngo|gross|up\s+to|upto|len\s+den|len\s+toi|toi\s+da|thoa\s+thuan|thuong\s+luong|canh\s+tranh|hap\s+dan|negotiable|competitive|attractive|you'?ll\s+love\s+it)\b|(?<![.\w/])net\b(?!\s*(?:core|framework|developer|engineer|stack|work|\d))/i;
 const NEGOTIABLE_RE = /\b(?:thoa\s+thuan|thuong\s+luong|canh\s+tranh|hap\s+dan|trao\s+doi\s+(?:khi\s+phong\s+van|truc\s+tiep)|negotiable|competitive|attractive|depending\s+on\s+experience|doe|commensurate\s+with\s+experience|you'?ll\s+love\s+it)\b/i;
