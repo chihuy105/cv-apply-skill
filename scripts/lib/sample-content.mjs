@@ -164,8 +164,9 @@ function sectionTitle(section) {
 
 /**
  * Finds the parts of a CV that would look unfinished to an employer: a section heading with
- * nothing under it (for example a "References" heading over an empty entry) and a group label
- * with no entries ("Game 2048:" and nothing after it). These block a send. A summary that is
+ * nothing under it (for example a "References" heading over an empty entry). A named entry with
+ * nothing after its name ("Game 2048:") is the user's own content and is never flagged. Empty
+ * sections block a send. A summary that is
  * one long paragraph is only a warning, because how a summary reads is the user's choice.
  */
 export function findUntidyContentInCv(cv) {
@@ -184,11 +185,6 @@ export function findUntidyContentInCv(cv) {
     if (filled.length === 0) {
       empty.push({ section: title, type: typeof section.type === 'string' ? section.type : null, position, problem: 'no content under its heading' });
       return;
-    }
-    for (const item of filled) {
-      if (item.kind === 'groupList' && !blank(item.label) && (item.entries ?? []).every((entry) => blank(entry?.name) && blank(entry?.description))) {
-        empty.push({ section: title, type: typeof section.type === 'string' ? section.type : null, position, problem: `"${String(item.label).trim().slice(0, 60)}" has nothing under it` });
-      }
     }
     if (section.type === 'summary') {
       const longest = Math.max(0, ...filled.map((item) => (item.kind === 'text' && typeof item.text === 'string' ? item.text.trim().length : 0)));

@@ -254,7 +254,7 @@ function cvWith(sections) {
   return { cvId: 'cv-2', title: 'T', parseStatus: 'ready', data: { header: { name: 'Jane Nguyen', headline: [], contacts: [] }, sections } };
 }
 
-test('cv check flags a heading with nothing under it and a group label with no entries, and only warns on a one-paragraph summary', () => {
+test('cv check flags a heading with nothing under it, keeps a named group with no entries, and only warns on a one-paragraph summary', () => {
   const longSummary = 'Senior developer with many years of experience building products. '.repeat(12);
   const cv = cvWith([
     { id: 's1', type: 'summary', title: 'Summary', items: [{ id: 'i1', kind: 'text', text: longSummary }] },
@@ -266,8 +266,7 @@ test('cv check flags a heading with nothing under it and a group label with no e
     { id: 's4', type: 'skills', title: 'Hidden skills', hidden: true, items: [] },
   ]);
   const { empty, warnings } = findUntidyContentInCv(cv);
-  assert.deepEqual(empty.map((item) => [item.position, item.section]), [[2, 'Reference from my colleagues'], [3, 'Other Projects']]);
-  assert.match(empty[1].problem, /Game 2048/);
+  assert.deepEqual(empty.map((item) => [item.position, item.section]), [[2, 'Reference from my colleagues']]);
   assert.equal(warnings.length, 1);
   assert.equal(warnings[0].section, 'Summary');
 
