@@ -9,6 +9,7 @@ import {
   checkCvForSampleContent,
   findSampleContentInCv,
   findSampleContentInText,
+  findUntidyContentInCv,
   sampleContentReason,
 } from '../scripts/lib/sample-content.mjs';
 import { UserError, initHome } from '../scripts/lib/store.mjs';
@@ -193,7 +194,7 @@ test('checkCvForSampleContent formats plain reason and reports clean CVs as clea
   assert.match(dirty.reason, /Experience \(section 4\)/);
   assert.match(dirty.reason, /Delete or replace that example text in the CV, then make its PDF\./);
 
-  assert.deepEqual(checkCvForSampleContent(cleanCv), { clean: true, findings: [], reason: null });
+  assert.deepEqual(checkCvForSampleContent(cleanCv), { clean: true, findings: [], emptySections: [], warnings: [], reason: null });
 });
 
 test('findSampleContentInText matches distinctive phrases and avoids real-world false positives', () => {
@@ -247,4 +248,39 @@ test('CLI cv check exits 0 for dirty or clean CVs and exits 2 for malformed inpu
 
   const badRun = runCli(home, ['cv', 'check'], '{"data":null}');
   assert.equal(badRun.status, 2);
+});
+
+function cvWith(sections) {
+  return { cvId: 'cv-2', title: 'T', parseStatus: 'ready', data: { header: { name: 'Jane Nguyen', headline: [], contacts: [] }, sections } };
+}
+
+test('cv check flags a heading with nothing under it and a group label with no entries, and only warns on a one-paragraph summary', () => {
+  const longSummary = 'Senior developer with many years of experience building products. '.repeat(12);
+  const cv = cvWith([
+    { id: 's1', type: 'summary', title: 'Summary', items: [{ id: 'i1', kind: 'text', text: longSummary }] },
+    { id: 's2', type: 'references', title: 'Reference from my colleagues', items: [{ id: 'i2', kind: 'achievement', title: '', description: ' ' }] },
+    { id: 's3', type: 'projectGroups', title: 'Other Projects', items: [
+      { id: 'g1', kind: 'groupList', label: 'Game 2048', entries: [{ id: 'e1', name: '', description: '' }] },
+      { id: 'g2', kind: 'groupList', label: 'Tools', entries: [{ id: 'e2', name: 'CLI', description: 'A small CLI' }] },
+    ] },
+    { id: 's4', type: 'skills', title: 'Hidden skills', hidden: true, items: [] },
+  ]);
+  const { empty, warnings } = findUntidyContentInCv(cv);
+  assert.deepEqual(empty.map((item) => [item.position, item.section]), [[2, 'Reference from my colleagues'], [3, 'Other Projects']]);
+  assert.match(empty[1].problem, /Game 2048/);
+  assert.equal(warnings.length, 1);
+  assert.equal(warnings[0].section, 'Summary');
+
+  const result = checkCvForSampleContent(cv);
+  assert.equal(result.clean, false);
+  assert.match(result.reason, /Reference from my colleagues \(section 2\)/);
+});
+
+test('a long summary alone or a summary with line breaks does not make the CV unclean', () => {
+  const longSummary = 'Senior developer with many years of experience building products. '.repeat(12);
+  const dense = checkCvForSampleContent(cvWith([{ id: 's1', type: 'summary', title: 'Summary', items: [{ id: 'i1', kind: 'text', text: longSummary }] }]));
+  assert.equal(dense.clean, true);
+  assert.equal(dense.warnings.length, 1);
+  const broken = checkCvForSampleContent(cvWith([{ id: 's1', type: 'summary', title: 'Summary', items: [{ id: 'i1', kind: 'text', text: `${longSummary}\n${longSummary}` }] }]));
+  assert.equal(broken.warnings.length, 0);
 });
