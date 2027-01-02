@@ -56,7 +56,7 @@ export function canonicalMissingMustHaveKeys(list) {
   return [...new Set(list.map(canonicalMustHaveKey).filter(Boolean))].sort();
 }
 
-const NO_JOB_TAGS_REASON = 'No recognizable job tags were extracted from this job; review the job description before choosing a CV.';
+const NO_JOB_TAGS_REASON = 'No recognizable job tags were extracted from this job; review the job description before choosing a CV. If no description has been read for this job yet (an ITviec description is read in Claude in Chrome), add it with job add and run this again.';
 
 function missingMustHaveReason(missingMustHaves) {
   return `Missing must-have skills: ${missingMustHaves.join(', ')}.`;
