@@ -1424,3 +1424,103 @@ test('Part 1: reviewer payloads surface userPick, covered holds, missingTags, an
   assert.notEqual(shaA, shaB, 'userPick must be covered by computeTrustedReviewSha256');
   releaseApplyLock(home, { runId: 'run-rev2' });
 });
+
+// ============================================================================
+// 3. CV-choice review ("Job title matches more than one CV") covered by a pick
+// ============================================================================
+
+const CHOICE_REASON = 'Job title matches more than one CV (Full Stack, AI Engineering); confirm which CV to use.';
+
+function choiceDecision(overrides = {}) {
+  return {
+    overlapPercent: 100,
+    genericOnly: false,
+    needsReview: true,
+    choiceUnclear: true,
+    reviewReasons: [CHOICE_REASON],
+    ...overrides,
+  };
+}
+
+test('CV choice: a choice-only review becomes a coverable cv:choice hold, any other trigger does not', () => {
+  const { holds } = collectUserPickHolds({ decision: { action: 'use', ...choiceDecision() }, firmLimits: null });
+  assert.deepEqual(holds.map((h) => h.key), ['cv:choice']);
+  assert.match(holds[0].reason, /confirm which CV to use/);
+
+  const other = [
+    { missingMustHaves: ['docker'] },
+    { unverifiedExternalCandidate: true },
+    { countryRuleUnconfirmed: true },
+    { keywordOnlySkills: true },
+    { choiceBasis: 'manual' },
+    { overlapPercent: 40 },
+    { action: 'hold' },
+    { reviewReasons: [CHOICE_REASON, 'Only generic role tags matched (engineer) with no specific supporting skills.'] },
+  ];
+  for (const extra of other) {
+    const result = collectUserPickHolds({ decision: { action: 'use', ...choiceDecision(), ...extra }, firmLimits: null });
+    assert.equal(result.holds.some((h) => h.key === 'cv:choice'), false, JSON.stringify(extra));
+  }
+});
+
+test('CV choice: a pick for the chosen CV lets an unattended job through, and only that pick', (t) => {
+  const home = setupWorld(t, { prioritiesText: null });
+  const job = seedJob(home, { id: 'greenhouse:choice1', title: 'Senior Full Stack Developer (AI Solutions)' }, {
+    description: 'Senior Full Stack Developer (AI Solutions). Hybrid in Ho Chi Minh City. Build Node and TypeScript services.',
+    decisionOverrides: choiceDecision(),
+  });
+
+  const before = prepareApply(home, job.id, { unattended: true, now: NOW, timeZone: TZ });
+  assert.equal(before.ready, false);
+  assert.match(JSON.stringify(before.gates), /confirm which CV to use/);
+
+  const preview = previewUserPick(home, job.id, { profileId: 'fullstack', now: NOW, timeZone: TZ });
+  assert.equal(preview.eligible, true, JSON.stringify(preview.nonCoverable));
+  assert.deepEqual(preview.holds.map((h) => h.key), ['cv:choice']);
+
+  const recorded = makePickAndRecord(home, job.id);
+  assert.equal(recorded.cvId, 'cv-fullstack');
+  assert.equal(recorded.userPick.profileId, 'fullstack');
+
+  const after = prepareApply(home, job.id, { unattended: true, now: NOW, timeZone: TZ });
+  assert.equal(after.ready, true, JSON.stringify(after.gates));
+
+  // A second job with the same review is not covered by the first job's pick.
+  const other = seedJob(home, { id: 'greenhouse:choice2', title: 'Senior Full Stack Developer (AI Solutions)' }, {
+    description: 'Senior Full Stack Developer (AI Solutions). Hybrid in Ho Chi Minh City. Build Node and TypeScript services.',
+    decisionOverrides: choiceDecision(),
+  });
+  const notCovered = prepareApply(home, other.id, { unattended: true, now: NOW, timeZone: TZ });
+  assert.equal(notCovered.ready, false);
+});
+
+test('CV choice: the pick never lowers the skill match minimum or covers missing must-haves', (t) => {
+  const home = setupWorld(t, { prioritiesText: null });
+  const lowMatch = seedJob(home, { id: 'greenhouse:choice3', title: 'Senior Full Stack Developer (AI Solutions)' }, {
+    description: 'Senior Full Stack Developer (AI Solutions). Hybrid in Ho Chi Minh City.',
+    decisionOverrides: choiceDecision({ overlapPercent: 50 }),
+  });
+  const low = previewUserPick(home, lowMatch.id, { profileId: 'fullstack', now: NOW, timeZone: TZ });
+  assert.equal(low.eligible, false);
+
+  const missing = seedJob(home, { id: 'greenhouse:choice4', title: 'Senior Full Stack Developer (AI Solutions)' }, {
+    description: 'Senior Full Stack Developer (AI Solutions). Hybrid in Ho Chi Minh City.',
+    decisionOverrides: choiceDecision({ missingMustHaves: ['docker'] }),
+  });
+  const held = previewUserPick(home, missing.id, { profileId: 'fullstack', now: NOW, timeZone: TZ });
+  assert.equal(held.eligible, false);
+  assert.match(held.nonCoverable.join(' '), /Missing must-have skills cannot be covered/);
+});
+
+test('CV choice: a scheduled run cannot record the choice', (t) => {
+  const home = setupWorld(t, { prioritiesText: null });
+  const job = seedJob(home, { id: 'greenhouse:choice5', title: 'Senior Full Stack Developer (AI Solutions)' }, {
+    description: 'Senior Full Stack Developer (AI Solutions). Hybrid in Ho Chi Minh City.',
+    decisionOverrides: choiceDecision(),
+  });
+  const preview = previewUserPick(home, job.id, { profileId: 'fullstack', now: NOW, timeZone: TZ });
+  assert.throws(
+    () => recordUserPick(home, job.id, { profileId: 'fullstack', confirmHolds: preview.holdsSha256, now: NOW, timeZone: TZ, scheduledRun: true }),
+    /only the user can pick/,
+  );
+});

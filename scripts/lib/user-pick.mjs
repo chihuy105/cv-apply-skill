@@ -105,8 +105,48 @@ export function isGenericOnlyReview(decision) {
   return reasons.length === 0 || (reasons.length === 1 && /^Only generic role tags matched\b/i.test(reasons[0]));
 }
 
+const CV_CHOICE_REASON_RE = /; confirm which CV to use\.$/;
+
+// The only review trigger is that more than one CV fits the job and cv-apply
+// cannot tell which one the person wants. cv-apply never settles that by itself;
+// a user pick recorded for one exact job, with the CV named by the person,
+// covers it. Every other review trigger keeps the job held.
+export function isChoiceOnlyReview(decision) {
+  if (!decision || typeof decision !== 'object') return false;
+  if (decision.needsReview !== true || decision.choiceUnclear !== true) return false;
+  if (decision.action !== 'use') return false;
+  if (
+    decision.unverifiedExternalCandidate
+    || decision.keywordOnlySkills
+    || decision.countryRuleUnconfirmed
+    || decision.genericOnly
+    || decision.choiceBasis === 'manual'
+  ) {
+    return false;
+  }
+  if (Array.isArray(decision.missingMustHaves) && decision.missingMustHaves.length > 0) return false;
+  if (Array.isArray(decision.unverifiedRequirements) && decision.unverifiedRequirements.length > 0) return false;
+  const reasons = Array.isArray(decision.reviewReasons)
+    ? decision.reviewReasons.filter((r) => typeof r === 'string' && r.trim()).map((r) => r.trim())
+    : [];
+  return reasons.length > 0 && reasons.every((r) => CV_CHOICE_REASON_RE.test(r));
+}
+
 export function collectUserPickHolds({ decision, firmLimits, thresholdPercent = UNATTENDED_MATCH_PERCENT } = {}) {
   const holds = [];
+
+  if (
+    isChoiceOnlyReview(decision)
+    && typeof decision.overlapPercent === 'number'
+    && decision.overlapPercent >= CV_MATCH_THRESHOLD_PERCENT
+  ) {
+    holds.push({
+      key: 'cv:choice',
+      kind: 'cv-choice',
+      label: 'More than one CV fits this job; the person chooses which CV to use',
+      reason: decision.reviewReasons.map((r) => r.trim()).join(' '),
+    });
+  }
 
   if (
     decision?.action === 'use'
@@ -362,7 +402,7 @@ export function collectUserPickNonCoverableBlocks({
     if (decision.unverifiedExternalCandidate === true) {
       add('Unverified external candidate CV match cannot be covered by a user pick.');
     }
-    if (decision.needsReview === true && !isGenericOnlyReview(decision)) {
+    if (decision.needsReview === true && !isGenericOnlyReview(decision) && !isChoiceOnlyReview(decision)) {
       const reasons = Array.isArray(decision.reviewReasons) && decision.reviewReasons.length > 0
         ? decision.reviewReasons.join(' ')
         : 'The CV match needs non-generic human review.';
